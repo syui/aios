@@ -3189,6 +3189,37 @@ sysdiff は CI の 800 case の答えが rc3 と版の行のほかは同じ。�
 ふつうのファイルへは aios がえらんだちがい copy-append で書くが、それをソケットや装置にもあてていた (EAGAIN) のを EINVAL に。
 これで 300 case が同じ (tmpfs の種 9001〜9300、op 100 も)。
 
+### Linux 7.4-rc5 に合わせる (2026-12-01)
+
+手本の Linux (`mainline`) が 7.4-rc5 (11 月 29 日) になった。rc4 から rc5 の差分 (git.kernel.org の rawdiff、882 ファイル、
+3.1 MB) のうち、ドライバとほかの CPU と KVM と bpf と trace をのぞいたものを読んだ。aios にかかわるものと、したこと:
+
+- ext4 と generic_perform_write の直しで、手本のまちがい zero-range-eof と efault-extend が消えた (test/fsbugs.c: ext4 は
+  みな ok、tmpfs は tmpfs-extend だけのこる)。efault-extend は ext4 だけ直ると思っていたが、mm/filemap.c の
+  generic_perform_write が、終わりより先への書きこみで入れ物がまったく読めなければ write_begin の前に EFAULT にするように
+  なったので、tmpfs も直った。test/sysdiff.c の linux_bugs から 2 つを外し、CI の答え (test/sysdiff/) を rc5 で作りなおした
+- SO_PEERPIDFD (と SO_PEERPIDFD_THREAD) の getsockopt: 入れ物が 4 より短ければ、pidfd を作る前に EINVAL (Linux の
+  sk_getsockopt_peerpidfd。前は作ってから番号を切ったので、閉じられない fd が残った)。相手がいなくても先に EINVAL。
+  AF_INET の SO_PEERPIDFD も (短ければ EINVAL、でなければ ENODATA)。unix.rs と inet.rs。test/peerpidfd.c に 6 行
+  (rc4 とは AF_UNIX の 4 行がちがう)
+- UDP の bind のぶつかり (Linux の udp_lib_lport_inuse): 重なったものがどちらも SO_REUSEPORT で同じ持ち主のとき、前は
+  それで「ぶつからない」と決めた (あとのぶつかるものを見のがした)。rc5 は、family、IPV6_V6ONLY、SO_REUSEADDR、番地
+  (ワイルドカードでなく、そのもの) がそろったとき (udp_sk_reuseport_match) だけ「ぶつからない」で終わり、そろわなければその
+  ソケットはとばして続ける。127.0.0.1 に SO_REUSEADDR だけ、0.0.0.0 に SO_REUSEADDR と SO_REUSEPORT、それから 127.0.0.1 に
+  SO_REUSEPORT だけで bind すると、rc4 は通り、rc5 は EADDRINUSE。inet.rs の conflicts と reuseport_match。
+  test/reuseport.c (UDP と TCP の 16 の並び。rc4 とは UDP の 4 行がちがう)
+- かわりのないもの: TCP の SYN と SYN-ACK のやりなおしの数の上限 (sysctl を MAX_TCP_SYNCNT (127) まで) と、TCP_DEFER_ACCEPT
+  の秒からやりなおしの数への上限 (255 → 127。aios の TCP_DEFER_ACCEPT はまだ 0 を返すだけ)、EPOLLEXCLUSIVE の起こしかた
+  (WQ_FLAG_POLL_EXCLUSIVE: 起こすのは 1 つで、ほかの exclusive の数に入らない。aios の epoll は EPOLLEXCLUSIVE をまだ
+  知らない: 印を覚えるだけで、待つものをみな起こす。Linux も「1 つ以上」としか約束しない)、
+  ip_fragment の max_size の初期化、shmem の memcg、fork のしくじったときの片づけ、madvise(MADV_FREE) の折りたたみ
+
+たしかめたこと: sysdiff は CI の 800 case が rc4 と版の行のほかは同じ、ただしをしない答え (raw) とふつうの答えも同じ
+(のこる 3 つのまちがいはこの 800 case には出ない)。aios の VM は 800 case が rc5 と同じ (0 differ)。ldiff のテスト
+(test/*.c のうち、頭に Linux とのくらべかたがあるもの 111) を rc4 と rc5 の両方の Linux で動かしてくらべると、ちがったのは
+版を出すもの (chosen)、速さを出すもの (append、appendbench)、rc5 で変わったもの (fsbugs、peerpidfd、reuseport) だけ。
+peerpidfd、reuseport、fsbugs、cgroup、pids は aios も rc5 と同じ。
+
 ### capability の 5 つの組 (2026-11-23)
 
 前の aios の capability は「root (euid 0) ならみな持つ」だけだった (Cred の cap_perm と fs_caps の 2 つの印)。capset(2) は
@@ -3746,8 +3777,8 @@ QEMU の virt で起こして、その中で動かす (/init は test/linux-init
 
 ホームの ext4 (`fs` の既定) と /tmp の tmpfs (`fs: tmp`) の両方で、30 op と、長い並び (`ops: 80`) の種を見る。いまの aios は
 Linux 7.2.11 (最新の安定版) と、ext4 で 500 の種 (30 op) と 3000 の種 (80 op)、tmpfs で 1000 の種 (80 op) のどれもちがわない。
-CI の答え (test/sysdiff/、`test/sysdiff-ci.sh golden mainline`) は 7.4-rc4 のもの (下の「Linux 7.4-rc4 に合わせる」。
-rc1 から rc4 まで、版の行のほかは同じ)。
+CI の答え (test/sysdiff/、`test/sysdiff-ci.sh golden mainline`) は 7.4-rc5 のもの (下の「Linux 7.4-rc5 に合わせる」。
+rc1 から rc5 まで、版の行のほかは同じ)。
 手本を 6.18 (このマシン) から 7.2 にしたときに出たちがいは rename の順だけ: Linux 7 は名前を引いたすぐあと (`__start_renaming`) に
 自分の上や下への rename (EINVAL、ENOTEMPTY) を見るので、`name/` の ENOTDIR より先になった。aios は新しい順に合わせた。
 えらんだちがいを 6 つにしたあとも、どれもちがわない。そのとき見つかった同じファイルの中の sendfile (Linux は読むページの
@@ -4575,16 +4606,25 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 
 | 名前 | Linux のまちがい | ロボットは Linux で |
 |---|---|---|
-| zero-range-eof | (7.4-rc5 の f0872c44e "ext4: skip eof zeroing when the zero range covers the eof block" で直る: rc4 にあてて test/fsbugs.c で確かめた。rc5 の手本で sysdiff -r をして外す) ext4 の fallocate ZERO_RANGE で、範囲がファイルの終わりをこえ、終わりのブロックがもうディスクにあると、そのブロックの中 (ファイルの終わりまで) が 0 にならない。7.2.11 の ext4_alloc_file_blocks が、大きさをのばすときに ext4_block_zero_eof で終わりのブロックの残りを 0 にするが、それが ZERO_RANGE で落としたばかりのページを読みもどす。7.3 にもある。6.18 にはない (delalloc でまだディスクにないブロックなら 0 になる。ロボットの並びではめったに起きず、ブロックにそろった ZERO_RANGE を fsync と fadvise DONTNEED のあとにすると出る) | ZERO_RANGE がうまくいったら、範囲のうちファイルの終わりまでを PUNCH_HOLE で 0 にする |
-| efault-extend | (ext4 は 7.4-rc5 の e5db68ec4 "ext4: do not advance i_size on a buffered write that copied nothing" で直る: rc4 にあてて test/fsbugs.c で確かめた。tmpfs の shmem_write_end はまだなので、rc5 の手本で tmpfs だけにする) ファイルの終わりより先への write / pwrite / pwritev2 がさわれない入れ物で EFAULT になっても、ファイルがその位置まで伸びる (ext4 も tmpfs も: generic_perform_write が write_begin のあとに写し、0 バイトでも write_end が i_size を pos にする) | 6.18、7.2.11、7.3 | なにも書けなかったのだから伸びない (aios はそう) |
 | unix-oob-inq | AF_UNIX の stream で、MSG_OOB の 1 バイトを SO_OOBINLINE なしに読みとばす (ふつうの read や recv が、印のところの OOB の skb を読まずに捨てる) と、FIONREAD (SIOCINQ) の数がそのぶん多いままになる (manage_oob が skb を外して捨てるが、unix_inq_len が使う inq_len を減らさない) | 7.3 と 7.4 | 読めないバイトを数えるのはまちがい (aios は減らす)。読む op の前に印 (SIOCATMARK) にいて、あとで印でなくなったら読みとばした数をソケットごとに覚え、FIONREAD の数から引く (印は両方で) |
 | udp-cork-dst | つないだ UDP で、ほかのあて先へ MSG_MORE でためはじめる (sendto や sendmsg であて先をつけて) と、それを出したあとも、あて先なしの送り (write、send) がつないだ相手でなく、そのためたときのあて先へ行く (udp_sendmsg のつないだものの近道は、経路の覚え (sk_dst_check) があると inet->cork.fl をそのまま使い、cork.fl はためはじめたときのあて先のまま。つなぎなおすまで続く) | 7.4-rc4 | あて先なしの送りは、つないだ相手へ行くのが正しい (connect(2))。UDP のソケットごとに、ためているかと、ためはじめたときのあて先を覚え (両方で)、ためていないときにあて先なしで送る op の前に、あて先がつないだ相手とちがえば、Linux ではつなぎなおして cork.fl を相手にもどす (つなぎなおしは cork.fl を書きかえるだけ) |
 | tmpfs-extend | tmpfs で、写し (mmap) でファイルの終わりの先 (同じページの中) に書いたものが、ファイルを伸ばすと (ftruncate、fallocate、終わりより先への write) そのまま中身になる (shmem_setattr と shmem_write_end はページの終わりの先を 0 にしない。ext4 は pagecache_isize_extended で 0 にする) | 7.2.11 と 7.3 | POSIX は伸ばしたところは 0 と読めると決めている (ftruncate(2)、write(2))。伸ばした op のあとで、前の終わりからそのページの終わり (op が書いたところの手前) までに 0 を書く (aios は ext4 でも tmpfs でも 0) |
 
-`test/fsbugs.c` (`test/ldiff.sh fsbugs @home /tmp`、vm-ctests にも) は、このうちファイルのもの (zero-range-eof、
-efault-extend、tmpfs-extend) を小さく起こす。新しい版の Linux で直ったかを、sysdiff の長い並びを待たずに見るため
-(2026-11-25: 7.4-rc4 はみな出る。7.4-rc5 の ext4 の直し (ext4_for_linus-7.4-rc5) のうち f0872c44e と e5db68ec4 を
-rc4 にあてたものでは ext4 の 5 つが ok、tmpfs の efault-extend と tmpfs-extend はのこる。aios はみな ok)。
+直って外したもの (7.4-rc5 で、2026-12-01。下の「Linux 7.4-rc5 に合わせる」):
+
+- zero-range-eof: ext4 の fallocate ZERO_RANGE で、範囲がファイルの終わりをこえ、終わりのブロックがもうディスクにあると、
+  そのブロックの中 (ファイルの終わりまで) が 0 にならなかった (7.2.11、7.3、7.4-rc4: ext4_alloc_file_blocks の
+  ext4_block_zero_eof が、落としたばかりのページを読みもどす)。7.4-rc5 の f0872c44e "ext4: skip eof zeroing when the zero
+  range covers the eof block" で直った
+- efault-extend: ファイルの終わりより先への write / pwrite / pwritev2 がさわれない入れ物で EFAULT になっても、ファイルが
+  その位置まで伸びた (ext4 も tmpfs も。6.18、7.2.11、7.3、7.4-rc4: generic_perform_write が write_begin のあとに写し、
+  0 バイトでも write_end が i_size を pos にする)。7.4-rc5 で、ext4 は e5db68ec4 "ext4: do not advance i_size on a buffered
+  write that copied nothing"、tmpfs もふくめて mm/filemap.c の generic_perform_write が、終わりより先への書きこみで入れ物が
+  まったく読めなければ write_begin の前に EFAULT にするようになった (ext4 だけ直ると思っていたが、tmpfs も直った)
+
+`test/fsbugs.c` (`test/ldiff.sh fsbugs @home /tmp`、vm-ctests にも) は、ファイルのもの (zero-range-eof、efault-extend、
+tmpfs-extend) を小さく起こす。新しい版の Linux で直ったかを、sysdiff の長い並びを待たずに見るため (2026-11-25: 7.4-rc4 は
+みな出る。2026-12-01: 7.4-rc5 は tmpfs-extend だけ。aios はみな ok)。
 
 #### Linux よりよくできそうなところ (候補)
 

@@ -308,8 +308,6 @@ static const struct {
 static const struct {
     const char *name, *why;
 } linux_bugs[] = {
-    {"zero-range-eof", "ext4 の fallocate ZERO_RANGE で、範囲がファイルの終わりをこえ、終わりのブロックがもうディスクにあると、そのブロックの中 (ファイルの終わりまで) が 0 にならない (7.2.11 と 7.3: ext4_alloc_file_blocks の ext4_block_zero_eof が、落としたばかりのページを読みもどす。6.18 は 0 になる)"},
-    {"efault-extend", "ファイルの終わりより先への書きこみがさわれない入れ物で EFAULT になっても、ファイルがその位置まで伸びる (ext4 も tmpfs も。6.18、7.2.11、7.3: generic_perform_write が write_begin のあとに写し、0 バイトでも write_end (ext4_da_do_write_end、shmem_write_end) が i_size を pos にする)。なにも書けなかったのだから伸びないのが正しい"},
     {"unix-oob-inq", "AF_UNIX の stream で、MSG_OOB の 1 バイトを SO_OOBINLINE なしに読みとばす (ふつうの read や recv が読まずに捨てる) と、FIONREAD の数がそのぶん多いままになる (7.3 と 7.4: manage_oob が skb を外すが inq_len を減らさない)。読めないバイトを数えるのはまちがい"},
     {"udp-cork-dst", "つないだ UDP で、ほかのあて先へ MSG_MORE でためはじめる (sendto や sendmsg であて先をつけて) と、それを出したあとも、あて先なしの送り (write、send) がつないだ相手でなく、そのためたときのあて先へ行く (7.4-rc4: udp_sendmsg のつないだものの近道は、経路の覚え (sk_dst_check) があると inet->cork.fl をそのまま使い、cork.fl はためはじめたときのあて先のまま)。あて先なしの送りは、つないだ相手へ行くのが正しい (connect(2))"},
     {"tmpfs-extend", "tmpfs で、写し (mmap) でファイルの終わりの先 (同じページの中) に書いたものが、ファイルを伸ばすと (ftruncate、fallocate、終わりより先への write) そのまま中身になる (7.2.11 と 7.3: shmem_setattr と shmem_write_end はページの終わりの先を 0 にしない。ext4 は pagecache_isize_extended で 0 にする)。POSIX は、伸ばしたところは 0 と読めると決めている"},
@@ -3701,22 +3699,15 @@ static void exec(int i, const struct op *o) {
         struct statfs sf;
         int reg = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
         int zt = (m & FL_ZERO_RANGE) && reg && fstatfs(fd, &sf) == 0 && sf.f_type == K_TMPFS_MAGIC;
-        // linuxbug zero-range-eof: ext4 の ZERO_RANGE が終わりをこえると、終わりのブロックの中が 0 にならないことがある。
-        // Linux ではそのあと、ファイルの終わりまでを穴にして 0 にする
-        int zb = (m & FL_ZERO_RANGE) && !(m & FL_KEEP_SIZE) && reg && !zt && o->off >= 0 && o->off < st.st_size && o->off + o->len > st.st_size;
         r = syscall(SYS_fallocate, fd, m, (off_t)o->off, (off_t)o->len);
         if (zt && !on_aios && r < 0 && errno == EOPNOTSUPP) {
             r = syscall(SYS_fallocate, fd, FL_PUNCH_HOLE | FL_KEEP_SIZE, (off_t)o->off, (off_t)o->len);
             if (r == 0)
                 r = syscall(SYS_fallocate, fd, m & FL_KEEP_SIZE, (off_t)o->off, (off_t)o->len);
         }
-        if (zb && !on_aios && !raw && r == 0)
-            syscall(SYS_fallocate, fd, FL_PUNCH_HOLE | FL_KEEP_SIZE, (off_t)o->off, (off_t)(st.st_size - o->off));
         ret(r);
         if (zt)
             say(" [chosen zero-range-tmpfs]");
-        if (zb)
-            say(" [linuxbug zero-range-eof]");
         // 穴をあけるほかは、未初期化のブロックをとる
         if (r == 0 && !(m & FL_PUNCH_HOLE))
             fallocated = 1;
@@ -3965,16 +3956,6 @@ static void exec(int i, const struct op *o) {
             if (app && !on_aios)
                 syscall(SYS_fcntl, fd, F_SETFL, fl0 & ~O_APPEND);
         }
-        // linuxbug efault-extend: さわれない入れ物の書きこみ (EFAULT) で Linux はファイルを位置まで伸ばす (終わりより先に
-        // 書くとき)。Linux では伸びたぶんを切りもどす。印は両方で (書く位置が終わりより先で EFAULT なら)
-        struct stat st0;
-        int ef = !rd && o->y == 6 && fstat(fd, &st0) == 0 && S_ISREG(st0.st_mode);
-        long long wpos = -1;
-        if (ef) {
-            int wfl = (int)syscall(SYS_fcntl, fd, F_GETFL);
-            // writev は位置をとらない (o->off は pwritev2 だけのもの)
-            wpos = v2 && o->off >= 0 ? o->off : (wfl >= 0 && (wfl & O_APPEND)) ? (long long)st0.st_size : (long long)lseek(fd, 0, SEEK_CUR);
-        }
         if (o->kind == READV)
             r = syscall(SYS_readv, fd, iov, cnt);
         else if (o->kind == WRITEV)
@@ -3986,12 +3967,6 @@ static void exec(int i, const struct op *o) {
         int e = errno;
         if (app && !on_aios)
             syscall(SYS_fcntl, fd, F_SETFL, fl0);
-        int fixed = ef && r < 0 && e == EFAULT && wpos > (long long)st0.st_size;
-        if (fixed && !on_aios && !raw) {
-            struct stat st1;
-            if (fstat(fd, &st1) == 0 && st1.st_size > st0.st_size)
-                syscall(SYS_ftruncate, fd, (off_t)st0.st_size);
-        }
         // cold: Linux の 1 回めの答えは、先読みが間に合えば中身、でなければ EAGAIN (時間しだい) なので、EAGAIN にそろえる
         // (読んでしまった位置ももどす)。aios は EAGAIN と決まっている (そのときそのページを読んでおく)。
         // そのあと 2 回めを読む: どちらも読める (then)
@@ -4003,8 +3978,6 @@ static void exec(int i, const struct op *o) {
         }
         errno = e;
         ret(r);
-        if (fixed)
-            say(" [linuxbug efault-extend]");
         if (pn)
             say(" [chosen pipe-nowait]");
         if (app && r > 0)

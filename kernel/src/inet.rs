@@ -999,10 +999,28 @@ fn addr_overlap(me: &Me, o: &Inet) -> bool {
     o.family == AF_INET6 && o.rcv6 == me.rcv6
 }
 
+/// UDP の SO_REUSEPORT どうしで、同じ組に入れるほどそろっているか (Linux 7.4-rc5 の udp_sk_reuseport_match: family、
+/// IPV6_V6ONLY、SO_REUSEADDR、番地 (ワイルドカードでなく、そのもの) が同じ。aios は SO_BINDTODEVICE をもたない)
+fn reuseport_match(me: &Me, o: &Inet) -> bool {
+    if me.family != o.family || me.v6only != o.v6only || me.reuse != o.reuse {
+        return false;
+    }
+    if me.family != AF_INET6 {
+        return me.rcv_saddr == o.rcv_saddr;
+    }
+    // ipv6_rcv_saddr_equal (match_wildcard なし): どちらも写した番地なら v4 として、どちらも :: か、同じ番地
+    match (t6(me.rcv6), t6(o.rcv6)) {
+        (T6::Mapped, T6::Mapped) => !o.v6only && me.rcv_saddr == o.rcv_saddr,
+        (T6::Any, T6::Any) => true,
+        _ => me.rcv6 == o.rcv6,
+    }
+}
+
 /// port に bind するとぶつかるか。TCP は Linux の inet_bind_conflict (relax、reuseport_ok): どちらも SO_REUSEADDR で
 /// 相手が listen していなければよい、どちらも SO_REUSEPORT で同じ持ち主 (か相手が TIME_WAIT) ならよい。UDP は
-/// udp_lib_lport_inuse: どちらも SO_REUSEADDR ならよい、新しいものから見て、はじめに重なったものがどちらも
-/// SO_REUSEPORT で同じ持ち主ならよい
+/// udp_lib_lport_inuse: どちらも SO_REUSEADDR ならよい。新しいものから見て、重なったものがどちらも SO_REUSEPORT で
+/// 同じ持ち主なら、そろっていれば (reuseport_match) ぶつからないで終わり、そろわなければそれはとばして続ける (7.4-rc5
+/// から。rc4 までは、はじめに重なったそれだけで決めたので、あとのぶつかるものを見のがした)
 fn conflicts(me: &Me, u: &InetRef, port: u16) -> bool {
     let list = owners(me.net, me.tcp, port);
     if me.tcp {
@@ -1020,7 +1038,13 @@ fn conflicts(me: &Me, u: &InetRef, port: u16) -> bool {
     for o in list.iter().rev().filter(|o| !Rc::ptr_eq(o, u)) {
         let o = o.borrow();
         if (!o.reuse || !me.reuse) && addr_overlap(me, &o) {
-            return !(o.reuseport && me.reuseport && o.uid == me.uid);
+            if o.reuseport && me.reuseport && o.uid == me.uid {
+                if reuseport_match(me, &o) {
+                    return false;
+                }
+                continue;
+            }
+            return true;
         }
     }
     false
@@ -4616,8 +4640,9 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 15 => int(s.reuseport as i64),
                 16 => return Err(-EOPNOTSUPP),
                 // SO_PASSPIDFD、SO_PASSPIDFD_THREAD、SO_PEERPIDFD_THREAD は AF_UNIX だけ。SO_PEERPIDFD は相手の pid がない
-                // (Linux 7.4 の sk_getsockopt)
+                // (Linux 7.4 の sk_getsockopt)。入れ物が 4 より短ければ先に EINVAL (7.4-rc5 の sk_getsockopt_peerpidfd)
                 76 | 86 | 87 => return Err(-EOPNOTSUPP),
+                77 if len < 4 => return Err(crate::why::inval()),
                 77 => return Err(-61),
                 17 => {
                     let mut b = Vec::with_capacity(12);

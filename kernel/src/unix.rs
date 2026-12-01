@@ -2480,15 +2480,17 @@ pub fn getsockopt(u: &UnixRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
         SO_PASSPIDFD_THREAD => int(s.passpidfd_thread as i64),
         SO_PASSRIGHTS => int(s.passrights as i64),
         // 相手 (つないだ、listen した、socketpair を作った人) を指す pidfd を fd の表に入れて、その番号 (Linux の
-        // sk_getsockopt_peerpidfd: 長さは 4 まで。相手がもう片づけられていても作る)
+        // sk_getsockopt_peerpidfd: 長さは 4。4 より短い入れ物は、作る前に EINVAL: 7.4-rc5 から。前は作って番号を
+        // 切ったので、閉じられない fd が残った。相手がもう片づけられていても作る)
         SO_PEERPIDFD | SO_PEERPIDFD_THREAD => {
+            if len < 4 {
+                return Err(crate::why::inval());
+            }
             let Some((pid, _, _, tid)) = s.peercred else { return Err(-ENODATA) };
             drop(s);
             let thread = opt == SO_PEERPIDFD_THREAD;
             let fd = crate::syscall::pidfd_install(if thread { tid } else { pid }, thread, false)?;
-            let mut v = int(fd as i64);
-            v.truncate(len as usize);
-            return Ok(v);
+            return Ok(int(fd as i64));
         }
         SO_ACCEPTCONN => int((s.state == State::Listen) as i64),
         SO_PEEK_OFF => int(s.peek_off as i64),

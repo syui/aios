@@ -232,6 +232,10 @@ int main(void) {
     close(fd);
     fd = peerpidfd("socketpair: SO_PEERPIDFD optlen 8", sp[0], SO_PEERPIDFD, 8);
     close(fd);
+    // 4 より短い入れ物は EINVAL (7.4-rc5 から。前は pidfd を作って番号を切ったので、閉じられない fd が残った)
+    peerpidfd("socketpair: SO_PEERPIDFD optlen 2", sp[0], SO_PEERPIDFD, 2);
+    peerpidfd("socketpair: SO_PEERPIDFD optlen 0", sp[0], SO_PEERPIDFD, 0);
+    peerpidfd("socketpair: SO_PEERPIDFD_THREAD optlen 3", sp[1], SO_PEERPIDFD_THREAD_, 3);
     fd = peerpidfd("socketpair: SO_PEERPIDFD_THREAD", sp[1], SO_PEERPIDFD_THREAD_, 4);
     show_pidfd("  pidfd", fd);
     printf("%-46s %s\n", "  its signal goes to (the creating thread)", signal_hits(fd, t_tid));
@@ -259,6 +263,7 @@ int main(void) {
     int u = socket(AF_UNIX, SOCK_STREAM, 0);
     peerpidfd("unconnected: SO_PEERPIDFD", u, SO_PEERPIDFD, 4);
     peerpidfd("unconnected: SO_PEERPIDFD_THREAD", u, SO_PEERPIDFD_THREAD_, 4);
+    peerpidfd("unconnected: SO_PEERPIDFD optlen 2", u, SO_PEERPIDFD, 2);
     struct sockaddr_un a = {.sun_family = AF_UNIX};
     snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "peerpidfd-%d", getpid());
     socklen_t alen = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(a.sun_path + 1);
@@ -273,6 +278,8 @@ int main(void) {
         char name[64];
         snprintf(name, sizeof name, "%s: SO_PEERPIDFD", n);
         peerpidfd(name, s, SO_PEERPIDFD, 4);
+        snprintf(name, sizeof name, "%s: SO_PEERPIDFD optlen 2", n);
+        peerpidfd(name, s, SO_PEERPIDFD, 2);
         snprintf(name, sizeof name, "%s: SO_PEERPIDFD_THREAD", n);
         peerpidfd(name, s, SO_PEERPIDFD_THREAD_, 4);
         snprintf(name, sizeof name, "%s: SO_PASSPIDFD", n);
