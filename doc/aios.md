@@ -3226,7 +3226,8 @@ sysdiff は CI の 800 case の答えが rc3 と版の行のほかは同じ。�
 たしかめたこと: sysdiff は CI の 800 case が rc4 と版の行のほかは同じ、ただしをしない答え (raw) とふつうの答えも同じ
 (のこる 3 つのまちがいはこの 800 case には出ない)。aios の VM は 800 case が rc5 と同じ (0 differ)。ldiff のテスト
 (test/*.c のうち、頭に Linux とのくらべかたがあるもの 111) を rc4 と rc5 の両方の Linux で動かしてくらべると、ちがったのは
-版を出すもの (chosen)、速さを出すもの (append、appendbench)、rc5 で変わったもの (fsbugs、peerpidfd、reuseport) だけ。
+版を出すもの (chosen)、速さを出すもの (append、appendbench、trunc)、rc5 で変わったもの (fsbugs、peerpidfd、reuseport) だけ
+(sysdiff は引数がいるので上の CI の 800 case で)。
 peerpidfd、reuseport、fsbugs、cgroup、pids は aios も rc5 と同じ。
 
 ### capability の 5 つの組 (2026-11-23)
