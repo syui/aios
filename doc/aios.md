@@ -3210,9 +3210,18 @@ sysdiff は CI の 800 case の答えが rc3 と版の行のほかは同じ。�
   test/reuseport.c (UDP と TCP の 16 の並び。rc4 とは UDP の 4 行がちがう)
 - かわりのないもの: TCP の SYN と SYN-ACK のやりなおしの数の上限 (sysctl を MAX_TCP_SYNCNT (127) まで) と、TCP_DEFER_ACCEPT
   の秒からやりなおしの数への上限 (255 → 127。aios の TCP_DEFER_ACCEPT はまだ 0 を返すだけ)、EPOLLEXCLUSIVE の起こしかた
-  (WQ_FLAG_POLL_EXCLUSIVE: 起こすのは 1 つで、ほかの exclusive の数に入らない。aios の epoll は EPOLLEXCLUSIVE をまだ
-  知らない: 印を覚えるだけで、待つものをみな起こす。Linux も「1 つ以上」としか約束しない)、
+  (WQ_FLAG_POLL_EXCLUSIVE: 起こすのは 1 つで、ほかの exclusive の数に入らない。aios の epoll は待つたびに見て回るので、
+  待つものをみな起こす。Linux も「1 つ以上」としか約束しない)、
   ip_fragment の max_size の初期化、shmem の memcg、fork のしくじったときの片づけ、madvise(MADV_FREE) の折りたたみ
+- 読んでいて見つけた aios の epoll_ctl のたりないところ (rc5 の変わったところではない): EPOLLEXCLUSIVE の決まりがなかった
+  (印を覚えるだけ)。Linux の do_epoll_ctl のとおり、MOD に EPOLLEXCLUSIVE と、EPOLLEXCLUSIVE で入れたものの MOD は EINVAL、
+  epoll の fd を EPOLLEXCLUSIVE で入れるのと、EPOLLIN、EPOLLOUT、EPOLLERR、EPOLLHUP、EPOLLWAKEUP、EPOLLET のほかの印を
+  いっしょにつけるのは EINVAL に。自分を入れるのは ELOOP だったのを EINVAL に。そして、epoll の入れ子の輪を止めていなかった:
+  a に b、b に a を入れられ、a で待つと、a を見て回る途中で b の中の a をもう一度借りて、カーネルが止まった (だれでもできる)。
+  Linux の ep_loop_check と同じく、入れる epoll から下へたどって入れる先にもどれば ELOOP、下の深さと、入れる先の上の深さ
+  (epoll は入れた epoll を覚える) をあわせて EP_MAX_NESTS (4) をこえても ELOOP (見て回る深さもこれでかぎられる)。
+  test/epollctl.c (78 行: EPOLLEXCLUSIVE の 30 の組、自分と epoll を入れる、2 つと 3 つの輪、上から・下から・両方からの
+  入れ子) は rc5 と同じ
 
 たしかめたこと: sysdiff は CI の 800 case が rc4 と版の行のほかは同じ、ただしをしない答え (raw) とふつうの答えも同じ
 (のこる 3 つのまちがいはこの 800 case には出ない)。aios の VM は 800 case が rc5 と同じ (0 differ)。ldiff のテスト

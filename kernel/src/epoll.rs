@@ -26,8 +26,12 @@ const EPOLLHUP: u32 = 0x010;
 const EPOLLRDNORM: u32 = 0x040;
 const EPOLLWRNORM: u32 = 0x100;
 const EPOLLRDHUP: u32 = 0x2000;
+const EPOLLEXCLUSIVE: u32 = 1 << 28;
+const EPOLLWAKEUP: u32 = 1 << 29;
 const EPOLLONESHOT: u32 = 1 << 30;
 const EPOLLET: u32 = 1 << 31;
+/// EPOLLEXCLUSIVE といっしょに使える印 (Linux の EPOLLEXCLUSIVE_OK_BITS)
+const EXCLUSIVE_OK: u32 = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE;
 
 const EPOLL_CTL_ADD: u64 = 1;
 const EPOLL_CTL_DEL: u64 = 2;
@@ -49,6 +53,51 @@ struct Entry {
 pub struct Epoll {
     /// fd 番号 → 登録
     entries: BTreeMap<i32, Entry>,
+    /// この epoll を入れた epoll (上へたどる深さのため。もう入れていないもの、消えたものもまじる: 見るときに確かめる)
+    parents: alloc::vec::Vec<Weak<RefCell<Epoll>>>,
+}
+
+/// epoll の入れ子の深さの上限 (Linux の EP_MAX_NESTS)
+const MAX_NESTS: usize = 4;
+
+/// f が epoll ならその中身
+fn epoll_in(f: &FileRef) -> Option<EpollRef> {
+    f.borrow().kind.ops::<EpollFile>().map(|e| e.0.clone())
+}
+
+/// to から下へ epoll がいくつ重なっているか (Linux の ep_loop_check_proc)。into (入れる先) にもどれば輪、深すぎても
+/// MAX_NESTS + 1
+fn depth_down(to: &EpollRef, into: &EpollRef, depth: usize) -> usize {
+    let Ok(t) = to.try_borrow() else { return MAX_NESTS + 1 };
+    let mut r = 0;
+    for e in t.entries.values() {
+        let Some(c) = e.file.upgrade().and_then(|f| epoll_in(&f)) else { continue };
+        r = if Rc::ptr_eq(&c, into) || depth > MAX_NESTS { MAX_NESTS + 1 } else { r.max(depth_down(&c, into, depth + 1) + 1) };
+        if r > MAX_NESTS {
+            break;
+        }
+    }
+    r
+}
+
+/// ep の上に epoll がいくつ重なっているか (Linux の ep_get_upwards_depth_proc。いまも ep を入れているものだけ)
+fn depth_up(ep: &EpollRef, depth: usize) -> usize {
+    if depth > MAX_NESTS {
+        return MAX_NESTS + 1;
+    }
+    let parents: alloc::vec::Vec<EpollRef> = {
+        let mut b = ep.borrow_mut();
+        b.parents.retain(|w| w.strong_count() > 0);
+        b.parents.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let mut r = 0;
+    for p in parents {
+        let holds = p.try_borrow().is_ok_and(|pb| pb.entries.values().any(|e| e.file.upgrade().and_then(|f| epoll_in(&f)).is_some_and(|c| Rc::ptr_eq(&c, ep))));
+        if holds {
+            r = r.max(depth_up(&p, depth + 1) + 1);
+        }
+    }
+    r
 }
 
 pub type EpollRef = Rc<RefCell<Epoll>>;
@@ -193,8 +242,10 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
     if !pollable(&target.borrow()) {
         return Err(-EPERM);
     }
-    if target.borrow().kind.ops::<EpollFile>().is_some_and(|e| Rc::ptr_eq(&e.0, &ep)) {
-        return Err(-ELOOP);
+    // 自分を入れるのは EINVAL (Linux の do_epoll_ctl の f.file == tf.file。輪になる入れ子は ep_loop_check の ELOOP)
+    let target_ep = target.borrow().kind.ops::<EpollFile>().map(|e| e.0.clone());
+    if target_ep.as_ref().is_some_and(|e| Rc::ptr_eq(e, &ep)) {
+        return Err(crate::why::inval());
     }
     let (events, data) = if op == EPOLL_CTL_DEL {
         (0, 0)
@@ -203,6 +254,23 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
         proc::current().pt().copy_in(&mut b, ev).ok_or(-EFAULT)?;
         (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
     };
+    // EPOLLEXCLUSIVE (Linux の do_epoll_ctl): 入れるときだけ (MOD は EINVAL)。epoll は入れられず (入れ子の exclusive は
+    // ない)、いっしょに使えるのは EXCLUSIVE_OK の印だけ。起こすのは Linux では 1 つ以上で、aios は待つものをみな起こす
+    // (待つたびに見て回るので)
+    if op != EPOLL_CTL_DEL && events & EPOLLEXCLUSIVE != 0 && (op == EPOLL_CTL_MOD || target_ep.is_some() || events & !EXCLUSIVE_OK != 0) {
+        return Err(crate::why::inval());
+    }
+    // epoll を入れるときは輪と深さを見る (Linux の ep_loop_check: 下へも上へも、あわせて MAX_NESTS まで。こえれば ELOOP)。
+    // aios の epoll は待つたびに中を見て回るので、輪があると同じ epoll を二重に借りて止まり、深いと見て回るのが深くなる
+    if op == EPOLL_CTL_ADD
+        && let Some(t) = &target_ep
+    {
+        let down = depth_down(t, &ep, 0);
+        if down > MAX_NESTS || down + 1 + depth_up(&ep, 0) > MAX_NESTS {
+            return Err(-ELOOP);
+        }
+    }
+    let ep_rc = ep.clone();
     let mut ep = ep.borrow_mut();
     let fd = fd as i32;
     // 同じ番号に別のファイルが入っていたら、古い登録は消えたものとみなす
@@ -219,9 +287,16 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
             // epoll は開いたファイルを弱い参照で見る (閉じて落ちたら登録も消える): 棚にしまうと落ちないので、しまわない
             file::no_reuse(&target);
             ep.entries.insert(fd, Entry { file: Rc::downgrade(&target), events, data, last: 0, last_gen: target.borrow().event_gen().wrapping_sub(1) });
+            if let Some(t) = &target_ep {
+                t.borrow_mut().parents.push(Rc::downgrade(&ep_rc));
+            }
         }
         EPOLL_CTL_MOD => {
             let e = ep.entries.get_mut(&fd).ok_or(-ENOENT)?;
+            // EPOLLEXCLUSIVE で入れたものは変えられない (Linux も EINVAL のまま)
+            if e.events & EPOLLEXCLUSIVE != 0 {
+                return Err(crate::why::inval());
+            }
             e.events = events;
             e.data = data;
             e.last = 0;
