@@ -26,8 +26,11 @@
 //   namespace  /proc/PID/cgroup のパスは、読む人の cgroup の namespace の根から (外のものは /../NAME)
 //   /proc/PID/cgroup、/proc/cgroups (controller がないので見出しだけ)、/sys/kernel/cgroup の delegate と features は
 //   procfs と sysfs が、ここのものを見せる
-// まだ: threaded (cgroup.type に threaded を書くと EOPNOTSUPP)、cgroup.events の知らせ (poll と inotify)、v1 の名前つきの木、
-// pids のほかの controller
+//   知らせ     cgroup.events (populated と frozen が変わったとき) と pids.events / pids.events.local (上限に当たったとき):
+//              Linux の kernfs と同じく、開いた口は位置 0 から読むまで poll が POLLPRI | POLLERR も (開いたばかりも)、
+//              inotify にはそのファイルと cgroup のディレクトリへ IN_MODIFY。proc.rs の fork、exit、凍る・とけるが
+//              changed を呼ぶ
+// まだ: threaded (cgroup.type に threaded を書くと EOPNOTSUPP)、v1 の名前つきの木、pids のほかの controller
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -128,6 +131,11 @@ struct Cg {
     subtree_pids: bool,
     /// pids の入れもの (Linux の pids_cgroup の css: 親が +pids しているあいだ。根は持たない (数えない))
     pids: Option<Pids>,
+    /// 知らせの数 (cgroup.events、pids.events、pids.events.local: Linux の kernfs の on->event。1 から)。ほかのファイルは
+    /// いつも 1
+    ev: [u64; 3],
+    /// 前に知らせたときの cgroup.events の (populated, frozen)
+    ev_state: (bool, bool),
     dir: Attr,
     files: [Attr; FILES.len()],
 }
@@ -191,6 +199,8 @@ fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
         dead: false,
         subtree_pids: false,
         pids: None,
+        ev: [1; 3],
+        ev_state: (false, false),
         dir: attr(S_IFDIR | mode, uid, gid),
         files: FILES.map(|(_, m, _)| attr(S_IFREG | m, uid, gid)),
     }
@@ -313,6 +323,75 @@ fn populated(id: u64) -> bool {
     proc::live().any(|p| p.state != State::Unused && p.state != State::Zombie && !p.kthread && ids.contains(&p.cgroup))
 }
 
+// ---- ファイルの知らせ (Linux の cgroup_file_notify と kernfs_notify) ----
+
+const IN_MODIFY: u32 = 0x2;
+
+/// 知らせのあるファイルの数の場所
+fn ev_slot(f: u8) -> Option<usize> {
+    match f {
+        F_EVENTS => Some(0),
+        F_PIDS_EVENTS => Some(1),
+        F_PIDS_EVENTS_LOCAL => Some(2),
+        _ => None,
+    }
+}
+
+/// cgroup のファイルを poll で待つ人の印 (どの知らせでも起こす: 起きた人は poll_mask で見なおす)
+static EV_CHAN: u8 = 0;
+
+fn ev_key() -> usize {
+    &raw const EV_CHAN as usize
+}
+
+/// id のファイル f が変わった: 数を増やして poll で待つ人を起こし、inotify にはそのファイルと cgroup のディレクトリ
+/// (名前つき) に IN_MODIFY (Linux の kernfs_notify と kernfs_notify_workfn。Linux は 20 ms に 1 度にまとめることがある)
+fn notify(id: u64, f: u8) {
+    let Some(s) = ev_slot(f) else { return };
+    let Some(g) = get(id).filter(|g| !g.dead) else { return };
+    g.ev[s] += 1;
+    proc::poll_wake(ev_key());
+    if crate::inotify::active() {
+        let file: InodeRef = Rc::new(CgInode { node: Node::File(id, f) });
+        let dir: InodeRef = Rc::new(CgInode { node: Node::Dir(id) });
+        crate::inotify::dir_event(&dir, FILES[f as usize].0, IN_MODIFY, 0);
+        crate::inotify::self_event(&file, IN_MODIFY);
+    }
+}
+
+/// c の cgroup.events を見なおし、populated か frozen が前に知らせたときから変わっていれば知らせる
+fn events_check(c: u64) {
+    if c == ROOT || get(c).is_none_or(|g| g.dead) {
+        return;
+    }
+    let now = (populated(c), frozen(c));
+    if let Some(g) = get(c)
+        && g.ev_state != now
+    {
+        g.ev_state = now;
+        notify(c, F_EVENTS);
+    }
+}
+
+/// populated か frozen が変わったかもしれない (タスクが入った、出た、終わった、凍った、とけた): id と祖先の cgroup.events
+/// (Linux の cgroup_update_populated と cgroup_update_frozen の cgroup_file_notify)。proc.rs の fork、exit、
+/// freeze_while_frozen から (main.rs が register_cgroup_changed で置く)。根には cgroup.events がない
+pub fn changed(id: u64) {
+    let mut c = id;
+    while c != 0 && c != ROOT {
+        events_check(c);
+        c = get(c).map_or(0, |g| g.parent);
+    }
+}
+
+/// id と子孫と祖先 (cgroup.freeze に書いた: 子孫も凍る・とける)
+fn changed_tree(id: u64) {
+    for c in subtree(id).into_iter().skip(1) {
+        events_check(c);
+    }
+    changed(id);
+}
+
 // ---- threaded のかたち (Linux の cgroup_is_thread_root など。aios に threaded の cgroup はないので、threaded の
 //      controller (pids) を +pids したところだけが thread root になる) ----
 
@@ -410,16 +489,21 @@ fn pids_event(forking: u64, over: u64) {
             crate::println!("cgroup: fork rejected by pids controller in {}", path_from(forking, ROOT));
         }
     }
+    // pids_localevents なら、fork した入れものの 2 つのファイル (どちらも forkfail を見せる) に知らせるだけ
     if PIDS_LOCAL.load(Ordering::Relaxed) {
+        notify(forking, F_PIDS_EVENTS);
+        notify(forking, F_PIDS_EVENTS_LOCAL);
         return;
     }
     if let Some(o) = pids_of(over) {
         o.local_max += 1;
     }
+    notify(over, F_PIDS_EVENTS_LOCAL);
     for c in pids_chain(over) {
         if let Some(p) = pids_of(c) {
             p.ev_max += 1;
         }
+        notify(c, F_PIDS_EVENTS);
     }
 }
 
@@ -744,6 +828,8 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
         }
     }
     sweep();
+    changed(src);
+    changed(dst);
     Ok(())
 }
 
@@ -936,6 +1022,7 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
                 }
                 g.freeze = on;
                 apply_freeze(id);
+                changed_tree(id);
             }
             Ok(())
         }
@@ -1037,6 +1124,24 @@ impl Inode for CgInode {
         true
     }
 
+    /// cgroup のファイルはどれも poll できる (Linux の kernfs_generic_poll): 数は知らせのあるものだけ増え、ほかは 1 の
+    /// まま (開いたばかりの口は 0 なので、読むまで PRI)。消えたもの (rmdir した、-pids した) はいつも PRI と ERR
+    fn poll_event(&self) -> Option<(u64, usize)> {
+        let Node::File(id, f) = self.node else { return None };
+        let ev = match get(id) {
+            Some(g) if !g.dead && file_on(id, f as usize) => ev_slot(f).map_or(1, |s| g.ev[s]),
+            _ => u64::MAX,
+        };
+        Some((ev, ev_key()))
+    }
+
+    /// 位置 0 から読むと印を消す (Linux の kernfs_seq_show)。cgroup.procs と cgroup.threads は 1 行ずつ作るので、
+    /// なにも読めなければ消えない
+    fn poll_seen(&self, off: usize, n: usize) -> bool {
+        let Node::File(_, f) = self.node else { return false };
+        off == 0 && (n > 0 || !matches!(f, F_PROCS | F_THREADS))
+    }
+
     fn truncate(&self, _: usize) -> Result<(), i64> {
         // O_TRUNC で開くのはかまわない (echo PID > cgroup.procs)
         Ok(())
@@ -1111,6 +1216,11 @@ impl Inode for CgInode {
         // 親が +pids していれば、はじめから pids を持つ
         if get(parent).is_some_and(|g| g.subtree_pids) {
             pids_create(id);
+        }
+        // 凍らせている cgroup の中に作ったものは、はじめから凍っている (知らせない: Linux の cgroup_create)
+        let fz = frozen(id);
+        if let Some(g) = get(id) {
+            g.ev_state = (false, fz);
         }
         Ok(Rc::new(CgInode { node: Node::Dir(id) }))
     }

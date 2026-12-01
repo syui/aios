@@ -224,6 +224,10 @@ fn pollable(f: &file::OpenFile) -> bool {
             if ino.meta().is_dir() {
                 return false;
             }
+            // 知らせのあるもの (cgroup のファイル: Linux の kernfs_fop_poll)
+            if ino.poll_event().is_some() {
+                return true;
+            }
             let magic = u64::from_le_bytes(ino.statfs()[0..8].try_into().unwrap());
             magic == PROC_MAGIC || magic == SYSFS_MAGIC
         }

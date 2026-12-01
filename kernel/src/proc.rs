@@ -2555,6 +2555,22 @@ pub fn register_fork_hook(f: ForkHook) {
     FORK_HOOK.set(Some(f));
 }
 
+/// タスクが cgroup に入った・出た (fork、exit) か、凍った・とけた: cgroup.rs の changed (cgroup.events の populated と
+/// frozen を見なおして知らせる: main.rs が置く)。根の cgroup のものは何もしない (根には cgroup.events がない)
+static CG_CHANGED: crate::cell::Early<Option<fn(u64)>> = crate::cell::Early::new(None);
+
+pub fn register_cgroup_changed(f: fn(u64)) {
+    CG_CHANGED.set(Some(f));
+}
+
+fn cgroup_changed(id: u64) {
+    if id != crate::ns::CGROUP_ROOT
+        && let Some(f) = *CG_CHANGED.get()
+    {
+        f(id);
+    }
+}
+
 /// cgroup の pids で数えるタスク (Linux の pids_release までのもの): 片づけていないゾンビの代表はまだ数え、終わった
 /// スレッドと、親を待たずに片づくゾンビ (autoreap) は数えない。カーネルのスレッドは根にいるので数えない
 pub fn pids_counted(p: &Proc) -> bool {
@@ -2621,6 +2637,8 @@ fn exit_status(status: i32) -> ! {
         p.files = None;
         crate::smp::set_user_files(0);
         p.state = State::Zombie;
+        // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
+        cgroup_changed(p.cgroup);
         sched();
         unreachable!("zombie thread ran");
     }
@@ -2660,6 +2678,7 @@ fn exit_status(status: i32) -> ! {
     let _p = crate::debug::span("proc:exit_notify");
     p.xstatus = p.group_exit.unwrap_or(status);
     p.state = State::Zombie;
+    cgroup_changed(p.cgroup);
     // 親は子の並びのつなぎから (表を探さない)。init を起こすのは、ゾンビの子をわたしたときだけ (reparent_kids)
     let parent = match p.sib.parent {
         NONE => find(p.ppid),
@@ -2940,6 +2959,8 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     let _p = crate::debug::span("proc:fork_run");
     make_runnable(child);
     crate::smp::wake_idle_in(1, child.affinity);
+    // 空だった cgroup に入った (cgroup.events の populated)
+    cgroup_changed(child.cgroup);
     drop(_p);
     if vfork {
         // PTRACE_EVENT_VFORK は待つ前に (Linux の kernel_clone: ptrace_event_pid のあとで wait_for_vfork_done)
@@ -3397,10 +3418,19 @@ pub fn freeze_while_frozen() {
     loop {
         let p = current();
         if !p.freezing || p.killed || crate::signal::fatal_pending(p) {
-            p.frozen = false;
+            // とけた (cgroup.events の frozen)
+            if p.frozen {
+                p.frozen = false;
+                cgroup_changed(p.cgroup);
+            }
             return;
         }
-        p.frozen = true;
+        // 凍った (cgroup のみなが凍れば cgroup.events の frozen が 1 に)
+        if !p.frozen {
+            p.frozen = true;
+            cgroup_changed(p.cgroup);
+        }
+        let p = current();
         p.chan = freeze_chan();
         p.state = State::Sleeping;
         wq_enter();

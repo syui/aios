@@ -286,6 +286,8 @@ pub extern "C" fn kmain() -> ! {
     syscall::register_cgroup_fd(cgroup::into_cgroup);
     // fork とスレッドを作る前に pids.max を (cgroup v2 の pids controller)
     proc::register_fork_hook(cgroup::can_fork);
+    // タスクが入った・出た・凍った・とけた: cgroup.events を見なおして知らせる (poll の POLLPRI と inotify)
+    proc::register_cgroup_changed(cgroup::changed);
     // /dev/stdin や /proc/self/fd/N で、名前のないものを開くとき [quirk tty-root-fdlink] (proc の magic link)
     sysfile::register_fd_link(procfs::fd_link_file);
     // ルート: ディスクがあれば (block::mount_root: Linux の mount_root)、なければ initramfs

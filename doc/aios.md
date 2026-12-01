@@ -3364,6 +3364,30 @@ TasksMax、aibox) が fork bomb を止めるのに使う。
   local。同じ VM でくりかえしても同じ)。手本に CGROUP_PIDS を足しても test/cgroup.c は 287 行同じ (/proc/cgroups の
   pids の行と cgroup.stat の nr_subsys_pids が増えた)、listns、pidfdinfo、procpid も同じ
 
+### cgroup のファイルの知らせ (2026-12-01)
+
+todo.json の cgroup ののこりから。systemd は cgroup.events を inotify (IN_MODIFY) で見張り、中が空になった (populated 0)
+ことや凍ったこと (frozen 1) を知る。poll の POLLPRI で待つものもある。Linux の cgroup のファイルは kernfs なので、その
+しくみ (kernfs_notify と kernfs_generic_poll) に合わせた:
+
+- 知らせの数: ファイルごとに 1 から (Linux の kernfs の on->event)。開いた口は、位置 0 から読んだときの数を覚える (開いた
+  ばかりは 0: of->event)。数がちがえば poll は DEFAULT_POLLMASK に POLLPRI と POLLERR も (epoll の EPOLLPRI、select の
+  exceptfds も)。なので、開いたばかりの口は、知らせのないファイル (cgroup.procs など) でも読むまで PRI。cgroup.procs と
+  cgroup.threads は 1 行ずつ作るので、なにも読めなければ消えない (Linux の kernfs_seq_show は行ごと)。位置 0 でない読み
+  (終わりでの read) でも消えない。消えたファイル (rmdir、-pids) はいつも PRI と ERR。vfs の Inode に poll_event と
+  poll_seen を足し、OpenFile が seen_event を持つ。epoll にも入れられる (前はふつうのファイルとして EPERM)
+- 知らせるとき: cgroup.events は populated か frozen が変わった cgroup とその祖先 (Linux の cgroup_update_populated と
+  cgroup_update_frozen)。proc.rs の fork (clone の終わり)、exit (ゾンビになったとき: Linux の cgroup_exit)、
+  freeze_while_frozen (凍った・とけた) が cgroup.rs の changed を呼ぶ (main.rs が register_cgroup_changed で置く。根の
+  cgroup のものは何もしない)。cgroup.procs に書いて移したとき (もとと行き先)、cgroup.freeze に書いたとき (子孫も)。
+  凍らせている中に mkdir したものは、はじめから凍っていて知らせない。pids.events は上限に当たった入れものから上、
+  pids.events.local はそこだけ。pids_localevents なら fork にしくじった入れものの 2 つ
+- inotify: そのファイル (見張っていれば) と cgroup のディレクトリ (名前つき) へ IN_MODIFY。Linux は 20 ms に 1 度に
+  まとめることがある (cgroup_file_notify の CGROUP_FILE_NOTIFY_MIN_INTV)。aios はそのたびに
+- test/cgevents.c (root で: test/ldiff.sh --root cgevents) は Linux 7.4-rc5 と 140 行同じ (populated、epoll と select、
+  frozen、親と子、fork と exit、pids.events と pids_localevents。inotify はとどいたものの名前の順)。cgroup、pids、epoll、
+  epollctl、fasync、pidfdinfo も同じ。まだ: sysfs のファイル (Linux は kernfs なので、開いたばかりは同じく PRI) は前のまま
+
 ### 長い並び (op 150) で見つけた 4 つ (2026-11-23)
 
 sysdiff を 7.4-rc4 で、ext4 の種 10301〜10600 と tmpfs の種 10001〜10300 (どちらも op 150) にのばして見つけたもの:

@@ -137,6 +137,7 @@ pub fn locks() -> &'static dyn FileLocks {
 
 /// poll のビット (Linux と同じ値)
 pub const POLLIN: u32 = 0x1;
+pub const POLLPRI: u32 = 0x2;
 pub const POLLOUT: u32 = 0x4;
 pub const POLLERR: u32 = 0x8;
 pub const POLLHUP: u32 = 0x10;
@@ -467,6 +468,9 @@ pub struct OpenFile {
     pub fown: Option<Rc<crate::fasync::Fown>>,
     /// この open が作ったファイル (F_CREATED_QUERY。Linux の FMODE_CREATED)
     pub created: bool,
+    /// 知らせのあるファイル (Inode::poll_event) で、この口が最後に読んだときの数 (開いたばかりは 0: Linux の kernfs の
+    /// of->event)。ちがえば poll は POLLPRI | POLLERR も
+    pub seen_event: u64,
 }
 
 pub type FileRef = Rc<RefCell<OpenFile>>;
@@ -491,7 +495,7 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
     if let Kind::Inode(ino, _) = &kind {
         ino.opened();
     }
-    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false }))
+    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false, seen_event: 0 }))
 }
 
 /// 閉じたふつうのファイルの棚 (fd の表ごと)。aios のしかけ (Linux にはない): 読むだけで開いた ext4 のふつうのファイルを
@@ -1336,8 +1340,15 @@ impl OpenFile {
             }
             Kind::Inode(ino, path) => {
                 // ext4 のふつうのファイルはページキャッシュを通す (次からロックなしで読めるように)
+                let off = self.offset;
                 let n = if ino.page_cacheable() { crate::vm::read_cached(ino, self.offset, dst)? } else { ino.read_at(self.offset, dst)? };
                 self.offset += n;
+                if !dst.is_empty()
+                    && let Some((ev, _)) = ino.poll_event()
+                    && ino.poll_seen(off, n)
+                {
+                    self.seen_event = ev;
+                }
                 if n > 0 {
                     crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_ACCESS);
                 }
@@ -1498,7 +1509,18 @@ impl OpenFile {
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => p.borrow().generation,
             Kind::Ops(o) => o.event_gen(),
             Kind::Tty(t) | Kind::PtyMaster(t) => t.borrow().generation.get(),
+            Kind::Inode(ino, _) => ino.poll_event().map_or(0, |e| e.0),
             _ => 0,
+        }
+    }
+
+    /// 知らせのあるファイルを位置 off から n バイト読んだ: 印をいまの数に (Linux の kernfs_seq_show の of->event)
+    pub fn poll_read(&mut self, off: usize, n: usize) {
+        if let Kind::Inode(ino, _) = &self.kind
+            && let Some((ev, _)) = ino.poll_event()
+            && ino.poll_seen(off, n)
+        {
+            self.seen_event = ev;
         }
     }
 
@@ -1599,7 +1621,16 @@ impl OpenFile {
                 }
                 m
             }
-            Kind::Inode(..) | Kind::Null | Kind::Zero | Kind::Random => POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM,
+            // 知らせのあるもの (cgroup のファイル): この口で読んでから知らせがあれば (開いたばかりも) PRI と ERR も
+            // (Linux の kernfs_generic_poll)
+            Kind::Inode(ino, _) => {
+                let m = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
+                match ino.poll_event() {
+                    Some((ev, _)) if ev != self.seen_event => m | POLLPRI | POLLERR,
+                    _ => m,
+                }
+            }
+            Kind::Null | Kind::Zero | Kind::Random => POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM,
             Kind::Ops(o) => return o.poll_mask(),
             _ => return None,
         })
@@ -1614,6 +1645,8 @@ impl OpenFile {
             // gmain が 1 秒に何百回も起きていた)
             Kind::PidFd(_) => alloc::vec![proc::pidfd_key()],
             Kind::SeccompNotify(l) => alloc::vec![l.chan()],
+            // 知らせのあるもの (cgroup のファイル) は、知らせたときに起こされる印
+            Kind::Inode(ino, _) if ino.poll_event().is_some() => alloc::vec![ino.poll_event().unwrap().1],
             // いつでも読み書きできる (待たない)
             Kind::Null | Kind::Zero | Kind::Random | Kind::Inode(..) => alloc::vec![],
             Kind::Ops(o) => return o.poll_keys(),

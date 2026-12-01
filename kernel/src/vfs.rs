@@ -298,6 +298,15 @@ pub trait Inode {
     fn add_seals(&self, _seals: u32) -> Result<(), i64> {
         Err(crate::why::inval())
     }
+    /// 知らせの数と、poll で待つ印 (Linux の kernfs の on->event と kernfs_generic_poll: cgroup のファイル)。数が、開いた
+    /// 口で最後に読んだときのもの (開いたばかりなら 0) とちがえば、poll は POLLPRI | POLLERR も。None は知らせのないもの
+    fn poll_event(&self) -> Option<(u64, usize)> {
+        None
+    }
+    /// 位置 off から n バイト読んだら、その口の印をいまの数にするか (Linux の kernfs_seq_show が呼ばれたか)
+    fn poll_seen(&self, off: usize, _n: usize) -> bool {
+        off == 0
+    }
     /// 開いた (open で OpenFile を作った) / 最後の口を閉じた (Linux の f_op->open と release)。数えるもの (efivarfs) だけ
     fn opened(&self) {}
     fn released(&self) {}

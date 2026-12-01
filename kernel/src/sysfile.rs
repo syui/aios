@@ -764,6 +764,10 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         };
+        // 知らせのあるファイル (cgroup) を位置 0 から読んだ: この口の印を消す (Linux の kernfs_seq_show)
+        if !tmp.is_empty() && ino.as_ref().is_some_and(|(i, _)| i.poll_event().is_some()) {
+            f.borrow_mut().poll_read(pos, n);
+        }
         if out(buf + done, &tmp[..n]).is_err() {
             if done == 0 {
                 return Err(-EFAULT);
