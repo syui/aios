@@ -3388,6 +3388,34 @@ todo.json の cgroup ののこりから。systemd は cgroup.events を inotify 
   frozen、親と子、fork と exit、pids.events と pids_localevents。inotify はとどいたものの名前の順)。cgroup、pids、epoll、
   epollctl、fasync、pidfdinfo も同じ。まだ: sysfs のファイル (Linux は kernfs なので、開いたばかりは同じく PRI) は前のまま
 
+### threaded の cgroup (2026-12-02)
+
+todo.json の cgroup ののこりから。cgroup v2 では、ふつうプロセスのスレッドはみな同じ cgroup にいるが、threaded の
+controller (Linux では cpu、cpuset、perf_event、pids) のためには、スレッドを subtree の中にばらばらに置ける (Linux の
+kernel/cgroup/cgroup.c の cgroup_enable_threaded ほか)。前は cgroup.type に threaded を書くと EOPNOTSUPP だった:
+
+- 型: cgroup に dom (Linux の dom_cgrp: threaded なら入っている domain、0 は自分) を持たせた。cgroup.type は threaded、
+  domain invalid (自分か祖先が threaded、または根でない祖先が thread root)、domain threaded (threaded の子がいるか、
+  タスクがいて threaded の controller を子に渡している: thread root)、domain の 4 つ。threaded の中に作ったものと、
+  thread root の domain の子は domain invalid (threaded にすれば使える)
+- threaded にする: cgroup.type に "threaded" (前後の空白はよい。ほかの言葉は EINVAL、もう一度は何もしない、domain には
+  戻せない)。中にプロセスがいる、親の domain が domain invalid か、中のものがいる domain の子を持つ (Linux の
+  cgroup_can_be_thread_root。根は mixable なのでかまわない) なら EOPNOTSUPP。thread root そのものも threaded にできて、
+  そのときは threaded の子孫もいっしょに新しい domain へ。threaded の子をみな消すと thread root は domain に戻る
+- 移す: cgroup.threads は同じ domain の中だけ (ほかは EOPNOTSUPP)。行き先の domain が domain invalid なら EOPNOTSUPP、
+  threaded の行き先は no internal process を見ない (Linux の cgroup_migrate_vet_dst)。CLONE_INTO_CGROUP も同じ。
+  threaded のスレッドが作ったスレッドや fork した子はそこに生まれる
+- プロセスは domain のもの: domain の cgroup.procs は threaded の子孫にいるプロセスも見せる (Linux の
+  CSS_TASK_ITER_THREADED)。threaded の cgroup.procs は読むと EOPNOTSUPP だが、書くとプロセスのスレッドをみなそこへ。
+  cgroup.kill は threaded では EOPNOTSUPP
+- pids: threaded の cgroup にもスレッドがいるまま +pids できる。domain invalid には EOPNOTSUPP
+  (cgroup_vet_subtree_control_enable)。スレッドがばらばらにいるプロセスを移すとき、pids.peak は Linux の pids_can_attach
+  のとおり 1 つずつ: もとの cgroup (css_set) がリーダーからスレッドの順に出てきた順のまとまりで数え、どのタスクも
+  pids の入れものが変わらなければ数えない (Linux はそのとき pids の can_attach を呼ばない)。前は「もとは 1 つ」として
+  いた
+- test/threaded.c (root で: test/ldiff.sh --root threaded) は Linux 7.4-rc5 と 197 行同じ (くりかえしても)。cgroup、
+  pids、cgevents も同じ
+
 ### 長い並び (op 150) で見つけた 4 つ (2026-11-23)
 
 sysdiff を 7.4-rc4 で、ext4 の種 10301〜10600 と tmpfs の種 10001〜10300 (どちらも op 150) にのばして見つけたもの:

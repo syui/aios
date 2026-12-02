@@ -7,7 +7,7 @@
 //              の根。はじめてかぶせるまで /proc/PID/cgroup は空 (Linux の cgrp_dfl_visible)
 //   ファイル   cgroup.procs と cgroup.threads (書いて移す)、cgroup.controllers と cgroup.subtree_control (controller は
 //              pids だけ)、cgroup.max.depth と cgroup.max.descendants (mkdir の上限: EAGAIN)、cgroup.stat、cgroup.type
-//              (domain、domain threaded、domain invalid)、cgroup.events (populated と frozen)、cgroup.freeze (1 で中と
+//              (domain、domain threaded、domain invalid、threaded)、cgroup.events (populated と frozen)、cgroup.freeze (1 で中と
 //              子孫を凍らせる: シグナルの道でとけるか SIGKILL まで眠る。proc.rs の freeze_while_frozen)、cgroup.kill
 //              (中のみなに SIGKILL)、cgroup.stat.local、cpu.stat (走った時間) と cpu.stat.local。根には type、events、
 //              freeze、kill、stat.local、pids.* がない
@@ -16,13 +16,19 @@
 //              スレッドを作るときに、いる (CLONE_INTO_CGROUP なら行き先の) cgroup から根の手前まで、どこかで pids.max を
 //              こえれば EAGAIN (proc.rs の clone が can_fork を呼ぶ)。移すときは上限を見ない。pids は threaded の
 //              controller なので、中にプロセスがいても +pids できる (子に中のものがいなければ)。そのときその cgroup は
-//              domain threaded になり、子は domain invalid (移せない: EOPNOTSUPP)
+//              domain threaded になり、子は domain invalid (移せない: EOPNOTSUPP)。threaded の cgroup にも +pids できる
+//   threaded   cgroup.type に threaded を書くと、親の domain (thread root: domain threaded) に入る (戻せない)。中にプロセス
+//              がいる、親の domain が domain invalid か、中のものがいる domain の子を持つなら EOPNOTSUPP (根はかまわない:
+//              mixable)。threaded の subtree の中ではスレッドをばらばらに置ける (cgroup.threads に書く。ほかの domain へは
+//              EOPNOTSUPP)。プロセスはみな domain のもの: domain の cgroup.procs は subtree のプロセスを見せ、threaded の
+//              cgroup.procs は読めない (EOPNOTSUPP。書くとプロセスのスレッドをみなそこへ)、cgroup.kill は EOPNOTSUPP。
+//              threaded の中に作ったものと、thread root の domain の子は domain invalid
 //   mkdir      子の cgroup (名前に改行は EINVAL)。持ち主は作った人 (fsuid)、許しは mode のまま。ファイルは 0644 か 0444
 //              (kill は 0200)。chmod と chown はできる (任せる: delegate)。ファイルは作れない (EACCES)、名前は変えられ
 //              ない (EPERM)。rmdir は中にプロセスか子の cgroup があれば EBUSY
 //   移す       cgroup.procs に pid (0 は自分、スレッドの番号ならそのプロセス) を書く: もとと行き先の共通の祖先の
-//              cgroup.procs に書けなければ EACCES (Linux の cgroup_procs_write_permission)。cgroup.threads は domain の
-//              cgroup どうしでは移せない (EOPNOTSUPP)
+//              cgroup.procs に書けなければ EACCES (Linux の cgroup_procs_write_permission)。cgroup.threads は同じ domain
+//              の中だけ (EOPNOTSUPP)
 //   namespace  /proc/PID/cgroup のパスは、読む人の cgroup の namespace の根から (外のものは /../NAME)
 //   /proc/PID/cgroup、/proc/cgroups (controller がないので見出しだけ)、/sys/kernel/cgroup の delegate と features は
 //   procfs と sysfs が、ここのものを見せる
@@ -30,7 +36,7 @@
 //              Linux の kernfs と同じく、開いた口は位置 0 から読むまで poll が POLLPRI | POLLERR も (開いたばかりも)、
 //              inotify にはそのファイルと cgroup のディレクトリへ IN_MODIFY。proc.rs の fork、exit、凍る・とけるが
 //              changed を呼ぶ
-// まだ: threaded (cgroup.type に threaded を書くと EOPNOTSUPP)、v1 の名前つきの木、pids のほかの controller
+// まだ: v1 の名前つきの木、pids のほかの controller
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -129,6 +135,8 @@ struct Cg {
     dead: bool,
     /// cgroup.subtree_control の pids (子が pids を持つ)
     subtree_pids: bool,
+    /// threaded なら入っている domain (thread root。Linux の dom_cgrp)。0 は domain (dom_cgrp が自分)
+    dom: u64,
     /// pids の入れもの (Linux の pids_cgroup の css: 親が +pids しているあいだ。根は持たない (数えない))
     pids: Option<Pids>,
     /// 知らせの数 (cgroup.events、pids.events、pids.events.local: Linux の kernfs の on->event。1 から)。ほかのファイルは
@@ -198,6 +206,7 @@ fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
         frozen_ns: 0,
         dead: false,
         subtree_pids: false,
+        dom: 0,
         pids: None,
         ev: [1; 3],
         ev_state: (false, false),
@@ -392,29 +401,47 @@ fn changed_tree(id: u64) {
     changed(id);
 }
 
-// ---- threaded のかたち (Linux の cgroup_is_thread_root など。aios に threaded の cgroup はないので、threaded の
-//      controller (pids) を +pids したところだけが thread root になる) ----
+// ---- threaded のかたち (Linux の cgroup_is_threaded、cgroup_is_thread_root など) ----
+
+/// threaded (Linux の cgroup_is_threaded: dom_cgrp が自分でない)
+fn threaded(id: u64) -> bool {
+    get(id).is_some_and(|g| g.dom != 0)
+}
+
+/// id の domain (Linux の dom_cgrp: threaded なら thread root、そうでなければ自分)
+fn dom(id: u64) -> u64 {
+    get(id).map_or(id, |g| if g.dom == 0 { id } else { g.dom })
+}
 
 /// id そのものに (ゾンビでない) タスクがいる (Linux の cgroup_has_tasks)
 fn has_tasks(id: u64) -> bool {
     proc::live().any(|p| p.state != State::Unused && p.state != State::Zombie && !p.kthread && p.cgroup == id)
 }
 
-/// 中のものがいる子の数 (Linux の nr_populated_domain_children)
-fn populated_kids(id: u64) -> usize {
-    get(id).map_or(0, |g| g.kids.iter().filter(|&&k| populated(k)).count())
+/// 中のものがいる domain の子 (threaded でない子) がある (Linux の nr_populated_domain_children)
+fn populated_domain_kids(id: u64) -> bool {
+    get(id).is_some_and(|g| g.kids.iter().any(|&k| !threaded(k) && populated(k)))
 }
 
-/// タスクがいて threaded の controller を子に渡している (Linux の cgroup_is_thread_root: domain threaded)
+/// threaded の subtree の根 (Linux の cgroup_is_thread_root: domain threaded): threaded の子がいるか、タスクがいて
+/// threaded の controller を子に渡している domain
 fn thread_root(id: u64) -> bool {
-    get(id).is_some_and(|g| g.subtree_pids) && has_tasks(id)
+    let Some(g) = get(id) else { return false };
+    if g.dom != 0 {
+        return false;
+    }
+    g.kids.iter().any(|&k| threaded(k)) || (g.subtree_pids && has_tasks(id))
 }
 
-/// 祖先 (根はのぞく: mixable) に thread root がない (Linux の cgroup_is_valid_domain。あれば domain invalid)
+/// タスクを持てる domain (Linux の cgroup_is_valid_domain): 自分が threaded でなく、祖先が threaded でも thread root
+/// でもない (根は mixable なので thread root でもよい)。でなければ domain invalid
 fn valid_domain(id: u64) -> bool {
+    if threaded(id) {
+        return false;
+    }
     let mut c = get(id).map_or(0, |g| g.parent);
     while c != 0 && c != ROOT {
-        if thread_root(c) {
+        if thread_root(c) || threaded(c) {
             return false;
         }
         c = get(c).map_or(0, |g| g.parent);
@@ -422,22 +449,45 @@ fn valid_domain(id: u64) -> bool {
     true
 }
 
-/// thread root になれる (Linux の cgroup_can_be_thread_root: 根か、中のものがいる子がない)
+/// thread root になれる (Linux の cgroup_can_be_thread_root): 根 (mixable) か、threaded でなく、中のものがいる domain
+/// の子がない (domain の controller はないので、それは見なくてよい)
 fn can_be_thread_root(id: u64) -> bool {
-    id == ROOT || populated_kids(id) == 0
+    id == ROOT || (!threaded(id) && !populated_domain_kids(id))
 }
 
-/// 移す・CLONE_INTO_CGROUP の行き先 (Linux の cgroup_migrate_vet_dst): domain invalid は EOPNOTSUPP、子に中のものが
-/// いて controller を子に渡しているところは EBUSY (no internal process)
+/// 移す・CLONE_INTO_CGROUP の行き先 (Linux の cgroup_migrate_vet_dst): domain が domain invalid なら EOPNOTSUPP、
+/// thread root になれるものと threaded はよい、そのほかで controller を子に渡しているところは EBUSY (no internal
+/// process)
 fn vet_dst(dst: u64) -> Result<(), i64> {
-    if !valid_domain(dst) {
+    if !valid_domain(dom(dst)) {
         return Err(-EOPNOTSUPP);
     }
-    if can_be_thread_root(dst) {
+    if can_be_thread_root(dst) || threaded(dst) {
         return Ok(());
     }
     if get(dst).is_some_and(|g| g.subtree_pids) {
         return Err(-EBUSY);
+    }
+    Ok(())
+}
+
+/// cgroup.type に threaded (Linux の cgroup_enable_threaded): 親の domain に入る。中にプロセスがいれば EOPNOTSUPP、
+/// 親の domain が domain invalid か thread root になれなければ EOPNOTSUPP。threaded の子孫もいっしょに新しい domain へ
+fn enable_threaded(id: u64) -> Result<(), i64> {
+    if threaded(id) {
+        return Ok(());
+    }
+    if populated(id) {
+        return Err(-EOPNOTSUPP);
+    }
+    let d = dom(get(id).map_or(ROOT, |g| g.parent));
+    if !valid_domain(d) || !can_be_thread_root(d) {
+        return Err(-EOPNOTSUPP);
+    }
+    for c in subtree(id).into_iter().filter(|&c| c == id || threaded(c)) {
+        if let Some(g) = get(c) {
+            g.dom = d;
+        }
     }
     Ok(())
 }
@@ -523,17 +573,24 @@ pub fn can_fork(target: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// n 個のタスクを src の入れものから dst の入れものへ移す前の peak (Linux の pids_can_attach: 1 つずつ行き先から上に
-/// 足し、もとから上を引く。共通の祖先は 1 つ多い時がある)
-fn migrate_peaks(src: u64, dst: u64, n: i64) {
-    if src == dst || n == 0 {
+/// タスクを移す前の peak (Linux の pids_can_attach): srcs は移るタスクのもとの入れもの (1 つずつ)、dst は行き先の
+/// 入れもの。どのタスクも入れものが変わらなければなにもしない (Linux は pids の can_attach を呼ばない)。そうでなければ
+/// 1 つずつ行き先から上に足し、もとから上を引く (共通の祖先は 1 つ多い時がある)
+fn migrate_peaks(srcs: &[u64], dst: u64) {
+    if srcs.iter().all(|&s| s == dst) {
         return;
     }
-    let old = pids_chain(src);
-    for q in pids_chain(dst) {
-        let c = count(q);
-        if let Some(p) = pids_of(q) {
-            p.peak = p.peak.max(if old.contains(&q) { c + 1 } else { c + n });
+    let mut cur: Vec<(u64, i64)> = pids_chain(dst).into_iter().map(|q| (q, count(q))).collect();
+    for &s in srcs {
+        let old = pids_chain(s);
+        for (q, c) in cur.iter_mut() {
+            *c += 1;
+            if let Some(p) = pids_of(*q) {
+                p.peak = p.peak.max(*c);
+            }
+            if old.contains(q) {
+                *c -= 1;
+            }
         }
     }
 }
@@ -571,14 +628,14 @@ fn pids_destroy(id: u64) {
         return;
     }
     let parent = g.parent;
-    migrate_peaks(id, eff(parent), count(id));
+    migrate_peaks(&alloc::vec![id; count(id) as usize], eff(parent));
     get(id).unwrap().pids = None;
 }
 
 /// cgroup.subtree_control に書く (Linux の cgroup_subtree_control_write): "+pids" と "-pids" を空白で並べる (あとの
 /// ものが勝つ)。ほかの名前や +/- のないものは EINVAL、使えない (親が渡していない) ものを + は ENOENT、子が +pids
-/// しているのに - は EBUSY。+ は cgroup_vet_subtree_control_enable: domain invalid は EOPNOTSUPP、根でなく、子に中の
-/// ものがいて、自分にもタスクがいれば EBUSY
+/// しているのに - は EBUSY。+ は cgroup_vet_subtree_control_enable: domain が domain invalid なら EOPNOTSUPP、根と
+/// threaded と thread root になれるもの (pids は threaded の controller) はよく、そのほかでタスクがいれば EBUSY
 fn subtree_write(id: u64, text: &str) -> Result<(), i64> {
     let mut want: Option<bool> = None;
     for tok in text.trim().split(' ').filter(|t| !t.is_empty()) {
@@ -602,10 +659,10 @@ fn subtree_write(id: u64, text: &str) -> Result<(), i64> {
         if id != ROOT && !get(parent).is_some_and(|p| p.subtree_pids) {
             return Err(-ENOENT);
         }
-        if !valid_domain(id) {
+        if !valid_domain(dom(id)) {
             return Err(-EOPNOTSUPP);
         }
-        if id != ROOT && !can_be_thread_root(id) && has_tasks(id) {
+        if id != ROOT && !can_be_thread_root(id) && !threaded(id) && has_tasks(id) {
             return Err(-EBUSY);
         }
     } else if g.kids.iter().any(|&k| get(k).is_some_and(|c| !c.dead && c.subtree_pids)) {
@@ -745,7 +802,7 @@ pub fn mount_v1(_data: &str) -> Result<InodeRef, i64> {
 
 /// いまの人が src から dst へ移してよいか (Linux の cgroup_attach_permissions): 共通の祖先の cgroup.procs に書けるか
 /// (EACCES)、nsdelegate なら両方が自分の namespace の中か (ENOENT)、行き先がタスクを持てるか (vet_dst: EOPNOTSUPP か
-/// EBUSY)、スレッドだけなら同じ domain か (EOPNOTSUPP)
+/// EBUSY)、スレッドだけなら同じ domain (threaded の subtree) の中か (EOPNOTSUPP)
 fn may_attach(src: u64, dst: u64, threadgroup: bool) -> Result<(), i64> {
     let com = common(src, dst);
     let a = get(com).ok_or(-ENOENT)?.files[F_PROCS as usize];
@@ -757,7 +814,7 @@ fn may_attach(src: u64, dst: u64, threadgroup: bool) -> Result<(), i64> {
         }
     }
     vet_dst(dst)?;
-    if !threadgroup && src != dst {
+    if !threadgroup && dom(src) != dom(dst) {
         return Err(-EOPNOTSUPP);
     }
     Ok(())
@@ -818,9 +875,19 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
     // いれば凍らせ、そうでなければとかす (Linux の cgroup_freezer_migrate_task)
     let on = freezing(dst);
     let pick = |p: &proc::Proc| (if threadgroup { p.tgid == tgid } else { p.pid == tid }) && p.state != State::Unused && p.state != State::Zombie;
-    // pids の数は移るものについていく (上限は見ない。peak は Linux の pids_can_attach のとおり)
-    let n = proc::live().filter(|p| pick(p)).count() as i64;
-    migrate_peaks(eff(src), eff(dst), n);
+    // pids の数は移るものについていく (上限は見ない。peak は Linux の pids_can_attach のとおり)。スレッドは threaded の
+    // subtree の中で、ちがう cgroup にいることがある。もう行き先にいるものは移らない
+    // Linux はリーダーからスレッドの順にたどり、もとの cgroup (css_set) が出てきた順のまとまりごとに数える
+    let mut ts: Vec<(bool, u32, u64)> = proc::live().filter(|p| pick(p) && p.cgroup != dst).map(|p| (!p.is_leader(), p.pid, p.cgroup)).collect();
+    ts.sort_unstable();
+    let mut from: Vec<u64> = Vec::new();
+    for &(_, _, c) in &ts {
+        if !from.contains(&c) {
+            from.push(c);
+        }
+    }
+    let srcs: Vec<u64> = from.iter().flat_map(|&c| core::iter::repeat_n(eff(c), ts.iter().filter(|t| t.2 == c).count())).collect();
+    migrate_peaks(&srcs, eff(dst));
     for p in proc::live() {
         if pick(p) {
             p.cgroup = dst;
@@ -829,6 +896,9 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
     }
     sweep();
     changed(src);
+    for c in from {
+        changed(c);
+    }
     changed(dst);
     Ok(())
 }
@@ -903,8 +973,10 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
     let pids = || g.pids.ok_or(-ENODEV);
     let local = PIDS_LOCAL.load(Ordering::Relaxed);
     Ok(match f {
-        // Linux の cgroup_type_show (threaded の cgroup はまだないので、そのほかの 3 つ)
-        F_TYPE => String::from(if !valid_domain(id) {
+        // Linux の cgroup_type_show
+        F_TYPE => String::from(if threaded(id) {
+            "threaded\n"
+        } else if !valid_domain(id) {
             "domain invalid\n"
         } else if thread_root(id) {
             "domain threaded\n"
@@ -931,9 +1003,12 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
             let p = pids()?;
             events_text(if local { p.forkfail } else { p.local_max })
         }
+        // threaded の cgroup.procs は読めない (Linux の cgroup_procs_start: プロセスはみな domain のもの)。domain の
+        // cgroup.procs は threaded の子孫にいるプロセスも (Linux の CSS_TASK_ITER_THREADED)
+        F_PROCS if g.dom != 0 => return Err(-EOPNOTSUPP),
         F_PROCS | F_THREADS => {
             let mut v: Vec<u32> = proc::live()
-                .filter(|p| p.state != State::Unused && !p.kthread && p.cgroup == id)
+                .filter(|p| p.state != State::Unused && !p.kthread && (if f == F_PROCS { dom(p.cgroup) == id } else { p.cgroup == id }))
                 .filter(|p| if f == F_PROCS { p.is_leader() && (p.state != State::Zombie || proc::threads_of(p.tgid).iter().any(|t| t.state != State::Zombie)) } else { p.state != State::Zombie })
                 .map(|p| crate::ns::local_or_0(p.pid))
                 .collect();
@@ -1000,12 +1075,12 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
             }
             Ok(())
         }
-        // threaded だけを受ける (まだない)
+        // threaded だけを受ける (Linux の cgroup_type_write: domain には戻せない)
         F_TYPE => {
             if text.trim() != "threaded" {
                 return Err(crate::why::inval());
             }
-            Err(-EOPNOTSUPP)
+            enable_threaded(id)
         }
         F_FREEZE => {
             let v = kstrtoint(text.trim()).ok_or_else(crate::why::inval)?;
@@ -1030,6 +1105,10 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
             let v = kstrtoint(text.trim()).ok_or_else(crate::why::inval)?;
             if v != 1 {
                 return Err(-ERANGE);
+            }
+            // プロセスごとのものなので、threaded では EOPNOTSUPP (Linux の cgroup_kill_write)
+            if g.dom != 0 {
+                return Err(-EOPNOTSUPP);
             }
             kill(id);
             Ok(())
