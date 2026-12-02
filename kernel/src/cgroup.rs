@@ -1,12 +1,13 @@
-// cgroup v2 の核 (Linux の kernel/cgroup/cgroup.c) と pids controller (kernel/cgroup/pids.c): 手本の test/linux.config の
-// CGROUPS と CGROUP_PIDS
+// cgroup v2 の核 (Linux の kernel/cgroup/cgroup.c) と pids controller (kernel/cgroup/pids.c) と cpu controller
+// (kernel/sched の CGROUP_SCHED): 手本の test/linux.config の CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、
+// CFS_BANDWIDTH
 //
 //   木         ディレクトリの木 1 つ (根の番号は 1)。プロセスのいるところは Proc の cgroup (番号: ディレクトリの ino と
 //              同じ。Linux の cgroup_id)。fork とスレッドは親のところ、clone3 の CLONE_INTO_CGROUP ならその fd のところ
 //   cgroup2    mount -t cgroup2 (分けあう 1 つのファイルシステム: 同じところにもう一度は EBUSY)。根は cgroup の namespace
 //              の根。はじめてかぶせるまで /proc/PID/cgroup は空 (Linux の cgrp_dfl_visible)
 //   ファイル   cgroup.procs と cgroup.threads (書いて移す)、cgroup.controllers と cgroup.subtree_control (controller は
-//              pids だけ)、cgroup.max.depth と cgroup.max.descendants (mkdir の上限: EAGAIN)、cgroup.stat、cgroup.type
+//              cpu と pids)、cgroup.max.depth と cgroup.max.descendants (mkdir の上限: EAGAIN)、cgroup.stat、cgroup.type
 //              (domain、domain threaded、domain invalid、threaded)、cgroup.events (populated と frozen)、cgroup.freeze (1 で中と
 //              子孫を凍らせる: シグナルの道でとけるか SIGKILL まで眠る。proc.rs の freeze_while_frozen)、cgroup.kill
 //              (中のみなに SIGKILL)、cgroup.stat.local、cpu.stat (走った時間) と cpu.stat.local。根には type、events、
@@ -36,7 +37,14 @@
 //              Linux の kernfs と同じく、開いた口は位置 0 から読むまで poll が POLLPRI | POLLERR も (開いたばかりも)、
 //              inotify にはそのファイルと cgroup のディレクトリへ IN_MODIFY。proc.rs の fork、exit、凍る・とけるが
 //              changed を呼ぶ
-// まだ: v1 の名前つきの木、pids のほかの controller
+//   cpu        親の cgroup.subtree_control に +cpu で、子に cpu.weight (1〜10000: Linux の shares の 1024 が 100)、
+//              cpu.weight.nice、cpu.idle (重み 3)、cpu.max (quota と期間)、cpu.max.burst。cpu.stat に nr_periods ほか (根も)。
+//              重み: proc.rs の account_tick が tick ごとに cpu_tick を呼び、スレッドの重みに、根の手前までの入れものの
+//              取り分 (入れものの重み / その中の走れるものの重みの和) をかける (recent はその重みで増える)。上限: 走った時間を
+//              上限のある入れもの (祖先も) につけ、5 ms ずつ借りて、借りられなければ止める (pick が選ばない)。期間の終わり
+//              (cpu_period_tick: cpu0 の tick) に quota を足してとく。Linux の CFS_BANDWIDTH と同じかたちを、CPU ごとでなく
+//              1 つの runqueue で
+// まだ: v1 の名前つきの木、memory と io の controller
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -63,7 +71,7 @@ pub const ROOT: u64 = crate::ns::CGROUP_ROOT;
 const PIDS_MAX: i64 = 4 * 1024 * 1024 + 1;
 
 /// ファイル (名前、許し、根にもあるか)。Linux の cgroup_base_files の順と、pids の pids_files (pids を持つ cgroup だけ)
-const FILES: [(&str, u32, bool); 19] = [
+const FILES: [(&str, u32, bool); 24] = [
     ("cgroup.type", 0o644, false),
     ("cgroup.procs", 0o644, true),
     ("cgroup.threads", 0o644, true),
@@ -78,6 +86,11 @@ const FILES: [(&str, u32, bool); 19] = [
     ("cgroup.kill", 0o200, false),
     ("cpu.stat", 0o444, true),
     ("cpu.stat.local", 0o444, true),
+    ("cpu.weight", 0o644, false),
+    ("cpu.weight.nice", 0o644, false),
+    ("cpu.idle", 0o644, false),
+    ("cpu.max", 0o644, false),
+    ("cpu.max.burst", 0o644, false),
     ("pids.max", 0o644, false),
     ("pids.current", 0o444, false),
     ("pids.peak", 0o444, false),
@@ -98,11 +111,27 @@ const F_FREEZE: u8 = 10;
 const F_KILL: u8 = 11;
 const F_CPU_STAT: u8 = 12;
 const F_CPU_STAT_LOCAL: u8 = 13;
-const F_PIDS_MAX: u8 = 14;
-const F_PIDS_CURRENT: u8 = 15;
-const F_PIDS_PEAK: u8 = 16;
-const F_PIDS_EVENTS: u8 = 17;
-const F_PIDS_EVENTS_LOCAL: u8 = 18;
+const F_CPU_WEIGHT: u8 = 14;
+const F_CPU_NICE: u8 = 15;
+const F_CPU_IDLE: u8 = 16;
+const F_CPU_MAX: u8 = 17;
+const F_CPU_BURST: u8 = 18;
+const F_PIDS_MAX: u8 = 19;
+const F_PIDS_CURRENT: u8 = 20;
+const F_PIDS_PEAK: u8 = 21;
+const F_PIDS_EVENTS: u8 = 22;
+const F_PIDS_EVENTS_LOCAL: u8 = 23;
+
+/// controller (Linux の ssid の順: cgroup.controllers に出す順)。どちらも threaded の controller
+const C_CPU: u8 = 1;
+const C_PIDS: u8 = 2;
+const CONTROLLERS: [(&str, u8); 2] = [("cpu", C_CPU), ("pids", C_PIDS)];
+
+/// controller の名前を空白で並べる (Linux の cgroup_print_ss_mask: なければ改行もない)
+fn mask_text(m: u8) -> String {
+    let v: Vec<&str> = CONTROLLERS.iter().filter(|c| m & c.1 != 0).map(|c| c.0).collect();
+    if v.is_empty() { String::new() } else { format!("{}\n", v.join(" ")) }
+}
 /// cgroup ごとの番号の幅 (ディレクトリと、そのあとにファイルの ino)
 const STRIDE: u64 = 32;
 
@@ -133,12 +162,14 @@ struct Cg {
     frozen_ns: u64,
     /// rmdir したもの (まだプロセス (ゾンビ) が指しているあいだだけ残す: /proc/PID/cgroup の " (deleted)")
     dead: bool,
-    /// cgroup.subtree_control の pids (子が pids を持つ)
-    subtree_pids: bool,
+    /// cgroup.subtree_control (C_CPU と C_PIDS: 子がその入れものを持つ)
+    subtree: u8,
     /// threaded なら入っている domain (thread root。Linux の dom_cgrp)。0 は domain (dom_cgrp が自分)
     dom: u64,
     /// pids の入れもの (Linux の pids_cgroup の css: 親が +pids しているあいだ。根は持たない (数えない))
     pids: Option<Pids>,
+    /// cpu の入れもの (Linux の task_group: 親が +cpu しているあいだ。根のものは持たない)
+    cpu: Option<CpuCg>,
     /// 知らせの数 (cgroup.events、pids.events、pids.events.local: Linux の kernfs の on->event。1 から)。ほかのファイルは
     /// いつも 1
     ev: [u64; 3],
@@ -205,9 +236,10 @@ fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
         freeze_at: 0,
         frozen_ns: 0,
         dead: false,
-        subtree_pids: false,
+        subtree: 0,
         dom: 0,
         pids: None,
+        cpu: None,
         ev: [1; 3],
         ev_state: (false, false),
         dir: attr(S_IFDIR | mode, uid, gid),
@@ -304,6 +336,7 @@ fn sweep() {
         tree().remove(&id);
         proc::cgroup_forget(id, parent);
     }
+    cpu_flags();
 }
 
 /// id か、その祖先が凍らせている (Linux の e_freeze)
@@ -430,7 +463,7 @@ fn thread_root(id: u64) -> bool {
     if g.dom != 0 {
         return false;
     }
-    g.kids.iter().any(|&k| threaded(k)) || (g.subtree_pids && has_tasks(id))
+    g.kids.iter().any(|&k| threaded(k)) || (g.subtree != 0 && has_tasks(id))
 }
 
 /// タスクを持てる domain (Linux の cgroup_is_valid_domain): 自分が threaded でなく、祖先が threaded でも thread root
@@ -465,7 +498,7 @@ fn vet_dst(dst: u64) -> Result<(), i64> {
     if can_be_thread_root(dst) || threaded(dst) {
         return Ok(());
     }
-    if get(dst).is_some_and(|g| g.subtree_pids) {
+    if get(dst).is_some_and(|g| g.subtree != 0) {
         return Err(-EBUSY);
     }
     Ok(())
@@ -632,48 +665,500 @@ fn pids_destroy(id: u64) {
     get(id).unwrap().pids = None;
 }
 
-/// cgroup.subtree_control に書く (Linux の cgroup_subtree_control_write): "+pids" と "-pids" を空白で並べる (あとの
-/// ものが勝つ)。ほかの名前や +/- のないものは EINVAL、使えない (親が渡していない) ものを + は ENOENT、子が +pids
-/// しているのに - は EBUSY。+ は cgroup_vet_subtree_control_enable: domain が domain invalid なら EOPNOTSUPP、根と
-/// threaded と thread root になれるもの (pids は threaded の controller) はよく、そのほかでタスクがいれば EBUSY
+// ---- cpu (Linux の kernel/sched の CGROUP_SCHED: FAIR_GROUP_SCHED と CFS_BANDWIDTH) ----
+
+/// cpu.max の上限の上限 (Linux の MAX_BW: 2^44 - 1 µs)
+const MAX_BW_US: u64 = (1 << 44) - 1;
+/// 上限のあるところが 1 度に借りる時間 (ns。Linux の sched_cfs_bandwidth_slice: 5 ms)
+const BW_SLICE: i64 = 5_000_000;
+
+/// cpu の入れもの (Linux の task_group の shares と idle と cfs_bandwidth。cfs_rq の runtime_remaining は CPU ごとでなく
+/// 1 つ: local)
+#[derive(Clone, Copy)]
+struct CpuCg {
+    /// 重み (Linux の scale_load_down(tg->shares): cpu.weight の 100 が 1024)
+    shares: u64,
+    /// cpu.idle
+    idle: bool,
+    /// cpu.max (ns。None は max) と期間 (ns)、cpu.max.burst (ns)
+    quota: Option<u64>,
+    period: u64,
+    burst: u64,
+    /// この期間にのこっている時間 (Linux の cfs_b->runtime) と、期間のはじめの値 (runtime_snap)、借りた時間の
+    /// のこり (cfs_rq->runtime_remaining: 使いすぎると負)
+    runtime: i64,
+    snap: i64,
+    local: i64,
+    /// 期間のタイマが動いている (Linux の period_active) と、その終わり (起動からの ns)
+    active: bool,
+    period_end: u64,
+    /// この期間に借りなかった (Linux の cfs_b->idle: 2 つ続けて借りなければタイマを止める)
+    unused: bool,
+    /// 止めた時刻 (止めているあいだ)
+    throttled_at: Option<u64>,
+    /// cpu.stat: nr_periods、nr_throttled、throttled_usec (ns)、nr_bursts、burst_usec (ns)
+    nr_periods: u64,
+    nr_throttled: u64,
+    throttled_ns: u64,
+    nr_burst: u64,
+    burst_ns: u64,
+    /// cpu.stat.local の throttled_usec (ns): 自分か祖先の上限で、中の走れるものが止められていた時間と、その始まり
+    self_ns: u64,
+    self_at: Option<u64>,
+}
+
+const NEW_CPU: CpuCg = CpuCg {
+    shares: 1024,
+    idle: false,
+    quota: None,
+    period: 100_000_000,
+    burst: 0,
+    runtime: 0,
+    snap: 0,
+    local: 1,
+    active: false,
+    period_end: 0,
+    unused: false,
+    throttled_at: None,
+    nr_periods: 0,
+    nr_throttled: 0,
+    throttled_ns: 0,
+    nr_burst: 0,
+    burst_ns: 0,
+    self_ns: 0,
+    self_at: None,
+};
+
+/// 上限 (cpu.max) か、動いている期間のタイマがある (なければ tick で何もしない)
+static BW_ON: AtomicBool = AtomicBool::new(false);
+
+fn cpu_of(id: u64) -> Option<&'static mut CpuCg> {
+    get(id).and_then(|g| g.cpu.as_mut())
+}
+
+/// id にいるタスクの cpu の入れもの (id から上で cpu を持つはじめのもの。なければ根)
+fn eff_cpu(id: u64) -> u64 {
+    let mut c = id;
+    while c != ROOT {
+        match get(c) {
+            Some(g) if g.cpu.is_some() => return c,
+            Some(g) => c = g.parent,
+            None => return ROOT,
+        }
+    }
+    ROOT
+}
+
+/// e から根の手前までの cpu の入れもの (下から。入れものは根からつながっている)
+fn cpu_chain(e: u64) -> Vec<u64> {
+    let mut v = Vec::new();
+    let mut c = e;
+    while c != ROOT {
+        let Some(g) = get(c) else { break };
+        if g.cpu.is_none() {
+            break;
+        }
+        v.push(c);
+        c = g.parent;
+    }
+    v
+}
+
+/// id のタスクが、自分か祖先の cpu.max で止められている (proc.rs の pick が見る)
+pub fn cpu_throttled(id: u64) -> bool {
+    cpu_chain(eff_cpu(id)).iter().any(|&c| cpu_of(c).is_some_and(|x| x.throttled_at.is_some()))
+}
+
+/// proc.rs と tick に見せる印をなおす
+fn cpu_flags() {
+    let (mut groups, mut thr, mut bw) = (false, false, false);
+    for g in tree().values() {
+        if let Some(c) = &g.cpu {
+            groups = true;
+            thr |= c.throttled_at.is_some();
+            bw |= c.quota.is_some() || c.active;
+        }
+    }
+    proc::CPU_GROUPS.store(groups, Ordering::Relaxed);
+    proc::CPU_THROTTLED.store(thr, Ordering::Relaxed);
+    BW_ON.store(bw, Ordering::Relaxed);
+}
+
+/// id に cpu の入れものを作る (親が +cpu した・+cpu したところに mkdir した)。ファイルの持ち主は作った人
+fn cpu_create(id: u64) {
+    let Some(g) = get(id) else { return };
+    if g.cpu.is_some() {
+        return;
+    }
+    let c = crate::cred::current();
+    for f in F_CPU_WEIGHT..=F_CPU_BURST {
+        g.files[f as usize] = attr(S_IFREG | FILES[f as usize].1, c.fsuid, c.fsgid);
+    }
+    g.cpu = Some(NEW_CPU);
+    cpu_flags();
+}
+
+/// id の cpu の入れものを捨てる (親が -cpu した。中のタスクは親の入れものへ)
+fn cpu_destroy(id: u64) {
+    let Some(g) = get(id) else { return };
+    if g.cpu.take().is_some() {
+        cpu_flags();
+        proc::kick_runnable();
+    }
+}
+
+/// 走れるタスク (止められていないもの) の重みと、走れるものがいる子の入れものの重みの和 (Linux の cfs_rq の load)
+/// から、t の重みにかける割合を出す: スレッドの重み × (入れものの重み / その中の和) を根の手前まで (Linux の階層の
+/// CFS で、1 つの CPU に並べたときの取り分。aios の recent は重みに比べて増えるので、これで入れものごとに分ける)
+fn group_weight(w: u32, chain: &[u64]) -> u32 {
+    // (入れもの, 中のタスクの重みの和, 走れるものがいる子の入れもの)
+    let mut load: Vec<(u64, u64, Vec<u64>)> = chain.iter().map(|&c| (c, 0, Vec::new())).collect();
+    let thr = proc::CPU_THROTTLED.load(Ordering::Relaxed);
+    for t in proc::live().filter(|t| matches!(t.state, State::Running | State::Runnable)) {
+        if thr && cpu_throttled(t.cgroup) {
+            continue;
+        }
+        let mut c = eff_cpu(t.cgroup);
+        let mut child = 0;
+        while c != ROOT && c != 0 {
+            if let Some(l) = load.iter_mut().find(|l| l.0 == c) {
+                if child == 0 {
+                    l.1 += proc::weight(t) as u64;
+                } else if !l.2.contains(&child) {
+                    l.2.push(child);
+                }
+            }
+            child = c;
+            c = get(c).map_or(0, |g| g.parent);
+        }
+    }
+    let mut w = w as u64;
+    for (c, tw, kids) in load {
+        let sum = tw + kids.iter().map(|&k| cpu_of(k).map_or(0, |x| x.shares)).sum::<u64>();
+        w = w * cpu_of(c).map_or(1024, |x| x.shares) / sum.max(1);
+    }
+    w.clamp(1, u32::MAX as u64) as u32
+}
+
+/// tick ごと (proc.rs の account_tick): いま走っている p に ns をつけ (cpu.max)、入れものの重みをかけた重みを返す
+pub fn cpu_tick(p: &proc::Proc, ns: u64) -> u32 {
+    let w = proc::weight(p);
+    let e = eff_cpu(p.cgroup);
+    if e == ROOT {
+        return w;
+    }
+    let chain = cpu_chain(e);
+    if BW_ON.load(Ordering::Relaxed) {
+        let now = crate::timer::uptime_ns();
+        for &c in &chain {
+            charge(c, ns, now);
+        }
+    }
+    group_weight(w, &chain)
+}
+
+/// 期間ごとに quota を足す (Linux の __refill_cfs_bandwidth_runtime): 前の期間に quota より多く使っていれば burst に
+/// 数え、のこりは quota + burst まで
+fn refill(c: &mut CpuCg) {
+    let Some(q) = c.quota else { return };
+    c.runtime += q as i64;
+    let used = c.snap - c.runtime;
+    if used > 0 {
+        c.burst_ns += used as u64;
+        c.nr_burst += 1;
+    }
+    c.runtime = c.runtime.min((q + c.burst) as i64);
+    c.snap = c.runtime;
+}
+
+/// 走った ns をつける (Linux の account_cfs_rq_runtime と __assign_cfs_rq_runtime): 借りた時間がなくなれば、5 ms と
+/// 足りない分を借りる。借りられなければ止める
+fn charge(id: u64, ns: u64, now: u64) {
+    let Some(c) = cpu_of(id) else { return };
+    if c.quota.is_none() {
+        return;
+    }
+    c.local -= ns as i64;
+    if c.local > 0 || c.throttled_at.is_some() {
+        return;
+    }
+    if !c.active {
+        c.active = true;
+        c.period_end = now + c.period;
+    }
+    if c.runtime > 0 {
+        let amount = (BW_SLICE - c.local).min(c.runtime);
+        c.runtime -= amount;
+        c.local += amount;
+        c.unused = false;
+    }
+    if c.local <= 0 {
+        throttle(id, now);
+    }
+}
+
+/// id の上限で止める (Linux の throttle_cfs_rq): その子孫のタスクは pick で選ばれない。いま走っているものはゆずらせる
+fn throttle(id: u64, now: u64) {
+    if let Some(c) = cpu_of(id) {
+        c.throttled_at = Some(now);
+    }
+    for x in subtree(id) {
+        if cpu_of(x).is_some() && runnable_in(x) {
+            cpu_of(x).unwrap().self_at.get_or_insert(now);
+        }
+    }
+    cpu_flags();
+    proc::resched_running(|p| cpu_throttled(p.cgroup));
+}
+
+/// x と子孫に走れるタスクがいる (Linux の cfs_rq の nr_queued)
+fn runnable_in(x: u64) -> bool {
+    proc::live().any(|p| matches!(p.state, State::Running | State::Runnable) && descends(p.cgroup, x))
+}
+
+/// 止めていたものをとく (Linux の unthrottle_cfs_rq): 止めていた時間を throttled_usec に、子孫の cpu.stat.local にも
+fn unthrottle(id: u64, now: u64) {
+    if let Some(c) = cpu_of(id)
+        && let Some(at) = c.throttled_at.take()
+    {
+        c.throttled_ns += now.saturating_sub(at);
+    }
+    for x in subtree(id) {
+        if cpu_of(x).is_some_and(|c| c.self_at.is_some()) && !cpu_throttled(x) {
+            let c = cpu_of(x).unwrap();
+            c.self_ns += now.saturating_sub(c.self_at.take().unwrap_or(now));
+        }
+    }
+    cpu_flags();
+    proc::kick_runnable();
+}
+
+/// tick ごと (cpu0。main.rs が timer::every で置く): 期間の終わった入れものに quota を足す (Linux の
+/// do_sched_cfs_period_timer)。2 つの期間続けて借りなければタイマを止め、止めていたものは足りればとく
+pub fn cpu_period_tick() {
+    if !BW_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = crate::timer::uptime_ns();
+    let ids: Vec<u64> = tree().iter().filter(|(_, g)| g.cpu.is_some_and(|c| c.active)).map(|(&id, _)| id).collect();
+    for id in ids {
+        let Some(c) = cpu_of(id) else { continue };
+        if now < c.period_end {
+            continue;
+        }
+        if c.quota.is_none() {
+            c.active = false;
+            continue;
+        }
+        let over = (now - c.period_end) / c.period + 1;
+        c.period_end += over * c.period;
+        let throttled = c.throttled_at.is_some();
+        c.nr_periods += over;
+        refill(c);
+        if !throttled {
+            if c.unused {
+                c.active = false;
+            } else {
+                c.unused = true;
+            }
+            continue;
+        }
+        c.nr_throttled += over;
+        // 止めていたものに、足りない分 + 1 ns をわたす (Linux の distribute_cfs_runtime)
+        if c.runtime > 0 {
+            let amount = (1 - c.local).min(c.runtime);
+            c.runtime -= amount;
+            c.local += amount;
+        }
+        c.unused = false;
+        if c.local > 0 {
+            unthrottle(id, now);
+        }
+    }
+    cpu_flags();
+}
+
+/// cpu.max と cpu.max.burst に書く (Linux の tg_set_bandwidth。µs): 1 ms より短いものと、1 秒より長い期間と、
+/// MAX_BW をこえるもの、quota より大きい burst は EINVAL。書くと quota を足しなおし、止めていたものはとく
+fn set_bandwidth(id: u64, period_us: u64, quota_us: Option<u64>, burst_us: u64) -> Result<(), i64> {
+    let max_usec = u64::MAX / 1000;
+    if period_us > max_usec || quota_us.is_some_and(|q| q > max_usec) || burst_us > max_usec {
+        return Err(crate::why::inval());
+    }
+    if quota_us.is_some_and(|q| q < 1000) || !(1000..=1_000_000).contains(&period_us) {
+        return Err(crate::why::inval());
+    }
+    if let Some(q) = quota_us
+        && (q > MAX_BW_US || burst_us > q || burst_us + q > MAX_BW_US)
+    {
+        return Err(crate::why::inval());
+    }
+    let now = crate::timer::uptime_ns();
+    let c = cpu_of(id).ok_or(-ENODEV)?;
+    c.period = period_us * 1000;
+    c.quota = quota_us.map(|q| q * 1000);
+    c.burst = burst_us * 1000;
+    refill(c);
+    if c.quota.is_some() && !c.active {
+        c.active = true;
+        c.period_end = now + c.period;
+    }
+    c.local = 1;
+    if c.throttled_at.is_some() {
+        unthrottle(id, now);
+    }
+    cpu_flags();
+    Ok(())
+}
+
+/// Linux の sched_weight_to_cgroup と sched_weight_from_cgroup (近いほうへまるめる)
+fn weight_to_cgroup(shares: u64) -> u64 {
+    ((shares * 100 + 512) / 1024).clamp(1, 10000)
+}
+
+/// cpu.weight.nice (Linux の cpu_weight_nice_read_s64: 重みにいちばん近い nice。同じだけ近ければ小さい nice)
+fn nice_of(shares: u64) -> i64 {
+    let mut last = u64::MAX;
+    let mut prio = 0;
+    while prio < 40 {
+        let d = (proc::NICE_WEIGHT[prio] as u64).abs_diff(shares);
+        if d >= last {
+            break;
+        }
+        last = d;
+        prio += 1;
+    }
+    prio as i64 - 21
+}
+
+/// 重みを変える (Linux の sched_group_set_shares_locked: idle なら EINVAL、2 から 262144 まで)
+fn set_shares(id: u64, shares: u64) -> Result<(), i64> {
+    let c = cpu_of(id).ok_or(-ENODEV)?;
+    if c.idle {
+        return Err(crate::why::inval());
+    }
+    c.shares = shares.clamp(2, 1 << 18);
+    Ok(())
+}
+
+/// Linux の kstrtoull (base 0。'+' はよく、'-' は EINVAL。終わりの改行 1 つはよい): まちがいは EINVAL、あふれは ERANGE
+fn kstrtoull(s: &str) -> Result<u64, i64> {
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let (radix, d) = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (16, h)
+    } else if s.len() > 1 && s.starts_with('0') {
+        (8, &s[1..])
+    } else {
+        (10, s)
+    };
+    if d.is_empty() || !d.chars().all(|c| c.is_digit(radix)) {
+        return Err(crate::why::inval());
+    }
+    u64::from_str_radix(d, radix).map_err(|_| -ERANGE)
+}
+
+/// Linux の vsscanf の %llu: 前の空白をとばし、数字が続くところまで (なければ None。あふれはまわる)
+fn scan_u64(s: &str) -> Option<u64> {
+    let s = s.trim_start();
+    let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 {
+        return None;
+    }
+    Some(s.bytes().take(n).fold(0u64, |v, b| v.wrapping_mul(10).wrapping_add((b - b'0') as u64)))
+}
+
+/// cpu.max に書く (Linux の cpu_period_quota_parse: sscanf の "%20s %llu"。はじめの言葉が数か "max"、なければ
+/// EINVAL。期間が読めなければ前のまま)
+fn cpu_max_write(id: u64, text: &str) -> Result<(), i64> {
+    let c = *cpu_of(id).ok_or(-ENODEV)?;
+    let s = text.trim_start();
+    let end = s.char_indices().find(|(_, ch)| ch.is_whitespace()).map_or(s.len(), |(i, _)| i);
+    let end = s.char_indices().nth(20).map_or(end, |(i, _)| end.min(i));
+    let (tok, rest) = s.split_at(end);
+    if tok.is_empty() {
+        return Err(crate::why::inval());
+    }
+    let period = scan_u64(rest).unwrap_or(c.period / 1000);
+    let quota = match scan_u64(tok) {
+        Some(q) => Some(q),
+        None if tok == "max" => None,
+        None => return Err(crate::why::inval()),
+    };
+    set_bandwidth(id, period, quota, c.burst / 1000)
+}
+
+/// 子に渡せる controller (Linux の cgroup_control: 根はみな、ほかは親の cgroup.subtree_control。どちらも threaded の
+/// controller なので threaded でも同じ)
+fn control(id: u64) -> u8 {
+    if id == ROOT {
+        return C_CPU | C_PIDS;
+    }
+    get(id).and_then(|g| get(g.parent)).map_or(0, |p| p.subtree)
+}
+
+/// cgroup.subtree_control に書く (Linux の cgroup_subtree_control_write): "+cpu"、"-pids" などを空白で並べる (同じ
+/// controller はあとのものが勝つ)。ほかの名前や +/- のないものは EINVAL。controller の順 (cpu、pids) に、使えない (親が
+/// 渡していない) ものを + は ENOENT、子が渡しているのに - は EBUSY。+ は cgroup_vet_subtree_control_enable: domain が
+/// domain invalid なら EOPNOTSUPP、根と threaded と thread root になれるもの (cpu も pids も threaded の controller) は
+/// よく、そのほかでタスクがいれば EBUSY
 fn subtree_write(id: u64, text: &str) -> Result<(), i64> {
-    let mut want: Option<bool> = None;
+    let (mut enable, mut disable) = (0u8, 0u8);
     for tok in text.trim().split(' ').filter(|t| !t.is_empty()) {
         let (sign, name) = tok.split_at(tok.chars().next().map_or(0, |c| c.len_utf8()));
-        if name != "pids" {
-            return Err(crate::why::inval());
-        }
-        want = Some(match sign {
-            "+" => true,
-            "-" => false,
+        let bit = CONTROLLERS.iter().find(|c| c.0 == name).ok_or_else(crate::why::inval)?.1;
+        match sign {
+            "+" => {
+                enable |= bit;
+                disable &= !bit;
+            }
+            "-" => {
+                disable |= bit;
+                enable &= !bit;
+            }
             _ => return Err(crate::why::inval()),
-        });
+        }
     }
     let g = live_cg(id)?;
-    let Some(on) = want else { return Ok(()) };
-    if on == g.subtree_pids {
+    for &(_, bit) in &CONTROLLERS {
+        if enable & bit != 0 {
+            if g.subtree & bit != 0 {
+                enable &= !bit;
+            } else if control(id) & bit == 0 {
+                return Err(-ENOENT);
+            }
+        } else if disable & bit != 0 {
+            if g.subtree & bit == 0 {
+                disable &= !bit;
+            } else if g.kids.iter().any(|&k| get(k).is_some_and(|c| !c.dead && c.subtree & bit != 0)) {
+                return Err(-EBUSY);
+            }
+        }
+    }
+    if enable == 0 && disable == 0 {
         return Ok(());
     }
-    if on {
-        let parent = g.parent;
-        if id != ROOT && !get(parent).is_some_and(|p| p.subtree_pids) {
-            return Err(-ENOENT);
-        }
+    if enable != 0 {
         if !valid_domain(dom(id)) {
             return Err(-EOPNOTSUPP);
         }
         if id != ROOT && !can_be_thread_root(id) && !threaded(id) && has_tasks(id) {
             return Err(-EBUSY);
         }
-    } else if g.kids.iter().any(|&k| get(k).is_some_and(|c| !c.dead && c.subtree_pids)) {
-        return Err(-EBUSY);
     }
     let kids: Vec<u64> = g.kids.iter().copied().filter(|&k| get(k).is_some_and(|c| !c.dead)).collect();
-    g.subtree_pids = on;
+    g.subtree = (g.subtree | enable) & !disable;
     for k in kids {
-        if on {
+        if enable & C_CPU != 0 {
+            cpu_create(k);
+        }
+        if enable & C_PIDS != 0 {
             pids_create(k);
-        } else {
+        }
+        if disable & C_CPU != 0 {
+            cpu_destroy(k);
+        }
+        if disable & C_PIDS != 0 {
             pids_destroy(k);
         }
     }
@@ -740,7 +1225,8 @@ pub fn proc_text(p: &proc::Proc) -> String {
 /// /proc/cgroups (Linux の proc_cgroupstats_show): controller (pids) ごとに、木の番号 (v2 の木は 0)、cgroup の数 (根と、
 /// 消してもまだ残っているものをふくむ)、使えるか
 pub fn proc_cgroups() -> String {
-    format!("#subsys_name\thierarchy\tnum_cgroups\tenabled\npids\t0\t{}\t1\n", tree().len())
+    let n = tree().len();
+    format!("#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t{}\t1\npids\t0\t{}\t1\n", n, n)
 }
 
 /// /sys/kernel/cgroup/delegate (任せてよいファイル: Linux の CFTYPE_NS_DELEGATABLE のもの)
@@ -900,6 +1386,11 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
         changed(c);
     }
     changed(dst);
+    // cpu.max で止めているところへ入った・出た
+    if proc::CPU_THROTTLED.load(Ordering::Relaxed) {
+        proc::resched_running(|p| cpu_throttled(p.cgroup));
+        proc::kick_runnable();
+    }
     Ok(())
 }
 
@@ -983,8 +1474,20 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
         } else {
             "domain\n"
         }),
-        F_CONTROLLERS => String::from(if id == ROOT || get(g.parent).is_some_and(|p| p.subtree_pids) { "pids\n" } else { "" }),
-        F_SUBTREE => String::from(if g.subtree_pids { "pids\n" } else { "" }),
+        F_CONTROLLERS => mask_text(control(id)),
+        F_SUBTREE => mask_text(g.subtree),
+        // cpu.*: -cpu したあとに開いたままの fd は ENODEV
+        F_CPU_WEIGHT => format!("{}\n", weight_to_cgroup(g.cpu.ok_or(-ENODEV)?.shares)),
+        F_CPU_NICE => format!("{}\n", nice_of(g.cpu.ok_or(-ENODEV)?.shares)),
+        F_CPU_IDLE => format!("{}\n", g.cpu.ok_or(-ENODEV)?.idle as u8),
+        F_CPU_MAX => {
+            let c = g.cpu.ok_or(-ENODEV)?;
+            match c.quota {
+                Some(q) => format!("{} {}\n", q / 1000, c.period / 1000),
+                None => format!("max {}\n", c.period / 1000),
+            }
+        }
+        F_CPU_BURST => format!("{}\n", g.cpu.ok_or(-ENODEV)?.burst / 1000),
         F_PIDS_MAX => {
             let m = pids()?.max;
             if m >= PIDS_MAX { String::from("max\n") } else { format!("{}\n", m) }
@@ -1015,7 +1518,15 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
             v.sort_unstable();
             v.iter().map(|p| format!("{}\n", p)).collect()
         }
-        F_CPU_STAT_LOCAL => String::new(),
+        // 自分の cpu の入れものがあれば (根も: Linux の cpu_local_stat_show)
+        F_CPU_STAT_LOCAL => match (id, g.cpu) {
+            (ROOT, _) => String::from("throttled_usec 0\n"),
+            (_, Some(c)) => {
+                let now = c.self_at.map_or(0, |a| crate::timer::uptime_ns().saturating_sub(a));
+                format!("throttled_usec {}\n", (c.self_ns + now) / 1000)
+            }
+            _ => String::new(),
+        },
         F_EVENTS => format!("populated {}\nfrozen {}\n", populated(id) as u8, frozen(id) as u8),
         F_MAX_DESC => max_text(g.max_desc),
         F_MAX_DEPTH => max_text(g.max_depth),
@@ -1023,10 +1534,17 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
         F_STAT => {
             let sub = subtree(id);
             let dying = sub.iter().skip(1).filter(|&&c| get(c).is_some_and(|k| k.dead)).count();
-            let has = |c: u64| c == ROOT || get(c).is_some_and(|k| k.pids.is_some());
-            let n = if has(id) { 1 + sub.iter().skip(1).filter(|&&c| get(c).is_some_and(|k| !k.dead && k.pids.is_some())).count() } else { 0 };
-            let dying_pids = sub.iter().skip(1).filter(|&&c| get(c).is_some_and(|k| k.dead && k.pids.is_some())).count();
-            format!("nr_descendants {}\nnr_subsys_pids {}\nnr_dying_descendants {}\nnr_dying_subsys_pids {}\n", g.nr_desc, n, dying, dying_pids)
+            // controller ごとに (cpu、pids の順)。入れものを持つか (根はいつも)
+            let on = |c: u64, bit: u8| get(c).is_some_and(|k| if bit == C_CPU { k.cpu.is_some() } else { k.pids.is_some() });
+            let mut live = String::new();
+            let mut dead = String::new();
+            for &(name, bit) in &CONTROLLERS {
+                let n = if id == ROOT || on(id, bit) { 1 + sub.iter().skip(1).filter(|&&c| on(c, bit) && !get(c).is_some_and(|k| k.dead)).count() } else { 0 };
+                let d = sub.iter().skip(1).filter(|&&c| on(c, bit) && get(c).is_some_and(|k| k.dead)).count();
+                live += &format!("nr_subsys_{} {}\n", name, n);
+                dead += &format!("nr_dying_subsys_{} {}\n", name, d);
+            }
+            format!("nr_descendants {}\n{}nr_dying_descendants {}\n{}", g.nr_desc, live, dying, dead)
         }
         // 凍らせていたあいだ (cgroup.freeze に 1 を書いてから 0 を書くまで)
         F_STAT_LOCAL => {
@@ -1034,9 +1552,23 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
             format!("frozen_usec {}\n", (g.frozen_ns + now) / 1000)
         }
         F_FREEZE => format!("{}\n", g.freeze as u8),
+        // 自分の cpu の入れものがあれば (根も)、上限の数も (Linux の cpu_extra_stat_show: 自分の上限で止めたものだけ)
         F_CPU_STAT => {
             let (u, s, n) = cputime(id);
-            format!("usage_usec {}\nuser_usec {}\nsystem_usec {}\nnice_usec {}\n", (u + s) / 1000, u / 1000, s / 1000, n / 1000)
+            let mut t = format!("usage_usec {}\nuser_usec {}\nsystem_usec {}\nnice_usec {}\n", (u + s) / 1000, u / 1000, s / 1000, n / 1000);
+            let c = if id == ROOT { Some(NEW_CPU) } else { g.cpu };
+            if let Some(c) = c {
+                let now = c.throttled_at.map_or(0, |a| crate::timer::uptime_ns().saturating_sub(a));
+                t += &format!(
+                    "nr_periods {}\nnr_throttled {}\nthrottled_usec {}\nnr_bursts {}\nburst_usec {}\n",
+                    c.nr_periods,
+                    c.nr_throttled,
+                    (c.throttled_ns + now) / 1000,
+                    c.nr_burst,
+                    c.burst_ns / 1000
+                );
+            }
+            t
         }
         // 書くだけのもの (Linux の cgroup_seqfile_show: 読み方がなければ EINVAL)
         _ => return Err(crate::why::inval()),
@@ -1062,6 +1594,40 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
         F_THREADS => procs_write(id, text, false),
         F_SUBTREE => subtree_write(id, text),
         F_PIDS_MAX => pids_max_write(id, text),
+        // Linux の cgroup_file_write: write_u64 は kstrtoull、write_s64 は kstrtoll (base 0)
+        F_CPU_WEIGHT => {
+            let w = kstrtoull(text)?;
+            if !(1..=10000).contains(&w) {
+                return Err(-ERANGE);
+            }
+            set_shares(id, (w * 1024 + 50) / 100)
+        }
+        F_CPU_NICE => {
+            let n = kstrtoll(text)?;
+            if !(-20..=19).contains(&n) {
+                return Err(-ERANGE);
+            }
+            set_shares(id, proc::NICE_WEIGHT[(n + 20) as usize] as u64)
+        }
+        // Linux の sched_group_set_idle: 0 か 1 (ほかは EINVAL)。idle の重みは 3 (WEIGHT_IDLEPRIO)、もどすと 1024
+        F_CPU_IDLE => {
+            let v = kstrtoll(text)?;
+            if !(0..=1).contains(&v) {
+                return Err(crate::why::inval());
+            }
+            let c = cpu_of(id).ok_or(-ENODEV)?;
+            if c.idle != (v == 1) {
+                c.idle = v == 1;
+                c.shares = if c.idle { 3 } else { 1024 };
+            }
+            Ok(())
+        }
+        F_CPU_MAX => cpu_max_write(id, text),
+        F_CPU_BURST => {
+            let b = kstrtoull(text)?;
+            let c = *cpu_of(id).ok_or(-ENODEV)?;
+            set_bandwidth(id, c.period / 1000, c.quota.map(|q| q / 1000), b)
+        }
         F_MAX_DEPTH | F_MAX_DESC => {
             let t = text.trim();
             let v = if t == "max" { i32::MAX } else { kstrtoint(t).ok_or_else(crate::why::inval)? };
@@ -1159,6 +1725,9 @@ impl CgInode {
 fn file_on(id: u64, f: usize) -> bool {
     if f >= F_PIDS_MAX as usize {
         return id != ROOT && get(id).is_some_and(|g| g.pids.is_some());
+    }
+    if f >= F_CPU_WEIGHT as usize {
+        return id != ROOT && get(id).is_some_and(|g| g.cpu.is_some());
     }
     id != ROOT || FILES[f].2
 }
@@ -1293,7 +1862,11 @@ impl Inode for CgInode {
             a = g.parent;
         }
         // 親が +pids していれば、はじめから pids を持つ
-        if get(parent).is_some_and(|g| g.subtree_pids) {
+        let m = get(parent).map_or(0, |g| g.subtree);
+        if m & C_CPU != 0 {
+            cpu_create(id);
+        }
+        if m & C_PIDS != 0 {
             pids_create(id);
         }
         // 凍らせている cgroup の中に作ったものは、はじめから凍っている (知らせない: Linux の cgroup_create)
@@ -1324,7 +1897,14 @@ impl Inode for CgInode {
         }
         if let Some(c) = get(k) {
             c.dead = true;
+            // 期間のタイマを止める (Linux の destroy_cfs_bandwidth)
+            if let Some(x) = c.cpu.as_mut() {
+                x.quota = None;
+                x.active = false;
+                x.throttled_at = None;
+            }
         }
+        cpu_flags();
         let now = crate::timer::epoch_ns();
         if let Some(p) = get(parent) {
             p.kids.retain(|&x| x != k);

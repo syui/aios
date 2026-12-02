@@ -3416,6 +3416,40 @@ kernel/cgroup/cgroup.c の cgroup_enable_threaded ほか)。前は cgroup.type �
 - test/threaded.c (root で: test/ldiff.sh --root threaded) は Linux 7.4-rc5 と 197 行同じ (くりかえしても)。cgroup、
   pids、cgevents も同じ
 
+### cgroup v2 の cpu controller (2026-12-02)
+
+todo.json の cgroup ののこりの controller から cpu を (Linux の kernel/sched/core.c の cpu_files と fair.c の
+CFS_BANDWIDTH)。systemd の CPUWeight / CPUQuota、runc / crun の --cpus と --cpu-shares、aibox が使う。手本の
+test/linux.config に CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH を足した (ふつうの配布の Linux も入れる。RT_GROUP_SCHED
+は配布の Linux も切る)。cpu も threaded の controller なので、きのうの threaded の cgroup のきまりがそのまま使える:
+
+- 使えるようにする: 根の cgroup.controllers は "cpu pids" (Linux の ssid の順)。cgroup.subtree_control は controller の
+  ビットにした (前は pids の印 1 つ)。書くときは Linux の cgroup_subtree_control_write のとおり、controller の順に
+  ENOENT (親が渡していない) と EBUSY (子が渡している) を見る。+cpu で子に cpu.weight、cpu.weight.nice、cpu.idle、cpu.max、
+  cpu.max.burst (0644。持ち主は作った人。根にはない)。cgroup.stat に nr_subsys_cpu と nr_dying_subsys_cpu、/proc/cgroups に
+  cpu の行
+- 重み: cpu.weight は 1〜10000 (ほかは ERANGE、kstrtoull でなければ EINVAL)。中では Linux の shares (100 が 1024: 近いほうへ
+  まるめる) で持ち、cpu.weight.nice (-20〜19) は shares を nice の重みにする。読むといちばん近い nice (同じだけ近ければ小さい
+  nice: 37 は 4)。cpu.idle は 0 か 1 (ほかは EINVAL)。1 で重み 3 (cpu.weight は 1、nice は 19)、そのあいだは重みを書けない
+  (EINVAL)、0 にもどすと 100
+- 上限: cpu.max は "quota period" (µs。Linux の sscanf の "%20s %llu" のとおり、はじめの言葉は数か "max"、期間が読めなければ
+  前のまま、"50000x" は 50000)。1 ms より短いもの、1 秒より長い期間、MAX_BW (2^44 - 1) をこえるもの、quota より大きい
+  cpu.max.burst は EINVAL。cpu.stat に nr_periods、nr_throttled、throttled_usec、nr_bursts、burst_usec (自分の上限で止めた
+  ものだけ。根も 0 で出す)、cpu.stat.local に throttled_usec (祖先の上限で止められた時間も)
+- スケジューラ: proc.rs の account_tick が、根でない cpu の入れものがあるときだけ、cgroup.rs の cpu_tick を呼ぶ (main.rs が
+  register_cpu_hooks で置く)。重みは、スレッドの nice の重みに、根の手前までの入れもの (cpu を持つ祖先) ごとの取り分
+  (入れものの shares / その中で走れるタスクの重みと、走れるものがいる子の入れものの shares の和) をかけたもの。aios の
+  recent は重みに比べて増えるので、これで Linux の階層の CFS を 1 つの CPU に並べたときと同じ取り分になる。上限は、走った
+  時間を上限のある入れもの (祖先も) につけ、Linux と同じく 5 ms ずつ借りて、借りられなければ止める (pick と runnable_here
+  が選ばない。走っているものはゆずらせる)。期間の終わり (cpu0 の tick: timer::every) に quota を足し (前の期間に
+  quota より多く使っていれば burst に数える)、止めていたものに足りる分をわたしてとき、眠っている CPU を起こす。2 つの
+  期間続けて借りなければ期間を数えるのをやめる (Linux の cfs_b->idle)。ちがい: Linux は CPU ごとの cfs_rq で借り、tick
+  より細かく数える。aios は 1 つにまとめ、10 ms の tick で数える
+- test/cpucg.c (root で: test/ldiff.sh --root cpucg) は Linux 7.4-rc5 と 228 行同じ (くりかえしても。手本が 1 CPU でも
+  LINUX_SMP=4 でも)。上限 20% のとき
+  使った時間は Linux 19%、aios 20%、cpu.weight 300 と 100 の比は Linux 2.9 倍、aios 2.7 倍、idle はどちらも 0%
+  (CPU 0 だけで回すもの。時間はおおまかな幅で出す)。cgroup、pids、cgevents、threaded も、cpu を入れた手本と同じ
+
 ### 長い並び (op 150) で見つけた 4 つ (2026-11-23)
 
 sysdiff を 7.4-rc4 で、ext4 の種 10301〜10600 と tmpfs の種 10001〜10300 (どちらも op 150) にのばして見つけたもの:

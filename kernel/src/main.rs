@@ -288,6 +288,10 @@ pub extern "C" fn kmain() -> ! {
     proc::register_fork_hook(cgroup::can_fork);
     // タスクが入った・出た・凍った・とけた: cgroup.events を見なおして知らせる (poll の POLLPRI と inotify)
     proc::register_cgroup_changed(cgroup::changed);
+    // cpu controller: tick で cpu.max に時間をつけ、cpu.weight の重みを (proc.rs の account_tick)、止めたものは選ばない
+    // (pick)。期間の終わりに quota を足す
+    proc::register_cpu_hooks(proc::CpuHooks { tick: cgroup::cpu_tick, throttled: cgroup::cpu_throttled });
+    timer::every(1, cgroup::cpu_period_tick);
     // /dev/stdin や /proc/self/fd/N で、名前のないものを開くとき [quirk tty-root-fdlink] (proc の magic link)
     sysfile::register_fd_link(procfs::fd_link_file);
     // ルート: ディスクがあれば (block::mount_root: Linux の mount_root)、なければ initramfs

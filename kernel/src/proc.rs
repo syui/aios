@@ -1903,8 +1903,8 @@ fn pick(start: usize) -> Option<usize> {
         let k = i as usize;
         let p = &procs()[k];
         i = p.rq.next;
-        // この CPU で走ってよいもの (sched_setaffinity)
-        if p.affinity >> cpu & 1 == 0 {
+        // この CPU で走ってよいもの (sched_setaffinity)。cgroup の cpu.max で止められているものは選ばない
+        if p.affinity >> cpu & 1 == 0 || cpu_throttled(p) {
             continue;
         }
         // ゆずったものは 1 秒ぶん後ろに (スピンして待つ相手を先に走らせる)
@@ -2192,7 +2192,7 @@ fn runnable_here() -> bool {
     let mut i = HEADS.get()[RUNQ];
     while i != NONE {
         let p = &procs()[i as usize];
-        if p.affinity >> cpu & 1 != 0 {
+        if p.affinity >> cpu & 1 != 0 && !cpu_throttled(p) {
             return true;
         }
         i = p.rq.next;
@@ -2553,6 +2553,58 @@ static FORK_HOOK: crate::cell::Early<Option<ForkHook>> = crate::cell::Early::new
 
 pub fn register_fork_hook(f: ForkHook) {
     FORK_HOOK.set(Some(f));
+}
+
+/// cgroup の cpu controller (cgroup.rs: main.rs が register_cpu_hooks で置く)
+#[derive(Clone, Copy)]
+pub struct CpuHooks {
+    /// tick ごと: いま走っているスレッドに ns をつけ (cpu.max)、入れものの重み (cpu.weight) をかけた重みを返す
+    pub tick: fn(&Proc, u64) -> u32,
+    /// その cgroup のタスクが、cpu.max で止められているか
+    pub throttled: fn(u64) -> bool,
+}
+static CPU_HOOKS: crate::cell::Early<Option<CpuHooks>> = crate::cell::Early::new(None);
+/// 根でない cpu の入れものがある (なければ tick は nice の重みだけ)
+pub static CPU_GROUPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// どこかが cpu.max で止められている (なければ pick は見ない)
+pub static CPU_THROTTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn register_cpu_hooks(h: CpuHooks) {
+    CPU_HOOKS.set(Some(h));
+}
+
+/// p が cgroup の cpu.max で止められている (pick と runnable_here は選ばない)
+fn cpu_throttled(p: &Proc) -> bool {
+    CPU_THROTTLED.load(core::sync::atomic::Ordering::Relaxed) && CPU_HOOKS.get().is_some_and(|h| (h.throttled)(p.cgroup))
+}
+
+/// f に合うスレッドを走らせている CPU に、ゆずらせる (cpu.max で止めた cgroup のもの: EL0 へ戻るときに)
+pub fn resched_running(f: impl Fn(&Proc) -> bool) {
+    use core::sync::atomic::Ordering;
+    for (cpu, on) in ON_CPU.iter().enumerate().take(crate::smp::online()) {
+        let k = on.load(Ordering::Relaxed);
+        if k != 0 && f(&procs()[k - 1]) {
+            RESCHED.fetch_or(1 << cpu, Ordering::AcqRel);
+            crate::smp::kick(cpu);
+        }
+    }
+}
+
+/// 止めていたものが走れるようになった (cpu.max をといた): 走れるものがいれば、眠っている CPU を起こす
+pub fn kick_runnable() {
+    let (mut n, mut cpus) = (0, 0u64);
+    let mut i = HEADS.get()[RUNQ];
+    while i != NONE {
+        let p = &procs()[i as usize];
+        if !cpu_throttled(p) {
+            n += 1;
+            cpus |= p.affinity;
+        }
+        i = p.rq.next;
+    }
+    if n > 0 {
+        crate::smp::wake_idle_in(n, cpus);
+    }
 }
 
 /// タスクが cgroup に入った・出た (fork、exit) か、凍った・とけた: cgroup.rs の changed (cgroup.events の populated と
@@ -3259,10 +3311,15 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
 /// カーネルの中では割り込みを止めているので、動いていたのはユーザーモード
 pub fn account_tick() {
     if let Some(i) = cur() {
+        // cgroup の cpu controller があれば、cpu.max に時間をつけ、入れものの重み (cpu.weight) をかける
+        let w = match *CPU_HOOKS.get() {
+            Some(h) if CPU_GROUPS.load(core::sync::atomic::Ordering::Relaxed) => (h.tick)(&procs()[i], 1_000_000_000 / crate::timer::HZ),
+            _ => weight(&procs()[i]),
+        };
         let p = &mut procs()[i];
         p.utime += 1;
         // nice の重みで (Linux の CFS の vruntime: 走った時間 × 1024 / 重み)。nice 0 は 1 tick で 1
-        p.vfrac += (1 << 20) / weight(p);
+        p.vfrac += (1 << 20) / w.max(1);
         p.recent = p.recent.saturating_add(p.vfrac >> 10);
         p.vfrac &= 1023;
         p.slice = p.slice.saturating_add(1);
@@ -3270,7 +3327,7 @@ pub fn account_tick() {
 }
 
 /// nice ごとの重み (Linux の sched_prio_to_weight: nice 0 が 1024、1 ちがうと 1.25 倍ほど)
-const NICE_WEIGHT: [u32; 40] = [
+pub const NICE_WEIGHT: [u32; 40] = [
     88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277, 1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87,
     70, 56, 45, 36, 29, 23, 18, 15,
 ];
