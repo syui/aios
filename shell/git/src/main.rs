@@ -220,9 +220,11 @@ fn state(v: &Value) -> Value {
         text.push_str(&format!("{} ({}):\n", label, commits.len()));
     }
     for c in commits {
-        let info = git(&top, &["log", "-1", "--format=%h%x00%cn <%ce>%x00%G?%x00%GK%x00%GF%x00%s", c]).unwrap_or_default();
+        // %GP: 署名したのが副鍵 (クラウドの鍵など) なら、その主鍵の指紋
+        let info = git(&top, &["log", "-1", "--format=%h%x00%cn <%ce>%x00%G?%x00%GK%x00%GF%x00%GP%x00%s", c]).unwrap_or_default();
         let f: Vec<&str> = info.split('\0').collect();
-        let (short, who, gk, gf, subj) = (f.first().copied().unwrap_or(""), f.get(1).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""), f.get(4).copied().unwrap_or(""), f.get(5).copied().unwrap_or(""));
+        let field = |i: usize| f.get(i).copied().unwrap_or("");
+        let (short, who, gk, gf, gp, subj) = (field(0), field(1), field(3), field(4), field(5), field(6));
         let kind = sig_kind(&git(&top, &["cat-file", "commit", c]).unwrap_or_default());
         let keyid = if kind == "gpg" { if gf.is_empty() { gk } else { gf } } else { "" };
         text.push_str(&format!("  {} {:<4} {} {}  {}\n", short, kind, if keyid.is_empty() { "-" } else { &keyid[keyid.len().saturating_sub(16)..] }, who, subj));
@@ -234,7 +236,8 @@ fn state(v: &Value) -> Value {
             problems.push(format!("{} is not signed", short));
         } else if signing && kind != want_sig {
             problems.push(format!("{} is signed with {}, but this repository signs with {} (gpg.format {})", short, kind, want_sig, format));
-        } else if kind == "gpg" && !key.is_empty() && !same_key(&key, &[gk, gf]) {
+        } else if kind == "gpg" && !key.is_empty() && !same_key(&key, &[gk, gf]) && (key.trim().ends_with('!') || !same_key(&key, &[gp])) {
+            // user.signingkey が主鍵なら、その副鍵の署名も同じ鍵とみる (git と同じ。KEY! と書いたときだけ、その鍵だけ)
             problems.push(format!("{} is signed by {}, not by user.signingkey {}", short, if gk.is_empty() { "an unknown key" } else { gk }, key));
         }
         if !email.is_empty() && !who.ends_with(&format!("<{}>", email)) {
