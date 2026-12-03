@@ -26,6 +26,8 @@ fn take_page() -> Result<*mut u8, i64> {
     }
     let p = crate::kalloc::alloc().ok_or(-ENOSPC)?;
     USED.fetch_add(1, Ordering::Relaxed);
+    // 書いた人の memory の入れものの shmem (file にも数える)。上限は見ない (aios は tmpfs で OOM を起こさない)
+    crate::memcg::charge(p, crate::memcg::SHMEM, crate::memcg::Limit::None);
     Ok(p)
 }
 

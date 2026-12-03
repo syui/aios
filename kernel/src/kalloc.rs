@@ -50,6 +50,17 @@ fn page_of(i: usize) -> *mut u8 {
     p2v(ram_base() + i * PGSIZE) as *mut u8
 }
 
+/// ページの番号 (RAM の先頭から: memcg.rs の持ち主の表を引く)
+// [lockless]
+pub fn page_index(page: *mut u8) -> usize {
+    idx_of(page)
+}
+
+/// RAM のページの数 (番号はこれより小さい)
+pub fn npages() -> usize {
+    crate::memlayout::ram_size() / PGSIZE
+}
+
 /// リストのおしまい (表の次と前で)
 const NONE: u32 = u32::MAX;
 /// 表の前は 24 ビット (ページの番号は MAX_PAGES = 2^22 まで)。みな 1 ならおしまい
@@ -453,6 +464,8 @@ pub fn free(page: *mut u8) {
     }
     ref_slot(page).store(0, Ordering::Relaxed);
     let i = idx_of(page);
+    // cgroup の memory controller に charge したページなら外す
+    crate::memcg::freed(i);
     let c = &PCP[crate::smp::id()];
     let mut p = c.0.lock();
     if p.n == PCP_MAX {

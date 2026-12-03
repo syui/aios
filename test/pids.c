@@ -357,7 +357,7 @@ static void sec_root(void) {
   wr("cgroup.subtree_control", "  +pids  \n");
   cat("cgroup.subtree_control");
   wr("cgroup.subtree_control", "+pids");
-  wr("cgroup.subtree_control", "+memory");
+  wr("cgroup.subtree_control", "+rdma");
   exists("pids.max");
 }
 

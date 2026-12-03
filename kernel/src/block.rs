@@ -190,6 +190,19 @@ pub fn proc_diskstats() -> String {
     s
 }
 
+/// cgroup の根の io.stat (Linux の blkcg_print_stat: ディスクごとに "MAJ:MIN" と、読み書きがあれば数。ディスクは 1 つ)
+pub fn cgroup_io_stat() -> String {
+    let Some(d) = DEV.val() else { return String::new() };
+    let ma = if d == Dev::Sd { MMC_MAJOR } else { VD_MAJOR };
+    let c = io_stats(0);
+    let mut s = format!("{}:0 ", ma);
+    if c[0] + c[3] > 0 {
+        s += &format!("rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0", c[1] * SECTOR as u64, c[4] * SECTOR as u64, c[0], c[3]);
+    }
+    s.push('\n');
+    s
+}
+
 /// root の区画から読む (extfs)。読んだバイトは読ませたスレッドの /proc/PID/io の read_bytes に (Linux の submit_bio)
 pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     crate::proc::io_add(crate::proc::IO_READ_BYTES, buf.len() as u64);

@@ -434,6 +434,9 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame, kind: u64) {
                 let p = proc::current();
                 p.pgfault += 1;
                 p.min_flt += 1;
+                if p.memcg != 0 {
+                    crate::memcg::vm_event(p.memcg, crate::memcg::V_PGFAULT, 1);
+                }
                 proc::cpu_sw(0);
                 proc::cpu_sw(1);
                 crate::smp::FAST_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -593,6 +596,10 @@ fn handle(tf: &mut TrapFrame, kind: u64, claimed: Option<u32>, esr: u64) {
                     if proc::current().dirtied {
                         crate::vfs::balance_dirty();
                     }
+                    // cgroup の memory.high をこえた: 回収して待つ (Linux の mem_cgroup_handle_over_high)
+                    if proc::current().memcg_high != 0 {
+                        crate::memcg::handle_high();
+                    }
                     // 起こしたものにゆずる (自分で起こしたとき)
                     if proc::take_resched() {
                         proc::yield_now();
@@ -622,6 +629,9 @@ fn handle(tf: &mut TrapFrame, kind: u64, claimed: Option<u32>, esr: u64) {
                         let write = ec == EC_DABT_LOW && esr & (1 << 6) != 0 && !cm;
                         crate::smp::FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         proc::current().pgfault += 1;
+                        if proc::current().memcg != 0 {
+                            crate::memcg::vm_event(proc::current().memcg, crate::memcg::V_PGFAULT, 1);
+                        }
                         proc::cpu_sw(0);
                         let sampling = proc::PERF_SAMPLING.load(core::sync::atomic::Ordering::Relaxed) != 0;
                         if sampling && let Some(h) = proc::perf() {
@@ -640,9 +650,22 @@ fn handle(tf: &mut TrapFrame, kind: u64, claimed: Option<u32>, esr: u64) {
                             signal::deliver(tf, None);
                             return;
                         }
+                        // cgroup の memory.max で空けられなかった: 殺されたならシグナルの道で終わる。でなければ少し待って
+                        // 同じ命令から (Linux の pagefault_out_of_memory: memcg の OOM はフォルトをやりなおす)
+                        if matches!(r, Err(crate::vm::FaultErr::Killed)) {
+                            if !proc::current().killed && !signal::fatal_pending(proc::current()) {
+                                let _ = proc::sleep_until(0, crate::timer::ticks_after(10_000_000));
+                            }
+                            proc::check_killed();
+                            signal::deliver(tf, None);
+                            return;
+                        }
                         match r {
                             Ok(()) => {
                                 proc::current().min_flt += 1;
+                                if proc::current().memcg_high != 0 {
+                                    crate::memcg::handle_high();
+                                }
                                 proc::cpu_sw(1);
                                 if sampling && let Some(h) = proc::perf() {
                                     h.sw_event(5, tf, far);

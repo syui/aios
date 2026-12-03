@@ -285,7 +285,7 @@ static void sec_root(void) {
   keys("cpu.stat");
   cat("cpu.stat.local");
   ls_cpu("");
-  wr("cgroup.subtree_control", "+memory");
+  wr("cgroup.subtree_control", "+rdma");
   wr("cgroup.subtree_control", "cpu");
   wr("cgroup.subtree_control", "+cpu");
   cat("cgroup.subtree_control");

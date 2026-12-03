@@ -120,6 +120,37 @@ fn biggest() -> Option<(u32, usize, [u8; 16])> {
     best.map(|(t, r, c, _)| (t, r, c))
 }
 
+/// cgroup の memory の OOM で殺すもの (Linux の select_bad_process の memcg の道: mem_cgroup_scan_tasks で
+/// oom_evaluate_task)。inside が true のプロセスで badness のいちばん大きいもの (同じならあとのもの)。total はその
+/// 入れものの全部のページ (memory.max とスワップ)
+pub fn pick(inside: impl Fn(&crate::proc::Proc) -> bool, total: i64) -> Option<(u32, usize, [u8; 16])> {
+    let mut best: Option<(u32, usize, [u8; 16], i64)> = None;
+    crate::proc::each_leader(|p| {
+        if !inside(p) {
+            return;
+        }
+        let Some((b, rss)) = badness(p, total) else { return };
+        if best.is_none_or(|x| b >= x.3) {
+            best = Some((p.tgid, rss, p.comm, b));
+        }
+    });
+    best.map(|(t, r, c, _)| (t, r, c))
+}
+
+/// cgroup の memory の OOM で殺す (Linux の oom_kill_process の "Memory cgroup out of memory")
+pub fn kill_memcg((tgid, rss, comm): (u32, usize, [u8; 16]), path: &str) {
+    let name = core::str::from_utf8(&comm).unwrap_or("?").trim_end_matches('\0');
+    crate::println!("Memory cgroup out of memory: Killed process {} ({}) holding {} pages, in {}", tgid, name, rss, path);
+    crate::proc::kill_group(tgid, crate::signal::SIGKILL);
+    KILLS.fetch_add(1, Relaxed);
+}
+
+/// memory.oom.group で、入れものの中のプロセスをみな殺す (Linux の oom_kill_memcg_member)
+pub fn kill_member(tgid: u32) {
+    crate::proc::kill_group(tgid, crate::signal::SIGKILL);
+    KILLS.fetch_add(1, Relaxed);
+}
+
 fn kill((tgid, rss, comm): (u32, usize, [u8; 16]), why: core::fmt::Arguments) {
     let name = core::str::from_utf8(&comm).unwrap_or("?").trim_end_matches('\0');
     crate::println!("oom: killed pid {} ({}) holding {} pages, to free memory: {}", tgid, name, rss, why);

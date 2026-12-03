@@ -1,17 +1,17 @@
 // cgroup v2 の核 (Linux の kernel/cgroup/cgroup.c) と pids controller (kernel/cgroup/pids.c) と cpu controller
-// (kernel/sched の CGROUP_SCHED): 手本の test/linux.config の CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、
-// CFS_BANDWIDTH
+// (kernel/sched の CGROUP_SCHED) と memory controller (mm/memcontrol.c) と io controller (block/blk-cgroup.c): 手本の
+// test/linux.config の CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG (BLK_CGROUP を選ぶ)
 //
 //   木         ディレクトリの木 1 つ (根の番号は 1)。プロセスのいるところは Proc の cgroup (番号: ディレクトリの ino と
 //              同じ。Linux の cgroup_id)。fork とスレッドは親のところ、clone3 の CLONE_INTO_CGROUP ならその fd のところ
 //   cgroup2    mount -t cgroup2 (分けあう 1 つのファイルシステム: 同じところにもう一度は EBUSY)。根は cgroup の namespace
 //              の根。はじめてかぶせるまで /proc/PID/cgroup は空 (Linux の cgrp_dfl_visible)
 //   ファイル   cgroup.procs と cgroup.threads (書いて移す)、cgroup.controllers と cgroup.subtree_control (controller は
-//              cpu と pids)、cgroup.max.depth と cgroup.max.descendants (mkdir の上限: EAGAIN)、cgroup.stat、cgroup.type
-//              (domain、domain threaded、domain invalid、threaded)、cgroup.events (populated と frozen)、cgroup.freeze (1 で中と
-//              子孫を凍らせる: シグナルの道でとけるか SIGKILL まで眠る。proc.rs の freeze_while_frozen)、cgroup.kill
-//              (中のみなに SIGKILL)、cgroup.stat.local、cpu.stat (走った時間) と cpu.stat.local。根には type、events、
-//              freeze、kill、stat.local、pids.* がない
+//              cpu、io、memory、pids)、cgroup.max.depth と cgroup.max.descendants (mkdir の上限: EAGAIN)、cgroup.stat、
+//              cgroup.type (domain、domain threaded、domain invalid、threaded)、cgroup.events (populated と frozen)、
+//              cgroup.freeze (1 で中と子孫を凍らせる: シグナルの道でとけるか SIGKILL まで眠る。proc.rs の
+//              freeze_while_frozen)、cgroup.kill (中のみなに SIGKILL)、cgroup.stat.local、cpu.stat (走った時間) と
+//              cpu.stat.local。根には type、events、freeze、kill、stat.local、pids.* がない
 //   pids       親の cgroup.subtree_control に +pids で、子に pids.max / current / peak / events / events.local。数は
 //              タスク (スレッドも 1 つ。片づけていないゾンビの代表もまだ数える) で、その cgroup と子孫のもの。fork と
 //              スレッドを作るときに、いる (CLONE_INTO_CGROUP なら行き先の) cgroup から根の手前まで、どこかで pids.max を
@@ -19,11 +19,12 @@
 //              controller なので、中にプロセスがいても +pids できる (子に中のものがいなければ)。そのときその cgroup は
 //              domain threaded になり、子は domain invalid (移せない: EOPNOTSUPP)。threaded の cgroup にも +pids できる
 //   threaded   cgroup.type に threaded を書くと、親の domain (thread root: domain threaded) に入る (戻せない)。中にプロセス
-//              がいる、親の domain が domain invalid か、中のものがいる domain の子を持つなら EOPNOTSUPP (根はかまわない:
-//              mixable)。threaded の subtree の中ではスレッドをばらばらに置ける (cgroup.threads に書く。ほかの domain へは
-//              EOPNOTSUPP)。プロセスはみな domain のもの: domain の cgroup.procs は subtree のプロセスを見せ、threaded の
-//              cgroup.procs は読めない (EOPNOTSUPP。書くとプロセスのスレッドをみなそこへ)、cgroup.kill は EOPNOTSUPP。
-//              threaded の中に作ったものと、thread root の domain の子は domain invalid
+//              がいる、domain の controller (io、memory) を子に渡している、親の domain が domain invalid か、中のものが
+//              いる domain の子を持つなら EOPNOTSUPP (根はかまわない: mixable)。threaded の subtree の中ではスレッドを
+//              ばらばらに置ける (cgroup.threads に書く。ほかの domain へは EOPNOTSUPP)。プロセスはみな domain のもの:
+//              domain の cgroup.procs は subtree のプロセスを見せ、threaded の cgroup.procs は読めない (EOPNOTSUPP。書くと
+//              プロセスのスレッドをみなそこへ)、cgroup.kill は EOPNOTSUPP。threaded の中に作ったものと、thread root の
+//              domain の子は domain invalid。threaded の cgroup には threaded の controller (cpu、pids) だけ
 //   mkdir      子の cgroup (名前に改行は EINVAL)。持ち主は作った人 (fsuid)、許しは mode のまま。ファイルは 0644 か 0444
 //              (kill は 0200)。chmod と chown はできる (任せる: delegate)。ファイルは作れない (EACCES)、名前は変えられ
 //              ない (EPERM)。rmdir は中にプロセスか子の cgroup があれば EBUSY
@@ -31,12 +32,12 @@
 //              cgroup.procs に書けなければ EACCES (Linux の cgroup_procs_write_permission)。cgroup.threads は同じ domain
 //              の中だけ (EOPNOTSUPP)
 //   namespace  /proc/PID/cgroup のパスは、読む人の cgroup の namespace の根から (外のものは /../NAME)
-//   /proc/PID/cgroup、/proc/cgroups (controller がないので見出しだけ)、/sys/kernel/cgroup の delegate と features は
-//   procfs と sysfs が、ここのものを見せる
-//   知らせ     cgroup.events (populated と frozen が変わったとき) と pids.events / pids.events.local (上限に当たったとき):
-//              Linux の kernfs と同じく、開いた口は位置 0 から読むまで poll が POLLPRI | POLLERR も (開いたばかりも)、
-//              inotify にはそのファイルと cgroup のディレクトリへ IN_MODIFY。proc.rs の fork、exit、凍る・とけるが
-//              changed を呼ぶ
+//   /proc/PID/cgroup、/proc/cgroups (v1 にもある controller: cpu、blkio、pids)、/sys/kernel/cgroup の delegate と features
+//   は procfs と sysfs が、ここのものを見せる
+//   知らせ     cgroup.events (populated と frozen が変わったとき)、pids.events / pids.events.local (上限に当たったとき)、
+//              memory.events / events.local / swap.events: Linux の kernfs と同じく、開いた口は位置 0 から読むまで poll が
+//              POLLPRI | POLLERR も (開いたばかりも)、inotify にはそのファイルと cgroup のディレクトリへ IN_MODIFY。proc.rs
+//              の fork、exit、凍る・とけるが changed を呼ぶ
 //   cpu        親の cgroup.subtree_control に +cpu で、子に cpu.weight (1〜10000: Linux の shares の 1024 が 100)、
 //              cpu.weight.nice、cpu.idle (重み 3)、cpu.max (quota と期間)、cpu.max.burst。cpu.stat に nr_periods ほか (根も)。
 //              重み: proc.rs の account_tick が tick ごとに cpu_tick を呼び、スレッドの重みに、根の手前までの入れものの
@@ -44,16 +45,28 @@
 //              上限のある入れもの (祖先も) につけ、5 ms ずつ借りて、借りられなければ止める (pick が選ばない)。期間の終わり
 //              (cpu_period_tick: cpu0 の tick) に quota を足してとく。Linux の CFS_BANDWIDTH と同じかたちを、CPU ごとでなく
 //              1 つの runqueue で
-// まだ: v1 の名前つきの木、memory と io の controller
+//   memory     親の cgroup.subtree_control に +memory で、子に memory.current / peak / min / low / high / max / events /
+//              events.local / stat / oom.group / reclaim と memory.swap.*。根にも memory.stat (システムぜんたい) と
+//              memory.reclaim。数と charge は memcg.rs (無名のページ、ページ表、tmpfs: ページキャッシュとカーネルのスタックは
+//              数えない)。memory.max をこえる charge は memcg.rs → mem_oom: events の max と oom を数え、中のプロセスで
+//              badness のいちばん大きいものを SIGKILL (oom.group なら中のみな)。memory.high をこえたら mem_high が
+//              events の high を数えてユーザーへ戻る前に待たせる。memory.max を下げたら、中のものが下回るまで殺す。
+//              aios は入れものの中だけの回収をしない (memory.reclaim は 0 のほか EAGAIN)。domain の controller: threaded の
+//              cgroup にはなく、タスクのいる cgroup では +memory は EBUSY。タスクの入れものは domain から上で memory を
+//              持つはじめのもの (Proc の memcg: 移す・+memory / -memory のたびに mem_refresh)。-memory / rmdir した入れものは
+//              ページがなくなるまで残る (cgroup.stat の nr_dying_subsys_memory)
+//   io         +io で子に io.stat (空: 数えない)。根の io.stat はディスクの読み書き
+// まだ: v1 の名前つきの木、io の上限 (io.max、io.weight: 手本も BLK_DEV_THROTTLING と IOCOST がない)、memory の回収
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const ESRCH: i64 = 3;
@@ -70,8 +83,9 @@ pub const ROOT: u64 = crate::ns::CGROUP_ROOT;
 /// pids.max の "max" (Linux の PIDS_MAX: PID_MAX_LIMIT + 1。これから上は書けない)
 const PIDS_MAX: i64 = 4 * 1024 * 1024 + 1;
 
-/// ファイル (名前、許し、根にもあるか)。Linux の cgroup_base_files の順と、pids の pids_files (pids を持つ cgroup だけ)
-const FILES: [(&str, u32, bool); 24] = [
+/// ファイル (名前、許し、根にもあるか)。Linux の cgroup_base_files の順と、controller (ssid の順: cpu、io、memory、
+/// pids) のもの (その入れものを持つ cgroup だけ。根は根にもあるものだけ)
+const FILES: [(&str, u32, bool); 41] = [
     ("cgroup.type", 0o644, false),
     ("cgroup.procs", 0o644, true),
     ("cgroup.threads", 0o644, true),
@@ -91,6 +105,23 @@ const FILES: [(&str, u32, bool); 24] = [
     ("cpu.idle", 0o644, false),
     ("cpu.max", 0o644, false),
     ("cpu.max.burst", 0o644, false),
+    ("io.stat", 0o444, true),
+    ("memory.current", 0o444, false),
+    ("memory.peak", 0o644, false),
+    ("memory.min", 0o644, false),
+    ("memory.low", 0o644, false),
+    ("memory.high", 0o644, false),
+    ("memory.max", 0o644, false),
+    ("memory.events", 0o444, false),
+    ("memory.events.local", 0o444, false),
+    ("memory.stat", 0o444, true),
+    ("memory.oom.group", 0o644, false),
+    ("memory.reclaim", 0o200, true),
+    ("memory.swap.current", 0o444, false),
+    ("memory.swap.high", 0o644, false),
+    ("memory.swap.max", 0o644, false),
+    ("memory.swap.peak", 0o644, false),
+    ("memory.swap.events", 0o444, false),
     ("pids.max", 0o644, false),
     ("pids.current", 0o444, false),
     ("pids.peak", 0o444, false),
@@ -116,16 +147,38 @@ const F_CPU_NICE: u8 = 15;
 const F_CPU_IDLE: u8 = 16;
 const F_CPU_MAX: u8 = 17;
 const F_CPU_BURST: u8 = 18;
-const F_PIDS_MAX: u8 = 19;
-const F_PIDS_CURRENT: u8 = 20;
-const F_PIDS_PEAK: u8 = 21;
-const F_PIDS_EVENTS: u8 = 22;
-const F_PIDS_EVENTS_LOCAL: u8 = 23;
+const F_IO_STAT: u8 = 19;
+const F_MEM_CURRENT: u8 = 20;
+const F_MEM_PEAK: u8 = 21;
+const F_MEM_MIN: u8 = 22;
+const F_MEM_LOW: u8 = 23;
+const F_MEM_HIGH: u8 = 24;
+const F_MEM_MAX: u8 = 25;
+const F_MEM_EVENTS: u8 = 26;
+const F_MEM_EVENTS_LOCAL: u8 = 27;
+const F_MEM_STAT: u8 = 28;
+const F_MEM_OOM_GROUP: u8 = 29;
+const F_MEM_RECLAIM: u8 = 30;
+const F_SWAP_CURRENT: u8 = 31;
+const F_SWAP_HIGH: u8 = 32;
+const F_SWAP_MAX: u8 = 33;
+const F_SWAP_PEAK: u8 = 34;
+const F_SWAP_EVENTS: u8 = 35;
+const F_PIDS_MAX: u8 = 36;
+const F_PIDS_CURRENT: u8 = 37;
+const F_PIDS_PEAK: u8 = 38;
+const F_PIDS_EVENTS: u8 = 39;
+const F_PIDS_EVENTS_LOCAL: u8 = 40;
 
-/// controller (Linux の ssid の順: cgroup.controllers に出す順)。どちらも threaded の controller
+/// controller (Linux の ssid の順: cgroup.controllers に出す順)。cpu と pids は threaded の controller、io と memory は
+/// domain の controller (threaded の cgroup には入れものがない)
 const C_CPU: u8 = 1;
-const C_PIDS: u8 = 2;
-const CONTROLLERS: [(&str, u8); 2] = [("cpu", C_CPU), ("pids", C_PIDS)];
+const C_IO: u8 = 2;
+const C_MEMORY: u8 = 4;
+const C_PIDS: u8 = 8;
+const CONTROLLERS: [(&str, u8); 4] = [("cpu", C_CPU), ("io", C_IO), ("memory", C_MEMORY), ("pids", C_PIDS)];
+/// threaded の controller (Linux の cgrp_dfl_threaded_ss_mask)
+const THREADED: u8 = C_CPU | C_PIDS;
 
 /// controller の名前を空白で並べる (Linux の cgroup_print_ss_mask: なければ改行もない)
 fn mask_text(m: u8) -> String {
@@ -133,7 +186,7 @@ fn mask_text(m: u8) -> String {
     if v.is_empty() { String::new() } else { format!("{}\n", v.join(" ")) }
 }
 /// cgroup ごとの番号の幅 (ディレクトリと、そのあとにファイルの ino)
-const STRIDE: u64 = 32;
+const STRIDE: u64 = 64;
 
 /// 名前つきの許しと持ち主と時刻 (Linux の kernfs の iattr)
 #[derive(Clone, Copy)]
@@ -162,7 +215,7 @@ struct Cg {
     frozen_ns: u64,
     /// rmdir したもの (まだプロセス (ゾンビ) が指しているあいだだけ残す: /proc/PID/cgroup の " (deleted)")
     dead: bool,
-    /// cgroup.subtree_control (C_CPU と C_PIDS: 子がその入れものを持つ)
+    /// cgroup.subtree_control (C_CPU、C_IO、C_MEMORY、C_PIDS: 子がその入れものを持つ)
     subtree: u8,
     /// threaded なら入っている domain (thread root。Linux の dom_cgrp)。0 は domain (dom_cgrp が自分)
     dom: u64,
@@ -170,9 +223,16 @@ struct Cg {
     pids: Option<Pids>,
     /// cpu の入れもの (Linux の task_group: 親が +cpu しているあいだ。根のものは持たない)
     cpu: Option<CpuCg>,
-    /// 知らせの数 (cgroup.events、pids.events、pids.events.local: Linux の kernfs の on->event。1 から)。ほかのファイルは
-    /// いつも 1
-    ev: [u64; 3],
+    /// io の入れもの (Linux の blkcg: 親が +io しているあいだ。数えるものはない: io.stat は空)
+    io: bool,
+    /// memory の入れもの (memcg.rs の番号: 親が +memory しているあいだ。0 はない。根も 0: 数えない)
+    mem: u16,
+    /// 使わなくなった memory の入れもの (-memory、rmdir したもの): charge したページがなくなるまで (Linux の dying の
+    /// css: cgroup.stat の nr_dying_subsys_memory。rmdir した cgroup もそれまで残る)
+    mem_dying: Vec<u16>,
+    /// 知らせの数 (cgroup.events、pids.events、pids.events.local、memory.events、memory.events.local、
+    /// memory.swap.events: Linux の kernfs の on->event。1 から)。ほかのファイルはいつも 1
+    ev: [u64; 6],
     /// 前に知らせたときの cgroup.events の (populated, frozen)
     ev_state: (bool, bool),
     dir: Attr,
@@ -240,7 +300,10 @@ fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
         dom: 0,
         pids: None,
         cpu: None,
-        ev: [1; 3],
+        io: false,
+        mem: 0,
+        mem_dying: Vec::new(),
+        ev: [1; 6],
         ev_state: (false, false),
         dir: attr(S_IFDIR | mode, uid, gid),
         files: FILES.map(|(_, m, _)| attr(S_IFREG | m, uid, gid)),
@@ -328,10 +391,18 @@ fn subtree(id: u64) -> Vec<u64> {
     v
 }
 
-/// 消した cgroup で、もうだれも指していないものを片づける (時間は親へ)
+/// 消した cgroup で、もうだれも指していないものを片づける (時間は親へ)。使わなくなった memory の入れものは、ページが
+/// なくなっていれば空ける (rmdir した cgroup はそれまで残す: Linux の css の参照)
 fn sweep() {
+    for g in tree().values_mut() {
+        g.mem_dying.retain(|&s| !crate::memcg::release(s));
+    }
     let used: Vec<u64> = proc::live().filter(|p| p.state != State::Unused).map(|p| p.cgroup).collect();
-    let gone: Vec<(u64, u64)> = tree().iter().filter(|(id, g)| g.dead && !used.contains(id) && !tree().values().any(|k| k.parent == **id)).map(|(&id, g)| (id, g.parent)).collect();
+    let gone: Vec<(u64, u64)> = tree()
+        .iter()
+        .filter(|(id, g)| g.dead && g.mem_dying.is_empty() && !used.contains(id) && !tree().values().any(|k| k.parent == **id))
+        .map(|(&id, g)| (id, g.parent))
+        .collect();
     for (id, parent) in gone {
         tree().remove(&id);
         proc::cgroup_forget(id, parent);
@@ -375,6 +446,9 @@ fn ev_slot(f: u8) -> Option<usize> {
         F_EVENTS => Some(0),
         F_PIDS_EVENTS => Some(1),
         F_PIDS_EVENTS_LOCAL => Some(2),
+        F_MEM_EVENTS => Some(3),
+        F_MEM_EVENTS_LOCAL => Some(4),
+        F_SWAP_EVENTS => Some(5),
         _ => None,
     }
 }
@@ -394,8 +468,8 @@ fn notify(id: u64, f: u8) {
     g.ev[s] += 1;
     proc::poll_wake(ev_key());
     if crate::inotify::active() {
-        let file: InodeRef = Rc::new(CgInode { node: Node::File(id, f) });
-        let dir: InodeRef = Rc::new(CgInode { node: Node::Dir(id) });
+        let file: InodeRef = Rc::new(CgInode::new(Node::File(id, f)));
+        let dir: InodeRef = Rc::new(CgInode::new(Node::Dir(id)));
         crate::inotify::dir_event(&dir, FILES[f as usize].0, IN_MODIFY, 0);
         crate::inotify::self_event(&file, IN_MODIFY);
     }
@@ -463,7 +537,7 @@ fn thread_root(id: u64) -> bool {
     if g.dom != 0 {
         return false;
     }
-    g.kids.iter().any(|&k| threaded(k)) || (g.subtree != 0 && has_tasks(id))
+    g.kids.iter().any(|&k| threaded(k)) || (g.subtree & THREADED != 0 && has_tasks(id))
 }
 
 /// タスクを持てる domain (Linux の cgroup_is_valid_domain): 自分が threaded でなく、祖先が threaded でも thread root
@@ -483,9 +557,9 @@ fn valid_domain(id: u64) -> bool {
 }
 
 /// thread root になれる (Linux の cgroup_can_be_thread_root): 根 (mixable) か、threaded でなく、中のものがいる domain
-/// の子がない (domain の controller はないので、それは見なくてよい)
+/// の子がなく、domain の controller (io、memory) を子に渡していない
 fn can_be_thread_root(id: u64) -> bool {
-    id == ROOT || (!threaded(id) && !populated_domain_kids(id))
+    id == ROOT || (!threaded(id) && !populated_domain_kids(id) && get(id).is_some_and(|g| g.subtree & !THREADED == 0))
 }
 
 /// 移す・CLONE_INTO_CGROUP の行き先 (Linux の cgroup_migrate_vet_dst): domain が domain invalid なら EOPNOTSUPP、
@@ -504,13 +578,14 @@ fn vet_dst(dst: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// cgroup.type に threaded (Linux の cgroup_enable_threaded): 親の domain に入る。中にプロセスがいれば EOPNOTSUPP、
-/// 親の domain が domain invalid か thread root になれなければ EOPNOTSUPP。threaded の子孫もいっしょに新しい domain へ
+/// cgroup.type に threaded (Linux の cgroup_enable_threaded): 親の domain に入る。中にプロセスがいるか、domain の
+/// controller を子に渡していれば EOPNOTSUPP、親の domain が domain invalid か thread root になれなければ EOPNOTSUPP。
+/// threaded の子孫もいっしょに新しい domain へ。domain の controller (io、memory) の入れものは捨てる
 fn enable_threaded(id: u64) -> Result<(), i64> {
     if threaded(id) {
         return Ok(());
     }
-    if populated(id) {
+    if populated(id) || get(id).is_some_and(|g| g.subtree & !THREADED != 0) {
         return Err(-EOPNOTSUPP);
     }
     let d = dom(get(id).map_or(ROOT, |g| g.parent));
@@ -522,6 +597,9 @@ fn enable_threaded(id: u64) -> Result<(), i64> {
             g.dom = d;
         }
     }
+    io_destroy(id);
+    mem_destroy(id);
+    mem_refresh();
     Ok(())
 }
 
@@ -1088,20 +1166,498 @@ fn cpu_max_write(id: u64, text: &str) -> Result<(), i64> {
     set_bandwidth(id, period, quota, c.burst / 1000)
 }
 
-/// 子に渡せる controller (Linux の cgroup_control: 根はみな、ほかは親の cgroup.subtree_control。どちらも threaded の
-/// controller なので threaded でも同じ)
+// ---- io (Linux の block/blk-cgroup.c: BLK_CGROUP。controller の方針 (iocost、throttle) はないので io.stat だけ) ----
+
+/// id に io の入れものを作る (親が +io した・+io したところに mkdir した)。ファイルの持ち主は作った人
+fn io_create(id: u64) {
+    let Some(g) = get(id) else { return };
+    if g.io {
+        return;
+    }
+    let c = crate::cred::current();
+    g.files[F_IO_STAT as usize] = attr(S_IFREG | FILES[F_IO_STAT as usize].1, c.fsuid, c.fsgid);
+    g.io = true;
+}
+
+/// id の io の入れものを捨てる (-io、rmdir、threaded にした)
+fn io_destroy(id: u64) {
+    if let Some(g) = get(id) {
+        g.io = false;
+    }
+}
+
+// ---- memory (Linux の mm/memcontrol.c。数と charge は memcg.rs) ----
+
+/// Linux の MAX_RECLAIM_RETRIES
+const MAX_RECLAIM_RETRIES: u32 = 16;
+
+/// id にいるタスクが charge する memory の入れもの (memcg.rs の番号): domain から上で memory を持つはじめのもの (なければ
+/// 0: 根。Linux の task_css(memory): threaded の cgroup のタスクは domain のもの)
+fn eff_mem(id: u64) -> u16 {
+    let mut c = dom(id);
+    while c != ROOT {
+        match get(c) {
+            Some(g) if g.mem != 0 => return g.mem,
+            Some(g) => c = g.parent,
+            None => return 0,
+        }
+    }
+    0
+}
+
+/// タスクの入れもの (Proc の memcg) をなおす (移した、+memory / -memory、threaded にした)
+fn mem_refresh() {
+    for p in proc::live().filter(|p| p.state != State::Unused) {
+        p.memcg = eff_mem(p.cgroup);
+    }
+}
+
+/// memcg.rs の of_cgroup (clone3 の CLONE_INTO_CGROUP: 子の入れもの)
+pub fn mem_of(id: u64) -> u16 {
+    eff_mem(id)
+}
+
+/// id の memory の入れもの (ない・-memory したあとに開いたままの fd は ENODEV)
+fn memcg_of(id: u64) -> Result<&'static crate::memcg::Memcg, i64> {
+    get(id).filter(|g| !g.dead).and_then(|g| crate::memcg::get(g.mem)).ok_or(-ENODEV)
+}
+
+/// id に memory の入れものを作る (親が +memory した・+memory したところに mkdir した)。親の入れものの下に。ファイルの
+/// 持ち主は作った人
+fn mem_create(id: u64) {
+    let Some(g) = get(id) else { return };
+    if g.mem != 0 {
+        return;
+    }
+    let parent = g.parent;
+    let up = get(parent).map_or(0, |p| p.mem);
+    let Some(s) = crate::memcg::create(up, id) else {
+        crate::println!("cgroup: no room for another memory cgroup ({})", path_from(id, ROOT));
+        return;
+    };
+    let c = crate::cred::current();
+    let g = get(id).unwrap();
+    for f in F_MEM_CURRENT..=F_SWAP_EVENTS {
+        g.files[f as usize] = attr(S_IFREG | FILES[f as usize].1, c.fsuid, c.fsgid);
+    }
+    g.mem = s;
+}
+
+/// id の memory の入れものを使わなくする (-memory、rmdir、threaded にした)。charge したページがなくなるまで残る
+/// (sweep が空ける。中のタスクは mem_refresh で親のものへ: charge は移らない)
+fn mem_destroy(id: u64) {
+    let Some(g) = get(id) else { return };
+    if g.mem == 0 {
+        return;
+    }
+    crate::memcg::offline(g.mem);
+    g.mem_dying.push(g.mem);
+    g.mem = 0;
+    PEAKS.get().retain(|w| w.0 != id);
+}
+
+/// memory.events のできごと (memcg.rs の event) と、ファイルの知らせ (Linux の __memcg_memory_event: swap のものは
+/// memory.swap.events、ほかは memory.events と memory.events.local)
+fn mem_event(s: u16, e: usize) {
+    use crate::memcg::{E_SWAP_FAIL, E_SWAP_HIGH, E_SWAP_MAX};
+    let swap = matches!(e, E_SWAP_HIGH | E_SWAP_MAX | E_SWAP_FAIL);
+    crate::memcg::event(s, e, |cg, local| match (local, swap) {
+        (true, false) => notify(cg, F_MEM_EVENTS_LOCAL),
+        (true, true) => {}
+        (false, false) => notify(cg, F_MEM_EVENTS),
+        (false, true) => notify(cg, F_SWAP_EVENTS),
+    });
+}
+
+/// OOM で殺したか (Linux の mem_cgroup_out_of_memory)
+enum Oom {
+    /// 前に殺したものがまだ終わっていない (Linux の oom_evaluate_task の abort: 待てばよい)
+    Waiting,
+    /// 殺した
+    Killed,
+    /// 殺せるものがない
+    Nobody,
+}
+
+/// 入れもの over (と子孫) にいるプロセスから、badness のいちばん大きいものを SIGKILL (Linux の out_of_memory の memcg の
+/// 道: select_bad_process と oom_kill_process)。殺したものの入れものから over までに memory.oom.group のものがあれば、
+/// そのいちばん上の中のみなも (Linux の mem_cgroup_get_oom_group と oom_kill_memcg_member: 殺したものも、もう一度数える)
+fn mem_kill(over: u16) -> Oom {
+    use crate::memcg;
+    let live = |p: &proc::Proc| p.state != State::Unused && p.state != State::Zombie && !p.kthread;
+    if proc::live().any(|p| live(p) && p.killed && memcg::descends(p.memcg, over)) {
+        return Oom::Waiting;
+    }
+    let Some(m) = memcg::get(over) else { return Oom::Nobody };
+    // 全部のページ (Linux の mem_cgroup_get_max: memory.max とスワップ)
+    let swap = (crate::vm::swap_totals().0 as u64).min(m.swap_max.load(Ordering::Relaxed));
+    let total = m.max.load(Ordering::Relaxed).saturating_add(swap).clamp(1, i64::MAX as u64 / 1000) as i64;
+    let Some((tgid, rss, comm)) = crate::oom::pick(|p| memcg::descends(p.memcg, over), total) else {
+        crate::println!("Out of memory and no killable processes...");
+        return Oom::Nobody;
+    };
+    let vs = proc::find_leader(tgid).map_or(over, |p| p.memcg);
+    let path = path_from(m.cg.load(Ordering::Relaxed), ROOT);
+    crate::oom::kill_memcg((tgid, rss, comm), &path);
+    mem_event(vs, memcg::E_OOM_KILL);
+    let mut og = 0;
+    if memcg::descends(vs, over) {
+        for (c, x) in memcg::chain(vs) {
+            if x.oom_group.load(Ordering::Relaxed) {
+                og = c;
+            }
+            if c == over {
+                break;
+            }
+        }
+    }
+    if og != 0 {
+        mem_event(og, memcg::E_OOM_GROUP_KILL);
+        let cg = memcg::get(og).map_or(ROOT, |x| x.cg.load(Ordering::Relaxed));
+        crate::println!("Tasks in {} are going to be killed due to memory.oom.group set", path_from(cg, ROOT));
+        let all: Vec<(u32, u16)> = proc::live()
+            .filter(|p| live(p) && p.is_leader() && p.tgid != 1 && proc::oom_adj(p).0 != -1000 && memcg::descends(p.memcg, og))
+            .map(|p| (p.tgid, p.memcg))
+            .collect();
+        for (t, s) in all {
+            crate::oom::kill_member(t);
+            mem_event(s, memcg::E_OOM_KILL);
+        }
+    }
+    Oom::Killed
+}
+
+/// memcg.rs の oom (charge が memory.max でしくじった。大きなロックを持って: Linux の try_charge_memcg の終わり)。
+/// memory.events の max を数え、回収しても (aios は入れものの中だけの回収をしない) 空かなければ oom を数えて OOM で
+/// 殺す。すぐやりなおしてよければ true。でなければ false (vm.rs → trap.rs が、殺されたなら終わり、でなければ少し待って
+/// やりなおす: 殺したものが終わってページが戻るまで)
+pub fn mem_oom(over: u16) -> bool {
+    use crate::memcg;
+    let me = proc::current();
+    if me.killed || crate::signal::fatal_pending(me) {
+        return false;
+    }
+    let Some(m) = memcg::get(over) else { return true };
+    mem_event(over, memcg::E_MAX);
+    if m.usage.load(Ordering::Relaxed) < m.max.load(Ordering::Relaxed) {
+        return true;
+    }
+    mem_event(over, memcg::E_OOM);
+    mem_kill(over);
+    false
+}
+
+/// Linux の calculate_high_delay (HZ を 1000 として ms で): s から根の手前までで memory.high をこえた割合 (2^20 を 1) の
+/// いちばん大きいものの 2 乗に比べて、charge したページ (64 ページを 1) の分
+fn high_delay(s: u16, nr: u64) -> u64 {
+    let mut ov: u128 = 0;
+    for (_, m) in crate::memcg::chain(s) {
+        let (u, h) = (m.usage.load(Ordering::Relaxed) as u128, m.high.load(Ordering::Relaxed).max(1) as u128);
+        if u > h {
+            ov = ov.max(((u - h) << 20) / h);
+        }
+    }
+    let ms = (ov * ov * 1000) >> 34;
+    (ms * nr as u128 / 64).min(2000) as u64
+}
+
+/// memcg.rs の handle_high (memory.high をこえて charge したあと、ユーザーへ戻る前に: Linux の
+/// mem_cgroup_handle_over_high)。こえている入れもの (根の手前まで) の memory.events に high を数えて回収し (aios は
+/// しない)、こえた分に応じて待たせる (10 ms までは待たない、2 秒まで。回収をあきらめるまで 16 回やりなおす)
+pub fn mem_high() {
+    use crate::memcg;
+    let p = proc::current();
+    let (s, n) = (p.memcg, p.memcg_high as u64);
+    if s == 0 || n == 0 {
+        return;
+    }
+    for round in 0..=MAX_RECLAIM_RETRIES {
+        let p = proc::current();
+        if p.killed || crate::signal::fatal_pending(p) {
+            return;
+        }
+        let over: Vec<u16> = memcg::chain(s).filter(|(_, m)| m.usage.load(Ordering::Relaxed) > m.high.load(Ordering::Relaxed)).map(|(c, _)| c).collect();
+        for c in over {
+            mem_event(c, memcg::E_HIGH);
+        }
+        let ms = high_delay(s, n);
+        if ms <= 10 {
+            return;
+        }
+        if round == MAX_RECLAIM_RETRIES {
+            let _ = proc::sleep_until(0, crate::timer::ticks_after(ms * 1_000_000));
+        }
+    }
+}
+
+/// Linux の memparse: simple_strtoull (base 0: 0x は 16 進、0 から始まれば 8 進。あふれは u64::MAX) のうしろの K、M、G、
+/// T、P、E (小文字も) をかける。(値, 残り)
+fn memparse(s: &str) -> (u64, &str) {
+    let b = s.as_bytes();
+    let (base, start) = match b {
+        [b'0', x, y, ..] if x | 0x20 == b'x' && y.is_ascii_hexdigit() => (16u64, 2),
+        [b'0', ..] => (8, 0),
+        _ => (10, 0),
+    };
+    let mut v: u64 = 0;
+    let mut i = start;
+    while let Some(&c) = b.get(i) {
+        let d = match c | 0x20 {
+            b'0'..=b'9' => (c - b'0') as u64,
+            l @ b'a'..=b'f' => (l - b'a' + 10) as u64,
+            _ => break,
+        };
+        if d >= base {
+            break;
+        }
+        v = v.checked_mul(base).and_then(|x| x.checked_add(d)).unwrap_or(u64::MAX);
+        i += 1;
+    }
+    let shl = match b.get(i).map(|c| c | 0x20) {
+        Some(b'e') => 60,
+        Some(b'p') => 50,
+        Some(b't') => 40,
+        Some(b'g') => 30,
+        Some(b'm') => 20,
+        Some(b'k') => 10,
+        _ => 0,
+    };
+    if shl != 0 && i > 0 {
+        v = if v.leading_zeros() < shl { u64::MAX } else { v << shl };
+        i += 1;
+    }
+    (v, &s[i..])
+}
+
+/// Linux の page_counter_memparse (前とうしろの空白をとってから): "max" か memparse のバイトをページに (切り捨て、
+/// max まで)。うしろに何か残れば EINVAL
+fn memparse_pages(t: &str) -> Result<u64, i64> {
+    if t == "max" {
+        return Ok(crate::memcg::MAX);
+    }
+    let (bytes, rest) = memparse(t);
+    if !rest.is_empty() {
+        return Err(crate::why::inval());
+    }
+    Ok((bytes / crate::memlayout::PGSIZE as u64).min(crate::memcg::MAX))
+}
+
+/// memory.min などの値 (Linux の seq_puts_memcg_tunable: max か バイト)
+fn tunable_text(v: u64) -> String {
+    if v >= crate::memcg::MAX { String::from("max\n") } else { format!("{}\n", v * crate::memlayout::PGSIZE as u64) }
+}
+
+/// memory.max に書く (Linux の memory_max_write): 上限を変え、中のものがそれより多ければ、回収 (aios はしない) の
+/// かわりに oom を数えて OOM で殺し、それが終わるのを待つ (シグナルが来るか、殺せるものがなくなるまで)
+fn mem_max_write(id: u64, text: &str) -> Result<(), i64> {
+    let v = memparse_pages(text.trim())?;
+    let m = memcg_of(id)?;
+    let s = get(id).map_or(0, |g| g.mem);
+    m.max.store(v, Ordering::Relaxed);
+    for _ in 0..1000 {
+        if m.usage.load(Ordering::Relaxed) <= v || get(id).is_none_or(|g| g.mem != s) {
+            break;
+        }
+        let p = proc::current();
+        if p.killed || crate::signal::deliverable(p) {
+            break;
+        }
+        mem_event(s, crate::memcg::E_OOM);
+        if matches!(mem_kill(s), Oom::Nobody) {
+            break;
+        }
+        if proc::sleep_until(0, crate::timer::ticks_after(10_000_000)).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// memory.reclaim に書く (Linux の user_proactive_reclaim): "量 [swappiness=0〜200|max]"。aios は入れものの中だけの
+/// 回収をしない: 0 のほかは EAGAIN (根はページキャッシュを捨てて、足りなければ EAGAIN)
+fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
+    let t = text.trim();
+    let (bytes, rest) = memparse(t);
+    if rest.len() == t.len() {
+        return Err(crate::why::inval());
+    }
+    for tok in rest.trim().split(' ').filter(|x| !x.is_empty()) {
+        match tok.strip_prefix("swappiness=") {
+            Some("max") => {}
+            Some(v) => {
+                let n = kstrtoll(v)?;
+                if !(0..=200).contains(&n) {
+                    return Err(crate::why::inval());
+                }
+            }
+            None => return Err(crate::why::inval()),
+        }
+    }
+    let n = (bytes / crate::memlayout::PGSIZE as u64) as usize;
+    if n == 0 || (id == ROOT && crate::vm::shrink_cache(n) >= n) {
+        return Ok(());
+    }
+    Err(-EAGAIN)
+}
+
+/// memory.peak と memory.swap.peak に書いた口 (Linux の cgroup_of_peak の watchers: cgroup、ファイル、口の値)
+type Watcher = (u64, u8, Weak<Cell<u64>>);
+static PEAKS: Bkl<Vec<Watcher>> = Bkl::new(Vec::new());
+
+/// memory.peak / memory.swap.peak に書く (Linux の peak_write: 中身は見ない)。その口は今の数から数えなおす。ほかの
+/// 書いた口は、それまでの local の watermark を下回らない
+fn peak_write(id: u64, f: u8, me: &Rc<Cell<u64>>) -> Result<(), i64> {
+    let m = memcg_of(id)?;
+    let (usage, lwm) = if f == F_MEM_PEAK { (&m.usage, &m.local_wm) } else { (&m.swap, &m.swap_local_wm) };
+    let u = usage.load(Ordering::Relaxed);
+    let old = lwm.swap(u, Ordering::Relaxed);
+    let w = PEAKS.get();
+    w.retain(|e| e.2.strong_count() > 0);
+    for e in w.iter().filter(|e| e.0 == id && e.1 == f) {
+        if let Some(c) = e.2.upgrade()
+            && !Rc::ptr_eq(&c, me)
+            && old > c.get()
+        {
+            c.set(old);
+        }
+    }
+    if me.get() == u64::MAX {
+        w.push((id, f, Rc::downgrade(me)));
+    }
+    me.set(u);
+    Ok(())
+}
+
+/// memory.peak / memory.swap.peak を読む (Linux の peak_show): 書いていない口はいちばん多かったとき、書いた口は
+/// その口の値と local の watermark の大きいほう
+fn peak_text(id: u64, f: u8, fd: u64) -> Result<String, i64> {
+    let m = memcg_of(id)?;
+    let (wm, lwm) = if f == F_MEM_PEAK { (&m.watermark, &m.local_wm) } else { (&m.swap_wm, &m.swap_local_wm) };
+    let v = if fd == u64::MAX { wm.load(Ordering::Relaxed) } else { fd.max(lwm.load(Ordering::Relaxed)) };
+    Ok(format!("{}\n", v * crate::memlayout::PGSIZE as u64))
+}
+
+/// memory.events / memory.events.local (Linux の __memory_events_show)
+fn mem_events_text(ev: &[core::sync::atomic::AtomicU64]) -> String {
+    use crate::memcg::*;
+    let r = |e: usize| ev[e].load(Ordering::Relaxed);
+    format!(
+        "low {}\nhigh {}\nmax {}\noom {}\noom_kill {}\noom_group_kill {}\nsock_throttled {}\n",
+        r(E_LOW),
+        r(E_HIGH),
+        r(E_MAX),
+        r(E_OOM),
+        r(E_OOM_KILL),
+        r(E_OOM_GROUP_KILL),
+        r(E_SOCK_THROTTLED)
+    )
+}
+
+/// memory.stat (Linux の memcg_stat_format の順)。根はシステムぜんたい (Linux の根の memcg は charge しないページも
+/// 数える)。aios が数えないもの (kernel_stack、slab など) は 0。無名と shmem はみな inactive_anon に
+const MEM_STAT_ZERO_EVENTS: [&str; 11] = [
+    "workingset_refault_anon",
+    "workingset_refault_file",
+    "workingset_activate_anon",
+    "workingset_activate_file",
+    "workingset_restore_anon",
+    "workingset_restore_file",
+    "workingset_nodereclaim",
+    "pgdemote_kswapd",
+    "pgdemote_direct",
+    "pgdemote_khugepaged",
+    "pgdemote_proactive",
+];
+
+fn mem_stat_text(id: u64) -> Result<String, i64> {
+    use crate::memcg::*;
+    let (anon, file, kernel, tables, shmem, vm) = if id == ROOT {
+        let total = crate::memlayout::ram_size() / crate::memlayout::PGSIZE;
+        let (free, cached, tables, shm) = (crate::kalloc::nfree(), crate::vm::cached_pages(), crate::vm::table_pages(), crate::vm::shared_pages());
+        let anon = total.saturating_sub(free + cached + tables) as u64;
+        (anon, (cached + shm) as u64, tables as u64, tables as u64, shm as u64, [0u64; NVM])
+    } else {
+        let m = memcg_of(id)?;
+        let st = |i: usize| m.stat[i].load(Ordering::Relaxed).max(0) as u64;
+        (st(S_ANON), st(S_FILE), st(S_KERNEL), st(S_PGTABLE), st(S_SHMEM), core::array::from_fn(|i| m.vm[i].load(Ordering::Relaxed)))
+    };
+    let pg = crate::memlayout::PGSIZE as u64;
+    let mut t = String::new();
+    let bytes = [
+        ("anon", anon),
+        ("file", file),
+        ("kernel", kernel),
+        ("kernel_stack", 0),
+        ("pagetables", tables),
+        ("sec_pagetables", 0),
+        ("percpu", 0),
+        ("sock", 0),
+        ("vmalloc", 0),
+        ("shmem", shmem),
+        ("file_mapped", 0),
+        ("file_dirty", 0),
+        ("file_writeback", 0),
+        ("swapcached", 0),
+        ("inactive_anon", anon + shmem),
+        ("active_anon", 0),
+        ("inactive_file", file.saturating_sub(shmem)),
+        ("active_file", 0),
+        ("unevictable", 0),
+        ("slab_reclaimable", 0),
+        ("slab_unreclaimable", 0),
+        ("slab", 0),
+    ];
+    for (k, v) in bytes {
+        t += &format!("{} {}\n", k, v * pg);
+    }
+    for k in MEM_STAT_ZERO_EVENTS {
+        t += &format!("{} 0\n", k);
+    }
+    let counts = [
+        ("pgsteal_kswapd", 0),
+        ("pgsteal_direct", vm[V_PGSTEAL_DIRECT]),
+        ("pgsteal_khugepaged", 0),
+        ("pgsteal_proactive", vm[V_PGSTEAL_PROACTIVE]),
+        ("pgscan_kswapd", 0),
+        ("pgscan_direct", vm[V_PGSCAN_DIRECT]),
+        ("pgscan_khugepaged", 0),
+        ("pgscan_proactive", vm[V_PGSCAN_PROACTIVE]),
+        ("pgrefill", 0),
+        ("pgscan", vm[V_PGSCAN_DIRECT] + vm[V_PGSCAN_PROACTIVE]),
+        ("pgsteal", vm[V_PGSTEAL_DIRECT] + vm[V_PGSTEAL_PROACTIVE]),
+        ("pswpin", 0),
+        ("pswpout", 0),
+        ("pgfault", vm[V_PGFAULT]),
+        ("pgmajfault", vm[V_PGMAJFAULT]),
+        ("pgactivate", 0),
+        ("pgdeactivate", 0),
+        ("pglazyfree", 0),
+        ("pglazyfreed", 0),
+        ("swpin_zero", 0),
+        ("swpout_zero", 0),
+    ];
+    for (k, v) in counts {
+        t += &format!("{} {}\n", k, v);
+    }
+    Ok(t)
+}
+
+/// 子に渡せる controller (Linux の cgroup_control: 根はみな、ほかは親の cgroup.subtree_control。threaded の cgroup は
+/// threaded の controller だけ)
 fn control(id: u64) -> u8 {
     if id == ROOT {
-        return C_CPU | C_PIDS;
+        return C_CPU | C_IO | C_MEMORY | C_PIDS;
     }
-    get(id).and_then(|g| get(g.parent)).map_or(0, |p| p.subtree)
+    let m = get(id).and_then(|g| get(g.parent)).map_or(0, |p| p.subtree);
+    if threaded(id) { m & THREADED } else { m }
 }
 
 /// cgroup.subtree_control に書く (Linux の cgroup_subtree_control_write): "+cpu"、"-pids" などを空白で並べる (同じ
-/// controller はあとのものが勝つ)。ほかの名前や +/- のないものは EINVAL。controller の順 (cpu、pids) に、使えない (親が
-/// 渡していない) ものを + は ENOENT、子が渡しているのに - は EBUSY。+ は cgroup_vet_subtree_control_enable: domain が
-/// domain invalid なら EOPNOTSUPP、根と threaded と thread root になれるもの (cpu も pids も threaded の controller) は
-/// よく、そのほかでタスクがいれば EBUSY
+/// controller はあとのものが勝つ)。ほかの名前や +/- のないものは EINVAL。controller の順 (cpu、io、memory、pids) に、
+/// 使えない (親が渡していない) ものを + は ENOENT、子が渡しているのに - は EBUSY。+ は
+/// cgroup_vet_subtree_control_enable: domain が domain invalid なら EOPNOTSUPP、根 (mixable) はよい。domain の controller
+/// (io、memory) は thread root と threaded では EOPNOTSUPP、タスクがいれば EBUSY。threaded の controller だけなら、
+/// threaded と thread root になれるものはよく、そのほかでタスクがいれば EBUSY
 fn subtree_write(id: u64, text: &str) -> Result<(), i64> {
     let (mut enable, mut disable) = (0u8, 0u8);
     for tok in text.trim().split(' ').filter(|t| !t.is_empty()) {
@@ -1142,8 +1698,17 @@ fn subtree_write(id: u64, text: &str) -> Result<(), i64> {
         if !valid_domain(dom(id)) {
             return Err(-EOPNOTSUPP);
         }
-        if id != ROOT && !can_be_thread_root(id) && !threaded(id) && has_tasks(id) {
-            return Err(-EBUSY);
+        if id != ROOT {
+            if enable & !THREADED != 0 {
+                if thread_root(id) || threaded(id) {
+                    return Err(-EOPNOTSUPP);
+                }
+                if has_tasks(id) {
+                    return Err(-EBUSY);
+                }
+            } else if !can_be_thread_root(id) && !threaded(id) && has_tasks(id) {
+                return Err(-EBUSY);
+            }
         }
     }
     let kids: Vec<u64> = g.kids.iter().copied().filter(|&k| get(k).is_some_and(|c| !c.dead)).collect();
@@ -1152,15 +1717,32 @@ fn subtree_write(id: u64, text: &str) -> Result<(), i64> {
         if enable & C_CPU != 0 {
             cpu_create(k);
         }
+        // domain の controller は threaded の子には作らない (Linux の cgroup_ss_mask)
+        if enable & C_IO != 0 && !threaded(k) {
+            io_create(k);
+        }
+        if enable & C_MEMORY != 0 && !threaded(k) {
+            mem_create(k);
+        }
         if enable & C_PIDS != 0 {
             pids_create(k);
         }
         if disable & C_CPU != 0 {
             cpu_destroy(k);
         }
+        if disable & C_IO != 0 {
+            io_destroy(k);
+        }
+        if disable & C_MEMORY != 0 {
+            mem_destroy(k);
+        }
         if disable & C_PIDS != 0 {
             pids_destroy(k);
         }
+    }
+    if (enable | disable) & C_MEMORY != 0 {
+        mem_refresh();
+        sweep();
     }
     Ok(())
 }
@@ -1222,16 +1804,20 @@ pub fn proc_text(p: &proc::Proc) -> String {
     format!("0::{}{}\n", path_from(p.cgroup, from), if dead { " (deleted)" } else { "" })
 }
 
-/// /proc/cgroups (Linux の proc_cgroupstats_show): controller (pids) ごとに、木の番号 (v2 の木は 0)、cgroup の数 (根と、
-/// 消してもまだ残っているものをふくむ)、使えるか
+/// /proc/cgroups (Linux の proc_cgroupstats_show): v1 にもある controller ごとに (v1 の名前: io は blkio。memory は
+/// MEMCG_V1 がないので出ない)、木の番号 (v2 の木は 0)、cgroup の数 (根と、消してもまだ残っているものをふくむ)、使えるか
 pub fn proc_cgroups() -> String {
     let n = tree().len();
-    format!("#subsys_name\thierarchy\tnum_cgroups\tenabled\ncpu\t0\t{}\t1\npids\t0\t{}\t1\n", n, n)
+    let mut s = String::from("#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
+    for name in ["cpu", "blkio", "pids"] {
+        s += &format!("{}\t0\t{}\t1\n", name, n);
+    }
+    s
 }
 
 /// /sys/kernel/cgroup/delegate (任せてよいファイル: Linux の CFTYPE_NS_DELEGATABLE のもの)
 pub fn delegate_text() -> &'static str {
-    "cgroup.procs\ncgroup.threads\ncgroup.subtree_control\n"
+    "cgroup.procs\ncgroup.threads\ncgroup.subtree_control\nmemory.oom.group\nmemory.reclaim\n"
 }
 
 /// /sys/kernel/cgroup/features (マウントのオプションの名前)
@@ -1242,16 +1828,21 @@ pub fn features_text() -> &'static str {
 // ---- マウント ----
 
 /// mount -t cgroup2 (Linux の cgroup2 の get_tree と parse_param): 根はいまの cgroup の namespace の根。オプションは
-/// nsdelegate と pids_localevents (と、ほかの controller のための名前: 受けるだけ)。知らないものは EINVAL
+/// nsdelegate、pids_localevents、memory_localevents (memory.events を events.local のように) と、受けて見せるだけの
+/// memory_recursiveprot、memory_hugetlb_accounting (favordynmods は受けるだけ)。知らないものは EINVAL
 /// ("cgroup2: Unknown parameter")
 pub fn mount(data: &str) -> Result<InodeRef, i64> {
     let mut deleg = None;
     let mut local = false;
+    let (mut mlocal, mut rprot, mut hugetlb) = (false, false, false);
     for o in data.split(',').filter(|o| !o.is_empty()) {
         match o {
             "nsdelegate" => deleg = Some(true),
             "pids_localevents" => local = true,
-            "favordynmods" | "memory_localevents" | "memory_recursiveprot" | "memory_hugetlb_accounting" => {}
+            "memory_localevents" => mlocal = true,
+            "memory_recursiveprot" => rprot = true,
+            "memory_hugetlb_accounting" => hugetlb = true,
+            "favordynmods" => {}
             _ => {
                 crate::println!("cgroup2: Unknown parameter '{}'", o.split('=').next().unwrap_or(o));
                 return Err(crate::why::inval());
@@ -1265,18 +1856,22 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             NS_DELEGATE.store(d, Ordering::Relaxed);
         }
         PIDS_LOCAL.store(local, Ordering::Relaxed);
+        crate::memcg::LOCAL_EVENTS.store(mlocal, Ordering::Relaxed);
         let mut o = String::new();
         if NS_DELEGATE.load(Ordering::Relaxed) {
             o.push_str(",nsdelegate");
         }
-        if local {
-            o.push_str(",pids_localevents");
+        // Linux の cgroup_show_options の順
+        for (on, name) in [(mlocal, ",memory_localevents"), (rprot, ",memory_recursiveprot"), (hugetlb, ",memory_hugetlb_accounting"), (local, ",pids_localevents")] {
+            if on {
+                o.push_str(name);
+            }
         }
         set_fs_opts(fs_id(), o);
     }
     VISIBLE.store(true, Ordering::Relaxed);
     let root = proc::current().cred.ns.cgroup_root();
-    Ok(Rc::new(CgInode { node: Node::Dir(root) }))
+    Ok(Rc::new(CgInode::new(Node::Dir(root))))
 }
 
 /// mount -t cgroup (v1): controller も名前つきの木もない (Linux も、controller がなく name= のないものは EINVAL)
@@ -1380,6 +1975,8 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
             proc::set_freezing(p, on);
         }
     }
+    // memory の入れものも行き先のものに (charge したページはもとの入れもののまま: Linux の v2 と同じ)
+    mem_refresh();
     sweep();
     changed(src);
     for c in from {
@@ -1497,6 +2094,29 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
             format!("{}\n", count(id))
         }
         F_PIDS_PEAK => format!("{}\n", pids()?.peak),
+        // io.stat: 根はディスクの読み書き (Linux の blkcg_fill_root_iostats)、ほかは数えないので空
+        F_IO_STAT if id == ROOT => crate::block::cgroup_io_stat(),
+        F_IO_STAT if g.io => String::new(),
+        F_IO_STAT => return Err(-ENODEV),
+        F_MEM_STAT => mem_stat_text(id)?,
+        // memory.*: -memory したあとに開いたままの fd は ENODEV
+        F_MEM_CURRENT => format!("{}\n", memcg_of(id)?.usage.load(Ordering::Relaxed) * crate::memlayout::PGSIZE as u64),
+        F_MEM_MIN => tunable_text(memcg_of(id)?.min.load(Ordering::Relaxed)),
+        F_MEM_LOW => tunable_text(memcg_of(id)?.low.load(Ordering::Relaxed)),
+        F_MEM_HIGH => tunable_text(memcg_of(id)?.high.load(Ordering::Relaxed)),
+        F_MEM_MAX => tunable_text(memcg_of(id)?.max.load(Ordering::Relaxed)),
+        F_MEM_EVENTS => mem_events_text(&memcg_of(id)?.ev),
+        F_MEM_EVENTS_LOCAL => mem_events_text(&memcg_of(id)?.ev_local),
+        F_MEM_OOM_GROUP => format!("{}\n", memcg_of(id)?.oom_group.load(Ordering::Relaxed) as u8),
+        F_SWAP_CURRENT => format!("{}\n", memcg_of(id)?.swap.load(Ordering::Relaxed) * crate::memlayout::PGSIZE as u64),
+        F_SWAP_HIGH => tunable_text(memcg_of(id)?.swap_high.load(Ordering::Relaxed)),
+        F_SWAP_MAX => tunable_text(memcg_of(id)?.swap_max.load(Ordering::Relaxed)),
+        F_SWAP_EVENTS => {
+            use crate::memcg::{E_SWAP_FAIL, E_SWAP_HIGH, E_SWAP_MAX};
+            let ev = &memcg_of(id)?.ev;
+            let r = |e: usize| ev[e].load(Ordering::Relaxed);
+            format!("high {}\nmax {}\nfail {}\n", r(E_SWAP_HIGH), r(E_SWAP_MAX), r(E_SWAP_FAIL))
+        }
         // pids_localevents なら、どちらもここで fork にしくじった数 (Linux の __pids_events_show)
         F_PIDS_EVENTS => {
             let p = pids()?;
@@ -1530,20 +2150,37 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
         F_EVENTS => format!("populated {}\nfrozen {}\n", populated(id) as u8, frozen(id) as u8),
         F_MAX_DESC => max_text(g.max_desc),
         F_MAX_DEPTH => max_text(g.max_depth),
-        // controller ごとの入れものの数 (Linux の nr_subsys_*: 自分のものと、子孫の生きているもの。持たなければ 0)
+        // controller ごとの入れものの数 (Linux の nr_subsys_*: 自分のものと、子孫の生きているもの。持たなければ 0)。
+        // 消えかけ (nr_dying_*) は、消したけれどまだ残っている cgroup (ゾンビが指している、memory の入れものにページが
+        // 残っている) と、使わなくなった memory の入れもの (ページがなくなるまで)
         F_STAT => {
+            sweep();
             let sub = subtree(id);
-            let dying = sub.iter().skip(1).filter(|&&c| get(c).is_some_and(|k| k.dead)).count();
-            // controller ごとに (cpu、pids の順)。入れものを持つか (根はいつも)
-            let on = |c: u64, bit: u8| get(c).is_some_and(|k| if bit == C_CPU { k.cpu.is_some() } else { k.pids.is_some() });
+            let all: Vec<u64> = tree().keys().copied().filter(|&t| t != id && descends(t, id)).collect();
+            let gone = |c: u64| get(c).is_some_and(|k| k.dead);
+            let dying = all.iter().filter(|&&c| gone(c)).count();
+            // controller ごとに (cpu、io、memory、pids の順)。入れものを持つか (根はいつも)
+            let on = |c: u64, bit: u8| {
+                get(c).is_some_and(|k| match bit {
+                    C_CPU => k.cpu.is_some(),
+                    C_IO => k.io,
+                    C_MEMORY => k.mem != 0,
+                    _ => k.pids.is_some(),
+                })
+            };
             let mut live = String::new();
             let mut dead = String::new();
             for &(name, bit) in &CONTROLLERS {
-                let n = if id == ROOT || on(id, bit) { 1 + sub.iter().skip(1).filter(|&&c| on(c, bit) && !get(c).is_some_and(|k| k.dead)).count() } else { 0 };
-                let d = sub.iter().skip(1).filter(|&&c| on(c, bit) && get(c).is_some_and(|k| k.dead)).count();
+                let n = if id == ROOT || on(id, bit) { 1 + sub.iter().skip(1).filter(|&&c| on(c, bit) && !gone(c)).count() } else { 0 };
+                let d = if bit == C_MEMORY {
+                    get(id).map_or(0, |k| k.mem_dying.len()) + all.iter().map(|&c| get(c).map_or(0, |k| k.mem_dying.len())).sum::<usize>()
+                } else {
+                    all.iter().filter(|&&c| on(c, bit) && gone(c)).count()
+                };
                 live += &format!("nr_subsys_{} {}\n", name, n);
                 dead += &format!("nr_dying_subsys_{} {}\n", name, d);
             }
+            let g = get(id).ok_or(-ENODEV)?;
             format!("nr_descendants {}\n{}nr_dying_descendants {}\n{}", g.nr_desc, live, dying, dead)
         }
         // 凍らせていたあいだ (cgroup.freeze に 1 を書いてから 0 を書くまで)
@@ -1581,8 +2218,9 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
         return Ok(());
     }
     let text = core::str::from_utf8(b).map_err(|_| crate::why::inval())?;
-    // nsdelegate のとき、自分の namespace の根のファイルは、任せてよいもの (procs、threads、subtree_control) のほかは EPERM
-    if NS_DELEGATE.load(Ordering::Relaxed) && !matches!(f, F_PROCS | F_THREADS | F_SUBTREE) {
+    // nsdelegate のとき、自分の namespace の根のファイルは、任せてよいもの (procs、threads、subtree_control、
+    // memory.oom.group、memory.reclaim) のほかは EPERM
+    if NS_DELEGATE.load(Ordering::Relaxed) && !matches!(f, F_PROCS | F_THREADS | F_SUBTREE | F_MEM_OOM_GROUP | F_MEM_RECLAIM) {
         let ns = &proc::current().cred.ns;
         if ns.cgroup.is_some() && ns.cgroup_root() == id {
             return Err(-EPERM);
@@ -1623,6 +2261,34 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
             Ok(())
         }
         F_CPU_MAX => cpu_max_write(id, text),
+        F_MEM_MAX => mem_max_write(id, text),
+        // Linux の memory_min_write などと swap_high_write、swap_max_write (memory.high を下げても回収はしない)
+        F_MEM_MIN | F_MEM_LOW | F_MEM_HIGH | F_SWAP_HIGH | F_SWAP_MAX => {
+            let v = memparse_pages(text.trim())?;
+            let m = memcg_of(id)?;
+            let a = match f {
+                F_MEM_MIN => &m.min,
+                F_MEM_LOW => &m.low,
+                F_MEM_HIGH => &m.high,
+                F_SWAP_HIGH => &m.swap_high,
+                _ => &m.swap_max,
+            };
+            a.store(v, Ordering::Relaxed);
+            Ok(())
+        }
+        // Linux の memory_oom_group_write: kstrtoint で 0 か 1
+        F_MEM_OOM_GROUP => {
+            let v = kstrtoll(text.trim())?;
+            if i32::try_from(v).is_err() {
+                return Err(-ERANGE);
+            }
+            if !(0..=1).contains(&v) {
+                return Err(crate::why::inval());
+            }
+            memcg_of(id)?.oom_group.store(v == 1, Ordering::Relaxed);
+            Ok(())
+        }
+        F_MEM_RECLAIM => mem_reclaim_write(id, text),
         F_CPU_BURST => {
             let b = kstrtoull(text)?;
             let c = *cpu_of(id).ok_or(-ENODEV)?;
@@ -1693,9 +2359,15 @@ enum Node {
 
 pub struct CgInode {
     node: Node,
+    /// memory.peak と memory.swap.peak の口ごとの値 (ページ。Linux の cgroup_of_peak: u64::MAX はまだ書いていない)
+    peak: Rc<Cell<u64>>,
 }
 
 impl CgInode {
+    fn new(node: Node) -> Self {
+        CgInode { node, peak: Rc::new(Cell::new(u64::MAX)) }
+    }
+
     fn ino(&self) -> u64 {
         match self.node {
             Node::Dir(id) => id,
@@ -1721,15 +2393,17 @@ impl CgInode {
     }
 }
 
-/// id にそのファイルがあるか (pids.* は pids の入れものを持つあいだだけ)
+/// id にそのファイルがあるか (controller のものは、その入れものを持つあいだだけ。根は根にもあるものだけ)
 fn file_on(id: u64, f: usize) -> bool {
-    if f >= F_PIDS_MAX as usize {
-        return id != ROOT && get(id).is_some_and(|g| g.pids.is_some());
+    let g = get(id);
+    match f as u8 {
+        F_PIDS_MAX.. => id != ROOT && g.is_some_and(|g| g.pids.is_some()),
+        F_MEM_CURRENT..=F_SWAP_EVENTS if id == ROOT => FILES[f].2,
+        F_MEM_CURRENT..=F_SWAP_EVENTS => g.is_some_and(|g| g.mem != 0),
+        F_IO_STAT => id == ROOT || g.is_some_and(|g| g.io),
+        F_CPU_WEIGHT..=F_CPU_BURST => id != ROOT && g.is_some_and(|g| g.cpu.is_some()),
+        _ => id != ROOT || FILES[f].2,
     }
-    if f >= F_CPU_WEIGHT as usize {
-        return id != ROOT && get(id).is_some_and(|g| g.cpu.is_some());
-    }
-    id != ROOT || FILES[f].2
 }
 
 impl Inode for CgInode {
@@ -1752,7 +2426,7 @@ impl Inode for CgInode {
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
         let Node::File(id, f) = self.node else { return Err(-EISDIR) };
-        let s = content(id, f)?;
+        let s = if matches!(f, F_MEM_PEAK | F_SWAP_PEAK) { peak_text(id, f, self.peak.get())? } else { content(id, f)? };
         let b = s.as_bytes();
         if off >= b.len() {
             return Ok(0);
@@ -1764,7 +2438,12 @@ impl Inode for CgInode {
 
     fn write_at(&self, _off: usize, b: &[u8]) -> Result<usize, i64> {
         let Node::File(id, f) = self.node else { return Err(-EISDIR) };
-        write(id, f, b)?;
+        // memory.peak と memory.swap.peak は口ごと (何を書いても、その口を数えなおす)
+        if matches!(f, F_MEM_PEAK | F_SWAP_PEAK) && !b.is_empty() {
+            peak_write(id, f, &self.peak)?;
+        } else {
+            write(id, f, b)?;
+        }
         Ok(b.len())
     }
 
@@ -1806,10 +2485,10 @@ impl Inode for CgInode {
             return Err(-ENOENT);
         }
         if let Some(f) = FILES.iter().position(|(n, _, _)| *n == name).filter(|&f| file_on(id, f)) {
-            return Ok(Rc::new(CgInode { node: Node::File(id, f as u8) }));
+            return Ok(Rc::new(CgInode::new(Node::File(id, f as u8))));
         }
         let k = g.kids.iter().copied().find(|&k| get(k).is_some_and(|c| c.name == name)).ok_or(-ENOENT)?;
-        Ok(Rc::new(CgInode { node: Node::Dir(k) }))
+        Ok(Rc::new(CgInode::new(Node::Dir(k))))
     }
 
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
@@ -1861,10 +2540,16 @@ impl Inode for CgInode {
             g.nr_desc += 1;
             a = g.parent;
         }
-        // 親が +pids していれば、はじめから pids を持つ
+        // 親が +pids していれば、はじめから pids を持つ (ほかも)
         let m = get(parent).map_or(0, |g| g.subtree);
         if m & C_CPU != 0 {
             cpu_create(id);
+        }
+        if m & C_IO != 0 {
+            io_create(id);
+        }
+        if m & C_MEMORY != 0 {
+            mem_create(id);
         }
         if m & C_PIDS != 0 {
             pids_create(id);
@@ -1874,7 +2559,7 @@ impl Inode for CgInode {
         if let Some(g) = get(id) {
             g.ev_state = (false, fz);
         }
-        Ok(Rc::new(CgInode { node: Node::Dir(id) }))
+        Ok(Rc::new(CgInode::new(Node::Dir(id))))
     }
 
     fn link(&self, _: &str, _: &InodeRef) -> Result<(), i64> {
@@ -1904,6 +2589,8 @@ impl Inode for CgInode {
                 x.throttled_at = None;
             }
         }
+        io_destroy(k);
+        mem_destroy(k);
         cpu_flags();
         let now = crate::timer::epoch_ns();
         if let Some(p) = get(parent) {

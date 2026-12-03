@@ -65,6 +65,7 @@ mod tlsf;
 mod mem;
 mod initrd;
 mod kalloc;
+mod memcg;
 mod memlayout;
 mod prof;
 mod inet;
@@ -291,6 +292,8 @@ pub extern "C" fn kmain() -> ! {
     // cpu controller: tick で cpu.max に時間をつけ、cpu.weight の重みを (proc.rs の account_tick)、止めたものは選ばない
     // (pick)。期間の終わりに quota を足す
     proc::register_cpu_hooks(proc::CpuHooks { tick: cgroup::cpu_tick, throttled: cgroup::cpu_throttled });
+    // memory controller: CLONE_INTO_CGROUP の子の入れもの、memory.max をこえた charge の OOM、memory.high の待ち
+    memcg::register_hooks(memcg::Hooks { of_cgroup: cgroup::mem_of, oom: cgroup::mem_oom, high: cgroup::mem_high });
     timer::every(1, cgroup::cpu_period_tick);
     // /dev/stdin や /proc/self/fd/N で、名前のないものを開くとき [quirk tty-root-fdlink] (proc の magic link)
     sysfile::register_fd_link(procfs::fd_link_file);

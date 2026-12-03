@@ -3450,6 +3450,50 @@ test/linux.config に CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH を足し�
   使った時間は Linux 19%、aios 20%、cpu.weight 300 と 100 の比は Linux 2.9 倍、aios 2.7 倍、idle はどちらも 0%
   (CPU 0 だけで回すもの。時間はおおまかな幅で出す)。cgroup、pids、cgevents、threaded も、cpu を入れた手本と同じ
 
+### cgroup v2 の memory controller (2026-12-03)
+
+todo.json の cgroup ののこりの controller から memory を (Linux の mm/memcontrol.c と mm/page_counter.c)。systemd の
+MemoryMax / MemoryHigh、runc / crun の --memory、aibox が使う。手本の test/linux.config に MEMCG を足した (ふつうの配布の
+Linux も入れる)。MEMCG は BLK_CGROUP を選ぶので、io controller も (io.stat だけ: 手本に io の方針 (IOCOST、
+BLK_DEV_THROTTLING) はない)。memory と io は domain の controller なので、threaded のきまりも変わる:
+
+- 使えるようにする: 根の cgroup.controllers は "cpu io memory pids"。+memory で子に memory.current、peak、min、low、high、
+  max、events、events.local、stat、oom.group、reclaim (0200) と memory.swap.current、high、max、peak、events (16 こ)。
+  根には memory.stat と memory.reclaim と io.stat。+io で子に io.stat (空)。/proc/cgroups は v1 にもあるものだけ: cpu、
+  blkio (io の v1 の名前)、pids (memory は MEMCG_V1 がないので出ない)。/sys/kernel/cgroup/delegate に memory.oom.group と
+  memory.reclaim。マウントの memory_localevents (memory.events を events.local のように)、memory_recursiveprot、
+  memory_hugetlb_accounting はオプションに見せる
+- domain の controller: threaded の cgroup の cgroup.controllers には出ない (threaded の controller の cpu と pids だけ)、
+  thread root で +memory は EOPNOTSUPP、タスクのいる cgroup で +memory は EBUSY (no internal process)、+memory した
+  cgroup は threaded にできない、threaded にした cgroup の memory.* は消える。根の子は根が mixable なので threaded になれる
+- 数える (memcg.rs、新しい extra): 入れものごとに使っているページの数 (Linux の page_counter: 子孫のものもふくみ、
+  charge は根の手前まで足す)、いちばん多かったとき、memory.stat の数、memory.events。ページ (kalloc の番号) ごとに持ち主の
+  入れものと種類を 16 ビットで持ち (Linux の folio の memcg_data)、kalloc::free が外す。数えるのは無名のページ (フォルトで
+  作ったもの、COW の写し、スワップから戻したもの)、ユーザーのページ表 (memory.stat の pagetables と kernel)、tmpfs (shmem と
+  file)。ページキャッシュとカーネルのスタック、slab は数えない (ちがい)。タスクの入れものは Proc の memcg (domain から上で
+  memory を持つはじめのもの: 移す・+memory / -memory のたびに cgroup.rs がなおす)。移っても charge はもとのまま (Linux の
+  v2 と同じ)。-memory / rmdir した入れものは、ページがなくなるまで残る (cgroup.stat の nr_dying_subsys_memory と、消した
+  cgroup の nr_dying_descendants)。ページフォルトの速い道 (大きなロックなし) は memory.high もこえないときだけ charge する
+- memory.max: こえる charge は大きなロックの道で events の max を数え、aios は入れものの中だけの回収をしないので oom を
+  数えて OOM で殺す (Linux の mem_cgroup_out_of_memory: 中のプロセスで badness のいちばん大きいもの、同じならあとのもの。
+  上限は memory.max とスワップ)。前に殺したものがまだ終わっていなければ待つ。殺されたのが自分ならシグナルの道で終わり、
+  でなければ少し待って同じ命令から。memory.oom.group なら、殺したものの入れものから上で oom.group のいちばん上の中のみなを
+  (殺したものも、もう一度 oom_kill に数える: Linux と同じ)。events は入れものと根の手前までに、events.local はそこだけ。
+  memory.max を中のものより小さくすると、下回るまで oom を数えて殺して待つ
+- memory.high: こえて charge したら (Proc の memcg_high)、ユーザーへ戻る前に、こえている入れものの events に high を数え、
+  Linux の calculate_high_delay のとおり (こえた割合の 2 乗、10 ms までは待たない、2 秒まで) 待たせる
+- 書きかた: memory.max / min / low / high / swap.max / swap.high は Linux の page_counter_memparse (前とうしろの空白を
+  とって "max" か、simple_strtoull の base 0 と K / M / G / T / P / E、ページに切り捨て、あふれは max。1.5M、-1、MAX は
+  EINVAL)。memory.oom.group は 0 か 1、memory.reclaim は "量 [swappiness=0〜200|max]" (0 のほかは EAGAIN: 回収しない。根は
+  ページキャッシュを捨てる)。memory.peak と memory.swap.peak は口ごと (何か書くとその口だけ今の数から。ほかの書いた口は
+  それまでの local の watermark を下回らない: Linux の peak_write)。memory.current、stat、events に書くと EINVAL
+- memory.stat は Linux の memcg_stat_format の言葉と順 (anon から swpout_zero まで 54 こ)。数えないものは 0、無名と shmem は
+  みな inactive_anon。根はシステムぜんたい (Linux の根の memcg は charge しないページも数える)
+- test/memcg.c (root で: test/ldiff.sh --root memcg) は Linux 7.4-rc5 と 360 行同じ (root、files、parse、charge、tmpfs、
+  oom、high、threaded。数はおおまかな幅で: Linux は 64 ページずつ charge して先にとっておく)。手本を変えたので、cgroup、
+  pids、cgevents、threaded、cpucg も見なおした (cgroup.c の /proc/cgroups に blkio が出るのをなおして同じ)。前に
+  使えない controller として書いていた +memory は +rdma に (EINVAL)
+
 ### 長い並び (op 150) で見つけた 4 つ (2026-11-23)
 
 sysdiff を 7.4-rc4 で、ext4 の種 10301〜10600 と tmpfs の種 10001〜10300 (どちらも op 150) にのばして見つけたもの:

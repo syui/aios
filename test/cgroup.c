@@ -393,7 +393,7 @@ static void sec_mount(void) {
   keys("cpu.stat");
   has("cgroup.procs", getpid());
   has("cgroup.threads", tid());
-  wr("cgroup.subtree_control", "+memory");
+  wr("cgroup.subtree_control", "+rdma");
   wr("cgroup.subtree_control", "");
   wr("cgroup.max.depth", "5");
   wr("cgroup.controllers", "x");

@@ -1243,6 +1243,31 @@ pub enum FaultErr {
     NoMem,
     /// 写したファイルの終わりより先、またはそのページがとれない (SIGBUS)
     Bus,
+    /// cgroup の memory.max をこえた (上限をこえた入れもの): fault_page が回収か OOM をしてやりなおす
+    Memcg(u16),
+    /// cgroup の memory.max をこえて、空けられなかった (いまのタスクが OOM で殺されたか、殺せるものがない): シグナルの
+    /// 道へ (殺されていなければ、少し待って同じ命令から)
+    Killed,
+}
+
+/// 無名のページ (フォルトで作ったもの) を、いまのタスクの memory の入れものに charge する。memory.max をこえるなら
+/// ページを返して Memcg (大きなロックの道)
+fn charged(page: *mut u8) -> Result<*mut u8, FaultErr> {
+    if crate::memcg::charge(page, crate::memcg::ANON, crate::memcg::Limit::Max) {
+        return Ok(page);
+    }
+    kalloc::free(page);
+    Err(FaultErr::Memcg(crate::memcg::over_max(crate::proc::current().memcg)))
+}
+
+/// fast_fault の charge (memory.high もこえないときだけ。こえるなら返して大きなロックの道へ)
+// [lockless]
+fn charged_fast(page: *mut u8) -> Option<*mut u8> {
+    if crate::memcg::charge(page, crate::memcg::ANON, crate::memcg::Limit::High) {
+        return Some(page);
+    }
+    kalloc::free(page);
+    None
 }
 
 /// fork の前半 (PageTable::prefork): PTE を写した表 (領域はまだ空) と、写した領域
@@ -1808,6 +1833,8 @@ impl PageTable {
                 }
                 let next = kalloc::alloc()? as *mut u64;
                 TABLES.fetch_add(1, Ordering::Relaxed);
+                // ページ表は memory の入れものの pagetables (上限は見ない)
+                crate::memcg::charge(next as *mut u8, crate::memcg::PGTABLE, crate::memcg::Limit::None);
                 // 0 にした中身が見えてから、ほかの CPU (copy_out_nofault) にたどらせる
                 unsafe { core::arch::asm!("dmb ishst") };
                 unsafe { *pte = v2p(next as usize) as u64 | PTE_VALID | PTE_TABLE };
@@ -1832,6 +1859,7 @@ impl PageTable {
             if e & PTE_VALID == 0 {
                 // kalloc::alloc は 0 にしたページ。0 の中身が (表をたどる CPU にも) 見えてからつなぐ (walk と同じ)
                 let next = kalloc::alloc()?;
+                crate::memcg::charge(next, crate::memcg::PGTABLE, crate::memcg::Limit::None);
                 unsafe { core::arch::asm!("dmb ishst") };
                 let new = v2p(next as usize) as u64 | PTE_VALID | PTE_TABLE;
                 match slot.compare_exchange(e, new, Ordering::AcqRel, Ordering::Acquire) {
@@ -2918,7 +2946,18 @@ impl PageTable {
         let timed = crate::smp::draw_here();
         let t0 = if timed { crate::timer::uptime_ns() } else { 0 };
         let mut kind = 0usize;
-        let r = self.fault_page_inner(va, write, force, &mut kind);
+        let mut r = self.fault_page_inner(va, write, force, &mut kind);
+        // cgroup の memory.max をこえた: 回収するか、入れものの中のものを OOM で殺して、やりなおす (Linux の try_charge の
+        // retry。いまのタスクが殺されたか、殺せるものがなければ Killed)
+        let mut tries = 0;
+        while let Err(FaultErr::Memcg(over)) = r {
+            tries += 1;
+            if tries > 64 || !crate::memcg::oom(over) {
+                r = Err(FaultErr::Killed);
+                break;
+            }
+            r = self.fault_page_inner(va, write, force, &mut kind);
+        }
         FAULT_KIND[kind].0.fetch_add(1, Ordering::Relaxed);
         if timed {
             FAULT_KIND[kind].1.fetch_add(crate::timer::uptime_ns().saturating_sub(t0) * crate::smp::SAMPLE, Ordering::Relaxed);
@@ -3004,7 +3043,7 @@ impl PageTable {
         if is_swap(e) {
             // スワップから読み戻す。スロットはほかのアドレス空間 (fork) とまだ共有しているかもしれない
             *kind = 4;
-            let page = self.alloc_page().ok_or(FaultErr::NoMem)?;
+            let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
             if swap::read(slot_of(e), page).is_err() {
                 kalloc::free(page);
                 return Err(FaultErr::NoMem);
@@ -3024,7 +3063,7 @@ impl PageTable {
             self.map_around(start, &back, prot, page_va, pte);
         } else if !has_page(e) {
             *kind = 6;
-            let page = self.alloc_page().ok_or(FaultErr::NoMem)?;
+            let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
             if let Backing::File { ino, off, fend, .. } = &back {
                 *kind = 7;
                 let n = PGSIZE.min(fend.saturating_sub(page_va));
@@ -3045,7 +3084,7 @@ impl PageTable {
             if !shared && kalloc::refs(old) > 1 {
                 // 共有しているので写す
                 *kind = 8;
-                let page = self.alloc_page().ok_or(FaultErr::NoMem)?;
+                let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
                 unsafe { core::ptr::copy_nonoverlapping(old, page, PGSIZE) };
                 if prot & PROT_EXEC != 0 {
                     sync_icache(page as usize, PGSIZE);
@@ -3281,7 +3320,7 @@ impl PageTable {
             let Some(page) = cached_page(&file_key(ino, foff), *ver, !write && prot & PROT_EXEC != 0) else { return (false, None) };
             if write {
                 // 書く (.data など): はじめから自分のものに写す
-                let Some(mine) = kalloc::alloc() else {
+                let Some(mine) = kalloc::alloc().and_then(charged_fast) else {
                     kalloc::put(page);
                     return (false, None);
                 };
@@ -3296,7 +3335,7 @@ impl PageTable {
                 (make_pte(v2p(page as usize) as u64, ro(prot), false), Some(page), None)
             }
         } else if !has_page(e) {
-            let Some(page) = kalloc::alloc() else { return (false, None) };
+            let Some(page) = kalloc::alloc().and_then(charged_fast) else { return (false, None) };
             (make_pte(v2p(page as usize) as u64, prot, false), Some(page), None)
         } else if write {
             if e & PTE_RDONLY == 0 && e & PTE_AF != 0 {
@@ -3307,7 +3346,7 @@ impl PageTable {
             let old = page_of(e);
             if kalloc::refs(old) > 1 {
                 // 共有しているので写す
-                let Some(page) = kalloc::alloc() else { return (false, None) };
+                let Some(page) = kalloc::alloc().and_then(charged_fast) else { return (false, None) };
                 unsafe { core::ptr::copy_nonoverlapping(old, page, PGSIZE) };
                 (make_pte(v2p(page as usize) as u64, prot, false), Some(page), Some(old))
             } else {

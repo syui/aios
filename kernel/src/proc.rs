@@ -553,6 +553,12 @@ pub struct Proc {
     /// (aios の cgroup は domain だけなので、プロセスのスレッドはみな同じ)。fork とスレッドで受けつぐ (clone3 の
     /// CLONE_INTO_CGROUP ならそこ)。cgroup.rs が cgroup.procs に書かれたときに変える。番号だけで、木は cgroup.rs が持つ
     pub cgroup: u64,
+    /// cgroup の memory controller の入れもの (memcg.rs の番号。0 は根: 数えない)。cgroup.rs が cgroup と入れものが
+    /// 変わるたびになおす (domain の cgroup から上で memory を持つはじめのもの)。fork とスレッドで受けつぐ
+    pub memcg: u16,
+    /// memory.high をこえて charge したページの数: ユーザーへ戻るときに待たせる (memcg::handle_high → cgroup.rs の
+    /// mem_high。Linux の memcg_nr_pages_over_high)
+    pub memcg_high: u32,
     /// cgroup.freeze で凍らせるように言われた (cgroup.rs が set_freezing で立てる: Linux の JOBCTL_TRAP_FREEZE) と、
     /// 凍って眠っている (freeze_while_frozen の中: Linux の cgroup_task_frozen)。シグナルの道で、とけるか SIGKILL まで眠る
     pub freezing: bool,
@@ -790,6 +796,8 @@ impl Proc {
         oom_score_adj_min: 0,
         personality: 0,
         cgroup: crate::ns::CGROUP_ROOT,
+        memcg: 0,
+        memcg_high: 0,
         freezing: false,
         frozen: false,
         nice: 0,
@@ -2905,6 +2913,9 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     // 凍っている cgroup で生まれた子は、はじめから凍る (Linux の cgroup_post_fork の CGRP_FREEZE)
     (child.cgroup, child.freezing) = cgroup.unwrap_or((parent.cgroup, parent.freezing));
     child.frozen = false;
+    // memory の入れものは親のもの (CLONE_INTO_CGROUP ならそこのもの)
+    child.memcg = if cgroup.is_some() { crate::memcg::of_cgroup(child.cgroup) } else { parent.memcg };
+    child.memcg_high = 0;
     // rlimit と oom_score_adj はプロセスが受けつぐ (Linux の copy_signal)。スレッドは代表のものを使う
     if !thread {
         let l = if parent.thread { find_leader_any(parent.tgid) } else { None };
