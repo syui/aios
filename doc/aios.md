@@ -3494,6 +3494,15 @@ BLK_DEV_THROTTLING) はない)。memory と io は domain の controller なの�
   pids、cgevents、threaded、cpucg も見なおした (cgroup.c の /proc/cgroups に blkio が出るのをなおして同じ)。前に
   使えない controller として書いていた +memory は +rdma に (EINVAL)
 
+あわせて見つけた OOM のまちがい: test/oomfault で hog を殺したあと、ほかのものまで殺していた (前のカーネルでは親の
+oomfault (272 ページ) が殺されて落ち、memory のあとではジョブのシェル (83 ページ) が殺されて ldiff の .st が書かれなかった)。
+exit はページ表を外して DEFERRED に置き、ゾンビになってから、CPU が大きなロックを放したところでページを返す。oom::dying は
+ゾンビを見ないので、そのすきにページの取れなかったフォルトが「前の相手はもう終わった」とみて、次にいちばん大きいもの (aios の
+badness は持っているページだけなので、スワップに出ている親より小さなシェルのほうが大きい) を殺していた。返している途中の表の数
+(vm::RELEASING) を数え、0 でないあいだは前の相手がまだとみて待つ (Linux の oom_evaluate_task も、殺したものの mm が
+片づく (MMF_OOM_SKIP) まで次を選ばない)。なおしたあとは hog だけが殺され、oomfault は Linux と同じ ok (exit 0。hog の
+大きさと書けた量は VM の RAM による)。
+
 ### 長い並び (op 150) で見つけた 4 つ (2026-11-23)
 
 sysdiff を 7.4-rc4 で、ext4 の種 10301〜10600 と tmpfs の種 10001〜10300 (どちらも op 150) にのばして見つけたもの:
