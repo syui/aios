@@ -23,6 +23,8 @@ ROOTS = [
     ("proc.rs", "kernel_enter"), ("proc.rs", "kernel_leave"), ("vm.rs", "free_deferred"),
     # syscall::register_fast_splice、file::register_fast_rw_sock、fastdir::FastFs (dyn)、debug::Tracer (dyn) の向こう
     ("splice.rs", "fast"), ("unix.rs", "fast_rw"),
+    # trap.rs が fast_fault のあと、BKL を取らずに数える (memory.stat の pgfault)
+    ("memcg.rs", "vm_event"),
 ]
 # 名前がカーネルの関数とかさなるが、呼ぶのは core や alloc のもの (Option、Vec、イテレータ、RefCell、atomic) である
 # ことが多い名前。印のある関数の中でこれを呼ぶときは、カーネルの関数とはみない

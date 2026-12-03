@@ -1260,9 +1260,10 @@ fn charged(page: *mut u8) -> Result<*mut u8, FaultErr> {
     Err(FaultErr::Memcg(crate::memcg::over_max(crate::proc::current().memcg)))
 }
 
-/// fast_fault の charge (memory.high もこえないときだけ。こえるなら返して大きなロックの道へ)
+/// fast_fault の kalloc と charge (memory.high もこえないときだけ。こえるなら返して大きなロックの道へ)
 // [lockless]
-fn charged_fast(page: *mut u8) -> Option<*mut u8> {
+fn alloc_charged_fast() -> Option<*mut u8> {
+    let page = kalloc::alloc()?;
     if crate::memcg::charge(page, crate::memcg::ANON, crate::memcg::Limit::High) {
         return Some(page);
     }
@@ -3320,7 +3321,7 @@ impl PageTable {
             let Some(page) = cached_page(&file_key(ino, foff), *ver, !write && prot & PROT_EXEC != 0) else { return (false, None) };
             if write {
                 // 書く (.data など): はじめから自分のものに写す
-                let Some(mine) = kalloc::alloc().and_then(charged_fast) else {
+                let Some(mine) = alloc_charged_fast() else {
                     kalloc::put(page);
                     return (false, None);
                 };
@@ -3335,7 +3336,7 @@ impl PageTable {
                 (make_pte(v2p(page as usize) as u64, ro(prot), false), Some(page), None)
             }
         } else if !has_page(e) {
-            let Some(page) = kalloc::alloc().and_then(charged_fast) else { return (false, None) };
+            let Some(page) = alloc_charged_fast() else { return (false, None) };
             (make_pte(v2p(page as usize) as u64, prot, false), Some(page), None)
         } else if write {
             if e & PTE_RDONLY == 0 && e & PTE_AF != 0 {
@@ -3346,7 +3347,7 @@ impl PageTable {
             let old = page_of(e);
             if kalloc::refs(old) > 1 {
                 // 共有しているので写す
-                let Some(page) = kalloc::alloc().and_then(charged_fast) else { return (false, None) };
+                let Some(page) = alloc_charged_fast() else { return (false, None) };
                 unsafe { core::ptr::copy_nonoverlapping(old, page, PGSIZE) };
                 (make_pte(v2p(page as usize) as u64, prot, false), Some(page), Some(old))
             } else {
