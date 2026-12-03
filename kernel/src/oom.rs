@@ -76,10 +76,12 @@ pub fn on_fault() -> bool {
     victim != me
 }
 
-/// 前に殺したもので、まだ終わっていないもの
+/// 前に殺したもので、まだ終わっていないもの。ゾンビになっても、終わったもののページをまだ返している途中
+/// (vm::releasing: exit は表を外して、CPU が大きなロックを放してから返す) なら、まだとみる。前はそのすきに
+/// フォルトしたものが、小さなもの (シェル) まで殺していた
 fn dying() -> Option<u32> {
     let v = VICTIM.load(Relaxed);
-    (v != 0 && crate::proc::find_where(|p| p.tgid == v).is_some()).then_some(v)
+    (v != 0 && (crate::proc::find_where(|p| p.tgid == v).is_some() || crate::vm::releasing())).then_some(v)
 }
 
 /// 全部のページ (Linux の totalram_pages + total_swap_pages)

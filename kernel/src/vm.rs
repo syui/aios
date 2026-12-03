@@ -1803,10 +1803,12 @@ impl PageTable {
         }
         let root = core::mem::replace(&mut self.root, core::ptr::null_mut());
         unload(v2p(root as usize));
+        RELEASING.fetch_add(1, Ordering::Relaxed);
         // 前に置いたものがまだあれば (ロックを放さずに続けて exit した)、それはここで
         let old = DEFERRED[crate::smp::id()].swap(root as usize, Ordering::Relaxed);
         if old != 0 {
             free_level(old as *mut u64, 1, false);
+            RELEASING.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -4436,6 +4438,15 @@ fn unload(root: usize) {
 /// CPU ごとの、exit で外してまだ返していないページ表の根 (PageTable::release_deferred。0 はなし)
 static DEFERRED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
+/// exit で外して、ページをまだ返しきっていない表の数 (DEFERRED に置いたものと、free_deferred が返している途中のもの)
+static RELEASING: AtomicUsize = AtomicUsize::new(0);
+
+/// 終わったプロセスのページが、まだ返している途中か (oom.rs: 殺したものがゾンビになっても、そのページが戻るまでは
+/// 次を殺さずに待つ。Linux の oom_evaluate_task が、殺したものの mm が片づく (MMF_OOM_SKIP) まで次を選ばないのと同じ)
+pub fn releasing() -> bool {
+    RELEASING.load(Ordering::Relaxed) != 0
+}
+
 /// この CPU が大きなロックを放したところで (ユーザーへ戻る、新しい子が走りだす、暇で眠る): exit で外した表を返す
 #[inline]
 // [lockless]
@@ -4445,6 +4456,7 @@ pub fn free_deferred() {
         let root = a.swap(0, Ordering::Relaxed);
         if root != 0 {
             free_level(root as *mut u64, 1, true);
+            RELEASING.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
