@@ -57,8 +57,12 @@ fn under(paths: &[String], file: &str) -> bool {
     paths.iter().any(|p| file.starts_with(p.as_str()))
 }
 
+/// 動いているか。終わって片づけられていないもの (ゾンビ: /proc/PID/stat の状態が Z か X) は終わったとみる
 fn alive(pid: u64) -> bool {
-    std::path::Path::new(&format!("/proc/{}", pid)).exists()
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) else { return false };
+    // "PID (名前) 状態 ...": 名前に ) があってもよいように、最後の ) のあと
+    let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.trim_start().chars().next());
+    !matches!(state, Some('Z' | 'X'))
 }
 
 /// 終わりの数行 (色を消して)
@@ -286,7 +290,14 @@ pub fn ship(v: &Value) -> Value {
             .process_group(0)
             .spawn();
         let pid = match child {
-            Ok(ch) => ch.id() as u64,
+            Ok(mut ch) => {
+                let pid = ch.id() as u64;
+                // 終わったら片づける (待たないと、aish-git が終わるまでゾンビのまま残る)
+                std::thread::spawn(move || {
+                    let _ = ch.wait();
+                });
+                pid
+            }
             Err(e) => return json!({ "text": text + &format!("{}: {}\n", c.publish, e), "done": true, "ok": false }),
         };
         let _ = std::fs::write(&sp, json!({ "sha": head, "kind": "publish", "pid": pid, "log": log, "started": now() }).to_string());
