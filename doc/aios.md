@@ -48,6 +48,7 @@ AI (Claude の aish、アイ) が aios をつかみ、自分で次の仕事を�
   | `pkg/upstream.json` | 配布元のどこを見るか | pkg_check (PKGBUILD と Arch の .nvchecker.toml から) | |
   | `pkg/ci.json` | CI で作る重いパッケージ | 人 | pkg.yml |
   | `todo.json` | のこりの課題 (open と doing だけ) | 人 | aish-pkg report |
+  | `better.json` | Linux よりよくする候補 (移行リスト: idea / seen / doing / wait / keep。移したものは「aios がえらんだちがい」へ) | 人 | test/kernel-json.py |
   パッケージの一覧 (name type src now latest) は `build/aish-pkg/pkg.json` に作り、リポジトリには入れない (PKGBUILD から
   作れて、配布元の最新は CI の毎日の報告にある)
 
@@ -4775,28 +4776,26 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 tmpfs-extend) を小さく起こす。新しい版の Linux で直ったかを、sysdiff の長い並びを待たずに見るため (2026-11-25: 7.4-rc4 は
 みな出る。2026-12-01: 7.4-rc5 は tmpfs-extend だけ。aios はみな ok)。
 
-#### Linux よりよくできそうなところ (候補)
+#### Linux よりよくする候補 (better.json)
 
-よい道のさがしかた: Linux 自身が「書いてあるとおりに動かない」とまとめているところを読む。man-pages (6.20) の
-BUGS の節 (man2 の 74、man7 の 25 のページ。多くは古い版のことで、もう直っている)、カーネルのソースの TODO と FIXME、
-AppArmor のように Linux の本体の外 (Ubuntu のカーネル、apparmor-next) にあるもの。まだ残っているものは、小さな
-プログラムで Linux 7.3.1 (test/linux-vm.sh exec) と aios の両方で動かしてたしかめる。上の表に入れたもの
-(select-ebadf、lock-deadlock、recvmmsg-timeout、send-notconn、apparmor-inet、pwrite-append) のほかに、2026-11-01 にたしかめたもの:
+えらんだちがいの手前の候補は、リポジトリの一番上の `better.json` (移行リスト。1 行 1 つ: id、area、status、since、
+linux (Linux のふるまい)、aios (いまの aios)、better (aios がとる道)、why、src (手がかり)) に置く。どの AI のセッションも
+同じものを見て、1 つずつ移していく:
 
-| もの | Linux 7.3.1 | aios (いま) | どうするか |
-|---|---|---|---|
-| recvmmsg で、受けたあとのエラー | 次の呼び出しで返すが、そのあいだの ICMP などで上書きされる (recvmmsg(2) の BUGS) | とっておいて次の受けとりでかならず返す (上の表の recvmmsg-error) | (した) |
-| mmap でファイルの終わりの先 (同じページ) に書いたもの | ページキャッシュに残り、あとの写しに見える (書き出しまで。mmap(2) の BUGS) | 書き出すとき (msync、munmap、終わり、sync) に 0 にするので、munmap のあとの写しには見えない。ほかのプロセスが写しているあいだは見える | 新しく写すときにも終わりの先を 0 に (POSIX) |
-| timerfd の時計 | CLOCK_PROCESS_CPUTIME_ID と CLOCK_THREAD_CPUTIME_ID は EINVAL (timer_create はできる。timerfd_create(2) の BUGS) | 使える (上の表の timerfd-cputime) | (した) |
-| execveat(fd, "", AT_EMPTY_PATH) の #! スクリプト | fd が close-on-exec なら ENOENT なので、fd がスクリプトにもれる (execveat(2) の BUGS) | Linux と同じ (test/execveat.c) | インタプリタが /dev/fd/N を開くので、もらさないと動かない。そのまま |
-| fcntl のロックと CLONE_FILES | ファイルの表を分けあうプロセスどうしで、ない行きどまりを EDEADLK にすることがある (fcntl_locking(2) の BUGS) | まだ見ていない | |
-| RLIMIT_CPU | SIGXCPU のハンドラがあると、やわらかい上限を 1 秒ずつ上げる (getrlimit(2) の BUGS) | まだ見ていない | |
-| AppArmor の AF_UNSPEC の connect | 7.3 は見ない。apparmor-next は connect の許しを見る (bind の AF_UNSPEC の長さも確かめる) | 7.3 と同じ | Linux の次の版に入ったら合わせる |
-| AppArmor の af_inet のラベル | (af_inet がない) | label= と peer=(label=) は区切りだけたどる (Ubuntu も) | ラベルの名前まで見る |
+- `idea`: 候補。手がかり (下) から Linux のふるまいを書いたもの。aios はまだ見ていない
+- `seen`: 小さなプログラムで、手本の Linux (test/linux-vm.sh exec か ldiff) と aios の両方で動かして、ちがいをたしかめた
+- `doing`: 移しているところ
+- 移しおわったら: 上の表と test/sysdiff.c の `chosen` に足し、カーネルのソースに「aios がえらんだちがい (名前)」の印、
+  test/chosen.c (か ldiff のテスト) でたしかめて、better.json の行を消す (同じ id をのこすと test/kernel-json.py が落ちる)
+- `wait`: Linux の次の版に入るのを待って合わせるもの
+- `keep`: Linux のままにすると決めたもの (why にわけ: そのふるまいに頼るプログラムがある、ABI)。あとで同じ候補を
+  考えなおさないように残す
 
-そのままにするもの (Linux のふるまいに頼るプログラムがある、ABI): select が EINTR でも timeout を書きかえる、
-sched_setscheduler が前の policy でなく 0 を返す、setfsuid / setfsgid がしくじりを知らせない、nice がスレッドごと、
-waitid の infop が NULL でもよい、EPOLLWAKEUP を黙って無視する。
+よい道のさがしかた: Linux 自身が「書いてあるとおりに動かない」とまとめているところを読む。man-pages の BUGS の節
+(2026-12-01 の git で、man2 と man2const と man7 の 102 のページ。多くは古い版のことで、もう直っている)、signal(7) の
+「stop signals で EINTR」のような節、カーネルのソースの TODO と FIXME、AppArmor のように Linux の本体の外 (Ubuntu の
+カーネル、apparmor-next) にあるもの、aios を作っていて見つけた実装のちがい (memcg の charge のまとめかたなど)。
+2026-11-01 に Linux 7.3.1 でたしかめたものと、2026-12-03 に man-pages から足したものが入っている。
 
 ## カーネルの中を見る (/proc/ai)
 
