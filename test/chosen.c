@@ -25,6 +25,7 @@
 #include <sys/uio.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/utsname.h>
 #include <sys/vfs.h>
@@ -741,6 +742,34 @@ static void getcwd_unreachable(void) {
     check("getcwd-unreachable", r < 0 && e == ENOENT, r > 0 && !strncmp(path, "(unreachable)/", 14), out);
 }
 
+static long long ts_ns(struct timespec t) { return t.tv_sec * 1000000000LL + t.tv_nsec; }
+
+static void nanosleep_remain(void) {
+    // SIGALRM を 20 us ごとに (ハンドラあり) 受けながら、nanosleep(rem) をくりかえす。aios の rem は、はじめに決めた
+    // 締め切りまでの差なので、渡した長さをこえない。Linux は締め切りに timer slack (50 us) を足したところまでの差を返す
+    // ので、早く起こされると渡したより長くなる (nanosleep(2) の BUGS)。400 回か 1 秒まで
+    struct sigaction sa = {.sa_handler = on_alarm};
+    sigaction(SIGALRM, &sa, NULL);
+    struct itimerval it = {{0, 20}, {0, 20}}, off = {{0, 0}, {0, 0}};
+    struct timespec req = {0, 10000000}, rem;
+    int tries = 0, grew = 0;
+    long long t0 = mono_ns();
+    setitimer(ITIMER_REAL, &it, NULL);
+    while (tries < 400 && mono_ns() - t0 < 1000000000LL) {
+        if (nanosleep(&req, &rem) == 0 || errno != EINTR)
+            break;
+        tries++;
+        if (ts_ns(rem) > ts_ns(req))
+            grew++;
+        req = rem;
+    }
+    setitimer(ITIMER_REAL, &off, NULL);
+    signal(SIGALRM, SIG_DFL);
+    char out[100];
+    snprintf(out, sizeof out, "rem above the req given: %d of %d", grew, tries);
+    check("nanosleep-remain", tries > 0 && grew == 0, grew > 0, out);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -771,6 +800,7 @@ int main(int argc, char **argv) {
             stop_eintr();
             rlimit_cpu_raise();
             getcwd_unreachable();
+            nanosleep_remain();
         }
     }
     if (!on_aios)

@@ -2835,7 +2835,10 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
     }
 }
 
-/// nanosleep / clock_nanosleep (壁と起動からの時計)。シグナルで起こされたら残りを rem に書いて EINTR
+/// nanosleep / clock_nanosleep (壁と起動からの時計)。シグナルで起こされたら残りを rem に書いて EINTR。
+/// aios がえらんだちがい (nanosleep-remain): 残りは、はじめに決めた期限 (until) までの差なので、渡した長さをこえない。
+/// Linux は期限に timer slack (ふつう 50 us) を足したところまでの差を返すので、早く起こされると渡したより長く、
+/// シグナルがつづくと rem でやりなおしても終わらないことがある (nanosleep(2) の BUGS)
 fn sys_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
     const TIMER_ABSTIME: u64 = 1;
     let want = read_valid_timespec(req)?;
