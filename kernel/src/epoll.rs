@@ -324,7 +324,7 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
     }
     let ep = epoll_of(epfd)?;
     // 期限は起動からの ns (proc::sleep_until_ns: tick の境めでなく、そのときに起きる)
-    let deadline = timeout_ns.map(|ns| crate::timer::uptime_ns().saturating_add(ns));
+    let deadline = timeout_ns.map(proc::timeout_at);
     loop {
         let got = {
             let _p = crate::prof::span("epoll:collect");

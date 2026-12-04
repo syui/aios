@@ -770,7 +770,7 @@ pub fn listen(u: &UnixRef, backlog: u32) -> R {
 
 /// 眠る (SO_RCVTIMEO / SO_SNDTIMEO か、recvmmsg の締め切りがあればそこまで: 時間切れは EAGAIN)
 fn wait(chan: usize, timeo: u64) -> Result<(), i64> {
-    let deadline = proc::recv_deadline(if timeo == 0 { 0 } else { crate::timer::ticks_after(timeo) });
+    let deadline = proc::recv_deadline(if timeo == 0 { 0 } else { proc::timeout_ticks(timeo) });
     if deadline == 0 {
         return proc::sleep(chan);
     }

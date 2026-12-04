@@ -447,6 +447,8 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     p.orig_x0 = a[0];
     p.last_sys = (nr, a[0], a[1]);
     p.why.clear();
+    // ハンドラを呼ばずにやりなおすものなら、はじめの期限で待つ (proc::timeout_at)
+    (p.call_at, p.resume_at) = (0, core::mem::take(&mut p.restart_at));
     crate::debug::count_sys(nr);
     // ヒープが予備にまで手をつけていれば、ここ (安全なところ) で空ける (oom.rs)
     crate::oom::check();
@@ -516,7 +518,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             crate::security::Permit::Interrupted { always } => {
                 tf.x[0] = (-EINTR_) as u64;
                 crate::debug::trace_sys_exit(nr, -EINTR_);
-                return Some(Restart { restartable: true, always });
+                return Some(Restart { restartable: true, sa: true, always, at: 0 });
             }
         }
     }
@@ -862,13 +864,24 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     }
     // ソケットを閉じたなら、送られている途中の輪を片づける (unix.rs の gc)
     crate::file::release_deferred(false);
-    // SA_RESTART でやり直してよいもの (Linux で ERESTARTSYS を返すもの)
-    let (restartable, always) = match nr {
+    if r != Err(-EINTR_) {
+        return None;
+    }
+    // やりなおすもの: (ハンドラを呼ばなければ、SA_RESTART のハンドラのあとも、いつも)
+    let (restartable, sa, always) = match nr {
         FUTEX => crate::futex::restart_kind(a[1], a[3] as usize),
-        // IOCTL: 端末の SIGTTOU (tty.rs の check_change) で止まって続けたら、やりなおす
-        _ => (matches!(nr, READ | WRITE | READV | WRITEV | OPENAT | WAIT4 | WAITID | FUTEX_WAITV | ACCEPT | ACCEPT4 | RECVFROM | SENDTO | RECVMSG | SENDMSG | CONNECT | IOCTL), false),
+        // Linux で ERESTARTSYS を返すもの。IOCTL: 端末の SIGTTOU (tty.rs の check_change) で止まって続けたら、やりなおす。
+        // FLOCK と FCNTL: ロックを待つもの (F_SETLKW、F_OFD_SETLKW)
+        READ | WRITE | READV | WRITEV | OPENAT | WAIT4 | WAITID | FUTEX_WAITV | ACCEPT | ACCEPT4 | RECVFROM | SENDTO | RECVMSG
+        | SENDMSG | CONNECT | IOCTL | FLOCK | FCNTL => (true, true, false),
+        // ハンドラを呼ばなければやりなおすもの (Linux の ERESTARTNOHAND と ERESTART_RESTARTBLOCK: 止めて SIGCONT で
+        // つづけたときなど)。aios がえらんだちがい (stop-eintr): Linux が EINTR でもどす epoll_pwait、semop、sigtimedwait も。
+        // 期限のあるものは、はじめの期限のままで (proc::timeout_at)
+        MSGRCV | MSGSND | NANOSLEEP | CLOCK_NANOSLEEP | PPOLL | PSELECT6 | EPOLL_PWAIT | EPOLL_PWAIT2 | SEMOP | SEMTIMEDOP
+        | RT_SIGTIMEDWAIT => (true, false, false),
+        _ => (false, false, false),
     };
-    (r == Err(-EINTR_)).then_some(Restart { restartable, always })
+    Some(Restart { restartable, sa, always, at: proc::current().call_at })
 }
 
 const EINTR_: i64 = 4;
@@ -2745,7 +2758,14 @@ fn sys_clock_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
         }
     }
     let now = timer::clock_ns(c)?;
-    let target = if flags & TIMER_ABSTIME != 0 { want } else { now.saturating_add(want) };
+    // ハンドラを呼ばずにやりなおすなら、はじめの CPU 時間の期限のまま (proc::timeout_at と同じ。ここだけはその時計の ns)
+    let me = proc::current();
+    let target = match core::mem::take(&mut me.resume_at) {
+        _ if flags & TIMER_ABSTIME != 0 => want,
+        0 => now.saturating_add(want),
+        at => at,
+    };
+    me.call_at = target;
     loop {
         // 相手がいなくなったら起きる
         let Ok(v) = timer::clock_ns(c) else { return Ok(0) };
@@ -2766,9 +2786,13 @@ fn sys_nanosleep(clock: u64, flags: u64, req: usize, rem: usize) -> R {
     const TIMER_ABSTIME: u64 = 1;
     let want = read_valid_timespec(req)?;
     let now_ns = || if matches!(clock as i32, 0 | 8 | 11) { timer::epoch_ns() } else { timer::uptime_ns() };
-    let rel = if flags & TIMER_ABSTIME != 0 { want.saturating_sub(now_ns()) } else { want };
-    // 期限は起動からの ns (tick の境めでなく、そのときに起きる: proc::sleep_until_ns)
-    let until = timer::uptime_ns().saturating_add(rel).max(1);
+    // 期限は起動からの ns (tick の境めでなく、そのときに起きる: proc::sleep_until_ns)。時刻 (TIMER_ABSTIME) は同じ引数で
+    // やりなおせば同じ期限
+    let until = if flags & TIMER_ABSTIME != 0 {
+        timer::uptime_ns().saturating_add(want.saturating_sub(now_ns())).max(1)
+    } else {
+        proc::timeout_at(want)
+    };
     while timer::uptime_ns() < until {
         // chan 0 は誰も起こさないので、期限まで眠る
         if let Err(e) = proc::sleep_until_ns(0, until) {

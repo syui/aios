@@ -748,6 +748,13 @@ pub struct Proc {
     pub wake_ns: u64,
     /// ソケットの受けとりで眠るときの締め切り (tick、0 なら無し。recvmmsg の timeout: socket::mmsg がおく)
     pub recv_deadline: u64,
+    /// このシステムコールが待っている期限 (起動からの ns、0 は無し。timeout_at が置く): シグナルで割りこまれたら、
+    /// syscall.rs が Restart にのせる
+    pub call_at: u64,
+    /// ハンドラを呼ばずにやりなおすときの期限 (signal.rs の deliver_now が置き、次の dispatch が resume_at へ)
+    pub restart_at: u64,
+    /// このシステムコールが、はじめの期限のままでやりなおすもの (0 は無し。timeout_at が 1 度だけ使う)
+    pub resume_at: u64,
     /// 眠りの待ち行列のつなぎ (chan のもの、期限つきのもの)
     wq: Link,
     tm: Link,
@@ -902,6 +909,9 @@ impl Proc {
         wake_at: 0,
         wake_ns: 0,
         recv_deadline: 0,
+        call_at: 0,
+        restart_at: 0,
+        resume_at: 0,
         wq: Link::NONE,
         tm: Link::NONE,
         rq: Link::NONE,
@@ -2354,6 +2364,25 @@ pub fn wake_expired_ns(now: u64) {
     if next != u64::MAX && next - now < crate::timer::TICK_NS {
         crate::timer::hr_arm(next - now);
     }
+}
+
+/// 期限つきで待つシステムコールの期限 (起動からの ns): いまから ns 後。ハンドラを呼ばずにやりなおしたもの (止めて
+/// SIGCONT でつづけたときなど) なら、はじめの期限のまま。aios がえらんだちがい (stop-eintr): Linux は nanosleep、
+/// futex、poll だけ restart_block で期限をのこし、select と ppoll と pselect6 は止まっていたあいだだけおそく、epoll_wait、
+/// semop、sigtimedwait、SO_RCVTIMEO / SO_SNDTIMEO のソケットは EINTR でもどる
+pub fn timeout_at(ns: u64) -> u64 {
+    let p = current();
+    let at = match core::mem::take(&mut p.resume_at) {
+        0 => crate::timer::uptime_ns().saturating_add(ns).max(1),
+        at => at,
+    };
+    p.call_at = at;
+    at
+}
+
+/// timeout_at の tick (sleep_until の期限: 切り上げ)
+pub fn timeout_ticks(ns: u64) -> u64 {
+    timeout_at(ns).div_ceil(crate::timer::TICK_NS)
 }
 
 /// ソケットの受けとりで眠るときの期限: d (tick、0 は無し。SO_RCVTIMEO から) と、いまのスレッドの受けとりの締め切り

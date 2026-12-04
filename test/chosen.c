@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/sendfile.h>
@@ -609,6 +610,54 @@ static void timerfd_cputime(void) {
     close(fd);
 }
 
+// 子が待つあいだに SIGSTOP で止めて (400 ms)、SIGCONT でつづける。ハンドラはない。子の答え (戻り値、errno、ms)
+static void stopped_wait(int which, long out[3]) {
+    int pfd[2];
+    out[0] = -2, out[1] = 0, out[2] = 0;
+    if (pipe(pfd) < 0)
+        return;
+    pid_t c = fork();
+    if (c == 0) {
+        close(pfd[0]);
+        long r, res[3];
+        long long t0 = mono_ns();
+        if (which == 0) {
+            int ep = epoll_create1(0);
+            struct epoll_event ev;
+            r = epoll_wait(ep, &ev, 1, 1000);
+        } else {
+            struct timeval tv = {1, 0};
+            r = select(0, NULL, NULL, NULL, &tv);
+        }
+        res[0] = r, res[1] = errno, res[2] = (mono_ns() - t0) / 1000000;
+        (void)!write(pfd[1], res, sizeof res);
+        _exit(0);
+    }
+    close(pfd[1]);
+    struct timespec a = {0, 100000000}, b = {0, 400000000};
+    nanosleep(&a, NULL);
+    kill(c, SIGSTOP);
+    nanosleep(&b, NULL);
+    kill(c, SIGCONT);
+    if (read(pfd[0], out, 3 * sizeof(long)) != 3 * sizeof(long))
+        out[0] = -2;
+    close(pfd[0]);
+    waitpid(c, NULL, 0);
+}
+
+static void stop_eintr(void) {
+    // 待つあいだに止めて (ハンドラなし) つづけたら: aios は、はじめの期限 (1000 ms) で 0。Linux は epoll_wait が EINTR、
+    // select は止まっていたぶん (400 ms) おそい (signal(7) の「Interruption of system calls ... by stop signals」)
+    long e[3], s[3];
+    stopped_wait(0, e);
+    stopped_wait(1, s);
+    char got[200];
+    snprintf(got, sizeof got, "epoll_wait %ld (%s) after %ld ms, select %ld after %ld ms", e[0], e[0] < 0 ? strerror(e[1]) : "-", e[2],
+             s[0], s[2]);
+    int ontime = e[0] == 0 && e[2] >= 950 && e[2] < 1250 && s[0] == 0 && s[2] >= 950 && s[2] < 1250;
+    check("stop-eintr", ontime, e[0] == -1 && e[1] == EINTR && s[0] == 0 && s[2] >= 1300, got);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -636,6 +685,7 @@ int main(int argc, char **argv) {
             send_notconn();
             timerfd_cputime();
             recvmmsg_error();
+            stop_eintr();
         }
     }
     if (!on_aios)

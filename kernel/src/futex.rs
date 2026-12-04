@@ -391,7 +391,7 @@ fn deadline(cmd: u64, op: u64, ts: usize) -> Result<Option<u64>, i64> {
     if rel == 0 {
         return Ok(Some(0));
     }
-    Ok(Some(crate::timer::uptime_ns().saturating_add(rel).max(1)))
+    Ok(Some(proc::timeout_at(rel)))
 }
 
 // ---- システムコール ----
@@ -943,13 +943,14 @@ pub fn kick(tgid: u32) -> usize {
     n
 }
 
-/// シグナルで割り込まれたときのやり直しかた (Linux の答え): LOCK_PI はいつもやり直す (ERESTARTNOINTR)、時間の
-/// ある WAIT はハンドラが動けば EINTR (ERESTART_RESTARTBLOCK)、ほかは SA_RESTART なら (ERESTARTSYS)
-pub fn restart_kind(op: u64, timeout: usize) -> (bool, bool) {
+/// シグナルで割り込まれたときのやり直しかた (ハンドラを呼ばなければ、SA_RESTART のハンドラのあとも、いつも。Linux の
+/// 答え): LOCK_PI はいつもやり直す (ERESTARTNOINTR)、時間のある WAIT はハンドラが動けば EINTR、動かなければはじめの
+/// 期限のまま (ERESTART_RESTARTBLOCK の futex_wait_restart)、ほかは SA_RESTART なら (ERESTARTSYS)
+pub fn restart_kind(op: u64, timeout: usize) -> (bool, bool, bool) {
     let cmd = op & !(PRIVATE_FLAG | CLOCK_REALTIME);
     match cmd {
-        LOCK_PI | LOCK_PI2 => (true, true),
-        WAIT | WAIT_BITSET if timeout != 0 => (false, false),
-        _ => (true, false),
+        LOCK_PI | LOCK_PI2 => (true, true, true),
+        WAIT | WAIT_BITSET if timeout != 0 => (true, false, false),
+        _ => (true, true, false),
     }
 }

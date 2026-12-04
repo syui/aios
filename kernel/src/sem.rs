@@ -434,8 +434,7 @@ fn semtimedop(id: i64, sops: usize, nsops: i64, timeout: usize) -> Result<i64, i
         if sec < 0 || !(0..1_000_000_000).contains(&ns) {
             return Err(crate::why::inval());
         }
-        let tick = 1_000_000_000 / crate::timer::HZ;
-        Some(crate::timer::ticks() + ((sec as u64 * 1_000_000_000 + ns as u64).div_ceil(tick)).max(1))
+        Some(proc::timeout_ticks(sec as u64 * 1_000_000_000 + ns as u64).max(crate::timer::ticks() + 1))
     } else {
         None
     };

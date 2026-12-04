@@ -686,8 +686,14 @@ pub fn parent_reaps_automatically(parent: &Proc) -> bool {
 /// 待ちが割り込まれたシステムコールを、戻る前にやり直させる印。restartable は Linux の ERESTARTSYS (ハンドラが
 /// 動くなら SA_RESTART のときだけ)、always は ERESTARTNOINTR (ハンドラが動いてもいつも。futex の LOCK_PI)
 pub struct Restart {
+    /// ハンドラを呼ばなければ、やりなおす (止めて SIGCONT でつづけたとき、無視するシグナルで起こされたとき)
     pub restartable: bool,
+    /// SA_RESTART のハンドラのあとも、やりなおす (Linux の ERESTARTSYS)
+    pub sa: bool,
+    /// いつもやりなおす (Linux の ERESTARTNOINTR)
     pub always: bool,
+    /// 待っていた期限 (起動からの ns、0 は無し): ハンドラを呼ばずにやりなおすなら、この期限のまま (proc::timeout_at)
+    pub at: u64,
 }
 
 const FRAME_INFO: usize = 128;
@@ -949,7 +955,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
             },
             _ => {
                 if let Some(r) = &interrupted {
-                    if r.always || (r.restartable && a.flags & SA_RESTART != 0) {
+                    if r.always || (r.sa && a.flags & SA_RESTART != 0) {
                         restart(p, tf);
                     }
                 }
@@ -974,11 +980,13 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
             p.sig_mask = m;
         }
     }
-    // ハンドラが呼ばれずに割り込みが終わったなら、黙ってやり直す
+    // ハンドラが呼ばれずに割り込みが終わったなら、黙ってやり直す (待っていた期限はそのまま: aios がえらんだちがい
+    // (stop-eintr))
     if !handled {
         if let Some(r) = interrupted {
-            if r.restartable {
+            if r.restartable || r.always {
                 restart(p, tf);
+                p.restart_at = r.at;
                 // svc をもう一度: 1 命令ずつなら SPSR.SS を 1 に (Linux の do_signal の user_rewind_single_step)
                 crate::hwdebug::rewind(p, tf);
             }
@@ -1243,7 +1251,7 @@ pub fn rt_sigtimedwait(set: usize, info: usize, timeout: usize) -> R {
         let mut b = [0u8; 16];
         proc::current().pt().copy_in(&mut b, timeout).ok_or(-EFAULT)?;
         let ns = u64::from_le_bytes(b[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[8..].try_into().unwrap());
-        crate::timer::uptime_ns().saturating_add(ns).max(1)
+        proc::timeout_at(ns)
     };
     loop {
         let p = proc::current();

@@ -468,7 +468,7 @@ fn upgrade(w: &Option<W>) -> Option<InetRef> {
 /// 眠る (SO_RCVTIMEO / SO_SNDTIMEO か、recvmmsg の締め切りがあればそこまで: 時間切れは EAGAIN)。until は時刻で
 /// やることの時刻 (0 は無し)
 fn wait(chan: usize, timeo: u64, until: u64) -> Result<(), i64> {
-    let deadline = proc::recv_deadline(if timeo == 0 { 0 } else { crate::timer::ticks_after(timeo) });
+    let deadline = proc::recv_deadline(if timeo == 0 { 0 } else { proc::timeout_ticks(timeo) });
     let d = match (deadline, until) {
         (0, x) | (x, 0) => x,
         (a, b) => a.min(b),

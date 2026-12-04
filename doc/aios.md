@@ -4686,7 +4686,8 @@ ANDN XOR と OPARG_SHIFT)、前の値をくらべた答えで 2 つめの語も�
 語でまとめて待ち、起こされたものの番号を返す。スレッドが終わるときの CLONE_CHILD_CLEARTID の起こしは共有の op (Linux の
 mm_release) で、持っていた PI のロックは待っているものにゆずる。CLOCK_REALTIME の印は WAIT_BITSET と LOCK_PI2 だけ
 (Linux 7.3 は FUTEX_WAIT にも ENOSYS)。シグナルで割り込まれたら、時間のない WAIT は SA_RESTART でやり直し、時間のある WAIT
-はハンドラが動けば EINTR、LOCK_PI はいつもやり直す (Linux の ERESTARTSYS、ERESTART_RESTARTBLOCK、ERESTARTNOINTR)。起こす
+はハンドラが動けば EINTR (動かなければはじめの期限のまま: stop-eintr)、LOCK_PI はいつもやり直す (Linux の ERESTARTSYS、
+ERESTART_RESTARTBLOCK、ERESTARTNOINTR)。起こす
 側は、行列から出したスレッドだけを起こす (いまはスレッドごとの場所で眠る: 上の「futex の待ちの行列」)。ロックなしの速い道 (PRIVATE の WAKE で待つもの
 がいない、WAIT で値がちがう) はそのまま (時間、そろっていないアドレス、bitset 0 のときは答えがちがうので、ふつうの道へ)。
 長い並びで出たほかのちがいは 2 つ: listen する前に shutdown(SHUT_WR) した口から生まれた子は、印を受けついでつながったところで
@@ -4745,6 +4746,7 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | audit-field-value | audit のルールの値の決まりを見て EINVAL: LOGINUID_SET は 0 か 1、PERM は 15 まで、FILETYPE は S_IFMT のビットだけ、FIELD_COMPARE は AUDIT_MAX_FIELD_COMPARE まで、SADDR_FAM は AF_MAX より下 | 値をたしかめるところ (audit_field_valid) が、値を入れる前の f->val (0) を見るので、どれも通る。FIELD_COMPARE の知らない番号は、そのルールを合わせるたびに WARN (カーネルのスタックを kmsg に) | Linux のコードが書いてあるとおりのふるまい (値をたしかめるつもりのコードが効いていない)。root がまちがって足したルールが黙って何にも合わない (FILETYPE、PERM) か、カーネルの WARN を出しつづける (FIELD_COMPARE) のを、足すときに知らせる。test/auditrules.c が Linux ではこれをまねてくらべる |
 | timerfd-cputime | timerfd_create で CPU の時計 (CLOCK_PROCESS_CPUTIME_ID、CLOCK_THREAD_CPUTIME_ID: 作ったプロセスかスレッドのもの) もとれる。その CPU 時間が期限をこえたら読める (tick ごとに見る。期限とのこりはその時計の ns) | EINVAL (timerfd_create(2) の BUGS: timer_create では CPU の時計のタイマを作れるのに) | CPU を使いすぎたことを、シグナルなしで epoll などといっしょに待てる (シグナルのハンドラはライブラリの中で使いにくい)。同じ時計を timer_create と timerfd で分ける理由がない |
 | recvmmsg-error | recvmmsg が 1 つ目より後でしくじったら (読めない入れ物の EFAULT など)、受けた数を返し、そのエラーはソケットのエラーとは別にとっておく: 次の受けとり (recv、recvmsg、recvmmsg、read) か SO_ERROR でかならず返して消す (それまで POLLERR)。EAGAIN はとっておかない | sk_err に書く: 次の send が持っていき (送らずにそのエラー)、ICMP のエラーが上書きし、SO_ERROR でも消えるので、受けとる側に返らないことがある (recvmmsg(2) の BUGS) | 受けとりのエラーは受けとる側に。送るほうが関係のないエラーでしくじらないように |
+| stop-eintr | 待つシステムコールをハンドラなしで止めて (SIGSTOP、Ctrl-Z、strace -p) SIGCONT でつづけたら、はじめの期限のままつづける: nanosleep、clock_nanosleep (CPU の時計も)、futex、ppoll / pselect6 (poll と select)、epoll_pwait / epoll_pwait2、semop / semtimedop、rt_sigtimedwait、msgrcv / msgsnd、flock と F_SETLKW、SO_RCVTIMEO / SO_SNDTIMEO のソケット (proc::timeout_at が期限をのこし、signal.rs がやりなおす。test/stopeintr.c を ldiff で 26 の待ちをくらべる)。ハンドラが動いたときは Linux と同じ | nanosleep と futex と poll は期限をのこすが、select と ppoll と pselect6 は止まっていたぶんだけおそく、epoll_wait、semop、sigtimedwait、SO_RCVTIMEO / SO_SNDTIMEO のソケットの accept・recv・connect・send は EINTR でもどる (signal(7)、ptrace(2) の BUGS) | POSIX は止めてつづけただけで EINTR になるのをみとめていない。aish の Ctrl-Z と fg や strace -p で、EINTR を思っていないプログラムがしくじったり、待つ時間がのびたりしない |
 
 #### 手本の Linux のまちがい
 
