@@ -52,6 +52,24 @@ pub fn pipestatus() -> Vec<i32> {
     unsafe { (*(&raw const PIPESTATUS)).clone() }
 }
 
+/// 回収した子のいちばん多く使ったメモリ (KiB: wait4 の ru_maxrss のいちばん大きなもの。time の %M)
+static mut MAXRSS: u64 = 0;
+
+/// いままでの MAXRSS を返して 0 に (time のはじめとおわり)
+pub fn take_maxrss() -> u64 {
+    unsafe { core::mem::take(&mut *(&raw mut MAXRSS)) }
+}
+
+/// waitpid と同じだが、子の rusage の ru_maxrss を MAXRSS に
+pub fn wait_child(pid: i32, st: &mut i32, flags: i32) -> i32 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::wait4(pid, st, flags, &mut ru) };
+    if r > 0 {
+        unsafe { *(&raw mut MAXRSS) = (*(&raw const MAXRSS)).max(ru.ru_maxrss as u64) };
+    }
+    r
+}
+
 pub fn record(pid: i32, st: i32) {
     for j in jobs().iter_mut() {
         let Some(k) = j.pids.iter().position(|(p, _)| *p == pid) else { continue };
@@ -142,7 +160,7 @@ pub fn foreground(idx: usize) -> i32 {
             continue;
         };
         let mut st = 0;
-        let r = unsafe { libc::waitpid(pid, &mut st, libc::WUNTRACED) };
+        let r = wait_child(pid, &mut st, libc::WUNTRACED);
         if r > 0 {
             record(r, st);
         } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
@@ -169,7 +187,7 @@ pub fn foreground(idx: usize) -> i32 {
 pub fn report_jobs() {
     loop {
         let mut st = 0;
-        let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED) };
+        let r = wait_child(-1, &mut st, libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED);
         if r <= 0 {
             break;
         }
@@ -349,7 +367,7 @@ pub fn signal_number(s: &str) -> Option<i32> {
 pub fn report_jobs_quiet() {
     loop {
         let mut st = 0;
-        let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED) };
+        let r = wait_child(-1, &mut st, libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED);
         if r <= 0 {
             break;
         }

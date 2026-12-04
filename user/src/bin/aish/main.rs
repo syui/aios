@@ -546,7 +546,7 @@ impl Shell {
             unsafe {
                 libc::close(fd);
                 let mut w = 0;
-                while libc::waitpid(pid, &mut w, 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+                while jobs::wait_child(pid, &mut w, 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
             }
         }
         st
@@ -556,7 +556,10 @@ impl Shell {
         if !last || p.neg {
             self.cond += 1;
         }
-        let start = p.time.then(|| (std::time::Instant::now(), cpu_times()));
+        let start = p.time.then(|| {
+            jobs::take_maxrss();
+            (std::time::Instant::now(), cpu_times())
+        });
         let mut st = if p.cmds.len() == 1 {
             let st = self.run_cmd(&p.cmds[0]);
             self.arrays.insert("PIPESTATUS".into(), vec![st.to_string()]);
@@ -574,8 +577,15 @@ impl Shell {
         }
         if let Some((t0, (u0, s0))) = start {
             let (u1, s1) = cpu_times();
-            let f = |d: f64| format!("{}m{:.3}s", (d / 60.0) as u64, d % 60.0);
-            eprintln!("\nreal\t{}\nuser\t{}\nsys\t{}", f(t0.elapsed().as_secs_f64()), f(u1 - u0), f(s1 - s0));
+            // bash と同じ: time -p は POSIX の形、TIMEFORMAT があればその形 (空なら出さない)、なければ既定の形
+            let fmt = if p.time_posix { Some(POSIX_TIMEFORMAT.to_string()) } else { self.get_var("TIMEFORMAT") };
+            let fmt = fmt.unwrap_or_else(|| BASH_TIMEFORMAT.to_string());
+            if !fmt.is_empty() {
+                match time_text(&fmt, t0.elapsed().as_secs_f64(), u1 - u0, s1 - s0, jobs::take_maxrss()) {
+                    Ok(t) => eprintln!("{}", t),
+                    Err(c) => eprintln!("aish: TIMEFORMAT: `{}': invalid format character", c),
+                }
+            }
         }
         if p.neg {
             st = (st == 0) as i32;
@@ -1447,7 +1457,7 @@ impl Shell {
         unsafe { libc::close(fds[0]) };
         if pid > 0 {
             let mut st = 0;
-            while unsafe { libc::waitpid(pid, &mut st, 0) } < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+            while jobs::wait_child(pid, &mut st, 0) < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
             self.subst_status = Some(exit_code(st));
         }
         let mut s = String::from_utf8_lossy(&out).into_owned();
@@ -3287,6 +3297,65 @@ fn read_line() -> io::Result<Option<String>> {
             return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
         }
     }
+}
+
+/// time の既定の形と、time -p の形 (bash の BASH_TIMEFORMAT と POSIX_TIMEFORMAT)
+const BASH_TIMEFORMAT: &str = "\nreal\t%3lR\nuser\t%3lU\nsys\t%3lS";
+const POSIX_TIMEFORMAT: &str = "real %2R\nuser %2U\nsys %2S";
+
+/// TIMEFORMAT の形で (bash と同じ): %[p][l]R・U・S は経った時間・ユーザー・カーネルの秒 (p は小数のけた 0〜3、既定 3。
+/// l は 1m2.500s の形。けたより下は切り捨て)、%P は CPU の割合 ((U + S) / R)、%% は %。aish が足したもの: %M は、そのあいだに終わった子の
+/// いちばん多く使ったメモリ (KiB: wait4 の ru_maxrss。zsh の TIMEFMT の %M と同じ)。知らない文字は Err (bash は何も出さない)
+fn time_text(fmt: &str, real: f64, user: f64, sys: f64, maxrss: u64) -> Result<String, char> {
+    let mut out = String::new();
+    let mut it = fmt.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let mut prec = 3usize;
+        let mut long = false;
+        let mut modified = false;
+        if let Some(d) = it.peek().and_then(|c| c.to_digit(10)) {
+            prec = (d as usize).min(3);
+            modified = true;
+            it.next();
+        }
+        if it.peek() == Some(&'l') {
+            long = true;
+            modified = true;
+            it.next();
+        }
+        let sec = |v: f64, out: &mut String| {
+            let scale = 10u64.pow(prec as u32);
+            let t = (v.max(0.0) * scale as f64) as u64;
+            let (whole, frac) = (t / scale, t % scale);
+            let body = |w: u64| if prec == 0 { format!("{}", w) } else { format!("{}.{:0w$}", w, frac, w = prec) };
+            if long {
+                out.push_str(&format!("{}m{}s", whole / 60, body(whole % 60)));
+            } else {
+                out.push_str(&body(whole));
+            }
+        };
+        match it.next() {
+            Some('%') => out.push('%'),
+            Some('R') => sec(real, &mut out),
+            Some('U') => sec(user, &mut out),
+            Some('S') => sec(sys, &mut out),
+            Some('P') => {
+                // 1/100 % で切り捨て (bash と同じ)
+                let cpu = if real > 0.0 { ((user + sys) / real * 10000.0) as u64 } else { 0 };
+                out.push_str(&format!("{}.{:02}", cpu / 100, cpu % 100));
+            }
+            Some('M') => out.push_str(&maxrss.to_string()),
+            Some(o) => return Err(o),
+            // おしまいの % だけはそのまま。%3 や %l で終われば、bash と同じく NUL を知らない文字に
+            None if modified => return Err('\0'),
+            None => out.push('%'),
+        }
+    }
+    Ok(out)
 }
 
 /// time 用: このシェルと終わった子の CPU 時間 (user, sys) の秒

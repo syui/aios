@@ -57,8 +57,10 @@ pub enum Compound {
 #[derive(Clone, Debug)]
 pub struct Pipeline {
     pub neg: bool,
-    /// time: 終わったら、かかった時間 (real / user / sys) を標準エラーに (bash と同じ形)
+    /// time: 終わったら、かかった時間 (real / user / sys) を標準エラーに (bash と同じ形: TIMEFORMAT)
     pub time: bool,
+    /// time -p: POSIX の形 (real 0.00 のように。TIMEFORMAT は見ない)
+    pub time_posix: bool,
     pub cmds: Vec<Cmd>,
 }
 
@@ -588,8 +590,13 @@ impl Parser {
 
     fn pipeline(&mut self) -> Result<Pipeline, Error> {
         let time = self.is_word("time")?;
+        let mut time_posix = false;
         if time {
             self.take()?;
+            if self.is_word("-p")? {
+                self.take()?;
+                time_posix = true;
+            }
         }
         let neg = self.is_word("!")?;
         if neg {
@@ -601,7 +608,7 @@ impl Parser {
             self.skip_newlines()?;
             cmds.push(self.command()?);
         }
-        Ok(Pipeline { neg, time, cmds })
+        Ok(Pipeline { neg, time, time_posix, cmds })
     }
 
     fn command(&mut self) -> Result<Cmd, Error> {
@@ -727,7 +734,7 @@ impl Parser {
             Cmd::Compound(body, r) if r.is_empty() => Ok(Cmd::Func(name, body)),
             // f() { ...; } > out: 呼ぶたびにつけかえる (中身を { } でくるむ)
             c @ Cmd::Compound(..) => {
-                let ao = AndOr { first: Pipeline { neg: false, time: false, cmds: vec![c] }, rest: vec![] };
+                let ao = AndOr { first: Pipeline { neg: false, time: false, time_posix: false, cmds: vec![c] }, rest: vec![] };
                 Ok(Cmd::Func(name, Rc::new(Compound::Brace(vec![Item { ao, bg: false, text: String::new(), line: 0 }]))))
             }
             _ => Err(Error::Syntax(format!("{}: function body must be a compound command", name))),

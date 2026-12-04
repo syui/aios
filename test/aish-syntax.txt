@@ -44,3 +44,8 @@ f() { cat "$1"; }; f <(echo infunc)	infunc
 echo "<(no)" '>(no)'	<(no) >(no)
 exec 3< <(echo q); cat <&3	q
 hash -r; hash ls && echo found; hash nosuchcmd 2>/dev/null || echo missing	found|missing
+TIMEFORMAT='[%0R %0U %0S %0lR %%]'; time true	[0 0 0 0m0s %]
+TIMEFORMAT=; time true; echo ok	ok
+TIMEFORMAT='%Q'; time true	aish: TIMEFORMAT: `Q': invalid format character
+{ time -p true; } 2>&1 | sed 's/[0-9]//g'	real .|user .|sys .
+{ TIMEFORMAT=%M; time env true; } 2>&1 | awk '{print ($1 > 100)}'	1
