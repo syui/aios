@@ -1642,9 +1642,25 @@ impl Shell {
                 0
             }
             "pwd" => {
-                // -L / -P も (どちらもリンクをたどったあとの場所)
-                println!("{}", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default());
-                0
+                // -L / -P も (どちらもリンクをたどったあとの場所)。消されたディレクトリにいる (getcwd が ENOENT) ときは bash と
+                // 同じ: -P はしくじり、-L (既定) は覚えている $PWD
+                match std::env::current_dir() {
+                    Ok(p) => {
+                        println!("{}", p.display());
+                        0
+                    }
+                    Err(e) => match self.get_var("PWD").filter(|d| d.starts_with('/') && !a.iter().any(|x| x == "-P")) {
+                        Some(d) => {
+                            println!("{}", d);
+                            0
+                        }
+                        None => {
+                            let why = if e.kind() == io::ErrorKind::NotFound { "No such file or directory".to_string() } else { e.to_string() };
+                            eprintln!("pwd: error retrieving current directory: getcwd: cannot access parent directories: {}", why);
+                            1
+                        }
+                    },
+                }
             }
             "export" => {
                 if a.is_empty() || a[0] == "-p" {

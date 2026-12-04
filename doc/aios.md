@@ -885,7 +885,12 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   EPERM)、fd の表をほかのスレッドと分けておらず (EINVAL)、chroot の中でなければ (EPERM) できる。chroot(2) のたしかめる
   順も Linux と同じに (引く、ディレクトリか、通れるか、CAP_SYS_CHROOT。前は CAP が先で、通れるかを見ていなかった)。
   getcwd は根の外の cwd (chroot の前の cwd、failfs の根) に Linux と同じく "(unreachable)" をつける (前は本当のルート
-  からのパスを返していた。glibc はこれを見て自分で .. をたどりなおし、ENOENT か EOPNOTSUPP に)。aios は fs_struct を
+  からのパスを返していた。glibc はこれを見て自分で .. をたどりなおし、ENOENT か EOPNOTSUPP に)。消されたディレクトリに
+  いれば (rmdir したもの、消したディレクトリの fd へ fchdir したもの、同じ名前で作りなおされていても) Linux と同じく ENOENT
+  (前は前のパスを返していた)。chdir と fchdir でディレクトリの inode を持ち (proc::Files の cwd_ino: Linux の fs->pwd の
+  かわり)、そのリンクの数が 0 なら消えたもの。大きなロックなしの getcwd (file::fast_getcwd) は、たしかめてから
+  ディレクトリが消えていなければ (vfs::dirs_gone) そのまま。test/getcwd.c (ldiff --root、tmpfs と ext4) は Linux と同じ
+  (18 行)。aish の pwd も bash と同じく、消されたディレクトリでは -P がしくじり、-L (既定) は $PWD。aios は fs_struct を
   fd の表といっしょに持つので、「fs を分けている」は fd の表を分けているか (CLONE_FILES だけで分けた子も数える)
 - chroot と / で始まるリンク (test/chrootlink.c): パスの覚え (vfs の PATHS) の鍵にプロセスの根が入っていないので、
   / で始まるリンクを通った答えを、根のちがう人が使っていた。chroot の外の人が先に /R/a (→ /tmp/x) をたどると、R に

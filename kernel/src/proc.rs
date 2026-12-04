@@ -181,6 +181,11 @@ pub struct Fd {
 pub struct Files {
     pub fds: Vec<Option<Fd>>,
     pub cwd: String,
+    /// いまのディレクトリの inode (Linux の fs->pwd の dentry のかわり: chdir と fchdir で持つ。None はまだ引いていない)。
+    /// 消されたか (リンクが 0) を getcwd が見る (パスは同じ名前で作りなおされたものを指すかもしれない)
+    pub cwd_ino: Option<crate::vfs::InodeRef>,
+    /// cwd があるのをたしかめたときの vfs::dirs_gone (大きなロックなしの getcwd は、それからディレクトリが消えていなければ見ない)
+    pub cwd_seen: Seen,
     /// chroot のルート (先頭 / なし、"" は本当のルート。fork と exec で受けつぐ)
     pub root: String,
     /// RLIMIT_NOFILE のソフトの上限 (fork と exec で受けつぐ)
@@ -222,6 +227,27 @@ impl Clone for Gate {
     // 写した表は別の表なので、数は 0 から
     fn clone(&self) -> Self {
         Gate::default()
+    }
+}
+
+/// Files の cwd_seen (大きなロックなしで読む)
+#[derive(Default)]
+pub struct Seen(core::sync::atomic::AtomicU64);
+
+impl Seen {
+    // [lockless]
+    pub fn get(&self) -> u64 {
+        self.0.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set(&self, v: u64) {
+        self.0.store(v, core::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Clone for Seen {
+    fn clone(&self) -> Self {
+        Seen(core::sync::atomic::AtomicU64::new(self.get()))
     }
 }
 
@@ -332,13 +358,21 @@ impl Files {
     }
 
     /// いまのディレクトリを変える (chdir、fchdir。大きなロックの中で)。ほかのスレッドが大きなロックなしの stat や open
-    /// (statc::usable) で読んでいるあいだは待つ (前のものは門の外で落とす)
-    pub fn set_cwd(&mut self, cwd: String) {
+    /// (statc::usable) で読んでいるあいだは待つ (前のものは門の外で落とす)。ino はそのディレクトリ (None ならパスから
+    /// あとで引く: マウントを動かしたときなど)
+    pub fn set_cwd_at(&mut self, cwd: String, ino: Option<crate::vfs::InodeRef>) {
         let old = {
             let _w = self.gate.write();
+            self.cwd_seen.set(0);
             core::mem::replace(&mut self.cwd, cwd)
         };
+        let old_ino = core::mem::replace(&mut self.cwd_ino, ino);
         drop(old);
+        drop(old_ino);
+    }
+
+    pub fn set_cwd(&mut self, cwd: String) {
+        self.set_cwd_at(cwd, None);
     }
 
     /// chroot のルートを変える (set_cwd と同じく門を通して)
@@ -1988,7 +2022,7 @@ pub fn user_init() {
     }
     let p = alloc_proc().expect("user_init: no proc slot");
     p.load_image(img);
-    let mut files = Files { fds: Vec::new(), cwd: String::new(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
+    let mut files = Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
     let console = file::new(Kind::Tty(crate::tty::console()), 2);
     for _ in 0..3 {
         files.add(console.clone(), false, 0);
@@ -2010,7 +2044,7 @@ pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
     let p = alloc_proc()?;
     p.kthread = true;
     p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, mmap_next: MMAP_BASE, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT }));
-    p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
+    p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(name);
     p.context.x19_x30[11] = main as usize as u64; // x30 (lr)

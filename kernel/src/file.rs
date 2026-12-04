@@ -2209,7 +2209,8 @@ pub fn fast_getcwd(me: &proc::Proc, buf: usize, len: usize) -> Option<i64> {
     let files = me.files.as_ref()?;
     let _gate = if files.private() { None } else { Some(files.get().gate.read()?) };
     let t = files.get();
-    if !t.root.is_empty() {
+    // chroot の中と、たしかめてからディレクトリが消えたときは大きなロックの道で (sysfile::getcwd)
+    if !t.root.is_empty() || t.cwd_seen.get() != crate::vfs::dirs_gone() {
         return None;
     }
     let cwd = t.cwd.as_bytes();

@@ -49,3 +49,4 @@ TIMEFORMAT=; time true; echo ok	ok
 TIMEFORMAT='%Q'; time true	aish: TIMEFORMAT: `Q': invalid format character
 { time -p true; } 2>&1 | sed 's/[0-9]//g'	real .|user .|sys .
 { TIMEFORMAT=%M; time env true; } 2>&1 | awk '{print ($1 > 100)}'	1
+mkdir gonedir && cd gonedir && rmdir ../gonedir && pwd | sed 's|.*/||'; pwd -P; echo $?	gonedir|pwd: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory|1

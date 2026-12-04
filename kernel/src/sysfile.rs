@@ -1908,6 +1908,9 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
         vfs::forget_gone(id);
     }
     let dir = flags & AT_REMOVEDIR != 0;
+    if dir {
+        vfs::dir_gone();
+    }
     // Linux と同じ順: 消えたもの (リンクの数が変わった IN_ATTRIB、なくなれば DELETE_SELF と IGNORED)、それから親に DELETE
     if let Some(v) = victim {
         if !dir {
@@ -2114,6 +2117,9 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     if let Some(r) = replaced
         && (r.meta().is_dir() || r.meta().nlink == 0)
     {
+        if r.meta().is_dir() {
+            vfs::dir_gone();
+        }
         inotify::gone(&r);
     }
     Ok(0)
@@ -3263,6 +3269,18 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
 
 pub fn getcwd(buf: usize, len: usize) -> R {
     let files = proc::current().files();
+    // 消されたディレクトリにいれば ENOENT (Linux の d_unlinked。fchdir で入ったものも、同じ名前で作りなおされていても)。
+    // そのあとディレクトリが消えていなければ、もう見ない (大きなロックなしの file::fast_getcwd も)
+    let gone = vfs::dirs_gone();
+    if files.cwd_seen.get() != gone {
+        if files.cwd_ino.is_none() {
+            files.cwd_ino = vfs::cwd_inode(&files.cwd).ok().filter(|i| i.meta().is_dir());
+        }
+        if !files.cwd_ino.as_ref().is_some_and(|i| i.meta().nlink != 0) {
+            return Err(-ENOENT);
+        }
+        files.cwd_seen.set(gone);
+    }
     // chroot の中ではルートからのパス。根の外 (chroot の前の cwd、failfs の根) は、本当のルートからのパスの前に
     // "(unreachable)" (Linux と同じ。glibc はこれを見て、自分で .. をたどりなおす)
     let (cwd, out_of_root) = match files.cwd.strip_prefix(files.root.as_str()) {
@@ -3292,7 +3310,7 @@ pub fn chdir(pathp: usize) -> R {
         return Err(-ENOTDIR);
     }
     cred::current().check(&ino.meta(), PX)?;
-    files.set_cwd(full);
+    files.set_cwd_at(full, Some(ino));
     Ok(0)
 }
 
@@ -3746,11 +3764,11 @@ fn lsm_mount(srcp: usize, typep: usize, datap: usize, flags: u64, full: &str, di
 
 pub fn fchdir(fd: u64) -> R {
     let f = file_of(fd)?;
-    let path = match &f.borrow().kind {
-        Kind::Inode(i, p) if i.meta().is_dir() => p.clone(),
+    let (path, ino) = match &f.borrow().kind {
+        Kind::Inode(i, p) if i.meta().is_dir() => (p.clone(), i.clone()),
         _ => return Err(-ENOTDIR),
     };
-    proc::current().files().set_cwd(path);
+    proc::current().files().set_cwd_at(path, Some(ino));
     Ok(0)
 }
 

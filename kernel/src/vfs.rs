@@ -1919,6 +1919,20 @@ fn inode_noperm(path: &str) -> Result<InodeRef, i64> {
     Ok(cur)
 }
 
+/// 消したディレクトリの数 (1 から。rmdir と、rename で上書きしたディレクトリ)。getcwd が、cwd をたしかめてから
+/// ディレクトリが消えたかを見る (proc::Files の cwd_seen)
+static DIRS_GONE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+// [lockless]
+pub fn dirs_gone() -> u64 {
+    DIRS_GONE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// ディレクトリを消した (リンクが 0 になった)
+pub fn dir_gone() {
+    DIRS_GONE.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+}
+
 /// いまのディレクトリ (パス cwd) の inode。上のディレクトリを通れなくても (Linux の cwd の dentry)
 pub fn cwd_inode(cwd: &str) -> Result<InodeRef, i64> {
     match resolve("", cwd, true) {
