@@ -44,13 +44,18 @@ fn rearm() {
     program(cpu);
 }
 
-/// perf: ns ののちに、この CPU のタイマを鳴らす (perf の時計のサンプル。もっと早い期限があればそのまま)
+/// perf: ns ののちに、この CPU のタイマを鳴らす (perf の時計のサンプル。もっと早い期限があればそのまま)。
+/// カウンタの目盛りは切り上げる: 切り捨てると、鳴ったときの uptime_ns がまだ期限の数 ns 前で、hr_run が期限の来て
+/// いないものとして見すごし、次の tick まで鳴らなかった (100 us の itimer が眠っているあいだに 10 ms あいた)
 pub fn hr_arm(ns: u64) {
     let cpu = crate::smp::id();
     let now = counter();
-    let at = now + (ns as u128 * freq() as u128 / 1_000_000_000) as u64;
+    let at = now + (ns as u128 * freq() as u128).div_ceil(1_000_000_000) as u64;
+    // 過ぎていても、まだ割り込みで見ていないもの (割り込みを止めたカーネルの中で過ぎた) は、あとの期限で上書きしない
+    // (見たものは tick が 0 にする)。前は上書きしていて、itimer を鳴らしなおしたすぐあとに nanosleep で眠ると、その
+    // itimer の期限が消えて cpu0 の次の tick まで鳴らなかった
     let cur = HR[cpu].load(Ordering::Relaxed);
-    if cur == 0 || cur <= now || at < cur {
+    if cur == 0 || at < cur {
         HR[cpu].store(at.max(1), Ordering::Relaxed);
     }
     program(cpu);
@@ -275,17 +280,18 @@ pub fn idle(on: bool) {
         return;
     }
     if on {
-        // 精しい期限 (眠りの期限や perf) が先にあれば、tick は止めてもそのときだけ鳴らす
+        // 精しい期限 (眠りの期限、itimer や POSIX タイマー、perf) があれば、tick は止めてもそのときだけ鳴らす。もう
+        // 過ぎていても (割り込みを止めていたカーネルの中で来た) 鳴らしたまま: wfi がすぐ起きて hr_run が見る。前は
+        // 過ぎていればタイマを止めていて、その期限は cpu0 の次の tick まで見られず、100 us の itimer が 10 ms あいた
         let cpu = crate::smp::id();
         let h = HR[cpu].load(Ordering::Relaxed);
-        if h != 0 && h > counter() {
+        if h != 0 {
             unsafe {
                 core::arch::asm!("msr cntv_cval_el0, {}", in(reg) h);
                 core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) 1u64);
             }
             return;
         }
-        HR[cpu].store(0, Ordering::Relaxed);
         unsafe { core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) 0u64) };
     } else {
         rearm();
@@ -377,13 +383,21 @@ pub fn hr_at(f: fn() -> u64, deadline: u64, exact: bool) {
 
 /// タイマの割り込みから (どの CPU でも): 期限の来たものを呼び、次の期限でこの CPU のタイマを鳴らす
 pub fn hr_run(now: u64) {
+    // まだ来ていない期限のいちばん近いもの。この CPU のタイマ (HR) は期限を 1 つしか持たないので、ほかの期限 (眠り
+    // など) で鳴ったときは、そのぶんを忘れている。1 tick より近ければここで鳴らしなおす (遠いものは cpu0 の tick が
+    // posix_timers::tick などで鳴らしなおす。眠りは proc::wake_expired_ns が同じことをする)
+    let mut soon = u64::MAX;
     for (d, h) in &HRS {
         let f = h.load(Ordering::Acquire);
         if f == 0 {
             break;
         }
         let at = d.load(Ordering::Relaxed);
-        if at == 0 || at > now {
+        if at == 0 {
+            continue;
+        }
+        if at > now {
+            soon = soon.min(at);
             continue;
         }
         d.store(0, Ordering::Relaxed);
@@ -398,6 +412,9 @@ pub fn hr_run(now: u64) {
         if next != 0 {
             hr_arm(next.saturating_sub(now).max(HR_MIN_NS));
         }
+    }
+    if soon != u64::MAX && soon - now < TICK_NS {
+        hr_arm(soon - now);
     }
 }
 
