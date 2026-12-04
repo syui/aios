@@ -615,9 +615,23 @@ test/madvfree.c (redis の起動のたしかめと同じ: 書いた無名のペ�
   NPROC と SIGPENDING はメモリのページ / 32 / 2)。fork と exec で受けつぐ。getrlimit、setrlimit (前はなかった)、prlimit64
   (前は pid を見なかった: Linux の順で new の EFAULT、ESRCH、同じ人か CAP_SYS_RESOURCE (EPERM)、ない番号とソフト > ハード
   (EINVAL)、NOFILE の nr_open (1048576) より上 (EPERM)、ハードを上げる (EPERM)、old の EFAULT は変えたあと)。
-  /proc/PID/limits は Linux と同じ形。/proc/PID/status の SigQ の上限は SIGPENDING。守るのは NOFILE (fd の表。65536 まで)
-  だけで、ほか (FSIZE の SIGXFSZ、CPU の SIGXCPU、NPROC の fork、AS、STACK など) は覚えて見せるだけ。aios の init は
-  systemd の DefaultLimitNOFILE と同じ 1024:524288 にする。test/rlimit.c は Linux 7.4 と 52 行同じ
+  /proc/PID/limits は Linux と同じ形。/proc/PID/status の SigQ の上限は SIGPENDING。aios の init は systemd の
+  DefaultLimitNOFILE と同じ 1024:524288 にする。test/rlimit.c は Linux 7.4 と 52 行同じ。守るもの (aish の ulimit -t -f -u
+  -v -d が効く。test/ulimits.c は Linux 7.4-rc5 と、えらんだちがいの 1 行のほか 6 行同じ):
+  - NOFILE: fd の表 (65536 まで)
+  - CPU (posix_timers::rlimit_cpu、tick ごと): プロセスの CPU 時間がハードで SIGKILL、ソフトから 1 秒ごとに SIGXCPU
+    (aios がえらんだちがい rlimit-cpu-raise: ソフトの上限は上げない)
+  - FSIZE (vfs::fsize_write と fsize_grow、Linux の generic_write_check_limits と inode_newsize_ok): ふつうのファイルへの
+    write、pwrite、splice、sendfile、copy_file_range は上限までで短く、上限から先は SIGXFSZ (自分のスレッドへ SI_USER) と
+    EFBIG。truncate、ftruncate、fallocate で上限より大きく伸ばすのも。大きなロックなしの書く道は、上限があればふつうの道へ
+    (スレッドごとの写し fsize_max)
+  - NPROC (proc::clone): 同じ本当の uid のタスク (スレッドもゾンビも) が上限に来ていれば EAGAIN (root、CAP_SYS_RESOURCE、
+    CAP_SYS_ADMIN はこえてよい)
+  - AS と DATA (syscall.rs の may_expand、Linux の may_expand_vm): mmap、brk、mremap で伸ばす分を足して、領域の合計が AS
+    を、書けるプライベートのもの (スタックのぞく。VmData) が DATA をこえれば ENOMEM (brk は前の値。DATA のソフトが 0 なら
+    ハードまで: Valgrind のため)。brk は heap とプログラムの書けるところの合計も見る (check_data_rlimit)。mprotect で書ける
+    ようにするのも DATA を見る。大きなロックなしの mmap は、上限があればふつうの道へ (mem_limited)
+  - ほか (STACK、RTTIME、MSGQUEUE、LOCKS、CORE など) は覚えて見せるだけ
 - personality (前はシステムコールがなかった): スレッドごと、fork で受けつぐ、exec で READ_IMPLIES_EXEC を外す (arm64 の
   SET_PERSONALITY)、setuid / setgid の exec で PER_CLEAR_ON_SETID を外す。PER_LINUX32 は CPU に 32 ビットの EL0 があれば
   受けつける (ID_AA64PFR0_EL1: Linux の system_supports_32bit_el0。QEMU の cortex-a72 と max はある)。uname は COMPAT のない
@@ -4747,6 +4761,7 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | timerfd-cputime | timerfd_create で CPU の時計 (CLOCK_PROCESS_CPUTIME_ID、CLOCK_THREAD_CPUTIME_ID: 作ったプロセスかスレッドのもの) もとれる。その CPU 時間が期限をこえたら読める (tick ごとに見る。期限とのこりはその時計の ns) | EINVAL (timerfd_create(2) の BUGS: timer_create では CPU の時計のタイマを作れるのに) | CPU を使いすぎたことを、シグナルなしで epoll などといっしょに待てる (シグナルのハンドラはライブラリの中で使いにくい)。同じ時計を timer_create と timerfd で分ける理由がない |
 | recvmmsg-error | recvmmsg が 1 つ目より後でしくじったら (読めない入れ物の EFAULT など)、受けた数を返し、そのエラーはソケットのエラーとは別にとっておく: 次の受けとり (recv、recvmsg、recvmmsg、read) か SO_ERROR でかならず返して消す (それまで POLLERR)。EAGAIN はとっておかない | sk_err に書く: 次の send が持っていき (送らずにそのエラー)、ICMP のエラーが上書きし、SO_ERROR でも消えるので、受けとる側に返らないことがある (recvmmsg(2) の BUGS) | 受けとりのエラーは受けとる側に。送るほうが関係のないエラーでしくじらないように |
 | stop-eintr | 待つシステムコールをハンドラなしで止めて (SIGSTOP、Ctrl-Z、strace -p) SIGCONT でつづけたら、はじめの期限のままつづける: nanosleep、clock_nanosleep (CPU の時計も)、futex、ppoll / pselect6 (poll と select)、epoll_pwait / epoll_pwait2、semop / semtimedop、rt_sigtimedwait、msgrcv / msgsnd、flock と F_SETLKW、SO_RCVTIMEO / SO_SNDTIMEO のソケット (proc::timeout_at が期限をのこし、signal.rs がやりなおす。test/stopeintr.c を ldiff で 26 の待ちをくらべる)。ハンドラが動いたときは Linux と同じ | nanosleep と futex と poll は期限をのこすが、select と ppoll と pselect6 は止まっていたぶんだけおそく、epoll_wait、semop、sigtimedwait、SO_RCVTIMEO / SO_SNDTIMEO のソケットの accept・recv・connect・send は EINTR でもどる (signal(7)、ptrace(2) の BUGS) | POSIX は止めてつづけただけで EINTR になるのをみとめていない。aish の Ctrl-Z と fg や strace -p で、EINTR を思っていないプログラムがしくじったり、待つ時間がのびたりしない |
+| rlimit-cpu-raise | RLIMIT_CPU のソフトの上限をこえたら、CPU を 1 秒使うごとに SIGXCPU (SI_KERNEL)、ハードの上限で SIGKILL。上限は変えず、次に送る CPU 時間をおぼえる (posix_timers::rlimit_cpu。上限を変えたらそのソフトから) | SIGXCPU を送るたびにソフトの上限を 1 秒上げる (ハードまで)。getrlimit と /proc/PID/limits にその値が見える (getrlimit(2) の BUGS: POSIX にあわないだろう) | 上限はプログラムや aish の ulimit -t が決めた値のまま。ほかの実装もこう |
 
 #### 手本の Linux のまちがい
 

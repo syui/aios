@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -658,6 +659,44 @@ static void stop_eintr(void) {
     check("stop-eintr", ontime, e[0] == -1 && e[1] == EINTR && s[0] == 0 && s[2] >= 1300, got);
 }
 
+static int xcpu_pipe[2];
+static void on_xcpu(int s) {
+    (void)s;
+    struct rlimit r;
+    getrlimit(RLIMIT_CPU, &r);
+    long v = (long)r.rlim_cur;
+    (void)!write(xcpu_pipe[1], &v, sizeof v);
+}
+
+static void rlimit_cpu_raise(void) {
+    // RLIMIT_CPU のソフト 1 秒・ハード 10 秒で回り、SIGXCPU のハンドラで getrlimit のソフトを見る (2 回)。aios は 1 のまま。
+    // Linux は送るたびに 1 秒上げる (2、3: getrlimit(2) の BUGS)
+    if (pipe(xcpu_pipe) < 0)
+        return;
+    pid_t c = fork();
+    if (c == 0) {
+        close(xcpu_pipe[0]);
+        signal(SIGXCPU, on_xcpu);
+        struct rlimit r = {1, 10};
+        setrlimit(RLIMIT_CPU, &r);
+        alarm(8);
+        for (;;)
+            for (int i = 0; i < 100000; i++)
+                spin_sink += i;
+    }
+    close(xcpu_pipe[1]);
+    long v[2] = {-1, -1};
+    int n = 0;
+    while (n < 2 && read(xcpu_pipe[0], &v[n], sizeof(long)) == sizeof(long))
+        n++;
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    close(xcpu_pipe[0]);
+    char got[120];
+    snprintf(got, sizeof got, "SIGXCPU %d times, soft then %ld %ld", n, v[0], v[1]);
+    check("rlimit-cpu-raise", n == 2 && v[0] == 1 && v[1] == 1, n == 2 && v[0] == 2 && v[1] == 3, got);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -686,6 +725,7 @@ int main(int argc, char **argv) {
             timerfd_cputime();
             recvmmsg_error();
             stop_eintr();
+            rlimit_cpu_raise();
         }
     }
     if (!on_aios)

@@ -4185,6 +4185,27 @@ impl PageTable {
         self.vmas.iter().map(|(&s, v)| v.end - s).sum()
     }
 
+    /// RLIMIT_AS と RLIMIT_DATA のための大きさ (バイト): [領域の合計、書けるプライベートのもの (stack の領域はのぞく:
+    /// Linux の data_vm、/proc の VmData)、[s, e) と重なるところ、そのうち書けるプライベートのもの、書けないプライベートの
+    /// もの]
+    pub fn rlimit_usage(&self, s: usize, e: usize, stack: usize) -> [usize; 5] {
+        let mut u = [0usize; 5];
+        for (&vs, v) in &self.vmas {
+            let len = v.end - vs;
+            let data = v.prot & PROT_WRITE != 0 && !v.shared && !(vs <= stack && stack < v.end);
+            let over = e.min(v.end).saturating_sub(s.max(vs));
+            u[0] += len;
+            u[2] += over;
+            if data {
+                u[1] += len;
+                u[3] += over;
+            } else if !v.shared && v.prot & PROT_WRITE == 0 {
+                u[4] += over;
+            }
+        }
+        u
+    }
+
     // ---- スワップ ----
 
     /// clock の針から、追い出せるページを want 枚までスワップへ書き出す。追い出した数を返す。

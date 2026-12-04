@@ -648,7 +648,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         CLONE3 => sys_clone3(a[0] as usize, a[1] as usize).map(|t| crate::ns::to_local(t).unwrap_or(t) as i64),
         EXECVE => sys_execve(a[0] as usize, a[1] as usize, a[2] as usize),
         EXECVEAT => sys_execveat(a[0] as i32 as i64, a[1] as usize, a[2] as usize, a[3] as usize, a[4]),
-        WAIT4 => crate::ns::arg_pid(int(a[0])).map_err(|_| -10).and_then(|p| sys_wait4(p, a[1] as usize, a[2])),
+        WAIT4 => crate::ns::arg_pid(int(a[0])).map_err(|_| -10).and_then(|p| sys_wait4(p, a[1] as usize, a[2], a[3] as usize)),
         GETRUSAGE => sys_getrusage(int(a[0]), a[1] as usize),
         TIMES => sys_times(a[0] as usize),
         WAITID => sys_waitid(a[0], int(a[1]), a[2] as usize, a[3], a[4] as usize),
@@ -1030,8 +1030,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         {
             let Some(mm) = p.mm.as_ref() else { return false };
             let m = mm.get();
-            // mlockall の MCL_FUTURE はふつうの道で (かけて写す)
-            if m.def_lock != 0 {
+            // mlockall の MCL_FUTURE はふつうの道で (かけて写す)。RLIMIT_AS / RLIMIT_DATA があるときも (may_map)
+            if m.def_lock != 0 || p.mem_limited {
                 return false;
             }
             let len = pg_up(a[1] as usize);
@@ -1056,7 +1056,7 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
             && a[1] <= crate::vm::MAXVA as u64
             && (a[4] as i32) >= 0 =>
         {
-            if p.mm.as_ref().is_some_and(|m| m.get().def_lock != 0) {
+            if p.mem_limited || p.mm.as_ref().is_some_and(|m| m.get().def_lock != 0) {
                 return false;
             }
             match crate::vm::fast_mmap_file(p, a[4] as i32 as u64, a[1] as usize, a[2], a[5] as usize) {
@@ -1962,7 +1962,9 @@ fn sys_sched_setaffinity(pid: i64, len: usize, mask: usize) -> R {
 
 /// rlimit を読み、new があれば変える (Linux の do_prlimit): ない番号は EINVAL、ソフトがハードより上は EINVAL、NOFILE の
 /// ハードが nr_open より上は EPERM、ハードを上げるのは CAP_SYS_RESOURCE (init の user namespace で) だけ。前の値を返す。
-/// 守るのは NOFILE (fd の表) だけ。ほかは覚えて見せるだけ (FSIZE の SIGXFSZ、CPU の SIGXCPU、NPROC の fork などはまだ)
+/// 守るのは NOFILE (fd の表)、CPU (posix_timers::rlimit_cpu)、FSIZE (vfs::fsize_write と fsize_grow)、NPROC (proc::clone)、
+/// AS と DATA (may_expand: mmap、brk、mremap、mprotect)、MEMLOCK、NICE、RTPRIO、SIGPENDING。STACK、RTTIME、MSGQUEUE、
+/// LOCKS、CORE などは覚えて見せるだけ
 fn do_prlimit(t: &mut proc::Proc, resource: u32, new: Option<[u64; 2]>) -> Result<[u64; 2], i64> {
     let r = resource as usize;
     if r >= proc::RLIM_NLIMITS {
@@ -2072,6 +2074,18 @@ fn sys_brk(addr: usize) -> i64 {
     if new > old && !mlock_future_ok(proc::current(), m.def_lock & 1 != 0, new - old) {
         return m.brk as i64;
     }
+    // RLIMIT_DATA (Linux の check_data_rlimit: heap と、プログラムの書けるところの合計) と、伸ばす分の RLIMIT_AS と
+    // RLIMIT_DATA (do_brk_flags の may_expand_vm)
+    if new > old {
+        let d = proc::rlimit(proc::current(), proc::RLIMIT_DATA)[0];
+        let (_, _, sd, ed) = m.pt.exe_ranges(&m.exe);
+        if d != proc::RLIM_INFINITY && ((addr - m.heap_start) + (ed - sd)) as u64 > d {
+            return m.brk as i64;
+        }
+        if !may_map(old, new - old, true) {
+            return m.brk as i64;
+        }
+    }
     if new != old && m.pt.resize(m.heap_start, old, new).is_none() {
         return m.brk as i64;
     }
@@ -2080,6 +2094,30 @@ fn sys_brk(addr: usize) -> i64 {
     }
     m.brk = addr;
     addr as i64
+}
+
+/// RLIMIT_AS と RLIMIT_DATA (Linux の may_expand_vm): あと add バイト写すと、領域の合計か、書けるプライベートの合計
+/// (data: 新しいものが書けるプライベートなら) が上限をこえるなら false。u は PageTable::rlimit_usage
+fn may_expand(p: &proc::Proc, u: &[usize; 5], add: usize, data: bool) -> bool {
+    let as_cur = proc::rlimit(p, proc::RLIMIT_AS)[0];
+    ((u[0] + add) / PGSIZE) as u64 <= as_cur >> 12 && (!data || data_ok(p, u[1] + add))
+}
+
+/// 書けるプライベートの合計が bytes でも RLIMIT_DATA の中か (ソフトが 0 ならハードまで: Linux の Valgrind のための逃げ道)
+fn data_ok(p: &proc::Proc, bytes: usize) -> bool {
+    let [cur, max] = proc::rlimit(p, proc::RLIMIT_DATA);
+    let d = (bytes / PGSIZE) as u64;
+    d <= cur >> 12 || (cur == 0 && d <= max >> 12)
+}
+
+/// may_expand をいまのプロセスの [va, va + len) で (重なるところは写しなおしなので、その分は足さない)
+fn may_map(va: usize, len: usize, data: bool) -> bool {
+    let p = proc::current();
+    if proc::rlimit(p, proc::RLIMIT_AS)[0] == proc::RLIM_INFINITY && (!data || proc::rlimit(p, proc::RLIMIT_DATA)[0] == proc::RLIM_INFINITY) {
+        return true;
+    }
+    let u = p.mm().pt.rlimit_usage(va, va.saturating_add(len), crate::exec::USER_STACK_TOP - 1);
+    may_expand(p, &u, len - u[2], data)
 }
 
 const MAP_SHARED: u64 = 0x1;
@@ -2210,6 +2248,10 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         b => b,
     };
     let shared = flags & MAP_SHARED != 0;
+    // RLIMIT_AS と RLIMIT_DATA (Linux の mmap_region の may_expand_vm)
+    if !may_map(va, len, prot & PROT_WRITE != 0 && !shared) {
+        return Err(-ENOMEM);
+    }
     m.pt.map(va, va + len, prot_bits(prot), shared, back).ok_or(-ENOMEM)?;
     if let Some(p) = path {
         m.pt.set_name(va, &p);
@@ -2363,6 +2405,10 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
     if v.locked && new_size > old_size && !mlock_future_ok(proc::current(), true, new_size - old_size) {
         return Err(-11);
     }
+    // 伸ばす分の RLIMIT_AS と RLIMIT_DATA (Linux の vma_to_resize の may_expand_vm)
+    if new_size > old_size && !may_map(0, new_size - old_size, v.prot & crate::vm::PROT_WRITE != 0 && !v.shared) {
+        return Err(-ENOMEM);
+    }
     if flags & MREMAP_FIXED == 0 {
         // その場で伸ばす (領域の終わりまで使っていて、その先が空いているとき)
         if v.end == old_end && m.pt.extend(vstart, old + new_size).is_some() {
@@ -2437,6 +2483,14 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
     let rec = proc::PERF_MMAP.load(core::sync::atomic::Ordering::Relaxed) != 0
         && prot & crate::vm::PROT_EXEC as u64 != 0
         && proc::current().pt().map_recs(crate::vm::MapNames::default(), Some(addr)).first().is_some_and(|r| r.prot & crate::vm::PROT_EXEC == 0);
+    // 書けないプライベートのところを書けるようにすると data (RLIMIT_DATA) がふえる (Linux の mprotect_fixup の may_expand_vm)
+    if prot & PROT_WRITE != 0 && proc::rlimit(proc::current(), proc::RLIMIT_DATA)[0] != proc::RLIM_INFINITY {
+        let end = addr.saturating_add(pg_up(len));
+        let u = proc::current().pt().rlimit_usage(addr, end, crate::exec::USER_STACK_TOP - 1);
+        if u[4] != 0 && !data_ok(proc::current(), u[1] + u[4]) {
+            return Err(-ENOMEM);
+        }
+    }
     proc::current().pt().protect(addr, addr + pg_up(len), prot_bits(prot)).map_err(|_| -ENOMEM)?;
     if rec && let Some(h) = proc::perf() {
         let names = proc::map_names(proc::current());
@@ -3029,7 +3083,7 @@ fn sys_execveat(dirfd: i64, path: usize, argv: usize, envp: usize, flags: u64) -
     Ok(0)
 }
 
-fn sys_wait4(pid: i64, status: usize, options: u64) -> R {
+fn sys_wait4(pid: i64, status: usize, options: u64, rusage: usize) -> R {
     // Linux の kernel_wait4: 知らない options は EINVAL (WNOHANG、WUNTRACED、WCONTINUED、__WNOTHREAD、__WCLONE、__WALL だけ)
     const ALLOWED: u64 = 1 | 2 | 8 | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
     if options & !ALLOWED != 0 {
@@ -3039,7 +3093,20 @@ fn sys_wait4(pid: i64, status: usize, options: u64) -> R {
     if status != 0 && pid != 0 {
         out(status, &xstatus.to_le_bytes())?;
     }
+    // 子の rusage (Linux の wait_task_zombie などの getrusage(p, RUSAGE_BOTH))。子を返したときだけ
+    if rusage != 0 && pid != 0 {
+        let [u, s] = proc::current().wait_ru;
+        out(rusage, &rusage_bytes(u, s))?;
+    }
     Ok(pid as i64)
+}
+
+/// struct rusage (144 バイト): ru_utime と ru_stime (timeval)。ほかの欄はまだ 0
+fn rusage_bytes(u: u64, s: u64) -> [u8; 144] {
+    let mut b = [0u8; 144];
+    b[..16].copy_from_slice(&ns_timeval(u));
+    b[16..32].copy_from_slice(&ns_timeval(s));
+    b
 }
 
 /// ns を timeval (秒, マイクロ秒) に
@@ -3068,10 +3135,7 @@ fn sys_getrusage(who: i64, buf: usize) -> R {
         RUSAGE_THREAD => proc::user_sys_ns(me, true),
         _ => return Err(crate::why::inval()),
     };
-    let mut b = [0u8; 144];
-    b[..16].copy_from_slice(&ns_timeval(u));
-    b[16..32].copy_from_slice(&ns_timeval(s));
-    out(buf, &b)?;
+    out(buf, &rusage_bytes(u, s))?;
     Ok(0)
 }
 
@@ -3162,7 +3226,8 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
     // wait4 の WUNTRACED は WSTOPPED と同じ値
     let (cpid, st) = proc::wait(pid, options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT))?;
     if rusage != 0 {
-        out(rusage, &[0u8; 144])?;
+        let [u, s] = if cpid != 0 { proc::current().wait_ru } else { [0, 0] };
+        out(rusage, &rusage_bytes(u, s))?;
     }
     if info != 0 {
         // siginfo_t: signo, errno, code, (詰め物), pid, uid, status

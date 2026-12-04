@@ -827,7 +827,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
         let r = match &ino {
             Some(i) => {
                 let pos = off as usize + done;
-                vfs::write_sealed(i, pos, tmp.len()).and_then(|_| i.write_at(pos, &tmp))
+                vfs::fsize_write(i, pos, tmp.len()).and_then(|n| vfs::write_sealed(i, pos, n).and_then(|_| i.write_at(pos, &tmp[..n])))
             }
             None => file::pwrite_dev(&f, off as usize + done, &tmp),
         };
@@ -2175,6 +2175,8 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
     if guard & 0x10 != 0 {
         return Err(-vfs::EPERM);
     }
+    // 伸ばすなら RLIMIT_FSIZE の中で (Linux の setattr_prepare の inode_newsize_ok)
+    vfs::fsize_grow(&ino, len as u64)?;
     vfs::drop_privs(&ino)?;
     // ftruncate(2) は大きさが変わらなくても時刻を変える (Linux の do_truncate が ATTR_MTIME | ATTR_CTIME を渡す。
     // truncate(2) は渡さないので、tmpfs は大きさが変わらなければ変えない: tmpfs::truncate)
@@ -2250,6 +2252,10 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
         return Err(-EFBIG);
     }
     writable_fd(fd)?;
+    // 伸ばすなら RLIMIT_FSIZE の中で (Linux の ext4_fallocate と shmem_fallocate の inode_newsize_ok)
+    if mode & KEEP_SIZE == 0 {
+        vfs::fsize_grow(&ino, end as u64)?;
+    }
     ino.fallocate(mode, off as u64, len as u64, &|| vfs::drop_privs(&ino))?;
     Ok(0)
 }
@@ -2286,6 +2292,7 @@ pub fn truncate(pathp: usize, len: i64) -> R {
         file::locks().break_lease(ino.id(), true, false)?;
     }
     crate::security::path_truncate(&full, ino.meta().uid)?;
+    vfs::fsize_grow(&ino, len as u64)?;
     vfs::drop_privs(&ino)?;
     ino.truncate(len as usize)?;
     inotify::self_event(&ino, inotify::IN_MODIFY);

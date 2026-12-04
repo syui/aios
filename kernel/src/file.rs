@@ -1407,6 +1407,7 @@ impl OpenFile {
                 if append {
                     self.offset = ino.meta().size as usize;
                 }
+                let src = &src[..vfs::fsize_write(ino, self.offset, src.len())?];
                 vfs::write_sealed(ino, self.offset, src.len())?;
                 vfs::drop_privs(ino)?;
                 // O_APPEND の書きはじめはファイルシステムが書くときに決める (大きなロックなしの書きたしが、そのあいだに
@@ -2507,7 +2508,8 @@ pub fn fast_pwrite(me: &proc::Proc, fd: u64, va: usize, len: usize, off: i64) ->
     let f = files.get().get(fd)?;
     // fast_pread と同じく借りずに見る (開いたファイルの種類と口はあとで変わらない)
     let of = unsafe { &*f.as_ptr() };
-    if !of.writable() || of.flags & (O_DSYNC | O_DIRECT) != 0 {
+    // RLIMIT_FSIZE があればふつうの道で (vfs::fsize_write)
+    if !of.writable() || of.flags & (O_DSYNC | O_DIRECT) != 0 || me.fsize_max != proc::RLIM_INFINITY {
         return None;
     }
     let Kind::Inode(ino, _) = &of.kind else { return None };
@@ -2542,7 +2544,12 @@ pub fn fast_write_file(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Optio
     const FAST_WRITE_MAX: usize = 1024 * 1024;
     const O_DSYNC: u32 = 0o10000;
     const O_DIRECT: u32 = 0o200000;
-    if len == 0 || len > FAST_WRITE_MAX || crate::debug::FAIL_ON.load(core::sync::atomic::Ordering::Relaxed) || MODIFY_WATCHED.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+    if len == 0
+        || len > FAST_WRITE_MAX
+        || crate::debug::FAIL_ON.load(core::sync::atomic::Ordering::Relaxed)
+        || MODIFY_WATCHED.load(core::sync::atomic::Ordering::Relaxed) != 0
+        || me.fsize_max != proc::RLIM_INFINITY
+    {
         return None;
     }
     let files = me.files.as_ref().filter(|f| f.private())?;

@@ -375,6 +375,37 @@ pub fn write_sealed(ino: &InodeRef, off: usize, len: usize) -> Result<(), i64> {
     Ok(())
 }
 
+/// RLIMIT_FSIZE をこえた: 自分のスレッドに SIGXFSZ を送って EFBIG (Linux の send_sig(SIGXFSZ, current, 0): SI_USER で自分から)
+fn fsize_exceeded() -> i64 {
+    let p = crate::proc::current();
+    let info = crate::signal::SigInfo { code: crate::signal::SI_USER, pid: crate::ns::local_or_0(p.tgid), uid: crate::ns::show_uid(p.cred.uid), ..crate::signal::SigInfo::ZERO };
+    crate::signal::send_thread(p, crate::signal::SIGXFSZ, info);
+    -27
+}
+
+/// RLIMIT_FSIZE (Linux の generic_write_check_limits): ふつうのファイルの off から len バイト書くとき、書ける長さ (上限
+/// まで)。上限から先なら SIGXFSZ を送って EFBIG
+pub fn fsize_write(ino: &InodeRef, off: usize, len: usize) -> Result<usize, i64> {
+    let lim = crate::proc::rlimit(crate::proc::current(), crate::proc::RLIMIT_FSIZE)[0];
+    if lim == crate::proc::RLIM_INFINITY || len == 0 || ino.meta().mode & S_IFMT != S_IFREG {
+        return Ok(len);
+    }
+    if off as u64 >= lim {
+        return Err(fsize_exceeded());
+    }
+    Ok(len.min((lim - off as u64) as usize))
+}
+
+/// RLIMIT_FSIZE (Linux の inode_newsize_ok): ファイルを size まで伸ばす (切りつめ、fallocate) なら、上限をこえないか
+/// (こえれば SIGXFSZ を送って EFBIG)
+pub fn fsize_grow(ino: &InodeRef, size: u64) -> Result<(), i64> {
+    let lim = crate::proc::rlimit(crate::proc::current(), crate::proc::RLIMIT_FSIZE)[0];
+    if lim != crate::proc::RLIM_INFINITY && size > ino.meta().size && size > lim {
+        return Err(fsize_exceeded());
+    }
+    Ok(())
+}
+
 /// ふつうのファイルを書く・切りつめるときに setuid と setgid を落とす (Linux の file_remove_privs と do_truncate)。
 /// root (CAP_FSETID) はそのまま。setuid はいつも、setgid はグループが実行できるか、書く人がそのグループでないとき
 /// (グループの x のない setgid は、昔の強制ロックのしるし)

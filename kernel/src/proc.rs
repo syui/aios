@@ -24,7 +24,12 @@ pub const NOFILE_SOFT: usize = 1024;
 /// rlimit の種類の数と番号 (Linux の RLIM_NLIMITS と RLIMIT_*)
 pub const RLIM_NLIMITS: usize = 16;
 pub const RLIM_INFINITY: u64 = u64::MAX;
+pub const RLIMIT_CPU: usize = 0;
+pub const RLIMIT_FSIZE: usize = 1;
+pub const RLIMIT_DATA: usize = 2;
+pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
+pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_SIGPENDING: usize = 11;
 /// RLIMIT_NOFILE のハードの上限の上限 (Linux の fs.nr_open の既定 1024 * 1024)。fd の表はそれでも NOFILE まで
 pub const NR_OPEN: u64 = 1024 * 1024;
@@ -530,6 +535,16 @@ pub struct Proc {
     /// rlimit (Linux の signal_struct の rlim: スレッドグループで 1 つ。代表スレッドに置く: rlimit / set_rlimit)。
     /// None ならはじめの値 (default_rlimits)。表 (NPROC) に 256 バイトずつ持たないように、変えたときにヒープに
     pub rlim: Option<alloc::boxed::Box<[[u64; 2]; RLIM_NLIMITS]>>,
+    /// RLIMIT_FSIZE のソフトの写し (スレッドごと。set_rlimit と clone がそろえる): 大きなロックなしの書く道 (file.rs の
+    /// fast_pwrite、fast_write_file) が、上限のあるときはふつうの道へまわすために
+    pub fsize_max: u64,
+    /// RLIMIT_AS か RLIMIT_DATA のソフトに上限があるか (スレッドごとの写し: 大きなロックなしの mmap (syscall::fast) が、
+    /// あればふつうの道 (may_map) へまわす)
+    pub mem_limited: bool,
+    /// wait が返した子の rusage の時間 ([ユーザー, カーネル] ns: rusage_both。wait4 と waitid が書く)
+    pub wait_ru: [u64; 2],
+    /// RLIMIT_CPU: 次に SIGXCPU を送る CPU 時間 (ns、0 はソフトの上限。代表スレッド: posix_timers::hr)
+    pub xcpu_at: u64,
     /// OOM のときの選ばれやすさ (-1000..1000) とその下限 (CAP_SYS_RESOURCE なしで下げられるところ。Linux の
     /// signal->oom_score_adj と oom_score_adj_min: 代表スレッドに置く。fork で受けつぐ。oom.rs と /proc/PID/oom_score_adj)
     pub oom_score_adj: i16,
@@ -799,6 +814,10 @@ impl Proc {
         orig_x0: 0,
         itimer: (0, 0, 0),
         rlim: None,
+        fsize_max: RLIM_INFINITY,
+        mem_limited: false,
+        wait_ru: [0; 2],
+        xcpu_at: 0,
         oom_score_adj: 0,
         oom_score_adj_min: 0,
         personality: 0,
@@ -1600,6 +1619,18 @@ pub fn set_rlimit(p: &mut Proc, r: usize, v: [u64; 2]) {
         None => p,
     };
     l.rlim.get_or_insert_with(|| alloc::boxed::Box::new(default_rlimits()))[r] = v;
+    // CPU: 上限を変えたら、SIGXCPU はその新しいソフトの上限から (aios がえらんだちがい (rlimit-cpu-raise))
+    if r == RLIMIT_CPU {
+        l.xcpu_at = 0;
+    }
+    // 大きなロックなしの道のための写しを、スレッドグループのみなに
+    if matches!(r, RLIMIT_FSIZE | RLIMIT_AS | RLIMIT_DATA) {
+        let (tgid, t) = (l.tgid, l.rlim.as_deref().copied().unwrap_or_else(default_rlimits));
+        let mem = t[RLIMIT_AS][0] != RLIM_INFINITY || t[RLIMIT_DATA][0] != RLIM_INFINITY;
+        for th in live().filter(|th| th.tgid == tgid) {
+            (th.fsize_max, th.mem_limited) = (t[RLIMIT_FSIZE][0], mem);
+        }
+    }
 }
 
 pub fn put_user(va: usize, b: &[u8]) -> Result<(), i64> {
@@ -2890,6 +2921,19 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     }
     let mut cred = parent.cred.clone();
     crate::ns::renew(&mut cred, flags)?;
+    // RLIMIT_NPROC (Linux の copy_process): 同じ本当の uid のタスク (スレッドも、ゾンビも) が上限に来ていれば EAGAIN。
+    // root と CAP_SYS_RESOURCE、CAP_SYS_ADMIN はこえてよい
+    let nproc = rlimit(parent, RLIMIT_NPROC)[0];
+    if nproc != RLIM_INFINITY
+        && parent.cred.uid != 0
+        && !parent.cred.capable(crate::cred::CAP_SYS_RESOURCE)
+        && !parent.cred.capable(crate::cred::CAP_SYS_ADMIN)
+    {
+        let uid = parent.cred.uid;
+        if live().filter(|t| !t.kthread && t.cred.uid == uid).count() as u64 >= nproc {
+            return Err(-EAGAIN);
+        }
+    }
     // cgroup の pids.max (子の入る cgroup から上。こえれば EAGAIN: 重いもの (ページ表の写し) を作る前に)
     if let Some(f) = *FORK_HOOK.get() {
         f(cgroup.map_or(parent.cgroup, |c| c.0))?;
@@ -2956,6 +3000,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         child.oom_score_adj = l.oom_score_adj;
         child.oom_score_adj_min = l.oom_score_adj_min;
     }
+    (child.fsize_max, child.mem_limited) = (parent.fsize_max, parent.mem_limited);
     // personality とタイマーのゆとりはスレッドごと (copy_process: ゆとりの既定は親のいまの値)。PDEATHSIG は受けつがない
     child.mce_kill = parent.mce_kill;
     child.personality = parent.personality;
@@ -3230,6 +3275,14 @@ pub const WEXITED: u64 = 4;
 /// 子の終了 (と WUNTRACED なら停止、WCONTINUED なら再開) を待つ。(pid, status) を返す。
 /// pid: > 0 はその子、0 は同じプロセスグループ、-1 はどれでも、< -1 はグループ -pid
 /// 子を待つ。返す番号は、待つほうから見たもの (PID の namespace の中なら中の番号。片づける前に読む)
+/// wait4 と waitid の rusage の時間 (Linux の getrusage(p, RUSAGE_BOTH)): 子のプロセスの [ユーザー, カーネル] ns と、子が
+/// 回収した孫の分
+fn rusage_both(c: &Proc) -> [u64; 2] {
+    let (u, s) = user_sys_ns(c, false);
+    let cs = c.child_sys_ns.min(c.child_cpu_ns);
+    [u + c.child_cpu_ns - cs, s + cs]
+}
+
 pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
     const ECHILD: i64 = 10;
     let me = current();
@@ -3268,10 +3321,12 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                 if !keep {
                     c.pt_reported = true;
                 }
+                current().wait_ru = rusage_both(c);
                 return Ok((crate::ns::to_local(c.pid).unwrap_or(c.pid), c.pt_status));
             }
             if c.state == State::Zombie && options & WEXITED != 0 {
                 let r = (crate::ns::to_local(c.pid).unwrap_or(c.pid), c.xstatus);
+                current().wait_ru = rusage_both(c);
                 if !keep {
                     let _p = crate::debug::span("proc:reap");
                     let t = c.utime + c.cutime;
@@ -3295,12 +3350,14 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                 if !keep {
                     c.stop_report = 0;
                 }
+                current().wait_ru = rusage_both(c);
                 return Ok((crate::ns::to_local(c.pid).unwrap_or(c.pid), (sig << 8) | 0x7f));
             }
             if options & WCONTINUED != 0 && c.cont_report {
                 if !keep {
                     c.cont_report = false;
                 }
+                current().wait_ru = rusage_both(c);
                 return Ok((crate::ns::to_local(c.pid).unwrap_or(c.pid), 0xffff));
             }
         }
@@ -3322,6 +3379,7 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                     continue;
                 }
                 let r = (crate::ns::to_local(t.pid).unwrap_or(t.pid), t.xstatus);
+                current().wait_ru = rusage_both(t);
                 if options & WNOWAIT == 0 {
                     t.ptracer = 0;
                     if let Some(parent) = find_leader_any(t.ppid) {
@@ -3334,6 +3392,7 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                 if options & WNOWAIT == 0 {
                     t.pt_reported = true;
                 }
+                current().wait_ru = rusage_both(t);
                 return Ok((crate::ns::to_local(t.pid).unwrap_or(t.pid), t.pt_status));
             }
         }

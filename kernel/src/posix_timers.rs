@@ -293,6 +293,28 @@ fn forward(deadline: u64, interval: u64, now: u64) -> (u64, u64) {
     (deadline.saturating_add((missed + 1).saturating_mul(interval)), missed)
 }
 
+/// RLIMIT_CPU (Linux の check_process_timers): プロセスの CPU 時間がハードの上限で SIGKILL、ソフトの上限から 1 秒ごとに
+/// SIGXCPU (SI_KERNEL)。aios がえらんだちがい (rlimit-cpu-raise): Linux は SIGXCPU を送るたびにソフトの上限を 1 秒上げる
+/// (getrlimit で見える。getrlimit(2) の BUGS) が、aios は上限を変えずに、次に送る CPU 時間 (xcpu_at) を覚える
+fn rlimit_cpu(p: &mut proc::Proc) {
+    let [soft, hard] = proc::rlimit(p, proc::RLIMIT_CPU);
+    if soft == proc::RLIM_INFINITY {
+        return;
+    }
+    const S: u64 = 1_000_000_000;
+    let cpu = proc::group_cpu_ns(p.tgid);
+    let info = SigInfo { code: crate::signal::SI_KERNEL, ..SigInfo::ZERO };
+    if hard != proc::RLIM_INFINITY && cpu >= hard.saturating_mul(S) {
+        let _ = send_group(p.tgid, crate::signal::SIGKILL, info);
+        return;
+    }
+    let at = if p.xcpu_at == 0 { soft.saturating_mul(S) } else { p.xcpu_at };
+    if cpu >= at {
+        p.xcpu_at = at.saturating_add(S);
+        let _ = send_group(p.tgid, crate::signal::SIGXCPU, info);
+    }
+}
+
 /// tick ごと (timer::every、cpu0): CPU の時計のもの (と、念のためほかのもの)
 pub fn tick() {
     let next = hr();
@@ -307,6 +329,7 @@ pub fn hr() -> u64 {
     let mut next = u64::MAX;
     for p in proc::all_leader_procs() {
         let tgid = p.tgid;
+        rlimit_cpu(p);
         let (deadline, interval, _) = p.itimer;
         if deadline != 0 && deadline <= now {
             // くり返しは SIGALRM を受けとったときに (それまで止まる。無視されて捨てられれば止まったまま: Linux と同じ)
