@@ -3095,17 +3095,22 @@ fn sys_wait4(pid: i64, status: usize, options: u64, rusage: usize) -> R {
     }
     // 子の rusage (Linux の wait_task_zombie などの getrusage(p, RUSAGE_BOTH))。子を返したときだけ
     if rusage != 0 && pid != 0 {
-        let [u, s] = proc::current().wait_ru;
-        out(rusage, &rusage_bytes(u, s))?;
+        out(rusage, &rusage_bytes(&proc::current().wait_ru))?;
     }
     Ok(pid as i64)
 }
 
-/// struct rusage (144 バイト): ru_utime と ru_stime (timeval)。ほかの欄はまだ 0
-fn rusage_bytes(u: u64, s: u64) -> [u8; 144] {
+/// struct rusage (144 バイト): ru_utime と ru_stime (timeval)、そのあとの long が 14 (ru_maxrss は KiB)。ru_ixrss、
+/// ru_idrss、ru_isrss、ru_nswap、ru_msgsnd、ru_msgrcv、ru_nsignals は Linux と同じく 0
+fn rusage_bytes(u: &proc::Usage) -> [u8; 144] {
     let mut b = [0u8; 144];
-    b[..16].copy_from_slice(&ns_timeval(u));
-    b[16..32].copy_from_slice(&ns_timeval(s));
+    b[..16].copy_from_slice(&ns_timeval(u.user));
+    b[16..32].copy_from_slice(&ns_timeval(u.sys));
+    let r = &u.ru;
+    let longs = [u.maxrss * (PGSIZE as u64 / 1024), 0, 0, 0, r.minflt, r.majflt, 0, r.inblock, r.oublock, 0, 0, 0, r.nvcsw, r.nivcsw];
+    for (i, v) in longs.into_iter().enumerate() {
+        b[32 + i * 8..40 + i * 8].copy_from_slice(&v.to_le_bytes());
+    }
     b
 }
 
@@ -3123,19 +3128,19 @@ pub fn children_user_sys(tgid: u32) -> (u64, u64) {
     proc::find_leader_any(tgid).map_or((0, 0), |l| (l.child_cpu_ns - l.child_sys_ns.min(l.child_cpu_ns), l.child_sys_ns.min(l.child_cpu_ns)))
 }
 
-/// getrusage: 使った CPU 時間 (ru_utime はユーザー、ru_stime はカーネル: proc の cpu_ns と sys_ns)。ほかの欄はまだ 0
+/// getrusage: 使った CPU 時間 (ru_utime はユーザー、ru_stime はカーネル: proc の cpu_ns と sys_ns)、ページフォルト、
+/// 切りかえ、ブロックの読み書き (512 バイト)、いちばん多く持ったメモリ (proc::usage)
 fn sys_getrusage(who: i64, buf: usize) -> R {
     const RUSAGE_SELF: i64 = 0;
     const RUSAGE_CHILDREN: i64 = -1;
     const RUSAGE_THREAD: i64 = 1;
-    let me = proc::current();
-    let (u, s) = match who {
-        RUSAGE_SELF => proc::user_sys_ns(me, false),
-        RUSAGE_CHILDREN => children_user_sys(me.tgid),
-        RUSAGE_THREAD => proc::user_sys_ns(me, true),
+    let who = match who {
+        RUSAGE_SELF => proc::Who::Self_,
+        RUSAGE_CHILDREN => proc::Who::Children,
+        RUSAGE_THREAD => proc::Who::Thread,
         _ => return Err(crate::why::inval()),
     };
-    out(buf, &rusage_bytes(u, s))?;
+    out(buf, &rusage_bytes(&proc::usage(proc::current(), who)))?;
     Ok(0)
 }
 
@@ -3226,8 +3231,8 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
     // wait4 の WUNTRACED は WSTOPPED と同じ値
     let (cpid, st) = proc::wait(pid, options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT))?;
     if rusage != 0 {
-        let [u, s] = if cpid != 0 { proc::current().wait_ru } else { [0, 0] };
-        out(rusage, &rusage_bytes(u, s))?;
+        let u = if cpid != 0 { proc::current().wait_ru } else { proc::Usage::ZERO };
+        out(rusage, &rusage_bytes(&u))?;
     }
     if info != 0 {
         // siginfo_t: signo, errno, code, (詰め物), pid, uid, status

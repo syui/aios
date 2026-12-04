@@ -137,9 +137,8 @@ pub struct Mm {
     /// mlockall の MCL_FUTURE (Linux の mm->def_flags の VM_LOCKED (1) と VM_LOCKONFAULT (2)): これから写すものにも
     /// mlock をかける。fork と exec では受けつがない
     pub def_lock: u8,
-    /// /proc/PID/status の VmPeak (バイト) と VmHWM (ページ): 読んだときまでのいちばん大きなもの
+    /// /proc/PID/status の VmPeak (バイト): 読んだときまでのいちばん大きなもの (VmHWM はページ表の hiwater)
     pub peak_vm: usize,
-    pub peak_rss: usize,
     /// 引数と環境の文字列の場所 (arg_start, env_start, env_end)
     pub args: (usize, usize, usize),
     /// PR_GET_DUMPABLE / PR_SET_DUMPABLE (0 作らない、1 作る、2 root の権利で)。exec で 1 (setuid / setgid のもので
@@ -472,6 +471,105 @@ pub fn io_write(r: Result<usize, i64>) {
     io_add(IO_SYSCW, 1);
 }
 
+/// getrusage の数 (struct rusage の ru_minflt、ru_majflt、ru_nvcsw、ru_nivcsw、ru_inblock、ru_oublock)
+#[derive(Clone, Copy)]
+pub struct Ru {
+    pub minflt: u64,
+    pub majflt: u64,
+    pub nvcsw: u64,
+    pub nivcsw: u64,
+    pub inblock: u64,
+    pub oublock: u64,
+}
+
+impl Ru {
+    pub const ZERO: Ru = Ru { minflt: 0, majflt: 0, nvcsw: 0, nivcsw: 0, inblock: 0, oublock: 0 };
+
+    fn add(&mut self, o: &Ru) {
+        self.minflt += o.minflt;
+        self.majflt += o.majflt;
+        self.nvcsw += o.nvcsw;
+        self.nivcsw += o.nivcsw;
+        self.inblock += o.inblock;
+        self.oublock += o.oublock;
+    }
+}
+
+/// スレッドひとつの数 (Linux の accumulate_thread_rusage: 読み書きは 512 バイトの数。task_io_get_inblock と oublock)
+fn thread_ru(t: &Proc) -> Ru {
+    let io = t.ioac.get();
+    Ru { minflt: t.min_flt, majflt: t.maj_flt, nvcsw: t.nvcsw, nivcsw: t.nivcsw, inblock: io[IO_READ_BYTES] >> 9, oublock: io[IO_WRITE_BYTES] >> 9 }
+}
+
+/// getrusage の答えのもと: ユーザーとカーネルの時間 (ns)、数、いちばん多く持ったページの数
+#[derive(Clone, Copy)]
+pub struct Usage {
+    pub user: u64,
+    pub sys: u64,
+    pub ru: Ru,
+    pub maxrss: u64,
+}
+
+impl Usage {
+    pub const ZERO: Usage = Usage { user: 0, sys: 0, ru: Ru::ZERO, maxrss: 0 };
+}
+
+/// getrusage の who (RUSAGE_BOTH は wait4 と waitid が子に: 子の分と、子が回収したものの分)
+#[derive(Clone, Copy, PartialEq)]
+pub enum Who {
+    Self_,
+    Thread,
+    Children,
+    Both,
+}
+
+/// getrusage (Linux の kernel/sys.c の getrusage)。Self_ は生きているスレッドと終わったスレッドの分、Thread はそのスレッド
+/// だけ、Children は回収した子の分。ru_maxrss は、exec や終わったスレッドで覚えたものと、いまのアドレス空間の
+/// いちばん多かったとき (Children は回収した子のいちばん大きなもの)
+pub fn usage(p: &Proc, who: Who) -> Usage {
+    let l = find_leader_any(p.tgid).map(|l| &*l);
+    let mut u = Usage::ZERO;
+    if matches!(who, Who::Children | Who::Both) {
+        if let Some(l) = l {
+            let cs = l.child_sys_ns.min(l.child_cpu_ns);
+            (u.user, u.sys, u.ru, u.maxrss) = (l.child_cpu_ns - cs, cs, l.ru_child, l.cmaxrss);
+        }
+        if who == Who::Children {
+            return u;
+        }
+    }
+    let (us, sy) = user_sys_ns(p, who == Who::Thread);
+    u.user += us;
+    u.sys += sy;
+    if who == Who::Thread {
+        u.ru.add(&thread_ru(p));
+    } else {
+        if let Some(l) = l {
+            u.ru.add(&l.ru_dead);
+        }
+        // 終わったスレッド (ゾンビ) の分は、もう代表の ru_dead に
+        for q in live().filter(|q| q.state != State::Unused && q.tgid == p.tgid && !(q.thread && q.state == State::Zombie)) {
+            u.ru.add(&thread_ru(q));
+        }
+    }
+    if let Some(l) = l {
+        u.maxrss = u.maxrss.max(l.maxrss);
+    }
+    if let Some(m) = &p.mm {
+        u.maxrss = u.maxrss.max(m.get().pt.hiwater() as u64);
+    }
+    u
+}
+
+/// アドレス空間のいちばん多かったときを、代表スレッドの maxrss に (exec で捨てる前と、スレッドが終わるとき: Linux の
+/// setmax_mm_hiwater_rss(&sig->maxrss, mm))
+fn keep_maxrss(p: &Proc, mm: &Shared<Mm>) {
+    let h = mm.get().pt.hiwater() as u64;
+    if let Some(l) = find_leader_any(p.tgid) {
+        l.maxrss = l.maxrss.max(h);
+    }
+}
+
 /// スレッドかスレッドグループ (生きているスレッドと終わったスレッドの分) の読み書きの数
 pub fn io_counts(p: &Proc, thread: bool) -> [u64; 7] {
     if thread {
@@ -541,8 +639,8 @@ pub struct Proc {
     /// RLIMIT_AS か RLIMIT_DATA のソフトに上限があるか (スレッドごとの写し: 大きなロックなしの mmap (syscall::fast) が、
     /// あればふつうの道 (may_map) へまわす)
     pub mem_limited: bool,
-    /// wait が返した子の rusage の時間 ([ユーザー, カーネル] ns: rusage_both。wait4 と waitid が書く)
-    pub wait_ru: [u64; 2],
+    /// wait が返した子の rusage (rusage_both。wait4 と waitid が書く)
+    pub wait_ru: Usage,
     /// RLIMIT_CPU: 次に SIGXCPU を送る CPU 時間 (ns、0 はソフトの上限。代表スレッド: posix_timers::hr)
     pub xcpu_at: u64,
     /// OOM のときの選ばれやすさ (-1000..1000) とその下限 (CAP_SYS_RESOURCE なしで下げられるところ。Linux の
@@ -709,6 +807,14 @@ pub struct Proc {
     /// 代表スレッドだけ: 回収した子 (とその子孫) の走った時間とカーネルの時間 (ns: RUSAGE_CHILDREN、tms_cutime / cstime)
     pub child_cpu_ns: u64,
     pub child_sys_ns: u64,
+    /// 代表スレッドだけ: 終わったスレッドの getrusage の数 (Linux の signal の min_flt、nvcsw、inblock など) と、回収した
+    /// 子 (とその子孫) の数 (cmin_flt など: RUSAGE_CHILDREN)
+    pub ru_dead: Ru,
+    pub ru_child: Ru,
+    /// 代表スレッドだけ: exec で捨てたアドレス空間と、終わったスレッドのアドレス空間の、いちばん多く持ったページの数
+    /// (Linux の signal の maxrss) と、回収した子のそれのいちばん大きなもの (cmaxrss)
+    pub maxrss: u64,
+    pub cmaxrss: u64,
     /// 最近走った tick (走るたびに 1 足し、1 秒ごとに半分にする)。少ないものから走らせる
     pub recent: u32,
     /// 走らせた回数 (/proc/threads。調べもの用)
@@ -816,7 +922,7 @@ impl Proc {
         rlim: None,
         fsize_max: RLIM_INFINITY,
         mem_limited: false,
-        wait_ru: [0; 2],
+        wait_ru: Usage::ZERO,
         xcpu_at: 0,
         oom_score_adj: 0,
         oom_score_adj_min: 0,
@@ -850,6 +956,10 @@ impl Proc {
         pcount: 0,
         ioac: IoAc::new(),
         ioac_dead: [0; 7],
+        ru_dead: Ru::ZERO,
+        ru_child: Ru::ZERO,
+        maxrss: 0,
+        cmaxrss: 0,
         timers: Vec::new(),
         timer_next_id: 0,
         autoreap: false,
@@ -1017,7 +1127,7 @@ impl Proc {
         }
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, mmap_next: MMAP_BASE, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, peak_vm: 0, peak_rss: 0, coredump_filter: COREDUMP_FILTER_DEFAULT }));
+        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, mmap_next: MMAP_BASE, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT }));
         let tf = self.tf();
         *tf = TrapFrame::zeroed();
         tf.elr = img.entry as u64;
@@ -1899,7 +2009,7 @@ pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
     let pt = PageTable::new()?;
     let p = alloc_proc()?;
     p.kthread = true;
-    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, mmap_next: MMAP_BASE, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, peak_vm: 0, peak_rss: 0, coredump_filter: COREDUMP_FILTER_DEFAULT }));
+    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, mmap_next: MMAP_BASE, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT }));
     p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(name);
@@ -2741,6 +2851,10 @@ fn exit_status(status: i32) -> ! {
         let t = core::mem::take(&mut p.utime);
         let (c, s) = (cpu_ns(p), sys_ns(p));
         (p.cpu_ns, p.ran_at, p.sys_ns, p.kern_at) = (0, 0, 0, 0);
+        let ru = thread_ru(p);
+        if let Some(m) = p.mm.as_ref() {
+            keep_maxrss(p, m);
+        }
         let io = p.ioac.get();
         p.ioac = IoAc::new();
         if let Some(l) = find(p.tgid) {
@@ -2750,6 +2864,7 @@ fn exit_status(status: i32) -> ! {
             for k in 0..7 {
                 l.ioac_dead[k] += io[k];
             }
+            l.ru_dead.add(&ru);
             // プロセスに来て預かっていたシグナルは代表に (Linux の shared_pending はプロセスのもの)
             crate::signal::hand_over(p, l);
         }
@@ -2788,6 +2903,9 @@ fn exit_status(status: i32) -> ! {
     // アドレスには触らない)。ほかのスレッドがまだ使っていれば、捨てるのは最後のスレッド。自分だけの表なら、ページを
     // 返すのは、この CPU が大きなロックを放してから (vm::PageTable::release_deferred)
     let _p = crate::debug::span("proc:exit_mm");
+    if let Some(m) = p.mm.as_ref() {
+        keep_maxrss(p, m);
+    }
     crate::vm::deactivate();
     if let Some(m) = p.mm.as_ref().filter(|m| m.private()) {
         m.get().pt.release_deferred();
@@ -2951,7 +3069,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, peak_vm: m.peak_vm, peak_rss: m.peak_rss, coredump_filter: m.coredump_filter })
+        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()
@@ -3217,6 +3335,10 @@ fn finish_exec(p: &mut Proc, img: Image, comm: &str) {
     // 前のプログラムの robust futex (Linux の futex_exec_release: 前のアドレス空間で、外す前に)
     crate::futex::exit_robust_list();
     let old = p.mm.take();
+    // 前のアドレス空間のいちばん多かったときは、プロセスの maxrss に (Linux の exec_mmap)
+    if let Some(o) = old.as_ref() {
+        keep_maxrss(p, o);
+    }
     p.load_image(img);
     // ptrace のハードウェアのブレークポイントとウォッチポイントは消える (Linux の flush_thread の
     // flush_ptrace_hw_breakpoint。perf のものは残る)
@@ -3277,10 +3399,8 @@ pub const WEXITED: u64 = 4;
 /// 子を待つ。返す番号は、待つほうから見たもの (PID の namespace の中なら中の番号。片づける前に読む)
 /// wait4 と waitid の rusage の時間 (Linux の getrusage(p, RUSAGE_BOTH)): 子のプロセスの [ユーザー, カーネル] ns と、子が
 /// 回収した孫の分
-fn rusage_both(c: &Proc) -> [u64; 2] {
-    let (u, s) = user_sys_ns(c, false);
-    let cs = c.child_sys_ns.min(c.child_cpu_ns);
-    [u + c.child_cpu_ns - cs, s + cs]
+fn rusage_both(c: &Proc) -> Usage {
+    usage(c, Who::Both)
 }
 
 pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
@@ -3335,7 +3455,12 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                     let (cc, cs) = (u + s + c.child_cpu_ns, s + c.child_sys_ns);
                     // 子の読み書きの数 (子のスレッドと、子が回収した孫の分) は親のプロセスの数に (task_io_accounting_add)
                     let io = io_counts(c, false);
+                    // getrusage の数といちばん多く持ったページの数 (Linux の wait_task_zombie の cmin_flt や cmaxrss)
+                    let both = usage(c, Who::Both);
+                    let cmax = c.maxrss.max(c.cmaxrss);
                     free_slot(c);
+                    procs()[leader].ru_child.add(&both.ru);
+                    procs()[leader].cmaxrss = procs()[leader].cmaxrss.max(cmax);
                     procs()[leader].cutime += t;
                     procs()[leader].child_cpu_ns += cc;
                     procs()[leader].child_sys_ns += cs;

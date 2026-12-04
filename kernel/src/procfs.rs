@@ -1011,8 +1011,7 @@ fn status_text(p: &Proc, threads: usize, sig: &str) -> String {
             let vsize = mm.pt.vsize();
             let rss = sm[0] + sm[1] + sm[2];
             mm.peak_vm = mm.peak_vm.max(vsize);
-            mm.peak_rss = mm.peak_rss.max(rss);
-            (vsize, rss, mm.pt.locked_pages(), sm, mm.peak_vm, mm.peak_rss)
+            (vsize, rss, mm.pt.locked_pages(), sm, mm.peak_vm, mm.pt.hiwater().max(rss))
         }
         None => (0, 0, 0, [0; 9], 0, 0),
     };
@@ -1090,9 +1089,11 @@ fn stat_line(p: &Proc, whole: bool) -> String {
     let threads = proc::threads_of(p.tgid).len();
     let (u, sy) = proc::user_sys_ns(p, !whole);
     let (cu, cs) = crate::syscall::children_user_sys(p.tgid);
+    // ページフォルトの数: そのスレッドか (whole なら) スレッドグループの分と、回収した子の分 (Linux の do_task_stat)
+    let (me, kids) = (proc::usage(p, if whole { proc::Who::Self_ } else { proc::Who::Thread }).ru, proc::usage(p, proc::Who::Children).ru);
     let tick = crate::timer::TICK_NS;
     let mut s = format!(
-        "{} ({}) {} {} {} {} {} {} {} 0 0 0 0 {} {} {} {} {} {} {} 0 {} {} {}",
+        "{} ({}) {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} 0 {} {} {}",
         crate::ns::local_or_0(p.tgid),
         p.comm(),
         state_char(p),
@@ -1103,6 +1104,10 @@ fn stat_line(p: &Proc, whole: bool) -> String {
         tpgid,
         // flags: カーネルのスレッドは PF_KTHREAD (ps や top がこれで見分ける)
         if p.kthread { 0x0020_0000 } else { 0 },
+        me.minflt,
+        kids.minflt,
+        me.majflt,
+        kids.majflt,
         u / tick,
         sy / tick,
         cu / tick,

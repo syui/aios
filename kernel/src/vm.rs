@@ -1166,11 +1166,12 @@ impl Gather {
         Gather { root, pages: [core::ptr::null_mut(); GATHER], np: 0, vas: [0; GATHER], nv: 0 }
     }
 
-    /// PTE を 0 にする前に。いっぱいなら先に返す
+    /// PTE を 0 にする前に (持っているページの数から引く)。いっぱいなら先に返す
     fn add(&mut self, pt: &PageTable, page: *mut u8, va: Option<usize>) {
         if self.np == GATHER {
             self.flush(pt);
         }
+        pt.rss_sub(1);
         self.pages[self.np] = page;
         self.np += 1;
         if let Some(va) = va {
@@ -1301,6 +1302,11 @@ pub struct PageTable {
     last_end: usize,
     /// とっておいたテーブルの 2 MiB のまど (つぎの unlink_tables で、もう last_end のものでなければ返す)
     kept: usize,
+    /// 持っているページの数 (PTE がページを指しているもの: resident と同じ。Linux の mm の rss の数) と、外す前に
+    /// 合わせるいちばん多かったときの数 (Linux の hiwater_rss: munmap、MADV_DONTNEED、切りつめで外す前に
+    /// update_hiwater_rss)。/proc の VmHWM と getrusage の ru_maxrss。ロックなしのフォルトと munmap も足し引きするので atomic
+    rss: AtomicUsize,
+    hiwater: AtomicUsize,
 }
 
 /// hist に覚える数
@@ -1785,7 +1791,7 @@ impl PageTable {
     pub fn new() -> Option<Self> {
         let root = kalloc::alloc()? as *mut u64;
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX })
+        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: AtomicUsize::new(0), hiwater: AtomicUsize::new(0) })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -2129,6 +2135,7 @@ impl PageTable {
         if ranges.is_empty() {
             return;
         }
+        self.update_hiwater();
         let mut g = Gather::new(self.root_pa());
         for (lo, hi) in ranges {
             self.each_entry(lo, hi, |va, pte| unsafe {
@@ -2207,6 +2214,7 @@ impl PageTable {
             self.vmas.remove(&k);
         }
         // PTE を消して TLB を消してから、ページを返す (ほかの CPU がまだ使っているかもしれない)。GATHER 枚ずつ
+        self.update_hiwater();
         let mut g = Gather::new(self.root_pa());
         self.each_entry(start, end, |va, pte| unsafe {
             if is_swap(*pte) {
@@ -2223,6 +2231,7 @@ impl PageTable {
     /// [start, end) のページを捨てる (領域は残す。次に触れたら作りなおす: MADV_DONTNEED)
     pub fn discard(&mut self, start: usize, end: usize) {
         let _m = self.mutating();
+        self.update_hiwater();
         let mut shared = Vec::new();
         for (&s, v) in self.vmas_in(start, end) {
             if v.shared {
@@ -2888,6 +2897,7 @@ impl PageTable {
             n += 1;
         }
         if n > 0 {
+            self.rss_add(n as usize);
             FAULT_KIND[10].0.fetch_add(n, Ordering::Relaxed);
         }
     }
@@ -2936,6 +2946,7 @@ impl PageTable {
             n += 1;
         }
         if n > 0 {
+            self.rss_add(n as usize);
             FAULT_KIND[10].0.fetch_add(n, Ordering::Relaxed);
         }
     }
@@ -3018,6 +3029,9 @@ impl PageTable {
             }
             let p = if c.dirty { prot } else { ro(prot) };
             unsafe { *pte = make_pte(v2p(page as usize) as u64, p, false) };
+            if !has_page(e) {
+                self.rss_add(1);
+            }
             flush_changed(self.root_pa(), page_va, e);
             if !wr && !has_page(e) {
                 self.map_around_shared(start, &back, prot, page_va, pte);
@@ -3040,6 +3054,7 @@ impl PageTable {
             let page = *pages.get((off + (page_va - start)) / PGSIZE).ok_or(FaultErr::Bus)?;
             kalloc::get(page);
             unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
+            self.rss_add(1);
             flush_changed(self.root_pa(), page_va, e);
             return Ok(());
         }
@@ -3056,6 +3071,7 @@ impl PageTable {
                 sync_icache(page as usize, PGSIZE);
             }
             unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
+            self.rss_add(1);
         } else if let (false, false, false, Backing::File { ino, off, fend, .. }) = (has_page(e), write, force, &back)
             && fend.saturating_sub(page_va) >= PGSIZE
             && let Some(page) = file_page(ino, off + (page_va - start), prot & PROT_EXEC != 0)
@@ -3063,6 +3079,7 @@ impl PageTable {
             // 読むだけ: ページキャッシュの 1 枚を書きこみ禁止で (書いたらコピーオンライト)。まわりもキャッシュにあれば
             *kind = 5;
             unsafe { *pte = make_pte(v2p(page as usize) as u64, ro(prot), false) };
+            self.rss_add(1);
             self.map_around(start, &back, prot, page_va, pte);
         } else if !has_page(e) {
             *kind = 6;
@@ -3082,6 +3099,7 @@ impl PageTable {
                 }
             }
             unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
+            self.rss_add(1);
         } else if write || force {
             let old = page_of(e);
             if !shared && kalloc::refs(old) > 1 {
@@ -3205,6 +3223,9 @@ impl PageTable {
         let _m = self.mutating();
         let pte = self.walk(va, true)?;
         kalloc::get(page);
+        if !has_page(unsafe { *pte }) {
+            self.rss_add(1);
+        }
         unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
         Some(())
     }
@@ -3367,6 +3388,9 @@ impl PageTable {
             }
             return (false, None);
         }
+        if !has_page(e) {
+            self.rss_add(1);
+        }
         // TLB に入っているかもしれない PTE を変えたときだけ消す (flush_changed。いつも …is で消していたころは、
         // ファイルを写したところのフォルトが 1 ページ 40 µs だった)
         if around_file {
@@ -3427,6 +3451,7 @@ impl PageTable {
         }
         drop(c);
         if n > 0 {
+            self.rss_add(n as usize);
             FAULT_KIND[10].0.fetch_add(n, Ordering::Relaxed);
         }
     }
@@ -3682,6 +3707,7 @@ impl PageTable {
             }
             let mut pages: Vec<*mut u8> = Vec::new();
             let mut vas: Vec<usize> = Vec::new();
+            self.update_hiwater();
             self.each_entry(start, end, |va, pte| unsafe {
                 pages.push(page_of(*pte));
                 if *pte & PTE_VALID != 0 {
@@ -3689,6 +3715,7 @@ impl PageTable {
                 }
                 *pte = 0;
             });
+            self.rss_sub(pages.len());
             // PTE を消してから、どの CPU が表を載せているかを見る (flush_va_unlocked と同じ)
             fence(Ordering::SeqCst);
             flush_pages_in(self.root_pa(), &vas);
@@ -4102,7 +4129,12 @@ impl PageTable {
                     }
                 }
                 match new.walk(va, true) {
-                    Some(np) => *np = *pte,
+                    Some(np) => {
+                        *np = *pte;
+                        if !swapped {
+                            new.rss_add(1);
+                        }
+                    }
                     None => {
                         if swapped {
                             // lockless-ok: swapped は大きなロックの中だけ (上と同じ)
@@ -4278,6 +4310,7 @@ impl PageTable {
         for &(pte, _, _) in &victims {
             unsafe { *pte = 0 };
         }
+        self.rss_sub(victims.len());
         // PTE を外してから (ほかの CPU のスレッドがもう触れないようにして) 参照を返す
         if aged || !victims.is_empty() {
             flush_all();
@@ -4356,6 +4389,7 @@ impl PageTable {
             kalloc::put(page);
             n += 1;
         }
+        self.rss_sub(n);
         n
     }
 
@@ -4381,6 +4415,7 @@ impl PageTable {
                 }
                 swap::free(slot_of(e));
                 *pte = make_pte(v2p(page as usize) as u64, prot, false);
+                self.rss_add(1);
             });
         }
         if ok { Ok(()) } else { Err(()) }
@@ -4391,13 +4426,40 @@ impl PageTable {
         self.root as usize
     }
 
-    /// 持っているページの数 (/proc の VmRSS)
+    /// 持っているページの数 (/proc の VmRSS)。表をたどって数える (rss の数のたしかめ)
     pub fn resident(&self) -> usize {
         let mut n = 0;
         for (&s, v) in &self.vmas {
             self.each_pte(s, v.end, |_, _| n += 1);
         }
         n
+    }
+
+    /// 持っているページの数 (数えておいたもの: Linux の get_mm_rss)
+    // [lockless]
+    pub fn rss(&self) -> usize {
+        self.rss.load(Ordering::Relaxed)
+    }
+
+    /// いちばん多く持っていたときのページの数 (いまの数も入れて: Linux の get_mm_hiwater_rss)
+    pub fn hiwater(&self) -> usize {
+        self.hiwater.load(Ordering::Relaxed).max(self.rss())
+    }
+
+    /// ページを外す前に、いちばん多かったときの数を合わせる (Linux の update_hiwater_rss)
+    // [lockless]
+    fn update_hiwater(&self) {
+        self.hiwater.fetch_max(self.rss(), Ordering::Relaxed);
+    }
+
+    // [lockless]
+    fn rss_add(&self, n: usize) {
+        self.rss.fetch_add(n, Ordering::Relaxed);
+    }
+
+    // [lockless]
+    fn rss_sub(&self, n: usize) {
+        let _ = self.rss.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
     }
 }
 

@@ -778,8 +778,8 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   status は Linux の proc_pid_status と同じ行と順 (Umask、Ngid、TracerPid、FDSize、Groups、NStgid・NSpid・NSpgid・NSsid、
   Kthread、VmPeak から VmSwap までの 15 行 (Linux と同じく 8 けたの右寄せ)、CoreDumping、THP_enabled、untag_mask、Cap*、
   Cpus_allowed、切りかえの数)。Landlock (層の数) は aios が足したもの (aish が読む)。RssAnon・RssFile・RssShmem は
-  ページキャッシュのページを写しているかで分ける (vm::PageTable::status_mem)、VmPeak と VmHWM は読んだときまでの
-  いちばん大きなもの。aios はスタックの 8 MiB をはじめから領域にするので VmStk は Linux より大きい。stat の 25〜52 番目
+  ページキャッシュのページを写しているかで分ける (vm::PageTable::status_mem)、VmPeak は読んだときまでのいちばん
+  大きなもの、VmHWM はページ表の hiwater (外す前に合わせる: 下の rusage)。aios はスタックの 8 MiB をはじめから領域にするので VmStk は Linux より大きい。stat の 25〜52 番目
   (rsslim、コードとデータの場所、シグナル (10 進)、wchan、exit_signal、processor、引数と環境の場所) も Linux の
   do_task_stat と同じく、場所はメモリを読んでよい人にだけ。statm も size resident shared text lib data dt に
 - System V のメッセージの列とセマフォ (msg.rs と sem.rs。test/sysvipc.c、Linux と 21 行同じ): msgget・msgsnd・msgrcv・
@@ -3713,7 +3713,20 @@ posix-cpu-timers と同じ:
   遅くなった。前の tick で数えるやりかたは、カーネルの中では割り込みを止めているので、カーネルの時間もユーザーのものに
   見えていた (stime はいつも 0)。getrusage の ru_utime / ru_stime (SELF、THREAD、CHILDREN)、times の tms_*、
   /proc/PID/stat と task/TID/stat の utime / stime / cutime / cstime はこれから。子の分は回収するときに親へ (子が回収した
-  孫の分も: Linux の wait_task_zombie)。ほかの rusage の欄 (maxrss、ページフォルトの数、切りかえの数) はまだ 0
+  孫の分も: Linux の wait_task_zombie)
+- rusage のほかの欄 (proc::usage。Linux の kernel/sys.c の getrusage): ru_minflt と ru_majflt (ページフォルト)、
+  ru_nvcsw と ru_nivcsw (眠ってゆずったのと、走れるままゆずった切りかえ)、ru_inblock と ru_oublock (ブロックの読み書きを
+  512 バイトで: ioac の read_bytes と write_bytes)、ru_maxrss (KiB)。終わったスレッドの数は代表スレッドへ (ru_dead)、
+  回収した子の数は親へ (ru_child、子が回収した孫の分も)。SIGCHLD を無視して自動で片づいた子はつかない (Linux と同じ)。
+  /proc/PID/stat の minflt・cminflt・majflt・cmajflt もこの数。ru_maxrss のもとは、ページ表が数えておく持っている
+  ページの数 (vm::PageTable の rss: PTE にページを入れる・外すところで足し引き。ロックなしのフォルトと munmap も) と、
+  munmap・MADV_DONTNEED・切りつめで外す前に合わせるいちばん多かったとき (hiwater: Linux の update_hiwater_rss)。exec で
+  捨てるアドレス空間と、終わるスレッドのアドレス空間のそれはプロセスの maxrss に (Linux の sig->maxrss)。前は
+  VmHWM を /proc/PID/status を読んだときにだけ合わせていた (munmap したあとに読むと、その前のいちばん大きなときが
+  見えなかった)。ru_ixrss・ru_idrss・ru_isrss・ru_nswap・ru_msgsnd・ru_msgrcv・ru_nsignals は Linux と同じく 0。
+  test/rusage.c (ページを 1000 枚さわったときのフォルト、32 MiB さわって munmap したときの maxrss、スレッドの分と
+  RUSAGE_THREAD、眠ったときの切りかえ、子と孫と WNOWAIT と自動で片づいた子、exec のまえの maxrss、fork した子、
+  /proc/self/stat) は Linux 7.4-rc5 と同じ (16 行)
 
 `test/cpuclock.c` (時計ごとの答え、CPU を使ったぶんだけ進むか、眠っていれば進まないか、ほかのスレッドと子と回収した
 ものの時計、CPU の時計のタイマ) は Linux 7.4-rc1 と同じ (47 行。ALARM の時計は RTC があるかしだいなので見ない)。 `test/cputime.c` (clock_nanosleep の時計ごとの答えとプロセスの CPU の時計で眠ること、ユーザーで回したときと
