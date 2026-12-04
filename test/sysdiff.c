@@ -304,6 +304,7 @@ static const struct {
     {"recvmmsg-error", "recvmmsg が 1 つ目より後でしくじったときのエラーを、ソケットのエラーとは別にとっておき、次の受けとり (recv、recvmsg、recvmmsg、read) か SO_ERROR でかならず返す (それまで POLLERR)。Linux は sk_err に書くので、次の send (送らずにそのエラー) や ICMP のエラーや SO_ERROR が持っていき、受けとる側に返らないことがある (recvmmsg(2) の BUGS)。ロボットは recvmmsg を使わない (test/chosen.c がたしかめる)"},
     {"stop-eintr", "待つシステムコールをハンドラなしで止めて (SIGSTOP、Ctrl-Z、strace -p) SIGCONT でつづけたら、はじめの期限のままつづける (nanosleep、futex、ppoll、pselect6、epoll_pwait、semop、semtimedop、rt_sigtimedwait、msgrcv、msgsnd、flock、F_SETLKW、SO_RCVTIMEO / SO_SNDTIMEO のソケット)。Linux は select と ppoll と pselect6 が止まっていたぶんおそく、epoll_wait、semop、sigtimedwait、SO_RCVTIMEO / SO_SNDTIMEO のソケットは EINTR (signal(7))。ロボットはシグナルで止めない (test/chosen.c がたしかめる)"},
     {"rlimit-cpu-raise", "RLIMIT_CPU のソフトの上限をこえたら、上限は変えずに CPU を 1 秒使うごとに SIGXCPU (ハードで SIGKILL)。Linux は SIGXCPU を送るたびにソフトの上限を 1 秒上げ、getrlimit にそれが見える (getrlimit(2) の BUGS)。ロボットは rlimit を変えない (test/chosen.c がたしかめる)"},
+    {"getcwd-unreachable", "chroot の外にいる (chdir せずに chroot した) ときの getcwd は ENOENT。Linux は本当のルートからのパスの前に \"(unreachable)\" をつけて返す (/ ではじまらない。glibc と musl は ENOENT にするが、システムコールをじかに呼ぶものはパスと思って使う: CVE-2018-1000001)。ロボットのプログラムがパスでないものを使わない (test/chosen.c がたしかめる)"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)

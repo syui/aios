@@ -14,6 +14,7 @@
 #include <string.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
@@ -697,6 +698,49 @@ static void rlimit_cpu_raise(void) {
     check("rlimit-cpu-raise", n == 2 && v[0] == 1 && v[1] == 1, n == 2 && v[0] == 2 && v[1] == 3, got);
 }
 
+static void getcwd_unreachable(void) {
+    // chroot の外にいる (chdir せずに chroot: ユーザーの namespace の中で) ときのシステムコールの getcwd。aios は ENOENT、
+    // Linux は "(unreachable)" ではじまるパス (/ ではじまらない: CVE-2018-1000001)
+    char base[4200], root[4300];
+    snprintf(base, sizeof base, "%s/.chosen-cwd", dir);
+    snprintf(root, sizeof root, "%s/root", base);
+    mkdir(base, 0755);
+    mkdir(root, 0755);
+    int p[2];
+    if (pipe(p) < 0)
+        return;
+    pid_t c = fork();
+    if (c == 0) {
+        close(p[0]);
+        char b[4200] = "";
+        long r = -1;
+        int e = 0;
+        if (chdir(base) < 0 || unshare(CLONE_NEWUSER) < 0 || chroot("root") < 0)
+            e = -errno;
+        else {
+            r = syscall(SYS_getcwd, b, sizeof b);
+            e = r < 0 ? errno : 0;
+        }
+        dprintf(p[1], "%ld %d %.40s", r, e, r > 0 ? b : "-");
+        _exit(0);
+    }
+    close(p[1]);
+    char got[200] = "";
+    long n = read(p[0], got, sizeof got - 1);
+    got[n > 0 ? n : 0] = 0;
+    close(p[0]);
+    waitpid(c, NULL, 0);
+    rmdir(root);
+    rmdir(base);
+    long r = 0;
+    int e = 0;
+    char path[64] = "";
+    sscanf(got, "%ld %d %63s", &r, &e, path);
+    char out[300];
+    snprintf(out, sizeof out, "getcwd -> %s", r < 0 ? (e < 0 ? "setup failed" : strerrorname_np(e)) : path);
+    check("getcwd-unreachable", r < 0 && e == ENOENT, r > 0 && !strncmp(path, "(unreachable)/", 14), out);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -726,6 +770,7 @@ int main(int argc, char **argv) {
             recvmmsg_error();
             stop_eintr();
             rlimit_cpu_raise();
+            getcwd_unreachable();
         }
     }
     if (!on_aios)

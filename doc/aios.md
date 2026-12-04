@@ -884,8 +884,8 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   ルートまで) はそのまま、/proc/PID/root は failfs:/。これは CAP_SYS_CHROOT がなくても、no_new_privs で (でなければ
   EPERM)、fd の表をほかのスレッドと分けておらず (EINVAL)、chroot の中でなければ (EPERM) できる。chroot(2) のたしかめる
   順も Linux と同じに (引く、ディレクトリか、通れるか、CAP_SYS_CHROOT。前は CAP が先で、通れるかを見ていなかった)。
-  getcwd は根の外の cwd (chroot の前の cwd、failfs の根) に Linux と同じく "(unreachable)" をつける (前は本当のルート
-  からのパスを返していた。glibc はこれを見て自分で .. をたどりなおし、ENOENT か EOPNOTSUPP に)。消されたディレクトリに
+  getcwd は根の外の cwd (chroot の前の cwd、failfs の根) なら ENOENT (aios がえらんだちがい getcwd-unreachable。Linux は
+  "(unreachable)" をつけたパスを返す。前の aios は本当のルートからのパスを返していた)。消されたディレクトリに
   いれば (rmdir したもの、消したディレクトリの fd へ fchdir したもの、同じ名前で作りなおされていても) Linux と同じく ENOENT
   (前は前のパスを返していた)。chdir と fchdir でディレクトリの inode を持ち (proc::Files の cwd_ino: Linux の fs->pwd の
   かわり)、そのリンクの数が 0 なら消えたもの。大きなロックなしの getcwd (file::fast_getcwd) は、たしかめてから
@@ -4780,6 +4780,7 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | recvmmsg-error | recvmmsg が 1 つ目より後でしくじったら (読めない入れ物の EFAULT など)、受けた数を返し、そのエラーはソケットのエラーとは別にとっておく: 次の受けとり (recv、recvmsg、recvmmsg、read) か SO_ERROR でかならず返して消す (それまで POLLERR)。EAGAIN はとっておかない | sk_err に書く: 次の send が持っていき (送らずにそのエラー)、ICMP のエラーが上書きし、SO_ERROR でも消えるので、受けとる側に返らないことがある (recvmmsg(2) の BUGS) | 受けとりのエラーは受けとる側に。送るほうが関係のないエラーでしくじらないように |
 | stop-eintr | 待つシステムコールをハンドラなしで止めて (SIGSTOP、Ctrl-Z、strace -p) SIGCONT でつづけたら、はじめの期限のままつづける: nanosleep、clock_nanosleep (CPU の時計も)、futex、ppoll / pselect6 (poll と select)、epoll_pwait / epoll_pwait2、semop / semtimedop、rt_sigtimedwait、msgrcv / msgsnd、flock と F_SETLKW、SO_RCVTIMEO / SO_SNDTIMEO のソケット (proc::timeout_at が期限をのこし、signal.rs がやりなおす。test/stopeintr.c を ldiff で 26 の待ちをくらべる)。ハンドラが動いたときは Linux と同じ | nanosleep と futex と poll は期限をのこすが、select と ppoll と pselect6 は止まっていたぶんだけおそく、epoll_wait、semop、sigtimedwait、SO_RCVTIMEO / SO_SNDTIMEO のソケットの accept・recv・connect・send は EINTR でもどる (signal(7)、ptrace(2) の BUGS) | POSIX は止めてつづけただけで EINTR になるのをみとめていない。aish の Ctrl-Z と fg や strace -p で、EINTR を思っていないプログラムがしくじったり、待つ時間がのびたりしない |
 | rlimit-cpu-raise | RLIMIT_CPU のソフトの上限をこえたら、CPU を 1 秒使うごとに SIGXCPU (SI_KERNEL)、ハードの上限で SIGKILL。上限は変えず、次に送る CPU 時間をおぼえる (posix_timers::rlimit_cpu。上限を変えたらそのソフトから) | SIGXCPU を送るたびにソフトの上限を 1 秒上げる (ハードまで)。getrlimit と /proc/PID/limits にその値が見える (getrlimit(2) の BUGS: POSIX にあわないだろう) | 上限はプログラムや aish の ulimit -t が決めた値のまま。ほかの実装もこう |
+| getcwd-unreachable | chroot の外にいる (chdir せずに chroot した、failfs の根) ときの getcwd は ENOENT (sysfile::getcwd) | 本当のルートからのパスの前に "(unreachable)" をつけて返す (/ ではじまらない。getcwd(3)) | glibc と musl はそれを ENOENT にするが、システムコールをじかに呼ぶものはパスと思って使ってしまう (CVE-2018-1000001 は glibc の realpath のバッファの前を書いた)。ロボットのプログラムがパスでないものを使わない |
 
 #### 手本の Linux のまちがい
 

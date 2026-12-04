@@ -1,8 +1,8 @@
 // getcwd の答え (better.json の getcwd-unreachable): Linux とくらべる (test/ldiff.sh --root getcwd)。
 //   plain       ふつうのディレクトリ: システムコールの答えはパスの長さ (NUL まで)、小さい入れものは ERANGE
 //   deleted     消したディレクトリにいる: ENOENT
-//   outside     chroot の外にいる (chdir せずに chroot): システムコールは "(unreachable)" ではじまるパスか、エラー。
-//               libc の getcwd はどうか
+//   outside     chroot の外にいる (chdir せずに chroot): Linux のシステムコールは "(unreachable)" ではじまるパス、libc の
+//               getcwd は ENOENT。aios はシステムコールも ENOENT (aios がえらんだちがい getcwd-unreachable: その 2 行だけちがう)
 //   inside      chroot の中に入りなおすと、中から見たパス
 // 1 行ずつ答え。DIR (既定 /tmp) の下に作る
 #define _GNU_SOURCE

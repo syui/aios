@@ -3281,17 +3281,16 @@ pub fn getcwd(buf: usize, len: usize) -> R {
         }
         files.cwd_seen.set(gone);
     }
-    // chroot の中ではルートからのパス。根の外 (chroot の前の cwd、failfs の根) は、本当のルートからのパスの前に
-    // "(unreachable)" (Linux と同じ。glibc はこれを見て、自分で .. をたどりなおす)
-    let (cwd, out_of_root) = match files.cwd.strip_prefix(files.root.as_str()) {
-        _ if files.root.is_empty() => (files.cwd.clone(), false),
-        Some(c) if c.is_empty() || c.starts_with('/') => (String::from(c.trim_start_matches('/')), false),
-        _ => (files.cwd.clone(), true),
+    // chroot の中ではルートからのパス。根の外 (chroot の前の cwd、failfs の根) は ENOENT。
+    // aios がえらんだちがい (getcwd-unreachable): Linux は本当のルートからのパスの前に "(unreachable)" をつけて返す (/ では
+    // じまらない)。glibc と musl はそれを ENOENT にするが、システムコールをじかに呼ぶものはパスと思って使ってしまう
+    // (CVE-2018-1000001)
+    let cwd = match files.cwd.strip_prefix(files.root.as_str()) {
+        _ if files.root.is_empty() => files.cwd.clone(),
+        Some(c) if c.is_empty() || c.starts_with('/') => String::from(c.trim_start_matches('/')),
+        _ => return Err(-ENOENT),
     };
-    let mut s = Vec::with_capacity(cwd.len() + 15);
-    if out_of_root {
-        s.extend_from_slice(b"(unreachable)");
-    }
+    let mut s = Vec::with_capacity(cwd.len() + 2);
     s.push(b'/');
     s.extend_from_slice(cwd.as_bytes());
     s.push(0);
