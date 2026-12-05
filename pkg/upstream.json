@@ -14,6 +14,7 @@
   {"from":"gnome","name":"atk","nvchecker":{"regex":"atk-([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)\\.tar","source":"regex","url":"https://download.gnome.org/sources/atk/cache.json"}},
   {"name":"base","skip":"aios"},
   {"name":"base-devel","skip":"aios"},
+  {"from":"arch:bash","name":"bash","nvchecker":{"regex":"bash-([\\d.]+).tar.gz\"","source":"regex","url":"https://ftp.gnu.org/gnu/bash/"}},
   {"from":"arch:blender","name":"blender","nvchecker":{"git":"https://projects.blender.org/blender/blender","prefix":"v","source":"git"}},
   {"from":"pkgbuild","git":"https://github.com/google/brotli.git","name":"brotli","tag":"^v([0-9]+\\.[0-9]+\\.[0-9]+)$"},
   {"from":"pkgbuild","name":"bzip2","nvchecker":{"join":true,"regex":"bzip2-([0-9.]+)\\.tar\\.gz","source":"regex","url":"https://sourceware.org/pub/bzip2/"}},

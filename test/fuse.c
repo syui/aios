@@ -582,7 +582,7 @@ static void pstat(const char *what, const char *name) {
            (unsigned long long)st.st_ino, (long long)st.st_mtime);
 }
 
-static void mountinfo(void) {
+static void mountinfo_at(const char *mnt) {
     FILE *f = fopen("/proc/self/mountinfo", "r");
     char line[1024];
     while (f && fgets(line, sizeof line, f)) {
@@ -602,6 +602,10 @@ static void mountinfo(void) {
     }
     if (f)
         fclose(f);
+}
+
+static void mountinfo(void) {
+    mountinfo_at(mnt);
 }
 
 static pid_t start(int fd, int checks, int stop_after) {
@@ -916,8 +920,10 @@ int main(int argc, char **argv) {
         // 同じ /dev/fuse の口でもう 1 つ (Linux 7.4 は同じつながりを 2 つめのところにもマウントする)
         int f2 = open("/dev/fuse", O_RDWR);
         snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", f2);
-        printf("mount fresh fd elsewhere then umount: %s", err(mount("fusetest2", mnt2, "fuse", 0, opts)));
-        printf(" / %s\n", err(umount2(mnt2, MNT_DETACH)));
+        // 読むだけのマウントは、ファイルシステム (super block) も読むだけ (mountinfo の 2 つめの ro)
+        printf("mount fresh fd elsewhere read-only: %s\n", err(mount("fusetest2", mnt2, "fuse.second", MS_RDONLY, opts)));
+        mountinfo_at(mnt2);
+        printf("umount: %s\n", err(umount2(mnt2, MNT_DETACH)));
         close(f2);
     }
 

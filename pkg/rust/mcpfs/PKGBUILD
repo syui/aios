@@ -2,7 +2,7 @@
 # mcpfs: MCP のサーバー (HTTP か stdio) を読むだけのファイルシステムにする (OpenAI のデモ。上流は「まだ本番向けでは
 #   ない」と書いている)。リソースとスキルはファイルに、ツールはシェルのコマンドになる。
 #   mcpfs-fusefs (FUSE でマウント)、mcpfs-virtiofs (vhost-user の virtio-fs で VM の中へ)、mcpfs (中から使うコマンド)。
-#   aios にはまだ /dev/fuse と virtio-fs がないので、aios の中ではマウントできない (--help と mcpfs のコマンドまで)。
+#   aios の中では mcpfs-fusefs でマウントできる (カーネルの fuse.rs: /dev/fuse と mount -t fuse)。virtio-fs はまだない。
 #   TLS は native-tls (rmcp の reqwest-native-tls → openssl-sys): aios の openssl パッケージの静的なライブラリにつなぐ
 #   (c_deps openssl と OPENSSL_STATIC。できたものは OpenSSL を持ち歩かない)
 #   上流にタグがないのでコミットで決める (版の終わりはそのコミットの日付。pkg_edit が _commit といっしょに直す)

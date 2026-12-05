@@ -3617,9 +3617,9 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
         let source = if srcp != 0 { user_str(srcp)? } else { fstype.clone() };
         (root, source, fstype)
     };
-    // MS_RDONLY の新しい tmpfs は、マウントもファイルシステムも読むだけ (Linux の SB_RDONLY と MNT_READONLY)。proc などの
-    // 分けあうファイルシステムは、マウントだけ
-    if flags & MS_RDONLY != 0 && fstype == "tmpfs" {
+    // MS_RDONLY の新しい tmpfs と FUSE は、マウントもファイルシステムも読むだけ (Linux の SB_RDONLY と MNT_READONLY)。
+    // proc などの分けあうファイルシステムは、マウントだけ
+    if flags & MS_RDONLY != 0 && (fstype == "tmpfs" || fstype == "fuse" || fstype.starts_with("fuse.")) {
         vfs::set_sb_ro(root.id().0, true);
     }
     vfs::mount_ro(&full, root, &source, &fstype, flags & MS_RDONLY != 0, ms_attrs(flags))?;

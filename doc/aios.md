@@ -1086,7 +1086,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm。まだないもの: 許しを待つできごと (OPEN_PERM ほかと
   write の答え)、FID で知らせる形 (REPORT_FID ほか、作る・消す・名前を変えるできごと、root でない人の FID のグループ)
 - FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 209 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
-  fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も) の fd= にわたすと、その下のシステムコールが
+  fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も。MS_RDONLY ならファイルシステムも読むだけ) の fd= にわたすと、その下のシステムコールが
   要求 (fuse.h の 7.47 の形) になってサーバーに読まれる。マウントのオプション (fd、rootmode、user_id、group_id は要る、
   default_permissions、allow_other、max_read、subtype。ほかと blksize は EINVAL、fd が /dev/fuse でなければ EINVAL、閉じて
   いれば EBADF) と mountinfo の形は Linux と同じ。INIT はマウントのときに送って答えを待たず、ほかの要求は INIT の答えまで
