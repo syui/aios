@@ -707,7 +707,8 @@ int main(int argc, char **argv) {
     // ---- /dev/fuse ----
     struct stat dst;
     if (stat("/dev/fuse", &dst) == 0)
-        printf("/dev/fuse: mode %o rdev %u:%u\n", dst.st_mode, major(dst.st_rdev), minor(dst.st_rdev));
+        // 許しの bit は見ない (Linux の devtmpfs は 0600 で udev が 0666 に。aios は udev がないので 0666)
+        printf("/dev/fuse: %s rdev %u:%u\n", S_ISCHR(dst.st_mode) ? "chr" : "not chr", major(dst.st_rdev), minor(dst.st_rdev));
     else
         printf("/dev/fuse: %s\n", err(-1));
     int fd = open("/dev/fuse", O_RDWR);

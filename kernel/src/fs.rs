@@ -25,19 +25,17 @@ pub fn init(disk: Option<DiskRoot>) {
                 let _ = vfs::mount(dir, tmpfs::new_root(), "tmpfs", "tmpfs");
             }
         }
-        let mut mtab = alloc::format!("{} / {} rw 0 0\ntmpfs /dev tmpfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\ntmpfs /run tmpfs rw 0 0\nproc /proc proc rw 0 0\nsysfs /sys sysfs rw 0 0\nsecurityfs /sys/kernel/security securityfs rw 0 0\n", d.dev, d.kind);
         // FAT の boot の区画を /boot に
         match d.boot {
             Some(Ok((b, dev, kind))) => {
                 if vfs::mkdir_p("boot", 0o755).is_ok() && vfs::mount("boot", b, &dev, "vfat").is_ok() {
                     println!("fs: /boot is {} on {}", kind, dev);
-                    mtab.push_str(&alloc::format!("{} /boot vfat rw 0 0\n", dev));
                 }
             }
             None => {}
             Some(Err(e)) => println!("fs: boot partition not usable ({})", e),
         }
-        setup_dirs(&mtab);
+        setup_dirs();
         return;
     }
     println!("fs: root is tmpfs from initramfs");
@@ -50,7 +48,7 @@ pub fn init(disk: Option<DiskRoot>) {
             let _ = p.add_static(name, e.mode, e.data, e.mtime as u64 * 1_000_000_000);
         }
     }
-    setup_dirs("tmpfs / tmpfs rw 0 0\nproc /proc proc rw 0 0\n");
+    setup_dirs();
 }
 
 /// 装置のノード (Linux の devtmpfs: 装置を見つけたもの (block、gpu、sound、input) が add_dev で置く)。/dev ができる前
@@ -82,7 +80,7 @@ fn make_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
     let _ = d.create(name, mode, if blk { NewNode::Blk(ma, mi) } else { NewNode::Dev(ma, mi) });
 }
 
-fn setup_dirs(mtab: &str) {
+fn setup_dirs() {
     let dev = vfs::mkdir_p("dev", 0o755).expect("mkdir /dev");
     for (name, mode, ma, mi) in [
         ("null", 0o666, 1, 3),
@@ -143,12 +141,15 @@ fn setup_dirs(mtab: &str) {
             let _ = vfs::mount("sys/firmware/efi/efivars", efi, "efivarfs", "efivarfs");
         }
     }
-    // df などが読むマウント表 (起動のたびに書きなおす)
+    // df や fusermount3 が読むマウント表: Linux のディストリビューションと同じく /proc/self/mounts へのリンク (Arch の
+    // filesystem のパッケージ、systemd の tmpfiles)。前は起動のときのマウントを書いたふつうのファイルで、あとの mount
+    // (FUSE など) が載らず、fusermount3 -u が「entry not found in /etc/mtab」で外せなかった。前の版のファイルは置きかえる
     if let Ok(etc) = vfs::resolve("", "etc", true) {
-        let f = etc.lookup("mtab").or_else(|_| etc.create("mtab", 0o644, NewNode::File));
-        if let Ok(f) = f {
-            let _ = f.truncate(0);
-            let _ = f.write_at(0, mtab.as_bytes());
+        const TO: &str = "../proc/self/mounts";
+        let link = etc.lookup("mtab").ok().filter(|f| f.meta().mode & S_IFMT == vfs::S_IFLNK && f.readlink().is_ok_and(|t| t == TO));
+        if link.is_none() {
+            let _ = etc.unlink("mtab", false);
+            let _ = etc.create("mtab", 0o777, NewNode::Symlink(TO.into()));
         }
     }
 }

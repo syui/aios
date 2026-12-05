@@ -1,0 +1,49 @@
+# fuse3: libfuse (FUSE のファイルシステムを作るライブラリ) と fusermount3 (shared, for aios)
+#   fusermount3 は setuid root の小さな道具で、root でない人が FUSE をマウントする (自分の書けるディレクトリに、
+#   nosuid,nodev で、user_id= に自分を入れて) のと、自分のマウントを外す (fusermount3 -u) のをする。mcpfs (fuser) も
+#   sshfs も、root でなければこれを呼ぶ。/dev/fuse はカーネルが 0666 で置く (Linux では udev の規則)
+#   外すときは /etc/mtab (aios でも /proc/self/mounts へのリンク) の user_id= で自分のものかを見る
+#   /etc/fuse.conf: user_allow_other (allow_other を root のほかにも) と mount_max
+#   pkg/c/zig.sh の meson_cross で、Zig (aarch64-linux-musl) と meson でクロスビルドする。/opt/c に入る
+#   fuse-over-io-uring は切る (liburing と libnuma がない)
+pkgname=fuse3
+pkgver=3.18.3
+pkgrel=1
+pkgdesc='FUSE library and the setuid fusermount3 helper for unprivileged mounts (shared, for aios)'
+arch=('aarch64')
+url='https://github.com/libfuse/libfuse'
+license=('GPL-2.0-only' 'LGPL-2.1-only')
+depends=('musl')
+makedepends=('meson' 'ninja')
+backup=('etc/fuse.conf')
+source=("https://github.com/libfuse/libfuse/releases/download/fuse-$pkgver/fuse-$pkgver.tar.gz")
+sha256sums=('bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee')
+_latest_url=https://github.com/libfuse/libfuse/releases
+_latest_regex='fuse-(3\.[0-9.]+)\.tar\.gz'
+
+prepare() {
+  rm -rf "fuse-$pkgver"
+  tar -xzf "${source[0]##*/}"
+}
+
+build() {
+  . "$startdir/../zig.sh"
+  zig_env
+  meson_cross
+  cd "fuse-$pkgver"
+  # sysconfdir は /etc (fusermount3 は FUSE_CONF=/etc/fuse.conf を読む)。mount.fuse3 も bin に
+  meson setup build --wrap-mode=nofallback --cross-file "$srcdir/cross.ini" --prefix="$PREFIX" --libdir=lib --buildtype=release \
+    --sysconfdir=/etc --sbindir=bin \
+    -Dutils=true -Dexamples=false -Dtests=false -Duseroot=false -Dinitscriptdir= -Dudevrulesdir= \
+    -Denable-io-uring=false
+  ninja -C build
+}
+
+package() {
+  cd "fuse-$pkgver"
+  DESTDIR="$pkgdir" ninja -C build install
+  # useroot=false なので setuid はここで (makepkg は root でなくても root のものとして包む)
+  chmod 4755 "$pkgdir/opt/c/bin/fusermount3"
+  install -Dm644 LGPL2.txt "$pkgdir/usr/share/licenses/$pkgname/LGPL2.txt"
+  install -Dm644 GPL2.txt "$pkgdir/usr/share/licenses/$pkgname/GPL2.txt"
+}

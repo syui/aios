@@ -817,8 +817,10 @@ impl FileOps for FuseDev {
 /// /dev/fuse を置く (main.rs から)
 pub fn init() {
     crate::file::register_chrdev(MAJOR, |mi, _| (mi == MINOR).then(|| Ok(Kind::Ops(Rc::new(FuseDev { conn: RefCell::new(None) })))));
-    // Linux の devtmpfs と同じ 0600 (udev の規則がなければ)
-    crate::fs::add_dev("fuse", 0o600, false, MAJOR, MINOR);
+    // 0666: Linux の devtmpfs は 0600 で、udev の規則 (50-udev-default.rules の KERNEL=="fuse", MODE="0666") がだれでも
+    // 開けるようにする。aios には udev がないのでここで (/dev/dri と同じ)。fusermount3 は setfsuid で呼んだ人になってから
+    // 開くので、0600 だと root のほかはマウントできない
+    crate::fs::add_dev("fuse", 0o666, false, MAJOR, MINOR);
 }
 
 /// mount -t fuse (vfs::register_filesystem): data は fd=、rootmode= (8 進)、user_id=、group_id= (みな要る)、

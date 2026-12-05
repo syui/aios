@@ -1146,8 +1146,9 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm (許しを待つできごとで読む人が開けなければ、答える fd が
   ないので許さない)。まだないもの: mmap で写したファイルの CLOSE (aios は fd を閉じたとき。Linux は写しを外したとき:
   vma の vm_file。ld.so が開いて写して閉じる libc など)
-- FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 209 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
-  fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も。MS_RDONLY ならファイルシステムも読むだけ) の fd= にわたすと、その下のシステムコールが
+- FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 211 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
+  fs/fuse)。/dev/fuse (10, 229、0666: Linux の devtmpfs は 0600 で、udev の規則が 0666 にする。aios には udev がないので
+  カーネルが。テストは許しの bit を見ない) を開いた口を mount -t fuse (fuse.NAME も。MS_RDONLY ならファイルシステムも読むだけ) の fd= にわたすと、その下のシステムコールが
   要求 (fuse.h の 7.47 の形) になってサーバーに読まれる。マウントのオプション (fd、rootmode、user_id、group_id は要る、
   default_permissions、allow_other、max_read、subtype。ほかと blksize は EINVAL、fd が /dev/fuse でなければ EINVAL、閉じて
   いれば EBADF) と mountinfo の形は Linux と同じ。INIT はマウントのときに送って答えを待たず、ほかの要求は INIT の答えまで
@@ -1170,7 +1171,14 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   サーバーの答え (file::Stat の blksize)。ないもの: INIT で知らせる機能は aios が受けられるもの (ASYNC_READ、BIG_WRITES、
   HAS_IOCTL_DIR、NO_OPEN_SUPPORT、PARALLEL_DIROPS、MAX_PAGES、NO_OPENDIR_SUPPORT) だけで、READDIRPLUS、WRITEBACK_CACHE、
   POSIX_ACL、SPLICE、passthrough、io_uring はない。FORGET は送らない (マウントのあいだ覚える)、O_CREAT は CREATE でなく
-  MKNOD と OPEN、mmap の MAP_SHARED、POLL、NOTIFY_STORE / RETRIEVE、fuseblk と fusectl もない
+  MKNOD と OPEN、mmap の MAP_SHARED、POLL、NOTIFY_STORE / RETRIEVE、fuseblk と fusectl もない。
+  root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって
+  /dev/fuse を開き、自分の書けるディレクトリに nosuid,nodev と user_id= / group_id= に自分で。fd は _FUSE_COMMFD の
+  ソケットで返す)。外すのは fusermount3 -u (-z で lazy)。/etc/mtab の user_id= で自分のものかを見るので、ほかの人のものは
+  「entry not found」。/etc/mtab は Linux のディストリビューションと同じく ../proc/self/mounts へのリンク (fs.rs が起動の
+  ときに置く。前は起動のときのマウントを書いたふつうのファイルで、あとのマウントが載らなかった)。mcpfs (fuser) も root で
+  なければこれを呼ぶ: `mcpfs-fusefs mount stdio:// ~/mcp -- aigpt server` で、アイの記憶の MCP のツールが
+  `~/mcp/tools/read_core` のようなコマンドになる。サーバーが死ねば ENOTCONN で、`fusermount3 -u ~/mcp` で外す
 - perf の PERF_RECORD_MMAP / MMAP2 (test/perf4.c、Linux 7.4-rc3 と 11 行同じ): perf record が新しく写したライブラリを知る。
   attr.mmap か mmap2 なら実行できる写し、mmap_data なら読み書きのものも (MISC_MMAP_DATA の印)。きっかけは mmap (Linux の
   mmap_region の perf_event_mmap)、実行できなかったところを実行できるようにした mprotect (mprotect_fixup)、exec の
