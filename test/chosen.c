@@ -17,6 +17,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -770,6 +771,78 @@ static void nanosleep_remain(void) {
     check("nanosleep-remain", tries > 0 && grew == 0, grew > 0, out);
 }
 
+static void flock_convert(void) {
+    // 同じファイルを 3 つ開き (開いたものが別)、1 つめと 2 つめで LOCK_SH。1 つめを LOCK_EX|LOCK_NB に上げようとすると
+    // EWOULDBLOCK。2 つめを外してから 3 つめで LOCK_EX|LOCK_NB: aios は 1 つめが共有のロックを持ったままなので取れない。
+    // Linux は切りかえで 1 つめのロックを外してしまっていて取れる
+    int a = mkfile("flock", "x", 0);
+    char p[4200];
+    snprintf(p, sizeof p, "%s/flock", dir);
+    int b = open(p, O_RDWR), c = open(p, O_RDWR);
+    int sh = flock(a, LOCK_SH | LOCK_NB) == 0 && flock(b, LOCK_SH | LOCK_NB) == 0;
+    errno = 0;
+    int up = flock(a, LOCK_EX | LOCK_NB), upe = errno;
+    flock(b, LOCK_UN);
+    int third = flock(c, LOCK_EX | LOCK_NB), thirde = errno;
+    close(a);
+    close(b);
+    close(c);
+    rm("flock");
+    char out[200];
+    snprintf(out, sizeof out, "upgrade -> %s, then another LOCK_EX|LOCK_NB -> %s", up < 0 ? strerrorname_np(upe) : "0", third < 0 ? strerrorname_np(thirde) : "0 (the old lock was gone)");
+    int failed = sh && up < 0 && upe == EWOULDBLOCK;
+    check("flock-convert", failed && third < 0 && thirde == EWOULDBLOCK, failed && third == 0, out);
+}
+
+static volatile sig_atomic_t sigios;
+static void on_sigio(int s) {
+    (void)s;
+    sigios++;
+}
+
+static void open_async(void) {
+    // FIFO を O_ASYNC つきで開き (O_RDWR | O_NONBLOCK)、F_SETOWN で自分に。書くと aios は SIGIO が来る (F_SETFL で立てたの
+    // と同じ)。Linux は open の O_ASYNC を効かせない (F_GETFL には見えるが、来ない: open(2) の BUGS)
+    char p[4200], out[200];
+    snprintf(p, sizeof p, "%s/.chosen-fifo", dir);
+    unlink(p);
+    if (mkfifo(p, 0600) < 0) {
+        snprintf(out, sizeof out, "mkfifo -> %s", strerrorname_np(errno));
+        check("open-async", 0, 0, out);
+        return;
+    }
+    signal(SIGIO, on_sigio);
+    sigios = 0;
+    int fd = open(p, O_RDWR | O_NONBLOCK | O_ASYNC);
+    int fl = fcntl(fd, F_GETFL);
+    fcntl(fd, F_SETOWN, getpid());
+    ssize_t w = write(fd, "x", 1);
+    int got = sigios;
+    close(fd);
+    unlink(p);
+    signal(SIGIO, SIG_DFL);
+    snprintf(out, sizeof out, "F_GETFL has O_ASYNC %d, write %zd, SIGIO %d", fd >= 0 && fl >= 0 && (fl & O_ASYNC) != 0, w, got);
+    check("open-async", w == 1 && got > 0, w == 1 && got == 0, out);
+}
+
+static void setfl_sync(void) {
+    // ふつうに開いたファイルに F_SETFL で O_DSYNC と O_SYNC を立てる: aios は F_GETFL に出て効く (write がディスクまで
+    // 書く: test/osync.c)。Linux は黙って無視する (F_GETFL に出ない)
+    int fd = mkfile("setfl", "x", 0);
+    int r1 = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_DSYNC);
+    int d = (fcntl(fd, F_GETFL) & O_DSYNC) == O_DSYNC;
+    int r2 = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_SYNC);
+    int sy = (fcntl(fd, F_GETFL) & O_SYNC) == O_SYNC;
+    int r3 = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_SYNC);
+    int off = (fcntl(fd, F_GETFL) & O_DSYNC) == 0;
+    close(fd);
+    rm("setfl");
+    char out[200];
+    snprintf(out, sizeof out, "F_SETFL %d %d %d, F_GETFL shows O_DSYNC %d, O_SYNC %d, cleared again %d", r1, r2, r3, d, sy, off);
+    int ok = r1 == 0 && r2 == 0 && r3 == 0;
+    check("setfl-sync", ok && d && sy && off, ok && !d && !sy && off, out);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -801,6 +874,9 @@ int main(int argc, char **argv) {
             rlimit_cpu_raise();
             getcwd_unreachable();
             nanosleep_remain();
+            flock_convert();
+            open_async();
+            setfl_sync();
         }
     }
     if (!on_aios)

@@ -415,7 +415,8 @@ fn apply(key: Key, owner: Owner, pid: u32, typ: i16, start: i64, end: i64) {
 }
 
 /// flock(fd, op): LOCK_SH / LOCK_EX / LOCK_UN (| LOCK_NB)。Linux の順: LOCK_MAND は何もしないで 0、op がだめなら EINVAL、
-/// fd がないか O_PATH なら EBADF (fdget は O_PATH をとばす)、読みも書きもできない口 (O_ACCMODE が 3) は EBADF (LOCK_UN はよい)
+/// fd がないか O_PATH なら EBADF (fdget は O_PATH をとばす)、読みも書きもできない口 (O_ACCMODE が 3) は EBADF (LOCK_UN はよい)。
+/// LOCK_NB の切りかえで取れなければ、もとのロックはそのまま (flock-convert)
 fn flock(fd: u64, op: u64) -> Result<i64, i64> {
     const LOCK_SH: u64 = 1;
     const LOCK_EX: u64 = 2;
@@ -451,7 +452,13 @@ fn flock(fd: u64, op: u64) -> Result<i64, i64> {
             if !un && v[i].excl == excl {
                 return Ok(0);
             }
-            // 切りかえる (外してから取りなおす。取れなければ外れたまま: Linux と同じ)
+            // 切りかえる: 外してから取りなおす。
+            // aios がえらんだちがい (flock-convert): LOCK_NB で取れなければ、もとのロックを持ったまま EWOULDBLOCK。
+            // Linux は外してから見るので、取れなければもとのロックもなくなっている。待つ切りかえは Linux と同じく
+            // 外してから待つ (共有を持つふたりが同時に上げると行きどまるので)
+            if !un && op & LOCK_NB != 0 && v.iter().any(|l| l.file != me && (excl || l.excl)) {
+                return Err(-EAGAIN);
+            }
             v.remove(i);
             proc::wakeup(chan());
         }

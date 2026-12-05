@@ -144,7 +144,10 @@ static void run(const char *dir) {
     a2 = dup(a);
     check(dir, "dup of the holder may take SH (converts)", flock(a2, LOCK_SH | LOCK_NB), 0);
     check(dir, "then b may take SH", flock(b, LOCK_SH | LOCK_NB), 0);
-    check(dir, "a cannot go back to EX while b holds SH (and loses its SH)", flock(a, LOCK_EX | LOCK_NB) < 0 ? errno : 0, EWOULDBLOCK);
+    check(dir, "a cannot go back to EX while b holds SH", flock(a, LOCK_EX | LOCK_NB) < 0 ? errno : 0, EWOULDBLOCK);
+    // しくじった a の SH が残るか (aios) なくなるか (Linux) は、aios がえらんだちがい flock-convert (test/chosen.c)。
+    // ここでは外してから
+    check(dir, "flock UN a", flock(a, LOCK_UN), 0);
     check(dir, "b takes EX now", flock(b, LOCK_EX | LOCK_NB), 0);
     check(dir, "flock UN b", flock(b, LOCK_UN), 0);
     close(a2);

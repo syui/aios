@@ -306,6 +306,9 @@ static const struct {
     {"rlimit-cpu-raise", "RLIMIT_CPU のソフトの上限をこえたら、上限は変えずに CPU を 1 秒使うごとに SIGXCPU (ハードで SIGKILL)。Linux は SIGXCPU を送るたびにソフトの上限を 1 秒上げ、getrlimit にそれが見える (getrlimit(2) の BUGS)。ロボットは rlimit を変えない (test/chosen.c がたしかめる)"},
     {"getcwd-unreachable", "chroot の外にいる (chdir せずに chroot した) ときの getcwd は ENOENT。Linux は本当のルートからのパスの前に \"(unreachable)\" をつけて返す (/ ではじまらない。glibc と musl は ENOENT にするが、システムコールをじかに呼ぶものはパスと思って使う: CVE-2018-1000001)。ロボットのプログラムがパスでないものを使わない (test/chosen.c がたしかめる)"},
     {"nanosleep-remain", "シグナルで起こされた nanosleep と clock_nanosleep (相対) の rem は、はじめに決めた期限までの差で、渡した長さをこえない。Linux は期限に timer slack (ふつう 50 us) を足したところまでの差を返すので、早く起こされると渡したより長い (nanosleep(2) の BUGS)。ロボットは眠りをシグナルで起こさない (test/chosen.c がたしかめる)"},
+    {"flock-convert", "flock で共有と排他を LOCK_NB で切りかえて取れなければ、もとのロックを持ったまま EWOULDBLOCK。Linux は外してから取りなおすので、取れなければもとのロックもなくなる (待つ切りかえは同じく外してから)。ロボットは取る前に LOCK_UN する (Linux の答えは同じ。test/chosen.c がたしかめる)"},
+    {"open-async", "open (openat、openat2) に渡した O_ASYNC も、F_SETFL で立てたのと同じく効く (FIFO や端末の知らせの表に入る)。Linux は f_flags に置くだけで f_op->fasync を呼ばないので、F_GETFL には見えるが SIGIO は来ず、F_SETFL で立てても変わらない (open(2) の BUGS)。ロボットは O_ASYNC を使わない (test/chosen.c がたしかめる)"},
+    {"setfl-sync", "F_SETFL で O_DSYNC と O_SYNC も変えられる (F_GETFL に出て、write がディスクまで書いてから戻る)。Linux は黙って無視する (SETFL_MASK にない。F_GETFL にも出ず、同期したつもりの書きこみが同期しない)。ロボットは O_DSYNC と O_SYNC を使わない (test/chosen.c と test/osync.c がたしかめる)"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)
@@ -4264,6 +4267,10 @@ static void exec(int i, const struct op *o) {
     }
     case FLOCK:
         say("flock(%d, %s)", fd, flockn[o->x]);
+        // 取る前に外す (Linux の答えは同じ: Linux は切りかえるとき外してから取る。aios の LOCK_NB の切りかえは、取れな
+        // ければもとのロックを持ったまま: aios がえらんだちがい flock-convert。test/chosen.c がたしかめる)
+        if (flockv[o->x] == LOCK_SH || flockv[o->x] == LOCK_EX)
+            syscall(SYS_flock, fd, LOCK_UN | LOCK_NB);
         ret(syscall(SYS_flock, fd, flockv[o->x] | LOCK_NB));
         break;
     case RLOCK: {

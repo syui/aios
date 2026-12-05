@@ -1163,6 +1163,23 @@ fn open_flags(flags: u64) -> Result<u64, i64> {
 }
 
 pub fn openat(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
+    open_async(open_path(dirfd, pathp, flags, mode))
+}
+
+/// open の O_ASYNC: F_SETFL で立てたのと同じく、fasync のあるもの (FIFO、端末 ...) の知らせの表に入れる (fasync::toggle。
+/// ないものは印だけ)。aios がえらんだちがい (open-async): Linux は open の O_ASYNC を f_flags に置くだけで f_op->fasync を
+/// 呼ばないので、F_GETFL には見えるが知らせは来ず、F_SETFL で立てても変わらない (外して立てなおすしかない: open(2) の BUGS)
+fn open_async(r: R) -> R {
+    if let Ok(fd) = r
+        && let Some(f) = proc::current().files().get(fd as u64).cloned()
+        && f.borrow().flags & crate::fasync::FASYNC != 0
+    {
+        crate::fasync::toggle(fd as i32, &f, true);
+    }
+    r
+}
+
+fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
     let path = user_str(pathp)?;
     let flags = open_flags(flags)?;
     if path.is_empty() {
@@ -1295,6 +1312,10 @@ const O_TMPFILE: u64 = 0o20000000;
 /// RESOLVE_BENEATH で、ディレクトリの外に出ない open に使う)。RESOLVE_CACHED はいつも EAGAIN: 覚えだけで答えるとは
 /// 約束しないので、呼んだほうが RESOLVE_CACHED なしでやりなおす (Linux でも覚えになければそう答える)
 pub fn openat2(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
+    open_async(openat2_how(dirfd, pathp, howp, size))
+}
+
+fn openat2_how(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
     const E2BIG: i64 = 7;
     const EAGAIN: i64 = 11;
     const ENAMETOOLONG: i64 = 36;
@@ -1329,7 +1350,7 @@ pub fn openat2(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
         return Err(-EAGAIN);
     }
     if resolve == 0 {
-        return openat(dirfd, pathp, flags, mode);
+        return open_path(dirfd, pathp, flags, mode);
     }
     let path = user_str(pathp)?;
     if path.is_empty() {
@@ -2735,11 +2756,14 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
         }
         F_GETFL => Ok(entry.file.borrow().linux_flags() as i64),
         F_SETFL => {
-            // 変えられるのは O_APPEND、O_NONBLOCK、O_DIRECT、O_NOATIME (Linux の SETFL_MASK)。O_NOATIME をつけるのは
-            // 持ち主か root だけ (EPERM)、O_DIRECT はふつうのファイルとパイプだけ (EINVAL。setfl)
+            // 変えられるのは O_APPEND、O_NONBLOCK、O_DIRECT、O_NOATIME (Linux の SETFL_MASK) と O_DSYNC、O_SYNC。
+            // O_NOATIME をつけるのは持ち主か root だけ (EPERM)、O_DIRECT はふつうのファイルとパイプだけ (EINVAL。setfl)。
+            // aios がえらんだちがい (setfl-sync): O_DSYNC と O_SYNC も変えられる (write_sync が見る)。POSIX ではファイルの状態の
+            // フラグで F_SETFL で変えられるが、Linux は黙って無視する (F_GETFL にも出ず、同期したつもりの書きこみが同期しない)
             const O_DIRECT: u32 = 0o200000;
             const O_NOATIME: u32 = 0o1000000;
-            const MASK: u32 = file::O_APPEND | O_NONBLOCK | O_DIRECT | O_NOATIME;
+            const O_SYNC: u32 = 0o4010000;
+            const MASK: u32 = file::O_APPEND | O_NONBLOCK | O_DIRECT | O_NOATIME | O_SYNC;
             let arg = arg as u32;
             let mut f = entry.file.borrow_mut();
             // 足すだけのもの (chattr +a) の O_APPEND は変えられない (Linux の setfl)
