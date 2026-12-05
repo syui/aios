@@ -3104,13 +3104,14 @@ fn sys_wait4(pid: i64, status: usize, options: u64, rusage: usize) -> R {
 }
 
 /// struct rusage (144 バイト): ru_utime と ru_stime (timeval)、そのあとの long が 14 (ru_maxrss は KiB)。ru_ixrss、
-/// ru_idrss、ru_isrss、ru_nswap、ru_msgsnd、ru_msgrcv、ru_nsignals は Linux と同じく 0
+/// ru_idrss、ru_isrss、ru_nswap は Linux と同じく 0。ru_msgsnd、ru_msgrcv、ru_nsignals は BSD と同じく数える (Linux は 0:
+/// proc::Proc の msgsnd)
 fn rusage_bytes(u: &proc::Usage) -> [u8; 144] {
     let mut b = [0u8; 144];
     b[..16].copy_from_slice(&ns_timeval(u.user));
     b[16..32].copy_from_slice(&ns_timeval(u.sys));
     let r = &u.ru;
-    let longs = [u.maxrss * (PGSIZE as u64 / 1024), 0, 0, 0, r.minflt, r.majflt, 0, r.inblock, r.oublock, 0, 0, 0, r.nvcsw, r.nivcsw];
+    let longs = [u.maxrss * (PGSIZE as u64 / 1024), 0, 0, 0, r.minflt, r.majflt, 0, r.inblock, r.oublock, r.msgsnd, r.msgrcv, r.nsignals, r.nvcsw, r.nivcsw];
     for (i, v) in longs.into_iter().enumerate() {
         b[32 + i * 8..40 + i * 8].copy_from_slice(&v.to_le_bytes());
     }

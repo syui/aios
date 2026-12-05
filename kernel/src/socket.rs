@@ -696,7 +696,7 @@ pub fn unix_readv(f: &FileRef, u: &UnixRef, iov: &[(usize, usize)], nowait: bool
         return Ok(0);
     }
     let r = unix_recv(u, iov, 0, nowait || nonblock_of(f, 0))?;
-    Ok(r.ret as i64)
+    count_msgs(crate::syscall::nr::RECVFROM, Ok(r.ret as i64))
 }
 
 /// write / writev / pwritev2 (位置 -1) で AF_UNIX のソケットへ (Linux の sock_write_iter: 長さ 0 でも送る。
@@ -704,7 +704,7 @@ pub fn unix_readv(f: &FileRef, u: &UnixRef, iov: &[(usize, usize)], nowait: bool
 pub fn unix_writev(f: &FileRef, u: &UnixRef, iov: &[(usize, usize)], nowait: bool, nosignal: bool) -> R {
     let total = iov.iter().fold(0usize, |a, x| a.saturating_add(x.1)).min(MAX_RW);
     let flags = if nosignal { crate::unix::MSG_NOSIGNAL } else { 0 };
-    crate::unix::send(u, crate::unix::Src::User(iov), total, None, &[], flags, nowait || nonblock_of(f, 0))
+    count_msgs(crate::syscall::nr::SENDTO, crate::unix::send(u, crate::unix::Src::User(iov), total, None, &[], flags, nowait || nonblock_of(f, 0)))
 }
 
 /// read / readv / preadv2 で AF_INET のソケットから (長さ 0 なら何もせずに 0)
@@ -714,7 +714,7 @@ pub fn inet_readv(f: &FileRef, u: &InetRef, iov: &[(usize, usize)], nowait: bool
     }
     aa_inet(u, "recvmsg", crate::apparmor::MAY_RECEIVE, InetOp::Remote(None))?;
     let r = inet_recv(u, iov, 0, nowait || nonblock_of(f, 0))?;
-    Ok(r.ret as i64)
+    count_msgs(crate::syscall::nr::RECVFROM, Ok(r.ret as i64))
 }
 
 /// write / writev / pwritev2 で AF_INET のソケットへ (TCP の EPIPE は SIGPIPE、RWF_NOSIGNAL なら送らない)
@@ -722,7 +722,7 @@ pub fn inet_writev(f: &FileRef, u: &InetRef, iov: &[(usize, usize)], nowait: boo
     lsm_send(u, 0, None)?;
     let total = iov.iter().fold(0usize, |a, x| a.saturating_add(x.1)).min(MAX_RW);
     let flags = if nosignal { crate::inet::MSG_NOSIGNAL } else { 0 };
-    crate::inet::send(u, crate::unix::Src::User(iov), total, None, &[], flags, nowait || nonblock_of(f, 0))
+    count_msgs(crate::syscall::nr::SENDTO, crate::inet::send(u, crate::unix::Src::User(iov), total, None, &[], flags, nowait || nonblock_of(f, 0)))
 }
 
 /// AF_INET と AF_INET6 の型と protocol (Linux の inet_create と inet6_create: 型ごとの表にあるか (なければ
@@ -1709,7 +1709,29 @@ pub const SYSCALLS: &[u64] = {
     &[SOCKET, SOCKETPAIR, BIND, LISTEN, ACCEPT, ACCEPT4, CONNECT, GETSOCKNAME, GETPEERNAME, SENDTO, RECVFROM, SETSOCKOPT, GETSOCKOPT, SHUTDOWN, SENDMSG, RECVMSG, RECVMMSG, SENDMMSG]
 };
 
+/// getrusage の ru_msgsnd と ru_msgrcv (aios がえらんだちがい (getrusage-fields): BSD の sosend と soreceive と同じく、
+/// ソケットで送ったメッセージと、1 バイト以上受けたメッセージを数える。sendmmsg と recvmmsg はその数。Linux はいつも 0)。
+/// n は送り受けのシステムコールの番号 (read と write は RECVFROM と SENDTO として)
+fn count_msgs(n: u64, r: R) -> R {
+    use crate::syscall::nr::*;
+    if let Ok(v) = r {
+        let p = proc::current();
+        match n {
+            SENDTO | SENDMSG => p.msgsnd += 1,
+            SENDMMSG => p.msgsnd += v as u64,
+            RECVFROM | RECVMSG if v > 0 => p.msgrcv += 1,
+            RECVMMSG => p.msgrcv += v as u64,
+            _ => {}
+        }
+    }
+    r
+}
+
 pub fn sys(n: u64, a: &[u64; 6]) -> Result<i64, i64> {
+    count_msgs(n, sys_inner(n, a))
+}
+
+fn sys_inner(n: u64, a: &[u64; 6]) -> Result<i64, i64> {
     use crate::syscall::nr::*;
     match n {
         SOCKET => socket(a[0], a[1], a[2]),

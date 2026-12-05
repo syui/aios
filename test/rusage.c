@@ -7,7 +7,8 @@
 //             wait4 の rusage は子 1 つの分。子が回収した孫の分も。SIGCHLD を無視して自動で片づいた子はつかない
 //   exec      exec のまえに 48 MiB さわった子は、exec したあとの ru_maxrss も 48 MiB より大きい
 //   fork      fork した子の数はみな 0 から
-//   other     ru_ixrss ru_idrss ru_isrss ru_nswap ru_msgsnd ru_msgrcv ru_nsignals (Linux はいつも 0)
+//   other     ru_ixrss ru_idrss ru_isrss ru_nswap (Linux はいつも 0。ru_msgsnd ru_msgrcv ru_nsignals は aios がえらんだちがい
+//             getrusage-fields: test/chosen.c)
 //   proc      /proc/self/stat の minflt と cminflt は getrusage と同じ
 // 1 行ずつ答え。数はゆれるので、あてはまるかを出す
 #define _GNU_SOURCE
@@ -205,9 +206,8 @@ static void other(void) {
     for (int w = 0; w < 3; w++) {
         int who = (int[]){RUSAGE_SELF, RUSAGE_THREAD, RUSAGE_CHILDREN}[w];
         struct rusage r = ru(who);
-        printf("other %s: ixrss %ld idrss %ld isrss %ld nswap %ld msgsnd %ld msgrcv %ld nsignals %ld\n",
-               (const char *[]){"self", "thread", "children"}[w], r.ru_ixrss, r.ru_idrss, r.ru_isrss, r.ru_nswap, r.ru_msgsnd,
-               r.ru_msgrcv, r.ru_nsignals);
+        printf("other %s: ixrss %ld idrss %ld isrss %ld nswap %ld\n", (const char *[]){"self", "thread", "children"}[w], r.ru_ixrss,
+               r.ru_idrss, r.ru_isrss, r.ru_nswap);
     }
     struct rusage r;
     int e = getrusage(2, &r) < 0 ? errno : 0;

@@ -349,7 +349,9 @@ fn commit(s: u16, page: *mut u8, kind: u16) {
 
 /// いまのタスクの入れものに page (kalloc のページ) を kind で足す。上限 (lim) をこえるなら足さずに false
 /// (入れもののないタスクと、カーネルのスレッドはなにもしない)。大きなロックの道で high をこえたら、ユーザーへ戻るときに
-/// 待たせる印をつける
+/// 待たせる印をつける。1 ページずつ charge するので、memory.current は使っているページの数そのもの
+/// aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページずつまとめて charge して先にとっておく
+/// (MEMCG_CHARGE_BATCH) ので、memory.current が使っているより多く見え、とっておいたぶんで触るあいだは増えない
 // [lockless]
 pub fn charge(page: *mut u8, kind: u16, lim: Limit) -> bool {
     // 入れものをまだ作っていない (起動のときのページ表など: いまのタスクもまだないかもしれない)

@@ -41,10 +41,12 @@ run)
     pipeslots) cmd="./$t $HOME/.pipeslots" ;;
     # fsx は ext4 (ホーム) と tmpfs (/tmp) で、ふつうと frag
     fsx) cmd="./$t --suite $HOME /tmp" ;;
-    # chosen (aios がえらんだちがい)、mmapcoh (ファイルのページは 1 枚)、rlock (ファイルのロック) も ext4 と tmpfs で
+    # chosen (aios がえらんだちがい) は ext4 と tmpfs で、root で (memcg-exact-charge が cgroup2 をマウントする)
+    chosen) cmd="sudo -n ./$t $HOME /tmp" ;;
+    # mmapcoh (ファイルのページは 1 枚)、rlock (ファイルのロック) も ext4 と tmpfs で
     # pwfast (大きなロックなしの pwrite)、opencache (閉じたファイルの棚)、createrace (大きなロックなしの作る・消す)、
     # orphan (消したファイルが片づくか)、posrace (位置を使う read をいくつものスレッドとプロセスで) も
-    chosen | mmapcoh | rlock | pwfast | opencache | createrace | orphan | posrace) cmd="./$t $HOME /tmp" ;;
+    mmapcoh | rlock | pwfast | opencache | createrace | orphan | posrace) cmd="./$t $HOME /tmp" ;;
     # rcrace (大きなロックなしの munmap と open / close が同じ inode の Rc の数をさわらない) は 10 秒、tmpfs で
     rcrace) cmd="./$t 10 /tmp" ;;
     # appendrace (大きなロックなしの書きたし: 同じファイルと自分のファイルに書きたし、読む子がこわれを探す) は 5 秒ずつ、

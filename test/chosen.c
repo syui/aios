@@ -1,6 +1,7 @@
 // aios がえらんだちがい (doc/aios.md の表、test/sysdiff.c の chosen) を 1 つずつ確かめる (カーネル)。
 // aios の中では、aios がえらんだとおりに動くか (vm-ctests.sh)。Linux では、Linux がまだちがうふるまいか
-// (test/linux-vm.sh exec でいちばん新しい Linux の中で: Linux が aios と同じになったら SAME と出す。表を見なおすとき)。
+// (test/linux-vm.sh rootexec でいちばん新しい Linux の中で: Linux が aios と同じになったら SAME と出す。表を見なおすとき)。
+// root でないと memcg-exact-charge は skip (cgroup2 をマウントする。aios の vm-ctests.sh も sudo で)。
 //   cc -O2 -o chosen test/chosen.c (aios の中は zig cc -target aarch64-linux-musl -O2 -static)
 //   ./chosen DIR...   DIR ごとに (ext4 のホームと tmpfs の /tmp)
 // 1 行に ok NAME、SAME NAME (Linux だけ)、FAIL NAME。おしまいに chosen failed: N
@@ -19,6 +20,7 @@
 #include <sys/epoll.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/sendfile.h>
@@ -748,26 +750,45 @@ static long long ts_ns(struct timespec t) { return t.tv_sec * 1000000000LL + t.t
 static void nanosleep_remain(void) {
     // SIGALRM を 20 us ごとに (ハンドラあり) 受けながら、nanosleep(rem) をくりかえす。aios の rem は、はじめに決めた
     // 締め切りまでの差なので、渡した長さをこえない。Linux は締め切りに timer slack (50 us) を足したところまでの差を返す
-    // ので、早く起こされると渡したより長くなる (nanosleep(2) の BUGS)。400 回か 1 秒まで
+    // ので、早く起こされると渡したより長くなる (nanosleep(2) の BUGS)。400 回か 1 秒まで。1 度も起こされなければ
+    // (CI で 1 度あった)、はじめの nanosleep の答えと眠った長さを出して 3 回までやりなおす
     struct sigaction sa = {.sa_handler = on_alarm};
-    sigaction(SIGALRM, &sa, NULL);
-    struct itimerval it = {{0, 20}, {0, 20}}, off = {{0, 0}, {0, 0}};
-    struct timespec req = {0, 10000000}, rem;
     int tries = 0, grew = 0;
-    long long t0 = mono_ns();
-    setitimer(ITIMER_REAL, &it, NULL);
-    while (tries < 400 && mono_ns() - t0 < 1000000000LL) {
-        if (nanosleep(&req, &rem) == 0 || errno != EINTR)
-            break;
-        tries++;
-        if (ts_ns(rem) > ts_ns(req))
-            grew++;
-        req = rem;
+    char miss[200] = "";
+    for (int round = 0; round < 3 && tries == 0; round++) {
+        sigaction(SIGALRM, &sa, NULL);
+        struct itimerval it = {{0, 20}, {0, 20}}, off = {{0, 0}, {0, 0}}, left;
+        struct timespec req = {0, 10000000}, rem;
+        int first = 1, rc0 = 0, e0 = 0;
+        long long t0 = mono_ns(), slept0 = 0;
+        setitimer(ITIMER_REAL, &it, NULL);
+        while (tries < 400 && mono_ns() - t0 < 1000000000LL) {
+            long long a = mono_ns();
+            int rc = nanosleep(&req, &rem);
+            if (first) {
+                first = 0;
+                rc0 = rc;
+                e0 = rc ? errno : 0;
+                slept0 = mono_ns() - a;
+            }
+            if (rc == 0 || errno != EINTR)
+                break;
+            tries++;
+            if (ts_ns(rem) > ts_ns(req))
+                grew++;
+            req = rem;
+        }
+        getitimer(ITIMER_REAL, &left);
+        setitimer(ITIMER_REAL, &off, NULL);
+        signal(SIGALRM, SIG_DFL);
+        if (tries == 0) {
+            snprintf(miss, sizeof miss, "; round %d never interrupted: first nanosleep %d (%s) after %lld us, itimer left %ld us", round + 1,
+                     rc0, e0 ? strerror(e0) : "-", slept0 / 1000, (long)left.it_value.tv_usec);
+            printf("note nanosleep-remain (%s)%s\n", dir, miss);
+        }
     }
-    setitimer(ITIMER_REAL, &off, NULL);
-    signal(SIGALRM, SIG_DFL);
-    char out[100];
-    snprintf(out, sizeof out, "rem above the req given: %d of %d", grew, tries);
+    char out[300];
+    snprintf(out, sizeof out, "rem above the req given: %d of %d%s", grew, tries, miss);
     check("nanosleep-remain", tries > 0 && grew == 0, grew > 0, out);
 }
 
@@ -843,6 +864,134 @@ static void setfl_sync(void) {
     check("setfl-sync", ok && d && sy && off, ok && !d && !sy && off, out);
 }
 
+static long long cg_num(const char *p) {
+    char b[64];
+    int fd = open(p, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    b[n] = 0;
+    return atoll(b);
+}
+
+static int cg_wr(const char *p, const char *s) {
+    int fd = open(p, O_WRONLY);
+    if (fd < 0)
+        return -1;
+    int r = write(fd, s, strlen(s)) == (ssize_t)strlen(s) ? 0 : -1;
+    close(fd);
+    return r;
+}
+
+static void memcg_exact_charge(void) {
+    // 新しい cgroup に入った子が、ページ表のできている 2 枚めのページを触ったときの memory.current の増え。aios はページ
+    // ごとに charge するので 4096。Linux は CPU ごとに 64 ページずつまとめて charge して先にとっておく
+    // (MEMCG_CHARGE_BATCH) ので、とっておいたぶんから出せば 0、足りなければ 64 ページ。root でだけ (cgroup2 を mount する)
+    if (getuid() != 0) {
+        printf("skip memcg-exact-charge: not root\n");
+        return;
+    }
+    const char *M = "/tmp/.chosen-cg";
+    char sub[300], grp[300], procs[300], cur[300];
+    mkdir(M, 0755);
+    if (mount("none", M, "cgroup2", 0, 0) < 0) {
+        printf("skip memcg-exact-charge: mount cgroup2: %s\n", strerror(errno));
+        rmdir(M);
+        return;
+    }
+    snprintf(sub, sizeof sub, "%s/cgroup.subtree_control", M);
+    snprintf(grp, sizeof grp, "%s/chosen-memcg", M);
+    snprintf(procs, sizeof procs, "%s/cgroup.procs", grp);
+    snprintf(cur, sizeof cur, "%s/memory.current", grp);
+    char had[256] = "";
+    int fd = open(sub, O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, had, sizeof had - 1);
+        had[n > 0 ? n : 0] = 0;
+        close(fd);
+    }
+    int added = !strstr(had, "memory");
+    if (added)
+        cg_wr(sub, "+memory");
+    mkdir(grp, 0755);
+    int go[2], done[2];
+    long long c0 = -1, c1 = -1;
+    if (pipe(go) == 0 && pipe(done) == 0) {
+        pid_t c = fork();
+        if (c == 0) {
+            char x = 'x';
+            if (cg_wr(procs, "0") < 0)
+                _exit(1);
+            volatile char *a = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (a == MAP_FAILED)
+                _exit(1);
+            a[0] = 1;
+            if (write(done[1], &x, 1) != 1 || read(go[0], &x, 1) != 1)
+                _exit(1);
+            a[4096] = 1;
+            if (write(done[1], &x, 1) != 1 || read(go[0], &x, 1) != 1)
+                _exit(1);
+            _exit(0);
+        }
+        char x = 'x';
+        if (read(done[0], &x, 1) == 1) {
+            c0 = cg_num(cur);
+            if (write(go[1], &x, 1) == 1 && read(done[0], &x, 1) == 1) {
+                c1 = cg_num(cur);
+                (void)!write(go[1], &x, 1);
+            }
+        }
+        waitpid(c, NULL, 0);
+        close(go[0]);
+        close(go[1]);
+        close(done[0]);
+        close(done[1]);
+    }
+    rmdir(grp);
+    if (added)
+        cg_wr(sub, "-memory");
+    umount(M);
+    rmdir(M);
+    long long d = c1 - c0;
+    char got[160];
+    snprintf(got, sizeof got, "memory.current %lld then %lld after touching 1 page (+%lld)", c0, c1, d);
+    int ok = c0 >= 0 && c1 >= 0;
+    check("memcg-exact-charge", ok && d == 4096, ok && (d == 0 || d == 64 * 4096), got);
+}
+
+static void on_usr1(int s) { (void)s; }
+
+static void getrusage_fields(void) {
+    // ハンドラで受けたシグナル 3 つと、ソケットで送った 2 つ (send と write) と受けた 2 つ (recv と read) の、getrusage
+    // (RUSAGE_THREAD) の ru_nsignals、ru_msgsnd、ru_msgrcv のふえかた。aios は 3、2、2 (BSD と同じく数える)。Linux は
+    // いつも 0 (getrusage(2) の unmaintained の欄)
+    struct rusage a, b;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0)
+        return;
+    struct sigaction sa = {0}, old;
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, &old);
+    getrusage(RUSAGE_THREAD, &a);
+    for (int i = 0; i < 3; i++)
+        raise(SIGUSR1);
+    char c[4];
+    int ok = send(sv[0], "a", 1, 0) == 1 && write(sv[0], "b", 1) == 1 && recv(sv[1], c, sizeof c, 0) == 1 && read(sv[1], c, sizeof c) == 1;
+    getrusage(RUSAGE_THREAD, &b);
+    sigaction(SIGUSR1, &old, NULL);
+    close(sv[0]);
+    close(sv[1]);
+    long ns = b.ru_nsignals - a.ru_nsignals, ms = b.ru_msgsnd - a.ru_msgsnd, mr = b.ru_msgrcv - a.ru_msgrcv;
+    char got[160];
+    snprintf(got, sizeof got, "nsignals +%ld, msgsnd +%ld, msgrcv +%ld (totals %ld %ld %ld)", ns, ms, mr, b.ru_nsignals, b.ru_msgsnd,
+             b.ru_msgrcv);
+    check("getrusage-fields", ok && ns == 3 && ms == 2 && mr == 2,
+          ok && b.ru_nsignals == 0 && b.ru_msgsnd == 0 && b.ru_msgrcv == 0, got);
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -877,6 +1026,8 @@ int main(int argc, char **argv) {
             flock_convert();
             open_async();
             setfl_sync();
+            memcg_exact_charge();
+            getrusage_fields();
         }
     }
     if (!on_aios)

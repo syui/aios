@@ -309,6 +309,8 @@ static const struct {
     {"flock-convert", "flock で共有と排他を LOCK_NB で切りかえて取れなければ、もとのロックを持ったまま EWOULDBLOCK。Linux は外してから取りなおすので、取れなければもとのロックもなくなる (待つ切りかえは同じく外してから)。ロボットは取る前に LOCK_UN する (Linux の答えは同じ。test/chosen.c がたしかめる)"},
     {"open-async", "open (openat、openat2) に渡した O_ASYNC も、F_SETFL で立てたのと同じく効く (FIFO や端末の知らせの表に入る)。Linux は f_flags に置くだけで f_op->fasync を呼ばないので、F_GETFL には見えるが SIGIO は来ず、F_SETFL で立てても変わらない (open(2) の BUGS)。ロボットは O_ASYNC を使わない (test/chosen.c がたしかめる)"},
     {"setfl-sync", "F_SETFL で O_DSYNC と O_SYNC も変えられる (F_GETFL に出て、write がディスクまで書いてから戻る)。Linux は黙って無視する (SETFL_MASK にない。F_GETFL にも出ず、同期したつもりの書きこみが同期しない)。ロボットは O_DSYNC と O_SYNC を使わない (test/chosen.c と test/osync.c がたしかめる)"},
+    {"memcg-exact-charge", "memory.current は使っているページの数そのもの (触ったページを 1 枚ずつ charge する)。Linux は CPU ごとに 64 ページずつまとめて charge して先にとっておく (MEMCG_CHARGE_BATCH) ので、使っているより多く見え、とっておいたぶんで触るあいだは増えない。ロボットは cgroup を見ない (test/chosen.c と test/memcg.c がたしかめる)"},
+    {"getrusage-fields", "getrusage と wait4 の ru_msgsnd、ru_msgrcv (ソケットで送り受けたメッセージ) と ru_nsignals (ハンドラに渡したシグナル) を BSD と同じく数える。Linux はいつも 0 (getrusage(2) の unmaintained の欄)。ロボットは rusage を見ない (test/chosen.c がたしかめる)"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)

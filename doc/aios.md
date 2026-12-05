@@ -3523,7 +3523,8 @@ BLK_DEV_THROTTLING) はない)。memory と io は domain の controller なの�
 - memory.stat は Linux の memcg_stat_format の言葉と順 (anon から swpout_zero まで 54 こ)。数えないものは 0、無名と shmem は
   みな inactive_anon。根はシステムぜんたい (Linux の根の memcg は charge しないページも数える)
 - test/memcg.c (root で: test/ldiff.sh --root memcg) は Linux 7.4-rc5 と 360 行同じ (root、files、parse、charge、tmpfs、
-  oom、high、threaded。数はおおまかな幅で: Linux は 64 ページずつ charge して先にとっておく)。手本を変えたので、cgroup、
+  oom、high、threaded。数はおおまかな幅で: Linux は 64 ページずつ charge して先にとっておく。aios は 1 ページずつ:
+  えらんだちがいの memcg-exact-charge)。手本を変えたので、cgroup、
   pids、cgevents、threaded、cpucg も見なおした (cgroup.c の /proc/cgroups に blkio が出るのをなおして同じ)。前に
   使えない controller として書いていた +memory は +rdma に (EINVAL)
 
@@ -3741,7 +3742,8 @@ posix-cpu-timers と同じ:
   munmap・MADV_DONTNEED・切りつめで外す前に合わせるいちばん多かったとき (hiwater: Linux の update_hiwater_rss)。exec で
   捨てるアドレス空間と、終わるスレッドのアドレス空間のそれはプロセスの maxrss に (Linux の sig->maxrss)。前は
   VmHWM を /proc/PID/status を読んだときにだけ合わせていた (munmap したあとに読むと、その前のいちばん大きなときが
-  見えなかった)。ru_ixrss・ru_idrss・ru_isrss・ru_nswap・ru_msgsnd・ru_msgrcv・ru_nsignals は Linux と同じく 0。
+  見えなかった)。ru_ixrss・ru_idrss・ru_isrss・ru_nswap は Linux と同じく 0。ru_msgsnd・ru_msgrcv・ru_nsignals は BSD
+  と同じく数える (えらんだちがいの getrusage-fields)。
   test/rusage.c (ページを 1000 枚さわったときのフォルト、32 MiB さわって munmap したときの maxrss、スレッドの分と
   RUSAGE_THREAD、眠ったときの切りかえ、子と孫と WNOWAIT と自動で片づいた子、exec のまえの maxrss、fork した子、
   /proc/self/stat) は Linux 7.4-rc5 と同じ (16 行)
@@ -4798,6 +4800,8 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | flock-convert | flock で共有と排他を LOCK_NB で切りかえて取れなければ、もとのロックを持ったまま EWOULDBLOCK (locks::flock)。待つ切りかえは Linux と同じく外してから待つ (共有を持つふたりが同時に上げると行きどまるので) | 外してから取りなおすので、LOCK_NB で取れなければ EWOULDBLOCK で、もとのロックもなくなっている (そのすきにほかのものが取れる。flock(2)) | しくじった切りかえで、持っていたロックまでなくならない (BSD のころからのふるまいで、POSIX の決まりはない) |
 | open-async | open (openat、openat2) に渡した O_ASYNC も、F_SETFL で立てたのと同じく効く: fasync のあるもの (FIFO、端末、/dev/random ...) は知らせの表に入り、F_SETOWN で持ち主をつければ SIGIO が来る (sysfile::open_async が fasync::toggle を呼ぶ) | f_flags に O_ASYNC を置くだけで f_op->fasync を呼ばない。F_GETFL には見えるが知らせは来ず、F_SETFL で O_ASYNC を立てても変わらないので、外してから立てなおすしかない (open(2) の BUGS) | open で渡したフラグが、F_GETFL に見えるのに黙って効かないのは分かりにくい |
 | setfl-sync | F_SETFL で O_DSYNC と O_SYNC も変えられる: F_GETFL に出て、そのあとの write / pwrite / writev はディスクまで書いてから戻る (sysfile の F_SETFL と write_sync)。O_SYNC は O_DSYNC のビットもふくむので、F_SETFL に O_SYNC をふくめないと外れる (POSIX のとおり) | SETFL_MASK に O_DSYNC と O_SYNC がなく、黙って無視する (F_GETFL にも出ない: fcntl(2)) | POSIX では O_DSYNC と O_SYNC はファイルの状態のフラグで、F_SETFL で変えられる。黙って効かないと、同期したつもりの書きこみが同期しない |
+| memcg-exact-charge | memory.current (と親の数、memory.max と memory.high のくらべ) は、使っているページの数そのもの: 触ったページを 1 枚ずつ charge し、返すと外す (memcg::charge。ページ表と tmpfs のページも)。test/memcg.c は Linux とおおまかな幅でくらべる | CPU ごとに 64 ページ (MEMCG_CHARGE_BATCH) まとめて charge して先にとっておく (per-CPU の stock) ので、memory.current は使っているより CPU ごとに 64 ページまで多く見え、とっておいたぶんで触るあいだは増えない (memory.max に近づくとまとめない) | memory.current と memory.peak が、中のプロセスが使っているページどおりになる (cgroup どうしをくらべたり、小さな memory.max を決めたりしやすい)。aios の charge はロックなしの数の足し引きなので、まとめなくても速い |
+| getrusage-fields | getrusage と wait4 の ru_msgsnd と ru_msgrcv は、ソケットで送ったメッセージ (send、sendto、sendmsg と、ソケットへの write の 1 回ずつ。sendmmsg は送った数) と受けたメッセージ (1 バイト以上受けたもの。recvmmsg は受けた数)、ru_nsignals はハンドラに渡したシグナルの数 (socket::count_msgs、signal::setup_frame。スレッドごとに数え、ほかの欄と同じく終わったスレッドと回収した子の分も) | どれもいつも 0 (getrusage(2) が unmaintained とする欄。struct rusage にはある) | BSD (FreeBSD の sosend、soreceive、postsig) と同じく、プロセスがしたことが分かる。0 のままの欄は、数えていないのか、なかったのか分からない |
 
 #### 手本の Linux のまちがい
 

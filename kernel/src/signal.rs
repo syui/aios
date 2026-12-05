@@ -826,6 +826,8 @@ fn setup_frame(p: &mut Proc, tf: &mut TrapFrame, sig: i32, info: &SigInfo, a: &S
             t.get()[sig as usize] = SigAction::DFL;
         }
     }
+    // getrusage の ru_nsignals: ハンドラに渡したシグナル (BSD の postsig と同じ。Linux は数えない)
+    p.nsignals += 1;
     Ok(())
 }
 

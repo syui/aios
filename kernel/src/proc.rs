@@ -505,7 +505,8 @@ pub fn io_write(r: Result<usize, i64>) {
     io_add(IO_SYSCW, 1);
 }
 
-/// getrusage の数 (struct rusage の ru_minflt、ru_majflt、ru_nvcsw、ru_nivcsw、ru_inblock、ru_oublock)
+/// getrusage の数 (struct rusage の ru_minflt、ru_majflt、ru_nvcsw、ru_nivcsw、ru_inblock、ru_oublock と、ru_msgsnd、
+/// ru_msgrcv、ru_nsignals: aios がえらんだちがい getrusage-fields)
 #[derive(Clone, Copy)]
 pub struct Ru {
     pub minflt: u64,
@@ -514,10 +515,13 @@ pub struct Ru {
     pub nivcsw: u64,
     pub inblock: u64,
     pub oublock: u64,
+    pub msgsnd: u64,
+    pub msgrcv: u64,
+    pub nsignals: u64,
 }
 
 impl Ru {
-    pub const ZERO: Ru = Ru { minflt: 0, majflt: 0, nvcsw: 0, nivcsw: 0, inblock: 0, oublock: 0 };
+    pub const ZERO: Ru = Ru { minflt: 0, majflt: 0, nvcsw: 0, nivcsw: 0, inblock: 0, oublock: 0, msgsnd: 0, msgrcv: 0, nsignals: 0 };
 
     fn add(&mut self, o: &Ru) {
         self.minflt += o.minflt;
@@ -526,13 +530,26 @@ impl Ru {
         self.nivcsw += o.nivcsw;
         self.inblock += o.inblock;
         self.oublock += o.oublock;
+        self.msgsnd += o.msgsnd;
+        self.msgrcv += o.msgrcv;
+        self.nsignals += o.nsignals;
     }
 }
 
 /// スレッドひとつの数 (Linux の accumulate_thread_rusage: 読み書きは 512 バイトの数。task_io_get_inblock と oublock)
 fn thread_ru(t: &Proc) -> Ru {
     let io = t.ioac.get();
-    Ru { minflt: t.min_flt, majflt: t.maj_flt, nvcsw: t.nvcsw, nivcsw: t.nivcsw, inblock: io[IO_READ_BYTES] >> 9, oublock: io[IO_WRITE_BYTES] >> 9 }
+    Ru {
+        minflt: t.min_flt,
+        majflt: t.maj_flt,
+        nvcsw: t.nvcsw,
+        nivcsw: t.nivcsw,
+        inblock: io[IO_READ_BYTES] >> 9,
+        oublock: io[IO_WRITE_BYTES] >> 9,
+        msgsnd: t.msgsnd,
+        msgrcv: t.msgrcv,
+        nsignals: t.nsignals,
+    }
 }
 
 /// getrusage の答えのもと: ユーザーとカーネルの時間 (ns)、数、いちばん多く持ったページの数
@@ -732,6 +749,12 @@ pub struct Proc {
     pub min_flt: u64,
     pub maj_flt: u64,
     pub nr_migrations: u64,
+    /// ソケットで送ったメッセージと受けたメッセージ (send、sendto、sendmsg、sendmmsg の 1 つずつと、ソケットへの write。
+    /// 受けるほうは 1 バイト以上受けたもの) と、ハンドラに渡したシグナルの数 (BSD の ru_msgsnd、ru_msgrcv、ru_nsignals。
+    /// aios がえらんだちがい (getrusage-fields): Linux はいつも 0)
+    pub msgsnd: u64,
+    pub msgrcv: u64,
+    pub nsignals: u64,
     /// 走れるようになってから走るまで待った時間 (ns) と、走れるようになった時刻 (Linux の sched_info.run_delay と
     /// last_queued: /proc/PID/schedstat)
     pub run_delay: u64,
@@ -985,6 +1008,9 @@ impl Proc {
         min_flt: 0,
         maj_flt: 0,
         nr_migrations: 0,
+        msgsnd: 0,
+        msgrcv: 0,
+        nsignals: 0,
         run_delay: 0,
         queued_at: 0,
         pcount: 0,
