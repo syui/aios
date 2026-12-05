@@ -9,7 +9,7 @@
 #   make に LDFLAGS_EX_BE でわたす (なければ initdb が dict_snowball.so で palloc0: symbol not found)
 pkgname=postgresql
 pkgver=19.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Sophisticated object-relational DBMS (server, client tools, libpq and contrib, for aios)'
 arch=('aarch64')
 url='https://www.postgresql.org/'

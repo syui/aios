@@ -11,7 +11,7 @@
 _commit=48b359f59fb58b7d679594d42dadaa205fd2e62c
 pkgname=mcpfs
 pkgver=0.1.0.20261201
-pkgrel=2
+pkgrel=3
 pkgdesc='Expose MCP servers as a read-only filesystem (FUSE and virtio-fs)'
 arch=('aarch64')
 url='https://github.com/openai/mcpfs'

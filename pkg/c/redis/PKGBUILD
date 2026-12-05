@@ -5,7 +5,7 @@
 #   モジュール (RedisJSON、RediSearch など: BUILD_WITH_MODULES) は入れない
 pkgname=redis
 pkgver=8.12.1
-pkgrel=1
+pkgrel=2
 pkgdesc='An in-memory database that persists on disk (static, for aios)'
 arch=('aarch64')
 url='https://redis.io'

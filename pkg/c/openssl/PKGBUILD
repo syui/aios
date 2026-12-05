@@ -9,7 +9,7 @@
 #   作るのに perl が要る (Configure と、アセンブリを書き出す perlasm)
 pkgname=openssl
 pkgver=4.1.1
-pkgrel=1
+pkgrel=2
 _latest_url=https://openssl-library.org/source/
 _latest_regex='openssl-([0-9]+[.][0-9]+[.][0-9]+)[.]tar[.]gz'
 pkgdesc='TLS and general-purpose cryptography library and the openssl tool (static, for aios)'
@@ -34,10 +34,15 @@ build() {
   # 中に、no-docs と no-tests: 文書とテストは作らない。CC などは Zig (CFLAGS と LDFLAGS も環境から: openssl は -static)。
   # -fPIC: 静的なライブラリを PIE (aios の cargo が作る、musl に動的にリンクしたもの) にもつなげるように (Alpine の
   # openssl-libs-static と同じ。no-shared だと OpenSSL は PIC にしない: R_AARCH64_ABS64 cannot be used against local symbol)
-  ./Configure linux-aarch64 --prefix="$PREFIX" --libdir=lib --openssldir=/etc/ssl \
-    no-shared no-module no-docs no-tests -fPIC \
+  # LDFLAGS の -static (zig_env) は Configure に見せない: 見せると OpenSSL はスレッドを切る (no-threads。glibc を静的に
+  # つなぐときのため)。切れたものはロックがなく、2 つのスレッドがいっしょに使いはじめると落ちた (mcpfs が 2 つの HTTP の
+  # サーバーに同時につなぐと SIGSEGV。Linux でも同じ)。openssl コマンドは make のときの LDFLAGS で静的なまま
+  LDFLAGS="${LDFLAGS//-static/}" ./Configure linux-aarch64 --prefix="$PREFIX" --libdir=lib --openssldir=/etc/ssl \
+    no-shared no-module no-docs no-tests threads -fPIC \
     CC="$CC" AR="$AR" RANLIB="$RANLIB"
-  make -j"$(nproc)"
+  grep -q '^LDFLAGS=.*-static' Makefile && { echo "openssl: Configure saw -static" >&2; return 1; }
+  perl configdata.pm -o | sed -n '/^Enabled features/,/^Disabled features/p' | grep -qx '    threads' || { echo "openssl: threads are disabled" >&2; return 1; }
+  make -j"$(nproc)" LDFLAGS="$LDFLAGS"
 }
 
 package() {
