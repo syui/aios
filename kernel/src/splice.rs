@@ -107,6 +107,8 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
                 pos = io.meta().size as i64;
             }
             verify_pos(pos, len)?;
+            // 中身の前の許し (Linux の do_splice_from の rw_verify_area)
+            file::rw_perm(&fo, true, pos as u64, len)?;
             let n = splice_pipe_to(&a, &fo, pos, len, nb(&fi))?;
             if n > 0 {
                 pos += n as i64;
@@ -124,7 +126,7 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
             let mut pos = at_in.unwrap_or(fi.borrow().offset as i64);
             verify_pos(pos, len)?;
             // 読む許し (Linux の do_splice_read の rw_verify_area)
-            file::access_perm(&fi)?;
+            file::rw_perm(&fi, false, pos as u64, len)?;
             let n = if matches!(fi.borrow().kind, Kind::Inode(..)) {
                 splice_file_to_pipe(&fi, &mut pos, &b, len, nb(&fo))?
             } else {
@@ -470,9 +472,10 @@ fn copy_file_range(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: 
         return Err(crate::why::inval());
     }
     verify_pos(pos_in, count)?;
-    // 読む許し (Linux の vfs_copy_file_range の rw_verify_area: 0 バイトでも)
-    file::access_perm(&fi)?;
+    // 読む許し (Linux の vfs_copy_file_range の rw_verify_area: 0 バイトでも)。書くほうは中身の前の許し
+    file::rw_perm(&fi, false, pos_in as u64, count)?;
     verify_pos(pos_out, count)?;
+    file::rw_perm(&fo, true, pos_out as u64, count)?;
     if count == 0 {
         return Ok(0);
     }
@@ -527,7 +530,7 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
     };
     verify_pos(pos, count)?;
     // 読む許し (Linux の do_sendfile の rw_verify_area)
-    file::access_perm(&fi)?;
+    file::rw_perm(&fi, false, pos as u64, count)?;
     let count = count.min(MAX_RW_COUNT);
     let fo = file_of(out_fd)?;
     if !fo.borrow().writable() {
@@ -568,6 +571,8 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
         if !seekable {
             return Err(crate::why::inval());
         }
+        // 書くほうの中身の前の許し (Linux の do_sendfile の rw_verify_area(WRITE))
+        file::rw_perm(&fo, true, out_pos as u64, count)?;
         // aios がえらんだちがい (sendfile-self): 同じファイルの中なら copy_file_range と同じく、読みはじめたときの終わり
         // までを写し、読むところと書くところが重なれば EINVAL。Linux は重なっても写し、読むのがページキャッシュのページ
         // そのもの (写しをとらない) なので、同じ回に書いたものが読みにまざり、答えが内側のくぎり (16 ページ) やページの

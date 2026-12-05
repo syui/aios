@@ -2151,6 +2151,8 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     // 写しかたの型 (Linux の MAP_TYPE: 1 MAP_SHARED、2 MAP_PRIVATE、3 MAP_SHARED_VALIDATE (ファイルだけ)、8 MAP_DROPPABLE
     // (無名だけ: fork した子では 0、Linux はメモリが足りなければ捨てる。aios は捨てない))。ほかは EINVAL
     let kind = flags & 0xf;
+    // 中身の前の許しを聞くファイル (写すところを決めたあと、開いたファイルを借りずに)
+    let mut pre: Option<crate::file::FileRef> = None;
     let back = if flags & MAP_ANONYMOUS == 0 {
         let fr = proc::current().files().get(fd as u64).cloned().ok_or(-EBADF)?;
         let f = fr.borrow();
@@ -2183,6 +2185,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
                     return Err(-EPERM);
                 }
                 path = Some(p.clone());
+                pre = Some(fr.clone());
                 // 写したファイルの atime (Linux の generic_file_mmap と shmem_mmap の file_accessed)。開いたファイルを
                 // 借りたまま書かない (ext4 は書き出しで眠ることがある) ので、あとで
                 accessed = Some((ino.clone(), f.flags));
@@ -2214,6 +2217,10 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         }
         Backing::Anon
     };
+    // 中身の前の許し (fanotify の FAN_PRE_ACCESS: Linux の vm_mmap_pgoff の fsnotify_mmap_perm。写すところ off から len)
+    if let Some(fr) = &pre {
+        crate::file::mmap_perm(fr, off, len)?;
+    }
     if let (Some((ino, fl)), Some(pp)) = (&accessed, &path) {
         crate::vfs::file_accessed(ino, pp, *fl);
     }

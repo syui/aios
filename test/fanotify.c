@@ -10,12 +10,14 @@
 //   O_TMPFILE で開いたもの (OPEN_PERM、OPEN、名前 #番号、linkat のあと)。
 //   FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID: 作る、
 //   消す、名前を変える (FAN_RENAME)、属性、DELETE_SELF、MOVE_SELF、親と名前、まとめかた、ファイルシステムの印)。
-//   マウントの知らせ (FAN_REPORT_MNT と FAN_MARK_MNTNS: mount、bind、rbind、move、umount、lazy umount、ほかの namespace)
+//   マウントの知らせ (FAN_REPORT_MNT と FAN_MARK_MNTNS: mount、bind、rbind、move、umount、lazy umount、ほかの namespace)。
+//   中身の前の許し (FAN_PRE_ACCESS: 読む・書く・切りつめる・写すの range、印の前に開いた口、errno をつけて許さない)
 // 出すのは決まった行だけ (inode の番号や pid はそのまま出さない)。引数はためすディレクトリ (それぞれ同じことをする)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +27,8 @@
 #include <sys/mount.h>
 #include <sched.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
@@ -53,6 +57,9 @@
 #endif
 #ifndef FAN_EVENT_INFO_TYPE_MNT
 #define FAN_EVENT_INFO_TYPE_MNT 7
+#endif
+#ifndef FAN_EVENT_INFO_TYPE_RANGE
+#define FAN_EVENT_INFO_TYPE_RANGE 6
 #endif
 #ifndef STATX_MNT_ID_UNIQUE
 #define STATX_MNT_ID_UNIQUE 0x00004000U
@@ -107,6 +114,7 @@ static void maskstr(char *o, size_t n, uint64_t m) {
         {FAN_OPEN_EXEC, "OPEN_EXEC"}, {FAN_Q_OVERFLOW, "Q_OVERFLOW"}, {FAN_OPEN_PERM, "OPEN_PERM"},
         {FAN_ACCESS_PERM, "ACCESS_PERM"}, {FAN_OPEN_EXEC_PERM, "OPEN_EXEC_PERM"}, {FAN_EVENT_ON_CHILD, "ON_CHILD"},
         {FAN_RENAME, "RENAME"}, {FAN_ONDIR, "ONDIR"}, {FAN_MNT_ATTACH, "MNT_ATTACH"}, {FAN_MNT_DETACH, "MNT_DETACH"},
+        {FAN_PRE_ACCESS, "PRE_ACCESS"},
     };
     o[0] = 0;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -1612,6 +1620,227 @@ static void mnts_test(void) {
     }
 }
 
+// 中身の前の許し (FAN_PRE_ACCESS: Linux 6.14 から。FAN_CLASS_PRE_CONTENT のグループ、HSM を許すファイルシステム
+// (SB_I_ALLOW_HSM) だけ)。読む・書く・切りつめる・写すの前に、ファイルのどこか (offset と count: struct
+// fanotify_event_info_range) を知らせて答えを待つ。印を置く前に開いた口は知らせない
+static int pre_read(int fan, const char *label, pid_t who) {
+    struct pollfd pf = {fan, POLLIN, 0};
+    if (poll(&pf, 1, 3000) != 1) {
+        printf("%s: no event\n", label);
+        return -2;
+    }
+    char buf[512];
+    ssize_t n = read(fan, buf, sizeof buf);
+    struct fanotify_event_metadata *m = (void *)buf;
+    if (n < (ssize_t)sizeof *m) {
+        printf("%s: read %s\n", label, err(n));
+        return -2;
+    }
+    char ms[100], p[300], info[200] = "";
+    maskstr(ms, sizeof ms, m->mask);
+    if (m->fd >= 0)
+        fdpath(p, sizeof p, m->fd);
+    else
+        snprintf(p, sizeof p, "%d", m->fd);
+    for (char *r = buf + m->metadata_len; r + 4 <= buf + m->event_len;) {
+        uint8_t ty = r[0];
+        uint16_t len;
+        memcpy(&len, r + 2, 2);
+        if (ty == FAN_EVENT_INFO_TYPE_RANGE && len >= 24) {
+            uint64_t off, cnt;
+            memcpy(&off, r + 8, 8);
+            memcpy(&cnt, r + 16, 8);
+            snprintf(info + strlen(info), sizeof info - strlen(info), " range %llu %llu", (unsigned long long)off, (unsigned long long)cnt);
+        } else
+            snprintf(info + strlen(info), sizeof info - strlen(info), " info %d len %d", ty, len);
+        if (!len)
+            break;
+        r += len;
+    }
+    printf("%s: %zd bytes %s %s fd %s%s\n", label, n, ms, m->pid == who ? "child" : m->pid == getpid() ? "self" : "other", p, info);
+    return m->fd;
+}
+
+// 来るものにみな FAN_ALLOW で答える (ms のあいだ来なくなるまで)
+static void pre_allow_all(int fan, const char *label, pid_t who, int ms) {
+    int k = 0;
+    while (wait_event(fan, ms) == 1) {
+        int fd = pre_read(fan, label, who);
+        if (fd == -2)
+            break;
+        answer(fan, fd, FAN_ALLOW, "  allow");
+        k++;
+    }
+    if (!k)
+        printf("%s: none\n", label);
+}
+
+// 子の結果は、親の出力とまざらないように、パイプで親に送って、子が終わってから出す
+static char cbuf[4096];
+static void cpr(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(cbuf + strlen(cbuf), sizeof cbuf - strlen(cbuf), fmt, ap);
+    va_end(ap);
+}
+
+// fork して、子は fn (結果を cpr で)。親は fan の許しを待つものに answer で答え、子が終わったら子の結果を出す
+static pid_t pre_fork(int fan, int *rd) {
+    int pp[2];
+    pipe(pp);
+    pid_t c = fork();
+    if (c == 0) {
+        close(fan);
+        close(pp[0]);
+        *rd = pp[1];
+        cbuf[0] = 0;
+        return 0;
+    }
+    close(pp[1]);
+    *rd = pp[0];
+    return c;
+}
+
+static void pre_child_end(int wr) {
+    write(wr, cbuf, strlen(cbuf));
+    close(wr);
+    _exit(0);
+}
+
+static void pre_done(pid_t c, int rd, const char *label) {
+    child_done(c, label);
+    char b[4096];
+    ssize_t n;
+    while ((n = read(rd, b, sizeof b - 1)) > 0) {
+        b[n] = 0;
+        fputs(b, stdout);
+    }
+    close(rd);
+}
+
+static void pre_child(int old, const char *f, const char *d) {
+    char b[256];
+    // 印の前に開いた口: 知らせない
+    cpr("child: old fd read: %s\n", err(read(old, b, 10)));
+    int fd = open(f, O_RDWR);
+    cpr("child: open: %s\n", fd >= 0 ? "ok" : err(fd));
+    cpr("child: read: %s\n", err(read(fd, b, 10)));
+    cpr("child: read 0: %s\n", err(read(fd, b, 0)));
+    cpr("child: pread: %s\n", err(pread(fd, b, 5, 100)));
+    cpr("child: write: %s\n", err(write(fd, "abc", 3)));
+    cpr("child: pwrite: %s\n", err(pwrite(fd, "xy", 2, 150)));
+    // 知らせる range のそろえかた (ページの境目をまたぐもの、大きいもの、ファイルの外)
+    static char big[10000];
+    cpr("child: pread 5000: %s\n", err(pread(fd, b, 10, 5000)));
+    cpr("child: pread 4090: %s\n", err(pread(fd, b, 10, 4090)));
+    cpr("child: pread big: %s\n", err(pread(fd, big, sizeof big, 0)));
+    cpr("child: pwrite 9000: %s\n", err(pwrite(fd, "w", 1, 9000)));
+    cpr("child: ftruncate 8192: %s\n", err(ftruncate(fd, 8192)));
+    cpr("child: ftruncate 20000: %s\n", err(ftruncate(fd, 20000)));
+    cpr("child: ftruncate: %s\n", err(ftruncate(fd, 180)));
+    cpr("child: truncate: %s\n", err(truncate(f, 170)));
+    int t = open(f, O_WRONLY | O_TRUNC);
+    cpr("child: open trunc: %s\n", t >= 0 ? "ok" : err(t));
+    if (t >= 0) {
+        cpr("child: write trunc fd: %s\n", err(write(t, "0123456789012345678901234567890123456789", 40)));
+        close(t);
+    }
+    int nul = open("/dev/null", O_WRONLY);
+    off_t so = 4;
+    cpr("child: sendfile: %s\n", err(sendfile(nul, fd, &so, 20)));
+    close(nul);
+    void *mp = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    cpr("child: mmap: %s\n", mp == MAP_FAILED ? err(-1) : "ok");
+    if (mp != MAP_FAILED) {
+        cpr("child: touch: %d\n", ((volatile char *)mp)[1]);
+        munmap(mp, 4096);
+    }
+    mp = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 4096);
+    cpr("child: mmap 4096: %s\n", mp == MAP_FAILED ? err(-1) : "ok");
+    if (mp != MAP_FAILED)
+        munmap(mp, 8192);
+    int dfd = open(d, O_RDONLY | O_DIRECTORY);
+    cpr("child: getdents: %s\n", err(syscall(SYS_getdents64, dfd, b, sizeof b) > 0 ? 0 : -1));
+    close(dfd);
+    close(fd);
+}
+
+static void pre_access_test(void) {
+    char f[300], d[300];
+    path(f, "pre-file");
+    path(d, "pre-dir");
+    mkdir(d, 0755);
+    {
+        int w = open(f, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        char z[200];
+        memset(z, 'z', sizeof z);
+        write(w, z, sizeof z);
+        close(w);
+    }
+    int old = open(f, O_RDONLY);
+    int pre = fan_init(FAN_CLASS_PRE_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    printf("pre: mark pre_access ondir: %s\n", err(fan_mark(pre, FAN_MARK_ADD, FAN_PRE_ACCESS | FAN_ONDIR, AT_FDCWD, d)));
+    printf("pre: mark pre_access on dir: %s\n", err(fan_mark(pre, FAN_MARK_ADD, FAN_PRE_ACCESS, AT_FDCWD, d)));
+    long r = fan_mark(pre, FAN_MARK_ADD, FAN_PRE_ACCESS | FAN_ACCESS_PERM, AT_FDCWD, f);
+    printf("pre: mark pre_access file: %s\n", err(r));
+    printf("pre: mark pre_access mount: %s\n", err(fan_mark(pre, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_PRE_ACCESS, AT_FDCWD, d)));
+    printf("pre: mark pre_access filesystem: %s\n", err(fan_mark(pre, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_PRE_ACCESS, AT_FDCWD, d)));
+    fan_mark(pre, FAN_MARK_FLUSH | FAN_MARK_MOUNT, 0, AT_FDCWD, NULL);
+    fan_mark(pre, FAN_MARK_FLUSH | FAN_MARK_FILESYSTEM, 0, AT_FDCWD, NULL);
+    fan_mark(pre, FAN_MARK_REMOVE, FAN_PRE_ACCESS, AT_FDCWD, d);
+    if (r == 0) {
+        fdinfo(pre, "pre: fdinfo");
+        int rd;
+        pid_t c = pre_fork(pre, &rd);
+        if (c == 0) {
+            pre_child(old, f, d);
+            pre_child_end(rd);
+        }
+        pre_allow_all(pre, "pre: event", c, 1000);
+        pre_done(c, rd, "pre: child");
+        // ディレクトリの印 (FAN_EVENT_ON_CHILD) は中のファイルを
+        char x[300];
+        snprintf(x, sizeof x, "%s/x", d);
+        int w = open(x, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        write(w, "hello", 5);
+        close(w);
+        printf("pre: mark pre_access dir on_child: %s\n", err(fan_mark(pre, FAN_MARK_ADD, FAN_PRE_ACCESS | FAN_EVENT_ON_CHILD, AT_FDCWD, d)));
+        c = pre_fork(pre, &rd);
+        if (c == 0) {
+            int fd = open(x, O_RDONLY);
+            char b[16];
+            cpr("child: read in dir: %s\n", err(read(fd, b, 5)));
+            pre_child_end(rd);
+        }
+        pre_allow_all(pre, "pre: child event", c, 1000);
+        pre_done(c, rd, "pre: dir child");
+        fan_mark(pre, FAN_MARK_REMOVE, FAN_PRE_ACCESS | FAN_EVENT_ON_CHILD, AT_FDCWD, d);
+        unlink(x);
+        // errno をつけて許さない: read は EIO、write は ENOSPC。知らせの fd で読んでも知らせない
+        c = pre_fork(pre, &rd);
+        if (c == 0) {
+            int fd = open(f, O_RDWR);
+            char b[16];
+            cpr("child: denied read: %s\n", err(read(fd, b, 4)));
+            cpr("child: denied write: %s\n", err(write(fd, "q", 1)));
+            pre_child_end(rd);
+        }
+        int efd = pre_read(pre, "pre: read event", c);
+        if (efd >= 0) {
+            char b[8];
+            printf("pre: read via event fd: %s\n", err(pread(efd, b, 4, 0)));
+        }
+        printf("pre: event while answering: %d\n", wait_event(pre, 200));
+        answer(pre, efd, DENY_ERRNO(EIO), "pre: deny EIO");
+        answer(pre, pre_read(pre, "pre: write event", c), DENY_ERRNO(ENOSPC), "pre: deny ENOSPC");
+        pre_done(c, rd, "pre: denied child");
+    }
+    close(pre);
+    close(old);
+    unlink(f);
+    rmdir(d);
+}
+
 int main(int argc, char **argv) {
     // exec のテストで写したもの: --noop はすぐ終わる。--wait は動いたと 1 に書いて、0 が読めるまで待つ。--exec PROG FILE
     // は FILE を O_CLOEXEC で開いてから PROG を exec する
@@ -1640,6 +1869,7 @@ int main(int argc, char **argv) {
         perms(self);
         fids();
         mnts_test();
+        pre_access_test();
         char p[300];
         path(p, "e-file");
         unlink(p);

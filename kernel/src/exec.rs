@@ -203,10 +203,10 @@ fn exec_open(path: &str, ino: &crate::vfs::InodeRef) -> Result<crate::file::File
     Ok(f)
 }
 
-/// exec の中の読み (Linux の kernel_read: rw_verify_area の FAN_ACCESS_PERM、読めたら __kernel_read の fsnotify_access で
-/// ACCESS)。f は exec_open で開いた ino (path) の口
+/// exec の中の読み (Linux の kernel_read: rw_verify_area の FAN_PRE_ACCESS と FAN_ACCESS_PERM、読めたら __kernel_read の
+/// fsnotify_access で ACCESS)。f は exec_open で開いた ino (path) の口
 fn kread(f: &crate::file::FileRef, ino: &crate::vfs::InodeRef, path: &str, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
-    crate::file::access_perm(f)?;
+    crate::file::rw_perm(f, false, off as u64, buf.len())?;
     let n = read_file(ino, off, buf)?;
     if n > 0 {
         crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_ACCESS);

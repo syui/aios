@@ -3259,6 +3259,10 @@ pub mod notify {
     /// 聞かない。開いたときに 0 だった口は、あとで印が置かれても読む許し (FAN_ACCESS_PERM) を聞かない (Linux の
     /// FMODE_NONOTIFY_PERM: file_set_fsnotify_mode_from_watchers。Linux はファイルシステムごとに数え、aios はみなで 1 つ)
     pub static PERM_WATCHED: AtomicUsize = AtomicUsize::new(0);
+    /// 中身の前の許し (fanotify の FAN_PRE_ACCESS: Linux の FS_PRE_ACCESS) を待つ印の数 (数えるのは fanotify)。0 なら
+    /// 開いた口は聞かない (OpenFile::hsm)、パスで切りつめるものも聞かない
+    pub static PRE_WATCHED: AtomicUsize = AtomicUsize::new(0);
+    pub const FS_PRE_ACCESS: u32 = 0x10_0000;
 
     /// 見張るもの (inotify.rs と fanotify.rs)
     pub trait Notify: Sync {
@@ -3320,8 +3324,13 @@ pub mod notify {
         fn closed(&self, _files: usize, _file: usize) {}
         /// 許しを待つできごと (mask は FS_*_PERM の 1 つ。path は開くときのパス、先頭 / なし): 見張る人が答えるまで眠る。
         /// だめなら負の errno
-        fn perm(&self, _path: &str, _ino: &InodeRef, _mask: u32) -> Result<(), i64> {
+        /// range は中身の前の許し (FS_PRE_ACCESS) のファイルのどこか (offset, count)
+        fn perm(&self, _path: &str, _ino: &InodeRef, _mask: u32, _range: Option<(u64, u64)>) -> Result<(), i64> {
             Ok(())
+        }
+        /// path の ino を開いた口が、中身の前の許しを聞くか
+        fn pre_watched(&self, _path: &str, _ino: &InodeRef) -> bool {
+            false
         }
         /// マウントの namespace ns (inode の番号) のマウント id (unique_mnt_id の番号) がついた・外れた (FS_MNT_*)
         fn mnt_event(&self, _ns: u64, _id: u64, _mask: u32) {}
@@ -3420,7 +3429,25 @@ pub mod notify {
         if PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
             return Ok(());
         }
-        FAN.val().perm(path.trim_start_matches('/'), ino, mask)
+        FAN.val().perm(path.trim_start_matches('/'), ino, mask, None)
+    }
+
+    /// 中身の前の許し (fanotify の FAN_PRE_ACCESS: Linux の fsnotify_pre_content): ファイルの pos から count (切りつめる
+    /// ものは新しい長さから 0) を、ページの境目にそろえて (はじめは切りさげ、終わりは切りあげ: Linux 7.4 で見たもの。
+    /// ページの中の 0 バイトは 1 ページ、境目の 0 バイトは 0) 聞く。待つ印がなければすぐ Ok
+    pub fn pre(path: &str, ino: &InodeRef, pos: u64, count: usize) -> Result<(), i64> {
+        if PRE_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        const PAGE: u64 = 4096;
+        let start = pos & !(PAGE - 1);
+        let end = pos.saturating_add(count as u64).saturating_add(PAGE - 1) & !(PAGE - 1);
+        FAN.val().perm(path.trim_start_matches('/'), ino, FS_PRE_ACCESS, Some((start, end - start)))
+    }
+
+    /// path の ino を開いた口が、中身の前の許しを聞くか (開くときに決める: Linux の FMODE_FSNOTIFY_HSM)
+    pub fn pre_watched(path: &str, ino: &InodeRef) -> bool {
+        PRE_WATCHED.load(core::sync::atomic::Ordering::Relaxed) != 0 && FAN.val().pre_watched(path, ino)
     }
 
     /// マウントのできごと (fanotify だけ: Linux の fsnotify_mnt)

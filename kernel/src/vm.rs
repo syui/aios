@@ -859,6 +859,10 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
         return None;
     }
     let Kind::Inode(ino, path) = &of.kind else { return None };
+    // 中身の前の許し (fanotify の FAN_PRE_ACCESS) を聞く口は、ふつうの道 (答えを待って眠る)
+    if of.hsm {
+        return None;
+    }
     // 写すと atime を変えるかもしれなければ、ふつうの道 (file_accessed) へ
     if !crate::vfs::atime_fresh(ino, of.flags) {
         return None;

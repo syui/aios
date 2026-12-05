@@ -365,17 +365,17 @@ fn whole(f: &FileRef) -> bool {
 /// (ext4 のディレクトリを読み終えると位置は i64::MAX)。読み書きの口のしらべ (EBADF) のあと、中身の前に。それから
 /// security_file_permission (いまは AppArmor のソケットの見なおし)
 fn verify_area(f: &FileRef, len: usize, write: bool) -> Result<(), i64> {
-    {
+    let pos = {
         let b = f.borrow();
         if matches!(b.kind, Kind::Inode(..)) && (b.offset as i64).checked_add(len.min(i64::MAX as usize) as i64).is_none() {
             return Err(crate::why::inval());
         }
-    }
+        b.offset as u64
+    };
     crate::security::file_permission(f, write)?;
-    // 読むなら fanotify の許し (Linux の rw_verify_area の fsnotify_file_area_perm: FAN_ACCESS_PERM)
-    if !write {
-        file::access_perm(f)?;
-    }
+    // fanotify の許し (Linux の rw_verify_area の fsnotify_file_area_perm: 中身の前の FAN_PRE_ACCESS、読むなら
+    // FAN_ACCESS_PERM)
+    file::rw_perm(f, write, pos, len)?;
     Ok(())
 }
 
@@ -756,7 +756,7 @@ pub fn inode_path(f: &FileRef) -> Option<(InodeRef, String)> {
 
 pub fn pread(fd: u64, buf: usize, len: usize, off: i64) -> R {
     // 読む許し (Linux の vfs_read の rw_verify_area) は 1 度だけ: pread_flags は preadv が入れ物ごとに呼ぶ
-    file::access_perm(&positional(fd, off, false)?)?;
+    file::rw_perm(&positional(fd, off, false)?, false, off as u64, len)?;
     pread_flags(fd, buf, len, off, 0, len)
 }
 
@@ -822,6 +822,8 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
 }
 
 pub fn pwrite(fd: u64, buf: usize, len: usize, off: i64) -> R {
+    // 中身の前の許し (Linux の vfs_write の rw_verify_area) は 1 度だけ: pwrite_flags は pwritev が入れ物ごとに呼ぶ
+    file::rw_perm(&positional(fd, off, true)?, true, off as u64, len)?;
     pwrite_flags(fd, buf, len, off, 0)
 }
 
@@ -1068,7 +1070,7 @@ pub fn preadv(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
         return Ok(0);
     }
     verify_pos(off, total)?;
-    file::access_perm(&f)?;
+    file::rw_perm(&f, false, off as u64, total)?;
     rwf_check(&f, flags, false)?;
     let mut done: usize = 0;
     for (base, len) in v {
@@ -1108,6 +1110,7 @@ pub fn pwritev(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
         return Ok(0);
     }
     verify_pos(off, total)?;
+    file::rw_perm(&f, true, off as u64, total)?;
     rwf_check(&f, flags, true)?;
     let off = match inode_path(&f) {
         Some((i, _)) if flags & RWF_APPEND != 0 => i.meta().size as i64,
@@ -2289,6 +2292,9 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
         return Err(-vfs::EPERM);
     }
     writable_fd(fd)?;
+    // 中身の前の許し (fanotify の FAN_PRE_ACCESS: Linux の do_ftruncate の fsnotify_truncate_perm。口ではなくパスで)
+    let p = inode_path(&f).map(|(_, p)| p).unwrap_or_default();
+    vfs::notify::pre(&p, &ino, len as u64, 0)?;
     // LSM (security_file_truncate): 開いたときに覚えた許しで (landlock の TRUNCATE)
     crate::security::file_truncate(&f)?;
     lsm_fd(PathOp::Truncate, fd)?;
@@ -2401,6 +2407,8 @@ pub fn truncate(pathp: usize, len: i64) -> R {
         return Err(-vfs::EPERM);
     }
     cred::current().check(&ino.meta(), PW)?;
+    // 中身の前の許し (fanotify の FAN_PRE_ACCESS: Linux の vfs_truncate の fsnotify_truncate_perm)
+    vfs::notify::pre(&full, &ino, len as u64, 0)?;
     if guard & 0x20 != 0 {
         return Err(-vfs::EPERM);
     }

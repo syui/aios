@@ -19,7 +19,12 @@
 // マウントの知らせ (FAN_REPORT_MNT: Linux 6.14 から) のグループは、マウントの namespace に印 (FAN_MARK_MNTNS、
 // /proc/PID/ns/mnt の fd) を置いて、その中でマウントがついた・外れた (FAN_MNT_ATTACH、FAN_MNT_DETACH、動かしたものは両方)
 // を、fd なしでマウントの番号 (statx の STATX_MNT_ID_UNIQUE のもの) の情報つきで受けとる (vfs::notify::mnt から。
-// まとめない)。FAN_PRE_ACCESS はまだ
+// まとめない)。
+//
+// 中身の前の許し (FAN_PRE_ACCESS: Linux 6.14 から。FAN_CLASS_PRE_CONTENT のグループ、HSM を許すファイルシステム (ext4)
+// だけ) は、読む・書く・切りつめる・写す (mmap) の前に、ファイルのどこか (ページにそろえた offset と count) を
+// struct fanotify_event_info_range で知らせて答えを待つ (vfs::notify::pre から)。知らせるのは、開いたときにその
+// ファイルを見る印があった口 (OpenFile::hsm: Linux の FMODE_FSNOTIFY_HSM) のものと、パスで切りつめるもの
 use crate::cell::Bkl;
 use crate::file::{self, Kind};
 use crate::proc;
@@ -149,6 +154,9 @@ const FAN_EVENT_INFO_TYPE_PIDFD: u8 = 4;
 /// マウントのできごとの情報 (struct fanotify_event_info_mnt: 種類 7、大きさ 16、マウントの番号 (u64)) の大きさ
 const MNT_INFO_LEN: usize = 16;
 const FAN_EVENT_INFO_TYPE_MNT: u8 = 7;
+/// 中身の前の許しの情報 (struct fanotify_event_info_range: 種類 6、大きさ 24、offset と count (u64)) の大きさ
+const RANGE_INFO_LEN: usize = 24;
+const FAN_EVENT_INFO_TYPE_RANGE: u8 = 6;
 /// pidfd を作れなかった: プロセスがもういない (FAN_NOPIDFD) か、ほかのわけ (FAN_EPIDFD)
 const FAN_NOPIDFD: i32 = -1;
 /// FID の情報の種類 (struct fanotify_event_info_header の info_type)
@@ -246,6 +254,8 @@ struct Perm {
     rule: Cell<(u8, u32, u32, u32)>,
     /// 読む人に渡した fd (答えの write はこれで探す)
     fd: Cell<i32>,
+    /// 中身の前の許し (FAN_PRE_ACCESS) の、ファイルのどこか (offset, count)
+    range: Option<(u64, u64)>,
 }
 
 /// ためてある (読まれる前)
@@ -257,8 +267,8 @@ const P_ANSWERED: u8 = 2;
 const P_CANCELED: u8 = 3;
 
 impl Perm {
-    fn new() -> Rc<Perm> {
-        Rc::new(Perm { state: Cell::new(P_QUEUED), response: Cell::new(0), rule: Cell::new((0, 0, 0, 0)), fd: Cell::new(FAN_NOFD) })
+    fn new(range: Option<(u64, u64)>) -> Rc<Perm> {
+        Rc::new(Perm { state: Cell::new(P_QUEUED), response: Cell::new(0), rule: Cell::new((0, 0, 0, 0)), fd: Cell::new(FAN_NOFD), range })
     }
 
     /// 待っているプロセスが眠る印
@@ -324,20 +334,22 @@ fn count(mask: u32, add: bool) {
         }
     };
     f(&crate::vfs::notify::ACCESS_WATCHED, FAN_ACCESS | FAN_ACCESS_PERM | FAN_PRE_ACCESS);
-    f(&file::OPEN_WATCHED, FAN_OPEN | CLOSE | FAN_OPEN_PERM | FAN_OPEN_EXEC | FAN_OPEN_EXEC_PERM);
-    f(&file::MODIFY_WATCHED, FAN_MODIFY);
-    f(&MODIFY, FAN_MODIFY);
+    // 中身の前の許しは、開いたときに口ごとに決める (OpenFile::hsm) ので、大きなロックなしの開く・書くもしない
+    f(&file::OPEN_WATCHED, FAN_OPEN | CLOSE | FAN_OPEN_PERM | FAN_OPEN_EXEC | FAN_OPEN_EXEC_PERM | FAN_PRE_ACCESS);
+    f(&file::MODIFY_WATCHED, FAN_MODIFY | FAN_PRE_ACCESS);
+    f(&MODIFY, FAN_MODIFY | FAN_PRE_ACCESS);
+    f(&crate::vfs::notify::PRE_WATCHED, FAN_PRE_ACCESS);
     // 作る・消すの FID のできごと (大きなロックなしの作る・消す (fastdir.rs) はしない)
     f(&crate::vfs::notify::NAME_WATCHED, FAN_CREATE | FAN_DELETE | FAN_ATTRIB | FAN_DELETE_SELF);
 }
 
 /// これから mask を待つ: 大きなロックなしの道 (読む、書く、開く・閉じるの棚) を先に切る
 fn prepare(mask: u32) {
-    if mask & FAN_MODIFY != 0 {
+    if mask & (FAN_MODIFY | FAN_PRE_ACCESS) != 0 {
         crate::vm::write_permits_revoke();
     }
     count(mask, true);
-    if mask & (FAN_OPEN | CLOSE | FAN_OPEN_PERM) != 0 {
+    if mask & (FAN_OPEN | CLOSE | FAN_OPEN_PERM | FAN_PRE_ACCESS) != 0 {
         file::shelf_flush_all();
     }
     drop(crate::smp::fs_lock());
@@ -576,6 +588,10 @@ pub fn mark(fd: i32, flags: u32, mask64: u64, dfd: i32, pathp: usize) -> Result<
     if mask & PRE_CONTENT_EVENTS != 0 && class == FAN_CLASS_CONTENT {
         return Err(crate::why::inval());
     }
+    // 中身の前の許しはディレクトリには知らせない (Linux の fanotify_mark: ONDIR といっしょは EINVAL)
+    if mask & PRE_CONTENT_EVENTS != 0 && mask & FAN_ONDIR != 0 {
+        return Err(crate::why::inval());
+    }
     if mask & FAN_FS_ERROR != 0 && mtype != FAN_MARK_FILESYSTEM {
         return Err(crate::why::inval());
     }
@@ -598,8 +614,9 @@ pub fn mark(fd: i32, flags: u32, mask64: u64, dfd: i32, pathp: usize) -> Result<
     let (target, other) = find(dfd, pathp, flags)?;
     let is_dir = target.as_ref().is_some_and(|(i, _)| i.meta().is_dir());
     if cmd == FAN_MARK_ADD {
-        // 許しを待つもの (ファイルシステムが入れる HSM) は、ここにはない
-        if mask & PRE_CONTENT_EVENTS != 0 {
+        // 中身の前の許しは、HSM を許すファイルシステム (Linux の SB_I_ALLOW_HSM: ext4、xfs、btrfs、bcachefs。aios は
+        // ext4) のものだけ。ほか (tmpfs、パイプ) は EOPNOTSUPP
+        if mask & PRE_CONTENT_EVENTS != 0 && !target.as_ref().is_some_and(|(i, _)| allow_hsm(i)) {
             return Err(-EOPNOTSUPP);
         }
         // マウントとファイルシステムの印は、名前のないもの (パイプなど: Linux の SB_NOUSER) には置けない
@@ -663,6 +680,12 @@ pub fn mark(fd: i32, flags: u32, mask64: u64, dfd: i32, pathp: usize) -> Result<
         }
         _ => remove(&g, obj, mask, flags, umask),
     }
+}
+
+/// 中身の前の許しを置けるファイルシステム (Linux の SB_I_ALLOW_HSM): ext4
+fn allow_hsm(i: &InodeRef) -> bool {
+    const EXT4_SUPER_MAGIC: u64 = 0xef53;
+    vfs::statfs(i).is_ok_and(|b| u64::from_le_bytes(b[0..8].try_into().unwrap()) == EXT4_SUPER_MAGIC)
 }
 
 /// 印の flags (mflags) を、Linux の fanotify_mark_user_flags の形に
@@ -931,7 +954,7 @@ fn dispatch(path: Option<&str>, ino: &InodeRef, mask: u32, deliver: bool) {
 /// (PRE_CONTENT、CONTENT の順。同じものは作った順) から 1 つずつ聞き、答えが来るまで眠る (kill でだけ起きる: Linux の
 /// TASK_KILLABLE。ほかのシグナルは戻ってから)。FAN_DENY ならそこで、答えの errno (なければ EPERM)。あふれて
 /// ためられなかったときと、答える前にグループを閉じたときは許したことに
-pub fn perm(path: &str, ino: &InodeRef, mask: u32) -> Result<(), i64> {
+pub fn perm(path: &str, ino: &InodeRef, mask: u32, range: Option<(u64, u64)>) -> Result<(), i64> {
     let meta = ino.meta();
     // fd で知らせるので、ふつうのファイルとディレクトリだけ
     if !meta.is_dir() && meta.mode & vfs::S_IFMT != vfs::S_IFREG {
@@ -949,7 +972,7 @@ pub fn perm(path: &str, ino: &InodeRef, mask: u32) -> Result<(), i64> {
     let pid = proc::current().tgid;
     let tid = proc::current().pid;
     for g in asks {
-        let p = Perm::new();
+        let p = Perm::new(range);
         let (full, woke) = {
             let mut b = g.borrow_mut();
             let hit = at.hits(&b);
@@ -1310,7 +1333,8 @@ fn fid_rec_len(fh: &Fh, name: &str) -> usize {
 /// できごと 1 つを読むときの長さ (Linux の fanotify_event_len)
 fn event_len(gflags: u32, e: &Event) -> usize {
     let fid = e.fid.as_ref().map_or(0, |f| fid_recs(gflags & FID_BITS, e.mask, &f.info).iter().map(|(_, fh, n)| fid_rec_len(fh, n)).sum());
-    META_LEN + fid + if gflags & FAN_REPORT_PIDFD != 0 { PIDFD_INFO_LEN } else { 0 } + if e.mask & MOUNT_EVENTS != 0 { MNT_INFO_LEN } else { 0 }
+    let range = if e.perm.as_ref().is_some_and(|p| p.range.is_some()) { RANGE_INFO_LEN } else { 0 };
+    META_LEN + fid + if gflags & FAN_REPORT_PIDFD != 0 { PIDFD_INFO_LEN } else { 0 } + range + if e.mask & MOUNT_EVENTS != 0 { MNT_INFO_LEN } else { 0 }
 }
 
 /// 開いたファイルのパスのできごとを FID のグループへ: 入っているディレクトリと名前をつける。mount ならマウントの印も
@@ -1569,6 +1593,16 @@ pub fn read(g: &GroupRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> 
             dst[at..at + PIDFD_INFO_LEN].copy_from_slice(&r);
             at += PIDFD_INFO_LEN;
         }
+        // 中身の前の許しは、ファイルのどこか (Linux の copy_range_info_to_user: pidfd のあと)
+        if let Some((o, n)) = e.perm.as_ref().and_then(|p| p.range) {
+            let mut r = [0u8; RANGE_INFO_LEN];
+            r[0] = FAN_EVENT_INFO_TYPE_RANGE;
+            r[2..4].copy_from_slice(&(RANGE_INFO_LEN as u16).to_le_bytes());
+            r[8..16].copy_from_slice(&o.to_le_bytes());
+            r[16..24].copy_from_slice(&n.to_le_bytes());
+            dst[at..at + RANGE_INFO_LEN].copy_from_slice(&r);
+            at += RANGE_INFO_LEN;
+        }
         // マウントのできごとは、そのマウントの番号 (Linux の copy_mnt_info_to_user: pidfd のあと)
         if e.mask & MOUNT_EVENTS != 0 {
             let mut r = [0u8; MNT_INFO_LEN];
@@ -1715,6 +1749,24 @@ fn mnt_event(ns: u64, id: u64, mask: u32) {
     }
 }
 
+/// path (開くパス) の ino を開いた口が、中身の前の許しを聞くか (Linux の file_set_fsnotify_mode_from_watchers: その
+/// inode、マウント、ファイルシステム、子を見ている親に FAN_PRE_ACCESS を待つ印がある)。ふつうのファイルだけ
+fn pre_watched(path: &str, ino: &InodeRef) -> bool {
+    if ino.meta().mode & vfs::S_IFMT != vfs::S_IFREG {
+        return false;
+    }
+    let all = groups();
+    if !all.iter().any(|g| g.borrow().class == FAN_CLASS_PRE_CONTENT) {
+        return false;
+    }
+    let at = Place::of(Some(path.trim_start_matches('/')), ino, FAN_PRE_ACCESS, &all);
+    all.iter().filter(|g| g.borrow().class == FAN_CLASS_PRE_CONTENT).any(|g| {
+        let b = g.borrow();
+        let hit = at.hits(&b);
+        !hit.is_empty() && at.mask_for(&b, &hit, FAN_PRE_ACCESS) != 0
+    })
+}
+
 /// FIONREAD: ためたできごとを読むときの長さの和 (FID と pidfd の情報も)
 fn queued_bytes(g: &GroupRef) -> usize {
     let b = g.borrow();
@@ -1796,8 +1848,11 @@ impl crate::vfs::notify::Notify for Ops {
     fn modify_watched(&self) -> bool {
         MODIFY.load(Relaxed) != 0
     }
-    fn perm(&self, path: &str, ino: &InodeRef, mask: u32) -> Result<(), i64> {
-        perm(path, ino, mask)
+    fn perm(&self, path: &str, ino: &InodeRef, mask: u32, range: Option<(u64, u64)>) -> Result<(), i64> {
+        perm(path, ino, mask, range)
+    }
+    fn pre_watched(&self, path: &str, ino: &InodeRef) -> bool {
+        pre_watched(path, ino)
     }
     fn mnt_event(&self, ns: u64, id: u64, mask: u32) {
         mnt_event(ns, id, mask);

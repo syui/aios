@@ -485,6 +485,9 @@ pub struct OpenFile {
     /// 開いたときに、許しを待てる fanotify のグループの印がなかった: 読む許し (FAN_ACCESS_PERM) を聞かない (Linux の
     /// FMODE_NONOTIFY_PERM)
     pub noperm: bool,
+    /// 開いたときに、このファイルの中身の前の許し (FAN_PRE_ACCESS) を待つ印があった: 読む・書く・写す前に聞く (Linux の
+    /// FMODE_FSNOTIFY_HSM。あとで置かれた印は、開きなおすまで聞かない)
+    pub hsm: bool,
 }
 
 pub type FileRef = Rc<RefCell<OpenFile>>;
@@ -506,10 +509,30 @@ pub struct Dirents {
 pub const PIDFD_THREAD: u32 = 0o200;
 
 pub fn new(kind: Kind, flags: u32) -> FileRef {
-    if let Kind::Inode(ino, _) = &kind {
+    let mut hsm = false;
+    if let Kind::Inode(ino, path) = &kind {
         ino.opened();
+        hsm = flags & O_PATH == 0 && crate::vfs::notify::pre_watched(path, ino);
     }
-    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, send_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false, seen_event: 0, nonotify: flags & O_PATH != 0, noperm: crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0 }))
+    Rc::new(RefCell::new(OpenFile {
+        kind,
+        offset: 0,
+        flags,
+        dirents: None,
+        reading: false,
+        reuse: false,
+        locked: false,
+        lsm_deny: 0,
+        recv_err: 0,
+        send_err: 0,
+        label: crate::cred::current().label.clone(),
+        fown: None,
+        created: false,
+        seen_event: 0,
+        nonotify: flags & O_PATH != 0,
+        noperm: crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0,
+        hsm,
+    }))
 }
 
 /// 閉じたふつうのファイルの棚 (fd の表ごと)。aios のしかけ (Linux にはない): 読むだけで開いた ext4 のふつうのファイルを
@@ -835,8 +858,10 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     of.offset = 0;
     of.dirents = None;
     of.reading = false;
-    // 開きなおしたので、読む許しを聞くかも開いたいまで決める (file::new と同じ)
+    // 開きなおしたので、読む許しを聞くかも開いたいまで決める (file::new と同じ)。中身の前の許しを待つ印があれば
+    // 棚は使わない (OPEN_WATCHED)
     of.noperm = crate::vfs::notify::PERM_WATCHED.load(Relaxed) == 0;
+    of.hsm = false;
     let fd = place_locked(&mut t.fds, &t.shelf, slot, file, flags & O_CLOEXEC != 0);
     drop(shelf);
     drop(gate);
@@ -1079,6 +1104,49 @@ pub fn access_perm(f: &FileRef) -> Result<(), i64> {
         }
     };
     crate::vfs::notify::perm(&path, &ino, crate::vfs::notify::FS_ACCESS_PERM)
+}
+
+/// 読む・書く前の許し (Linux の rw_verify_area の fsnotify_file_area_perm): 開いたときに中身の前の許しを待つ印があった口
+/// (hsm) は、まず pos から count を聞く (FAN_PRE_ACCESS)。読むなら、それから FAN_ACCESS_PERM (access_perm と同じ口だけ)
+pub fn rw_perm(f: &FileRef, write: bool, pos: u64, count: usize) -> Result<(), i64> {
+    if crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+    let (ino, path, hsm) = {
+        let b = f.borrow();
+        if b.nonotify || b.noperm {
+            return Ok(());
+        }
+        match &b.kind {
+            Kind::Inode(i, p) => (i.clone(), p.clone(), b.hsm),
+            _ => return Ok(()),
+        }
+    };
+    if hsm {
+        crate::vfs::notify::pre(&path, &ino, pos, count)?;
+    }
+    if write {
+        return Ok(());
+    }
+    crate::vfs::notify::perm(&path, &ino, crate::vfs::notify::FS_ACCESS_PERM)
+}
+
+/// ファイルを写す前の許し (Linux の fsnotify_mmap_perm: 中身の前の許しだけ。写すところ off から len)
+pub fn mmap_perm(f: &FileRef, off: usize, len: usize) -> Result<(), i64> {
+    if crate::vfs::notify::PRE_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+    let (ino, path) = {
+        let b = f.borrow();
+        if b.nonotify || !b.hsm {
+            return Ok(());
+        }
+        match &b.kind {
+            Kind::Inode(i, p) => (i.clone(), p.clone()),
+            _ => return Ok(()),
+        }
+    };
+    crate::vfs::notify::pre(&path, &ino, off as u64, len)
 }
 
 pub fn read(f: &FileRef, dst: &mut [u8]) -> Result<usize, i64> {
