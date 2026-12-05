@@ -27,6 +27,8 @@ const E2BIG: i64 = 7;
 const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
+const PT_GNU_PROPERTY: u32 = 0x6474_e553;
+const EIO: i64 = 5;
 const ET_EXEC: usize = 2;
 const ET_DYN: usize = 3;
 /// PIE を置くところ (brk はそのうしろから)
@@ -88,6 +90,12 @@ pub struct Image {
     /// プログラムかインタプリタ (ld.so) が、exec した人に読めない: dumpable を fs.suid_dumpable に (Linux の would_dump。
     /// 読めないものの中身を、/proc/PID/mem や core で見られないように)
     pub nondump: bool,
+    /// 新しいアドレス空間が持つ、exec で開いたもの (プログラムと ld.so: Linux の mm->exe_file と、写した vma の vm_file)。
+    /// プロセスが終わるか次の exec で閉じる (CLOSE_NOWRITE。Mm::files)
+    pub held: Vec<crate::file::FileRef>,
+    /// #! のスクリプト (インタプリタに入れかわったもの)。execve の終わりに閉じる (Linux の exec_binprm の fput は task_work
+    /// なので、システムコールから戻るとき: O_CLOEXEC の口と前のプログラムを閉じたあと)
+    pub scripts: Vec<crate::file::FileRef>,
 }
 
 /// "#!" の後ろの 1 行を (インタプリタ, 引数) に分ける。
@@ -163,12 +171,13 @@ pub fn exec(path: &str, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Result<Image, i64
 
 pub fn exec_target(t: Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Result<Image, i64> {
     let execfn = t.filename.clone();
-    exec_depth(t, &execfn, argv, envp, 0, None)
+    exec_depth(t, &execfn, argv, envp, 0, None, Vec::new())
 }
 
 /// exec する前のたしかめ (Linux の do_open_execat の may_open と、security_bprm_creds_for_exec まで): Landlock の EXECUTE、
-/// ふつうのファイルで x がある、LSM の移りかた (AppArmor のプロファイル)。execveat の AT_EXECVE_CHECK はここまでで 0
-pub fn check(exe: &str, ino: &crate::vfs::InodeRef) -> Result<crate::security::Bprm, i64> {
+/// ふつうのファイルで x がある、LSM の移りかた (AppArmor のプロファイル)。execveat の AT_EXECVE_CHECK はここまでで 0。
+/// 開いた口も返す (exec_open。AT_EXECVE_CHECK は捨てて閉じる)
+pub fn check(exe: &str, ino: &crate::vfs::InodeRef) -> Result<(crate::security::Bprm, crate::file::FileRef), i64> {
     open_exec(exe)?;
     let m = ino.meta();
     if m.mode & crate::vfs::S_IFMT != crate::vfs::S_IFREG || !crate::cred::current().may(&m, crate::cred::X, false) {
@@ -178,15 +187,48 @@ pub fn check(exe: &str, ino: &crate::vfs::InodeRef) -> Result<crate::security::B
     if crate::vfs::mount_flags(exe.trim_start_matches('/')) & crate::vfs::ATTR_NOEXEC != 0 {
         return Err(-EACCES);
     }
-    exec_perm(exe, ino)?;
-    crate::security::bprm_creds_for_exec(exe, m.uid)
+    let f = exec_open(exe, ino)?;
+    Ok((crate::security::bprm_creds_for_exec(exe, m.uid)?, f))
 }
 
-/// exec で開く fanotify の許し (Linux の do_open_execat → do_dentry_open の fsnotify_open_perm: __FMODE_EXEC なので
-/// FAN_OPEN_EXEC_PERM、それから FAN_OPEN_PERM)
-fn exec_perm(path: &str, ino: &crate::vfs::InodeRef) -> Result<(), i64> {
-    crate::vfs::notify::perm(path, ino, crate::vfs::notify::FS_OPEN_EXEC_PERM)?;
-    crate::vfs::notify::perm(path, ino, crate::vfs::notify::FS_OPEN_PERM)
+/// exec で開く (Linux の do_open_execat → do_dentry_open の fsnotify_open_perm: __FMODE_EXEC なので FAN_OPEN_EXEC_PERM、
+/// それから FAN_OPEN_PERM。開けたら vfs_open の fsnotify_open で OPEN | OPEN_EXEC)。読むだけの口 (FMODE_READ |
+/// __FMODE_EXEC): exec の中の読みは kread、閉じると CLOSE_NOWRITE
+fn exec_open(path: &str, ino: &crate::vfs::InodeRef) -> Result<crate::file::FileRef, i64> {
+    use crate::vfs::notify;
+    notify::perm(path, ino, notify::FS_OPEN_EXEC_PERM)?;
+    notify::perm(path, ino, notify::FS_OPEN_PERM)?;
+    let f = crate::file::new(crate::file::Kind::Inode(ino.clone(), String::from(path)), 0);
+    notify::file_event(path, ino, notify::IN_OPEN | notify::FS_OPEN_EXEC);
+    Ok(f)
+}
+
+/// exec の中の読み (Linux の kernel_read: rw_verify_area の FAN_ACCESS_PERM、読めたら __kernel_read の fsnotify_access で
+/// ACCESS)。f は exec_open で開いた ino (path) の口
+fn kread(f: &crate::file::FileRef, ino: &crate::vfs::InodeRef, path: &str, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    crate::file::access_perm(f)?;
+    let n = read_file(ino, off, buf)?;
+    if n > 0 {
+        crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_ACCESS);
+    }
+    Ok(n)
+}
+
+/// GNU のプロパティのノート (PT_GNU_PROPERTY: arm64 の BTI の印) を読む (Linux の parse_elf_properties: arm64 は
+/// ARCH_USE_GNU_PROPERTY。インタプリタがあればそちらのもの)。aios は印を使わないが、読むこと (ACCESS_PERM と ACCESS) と
+/// 大きさのたしかめは同じ
+fn read_prop(f: &crate::file::FileRef, ino: &crate::vfs::InodeRef, path: &str, prop: Option<(usize, usize)>) -> Result<(), i64> {
+    const NOTE_DATA_SZ: usize = 1024;
+    let Some((off, n)) = prop else { return Ok(()) };
+    if n > NOTE_DATA_SZ {
+        return Err(-ENOEXEC);
+    }
+    let mut b = [0u8; NOTE_DATA_SZ];
+    // elf_note の頭 (12) と名前 ("GNU\0") より短ければ EIO
+    if kread(f, ino, path, off, &mut b[..n])? < 16 {
+        return Err(-EIO);
+    }
+    Ok(())
 }
 
 /// exec で開くもの (プログラム、#! のインタプリタ、ld.so) の LSM のたしかめ (Linux の do_open_execat の
@@ -205,12 +247,22 @@ fn open_interp(cwd: &str, path: &str) -> Result<(String, crate::vfs::InodeRef), 
 }
 
 /// t.filename は bprm->interp (#! のスクリプトにわたす名前)、execfn は AT_EXECFN (はじめの名前のまま)。
-/// bprm: はじめのプログラムで LSM が決めた答え (#! のインタプリタへもちこむ: Linux もスクリプトのパスで 1 度だけ)
-fn exec_depth(t: Target, execfn: &str, argv: &[Vec<u8>], envp: &[Vec<u8>], depth: usize, bprm: Option<crate::security::Bprm>) -> Result<Image, i64> {
+/// bprm: はじめのプログラムで LSM が決めた答え (#! のインタプリタへもちこむ: Linux もスクリプトのパスで 1 度だけ)。
+/// scripts: ここまでの #! のスクリプトの口 (execve の終わりに閉じる: Image::scripts)
+#[allow(clippy::too_many_arguments)]
+fn exec_depth(
+    t: Target,
+    execfn: &str,
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
+    depth: usize,
+    bprm: Option<crate::security::Bprm>,
+    mut scripts: Vec<crate::file::FileRef>,
+) -> Result<Image, i64> {
     let cwd = crate::proc::current_cwd();
     let (exe, ino) = (t.exe, t.ino);
     let m = ino.meta();
-    let mut bprm = match bprm {
+    let (mut bprm, file) = match bprm {
         Some(b) => {
             open_exec(&exe)?;
             if m.mode & crate::vfs::S_IFMT != crate::vfs::S_IFREG || !crate::cred::current().may(&m, crate::cred::X, false) {
@@ -219,14 +271,13 @@ fn exec_depth(t: Target, execfn: &str, argv: &[Vec<u8>], envp: &[Vec<u8>], depth
             if crate::vfs::mount_flags(exe.trim_start_matches('/')) & crate::vfs::ATTR_NOEXEC != 0 {
                 return Err(-EACCES);
             }
-            exec_perm(&exe, &ino)?;
-            b
+            (b, exec_open(&exe, &ino)?)
         }
         None => check(&exe, &ino)?,
     };
     // #! で始まるスクリプトは、書かれたインタプリタにスクリプトのパスを渡して動かす
     let mut head = [0u8; 256];
-    let n = read_file(&ino, 0, &mut head)?;
+    let n = kread(&file, &ino, &exe, 0, &mut head)?;
     // 読んだプログラム (とスクリプト) の atime (Linux の prepare_binprm の kernel_read)
     crate::vfs::file_accessed(&ino, &exe, 0);
     if n >= 2 && &head[..2] == b"#!" {
@@ -246,7 +297,8 @@ fn exec_depth(t: Target, execfn: &str, argv: &[Vec<u8>], envp: &[Vec<u8>], depth
         nargv.extend(argv.iter().skip(1).cloned());
         let (ie, ii) = open_interp(&cwd, interp_s)?;
         let next = Target { exe: ie, ino: ii, filename: String::from(interp_s), inaccessible: false, comm_from_file: false };
-        return exec_depth(next, execfn, &nargv, envp, depth + 1, Some(bprm));
+        scripts.push(file);
+        return exec_depth(next, execfn, &nargv, envp, depth + 1, Some(bprm), scripts);
     }
     // LSM: 新しいラベルでこのプログラムを写せるか (だめなら exec のあと SIGSEGV: Linux と同じ)
     bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &exe, m.uid);
@@ -257,26 +309,32 @@ fn exec_depth(t: Target, execfn: &str, argv: &[Vec<u8>], envp: &[Vec<u8>], depth
     let size = m.size as usize;
     let mut nondump = !crate::cred::current().may(&m, crate::cred::R, false);
     let mut pt = PageTable::new().ok_or(-ENOMEM)?;
-    let main = load_elf(&mut pt, &ino, size, PIE_BASE, &exe)?;
+    let main = load_elf(&mut pt, &file, &ino, size, PIE_BASE, &exe, Some(&head[..n]))?;
     let brk = main.end;
+    let mut held = alloc::vec![file];
     // 動的リンク: インタプリタ (ld.so) も読み、そちらから始める
     let (entry, interp_base) = match &main.interp {
         Some(ip) => {
             let (ipath, iino) = open_interp(&cwd, ip)?;
             open_exec(&ipath)?;
-            exec_perm(&ipath, &iino)?;
+            let ifile = exec_open(&ipath, &iino)?;
             bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &ipath, iino.meta().uid);
             let im = iino.meta();
             nondump |= !crate::cred::current().may(&im, crate::cred::R, false);
             let isize = im.size as usize;
-            let i = load_elf(&mut pt, &iino, isize, INTERP_BASE, &ipath)?;
+            let i = load_elf(&mut pt, &ifile, &iino, isize, INTERP_BASE, &ipath, None)?;
             crate::vfs::file_accessed(&iino, &ipath, 0);
             if i.interp.is_some() {
                 return Err(-ENOEXEC);
             }
+            read_prop(&ifile, &iino, &ipath, i.prop)?;
+            held.push(ifile);
             (i.entry, INTERP_BASE)
         }
-        None => (main.entry, 0),
+        None => {
+            read_prop(&held[0], &ino, &exe, main.prop)?;
+            (main.entry, 0)
+        }
     };
     let (phdr_va, phentsize, phnum) = (main.phdr_va, main.phentsize, main.phnum);
 
@@ -398,7 +456,7 @@ fn exec_depth(t: Target, execfn: &str, argv: &[Vec<u8>], envp: &[Vec<u8>], depth
     }
     pt.copy_out(sp, &img).ok_or(-ENOMEM)?;
 
-    Ok(Image { setuid, setgid, euid, egid, caps, pagetable: pt, entry, sp, brk, exe, exe_id: ino.id(), args, bprm, nondump, auxv: saved })
+    Ok(Image { setuid, setgid, euid, egid, caps, pagetable: pt, entry, sp, brk, exe, exe_id: ino.id(), args, bprm, nondump, auxv: saved, held, scripts })
 }
 
 
@@ -411,12 +469,33 @@ struct Loaded {
     phnum: usize,
     end: usize,
     interp: Option<String>,
+    /// PT_GNU_PROPERTY の (場所, 大きさ) (read_prop)
+    prop: Option<(usize, usize)>,
 }
 
-/// ino の ELF の PT_LOAD を pt に置く。ET_DYN なら base をずらして (いちばん低いところが base に来る)
-fn load_elf(pt: &mut PageTable, ino: &crate::vfs::InodeRef, size: usize, base: usize, path: &str) -> Result<Loaded, i64> {
+/// ino の ELF の PT_LOAD を pt に置く。ET_DYN なら base をずらして (いちばん低いところが base に来る)。f は exec_open で
+/// 開いた口 (ヘッダを読むのは kread: Linux の elf_read)。head は exec が読んだ頭 (はじめのプログラム: Linux の bprm->buf。
+/// ELF のヘッダは読みなおさない)。None (インタプリタ) なら読む
+#[allow(clippy::too_many_arguments)]
+fn load_elf(
+    pt: &mut PageTable,
+    f: &crate::file::FileRef,
+    ino: &crate::vfs::InodeRef,
+    size: usize,
+    base: usize,
+    path: &str,
+    head: Option<&[u8]>,
+) -> Result<Loaded, i64> {
     let mut ehdr = [0u8; 64];
-    if read_file(&ino, 0, &mut ehdr)? < 64 {
+    let got = match head {
+        Some(h) => {
+            let k = h.len().min(64);
+            ehdr[..k].copy_from_slice(&h[..k]);
+            k
+        }
+        None => kread(f, ino, path, 0, &mut ehdr)?,
+    };
+    if got < 64 {
         return Err(-ENOEXEC);
     }
     let elf = &ehdr[..];
@@ -431,7 +510,7 @@ fn load_elf(pt: &mut PageTable, ino: &crate::vfs::InodeRef, size: usize, base: u
         return Err(-ENOEXEC);
     }
     let mut phdrs = alloc::vec![0u8; phentsize * phnum];
-    read_file(&ino, phoff, &mut phdrs)?;
+    kread(f, ino, path, phoff, &mut phdrs)?;
     let ph = |i: usize| &phdrs[i * phentsize..(i + 1) * phentsize];
     // ずらす量: ET_DYN なら、いちばん低い PT_LOAD を base に
     let bias = if etype == ET_DYN {
@@ -443,16 +522,21 @@ fn load_elf(pt: &mut PageTable, ino: &crate::vfs::InodeRef, size: usize, base: u
     let mut end = 0;
     let mut phdr_va = 0;
     let mut interp = None;
+    let mut prop = None;
     for i in 0..phnum {
         let ph = ph(i);
         match u32_at(ph, 0) {
+            PT_GNU_PROPERTY => {
+                prop = Some((u64_at(ph, 8), u64_at(ph, 32)));
+                continue;
+            }
             PT_INTERP => {
                 let (off, n) = (u64_at(ph, 8), u64_at(ph, 32));
                 if n == 0 || n > 256 || off + n > size {
                     return Err(-ENOEXEC);
                 }
                 let mut b = alloc::vec![0u8; n];
-                read_file(&ino, off, &mut b)?;
+                kread(f, ino, path, off, &mut b)?;
                 let p = core::str::from_utf8(&b).map_err(|_| -ENOEXEC)?.trim_end_matches('\0');
                 interp = Some(String::from(p));
                 continue;
@@ -507,7 +591,7 @@ fn load_elf(pt: &mut PageTable, ino: &crate::vfs::InodeRef, size: usize, base: u
         }
         end = end.max(seg_end);
     }
-    Ok(Loaded { entry: u64_at(elf, 24) + bias, phdr_va, phentsize, phnum, end, interp })
+    Ok(Loaded { entry: u64_at(elf, 24) + bias, phdr_va, phentsize, phnum, end, interp, prop })
 }
 
 /// ID レジスタ (hwcaps と trap.rs の emulate_mrs が読むもの)

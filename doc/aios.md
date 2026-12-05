@@ -1069,7 +1069,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   (fasync::send_file)。DN_MULTISHOT がなければ 1 度で外れる。置いたプロセスがそのファイルの fd を閉じると外れる (dup した
   ほうでも: proc::Files::set から vfs::notify::closed。Linux の dnotify_flush)、ファイルの表がなくなっても。見張るあいだは、
   ロックなしの読み書きと作る・消すをしない (inotify と同じ数: ACCESS_WATCHED ほか)
-- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 597 行同じ。手本の Linux に CONFIG_FANOTIFY と
+- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 643 行同じ。手本の Linux に CONFIG_FANOTIFY と
   CONFIG_FANOTIFY_ACCESS_PERMISSIONS を足した): fanotify.rs (Linux の fs/notify/fanotify)。fanotify_init (CAP_SYS_ADMIN
   がなければ EPERM、フラグの決まりとたしかめる順は Linux と同じ、event_f_flags に O_LARGEFILE を足す、口は
   anon_inode:[fanotify] の O_RDWR|O_NONBLOCK で lseek は何もしない) と fanotify_mark (ファイル・ディレクトリ・マウント・
@@ -1093,6 +1093,15 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   あふれてためられないものも許す。開いたときに許しを待てるグループの印がなかった口は、あとで印が置かれても
   ACCESS_PERM を聞かない (Linux の FMODE_NONOTIFY_PERM。Linux はファイルシステムごとに数え、aios はみなで 1 つ:
   vfs::notify::PERM_WATCHED)。
+  exec で開くもの (exec::exec_open: プログラム、#! のインタプリタ、ld.so) は本当の口 (読むだけの OpenFile) で、許しの
+  あと OPEN | OPEN_EXEC (Linux の vfs_open の fsnotify_open。inotify には IN_OPEN だけ見せる: inotify_mask_to_arg)。
+  exec の中の読み (#! を見る頭、プログラムヘッダ、PT_INTERP の名前、ld.so の ELF のヘッダとプログラムヘッダ、
+  PT_GNU_PROPERTY のノート: Linux の prepare_binprm と load_elf_binary と parse_elf_properties の kernel_read) は 1 つ
+  ごとに ACCESS_PERM と ACCESS (exec::kread。プログラムの ELF のヘッダは読みなおさない: Linux の bprm->buf)。閉じる
+  (CLOSE_NOWRITE) のは、プログラムと ld.so はアドレス空間 (proc::Mm::files: Linux の mm->exe_file と、写した vma の
+  vm_file。fork した写しも持つ) を最後に持っていたものが終わるか exec したとき、#! のスクリプトは execve の終わり (Linux
+  はどれも fput の task_work なので、積んだのと逆の順: O_CLOEXEC の口、前のプログラム、スクリプト)、しくじった exec と
+  AT_EXECVE_CHECK はすぐ。
   FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID。root でなくても作れる: 印は inode だけで、読める
   もの、ほかのプロセスの pid は 0): fd のかわりに情報 (struct fanotify_event_info_fid: f_fsid とファイルハンドル (Linux の
   exportfs_encode_fid、name_to_handle_at の AT_HANDLE_FID と同じもの)、DFID_NAME ならディレクトリのハンドルと名前、
@@ -1112,8 +1121,8 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   番号から: Linux の simple_statfs ほか)。
   aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm (許しを待つできごとで読む人が開けなければ、答える fd が
   ないので許さない)。まだないもの: FAN_PRE_ACCESS (印は EOPNOTSUPP)、REPORT_MNT (マウントのできごと: init は
-  EINVAL)、exec で開いたときの OPEN / OPEN_EXEC と、exec の中の読み (kernel_read) の ACCESS_PERM、O_TMPFILE の
-  OPEN_PERM
+  EINVAL)、O_TMPFILE の OPEN_PERM と OPEN、mmap で写したファイルの CLOSE (aios は fd を閉じたとき。Linux は写しを
+  外したとき: vma の vm_file。ld.so が開いて写して閉じる libc など)
 - FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 209 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
   fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も。MS_RDONLY ならファイルシステムも読むだけ) の fd= にわたすと、その下のシステムコールが
   要求 (fuse.h の 7.47 の形) になってサーバーに読まれる。マウントのオプション (fd、rootmode、user_id、group_id は要る、

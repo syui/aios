@@ -147,6 +147,9 @@ pub struct Mm {
     /// /proc/PID/coredump_filter (Linux の mm->flags の MMF_DUMP_FILTER: 下の 9 ビット、既定 0x33)。fork でも exec でも
     /// うけつぐ (mmf_init_flags)
     pub coredump_filter: u32,
+    /// exec で開いたもの (プログラムと ld.so: Linux の mm->exe_file と、ELF を写した vma の vm_file)。fork した写しも持つ
+    /// ので、閉じる (CLOSE_NOWRITE) のは最後に持っていたものが終わるか exec したとき (exec::Image::held)
+    pub files: Vec<FileRef>,
 }
 
 /// coredump_filter の既定 (MMF_DUMP_FILTER_DEFAULT: 無名の private と shared、ELF の頭、hugetlb の private)
@@ -1187,7 +1190,7 @@ impl Proc {
         }
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, mmap_next: MMAP_BASE, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT }));
+        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, mmap_next: MMAP_BASE, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
         let tf = self.tf();
         *tf = TrapFrame::zeroed();
         tf.elr = img.entry as u64;
@@ -1850,8 +1853,8 @@ pub fn current_cred() -> crate::cred::Cred {
 
 /// exec が使う cwd。user_init のときはまだ current がないのでルート
 pub fn current_cwd() -> String {
-    match cur() {
-        Some(i) => procs()[i].files().cwd.clone(),
+    match cur().and_then(|i| procs()[i].files.as_ref()) {
+        Some(f) => f.get().cwd.clone(),
         None => String::new(),
     }
 }
@@ -1861,22 +1864,23 @@ pub fn current_mnt() -> Option<Rc<crate::vfs::MountNs>> {
     cur().and_then(|i| procs()[i].cred.ns.mnt.clone())
 }
 
-/// chroot のルート。current がないときは本当のルート
+/// chroot のルート。current がないとき、終わりかけて fd の表を捨てたあと (exit で前のプログラムを閉じる知らせが、
+/// 入っているディレクトリを引く: Mm::files) は本当のルート
 pub fn current_root() -> String {
-    match cur() {
-        Some(i) => procs()[i].files().root.clone(),
+    match cur().and_then(|i| procs()[i].files.as_ref()) {
+        Some(f) => f.get().root.clone(),
         None => String::new(),
     }
 }
 
 /// chroot しているか (根が本当のルートでない。current_root のように写さずに)
 pub fn chrooted() -> bool {
-    cur().is_some_and(|i| !procs()[i].files().root.is_empty())
+    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| !f.get().root.is_empty())
 }
 
 /// 根が failfs (fchroot の FD_FAILFS_ROOT: vfs::FAILFS) か
 pub fn failfs_root() -> bool {
-    cur().is_some_and(|i| procs()[i].files().root == crate::vfs::FAILFS)
+    cur().and_then(|i| procs()[i].files.as_ref()).is_some_and(|f| f.get().root == crate::vfs::FAILFS)
 }
 
 pub fn nprocs() -> usize {
@@ -2075,7 +2079,7 @@ pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
     let pt = PageTable::new()?;
     let p = alloc_proc()?;
     p.kthread = true;
-    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, mmap_next: MMAP_BASE, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT }));
+    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, mmap_next: MMAP_BASE, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
     p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(name);
@@ -3135,7 +3139,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter })
+        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()
@@ -3355,7 +3359,7 @@ pub fn execve_target(t: exec::Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Res
 }
 
 /// execve の続き: 読みこんだプログラムに p を入れかえる (他のスレッドは消える)。comm は新しい名前
-fn finish_exec(p: &mut Proc, img: Image, comm: &str) {
+fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     // dumpable (Linux の begin_new_exec): ふつうは 1 にもどる。読めないプログラムか、exec の前の euid と uid (egid と gid)
     // がちがえば fs.suid_dumpable。setuid / setgid で euid / egid が変わっても (下の commit_creds)
     let suid_dumpable = crate::exec::SUID_DUMPABLE.load(core::sync::atomic::Ordering::Relaxed) as u8;
@@ -3401,6 +3405,7 @@ fn finish_exec(p: &mut Proc, img: Image, comm: &str) {
     // 前のプログラムの robust futex (Linux の futex_exec_release: 前のアドレス空間で、外す前に)
     crate::futex::exit_robust_list();
     let old = p.mm.take();
+    let scripts = core::mem::take(&mut img.scripts);
     // 前のアドレス空間のいちばん多かったときは、プロセスの maxrss に (Linux の exec_mmap)
     if let Some(o) = old.as_ref() {
         keep_maxrss(p, o);
@@ -3437,7 +3442,6 @@ fn finish_exec(p: &mut Proc, img: Image, comm: &str) {
     if let Some(m) = old.as_ref().filter(|m| m.private()) {
         m.get().pt.release_deferred();
     }
-    drop(old);
     // vfork の子: 親のメモリを離れたので、親は動ける
     vfork_done(p);
     // files を他と共有していたなら切り離す
@@ -3450,6 +3454,10 @@ fn finish_exec(p: &mut Proc, img: Image, comm: &str) {
             *f = None;
         }
     }
+    // 前のアドレス空間 (持っていた前のプログラム)、それから #! のスクリプトを閉じる (Linux はどれも fput の task_work で、
+    // execve から戻るときに積んだのと逆の順: O_CLOEXEC の口、exec_mmap の mmput、exec_binprm のスクリプト)
+    drop(old);
+    drop(scripts);
 }
 
 const WNOHANG: u64 = 1;

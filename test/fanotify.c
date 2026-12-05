@@ -5,7 +5,9 @@
 //   無視する印 (FAN_MARK_IGNORED_MASK、FAN_MARK_IGNORE、書くと消える、SURV_MODIFY)、あふれ (max_queued_events)、
 //   read・poll・FIONREAD・write。許しを待つできごと (FAN_CLASS_CONTENT と PRE_CONTENT: OPEN_PERM、ACCESS_PERM、
 //   OPEN_EXEC_PERM、答え (FAN_ALLOW、FAN_DENY、errno)、待つあいだのシグナル、kill、グループを閉じる、グループの順、
-//   開いたときに許しを待つグループがなかった口)。FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID: 作る、
+//   開いたときに許しを待つグループがなかった口)。exec で開いたもの (OPEN | OPEN_EXEC、exec の中の読みの ACCESS と
+//   ACCESS_PERM、閉じるとき: #! のスクリプト、ELF でないもの、AT_EXECVE_CHECK、O_CLOEXEC の口との順は inotify で)。
+//   FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID: 作る、
 //   消す、名前を変える (FAN_RENAME)、属性、DELETE_SELF、MOVE_SELF、親と名前、まとめかた、ファイルシステムの印)
 // 出すのは決まった行だけ (inode の番号や pid はそのまま出さない)。引数はためすディレクトリ (それぞれ同じことをする)
 #define _GNU_SOURCE
@@ -17,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/fanotify.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -49,6 +52,9 @@
 #endif
 #ifndef AT_HANDLE_FID
 #define AT_HANDLE_FID 0x200
+#endif
+#ifndef AT_EXECVE_CHECK
+#define AT_EXECVE_CHECK 0x10000
 #endif
 
 static char dir[256];
@@ -852,6 +858,131 @@ static void file_size(const char *name, const char *label) {
     printf("%s: %s size %lld\n", label, err(stat(p, &st)), (long long)st.st_size);
 }
 
+// inotify のできごとを読んで 1 行に (できごとと名前。in は O_NONBLOCK)
+static void in_drain(int in, const char *label) {
+    static const struct { uint32_t b; const char *s; } nm[] = {
+        {IN_OPEN, "OPEN"}, {IN_ACCESS, "ACCESS"}, {IN_CLOSE_NOWRITE, "CLOSE_NOWRITE"}, {IN_CLOSE_WRITE, "CLOSE_WRITE"},
+    };
+    char buf[4096], out[2000];
+    out[0] = 0;
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0)
+        for (char *p = buf; p < buf + n;) {
+            struct inotify_event *e = (void *)p;
+            char ms[100] = "";
+            uint32_t m = e->mask;
+            for (size_t i = 0; i < sizeof nm / sizeof nm[0]; i++)
+                if (m & nm[i].b) {
+                    snprintf(ms + strlen(ms), sizeof ms - strlen(ms), "%s%s", ms[0] ? "|" : "", nm[i].s);
+                    m &= ~nm[i].b;
+                }
+            if (m)
+                snprintf(ms + strlen(ms), sizeof ms - strlen(ms), "%s0x%x", ms[0] ? "|" : "", m);
+            snprintf(out + strlen(out), sizeof out - strlen(out), "%s%s %s", out[0] ? ", " : "", ms, e->len ? e->name : "-");
+            p += sizeof *e + e->len;
+        }
+    printf("%s: %s\n", label, out[0] ? out : "none");
+}
+
+// 子に exec させて終わるのを待つ (argv は NULL で終わる)
+static void exec_child(int fan, char *const *argv, const char *label) {
+    pid_t c = fork();
+    if (c == 0) {
+        if (fan >= 0)
+            close(fan);
+        execv(argv[0], argv);
+        _exit(errno);
+    }
+    child_done(c, label);
+}
+
+// exec で開いたもの (Linux の do_open_execat の fsnotify_open: OPEN | OPEN_EXEC)、exec の中の読み (prepare_binprm と
+// load_elf_binary の kernel_read: ACCESS_PERM と ACCESS)、閉じる (fput は task_work: execve から戻るとき。プログラムは
+// 写した vma と mm->exe_file が持つので、プロセスが終わるか次の exec で: CLOSE_NOWRITE)。prog はこのプログラムを写したもの
+static void exec_events(const char *prog) {
+    char sc[300], bad[300], f[300];
+    path(sc, "p-script");
+    path(bad, "p-bad");
+    path(f, "p-file");
+    // fd で知らせるグループ: 動いているあいだ (OPEN | OPEN_EXEC と ACCESS をまとめたもの) と、終わったあと
+    int fan = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, O_RDONLY);
+    printf("mark exec events: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_OPEN_EXEC | FAN_ACCESS | FAN_CLOSE_NOWRITE, AT_FDCWD, prog)));
+    int go[2], ready[2];
+    if (pipe(go) || pipe(ready))
+        return;
+    pid_t c = fork();
+    if (c == 0) {
+        close(fan);
+        dup2(go[0], 0);
+        dup2(ready[1], 1);
+        close(go[0]);
+        close(go[1]);
+        close(ready[0]);
+        close(ready[1]);
+        execl(prog, prog, "--wait", (char *)NULL);
+        _exit(errno);
+    }
+    child_pid = c;
+    close(go[0]);
+    close(ready[1]);
+    char r;
+    printf("exec: running %s\n", read(ready[0], &r, 1) == 1 ? "yes" : "no");
+    drain(fan, "exec: while running");
+    write(go[1], "g", 1);
+    close(go[1]);
+    close(ready[0]);
+    child_done(c, "exec: child");
+    drain(fan, "exec: after exit");
+    close(fan);
+    // OPEN_EXEC だけの印: ふつうに開いても知らせず、exec で開くと OPEN_EXEC だけ
+    fan = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, O_RDONLY);
+    printf("mark open_exec: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN_EXEC, AT_FDCWD, prog)));
+    int fd = open(prog, O_RDONLY);
+    close(fd);
+    char *noop[] = {(char *)prog, "--noop", NULL};
+    exec_child(fan, noop, "exec: open_exec child");
+    child_pid = 0;
+    drain(fan, "exec: open_exec");
+    close(fan);
+    // 読む許し: exec の中の読み 1 つごとに 1 つ (まとめない)
+    fan = fan_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    printf("mark exec access_perm: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_ACCESS_PERM, AT_FDCWD, prog)));
+    c = fork();
+    if (c == 0) {
+        close(fan);
+        execl(prog, prog, "--noop", (char *)NULL);
+        _exit(errno);
+    }
+    allow_all(fan, "exec: access perm", c, 300);
+    child_done(c, "exec: access perm child");
+    close(fan);
+    // inotify でならびを見る: #! のスクリプト (インタプリタはこのプログラム)、ELF でないもの、AT_EXECVE_CHECK、
+    // 動いているプログラムからの exec (前のプログラムと O_CLOEXEC の口を閉じる順)
+    fd = open(sc, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    dprintf(fd, "#!%s --noop\n", prog);
+    close(fd);
+    fd = open(bad, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    write(fd, "garbage\n", 8);
+    close(fd);
+    int in = inotify_init1(IN_NONBLOCK);
+    printf("inotify watch: %s\n", err(inotify_add_watch(in, dir, IN_OPEN | IN_ACCESS | IN_CLOSE_NOWRITE) > 0 ? 0 : -1));
+    char *script[] = {sc, NULL};
+    exec_child(-1, script, "exec: script child");
+    in_drain(in, "exec: script");
+    char *badv[] = {bad, NULL};
+    exec_child(-1, badv, "exec: bad child");
+    in_drain(in, "exec: bad");
+    char *argv[] = {(char *)prog, NULL}, *envp[] = {NULL};
+    printf("execve check: %s\n", err(syscall(SYS_execveat, AT_FDCWD, prog, argv, envp, AT_EXECVE_CHECK)));
+    in_drain(in, "exec: check");
+    char *again[] = {(char *)prog, "--exec", sc, f, NULL};
+    exec_child(-1, again, "exec: again child");
+    in_drain(in, "exec: again");
+    close(in);
+    unlink(sc);
+    unlink(bad);
+}
+
 static void perms(const char *self) {
     char f[300], d[300], prog[300];
     path(f, "p-file");
@@ -983,6 +1114,7 @@ static void perms(const char *self) {
         child_done(c, deny ? "child exec denied" : "child exec allowed");
     }
     close(fan);
+    exec_events(prog);
     unlink(prog);
     // 開いたときに許しを待つグループがなかった口は、あとで印が置かれても読む許しを聞かない。開きなおせば聞く
     int old = open(f, O_RDONLY);
@@ -1248,9 +1380,19 @@ static void fids(void) {
 }
 
 int main(int argc, char **argv) {
-    // exec のテストで写したもの
+    // exec のテストで写したもの: --noop はすぐ終わる。--wait は動いたと 1 に書いて、0 が読めるまで待つ。--exec PROG FILE
+    // は FILE を O_CLOEXEC で開いてから PROG を exec する
     if (argc > 1 && !strcmp(argv[1], "--noop"))
         return 0;
+    if (argc > 1 && !strcmp(argv[1], "--wait")) {
+        char c;
+        return write(1, "r", 1) == 1 && read(0, &c, 1) >= 0 ? 0 : 1;
+    }
+    if (argc > 3 && !strcmp(argv[1], "--exec")) {
+        open(argv[3], O_RDONLY | O_CLOEXEC);
+        execl(argv[2], argv[2], (char *)NULL);
+        return errno;
+    }
     setvbuf(stdout, NULL, _IOLBF, 0);
     char self[300];
     ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);

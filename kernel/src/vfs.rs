@@ -3192,6 +3192,8 @@ pub mod notify {
     pub const FS_OPEN_PERM: u32 = 0x1_0000;
     pub const FS_ACCESS_PERM: u32 = 0x2_0000;
     pub const FS_OPEN_EXEC_PERM: u32 = 0x4_0000;
+    /// exec で開いた (fanotify の FAN_OPEN_EXEC: Linux の FS_OPEN_EXEC。IN_OPEN といっしょに。inotify には見せない)
+    pub const FS_OPEN_EXEC: u32 = 0x1000;
 
     /// 許しを待てる fanotify のグループ (FAN_CLASS_CONTENT と PRE_CONTENT) の印の数 (数えるのは fanotify)。0 なら許しを
     /// 聞かない。開いたときに 0 だった口は、あとで印が置かれても読む許し (FAN_ACCESS_PERM) を聞かない (Linux の

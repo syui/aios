@@ -377,6 +377,9 @@ pub fn read(n: &InotifyRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64
                         break;
                     }
                     dst[off..off + ev.len()].copy_from_slice(ev);
+                    // inotify のものでない印 (FS_OPEN_EXEC) は見せない (Linux の inotify_mask_to_arg。まとめるのは印ごと)
+                    let m = u32::from_le_bytes(dst[off + 4..off + 8].try_into().unwrap()) & !crate::vfs::notify::FS_OPEN_EXEC;
+                    dst[off + 4..off + 8].copy_from_slice(&m.to_le_bytes());
                     off += ev.len();
                     b.queue.pop_front();
                 }

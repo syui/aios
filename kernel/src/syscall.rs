@@ -3079,6 +3079,7 @@ fn sys_execveat(dirfd: i64, path: usize, argv: usize, envp: usize, flags: u64) -
         (true, false) => alloc::format!("/dev/fd/{}/{}", dirfd, path),
     };
     let inaccessible = from_fd && proc::current().files().fds.get(dirfd as usize).and_then(|f| f.as_ref()).is_some_and(|f| f.cloexec);
+    // 開いた口は捨てる (CLOSE_NOWRITE)
     if flags & AT_EXECVE_CHECK != 0 {
         crate::exec::check(&exe, &ino)?;
         return Ok(0);
