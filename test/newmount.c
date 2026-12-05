@@ -1,7 +1,8 @@
 // 新しい mount の API (fsopen、fsconfig、fsmount、move_mount、open_tree、fspick、mount_setattr) が Linux と同じか。
 // root でなければ EPERM だけ。root なら新しいマウントの namespace で: tmpfs を fsopen して fsconfig (知らないものは
-// EINVAL、読むと理由)、作って fsmount (はなれたマウント: そこに作れる)、move_mount で置く。open_tree の CLONE は bind、
-// CLONE なしは移す。mount_setattr で読むだけに (EROFS)、fspick と RECONFIGURE でファイルシステムを読むだけに
+// EINVAL、読むと理由。入れ物が小さければ EMSGSIZE で、理由は残る)、作って fsmount (はなれたマウント: そこに作れる)、
+// move_mount で置く。open_tree の CLONE は bind、CLONE なしは移す。mount_setattr で読むだけに (EROFS)、fspick と
+// RECONFIGURE でファイルシステムを読むだけに
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -112,6 +113,13 @@ static int body(void) {
   int fs = fsopen_("tmpfs", 1);
   printf("fsopen tmpfs %ld\n", ok(fs));
   printf("fsconfig (size %ld, mode %ld, bogus %ld)\n", fsconfig_(fs, 1, "size", "1m", 0), fsconfig_(fs, 1, "mode", "0700", 0), fsconfig_(fs, 1, "bogus", "1", 0));
+  msg(fs);
+  // 入れ物が小さいと EMSGSIZE。理由は消えずに残り、大きな入れ物で読みなおせる (Linux 7.4)
+  fsconfig_(fs, 1, "bogus2", "1", 0);
+  char small[4];
+  long sr = read(fs, small, sizeof small);
+  printf("small read %ld\n", sr < 0 ? -(long)errno : sr);
+  msg(fs);
   msg(fs);
   printf("fsconfig checks (bad cmd %ld, flag with value %ld, string without value %ld, no key %ld, bad fd %ld)\n", fsconfig_(fs, 99, NULL, NULL, 0),
          fsconfig_(fs, 0, "ro", "x", 0), fsconfig_(fs, 1, "size", NULL, 0), fsconfig_(fs, 1, NULL, "1", 0), fsconfig_(0, 6, NULL, NULL, 0));

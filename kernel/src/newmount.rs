@@ -184,14 +184,17 @@ impl FileOps for FsCtx {
         String::from("anon_inode:[fscontext]")
     }
 
-    /// 理由を 1 つ (なければ ENODATA、入らなければ EMSGSIZE: Linux の fscontext_read)
+    /// 理由を 1 つ (なければ ENODATA、入らなければ EMSGSIZE で、その理由は残す: 大きな入れ物で読みなおせる。Linux 7.4 の
+    /// fscontext_read と同じ。前は取りだしてから EMSGSIZE にしていて、理由が消えた)
     fn read(&self, dst: &mut [u8], _nonblock: bool) -> Result<usize, i64> {
-        let m = self.log.borrow_mut().pop_front().ok_or(-ENODATA)?;
-        if m.len() > dst.len() {
+        let mut log = self.log.borrow_mut();
+        let n = log.front().ok_or(-ENODATA)?.len();
+        if n > dst.len() {
             return Err(-EMSGSIZE);
         }
-        dst[..m.len()].copy_from_slice(m.as_bytes());
-        Ok(m.len())
+        let m = log.pop_front().unwrap_or_default();
+        dst[..n].copy_from_slice(m.as_bytes());
+        Ok(n)
     }
 }
 
