@@ -1,7 +1,7 @@
 # libffi: 関数の呼び方 (ABI) を実行時に組み立てるライブラリ。libwayland が使う
 #   共有ライブラリ (/opt/c/lib/libffi.so.8)。動かすには musl
 pkgname=libffi
-pkgver=3.8.1
+pkgver=3.8.3
 pkgrel=1
 pkgdesc='Portable foreign function interface library (shared, for aios)'
 arch=('aarch64')
@@ -9,7 +9,7 @@ url='https://sourceware.org/libffi/'
 license=('MIT')
 depends=('musl')
 source=("https://github.com/libffi/libffi/releases/download/v$pkgver/libffi-$pkgver.tar.gz")
-sha256sums=('81e879c094cc5ec3186c48510c6385ac6b3e866192e8bc71a35245703757ee40')
+sha256sums=('ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2')
 
 prepare() {
   rm -rf "libffi-$pkgver"

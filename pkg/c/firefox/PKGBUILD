@@ -6,7 +6,7 @@
 #   ディスクは 15GB ほど、時間は 4 コアで数時間
 #   musl のためのパッチは Alpine Linux (aports/community/firefox) のものを使わせてもらっている
 pkgname=firefox
-pkgver=161.0
+pkgver=161.0.1
 pkgrel=1
 pkgdesc='Mozilla Firefox web browser (Wayland only, for aios)'
 arch=('aarch64')
@@ -24,7 +24,7 @@ source=("https://archive.mozilla.org/pub/firefox/releases/$pkgver/source/firefox
         aios-configure.patch
         wayland-without-dbus.patch
         aios-prefs.js)
-sha256sums=('c649de11e4dc6266bc905ce4b33eb8672a1947c2e210ec53dce285cb86296a5a'
+sha256sums=('6b87d451c34a5d9887ba8943fd422b41178c0ec8e7fe5e06e96a9d7689947967'
             SKIP SKIP SKIP SKIP SKIP SKIP)
 
 # ビルドするマシンの LLVM (clang-20 / llvm-20 があればそれ)

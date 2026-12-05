@@ -1,14 +1,14 @@
 # xz: LZMA の圧縮 (xz、unxz、xzcat、lzma) と liblzma (libarchive が使う)
 #   Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る。コマンドは静的に
 pkgname=xz
-pkgver=5.8.4
-pkgrel=5
+pkgver=5.8.5
+pkgrel=1
 pkgdesc='Library and command line tools for XZ and LZMA compressed files (static, for aios)'
 arch=('aarch64')
 url='https://tukaani.org/xz/'
 license=('0BSD' 'GPL-2.0-or-later')
 source=("https://github.com/tukaani-project/xz/releases/download/v$pkgver/xz-$pkgver.tar.gz")
-sha256sums=('0014c7886930454fe8bd4228665b51af55eeae560ea135c9c4cd33f55b2591d9')
+sha256sums=('7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789')
 
 prepare() {
   rm -rf "xz-$pkgver"

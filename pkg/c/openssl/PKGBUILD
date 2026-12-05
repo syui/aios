@@ -8,8 +8,8 @@
 #   設定と CA は /etc/ssl (OPENSSLDIR): CA は ca-certificates の /etc/ssl/cert.pem と /etc/ssl/certs
 #   作るのに perl が要る (Configure と、アセンブリを書き出す perlasm)
 pkgname=openssl
-pkgver=4.1.0
-pkgrel=2
+pkgver=4.1.1
+pkgrel=1
 _latest_url=https://openssl-library.org/source/
 _latest_regex='openssl-([0-9]+[.][0-9]+[.][0-9]+)[.]tar[.]gz'
 pkgdesc='TLS and general-purpose cryptography library and the openssl tool (static, for aios)'
@@ -19,7 +19,7 @@ license=('Apache-2.0')
 depends=('ca-certificates')
 backup=(etc/ssl/openssl.cnf)
 source=("https://github.com/openssl/openssl/releases/download/openssl-$pkgver/openssl-$pkgver.tar.gz")
-sha256sums=('50c17baf54cb008f6ce42d50deb4b28050a1aad711636cabd4b241c7e90cc2fd')
+sha256sums=('cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62')
 
 prepare() {
   rm -rf "openssl-$pkgver"
