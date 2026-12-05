@@ -613,6 +613,28 @@ pub fn write(fd: u64, buf: usize, len: usize) -> R {
     write_flags(fd, buf, len, 0, None)
 }
 
+/// 内側の書きこみ (writev と pwritev の 1 つずつ) につける印: ディスクまで書くのは、呼んだほうがおわりに 1 度
+const SYNC_LATER: u32 = 1 << 31;
+
+/// O_DSYNC (O_SYNC はこのビットもふくむ)
+const O_DSYNC: u32 = 0o10000;
+
+/// 書けたら、RWF_DSYNC / RWF_SYNC か、O_DSYNC / O_SYNC のついたファイル (open か F_SETFL) なら、ディスクまで書いて
+/// から戻る (Linux の generic_write_sync: IOCB_DSYNC は RWF_DSYNC と f_flags の O_DSYNC から。パイプやソケットの
+/// O_DSYNC は何もしない)。前は O_DSYNC / O_SYNC で開いても書き残したまま戻っていた
+fn write_sync(f: &FileRef, flags: u32, done: usize) {
+    if done == 0 || flags & SYNC_LATER != 0 {
+        return;
+    }
+    let dsync = {
+        let b = f.borrow();
+        b.flags & O_DSYNC != 0 && matches!(b.kind, Kind::Inode(..))
+    };
+    if flags & (RWF_DSYNC | RWF_SYNC) != 0 || dsync {
+        vfs::sync_all_wait();
+    }
+}
+
 /// write の中身。append: Some(true) で終わりに (RWF_APPEND)、Some(false) で O_APPEND でも位置に (RWF_NOAPPEND)。
 /// RWF_NOSIGNAL: 読み手のいないパイプでも SIGPIPE を送らない。RWF_DSYNC / SYNC: 書けたらディスクに書く。
 /// RWF_NOWAIT: パイプなら待たない (ふつうのファイルは rwf_check で EOPNOTSUPP)
@@ -689,9 +711,7 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             break;
         }
     }
-    if done > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-        vfs::sync_all_wait();
-    }
+    write_sync(&f, flags, done);
     Ok(done as i64)
 }
 
@@ -847,9 +867,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     {
         inotify::file_event(path, i, inotify::IN_MODIFY);
     }
-    if done > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-        vfs::sync_all_wait();
-    }
+    write_sync(&f, flags, done);
     Ok(done as i64)
 }
 
@@ -1006,7 +1024,7 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
             if len == 0 {
                 continue;
             }
-            match write_flags(fd, base, len, flags & !(RWF_DSYNC | RWF_SYNC), append) {
+            match write_flags(fd, base, len, flags | SYNC_LATER, append) {
                 Ok(n) => {
                     done += n as usize;
                     if (n as usize) < len {
@@ -1019,9 +1037,7 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
         }
         Ok(done)
     })?;
-    if done > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-        vfs::sync_all_wait();
-    }
+    write_sync(&f, flags, done);
     Ok(done as i64)
 }
 
@@ -1093,7 +1109,7 @@ pub fn pwritev(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
             if len == 0 {
                 continue;
             }
-            match pwrite_flags(fd, base, len, off + done as i64, flags & !(RWF_DSYNC | RWF_SYNC)) {
+            match pwrite_flags(fd, base, len, off + done as i64, flags | SYNC_LATER) {
                 Ok(n) => {
                     done += n as usize;
                     if (n as usize) < len {
@@ -1106,9 +1122,7 @@ pub fn pwritev(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
         }
         Ok(done)
     })?;
-    if done > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
-        vfs::sync_all_wait();
-    }
+    write_sync(&f, flags, done);
     Ok(done as i64)
 }
 

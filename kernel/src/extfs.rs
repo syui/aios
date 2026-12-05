@@ -1492,6 +1492,14 @@ impl ExtFs {
         freed
     }
 
+    /// まだディスクに書いていないブロック (メタデータと中身) と、いま書いているブロックのバイト数 (/proc/meminfo の
+    /// Dirty と Writeback)
+    pub fn dirty_bytes(&self) -> (u64, u64) {
+        let c = self.cache.borrow();
+        let b = self.bsize as u64;
+        ((c.dirty.len() + c.data.len()) as u64 * b, c.writeback.blocks() * b)
+    }
+
     /// /proc/ai/fs の、このファイルシステムの中の様子 (1 つの JSON のオブジェクト)
     pub fn stats_json(&self) -> alloc::string::String {
         let _e = fs_lock();
@@ -6598,6 +6606,11 @@ impl Inode for ExtInode {
     fn fs_stats(&self) -> Option<String> {
         let _e = fs_lock();
         Some(self.fs.stats_json())
+    }
+
+    fn fs_dirty(&self) -> (u64, u64) {
+        let _e = fs_lock();
+        self.fs.dirty_bytes()
     }
 
     fn statfs(&self) -> [u8; 120] {

@@ -1482,8 +1482,8 @@ Linux は、どのデータをどのロックが守るかをコメントに書�
 
 前は ext4 の書き出し (ジャーナルへのコミットと、もとの場所への書きこみ) を、大きなロックを持ったまま virtio-blk の
 終わりを回って待っていた。ディスクがおそい (HDD) と、`fsync` 1 回のあいだ、ほかの CPU のシステムコールもみんな止まる。
-いまは眠ってよいところ (`fsync` / `fdatasync` / `syncfs` / `sync` / `RWF_SYNC` / `RWF_DSYNC` / reboot。システムコールの
-いちばん上だけ: `proc::flush_sleepable`) からの書き出しは `ExtFs::flush_sleeping` で、書くものを先に写してから、大きなロックを
+いまは眠ってよいところ (`fsync` / `fdatasync` / `syncfs` / `sync` / `RWF_SYNC` / `RWF_DSYNC` / `O_DSYNC` と `O_SYNC` の
+write / reboot。システムコールのいちばん上だけ: `proc::flush_sleepable`) からの書き出しは `ExtFs::flush_sleeping` で、書くものを先に写してから、大きなロックを
 はなして眠って書く (`block::write_wait`)。そのあいだもほかのプロセスは同じファイルシステムを読み書きできる。決まりは:
 
 - **同じときの写し**: 書くデータのページと、ジャーナルに入れるメタ (inode、ディレクトリ、ビットマップ、グループ記述子、
@@ -1515,6 +1515,12 @@ journal has data」と言った (こわれてはいない: 再生すればよい
 s_start) を書いてから ext4 のスーパーブロックに回復の印を立てていたので、そのあいだで切れたもの。印を先に立てる順にした
 (切れても「印があってジャーナルが空」: e2fsck も aios のマウントもだまって印を消す。Linux はマウントしているあいだずっと
 印を立てておく)。
+`O_DSYNC` と `O_SYNC` (open か F_SETFL) で開いたファイルへの write / pwrite / writev / pwritev も、書けたらディスクまで書いて
+から戻る (sysfile::write_sync。Linux の generic_write_sync。writev はおわりに 1 度)。前は `RWF_DSYNC` のときだけで、`O_DSYNC`
+で開いても書き残したまま戻っていた。`/proc/meminfo` の `Dirty` と `Writeback` も出す (前はいつも 0。ext4 の書いていない
+ブロックと、いま書いているブロック: vfs::dirty_bytes が、マウントしているファイルシステムに 1 度ずつ聞く)。
+`test/osync.c` (1 MiB 書いて Dirty が増えるか) で Linux 7.4-rc5 と 8 行のうち 6 行同じ (ちがう 2 行は setfl-sync)。
+
 `test/fsyncstall.c` は、`fsync` を回すあいだに別のプロセスのシステムコール (大きなロックを取る `uname`) が何 ms
 止まったかを測る。おそいディスクのまねは `AIOS_DISK_OPTS=throttling.iops-write=N bin/run.sh` (QEMU のドライブの引数に足す)。
 1 秒に 50 回書けるディスクで 10 秒: 前は `uname` が 109 回しか通らなかった (いちばん長く止まったのは 374 ms) のが、

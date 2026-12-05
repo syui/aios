@@ -439,9 +439,10 @@ impl ProcInode {
                 let total = ram_size() / 1024;
                 let free = crate::kalloc::nfree() * PGSIZE / 1024;
                 let (st, sf) = crate::swap::totals();
+                let (dirty, writeback) = crate::vfs::dirty_bytes();
                 format!(
                     // Buffers から下は、Linux の道具 (free、vmstat、top、psutil) が読む行。aios にない区分は 0
-                    "MemTotal:     {:8} kB\nMemFree:      {:8} kB\nMemAvailable: {:8} kB\nBuffers:      {:8} kB\nCached:       {:8} kB\nSwapCached:   {:8} kB\nActive:       {:8} kB\nInactive:     {:8} kB\nShmem:        {:8} kB\nSlab:         {:8} kB\nSReclaimable: {:8} kB\nSwapTotal:    {:8} kB\nSwapFree:     {:8} kB\nDirty:        {:8} kB\nPageTables:   {:8} kB\n",
+                    "MemTotal:     {:8} kB\nMemFree:      {:8} kB\nMemAvailable: {:8} kB\nBuffers:      {:8} kB\nCached:       {:8} kB\nSwapCached:   {:8} kB\nActive:       {:8} kB\nInactive:     {:8} kB\nShmem:        {:8} kB\nSlab:         {:8} kB\nSReclaimable: {:8} kB\nSwapTotal:    {:8} kB\nSwapFree:     {:8} kB\nDirty:        {:8} kB\nWriteback:    {:8} kB\nPageTables:   {:8} kB\n",
                     total,
                     free,
                     free + crate::vm::cached_pages() * PGSIZE / 1024,
@@ -455,7 +456,8 @@ impl ProcInode {
                     0,
                     st * PGSIZE / 1024,
                     sf * PGSIZE / 1024,
-                    0,
+                    dirty / 1024,
+                    writeback / 1024,
                     crate::vm::table_pages() * PGSIZE / 1024
                 )
             }

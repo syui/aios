@@ -272,6 +272,11 @@ pub trait Inode {
     fn fs_stats(&self) -> Option<String> {
         None
     }
+    /// まだディスクに書いていないもの (バイト) と、いま書いているもの (/proc/meminfo の Dirty と Writeback。Linux の
+    /// NR_FILE_DIRTY と NR_WRITEBACK)。ディスクに書かないもの (tmpfs など) は (0, 0)
+    fn fs_dirty(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// ファイルの大きさの上限 (Linux の s_maxbytes。fallocate の EFBIG、sendfile の EOVERFLOW)。既定は
     /// MAX_LFS_FILESIZE (tmpfs、パイプなど)
     fn max_bytes(&self) -> u64 {
@@ -1651,8 +1656,8 @@ pub fn sync_all() {
     sync_roots();
 }
 
-/// マウントしているファイルシステムの根に sync (書き出し) をたのむ
-fn sync_roots() {
+/// マウントしているファイルシステムの根 (どの namespace のものも。同じものが何度も入っていることがある)
+fn all_roots() -> Vec<InodeRef> {
     let mut roots: Vec<InodeRef> = ROOT.get().iter().cloned().collect();
     let mut tables = alloc::vec![init_mnt()];
     tables.extend(ALL_MNT.get().iter().filter_map(|w| w.upgrade()));
@@ -1660,7 +1665,27 @@ fn sync_roots() {
         roots.extend(t.top.borrow().iter().map(|m| m.root.clone()));
         roots.extend(t.list.borrow().iter().map(|m| m.root.clone()));
     }
-    for r in roots {
+    roots
+}
+
+/// まだディスクに書いていないものと、いま書いているもの (バイト。/proc/meminfo の Dirty と Writeback): マウントして
+/// いるファイルシステムごとに 1 度 (同じものの bind マウントや、ほかの namespace のものは数えなおさない)
+pub fn dirty_bytes() -> (u64, u64) {
+    let mut seen = alloc::collections::BTreeSet::new();
+    let (mut d, mut w) = (0, 0);
+    for r in all_roots() {
+        if seen.insert(r.id().0) {
+            let (a, b) = r.fs_dirty();
+            d += a;
+            w += b;
+        }
+    }
+    (d, w)
+}
+
+/// マウントしているファイルシステムの根に sync (書き出し) をたのむ
+fn sync_roots() {
+    for r in all_roots() {
         if let Err(e) = r.sync() {
             println!("sync: error {}", e);
         }
