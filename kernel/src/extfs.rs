@@ -4939,7 +4939,7 @@ impl ExtFs {
             })
         })?;
         let (ino, m, v) = ino;
-        let st = crate::file::Stat { dev: crate::vfs::st_dev(self.fs), ino: m.ino, mode: m.mode, nlink: m.nlink, uid: m.uid, gid: m.gid, rdev: m.rdev, size: m.size, blocks: m.blocks, atime: m.atime, mtime: m.mtime, ctime: m.ctime };
+        let st = crate::file::Stat { dev: crate::vfs::st_dev(self.fs), ino: m.ino, mode: m.mode, nlink: m.nlink, uid: m.uid, gid: m.gid, rdev: m.rdev, size: m.size, blocks: m.blocks, atime: m.atime, mtime: m.mtime, ctime: m.ctime, blksize: 4096 };
         Some((ExtInode::make(self, ino), st, v))
     }
 

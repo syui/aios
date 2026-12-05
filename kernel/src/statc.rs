@@ -101,7 +101,7 @@ fn stat_words(st: &Stat) -> [u64; 9] {
 
 // [lockless]
 fn words_stat(w: &[u64]) -> Stat {
-    Stat { dev: udev(w[3] & 0xffff_ffff), ino: w[0], mode: w[1] as u32, nlink: (w[1] >> 32) as u32, uid: w[2] as u32, gid: (w[2] >> 32) as u32, rdev: udev(w[3] >> 32), size: w[4], blocks: w[5], mtime: w[6], ctime: w[7], atime: w[8] }
+    Stat { dev: udev(w[3] & 0xffff_ffff), ino: w[0], mode: w[1] as u32, nlink: (w[1] >> 32) as u32, uid: w[2] as u32, gid: (w[2] >> 32) as u32, rdev: udev(w[3] >> 32), size: w[4], blocks: w[5], mtime: w[6], ctime: w[7], atime: w[8], blksize: 4096 }
 }
 
 #[repr(align(64))]

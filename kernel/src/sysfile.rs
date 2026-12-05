@@ -1465,6 +1465,11 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             // WRITE_FILE、AppArmor の open) は作ったあとに: だめなら作ったものは残る (Linux と同じ)。返すのは開いたファイルに
             // 覚えるもの (lsm_deny)
             let lsm_deny = crate::security::file_open(&crate::security::FileOpen { path: &full, flags: flags as u32, dir: false, ouid: ino.meta().uid, how: crate::security::How::Created, dev: false })?;
+            // 開いた口ごとのもの (FUSE の OPEN)
+            let ino = match ino.open_file(flags as u32) {
+                Some(r) => r?,
+                None => ino,
+            };
             inotify::file_event(&full, &ino, inotify::IN_OPEN);
             let f = file::new(Kind::Inode(ino, full), file_flags(flags));
             rw_hint_forget(&f.borrow());
@@ -1571,6 +1576,11 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             None
         }
     };
+    // 開いた口ごとのもの (Linux の f_op->open: FUSE の OPEN / OPENDIR と fh)
+    let ino = match kind.is_none().then(|| ino.open_file(flags as u32)).flatten() {
+        Some(r) => r?,
+        None => ino,
+    };
     if kind.is_none() {
         inotify::file_event(&full, &ino, inotify::IN_OPEN);
         // 切りつめたことは開いたあとに (Linux の do_open: vfs_open の fsnotify_open、それから handle_truncate)
@@ -1597,10 +1607,22 @@ pub fn close(fd: u64) -> R {
     }
     // 閉じたもの (最後の参照なら OpenFile も) は、表を変え終わってから落とす
     let old = p.set(fd as usize, None);
+    // 閉じるたびに (Linux の filp_close の f_op->flush: FUSE の FLUSH。その答えが close の答え)
+    let r = flush_closed(old.as_ref().map(|f| &f.file));
     drop(old);
     // 棚のもので、マウントが変わる前のもの (もう開きなおせない) を捨てる
     file::shelf_prune(p);
-    Ok(0)
+    r.map(|_| 0)
+}
+
+/// fd の表から外したファイルを、落とす前に (Linux の filp_close の f_op->flush: FUSE の FLUSH。close、dup2 / dup3、
+/// close_range)
+fn flush_closed(f: Option<&FileRef>) -> Result<(), i64> {
+    let ino = match f.map(|f| f.borrow().kind.clone()) {
+        Some(Kind::Inode(i, _)) if i.sleeps() => Some(i),
+        _ => None,
+    };
+    ino.map_or(Ok(()), |i| i.flush())
 }
 
 pub fn lseek(fd: u64, off: i64, whence: u64) -> R {
@@ -1637,6 +1659,7 @@ pub fn register_fd_link(f: fn(&str, &str) -> Option<file::FileRef>) {
 pub fn fstat(fd: u64, st: usize) -> R {
     let f = file_of(fd)?;
     lsm_fd(PathOp::Getattr, fd)?;
+    refresh(&f)?;
     let s = f.borrow().stat();
     out(st, &s.to_bytes())?;
     Ok(0)
@@ -1662,12 +1685,22 @@ pub fn newfstatat(dirfd: i64, pathp: usize, st: usize, flags: u64) -> R {
         r => r?,
     };
     lsm_at(PathOp::Getattr, dirfd, pathp, flags)?;
+    ino.getattr()?;
     let s = Stat::of_inode(&ino);
     out(st, &s.to_bytes())?;
     if learn && ino.fast_stat() {
         crate::statc::learn(&path, follow, &ino, mgtime(&ino));
     }
     Ok(0)
+}
+
+/// 開いたファイルの属性を stat の前に新しく (FUSE の GETATTR: vfs::Inode::getattr)
+fn refresh(f: &FileRef) -> Result<(), i64> {
+    let ino = match &f.borrow().kind {
+        Kind::Inode(i, _) => Some(i.clone()),
+        _ => None,
+    };
+    ino.map_or(Ok(()), |i| i.getattr())
 }
 
 /// statx(2): newfstatat と同じものを struct statx で
@@ -1697,21 +1730,23 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
         return Err(-ENOENT);
     }
     let of_file = |f: &FileRef| {
+        refresh(f)?;
         let b = f.borrow();
         let mg = matches!(&b.kind, Kind::Inode(i, _) if mgtime(i));
-        (b.stat(), mg, b.mount())
+        Ok::<_, i64>((b.stat(), mg, b.mount()))
     };
     let (s, mg, mnt) = if path.is_empty() {
         if dirfd == AT_FDCWD {
             let (full, i) = vfs::lookup("", &proc::current().files().cwd.clone(), true)?;
+            i.getattr()?;
             (Stat::of_inode(&i), mgtime(&i), vfs::mount_of(&full))
         } else {
-            of_file(&file_of(dirfd as u64)?)
+            of_file(&file_of(dirfd as u64)?)?
         }
     } else if flags & AT_SYMLINK_NOFOLLOW == 0
         && let Some(f) = fd_link(&path)
     {
-        of_file(&f)
+        of_file(&f)?
     } else {
         // 大きなロックなしの statx の覚えに (statc.rs。newfstatat と同じ)
         let (learn, follow) = (dirfd == AT_FDCWD || path.starts_with('/'), flags & AT_SYMLINK_NOFOLLOW == 0);
@@ -1723,6 +1758,7 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
             r => r?,
         };
         lsm_at(PathOp::Getattr, dirfd, pathp, flags & AT_SYMLINK_NOFOLLOW)?;
+        i.getattr()?;
         let (s, mg) = (Stat::of_inode(&i), mgtime(&i));
         out(buf, &s.to_statx(mask, mg, vfs::mount_of(&full)))?;
         if learn && i.fast_stat() {
@@ -1739,6 +1775,10 @@ pub fn faccessat(dirfd: i64, pathp: usize, mode: u64, flags: u64) -> R {
     const AT_EACCESS: u64 = 0x200;
     let ino = at(dirfd, pathp, flags & AT_SYMLINK_NOFOLLOW)?;
     let want = (mode & 7) as u32;
+    // サーバーが決めるもの (FUSE の ACCESS: F_OK も聞く)
+    if let Some(r) = ino.access(want) {
+        return r.map(|_| 0);
+    }
     let (c, real) = (cred::current(), flags & AT_EACCESS == 0);
     if want != 0 && !c.may(&ino.meta(), want, real) {
         crate::why::perm(&ino.meta(), want, c, real);
@@ -1782,7 +1822,21 @@ pub fn getdents64(fd: u64, buf: usize, len: usize) -> R {
         return Err(-EBADF);
     }
     let mut v = Vec::new();
-    let r = f.borrow_mut().getdents(&mut v, len);
+    // 答えを待って眠るもの (FUSE の READDIR): 開いたファイルを借りずに
+    let own = match &f.borrow().kind {
+        Kind::Inode(i, _) if i.sleeps() && i.meta().is_dir() => Some(i.clone()),
+        _ => None,
+    };
+    let r = match own {
+        Some(i) => {
+            let pos = f.borrow().offset as u64;
+            match i.getdents(pos, len, &mut v) {
+                Some(r) => r.map(|next| f.borrow_mut().offset = next as usize),
+                None => f.borrow_mut().getdents(&mut v, len),
+            }
+        }
+        None => f.borrow_mut().getdents(&mut v, len),
+    };
     // 読んだディレクトリの atime (Linux の iterate_dir: 消されたもの (ENOENT) とディレクトリでないもののほか、
     // 入れ物が小さい (EINVAL) ときも)
     // (開いたファイルを借りたまま書かない: ext4 は書き出しで眠ることがある)
@@ -2711,15 +2765,19 @@ pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
 
 pub fn statfs(pathp: usize, buf: usize) -> R {
     let ino = at(AT_FDCWD, pathp, 0)?;
-    out(buf, &ino.statfs())?;
+    out(buf, &ino.try_statfs()?)?;
     Ok(0)
 }
 
 pub fn fstatfs(fd: u64, buf: usize) -> R {
     let f = file_of(fd)?;
-    let b = match &f.borrow().kind {
-        Kind::Inode(i, _) => i.statfs(),
-        _ => vfs::root().statfs(),
+    let ino = match &f.borrow().kind {
+        Kind::Inode(i, _) => Some(i.clone()),
+        _ => None,
+    };
+    let b = match ino {
+        Some(i) => i.try_statfs()?,
+        None => vfs::root().statfs(),
     };
     out(buf, &b)?;
     Ok(0)
@@ -2741,7 +2799,10 @@ pub fn dup3(old: u64, new: u64, flags: u64) -> R {
         return Err(-EBADF);
     }
     let f = file_of(old)?;
+    let prev = proc::current().files().get(new as u64).cloned();
     proc::current().files().put_at(new, f, flags & O_CLOEXEC != 0)?;
+    // 閉じたものの FLUSH (答えは見ない: Linux の do_dup2)
+    let _ = flush_closed(prev.as_ref());
     Ok(new as i64)
 }
 
@@ -3306,6 +3367,16 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
             return out(arg, &(n.min(i32::MAX as usize) as i32).to_le_bytes()).map(|_| 0);
         }
     }
+    // ファイルシステムが自分で (Linux の f_op->unlocked_ioctl: FUSE の IOCTL)
+    let ino = match &f.borrow().kind {
+        Kind::Inode(i, _) => Some(i.clone()),
+        _ => None,
+    };
+    if let Some(i) = ino
+        && let Some(r) = i.ioctl(req, arg)
+    {
+        return r;
+    }
     let (tty, master) = match &f.borrow().kind {
         Kind::Tty(t) => (t.clone(), false),
         Kind::PtyMaster(t) => (t.clone(), true),
@@ -3355,7 +3426,11 @@ pub fn chdir(pathp: usize) -> R {
     if !ino.meta().is_dir() {
         return Err(-ENOTDIR);
     }
-    cred::current().check(&ino.meta(), PX)?;
+    // サーバーが決めるもの (Linux の MAY_CHDIR: FUSE の ACCESS)
+    match ino.access(PX) {
+        Some(r) => r?,
+        None => cred::current().check(&ino.meta(), PX)?,
+    }
     files.set_cwd_at(full, Some(ino));
     Ok(0)
 }
@@ -3814,6 +3889,9 @@ pub fn fchdir(fd: u64) -> R {
         Kind::Inode(i, p) if i.meta().is_dir() => (p.clone(), i.clone()),
         _ => return Err(-ENOTDIR),
     };
+    if let Some(r) = ino.access(PX) {
+        r?;
+    }
     proc::current().files().set_cwd_at(path, Some(ino));
     Ok(0)
 }
@@ -4067,6 +4145,7 @@ pub fn close_range(first: u64, last: u64, flags: u64) -> R {
     }
     let files = p.files();
     let except = flags & EXCEPT != 0;
+    let mut closed = Vec::new();
     for i in (0..files.fds.len()).rev() {
         if (first..=last).contains(&i) == except {
             continue;
@@ -4075,8 +4154,12 @@ pub fn close_range(first: u64, last: u64, flags: u64) -> R {
         if flags & CLOEXEC != 0 {
             f.cloexec = true;
         } else if flags & CLOEXEC_ONLY == 0 || f.cloexec {
-            files.set(i, None);
+            closed.extend(files.set(i, None));
         }
+    }
+    // 閉じたものの FLUSH (表を変え終わってから。答えは見ない)
+    for f in &closed {
+        let _ = flush_closed(Some(&f.file));
     }
     Ok(0)
 }
@@ -4241,6 +4324,15 @@ pub fn getxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     let name = xattr_name(namep)?;
     let ino = xattr_target(fd, dirfd, pathp, at_flags, false)?;
     xattr_permission(&ino, &name, false)?;
+    // 大きさのままファイルシステムに聞くもの (FUSE の GETXATTR: ERANGE もサーバーが)
+    if let Some(r) = ino.getxattr_sized(&name, size.min(XATTR_SIZE_MAX)) {
+        let (n, v) = r?;
+        if size == 0 {
+            return Ok(n as i64);
+        }
+        out(value, &v)?;
+        return Ok(v.len() as i64);
+    }
     let mut v = ino.getxattr(&name)?;
     // ファイルの capability は見せる形に (Linux の cap_inode_getsecurity)
     if name == crate::cred::FCAPS {
@@ -4260,6 +4352,14 @@ pub fn getxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
 /// listxattr、llistxattr、flistxattr、listxattrat: 名前を 0 で区切って。trusted.* は CAP_SYS_ADMIN のときだけ
 pub fn listxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, list: usize, size: usize) -> R {
     let ino = xattr_target(fd, dirfd, pathp, at_flags, false)?;
+    if let Some(r) = ino.listxattr_sized(size.min(XATTR_LIST_MAX)) {
+        let (n, v) = r?;
+        if size == 0 {
+            return Ok(n as i64);
+        }
+        out(list, &v)?;
+        return Ok(v.len() as i64);
+    }
     let admin = cred::current().capable_noaudit(cred::CAP_SYS_ADMIN);
     let mut b = Vec::new();
     for n in ino.listxattr()? {

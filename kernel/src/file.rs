@@ -1086,7 +1086,7 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
             let inode = {
                 let b = f.borrow();
                 match &b.kind {
-                    Kind::Inode(ino, path) if ino.page_cacheable() => Some((ino.clone(), path.clone())),
+                    Kind::Inode(ino, path) if ino.page_cacheable() || ino.sleeps() => Some((ino.clone(), path.clone())),
                     _ => None,
                 }
             };
@@ -1138,6 +1138,10 @@ fn read_inode_file(f: &FileRef, ino: &InodeRef, path: &str, dst: &mut [u8]) -> R
 pub static IO_RETRIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn read_sleepable(ino: &InodeRef, off: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    // 答えを待って眠るもの (FUSE): 借りずに、そのまま
+    if !ino.page_cacheable() {
+        return ino.read_at(off, dst);
+    }
     for _ in 0..8 {
         match proc::io_sleepable(|| crate::vm::read_cached(ino, off, dst)) {
             Err(e) if e == -crate::vfs::ERETRY => {
@@ -1167,8 +1171,38 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
     match stream {
         Some((Kind::PipeRead(_), _)) => Err(-EBADF),
         Some((k, nonblock)) => write_stream(&k, src, nonblock || dontwait),
-        None => f.borrow_mut().write_append(src, append),
+        None => {
+            // 答えを待って眠るもの (FUSE): 借りたまま眠らない
+            let sleepy = match &f.borrow().kind {
+                Kind::Inode(ino, path) if ino.sleeps() => Some((ino.clone(), path.clone())),
+                _ => None,
+            };
+            match sleepy {
+                Some((ino, path)) => write_sleepy(f, &ino, &path, src, append),
+                None => f.borrow_mut().write_append(src, append),
+            }
+        }
     }
+}
+
+/// 眠る inode に書く (OpenFile::write_append と同じ決まりで、開いたファイルを借りずに)
+fn write_sleepy(f: &FileRef, ino: &InodeRef, path: &str, src: &[u8], append: Option<bool>) -> Result<usize, i64> {
+    if src.is_empty() {
+        return Ok(0);
+    }
+    let (flags, off, nonotify) = {
+        let b = f.borrow();
+        (b.flags, b.offset, b.nonotify)
+    };
+    let off = if append.unwrap_or(flags & O_APPEND != 0) { ino.meta().size as usize } else { off };
+    let src = &src[..vfs::fsize_write(ino, off, src.len())?];
+    vfs::drop_privs(ino)?;
+    let n = ino.write_at(off, src)?;
+    f.borrow_mut().offset = off + n;
+    if !nonotify {
+        crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_MODIFY);
+    }
+    Ok(n)
 }
 
 fn read_stream(k: &Kind, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
@@ -1215,11 +1249,13 @@ pub struct Stat {
     pub atime: u64,
     pub mtime: u64,
     pub ctime: u64,
+    /// st_blksize (ほとんど 4096。FUSE はサーバーの答え)
+    pub blksize: u32,
 }
 
 impl Stat {
     pub fn of_inode(i: &InodeRef) -> Stat {
-        Stat::of_meta(&i.meta(), i.id().0)
+        Stat { blksize: i.blksize(), ..Stat::of_meta(&i.meta(), i.id().0) }
     }
 
     /// fs はファイルシステムの番号 (InodeRef::id の .0。st_dev になる)
@@ -1238,12 +1274,13 @@ impl Stat {
             atime: m.atime,
             mtime: m.mtime,
             ctime: m.ctime,
+            blksize: 4096,
         }
     }
 
     /// ファイルシステムのないもの (anon_inode の dev。ソケットとパイプは呼ぶほうが dev を)
     pub fn dev(mode: u32, rdev: u64) -> Stat {
-        Stat { dev: vfs::encode_dev(vfs::ANON_DEV), ino: 0, mode, nlink: 1, uid: 0, gid: 0, rdev, size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0 }
+        Stat { dev: vfs::encode_dev(vfs::ANON_DEV), ino: 0, mode, nlink: 1, uid: 0, gid: 0, rdev, size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0, blksize: 4096 }
     }
 
     /// st_dev をカーネルの形 (major << 20 | minor) に (fdinfo の sdev)
@@ -1264,7 +1301,7 @@ impl Stat {
         b[28..32].copy_from_slice(&crate::ns::show_gid(self.gid).to_le_bytes());
         b[32..40].copy_from_slice(&self.rdev.to_le_bytes());
         b[48..56].copy_from_slice(&self.size.to_le_bytes());
-        b[56..60].copy_from_slice(&4096u32.to_le_bytes()); // st_blksize
+        b[56..60].copy_from_slice(&self.blksize.to_le_bytes()); // st_blksize
         b[64..72].copy_from_slice(&self.blocks.to_le_bytes()); // st_blocks
         let times = [(72, self.atime), (88, self.mtime), (104, self.ctime)];
         for (off, ns) in times {
@@ -1295,7 +1332,7 @@ impl Stat {
         b[8..16].copy_from_slice(&(if mnt.1 { ATTR_MOUNT_ROOT } else { 0 }).to_le_bytes());
         b[56..64].copy_from_slice(&ATTR_MOUNT_ROOT.to_le_bytes());
         b[144..152].copy_from_slice(&(if unique { vfs::unique_mnt_id(mnt.0) } else { mnt.0 }).to_le_bytes());
-        b[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        b[4..8].copy_from_slice(&self.blksize.to_le_bytes());
         b[16..20].copy_from_slice(&self.nlink.to_le_bytes());
         b[20..24].copy_from_slice(&crate::ns::show_uid(self.uid).to_le_bytes());
         b[24..28].copy_from_slice(&crate::ns::show_gid(self.gid).to_le_bytes());

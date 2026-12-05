@@ -1085,6 +1085,31 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   O_TRUNC と truncate と ftruncate は fd で知らせない (Linux と同じ: fsnotify_change)、readdir は ACCESS。
   aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm。まだないもの: 許しを待つできごと (OPEN_PERM ほかと
   write の答え)、FID で知らせる形 (REPORT_FID ほか、作る・消す・名前を変えるできごと、root でない人の FID のグループ)
+- FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 209 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
+  fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も) の fd= にわたすと、その下のシステムコールが
+  要求 (fuse.h の 7.47 の形) になってサーバーに読まれる。マウントのオプション (fd、rootmode、user_id、group_id は要る、
+  default_permissions、allow_other、max_read、subtype。ほかと blksize は EINVAL、fd が /dev/fuse でなければ EINVAL、閉じて
+  いれば EBADF) と mountinfo の形は Linux と同じ。INIT はマウントのときに送って答えを待たず、ほかの要求は INIT の答えまで
+  待つ (SIGKILL でだけ起きる)。/dev/fuse の read は割りこみが先、入れ物が max(8192, 80 + max_write) より小さければ EINVAL、
+  入らない要求は待つ人に EIO、マウントの前は EPERM、切れたら ENODEV (read と readv は sysfile の 64 KiB ずつに分けない:
+  FileOps::readv)。write の決まり (短い、長さがちがう、error が正か -512 以下は EINVAL、知らない unique は ENOENT、形の
+  まちがいは書いた人に EINVAL で待つ人に EIO、割りこみの答えの ENOSYS と EAGAIN) と知らせ (INVAL_INODE、INVAL_ENTRY、
+  DELETE) も。待つのは 3 つの段 (どのシグナルでも起きて INTERRUPT を送る、SIGKILL でまだ読まれていなければ取りさげて
+  EINTR、あとは答えまで)。名前と属性は entry_valid と attr_valid のあいだ覚え (0 は覚えない、nodeid 0 の答えは「ない」を
+  覚える)、READ と READDIR と READLINK のあとの stat は GETATTR で聞きなおす (Linux の inval_mask の atime)。開いた口
+  ごとに OPEN / OPENDIR の fh (vfs::Inode::open_file が開いた口の inode を作る)、close のたびに FLUSH (その答えが close の
+  答え: Inode::flush。dup3 と close_range で閉じたものも。exit と exec の O_CLOEXEC では送らない)、最後の口で RELEASE (待たない)。読むのはページのキャッシュ (先読みは max_pages と max_read まで、
+  終わりより先は読まない、FOPEN_KEEP_CACHE でなければ開くときに捨てる) か FOPEN_DIRECT_IO、書くのはそのまま WRITE。
+  READDIR は getdents64 から (Inode::getdents)、ioctl は _IOC の大きさで (FIONREAD は VFS が)、getxattr / listxattr は
+  大きさのまま (ERANGE もサーバーが)、statfs は STATFS (Inode::try_statfs。ほかの人には種類だけ)、access(2) と chdir は
+  ACCESS (F_OK も)。allow_other がなければ、uid / gid がみなマウントした人のものでないプロセスは EACCES。
+  default_permissions がなければ mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。umount でどの
+  名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
+  これからは ENOTCONN)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)。st_blksize は
+  サーバーの答え (file::Stat の blksize)。ないもの: INIT で知らせる機能は aios が受けられるもの (ASYNC_READ、BIG_WRITES、
+  HAS_IOCTL_DIR、NO_OPEN_SUPPORT、PARALLEL_DIROPS、MAX_PAGES、NO_OPENDIR_SUPPORT) だけで、READDIRPLUS、WRITEBACK_CACHE、
+  POSIX_ACL、SPLICE、passthrough、io_uring はない。FORGET は送らない (マウントのあいだ覚える)、O_CREAT は CREATE でなく
+  MKNOD と OPEN、mmap の MAP_SHARED、POLL、NOTIFY_STORE / RETRIEVE、fuseblk と fusectl もない
 - perf の PERF_RECORD_MMAP / MMAP2 (test/perf4.c、Linux 7.4-rc3 と 11 行同じ): perf record が新しく写したライブラリを知る。
   attr.mmap か mmap2 なら実行できる写し、mmap_data なら読み書きのものも (MISC_MMAP_DATA の印)。きっかけは mmap (Linux の
   mmap_region の perf_event_mmap)、実行できなかったところを実行できるようにした mprotect (mprotect_fixup)、exec の

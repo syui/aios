@@ -51,6 +51,7 @@ mod inotify;
 mod exec;
 mod extfs;
 mod fanotify;
+mod fuse;
 mod fastdir;
 mod file;
 mod locks;
@@ -287,6 +288,9 @@ pub extern "C" fn kmain() -> ! {
     // clone3 の CLONE_INTO_CGROUP の行き先もそこで決める
     vfs::register_filesystem("cgroup", cgroup::mount_v1);
     vfs::register_filesystem("cgroup2", cgroup::mount);
+    // FUSE (/dev/fuse とマウント: fuse.rs)
+    vfs::register_filesystem("fuse", fuse::mount);
+    fuse::init();
     syscall::register_cgroup_fd(cgroup::into_cgroup);
     // fork とスレッドを作る前に pids.max を (cgroup v2 の pids controller)
     proc::register_fork_hook(cgroup::can_fork);

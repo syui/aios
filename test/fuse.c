@@ -1,0 +1,953 @@
+// FUSE のテスト (root で: test/ldiff.sh --root fuse /tmp)。libfuse を使わずに /dev/fuse の決まり (fuse.h の 7.x) を
+// 話す小さなサーバーを子で動かし、マウントして使う:
+//   /dev/fuse の read / write のエラー (マウントの前の EPERM、小さな入れ物、答えの形)、mount のオプションのエラー、
+//   INIT、LOOKUP と覚え (entry_valid、attr_valid、0 なら毎回、nodeid 0 の否定の覚え)、GETATTR、
+//   OPEN / READ / FLUSH / RELEASE (ページキャッシュと FOPEN_DIRECT_IO)、OPENDIR / READDIR / RELEASEDIR、READLINK、
+//   GETXATTR / LISTXATTR、IOCTL、STATFS、ACCESS、エラーの答え、ほかの人 (allow_other なし)、/proc/self/mountinfo、
+//   umount したあとの read の ENODEV、サーバーが止まったあとの ENOTCONN
+// 出すのは、それぞれのシステムコールの答えと、サーバーが受けとった要求 (受けとった順)。引数はマウントするところを
+// 作るディレクトリ
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+// ---- fuse.h (7.47) のうち使うもの ----
+enum {
+    LOOKUP = 1, FORGET = 2, GETATTR = 3, SETATTR = 4, READLINK = 5, OPEN = 14, READ = 15, WRITE = 16, STATFS = 17,
+    RELEASE = 18, FSYNC = 20, SETXATTR = 21, GETXATTR = 22, LISTXATTR = 23, FLUSH = 25, INIT = 26, OPENDIR = 27,
+    READDIR = 28, RELEASEDIR = 29, ACCESS = 34, INTERRUPT = 36, DESTROY = 38, IOCTL = 39, POLL = 40, BATCH_FORGET = 42,
+    READDIRPLUS = 44, LSEEK = 46, STATX = 52,
+};
+#define FOPEN_DIRECT_IO (1 << 0)
+#define FOPEN_KEEP_CACHE (1 << 1)
+
+struct in_header {
+    uint32_t len, opcode;
+    uint64_t unique, nodeid;
+    uint32_t uid, gid, pid;
+    uint16_t total_extlen, padding;
+};
+struct out_header {
+    uint32_t len;
+    int32_t error;
+    uint64_t unique;
+};
+struct fattr {
+    uint64_t ino, size, blocks, atime, mtime, ctime;
+    uint32_t atimensec, mtimensec, ctimensec, mode, nlink, uid, gid, rdev, blksize, flags;
+};
+struct entry_out {
+    uint64_t nodeid, generation, entry_valid, attr_valid;
+    uint32_t entry_valid_nsec, attr_valid_nsec;
+    struct fattr attr;
+};
+struct attr_out {
+    uint64_t attr_valid;
+    uint32_t attr_valid_nsec, dummy;
+    struct fattr attr;
+};
+struct getattr_in {
+    uint32_t getattr_flags, dummy;
+    uint64_t fh;
+};
+struct open_in {
+    uint32_t flags, open_flags;
+};
+struct open_out {
+    uint64_t fh;
+    uint32_t open_flags;
+    int32_t backing_id;
+};
+struct read_in {
+    uint64_t fh, offset;
+    uint32_t size, read_flags;
+    uint64_t lock_owner;
+    uint32_t flags, padding;
+};
+struct release_in {
+    uint64_t fh;
+    uint32_t flags, release_flags;
+    uint64_t lock_owner;
+};
+struct flush_in {
+    uint64_t fh;
+    uint32_t unused, padding;
+    uint64_t lock_owner;
+};
+struct getxattr_in {
+    uint32_t size, padding;
+};
+struct getxattr_out {
+    uint32_t size, padding;
+};
+struct access_in {
+    uint32_t mask, padding;
+};
+struct init_in {
+    uint32_t major, minor, max_readahead, flags, flags2, unused[11];
+};
+struct init_out {
+    uint32_t major, minor, max_readahead, flags;
+    uint16_t max_background, congestion_threshold;
+    uint32_t max_write, time_gran;
+    uint16_t max_pages, map_alignment;
+    uint32_t flags2, max_stack_depth;
+    uint16_t request_timeout, unused[11];
+};
+struct kstatfs {
+    uint64_t blocks, bfree, bavail, files, ffree;
+    uint32_t bsize, namelen, frsize, padding, spare[6];
+};
+struct ioctl_in {
+    uint64_t fh;
+    uint32_t flags, cmd;
+    uint64_t arg;
+    uint32_t in_size, out_size;
+};
+struct ioctl_out {
+    int32_t result;
+    uint32_t flags, in_iovs, out_iovs;
+};
+struct dirent_hdr {
+    uint64_t ino, off;
+    uint32_t namelen, type;
+};
+
+static const char *opname(uint32_t op) {
+    static const char *n[] = {
+        [LOOKUP] = "LOOKUP", [FORGET] = "FORGET", [GETATTR] = "GETATTR", [SETATTR] = "SETATTR", [READLINK] = "READLINK",
+        [OPEN] = "OPEN", [READ] = "READ", [WRITE] = "WRITE", [STATFS] = "STATFS", [RELEASE] = "RELEASE", [FSYNC] = "FSYNC",
+        [SETXATTR] = "SETXATTR", [GETXATTR] = "GETXATTR", [LISTXATTR] = "LISTXATTR", [FLUSH] = "FLUSH", [INIT] = "INIT",
+        [OPENDIR] = "OPENDIR", [READDIR] = "READDIR", [RELEASEDIR] = "RELEASEDIR", [ACCESS] = "ACCESS",
+        [INTERRUPT] = "INTERRUPT", [DESTROY] = "DESTROY", [IOCTL] = "IOCTL", [POLL] = "POLL", [BATCH_FORGET] = "BATCH_FORGET",
+        [READDIRPLUS] = "READDIRPLUS", [LSEEK] = "LSEEK", [STATX] = "STATX",
+    };
+    static char b[16];
+    if (op < sizeof n / sizeof n[0] && n[op])
+        return n[op];
+    snprintf(b, sizeof b, "op%u", op);
+    return b;
+}
+
+static const char *err(long r) {
+    static char b[64];
+    if (r >= 0) {
+        snprintf(b, sizeof b, "%ld", r);
+        return b;
+    }
+    switch (errno) {
+    case EINVAL: return "EINVAL";
+    case EPERM: return "EPERM";
+    case EBADF: return "EBADF";
+    case ENOENT: return "ENOENT";
+    case ENOTDIR: return "ENOTDIR";
+    case EIO: return "EIO";
+    case EACCES: return "EACCES";
+    case ENODATA: return "ENODATA";
+    case ERANGE: return "ERANGE";
+    case ENOTTY: return "ENOTTY";
+    case ENOTCONN: return "ENOTCONN";
+    case ENODEV: return "ENODEV";
+    case EAGAIN: return "EAGAIN";
+    case ENOSYS: return "ENOSYS";
+    case EROFS: return "EROFS";
+    case EISDIR: return "EISDIR";
+    case EBUSY: return "EBUSY";
+    case ECONNREFUSED: return "ECONNREFUSED";
+    case EOPNOTSUPP: return "EOPNOTSUPP";
+    }
+    snprintf(b, sizeof b, "errno %d", errno);
+    return b;
+}
+
+// ---- サーバーの受けた要求の記録 (親と子で分けあう) ----
+struct shared {
+    volatile int n;
+    volatile int barriers;
+    char line[512][200];
+};
+static struct shared *sh;
+
+static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logf_(const char *fmt, ...) {
+    if (sh->n >= 512)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(sh->line[sh->n], sizeof sh->line[0], fmt, ap);
+    va_end(ap);
+    __sync_synchronize();
+    sh->n++;
+}
+
+// ---- サーバーのファイル (決まったもの) ----
+struct node {
+    uint64_t id;
+    uint64_t parent;
+    const char *name;
+    uint32_t mode;
+    const char *data;
+    uint32_t size;
+    uint32_t valid; // entry_valid と attr_valid (秒)
+    uint32_t open_flags;
+    int open_err;
+};
+static char big[20000];
+static struct node nodes[] = {
+    {1, 0, "", 040755, NULL, 0, 100, 0, 0},
+    {2, 1, "hello", 0100644, "hello, fuse\n", 12, 100, 0, 0},
+    {3, 1, "big", 0100444, big, sizeof big, 100, FOPEN_DIRECT_IO, 0},
+    {4, 1, "dir", 040750, NULL, 0, 100, 0, 0},
+    {5, 4, "a", 0100600, "A\n", 2, 100, 0, 0},
+    {6, 1, "link", 0120777, "hello", 5, 100, 0, 0},
+    {7, 1, "eio", 0100644, "", 0, 100, 0, -EIO},
+    {8, 1, "vol", 0100644, "v\n", 2, 0, 0, 0},
+    {9, 1, "keep", 0100644, "kept\n", 5, 100, FOPEN_KEEP_CACHE, 0},
+};
+#define NNODES (int)(sizeof nodes / sizeof nodes[0])
+
+static struct node *node_of(uint64_t id) {
+    for (int i = 0; i < NNODES; i++)
+        if (nodes[i].id == id)
+            return &nodes[i];
+    return NULL;
+}
+
+static void fill_attr(struct fattr *a, struct node *n) {
+    memset(a, 0, sizeof *a);
+    a->ino = n->id;
+    a->size = (n->mode & S_IFMT) == S_IFDIR ? 4096 : n->size;
+    a->blocks = (a->size + 511) / 512;
+    a->atime = 1700000000;
+    a->mtime = 1700000100 + n->id;
+    a->ctime = 1700000200;
+    a->mode = n->mode;
+    a->nlink = (n->mode & S_IFMT) == S_IFDIR ? 2 : 1;
+    a->uid = 0;
+    a->gid = 0;
+    a->blksize = n->id == 3 ? 8192 : 0;
+}
+
+static int devfd;
+
+static void reply(uint64_t unique, int error, const void *data, size_t len) {
+    char buf[70000];
+    struct out_header *oh = (struct out_header *)buf;
+    oh->len = sizeof *oh + len;
+    oh->error = error;
+    oh->unique = unique;
+    if (len)
+        memcpy(buf + sizeof *oh, data, len);
+    if (write(devfd, buf, oh->len) < 0)
+        logf_("  reply write: %s", err(-1));
+}
+
+static const char *whom(struct in_header *h) {
+    if (h->pid == (uint32_t)getppid())
+        return "client";
+    if (h->pid == 0)
+        return "kernel";
+    return "other";
+}
+
+// 1 つの要求に答える。0 なら続ける、1 なら終わり
+static int serve_one(char *buf, ssize_t n) {
+    struct in_header *h = (struct in_header *)buf;
+    void *arg = buf + sizeof *h;
+    if (n < (ssize_t)sizeof *h || h->len != n) {
+        logf_("bad read %zd len %u", n, n >= (ssize_t)sizeof *h ? h->len : 0);
+        return 1;
+    }
+    struct node *nd = node_of(h->nodeid);
+    switch (h->opcode) {
+    case LOOKUP: {
+        const char *name = arg;
+        if (!strcmp(name, "__barrier")) {
+            sh->barriers++;
+            reply(h->unique, -ENOENT, NULL, 0);
+            return 0;
+        }
+        logf_("LOOKUP %llu %s (%s uid %u gid %u)", (unsigned long long)h->nodeid, name, whom(h), h->uid, h->gid);
+        if (!strcmp(name, "neg")) {
+            struct entry_out e = {0};
+            e.entry_valid = 100;
+            reply(h->unique, 0, &e, sizeof e);
+            return 0;
+        }
+        if (!strcmp(name, "short")) {
+            // 短すぎる答え (entry_out の半分): 書いた人に EINVAL、待っている人に EIO
+            struct entry_out e = {0};
+            reply(h->unique, 0, &e, sizeof e / 2);
+            return 0;
+        }
+        for (int i = 0; i < NNODES; i++)
+            if (nodes[i].parent == h->nodeid && !strcmp(nodes[i].name, name)) {
+                struct entry_out e = {0};
+                e.nodeid = nodes[i].id;
+                e.entry_valid = e.attr_valid = nodes[i].valid;
+                fill_attr(&e.attr, &nodes[i]);
+                reply(h->unique, 0, &e, sizeof e);
+                return 0;
+            }
+        reply(h->unique, -ENOENT, NULL, 0);
+        return 0;
+    }
+    case GETATTR: {
+        struct getattr_in *g = arg;
+        logf_("GETATTR %llu flags %u (%s)", (unsigned long long)h->nodeid, g->getattr_flags, whom(h));
+        if (!nd)
+            return reply(h->unique, -ENOENT, NULL, 0), 0;
+        struct attr_out a = {0};
+        a.attr_valid = nd->valid;
+        fill_attr(&a.attr, nd);
+        reply(h->unique, 0, &a, sizeof a);
+        return 0;
+    }
+    case OPEN:
+    case OPENDIR: {
+        struct open_in *o = arg;
+        logf_("%s %llu flags %#x open_flags %#x", opname(h->opcode), (unsigned long long)h->nodeid, o->flags, o->open_flags);
+        if (nd && nd->open_err)
+            return reply(h->unique, nd->open_err, NULL, 0), 0;
+        struct open_out r = {0};
+        r.fh = 1000 + h->nodeid;
+        r.open_flags = nd ? nd->open_flags : 0;
+        reply(h->unique, 0, &r, sizeof r);
+        return 0;
+    }
+    case READ: {
+        struct read_in *r = arg;
+        logf_("READ %llu fh %llu off %llu size %u flags %#x", (unsigned long long)h->nodeid, (unsigned long long)r->fh,
+              (unsigned long long)r->offset, r->size, r->flags);
+        if (!nd || !nd->data)
+            return reply(h->unique, -EIO, NULL, 0), 0;
+        size_t len = 0;
+        if (r->offset < nd->size)
+            len = nd->size - r->offset < r->size ? nd->size - r->offset : r->size;
+        reply(h->unique, 0, nd->data + (len ? r->offset : 0), len);
+        return 0;
+    }
+    case READDIR: {
+        struct read_in *r = arg;
+        logf_("READDIR %llu fh %llu off %llu size %u", (unsigned long long)h->nodeid, (unsigned long long)r->fh,
+              (unsigned long long)r->offset, r->size);
+        char out[65536];
+        size_t used = 0;
+        // . と .. のあとに中のもの (位置は 1 から)
+        const char *names[16];
+        uint64_t inos[16];
+        uint32_t types[16];
+        int k = 0;
+        names[k] = ".", inos[k] = h->nodeid, types[k++] = DT_DIR;
+        names[k] = "..", inos[k] = nd ? (nd->parent ? nd->parent : 1) : 1, types[k++] = DT_DIR;
+        for (int i = 0; i < NNODES; i++)
+            if (nodes[i].parent == h->nodeid && nodes[i].id != 1) {
+                names[k] = nodes[i].name;
+                inos[k] = nodes[i].id + 100;
+                types[k++] = (nodes[i].mode & S_IFMT) >> 12;
+            }
+        for (int i = (int)r->offset; i < k; i++) {
+            size_t nl = strlen(names[i]);
+            size_t rec = (sizeof(struct dirent_hdr) + nl + 7) & ~7UL;
+            if (used + rec > r->size || used + rec > sizeof out)
+                break;
+            struct dirent_hdr *d = (struct dirent_hdr *)(out + used);
+            memset(out + used, 0, rec);
+            d->ino = inos[i];
+            d->off = i + 1;
+            d->namelen = nl;
+            d->type = types[i];
+            memcpy(out + used + sizeof *d, names[i], nl);
+            used += rec;
+        }
+        reply(h->unique, 0, out, used);
+        return 0;
+    }
+    case RELEASE:
+    case RELEASEDIR: {
+        struct release_in *r = arg;
+        logf_("%s %llu fh %llu flags %#x release_flags %#x", opname(h->opcode), (unsigned long long)h->nodeid,
+              (unsigned long long)r->fh, r->flags, r->release_flags);
+        reply(h->unique, 0, NULL, 0);
+        return 0;
+    }
+    case FLUSH: {
+        struct flush_in *f = arg;
+        logf_("FLUSH %llu fh %llu (%s)", (unsigned long long)h->nodeid, (unsigned long long)f->fh, whom(h));
+        reply(h->unique, nd && nd->id == 9 ? -EIO : 0, NULL, 0);
+        return 0;
+    }
+    case READLINK:
+        logf_("READLINK %llu", (unsigned long long)h->nodeid);
+        if (!nd || (nd->mode & S_IFMT) != S_IFLNK)
+            return reply(h->unique, -EINVAL, NULL, 0), 0;
+        reply(h->unique, 0, nd->data, nd->size);
+        return 0;
+    case STATFS: {
+        logf_("STATFS %llu", (unsigned long long)h->nodeid);
+        struct kstatfs s = {0};
+        s.blocks = 1000, s.bfree = 600, s.bavail = 500, s.files = 50, s.ffree = 40, s.bsize = 4096, s.namelen = 200,
+        s.frsize = 1024;
+        reply(h->unique, 0, &s, sizeof s);
+        return 0;
+    }
+    case GETXATTR: {
+        struct getxattr_in *g = arg;
+        const char *name = (char *)arg + sizeof *g;
+        logf_("GETXATTR %llu %s size %u", (unsigned long long)h->nodeid, name, g->size);
+        if (h->nodeid != 2 || strcmp(name, "user.k"))
+            return reply(h->unique, -ENODATA, NULL, 0), 0;
+        if (g->size == 0) {
+            struct getxattr_out o = {2, 0};
+            return reply(h->unique, 0, &o, sizeof o), 0;
+        }
+        if (g->size < 2)
+            return reply(h->unique, -ERANGE, NULL, 0), 0;
+        reply(h->unique, 0, "v1", 2);
+        return 0;
+    }
+    case LISTXATTR: {
+        struct getxattr_in *g = arg;
+        logf_("LISTXATTR %llu size %u", (unsigned long long)h->nodeid, g->size);
+        static const char names[] = "user.k\0user.long\0";
+        if (g->size == 0) {
+            struct getxattr_out o = {sizeof names - 1, 0};
+            return reply(h->unique, 0, &o, sizeof o), 0;
+        }
+        reply(h->unique, 0, names, sizeof names - 1);
+        return 0;
+    }
+    case ACCESS: {
+        struct access_in *a = arg;
+        logf_("ACCESS %llu mask %u", (unsigned long long)h->nodeid, a->mask);
+        reply(h->unique, h->nodeid == 7 ? -EACCES : 0, NULL, 0);
+        return 0;
+    }
+    case IOCTL: {
+        struct ioctl_in *io = arg;
+        logf_("IOCTL %llu fh %llu cmd %#x flags %#x in %u out %u", (unsigned long long)h->nodeid, (unsigned long long)io->fh,
+              io->cmd, io->flags, io->in_size, io->out_size);
+        char out[sizeof(struct ioctl_out) + 64] = {0};
+        struct ioctl_out *o = (struct ioctl_out *)out;
+        if (io->cmd == _IOR('F', 1, uint64_t)) {
+            o->result = 0;
+            memcpy(out + sizeof *o, "ioctl-ok", 8);
+            reply(h->unique, 0, out, sizeof *o + 8);
+        } else if (io->cmd == _IOW('F', 2, uint32_t)) {
+            uint32_t v;
+            memcpy(&v, (char *)arg + sizeof *io, 4);
+            logf_("  ioctl in %u", v);
+            o->result = 7;
+            reply(h->unique, 0, out, sizeof *o);
+        } else if (io->cmd == _IO('F', 3)) {
+            o->result = 3;
+            reply(h->unique, 0, out, sizeof *o);
+        } else {
+            reply(h->unique, -ENOTTY, NULL, 0);
+        }
+        return 0;
+    }
+    case FORGET:
+    case BATCH_FORGET:
+        // 答えない。いつ来るかはキャッシュしだいなので出さない
+        return 0;
+    case INTERRUPT:
+        logf_("INTERRUPT");
+        return 0;
+    case DESTROY:
+        logf_("DESTROY");
+        reply(h->unique, 0, NULL, 0);
+        return 1;
+    default:
+        logf_("%s %llu (not handled)", opname(h->opcode), (unsigned long long)h->nodeid);
+        reply(h->unique, -ENOSYS, NULL, 0);
+        return 0;
+    }
+}
+
+// INIT を受けて答える (答えの形のエラーをたしかめてから)
+static int serve_init(char *buf, int checks) {
+    ssize_t n = read(devfd, buf, 1 << 20);
+    if (n < 0) {
+        logf_("init read: %s", err(n));
+        return -1;
+    }
+    struct in_header *h = (struct in_header *)buf;
+    struct init_in *in = (struct init_in *)(buf + sizeof *h);
+    logf_("INIT len %u unique %s nodeid %llu (%s) %u.%u max_readahead %u", h->len, h->unique ? "set" : "0",
+          (unsigned long long)h->nodeid, whom(h), in->major, in->minor, in->max_readahead);
+    if (checks) {
+        // 答えの形のまちがい
+        struct out_header oh = {sizeof oh, 0, h->unique};
+        logf_("  write 8 bytes: %s", err(write(devfd, &oh, 8)));
+        oh.len = 100;
+        logf_("  write len 100 but 16 bytes: %s", err(write(devfd, &oh, sizeof oh)));
+        oh.len = sizeof oh;
+        oh.unique = 0xdead00;
+        logf_("  write unknown unique: %s", err(write(devfd, &oh, sizeof oh)));
+        oh.unique = h->unique;
+        oh.error = 5;
+        logf_("  write error 5: %s", err(write(devfd, &oh, sizeof oh)));
+        oh.error = -600;
+        logf_("  write error -600: %s", err(write(devfd, &oh, sizeof oh)));
+        oh.error = 0;
+        oh.unique = 0;
+        logf_("  write notify 0 before init: %s", err(write(devfd, &oh, sizeof oh)));
+    }
+    struct init_out o = {0};
+    o.major = 7;
+    o.minor = 47;
+    o.max_readahead = in->max_readahead;
+    o.flags = 0;
+    o.max_write = 65536;
+    o.time_gran = 1;
+    reply(h->unique, 0, &o, sizeof o);
+    return 0;
+}
+
+static void server(int checks, int stop_after) {
+    static char buf[1 << 20];
+    if (serve_init(buf, checks) < 0)
+        _exit(1);
+    int served = 0;
+    for (;;) {
+        ssize_t n = read(devfd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            logf_("read: %s", err(n));
+            _exit(0);
+        }
+        if (serve_one(buf, n))
+            _exit(0);
+        if (stop_after && ++served >= stop_after) {
+            logf_("server stops");
+            _exit(0);
+        }
+    }
+}
+
+// ---- 親 (つかう人) ----
+static char mnt[300];
+static int shown;
+
+// サーバーが受けとった要求を出す (先に __barrier を引き、それまでに出た要求をみなサーバーに読ませる)
+static void show(void) {
+    char p[400];
+    struct stat st;
+    int b = sh->barriers;
+    snprintf(p, sizeof p, "%s/__barrier", mnt);
+    stat(p, &st);
+    for (int i = 0; i < 100 && sh->barriers == b; i++)
+        usleep(10000);
+    __sync_synchronize();
+    for (; shown < sh->n; shown++)
+        printf("  srv: %s\n", sh->line[shown]);
+}
+
+static const char *at(const char *name) {
+    static char p[2][400];
+    static int k;
+    k ^= 1;
+    snprintf(p[k], sizeof p[k], "%s%s%s", mnt, *name ? "/" : "", name);
+    return p[k];
+}
+
+static void pstat(const char *what, const char *name) {
+    struct stat st;
+    int r = lstat(at(name), &st);
+    if (r < 0) {
+        printf("%s: %s\n", what, err(r));
+        return;
+    }
+    printf("%s: mode %o nlink %lu uid %u size %lld blocks %lld blksize %ld ino %llu mtime %lld\n", what, st.st_mode,
+           (unsigned long)st.st_nlink, st.st_uid, (long long)st.st_size, (long long)st.st_blocks, (long)st.st_blksize,
+           (unsigned long long)st.st_ino, (long long)st.st_mtime);
+}
+
+static void mountinfo(void) {
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    char line[1024];
+    while (f && fgets(line, sizeof line, f)) {
+        char *sp = strchr(line, ' ');
+        if (!sp)
+            continue;
+        // 5 つめの欄がマウント先
+        char *q = line;
+        for (int i = 0; i < 4 && q; i++)
+            q = strchr(q + 1, ' ');
+        if (!q || strncmp(q + 1, mnt, strlen(mnt)) || q[1 + strlen(mnt)] != ' ')
+            continue;
+        char *opts = strchr(q + 1 + strlen(mnt) + 1, ' ');
+        char *dash = strstr(line, " - ");
+        printf("mountinfo: mnt opts %.*s, %s", opts ? (int)(strcspn(q + 1 + strlen(mnt) + 1, " ")) : 0,
+               q + 1 + strlen(mnt) + 1, dash ? dash + 3 : "?\n");
+    }
+    if (f)
+        fclose(f);
+}
+
+static pid_t start(int fd, int checks, int stop_after) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        devfd = fd;
+        server(checks, stop_after);
+        _exit(0);
+    }
+    return pid;
+}
+
+static void wait_server(pid_t pid) {
+    int st;
+    for (int i = 0; i < 300; i++) {
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            printf("server exit %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+            return;
+        }
+        usleep(10000);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &st, 0);
+    printf("server killed\n");
+}
+
+static void readall(const char *name, size_t chunk, int direct_show) {
+    int fd = open(at(name), O_RDONLY);
+    if (fd < 0) {
+        printf("open %s: %s\n", name, err(fd));
+        return;
+    }
+    char buf[30000];
+    size_t total = 0;
+    int reads = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf + total, chunk);
+        reads++;
+        if (n <= 0) {
+            if (n < 0)
+                printf("read %s: %s\n", name, err(n));
+            break;
+        }
+        total += n;
+        if (total + chunk > sizeof buf)
+            break;
+    }
+    unsigned sum = 0;
+    for (size_t i = 0; i < total; i++)
+        sum = sum * 31 + (unsigned char)buf[i];
+    if (direct_show)
+        printf("read %s: %zu bytes in %d reads: %.*s", name, total, reads, (int)total, buf);
+    else
+        printf("read %s: %zu bytes in %d reads, sum %08x\n", name, total, reads, sum);
+    printf("close %s: %s\n", name, err(close(fd)));
+}
+
+static void listdir(const char *name, size_t bufsize) {
+    int fd = open(at(name), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) {
+        printf("opendir %s: %s\n", name, err(fd));
+        return;
+    }
+    char buf[65536];
+    for (;;) {
+        long n = syscall(SYS_getdents64, fd, buf, bufsize);
+        printf("getdents %s (%zu): %s", name, bufsize, err(n));
+        if (n <= 0) {
+            printf("\n");
+            break;
+        }
+        for (long o = 0; o < n;) {
+            struct {
+                uint64_t ino;
+                int64_t off;
+                unsigned short reclen;
+                unsigned char type;
+                char name[];
+            } *d = (void *)(buf + o);
+            printf(" [%s ino %llu off %lld type %u]", d->name, (unsigned long long)d->ino, (long long)d->off, d->type);
+            o += d->reclen;
+        }
+        printf("\n");
+    }
+    printf("close dir %s: %s\n", name, err(close(fd)));
+}
+
+int main(int argc, char **argv) {
+    const char *base = argc > 1 ? argv[1] : "/tmp";
+    snprintf(mnt, sizeof mnt, "%s/fuse-mnt", base);
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = 'a' + i % 26;
+    sh = mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    umount2(mnt, MNT_DETACH);
+    rmdir(mnt);
+    mkdir(mnt, 0755);
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    // ---- /dev/fuse ----
+    struct stat dst;
+    if (stat("/dev/fuse", &dst) == 0)
+        printf("/dev/fuse: mode %o rdev %u:%u\n", dst.st_mode, major(dst.st_rdev), minor(dst.st_rdev));
+    else
+        printf("/dev/fuse: %s\n", err(-1));
+    int fd = open("/dev/fuse", O_RDWR);
+    if (fd < 0) {
+        printf("open /dev/fuse: %s\n", err(fd));
+        return 1;
+    }
+    char small[16];
+    printf("read before mount: %s\n", err(read(fd, small, sizeof small)));
+    printf("write before mount: %s\n", err(write(fd, small, sizeof small)));
+    int ofl = fcntl(fd, F_GETFL);
+    printf("fcntl getfl: %#x\n", ofl);
+
+    // ---- mount のオプション ----
+    char opts[256];
+    int regular = open("/proc/self/stat", O_RDONLY);
+    struct {
+        const char *what;
+        const char *fmt;
+        int fdv;
+    } bad[] = {
+        {"no fd", "rootmode=40000,user_id=0,group_id=0", -1},
+        {"no rootmode", "fd=%d,user_id=0,group_id=0", fd},
+        {"no user_id", "fd=%d,rootmode=40000,group_id=0", fd},
+        {"no group_id", "fd=%d,rootmode=40000,user_id=0", fd},
+        {"fd not fuse", "fd=%d,rootmode=40000,user_id=0,group_id=0", regular},
+        {"fd closed", "fd=%d,rootmode=40000,user_id=0,group_id=0", 999},
+        {"bad rootmode", "fd=%d,rootmode=170000,user_id=0,group_id=0", fd},
+        {"unknown option", "fd=%d,rootmode=40000,user_id=0,group_id=0,colour=red", fd},
+        {"blksize", "fd=%d,rootmode=40000,user_id=0,group_id=0,blksize=4096", fd},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        snprintf(opts, sizeof opts, bad[i].fmt, bad[i].fdv);
+        printf("mount %s: %s\n", bad[i].what, err(mount("fusetest", mnt, "fuse", 0, opts)));
+    }
+    close(regular);
+
+    // ---- マウント ----
+    snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0,max_read=16384", fd);
+    printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", MS_NOSUID | MS_NODEV, opts)));
+    printf("read small buffer: %s\n", err(read(fd, small, sizeof small)));
+    char mid[8191];
+    printf("read 8191 buffer: %s\n", err(read(fd, mid, sizeof mid)));
+    snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+    char mnt2[320];
+    snprintf(mnt2, sizeof mnt2, "%s/fuse-mnt2", base);
+    mkdir(mnt2, 0755);
+    pid_t srv = start(fd, 1, 0);
+    close(fd);
+    mountinfo();
+    show();
+
+    printf("== root\n");
+    pstat("stat root", "");
+    pstat("stat root again", "");
+    show();
+
+    printf("== lookup\n");
+    pstat("stat hello", "hello");
+    pstat("stat hello again", "hello");
+    pstat("stat big", "big");
+    pstat("stat missing", "missing");
+    pstat("stat missing again", "missing");
+    pstat("stat neg", "neg");
+    pstat("stat neg again", "neg");
+    pstat("stat short", "short");
+    pstat("stat vol", "vol");
+    pstat("stat vol again", "vol");
+    pstat("stat dir/a", "dir/a");
+    pstat("stat hello/x", "hello/x");
+    show();
+
+    printf("== read\n");
+    readall("hello", 100, 1);
+    show();
+    readall("hello", 100, 1);
+    show();
+    readall("big", 7000, 0);
+    show();
+    readall("keep", 100, 1);
+    readall("keep", 100, 1);
+    show();
+    {
+        int a = open(at("hello"), O_RDONLY);
+        int b = dup(a);
+        printf("close dup: %s\n", err(close(b)));
+        show();
+        char c[4];
+        printf("pread 7: %s\n", err(pread(a, c, 4, 7)));
+        printf("close: %s\n", err(close(a)));
+        show();
+    }
+    {
+        int k = open(at("keep"), O_RDONLY);
+        printf("close keep (flush EIO): %s\n", err(close(k)));
+        show();
+    }
+    printf("open eio: %s\n", err(open(at("eio"), O_RDONLY)));
+    {
+        int w = open(at("hello"), O_WRONLY);
+        printf("open hello wronly: %s", w >= 0 ? "ok" : err(w));
+        printf(" close %s\n", err(close(w)));
+        int a = open(at("dir/a"), O_RDONLY);
+        printf("open dir/a: %s", a >= 0 ? "ok" : err(a));
+        printf(" close %s\n", err(close(a)));
+    }
+    show();
+
+    printf("== readdir\n");
+    listdir("", 4096);
+    show();
+    listdir("dir", 200);
+    show();
+
+    printf("== readlink\n");
+    {
+        char l[64];
+        ssize_t n = readlink(at("link"), l, sizeof l);
+        printf("readlink: %s %.*s\n", err(n), n > 0 ? (int)n : 0, l);
+        n = readlink(at("link"), l, sizeof l);
+        printf("readlink again: %s %.*s\n", err(n), n > 0 ? (int)n : 0, l);
+        pstat("stat through link", "link");
+        struct stat st;
+        printf("stat follow link: %s\n", err(stat(at("link"), &st)));
+    }
+    show();
+
+    printf("== xattr\n");
+    {
+        char v[64];
+        ssize_t n = getxattr(at("hello"), "user.k", NULL, 0);
+        printf("getxattr size: %s\n", err(n));
+        n = getxattr(at("hello"), "user.k", v, sizeof v);
+        printf("getxattr: %s %.*s\n", err(n), n > 0 ? (int)n : 0, v);
+        n = getxattr(at("hello"), "user.k", v, 1);
+        printf("getxattr small: %s\n", err(n));
+        n = getxattr(at("hello"), "user.none", v, sizeof v);
+        printf("getxattr none: %s\n", err(n));
+        n = listxattr(at("hello"), v, sizeof v);
+        printf("listxattr: %s", err(n));
+        for (ssize_t i = 0; i < n; i += strlen(v + i) + 1)
+            printf(" %s", v + i);
+        printf("\n");
+        n = listxattr(at("hello"), NULL, 0);
+        printf("listxattr size: %s\n", err(n));
+        n = setxattr(at("hello"), "user.k", "x", 1, 0);
+        printf("setxattr: %s\n", err(n));
+    }
+    show();
+
+    printf("== ioctl\n");
+    {
+        int f = open(at("hello"), O_RDONLY);
+        char out[8] = {0};
+        printf("ioctl IOR: %s %.8s\n", err(ioctl(f, _IOR('F', 1, uint64_t), out)), out);
+        uint32_t v = 42;
+        printf("ioctl IOW: %s\n", err(ioctl(f, _IOW('F', 2, uint32_t), &v)));
+        printf("ioctl IO: %s\n", err(ioctl(f, _IO('F', 3))));
+        printf("ioctl unknown: %s\n", err(ioctl(f, _IO('F', 9))));
+        v = 0;
+        printf("ioctl FIONREAD: %s %u\n", err(ioctl(f, FIONREAD, &v)), v);
+        close(f);
+    }
+    show();
+
+    printf("== statfs and access\n");
+    {
+        struct statfs s;
+        int r = statfs(mnt, &s);
+        printf("statfs: %s type %#lx bsize %ld blocks %llu bfree %llu bavail %llu files %llu ffree %llu namelen %ld frsize %ld\n",
+               err(r), (long)s.f_type, (long)s.f_bsize, (unsigned long long)s.f_blocks, (unsigned long long)s.f_bfree,
+               (unsigned long long)s.f_bavail, (unsigned long long)s.f_files, (unsigned long long)s.f_ffree, (long)s.f_namelen,
+               (long)s.f_frsize);
+        printf("access hello R_OK: %s\n", err(access(at("hello"), R_OK)));
+        printf("access hello F_OK: %s\n", err(access(at("hello"), F_OK)));
+        printf("access eio X_OK: %s\n", err(access(at("eio"), X_OK)));
+        printf("chdir dir: %s\n", err(chdir(at("dir"))));
+        printf("chdir back: %s\n", err(chdir("/")));
+    }
+    show();
+
+    printf("== writes\n");
+    printf("mkdir: %s\n", err(mkdir(at("newdir"), 0755)));
+    printf("unlink hello: %s\n", err(unlink(at("hello"))));
+    printf("chmod hello: %s\n", err(chmod(at("hello"), 0600)));
+    show();
+
+    printf("== other user\n");
+    {
+        pid_t c = fork();
+        if (c == 0) {
+            if (setgid(65534) || setuid(65534))
+                _exit(9);
+            struct stat st;
+            printf("other stat root: %s\n", err(stat(mnt, &st)));
+            printf("other stat hello: %s\n", err(stat(at("hello"), &st)));
+            printf("other open hello: %s\n", err(open(at("hello"), O_RDONLY)));
+            struct statfs s;
+            int r = statfs(mnt, &s);
+            printf("other statfs: %s type %#lx blocks %llu\n", err(r), (long)s.f_type, (unsigned long long)s.f_blocks);
+            _exit(0);
+        }
+        int st;
+        waitpid(c, &st, 0);
+    }
+    show();
+
+    printf("== second mount of the same connection\n");
+    {
+        // 同じ /dev/fuse の口でもう 1 つ (Linux 7.4 は同じつながりを 2 つめのところにもマウントする)
+        int f2 = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", f2);
+        printf("mount fresh fd elsewhere then umount: %s", err(mount("fusetest2", mnt2, "fuse", 0, opts)));
+        printf(" / %s\n", err(umount2(mnt2, MNT_DETACH)));
+        close(f2);
+    }
+
+    printf("== umount\n");
+    printf("umount: %s\n", err(umount2(mnt, 0)));
+    wait_server(srv);
+    __sync_synchronize();
+    for (; shown < sh->n; shown++)
+        printf("  srv: %s\n", sh->line[shown]);
+
+    printf("== server goes away\n");
+    fd = open("/dev/fuse", O_RDWR);
+    snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+    printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+    srv = start(fd, 0, 1);
+    close(fd);
+    pstat("stat hello", "hello");
+    wait_server(srv);
+    pstat("stat hello after", "hello");
+    pstat("stat root after", "");
+    printf("open after: %s\n", err(open(at("big"), O_RDONLY)));
+    {
+        struct statfs s;
+        printf("statfs after: %s\n", err(statfs(mnt, &s)));
+    }
+    printf("umount: %s\n", err(umount2(mnt, 0)));
+    __sync_synchronize();
+    for (; shown < sh->n; shown++)
+        printf("  srv: %s\n", sh->line[shown]);
+    rmdir(mnt);
+    rmdir(mnt2);
+    return 0;
+}

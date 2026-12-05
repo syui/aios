@@ -358,6 +358,53 @@ pub trait Inode {
         }
         Ok(())
     }
+    // ---- 呼ぶと眠るもの (FUSE: 答えはサーバーから。fuse.rs) ----
+    /// 読み書きで眠る (BKL を持ったまま RefCell を借りない道で: file::read_opt、sysfile::pread)
+    fn sleeps(&self) -> bool {
+        false
+    }
+    /// open で開いた口ごとの inode を作る (Linux の f_op->open: FUSE の OPEN と fh)。None はそのまま
+    fn open_file(&self, _flags: u32) -> Option<Result<InodeRef, i64>> {
+        None
+    }
+    /// close のたびに (Linux の f_op->flush: FUSE の FLUSH)。答えが close の答え
+    fn flush(&self) -> Result<(), i64> {
+        Ok(())
+    }
+    /// stat の前に属性を新しくする (Linux の i_op->getattr: FUSE の GETATTR)
+    fn getattr(&self) -> Result<(), i64> {
+        Ok(())
+    }
+    /// stat の st_blksize
+    fn blksize(&self) -> u32 {
+        4096
+    }
+    /// access(2) と chdir の許し (Linux の FUSE の ACCESS)。None はふつうに mode で
+    fn access(&self, _mask: u32) -> Option<Result<(), i64>> {
+        None
+    }
+    /// getdents64 を自分で (pos から max バイトまで linux_dirent64 を out に。答えは次の位置)。None はふつうに readdir で
+    fn getdents(&self, _pos: u64, _max: usize, _out: &mut Vec<u8>) -> Option<Result<u64, i64>> {
+        None
+    }
+    /// ioctl を自分で (Linux の f_op->unlocked_ioctl: FUSE の IOCTL)。None はふつうに
+    fn ioctl(&self, _cmd: u64, _arg: usize) -> Option<Result<i64, i64>> {
+        None
+    }
+    /// getxattr(2) を size のまま聞く ((全体の大きさ, 中身))。None はふつうに getxattr で
+    fn getxattr_sized(&self, _name: &str, _size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        None
+    }
+    /// listxattr(2) を size のまま聞く ((全体の大きさ, 0 で区切った名前))。None はふつうに listxattr で
+    fn listxattr_sized(&self, _size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        None
+    }
+    /// statfs(2) と fstatfs(2) (失敗するもの: FUSE の STATFS)。statfs は失敗しないもの (mountinfo、statx も見る)
+    fn try_statfs(&self) -> Result<[u8; 120], i64> {
+        Ok(self.statfs())
+    }
+    /// マウントがどの名前空間からもなくなった (Linux の kill_sb: FUSE はつながりを切る)
+    fn unmounted(&self) {}
 }
 
 /// カーネルの中だけの戻り値: ディスクを眠って待つあいだにファイルシステムが書きかえられたので、読みを
@@ -757,6 +804,11 @@ pub fn mount_nodev(name: &str) -> Result<InodeRef, i64> {
 
 /// mount_nodev に data (オプション) をわたして
 pub fn mount_nodev_data(name: &str, data: &str) -> Result<InodeRef, i64> {
+    // fuse.NAME は fuse (NAME はサーバーの名前: Linux の FS_HAS_SUBTYPE)
+    let name = match name.split_once('.') {
+        Some(("fuse", sub)) if !sub.is_empty() => "fuse",
+        _ => name,
+    };
     let f = FILESYSTEMS.lock().iter().find(|(n, _)| *n == name).map(|&(_, f)| f).ok_or(-ENODEV)?;
     f(data)
 }
@@ -1168,12 +1220,15 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     let gone = l.remove(i);
     EXPIRING.lock().retain(|&m| m != gone.id);
     let mut was_ro = gone.ro;
+    let mut roots = alloc::vec![gone.root.clone()];
     if detach {
         let t = gone.target.clone();
         let mut k = i;
         while k < l.len() {
             if under(&l[k].target, &t) {
-                was_ro |= l.remove(k).ro;
+                let m = l.remove(k);
+                was_ro |= m.ro;
+                roots.push(m.root.clone());
             } else {
                 k += 1;
             }
@@ -1187,6 +1242,13 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     names_changed();
     // 閉じたファイルの棚 (file::Shelf) に、外したものの inode が残らないように
     crate::file::shelf_flush_all();
+    // どこにもマウントしていないファイルシステムに知らせる (Linux の deactivate_super と kill_sb: FUSE は切る)
+    let left: alloc::collections::BTreeSet<usize> = all_roots().iter().map(|r| r.id().0).collect();
+    for r in roots {
+        if !left.contains(&r.id().0) {
+            r.unmounted();
+        }
+    }
     Ok(())
 }
 

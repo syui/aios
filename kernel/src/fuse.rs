@@ -1,0 +1,1783 @@
+// FUSE (Linux の fs/fuse): ふつうのプログラム (サーバー) がファイルシステムを作る。/dev/fuse (10, 229) を開いた口を
+// mount(2) の fd= にわたすと、そのマウントの下のシステムコールが要求 (fuse.h の 7.47 の形) になってサーバーに読まれ、
+// サーバーが書いた答えで返る (libfuse、fuser (mcpfs)、sshfs ...)。
+// - /dev/fuse の read: 要求を 1 つ (割りこみ (INTERRUPT) が先)。マウントの前は EPERM、入れ物が max(8192, 80 + max_write)
+//   より小さければ EINVAL、要求がなければ眠る (O_NONBLOCK なら EAGAIN)。切れたら (umount、/dev/fuse の口がみな閉じた) ENODEV
+// - write: 答え 1 つ (out_header と中身)。形のまちがいは EINVAL (待っている人には EIO)、知らない unique は ENOENT、
+//   unique 0 は知らせ (INVAL_INODE、INVAL_ENTRY、DELETE)
+// - INIT はマウントのときに送り (答えを待たない)、ほかの要求は INIT の答えまで待つ
+// - 名前と属性は答えの entry_valid / attr_valid のあいだ覚える (0 なら毎回聞く。nodeid 0 の答えは「ない」を覚える)。
+//   読んだもの (READ、READDIR、READLINK) の atime は古くなるので、次の stat は GETATTR で聞きなおす
+// - 開く (OPEN / OPENDIR) と fh: 開いた口ごとの inode (Handle) が持ち、最後の口が閉じたら RELEASE (待たない)。close の
+//   たびに FLUSH (その答えが close の答え)
+// - 読む: FOPEN_DIRECT_IO なら頼まれた大きさで、ほかはページ (4096) でキャッシュ (開くとき FOPEN_KEEP_CACHE でなければ
+//   捨てる)。書く: そのまま WRITE (キャッシュのそのところは捨てる)
+// - allow_other がなければ、マウントした人 (user_id / group_id) のほかは EACCES。default_permissions がなければ mode を
+//   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)
+// - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)
+// aios のちがい (doc/aios.md): INIT で知らせる機能は aios が受けられるものだけ (READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、
+// SPLICE、passthrough ... はなし)。FORGET は送らない (マウントのあいだ inode を覚えたまま)。O_CREAT は CREATE でなく
+// MKNOD と OPEN。mmap は写せない (ENODEV)
+use crate::file::{FileOps, Kind};
+use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::rc::{Rc, Weak};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::cell::{Cell, RefCell};
+
+const ENOENT: i64 = 2;
+const EINTR: i64 = 4;
+const EIO: i64 = 5;
+const EAGAIN: i64 = 11;
+const EACCES: i64 = 13;
+const EFAULT: i64 = 14;
+const ENODEV: i64 = 19;
+const ENOTTY: i64 = 25;
+const ENAMETOOLONG: i64 = 36;
+const ENOSYS: i64 = 38;
+const EOPNOTSUPP: i64 = 95;
+const ECONNABORTED: i64 = 103;
+const ENOTCONN: i64 = 107;
+const ECONNREFUSED: i64 = 111;
+const EPERM: i64 = 1;
+
+/// /dev/fuse (Linux の misc の FUSE_MINOR)
+const MAJOR: u32 = 10;
+const MINOR: u32 = 229;
+const SUPER_MAGIC: u64 = 0x6573_5546;
+const ROOT_ID: u64 = 1;
+const KERNEL_VERSION: u32 = 7;
+const KERNEL_MINOR: u32 = 47;
+const MIN_READ_BUFFER: usize = 8192;
+const IN_HEADER: usize = 40;
+const OUT_HEADER: usize = 16;
+const WRITE_IN: usize = 40;
+const PAGE: usize = 4096;
+/// 1 つの要求で運ぶページの数 (Linux の FUSE_DEFAULT_MAX_PAGES_PER_REQ) と、INIT の max_pages の上限 (fuse_max_pages_limit)
+const DEFAULT_MAX_PAGES: u32 = 32;
+const MAX_PAGES_LIMIT: u32 = 256;
+/// 先読み (Linux の bdi の ra_pages: VM_READAHEAD_PAGES。INIT の max_readahead)
+const READAHEAD: usize = 128 * 1024;
+/// 名前の長さの上限 (Linux の FUSE_NAME_MAX)
+const NAME_MAX: usize = 4095;
+
+// 要求 (opcode)
+const LOOKUP: u32 = 1;
+const GETATTR: u32 = 3;
+const SETATTR: u32 = 4;
+const READLINK: u32 = 5;
+const SYMLINK: u32 = 6;
+const MKNOD: u32 = 8;
+const MKDIR: u32 = 9;
+const UNLINK: u32 = 10;
+const RMDIR: u32 = 11;
+const RENAME: u32 = 12;
+const LINK: u32 = 13;
+const OPEN: u32 = 14;
+const READ: u32 = 15;
+const WRITE: u32 = 16;
+const STATFS: u32 = 17;
+const RELEASE: u32 = 18;
+const FSYNC: u32 = 20;
+const SETXATTR: u32 = 21;
+const GETXATTR: u32 = 22;
+const LISTXATTR: u32 = 23;
+const REMOVEXATTR: u32 = 24;
+const FLUSH: u32 = 25;
+const INIT: u32 = 26;
+const OPENDIR: u32 = 27;
+const READDIR: u32 = 28;
+const RELEASEDIR: u32 = 29;
+const ACCESS: u32 = 34;
+const INTERRUPT: u32 = 36;
+const IOCTL: u32 = 39;
+
+// INIT の機能の印
+const ASYNC_READ: u64 = 1 << 0;
+const BIG_WRITES: u64 = 1 << 5;
+const HAS_IOCTL_DIR: u64 = 1 << 11;
+const NO_OPEN_SUPPORT: u64 = 1 << 17;
+const PARALLEL_DIROPS: u64 = 1 << 18;
+const MAX_PAGES: u64 = 1 << 22;
+const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
+const INIT_EXT: u64 = 1 << 30;
+/// aios が受けられる機能 (Linux 7.4 の fuse_new_init はもっと多い: READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL ...)
+const INIT_FLAGS: u64 = ASYNC_READ | BIG_WRITES | HAS_IOCTL_DIR | NO_OPEN_SUPPORT | PARALLEL_DIROPS | MAX_PAGES | NO_OPENDIR_SUPPORT | INIT_EXT;
+
+// OPEN の答えの印
+const FOPEN_DIRECT_IO: u32 = 1 << 0;
+const FOPEN_KEEP_CACHE: u32 = 1 << 1;
+const FOPEN_NOFLUSH: u32 = 1 << 5;
+
+// SETATTR の valid
+const FATTR_MODE: u32 = 1 << 0;
+const FATTR_UID: u32 = 1 << 1;
+const FATTR_GID: u32 = 1 << 2;
+const FATTR_SIZE: u32 = 1 << 3;
+const FATTR_ATIME: u32 = 1 << 4;
+const FATTR_MTIME: u32 = 1 << 5;
+const FATTR_FH: u32 = 1 << 6;
+
+const IOCTL_RETRY: u32 = 1 << 2;
+const IOCTL_DIR: u32 = 1 << 4;
+const GETATTR_FH: u32 = 1 << 0;
+/// INTERRUPT の unique の印 (要求の unique はいつも偶数)
+const INT_REQ_BIT: u64 = 1;
+
+// サーバーが「ない」と答えたもの (ENOSYS: 二度と聞かない。Linux の fc->no_*)
+const NO_OPEN: u32 = 1 << 0;
+const NO_OPENDIR: u32 = 1 << 1;
+const NO_FLUSH: u32 = 1 << 2;
+const NO_ACCESS: u32 = 1 << 3;
+const NO_GETXATTR: u32 = 1 << 4;
+const NO_SETXATTR: u32 = 1 << 5;
+const NO_LISTXATTR: u32 = 1 << 6;
+const NO_REMOVEXATTR: u32 = 1 << 7;
+const NO_INTERRUPT: u32 = 1 << 8;
+const NO_FSYNC: u32 = 1 << 9;
+
+// open の印
+const O_LARGEFILE: u32 = 0o400000;
+const O_CREAT: u32 = 0o100;
+const O_EXCL: u32 = 0o200;
+const O_NOCTTY: u32 = 0o400;
+const O_TRUNC: u32 = 0o1000;
+const O_CLOEXEC: u32 = 0o2000000;
+
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+fn put32(v: &mut Vec<u8>, x: u32) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+fn put64(v: &mut Vec<u8>, x: u64) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+/// 名前を 0 で終わる形に
+fn cname(name: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(name.len() + 1);
+    v.extend_from_slice(name.as_bytes());
+    v.push(0);
+    v
+}
+
+fn now() -> u64 {
+    crate::timer::uptime_ns()
+}
+
+/// 答えの有効な時間 (秒と ns) の期限 (起動からの ns)。0 秒は覚えない (Linux の fuse_time_to_jiffies)
+fn until(sec: u64, nsec: u32) -> u64 {
+    if sec == 0 && nsec == 0 {
+        return 0;
+    }
+    now().saturating_add(sec.saturating_mul(1_000_000_000)).saturating_add(nsec.min(999_999_999) as u64)
+}
+
+fn fresh(t: u64) -> bool {
+    t != 0 && now() < t
+}
+
+/// 開いてよい種類 (Linux の fuse_valid_type)
+fn valid_type(m: u32) -> bool {
+    matches!(m & S_IFMT, vfs::S_IFREG | vfs::S_IFDIR | vfs::S_IFLNK | vfs::S_IFCHR | vfs::S_IFBLK | vfs::S_IFIFO | vfs::S_IFSOCK)
+}
+
+/// 答えの属性 (struct fuse_attr、88 バイト) がおかしい (Linux の fuse_invalid_attr)
+fn invalid_attr(a: &[u8]) -> bool {
+    !valid_type(u32_at(a, 60)) || u64_at(a, 8) > i64::MAX as u64
+}
+
+/// struct fuse_attr から Meta (種類 ty は inode を作ったときのまま: Linux の fuse_change_attributes)
+fn attr_meta(a: &[u8], ty: u32) -> Meta {
+    let t = |s: usize, n: usize| u64_at(a, s).saturating_mul(1_000_000_000).saturating_add(u32_at(a, n).min(999_999_999) as u64);
+    Meta {
+        ino: u64_at(a, 0),
+        size: u64_at(a, 8),
+        blocks: u64_at(a, 16),
+        atime: t(24, 48),
+        mtime: t(32, 52),
+        ctime: t(40, 56),
+        mode: ty | (u32_at(a, 60) & 0o7777),
+        nlink: u32_at(a, 64),
+        uid: u32_at(a, 68),
+        gid: u32_at(a, 72),
+        rdev: u32_at(a, 76) as u64,
+    }
+}
+
+// ---- 要求とつながり ----
+
+const PENDING: u8 = 0;
+const SENT: u8 = 1;
+const DONE: u8 = 2;
+
+/// だれの名前で送るか
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// INIT の答えを待ち、呼んだ人の fsuid / fsgid / pid をつける
+    Normal,
+    /// 待たない (Linux の args.force: FLUSH)
+    Force,
+    /// 待たず、だれでもない (uid、gid、pid が 0。Linux の nocreds: INIT、RELEASE)
+    NoCreds,
+}
+
+struct Req {
+    unique: u64,
+    msg: Vec<u8>,
+    /// 答えの中身の大きさ (argvar なら、それより短くてよい: Linux の out_argvar)
+    out: usize,
+    argvar: bool,
+    state: Cell<u8>,
+    /// 待っている人がシグナルを受けた (読まれたら INTERRUPT を)
+    interrupted: Cell<bool>,
+    answer: RefCell<Option<Result<Vec<u8>, i64>>>,
+    /// 待つ人のいない要求 (INIT、RELEASE): 答えたら (切れても) 呼ぶ
+    end: Option<fn(&Rc<Conn>, Result<Vec<u8>, i64>)>,
+}
+
+fn req_chan(r: &Rc<Req>) -> usize {
+    Rc::as_ptr(r) as usize
+}
+
+/// 1 つのつながり (Linux の fuse_conn と fuse_chan: マウントと /dev/fuse の口が分けあう)
+pub struct Conn {
+    /// ファイルシステムの番号 (InodeRef::id の .0)
+    fs: usize,
+    st: RefCell<St>,
+}
+
+struct St {
+    connected: bool,
+    initialized: bool,
+    /// INIT がうまくいかなかった (ECONNREFUSED)
+    conn_error: bool,
+    max_write: u32,
+    max_read: u32,
+    max_pages: u32,
+    user_id: u32,
+    group_id: u32,
+    allow_other: bool,
+    default_permissions: bool,
+    ioctl_dir: bool,
+    no: u32,
+    reqctr: u64,
+    pending: VecDeque<Rc<Req>>,
+    processing: BTreeMap<u64, Rc<Req>>,
+    interrupts: VecDeque<Rc<Req>>,
+    nodes: BTreeMap<u64, Weak<Node>>,
+    root: Weak<Node>,
+    /// /dev/fuse の開いた口の数 (0 になったら切る)
+    devs: usize,
+    /// 状態が変わるたびに増える (epoll の EPOLLET)
+    generation: u64,
+}
+
+impl Conn {
+    /// /dev/fuse を読む人が眠るところ
+    fn chan(&self) -> usize {
+        self as *const Conn as usize
+    }
+
+    /// INIT の答えを待つ人が眠るところ
+    fn init_chan(&self) -> usize {
+        self.chan() + 1
+    }
+
+    fn kick(&self) {
+        self.st.borrow_mut().generation += 1;
+        crate::proc::wakeup(self.chan());
+        crate::proc::poll_wake(self.chan());
+    }
+
+    fn limits(&self) -> (usize, usize, usize) {
+        let st = self.st.borrow();
+        (st.max_read as usize, st.max_write as usize, st.max_pages as usize)
+    }
+
+    fn has(&self, no: u32) -> bool {
+        self.st.borrow().no & no == 0
+    }
+
+    fn set_no(&self, no: u32) {
+        self.st.borrow_mut().no |= no;
+    }
+
+    /// いまのプロセスが使ってよいか (Linux の fuse_allow_current_process: allow_other がなければ、uid と gid が
+    /// みな user_id / group_id の人だけ)
+    fn allowed(&self) -> bool {
+        let st = self.st.borrow();
+        if st.allow_other {
+            return true;
+        }
+        let c = crate::cred::current();
+        let (u, g) = (st.user_id, st.group_id);
+        c.euid == u && c.suid == u && c.uid == u && c.egid == g && c.sgid == g && c.gid == g
+    }
+
+    fn root(&self) -> Option<Rc<Node>> {
+        self.st.borrow().root.upgrade()
+    }
+
+    /// 要求を作る (まだ並べない)。Normal は INIT の答えまで待つ (Linux の fuse_get_req: SIGKILL でだけ起きる)
+    #[allow(clippy::too_many_arguments)]
+    fn make(&self, op: u32, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How, end: Option<fn(&Rc<Conn>, Result<Vec<u8>, i64>)>) -> Result<Rc<Req>, i64> {
+        if how == How::Normal {
+            loop {
+                {
+                    let st = self.st.borrow();
+                    if st.initialized || !st.connected {
+                        if !st.connected {
+                            return Err(-ENOTCONN);
+                        }
+                        if st.conn_error {
+                            return Err(-ECONNREFUSED);
+                        }
+                        break;
+                    }
+                }
+                crate::proc::sleep_killable(self.init_chan())?;
+            }
+        } else if !self.st.borrow().connected {
+            return Err(-ENOTCONN);
+        }
+        let unique = {
+            let mut st = self.st.borrow_mut();
+            st.reqctr += 2;
+            st.reqctr
+        };
+        let len = IN_HEADER + args.iter().map(|a| a.len()).sum::<usize>();
+        let (uid, gid, pid) = match how {
+            How::NoCreds => (0, 0, 0),
+            _ => {
+                let c = crate::cred::current();
+                (c.fsuid, c.fsgid, crate::proc::current().pid)
+            }
+        };
+        let mut msg = Vec::with_capacity(len);
+        put32(&mut msg, len as u32);
+        put32(&mut msg, op);
+        put64(&mut msg, unique);
+        put64(&mut msg, nodeid);
+        put32(&mut msg, uid);
+        put32(&mut msg, gid);
+        put32(&mut msg, pid);
+        put32(&mut msg, 0);
+        for a in args {
+            msg.extend_from_slice(a);
+        }
+        Ok(Rc::new(Req { unique, msg, out, argvar, state: Cell::new(PENDING), interrupted: Cell::new(false), answer: RefCell::new(None), end }))
+    }
+
+    fn queue(&self, r: Rc<Req>) {
+        self.st.borrow_mut().pending.push_back(r);
+        self.kick();
+    }
+
+    /// 要求を送って答えを待つ (Linux の fuse_simple_request と request_wait_answer)
+    fn request(&self, op: u32, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How) -> Result<Vec<u8>, i64> {
+        let r = self.make(op, nodeid, args, out, argvar, how, None)?;
+        self.queue(r.clone());
+        self.wait(&r, how != How::Normal)
+    }
+
+    /// 答えを待つ: どのシグナルでも起き、サーバーが読んだあとなら INTERRUPT を送る。それからは SIGKILL でだけ起き、
+    /// まだ読まれていなければ取りさげて EINTR。読まれていれば (force の要求も) 答えまで待つ
+    fn wait(&self, r: &Rc<Req>, force: bool) -> Result<Vec<u8>, i64> {
+        let chan = req_chan(r);
+        let done = || r.state.get() == DONE;
+        if self.has(NO_INTERRUPT) {
+            while !done() {
+                if crate::proc::sleep(chan).is_err() {
+                    r.interrupted.set(true);
+                    if r.state.get() == SENT {
+                        self.queue_interrupt(r);
+                    }
+                    break;
+                }
+            }
+        }
+        if !force {
+            while !done() {
+                if crate::proc::sleep_killable(chan).is_err() {
+                    if r.state.get() == PENDING {
+                        self.st.borrow_mut().pending.retain(|q| !Rc::ptr_eq(q, r));
+                        return Err(-EINTR);
+                    }
+                    break;
+                }
+            }
+        }
+        while !done() {
+            crate::proc::sleep_nointr(chan);
+        }
+        r.answer.borrow_mut().take().unwrap_or(Err(-EIO))
+    }
+
+    fn queue_interrupt(&self, r: &Rc<Req>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if st.interrupts.iter().any(|q| Rc::ptr_eq(q, r)) {
+                return;
+            }
+            st.interrupts.push_back(r.clone());
+        }
+        self.kick();
+    }
+
+    /// 要求を終える (答えた、切れた)
+    fn finish(self: &Rc<Self>, r: &Rc<Req>, a: Result<Vec<u8>, i64>) {
+        r.state.set(DONE);
+        self.st.borrow_mut().interrupts.retain(|q| !Rc::ptr_eq(q, r));
+        match r.end {
+            Some(f) => f(self, a),
+            None => {
+                *r.answer.borrow_mut() = Some(a);
+                crate::proc::wakeup(req_chan(r));
+            }
+        }
+    }
+
+    /// つながりを切る (Linux の fuse_abort_conn: umount、/dev/fuse の口がみな閉じた)。待っている要求は ECONNABORTED、
+    /// これからの要求は ENOTCONN、/dev/fuse の read は ENODEV
+    fn abort(self: &Rc<Self>) {
+        let reqs = {
+            let mut st = self.st.borrow_mut();
+            if !st.connected {
+                return;
+            }
+            st.connected = false;
+            st.initialized = true;
+            st.interrupts.clear();
+            let mut v: Vec<Rc<Req>> = core::mem::take(&mut st.processing).into_values().collect();
+            v.extend(st.pending.drain(..));
+            v
+        };
+        for r in reqs {
+            self.finish(&r, Err(-ECONNABORTED));
+        }
+        crate::proc::wakeup(self.init_chan());
+        self.kick();
+    }
+
+    /// nodeid の inode (あれば属性を新しく。種類が変わっていれば作りなおす: Linux の fuse_iget)
+    fn iget(self: &Rc<Self>, nodeid: u64, attr: &[u8], valid: u64, nsec: u32) -> Rc<Node> {
+        let ty = u32_at(attr, 60) & S_IFMT;
+        let old = self.st.borrow().nodes.get(&nodeid).and_then(|w| w.upgrade());
+        if let Some(n) = old
+            && n.st.borrow().meta.mode & S_IFMT == ty
+        {
+            n.set_attr(attr, valid, nsec);
+            return n;
+        }
+        let n = Node::new(self, nodeid, Meta { mode: ty, ..Meta::default() });
+        n.set_attr(attr, valid, nsec);
+        n
+    }
+
+    fn node(&self, nodeid: u64) -> Option<Rc<Node>> {
+        self.st.borrow().nodes.get(&nodeid).and_then(|w| w.upgrade())
+    }
+}
+
+/// INIT (マウントのときに。答えを待たない: Linux の fuse_send_init)
+fn send_init(conn: &Rc<Conn>) {
+    let mut a = Vec::with_capacity(64);
+    put32(&mut a, KERNEL_VERSION);
+    put32(&mut a, KERNEL_MINOR);
+    put32(&mut a, READAHEAD as u32);
+    put32(&mut a, INIT_FLAGS as u32);
+    put32(&mut a, (INIT_FLAGS >> 32) as u32);
+    a.resize(64, 0);
+    if let Ok(r) = conn.make(INIT, 0, &[&a], 64, true, How::NoCreds, Some(init_end)) {
+        conn.queue(r);
+    }
+}
+
+/// INIT の答え (Linux の process_init_reply)
+fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
+    {
+        let mut st = conn.st.borrow_mut();
+        match r {
+            Ok(mut o) if o.len() >= 8 && u32_at(&o, 0) == KERNEL_VERSION => {
+                o.resize(64, 0);
+                let minor = u32_at(&o, 4);
+                let mut flags = u32_at(&o, 12) as u64;
+                if flags & INIT_EXT != 0 {
+                    flags |= (u32_at(&o, 32) as u64) << 32;
+                }
+                if minor >= 6 {
+                    st.ioctl_dir = flags & HAS_IOCTL_DIR != 0;
+                    if flags & MAX_PAGES != 0 {
+                        st.max_pages = MAX_PAGES_LIMIT.min((u16::from_le_bytes([o[28], o[29]]) as u32).max(1));
+                    }
+                }
+                st.max_write = if minor < 5 { 4096 } else { u32_at(&o, 20).max(4096) };
+            }
+            _ => st.conn_error = true,
+        }
+        st.initialized = true;
+    }
+    crate::proc::wakeup(conn.init_chan());
+}
+
+/// 待つ人のいない要求の終わり (RELEASE)
+fn ignore_end(_: &Rc<Conn>, _: Result<Vec<u8>, i64>) {}
+
+// ---- /dev/fuse ----
+
+/// /dev/fuse の開いた口 (Linux の fuse_dev)。マウントの fd= にわたすと、そのつながりの口になる
+pub struct FuseDev {
+    conn: RefCell<Option<Rc<Conn>>>,
+}
+
+impl FuseDev {
+    fn conn(&self) -> Option<Rc<Conn>> {
+        self.conn.borrow().clone()
+    }
+}
+
+/// サーバーが要求を読む (Linux の fuse_dev_do_read)。size はサーバーの入れ物の大きさで、put が要求をそこへ写す
+/// (写せなければ、その要求は待つ人に EIO: Linux と同じ)
+fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[u8]) -> Result<(), i64>) -> Result<usize, i64> {
+    loop {
+        let min = MIN_READ_BUFFER.max(IN_HEADER + WRITE_IN + conn.st.borrow().max_write as usize);
+        if size < min {
+            return Err(crate::why::inval());
+        }
+        let (int, req) = {
+            let mut st = conn.st.borrow_mut();
+            if !st.connected {
+                return Err(-ENODEV);
+            }
+            match st.interrupts.pop_front() {
+                Some(r) => (Some(r), None),
+                None => (None, st.pending.pop_front()),
+            }
+        };
+        // 割りこみ: unique は要求のものに 1 を足して、中身は要求の unique
+        if let Some(r) = int {
+            let mut m = Vec::with_capacity(IN_HEADER + 8);
+            put32(&mut m, (IN_HEADER + 8) as u32);
+            put32(&mut m, INTERRUPT);
+            put64(&mut m, r.unique | INT_REQ_BIT);
+            m.resize(IN_HEADER, 0);
+            put64(&mut m, r.unique);
+            if let Err(e) = put(&m) {
+                // 写せなければ、あとでもう一度
+                conn.st.borrow_mut().interrupts.push_front(r);
+                return Err(e);
+            }
+            return Ok(m.len());
+        }
+        if let Some(r) = req {
+            // 入れ物に入らない要求は、待っている人に EIO (Linux と同じ。読みなおす)
+            if size < r.msg.len() {
+                conn.finish(&r, Err(-EIO));
+                continue;
+            }
+            if let Err(e) = put(&r.msg) {
+                conn.finish(&r, Err(-EIO));
+                return Err(e);
+            }
+            r.state.set(SENT);
+            conn.st.borrow_mut().processing.insert(r.unique, r.clone());
+            if r.interrupted.get() {
+                conn.queue_interrupt(&r);
+            }
+            return Ok(r.msg.len());
+        }
+        if nonblock {
+            return Err(-EAGAIN);
+        }
+        crate::proc::sleep(conn.chan())?;
+    }
+}
+
+/// サーバーが答えを書く (Linux の fuse_dev_do_write)
+fn dev_write(conn: &Rc<Conn>, src: &[u8]) -> Result<usize, i64> {
+    if src.len() < OUT_HEADER {
+        return Err(crate::why::inval());
+    }
+    let (len, error, unique) = (u32_at(src, 0) as usize, u32_at(src, 4) as i32, u64_at(src, 8));
+    if len != src.len() {
+        return Err(crate::why::inval());
+    }
+    // unique 0 は知らせ (error が種類)。INIT のあと、つながっているあいだだけ
+    if unique == 0 {
+        {
+            let st = conn.st.borrow();
+            if !st.initialized || !st.connected || st.conn_error {
+                return Err(crate::why::inval());
+            }
+        }
+        return notify(conn, error, &src[OUT_HEADER..]).map(|_| src.len());
+    }
+    if error <= -512 || error > 0 {
+        return Err(crate::why::inval());
+    }
+    let r = {
+        let st = conn.st.borrow();
+        if st.connected { st.processing.get(&(unique & !INT_REQ_BIT)).cloned() } else { None }
+    };
+    let Some(r) = r else { return Err(-ENOENT) };
+    // 割りこみの答え: ENOSYS なら二度と送らない、EAGAIN ならもう一度
+    if unique & INT_REQ_BIT != 0 {
+        if src.len() != OUT_HEADER {
+            return Err(crate::why::inval());
+        }
+        if error as i64 == -ENOSYS {
+            conn.set_no(NO_INTERRUPT);
+        } else if error as i64 == -EAGAIN {
+            conn.queue_interrupt(&r);
+        }
+        return Ok(src.len());
+    }
+    conn.st.borrow_mut().processing.remove(&r.unique);
+    let body = &src[OUT_HEADER..];
+    // 形のまちがい: 書いた人に EINVAL、待っている人に EIO
+    let (werr, ans) = if error != 0 {
+        if body.is_empty() { (false, Err(error as i64)) } else { (true, Err(-EIO)) }
+    } else if body.len() > r.out || (body.len() < r.out && !r.argvar) {
+        (true, Err(-EIO))
+    } else {
+        (false, Ok(body.to_vec()))
+    };
+    conn.finish(&r, ans);
+    if werr { Err(crate::why::inval()) } else { Ok(src.len()) }
+}
+
+/// サーバーからの知らせ (Linux の fuse_notify): INVAL_INODE (属性とキャッシュを捨てる)、INVAL_ENTRY と DELETE (名前の
+/// 覚えを捨てる)。POLL は何もしない (poll はない)。ほかは EINVAL
+fn notify(conn: &Rc<Conn>, code: i32, b: &[u8]) -> Result<(), i64> {
+    const POLL: i32 = 1;
+    const INVAL_INODE: i32 = 2;
+    const INVAL_ENTRY: i32 = 3;
+    const DELETE: i32 = 6;
+    match code {
+        POLL => Ok(()),
+        INVAL_INODE => {
+            if b.len() != 24 {
+                return Err(crate::why::inval());
+            }
+            let n = conn.node(u64_at(b, 0)).ok_or(-ENOENT)?;
+            let (off, len) = (u64_at(b, 8) as i64, u64_at(b, 16) as i64);
+            let mut st = n.st.borrow_mut();
+            st.attr_until = 0;
+            if off >= 0 {
+                let first = off as u64 / PAGE as u64;
+                let last = if len <= 0 { u64::MAX } else { (off as u64 + len as u64 - 1) / PAGE as u64 };
+                st.pages.retain(|&p, _| p < first || p > last);
+            }
+            Ok(())
+        }
+        INVAL_ENTRY | DELETE => {
+            let head = if code == DELETE { 24 } else { 16 };
+            if b.len() < head {
+                return Err(crate::why::inval());
+            }
+            let nl = u32_at(b, if code == DELETE { 16 } else { 8 }) as usize;
+            if nl > NAME_MAX {
+                return Err(-ENAMETOOLONG);
+            }
+            if b.len() != head + nl + 1 || b[head + nl] != 0 {
+                return Err(crate::why::inval());
+            }
+            let name = core::str::from_utf8(&b[head..head + nl]).map_err(|_| crate::why::inval())?;
+            let parent = conn.node(u64_at(b, 0)).ok_or(-ENOENT)?;
+            let mut st = parent.st.borrow_mut();
+            st.entries.remove(name);
+            st.attr_until = 0;
+            Ok(())
+        }
+        _ => Err(crate::why::inval()),
+    }
+}
+
+impl FileOps for FuseDev {
+    fn describe(&self) -> String {
+        "/dev/fuse".into()
+    }
+    fn class(&self) -> usize {
+        7
+    }
+    fn stream(&self) -> bool {
+        true
+    }
+    fn opened(&self) -> bool {
+        true
+    }
+    fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+        let c = self.conn().ok_or(-EPERM)?;
+        let size = dst.len();
+        dev_read(&c, size, nonblock, &mut |m| {
+            dst[..m.len()].copy_from_slice(m);
+            Ok(())
+        })
+    }
+    fn write(&self, src: &[u8], _nonblock: bool) -> Result<usize, i64> {
+        let c = self.conn().ok_or(-EPERM)?;
+        dev_write(&c, src)
+    }
+    /// read / readv: 入れ物を分けずに、そのまま写す (sysfile の 64 KiB ずつでは、max_write の大きな入れ物が EINVAL に
+    /// なる。fuser (mcpfs) の入れ物は 16 MiB)
+    fn readv(&self, f: &crate::file::FileRef, iov: &[(usize, usize)], nowait: bool) -> Option<Result<i64, i64>> {
+        Some((|| {
+            let (readable, nonblock) = {
+                let b = f.borrow();
+                (b.readable(), b.flags & crate::file::O_NONBLOCK != 0)
+            };
+            if !readable {
+                return Err(-9);
+            }
+            let c = self.conn().ok_or(-EPERM)?;
+            let size: usize = iov.iter().map(|v| v.1).sum();
+            let n = dev_read(&c, size, nonblock || nowait, &mut |m| {
+                let mut done = 0;
+                for &(base, len) in iov {
+                    if done >= m.len() {
+                        break;
+                    }
+                    let k = len.min(m.len() - done);
+                    crate::proc::put_user(base, &m[done..done + k])?;
+                    done += k;
+                }
+                Ok(())
+            })?;
+            Ok(n as i64)
+        })())
+    }
+    /// write / writev: 1 つの答えを 1 度に
+    fn writev(&self, f: &crate::file::FileRef, iov: &[(usize, usize)], _nowait: bool, _nosignal: bool) -> Option<Result<i64, i64>> {
+        Some((|| {
+            if !f.borrow().writable() {
+                return Err(-9);
+            }
+            let c = self.conn().ok_or(-EPERM)?;
+            let total: usize = iov.iter().map(|v| v.1).sum();
+            let mut tmp = alloc::vec![0u8; total];
+            let mut done = 0;
+            for &(base, len) in iov {
+                crate::proc::get_user(base, &mut tmp[done..done + len])?;
+                done += len;
+            }
+            dev_write(&c, &tmp).map(|n| n as i64)
+        })())
+    }
+    fn readiness(&self) -> (bool, bool, bool) {
+        match self.conn() {
+            None => (false, true, true),
+            Some(c) => {
+                let st = c.st.borrow();
+                (!st.connected || !st.pending.is_empty() || !st.interrupts.is_empty(), true, !st.connected)
+            }
+        }
+    }
+    /// Linux の fuse_dev_poll: マウントの前と切れたあとは POLLERR だけ
+    fn poll_mask(&self) -> Option<u32> {
+        use crate::file::{POLLERR, POLLOUT, POLLRDNORM, POLLWRNORM};
+        let Some(c) = self.conn() else { return Some(POLLERR) };
+        let st = c.st.borrow();
+        Some(if !st.connected {
+            POLLERR
+        } else if !st.pending.is_empty() || !st.interrupts.is_empty() {
+            POLLOUT | POLLWRNORM | 1 | POLLRDNORM
+        } else {
+            POLLOUT | POLLWRNORM
+        })
+    }
+    fn poll_keys(&self) -> Option<Vec<usize>> {
+        self.conn().map(|c| alloc::vec![c.chan()])
+    }
+    fn event_gen(&self) -> u64 {
+        self.conn().map_or(0, |c| c.st.borrow().generation)
+    }
+    fn release(&self) {
+        let Some(c) = self.conn.borrow_mut().take() else { return };
+        let last = {
+            let mut st = c.st.borrow_mut();
+            st.devs -= 1;
+            st.devs == 0
+        };
+        if last {
+            c.abort();
+        }
+    }
+}
+
+/// /dev/fuse を置く (main.rs から)
+pub fn init() {
+    crate::file::register_chrdev(MAJOR, |mi, _| (mi == MINOR).then(|| Ok(Kind::Ops(Rc::new(FuseDev { conn: RefCell::new(None) })))));
+    // Linux の devtmpfs と同じ 0600 (udev の規則がなければ)
+    crate::fs::add_dev("fuse", 0o600, false, MAJOR, MINOR);
+}
+
+/// mount -t fuse (vfs::register_filesystem): data は fd=、rootmode= (8 進)、user_id=、group_id= (みな要る)、
+/// default_permissions、allow_other、max_read=。知らないもの (blksize= も: fuseblk だけ) は EINVAL。fd が開いていなければ
+/// EBADF、/dev/fuse でなければ EINVAL。すでにマウントした口なら、そのつながりの根 (Linux の fuse_test_super)
+pub fn mount(data: &str) -> Result<InodeRef, i64> {
+    let inval = crate::why::inval;
+    let mut dev: Option<Rc<FuseDev>> = None;
+    let (mut rootmode, mut uid, mut gid) = (None, None, None);
+    let (mut dp, mut ao) = (false, false);
+    let mut max_read = u32::MAX;
+    for opt in data.split(',').filter(|o| !o.is_empty()) {
+        let (k, v) = opt.split_once('=').map_or((opt, None), |(k, v)| (k, Some(v)));
+        let num = |v: Option<&str>, radix: u32| v.and_then(|v| u32::from_str_radix(v, radix).ok()).ok_or_else(inval);
+        match k {
+            "fd" => {
+                let n = num(v, 10)?;
+                let f = crate::sysfile::file_of(n as u64)?;
+                if dev.is_some() {
+                    return Err(inval());
+                }
+                dev = Some(f.borrow().kind.ops::<FuseDev>().ok_or_else(inval)?);
+            }
+            "rootmode" => {
+                let m = num(v, 8)?;
+                if !valid_type(m) {
+                    return Err(inval());
+                }
+                rootmode = Some(m);
+            }
+            "user_id" => uid = Some(num(v, 10)?),
+            "group_id" => gid = Some(num(v, 10)?),
+            "default_permissions" if v.is_none() => dp = true,
+            "allow_other" if v.is_none() => ao = true,
+            "max_read" => max_read = num(v, 10)?,
+            "subtype" if v.is_some() => {}
+            _ => return Err(inval()),
+        }
+    }
+    let (Some(dev), Some(rootmode), Some(uid), Some(gid)) = (dev, rootmode, uid, gid) else { return Err(inval()) };
+    if let Some(c) = dev.conn() {
+        return c.root().map(|r| r as InodeRef).ok_or(-ENOTCONN);
+    }
+    let fs = vfs::new_fs_id();
+    let conn = Rc::new(Conn {
+        fs,
+        st: RefCell::new(St {
+            connected: true,
+            initialized: false,
+            conn_error: false,
+            max_write: 4096,
+            max_read: max_read.max(4096),
+            max_pages: DEFAULT_MAX_PAGES,
+            user_id: uid,
+            group_id: gid,
+            allow_other: ao,
+            default_permissions: dp,
+            ioctl_dir: false,
+            no: 0,
+            reqctr: 0,
+            pending: VecDeque::new(),
+            processing: BTreeMap::new(),
+            interrupts: VecDeque::new(),
+            nodes: BTreeMap::new(),
+            root: Weak::new(),
+            devs: 1,
+            generation: 0,
+        }),
+    });
+    // 根は rootmode で、属性はまだ覚えていない (はじめの stat で GETATTR: Linux の fuse_get_root_inode)
+    let root = Node::new(&conn, ROOT_ID, Meta { ino: ROOT_ID, mode: rootmode, nlink: 1, ..Meta::default() });
+    conn.st.borrow_mut().root = Rc::downgrade(&root);
+    // mountinfo のオプション (Linux の fuse_show_options)
+    let mut opts = alloc::format!(",user_id={},group_id={}", uid, gid);
+    if dp {
+        opts.push_str(",default_permissions");
+    }
+    if ao {
+        opts.push_str(",allow_other");
+    }
+    if max_read != u32::MAX {
+        opts.push_str(&alloc::format!(",max_read={}", max_read.max(4096)));
+    }
+    vfs::set_fs_opts(fs, opts);
+    *dev.conn.borrow_mut() = Some(conn.clone());
+    send_init(&conn);
+    Ok(root)
+}
+
+// ---- inode ----
+
+/// サーバーの 1 つのもの (nodeid。Linux の fuse_inode)
+pub struct Node {
+    conn: Rc<Conn>,
+    nodeid: u64,
+    me: Weak<Node>,
+    st: RefCell<NodeSt>,
+}
+
+#[derive(Default)]
+struct NodeSt {
+    meta: Meta,
+    blksize: u32,
+    /// 属性を覚えている期限 (起動からの ns。0 は覚えていない)
+    attr_until: u64,
+    /// 読んだので atime が古い (Linux の inval_mask の STATX_ATIME: 次の stat は聞きなおす)
+    atime_stale: bool,
+    /// 名前の覚え (ディレクトリ): (inode か「ない」, 期限)
+    entries: BTreeMap<String, (Option<Rc<Node>>, u64)>,
+    /// ページのキャッシュ (ページの番号 → 中身)
+    pages: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Node {
+    fn new(conn: &Rc<Conn>, nodeid: u64, meta: Meta) -> Rc<Node> {
+        let n = Rc::new_cyclic(|me| Node { conn: conn.clone(), nodeid, me: me.clone(), st: RefCell::new(NodeSt { meta, ..NodeSt::default() }) });
+        conn.st.borrow_mut().nodes.insert(nodeid, Rc::downgrade(&n));
+        n
+    }
+
+    fn rc(&self) -> Rc<Node> {
+        self.me.upgrade().unwrap()
+    }
+
+    fn set_attr(&self, a: &[u8], valid: u64, nsec: u32) {
+        let mut st = self.st.borrow_mut();
+        let m = attr_meta(a, st.meta.mode & S_IFMT);
+        // 大きさが変わったら読んだページを捨てる (Linux の fuse_change_attributes の truncate_pagecache)
+        if m.size != st.meta.size {
+            st.pages.clear();
+        }
+        st.meta = m;
+        st.blksize = u32_at(a, 80);
+        st.attr_until = until(valid, nsec);
+        st.atime_stale = false;
+    }
+
+    fn stale(&self) {
+        self.st.borrow_mut().attr_until = 0;
+    }
+
+    /// GETATTR (fh があれば FUSE_GETATTR_FH で)
+    fn do_getattr(&self, fh: Option<u64>) -> Result<(), i64> {
+        let mut a = Vec::with_capacity(16);
+        put32(&mut a, if fh.is_some() { GETATTR_FH } else { 0 });
+        put32(&mut a, 0);
+        put64(&mut a, fh.unwrap_or(0));
+        let o = self.conn.request(GETATTR, self.nodeid, &[&a], 104, false, How::Normal)?;
+        let attr = &o[16..104];
+        if invalid_attr(attr) || (u32_at(attr, 60) ^ self.meta().mode) & S_IFMT != 0 {
+            return Err(-EIO);
+        }
+        self.set_attr(attr, u64_at(&o, 0), u32_at(&o, 8));
+        Ok(())
+    }
+
+    /// stat の前 (Linux の fuse_getattr と fuse_update_get_attr): ほかの人は EACCES、覚えが古ければ聞きなおす
+    fn refresh(&self, fh: Option<u64>) -> Result<(), i64> {
+        if !self.conn.allowed() {
+            return Err(-EACCES);
+        }
+        let stale = {
+            let st = self.st.borrow();
+            st.atime_stale || !fresh(st.attr_until)
+        };
+        if stale {
+            self.do_getattr(fh)?;
+        }
+        Ok(())
+    }
+
+    /// 名前を作る要求の答え (entry_out) から inode を作り、名前を覚える (Linux の create_new_entry)
+    fn new_entry(&self, name: &str, o: &[u8], ty: u32) -> Result<InodeRef, i64> {
+        let nodeid = u64_at(o, 0);
+        let attr = &o[40..128];
+        if nodeid == 0 || nodeid == ROOT_ID || invalid_attr(attr) || (u32_at(attr, 60) & S_IFMT) != ty {
+            return Err(-EIO);
+        }
+        let n = self.conn.iget(nodeid, attr, u64_at(o, 24), u32_at(o, 36));
+        let mut st = self.st.borrow_mut();
+        st.entries.insert(name.into(), (Some(n.clone()), until(u64_at(o, 16), u32_at(o, 32))));
+        st.attr_until = 0;
+        Ok(n)
+    }
+
+    fn mk(&self, op: u32, name: &str, args: &[&[u8]], ty: u32) -> Result<InodeRef, i64> {
+        let o = self.conn.request(op, self.nodeid, args, 128, false, How::Normal)?;
+        self.new_entry(name, &o, ty)
+    }
+
+    /// SETATTR (Linux の fuse_do_setattr)。答えの属性を覚える
+    fn setattr(&self, valid: u32, fh: Option<u64>, f: impl FnOnce(&mut [u8])) -> Result<(), i64> {
+        let mut a = alloc::vec![0u8; 88];
+        let valid = valid | if fh.is_some() { FATTR_FH } else { 0 };
+        a[0..4].copy_from_slice(&valid.to_le_bytes());
+        a[8..16].copy_from_slice(&fh.unwrap_or(0).to_le_bytes());
+        f(&mut a);
+        let o = self.conn.request(SETATTR, self.nodeid, &[&a], 104, false, How::Normal)?;
+        let attr = &o[16..104];
+        if invalid_attr(attr) || (u32_at(attr, 60) ^ self.meta().mode) & S_IFMT != 0 {
+            return Err(-EIO);
+        }
+        self.set_attr(attr, u64_at(&o, 0), u32_at(&o, 8));
+        Ok(())
+    }
+
+    fn truncate_fh(&self, len: usize, fh: Option<u64>) -> Result<(), i64> {
+        self.setattr(FATTR_SIZE, fh, |a| a[16..24].copy_from_slice(&(len as u64).to_le_bytes()))?;
+        self.st.borrow_mut().pages.clear();
+        Ok(())
+    }
+
+    fn read_req(&self, fh: u64, flags: u32, off: usize, size: usize) -> Result<Vec<u8>, i64> {
+        let mut a = Vec::with_capacity(40);
+        put64(&mut a, fh);
+        put64(&mut a, off as u64);
+        put32(&mut a, size as u32);
+        put32(&mut a, 0);
+        put64(&mut a, 0);
+        put32(&mut a, flags);
+        put32(&mut a, 0);
+        self.conn.request(READ, self.nodeid, &[&a], size, true, How::Normal)
+    }
+
+    /// ページのキャッシュから読む (ないページは、そこから先読みの分をまとめて READ。ファイルの終わりより先は読まない)
+    fn cached_read(&self, fh: u64, flags: u32, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        let size = self.meta().size as usize;
+        if off >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let end = (off + buf.len()).min(size);
+        let mut pos = off;
+        while pos < end {
+            let pg = (pos / PAGE) as u64;
+            if !self.st.borrow().pages.contains_key(&pg) {
+                if let Err(e) = self.fill(fh, flags, pg) {
+                    return if pos > off { Ok(pos - off) } else { Err(e) };
+                }
+            }
+            let st = self.st.borrow();
+            let Some(page) = st.pages.get(&pg) else { break };
+            let at = pos % PAGE;
+            let n = (PAGE - at).min(end - pos);
+            buf[pos - off..pos - off + n].copy_from_slice(&page[at..at + n]);
+            pos += n;
+        }
+        Ok(pos - off)
+    }
+
+    fn fill(&self, fh: u64, flags: u32, pg: u64) -> Result<(), i64> {
+        let size = self.meta().size as usize;
+        let last = (size.max(1) - 1) / PAGE;
+        let (max_read, _, max_pages) = self.conn.limits();
+        let most = (READAHEAD / PAGE).min(max_read / PAGE).min(max_pages).max(1) as u64;
+        let mut n = 1;
+        while n < most && pg + n <= last as u64 && !self.st.borrow().pages.contains_key(&(pg + n)) {
+            n += 1;
+        }
+        let o = self.read_req(fh, flags, pg as usize * PAGE, n as usize * PAGE)?;
+        let mut st = self.st.borrow_mut();
+        for i in 0..n as usize {
+            let mut p = alloc::vec![0u8; PAGE];
+            let from = (i * PAGE).min(o.len());
+            let to = ((i + 1) * PAGE).min(o.len());
+            p[..to - from].copy_from_slice(&o[from..to]);
+            st.pages.insert(pg + i as u64, p);
+        }
+        st.atime_stale = true;
+        Ok(())
+    }
+
+    /// FOPEN_DIRECT_IO: 頼まれた大きさで (max_read と max_pages ずつ。短い答えで終わり)
+    fn direct_read(&self, fh: u64, flags: u32, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        let (max_read, _, max_pages) = self.conn.limits();
+        let nmax = max_read.min(max_pages * PAGE).max(1);
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(nmax);
+            let o = match self.read_req(fh, flags, off + done, n) {
+                Ok(o) => o,
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            };
+            buf[done..done + o.len()].copy_from_slice(&o);
+            done += o.len();
+            if o.len() < n {
+                break;
+            }
+        }
+        self.st.borrow_mut().atime_stale = true;
+        Ok(done)
+    }
+
+    fn write_fh(&self, fh: u64, flags: u32, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        let (_, max_write, max_pages) = self.conn.limits();
+        let nmax = max_write.min(max_pages * PAGE).max(1);
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (buf.len() - done).min(nmax);
+            let mut a = Vec::with_capacity(40);
+            put64(&mut a, fh);
+            put64(&mut a, (off + done) as u64);
+            put32(&mut a, n as u32);
+            put32(&mut a, 0);
+            put64(&mut a, 0);
+            put32(&mut a, flags);
+            put32(&mut a, 0);
+            let r = self.conn.request(WRITE, self.nodeid, &[&a, &buf[done..done + n]], 8, false, How::Normal);
+            let w = match r {
+                Ok(o) => (u32_at(&o, 0) as usize).min(n),
+                Err(e) if done == 0 => return Err(e),
+                Err(_) => break,
+            };
+            done += w;
+            if w < n {
+                break;
+            }
+        }
+        // 書いたところのキャッシュを捨て、大きさを足して、属性は聞きなおす (Linux の fuse_write_update_attr)
+        let mut st = self.st.borrow_mut();
+        let (first, last) = ((off / PAGE) as u64, ((off + done.max(1) - 1) / PAGE) as u64);
+        st.pages.retain(|&p, _| p < first || p > last);
+        if (off + done) as u64 > st.meta.size {
+            st.meta.size = (off + done) as u64;
+        }
+        st.attr_until = 0;
+        Ok(done)
+    }
+
+    /// READDIR を 1 回 (Linux の fuse_readdir_uncached: 入れ物の大きさは 4096 から max_pages まで)。linux_dirent64 を
+    /// out に、入るだけ。答えは次に読む位置
+    fn readdir_fh(&self, fh: u64, flags: u32, pos: u64, max: usize, out: &mut Vec<u8>) -> Result<u64, i64> {
+        let (_, _, max_pages) = self.conn.limits();
+        let size = max.clamp(PAGE, max_pages * PAGE);
+        let mut a = Vec::with_capacity(40);
+        put64(&mut a, fh);
+        put64(&mut a, pos);
+        put32(&mut a, size as u32);
+        put32(&mut a, 0);
+        put64(&mut a, 0);
+        put32(&mut a, flags);
+        put32(&mut a, 0);
+        let o = self.conn.request(READDIR, self.nodeid, &[&a], size, true, How::Normal)?;
+        self.st.borrow_mut().atime_stale = true;
+        let mut p = 0;
+        let mut next = pos;
+        while p + 24 <= o.len() {
+            let (ino, off, nl, ty) = (u64_at(&o, p), u64_at(&o, p + 8), u32_at(&o, p + 16) as usize, u32_at(&o, p + 20));
+            if nl == 0 || nl > NAME_MAX {
+                return Err(-EIO);
+            }
+            if p + 24 + nl > o.len() {
+                break;
+            }
+            let name = &o[p + 24..p + 24 + nl];
+            if name.contains(&b'/') {
+                return Err(-EIO);
+            }
+            let reclen = (19 + nl + 1 + 7) & !7;
+            if out.len() + reclen > max {
+                if out.is_empty() {
+                    return Err(crate::why::inval());
+                }
+                break;
+            }
+            let start = out.len();
+            out.extend_from_slice(&ino.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&(reclen as u16).to_le_bytes());
+            out.push(ty as u8);
+            out.extend_from_slice(name);
+            out.resize(start + reclen, 0);
+            next = off;
+            p += (24 + nl + 7) & !7;
+        }
+        Ok(next)
+    }
+
+    fn ioctl_fh(&self, fh: u64, dir: bool, cmd: u32, arg: usize) -> Result<i64, i64> {
+        const IOC_WRITE: u32 = 1;
+        const IOC_READ: u32 = 2;
+        if !self.conn.allowed() {
+            return Err(-EACCES);
+        }
+        let (d, size) = (cmd >> 30, ((cmd >> 16) & 0x3fff) as usize);
+        let in_size = if d & IOC_WRITE != 0 { size } else { 0 };
+        let out_size = if d & IOC_READ != 0 { size } else { 0 };
+        let mut data = alloc::vec![0u8; in_size];
+        if in_size > 0 {
+            crate::proc::current().pt().copy_in(&mut data, arg).ok_or(-EFAULT)?;
+        }
+        let mut a = Vec::with_capacity(32);
+        put64(&mut a, fh);
+        put32(&mut a, if dir { IOCTL_DIR } else { 0 });
+        put32(&mut a, cmd);
+        put64(&mut a, arg as u64);
+        put32(&mut a, in_size as u32);
+        put32(&mut a, out_size as u32);
+        // 答えの中身は 1 ページまで受け、頼んだ大きさをこえれば EIO (Linux の fuse_do_ioctl)
+        let o = match self.conn.request(IOCTL, self.nodeid, &[&a, &data], 16 + out_size.max(PAGE), true, How::Normal) {
+            Err(e) if e == -ENOSYS => return Err(-ENOTTY),
+            r => r?,
+        };
+        if o.len() < 16 {
+            return Err(-EIO);
+        }
+        let (mut result, flags) = (u32_at(&o, 0) as i32 as i64, u32_at(&o, 4));
+        if result == -ENOSYS {
+            result = -ENOTTY;
+        }
+        if flags & IOCTL_RETRY != 0 || o.len() - 16 > out_size {
+            return Err(-EIO);
+        }
+        if o.len() > 16 {
+            crate::proc::current().pt().copy_out(arg, &o[16..]).ok_or(-EFAULT)?;
+        }
+        if result < 0 { Err(result) } else { Ok(result) }
+    }
+
+    fn flush_fh(&self, fh: u64, open_flags: u32) -> Result<(), i64> {
+        if open_flags & FOPEN_NOFLUSH != 0 || !self.conn.has(NO_FLUSH) {
+            return Ok(());
+        }
+        let mut a = Vec::with_capacity(24);
+        put64(&mut a, fh);
+        put32(&mut a, 0);
+        put32(&mut a, 0);
+        put64(&mut a, 0);
+        match self.conn.request(FLUSH, self.nodeid, &[&a], 0, false, How::Force) {
+            Err(e) if e == -ENOSYS => {
+                self.conn.set_no(NO_FLUSH);
+                Ok(())
+            }
+            r => r.map(|_| ()),
+        }
+    }
+
+    fn fsync_fh(&self, fh: u64, dir: bool) -> Result<(), i64> {
+        if dir || !self.conn.has(NO_FSYNC) {
+            return Ok(());
+        }
+        let mut a = Vec::with_capacity(16);
+        put64(&mut a, fh);
+        put32(&mut a, 0);
+        put32(&mut a, 0);
+        match self.conn.request(FSYNC, self.nodeid, &[&a], 0, false, How::Normal) {
+            Err(e) if e == -ENOSYS => {
+                self.conn.set_no(NO_FSYNC);
+                Ok(())
+            }
+            r => r.map(|_| ()),
+        }
+    }
+
+    /// 開かずに読み書きするもの (exec など): OPEN して、すぐ RELEASE
+    fn with_handle<R>(&self, flags: u32, f: impl FnOnce(&Handle) -> Result<R, i64>) -> Result<R, i64> {
+        let h = Handle::open(self.rc(), flags)?;
+        f(&h)
+    }
+}
+
+impl Inode for Node {
+    fn id(&self) -> (usize, u64) {
+        (self.conn.fs, self.nodeid)
+    }
+    fn meta(&self) -> Meta {
+        self.st.borrow().meta
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        self.with_handle(0, |h| h.read_at(off, buf))
+    }
+    fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        self.with_handle(1, |h| h.write_at(off, buf))
+    }
+    fn sleeps(&self) -> bool {
+        true
+    }
+    fn getattr(&self) -> Result<(), i64> {
+        self.refresh(None)
+    }
+    fn blksize(&self) -> u32 {
+        match self.st.borrow().blksize {
+            0 => PAGE as u32,
+            b => b,
+        }
+    }
+    fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
+        Some(Handle::open(self.rc(), flags).map(|h| h as InodeRef))
+    }
+    fn unmounted(&self) {
+        self.conn.abort();
+    }
+    fn permission(&self, m: &Meta, want: u32) -> Option<Result<(), i64>> {
+        if !self.conn.allowed() {
+            return Some(Err(-EACCES));
+        }
+        if self.conn.st.borrow().default_permissions {
+            return None;
+        }
+        // mode はサーバーが決める。ふつうのファイルを動かすのだけは、x がどれかになければだめ (Linux の fuse_permission)
+        if want & crate::cred::X != 0 && m.mode & S_IFMT == S_IFREG && m.mode & 0o111 == 0 {
+            return Some(Err(-EACCES));
+        }
+        Some(Ok(()))
+    }
+    fn access(&self, mask: u32) -> Option<Result<(), i64>> {
+        if !self.conn.allowed() {
+            return Some(Err(-EACCES));
+        }
+        if self.conn.st.borrow().default_permissions {
+            return None;
+        }
+        if !self.conn.has(NO_ACCESS) {
+            return Some(Ok(()));
+        }
+        let mut a = Vec::with_capacity(8);
+        put32(&mut a, mask & 7);
+        put32(&mut a, 0);
+        Some(match self.conn.request(ACCESS, self.nodeid, &[&a], 0, false, How::Normal) {
+            Err(e) if e == -ENOSYS => {
+                self.conn.set_no(NO_ACCESS);
+                Ok(())
+            }
+            r => r.map(|_| ()),
+        })
+    }
+    fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
+        let (n, _) = self.getxattr_sized(name, 0).unwrap()?;
+        let (_, v) = self.getxattr_sized(name, n.max(1)).unwrap()?;
+        Ok(v)
+    }
+    fn getxattr_sized(&self, name: &str, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        Some((|| {
+            if !self.conn.has(NO_GETXATTR) {
+                return Err(-EOPNOTSUPP);
+            }
+            let mut a = Vec::with_capacity(8);
+            put32(&mut a, size as u32);
+            put32(&mut a, 0);
+            let (out, var) = if size == 0 { (8, false) } else { (size, true) };
+            match self.conn.request(GETXATTR, self.nodeid, &[&a, &cname(name)], out, var, How::Normal) {
+                Ok(o) if size == 0 => Ok((u32_at(&o, 0) as usize, Vec::new())),
+                Ok(o) => Ok((o.len(), o)),
+                Err(e) if e == -ENOSYS => {
+                    self.conn.set_no(NO_GETXATTR);
+                    Err(-EOPNOTSUPP)
+                }
+                Err(e) => Err(e),
+            }
+        })())
+    }
+    fn listxattr(&self) -> Result<Vec<String>, i64> {
+        let (n, _) = self.listxattr_sized(0).unwrap()?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let (_, v) = self.listxattr_sized(n).unwrap()?;
+        Ok(v.split(|&b| b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
+    }
+    fn listxattr_sized(&self, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        Some((|| {
+            if !self.conn.allowed() {
+                return Err(-EACCES);
+            }
+            if !self.conn.has(NO_LISTXATTR) {
+                return Err(-EOPNOTSUPP);
+            }
+            let mut a = Vec::with_capacity(8);
+            put32(&mut a, size as u32);
+            put32(&mut a, 0);
+            let (out, var) = if size == 0 { (8, false) } else { (size, true) };
+            match self.conn.request(LISTXATTR, self.nodeid, &[&a], out, var, How::Normal) {
+                Ok(o) if size == 0 => Ok((u32_at(&o, 0) as usize, Vec::new())),
+                Ok(o) => {
+                    // 名前はみな 0 で終わること (Linux の fuse_verify_xattr_list)
+                    if o.last().is_some_and(|&b| b != 0) || o.windows(2).any(|w| w == [0, 0]) || o.first() == Some(&0) {
+                        return Err(-EIO);
+                    }
+                    Ok((o.len(), o))
+                }
+                Err(e) if e == -ENOSYS => {
+                    self.conn.set_no(NO_LISTXATTR);
+                    Err(-EOPNOTSUPP)
+                }
+                Err(e) => Err(e),
+            }
+        })())
+    }
+    fn setxattr(&self, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), i64> {
+        let (op, no) = if value.is_some() { (SETXATTR, NO_SETXATTR) } else { (REMOVEXATTR, NO_REMOVEXATTR) };
+        if !self.conn.has(no) {
+            return Err(-EOPNOTSUPP);
+        }
+        let r = match value {
+            Some(v) => {
+                let mut a = Vec::with_capacity(8);
+                put32(&mut a, v.len() as u32);
+                put32(&mut a, flags);
+                self.conn.request(op, self.nodeid, &[&a, &cname(name), v], 0, false, How::Normal)
+            }
+            None => self.conn.request(op, self.nodeid, &[&cname(name)], 0, false, How::Normal),
+        };
+        match r {
+            Err(e) if e == -ENOSYS => {
+                self.conn.set_no(no);
+                Err(-EOPNOTSUPP)
+            }
+            r => {
+                self.stale();
+                r.map(|_| ())
+            }
+        }
+    }
+    fn truncate(&self, len: usize) -> Result<(), i64> {
+        self.truncate_fh(len, None)
+    }
+    /// READLINK (覚えない: Linux の cache_symlinks なし。atime が古くなる)
+    fn readlink(&self) -> Result<String, i64> {
+        if self.meta().mode & S_IFMT != S_IFLNK {
+            return Err(crate::why::inval());
+        }
+        let o = self.conn.request(READLINK, self.nodeid, &[], PAGE - 1, true, How::Normal);
+        self.st.borrow_mut().atime_stale = true;
+        String::from_utf8(o?).map_err(|_| -EIO)
+    }
+    /// 覚えている名前 (期限のあいだ) か LOOKUP (Linux の fuse_lookup と fuse_dentry_revalidate)
+    fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
+        if name.len() > NAME_MAX {
+            return Err(-ENAMETOOLONG);
+        }
+        if let Some((n, t)) = self.st.borrow().entries.get(name)
+            && fresh(*t)
+        {
+            return n.clone().map(|n| n as InodeRef).ok_or(-ENOENT);
+        }
+        let o = match self.conn.request(LOOKUP, self.nodeid, &[&cname(name)], 128, false, How::Normal) {
+            Ok(o) => o,
+            Err(e) => {
+                self.st.borrow_mut().entries.remove(name);
+                return Err(e);
+            }
+        };
+        let nodeid = u64_at(&o, 0);
+        let ev = until(u64_at(&o, 16), u32_at(&o, 32));
+        // nodeid 0 は「ない」を期限のあいだ覚える
+        if nodeid == 0 {
+            self.st.borrow_mut().entries.insert(name.into(), (None, ev));
+            return Err(-ENOENT);
+        }
+        let attr = &o[40..128];
+        if invalid_attr(attr) || (nodeid == ROOT_ID && u64_at(&o, 8) != 0) {
+            return Err(-EIO);
+        }
+        let n = self.conn.iget(nodeid, attr, u64_at(&o, 24), u32_at(&o, 36));
+        self.st.borrow_mut().entries.insert(name.into(), (Some(n.clone()), ev));
+        Ok(n)
+    }
+    fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
+        let h = Handle::open(self.rc(), 0o200000)?;
+        let mut list = Vec::new();
+        let mut pos = 0;
+        loop {
+            let mut out = Vec::new();
+            let next = self.readdir_fh(h.fh, h.flags, pos, 65536, &mut out)?;
+            if out.is_empty() {
+                break;
+            }
+            let mut p = 0;
+            while p < out.len() {
+                let ino = u64_at(&out, p);
+                let reclen = u16::from_le_bytes([out[p + 16], out[p + 17]]) as usize;
+                let ty = out[p + 18] as u32;
+                let name = &out[p + 19..p + reclen];
+                let name = String::from_utf8_lossy(&name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())]).into_owned();
+                if name != "." && name != ".." {
+                    list.push(DirEntry { name, ino, mode: ty << 12 });
+                }
+                p += reclen;
+            }
+            pos = next;
+        }
+        Ok(list)
+    }
+    fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {
+        let umask = crate::proc::current().files().umask;
+        let ty = node.type_bits();
+        match node {
+            NewNode::Dir => {
+                let mut a = Vec::with_capacity(8);
+                put32(&mut a, mode & 0o7777);
+                put32(&mut a, umask);
+                self.mk(MKDIR, name, &[&a, &cname(name)], S_IFDIR)
+            }
+            NewNode::Symlink(t) => self.mk(SYMLINK, name, &[&cname(name), &cname(&t)], S_IFLNK),
+            node => {
+                let rdev = match node {
+                    NewNode::Dev(ma, mi) | NewNode::Blk(ma, mi) => (ma & 0xfff) << 8 | (mi & 0xff) | (mi & !0xff) << 12,
+                    _ => 0,
+                };
+                let mut a = Vec::with_capacity(16);
+                put32(&mut a, ty | (mode & 0o7777));
+                put32(&mut a, rdev);
+                put32(&mut a, umask);
+                put32(&mut a, 0);
+                self.mk(MKNOD, name, &[&a, &cname(name)], ty)
+            }
+        }
+    }
+    fn link(&self, name: &str, target: &InodeRef) -> Result<(), i64> {
+        let t = target.as_any().downcast_ref::<Node>().map(|n| n.rc()).or_else(|| target.as_any().downcast_ref::<Handle>().map(|h| h.node.clone())).ok_or(-vfs::EXDEV)?;
+        let mut a = Vec::with_capacity(8);
+        put64(&mut a, t.nodeid);
+        let ty = t.meta().mode & S_IFMT;
+        self.mk(LINK, name, &[&a, &cname(name)], ty)?;
+        t.stale();
+        Ok(())
+    }
+    fn unlink(&self, name: &str, rmdir: bool) -> Result<(), i64> {
+        self.conn.request(if rmdir { RMDIR } else { UNLINK }, self.nodeid, &[&cname(name)], 0, false, How::Normal)?;
+        let mut st = self.st.borrow_mut();
+        if let Some((Some(n), _)) = st.entries.remove(name) {
+            n.stale();
+        }
+        st.attr_until = 0;
+        Ok(())
+    }
+    fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        let nd = newdir.as_any().downcast_ref::<Node>().map(|n| n.rc()).or_else(|| newdir.as_any().downcast_ref::<Handle>().map(|h| h.node.clone())).ok_or(-vfs::EXDEV)?;
+        let mut a = Vec::with_capacity(8);
+        put64(&mut a, nd.nodeid);
+        self.conn.request(RENAME, self.nodeid, &[&a, &cname(old), &cname(new)], 0, false, How::Normal)?;
+        let moved = self.st.borrow_mut().entries.remove(old);
+        self.stale();
+        let mut st = nd.st.borrow_mut();
+        st.entries.remove(new);
+        st.attr_until = 0;
+        if let Some((Some(n), _)) = moved {
+            n.stale();
+        }
+        Ok(())
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), i64> {
+        self.setattr(FATTR_MODE, None, |a| a[68..72].copy_from_slice(&(mode & 0o7777).to_le_bytes()))
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), i64> {
+        let valid = if uid.is_some() { FATTR_UID } else { 0 } | if gid.is_some() { FATTR_GID } else { 0 };
+        self.setattr(valid, None, |a| {
+            a[76..80].copy_from_slice(&uid.unwrap_or(0).to_le_bytes());
+            a[80..84].copy_from_slice(&gid.unwrap_or(0).to_le_bytes());
+        })
+    }
+    fn set_mtime(&self, ns: u64) -> Result<(), i64> {
+        self.set_times(None, Some(ns))
+    }
+    fn set_times(&self, atime: Option<u64>, mtime: Option<u64>) -> Result<(), i64> {
+        let valid = if atime.is_some() { FATTR_ATIME } else { 0 } | if mtime.is_some() { FATTR_MTIME } else { 0 };
+        self.setattr(valid, None, |a| {
+            let (at, mt) = (atime.unwrap_or(0), mtime.unwrap_or(0));
+            a[32..40].copy_from_slice(&(at / 1_000_000_000).to_le_bytes());
+            a[40..48].copy_from_slice(&(mt / 1_000_000_000).to_le_bytes());
+            a[56..60].copy_from_slice(&((at % 1_000_000_000) as u32).to_le_bytes());
+            a[60..64].copy_from_slice(&((mt % 1_000_000_000) as u32).to_le_bytes());
+        })
+    }
+    /// 種類 (FUSE_SUPER_MAGIC) だけ (要求を送らない: statx の mgtime なども見る)。statfs(2) は try_statfs
+    fn statfs(&self) -> [u8; 120] {
+        let mut b = [0u8; 120];
+        b[0..8].copy_from_slice(&SUPER_MAGIC.to_le_bytes());
+        b
+    }
+    /// STATFS (Linux の fuse_statfs: ほかの人には種類だけ)
+    fn try_statfs(&self) -> Result<[u8; 120], i64> {
+        let mut b = self.statfs();
+        if !self.conn.allowed() {
+            return Ok(b);
+        }
+        let o = self.conn.request(STATFS, self.nodeid, &[], 80, false, How::Normal)?;
+        // struct kstatfs: blocks bfree bavail files ffree (u64)、bsize namelen frsize (u32)
+        let (bsize, namelen, frsize) = (u32_at(&o, 40) as u64, u32_at(&o, 44) as u64, u32_at(&o, 48) as u64);
+        let frsize = if frsize == 0 { bsize } else { frsize };
+        for (off, v) in [(8, bsize), (16, u64_at(&o, 0)), (24, u64_at(&o, 8)), (32, u64_at(&o, 16)), (40, u64_at(&o, 24)), (48, u64_at(&o, 32)), (64, namelen), (72, frsize)] {
+            b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(b)
+    }
+}
+
+// ---- 開いた口 ----
+
+/// 開いた口 (OPEN / OPENDIR の fh: Linux の fuse_file)。file::Kind::Inode に入り、最後の口が閉じたら RELEASE
+pub struct Handle {
+    node: Rc<Node>,
+    fh: u64,
+    /// 開いたときの印 (OPEN と READ と RELEASE の flags: Linux の f_flags)
+    flags: u32,
+    open_flags: u32,
+    dir: bool,
+    /// OPEN を送らなかった (サーバーが ENOSYS: no_open)。RELEASE もいらない
+    no_release: bool,
+}
+
+impl Handle {
+    fn open(node: Rc<Node>, flags: u32) -> Result<Rc<Handle>, i64> {
+        let dir = node.meta().is_dir();
+        let conn = node.conn.clone();
+        let flags = (flags & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC)) | O_LARGEFILE;
+        let no = if dir { NO_OPENDIR } else { NO_OPEN };
+        let (fh, open_flags, no_release) = if !conn.has(no) {
+            (0, 0, true)
+        } else {
+            let mut a = Vec::with_capacity(8);
+            put32(&mut a, flags);
+            put32(&mut a, 0);
+            match conn.request(if dir { OPENDIR } else { OPEN }, node.nodeid, &[&a], 16, false, How::Normal) {
+                Ok(o) => (u64_at(&o, 0), u32_at(&o, 8), false),
+                Err(e) if e == -ENOSYS => {
+                    conn.set_no(no);
+                    (0, 0, true)
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        // FOPEN_KEEP_CACHE がなければ、読んだページを捨てる (Linux の fuse_finish_open の invalidate_inode_pages2)
+        if !dir && open_flags & FOPEN_KEEP_CACHE == 0 {
+            node.st.borrow_mut().pages.clear();
+        }
+        Ok(Rc::new(Handle { node, fh, flags, open_flags, dir, no_release }))
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if self.no_release {
+            return;
+        }
+        let mut a = Vec::with_capacity(24);
+        put64(&mut a, self.fh);
+        put32(&mut a, self.flags);
+        put32(&mut a, 0);
+        put64(&mut a, 0);
+        let op = if self.dir { RELEASEDIR } else { RELEASE };
+        let conn = &self.node.conn;
+        if let Ok(r) = conn.make(op, self.node.nodeid, &[&a], 0, false, How::NoCreds, Some(ignore_end)) {
+            conn.queue(r);
+        }
+    }
+}
+
+impl Inode for Handle {
+    fn id(&self) -> (usize, u64) {
+        self.node.id()
+    }
+    fn meta(&self) -> Meta {
+        self.node.meta()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        if self.dir {
+            return Err(-vfs::EISDIR);
+        }
+        if self.open_flags & FOPEN_DIRECT_IO != 0 {
+            self.node.direct_read(self.fh, self.flags, off, buf)
+        } else {
+            self.node.cached_read(self.fh, self.flags, off, buf)
+        }
+    }
+    fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        self.node.write_fh(self.fh, self.flags, off, buf)
+    }
+    fn sleeps(&self) -> bool {
+        true
+    }
+    fn getattr(&self) -> Result<(), i64> {
+        self.node.refresh(Some(self.fh))
+    }
+    fn blksize(&self) -> u32 {
+        self.node.blksize()
+    }
+    fn flush(&self) -> Result<(), i64> {
+        if self.dir {
+            return Ok(());
+        }
+        self.node.flush_fh(self.fh, self.open_flags)
+    }
+    fn sync(&self) -> Result<(), i64> {
+        self.node.fsync_fh(self.fh, self.dir)
+    }
+    fn getdents(&self, pos: u64, max: usize, out: &mut Vec<u8>) -> Option<Result<u64, i64>> {
+        Some(self.node.readdir_fh(self.fh, self.flags, pos, max, out))
+    }
+    fn ioctl(&self, cmd: u64, arg: usize) -> Option<Result<i64, i64>> {
+        Some(self.node.ioctl_fh(self.fh, self.dir, cmd as u32, arg))
+    }
+    fn truncate(&self, len: usize) -> Result<(), i64> {
+        self.node.truncate_fh(len, Some(self.fh))
+    }
+    fn permission(&self, m: &Meta, want: u32) -> Option<Result<(), i64>> {
+        self.node.permission(m, want)
+    }
+    fn access(&self, mask: u32) -> Option<Result<(), i64>> {
+        self.node.access(mask)
+    }
+    fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
+        self.node.getxattr(name)
+    }
+    fn getxattr_sized(&self, name: &str, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        self.node.getxattr_sized(name, size)
+    }
+    fn listxattr(&self) -> Result<Vec<String>, i64> {
+        self.node.listxattr()
+    }
+    fn listxattr_sized(&self, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        self.node.listxattr_sized(size)
+    }
+    fn setxattr(&self, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), i64> {
+        self.node.setxattr(name, value, flags)
+    }
+    fn readlink(&self) -> Result<String, i64> {
+        self.node.readlink()
+    }
+    fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
+        self.node.lookup(name)
+    }
+    fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
+        self.node.readdir()
+    }
+    fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {
+        self.node.create(name, mode, node)
+    }
+    fn link(&self, name: &str, target: &InodeRef) -> Result<(), i64> {
+        self.node.link(name, target)
+    }
+    fn unlink(&self, name: &str, rmdir: bool) -> Result<(), i64> {
+        self.node.unlink(name, rmdir)
+    }
+    fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        self.node.rename(old, newdir, new)
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), i64> {
+        self.node.set_mode(mode)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), i64> {
+        self.node.set_owner(uid, gid)
+    }
+    fn set_mtime(&self, ns: u64) -> Result<(), i64> {
+        self.node.set_mtime(ns)
+    }
+    fn set_times(&self, atime: Option<u64>, mtime: Option<u64>) -> Result<(), i64> {
+        self.node.set_times(atime, mtime)
+    }
+    fn statfs(&self) -> [u8; 120] {
+        self.node.statfs()
+    }
+    fn try_statfs(&self) -> Result<[u8; 120], i64> {
+        self.node.try_statfs()
+    }
+}
