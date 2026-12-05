@@ -702,7 +702,7 @@ madvise と prctl も Linux の答えに (2026-11-15。前は知らない値も 
 - prctl: 知らないものは EINVAL (Linux と同じ。手本の設定にない SET_VMA、TID_ADDRESS、MEMORY_MERGE、SVE なども)。
   PDEATHSIG (0〜64。スレッドごと、fork した子は 0、id が変われば 0。親のプロセスが終わると、みなし子をわたすときに
   そのプロセスへ SI_USER で送る: Linux は子を作ったスレッドが終わったときに送るが、aios の子は代表スレッドのものなので、
-  プロセスが終わったとき)、CHILD_SUBREAPER (代表スレッドに。終わったプロセスの子は、いちばん近い SUBREAPER の先祖
+  プロセスが終わったとき。aios がえらんだちがい pdeathsig-thread)、CHILD_SUBREAPER (代表スレッドに。終わったプロセスの子は、いちばん近い SUBREAPER の先祖
   (生きているもの) へ、なければ init へ: Linux の find_new_reaper)、KEEPCAPS と SECUREBITS (CAP_SETPCAP がなければ
   EPERM)、CAPBSET_READ / DROP、CAP_AMBIENT (ambient はない: IS_SET は 0、RAISE は EPERM)、TIMING、THP_DISABLE (持ち
   ものごと、fork と exec で受けつぐ)、TSC (いつも読める)、MCE_KILL、IO_FLUSHER と SET_MM (CAP_SYS_RESOURCE がなければ
@@ -4804,6 +4804,8 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | memcg-exact-charge | memory.current (と親の数、memory.max と memory.high のくらべ) は、使っているページの数そのもの: 触ったページを 1 枚ずつ charge し、返すと外す (memcg::charge。ページ表と tmpfs のページも)。test/memcg.c は Linux とおおまかな幅でくらべる | CPU ごとに 64 ページ (MEMCG_CHARGE_BATCH) まとめて charge して先にとっておく (per-CPU の stock) ので、memory.current は使っているより CPU ごとに 64 ページまで多く見え、とっておいたぶんで触るあいだは増えない (memory.max に近づくとまとめない) | memory.current と memory.peak が、中のプロセスが使っているページどおりになる (cgroup どうしをくらべたり、小さな memory.max を決めたりしやすい)。aios の charge はロックなしの数の足し引きなので、まとめなくても速い |
 | getrusage-fields | getrusage と wait4 の ru_msgsnd と ru_msgrcv は、ソケットで送ったメッセージ (send、sendto、sendmsg と、ソケットへの write の 1 回ずつ。sendmmsg は送った数) と受けたメッセージ (1 バイト以上受けたもの。recvmmsg は受けた数)、ru_nsignals はハンドラに渡したシグナルの数 (socket::count_msgs、signal::setup_frame。スレッドごとに数え、ほかの欄と同じく終わったスレッドと回収した子の分も) | どれもいつも 0 (getrusage(2) が unmaintained とする欄。struct rusage にはある) | BSD (FreeBSD の sosend、soreceive、postsig) と同じく、プロセスがしたことが分かる。0 のままの欄は、数えていないのか、なかったのか分からない |
 | sendmmsg-error | sendmmsg が 1 つ目より後でしくじったら (読めない中身の EFAULT など)、送った数を返し、そのエラーはとっておく: SO_ERROR か次の送り (send、sendto、sendmsg、sendmmsg、ソケットへの write) でかならず返して消す (それまで POLLERR。file の send_err)。EAGAIN (いっぱい) と EINTR (シグナル) はとっておかない | 送った数を返し、エラーはなくす (次の send はふつうに送れ、SO_ERROR も 0: sendmmsg(2) の BUGS) | 送れなかったわけが分かる (やりなおしで同じエラーになるとはかぎらない)。recvmmsg-error と同じ考え |
+| pdeathsig-thread | PR_SET_PDEATHSIG のシグナルは、親のプロセス (スレッドのみな) が終わり、みなし子をわたすときに送る (proc::reparent_kids。子は親の代表スレッドのもの)。親のほかのスレッドが終わっても送らない | 子を作った親のスレッドが終わったときに送る (親のほかのスレッドがまだ動いていて、getppid も変わらないのに: PR_SET_PDEATHSIG(2const)) | 「親が終わったら」のつもりで使われる。作ったスレッドが先に終わるだけで子が殺されない (Go の exec は、そのために LockOSThread している)。test/chosen.c が、スレッドが fork した子で確かめる |
+| mmap-eof-zero | 写しでファイルの終わりの先 (終わりのページの中) に書いたものは、書き出すとき (msync、munmap、プロセスの終わり、sync: vm::write_back) と、新しく写すとき (mmap: vm::zero_eof_tail。写しの表にそのページがあれば) に 0 にする。ファイルには書かれない (Linux と同じ) | 終わりの先に書いたものがページキャッシュに残り、閉じて munmap したあとも、あとの写し (ほかのプロセスのものも) に見える (mmap(2) の BUGS) | POSIX は、終わりのページの残りはいつも 0 で写し、終わりの先への書きこみはファイルに残らないと決めている。ほかのプロセスがいつ写しても、前の人のごみが見えない。test/chosen.c が ext4 と tmpfs で、写しているあいだのほかのプロセスの写しと munmap のあとの写しを確かめる |
 
 #### 手本の Linux のまちがい
 

@@ -15,12 +15,14 @@
 #include <string.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/sendfile.h>
@@ -614,6 +616,124 @@ static void sendmmsg_error(void) {
           n == 1 && !(pf.revents & POLLERR) && sr[0] == 1 && sr[1] == 1 && n2 == 1 && so == 0 && sr2 == 1, got);
 }
 
+static void mmap_eof_zero(void) {
+    // 100 バイトのファイルを MAP_SHARED で写し、終わりの先 (同じページの 200) に書く。写したまま別のプロセスが写すと、
+    // aios は終わりの先を 0 にしてから写す (書いたほうの写しにも映る)。munmap して閉じて写しなおしても 0。Linux は
+    // 書いたものがページキャッシュに残るので、どれにも見える (mmap(2) の BUGS)。ファイルの大きさは変わらない
+    char p[4200], got[260];
+    snprintf(p, sizeof p, "%s/.ch-eof", dir);
+    unlink(p);
+    int fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0600), pp[2];
+    char data[100];
+    memset(data, 'a', sizeof data);
+    if (fd < 0 || write(fd, data, sizeof data) != sizeof data || pipe(pp) != 0) {
+        printf("FAIL mmap-eof-zero (%s): %s\n", dir, strerror(errno));
+        fails++;
+        return;
+    }
+    char *m1 = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m1 == MAP_FAILED) {
+        printf("FAIL mmap-eof-zero (%s): mmap %s\n", dir, strerror(errno));
+        fails++;
+        return;
+    }
+    m1[200] = 'X';
+    // 別のプロセスが写す (書いたほうが写しているあいだ)
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+        char c = m == MAP_FAILED ? '?' : m[200];
+        _exit(write(pp[1], &c, 1) == 1 ? 0 : 1);
+    }
+    char c2 = '?';
+    if (pid < 0 || read(pp[0], &c2, 1) != 1)
+        c2 = '?';
+    if (pid > 0)
+        waitpid(pid, NULL, 0);
+    char c1 = m1[200];
+    munmap(m1, 4096);
+    close(fd);
+    fd = open(p, O_RDONLY);
+    char *m3 = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    char c3 = m3 == MAP_FAILED ? '?' : m3[200];
+    struct stat st;
+    fstat(fd, &st);
+    if (m3 != MAP_FAILED)
+        munmap(m3, 4096);
+    close(fd);
+    close(pp[0]);
+    close(pp[1]);
+    unlink(p);
+#define EOFC(c) ((c) == 'X' ? "X" : (c) == 0 ? "0" : "?")
+    snprintf(got, sizeof got,
+             "wrote X past the end (200 of 100): another process's new mapping sees %s (the writer then %s), a mapping after munmap %s, size %lld",
+             EOFC(c2), EOFC(c1), EOFC(c3), (long long)st.st_size);
+#undef EOFC
+    check("mmap-eof-zero", c2 == 0 && c1 == 0 && c3 == 0 && st.st_size == 100,
+          c2 == 'X' && c1 == 'X' && c3 == 'X' && st.st_size == 100, got);
+}
+
+static int pds_pipe[2], pds_ready[2];
+static volatile sig_atomic_t pds_got;
+static void pds_hand(int s) {
+    (void)s;
+    pds_got = 1;
+}
+
+static void *pds_thread(void *a) {
+    pid_t *pid = a;
+    *pid = fork();
+    if (*pid == 0) {
+        signal(SIGUSR1, pds_hand);
+        prctl(PR_SET_PDEATHSIG, SIGUSR1);
+        pid_t pp = getppid();
+        if (write(pds_ready[1], "r", 1) != 1)
+            _exit(1);
+        // 親のスレッドが終わってから 300 ms 待つ
+        for (int k = 0; k < 60 && !pds_got; k++)
+            usleep(5000);
+        char out[2] = {pds_got ? 'S' : 'N', getppid() == pp ? '=' : '!'};
+        if (write(pds_pipe[1], out, 2) != 2)
+            _exit(1);
+        _exit(0);
+    }
+    char c;
+    if (*pid > 0 && read(pds_ready[0], &c, 1) != 1)
+        *pid = -1;
+    return NULL;
+}
+
+static void pdeathsig_thread(void) {
+    // スレッドが fork した子が PR_SET_PDEATHSIG をつけ、そのスレッドが終わる (プロセスはつづく)。aios は親のプロセスが
+    // 終わったときだけ送るので、子にシグナルは来ない。Linux は子を作ったスレッドが終わると送る (ppid は変わらないのに:
+    // PR_SET_PDEATHSIG(2const))
+    char got[200];
+    if (pipe(pds_pipe) != 0 || pipe(pds_ready) != 0) {
+        printf("FAIL pdeathsig-thread (%s): pipe\n", dir);
+        fails++;
+        return;
+    }
+    pds_got = 0;
+    pthread_t t;
+    pid_t pid = -1;
+    pthread_create(&t, NULL, pds_thread, &pid);
+    pthread_join(t, NULL);
+    char r[2] = {'?', '?'};
+    struct pollfd p = {pds_pipe[0], POLLIN, 0};
+    if (pid > 0 && poll(&p, 1, 3000) == 1 && read(pds_pipe[0], r, 2) != 2)
+        r[1] = '?';
+    if (pid > 0)
+        waitpid(pid, NULL, 0);
+    close(pds_pipe[0]);
+    close(pds_pipe[1]);
+    close(pds_ready[0]);
+    close(pds_ready[1]);
+    snprintf(got, sizeof got, "after the forking thread exited, the child %s SIGUSR1 (PDEATHSIG), ppid %s",
+             r[0] == 'S' ? "got" : r[0] == 'N' ? "did not get" : "did not answer",
+             r[1] == '=' ? "unchanged" : r[1] == '!' ? "changed" : "?");
+    check("pdeathsig-thread", r[0] == 'N' && r[1] == '=', r[0] == 'S' && r[1] == '=', got);
+}
+
 static long long mono_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1052,6 +1172,7 @@ int main(int argc, char **argv) {
         pipe_fault();
         pipe_nowait();
         unix_gc_now();
+        mmap_eof_zero();
         // ファイルシステムによらないもの
         if (i == 1) {
             select_ebadf();
@@ -1062,6 +1183,7 @@ int main(int argc, char **argv) {
             timerfd_cputime();
             recvmmsg_error();
             sendmmsg_error();
+            pdeathsig_thread();
             stop_eintr();
             rlimit_cpu_raise();
             getcwd_unreachable();

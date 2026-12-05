@@ -1588,7 +1588,8 @@ fn kid_unlink(child: usize) {
 /// me (スロット) の子をみな、いちばん近い CHILD_SUBREAPER の先祖 (生きているもの)、なければ init にわたす (Linux の
 /// forget_original_parent と find_new_reaper): その子の並びの末尾へ同じ順で。子のスレッドの ppid も (getppid。Linux は
 /// 子のスレッドみなの real_parent を変える)。PDEATHSIG をつけている子のスレッドには、そのプロセスにシグナルを (Linux と
-/// 同じく SI_USER、送り手は終わるプロセス)。終わっている (ゾンビの) 子は、ひきとる人に SIGCHLD を送って、wait で眠って
+/// 同じく SI_USER、送り手は終わるプロセス)。子は親の代表スレッドのものなので、親のプロセスが終わったときだけ送る:
+/// aios がえらんだちがい (pdeathsig-thread)。Linux は子を作った親のスレッドが終わると送る (PR_SET_PDEATHSIG(2const))。終わっている (ゾンビの) 子は、ひきとる人に SIGCHLD を送って、wait で眠って
 /// いれば起こす (ゾンビがいなければ起こさない)
 fn reparent_kids(me: usize) {
     let ps = procs();

@@ -125,6 +125,23 @@ fn write_back(key: &FileKey, c: &Cached) {
     }
 }
 
+/// 新しく写すとき (mmap): ファイルの off から len を写し、そこに終わりのページがあって写しの表にあれば、終わりの先
+/// (同じページの中) を 0 にする (ほかの人が写しで書いたごみが見えない。その人の写しにも映る)。書き出すとき
+/// (write_back) とあわせて、いつ写しても終わりの先は 0: aios がえらんだちがい (mmap-eof-zero)。
+/// Linux は終わりの先に書いたものがページキャッシュに残り、あとの写しに見える (mmap(2) の BUGS)
+pub fn zero_eof_tail(ino: &InodeRef, off: usize, len: usize) {
+    let size = ino.meta().size as usize;
+    if size % PGSIZE == 0 || size < off || size >= off.saturating_add(len) {
+        return;
+    }
+    if let Some(c) = shared_file().get(&file_key(ino, size))
+        && !c.hole
+    {
+        let n = size % PGSIZE;
+        unsafe { core::ptr::write_bytes(c.page.add(n), 0, PGSIZE - n) };
+    }
+}
+
 /// ファイルシステムが id のページ index のブロックをとる: 写しの表が穴の 0 のページを持っていれば、それをそのまま
 /// ブロックのページにしてもらう (参照をひとつ足して返す。写している人のページがそのままブロックになるので、書いたものが映る)
 // [lockless]

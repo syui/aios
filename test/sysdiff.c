@@ -312,6 +312,8 @@ static const struct {
     {"memcg-exact-charge", "memory.current は使っているページの数そのもの (触ったページを 1 枚ずつ charge する)。Linux は CPU ごとに 64 ページずつまとめて charge して先にとっておく (MEMCG_CHARGE_BATCH) ので、使っているより多く見え、とっておいたぶんで触るあいだは増えない。ロボットは cgroup を見ない (test/chosen.c と test/memcg.c がたしかめる)"},
     {"getrusage-fields", "getrusage と wait4 の ru_msgsnd、ru_msgrcv (ソケットで送り受けたメッセージ) と ru_nsignals (ハンドラに渡したシグナル) を BSD と同じく数える。Linux はいつも 0 (getrusage(2) の unmaintained の欄)。ロボットは rusage を見ない (test/chosen.c がたしかめる)"},
     {"sendmmsg-error", "sendmmsg が 1 つ目より後でしくじったときのエラーをとっておき、SO_ERROR か次の送り (send、sendto、sendmsg、sendmmsg、write) でかならず返す (それまで POLLERR)。Linux はなくす (sendmmsg(2) の BUGS)。ロボットは sendmmsg を使わない (test/chosen.c がたしかめる)"},
+    {"pdeathsig-thread", "PR_SET_PDEATHSIG のシグナルは、親のプロセス (スレッドのみな) が終わったときに送る。Linux は子を作った親のスレッドが終わったときに送る (親のほかのスレッドがまだ動いていても: PR_SET_PDEATHSIG(2const))。ロボットはスレッドを作らない (test/chosen.c がたしかめる)"},
+    {"mmap-eof-zero", "写しでファイルの終わりの先 (同じページの中) に書いたものは、書き出すとき (msync、munmap、終わり、sync) と、新しく写すとき (mmap) に 0 にする (いつ写しても終わりの先は 0: POSIX のとおり)。Linux はページキャッシュに残り、munmap したあとも、あとの写しに見える (mmap(2) の BUGS)。ロボットの mread は終わりの先も読むので、終わりの先に mwrite してから msync、munmap、mmap をはさんで同じところを mread すると答えがちがう (いまの種にはない。test/chosen.c がたしかめる)"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)
