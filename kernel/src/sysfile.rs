@@ -1468,7 +1468,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             let ino = parent.create(&name, mode as u32 & 0o7777 & !umask(), NewNode::File)?;
             own_new(&c, &parent, &ino)?;
             vfs::remember_new(&full, &parent, &name, &ino);
-            inotify::dir_event(&parent, &name, inotify::IN_CREATE, 0);
+            inotify::entry(&parent, &name, &ino, inotify::IN_CREATE);
             // 作ったばかりのものは mode に関係なく開ける (DAC)。LSM の開く (security_file_open: landlock の READ_FILE /
             // WRITE_FILE、AppArmor の open) は作ったあとに: だめなら作ったものは残る (Linux と同じ)。返すのは開いたファイルに
             // 覚えるもの (lsm_deny)
@@ -1896,7 +1896,7 @@ pub fn mkdirat(dirfd: i64, pathp: usize, mode: u64) -> R {
     let ino = parent.create(&name, mode as u32 & 0o1777 & !umask(), NewNode::Dir)?;
     own_new(&c, &parent, &ino)?;
     vfs::remember_new(&full, &parent, &name, &ino);
-    inotify::dir_event(&parent, &name, inotify::IN_CREATE | inotify::IN_ISDIR, 0);
+    inotify::entry(&parent, &name, &ino, inotify::IN_CREATE | inotify::IN_ISDIR);
     Ok(0)
 }
 
@@ -1928,7 +1928,7 @@ pub fn mknodat(dirfd: i64, pathp: usize, mode: u64, dev: u64) -> R {
     break_deleg(&parent)?;
     let ino = parent.create(&name, mode & 0o7777 & !umask(), node)?;
     own_new(&c, &parent, &ino)?;
-    inotify::dir_event(&parent, &name, inotify::IN_CREATE, 0);
+    inotify::entry(&parent, &name, &ino, inotify::IN_CREATE);
     Ok(0)
 }
 
@@ -1949,14 +1949,17 @@ pub fn bind_sock(path: &str, mode: u32) -> Result<(InodeRef, InodeRef, String, S
     break_deleg(&parent)?;
     let ino = parent.create(&name, mode & 0o7777 & !umask(), NewNode::Sock)?;
     own_new(&c, &parent, &ino)?;
-    inotify::dir_event(&parent, &name, inotify::IN_CREATE, 0);
+    inotify::entry(&parent, &name, &ino, inotify::IN_CREATE);
     Ok((ino, parent, name, full))
 }
 
 /// bind_sock で作った名前を消す (もう名前のあるソケットだった: Linux の unix_bind_bsd の vfs_unlink。許可は見ない)
 pub fn unbind_sock(parent: &InodeRef, name: &str) {
-    if parent.unlink(name, false).is_ok() {
-        inotify::dir_event(parent, name, inotify::IN_DELETE, 0);
+    let child = if inotify::active() { parent.lookup(name).ok() } else { None };
+    if parent.unlink(name, false).is_ok()
+        && let Some(c) = child
+    {
+        inotify::entry(parent, name, &c, inotify::IN_DELETE);
     }
 }
 
@@ -2035,8 +2038,8 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
         if dir || v.meta().nlink == 0 {
             inotify::gone(&v);
         }
+        inotify::entry(&parent, &name, &v, inotify::IN_DELETE | if dir { inotify::IN_ISDIR } else { 0 });
     }
-    inotify::dir_event(&parent, &name, inotify::IN_DELETE | if dir { inotify::IN_ISDIR } else { 0 }, 0);
     Ok(0)
 }
 
@@ -2058,7 +2061,7 @@ pub fn symlinkat(targetp: usize, dirfd: i64, pathp: usize) -> R {
     break_deleg(&parent)?;
     let ino = parent.create(&name, 0o777, NewNode::Symlink(target))?;
     own_new(&c, &parent, &ino)?;
-    inotify::dir_event(&parent, &name, inotify::IN_CREATE, 0);
+    inotify::entry(&parent, &name, &ino, inotify::IN_CREATE);
     Ok(0)
 }
 
@@ -2094,8 +2097,9 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     break_deleg(&parent)?;
     break_deleg(&ino)?;
     parent.link(&name, &ino)?;
-    inotify::dir_event(&parent, &name, inotify::IN_CREATE, 0);
+    // Linux の fsnotify_link の順: リンクの数が変わった ATTRIB、それから親に CREATE
     inotify::self_event(&ino, inotify::IN_ATTRIB);
+    inotify::entry(&parent, &name, &ino, inotify::IN_CREATE);
     Ok(0)
 }
 
@@ -2209,12 +2213,9 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
         // あとで消しても片づかない: orphan のまま残った)
         vfs::forget(&ofull);
         vfs::forget(&nfull);
-        let ck = inotify::cookie();
+        // Linux と同じく 2 回 (それぞれの cookie で)
         for (from_dir, from, to_dir, to, ino) in [(&op, &oname, &np, &nname, &moving), (&np, &nname, &op, &oname, target.as_ref().unwrap())] {
-            let isdir = if ino.meta().is_dir() { inotify::IN_ISDIR } else { 0 };
-            inotify::dir_event(from_dir, from, inotify::IN_MOVED_FROM | isdir, ck);
-            inotify::dir_event(to_dir, to, inotify::IN_MOVED_TO | isdir, ck);
-            inotify::self_event(ino, inotify::IN_MOVE_SELF | isdir);
+            inotify::rename(from_dir, from, to_dir, to, ino, None);
         }
         return Ok(0);
     }
@@ -2223,13 +2224,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     op.rename(&oname, &np, &nname)?;
     vfs::forget(&ofull);
     vfs::forget(&nfull);
-    {
-        let isdir = if moving.meta().is_dir() { inotify::IN_ISDIR } else { 0 };
-        let ck = inotify::cookie();
-        inotify::dir_event(&op, &oname, inotify::IN_MOVED_FROM | isdir, ck);
-        inotify::dir_event(&np, &nname, inotify::IN_MOVED_TO | isdir, ck);
-        inotify::self_event(&moving, inotify::IN_MOVE_SELF | isdir);
-    }
+    inotify::rename(&op, &oname, &np, &nname, &moving, replaced.as_ref());
     if let Some(r) = replaced
         && (r.meta().is_dir() || r.meta().nlink == 0)
     {
@@ -2417,7 +2412,9 @@ pub fn truncate(pathp: usize, len: i64) -> R {
     vfs::fsize_grow(&ino, len as u64)?;
     vfs::drop_privs(&ino)?;
     ino.truncate(len as usize)?;
-    inotify::self_event(&ino, inotify::IN_MODIFY);
+    // Linux の fsnotify_change: 入っているディレクトリにも (名前つき)
+    let p = notify_parent(&full);
+    inotify::dentry(p.as_ref().map(|(d, n)| (d, n.as_str())), &ino, inotify::IN_MODIFY);
     Ok(0)
 }
 
@@ -2510,9 +2507,16 @@ fn attrib_at(dirfd: i64, pathp: usize) {
         && let Ok(ino) = parent.lookup(&name)
     {
         let isdir = if ino.meta().is_dir() { inotify::IN_ISDIR } else { 0 };
-        inotify::dir_event(&parent, &name, inotify::IN_ATTRIB | isdir, 0);
-        inotify::self_event(&ino, inotify::IN_ATTRIB | isdir);
+        inotify::dentry(Some((&parent, &name)), &ino, inotify::IN_ATTRIB | isdir);
     }
+}
+
+/// 知らせのための、パス (先頭 / はあってもなくても) の入っているディレクトリと名前。見張る人がいないときと根は None
+fn notify_parent(full: &str) -> Option<(InodeRef, String)> {
+    if !inotify::active() {
+        return None;
+    }
+    vfs::parent_of("", &alloc::format!("/{}", full.trim_start_matches('/'))).ok().filter(|(_, n)| !n.is_empty())
 }
 
 fn attrib_fd(fd: u64) {
@@ -2521,10 +2525,8 @@ fn attrib_fd(fd: u64) {
         && let Kind::Inode(ino, p) = &f.borrow().kind
     {
         let isdir = if ino.meta().is_dir() { inotify::IN_ISDIR } else { 0 };
-        if let Ok((parent, name)) = vfs::parent_of("", &alloc::format!("/{}", p)) {
-            inotify::dir_event(&parent, &name, inotify::IN_ATTRIB | isdir, 0);
-        }
-        inotify::self_event(ino, inotify::IN_ATTRIB | isdir);
+        let parent = vfs::parent_of("", &alloc::format!("/{}", p)).ok();
+        inotify::dentry(parent.as_ref().map(|(d, n)| (d, n.as_str())), ino, inotify::IN_ATTRIB | isdir);
     }
 }
 
@@ -2783,7 +2785,7 @@ pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
 
 pub fn statfs(pathp: usize, buf: usize) -> R {
     let ino = at(AT_FDCWD, pathp, 0)?;
-    out(buf, &ino.try_statfs()?)?;
+    out(buf, &vfs::statfs(&ino)?)?;
     Ok(0)
 }
 
@@ -2794,8 +2796,8 @@ pub fn fstatfs(fd: u64, buf: usize) -> R {
         _ => None,
     };
     let b = match ino {
-        Some(i) => i.try_statfs()?,
-        None => vfs::root().statfs(),
+        Some(i) => vfs::statfs(&i)?,
+        None => vfs::statfs(&vfs::root())?,
     };
     out(buf, &b)?;
     Ok(0)

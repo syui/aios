@@ -5,7 +5,8 @@
 //   無視する印 (FAN_MARK_IGNORED_MASK、FAN_MARK_IGNORE、書くと消える、SURV_MODIFY)、あふれ (max_queued_events)、
 //   read・poll・FIONREAD・write。許しを待つできごと (FAN_CLASS_CONTENT と PRE_CONTENT: OPEN_PERM、ACCESS_PERM、
 //   OPEN_EXEC_PERM、答え (FAN_ALLOW、FAN_DENY、errno)、待つあいだのシグナル、kill、グループを閉じる、グループの順、
-//   開いたときに許しを待つグループがなかった口)
+//   開いたときに許しを待つグループがなかった口)。FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID: 作る、
+//   消す、名前を変える (FAN_RENAME)、属性、DELETE_SELF、MOVE_SELF、親と名前、まとめかた、ファイルシステムの印)
 // 出すのは決まった行だけ (inode の番号や pid はそのまま出さない)。引数はためすディレクトリ (それぞれ同じことをする)
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <dirent.h>
 #include <signal.h>
@@ -38,6 +40,15 @@
 #endif
 #ifndef FAN_MNT_ATTACH
 #define FAN_MNT_ATTACH 0x01000000
+#endif
+#ifndef FAN_RENAME
+#define FAN_RENAME 0x10000000
+#endif
+#ifndef FAN_REPORT_TARGET_FID
+#define FAN_REPORT_TARGET_FID 0x00001000
+#endif
+#ifndef AT_HANDLE_FID
+#define AT_HANDLE_FID 0x200
 #endif
 
 static char dir[256];
@@ -76,7 +87,7 @@ static void maskstr(char *o, size_t n, uint64_t m) {
         {FAN_CREATE, "CREATE"}, {FAN_DELETE, "DELETE"}, {FAN_DELETE_SELF, "DELETE_SELF"}, {FAN_MOVE_SELF, "MOVE_SELF"},
         {FAN_OPEN_EXEC, "OPEN_EXEC"}, {FAN_Q_OVERFLOW, "Q_OVERFLOW"}, {FAN_OPEN_PERM, "OPEN_PERM"},
         {FAN_ACCESS_PERM, "ACCESS_PERM"}, {FAN_OPEN_EXEC_PERM, "OPEN_EXEC_PERM"}, {FAN_EVENT_ON_CHILD, "ON_CHILD"},
-        {FAN_ONDIR, "ONDIR"},
+        {FAN_RENAME, "RENAME"}, {FAN_ONDIR, "ONDIR"},
     };
     o[0] = 0;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -994,6 +1005,248 @@ static void perms(const char *self) {
     rmdir(d);
 }
 
+// FID で知らせるもの: ハンドルは前に name_to_handle_at (AT_HANDLE_FID) でとったものの名前で、fsid はためすディレクトリの
+// statfs の f_fsid とくらべて出す (どちらも Linux と aios で値がちがう)
+static struct {
+    char label[16];
+    int type;
+    unsigned bytes;
+    unsigned char h[128];
+} known[40];
+static int nknown;
+static int dirfsid[2];
+
+static void know(const char *label, const char *name) {
+    char p[300];
+    path(p, name);
+    struct {
+        struct file_handle fh;
+        unsigned char b[128];
+    } h;
+    h.fh.handle_bytes = 128;
+    int mnt;
+    if (syscall(SYS_name_to_handle_at, AT_FDCWD, p, &h.fh, &mnt, AT_HANDLE_FID) < 0) {
+        printf("FAIL handle %s: %s\n", label, err(-1));
+        return;
+    }
+    if (nknown == 40)
+        return;
+    snprintf(known[nknown].label, sizeof known[nknown].label, "%s", label);
+    known[nknown].type = h.fh.handle_type;
+    known[nknown].bytes = h.fh.handle_bytes;
+    memcpy(known[nknown].h, h.fh.f_handle, h.fh.handle_bytes);
+    nknown++;
+}
+
+static const char *fh_name(struct file_handle *fh) {
+    for (int i = nknown - 1; i >= 0; i--)
+        if (known[i].type == fh->handle_type && known[i].bytes == fh->handle_bytes && !memcmp(known[i].h, fh->f_handle, fh->handle_bytes))
+            return known[i].label;
+    return "?";
+}
+
+// FID のできごとを読んで 1 行に (fan は O_NONBLOCK)。ほかのプロセスのもの (ファイルシステムの印) は捨てる
+static void fid_drain(int fan, const char *label) {
+    char out[4000], buf[8192];
+    out[0] = 0;
+    int k = 0;
+    for (;;) {
+        ssize_t n = read(fan, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        struct fanotify_event_metadata *m = (void *)buf;
+        for (; FAN_EVENT_OK(m, n); m = FAN_EVENT_NEXT(m, n)) {
+            if (m->fd >= 0)
+                close(m->fd);
+            if (m->pid != getpid())
+                continue;
+            char o[800], ms[200];
+            maskstr(ms, sizeof ms, m->mask);
+            snprintf(o, sizeof o, "[%s%s", ms, m->fd == FAN_NOFD ? "" : " fd!");
+            unsigned char *p = (unsigned char *)m + m->metadata_len, *end = (unsigned char *)m + m->event_len;
+            while (p + sizeof(struct fanotify_event_info_header) <= end) {
+                struct fanotify_event_info_header *h = (void *)p;
+                if (h->len < sizeof *h || p + h->len > end) {
+                    snprintf(o + strlen(o), sizeof o - strlen(o), " badlen");
+                    p = end;
+                    break;
+                }
+                static const char *types[] = {[1] = "fid", [2] = "dfid_name", [3] = "dfid", [10] = "old", [12] = "new"};
+                const char *tn = h->info_type < 13 && types[h->info_type] ? types[h->info_type] : NULL;
+                if (tn) {
+                    struct fanotify_event_info_fid *f = (void *)p;
+                    struct file_handle *fh = (void *)f->handle;
+                    int named = h->info_type == 2 || h->info_type == 10 || h->info_type == 12;
+                    const char *name = named ? (const char *)fh->f_handle + fh->handle_bytes : "";
+                    unsigned want = (20 + fh->handle_bytes + (named ? strlen(name) + 1 : 0) + 3) & ~3u;
+                    int z[2] = {0, 0};
+                    const char *fs = !memcmp(&f->fsid, dirfsid, 8) ? "" : !memcmp(&f->fsid, z, 8) ? " fsid=0" : " fsid=?";
+                    snprintf(o + strlen(o), sizeof o - strlen(o), " %s:%s%s%s%s%s", tn, fh_name(fh), named ? "/" : "", name, fs,
+                             want == h->len ? "" : " len?");
+                } else
+                    snprintf(o + strlen(o), sizeof o - strlen(o), " type%d(len %u)", h->info_type, h->len);
+                p += h->len;
+            }
+            snprintf(o + strlen(o), sizeof o - strlen(o), "%s]", p == end ? "" : " extra");
+            if (k++ < 16)
+                snprintf(out + strlen(out), sizeof out - strlen(out), "%s%s", out[0] ? " " : "", o);
+        }
+    }
+    if (k > 16)
+        snprintf(out + strlen(out), sizeof out - strlen(out), " ... (%d)", k);
+    printf("%s: %s\n", label, out[0] ? out : "none");
+}
+
+static void fid_run(const char *g, unsigned flags) {
+    char d[300], p[300], q[300], l[200];
+    nknown = 0;
+    know("top", "");
+    path(d, "fdir");
+    mkdir(d, 0755);
+    know("dir", "fdir");
+    int fan = fan_init(flags | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    if (fan < 0) {
+        printf("%s: init %s\n", g, err(fan));
+        rmdir(d);
+        return;
+    }
+    uint64_t m = FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_ATTRIB | FAN_MODIFY | FAN_CLOSE_WRITE | FAN_OPEN |
+                 FAN_DELETE_SELF | FAN_MOVE_SELF | FAN_ONDIR | FAN_EVENT_ON_CHILD;
+    if (flags & FAN_REPORT_NAME)
+        m |= FAN_RENAME;
+    printf("%s: mark dir %s\n", g, err(fan_mark(fan, FAN_MARK_ADD, m, AT_FDCWD, d)));
+#define STEP(what) (snprintf(l, sizeof l, "%s %s", g, what), fid_drain(fan, l))
+    // ディレクトリの印 (中のものも): 作って書く (CREATE と、子の OPEN、MODIFY、CLOSE_WRITE)
+    path(p, "fdir/a");
+    int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    know("a", "fdir/a");
+    write(fd, "x", 1);
+    close(fd);
+    STEP("create a");
+    chmod(p, 0600);
+    truncate(p, 0);
+    STEP("chmod, truncate a");
+    path(q, "fdir/s");
+    mkdir(q, 0755);
+    know("s", "fdir/s");
+    chmod(d, 0755);
+    STEP("mkdir s, chmod dir");
+    path(q, "fdir/b");
+    rename(p, q);
+    STEP("rename a b");
+    path(p, "fdir/s/c");
+    rename(q, p);
+    STEP("rename b s/c");
+    unlink(p);
+    path(q, "fdir/s");
+    rmdir(q);
+    STEP("unlink s/c, rmdir s");
+    path(p, "fdir/l");
+    symlink("a", p);
+    know("l", "fdir/l");
+    unlink(p);
+    STEP("symlink l, unlink l");
+    path(p, "fdir/t");
+    path(q, "fdir/u");
+    close(open(p, O_WRONLY | O_CREAT, 0644));
+    know("t", "fdir/t");
+    STEP("creat t");
+    link(p, q);
+    unlink(q);
+    unlink(p);
+    STEP("link t u, unlink u t");
+    rmdir(d);
+    STEP("rmdir dir");
+    close(fan);
+
+    // そのものの印 (ディレクトリでないもの: DIR_FID のグループは親と名前つき)
+    path(p, "ff");
+    touch("ff");
+    know("ff", "ff");
+    fan = fan_init(flags | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    printf("%s: mark file %s\n", g, err(fan_mark(fan, FAN_MARK_ADD, FAN_ATTRIB | FAN_MODIFY | FAN_CLOSE_WRITE | FAN_DELETE_SELF | FAN_MOVE_SELF, AT_FDCWD, p)));
+    snprintf(l, sizeof l, "%s fdinfo", g);
+    fdinfo(fan, l);
+    truncate(p, 1);
+    chmod(p, 0600);
+    STEP("truncate, chmod ff");
+    path(q, "fg");
+    rename(p, q);
+    STEP("rename ff fg");
+    unlink(q);
+    STEP("unlink fg");
+    close(fan);
+
+    // 名前を変える (FAN_RENAME): 新しいディレクトリだけの印と、ファイルシステムの印
+    if (flags & FAN_REPORT_NAME) {
+        path(p, "rx");
+        mkdir(p, 0755);
+        path(p, "ry");
+        mkdir(p, 0755);
+        know("rx", "rx");
+        know("ry", "ry");
+        fan = fan_init(flags | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+        printf("%s: mark new dir %s\n", g, err(fan_mark(fan, FAN_MARK_ADD, FAN_RENAME | FAN_ONDIR, AT_FDCWD, p)));
+        int sb = fan_init(flags | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+        printf("%s: mark fs %s\n", g, err(fan_mark(sb, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_RENAME | FAN_CREATE | FAN_ONDIR, AT_FDCWD, dir)));
+        path(p, "rx/f");
+        touch("rx/f");
+        know("f", "rx/f");
+        path(q, "ry/g");
+        rename(p, q);
+        path(p, "rx/sub");
+        mkdir(p, 0755);
+        know("sub", "rx/sub");
+        path(q, "ry/sub2");
+        rename(p, q);
+        STEP("rename rx/f ry/g, rx/sub ry/sub2 (new dir)");
+        snprintf(l, sizeof l, "%s rename (fs)", g);
+        fid_drain(sb, l);
+        close(sb);
+        close(fan);
+        path(q, "ry/g");
+        unlink(q);
+        path(q, "ry/sub2");
+        rmdir(q);
+        path(p, "rx");
+        rmdir(p);
+        path(p, "ry");
+        rmdir(p);
+    }
+#undef STEP
+}
+
+static void fids(void) {
+    struct statfs sf;
+    if (statfs(dir, &sf) < 0) {
+        printf("FAIL statfs: %s\n", err(-1));
+        return;
+    }
+    memcpy(dirfsid, &sf.f_fsid, 8);
+    printf("fsid zero: %d\n", !dirfsid[0] && !dirfsid[1]);
+    static const struct {
+        const char *name;
+        unsigned flags;
+    } cfg[] = {
+        {"fid", FAN_REPORT_FID},
+        {"dfid", FAN_REPORT_DIR_FID},
+        {"dfid|fid", FAN_REPORT_DIR_FID | FAN_REPORT_FID},
+        {"dfid_name", FAN_REPORT_DIR_FID | FAN_REPORT_NAME},
+        {"dfid_name|fid", FAN_REPORT_DIR_FID | FAN_REPORT_NAME | FAN_REPORT_FID},
+        {"target", FAN_REPORT_DIR_FID | FAN_REPORT_NAME | FAN_REPORT_FID | FAN_REPORT_TARGET_FID},
+    };
+    for (size_t i = 0; i < sizeof cfg / sizeof cfg[0]; i++)
+        fid_run(cfg[i].name, cfg[i].flags);
+    // f_fsid が 0 のもの (/proc) には inode の印だけ
+    int fan = fan_init(FAN_REPORT_FID | FAN_NONBLOCK, O_RDONLY);
+    printf("fid mark fs /proc: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_OPEN, AT_FDCWD, "/proc")));
+    printf("fid mark mount /proc: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, "/proc")));
+    printf("fid mark inode /proc/self: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, "/proc/self")));
+    printf("fid mark mount create: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_CREATE, AT_FDCWD, dir)));
+    printf("fid mark mount open: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, dir)));
+    close(fan);
+}
+
 int main(int argc, char **argv) {
     // exec のテストで写したもの
     if (argc > 1 && !strcmp(argv[1], "--noop"))
@@ -1010,6 +1263,7 @@ int main(int argc, char **argv) {
             errors();
         events();
         perms(self);
+        fids();
         char p[300];
         path(p, "e-file");
         unlink(p);

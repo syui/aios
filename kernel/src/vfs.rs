@@ -541,6 +541,18 @@ pub fn fs_dev(fs: usize) -> (u32, u32) {
     }
 }
 
+/// statfs(2) の答え (Inode::try_statfs)。f_fsid を持たないファイルシステムは、デバイスの番号から (Linux の simple_statfs
+/// などの u64_to_fsid(huge_encode_dev(s_dev)): proc、sysfs、cgroup2、vfat ほか)。FUSE は 0 のまま (Linux と同じ)
+pub fn statfs(ino: &InodeRef) -> Result<[u8; 120], i64> {
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+    let mut b = ino.try_statfs()?;
+    let magic = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    if b[56..64] == [0; 8] && magic != FUSE_SUPER_MAGIC {
+        b[56..64].copy_from_slice(&encode_dev(fs_dev(ino.id().0)).to_le_bytes());
+    }
+    Ok(b)
+}
+
 /// (major, minor) を stat の st_dev の形に (Linux の new_encode_dev。glibc の makedev と同じ)
 // [lockless]
 pub fn encode_dev(d: (u32, u32)) -> u64 {
@@ -3194,6 +3206,31 @@ pub mod notify {
         }
         /// ディレクトリの中の name で起きたこと (作る、消す、名前を変える)
         fn dir_event(&self, _dir: &InodeRef, _name: &str, _mask: u32, _cookie: u32) {}
+        /// ディレクトリの中の name に、その inode (child) ができた・なくなった (IN_CREATE、IN_DELETE: Linux の fsnotify_create
+        /// と fsnotify_delete。fanotify の FAN_REPORT_TARGET_FID はその inode も知らせる)
+        fn entry_event(&self, dir: &InodeRef, name: &str, _child: &InodeRef, mask: u32) {
+            self.dir_event(dir, name, mask, 0);
+        }
+        /// そのもの (dentry) に起きたこと (属性、切りつめ: Linux の fsnotify_change。入っているディレクトリと名前がわかれば
+        /// 親にも知らせる fsnotify_parent): 親 (名前つき)、それからそのもの
+        fn dentry_event(&self, parent: Option<(&InodeRef, &str)>, ino: &InodeRef, mask: u32) {
+            if let Some((d, n)) = parent {
+                self.dir_event(d, n, mask, 0);
+            }
+            self.self_event(ino, mask);
+        }
+        /// 名前を変えた (Linux の fsnotify_move): 元のディレクトリに MOVED_FROM、新しいディレクトリに MOVED_TO (同じ cookie)、
+        /// 上書きしたもの (target) のリンクの数が変わった ATTRIB、動かしたものに MOVE_SELF
+        fn rename_event(&self, od: &InodeRef, on: &str, nd: &InodeRef, nn: &str, moved: &InodeRef, target: Option<&InodeRef>) {
+            let isdir = |i: &InodeRef| if i.meta().is_dir() { IN_ISDIR } else { 0 };
+            let ck = self.cookie();
+            self.dir_event(od, on, IN_MOVED_FROM | isdir(moved), ck);
+            self.dir_event(nd, nn, IN_MOVED_TO | isdir(moved), ck);
+            if let Some(t) = target {
+                self.self_event(t, IN_ATTRIB | isdir(t));
+            }
+            self.self_event(moved, IN_MOVE_SELF | isdir(moved));
+        }
         /// inode そのものに起きたこと
         fn self_event(&self, _ino: &InodeRef, _mask: u32) {}
         /// 開いたファイルに起きたこと (path は開いたときのパス、先頭 / なし)
@@ -3251,14 +3288,27 @@ pub mod notify {
         NOTIFY.val().active() || FAN.val().active()
     }
 
-    pub fn dir_event(dir: &InodeRef, name: &str, mask: u32, cookie: u32) {
-        NOTIFY.val().dir_event(dir, name, mask, cookie);
-        FAN.val().dir_event(dir, name, mask, cookie);
-    }
-
     pub fn self_event(ino: &InodeRef, mask: u32) {
         NOTIFY.val().self_event(ino, mask);
         FAN.val().self_event(ino, mask);
+    }
+
+    /// ディレクトリ dir の name に child ができた (IN_CREATE) かなくなった (IN_DELETE)。IN_ISDIR はついていてよい
+    pub fn entry(dir: &InodeRef, name: &str, child: &InodeRef, mask: u32) {
+        NOTIFY.val().entry_event(dir, name, child, mask);
+        FAN.val().entry_event(dir, name, child, mask);
+    }
+
+    /// 名前のあるもの (dentry) の属性や中身が変わった: parent はそれが入っているディレクトリと名前 (わかれば)
+    pub fn dentry(parent: Option<(&InodeRef, &str)>, ino: &InodeRef, mask: u32) {
+        NOTIFY.val().dentry_event(parent, ino, mask);
+        FAN.val().dentry_event(parent, ino, mask);
+    }
+
+    /// od の on を nd の nn に動かした (moved)。target は上書きしたもの (RENAME_EXCHANGE では None で、2 回呼ぶ)
+    pub fn rename(od: &InodeRef, on: &str, nd: &InodeRef, nn: &str, moved: &InodeRef, target: Option<&InodeRef>) {
+        NOTIFY.val().rename_event(od, on, nd, nn, moved, target);
+        FAN.val().rename_event(od, on, nd, nn, moved, target);
     }
 
     pub fn file_event(path: &str, ino: &InodeRef, mask: u32) {
@@ -3274,10 +3324,6 @@ pub mod notify {
     pub fn gone(ino: &InodeRef) {
         NOTIFY.val().gone(ino);
         FAN.val().gone(ino);
-    }
-
-    pub fn cookie() -> u32 {
-        NOTIFY.val().cookie()
     }
 
     pub fn modify_watched() -> bool {

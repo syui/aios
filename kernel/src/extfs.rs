@@ -6617,6 +6617,10 @@ impl Inode for ExtInode {
         let _e = fs_lock();
         let sb = self.fs.sb.borrow();
         let free = u32_at(&sb, 12) as u64;
-        statfs_bytes(MAGIC as u64, self.fs.bsize as u64, self.fs.blocks_count(), free, u32_at(&sb, 0) as u64, u32_at(&sb, 16) as u64)
+        let mut b = statfs_bytes(MAGIC as u64, self.fs.bsize as u64, self.fs.blocks_count(), free, u32_at(&sb, 0) as u64, u32_at(&sb, 16) as u64);
+        // f_fsid は s_uuid の前と後ろの 8 バイトの xor (Linux の ext4_statfs。fanotify の FID もこれ)
+        let half = |o: usize| u64::from_le_bytes(sb[o..o + 8].try_into().unwrap());
+        b[56..64].copy_from_slice(&(half(0x68) ^ half(0x70)).to_le_bytes());
+        b
     }
 }

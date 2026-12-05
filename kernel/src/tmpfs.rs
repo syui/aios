@@ -1059,8 +1059,30 @@ impl Inode for TmpInode {
         // df に出る大きさは使える上限 (RAM の半分)
         let total = limit() as u64;
         let free = (limit().saturating_sub(USED.load(Ordering::Relaxed))).min(crate::kalloc::nfree()) as u64;
-        statfs_bytes(0x0102_1994, PGSIZE as u64, total, free, 65536, 65536)
+        let mut b = statfs_bytes(0x0102_1994, PGSIZE as u64, total, free, 65536, 65536);
+        b[56..64].copy_from_slice(&fsid(self.fs).to_le_bytes());
+        b
     }
+}
+
+/// f_fsid (fanotify の FID もこれ): Linux の shmem_statfs はマウントのときに作った乱数の uuid から。aios は起動ごとの
+/// 乱数とファイルシステムの番号から (同じファイルシステムなら同じ、0 にはしない)
+fn fsid(fs: usize) -> u64 {
+    use core::sync::atomic::AtomicU64;
+    static SALT: AtomicU64 = AtomicU64::new(0);
+    let mut salt = SALT.load(Ordering::Relaxed);
+    if salt == 0 {
+        let v = ((crate::rand::u32() as u64) << 32 | crate::rand::u32() as u64) | 1;
+        salt = match SALT.compare_exchange(0, v, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => v,
+            Err(old) => old,
+        };
+    }
+    // splitmix64
+    let mut z = salt ^ (fs as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) | 1
 }
 
 /// dir の中 (自分も含む) に ino のディレクトリがあるか

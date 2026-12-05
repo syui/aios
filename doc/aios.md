@@ -1069,7 +1069,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   (fasync::send_file)。DN_MULTISHOT がなければ 1 度で外れる。置いたプロセスがそのファイルの fd を閉じると外れる (dup した
   ほうでも: proc::Files::set から vfs::notify::closed。Linux の dnotify_flush)、ファイルの表がなくなっても。見張るあいだは、
   ロックなしの読み書きと作る・消すをしない (inotify と同じ数: ACCESS_WATCHED ほか)
-- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 369 行のうち FID の 3 行のほかは同じ。手本の Linux に CONFIG_FANOTIFY と
+- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 597 行同じ。手本の Linux に CONFIG_FANOTIFY と
   CONFIG_FANOTIFY_ACCESS_PERMISSIONS を足した): fanotify.rs (Linux の fs/notify/fanotify)。fanotify_init (CAP_SYS_ADMIN
   がなければ EPERM、フラグの決まりとたしかめる順は Linux と同じ、event_f_flags に O_LARGEFILE を足す、口は
   anon_inode:[fanotify] の O_RDWR|O_NONBLOCK で lseek は何もしない) と fanotify_mark (ファイル・ディレクトリ・マウント・
@@ -1093,10 +1093,27 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   あふれてためられないものも許す。開いたときに許しを待てるグループの印がなかった口は、あとで印が置かれても
   ACCESS_PERM を聞かない (Linux の FMODE_NONOTIFY_PERM。Linux はファイルシステムごとに数え、aios はみなで 1 つ:
   vfs::notify::PERM_WATCHED)。
+  FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID。root でなくても作れる: 印は inode だけで、読める
+  もの、ほかのプロセスの pid は 0): fd のかわりに情報 (struct fanotify_event_info_fid: f_fsid とファイルハンドル (Linux の
+  exportfs_encode_fid、name_to_handle_at の AT_HANDLE_FID と同じもの)、DFID_NAME ならディレクトリのハンドルと名前、
+  FAN_RENAME は OLD_DFID_NAME と NEW_DFID_NAME)。fd を渡せないできごともこれで: vfs::notify の entry (CREATE、DELETE:
+  その項目の inode も、TARGET_FID のため)、rename (Linux の fsnotify_move の順: RENAME、MOVED_FROM、MOVED_TO、上書き
+  したもののリンクの数の ATTRIB、MOVE_SELF)、dentry (chmod・chown・utimes・truncate の ATTRIB と MODIFY: 入っている
+  ディレクトリと名前つき。Linux の fsnotify_change)、self_event (リンクの数の ATTRIB、MOVE_SELF)、gone (DELETE_SELF、
+  それから印を外す)。印は Linux の fsnotify と同じところを見る (項目のできごとはそのディレクトリ、FAN_RENAME は新しい
+  ディレクトリも、子を見ている親、マウント (パスのあるもの)、ファイルシステム)。親と名前は、親が子を見ているときと、
+  DIR_FID のグループの印 (ディレクトリでないもの・マウント・ファイルシステムに置くと EVENT_ON_CHILD を足す: Linux と
+  同じく fdinfo にも出る) が要るときにつける。知らせる形は Linux の fanotify_alloc_event と copy_info_records_to_user
+  のとおり (DIR_FID だけのグループは知らせるディレクトリのないものを捨てる、名前のないディレクトリのものは "."、
+  FAN_RENAME の元と新しいものは当たった印で)。同じ中身 (ディレクトリかどうかと RENAME かどうかも) のものはまとめる。
+  印を置くときに f_fsid が 0 のファイルシステム (FUSE) はマウントとファイルシステムの印に ENODEV、ハンドルを解けない
+  もの (proc など) は EOPNOTSUPP。f_fsid は statfs と同じもの (vfs::statfs: ext4 は s_uuid の前と後ろの xor、tmpfs は
+  起動ごとの乱数とファイルシステムの番号から (Linux はマウントごとの乱数の uuid)、ほかは FUSE をのぞいてデバイスの
+  番号から: Linux の simple_statfs ほか)。
   aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm (許しを待つできごとで読む人が開けなければ、答える fd が
-  ないので許さない)。まだないもの: FID で知らせる形 (REPORT_FID ほか、作る・消す・名前を変えるできごと、root でない人の
-  FID のグループ)、FAN_PRE_ACCESS (印は EOPNOTSUPP)、exec で開いたときの OPEN / OPEN_EXEC と、exec の中の読み
-  (kernel_read) の ACCESS_PERM、O_TMPFILE の OPEN_PERM
+  ないので許さない)。まだないもの: FAN_PRE_ACCESS (印は EOPNOTSUPP)、REPORT_MNT (マウントのできごと: init は
+  EINVAL)、exec で開いたときの OPEN / OPEN_EXEC と、exec の中の読み (kernel_read) の ACCESS_PERM、O_TMPFILE の
+  OPEN_PERM
 - FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 209 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
   fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も。MS_RDONLY ならファイルシステムも読むだけ) の fd= にわたすと、その下のシステムコールが
   要求 (fuse.h の 7.47 の形) になってサーバーに読まれる。マウントのオプション (fd、rootmode、user_id、group_id は要る、
