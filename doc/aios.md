@@ -373,6 +373,18 @@ container image を動かすのは `aibox --image` (下の「container image」)
 
 Claude の使う aish (`/etc/claude-code/managed-mcp.json`) は `aibox -W ~/.cache -W ~/.cargo -w /proc/ai/ctl -- aish --mcp` で起きる (`/proc/ai/ctl` は下の調べもののスイッチ)。アイの記憶 (aigpt、`ap -S aigpt`) は `aibox -W ~/.cache -W ~/.config/ai.syui.log -- aigpt server` (書くのは記憶と feed の既読だけ。managed-mcp.json があると `aigpt setup` の `claude mcp add` は効かないので、ここに置く)。Claude が動かすものはみな、Claude を起こしたディレクトリの中にしか書けない。root のする操作は `aios do` (aiosd が wheel の人かを見る) を通す。
 
+同じ MCP のサーバーは、人やほかのプログラムからはファイルになる (`aios mcp`、user/src/lib/mcp.rs)。mcpfs のパッケージ
+(`ap -S mcpfs`) があれば、ログインのときに /etc/profile.d/aios-mcp.sh がうしろで `aios mcp -q` を呼び、managed-mcp.json の
+サーバーを同じコマンド (aibox の中) で起こして `~/mcp` にまとめてマウントする (`mcpfs-fusefs mount ~/mcp --server aigpt
+stdio:// --command aibox ... --server aish ...`。root でなければ fuse3 の fusermount3 で)。ツールはコマンドになる:
+`~/mcp/tools/read_core`、`~/mcp/aish/tools/run --cmd 'ls'`、`~/mcp/search WORD`、`--help` で使い方 (zsh やスクリプト、
+MCP を話せないローカルの AI からも、Claude と同じアイの記憶とシェル)。もうマウントしていれば何もせず、サーバーが死んで
+切れていれば (ENOTCONN) 外してやりなおす。いっしょに呼ばれても `~/.cache/mcpfs.lock` で 1 つだけ。mcpfs-fusefs は
+setsid で動きつづけ、ログアウトしてもマウントは残る (ログは `~/.cache/mcpfs.log`)。外すのは `aios mcp -u`、ログインで
+しないのは `~/.config/aios/no-mcp` を作る。aish --mcp (AISH_MCP) の中では呼ばない (aibox の中はマウントできない)。
+aish はログインシェル (argv[0] が -aish、`-l`、`--login`) なら、bash と同じく `-c` やスクリプトのときも /etc/profile と
+~/.profile を読む (`su - USER -c CMD` でも /etc/profile.d のものが効く。前は対話するときだけだった)
+
 ## container image (ap image)
 
 Google の distroless と同じ考えで、動かすものと、それが使うものだけの image を作る。ちがいは、Debian の .deb からではなく
@@ -1165,7 +1177,10 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   READDIR は getdents64 から (Inode::getdents)、ioctl は _IOC の大きさで (FIONREAD は VFS が)、getxattr / listxattr は
   大きさのまま (ERANGE もサーバーが)、statfs は STATFS (Inode::try_statfs。ほかの人には種類だけ)、access(2) と chdir は
   ACCESS (F_OK も)。allow_other がなければ、uid / gid がみなマウントした人のものでないプロセスは EACCES。
-  default_permissions がなければ mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。umount でどの
+  default_permissions がなければ mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。許しを見るときは
+  (Inode::permission。default_permissions か、ふつうのファイルを動かすとき) 覚えた属性が古ければ GETATTR で聞きなおし
+  てから、default_permissions で EACCES ならまだ聞きなおしていなければもう 1 度 (Linux の fuse_permission。根ははじめ
+  rootmode だけで持ち主が 0 なので、root でない人のマウントの根を stat する前に通るとき。前は EACCES だった)。umount でどの
   名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
   これからは ENOTCONN)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)。st_blksize は
   サーバーの答え (file::Stat の blksize)。ないもの: INIT で知らせる機能は aios が受けられるもの (ASYNC_READ、BIG_WRITES、

@@ -1260,7 +1260,7 @@ impl Inode for ProcInode {
         (self.fs, self.ino())
     }
 
-    fn permission(&self, m: &Meta, want: u32) -> Option<Result<(), i64>> {
+    fn permission(&self, m: &Meta, _cred: &crate::cred::Cred, want: u32) -> Option<Result<(), i64>> {
         let c = crate::cred::current();
         match self.node {
             // /proc/PID/fd: mode で入れなくても、自分のプロセスなら (Linux の proc_fd_permission: dumpable でなくなって

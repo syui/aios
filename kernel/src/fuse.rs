@@ -13,7 +13,8 @@
 // - 読む: FOPEN_DIRECT_IO なら頼まれた大きさで、ほかはページ (4096) でキャッシュ (開くとき FOPEN_KEEP_CACHE でなければ
 //   捨てる)。書く: そのまま WRITE (キャッシュのそのところは捨てる)
 // - allow_other がなければ、マウントした人 (user_id / group_id) のほかは EACCES。default_permissions がなければ mode を
-//   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)
+//   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
+//   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)
 // aios のちがい (doc/aios.md): INIT で知らせる機能は aios が受けられるものだけ (READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、
 // SPLICE、passthrough ... はなし)。FORGET は送らない (マウントのあいだ inode を覚えたまま)。O_CREAT は CREATE でなく
@@ -1316,16 +1317,45 @@ impl Inode for Node {
     fn unmounted(&self) {
         self.conn.abort();
     }
-    fn permission(&self, m: &Meta, want: u32) -> Option<Result<(), i64>> {
+    /// Linux の fuse_permission: default_permissions なら mode と持ち主で、ないなら mode はサーバーが決める (ふつうの
+    /// ファイルを動かすのだけは、x がどれかになければだめ)。どちらも、覚えた属性が古ければ GETATTR で聞きなおして
+    /// から見る。default_permissions で EACCES なら、聞きなおしていなければもう 1 度 (根ははじめ rootmode だけで
+    /// 持ち主が 0 なので、マウントしたばかりの根を root でない人が通るとき: 前は ~/mcp/search のように根を stat
+    /// する前の実行が EACCES だった)
+    fn permission(&self, m: &Meta, cred: &crate::cred::Cred, want: u32) -> Option<Result<(), i64>> {
         if !self.conn.allowed() {
             return Some(Err(-EACCES));
         }
-        if self.conn.st.borrow().default_permissions {
-            return None;
+        let dp = self.conn.st.borrow().default_permissions;
+        let exec = want & crate::cred::X != 0 && m.mode & S_IFMT == S_IFREG;
+        let mut refreshed = false;
+        if (dp || exec) && !fresh(self.st.borrow().attr_until) {
+            refreshed = true;
+            if let Err(e) = self.do_getattr(None) {
+                return Some(Err(e));
+            }
         }
-        // mode はサーバーが決める。ふつうのファイルを動かすのだけは、x がどれかになければだめ (Linux の fuse_permission)
-        if want & crate::cred::X != 0 && m.mode & S_IFMT == S_IFREG && m.mode & 0o111 == 0 {
-            return Some(Err(-EACCES));
+        let now = if refreshed { self.meta() } else { *m };
+        if dp {
+            let mut r = cred.check(&now, want);
+            if r == Err(-EACCES) && !refreshed {
+                if let Err(e) = self.do_getattr(None) {
+                    return Some(Err(e));
+                }
+                r = cred.check(&self.meta(), want);
+            }
+            return Some(r);
+        }
+        if exec && now.mode & 0o111 == 0 {
+            if refreshed {
+                return Some(Err(-EACCES));
+            }
+            if let Err(e) = self.do_getattr(None) {
+                return Some(Err(e));
+            }
+            if self.meta().mode & 0o111 == 0 {
+                return Some(Err(-EACCES));
+            }
         }
         Some(Ok(()))
     }
@@ -1722,8 +1752,8 @@ impl Inode for Handle {
     fn truncate(&self, len: usize) -> Result<(), i64> {
         self.node.truncate_fh(len, Some(self.fh))
     }
-    fn permission(&self, m: &Meta, want: u32) -> Option<Result<(), i64>> {
-        self.node.permission(m, want)
+    fn permission(&self, m: &Meta, cred: &crate::cred::Cred, want: u32) -> Option<Result<(), i64>> {
+        self.node.permission(m, cred, want)
     }
     fn access(&self, mask: u32) -> Option<Result<(), i64>> {
         self.node.access(mask)

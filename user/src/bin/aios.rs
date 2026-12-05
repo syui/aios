@@ -30,10 +30,15 @@
 //                              カーネルの値 (sysctl) を順に変えて CMD を N 回 (既定 3) ずつ動かし、かかった時間の
 //                              まんなかでくらべる。終わったら元の値に戻す。--apply でいちばん速かった値を
 //                              /etc/aios.json の sysctl に書いて aios apply する (root)
+//   aios mcp [-q] [DIR] | mcp -u [DIR]
+//                              Claude の MCP サーバー (/etc/claude-code/managed-mcp.json) を mcpfs で DIR (既定
+//                              ~/mcp) にマウントする / 外す (mcp.rs。ログインのとき /etc/profile.d/aios-mcp.sh が)
 #[path = "../lib/config.rs"]
 mod config;
 #[path = "../lib/image.rs"]
 mod image;
+#[path = "../lib/mcp.rs"]
+mod mcp;
 #[path = "../lib/mkpkg.rs"]
 mod mkpkg;
 #[path = "../lib/netif.rs"]
@@ -96,6 +101,7 @@ fn main() {
         Some("build") if args.get(1).map(String::as_str) == Some("pkg") => build_pkg(&args[2..]),
         Some("install") if args.get(1).map(String::as_str) == Some("pkg") => install_pkg(&args[2..]),
         Some("tune") => tune(&args[1..]),
+        Some("mcp") => mcp::main(&args[1..]),
         Some("config") => println!("{}", serde_json::to_string_pretty(&config::export()).unwrap_or_default()),
         Some("-h" | "--help" | "help") => usage(0),
         Some(c) => {
@@ -116,6 +122,7 @@ fn usage(code: i32) -> ! {
     eprintln!("       aios src | build kernel | install kernel [IMAGE] | install kernel --revert   (改造)");
     eprintln!("       aios build pkg NAME|DIR [-o DIR] | install pkg FILE...   (パッケージ)");
     eprintln!("       aios tune NAME=V1,V2,... [-n N] [--apply] [--json] -- CMD...   (sysctl の値をくらべる。root)");
+    eprintln!("       aios mcp [-q] [DIR] | mcp -u [DIR]   Claude の MCP サーバーを mcpfs で DIR (既定 ~/mcp) に / 外す");
     std::process::exit(code)
 }
 

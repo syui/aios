@@ -207,7 +207,7 @@ pub trait Inode {
 
     /// mode と持ち主のほかに、そのファイルシステムが許しを決める (Linux の inode_operations の permission)。None なら
     /// ふつうに mode で (cred::check)。procfs の /proc/PID/fd (自分のプロセスなら入れる) と fdinfo (ptrace で見られる人だけ)
-    fn permission(&self, _m: &Meta, _want: u32) -> Option<Result<(), i64>> {
+    fn permission(&self, _m: &Meta, _cred: &crate::cred::Cred, _want: u32) -> Option<Result<(), i64>> {
         None
     }
 
@@ -2041,7 +2041,7 @@ fn normal_into(out: &mut String, cwd: &str, path: &str, simple: bool) -> bool {
 /// ino (属性 m) に want (R/W/X) ができるか: ファイルシステムの許し (Inode::permission) か、mode と持ち主で
 /// (Linux の inode_permission)
 pub fn may(ino: &InodeRef, m: &Meta, cred: &crate::cred::Cred, want: u32) -> Result<(), i64> {
-    match ino.permission(m, want) {
+    match ino.permission(m, cred, want) {
         Some(r) => r,
         None => cred.check(m, want),
     }

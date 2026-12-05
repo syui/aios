@@ -4,7 +4,8 @@
 //   INIT、LOOKUP と覚え (entry_valid、attr_valid、0 なら毎回、nodeid 0 の否定の覚え)、GETATTR、
 //   OPEN / READ / FLUSH / RELEASE (ページキャッシュと FOPEN_DIRECT_IO)、OPENDIR / READDIR / RELEASEDIR、READLINK、
 //   GETXATTR / LISTXATTR、IOCTL、STATFS、ACCESS、エラーの答え、ほかの人 (allow_other なし)、/proc/self/mountinfo、
-//   umount したあとの read の ENODEV、サーバーが止まったあとの ENOTCONN
+//   umount したあとの read の ENODEV、サーバーが止まったあとの ENOTCONN、default_permissions でほかの人のマウントの
+//   根を stat する前に通る (属性を聞きなおす)
 // 出すのは、それぞれのシステムコールの答えと、サーバーが受けとった要求 (受けとった順)。引数はマウントするところを
 // 作るディレクトリ
 #define _GNU_SOURCE
@@ -230,6 +231,9 @@ static struct node *node_of(uint64_t id) {
     return NULL;
 }
 
+// 属性の持ち主 (default_permissions の段では、root でない人がマウントしたときのように 65534)
+static uint32_t attr_uid;
+
 static void fill_attr(struct fattr *a, struct node *n) {
     memset(a, 0, sizeof *a);
     a->ino = n->id;
@@ -240,8 +244,8 @@ static void fill_attr(struct fattr *a, struct node *n) {
     a->ctime = 1700000200;
     a->mode = n->mode;
     a->nlink = (n->mode & S_IFMT) == S_IFDIR ? 2 : 1;
-    a->uid = 0;
-    a->gid = 0;
+    a->uid = attr_uid;
+    a->gid = attr_uid;
     a->blksize = n->id == 3 ? 8192 : 0;
 }
 
@@ -934,6 +938,45 @@ int main(int argc, char **argv) {
     __sync_synchronize();
     for (; shown < sh->n; shown++)
         printf("  srv: %s\n", sh->line[shown]);
+
+    printf("== default_permissions, owned by another user\n");
+    {
+        // fusermount3 で root でない人 (65534) がマウントしたときと同じ形。根ははじめ rootmode (0500) だけで持ち主は 0
+        // なので、根を stat する前に通るときは属性を聞きなおしてから見る (Linux の fuse_permission)。root は allow_other
+        // がないので入れない (show の __barrier も使えないので、外してサーバーが終わってから要求を出す)
+        attr_uid = 65534;
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40500,user_id=65534,group_id=65534,default_permissions", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", MS_NOSUID | MS_NODEV, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        pid_t c = fork();
+        if (c == 0) {
+            if (setgid(65534) || setuid(65534))
+                _exit(9);
+            int f = open(at("hello"), O_RDONLY);
+            printf("user open hello before any stat: %s\n", f >= 0 ? "ok" : err(f));
+            if (f >= 0)
+                close(f);
+            f = open(at("dir/a"), O_RDONLY);
+            printf("user open dir/a: %s\n", f >= 0 ? "ok" : err(f));
+            if (f >= 0)
+                close(f);
+            struct stat st;
+            printf("user stat root: %s mode %o uid %u\n", err(stat(mnt, &st)), st.st_mode, st.st_uid);
+            _exit(0);
+        }
+        int st;
+        waitpid(c, &st, 0);
+        struct stat rs;
+        printf("root stat root: %s\n", err(stat(mnt, &rs)));
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        attr_uid = 0;
+    }
 
     printf("== server goes away\n");
     fd = open("/dev/fuse", O_RDWR);

@@ -3013,6 +3013,16 @@ fn bash_like(sh: &mut Shell) {
     }
 }
 
+/// ログインシェルは /etc/profile と ~/.profile を読む
+fn login_profile(sh: &mut Shell) {
+    let home = sh.get_var("HOME").unwrap_or_default();
+    for f in ["/etc/profile".to_string(), format!("{}/.profile", home)] {
+        if std::path::Path::new(&f).is_file() {
+            sh.builtin(&[".".into(), f]);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     // 呼ばれた名前: sh (と -sh) なら POSIX の sh として
@@ -3024,13 +3034,20 @@ fn main() {
     }
     // sh [-+euxfvC...] [-o NAME] [-c CMD [NAME ARGS...] | -s [ARGS...] | FILE [ARGS...]] (POSIX)。
     // オプションはまとめてもよい (sh -eu FILE、sh -ec CMD: configure や make がこう呼ぶ)。c s i l のほかは set へ
-    let (mut cmd_mode, mut stdin_mode) = (false, false);
+    // ログインシェル: argv[0] が -aish (login、su -、sshd)、-l か --login。bash と同じく -c やスクリプトのときも
+    // /etc/profile を読む (su - USER -c CMD でも /etc/profile.d のものが効く)
+    let (mut cmd_mode, mut stdin_mode, mut login) = (false, false, args[0].starts_with('-'));
     let mut sets: Vec<String> = Vec::new();
     let mut i = 1;
     while let Some(a) = args.get(i) {
         if a == "--" {
             i += 1;
             break;
+        }
+        if a == "--login" {
+            login = true;
+            i += 1;
+            continue;
         }
         if a.len() < 2 || !(a.starts_with('-') || a.starts_with('+')) || a.starts_with("--") {
             break;
@@ -3040,7 +3057,8 @@ fn main() {
             match c {
                 'c' => cmd_mode = true,
                 's' => stdin_mode = true,
-                'i' | 'l' => {}
+                'i' => {}
+                'l' => login = true,
                 'o' => {
                     i += 1;
                     sets.push(format!("{}o", &a[..1]));
@@ -3067,6 +3085,9 @@ fn main() {
         if !sets.is_empty() && sh.set(&sets) != 0 {
             std::process::exit(2);
         }
+        if login {
+            login_profile(&mut sh);
+        }
         let st = sh.run_source(&cmd, shell_name());
         exit_shell(st);
     }
@@ -3075,6 +3096,9 @@ fn main() {
     bash_like(&mut sh);
     if !sets.is_empty() && sh.set(&sets) != 0 {
         std::process::exit(2);
+    }
+    if login {
+        login_profile(&mut sh);
     }
     // sh -s ARGS...: スクリプトは標準入力から、ARGS は $1...
     if stdin_mode {
@@ -3091,15 +3115,7 @@ fn main() {
         let st = sh.run_source(&text, file);
         exit_shell(st);
     }
-    // ログインシェル (argv[0] が -sh) は /etc/profile と ~/.profile を読む
     let home = sh.get_var("HOME").unwrap_or_default();
-    if args[0].starts_with('-') {
-        for f in ["/etc/profile".to_string(), format!("{}/.profile", home)] {
-            if std::path::Path::new(&f).is_file() {
-                sh.builtin(&[".".into(), f]);
-            }
-        }
-    }
     // 対話するシェルは設定も読む: alias や PS1 など
     //   aish: /etc/aishrc と ~/.aishrc (zsh の /etc/zsh/zshrc と ~/.zshrc のように)
     //   sh:   $ENV だけ (POSIX)
