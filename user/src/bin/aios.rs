@@ -30,9 +30,10 @@
 //                              カーネルの値 (sysctl) を順に変えて CMD を N 回 (既定 3) ずつ動かし、かかった時間の
 //                              まんなかでくらべる。終わったら元の値に戻す。--apply でいちばん速かった値を
 //                              /etc/aios.json の sysctl に書いて aios apply する (root)
-//   aios mcp [-q] [DIR] | mcp -u [DIR]
-//                              Claude の MCP サーバー (/etc/claude-code/managed-mcp.json) を mcpfs で DIR (既定
-//                              ~/mcp) にマウントする / 外す (mcp.rs。ログインのとき /etc/profile.d/aios-mcp.sh が)
+//   aios mcp [-q] [DIR] | mcp -r [DIR] | mcp -u [DIR]
+//                              MCP サーバー (Claude の /etc/claude-code/managed-mcp.json と、自分で足す
+//                              ~/.config/aios/mcp.json) を mcpfs で DIR (既定 ~/mcp) にマウントする / しなおす / 外す
+//                              (mcp.rs。ログインのとき /etc/profile.d/aios-mcp.sh が)
 #[path = "../lib/config.rs"]
 mod config;
 #[path = "../lib/image.rs"]
@@ -122,7 +123,7 @@ fn usage(code: i32) -> ! {
     eprintln!("       aios src | build kernel | install kernel [IMAGE] | install kernel --revert   (改造)");
     eprintln!("       aios build pkg NAME|DIR [-o DIR] | install pkg FILE...   (パッケージ)");
     eprintln!("       aios tune NAME=V1,V2,... [-n N] [--apply] [--json] -- CMD...   (sysctl の値をくらべる。root)");
-    eprintln!("       aios mcp [-q] [DIR] | mcp -u [DIR]   Claude の MCP サーバーを mcpfs で DIR (既定 ~/mcp) に / 外す");
+    eprintln!("       aios mcp [-q|-r|-u] [DIR]   MCP サーバー (Claude のものと ~/.config/aios/mcp.json) を mcpfs で DIR (既定 ~/mcp) に");
     std::process::exit(code)
 }
 

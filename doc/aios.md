@@ -382,6 +382,26 @@ MCP を話せないローカルの AI からも、Claude と同じアイの記�
 切れていれば (ENOTCONN) 外してやりなおす。いっしょに呼ばれても `~/.cache/mcpfs.lock` で 1 つだけ。mcpfs-fusefs は
 setsid で動きつづけ、ログアウトしてもマウントは残る (ログは `~/.cache/mcpfs.log`)。外すのは `aios mcp -u`、ログインで
 しないのは `~/.config/aios/no-mcp` を作る。aish --mcp (AISH_MCP) の中では呼ばない (aibox の中はマウントできない)。
+外の MCP サーバーも同じところに足せる: `~/.config/aios/mcp.json` (Claude の .mcp.json と同じ形の mcpServers) に書くと、
+`~/mcp/NAME/tools/...` (コマンド) と `~/mcp/NAME/resources/...` (読むだけのファイル) になる。書きかえたら `aios mcp -r`。
+url は streamable HTTP (type が sse の古い形はつなげない)、`${VAR}` と `${VAR:-既定}` はいまの環境から。headers は
+`Authorization: Bearer ...` だけ (mcpfs の --bearer-token-env: トークンは mcpfs-fusefs の環境 AIOS_MCP_TOKEN_N でわたし、
+コマンドの引数には出さない。stdio のサーバーの環境からは mcpfs が消す)。ほかの headers のもの、同じ名前のもの
+(managed-mcp.json が勝つ) は飛ばして言う。mcpfs はみながつながるまでマウントしないので、つながらないサーバーは
+ログ (`connecting to NAME`) から見つけて外し、のこりでマウントしなおす (手元の stdio のものは 1 度そのままやりなおす:
+rmcp は server/discover の答えを 10 秒しか待たず、入れたばかりの aish がそれより遅かった)。例:
+
+```json
+{"mcpServers": {
+  "deepwiki": {"type": "http", "url": "https://mcp.deepwiki.com/mcp"},
+  "github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/", "headers": {"Authorization": "Bearer ${GITHUB_TOKEN}"}}
+}}
+```
+
+これを入れるとき、openssl のパッケージがスレッドなし (no-threads) で作られていたのを見つけて直した: zig_env の LDFLAGS の
+`-static` を見た Configure が、glibc を静的につなぐときのためにスレッドを切っていた。ロックのない OpenSSL を中に入れた
+mcpfs は、2 つの HTTP のサーバーに同時につなぐと SIGSEGV で落ちた (qemu-user の Linux でも同じ)。Configure には -static を
+見せず、make のときだけわたす (openssl 4.1.1-2。中に入れている mcpfs、postgresql、redis も作りなおした)。
 aish はログインシェル (argv[0] が -aish、`-l`、`--login`) なら、bash と同じく `-c` やスクリプトのときも /etc/profile と
 ~/.profile を読む (`su - USER -c CMD` でも /etc/profile.d のものが効く。前は対話するときだけだった)
 
