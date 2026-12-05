@@ -482,6 +482,9 @@ pub struct OpenFile {
     /// この口の読み書きと閉じるのは知らせない (inotify にも fanotify にも: Linux の FMODE_NONOTIFY)。fanotify が渡す fd
     /// (見張る人が読んでも、できごとが続かないように) と O_PATH のもの
     pub nonotify: bool,
+    /// 開いたときに、許しを待てる fanotify のグループの印がなかった: 読む許し (FAN_ACCESS_PERM) を聞かない (Linux の
+    /// FMODE_NONOTIFY_PERM)
+    pub noperm: bool,
 }
 
 pub type FileRef = Rc<RefCell<OpenFile>>;
@@ -506,7 +509,7 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
     if let Kind::Inode(ino, _) = &kind {
         ino.opened();
     }
-    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, send_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false, seen_event: 0, nonotify: flags & O_PATH != 0 }))
+    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, send_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false, seen_event: 0, nonotify: flags & O_PATH != 0, noperm: crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0 }))
 }
 
 /// 閉じたふつうのファイルの棚 (fd の表ごと)。aios のしかけ (Linux にはない): 読むだけで開いた ext4 のふつうのファイルを
@@ -832,6 +835,8 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     of.offset = 0;
     of.dirents = None;
     of.reading = false;
+    // 開きなおしたので、読む許しを聞くかも開いたいまで決める (file::new と同じ)
+    of.noperm = crate::vfs::notify::PERM_WATCHED.load(Relaxed) == 0;
     let fd = place_locked(&mut t.fds, &t.shelf, slot, file, flags & O_CLOEXEC != 0);
     drop(shelf);
     drop(gate);
@@ -1057,6 +1062,25 @@ pub fn shelf_prune(t: &mut proc::Files) {
 
 /// fd から読む。眠るかもしれないものは OpenFile を借りたまま眠らない
 /// (同じ OpenFile を共有する他のプロセスが poll や read をできるように)
+/// 読む前の許し (Linux の rw_verify_area と iterate_dir の fsnotify_file_perm: FAN_ACCESS_PERM)。ふつうのファイルと
+/// ディレクトリの口だけ。知らせで開いた口 (nonotify) と、開いたときに許しを待てるグループがなかった口 (noperm) は聞かない
+pub fn access_perm(f: &FileRef) -> Result<(), i64> {
+    if crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+    let (ino, path) = {
+        let b = f.borrow();
+        if b.nonotify || b.noperm {
+            return Ok(());
+        }
+        match &b.kind {
+            Kind::Inode(i, p) => (i.clone(), p.clone()),
+            _ => return Ok(()),
+        }
+    };
+    crate::vfs::notify::perm(&path, &ino, crate::vfs::notify::FS_ACCESS_PERM)
+}
+
 pub fn read(f: &FileRef, dst: &mut [u8]) -> Result<usize, i64> {
     read_opt(f, dst, false)
 }

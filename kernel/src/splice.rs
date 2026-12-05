@@ -123,6 +123,8 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
             }
             let mut pos = at_in.unwrap_or(fi.borrow().offset as i64);
             verify_pos(pos, len)?;
+            // 読む許し (Linux の do_splice_read の rw_verify_area)
+            file::access_perm(&fi)?;
             let n = if matches!(fi.borrow().kind, Kind::Inode(..)) {
                 splice_file_to_pipe(&fi, &mut pos, &b, len, nb(&fo))?
             } else {
@@ -468,6 +470,8 @@ fn copy_file_range(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: 
         return Err(crate::why::inval());
     }
     verify_pos(pos_in, count)?;
+    // 読む許し (Linux の vfs_copy_file_range の rw_verify_area: 0 バイトでも)
+    file::access_perm(&fi)?;
     verify_pos(pos_out, count)?;
     if count == 0 {
         return Ok(0);
@@ -522,6 +526,8 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
         None => fi.borrow().offset as i64,
     };
     verify_pos(pos, count)?;
+    // 読む許し (Linux の do_sendfile の rw_verify_area)
+    file::access_perm(&fi)?;
     let count = count.min(MAX_RW_COUNT);
     let fo = file_of(out_fd)?;
     if !fo.borrow().writable() {

@@ -178,7 +178,15 @@ pub fn check(exe: &str, ino: &crate::vfs::InodeRef) -> Result<crate::security::B
     if crate::vfs::mount_flags(exe.trim_start_matches('/')) & crate::vfs::ATTR_NOEXEC != 0 {
         return Err(-EACCES);
     }
+    exec_perm(exe, ino)?;
     crate::security::bprm_creds_for_exec(exe, m.uid)
+}
+
+/// exec で開く fanotify の許し (Linux の do_open_execat → do_dentry_open の fsnotify_open_perm: __FMODE_EXEC なので
+/// FAN_OPEN_EXEC_PERM、それから FAN_OPEN_PERM)
+fn exec_perm(path: &str, ino: &crate::vfs::InodeRef) -> Result<(), i64> {
+    crate::vfs::notify::perm(path, ino, crate::vfs::notify::FS_OPEN_EXEC_PERM)?;
+    crate::vfs::notify::perm(path, ino, crate::vfs::notify::FS_OPEN_PERM)
 }
 
 /// exec で開くもの (プログラム、#! のインタプリタ、ld.so) の LSM のたしかめ (Linux の do_open_execat の
@@ -211,6 +219,7 @@ fn exec_depth(t: Target, execfn: &str, argv: &[Vec<u8>], envp: &[Vec<u8>], depth
             if crate::vfs::mount_flags(exe.trim_start_matches('/')) & crate::vfs::ATTR_NOEXEC != 0 {
                 return Err(-EACCES);
             }
+            exec_perm(&exe, &ino)?;
             b
         }
         None => check(&exe, &ino)?,
@@ -255,6 +264,7 @@ fn exec_depth(t: Target, execfn: &str, argv: &[Vec<u8>], envp: &[Vec<u8>], depth
         Some(ip) => {
             let (ipath, iino) = open_interp(&cwd, ip)?;
             open_exec(&ipath)?;
+            exec_perm(&ipath, &iino)?;
             bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &ipath, iino.meta().uid);
             let im = iino.meta();
             nondump |= !crate::cred::current().may(&im, crate::cred::R, false);

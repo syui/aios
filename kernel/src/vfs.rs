@@ -3176,6 +3176,16 @@ pub mod notify {
     /// なしの作る・消す (fastdir.rs) はしない: できごとはふつうの道が出す)
     pub static NAME_WATCHED: AtomicUsize = AtomicUsize::new(0);
 
+    /// 許しを待つできごと (fanotify の FAN_OPEN_PERM、FAN_ACCESS_PERM、FAN_OPEN_EXEC_PERM: Linux の FS_*_PERM)
+    pub const FS_OPEN_PERM: u32 = 0x1_0000;
+    pub const FS_ACCESS_PERM: u32 = 0x2_0000;
+    pub const FS_OPEN_EXEC_PERM: u32 = 0x4_0000;
+
+    /// 許しを待てる fanotify のグループ (FAN_CLASS_CONTENT と PRE_CONTENT) の印の数 (数えるのは fanotify)。0 なら許しを
+    /// 聞かない。開いたときに 0 だった口は、あとで印が置かれても読む許し (FAN_ACCESS_PERM) を聞かない (Linux の
+    /// FMODE_NONOTIFY_PERM: file_set_fsnotify_mode_from_watchers。Linux はファイルシステムごとに数え、aios はみなで 1 つ)
+    pub static PERM_WATCHED: AtomicUsize = AtomicUsize::new(0);
+
     /// 見張るもの (inotify.rs と fanotify.rs)
     pub trait Notify: Sync {
         /// 見張っているものがあるか
@@ -3209,6 +3219,11 @@ pub mod notify {
         }
         /// fd を閉じた (Linux の dnotify_flush): その表の、そのファイル (file: 0 ならみな) の F_NOTIFY を外す
         fn closed(&self, _files: usize, _file: usize) {}
+        /// 許しを待つできごと (mask は FS_*_PERM の 1 つ。path は開くときのパス、先頭 / なし): 見張る人が答えるまで眠る。
+        /// だめなら負の errno
+        fn perm(&self, _path: &str, _ino: &InodeRef, _mask: u32) -> Result<(), i64> {
+            Ok(())
+        }
     }
 
     /// F_NOTIFY の数 (0 なら fd を閉じるときに見ない)
@@ -3271,6 +3286,15 @@ pub mod notify {
 
     pub fn dirnotify(fd: i32, f: &crate::file::FileRef, files: usize, arg: u32) -> Result<i64, i64> {
         NOTIFY.val().dirnotify(fd, f, files, arg)
+    }
+
+    /// 許しを待つできごと (開く、読む、exec で開く: Linux の fsnotify_open_perm と fsnotify_file_area_perm)。許しを待つ
+    /// グループがなければすぐ Ok
+    pub fn perm(path: &str, ino: &InodeRef, mask: u32) -> Result<(), i64> {
+        if PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        FAN.val().perm(path.trim_start_matches('/'), ino, mask)
     }
 
     pub fn closed(files: usize, file: usize) {

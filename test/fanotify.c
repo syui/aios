@@ -3,7 +3,9 @@
 //   マウント・ファイルシステムの印、できごと (OPEN、ACCESS、MODIFY、CLOSE_WRITE、CLOSE_NOWRITE) とまとめかた (同じ
 //   プロセスの同じファイルなら、読まれていないものに足す)、知らせの fd (開きかた、それ自身はできごとを出さない)、
 //   無視する印 (FAN_MARK_IGNORED_MASK、FAN_MARK_IGNORE、書くと消える、SURV_MODIFY)、あふれ (max_queued_events)、
-//   read・poll・FIONREAD・write
+//   read・poll・FIONREAD・write。許しを待つできごと (FAN_CLASS_CONTENT と PRE_CONTENT: OPEN_PERM、ACCESS_PERM、
+//   OPEN_EXEC_PERM、答え (FAN_ALLOW、FAN_DENY、errno)、待つあいだのシグナル、kill、グループを閉じる、グループの順、
+//   開いたときに許しを待つグループがなかった口)
 // 出すのは決まった行だけ (inode の番号や pid はそのまま出さない)。引数はためすディレクトリ (それぞれ同じことをする)
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,6 +21,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <dirent.h>
+#include <signal.h>
 #include <unistd.h>
 
 #ifndef FAN_REPORT_FD_ERROR
@@ -721,8 +724,284 @@ static void events(void) {
     unlink(f);
 }
 
+
+// ---- 許しを待つできごと ----
+
+#define DENY_ERRNO(e) (FAN_DENY | ((unsigned)(e) << 24))
+
+// 許しのできごとを 1 つ読んで 1 行に (3 秒待つ)。その fd を返す (なければ -1。読めなければ -2)
+static int perm_read(int fan, const char *label, pid_t who) {
+    struct pollfd pf = {fan, POLLIN, 0};
+    if (poll(&pf, 1, 3000) != 1) {
+        printf("%s: no event\n", label);
+        return -2;
+    }
+    char buf[256];
+    ssize_t n = read(fan, buf, sizeof buf);
+    struct fanotify_event_metadata *m = (void *)buf;
+    if (n < (ssize_t)sizeof *m) {
+        printf("%s: read %s\n", label, err(n));
+        return -2;
+    }
+    char ms[100], p[300];
+    maskstr(ms, sizeof ms, m->mask);
+    if (m->fd >= 0)
+        fdpath(p, sizeof p, m->fd);
+    else
+        snprintf(p, sizeof p, "%d", m->fd);
+    printf("%s: %zd bytes %s %s fd %s\n", label, n, ms, m->pid == who ? "child" : m->pid == getpid() ? "self" : "other", p);
+    return m->fd;
+}
+
+static void respond(int fan, int fd, unsigned resp, const char *label) {
+    struct fanotify_response r = {.fd = fd, .response = resp};
+    printf("%s: %s\n", label, err(write(fan, &r, sizeof r)));
+}
+
+// 答えて fd を閉じる
+static void answer(int fan, int fd, unsigned resp, const char *label) {
+    if (fd == -2)
+        return;
+    respond(fan, fd, resp, label);
+    if (fd >= 0)
+        close(fd);
+}
+
+static void child_done(pid_t c, const char *label) {
+    int st = 0;
+    waitpid(c, &st, 0);
+    if (WIFSIGNALED(st))
+        printf("%s: killed %d\n", label, WTERMSIG(st));
+    else if (WEXITSTATUS(st) == 0)
+        printf("%s: ok\n", label);
+    else {
+        errno = WEXITSTATUS(st);
+        printf("%s: %s\n", label, err(-1));
+    }
+}
+
+static volatile int got_usr1;
+static void on_usr1(int s) {
+    (void)s;
+    got_usr1 = 1;
+}
+
+// 子が name を開き (how: 0 開くだけ、1 1 バイト読む、2 O_TRUNC で書く口、3 getdents、4 シグナルの受け手を置いて開く)、閉じる。
+// 終わりの番号は 0 か errno (4 は受け手が動いていれば 64 を足す)。fan は子では閉じる (グループを持たないように)
+static pid_t child_access(int fan, const char *name, int how) {
+    pid_t c = fork();
+    if (c == 0) {
+        close(fan);
+        if (how == 4) {
+            struct sigaction sa = {0};
+            sa.sa_handler = on_usr1;
+            sigaction(SIGUSR1, &sa, NULL);
+        }
+        char p[300];
+        path(p, name);
+        int fd = open(p, how == 2 ? O_WRONLY | O_TRUNC : how == 3 ? O_RDONLY | O_DIRECTORY : O_RDONLY);
+        if (how == 4)
+            _exit((fd < 0 ? errno : 0) | (got_usr1 ? 64 : 0));
+        if (fd < 0)
+            _exit(errno);
+        char b[256];
+        if (how == 1 && read(fd, b, 1) < 0)
+            _exit(errno);
+        if (how == 3 && syscall(SYS_getdents64, fd, b, sizeof b) < 0)
+            _exit(errno);
+        close(fd);
+        _exit(0);
+    }
+    return c;
+}
+
+static int wait_event(int fan, int ms) {
+    struct pollfd pf = {fan, POLLIN, 0};
+    return poll(&pf, 1, ms);
+}
+
+// 来るものにみな FAN_ALLOW で答える (ms のあいだ来なくなるまで)。来なければ none
+static void allow_all(int fan, const char *label, pid_t who, int ms) {
+    int k = 0;
+    while (wait_event(fan, ms) == 1) {
+        int fd = perm_read(fan, label, who);
+        if (fd == -2)
+            break;
+        answer(fan, fd, FAN_ALLOW, "  allow");
+        k++;
+    }
+    if (!k)
+        printf("%s: none\n", label);
+}
+
+static void file_size(const char *name, const char *label) {
+    char p[300];
+    path(p, name);
+    struct stat st;
+    printf("%s: %s size %lld\n", label, err(stat(p, &st)), (long long)st.st_size);
+}
+
+static void perms(const char *self) {
+    char f[300], d[300], prog[300];
+    path(f, "p-file");
+    path(d, "p-dir");
+    path(prog, "p-prog");
+    touch("p-file");
+    mkdir(d, 0755);
+    printf("init content|pre_content: %s\n", err(fan_init(FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT, O_RDONLY)));
+    int fan = fan_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    printf("init content: %s\n", fan >= 0 ? "ok" : err(fan));
+    printf("mark open_perm: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, f)));
+    printf("mark pre_access on content: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_PRE_ACCESS, AT_FDCWD, f)));
+    fdinfo(fan, "fdinfo content");
+    // 許す: 子の open が戻る。同じ fd に 2 度は ENOENT
+    pid_t c = child_access(fan, "p-file", 0);
+    int efd = perm_read(fan, "open event", c);
+    respond(fan, efd, FAN_ALLOW, "answer allow");
+    respond(fan, efd, FAN_ALLOW, "answer again");
+    if (efd >= 0)
+        close(efd);
+    child_done(c, "child open allowed");
+    // 許さない: CONTENT のグループは errno をつけられない。O_TRUNC は切りつめない
+    c = child_access(fan, "p-file", 2);
+    efd = perm_read(fan, "open trunc event", c);
+    respond(fan, efd, DENY_ERRNO(EIO), "deny with errno on content");
+    respond(fan, efd, FAN_DENY | FAN_AUDIT, "deny with audit (not enabled)");
+    respond(fan, efd, FAN_ALLOW | FAN_DENY, "allow|deny");
+    answer(fan, efd, FAN_DENY, "answer deny");
+    child_done(c, "child open trunc denied");
+    file_size("p-file", "after denied trunc");
+    // 読む許し (開く許しのあとに)
+    printf("mark access_perm: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_ACCESS_PERM, AT_FDCWD, f)));
+    c = child_access(fan, "p-file", 1);
+    answer(fan, perm_read(fan, "read: open event", c), FAN_ALLOW, "answer allow");
+    answer(fan, perm_read(fan, "read: access event", c), FAN_DENY, "answer deny");
+    child_done(c, "child read denied");
+    // ディレクトリの getdents (ONDIR がいる。知らせには出ない)
+    printf("mark access_perm on dir: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_ACCESS_PERM, AT_FDCWD, d)));
+    c = child_access(fan, "p-dir", 3);
+    allow_all(fan, "getdents without ondir", c, 300);
+    child_done(c, "child getdents");
+    printf("mark access_perm|ondir on dir: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_ACCESS_PERM | FAN_ONDIR, AT_FDCWD, d)));
+    c = child_access(fan, "p-dir", 3);
+    answer(fan, perm_read(fan, "getdents event", c), FAN_DENY, "answer deny");
+    child_done(c, "child getdents denied");
+    printf("remove access_perm: %s\n", err(fan_mark(fan, FAN_MARK_REMOVE, FAN_ACCESS_PERM, AT_FDCWD, f)));
+    // 待つあいだのシグナルでは戻らない (受け手は答えのあとで)
+    c = child_access(fan, "p-file", 4);
+    efd = perm_read(fan, "signal: open event", c);
+    kill(c, SIGUSR1);
+    usleep(100000);
+    answer(fan, efd, FAN_ALLOW, "answer allow after signal");
+    {
+        int st = 0;
+        waitpid(c, &st, 0);
+        int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        errno = code & 63;
+        printf("child with signal: open %s, handler %d\n", code < 0 ? "killed" : (code & 63) ? err(-1) : "ok", code >= 0 && (code & 64) ? 1 : 0);
+    }
+    // 読まれる前に kill: できごとはなくなる
+    c = child_access(fan, "p-file", 0);
+    printf("kill before read: event %d\n", wait_event(fan, 3000));
+    kill(c, SIGKILL);
+    child_done(c, "child killed before read");
+    char b[64];
+    printf("read after kill: %s\n", err(read(fan, b, sizeof b)));
+    // 読まれたあとに kill: 答えはまだ受けつける
+    c = child_access(fan, "p-file", 0);
+    efd = perm_read(fan, "kill after read: open event", c);
+    kill(c, SIGKILL);
+    child_done(c, "child killed after read");
+    answer(fan, efd, FAN_ALLOW, "answer after kill");
+    // グループを閉じると、待っているものは許される (読まれる前のもの、読まれたもの)
+    c = child_access(fan, "p-file", 0);
+    printf("close before read: event %d\n", wait_event(fan, 3000));
+    close(fan);
+    child_done(c, "child after group closed (unread)");
+    fan = fan_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    fan_mark(fan, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, f);
+    c = child_access(fan, "p-file", 0);
+    efd = perm_read(fan, "close after read: open event", c);
+    if (efd >= 0)
+        close(efd);
+    close(fan);
+    child_done(c, "child after group closed (read)");
+    // PRE_CONTENT のグループ: errno をつけて許さない。ALLOW に errno と、決まりにない errno は EINVAL。先に聞かれる
+    int pre = fan_init(FAN_CLASS_PRE_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    fan = fan_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    printf("init pre_content: %s\n", pre >= 0 ? "ok" : err(pre));
+    printf("mark open_perm pre: %s\n", err(fan_mark(pre, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, f)));
+    printf("mark open_perm content: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, f)));
+    c = child_access(fan, "p-file", 0);
+    printf("content group first: event %d\n", wait_event(fan, 300));
+    efd = perm_read(pre, "pre: open event", c);
+    printf("content group while pre waits: event %d\n", wait_event(fan, 300));
+    answer(pre, efd, FAN_ALLOW, "pre: answer allow");
+    answer(fan, perm_read(fan, "content: open event", c), FAN_ALLOW, "content: answer allow");
+    child_done(c, "child two groups");
+    close(fan);
+    c = child_access(pre, "p-file", 0);
+    efd = perm_read(pre, "pre: open event", c);
+    respond(pre, efd, FAN_ALLOW | (EIO << 24), "allow with errno");
+    respond(pre, efd, DENY_ERRNO(ENOENT), "deny ENOENT");
+    answer(pre, efd, DENY_ERRNO(EIO), "deny EIO");
+    child_done(c, "child denied with EIO");
+    close(pre);
+    // exec: OPEN_EXEC_PERM、それから OPEN_PERM (このプログラムを写したもの)
+    {
+        int in = open(self, O_RDONLY), out = open(prog, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        char buf[65536];
+        ssize_t k;
+        while (in >= 0 && out >= 0 && (k = read(in, buf, sizeof buf)) > 0)
+            write(out, buf, k);
+        close(in);
+        close(out);
+    }
+    fan = fan_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    printf("mark exec perms: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN_EXEC_PERM | FAN_OPEN_PERM, AT_FDCWD, prog)));
+    for (int deny = 0; deny < 2; deny++) {
+        c = fork();
+        if (c == 0) {
+            close(fan);
+            execl(prog, prog, "--noop", (char *)NULL);
+            _exit(errno);
+        }
+        answer(fan, perm_read(fan, "exec: first event", c), deny ? FAN_DENY : FAN_ALLOW, deny ? "answer deny" : "answer allow");
+        if (!deny)
+            answer(fan, perm_read(fan, "exec: second event", c), FAN_ALLOW, "answer allow");
+        child_done(c, deny ? "child exec denied" : "child exec allowed");
+    }
+    close(fan);
+    unlink(prog);
+    // 開いたときに許しを待つグループがなかった口は、あとで印が置かれても読む許しを聞かない。開きなおせば聞く
+    int old = open(f, O_RDONLY);
+    fan = fan_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    fan_mark(fan, FAN_MARK_ADD, FAN_ACCESS_PERM, AT_FDCWD, f);
+    c = fork();
+    if (c == 0) {
+        close(fan);
+        char x;
+        _exit(read(old, &x, 1) == 1 ? 0 : errno);
+    }
+    allow_all(fan, "read on fd opened before", c, 300);
+    child_done(c, "child read old fd");
+    close(old);
+    c = child_access(fan, "p-file", 1);
+    allow_all(fan, "read on new fd", c, 300);
+    child_done(c, "child read new fd");
+    close(fan);
+    unlink(f);
+    rmdir(d);
+}
+
 int main(int argc, char **argv) {
+    // exec のテストで写したもの
+    if (argc > 1 && !strcmp(argv[1], "--noop"))
+        return 0;
     setvbuf(stdout, NULL, _IOLBF, 0);
+    char self[300];
+    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    self[sl > 0 ? sl : 0] = 0;
     for (int i = 1; i < argc; i++) {
         snprintf(dir, sizeof dir, "%s/.fan", argv[i]);
         mkdir(dir, 0755);
@@ -730,6 +1009,7 @@ int main(int argc, char **argv) {
         if (i == 1)
             errors();
         events();
+        perms(self);
         char p[300];
         path(p, "e-file");
         unlink(p);

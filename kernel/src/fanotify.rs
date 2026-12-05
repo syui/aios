@@ -8,8 +8,9 @@
 // 24 バイト (struct fanotify_event_metadata) と、そのファイルを開いた fd (読む人の表に。その fd の読み書きと閉じるは
 // 知らせない: OpenFile::nonotify)。ためるのは max_queued_events まで (こえたら 1 つだけ FAN_Q_OVERFLOW)
 //
-// fd で知らせる (FAN_CLASS_NOTIF で FID なし) ものだけ。許しを待つもの (FAN_OPEN_PERM など) と FID の知らせ (作る、消す、
-// 名前を変える) はまだ: 印は EINVAL
+// 許しを待つできごと (FAN_OPEN_PERM、FAN_ACCESS_PERM、FAN_OPEN_EXEC_PERM: FAN_CLASS_CONTENT と PRE_CONTENT のグループ) は、
+// 開く・読む・exec で開くプロセスを、読む人が write で答える (struct fanotify_response) まで眠らせる (vfs::notify::perm)。
+// FID の知らせ (作る、消す、名前を変える) と FAN_PRE_ACCESS はまだ
 use crate::cell::Bkl;
 use crate::file::{self, Kind};
 use crate::proc;
@@ -18,7 +19,7 @@ use alloc::collections::VecDeque;
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 
 const EAGAIN: i64 = 11;
@@ -186,6 +187,48 @@ struct Event {
     /// そのファイル (inode と開いたときのパス) とマウント。FAN_Q_OVERFLOW は None
     obj: Option<(InodeRef, String)>,
     mnt: u64,
+    /// 許しを待つできごとなら、待っているプロセスと分けあう答え
+    perm: Option<Rc<Perm>>,
+}
+
+/// 許しを待つできごとの、いまの形と答え (Linux の struct fanotify_perm_event の state と response と fd)
+struct Perm {
+    state: Cell<u8>,
+    /// 答え (FAN_ALLOW か FAN_DENY と FAN_AUDIT、FAN_DENY の errno は上の 8 ビット)
+    response: Cell<u32>,
+    /// FAN_INFO でついてきた struct fanotify_response_info_audit_rule (種類、規則の番号、subj_trust、obj_trust)
+    rule: Cell<(u8, u32, u32, u32)>,
+    /// 読む人に渡した fd (答えの write はこれで探す)
+    fd: Cell<i32>,
+}
+
+/// ためてある (読まれる前)
+const P_QUEUED: u8 = 0;
+/// 読まれて、答えを待っている (グループの access に)
+const P_REPORTED: u8 = 1;
+const P_ANSWERED: u8 = 2;
+/// 待っていたプロセスが kill された (答えが来たら捨てるだけ)
+const P_CANCELED: u8 = 3;
+
+impl Perm {
+    fn new() -> Rc<Perm> {
+        Rc::new(Perm { state: Cell::new(P_QUEUED), response: Cell::new(0), rule: Cell::new((0, 0, 0, 0)), fd: Cell::new(FAN_NOFD) })
+    }
+
+    /// 待っているプロセスが眠る印
+    fn chan(self: &Rc<Perm>) -> usize {
+        Rc::as_ptr(self) as usize
+    }
+
+    /// 答えて、待っているプロセスを起こす (Linux の finish_permission_event)
+    fn answer(self: &Rc<Perm>, response: u32) {
+        if self.state.get() == P_CANCELED {
+            return;
+        }
+        self.response.set(response);
+        self.state.set(P_ANSWERED);
+        proc::wakeup(self.chan());
+    }
 }
 
 pub struct Group {
@@ -207,6 +250,8 @@ pub struct Group {
     euid: u32,
     /// ためたできごとの数 (epoll の EPOLLET が新しいできごとを知るため)
     generation: u64,
+    /// 読まれて答えを待っている、許しを待つできごと (Linux の fanotify_data.access_list)
+    access: Vec<Rc<Perm>>,
 }
 
 pub type GroupRef = Rc<RefCell<Group>>;
@@ -251,11 +296,36 @@ fn prepare(mask: u32) {
 }
 
 impl Drop for Group {
+    /// 閉じた (Linux の fanotify_release): 印を外し、答えを待っている許しのできごと (読まれたものもまだのものも) は
+    /// FAN_ALLOW で答える
     fn drop(&mut self) {
         for m in &self.marks {
             count(calc_mask(m), false);
-            MARKS.fetch_sub(1, SeqCst);
+            mark_count(self.class, false);
         }
+        for p in core::mem::take(&mut self.access) {
+            p.answer(FAN_ALLOW);
+        }
+        for e in &self.queue {
+            if let Some(p) = &e.perm {
+                p.answer(FAN_ALLOW);
+            }
+        }
+    }
+}
+
+/// 印の数 (MARKS と、許しを待てるグループのものは vfs::notify::PERM_WATCHED) を足すか引く
+fn mark_count(class: u32, add: bool) {
+    let f = |a: &AtomicUsize| {
+        if add {
+            a.fetch_add(1, SeqCst);
+        } else {
+            a.fetch_sub(1, SeqCst);
+        }
+    };
+    f(&MARKS);
+    if class != 0 {
+        f(&vfs::notify::PERM_WATCHED);
     }
 }
 
@@ -337,6 +407,7 @@ pub fn init(flags: u32, event_f_flags: u32) -> Result<i64, i64> {
         overflowed: false,
         euid,
         generation: 0,
+        access: Vec::new(),
     }));
     l.push(Rc::downgrade(&g));
     let fl = file::O_RDWR | if flags & FAN_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
@@ -560,7 +631,7 @@ fn add(g: &GroupRef, obj: Obj, mask: u32, flags: u32, ino: Option<InodeRef>, oth
             None => other,
         };
         let m = Mark { obj, mask: 0, ignore: 0, flags: if flags & FAN_MARK_EVICTABLE != 0 { M_NOIREF } else { 0 }, ino, stat };
-        MARKS.fetch_add(1, SeqCst);
+        mark_count(g.borrow().class, true);
         g.borrow_mut().marks.insert(0, m);
     }
     let b = g.borrow();
@@ -623,7 +694,7 @@ fn remove(g: &GroupRef, obj: Obj, mask: u32, flags: u32, umask: u32) -> Result<i
     let destroy = (m.mask | m.ignore) & !umask == 0;
     if destroy {
         b.marks.remove(i);
-        MARKS.fetch_sub(1, SeqCst);
+        mark_count(b.class, false);
     } else {
         count(after, true);
     }
@@ -635,11 +706,12 @@ fn remove(g: &GroupRef, obj: Obj, mask: u32, flags: u32, umask: u32) -> Result<i
 /// FAN_MARK_FLUSH: その種類の印をみな外す
 fn flush(g: &GroupRef, mtype: u32) {
     let mut b = g.borrow_mut();
+    let class = b.class;
     b.marks.retain(|m| {
         let keep = !matches!((mtype, m.obj), (0, Obj::Inode(_)) | (FAN_MARK_MOUNT, Obj::Mount(_)) | (FAN_MARK_FILESYSTEM, Obj::Sb(_)));
         if !keep {
             count(calc_mask(m), false);
-            MARKS.fetch_sub(1, SeqCst);
+            mark_count(class, false);
         }
         keep
     });
@@ -682,6 +754,67 @@ enum Ty {
     Other,
 }
 
+/// できごとの起きたところ (Linux の fsnotify が印を探すもと): inode、マウント、子を見ている親
+struct Place {
+    id: (usize, u64),
+    is_dir: bool,
+    mnt: Option<u64>,
+    /// 子のこのできごとを待っている親 (どのグループの印でも: Linux の fsnotify_inode_watches_children)
+    parent: Option<(usize, u64)>,
+}
+
+impl Place {
+    /// path は開いたときのパス (先頭 / なし。なければ inode のできごと: マウントと親の印は見ない)
+    fn of(path: Option<&str>, ino: &InodeRef, ev: u32, all: &[GroupRef]) -> Place {
+        let id = ino.id();
+        let mnt = path.map(|p| vfs::mount_of(p).0);
+        // 親 (子を見ている印のあるディレクトリ): ほかのものを見ている inode の印が、子を見ていそうなときだけ探す
+        let maybe_parent =
+            all.iter().any(|g| g.borrow().marks.iter().any(|m| matches!(m.obj, Obj::Inode(o) if o != id) && calc_mask(m) & FAN_EVENT_ON_CHILD != 0));
+        let parent = match path {
+            Some(p) if maybe_parent && !p.is_empty() => vfs::parent_of("", &alloc::format!("/{}", p)).ok().map(|(d, _)| d.id()),
+            _ => None,
+        };
+        let parent = parent.filter(|pid| {
+            let pm = all.iter().fold(0, |a, g| g.borrow().marks.iter().filter(|m| m.obj == Obj::Inode(*pid)).fold(a, |a, m| a | calc_mask(m)));
+            pm & FAN_EVENT_ON_CHILD != 0 && pm & ev != 0
+        });
+        Place { id, is_dir: ino.meta().is_dir(), mnt, parent }
+    }
+
+    /// グループの印のうち、このできごとに当たるもの (何番めの印と、どこに置いたものか)
+    fn hits(&self, b: &Group) -> Vec<(usize, Ty)> {
+        let mut hit = Vec::new();
+        for (i, m) in b.marks.iter().enumerate() {
+            let ty = match m.obj {
+                Obj::Inode(o) if o == self.id => Ty::Inode,
+                Obj::Inode(o) if Some(o) == self.parent && (m.mask & FAN_EVENT_ON_CHILD != 0 || ignore_flags(m) & FAN_EVENT_ON_CHILD != 0) => Ty::Parent,
+                Obj::Mount(n) if Some(n) == self.mnt => Ty::Other,
+                Obj::Sb(fs) if fs == self.id.0 => Ty::Other,
+                _ => continue,
+            };
+            hit.push((i, ty));
+        }
+        hit
+    }
+
+    /// 当たった印のまとめと無視の印から、このグループに知らせるもの (fd で知らせるので ONDIR と EVENT_ON_CHILD は出さない。
+    /// Linux の fanotify_group_event_mask)
+    fn mask_for(&self, b: &Group, hit: &[(usize, Ty)], ev: u32) -> u32 {
+        let child = self.parent.is_some();
+        let event = ev | if self.is_dir { FAN_ONDIR } else { 0 } | if child { FAN_EVENT_ON_CHILD } else { 0 };
+        let (mut marks, mut ignored) = (0, 0);
+        for &(i, ty) in hit {
+            let m = &b.marks[i];
+            ignored |= effective_ignore(m, self.is_dir, ty == Ty::Parent);
+            if applicable(m.mask, self.is_dir, ty == Ty::Parent) {
+                marks |= m.mask;
+            }
+        }
+        event & marks & !ignored & OUTGOING & !EVENT_FLAGS
+    }
+}
+
 /// できごとを、印を置いたグループに届ける (Linux の fsnotify と send_to_group と fanotify_handle_event)。path は開いた
 /// ときのパス (なければ inode のできごと: マウントと親の印は見ない)。deliver でなければ、書くと消える無視の印を消すだけ
 /// (fd を渡せないできごと: O_TRUNC、ftruncate、truncate)
@@ -691,38 +824,15 @@ fn dispatch(path: Option<&str>, ino: &InodeRef, mask: u32, deliver: bool) {
         return;
     }
     let meta = ino.meta();
-    let is_dir = meta.is_dir();
-    let id = ino.id();
     let path = path.map(|p| p.trim_start_matches('/'));
-    let mnt = path.map(|p| vfs::mount_of(p).0);
     let all = groups();
-    // 親 (子を見ている印のあるディレクトリ): ほかのものを見ている inode の印が、子を見ていそうなときだけ探す
-    let maybe_parent = all.iter().any(|g| g.borrow().marks.iter().any(|m| matches!(m.obj, Obj::Inode(o) if o != id) && calc_mask(m) & FAN_EVENT_ON_CHILD != 0));
-    let parent = match path {
-        Some(p) if maybe_parent && !p.is_empty() => vfs::parent_of("", &alloc::format!("/{}", p)).ok().map(|(d, _)| d.id()),
-        _ => None,
-    };
-    // 親が子のこのできごとを待っているか (どのグループのものでも: Linux の fsnotify_inode_watches_children)
-    let parent = parent.filter(|pid| {
-        let pm = all.iter().fold(0, |a, g| g.borrow().marks.iter().filter(|m| m.obj == Obj::Inode(*pid)).fold(a, |a, m| a | calc_mask(m)));
-        pm & FAN_EVENT_ON_CHILD != 0 && pm & ev != 0
-    });
+    let at = Place::of(path, ino, ev, &all);
     let pid = proc::current().tgid;
     let tid = proc::current().pid;
     let mut woke = Vec::new();
     for g in all {
         let mut b = g.borrow_mut();
-        let mut hit: Vec<(usize, Ty)> = Vec::new();
-        for (i, m) in b.marks.iter().enumerate() {
-            let ty = match m.obj {
-                Obj::Inode(o) if o == id => Ty::Inode,
-                Obj::Inode(o) if Some(o) == parent && (m.mask & FAN_EVENT_ON_CHILD != 0 || ignore_flags(m) & FAN_EVENT_ON_CHILD != 0) => Ty::Parent,
-                Obj::Mount(n) if Some(n) == mnt => Ty::Other,
-                Obj::Sb(fs) if fs == id.0 => Ty::Other,
-                _ => continue,
-            };
-            hit.push((i, ty));
-        }
+        let hit = at.hits(&b);
         if hit.is_empty() {
             continue;
         }
@@ -742,32 +852,113 @@ fn dispatch(path: Option<&str>, ino: &InodeRef, mask: u32, deliver: bool) {
             continue;
         }
         // fd で知らせるのは、ふつうのファイルとディレクトリだけ
-        if !is_dir && meta.mode & vfs::S_IFMT != vfs::S_IFREG {
+        if !at.is_dir && meta.mode & vfs::S_IFMT != vfs::S_IFREG {
             continue;
         }
-        let child = parent.is_some();
-        let event = ev | if is_dir { FAN_ONDIR } else { 0 } | if child { FAN_EVENT_ON_CHILD } else { 0 };
-        let (mut marks, mut ignored) = (0, 0);
-        for &(i, ty) in &hit {
-            let m = &b.marks[i];
-            ignored |= effective_ignore(m, is_dir, ty == Ty::Parent);
-            if applicable(m.mask, is_dir, ty == Ty::Parent) {
-                marks |= m.mask;
-            }
-        }
-        // fd で知らせるときは ONDIR と EVENT_ON_CHILD は出さない
-        let out = event & marks & !ignored & OUTGOING & !EVENT_FLAGS;
+        let out = at.mask_for(&b, &hit, ev);
         if out == 0 {
             continue;
         }
         let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
-        if push(&mut b, Event { mask: out, pid: who, obj: Some((ino.clone(), path.unwrap_or("").into())), mnt: mnt.unwrap_or(0) }) {
+        if push(&mut b, Event { mask: out, pid: who, obj: Some((ino.clone(), path.unwrap_or("").into())), mnt: at.mnt.unwrap_or(0), perm: None }) {
             woke.push(g.clone());
         }
     }
     for g in woke {
         wake(&g);
     }
+}
+
+/// 許しを待つできごと (Linux の fsnotify の FS_*_PERM と fanotify_get_response): 印の当たるグループに、優先の高いもの
+/// (PRE_CONTENT、CONTENT の順。同じものは作った順) から 1 つずつ聞き、答えが来るまで眠る (kill でだけ起きる: Linux の
+/// TASK_KILLABLE。ほかのシグナルは戻ってから)。FAN_DENY ならそこで、答えの errno (なければ EPERM)。あふれて
+/// ためられなかったときと、答える前にグループを閉じたときは許したことに
+pub fn perm(path: &str, ino: &InodeRef, mask: u32) -> Result<(), i64> {
+    let meta = ino.meta();
+    // fd で知らせるので、ふつうのファイルとディレクトリだけ
+    if !meta.is_dir() && meta.mode & vfs::S_IFMT != vfs::S_IFREG {
+        return Ok(());
+    }
+    let ev = mask & PERM_EVENTS;
+    let all = groups();
+    let mut asks: Vec<GroupRef> = all.iter().filter(|g| g.borrow().class != 0).cloned().collect();
+    if ev == 0 || asks.is_empty() {
+        return Ok(());
+    }
+    asks.sort_by_key(|g| core::cmp::Reverse(g.borrow().class));
+    let at = Place::of(Some(path), ino, ev, &all);
+    drop(all);
+    let pid = proc::current().tgid;
+    let tid = proc::current().pid;
+    for g in asks {
+        let p = Perm::new();
+        let (full, woke) = {
+            let mut b = g.borrow_mut();
+            let hit = at.hits(&b);
+            if hit.is_empty() {
+                continue;
+            }
+            let out = at.mask_for(&b, &hit, ev);
+            if out == 0 {
+                continue;
+            }
+            let full = b.queue.len() >= b.max_events;
+            let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
+            let e = Event { mask: out, pid: who, obj: Some((ino.clone(), path.into())), mnt: at.mnt.unwrap_or(0), perm: Some(p.clone()) };
+            (full, push(&mut b, e))
+        };
+        if woke {
+            wake(&g);
+        }
+        if full {
+            continue;
+        }
+        // 待つあいだはグループを持たない (閉じたら Drop が FAN_ALLOW で答える)
+        let weak = Rc::downgrade(&g);
+        drop(g);
+        while p.state.get() != P_ANSWERED {
+            if let Err(e) = proc::sleep_killable(p.chan()) {
+                cancel(&weak, &p);
+                return Err(e);
+            }
+        }
+        let r = p.response.get();
+        if r & FAN_AUDIT != 0 {
+            audit(&p);
+        }
+        if r & FAN_ALLOW == 0 {
+            let errno = (r >> 24) as i64;
+            return Err(if errno != 0 { -errno } else { -EPERM });
+        }
+    }
+    Ok(())
+}
+
+/// 待っていたプロセスが kill された: まだ読まれていなければためたものから外し、読まれていれば答えを捨てる印を
+fn cancel(g: &Weak<RefCell<Group>>, p: &Rc<Perm>) {
+    match p.state.get() {
+        P_QUEUED => {
+            if let Some(g) = g.upgrade() {
+                g.borrow_mut().queue.retain(|e| !e.perm.as_ref().is_some_and(|q| Rc::ptr_eq(q, p)));
+            }
+        }
+        P_REPORTED => p.state.set(P_CANCELED),
+        _ => {}
+    }
+}
+
+/// FAN_AUDIT の答え: AUDIT_FANOTIFY の記録 (Linux の audit_fanotify: 答えは FAN_ALLOW か FAN_DENY、FAN_INFO の規則が
+/// なければ種類 0 と trust 2 (わからない))
+fn audit(p: &Perm) {
+    const AUDIT_FANOTIFY: u16 = 1331;
+    let resp = p.response.get() & (FAN_ALLOW | FAN_DENY);
+    let (ty, rule, subj, obj) = p.rule.get();
+    let body = if ty == 0 {
+        alloc::format!("resp={} fan_type=0 fan_info=0 subj_trust=2 obj_trust=2", resp)
+    } else {
+        alloc::format!("resp={} fan_type={} fan_info={:X} subj_trust={} obj_trust={}", resp, ty, rule, subj, obj)
+    };
+    crate::audit::log_task(AUDIT_FANOTIFY, &body);
 }
 
 /// できごとを 1 つためる (Linux の fsnotify_insert_event と fanotify_merge)。あふれていれば FAN_Q_OVERFLOW を 1 つだけ。
@@ -778,7 +969,7 @@ fn push(b: &mut Group, e: Event) -> bool {
             return false;
         }
         b.overflowed = true;
-        b.queue.push_back(Event { mask: FAN_Q_OVERFLOW, pid: 0, obj: None, mnt: 0 });
+        b.queue.push_back(Event { mask: FAN_Q_OVERFLOW, pid: 0, obj: None, mnt: 0, perm: None });
     } else {
         if e.mask & PERM_EVENTS == 0
             && let Some((ino, path)) = &e.obj
@@ -831,11 +1022,12 @@ pub fn gone(ino: &InodeRef) {
     }
     let id = ino.id();
     for g in groups() {
+        let class = g.borrow().class;
         g.borrow_mut().marks.retain(|m| {
             let keep = m.obj != Obj::Inode(id);
             if !keep {
                 count(calc_mask(m), false);
-                MARKS.fetch_sub(1, SeqCst);
+                mark_count(class, false);
             }
             keep
         });
@@ -890,6 +1082,9 @@ pub fn read(g: &GroupRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> 
                     if e.obj.is_none() {
                         b.overflowed = false;
                     }
+                    if let Some(p) = &e.perm {
+                        p.state.set(P_REPORTED);
+                    }
                     Some(e)
                 }
                 None => None,
@@ -915,29 +1110,40 @@ pub fn read(g: &GroupRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> 
         {
             // 借りは match の前で返す (腕でできごとを戻すので)
             let may = reader_may_open(&g.borrow(), ino);
-            fd = match may {
-                // 開けない人には fd なしで (fanotify-fd-perm)
+            let refused = may.is_err();
+            let made = match may {
+                Ok(()) => create_fd(&g.borrow(), ino, path),
+                Err(err) => Err(err),
+            };
+            fd = match made {
+                Ok(fd) => fd,
                 Err(err) if fd_error => err as i32,
-                Err(_) => FAN_NOFD,
-                Ok(()) => {
-                    let made = create_fd(&g.borrow(), ino, path);
-                    match made {
-                        Ok(fd) => fd,
-                        Err(err) if fd_error => err as i32,
-                        // aios がえらんだちがい (fanotify-read-error): 2 つめから先のできごとの fd を開けなければ、そのできごとは
-                        // ためたまま (先頭に戻す) で、写せた分の長さを返す。次の read はそのできごとから: またしくじれば、その
-                        // エラーを返す (できごとは捨てる: 1 つめのときは Linux と同じ)。Linux は写せた分を返し、しくじった
-                        // できごとはなくなって、エラーも分からない (fanotify(7) の BUGS)
-                        Err(err) => {
-                            if off > 0 {
-                                g.borrow_mut().queue.push_front(e);
-                                return Ok(off);
-                            }
-                            return Err(err);
+                // 開けない人には fd なしで (fanotify-fd-perm)。許しを待つものは答える fd がいるので、開けなかったものとして下へ
+                Err(_) if refused && e.perm.is_none() => FAN_NOFD,
+                // aios がえらんだちがい (fanotify-read-error): 2 つめから先のできごとの fd を開けなければ、そのできごとは
+                // ためたまま (先頭に戻す) で、写せた分の長さを返す。次の read はそのできごとから: またしくじれば、その
+                // エラーを返す (できごとは捨てる: 1 つめのときは Linux と同じ。許しを待つものは FAN_DENY で答える)。Linux
+                // は写せた分を返し、しくじったできごとはなくなって、エラーも分からない (fanotify(7) の BUGS)
+                Err(err) => {
+                    if off > 0 {
+                        if let Some(p) = &e.perm {
+                            p.state.set(P_QUEUED);
                         }
+                        g.borrow_mut().queue.push_front(e);
+                        return Ok(off);
                     }
+                    if let Some(p) = &e.perm {
+                        p.answer(FAN_DENY);
+                    }
+                    return Err(err);
                 }
             };
+        }
+        // 許しを待つものは、答えを待つ並びへ (答えの write は fd で探す。FAN_REPORT_FD_ERROR のエラーの fd では答えられない:
+        // Linux も、グループを閉じるまで待つ)
+        if let Some(p) = &e.perm {
+            p.fd.set(fd);
+            g.borrow_mut().access.push(p.clone());
         }
         // 権限のないグループには、ほかのプロセスの pid は見せない。pid は読む人から見た番号 (PID の namespace)
         let pid = if unpriv && e.pid != me { 0 } else { crate::ns::local_or_0(e.pid) };
@@ -975,8 +1181,9 @@ pub fn read(g: &GroupRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> 
     }
 }
 
-/// write: 許しの答え (struct fanotify_response: fd と response。Linux の process_access_response)。許しを待つできごとは
-/// まだないので、正しい答えでも ENOENT
+/// write: 許しの答え (struct fanotify_response: fd と response。Linux の process_access_response)。読んだ許しを待つ
+/// できごとを fd で探して答え、待っているプロセスを起こす。なければ ENOENT。FAN_INFO なら、うしろに
+/// struct fanotify_response_info_audit_rule (FAN_AUDIT の記録に書く規則)
 pub fn write(g: &GroupRef, src: &[u8]) -> Result<usize, i64> {
     if src.len() < 8 {
         return Err(crate::why::inval());
@@ -1006,15 +1213,19 @@ pub fn write(g: &GroupRef, src: &[u8]) -> Result<usize, i64> {
         return Err(crate::why::inval());
     }
     let mut ret = 0;
+    let mut rule = (0, 0, 0, 0);
     if response & FAN_INFO != 0 {
-        // struct fanotify_response_info_audit_rule (16 バイト: 種類 1、大きさ 16)
+        // struct fanotify_response_info_audit_rule (ちょうど 16 バイト: 種類 1、pad 0、大きさ 16、規則の番号、subj_trust、
+        // obj_trust)
         let info = &src[8..];
-        if info.len() < 16 {
+        if info.len() != 16 {
             return Err(crate::why::inval());
         }
-        if info[0] != 1 || u16::from_le_bytes([info[2], info[3]]) != 16 {
+        if info[0] != 1 || info[1] != 0 || u16::from_le_bytes([info[2], info[3]]) != 16 {
             return Err(crate::why::inval());
         }
+        let w = |i: usize| u32::from_le_bytes(info[i..i + 4].try_into().unwrap());
+        rule = (1, w(4), w(8), w(12));
         ret = info.len();
         if fd == FAN_NOFD {
             return Ok(8 + ret);
@@ -1023,8 +1234,14 @@ pub fn write(g: &GroupRef, src: &[u8]) -> Result<usize, i64> {
     if fd < 0 {
         return Err(crate::why::inval());
     }
-    let _ = ret;
-    Err(-ENOENT)
+    let p = {
+        let mut b = g.borrow_mut();
+        let i = b.access.iter().position(|p| p.fd.get() == fd).ok_or(-ENOENT)?;
+        b.access.remove(i)
+    };
+    p.rule.set(rule);
+    p.answer(response & !FAN_INFO);
+    Ok(8 + ret)
 }
 
 /// /proc/PID/fdinfo の行 (Linux の fanotify_show_fdinfo): グループの flags と event-flags、それから印ごと (新しいものが先)
@@ -1143,5 +1360,8 @@ impl crate::vfs::notify::Notify for Ops {
     }
     fn modify_watched(&self) -> bool {
         MODIFY.load(Relaxed) != 0
+    }
+    fn perm(&self, path: &str, ino: &InodeRef, mask: u32) -> Result<(), i64> {
+        perm(path, ino, mask)
     }
 }

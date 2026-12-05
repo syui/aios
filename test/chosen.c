@@ -688,6 +688,9 @@ static void lock_clone_files(void) {
 #define CH_FAN_NONBLOCK 0x2
 #define CH_FAN_MARK_ADD 0x1
 #define CH_FAN_CLOSE_NOWRITE 0x10
+#define CH_FAN_CLASS_CONTENT 0x4
+#define CH_FAN_OPEN_PERM 0x10000
+#define CH_FAN_ALLOW 0x1
 
 static void fanotify_read_error(void) {
     // 2 つのファイルを開いて閉じる (別のできごと)。空いた fd を 1 つにして read すると、1 つめの fd はとれ、2 つめは
@@ -778,6 +781,68 @@ static void fanotify_fd_perm(void) {
     snprintf(got, sizeof got, "a reader with euid nobody got %s for root's 0600 file",
              r == 'R' ? "an fd it could read the file through" : r == 'F' ? "an fd (reading failed)" : r == 'N' ? "no fd (FAN_NOFD)" : r == 'E' ? "no event" : "?");
     check("fanotify-fd-perm", r == 'N', r == 'R', got);
+}
+
+static void fanotify_fd_perm_wait(void) {
+    // 許しを待つできごと (FAN_OPEN_PERM) で、読む人 (euid nobody) が開けないファイル (root の 0600)。aios は答える fd を
+    // 渡せないので、そのできごとを許さない (read は EACCES、開こうとした子は EPERM)。Linux は fd を渡し、読む人が答える
+    char p[300], got[300];
+    snprintf(p, sizeof p, "%s/.ch-ffpw", dir);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || fchmod(fd, 0600) != 0) {
+        printf("FAIL fanotify-fd-perm (%s): %s\n", dir, strerror(errno));
+        fails++;
+        return;
+    }
+    close(fd);
+    int fan = (int)syscall(SYS_fanotify_init, CH_FAN_CLASS_CONTENT | CH_FAN_NONBLOCK, O_RDONLY);
+    if (fan < 0 || syscall(SYS_fanotify_mark, fan, CH_FAN_MARK_ADD, (uint64_t)CH_FAN_OPEN_PERM, AT_FDCWD, p) != 0) {
+        printf("FAIL fanotify-fd-perm (%s): %s (root?)\n", dir, strerror(errno));
+        fails++;
+        unlink(p);
+        return;
+    }
+    pid_t o = fork();
+    if (o == 0) {
+        close(fan);
+        int f = open(p, O_RDONLY);
+        _exit(f >= 0 ? 0 : errno);
+    }
+    struct pollfd pf = {fan, POLLIN, 0};
+    poll(&pf, 1, 3000);
+    int pp[2];
+    pipe(pp);
+    pid_t c = fork();
+    if (c == 0) {
+        char r = '?';
+        if (seteuid(65534) == 0) {
+            char buf[256];
+            ssize_t n = read(fan, buf, sizeof buf);
+            int efd = n >= 24 ? *(int *)(buf + 16) : -9;
+            if (efd >= 0) {
+                int resp[2] = {efd, CH_FAN_ALLOW};
+                r = write(fan, resp, sizeof resp) == sizeof resp ? 'F' : 'W';
+            } else
+                r = n < 0 ? (errno == EACCES ? 'A' : 'E') : 'N';
+        }
+        write(pp[1], &r, 1);
+        _exit(0);
+    }
+    char r = '?';
+    read(pp[0], &r, 1);
+    waitpid(c, NULL, 0);
+    close(pp[0]);
+    close(pp[1]);
+    // 答えられなかったものは、グループを閉じれば許される
+    close(fan);
+    int st = 0;
+    waitpid(o, &st, 0);
+    int oe = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    unlink(p);
+    snprintf(got, sizeof got, "for OPEN_PERM on root's 0600 file, a reader with euid nobody %s; the open %s",
+             r == 'F' ? "got an fd and allowed it" : r == 'A' ? "got EACCES from read" : r == 'N' ? "got no fd" : r == 'E' ? "got an error" : "?",
+             oe == 0 ? "succeeded" : oe == EPERM ? "failed with EPERM" : "?");
+    check("fanotify-fd-perm", r == 'A' && oe == EPERM, r == 'F' && oe == 0, got);
 }
 
 static void mmap_eof_zero(void) {
@@ -1339,6 +1404,7 @@ int main(int argc, char **argv) {
         mmap_eof_zero();
         fanotify_read_error();
         fanotify_fd_perm();
+        fanotify_fd_perm_wait();
         // ファイルシステムによらないもの
         if (i == 1) {
             select_ebadf();

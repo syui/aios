@@ -1069,7 +1069,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   (fasync::send_file)。DN_MULTISHOT がなければ 1 度で外れる。置いたプロセスがそのファイルの fd を閉じると外れる (dup した
   ほうでも: proc::Files::set から vfs::notify::closed。Linux の dnotify_flush)、ファイルの表がなくなっても。見張るあいだは、
   ロックなしの読み書きと作る・消すをしない (inotify と同じ数: ACCESS_WATCHED ほか)
-- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と FID の 3 行のほかは同じ。手本の Linux に CONFIG_FANOTIFY と
+- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 369 行のうち FID の 3 行のほかは同じ。手本の Linux に CONFIG_FANOTIFY と
   CONFIG_FANOTIFY_ACCESS_PERMISSIONS を足した): fanotify.rs (Linux の fs/notify/fanotify)。fanotify_init (CAP_SYS_ADMIN
   がなければ EPERM、フラグの決まりとたしかめる順は Linux と同じ、event_f_flags に O_LARGEFILE を足す、口は
   anon_inode:[fanotify] の O_RDWR|O_NONBLOCK で lseek は何もしない) と fanotify_mark (ファイル・ディレクトリ・マウント・
@@ -1083,8 +1083,20 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   OpenFile の nonotify。Linux の FMODE_NONOTIFY)、REPORT_TID、REPORT_PIDFD (片づけられたプロセスのものも、cloexec)、
   REPORT_FD_ERROR。FIONREAD と poll と SIGIO、fdinfo (印は新しい順、mflags と fhandle)、fs.fanotify.* の sysctl。
   O_TRUNC と truncate と ftruncate は fd で知らせない (Linux と同じ: fsnotify_change)、readdir は ACCESS。
-  aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm。まだないもの: 許しを待つできごと (OPEN_PERM ほかと
-  write の答え)、FID で知らせる形 (REPORT_FID ほか、作る・消す・名前を変えるできごと、root でない人の FID のグループ)
+  許しを待つできごと (FAN_CLASS_CONTENT と PRE_CONTENT のグループ): OPEN_PERM (open: LSM のあと、リース・装置を開く・
+  O_TRUNC の前。O_CREAT で作ったものも)、ACCESS_PERM (read、pread、readv、preadv、getdents、splice、sendfile、
+  copy_file_range の読むほう: Linux の rw_verify_area)、exec で開くもの (プログラム、#! のインタプリタ、ld.so) は
+  OPEN_EXEC_PERM と OPEN_PERM。vfs::notify::perm の口から、グループを優先の高いもの (PRE_CONTENT、CONTENT) から 1 つずつ
+  聞き、答えまで眠る (kill でだけ起きる: TASK_KILLABLE。ほかのシグナルは戻ってから)。kill されたら、読まれる前のものは
+  ためたものから外し、読まれたものは答えを捨てる。write の答えは fd で探す (FAN_ALLOW / FAN_DENY、PRE_CONTENT だけ
+  FAN_DENY_ERRNO、FAN_AUDIT は AUDIT_FANOTIFY の記録、FAN_INFO の規則)。グループを閉じると待っているものは FAN_ALLOW、
+  あふれてためられないものも許す。開いたときに許しを待てるグループの印がなかった口は、あとで印が置かれても
+  ACCESS_PERM を聞かない (Linux の FMODE_NONOTIFY_PERM。Linux はファイルシステムごとに数え、aios はみなで 1 つ:
+  vfs::notify::PERM_WATCHED)。
+  aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm (許しを待つできごとで読む人が開けなければ、答える fd が
+  ないので許さない)。まだないもの: FID で知らせる形 (REPORT_FID ほか、作る・消す・名前を変えるできごと、root でない人の
+  FID のグループ)、FAN_PRE_ACCESS (印は EOPNOTSUPP)、exec で開いたときの OPEN / OPEN_EXEC と、exec の中の読み
+  (kernel_read) の ACCESS_PERM、O_TMPFILE の OPEN_PERM
 - FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 209 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
   fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も。MS_RDONLY ならファイルシステムも読むだけ) の fd= にわたすと、その下のシステムコールが
   要求 (fuse.h の 7.47 の形) になってサーバーに読まれる。マウントのオプション (fd、rootmode、user_id、group_id は要る、
@@ -4850,7 +4862,7 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | mmap-eof-zero | 写しでファイルの終わりの先 (終わりのページの中) に書いたものは、書き出すとき (msync、munmap、プロセスの終わり、sync: vm::write_back) と、新しく写すとき (mmap: vm::zero_eof_tail。写しの表にそのページがあれば) に 0 にする。ファイルには書かれない (Linux と同じ) | 終わりの先に書いたものがページキャッシュに残り、閉じて munmap したあとも、あとの写し (ほかのプロセスのものも) に見える (mmap(2) の BUGS) | POSIX は、終わりのページの残りはいつも 0 で写し、終わりの先への書きこみはファイルに残らないと決めている。ほかのプロセスがいつ写しても、前の人のごみが見えない。test/chosen.c が ext4 と tmpfs で、写しているあいだのほかのプロセスの写しと munmap のあとの写しを確かめる |
 | lock-clone-files | fcntl のレコードロック (POSIX) の行きどまりは、たどる持ち主 (ファイルの表) ごとに、それを使うプロセスとスレッドがみなロックを待っているときだけ (locks::deadlock と proc::files_users)。CLONE_FILES やスレッドで表を分けあう人のうち、待っていない人がいれば、その人がロックを外せるので待つ | 持ち主 (files_struct) だけたどるので、表を分けあうほかの人が動いていても、輪に見えれば EDEADLK (fcntl(2) の BUGS) | まちがった EDEADLK は、待てば取れたロックをしくじりにする。test/chosen.c が、表を分けあう 2 つのプロセスと別のプロセスで確かめる |
 | fanotify-read-error | fanotify の read で、2 つめから先のできごとの fd を開けない (RLIMIT_NOFILE の EMFILE ほか) ときは、そのできごとをためたまま (先頭に戻す) で、写せた分の長さを返す (fanotify::read)。次の read はそのできごとから写し、またしくじればそのエラーを返す (1 つめでしくじったときは Linux と同じ: エラーを返してできごとは捨てる)。Linux は写せた分を返し、しくじったできごとはなくなって、エラーも分からない (fanotify(7) の BUGS。Linux 7.4-rc5 で、2 つめの read が EAGAIN になるのを見た)。test/chosen.c が確かめる |
-| fanotify-fd-perm | fanotify のできごとの fd は、読む人 (read を呼んだプロセスの fsuid、組、capability) がそのファイルを event_f_flags の口 (読む、書く、読み書き) で開けるときだけ渡す (fanotify::reader_may_open)。開けなければ FAN_NOFD (FAN_REPORT_FD_ERROR なら -EACCES)。Linux は読む人の許しを見ずに開いて渡すので、CAP_SYS_ADMIN のまま euid を変えたプログラムに、読めないファイル (root の 0600) の fd が渡り、読める (fanotify(7) の BUGS。Linux 7.4-rc5 で見た)。test/chosen.c が確かめる |
+| fanotify-fd-perm | fanotify のできごとの fd は、読む人 (read を呼んだプロセスの fsuid、組、capability) がそのファイルを event_f_flags の口 (読む、書く、読み書き) で開けるときだけ渡す (fanotify::reader_may_open)。開けなければ FAN_NOFD (FAN_REPORT_FD_ERROR なら -EACCES)。許しを待つできごと (FAN_OPEN_PERM ほか) は答える fd がいるので、開けなければ fd を開けなかったときと同じ: そのできごとは FAN_DENY で答え (開こうとしたものは EPERM)、read は EACCES。Linux は読む人の許しを見ずに開いて渡すので、CAP_SYS_ADMIN のまま euid を変えたプログラムに、読めないファイル (root の 0600) の fd が渡り、読める (fanotify(7) の BUGS。Linux 7.4-rc5 で見た)。test/chosen.c が確かめる |
 
 #### 手本の Linux のまちがい
 

@@ -371,7 +371,12 @@ fn verify_area(f: &FileRef, len: usize, write: bool) -> Result<(), i64> {
             return Err(crate::why::inval());
         }
     }
-    crate::security::file_permission(f, write)
+    crate::security::file_permission(f, write)?;
+    // 読むなら fanotify の許し (Linux の rw_verify_area の fsnotify_file_area_perm: FAN_ACCESS_PERM)
+    if !write {
+        file::access_perm(f)?;
+    }
+    Ok(())
 }
 
 pub fn read(fd: u64, buf: usize, len: usize) -> R {
@@ -750,6 +755,8 @@ pub fn inode_path(f: &FileRef) -> Option<(InodeRef, String)> {
 }
 
 pub fn pread(fd: u64, buf: usize, len: usize, off: i64) -> R {
+    // 読む許し (Linux の vfs_read の rw_verify_area) は 1 度だけ: pread_flags は preadv が入れ物ごとに呼ぶ
+    file::access_perm(&positional(fd, off, false)?)?;
     pread_flags(fd, buf, len, off, 0, len)
 }
 
@@ -1061,6 +1068,7 @@ pub fn preadv(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
         return Ok(0);
     }
     verify_pos(off, total)?;
+    file::access_perm(&f)?;
     rwf_check(&f, flags, false)?;
     let mut done: usize = 0;
     for (base, len) in v {
@@ -1465,6 +1473,9 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             // WRITE_FILE、AppArmor の open) は作ったあとに: だめなら作ったものは残る (Linux と同じ)。返すのは開いたファイルに
             // 覚えるもの (lsm_deny)
             let lsm_deny = crate::security::file_open(&crate::security::FileOpen { path: &full, flags: flags as u32, dir: false, ouid: ino.meta().uid, how: crate::security::How::Created, dev: false })?;
+            // fanotify の開く許し (Linux の do_dentry_open の fsnotify_open_perm_and_set_mode: 作ったものも。だめでも作った
+            // ものは残る)
+            vfs::notify::perm(&full, &ino, vfs::notify::FS_OPEN_PERM)?;
             // 開いた口ごとのもの (FUSE の OPEN)
             let ino = match ino.open_file(flags as u32) {
                 Some(r) => r?,
@@ -1534,6 +1545,9 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         let dev = matches!(m.mode & S_IFMT, vfs::S_IFCHR | vfs::S_IFBLK);
         crate::security::file_open(&crate::security::FileOpen { path: &full, flags: flags as u32, dir: m.is_dir(), ouid: m.uid, how: crate::security::How::Open, dev })?
     };
+    // fanotify の開く許し (Linux の do_dentry_open の fsnotify_open_perm_and_set_mode: LSM のあと、リースをこわす前、
+    // 装置や FIFO を開く前、O_TRUNC で切りつめる前)
+    vfs::notify::perm(&full, &ino, vfs::notify::FS_OPEN_PERM)?;
     let kind = match ino.meta().mode & S_IFMT {
         // ディレクトリは読むだけ (O_TRUNC も書くことになる: Linux の may_open)
         vfs::S_IFDIR => {
@@ -1820,6 +1834,10 @@ pub fn getdents64(fd: u64, buf: usize, len: usize) -> R {
     let f = file_of(fd)?;
     if f.borrow().flags & file::O_PATH != 0 {
         return Err(-EBADF);
+    }
+    // ディレクトリなら読む前に fanotify の許し (Linux の iterate_dir の fsnotify_file_perm: ディレクトリでないものは先に ENOTDIR)
+    if matches!(&f.borrow().kind, Kind::Inode(i, _) if i.meta().is_dir()) {
+        file::access_perm(&f)?;
     }
     let mut v = Vec::new();
     // 答えを待って眠るもの (FUSE の READDIR): 開いたファイルを借りずに
