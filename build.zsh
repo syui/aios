@@ -79,6 +79,7 @@ cp cfg/zshrc $ROOTFS/home/ai/.zshrc
 arch-chroot $ROOTFS /bin/sh -c 'chown ai:ai /home/ai/.zshrc'
 
 cp -r cfg/etc/. $ROOTFS/etc/
+rm -f $ROOTFS/etc/ssh/sshd_config.d/20-systemd-userdb.conf
 arch-chroot $ROOTFS /bin/sh -c 'systemctl enable nftables.service'
 arch-chroot $ROOTFS /bin/sh -c 'systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target'
 
