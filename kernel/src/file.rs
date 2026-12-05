@@ -461,6 +461,10 @@ pub struct OpenFile {
     /// recvmmsg、read) か SO_ERROR で返して消す。aios がえらんだちがい (recvmmsg-error): Linux はソケットの sk_err に書く
     /// ので、次の send や ICMP のエラーや SO_ERROR が持っていき、受けとる側に返らないことがある (recvmmsg(2) の BUGS)
     pub recv_err: i64,
+    /// ソケット: sendmmsg が 1 つ目より後でしくじったときのエラー (負の errno、0 はなし)。次の送り (send、sendto、
+    /// sendmsg、sendmmsg、write) か SO_ERROR で返して消し、それまで POLLERR。aios がえらんだちがい (sendmmsg-error):
+    /// Linux はなくす (sendmmsg(2) の BUGS: 次の送りはふつうに送れ、SO_ERROR も 0)
+    pub send_err: i64,
     /// 開いた (作った) プロセスの LSM のラベル (なければ None: Linux の file->f_security、AppArmor の aa_file_ctx の
     /// label)。ソケットをほかのラベルのプロセスが読み書きするときに見なおす (security::file_permission)
     pub label: Option<crate::security::Label>,
@@ -495,7 +499,7 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
     if let Kind::Inode(ino, _) = &kind {
         ino.opened();
     }
-    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false, seen_event: 0 }))
+    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, send_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false, seen_event: 0 }))
 }
 
 /// 閉じたふつうのファイルの棚 (fd の表ごと)。aios のしかけ (Linux にはない): 読むだけで開いた ext4 のふつうのファイルを
@@ -1556,7 +1560,7 @@ impl OpenFile {
 
     /// recvmmsg がとっておいたエラーがあれば POLLERR (Linux の sock_poll の sk_err)
     fn recv_err_mask(&self) -> u32 {
-        if self.recv_err != 0 { POLLERR } else { 0 }
+        if self.recv_err != 0 || self.send_err != 0 { POLLERR } else { 0 }
     }
 
     /// poll 用: (読める, 書ける, 閉じた/エラー)

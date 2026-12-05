@@ -572,6 +572,48 @@ static void recvmmsg_error(void) {
           n == 1 && sr < 0 && es == EFAULT && r[0] < 0 && e[0] == EAGAIN, got);
 }
 
+static void sendmmsg_error(void) {
+    // UDP の loopback へ 2 つ送るつもりで、2 つめの中身を読めないところにした sendmmsg: 1 つ送って 1 を返し、2 つめは
+    // EFAULT。aios はそのエラーをとっておき、SO_ERROR か次の送り (send、sendto、sendmsg、sendmmsg、write) で返す
+    // (それまで POLLERR)。Linux はなくす: 次の send はふつうに送れ、SO_ERROR も 0 (sendmmsg(2) の BUGS)
+    int s = socket(AF_INET, SOCK_DGRAM, 0), t = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    bind(t, (struct sockaddr *)&a, sizeof a);
+    getsockname(t, (struct sockaddr *)&a, &al);
+    connect(s, (struct sockaddr *)&a, sizeof a);
+    struct iovec iv[2] = {{"one", 3}, {(void *)8, 16}};
+    struct mmsghdr mv[2];
+    memset(mv, 0, sizeof mv);
+    mv[0].msg_hdr.msg_iov = &iv[0];
+    mv[0].msg_hdr.msg_iovlen = 1;
+    mv[1].msg_hdr.msg_iov = &iv[1];
+    mv[1].msg_hdr.msg_iovlen = 1;
+    int n = sendmmsg(s, mv, 2, 0);
+    struct pollfd pf = {s, POLLOUT, 0};
+    poll(&pf, 1, 0);
+    long sr[2];
+    int es[2];
+    for (int k = 0; k < 2; k++) {
+        sr[k] = send(s, "x", 1, 0);
+        es[k] = errno;
+    }
+    // もう一度しくじらせて、こんどは SO_ERROR で
+    int n2 = sendmmsg(s, mv, 2, 0), so = -1;
+    socklen_t sl = sizeof so;
+    getsockopt(s, SOL_SOCKET, SO_ERROR, &so, &sl);
+    long sr2 = send(s, "y", 1, 0);
+    close(s);
+    close(t);
+    char got[260];
+    snprintf(got, sizeof got, "sendmmsg = %d (POLLERR %d), then send = %ld %s, %ld %s; sendmmsg = %d, SO_ERROR %s, send = %ld", n,
+             !!(pf.revents & POLLERR), sr[0], sr[0] < 0 ? strerror(es[0]) : "", sr[1], sr[1] < 0 ? strerror(es[1]) : "", n2,
+             so ? strerror(so) : "0", sr2);
+    check("sendmmsg-error",
+          n == 1 && (pf.revents & POLLERR) && sr[0] < 0 && es[0] == EFAULT && sr[1] == 1 && n2 == 1 && so == EFAULT && sr2 == 1,
+          n == 1 && !(pf.revents & POLLERR) && sr[0] == 1 && sr[1] == 1 && n2 == 1 && so == 0 && sr2 == 1, got);
+}
+
 static long long mono_ns(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -1019,6 +1061,7 @@ int main(int argc, char **argv) {
             send_notconn();
             timerfd_cputime();
             recvmmsg_error();
+            sendmmsg_error();
             stop_eintr();
             rlimit_cpu_raise();
             getcwd_unreachable();

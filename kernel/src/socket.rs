@@ -702,6 +702,7 @@ pub fn unix_readv(f: &FileRef, u: &UnixRef, iov: &[(usize, usize)], nowait: bool
 /// write / writev / pwritev2 (位置 -1) で AF_UNIX のソケットへ (Linux の sock_write_iter: 長さ 0 でも送る。
 /// SOCK_STREAM の EPIPE は SIGPIPE、RWF_NOSIGNAL なら送らない)
 pub fn unix_writev(f: &FileRef, u: &UnixRef, iov: &[(usize, usize)], nowait: bool, nosignal: bool) -> R {
+    take_send_err_file(f)?;
     let total = iov.iter().fold(0usize, |a, x| a.saturating_add(x.1)).min(MAX_RW);
     let flags = if nosignal { crate::unix::MSG_NOSIGNAL } else { 0 };
     count_msgs(crate::syscall::nr::SENDTO, crate::unix::send(u, crate::unix::Src::User(iov), total, None, &[], flags, nowait || nonblock_of(f, 0)))
@@ -719,6 +720,7 @@ pub fn inet_readv(f: &FileRef, u: &InetRef, iov: &[(usize, usize)], nowait: bool
 
 /// write / writev / pwritev2 で AF_INET のソケットへ (TCP の EPIPE は SIGPIPE、RWF_NOSIGNAL なら送らない)
 pub fn inet_writev(f: &FileRef, u: &InetRef, iov: &[(usize, usize)], nowait: bool, nosignal: bool) -> R {
+    take_send_err_file(f)?;
     lsm_send(u, 0, None)?;
     let total = iov.iter().fold(0usize, |a, x| a.saturating_add(x.1)).min(MAX_RW);
     let flags = if nosignal { crate::inet::MSG_NOSIGNAL } else { 0 };
@@ -1073,6 +1075,7 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
 }
 
 pub fn sendto(fd: u64, buf: usize, len: usize, flags: u64, addr: usize, alen: usize) -> R {
+    take_send_err(fd)?;
     let len = len.min(MAX_RW);
     if let Some((_, n)) = crate::netlink::of_fd(fd) {
         let to = if addr != 0 { Some(addr_in(addr, alen)?) } else { None };
@@ -1116,6 +1119,23 @@ fn take_recv_err(fd: u64) -> Result<(), i64> {
         }
     }
     Ok(())
+}
+
+/// sendmmsg がとっておいたエラー (file の send_err) があれば、それを返して消す
+fn take_send_err_file(f: &FileRef) -> Result<(), i64> {
+    let mut b = f.borrow_mut();
+    if b.send_err != 0 {
+        return Err(core::mem::take(&mut b.send_err));
+    }
+    Ok(())
+}
+
+/// 送るまえに: sendmmsg がとっておいたエラーを返す (fd がおかしければ、ふつうの道が答える)
+fn take_send_err(fd: u64) -> Result<(), i64> {
+    match fd_file(fd) {
+        Ok(f) => take_send_err_file(&f),
+        Err(_) => Ok(()),
+    }
 }
 
 pub fn recvfrom(fd: u64, buf: usize, len: usize, flags: u64, addr: usize, lenp: usize) -> R {
@@ -1202,10 +1222,10 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
     const SOL_SOCKET: u64 = 1;
     const SO_TYPE: u64 = 3;
     const SO_ERROR: u64 = 4;
-    // SO_ERROR: recvmmsg がとっておいたエラーが先 (読むと消える)
+    // SO_ERROR: recvmmsg と sendmmsg がとっておいたエラーが先 (読むと消える。受けとりのほうから)
     if level == SOL_SOCKET && opt == SO_ERROR
         && let Ok(f) = fd_file(fd)
-        && f.borrow().recv_err != 0
+        && (f.borrow().recv_err != 0 || f.borrow().send_err != 0)
     {
         let pt = proc::current().pt();
         let mut l = [0u8; 4];
@@ -1214,7 +1234,10 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
         if len < 0 {
             return Err(crate::why::inval());
         }
-        let e = core::mem::take(&mut f.borrow_mut().recv_err);
+        let e = {
+            let mut b = f.borrow_mut();
+            if b.recv_err != 0 { core::mem::take(&mut b.recv_err) } else { core::mem::take(&mut b.send_err) }
+        };
         let v = ((-e) as i32).to_le_bytes();
         let k = (len as usize).min(4);
         pt.copy_out(val, &v[..k]).ok_or(-EFAULT)?;
@@ -1338,6 +1361,7 @@ fn send_parts(m: &MsgHdr) -> Result<(Option<Vec<u8>>, Vec<u8>), i64> {
 }
 
 pub fn sendmsg(fd: u64, msg: usize, flags: u64) -> R {
+    take_send_err(fd)?;
     if let Some((_, n)) = crate::netlink::of_fd(fd) {
         let m = read_msghdr(msg)?;
         let (to, _) = send_parts(&m)?;
@@ -1430,11 +1454,15 @@ pub fn mmsg(fd: u64, vec: usize, vlen: usize, flags: u64, send: bool, timeout: u
             Err(e) if done == 0 => return Err(e),
             // aios がえらんだちがい (recvmmsg-error): 受けたあとのエラーはソケットのエラーとは別にとっておき、次の受けとりで
             // かならず返す (Linux は sk_err に書くので、次の send や ICMP のエラーが持っていく)。EAGAIN はとっておかない
+            // aios がえらんだちがい (sendmmsg-error): 送ったあとのエラーも send_err にとっておき、次の送りか SO_ERROR で
+            // 返す (Linux はなくす)。EAGAIN (いっぱい) と EINTR (シグナル) はソケットのエラーではないので、とっておかない
             Err(e) => {
-                if !send && e != -EAGAIN
+                if e != -EAGAIN
+                    && !(send && e == -proc::EINTR)
                     && let Ok(f) = fd_file(fd)
                 {
-                    f.borrow_mut().recv_err = e;
+                    let mut b = f.borrow_mut();
+                    if send { b.send_err = e } else { b.recv_err = e }
                 }
                 break;
             }

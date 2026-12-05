@@ -3127,7 +3127,8 @@ AI がシステムコールを 1 つずつ見て「いいよ・だめだよ」�
   (WAIT_KILLABLE_RECV、RESTART_BEFORE_RECV) は NEW_LISTENER がなければ EINVAL。GET_ACTION_AVAIL は USER_NOTIF も 0、
   GET_NOTIF_SIZES は 80 / 24 / 64
 - USER_NOTIF になったシステムコールは、知らせ (id、スレッド、seccomp_data) を並べて眠る。listener の持ち主が
-  `SECCOMP_IOCTL_NOTIF_RECV` で受け (入れ物は 0 でなければ EINVAL。使う人がいなければ ENOENT)、`NOTIF_SEND` で答える
+  `SECCOMP_IOCTL_NOTIF_RECV` で受け (入れ物は 0 でなければ EINVAL。使う人がいなければ待たずに ENOENT: Linux 7.4 も同じで、
+  seccomp_unotify(2) の BUGS の「ずっと待つ」は古い)、`NOTIF_SEND` で答える
   (値か、エラー (そのまま返す)、CONTINUE ならそのシステムコールをする。答えは 1 度だけ: 知らない id は ENOENT、受けていない
   ものは EINPROGRESS)。`NOTIF_ID_VALID` は受けて答えていないものなら 0。`NOTIF_ADDFD` は答えの前に相手の fd の表に fd を
   入れる (SETFD で番号を、SEND でそれを答えに)。`NOTIF_SET_FLAGS` は SYNC_WAKE_UP だけ
@@ -4802,6 +4803,7 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | setfl-sync | F_SETFL で O_DSYNC と O_SYNC も変えられる: F_GETFL に出て、そのあとの write / pwrite / writev はディスクまで書いてから戻る (sysfile の F_SETFL と write_sync)。O_SYNC は O_DSYNC のビットもふくむので、F_SETFL に O_SYNC をふくめないと外れる (POSIX のとおり) | SETFL_MASK に O_DSYNC と O_SYNC がなく、黙って無視する (F_GETFL にも出ない: fcntl(2)) | POSIX では O_DSYNC と O_SYNC はファイルの状態のフラグで、F_SETFL で変えられる。黙って効かないと、同期したつもりの書きこみが同期しない |
 | memcg-exact-charge | memory.current (と親の数、memory.max と memory.high のくらべ) は、使っているページの数そのもの: 触ったページを 1 枚ずつ charge し、返すと外す (memcg::charge。ページ表と tmpfs のページも)。test/memcg.c は Linux とおおまかな幅でくらべる | CPU ごとに 64 ページ (MEMCG_CHARGE_BATCH) まとめて charge して先にとっておく (per-CPU の stock) ので、memory.current は使っているより CPU ごとに 64 ページまで多く見え、とっておいたぶんで触るあいだは増えない (memory.max に近づくとまとめない) | memory.current と memory.peak が、中のプロセスが使っているページどおりになる (cgroup どうしをくらべたり、小さな memory.max を決めたりしやすい)。aios の charge はロックなしの数の足し引きなので、まとめなくても速い |
 | getrusage-fields | getrusage と wait4 の ru_msgsnd と ru_msgrcv は、ソケットで送ったメッセージ (send、sendto、sendmsg と、ソケットへの write の 1 回ずつ。sendmmsg は送った数) と受けたメッセージ (1 バイト以上受けたもの。recvmmsg は受けた数)、ru_nsignals はハンドラに渡したシグナルの数 (socket::count_msgs、signal::setup_frame。スレッドごとに数え、ほかの欄と同じく終わったスレッドと回収した子の分も) | どれもいつも 0 (getrusage(2) が unmaintained とする欄。struct rusage にはある) | BSD (FreeBSD の sosend、soreceive、postsig) と同じく、プロセスがしたことが分かる。0 のままの欄は、数えていないのか、なかったのか分からない |
+| sendmmsg-error | sendmmsg が 1 つ目より後でしくじったら (読めない中身の EFAULT など)、送った数を返し、そのエラーはとっておく: SO_ERROR か次の送り (send、sendto、sendmsg、sendmmsg、ソケットへの write) でかならず返して消す (それまで POLLERR。file の send_err)。EAGAIN (いっぱい) と EINTR (シグナル) はとっておかない | 送った数を返し、エラーはなくす (次の send はふつうに送れ、SO_ERROR も 0: sendmmsg(2) の BUGS) | 送れなかったわけが分かる (やりなおしで同じエラーになるとはかぎらない)。recvmmsg-error と同じ考え |
 
 #### 手本の Linux のまちがい
 
