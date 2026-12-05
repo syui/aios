@@ -4645,7 +4645,8 @@ OFD のロックの持ち主は開いたファイル (dup と fork は同じ持�
 1 つにまとめ、種類がちがえば切り分ける。POSIX と OFD は持ち主がちがうので、同じプロセスの中でもぶつかる (F_SETLK は EAGAIN、
 F_GETLK はぶつかるロックの種類と場所と pid (OFD は -1) を答える)。そのファイルの fd をプロセスがどれか 1 つ閉じると
 (dup2 で上書きしても) POSIX のロックはみな外れ、OFD と flock は最後の参照が閉じたら外れる。F_SETLKW と LOCK_NB なしの
-flock は、ほかの持ち主が外すまで眠り、POSIX どうしの行きどまりは EDEADLK。しらべる順も Linux と同じ (F_GETLK は種類が
+flock は、ほかの持ち主が外すまで眠り、POSIX どうしの行きどまりは EDEADLK (たどる持ち主を使う人がみな待っているときだけ:
+aios がえらんだちがい lock-deadlock と lock-clone-files)。しらべる順も Linux と同じ (F_GETLK は種類が
 F_RDLCK / F_WRLCK でなければ先に EINVAL、F_OFD_GETLK は範囲のあとで種類 (F_UNLCK も聞ける) と l_pid、F_SETLK は範囲、
 口 (読めない fd に F_RDLCK は EBADF)、OFD の l_pid。flock はだめな op の EINVAL が fd の EBADF より先、O_PATH の fd は
 EBADF)。flock はパイプやソケットにもかけられる (パイプは両方の口で 1 つ)。test/rlock.c が、同じプロセスの中と、fork した
@@ -4806,6 +4807,7 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | sendmmsg-error | sendmmsg が 1 つ目より後でしくじったら (読めない中身の EFAULT など)、送った数を返し、そのエラーはとっておく: SO_ERROR か次の送り (send、sendto、sendmsg、sendmmsg、ソケットへの write) でかならず返して消す (それまで POLLERR。file の send_err)。EAGAIN (いっぱい) と EINTR (シグナル) はとっておかない | 送った数を返し、エラーはなくす (次の send はふつうに送れ、SO_ERROR も 0: sendmmsg(2) の BUGS) | 送れなかったわけが分かる (やりなおしで同じエラーになるとはかぎらない)。recvmmsg-error と同じ考え |
 | pdeathsig-thread | PR_SET_PDEATHSIG のシグナルは、親のプロセス (スレッドのみな) が終わり、みなし子をわたすときに送る (proc::reparent_kids。子は親の代表スレッドのもの)。親のほかのスレッドが終わっても送らない | 子を作った親のスレッドが終わったときに送る (親のほかのスレッドがまだ動いていて、getppid も変わらないのに: PR_SET_PDEATHSIG(2const)) | 「親が終わったら」のつもりで使われる。作ったスレッドが先に終わるだけで子が殺されない (Go の exec は、そのために LockOSThread している)。test/chosen.c が、スレッドが fork した子で確かめる |
 | mmap-eof-zero | 写しでファイルの終わりの先 (終わりのページの中) に書いたものは、書き出すとき (msync、munmap、プロセスの終わり、sync: vm::write_back) と、新しく写すとき (mmap: vm::zero_eof_tail。写しの表にそのページがあれば) に 0 にする。ファイルには書かれない (Linux と同じ) | 終わりの先に書いたものがページキャッシュに残り、閉じて munmap したあとも、あとの写し (ほかのプロセスのものも) に見える (mmap(2) の BUGS) | POSIX は、終わりのページの残りはいつも 0 で写し、終わりの先への書きこみはファイルに残らないと決めている。ほかのプロセスがいつ写しても、前の人のごみが見えない。test/chosen.c が ext4 と tmpfs で、写しているあいだのほかのプロセスの写しと munmap のあとの写しを確かめる |
+| lock-clone-files | fcntl のレコードロック (POSIX) の行きどまりは、たどる持ち主 (ファイルの表) ごとに、それを使うプロセスとスレッドがみなロックを待っているときだけ (locks::deadlock と proc::files_users)。CLONE_FILES やスレッドで表を分けあう人のうち、待っていない人がいれば、その人がロックを外せるので待つ | 持ち主 (files_struct) だけたどるので、表を分けあうほかの人が動いていても、輪に見えれば EDEADLK (fcntl(2) の BUGS) | まちがった EDEADLK は、待てば取れたロックをしくじりにする。test/chosen.c が、表を分けあう 2 つのプロセスと別のプロセスで確かめる |
 
 #### 手本の Linux のまちがい
 

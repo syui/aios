@@ -253,8 +253,16 @@ fn overlap(r: &Rec, start: i64, end: i64) -> bool {
 /// 行きどまり: me が待とうとしている blocker (の持ち主) が、めぐって me を待っているか (Linux の posix_locks_deadlock)。
 /// aios がえらんだちがい (lock-deadlock): 輪の長さによらず見つける (Linux は 11 たどるとやめるので、13 より多い持ち主の
 /// 輪は見のがし、みないつまでも待つ: fcntl(2) の BUGS)。待っているものの数だけたどれば、me のない輪でも止まる
+/// aios がえらんだちがい (lock-clone-files): 持ち主 (ファイルの表) を使う人がみな待っているときだけ輪にする (stuck)。CLONE_FILES
+/// やスレッドで表を分けあう人のうち待っていない人がいれば、その人が外せるので行きどまりではない (Linux は持ち主だけたどる)
 fn deadlock(me: Owner, mut blocker: Owner) -> bool {
+    if !stuck(me, 1) {
+        return false;
+    }
     for _ in 0..=waiting().len() {
+        if !stuck(blocker, 0) {
+            return false;
+        }
         let Some(&(_, next)) = waiting().iter().find(|(w, _)| *w == blocker) else { return false };
         if next == me {
             return true;
@@ -262,6 +270,13 @@ fn deadlock(me: Owner, mut blocker: Owner) -> bool {
         blocker = next;
     }
     false
+}
+
+/// 持ち主 o を使う人 (プロセスとスレッド) がみなロックを待っているか (いまから待つ me なら extra は 1)。待っている人は
+/// waiting に 1 つずつ
+fn stuck(o: Owner, extra: usize) -> bool {
+    let Owner::Posix(files) = o else { return true };
+    waiting().iter().filter(|(w, _)| *w == o).count() + extra >= proc::files_users(files)
 }
 
 /// fcntl の F_GETLK (5) / F_SETLK (6) / F_SETLKW (7) と F_OFD_GETLK (36) / F_OFD_SETLK (37) / F_OFD_SETLKW (38)。

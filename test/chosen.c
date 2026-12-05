@@ -616,6 +616,73 @@ static void sendmmsg_error(void) {
           n == 1 && !(pf.revents & POLLERR) && sr[0] == 1 && sr[1] == 1 && n2 == 1 && so == 0 && sr2 == 1, got);
 }
 
+static void lcf_alarm(int s) {
+    (void)s;
+}
+
+static int lcf_lock(int fd, int cmd, short type, off_t start) {
+    struct flock l = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = 1};
+    return fcntl(fd, cmd, &l);
+}
+
+static void lock_clone_files(void) {
+    // ファイルの表を分けあう (CLONE_FILES) 2 つのプロセス M と A は、POSIX のロックの持ち主が同じ。M が 0 を持ち、別の
+    // プロセス B が 1 を持って 0 を待つ。そこで A が 1 を待つ: M は待っていない (0 を外せる) ので行きどまりではない。
+    // aios は待つ (ここでは alarm の EINTR まで)。Linux は持ち主だけ見るので、A が B を、B が M と A の持ち主を待つ輪と
+    // 見て EDEADLK (fcntl(2) の BUGS)
+    char p[4200], got[200];
+    snprintf(p, sizeof p, "%s/.ch-lcf", dir);
+    unlink(p);
+    int fd = open(p, O_RDWR | O_CREAT | O_TRUNC, 0600), ready[2];
+    if (fd < 0 || ftruncate(fd, 2) != 0 || pipe(ready) != 0 || lcf_lock(fd, F_SETLK, F_WRLCK, 0) != 0) {
+        printf("FAIL lock-clone-files (%s): %s\n", dir, strerror(errno));
+        fails++;
+        return;
+    }
+    pid_t b = fork();
+    if (b == 0) {
+        int r = lcf_lock(fd, F_SETLK, F_WRLCK, 1);
+        if (write(ready[1], "r", 1) != 1 || r != 0)
+            _exit(1);
+        lcf_lock(fd, F_SETLKW, F_WRLCK, 0);
+        _exit(0);
+    }
+    char c;
+    if (b < 0 || read(ready[0], &c, 1) != 1) {
+        printf("FAIL lock-clone-files (%s): fork\n", dir);
+        fails++;
+        return;
+    }
+    // B が 0 を待つまで
+    usleep(200000);
+    // A: M とファイルの表を分けあう子
+    long a = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    if (a == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = lcf_alarm;
+        sigaction(SIGALRM, &sa, NULL);
+        struct itimerval it = {{0, 0}, {0, 300000}};
+        setitimer(ITIMER_REAL, &it, NULL);
+        int r = lcf_lock(fd, F_SETLKW, F_WRLCK, 1);
+        _exit(r == 0 ? 0 : errno == EDEADLK ? 2 : errno == EINTR ? 3 : 4);
+    }
+    int st = 0;
+    if (a > 0)
+        waitpid((pid_t)a, &st, 0);
+    int code = a > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    // M が 0 を外すと B が取れて終わる
+    lcf_lock(fd, F_SETLK, F_UNLCK, 0);
+    waitpid(b, NULL, 0);
+    close(fd);
+    close(ready[0]);
+    close(ready[1]);
+    unlink(p);
+    snprintf(got, sizeof got, "A (sharing the file table with M, which holds byte 0) waits for byte 1 held by B, which waits for byte 0: %s",
+             code == 0 ? "got it" : code == 2 ? "EDEADLK" : code == 3 ? "waited (EINTR by alarm)" : code == 4 ? "other error" : "?");
+    check("lock-clone-files", code == 3, code == 2, got);
+}
+
 static void mmap_eof_zero(void) {
     // 100 バイトのファイルを MAP_SHARED で写し、終わりの先 (同じページの 200) に書く。写したまま別のプロセスが写すと、
     // aios は終わりの先を 0 にしてから写す (書いたほうの写しにも映る)。munmap して閉じて写しなおしても 0。Linux は
@@ -1178,6 +1245,7 @@ int main(int argc, char **argv) {
             select_ebadf();
             vmsplice_snapshot();
             lock_deadlock();
+            lock_clone_files();
             recvmmsg_timeout();
             send_notconn();
             timerfd_cputime();

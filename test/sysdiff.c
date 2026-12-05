@@ -314,6 +314,7 @@ static const struct {
     {"sendmmsg-error", "sendmmsg が 1 つ目より後でしくじったときのエラーをとっておき、SO_ERROR か次の送り (send、sendto、sendmsg、sendmmsg、write) でかならず返す (それまで POLLERR)。Linux はなくす (sendmmsg(2) の BUGS)。ロボットは sendmmsg を使わない (test/chosen.c がたしかめる)"},
     {"pdeathsig-thread", "PR_SET_PDEATHSIG のシグナルは、親のプロセス (スレッドのみな) が終わったときに送る。Linux は子を作った親のスレッドが終わったときに送る (親のほかのスレッドがまだ動いていても: PR_SET_PDEATHSIG(2const))。ロボットはスレッドを作らない (test/chosen.c がたしかめる)"},
     {"mmap-eof-zero", "写しでファイルの終わりの先 (同じページの中) に書いたものは、書き出すとき (msync、munmap、終わり、sync) と、新しく写すとき (mmap) に 0 にする (いつ写しても終わりの先は 0: POSIX のとおり)。Linux はページキャッシュに残り、munmap したあとも、あとの写しに見える (mmap(2) の BUGS)。ロボットの mread は終わりの先も読むので、終わりの先に mwrite してから msync、munmap、mmap をはさんで同じところを mread すると答えがちがう (いまの種にはない。test/chosen.c がたしかめる)"},
+    {"lock-clone-files", "fcntl のレコードロックの行きどまりは、持ち主 (ファイルの表) を使うプロセスとスレッドがみな待っているときだけ。CLONE_FILES やスレッドで表を分けあう人のうち、待っていない人がいれば外せるので EDEADLK にしない。Linux は持ち主だけたどるので、行きどまりでないのに EDEADLK にする (fcntl(2) の BUGS)。ロボットは表を分けあわない (test/chosen.c がたしかめる)"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)

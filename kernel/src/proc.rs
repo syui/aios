@@ -1742,6 +1742,11 @@ pub fn cgroup_forget(id: u64, parent: u64) {
 }
 
 /// 使っている Proc (Unused でないもの)
+/// ファイルの表 files (Shared::id) を使っているプロセスとスレッドの数 (POSIX のロックの持ち主を使う人: locks.rs)
+pub fn files_users(files: usize) -> usize {
+    live().filter(|p| p.files.as_ref().is_some_and(|f| f.id() == files)).count()
+}
+
 pub fn live() -> impl Iterator<Item = &'static mut Proc> {
     live_from(0).map(|i| &mut procs()[i]).filter(|p| p.state != State::Unused)
 }
