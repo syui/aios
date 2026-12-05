@@ -827,7 +827,7 @@ impl Place {
         let maybe_parent =
             all.iter().any(|g| g.borrow().marks.iter().any(|m| matches!(m.obj, Obj::Inode(o) if o != id) && calc_mask(m) & FAN_EVENT_ON_CHILD != 0));
         let parent = match path {
-            Some(p) if maybe_parent && !p.is_empty() => vfs::parent_of("", &alloc::format!("/{}", p)).ok().map(|(d, _)| d.id()),
+            Some(p) if maybe_parent => vfs::notify::parent(p).map(|(d, _)| d.id()),
             _ => None,
         };
         let parent = parent.filter(|pid| {
@@ -1307,7 +1307,7 @@ fn fid_path(path: &str, ino: &InodeRef, mask: u32, mount: bool) {
         return;
     }
     let p = path.trim_start_matches('/');
-    let parent = if p.is_empty() { None } else { vfs::parent_of("", &alloc::format!("/{}", p)).ok() };
+    let parent = vfs::notify::parent(p);
     let mut s = Src::inode(ino, mask);
     s.path = if mount { Some(p) } else { None };
     s.dir = parent.as_ref().map(|(d, n)| (d, n.as_str()));

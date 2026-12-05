@@ -1304,8 +1304,12 @@ fn open_tmpfile(full: String, dir: InodeRef, flags: u64, mode: u64) -> R {
     let ino = dir.tmpfile(mode as u32 & 0o7777 & !umask(), flags & O_EXCL == 0)?;
     own_new(&c, &dir, &ino)?;
     let name = alloc::format!("{}/#{} (deleted)", full, ino.meta().ino);
-    let f = file::new(Kind::Inode(ino, name), file_flags(flags));
+    // 開く許し (Linux の vfs_tmpfile → finish_open の do_dentry_open: fsnotify_open_perm。だめなら作ったものは捨てて、
+    // 閉じる知らせもない)、開けたら OPEN (fsnotify_open: 名前は "#番号" で、入っているディレクトリの子として)
+    inotify::perm(&name, &ino, inotify::FS_OPEN_PERM)?;
+    let f = file::new(Kind::Inode(ino.clone(), name.clone()), file_flags(flags));
     f.borrow_mut().lsm_deny = lsm_deny;
+    inotify::file_event(&name, &ino, inotify::IN_OPEN);
     let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
     Ok(fd as i64)
 }

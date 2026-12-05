@@ -326,7 +326,7 @@ pub fn file_event(path: &str, ino: &InodeRef, mask: u32) {
     let mask = if ino.meta().is_dir() { mask | IN_ISDIR } else { mask };
     deliver(id, mask, 0, None);
     if others
-        && let Ok((dir, name)) = vfs::parent_of("", &alloc::format!("/{}", path))
+        && let Some((dir, name)) = vfs::notify::parent(path)
         && !name.is_empty()
     {
         deliver(dir.id(), mask, 0, Some(&name));

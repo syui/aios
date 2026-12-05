@@ -3313,6 +3313,22 @@ pub mod notify {
         FAN.val().rename_event(od, on, nd, nn, moved, target);
     }
 
+    /// 開いたファイルの入っているディレクトリと名前 (path は開いたときのパス: Linux の fsnotify_parent の dentry の親と
+    /// d_name)。O_TMPFILE のもの ("DIR/#番号 (deleted)") は名前が "#番号" (Linux の d_tmpfile)。ほかの " (deleted)" の
+    /// もの (memfd、System V の共有メモリ: 中のマウントのもの) は、入っているディレクトリがない
+    pub fn parent(path: &str) -> Option<(InodeRef, alloc::string::String)> {
+        let p = path.trim_start_matches('/');
+        let p = match p.strip_suffix(" (deleted)") {
+            Some(t) if t.rsplit('/').next().is_some_and(|n| n.starts_with('#')) => t,
+            Some(_) => return None,
+            None => p,
+        };
+        if p.is_empty() {
+            return None;
+        }
+        super::parent_of("", &alloc::format!("/{}", p)).ok()
+    }
+
     pub fn file_event(path: &str, ino: &InodeRef, mask: u32) {
         NOTIFY.val().file_event(path, ino, mask);
         FAN.val().file_event(path, ino, mask);

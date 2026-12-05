@@ -1069,7 +1069,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   (fasync::send_file)。DN_MULTISHOT がなければ 1 度で外れる。置いたプロセスがそのファイルの fd を閉じると外れる (dup した
   ほうでも: proc::Files::set から vfs::notify::closed。Linux の dnotify_flush)、ファイルの表がなくなっても。見張るあいだは、
   ロックなしの読み書きと作る・消すをしない (inotify と同じ数: ACCESS_WATCHED ほか)
-- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 643 行同じ。手本の Linux に CONFIG_FANOTIFY と
+- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 673 行同じ。手本の Linux に CONFIG_FANOTIFY と
   CONFIG_FANOTIFY_ACCESS_PERMISSIONS を足した): fanotify.rs (Linux の fs/notify/fanotify)。fanotify_init (CAP_SYS_ADMIN
   がなければ EPERM、フラグの決まりとたしかめる順は Linux と同じ、event_f_flags に O_LARGEFILE を足す、口は
   anon_inode:[fanotify] の O_RDWR|O_NONBLOCK で lseek は何もしない) と fanotify_mark (ファイル・ディレクトリ・マウント・
@@ -1101,7 +1101,10 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   (CLOSE_NOWRITE) のは、プログラムと ld.so はアドレス空間 (proc::Mm::files: Linux の mm->exe_file と、写した vma の
   vm_file。fork した写しも持つ) を最後に持っていたものが終わるか exec したとき、#! のスクリプトは execve の終わり (Linux
   はどれも fput の task_work なので、積んだのと逆の順: O_CLOEXEC の口、前のプログラム、スクリプト)、しくじった exec と
-  AT_EXECVE_CHECK はすぐ。
+  AT_EXECVE_CHECK はすぐ。O_TMPFILE で開くものも OPEN_PERM (だめなら作ったものは捨てて、閉じる知らせもない)、
+  それから OPEN (Linux の vfs_tmpfile の finish_open と fsnotify_open)。入っているディレクトリの子として名前 "#番号"
+  で知らせる (Linux の d_tmpfile。fd のパスは "DIR/#番号 (deleted)" のまま、linkat で名前をつけたあとも)。ほかの
+  " (deleted)" のもの (memfd、System V の共有メモリ) は入っているディレクトリがない (vfs::notify::parent)。
   FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID。root でなくても作れる: 印は inode だけで、読める
   もの、ほかのプロセスの pid は 0): fd のかわりに情報 (struct fanotify_event_info_fid: f_fsid とファイルハンドル (Linux の
   exportfs_encode_fid、name_to_handle_at の AT_HANDLE_FID と同じもの)、DFID_NAME ならディレクトリのハンドルと名前、
@@ -1121,7 +1124,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   番号から: Linux の simple_statfs ほか)。
   aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm (許しを待つできごとで読む人が開けなければ、答える fd が
   ないので許さない)。まだないもの: FAN_PRE_ACCESS (印は EOPNOTSUPP)、REPORT_MNT (マウントのできごと: init は
-  EINVAL)、O_TMPFILE の OPEN_PERM と OPEN、mmap で写したファイルの CLOSE (aios は fd を閉じたとき。Linux は写しを
+  EINVAL)、mmap で写したファイルの CLOSE (aios は fd を閉じたとき。Linux は写しを
   外したとき: vma の vm_file。ld.so が開いて写して閉じる libc など)
 - FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 209 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
   fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も。MS_RDONLY ならファイルシステムも読むだけ) の fd= にわたすと、その下のシステムコールが

@@ -7,6 +7,7 @@
 //   OPEN_EXEC_PERM、答え (FAN_ALLOW、FAN_DENY、errno)、待つあいだのシグナル、kill、グループを閉じる、グループの順、
 //   開いたときに許しを待つグループがなかった口)。exec で開いたもの (OPEN | OPEN_EXEC、exec の中の読みの ACCESS と
 //   ACCESS_PERM、閉じるとき: #! のスクリプト、ELF でないもの、AT_EXECVE_CHECK、O_CLOEXEC の口との順は inotify で)。
+//   O_TMPFILE で開いたもの (OPEN_PERM、OPEN、名前 #番号、linkat のあと)。
 //   FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID: 作る、
 //   消す、名前を変える (FAN_RENAME)、属性、DELETE_SELF、MOVE_SELF、親と名前、まとめかた、ファイルシステムの印)
 // 出すのは決まった行だけ (inode の番号や pid はそのまま出さない)。引数はためすディレクトリ (それぞれ同じことをする)
@@ -117,6 +118,15 @@ static void fdpath(char *o, size_t n, int fd) {
         return;
     }
     p[k] = 0;
+    // O_TMPFILE のもの (#番号 (deleted)) の番号は出さない
+    char *h = strstr(p, "/#");
+    if (h && h[2] >= '0' && h[2] <= '9') {
+        char *e = h + 2;
+        while (*e >= '0' && *e <= '9')
+            e++;
+        memmove(h + 3, e, strlen(e) + 1);
+        h[2] = 'N';
+    }
     size_t dl = strlen(dir);
     if (!strncmp(p, dir, dl) && (p[dl] == '/' || !p[dl]))
         snprintf(o, n, "@%s", p + dl);
@@ -862,6 +872,7 @@ static void file_size(const char *name, const char *label) {
 static void in_drain(int in, const char *label) {
     static const struct { uint32_t b; const char *s; } nm[] = {
         {IN_OPEN, "OPEN"}, {IN_ACCESS, "ACCESS"}, {IN_CLOSE_NOWRITE, "CLOSE_NOWRITE"}, {IN_CLOSE_WRITE, "CLOSE_WRITE"},
+        {IN_MODIFY, "MODIFY"}, {IN_ATTRIB, "ATTRIB"}, {IN_CREATE, "CREATE"}, {IN_DELETE, "DELETE"},
     };
     char buf[4096], out[2000];
     out[0] = 0;
@@ -878,7 +889,9 @@ static void in_drain(int in, const char *label) {
                 }
             if (m)
                 snprintf(ms + strlen(ms), sizeof ms - strlen(ms), "%s0x%x", ms[0] ? "|" : "", m);
-            snprintf(out + strlen(out), sizeof out - strlen(out), "%s%s %s", out[0] ? ", " : "", ms, e->len ? e->name : "-");
+            // O_TMPFILE のもの (#番号) の番号は出さない
+            const char *nmv = !e->len ? "-" : e->name[0] == '#' ? "#N" : e->name;
+            snprintf(out + strlen(out), sizeof out - strlen(out), "%s%s %s", out[0] ? ", " : "", ms, nmv);
             p += sizeof *e + e->len;
         }
     printf("%s: %s\n", label, out[0] ? out : "none");
@@ -981,6 +994,49 @@ static void exec_events(const char *prog) {
     close(in);
     unlink(sc);
     unlink(bad);
+}
+
+// O_TMPFILE で開いたもの (Linux の vfs_tmpfile: finish_open の do_dentry_open で OPEN_PERM、それから fsnotify_open で
+// OPEN。名前は "#番号" で、入っているディレクトリの子として知らせる。fd のパスは "/dir/#番号 (deleted)"。linkat で名前を
+// つけても、開いた口は名前のないまま)
+static void tmpfile_events(void) {
+    char t[300];
+    path(t, "p-tmp");
+    // 許し: ディレクトリの ON_CHILD の印。許せば開け、だめなら EPERM
+    int fan = fan_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
+    printf("mark tmpfile open_perm: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN_PERM | FAN_EVENT_ON_CHILD, AT_FDCWD, dir)));
+    for (int deny = 0; deny < 2; deny++) {
+        pid_t c = fork();
+        if (c == 0) {
+            close(fan);
+            int fd = open(dir, O_TMPFILE | O_RDWR, 0600);
+            _exit(fd < 0 ? errno : 0);
+        }
+        answer(fan, perm_read(fan, "tmpfile: perm event", c), deny ? FAN_DENY : FAN_ALLOW, deny ? "answer deny" : "answer allow");
+        child_done(c, deny ? "tmpfile denied" : "tmpfile allowed");
+    }
+    close(fan);
+    // fd で知らせるものと inotify: 開く、書く、名前をつける、閉じる
+    fan = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, O_RDONLY);
+    printf("mark tmpfile events: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_CLOSE | FAN_MODIFY | FAN_EVENT_ON_CHILD, AT_FDCWD, dir)));
+    int in = inotify_init1(IN_NONBLOCK);
+    printf("tmpfile inotify watch: %s\n", err(inotify_add_watch(in, dir, IN_OPEN | IN_CLOSE | IN_MODIFY | IN_CREATE | IN_ATTRIB) > 0 ? 0 : -1));
+    int fd = open(dir, O_TMPFILE | O_RDWR, 0600);
+    printf("tmpfile: %s\n", fd >= 0 ? "ok" : err(fd));
+    write(fd, "x", 1);
+    drain(fan, "tmpfile: written");
+    char l[64];
+    snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    printf("tmpfile link: %s\n", err(linkat(AT_FDCWD, l, AT_FDCWD, t, AT_SYMLINK_FOLLOW)));
+    char ps[300];
+    fdpath(ps, sizeof ps, fd);
+    printf("tmpfile path after link: %s\n", ps);
+    close(fd);
+    drain(fan, "tmpfile: closed");
+    in_drain(in, "tmpfile: inotify");
+    close(in);
+    close(fan);
+    unlink(t);
 }
 
 static void perms(const char *self) {
@@ -1116,6 +1172,7 @@ static void perms(const char *self) {
     close(fan);
     exec_events(prog);
     unlink(prog);
+    tmpfile_events();
     // 開いたときに許しを待つグループがなかった口は、あとで印が置かれても読む許しを聞かない。開きなおせば聞く
     int old = open(f, O_RDONLY);
     fan = fan_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
