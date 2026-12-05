@@ -1069,6 +1069,22 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   (fasync::send_file)。DN_MULTISHOT がなければ 1 度で外れる。置いたプロセスがそのファイルの fd を閉じると外れる (dup した
   ほうでも: proc::Files::set から vfs::notify::closed。Linux の dnotify_flush)、ファイルの表がなくなっても。見張るあいだは、
   ロックなしの読み書きと作る・消すをしない (inotify と同じ数: ACCESS_WATCHED ほか)
+- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と FID の 3 行のほかは同じ。手本の Linux に CONFIG_FANOTIFY と
+  CONFIG_FANOTIFY_ACCESS_PERMISSIONS を足した): fanotify.rs (Linux の fs/notify/fanotify)。fanotify_init (CAP_SYS_ADMIN
+  がなければ EPERM、フラグの決まりとたしかめる順は Linux と同じ、event_f_flags に O_LARGEFILE を足す、口は
+  anon_inode:[fanotify] の O_RDWR|O_NONBLOCK で lseek は何もしない) と fanotify_mark (ファイル・ディレクトリ・マウント・
+  ファイルシステムの印、パスなしなら dirfd のもの (パイプも)、ADD / REMOVE / FLUSH (印の種類ごと)、ONDIR と
+  EVENT_ON_CHILD、IGNORED_MASK と IGNORE と IGNORED_SURV_MODIFY (EISDIR、EEXIST、ENOTDIR の決まり)、書くために開いて
+  いるファイルの IGNORED_MASK は印を作らない、EVICTABLE)。知らせは vfs::notify の 2 つめの口 (FAN: inotify と同じところ
+  から。どちらかが見ていれば ACCESS_WATCHED ほかを数える)。親のディレクトリの印は ON_CHILD のときだけ見る (Linux の
+  fsnotify_parent)、MODIFY で SURV のない無視の印を消す、fd で知らせるのはふつうのファイルとディレクトリだけ。まだ
+  読まれていない同じプロセス・同じファイルのできごとにまとめる (起こさない)、max_queued_events をこえたら Q_OVERFLOW
+  を 1 つ (pid 0、fd なし)。read はできごとごとにファイルを開いて fd を渡す (知らせで開いたものと O_PATH は知らせない:
+  OpenFile の nonotify。Linux の FMODE_NONOTIFY)、REPORT_TID、REPORT_PIDFD (片づけられたプロセスのものも、cloexec)、
+  REPORT_FD_ERROR。FIONREAD と poll と SIGIO、fdinfo (印は新しい順、mflags と fhandle)、fs.fanotify.* の sysctl。
+  O_TRUNC と truncate と ftruncate は fd で知らせない (Linux と同じ: fsnotify_change)、readdir は ACCESS。
+  aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm。まだないもの: 許しを待つできごと (OPEN_PERM ほかと
+  write の答え)、FID で知らせる形 (REPORT_FID ほか、作る・消す・名前を変えるできごと、root でない人の FID のグループ)
 - perf の PERF_RECORD_MMAP / MMAP2 (test/perf4.c、Linux 7.4-rc3 と 11 行同じ): perf record が新しく写したライブラリを知る。
   attr.mmap か mmap2 なら実行できる写し、mmap_data なら読み書きのものも (MISC_MMAP_DATA の印)。きっかけは mmap (Linux の
   mmap_region の perf_event_mmap)、実行できなかったところを実行できるようにした mprotect (mprotect_fixup)、exec の
@@ -4808,6 +4824,8 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 | pdeathsig-thread | PR_SET_PDEATHSIG のシグナルは、親のプロセス (スレッドのみな) が終わり、みなし子をわたすときに送る (proc::reparent_kids。子は親の代表スレッドのもの)。親のほかのスレッドが終わっても送らない | 子を作った親のスレッドが終わったときに送る (親のほかのスレッドがまだ動いていて、getppid も変わらないのに: PR_SET_PDEATHSIG(2const)) | 「親が終わったら」のつもりで使われる。作ったスレッドが先に終わるだけで子が殺されない (Go の exec は、そのために LockOSThread している)。test/chosen.c が、スレッドが fork した子で確かめる |
 | mmap-eof-zero | 写しでファイルの終わりの先 (終わりのページの中) に書いたものは、書き出すとき (msync、munmap、プロセスの終わり、sync: vm::write_back) と、新しく写すとき (mmap: vm::zero_eof_tail。写しの表にそのページがあれば) に 0 にする。ファイルには書かれない (Linux と同じ) | 終わりの先に書いたものがページキャッシュに残り、閉じて munmap したあとも、あとの写し (ほかのプロセスのものも) に見える (mmap(2) の BUGS) | POSIX は、終わりのページの残りはいつも 0 で写し、終わりの先への書きこみはファイルに残らないと決めている。ほかのプロセスがいつ写しても、前の人のごみが見えない。test/chosen.c が ext4 と tmpfs で、写しているあいだのほかのプロセスの写しと munmap のあとの写しを確かめる |
 | lock-clone-files | fcntl のレコードロック (POSIX) の行きどまりは、たどる持ち主 (ファイルの表) ごとに、それを使うプロセスとスレッドがみなロックを待っているときだけ (locks::deadlock と proc::files_users)。CLONE_FILES やスレッドで表を分けあう人のうち、待っていない人がいれば、その人がロックを外せるので待つ | 持ち主 (files_struct) だけたどるので、表を分けあうほかの人が動いていても、輪に見えれば EDEADLK (fcntl(2) の BUGS) | まちがった EDEADLK は、待てば取れたロックをしくじりにする。test/chosen.c が、表を分けあう 2 つのプロセスと別のプロセスで確かめる |
+| fanotify-read-error | fanotify の read で、2 つめから先のできごとの fd を開けない (RLIMIT_NOFILE の EMFILE ほか) ときは、そのできごとをためたまま (先頭に戻す) で、写せた分の長さを返す (fanotify::read)。次の read はそのできごとから写し、またしくじればそのエラーを返す (1 つめでしくじったときは Linux と同じ: エラーを返してできごとは捨てる)。Linux は写せた分を返し、しくじったできごとはなくなって、エラーも分からない (fanotify(7) の BUGS。Linux 7.4-rc5 で、2 つめの read が EAGAIN になるのを見た)。test/chosen.c が確かめる |
+| fanotify-fd-perm | fanotify のできごとの fd は、読む人 (read を呼んだプロセスの fsuid、組、capability) がそのファイルを event_f_flags の口 (読む、書く、読み書き) で開けるときだけ渡す (fanotify::reader_may_open)。開けなければ FAN_NOFD (FAN_REPORT_FD_ERROR なら -EACCES)。Linux は読む人の許しを見ずに開いて渡すので、CAP_SYS_ADMIN のまま euid を変えたプログラムに、読めないファイル (root の 0600) の fd が渡り、読める (fanotify(7) の BUGS。Linux 7.4-rc5 で見た)。test/chosen.c が確かめる |
 
 #### 手本の Linux のまちがい
 

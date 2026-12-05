@@ -801,6 +801,7 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
     }
     if let Some((i, path)) = &ino
         && done > 0
+        && !f.borrow().nonotify
     {
         inotify::file_event(path, i, inotify::IN_ACCESS);
     }
@@ -863,6 +864,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     }
     if let Some(i) = &ino
         && done > 0
+        && !f.borrow().nonotify
         && let Kind::Inode(_, path) = &f.borrow().kind
     {
         inotify::file_event(path, i, inotify::IN_MODIFY);
@@ -1565,13 +1567,16 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             if flags & O_TRUNC != 0 {
                 vfs::drop_privs(&ino)?;
                 ino.truncate(0)?;
-                inotify::file_event(&full, &ino, inotify::IN_MODIFY);
             }
             None
         }
     };
     if kind.is_none() {
         inotify::file_event(&full, &ino, inotify::IN_OPEN);
+        // 切りつめたことは開いたあとに (Linux の do_open: vfs_open の fsnotify_open、それから handle_truncate)
+        if flags & O_TRUNC != 0 && ino.meta().mode & S_IFMT == vfs::S_IFREG {
+            inotify::change_event(&full, &ino, inotify::IN_MODIFY);
+        }
     }
     // 閉じたら棚にしまってよいもの (file::Shelf): ext4 のふつうのファイルを、読むだけの口でほかの印なしに
     let reuse = kind.is_none() && flags & !SIMPLE_OPEN == 0 && ino.meta().mode & S_IFMT == vfs::S_IFREG && ino.fast_stat() && lsm_deny == 0;
@@ -1784,6 +1789,10 @@ pub fn getdents64(fd: u64, buf: usize, len: usize) -> R {
     if !matches!(r, Err(e) if e == -ENOTDIR || e == -vfs::ENOENT)
         && let Some((i, path)) = inode_path(&f)
     {
+        // 読んだ (Linux の iterate_dir の fsnotify_access: 終わりでも、入れ物が小さくても)
+        if !f.borrow().nonotify {
+            inotify::file_event(&path, &i, inotify::IN_ACCESS);
+        }
         let flags = f.borrow().flags;
         vfs::file_accessed(&i, &path, flags);
     }
@@ -2227,7 +2236,7 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
         ino.set_mtime(crate::timer::stamp_ns())?;
     }
     if let Kind::Inode(_, p) = &f.borrow().kind {
-        inotify::file_event(p, &ino, inotify::IN_MODIFY);
+        inotify::change_event(p, &ino, inotify::IN_MODIFY);
     }
     Ok(0)
 }

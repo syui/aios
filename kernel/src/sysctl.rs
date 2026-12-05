@@ -8,6 +8,9 @@
 //   /proc/sys/kernel/random/boot_id, uuid    この起動の UUID (はじめて読んだときに決める) と、読むたびに新しい UUID
 //   /proc/sys/fs/inotify/max_queued_events   inotify にためておくできごとの数
 //   /proc/sys/fs/inotify/max_user_watches    1 つの inotify の watch の数
+//   /proc/sys/fs/fanotify/max_queued_events  fanotify にためておくできごとの数 (fanotify_init のときのもの)
+//   /proc/sys/fs/fanotify/max_user_groups    1 人が作れる fanotify の数
+//   /proc/sys/fs/fanotify/max_user_marks     1 人が置ける fanotify の印の数
 //   /proc/sys/fs/nr_open                     読むだけ (開けるファイルの数の上限)
 //   /proc/sys/fs/suid_dumpable               uid や gid を変えたプロセスの dumpable (0、1、2: Linux と同じ)
 //   /proc/sys/vm/min_free_kbytes             空きがこれを割ったら swap へ回収する (その 4 倍まで)
@@ -207,6 +210,9 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "kernel/random/uuid", get: random_uuid, set: None },
     Entry { path: "fs/dir-notify-enable", get: || format!("{}", crate::inotify::DIR_NOTIFY_ENABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::inotify::DIR_NOTIFY_ENABLE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/inotify/max_queued_events", get: || format!("{}", INOTIFY_MAX_QUEUED.load(Ordering::Relaxed)), set: Some(|s| Ok(INOTIFY_MAX_QUEUED.store(num(s, 16, 1 << 20)?, Ordering::Relaxed))) },
+    Entry { path: "fs/fanotify/max_queued_events", get: || format!("{}", crate::fanotify::MAX_QUEUED.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::fanotify::MAX_QUEUED.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
+    Entry { path: "fs/fanotify/max_user_groups", get: || format!("{}", crate::fanotify::MAX_GROUPS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::fanotify::MAX_GROUPS.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
+    Entry { path: "fs/fanotify/max_user_marks", get: || format!("{}", crate::fanotify::MAX_MARKS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::fanotify::MAX_MARKS.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/inotify/max_user_watches", get: || format!("{}", INOTIFY_MAX_WATCHES.load(Ordering::Relaxed)), set: Some(|s| Ok(INOTIFY_MAX_WATCHES.store(num(s, 1, 1 << 20)?, Ordering::Relaxed))) },
     Entry { path: "fs/lease-break-time", get: || format!("{}", crate::locks::LEASE_BREAK_TIME.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::locks::LEASE_BREAK_TIME.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/leases-enable", get: || format!("{}", crate::locks::LEASES_ENABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::locks::LEASES_ENABLE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },

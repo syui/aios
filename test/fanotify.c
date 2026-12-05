@@ -1,0 +1,741 @@
+// fanotify のテスト (root で: test/ldiff.sh --root fanotify @home /tmp)。fd で知らせる (FAN_CLASS_NOTIF) ところ:
+//   fanotify_init と fanotify_mark のエラー、/proc/PID/fdinfo、inode・ディレクトリ (FAN_EVENT_ON_CHILD、FAN_ONDIR)・
+//   マウント・ファイルシステムの印、できごと (OPEN、ACCESS、MODIFY、CLOSE_WRITE、CLOSE_NOWRITE) とまとめかた (同じ
+//   プロセスの同じファイルなら、読まれていないものに足す)、知らせの fd (開きかた、それ自身はできごとを出さない)、
+//   無視する印 (FAN_MARK_IGNORED_MASK、FAN_MARK_IGNORE、書くと消える、SURV_MODIFY)、あふれ (max_queued_events)、
+//   read・poll・FIONREAD・write
+// 出すのは決まった行だけ (inode の番号や pid はそのまま出さない)。引数はためすディレクトリ (それぞれ同じことをする)
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/fanotify.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <dirent.h>
+#include <unistd.h>
+
+#ifndef FAN_REPORT_FD_ERROR
+#define FAN_REPORT_FD_ERROR 0x00002000
+#endif
+#ifndef FAN_REPORT_MNT
+#define FAN_REPORT_MNT 0x00004000
+#endif
+#ifndef FAN_MARK_MNTNS
+#define FAN_MARK_MNTNS 0x00000110
+#endif
+#ifndef FAN_PRE_ACCESS
+#define FAN_PRE_ACCESS 0x00100000
+#endif
+#ifndef FAN_MNT_ATTACH
+#define FAN_MNT_ATTACH 0x01000000
+#endif
+
+static char dir[256];
+static pid_t child_pid;
+
+static const char *err(long r) {
+    static char b[64];
+    if (r >= 0) {
+        snprintf(b, sizeof b, "%ld", r);
+        return b;
+    }
+    switch (errno) {
+    case EINVAL: return "EINVAL";
+    case EPERM: return "EPERM";
+    case EBADF: return "EBADF";
+    case ENOENT: return "ENOENT";
+    case ENOTDIR: return "ENOTDIR";
+    case EEXIST: return "EEXIST";
+    case EISDIR: return "EISDIR";
+    case EAGAIN: return "EAGAIN";
+    case EMFILE: return "EMFILE";
+    case ENOSPC: return "ENOSPC";
+    case EACCES: return "EACCES";
+    case ESPIPE: return "ESPIPE";
+    case ENOSYS: return "ENOSYS";
+    case EOPNOTSUPP: return "EOPNOTSUPP";
+    case ENOTTY: return "ENOTTY";
+    default: snprintf(b, sizeof b, "errno %d", errno); return b;
+    }
+}
+
+static void maskstr(char *o, size_t n, uint64_t m) {
+    static const struct { uint64_t b; const char *s; } names[] = {
+        {FAN_ACCESS, "ACCESS"}, {FAN_MODIFY, "MODIFY"}, {FAN_ATTRIB, "ATTRIB"}, {FAN_CLOSE_WRITE, "CLOSE_WRITE"},
+        {FAN_CLOSE_NOWRITE, "CLOSE_NOWRITE"}, {FAN_OPEN, "OPEN"}, {FAN_MOVED_FROM, "MOVED_FROM"}, {FAN_MOVED_TO, "MOVED_TO"},
+        {FAN_CREATE, "CREATE"}, {FAN_DELETE, "DELETE"}, {FAN_DELETE_SELF, "DELETE_SELF"}, {FAN_MOVE_SELF, "MOVE_SELF"},
+        {FAN_OPEN_EXEC, "OPEN_EXEC"}, {FAN_Q_OVERFLOW, "Q_OVERFLOW"}, {FAN_OPEN_PERM, "OPEN_PERM"},
+        {FAN_ACCESS_PERM, "ACCESS_PERM"}, {FAN_OPEN_EXEC_PERM, "OPEN_EXEC_PERM"}, {FAN_EVENT_ON_CHILD, "ON_CHILD"},
+        {FAN_ONDIR, "ONDIR"},
+    };
+    o[0] = 0;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (m & names[i].b) {
+            snprintf(o + strlen(o), n - strlen(o), "%s%s", o[0] ? "|" : "", names[i].s);
+            m &= ~names[i].b;
+        }
+    if (m)
+        snprintf(o + strlen(o), n - strlen(o), "%s0x%llx", o[0] ? "|" : "", (unsigned long long)m);
+    if (!o[0])
+        snprintf(o, n, "0");
+}
+
+// fd のパスを、ためすディレクトリからの名前で
+static void fdpath(char *o, size_t n, int fd) {
+    char l[64], p[512];
+    snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    ssize_t k = readlink(l, p, sizeof p - 1);
+    if (k < 0) {
+        snprintf(o, n, "?%s", err(-1));
+        return;
+    }
+    p[k] = 0;
+    size_t dl = strlen(dir);
+    if (!strncmp(p, dir, dl) && (p[dl] == '/' || !p[dl]))
+        snprintf(o, n, "@%s", p + dl);
+    else
+        snprintf(o, n, "%s", p);
+}
+
+static int outside(int fd) {
+    char p[300];
+    fdpath(p, sizeof p, fd);
+    return p[0] != '@';
+}
+
+// たまっているできごとを読んで、1 行に (fan は O_NONBLOCK)。fd は閉じる。filter ならためすディレクトリの外のものは捨てる
+static void drain_f(int fan, const char *label, int filter) {
+    char out[4000], buf[8192];
+    out[0] = 0;
+    int k = 0;
+    for (;;) {
+        ssize_t n = read(fan, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        struct fanotify_event_metadata *m = (void *)buf;
+        for (; FAN_EVENT_OK(m, n); m = FAN_EVENT_NEXT(m, n)) {
+            char ms[200], ps[300];
+            if (m->fd >= 0 && filter && outside(m->fd)) {
+                close(m->fd);
+                continue;
+            }
+            maskstr(ms, sizeof ms, m->mask);
+            if (m->fd >= 0) {
+                fdpath(ps, sizeof ps, m->fd);
+                close(m->fd);
+            } else if (m->fd == FAN_NOFD)
+                snprintf(ps, sizeof ps, "nofd");
+            else
+                snprintf(ps, sizeof ps, "fd%d", m->fd);
+            const char *who = m->pid == getpid() ? "self" : m->pid == child_pid && child_pid ? "child" : m->pid == 0 ? "0" : "other";
+            if (k++ < 12)
+                snprintf(out + strlen(out), sizeof out - strlen(out), "%s[%s %s %s len=%u v=%u ml=%u]", out[0] ? " " : "", ms,
+                         who, ps, m->event_len, m->vers, m->metadata_len);
+        }
+    }
+    if (k > 12)
+        snprintf(out + strlen(out), sizeof out - strlen(out), " ... (%d)", k);
+    printf("%s: %s\n", label, out[0] ? out : "none");
+}
+
+static void drain(int fan, const char *label) {
+    drain_f(fan, label, 0);
+}
+
+static int fan_init(unsigned flags, unsigned ef) {
+    return (int)syscall(SYS_fanotify_init, flags, ef);
+}
+
+static long fan_mark(int fan, unsigned flags, uint64_t mask, int dfd, const char *path) {
+    return syscall(SYS_fanotify_mark, fan, flags, mask, dfd, path);
+}
+
+static void path(char *o, const char *name) {
+    snprintf(o, 300, "%s/%s", dir, name);
+}
+
+static void touch(const char *name) {
+    char p[300];
+    path(p, name);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write(fd, "hello", 5);
+        close(fd);
+    }
+}
+
+static void open_close(const char *name, int flags) {
+    char p[300];
+    path(p, name);
+    int fd = open(p, flags);
+    if (fd >= 0)
+        close(fd);
+}
+
+static void read_file(const char *name) {
+    char p[300], b[16];
+    path(p, name);
+    int fd = open(p, O_RDONLY);
+    if (fd >= 0) {
+        read(fd, b, sizeof b);
+        close(fd);
+    }
+}
+
+// 子に open して閉じさせる
+static void child_open(const char *name, int flags) {
+    pid_t p = fork();
+    if (p == 0) {
+        open_close(name, flags);
+        _exit(0);
+    }
+    child_pid = p;
+    waitpid(p, NULL, 0);
+}
+
+// fdinfo の fanotify の行 (ino、sdev、mnt_id と file handle はのぞく)
+static void fdinfo(int fan, const char *label) {
+    char p[64], line[512], out[2000];
+    out[0] = 0;
+    snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fan);
+    FILE *f = fopen(p, "r");
+    if (!f) {
+        printf("%s: fdinfo %s\n", label, err(-1));
+        return;
+    }
+    while (fgets(line, sizeof line, f)) {
+        if (strncmp(line, "fanotify ", 9))
+            continue;
+        line[strcspn(line, "\n")] = 0;
+        char keep[512] = "";
+        char *save, *t = strtok_r(line + 9, " ", &save);
+        const char *kind = "?";
+        for (; t; t = strtok_r(NULL, " ", &save)) {
+            if (!strncmp(t, "ino:", 4))
+                kind = "inode";
+            else if (!strncmp(t, "mnt_id:", 7))
+                kind = "mount";
+            else if (!strncmp(t, "sdev:", 5)) {
+                if (!strcmp(kind, "?"))
+                    kind = "sb";
+            } else if (!strncmp(t, "flags:", 6) || !strncmp(t, "event-flags:", 12) || !strncmp(t, "mflags:", 7) ||
+                       !strncmp(t, "mask:", 5) || !strncmp(t, "ignored_mask:", 13))
+                snprintf(keep + strlen(keep), sizeof keep - strlen(keep), " %s", t);
+        }
+        snprintf(out + strlen(out), sizeof out - strlen(out), "%s{%s%s}", out[0] ? " " : "", strstr(keep, "event-flags") ? "group" : kind, keep);
+    }
+    fclose(f);
+    printf("%s: %s\n", label, out);
+}
+
+// 成功なら閉じて ok (fd の番号は Linux と aios で違うので出さない)
+static const char *okc(int fd) {
+    if (fd < 0)
+        return err(fd);
+    close(fd);
+    return "ok";
+}
+
+static void errors(void) {
+    // fanotify_init
+    printf("init unknown flag: %s\n", err(fan_init(0x80000000, O_RDONLY)));
+    printf("init class 0xc: %s\n", err(fan_init(0xc, O_RDONLY)));
+    printf("init pidfd|tid: %s\n", okc(fan_init(FAN_REPORT_PIDFD | FAN_REPORT_TID, O_RDONLY)));
+    printf("init accmode 3: %s\n", err(fan_init(0, 3)));
+    printf("init event_f O_CREAT: %s\n", err(fan_init(0, O_RDONLY | O_CREAT)));
+    printf("init event_f O_DIRECTORY: %s\n", err(fan_init(0, O_RDONLY | O_DIRECTORY)));
+    printf("init name without dir_fid: %s\n", err(fan_init(FAN_REPORT_NAME, O_RDONLY)));
+    printf("init fid|class_content: %s\n", err(fan_init(FAN_REPORT_FID | FAN_CLASS_CONTENT, O_RDONLY)));
+    printf("init target_fid alone: %s\n", err(fan_init(FAN_REPORT_TARGET_FID | FAN_REPORT_DFID_NAME, O_RDONLY)));
+    printf("init mnt|content: %s\n", err(fan_init(FAN_REPORT_MNT | FAN_CLASS_CONTENT, O_RDONLY)));
+    printf("init mnt|fid: %s\n", err(fan_init(FAN_REPORT_MNT | FAN_REPORT_FID, O_RDONLY)));
+    // ふつうのものの形
+    int fan = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY);
+    char l[64], p[300];
+    snprintf(l, sizeof l, "/proc/self/fd/%d", fan);
+    ssize_t k = readlink(l, p, sizeof p - 1);
+    p[k > 0 ? k : 0] = 0;
+    printf("init ok: %s, F_GETFL 0x%x, F_GETFD %d\n", p, fcntl(fan, F_GETFL), fcntl(fan, F_GETFD));
+    printf("lseek: %s\n", err(lseek(fan, 0, SEEK_CUR)));
+    fdinfo(fan, "fdinfo empty");
+    // fanotify_mark
+    char f[300], d[300];
+    path(f, "e-file");
+    path(d, "e-dir");
+    touch("e-file");
+    mkdir(d, 0755);
+    int pfd[2];
+    pipe(pfd);
+    printf("mark high bits: %s\n", err(fan_mark(fan, FAN_MARK_ADD, 1ULL << 32 | FAN_OPEN, AT_FDCWD, f)));
+    printf("mark unknown flag: %s\n", err(fan_mark(fan, FAN_MARK_ADD | 0x10000, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark no cmd: %s\n", err(fan_mark(fan, 0, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark add|remove: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_REMOVE, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark mask 0: %s\n", err(fan_mark(fan, FAN_MARK_ADD, 0, AT_FDCWD, f)));
+    printf("mark mask 0 bad fd: %s\n", err(fan_mark(-1, FAN_MARK_ADD, 0, AT_FDCWD, f)));
+    printf("mark bad fd: %s\n", err(fan_mark(-1, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark pipe fd: %s\n", err(fan_mark(pfd[0], FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark flush|add: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH | FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark flush|onlydir: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH | FAN_MARK_ONLYDIR, 0, AT_FDCWD, f)));
+    printf("mark q_overflow: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_Q_OVERFLOW, AT_FDCWD, f)));
+    printf("mark ignore|ignored_mask: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORE | FAN_MARK_IGNORED_MASK, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark open_perm on notif: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, f)));
+    printf("mark fs_error on inode: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_FS_ERROR, AT_FDCWD, f)));
+    printf("mark evictable mount: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_EVICTABLE | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark create without fid: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_CREATE, AT_FDCWD, d)));
+    printf("mark attrib without fid: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_ATTRIB, AT_FDCWD, f)));
+    printf("mark mnt event: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_MNT_ATTACH, AT_FDCWD, f)));
+    printf("mark mntns type: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MNTNS, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark rename without name: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_RENAME, AT_FDCWD, d)));
+    printf("mark pre_access on notif: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_PRE_ACCESS, AT_FDCWD, f)));
+    printf("mark onlydir file: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_ONLYDIR, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark missing path: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, "/nonexistent/x")));
+    printf("mark remove none: %s\n", err(fan_mark(fan, FAN_MARK_REMOVE, FAN_OPEN, AT_FDCWD, f)));
+    printf("mark ignore dir no surv: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORE, FAN_OPEN, AT_FDCWD, d)));
+    printf("mark ignore mount no surv: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORE | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, d)));
+    printf("mark ignore file strict onlydir bits: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORE, FAN_OPEN | FAN_ONDIR, AT_FDCWD, f)));
+    printf("mark on_child on file (legacy ok): %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_EVENT_ON_CHILD | FAN_ONDIR, AT_FDCWD, f)));
+    fdinfo(fan, "fdinfo on_child file");
+    printf("mark null path (dirfd): %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_CLOSE_WRITE, pfd[0], NULL)));
+    int dfd = open(d, O_RDONLY | O_DIRECTORY);
+    printf("mark null path dir: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_ONLYDIR, FAN_OPEN | FAN_ONDIR, dfd, NULL)));
+    printf("mark relative to dirfd: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_ACCESS, dfd, "..")));
+    fdinfo(fan, "fdinfo three");
+    // IGNORE (新しい) のあとに IGNORED_MASK (古い) は EEXIST、逆はよい
+    printf("mark ignore surv on file: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORE_SURV, FAN_ACCESS, AT_FDCWD, f)));
+    printf("mark ignored_mask after ignore: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORED_MASK, FAN_ACCESS, AT_FDCWD, f)));
+    printf("mark ignore without surv after surv: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORE, FAN_ACCESS, AT_FDCWD, f)));
+    printf("mark evictable on existing: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_EVICTABLE, FAN_ACCESS, AT_FDCWD, f)));
+    fdinfo(fan, "fdinfo ignore");
+    // 外す: のこりが ONDIR だけでも印はのこる。印のぜんぶを外すと消える
+    printf("remove open on dir: %s\n", err(fan_mark(fan, FAN_MARK_REMOVE, FAN_OPEN, AT_FDCWD, d)));
+    fdinfo(fan, "fdinfo after remove open");
+    printf("remove ondir on dir: %s\n", err(fan_mark(fan, FAN_MARK_REMOVE, FAN_ONDIR, AT_FDCWD, d)));
+    fdinfo(fan, "fdinfo after remove ondir");
+    printf("remove ignore on file: %s\n", err(fan_mark(fan, FAN_MARK_REMOVE | FAN_MARK_IGNORE, FAN_ACCESS, AT_FDCWD, f)));
+    fdinfo(fan, "fdinfo after remove ignore");
+    printf("flush inode: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH, 0, AT_FDCWD, NULL)));
+    fdinfo(fan, "fdinfo after flush");
+    // マウントとファイルシステムの印
+    printf("mark mount: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, d)));
+    printf("mark filesystem: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d)));
+    printf("mark inode too: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, d)));
+    fdinfo(fan, "fdinfo mount sb inode");
+    printf("flush mount: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH | FAN_MARK_MOUNT, 0, AT_FDCWD, NULL)));
+    fdinfo(fan, "fdinfo after flush mount");
+    printf("flush filesystem: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH | FAN_MARK_FILESYSTEM, 0, AT_FDCWD, NULL)));
+    fdinfo(fan, "fdinfo after flush filesystem");
+    // write (許しの答え): 小さいと EINVAL、知らない fd は ENOENT、おかしな答えは EINVAL
+    struct fanotify_response r = {.fd = 5, .response = FAN_ALLOW};
+    printf("write 4 bytes: %s\n", err(write(fan, &r, 4)));
+    printf("write unknown fd: %s\n", err(write(fan, &r, sizeof r)));
+    r.response = 7;
+    printf("write bad response: %s\n", err(write(fan, &r, sizeof r)));
+    r.response = FAN_DENY;
+    r.fd = -1;
+    printf("write fd -1: %s\n", err(write(fan, &r, sizeof r)));
+    char b[64];
+    printf("read empty nonblock: %s\n", err(read(fan, b, sizeof b)));
+    printf("read 0 bytes: %s\n", err(read(fan, b, 0)));
+    int n = -1;
+    printf("FIONREAD empty: %s %d\n", err(ioctl(fan, FIONREAD, &n)), n);
+    struct pollfd pf = {fan, POLLIN | POLLOUT, 0};
+    printf("poll empty: %d revents 0x%x\n", poll(&pf, 1, 0), pf.revents);
+    close(dfd);
+    close(pfd[0]);
+    close(pfd[1]);
+    close(fan);
+    // FAN_REPORT_PIDFD: できごとのあとに pidfd の情報 (8 バイト)。自分のものは pidfd、片づけられた子は FAN_NOPIDFD
+    for (int tid = 0; tid < 2; tid++) {
+        int fp = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_REPORT_PIDFD | (tid ? FAN_REPORT_TID : 0), O_RDONLY);
+        printf("pidfd%s init: %s\n", tid ? "|tid" : "", fp >= 0 ? "ok" : err(fp));
+        if (fp < 0)
+            continue;
+        fan_mark(fp, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, f);
+        open_close("e-file", O_RDONLY);
+        child_open("e-file", O_RDONLY);
+        int n = -1;
+        ioctl(fp, FIONREAD, &n);
+        char buf[256];
+        printf("pidfd read 24: %s, FIONREAD %d\n", err(read(fp, buf, 24)), n);
+        ssize_t k = read(fp, buf, sizeof buf);
+        char out[600] = "";
+        struct fanotify_event_metadata *m = (void *)buf;
+        for (; FAN_EVENT_OK(m, k); m = FAN_EVENT_NEXT(m, k)) {
+            unsigned char *info = (unsigned char *)m + m->metadata_len;
+            int pidfd = *(int *)(info + 4);
+            char pf[64] = "";
+            if (pidfd >= 0) {
+                char p[64], line[128];
+                snprintf(p, sizeof p, "/proc/self/fdinfo/%d", pidfd);
+                FILE *fi = fopen(p, "r");
+                int pid = -9;
+                while (fi && fgets(line, sizeof line, fi))
+                    sscanf(line, "Pid: %d", &pid);
+                if (fi)
+                    fclose(fi);
+                snprintf(pf, sizeof pf, "pidfd->%s cloexec %d", pid == getpid() ? "self" : "?", fcntl(pidfd, F_GETFD));
+                close(pidfd);
+            } else
+                snprintf(pf, sizeof pf, "pidfd %d", pidfd);
+            if (m->fd >= 0)
+                close(m->fd);
+            snprintf(out + strlen(out), sizeof out - strlen(out), "[len=%u %s info type %d len %d %s]", m->event_len,
+                     m->pid == getpid() ? "self" : m->pid == child_pid ? "child" : "?", info[0], *(unsigned short *)(info + 2), pf);
+        }
+        printf("pidfd%s events: %s\n", tid ? "|tid" : "", out);
+        close(fp);
+    }
+    // root でないと EPERM。FID でなら (Linux 5.13 から) 作れる
+    pid_t c = fork();
+    if (c == 0) {
+        setgid(65534);
+        setuid(65534);
+        printf("nonroot init notif: %s\n", err(fan_init(0, O_RDONLY)));
+        printf("nonroot init unlimited_queue|fid: %s\n", err(fan_init(FAN_UNLIMITED_QUEUE | FAN_REPORT_FID, O_RDONLY)));
+        int u = fan_init(FAN_REPORT_FID, O_RDONLY);
+        printf("nonroot init fid: %s\n", u >= 0 ? "ok" : err(u));
+        if (u >= 0) {
+            printf("nonroot mark mount: %s\n", err(fan_mark(u, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_OPEN, AT_FDCWD, "/tmp")));
+            printf("nonroot mark root-only dir: %s\n", err(fan_mark(u, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, "/root")));
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(c, NULL, 0);
+}
+
+static void events(void) {
+    char f[300], sub[300], x[300], y[300];
+    touch("f");
+    path(sub, "sub");
+    path(x, "sub/x");
+    path(y, "sub/y");
+    path(f, "f");
+    mkdir(sub, 0755);
+    touch("sub/x");
+    mkdir(y, 0755);
+    child_pid = 0;
+    int fan = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY | O_LARGEFILE);
+    if (fan < 0) {
+        printf("FAIL fanotify_init: %s\n", err(fan));
+        return;
+    }
+    // ファイルの印
+    printf("mark file: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_ACCESS | FAN_MODIFY | FAN_CLOSE, AT_FDCWD, f)));
+    {
+        int fd = open(f, O_RDWR);
+        write(fd, "abc", 3);
+        lseek(fd, 0, SEEK_SET);
+        char b[8];
+        read(fd, b, sizeof b);
+        close(fd);
+    }
+    drain(fan, "open rdwr write read close");
+    read_file("f");
+    drain(fan, "read only");
+    {
+        int fd = open(f, O_RDONLY);
+        lseek(fd, 0, SEEK_END);
+        char b[8];
+        read(fd, b, sizeof b);
+        close(fd);
+    }
+    drain(fan, "read at eof");
+    {
+        int fd = open(f, O_WRONLY);
+        write(fd, "", 0);
+        close(fd);
+    }
+    drain(fan, "write 0 bytes");
+    {
+        int fd = open(f, O_WRONLY);
+        char b[4] = "wxyz";
+        pwrite(fd, b, 4, 2);
+        close(fd);
+        fd = open(f, O_RDONLY);
+        pread(fd, b, 4, 1);
+        close(fd);
+    }
+    drain(fan, "pwrite then pread");
+    open_close("f", O_WRONLY | O_TRUNC);
+    drain(fan, "open O_TRUNC");
+    truncate(f, 3);
+    {
+        int fd = open(f, O_WRONLY);
+        drain(fan, "truncate");
+        ftruncate(fd, 2);
+        drain(fan, "ftruncate (fd open)");
+        close(fd);
+    }
+    drain(fan, "after ftruncate close");
+    chmod(f, 0600);
+    chmod(f, 0644);
+    drain(fan, "chmod");
+    open_close("f", O_PATH);
+    drain(fan, "O_PATH");
+    child_open("f", O_RDONLY);
+    drain(fan, "child open");
+    // 読まれていないものに足す: 自分が開く、子が開いて閉じる、自分が閉じる
+    {
+        int fd = open(f, O_RDONLY);
+        child_open("f", O_RDONLY);
+        close(fd);
+    }
+    drain(fan, "merge into older");
+    {
+        // 知らせの fd: 開きかた、読んでもできごとはない
+        open_close("f", O_RDONLY);
+        char buf[256];
+        ssize_t n = read(fan, buf, sizeof buf);
+        struct fanotify_event_metadata *m = (void *)buf;
+        if (n >= (ssize_t)sizeof *m && m->fd >= 0) {
+            char b[8], ps[300];
+            fdpath(ps, sizeof ps, m->fd);
+            int fl = fcntl(m->fd, F_GETFL), fdf = fcntl(m->fd, F_GETFD);
+            ssize_t r = read(m->fd, b, 2);
+            off_t pos = lseek(m->fd, 0, SEEK_CUR);
+            close(m->fd);
+            printf("event fd: %s F_GETFL 0x%x F_GETFD %d read %zd pos %lld\n", ps, fl, fdf, r, (long long)pos);
+        } else
+            printf("event fd: n %zd %s\n", n, err(n));
+        drain(fan, "after using event fd");
+    }
+    // FIONREAD・poll・小さい read
+    {
+        open_close("f", O_RDONLY);
+        child_open("f", O_RDONLY);
+        int n = -1;
+        ioctl(fan, FIONREAD, &n);
+        struct pollfd pf = {fan, POLLIN, 0};
+        int pr = poll(&pf, 1, 0);
+        char buf[64];
+        printf("two events: FIONREAD %d, poll %d revents 0x%x\n", n, pr, pf.revents);
+        printf("read 23: %s\n", err(read(fan, buf, 23)));
+        ssize_t r = read(fan, buf, 30);
+        struct fanotify_event_metadata *m = (void *)buf;
+        if (r > 0 && m->fd >= 0)
+            close(m->fd);
+        ioctl(fan, FIONREAD, &n);
+        printf("read 30: %s, then FIONREAD %d\n", err(r), n);
+        drain(fan, "rest");
+        pf.revents = 0;
+        printf("poll after: %d revents 0x%x\n", poll(&pf, 1, 0), pf.revents);
+    }
+    // 外す
+    printf("remove file mark: %s\n", err(fan_mark(fan, FAN_MARK_REMOVE, FAN_OPEN | FAN_ACCESS | FAN_MODIFY | FAN_CLOSE, AT_FDCWD, f)));
+    read_file("f");
+    drain(fan, "after remove");
+    // ディレクトリの印
+    printf("mark dir: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_CLOSE_NOWRITE | FAN_ACCESS, AT_FDCWD, sub)));
+    read_file("sub/x");
+    open_close("sub", O_RDONLY | O_DIRECTORY);
+    drain(fan, "dir mark: child and dir");
+    printf("mark dir ondir: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_ONDIR, AT_FDCWD, sub)));
+    open_close("sub", O_RDONLY | O_DIRECTORY);
+    {
+        DIR *dd = opendir(sub);
+        while (dd && readdir(dd))
+            ;
+        if (dd)
+            closedir(dd);
+    }
+    drain(fan, "dir mark ondir: open, readdir");
+    printf("mark dir on_child: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_EVENT_ON_CHILD, AT_FDCWD, sub)));
+    read_file("sub/x");
+    open_close("sub/y", O_RDONLY | O_DIRECTORY);
+    open_close("sub/y/.", O_RDONLY | O_DIRECTORY);
+    drain(fan, "dir mark on_child: child file, child dir");
+    {
+        char z[300];
+        path(z, "sub/y/z");
+        int fd = open(z, O_WRONLY | O_CREAT, 0644);
+        close(fd);
+    }
+    drain(fan, "grandchild");
+    // 無視: 子 x に IGNORED_MASK (OPEN)
+    printf("ignored_mask on x: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORED_MASK, FAN_OPEN, AT_FDCWD, x)));
+    read_file("sub/x");
+    drain(fan, "x ignored open");
+    {
+        int fd = open(x, O_WRONLY);
+        write(fd, "m", 1);
+        close(fd);
+    }
+    drain(fan, "x written");
+    read_file("sub/x");
+    drain(fan, "x after write (ignore cleared)");
+    printf("ignored_mask surv on x: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORED_MASK | FAN_MARK_IGNORED_SURV_MODIFY, FAN_OPEN, AT_FDCWD, x)));
+    {
+        int fd = open(x, O_WRONLY);
+        write(fd, "m", 1);
+        close(fd);
+    }
+    read_file("sub/x");
+    drain(fan, "x surv after write");
+    {
+        // 書く口で開いているあいだは SURV_MODIFY のない無視は置かれない (0 を返す)
+        int fd = open(f, O_WRONLY);
+        printf("ignored_mask on f open for write: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORED_MASK, FAN_OPEN, AT_FDCWD, f)));
+        close(fd);
+    }
+    fdinfo(fan, "fdinfo dir and x");
+    // ディレクトリそのものの古い無視: 子を見ている (ON_CHILD) ので子のできごとも
+    printf("ignored_mask on sub: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORED_MASK, FAN_ACCESS, AT_FDCWD, sub)));
+    read_file("sub/x");
+    drain(fan, "sub legacy ignore access");
+    printf("flush: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH, 0, AT_FDCWD, NULL)));
+    // 新しい無視 (FAN_MARK_IGNORE): 印の ON_CHILD がなければ子には効かない
+    printf("mark sub on_child: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_CLOSE_NOWRITE | FAN_EVENT_ON_CHILD | FAN_ONDIR, AT_FDCWD, sub)));
+    printf("ignore surv on sub (no flags): %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORE_SURV, FAN_OPEN, AT_FDCWD, sub)));
+    read_file("sub/x");
+    open_close("sub", O_RDONLY | O_DIRECTORY);
+    drain(fan, "new ignore without flags: child, dir");
+    printf("ignore surv on sub (ondir|on_child): %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORE_SURV, FAN_OPEN | FAN_ONDIR | FAN_EVENT_ON_CHILD, AT_FDCWD, sub)));
+    read_file("sub/x");
+    open_close("sub", O_RDONLY | O_DIRECTORY);
+    drain(fan, "new ignore with flags: child, dir");
+    fdinfo(fan, "fdinfo new ignore");
+    printf("flush: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH, 0, AT_FDCWD, NULL)));
+    // マウントの印 (ディレクトリの外のものは数えない)
+    printf("mark mount: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MOUNT, FAN_OPEN | FAN_CLOSE_WRITE, AT_FDCWD, dir)));
+    read_file("f");
+    touch("sub/x");
+    open_close("sub", O_RDONLY | O_DIRECTORY);
+    drain_f(fan, "mount mark", 1);
+    printf("ignored_mask on f: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_IGNORED_MASK, FAN_OPEN, AT_FDCWD, f)));
+    read_file("f");
+    touch("f");
+    drain_f(fan, "mount mark, f ignored open", 1);
+    printf("flush mount: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH | FAN_MARK_MOUNT, 0, AT_FDCWD, NULL)));
+    printf("flush: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH, 0, AT_FDCWD, NULL)));
+    // ファイルシステムの印
+    printf("mark filesystem: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_FILESYSTEM, FAN_OPEN | FAN_ONDIR, AT_FDCWD, dir)));
+    read_file("sub/x");
+    open_close("sub", O_RDONLY | O_DIRECTORY);
+    drain_f(fan, "filesystem mark", 1);
+    // 同じグループの、ファイルシステムの印とファイルの印は 1 つのできごとに
+    printf("mark file access: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_ACCESS, AT_FDCWD, x)));
+    read_file("sub/x");
+    drain_f(fan, "filesystem and inode", 1);
+    printf("flush filesystem: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH | FAN_MARK_FILESYSTEM, 0, AT_FDCWD, NULL)));
+    printf("flush: %s\n", err(fan_mark(fan, FAN_MARK_FLUSH, 0, AT_FDCWD, NULL)));
+    close(fan);
+    // 開く口 O_RDWR と O_APPEND (書く口で開いた fd を閉じると CLOSE_WRITE だが、知らせの fd はできごとを出さない)
+    fan = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, O_RDWR | O_APPEND);
+    fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_CLOSE | FAN_MODIFY, AT_FDCWD, f);
+    read_file("f");
+    {
+        char buf[256];
+        ssize_t n = read(fan, buf, sizeof buf);
+        struct fanotify_event_metadata *m = (void *)buf;
+        if (n >= (ssize_t)sizeof *m && m->fd >= 0) {
+            int fl = fcntl(m->fd, F_GETFL), fdf = fcntl(m->fd, F_GETFD);
+            ssize_t w = write(m->fd, "Z", 1);
+            close(m->fd);
+            printf("rdwr event fd: F_GETFL 0x%x F_GETFD %d write %zd\n", fl, fdf, w);
+        } else
+            printf("rdwr event fd: n %zd %s\n", n, err(n));
+        drain(fan, "after writing event fd");
+    }
+    close(fan);
+    // 待つ read (O_NONBLOCK なし): 子が 0.1 秒あとに開く
+    fan = fan_init(FAN_CLASS_NOTIF, O_RDONLY);
+    fan_mark(fan, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, f);
+    {
+        pid_t p = fork();
+        if (p == 0) {
+            usleep(100000);
+            open_close("f", O_RDONLY);
+            _exit(0);
+        }
+        child_pid = p;
+        char buf[256];
+        ssize_t n = read(fan, buf, sizeof buf);
+        struct fanotify_event_metadata *m = (void *)buf;
+        char ms[100] = "";
+        if (n > 0) {
+            maskstr(ms, sizeof ms, m->mask);
+            if (m->fd >= 0)
+                close(m->fd);
+        }
+        printf("blocking read: %s %s %s\n", err(n), ms, n > 0 && m->pid == p ? "child" : "?");
+        waitpid(p, NULL, 0);
+    }
+    close(fan);
+    // あふれ: max_queued_events を 4 にしてから作ったもの
+    {
+        int sf = open("/proc/sys/fs/fanotify/max_queued_events", O_RDWR);
+        char old[32] = "";
+        ssize_t k = sf >= 0 ? read(sf, old, sizeof old - 1) : -1;
+        old[k > 0 ? k : 0] = 0;
+        printf("max_queued_events: %s", old[0] ? old : "?\n");
+        if (sf >= 0) {
+            lseek(sf, 0, SEEK_SET);
+            write(sf, "4\n", 2);
+        }
+        fan = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, O_RDONLY);
+        if (sf >= 0) {
+            lseek(sf, 0, SEEK_SET);
+            write(sf, old, strlen(old));
+            close(sf);
+        }
+        fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_EVENT_ON_CHILD, AT_FDCWD, sub);
+        for (int i = 0; i < 7; i++) {
+            char nm[32];
+            snprintf(nm, sizeof nm, "sub/o%d", i);
+            touch(nm);
+        }
+        int n = -1;
+        ioctl(fan, FIONREAD, &n);
+        printf("overflow FIONREAD: %d\n", n);
+        drain(fan, "overflow");
+        touch("sub/o0");
+        drain(fan, "after overflow");
+        close(fan);
+        for (int i = 0; i < 7; i++) {
+            char nm[300];
+            snprintf(nm, sizeof nm, "%s/sub/o%d", dir, i);
+            unlink(nm);
+        }
+    }
+    FILE *g = fopen("/proc/sys/fs/fanotify/max_user_groups", "r");
+    int mg = -1;
+    if (g) {
+        fscanf(g, "%d", &mg);
+        fclose(g);
+    }
+    printf("max_user_groups: %d, max_user_marks %s\n", mg, access("/proc/sys/fs/fanotify/max_user_marks", R_OK) == 0 ? "readable" : "missing");
+    char z[300];
+    path(z, "sub/y/z");
+    unlink(z);
+    rmdir(y);
+    unlink(x);
+    rmdir(sub);
+    unlink(f);
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    for (int i = 1; i < argc; i++) {
+        snprintf(dir, sizeof dir, "%s/.fan", argv[i]);
+        mkdir(dir, 0755);
+        printf("== %s\n", i == 1 ? "first dir" : "second dir");
+        if (i == 1)
+            errors();
+        events();
+        char p[300];
+        path(p, "e-file");
+        unlink(p);
+        path(p, "e-dir");
+        rmdir(p);
+        rmdir(dir);
+    }
+    return 0;
+}

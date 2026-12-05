@@ -50,6 +50,7 @@ mod epoll;
 mod inotify;
 mod exec;
 mod extfs;
+mod fanotify;
 mod fastdir;
 mod file;
 mod locks;
@@ -202,6 +203,7 @@ pub extern "C" fn kmain() -> ! {
     syscall::register(sem::SYSCALLS, sem::sys);
     proc::register_exit_hook(sem::exit);
     syscall::register(inotify::SYSCALLS, inotify::sys);
+    syscall::register(fanotify::SYSCALLS, fanotify::sys);
     // ファイルのロック (Linux の CONFIG_FILE_LOCKING): flock と、fcntl のロック・閉じたときに外すもの (file::FileLocks)
     file::register_locks(&locks::OPS);
     syscall::register(locks::SYSCALLS, locks::sys);
@@ -219,6 +221,7 @@ pub extern "C" fn kmain() -> ! {
     proc::register_perf(&perf::HOOKS);
     // ファイルの出来事の知らせ (Linux の fsnotify: vfs::notify) を inotify へ
     vfs::notify::register(&inotify::OPS);
+    vfs::notify::register_fan(&fanotify::OPS);
     // AF_UNIX: fd を閉じたあとの gc (システムコールの終わり) と、大きなロックなしの read / write (syscall::fast)
     file::register_release_deferred(unix::gc_check);
     file::register_fast_rw_sock(unix::fast_rw);

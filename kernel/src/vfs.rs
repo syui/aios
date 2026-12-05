@@ -3114,7 +3114,7 @@ pub mod notify {
     /// なしの作る・消す (fastdir.rs) はしない: できごとはふつうの道が出す)
     pub static NAME_WATCHED: AtomicUsize = AtomicUsize::new(0);
 
-    /// 見張るもの (inotify.rs)
+    /// 見張るもの (inotify.rs と fanotify.rs)
     pub trait Notify: Sync {
         /// 見張っているものがあるか
         fn active(&self) -> bool {
@@ -3126,6 +3126,11 @@ pub mod notify {
         fn self_event(&self, _ino: &InodeRef, _mask: u32) {}
         /// 開いたファイルに起きたこと (path は開いたときのパス、先頭 / なし)
         fn file_event(&self, _path: &str, _ino: &InodeRef, _mask: u32) {}
+        /// 開いたファイルの中身が、開いた口を通さずに変わった (O_TRUNC、ftruncate: Linux の fsnotify_change。パスではなく
+        /// dentry のできごとなので、fd で知らせる fanotify には届かない)。inotify には file_event と同じ
+        fn change_event(&self, path: &str, ino: &InodeRef, mask: u32) {
+            self.file_event(path, ino, mask);
+        }
         /// inode がなくなった
         fn gone(&self, _ino: &InodeRef) {}
         /// rename の MOVED_FROM と MOVED_TO をつなぐ番号
@@ -3152,30 +3157,46 @@ pub mod notify {
     impl Notify for NoNotify {}
 
     static NOTIFY: crate::cell::Early<&'static dyn Notify> = crate::cell::Early::new(&NoNotify);
+    /// 2 つめの見張るもの (fanotify.rs。Linux の fsnotify の group の backend が inotify と fanotify のふたつあるように)
+    static FAN: crate::cell::Early<&'static dyn Notify> = crate::cell::Early::new(&NoNotify);
 
-    /// 起動のとき (main.rs) に見張るものをつなぐ
+    /// 起動のとき (main.rs) に見張るものをつなぐ (inotify と dnotify)
     pub fn register(n: &'static dyn Notify) {
         NOTIFY.set(n);
     }
 
+    /// 起動のとき (main.rs) に 2 つめの見張るもの (fanotify) をつなぐ
+    pub fn register_fan(n: &'static dyn Notify) {
+        FAN.set(n);
+    }
+
     pub fn active() -> bool {
-        NOTIFY.val().active()
+        NOTIFY.val().active() || FAN.val().active()
     }
 
     pub fn dir_event(dir: &InodeRef, name: &str, mask: u32, cookie: u32) {
         NOTIFY.val().dir_event(dir, name, mask, cookie);
+        FAN.val().dir_event(dir, name, mask, cookie);
     }
 
     pub fn self_event(ino: &InodeRef, mask: u32) {
         NOTIFY.val().self_event(ino, mask);
+        FAN.val().self_event(ino, mask);
     }
 
     pub fn file_event(path: &str, ino: &InodeRef, mask: u32) {
         NOTIFY.val().file_event(path, ino, mask);
+        FAN.val().file_event(path, ino, mask);
+    }
+
+    pub fn change_event(path: &str, ino: &InodeRef, mask: u32) {
+        NOTIFY.val().change_event(path, ino, mask);
+        FAN.val().change_event(path, ino, mask);
     }
 
     pub fn gone(ino: &InodeRef) {
         NOTIFY.val().gone(ino);
+        FAN.val().gone(ino);
     }
 
     pub fn cookie() -> u32 {
@@ -3183,7 +3204,7 @@ pub mod notify {
     }
 
     pub fn modify_watched() -> bool {
-        NOTIFY.val().modify_watched()
+        NOTIFY.val().modify_watched() || FAN.val().modify_watched()
     }
 
     pub fn dirnotify(fd: i32, f: &crate::file::FileRef, files: usize, arg: u32) -> Result<i64, i64> {

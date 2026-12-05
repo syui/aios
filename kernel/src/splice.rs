@@ -270,7 +270,7 @@ fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len
             vfs::write_sealed(&io, pos as usize, n)?;
             vfs::drop_privs(&io)?;
             let w = io.write_at(pos as usize, &data[..n])?;
-            if w > 0 {
+            if w > 0 && !fo.borrow().nonotify {
                 inotify::file_event(&path, &io, inotify::IN_MODIFY);
             }
             w
@@ -363,7 +363,7 @@ fn splice_file_to_pipe(f: &FileRef, pos: &mut i64, p: &alloc::rc::Rc<file::PipeC
     let n = read_inode_at(&ino, *pos as usize, &mut tmp)?;
     let done = Pipe::splice_in(p, *pos as u64, &tmp[..n]);
     *pos += done as i64;
-    if done > 0 {
+    if done > 0 && !f.borrow().nonotify {
         inotify::file_event(&path, &ino, inotify::IN_ACCESS);
     }
     // Linux の filemap_splice_read の file_accessed
@@ -486,8 +486,12 @@ fn copy_file_range(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: 
         } else {
             fo.borrow_mut().offset = pos_out as usize;
         }
-        inotify::file_event(&pin, &ii, inotify::IN_ACCESS);
-        inotify::file_event(&pout, &io, inotify::IN_MODIFY);
+        if !fi.borrow().nonotify {
+            inotify::file_event(&pin, &ii, inotify::IN_ACCESS);
+        }
+        if !fo.borrow().nonotify {
+            inotify::file_event(&pout, &io, inotify::IN_MODIFY);
+        }
     }
     Ok(n as i64)
 }
@@ -581,7 +585,7 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
             let n = match inode_path(&fo) {
                 Some((io, opath)) => {
                     let n = copy_inode_range(&ii, pos, &io, out_pos, count)?;
-                    if n > 0 {
+                    if n > 0 && !fo.borrow().nonotify {
                         inotify::file_event(&opath, &io, inotify::IN_MODIFY);
                     }
                     n
@@ -617,7 +621,9 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
                 }
             };
             if n > 0 {
-                inotify::file_event(&ipath, &ii, inotify::IN_ACCESS);
+                if !fi.borrow().nonotify {
+                    inotify::file_event(&ipath, &ii, inotify::IN_ACCESS);
+                }
                 fo.borrow_mut().offset = (out_pos + n as i64) as usize;
             }
             n

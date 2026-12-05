@@ -315,6 +315,8 @@ static const struct {
     {"pdeathsig-thread", "PR_SET_PDEATHSIG のシグナルは、親のプロセス (スレッドのみな) が終わったときに送る。Linux は子を作った親のスレッドが終わったときに送る (親のほかのスレッドがまだ動いていても: PR_SET_PDEATHSIG(2const))。ロボットはスレッドを作らない (test/chosen.c がたしかめる)"},
     {"mmap-eof-zero", "写しでファイルの終わりの先 (同じページの中) に書いたものは、書き出すとき (msync、munmap、終わり、sync) と、新しく写すとき (mmap) に 0 にする (いつ写しても終わりの先は 0: POSIX のとおり)。Linux はページキャッシュに残り、munmap したあとも、あとの写しに見える (mmap(2) の BUGS)。ロボットの mread は終わりの先も読むので、終わりの先に mwrite してから msync、munmap、mmap をはさんで同じところを mread すると答えがちがう (いまの種にはない。test/chosen.c がたしかめる)"},
     {"lock-clone-files", "fcntl のレコードロックの行きどまりは、持ち主 (ファイルの表) を使うプロセスとスレッドがみな待っているときだけ。CLONE_FILES やスレッドで表を分けあう人のうち、待っていない人がいれば外せるので EDEADLK にしない。Linux は持ち主だけたどるので、行きどまりでないのに EDEADLK にする (fcntl(2) の BUGS)。ロボットは表を分けあわない (test/chosen.c がたしかめる)"},
+    {"fanotify-read-error", "fanotify の read で、2 つめから先のできごとの fd を開けない (EMFILE ほか) ときは、そのできごとをためたまま (先頭に戻す) で、写せた分の長さを返す。次の read はそのできごとから (またしくじればエラー)。Linux は写せた分を返し、しくじったできごとはなくなってエラーも分からない (fanotify(7) の BUGS)。test/chosen.c が確かめる"},
+    {"fanotify-fd-perm", "fanotify のできごとの fd は、読む人 (read を呼んだ人の uid と capability) がそのファイルを event_f_flags の口で開けるときだけ渡す。開けなければ FAN_NOFD (FAN_REPORT_FD_ERROR なら -EACCES)。Linux は読む人を見ずに開いて渡すので、CAP_SYS_ADMIN のまま euid を変えた人に読めないファイルの fd が渡る (fanotify(7) の BUGS)。test/chosen.c が確かめる"},
 };
 
 // 手本の Linux のまちがい (直るまで、Linux の側でただして答えにする。見つけた版と、どう直るべきかも)

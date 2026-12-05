@@ -1,0 +1,1147 @@
+// fanotify: ファイルのできごとを、そのファイルを開いた fd つきで知らせる (Linux の fs/notify/fanotify: fanotify_init と
+// fanotify_mark)
+//
+// グループ (fanotify_init の fd) に印 (fanotify_mark) を置く: inode (ファイルかディレクトリ。FAN_EVENT_ON_CHILD なら中の
+// もの)、マウント、ファイルシステム。できごと (開く、読む、書く、閉じる) は vfs::notify の file_event から来て、印の
+// まとめ (inode、親、マウント、ファイルシステム) と無視する印 (ignore mask) で、グループごとに 1 つのできごとにする。
+// 同じプロセスの同じファイルのできごとは、まだ読まれていないものに足す (Linux の fanotify_merge)。read はできごとごとに
+// 24 バイト (struct fanotify_event_metadata) と、そのファイルを開いた fd (読む人の表に。その fd の読み書きと閉じるは
+// 知らせない: OpenFile::nonotify)。ためるのは max_queued_events まで (こえたら 1 つだけ FAN_Q_OVERFLOW)
+//
+// fd で知らせる (FAN_CLASS_NOTIF で FID なし) ものだけ。許しを待つもの (FAN_OPEN_PERM など) と FID の知らせ (作る、消す、
+// 名前を変える) はまだ: 印は EINVAL
+use crate::cell::Bkl;
+use crate::file::{self, Kind};
+use crate::proc;
+use crate::vfs::{self, InodeRef};
+use alloc::collections::VecDeque;
+use alloc::rc::{Rc, Weak};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+
+const EAGAIN: i64 = 11;
+const EBADF: i64 = 9;
+const EPERM: i64 = 1;
+const ENOENT: i64 = 2;
+const EEXIST: i64 = 17;
+const ENOTDIR: i64 = 20;
+const EISDIR: i64 = 21;
+const EMFILE: i64 = 24;
+const ENOSPC: i64 = 28;
+const EOPNOTSUPP: i64 = 95;
+
+// fanotify_init の flags
+const FAN_CLOEXEC: u32 = 0x1;
+const FAN_NONBLOCK: u32 = 0x2;
+const FAN_CLASS_CONTENT: u32 = 0x4;
+const FAN_CLASS_PRE_CONTENT: u32 = 0x8;
+const CLASS_BITS: u32 = 0xc;
+const FAN_UNLIMITED_QUEUE: u32 = 0x10;
+const FAN_UNLIMITED_MARKS: u32 = 0x20;
+const FAN_ENABLE_AUDIT: u32 = 0x40;
+const FAN_REPORT_PIDFD: u32 = 0x80;
+const FAN_REPORT_TID: u32 = 0x100;
+const FAN_REPORT_FID: u32 = 0x200;
+const FAN_REPORT_DIR_FID: u32 = 0x400;
+const FAN_REPORT_NAME: u32 = 0x800;
+const FAN_REPORT_TARGET_FID: u32 = 0x1000;
+const FAN_REPORT_FD_ERROR: u32 = 0x2000;
+const FAN_REPORT_MNT: u32 = 0x4000;
+const FID_BITS: u32 = FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_NAME | FAN_REPORT_TARGET_FID;
+const ADMIN_INIT_FLAGS: u32 =
+    FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT | FAN_REPORT_TID | FAN_REPORT_PIDFD | FAN_REPORT_FD_ERROR | FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS;
+const USER_INIT_FLAGS: u32 = FID_BITS | FAN_REPORT_MNT | FAN_CLOEXEC | FAN_NONBLOCK;
+const INIT_FLAGS: u32 = ADMIN_INIT_FLAGS | USER_INIT_FLAGS;
+
+// event_f_flags (知らせの fd を開く口) に使えるもの
+const O_ACCMODE: u32 = 3;
+const O_APPEND: u32 = 0o2000;
+const O_NONBLOCK: u32 = 0o4000;
+const O_DSYNC: u32 = 0o10000;
+const O_LARGEFILE: u32 = 0o400000;
+const O_NOATIME: u32 = 0o1000000;
+const O_CLOEXEC: u32 = 0o2000000;
+const O_SYNC_BIT: u32 = 0o4000000;
+const EVENT_F_BITS: u32 = O_ACCMODE | O_APPEND | O_NONBLOCK | O_SYNC_BIT | O_DSYNC | O_CLOEXEC | O_LARGEFILE | O_NOATIME;
+
+// fanotify_mark の flags
+const FAN_MARK_ADD: u32 = 0x1;
+const FAN_MARK_REMOVE: u32 = 0x2;
+const FAN_MARK_DONT_FOLLOW: u32 = 0x4;
+const FAN_MARK_ONLYDIR: u32 = 0x8;
+const FAN_MARK_MOUNT: u32 = 0x10;
+const FAN_MARK_IGNORED_MASK: u32 = 0x20;
+const FAN_MARK_IGNORED_SURV_MODIFY: u32 = 0x40;
+const FAN_MARK_FLUSH: u32 = 0x80;
+const FAN_MARK_FILESYSTEM: u32 = 0x100;
+const FAN_MARK_EVICTABLE: u32 = 0x200;
+const FAN_MARK_IGNORE: u32 = 0x400;
+const FAN_MARK_MNTNS: u32 = 0x110;
+const TYPE_BITS: u32 = FAN_MARK_MOUNT | FAN_MARK_FILESYSTEM;
+const CMD_BITS: u32 = FAN_MARK_ADD | FAN_MARK_REMOVE | FAN_MARK_FLUSH;
+const IGNORE_BITS: u32 = FAN_MARK_IGNORED_MASK | FAN_MARK_IGNORE;
+const MARK_FLAGS: u32 = TYPE_BITS | CMD_BITS | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR | IGNORE_BITS | FAN_MARK_IGNORED_SURV_MODIFY | FAN_MARK_EVICTABLE;
+
+// できごと (inotify の IN_* と同じ番号)
+pub const FAN_ACCESS: u32 = 0x1;
+pub const FAN_MODIFY: u32 = 0x2;
+const FAN_ATTRIB: u32 = 0x4;
+const FAN_CLOSE_WRITE: u32 = 0x8;
+const FAN_CLOSE_NOWRITE: u32 = 0x10;
+pub const FAN_OPEN: u32 = 0x20;
+const FAN_MOVED_FROM: u32 = 0x40;
+const FAN_MOVED_TO: u32 = 0x80;
+const FAN_CREATE: u32 = 0x100;
+const FAN_DELETE: u32 = 0x200;
+const FAN_DELETE_SELF: u32 = 0x400;
+const FAN_MOVE_SELF: u32 = 0x800;
+const FAN_OPEN_EXEC: u32 = 0x1000;
+const FAN_Q_OVERFLOW: u32 = 0x4000;
+const FAN_FS_ERROR: u32 = 0x8000;
+const FAN_OPEN_PERM: u32 = 0x10000;
+const FAN_ACCESS_PERM: u32 = 0x20000;
+const FAN_OPEN_EXEC_PERM: u32 = 0x40000;
+const FAN_PRE_ACCESS: u32 = 0x100000;
+const FAN_MNT_ATTACH: u32 = 0x0100_0000;
+const FAN_MNT_DETACH: u32 = 0x0200_0000;
+const FAN_EVENT_ON_CHILD: u32 = 0x0800_0000;
+const FAN_RENAME: u32 = 0x1000_0000;
+const FAN_ONDIR: u32 = 0x4000_0000;
+const CLOSE: u32 = FAN_CLOSE_WRITE | FAN_CLOSE_NOWRITE;
+const PATH_EVENTS: u32 = FAN_ACCESS | FAN_MODIFY | CLOSE | FAN_OPEN | FAN_OPEN_EXEC;
+const DIRENT_EVENTS: u32 = FAN_MOVED_FROM | FAN_MOVED_TO | FAN_CREATE | FAN_DELETE | FAN_RENAME;
+const INODE_EVENTS: u32 = DIRENT_EVENTS | FAN_ATTRIB | FAN_MOVE_SELF | FAN_DELETE_SELF;
+const MOUNT_EVENTS: u32 = FAN_MNT_ATTACH | FAN_MNT_DETACH;
+const EVENTS: u32 = PATH_EVENTS | INODE_EVENTS | FAN_FS_ERROR | MOUNT_EVENTS;
+const PRE_CONTENT_EVENTS: u32 = FAN_PRE_ACCESS;
+const PERM_EVENTS: u32 = FAN_OPEN_PERM | FAN_ACCESS_PERM | FAN_OPEN_EXEC_PERM | PRE_CONTENT_EVENTS;
+const FD_EVENTS: u32 = PATH_EVENTS | PERM_EVENTS;
+const EVENT_FLAGS: u32 = FAN_EVENT_ON_CHILD | FAN_ONDIR;
+const DIRONLY_BITS: u32 = DIRENT_EVENTS | EVENT_FLAGS;
+const ALL_EVENTS: u32 = EVENTS | PERM_EVENTS | FAN_Q_OVERFLOW;
+const OUTGOING: u32 = EVENTS | PERM_EVENTS | FAN_Q_OVERFLOW | FAN_ONDIR;
+
+// 許しの答え (write)
+const FAN_ALLOW: u32 = 0x1;
+const FAN_DENY: u32 = 0x2;
+const FAN_AUDIT: u32 = 0x10;
+const FAN_INFO: u32 = 0x20;
+const FAN_NOFD: i32 = -1;
+
+/// struct fanotify_event_metadata の大きさ
+const META_LEN: usize = 24;
+/// FAN_REPORT_PIDFD の情報 (struct fanotify_event_info_pidfd: 種類 4、大きさ 8、pidfd) の大きさ
+const PIDFD_INFO_LEN: usize = 8;
+const FAN_EVENT_INFO_TYPE_PIDFD: u8 = 4;
+/// pidfd を作れなかった: プロセスがもういない (FAN_NOPIDFD) か、ほかのわけ (FAN_EPIDFD)
+const FAN_NOPIDFD: i32 = -1;
+const FAN_EPIDFD: i32 = -2;
+const ESRCH: i64 = 3;
+
+// 印の中のしるし (fdinfo の mflags には FAN_MARK_* で)
+const M_SURV: u32 = 1;
+const M_NOIREF: u32 = 2;
+const M_HAS_IGNORE_FLAGS: u32 = 4;
+
+/// ためておくできごとの数 (fanotify_init のときのものをグループが使う。/proc/sys/fs/fanotify/max_queued_events: sysctl.rs)
+pub static MAX_QUEUED: AtomicUsize = AtomicUsize::new(16384);
+/// 1 人 (euid) が作れるグループの数 (max_user_groups)
+pub static MAX_GROUPS: AtomicUsize = AtomicUsize::new(128);
+/// 1 人 (euid) が置ける印の数 (max_user_marks。FAN_UNLIMITED_MARKS のグループは数えない)
+pub static MAX_MARKS: AtomicUsize = AtomicUsize::new(8192);
+
+/// 置いてある印の数 (0 ならできごとはすぐ戻る)
+static MARKS: AtomicUsize = AtomicUsize::new(0);
+/// MODIFY を待つ印 (書くと消える無視の印も) の数 (modify_watched)
+static MODIFY: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Obj {
+    /// inode (InodeRef::id)。fd で置いた、inode のないもの (パイプなど) は (usize::MAX, st_ino)
+    Inode((usize, u64)),
+    /// マウントの番号
+    Mount(u64),
+    /// ファイルシステム (InodeRef::id の .0)
+    Sb(usize),
+}
+
+struct Mark {
+    obj: Obj,
+    mask: u32,
+    ignore: u32,
+    flags: u32,
+    /// fdinfo のための inode (inode の印。持っているあいだ inode は残る: Linux の印の iref)
+    ino: Option<InodeRef>,
+    /// fdinfo の ino と sdev (inode のないもの)
+    stat: (u64, u32),
+}
+
+/// ためたできごと
+struct Event {
+    mask: u32,
+    /// できごとを起こしたプロセス (FAN_REPORT_TID ならスレッド)。FAN_Q_OVERFLOW は 0
+    pid: u32,
+    /// そのファイル (inode と開いたときのパス) とマウント。FAN_Q_OVERFLOW は None
+    obj: Option<(InodeRef, String)>,
+    mnt: u64,
+}
+
+pub struct Group {
+    flags: u32,
+    /// CAP_SYS_ADMIN なしに作った (FID でだけ作れる: pid は自分のものだけ、fd はなし、マウントとファイルシステムの印は
+    /// 置けない。Linux の FANOTIFY_UNPRIV)
+    unpriv: bool,
+    /// 知らせの fd を開く口 (event_f_flags に O_LARGEFILE を足したもの)
+    f_flags: u32,
+    /// FAN_CLASS_* (0 notif、4 content、8 pre-content)
+    class: u32,
+    /// 新しいものが先 (fdinfo の順。Linux の group->marks_list の list_add)
+    marks: Vec<Mark>,
+    queue: VecDeque<Event>,
+    max_events: usize,
+    /// FAN_Q_OVERFLOW がためてある
+    overflowed: bool,
+    /// 作った人 (max_user_groups と max_user_marks を数える)
+    euid: u32,
+    /// ためたできごとの数 (epoll の EPOLLET が新しいできごとを知るため)
+    generation: u64,
+}
+
+pub type GroupRef = Rc<RefCell<Group>>;
+
+/// 印 1 つが待つもの (Linux の fsnotify_calc_mask): 書くと消える無視の印があれば MODIFY も、無視するものも (子のできごとを
+/// 親が気づけるように)
+fn calc_mask(m: &Mark) -> u32 {
+    if m.ignore & ALL_EVENTS == 0 {
+        return m.mask;
+    }
+    m.mask | m.ignore | if m.flags & M_SURV == 0 { FAN_MODIFY } else { 0 }
+}
+
+/// 印の待つもの (calc_mask) のぶん、大きなロックなしの道を切る数を足す (add) か引く (inotify::count と同じもの)。足すのは
+/// 印を置く前、引くのは外したあと
+fn count(mask: u32, add: bool) {
+    let f = |a: &AtomicUsize, bits: u32| {
+        if mask & bits != 0 {
+            if add {
+                a.fetch_add(1, SeqCst);
+            } else {
+                a.fetch_sub(1, SeqCst);
+            }
+        }
+    };
+    f(&crate::vfs::notify::ACCESS_WATCHED, FAN_ACCESS | FAN_ACCESS_PERM | FAN_PRE_ACCESS);
+    f(&file::OPEN_WATCHED, FAN_OPEN | CLOSE | FAN_OPEN_PERM | FAN_OPEN_EXEC | FAN_OPEN_EXEC_PERM);
+    f(&file::MODIFY_WATCHED, FAN_MODIFY);
+    f(&MODIFY, FAN_MODIFY);
+}
+
+/// これから mask を待つ: 大きなロックなしの道 (読む、書く、開く・閉じるの棚) を先に切る
+fn prepare(mask: u32) {
+    if mask & FAN_MODIFY != 0 {
+        crate::vm::write_permits_revoke();
+    }
+    count(mask, true);
+    if mask & (FAN_OPEN | CLOSE | FAN_OPEN_PERM) != 0 {
+        file::shelf_flush_all();
+    }
+    drop(crate::smp::fs_lock());
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        for m in &self.marks {
+            count(calc_mask(m), false);
+            MARKS.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
+/// 生きているグループ
+static LIST: Bkl<Vec<Weak<RefCell<Group>>>> = Bkl::new(Vec::new());
+
+#[track_caller]
+fn list() -> &'static mut Vec<Weak<RefCell<Group>>> {
+    LIST.get()
+}
+
+fn groups() -> Vec<GroupRef> {
+    list().iter().filter_map(|w| w.upgrade()).collect()
+}
+
+/// 眠って待つときと poll の印
+pub fn chan(g: &GroupRef) -> usize {
+    Rc::as_ptr(g) as usize
+}
+
+/// fanotify_init(flags, event_f_flags) (Linux の順で見る)
+pub fn init(flags: u32, event_f_flags: u32) -> Result<i64, i64> {
+    let cred = crate::cred::current();
+    let fid_mode = flags & FID_BITS;
+    let class = flags & CLASS_BITS;
+    let mut unpriv = false;
+    if !cred.capable(crate::cred::CAP_SYS_ADMIN) {
+        // root でなければ、FID かマウントの知らせでだけ (許しを待つもの、TID、PIDFD、限りなしはだめ)
+        if flags & ADMIN_INIT_FLAGS != 0 || flags & (FID_BITS | FAN_REPORT_MNT) == 0 {
+            return Err(-EPERM);
+        }
+        unpriv = true;
+    }
+    if flags & !(INIT_FLAGS | FAN_ENABLE_AUDIT) != 0 {
+        return Err(crate::why::inval());
+    }
+    // マウントの知らせは inode のできごとといっしょにしない
+    if flags & FAN_REPORT_MNT != 0 && (class != 0 || flags & (FID_BITS | FAN_REPORT_FD_ERROR) != 0) {
+        return Err(crate::why::inval());
+    }
+    if event_f_flags & !EVENT_F_BITS != 0 || event_f_flags & O_ACCMODE == O_ACCMODE {
+        return Err(crate::why::inval());
+    }
+    if fid_mode != 0 && class != 0 {
+        return Err(crate::why::inval());
+    }
+    // 子の名前は親の FID といっしょに (NAME には DIR_FID)。TARGET_FID には NAME と FID
+    if fid_mode & FAN_REPORT_NAME != 0 && fid_mode & FAN_REPORT_DIR_FID == 0 {
+        return Err(crate::why::inval());
+    }
+    if fid_mode & FAN_REPORT_TARGET_FID != 0 && (fid_mode & FAN_REPORT_NAME == 0 || fid_mode & FAN_REPORT_FID == 0) {
+        return Err(crate::why::inval());
+    }
+    // まだ作っていないもの: FID の知らせ、マウントの知らせ
+    if flags & (FID_BITS | FAN_REPORT_MNT) != 0 {
+        return Err(crate::why::inval());
+    }
+    let euid = cred.euid;
+    let l = list();
+    l.retain(|w| w.strong_count() > 0);
+    if l.iter().filter_map(|w| w.upgrade()).filter(|g| g.borrow().euid == euid).count() >= MAX_GROUPS.load(Relaxed) {
+        return Err(-EMFILE);
+    }
+    if class == CLASS_BITS {
+        return Err(crate::why::inval());
+    }
+    let max_events = if flags & FAN_UNLIMITED_QUEUE != 0 { usize::MAX } else { MAX_QUEUED.load(Relaxed) };
+    if flags & FAN_ENABLE_AUDIT != 0 && !cred.capable(crate::cred::CAP_AUDIT_WRITE) {
+        return Err(-EPERM);
+    }
+    let g = Rc::new(RefCell::new(Group {
+        flags: flags & (INIT_FLAGS | FAN_ENABLE_AUDIT),
+        unpriv,
+        f_flags: event_f_flags | O_LARGEFILE,
+        class,
+        marks: Vec::new(),
+        queue: VecDeque::new(),
+        max_events,
+        overflowed: false,
+        euid,
+        generation: 0,
+    }));
+    l.push(Rc::downgrade(&g));
+    let fl = file::O_RDWR | if flags & FAN_NONBLOCK != 0 { file::O_NONBLOCK } else { 0 };
+    let fd = proc::current().files().add(file::new(Kind::Ops(Rc::new(FanotifyFile(g))), fl), flags & FAN_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    Ok(fd as i64)
+}
+
+fn of_fd(fd: i32) -> Result<GroupRef, i64> {
+    let f = proc::current().files().get(fd as u32 as u64).cloned().ok_or(-EBADF)?;
+    let f = f.borrow();
+    match f.kind.ops::<FanotifyFile>() {
+        Some(g) => Ok(g.0.clone()),
+        _ => Err(crate::why::inval()),
+    }
+}
+
+/// 印を置くもの: (inode があれば inode と開いたパス, inode のないものの st_ino と st_dev)
+type Target = (Option<(InodeRef, String)>, (u64, u32));
+
+/// fanotify_find_path: pathname が NULL なら dirfd のもの、でなければ dirfd からたどる。見張るには読めること
+fn find(dfd: i32, pathp: usize, flags: u32) -> Result<Target, i64> {
+    let target: Target = if pathp == 0 {
+        let f = crate::sysfile::file_of(dfd as u32 as u64)?;
+        let b = f.borrow();
+        match &b.kind {
+            Kind::Inode(i, p) => {
+                if flags & FAN_MARK_ONLYDIR != 0 && !i.meta().is_dir() {
+                    return Err(-ENOTDIR);
+                }
+                (Some((i.clone(), p.trim_start_matches('/').into())), (0, 0))
+            }
+            _ => {
+                if flags & FAN_MARK_ONLYDIR != 0 {
+                    return Err(-ENOTDIR);
+                }
+                let st = b.stat();
+                (None, (st.ino, st.dev as u32))
+            }
+        }
+    } else {
+        let path = crate::sysfile::user_str(pathp)?;
+        if path.is_empty() {
+            return Err(-ENOENT);
+        }
+        let nofollow = if flags & FAN_MARK_DONT_FOLLOW != 0 { 0x100 } else { 0 };
+        let (full, ino) = crate::sysfile::at_full(dfd as i64, &path, nofollow)?;
+        if flags & FAN_MARK_ONLYDIR != 0 && !ino.meta().is_dir() {
+            return Err(-ENOTDIR);
+        }
+        (Some((ino, full)), (0, 0))
+    };
+    if let Some((i, _)) = &target.0 {
+        vfs::may(i, &i.meta(), crate::cred::current(), crate::cred::R)?;
+    }
+    Ok(target)
+}
+
+/// だれかが書く口で開いているか (Linux の inode_is_open_for_write)
+fn open_for_write(id: (usize, u64)) -> bool {
+    let mut found = false;
+    proc::each_open_file(|f| {
+        if let Kind::Inode(i, _) = &f.kind
+            && i.id() == id
+            && f.writable()
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// fanotify_mark(fd, flags, mask, dirfd, pathname) (Linux の do_fanotify_mark の順で見る)
+pub fn mark(fd: i32, flags: u32, mask64: u64, dfd: i32, pathp: usize) -> Result<i64, i64> {
+    if mask64 >> 32 != 0 || flags & !MARK_FLAGS != 0 {
+        return Err(crate::why::inval());
+    }
+    let mtype = flags & TYPE_BITS;
+    let cmd = flags & CMD_BITS;
+    let mut mask = mask64 as u32;
+    match cmd {
+        FAN_MARK_ADD | FAN_MARK_REMOVE if mask == 0 => return Err(crate::why::inval()),
+        FAN_MARK_ADD | FAN_MARK_REMOVE => {}
+        FAN_MARK_FLUSH if flags & !(TYPE_BITS | FAN_MARK_FLUSH) != 0 => {
+            return Err(crate::why::inval());
+        }
+        FAN_MARK_FLUSH => {}
+        _ => return Err(crate::why::inval()),
+    }
+    if mask & !(EVENTS | EVENT_FLAGS | PERM_EVENTS) != 0 {
+        return Err(crate::why::inval());
+    }
+    let ignore = flags & IGNORE_BITS;
+    if ignore == IGNORE_BITS {
+        return Err(crate::why::inval());
+    }
+    // 古い無視の印 (IGNORED_MASK) では ONDIR と EVENT_ON_CHILD は効かない
+    let mut umask = 0;
+    if ignore == FAN_MARK_IGNORED_MASK {
+        mask &= !EVENT_FLAGS;
+        umask = EVENT_FLAGS;
+    }
+    let g = of_fd(fd)?;
+    let (gflags, unpriv, class) = {
+        let b = g.borrow();
+        (b.flags, b.unpriv, b.class)
+    };
+    // マウントの知らせはマウントの namespace の印で (まだ作っていない)
+    if gflags & FAN_REPORT_MNT != 0 {
+        if mask & !MOUNT_EVENTS != 0 || mtype != FAN_MARK_MNTNS {
+            return Err(crate::why::inval());
+        }
+    } else if mask & MOUNT_EVENTS != 0 || mtype == FAN_MARK_MNTNS {
+        return Err(crate::why::inval());
+    }
+    // root でないものは inode の印だけ
+    if (!crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN) || unpriv) && mtype != 0 {
+        return Err(-EPERM);
+    }
+    if mask & PERM_EVENTS != 0 && class == 0 {
+        return Err(crate::why::inval());
+    }
+    if mask & PRE_CONTENT_EVENTS != 0 && class == FAN_CLASS_CONTENT {
+        return Err(crate::why::inval());
+    }
+    if mask & FAN_FS_ERROR != 0 && mtype != FAN_MARK_FILESYSTEM {
+        return Err(crate::why::inval());
+    }
+    // 追い出せる印は inode のものだけ
+    if flags & FAN_MARK_EVICTABLE != 0 && mtype != 0 {
+        return Err(crate::why::inval());
+    }
+    // fd を渡せない (パスのない) できごとは FID で、マウントの印でないものに
+    let fid_mode = gflags & FID_BITS;
+    if mask & !(FD_EVENTS | MOUNT_EVENTS | EVENT_FLAGS) != 0 && (fid_mode == 0 || mtype == FAN_MARK_MOUNT) {
+        return Err(crate::why::inval());
+    }
+    if mask & FAN_RENAME != 0 && fid_mode & FAN_REPORT_NAME == 0 {
+        return Err(crate::why::inval());
+    }
+    if cmd == FAN_MARK_FLUSH {
+        flush(&g, mtype);
+        return Ok(0);
+    }
+    let (target, other) = find(dfd, pathp, flags)?;
+    let is_dir = target.as_ref().is_some_and(|(i, _)| i.meta().is_dir());
+    if cmd == FAN_MARK_ADD {
+        // 許しを待つもの (ファイルシステムが入れる HSM) は、ここにはない
+        if mask & PRE_CONTENT_EVENTS != 0 {
+            return Err(-EOPNOTSUPP);
+        }
+        // マウントとファイルシステムの印は、名前のないもの (パイプなど: Linux の SB_NOUSER) には置けない
+        if mtype != 0 && target.is_none() {
+            return Err(crate::why::inval());
+        }
+        // 新しい書きかた (TARGET_FID、RENAME、FAN_MARK_IGNORE) では、ディレクトリでない inode にディレクトリだけのものは ENOTDIR
+        let strict = gflags & FAN_REPORT_TARGET_FID != 0 || mask & FAN_RENAME != 0 || flags & FAN_MARK_IGNORE != 0;
+        if strict && mtype == 0 && !is_dir && mask & DIRONLY_BITS != 0 {
+            return Err(-ENOTDIR);
+        }
+        // FAN_MARK_IGNORE は、ディレクトリ・マウント・ファイルシステムには SURV_MODIFY といっしょに
+        if ignore == FAN_MARK_IGNORE && flags & FAN_MARK_IGNORED_SURV_MODIFY == 0 && (mtype != 0 || is_dir) {
+            return Err(if mtype == 0 { -EISDIR } else { crate::why::inval() });
+        }
+    }
+    let obj = match (mtype, &target) {
+        (0, Some((i, _))) => Obj::Inode(i.id()),
+        (0, None) => Obj::Inode((usize::MAX, other.0)),
+        (FAN_MARK_MOUNT, Some((_, p))) => Obj::Mount(vfs::mount_of(p.trim_start_matches('/')).0),
+        (_, Some((i, _))) => Obj::Sb(i.id().0),
+        _ => return Err(crate::why::inval()),
+    };
+    // マウント、ファイルシステム、ディレクトリでないものの印には EVENT_ON_CHILD はいらない
+    if mtype != 0 || !is_dir {
+        mask &= !FAN_EVENT_ON_CHILD;
+        umask = FAN_EVENT_ON_CHILD;
+    }
+    match cmd {
+        FAN_MARK_ADD => {
+            // 書く口で開いているものには、書くと消える無視の印は置かない (Linux もだまって 0)
+            if ignore != 0
+                && flags & FAN_MARK_IGNORED_SURV_MODIFY == 0
+                && let Obj::Inode(id) = obj
+                && id.0 != usize::MAX
+                && open_for_write(id)
+            {
+                return Ok(0);
+            }
+            add(&g, obj, mask, flags, target.map(|(i, _)| i), other)
+        }
+        _ => remove(&g, obj, mask, flags, umask),
+    }
+}
+
+/// 印の flags (mflags) を、Linux の fanotify_mark_user_flags の形に
+fn user_flags(m: &Mark) -> u32 {
+    (if m.flags & M_SURV != 0 { FAN_MARK_IGNORED_SURV_MODIFY } else { 0 })
+        | (if m.flags & M_NOIREF != 0 { FAN_MARK_EVICTABLE } else { 0 })
+        | (if m.flags & M_HAS_IGNORE_FLAGS != 0 { FAN_MARK_IGNORE } else { 0 })
+}
+
+fn add(g: &GroupRef, obj: Obj, mask: u32, flags: u32, ino: Option<InodeRef>, other: (u64, u32)) -> Result<i64, i64> {
+    let ignore = flags & IGNORE_BITS;
+    let (euid, unlimited) = {
+        let b = g.borrow();
+        (b.euid, b.flags & FAN_UNLIMITED_MARKS != 0)
+    };
+    let exists = g.borrow().marks.iter().any(|m| m.obj == obj);
+    if !exists {
+        // 1 人の印の数 (限りなしのグループのものは数えない)
+        if !unlimited {
+            let n: usize = groups().iter().map(|g| g.borrow()).filter(|b| b.euid == euid && b.flags & FAN_UNLIMITED_MARKS == 0).map(|b| b.marks.len()).sum();
+            if n >= MAX_MARKS.load(Relaxed) {
+                return Err(-ENOSPC);
+            }
+        }
+        let stat = match &ino {
+            Some(i) => {
+                let (ma, mi) = vfs::fs_dev(i.id().0);
+                (i.id().1, ma << 20 | mi)
+            }
+            None => other,
+        };
+        let m = Mark { obj, mask: 0, ignore: 0, flags: if flags & FAN_MARK_EVICTABLE != 0 { M_NOIREF } else { 0 }, ino, stat };
+        MARKS.fetch_add(1, SeqCst);
+        g.borrow_mut().marks.insert(0, m);
+    }
+    let b = g.borrow();
+    let i = b.marks.iter().position(|m| m.obj == obj).unwrap();
+    let old = &b.marks[i];
+    // いまの印と合わないもの (Linux の fanotify_may_update_existing_mark)
+    if flags & FAN_MARK_EVICTABLE != 0 && old.flags & M_NOIREF == 0 {
+        return Err(-EEXIST);
+    }
+    if flags & FAN_MARK_IGNORED_MASK != 0 && old.flags & M_HAS_IGNORE_FLAGS != 0 {
+        return Err(-EEXIST);
+    }
+    if flags & FAN_MARK_IGNORE != 0 && flags & FAN_MARK_IGNORED_SURV_MODIFY == 0 && old.flags & M_SURV != 0 {
+        return Err(-EEXIST);
+    }
+    if (mask | old.mask) & PRE_CONTENT_EVENTS != 0 && (mask | old.mask) & FAN_ONDIR != 0 {
+        return Err(-EEXIST);
+    }
+    let before = calc_mask(old);
+    let mut new = Mark { obj, mask: old.mask, ignore: old.ignore, flags: old.flags, ino: None, stat: old.stat };
+    if ignore == 0 {
+        new.mask |= mask;
+    } else {
+        new.ignore |= mask;
+    }
+    if ignore == FAN_MARK_IGNORE {
+        new.flags |= M_HAS_IGNORE_FLAGS;
+    }
+    if ignore != 0 && flags & FAN_MARK_IGNORED_SURV_MODIFY != 0 {
+        new.flags |= M_SURV;
+    }
+    // 追い出せない印にはできる (逆はだめ)
+    if flags & FAN_MARK_EVICTABLE == 0 {
+        new.flags &= !M_NOIREF;
+    }
+    let after = calc_mask(&new);
+    drop(b);
+    prepare(after);
+    let mut b = g.borrow_mut();
+    let m = &mut b.marks[i];
+    (m.mask, m.ignore, m.flags) = (new.mask, new.ignore, new.flags);
+    drop(b);
+    count(before, false);
+    Ok(0)
+}
+
+fn remove(g: &GroupRef, obj: Obj, mask: u32, flags: u32, umask: u32) -> Result<i64, i64> {
+    let mut b = g.borrow_mut();
+    let i = b.marks.iter().position(|m| m.obj == obj).ok_or(-ENOENT)?;
+    let mask = mask & !umask;
+    let m = &mut b.marks[i];
+    let before = calc_mask(m);
+    if flags & IGNORE_BITS == 0 {
+        m.mask &= !mask;
+    } else {
+        m.ignore &= !mask;
+    }
+    let after = calc_mask(m);
+    // のこりが ONDIR だけでも印はのこす (あとで足せるように)。umask のものだけになったら消す
+    let destroy = (m.mask | m.ignore) & !umask == 0;
+    if destroy {
+        b.marks.remove(i);
+        MARKS.fetch_sub(1, SeqCst);
+    } else {
+        count(after, true);
+    }
+    drop(b);
+    count(before, false);
+    Ok(0)
+}
+
+/// FAN_MARK_FLUSH: その種類の印をみな外す
+fn flush(g: &GroupRef, mtype: u32) {
+    let mut b = g.borrow_mut();
+    b.marks.retain(|m| {
+        let keep = !matches!((mtype, m.obj), (0, Obj::Inode(_)) | (FAN_MARK_MOUNT, Obj::Mount(_)) | (FAN_MARK_FILESYSTEM, Obj::Sb(_)));
+        if !keep {
+            count(calc_mask(m), false);
+            MARKS.fetch_sub(1, SeqCst);
+        }
+        keep
+    });
+}
+
+/// 置いた印が待つもの (Linux の fsnotify_mask_applicable): ディレクトリのできごとには ONDIR、子のできごとには EVENT_ON_CHILD
+fn applicable(mask: u32, is_dir: bool, child: bool) -> bool {
+    !(is_dir && mask & FAN_ONDIR == 0) && !(child && mask & FAN_EVENT_ON_CHILD == 0)
+}
+
+/// 無視の印の、ONDIR と EVENT_ON_CHILD の効きかた (Linux の fsnotify_ignore_mask): FAN_MARK_IGNORE で置いたものは
+/// その印のとおり。古い IGNORED_MASK は、ディレクトリにはいつも、子には親が子を見ていれば
+fn ignore_flags(m: &Mark) -> u32 {
+    if m.flags & M_HAS_IGNORE_FLAGS != 0 {
+        return m.ignore;
+    }
+    ((m.ignore | FAN_ONDIR) & !FAN_EVENT_ON_CHILD) | (m.mask & FAN_EVENT_ON_CHILD)
+}
+
+/// このできごとで無視するもの (Linux の fsnotify_effective_ignore_mask)
+fn effective_ignore(m: &Mark, is_dir: bool, child: bool) -> u32 {
+    let ig = m.ignore & ALL_EVENTS;
+    if ig == 0 {
+        return 0;
+    }
+    if !is_dir && !child {
+        return ig;
+    }
+    let ig = ignore_flags(m);
+    if !applicable(ig, is_dir, child) {
+        return 0;
+    }
+    ig & ALL_EVENTS
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Ty {
+    Inode,
+    Parent,
+    Other,
+}
+
+/// できごとを、印を置いたグループに届ける (Linux の fsnotify と send_to_group と fanotify_handle_event)。path は開いた
+/// ときのパス (なければ inode のできごと: マウントと親の印は見ない)。deliver でなければ、書くと消える無視の印を消すだけ
+/// (fd を渡せないできごと: O_TRUNC、ftruncate、truncate)
+fn dispatch(path: Option<&str>, ino: &InodeRef, mask: u32, deliver: bool) {
+    let ev = mask & ALL_EVENTS;
+    if ev == 0 {
+        return;
+    }
+    let meta = ino.meta();
+    let is_dir = meta.is_dir();
+    let id = ino.id();
+    let path = path.map(|p| p.trim_start_matches('/'));
+    let mnt = path.map(|p| vfs::mount_of(p).0);
+    let all = groups();
+    // 親 (子を見ている印のあるディレクトリ): ほかのものを見ている inode の印が、子を見ていそうなときだけ探す
+    let maybe_parent = all.iter().any(|g| g.borrow().marks.iter().any(|m| matches!(m.obj, Obj::Inode(o) if o != id) && calc_mask(m) & FAN_EVENT_ON_CHILD != 0));
+    let parent = match path {
+        Some(p) if maybe_parent && !p.is_empty() => vfs::parent_of("", &alloc::format!("/{}", p)).ok().map(|(d, _)| d.id()),
+        _ => None,
+    };
+    // 親が子のこのできごとを待っているか (どのグループのものでも: Linux の fsnotify_inode_watches_children)
+    let parent = parent.filter(|pid| {
+        let pm = all.iter().fold(0, |a, g| g.borrow().marks.iter().filter(|m| m.obj == Obj::Inode(*pid)).fold(a, |a, m| a | calc_mask(m)));
+        pm & FAN_EVENT_ON_CHILD != 0 && pm & ev != 0
+    });
+    let pid = proc::current().tgid;
+    let tid = proc::current().pid;
+    let mut woke = Vec::new();
+    for g in all {
+        let mut b = g.borrow_mut();
+        let mut hit: Vec<(usize, Ty)> = Vec::new();
+        for (i, m) in b.marks.iter().enumerate() {
+            let ty = match m.obj {
+                Obj::Inode(o) if o == id => Ty::Inode,
+                Obj::Inode(o) if Some(o) == parent && (m.mask & FAN_EVENT_ON_CHILD != 0 || ignore_flags(m) & FAN_EVENT_ON_CHILD != 0) => Ty::Parent,
+                Obj::Mount(n) if Some(n) == mnt => Ty::Other,
+                Obj::Sb(fs) if fs == id.0 => Ty::Other,
+                _ => continue,
+            };
+            hit.push((i, ty));
+        }
+        if hit.is_empty() {
+            continue;
+        }
+        // 書くと、SURV_MODIFY のない無視の印は消える
+        if ev & FAN_MODIFY != 0 {
+            for &(i, _) in &hit {
+                let m = &mut b.marks[i];
+                if m.flags & M_SURV == 0 && m.ignore != 0 {
+                    let before = calc_mask(m);
+                    m.ignore = 0;
+                    count(calc_mask(m), true);
+                    count(before, false);
+                }
+            }
+        }
+        if !deliver || b.flags & FID_BITS != 0 {
+            continue;
+        }
+        // fd で知らせるのは、ふつうのファイルとディレクトリだけ
+        if !is_dir && meta.mode & vfs::S_IFMT != vfs::S_IFREG {
+            continue;
+        }
+        let child = parent.is_some();
+        let event = ev | if is_dir { FAN_ONDIR } else { 0 } | if child { FAN_EVENT_ON_CHILD } else { 0 };
+        let (mut marks, mut ignored) = (0, 0);
+        for &(i, ty) in &hit {
+            let m = &b.marks[i];
+            ignored |= effective_ignore(m, is_dir, ty == Ty::Parent);
+            if applicable(m.mask, is_dir, ty == Ty::Parent) {
+                marks |= m.mask;
+            }
+        }
+        // fd で知らせるときは ONDIR と EVENT_ON_CHILD は出さない
+        let out = event & marks & !ignored & OUTGOING & !EVENT_FLAGS;
+        if out == 0 {
+            continue;
+        }
+        let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
+        if push(&mut b, Event { mask: out, pid: who, obj: Some((ino.clone(), path.unwrap_or("").into())), mnt: mnt.unwrap_or(0) }) {
+            woke.push(g.clone());
+        }
+    }
+    for g in woke {
+        wake(&g);
+    }
+}
+
+/// できごとを 1 つためる (Linux の fsnotify_insert_event と fanotify_merge)。あふれていれば FAN_Q_OVERFLOW を 1 つだけ。
+/// まだ読まれていない同じもの (同じファイル、同じプロセス) があれば、それに足す (知らせない)。ためたら true
+fn push(b: &mut Group, e: Event) -> bool {
+    if b.queue.len() >= b.max_events {
+        if b.overflowed {
+            return false;
+        }
+        b.overflowed = true;
+        b.queue.push_back(Event { mask: FAN_Q_OVERFLOW, pid: 0, obj: None, mnt: 0 });
+    } else {
+        if e.mask & PERM_EVENTS == 0
+            && let Some((ino, path)) = &e.obj
+            && let Some(old) =
+                b.queue.iter_mut().rev().find(|o| {
+                    o.pid == e.pid && o.mnt == e.mnt && o.mask & PERM_EVENTS == 0 && o.obj.as_ref().is_some_and(|(i, p)| i.id() == ino.id() && p == path)
+                })
+        {
+            old.mask |= e.mask;
+            return false;
+        }
+        b.queue.push_back(e);
+    }
+    b.generation += 1;
+    true
+}
+
+fn wake(g: &GroupRef) {
+    proc::wakeup(chan(g));
+    proc::poll_wake(chan(g));
+    crate::fasync::kill(chan(g), crate::signal::SIGIO, crate::fasync::POLL_IN);
+}
+
+/// 開いたファイルに起きたこと (開く、読む、書く、閉じる: vfs::notify)
+pub fn file_event(path: &str, ino: &InodeRef, mask: u32) {
+    if MARKS.load(Relaxed) != 0 {
+        dispatch(Some(path), ino, mask, true);
+    }
+}
+
+/// 開いた口を通さずに中身が変わった (O_TRUNC、ftruncate): fd では知らせない (Linux もパスのないできごと)。書くと消える
+/// 無視の印は消える
+pub fn change_event(path: &str, ino: &InodeRef, mask: u32) {
+    if MARKS.load(Relaxed) != 0 && mask & FAN_MODIFY != 0 {
+        dispatch(Some(path), ino, mask, false);
+    }
+}
+
+/// inode そのものに起きたこと (truncate の MODIFY、属性): fd では知らせない
+pub fn self_event(ino: &InodeRef, mask: u32) {
+    if MARKS.load(Relaxed) != 0 && mask & FAN_MODIFY != 0 {
+        dispatch(None, ino, mask, false);
+    }
+}
+
+/// inode がなくなった: その印を外す (Linux の fsnotify_inode_delete)
+pub fn gone(ino: &InodeRef) {
+    if MARKS.load(Relaxed) == 0 {
+        return;
+    }
+    let id = ino.id();
+    for g in groups() {
+        g.borrow_mut().marks.retain(|m| {
+            let keep = m.obj != Obj::Inode(id);
+            if !keep {
+                count(calc_mask(m), false);
+                MARKS.fetch_sub(1, SeqCst);
+            }
+            keep
+        });
+    }
+}
+
+/// 知らせの fd を読む人の表に開く (Linux の create_fd: fd をとってから、その印なしに開く)。Err は負の errno
+fn create_fd(g: &Group, ino: &InodeRef, path: &str) -> Result<i32, i64> {
+    let acc = g.f_flags & O_ACCMODE;
+    let reg = ino.meta().mode & vfs::S_IFMT == vfs::S_IFREG;
+    if acc != file::O_RDONLY && reg {
+        if proc::executing(ino.id()) {
+            return Err(-26); // ETXTBSY
+        }
+        vfs::check_writable(path.trim_start_matches('/'))?;
+    }
+    let f = file::new(Kind::Inode(ino.clone(), path.into()), g.f_flags & !(O_CLOEXEC | O_LARGEFILE));
+    f.borrow_mut().nonotify = true;
+    let fd = proc::current().files().add(f, g.f_flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
+    Ok(fd as i32)
+}
+
+/// aios がえらんだちがい (fanotify-fd-perm): 読む人がそのファイルを event_f_flags の口で開けなければ (DAC: 持ち主・組・
+/// ほかの許可と capability)、fd を渡さない (FAN_NOFD。FAN_REPORT_FD_ERROR なら -EACCES)。Linux は読む人の許可を見ずに
+/// 開いて渡すので、CAP_SYS_ADMIN を持ったまま uid を変えたプログラムに、読めないファイルの fd が渡る (fanotify(7) の BUGS)
+fn reader_may_open(g: &Group, ino: &InodeRef) -> Result<(), i64> {
+    let want = match g.f_flags & O_ACCMODE {
+        file::O_RDONLY => crate::cred::R,
+        file::O_WRONLY => crate::cred::W,
+        _ => crate::cred::R | crate::cred::W,
+    };
+    crate::cred::current().check(&ino.meta(), want)
+}
+
+/// read: できごとを 24 バイトずつ (struct fanotify_event_metadata) と、そのファイルの fd。1 つめが入らなければ EINVAL
+pub fn read(g: &GroupRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+    let me = proc::current().tgid;
+    let mut off = 0;
+    loop {
+        let e = {
+            let mut b = g.borrow_mut();
+            let len = META_LEN + if b.flags & FAN_REPORT_PIDFD != 0 { PIDFD_INFO_LEN } else { 0 };
+            match b.queue.front() {
+                Some(_) if dst.len() - off < len => {
+                    if off > 0 {
+                        return Ok(off);
+                    }
+                    return Err(crate::why::inval());
+                }
+                Some(_) => {
+                    let e = b.queue.pop_front().unwrap();
+                    if e.obj.is_none() {
+                        b.overflowed = false;
+                    }
+                    Some(e)
+                }
+                None => None,
+            }
+        };
+        let Some(e) = e else {
+            if off > 0 {
+                return Ok(off);
+            }
+            if nonblock {
+                return Err(-EAGAIN);
+            }
+            proc::sleep(chan(g))?;
+            continue;
+        };
+        let (unpriv, fd_error) = {
+            let b = g.borrow();
+            (b.unpriv, b.flags & FAN_REPORT_FD_ERROR != 0)
+        };
+        let mut fd = FAN_NOFD;
+        if let Some((ino, path)) = &e.obj
+            && !unpriv
+        {
+            // 借りは match の前で返す (腕でできごとを戻すので)
+            let may = reader_may_open(&g.borrow(), ino);
+            fd = match may {
+                // 開けない人には fd なしで (fanotify-fd-perm)
+                Err(err) if fd_error => err as i32,
+                Err(_) => FAN_NOFD,
+                Ok(()) => {
+                    let made = create_fd(&g.borrow(), ino, path);
+                    match made {
+                        Ok(fd) => fd,
+                        Err(err) if fd_error => err as i32,
+                        // aios がえらんだちがい (fanotify-read-error): 2 つめから先のできごとの fd を開けなければ、そのできごとは
+                        // ためたまま (先頭に戻す) で、写せた分の長さを返す。次の read はそのできごとから: またしくじれば、その
+                        // エラーを返す (できごとは捨てる: 1 つめのときは Linux と同じ)。Linux は写せた分を返し、しくじった
+                        // できごとはなくなって、エラーも分からない (fanotify(7) の BUGS)
+                        Err(err) => {
+                            if off > 0 {
+                                g.borrow_mut().queue.push_front(e);
+                                return Ok(off);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            };
+        }
+        // 権限のないグループには、ほかのプロセスの pid は見せない。pid は読む人から見た番号 (PID の namespace)
+        let pid = if unpriv && e.pid != me { 0 } else { crate::ns::local_or_0(e.pid) };
+        let (gflags, len) = {
+            let b = g.borrow();
+            (b.flags, META_LEN + if b.flags & FAN_REPORT_PIDFD != 0 { PIDFD_INFO_LEN } else { 0 })
+        };
+        let mut m = [0u8; META_LEN];
+        m[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+        m[4] = 3; // FANOTIFY_METADATA_VERSION
+        m[6..8].copy_from_slice(&(META_LEN as u16).to_le_bytes());
+        m[8..16].copy_from_slice(&(e.mask as u64).to_le_bytes());
+        m[16..20].copy_from_slice(&fd.to_le_bytes());
+        m[20..24].copy_from_slice(&(pid as i32).to_le_bytes());
+        dst[off..off + META_LEN].copy_from_slice(&m);
+        if gflags & FAN_REPORT_PIDFD != 0 {
+            // できごとを起こしたプロセスの pidfd (FAN_REPORT_TID ならそのスレッドの: PIDFD_THREAD)。もう片づけられたものも
+            // (Linux 7.4 も: PIDFD_STALE)。pid を見せないもの (FAN_Q_OVERFLOW、ほかの人のもの) は FAN_NOPIDFD
+            // (FAN_REPORT_FD_ERROR なら -ESRCH)
+            let thread = gflags & FAN_REPORT_TID != 0;
+            let pidfd = if pid != 0 { crate::syscall::pidfd_install(e.pid, thread, false).map_err(|e| e as i32) } else { Err(-ESRCH as i32) };
+            let pidfd = match pidfd {
+                Ok(fd) => fd,
+                Err(err) if fd_error => err,
+                Err(err) if err == -ESRCH as i32 => FAN_NOPIDFD,
+                Err(_) => FAN_EPIDFD,
+            };
+            let mut r = [0u8; PIDFD_INFO_LEN];
+            r[0] = FAN_EVENT_INFO_TYPE_PIDFD;
+            r[2..4].copy_from_slice(&(PIDFD_INFO_LEN as u16).to_le_bytes());
+            r[4..8].copy_from_slice(&pidfd.to_le_bytes());
+            dst[off + META_LEN..off + len].copy_from_slice(&r);
+        }
+        off += len;
+    }
+}
+
+/// write: 許しの答え (struct fanotify_response: fd と response。Linux の process_access_response)。許しを待つできごとは
+/// まだないので、正しい答えでも ENOENT
+pub fn write(g: &GroupRef, src: &[u8]) -> Result<usize, i64> {
+    if src.len() < 8 {
+        return Err(crate::why::inval());
+    }
+    let fd = i32::from_le_bytes(src[0..4].try_into().unwrap());
+    let response = u32::from_le_bytes(src[4..8].try_into().unwrap());
+    let errno = response >> 24;
+    let class = g.borrow().class;
+    if response & !(FAN_ALLOW | FAN_DENY | FAN_AUDIT | FAN_INFO | 0xff00_0000) != 0 {
+        return Err(crate::why::inval());
+    }
+    match response & (FAN_ALLOW | FAN_DENY) {
+        FAN_ALLOW if errno != 0 => return Err(crate::why::inval()),
+        FAN_ALLOW => {}
+        FAN_DENY => {
+            if errno != 0 && class != FAN_CLASS_PRE_CONTENT {
+                return Err(crate::why::inval());
+            }
+            // open・read・write で返してよいもの: EIO、EPERM、EBUSY、ETXTBSY、EAGAIN、ENOSPC、EDQUOT
+            if !matches!(errno, 0 | 5 | 1 | 16 | 26 | 11 | 28 | 122) {
+                return Err(crate::why::inval());
+            }
+        }
+        _ => return Err(crate::why::inval()),
+    }
+    if response & FAN_AUDIT != 0 && g.borrow().flags & FAN_ENABLE_AUDIT == 0 {
+        return Err(crate::why::inval());
+    }
+    let mut ret = 0;
+    if response & FAN_INFO != 0 {
+        // struct fanotify_response_info_audit_rule (16 バイト: 種類 1、大きさ 16)
+        let info = &src[8..];
+        if info.len() < 16 {
+            return Err(crate::why::inval());
+        }
+        if info[0] != 1 || u16::from_le_bytes([info[2], info[3]]) != 16 {
+            return Err(crate::why::inval());
+        }
+        ret = info.len();
+        if fd == FAN_NOFD {
+            return Ok(8 + ret);
+        }
+    }
+    if fd < 0 {
+        return Err(crate::why::inval());
+    }
+    let _ = ret;
+    Err(-ENOENT)
+}
+
+/// /proc/PID/fdinfo の行 (Linux の fanotify_show_fdinfo): グループの flags と event-flags、それから印ごと (新しいものが先)
+pub fn fdinfo(g: &GroupRef) -> String {
+    let b = g.borrow();
+    let mut s = alloc::format!("fanotify flags:{:x} event-flags:{:x}\n", b.flags & INIT_FLAGS, b.f_flags);
+    for m in &b.marks {
+        let mf = user_flags(m);
+        match m.obj {
+            Obj::Inode(_) => {
+                s.push_str(&alloc::format!("fanotify ino:{:x} sdev:{:x} mflags:{:x} mask:{:x} ignored_mask:{:x} ", m.stat.0, m.stat.1, mf, m.mask, m.ignore));
+                // ファイルの handle (Linux の show_mark_fhandle: exportfs_encode_fid。ファイルシステムのものがなければ、番号と
+                // generation 0 の 8 バイト)
+                if let Some(i) = &m.ino {
+                    let (ty, fh) = i.encode_fh(None).unwrap_or((1, [(i.id().1 as u32).to_le_bytes(), 0u32.to_le_bytes()].concat()));
+                    s.push_str(&alloc::format!("fhandle-bytes:{:x} fhandle-type:{:x} f_handle:", fh.len(), ty));
+                    for c in fh {
+                        s.push_str(&alloc::format!("{:02x}", c));
+                    }
+                }
+                s.push('\n');
+            }
+            Obj::Mount(id) => s.push_str(&alloc::format!("fanotify mnt_id:{:x} mflags:{:x} mask:{:x} ignored_mask:{:x}\n", id, mf, m.mask, m.ignore)),
+            Obj::Sb(fs) => {
+                let (ma, mi) = vfs::fs_dev(fs);
+                s.push_str(&alloc::format!("fanotify sdev:{:x} mflags:{:x} mask:{:x} ignored_mask:{:x}\n", ma << 20 | mi, mf, m.mask, m.ignore));
+            }
+        }
+    }
+    s
+}
+
+/// システムコール (main.rs が syscall::register で置く)
+pub const SYSCALLS: &[u64] = {
+    use crate::syscall::nr::*;
+    &[FANOTIFY_INIT, FANOTIFY_MARK]
+};
+
+pub fn sys(n: u64, a: &[u64; 6]) -> Result<i64, i64> {
+    use crate::syscall::nr::*;
+    match n {
+        FANOTIFY_INIT => init(a[0] as u32, a[1] as u32),
+        FANOTIFY_MARK => mark(a[0] as i32, a[1] as u32, a[2], a[3] as i32, a[4] as usize),
+        _ => Err(-38),
+    }
+}
+
+/// FIONREAD: ためたできごとを読むときの長さの和 (pidfd の情報も)
+fn queued_bytes(g: &GroupRef) -> usize {
+    let b = g.borrow();
+    b.queue.len() * (META_LEN + if b.flags & FAN_REPORT_PIDFD != 0 { PIDFD_INFO_LEN } else { 0 })
+}
+
+/// fanotify の fd の中身 (file::Kind::Ops。Linux の fanotify_fops)
+pub struct FanotifyFile(pub GroupRef);
+
+impl file::FileOps for FanotifyFile {
+    fn describe(&self) -> String {
+        "anon_inode:[fanotify]".into()
+    }
+    fn fasync_key(&self) -> Option<usize> {
+        Some(chan(&self.0))
+    }
+    fn stream(&self) -> bool {
+        true
+    }
+    fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+        read(&self.0, dst, nonblock)
+    }
+    fn write(&self, src: &[u8], _nonblock: bool) -> Result<usize, i64> {
+        write(&self.0, src)
+    }
+    fn fdinfo(&self) -> String {
+        fdinfo(&self.0)
+    }
+    fn event_gen(&self) -> u64 {
+        self.0.borrow().generation
+    }
+    fn pending(&self) -> Option<u64> {
+        Some(queued_bytes(&self.0) as u64)
+    }
+    fn fionread(&self) -> Option<Result<usize, i64>> {
+        Some(Ok(queued_bytes(&self.0)))
+    }
+    fn readiness(&self) -> (bool, bool, bool) {
+        (!self.0.borrow().queue.is_empty(), false, false)
+    }
+    fn poll_keys(&self) -> Option<Vec<usize>> {
+        Some(alloc::vec![chan(&self.0)])
+    }
+    fn noop_seek(&self) -> bool {
+        true
+    }
+}
+
+/// core の入り口 (vfs::notify) につなぐもの (main.rs)
+pub struct Ops;
+
+pub static OPS: Ops = Ops;
+
+impl crate::vfs::notify::Notify for Ops {
+    fn active(&self) -> bool {
+        MARKS.load(Relaxed) != 0
+    }
+    fn self_event(&self, ino: &InodeRef, mask: u32) {
+        self_event(ino, mask);
+    }
+    fn file_event(&self, path: &str, ino: &InodeRef, mask: u32) {
+        file_event(path, ino, mask);
+    }
+    fn change_event(&self, path: &str, ino: &InodeRef, mask: u32) {
+        change_event(path, ino, mask);
+    }
+    fn gone(&self, ino: &InodeRef) {
+        gone(ino);
+    }
+    fn modify_watched(&self) -> bool {
+        MODIFY.load(Relaxed) != 0
+    }
+}

@@ -683,6 +683,103 @@ static void lock_clone_files(void) {
     check("lock-clone-files", code == 3, code == 2, got);
 }
 
+// fanotify (ヘッダは使わない: musl にはない)
+#define CH_FAN_CLASS_NOTIF 0
+#define CH_FAN_NONBLOCK 0x2
+#define CH_FAN_MARK_ADD 0x1
+#define CH_FAN_CLOSE_NOWRITE 0x10
+
+static void fanotify_read_error(void) {
+    // 2 つのファイルを開いて閉じる (別のできごと)。空いた fd を 1 つにして read すると、1 つめの fd はとれ、2 つめは
+    // EMFILE。aios は写せた分 (1 つ) を返し、2 つめのできごとはためたまま: 1 つめの fd を閉じて読みなおすと届く。Linux は
+    // 2 つめのできごとをなくす (エラーも分からない: fanotify(7) の BUGS)
+    char a[300], b[300], got[200];
+    snprintf(a, sizeof a, "%s/.ch-fre-a", dir);
+    snprintf(b, sizeof b, "%s/.ch-fre-b", dir);
+    int fa = open(a, O_WRONLY | O_CREAT | O_TRUNC, 0600), fb = open(b, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    close(fa);
+    close(fb);
+    int fan = (int)syscall(SYS_fanotify_init, CH_FAN_CLASS_NOTIF | CH_FAN_NONBLOCK, O_RDONLY);
+    if (fan < 0 || syscall(SYS_fanotify_mark, fan, CH_FAN_MARK_ADD, (uint64_t)CH_FAN_CLOSE_NOWRITE, AT_FDCWD, a) != 0 ||
+        syscall(SYS_fanotify_mark, fan, CH_FAN_MARK_ADD, (uint64_t)CH_FAN_CLOSE_NOWRITE, AT_FDCWD, b) != 0) {
+        printf("FAIL fanotify-read-error (%s): %s\n", dir, strerror(errno));
+        fails++;
+        return;
+    }
+    close(open(a, O_RDONLY));
+    close(open(b, O_RDONLY));
+    // いちばん小さい空いた fd だけが使えるように
+    int n = dup(0);
+    close(n);
+    struct rlimit old, lim;
+    getrlimit(RLIMIT_NOFILE, &old);
+    lim = old;
+    lim.rlim_cur = n + 1;
+    setrlimit(RLIMIT_NOFILE, &lim);
+    char buf[256];
+    ssize_t r1 = read(fan, buf, sizeof buf);
+    if (r1 >= 24)
+        close(*(int *)(buf + 16));
+    ssize_t r2 = read(fan, buf, sizeof buf);
+    int e2 = errno;
+    if (r2 >= 24 && *(int *)(buf + 16) >= 0)
+        close(*(int *)(buf + 16));
+    setrlimit(RLIMIT_NOFILE, &old);
+    close(fan);
+    unlink(a);
+    unlink(b);
+    snprintf(got, sizeof got, "with one free fd, reading two events returned %zd bytes; after closing that fd, the next read returned %s", r1,
+             r2 >= 0 ? (r2 == 24 ? "the second event" : "?") : e2 == EAGAIN ? "EAGAIN (the second event is lost)" : strerror(e2));
+    check("fanotify-read-error", r1 == 24 && r2 == 24, r1 == 24 && r2 < 0 && e2 == EAGAIN, got);
+}
+
+static void fanotify_fd_perm(void) {
+    // root が自分だけ読めるファイル (0600) を開いて閉じる。fanotify の fd を持ったまま euid を nobody にした子が読む。aios は
+    // 読む人が開けないファイルの fd を渡さない (FAN_NOFD)。Linux は読む人の許可を見ずに開いた fd を渡す (中身も読める:
+    // fanotify(7) の BUGS)
+    char p[300], got[200];
+    snprintf(p, sizeof p, "%s/.ch-ffp", dir);
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, "secret", 6) != 6 || fchmod(fd, 0600) != 0) {
+        printf("FAIL fanotify-fd-perm (%s): %s\n", dir, strerror(errno));
+        fails++;
+        return;
+    }
+    close(fd);
+    int fan = (int)syscall(SYS_fanotify_init, CH_FAN_CLASS_NOTIF | CH_FAN_NONBLOCK, O_RDONLY);
+    if (fan < 0 || syscall(SYS_fanotify_mark, fan, CH_FAN_MARK_ADD, (uint64_t)CH_FAN_CLOSE_NOWRITE, AT_FDCWD, p) != 0) {
+        printf("FAIL fanotify-fd-perm (%s): %s (root?)\n", dir, strerror(errno));
+        fails++;
+        unlink(p);
+        return;
+    }
+    close(open(p, O_RDONLY));
+    int pp[2];
+    pipe(pp);
+    pid_t c = fork();
+    if (c == 0) {
+        char r = '?';
+        if (seteuid(65534) == 0) {
+            char buf[256], data[8] = "";
+            ssize_t n = read(fan, buf, sizeof buf);
+            int efd = n >= 24 ? *(int *)(buf + 16) : -9;
+            r = efd >= 0 ? (pread(efd, data, 6, 0) == 6 && !memcmp(data, "secret", 6) ? 'R' : 'F') : efd == -1 ? 'N' : 'E';
+        }
+        write(pp[1], &r, 1);
+        _exit(0);
+    }
+    char r = '?';
+    read(pp[0], &r, 1);
+    waitpid(c, NULL, 0);
+    close(pp[0]);
+    close(pp[1]);
+    close(fan);
+    unlink(p);
+    snprintf(got, sizeof got, "a reader with euid nobody got %s for root's 0600 file",
+             r == 'R' ? "an fd it could read the file through" : r == 'F' ? "an fd (reading failed)" : r == 'N' ? "no fd (FAN_NOFD)" : r == 'E' ? "no event" : "?");
+    check("fanotify-fd-perm", r == 'N', r == 'R', got);
+}
+
 static void mmap_eof_zero(void) {
     // 100 バイトのファイルを MAP_SHARED で写し、終わりの先 (同じページの 200) に書く。写したまま別のプロセスが写すと、
     // aios は終わりの先を 0 にしてから写す (書いたほうの写しにも映る)。munmap して閉じて写しなおしても 0。Linux は
@@ -1240,6 +1337,8 @@ int main(int argc, char **argv) {
         pipe_nowait();
         unix_gc_now();
         mmap_eof_zero();
+        fanotify_read_error();
+        fanotify_fd_perm();
         // ファイルシステムによらないもの
         if (i == 1) {
             select_ebadf();

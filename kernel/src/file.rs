@@ -233,6 +233,10 @@ pub trait FileOps: core::any::Any {
     fn size(&self) -> Option<i64> {
         None
     }
+    /// lseek は何もせずいまの位置を返す (Linux の noop_llseek: fanotify)
+    fn noop_seek(&self) -> bool {
+        false
+    }
     /// epoll に入れられるか (Linux の f_op->poll があるもの)
     fn pollable(&self) -> bool {
         true
@@ -475,6 +479,9 @@ pub struct OpenFile {
     /// 知らせのあるファイル (Inode::poll_event) で、この口が最後に読んだときの数 (開いたばかりは 0: Linux の kernfs の
     /// of->event)。ちがえば poll は POLLPRI | POLLERR も
     pub seen_event: u64,
+    /// この口の読み書きと閉じるのは知らせない (inotify にも fanotify にも: Linux の FMODE_NONOTIFY)。fanotify が渡す fd
+    /// (見張る人が読んでも、できごとが続かないように) と O_PATH のもの
+    pub nonotify: bool,
 }
 
 pub type FileRef = Rc<RefCell<OpenFile>>;
@@ -499,7 +506,7 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
     if let Kind::Inode(ino, _) = &kind {
         ino.opened();
     }
-    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, send_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false, seen_event: 0 }))
+    Rc::new(RefCell::new(OpenFile { kind, offset: 0, flags, dirents: None, reading: false, reuse: false, locked: false, lsm_deny: 0, recv_err: 0, send_err: 0, label: crate::cred::current().label.clone(), fown: None, created: false, seen_event: 0, nonotify: flags & O_PATH != 0 }))
 }
 
 /// 閉じたふつうのファイルの棚 (fd の表ごと)。aios のしかけ (Linux にはない): 読むだけで開いた ext4 のふつうのファイルを
@@ -1114,6 +1121,7 @@ fn read_inode_file(f: &FileRef, ino: &InodeRef, path: &str, dst: &mut [u8]) -> R
     proc::wakeup(chan);
     if let Ok(n) = r
         && n > 0
+        && !f.borrow().nonotify
     {
         crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_ACCESS);
     }
@@ -1353,7 +1361,7 @@ impl OpenFile {
                 {
                     self.seen_event = ev;
                 }
-                if n > 0 {
+                if n > 0 && !self.nonotify {
                     crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_ACCESS);
                 }
                 // atime (ext4 はふつう read_inode_file で。ここは開いたファイルを借りたままなので、書くと眠るかもしれない
@@ -1424,7 +1432,9 @@ impl OpenFile {
                     ino.write_at(self.offset, src)?
                 };
                 self.offset += n;
-                crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_MODIFY);
+                if !self.nonotify {
+                    crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_MODIFY);
+                }
                 Ok(n)
             }
             Kind::Ops(o) if o.seekable() => {
@@ -1697,6 +1707,11 @@ impl OpenFile {
             self.offset = new as usize;
             return Ok(self.offset);
         }
+        if let Kind::Ops(o) = &self.kind
+            && o.noop_seek()
+        {
+            return Ok(self.offset);
+        }
         let size = match &self.kind {
             Kind::Inode(ino, _) => ino.meta().size as i64,
             Kind::Null | Kind::Zero | Kind::Random => 0,
@@ -1916,8 +1931,10 @@ impl Drop for OpenFile {
             Kind::Ops(o) => o.release(),
             Kind::PidFd(pid) => crate::pidfd::closed(*pid),
             Kind::Inode(ino, path) => {
-                let ev = if self.writable() { crate::vfs::notify::IN_CLOSE_WRITE } else { crate::vfs::notify::IN_CLOSE_NOWRITE };
-                crate::vfs::notify::file_event(path, ino, ev);
+                if !self.nonotify {
+                    let ev = if self.writable() { crate::vfs::notify::IN_CLOSE_WRITE } else { crate::vfs::notify::IN_CLOSE_NOWRITE };
+                    crate::vfs::notify::file_event(path, ino, ev);
+                }
                 ino.released();
             }
             Kind::PipeRead(p) => {
