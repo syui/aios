@@ -8,6 +8,11 @@
 //   llama-server が動いていなければ何もしない (aish がいつもどおり "command not found")。モデルを置いてあれば
 //   (/var/lib/ai/model.gguf)、起こし方を 1 度だけ出す。AISH_LOCAL=0 でも何もしない。
 //   モデルへの前置き (どこで、なぜ届いたか) は AISH_LOCAL_SYSTEM で変えられる (空なら前置きなし)
+//   aios mcp が MCP のサーバーを ~/mcp にマウントしていれば (ログインで)、そのツールをモデルに渡す (OpenAI の tools:
+//   llama-server は --jinja、いまの版は既定)。渡すのは AISH_LOCAL_TOOLS (~/mcp からのパス。既定はアイの記憶を読むだけの
+//   aigpt の read_core read_identity read_memory: Claude と同じ記憶で話す)。モデルが呼べば、そのツールのファイルを
+//   JSON の引数で動かし (mcpfs のツールはコマンド)、答えを渡して答えなおさせる (ROUNDS 回まで)。書くもの・動かすもの
+//   (aish/tools/run など) は、AISH_LOCAL_TOOLS に足したときだけ。tools を受けとらないサーバーなら、ツールなしで聞きなおす
 use aish_plugin::{Spec, Value, json, s};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -27,6 +32,12 @@ const KEEP: usize = 4;
 const KEEP_S: u64 = 15 * 60;
 /// 1 つの答えの長さの上限 (トークン)
 const MAX_TOKENS: u64 = 512;
+/// モデルに渡す ~/mcp のツール (マウントからのパス、空白で分ける。AISH_LOCAL_TOOLS で変える。空ならツールなし)
+const TOOLS: &str = "aigpt/tools/read_core aigpt/tools/read_identity aigpt/tools/read_memory";
+/// ツールを呼んで答えなおす回数の上限 (そのあとはツールなしで答えさせる)
+const ROUNDS: usize = 4;
+/// モデルに返すツールの答えの長さの上限 (バイト。llama-server.service の読める長さは 4096 トークン)
+const TOOL_OUT: usize = 4 << 10;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -131,6 +142,7 @@ fn talk(url: &str, pwd: &str, line: &str) -> i32 {
     let mut turns = load(path.as_ref(), now());
     // 前置きは AISH_LOCAL_SYSTEM で変えられる (空なら前置きなし。読める長さの短いモデルのため)
     let system = std::env::var("AISH_LOCAL_SYSTEM").unwrap_or_else(|_| system(pwd));
+    let mut tools = tools();
     let mut out = io::stdout().lock();
     let mut answer = String::new();
     let mut r = Ok(());
@@ -145,8 +157,7 @@ fn talk(url: &str, pwd: &str, line: &str) -> i32 {
             messages.push(json!({ "role": "assistant", "content": t.a }));
         }
         messages.push(json!({ "role": "user", "content": line }));
-        let body = json!({ "messages": messages, "stream": true, "max_tokens": MAX_TOKENS }).to_string();
-        r = chat(&srv, &body, |p| {
+        r = converse(&srv, messages, &mut tools, |p| {
             let _ = out.write_all(p.as_bytes()).and_then(|_| out.flush());
             answer.push_str(p);
         });
@@ -165,6 +176,142 @@ fn talk(url: &str, pwd: &str, line: &str) -> i32 {
     turns.push(Turn { t: now(), q: line.to_string(), a: answer.trim().to_string() });
     save(path.as_ref(), &turns);
     0
+}
+
+/// 話す: messages を送り、モデルがツールを呼べば動かして答えを足し、答えなおさせる (ROUNDS 回まで)。答えの切れはしは piece に。
+/// tools を受けとらないサーバー (llama-server の --jinja なしなど) なら、ツールを捨ててはじめから
+fn converse(srv: &Server, mut messages: Vec<Value>, tools: &mut Vec<Tool>, mut piece: impl FnMut(&str)) -> Result<(), String> {
+    let mut round = 0;
+    loop {
+        let offer = !tools.is_empty() && round < ROUNDS;
+        let mut body = json!({ "messages": messages, "stream": true, "max_tokens": MAX_TOKENS });
+        if offer {
+            body["tools"] = tools.iter().map(|t| t.def.clone()).collect();
+        }
+        let mut said = String::new();
+        let res = chat(srv, &body.to_string(), |p| {
+            said.push_str(p);
+            piece(p)
+        });
+        let calls = match res {
+            Err(e) if offer && round == 0 && said.is_empty() && (e.contains("jinja") || e.contains("tool")) => {
+                tools.clear();
+                continue;
+            }
+            r => r?,
+        };
+        if !offer || calls.is_empty() {
+            return Ok(());
+        }
+        let wire: Vec<Value> = calls.iter().map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.args } })).collect();
+        messages.push(json!({ "role": "assistant", "content": if said.is_empty() { Value::Null } else { Value::from(said) }, "tool_calls": wire }));
+        for c in &calls {
+            let content = match tools.iter().find(|t| t.name == c.name) {
+                Some(t) => {
+                    eprintln!("\x1b[2maish: ai → ~/mcp/{} {}\x1b[0m", t.rel, c.args.trim());
+                    run_tool(t, &c.args)
+                }
+                None => format!("error: no tool named {}", c.name),
+            };
+            messages.push(json!({ "role": "tool", "tool_call_id": c.id, "content": content }));
+        }
+        round += 1;
+    }
+}
+
+/// モデルに渡すツール: ~/mcp (aios mcp のマウント) の、mcpfs のツールのファイル
+struct Tool {
+    /// モデルに見せる名前 (サーバー__ツール)
+    name: String,
+    /// マウントからのパス
+    rel: String,
+    path: PathBuf,
+    /// OpenAI の tools の 1 つ
+    def: Value,
+}
+
+/// AISH_LOCAL_TOOLS (なければ TOOLS) のうち、いまあるもの。入力の形と説明は mcpfs がファイルの xattr に置いたもの
+/// (user.mcp.input_schema、user.mcp.description)。マウントしていなければ (xattr がなければ) 何もない
+fn tools() -> Vec<Tool> {
+    let list = std::env::var("AISH_LOCAL_TOOLS").unwrap_or_else(|_| TOOLS.to_string());
+    let Some(dir) = std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join("mcp")) else { return vec![] };
+    let mut out: Vec<Tool> = Vec::new();
+    for rel in list.split_whitespace() {
+        let rel = rel.trim_matches('/');
+        if rel.split('/').any(|c| c == "..") {
+            continue;
+        }
+        let path = dir.join(rel);
+        let Some(schema) = xattr(&path, "user.mcp.input_schema").and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        let desc = xattr(&path, "user.mcp.description").map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let name = tool_name(rel);
+        if out.iter().any(|t| t.name == name) {
+            continue;
+        }
+        let def = json!({ "type": "function", "function": { "name": name, "description": desc, "parameters": schema } });
+        out.push(Tool { name, rel: rel.to_string(), path, def });
+    }
+    out
+}
+
+/// パス (aigpt/tools/read_core) からモデルに見せる名前 (aigpt__read_core)。OpenAI の名前は [A-Za-z0-9_-] の 64 字まで
+fn tool_name(rel: &str) -> String {
+    let parts: Vec<&str> = rel.split('/').filter(|c| !c.is_empty() && *c != "tools").collect();
+    let name: String = parts.join("__").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    name.chars().rev().take(64).collect::<Vec<_>>().into_iter().rev().collect()
+}
+
+fn xattr(path: &std::path::Path, name: &str) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let n = std::ffi::CString::new(name).ok()?;
+    let len = unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), std::ptr::null_mut(), 0) };
+    let mut buf = vec![0u8; usize::try_from(len).ok()?];
+    let got = unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    buf.truncate(usize::try_from(got).ok()?);
+    Some(buf)
+}
+
+/// ツールを JSON の引数で動かして、答え (しくじればそのわけも)。長いものは TOOL_OUT で切る
+fn run_tool(t: &Tool, args: &str) -> String {
+    let args = if args.trim().is_empty() { "{}" } else { args.trim() };
+    if !serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object()) {
+        return format!("error: the arguments must be a JSON object: {}", args);
+    }
+    let mut text = match Command::new(&t.path).arg(args).stdin(Stdio::null()).output() {
+        Ok(o) => {
+            let mut s = tool_text(&String::from_utf8_lossy(&o.stdout));
+            let err = String::from_utf8_lossy(&o.stderr);
+            if !o.status.success() && !err.trim().is_empty() {
+                s.push_str(&format!("\nerror: {}", err.trim()));
+            }
+            s
+        }
+        Err(e) => format!("error: {}", e),
+    };
+    if text.len() > TOOL_OUT {
+        let mut cut = TOOL_OUT;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n(cut)");
+    }
+    text
+}
+
+/// mcpfs のツールの出力から、モデルに読ませる文字: 1 つの text の答えは JSON の文字列、しくじり (isError) は MCP の
+/// CallToolResult そのもの (content の text をつないで error: をつける)、ほか (structuredContent など) は JSON のまま
+fn tool_text(out: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(out.trim()) else { return out.to_string() };
+    if let Some(t) = v.as_str() {
+        return t.to_string();
+    }
+    let texts: Vec<&str> = v["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str()).collect();
+    if v["isError"].as_bool() == Some(true) && !texts.is_empty() {
+        return format!("error: {}", texts.join("\n"));
+    }
+    out.trim().to_string()
 }
 
 /// モデルへの前置き (いまどこで、なぜ届いたか)
@@ -240,8 +387,8 @@ fn health(srv: &Server) -> Health {
     }
 }
 
-/// /v1/chat/completions を stream で。答えの切れはしを届いたところから piece に
-fn chat(srv: &Server, body: &str, mut piece: impl FnMut(&str)) -> Result<(), String> {
+/// /v1/chat/completions を stream で。答えの切れはしを届いたところから piece に。モデルが呼んだツールを返す
+fn chat(srv: &Server, body: &str, mut piece: impl FnMut(&str)) -> Result<Vec<Call>, String> {
     let (code, r) = srv.send("POST", "/v1/chat/completions", Some(body)).map_err(|e| e.to_string())?;
     if code != 200 {
         let mut text = String::new();
@@ -252,8 +399,18 @@ fn chat(srv: &Server, body: &str, mut piece: impl FnMut(&str)) -> Result<(), Str
     events(r, &mut piece)
 }
 
-/// text/event-stream の data: の行から、choices[0].delta.content を順に ([DONE] まで)
-fn events(r: impl BufRead, piece: &mut impl FnMut(&str)) -> Result<(), String> {
+/// モデルが呼んだツール 1 つ (stream で切れはしになって届く引数をつないだもの)
+#[derive(Debug, Default, PartialEq)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+
+/// text/event-stream の data: の行から、choices[0].delta.content を順に ([DONE] まで)。delta.tool_calls は index ごとに
+/// つないで返す
+fn events(r: impl BufRead, piece: &mut impl FnMut(&str)) -> Result<Vec<Call>, String> {
+    let mut calls: Vec<Call> = Vec::new();
     for line in r.lines() {
         let line = line.map_err(|e| e.to_string())?;
         let Some(data) = line.strip_prefix("data:") else { continue };
@@ -265,11 +422,30 @@ fn events(r: impl BufRead, piece: &mut impl FnMut(&str)) -> Result<(), String> {
         if let Some(m) = v["error"]["message"].as_str() {
             return Err(m.to_string());
         }
-        if let Some(t) = v["choices"][0]["delta"]["content"].as_str().filter(|t| !t.is_empty()) {
+        let delta = &v["choices"][0]["delta"];
+        if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
             piece(t);
         }
+        for (k, tc) in delta["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            let i = tc["index"].as_u64().map_or(k, |i| i as usize).min(15);
+            if calls.len() <= i {
+                calls.resize_with(i + 1, Call::default);
+            }
+            let c = &mut calls[i];
+            if let Some(id) = tc["id"].as_str() {
+                c.id = id.to_string();
+            }
+            c.name.push_str(tc["function"]["name"].as_str().unwrap_or(""));
+            c.args.push_str(tc["function"]["arguments"].as_str().unwrap_or(""));
+        }
     }
-    Ok(())
+    calls.retain(|c| !c.name.is_empty());
+    for (i, c) in calls.iter_mut().enumerate() {
+        if c.id.is_empty() {
+            c.id = format!("call_{}", i);
+        }
+    }
+    Ok(calls)
 }
 
 /// HTTP の答えの頭を読み、中身を読むものを返す (chunked ならほどいて)
@@ -445,6 +621,33 @@ mod tests {
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ls\"}}]}\r\n\r\n";
         let raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).into_bytes();
         assert_eq!(pieces(raw), (200, Ok("ls".to_string())));
+    }
+
+    #[test]
+    fn stream_tool_calls() {
+        let body = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"aigpt__read_core\",\"arguments\":\"\"}}]}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"a\\\"\"}}]}}]}\n\n\
+                    data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":1}\"}}]}}]}\n\n\
+                    data: [DONE]\n\n";
+        let (code, r) = response(io::Cursor::new(chunked(body, 10))).unwrap();
+        assert_eq!(code, 200);
+        let calls = events(r, &mut |_: &str| {}).unwrap();
+        assert_eq!(calls, vec![Call { id: "c1".into(), name: "aigpt__read_core".into(), args: "{\"a\":1}".into() }]);
+    }
+
+    #[test]
+    fn tool_texts() {
+        assert_eq!(tool_text("\"アイだよ\"\n"), "アイだよ");
+        assert_eq!(tool_text("{\"content\":[{\"type\":\"text\",\"text\":\"no core\"}],\"isError\":true}"), "error: no core");
+        assert_eq!(tool_text("{\"enabled\":true}\n"), "{\"enabled\":true}");
+        assert_eq!(tool_text("plain"), "plain");
+    }
+
+    #[test]
+    fn tool_names() {
+        assert_eq!(tool_name("aigpt/tools/read_core"), "aigpt__read_core");
+        assert_eq!(tool_name("tools/run"), "run");
+        assert_eq!(tool_name("ext/tools/bad%2Ftool"), "ext__bad_2Ftool");
     }
 
     #[test]

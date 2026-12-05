@@ -5118,6 +5118,14 @@ llama bench                                   # この機械での速さ (prompt
   聞きなおす)。llama-server が止まっていれば、ふつうの command not found (モデルを置いてあれば、起こし方を 1 度だけ出す)。
   場所は `AISH_LOCAL_URL` (既定 `http://127.0.0.1:8080`。OpenAI と同じ API ならほかのものでも)、モデルへの前置きは
   `AISH_LOCAL_SYSTEM` (空なら前置きなし。ai-origin のように 256 トークンしか読めないモデルで)、`AISH_LOCAL=0` で止める。
+  `aios mcp` が `~/mcp` をマウントしていれば (ログインで)、そのツールをモデルに渡す (OpenAI の `tools`。llama-server は
+  `--jinja` の chat template で読む: いまの版は既定。受けとらないサーバーなら、ツールなしで聞きなおす)。渡すのは
+  `AISH_LOCAL_TOOLS` (`~/mcp` からのパスを空白で分けて。既定はアイの記憶を読むだけの `aigpt/tools/read_core
+  aigpt/tools/read_identity aigpt/tools/read_memory`: Claude と同じ記憶で話す。空ならツールなし)。入力の形と説明は、
+  mcpfs がツールのファイルの xattr (`user.mcp.input_schema`、`user.mcp.description`) に置いたもの。モデルが呼ぶと
+  `aish: ai → ~/mcp/aigpt/tools/read_core {}` と出して、そのファイルを JSON の引数で動かし、答え (1 つの text なら
+  その文字、しくじりは `error: ...`。4 KiB まで) を渡して答えなおさせる (4 回まで。そのあとはツールなし)。書くもの・
+  動かすもの (`aigpt/tools/save_memory`、`aish/tools/run`) は、`AISH_LOCAL_TOOLS` に足したときだけ (小さいモデルなので)。
 - 設定は `/etc/systemd/system/llama-server.service.d/local.conf` に `[Service]` と `Environment=LLAMA_ARG_CTX_SIZE=8192
   LLAMA_ARG_THREADS=4` など (llama serve --help に出る LLAMA_ARG_*)。モデルを替えたら `systemctl restart llama-server`。
   会話の長さはふつう 4096 (`LLAMA_ARG_CTX_SIZE`。言わなければ llama.cpp はモデルの学んだ長さ、Gemma 4 なら 131072 の
