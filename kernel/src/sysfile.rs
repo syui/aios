@@ -3567,14 +3567,15 @@ fn ms_attrs(flags: u64) -> u32 {
     a
 }
 
-/// mount(source, target, fstype, flags, data): tmpfs、proc、sysfs、bind (MS_BIND、ディレクトリとファイル)、移す (MS_MOVE)。
-/// 伝わり方 (MS_PRIVATE など) は、aios ではいつも private なので何もしない。MS_RDONLY で読むだけ
+/// mount(source, target, fstype, flags, data): tmpfs、proc、sysfs、bind (MS_BIND、ディレクトリとファイル。MS_REC なら下の
+/// マウントも)、移す (MS_MOVE)。伝わり方 (MS_PRIVATE など) は、aios ではいつも private なので何もしない。MS_RDONLY で読むだけ
 /// (MS_REMOUNT で付けなおせる)。MS_NOSUID、MS_NODEV、MS_NOEXEC、atime のものはマウントの印に (vfs::ATTR_*)
 pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize) -> R {
     const MS_RDONLY: u64 = 1;
     const MS_REMOUNT: u64 = 32;
     const MS_BIND: u64 = 4096;
     const MS_MOVE: u64 = 8192;
+    const MS_REC: u64 = 1 << 14;
     const MS_PROPAGATION: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
     let cwd = proc::current().files().cwd.clone();
     let target = user_str(targetp)?;
@@ -3615,7 +3616,7 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
         if s.meta().is_dir() != dir.meta().is_dir() {
             return Err(-ENOTDIR);
         }
-        vfs::mount_bind(&full, s, &sfull, flags & MS_RDONLY != 0, ms_attrs(flags))?;
+        vfs::mount_bind(&full, s, &sfull, flags & MS_RDONLY != 0, ms_attrs(flags), flags & MS_REC != 0)?;
         return Ok(0);
     }
     if !dir.meta().is_dir() {

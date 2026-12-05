@@ -9,7 +9,8 @@
 //   ACCESS_PERM、閉じるとき: #! のスクリプト、ELF でないもの、AT_EXECVE_CHECK、O_CLOEXEC の口との順は inotify で)。
 //   O_TMPFILE で開いたもの (OPEN_PERM、OPEN、名前 #番号、linkat のあと)。
 //   FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID: 作る、
-//   消す、名前を変える (FAN_RENAME)、属性、DELETE_SELF、MOVE_SELF、親と名前、まとめかた、ファイルシステムの印)
+//   消す、名前を変える (FAN_RENAME)、属性、DELETE_SELF、MOVE_SELF、親と名前、まとめかた、ファイルシステムの印)。
+//   マウントの知らせ (FAN_REPORT_MNT と FAN_MARK_MNTNS: mount、bind、rbind、move、umount、lazy umount、ほかの namespace)
 // 出すのは決まった行だけ (inode の番号や pid はそのまま出さない)。引数はためすディレクトリ (それぞれ同じことをする)
 #define _GNU_SOURCE
 #include <errno.h>
@@ -21,6 +22,8 @@
 #include <string.h>
 #include <sys/fanotify.h>
 #include <sys/inotify.h>
+#include <sys/mount.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -44,6 +47,15 @@
 #endif
 #ifndef FAN_MNT_ATTACH
 #define FAN_MNT_ATTACH 0x01000000
+#endif
+#ifndef FAN_MNT_DETACH
+#define FAN_MNT_DETACH 0x02000000
+#endif
+#ifndef FAN_EVENT_INFO_TYPE_MNT
+#define FAN_EVENT_INFO_TYPE_MNT 7
+#endif
+#ifndef STATX_MNT_ID_UNIQUE
+#define STATX_MNT_ID_UNIQUE 0x00004000U
 #endif
 #ifndef FAN_RENAME
 #define FAN_RENAME 0x10000000
@@ -94,7 +106,7 @@ static void maskstr(char *o, size_t n, uint64_t m) {
         {FAN_CREATE, "CREATE"}, {FAN_DELETE, "DELETE"}, {FAN_DELETE_SELF, "DELETE_SELF"}, {FAN_MOVE_SELF, "MOVE_SELF"},
         {FAN_OPEN_EXEC, "OPEN_EXEC"}, {FAN_Q_OVERFLOW, "Q_OVERFLOW"}, {FAN_OPEN_PERM, "OPEN_PERM"},
         {FAN_ACCESS_PERM, "ACCESS_PERM"}, {FAN_OPEN_EXEC_PERM, "OPEN_EXEC_PERM"}, {FAN_EVENT_ON_CHILD, "ON_CHILD"},
-        {FAN_RENAME, "RENAME"}, {FAN_ONDIR, "ONDIR"},
+        {FAN_RENAME, "RENAME"}, {FAN_ONDIR, "ONDIR"}, {FAN_MNT_ATTACH, "MNT_ATTACH"}, {FAN_MNT_DETACH, "MNT_DETACH"},
     };
     o[0] = 0;
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
@@ -252,6 +264,8 @@ static void fdinfo(int fan, const char *label) {
                 kind = "inode";
             else if (!strncmp(t, "mnt_id:", 7))
                 kind = "mount";
+            else if (!strncmp(t, "mnt_ns:", 7))
+                kind = "mntns";
             else if (!strncmp(t, "sdev:", 5)) {
                 if (!strcmp(kind, "?"))
                     kind = "sb";
@@ -1436,6 +1450,168 @@ static void fids(void) {
     close(fan);
 }
 
+// マウントの知らせ (FAN_REPORT_MNT と FAN_MARK_MNTNS: Linux の mnt_notify の fsnotify_mnt_attach / detach / move)。
+// 新しいマウントの namespace の子でする (ほかのマウントがまざらないように)。番号はマウントしたところの statx の
+// STATX_MNT_ID_UNIQUE とくらべて名前で出す
+static struct {
+    uint64_t id;
+    char name[16];
+} mnts[16];
+static int nmnts;
+
+static void mnt_know(const char *p, const char *name) {
+    struct statx st;
+    if (statx(AT_FDCWD, p, 0, STATX_MNT_ID_UNIQUE, &st) == 0 && nmnts < 16) {
+        // マウントでないところ (上のマウントと同じ番号) は名前をつけない
+        for (int i = 0; i < nmnts; i++)
+            if (mnts[i].id == st.stx_mnt_id)
+                return;
+        mnts[nmnts].id = st.stx_mnt_id;
+        snprintf(mnts[nmnts].name, sizeof mnts[nmnts].name, "%s", name);
+        nmnts++;
+    }
+}
+
+static void mnt_drain(int fan, const char *label) {
+    char buf[4096], out[2000];
+    out[0] = 0;
+    ssize_t n;
+    while ((n = read(fan, buf, sizeof buf)) > 0) {
+        struct fanotify_event_metadata *m = (void *)buf;
+        for (; FAN_EVENT_OK(m, n); m = FAN_EVENT_NEXT(m, n)) {
+            char ms[100];
+            maskstr(ms, sizeof ms, m->mask);
+            snprintf(out + strlen(out), sizeof out - strlen(out), "%s[%s %s fd=%d len=%u", out[0] ? " " : "", ms,
+                     m->pid == getpid() ? "self" : m->pid == 0 ? "0" : "other", m->fd, m->event_len);
+            for (char *p = (char *)m + m->metadata_len; p + 4 <= (char *)m + m->event_len;) {
+                struct fanotify_event_info_header *h = (void *)p;
+                const char *who = "?";
+                if (h->info_type == FAN_EVENT_INFO_TYPE_MNT && h->len >= 16) {
+                    uint64_t id;
+                    memcpy(&id, p + 8, 8);
+                    for (int i = 0; i < nmnts; i++)
+                        if (mnts[i].id == id)
+                            who = mnts[i].name;
+                }
+                snprintf(out + strlen(out), sizeof out - strlen(out), " info %u len %u %s", h->info_type, h->len, who);
+                if (!h->len)
+                    break;
+                p += h->len;
+            }
+            snprintf(out + strlen(out), sizeof out - strlen(out), "]");
+        }
+    }
+    printf("%s: %s\n", label, out[0] ? out : "none");
+}
+
+static void mnt_child(void) {
+    char m1[300], m2[300], m3[300], m4[300], m5[300], sub[300], p[300];
+    path(m1, "m1");
+    path(m2, "m2");
+    path(m3, "m3");
+    path(m4, "m4");
+    path(m5, "m5");
+    snprintf(sub, sizeof sub, "%s/sub", m1);
+    printf("unshare mnt: %s\n", err(unshare(CLONE_NEWNS)));
+    printf("make private: %s\n", err(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)));
+    printf("init mnt|content: %s\n", err(fan_init(FAN_CLASS_CONTENT | FAN_REPORT_MNT, O_RDONLY)));
+    printf("init mnt|fid: %s\n", err(fan_init(FAN_REPORT_MNT | FAN_REPORT_FID, O_RDONLY)));
+    printf("init mnt|fd_error: %s\n", err(fan_init(FAN_REPORT_MNT | FAN_REPORT_FD_ERROR, O_RDONLY)));
+    int fan = fan_init(FAN_CLASS_NOTIF | FAN_REPORT_MNT | FAN_NONBLOCK, O_RDONLY);
+    printf("init mnt: %s\n", fan >= 0 ? "ok" : err(fan));
+    int ns = open("/proc/self/ns/mnt", O_RDONLY);
+    printf("mark inode on mnt group: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN, AT_FDCWD, dir)));
+    printf("mark mntns open: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MNTNS, FAN_OPEN, ns, NULL)));
+    printf("mark mntns on dir: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MNTNS, FAN_MNT_ATTACH, AT_FDCWD, dir)));
+    printf("mark mntns ondir: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MNTNS, FAN_MNT_ATTACH | FAN_ONDIR, ns, NULL)));
+    printf("mark mntns attach: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MNTNS, FAN_MNT_ATTACH, ns, NULL)));
+    fdinfo(fan, "fdinfo mnt");
+    printf("mark mntns detach: %s\n", err(fan_mark(fan, FAN_MARK_ADD | FAN_MARK_MNTNS, FAN_MNT_DETACH, ns, NULL)));
+    fdinfo(fan, "fdinfo mnt both");
+    mkdir(m1, 0755);
+    mkdir(m2, 0755);
+    mkdir(m3, 0755);
+    mkdir(m4, 0755);
+    mkdir(m5, 0755);
+    printf("mount m1: %s\n", err(mount("none", m1, "tmpfs", 0, NULL)));
+    mnt_know(m1, "m1");
+    mnt_drain(fan, "mnt: mount");
+    printf("bind m2: %s\n", err(mount(m1, m2, NULL, MS_BIND, NULL)));
+    mnt_know(m2, "m2");
+    mnt_drain(fan, "mnt: bind");
+    mkdir(sub, 0755);
+    printf("mount sub: %s\n", err(mount("none", sub, "tmpfs", 0, NULL)));
+    mnt_know(sub, "sub");
+    mnt_drain(fan, "mnt: sub");
+    printf("rbind m3: %s\n", err(mount(m1, m3, NULL, MS_BIND | MS_REC, NULL)));
+    mnt_know(m3, "m3");
+    snprintf(p, sizeof p, "%s/sub", m3);
+    mnt_know(p, "m3/sub");
+    mnt_drain(fan, "mnt: rbind");
+    printf("move m2 m4: %s\n", err(mount(m2, m4, NULL, MS_MOVE, NULL)));
+    mnt_drain(fan, "mnt: move");
+    printf("umount m4: %s\n", err(umount2(m4, 0)));
+    mnt_drain(fan, "mnt: umount");
+    printf("lazy umount m3: %s\n", err(umount2(m3, MNT_DETACH)));
+    mnt_drain(fan, "mnt: lazy umount");
+    // bind (MS_REC なし) は下のマウント (sub) をつれていかない
+    printf("bind m5: %s\n", err(mount(m1, m5, NULL, MS_BIND, NULL)));
+    mnt_know(m5, "m5");
+    mnt_drain(fan, "mnt: bind tree");
+    // 読まないうちのものはまとめない (つけて外す)
+    char y[300];
+    snprintf(y, sizeof y, "%s/y", m1);
+    mkdir(y, 0755);
+    printf("mount y: %s\n", err(mount("none", y, "tmpfs", 0, NULL)));
+    mnt_know(y, "y");
+    printf("umount y: %s\n", err(umount2(y, 0)));
+    mnt_drain(fan, "mnt: mount and umount");
+    // ほかの namespace (子が unshare したもの) のマウントは知らせない。unshare で写したものも
+    pid_t c = fork();
+    if (c == 0) {
+        close(fan);
+        unshare(CLONE_NEWNS);
+        umount2(sub, 0);
+        mkdir(y, 0755);
+        mount("none", y, "tmpfs", 0, NULL);
+        _exit(0);
+    }
+    child_done(c, "other ns child");
+    mnt_drain(fan, "mnt: other ns");
+    printf("mark remove: %s\n", err(fan_mark(fan, FAN_MARK_REMOVE | FAN_MARK_MNTNS, FAN_MNT_ATTACH | FAN_MNT_DETACH, ns, NULL)));
+    printf("umount sub: %s\n", err(umount2(sub, 0)));
+    mnt_drain(fan, "mnt: after remove");
+    close(fan);
+    // root でない人: init はできるが、印は EPERM
+    c = fork();
+    if (c == 0) {
+        setgid(65534);
+        setuid(65534);
+        int g = fan_init(FAN_CLASS_NOTIF | FAN_REPORT_MNT, O_RDONLY);
+        printf("unpriv init mnt: %s\n", g >= 0 ? "ok" : err(g));
+        printf("unpriv mark mntns: %s\n", err(fan_mark(g, FAN_MARK_ADD | FAN_MARK_MNTNS, FAN_MNT_ATTACH, ns, NULL)));
+        _exit(0);
+    }
+    child_done(c, "unpriv child");
+    close(ns);
+}
+
+static void mnts_test(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        mnt_child();
+        fflush(stdout);
+        _exit(0);
+    }
+    child_done(c, "mnt child");
+    char p[300];
+    const char *names[] = {"m1", "m2", "m3", "m4", "m5"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        path(p, names[i]);
+        rmdir(p);
+    }
+}
+
 int main(int argc, char **argv) {
     // exec のテストで写したもの: --noop はすぐ終わる。--wait は動いたと 1 に書いて、0 が読めるまで待つ。--exec PROG FILE
     // は FILE を O_CLOEXEC で開いてから PROG を exec する
@@ -1463,6 +1639,7 @@ int main(int argc, char **argv) {
         events();
         perms(self);
         fids();
+        mnts_test();
         char p[300];
         path(p, "e-file");
         unlink(p);

@@ -14,7 +14,12 @@
 // FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID: root でなくても作れる) は fd のかわりに、ファイル
 // システムの f_fsid とファイルハンドル (と、入っているディレクトリのハンドルと名前) を知らせる。fd を渡せないできごと
 // (作る、消す、名前を変える、属性、DELETE_SELF、MOVE_SELF) もこれで: vfs::notify の entry_event、rename_event、
-// dentry_event、self_event、gone から。FAN_PRE_ACCESS とマウントの知らせ (FAN_REPORT_MNT) はまだ
+// dentry_event、self_event、gone から。
+//
+// マウントの知らせ (FAN_REPORT_MNT: Linux 6.14 から) のグループは、マウントの namespace に印 (FAN_MARK_MNTNS、
+// /proc/PID/ns/mnt の fd) を置いて、その中でマウントがついた・外れた (FAN_MNT_ATTACH、FAN_MNT_DETACH、動かしたものは両方)
+// を、fd なしでマウントの番号 (statx の STATX_MNT_ID_UNIQUE のもの) の情報つきで受けとる (vfs::notify::mnt から。
+// まとめない)。FAN_PRE_ACCESS はまだ
 use crate::cell::Bkl;
 use crate::file::{self, Kind};
 use crate::proc;
@@ -141,6 +146,9 @@ const META_LEN: usize = 24;
 /// FAN_REPORT_PIDFD の情報 (struct fanotify_event_info_pidfd: 種類 4、大きさ 8、pidfd) の大きさ
 const PIDFD_INFO_LEN: usize = 8;
 const FAN_EVENT_INFO_TYPE_PIDFD: u8 = 4;
+/// マウントのできごとの情報 (struct fanotify_event_info_mnt: 種類 7、大きさ 16、マウントの番号 (u64)) の大きさ
+const MNT_INFO_LEN: usize = 16;
+const FAN_EVENT_INFO_TYPE_MNT: u8 = 7;
 /// pidfd を作れなかった: プロセスがもういない (FAN_NOPIDFD) か、ほかのわけ (FAN_EPIDFD)
 const FAN_NOPIDFD: i32 = -1;
 /// FID の情報の種類 (struct fanotify_event_info_header の info_type)
@@ -179,6 +187,8 @@ enum Obj {
     Mount(u64),
     /// ファイルシステム (InodeRef::id の .0)
     Sb(usize),
+    /// マウントの namespace (inode の番号。マウントの知らせのグループ)
+    MntNs(u64),
 }
 
 struct Mark {
@@ -201,6 +211,7 @@ struct Event {
     pid: u32,
     /// そのファイル (inode と開いたときのパス) とマウント。FAN_Q_OVERFLOW は None
     obj: Option<(InodeRef, String)>,
+    /// マウントの番号 (マウントのできごと (MOUNT_EVENTS) は知らせる番号: vfs::unique_mnt_id のもの)
     mnt: u64,
     /// 許しを待つできごとなら、待っているプロセスと分けあう答え
     perm: Option<Rc<Perm>>,
@@ -416,10 +427,6 @@ pub fn init(flags: u32, event_f_flags: u32) -> Result<i64, i64> {
     if fid_mode & FAN_REPORT_TARGET_FID != 0 && (fid_mode & FAN_REPORT_NAME == 0 || fid_mode & FAN_REPORT_FID == 0) {
         return Err(crate::why::inval());
     }
-    // まだ作っていないもの: マウントの知らせ
-    if flags & FAN_REPORT_MNT != 0 {
-        return Err(crate::why::inval());
-    }
     let euid = cred.euid;
     let l = list();
     l.retain(|w| w.strong_count() > 0);
@@ -551,7 +558,7 @@ pub fn mark(fd: i32, flags: u32, mask64: u64, dfd: i32, pathp: usize) -> Result<
         let b = g.borrow();
         (b.flags, b.unpriv, b.class)
     };
-    // マウントの知らせはマウントの namespace の印で (まだ作っていない)
+    // マウントの知らせはマウントの namespace の印で
     if gflags & FAN_REPORT_MNT != 0 {
         if mask & !MOUNT_EVENTS != 0 || mtype != FAN_MARK_MNTNS {
             return Err(crate::why::inval());
@@ -627,6 +634,8 @@ pub fn mark(fd: i32, flags: u32, mask64: u64, dfd: i32, pathp: usize) -> Result<
         (0, Some((i, _))) => Obj::Inode(i.id()),
         (0, None) => Obj::Inode((usize::MAX, other.0)),
         (FAN_MARK_MOUNT, Some((_, p))) => Obj::Mount(vfs::mount_of(p.trim_start_matches('/')).0),
+        // マウントの namespace の印は nsfs のもの (/proc/PID/ns/mnt) に。ほかは EINVAL (Linux の mnt_ns_from_dentry)
+        (FAN_MARK_MNTNS, Some((i, _))) => Obj::MntNs(crate::ns::mnt_ns_of(i).ok_or_else(crate::why::inval)?.id),
         (_, Some((i, _))) => Obj::Sb(i.id().0),
         _ => return Err(crate::why::inval()),
     };
@@ -763,7 +772,10 @@ fn flush(g: &GroupRef, mtype: u32) {
     let mut b = g.borrow_mut();
     let class = b.class;
     b.marks.retain(|m| {
-        let keep = !matches!((mtype, m.obj), (0, Obj::Inode(_)) | (FAN_MARK_MOUNT, Obj::Mount(_)) | (FAN_MARK_FILESYSTEM, Obj::Sb(_)));
+        let keep = !matches!(
+            (mtype, m.obj),
+            (0, Obj::Inode(_)) | (FAN_MARK_MOUNT, Obj::Mount(_)) | (FAN_MARK_FILESYSTEM, Obj::Sb(_)) | (FAN_MARK_MNTNS, Obj::MntNs(_))
+        );
         if !keep {
             count(calc_mask(m), false);
             mark_count(class, false);
@@ -1298,7 +1310,7 @@ fn fid_rec_len(fh: &Fh, name: &str) -> usize {
 /// できごと 1 つを読むときの長さ (Linux の fanotify_event_len)
 fn event_len(gflags: u32, e: &Event) -> usize {
     let fid = e.fid.as_ref().map_or(0, |f| fid_recs(gflags & FID_BITS, e.mask, &f.info).iter().map(|(_, fh, n)| fid_rec_len(fh, n)).sum());
-    META_LEN + fid + if gflags & FAN_REPORT_PIDFD != 0 { PIDFD_INFO_LEN } else { 0 }
+    META_LEN + fid + if gflags & FAN_REPORT_PIDFD != 0 { PIDFD_INFO_LEN } else { 0 } + if e.mask & MOUNT_EVENTS != 0 { MNT_INFO_LEN } else { 0 }
 }
 
 /// 開いたファイルのパスのできごとを FID のグループへ: 入っているディレクトリと名前をつける。mount ならマウントの印も
@@ -1555,6 +1567,15 @@ pub fn read(g: &GroupRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> 
             r[2..4].copy_from_slice(&(PIDFD_INFO_LEN as u16).to_le_bytes());
             r[4..8].copy_from_slice(&pidfd.to_le_bytes());
             dst[at..at + PIDFD_INFO_LEN].copy_from_slice(&r);
+            at += PIDFD_INFO_LEN;
+        }
+        // マウントのできごとは、そのマウントの番号 (Linux の copy_mnt_info_to_user: pidfd のあと)
+        if e.mask & MOUNT_EVENTS != 0 {
+            let mut r = [0u8; MNT_INFO_LEN];
+            r[0] = FAN_EVENT_INFO_TYPE_MNT;
+            r[2..4].copy_from_slice(&(MNT_INFO_LEN as u16).to_le_bytes());
+            r[8..16].copy_from_slice(&e.mnt.to_le_bytes());
+            dst[at..at + MNT_INFO_LEN].copy_from_slice(&r);
         }
         off += len;
     }
@@ -1648,6 +1669,7 @@ pub fn fdinfo(g: &GroupRef) -> String {
                 let (ma, mi) = vfs::fs_dev(fs);
                 s.push_str(&alloc::format!("fanotify sdev:{:x} mflags:{:x} mask:{:x} ignored_mask:{:x}\n", ma << 20 | mi, mf, m.mask, m.ignore));
             }
+            Obj::MntNs(ns) => s.push_str(&alloc::format!("fanotify mnt_ns:{} mflags:{:x} mask:{:x} ignored_mask:{:x}\n", ns, mf, m.mask, m.ignore)),
         }
     }
     s
@@ -1665,6 +1687,31 @@ pub fn sys(n: u64, a: &[u64; 6]) -> Result<i64, i64> {
         FANOTIFY_INIT => init(a[0] as u32, a[1] as u32),
         FANOTIFY_MARK => mark(a[0] as i32, a[1] as u32, a[2], a[3] as i32, a[4] as usize),
         _ => Err(-38),
+    }
+}
+
+/// マウントの namespace ns (inode の番号) で、マウント id (unique_mnt_id の番号) がついた・外れた (vfs::notify::mnt: Linux の
+/// fsnotify_mnt)。その namespace に印を置いたグループへ、fd なしで (できごとを起こしたプロセスの pid。まとめない)
+fn mnt_event(ns: u64, id: u64, mask: u32) {
+    if MARKS.load(Relaxed) == 0 {
+        return;
+    }
+    let (pid, tid) = (proc::current().tgid, proc::current().pid);
+    let mut woke = Vec::new();
+    for g in groups() {
+        let mut b = g.borrow_mut();
+        let Some(m) = b.marks.iter().find(|m| m.obj == Obj::MntNs(ns)) else { continue };
+        let out = mask & m.mask & !m.ignore;
+        if out == 0 {
+            continue;
+        }
+        let who = if b.flags & FAN_REPORT_TID != 0 { tid } else { pid };
+        if push(&mut b, Event { mask: out, pid: who, obj: None, mnt: id, perm: None, fid: None }) {
+            woke.push(g.clone());
+        }
+    }
+    for g in woke {
+        wake(&g);
     }
 }
 
@@ -1751,5 +1798,8 @@ impl crate::vfs::notify::Notify for Ops {
     }
     fn perm(&self, path: &str, ino: &InodeRef, mask: u32) -> Result<(), i64> {
         perm(path, ino, mask)
+    }
+    fn mnt_event(&self, ns: u64, id: u64, mask: u32) {
+        mnt_event(ns, id, mask);
     }
 }

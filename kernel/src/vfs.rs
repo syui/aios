@@ -884,9 +884,41 @@ pub fn mount_ro(path: &str, fsroot: InodeRef, source: &str, fstype: &str, ro: bo
 
 /// bind マウント (MS_BIND): src (先頭 / なし、たどったあと) の root (ディレクトリかファイル。path も同じ種類) を path に。mountinfo の root の欄と、
 /// もと・種類は、src をふくむマウントのもの (Linux と同じ。前の aios は もと が "/src"、種類が "none" だった)
-pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32) -> Result<(), i64> {
+/// recursive (MS_REC) なら、src の下のマウント (src をふくむマウントより上に重なっているもの) も写して、path の下の同じ
+/// ところへ (Linux の copy_tree。写すのは置く前: path が src の下でも、置いたものは写さない)。知らせは上から
+pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32, recursive: bool) -> Result<(), i64> {
     let (root_path, source, fstype, from_attrs, _) = bind_source(src);
-    mount_at(path, root, &root_path, &source, &fstype, ro, attrs | from_attrs)
+    let subs: Vec<Mount> = if recursive {
+        let ns = current_mnt();
+        let l = ns.list.borrow();
+        let from = containing(&l, src, l.len()).map_or(0, |i| i + 1);
+        l[from..].iter().filter(|m| m.target != src && under(&m.target, src)).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    mount_at(path, root, &root_path, &source, &fstype, ro, attrs | from_attrs)?;
+    if subs.is_empty() {
+        return Ok(());
+    }
+    let ns = current_mnt();
+    let target = ns.list.borrow().last().map(|m| m.target.clone()).unwrap_or_default();
+    let mut ids = Vec::new();
+    for mut m in subs {
+        m.id = new_mnt_id();
+        m.target = join_rel(&target, below(&m.target, src));
+        if m.ro {
+            ro_mark(&ns);
+        }
+        ids.push(m.id);
+        ns.list.borrow_mut().push(m);
+    }
+    ro_refresh();
+    mount_at_refresh();
+    names_changed();
+    for id in ids {
+        mnt_note(&ns, id, notify::FS_MNT_ATTACH);
+    }
+    Ok(())
 }
 
 /// src (たどったあと) をふくむマウントの、bind したときの (root の欄, もと, 種類, 印, 読むだけ)。印はもとのマウントのものを
@@ -935,11 +967,19 @@ fn mount_at(path: &str, fsroot: InodeRef, root_path: &str, source: &str, fstype:
     }
     let (target, dir) = lookup("", path, true)?;
     note_attrs(attrs, &fsroot);
-    ns.list.borrow_mut().push(Mount { id: new_mnt_id(), at: dir.id(), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs });
+    let id = new_mnt_id();
+    ns.list.borrow_mut().push(Mount { id, at: dir.id(), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs });
     // マウント先の表は、全体の版を進める前に (それを読んでから引くもの (statc) が、新しいマウント先を見落とさないように)
     mount_at_refresh();
     names_changed();
+    mnt_note(&ns, id, notify::FS_MNT_ATTACH);
     Ok(())
+}
+
+/// マウントのできごと (fanotify の FAN_MNT_ATTACH と FAN_MNT_DETACH、動かしたものは両方: Linux の mnt_notify)。番号は
+/// unique_mnt_id のもの。namespace を写したときのものは知らせない (Linux も)
+fn mnt_note(ns: &MountNs, id: u32, mask: u32) {
+    notify::mnt(ns.id, unique_mnt_id(id as u64), mask);
 }
 
 /// はじめのマウントの namespace のマウント先 (かぶせてあるディレクトリ) の id (inode の番号 | fs << 48。0 は空き)。
@@ -1233,6 +1273,7 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     EXPIRING.lock().retain(|&m| m != gone.id);
     let mut was_ro = gone.ro;
     let mut roots = alloc::vec![gone.root.clone()];
+    let mut ids = alloc::vec![gone.id];
     if detach {
         let t = gone.target.clone();
         let mut k = i;
@@ -1241,12 +1282,16 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
                 let m = l.remove(k);
                 was_ro |= m.ro;
                 roots.push(m.root.clone());
+                ids.push(m.id);
             } else {
                 k += 1;
             }
         }
     }
     drop(l);
+    for id in ids {
+        mnt_note(&ns, id, notify::FS_MNT_DETACH);
+    }
     if was_ro {
         ro_refresh();
     }
@@ -1346,6 +1391,8 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_id: (usize, u64)) -> Res
         m.target = map(&m.target);
     }
     nm.target = String::from(root);
+    // 知らせは R、それから N (どちらも動かしたもの: Linux の pivot_root の mnt_notify_add)
+    let moved = [rm.id, nm.id];
     // 親が子より前に (mountinfo の親の番号と、重ねたものの上下): N のあとに R (old が N の根なら、R が上に重なる)
     if root_m.is_some() {
         l.push(nm);
@@ -1367,6 +1414,9 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_id: (usize, u64)) -> Res
     mount_at_refresh();
     names_changed();
     crate::file::shelf_flush_all();
+    for id in moved {
+        mnt_note(&ns, id, notify::FS_MNT_ATTACH | notify::FS_MNT_DETACH);
+    }
     Ok(())
 }
 
@@ -1457,10 +1507,14 @@ pub fn detached_attach(id: u32, to: &str) -> Result<(), i64> {
     if d.mounts.iter().any(|m| m.ro) {
         ro_mark(&ns);
     }
+    let ids: Vec<u32> = d.mounts.iter().map(|m| m.id).collect();
     ns.list.borrow_mut().extend(d.mounts);
     ro_refresh();
     mount_at_refresh();
     names_changed();
+    for id in ids {
+        mnt_note(&ns, id, notify::FS_MNT_ATTACH);
+    }
     Ok(())
 }
 
@@ -1484,6 +1538,7 @@ pub fn move_mount(from: &str, to: &str) -> Result<(), i64> {
     if under(to, from) {
         return Err(-ELOOP);
     }
+    let top = ns.list.borrow()[i].id;
     {
         let mut l = ns.list.borrow_mut();
         let (mut kept, mut moved) = (Vec::new(), Vec::new());
@@ -1515,6 +1570,8 @@ pub fn move_mount(from: &str, to: &str) -> Result<(), i64> {
     });
     mount_at_refresh();
     names_changed();
+    // 動かしたのは上のマウントだけ (下のものは親ごと)
+    mnt_note(&ns, top, notify::FS_MNT_ATTACH | notify::FS_MNT_DETACH);
     Ok(())
 }
 
@@ -3194,6 +3251,9 @@ pub mod notify {
     pub const FS_OPEN_EXEC_PERM: u32 = 0x4_0000;
     /// exec で開いた (fanotify の FAN_OPEN_EXEC: Linux の FS_OPEN_EXEC。IN_OPEN といっしょに。inotify には見せない)
     pub const FS_OPEN_EXEC: u32 = 0x1000;
+    /// マウントがついた・外れた (fanotify の FAN_MNT_ATTACH と FAN_MNT_DETACH: Linux の FS_MNT_ATTACH と FS_MNT_DETACH)
+    pub const FS_MNT_ATTACH: u32 = 0x0100_0000;
+    pub const FS_MNT_DETACH: u32 = 0x0200_0000;
 
     /// 許しを待てる fanotify のグループ (FAN_CLASS_CONTENT と PRE_CONTENT) の印の数 (数えるのは fanotify)。0 なら許しを
     /// 聞かない。開いたときに 0 だった口は、あとで印が置かれても読む許し (FAN_ACCESS_PERM) を聞かない (Linux の
@@ -3263,6 +3323,8 @@ pub mod notify {
         fn perm(&self, _path: &str, _ino: &InodeRef, _mask: u32) -> Result<(), i64> {
             Ok(())
         }
+        /// マウントの namespace ns (inode の番号) のマウント id (unique_mnt_id の番号) がついた・外れた (FS_MNT_*)
+        fn mnt_event(&self, _ns: u64, _id: u64, _mask: u32) {}
     }
 
     /// F_NOTIFY の数 (0 なら fd を閉じるときに見ない)
@@ -3359,6 +3421,11 @@ pub mod notify {
             return Ok(());
         }
         FAN.val().perm(path.trim_start_matches('/'), ino, mask)
+    }
+
+    /// マウントのできごと (fanotify だけ: Linux の fsnotify_mnt)
+    pub fn mnt(ns: u64, id: u64, mask: u32) {
+        FAN.val().mnt_event(ns, id, mask);
     }
 
     pub fn closed(files: usize, file: usize) {

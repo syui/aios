@@ -1069,7 +1069,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   (fasync::send_file)。DN_MULTISHOT がなければ 1 度で外れる。置いたプロセスがそのファイルの fd を閉じると外れる (dup した
   ほうでも: proc::Files::set から vfs::notify::closed。Linux の dnotify_flush)、ファイルの表がなくなっても。見張るあいだは、
   ロックなしの読み書きと作る・消すをしない (inotify と同じ数: ACCESS_WATCHED ほか)
-- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 673 行同じ。手本の Linux に CONFIG_FANOTIFY と
+- fanotify (test/fanotify.c を root で、Linux 7.4-rc5 と 757 行同じ。手本の Linux に CONFIG_FANOTIFY と
   CONFIG_FANOTIFY_ACCESS_PERMISSIONS を足した): fanotify.rs (Linux の fs/notify/fanotify)。fanotify_init (CAP_SYS_ADMIN
   がなければ EPERM、フラグの決まりとたしかめる順は Linux と同じ、event_f_flags に O_LARGEFILE を足す、口は
   anon_inode:[fanotify] の O_RDWR|O_NONBLOCK で lseek は何もしない) と fanotify_mark (ファイル・ディレクトリ・マウント・
@@ -1122,10 +1122,18 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   もの (proc など) は EOPNOTSUPP。f_fsid は statfs と同じもの (vfs::statfs: ext4 は s_uuid の前と後ろの xor、tmpfs は
   起動ごとの乱数とファイルシステムの番号から (Linux はマウントごとの乱数の uuid)、ほかは FUSE をのぞいてデバイスの
   番号から: Linux の simple_statfs ほか)。
+  マウントの知らせ (FAN_REPORT_MNT: init は CLASS_CONTENT ほか、FID、REPORT_FD_ERROR といっしょなら EINVAL。root で
+  なくても作れる): 印はマウントの namespace にだけ (FAN_MARK_MNTNS、/proc/PID/ns/mnt の fd。nsfs のものでなければ
+  EINVAL、待てるのは MNT_ATTACH と MNT_DETACH だけ (ONDIR も EINVAL)、root でなければ EPERM、fdinfo は
+  "fanotify mnt_ns:番号")。vfs のマウントの表を変えるところから vfs::notify::mnt で (Linux の mnt_notify): mount と
+  bind は ATTACH、rbind は写した下のマウントも上から 1 つずつ、MS_MOVE と move_mount は動かしたマウント (上のもの
+  だけ) に、pivot_root は前の根それから新しい根に ATTACH|DETACH、umount は DETACH (MNT_DETACH は下のものも上から)、
+  はなれたマウント (fsmount、open_tree) を置くと ATTACH。fd は -1 で、マウントの番号 (statx の STATX_MNT_ID_UNIQUE の
+  もの) の情報 (種類 7、16 バイト。pidfd の情報のあと) つき、まとめない。ほかの namespace のもの、unshare で写した
+  ものは知らせない。aios のマウントはいつも private なので、伝わったマウントの知らせはない。
   aios がえらんだちがいは fanotify-read-error と fanotify-fd-perm (許しを待つできごとで読む人が開けなければ、答える fd が
-  ないので許さない)。まだないもの: FAN_PRE_ACCESS (印は EOPNOTSUPP)、REPORT_MNT (マウントのできごと: init は
-  EINVAL)、mmap で写したファイルの CLOSE (aios は fd を閉じたとき。Linux は写しを
-  外したとき: vma の vm_file。ld.so が開いて写して閉じる libc など)
+  ないので許さない)。まだないもの: FAN_PRE_ACCESS (印は EOPNOTSUPP)、mmap で写したファイルの CLOSE (aios は fd を
+  閉じたとき。Linux は写しを外したとき: vma の vm_file。ld.so が開いて写して閉じる libc など)
 - FUSE (test/fuse.c を root で、Linux 7.4-rc5 と 209 行同じ。手本の Linux に CONFIG_FUSE_FS を足した): fuse.rs (Linux の
   fs/fuse)。/dev/fuse (10, 229、0600) を開いた口を mount -t fuse (fuse.NAME も。MS_RDONLY ならファイルシステムも読むだけ) の fd= にわたすと、その下のシステムコールが
   要求 (fuse.h の 7.47 の形) になってサーバーに読まれる。マウントのオプション (fd、rootmode、user_id、group_id は要る、
@@ -3658,7 +3666,9 @@ Linux 7.4-rc1 の fs/proc_namespace.c (show_mountinfo) と fs/stat.c と同じ�
   ふくむ前のマウント。ルートの親は自分)、major:minor、根 (bind マウントは、もとのファイルシステムの中のパス)、マウント先
   (そのプロセスの chroot の根から。外のものは出さない)、`rw` か `ro` と `relatime`、`-` 種類 もと `rw` か `ro`。名前の空白、
   タブ、改行、\ は 8 進 (`\040`)。伝わり方 (shared: など) は、aios のマウントはいつも private なので出さない
-- bind マウントのもとと種類は、もとのファイルシステムのもの (前は もと が "/パス"、種類が "none": /proc/mounts も)
+- bind マウントのもとと種類は、もとのファイルシステムのもの (前は もと が "/パス"、種類が "none": /proc/mounts も)。
+  MS_BIND|MS_REC (rbind) は、もとの下のマウント (もとをふくむマウントより上に重なっているもの) も写して、新しい番号で
+  同じところの下へ (Linux の copy_tree。写すのは置く前。前は MS_REC を見ず、下のマウントはつれていかなかった)
 - statx はいつも STATX_MNT_ID と stx_mnt_id (STATX_MNT_ID_UNIQUE を頼めば 2^31 + 番号)、マウントの根なら
   STATX_ATTR_MOUNT_ROOT (attributes_mask にはいつも)。fdinfo の mnt_id もマウントの番号 (開いたときのパスで)
 - 大きなロックなしの stat の表 (statc) にも dev とマウントを (1 つの覚えは 64 語のまま: rdev と dev をカーネルの形の
