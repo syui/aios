@@ -65,6 +65,7 @@
   {"from":"pkgbuild","git":"https://github.com/llvm/llvm-project.git","name":"llvm","tag":"^llvmorg\\-([0-9][0-9A-Za-z.]*)$"},
   {"from":"arch:make","name":"make","nvchecker":{"regex":"make-([\\d\\.]+).tar","source":"regex","url":"https://ftp.gnu.org/gnu/make/"}},
   {"from":"pkgbuild","git":"https://github.com/Mbed-TLS/mbedtls.git","name":"mbedtls","tag":"^mbedtls\\-([0-9][0-9A-Za-z.]*)$"},
+  {"from":"commit","git":"https://github.com/openai/mcpfs","name":"mcpfs"},
   {"from":"arch:mesa","name":"mesa","nvchecker":{"from_pattern":"-([a-z])","git":"https://gitlab.freedesktop.org/mesa/mesa.git","include_regex":"mesa-\\d+\\.\\d+\\.[1-9]\\d*","prefix":"mesa-","source":"git","to_pattern":"\\1"}},
   {"from":"pkgbuild","git":"https://github.com/zlib-ng/minizip-ng.git","name":"minizip-ng","tag":"^(4\\.2\\.[0-9]+)$"},
   {"from":"arch:musl","name":"musl","nvchecker":{"git":"https://git.musl-libc.org/git/musl","prefix":"v","source":"git"}},

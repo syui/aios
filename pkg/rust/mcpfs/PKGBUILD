@@ -1,0 +1,41 @@
+# aios (aarch64) 用。bin/mkpkg.sh pkg/rust/mcpfs
+# mcpfs: MCP のサーバー (HTTP か stdio) を読むだけのファイルシステムにする (OpenAI のデモ。上流は「まだ本番向けでは
+#   ない」と書いている)。リソースとスキルはファイルに、ツールはシェルのコマンドになる。
+#   mcpfs-fusefs (FUSE でマウント)、mcpfs-virtiofs (vhost-user の virtio-fs で VM の中へ)、mcpfs (中から使うコマンド)。
+#   aios にはまだ /dev/fuse と virtio-fs がないので、aios の中ではマウントできない (--help と mcpfs のコマンドまで)。
+#   TLS は native-tls (rmcp の reqwest-native-tls → openssl-sys): aios の openssl パッケージの静的なライブラリにつなぐ
+#   (c_deps openssl と OPENSSL_STATIC。できたものは OpenSSL を持ち歩かない)
+#   上流にタグがないのでコミットで決める (版の終わりはそのコミットの日付。pkg_edit が _commit といっしょに直す)
+_commit=48b359f59fb58b7d679594d42dadaa205fd2e62c
+pkgname=mcpfs
+pkgver=0.1.0.20261201
+pkgrel=1
+pkgdesc='Expose MCP servers as a read-only filesystem (FUSE and virtio-fs)'
+arch=('aarch64')
+url='https://github.com/openai/mcpfs'
+license=('Apache-2.0')
+depends=('ca-certificates')
+makedepends=('git' 'rustup')
+source=("git+https://github.com/openai/mcpfs#commit=$_commit")
+sha256sums=('SKIP')
+
+build() {
+  . "$startdir/../cross.sh"
+  . "$startdir/../../c/zig.sh"
+  c_deps openssl
+  # openssl-sys は OPENSSL_DIR の include と lib を見る (pkg-config は使わない)。静的なものしかない
+  export OPENSSL_DIR=$SYSROOT OPENSSL_STATIC=1
+  unset CPPFLAGS LDFLAGS PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
+  cd mcpfs
+  musl_build --workspace --locked
+}
+
+package() {
+  cd mcpfs
+  local b
+  for b in mcpfs mcpfs-fusefs mcpfs-virtiofs; do
+    install -Dm755 "target/aarch64-unknown-linux-musl/release/$b" "$pkgdir/usr/bin/$b"
+  done
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
+}
