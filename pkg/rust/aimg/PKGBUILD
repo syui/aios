@@ -1,25 +1,30 @@
-# aimg: 画像を変える (ImageMagick の代わり。Rust だけ)。このリポジトリの aimg/ から
+# aimg: 画像を変える (ImageMagick の代わり。Rust だけ)。git.syui.ai の ai/mg から
 #   png jpg gif webp bmp ico の読み書き、svg を描く (resvg)、縮小・切りぬき・回転。aimg --help
+# epoch=1: このリポジトリの aimg/ から作っていたころ (0.0.1.r3) より、ai/mg の数え (r2〜) が小さいので
 pkgname=aimg
+epoch=1
 pkgver=0.0.1
 pkgrel=1
 pkgdesc='Convert, resize, crop and rotate images, and render svg (Rust, for aios)'
 arch=('aarch64')
-url='https://github.com/syui/aios'
+url='https://git.syui.ai/ai/mg'
 license=('MIT')
-makedepends=('rustup')
+makedepends=('git' 'rustup')
+source=("git+https://git.syui.ai/ai/mg")
+sha256sums=('SKIP')
 
 pkgver() {
-  cd "$startdir/../../.."
-  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD -- aimg)" "$(git log -1 --format=%h -- aimg)"
+  cd mg
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
 build() {
   . "$startdir/../cross.sh"
-  cd "$startdir/../../../aimg"
-  CARGO_TARGET_DIR="$srcdir/target" musl_build
+  cd mg
+  musl_build
 }
 
 package() {
-  install -Dm755 "$srcdir/target/aarch64-unknown-linux-musl/release/aimg" "$pkgdir/usr/bin/aimg"
+  cd mg
+  install -Dm755 target/aarch64-unknown-linux-musl/release/aimg "$pkgdir/usr/bin/aimg"
 }

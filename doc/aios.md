@@ -144,7 +144,7 @@ pkg_update。
   (firefox は 2019 年の 67.0.4 まで))。
 - CVE が多いもの (Mozilla は 1 つのバグに 1 つ) は 4 つと残りの数。
 - どこも書いていないもの (mesa など) は見られない。
-- Rust の crate も (`crate`): aios の Cargo.lock (いちばん上のカーネルのものと、user・shell・desktop・aimg・boot のもの) と、
+- Rust の crate も (`crate`): aios の Cargo.lock (いちばん上のカーネルのものと、user・shell・desktop・boot のもの) と、
   pkg/rust のものの配布元の Cargo.lock (PKGBUILD の source の git のタグかコミットのところを、git で浅く Cargo.lock だけ取って
   `build/aish-pkg/secdb/locks/` に。HEAD から作るものは 1 日に 1 回) を、cargo audit と同じ RustSec の advisory-db (crates/
   のところだけ `build/aish-pkg/secdb/rustsec` に、1 日に 1 回) とくらべる。
