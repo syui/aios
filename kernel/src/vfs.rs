@@ -840,14 +840,16 @@ pub fn mount(path: &str, fsroot: InodeRef, source: &str, fstype: &str) -> Result
 /// chroot していないプロセスだけ (statc::usable) なので、ほかの namespace (aibox --image の読むだけの根など) の ro は
 /// 見ない (前はどの表のものでも立ち、コンテナが動いているあいだは外のプロセスも速い道を使えなかった)。置くときは印を
 /// 立ててから ext4 のロックを取る。外したとき、remount で書けるようにしたときに数えなおす (前は一度立つと立ったままで、
-/// test/mountinfo.c のあとの test/createrace.c が速い道を使えなかった)
+/// test/mountinfo.c のあとの test/createrace.c が速い道を使えなかった)。速い道がさわるのは ext4 (fast_stat のもの) だけなので、
+/// 根がほかのファイルシステム (FUSE、tmpfs、proc) の ro は見ない (前は ~/mcp の mcpfs (ro の FUSE) があるだけで、/home の
+/// 下の開く・作るがみなふつうの道へ行っていた)
 pub static RO_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// RO_MOUNTED を数えなおす (はじめの namespace の表に ro のマウントがあるか)
+/// RO_MOUNTED を数えなおす (はじめの namespace の表に、根が ext4 の ro のマウントがあるか)
 fn ro_refresh() {
     let sb = SB_RO.get();
     let root_ro = ROOT.get().as_ref().is_some_and(|r| sb.contains(&r.id().0));
-    let any = root_ro || init_mnt().list.try_borrow().map_or(true, |l| l.iter().any(|m| m.ro || sb.contains(&m.root.id().0)));
+    let any = root_ro || init_mnt().list.try_borrow().map_or(true, |l| l.iter().any(|m| (m.ro || sb.contains(&m.root.id().0)) && m.root.fast_stat()));
     RO_MOUNTED.store(any, core::sync::atomic::Ordering::SeqCst);
 }
 
@@ -962,13 +964,17 @@ fn containing(l: &[Mount], path: &str, before: usize) -> Option<usize> {
 
 fn mount_at(path: &str, fsroot: InodeRef, root_path: &str, source: &str, fstype: &str, ro: bool, attrs: u32) -> Result<(), i64> {
     let ns = current_mnt();
+    let (target, dir) = lookup("", path, true)?;
+    // 置く前に印を立て、置いたあとで数えなおす (ext4 でなければ落とす。前は数えなおさず、ro の FUSE を置くと立ったままだった)
     if ro {
         ro_mark(&ns);
     }
-    let (target, dir) = lookup("", path, true)?;
     note_attrs(attrs, &fsroot);
     let id = new_mnt_id();
     ns.list.borrow_mut().push(Mount { id, at: dir.id(), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs });
+    if ro {
+        ro_refresh();
+    }
     // マウント先の表は、全体の版を進める前に (それを読んでから引くもの (statc) が、新しいマウント先を見落とさないように)
     mount_at_refresh();
     names_changed();
@@ -1051,9 +1057,7 @@ pub fn remount(path: &str, ro: bool, sb: bool) -> Result<(), i64> {
     }
     m.ro = ro;
     drop(l);
-    if !ro {
-        ro_refresh();
-    }
+    ro_refresh();
     Ok(())
 }
 
