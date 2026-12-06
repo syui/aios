@@ -205,7 +205,8 @@ io の方針 (IOCOST、BLK_DEV_THROTTLING) はない)。
   high、max、peak、events。根には memory.stat、memory.reclaim、io.stat。書きかたは Linux の page_counter_memparse
 - 数える (memcg.rs): ページ (kalloc の番号) ごとに持ち主の入れものと種類を持ち (Linux の folio の memcg_data)、kalloc::free が
   外す。数えるのは無名のページ、ユーザーのページ表、tmpfs、ext4 のキャッシュのページ (ディスクから読んだか、書くために作った
-  タスクの入れものに: Linux の filemap_add_folio。プロセスが終わっても残る)。カーネルのスタックと slab は数えない (ちがい)。
+  タスクの入れものに: Linux の filemap_add_folio。プロセスが終わっても残る)、カーネルのスタック (16 KiB: 新しいタスクが入る
+  入れものでなく、作ったタスクの入れものに。終わると外す: Linux の memcg_charge_kernel_stack)。slab は数えない (ちがい)。
   charge は 1 ページずつ (aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページまとめて先にとっておく)。
   移っても charge はもとのまま (Linux の v2 と同じ)
 - 回収 (vm.rs の reclaim_memcg: Linux の try_to_free_mem_cgroup_pages のファイルのページ): その入れものと子孫が charge した、
@@ -265,5 +266,6 @@ name=systemd や古いコンテナの道具が、プロセスの組の印に使�
 | memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 360 |
 | cgroup1 (v1 の名前つきの木: opts、mount、mkdir、files、again、perm、umount) | 132 |
 | memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
+| memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
 
 手本は Linux 7.4-rc5。

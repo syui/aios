@@ -47,8 +47,8 @@
 //              1 つの runqueue で
 //   memory     親の cgroup.subtree_control に +memory で、子に memory.current / peak / min / low / high / max / events /
 //              events.local / stat / oom.group / reclaim と memory.swap.*。根にも memory.stat (システムぜんたい) と
-//              memory.reclaim。数と charge は memcg.rs (無名のページ、ページ表、tmpfs、ext4 のキャッシュ: カーネルのスタックは
-//              数えない)。回収は vm.rs の reclaim_memcg (mem_reclaim: 入れものと子孫のページキャッシュ)。memory.max をこえる
+//              memory.reclaim。数と charge は memcg.rs (無名のページ、ページ表、tmpfs、ext4 のキャッシュ、カーネルのスタック:
+//              作ったタスクの入れものに)。回収は vm.rs の reclaim_memcg (mem_reclaim: 入れものと子孫のページキャッシュ)。memory.max をこえる
 //              charge は memcg.rs → mem_oom: events の max を数えて回収し、だめなら oom を数えて中のプロセスで badness の
 //              いちばん大きいものを SIGKILL (oom.group なら中のみな)。上限を見ない ext4 のページで max か high をこえたら、
 //              mem_high がユーザーへ戻る前に回収し (max はだめなら OOM)、high はこえたぶん待たせる。memory.max / high を
@@ -1686,7 +1686,7 @@ fn mem_events_text(ev: &[core::sync::atomic::AtomicU64]) -> String {
 }
 
 /// memory.stat (Linux の memcg_stat_format の順)。根はシステムぜんたい (Linux の根の memcg は charge しないページも
-/// 数える)。aios が数えないもの (kernel_stack、slab など) は 0。無名と shmem はみな inactive_anon に
+/// 数える)。aios が数えないもの (slab など) は 0。無名と shmem はみな inactive_anon に
 const MEM_STAT_ZERO_EVENTS: [&str; 11] = [
     "workingset_refault_anon",
     "workingset_refault_file",
@@ -1703,15 +1703,17 @@ const MEM_STAT_ZERO_EVENTS: [&str; 11] = [
 
 fn mem_stat_text(id: u64) -> Result<String, i64> {
     use crate::memcg::*;
-    let (anon, file, kernel, tables, shmem, vm) = if id == ROOT {
+    let (anon, file, kernel, stack, tables, shmem, vm) = if id == ROOT {
         let total = crate::memlayout::ram_size() / crate::memlayout::PGSIZE;
         let (free, cached, tables, shm) = (crate::kalloc::nfree(), crate::vm::cached_pages(), crate::vm::table_pages(), crate::vm::shared_pages());
         let anon = total.saturating_sub(free + cached + tables) as u64;
-        (anon, (cached + shm) as u64, tables as u64, tables as u64, shm as u64, [0u64; NVM])
+        let stack = (proc::kstack_used() / crate::memlayout::PGSIZE) as u64;
+        (anon, (cached + shm) as u64, tables as u64 + stack, stack, tables as u64, shm as u64, [0u64; NVM])
     } else {
         let m = memcg_of(id)?;
         let st = |i: usize| m.stat[i].load(Ordering::Relaxed).max(0) as u64;
-        (st(S_ANON), st(S_FILE), st(S_KERNEL), st(S_PGTABLE), st(S_SHMEM), core::array::from_fn(|i| m.vm[i].load(Ordering::Relaxed)))
+        let vm = core::array::from_fn(|i| m.vm[i].load(Ordering::Relaxed));
+        (st(S_ANON), st(S_FILE), st(S_KERNEL), st(S_KSTACK), st(S_PGTABLE), st(S_SHMEM), vm)
     };
     let pg = crate::memlayout::PGSIZE as u64;
     let mut t = String::new();
@@ -1719,7 +1721,7 @@ fn mem_stat_text(id: u64) -> Result<String, i64> {
         ("anon", anon),
         ("file", file),
         ("kernel", kernel),
-        ("kernel_stack", 0),
+        ("kernel_stack", stack),
         ("pagetables", tables),
         ("sec_pagetables", 0),
         ("percpu", 0),

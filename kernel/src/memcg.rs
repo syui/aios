@@ -19,6 +19,8 @@
 //              ext4 の中では回収できないので、こえたらユーザーへ戻る前に cgroup.rs の mem_high が回収する。Linux の
 //              filemap_add_folio の charge)。回収は vm.rs の reclaim_memcg (ext4 の memcg の shrinker が、その入れものと
 //              子孫が持つ、写していない書いたあとのブロックを捨てる。足りなければ入れものの中のプロセスの写しを外す)
+//   スタック   タスクを作るときに、カーネルのスタック (proc.rs の 16 KiB) を作るタスクの入れものに足し (Linux の
+//              memcg_charge_kernel_stack)、終わるときに外す (memory.stat の kernel_stack と kernel)
 //   消えかけ   rmdir / -memory した入れものは、ページがなくなるまで番号を空けない (Linux の dying の memcg: 親の
 //              usage にもそのぶん残る)。cgroup.rs の片づけ (sweep) が、ページがなくなってから release する
 use alloc::boxed::Box;
@@ -39,6 +41,9 @@ pub const FILE: u16 = 2;
 pub const SHMEM: u16 = 3;
 /// ユーザーのページ表 (Linux の pagetables: kernel にも数える)
 pub const PGTABLE: u16 = 4;
+/// カーネルのスタック (Linux の kernel_stack: kernel にも数える)。持ち主の表には書かない (proc.rs のスタックは kalloc の
+/// ページでない: charge_stack と uncharge_stack)
+pub const KSTACK: u16 = 5;
 
 /// memory.stat の数 (ページ)
 pub const S_ANON: usize = 0;
@@ -46,7 +51,8 @@ pub const S_FILE: usize = 1;
 pub const S_KERNEL: usize = 2;
 pub const S_PGTABLE: usize = 3;
 pub const S_SHMEM: usize = 4;
-pub const NSTAT: usize = 5;
+pub const S_KSTACK: usize = 5;
+pub const NSTAT: usize = 6;
 
 /// memory.stat の、できごとの数 (Linux の memcg_vm_event_stat と pgscan / pgsteal)
 pub const V_PGFAULT: usize = 0;
@@ -322,6 +328,7 @@ fn stat_add(s: u16, kind: u16, d: i64) {
         FILE => (S_FILE, None),
         SHMEM => (S_SHMEM, Some(S_FILE)),
         PGTABLE => (S_PGTABLE, Some(S_KERNEL)),
+        KSTACK => (S_KSTACK, Some(S_KERNEL)),
         _ => return,
     };
     for (_, m) in chain(s) {
@@ -376,6 +383,31 @@ pub fn charge(page: *mut u8, kind: u16, lim: Limit) -> bool {
         p.memcg_high = p.memcg_high.saturating_add(1);
     }
     true
+}
+
+/// タスクを作るとき: 新しいタスクのカーネルのスタック (n ページ) を、いまの (作る) タスクの入れものに足す (Linux の
+/// memcg_charge_kernel_stack と account_kernel_stack: 新しいタスクが入る入れもの (CLONE_INTO_CGROUP) でなく、作った
+/// タスクのもの。移っても戻らない)。上限を見ずに足し、high か max をこえたらユーザーへ戻る前に回収する。足した入れもの
+/// (0 は根: 足さない)。タスクが終わるときに uncharge_stack で外す
+pub fn charge_stack(n: u64) -> u16 {
+    let p = crate::proc::current();
+    let s = p.memcg;
+    if s == 0 || try_charge(s, n, Limit::None).is_err() {
+        return 0;
+    }
+    stat_add(s, KSTACK, n as i64);
+    if over_high(s) || over_limit(s) {
+        p.memcg_high = p.memcg_high.saturating_add(n as u32);
+    }
+    s
+}
+
+/// charge_stack で足したスタックを外す (Linux の exit_task_stack_account: タスクが終わるとき)
+pub fn uncharge_stack(s: u16, n: u64) {
+    if s != 0 {
+        uncharge(s, n);
+        stat_add(s, KSTACK, -(n as i64));
+    }
 }
 
 /// s から根の手前のどこかが memory.max をこえている (上限を見ない charge のあと: ファイルのページ)

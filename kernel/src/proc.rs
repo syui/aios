@@ -65,6 +65,8 @@ pub fn default_rlimits() -> [[u64; 2]; RLIM_NLIMITS] {
     ]
 }
 const KSTACK_SIZE: usize = 16 * 1024;
+/// カーネルのスタックのページの数 (memory の入れものに数える: memcg::charge_stack)
+const KSTACK_PAGES: u64 = (KSTACK_SIZE / crate::memlayout::PGSIZE) as u64;
 
 /// カーネルのスタックの全部のバイト (/proc/ai/mem)
 pub fn kstack_bytes() -> usize {
@@ -730,6 +732,8 @@ pub struct Proc {
     /// memory.high (上限を見ない ext4 のページなら memory.max も) をこえて charge したページの数: ユーザーへ戻るときに
     /// 回収して待たせる (memcg::handle_high → cgroup.rs の mem_high。Linux の memcg_nr_pages_over_high)
     pub memcg_high: u32,
+    /// このタスクのカーネルのスタックを数えた memory の入れもの (作ったタスクのもの。0 は数えていない)。終わるときに外す
+    pub kstack_memcg: u16,
     /// cgroup.freeze で凍らせるように言われた (cgroup.rs が set_freezing で立てる: Linux の JOBCTL_TRAP_FREEZE) と、
     /// 凍って眠っている (freeze_while_frozen の中: Linux の cgroup_task_frozen)。シグナルの道で、とけるか SIGKILL まで眠る
     pub freezing: bool,
@@ -995,6 +999,7 @@ impl Proc {
         cg1: Vec::new(),
         memcg: 0,
         memcg_high: 0,
+        kstack_memcg: 0,
         freezing: false,
         frozen: false,
         nice: 0,
@@ -1431,8 +1436,21 @@ pub fn drop_prefork() {
     }
 }
 
+/// カーネルのスタックを memory の入れものから外す (Linux の exit_task_stack_account: 終わるとき。片づけるときにも残って
+/// いれば)
+fn uncharge_kstack(p: &mut Proc) {
+    crate::memcg::uncharge_stack(core::mem::take(&mut p.kstack_memcg), KSTACK_PAGES);
+}
+
+/// いま使っているカーネルのスタックのバイト (根の memory.stat の kernel_stack: カーネルのスレッドもふくみ、終わったもの
+/// (ゾンビ) はふくまない。Linux の exit_task_stack_account と同じ)
+pub fn kstack_used() -> usize {
+    live().filter(|p| !matches!(p.state, State::Unused | State::Zombie)).count() * KSTACK_SIZE
+}
+
 /// スロットを空ける
 fn free_slot(p: &mut Proc) {
+    uncharge_kstack(p);
     set_stopped(p, false);
     // seccomp の listener に、フィルタを使う人が減ったことを (使う人がいなくなれば POLLHUP)
     crate::security::seccomp_filter_release(&p.cred);
@@ -2963,6 +2981,7 @@ fn exit_status(status: i32) -> ! {
         }
         let p = current();
         exit_files(p);
+        uncharge_kstack(p);
         p.state = State::Zombie;
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
         cgroup_changed(p.cgroup);
@@ -3006,6 +3025,7 @@ fn exit_status(status: i32) -> ! {
     drop(_p);
     let _p = crate::debug::span("proc:exit_notify");
     p.xstatus = p.group_exit.unwrap_or(status);
+    uncharge_kstack(p);
     p.state = State::Zombie;
     cgroup_changed(p.cgroup);
     // 親は子の並びのつなぎから (表を探さない)。init を起こすのは、ゾンビの子をわたしたときだけ (reparent_kids)
@@ -3304,6 +3324,8 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     }
     drop(_p);
     let _p = crate::debug::span("proc:fork_run");
+    // カーネルのスタックは作ったタスクの memory の入れものに (Linux の dup_task_struct: CLONE_INTO_CGROUP の先でなく)
+    child.kstack_memcg = crate::memcg::charge_stack(KSTACK_PAGES);
     make_runnable(child);
     crate::smp::wake_idle_in(1, child.affinity);
     // 空だった cgroup に入った (cgroup.events の populated)
