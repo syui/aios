@@ -1,6 +1,7 @@
 // cgroup v2 の核 (Linux の kernel/cgroup/cgroup.c) と pids controller (kernel/cgroup/pids.c) と cpu controller
 // (kernel/sched の CGROUP_SCHED) と memory controller (mm/memcontrol.c) と io controller (block/blk-cgroup.c): 手本の
-// test/linux.config の CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG (BLK_CGROUP を選ぶ)
+// test/linux.config の CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING
+// (BLK_CGROUP を選ぶ)
 //
 //   木         ディレクトリの木 1 つ (根の番号は 1)。プロセスのいるところは Proc の cgroup (番号: ディレクトリの ino と
 //              同じ。Linux の cgroup_id)。fork とスレッドは親のところ、clone3 の CLONE_INTO_CGROUP ならその fd のところ
@@ -57,11 +58,14 @@
 //              下げたら回収し、max は中のものが下回るまで殺す。memory.reclaim は 1/4 ずつ回収 (16 回空かなければ EAGAIN)。
 //              domain の controller: threaded の
 //              cgroup にはなく、タスクのいる cgroup では +memory は EBUSY。タスクの入れものは domain から上で memory を
-//              持つはじめのもの (Proc の memcg: 移す・+memory / -memory のたびに mem_refresh)。-memory / rmdir した入れものは
+//              持つはじめのもの (Proc の memcg: 移す・+memory / -memory のたびに task_refresh)。-memory / rmdir した入れものは
 //              ページがなくなるまで残る (cgroup.stat の nr_dying_subsys_memory)
-//   io         +io で子に io.stat (空: 数えない)。根の io.stat はディスクの読み書き
+//   io         +io で子に io.stat と io.max (入れものは blkcg.rs: タスクの入れものは Proc の iocg、task_refresh で
+//              なおす)。根の io.stat はディスクの読み書き。io.max は Linux の tg_set_limit の書きかた (ディスクは
+//              "MAJ:MIN" で、block.rs の disk_dev のものだけ: パーティションと、ないものは ENODEV)
 //   v1         名前つきの木 (mount -t cgroup -o none,name=NAME) は cgroup1.rs
-// まだ: v1 の controller (v2 にあるまま)、io の上限 (io.max、io.weight: 手本も BLK_DEV_THROTTLING と IOCOST がない)
+// まだ: v1 の controller (v2 にあるまま)、io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY が
+// ない)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -90,7 +94,7 @@ const PIDS_MAX: i64 = 4 * 1024 * 1024 + 1;
 
 /// ファイル (名前、許し、根にもあるか)。Linux の cgroup_base_files の順と、controller (ssid の順: cpu、io、memory、
 /// pids) のもの (その入れものを持つ cgroup だけ。根は根にもあるものだけ)
-const FILES: [(&str, u32, bool); 41] = [
+const FILES: [(&str, u32, bool); 42] = [
     ("cgroup.type", 0o644, false),
     ("cgroup.procs", 0o644, true),
     ("cgroup.threads", 0o644, true),
@@ -111,6 +115,7 @@ const FILES: [(&str, u32, bool); 41] = [
     ("cpu.max", 0o644, false),
     ("cpu.max.burst", 0o644, false),
     ("io.stat", 0o444, true),
+    ("io.max", 0o644, false),
     ("memory.current", 0o444, false),
     ("memory.peak", 0o644, false),
     ("memory.min", 0o644, false),
@@ -153,27 +158,28 @@ const F_CPU_IDLE: u8 = 16;
 const F_CPU_MAX: u8 = 17;
 const F_CPU_BURST: u8 = 18;
 const F_IO_STAT: u8 = 19;
-const F_MEM_CURRENT: u8 = 20;
-const F_MEM_PEAK: u8 = 21;
-const F_MEM_MIN: u8 = 22;
-const F_MEM_LOW: u8 = 23;
-const F_MEM_HIGH: u8 = 24;
-const F_MEM_MAX: u8 = 25;
-const F_MEM_EVENTS: u8 = 26;
-const F_MEM_EVENTS_LOCAL: u8 = 27;
-const F_MEM_STAT: u8 = 28;
-const F_MEM_OOM_GROUP: u8 = 29;
-const F_MEM_RECLAIM: u8 = 30;
-const F_SWAP_CURRENT: u8 = 31;
-const F_SWAP_HIGH: u8 = 32;
-const F_SWAP_MAX: u8 = 33;
-const F_SWAP_PEAK: u8 = 34;
-const F_SWAP_EVENTS: u8 = 35;
-const F_PIDS_MAX: u8 = 36;
-const F_PIDS_CURRENT: u8 = 37;
-const F_PIDS_PEAK: u8 = 38;
-const F_PIDS_EVENTS: u8 = 39;
-const F_PIDS_EVENTS_LOCAL: u8 = 40;
+const F_IO_MAX: u8 = 20;
+const F_MEM_CURRENT: u8 = 21;
+const F_MEM_PEAK: u8 = 22;
+const F_MEM_MIN: u8 = 23;
+const F_MEM_LOW: u8 = 24;
+const F_MEM_HIGH: u8 = 25;
+const F_MEM_MAX: u8 = 26;
+const F_MEM_EVENTS: u8 = 27;
+const F_MEM_EVENTS_LOCAL: u8 = 28;
+const F_MEM_STAT: u8 = 29;
+const F_MEM_OOM_GROUP: u8 = 30;
+const F_MEM_RECLAIM: u8 = 31;
+const F_SWAP_CURRENT: u8 = 32;
+const F_SWAP_HIGH: u8 = 33;
+const F_SWAP_MAX: u8 = 34;
+const F_SWAP_PEAK: u8 = 35;
+const F_SWAP_EVENTS: u8 = 36;
+const F_PIDS_MAX: u8 = 37;
+const F_PIDS_CURRENT: u8 = 38;
+const F_PIDS_PEAK: u8 = 39;
+const F_PIDS_EVENTS: u8 = 40;
+const F_PIDS_EVENTS_LOCAL: u8 = 41;
 
 /// controller (Linux の ssid の順: cgroup.controllers に出す順)。cpu と pids は threaded の controller、io と memory は
 /// domain の controller (threaded の cgroup には入れものがない)
@@ -228,8 +234,8 @@ struct Cg {
     pids: Option<Pids>,
     /// cpu の入れもの (Linux の task_group: 親が +cpu しているあいだ。根のものは持たない)
     cpu: Option<CpuCg>,
-    /// io の入れもの (Linux の blkcg: 親が +io しているあいだ。数えるものはない: io.stat は空)
-    io: bool,
+    /// io の入れもの (blkcg.rs の番号。Linux の blkcg: 親が +io しているあいだ。0 はない。根も 0: 数えない)
+    io: u16,
     /// memory の入れもの (memcg.rs の番号: 親が +memory しているあいだ。0 はない。根も 0: 数えない)
     mem: u16,
     /// 使わなくなった memory の入れもの (-memory、rmdir したもの): charge したページがなくなるまで (Linux の dying の
@@ -305,7 +311,7 @@ fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
         dom: 0,
         pids: None,
         cpu: None,
-        io: false,
+        io: 0,
         mem: 0,
         mem_dying: Vec::new(),
         ev: [1; 6],
@@ -604,7 +610,7 @@ fn enable_threaded(id: u64) -> Result<(), i64> {
     }
     io_destroy(id);
     mem_destroy(id);
-    mem_refresh();
+    task_refresh();
     Ok(())
 }
 
@@ -1171,24 +1177,120 @@ fn cpu_max_write(id: u64, text: &str) -> Result<(), i64> {
     set_bandwidth(id, period, quota, c.burst / 1000)
 }
 
-// ---- io (Linux の block/blk-cgroup.c: BLK_CGROUP。controller の方針 (iocost、throttle) はないので io.stat だけ) ----
+// ---- io (Linux の block/blk-cgroup.c と blk-throttle.c: BLK_CGROUP と BLK_DEV_THROTTLING。数と上限は blkcg.rs) ----
 
-/// id に io の入れものを作る (親が +io した・+io したところに mkdir した)。ファイルの持ち主は作った人
+/// id にいるタスクが数える io の入れもの (blkcg.rs の番号): domain から上で io を持つはじめのもの (なければ 0: 根。
+/// Linux の task_css(io))
+fn eff_io(id: u64) -> u16 {
+    let mut c = dom(id);
+    while c != ROOT {
+        match get(c) {
+            Some(g) if g.io != 0 => return g.io,
+            Some(g) => c = g.parent,
+            None => return 0,
+        }
+    }
+    0
+}
+
+/// blkcg.rs の of_cgroup (clone3 の CLONE_INTO_CGROUP: 子の入れもの)
+pub fn io_of(id: u64) -> u16 {
+    eff_io(id)
+}
+
+/// id に io の入れものを作る (親が +io した・+io したところに mkdir した)。親の入れものの下に。ファイルの持ち主は
+/// 作った人
 fn io_create(id: u64) {
     let Some(g) = get(id) else { return };
-    if g.io {
+    if g.io != 0 {
         return;
     }
+    let up = get(g.parent).map_or(0, |p| p.io);
+    let Some(s) = crate::blkcg::create(up) else {
+        crate::println!("cgroup: no room for another io cgroup ({})", path_from(id, ROOT));
+        return;
+    };
     let c = crate::cred::current();
-    g.files[F_IO_STAT as usize] = attr(S_IFREG | FILES[F_IO_STAT as usize].1, c.fsuid, c.fsgid);
-    g.io = true;
+    let g = get(id).unwrap();
+    for f in [F_IO_STAT, F_IO_MAX] {
+        g.files[f as usize] = attr(S_IFREG | FILES[f as usize].1, c.fsuid, c.fsgid);
+    }
+    g.io = s;
 }
 
 /// id の io の入れものを捨てる (-io、rmdir、threaded にした)
 fn io_destroy(id: u64) {
     if let Some(g) = get(id) {
-        g.io = false;
+        crate::blkcg::release(core::mem::take(&mut g.io));
     }
+}
+
+/// 子の io.stat (Linux の blkcg_print_one_stat): 読み書きした (か io.max を書いた) ディスクの "MAJ:MIN " と、数があれば
+/// その数 (子孫のものもふくむ。discard はないので 0)
+fn io_stat_text(s: u16) -> String {
+    let (Some((ma, mi)), Some(c)) = (crate::block::disk_dev(), crate::blkcg::stat(s)) else { return String::new() };
+    let mut t = format!("{}:{} ", ma, mi);
+    if c.iter().any(|&v| v != 0) {
+        t += &format!("rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0", c[0], c[1], c[2], c[3]);
+    }
+    t.push('\n');
+    t
+}
+
+/// io.max (Linux の tg_prfill_limit): どれかを決めたディスクだけ、"MAJ:MIN rbps=.. wbps=.. riops=.. wiops=.."
+fn io_max_text(s: u16) -> String {
+    use crate::blkcg::{BPS_MAX, IOPS_MAX};
+    let l = crate::blkcg::limits(s);
+    let Some((ma, mi)) = crate::block::disk_dev().filter(|_| l != [BPS_MAX, BPS_MAX, IOPS_MAX, IOPS_MAX]) else { return String::new() };
+    let v = |x: u64, max: u64| if x >= max { String::from("max") } else { format!("{}", x) };
+    format!("{}:{} rbps={} wbps={} riops={} wiops={}\n", ma, mi, v(l[0], BPS_MAX), v(l[1], BPS_MAX), v(l[2], IOPS_MAX), v(l[3], IOPS_MAX))
+}
+
+/// sscanf の %u / %llu: 前の空白を飛ばし、数字がつづくところまで (あふれは回る)。数字がなければ None
+fn scan_unsigned(t: &str) -> Option<(u64, &str)> {
+    let t = t.trim_start();
+    let n = t.bytes().take_while(u8::is_ascii_digit).count();
+    let v = t.as_bytes()[..n].iter().fold(0u64, |a, &d| a.wrapping_mul(10).wrapping_add((d - b'0') as u64));
+    (n > 0).then(|| (v, &t[n..]))
+}
+
+/// io.max に書く (Linux の tg_set_limit): "MAJ:MIN" と空白のあとに key=val (rbps、wbps、riops、wiops。val は数か max)。
+/// 書かないものはそのまま。ディスクでない番号 (区画もふくむ) は ENODEV、0 は ERANGE、ほかのまちがいは EINVAL (どれか
+/// まちがえば何も変えない)。ディスクが合えば、上限を変えなくても入れものに行ができる (Linux の blkg_conf_prep)
+fn io_max_write(id: u64, text: &str) -> Result<(), i64> {
+    use crate::blkcg::{RBPS, RIOPS, WBPS, WIOPS};
+    let s = get(id).filter(|g| !g.dead && g.io != 0).ok_or(-ENODEV)?.io;
+    // Linux の blkg_conf_open_bdev: sscanf "%u:%u%n" のあとは空白
+    let (ma, rest) = scan_unsigned(text).ok_or(-EINVAL)?;
+    let (mi, rest) = scan_unsigned(rest.strip_prefix(':').ok_or(-EINVAL)?).ok_or(-EINVAL)?;
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return Err(-EINVAL);
+    }
+    if crate::block::disk_dev() != Some((ma as u32, mi as u32)) || ma > u32::MAX as u64 || mi > u32::MAX as u64 {
+        return Err(-ENODEV);
+    }
+    crate::blkcg::configure(s, None);
+    let mut v = crate::blkcg::limits(s);
+    for tok in rest.split_ascii_whitespace() {
+        let (key, val) = tok.split_once('=').ok_or(-EINVAL)?;
+        let n = match scan_unsigned(val) {
+            Some((n, _)) => n,
+            None if val == "max" => u64::MAX,
+            None => return Err(-EINVAL),
+        };
+        if n == 0 {
+            return Err(-ERANGE);
+        }
+        match key {
+            "rbps" => v[RBPS] = n,
+            "wbps" => v[WBPS] = n,
+            "riops" => v[RIOPS] = n.min(crate::blkcg::IOPS_MAX),
+            "wiops" => v[WIOPS] = n.min(crate::blkcg::IOPS_MAX),
+            _ => return Err(-EINVAL),
+        }
+    }
+    crate::blkcg::configure(s, Some(v));
+    Ok(())
 }
 
 // ---- memory (Linux の mm/memcontrol.c。数と charge は memcg.rs) ----
@@ -1210,10 +1312,11 @@ fn eff_mem(id: u64) -> u16 {
     0
 }
 
-/// タスクの入れもの (Proc の memcg) をなおす (移した、+memory / -memory、threaded にした)
-fn mem_refresh() {
+/// タスクの入れもの (Proc の memcg と iocg) をなおす (移した、+memory / -memory、+io / -io、threaded にした)
+fn task_refresh() {
     for p in proc::live().filter(|p| p.state != State::Unused) {
         p.memcg = eff_mem(p.cgroup);
+        p.iocg = eff_io(p.cgroup);
     }
 }
 
@@ -1249,7 +1352,7 @@ fn mem_create(id: u64) {
 }
 
 /// id の memory の入れものを使わなくする (-memory、rmdir、threaded にした)。charge したページがなくなるまで残る
-/// (sweep が空ける。中のタスクは mem_refresh で親のものへ: charge は移らない)
+/// (sweep が空ける。中のタスクは task_refresh で親のものへ: charge は移らない)
 fn mem_destroy(id: u64) {
     let Some(g) = get(id) else { return };
     if g.mem == 0 {
@@ -1883,8 +1986,8 @@ fn subtree_write(id: u64, text: &str) -> Result<(), i64> {
             pids_destroy(k);
         }
     }
-    if (enable | disable) & C_MEMORY != 0 {
-        mem_refresh();
+    if (enable | disable) & (C_MEMORY | C_IO) != 0 {
+        task_refresh();
         sweep();
     }
     Ok(())
@@ -2114,7 +2217,7 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
         }
     }
     // memory の入れものも行き先のものに (charge したページはもとの入れもののまま: Linux の v2 と同じ)
-    mem_refresh();
+    task_refresh();
     sweep();
     changed(src);
     for c in from {
@@ -2232,10 +2335,11 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
             format!("{}\n", count(id))
         }
         F_PIDS_PEAK => format!("{}\n", pids()?.peak),
-        // io.stat: 根はディスクの読み書き (Linux の blkcg_fill_root_iostats)、ほかは数えないので空
+        // io.stat: 根はディスクの読み書き (Linux の blkcg_fill_root_iostats)、ほかは入れもの (と子孫) が読み書きしたもの
         F_IO_STAT if id == ROOT => crate::block::cgroup_io_stat(),
-        F_IO_STAT if g.io => String::new(),
-        F_IO_STAT => return Err(-ENODEV),
+        F_IO_STAT | F_IO_MAX if g.io == 0 => return Err(-ENODEV),
+        F_IO_STAT => io_stat_text(g.io),
+        F_IO_MAX => io_max_text(g.io),
         F_MEM_STAT => mem_stat_text(id)?,
         // memory.*: -memory したあとに開いたままの fd は ENODEV
         F_MEM_CURRENT => format!("{}\n", memcg_of(id)?.usage.load(Ordering::Relaxed) * crate::memlayout::PGSIZE as u64),
@@ -2301,7 +2405,7 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
             let on = |c: u64, bit: u8| {
                 get(c).is_some_and(|k| match bit {
                     C_CPU => k.cpu.is_some(),
-                    C_IO => k.io,
+                    C_IO => k.io != 0,
                     C_MEMORY => k.mem != 0,
                     _ => k.pids.is_some(),
                 })
@@ -2401,6 +2505,7 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
         F_CPU_MAX => cpu_max_write(id, text),
         F_MEM_MAX => mem_max_write(id, text),
         F_MEM_HIGH => mem_high_write(id, text),
+        F_IO_MAX => io_max_write(id, text),
         // Linux の memory_min_write などと swap_high_write、swap_max_write
         F_MEM_MIN | F_MEM_LOW | F_SWAP_HIGH | F_SWAP_MAX => {
             let v = memparse_pages(text.trim())?;
@@ -2538,7 +2643,8 @@ fn file_on(id: u64, f: usize) -> bool {
         F_PIDS_MAX.. => id != ROOT && g.is_some_and(|g| g.pids.is_some()),
         F_MEM_CURRENT..=F_SWAP_EVENTS if id == ROOT => FILES[f].2,
         F_MEM_CURRENT..=F_SWAP_EVENTS => g.is_some_and(|g| g.mem != 0),
-        F_IO_STAT => id == ROOT || g.is_some_and(|g| g.io),
+        F_IO_STAT => id == ROOT || g.is_some_and(|g| g.io != 0),
+        F_IO_MAX => id != ROOT && g.is_some_and(|g| g.io != 0),
         F_CPU_WEIGHT..=F_CPU_BURST => id != ROOT && g.is_some_and(|g| g.cpu.is_some()),
         _ => id != ROOT || FILES[f].2,
     }

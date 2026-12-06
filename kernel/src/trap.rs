@@ -600,6 +600,10 @@ fn handle(tf: &mut TrapFrame, kind: u64, claimed: Option<u32>, esr: u64) {
                     if proc::current().memcg_high != 0 {
                         crate::memcg::handle_high();
                     }
+                    // cgroup の io.max をこえて読み書きした: 出せる時刻まで待つ (Linux の blk-throttle)
+                    if proc::current().io_until != 0 {
+                        crate::blkcg::wait();
+                    }
                     // 起こしたものにゆずる (自分で起こしたとき)
                     if proc::take_resched() {
                         proc::yield_now();

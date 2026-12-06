@@ -120,6 +120,8 @@ pub const MAX_PARTS: usize = 16;
 static IO: [[AtomicU64; 6]; MAX_PARTS] = [const { [const { AtomicU64::new(0) }; 6] }; MAX_PARTS];
 
 fn count(p: &Part, write: bool, sectors: u64, t0: u64) {
+    // cgroup の io.stat と io.max (読み書きしたタスクの入れものに。1 つの要求で 1 回)
+    crate::blkcg::account(write, sectors * SECTOR as u64, 1);
     let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
     let o = if write { 3 } else { 0 };
     for n in [0, p.num] {
@@ -189,6 +191,12 @@ pub fn proc_diskstats() -> String {
         );
     }
     s
+}
+
+/// ディスクの番号 (cgroup の io.stat と io.max の "MAJ:MIN"。区画でなくディスクそのもの)
+pub fn disk_dev() -> Option<(u32, u32)> {
+    let d = DEV.val()?;
+    Some((if d == Dev::Sd { MMC_MAJOR } else { VD_MAJOR }, 0))
 }
 
 /// cgroup の根の io.stat (Linux の blkcg_print_stat: ディスクごとに "MAJ:MIN" と、読み書きがあれば数。ディスクは 1 つ)

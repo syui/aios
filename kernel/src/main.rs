@@ -69,6 +69,7 @@ mod tlsf;
 mod mem;
 mod initrd;
 mod kalloc;
+mod blkcg;
 mod memcg;
 mod memlayout;
 mod prof;
@@ -307,6 +308,8 @@ pub extern "C" fn kmain() -> ! {
     // memory controller: CLONE_INTO_CGROUP の子の入れもの、memory.max をこえた charge の回収と OOM、memory.high の回収と
     // 待ち、memory.events のできごと (スワップの swap.max)
     memcg::register_hooks(memcg::Hooks { of_cgroup: cgroup::mem_of, oom: cgroup::mem_oom, high: cgroup::mem_high, event: cgroup::mem_event });
+    // io controller: CLONE_INTO_CGROUP の子の入れもの
+    blkcg::register_hooks(blkcg::Hooks { of_cgroup: cgroup::io_of });
     timer::every(1, cgroup::cpu_period_tick);
     // /dev/stdin や /proc/self/fd/N で、名前のないものを開くとき [quirk tty-root-fdlink] (proc の magic link)
     sysfile::register_fd_link(procfs::fd_link_file);

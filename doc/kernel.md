@@ -137,10 +137,11 @@ alloc+free は 144 ns。TLSF を通ると 310 ns)。カーネルの中は IRQ �
 
 ## cgroup v2
 
-Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory、io (io.stat だけ)。systemd、runc / crun、aibox が
+Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory、io (io.stat と io.max)。systemd、runc / crun、aibox が
 使う。cgroup.rs (extra) が木とファイルシステムを持ち、core はプロセスのいる番号だけ (Proc の cgroup: ディレクトリの ino と
 同じで Linux の cgroup_id。pidfd の CGROUPID もこれ)。memory の数は memcg.rs (extra)。手本の test/linux.config には
-CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG を足した (ふつうの配布の Linux も入れる)。
+CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING を足した (ふつうの配布の
+Linux も入れる)。
 v1 (mount -t cgroup) は controller のない名前つきの木だけ (cgroup1.rs: 下の「v1 の名前つきの木」)。のこりは doc/todo.json の cgroup。
 
 ### 木とファイル
@@ -198,8 +199,9 @@ Linux の kernel/sched/core.c の cpu_files と fair.c の CFS_BANDWIDTH (system
 
 ### memory と io
 
-Linux の mm/memcontrol.c と mm/page_counter.c (systemd の MemoryMax / MemoryHigh、runc の --memory)。io は io.stat だけ (手本に
-io の方針 (IOCOST、BLK_DEV_THROTTLING) はない)。
+Linux の mm/memcontrol.c と mm/page_counter.c (systemd の MemoryMax / MemoryHigh、runc の --memory)。io は block/blk-cgroup.c の
+io.stat と block/blk-throttle.c の io.max (systemd の IOReadBandwidthMax / IOWriteIOPSMax、runc の --device-read-bps)。
+io.weight (IOCOST) と io.latency は手本にもない。
 
 - ファイル: memory.current、peak、min、low、high、max、events、events.local、stat、oom.group、reclaim と memory.swap.current、
   high、max、peak、events。根には memory.stat、memory.reclaim、io.stat。書きかたは Linux の page_counter_memparse
@@ -226,6 +228,14 @@ io の方針 (IOCOST、BLK_DEV_THROTTLING) はない)。
 - memory.reclaim: のこりの 1/4 ずつ回収し、空かないことが 16 回をこえたら EAGAIN (Linux の user_proactive_reclaim。根は
   ページキャッシュを捨てる。swappiness=0 ならファイルのページだけ)。memory.stat は Linux と同じ 54 の言葉で、pgscan と pgsteal は direct と proactive を数える。
   数えないものは 0
+- io.stat (blkcg.rs): 読み書きしたタスクの入れもの (Proc の iocg) と祖先に、ディスクの rbytes、wbytes、rios、wios を足す
+  (block.rs の count: バイトは bio ごと、回数は分けたあとの要求ごと)。読み書きしたか io.max を書いたディスクだけ行を出す
+  (Linux の blkg)。書き出しのスレッドのものは根に (Linux は +memory もあればページを汚した cgroup に: ext4 の書き出しは
+  fsync したタスクの中なので、そのときは同じ)。aios は O_DIRECT もページキャッシュを通る
+- io.max: "MAJ:MIN rbps= wbps= riops= wiops=" (Linux の tg_set_limit の書きかたとエラー: 0 は ERANGE、ない・分けた
+  ディスクは ENODEV)。読み書きするたびに上限ごとの「次に出せる時刻」を進め (使わなかったぶんは 100 ms まで: Linux の
+  DFL_THROTL_SLICE)、いちばん遅いものまで、ユーザーへ戻るときにタスクを眠らせる (SIGKILL だけで起きる)。親の上限は
+  子孫にもかかる。ちがい: Linux は bio をためておいて出す (同期の読み書きなら、どちらもそのぶんシステムコールが長い)
 
 ### ファイルの知らせ (cgroup.events)
 
@@ -267,10 +277,11 @@ name=systemd や古いコンテナの道具が、プロセスの組の印に使�
 | cgevents (populated、epoll と select、frozen、fork と exit、pids.events) | 140 |
 | threaded | 197 |
 | cpucg (時間はおおまかな幅で。手本が 1 CPU でも LINUX_SMP=4 でも) | 228 |
-| memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 360 |
+| memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 362 |
 | cgroup1 (v1 の名前つきの木: opts、mount、mkdir、files、again、perm、umount) | 132 |
 | memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
 | memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
 | memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0。数はおおまかな幅で) | 46 |
+| iocg @home (io: stat、max、throttle。数と時間はおおまかな幅で) | 75 |
 
 手本は Linux 7.4-rc5。

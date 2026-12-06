@@ -1,0 +1,190 @@
+// cgroup v2 の io controller の数と上限 (Linux の block/blk-cgroup.c の iostat と、block/blk-throttle.c)。木とファイルは
+// cgroup.rs が持ち、ここはロックなしで触る数だけ (ディスクの読み書き (block.rs の count) から、大きなロックなしでも呼ぶ):
+//
+//   入れもの   io を持つ cgroup ごとに 1 つ (番号 1..NSLOT。0 は根: 数えない。根の io.stat はディスクの数)。親の番号と、
+//              ディスクの読み書きの数 (rbytes、wbytes、rios、wios: 子孫のものもふくむ。Linux の blkg_iostat を rstat で
+//              親へ足したもの)、io.stat に行を出すか (Linux の blkg ができた: 読み書きしたか、io.max を書いた)
+//   数える     読み書きしたタスクの入れもの (Proc の iocg: cgroup.rs が cgroup と入れものが変わるたびになおす) から根の
+//              手前まで (Linux の blk_cgroup_bio_start: バイトは bio ごと、回数は分けたあとの要求ごと)。カーネルの
+//              スレッド (書き出し) のものは根に
+//   上限       io.max の rbps、wbps、riops、wiops (Linux の throtl_grp の bps と iops)。読み書きするたびに、入れものと祖先の
+//              上限ごとに「次に出せる時刻」を進め (bytes / bps 秒。使わなかったぶんは 1 スライス (Linux の
+//              DFL_THROTL_SLICE: 100 ms) までしかためない)、いちばん遅いものまでタスクを待たせる (Proc の io_until:
+//              ユーザーへ戻るときに眠る。Linux は bio をためて、その時刻に出す。同期の読み書きなら、どちらもそのぶん
+//              システムコールが長くなる。ロックを持ったまま眠らないように、待つのは戻るときにまとめて)
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
+
+/// 入れものの数の上限 (番号 0 は根)
+pub const NSLOT: usize = 256;
+/// io.max の "max" (bps は U64_MAX、iops は UINT_MAX: Linux の throtl_grp)
+pub const BPS_MAX: u64 = u64::MAX;
+pub const IOPS_MAX: u64 = u32::MAX as u64;
+/// 使わなかったぶんをためる長さ (Linux の DFL_THROTL_SLICE: HZ / 10)
+const SLICE_NS: u64 = 100_000_000;
+
+/// io.stat の数の順
+pub const RBYTES: usize = 0;
+pub const WBYTES: usize = 1;
+pub const RIOS: usize = 2;
+pub const WIOS: usize = 3;
+/// io.max の順 (rbps wbps riops wiops)
+pub const RBPS: usize = 0;
+pub const WBPS: usize = 1;
+pub const RIOPS: usize = 2;
+pub const WIOPS: usize = 3;
+
+pub struct Blkcg {
+    used: AtomicBool,
+    /// 親の入れもの (0 は根)
+    pub parent: AtomicU16,
+    /// io.stat に行を出す (Linux の blkg ができた)
+    seen: AtomicBool,
+    stat: [AtomicU64; 4],
+    lim: [AtomicU64; 4],
+    /// 上限ごとの、次に出せる時刻 (起動からの ns)
+    next: [AtomicU64; 4],
+}
+
+impl Blkcg {
+    const fn new() -> Self {
+        Blkcg {
+            used: AtomicBool::new(false),
+            parent: AtomicU16::new(0),
+            seen: AtomicBool::new(false),
+            stat: [const { AtomicU64::new(0) }; 4],
+            lim: [AtomicU64::new(BPS_MAX), AtomicU64::new(BPS_MAX), AtomicU64::new(IOPS_MAX), AtomicU64::new(IOPS_MAX)],
+            next: [const { AtomicU64::new(0) }; 4],
+        }
+    }
+}
+
+static SLOTS: [Blkcg; NSLOT] = [const { Blkcg::new() }; NSLOT];
+
+/// 番号 s の入れもの (根と、使っていない番号は None)
+// [lockless]
+pub fn get(s: u16) -> Option<&'static Blkcg> {
+    let b = SLOTS.get(s as usize).filter(|_| s != 0)?;
+    b.used.load(Acquire).then_some(b)
+}
+
+/// s から根の手前までの入れもの (下から)
+// [lockless]
+fn chain(s: u16) -> impl Iterator<Item = &'static Blkcg> {
+    let mut c = s;
+    core::iter::from_fn(move || {
+        let b = get(c)?;
+        c = b.parent.load(Relaxed);
+        Some(b)
+    })
+}
+
+/// 親 parent の下に入れものを作る (cgroup.rs: 大きなロックを持って)。いっぱいなら None
+pub fn create(parent: u16) -> Option<u16> {
+    let (s, b) = SLOTS.iter().enumerate().skip(1).find(|(_, b)| !b.used.load(Acquire))?;
+    b.parent.store(parent, Relaxed);
+    b.seen.store(false, Relaxed);
+    for i in 0..4 {
+        b.stat[i].store(0, Relaxed);
+        b.next[i].store(0, Relaxed);
+    }
+    b.lim[RBPS].store(BPS_MAX, Relaxed);
+    b.lim[WBPS].store(BPS_MAX, Relaxed);
+    b.lim[RIOPS].store(IOPS_MAX, Relaxed);
+    b.lim[WIOPS].store(IOPS_MAX, Relaxed);
+    b.used.store(true, Release);
+    Some(s as u16)
+}
+
+/// 入れものを捨てる (-io、rmdir)。数はそのまま親に残る (読み書きしたときに祖先にも足してある)
+pub fn release(s: u16) {
+    if let Some(b) = get(s) {
+        b.used.store(false, Release);
+    }
+}
+
+/// io.stat の数 (行を出さないなら None)
+pub fn stat(s: u16) -> Option<[u64; 4]> {
+    let b = get(s).filter(|b| b.seen.load(Relaxed))?;
+    Some(core::array::from_fn(|i| b.stat[i].load(Relaxed)))
+}
+
+/// io.max の上限 (rbps wbps riops wiops)
+pub fn limits(s: u16) -> [u64; 4] {
+    get(s).map_or([BPS_MAX, BPS_MAX, IOPS_MAX, IOPS_MAX], |b| core::array::from_fn(|i| b.lim[i].load(Relaxed)))
+}
+
+/// io.max を書いた (Linux の blkg_conf_prep: その入れものと祖先に blkg を作る。上限は lim が Some のとき)。待ちの
+/// 時刻は新しく数えなおす (Linux の tg_conf_updated)
+pub fn configure(s: u16, lim: Option<[u64; 4]>) {
+    for b in chain(s) {
+        b.seen.store(true, Relaxed);
+    }
+    let (Some(b), Some(lim)) = (get(s), lim) else { return };
+    for i in 0..4 {
+        b.lim[i].store(lim[i], Relaxed);
+        b.next[i].store(0, Relaxed);
+    }
+}
+
+/// ディスクを bytes バイト、ios 回 読んだ・書いた (block.rs の count: 読み書きしたタスクの中で。大きなロックなしでも)。
+/// 入れものと祖先に足し、io.max の上限をこえていれば、ユーザーへ戻るときに待つ時刻をタスクに
+pub fn account(write: bool, bytes: u64, ios: u64) {
+    // 起動のとき (まだタスクがない) と、カーネルのスレッド (根にいる) は数えない
+    let Some(p) = crate::proc::try_current() else { return };
+    let s = p.iocg;
+    if s == 0 || p.kthread {
+        return;
+    }
+    let (sb, si) = if write { (WBYTES, WIOS) } else { (RBYTES, RIOS) };
+    let (lb, li) = if write { (WBPS, WIOPS) } else { (RBPS, RIOPS) };
+    let now = crate::timer::uptime_ns();
+    let mut until = 0;
+    for b in chain(s) {
+        b.seen.store(true, Relaxed);
+        b.stat[sb].fetch_add(bytes, Relaxed);
+        b.stat[si].fetch_add(ios, Relaxed);
+        for (k, amount, max) in [(lb, bytes, BPS_MAX), (li, ios, IOPS_MAX)] {
+            let lim = b.lim[k].load(Relaxed);
+            if lim >= max || amount == 0 {
+                continue;
+            }
+            let cost = (amount as u128 * 1_000_000_000 / lim as u128).min(u64::MAX as u128) as u64;
+            let mut n = b.next[k].load(Relaxed);
+            loop {
+                let new = n.max(now.saturating_sub(SLICE_NS)).saturating_add(cost);
+                match b.next[k].compare_exchange_weak(n, new, Relaxed, Relaxed) {
+                    Ok(_) => {
+                        until = until.max(new);
+                        break;
+                    }
+                    Err(x) => n = x,
+                }
+            }
+        }
+    }
+    if until > now {
+        p.io_until = p.io_until.max(until);
+    }
+}
+
+/// ユーザーへ戻る前に (Proc の io_until があるとき): その時刻まで眠る (ふつうのシグナルでは起きない。Linux の throttle で
+/// 待つ bio は、シグナルでは戻らない)
+pub fn wait() {
+    let until = core::mem::take(&mut crate::proc::current().io_until);
+    crate::proc::sleep_killable_until_ns(until);
+}
+
+/// cgroup.rs のフック (main.rs がつなぐ)
+pub struct Hooks {
+    /// cgroup の番号から、そこにいるタスクの入れもの (clone3 の CLONE_INTO_CGROUP)
+    pub of_cgroup: fn(u64) -> u16,
+}
+static HOOKS: crate::cell::Early<Option<Hooks>> = crate::cell::Early::new(None);
+
+pub fn register_hooks(h: Hooks) {
+    HOOKS.set(Some(h));
+}
+
+pub fn of_cgroup(id: u64) -> u16 {
+    HOOKS.get().as_ref().map_or(0, |h| (h.of_cgroup)(id))
+}

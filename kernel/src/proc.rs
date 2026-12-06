@@ -734,6 +734,11 @@ pub struct Proc {
     pub memcg_high: u32,
     /// このタスクのカーネルのスタックを数えた memory の入れもの (作ったタスクのもの。0 は数えていない)。終わるときに外す
     pub kstack_memcg: u16,
+    /// cgroup の io controller の入れもの (blkcg.rs の番号。0 は根: 数えない)。cgroup.rs が cgroup と入れものが変わる
+    /// たびになおす (domain の cgroup から上で io を持つはじめのもの)。fork とスレッドで受けつぐ
+    pub iocg: u16,
+    /// io.max の上限をこえて読み書きした: ユーザーへ戻るときに、この時刻 (起動からの ns) まで待つ (blkcg::wait)
+    pub io_until: u64,
     /// cgroup.freeze で凍らせるように言われた (cgroup.rs が set_freezing で立てる: Linux の JOBCTL_TRAP_FREEZE) と、
     /// 凍って眠っている (freeze_while_frozen の中: Linux の cgroup_task_frozen)。シグナルの道で、とけるか SIGKILL まで眠る
     pub freezing: bool,
@@ -1000,6 +1005,8 @@ impl Proc {
         memcg: 0,
         memcg_high: 0,
         kstack_memcg: 0,
+        iocg: 0,
+        io_until: 0,
         freezing: false,
         frozen: false,
         nice: 0,
@@ -2537,6 +2544,29 @@ pub fn sleep_until(chan: usize, deadline: u64) -> Result<bool, i64> {
     Ok(!timed_out)
 }
 
+/// 起動からの deadline ns まで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ起きる (Linux の
+/// schedule_timeout_killable: cgroup の io.max で待たせるところ)
+pub fn sleep_killable_until_ns(deadline: u64) {
+    loop {
+        let p = current();
+        if p.killed || crate::timer::uptime_ns() >= deadline {
+            return;
+        }
+        p.chan = 0;
+        p.wake_at = deadline.div_ceil(crate::timer::TICK_NS).max(1);
+        p.killable = true;
+        p.state = State::Sleeping;
+        p.slept_at = crate::timer::ticks();
+        crate::debug::trace_sleep(0);
+        wq_enter();
+        sched();
+        wq_exit();
+        let p = current();
+        p.killable = false;
+        p.wake_at = 0;
+    }
+}
+
 /// 精しい期限で眠っているものの数 (0 ならタイマの割り込みで見ない)
 pub static HR_SLEEPERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -3219,6 +3249,8 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     // memory の入れものは親のもの (CLONE_INTO_CGROUP ならそこのもの)
     child.memcg = if cgroup.is_some() { crate::memcg::of_cgroup(child.cgroup) } else { parent.memcg };
     child.memcg_high = 0;
+    child.iocg = if cgroup.is_some() { crate::blkcg::of_cgroup(child.cgroup) } else { parent.iocg };
+    child.io_until = 0;
     // rlimit と oom_score_adj はプロセスが受けつぐ (Linux の copy_signal)。スレッドは代表のものを使う
     if !thread {
         let l = if parent.thread { find_leader_any(parent.tgid) } else { None };
