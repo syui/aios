@@ -31,7 +31,8 @@ pkg/ のパッケージを最新に保つ aish-pkg (shell/pkg のプラグイン
   の ldd) と使い方を出して 1 か 2 で終わるもの (vulkaninfo) は動いたとみる。シグナルで落ちたものと 127 はしくじり。PATH と
   XDG_DATA_DIRS は広げたところだけ。`vm: true` なら aios の VM (`-snapshot` で repo/ を出したもの。なければ起こし、終わって
   も止めない。ちがうものが動いていれば使わない) にも `ap -S` で入れて、aiwm と同じ XDG_DATA_DIRS で動かす (このマシンで
-  動いたのに aios で動かなければしくじり)
+  動いたのに aios で動かなければしくじり)。blender は ARMv8.2-A (LSE の不可分の命令、dotprod、fp16) で作るので、既定の
+  TCG の CPU (cortex-a72) では SIGILL (132): 先に `AIOS_CPU=max test/vm.py start --snapshot --www repo` で起こしておく
 - `pkg_scan`: repo/aarch64 のパッケージみな (か names) を、動かさずに copies と needs で。重なったもの (`affected`) と
   depends にない NEEDED (`unresolved`。それのあるパッケージも)。Zig を上げたときなどに (1 分ほど)
 - `pkg_rebuild`: 順に pkgrel+1 → build → test。names がなければ pkg_check の `rebuild` のもの (`unrecorded: true` なら Zig を
