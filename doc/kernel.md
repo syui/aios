@@ -204,13 +204,22 @@ io の方針 (IOCOST、BLK_DEV_THROTTLING) はない)。
 - ファイル: memory.current、peak、min、low、high、max、events、events.local、stat、oom.group、reclaim と memory.swap.current、
   high、max、peak、events。根には memory.stat、memory.reclaim、io.stat。書きかたは Linux の page_counter_memparse
 - 数える (memcg.rs): ページ (kalloc の番号) ごとに持ち主の入れものと種類を持ち (Linux の folio の memcg_data)、kalloc::free が
-  外す。数えるのは無名のページ、ユーザーのページ表、tmpfs。ページキャッシュとカーネルのスタック、slab は数えない (ちがい)。
+  外す。数えるのは無名のページ、ユーザーのページ表、tmpfs、ext4 のキャッシュのページ (ディスクから読んだか、書くために作った
+  タスクの入れものに: Linux の filemap_add_folio。プロセスが終わっても残る)。カーネルのスタックと slab は数えない (ちがい)。
   charge は 1 ページずつ (aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページまとめて先にとっておく)。
   移っても charge はもとのまま (Linux の v2 と同じ)
-- memory.max: こえる charge は、入れものの中だけの回収をしないので、そのまま中のプロセスを OOM で殺す (Linux の
-  mem_cgroup_out_of_memory: badness のいちばん大きいもの)。memory.oom.group なら、いちばん上の oom.group の中のみな
-- memory.high: こえたら、ユーザーへ戻る前に Linux の calculate_high_delay のとおり (こえた割合の 2 乗、2 秒まで) 待たせる
-- memory.reclaim は 0 のほかは EAGAIN (回収しない。根はページキャッシュを捨てる)。memory.stat は Linux と同じ 54 の言葉で、
+- 回収 (vm.rs の reclaim_memcg: Linux の try_to_free_mem_cgroup_pages のファイルのページ): その入れものと子孫が charge した、
+  だれも写していないページをページキャッシュの表と ext4 のキャッシュ (memcg の shrinker) から捨て、足りなければ入れものの中の
+  プロセスの表から、しばらく触れていないファイルのページの写しを外して捨てる。まだディスクにないページは書き出してから。
+  無名のページを入れものごとにスワップへ出すことはしない (ちがい)
+- memory.max: こえる charge は、まず回収して (16 回やりなおす)、それでもだめなら中のプロセスを OOM で殺す (Linux の
+  mem_cgroup_out_of_memory: badness のいちばん大きいもの)。memory.oom.group なら、いちばん上の oom.group の中のみな。
+  ext4 のページは ext4 の中では回収できないので上限を見ずに charge し、ユーザーへ戻る前に同じように回収する。memory.max を
+  下げたときも、回収してから殺す
+- memory.high: こえたら、ユーザーへ戻る前に回収し (Linux の reclaim_high)、それでもこえていれば calculate_high_delay のとおり
+  (こえた割合の 2 乗、2 秒まで) 待たせる。memory.high を下げたときも回収する
+- memory.reclaim: のこりの 1/4 ずつ回収し、空かないことが 16 回をこえたら EAGAIN (Linux の user_proactive_reclaim。根は
+  ページキャッシュを捨てる)。memory.stat は Linux と同じ 54 の言葉で、pgscan と pgsteal は direct と proactive を数える。
   数えないものは 0
 
 ### ファイルの知らせ (cgroup.events)
@@ -255,5 +264,6 @@ name=systemd や古いコンテナの道具が、プロセスの組の印に使�
 | cpucg (時間はおおまかな幅で。手本が 1 CPU でも LINUX_SMP=4 でも) | 228 |
 | memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 360 |
 | cgroup1 (v1 の名前つきの木: opts、mount、mkdir、files、again、perm、umount) | 132 |
+| memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
 
 手本は Linux 7.4-rc5。

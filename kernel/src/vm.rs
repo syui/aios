@@ -596,6 +596,34 @@ pub fn shrink_cache(n: usize) -> usize {
     freed.len()
 }
 
+/// 入れもの s (memcg.rs の番号) と子孫が charge したページを、だれも写していなければ表から n 枚まで外す (入れものの中の
+/// 回収: reclaim_memcg)。ファイルシステムのページそのもの (ext4) はファイルシステムがまだ持つので、その shrinker が
+/// あとで捨てる。外して空いた (読んだ写しの) 数
+fn shrink_cache_memcg(s: u16, n: usize) -> usize {
+    let mut gone = Vec::new();
+    {
+        let mut c = PRIV.lock();
+        let mine = |p: &PrivPage| p.idle() && !p.written && crate::memcg::descends(crate::memcg::owner(p.page), s);
+        let victims: Vec<FileKey> = c.pages.iter().filter(|(_, p)| mine(p)).map(|(k, _)| *k).take(n).collect();
+        for k in &victims {
+            if let Some(p) = c.pages.remove(k) {
+                gone.push((p.page, p.owned));
+            }
+        }
+        for (i, k) in victims.iter().enumerate() {
+            if victims.get(i + 1).is_none_or(|n| (n.0, n.1) != (k.0, k.1)) {
+                c.forget_if_empty((k.0, k.1));
+            }
+        }
+    }
+    let freed = gone.iter().filter(|g| !g.1).count();
+    for (p, _) in gone {
+        kalloc::put(p);
+    }
+    SHRUNK.fetch_add(freed, Ordering::Relaxed);
+    freed
+}
+
 /// ヒープの遅い道 (heap::reclaim) から: 表のロックが取れれば、だれも写していないページを n 枚まで捨てる。
 /// ヒープを使わない (使うと、またそこへ来る)。捨てた数
 pub fn shrink_cache_try(n: usize) -> usize {
@@ -1711,6 +1739,66 @@ fn shrink_all(n: usize) {
         let f: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(f) };
         f(n);
     }
+}
+
+/// memory の入れもの (memcg.rs の番号) ごとにキャッシュを捨てるもの (Linux の memcg_aware な shrinker と、入れものの
+/// LRU の回収): (入れもの, n) で、その入れものと子孫が charge したページを n 枚くらいまで捨てて、捨てた数を返す。ext4 の
+/// ルートをマウントしたときに置く (1 つ)
+static MEMCG_SHRINKER: AtomicUsize = AtomicUsize::new(0);
+
+pub fn register_memcg_shrinker(f: fn(u16, usize) -> usize) {
+    MEMCG_SHRINKER.store(f as usize, Ordering::Release);
+}
+
+fn shrink_memcg(s: u16, n: usize) -> usize {
+    let f = MEMCG_SHRINKER.load(Ordering::Acquire);
+    if f == 0 || n == 0 {
+        return 0;
+    }
+    // SAFETY: register_memcg_shrinker が fn(u16, usize) -> usize だけを置く
+    let f: fn(u16, usize) -> usize = unsafe { core::mem::transmute::<usize, fn(u16, usize) -> usize>(f) };
+    f(s, n)
+}
+
+/// memory.max をこえたフォルトの回収 (cgroup.rs の mem_oom) のあいだ、そのフォルトの表 (ルート): reclaim_memcg が触らない
+static FAULTING: Bkl<usize> = Bkl::new(0);
+
+/// 入れもの s (と子孫) の charge したページを want 枚くらい空ける (Linux の try_to_free_mem_cgroup_pages のファイルの
+/// ページ: aios は無名のページを入れものごとにはスワップへ出さない)。まず写していないキャッシュのページ (表と ext4)、足りなければ
+/// 入れものの中のプロセスの表から、しばらく触れていないファイルのページの写しを外して (AF を落とすだけのことが多いので
+/// 何周か) 捨てる。空けた数
+pub fn reclaim_memcg(s: u16, want: usize) -> usize {
+    let mut freed = shrink_cache_memcg(s, want);
+    freed += shrink_memcg(s, want.saturating_sub(freed));
+    if freed >= want {
+        return freed;
+    }
+    let mut pts = Vec::new();
+    let skip = *FAULTING.get();
+    crate::proc::each_pagetable_of(
+        |p| crate::memcg::descends(p.memcg, s),
+        |pt| {
+            if pt.id() != skip {
+                pts.push(pt as *mut PageTable)
+            }
+        },
+    );
+    if pts.is_empty() {
+        return freed;
+    }
+    for _ in 0..3 {
+        for &p in &pts {
+            // SAFETY: 大きなロックを持って (each_pagetable_of が集めた、生きているプロセスの表)
+            let pt = unsafe { &mut *p };
+            pt.reclaim_file((want - freed).min(RECLAIM_BATCH));
+        }
+        freed += shrink_cache_memcg(s, want - freed);
+        freed += shrink_memcg(s, want.saturating_sub(freed));
+        if freed >= want {
+            break;
+        }
+    }
+    freed
 }
 
 /// /proc/sys/vm/drop_caches の 1: shrinker みなに、捨てられるだけ捨ててもらう
@@ -3269,7 +3357,11 @@ impl PageTable {
         let mut tries = 0;
         while let Err(FaultErr::Memcg(over)) = r {
             tries += 1;
-            if tries > 64 || !crate::memcg::oom(over) {
+            // 回収はこの表に触らない (いま借りている)
+            let was = core::mem::replace(FAULTING.get(), self.id());
+            let ok = tries <= 64 && crate::memcg::oom(over);
+            *FAULTING.get() = was;
+            if !ok {
                 r = Err(FaultErr::Killed);
                 break;
             }

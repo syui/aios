@@ -367,6 +367,12 @@ fn cache_limit(bsize: usize) -> usize {
 fn cache_full(len: usize, bsize: usize) -> bool {
     len >= cache_limit(bsize) || (len >= dirty_base(bsize) && crate::kalloc::nfree() < crate::memlayout::ram_size() / 16 / crate::memlayout::PGSIZE)
 }
+/// キャッシュに入れるページを、いまのタスクの memory の入れものに (Linux の filemap_add_folio の charge。上限は見ない:
+/// こえたらユーザーへ戻る前に入れものの中を回収する。入れもののないタスクと、カーネルのスレッド (書き出し) はなにもしない)
+// [lockless]
+fn charge_file(p: *mut u8) {
+    crate::memcg::charge(p, crate::memcg::FILE, crate::memcg::Limit::None);
+}
 const EROFS: i64 = 30;
 const EFBIG: i64 = 27;
 
@@ -671,6 +677,36 @@ impl Cache {
             return true;
         }
         false
+    }
+
+    /// 入れもの s (memcg.rs の番号) と子孫が charge したブロックで、書いていなくて、だれも写していないものを、古いものから
+    /// n こまで捨てる (Linux の入れものの LRU の回収)。捨てた数。order から外したものは、あとでまとめて片づける
+    fn evict_memcg(&mut self, s: u16, n: usize) -> usize {
+        // order には同じブロックが何度も入っていることがある
+        let mut victims = BTreeSet::new();
+        for &x in self.order.iter() {
+            if victims.len() >= n {
+                break;
+            }
+            let Some(&p) = self.map.get(&x) else { continue };
+            if kalloc::refs(p) > 1 || self.busy(x) || !crate::memcg::descends(crate::memcg::owner(p), s) {
+                continue;
+            }
+            victims.insert(x);
+        }
+        let mut freed = 0;
+        for x in victims {
+            if let Some(p) = self.map.remove(&x) {
+                kalloc::put(p);
+                self.evictions += 1;
+                freed += 1;
+            }
+        }
+        if freed > 0 {
+            let map = &self.map;
+            self.order.retain(|x| map.contains_key(x));
+        }
+        freed
     }
 
     /// 表から外したブロック b のページを返す。ページは参照で持つ (写しているところがまだ見ているかもしれない)。
@@ -1460,6 +1496,8 @@ impl ExtFs {
                     fs.shrink(n);
                 }
             });
+            // memory の入れものの中の回収 (memory.max、memory.high、memory.reclaim) で、その入れもののブロックを捨てる
+            crate::vm::register_memcg_shrinker(|s, n| ExtFs::root_fs().map_or(0, |fs| fs.shrink_memcg(s, n)));
         }
         ExtInode::make(self, ROOT_INO)
     }
@@ -1490,6 +1528,17 @@ impl ExtFs {
             freed += 1;
         }
         freed
+    }
+
+    /// memory の入れもの s とその子孫が charge した、写していない書いたあとのブロックを n こまで捨てる (vm::reclaim_memcg の
+    /// shrinker)。shrink と同じく、ext4 のロックをいっしょに持っているときと、キャッシュをさわっている途中なら何もしない
+    pub fn shrink_memcg(&self, s: u16, n: usize) -> usize {
+        if crate::smp::fs_shared_here() && !crate::smp::fs_owned_here() {
+            return 0;
+        }
+        let _e = fs_lock();
+        let Some(mut c) = self.cache.try_borrow_mut() else { return 0 };
+        c.evict_memcg(s, n)
     }
 
     /// まだディスクに書いていないブロック (メタデータと中身) と、いま書いているブロックのバイト数 (/proc/meminfo の
@@ -1595,6 +1644,7 @@ impl ExtFs {
                     kalloc::free(p);
                     return Err(-EIO);
                 }
+                charge_file(p);
                 c.map.insert(b, p);
                 c.order.push_back(b);
                 p
@@ -1625,6 +1675,7 @@ impl ExtFs {
             kalloc::free(p);
             return Err(-crate::vfs::ERETRY);
         }
+        charge_file(p);
         let mut c = self.cache.borrow_mut();
         let page = match c.map.get(&b) {
             Some(&q) => {
@@ -1693,6 +1744,7 @@ impl ExtFs {
                     None if !shared && c.evict_one() => kalloc::alloc().ok_or(-ENOSPC)?,
                     None => return Err(-ENOSPC),
                 };
+                charge_file(p);
                 if shared {
                     map_edit(|| c.map.insert(b, p));
                 } else {
@@ -1760,6 +1812,7 @@ impl ExtFs {
             }
             let Some(p) = kalloc::alloc_dirty() else { break };
             unsafe { core::ptr::copy_nonoverlapping(buf[k * self.bsize..].as_ptr(), p, self.bsize) };
+            charge_file(p);
             c.map.insert(blk, p);
             c.order.push_back(blk);
             c.readahead += 1;
@@ -4645,7 +4698,10 @@ impl ExtFs {
         }
         for _ in 0..want {
             match kalloc::alloc() {
-                Some(p) => pages.push(p),
+                Some(p) => {
+                    charge_file(p);
+                    pages.push(p)
+                }
                 None => {
                     pages.iter().for_each(|&p| kalloc::free(p));
                     return refuse(4);

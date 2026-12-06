@@ -47,17 +47,20 @@
 //              1 つの runqueue で
 //   memory     親の cgroup.subtree_control に +memory で、子に memory.current / peak / min / low / high / max / events /
 //              events.local / stat / oom.group / reclaim と memory.swap.*。根にも memory.stat (システムぜんたい) と
-//              memory.reclaim。数と charge は memcg.rs (無名のページ、ページ表、tmpfs: ページキャッシュとカーネルのスタックは
-//              数えない)。memory.max をこえる charge は memcg.rs → mem_oom: events の max と oom を数え、中のプロセスで
-//              badness のいちばん大きいものを SIGKILL (oom.group なら中のみな)。memory.high をこえたら mem_high が
-//              events の high を数えてユーザーへ戻る前に待たせる。memory.max を下げたら、中のものが下回るまで殺す。
-//              aios は入れものの中だけの回収をしない (memory.reclaim は 0 のほか EAGAIN)。domain の controller: threaded の
+//              memory.reclaim。数と charge は memcg.rs (無名のページ、ページ表、tmpfs、ext4 のキャッシュ: カーネルのスタックは
+//              数えない)。回収は vm.rs の reclaim_memcg (mem_reclaim: 入れものと子孫のページキャッシュ)。memory.max をこえる
+//              charge は memcg.rs → mem_oom: events の max を数えて回収し、だめなら oom を数えて中のプロセスで badness の
+//              いちばん大きいものを SIGKILL (oom.group なら中のみな)。上限を見ない ext4 のページで max か high をこえたら、
+//              mem_high がユーザーへ戻る前に回収し (max はだめなら OOM)、high はこえたぶん待たせる。memory.max / high を
+//              下げたら回収し、max は中のものが下回るまで殺す。memory.reclaim は 1/4 ずつ回収 (16 回空かなければ EAGAIN)。
+//              domain の controller: threaded の
 //              cgroup にはなく、タスクのいる cgroup では +memory は EBUSY。タスクの入れものは domain から上で memory を
 //              持つはじめのもの (Proc の memcg: 移す・+memory / -memory のたびに mem_refresh)。-memory / rmdir した入れものは
 //              ページがなくなるまで残る (cgroup.stat の nr_dying_subsys_memory)
 //   io         +io で子に io.stat (空: 数えない)。根の io.stat はディスクの読み書き
 //   v1         名前つきの木 (mount -t cgroup -o none,name=NAME) は cgroup1.rs
-// まだ: v1 の controller (v2 にあるまま)、io の上限 (io.max、io.weight: 手本も BLK_DEV_THROTTLING と IOCOST がない)、memory の回収
+// まだ: v1 の controller (v2 にあるまま)、io の上限 (io.max、io.weight: 手本も BLK_DEV_THROTTLING と IOCOST がない)、無名のページの
+// 入れものごとのスワップ
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -1328,10 +1331,29 @@ fn mem_kill(over: u16) -> Oom {
     Oom::Killed
 }
 
+/// 入れもの s (と子孫) から want ページくらいを回収する (Linux の try_to_free_mem_cgroup_pages: 32 ページから)。
+/// memory.stat の pgscan と pgsteal (proactive は memory.reclaim から、でなければ direct) を数える。空けた数
+fn mem_reclaim(s: u16, want: u64, proactive: bool) -> u64 {
+    use crate::memcg::*;
+    let got = crate::vm::reclaim_memcg(s, want.max(32) as usize) as u64;
+    if got > 0 {
+        let (scan, steal) = if proactive { (V_PGSCAN_PROACTIVE, V_PGSTEAL_PROACTIVE) } else { (V_PGSCAN_DIRECT, V_PGSTEAL_DIRECT) };
+        vm_event(s, scan, got);
+        vm_event(s, steal, got);
+    }
+    got
+}
+
+/// まだディスクにない (書いている) ページがある: 書き出すまで捨てられない
+fn mem_dirty() -> bool {
+    crate::vfs::dirty_bytes() != (0, 0)
+}
+
 /// memcg.rs の oom (charge が memory.max でしくじった。大きなロックを持って: Linux の try_charge_memcg の終わり)。
-/// memory.events の max を数え、回収しても (aios は入れものの中だけの回収をしない) 空かなければ oom を数えて OOM で
-/// 殺す。すぐやりなおしてよければ true。でなければ false (vm.rs → trap.rs が、殺されたなら終わり、でなければ少し待って
-/// やりなおす: 殺したものが終わってページが戻るまで)
+/// memory.events の max を数え、入れものの中を回収して (16 回やりなおす) 空けば true (すぐやりなおす)。空かなくて、
+/// まだディスクにないページがあれば、書き出しのスレッドに頼んで false (書き出すまで捨てられない)。なければ oom を数えて
+/// OOM で殺して false (vm.rs → trap.rs が、殺されたなら終わり、でなければ少し待ってやりなおす: 殺したものが終わって
+/// ページが戻るまで)
 pub fn mem_oom(over: u16) -> bool {
     use crate::memcg;
     let me = proc::current();
@@ -1340,12 +1362,62 @@ pub fn mem_oom(over: u16) -> bool {
     }
     let Some(m) = memcg::get(over) else { return true };
     mem_event(over, memcg::E_MAX);
-    if m.usage.load(Ordering::Relaxed) < m.max.load(Ordering::Relaxed) {
+    let fits = || m.usage.load(Ordering::Relaxed) < m.max.load(Ordering::Relaxed);
+    for _ in 0..MAX_RECLAIM_RETRIES {
+        if fits() {
+            return true;
+        }
+        if mem_reclaim(over, 1, false) == 0 {
+            break;
+        }
+    }
+    if fits() {
         return true;
+    }
+    if mem_dirty() && crate::vfs::kick_flusher() {
+        return false;
     }
     mem_event(over, memcg::E_OOM);
     mem_kill(over);
     false
+}
+
+/// 上限を見ずに charge した (ファイルのページ) あと、入れもの c が memory.max をこえていれば、memory.events の max を
+/// 数えて回収する (Linux の try_charge_memcg の回収を、ユーザーへ戻る前に)。まだディスクにないページしかなければ、
+/// 書き出してから。それでもこえていれば oom を数えて OOM で殺す
+fn mem_over_max(c: u16) {
+    use crate::memcg;
+    let Some(m) = memcg::get(c) else { return };
+    let over = || m.usage.load(Ordering::Relaxed).saturating_sub(m.max.load(Ordering::Relaxed));
+    if over() == 0 {
+        return;
+    }
+    mem_event(c, memcg::E_MAX);
+    let (mut retries, mut synced) = (MAX_RECLAIM_RETRIES, false);
+    // 空けても空けても (ほかのタスクが charge しつづけて) こえたままのときのために、回数は 64 まで
+    for _ in 0..64 {
+        if over() == 0 {
+            return;
+        }
+        if mem_reclaim(c, over(), false) > 0 {
+            continue;
+        }
+        if !synced && mem_dirty() {
+            synced = true;
+            let _ = crate::vfs::sync_all_wait();
+            continue;
+        }
+        if retries == 0 {
+            break;
+        }
+        retries -= 1;
+    }
+    let p = proc::current();
+    if over() == 0 || p.killed || crate::signal::fatal_pending(p) {
+        return;
+    }
+    mem_event(c, memcg::E_OOM);
+    mem_kill(c);
 }
 
 /// Linux の calculate_high_delay (HZ を 1000 として ms で): s から根の手前までで memory.high をこえた割合 (2^20 を 1) の
@@ -1362,9 +1434,10 @@ fn high_delay(s: u16, nr: u64) -> u64 {
     (ms * nr as u128 / 64).min(2000) as u64
 }
 
-/// memcg.rs の handle_high (memory.high をこえて charge したあと、ユーザーへ戻る前に: Linux の
-/// mem_cgroup_handle_over_high)。こえている入れもの (根の手前まで) の memory.events に high を数えて回収し (aios は
-/// しない)、こえた分に応じて待たせる (10 ms までは待たない、2 秒まで。回収をあきらめるまで 16 回やりなおす)
+/// memcg.rs の handle_high (memory.high をこえて charge したあとか、上限を見ずに charge して memory.max をこえたあと、
+/// ユーザーへ戻る前に: Linux の mem_cgroup_handle_over_high)。memory.max をこえている入れものは回収する (mem_over_max)。
+/// high をこえている入れもの (根の手前まで) は memory.events に high を数えて回収し (Linux の reclaim_high)、こえた分に
+/// 応じて待たせる (10 ms までは待たない、2 秒まで。回収できたあいだと、できなくても 16 回までは、回収しなおす)
 pub fn mem_high() {
     use crate::memcg;
     let p = proc::current();
@@ -1372,22 +1445,35 @@ pub fn mem_high() {
     if s == 0 || n == 0 {
         return;
     }
-    for round in 0..=MAX_RECLAIM_RETRIES {
+    let maxed: Vec<u16> = memcg::chain(s).filter(|(_, m)| m.usage.load(Ordering::Relaxed) > m.max.load(Ordering::Relaxed)).map(|(c, _)| c).collect();
+    for c in maxed {
+        mem_over_max(c);
+    }
+    let (mut retries, mut first) = (MAX_RECLAIM_RETRIES, true);
+    for _ in 0..64 {
         let p = proc::current();
         if p.killed || crate::signal::fatal_pending(p) {
             return;
         }
         let over: Vec<u16> = memcg::chain(s).filter(|(_, m)| m.usage.load(Ordering::Relaxed) > m.high.load(Ordering::Relaxed)).map(|(c, _)| c).collect();
+        let mut got = 0;
         for c in over {
             mem_event(c, memcg::E_HIGH);
+            got += mem_reclaim(c, if first { n } else { 32 }, false);
         }
+        first = false;
         let ms = high_delay(s, n);
         if ms <= 10 {
             return;
         }
-        if round == MAX_RECLAIM_RETRIES {
-            let _ = proc::sleep_until(0, crate::timer::ticks_after(ms * 1_000_000));
+        if got > 0 {
+            continue;
         }
+        if retries == 0 {
+            let _ = proc::sleep_until(0, crate::timer::ticks_after(ms * 1_000_000));
+            return;
+        }
+        retries -= 1;
     }
 }
 
@@ -1448,20 +1534,28 @@ fn tunable_text(v: u64) -> String {
     if v >= crate::memcg::MAX { String::from("max\n") } else { format!("{}\n", v * crate::memlayout::PGSIZE as u64) }
 }
 
-/// memory.max に書く (Linux の memory_max_write): 上限を変え、中のものがそれより多ければ、回収 (aios はしない) の
-/// かわりに oom を数えて OOM で殺し、それが終わるのを待つ (シグナルが来るか、殺せるものがなくなるまで)
+/// memory.max に書く (Linux の memory_max_write): 上限を変え、中のものがそれより多ければ回収し (空かないことが 16 回
+/// まで)、それでも多ければ oom を数えて OOM で殺し、それが終わるのを待つ (シグナルが来るか、殺せるものがなくなるまで)
 fn mem_max_write(id: u64, text: &str) -> Result<(), i64> {
     let v = memparse_pages(text.trim())?;
     let m = memcg_of(id)?;
     let s = get(id).map_or(0, |g| g.mem);
     m.max.store(v, Ordering::Relaxed);
+    let mut retries = MAX_RECLAIM_RETRIES;
     for _ in 0..1000 {
-        if m.usage.load(Ordering::Relaxed) <= v || get(id).is_none_or(|g| g.mem != s) {
+        let u = m.usage.load(Ordering::Relaxed);
+        if u <= v || get(id).is_none_or(|g| g.mem != s) {
             break;
         }
         let p = proc::current();
         if p.killed || crate::signal::deliverable(p) {
             break;
+        }
+        if retries > 0 {
+            if mem_reclaim(s, u - v, false) == 0 {
+                retries -= 1;
+            }
+            continue;
         }
         mem_event(s, crate::memcg::E_OOM);
         if matches!(mem_kill(s), Oom::Nobody) {
@@ -1474,8 +1568,32 @@ fn mem_max_write(id: u64, text: &str) -> Result<(), i64> {
     Ok(())
 }
 
-/// memory.reclaim に書く (Linux の user_proactive_reclaim): "量 [swappiness=0〜200|max]"。aios は入れものの中だけの
-/// 回収をしない: 0 のほかは EAGAIN (根はページキャッシュを捨てて、足りなければ EAGAIN)
+/// memory.high に書く (Linux の memory_high_write): 中のものが下回るまで回収する (空かないことが 16 回をこえたら、
+/// シグナルが来たらやめる)
+fn mem_high_write(id: u64, text: &str) -> Result<(), i64> {
+    let v = memparse_pages(text.trim())?;
+    let m = memcg_of(id)?;
+    let s = get(id).map_or(0, |g| g.mem);
+    m.high.store(v, Ordering::Relaxed);
+    let mut retries = MAX_RECLAIM_RETRIES;
+    for _ in 0..1000 {
+        let u = m.usage.load(Ordering::Relaxed);
+        if u <= v || get(id).is_none_or(|g| g.mem != s) || crate::signal::deliverable(proc::current()) {
+            break;
+        }
+        if mem_reclaim(s, u - v, false) == 0 {
+            if retries == 0 {
+                break;
+            }
+            retries -= 1;
+        }
+    }
+    Ok(())
+}
+
+/// memory.reclaim に書く (Linux の user_proactive_reclaim): "量 [swappiness=0〜200|max]"。のこりの 1/4 ずつ (32 ページ
+/// から) 入れものの中を回収し、空かないことが 16 回をこえたら EAGAIN、シグナルが来たら EINTR (根はページキャッシュを
+/// 捨てる)。aios は無名のページを入れものごとにはスワップへ出さない (swappiness は見るだけ)
 fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
     let t = text.trim();
     let (bytes, rest) = memparse(t);
@@ -1494,11 +1612,24 @@ fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
             None => return Err(crate::why::inval()),
         }
     }
-    let n = (bytes / crate::memlayout::PGSIZE as u64) as usize;
-    if n == 0 || (id == ROOT && crate::vm::shrink_cache(n) >= n) {
-        return Ok(());
+    let s = if id == ROOT { 0 } else { get(id).filter(|g| !g.dead && g.mem != 0).map(|g| g.mem).ok_or(-ENODEV)? };
+    let want = bytes / crate::memlayout::PGSIZE as u64;
+    let (mut got, mut retries) = (0, MAX_RECLAIM_RETRIES);
+    while got < want {
+        if crate::signal::deliverable(proc::current()) {
+            return Err(-crate::proc::EINTR);
+        }
+        let batch = (want - got) / 4;
+        let r = if s == 0 { crate::vm::shrink_cache(batch.max(32) as usize) as u64 } else { mem_reclaim(s, batch, true) };
+        if r == 0 {
+            if retries == 0 {
+                return Err(-EAGAIN);
+            }
+            retries -= 1;
+        }
+        got += r;
     }
-    Err(-EAGAIN)
+    Ok(())
 }
 
 /// memory.peak と memory.swap.peak に書いた口 (Linux の cgroup_of_peak の watchers: cgroup、ファイル、口の値)
@@ -2258,14 +2389,14 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
         }
         F_CPU_MAX => cpu_max_write(id, text),
         F_MEM_MAX => mem_max_write(id, text),
-        // Linux の memory_min_write などと swap_high_write、swap_max_write (memory.high を下げても回収はしない)
-        F_MEM_MIN | F_MEM_LOW | F_MEM_HIGH | F_SWAP_HIGH | F_SWAP_MAX => {
+        F_MEM_HIGH => mem_high_write(id, text),
+        // Linux の memory_min_write などと swap_high_write、swap_max_write
+        F_MEM_MIN | F_MEM_LOW | F_SWAP_HIGH | F_SWAP_MAX => {
             let v = memparse_pages(text.trim())?;
             let m = memcg_of(id)?;
             let a = match f {
                 F_MEM_MIN => &m.min,
                 F_MEM_LOW => &m.low,
-                F_MEM_HIGH => &m.high,
                 F_SWAP_HIGH => &m.swap_high,
                 _ => &m.swap_max,
             };

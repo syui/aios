@@ -727,8 +727,8 @@ pub struct Proc {
     /// cgroup の memory controller の入れもの (memcg.rs の番号。0 は根: 数えない)。cgroup.rs が cgroup と入れものが
     /// 変わるたびになおす (domain の cgroup から上で memory を持つはじめのもの)。fork とスレッドで受けつぐ
     pub memcg: u16,
-    /// memory.high をこえて charge したページの数: ユーザーへ戻るときに待たせる (memcg::handle_high → cgroup.rs の
-    /// mem_high。Linux の memcg_nr_pages_over_high)
+    /// memory.high (上限を見ない ext4 のページなら memory.max も) をこえて charge したページの数: ユーザーへ戻るときに
+    /// 回収して待たせる (memcg::handle_high → cgroup.rs の mem_high。Linux の memcg_nr_pages_over_high)
     pub memcg_high: u32,
     /// cgroup.freeze で凍らせるように言われた (cgroup.rs が set_freezing で立てる: Linux の JOBCTL_TRAP_FREEZE) と、
     /// 凍って眠っている (freeze_while_frozen の中: Linux の cgroup_task_frozen)。シグナルの道で、とけるか SIGKILL まで眠る
@@ -1914,10 +1914,15 @@ pub fn maybe_executing(id: (usize, u64)) -> bool {
 }
 
 /// 使われているアドレス空間ごとに 1 回 f (スレッドで共有しているものも 1 回)
-pub fn each_pagetable(mut f: impl FnMut(&mut PageTable)) {
+pub fn each_pagetable(f: impl FnMut(&mut PageTable)) {
+    each_pagetable_of(|_| true, f)
+}
+
+/// each_pagetable の、keep に合うプロセスのものだけ (memory の入れものの中のもの: vm::reclaim_memcg)
+pub fn each_pagetable_of(keep: impl Fn(&Proc) -> bool, mut f: impl FnMut(&mut PageTable)) {
     let mut seen: Vec<usize> = Vec::new();
     for p in live() {
-        let Some(mm) = p.mm.as_ref().filter(|_| p.state != State::Unused) else { continue };
+        let Some(mm) = p.mm.as_ref().filter(|_| p.state != State::Unused && keep(p)) else { continue };
         if seen.contains(&mm.id()) {
             continue;
         }

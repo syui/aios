@@ -15,6 +15,10 @@
 //              大きなロックの道へ行き、そこで cgroup.rs の mem_oom が回収するか、入れものの中のものを OOM で殺す)。
 //              high をこえたら、ユーザーへ戻るときに cgroup.rs の mem_high が待たせる (Proc の memcg_high: Linux の
 //              memcg_nr_pages_over_high)。速い道は high もこえないときだけ charge する
+//   ファイル   ext4 のキャッシュのページは、ディスクから読んだか書くために作ったタスクの入れものに (FILE。上限を見ずに:
+//              ext4 の中では回収できないので、こえたらユーザーへ戻る前に cgroup.rs の mem_high が回収する。Linux の
+//              filemap_add_folio の charge)。回収は vm.rs の reclaim_memcg (ext4 の memcg の shrinker が、その入れものと
+//              子孫が持つ、写していない書いたあとのブロックを捨てる。足りなければ入れものの中のプロセスの写しを外す)
 //   消えかけ   rmdir / -memory した入れものは、ページがなくなるまで番号を空けない (Linux の dying の memcg: 親の
 //              usage にもそのぶん残る)。cgroup.rs の片づけ (sweep) が、ページがなくなってから release する
 use alloc::boxed::Box;
@@ -367,10 +371,28 @@ pub fn charge(page: *mut u8, kind: u16, lim: Limit) -> bool {
         return false;
     }
     commit(s, page, kind);
-    if lim != Limit::High && over_high(s) {
+    // high か (上限を見ない charge: ファイルのページで) max をこえたら、ユーザーへ戻る前に回収する
+    if lim != Limit::High && (over_high(s) || (lim == Limit::None && over_limit(s))) {
         p.memcg_high = p.memcg_high.saturating_add(1);
     }
     true
+}
+
+/// s から根の手前のどこかが memory.max をこえている (上限を見ない charge のあと: ファイルのページ)
+// [lockless]
+pub fn over_limit(s: u16) -> bool {
+    chain(s).any(|(_, m)| m.usage.load(Relaxed) > m.max.load(Relaxed))
+}
+
+/// page (kalloc のページ) を charge した入れもの (していなければ 0)。入れものの中の回収 (ext4 のキャッシュ) が見る
+pub fn owner(page: *mut u8) -> u16 {
+    let t = OWNER.load(Acquire);
+    let i = crate::kalloc::page_index(page);
+    if t.is_null() || i >= OWNER_N.load(Relaxed) {
+        return 0;
+    }
+    // SAFETY: i は表の中 (上で見た)
+    unsafe { &*t.add(i) }.load(Relaxed) & SLOT_MASK
 }
 
 /// kalloc::free から: ページ (番号 i) を charge していれば外す (Linux の mem_cgroup_uncharge)
@@ -425,7 +447,8 @@ pub struct Hooks {
     /// charge が memory.max でしくじった (over は上限をこえた入れもの。大きなロックを持って): 回収するか、OOM で
     /// 入れものの中のものを殺す。やりなおしてよければ true (いまのタスクが殺されたなら false)
     pub oom: fn(u16) -> bool,
-    /// ユーザーへ戻る前: memory.high をこえて charge したぶん (Proc の memcg_high) を回収して待たせる
+    /// ユーザーへ戻る前: memory.high をこえて charge したぶん (Proc の memcg_high) を回収して待たせる。上限を見ない
+    /// charge (ファイルのページ) で memory.max をこえたものも回収する
     pub high: fn(),
 }
 static HOOKS: crate::cell::Early<Option<Hooks>> = crate::cell::Early::new(None);
