@@ -1788,7 +1788,7 @@ pub fn mounts_text_of(ns: Option<Rc<MountNs>>) -> String {
 pub fn sync_all() {
     // MAP_SHARED で書いたページを先にファイルへ
     crate::vm::sync_shared();
-    sync_roots();
+    let _ = sync_roots();
 }
 
 /// マウントしているファイルシステムの根 (どの namespace のものも。同じものが何度も入っていることがある)
@@ -1818,18 +1818,29 @@ pub fn dirty_bytes() -> (u64, u64) {
     (d, w)
 }
 
-/// マウントしているファイルシステムの根に sync (書き出し) をたのむ
-fn sync_roots() {
+/// 書き出しにしくじったファイルシステム (根の id().0) と errno
+pub type SyncErrors = Vec<(usize, i64)>;
+
+/// マウントしているファイルシステムの根に sync (書き出し) をたのむ (同じファイルシステムは 1 度)。しくじったものを返す
+fn sync_roots() -> SyncErrors {
+    let mut seen = alloc::collections::BTreeSet::new();
+    let mut errs = Vec::new();
     for r in all_roots() {
-        if let Err(e) = r.sync() {
+        let id = r.id().0;
+        if seen.insert(id)
+            && let Err(e) = r.sync()
+        {
             println!("sync: error {}", e);
+            errs.push((id, e));
         }
     }
+    errs
 }
 
 /// sync_all を、書き出しがディスクを眠って待つようにして (fsync、sync、syncfs、RWF_SYNC、reboot: システムコールの
-/// いちばん外から。ほかのプロセスはそのあいだも動く。前は書き終わるまで大きなロックを持って回っていた)
-pub fn sync_all_wait() {
+/// いちばん外から。ほかのプロセスはそのあいだも動く。前は書き終わるまで大きなロックを持って回っていた)。
+/// しくじったファイルシステムを返す (fsync などは、そのファイルのものならエラーに: sync_error)
+pub fn sync_all_wait() -> SyncErrors {
     // MAP_SHARED のページは、表を借りながらファイルに書くので、眠らないところで
     crate::vm::sync_shared();
     if crate::proc::try_current().is_some() && crate::smp::holding() {
@@ -1837,6 +1848,16 @@ pub fn sync_all_wait() {
     } else {
         sync_roots()
     }
+}
+
+/// ino のファイルシステムの書き出しがしくじっていれば、その errno (sync_all_wait の答えから)。
+/// aios がえらんだちがい (fsync-error-sticky): 書けなかったページは捨てずに書いていない印をのこし (extfs の flush が
+/// 印を戻す)、次の書き出しでまた書く。なので、書けるまで fsync はいつもエラーを返し、書けたら 0。Linux は
+/// しくじったページを書いたことにして、エラーは開いたものごとに 1 度だけ知らせる (errseq: やりなおしの fsync は 0
+/// なのに、データはディスクにない)
+pub fn sync_error(ino: &InodeRef, errs: &SyncErrors) -> Result<(), i64> {
+    let id = ino.id().0;
+    errs.iter().find(|e| e.0 == id).map_or(Ok(()), |e| Err(e.1))
 }
 
 /// 次に暇なときに書き出す時刻 (ticks)
@@ -1951,7 +1972,7 @@ extern "C" fn flusher() -> ! {
         let t0 = crate::smp::timed_now();
         crate::smp::seg_begin(&Cause::Kthread, t0);
         let sw = SWITCHES.load(Relaxed);
-        sync_all_wait();
+        let _ = sync_all_wait();
         let slept = SWITCHES.load(Relaxed) != sw;
         let t1 = crate::smp::timed_now();
         crate::smp::account(Cause::Kthread, t1.saturating_sub(t0), slept, t1);

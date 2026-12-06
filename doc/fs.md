@@ -97,8 +97,13 @@ fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で L
 
 test/fchroot.c は root で Linux と 8 行同じ。
 
-### sync_file_range と vmsplice
+### fsync、sync_file_range と vmsplice
 
+- fsync、fdatasync、syncfs: aios はファイルシステムをまるごと書いて待つ (vfs::sync_all_wait。ファイルごとに分けない)。
+  ディスクへ書けなければ、そのファイルのファイルシステムのものならエラー。書けなかったページはのこって次の書き出しでまた書くので、
+  書けるまで毎回エラー、書けたら 0 (aios がえらんだちがい fsync-error-sticky。doc/linux.md の「aios がえらんだちがい」)。
+  sync_file_range (WRITE)、msync (MS_SYNC)、O_SYNC / O_DSYNC と RWF_SYNC / RWF_DSYNC の write も同じ (write は書いた数でなく
+  エラー)。sync(2) は何も返さない。たしかめは /proc/ai/ctl の fail io (doc/debug.md) と test/chosen.c
 - sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じくみな (PostgreSQL の initdb と checkpointer が使う)。
   test/syncrange.c は Linux と 20 行同じ
 - vmsplice (splice.rs、extra): Linux の fs/splice.c と同じ順で flags、fd (O_PATH や読めも書けもしない口は EBADF)、iovec (1024

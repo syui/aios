@@ -267,6 +267,10 @@ pub trait FaultInject: Sync {
     fn page(&self) -> bool {
         false
     }
+    /// ディスクへの書き出しをしくじらせるか (EIO)
+    fn io(&self) -> bool {
+        false
+    }
 }
 
 struct NoFail;
@@ -308,6 +312,11 @@ pub fn should_fail_alloc_page() -> bool {
         PAGE_HIT.store(true, Relaxed);
     }
     hit
+}
+
+/// ディスクへの書き出しを EIO にするか (Linux の should_fail_request: fail_make_request。block.rs の書くところ)
+pub fn should_fail_io() -> bool {
+    FAIL_ON.load(Relaxed) && FAULT.val().io()
 }
 
 /// should_fail_alloc_page がしくじらせた (oom::on_fault が見て下ろす: わざと取れなくしたのなら、メモリは足りているので

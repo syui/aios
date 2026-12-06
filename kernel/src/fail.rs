@@ -6,6 +6,8 @@
 //   fail pid N|name NAME oom [TIMES]                 同じく、耐えないところだけ: 予備から渡り、次のシステムコールで oom.rs が
 //                                                    いちばん大きなプロセスを殺す (-snapshot の VM で)
 //   fail pid N|name NAME page [TIMES]                同じく物理ページ (kalloc) を
+//   fail pid N|name NAME io [TIMES]                  そのプロセスが書かせるディスクへの書き出し (block.rs) を EIO に
+//                                                    (fsync の中の書き出しなど。書き出しのスレッドのものは別)
 //   fail off                                        やめる
 // TIMES (既定 1) 回しくじらせたら、決まりはそのまま残って効かなくなる (hits で何回効いたかがわかる)。
 // heap、oom、page は、カーネルの中の「取れなかった」道を確かめるもの。page (kalloc) は Option で返るので、そのプロセスが
@@ -22,6 +24,7 @@ enum What {
     Heap,
     Oom,
     Page,
+    Io,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +112,11 @@ pub fn page() -> bool {
     ON.load(Relaxed) && take(What::Page).is_some()
 }
 
+/// ディスクへの書き出しをしくじらせるか (EIO)
+pub fn io() -> bool {
+    ON.load(Relaxed) && take(What::Io).is_some()
+}
+
 /// core の入り口 (debug.rs) につなぐもの (main.rs)
 pub struct Ops;
 
@@ -123,6 +131,9 @@ impl crate::debug::FaultInject for Ops {
     }
     fn page(&self) -> bool {
         page()
+    }
+    fn io(&self) -> bool {
+        io()
     }
 }
 
@@ -149,6 +160,7 @@ pub fn ctl(arg: &str) -> Result<(), i64> {
         Some("heap") => What::Heap,
         Some("oom") => What::Oom,
         Some("page") => What::Page,
+        Some("io") => What::Io,
         _ => return Err(crate::why::inval()),
     };
     let (mut nr, mut errno) = (u64::MAX, 0);
@@ -187,6 +199,7 @@ pub fn json() -> alloc::string::String {
         What::Heap => alloc::string::String::from("\"what\":\"heap\""),
         What::Oom => alloc::string::String::from("\"what\":\"oom\""),
         What::Page => alloc::string::String::from("\"what\":\"page\""),
+        What::Io => alloc::string::String::from("\"what\":\"io\""),
     };
     format!("{{\"rule\":{{{},{},\"left\":{},\"hits\":{}}}}}\n", target, what, r.left, r.hits)
 }

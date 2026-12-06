@@ -3124,7 +3124,7 @@ impl ExtFs {
                 let mut wb = core::mem::take(&mut c.freed_wb);
                 c.freed.take_from(&mut wb);
                 // 書けなかった: 印を戻す (中身はキャッシュにある。そのあと書きかえられたものには、もう印がついている。
-                // 捨てたブロックは戻さない)
+                // 捨てたブロックは戻さない)。次の書き出しでまた書き、書けるまで fsync はエラー (fsync-error-sticky)
                 for &b in &data {
                     if c.map.contains_key(&b) && !c.dirty.contains(&b) {
                         c.data.insert(b);

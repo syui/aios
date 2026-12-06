@@ -44,8 +44,8 @@ pub(crate) fn fail(a: &Value, pwd: &str) -> Value {
             let Some(e) = errno_of(if s(a, "errno").is_empty() { "ENOMEM" } else { s(a, "errno") }) else { return error("errno: a name (ENOMEM, EIO ...) or a number") };
             format!("fail {} sys {} {} {}", target, sc, e, times)
         }
-        "heap" | "oom" | "page" => format!("fail {} {} {}", target, what, times),
-        w => return error(format!("what: sys / heap / oom / page, not {}", w)),
+        "heap" | "oom" | "page" | "io" => format!("fail {} {} {}", target, what, times),
+        w => return error(format!("what: sys / heap / oom / page / io, not {}", w)),
     };
     if let Err(e) = write_root("/proc/ai/ctl", &rule) {
         return error(format!("{} ({})", e, rule));

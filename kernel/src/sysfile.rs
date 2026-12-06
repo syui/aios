@@ -626,18 +626,19 @@ const O_DSYNC: u32 = 0o10000;
 
 /// 書けたら、RWF_DSYNC / RWF_SYNC か、O_DSYNC / O_SYNC のついたファイル (open か F_SETFL) なら、ディスクまで書いて
 /// から戻る (Linux の generic_write_sync: IOCB_DSYNC は RWF_DSYNC と f_flags の O_DSYNC から。パイプやソケットの
-/// O_DSYNC は何もしない)。前は O_DSYNC / O_SYNC で開いても書き残したまま戻っていた
-fn write_sync(f: &FileRef, flags: u32, done: usize) {
+/// O_DSYNC は何もしない)。ディスクへ書けなければ、書いた数でなくそのエラー (Linux と同じ。fsync-error-sticky)
+fn write_sync(f: &FileRef, flags: u32, done: usize) -> Result<(), i64> {
     if done == 0 || flags & SYNC_LATER != 0 {
-        return;
+        return Ok(());
     }
     let dsync = {
         let b = f.borrow();
         b.flags & O_DSYNC != 0 && matches!(b.kind, Kind::Inode(..))
     };
     if flags & (RWF_DSYNC | RWF_SYNC) != 0 || dsync {
-        vfs::sync_all_wait();
+        sync_file(f)?;
     }
+    Ok(())
 }
 
 /// write の中身。append: Some(true) で終わりに (RWF_APPEND)、Some(false) で O_APPEND でも位置に (RWF_NOAPPEND)。
@@ -716,7 +717,7 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             break;
         }
     }
-    write_sync(&f, flags, done);
+    write_sync(&f, flags, done)?;
     Ok(done as i64)
 }
 
@@ -878,7 +879,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     {
         inotify::file_event(path, i, inotify::IN_MODIFY);
     }
-    write_sync(&f, flags, done);
+    write_sync(&f, flags, done)?;
     Ok(done as i64)
 }
 
@@ -896,8 +897,19 @@ pub fn fsync(fd: u64, fs: bool) -> R {
             return Err(crate::why::inval());
         }
     }
-    vfs::sync_all_wait();
-    Ok(0)
+    // syncfs も同じ (Linux の f_sb_err は 1 度だけ)
+    sync_file(&f).map(|_| 0)
+}
+
+/// みなを書いて待ち (vfs::sync_all_wait)、f のファイルシステムの書き出しがしくじっていればそのエラー。aios がえらんだ
+/// ちがい (fsync-error-sticky): 書けなかったページはのこるので、書けるまで毎回エラーを返す (vfs::sync_error)
+fn sync_file(f: &FileRef) -> Result<(), i64> {
+    let errs = vfs::sync_all_wait();
+    let ino = match &f.borrow().kind {
+        Kind::Inode(i, _) => Some(i.clone()),
+        _ => None,
+    };
+    ino.map_or(Ok(()), |i| vfs::sync_error(&i, &errs))
 }
 
 /// sync_file_range(fd, offset, nbytes, flags) (Linux の fs/sync.c)。書き出しを頼む (SYNC_FILE_RANGE_WRITE) なら、aios は
@@ -923,7 +935,7 @@ pub fn sync_file_range(fd: u64, off: i64, n: i64, flags: u64) -> R {
         return Err(-ESPIPE);
     }
     if flags & WRITE != 0 {
-        vfs::sync_all_wait();
+        sync_file(&f)?;
     }
     Ok(0)
 }
@@ -1048,7 +1060,7 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
         }
         Ok(done)
     })?;
-    write_sync(&f, flags, done);
+    write_sync(&f, flags, done)?;
     Ok(done as i64)
 }
 
@@ -1135,7 +1147,7 @@ pub fn pwritev(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
         }
         Ok(done)
     })?;
-    write_sync(&f, flags, done);
+    write_sync(&f, flags, done)?;
     Ok(done as i64)
 }
 

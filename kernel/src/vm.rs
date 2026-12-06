@@ -2119,10 +2119,17 @@ impl PageTable {
             }
             va = v.end;
         }
+        // ディスクへ書けなければそのエラー (Linux の msync も vfs_fsync_range のエラーを先に。aios は書けるまで毎回:
+        // fsync-error-sticky)
+        let mut serr = None;
         for i in inos {
-            let _ = i.sync();
+            if let Err(e) = i.sync() {
+                serr.get_or_insert(e);
+            }
         }
-        if einval {
+        if let Some(e) = serr {
+            Err(e)
+        } else if einval {
             Err(-22)
         } else if gap {
             Err(-12)

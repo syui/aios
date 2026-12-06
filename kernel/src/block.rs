@@ -154,7 +154,7 @@ pub fn read_part(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
 
 pub fn write_part(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     let _p = crate::prof::span("block:write");
-    if sector + (buf.len() / SECTOR) as u64 > p.len {
+    if sector + (buf.len() / SECTOR) as u64 > p.len || crate::debug::should_fail_io() {
         return Err(-5);
     }
     let t0 = crate::timer::uptime_ns();
@@ -243,7 +243,7 @@ pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result
         let _p = crate::prof::span("block:write");
         let p = root();
         let n = chunk.len() as u64 * spp;
-        if at + n > p.len {
+        if at + n > p.len || crate::debug::should_fail_io() {
             return Err(-5);
         }
         let t0 = crate::timer::uptime_ns();
@@ -269,7 +269,7 @@ pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result
 pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
     let _p = crate::prof::span("block:write");
     let p = root();
-    if sector + (buf.len() / SECTOR) as u64 > p.len {
+    if sector + (buf.len() / SECTOR) as u64 > p.len || crate::debug::should_fail_io() {
         return Err(-5);
     }
     let t0 = crate::timer::uptime_ns();

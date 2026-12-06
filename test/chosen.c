@@ -1383,6 +1383,52 @@ static void getrusage_fields(void) {
           ok && b.ru_nsignals == 0 && b.ru_msgsnd == 0 && b.ru_msgrcv == 0, got);
 }
 
+// fsync-error-sticky: ディスクへの書き出しにしくじったら、aios はページを書いていないままのこして次の書き出しでまた書き、
+// 書けるまで fsync がそのエラーを返す (書けたら 0)。Linux は 1 度だけ知らせて (fd ごと、errseq)、ページは書いたことに
+// する (やりなおしの fsync は 0 なのに、データはディスクにない)。aios は /proc/ai/ctl の fail io で、このプロセスの
+// ディスクへの書き出しを 2 回しくじらせる (root か wheel)。手本の Linux にはしくじらせる口がないので skip。ext4 だけ
+static void fsync_error_sticky(int tmpfs) {
+    if (tmpfs)
+        return;
+    if (!on_aios) {
+        printf("skip fsync-error-sticky: the reference Linux has no write fault injection\n");
+        return;
+    }
+    int fd = mkfile(".ch-fe", "sticky", 0);
+    fsync(fd);
+    int c = open("/proc/ai/ctl", O_WRONLY);
+    char rule[64], got[160], b[64];
+    snprintf(rule, sizeof rule, "fail pid %d io 2", (int)getpid());
+    int e[4] = {0};
+    // 書き出しのスレッドが先に書くと (しくじらせるのはこのプロセスの書き出しだけ)、fsync に書くものがない: 3 回まで
+    for (int t = 0; t < 3; t++) {
+        if (c < 0 || write(c, rule, strlen(rule)) < 0) {
+            printf("skip fsync-error-sticky: /proc/ai/ctl: %s\n", strerror(errno));
+            if (c >= 0)
+                close(c);
+            close(fd);
+            rm(".ch-fe");
+            return;
+        }
+        if (pwrite(fd, t & 1 ? "sticky" : "STICKY", 6, 0) != 6) {
+            perror("pwrite");
+            exit(2);
+        }
+        for (int k = 0; k < 4; k++)
+            e[k] = fsync(fd) < 0 ? errno : 0;
+        if (e[0])
+            break;
+    }
+    if (write(c, "fail off", 8) < 0)
+        perror("fail off");
+    close(c);
+    snprintf(got, sizeof got, "fsync = %s, %s, %s, %s; file %s", e[0] ? strerror(e[0]) : "0", e[1] ? strerror(e[1]) : "0",
+             e[2] ? strerror(e[2]) : "0", e[3] ? strerror(e[3]) : "0", body(fd, b, sizeof b));
+    check("fsync-error-sticky", e[0] == EIO && e[1] == EIO && !e[2] && !e[3], e[0] == EIO && !e[1], got);
+    close(fd);
+    rm(".ch-fe");
+}
+
 int main(int argc, char **argv) {
     struct utsname u;
     on_aios = uname(&u) == 0 && !strcmp(u.sysname, "aios");
@@ -1405,6 +1451,7 @@ int main(int argc, char **argv) {
         fanotify_read_error();
         fanotify_fd_perm();
         fanotify_fd_perm_wait();
+        fsync_error_sticky(tmpfs);
         // ファイルシステムによらないもの
         if (i == 1) {
             select_ebadf();
