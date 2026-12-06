@@ -1,4 +1,4 @@
-# nftables: Linux と同じファイアウォールの道具 nft (aios のカーネルの nf_tables: kernel/src/nftables.rs、doc/aios.md の
+# nftables: Linux と同じファイアウォールの道具 nft (aios のカーネルの nf_tables: kernel/src/nftables.rs、doc/net.md の
 #   「ファイアウォール (nftables)」)。静的なバイナリ 1 つで /opt/c に入る
 #   nft -f FILE (決まりを入れる)、nft list ruleset (いまの決まり)、nft -j (JSON)、nft add table / chain / rule ...
 #   中で使う libnftnl (nf_tables の netlink の形)、libmnl (netlink の小さなライブラリ)、jansson (nft -j の JSON) も

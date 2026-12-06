@@ -14,7 +14,7 @@
 //     {"op":"kernel","action":"install","path":"/usr/src/aios/target/Image"}
 //                         新しいカーネルを /boot/Image.new に置き、試す entry (aios-new+1.conf) を作る
 //     {"op":"kernel","action":"revert"}   試すのをやめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
-// 起動したとき: 新しいカーネルを試していたら (systemd-boot と同じ boot counting。doc/aios.md の「改造」)、
+// 起動したとき: 新しいカーネルを試していたら (systemd-boot と同じ boot counting。doc/tools.md の「改造」)、
 //   それで起動していれば (aios.new=1) /boot/Image にし (systemd-bless-boot の役)、ほかので起動していれば試すのをやめる
 //   答え: {"ok":true|false,"status":N,"out":"...","err":"..."}
 // だれが頼んだかは SO_PEERCRED で見る。変える操作は root と wheel のグループの人だけ。
@@ -495,7 +495,7 @@ fn cancel() {
     let _ = std::fs::remove_file(NEW);
 }
 
-/// 新しいカーネルを試す / やめる。試すのは systemd-boot と同じ boot counting (doc/aios.md の「改造」)
+/// 新しいカーネルを試す / やめる。試すのは systemd-boot と同じ boot counting (doc/tools.md の「改造」)
 fn kernel(action: &str, path: &str) -> Result<String, String> {
     match action {
         "install" => {

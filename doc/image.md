@@ -1,0 +1,182 @@
+# container image (ap image と aibox --image)
+
+aios のパッケージから distroless のような小さな container image を作る `ap image` と、それを docker も root もなしに
+aios の上で動かす `aibox --image`。見本の docker/ (serve、gitea、atproto、ai の chat と courier) と CI も。
+
+## ap image
+
+Google の distroless と同じ考えで、動かすものとそれが使うものだけの image を作る。ちがいは Debian の .deb からではなく
+aios のパッケージから切り出すこと (user/src/lib/oci.rs)。なので OS と同じ版・同じ CVE の見はりのまま (`ap -Syu` で新しく
+なったものが、次の image に入る)。
+
+```sh
+ap image [--conf FILE] [-o OUT] DEF.json   # OUT が .tar なら OCI のアーカイブ (docker load、skopeo)、ほかはそのディレクトリ
+```
+
+- DEF (image/*.json): `name`、`packages` (依存もたどる)、`files` (要るもの。ディレクトリならその下ぜんぶ)、`config` (OCI の
+  config: Entrypoint、User、Env など)、`version` (タグ。なければ packages の 1 つめの版から pkgrel と epoch をのぞいたもの)。
+  `add` は自分でビルドしたもの (`[{"from": "target/release/serve", "to": "/usr/local/bin/serve"}]`。from は DEF から。
+  `owner` と `mode` も) をいちばん上の層に入れ、ELF なら要るライブラリを packages からたどる。`dirs` は持ち主と mode を
+  決めた空のディレクトリ (名前つきボリュームははじめにこれを写すので、nonroot のサービスがそのまま書ける)。`install` は
+  下の「builder と docker/」
+- ELF は PT_INTERP と DT_NEEDED を RPATH・RUNPATH ($ORIGIN)、/etc/ld-musl-aarch64.path、/lib:/usr/local/lib:/usr/lib の順に
+  さがして入れる (シンボリックリンクはたどった先と両方。見つからなければ止まる)
+- 層: base (/etc/passwd と group の root・nobody・nonroot (65532)、os-release の ID=aios、/tmp 1777、/home/nonroot と
+  /root 700、/lib → usr/lib)、つぎにパッケージごとに 1 層 (依存が先。ライセンスも)。層は image のあいだで同じものになる。
+  setuid と setgid は落とす
+- 同じものから同じ digest: 時刻はパッケージの BUILDDATE の新しいもの (`SOURCE_DATE_EPOCH` があればそれ)、持ち主は 0
+  (nonroot の家だけ 65532)、名前の順、gzip の時刻は 0。x86_64 の Linux で作っても aios の中で作っても 1 バイトもちがわない
+- 注: manifest に `ai.syui.aios.packages` (入れたパッケージと版)、層に `ai.syui.aios.package`、config に
+  org.opencontainers.image.* (source は github.com/syui/aios)
+- パッケージは `$XDG_CACHE_HOME/aipkg` (なければ ~/.cache/aipkg) に取る (/var/cache/aipkg に同じ sha256 があればそれ)
+
+| image | 中身 | 大きさ (gzip) |
+|---|---|---|
+| aios-static | base と CA 証明書。静的なバイナリに | 116 KB |
+| aios-cc | + musl (ld-musl と libc.so)、libgcc_s。musl で動的にリンクしたものに | 597 KB |
+| aios-node | + node 26 (Entrypoint) と libstdc++ (gcc-libs)。npm もシェルもない | 51.5 MB |
+| aios | builder: base をまるごと (aish、ap、coreutils、zsh、sudo など)。`/bin/sh` は aish | 36.7 MB |
+| aios-gitea | + gitea、git (http も)、フックが使う sh (aish)・env・cat・basename・dirname・test | 51.2 MB |
+| aios-postgres | + PostgreSQL 19 と docker-entrypoint.sh。65532 で起きる | |
+| aios-redis | + redis-server と redis-cli。65532 で起きる | |
+
+リポジトリの中の `ghcr.io/...:TAG@sha256:...` を新しいものにそろえるのは aish-pkg の `pkg_image` (doc/pkg.md の「ツール」)。
+
+## builder と docker/
+
+builder (image/aios.json の `"install": true`) はパッケージをまるごと入れ、aipkg と同じ入れた記録 (`/var/lib/aipkg/local`)
+をその層に書く。なので中の `ap -Q` は入っているものを知っていて、`ap -Sy NAME` は足すだけ。docker build の FROM にする。
+見本は docker/ (Dockerfile、compose.yml、.dockerignore と、std だけの小さな HTTP サーバー serve):
+
+```bash
+docker compose -f docker/compose.yml up -d --build
+```
+
+- Dockerfile: builder で `ap -Sy cargo` (はじめに -y)、要るものだけ COPY、`. /etc/profile.d/cargo.sh && cargo build
+  --release --locked` (RUN はログインしないシェルなので、リンカの設定を読む。base-devel がなければ rust-lld で静的)。
+  aios-static に COPY --from して `USER 65532:65532`、`ENTRYPOINT` は絶対パス。FROM は tag と digest で固める。
+  .dockerignore は入れるものだけを書く (`*` のあとに `!Cargo.toml` など)
+- compose.yml: `read_only` と /tmp の tmpfs (noexec、nosuid、nodev)、`cap_drop: ALL`、`no-new-privileges`、
+  `user: 65532:65532`、`init: true`、`ipc: private`、pids・mem・cpus・nofile・core の上限、`127.0.0.1` だけの ports、
+  `serve --check` の healthcheck (curl も sh もない)、NET の sysctls (redirect と source route を受けない、ip_forward など)
+- serve: 読み書きは 5 秒で切る、頭は 8 KiB まで、同時に 64 まで (ほかは 503)、GET と HEAD のほかは 405、nosniff と no-store
+
+docker なしで aios の上だけで作るなら docker/serve.json (add。静的なら 223 KB の image。base-devel の cc で動的にリンク
+したら musl の libc.so と libgcc_s も入る):
+
+```bash
+cd docker && cargo build --release && ap image -o serve.tar serve.json && aibox --image ./serve.tar
+```
+
+## CI (image.yml)
+
+.github/workflows/image.yml (arm64 の Ubuntu。1 日 1 回と、image/・docker/・ap image を変えた push と、手で) が、
+image/*.json をみな 2 回作って 1 バイトもちがわないかを見て、docker run でためす (node の版・nonroot・https、シェルがない
+こと、static と cc に hello、builder の `ap -Q`)。docker/ は compose の守りのまま起こして、healthy、curl、405、
+`docker inspect` (65532、読むだけ、cap なし、no-new-privileges) を見る。gitea、redis、postgres、docker/bluesky-social も
+(下)。main なら `ghcr.io/syui/NAME` に版と latest で置く (skopeo で digest を変えずに。同じ digest があれば置かない)。
+ai/repo のパッケージが新しくなれば image も新しくなる。arm64 だけ (x86 では `--platform linux/arm64` と qemu)。
+
+```sh
+docker run --rm ghcr.io/syui/aios-node:26.13.1 -e 'console.log(process.version)'
+```
+
+## gitea (image/gitea.json)
+
+Entrypoint は `gitea`、Cmd は `web`、データはみな /var/lib/gitea (65532 の 0750、HOME も中の git/)。gitea web は
+`GITEA__` の環境変数を読まないので、はじめに 1 度 `gitea config edit-ini --apply-env` で app.ini に入れる。フックは
+シェルの台本なので sh と env・cat などだけ入れ、はじめの app.ini (`SCRIPT_TYPE = sh`) を置いておく。
+
+```bash
+docker volume create gitea
+docker run --rm -v gitea:/var/lib/gitea -e GITEA__security__INSTALL_LOCK=true -e GITEA__database__DB_TYPE=sqlite3 \
+  ghcr.io/syui/aios-gitea --config /var/lib/gitea/custom/conf/app.ini config edit-ini --apply-env --in-place
+docker run -d -p 127.0.0.1:3000:3000 -v gitea:/var/lib/gitea --read-only --tmpfs /tmp --cap-drop ALL \
+  --security-opt no-new-privileges ghcr.io/syui/aios-gitea
+```
+
+aios の上では `aibox -b ~/gitea:/var/lib/gitea --image ghcr.io/syui/aios-gitea` (bind は image の中身をかくすので、
+~/gitea/custom/conf は先に作る)。aios の VM で web、sqlite、HTTP の push (フックは image の中の aish)、clone まで通る。
+CI は名前つきボリュームと --read-only、cap なしで起こして、git push とフック、API の commits まで見る。
+
+## atproto (docker/bluesky-social)
+
+公式の GitHub の名前にそろえた NAME/Dockerfile (atproto、did-method-plc、indigo、jetstream、ozone、social-app) と
+compose.yml。ai/at の Dockerfile と compose.yml が土台で、ビルドは builder、動かすのは aios-node と aios-static。
+
+- node のものは `ENTRYPOINT []` と CMD の node (ai/at の `command: node ...` がそのまま使える)。node 26 と pnpm にそろえる
+  (ozone と relay の admin UI は `pnpm import` してから。lockfile の版は固めたまま)。ozone は `nodeLinker: hoisted` を
+  pnpm-workspace.yaml に (yarn と同じならべ方が要る)
+- Go のもの (relay、jetstream、bskyweb) は CGO_ENABLED=0 の静的なもの (relay の sqlite は使えない。ai/at の本番は Postgres)。
+  social-app は devEngines の Node 24 を取ってこないよう、ビルドのときだけ onFail を warn に
+- pds の better-sqlite3 は builder の node-gyp と zig の c++ でビルドする (make の既定の CXX は g++、base-devel の cc / c++ は
+  node-gyp の -Wl,--exclude-libs を外す)
+- database と redis は aios-postgres と aios-redis (digest で固める)。はじめから 65532 で cap もいらない (公式の alpine の
+  ものは root で起きて chown してから下りる)。そのかわり data/postgres と data/redis は 65532 のものに
+- compose.yml の IPv6 の sysctl はコメントにしてある (IPv4 だけのネットワークにつないだ eth0 は Docker 26.0.2 から IPv6
+  なし)。ネットワークに IPv6 を入れるときに外す
+- envs/、configs/、data/、repos/ は ai/at と同じ置き場 (repos/NAME を context に)
+
+```bash
+cd docker/bluesky-social
+git clone https://github.com/bluesky-social/atproto repos/atproto   # ほかも同じ (did-method-plc は did-method-plc/did-method-plc)
+mkdir -p data/postgres data/redis
+sudo chown -R 65532:65532 data/postgres data/redis                 # database と redis は 65532 で動く
+docker compose build && docker compose up -d                      # envs/ と configs/ は ai/at のもの
+```
+
+たしかめ:
+
+- image.yml: compose.yml そのもので database と redis を起こし、init.sql の DB、TCP の scram、redis の BGSAVE、65532・
+  読むだけの根・cap なしを見る。did-method-plc を Postgres といっしょに起こし (eth0 に IPv6 がないことも)、DID を作る
+- bluesky.yml: upstream の固めた commit で 6 つをみな作り、better-sqlite3 (pds) と sharp (bsky) とバイナリが動くかを見る。
+  大きさ (2026-11-13): pds 324 MB、bsky 318 MB、ozone (web) 605 MB、plc 202 MB、relay 40 MB など
+- aios の上 (test/at-aios.sh。VM は AIOS_MEM=6G): database、redis、plc、PDS (aios の上で pnpm でビルドしたもの) を
+  aibox --image で起こし、アカウントを作る (PDS が plc に DID を作り、Postgres に入る)、投稿、getRecord、listRecords、
+  repo の CAR まで通る
+
+のこりは doc/todo.json の `image` (bsky などのこりのサービスを aios の上で、ai/at に入れるか、x86_64。いまは arm64 だけ)。
+
+## ai の chat と courier (docker/ai)
+
+ai/chat と ai/courier (ai/at の compose.yml の chat と courier) は docker/ai/NAME/Dockerfile。builder で
+`ap -Sy cargo base-devel openssl` (courier は protobuf も) と `OPENSSL_STATIC=1 cargo build --release --locked`、動かすのは
+aios-cc (upstream の gcr.io/distroless/cc-debian13 と同じところ)。aios の cargo は musl に動的にリンクするのが決まりで
+(rust-lld では proc-macro の共有ライブラリをつなげない)、OpenSSL (doc/pkg.md の「ほかのものが前提にするライブラリと道具」)
+と sqlite (rusqlite の bundled) は中に入る。CI (ai.yml) は、使うライブラリが libc.so と libgcc_s.so.1 だけか、守りのまま
+起こして /xrpc/_health、courier は Postgres といっしょに起こして表ができたかを見る。aios-chat は 14 MB。
+
+## aios の上で動かす (aibox --image)
+
+docker も root もいらない (user/src/bin/aibox.rs、user/src/lib/ocistore.rs。aibox は doc/tools.md の「砂場 (aibox)」)。
+IMAGE のあとはみな image へ (docker run と同じ)。
+
+```sh
+aibox --image ghcr.io/syui/aios-node:26.13.1 -e 'console.log(process.version)'   # なければ ap image pull で取る
+aibox -b ~/app:/app:ro -e NODE_ENV=production --image ghcr.io/syui/aios-node:26.13.1 /app/main.js
+aibox --image public.ecr.aws/docker/library/alpine:3.22 sh                         # よその image も (arm64 のもの)
+aibox --image ./node.tar                                                          # ap image -o で作ったもの
+ap image pull NAME... / ap image ls / ap image rm NAME...                         # 置き場 (~/.cache/aios/images)
+```
+
+- 置き場は OCI の image layout。`ap image pull` は registry の API で名前のない人として (401 なら Bearer の token)。index
+  なら linux/arm64 のもの。blob は sha256 をたしかめてから置き、ほかのホストへのリダイレクト (CDN) には Authorization を
+  見せない (http.rs)。アーカイブ (パスが / ./ ../ で始まるか .tar で終わる) は `localhost/TITLE:VER` の名前に。`rm` は使わ
+  なくなった blob とひろげた根も消す
+- 根: 層を `~/.cache/aios/rootfs/HEX` (manifest の sha256) に一度だけひろげる (whiteout も。setuid、デバイス、FIFO は入れ
+  ない)
+- uname は linux の形 (sysname Linux、release `7.4.0-aios-...`。glibc を静的につないだものは release の版を見る)。
+  `--uname aios` で aios の形のまま
+- 動かしかた: ユーザーの namespace で外の自分を image の User に、マウントの namespace で根を読むだけに bind して chroot。
+  /tmp は空の tmpfs、/dev は空の tmpfs に null zero full random urandom tty、/etc/hosts と /etc/resolv.conf は外のもの、
+  家が空なら tmpfs、`-b HOST:PATH[:ro]`。PID、UTS (ホスト名は image の名前)、IPC も分け、`--no-net` なら NET も (lo だけ。
+  `-n PORT` でその口だけ)。書けるのは /tmp、/dev、家、`-b` だけ (landlock。根は EROFS)。seccomp はいつもの DEFAULT_DENY に
+  chroot も (中で chroot できると外の / へ出られる)。環境は image の Env と PATH・HOME・HOSTNAME・TERM、`-e K[=V]`。
+  `-u USER[:GROUP]`、`--entrypoint CMD`。終わりの番号とシグナルは中のものと同じ (SIGTERM なら 143)
+- 使うカーネルのもの (ユーザーの namespace の中の chroot、ファイルの bind マウント、tmpfs の持ち主、chroot の中の
+  unshare(CLONE_NEWUSER) は EPERM、書く口の open の errno の順、landlock の中の chroot): `test/ldiff.sh container` が
+  Linux 7.4 と 54 行まるごと同じ。動かしているあいだも、外のプロセスの大きなロックなしの open と作る・消すはそのまま
+  (test/cwdrace.c、test/createrace.c の otherns)
+- はかったもの (2026-11-12、aios の VM): aios-node を pull して (54 MB) 動かすまで 10〜25 秒、2 回めからは `node -e 0` まで
+  0.6〜0.8 秒、Alpine の `true` は 0.01 秒
+- のこり: overlay がないので根は読むだけ (書くのは /tmp、家、-b)

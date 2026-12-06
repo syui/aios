@@ -179,7 +179,7 @@ pub fn write(root: &Path, out: &Path, prev: Option<&Path>, answer: &Value, rs: &
                     title: format!("Linux {} ({}) is out; the reference is {}", v, kind, refv),
                     link: "https://www.kernel.org/".into(),
                     since: first(&id),
-                    summary: format!("test/linux-vm.sh build {how}; aish sysdiff base {v}; test/sysdiff-ci.sh golden {how}; the other tests on both Linux (doc/aios.md: Linux 7.4 に合わせる)"),
+                    summary: format!("test/linux-vm.sh build {how}; aish sysdiff base {v}; test/sysdiff-ci.sh golden {how}; the other tests on both Linux (doc/linux.md: 手本の Linux)"),
                 });
                 lj.push(json!({ "id": id, "kind": kind, "version": v, "reference": refv, "since": first(&id) }));
             }

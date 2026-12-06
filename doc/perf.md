@@ -1,0 +1,585 @@
+# 速さ (大きなロックの外へ)
+
+速さの測りかた (bench、/proc/ai/prof、/proc/bkl、lockbench) と、大きなロック (BKL) の外へ出した道 (ファイル、メモリ、
+眠りと起こし) がいまどう動くか、守る決まりと確かめかた。測った記録の全部は doc/bench/ (fs.md、net.md、smp.md と
+.jsonl)。のこりの課題は doc/todo.json の bkl-file。
+
+## 測る
+
+速さは **測る → 記録する → くらべる → いちばん遅いところを見つけて直す → また測る** のくりかえしで上げる。
+
+### 測るプログラム
+
+aios でも Linux でも動く (同じ libc の静的なもの)。1 行 1 つの JSON で、op ごとの 1 回の µs か MB/s。
+
+- test/fsbench.c: ファイルのよくある操作 (create、stat、open、4 KiB の書き読み、readdir、rename、unlink、mkdir、16 MiB
+  の書き読み、fsync など。中身は doc/bench/fs.md)
+- test/netbench.c: ループバック。パイプ、AF_UNIX、TCP、UDP の 1 バイトの往復 (2 つのプロセスの `*_rr` と、1 つの
+  `*_local`)、epoll で待つ往復、流しこみ、connect から閉じるまで、`futex_rr` (2 つのスレッドが futex で起こしあう)。パ
+  イプの往復はくらべるための土台。`-r RUNS` でくりかえし、`-o OP,...` で選ぶ
+- test/smpbench.c: getppid、stat、open、4 KiB の読み書き、作って消す、パイプ、AF_UNIX、mmap、fork など (中身は
+  doc/bench/smp.md) を、1 つのプロセスと CPU の数だけのプロセス (それぞれ自分のファイルなど) で。伸び (1 つのときの何
+  倍まわせたか) と、op ごとに大きなロックを待った割合と長く持ったシステムコール。1 つの op を prof で分けるときは
+  `-a -o OP`
+- test/appendbench.c、test/zbench.c、test/workload.sh (下の「ファイルの終わりへの書きたし」「本物のビルド」「ふだんの
+  しごと」)、test/append.c と test/trunc.c (書き足し・上書き・切りつめ)
+- test/fsyncstall.c: `fsync` を回すあいだ (`-n` は fsync しない書き手のあいだ) に、別のプロセスの `uname` (大きなロッ
+  クを取る) が何 ms 止まるか。おそいディスクのまねは `AIOS_DISK_OPTS=throttling.iops-write=N bin/run.sh`
+
+### aish の bench
+
+aish-vm の `bench` (shell/vm/src/bench.rs) は、`kind` (fs、net、smp) のプログラムを VM (`-snapshot`、`smp` 個の CPU。
+smp は 4、ほかは 1 が既定) で n 回動かして op ごとのまんなかをとり、`prof on` にした回で /proc/ai/prof の part ごとの
+割合と時間の多い区間を出す。`against` で 2 つの aios のカーネルを、`linux` で同じプログラムを手本の Linux
+(test/linux-vm.sh の latest) でくらべる (どちらも QEMU の cortex-a72、同じ CPU の数、2 GiB: `LINUX_CPU` と
+`LINUX_SMP`)。`record` は doc/bench/KIND.jsonl に 1 回 1 行 (いつ、コミット (作業中なら dirty)、VM とホスト、op ごとの
+値と比、part と区間) を足し、doc/bench/KIND.md (表と「直すところの候補」: Linux より遅いもの、前より 1 割より遅くなっ
+たもの) を作りなおす。記録はリポジトリに入れる (コミットしてから測って記録し、記録をコミットする)。前の記録からの変わ
+りかたはいつも `since_last` に出る。`show` は測らずに記録を見る。
+
+### /proc/ai/prof
+
+ctl に `prof on` から `prof off` まで、区間 (`part:what`。part は kernel.json の名前で、test/kernel-json.py が確かめ
+る) ごとの `count` `total_us` `self_us` `avg_us` と、part ごとの `self_us` と割合 (`pct`: いちばん多いものがボトルネッ
+ク)。self_us は CPU を使った時間で、眠っていた時間 (proc.rs の sched で CPU を手放してから戻るまで) は、いちばん内側の
+区間の `wait_us` に分ける (往復の bench で、相手を待つ時間が read に見えないように)。区間はシステムコール (syscall.rs
+の sys_span)、inet:*、unix:*、file:pipe_*、proc:* (wakeup、fork_*、exit_*)、vfs / extfs / vm / block / jbd2 など。TCG
+では区間 1 つに 10 µs ほどかかるので、どこが重いかは prof で分け、速さは prof を切ってくらべる。
+
+### /proc/bkl (大きなロックの統計)
+
+`/proc/bkl` (`/proc/ai/bkl` も同じ。`echo > /proc/bkl` か ctl の `bkl reset` で数えなおす):
+
+- CPU ごとの待った時間と持った時間 (100% は CPU 1 つぶん)、デバイス (ディスク、GPU) とスケジューラを待った時間、フォル
+  トの種類
+- 長く持ったシステムコール。1 つめの引数が fd のもの (syscall::FD_SYS) は、開いたものの種類 (file::CLASSES: file、
+  pipe、unix、inet、tty …) ごとに `read pipe` のように分ける。`(kernel thread)` は書き出しのスレッドが 1 回まわるあい
+  だ持っていた時間
+- 大きなロックなしの道ごとの、答えた数と、ふつうの道へ行ったわけごとの数 (stat、open / close、作る・消す、pwrite、書き
+  たし、getdents64、read、パイプと AF_UNIX)
+- `unlocked FILE:LINE`: 大きなロックのものに、持たずにさわったところ (doc/kernel.md の「だれが守るか
+  (kernel/src/cell.rs)」)
+
+時計 (cntvct) を読むのは TCG で 1 回 150 ns ほどなので、待った・持った時間 (大きなロック、ext4 のロック) とフォルトの
+時間は、くじ (smp::SAMPLE。xorshift で 8 回に 1 回: 決まった順だと、交互に呼ぶものの片方だけが測られる) にあたったもの
+だけ測って 8 倍する。回数はいつも数える。
+
+### lockbench と trapbench
+
+`echo lockbench > /proc/ai/ctl` (kernel/src/lockstat.rs) は、スピンロック、ヒープの取って返す、大きなロックを放して取
+りなおす、時計を読む (uptime_ns)、物理ページを 1 枚・1024 枚取って返す (kalloc)、64 KiB の memcpy (1 バイトずれたもの
+も) と 4 KiB の memset (mem.S) の 1 回の ns を kmsg に出す (kernel.json の `bench` の spinlock、heap、smp、mem)。aish
+の `bench` はこれも 5 回動かし、まんなかを `lock` に出す。2 行めの trapbench (trap.rs の bench) は、偽の TrapFrame で
+trap_handler をそのまま呼んで、速い道 (getppid)、大きなロックを取る道 (umask)、その中の dispatch だけ、ユーザーへ戻る
+まえ (resched、killed、signal) だけ、ESR を 1 回読む、CPU の番号を読む、の重さ (ベクタの asm のほか)。
+
+### はかるときに気をつけること
+
+- VM は QEMU の TCG (x86 の上で aarch64 をまねる) なので、本物の機械とは比がちがうことがある。QEMU も例外のたびに自分
+  のロックを取るので、いちばん軽い getppid でも 4 つの CPU では 1 つより遅い (Linux も): くらべるのは伸びより、4 つの
+  ときの時間の比。時計を読むのも QEMU の BQL を取るので、同時に読むと 1 つずつ (110 ns が 4 つで 1.1 µs)。ほかの CPU
+  の TLB を消させると全部の CPU を止める (1 ページ 40〜80 µs)
+- ホストがいそがしいと伸びが小さくなり、日によってゆれる。くらべるものは同じ日に同じホストで、かわりばんこに何回か
+- aish の vm の `run` を bg で動かすと、外の道具がシリアルの端末で cat・wc・tail を動かし、その `write tty` (1 回 566
+  µs) が大きなロックの数をふくらませる。はかるものは前で動かす
+- Linux の VM (test/linux-vm.sh exec: `LINUX_WORK_DIR` で道具とデータを /work に、`LINUX_WORK_SIZE`) の init は、/now
+  があれば時計をそれに合わせる (RTC を読まないので、ファイルの時刻が未来になり zig cc がキャッシュを信じない)
+
+### いまの数
+
+doc/bench/smp.md のいちばん新しい記録 (2026-10-30、8f103ad、cortex-a72 × 4 の TCG) の、4 つのプロセスのとき:
+
+| op | aios | Linux 7.3 | aios / Linux | 伸び aios (Linux) |
+|---|---|---|---|---|
+| stat | 3.4 µs | 4.1 µs | 0.82 | 1.77 (2.15) |
+| open-close | 7.1 µs | 7.8 µs | 0.91 | 0.71 (2.25) |
+| read-4k | 3.2 µs | 3.3 µs | 0.99 | 0.92 (1.68) |
+| write-4k | 2.9 µs | 4.1 µs | 0.70 | 1.41 (2.11) |
+| create-unlink | 49.1 µs | 134 µs | 0.37 | 2.35 (4.20) |
+| pipe | 7.8 µs | 7.2 µs | 1.09 | 0.60 (1.03) |
+| unix | 7.5 µs | 9.7 µs | 0.77 | 0.99 (2.49) |
+| mmap | 15.3 µs | 473 µs | 0.03 | 1.20 (1.10) |
+| fork | 328 µs | 1156 µs | 0.28 | 1.47 (2.54) |
+
+1 つのプロセスなら、どの op も aios が速い。4 つでは pipe のほかは同じか速い (pipe は getppid と同じく、TCG で遅くなる
+ところに Linux といっしょにはりついている)。mmap の差は、Linux が munmap で 1 ページずつ全部の CPU の TLB を消すから。
+1 つの CPU のファイルの操作 (doc/bench/fs.md、2026-10-24) は、どの op も Linux 7.3 より速い。
+
+## 大きなロックと、その外の道
+
+大きなロック (smp.rs。Linux 2.0 と同じ 1 つのロック) の中を通るものは、いくつもの CPU でも 1 つずつしか動けない。そこ
+で、よく通る道から、大きなロックを取らずに答える道 (速い道、ロックなしの道) を作っている。入口は trap.rs で、大きな
+ロックを取る前に呼ぶ syscall::fast と vm の fast_fault、放したあとに呼ぶ vm::free_deferred など。どの速い道も書きかえ
+る前にみな確かめ、だめなら何も変えずにふつうの道 (大きなロックの中) へ行く。答え (しくじりのわけも) はふつうの道が出す
+ので、Linux と同じ。
+
+### Rc の数を変えない ([lockless] と test/lockless.py)
+
+Rust の Rc の数は atomic でない。大きなロックなしの道で Rc を写したり落としたりすると、ほかの CPU が大きなロックの中で
+同じ数を変えたときに片方が消え、まだ持っている人のいる inode などが返る (heap poison では「write after free」に見える:
+doc/debug.md の「メモリこわれを調べる道具 (heap / page poison、とりおき)」。test/rcrace.c)。なので、**大きなロックなし
+の道では Rc を写さない・落とさない (動かすだけ)**。落とすものはあずけておき、次に大きなロックを取ったシステムコールか
+フォルトのはじめに落とす (閉じた OpenFile は file::CLOSED から file::drop_closed が、外したファイルの写しの領域は
+vm::UNMAPPED から drop_unmapped が。Linux の delayed_fput の考え)。
+
+大きなロックなしで動く関数には fn の上に `// [lockless]` の印をつけ、test/lockless.py (CI) が見る:
+
+- 印のある関数の中に、Rc と Weak の数を変えるもの (`.clone()`、`Rc::new`、`Rc::clone`、`Rc::downgrade`、`.upgrade()`、
+  `Weak::new`) を書かない。印のないカーネルの関数を呼ばない。数を変えないもの・大きなロックを取ってから呼ぶものは、そ
+  の行か上の行に `lockless-ok: わけ`
+- 入口 (ROOTS: syscall::fast、vm::fast_fault、uart::intr_fast、vm::free_deferred など。関数のポインタや dyn の向こうの
+  ものも) に印があり、印のあるものはみな入口からたどりつく (古い印をためない)
+
+名前で引くので、同じ名前の関数がいくつもあればおおまか。かくれた drop (None を入れる、Vec を落とす) は見ないので、印の
+ある関数を書くときに見ること。印は大きなロックなしの道の地図にもなる (いま 590 ほどの関数)。
+
+### 大きなロックとすれちがう形
+
+- **ページ表**: ロックなしの側は fast_users を増やしてから mutators を見て、0 でなければふつうの道へ。大きなロックの側
+  は mutators を増やしてから fast_users が 0 になるのを待つ。ほかのプロセスの表を読むだけのもの (/proc/PID/maps など、
+  oom の大きさくらべ) は `hold` で止める。スレッドで分けた表は、書き手の印も (下の「無名の mmap / munmap」)
+- **fd の表と cwd** (スレッドで分けているもの): 門 (proc::Gate)。読む人は users に入り、変える人は書く側で通る
+  (Gate::try_write。大きなロックの中の set と add、seccomp の addfd も)。chdir、fchdir、chroot も門を通す
+  (Files::set_cwd)
+- **大きなロックの持ち主の表**: スケジューラと lock は、大きなロックを持つ CPU の使っているページ表 (smp::bkl_pt) と
+  fd の表 (smp::bkl_files) を置く。ロックなしで変える側は印 (fwriter、smp::FILES_WRITING) を立ててからそれを見て、自分
+  の表なら待つ。大きなロックの側は置いてから印が消えるのを待つ。どちらかがかならず相手を見る
+- 相手を待つのは 1 度だけ少し (vm::spin_until、500 µs まで) で、だめならふつうの道へ
+- 起こしは smp::defer_wake (次に大きなロックを放すものが起こす)。大きなロックを放してする仕事は smp::unlocked (中は
+  ロックなしの道のものだけ)
+- 時計: ファイルの時刻 (ext4 は秒まで)、パイプとソケットの時刻、書き出すころかには粗い時計 (timer.rs: tick のたびに覚
+  える。Linux の current_time) を使い、ロックの中で時計を読まない。細かい時計でつけた時刻 (utimensat の NOW、
+  ftruncate、tmpfs) は床に覚え、粗い時刻はそれより前にならない (Linux の multigrain の floor)
+
+### ext4 のロック (extfs.rs の fs_lock)
+
+ext4 の中は ext4 のロックで守る。ext4 に入るところ (Inode のメソッド、ExtInode を捨てるところ、ExtFs の外から呼ぶ関数)
+はみなこれを取る。入れ子にでき (持ち主はスレッド)、眠るときは放して、起きたら取りなおす。順は 大きなロック → ext4 の
+ロック → fd の表のスピンロック。ExtFs の Rc の数もこの中でだけ変える。読み書きロックで、ふつうの道 (大きなロックの中)
+はひとりで持ち、大きなロックなしの道 (open、作る・消す、書きたし、getdents64、ExtInode を落とすだけの close) はいっ
+しょに持つ。いっしょに持つものどうしは:
+
+- ディレクトリと inode ごとのロック (dir_lock、64 本: Linux の i_rwsem)
+- inode とブロックを取る・返すロック (ALLOC: ビットマップ、グループディスクリプタとスーパーブロックの数)
+- 帳簿のロック (BOOK、META_BOOK、NAME_BOOK: キャッシュの書いた印、ExtInode の数、meta() と名前の覚え)。少し回ってから
+  wfe で待つ (回りつづけると、TCG では持っている CPU まで遅くなる)
+
+ExtFs の RefCell は Shared (いっしょに持つときだけ帳簿のロックを取る) に、Cell は atomic にしたので、ふつうの道のコー
+ドはそのまま。ロックは順 (rank) の小さいものから取り、まちがえると panic。ブロックのキャッシュの表は、いっしょに持つも
+のどうしは帳簿なしで引き、足すのは map_edit の中で (引く人は数を足してから印を見る、変える人は印を立ててから数が 0 に
+なるのを待つ)。いっしょに持っているあいだは表から捨てない (ほかの CPU が引いたページを使っているかもしれない)。
+
+### システムコールの入口
+
+速い道 (syscall::fast) で答えるもの: getppid、getpgid(0)、getsid(0)、umask (fd の表をだれとも分けていなければ)、lseek
+と開いていない fd の close (fd の表と開いたファイルをだれとも分けていなければ)、set_robust_list、fcntl の
+F_GETFD・F_SETFD・F_GETFL、getcwd (chroot の中はふつうの道)、readlinkat (statc の表で、リンクでなければ EINVAL、なけれ
+ば ENOENT)、伸ばせない mremap、それと下のファイル・メモリ・パイプ・ソケットの道。ユーザーへ戻るときは、届けるものがな
+ければ見るだけ (止まっているグループの数 STOPPED_GROUPS が 0 なら探さない)。1 つの CPU で getpgid 1.0 µs、close(-1)
+1.1、lseek 1.1、fstat 2.3 (Linux 7.3 は 1.6、1.6、1.7、2.4)。
+
+## ファイル
+
+### stat (statc の表)
+
+Linux は RCU-walk で、ロックを取らずにパスをたどる。aios は答えをロックの外から読める表に写して、同じ考えで答える
+(kernel/src/statc.rs):
+
+- ふつうの道の newfstatat (と openat、opendir) が答えたら、その答えと、それが正しいあいだの印 (通ったディレクトリの
+  版、inode の版、だれでもは通れないディレクトリの許し、全体の版) を seqlock の表 (AtomicU64 の並び。Rc にもヒープにも
+  さわらない) に書く。次の newfstatat と statx は速い道で、印がみないまと同じで、呼んだ人がその許しで通れれば、それを
+  返す。「ない」(ENOENT) も覚える (PATH さがし、ライブラリさがしで、いちばん多い stat。/proc/ai/why には
+  `missing_cached`)
+- 版は (ディレクトリ, 名前) ごと (65536 の箱。Linux の dentry ごとの d_seq)。inode の版は ext4 が inode を書くたびに進
+  み、ディレクトリの chmod と chown、マウントは全体の版を進める。表は 4-way で、大きさは RAM から (statc::init: 64 KiB
+  に 1 つ、8192 (4 MiB) から 65536 (32 MiB) まで)。通ったディレクトリは 20 段まで。書く人は場所ごとの seq を CAS で取
+  り、取れなければ書かない (覚えなので)
+- はじめて引く名前 (statc::learn_lookup。Linux の lookup_slow): 親が表にあれば、ext4 のロック (いっしょに) とそのディ
+  レクトリのロックの中で名前を 1 つ引き (ExtFs::fast_lookup)、答えて表にも書く。大きなロックなしで作ったファイルは、
+  作ったときに書く (statc::learn_new。Linux の d_instantiate: 作る前の箱の版が、ちょうど 1 つだけ進んでいれば)
+- 書いたあと (表の stat が古い): 名前と inode の番号は正しいので、ext4 の inode の覚えからいまの stat を読み
+  (statc::now_stat、ExtFs::fast_meta)、表も書きなおす。読んだあとで seq と通ったところの版が同じなら、名前はいまもその
+  inode をさす (inode を返すものは、みな先に (ディレクトリ, 名前) の版を進める)
+- 開いているディレクトリからのもの (fstatat と openat の dirfd) は、その OpenFile のパスがいまも表でそのディレクトリを
+  さすときだけ、パスをつないで引く (statc::dir_base)。/ や . で終わるパスは、Linux の LOOKUP_DIRECTORY と同じく、た
+  どったディレクトリの答えだけを返す (statc::Tail)。マウント先は、かぶせたものの根 (vfs::is_mount_at の表)
+- ふつうの道へ: ext4 でないファイル (「ない」はどのファイルシステムでも)、はじめのマウントの namespace でないもの、
+  chroot の中、ユーザーの namespace の中、/dev と /proc、..、リンクをたどるもの、呼んだ人が通れないディレクトリの下、
+  `fail` の決まり
+
+test/statc.c (変える人と見る人を別の CPU にして、古い答えが出ないか。stat と statx で)、test/pathcache.c、
+test/openfast.c、test/openrace.c (ほかのファイルの大きさを答えないか)。どれも Linux でも通る。
+
+### open と close (閉じたファイルの棚)
+
+aios の開いたファイル (OpenFile) は inode を Rc で持つので、作れば Rc の数が変わる。そこで:
+
+- **棚** (file::Shelf。Linux にはないしかけ): 読むだけの口 (O_RDONLY と O_CLOEXEC、O_LARGEFILE、O_NOCTTY だけ) で開い
+  た ext4 のふつうのファイルを閉じるとき、自分だけが持っていて (dup も fork も epoll もしていない)、ファイルのロックを
+  置いたことがなく、IN_OPEN / IN_CLOSE の見張りもなければ、OpenFile を落とさずに fd の表の棚 (8 つまで) にしまう。同じ
+  パスを同じ口で開くとき、statc の表がいまも同じ inode をさすと答えれば、棚から出して位置を 0 にし、いちばん小さい空い
+  た fd に置く (動かすだけ)。表の stat が古ければ、いまのものに書きなおしてから棚を見る (statc::open_now)
+- **新しく開く** (fastdir::fast_open → ExtFs::fast_open): 棚になければ、表がリンクをたどらずに ext4 のふつうのファイル
+  に着くと答えたら、ext4 のロック (いっしょに) と親のディレクトリのロックの中で、名前がいまもその inode をさし、読める
+  (書ける) ことを確かめて、ふつうの道と同じ OpenFile を置く。書く口の ETXTBSY は、アドレス空間を作る・落とすたびに数え
+  る inode の箱で見る (proc::maybe_executing。Linux の i_writecount)。opendir も、表がディレクトリと答えれば開く。表が
+  「ない」と答える openat (O_NOFOLLOW も) は ENOENT
+- 消すものとはすれちがわない: ロックなしの unlink は同じディレクトリのロックの中でだれも使っていないことを確かめてから
+  消し、ふつうの道の unlink と rename は ext4 のロックをひとりで持つ
+- スレッドで分けた fd の表: Linux の alloc_fd と fd_install のように、門の中でいちばん小さい空いた fd をとっておき
+  (file::reserve。表ごとに 4 つまで)、開いてから門の中でそこへ置く (file::place)。とっておいた fd はふつうの道の add
+  がとばし、dup2 / dup3 は EBUSY
+- 棚のものを捨てるのは大きなロックの中だけ: リンクが 0 になるとき (inode の id のハッシュの 256 の箱で、棚にありそうな
+  ときだけなめる)、umount、IN_OPEN / IN_CLOSE の見張りを置くとき、exec と exit、棚がいっぱいのふつうの close
+- **close**: 自分だけの表なら棚へ。スレッドで分けた表は file::fast_close_shared で、読むだけの口の ext4 のふつうのファ
+  イルを外し、OpenFile は CLOSED に移す。同じ表を大きなロックの中で読む人とは smp::FILES_WRITING と bkl_files で、ロッ
+  クなしで読む人とは門で、ほかのプロセスの表を読む procfs と pidfd_getfd とは棚のロックで、すれちがわない。書く口のも
+  の (IN_CLOSE_WRITE が要る) はふつうの道
+
+test/openfast.c、test/openrace.c (4 つの CPU で開くのと消す・置きかえる)、test/opencache.c (棚)、test/cwdrace.c、
+test/closeshared.c。どれも Linux でも通る。
+
+### getdents64
+
+大きなロックなしで読む (file::fast_getdents、ExtFs::fast_readdir)。ふつうの道と同じ名前のハッシュの順と位置 (d_off は
+次の項目の位置、終わりは i64::MAX) で、ext4 のロック (いっしょに) とディレクトリのロックの中で、ブロックのキャッシュか
+ら読む。位置は位置の札を取って進め、ふつうの道の覚え (OpenFile の dirents) にはさわらない。名前が UTF-8 でないもの、
+ハッシュの順に読まないディレクトリ、キャッシュにないブロック、IN_ACCESS の見張りがあるときはふつうの道へ。名前が 64 よ
+り多いディレクトリの並びは 8 つまで覚える (extfs::DIR_LIST。ディレクトリのブロックを変える modify_dir_block が版を進め
+る。musl の readdir は 2 KiB ずつ呼ぶので)。test/dentsfast.c (IN_ACCESS の見張りのあるときとバイトまで同じか)。
+
+### read と pwrite (上書き)
+
+- **read**: ふつうのファイルの read は、fd の表や開いたファイルをほかと分けていても速い道で。開いたファイルの位置の札
+  (file::pos_fast。Linux の f_pos_lock) を取って読み、位置を使うふつうの道 (syscall::pos_guard。Linux の fdget_pos)
+  は、札を持つ速い道が終わるのを待つ。test/posrace.c (同じ fd を読んで、どのブロックもちょうど 1 回ずつ読めるか)
+- **pwrite** (file::fast_pwrite、vm::write_fast): aios の ext4 は、ページキャッシュ (vm.rs の PRIV) のページがブロック
+  のキャッシュのページそのもので、時刻は秒までなので、同じ秒の中で大きさを変えない書きかえは inode を変えない (ext4 は
+  時刻が変わったときだけ inode を書く)。そこで ext4 がふつうの道で書いたあと、そうなる inode (setuid / setgid なし、
+  IN_MODIFY の見張りなし、RWF_DONTCACHE でない) なら、その秒の許し (vm::WritePermit: 秒と版) を表に置く。次の pwrite64
+  は、許しがいまの秒 (粗い時計) で新しく、大きさの中で、ページがみな表にあれば、ファイルごとの書くロック (64 本: Linux
+  の i_rwsem) だけを持ってユーザーから直接そのページに写す。PRIV は許しを確かめてページの参照を取るあいだだけ
+- 写したページは「書いた」列 (vm.rs の written、512 ページまで) に入れ、ext4 は書き出す前に列を受けとって
+  (take_fast_writes)、中身のブロックとして書き出す印をつける。列がいっぱいか 5 秒より古ければふつうの道へ (少しずつ印
+  をつける)
+- 許しを捨てるのは、ext4 がそのファイルを変えるとき (write_op の入り口: write_permit_drop)、ページを捨てるとき
+  (file_changed)、IN_MODIFY の見張りを置くとき (write_permits_revoke)。そのファイルの書くロックをみな取って、写してい
+  る途中のものを待つ。O_DSYNC / O_DIRECT、`fail` の決まりがあればふつうの道へ。test/pwfast.c
+
+### 作る・消す・名前を変える (fastdir.rs)
+
+O_CREAT の openat と unlinkat は大きなロックを取らずに、親のディレクトリを statc の表で引き (ふつうの道が
+statc::learn_dir で覚えさせる)、ext4 のロック (いっしょに) とディレクトリのロックの中で ExtFs::fast_create /
+fast_unlink を呼ぶ (Linux も、ちがうディレクトリなら同時に動く)。書きかえる前にみな確かめ (ブロックがみなキャッシュに
+ある、名前がある / ない、すき間がある、消すものが使われていない、書けて通れる)、だめならふつうの道へ。書きかえたあとは
+vfs::name_changed で知らせ、statc に書くふつうの道は、statc の版を読んでからパスの覚えがいまも正しいかを確かめる
+(vfs::fast_stat_trail)。
+
+- 索引つき (htree) のディレクトリも、入る葉にすき間があれば葉を 1 つ書きかえるだけ (dx_new_slot。分けるのはふつうの
+  道)。消すのも見つけた葉から (dx_entry_at)
+- いっしょに持って消すのは、リンクが 1 つで中身のブロックのないものだけ。ほかは ext4 のロックをひとりで持ちなおして消す
+- ふつうの道へ: 作る・消すのできごとを待つ inotify の見張りがいまある、砂場 (landlock)、はじめの namespace に読むだけ
+  の ext4 のマウントがある、.. のあるパスや /dev と /proc、開いたディレクトリからのもの、O_CREAT だけでもうあるもの、
+  ないものを消す、ディレクトリ、開いているもの。見張りと読むだけのマウントは、印を立ててから ext4 のロックを取りなお
+  し、いま書きかえているものが終わるのを待つ
+
+ふつうの道も: ディレクトリのブロックと extent の葉のチェックサム (crc32c) は「まだ」の印 (Cache の lazy_csum) をつけ、
+ジャーナルやディスクへ写す直前に 1 回だけ計算する (写すところごとなので、眠ってほかが書きかえてもずれない)。unlinkat
+は消すもののパスの覚えを先に捨て、引けない古い覚えもリンクを 0 にするところで inode の id から捨てる (vfs::forget_ino:
+のこると orphan になる。test/orphan.c)。上書きの rename は、先の項目の inode をその場で書きかえる (set_entry。Linux の
+ext4_setent)。
+
+test/createrace.c (いくつもの CPU で作って消し、読む人が名前を数える) は Linux でも aios でも同じ答えで、したあとの
+ディスクのコピーは e2fsck -fn できれい。
+
+### ファイルの終わりへの書きたし
+
+ファイルを伸ばす write (と、ちょうど終わりからの pwrite) も大きなロックの外で (file::fast_write_file、
+file::fast_pwrite から ExtFs::fast_append)。ext4 のロックをいっしょに持ち、書きかえる前にみな確かめて (append_fits: 最
+後の extent のすぐあとの物理ブロックが空いていてそのまま伸ばせる、読むブロックがみなキャッシュにある)、だめなら何も変
+えずにふつうの道へ。
+
+- 同じ inode の書きたしは dir_lock で 1 つずつ (Linux の i_rwsem)。ブロックをとるところ (take_bits) だけ ALLOC の中
+  で、extent をその場で伸ばす (ext_extend_leaf) のと中身を写すのは、ほかのファイルの書きたしといっしょに進む
+- 使えるもの: fd の表と開いたファイルが自分だけ、1 回 1 MiB まで (ExtFs::FAST_APPEND_MAX)、O_DSYNC / O_DIRECT でない、
+  LSM のラベルがない、IN_MODIFY の見張りがない。O_APPEND のファイルへの pwrite は off を見ずに終わりに書く
+  (doc/linux.md の「aios がえらんだちがい」の pwrite-append)。空のファイル (cp や tar が作ったばかり) へのはじめての
+  write も、つづいて空いたところをさがして (first_free) extent を根に足す
+- 先取り (Resv。Linux の mballoc の inode の preallocation): ALLOC を取ったとき、あとにつづく空きを 1 回の書きたしの
+  32 回分 (64 から 8192 ブロック = 32 MiB まで) とっておき、次は ALLOC なしで使う。空のファイルは 256 KiB の書きこみか
+  ら。だれのものでもないブロックなので、書き出しのはじめにみな返す (コミットに入らず、電源が落ちてもビットマップにのこ
+  らない)
+- とる場所は Linux の mballoc のように: ひとつ前の隣 (goal) をねらい、使われていたら、ファイルの大きさ (2 のべき、8
+  MiB まで) くらいつづいて空いているところをとる (alloc_block_run)。空きはべきにそろえ (buddy)、ファイルのはじめはプロ
+  セスごとにずらす (colour)。aios は delalloc がない (nodelalloc と同じ)
+- kalloc のページは CPU ごとの列で (Linux の pcp)。キャッシュの印は CPU ごとにためて終わりに 1 度だけつける
+  (MarkBatch)。書いていない中身がたまったら、書き出しのスレッドを起こして (vfs::kick_flusher_lockless) そのまま書く
+
+守ること:
+
+- O_APPEND の終わりは、ファイルシステムが書くときにロックの中で読む (Inode::write_append)。大きなロックの中で読んでか
+  ら ext4 のロックを取ると、そのあいだのロックなしの書きたしに上書きする
+- ふつうの道は 1 回の write を 16 MiB まで 1 回でファイルシステムに渡す (入れ物がとれなければ 64 KiB ずつ)。分けると、
+  大きな O_APPEND の write のあいだに書きたしが入って記録がまざる (Linux は 1 回の write のあいだ i_rwsem を持つ)。
+  pwrite も同じ
+- splice / sendfile / copy_file_range の copy-append (doc/linux.md の「aios がえらんだちがい」) は、書きおわるまでロッ
+  クなしの書きたしを止める (file::SlowAppend)
+- 穴の 0 のページを引きとる表 (vm::adopt_hole) は大きなロックのもの。ロックなしでとるのは終わりの先 (写せない) だけな
+  ので見ない
+
+test/appendrace.c (4 つの子が同じ O_APPEND のファイルに大きさのちがう記録を書きたす)、
+`AIOS_POWERCUT_LOAD=appendrace test/powercut.sh`。test/appendbench.c (8 MiB ごとに ftruncate しながら書きたす。aios と
+test/linux-vm.sh exec の Linux で) の 1 回の write (µs、1 つ / 4 つで合わせて):
+
+| 1 回の write | Linux | aios |
+|---|---|---|
+| 4 KiB | 22〜24 / 7〜7.8 (7.4) | 16.7 / 13.8 |
+| 256 KiB | 1019 / 294 (7.4-rc3) | 466 / 412 |
+| 1 MiB | 4228 / 1092 (7.4-rc4) | 1622〜2016 / 1288〜1479 |
+
+1 つなら Linux より速い。4 つの伸びが小さいのは、Linux は delalloc でブロックをとらず、切りつめるので一度もディスクに
+書かないが、aios は書き出しのスレッドがすぐ書き、そのあいだ ext4 のロックで止まるから。ふつうの道に落ちる 6% ほど (ま
+だ使っていないグループのはじめと、放してまだコミットしていないブロックにぶつかる) は doc/todo.json の bkl-file。
+
+### 切りつめと消す (extent ごとに放す)
+
+切りつめ、消す、穴あけ (PUNCH_HOLE) は extent 1 つぶんをまとめて放す (free_blocks。Linux の ext4_free_blocks): ビット
+マップも数もグループごとに 1 度 (clear_bits)。ページキャッシュとブロックのキャッシュの表からは範囲をまとめて抜く
+(extract_if)。ロックをひとりで持つあいだを短くするため、ページキャッシュはロックの前にいちど捨て (ロックの中の
+file_changed は、そのあいだに入ったものだけ)、ブロックのキャッシュの片づけはロックの中では範囲を覚えるだけ
+(forget_later) にして、ロックを放してから 64 ブロックずつ片づける (drain_forgets。放したブロックはコミットまでだれも取
+らないので、flush のはじめにものこりを片づける)。そのあいだは大きなロックも放す (smp::unlocked)。64 MiB の切りつめは
+22〜41 ms、消すのは 31〜38 ms (Linux 7.3 は 85〜90 ms と 86〜96 ms)。fsx の frag で深い extent の木を切りつめ・穴あけ
+したあとも e2fsck -fn はきれい。
+
+### 書き出し (眠って書く、書き出しのスレッド)
+
+ext4 の書き出し (ジャーナルへのコミットと、もとの場所への書きこみ) は、大きなロックを持ったままディスクを待たない。
+眠ってよいところ (fsync、fdatasync、syncfs、sync、RWF_SYNC / RWF_DSYNC、O_DSYNC と O_SYNC の write、reboot。システム
+コールのいちばん上だけ: proc::flush_sleepable) からは ExtFs::flush_sleeping で、書くものを先に写してから大きなロックを
+放して眠って書く (block::write_wait)。決まり:
+
+- **同じときの写し**: データのページとジャーナルに入れるメタを同じときに写す。データが先、そのあとコミット
+  (data=ordered)。書いているあいだに変わったものは、汚れたままにして次で書く
+- **書いているブロックは追い出さない** (writeback)。そのあいだに消されたページは書き終わるまで放さない (wb_held)。ペー
+  ジの参照数は増やさない (増やすと inode が放されず orphan がのこる)
+- **回復の印** は、最後にコミットしたスーパーブロックの写し (sb_disk) に立てる。コミットでは、印を立ててからジャーナル
+  の頭 (s_start) を書く (あいだで切れても「印があってジャーナルが空」で、e2fsck もマウントもだまって消す)
+- **書き出しは 1 つずつ** (flushing)。眠れないところ (メモリが足りないとき、maybe_flush) は飛ばして次にまかせる
+  (/proc/ai/fs の skipped_flushes)。入れ子 (vm::sync_shared の中の write) は眠らない。reboot は最後に眠らずに全部書く
+- **放したブロックは、それがコミットされるまで取らない** (Cache::freed と freed_wb。Linux の ext4 と同じ)。中身はコ
+  ミットより先に書くので、放したばかりの extent の葉をほかのファイルの中身に使うと、電源が切れたとき invalid extent
+  node になる。ほかに空きがないときだけ取る
+
+**書き出しのスレッド** (vfs::flusher): カーネルのスレッド (proc::kthread) で、スケジューラから受けとった大きなロックを
+持って走り、眠るあいだは放す。init のすぐあとの pid 2 (Linux の kthreadd のところ)、ppid 0、アドレス空間も fd もない。
+ps は `[flush]` (PF_KTHREAD)、/proc/PID/exe は ENOENT、シグナルは効かず、OOM に選ばれない。
+
+- 書いたものがたまる (メタはジャーナルの 1/4 か 512 ブロック、中身は使えるメモリ (Linux の global_dirtyable_memory) の
+  1/10、少なくとも 16 MiB) か 5 秒たつと、書き手は書かずに頼む (vfs::kick_flusher)。
+  スレッドは頼まれなくても 5 秒ごとに書く
+- 2 倍までたまったら、書いた人だけを、システムコールの終わり (trap.rs) でスレッドが次の回を終えるまで眠らせる
+  (vfs::balance_dirty。Linux の balance_dirty_pages。シグナルか 1 秒まで)。3 倍なら書き手がそこで書く
+- 書くブロックは、ページを番号の順に表といっしょに歩いて拾い、書いている印はつづいたところ (Ranges) で持つ。中身は写さ
+  ずにキャッシュのページをそのまま virtio-blk に渡す (scatter-gather: キュー 256、1 つの要求に 254 ページ、seg_max まで)
+- すぐに切りつめたり消したりする一時のファイルは、ディスクに行かない (切りつめは書いていない印を捨てる)
+
+O_DSYNC と O_SYNC の write / pwrite / writev / pwritev は、書けたらディスクまで書いてから戻る (sysfile::write_sync。
+Linux の generic_write_sync)。/proc/meminfo の Dirty と Writeback は vfs::dirty_bytes から。test/osync.c は Linux
+7.4-rc5 と、setfl-sync の 2 行のほかは同じ。
+
+確かめるのは test/flushrace.c (書くものと sync / fsync を回すものを同時に動かし、中身を確かめる。`-v` で起こしなおした
+あと)、`test/powercut.sh [KERNEL] [N]` (おそくしたディスクで flushrace を回すとちゅうに QEMU を SIGKILL して、外から
+e2fsck -fy: 12 回ともこわれない)。1 秒に 50 回書けるディスクで、fsync を回すあいだも uname はいちばん長くて 8 ms
+(fsyncstall)、fsync しない書き手のあいだは 25〜61 ms。test/append.c の上書きでいちばん長く止まる 1 回は、CPU 1 つで
+2〜3.5 ms (Linux 7.3 は 0.3〜1 ms)。
+
+## メモリ
+
+### ページフォルト (fast_fault)
+
+ほとんどのフォルトは大きなロックなしの vm::PageTable::fast_fault で片づける。途中のテーブルもロックなしで作る
+(walk_fast: 0 にしたページを compare-exchange でつなぎ、負けたら返す)。空になったテーブルを返すものとは mutating です
+れちがう。
+
+- **TLB**: 無効な PTE とアクセスフラグの落ちた PTE は TLB に入らないので、新しいページを入れるときは消さない (Linux
+  も)。消すのは入っているかもしれない PTE を変えたときだけ (flush_changed) で、ほかの CPU がその表を載せていなければこ
+  の CPU の分だけ (flush_va_unlocked: PTE を書いてから ACTIVE_ROOT を見る)。aios は ASID を使わない。ほかの CPU にも消
+  させるときは、起動のあとに 1 ページの時間を測り (calibrate_tlbi)、5 µs をこえれば (TCG) 2 ページから全部消す
+- **まわりも写す**: ファイルを読むフォルトでは、まわり (64 KiB: Linux の fault_around_bytes) のページも、キャッシュに
+  あればいっしょに写す (ディスクは読まない。ファイルの終わりより先と .bss の始まりは写さない)。ページキャッシュの木は
+  1 回の range で引く。読むブロックがなければ、まわりの 32 ブロックをつながっているぶんずつ 1 回で読む (Linux の
+  read-around)
+
+32 MiB のファイルを写して 1 ページずつさわると 1 ページ 0.7 µs (Linux 7.3 は 2.2 µs)、4 つで 1.9 µs (2.6)、MAP_SHARED
+は 4.0 µs (2.0)。
+
+### 無名の mmap / munmap
+
+自分だけの表 (Mm をだれとも分けていない) の、名前のない MAP_PRIVATE の無名の mmap (MAP_FIXED でないもの) と、そういう
+領域だけにかかり、スワップへ出したページのない munmap は、大きなロックなしで (vm::PageTable::fast_map、fast_unmap)。
+ファイル、共有、名前 (Rc)、スワップのスロットがまざればふつうの道へ。同じ表を変えうるのは大きなロックを持ってほかから
+来るもの (回収、procfs、oom) だけで、それとは fast_users と mutators ですれちがう。
+
+スレッドで分けた表では、ほかのスレッドが同じ表をロックなしのフォルトや copy_*_nofault で読み、大きなロックを持ったス
+レッドは vmas を読んで引いた物理アドレスに直に書く。なので、ロックなしで変える人はひとりで変える
+(vm::PageTable::write_enter。fast_map_threads と fast_unmap の threads):
+
+- fast_users に入って mutators を見る。それから fwriter を compare-exchange で立てる (ほかの書き手とは、立てたほうだけ)
+- 立ててから smp::bkl_pt (BKL_PT: 大きなロックを持つ CPU がプロセスの中で使っている表。set_user_pt と lock / try_lock
+  で置き、放すとき、スケジューラにもどったとき、exit で 0 に) を見て、この表なら待つ。大きなロックの側は置いてから
+  fwriter を見て、書き手が終わるのを待つ (vm::wait_writer。書き手は割り込みを止めて走り、眠らず、大きなロックを取らない)
+- ロックなしで読む人 (read_enter: fast_fault、copy_in / copy_out_nofault、fast_mremap_fail など) は、fwriter が立って
+  いれば待つ。書き手は、もう入っている人が出るのを待つ
+
+これでこの表をたどる人はほかにいないので、PTE と TLB を消せばページもテーブルもすぐに返せる (unmap_fast_inner、
+map_free)。大きなロックの側が表を変えている (mutating) あいだは、fast_fault と write_enter は 1 度だけ待ってからやりな
+おす。test/fastmap.c、test/threadmap.c (どちらも Linux 7.4-rc1 でも 0 failed)。
+
+### ファイルの写しの munmap と、munmap の中
+
+- スレッドで分けていない表の、自分だけの (MAP_PRIVATE の) ファイルの写しも、まるごと外すならロックなしの fast_unmap
+  で。領域が持つ Rc (inode と名前) と穴の 0 のページの写しの表 (SHARED_FILE) は大きなロックのものなので、外した領域は
+  vm::UNMAPPED にあずけ、次に大きなロックを取ったシステムコールかフォルトの入口で drop_unmapped が捨てる (割り込みでは
+  なくプロセスの中で: 消したファイルの inode を最後に放すとディスクにさわる)。一部だけ外す、共有、スワップのあるとこ
+  ろ、あずけたものが 1024 をこえたときはロックの道。ファイルの mmap はロックの道のまま (doc/todo.json の bkl-file)
+- かかる領域は start からさがす (vmas_in。Linux の vma_find)。ページの表のないところは 2 MiB か 1 GiB ずつとばし、
+  MAP_SHARED の写しの表は range で引く
+- 外すページと鍵は少しずつ返す (Linux の mmu_gather): ページを 128 枚ためたら TLB を消して返し (Gather)、写しの表は鍵
+  の範囲 (shared_ranges) から 64 ずつ返す。ヒープを使わないので、メモリが足りないときも外せる。MADV_DONTNEED と
+  drop_file_range も同じ。test/bigunmap.c
+- mmap の場所は MMAP_BASE から上へ進み (mmap_next)、上の端までになければ MMAP_BASE からさがしなおす
+
+256 MiB の MAP_SHARED の munmap は 93 µs (Linux 7.3 は 0.7 ms)、それを持ったままの fork + exec は 2.6 ms (7.6 ms)、ス
+レッドのあるプロセスの 64 ページの munmap は 115 µs (4.0 ms)。
+
+### 空になったページ表を返す (free_pgtables)
+
+munmap のあと、外した範囲にかかる 2 MiB と 1 GiB のまどのうち、どの領域もかからないものの L3 / L2 を外して返す
+(unlink_tables。Linux の free_pgtables)。返す前に walk cache を TLB ごと消し (flush_all_in)、大きなロックの道ではロッ
+クなしでたどっている CPU を待つ (quiesce)。いちばん新しく写した領域の終わり (つぎの mmap が来るところ) の 2 MiB のテー
+ブルは 1 つとっておく (小さな mmap と munmap のたびに作りなおさない)。/proc/meminfo の PageTables。test/pagetables.c
+(Linux 7.4-rc1 と同じ)。
+
+### fork、exit、wait4
+
+- **fork**: 大きなロックを取る前の syscall::fast で、PTE を写した新しい表を作っておき (prefork。自分だけの表のとき)、
+  clone はロックの中で領域を写すだけ (fork_from)。写すあいだは fast_users を増やしておく。表を変えている人がいる、ス
+  ワップがある、メモリが足りないときはいつもの fork へ。clone が使わなかったものは、その例外のおしまいに trap.rs が捨
+  てる。CLONE_CHILD_SETTID は、子がはじめて走るとき (forkret) にロックを放してから書く (Linux の schedule_tail)
+- **exit と exec**: そのプロセスだけの表なら、ロックの中ではページ表の根を外すだけ (vm::PageTable::release_deferred)
+  で、ページとテーブルは、その CPU がどのみちロックを放すところ (free_deferred) で返す (Linux の mmdrop)。外すのは mm
+  を None にするのと同じロックの中なので、半分返した表はだれも見ない。領域 (ファイルの Rc) はロックの中で捨てる。アド
+  レス空間は親の wait を待たずに終わったときに捨てる (Linux の exit_mm)
+- **wait4**: 親 (代表スレッド) が子の並び (Proc::kids と Proc::sib。Linux の children / sibling) を持ち、wait4 はそれ
+  を古い子から見るだけ。親が終わると、子を同じ順で init の並びへうつし (forget_original_parent)、子のスレッドみなの親
+  も変える。init を起こすのは終わっている子をわたしたときだけ。ハンドラのない SIGCHLD は集めずに捨てる
+  (signal::send_chld)
+
+test/forkcow.c、test/procwait.c (Linux 7.4-rc1 と同じ 109 checks)。fork は 4 つの CPU で Linux 7.3 の 4 分の 1 ほどの
+時間 (上の「いまの数」)。
+
+### mremap
+
+伸ばせない mremap (Firefox に多い `mremap(addr, 4096, 8192, 0)`) は、領域の表を読むだけで答える (vm.rs の
+fast_mremap_fail。表を変える人がいないときだけ): 古い場所に領域がなければ EFAULT、領域の終わりでないかその先に領域があ
+れば ENOMEM。ほかはふつうの道へ。sys_mremap の順は Linux 6.18 と同じ (大きさ 0 の古い場所は共有でなければ EINVAL、同じ
+大きさと縮めるのは古い場所が領域をこえていても答える)。test/mremap.c (Linux とも同じ)。
+
+### メモリが足りないとき (写したファイルのページ)
+
+スワップの前に、写しているファイルのページでしばらく触れていないものを外して捨てる (PageTable::reclaim_file。swap_out
+と同じ clock。外すのは書いていない写しのページと、書きこみ禁止のまま写したページキャッシュのページだけ)。ほかに写して
+いるものがなければ、写しの表とページキャッシュからも、ext4 のブロックのキャッシュの古いものも捨てる (ExtFs::shrink)。
+それでも取れないフォルトは、いちばんメモリを持っているプロセス (init のほか) を SIGKILL で終わらせ、困ったスレッドは少
+し待って同じ命令からやりなおす (oom::on_fault。Linux の pagefault_out_of_memory)。`fail ... page` なら困ったものだけを
+殺す。test/bigmap.c (RAM の 1.5 倍のファイルを写して読む) と test/oomfault.c は、時間がかかるので ctests には入れない。
+
+## 眠りと起こし (futex、パイプ、AF_UNIX)
+
+### 眠っているものの並び
+
+Linux のように並びを持つ: chan のハッシュごとの眠っているものの並び (wait queue、256 こ)、期限つきの並び、走れるものの
+並び (runqueue)。Proc の添字でつなぐので heap を使わない。眠るときに自分を入れ、起きて走りだしたときに自分で出る (起こ
+し方がいくつもあるので、起こす側は出さない。残った起こされたものは state でとばす)。Runnable にするのは make_runnable
+だけ。起こしたものにゆずらせる相手は CPU ごとのいま走らせているもの (ON_CPU) から。のこりの重さは、ほかの CPU を起こす
+IPI (TCG で重い)。
+
+ディスクを待つ眠り (ps の `D`): キャッシュにない ext4 のファイルを読むときは、大きなロックを放して virtio-blk の終わり
+を眠って待つ。その眠りはシグナルで起きない (proc::sleep_nointr。Linux の TASK_UNINTERRUPTIBLE): シグナルで起きると、大
+きなロックを持ったまま回りつづけ、終わりを受ける割り込みも大きなロックを待つので、機械ごと止まる。シグナルはシステム
+コールから戻るときに受ける。test/vm-check.sh の `disk-read-signal`。
+
+### futex の待ちの行列
+
+Linux と同じ形: 待つもの (futex_q) は slab に置き、key のハッシュの 256 の箱 (futex_hash_bucket) に来た順につなぐ (箱
+にはちがう key もまざるので key で選ぶ。REQUEUE はつなぎかえるだけ)。スレッドは Proc の表の場所ごとの chan で眠り、起
+こされた印も場所ごとの表に (futex_waitv の番号)。起こすときは行列から出したそのスレッドを起こす。PRIVATE の futex で、
+値がもう待つ値でない FUTEX_WAIT (EAGAIN) と、だれも待っていない FUTEX_WAKE (key のハッシュごとの待つ人の数
+futex::sleepers が 0: 待つ側は数を増やしてから値を読む) は、大きなロックなしで答える。眠る・起こすのは大きなロックの中
+で、Firefox (4 CPU) で 1 回 37 µs ほど (ほとんど IPI)。test/futexrace.c (いくつもの CPU で。起こしが消えれば alarm で
+失敗)。
+
+### robust futex
+
+pthread の robust mutex (持ったまま死んだスレッドがいても、次に取ったものが EOWNERDEAD を受ける) のために、glibc は
+set_robust_list に list の頭を渡す。aios は Linux 7.4 の kernel/futex/core.c と同じ: Proc の robust_list に頭を覚え
+(syscall::fast で)、スレッドが終わるとき (clear_child_tid より先) と exec のときに list をたどり
+(futex::exit_robust_list。2048 で止める)、自分の tid の入った語に FUTEX_OWNER_DIED をつけて (FUTEX_WAITERS はのこす)、
+PI でなく待っているものがあれば 1 つ起こす (共有の key で: glibc の robust mutex は FUTEX_PRIVATE_FLAG なしで待つ)。
+fork の子は 0 から。get_robust_list は自分のものと ptrace で読めるものだけ。test/robust.c は Linux 7.4-rc1 と 1 バイト
+もちがわない。
+
+### パイプと AF_UNIX
+
+- パイプの眠らずにすむ read / write は大きなロックなしで (Pipe::fast_rw と PipeCell)。O_NONBLOCK で空のパイプを読むも
+  の (イベントループの起こしの印) も、EAGAIN (書き手がいなければ 0) を返すだけなのでロックなしで
+- AF_UNIX のソケットは Arc<UnixCell> (自分のスピンロック。同じソケットを同時に 2 度借りない)。つないだ SOCK_STREAM
+  の、fd も資格情報も MSG_OOB もないバイトの read / write は速い道で (unix::fast_rw): 書く人は自分の wmem を先に足して
+  相手の行列に入れ、読む人は自分の行列から写して送り手の wmem を返す。ロックはいつも 1 つずつ。眠る人、poll で見ている
+  人 (file::PollWatch)、epoll に入れたもの (mark_epolled) があれば、起こしは smp::defer_wake で。fd のないメッセージは
+  落ちるときに INFLIGHT (gc の数) にさわらない。読んだメッセージを落とすのは相手のものだけなので、送り手の最後の参照に
+  はならない
+- test/unixrace.c (別の CPU で眠ったり起きたりするとき、起こしそこねず中身がそろうか。Linux でも通る)
+
+## 本物のしごとでくらべる
+
+同じ VM (QEMU の cortex-a72、4 CPU、ext4) で、同じ静的な道具を aios と Linux で動かす。
+
+### 本物のビルド (zig cc)
+
+test/zbench.c: zig 0.17 の zig cc で test/*.c の 112 こを -c でコンパイル (102 こ通り、10 こは musl にないヘッダでどち
+らも通らない)。
+
+| | 1 つずつ | 4 つずつ | 伸び | 4 つのときの user / system / idle (CPU 秒) |
+|---|---|---|---|---|
+| Linux 7.4-rc2 | 215.3 秒 | 63.7 秒 | 3.38 倍 | 156 / 42 / 57 |
+| aios | 146〜156 秒 | 48〜52 秒 | 3.25 倍 | 148 / 6.9 / 53 |
+
+aios のほうが 1.3 倍ほど速く、カーネルにいる時間は Linux の 1/6。休んでいるのは、終わりのほうで動いているコンパイルが
+減るところ (大きなロックを待ったのは 4%、ext4 のロックはほぼ 0)。並べるのは xargs -P (uutils の findutils の xargs は
+-P をしなかったので、pkg/rust/findutils の xargs-max-procs.patch で GNU と同じく並べる)。
+
+### ふだんのしごと
+
+test/workload.sh: zig 0.17 の tarball (2 万のファイル) を展開して、find、du、rg -c、cp -r、rm -r、musl と zig の std
+(4 千のファイル) の git、zig cc で musl の libc と compiler_rt を作る、37 のプログラムを make。道具はどちらも同じ静的
+なもの (bsdtar、uutils の coreutils と findutils、rg、git、GNU make、zsh)。Linux は /work の ext4 (test/linux-vm.sh
+exec に `LINUX_WORK_DIR`、`LINUX_WORK_SIZE=3G`、`LINUX_SMP=4`、`LINUX_CPU=cortex-a72`)。秒:
+
+| | tar -x | find | du | rg | rg -j1 | cp -r | rm -r | git add | git status | git log | zig の libc | make -j1 / -j4 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Linux 7.4-rc2 | 28.1 | 0.71 | 0.74 | 0.96 | 2.40 | 19.9 | 7.40 | 11.0 | 0.07 | 3.89 | 336 | 69.2 / 20.7 |
+| aios (2d9a29b) | 23.1 | 0.34 | 0.84 | 1.08 | 2.45 | 22.1 | 3.48 | 5.00 | 0.12 | 1.86 | 244 | 48.8 / 14.3 |
+
+この表のあとに直したもの (同じ日に同じ VM で Linux や前のカーネルとくらべた): git status (2 度目から) 0.040 秒、du
+0.56〜0.61 秒 (Linux 7.4 は 0.74)、はじめての rg 0.97〜1.01 秒 (0.96)、cp -r 3 回で 19.8 / 16.8 / 20.1 秒 (Linux
+7.4-rc3 は 20.2 / 21.1 / 18.8)。ふだんのしごとで、Linux よりはっきり遅いものはない (cp -r には、ext4 のブロックの
+キャッシュを RAM の半分までにしたのが効く)。
+
+### Firefox と Blender
+
+- Firefox (headless でページを 1 つ、4 CPU、前で動かして): 大きなロックを待った割合は 10〜11%。長く持っていた futex、
+  munmap、mremap、ページフォルト、パイプの眠りと起こしは、上のそれぞれのところで軽くした
+- Blender 5.3 の EEVEE を -b で (llvmpipe、neoverse-n1 の 4 CPU): 大きなロックを取った munmap と mmap は 0、ロックを待
+  つ時間は 0.9%。時間のほとんどは llvmpipe がシェーダーを作って描くところ (TCG で重い)

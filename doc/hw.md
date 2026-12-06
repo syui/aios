@@ -1,0 +1,191 @@
+# ハードウェア (CPU、UEFI、ACPI、ぜい弱性、GPU)
+
+CPU の印 (AT_HWCAP と /proc/cpuinfo)、UEFI のランタイムサービスと efivarfs、DTB なしに ACPI で起こすことと PCI / PCIe、
+CPU のぜい弱性の手当て (Spectre、SSBS、KPTI)、GPU (DRM と virtio-gpu の 3D、KMS)。
+
+## CPU の印 (AT_HWCAP、AT_HWCAP2、/proc/cpuinfo)
+
+プログラムは使える命令を AT_HWCAP と AT_HWCAP2 (getauxval) か /proc/cpuinfo の `Features` で知り、dotprod や fp16、i8mm を
+見て道を選ぶ (llama.cpp の ggml、zstd、dav1d など)。aios は Linux (cpufeature.c の arm64_elf_hwcaps) と同じ決まりで、cpuid
+のほかに ID レジスタから 42 の印を出す (kernel/src/exec.rs の CAPS。cpuinfo の名前と順も Linux と同じ)。
+
+- カーネルが使わせていないもの (SVE と SME、MTE、BTI、ポインタ認証、GCS、MOPS、WFxT) と evtstrm は出さない。ssbs は出す
+  (下の「CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)」)
+- EL0 の MRS で読む ID レジスタ (trap.rs の emulate_mrs) も同じものを見せる。ID_AA64PFR0 の EL0 と EL1 は「AArch64 だけ」
+  (aios は AArch32 のプログラムを動かさない)
+- 確かめかた: test/cpuid.c が、MRS で読んだ ID レジスタ、AT_HWCAP / AT_HWCAP2、/proc/cpuinfo が合うかを見る (QEMU の
+  `-cpu max` で、aios も Linux 7.3 も同じ 35 の印)。TCG の VM の CPU は `AIOS_CPU=max` で変えられる (bin/run.sh。既定は
+  cortex-a72)
+
+## UEFI のランタイムサービスと efivarfs (/sys/firmware/efi/efivars)
+
+UEFI から起動したとき (aiboot、systemd-boot、ファームウェアからじか)、ExitBootServices のあとも UEFI の変数を読み書き
+できる。`bootctl`、`efibootmgr`、systemd の `LoaderEntrySelected` などを読むものがそのまま動く。
+
+- EFI スタブ (kernel/src/efi.rs) が、メモリマップからランタイムの領域と、システムテーブル、ランタイムサービスの表、
+  設定テーブル (ACPI、SMBIOS) を覚える。kalloc はランタイムの RAM を使わない
+- kernel/src/efirt.rs が、ランタイムの領域を 1:1 に写した表を作り、呼ぶあいだだけ TTBR0 をそれにする
+  (SetVirtualAddressMap は呼ばない。TTBR1 はそのままなので、引数のバッファはカーネルのもののまま)。ひとつのロックで、
+  割り込みも止めて呼ぶ。起動のときに Linux と同じく `efi: EFI v2.7 by EDK II` と出す
+- /sys/firmware/efi/ に `fw_platform_size`、`systab` (root だけ)、`efivars/`。efivarfs は起動のときに
+  /sys/firmware/efi/efivars にかぶせる (Linux では systemd が。UEFI から起動していなければ ENODEV)
+- efivarfs (kernel/src/efivarfs.rs) は Linux 7.3 の fs/efivarfs と同じ: ファイルの名前は「名前-GUID」、読むと属性 (4 バイト)
+  と中身、1 回の write が 1 回の SetVariable (頭の 4 バイトが属性。APPEND_WRITE で足す、中身 0 バイトで消す)。Linux が知って
+  いる変数 (BootOrder、Boot####、Timeout など) のほかは FS_IMMUTABLE_FL がつくので、書く・消すには `chattr -i` を先に。
+  Boot#### と Driver#### は EFI_LOAD_OPTION の形を確かめる。statfs は QueryVariableInfo
+- 確かめかた: `test/efivarfs.c` (root で)。aios と、`LINUX_EFI=1 test/linux-vm.sh rootexec` で UEFI のファームウェアから
+  起こした手本の Linux で同じ答え (aios 73、Linux 74: efivarfs をかぶせる 1 つが多い)。CI の ctests でも sudo で
+
+## ACPI (UEFI の機械で DTB なしに起こす)
+
+UEFI の機械はふつう DTB をわたさず ACPI の表だけをわたす (QEMU の virt も `acpi=on` ならそう)。aios は DTB がなくても ACPI
+の表で起きる (Linux の drivers/acpi/tables.c と arch/arm64/kernel/acpi.c の、起動に要るところ)。のこりは doc/todo.json の
+acpi。
+
+- EFI スタブは、DTB がなく ACPI 2.0 の RSDP があれば進む (`aios: no device tree; using ACPI`)。RAM の大きさと使えない
+  ところは EFI のメモリマップから (Linux の efi_init と reserve_regions)。ACPI の表はあとも読めるように残す
+- Image は RAM の先頭 + 0x80000 へ写す。そこがブートサービスに使われていて AllocatePages でとれないとき (QEMU の AAVMF)
+  でも、ExitBootServices のあとに使ってよいもので Image と DTB に重ならなければ、そのまま上書きする (Linux の EFI スタブと
+  同じみかた。`aios: RAM base + 0x80000 is boot services memory; taking it after ExitBootServices`)
+- 時刻: ACPI は RTC (PL031) を表に書かないので、EFI の GetTime から (Linux の rtc-efi)。QEMU の表 (OEM が BOCHS) なら virt の
+  PL031 も読めるので、ちがいを出す
+- kernel/src/acpi.rs (core) が、UART より先に RSDP → XSDT → MADT (GIC と CPU)、SPCR (UART)、FADT (PSCI と hvc / smc)、DSDT と
+  SSDT を読む。AML はインタプリタなしで Device の Name(_HID)、_UID、Name(_CRS) だけをたどる (静的な表ならこれで足りる。
+  Method(_CRS) は読まない)
+- dtb.rs の口 (reg_of、irq_cell、each_virtio、each_cpu、psci_method) は、DTB がなければ acpi.rs に聞く (Linux の fwnode の
+  ように)。compatible と _HID の対応は Linux の acpi_match_table と同じ (arm,pl011 は ARMH0011、virtio,mmio は LNRO0005、
+  arm,pl061 は ARMH0061)
+- /sys/firmware/acpi/ は Linux 7.4 と同じ形: `tables/` (表のバイト。root だけ)、`tables/data/` と `tables/dynamic/`、
+  `pm_profile`、`hotplug/`、`pci_root`、`processor`。/sys/firmware/devicetree はない
+- 確かめかた: `test/acpi-boot.sh [KERNEL]` (aios.img の写しの ESP の /Image をかえて、QEMU の `virt,acpi=on` と AAVMF で
+  起こす。AIOS_GIC=3、AIOS_SMP、AIOS_ACPI_CMD)、`AIOS_ACPI=on bin/run.sh`、CI の Boot test (aavmf と edk2 に acpi)。GICv2 と
+  GICv3、CPU 2 と 4 で、プロンプト、ext4 のルート、DHCP、swap まで。`test/acpi.c` は、`LINUX_EFI=1 LINUX_ACPI=1
+  test/linux-vm.sh rootexec` で同じ QEMU で ACPI で起こした手本の Linux 7.4-rc2 と 40 行同じ
+
+## PCI と PCIe (kernel/src/pci.rs)
+
+extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acpi。
+
+- ECAM の場所は ACPI なら MCFG、DTB なら pci-host-ecam-generic の reg と bus-range。装置の窓の外にある ECAM は
+  memlayout::map_device が TTBR1 のあきに写す (Linux の ioremap)
+- バスをたどる順、ブリッジのバスの番号 (DTB はいつもつけなおし、ACPI はファームウェアのもの)、設定空間の大きさは Linux と
+  同じ。BAR とブリッジの窓は、ACPI でもファームウェアの割り当てを使わずに、Linux 7.4 の pbus_size_* と同じやりかたで
+  みな割り当てなおす (_DSM の「残せ」がなければ: pci_acpi_scan_root)。ホストブリッジの窓は DTB の ranges か ACPI の
+  PNP0A08 の _CRS。PCIe の ASPM は、DTB なら両はしにある L0s と L1 を入れる (Linux 6.18 からの devicetree の既定)
+- /sys/bus/pci と装置のディレクトリは Linux 7.4 と同じ形 (ACPI は /sys/devices/pci0000:00、DTB はホストブリッジの platform
+  の装置の下): vendor、device、class、config、resource、resourceN (IO の BAR は読み書きできる)、reset、ASPM、リンクの速さ
+  と幅、ブリッジの下の装置など
+- virtio-pci (kernel/src/virtio.rs): virtio の装置を PCIe でつなぐ (UTM などの UEFI の仮想機械はこの形)。modern のつなぎかた
+  (Linux の virtio_pci_modern.c) で、modern と transitional の装置のどちらも。割り込みは INTx (MSI-X は使わない) で、
+  DTB の interrupt-map か ACPI の _PRT を引く。線は装置どうしで分けあう (irq.rs の request は同じ番号にちがう handler を
+  並べて置ける: IRQF_SHARED)。探すのは virtio-mmio の口が先、そのあと PCI
+- いまの形: virtio-blk は 1 台だけ見る (はじめのもの)。virtio-pci の装置の /sys は virtio-mmio の形のまま (画面の DRM の
+  親の名前も)
+- 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
+  キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。test/pci.c
+  (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、DTB と ACPI の
+  両方で手本の Linux と同じ (aios が見せていない of_node・driver・firmware_node のリンクのほか)。QEMU に装置を足すのは
+  AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)
+
+## CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)
+
+`/sys/devices/system/cpu/vulnerabilities/` に Linux 7.3 と同じ 19 のファイルを出す (kernel/src/cpuvuln.rs)。「当たるか」は
+Linux の arm64 と同じ決め方 (proton-pack.c と cpufeature.c): MIDR の安全なものの表、ID レジスタ (CSV2、CSV3、SSBS、ECBHB)、
+ファームウェアへの問いあわせ (SMCCC 1.1 の ARCH_WORKAROUND_1 / 2 / 3)、CLRBHB。「対策」は aios がしているものだけを書く:
+
+| ファイル | aios (Linux と同じ) |
+|---|---|
+| meltdown | 当たれば KPTI で Mitigation: PTI (`kpti=0` なら Vulnerable) |
+| spectre_v1 | Mitigation: __user pointer sanitization (ユーザーのポインタはユーザーのページ表を引いてから、カーネルの写しで読み書きする: vm.rs の copy_in / copy_out) |
+| spectre_v2 | CSV2 か安全な表のものは Not affected。ほかはファームウェアの WORKAROUND_1 があれば Branch predictor hardening (アドレス空間を載せかえるときと、ユーザーからカーネルのアドレスで落ちたとき)、なければ Vulnerable。Spectre-BHB は、ユーザーから入るベクタ (trap.rs の 5 とおりから起動のときに選ぶ) で、ECBHB / CLRBHB の命令 / CPU ごとの回数のループ / WORKAROUND_3 |
+| spec_store_bypass | SSBS があれば「prctl で」: カーネルは SSBS を落として動き、ユーザーはふだん立てて、prctl で止めたスレッドだけ落とす。SSBS がなければ Vulnerable (Linux はファームウェアの WORKAROUND_2) |
+
+SSBS: prctl の PR_GET/SET_SPECULATION_CTRL (PR_SPEC_STORE_BYPASS) と /proc/PID/status の `Speculation_Store_Bypass` は Linux
+と同じ。印はスレッドごとで fork で受けつぎ、DISABLE_NOEXEC は exec で外れ、PSTATE.SSBS はスケジューラが切りかえのたびに印
+から決めなおす (Linux の __switch_to と同じ)。
+
+### KPTI (Meltdown)
+
+Linux の UNMAP_KERNEL_AT_EL0 (trap.rs と memlayout.rs)。Meltdown に当たる CPU (A75、Falkor、A64FX など) では、ユーザーが
+動いているあいだカーネルを写さない。起動の引数 `kpti=0` / `kpti=1` で決められる (Linux と同じ。当たらない CPU でも `kpti=1`
+で入る)。
+
+- ASID を 2 つ (カーネルは 0、ユーザーは 1)。KPTI のときはカーネルの写像をみな nG にして、ユーザーからは TLB にも見えない
+  ようにする。KPTI でなければ ASID はいつも 0
+- ユーザーのあいだの TTBR1 は、トランポリン (16 KiB) だけを写す表 (tramp_l1)。トランポリンにはカーネルのベクタの 5 とおり
+  に 1 つずつのベクタがあり、ユーザーから入ると TTBR1 をカーネルの表に、VBAR をカーネルのベクタにして、同じ入口へ間接でない
+  分岐で跳ぶ。帰るときは tramp_exit でもどして eret (Linux と同じ)
+
+### 確かめかた
+
+- `test/cpuvuln.c` (出すだけのテスト。`AIOS_CPU=...` の aios と `LINUX_CPU=... test/linux-vm.sh exec ...` の出力をくらべる):
+  QEMU の cortex-a72、cortex-a76、cortex-a710、neoverse-n1、neoverse-v1、max で、aios と Linux 7.4-rc2 の 41 行がみな同じ。
+  手本の Linux には、ふつうの配布の Linux と同じく Spectre-BHB の手当てと KPTI (CONFIG_UNMAP_KERNEL_AT_EL0) を入れた
+- KPTI: `kpti=1` の QEMU (cortex-a72) で ctests が 149 こ通る。Meltdown に当たる QEMU の a64fx で起きて自動で入る
+- ファームウェアの手当てと、当たる CPU のほんものの機械でのくらべは doc/todo.json の kpti-bhb
+
+## GPU (DRM と virtio-gpu の 3D)
+
+Linux と同じ DRM (/dev/dri/card0 と /dev/dri/renderD128、major 226) で、virtio-gpu の 2D と virgl の 3D、KMS、atomic、
+カーソルの plane、PRIME、syncobj がある (kernel/src/drm.rs、kms.rs、edid.rs、syncobj.rs。extra)。Mesa (pkg/c/mesa:
+`-Dgallium-drivers=llvmpipe,virgl`、`-Dgbm=enabled`) は、/dev/dri があれば virgl でホストの GPU に描かせ、なければ
+llvmpipe と lavapipe で CPU で描く。のこり (Vulkan の venus など) は doc/todo.json の gpu。
+
+- render の口 (drm.rs): 開くたびにコンテキストを作る。BO (GEM) はカーネルのページで、mmap はそのページをそのまま。3D のない
+  virtio-gpu でも、Linux と同じく /dev/dri を置き、Linux の 2D のきまりで答える (Mesa の virgl はそこであきらめて llvmpipe で
+  描く)。/sys は libdrm が読むところ (sysfs.rs の add_chrdev)
+- 命令はどれもホストが答えるまで待つ (描く命令には fence の印をつけるので、答えはホストが描き終えたとき)。だから sync_file は
+  いつも「終わった」。長い SUBMIT_3D は大きなロックを放して待つ
+- KMS (kms.rs): Linux 6.18 の virtio_gpu と同じ番号の plane、crtc、connector、encoder、プロパティ。はじめは /dev/fb0 を
+  映していて、card0 の最後のファイルを閉じると /dev/fb0 にもどす。master、flip のできごとも Linux と同じ。モード (edid.rs) は
+  Linux の drm_edid.c と同じ順で EDID から作る (QEMU の EDID から同じ 26 こ)
+- atomic: DRM_CLIENT_CAP_ATOMIC を言ったファイルにだけ atomic のプロパティが見え、MODE_ATOMIC のたしかめとエラーの番号も
+  Linux と同じ (TEST_ONLY、ALLOW_MODESET、MODE_ID の blob、OUT_FENCE_PTR)。Wayland の compositor の多くが使う
+- カーソル: plane 34 を virtio-gpu のカーソルのキューへ (UPDATE_CURSOR と MOVE_CURSOR)。CURSOR_PLANE_HOTSPOT を言った
+  ファイルにだけ見せる (Linux と同じ)。古い MODE_CURSOR も plane に
+- PRIME: BO と dma-buf の fd を行き来する (Mesa の GBM は PRIME がないと virgl でも dumb で作ってしまう)
+- syncobj (syncobj.rs: Linux の drm_syncobj.c): fence を入れる箱 (2 値と timeline) で、Vulkan と explicit sync の
+  compositor が使う。CREATE、FD との出し入れ、WAIT と TIMELINE_WAIT、SIGNAL、QUERY、TRANSFER、EVENTFD、EXECBUFFER の in と
+  out。fence はみな終わっているので、待つのは fence が入るまでだけ。timeline の細かな答え (dma_fence_chain、stub、fence の
+  名前) も Linux と同じになるようにした
+
+### aiwm を DRM の上で
+
+aiwm (desktop/src/lib/fb.rs) は、/dev/dri/card0 が開けて master になれれば DRM の KMS で描く (`aiwm: 1280x800 (drm)`)。
+PREFERRED のモードの dumb の BO を primary plane に MODE_ATOMIC で映し、描いたところは DIRTYFB。カーソルは cursor plane に
+置き、ポインタが動けば位置だけの atomic なので、下の窓を描きなおさない。card0 がない、atomic がない、master になれない
+ときは /dev/fb0 で描く (AIWM_FBDEV=1 でもそう)。QEMU の screendump には cursor plane は写らない (Linux でも同じ)。
+
+### 動かしかたとくらべかた
+
+ホストに画面 (X か Wayland。なければ Xvfb) を用意して、GL のある画面で起こす: `AIOS_DISPLAY=sdl,gl=on` (bin/run.sh は
+virtio-gpu-gl-device にする)。中で `sudo modprobe virtio_gpu` と `ap -S mesa`。たとえば
+`DISPLAY=:99 AIOS_DISPLAY=sdl,gl=on test/vm.py start --kernel . --www DIR` のあと、egldraw の renderer が
+`virgl (LLVMPIPE (...))` になる (このマシンに GPU がなければ、ホストも llvmpipe で描く)。Linux の virtio_gpu は
+VERSION_1 がないと何も言わずに断るので、`-global virtio-mmio.force-legacy=false` がいる (bin/run.sh も同じ)。
+
+`test/drm-linux.sh [OUT]` は Alpine (aarch64、musl) の linux-virt と Mesa を tar で広げ、aios の Mesa (virgl) を /opt/c に
+入れて、QEMU の virtio-gpu-gl-device で起こし、drmdevice、modetest、kmscube、egldraw、eglinfo の strace と /sys と dmesg を
+OUT に集める。3D のないものは `LINUX_GPU=2d test/drm-linux.sh build/drm-linux-2d`。Alpine の kmscube と modetest は aios
+では `LD_LIBRARY_PATH=/opt/c/lib:DIR` (DIR に libc.musl-aarch64.so.1 → /lib/ld-musl-aarch64.so.1) で動かす。
+
+| テスト | 見るもの | Linux (6.18 virt) と |
+|---|---|---|
+| `test/egldraw.c` | EGL と GLES2 で 64x64 に描いて読み返す | 0 failed (virgl でも llvmpipe でも) |
+| `test/drmrender.c` | render の口の ioctl | 18 行同じ |
+| `test/drmkms.c` | KMS の ioctl | 35 行同じ。`modetest -M virtio_gpu -c -e -p` もまるごと同じ |
+| `test/drmatomic.c` | atomic とカーソル | 39 行同じ |
+| `test/drmsyncobj.c` | syncobj | 同じ |
+
+3D のない virtio-gpu でも 4 つとも Linux と同じ答え。速さ: aios の kmscube は virgl で 84〜86 fps (3000 枚)、
+`GBM_ALWAYS_SOFTWARE=1 LIBGL_ALWAYS_SOFTWARE=1` の llvmpipe と dumb で 10.5 fps。
+
+### Linux とのちがい
+
+- 命令はホストが終えるまで待って返る (Linux はすぐ返り、fence が終わりを知らせる)。CPU と GPU が並んで動かないので、
+  たくさん出すものは遅い
+- IN_FENCE_FD は -1 と終わった sync_file だけ。FB_DAMAGE_CLIPS は受けとるが、いつも画面ぜんぶを写す。画面の大きさが
+  変わったときのできごと (hotplug) はない
+- /dev/dri は 0666 (Linux は udev が video / render のグループに)。MAP_PRIVATE の mmap も断らない (Linux は EINVAL)
+- 2 値の syncobj の HANDLE_TO_FD と FD_TO_HANDLE に点をわたすと、aios は本流の Linux 7.4 と同じく EINVAL (c2d3a7300695)。
+  手本の Alpine の 6.18.64 は 0 (stable に入った 2e3649e23723 を、本流は ee8ade4d9678 でもどした)

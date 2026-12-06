@@ -14,11 +14,11 @@
 //                と、手本の Linux のまちがい (linux_bugs) の一覧: linuxbug NAME わけ
 //
 // aios がえらんだちがい: Linux に合わせるのは最初の手本で、Linux よりよい道をえらんだところは chosen に名前と
-// わけを書く (doc/aios.md の「aios がえらんだちがい」)。Linux で動かすときは、そこだけ aios のふるまいをまねて
+// わけを書く (doc/linux.md の「aios がえらんだちがい」)。Linux で動かすときは、そこだけ aios のふるまいをまねて
 // 答えにする (手本は、Linux の答えに aios がえらんだものを足したもの)。それを通った op の行の終わりには
 // [chosen NAME] をつける (どちらでも同じ条件で)。aish の sysdiff は、それをまちがいのちがいと分けて数える。
 // 手本の Linux のまちがい (linux_bugs) も同じしくみ: Linux の側でただして答えにし、[linuxbug NAME] をつける
-// (Linux が直ったら消す。doc/aios.md の「手本の Linux のまちがい」)
+// (Linux が直ったら消す。doc/linux.md の「手本の Linux のまちがい」)
 //
 // 出力はアーキテクチャによらない: フラグは名前で、stat は種類、許可、リンクの数、大きさ (ファイルとリンク
 // だけ)、自分のものか。ino や時刻は出さない (utimensat が入れる決まった時刻だけ、t で出す)
@@ -279,7 +279,7 @@ static const char *ename(int e) {
     return b;
 }
 
-// aios がえらんだちがい (上の説明と doc/aios.md)。ここに足したら、exec で Linux のときにまねて [chosen NAME] をつける
+// aios がえらんだちがい (上の説明と doc/linux.md)。ここに足したら、exec で Linux のときにまねて [chosen NAME] をつける
 static const struct {
     const char *name, *why;
 } chosen[] = {

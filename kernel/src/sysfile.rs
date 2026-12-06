@@ -398,7 +398,7 @@ const RWF_SUPPORTED: u32 = 0x1ff;
 /// flags のしらべ (Linux の kiocb_set_rw_flags の順。ディレクトリなど read_iter のないものは do_loop_readv_writev)。
 /// aios がえらんだちがい (pipe-nowait): パイプの NOWAIT は、splice や tee に使ったあとも効く (Linux は splice に使った
 /// パイプの FMODE_NOWAIT を消し、それからは EOPNOTSUPP。aios のパイプは splice でも写しを入れるので、待つことがない)。
-/// doc/aios.md の「aios がえらんだちがい」
+/// doc/linux.md の「aios がえらんだちがい」
 /// 知らないものは EOPNOTSUPP、APPEND と NOAPPEND はいっしょに使えない (EINVAL)、NOWAIT は待たないでできるもの
 /// (Linux の FMODE_NOWAIT: ext4 のファイル、パイプ、/dev/null /dev/zero /dev/random、ブロックデバイス、ソケット。
 /// tmpfs や端末はちがう) だけ、ATOMIC は書くだけで、いまはできない、DONTCACHE は ext4 だけ (FOP_DONTCACHE)。
@@ -836,7 +836,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
         _ => None,
     };
     // aios がえらんだちがい (pwrite-append): O_APPEND で開いたものにも off に書く (POSIX)。Linux は O_APPEND なら
-    // off を見ずに終わりに書く (pwrite(2) の BUGS が POSIX とちがうと書いている)。doc/aios.md の「aios がえらんだちがい」
+    // off を見ずに終わりに書く (pwrite(2) の BUGS が POSIX とちがうと書いている)。doc/linux.md の「aios がえらんだちがい」
     if let Some(i) = &ino
         && len > 0
     {
@@ -1005,7 +1005,7 @@ fn readv2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
 /// writev (pwritev2 の off が -1 のときも): RWF_APPEND なら終わりに、RWF_NOAPPEND なら O_APPEND でも位置に。
 /// aios がえらんだちがい (pipe-fault): 途中の入れ物にさわれなければ、そこまでの分をみな書いてその数を返す (なにも
 /// 書けなければ EFAULT)。Linux のパイプは 4 KiB のページごとに写し、足りないページは捨てる (7 バイトなら EFAULT、
-/// 12000 バイトなら 4096)。読むほうは read_flags。doc/aios.md の「aios がえらんだちがい」
+/// 12000 バイトなら 4096)。読むほうは read_flags。doc/linux.md の「aios がえらんだちがい」
 fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     let f = file_of(fd)?;
     if !f.borrow().writable() {
@@ -2675,7 +2675,7 @@ pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
     };
     // aios がえらんだちがい (utimensat-omit): どちらも OMIT でも、フラグと fd とパスはほかのときと同じにしらべる
     // (ないファイルは ENOENT、閉じた fd は EBADF。POSIX)。変えるものはないので、たどれたら許可や読むだけのマウントは
-    // 見ずに 0。Linux はパスも見ずに 0 を返す (ないファイルでも)。doc/aios.md の「aios がえらんだちがい」
+    // 見ずに 0。Linux はパスも見ずに 0 を返す (ないファイルでも)。doc/linux.md の「aios がえらんだちがい」
     let omit = t.is_some_and(|t| t[0].1 == UTIME_OMIT && t[1].1 == UTIME_OMIT);
     let null_fd = pathp == 0 && dirfd != AT_FDCWD;
     if null_fd && flags != 0 {

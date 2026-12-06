@@ -1,0 +1,274 @@
+# ネットワーク (nftables、道の表、IPv6、分けた NET)
+
+ファイアウォール (nftables と conntrack)、netlink の道・番地・近所の表 (ip route、ip addr、ip neigh)、IPv6 (::1 と eth0)、
+分けた NET の中から見えるもの。どれも Linux と同じ口と答えで、`test/ldiff.sh` で手本の Linux とくらべる。
+
+## ファイアウォール (nftables)
+
+aios のネットワークの形: 外 (eth0 の向こう) は virtio-net のフレームを smoltcp にわたし、中どうし (127.0.0.0/8、::1、eth0 の
+番地) はパケットを作らずに相手のソケットの行列へじかに入れる (inet.rs、unix.rs)。名前空間に口 (veth) はなく転送もしない
+ので、NAT もない。ファイアウォールが見るのは、eth0 から入るもの・出るものと、中どうし (lo) のもの。
+
+Linux と同じ nftables で、本物の nft (パッケージ nftables: nft 1.1.7、libnftnl 1.3.2、libmnl 1.0.5、jansson を静的に。
+/opt/c/bin/nft) と Linux の決まりのファイルがそのまま使える。
+
+決めたこと (syui、2026-11-01): nft と同じ API にする (aios だけの小さな決まりは作らない)。conntrack (段階 3) も作る。外
+(eth0) だけでなく、中どうし (lo) にもかける。
+
+### 段階 0: netlink
+
+kernel/src/netlink.rs。AF_NETLINK の NETLINK_ROUTE (下の「道の表 (NETLINK_ROUTE)」)、NETLINK_NETFILTER (段階 1 と 3)、
+NETLINK_AUDIT (audit.rs)。ほかの protocol は EPROTONOSUPPORT。ソケットのきまり (ポート、dump と NLMSG_DONE、ACK と
+NETLINK_EXT_ACK、MSG_TRUNC、root でなければ変える type は EPERM) は Linux と同じ (test/netlink.c の 79 の答え)。口の番号は
+Linux と同じ lo 1、eth0 2。ioctl (kernel/src/netif.rs) の SIOCGIFCONF は、はじめの NET では eth0 だけ (aios の ip、
+networkd、aios は、はじめのものを eth0 とみなす。lo は名前で聞ける)。
+
+### 段階 1: nf_tables の表
+
+kernel/src/nftables.rs。Linux 7.3 の nfnetlink.c と nf_tables_api.c と同じ形と答えで、`nft -f`、`nft list ruleset` (`-a`、
+`-j`)、add / insert / delete / flush が動く (変えるのは CAP_NET_ADMIN)。
+
+- batch は BEGIN から END まで、いまの表の写しに順に当て、みな通れば入れかえて生成番号を進め、しくじれば捨てて、しくじりを
+  順に返す。しくじりの場所は Linux と同じ NLMSGERR_ATTR_OFFS (nft の「^^^」)。dump は 3776 バイト (NLMSG_GOODSIZE) ずつ
+- table (ip、ip6、inet。dormant、owner、userdata)、chain (filter と route の型、フック、priority、policy)、rule (位置、
+  replace、handle で消す)、set と map (名前のない `__set%d`、constant、interval、timeout、size、concat、verdict の map) と
+  要素。番号 (handle) の数えかたも Linux と同じ
+- ないもの: arp、bridge、netdev の表と、object (名前のついた counter や quota)、flowtable (どれも EOPNOTSUPP)、set の要素
+  ごとの式、dynset、nft monitor、NLM_F_ECHO、get element。手本の Linux に入れていない式は ENOENT
+- 確かめかた: `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root nftables /nft` (test/nftables.c: 10 の case の
+  nft -f と list ruleset -a -j) で手本の Linux 7.4-rc1 と 457 行同じ
+
+### 段階 2: 評価とフック
+
+式を動かす VM (nftables.rs) と、パケットが決まりをとおる道 (kernel/src/nfhook.rs)。
+
+- VM は Linux の nft_do_chain と同じ (20 の 32 ビットのレジスタ、jump は 16 段まで、基の鎖の終わりは policy、queue は
+  受ける人がいないので drop)。commit のたしかめ (16 段より深い jump は EMLINK、reject や rt を使えるフック) は
+  nft_table_validate と同じ
+- 式: immediate cmp payload (書くとチェックサムも直す) meta (len protocol mark priority iif oif iifname oifname skuid
+  skgid nfproto l4proto pkttype time など) bitwise byteorder lookup (hash、rbtree、pipapo、catchall、判定の map) range
+  counter log limit reject quota last exthdr (TCP のオプション) rt (nexthop、tcpmss)、それと段階 3 の ct
+- フックの順: ip、ip6、inet の表 (dormant でないもの) の基の鎖を priority の順に。drop したらそこで終わり。表がひとつも
+  なければパケットを作らない
+- eth0: 来たものは PRE_ROUTING と、aios あてなら LOCAL_IN。出すものは LOCAL_OUT と POST_ROUTING (smoltcp が作る TCP と ICMP
+  は出す前に、UDP は sendmsg のときで、落ちれば EPERM)。DHCP は出すものを通さず、受けるものは落ちても届ける (Linux の
+  DHCP は AF_PACKET なので netfilter に関わらない)
+- lo: Linux が lo に流すのと同じ形のパケットを作って LOCAL_OUT、POST_ROUTING、PRE_ROUTING、LOCAL_IN に通す。TCP は SYN、
+  SYN-ACK、つながったあとのデータ (MSS ずつの segment) と ACK、FIN、RST (3 つ目の ACK と FIN・RST は落とされても止めない)、
+  UDP はデータグラムごと。落ちた SYN はやりなおし (127 秒で ETIMEDOUT)、落ちた segment は送りなおしを待つ (200 ms から倍に、
+  15 回で ETIMEDOUT: tcp_retries2)
+- reject: 返す RST と ICMP (nf_send_reset、nf_send_unreach) も決まりの道を通る。外へ返す ICMP は相手ごとに 1 秒に 1 つ。
+  受けた側の errno は Linux と同じ (RST は ECONNREFUSED、ICMP は icmp_err_convert)
+- log: Linux の nf_log_syslog と同じ 1 行 (IN= OUT= MAC= SRC= DST= … PROTO= …) を kmsg に (dmesg で見える)
+- meta skuid / skgid は、Linux の early demux と同じく eth0 から来た自分あてのものの LOCAL_IN でだけ (つながりのソケットの
+  持ち主: inet::demux_owner)
+- Linux とのちがい: exthdr の IPv4 オプションと書くもの、ingress、forward (転送しない) はない。外へつなぐ TCP の SYN の
+  やりなおしの間は smoltcp のもの (counter の数が Linux とちがう)
+- 確かめかた: `test/nfteval.c` (root で。中どうしと eth0 の TCP と UDP、外のだれもいないポート、QEMU を一回りして外から来る
+  もの、つながったあとのデータと送りなおし) の答え、counter、log の行が手本の Linux とみな同じ。中どうしだけなら
+  `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net nfteval /nft 0 0 0` で手本の Linux 7.4-rc1 と 370 行同じ
+  (外を一回りする hostfwd の動かしかたは test/nfteval.c の頭)。skuid は同じ LINUX_FILES で `--root --net nftsk` が 43 行同じ
+
+### 段階 3: conntrack
+
+kernel/src/conntrack.rs (Linux 7.3 の nf_conntrack_core.c、proto_tcp.c、proto_udp.c、proto_icmp.c、proto_generic.c と同じ
+答え) と nft の `ct` の式。
+
+- 動くのは、表に ct の式があるときだけ (nf_ct_netns_get)。PRE_ROUTING と LOCAL_OUT の priority -200 で見て (なければ作る)、
+  LOCAL_IN と POST_ROUTING のいちばん後で表に入れる (confirm)
+- TCP は tcp_conntracks の状態表と tcp_in_window (窓、window scale、SACK)、tcp_loose、時間切れの表 (ESTABLISHED 5 日 …)。
+  UDP は答えを見るまで 30 秒、答えを見て 2 秒より後のパケットで 120 秒にのばして ASSURED。ICMP は問いだけがつながりで、
+  エラーは中の組のつながりの RELATED。ほかは generic (600 秒)。reject の返すものは、もとのつながりを持つ (related)
+- `ct` の式: state direction status mark expiration l3proto protocol saddr daddr proto-src proto-dst packets bytes avgpkt
+  id、`ct mark set`、`notrack`。手本の Linux にない secmark label zone event は EOPNOTSUPP
+- lo の TCP はデータの segment も通すので、seq もデータの長さだけ進む。FIN を受けた側の ACK は Linux の tcp_fin と同じく
+  おくらせる (lo では 40 ms)
+- /proc/net/nf_conntrack (root だけ)、/proc/sys/net/netfilter/nf_conntrack_* と /proc/sys/net/nf_conntrack_max (max は RAM
+  から Linux と同じ式)
+- 確かめかた: test/nfteval.c の ct の 5 つの case が手本の Linux と 1 バイトもちがわない (外とのつながりの状態は、smoltcp と
+  Linux の TCP のちがいがでるので数だけ)
+
+### 段階 3 の ctnetlink (conntrack の道具)
+
+kernel/src/ctnetlink.rs (Linux の nf_conntrack_netlink.c)。道具は pkg/c/conntrack-tools (conntrack を静的に)。
+
+- `conntrack -L`、`-G`、`-D`、`-F`、`-C`、`-S` (aios が数えるのは invalid だけ)、`-I` と `-U` (CT_NEW)、`-E` (知らせ: confirm
+  のときに NEW、UPDATE、DESTROY)
+- ないもの: カーネルでしぼる CTA_FILTER と CTA_FILTER_ZONE、helper、expectation、zone、label、ct count (connlimit)、NAT
+- 確かめかた: `LINUX_FILES="conntrack=build/conntrack-static nft=build/nft-static" test/ldiff.sh --root ctnl` で手本の
+  Linux 7.4-rc1 と 71 行、同じ LINUX_FILES で `ctev` (-E) が 48 行同じ
+
+### IPv6 のパケット (段階 2b、2d、2e)
+
+- lo (段階 2b): ::1 の TCP と UDP も lo の 4 つのフックに通す (Linux と同じ IPv6 の頭)。ip6 と inet の表が見る (ip の表は
+  IPv6 を見ない。::ffff:127.0.0.1 へのものは IPv4)。L4 は拡張ヘッダーをとばして見つける
+- reject は nf_send_reset6 の RST と nf_send_unreach6 の ICMPv6 (icmpx は IPv6 の code)。受けた側の errno は
+  icmpv6_err_convert のもの。log は nf_log_ip6_packet と同じ行
+- eth0 (段階 2d): 受けたものは PRE_ROUTING と LOCAL_IN。RA、NS、NA も決まりを通るので、Linux と同じく近所さがしの ICMPv6 を
+  通さない policy drop では IPv6 がつながらない。smoltcp が出すものは LOCAL_OUT と POST_ROUTING、UDP と raw の ICMPv6 は
+  送るときに通して、落ちたら EPERM
+- conntrack (段階 2e): IPv6 の組 (断片はまとめないので見ない)。ICMPv6 は echo と node information の問いがつながり、エラーは
+  related、近所さがしと MLD は untracked。ct の式の ip6 saddr / daddr、/proc/net/nf_conntrack の ipv6 の行
+- 確かめかた: `test/nfteval6.c`。`LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root nfteval6 /nft` で手本の
+  Linux 7.4-rc1 と 210 行、`--root --net nfteval6 /nft net` (eth0 も) で 344 行同じ
+
+### AI が見る口 (/proc/ai/fw と fw trace)
+
+aios だけのもの。root と wheel の人だけ。aish-sys の `fw` ツールも同じものを見せる。
+
+- 基の鎖と決まりごとの当たった数 (counter がなくても) とさいごに当たってからの時間、式 (nft --debug=netlink と同じ形)、
+  集まりの要素の数、conntrack の数とつながり (64 まで)
+- 落としたものの輪 (新しい順に 64: いつ、フック、口、送り元とあて先、どの決まり (表、鎖、handle か policy)、出したソケット
+  の uid など)。Linux は log の決まりや `nft monitor trace` を入れないと見えない
+- trace: `/proc/ai/ctl` に `fw trace in eth0 tcp 10.0.2.2:40000 10.0.2.15:22 syn` と書くと、パケットを流さずに、いまの決まり
+  の写しにとおして、鎖と決まりごとに「どの式で外れたか、どの判定か」を /proc/ai/fw の trace の行に出す (counter も
+  conntrack も変えない)。つながらないわけを、AI がパケットを送らずに探せる
+- ファイアウォールが落としたものに当たったシステムコールは /proc/ai/why に「the firewall dropped the packet: nftables inet
+  filter output handle 5」と残る (sendmsg の EPERM、connect の ECONNREFUSED など)
+
+### Linux よりよいところ
+
+- 止めたわけが見える (上の /proc/ai/why と /proc/ai/fw)。Linux は黙って捨てる
+- 中どうし (lo) も同じ決まりで、パケットを作らない aios でも効く
+- アプリごとの決まりは AppArmor の af_inet (ip と port: aios がえらんだちがい apparmor-inet) と landlock (TCP の bind と
+  connect のポート) でかけられる。nftables はシステムぜんたいの決まり (外から来るつなぎなど)
+
+### Linux とのくらべかた
+
+手本の Linux (test/linux.config) に nf_tables、conntrack、virtio-net と IP_PNP_DHCP を入れ、同じ nft の決まりで、同じ相手
+(QEMU のユーザーネットワークの 10.0.2.2) へのつなぎと受けの答え、`nft -j list ruleset`、counter の数、log の行をくらべる。
+静的な nft と conntrack (build/nft-static、build/conntrack-static) を LINUX_FILES で手本の Linux にわたす。aios では nft が
+/opt/c/bin/nft にあればそれを使うので、ldiff に同じ引数をわたせる。
+
+## 道の表 (NETLINK_ROUTE)
+
+kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、getifaddrs、Firefox の NetlinkService が使う
+(Firefox は決まった番地への道を 1 つの RTM_GETROUTE で聞き、答えが unicast で scope universe で RTA_OIF があるときだけ
+「つながっている」とする。なければ「Network is offline」)。
+
+- 道は口の番地とゲートウェイから、Linux の fib_add_ifaddr と同じに作る (番地ごとに local、broadcast、網の道、網の
+  broadcast。DHCP のゲートウェイは ip=dhcp と同じ既定の道)。local (255) と main (254) は IP_MULTIPLE_TABLES のない Linux と
+  同じく 1 つの trie で、dump は main のあとに local
+- dump は inet_dump_fib、strict (NETLINK_GET_STRICT_CHK) のたしかめと選びかたは ip_valid_fib_dump_req と同じ。家族ごとの
+  答え (AF_INET6 は v6 の道、AF_UNSPEC の RTM_GETADDR は v4 のあとに v6 など) も Linux と同じ
+- 1 つの道 (ip route get) は inet_rtm_getroute と同じ順で引き、rt_fill_info の形で答える (RTM_F_FIB_MATCH も)。入ってくる
+  道 (RTA_IIF) はない (EOPNOTSUPP)
+- 近くの番地の表 (ip neigh): ARP は smoltcp がする (その表は外から見えない) ので、eth0 を通る ARP のフレームから Linux と
+  同じ表を作る (netlink::arp_in / arp_out)。INCOMPLETE、REACHABLE (30 秒)、STALE、PROBE、FAILED (3 秒) で、変われば
+  RTM_NEWNEIGH。DELAY はない (aios は使うたびの確かめの問い合わせを出さない)。家族が 0 なら ARP の表と IPv6 の表
+- 道を変える (ip route add / replace / del): aios が持てるのは main の表の、eth0 のゲートウェイを通る unicast の道
+  (smoltcp の道の表に入れる: net::set_routes、16 まで) と既定の道だけ。口だけの道、ほかの type や表、metric、prefsrc、
+  NLM_F_APPEND、番地から作った道を消すのは EOPNOTSUPP (aios のできないこと)
+- 番地を変える (AF_INET の ip addr add / replace / del): eth0 の番地は lease (DHCP か SIOCSIFADDR) と netlink で足したもの
+  (net::Addr4)。primary と secondary、lifetime (DEPRECATED、時間切れで消す)、primary を消すと同じ網の secondary もみな消える
+  (promote_secondaries 0)、lease を消すと DHCP もやめる。smoltcp にも入れる (8 つまで)。lo の番地、peer の番地、lease の
+  lifetime を変えるのは EOPNOTSUPP
+- たしかめの順と errno は Linux (rtm_to_fib_config、inet_rtm_newaddr など) と同じ。ioctl (netif.rs、root だけ) の SIOCSIFADDR
+  (0.0.0.0 なら DHCP にもどす)、SIOCSIFNETMASK、SIOCADDRT、SIOCDELRT でも変えられる
+- 知らせ: netlink、ioctl、DHCP で変わると RTM_NEWROUTE / DELROUTE / NEWADDR / DELADDR を RTMGRP_IPV4_ROUTE と
+  RTMGRP_IPV4_IFADDR に (netlink で変えたものは送ったソケットのポートと seq、ほかはポート 0: netlink::changed)
+- リンク (rtnl_fill_ifinfo) は Linux 7.4 の属性の並びと lo と virtio-net の値 (PARENT_DEV_NAME の virtioN は
+  virtio::linux_index)。マルチキャストの一覧 (ip maddr) は AF_INET、AF_INET6 (addrconf::mc_list)、PF_PACKET。aios は IGMP
+  をしないが、入っている組は Linux と同じ
+
+確かめかた (`--net` の手本の Linux は ip=dhcp の virtio-net で、aios の VM と同じ 10.0.2.15/24 とゲートウェイ 10.0.2.2):
+
+| ldiff | 見るもの | 手本の Linux 7.4-rc1 と |
+|---|---|---|
+| `test/ldiff.sh --net route` | 道の dump、1 つの道 (19 の宛先、fibmatch、strict)、Firefox と同じ問いあわせで link up | 232 行同じ |
+| `test/ldiff.sh --root --net rtnl` | ARP と知らせ、ioctl と netlink で道を消して足す、errno | 195 行同じ |
+| `test/ldiff.sh --root --net rtnladdr` | secondary と label つきの番地、ip route get、送り元、replace、errno、消す | 54 行同じ |
+| `test/ldiff.sh --net rtnllink` | lo と eth0 のリンクの属性と値、3 つの家族のマルチキャスト | 100 行同じ |
+
+rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合わせた VM では、はじめの知らせがちがって見える。
+
+## IPv6 (AF_INET6: ::1、写した v4 の番地、eth0)
+
+### ソケット (kernel/src/inet.rs)
+
+- Linux と同じく 1 つのソケットに v4 の欄と v6 の欄がある。IPv4 とのやりとり (`::ffff:a.b.c.d` へ、`::` で待つものへの
+  IPv4) は v4 の欄でいつもの道を通り、写した番地で見せる。IPv6 だけのものは v4 の欄が LOOPBACK4_IPV6 (127.0.0.6) で v6only。
+  ポートの表は v4 と v6 で 1 つ
+- SOCK_STREAM、SOCK_DGRAM、SOCK_RAW の IPPROTO_ICMPV6 (root)。ping ソケットは ping_group_range (1 0) で EACCES。bind、
+  connect、sendmsg のたしかめと errno、SOL_IPV6 のオプション (V6ONLY、HOPS、TCLASS、PKTINFO、RECVERR、MTU_DISCOVER、
+  DONTFRAG、ADDR_PREFERENCES、JOIN_GROUP など) は Linux と同じ
+- /proc/net/tcp6、udp6、sockstat6、if_inet6、ipv6_route
+
+### eth0 の IPv6 (段階 2c)
+
+kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。近所さがし (NS と NA) と echo の答えは smoltcp
+(proto-ipv6) が、ほかはここでする。QEMU のユーザーネットワークでは fec0::5054:ff:fe12:3456/64 ができる。
+
+- link-local は fe80::/64 + MAC からの EUI-64。RS を送り、RA から hop limit、既定の道、MTU、prefix の道と SLAAC の番地、
+  ルーターの MAC を読む。RA のユーザーに渡す項目 (RDNSS、DNSSL など) は RTM_NEWNDUSEROPT で
+- DAD: 新しい番地は IFA_F_TENTATIVE で、0〜1 秒待って nonce つきの NS を送り、1 秒答えがなければ使えるようにして知らせる。
+  そのあいだは送り元にえらばず、bind は EADDRNOTAVAIL。ぶつかれば IFA_F_DADFAILED (kmsg に duplicate address)
+- 一時アドレス (RFC 8981): use_tempaddr が 0 より大きければ、SLAAC の番地と同じ /64 にでたらめな IID の番地
+  (IFA_F_TEMPORARY) を作り、preferred が切れる前に次のものを作る。use_tempaddr が 2 から (か IPV6_ADDR_PREFERENCES の
+  PREFER_SRC_TMP) なら送り元に先にえらぶ
+- 送り元のえらびかたは ipv6_dev_get_saddr (RFC 6724 の rule 2 の scope、deprecated、rule 7 の一時アドレス、prefix の長さ)。
+  自分の番地へは lo (相手の行列へじかに)、ほかは smoltcp のソケット。link-local は scope id がいる。eth0 から来た ICMPv6 の
+  エラーは中のもとのパケットのソケットへ (tcp_v6_err、__udp6_lib_err)。raw の ICMPv6 で ping6 が届く
+- netlink: 番地、道、近くの番地の表 (nd_tbl)、ip -6 addr / route の add と del (段階 2f。口だけの道も)、知らせ
+  (RTMGRP_IPV6_IFADDR と RTMGRP_IPV6_ROUTE)。番地の一覧は idev->addr_list の順
+- エラーの行列 (IPV6_RECVERR / IP_RECVERR と MSG_ERRQUEUE)、packet too big で下げる path MTU (例外の道、10 分で消える)、
+  マルチキャストの組 (IPV6_JOIN_GROUP など) と MLDv2 の報告 (ff02::16 へ)、MTU より大きい UDP を eth0 で断片にする
+  (net.rs の fragments。IPV6_DONTFRAG や IP_MTU_DISCOVER なら EMSGSIZE)
+- sysctl: /proc/sys/net/ipv6/conf/{all,default,lo,eth0}/ (addrconf::CONF。ip -6 link の IFLA_INET6_CONF にも)。accept_dad、
+  accept_ra、autoconf、dad_transmits、hop_limit、mtu、use_tempaddr などを書けて、効くのは eth0 のもの。addr_gen_mode、
+  disable_ipv6、forwarding は読むだけ (Linux は書ける)
+
+### 近所さがしの失敗 (ARP と NS)
+
+- だまる時間 (1 秒) はあて先ごと (Linux の neighbour ごと)。smoltcp は表全体で 1 つなので、写し (kernel/vendor/smoltcp、
+  ルートの Cargo.toml の [patch.crates-io]) で直した。写しで変えたところは kernel/vendor/smoltcp/AIOS.md
+- 1 秒ごとに 3 度問い合わせて答えがなければ (neigh_invalidate)、待っていたパケットを捨てて、自分に「たどりつけない」の
+  ICMP / ICMPv6 を返す (net.rs の link_failure)。TCP の connect は 3 秒ほどで EHOSTUNREACH (なにも送らずに終わる)
+
+### Linux とのちがい
+
+- MLDv1 のルーターには合わせない。起動のときの solicited-node の組は報告しない (Linux は DAD のはじめにする)。MLD の問い
+  合わせへの答えは、QEMU に問い合わせるものがいないので答えあわせしていない
+- TCP の MSS は smoltcp が変えられないので、packet too big のあともそのまま
+- 近所さがしの失敗で、1 つのソケットの列に同じあて先へのものがいくつもあると、捨てるのは先のものだけで、うしろはまた
+  3 秒問い合わせる (Linux は待っていたものをみな捨てる)
+
+### 確かめかた
+
+`--net` の手本の Linux も ip=dhcp の virtio-net で、MAC が同じなので番地も同じ。ファイアウォールは上の「IPv6 のパケット
+(段階 2b、2d、2e)」。
+
+| ldiff | 見るもの | 手本の Linux 7.4-rc1 と |
+|---|---|---|
+| `test/ldiff.sh inet6` | ネットワークのない Linux と: ソケット、bind、::1 の TCP と UDP、netlink、/proc/net、道 | 170 行同じ |
+| `test/ldiff.sh --root --net inet6net` | eth0: SLAAC、番地、道、送り元、外への TCP、ping6、近くの番地、sysctl | 78 行同じ |
+| `test/ldiff.sh --root --net dad6` | DAD | 40 行同じ |
+| `test/ldiff.sh --root --net sysctl6` | /proc/sys/net/ipv6/conf | 88 行同じ |
+| `test/ldiff.sh --root --net ndsilence` | 近所さがしのだまる時間と失敗 | 17 行同じ |
+| `test/ldiff.sh --root --net rtnl6` | ip -6 addr と route を足して入れかえて消す、errno、知らせ | 67 行同じ |
+| `test/ldiff.sh --root --net onlink6` | 口だけの道 | 27 行同じ |
+| `test/ldiff.sh recverr6` | エラーの行列 (v6 と v4) | 120 行同じ |
+| `test/ldiff.sh --root --net rdnss6` | RA のユーザーに渡す項目 | 8 行同じ |
+| `test/ldiff.sh --root --net pmtu6` | packet too big と path MTU | 22 行同じ |
+| `test/ldiff.sh --net mld6` | マルチキャストの組 | 110 行同じ |
+| `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldrep6` | MLDv2 の報告 (nftables の counter で数える) | 107 行同じ |
+| `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
+| `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
+
+inet6net、ndsilence、rtnl6 は ctests にも (root で)。
+
+## 分けた NET の中から見えるもの
+
+Linux の新しい netns と同じ: 口は lo だけで、はじめは DOWN (`flags 0x8`、operstate DOWN、qdisc noop、番地も道も近所もない)。
+127.0.0.1 へは ENETUNREACH、bind と [::1] は EADDRNOTAVAIL。SIOCSIFFLAGS か RTM_NEWLINK (ip link set lo up) で UP にすると
+127.0.0.1/8 と ::1/128、local の表の道ができる。DOWN にもどすと ::1 と broadcast は消え、127.0.0.1/8 と local の道は残る
+(inetdev は番地を消さない)。
+
+- netlink、getifaddrs と if_nameindex、ioctl、/proc/net (dev、route、if_inet6、ipv6_route、arp) も、その NET のものを見せる。
+  はじめの NET の知らせは、ほかの NET の netlink のソケットには送らない
+- 変えてよいのは、その NET を作れた人 (ユーザーの namespace の中か no_new_privs: Linux の ns_capable(CAP_NET_ADMIN))。中で
+  変えられるのは lo の UP / DOWN だけ (番地や道を足すのは EOPNOTSUPP: aios の番地と道の表はまだ 1 つ)
+- はじめの NET でも: SIOCGIFTXQLEN (lo も eth0 も 1000)、SIOCSIFFLAGS と RTM_NEWLINK (root。いまと同じならよく、DOWN には
+  できない: EOPNOTSUPP)、/proc/net/arp (IPv4 の近所)
+- aibox の `--no-net` は lo を UP にしてから CMD を動かす
+- 確かめかた: `test/ldiff.sh netnsview` が Linux 7.4 と 111 行まるごと同じ (手本の Linux の sit0 は見ない)

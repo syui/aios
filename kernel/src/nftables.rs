@@ -1,5 +1,5 @@
 // nftables の決まりの表 (Linux 7.3 の net/netfilter/nfnetlink.c と nf_tables_api.c と同じ形と答え)。
-// doc/aios.md の「ファイアウォール (nftables)」の段階 1: NETLINK_NETFILTER の nfnetlink で、表 (table)、鎖 (chain)、
+// doc/net.md の「ファイアウォール (nftables)」の段階 1: NETLINK_NETFILTER の nfnetlink で、表 (table)、鎖 (chain)、
 // 決まり (rule)、集まり (set) とその要素を作る・消す・見る。段階 2: 式を動かす VM (このファイルの終わりの「評価」:
 // nft_do_chain と式ごとの eval) と、1 つのフックの基の鎖を順に通す hook。パケットがどこでフックを通るかは nfhook.rs。
 //

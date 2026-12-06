@@ -131,7 +131,7 @@ int main(void) {
     volatile char *file = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, tf, 0);
     (void)file[0];
     // exclusive は見ない: aios の tmpfs のページは、ファイルシステムと写しの両方が参照を持つので、参照の数からは
-    // 写している数が出ない (doc/aios.md)
+    // 写している数が出ない (doc/syscall.md)
     uint64_t fe = pm(fd, (void *)file);
     printf("pagemap file: present %d file %d\n", (int)(fe >> 63 & 1), (int)(fe >> 61 & 1));
     unlink("/tmp/procmem.map");

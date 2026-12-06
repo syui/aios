@@ -1,5 +1,5 @@
 #!/bin/sh
-# 新しいカーネルを試して、だめなら前のものに戻る (systemd-boot と同じ boot counting と aiosd。doc/aios.md の「改造」)
+# 新しいカーネルを試して、だめなら前のものに戻る (systemd-boot と同じ boot counting と aiosd。doc/tools.md の「改造」)
 # のテスト。開発のマシンで: aios.img (bin/run.sh と同じ) を -snapshot で UEFI から起こし、3 つのカーネルを
 # aios install kernel で入れて再起動する (ディスクには何も残らない)
 #   good  AIOS_RELEASE=boot-good のもの → そのカーネルで起動し、/boot/Image になる (boot.last は booted)

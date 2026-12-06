@@ -1,0 +1,138 @@
+# パッケージの手入れ (aish-pkg)
+
+pkg/ のパッケージを最新に保つ aish-pkg (shell/pkg のプラグインと `aish-pkg` のコマンド) と、ほかのものが前提にする
+ライブラリと道具のパッケージ。ふつうは pkg_check → pkg_edit → pkg_build → pkg_test (vm) → pkg_push、重いもの
+(pkg/ci.json) は CI が作って pkg_fetch、まとめては pkg_update。
+
+## ツール
+
+- `pkg_check`: 配布元の最新といまの pkgver をくらべる。どこを見るか (`pkg/upstream.json`) は PKGBUILD の git と Arch の
+  `.nvchecker.toml` から作る (`refresh` で作りなおす)。`#commit=` のものは HEAD と、`_latest_url` と `_latest_regex` が
+  あればそのページと、download.gnome.org のものは cache.json と。どれも 30 秒で切り、しくじれば tarball のディレクトリの
+  一覧 (ftp.gnu.org/gnu/NAME/ など) から (`via_listing`)。タグはあっても tarball がまだないもの (404、410) は `not out yet`
+  (`not_out`。new に入れない)。作りなおすもの (`rebuild`) と直っていない CVE (`vulns`) も出す。`all` で全部の一覧、
+  `daily` は下の「毎日の見はり」
+  - PKGBUILD に `_npm=NAME` のもの (claude と pnpm) は版が npm の NAME の版で、`_latest_url` の dist-tags と (post_install
+    がその版を入れるので、ap -Syu で新しい claude-code が来る)。PKGBUILD なしに npm で入れるもの (`.aios.json` の
+    pkg.linux.npm に人が書く。いまはない) も dist-tags の latest と (`pkg_edit` は `.aios.json` の版を書きかえる)
+  - `_uname=linux` のもの (glibc を静的につないだ公式のバイナリ: protoc) は、`pkg_test` の VM で uname を linux の形にして
+    動かす (doc/tools.md の「カーネルの値 (/proc/sys と sysctl)」の `kernel.uname`)
+- `pkg_edit`: PKGBUILD の pkgver (最新か ver)・pkgrel (1)・sha256sums と、`.aios.json` の版と updated を書きかえる。source
+  が 404 か 410 ならすぐしくじる。`rebuild: true` なら pkgrel を 1 つ上げるだけ
+- `pkg_build`: bin/mkpkg.sh で `repo/aarch64/KIND/` に作り、古い版を外して aios.db を作りなおす (repo/aarch64 がなければ
+  ai/repo からそろえる)。前の版にあったライブラリ (SONAME と *.so*) がなくなれば、それを NEEDED に書いたものを `soname` に、
+  これを中に入れているものを `rebuild` に出す。いくつもいっしょに作っても aios.db と .aios.json は錠で守る
+- `pkg_fetch`: 重いもの (`pkg/ci.json`: firefox、llvm、uv、ffmpeg、blender) は CI `.github/workflows/pkg.yml` が作って
+  リリース pkg-NAME に置く。それを取って SHA256SUMS を確かめ、build と同じく置き、PKGBUILD もリリースのものに
+- `pkg_test`: 作ったものを確かめる (通ったものだけ送れる)。版が PKGBUILD と同じか、ELF がみな aarch64 か、copies (PIC で
+  ないプログラムが COPY で写したライブラリのデータを、別のものなのに 1 つの場所にまとめていないか。古い Zig の libc.so の
+  見本でリンクしたものは stdin・stdout・stderr が 1 つになる)、needs (NEEDED がパッケージと depends と musl にあるか)。
+  bin/ を qemu-aarch64 か aarch64 で --version (なければ -version、-V、version、--help)。0 でなくても、版を出したもの (musl
+  の ldd) と使い方を出して 1 か 2 で終わるもの (vulkaninfo) は動いたとみる。シグナルで落ちたものと 127 はしくじり。PATH と
+  XDG_DATA_DIRS は広げたところだけ。`vm: true` なら aios の VM (`-snapshot` で repo/ を出したもの。なければ起こし、終わって
+  も止めない。ちがうものが動いていれば使わない) にも `ap -S` で入れて、aiwm と同じ XDG_DATA_DIRS で動かす (このマシンで
+  動いたのに aios で動かなければしくじり)
+- `pkg_scan`: repo/aarch64 のパッケージみな (か names) を、動かさずに copies と needs で。重なったもの (`affected`) と
+  depends にない NEEDED (`unresolved`。それのあるパッケージも)。Zig を上げたときなどに (1 分ほど)
+- `pkg_rebuild`: 順に pkgrel+1 → build → test。names がなければ pkg_check の `rebuild` のもの (`unrecorded: true` なら Zig を
+  書きとめる前に作ったものも)。c_deps で使うものを先に。pkgrel はいまの版がもう ai/repo にあるときだけ上げ、もう作りなおした
+  もの (確かめてあって、古いライブラリもちがう Zig もない) と CI が作るものは飛ばす (もういちど動かしても 2 つ上がらない)。
+  しくじったものは飛ばして続け (`fail_fast` で止める)、さいごにまとめる。`push: true` でみな通ったら push、`vm: true`、
+  `dry: true` で順だけ。進みぐあいは rebuild.log、くわしくは build-NAME.log / test-NAME.log
+- `pkg_update`: 新しい版の出たものをまとめて上げる。names がなければ pkg_check の new (`daily: true` なら毎日の報告の new
+  を、いま見なおして)。tarball がまだないものと見られなかったものは飛ばす。npm のものは `.aios.json` の版だけ、CI が作る
+  ものは PKGBUILD だけ上げ (main に push すると pkg.yml が作る。そのあと pkg_fetch)、ほかは pkg_edit で上げて、それを中に
+  入れているものといっしょに pkg_rebuild と同じく作って確かめる。`push`、`dry` も。さいごに、コミットして main に push する
+  ファイル (`files`) と次にすること (`next`)
+- `pkg_push`: ai/repo (git.syui.ai) に bin/gitea.sh repo で送る (署名つきの 1 コミット)。写し `build/airepo` とくらべて
+  変わったもの (new / 上がる) だけ。pkg_test を通っていないものや、ai/repo のほうが新しいもの (消える・下がる) があれば
+  止まる (`force`)。同じ名前で作りなおしたものは pkg_test を通しなおすまで送らない。bin/publish.sh とも錠で 1 つずつ
+- `pkg_image`: リポジトリの中の `ghcr.io/OWNER/NAME:TAG@sha256:DIGEST` (docker/、image/、.github/workflows/) を ghcr.io の
+  いちばん新しいもの (latest と同じ digest のタグ) とくらべる: ok、old (タグが古い)、moved (同じタグで digest がちがう)、
+  unpinned (digest がない)。`update` で old と moved を書きかえ (`pin` で unpinned にも)、コミットして push。image を出し
+  なおしたあとに (shell/pkg/src/image.rs。image は doc/image.md)
+
+pkg_image と pkg_check の daily のほかはうしろで動く (配布元をみな見ると 1 分ほどで、ツールの 60 秒をこえる)。`wait_ms`
+(既定 30000、50000 まで) だけ待ち、終わっていなければ running とログの終わり。もういちど呼ぶと様子か結果 (`stop: true` で
+孫の make や zig まで止める)。pid は `build/aish-pkg/KEY.pid` にも書くので、aish やプラグインが入れかわっても引きつぐ。
+
+## 中に入れたライブラリと Zig (作りなおしの見はり)
+
+- 静的リンクで中に入れたライブラリ (zig.sh の `c_deps`) は、入れた版を `.PKGINFO` の `makedepend = NAME=VER-REL` に残す
+  (mkpkg.sh)。それより新しいライブラリがあれば `pkg_check` が `rebuild` に、ライブラリの行には入れているもの (`embedded in`)
+- `c_deps` は依存 (`.PKGINFO` の `depend`) もたどって sysroot に広げる (Alpine の -dev と同じ。`.pc` の `Requires.private`
+  の依存がないと pkg-config は `--cflags` でもことわる)。`makedepend` に残すのは名前をあげたものだけ
+- 作った Zig も `makedepend = zig=ZIG_VERSION-ZIG_REL` に残し (zig.sh の `zig_env`。`ZIG_REL` は zig_fix_libc の直しの回)、
+  いまの zig.sh とちがうもので作ったものも `rebuild` に。書きとめる前に作ったものは、作った日の zig.sh の版ごとの数を
+  `unrecorded` に
+
+## 直っていない CVE (vulns)
+
+shell/pkg/src/vuln.rs。くらべるものはどれも `build/aish-pkg/secdb/` に 1 日に 1 回取る (取れなければ前のものを使ってそう
+書く。取りなおすのは 1 時間に 1 回まで)。
+
+- Alpine の secdb (edge の main と community) と pkg/c のもの (と sudo-rs): 直した版が新しければ `fixed in VER` (pkg_edit)、
+  同じ版にパッチで直したもの (`VER-r1` から) は `patched by Alpine` (aports のパッチを足す)。PKGBUILD かとなりのファイルに
+  CVE の番号を書いたもの (直したもの、あてはまらないもの) は出さない。名前のちがうものは ALIAS (glib2 は glib など)、
+  pkg/rust の coreutils (uutils) は見ない。どこも書いていないもの (mesa など) は見られない
+- firefox: Mozilla の advisories (foundation-security-advisories の mfsa の fixed_in。ことしと去年だけ)。Android だけのもの
+  は見ない。CVE が多いものは 4 つと残りの数
+- Rust の crate (`crate`): aios の Cargo.lock (カーネルと user・shell・desktop・boot) と pkg/rust の配布元の Cargo.lock を、
+  cargo audit と同じ RustSec の advisory-db と。fixed in VER なら、pkg/rust は build() に `cargo_update CRATE@VER`
+  (pkg/rust/cross.sh: 同じ semver の中で `cargo update --precise`) を足して pkg_edit rebuild、aios は `cargo update -p
+  CRATE`。informational と withdrawn、Linux や aarch64 にあてはまらないものは出さない。直った版がないものと
+  dev-dependencies は、RUSTSEC の番号とわけを PKGBUILD (aios は、となりの Cargo.toml など) に書く
+- npm (`range`): `_npm` のものと pkg.linux.npm の版を、npm audit と同じ advisories と
+- uv で入れる Python (`.aios.json` の pkg.linux.uv): Alpine の python3 の secfixes と (`uv python install VER` で上げる)
+
+## 一覧と .aios.json
+
+- 一覧は `build/aish-pkg/pkg.json` (リポジトリに入れない。1 行に 1 つ name type src now latest)。latest は見たときの最新か、
+  PKGBUILD のほうが新しければその版
+- `.aios.json` の pkg は check・edit・build のたびに pkg/ の PKGBUILD にそろえる (足す、版を直す、消す。npm と uv は見ない)
+- aish では M-p で check
+
+## 毎日の見はり
+
+- `aish-pkg report DIR [PREV]` が check をまるごと回して DIR に書く。`updates.json` は、まだ上げていない新しい版、tarball が
+  まだないもの、直っていない CVE、見られなかったものと、改善の種 (手本の test/sysdiff/linux.sum より新しい Linux、main の
+  unix の CI のしくじり、doc/todo.json の open と doing)。はじめて見た日 `since` は PREV (前の日のもの) からうけつぐ。
+  `updates.atom` はそのやること (新しい版と CVE) の feed (id はパッケージと版か CVE の番号で、次の日も同じ)
+- CI (`.github/workflows/pkg.yml` の report、毎日と手で) がリリース `pkg-updates` に置く。CI は作るのも送るのもしない
+  (送るのは手元の ai の鍵で)
+- AI は aigpt の feed `aios-pkg` (https://github.com/syui/aios/releases/download/pkg-updates/updates.atom) を `fetch_feed`
+  で見て、`pkg_check` の `daily: true` で報告をすぐ読む
+
+## コマンド
+
+```sh
+aish-pkg check [NAME...] [--all] [--refresh]   # --json は CI が読む 1 行の JSON
+aish-pkg edit NAME [VER] [--rebuild]
+aish-pkg build NAME / fetch NAME / test NAME [--vm] / push [--force]
+aish-pkg scan [NAME...]
+aish-pkg rebuild [NAME...] [--unrecorded] [--force] [--fail-fast] [--push] [--vm] [--dry]
+aish-pkg update [NAME...] [--daily] [--fail-fast] [--push] [--vm] [--dry]
+aish-pkg report DIR [PREV]
+```
+
+## ほかのものが前提にするライブラリと道具
+
+どれも pkg/c にあり、aios の VM で動く。
+
+- openssl (OpenSSL 4.1.1): -fPIC の静的な libssl.a と libcrypto.a、ヘッダー、pkg-config、静的な openssl を /opt/c に
+  (OPENSSLDIR は /etc/ssl。TLS 1.3 の X25519MLKEM768)。Rust の openssl-sys (reqwest の既定) は builder で
+  `ap -Sy cargo base-devel openssl` と `. /etc/profile.d/cargo.sh && OPENSSL_STATIC=1 cargo build` で中に入れる
+  (OPENSSL_STATIC がないと libssl.so を探して止まる)。できたものは aios-cc で動く (doc/image.md の
+  「ai の chat と courier (docker/ai)」)
+- go (Go 1.27.4): 公式の linux-arm64 (静的) を /opt/c/go に。GOTOOLCHAIN=local。CGO_ENABLED=0 で作る
+- protobuf (protoc 36.2): 公式の linux-aarch_64 の protoc (glibc を静的につないだもの。`_uname=linux`) とよく使う .proto
+  を /opt/c に。ai/courier の prost-build が使う
+- redis (Redis 8.12.1): Zig で静的に (MALLOC=libc、TLS は OpenSSL、モジュールなし)。ai/at は使っていない (bsky が
+  depends_on するだけ) が、使えるように。起きるときに子の /proc/self/smaps を見る (smaps は doc/syscall.md)
+- postgresql (PostgreSQL 19.0): 拡張を dlopen で読むので musl に動的に (zlib、zstd、OpenSSL。contrib も: bsky が pg_trgm を
+  使う)。bison、flex、zic は作るマシンのもの。--export-dynamic は configure がクロスで落とすので make に LDFLAGS_EX_BE で
+  わたす (なければ initdb が dict_snowball.so で palloc0: symbol not found)。使うカーネルのもの: signalfd (ラッチが
+  SIGURG を待つ) と System V の共有メモリ (doc/syscall.md)
+- gcc-libs (GCC 16.2.0): musl 用の libstdc++.so.6 だけ (GCC のクロスで libgcc と libstdc++-v3 まで。Alpine と同じく symvers
+  なし)。libgcc_s.so.1 は libunwind (LLVM) のもの。npm の linuxmusl 用の C++ のモジュール (better-sqlite3、sharp) と musl の
+  g++ の C++ (例外、スレッド、thread_local、random_device) が動く

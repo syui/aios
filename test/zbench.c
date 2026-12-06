@@ -1,6 +1,6 @@
 // zbench BASE [P...]: 本物のビルドの速さ。BASE/zig/zig cc で BASE/src/*.c をみなコンパイル (-c) する。P こずつ並べて
 // (既定は 1 と 4)、それぞれ新しいキャッシュ (BASE/zc、BASE/zl) で。かかった時間と、/proc/stat の CPU の時間 (user、
-// system、idle) を出す。aios と Linux で同じものを動かしてくらべる (doc/aios.md の「本物のビルド」):
+// system、idle) を出す。aios と Linux で同じものを動かしてくらべる (doc/perf.md の「本物のビルド」):
 //   zig は PyPI の ziglang (aarch64 の wheel) の zig と lib を BASE/zig/ に、test/*.c を BASE/src/ に置く
 //   aios の中で: ./zbench $HOME           Linux: mkfs.ext4 -d で BASE を作ったディスクを /work に付けて ./zbench /work
 //   aarch64-linux-gnu-gcc -O2 -static -o zbench test/zbench.c

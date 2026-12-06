@@ -1,7 +1,7 @@
 // pivot_root で namespace の / そのものを入れかえる (bwrap、runc、systemd-nspawn の形。root で): 新しいマウントの
 // namespace で tmpfs を / に、もとの / を old に (old/tmp の目印、old/proc が見える。mountinfo に / と /old)、
 // umount2("/old", MNT_DETACH) で下のマウントごと外れる。runc の pivot_root(".", ".") と umount2(".", MNT_DETACH) も。
-// はじめの namespace の / からは、aios は EINVAL にする (えらんだちがい: 速い道がはじめの / を見ているので。doc/aios.md)
+// はじめの namespace の / からは、aios は EINVAL にする (えらんだちがい: 速い道がはじめの / を見ているので。doc/fs.md の「pivot_root」)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

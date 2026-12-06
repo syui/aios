@@ -1,4 +1,4 @@
-// aios がえらんだちがい (doc/aios.md の表、test/sysdiff.c の chosen) を 1 つずつ確かめる (カーネル)。
+// aios がえらんだちがい (doc/linux.md の表、test/sysdiff.c の chosen) を 1 つずつ確かめる (カーネル)。
 // aios の中では、aios がえらんだとおりに動くか (vm-ctests.sh)。Linux では、Linux がまだちがうふるまいか
 // (test/linux-vm.sh rootexec でいちばん新しい Linux の中で: Linux が aios と同じになったら SAME と出す。表を見なおすとき)。
 // root でないと memcg-exact-charge は skip (cgroup2 をマウントする。aios の vm-ctests.sh も sudo で)。

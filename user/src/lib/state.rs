@@ -1,4 +1,4 @@
-// aios の状態の木 (aios get、doc/aios.md)。/proc /etc /var/lib/aipkg などから集めて 1 つの JSON にする。
+// aios の状態の木 (aios get、doc/tools.md の「状態の木 (aios get)」)。/proc /etc /var/lib/aipkg などから集めて 1 つの JSON にする。
 // 読むだけなので root でなくてよい (読めないものは入れない)
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -446,7 +446,7 @@ fn boot() -> Value {
     };
     let kernels: Vec<Value> = list("/boot").into_iter().filter(|n| n.as_str().is_some_and(|s| s.starts_with("Image"))).collect();
     let new = boot_new_entry();
-    // boot counting (doc/aios.md): new は試している新しいカーネルの entry、try はその残りの回数
+    // boot counting (doc/tools.md の「改造」): new は試している新しいカーネルの entry、try はその残りの回数
     // (どちらも試していなければ null)。last は aiosd が残した最後の起動の結果
     let last = aiosd_log().into_iter().rev().find(|r| r["req"]["op"] == "boot").map(|r| {
         let mut l = json!({ "t": r["t"], "result": r["req"]["result"], "status": r["status"] });

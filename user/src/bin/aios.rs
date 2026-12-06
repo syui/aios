@@ -1,4 +1,4 @@
-// aios: aios を把握・設定・操作するコマンド (doc/aios.md)
+// aios: aios を把握・設定・操作するコマンド (doc/tools.md)
 //   aios                       様子をロゴといっしょに出す (neofetch のようなもの)。あとに /etc/motd も。
 //                              起動のときは motd.service が動かす
 //   aios health [--json]       いまの見たて (aios get health の短い形): 1 つ 1 行の status と何が、warn か crit には

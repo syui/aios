@@ -1,4 +1,4 @@
-// nftables の評価 (doc/aios.md の「ファイアウォール (nftables)」の段階 2): 決まりを nft -f で入れて、パケットを出し入れ
+// nftables の評価 (doc/net.md の「ファイアウォール (nftables)」の段階 2): 決まりを nft -f で入れて、パケットを出し入れ
 // し、答え (つながる・断られる・時間切れ・届く・EPERM)、counter の数 (nft list ruleset)、log の行 (dmesg) を出す。
 // 出すだけのテスト: 手本の Linux 7.3.1 (virtio-net、ip=dhcp) の出力とくらべる。root で
 //   aios の中で: sudo ./nfteval NFT P1 P2 P3

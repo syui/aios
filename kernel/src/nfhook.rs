@@ -1,4 +1,4 @@
-// nftables のフック (doc/aios.md の「ファイアウォール (nftables)」の段階 2): パケットが決まり (nftables.rs の hook) を
+// nftables のフック (doc/net.md の「ファイアウォール (nftables)」の段階 2): パケットが決まり (nftables.rs の hook) を
 // とおる道と、reject の返すもの。Linux 7.3 の nf_hook (ip_rcv、ip_local_deliver、__ip_local_out、ip_output)、
 // nf_reject_ipv4.c (nf_send_reset、nf_send_unreach)、icmp.c (__icmp_send、icmp_unreach)、nf_log_syslog.c
 // (nf_log_ip_packet) と同じ形と答え。

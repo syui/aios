@@ -340,7 +340,7 @@ fn read_inode_at(ino: &InodeRef, pos: usize, buf: &mut [u8]) -> Result<usize, i6
 /// ファイルの終わりより先は 0。*pos を入れた分すすめる。
 /// aios がえらんだちがい (splice-snapshot): 中身はそのときのものを箱に写す。あとでファイルを書いたり切りつめたり
 /// しても、パイプの中身は変わらない。Linux はページキャッシュのページそのものを箱に入れるので、読む前にファイルが
-/// 変わればパイプからもそれが読め、切りつめると端のページの残りは 0 になる。doc/aios.md の「aios がえらんだちがい」
+/// 変わればパイプからもそれが読め、切りつめると端のページの残りは 0 になる。doc/linux.md の「aios がえらんだちがい」
 fn splice_file_to_pipe(f: &FileRef, pos: &mut i64, p: &alloc::rc::Rc<file::PipeCell>, len: usize, nonblock: bool) -> Result<usize, i64> {
     if let Err(e) = Pipe::wait_space(p, nonblock) {
         if e == -file::EPIPE {
@@ -448,7 +448,7 @@ fn copy_file_range(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: 
     }
     // aios がえらんだちがい (copy-append): O_APPEND で開いたものへも写せる。位置をわたされたらそこへ (pwrite-append と
     // 同じ)、わたされなければ write と同じく終わりへ足す。Linux は EBADF (sendfile は EINVAL) で、写す人は read と
-    // write でやりなおす。doc/aios.md の「aios がえらんだちがい」
+    // write でやりなおす。doc/linux.md の「aios がえらんだちがい」
     let mut _slow = None;
     if fo.borrow().flags & file::O_APPEND != 0 && off_out == 0 {
         _slow = Some(file::SlowAppend::new());
@@ -576,7 +576,7 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
         // aios がえらんだちがい (sendfile-self): 同じファイルの中なら copy_file_range と同じく、読みはじめたときの終わり
         // までを写し、読むところと書くところが重なれば EINVAL。Linux は重なっても写し、読むのがページキャッシュのページ
         // そのもの (写しをとらない) なので、同じ回に書いたものが読みにまざり、答えが内側のくぎり (16 ページ) やページの
-        // まとまり (folio) の大きさで変わる。doc/aios.md の「aios がえらんだちがい」
+        // まとまり (folio) の大きさで変わる。doc/linux.md の「aios がえらんだちがい」
         let mut count = count;
         if let (Some((ii, _)), Some((io, _))) = (inode_path(&fi), inode_path(&fo))
             && ii.id() == io.id()

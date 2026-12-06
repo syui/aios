@@ -1,8 +1,8 @@
 // redis の起動のたしかめ (src/syscheck.c の checkLinuxMadvFreeForkBug) と同じこと: 3 ページの無名の写し (読むだけ・
 // 書ける・読むだけ) のまん中に書き、MADV_FREE してまた書き、fork した子が /proc/self/smaps でそのページの
 // Shared_Dirty を読む (4 kB なら正しい。0 なら arm64 の古いカーネルのバグ、読めなければ redis は起きない)。
-// test/ldiff.sh madvfree で Linux とくらべる (fork した子の Referenced だけちがう: Linux は子の PTE を old にする。doc/aios.md の
-// /proc/PID/smaps)。Shared_Dirty が読めないか 0 なら終わりの番号は 1 (vm-ctests)
+// test/ldiff.sh madvfree で Linux とくらべる (fork した子の Referenced だけちがう: Linux は子の PTE を old にする。doc/syscall.md の
+// 「maps と smaps」)。Shared_Dirty が読めないか 0 なら終わりの番号は 1 (vm-ctests)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>

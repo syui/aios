@@ -16,7 +16,7 @@
 //   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)
-// aios のちがい (doc/aios.md): INIT で知らせる機能は aios が受けられるものだけ (READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、
+// aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、
 // SPLICE、passthrough ... はなし)。FORGET は送らない (マウントのあいだ inode を覚えたまま)。O_CREAT は CREATE でなく
 // MKNOD と OPEN。mmap は写せない (ENODEV)
 use crate::file::{FileOps, Kind};

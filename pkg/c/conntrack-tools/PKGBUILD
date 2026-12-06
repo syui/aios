@@ -1,5 +1,5 @@
 # conntrack-tools: conntrack (つながりの表を見る・消す・数える: conntrack -L / -D / -F / -C / -S / -E。aios のカーネルの
-#   ctnetlink: kernel/src/conntrack.rs、doc/aios.md の「ファイアウォール (nftables)」)。静的なバイナリ 1 つで /opt/c に
+#   ctnetlink: kernel/src/conntrack.rs、doc/net.md の「ファイアウォール (nftables)」)。静的なバイナリ 1 つで /opt/c に
 #   入る。conntrackd (つながりの表を機械どうしで写すデーモン) と nfct は入れない (1 用途 1 つ: 核だけ)
 #   中で使う libnetfilter_conntrack、libnfnetlink、libmnl もここで静的に作る (ほかのパッケージは使わないので、別の
 #   パッケージにしない)。NFS の helper のための rpc の頭 (musl にない) は使わないので、libtirpc は空にわたす

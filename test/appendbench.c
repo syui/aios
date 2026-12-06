@@ -1,6 +1,6 @@
 // 伸ばす書きこみ (ファイルの終わりに 4 KiB ずつ) の 1 回の µs: 1 つのプロセスと P つのプロセス (それぞれ自分のファイル。
 // 8 MiB で ftruncate して 0 から)。P つのときは、合わせて 1 回あたり (伸びは 1 つのときの何倍まわせたか)。aios と Linux
-// (test/linux-vm.sh exec) で同じものを動かしてくらべる。doc/aios.md の「ファイルの終わりへの書きたし」
+// (test/linux-vm.sh exec) で同じものを動かしてくらべる。doc/perf.md の「ファイルの終わりへの書きたし」
 //   ./appendbench [DIR] [P] [MS] [KB]   (MS: 1 つと P つのそれぞれを動かす長さ。既定 300。ゆれが大きいときは 2000 など。
 //   KB: 1 回に書く大きさ (既定 4。64 KiB より大きい write をくらべるときは 256 など。ftruncate は 8 MiB か 32 回分の大きいほう)
 //   aarch64-linux-gnu-gcc -O2 -static -o appendbench test/appendbench.c

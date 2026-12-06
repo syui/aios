@@ -1,0 +1,309 @@
+# ファイルとファイルシステムの口
+
+拡張属性、chattr、atime、ファイルハンドル、chroot、リース、dnotify、fanotify、FUSE と、マウントの口 (mountinfo、新しい mount の
+API、statmount、pivot_root、umount、tmpfs のオプション) を Linux にそろえたもの。プロセスやシグナルの口は doc/syscall.md。
+
+たしかめは `test/ldiff.sh [--root] NAME [@home] [/tmp]` (@home は ext4、/tmp は tmpfs のところで動かす。doc/linux.md の
+「ldiff」)。「Linux と N 行同じ」はその最新の答え。ファイルの名前は、ことわりがなければ kernel/src/ の下のもの。
+
+## ファイル
+
+### 拡張属性 (xattr)
+
+setxattr、getxattr、listxattr、removexattr と l・f のもの、setxattrat などの *xattrat (Linux 6.13)。
+
+- VFS (sysfile.rs) は Linux の fs/xattr.c と同じ順と答え: 名前は 1〜255 バイト (でなければ ERANGE)、値は 65536 まで (E2BIG)、
+  XATTR_CREATE と XATTR_REPLACE、xattr_permission (trusted.* は CAP_SYS_ADMIN、user.* はふつうのファイルとディレクトリだけ、
+  chattr +i / +a は EPERM)、それから inode の許し
+- ext4 (extfs.rs) は Linux の fs/ext4/xattr.c と同じ置き方: まず inode の中 (128 + i_extra_isize から)、入らなければ i_file_acl
+  のブロック (項と値のハッシュ、ブロックのハッシュとチェックサム)。空になればブロックを放し、共有のブロック (数え > 1) は写して
+  から変える。名前空間は user.*、trusted.*、security.* (ファイルの capability: doc/security.md の「capability」)。ACL は
+  EOPNOTSUPP、値を別の inode に持つ ea_inode もない (ブロックに入らなければ ENOSPC)。aios が書いたものを e2fsck -fn は直す
+  ものなしと見、debugfs の ea_list で読める
+- tmpfs は手本の Linux と同じく持たない (EOPNOTSUPP)
+
+test/xattr.c は Linux と ext4 で 16 行、tmpfs で 3 行同じ。
+
+### chattr の印と file_getattr / file_setattr
+
+FS_IOC_GETFLAGS / SETFLAGS、FS_IOC_FSGETXATTR / FSSETXATTR と file_getattr / file_setattr (Linux 6.17)。ext4 の inode の印
+(i_flags) を Linux の fs/ext4 と同じに: 見えない印は EOPNOTSUPP、変えられない印は落とし、種類に合わない印 (ファイルの DIRSYNC
+など) は EOPNOTSUPP、+i のあいだにほかの印を変えるのは EPERM。持ち主か CAP_FOWNER、+i と +a を変えるのは CAP_LINUX_IMMUTABLE
+(vfs_fileattr_set)、読むだけのマウントは EROFS。新しいものは親の印を受けつぐ (EXT4_FL_INHERITED)。file_getattr の大きさは 24 から
+4096 (のこりは 0 でなければ E2BIG)、知らない xflags は EINVAL (ioctl は EOPNOTSUPP)、projid は project の機能がないので 0 だけ。
+
+- +i (変えられない): 書くための open、前に開いた口からの write、truncate、fallocate、unlink、rename、link、chmod、chown、
+  utimensat、xattr が EPERM。ディレクトリなら中に作る・消すのも
+- +a (足すだけ): O_APPEND のない書く口、O_TRUNC、O_APPEND を外す F_SETFL、切りつめ、穴あけ、消す・名前を変える・リンク、chmod、
+  時刻を決める utimensat が EPERM、書ける口での共有の mmap が EACCES。書きこみはどの口・pwrite でも終わりに (Linux の IS_APPEND。
+  aios がえらんだちがい pwrite-append は印のないものだけ)。ディレクトリの +a は作るのはよく、消すのは EPERM
+- +A は atime を変えない (下の「atime」)。+S と +D は印だけ。JOURNAL_DATA と EXTENTS を変えるのは EOPNOTSUPP
+- tmpfs は手本の Linux の設定 (TMPFS_XATTR なし) と同じく印を持たない (ENOTTY / EOPNOTSUPP)
+
+test/chattr.c は root で ext4 と tmpfs で Linux と 40 行同じ。
+
+### atime
+
+ext4 は inode の i_atime (秒)、tmpfs は自分の属性に持ち、stat と statx に出す。utimensat は atime も決め、ctime をいまに。
+
+- 読んだら (read、pread、readv、mmap、getdents、splice、exec のプログラムと ld.so) vfs::file_accessed (Linux の touch_atime) が
+  relatime の決まりで変える: atime が mtime か ctime より前 (同じも) か、1 日より前のときだけ。いまと同じなら書かない
+- strictatime のマウントはいつも変える。noatime、nodiratime のマウントのディレクトリ、O_NOATIME、chattr +A、読むだけの
+  マウントは変えない。書くのも stat も変えない
+- 大きなロックなしの read、pread、getdents、mmap は、変えるかもしれなければふつうの道へ: ext4 の inode ごとに「変えなくてよい
+  (いつまで)」を表に覚え (statc::atime_learn。inode を書けば古くなる)、なければ inode の時刻をロックなしで読んで (fast_meta)
+  決まりを見る。ext4 を strictatime でマウントしたことがあれば覚えを使わない
+
+test/atime.c は root で ext4 と tmpfs とマウントの印で Linux と 5 行同じ。
+
+### ファイルハンドル (name_to_handle_at、open_by_handle_at)
+
+Inode の encode_fh / decode_fh (Linux の export_operations)。
+
+- ext4 は FILEID_INO32_GEN (番号と generation の 8 バイト。AT_HANDLE_CONNECTABLE なら親も入れた 16 バイトの
+  FILEID_INO32_GEN_PARENT)、tmpfs は 12 バイト (generation 0: aios の tmpfs は番号を使いまわさない。親つきは EOPNOTSUPP)、ほか
+  (/proc など) は AT_HANDLE_FID のときだけ番号の 8 バイト (ほかは EOPNOTSUPP)
+- name_to_handle_at は Linux の do_sys_name_to_handle と同じ順 (入らなければ要る大きさと種類 255 で EOVERFLOW)。mount_id は statx
+  と同じ番号
+- open_by_handle_at は CAP_DAC_READ_SEARCH (EPERM) が要り、mount_fd のあるマウントで解く: ext4 は番号から (予約、数をこえる、
+  消したもの、generation のちがいは ESTALE)、tmpfs は根から名前をさがす。開いたものにつけるパスは、tmpfs はさがしたもの、ほかは
+  パスの覚え、ディレクトリは .. をたどってマウントの根まで (名前を変えたあとも新しいパス)
+- まだないもの: ユーザーの namespace の中の CAP_SYS_ADMIN でよい場合 (may_decode_fh の HANDLE_CHECK_SUBTREE)
+
+fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で Linux と 22 行同じ (root でも)。
+
+### cwd と getcwd
+
+- cwd からの相対パスの許可: Linux は cwd (と開いているディレクトリ) から先だけを通れればよい。aios のパスの覚えとロックなしの
+  stat の表は根からのパスで引くので、根からたどって EACCES になったときだけ、cwd の inode (vfs::cwd_inode) から 1 つずつたどり
+  なおす (lookup_resolve: .. も通るディレクトリごとに x を見る)。unlink と rmdir は、親に書けなくても、ないものは ENOENT。
+  test/cwdperm.c は root で ext4 と tmpfs で Linux と同じ
+- getcwd: 根の外の cwd (chroot の前の cwd、failfs の根) なら ENOENT (aios がえらんだちがい getcwd-unreachable。Linux は
+  "(unreachable)" をつけたパス)。消されたディレクトリにいれば Linux と同じく ENOENT: chdir と fchdir でディレクトリの inode を
+  持ち (proc::Files の cwd_ino: Linux の fs->pwd のかわり)、そのリンクの数が 0 なら消えたもの。大きなロックなしの getcwd
+  (file::fast_getcwd) は、ディレクトリが消えていなければ (vfs::dirs_gone) そのまま。aish の pwd も bash と同じく、消された
+  ディレクトリでは -P がしくじり、-L (既定) は $PWD。test/getcwd.c は root で ext4 と tmpfs で Linux と 18 行同じ
+- aios は fs_struct を fd の表といっしょに持つので、「fs を分けている」は fd の表を分けているか (CLONE_FILES だけで分けた子も)
+
+### chroot と fchroot
+
+- fchroot (Linux 7.4。sysfile.rs): 開いているディレクトリ (O_PATH でもよい) を根に。Linux と同じ順 (flags は EINVAL、EBADF、
+  ENOTDIR、EACCES、CAP_SYS_CHROOT がなければ EPERM)。fd が FD_FAILFS_ROOT (-10004) なら、なにも見えない根 (Linux の failfs。
+  vfs::FAILFS): 絶対パスと / で始まるリンクはみな EOPNOTSUPP、cwd からの相対パスと .. はそのまま、/proc/PID/root は failfs:/。
+  これは CAP_SYS_CHROOT がなくても、no_new_privs で、fd の表をほかのスレッドと分けておらず、chroot の中でなければできる
+- chroot(2) のたしかめる順も Linux と同じ (引く、ディレクトリか、通れるか、CAP_SYS_CHROOT)
+- / で始まるリンク: パスの覚え (vfs の PATHS) の鍵にプロセスの根は入っていないので、/ で始まるリンクを通った覚えに印 (abs) を
+  つけ、chroot の中では使わず、chroot の中でたどったものは覚えない (test/chrootlink.c)
+
+test/fchroot.c は root で Linux と 8 行同じ。
+
+### sync_file_range と vmsplice
+
+- sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じくみな (PostgreSQL の initdb と checkpointer が使う)。
+  test/syncrange.c は Linux と 20 行同じ
+- vmsplice (splice.rs、extra): Linux の fs/splice.c と同じ順で flags、fd (O_PATH や読めも書けもしない口は EBADF)、iovec (1024
+  まで) を見て、長さの和が 0 なら 0、パイプでなければ EBADF。書ける口なら手もとのメモリをパイプへ (入れ物の 1 ページの中の
+  かけらごとに足さない箱ひとつ、とちゅうでさわれなければそこまで、読み手がいなければ EPIPE と SIGPIPE)、読める口ならパイプ
+  から手もとへ。待つのは SPLICE_F_NONBLOCK がないときだけで、fd の O_NONBLOCK は見ない。入れるのはそのときの写し (aios が
+  えらんだちがい vmsplice-snapshot)。test/vmsplice.c は Linux と 23 行同じ
+
+## 知らせとリース
+
+### リースと delegation
+
+locks.rs (Linux の fs/locks.c)。F_SETLEASE / F_GETLEASE と F_SETDELEG / F_GETDELEG (struct delegation)。開いたファイルごとに 1 つ。
+
+- 読むリースは書く口がどこにもないとき、書くリースはほかに開いた口がないとき (lease_open_conflict: 生きているプロセスの fd の
+  表で数える)。持ち主か CAP_LEASE でなければ EACCES。つけると O_ASYNC の印がつき、持ち主がまだなければ自分のプロセスに
+  (doc/syscall.md の「fcntl の持ち主と O_ASYNC (SIGIO、SIGURG)」)
+- ほかの人が開く (書く口はみな、読む口は書くリースと) か truncate すると、持つものに POLL_MSG (si_band 0x441、si_fd) を送り、
+  外すか読むリースに下げるまで待つ (O_NONBLOCK なら EWOULDBLOCK)。/proc/sys/fs/lease-break-time (既定 45 秒) で時間切れ。
+  leases-enable が 0 なら新しいリースは EINVAL。閉じたら (最後の参照) 外れる
+- delegation はディレクトリにも読むものを置ける (書くものは EINVAL、F_SETLEASE はディレクトリに EINVAL)。名前と属性を変える
+  もの (中に作る、消す、名前を変える、link、chmod、chown、utimes、setxattr、removexattr) は、その前に delegation をこわして
+  待つ (Linux の try_break_deleg と break_deleg_wait: sysfile.rs の break_deleg)。見るだけのものと、下のディレクトリの中を変える
+  のはこわさない。F_SETLEASE のリースはこれではこわれない
+- リースがあるあいだは、ロックなしの open と、作る・消す (fastdir) をしない (file::LEASES)
+
+ちがい: exec で開くプログラムは書くリースをこわさない。test/lease.c は Linux 7.4-rc3 と 14 行、test/deleg.c は tmpfs と ext4 で
+24 行同じ。
+
+### dnotify
+
+inotify.rs (Linux の fs/notify/dnotify)。fcntl の F_NOTIFY をディレクトリの fd に (ほかは ENOTDIR、dir-notify-enable が 0 なら
+EINVAL、同じファイルにもう一度なら DN_* を足す)。inotify のできごとを届けるところで、中のものかディレクトリ自身のできごとなら、
+DN_CREATE、DN_DELETE、DN_MODIFY、DN_ACCESS、DN_ATTRIB、DN_RENAME の持ち主に POLL_MSG。DN_MULTISHOT がなければ 1 度で外れる。
+置いたプロセスがそのファイルの fd を閉じると外れる (dup したほうでも: dnotify_flush)。見張るあいだは、ロックなしの読み書きと
+作る・消すをしない。test/dnotify.c は Linux 7.4-rc3 と 20 行同じ (手本の Linux に DNOTIFY を足した)。
+
+### fanotify
+
+fanotify.rs (Linux の fs/notify/fanotify)。手本の Linux に FANOTIFY と FANOTIFY_ACCESS_PERMISSIONS を足した。
+
+- fanotify_init (CAP_SYS_ADMIN。FID と MNT のグループは root でなくても) と fanotify_mark (ファイル、ディレクトリ、マウント、
+  ファイルシステム、マウントの namespace の印。ADD / REMOVE / FLUSH、ONDIR、EVENT_ON_CHILD、IGNORE の決まり、EVICTABLE) は
+  Linux と同じ決まりと順。口は anon_inode:[fanotify] の O_RDWR|O_NONBLOCK
+- できごとは vfs::notify の 2 つめの口から (inotify と同じところ。どちらかが見ていれば、ロックなしの道をとおらない)。同じ
+  ものはまとめ、max_queued_events をこえたら Q_OVERFLOW。read はできごとごとにファイルを開いて fd を渡す (知らせで開いたものと
+  O_PATH は知らせない: FMODE_NONOTIFY)。REPORT_TID、REPORT_PIDFD、REPORT_FD_ERROR、FIONREAD、poll、SIGIO、fdinfo、
+  fs.fanotify.* の sysctl も
+- 許しを待つできごと (CLASS_CONTENT と PRE_CONTENT のグループ): OPEN_PERM、ACCESS_PERM (Linux の rw_verify_area と同じ読み)、
+  OPEN_EXEC_PERM。優先の高いグループから 1 つずつ聞き、答えまで眠る (kill でだけ起きる)。答えは FAN_ALLOW / FAN_DENY、
+  FAN_DENY_ERRNO (PRE_CONTENT だけ)、FAN_AUDIT (AUDIT_FANOTIFY の記録)。グループを閉じると待っているものは許す。開いたときに
+  許しを待てる印がなかった口は、あとで印が置かれても ACCESS_PERM を聞かない (FMODE_NONOTIFY_PERM。Linux はファイルシステム
+  ごとに数え、aios はみなで 1 つ: vfs::notify::PERM_WATCHED)
+- exec: プログラム、#! のインタプリタ、ld.so は本当の口で開き (exec::exec_open)、許しのあと OPEN | OPEN_EXEC。exec の中の読み
+  (exec::kread) は 1 つごとに ACCESS_PERM と ACCESS。CLOSE_NOWRITE は、アドレス空間 (proc::Mm::files: Linux の mm->exe_file と
+  写した vm_file) を最後に持っていたものが終わるか exec したとき
+- O_TMPFILE で開くものも OPEN_PERM と OPEN。入っているディレクトリの子として名前 "#番号" で知らせる (d_tmpfile)
+- FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID): fd のかわりに f_fsid とファイルハンドル (上の「ファイル
+  ハンドル」の AT_HANDLE_FID と同じもの)。fd を渡せないできごと (CREATE、DELETE、RENAME、MOVED_FROM / TO、MOVE_SELF、
+  DELETE_SELF、ATTRIB) もこれで。知らせる形は Linux の fanotify_alloc_event と copy_info_records_to_user のとおり。f_fsid は
+  statfs と同じ (ext4 は s_uuid の前と後ろの xor、tmpfs は起動ごとの乱数とファイルシステムの番号から)。f_fsid が 0 の
+  ファイルシステム (FUSE) のマウントとファイルシステムの印は ENODEV、ハンドルを解けないもの (proc など) は EOPNOTSUPP
+- マウントの知らせ (FAN_REPORT_MNT): 印はマウントの namespace (FAN_MARK_MNTNS、/proc/PID/ns/mnt の fd) にだけ、できごとは
+  MNT_ATTACH と MNT_DETACH (mount、bind、rbind、move_mount、pivot_root、umount、はなれたマウントを置く: Linux の mnt_notify)。
+  マウントの番号 (STATX_MNT_ID_UNIQUE のもの) の情報つき。aios のマウントはいつも private なので、伝わったマウントの知らせはない
+- 中身の前の許し (FAN_PRE_ACCESS: PRE_CONTENT のグループ、HSM を許すファイルシステム (aios は ext4) だけ。tmpfs は
+  EOPNOTSUPP): 開いたときに印があった口 (OpenFile::hsm: FMODE_FSNOTIFY_HSM) の読む・書く・写す (mmap) の前と truncate。
+  ファイルのどこかを fanotify_event_info_range で (ページの境目に切りさげ・切りあげ)。答えの FAN_DENY_ERRNO の errno も返す
+
+aios がえらんだちがい fanotify-read-error と fanotify-fd-perm。のこりは doc/todo.json の fanotify (mmap で写したファイルの
+CLOSE: aios は fd を閉じたとき、Linux は写しを外したとき)。test/fanotify.c は root で Linux 7.4-rc5 と 853 行同じ
+(`test/ldiff.sh --root fanotify @home /tmp`)。
+
+### FUSE
+
+fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規則で 0666 にする。aios には udev がないのでカーネルが) を
+開いた口を mount -t fuse (fuse.NAME も) の fd= にわたすと、その下のシステムコールが要求 (fuse.h の 7.47 の形) になってサーバーに
+読まれ、サーバーが書いた答えで返る (libfuse、fuser (mcpfs)、sshfs …)。
+
+- マウントのオプション: fd、rootmode、user_id、group_id は要る、default_permissions、allow_other、max_read、subtype。ほかと
+  blksize は EINVAL、fd が /dev/fuse でなければ EINVAL、閉じていれば EBADF。MS_RDONLY ならファイルシステムも読むだけ。
+  mountinfo の形は Linux と同じ
+- INIT はマウントのときに送って答えを待たず、ほかの要求は INIT の答えまで待つ (SIGKILL でだけ起きる)。INIT で知らせる機能は
+  aios が受けられるものだけ: ASYNC_READ、BIG_WRITES、HAS_IOCTL_DIR、NO_OPEN_SUPPORT、PARALLEL_DIROPS、MAX_PAGES (256 ページ
+  まで)、NO_OPENDIR_SUPPORT (と flags2 のための INIT_EXT)。READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、SPLICE、passthrough、
+  io_uring はない
+- /dev/fuse の read: 割りこみ (INTERRUPT) が先、入れ物が max(8192, 80 + max_write) より小さければ EINVAL、入らない要求は待つ人に
+  EIO、マウントの前は EPERM、切れたら ENODEV (read と readv は sysfile の 64 KiB ずつに分けない: FileOps::readv)。write は答え
+  1 つ (短い、長さがちがう、error が正か -512 以下は EINVAL、知らない unique は ENOENT、形のまちがいは書いた人に EINVAL で待つ人に
+  EIO、割りこみの答えの ENOSYS と EAGAIN)、unique 0 は知らせ (INVAL_INODE、INVAL_ENTRY、DELETE)
+- 待つのは 3 つの段: どのシグナルでも起きて INTERRUPT を送る、SIGKILL でまだ読まれていなければ取りさげて EINTR、あとは答えまで
+- 名前と属性は entry_valid と attr_valid のあいだ覚える (0 は覚えない、nodeid 0 の答えは「ない」を覚える)。READ、READDIR、
+  READLINK のあとの stat は GETATTR で聞きなおす (Linux の inval_mask の atime)
+- 開いた口ごとに OPEN / OPENDIR の fh (vfs::Inode::open_file が開いた口の inode を作る)。close のたびに FLUSH (その答えが close の
+  答え: Inode::flush。dup3 と close_range で閉じたものも。exit と exec の O_CLOEXEC では送らない)、最後の口で RELEASE (待たない)
+- 読むのはページのキャッシュ (先読みは max_pages と max_read まで、終わりより先は読まない、FOPEN_KEEP_CACHE でなければ開くときに
+  捨てる) か FOPEN_DIRECT_IO、書くのはそのまま WRITE。READDIR は getdents64 から (Inode::getdents)、ioctl は _IOC の大きさで
+  (FIONREAD は VFS が)、getxattr / listxattr は大きさのまま (ERANGE もサーバーが)、statfs は STATFS (ほかの人には種類だけ)、
+  access(2) と chdir は ACCESS (F_OK も)。st_blksize はサーバーの答え
+- 許し: allow_other がなければ、uid / gid がみなマウントした人のものでないプロセスは EACCES。default_permissions がなければ
+  mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。許しを見るとき (Inode::permission) は覚えた属性が古ければ
+  GETATTR で聞きなおし、default_permissions で EACCES ならまだ聞きなおしていなければもう 1 度 (Linux の fuse_permission)
+- umount でどの名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
+  これからは ENOTCONN)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)
+- ないもの: FORGET は送らない (マウントのあいだ覚える)、O_CREAT は CREATE でなく MKNOD と OPEN、mmap の MAP_SHARED、POLL、
+  NOTIFY_STORE / RETRIEVE、fuseblk、fusectl。のこりは doc/todo.json の fuse
+
+root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
+自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは
+fusermount3 -u (-z で lazy)。/etc/mtab は Linux のディストリビューションと同じく ../proc/self/mounts へのリンク (fs.rs が起動の
+ときに置く)。fusermount3 はその user_id= で自分のものかを見るので、ほかの人のものは「entry not found」。mcpfs (fuser) も root で
+なければこれを呼ぶ: `mcpfs-fusefs mount stdio:// ~/mcp -- aigpt server` で、アイの記憶の MCP のツールが `~/mcp/tools/read_core`
+のようなコマンドになる。サーバーが死ねば ENOTCONN で、`fusermount3 -u ~/mcp` で外す (doc/tools.md の
+「MCP のサーバーをファイルに (aios mcp と ~/mcp)」)。
+
+test/fuse.c は root で Linux 7.4-rc5 と 211 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
+
+## マウント
+
+### マウントの番号と st_dev (mountinfo、statx)
+
+vfs.rs。Linux の fs/proc_namespace.c (show_mountinfo) と fs/stat.c と同じ。systemd、findmnt、psutil、コンテナの道具は、マウントを
+/proc/self/mountinfo で知り、stx_mnt_id と STATX_ATTR_MOUNT_ROOT で「ここがマウントの根か」を見分ける。
+
+- st_dev はファイルシステムごと: ブロックデバイスの上のもの (ext4、vfat) はその番号 (ルートの ext4 は 254:2)、ほかは Linux の
+  名前のないものと同じく major 0 (minor はファイルシステムの番号から)。ソケット、パイプ、anon_inode、pidfd はそれぞれの中の
+  dev。statx の stx_dev_major / minor、fdinfo の epoll と inotify の sdev もそれで
+- マウントに番号 (21 から。namespace を写すと新しい番号: Linux の copy_tree)。`/proc/PID/mountinfo`: 番号、親 (ルートの親は
+  自分)、major:minor、根 (bind マウントは、もとのファイルシステムの中のパス)、マウント先 (そのプロセスの chroot の根から。外の
+  ものは出さない)、マウントの印、`-` 種類 もと ファイルシステムの印とオプション (下の「tmpfs のオプション」)。名前の空白、
+  タブ、改行、\ は 8 進 (`\040`)。伝わり方 (shared: など) は、aios のマウントはいつも private なので出さない
+- bind マウントのもとと種類は、もとのファイルシステムのもの (/proc/mounts も)。MS_BIND|MS_REC (rbind) は、もとの下のマウントも
+  写して、新しい番号で同じところの下へ
+- statx はいつも STATX_MNT_ID と stx_mnt_id (STATX_MNT_ID_UNIQUE を頼めば 2^31 + 番号)、マウントの根なら STATX_ATTR_MOUNT_ROOT。
+  fdinfo の mnt_id もマウントの番号 (開いたときのパスで)
+- 大きなロックなしの stat の表 (statc) にも dev とマウントを持つ。bind で同じファイルシステムがいくつにも見えているときは、
+  statx はふつうの道へ
+
+test/mountinfo.c (75 行: 行の形、親、st_dev、statx と fdinfo の番号、namespace の中の tmpfs・bind・ro・umount・空白の名前、
+ほかのプロセスの mountinfo) は Linux 7.4-rc1 と同じ (`test/ldiff.sh mountinfo @home /tmp`。番号はじかに出さず、そろい方を出す)。
+
+### 新しい mount の API (fsopen、fsmount、move_mount、open_tree)
+
+newmount.rs (extra)。
+
+- fsopen で fs のコンテキストの口 (Kind::Ops の FsCtx)。fsconfig は Linux の順 (cmd ごとの key・value・aux のそろい、作った
+  あとは EBUSY)。値は共通の印 (ro、rw、sync ...)、tmpfs の size、mode、uid、gid ほか、proc の hidepid ほか、source。知らない
+  ものは EINVAL で、口を read すると "e tmpfs: Unknown parameter 'x'" (Linux と同じ書き置き)。FSCONFIG_CMD_CREATE で作る
+- fsmount (印は MOUNT_ATTR_*) で、はなれたマウント (vfs::detached_*: パスは先頭が NUL の "\0mnt:N" で、ふつうのパスとまざらない。
+  口が閉じたら捨てる) の O_PATH の口に。move_mount は、はなれたものなら置き、ほかはマウントの根を下のマウントごと移す (プロセス
+  の cwd と root の文字も。to が from の下なら ELOOP)。mount(2) の MS_MOVE も同じもの
+- open_tree は O_PATH の口、OPEN_TREE_CLONE ならそこを写したはなれたマウント (bind。AT_RECURSIVE で下のものも)。open_tree_attr
+  (Linux 6.15) は open_tree と、写したマウントへの mount_setattr を 1 回で (CLONE でなければ置いてあるマウントそのものに。
+  open_tree はこれを attr なしで呼ぶ)
+- fspick はマウントの根のファイルシステムの口で、FSCONFIG_CMD_RECONFIGURE の ro / rw はファイルシステムのもの (Linux の
+  SB_RDONLY: vfs の SB_RO。bind したほうからも書けない)
+- mount_setattr はマウントの印 (Mount の attrs: 読むだけ、nosuid、nodev、noexec、atime のきまり、nodiratime、nosymfollow) を
+  変える。mount(2) の MS_NOSUID ほかもそこへ。mountinfo に Linux の順で出す。まもるのは noexec (exec は EACCES、実行できるように
+  写すと EPERM)、nodev (デバイスを開くと EACCES)、nosuid (exec の setuid と setgid を見ない)、atime のきまり (上の「atime」)
+- ないもの: 伝わり方 (受けるだけ)、idmap のマウント、MOVE_MOUNT_BENEATH、FSMOUNT_NAMESPACE (EINVAL)、nosymfollow をまもること、
+  fsmount の口が開いているあいだの umount の EBUSY
+
+test/newmount.c は root で Linux と 40 行、test/opentreeattr.c は 9 行同じ。
+
+### statmount と listmount
+
+Linux 6.8 (7.4 の形)。newmount.rs。mnt_id_req を Linux の copy_mnt_id_req の順に読み (番号が 2^31 以下は EINVAL)、namespace は
+mnt_ns_id、mnt_ns_fd (nsfs の口)、いまのもの。statmount は do_statmount の順に入れる: ファイルシステム (st_dev と同じ装置、magic、
+SB_RDONLY)、マウント (64 ビットの番号と親、mountinfo の番号、印、伝わり方はいつも MS_PRIVATE)、文字 (種類、根、root から見た
+マウント先、オプション、もと。入らなければ EOVERFLOW)、namespace の番号 (doc/syscall.md の「listns と nsfs の ioctl」)。
+STATMOUNT_BY_FD は口のマウント (はなれたマウントは ENOENT)。listmount はもとのマウント (LSMT_ROOT は根も) の下にあるものを番号の
+順に (LISTMOUNT_REVERSE は逆)。ないもの: 伝わり方 (peer、master、propagate_from は 0)、セキュリティのオプション、subtype、
+idmap。test/statmount.c は root で Linux と 27 行同じ。
+
+### pivot_root
+
+may_mount (EPERM)、new_root と put_old をたどり、Linux の do_pivot_root と同じ順で EBUSY と EINVAL。aios のマウントは「ディレクトリ
+の id にかぶせる」もので、パスは文字なので、表を組みかえる: new のマウント (N) を根のマウント (R) のいたところへ、R を put_old に
+かぶせ (重ねたもの (".", ".") は R が上)、ほかのマウントのパスも、その namespace のプロセスの cwd と root の文字も書きかえる。
+根が namespace の / なら、N がその namespace の根になる (vfs::MountNs の top)。bwrap や runc の pivot_root(".", ".") と
+umount2(".", MNT_DETACH) が通る。
+
+ちがい: はじめの namespace の / からは EINVAL (aios がえらんだもの: Linux はふつうの / ならできるが、aios の大きなロックなしの道
+(statc、fastdir) は、はじめの namespace の / を ROOT と見ているので)。開いている fd のパスの文字は書きかえない。
+test/pivotroot.c (chroot したマウントの中) と test/pivotns.c (namespace の /) は root で Linux と 11 行、6 行同じ。
+
+### umount
+
+vfs::umount。Linux の do_umount と propagate_mount_busy のように、下のマウントがある (重ねたものも) か、その namespace のプロセス
+が中のものを使っていれば EBUSY。使っているものは proc::each_path_in_mnt: 開いたファイル (O_PATH も)、cwd と root、写したファイル
+(fd を閉じた mmap、動かしているプログラム)。外すマウントはパスで決める (bind して根が同じでも)。
+
+- MNT_DETACH は使っていても下のものといっしょに外す (開いた fd はそのまま読める: Linux の umount_tree)
+- MNT_FORCE はふつうと同じ (tmpfs と ext4 は umount_begin がない)
+- MNT_EXPIRE は 1 回目に印をつけて EAGAIN、2 回目に外す (使っていれば EBUSY)
+- UMOUNT_NOFOLLOW を見て、知らない flags は EINVAL
+- ないもの: たどるたびに MNT_EXPIRE の印を消すこと (Linux の mntput)、装置 (/dev/null など)、名前のあるパイプ、bind した
+  ソケットで使っているもの (パスを持たない)
+
+test/umountbusy.c は root で Linux と 15 行同じ。
+
+### tmpfs のオプション
+
+tmpfs::Options。mount(2) の data も fsconfig と同じに読み (mode、uid、gid、size、nr_blocks、nr_inodes、noswap ほか。知らない
+ものは EINVAL)、根の mode と持ち主にし、Linux の shmem_show_options と同じ文字 (",size=1024k,mode=755") を mountinfo の終わりの
+欄と /proc/mounts と statmount に出す。/proc/mounts の印も Linux の show_vfsmnt の形 (rw,nosuid,...,relatime とオプション)。
+MS_RDONLY の新しい tmpfs はファイルシステムも読むだけ (SB_RDONLY)、MS_REMOUNT は MS_BIND がなければファイルシステムも
+(do_remount)。remount するマウントもパスで決める。ちがい: size と nr_inodes の上限は見ない (どの tmpfs も RAM の半分まで)。

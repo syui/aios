@@ -2,7 +2,7 @@
 // (Linux の net/netlink/af_netlink.c と同じ形と答え)。NETLINK_ROUTE の口とアドレスの一覧 (rtnetlink.c の
 // RTM_GETLINK と RTM_GETADDR: musl や glibc の getifaddrs と if_nameindex、node の os.networkInterfaces())、道の表
 // (RTM_GETROUTE: ip route get、Firefox の NetlinkService がつながっているかを見る。下の「道の表」) と、
-// NETLINK_NETFILTER の nftables (nftables.rs。doc/aios.md の「ファイアウォール (nftables)」)、NETLINK_AUDIT (audit.rs)。
+// NETLINK_NETFILTER の nftables (nftables.rs。doc/net.md の「ファイアウォール (nftables)」)、NETLINK_AUDIT (audit.rs)。
 //
 // - socket(AF_NETLINK, SOCK_RAW か SOCK_DGRAM, NETLINK_ROUTE、NETLINK_AUDIT か NETLINK_NETFILTER)。ほかの型は ESOCKTNOSUPPORT、
 //   ほかの protocol は EPROTONOSUPPORT (Linux でその機能を入れずに作ったときと同じ)

@@ -1,4 +1,4 @@
-# ふだんのしごとの速さを aios と Linux で同じようにはかる (doc/aios.md の「ふだんのしごと」の表)。zsh で:
+# ふだんのしごとの速さを aios と Linux で同じようにはかる (doc/perf.md の「ふだんのしごと」の表)。zsh で:
 #   zsh test/workload.sh BASE
 # BASE には、静的な道具の bin/ (bsdtar、coreutils (uutils。cp、du、rm、ls など)、find (uutils findutils)、rg、git、
 # make (GNU)、zsh)、zig 0.17 の tarball (zig.tar.gz)、C のファイル src/*.c (test/*.c をいくつか) を置く。aios では

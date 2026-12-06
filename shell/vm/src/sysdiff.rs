@@ -420,7 +420,7 @@ pub fn job(root: &Path, a: &Value) -> Result<Value, String> {
         "groups": out_groups,
         "chosen": chosen.iter().map(|(n, w)| json!({ "name": n, "why": w, "cases": marked_cases("chosen", n, &lcases, &acases) })).collect::<Vec<_>>(),
         "linux_bugs": bugs.iter().map(|(n, w)| json!({ "name": n, "why": w, "cases": marked_cases("linuxbug", n, &lcases, &acases) })).collect::<Vec<_>>(),
-        "note": "groups are sorted by how many cases show them. small is the shrunk case SEED:I,J,... (only those ops); its linux and aios traces end with the first difference. Run one again with test/sysdiff.c: sysdiff -n OPS DIR CASE on Linux and in the VM. chosen: differences aios chose over Linux (test/sysdiff.c, doc/aios.md); the Linux run imitates them, so they are not in differ; cases is how many cases went through each. linux_bugs: bugs of the Linux used as the answer key (test/sysdiff.c linux_bugs); the Linux run corrects them the same way",
+        "note": "groups are sorted by how many cases show them. small is the shrunk case SEED:I,J,... (only those ops); its linux and aios traces end with the first difference. Run one again with test/sysdiff.c: sysdiff -n OPS DIR CASE on Linux and in the VM. chosen: differences aios chose over Linux (test/sysdiff.c, doc/linux.md); the Linux run imitates them, so they are not in differ; cases is how many cases went through each. linux_bugs: bugs of the Linux used as the answer key (test/sysdiff.c linux_bugs); the Linux run corrects them the same way",
     });
     if missing > 0 {
         r["missing"] = json!(missing);

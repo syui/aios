@@ -1,4 +1,4 @@
-// つながりの見張り (conntrack: doc/aios.md の「ファイアウォール (nftables)」の段階 3)。Linux 7.3 の
+// つながりの見張り (conntrack: doc/net.md の「ファイアウォール (nftables)」の段階 3)。Linux 7.3 の
 // net/netfilter/nf_conntrack_core.c、nf_conntrack_proto_tcp.c (状態の表と窓のたしかめ)、nf_conntrack_proto_udp.c、
 // nf_conntrack_proto_icmp.c、nf_conntrack_proto_generic.c、nf_conntrack_standalone.c (/proc/net/nf_conntrack と
 // /proc/sys/net/netfilter) と同じ答え。

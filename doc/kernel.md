@@ -1,0 +1,238 @@
+# カーネル (地図、守り、ヒープ、cgroup)
+
+カーネルのファイルの地図 (kernel/kernel.json) と core と extra のつなぎかた、だれが表を守るか (cell.rs)、切って起こす
+砂場 (aios.off=)、ヒープが足りないときの道、cgroup v2。
+
+## カーネルの地図 (kernel/kernel.json)
+
+カーネルのファイルと手当てを、AI が先に読んで見通せるように 3 つに分けた一覧 (1 行に 1 つ)。
+動いている aios では `/proc/ai/kernel` (だれでも読める)。
+
+| type | 中身 | 1 行 |
+|---|---|---|
+| `core` | 起動して /init が動き、シリアルに書けるのに要るもの。いつも小さくしていく | 1 つのファイル: name、src、what (測れるものは bench。切れるものは off: ns と vdso だけで、新しく作れなくする・写さないだけ) |
+| `extra` | Linux の口 (syscall、/proc、ioctl、ファイルシステム)、aios の機能、ドライバ。なくてもカーネルは動く | 1 つのファイル: name、src、what (切れるものは off、測れるものは bench) |
+| `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
+
+quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
+type ごとに並べたもの。いまは core 49 ファイル、extra 70 ファイル、quirk 3。
+
+### test/kernel-json.py が見ること
+
+`python3 test/kernel-json.py` (CI でも) は、つぎがそろわなければ落ち、おしまいに数を出す:
+
+- kernel/src の .rs が、みなちょうど 1 度ずつ core か extra にある。ソースの札 `[quirk NAME]` と一覧の quirk の src がそろう
+- `.aios.json` の `kernel` の core / extra / quirk が、kernel.json の名前をその順に並べたもの
+- `off` のあるものが kernel/src/parts.rs の `NAMES` と同じで、`enum Part` がその順
+- `bench` (速さを測るもの) があるファイル。prof の区間の名前は `part:what` (core は `debug::span`、extra は `prof::span`
+  でも) で、part は kernel.json の名前 (/proc/ai/prof が part ごとに足す: doc/perf.md)
+- core は extra を名前で呼ばない (`CORE_USES_EXTRA_MAX` は 0)。フックの向こうへ移したものは `BEHIND_HOOKS` に入り口と
+  いっしょに書き、core がまた名前で呼べば落ちる
+- `static mut` は `STATIC_MUT_MAX` (1) まで。PerCpu の割り込みのきまり (下の「だれが守るか (kernel/src/cell.rs)」)
+- aios がえらんだちがいの名前と doc/better.json の形 (doc/linux.md の「aios がえらんだちがい」)
+
+### core と extra のつなぎかた
+
+extra が要るときは、core に入り口 (フック、登録の表、FileOps のような操作の表) を作り、main.rs (か、その extra が起きる
+とき) でつなぐ。Linux で持ち主のところにある値やつなぎは、aios でも持ち主に置く。
+
+| もの | core にあるもの | extra とつなぐところ |
+|---|---|---|
+| しくじったわけ | why.rs (EINVAL を返すところはみな `why::inval()`)、入り口 done と fast_missing | whylog (/proc/ai/why)。main.rs の register_log |
+| LSM | security.rs のフック (Linux の security.c) | main.rs が Linux の CONFIG_LSM の順 (landlock、AppArmor) でつなぐ。aios.off= で切ったものもつないだまま、切ったかは LSM がフックの中で見る。lsm_* のシステムコールは lsm_syscalls.rs |
+| seccomp と audit | security.rs の別の入り口 (seccomp_permit_syscall、audit_syscall_entry、audit_getname など)。LSM ではない (Linux も) | register_seccomp、register_audit |
+| LSM の持ちもの | Cred の label・label_ctx・sandbox、OpenFile の label・lsm_deny (中立の名前の欄) | 中はその LSM だけが知る |
+| namespace | ns.rs (Linux と同じく core。pid、uid、ホスト名の読みかえと mount) | LSM は作るときだけ見る (security::namespace_init) |
+| /proc/sys の値 | 持ち主が持つ (fs.suid_dumpable は exec.rs、kernel.sched_* は proc.rs、vm.min_free_kbytes は kalloc.rs) | fs.inotify.* は inotify.rs。sysctl.rs は名前と置き場を結ぶ表だけ |
+| UEFI | dtb の set_cmdline と kalloc の reserve (どちらも UEFI を知らない) | EFI スタブ (efi.rs) が覚えたコマンドラインとランタイムサービスの RAM を main.rs が渡す |
+| vDSO、cpuvuln | Linux の arm64 と同じく core (vDSO は exec が写し、signal が戻る入口に使う。off はある) | |
+| 調べもの | debug.rs の入り口 (trace_switch、span、should_failslab など: Linux の trace_*() と should_fail*())。止まっていれば TRACE_ON・PROF_ON・FAIL_ON を 1 回見るだけ。/proc/ai の JSON の文字列 (esc) も | register_trace・register_prof・register_fail。印は /proc/ai/ctl で立てる |
+| 見せるだけのもの | 数えるのは core | 見せ方は procfs、aiproc、sysfs、lockstat |
+| 割り込み | trap.rs は表を引くだけ (名前を知っているのはタイマ、IPI、uart) | 装置が起こすときに irq::request (Linux の request_irq) |
+| tick ごとの仕事 | timer.rs は置いた順に呼ぶ | timer::every (timerfd の期限、来なかったディスクの割り込み、5 tick ごとの smoltcp の poll と TCP の再送) |
+| メモリの回収 | vm.rs (reclaim、balance: Linux の vmscan.c) | スワップ (swap.rs) は vm::Swap の向こう (register_swap)、ext4 のブロックのキャッシュは vm::register_shrinker |
+| ext4 のロック、/proc/bkl の数 | smp.rs (眠るときに手放すので大きなロックのとなり) | 中の分け方は extfs.rs。数えるのは装置やソケット |
+| ファイルシステム | vfs::mount_nodev (知らない種類は ENODEV)、block::mount_root (ディスクのルートと boot の区画) | main.rs が vfs::register_filesystem (proc、sysfs、securityfs、efivarfs) |
+| /dev のノード | fs::add_dev (Linux の devtmpfs。/dev ができる前なら覚えておく) | 装置を見つけたもの (block の区画、gpu・sound・input) |
+| システムコール | syscall.rs の表 (Linux の COND_SYSCALL: 置いていなければ ENOSYS) | syscall::register (epoll、eventfd、timerfd、signalfd、inotify、socket、module など) |
+| 開いたもの | ファイル、パイプ、端末、/dev/null、pidfd のほかは file::Kind::Ops (FileOps: Linux の file_operations)。取りだすのは Kind::ops | epoll、eventfd、timerfd、signalfd、inotify、装置、ソケットが FileOps を書く。/dev の番号は register_chrdev (画面 29、input 13、音 116) と register_blkdev |
+| AF_UNIX の gc とロックなしの読み書き | file.rs の closed と release_deferred (Linux の fput から release) | register_release_deferred、register_fast_rw_sock (unix.rs) |
+| ファイルの出来事 | vfs::notify (Linux の fsnotify) | inotify と fanotify (vfs::notify::register と register_fan) |
+| 名前のないものを開く (quirk tty-root-fdlink) | /dev/stdin や /proc/self/fd/N | sysfile::register_fd_link (procfs.rs) |
+| ロックなしの作る・消す・開く・stat | fastdir::FastFs の入り口 (Linux の RCU-walk が i_op を呼ぶところ) | ルートの ext4 がマウントしたとき |
+
+LSM のフックの順と見るときも Linux と同じ: landlock が先、はじめの Err が勝つ。O_CREAT は作る前に security::path_mknod、
+開くのは作ったあとに security::file_open (開けなくても作ったものは残る)。link と rename でディレクトリをまたぐのは、
+MAKE_* や REMOVE_* がなければ EACCES、REFER がないか移したものの権利が先でふえる (Linux の no_more_access) なら EXDEV
+(test/llorder.c)。大きなロックなしの道が seccomp と landlock の有無を見るのは Proc::cred_work (Linux の TIF_SECCOMP と同じ
+atomic な印: TSYNC がほかのスレッドの cred を書くのと競らない)。
+
+### だれが守るか (kernel/src/cell.rs)
+
+`static mut` には Rust のコンパイラが何も言わないので、大きなロック (BKL) を外した道 (syscall::fast、ロックなしの
+フォールト、ロックなしの作る・消す) がうっかり触っても気づけない。そこで、だれが守るかを型に書く:
+
+| 入れもの | 守り手 | 中を出すとき |
+|---|---|---|
+| `Bkl<T>` | 大きなロック | 呼んだ CPU が BKL を持っているかを見る。持っていなければ、呼んだ場所 (ファイル:行) を 1 度 kmsg に出し、`/proc/bkl` に `unlocked FILE:LINE 回数` で数える (機械は止めない) |
+| `Once<T>` | 1 度だけ入れる | 入ったあとは、どの CPU もロックなしで読む (ルートの ext4 など) |
+| `Early<T>` | 起動のとき (ほかの CPU を起こす前) だけ書く | 読むのはロックなし (DTB の写し、UART・割り込みの番地、RAM の上限、ディスクの区画、vDSO のページ)。ほかの CPU が動いてから書けば、呼んだ場所を知らせる |
+| `PerCpu<T>` | CPU ごとに 1 つ | 自分の CPU の分だけを、割り込みを止めて (ヒープの置き場、まとめて作った乱数、いまのスレッド、スケジューラの文脈)。割り込みが止まっているかは触るたびには見ない (QEMU では DAIF を読むのが重い)。かわりに `test/kernel-json.py` が、割り込みを開けるのはスケジューラが眠るところと SpinLock の戻しだけであることを見る |
+| `Raw<T>` | 番地を渡した先のきまり | Rust からは参照を作らず、番地だけ (ヒープの区画、カーネルのスタック、プロセスの表) |
+| `SpinLock<T>` | 自分のロック | kmsg の輪、パスの覚えの版の表、ヒープの「どこで取ったか」の表 |
+
+いまは Bkl 128、Once 8、Early 47、PerCpu 5、Raw 5 で、のこりは atomic。`static mut` は 1 つだけ (boot.rs のアセンブリが
+持つページ表 `boot_l1_hi`。extern の中なので型を変えられない)。`test/vm-check.sh` の `bkl-unlocked` と CI の VM test は
+`/proc/bkl` に unlocked があれば落ちる。`echo "bkl selftest" > /proc/ai/ctl` は BKL をいったん放して `Bkl` を触り、見はりが
+気づくかを確かめる (`bkl: selftest ok`)。Linux は、どのデータをどのロックが守るかをコメントに書き、lockdep は実行時に
+ロックの順を見るだけ。aios は型に書くので、守り手のない道は、動かせば分かる。
+
+## カーネルの砂場 (aios.off= と aish の box)
+
+`off` のあるもの (extra と quirk と、core の ns と vdso) は、起動の引数 `aios.off=NAME,NAME` で切って、それがないカーネルの
+ように起こせる (kernel/src/parts.rs。システムコールはそれを入れずに作った Linux と同じ ENOSYS、装置は起こさない、quirk は
+手当てをしない。切るとどうなるかはそれぞれの `off`)。起動のときに `parts: off NAME ...` と出る。いま切れるものは 18。
+
+- aish の `box` (aish-vm): 切って VM (`-snapshot`) を起こし、CI と同じテスト (vm-check と vm-ctests) を動かして、何も切らない
+  ときにはない FAIL を出す (`each` で 1 つずつ全部: どのテストがどれを要るか、quirk がまだ要るか)。手では `vm` の start に `off`
+- 動かしたまま: 使うたびに見るもの (epoll、inotify、landlock、module、ns、seccomp、swap、timerfd、vdso と quirk) は
+  `/proc/ai/ctl` に `part NAME off` / `part NAME on` (aish の `part`。いまの様子は `/proc/ai/parts`)。起動のときに起こす装置
+  (net、virtio_rng、bcm2835_rng) と aiproc 自身はできない
+
+## ヒープが足りないとき (足す、捨てる、ENOMEM、予備と oom)
+
+カーネルのヒープ (kernel/src/heap.rs。空きの管理は TLSF) は、起動のときに bss の 32 MiB と RAM の 1/32 (2 GiB で
+64 MiB)。取れないときは順に:
+
+1. **足す**: まだだれも使っていない続いたページを区画として足す (8 MiB ずつ、RAM の 1/4 まで)
+2. **捨てる**: だれも写していないページキャッシュを捨て、まとまった空きでもう一度足しにいく
+3. **耐えるところ** (`heap::fallible` の区間: read / write / splice の入れ物、exec の引数) には null を返し、ユーザーには ENOMEM
+4. **耐えないところ** (`Vec::push` など) には **予備** (2 MiB) から渡し、次のシステムコールの入り口で kernel/src/oom.rs が、
+   いちばんメモリ (rss) を持っているプロセス (init のほか) を SIGKILL で終わらせる (alloc の中では、表を変えている途中かも
+   しれないので殺せない)。空きが戻れば `heap: back to normal`。予備もなければ panic (使っている量と割れぐあいを出す)
+
+OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 でないあいだ) は、次を選ばない (Linux の oom_evaluate_task の
+MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。tmpfs の inode は上限 (ヒープの大きさ / 1 KiB) で ENOSPC (Linux の
+`nr_inodes`)。
+
+- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`) と `tmpfs` の `inodes`
+- わざと起こす: `fail ... heap` と `fail ... oom` (vm-check の ai-heap-enomem と ai-oom)、`ctl` の `heap hog N` (N MiB を
+  取って持つ。`heap hog 0` で返す: ai-heap-grow)
+
+小さいもの (ヘッダこみ 512 バイトまで) は、CPU ごとの置き場 (heap.rs の PCPU: Linux の slab の CPU ごとの freelist) から
+取って返す。CPU ごと・16 バイトきざみの大きさごとに 16 こまで持ち、ヒープのロックも TLSF も通らない (lockbench の heap
+alloc+free は 144 ns。TLSF を通ると 310 ns)。カーネルの中は IRQ を止めて走り、alloc の中でほかへ切りかわらないので、
+ロックなしで触れる。置き場にあるものは `/proc/ai/heap` の `cached`。heap trace と `fail` のあいだは置き場を通らない。
+
+足すのに要る続いたページは、物理ページのアロケータ (kernel/src/kalloc.rs) の buddy (Linux の mm/page_alloc.c) から:
+
+- 空きは 2^k ページ (4 KiB から 4 MiB) のかたまりで持ち、返ってきたら、となりの同じ大きさのかたまりとまとめなおす。1 枚
+  ずつ返ったものは少し (1 MiB) 置いておく (Linux の per-cpu のリスト)
+- かたまりの印は空いているページの中ではなく、RAM のおしまいの表 (ページあたり 8 バイト。Linux の mem_map) に書くので、
+  起動のときに空いているページに触らない (VM のホストは触ったところにだけメモリを用意する)。起動のときのヒープの区画は、
+  buddy を作る前にカーネルのすぐうしろから切り出す (Linux の memblock)
+- `ctl` の `page cycle` は空きをみな取ってから返し、`page check` は空きの決まり (境目にそろう、重ならない、まとめ残しが
+  ない、数があう、参照の数が 0) を確かめる (vm-check の ai-page-buddy)。大きさごとの数は `/proc/buddyinfo` と
+  `/proc/ai/mem` の `ram.blocks` (aish の `mem`)
+
+## cgroup v2
+
+Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory、io (io.stat だけ)。systemd、runc / crun、aibox が
+使う。cgroup.rs (extra) が木とファイルシステムを持ち、core はプロセスのいる番号だけ (Proc の cgroup: ディレクトリの ino と
+同じで Linux の cgroup_id。pidfd の CGROUPID もこれ)。memory の数は memcg.rs (extra)。手本の test/linux.config には
+CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG を足した (ふつうの配布の Linux も入れる)。
+v1 (mount -t cgroup) は EINVAL。のこりは doc/todo.json の cgroup。
+
+### 木とファイル
+
+- 木: 根は 1。fork とスレッドは親のところ、clone3 の CLONE_INTO_CGROUP ならそこ。cgroup.procs に pid を書いて移す。移すには
+  もとと行き先の共通の祖先の cgroup.procs に書けること (Linux の cgroup_procs_write_permission。chown して任せたところの
+  中では、ふつうの人も動かせる)
+- mount -t cgroup2 は分けあう 1 つ。ファイルは Linux の cgroup_base_files と同じ名前と許し。mkdir と rmdir で作る・消す
+  (cgroup.max.depth と cgroup.max.descendants)。オプションは nsdelegate、pids_localevents、memory_localevents、
+  memory_recursiveprot、memory_hugetlb_accounting
+- 中身: cgroup.stat、cgroup.events (populated と frozen)、cgroup.type、cpu.stat (いるプロセスと、そこで片づけたものの
+  走った時間: proc.rs の CG_DEAD)、cgroup.kill (1 で中と子孫のプロセスみなに SIGKILL)
+- cgroup.freeze: 1 で中と子孫のスレッドを凍らせる (proc.rs の set_freezing と、シグナルの道の freeze_while_frozen: Linux の
+  do_freezer_trap)。ふつうのシグナルは、とけるまで受けとらない。SIGKILL と、ハンドラのない既定で終わるシグナルは凍って
+  いても終わらせる。凍った cgroup で生まれた子と、そこへ移ったものも凍る
+- 見えかた: /proc/PID/cgroup ("0::パス"。cgroup2 をはじめてかぶせるまでは空)、/proc/cgroups (v1 にもあるものだけ: cpu、
+  blkio、pids)、/proc/filesystems、/sys/fs/cgroup、/sys/kernel/cgroup/delegate と features
+- cgroup の namespace (ns.rs の CLONE_NEWCGROUP): 根は作ったときにいた cgroup。nsdelegate なら、namespace の根の任せて
+  よいもの (procs、threads、subtree_control) のほかは中から書けない、外の cgroup へは移せない
+
+### controller と threaded
+
+根の cgroup.controllers は "cpu io memory pids"。親の cgroup.subtree_control に "+NAME" / "-NAME" を書くと子に controller の
+ファイルができる・消える (Linux の cgroup_subtree_control_write の順にエラーを見る。消えたファイルの fd は ENODEV)。
+
+threaded の controller (aios では cpu と pids) のために、スレッドを subtree の中にばらばらに置ける (Linux の
+cgroup_enable_threaded ほか)。cgroup.type は domain、threaded、domain threaded (thread root)、domain invalid の 4 つ
+(cgroup の dom: Linux の dom_cgrp)。cgroup.type に "threaded" を書いて threaded にする (domain には戻せない)。cgroup.threads
+で移せるのは同じ domain の中だけ。domain の cgroup.procs は threaded の子孫にいるプロセスも見せ、threaded の cgroup.procs は
+読めない。domain の controller (memory、io) は、threaded の cgroup では使えず、タスクのいる cgroup で + すると EBUSY (no
+internal process)。
+
+### pids
+
+Linux の kernel/cgroup/pids.c。fork bomb を止める (systemd の TasksMax など)。
+
+- pids.max、pids.current、pids.peak、pids.events、pids.events.local。pids.current はその cgroup と子孫のタスク (スレッドも 1 つ。
+  Linux の pids_release までのもの: proc.rs の pids_counted)。とっておかず、読むたびに数える
+- fork とスレッドを作るとき (proc.rs の clone が cgroup.rs の can_fork を呼ぶ: register_fork_hook)、子の入る cgroup から根の
+  手前までに pids.max をこえるところがあれば EAGAIN (Linux の pids_try_charge)。はじめてしくじった入れもので kmsg へ
+  "cgroup: fork rejected by pids controller in /パス"。移すときは上限を見ない (peak は Linux の pids_can_attach のとおり)
+- pids_localevents でかぶせると、pids.events と pids.events.local はどちらも、その入れもので fork にしくじった数
+
+### cpu
+
+Linux の kernel/sched/core.c の cpu_files と fair.c の CFS_BANDWIDTH (systemd の CPUWeight / CPUQuota、runc の --cpus)。
+
+- cpu.weight (1〜10000。中では Linux の shares)、cpu.weight.nice、cpu.idle (1 で重み 3)、cpu.max ("quota period" µs)、
+  cpu.max.burst。cpu.stat に nr_periods、nr_throttled、throttled_usec、nr_bursts、burst_usec、cpu.stat.local に throttled_usec
+- proc.rs の account_tick が、根でない cpu の入れものがあるときだけ cgroup.rs の cpu_tick を呼ぶ (register_cpu_hooks)。重みは
+  スレッドの nice の重みに、cpu を持つ祖先ごとの取り分をかけたもの (Linux の階層の CFS を 1 つの CPU に並べたときと同じ取り分)
+- 上限は Linux と同じく 5 ms ずつ借り、借りられなければ止める。期間の終わり (cpu0 の tick) に quota を足して、止めていたものを
+  起こす。ちがい: Linux は CPU ごとの cfs_rq で借り、tick より細かく数える。aios は 1 つにまとめ、10 ms の tick で数える。
+  上限 20% で使った時間は Linux 19%、aios 20%。cpu.weight 300 と 100 の比は Linux 2.9 倍、aios 2.7 倍
+
+### memory と io
+
+Linux の mm/memcontrol.c と mm/page_counter.c (systemd の MemoryMax / MemoryHigh、runc の --memory)。io は io.stat だけ (手本に
+io の方針 (IOCOST、BLK_DEV_THROTTLING) はない)。
+
+- ファイル: memory.current、peak、min、low、high、max、events、events.local、stat、oom.group、reclaim と memory.swap.current、
+  high、max、peak、events。根には memory.stat、memory.reclaim、io.stat。書きかたは Linux の page_counter_memparse
+- 数える (memcg.rs): ページ (kalloc の番号) ごとに持ち主の入れものと種類を持ち (Linux の folio の memcg_data)、kalloc::free が
+  外す。数えるのは無名のページ、ユーザーのページ表、tmpfs。ページキャッシュとカーネルのスタック、slab は数えない (ちがい)。
+  charge は 1 ページずつ (aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページまとめて先にとっておく)。
+  移っても charge はもとのまま (Linux の v2 と同じ)
+- memory.max: こえる charge は、入れものの中だけの回収をしないので、そのまま中のプロセスを OOM で殺す (Linux の
+  mem_cgroup_out_of_memory: badness のいちばん大きいもの)。memory.oom.group なら、いちばん上の oom.group の中のみな
+- memory.high: こえたら、ユーザーへ戻る前に Linux の calculate_high_delay のとおり (こえた割合の 2 乗、2 秒まで) 待たせる
+- memory.reclaim は 0 のほかは EAGAIN (回収しない。根はページキャッシュを捨てる)。memory.stat は Linux と同じ 54 の言葉で、
+  数えないものは 0
+
+### ファイルの知らせ (cgroup.events)
+
+systemd は cgroup.events を inotify (IN_MODIFY) か poll の POLLPRI で見張り、中が空になったことや凍ったことを知る。Linux の
+cgroup のファイルは kernfs なので、そのしくみ (kernfs_notify と kernfs_generic_poll) に合わせた: ファイルごとの知らせの数と、
+開いた口が位置 0 から読んだときの数がちがえば、poll は POLLPRI と POLLERR も (開いたばかりの口は読むまで PRI)。知らせるのは
+populated か frozen が変わった cgroup とその祖先 (proc.rs の fork、exit、freeze_while_frozen が cgroup.rs の changed を呼ぶ:
+register_cgroup_changed)、pids.events。inotify はそのファイルと cgroup のディレクトリへ IN_MODIFY (Linux は 20 ms に 1 度に
+まとめることがあるが、aios はそのたびに)。ちがい: sysfs のファイルは開いたばかりでも PRI にならない。
+
+### たしかめ
+
+みな root で `test/ldiff.sh --root NAME`。同じ VM でくりかえしても同じ。
+
+| NAME | Linux と同じ行 |
+|---|---|
+| cgroup (proc、mount、mkdir、procs、kill、freeze、clone3、ns、pidfd、perm) | 287 |
+| pids (root、files、fork、migrate、control、local) | 224 |
+| cgevents (populated、epoll と select、frozen、fork と exit、pids.events) | 140 |
+| threaded | 197 |
+| cpucg (時間はおおまかな幅で。手本が 1 CPU でも LINUX_SMP=4 でも) | 228 |
+| memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 360 |
+
+手本は Linux 7.4-rc5 (cgroup と pids の行の数は 7.4-rc4 のとき)。

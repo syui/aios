@@ -1,0 +1,507 @@
+# システムコールとプロセス (Linux にそろえたもの)
+
+プロセス、シグナル、/proc、メモリ、時計、IPC、namespace、ptrace、perf のシステムコールを、Linux と同じ順と答えにしたもの。
+ファイルとファイルシステムの口は doc/fs.md。Linux にあって aios で ENOSYS のシステムコールは、もうない (test/sysnos.c が
+0〜499 の番号をみな引数 -1 で呼び、ENOSYS のものを Linux 7.4 とくらべる)。
+
+たしかめは test/NAME.c を `test/ldiff.sh [--root] NAME` で手本の Linux と aios の両方で動かしてくらべる (doc/linux.md の
+「ldiff」)。「Linux と N 行同じ」はその最新の答え。「aios がえらんだちがい (NAME)」のわけは doc/linux.md の「aios が
+えらんだちがい」に。ファイルの名前は、ことわりがなければ kernel/src/ の下のもの。
+
+## シグナル
+
+### スレッドに来たものとプロセスに来たもの
+
+signal.rs。Linux の pending と shared_pending と同じく別にためる (proc.rs の sig_pending と sig_shared)。プロセスに来たものは
+send_group が選んだスレッド (ブロックしていないものか、sigwaitinfo などでそれを待っているもの: Linux の wants_signal) に
+預け、スレッドが終われば代表へ。ふつうのシグナルは、もう来ていれば、はじめのものの情報を残す (legacy_queue)。RT シグナル
+(32 から) は同じ番号も値も順も 4096 こまでためる (sig_more)。受けとる順はスレッドに来たもの、フォールトのもの (SIGSEGV など:
+SYNCHRONOUS_MASK)、番号の小さいもの (dequeue_signal)。siginfo の形は si_code で決める (siginfo_layout)。/proc/PID/status に
+SigQ、SigPnd、ShdPnd、SigBlk、SigIgn、SigCgt。test/sigstatus.c は Linux と 10 行同じ。
+
+### signalfd と sigqueue
+
+signalfd.rs (extra)。signalfd4 で、ブロックしたシグナルを fd から struct signalfd_siginfo (128 バイト) として読む (欄は
+signalfd_copyinfo と同じく si_code で決める。POSIX タイマーは ssi_overrun も)。read はまとめて読み、なければ待つ (O_NONBLOCK
+なら EAGAIN)。poll と epoll は、待つスレッドに mask のシグナルが来ていれば読める (ブロックしたまま来たシグナルは send_thread が
+poll_wake で起こす)。signalfd の fd をわたすと mask を変える。fdinfo は sigmask。PostgreSQL 17 / 18 はラッチ (epoll) で SIGURG
+をこれで待つ。rt_sigqueueinfo と rt_tgsigqueueinfo (値つきのシグナル。カーネルの si_code を名のれるのは自分へだけ) も。
+test/signalfd.c は Linux と 49 行同じ。
+
+### 端末のジョブ制御 (SIGTTOU)
+
+tty.rs の check_change: うしろのジョブが端末の設定を変える (TCSETS*、TCFLSH、TCXONC、TCSBRK、TIOCSPGRP) と SIGTTOU で止める
+(無視かブロックしていれば通る)。前に出して続ければ ioctl をやりなおす (tty_check_change と ERESTARTSYS)。test/ttou.c は手本の
+Linux (UNIX98_PTYS と /dev/pts を足した) と 12 行同じ。
+
+### fcntl の持ち主と O_ASYNC (SIGIO、SIGURG)
+
+fasync.rs (core。Linux の fs/fcntl.c)。
+
+- 持ち主 (Fown) は開いたファイルごと (dup と fork でいっしょ): F_SETOWN、F_GETOWN、F_SETOWN_EX / F_GETOWN_EX、
+  F_GETOWNER_UIDS、F_SETSIG / F_GETSIG、ソケットの FIOSETOWN / SIOCSPGRP / FIOGETOWN / SIOCGPGRP
+- O_ASYNC (F_SETFL、FIOASYNC) は fasync のあるもの (パイプ、ソケット、端末、inotify、/dev/random と /dev/urandom、perf の fd)
+  だけ。open(2) にわたした O_ASYNC も効く (aios がえらんだちがい open-async)。端末は、持ち主がなければ前にいるグループを
+  持ち主に (__tty_fasync)
+- 知らせ (send_sigio) は F_SETSIG のシグナルなら si_code POLL_IN … と si_band と si_fd (siginfo は SIL_POLL)、なければ SIGIO。
+  送ってよいのは持ち主をつけた人の uid / euid が合うとき (sigio_perm)。送るところは Linux と同じ (パイプ、AF_UNIX、TCP、UDP、
+  端末、inotify)。MSG_OOB と TCP の urgent は、O_ASYNC がなくても持ち主に SIGURG
+- O_ASYNC の口のあるパイプと AF_UNIX のソケットは、大きなロックなしの読み書きをしない
+- F_DUPFD_QUERY、F_CREATED_QUERY、F_GET_RW_HINT / F_SET_RW_HINT も
+
+ちがい: 持ち主は番号で覚える (Linux は struct pid。aios の pid は使いまわさない)。読む人がソケットで待っているときにも POLL_IN
+を送る (Linux は SOCKWQ_ASYNC_WAITDATA で送らない)。test/fasync.c は Linux 7.4-rc3 と 24 行、test/fasync2.c (ソケットと端末) は
+32 行同じ。リースと dnotify の知らせは doc/fs.md の「リースと delegation」と「dnotify」。
+
+## プロセス
+
+### rlimit
+
+proc.rs の rlimit、syscall.rs の do_prlimit。16 の表をスレッドグループで 1 つ、fork と exec で受けつぐ。はじめは Linux の
+INIT_RLIMITS、aios の init は NOFILE を systemd と同じ 1024:524288 に。getrlimit、setrlimit、prlimit64 は Linux と同じ順と答え、
+/proc/PID/limits も同じ形。守るもの (aish の ulimit -t -f -u -v -d が効く):
+
+- NOFILE: fd の表 (65536 まで)
+- CPU (posix_timers::rlimit_cpu): ハードで SIGKILL、ソフトから 1 秒ごとに SIGXCPU。ソフトの上限は上げない (aios がえらんだ
+  ちがい rlimit-cpu-raise)
+- FSIZE (vfs::fsize_write と fsize_grow): write の仲間は上限までで短く、上限から先は SIGXFSZ と EFBIG。truncate と fallocate も
+- NPROC (proc::clone): 同じ本当の uid のタスク (スレッドもゾンビも) が上限なら EAGAIN (root、CAP_SYS_RESOURCE、CAP_SYS_ADMIN は
+  こえてよい)
+- AS と DATA (syscall.rs の may_expand): mmap、brk、mremap、書けるようにする mprotect で ENOMEM (DATA のソフトが 0 ならハード
+  まで: Valgrind のため)
+- ほか (STACK、RTTIME、MSGQUEUE、LOCKS、CORE など) は覚えて見せるだけ
+
+上限があれば、大きなロックなしの書く道と mmap はふつうの道へ。test/rlimit.c は Linux 7.4 と 52 行、test/ulimits.c は
+Linux 7.4-rc5 と、えらんだちがいの 1 行のほか 6 行同じ。
+
+### prctl と personality
+
+prctl の知らないもの (手本の設定にないものも) は EINVAL。
+
+- PDEATHSIG: 親のプロセスが終わり、みなし子をわたすときに送る (aios がえらんだちがい pdeathsig-thread: Linux は子を作った
+  スレッドが終わったとき)
+- CHILD_SUBREAPER: 終わったプロセスの子は、いちばん近い生きている SUBREAPER の先祖へ、なければ init へ (find_new_reaper)
+- THP_DISABLE (fork と exec で受けつぐ)、TIMING、TSC、MCE_KILL (覚えるだけ)、IO_FLUSHER と SET_MM (CAP_SYS_RESOURCE)、
+  GET_TID_ADDRESS、TIMERSLACK (/proc/PID/timerslack_ns も。はじめ 50000 ns。aios のタイマーは使わない)
+- KEEPCAPS、SECUREBITS、CAPBSET_*、CAP_AMBIENT は doc/security.md の「capability」、DUMPABLE は「dumpable と /proc/PID の
+  持ち主」、TASK_PERF_EVENTS_* は「perf_event_open」
+
+personality はスレッドごと、fork で受けつぎ、exec で READ_IMPLIES_EXEC を、setuid の exec で PER_CLEAR_ON_SETID を外す。
+PER_LINUX32 は CPU に 32 ビットの EL0 があれば受ける。覚えて返すだけ (ADDR_NO_RANDOMIZE などの効きめはない)。
+test/prctl.c は Linux 7.4 と 13 行同じ。
+
+### nice とスケジューラの決まり
+
+getpriority / setpriority と sched_set* / sched_get* は Linux の set_one_prio と __sched_setscheduler と同じたしかめ
+(RLIMIT_NICE、RLIMIT_RTPRIO、CAP_SYS_NICE、SCHED_RESET_ON_FORK、sched_attr の大きさ)。Proc::nice、policy、slice_ns などは
+スレッドごと。スケジューラは nice の重み (sched_prio_to_weight) で recent を進める (CFS の vruntime と同じ考え: 忙しいループで
+nice 0 と 19 は 2435 対 40 tick)。FIFO / RR / DEADLINE は覚えて答えるだけで、回し方は CFS のまま。test/nice.c は Linux と
+11 行同じ。
+
+### CPU の割りあて (sched_setaffinity)
+
+Proc::affinity (Linux の cpus_mask。fork とスレッドで受けつぎ、exec でも変えない)。get / set は Linux と同じ答えと順。走れる
+列はひとつなので、pick がこの CPU で走ってはいけないものをとばし、起こすときは走ってよい CPU のうち眠っているものを
+(smp::wake_idle_in)。ほかの CPU で走っているスレッドを外したら、その CPU に EL0 へ戻るときにゆずる印 (migration_cpu_stop の
+かわり)。/proc/PID/status の Cpus_allowed と Cpus_allowed_list。getcpu は CPU の番号と節 0。test/affinity.c は 4 CPU の
+Linux 7.4-rc3 と 10 行同じ。
+
+### dumpable と /proc/PID の持ち主
+
+root から uid を変えたプロセスの中を、もとの人が見たり書いたりできないようにするしくみ (Linux の commit_creds、
+begin_new_exec、task_dump_owner、__ptrace_may_access)。dumpable は持ちもの (mm) ごと (CLONE_VM の相手と分けあう)。
+
+- euid か egid (fsuid、fsgid) が変わると `fs.suid_dumpable` (既定 0) に。exec では 1 にもどるが、exec の前の euid と uid が
+  ちがう、プログラムか ld.so が読めない (would_dump)、setuid / setgid の exec なら `fs.suid_dumpable`。PR_SET_DUMPABLE は 0 と 1
+- /proc/PID の持ち主はそのプロセスの euid と egid で、dumpable が 1 でなければ root。なので uid を変えたあとは、自分の
+  loginuid や uid_map を書けず、environ を読めない (`prctl(PR_SET_DUMPABLE, 1)` でもどる)。/proc/PID/fd は自分のプロセスなら
+  入れる (proc_fd_permission)
+- ほかのプロセスの environ、maps、cwd、root、exe、fd、fdinfo、ns の口と pidfd_getfd は、自分の id が相手の 3 つの uid と gid と
+  みな同じで、相手が dumpable なときだけ (でなければ CAP_SYS_PTRACE)。それから Landlock と AppArmor の ptrace。maps、environ、
+  fdinfo/N は開くときに見る
+- environ と stack は 0400、comm は 0644 で書ける (同じスレッドグループから)、fd/N のリンクの mode は開いた口しだい
+
+test/dumpable.c (root で) は Linux 7.4-rc1 と 82 行同じ。
+
+### fsuid と fsgid
+
+ファイルの許しと、作るものの持ち主に使う id (cred.rs)。set*uid / set*gid と exec で euid / egid にそろう。setfsuid / setfsgid は
+uid・euid・suid・fsuid のどれかへか CAP_SETUID で変え、答えはいつも前の値。setreuid の実 uid は、いまの uid か euid へだけ。
+
+- ファイルの capability (CAP_CHOWN、DAC_OVERRIDE、DAC_READ_SEARCH、FOWNER、FSETID、LINUX_IMMUTABLE、MKNOD、MAC_OVERRIDE:
+  CAP_FS_SET) は Cred の `fs_caps`: fsuid を 0 からほかにすると外れ、0 にもどすと permitted から入る。euid が 0 にもどったときと、
+  euid 0 の exec でも入る。Linux と同じくせ: euid が 0 のまま setresuid で fsuid を 0 にもどしても、もどらない
+- fsuid / fsgid で見るもの: ファイルの許し (access(2) は実の id)、組、作るものの持ち主、sticky、chown / chmod / utimes /
+  O_NOATIME / FS_IOC_SETFLAGS の持ち主、AppArmor の owner、ほかのプロセスの /proc の口 (PTRACE_MODE_FSCREDS)、/proc/PID/status の
+  Uid / Gid の 4 つめ、PIDFD_GET_INFO、audit の fsuid= fsgid=
+
+test/fsuid.c (root で) は Linux 7.4-rc1 と 55 行同じ。
+
+### pidfd
+
+pidfd.rs (core)。aios の pid は使いまわさない (NEXT_PID がふえるだけ) ので、pidfd は番号だけを持つ。
+
+- pidfd_open: PIDFD_THREAD (O_EXCL) でスレッドを指せる (代表でないスレッドを PIDFD_THREAD なしで指せば ENOENT)。終わって
+  まだ片づけられていないものも開ける。poll は終わったら POLLIN、片づけられたら POLLHUP も。st_ino は番号そのもの
+- pidfd_send_signal: PIDFD_THREAD ならそのスレッドに、ほかはプロセスに。flags (THREAD、THREAD_GROUP、PROCESS_GROUP) と
+  siginfo のたしかめは Linux と同じ。PIDFD_SELF_THREAD (-10000) と PIDFD_SELF_THREAD_GROUP (-10001) も
+- pidfd_getfd: 相手の fd を写して close-on-exec で受けとる。ptrace で ATTACH できる相手だけ (「dumpable と /proc/PID の持ち主」)
+- PIDFD_GET_INFO (大きさは 64、72、80、88 の版): 番号 (pid、tgid、ppid)、資格情報、CGROUPID、頼まれれば COREDUMP と
+  SUPPORTED_MASK。片づけられたあとは EXIT だけ (exit_code は wait の status で、それまでに pidfd を開いていたものにだけ覚える)。
+  まだないもの: namespace の fd を返す PIDFD_GET_*_NAMESPACE (ENOTTY)
+- /proc/PID/fdinfo/N の `Pid:` と `NSpid:` (片づけられたら -1)。systemd の pidfd_get_pid は PIDFD_GET_INFO を、なければこれを
+  読む。AF_UNIX の相手の pidfd は「相手を pidfd で見る (SO_PEERPIDFD、SCM_PIDFD)」
+
+test/pidfdinfo.c (fdinfo を 13 種類の fd で、PIDFD_GET_INFO、pidfd_getfd、pidfd_send_signal) は Linux 7.4-rc1 と 176 行同じ。
+
+### execveat
+
+Linux の do_execveat_common と同じ (syscall.rs の `sys_execveat`、sysfile.rs の `exec_open`、exec.rs の `Target`)。空の名前は
+AT_EMPTY_PATH のときだけ (fd そのもの。O_PATH も)、flags は AT_SYMLINK_NOFOLLOW、AT_EMPTY_PATH、AT_EXECVE_CHECK だけ。fd からの
+名前は /dev/fd/N か /dev/fd/N/NAME (AT_EXECFN と #! のインタプリタにわたす名前。dirfd が O_CLOEXEC なら #! のスクリプトは
+ENOENT)。comm はその名前の終わりの部分 (comm_from_dentry)。AT_EXECVE_CHECK (Linux 6.14) は Landlock、x があるか、AppArmor の
+移りかたまでをたしかめて 0。#! のインタプリタと ld.so は cwd から開き (open_exec)、audit の PATH に名前を足す。test/execveat.c
+(23 の場合) は Linux 7.4-rc1 と 46 行同じ。
+
+### kcmp と CHECKPOINT_RESTORE のもの
+
+手本の Linux は CHECKPOINT_RESTORE を入れている (ふつうの配布と同じ)。
+
+- kcmp (kcmp.rs): 2 つのスレッドが開いたファイル、アドレス空間、fd の表、cwd と root、シグナルのハンドラ、SEM_UNDO、epoll に
+  入れたもの (KCMP_EPOLL_TFD) を分けているかを、番地を起動ごとの乱数でまぜてくらべる (kcmp_ptr)。見てよいかは ptrace の
+  READ_REALCREDS。CRIU と、Mesa の DRM の fd くらべが使う。ちがい: aios は fd の表と cwd・root を 1 つ (proc::Files) に持つので
+  FILES と FS は同じ答え、KCMP_IO はいつも同じ
+- /proc/PID/timers (POSIX タイマーを新しいものから)。timer_create の ID は使いまわさずに増やす (next_posix_timer_id)
+- /proc/PID/task/TID/children (ちがい: aios は子の並びを代表スレッドに持つ)
+- /proc/sys/kernel/ns_last_pid (書くのは CAP_CHECKPOINT_RESTORE か CAP_SYS_ADMIN。ちがい: aios は番号を使いまわさないので、
+  いまより前の値は受けて何もしない)
+
+test/kcmp.c は Linux 7.4-rc3 と 44 行同じ (root でも)。
+
+### syslog (klogctl)
+
+kmsg.rs の輪から Linux の do_syslog と同じに。dmesg_restrict (既定 0) が 0 なら READ_ALL と SIZE_BUFFER はだれでも、ほかは
+CAP_SYSLOG。行は "<6>[秒.µs] 本文" (aios のメッセージはレベルを持たないので KERN_INFO)。CONSOLE_OFF / ON / LEVEL は
+/proc/sys/kernel/printk の 1 つ目に (aios はシリアルにはいつもみな出す)。/proc/kmsg は読んでも消えない。test/syslog.c は
+Linux と root でない形 4 行、root の形 6 行同じ。
+
+### 小さなもの
+
+brk はユーザーの外 (-1 など) をいまの brk のままに。restart_syscall はやりなおすものがないので EINTR。setdomainname と
+/proc/sys/kernel/domainname (既定 "(none)"、UTS の namespace ごと)。vhangup は CAP_SYS_TTY_CONFIG がなければ EPERM (持って
+いても端末はまだ切らない)。test/sysmisc.c は Linux と 9 行同じ。
+
+## /proc/PID
+
+/proc/self は手本の Linux (test/linux.config に CGROUPS や TASKSTATS などを足したもの) と同じ 46 こ、task/TID は 40 こで、
+test/procpid.c がならびと種類と許可を Linux 7.4 とくらべる (stack は手本にないので見ない)。まだないもの: /proc/kallsyms。
+cgroup は doc/kernel.md の「cgroup」。
+
+### status、stat、statm
+
+status は Linux の proc_pid_status と同じ行と順 (NSpid ほか、VmPeak から VmSwap、Cap*、Cpus_allowed、切りかえの数 …)。
+Landlock (層の数) は aios が足したもの (aish が読む)。RssAnon、RssFile、RssShmem はページキャッシュのページを写しているかで
+分ける (vm::PageTable::status_mem)。VmHWM はページ表の hiwater (下の「getrusage と CPU の時間」)。aios はスタックの 8 MiB を
+はじめから領域にするので VmStk は Linux より大きい。stat の 25〜52 番目も do_task_stat と同じく、場所はメモリを読んでよい人に
+だけ。test/procstatus.c は Linux と 57 行同じ。
+
+### maps と smaps
+
+maps (vm.rs の maps_text_named) は major:minor と inode、73 けた目までのそろえ、[heap]、[stack]、[vvar]、[vdso]。smaps と
+smaps_rollup (vm.rs の smaps_text) は Linux と同じ欄と形。何人で写しているかは kalloc の参照の数、Pss は 12 ビットの端数で
+足す。KSM、LazyFree、透明な大きいページ、hugetlb は aios にないので 0。test/madvfree.c は Linux 7.4 と Referenced の 1 行の
+ほかは同じ: Linux は fork のとき子の PTE を old にする (pte_mkold) が、aios は AF をハードウェアで立てない (TCR.HA なし) ので
+子は AF のまま。
+
+### mem、pagemap、map_files
+
+mem は FOLL_FORCE なし (手本の Linux は PROC_MEM_NO_FORCE): 領域の許しのとおり読み書きし、だめなところは EIO。開くのは ptrace の
+ATTACH ができる人。pagemap の PFN は CAP_SYS_ADMIN だけ。map_files の readlink はだれでも、たどって開くのは CAP_SYS_ADMIN。
+ちがい: aios の tmpfs のページは、ファイルシステムと写しの両方が参照を持つので、pagemap の exclusive がずれることがある。
+test/procmem.c は Linux 7.4 と 12 行同じ。
+
+### io、schedstat、wchan、coredump_filter
+
+- io (proc.rs の IoAc: スレッドごと。ptrace で読める人だけ): rchar / wchar と syscr / syscw は read と write の仲間が運んだ
+  バイトと回数 (出口の 1 か所 syscall.rs の io_account で)。read_bytes はディスクから読んだバイト、write_bytes は ext4 の
+  キャッシュのブロックを dirty にしたとき (tmpfs は数えない)、cancelled_write_bytes は切りつめで捨てた dirty のブロック。
+  /proc/PID/io はスレッドグループ (終わったスレッドと回収した子も)、task/TID/io はスレッドのもの
+- schedstat: 走った時間、走れるようになってから待った時間、走らせた回数
+- wchan: 眠っていれば Linux 7.4 の関数の名前を、いま入っているシステムコールから (nanosleep は hrtimer_nanosleep、wait4 は
+  do_wait、futex は futex_wait_queue、epoll は ep_poll …)
+- coredump_filter: 既定 00000033、fork と exec で受けつぐ。aios は core を作らないので、覚えて見せるだけ
+
+test/procio.c は Linux 7.4 と同じ答え。
+
+### fdinfo
+
+`/proc/PID/fdinfo/N` (読めるのは ptrace で READ できる人): `pos`、`flags` (8 進)、`mnt_id` (doc/fs.md の「マウントの番号と
+st_dev (mountinfo、statx)」)、`ino` と、ものごとの行 (pidfd の `Pid:` と `NSpid:`、eventfd、timerfd、epoll の `tfd:`、inotify の `inotify wd:`、
+AF_UNIX の `scm_fds`、signalfd の sigmask、fanotify の印)。inotify の file handle (`fhandle-bytes` など) は出さない。`flags` と
+F_GETFL は、64 ビットの Linux がいつも足す O_LARGEFILE を見せる。epoll に poll のできないもの (ディレクトリ、ふつうの
+ファイル、/dev/null など) を入れるのは EPERM。
+
+### oom_score_adj
+
+/proc/PID/oom_score_adj (-1000..1000) と下限 (signal->oom_score_adj_min)、oom_adj (-17..15、kmsg に deprecated)、oom_score。
+下限より下げるのは CAP_SYS_RESOURCE。OOM のとき (oom.rs) も Linux と同じく badness (持っているページ + oom_score_adj × 全部の
+ページ / 1000) のいちばん大きいものを選び、-1000 は選ばない (Linux はスワップに出したページとページ表も足す)。
+test/procknobs.c は Linux 7.4 と 15 行同じ。
+
+### ほかのファイル
+
+procfs.rs。auxv (Linux の create_elf_tables と同じ順と中身)、syscall (いま入っているシステムコールの番号と引数と sp と pc)、
+sched (PELT の平均はないので 0)、mountstats、projid_map、timens_offsets (時間の namespace はないので init のもの)、clear_refs
+(受けつけるだけ)、/proc/PID/net (/proc/net は self/net へのリンク)。test/procfiles.c は Linux 7.4 と 21 行同じ。
+
+## メモリ
+
+### madvise
+
+syscall.rs の sys_madvise、vm.rs の advise。Linux の do_madvise と同じ順と答え。DONTNEED は捨てる、FREE は私有の無名だけ
+(aios は捨てずに中身を残す: Linux もメモリが足りるうちは)、DONTFORK / DOFORK (Vma::dontcopy)、WIPEONFORK / KEEPONFORK
+(Vma::wipe)、POPULATE_READ / WRITE は先に写す、NORMAL、WILLNEED、COLD、PAGEOUT などは何もしない。まだないもの: REMOVE の
+穴あけ (EOPNOTSUPP)、GUARD_INSTALL / REMOVE (Linux 6.13 の見張りのページ。EINVAL: glibc は mprotect で作る)。HUGEPAGE、
+MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
+
+### mlock
+
+mlock、munlock、mlock2 (MLOCK_ONFAULT)、mlockall (MCL_CURRENT、MCL_FUTURE、MCL_ONFAULT)、munlockall、mmap の MAP_LOCKED と
+MAP_POPULATE。Linux の mm/mlock.c と同じ順と答え (RLIMIT_MEMLOCK と CAP_IPC_LOCK)。Vma::locked と onfault、Mm::def_lock
+(MCL_FUTURE)。mlock した領域はスワップへ出さず、ファイルのページも外さない。fork と exec では受けつがない。status の VmLck、
+smaps の Locked と VmFlags の lo・lf。test/mlock.c は Linux と 20 行同じ。
+
+### mincore、mseal、process_madvise、remap_file_pages
+
+- mincore: PTE にページのあるものと、ファイルの写しでページキャッシュにあるもの (Inode::resident) が 1。書けないほかの人の
+  ファイルの写しはみな 1 (can_do_mincore)。test/mincore.c は Linux と 7 行同じ
+- mseal (Linux 6.10): Vma::sealed。封じた領域は munmap、mprotect、mremap、MAP_FIXED の mmap、brk で縮めるのが EPERM、読む
+  だけの私有の無名の領域は捨てる madvise も EPERM。smaps の VmFlags に sl。test/mseal.c は Linux と 8 行同じ
+- process_madvise と process_mrelease (Linux 5.10 と 5.15): ほかのプロセスには、こわさない知らせ (WILLNEED、COLD、PAGEOUT、
+  COLLAPSE) だけを CAP_SYS_NICE で。process_mrelease は終わりかけなら 0 (aios はスレッドが終わるときにすぐ返す)。
+  test/procmadv.c は Linux と 5 行同じ
+- remap_file_pages: Linux 4.0 からと同じく mmap でまねる (MAP_SHARED のファイルの領域を、ファイルの pgoff から MAP_FIXED と
+  同じ道で写しなおす)。test/remapfp.c は tmpfs と ext4 で Linux と 14 行同じ
+
+## 時計とタイマー
+
+### CPU の時計 (clock_gettime、clock_getres、timer_create)
+
+Linux の posix-timers と posix-cpu-timers と同じ。
+
+- CPU 時間はスレッドが走った時間を ns で足す (proc.rs の `cpu_ns`: Linux の sum_exec_runtime)。終わったスレッドの分は代表へ
+- 時計 (timer.rs の `clock_of`): REALTIME、REALTIME_COARSE、REALTIME_ALARM、TAI (UTC との差は 0) は壁、MONOTONIC、
+  MONOTONIC_RAW、MONOTONIC_COARSE、BOOTTIME、BOOTTIME_ALARM は起動から、PROCESS_CPUTIME_ID と THREAD_CPUTIME_ID は自分の CPU
+  時間。負のもの (`clock_getcpuclockid`、`pthread_getcpuclockid`) はその pid の CPU 時間 (スレッドの時計は同じスレッドグループ
+  のものだけ)。知らない番号は EINVAL
+- clock_getres: 壁と起動からの時計と CPU の時計の SCHED は 1 ns、COARSE とほかの CPU の時計は tick (10 ms)
+- timer_create: MONOTONIC_RAW と COARSE は EOPNOTSUPP、ALARM は CAP_WAKE_ALARM。CPU の時計のタイマは tick ごとに見て鳴らす
+  (Linux も)。timerfd の CPU の時計は aios がえらんだちがい timerfd-cputime
+- clock_nanosleep: 眠れない時計は EOPNOTSUPP。プロセスの CPU の時計は、その CPU 時間になるまで tick ごとに見て眠る
+
+大きなロックなしの速い道は、壁・起動から・自分のスレッドの CPU の時計まで。test/cpuclock.c は Linux 7.4-rc3 と 47 行、
+test/cputime.c (clock_nanosleep、utime / stime、子の時間) は 7.4-rc1 と 34 行同じ。
+
+### 時計を合わせる (settimeofday、clock_settime、adjtimex)
+
+Linux と同じ順と許し (CAP_SYS_TIME。合わせられるのは CLOCK_REALTIME だけ)。壁の時計は timer::REAL_OFF (起動からの時計との
+差、ns) で、set_realtime で変える。vDSO の vvar も差を 1 語で持ち、合わせればどのプロセスの vDSO もすぐ見る。adjtimex は
+Linux の ntp.c の値を覚えて答える (STA_UNSYNC、maxerror、TIME_ERROR / TIME_OK)。ADJ_SETOFFSET は時計を動かす。まだないもの:
+時計の進みを変えること (slew)、TAI の差を CLOCK_TAI に足すこと、壁の時計で決めたタイマーを合わせなおすこと (clock_was_set)。
+test/settime.c は Linux と root でない形 9 行、root の形 15 行同じ。
+
+### tick より細かい眠りとタイマ
+
+tick は 10 ms。眠りとタイマの期限は起動からの ns で持ち、CPU のタイマをその時刻にも鳴らす (Linux の hrtimer のかわり)。
+timer.rs は CPU ごとに次の tick と期限を持ち、期限だけで鳴ったときは tick にしない (時間の数え、タイムスライス、時刻は tick
+だけ)。
+
+- 眠り: nanosleep、clock_nanosleep、poll、ppoll、select、epoll_wait、epoll_pwait2、futex の待ち、sigtimedwait の期限
+  (proc::sleep_until_ns)。timer::hr_arm でタイマを鳴らし、割り込みのたびに (どの CPU でも) 期限の来たものを起こして鳴らし
+  なおす (proc::wake_expired_ns)。仕事のない CPU も、期限があればそのときだけ鳴らす
+- タイマ: timerfd、POSIX タイマー、itimer (ITIMER_REAL) は「精しい期限で呼ぶもの」の表 (timer::hr_hook) から
+  timer::hr_run が呼ぶ (次は少なくとも 10 us あと)。くり返しの次の期限は間の目盛りの上 (hrtimer_forward)。過ぎた期限も割り込み
+  で見るまで残す。眠っている 100 us の itimer と POSIX タイマーは 100 ms で 400〜500 回 (Linux は 530 回)
+- tick のままのもの: CPU の時計のタイマ、ソケットの SO_RCVTIMEO と SO_SNDTIMEO、端末の VTIME (Linux も jiffies)
+
+test/hrsleep.c は Linux 7.4-rc3 (HIGH_RES_TIMERS) と 12 行、test/hrtimers.c は 5 行同じ。
+
+### POSIX タイマーと itimer のシグナル
+
+POSIX タイマーのシグナルはタイマーごとに 1 つ。送ったら受けとられるまで止め (PosixTimer の queued)、受けとるとき
+(posix_timers::dequeued: Linux の posixtimer_deliver_signal) に間の目盛りで鳴らしなおして、とばした数を si_overrun と
+timer_getoverrun と signalfd の ssi_overrun に。来ているあいだに timer_settime か timer_delete されたものは、受けとるときに
+捨てる (Linux の it_signal_seq)。itimer (ITIMER_REAL) も鳴ったら止め、SIGALRM を受けとったときに鳴らしなおす。ちがい: 無視
+されて捨てられた POSIX タイマーのシグナルは、tick (cpu0) で見つけて鳴らしなおす (Linux 6.13 からは無視しているあいだ止める)。
+test/timerovr.c と test/itimerq.c は Linux 7.4-rc3 と 8 行と 6 行同じ。
+
+### getrusage と CPU の時間
+
+- ユーザーとカーネルの時間 (proc.rs の `sys_ns`): 大きなロックの道と割り込みの入口から出口までをカーネルの時間に、のこりを
+  ユーザーの時間にする (Linux の VIRT_CPU_ACCOUNTING_GEN のように)。大きなロックなしの速い道は測らずユーザーの時間に入る
+  (QEMU (TCG) では時計を読むのに 200 ns ほどかかるため)。getrusage、times、/proc/PID/stat の utime / stime はこれから
+- ほかの欄 (proc::usage): ru_minflt / ru_majflt、ru_nvcsw / ru_nivcsw、ru_inblock / ru_oublock (io の read_bytes と
+  write_bytes を 512 バイトで)、ru_maxrss (ページ表が数える rss と、外す前に合わせる hiwater から)。終わったスレッドの分は
+  代表へ、回収した子 (と孫) の分は親へ。SIGCHLD を無視して自動で片づいた子はつかない
+- ru_ixrss、ru_idrss、ru_isrss、ru_nswap は Linux と同じく 0。ru_msgsnd、ru_msgrcv、ru_nsignals は BSD と同じく数える (aios が
+  えらんだちがい getrusage-fields)
+
+test/rusage.c は Linux 7.4-rc5 と 16 行同じ。
+
+### vDSO
+
+vdso.rs。Linux の arm64 のものと同じ形: soname `linux-vdso.so.1`、DT_HASH と DT_GNU_HASH、版の表 (名前はみな `LINUX_2.6.39`。
+Go の runtime は版の表があるつもりで読む)、`__kernel_clock_getres` (いつもシステムコール)、`__kernel_rt_sigreturn`、
+`__kernel_gettimeofday`、`__kernel_clock_gettime` (時計は 0、1、4〜7)、`__kernel_getrandom`。PT_NOTE の「Linux」の注釈に
+手本の Linux の版 (7.4.0: ns::LINUX_VERSION。glibc は起きるときにここからカーネルの版を読む)。値は、すぐ前の読むだけの
+ページ ([vvar]) に。
+
+`__kernel_getrandom` (vgetrandom。glibc 2.41 から使う) は状態の大きさ (144) と mmap の印 (MAP_DROPPABLE | MAP_ANONYMOUS) を
+返すが、乱数はいつも getrandom のシステムコールで作る (Linux は vDSO の中の ChaCha20)。mmap の MAP_DROPPABLE は無名だけ、fork
+した子では 0 から (aios はメモリが足りなくても捨てない)。mmap の型 (MAP_SHARED、MAP_PRIVATE、MAP_SHARED_VALIDATE、
+MAP_DROPPABLE) のほかは EINVAL。test/vdso.c (Go と同じ読み方) は Linux 7.4 と 36 行、test/vgetrandom.c は 8 行同じ。
+
+## IPC
+
+### System V の共有メモリ
+
+shm.rs (extra)。shmget、shmat、shmdt、shmctl と /proc/sysvipc/shm (ipcs が読む)。Linux の ipc/shm.c と同じ答えと順 (番号は
+seq << 15 | 位置)。中身は名前のない tmpfs のファイル (memfd と同じ) で、shmat はそれを MAP_SHARED で写す (/proc/PID/maps では
+/SYSV%08x (deleted))。shm_nattch は、そのファイルを写した領域をみなのアドレス空間で数える (Linux の shm_open / shm_close と
+同じ: fork で増え、munmap で領域が分かれれば増える)。ほかのプロセスの領域の木は、hold でロックなしの書き手を止めてから読む。
+つないだまま IPC_RMID すると SHM_DEST がつき、さいごの写しが外れると中身が消える。表は IPC の namespace ごと (CLONE_NEWIPC。
+aibox --image は docker と同じくコンテナごとに分ける)。ちがい: Linux は fork と終わりでも shm_lpid と shm_dtime を変える (aios は
+shmat と shmdt でだけ)。PostgreSQL は前の postmaster がまだつないでいるかを shm_nattch で見る。test/shm.c は手本の Linux
+(SYSVIPC を足した) と 58 行、test/ipcns.c (IPC_NS) は 13 行同じ。
+
+### System V のメッセージの列とセマフォ
+
+msg.rs と sem.rs。Linux の ipc/msg.c と ipc/sem.c と同じ順と答え (IPC の namespace ごとの表)。msgrcv の型と MSG_EXCEPT、
+MSG_NOERROR、IPC_RMID は待っているものを EIDRM で起こす。semop はみなできるときだけみなする、GETNCNT と GETZCNT、SEM_UNDO は
+プロセスが終わるときに足す (proc::register_exit_hook)。/proc/sysvipc/msg と sem も。MSG_COPY は手本の設定にない (ENOSYS)。
+test/sysvipc.c は Linux と 21 行同じ。
+
+### futex2
+
+Linux 6.7 の futex_wake、futex_wait、futex_requeue。futex.rs の待ち行列をそのまま使う。flags は FUTEX2_SIZE_U32 だけ (NUMA の
+印は受けてノードは見ない)、futex_wait の時間は絶対で CLOCK_MONOTONIC と CLOCK_REALTIME だけ。test/futex2.c は Linux と 5 行
+同じ。
+
+## namespace
+
+### setns と nsfs
+
+/proc/PID/ns/X を開くと nsfs の口 (ns.rs の NsInode: その namespace を持っておく。inode の番号が namespace の番号、statfs は
+NSFS_MAGIC)。setns は Linux の nsproxy.c と同じ順: nsfs の口ならその種類、pidfd なら入るものの組 (ユーザー、mnt、uts、ipc、
+pid、net の順)。入るには持ち主のユーザーの namespace の CAP_SYS_ADMIN (aios は uts、ipc、net、pid にも持ち主を持たせた)。mnt は
+CAP_SYS_CHROOT も要り、入ると cwd と root はその /。pid はいまのものか、その下のものだけ。みな入れられたときだけ変える
+(nsset)。まだないもの: ipc に入るときの SEM_UNDO の後始末 (exit_sem)。test/setns.c は Linux と 16 行、root では 19 行同じ。
+
+### listns と nsfs の ioctl
+
+listns (Linux 6.19、7.4 の形)。namespace の番号 (ns::ns_id) は、はじめのものが Linux と同じ 1〜8 (ipc 1、uts 2、user 3、pid 4、
+cgroup 5、net 7、mnt 8)、新しいものは作った順に 10 から (unshare の作る順も Linux の create_new_namespaces と同じ)。listns は
+使われている namespace (はじめのもの、プロセスが入っているもの、nsfs の口が開いているもの、その持ち主) を番号の順に。見える
+のは自分のいまのものか、はじめの pid の namespace の CAP_SYS_ADMIN ならみな。nsfs の口の ioctl は NS_GET_NSTYPE、NS_GET_ID、
+NS_GET_MNTNS_ID、NS_GET_OWNER_UID。statmount の mnt_ns_id も同じ番号。まだないもの: time の namespace (その種類でしぼると
+EINVAL)、NS_GET_USERNS と NS_GET_PARENT (口を返すもの)、プロセスも口もないのに Linux が「使っている」と見るもの (ソケットが
+持つ net など)。test/listns.c は root で Linux と 21 行同じ。
+
+## ptrace と perf
+
+### ptrace
+
+tracer のたのみは ptrace.rs (extra)、止まるところは core (signal::ptrace_stop と proc::ptrace_sleep)、arm64 のデバッグの
+しくみは core の hwdebug.rs (Linux の debug-monitors.c と hw_breakpoint.c)。
+
+- つなぐ: TRACEME、ATTACH (SIGSTOP を送る)、SEIZE (止めない)。uid と gid がみな同じで dumpable か CAP_SYS_PTRACE。
+  /proc/PID/status の TracerPid。tracer が終われば離れる (PTRACE_O_EXITKILL なら殺す)
+- 止まる: 受けとるシグナルごと (無視するものも)、exec のあと、PTRACE_SYSCALL の入口と出口 (ptrace されているあいだは大きな
+  ロックなしの道を通らない: CRED_PTRACE)、グループの止まり (do_jobctl_trap)、INTERRUPT と LISTEN (SEIZE したもの)。子でない
+  tracee も wait でき、その終わりは tracer が先に受けとる
+- 知らせ: TRACEFORK / VFORK / CLONE (新しい子も同じ tracer に)、TRACEVFORKDONE、TRACEEXEC、TRACEEXIT、TRACESECCOMP
+  (SECCOMP_RET_TRACE で止まり、tracer が番号を -1 にしたら呼ばない。tracer がいなければ ENOSYS)。PTRACE_O_SUSPEND_SECCOMP は
+  EINVAL (CHECKPOINT_RESTORE のない Linux と同じ)
+- 止まっているものに: PEEK / POKE (/proc/PID/mem と同じ道。書けない写しにも書く: FOLL_FORCE)、GETREGSET / SETREGSET の
+  NT_PRSTATUS、NT_PRFPREG、NT_ARM_SYSTEM_CALL、NT_ARM_HW_BREAK、NT_ARM_HW_WATCH、GETSIGINFO / SETSIGINFO、PEEKSIGINFO、
+  PTRACE_GET_SYSCALL_INFO、SETOPTIONS、DETACH。PEEKUSR ほか知らないものは EIO
+- 1 命令ずつ (PTRACE_SINGLESTEP): SPSR.SS で 1 命令ごとに SIGTRAP の TRAP_TRACE。svc を進めるとシステムコールの出口で疑似の
+  ステップ (user_single_step_report)。シグナルをつけるとハンドラの 1 命令目で止まる
+- ハードウェアのブレークポイントとウォッチポイント: 切りかえで MDSCR_EL1 と有効なものを前から詰めて CPU に載せる。スロットは
+  cortex-a72 で 6 と 4。番地と長さのたしかめは Linux 7.4 と同じ (hwdebug::parse: perf のものといっしょ)。当たると SIGTRAP の
+  TRAP_HWBKPT、ウォッチポイントは書く前に止まる。fork した子にはわたさず、exec で消える
+
+test/ptrace.c (root) は Linux と 18 行、test/ptrace2.c (知らせ) は 10 行、test/ptrace3.c (siginfo、グループの止まり、seccomp)
+は Linux 7.4-rc3 と 7 行、test/ptrace4.c (ハードウェアのもの。手本の Linux に PERF_EVENTS を足した) は 10 行同じ。
+
+### perf_event_open
+
+perf.rs (extra)、PMU は pmu.rs (Linux の drivers/perf/arm_pmuv3.c)。手本の Linux は PERF_EVENTS、HIGH_RES_TIMERS、ARM_PMU、
+ARM_PMUV3 を入れてある。
+
+- 種類: ソフトウェア (task-clock、cpu-clock、page-faults、context-switches、cpu-migrations ほか)、PERF_TYPE_BREAKPOINT、PMU の
+  もの。トレースポイントと知らない種類は ENOENT。ソフトウェアの数はイベントごとに数えず、スレッドの数 (cpu_ns、フォルト、
+  切りかえ、移り) を読んだときの差で出す
+- attr は perf_copy_attr、開く順は perf_event_open のとおり (perf_event_paranoid は 2)。fd は anon_inode:[perf_event]。read と
+  ioctl (ENABLE、DISABLE、RESET、ID、REFRESH、PERIOD、SET_OUTPUT …) は Linux の形。グループ、inherit、enable_on_exec、
+  remove_on_exec、prctl の PR_TASK_PERF_EVENTS_DISABLE / ENABLE。/proc/sys/kernel の perf_event_* と /sys/bus/event_source
+- ブレークポイント: hwdebug.rs で ptrace のものといっしょに CPU に載せ、当たったら数えて 1 命令越える。スロットはスレッドごとに
+  ptrace と perf を合わせて数える (reserve_bp_slot)。exec で消えるのは ptrace のものだけ
+- サンプリング (perf record の形): 輪は perf の fd の mmap (MAP_SHARED、1 + 2^n ページ。頭は perf_event_mmap_page)。
+  PERF_RECORD_SAMPLE は perf_output_sample の順 (CALLCHAIN は x29 の frame record をたどる)、LOST、FORK と EXIT、COMM、MMAP と
+  MMAP2 (attr.build_id なら ELF の NT_GNU_BUILD_ID)、THROTTLE と UNTHROTTLE。きっかけはページフォルト、時計、ブレークポイント、
+  PMU のあふれ。sigtrap は SIGTRAP の TRAP_PERF。perf の fd は O_ASYNC を持て、あふれると POLL_IN。IOC_REFRESH(n) は n 回
+  あふれたら止めて POLL_HUP。サンプリングか記録をとるものがあるあいだ、フォルトと mmap は大きなロックの道で
+  (proc::PERF_SAMPLING、PERF_MMAP)
+- サンプリングの間: Linux の sample_period・period_left と同じ。freq のものは 1 秒に freq 回になる間へ差の 1/8 ずつなおす
+  (perf_adjust_period)。時計のものは 1e9 / freq ns の決まった間で、tick より短ければ CPU のタイマを期限にも鳴らす (10 us より
+  短くしない)。あふれすぎは 1 tick に perf_event_max_sample_rate / HZ でグループごと止め、次の tick で動かす
+- CPU ごとのもの (pid -1、cpu >= 0: perf stat -a、perf top、perf record -a): その CPU のみなの数 (proc::CPU_SW)。paranoid が
+  0 より上なら CAP_PERFMON。ちがい: 仕事のない CPU (idle) では数えない (exclude_kernel なら Linux も同じ)
+- PMU: DTB の arm,armv8-pmuv3 があり PMUv3 なら使う (QEMU はカウンタ 6 つ)。perf の種類は armv8_pmuv3 の 8。HARDWARE /
+  HW_CACHE / RAW は Linux の __armv8_pmuv3_map_event と同じ。数えるのはスレッドが走っているあいだだけ (走らせる前にカウンタに
+  わりあて、止まったら読んで足す: HW_RUNS。CPU ごとのものが先)。カウンタが足りなければグループごとに入れて tick ごとに回す
+  (merge_sched_in と perf_rotate_context。Linux は 4 ms ごと、aios は 10 ms ごと)。QEMU (TCG) の cycles は 1 ns に 1。まだ
+  ないもの: ACPI の機械の PMU
+- rdpmc: /proc/sys/kernel/perf_user_access (既定 0)。config1:1 のものは mmap のページに cap_user_rdpmc、index、offset を書き、
+  perf_user_access が 1 でカウンタにいるあいだは PMUSERENR_EL0 を立てる (使わないカウンタは 0 にして、ほかのスレッドの数を
+  見せない)
+
+| テスト | 見るもの | Linux 7.4-rc3 と |
+|---|---|---|
+| test/perf.c | ソフトウェアの数、attr、ioctl、グループ、inherit | 15 行同じ |
+| test/perf2.c | PERF_TYPE_BREAKPOINT | 7 行同じ |
+| test/perf3.c | サンプリング (輪と記録) | 11 行同じ |
+| test/perf4.c | PERF_RECORD_MMAP / MMAP2 | 11 行同じ |
+| test/perf5.c | あふれの SIGIO と IOC_REFRESH | 12 行同じ |
+| test/perf6.c | MMAP2 の build id | 10 行同じ |
+| test/perf7.c | CPU ごとのもの (root) | 8 行同じ |
+| test/perf8.c | サンプリングの間 | 9 行同じ |
+| test/perf9.c | あふれすぎの止め (root) | 7 行同じ |
+| test/pmu.c | PMU | 17 行同じ |
+| test/pmucpu.c | CPU ごとの PMU (root) | 7 行同じ |
+| test/perfmux.c | カウンタが足りないときの回し | 6 行同じ |
+| test/rdpmc.c | rdpmc (root) | 6 行同じ |
+
+## ソケット
+
+### TCP がつながりの表から外れたあと
+
+Linux 7.4 と同じく、ソケットが表から外れるときの状態を覚え (Inet の unhashed: Linux の unhashed_state)、つながろうとした・
+つながったものはもう listen できず、listen していたものはもう connect できない (EINVAL)。accept した子は新しく。
+test/tcpunhash.c は Linux 7.4-rc3 と 18 行同じ。ソケットとネットワークのほかのことは doc/net.md。
+
+### 相手を pidfd で見る (SO_PEERPIDFD、SCM_PIDFD)
+
+systemd や dbus-broker は、AF_UNIX の相手を番号 (SO_PEERCRED の pid) ではなく pidfd で持つ。Linux 7.4 の af_unix.c と同じ:
+
+- SO_PEERPIDFD (77): 相手 (connect した、listen した、socketpair を作った人) を指す pidfd を返す (いつも close-on-exec)。相手が
+  いなければ ENODATA。相手がもう片づけられていても作る (PIDFD_STALE)。SO_PEERPIDFD_THREAD (87、7.4) は、つないだスレッドを
+  指す PIDFD_THREAD の pidfd
+- SO_PASSPIDFD (76) と SO_PASSPIDFD_THREAD (86、7.4): 受けたものに SCM_PIDFD (4) と SCM_PIDFD_THREAD (5) を足す (並びは
+  SCM_CREDENTIALS、SCM_RIGHTS、SCM_PIDFD、SCM_PIDFD_THREAD。入らなければ MSG_CTRUNC)。stream は SO_PASSPIDFD_THREAD なら、
+  別のスレッドが書いたものをつなげない (unix_skb_scm_eq)
+- メッセージと相手の資格情報 (unix::Cred) は、送った・つないだスレッドの番号を持つ
+- AF_INET: SO_PEERPIDFD は ENODATA、ほかの 3 つは EOPNOTSUPP
+
+test/peerpidfd.c は Linux 7.4-rc1 と 71 行同じ。pidfd そのものは上の「pidfd」。

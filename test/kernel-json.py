@@ -8,7 +8,7 @@
 # core / extra / quirk は、kernel.json の名前をその順に並べたもの。off (起動の引数 aios.off= で切れるものと、切るとどうなるか) の
 # あるものは src/parts.rs の NAMES (と enum Part の順) と同じ。bench (速さを測るもの) はあるファイルで、prof の区間の名前は
 # part:what (part は kernel.json の名前。/proc/ai/prof が part ごとに足す)
-# aios がえらんだちがい (Linux とちがうふるまいを、えらんでとったもの): test/sysdiff.c の chosen の名前は、doc/aios.md の
+# aios がえらんだちがい (Linux とちがうふるまいを、えらんでとったもの): test/sysdiff.c の chosen の名前は、doc/linux.md の
 # 表と、カーネルのソースの「aios がえらんだちがい (名前)」にもあること (Linux に合わせようとして消さないように)。
 # その手前の候補の一覧 (doc/better.json) の形と、移したものが残っていないこと
 # 終わりの番号はくいちがいの数。おしまいに数と、core が extra を使っているところ (いまはまだ多い。減らしていく。
@@ -123,7 +123,7 @@ for t in ("core", "extra", "quirk"):
         lost, more = [n for n in want if n not in got], [n for n in got if n not in want]
         err(".aios.json kernel.%s is not the %s names of kernel.json in order (missing %s, not in kernel.json %s)" % (t, t, lost, more))
 
-# aios がえらんだちがい: ロボット (test/sysdiff.c の chosen)、doc/aios.md の表、カーネルのソースの印がそろっているか
+# aios がえらんだちがい: ロボット (test/sysdiff.c の chosen)、doc/linux.md の表、カーネルのソースの印がそろっているか
 top = os.path.join(root, "..")
 with open(os.path.join(top, "test", "sysdiff.c"), encoding="utf-8") as f:
     robot = f.read()
@@ -133,28 +133,28 @@ if not chosen:
     err("test/sysdiff.c: no chosen list")
 m = re.search(r"\} linux_bugs\[\] = \{(.*?)\n\};", robot, re.S)
 linux_bugs = re.findall(r'\{"([a-z0-9-]+)", "', m.group(1)) if m else []
-with open(os.path.join(top, "doc", "aios.md"), encoding="utf-8") as f:
+with open(os.path.join(top, "doc", "linux.md"), encoding="utf-8") as f:
     doc = f.read()
 # 見出しからつぎの見出しまでの表の名前
 def names(heading):
     table = doc.split(heading, 1)[-1].split("\n#", 1)[0]
     return set(re.findall(r"^\| ([a-z0-9-]+) \|", table, re.M))
-in_doc = names("#### aios がえらんだちがい")
+in_doc = names("## aios がえらんだちがい\n")
 marked = {n for s in text.values() for n in re.findall(r"aios がえらんだちがい \(([a-z0-9-]+)\)", s)}
 for n in chosen:
     if n not in in_doc:
-        err("chosen %s (test/sysdiff.c) is not in the table of doc/aios.md (aios がえらんだちがい)" % n)
+        err("chosen %s (test/sysdiff.c) is not in the table of doc/linux.md (aios がえらんだちがい)" % n)
     if n not in marked:
         err("chosen %s (test/sysdiff.c) has no 「aios がえらんだちがい (%s)」 in kernel/src" % (n, n))
 for n in sorted((in_doc | marked) - set(chosen)):
-    err("chosen %s is in doc/aios.md or kernel/src but not in test/sysdiff.c (the robot would not check it)" % n)
-# 手本の Linux のまちがい (test/sysdiff.c の linux_bugs) も、doc/aios.md の表とそろっているか
-bugs_doc = names("#### 手本の Linux のまちがい")
+    err("chosen %s is in doc/linux.md or kernel/src but not in test/sysdiff.c (the robot would not check it)" % n)
+# 手本の Linux のまちがい (test/sysdiff.c の linux_bugs) も、doc/linux.md の表とそろっているか
+bugs_doc = names("## 手本の Linux のまちがい\n")
 for n in linux_bugs:
     if n not in bugs_doc:
-        err("linux bug %s (test/sysdiff.c) is not in the table of doc/aios.md (手本の Linux のまちがい)" % n)
+        err("linux bug %s (test/sysdiff.c) is not in the table of doc/linux.md (手本の Linux のまちがい)" % n)
 for n in sorted(bugs_doc - set(linux_bugs)):
-    err("linux bug %s is in doc/aios.md but not in test/sysdiff.c (the robot would not correct it)" % n)
+    err("linux bug %s is in doc/linux.md but not in test/sysdiff.c (the robot would not correct it)" % n)
 
 # Linux よりよくする候補 (doc/better.json、移行リスト): 1 行 1 つ。status は idea (候補) → seen (Linux と aios で動かして
 # たしかめた) → doing → (えらんだちがいへ移したら、chosen に足して行を消す)。wait は Linux の次の版を待つもの、keep は

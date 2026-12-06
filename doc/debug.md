@@ -1,0 +1,79 @@
+# 調べる道具 (/proc/ai、aiwatch、メモリこわれ)
+
+止まった・遅い・こわれたものを調べる道具: カーネルの中の様子 (/proc/ai)、カーネルの見張り (aiwatch)、メモリこわれを見
+つける poison ととりおき。速さを測る道具 (bench、/proc/ai/prof、/proc/bkl、lockbench) は doc/perf.md の「測る」。
+
+## カーネルの中を見る (/proc/ai)
+
+AI が読むので、どれも 1 行 1 つの JSON。読み書きできるのは root と wheel の人だけ (aibox の中でも。`aibox --root` の中
+は不可)。pid はいつも本当の番号。
+
+| ファイル | 中身 |
+|---|---|
+| `/proc/ai/threads` | すべてのスレッド: 状態、最後のシステムコール、走った回数。眠っていれば `slept_s` (眠りつづけている秒) と `wait`: futex (アドレス、待つ値、いまの値) / poll (見張っている fd) / chan |
+| `/proc/ai/fd/PID` | そのプロセスの fd: 何か、読める・書ける・閉じた、読まれずに残っているもの (`pending`) |
+| `/proc/ai/stack/TID` | スレッドのレジスタ、スタック (sp から 64 KiB まで)、ファイルを写している地図 |
+| `/proc/ai/bkl` | `/proc/bkl` と同じ大きなロックの統計 (doc/perf.md の「/proc/bkl (大きなロックの統計)」) |
+| `/proc/ai/kernel` | kernel/kernel.json そのもの。だれでも読める (doc/kernel.md の「カーネルの地図 (kernel/kernel.json)」) |
+| `/proc/ai/mem` | メモリの中 (aish の `mem`): RAM の全部と空き (`min_free` を切ると取りもどす。`blocks` は空きの 2^k ページのかたまりの k ごとの数、`hot` はまだまとめていない 1 枚ずつのもの)、カーネルのヒープとスタック、ページキャッシュ (ファイルごとのページの数、多い順)、MAP_SHARED の書いたページ、tmpfs、スワップ、ページフォルト、メモリを多く使っているプロセス。数はページ (4 KiB) かバイト |
+| `/proc/ai/fs` | ファイルシステムの中 (aish の `fs`): マウントごと (ext4: ブロックキャッシュ、まだ書いていないメタデータと中身、書き出した回数 (眠って書いた `slept_flushes`、飛ばした `skipped_flushes`)、ジャーナル、inode と名前の覚え、片づけ待ち、空き。tmpfs: ページ)、パスの覚え、開いているファイルの数、区画ごとのディスクの読み書き |
+| `/proc/ai/fail` | わざとしくじらせる決まり (フォルト注入。aish の `fail`)。`ctl` に `fail pid N\|name NAME sys NR\|all ERRNO [TIMES]` でそのプロセスのシステムコールを動かさずに -ERRNO に、`heap [TIMES]` でカーネルのヒープの alloc を、`page [TIMES]` で物理ページを取れないことに (既定 1 回)。`fail off` でやめる。読むと決まりと、残り (`left`) と効いた数 (`hits`)。プログラムが ENOMEM や EIO にどう耐えるかと、カーネルの「取れなかった」道を確かめる: page ならそのプロセスが out of memory で殺されてカーネルは続く。heap は耐えるところ (read の入れ物など) ならそのシステムコールが ENOMEM。`oom [TIMES]` は耐えないところで、予備から渡って次のシステムコールで oom がいちばん大きなプロセスを殺す (`-snapshot` の VM で。doc/kernel.md の「ヒープが足りないとき (足す、捨てる、ENOMEM、予備と oom)」) |
+| `/proc/ai/parts` | 切れるところ (kernel.json の `off` のあるもの) の `off` と `runtime` (動かしたまま変えられるか)。だれでも読める。`ctl` の `part NAME off\|on` で、システムコールと quirk は動かしたまま切る・入れる (aish の `part`)。起動のときに起こす装置と aiproc は `aios.off=` だけ (doc/kernel.md の「カーネルの砂場 (aios.off= と aish の box)」) |
+| `/proc/ai/trace` | カーネルの中の出来事の記録 (aish の `trace`)。`ctl` に `trace on [NAME]` で始め (NAME があればその名前で始まるプロセスのシステムコールとフォルトだけ。切りかえ・眠り・起こし・割り込み・ディスクはみな)、`trace off` で止め、`trace clear` で空に。8192 こまでの輪。はじめの行が様子 (`dropped`、`names`: tid → 名前 など)、あとは 1 行 1 つ: `t` (起動からの ns)、`c` (CPU)、`p` (tid)、`k` (`sys` `ret` `switch` `sleep` `wake` `irq` `blk` `blkdone` `fault` `exec` `exit`)。名前の絞りに合うかはスレッドごとに覚え (Proc::trace_mark)、絞りを変えたときと名前が変わったとき (exec、PR_SET_NAME) に版を進める (大きなロックなしの道からプロセスの表をなめないように) |
+| `/proc/ai/why` | しくじったわけ (why.rs (core) が書き、whylog.rs (extra) がためる。aios だけのもの)。システムコールが errno を返したとき、errno もふるまいも変えずに、なぜかを残す: パスのどこで止まったか (`missing`、`not_dir`、`loop`、`name_too_long`、パスの覚えの「ない」は `missing_cached`)、足りなかった許し (`perm`: ほしかった r/w/x、mode と持ち主、呼んだ人の uid と gid、答えを決めた組)、seccomp、landlock (足りなかった権利)、`fail`、切ったところ、aios にないシステムコール、`not_link`、`bad_fd`、EINVAL は断ったソースの場所 (`where`)。パスを知らないところでは、プログラムがたのんだパス (`asked`)。1 行 1 つで新しい順 (`pid` `comm` `syscall` `errno` `path` `why` (人と AI が読む 1 文) など)。さがしもの (`probe`: stat のなかまの ENOENT と ENOTDIR、ioctl の ENOTTY、readlink の EINVAL、fcntl と close の EBADF、getxattr の ENODATA) は別の輪 (256 こずつ)。EAGAIN、EINTR、ETIMEDOUT は入れない。root と wheel でない人には自分のものだけ。aish は対話でコマンドが 0 でなく終わると (シグナルのぞく)、そのわけを 1 行出す。`why` でみな (`why -a` は残っているものみな) |
+| `/proc/ai/prof` | カーネルの中の区間ごとの回数と時間 (ctl の `prof on` から `prof off` まで。doc/perf.md の「/proc/ai/prof」) |
+| `/proc/ai/ctl` | 書くスイッチ (root:wheel の 0664): `kick PID` (futex で眠っているスレッドをみな起こす。起こしが消えたのか、だれも起こしていないのかを見分ける)、`raw TID` (レジスタとスタックを kmsg に)、`pcmiss on\|off`、`strace NAME`、`bkl reset`、`bkl selftest` (doc/kernel.md の「だれが守るか (kernel/src/cell.rs)」)、`heap trace on\|off`、`heap check` / `page check` (ヒープ・物理ページの空きの決まりを確かめて kmsg に)、`heap hog N`、`page cycle` (空きの物理ページをみな取って返す)、`heap poison on\|off`、`heap quarantine SIZE`、`page poison on\|off` (下の「メモリこわれを調べる道具」)、`prof on\|off`、`lockbench` (ロックなどの 1 回の時間を kmsg に)。`trace`、`part`、`fail` は上のそれぞれの行 |
+
+Claude は aish-sys の `threads` (絞りこみと fd の中身つき)、`hang` (なぜ止まっているかの見立て: 長く眠っているスレッド
+と待っているもの、残っているデータ、kick して眠りなおすか。pid がなければ、みなを起こさずに見てあやしいものだけ)、
+`stack` (呼び出しの並び) で使う。`stack` は `.eh_frame` (DWARF の CFI) でたどり、CFI のないところ (musl の libc) はス
+タックから戻り先 (前の命令が bl / blr の値) を探して、CFI で 3 段つながる sp を当てる (`how`: pc / cfi / lr / scan、つ
+ながらなければ guess)。名前は `.symtab` か `.dynsym`、名前のないもの (strip した libxul など) はその関数のあたりで使っ
+ている文字列 (`strings_near`。adrp + add が指すもの) を手がかりに出す。
+
+## カーネルの見張り (aiwatch)
+
+`aiwatch.service` (root) が 5 秒ごとに `/proc/ai` を見て、カーネルのまちがいや詰まりを見つける。
+
+| kind | 見つけるもの |
+|---|---|
+| `lost_wakeup_poll` | ppoll / select で 10 秒より眠っているのに、待っているもの (読める、書ける、閉じた) がもう来ている (epoll は、エッジトリガーではふつうのことなので見ない) |
+| `lost_wakeup_futex` | futex で 10 秒より眠っているのに、値がもう待つ値でない (変えた人が起こしそこねた) |
+| `wake_storm` | 待つシステムコールで、眠っては起きるのを 1 秒に 300 回より (関係ないものに起こされているか、本当に仕事が多いか) |
+| `bkl_busy` | 大きなロックが 90% より使われている |
+
+どれも 2 回続けて見えたら知らせる (起動のときなど、しばらく本当に忙しいだけのものをのぞく)。記録は
+`/var/log/aiwatch.service.log` (1 行 1 つの JSON、直ったら `resolved`)、いま続いているものは `/run/aiwatch.json`。ス
+レッドのことなら、そのときの `/proc/ai/stack/TID` を `/var/lib/aiwatch/` に残す (64 まで。プロセスが終わっていても
+aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watch` で読む。aish の MCP (`aish --mcp`) は、新しく
+見つかったものをどのツールの答えにも 1 度だけ `[aiwatch] kind: …` の行で添える (AI が aios を触っているあいだに、カー
+ネルで起きていることに気づけるように)。
+
+`/proc/ai` のない (古い) カーネルでは起こさない (`ConditionPathExists`。それでも動けば exit 2 で、起きなおさない)。
+`aiwatch --rescue` は、起こしそこねた futex のスレッドを知らせたあとで起こしなおす。`aiwatch --once` は 3 回見て結果を
+出して終わる (`test/watch.c` でわざと作れる)。
+
+## メモリこわれを調べる道具 (heap / page poison、とりおき)
+
+カーネルのヒープや物理ページが、返したあとに書かれていないかを見る。ふだんは切ってあり、/proc/ai/ctl に書くと入る
+(root で。切っているあいだは、返す・出すたびに atomic を 1 つ読むだけ):
+
+- `heap poison on|off`: 返したブロックを 0x6b で埋め (返したものを読むと 0x6b6b… の番地で落ちる)、72 バイトからのもの
+  には +16 に返した人の呼び出し 6 段と、終わりにしるしを書く。CPU ごとの置き場から出すときに、しるしのあるものが変わっ
+  ていれば `heap: write after free: block … at +N word …; freed by …`
+- `heap quarantine SIZE`: poison のあいだ、中身が SIZE バイトのブロックを返さずにとりおき (2048 こ)、大きなロックを取
+  るとき・放すときに頭の 16 バイトを見る。`heap: quarantine hit at unlock … pid … last syscall … path …` なら、その
+  ロックを持っていたシステムコールが書いた (lock なら、ロックの外で書かれた)。0 で切る
+- `page poison on|off`: 返したページを 0xa5 で埋め、頭に返した人と、しるしを書く。出すときに変わっていれば
+  `kalloc: write after free`、数が 0 のページをさらに put しようとすれば返さずに
+  `kalloc: put of a page with no references`、そのページを先に返した人も (最近返した 4096 のページの記録から)
+
+呼び出しの番地は `aarch64-linux-gnu-addr2line -e build/aish-vm/kernels/work -f -C -i ADDR` で関数に (インラインになっ
+たものは、外の関数になる)。
+
++0 の word が 1 つ減った write after free (たとえば `size 240 at +0 word 0x6b6b6b6b6b6b6b6a`) は、返した Rc の数を、あ
+とでだれかが落として 1 つ減らした形。大きなロックなしの道が Rc の数を変えると出る (Rc の数は atomic でないので、ほかの
+CPU が大きなロックの中で同じ数を変えると片方が消え、まだ持っている人のいるものが返る)。決まり (大きなロックなしの道で
+は Rc を写さない・落とさない) と、それを見る `// [lockless]` の印と test/lockless.py は doc/perf.md の「Rc の数を変え
+ない ([lockless] と test/lockless.py)」。test/rcrace.c (写して外す子と、開いて閉じる子を同じファイルで。vm-ctests.sh
+で 10 秒、tmpfs で) がもどっていないかを見る。

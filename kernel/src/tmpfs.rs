@@ -760,7 +760,7 @@ impl Inode for TmpInode {
         // 場所をとるとき (mode 0) もページは作らない (Linux でも、書くまで穴として読む)。
         // aios がえらんだちがい (zero-range-tmpfs): ZERO_RANGE もできる (ext4 と同じく 0 にして、KEEP_SIZE でなければ
         // 大きくする)。穴をあけてから場所をとるのと同じで、封は先に両方 (書く、大きくする) を見る。Linux の tmpfs は
-        // EOPNOTSUPP で、使う人は穴をあけて場所をとりなおす。doc/aios.md の「aios がえらんだちがい」
+        // EOPNOTSUPP で、使う人は穴をあけて場所をとりなおす。doc/linux.md の「aios がえらんだちがい」
         if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 {
             return Err(-EOPNOTSUPP);
         }

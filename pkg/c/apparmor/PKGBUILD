@@ -1,4 +1,4 @@
-# apparmor: AppArmor の道具 (aios のカーネルの AppArmor: kernel/src/apparmor.rs、doc/aios.md)。静的なバイナリで /opt/c に入る
+# apparmor: AppArmor の道具 (aios のカーネルの AppArmor: kernel/src/apparmor.rs、doc/security.md)。静的なバイナリで /opt/c に入る
 #   apparmor_parser: 文字で書いたプロファイルをバイナリにして /sys/kernel/security/apparmor/.replace などに読ませる
 #     (カーネルが名のること (features) に合う形で。-r で入れかえ、-R で外す、ディレクトリを渡せば中のものをみな)
 #   aa-status (どのプロファイルがどのモードで、どのプロセスにかかっているか)、aa-exec (プロファイルをつけて動かす)、
