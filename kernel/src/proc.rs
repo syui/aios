@@ -2879,8 +2879,8 @@ pub fn register_fork_hook(f: ForkHook) {
 pub struct CpuHooks {
     /// tick ごと: いま走っているスレッドに ns をつけ (cpu.max)、入れものの重み (cpu.weight) をかけた重みを返す
     pub tick: fn(&Proc, u64) -> u32,
-    /// その cgroup のタスクが、cpu.max で止められているか
-    pub throttled: fn(u64) -> bool,
+    /// そのタスクが、cgroup の cpu.max (v1 は cpu.cfs_quota_us) で止められているか
+    pub throttled: fn(&Proc) -> bool,
 }
 static CPU_HOOKS: crate::cell::Early<Option<CpuHooks>> = crate::cell::Early::new(None);
 /// 根でない cpu の入れものがある (なければ tick は nice の重みだけ)
@@ -2894,7 +2894,7 @@ pub fn register_cpu_hooks(h: CpuHooks) {
 
 /// p が cgroup の cpu.max で止められている (pick と runnable_here は選ばない)
 fn cpu_throttled(p: &Proc) -> bool {
-    CPU_THROTTLED.load(core::sync::atomic::Ordering::Relaxed) && CPU_HOOKS.get().is_some_and(|h| (h.throttled)(p.cgroup))
+    CPU_THROTTLED.load(core::sync::atomic::Ordering::Relaxed) && CPU_HOOKS.get().is_some_and(|h| (h.throttled)(p))
 }
 
 /// f に合うスレッドを走らせている CPU に、ゆずらせる (cpu.max で止めた cgroup のもの: EL0 へ戻るときに)

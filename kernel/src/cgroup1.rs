@@ -1,33 +1,37 @@
-// cgroup v1 の名前つきの木 (Linux の kernel/cgroup/cgroup-v1.c: controller のない v1 の階層。systemd の name=systemd や
-// 古いコンテナの道具が使う)。手本の test/linux.config の CGROUPS (v1 の controller は v2 にある: cgroup.rs)
+// cgroup v1 の木 (Linux の kernel/cgroup/cgroup-v1.c): controller のない名前つきの木 (systemd の name=systemd や古い
+// コンテナの道具が使う) と、v2 で使っていない controller (cpu、pids、blkio) を移した木。手本の test/linux.config の CGROUPS
 //
 //   マウント  mount -t cgroup -o none,name=NAME は新しい木、name=NAME (none なし) はある木をかぶせる (なければ EINVAL)。
 //             NAME は [A-Za-z0-9._-] で 63 字まで (空、二度、ほかの字は EINVAL)。none だけ、知らない言葉も EINVAL。
-//             controller (cpu、blkio、pids、all、なにも書かないとき) は v2 にあるままなので EBUSY (Linux は v2 で使って
-//             いなければ v1 へ移す)。新しい木は cgroup の namespace のはじめのものの中だけ (EPERM)。release_agent= は
-//             はじめのユーザーの namespace の CAP_SYS_ADMIN (EINVAL)。ある木をかぶせるときは、名前のほかのオプションを
-//             見ない。木の番号は 1 から (v2 は 0。Linux の idr_alloc_cyclic と同じく使いまわさない)。木ごとに 1 つの
-//             ファイルシステム (同じところに同じ木をもう一度は EBUSY)。statfs は CGROUP_SUPER_MAGIC。mountinfo の終わりの
-//             オプションは noprefix、xattr、cpuset_v2_mode、favordynmods、release_agent=、clone_children (根のもの)、
-//             name= の順 (Linux の cgroup1_show_options)
+//             controller (cpu、blkio、pids。all となにも書かないときはみな) は、同じ組の木があればそれ、名前が同じで組が
+//             ちがえば EBUSY。新しい木は cgroup.rs の v1_bind が v2 から移す (Linux の rebind_subsystems: v2 の子が
+//             使っているか、ほかの v1 の木にあれば EBUSY)。新しい木は cgroup の namespace のはじめのものの中だけ (EPERM)。
+//             release_agent= ははじめのユーザーの namespace の CAP_SYS_ADMIN (EINVAL)。ある木をかぶせるときは、名前と
+//             controller のほかのオプションを見ない。木の番号は 1 から (v2 は 0。Linux の idr_alloc_cyclic と同じく
+//             使いまわさない。移せなかった新しい木も番号を使う)。木ごとに 1 つのファイルシステム (同じところに同じ木を
+//             もう一度は EBUSY)。statfs は CGROUP_SUPER_MAGIC。mountinfo の終わりのオプションは controller、noprefix、
+//             xattr、cpuset_v2_mode、favordynmods、release_agent=、clone_children (根のもの)、name= の順 (Linux の
+//             cgroup1_show_options)
 //   ファイル  根: cgroup.clone_children、cgroup.procs、cgroup.sane_behavior (0)、notify_on_release、release_agent、
 //             tasks。子: cgroup.clone_children、cgroup.procs、notify_on_release、tasks。mkdir の子は親の
 //             notify_on_release と clone_children を受けつぐ。持ち主は作った人 (fsuid)。cgroup.procs と tasks は番号の
 //             小さい順で同じものは 1 つ (Linux の pidlist): cgroup.procs はスレッドのいるプロセス、tasks はスレッド。
 //             notify_on_release と clone_children は kstrtoull (0 でなければ立つ)。release_agent に書くのははじめの
 //             ユーザーの namespace の CAP_SYS_ADMIN (EPERM)、前後の空白をのぞく。cgroup.sane_behavior に書くと EINVAL。
-//             0 バイトの書きこみはなにもしない
+//             0 バイトの書きこみはなにもしない。controller のファイル (pids.*、cpu.*) は木がその controller を持つときだけ
+//             で、中身は cgroup.rs の v1_read と v1_write (v1 の cgroup ごとの影の入れもの)
 //   移す      cgroup.procs (プロセスのスレッドみな) か tasks (スレッド 1 つ) に pid を書く: 前後の空白をのぞいた
 //             kstrtoint (0 は自分)。数でない・負は EINVAL、いなければ ESRCH、カーネルのスレッドは EINVAL、書く人の
 //             euid が root か相手の uid か suid でなければ EACCES (Linux の __cgroup1_procs_write)。終わりかけのもの
 //             (ゾンビ) は移さない。fork とスレッドは親のところ (Proc の cg1: 根でない木ごとの cgroup の番号)
 //   rmdir     中にタスクか子の cgroup があれば EBUSY。ファイルは ENOTDIR
-//   外す      どこにもマウントがなくなったとき (Linux の cgroup_kill_sb)、子の cgroup がなければ木を消す。あれば残り、
-//             名前でかぶせなおせる
-//   /proc/PID/cgroup は新しい木から "番号:name=NAME:パス" (v2 の 0:: の前: procfs が cgroup.rs のものの前に出す)
+//   外す      どこにもマウントがなくなったとき (Linux の cgroup_kill_sb)、子の cgroup がなければ木を消す (controller は
+//             v2 へ戻る)。あれば残り、名前か同じ controller でかぶせなおせる
+//   /proc/PID/cgroup は新しい木から "番号:cpu,pids,name=NAME:パス" (v2 の 0:: の前: procfs が cgroup.rs のものの前に出す)
 // release_agent は覚えて見せるだけで、空になっても動かさない (aios に usermode helper がない)。xattr は見せるだけ。
 // cgroup の namespace は v2 だけ (v1 のパスは木の根から)
 use crate::cell::Bkl;
+use crate::cgroup::{C_CPU, C_IO, C_PIDS};
 use crate::proc::{self, State};
 use crate::vfs::*;
 use alloc::collections::BTreeMap;
@@ -45,8 +49,9 @@ const CGROUP_SUPER_MAGIC: u64 = 0x27e0eb;
 const NAME_MAX: usize = 63;
 /// release_agent の長さ (Linux の PATH_MAX: 終わりの 0 をのぞいて)
 const AGENT_MAX: usize = 4095;
-/// v1 にもある controller の名前 (Linux の legacy_name: /proc/cgroups と同じ)
-const SUBSYS: [&str; 3] = ["cpu", "blkio", "pids"];
+/// v1 にもある controller の名前 (Linux の legacy_name: /proc/cgroups と同じ) と cgroup.rs のビット (ssid の順)
+const SUBSYS: [(&str, u8); 3] = [("cpu", C_CPU), ("blkio", C_IO), ("pids", C_PIDS)];
+const ALL: u8 = C_CPU | C_IO | C_PIDS;
 
 const F_CLONE: u8 = 0;
 const F_PROCS: u8 = 1;
@@ -54,17 +59,33 @@ const F_SANE: u8 = 2;
 const F_NOTIFY: u8 = 3;
 const F_AGENT: u8 = 4;
 const F_TASKS: u8 = 5;
-/// (名前, 許し, 根だけにあるか: Linux の CFTYPE_ONLY_ON_ROOT)
-const FILES: [(&str, u32, bool); 6] = [
-    ("cgroup.clone_children", 0o644, false),
-    ("cgroup.procs", 0o644, false),
-    ("cgroup.sane_behavior", 0o444, true),
-    ("notify_on_release", 0o644, false),
-    ("release_agent", 0o644, true),
-    ("tasks", 0o644, false),
+/// どこにあるか (Linux の CFTYPE_ONLY_ON_ROOT と CFTYPE_NOT_ON_ROOT)
+const ANY: u8 = 0;
+const ROOT_ONLY: u8 = 1;
+const NOT_ROOT: u8 = 2;
+/// (名前, 許し, どこにあるか, controller: 0 は cgroup のもの。木がその controller を持つときだけ)。controller のものは
+/// Linux の pids_files_legacy と cpu_legacy_files (中身は cgroup.rs の v1_read と v1_write)
+const FILES: [(&str, u32, u8, u8); 17] = [
+    ("cgroup.clone_children", 0o644, ANY, 0),
+    ("cgroup.procs", 0o644, ANY, 0),
+    ("cgroup.sane_behavior", 0o444, ROOT_ONLY, 0),
+    ("notify_on_release", 0o644, ANY, 0),
+    ("release_agent", 0o644, ROOT_ONLY, 0),
+    ("tasks", 0o644, ANY, 0),
+    ("cpu.shares", 0o644, ANY, C_CPU),
+    ("cpu.idle", 0o644, ANY, C_CPU),
+    ("cpu.cfs_period_us", 0o644, ANY, C_CPU),
+    ("cpu.cfs_quota_us", 0o644, ANY, C_CPU),
+    ("cpu.cfs_burst_us", 0o644, ANY, C_CPU),
+    ("cpu.stat", 0o444, ANY, C_CPU),
+    ("cpu.stat.local", 0o444, ANY, C_CPU),
+    ("pids.max", 0o644, NOT_ROOT, C_PIDS),
+    ("pids.current", 0o444, NOT_ROOT, C_PIDS),
+    ("pids.peak", 0o444, NOT_ROOT, C_PIDS),
+    ("pids.events", 0o444, NOT_ROOT, C_PIDS),
 ];
 /// cgroup ごとの番号の幅 (ディレクトリと、そのあとにファイルの ino)
-const STRIDE: u64 = 8;
+const STRIDE: u64 = 32;
 
 /// 許しと持ち主と時刻 (Linux の kernfs の iattr)
 #[derive(Clone, Copy)]
@@ -79,6 +100,8 @@ struct Attr {
 /// 木 (Linux の cgroup_root)
 struct Root {
     hid: u32,
+    /// controller (cgroup.rs のビット: v2 から移したもの)
+    mask: u8,
     name: String,
     /// ファイルシステムの番号 (vfs::new_fs_id: 木ごとに 1 つ)
     fs: usize,
@@ -120,7 +143,7 @@ fn new_cg(hid: u32, parent: u64, name: String, mode: u32, (duid, dgid): (u32, u3
     let id = *NEXT.get();
     *NEXT.get() += STRIDE;
     let (notify, clone) = get(parent).map_or((false, false), |p| (p.notify, p.clone));
-    let files = FILES.map(|(_, m, _)| attr(S_IFREG | m, fuid, fgid));
+    let files = FILES.map(|(_, m, _, _)| attr(S_IFREG | m, fuid, fgid));
     TREE.get().insert(id, Cg { hid, parent, name, kids: Vec::new(), notify, clone, dir: attr(S_IFDIR | mode, duid, dgid), files });
     id
 }
@@ -139,7 +162,7 @@ fn cg_in(p: &proc::Proc, hid: u32, top: u64) -> u64 {
 }
 
 /// 木の根からのパス (Linux の cgroup_path_ns: v1 は木の根から)
-fn path(id: u64) -> String {
+pub fn path_of(id: u64) -> String {
     let mut names = Vec::new();
     let mut c = id;
     while let Some(g) = get(c).filter(|g| g.parent != 0) {
@@ -152,9 +175,17 @@ fn path(id: u64) -> String {
     names.iter().rev().map(|n| format!("/{}", n)).collect()
 }
 
-/// /proc/PID/cgroup の v1 の行 (Linux の proc_cgroup_show: 新しい木から)
+/// /proc/PID/cgroup の v1 の行 (Linux の proc_cgroup_show: 新しい木から。controller (ssid の順) と name=NAME)
 pub fn proc_text(p: &proc::Proc) -> String {
-    ROOTS.get().iter().map(|r| format!("{}:name={}:{}\n", r.hid, r.name, path(cg_in(p, r.hid, r.top)))).collect()
+    let mut s = String::new();
+    for r in ROOTS.get().iter() {
+        let mut v: Vec<String> = SUBSYS.iter().filter(|c| r.mask & c.1 != 0).map(|c| String::from(c.0)).collect();
+        if !r.name.is_empty() {
+            v.push(format!("name={}", r.name));
+        }
+        s += &format!("{}:{}:{}\n", r.hid, v.join(","), path_of(cg_in(p, r.hid, r.top)));
+    }
+    s
 }
 
 /// マウントのオプションの値 (Linux の seq_show_option: ",= \t\n\\" は 8 進に)
@@ -174,6 +205,10 @@ fn escape(s: &str) -> String {
 fn show_opts(hid: u32) {
     let Some(r) = root_of(hid) else { return };
     let mut s = String::new();
+    for (name, _) in SUBSYS.iter().filter(|c| r.mask & c.1 != 0) {
+        s += ",";
+        s += name;
+    }
     for (on, name) in [(r.noprefix, ",noprefix"), (r.xattr, ",xattr"), (r.v2mode, ",cpuset_v2_mode"), (r.dynmods, ",favordynmods")] {
         if on {
             s += name;
@@ -186,8 +221,10 @@ fn show_opts(hid: u32) {
     if get(r.top).is_some_and(|g| g.clone) {
         s += ",clone_children";
     }
-    s += ",name=";
-    s += &escape(&r.name);
+    if !r.name.is_empty() {
+        s += ",name=";
+        s += &escape(&r.name);
+    }
     set_fs_opts(r.fs, s);
 }
 
@@ -253,8 +290,8 @@ fn parse(data: &str) -> Result<Opts, i64> {
                 }
                 o.name = Some(v.into());
             }
-            _ => match SUBSYS.iter().position(|s| *s == k) {
-                Some(i) => o.mask |= 1 << i,
+            _ => match SUBSYS.iter().find(|s| s.0 == k) {
+                Some(s) => o.mask |= s.1,
                 None => return Err(invalf(&format!("Unknown subsys name '{}'", k))),
             },
         }
@@ -267,7 +304,7 @@ fn parse(data: &str) -> Result<Opts, i64> {
         if o.mask != 0 {
             return Err(invalf("subsys name conflicts with all"));
         }
-        o.mask = (1 << SUBSYS.len()) - 1;
+        o.mask = ALL;
     }
     if o.mask == 0 && o.name.is_none() {
         return Err(invalf("Need name or subsystem set"));
@@ -292,8 +329,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             Some(_) => true,
             None => false,
         };
-        // aios の木は controller を持たない
-        if o.mask != 0 {
+        if (o.mask != 0 || o.none) && o.mask != r.mask {
             if !name_match {
                 continue;
             }
@@ -311,21 +347,33 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
     if !o.none && !crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN) {
         return Err(-EPERM);
     }
-    // controller は v2 にあるまま (Linux の rebind_subsystems が v2 で使っているものを移せないときと同じ)
-    if o.mask != 0 {
-        return Err(-EBUSY);
-    }
     let hid = *NEXT_HID.get();
     *NEXT_HID.get() += 1;
     let c = crate::cred::current();
     // 根のディレクトリは root の 0755 (Linux の kernfs_create_root)、ファイルはかぶせた人のもの (cgroup_add_file)
     let top = new_cg(hid, 0, String::new(), 0o755, (0, 0), (c.fsuid, c.fsgid));
+    // controller を v2 から移す (Linux の rebind_subsystems: v2 の子が使っていれば EBUSY。木の番号はもう使ったまま)
+    if let Err(e) = crate::cgroup::v1_bind(hid, top, o.mask) {
+        TREE.get().remove(&top);
+        return Err(e);
+    }
     if let Some(g) = get(top) {
         g.clone = o.clone;
     }
     let fs = new_fs_id();
     let agent: String = o.agent.as_deref().unwrap_or("").trim().chars().take(AGENT_MAX).collect();
-    let r = Root { hid, name: o.name.unwrap_or_default(), fs, top, agent, noprefix: o.noprefix, xattr: o.xattr, v2mode: o.v2mode, dynmods: o.dynmods };
+    let r = Root {
+        hid,
+        mask: o.mask,
+        name: o.name.unwrap_or_default(),
+        fs,
+        top,
+        agent,
+        noprefix: o.noprefix,
+        xattr: o.xattr,
+        v2mode: o.v2mode,
+        dynmods: o.dynmods,
+    };
     ROOTS.get().insert(0, r);
     show_opts(hid);
     Ok(Rc::new(Cg1Inode { node: Node::Dir(top), fs }))
@@ -339,7 +387,8 @@ fn maybe_destroy(fs: usize) {
         return;
     }
     TREE.get().remove(&top);
-    ROOTS.get().remove(i);
+    let r = ROOTS.get().remove(i);
+    crate::cgroup::v1_unbind(r.hid);
     set_fs_opts(fs, String::new());
 }
 
@@ -366,14 +415,17 @@ fn attach(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
         return Err(-EACCES);
     }
     let (tgid, tid) = (t.tgid, t.pid);
+    let pick = |p: &proc::Proc| (if threadgroup { p.tgid == tgid } else { p.pid == tid }) && p.state != State::Zombie && !p.kthread;
+    crate::cgroup::v1_pre_attach(hid, dst, &pick);
     for p in proc::live() {
-        if (if threadgroup { p.tgid == tgid } else { p.pid == tid }) && p.state != State::Zombie && !p.kthread {
+        if pick(p) {
             p.cg1.retain(|&c| get(c).is_some_and(|x| x.hid != hid));
             if !is_top {
                 p.cg1.push(dst);
             }
         }
     }
+    crate::cgroup::v1_post_attach(hid);
     Ok(())
 }
 
@@ -398,6 +450,9 @@ fn pids_text(id: u64, procs: bool) -> String {
 
 fn content(id: u64, f: u8) -> Result<String, i64> {
     let g = get(id).ok_or(-ENODEV)?;
+    if FILES[f as usize].3 != 0 {
+        return crate::cgroup::v1_read(id, FILES[f as usize].0);
+    }
     Ok(match f {
         F_CLONE => format!("{}\n", g.clone as u8),
         F_NOTIFY => format!("{}\n", g.notify as u8),
@@ -415,6 +470,9 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
     }
     let g = get(id).ok_or(-ENODEV)?;
     let text = core::str::from_utf8(b).map_err(|_| crate::why::inval())?;
+    if FILES[f as usize].3 != 0 {
+        return crate::cgroup::v1_write(id, FILES[f as usize].0, text);
+    }
     match f {
         F_PROCS => attach(id, text, true),
         F_TASKS => attach(id, text, false),
@@ -477,9 +535,12 @@ impl Cg1Inode {
     }
 }
 
-/// id にそのファイルがあるか (根だけのものは根に)
+/// id にそのファイルがあるか (根だけのものは根に、根にないものは根でないところに、controller のものはその木に)
 fn file_on(id: u64, f: usize) -> bool {
-    !FILES[f].2 || get(id).is_some_and(|g| g.parent == 0)
+    let Some(g) = get(id) else { return false };
+    let (_, _, place, ctl) = FILES[f];
+    let top = g.parent == 0;
+    (ctl == 0 || root_of(g.hid).is_some_and(|r| r.mask & ctl != 0)) && !(place == ROOT_ONLY && !top) && !(place == NOT_ROOT && top)
 }
 
 fn kid(id: u64, name: &str) -> Option<u64> {
@@ -538,7 +599,7 @@ impl Inode for Cg1Inode {
     fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
         let Node::Dir(id) = self.node else { return Err(-ENOTDIR) };
         get(id).ok_or(-ENOENT)?;
-        if let Some(f) = FILES.iter().position(|(n, _, _)| *n == name).filter(|&f| file_on(id, f)) {
+        if let Some(f) = FILES.iter().position(|(n, _, _, _)| *n == name).filter(|&f| file_on(id, f)) {
             return Ok(Rc::new(Cg1Inode { node: Node::File(id, f as u8), fs: self.fs }));
         }
         let k = kid(id, name).ok_or(-ENOENT)?;
@@ -549,7 +610,7 @@ impl Inode for Cg1Inode {
         let Node::Dir(id) = self.node else { return Err(-ENOTDIR) };
         let g = get(id).ok_or(-ENOENT)?;
         let mut v = Vec::new();
-        for (f, (name, _, _)) in FILES.iter().enumerate().filter(|&(f, _)| file_on(id, f)) {
+        for (f, (name, _, _, _)) in FILES.iter().enumerate().filter(|&(f, _)| file_on(id, f)) {
             v.push(DirEntry { name: (*name).into(), ino: id + 1 + f as u64, mode: g.files[f].mode });
         }
         for &k in &g.kids {
@@ -572,11 +633,12 @@ impl Inode for Cg1Inode {
             return Err(crate::why::inval());
         }
         let hid = get(parent).ok_or(-ENODEV)?.hid;
-        if FILES.iter().enumerate().any(|(f, (n, _, _))| *n == name && file_on(parent, f)) || kid(parent, name).is_some() {
+        if FILES.iter().enumerate().any(|(f, (n, _, _, _))| *n == name && file_on(parent, f)) || kid(parent, name).is_some() {
             return Err(-EEXIST);
         }
         let c = crate::cred::current();
         let id = new_cg(hid, parent, name.into(), mode & 0o7777, (c.fsuid, c.fsgid), (c.fsuid, c.fsgid));
+        crate::cgroup::v1_create(hid, id, parent);
         let now = crate::timer::epoch_ns();
         if let Some(p) = get(parent) {
             p.kids.push(id);
@@ -595,7 +657,7 @@ impl Inode for Cg1Inode {
         let Node::Dir(parent) = self.node else { return Err(-ENOTDIR) };
         get(parent).ok_or(-ENOENT)?;
         let Some(k) = kid(parent, name) else {
-            let file = FILES.iter().enumerate().any(|(f, (n, _, _))| *n == name && file_on(parent, f));
+            let file = FILES.iter().enumerate().any(|(f, (n, _, _, _))| *n == name && file_on(parent, f));
             return Err(if file { if rmdir { -ENOTDIR } else { -EPERM } } else { -ENOENT });
         };
         if !rmdir {
@@ -605,6 +667,7 @@ impl Inode for Cg1Inode {
             return Err(-EBUSY);
         }
         TREE.get().remove(&k);
+        crate::cgroup::v1_destroy(k);
         // まだ指しているゾンビは木の根に
         for p in proc::live() {
             p.cg1.retain(|&c| c != k);

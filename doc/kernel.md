@@ -142,7 +142,8 @@ Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory�
 同じで Linux の cgroup_id。pidfd の CGROUPID もこれ)。memory の数は memcg.rs (extra)。手本の test/linux.config には
 CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING を足した (ふつうの配布の
 Linux も入れる)。
-v1 (mount -t cgroup) は controller のない名前つきの木だけ (cgroup1.rs: 下の「v1 の名前つきの木」)。のこりは doc/todo.json の cgroup。
+v1 (mount -t cgroup) は名前つきの木と、v2 で使っていない cpu と pids を移した木 (cgroup1.rs: 下の「v1 の木」)。のこりは
+doc/todo.json の cgroup。
 
 ### 木とファイル
 
@@ -246,20 +247,33 @@ populated か frozen が変わった cgroup とその祖先 (proc.rs の fork、
 register_cgroup_changed)、pids.events。inotify はそのファイルと cgroup のディレクトリへ IN_MODIFY (Linux は 20 ms に 1 度に
 まとめることがあるが、aios はそのたびに)。ちがい: sysfs のファイルは開いたばかりでも PRI にならない。
 
-### v1 の名前つきの木
+### v1 の木
 
-Linux の kernel/cgroup/cgroup-v1.c のうち、controller のない v1 の階層 (`mount -t cgroup -o none,name=NAME`)。systemd の
-name=systemd や古いコンテナの道具が、プロセスの組の印に使う。cgroup1.rs (extra) が木を持ち、core はプロセスのいる番号だけ
-(Proc の cg1: 根でない木ごとの cgroup。fork とスレッドで受けつぐ)。
+Linux の kernel/cgroup/cgroup-v1.c の v1 の階層: controller のない名前つきの木 (`mount -t cgroup -o none,name=NAME`。
+systemd の name=systemd や古いコンテナの道具が、プロセスの組の印に使う) と、controller の木 (`-o pids`、`-o cpu`: 古い
+docker や cgroupfs の道具)。cgroup1.rs (extra) が木を持ち、core はプロセスのいる番号だけ (Proc の cg1: 根でない木ごとの
+cgroup。fork とスレッドで受けつぐ)。
 
 - マウント: none,name=NAME で新しい木、name=NAME だけはある木 (なければ EINVAL)。名前は [A-Za-z0-9._-] で 63 字まで。
-  オプションのまちがいは Linux の cgroup1_parse_param と check_cgroupfs_options の順に EINVAL。controller (cpu、blkio、pids、
-  all) は v2 にあるままなので EBUSY。木の番号は 1 から (v2 は 0)、木ごとに 1 つのファイルシステム (同じところに同じ木を
-  もう一度は EBUSY)。mountinfo は rw,name=NAME (release_agent= と clone_children も)、statfs は CGROUP_SUPER_MAGIC
+  オプションのまちがいは Linux の cgroup1_parse_param と check_cgroupfs_options の順に EINVAL (none と controller を
+  いっしょには EINVAL)。同じ controller の組 (と名前) ならある木、名前が同じで組がちがえば EBUSY。木の番号は 1 から
+  (v2 は 0。しくじった新しい木も番号を使う)、木ごとに 1 つのファイルシステム (同じところに同じ木をもう一度は EBUSY)。
+  mountinfo は rw,cpu,pids,name=NAME の順 (release_agent= と clone_children も)、statfs は CGROUP_SUPER_MAGIC
+- controller を移す (Linux の rebind_subsystems): v2 の子がその controller を使っている (入れものを持つ cgroup がある) か、
+  ほかの v1 の木にあれば EBUSY。移すと v2 の cgroup.controllers と cgroup.stat から消え、+NAME は ENOENT。木を消すと
+  v2 へ戻る。/proc/cgroups はその木の番号と cgroup の数。blkio は移せるが、まだ blkio.* のファイルがない (doc/todo.json
+  の cgroup)。memory は MEMCG_V1 がないので v1 にない (EINVAL)
+- controller の中身は cgroup.rs が v2 と同じ入れもので持つ (v1 の cgroup ごとの影: cgroup.rs の V1MAP)。タスクの場所は、
+  移した controller ならその木の cgroup。pids: pids.max、pids.current、pids.peak、pids.events (ここで fork にしくじった
+  数: Linux の v1 の pids.events)。根にはない。cpu: cpu.shares (2 から 262144)、cpu.idle、cpu.cfs_period_us、
+  cpu.cfs_quota_us (負は上限なし)、cpu.cfs_burst_us、cpu.stat (nr_periods、nr_throttled、throttled_time、nr_bursts、
+  burst_time: ns)、cpu.stat.local (throttled_time)。根にもあり、根に書くと EINVAL。上限の比 (quota / period) は、上限の
+  ある祖先より大きくできない (EINVAL: Linux の tg_cfs_schedulable_down の cgroup1 のとき)
 - ファイル: cgroup.clone_children、cgroup.procs、notify_on_release、tasks (根には cgroup.sane_behavior と release_agent も)。
   cgroup.procs と tasks は小さい順で同じものは 1 つ。書いて移す (0 は自分、ESRCH、EINVAL、euid が root か相手の uid か
   suid でなければ EACCES)。mkdir の子は notify_on_release と clone_children を受けつぐ。rmdir は中にタスクか子があれば EBUSY
-- /proc/PID/cgroup は新しい木から "番号:name=NAME:パス" を、v2 の 0:: の前に (procfs が cgroup1.rs と cgroup.rs のものを)
+- /proc/PID/cgroup は新しい木から "番号:cpu,pids,name=NAME:パス" を、v2 の 0:: の前に (procfs が cgroup1.rs と cgroup.rs
+  のものを)
 - 外す: どこにもマウントがなくなったとき、子の cgroup がなければ木を消す (Linux の cgroup_kill_sb)。あれば残り、名前で
   かぶせなおせる
 - ちがい: release_agent は覚えて見せるだけで、空になっても動かさない (usermode helper がない)。v1 のパスは cgroup の
@@ -279,6 +293,7 @@ name=systemd や古いコンテナの道具が、プロセスの組の印に使�
 | cpucg (時間はおおまかな幅で。手本が 1 CPU でも LINUX_SMP=4 でも) | 228 |
 | memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 362 |
 | cgroup1 (v1 の名前つきの木: opts、mount、mkdir、files、again、perm、umount) | 132 |
+| cg1ctl (v1 の controller の木: bind、pids、cpu。時間はおおまかな幅で) | 163 |
 | memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
 | memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
 | memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0。数はおおまかな幅で) | 46 |

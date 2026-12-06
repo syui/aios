@@ -63,9 +63,9 @@
 //   io         +io で子に io.stat と io.max (入れものは blkcg.rs: タスクの入れものは Proc の iocg、task_refresh で
 //              なおす)。根の io.stat はディスクの読み書き。io.max は Linux の tg_set_limit の書きかた (ディスクは
 //              "MAJ:MIN" で、block.rs の disk_dev のものだけ: パーティションと、ないものは ENODEV)
-//   v1         名前つきの木 (mount -t cgroup -o none,name=NAME) は cgroup1.rs
-// まだ: v1 の controller (v2 にあるまま)、io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY が
-// ない)
+//   v1         v1 の木 (mount -t cgroup) は cgroup1.rs。v2 で使っていない cpu、pids、io は v1 の木へ移せる (v1_bind)。
+//              移したものの入れものは、v1 の cgroup ごとの影 (V1MAP) に v2 と同じ形で持ち、タスクの場所は at が引く
+// まだ: v1 の blkio.* のファイル、io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -76,7 +76,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 const ESRCH: i64 = 3;
 const EBADF: i64 = 9;
@@ -183,10 +183,10 @@ const F_PIDS_EVENTS_LOCAL: u8 = 41;
 
 /// controller (Linux の ssid の順: cgroup.controllers に出す順)。cpu と pids は threaded の controller、io と memory は
 /// domain の controller (threaded の cgroup には入れものがない)
-const C_CPU: u8 = 1;
-const C_IO: u8 = 2;
-const C_MEMORY: u8 = 4;
-const C_PIDS: u8 = 8;
+pub const C_CPU: u8 = 1;
+pub const C_IO: u8 = 2;
+pub const C_MEMORY: u8 = 4;
+pub const C_PIDS: u8 = 8;
 const CONTROLLERS: [(&str, u8); 4] = [("cpu", C_CPU), ("io", C_IO), ("memory", C_MEMORY), ("pids", C_PIDS)];
 /// threaded の controller (Linux の cgrp_dfl_threaded_ss_mask)
 const THREADED: u8 = C_CPU | C_PIDS;
@@ -212,6 +212,8 @@ struct Attr {
 struct Cg {
     /// 親 (根は 0)
     parent: u64,
+    /// v1 の木の番号 (v1 の cgroup の影だけ。v2 は 0)
+    hid: u32,
     name: String,
     /// 子の cgroup (作った順。消したものは外す)
     kids: Vec<u64>,
@@ -298,6 +300,7 @@ fn attr(mode: u32, uid: u32, gid: u32) -> Attr {
 fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
     Cg {
         parent,
+        hid: 0,
         name,
         kids: Vec::new(),
         max_depth: i32::MAX,
@@ -331,7 +334,7 @@ fn tree() -> &'static mut BTreeMap<u64, Cg> {
 }
 
 fn get(id: u64) -> Option<&'static mut Cg> {
-    tree().get_mut(&id)
+    if id & V1 != 0 { V1MAP.get().get_mut(&id) } else { tree().get_mut(&id) }
 }
 
 fn live_cg(id: u64) -> Result<&'static mut Cg, i64> {
@@ -646,7 +649,7 @@ fn pids_chain(e: u64) -> Vec<u64> {
 
 /// q と子孫 (消したものもふくむ: ゾンビが残っていれば数える) のタスクの数 (pids.current)
 fn count(q: u64) -> i64 {
-    proc::live().filter(|p| proc::pids_counted(p) && descends(p.cgroup, q)).count() as i64
+    proc::live().filter(|p| proc::pids_counted(p) && descends(at(p, C_PIDS), q)).count() as i64
 }
 
 fn pids_of(id: u64) -> Option<&'static mut Pids> {
@@ -658,8 +661,13 @@ fn pids_event(forking: u64, over: u64) {
     if let Some(f) = pids_of(forking) {
         f.forkfail += 1;
         if f.forkfail == 1 {
-            crate::println!("cgroup: fork rejected by pids controller in {}", path_from(forking, ROOT));
+            let path = if forking & V1 != 0 { crate::cgroup1::path_of(forking & !V1) } else { path_from(forking, ROOT) };
+            crate::println!("cgroup: fork rejected by pids controller in {}", path);
         }
+    }
+    // v1 の木なら pids.events はここで fork にしくじった数だけ (Linux の pids_event: v2 でないとき)
+    if forking & V1 != 0 {
+        return;
     }
     // pids_localevents なら、fork した入れものの 2 つのファイル (どちらも forkfail を見せる) に知らせるだけ
     if PIDS_LOCAL.load(Ordering::Relaxed) {
@@ -682,6 +690,8 @@ fn pids_event(forking: u64, over: u64) {
 /// fork とスレッドを作る前 (Linux の pids_can_fork と pids_try_charge): 子の入る cgroup から上へ、1 つ足して
 /// pids.max をこえるところがあれば EAGAIN。こえなかったところの peak は上げたまま (しくじっても戻さない)
 pub fn can_fork(target: u64) -> Result<(), i64> {
+    // pids を v1 の木へ移していれば、子は親と同じ v1 の cgroup に (CLONE_INTO_CGROUP は v2 だけ)
+    let target = if V1_MASK.load(Ordering::Relaxed) & C_PIDS != 0 { at(proc::current(), C_PIDS) } else { target };
     let e = eff(target);
     for q in pids_chain(e) {
         let new = count(q) + 1;
@@ -853,15 +863,20 @@ fn cpu_chain(e: u64) -> Vec<u64> {
     v
 }
 
-/// id のタスクが、自分か祖先の cpu.max で止められている (proc.rs の pick が見る)
-pub fn cpu_throttled(id: u64) -> bool {
+/// p が、自分か祖先の cpu.max (v1 は cpu.cfs_quota_us) で止められている (proc.rs の pick が見る)
+pub fn cpu_throttled_task(p: &proc::Proc) -> bool {
+    cpu_throttled(at(p, C_CPU))
+}
+
+/// id のタスクが、自分か祖先の cpu.max で止められている
+fn cpu_throttled(id: u64) -> bool {
     cpu_chain(eff_cpu(id)).iter().any(|&c| cpu_of(c).is_some_and(|x| x.throttled_at.is_some()))
 }
 
 /// proc.rs と tick に見せる印をなおす
 fn cpu_flags() {
     let (mut groups, mut thr, mut bw) = (false, false, false);
-    for g in tree().values() {
+    for g in tree().values().chain(V1MAP.get().values()) {
         if let Some(c) = &g.cpu {
             groups = true;
             thr |= c.throttled_at.is_some();
@@ -904,10 +919,10 @@ fn group_weight(w: u32, chain: &[u64]) -> u32 {
     let mut load: Vec<(u64, u64, Vec<u64>)> = chain.iter().map(|&c| (c, 0, Vec::new())).collect();
     let thr = proc::CPU_THROTTLED.load(Ordering::Relaxed);
     for t in proc::live().filter(|t| matches!(t.state, State::Running | State::Runnable)) {
-        if thr && cpu_throttled(t.cgroup) {
+        if thr && cpu_throttled(at(t, C_CPU)) {
             continue;
         }
-        let mut c = eff_cpu(t.cgroup);
+        let mut c = eff_cpu(at(t, C_CPU));
         let mut child = 0;
         while c != ROOT && c != 0 {
             if let Some(l) = load.iter_mut().find(|l| l.0 == c) {
@@ -932,7 +947,7 @@ fn group_weight(w: u32, chain: &[u64]) -> u32 {
 /// tick ごと (proc.rs の account_tick): いま走っている p に ns をつけ (cpu.max)、入れものの重みをかけた重みを返す
 pub fn cpu_tick(p: &proc::Proc, ns: u64) -> u32 {
     let w = proc::weight(p);
-    let e = eff_cpu(p.cgroup);
+    let e = eff_cpu(at(p, C_CPU));
     if e == ROOT {
         return w;
     }
@@ -997,12 +1012,12 @@ fn throttle(id: u64, now: u64) {
         }
     }
     cpu_flags();
-    proc::resched_running(|p| cpu_throttled(p.cgroup));
+    proc::resched_running(cpu_throttled_task);
 }
 
 /// x と子孫に走れるタスクがいる (Linux の cfs_rq の nr_queued)
 fn runnable_in(x: u64) -> bool {
-    proc::live().any(|p| matches!(p.state, State::Running | State::Runnable) && descends(p.cgroup, x))
+    proc::live().any(|p| matches!(p.state, State::Running | State::Runnable) && descends(at(p, C_CPU), x))
 }
 
 /// 止めていたものをとく (Linux の unthrottle_cfs_rq): 止めていた時間を throttled_usec に、子孫の cpu.stat.local にも
@@ -1029,7 +1044,7 @@ pub fn cpu_period_tick() {
         return;
     }
     let now = crate::timer::uptime_ns();
-    let ids: Vec<u64> = tree().iter().filter(|(_, g)| g.cpu.is_some_and(|c| c.active)).map(|(&id, _)| id).collect();
+    let ids: Vec<u64> = tree().iter().chain(V1MAP.get().iter()).filter(|(_, g)| g.cpu.is_some_and(|c| c.active)).map(|(&id, _)| id).collect();
     for id in ids {
         let Some(c) = cpu_of(id) else { continue };
         if now < c.period_end {
@@ -1080,6 +1095,9 @@ fn set_bandwidth(id: u64, period_us: u64, quota_us: Option<u64>, burst_us: u64) 
     if let Some(q) = quota_us
         && (q > MAX_BW_US || burst_us > q || burst_us + q > MAX_BW_US)
     {
+        return Err(crate::why::inval());
+    }
+    if id & V1 != 0 && !v1_schedulable(id, period_us, quota_us) {
         return Err(crate::why::inval());
     }
     let now = crate::timer::uptime_ns();
@@ -1195,6 +1213,10 @@ fn eff_io(id: u64) -> u16 {
 
 /// blkcg.rs の of_cgroup (clone3 の CLONE_INTO_CGROUP: 子の入れもの)
 pub fn io_of(id: u64) -> u16 {
+    // io を v1 の木へ移していれば、子は親と同じ v1 の cgroup に
+    if V1_MASK.load(Ordering::Relaxed) & C_IO != 0 {
+        return proc::current().iocg;
+    }
     eff_io(id)
 }
 
@@ -1316,7 +1338,7 @@ fn eff_mem(id: u64) -> u16 {
 fn task_refresh() {
     for p in proc::live().filter(|p| p.state != State::Unused) {
         p.memcg = eff_mem(p.cgroup);
-        p.iocg = eff_io(p.cgroup);
+        p.iocg = eff_io(at(p, C_IO));
     }
 }
 
@@ -1892,7 +1914,7 @@ fn mem_stat_text(id: u64) -> Result<String, i64> {
 /// threaded の controller だけ)
 fn control(id: u64) -> u8 {
     if id == ROOT {
-        return C_CPU | C_IO | C_MEMORY | C_PIDS;
+        return (C_CPU | C_IO | C_MEMORY | C_PIDS) & !V1_MASK.load(Ordering::Relaxed);
     }
     let m = get(id).and_then(|g| get(g.parent)).map_or(0, |p| p.subtree);
     if threaded(id) { m & THREADED } else { m }
@@ -2037,6 +2059,242 @@ fn pids_max_write(id: u64, text: &str) -> Result<(), i64> {
     Ok(())
 }
 
+// ---- v1 の木へ移した controller (Linux の rebind_subsystems と、pids.c の pids_files_legacy、kernel/sched/core.c の
+// cpu_legacy_files。木とファイルの名前は cgroup1.rs) ----
+//
+// v1 の木の cgroup ごとに影 (cgroup1.rs の番号に V1 のビット) を V1MAP に置き、pids と cpu と io の入れものを v2 と同じ
+// 形で持つ (親と子の並びも)。タスクの場所は at: controller を v1 の木へ移していれば、Proc の cg1 にあるその木の cgroup の
+// 影 (なければ木の根の影)。根の影は入れものを持たない (v2 の根と同じく、数えず上限もない)
+
+/// v1 の cgroup の影の番号のビット
+const V1: u64 = 1 << 60;
+static V1MAP: Bkl<BTreeMap<u64, Cg>> = Bkl::new(BTreeMap::new());
+/// v1 の木へ移した controller (C_CPU、C_IO、C_PIDS: 移していなければ at はすぐ v2 の cgroup)
+static V1_MASK: AtomicU8 = AtomicU8::new(0);
+/// v1 の木へ移したもの: (木の番号, controller, 根の影)
+static BOUND: Bkl<Vec<(u32, u8, u64)>> = Bkl::new(Vec::new());
+
+/// p のいる、controller c の場所 (v2 の cgroup か、c を移した v1 の木の cgroup の影)
+fn at(p: &proc::Proc, c: u8) -> u64 {
+    if V1_MASK.load(Ordering::Relaxed) & c == 0 {
+        return p.cgroup;
+    }
+    let Some(&(hid, _, top)) = BOUND.get().iter().find(|b| b.1 & c != 0) else { return p.cgroup };
+    p.cg1.iter().map(|&x| V1 | x).find(|s| V1MAP.get().get(s).is_some_and(|g| g.hid == hid)).unwrap_or(top)
+}
+
+/// cgroup1.rs が新しい木 hid (根は cgroup1.rs の番号 top) を作るとき、controller mask を v2 から移す (Linux の
+/// rebind_subsystems): v2 の子が使っている (入れものを持つ cgroup がある) か、ほかの v1 の木にあれば EBUSY。v2 の根の
+/// cgroup.subtree_control からも外す (cgroup.controllers に出なくなり、+ は ENOENT)
+pub fn v1_bind(hid: u32, top: u64, mask: u8) -> Result<(), i64> {
+    if mask == 0 {
+        return Ok(());
+    }
+    if V1_MASK.load(Ordering::Relaxed) & mask != 0 {
+        return Err(-EBUSY);
+    }
+    let used = |g: &Cg| (mask & C_CPU != 0 && g.cpu.is_some()) || (mask & C_IO != 0 && g.io != 0) || (mask & C_PIDS != 0 && g.pids.is_some());
+    if tree().iter().any(|(&id, g)| id != ROOT && used(g)) {
+        return Err(-EBUSY);
+    }
+    if let Some(r) = get(ROOT) {
+        r.subtree &= !mask;
+    }
+    let mut g = new_cg(0, String::new(), 0, 0, 0o755);
+    g.hid = hid;
+    V1MAP.get().insert(V1 | top, g);
+    BOUND.get().push((hid, mask, V1 | top));
+    V1_MASK.fetch_or(mask, Ordering::Relaxed);
+    Ok(())
+}
+
+/// 木 hid を消した (cgroup1.rs: どこにもマウントがなく、子の cgroup もない): controller を v2 へ戻す
+pub fn v1_unbind(hid: u32) {
+    let Some(i) = BOUND.get().iter().position(|b| b.0 == hid) else { return };
+    let (_, mask, _) = BOUND.get().remove(i);
+    let ids: Vec<u64> = V1MAP.get().iter().filter(|(_, g)| g.hid == hid).map(|(&id, _)| id).collect();
+    for id in ids {
+        io_destroy(id);
+        V1MAP.get().remove(&id);
+    }
+    V1_MASK.fetch_and(!mask, Ordering::Relaxed);
+    task_refresh();
+    cpu_flags();
+    proc::kick_runnable();
+}
+
+/// 木 hid に cgroup id (親は parent: cgroup1.rs の番号) を作った (mkdir: Linux の css_create)
+pub fn v1_create(hid: u32, id: u64, parent: u64) {
+    let Some(&(_, mask, _)) = BOUND.get().iter().find(|b| b.0 == hid) else { return };
+    let mut g = new_cg(V1 | parent, String::new(), 0, 0, 0o755);
+    g.hid = hid;
+    V1MAP.get().insert(V1 | id, g);
+    if let Some(p) = get(V1 | parent) {
+        p.kids.push(V1 | id);
+    }
+    if mask & C_CPU != 0 {
+        cpu_create(V1 | id);
+    }
+    if mask & C_IO != 0 {
+        io_create(V1 | id);
+    }
+    if mask & C_PIDS != 0 {
+        pids_create(V1 | id);
+    }
+}
+
+/// cgroup1.rs の cgroup id を消した (rmdir: 中にタスクも子もない)
+pub fn v1_destroy(id: u64) {
+    let s = V1 | id;
+    let Some(parent) = get(s).map(|g| g.parent) else { return };
+    io_destroy(s);
+    if V1MAP.get().remove(&s).is_some_and(|g| g.cpu.is_some()) {
+        cpu_flags();
+    }
+    if let Some(p) = get(parent) {
+        p.kids.retain(|&k| k != s);
+    }
+}
+
+/// cgroup1.rs が木 hid の dst へ pick に合うタスクを移す前に: pids.peak (Linux の pids_can_attach)
+pub fn v1_pre_attach(hid: u32, dst: u64, pick: &dyn Fn(&proc::Proc) -> bool) {
+    let Some(&(_, mask, _)) = BOUND.get().iter().find(|b| b.0 == hid) else { return };
+    if mask & C_PIDS == 0 {
+        return;
+    }
+    let d = V1 | dst;
+    let srcs: Vec<u64> = proc::live().filter(|p| pick(p) && at(p, C_PIDS) != d).map(|p| eff(at(p, C_PIDS))).collect();
+    migrate_peaks(&srcs, eff(d));
+}
+
+/// 移したあと: io の入れものをなおし、cpu の上限で止めているところへ入った・出たものをゆずらせる
+pub fn v1_post_attach(hid: u32) {
+    if !BOUND.get().iter().any(|b| b.0 == hid) {
+        return;
+    }
+    task_refresh();
+    if proc::CPU_THROTTLED.load(Ordering::Relaxed) {
+        proc::resched_running(cpu_throttled_task);
+        proc::kick_runnable();
+    }
+}
+
+/// v1 の cpu の上限が、上限のある祖先をこえない (Linux の __cfs_schedulable と tg_cfs_schedulable_down の cgroup1 の
+/// とき: quota / period の比 (to_ratio) が祖先のものより大きければ EINVAL。v2 は小さいほうをとるだけ)。id の上限を
+/// (period_us, quota_us) にしたとして木全体を見る
+fn v1_schedulable(id: u64, period_us: u64, quota_us: Option<u64>) -> bool {
+    let ratio = |c: u64| -> Option<u128> {
+        let (p, q) = if c == id {
+            (period_us, quota_us?)
+        } else {
+            let x = cpu_of(c)?;
+            (x.period / 1000, x.quota? / 1000)
+        };
+        Some(((q as u128) << 20) / (p as u128).max(1))
+    };
+    let Some(top) = BOUND.get().iter().find(|b| get(id).is_some_and(|g| g.hid == b.0)).map(|b| b.2) else { return true };
+    let mut stack: Vec<(u64, Option<u128>)> = get(top).map_or(Vec::new(), |g| g.kids.iter().map(|&k| (k, None)).collect());
+    while let Some((c, parent)) = stack.pop() {
+        let q = match (ratio(c), parent) {
+            (None, p) => p,
+            (Some(q), Some(p)) if q > p => return false,
+            (Some(q), _) => Some(q),
+        };
+        if let Some(g) = get(c) {
+            stack.extend(g.kids.iter().map(|&k| (k, q)));
+        }
+    }
+    true
+}
+
+/// v1 の controller のファイルを読む (cgroup1.rs: name は "pids.max" など)。根の cpu.* は根の task_group の値 (Linux の
+/// root_task_group: 重み 1024、上限なし)
+pub fn v1_read(id: u64, name: &str) -> Result<String, i64> {
+    let s = V1 | id;
+    let g = get(s).ok_or(-ENODEV)?;
+    let pids = || g.pids.ok_or(-ENODEV);
+    let c = g.cpu.unwrap_or(NEW_CPU);
+    Ok(match name {
+        "pids.max" => {
+            let m = pids()?.max;
+            if m >= PIDS_MAX { String::from("max\n") } else { format!("{}\n", m) }
+        }
+        "pids.current" => {
+            pids()?;
+            format!("{}\n", count(s))
+        }
+        "pids.peak" => format!("{}\n", pids()?.peak),
+        // v1 の pids.events は、ここで fork にしくじった数 (Linux の __pids_events_show: v2 でないとき)
+        "pids.events" => events_text(pids()?.forkfail),
+        "cpu.shares" => format!("{}\n", c.shares),
+        "cpu.idle" => format!("{}\n", c.idle as u8),
+        "cpu.cfs_period_us" => format!("{}\n", c.period / 1000),
+        "cpu.cfs_quota_us" => match c.quota {
+            Some(q) => format!("{}\n", q / 1000),
+            None => String::from("-1\n"),
+        },
+        "cpu.cfs_burst_us" => format!("{}\n", c.burst / 1000),
+        // Linux の cpu_cfs_stat_show (時間は ns)
+        "cpu.stat" => format!(
+            "nr_periods {}\nnr_throttled {}\nthrottled_time {}\nnr_bursts {}\nburst_time {}\n",
+            c.nr_periods, c.nr_throttled, c.throttled_ns, c.nr_burst, c.burst_ns
+        ),
+        "cpu.stat.local" => {
+            let now = c.self_at.map_or(0, |a| crate::timer::uptime_ns().saturating_sub(a));
+            format!("throttled_time {}\n", c.self_ns + now)
+        }
+        _ => return Err(crate::why::inval()),
+    })
+}
+
+/// v1 の controller のファイルに書く (Linux の cpu_legacy_files の write_u64 は kstrtoull、write_s64 は kstrtoll)。根の
+/// cpu.* は EINVAL (Linux の root_task_group は変えられない)
+pub fn v1_write(id: u64, name: &str, text: &str) -> Result<(), i64> {
+    let s = V1 | id;
+    let g = get(s).ok_or(-ENODEV)?;
+    let root = g.parent == 0;
+    let cpu = |s: u64| if root { Err(crate::why::inval()) } else { cpu_of(s).map(|c| *c).ok_or(-ENODEV) };
+    match name {
+        "pids.max" => pids_max_write(s, text),
+        // Linux の sched_group_set_shares: 2 から 262144 に寄せる
+        "cpu.shares" => {
+            let v = kstrtoull(text)?;
+            cpu(s)?;
+            set_shares(s, v)
+        }
+        "cpu.idle" => {
+            let v = kstrtoll(text)?;
+            cpu(s)?;
+            if !(0..=1).contains(&v) {
+                return Err(crate::why::inval());
+            }
+            let c = cpu_of(s).ok_or(-ENODEV)?;
+            if c.idle != (v == 1) {
+                c.idle = v == 1;
+                c.shares = if c.idle { 3 } else { 1024 };
+            }
+            Ok(())
+        }
+        // Linux の tg_set_cfs_quota: 負は上限なし
+        "cpu.cfs_quota_us" => {
+            let v = kstrtoll(text)?;
+            let c = cpu(s)?;
+            set_bandwidth(s, c.period / 1000, u64::try_from(v).ok(), c.burst / 1000)
+        }
+        "cpu.cfs_period_us" => {
+            let v = kstrtoull(text)?;
+            let c = cpu(s)?;
+            set_bandwidth(s, v, c.quota.map(|q| q / 1000), c.burst / 1000)
+        }
+        "cpu.cfs_burst_us" => {
+            let v = kstrtoull(text)?;
+            let c = cpu(s)?;
+            set_bandwidth(s, c.period / 1000, c.quota.map(|q| q / 1000), v)
+        }
+        _ => Err(crate::why::inval()),
+    }
+}
+
 // ---- /proc と /sys に見せるもの ----
 
 /// /proc/PID/cgroup (Linux の proc_cgroup_show): "0::パス"。パスは読む人の cgroup の namespace の根から。消した cgroup に
@@ -2055,8 +2313,13 @@ pub fn proc_text(p: &proc::Proc) -> String {
 pub fn proc_cgroups() -> String {
     let n = tree().len();
     let mut s = String::from("#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
-    for name in ["cpu", "blkio", "pids"] {
-        s += &format!("{}\t0\t{}\t1\n", name, n);
+    for (name, bit) in [("cpu", C_CPU), ("blkio", C_IO), ("pids", C_PIDS)] {
+        // v1 の木へ移したものは、その木の番号と cgroup の数 (Linux の ss->root の hierarchy_id と nr_cgrps)
+        let (h, c) = match BOUND.get().iter().find(|b| b.1 & bit != 0) {
+            Some(&(hid, _, _)) => (hid, V1MAP.get().values().filter(|g| g.hid == hid).count()),
+            None => (0, n),
+        };
+        s += &format!("{}\t{}\t{}\t1\n", name, h, c);
     }
     s
 }
@@ -2226,7 +2489,7 @@ fn procs_write(dst: u64, text: &str, threadgroup: bool) -> Result<(), i64> {
     changed(dst);
     // cpu.max で止めているところへ入った・出た
     if proc::CPU_THROTTLED.load(Ordering::Relaxed) {
-        proc::resched_running(|p| cpu_throttled(p.cgroup));
+        proc::resched_running(cpu_throttled_task);
         proc::kick_runnable();
     }
     Ok(())
@@ -2412,7 +2675,8 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
             };
             let mut live = String::new();
             let mut dead = String::new();
-            for &(name, bit) in &CONTROLLERS {
+            // v1 の木へ移したものは出さない (Linux の cgroup_stat_show: 根が v2 の木でない subsys)
+            for &(name, bit) in CONTROLLERS.iter().filter(|c| V1_MASK.load(Ordering::Relaxed) & c.1 == 0) {
                 let n = if id == ROOT || on(id, bit) { 1 + sub.iter().skip(1).filter(|&&c| on(c, bit) && !gone(c)).count() } else { 0 };
                 let d = if bit == C_MEMORY {
                     get(id).map_or(0, |k| k.mem_dying.len()) + all.iter().map(|&c| get(c).map_or(0, |k| k.mem_dying.len())).sum::<usize>()
