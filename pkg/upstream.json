@@ -36,6 +36,7 @@
   {"from":"arch:fontconfig","name":"fontconfig","nvchecker":{"git":"https://gitlab.freedesktop.org/fontconfig/fontconfig.git","source":"git"}},
   {"from":"arch:freetype2","name":"freetype2","nvchecker":{"from_pattern":"VER-(\\d+)-(\\d+)-(\\d+)","git":"https://gitlab.freedesktop.org/freetype/freetype.git","source":"git","to_pattern":"\\1.\\2.\\3"}},
   {"from":"pkgbuild","git":"https://github.com/fribidi/fribidi.git","name":"fribidi","tag":"^v([0-9][0-9A-Za-z.]*)$"},
+  {"from":"pkgbuild","name":"fuse3","nvchecker":{"join":true,"regex":"fuse-(3\\.[0-9.]+)\\.tar\\.gz","source":"regex","url":"https://github.com/libfuse/libfuse/releases"}},
   {"from":"arch:gawk","name":"gawk","nvchecker":{"git":"https://git.savannah.gnu.org/git/gawk.git","prefix":"gawk-","source":"git"}},
   {"from":"pkgbuild","name":"gcc-libs","nvchecker":{"join":true,"regex":"gcc-([0-9]+[.][0-9]+[.][0-9]+)/","source":"regex","url":"https://gcc.gnu.org/pub/gcc/releases/"}},
   {"from":"arch:gdk-pixbuf2","name":"gdk-pixbuf2","nvchecker":{"git":"https://gitlab.gnome.org/GNOME/gdk-pixbuf.git","include_regex":"\\d+\\.[1-8]\\d*[02468]\\.\\d+","source":"git"}},
