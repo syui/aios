@@ -67,6 +67,26 @@ pub fn add_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
     make_dev(path, mode, blk, ma, mi);
 }
 
+/// /dev/PATH の装置のノードを消す (Linux の devtmpfs の delete_path: 番号と種類が同じものだけ)
+pub fn remove_dev(path: &str, blk: bool, ma: u32, mi: u32) {
+    {
+        let mut g = DEV_NODES.lock();
+        if let Some(l) = g.as_mut() {
+            l.retain(|(p, _, b, a, i)| !(p == path && *b == blk && *a == ma && *i == mi));
+            return;
+        }
+    }
+    let (dir, name) = path.rsplit_once('/').map_or(("dev".into(), path), |(d, n)| (alloc::format!("dev/{}", d), n));
+    let Ok(d) = vfs::resolve("", &dir, true) else { return };
+    let ty = if blk { vfs::S_IFBLK } else { vfs::S_IFCHR };
+    if let Ok(old) = d.lookup(name)
+        && old.meta().rdev == ((ma as u64) << 8 | mi as u64)
+        && old.meta().mode & S_IFMT == ty
+    {
+        let _ = d.unlink(name, false);
+    }
+}
+
 fn make_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
     let (dir, name) = path.rsplit_once('/').map_or(("dev".into(), path), |(d, n)| (alloc::format!("dev/{}", d), n));
     let Ok(d) = vfs::mkdir_p(&dir, 0o755) else { return };

@@ -1635,7 +1635,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         }
         vfs::S_IFBLK => {
             let (ma, mi) = fs::dev_of(&ino).unwrap();
-            Some(file::open_blkdev(ma, mi)?)
+            Some(file::open_blkdev(ma, mi, flags as u32)?)
         }
         vfs::S_IFIFO => {
             let p = fifo_pipe(&ino);

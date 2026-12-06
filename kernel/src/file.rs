@@ -336,18 +336,32 @@ pub fn register_chrdev(major: u32, open: ChrOpen) {
     l.push((major, open));
 }
 
-/// ブロックデバイスの番号から開くもの (Linux の register_blkdev: block.rs が置く)。なければ ENXIO
-static BLKDEV: crate::spinlock::SpinLock<Option<fn(u32, u32) -> Option<Kind>>> = crate::spinlock::SpinLock::new(None);
+/// ブロックデバイスの番号から開くもの (Linux の register_blkdev: block.rs と loop.rs が置く)。開くものは minor と open の
+/// flags から (その minor がなければ None: ENXIO)
+type BlkOpen = fn(u32, u32) -> Option<Result<Kind, i64>>;
+static BLKDEVS: crate::spinlock::SpinLock<alloc::vec::Vec<(u32, BlkOpen)>> = crate::spinlock::SpinLock::new(alloc::vec::Vec::new());
 
-pub fn register_blkdev(open: fn(u32, u32) -> Option<Kind>) {
-    *BLKDEV.lock() = Some(open);
+pub fn register_blkdev(major: u32, open: BlkOpen) {
+    let mut l = BLKDEVS.lock();
+    l.retain(|(m, _)| *m != major);
+    l.push((major, open));
 }
 
 /// ブロックデバイスのノード (major, minor) を開く
-pub fn open_blkdev(major: u32, minor: u32) -> Result<Kind, i64> {
+pub fn open_blkdev(major: u32, minor: u32, flags: u32) -> Result<Kind, i64> {
     const ENXIO: i64 = 6;
-    let open = (*BLKDEV.lock()).ok_or(-ENXIO)?;
-    open(major, minor).ok_or(-ENXIO)
+    let open = BLKDEVS.lock().iter().find(|(m, _)| *m == major).map(|&(_, f)| f);
+    open.and_then(|f| f(minor, flags)).unwrap_or(Err(-ENXIO))
+}
+
+/// misc の装置 (major 10。Linux の misc_register): minor ごとに開くもの。register_chrdev(10, ..) より先に見る
+type MiscOpen = fn(u32) -> Result<Kind, i64>;
+static MISC: crate::spinlock::SpinLock<alloc::vec::Vec<(u32, MiscOpen)>> = crate::spinlock::SpinLock::new(alloc::vec::Vec::new());
+
+pub fn register_misc(minor: u32, open: MiscOpen) {
+    let mut l = MISC.lock();
+    l.retain(|(m, _)| *m != minor);
+    l.push((minor, open));
 }
 
 impl Kind {
@@ -432,6 +446,11 @@ impl Kind {
             (136, n) => tty::open_slave(n as usize)?,
             // 装置 (画面、キーボードやマウス、音 ...: register_chrdev で置いたもの)
             _ => {
+                if major == 10
+                    && let Some(open) = MISC.lock().iter().find(|(m, _)| *m == minor).map(|&(_, f)| f)
+                {
+                    return open(flags);
+                }
                 let open = CHRDEVS.lock().iter().find(|(m, _)| *m == major).map(|&(_, f)| f);
                 return open.and_then(|f| f(minor, flags)).unwrap_or(Err(-ENXIO));
             }

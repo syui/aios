@@ -2198,6 +2198,8 @@ int main(int argc, char **argv) {
         printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
         srv = start(fd, 0, 0);
         close(fd);
+        // 根の属性 (attr_valid 0) が古くなってから見る (同じ jiffy のうちなら Linux は聞きなおさない: ゆれないように)
+        usleep(20000);
         show();
         mountinfo();
         for (int round = 0; round < 3; round++) {

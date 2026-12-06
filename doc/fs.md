@@ -1,6 +1,6 @@
 # ファイルとファイルシステムの口
 
-拡張属性、chattr、atime、ファイルハンドル、chroot、リース、dnotify、fanotify、FUSE と、マウントの口 (mountinfo、新しい mount の
+拡張属性、chattr、atime、ファイルハンドル、chroot、リース、dnotify、fanotify、FUSE、loop 装置と、マウントの口 (mountinfo、新しい mount の
 API、statmount、pivot_root、umount、tmpfs のオプション) を Linux にそろえたもの。プロセスやシグナルの口は doc/syscall.md。
 
 たしかめは `test/ldiff.sh [--root] NAME [@home] [/tmp]` (@home は ext4、/tmp は tmpfs のところで動かす。doc/linux.md の
@@ -348,6 +348,31 @@ fusermount3 -u (-z で lazy)。root は toybox の umount で (-l で lazy、-f 
 「MCP のサーバーをファイルに (aios mcp と ~/mcp)」)。
 
 test/fuse.c は root で Linux 7.4-rc5 と 416 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
+
+## loop 装置
+
+loopdev.rs (Linux の drivers/block/loop.c)。ファイル (かブロック装置) をブロック装置に見せる (losetup、mount -o loop、
+ディスクのイメージ)。
+
+- /dev/loop-control (10, 237): LOOP_CTL_ADD (あれば EEXIST、-1 なら空いたいちばん小さい番号)、LOOP_CTL_REMOVE (-1 は EINVAL、
+  ないものは ENODEV、つないでいるか開いている人がいれば EBUSY。/dev の口も消す)、LOOP_CTL_GET_FREE (なければ作る)。ほかは ENOSYS
+- /dev/loopN (7, N): 起動のときに 0〜7 (Linux の BLK_DEV_LOOP_MIN_COUNT)。LOOP_SET_FD / LOOP_CONFIGURE (ディレクトリは
+  EINVAL、つないでいれば EBUSY、自分や、つないでいない loop につなぐのは EINVAL、ふつうのファイルとブロック装置のほかは
+  EINVAL、offset と sizelimit が LLONG_MAX をこえると EOVERFLOW。ファイルか loop の口が書けなければ READ_ONLY)、
+  LOOP_SET_STATUS / GET_STATUS (古い形と 64 の形。変えられる印は AUTOCLEAR と PARTSCAN、消せるのは AUTOCLEAR)、
+  LOOP_SET_CAPACITY、LOOP_SET_BLOCK_SIZE (512〜4096 の 2 のべき)。LOOP_CHANGE_FD は EOPNOTSUPP、知らないものは EINVAL
+- 大きさは (ファイルの大きさ - offset、sizelimit まで) を 512 に切り下げたもの。終わりから先は読むと 0、書くと ENOSPC。
+  読むだけのものに書くと EPERM
+- LOOP_CLR_FD は AUTOCLEAR の印をつけて、最後に閉じたときに外す。開いているのが 1 人だけなら、すぐに開けなくなり (ENXIO)、
+  読み書きは EIO
+- つなぐ先はブロック装置でもいい (loop を loop の上に重ねる。virtio-blk や mmc の区画も)
+
+Linux とのちがい: ブロック装置のページキャッシュがない (読み書きはそのままつないだファイルへ。Linux はキャッシュに持って
+fsync まで書かない)。区画を読まない (PARTSCAN は印だけで loopNpM はない)。DIRECT_IO はない (0 だけ受ける)。
+/sys/block/loopN はない。
+
+test/loop.c は root で Linux 7.4-rc5 と、tmpfs でも ext4 でも 133 行同じ (手本の Linux に BLK_DEV_LOOP を足した。
+`test/ldiff.sh --root loop /tmp`)。
 
 ## マウント
 

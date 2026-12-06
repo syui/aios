@@ -43,7 +43,8 @@ const MMC_MAJOR: u32 = 179;
 /// ノード (/dev/vda、/dev/vda1 ...) を置き (fs::add_dev)、root の区画の ext2 / ext4 と、FAT の boot の区画を読む
 pub fn mount_root() -> Option<crate::fs::DiskRoot> {
     // ブロックデバイスのノードを開くもの (Linux の register_blkdev)
-    crate::file::register_blkdev(|ma, mi| part_of_dev(ma, mi).map(|p| crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p)))));
+    crate::file::register_blkdev(VD_MAJOR, |mi, _| part_of_dev(VD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p))))));
+    crate::file::register_blkdev(MMC_MAJOR, |mi, _| part_of_dev(MMC_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p))))));
     if !init() {
         return None;
     }
