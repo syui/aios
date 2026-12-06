@@ -222,7 +222,7 @@ fn backing_size(f: &FileRef) -> u64 {
 
 /// ブロック装置 (loop か区画)
 fn is_blockdev(k: &Kind) -> bool {
-    k.ops_ref::<LoopFile>().is_some() || k.ops_ref::<crate::block::BlockFile>().is_some()
+    matches!(k, Kind::Ops(o) if o.bdev().is_some())
 }
 
 /// つないだファイルを pos から読む (ファイルの終わりより先は 0)
@@ -612,6 +612,10 @@ impl FileOps for LoopFile {
     }
     fn size(&self) -> Option<i64> {
         Some(self.dev.borrow().size as i64)
+    }
+    fn bdev(&self) -> Option<(bool, u32)> {
+        let d = self.dev.borrow();
+        Some((d.flags & LO_FLAGS_READ_ONLY != 0, d.bsize))
     }
     fn stat(&self) -> file::Stat {
         file::Stat::dev(crate::vfs::S_IFBLK | 0o660, ((MAJOR as u64) << 8) | self.dev.borrow().num as u64)

@@ -291,6 +291,7 @@ pub extern "C" fn kmain() -> ! {
     vfs::register_filesystem("cgroup2", cgroup::mount);
     // FUSE (/dev/fuse とマウント: fuse.rs)
     vfs::register_filesystem("fuse", fuse::mount);
+    vfs::register_filesystem_dev("fuseblk", fuse::mount_blk);
     vfs::register_filesystem("fusectl", fuse::mount_ctl);
     fuse::init();
     loopdev::init();

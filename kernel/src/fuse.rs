@@ -34,6 +34,9 @@
 //   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)。umount -f (MNT_FORCE) は外せるかを見る前に切る
+// - fuseblk (mount_blk): もとはブロック装置 (loop など)。st_dev は装置の番号、blksize= がファイルシステムのブロックの
+//   大きさ、同じ装置はもう一度マウントしても同じもの、umount で DESTROY (答えを待つ)、sync と syncfs で SYNCFS (INIT の
+//   HAS_SYNCFS でも: /dev/fuse を CAP_SYS_ADMIN で開いたときだけ)、FIBMAP で BMAP
 // - MAP_SHARED で書いたページは、sync(2) と syncfs でも書き出し (FSYNC は送らない)、書き出しのスレッド (writeback) が
 //   vm.dirty_writeback_centisecs ごとに、dirty_expire_centisecs より前に書きはじめたファイルのものを書く
 // - fusectl (mount -t fusectl、/sys/fs/fuse/connections): つながりごとに waiting、abort、max_background、
@@ -41,7 +44,8 @@
 // - 書き戻しのキャッシュ (WRITEBACK_CACHE): write はページのキャッシュにためて、fsync、close、sync、ときどきの書き出しで
 //   WRITE_CACHE の WRITE と時刻の SETATTR に。大きさと時刻はカーネルのもの
 // - POSIX ACL: system.posix_acl_* は GETXATTR / SETXATTR / REMOVEXATTR。POSIX_ACL なら default_permissions にし、許しに
-//   ACCESS の ACL を使う (inode ごとに覚え、属性を聞きなおすときなどに忘れる)
+//   ACCESS の ACL を使う (inode ごとに覚え、属性を聞きなおすときなどに忘れる)。SETXATTR_EXT なら ACL を書く人がグループ
+//   でも CAP_FSETID もなければ setxattr_flags に KILL_SGID
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (SPLICE、passthrough ...
 // はなし)。INVAL_INODE と開くときに捨てるのは、写した (mmap) ページは捨てない
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
@@ -137,12 +141,15 @@ const RELEASEDIR: u32 = 29;
 const ACCESS: u32 = 34;
 const CREATE: u32 = 35;
 const INTERRUPT: u32 = 36;
+const BMAP: u32 = 37;
+const DESTROY: u32 = 38;
 const IOCTL: u32 = 39;
 const POLL: u32 = 40;
 /// RETRIEVE の答え (unique はサーバーが決めたもの。答えはない)
 const NOTIFY_REPLY: u32 = 41;
 const BATCH_FORGET: u32 = 42;
 const READDIRPLUS: u32 = 44;
+const SYNCFS: u32 = 50;
 
 // INIT の機能の印
 const ASYNC_READ: u64 = 1 << 0;
@@ -156,7 +163,13 @@ const PARALLEL_DIROPS: u64 = 1 << 18;
 const MAX_PAGES: u64 = 1 << 22;
 const POSIX_ACL: u64 = 1 << 20;
 const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
+/// SETXATTR の要求に setxattr_flags (ACL を書くときの KILL_SGID) をつける (7.33)
+const SETXATTR_EXT: u64 = 1 << 29;
+/// setxattr_flags: ACL を書くときに setgid を落とす
+const SETXATTR_ACL_KILL_SGID: u32 = 1 << 0;
 const INIT_EXT: u64 = 1 << 30;
+/// sync と syncfs を SYNCFS で (7.47。/dev/fuse を CAP_SYS_ADMIN で開いたつながりだけに知らせ、受ける)
+const HAS_SYNCFS: u64 = 1 << 44;
 /// aios が受けられる機能 (Linux 7.4 の fuse_new_init はもっと多い: SPLICE、HANDLE_KILLPRIV ...)
 const INIT_FLAGS: u64 = ASYNC_READ
     | BIG_WRITES
@@ -169,6 +182,7 @@ const INIT_FLAGS: u64 = ASYNC_READ
     | POSIX_ACL
     | MAX_PAGES
     | NO_OPENDIR_SUPPORT
+    | SETXATTR_EXT
     | INIT_EXT;
 
 // OPEN の答えの印
@@ -404,6 +418,8 @@ struct St {
     writeback_cache: bool,
     /// INIT の POSIX_ACL: default_permissions になり、許しを ACL でも見る (Linux の fc->posix_acl)
     posix_acl: bool,
+    /// INIT の SETXATTR_EXT: SETXATTR の頭が 16 バイト (Linux の fc->setxattr_ext)
+    setxattr_ext: bool,
     nodes: BTreeMap<u64, Weak<Node>>,
     root: Weak<Node>,
     /// /dev/fuse の開いた口の数 (0 になったら切る)
@@ -424,6 +440,16 @@ struct St {
     /// fusectl にある (マウントから umount まで: Linux の fuse_ctl_add_conn と fuse_ctl_remove_conn)。マウントした時
     ctl: bool,
     born: u64,
+    /// fuseblk のもとのブロック装置 ((major, minor) と開いた口。umount まで持つ: Linux の sb->s_bdev_file)
+    bdev: Option<((u32, u32), Kind)>,
+    /// ファイルシステムのブロックの大きさ (fuse は 4096、fuseblk は blksize=: Linux の s_blocksize)
+    blksize: u32,
+    /// sync と syncfs を SYNCFS で知らせる (fuseblk と、INIT の HAS_SYNCFS: Linux の fc->sync_fs。ENOSYS でやめる)
+    sync_fs: bool,
+    /// /dev/fuse を CAP_SYS_ADMIN で開いた (HAS_SYNCFS を知らせて受ける: Linux の fc->syncfs_capable)
+    syncfs_capable: bool,
+    /// BMAP が ENOSYS だった (Linux の fc->no_bmap)
+    no_bmap: bool,
 }
 
 impl Conn {
@@ -759,8 +785,9 @@ fn send_init(conn: &Rc<Conn>) {
     put32(&mut a, KERNEL_VERSION);
     put32(&mut a, KERNEL_MINOR);
     put32(&mut a, READAHEAD as u32);
-    put32(&mut a, INIT_FLAGS as u32);
-    put32(&mut a, (INIT_FLAGS >> 32) as u32);
+    let flags = INIT_FLAGS | if conn.st.borrow().syncfs_capable { HAS_SYNCFS } else { 0 };
+    put32(&mut a, flags as u32);
+    put32(&mut a, (flags >> 32) as u32);
     a.resize(64, 0);
     if let Ok(r) = conn.make(INIT, 0, &[&a], 64, true, How::NoCreds, Some(init_end)) {
         conn.queue(r);
@@ -785,6 +812,10 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
                     st.rdplus = flags & DO_READDIRPLUS != 0;
                     st.rdplus_auto = st.rdplus && flags & READDIRPLUS_AUTO != 0;
                     st.writeback_cache = flags & WRITEBACK_CACHE != 0;
+                    st.setxattr_ext = flags & SETXATTR_EXT != 0;
+                    if flags & HAS_SYNCFS != 0 && st.syncfs_capable {
+                        st.sync_fs = true;
+                    }
                     if flags & POSIX_ACL != 0 {
                         st.default_permissions = true;
                         st.posix_acl = true;
@@ -834,6 +865,8 @@ fn ignore_end(_: &Rc<Conn>, _: Result<Vec<u8>, i64>) {}
 /// /dev/fuse の開いた口 (Linux の fuse_dev)。マウントの fd= にわたすと、そのつながりの口になる
 pub struct FuseDev {
     conn: RefCell<Option<Rc<Conn>>>,
+    /// CAP_SYS_ADMIN (はじめのユーザーの namespace の) で開いた (Linux の file_ns_capable(file, &init_user_ns, ...))
+    admin: bool,
 }
 
 impl FuseDev {
@@ -1341,22 +1374,37 @@ impl FileOps for FuseDev {
 
 /// /dev/fuse を置く (main.rs から)
 pub fn init() {
-    crate::file::register_chrdev(MAJOR, |mi, _| (mi == MINOR).then(|| Ok(Kind::Ops(Rc::new(FuseDev { conn: RefCell::new(None) })))));
+    crate::file::register_chrdev(MAJOR, |mi, _| {
+        (mi == MINOR).then(|| {
+            let admin = crate::cred::current().capable_noaudit(crate::cred::CAP_SYS_ADMIN);
+            Ok(Kind::Ops(Rc::new(FuseDev { conn: RefCell::new(None), admin })))
+        })
+    });
     // 0666: Linux の devtmpfs は 0600 で、udev の規則 (50-udev-default.rules の KERNEL=="fuse", MODE="0666") がだれでも
     // 開けるようにする。aios には udev がないのでここで (/dev/dri と同じ)。fusermount3 は setfsuid で呼んだ人になってから
     // 開くので、0600 だと root のほかはマウントできない
     crate::fs::add_dev("fuse", 0o666, false, MAJOR, MINOR);
 }
 
-/// mount -t fuse (vfs::register_filesystem): data は fd=、rootmode= (8 進)、user_id=、group_id= (みな要る)、
-/// default_permissions、allow_other、max_read=。知らないもの (blksize= も: fuseblk だけ) は EINVAL。fd が開いていなければ
-/// EBADF、/dev/fuse でなければ EINVAL。すでにマウントした口なら、そのつながりの根 (Linux の fuse_test_super)
-pub fn mount(data: &str) -> Result<InodeRef, i64> {
+/// マウントのオプション (Linux の fuse_fs_context)
+#[derive(Default)]
+struct Opts {
+    dev: Option<Rc<FuseDev>>,
+    rootmode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    dp: bool,
+    ao: bool,
+    max_read: Option<u32>,
+    blksize: Option<u32>,
+}
+
+/// オプションを読む (Linux の fuse_parse_param): fd=、rootmode= (8 進)、user_id=、group_id=、default_permissions、
+/// allow_other、max_read=、subtype=、blksize= (fuseblk だけ)。知らないもの、形のまちがいは EINVAL。fd が開いていなければ
+/// EBADF、/dev/fuse でなければ EINVAL
+fn parse_opts(data: &str, blk: bool) -> Result<Opts, i64> {
     let inval = crate::why::inval;
-    let mut dev: Option<Rc<FuseDev>> = None;
-    let (mut rootmode, mut uid, mut gid) = (None, None, None);
-    let (mut dp, mut ao) = (false, false);
-    let mut max_read = u32::MAX;
+    let mut o = Opts::default();
     for opt in data.split(',').filter(|o| !o.is_empty()) {
         let (k, v) = opt.split_once('=').map_or((opt, None), |(k, v)| (k, Some(v)));
         let num = |v: Option<&str>, radix: u32| v.and_then(|v| u32::from_str_radix(v, radix).ok()).ok_or_else(inval);
@@ -1364,32 +1412,89 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             "fd" => {
                 let n = num(v, 10)?;
                 let f = crate::sysfile::file_of(n as u64)?;
-                if dev.is_some() {
+                if o.dev.is_some() {
                     return Err(inval());
                 }
-                dev = Some(f.borrow().kind.ops::<FuseDev>().ok_or_else(inval)?);
+                o.dev = Some(f.borrow().kind.ops::<FuseDev>().ok_or_else(inval)?);
             }
             "rootmode" => {
                 let m = num(v, 8)?;
                 if !valid_type(m) {
                     return Err(inval());
                 }
-                rootmode = Some(m);
+                o.rootmode = Some(m);
             }
-            "user_id" => uid = Some(num(v, 10)?),
-            "group_id" => gid = Some(num(v, 10)?),
-            "default_permissions" if v.is_none() => dp = true,
-            "allow_other" if v.is_none() => ao = true,
-            "max_read" => max_read = num(v, 10)?,
+            "user_id" => o.uid = Some(num(v, 10)?),
+            "group_id" => o.gid = Some(num(v, 10)?),
+            "default_permissions" if v.is_none() => o.dp = true,
+            "allow_other" if v.is_none() => o.ao = true,
+            "max_read" => o.max_read = Some(num(v, 10)?),
             "subtype" if v.is_some() => {}
+            "blksize" if blk => o.blksize = Some(num(v, 10)?),
             _ => return Err(inval()),
         }
     }
-    let (Some(dev), Some(rootmode), Some(uid), Some(gid)) = (dev, rootmode, uid, gid) else { return Err(inval()) };
+    Ok(o)
+}
+
+/// mount -t fuse (vfs::register_filesystem): オプションは parse_opts (fd=、rootmode=、user_id=、group_id= は要る。blksize= は
+/// EINVAL)。すでにマウントした口なら、そのつながりの根 (Linux の fuse_test_super)
+pub fn mount(data: &str) -> Result<InodeRef, i64> {
+    let o = parse_opts(data, false)?;
+    let (Some(dev), Some(_), Some(_), Some(_)) = (&o.dev, o.rootmode, o.uid, o.gid) else { return Err(crate::why::inval()) };
     if let Some(c) = dev.conn() {
         return c.root().map(|r| r as InodeRef).ok_or(-ENOTCONN);
     }
+    new_conn(o, None)
+}
+
+/// mount -t fuseblk (vfs::register_filesystem_dev。Linux の fuseblk_fs_type と get_tree_bdev): オプションを読んでから、
+/// もとがなければ EINVAL、もとのブロック装置をたどる (sysfile::lookup_bdev: ENOTBLK ...)。同じ装置のマウントがあれば、
+/// その根 (読むだけかがちがえば EBUSY: Linux の sget_dev)。なければ装置を開き (ENXIO)、書くのに読むだけの装置は
+/// EACCES、オプションがそろわなければ EINVAL、blksize= (既定 512) は 2 のべきで、装置の論理ブロックから 4096 まで
+/// (ほかは EINVAL: Linux の sb_set_blocksize)。st_dev は装置の番号で、umount で DESTROY、sync と syncfs で SYNCFS
+pub fn mount_blk(source: Option<&str>, data: &str, ro: bool) -> Result<InodeRef, i64> {
+    const EBUSY: i64 = 16;
+    let inval = crate::why::inval;
+    let o = parse_opts(data, true)?;
+    let bd = crate::sysfile::lookup_bdev(source.ok_or_else(inval)?)?;
+    let same = CONNS.get().iter().filter_map(|w| w.upgrade()).find(|c| {
+        let st = c.st.borrow();
+        st.active && st.bdev.as_ref().is_some_and(|(d, _)| *d == bd)
+    });
+    if let Some(c) = same {
+        if vfs::sb_ro(c.fs) != ro {
+            return Err(-EBUSY);
+        }
+        return c.root().map(|r| r as InodeRef).ok_or(-ENOTCONN);
+    }
+    let file = crate::file::open_blkdev(bd.0, bd.1, if ro { crate::file::O_RDONLY } else { crate::file::O_RDWR })?;
+    let (dev_ro, lbs) = match &file {
+        Kind::Ops(f) => f.bdev().unwrap_or((false, 512)),
+        _ => (false, 512),
+    };
+    if !ro && dev_ro {
+        return Err(-EACCES);
+    }
+    let (Some(dev), Some(_), Some(_), Some(_)) = (&o.dev, o.rootmode, o.uid, o.gid) else { return Err(inval()) };
+    let bs = o.blksize.unwrap_or(512);
+    if !bs.is_power_of_two() || !(512..=PAGE as u32).contains(&bs) || bs < lbs || dev.conn().is_some() {
+        return Err(inval());
+    }
+    new_conn(o, Some((bd, file, bs)))
+}
+
+/// 新しいつながりと根 (Linux の fuse_fill_super_common)。blk は fuseblk の (装置の番号, 開いた口, blksize)
+fn new_conn(o: Opts, blk: Option<((u32, u32), Kind, u32)>) -> Result<InodeRef, i64> {
+    let (Some(dev), Some(rootmode), Some(uid), Some(gid)) = (o.dev, o.rootmode, o.uid, o.gid) else { return Err(crate::why::inval()) };
+    let (dp, ao, max_read) = (o.dp, o.ao, o.max_read.unwrap_or(u32::MAX));
     let fs = vfs::new_fs_id();
+    if let Some(((ma, mi), _, _)) = &blk {
+        vfs::set_fs_dev(fs, *ma, *mi);
+    }
+    let blksize = blk.as_ref().map_or(PAGE as u32, |b| b.2);
+    let sync_fs = blk.is_some();
+    let bdev = blk.map(|(d, f, _)| (d, f));
     start_writeback();
     let conn = Rc::new(Conn {
         fs,
@@ -1419,6 +1524,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             rdplus_auto: false,
             writeback_cache: false,
             posix_acl: false,
+            setxattr_ext: false,
             nodes: BTreeMap::new(),
             root: Weak::new(),
             devs: 1,
@@ -1431,6 +1537,11 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             congestion: DEFAULT_MAX_BACKGROUND * 3 / 4,
             ctl: true,
             born: crate::timer::epoch_ns(),
+            bdev,
+            blksize,
+            sync_fs,
+            syncfs_capable: dev.admin,
+            no_bmap: false,
         }),
         waiting: Rc::new(Cell::new(0)),
     });
@@ -1458,6 +1569,9 @@ fn show_opts(st: &St) -> String {
     }
     if st.max_read != u32::MAX {
         opts.push_str(&alloc::format!(",max_read={}", st.max_read));
+    }
+    if st.bdev.is_some() && st.blksize != 512 {
+        opts.push_str(&alloc::format!(",blksize={}", st.blksize));
     }
     opts
 }
@@ -1604,6 +1718,38 @@ impl Node {
     fn invalidate(&self) {
         self.st.borrow_mut().drop_pages();
         crate::vm::file_changed(self.id());
+    }
+
+    /// SETXATTR (値があれば) か REMOVEXATTR (Linux の fuse_setxattr と fuse_removexattr)。SETXATTR の頭は SETXATTR_EXT
+    /// なら size、flags、setxattr_flags、pad の 16 バイト、でなければ前の 8 バイト。ENOSYS なら、それからは EOPNOTSUPP
+    fn set_xattr(&self, name: &str, value: Option<&[u8]>, flags: u32, extra: u32) -> Result<(), i64> {
+        let (op, no) = if value.is_some() { (SETXATTR, NO_SETXATTR) } else { (REMOVEXATTR, NO_REMOVEXATTR) };
+        if !self.conn.has(no) {
+            return Err(-EOPNOTSUPP);
+        }
+        let r = match value {
+            Some(v) => {
+                let mut a = Vec::with_capacity(16);
+                put32(&mut a, v.len() as u32);
+                put32(&mut a, flags);
+                if self.conn.st.borrow().setxattr_ext {
+                    put32(&mut a, extra);
+                    put32(&mut a, 0);
+                }
+                self.conn.request(op, self.nodeid, &[&a, &cname(name), v], 0, false, How::Normal)
+            }
+            None => self.conn.request(op, self.nodeid, &[&cname(name)], 0, false, How::Normal),
+        };
+        match r {
+            Err(e) if e == -ENOSYS => {
+                self.conn.set_no(no);
+                Err(-EOPNOTSUPP)
+            }
+            r => {
+                self.stale();
+                r.map(|_| ())
+            }
+        }
     }
 
     /// 覚えた ACL を忘れる (Linux の forget_all_cached_acls: 覚えないものはそのまま)。属性を聞きなおすとき、SETATTR、
@@ -2951,11 +3097,38 @@ impl Inode for Node {
     fn may_have_xattrs(&self) -> bool {
         self.conn.has(NO_GETXATTR)
     }
+    /// 属性の blksize (2 のべきに切り下げ)。0 ならファイルシステムのブロックの大きさ (Linux の fuse_fillattr)
     fn blksize(&self) -> u32 {
         match self.st.borrow().blksize {
-            0 => PAGE as u32,
-            b => b,
+            0 => self.conn.st.borrow().blksize,
+            b => 1 << b.ilog2(),
         }
+    }
+    /// FIBMAP (Linux の fuse_bmap: ふつうのファイルだけ)。fuseblk でなければ、BMAP が ENOSYS だったら 0。ほかのエラーも 0
+    fn bmap(&self, block: u64) -> Option<Result<u64, i64>> {
+        if self.st.borrow().meta.mode & S_IFMT != S_IFREG {
+            return None;
+        }
+        let bs = {
+            let st = self.conn.st.borrow();
+            if st.bdev.is_none() || st.no_bmap {
+                return Some(Ok(0));
+            }
+            st.blksize
+        };
+        let mut a = Vec::with_capacity(16);
+        put64(&mut a, block);
+        put32(&mut a, bs);
+        put32(&mut a, 0);
+        Some(Ok(match self.conn.request(BMAP, self.nodeid, &[&a], 8, false, How::Normal) {
+            Ok(o) => u64_at(&o, 0),
+            Err(e) => {
+                if e == -ENOSYS {
+                    self.conn.st.borrow_mut().no_bmap = true;
+                }
+                0
+            }
+        }))
     }
     fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
         Some(Handle::open(self.rc(), flags).map(|h| h as InodeRef))
@@ -2974,14 +3147,22 @@ impl Inode for Node {
     fn umount_begin(&self) {
         self.conn.abort();
     }
-    /// umount: もう FORGET は送らない (Linux は SB_ACTIVE を落としてから inode を捨てる)
+    /// umount: もう FORGET は送らない (Linux は SB_ACTIVE を落としてから inode を捨てる)。fuseblk は、INIT が答えられて
+    /// いれば DESTROY を送って答えを待ち (だれでもない名前で、SIGKILL でも止まらない: Linux の fuse_send_destroy)、
+    /// それから切って、もとのブロック装置を閉じる (loop の AUTOCLEAR はここで外れる)
     fn unmounted(&self) {
-        {
+        let destroy = {
             let mut st = self.conn.st.borrow_mut();
             st.active = false;
             st.ctl = false;
+            st.bdev.is_some() && st.connected && st.initialized && !st.conn_error
+        };
+        if destroy {
+            let _ = self.conn.request(DESTROY, 0, &[], 0, false, How::NoCreds);
         }
         self.conn.abort();
+        let bdev = self.conn.st.borrow_mut().bdev.take();
+        drop(bdev);
     }
     /// Linux の fuse_permission: default_permissions なら mode と持ち主で、ないなら mode はサーバーが決める (ふつうの
     /// ファイルを動かすのだけは、x がどれかになければだめ)。どちらも、覚えた属性が古ければ GETATTR で聞きなおして
@@ -3111,29 +3292,7 @@ impl Inode for Node {
         })())
     }
     fn setxattr(&self, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), i64> {
-        let (op, no) = if value.is_some() { (SETXATTR, NO_SETXATTR) } else { (REMOVEXATTR, NO_REMOVEXATTR) };
-        if !self.conn.has(no) {
-            return Err(-EOPNOTSUPP);
-        }
-        let r = match value {
-            Some(v) => {
-                let mut a = Vec::with_capacity(8);
-                put32(&mut a, v.len() as u32);
-                put32(&mut a, flags);
-                self.conn.request(op, self.nodeid, &[&a, &cname(name), v], 0, false, How::Normal)
-            }
-            None => self.conn.request(op, self.nodeid, &[&cname(name)], 0, false, How::Normal),
-        };
-        match r {
-            Err(e) if e == -ENOSYS => {
-                self.conn.set_no(no);
-                Err(-EOPNOTSUPP)
-            }
-            r => {
-                self.stale();
-                r.map(|_| ())
-            }
-        }
+        self.set_xattr(name, value, flags, 0)
     }
     /// FUSE はいつも ACL を持つ (Linux の fuse_fill_super_common の SB_POSIXACL。POSIX_ACL がなければ、ACL は聞いて
     /// 書くだけで許しには使わない: fuse_get_inode_acl)
@@ -3155,7 +3314,11 @@ impl Inode for Node {
                 if v.len() > PAGE {
                     return Err(-E2BIG);
                 }
-                self.setxattr(name, Some(&v), 0)
+                // POSIX_ACL のサーバーには、書く人がファイルのグループでも CAP_FSETID もなければ setgid を落とさせる
+                // (Linux の in_group_or_capable。POSIX_ACL でないサーバーは ACL を素通しにするだけなので落とさない)
+                let c = crate::cred::current();
+                let kill = self.conn.st.borrow().posix_acl && !(c.in_group(self.meta().gid) || c.capable(crate::cred::CAP_FSETID));
+                self.set_xattr(name, Some(&v), 0, if kill { SETXATTR_ACL_KILL_SGID } else { 0 })
             }
             None => self.setxattr(name, None, 0),
         };
@@ -3571,6 +3734,12 @@ impl Inode for Handle {
     }
     fn blksize(&self) -> u32 {
         self.node.blksize()
+    }
+    fn bmap(&self, block: u64) -> Option<Result<u64, i64>> {
+        if self.dir {
+            return None;
+        }
+        self.node.bmap(block)
     }
     fn flush(&self) -> Result<(), i64> {
         if self.dir {
@@ -4050,9 +4219,27 @@ fn write_back_all(fs: Option<usize>, older: Option<u64>, how: How) -> Result<(),
     err.map_or(Ok(()), Err)
 }
 
-/// sync(2) と syncfs から (vm::sync_sleepy: main.rs が置く): 書き戻しのキャッシュを、書き出しのスレッドとして
+/// sync(2) と syncfs から (vm::sync_sleepy: main.rs が置く): 書き戻しのキャッシュを、書き出しのスレッドとして。それから
+/// fuseblk と HAS_SYNCFS のつながりに SYNCFS を、呼んだ人の名前で (読むだけのものと umount したものはしない。ENOSYS なら
+/// これからは送らない: Linux の fuse_sync_fs)。しくじれば、はじめのエラー
 pub fn sync_fs(fs: Option<usize>) -> Result<(), i64> {
-    write_back_all(fs, None, How::Flusher)
+    let mut r = write_back_all(fs, None, How::Flusher);
+    let conns: Vec<Rc<Conn>> = CONNS.get().iter().filter_map(|w| w.upgrade()).filter(|c| fs.is_none_or(|f| c.fs == f)).collect();
+    for c in conns {
+        let send = {
+            let st = c.st.borrow();
+            st.sync_fs && st.active && !vfs::sb_ro(c.fs)
+        };
+        if !send {
+            continue;
+        }
+        match c.request(SYNCFS, ROOT_ID, &[&[0u8; 8]], 0, false, How::Normal) {
+            Err(e) if e == -ENOSYS => c.st.borrow_mut().sync_fs = false,
+            Err(e) => r = r.and(Err(e)),
+            Ok(_) => {}
+        }
+    }
+    r
 }
 
 fn writeback_chan() -> usize {

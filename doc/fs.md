@@ -195,12 +195,12 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 読まれ、サーバーが書いた答えで返る (libfuse、fuser (mcpfs)、sshfs …)。
 
 - マウントのオプション: fd、rootmode、user_id、group_id は要る、default_permissions、allow_other、max_read、subtype。ほかと
-  blksize は EINVAL、fd が /dev/fuse でなければ EINVAL、閉じていれば EBADF。MS_RDONLY ならファイルシステムも読むだけ。
-  mountinfo の形は Linux と同じ
+  blksize (fuseblk のほか) は EINVAL、fd が /dev/fuse でなければ EINVAL、閉じていれば EBADF。MS_RDONLY ならファイルシステムも
+  読むだけ。mountinfo の形は Linux と同じ
 - INIT はマウントのときに送って答えを待たず、ほかの要求は INIT の答えまで待つ (SIGKILL でだけ起きる)。INIT で知らせる機能は
   aios が受けられるものだけ: ASYNC_READ、BIG_WRITES、HAS_IOCTL_DIR、DO_READDIRPLUS、READDIRPLUS_AUTO、NO_OPEN_SUPPORT、
-  PARALLEL_DIROPS、MAX_PAGES (256 ページまで)、NO_OPENDIR_SUPPORT、WRITEBACK_CACHE、POSIX_ACL (と flags2 のための
-  INIT_EXT)。SPLICE、passthrough、io_uring はない
+  PARALLEL_DIROPS、MAX_PAGES (256 ページまで)、NO_OPENDIR_SUPPORT、WRITEBACK_CACHE、POSIX_ACL、SETXATTR_EXT (と flags2
+  のための INIT_EXT)。SPLICE、passthrough、io_uring はない
 - /dev/fuse の read: 割りこみ (INTERRUPT) が先、次に FORGET、入れ物が max(8192, 80 + max_write) より小さければ EINVAL、入らない要求は待つ人に
   EIO、マウントの前は EPERM、切れたら ENODEV (read と readv は sysfile の 64 KiB ずつに分けない: FileOps::readv)。write は答え
   1 つ (短い、長さがちがう、error が正か -512 以下は EINVAL、知らない unique は ENOENT、形のまちがいは書いた人に EINVAL で待つ人に
@@ -233,7 +233,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   (Linux の LOOKUP_EXCL と LOOKUP_RENAME_TARGET: Inode::lookup_fresh)。作ったものの持ち主はサーバーが決める (要求の uid と
   gid で。ほかのファイルシステムのように作ったあとで chown しない: Inode::owns_new)
 - 開いた口ごとに OPEN / OPENDIR の fh (vfs::Inode::open_file が開いた口の inode を作る)。close のたびに FLUSH (その答えが close の
-  答え: Inode::flush。dup3 と close_range で閉じたものも。exit と exec の O_CLOEXEC では送らない)、最後の口で RELEASE (待たない)
+  答え: Inode::flush。dup3 と close_range で閉じたもの、exit と exec の O_CLOEXEC で閉じたものも: Linux の filp_close。exit では
+  出ていくプロセスから)、最後の口で RELEASE (待たない)
 - 読むのはページのキャッシュ (FOPEN_KEEP_CACHE でなければ開くときに捨てる。写しのページキャッシュも: Linux の
   invalidate_inode_pages2。写しているページはそのまま) か FOPEN_DIRECT_IO。先読みは Linux の ondemand
   readahead (mm/readahead.c。large folio はない: Linux の手本も THP なし): 開いた口ごとのまど (Ra: start、size、async_size、
@@ -273,7 +274,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   (つぎの書きこみでまたフォルト: Linux の page_mkclean)。msync(MS_SYNC) は書き出してから FSYNC (fsync_flags 1)、fsync は
   FSYNC 0、fdatasync は FSYNC 1 (Inode::fsync_file)。MS_ASYNC は何もしない (Linux も)。read / write は写しと同じページを
   見る (書き出す前の写しの書きこみも read で見え、write はすぐ写しに)。sync(2) と syncfs も書き出す (FSYNC は送らない。
-  SYNCFS は Linux も virtiofs だけ。syncfs は書けなければそのエラー: vm::write_back_sleepy)。ときどきの書き出し (Linux の
+  syncfs は書けなければそのエラー: vm::write_back_sleepy)。ときどきの書き出し (Linux の
   writeback の kupdate) は FUSE の書き出しのスレッド (fuse-writeback。はじめてのマウントで作る。答えないサーバーを待っても
   ext4 の書き出しは止まらない) が、vm.dirty_writeback_centisecs (既定 500) ごとに、書きはじめてから
   vm.dirty_expire_centisecs (既定 3000) をすぎたページのあるファイルの書いたページをみな書く (Linux の inode の
@@ -304,7 +305,9 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   other のビット、それから capability)。ACL は inode ごとに覚え、属性を聞きなおすとき、SETATTR、ACL を書いたとき (属性も
   忘れる)、LOOKUP の見なおし、INVAL_INODE で忘れる。POSIX_ACL がわかる前に作った inode (根) は覚えない (毎回聞く)。
   POSIX_ACL でなければ ACL は読み書きできるだけ。access(2) は Linux と同じく実の uid / gid と、root なら許された
-  capability で (access_override_creds)
+  capability で (access_override_creds)。INIT の答えが SETXATTR_EXT なら SETXATTR の頭は 16 バイト (size、flags、
+  setxattr_flags、pad) で、POSIX_ACL のサーバーに ACL を書く人がファイルのグループでも CAP_FSETID もなければ
+  setxattr_flags に ACL_KILL_SGID (setgid を落とすのはサーバー: Linux の fuse_set_acl の in_group_or_capable)
 - umount でどの名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
   これからは ENOTCONN)。umount -f (MNT_FORCE) は外せるかを見る前に切る (Linux の fuse_umount_begin: 答えないサーバーを待って
   いる人が ECONNABORTED で出られる)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)
@@ -337,7 +340,24 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   ちがい: ファイルの位置は動かせて write でも進む (Linux は nonseekable_open で lseek と pread / pwrite が ESPIPE、write では
   位置が進まないので同じ口で何度も書ける)、chmod と chown は EPERM (Linux は inode に残る)。max_background と
   congestion_threshold は覚えるだけ (aios はうしろの要求をためない)
-- ないもの: fuseblk、SETXATTR_EXT (ACL を書くときの KILL_SGID)。のこりは doc/todo.json の fuse
+- SYNCFS (Linux の fuse_sync_fs): fuseblk か、INIT の答えが HAS_SYNCFS (flags2 の 1<<12、7.47) のつながりは、sync(2) と
+  syncfs でページを書き出したあとに SYNCFS (nodeid 1、8 バイトの 0、呼んだ人の uid / gid / pid) を送る。読むだけのマウントには
+  送らない。ENOSYS なら、それからは送らない (syncfs は 0)、ほかのしくじりは syncfs のエラー (sync(2) は 0)。HAS_SYNCFS は
+  /dev/fuse を CAP_SYS_ADMIN で開いた口でだけ知らせ、受ける (Linux の syncfs_capable: aios は名前空間ごとの capability がない
+  ので、ただの CAP_SYS_ADMIN)
+- fuseblk (mount -t fuseblk。fuseblk.NAME も。Linux の fuseblk_fs_type と get_tree_bdev): source はブロック装置 (ない・空は
+  EINVAL、たどれなければそのエラー、nodev のマウントの上は EACCES、ブロック装置でなければ ENOTBLK: sysfile::lookup_bdev)。
+  オプションは fuse と同じに blksize= (既定 512。2 のべきで 512 から 4096、装置の論理ブロックより小さくなく、fd がまだ
+  マウントに使われていないこと。でなければ EINVAL。512 でなければ mountinfo に出る)。同じ装置がもうマウントされていれば、
+  そのつながりを使う (読むだけかがちがえば EBUSY)。装置はマウントのあいだ開いたまま (読み書きで開けなければ ENXIO、読むだけの
+  装置に読み書きでマウントすれば EACCES。loop 装置は外すと autoclear)。st_dev は装置の番号、st_blksize は属性の blksize (2 の
+  べきに下げる) か blksize。umount で、INIT の答えがあってつながっていれば DESTROY (nodeid 0、uid / gid / pid は 0 の force の
+  要求) を送って答えを待ってから切る (Linux の fuse_conn_destroy)。/proc/filesystems にも出る (nodev でない)
+- FIBMAP (ioctl 1。Linux の ioctl_fibmap と fuse_bmap): ふつうのファイルだけ (ほかはファイルシステムの ioctl へ)。
+  CAP_SYS_RAWIO がなければ EPERM、負のブロックは EINVAL (書き戻さない)。fuseblk でなければ 0、そうなら BMAP (block、
+  blocksize、ブロックはサーバーの答え) を送る。ENOSYS なら、それからは送らずに 0、ほかのしくじりも 0。INT_MAX をこえれば ERANGE
+  (0 を書き戻す)。bmap を持たないファイルシステムは EINVAL (0 を書き戻す)。aios のちがい: ext4 も bmap を持たないので EINVAL
+  (Linux は装置のブロック番号を返す)
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは
@@ -347,7 +367,7 @@ fusermount3 -u (-z で lazy)。root は toybox の umount で (-l で lazy、-f 
 のようなコマンドになる。サーバーが死ねば ENOTCONN で、`fusermount3 -u ~/mcp` で外す (doc/tools.md の
 「MCP のサーバーをファイルに (aios mcp と ~/mcp)」)。
 
-test/fuse.c は root で Linux 7.4-rc5 と 416 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
+test/fuse.c は root で Linux 7.4-rc5 と 1297 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
 
 ## loop 装置
 

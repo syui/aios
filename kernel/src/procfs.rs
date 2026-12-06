@@ -406,8 +406,11 @@ impl ProcInode {
         Ok(match self.node {
             Node::Mounts => crate::vfs::mounts_text(),
             Node::Cgroups => crate::cgroup::proc_cgroups().into(),
-            // 装置のないもの (mount(2) で使える種類: tmpfs と、置いた順の proc、sysfs ...)
-            Node::Filesystems => core::iter::once("tmpfs").chain(crate::vfs::nodev_filesystems()).map(|n| format!("nodev\t{}\n", n)).collect(),
+            // mount(2) で使える種類: tmpfs と、置いた順の proc、sysfs ... (ブロック装置の上のもの (fuseblk) は nodev なし)
+            Node::Filesystems => core::iter::once(("tmpfs", true))
+                .chain(crate::vfs::filesystems())
+                .map(|(n, nodev)| format!("{}\t{}\n", if nodev { "nodev" } else { "" }, n))
+                .collect(),
             // そのプロセス (代表スレッド。ゾンビでも) のいる cgroup
             Node::Cgroup(pid) => crate::cgroup::proc_text(leader_any(pid)?),
             Node::KernelCmdline => format!("{}\n", crate::dtb::bootargs().unwrap_or("")),

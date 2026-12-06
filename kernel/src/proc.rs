@@ -2737,6 +2737,19 @@ pub fn exit(code: i32) -> ! {
     exit_status(exited(code))
 }
 
+/// fd の表を手放す。最後に持っていたなら、閉じる口の FLUSH を小さい番号から (Linux の exit_files の close_files:
+/// filp_close の f_op->flush。FUSE。答えは見ない)
+fn exit_files(p: &mut Proc) {
+    if p.files.as_ref().is_some_and(|f| f.private()) {
+        let open: Vec<crate::file::FileRef> = p.files().fds.iter().flatten().map(|e| e.file.clone()).collect();
+        for f in &open {
+            let _ = crate::sysfile::flush_closed(Some(f));
+        }
+    }
+    p.files = None;
+    crate::smp::set_user_files(0);
+}
+
 /// perf (perf.rs: なくてもよい部分) に知らせること: fork した子 (inherit で数える相手に)、スレッドの終わり (数を
 /// まとめる)、exec (enable_on_exec)、prctl の PR_TASK_PERF_EVENTS_DISABLE / ENABLE
 pub trait PerfHooks: Sync {
@@ -2939,8 +2952,7 @@ fn exit_status(status: i32) -> ! {
             crate::signal::hand_over(p, l);
         }
         let p = current();
-        p.files = None;
-        crate::smp::set_user_files(0);
+        exit_files(p);
         p.state = State::Zombie;
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
         cgroup_changed(p.cgroup);
@@ -2962,8 +2974,7 @@ fn exit_status(status: i32) -> ! {
     reparent_kids(slot_of(p));
     drop(_p);
     let _p = crate::debug::span("proc:exit_files");
-    p.files = None;
-    crate::smp::set_user_files(0);
+    exit_files(p);
     crate::file::release_deferred(true);
     p.timers.clear();
     drop(_p);
@@ -3448,12 +3459,17 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     let files = Shared::new(p.files().clone());
     crate::smp::set_user_files(files.id());
     p.files = Some(files);
-    // 大きい番号から閉じる (Linux 7.4 の close_cloexec_files)
+    // 大きい番号から閉じる (Linux 7.4 の close_cloexec_files。filp_close の f_op->flush: FUSE の FLUSH)
+    let mut closed = Vec::new();
     for f in p.files().fds.iter_mut().rev() {
         if f.as_ref().is_some_and(|f| f.cloexec) {
-            *f = None;
+            closed.extend(f.take());
         }
     }
+    for f in &closed {
+        let _ = crate::sysfile::flush_closed(Some(&f.file));
+    }
+    drop(closed);
     // 前のアドレス空間 (持っていた前のプログラム)、それから #! のスクリプトを閉じる (Linux はどれも fput の task_work で、
     // execve から戻るときに積んだのと逆の順: O_CLOEXEC の口、exec_mmap の mmput、exec_binprm のスクリプト)
     drop(old);

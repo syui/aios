@@ -233,6 +233,11 @@ pub trait FileOps: core::any::Any {
     fn size(&self) -> Option<i64> {
         None
     }
+    /// ブロック装置なら (読むだけか、論理ブロックの大きさ) (Linux の bdev_read_only と bdev_logical_block_size: fuseblk の
+    /// マウントのもとに)
+    fn bdev(&self) -> Option<(bool, u32)> {
+        None
+    }
     /// lseek は何もせずいまの位置を返す (Linux の noop_llseek: fanotify)
     fn noop_seek(&self) -> bool {
         false

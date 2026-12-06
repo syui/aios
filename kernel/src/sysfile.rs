@@ -1702,8 +1702,8 @@ pub fn close(fd: u64) -> R {
 }
 
 /// fd の表から外したファイルを、落とす前に (Linux の filp_close の f_op->flush: FUSE の FLUSH。close、dup2 / dup3、
-/// close_range)
-fn flush_closed(f: Option<&FileRef>) -> Result<(), i64> {
+/// close_range、exec の close-on-exec、exit で表を捨てるとき)
+pub fn flush_closed(f: Option<&FileRef>) -> Result<(), i64> {
     let ino = match f.map(|f| f.borrow().kind.clone()) {
         Some(Kind::Inode(i, _)) if i.sleeps() => Some(i),
         _ => None,
@@ -3387,6 +3387,36 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
     {
         return r;
     }
+    // FIBMAP (Linux の file_ioctl の ioctl_fibmap: ふつうのファイルだけ。ほかは f_op の ioctl へ: FUSE のディレクトリは IOCTL)。
+    // CAP_SYS_RAWIO がなければ EPERM、負は EINVAL。ファイルシステムが bmap を持たなければ (tmpfs、proc、ext4 ...) EINVAL で、
+    // しくじったら 0 を書く
+    const FIBMAP: u64 = 1;
+    if req == FIBMAP {
+        let ino = match &f.borrow().kind {
+            Kind::Inode(i, _) if i.meta().mode & S_IFMT == vfs::S_IFREG => Some(i.clone()),
+            _ => None,
+        };
+        if let Some(ino) = ino {
+            const ERANGE: i64 = 34;
+            if !crate::cred::current().capable(crate::cred::CAP_SYS_RAWIO) {
+                return Err(-vfs::EPERM);
+            }
+            let mut v = [0u8; 4];
+            proc::current().pt().copy_in(&mut v, arg).ok_or(-EFAULT)?;
+            let b = i32::from_le_bytes(v);
+            if b < 0 {
+                return Err(crate::why::inval());
+            }
+            let (blk, r) = match ino.bmap(b as u64) {
+                None => (0, Err(crate::why::inval())),
+                Some(Ok(x)) if x > i32::MAX as u64 => (0, Err(-ERANGE)),
+                Some(Ok(x)) => (x as i32, Ok(0)),
+                Some(Err(e)) => (0, Err(e)),
+            };
+            out(arg, &blk.to_le_bytes())?;
+            return r;
+        }
+    }
     // pidfd (PIDFD_GET_INFO: pidfd.rs)
     let pidfd = match &f.borrow().kind {
         Kind::PidFd(pid) => Some((*pid, f.borrow().flags & file::PIDFD_THREAD != 0)),
@@ -3712,10 +3742,12 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
                 crate::tmpfs::parse_data(&data)?.new_root()?
             }
             // 装置のないもの (proc、sysfs、securityfs、efivarfs、cgroup2: vfs::register_filesystem で置いたもの。知らなければ
-            // ENODEV)。data は、見るもの (cgroup2 の nsdelegate) にわたす
+            // ENODEV)。data は、見るもの (cgroup2 の nsdelegate) にわたす。ブロック装置の上のもの (fuseblk) には、もとと
+            // 読むだけかも
             t => {
                 let data = if datap != 0 { user_str(datap)? } else { String::new() };
-                vfs::mount_nodev_data(t, &data)?
+                let src = if srcp != 0 { Some(user_str(srcp)?) } else { None };
+                vfs::mount_fs(t, src.as_deref(), &data, flags & MS_RDONLY != 0)?
             }
         };
         let source = if srcp != 0 { user_str(srcp)? } else { fstype.clone() };
@@ -3723,11 +3755,29 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
     };
     // MS_RDONLY の新しい tmpfs と FUSE は、マウントもファイルシステムも読むだけ (Linux の SB_RDONLY と MNT_READONLY)。
     // proc などの分けあうファイルシステムは、マウントだけ
-    if flags & MS_RDONLY != 0 && (fstype == "tmpfs" || fstype == "fuse" || fstype.starts_with("fuse.")) {
+    if flags & MS_RDONLY != 0 && (fstype == "tmpfs" || matches!(fstype.split('.').next(), Some("fuse" | "fuseblk"))) {
         vfs::set_sb_ro(root.id().0, true);
     }
     vfs::mount_ro(&full, root, &source, &fstype, flags & MS_RDONLY != 0, ms_attrs(flags))?;
     Ok(0)
+}
+
+/// マウントのもとのブロック装置 (Linux の lookup_bdev): 空のパスは EINVAL、たどれなければそのエラー、nodev のマウントの
+/// ものは EACCES、ブロック装置でなければ ENOTBLK。(major, minor) を返す
+pub fn lookup_bdev(path: &str) -> Result<(u32, u32), i64> {
+    const ENOTBLK: i64 = 15;
+    if path.is_empty() {
+        return Err(crate::why::inval());
+    }
+    let cwd = proc::current().files().cwd.clone();
+    let (full, ino) = vfs::lookup(&cwd, path, true)?;
+    if vfs::mount_flags(&full) & vfs::ATTR_NODEV != 0 {
+        return Err(-cred::EACCES);
+    }
+    if ino.meta().mode & S_IFMT != vfs::S_IFBLK {
+        return Err(-ENOTBLK);
+    }
+    fs::dev_of(&ino).ok_or(-ENOTBLK)
 }
 
 /// umount2(target, flags): いちばん上にかぶせたものを外す。MNT_DETACH はその下のマウントもいっしょに、UMOUNT_NOFOLLOW は

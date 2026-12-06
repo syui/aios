@@ -581,6 +581,9 @@ impl crate::file::FileOps for BlockFile {
     fn size(&self) -> Option<i64> {
         Some(blk_size(&self.0) as i64)
     }
+    fn bdev(&self) -> Option<(bool, u32)> {
+        Some((false, SECTOR as u32))
+    }
     fn stat(&self) -> crate::file::Stat {
         let (ma, mi) = dev_of_part(&self.0);
         crate::file::Stat::dev(crate::vfs::S_IFBLK | 0o660, ((ma as u64) << 8) | mi as u64)

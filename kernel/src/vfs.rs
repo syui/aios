@@ -474,6 +474,11 @@ pub trait Inode {
     fn ioctl(&self, _cmd: u64, _arg: usize) -> Option<Result<i64, i64>> {
         None
     }
+    /// FIBMAP: ファイルの block (ファイルシステムのブロックの大きさで) の装置の上のブロック (Linux の a_ops->bmap: FUSE は
+    /// BMAP)。None は bmap を持たない (EINVAL)
+    fn bmap(&self, _block: u64) -> Option<Result<u64, i64>> {
+        None
+    }
     /// getxattr(2) を size のまま聞く ((全体の大きさ, 中身))。None はふつうに getxattr で
     fn getxattr_sized(&self, _name: &str, _size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
         None
@@ -779,7 +784,8 @@ pub fn fs_opts(fs: usize) -> String {
     FS_OPTS.get().get(&fs).cloned().unwrap_or_default()
 }
 
-fn sb_ro(fs: usize) -> bool {
+/// ファイルシステムが読むだけか (Linux の sb_rdonly)
+pub fn sb_ro(fs: usize) -> bool {
     SB_RO.get().contains(&fs)
 }
 
@@ -912,13 +918,40 @@ pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
     n
 }
 
-/// 装置のないファイルシステムの種類 (Linux の file_system_type と register_filesystem: proc、sysfs、securityfs、efivarfs、
-/// cgroup、cgroup2)。名前と、マウントするときに根を作るもの (data は mount(2) のオプションの文字: cgroup2 の nsdelegate
-/// など。見ないものは捨てる)。main.rs が起動のときに置く (mount(2) と起動のときの /proc や /sys がここを引く)
-static FILESYSTEMS: crate::spinlock::SpinLock<alloc::vec::Vec<(&'static str, fn(&str) -> Result<InodeRef, i64>)>> = crate::spinlock::SpinLock::new(alloc::vec::Vec::new());
+/// マウントするときに根を作るもの
+#[derive(Clone, Copy)]
+enum FsMount {
+    /// 装置のないもの: data は mount(2) のオプションの文字 (cgroup2 の nsdelegate など。見ないものは捨てる)
+    Nodev(fn(&str) -> Result<InodeRef, i64>),
+    /// ブロック装置の上のもの (Linux の FS_REQUIRES_DEV: fuseblk): もと (mount(2) の source。なければ None)、data、
+    /// 読むだけか
+    Dev(fn(Option<&str>, &str, bool) -> Result<InodeRef, i64>),
+}
+
+/// ファイルシステムの種類 (Linux の file_system_type と register_filesystem: proc、sysfs、securityfs、efivarfs、
+/// cgroup、cgroup2、fuse、fuseblk ...)。main.rs が起動のときに置く (mount(2) と起動のときの /proc や /sys がここを引く)
+static FILESYSTEMS: crate::spinlock::SpinLock<alloc::vec::Vec<(&'static str, FsMount)>> = crate::spinlock::SpinLock::new(alloc::vec::Vec::new());
 
 pub fn register_filesystem(name: &'static str, mount: fn(&str) -> Result<InodeRef, i64>) {
-    FILESYSTEMS.lock().push((name, mount));
+    FILESYSTEMS.lock().push((name, FsMount::Nodev(mount)));
+}
+
+/// ブロック装置の上のもの (もと、data、読むだけか)
+pub fn register_filesystem_dev(name: &'static str, mount: fn(Option<&str>, &str, bool) -> Result<InodeRef, i64>) {
+    FILESYSTEMS.lock().push((name, FsMount::Dev(mount)));
+}
+
+/// fuse.NAME と fuseblk.NAME は fuse と fuseblk (NAME はサーバーの名前: Linux の FS_HAS_SUBTYPE)
+fn fs_base(name: &str) -> &str {
+    match name.split_once('.') {
+        Some((b @ ("fuse" | "fuseblk"), sub)) if !sub.is_empty() => b,
+        _ => name,
+    }
+}
+
+fn find_fs(name: &str) -> Result<FsMount, i64> {
+    let name = fs_base(name);
+    FILESYSTEMS.lock().iter().find(|(n, _)| *n == name).map(|&(_, f)| f).ok_or(-ENODEV)
 }
 
 /// 種類が name のファイルシステムの根を新しく作る (知らない種類は ENODEV)
@@ -926,20 +959,23 @@ pub fn mount_nodev(name: &str) -> Result<InodeRef, i64> {
     mount_nodev_data(name, "")
 }
 
-/// mount_nodev に data (オプション) をわたして
+/// mount_nodev に data (オプション) をわたして (ブロック装置の上のものは、もとがないので mount_fs と同じ EINVAL)
 pub fn mount_nodev_data(name: &str, data: &str) -> Result<InodeRef, i64> {
-    // fuse.NAME は fuse (NAME はサーバーの名前: Linux の FS_HAS_SUBTYPE)
-    let name = match name.split_once('.') {
-        Some(("fuse", sub)) if !sub.is_empty() => "fuse",
-        _ => name,
-    };
-    let f = FILESYSTEMS.lock().iter().find(|(n, _)| *n == name).map(|&(_, f)| f).ok_or(-ENODEV)?;
-    f(data)
+    mount_fs(name, None, data, false)
 }
 
-/// 装置のないファイルシステムの名前 (置いた順: /proc/filesystems)
-pub fn nodev_filesystems() -> alloc::vec::Vec<&'static str> {
-    FILESYSTEMS.lock().iter().map(|&(n, _)| n).collect()
+/// 種類が name のファイルシステムの根を新しく作る (mount(2) と fsconfig の FSCONFIG_CMD_CREATE): 装置のないものは
+/// data から、ブロック装置の上のものは、もと (source) と読むだけかも
+pub fn mount_fs(name: &str, source: Option<&str>, data: &str, ro: bool) -> Result<InodeRef, i64> {
+    match find_fs(name)? {
+        FsMount::Nodev(f) => f(data),
+        FsMount::Dev(f) => f(source, data, ro),
+    }
+}
+
+/// ファイルシステムの名前と、装置がいらないか (置いた順: /proc/filesystems)
+pub fn filesystems() -> alloc::vec::Vec<(&'static str, bool)> {
+    FILESYSTEMS.lock().iter().map(|&(n, f)| (n, matches!(f, FsMount::Nodev(_)))).collect()
 }
 
 /// dir (すでにあるディレクトリ) の上に fs の根をかぶせる (いまの表に)
@@ -1774,7 +1810,7 @@ pub fn set_sb_ro(fs: usize, ro: bool) {
 
 /// 装置のないファイルシステム name があるか (fsopen: なければ ENODEV)
 pub fn has_filesystem(name: &str) -> bool {
-    name == "tmpfs" || FILESYSTEMS.lock().iter().any(|(n, _)| *n == name)
+    name == "tmpfs" || find_fs(name).is_ok()
 }
 
 /// path (先頭 / なし、たどったあと) をふくむマウントの、マウント先のパスと根 (open_by_handle_at が、そのファイル

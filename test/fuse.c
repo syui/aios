@@ -35,14 +35,17 @@
 #include <sys/wait.h>
 #include <grp.h>
 #include <sys/xattr.h>
+#include <linux/capability.h>
+#include <linux/fs.h>
+#include <linux/loop.h>
 #include <unistd.h>
 
 // ---- fuse.h (7.47) のうち使うもの ----
 enum {
     LOOKUP = 1, FORGET = 2, GETATTR = 3, SETATTR = 4, READLINK = 5, MKNOD = 8, OPEN = 14, READ = 15, WRITE = 16, STATFS = 17,
     RELEASE = 18, FSYNC = 20, SETXATTR = 21, GETXATTR = 22, LISTXATTR = 23, REMOVEXATTR = 24, FLUSH = 25, INIT = 26, OPENDIR = 27,
-    READDIR = 28, RELEASEDIR = 29, ACCESS = 34, CREATE = 35, INTERRUPT = 36, DESTROY = 38, IOCTL = 39, POLL = 40, BATCH_FORGET = 42,
-    NOTIFY_REPLY = 41, READDIRPLUS = 44, LSEEK = 46, STATX = 52,
+    READDIR = 28, RELEASEDIR = 29, ACCESS = 34, CREATE = 35, INTERRUPT = 36, BMAP = 37, DESTROY = 38, IOCTL = 39, POLL = 40,
+    BATCH_FORGET = 42, NOTIFY_REPLY = 41, READDIRPLUS = 44, LSEEK = 46, SYNCFS = 50, STATX = 52,
 };
 #define FOPEN_DIRECT_IO (1 << 0)
 #define FOPEN_KEEP_CACHE (1 << 1)
@@ -50,6 +53,10 @@ enum {
 #define READDIRPLUS_AUTO (1 << 14)
 #define WRITEBACK_CACHE (1 << 16)
 #define POSIX_ACL (1 << 20)
+#define SETXATTR_EXT (1u << 29)
+#define INIT_EXT (1u << 30)
+// flags2 (INIT_EXT のとき): 64 ビットの印の上の 32 ビット
+#define HAS_SYNCFS2 (1u << 12)
 
 struct in_header {
     uint32_t len, opcode;
@@ -190,7 +197,7 @@ static const char *opname(uint32_t op) {
         [FLUSH] = "FLUSH", [INIT] = "INIT",
         [OPENDIR] = "OPENDIR", [READDIR] = "READDIR", [RELEASEDIR] = "RELEASEDIR", [ACCESS] = "ACCESS",
         [INTERRUPT] = "INTERRUPT", [DESTROY] = "DESTROY", [IOCTL] = "IOCTL", [POLL] = "POLL", [NOTIFY_REPLY] = "NOTIFY_REPLY", [BATCH_FORGET] = "BATCH_FORGET",
-        [READDIRPLUS] = "READDIRPLUS", [LSEEK] = "LSEEK", [STATX] = "STATX",
+        [READDIRPLUS] = "READDIRPLUS", [LSEEK] = "LSEEK", [STATX] = "STATX", [BMAP] = "BMAP", [SYNCFS] = "SYNCFS",
     };
     static char b[16];
     if (op < sizeof n / sizeof n[0] && n[op])
@@ -260,6 +267,8 @@ struct shared {
     volatile uint16_t init_bg, init_cong;
     // 書き戻しのキャッシュの段: SETATTR に答える (ほかの段は ENOSYS のまま)
     volatile int wb;
+    // fuseblk の段: BMAP と SYNCFS の答えのエラー (0 なら答える)
+    volatile int bmap_err, syncfs_err;
 };
 static struct shared *sh;
 
@@ -319,8 +328,8 @@ static struct node *node_of(uint64_t id) {
 
 // 属性の持ち主 (default_permissions の段では、root でない人がマウントしたときのように 65534)
 static uint32_t attr_uid;
-// INIT の答えの flags (readdirplus の段で DO_READDIRPLUS と READDIRPLUS_AUTO)
-static uint32_t init_flags;
+// INIT の答えの flags (readdirplus の段で DO_READDIRPLUS と READDIRPLUS_AUTO) と flags2 (0 でなければ INIT_EXT も)
+static uint32_t init_flags, init_flags2;
 
 static void fill_attr(struct fattr *a, struct node *n) {
     memset(a, 0, sizeof *a);
@@ -727,15 +736,20 @@ static int serve_one(char *buf, ssize_t n) {
         return 0;
     }
     case SETXATTR: {
-        // system.* だけ (ほかは前のとおり ENOSYS)。hello の system.posix_acl_access は覚える
+        // system.* だけ (ほかは前のとおり ENOSYS)。hello の system.posix_acl_access は覚える。SETXATTR_EXT と答えたら頭は
+        // 16 バイト (size、flags、setxattr_flags、pad)
         struct setxattr_in *x = arg;
-        const char *name = (char *)arg + sizeof *x;
+        int ext = (init_flags & SETXATTR_EXT) != 0;
+        const char *name = (char *)arg + (ext ? 16 : sizeof *x);
         const char *val = name + strlen(name) + 1;
+        char ef[40] = "";
+        if (ext)
+            snprintf(ef, sizeof ef, " setxattr_flags %#x", ((uint32_t *)arg)[2]);
         if (strncmp(name, "system.", 7)) {
             logf_("%s %llu (not handled)", opname(h->opcode), (unsigned long long)h->nodeid);
             return reply(h->unique, -ENOSYS, NULL, 0), 0;
         }
-        logf_("SETXATTR %llu %s size %u flags %#x: %s (%s)", (unsigned long long)h->nodeid, name, x->size, x->flags,
+        logf_("SETXATTR %llu %s size %u flags %#x%s: %s (%s)", (unsigned long long)h->nodeid, name, x->size, x->flags, ef,
               !strncmp(name, "system.posix_acl_", 17) ? acl_str(val, x->size) : "...", whom(h));
         if (h->nodeid == 2 && !strcmp(name, "system.posix_acl_access") && x->size <= sizeof acl_hello) {
             acl_loaded = 1;
@@ -857,9 +871,25 @@ static int serve_one(char *buf, ssize_t n) {
         logf_("INTERRUPT");
         return 0;
     case DESTROY:
-        logf_("DESTROY");
+        logf_("DESTROY %llu (%s)", (unsigned long long)h->nodeid, whom(h));
         reply(h->unique, 0, NULL, 0);
         return 1;
+    case BMAP: {
+        // FIBMAP (fuseblk だけ): 答えは block + 1000
+        struct {
+            uint64_t block;
+            uint32_t blocksize, padding;
+        } *b = arg;
+        logf_("BMAP %llu block %llu blocksize %u (%s)", (unsigned long long)h->nodeid, (unsigned long long)b->block, b->blocksize,
+              whom(h));
+        uint64_t o = b->block + 1000;
+        reply(h->unique, -sh->bmap_err, sh->bmap_err ? NULL : &o, sh->bmap_err ? 0 : sizeof o);
+        return 0;
+    }
+    case SYNCFS:
+        logf_("SYNCFS %llu len %u (%s)%s", (unsigned long long)h->nodeid, h->len, whom(h), sh->syncfs_err ? ", answer error" : "");
+        reply(h->unique, -sh->syncfs_err, NULL, 0);
+        return 0;
     default:
         logf_("%s %llu (not handled)", opname(h->opcode), (unsigned long long)h->nodeid);
         reply(h->unique, -ENOSYS, NULL, 0);
@@ -876,8 +906,10 @@ static int serve_init(char *buf, int checks) {
     }
     struct in_header *h = (struct in_header *)buf;
     struct init_in *in = (struct init_in *)(buf + sizeof *h);
-    logf_("INIT len %u unique %s nodeid %llu (%s) %u.%u max_readahead %u", h->len, h->unique ? "set" : "0",
-          (unsigned long long)h->nodeid, whom(h), in->major, in->minor, in->max_readahead);
+    // HAS_SYNCFS は /dev/fuse を CAP_SYS_ADMIN で開いたときだけ知らせる
+    logf_("INIT len %u unique %s nodeid %llu (%s) %u.%u max_readahead %u%s%s", h->len, h->unique ? "set" : "0",
+          (unsigned long long)h->nodeid, whom(h), in->major, in->minor, in->max_readahead,
+          in->flags & SETXATTR_EXT ? " setxattr_ext" : "", in->flags & INIT_EXT && in->flags2 & HAS_SYNCFS2 ? " has_syncfs" : "");
     if (checks) {
         // 答えの形のまちがい
         struct out_header oh = {sizeof oh, 0, h->unique};
@@ -900,7 +932,8 @@ static int serve_init(char *buf, int checks) {
     o.major = 7;
     o.minor = 47;
     o.max_readahead = in->max_readahead;
-    o.flags = init_flags;
+    o.flags = init_flags | (init_flags2 ? INIT_EXT : 0);
+    o.flags2 = init_flags2;
     o.max_write = 65536;
     o.time_gran = 1;
     o.max_background = sh->init_bg;
@@ -1019,10 +1052,19 @@ static void acl_set(const char *what, const char *path, const char *name, uint32
     printf("%s: %s\n", what, err(setxattr(path, name, b, len, flags)));
 }
 
+// mountinfo で LOOP と出すもと (loop の番号は Linux と aios でちがうことがある)
+static char loop_path[64];
+
 static void mountinfo_at(const char *mnt) {
     FILE *f = fopen("/proc/self/mountinfo", "r");
     char line[1024];
     while (f && fgets(line, sizeof line, f)) {
+        char *lp = *loop_path ? strstr(line, loop_path) : NULL;
+        if (lp) {
+            size_t n = strlen(loop_path);
+            memmove(lp + 4, lp + n, strlen(lp + n) + 1);
+            memcpy(lp, "LOOP", 4);
+        }
         char *sp = strchr(line, ' ');
         if (!sp)
             continue;
@@ -2118,6 +2160,8 @@ int main(int argc, char **argv) {
             show();
             munmap(p, 4096);
         }
+        // mtime が写しで書いた時刻から変わるように (同じ jiffy のうちなら Linux は時刻を汚さず、sync で SETATTR を送らない)
+        usleep(20000);
         printf("pwrite 1 at 2: %s\n", err(pwrite(c, "S", 1, 2)));
         sync();
         printf("sync\n");
@@ -2250,6 +2294,55 @@ int main(int argc, char **argv) {
         for (; shown < sh->n; shown++)
             printf("  srv: %s\n", sh->line[shown]);
         sh->wb = 0;
+        init_flags = 0;
+    }
+
+    printf("== setxattr ext\n");
+    {
+        // INIT の答えの SETXATTR_EXT (7.33): SETXATTR の頭が 16 バイト (size、flags、setxattr_flags、pad)。POSIX_ACL の
+        // サーバーには、ACL を書く人がファイルのグループでも CAP_FSETID もなければ setxattr_flags に ACL_KILL_SGID (1)
+        // (Linux の fuse_set_acl の in_group_or_capable)。POSIX_ACL でなければつけない
+        const struct acl_ent min[] = {{ACL_UO, 6, 0}, {ACL_GO, 4, 0}, {ACL_O, 4, 0}};
+        for (int round = 0; round < 2; round++) {
+            init_flags = SETXATTR_EXT | (round == 0 ? POSIX_ACL : 0);
+            fd = open("/dev/fuse", O_RDWR);
+            snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0,allow_other", fd);
+            printf("mount (%s): %s\n", round == 0 ? "POSIX_ACL" : "no POSIX_ACL", err(mount("fusetest", mnt, "fuse", 0, opts)));
+            srv = start(fd, 0, 0);
+            close(fd);
+            usleep(20000);
+            acl_set("root: set hello", at("hello"), "system.posix_acl_access", 2, min, 3, 0);
+            for (int c = 0; c < 2; c++) {
+                // root のまま effective から CAP_FSETID を落とす。c 1 はグループも 1000 に (hello のグループは 0)
+                pid_t p = fork();
+                if (p == 0) {
+                    if (c == 1 && (setgroups(0, NULL) || setresgid(1000, 1000, 1000)))
+                        _exit(9);
+                    struct __user_cap_header_struct ch = {_LINUX_CAPABILITY_VERSION_3, 0};
+                    struct __user_cap_data_struct cd[2];
+                    syscall(SYS_capget, &ch, cd);
+                    cd[0].effective &= ~(1u << CAP_FSETID);
+                    if (syscall(SYS_capset, &ch, cd))
+                        printf("capset: %s\n", err(-1));
+                    acl_set(c ? "gid 1000 without CAP_FSETID: set hello" : "gid 0 without CAP_FSETID: set hello", at("hello"),
+                            "system.posix_acl_access", 2, min, 3, 0);
+                    if (c == 1)
+                        printf("gid 1000 without CAP_FSETID: remove hello: %s\n", err(removexattr(at("hello"), "system.posix_acl_access")));
+                    fflush(stdout);
+                    _exit(0);
+                }
+                int st;
+                waitpid(p, &st, 0);
+                if (!WIFEXITED(st) || WEXITSTATUS(st))
+                    printf("child %d: status %#x\n", c, st);
+            }
+            show();
+            printf("umount: %s\n", err(umount2(mnt, 0)));
+            wait_server(srv);
+            __sync_synchronize();
+            for (; shown < sh->n; shown++)
+                printf("  srv: %s\n", sh->line[shown]);
+        }
         init_flags = 0;
     }
 
@@ -2792,6 +2885,235 @@ int main(int argc, char **argv) {
         __sync_synchronize();
         for (; shown < sh->n; shown++)
             printf("  srv: %s\n", sh->line[shown]);
+    }
+    printf("== syncfs, HAS_SYNCFS\n");
+    {
+        // INIT の答えの HAS_SYNCFS (7.47): sync と syncfs を SYNCFS で知らせる。/dev/fuse を CAP_SYS_ADMIN で開いたつながり
+        // だけ (ほかは INIT で知らせず、答えにあっても送らない: Linux の fuse_syncfs_enable)
+        init_flags2 = HAS_SYNCFS2;
+        for (int round = 0; round < 2; round++) {
+            // 2 回目は effective から CAP_SYS_ADMIN を落として開く
+            struct __user_cap_header_struct ch = {_LINUX_CAPABILITY_VERSION_3, 0};
+            struct __user_cap_data_struct cd[2];
+            syscall(SYS_capget, &ch, cd);
+            if (round == 1) {
+                cd[0].effective &= ~(1u << CAP_SYS_ADMIN);
+                if (syscall(SYS_capset, &ch, cd))
+                    printf("capset: %s\n", err(-1));
+            }
+            fd = open("/dev/fuse", O_RDWR);
+            if (round == 1) {
+                cd[0].effective |= 1u << CAP_SYS_ADMIN;
+                if (syscall(SYS_capset, &ch, cd))
+                    printf("capset back: %s\n", err(-1));
+            }
+            printf("%s\n", round ? "opened without CAP_SYS_ADMIN" : "opened by root");
+            snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+            printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+            srv = start(fd, 0, 0);
+            close(fd);
+            show();
+            int rf = open(mnt, O_RDONLY | O_DIRECTORY);
+            printf("syncfs: %s\n", err(syncfs(rf)));
+            show();
+            sync();
+            printf("sync\n");
+            show();
+            close(rf);
+            wait_srv("RELEASEDIR");
+            printf("umount: %s\n", err(umount2(mnt, 0)));
+            wait_server(srv);
+            __sync_synchronize();
+            for (; shown < sh->n; shown++)
+                printf("  srv: %s\n", sh->line[shown]);
+        }
+        init_flags2 = 0;
+    }
+
+    printf("== fuseblk\n");
+    {
+        // fuseblk (Linux の fuseblk_fs_type: ntfs-3g、exfat-fuse): もとはブロック装置 (ここでは loop) のパス。オプションを
+        // 見てから、もとがなければ EINVAL、ブロック装置でなければ ENOTBLK。blksize= (既定 512。2 のべきで、装置の論理ブロック
+        // から 4096 まで)。st_dev は装置の番号。同じ装置をもう一度マウントすると同じもの。umount で DESTROY (答えを待つ)。
+        // sync と syncfs で SYNCFS (ENOSYS なら送らなくなる。読むだけのものは送らない)。FIBMAP で BMAP
+        char img[320];
+        snprintf(img, sizeof img, "%s/fuseblk.img", base);
+        int bf = open(img, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        printf("ftruncate img: %s\n", err(ftruncate(bf, 1 << 20)));
+        int lc = open("/dev/loop-control", O_RDWR);
+        int ln = ioctl(lc, LOOP_CTL_GET_FREE);
+        close(lc);
+        snprintf(loop_path, sizeof loop_path, "/dev/loop%d", ln);
+        int lf = open(loop_path, O_RDWR);
+        printf("loop set fd: %s\n", err(ioctl(lf, LOOP_SET_FD, bf)));
+        struct stat ls;
+        stat(loop_path, &ls);
+
+        fd = open("/dev/fuse", O_RDWR);
+        char o2[512];
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("source a regular file: %s\n", err(mount(img, mnt, "fuseblk", 0, opts)));
+        printf("source a char device: %s\n", err(mount("/dev/null", mnt, "fuseblk", 0, opts)));
+        printf("source missing: %s\n", err(mount("/nonexistent-dev", mnt, "fuseblk", 0, opts)));
+        printf("no source: %s\n", err(mount(NULL, mnt, "fuseblk", 0, opts)));
+        snprintf(o2, sizeof o2, "%s,colour=red", opts);
+        printf("unknown option, source a regular file: %s\n", err(mount(img, mnt, "fuseblk", 0, o2)));
+        snprintf(o2, sizeof o2, "fd=%d,rootmode=40755,group_id=0", fd);
+        printf("no user_id: %s\n", err(mount(loop_path, mnt, "fuseblk", 0, o2)));
+        const char *bad_bs[] = {"1000", "256", "8192", "0", "x"};
+        for (int i = 0; i < 5; i++) {
+            snprintf(o2, sizeof o2, "%s,blksize=%s", opts, bad_bs[i]);
+            printf("blksize=%s: %s\n", bad_bs[i], err(mount(loop_path, mnt, "fuseblk", 0, o2)));
+        }
+        snprintf(o2, sizeof o2, "%s,blksize=1024", opts);
+        printf("mount: %s\n", err(mount(loop_path, mnt, "fuseblk", 0, o2)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        mountinfo();
+        show();
+        struct stat ms;
+        int r = stat(mnt, &ms);
+        printf("stat: %s, st_dev is the loop device: %s\n", err(r), r == 0 && ms.st_dev == ls.st_rdev ? "yes" : "no");
+        pstat("stat hello", "hello");
+        pstat("stat big", "big");
+        show();
+
+        // FIBMAP (CAP_SYS_RAWIO。負は EINVAL。ディレクトリは bmap がないので EINVAL で 0 を書く)
+        int hf = open(at("hello"), O_RDONLY);
+        int blk = 3;
+        r = ioctl(hf, FIBMAP, &blk);
+        printf("FIBMAP hello 3: %s, block %d\n", err(r), blk);
+        blk = -1;
+        r = ioctl(hf, FIBMAP, &blk);
+        printf("FIBMAP hello -1: %s, block %d\n", err(r), blk);
+        pid_t c = fork();
+        if (c == 0) {
+            if (setresuid(1000, 1000, 1000))
+                _exit(1);
+            int b = 3;
+            int rr = ioctl(hf, FIBMAP, &b);
+            printf("uid 1000: FIBMAP hello: %s, block %d\n", err(rr), b);
+            _exit(0);
+        }
+        int st;
+        waitpid(c, &st, 0);
+        int df = open(mnt, O_RDONLY | O_DIRECTORY);
+        blk = 1;
+        r = ioctl(df, FIBMAP, &blk);
+        printf("FIBMAP the root dir: %s, block %d\n", err(r), blk);
+        close(df);
+        show();
+        sh->bmap_err = ENOSYS;
+        blk = 5;
+        r = ioctl(hf, FIBMAP, &blk);
+        printf("FIBMAP hello 5, server answers ENOSYS: %s, block %d\n", err(r), blk);
+        blk = 6;
+        r = ioctl(hf, FIBMAP, &blk);
+        printf("FIBMAP hello 6: %s, block %d\n", err(r), blk);
+        sh->bmap_err = 0;
+        close(hf);
+        show();
+
+        // SYNCFS
+        int rf = open(mnt, O_RDONLY | O_DIRECTORY);
+        printf("syncfs: %s\n", err(syncfs(rf)));
+        show();
+        sync();
+        printf("sync\n");
+        show();
+        sh->syncfs_err = EIO;
+        printf("syncfs, server answers EIO: %s\n", err(syncfs(rf)));
+        sh->syncfs_err = ENOSYS;
+        printf("syncfs, server answers ENOSYS: %s\n", err(syncfs(rf)));
+        printf("syncfs again: %s\n", err(syncfs(rf)));
+        sync();
+        printf("sync\n");
+        show();
+        sh->syncfs_err = 0;
+        close(rf);
+
+        // 同じ装置をもう一度: 同じもの (オプションはそのまま)。読むだけにはできない (EBUSY)。外しても DESTROY は来ない
+        int fd2 = open("/dev/fuse", O_RDWR);
+        snprintf(o2, sizeof o2, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd2);
+        printf("mount the same device again: %s\n", err(mount(loop_path, mnt2, "fuseblk", 0, o2)));
+        struct stat m2;
+        r = stat(mnt2, &m2);
+        printf("stat it: %s, the same as the first: %s\n", err(r), r == 0 && m2.st_dev == ms.st_dev && m2.st_ino == ms.st_ino ? "yes" : "no");
+        mountinfo_at(mnt2);
+        printf("mount it read-only: %s\n", err(mount(loop_path, mnt2, "fuseblk", MS_RDONLY, o2)));
+        printf("umount the second: %s\n", err(umount2(mnt2, 0)));
+        close(fd2);
+        show();
+
+        // マウントしているあいだの LOOP_CLR_FD は AUTOCLEAR の印だけ (外して閉じたときに外れる)
+        printf("loop clear fd while mounted: %s\n", err(ioctl(lf, LOOP_CLR_FD, 0)));
+        struct loop_info64 li;
+        r = ioctl(lf, LOOP_GET_STATUS64, &li);
+        printf("loop status: %s, autoclear %s\n", err(r), r == 0 && li.lo_flags & LO_FLAGS_AUTOCLEAR ? "set" : "not set");
+        close(lf);
+        lf = open(loop_path, O_RDONLY);
+        printf("loop status after close: %s\n", err(ioctl(lf, LOOP_GET_STATUS64, &li)));
+        close(lf);
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        lf = open(loop_path, O_RDONLY);
+        printf("loop status after umount: %s\n", err(ioctl(lf, LOOP_GET_STATUS64, &li)));
+        close(lf);
+
+        // 読むだけの装置: 読み書きのマウントは EACCES、読むだけのマウントは SYNCFS を送らない
+        int rb = open(img, O_RDONLY);
+        lf = open(loop_path, O_RDWR);
+        printf("loop set fd read-only: %s\n", err(ioctl(lf, LOOP_SET_FD, rb)));
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount rw on a read-only device: %s\n", err(mount(loop_path, mnt, "fuseblk", 0, opts)));
+        printf("mount ro: %s\n", err(mount(loop_path, mnt, "fuseblk", MS_RDONLY, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        mountinfo();
+        show();
+        rf = open(mnt, O_RDONLY | O_DIRECTORY);
+        printf("syncfs: %s\n", err(syncfs(rf)));
+        close(rf);
+        show();
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        printf("loop clear fd: %s\n", err(ioctl(lf, LOOP_CLR_FD, 0)));
+        close(lf);
+        close(rb);
+
+        // 論理ブロックが 4096 の装置: blksize もそれから
+        lf = open(loop_path, O_RDWR);
+        printf("loop set fd: %s\n", err(ioctl(lf, LOOP_SET_FD, bf)));
+        printf("loop block size 4096: %s\n", err(ioctl(lf, LOOP_SET_BLOCK_SIZE, 4096)));
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount, blksize 512: %s\n", err(mount(loop_path, mnt, "fuseblk", 0, opts)));
+        snprintf(o2, sizeof o2, "%s,blksize=2048", opts);
+        printf("mount, blksize=2048: %s\n", err(mount(loop_path, mnt, "fuseblk", 0, o2)));
+        snprintf(o2, sizeof o2, "%s,blksize=4096", opts);
+        printf("mount, blksize=4096: %s\n", err(mount(loop_path, mnt, "fuseblk", 0, o2)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        mountinfo();
+        pstat("stat hello", "hello");
+        show();
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        printf("loop clear fd: %s\n", err(ioctl(lf, LOOP_CLR_FD, 0)));
+        close(lf);
+        close(bf);
+        unlink(img);
+        *loop_path = 0;
     }
     rmdir(mnt);
     rmdir(mnt2);
