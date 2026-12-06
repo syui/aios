@@ -5,6 +5,7 @@ extern crate alloc;
 
 mod aiproc;
 mod cgroup;
+mod cgroup1;
 mod apparmor;
 mod audit;
 mod auditfilter;
@@ -284,10 +285,9 @@ pub extern "C" fn kmain() -> ! {
     vfs::register_filesystem("sysfs", |_| Ok(sysfs::new_root()));
     vfs::register_filesystem("securityfs", |_| Ok(securityfs::new_root()));
     vfs::register_filesystem("efivarfs", |_| efivarfs::new_root());
-    // cgroup (v1: 名前つきの木がなく、controller (pids) も v1 には渡さないので、マウントは EINVAL) と cgroup2 (分けあう
-    // 1 つの木。cgroup.rs)。
+    // cgroup (v1 の名前つきの木: cgroup1.rs。controller は v2 にあるまま) と cgroup2 (分けあう 1 つの木。cgroup.rs)。
     // clone3 の CLONE_INTO_CGROUP の行き先もそこで決める
-    vfs::register_filesystem("cgroup", cgroup::mount_v1);
+    vfs::register_filesystem("cgroup", cgroup1::mount);
     vfs::register_filesystem("cgroup2", cgroup::mount);
     // FUSE (/dev/fuse とマウント: fuse.rs)
     vfs::register_filesystem("fuse", fuse::mount);

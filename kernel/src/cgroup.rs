@@ -56,7 +56,8 @@
 //              持つはじめのもの (Proc の memcg: 移す・+memory / -memory のたびに mem_refresh)。-memory / rmdir した入れものは
 //              ページがなくなるまで残る (cgroup.stat の nr_dying_subsys_memory)
 //   io         +io で子に io.stat (空: 数えない)。根の io.stat はディスクの読み書き
-// まだ: v1 の名前つきの木、io の上限 (io.max、io.weight: 手本も BLK_DEV_THROTTLING と IOCOST がない)、memory の回収
+//   v1         名前つきの木 (mount -t cgroup -o none,name=NAME) は cgroup1.rs
+// まだ: v1 の controller (v2 にあるまま)、io の上限 (io.max、io.weight: 手本も BLK_DEV_THROTTLING と IOCOST がない)、memory の回収
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -1120,7 +1121,7 @@ fn set_shares(id: u64, shares: u64) -> Result<(), i64> {
 }
 
 /// Linux の kstrtoull (base 0。'+' はよく、'-' は EINVAL。終わりの改行 1 つはよい): まちがいは EINVAL、あふれは ERANGE
-fn kstrtoull(s: &str) -> Result<u64, i64> {
+pub fn kstrtoull(s: &str) -> Result<u64, i64> {
     let s = s.strip_suffix('\n').unwrap_or(s);
     let s = s.strip_prefix('+').unwrap_or(s);
     let (radix, d) = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
@@ -1874,11 +1875,6 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
     Ok(Rc::new(CgInode::new(Node::Dir(root))))
 }
 
-/// mount -t cgroup (v1): controller も名前つきの木もない (Linux も、controller がなく name= のないものは EINVAL)
-pub fn mount_v1(_data: &str) -> Result<InodeRef, i64> {
-    Err(crate::why::inval())
-}
-
 // ---- 移す ----
 
 /// いまの人が src から dst へ移してよいか (Linux の cgroup_attach_permissions): 共通の祖先の cgroup.procs に書けるか
@@ -1914,7 +1910,7 @@ pub fn into_cgroup(fd: i64, threadgroup: bool) -> Result<(u64, bool), i64> {
 }
 
 /// Linux の kstrtoint (base 0: 0x は 16 進、0 から始まれば 8 進。終わりの改行 1 つはよい)
-fn kstrtoint(s: &str) -> Option<i32> {
+pub fn kstrtoint(s: &str) -> Option<i32> {
     let s = s.strip_suffix('\n').unwrap_or(s);
     let (neg, s) = match s.strip_prefix('-') {
         Some(r) => (true, r),

@@ -720,6 +720,10 @@ pub struct Proc {
     /// (aios の cgroup は domain だけなので、プロセスのスレッドはみな同じ)。fork とスレッドで受けつぐ (clone3 の
     /// CLONE_INTO_CGROUP ならそこ)。cgroup.rs が cgroup.procs に書かれたときに変える。番号だけで、木は cgroup.rs が持つ
     pub cgroup: u64,
+    /// cgroup v1 の名前つきの木で、根でないところにいるもの (cgroup1.rs の cgroup の番号。木ごとに 1 つまで、なければその
+    /// 木の根。Linux の css_set の v1 の cgroup)。fork とスレッドで受けつぐ (CLONE_INTO_CGROUP でも: v2 だけのもの)。
+    /// cgroup1.rs が tasks と cgroup.procs に書かれたときに変える
+    pub cg1: Vec<u64>,
     /// cgroup の memory controller の入れもの (memcg.rs の番号。0 は根: 数えない)。cgroup.rs が cgroup と入れものが
     /// 変わるたびになおす (domain の cgroup から上で memory を持つはじめのもの)。fork とスレッドで受けつぐ
     pub memcg: u16,
@@ -988,6 +992,7 @@ impl Proc {
         oom_score_adj_min: 0,
         personality: 0,
         cgroup: crate::ns::CGROUP_ROOT,
+        cg1: Vec::new(),
         memcg: 0,
         memcg_high: 0,
         freezing: false,
@@ -3185,6 +3190,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     // 凍っている cgroup で生まれた子は、はじめから凍る (Linux の cgroup_post_fork の CGRP_FREEZE)
     (child.cgroup, child.freezing) = cgroup.unwrap_or((parent.cgroup, parent.freezing));
     child.frozen = false;
+    child.cg1 = parent.cg1.clone();
     // memory の入れものは親のもの (CLONE_INTO_CGROUP ならそこのもの)
     child.memcg = if cgroup.is_some() { crate::memcg::of_cgroup(child.cgroup) } else { parent.memcg };
     child.memcg_high = 0;

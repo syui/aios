@@ -141,7 +141,7 @@ Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory�
 使う。cgroup.rs (extra) が木とファイルシステムを持ち、core はプロセスのいる番号だけ (Proc の cgroup: ディレクトリの ino と
 同じで Linux の cgroup_id。pidfd の CGROUPID もこれ)。memory の数は memcg.rs (extra)。手本の test/linux.config には
 CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG を足した (ふつうの配布の Linux も入れる)。
-v1 (mount -t cgroup) は EINVAL。のこりは doc/todo.json の cgroup。
+v1 (mount -t cgroup) は controller のない名前つきの木だけ (cgroup1.rs: 下の「v1 の名前つきの木」)。のこりは doc/todo.json の cgroup。
 
 ### 木とファイル
 
@@ -222,17 +222,38 @@ populated か frozen が変わった cgroup とその祖先 (proc.rs の fork、
 register_cgroup_changed)、pids.events。inotify はそのファイルと cgroup のディレクトリへ IN_MODIFY (Linux は 20 ms に 1 度に
 まとめることがあるが、aios はそのたびに)。ちがい: sysfs のファイルは開いたばかりでも PRI にならない。
 
+### v1 の名前つきの木
+
+Linux の kernel/cgroup/cgroup-v1.c のうち、controller のない v1 の階層 (`mount -t cgroup -o none,name=NAME`)。systemd の
+name=systemd や古いコンテナの道具が、プロセスの組の印に使う。cgroup1.rs (extra) が木を持ち、core はプロセスのいる番号だけ
+(Proc の cg1: 根でない木ごとの cgroup。fork とスレッドで受けつぐ)。
+
+- マウント: none,name=NAME で新しい木、name=NAME だけはある木 (なければ EINVAL)。名前は [A-Za-z0-9._-] で 63 字まで。
+  オプションのまちがいは Linux の cgroup1_parse_param と check_cgroupfs_options の順に EINVAL。controller (cpu、blkio、pids、
+  all) は v2 にあるままなので EBUSY。木の番号は 1 から (v2 は 0)、木ごとに 1 つのファイルシステム (同じところに同じ木を
+  もう一度は EBUSY)。mountinfo は rw,name=NAME (release_agent= と clone_children も)、statfs は CGROUP_SUPER_MAGIC
+- ファイル: cgroup.clone_children、cgroup.procs、notify_on_release、tasks (根には cgroup.sane_behavior と release_agent も)。
+  cgroup.procs と tasks は小さい順で同じものは 1 つ。書いて移す (0 は自分、ESRCH、EINVAL、euid が root か相手の uid か
+  suid でなければ EACCES)。mkdir の子は notify_on_release と clone_children を受けつぐ。rmdir は中にタスクか子があれば EBUSY
+- /proc/PID/cgroup は新しい木から "番号:name=NAME:パス" を、v2 の 0:: の前に (procfs が cgroup1.rs と cgroup.rs のものを)
+- 外す: どこにもマウントがなくなったとき、子の cgroup がなければ木を消す (Linux の cgroup_kill_sb)。あれば残り、名前で
+  かぶせなおせる
+- ちがい: release_agent は覚えて見せるだけで、空になっても動かさない (usermode helper がない)。v1 のパスは cgroup の
+  namespace を見ない。Linux は rmdir した cgroup と外した木をうしろで消すので、すぐに外すと木が残ることがある (aios は
+  すぐ消す。テストは少し待って Linux も消えるようにした)
+
 ### たしかめ
 
 みな root で `test/ldiff.sh --root NAME`。同じ VM でくりかえしても同じ。
 
 | NAME | Linux と同じ行 |
 |---|---|
-| cgroup (proc、mount、mkdir、procs、kill、freeze、clone3、ns、pidfd、perm) | 287 |
+| cgroup (proc、mount、mkdir、procs、kill、freeze、clone3、ns、pidfd、perm) | 290 |
 | pids (root、files、fork、migrate、control、local) | 224 |
 | cgevents (populated、epoll と select、frozen、fork と exit、pids.events) | 140 |
 | threaded | 197 |
 | cpucg (時間はおおまかな幅で。手本が 1 CPU でも LINUX_SMP=4 でも) | 228 |
 | memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 360 |
+| cgroup1 (v1 の名前つきの木: opts、mount、mkdir、files、again、perm、umount) | 132 |
 
-手本は Linux 7.4-rc5 (cgroup と pids の行の数は 7.4-rc4 のとき)。
+手本は Linux 7.4-rc5。

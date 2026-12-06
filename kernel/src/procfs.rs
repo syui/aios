@@ -37,7 +37,7 @@ enum Node {
     /// /proc/cgroups (cgroup.rs: controller がないので見出しだけ) と /proc/filesystems (mount(2) で使える種類)
     Cgroups,
     Filesystems,
-    /// /proc/PID/cgroup (cgroup.rs の proc_text)
+    /// /proc/PID/cgroup (cgroup1.rs と cgroup.rs の proc_text)
     Cgroup(u32),
     SelfLink,
     Mounts,
@@ -411,8 +411,11 @@ impl ProcInode {
                 .chain(crate::vfs::filesystems())
                 .map(|(n, nodev)| format!("{}\t{}\n", if nodev { "nodev" } else { "" }, n))
                 .collect(),
-            // そのプロセス (代表スレッド。ゾンビでも) のいる cgroup
-            Node::Cgroup(pid) => crate::cgroup::proc_text(leader_any(pid)?),
+            // そのプロセス (代表スレッド。ゾンビでも) のいる cgroup (v1 の名前つきの木の行が、v2 の 0:: の前に)
+            Node::Cgroup(pid) => {
+                let p = leader_any(pid)?;
+                crate::cgroup1::proc_text(p) + &crate::cgroup::proc_text(p)
+            }
             Node::KernelCmdline => format!("{}\n", crate::dtb::bootargs().unwrap_or("")),
             Node::CpuInfo => {
                 let midr: u64;
@@ -735,7 +738,7 @@ impl ProcInode {
                             String::new()
                         }
                     }
-                    10 => crate::cgroup::proc_text(t),
+                    10 => crate::cgroup1::proc_text(t) + &crate::cgroup::proc_text(t),
                     _ => {
                         aa_ptrace(pid, false)?;
                         format!("{:08x}\n", t.personality)

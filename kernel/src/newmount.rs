@@ -116,6 +116,18 @@ impl FsCtx {
                         }
                         p.data.push_str(key);
                     }
+                    // cgroup (v1) のオプション (FSCONFIG_CREATE で cgroup1.rs に渡す: 値のあるものは KEY=VALUE。まちがいは
+                    // そこで EINVAL)
+                    ("cgroup", _) if key != "source" => {
+                        if !p.data.is_empty() {
+                            p.data.push(',');
+                        }
+                        p.data.push_str(key);
+                        if let Some(v) = val {
+                            p.data.push('=');
+                            p.data.push_str(v);
+                        }
+                    }
                     (_, "source") => {
                         let v = val.ok_or_else(|| self.invalf(String::from("Non-string source")))?;
                         if p.source.is_some() {
