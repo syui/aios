@@ -4,7 +4,7 @@
 #   /opt/c に入る
 pkgname=libtiff
 pkgver=4.7.2
-pkgrel=1
+pkgrel=2
 pkgdesc='Library for reading and writing TIFF image files (shared and static, for aios)'
 arch=('aarch64')
 url='https://libtiff.gitlab.io/libtiff/'

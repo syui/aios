@@ -5,7 +5,7 @@
 #   sqlite3、tkinter、readline、gdbm、uuid。テストと IDLE と turtledemo も入れない
 pkgname=python
 pkgver=3.13.18
-pkgrel=1
+pkgrel=2
 pkgdesc='The Python programming language (CPython 3.13, shared libpython, for aios)'
 arch=('aarch64')
 url='https://www.python.org/'
