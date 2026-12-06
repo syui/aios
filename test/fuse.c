@@ -274,6 +274,8 @@ struct node {
 static char big[20000];
 // mmap の段で、MAP_SHARED の写しから書き出される (WRITE) もの
 static char mapw[16384] = "mapped data\n";
+// 先読みの段で読む (100 ページと 100 バイト。ページごとに A から Z)
+static char rabuf[409700];
 static struct node nodes[] = {
     {1, 0, "", 040755, NULL, 0, 100, 0, 0},
     {2, 1, "hello", 0100644, "hello, fuse\n", 12, 100, 0, 0},
@@ -285,10 +287,11 @@ static struct node nodes[] = {
     {8, 1, "vol", 0100644, "v\n", 2, 0, 0, 0},
     {9, 1, "keep", 0100644, "kept\n", 5, 100, FOPEN_KEEP_CACHE, 0},
     {10, 1, "mapw", 0100644, mapw, 12, 100, 0, 0},
+    {11, 1, "ra", 0100444, rabuf, sizeof rabuf, 100, 0, 0},
     // CREATE と MKNOD で作るもの (11 から)
     {0}, {0}, {0}, {0},
 };
-static int nnodes = 10;
+static int nnodes = 11;
 #define NNODES nnodes
 
 static struct node *node_of(uint64_t id) {
@@ -1159,6 +1162,8 @@ int main(int argc, char **argv) {
     snprintf(mnt, sizeof mnt, "%s/fuse-mnt", base);
     for (size_t i = 0; i < sizeof big; i++)
         big[i] = 'a' + i % 26;
+    for (size_t i = 0; i < sizeof rabuf; i++)
+        rabuf[i] = 'A' + i / 4096 % 26;
     sh = mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     umount2(mnt, MNT_DETACH);
     rmdir(mnt);
@@ -1496,12 +1501,91 @@ int main(int argc, char **argv) {
         show();
         printf("pread page 2: %s %.1s\n", err(pread(c, b, 1, 8192 + 10)), b);
         show();
-        // (先読みのまどに、キャッシュにあるページをはさんだ続きが入らない順に)
         printf("pread page 3: %s %.1s\n", err(pread(c, b, 1, 12288)), b);
         show();
         printf("pread page 0: %s %.4s\n", err(pread(c, b, 4, 0)), b);
         show();
         close(c);
+        show();
+    }
+
+    printf("== readahead\n");
+    {
+        // 先読み (Linux の ondemand readahead: mm/readahead.c)。開くたびにキャッシュを捨てる (FOPEN_KEEP_CACHE でない)。
+        // まどの覚えは開いた口ごと
+        static char b[65536];
+        int r = open(at("ra"), O_RDONLY);
+        // 1 ページずつ順に: 4 ページのまどからはじめ、印のページで次のまど
+        char got[64] = "";
+        for (int i = 0; i < 48; i++)
+            got[i] = read(r, b, 4096) == 4096 ? b[0] : '?';
+        printf("read 48 pages one by one: %s\n", got);
+        show();
+        close(r);
+        r = open(at("ra"), O_RDONLY);
+        for (int i = 0; i < 3; i++)
+            got[i] = read(r, b, 65536) == 65536 ? b[0] : '?';
+        got[3] = 0;
+        printf("read 64 KiB 3 times: %s\n", got);
+        show();
+        close(r);
+        // ばらばら (まどを変えない) から、続けて読むと先読み
+        r = open(at("ra"), O_RDONLY);
+        int pgs[] = {50, 20, 21, 22, 23, 24, 26};
+        for (int i = 0; i < 7; i++)
+            got[i] = pread(r, b, 4096, pgs[i] * 4096L) == 4096 ? b[0] : '?';
+        got[7] = 0;
+        printf("pread pages 50 20 21 22 23 24 26: %s\n", got);
+        show();
+        close(r);
+        // まどの中のキャッシュにあるページはとばして続ける
+        r = open(at("ra"), O_RDONLY);
+        int pgs2[] = {2, 0, 1};
+        for (int i = 0; i < 3; i++)
+            got[i] = pread(r, b, 4096, pgs2[i] * 4096L) == 4096 ? b[0] : '?';
+        got[3] = 0;
+        printf("pread pages 2 0 1: %s\n", got);
+        show();
+        printf("pread page 10: %c\n", pread(r, b, 4096, 10 * 4096L) == 4096 ? b[0] : '?');
+        show();
+        printf("pread 8 pages from 8: %zd\n", pread(r, b, 32768, 8 * 4096L));
+        show();
+        close(r);
+        // 2 つの口が同じキャッシュを読む (印は片方のまどのもの)
+        r = open(at("ra"), O_RDONLY);
+        int r2 = open(at("ra"), O_RDONLY);
+        printf("a page 0: %c\n", pread(r, b, 4096, 0) == 4096 ? b[0] : '?');
+        show();
+        printf("b page 1: %c\n", pread(r2, b, 4096, 4096) == 4096 ? b[0] : '?');
+        show();
+        printf("a page 4: %c\n", pread(r, b, 4096, 4 * 4096L) == 4096 ? b[0] : '?');
+        show();
+        close(r2);
+        close(r);
+        // ファイルの終わりのそば
+        r = open(at("ra"), O_RDONLY);
+        printf("pread page 98: %zd\n", pread(r, b, 4096, 98 * 4096L));
+        printf("pread page 99: %zd\n", pread(r, b, 4096, 99 * 4096L));
+        printf("pread page 100: %zd\n", pread(r, b, 4096, 100 * 4096L));
+        printf("pread past the end: %zd\n", pread(r, b, 4096, 101 * 4096L));
+        show();
+        close(r);
+        // 写したところ: フォルトは read-around (ra_pages のまどをまん中に、1/4 を先読みの印から)
+        r = open(at("ra"), O_RDONLY);
+        char *m = mmap(NULL, sizeof rabuf, PROT_READ, MAP_PRIVATE, r, 0);
+        if (m != MAP_FAILED) {
+            printf("mmap page 50: %c\n", m[50 * 4096]);
+            show();
+            printf("mmap page 58: %c\n", m[58 * 4096]);
+            show();
+            printf("mmap page 0: %c\n", m[0]);
+            show();
+            printf("mmap page 70: %c, 66: %c\n", m[70 * 4096], m[66 * 4096]);
+            show();
+            munmap(m, sizeof rabuf);
+        } else
+            printf("mmap ra: %s\n", err(-1));
+        close(r);
         show();
     }
 

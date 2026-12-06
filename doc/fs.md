@@ -227,11 +227,22 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   gid で。ほかのファイルシステムのように作ったあとで chown しない: Inode::owns_new)
 - 開いた口ごとに OPEN / OPENDIR の fh (vfs::Inode::open_file が開いた口の inode を作る)。close のたびに FLUSH (その答えが close の
   答え: Inode::flush。dup3 と close_range で閉じたものも。exit と exec の O_CLOEXEC では送らない)、最後の口で RELEASE (待たない)
-- 読むのはページのキャッシュ (先読みは max_pages と max_read まで、終わりより先は読まない、FOPEN_KEEP_CACHE でなければ開くときに
-  捨てる。aios のちがい: 先読みはキャッシュにあるページの前で止める。Linux の ondemand readahead は 4 ページのまどからはじめ、
-  まどの中のあるページはとばす) か FOPEN_DIRECT_IO、書くのはそのまま WRITE (キャッシュの口なら、書いたものはページのキャッシュ
-  にも: Linux の fuse_perform_write。キャッシュになかったページの一部だけなら書きかけ (uptodate でない folio: 先読みはそこで
-  止まり、読むときはそのページだけ READ)。しくじった・短い WRITE のページも書きかけに。direct_io の口はそこのキャッシュを捨てる)。READDIR は getdents64 から (Inode::getdents。何か入れば、あとの EIO
+- 読むのはページのキャッシュ (FOPEN_KEEP_CACHE でなければ開くときに捨てる) か FOPEN_DIRECT_IO。先読みは Linux の ondemand
+  readahead (mm/readahead.c。large folio はない: Linux の手本も THP なし): 開いた口ごとのまど (Ra: start、size、async_size、
+  前の読みの終わり) と、まどの async_size のはじめのページの印 (Linux の PG_readahead)。キャッシュにないページを読むと
+  (page_cache_sync_ra)、ファイルのはじめ・前の読みの続き・ra_pages より大きな読みなら、頼んだ分を 2 のべきに上げて 4 倍か 2 倍
+  (ra_pages まで) のまど、ほかは前に続いてキャッシュにあるページが頼んだ分より多ければそれだけのまど (はじめからみなあれば
+  2 倍。印はのこり 1 ページ)、少なければ頼んだ分だけ (まどは変えない)。印のページに来ると (page_cache_async_ra) 次のまど
+  (4 倍か 2 倍、ra_pages まで。ほかの口の印なら、その先のないページから) を、終わりを 4 ページにそろえて (Linux の
+  ra->order + 2) みな先読みの分に。まどの中のキャッシュにあるページはとばし、続いたものを max_pages と max_read ずつ READ、
+  ファイルの終わりまで (そこまでなら印はつけない)。しくじった READ のページは書きかけに (読むときにそのページだけ)。写しの
+  フォルトでキャッシュにないページは read-around (ra_pages のまどをまん中に、のこり 1/4 に印。キャッシュにないフォルトが
+  100 (MMAP_LOTSAMISS) より多くなったらしない)。ra_pages は 32 (128 KiB) と INIT の答えの max_readahead (7.6 より前は max_read)
+  の小さいほう、大きな読みのまどは max_pages (Linux の io_pages) まで。aios のちがい: posix_fadvise の RANDOM と SEQUENTIAL、
+  madvise の RANDOM と SEQUENTIAL、実行の写し (VM_EXEC: Linux は exec_folio_order にそろえて印なし) は見ない、fault-around は
+  ない (Linux は写すまわりのページで mmap_miss を減らす)。書くのはそのまま WRITE (キャッシュの口なら、書いたものはページのキャッシュ
+  にも: Linux の fuse_perform_write。キャッシュになかったページの一部だけなら書きかけ (uptodate でない folio: 先読みはとばし、
+  読むときはそのページだけ READ)。しくじった・短い WRITE のページも書きかけに。direct_io の口はそこのキャッシュを捨てる)。READDIR は getdents64 から (Inode::getdents。何か入れば、あとの EIO
   より入れた分を返す)、ioctl は _IOC の大きさで
   (FIONREAD は VFS が)、getxattr / listxattr は大きさのまま (ERANGE もサーバーが)、statfs は STATFS (ほかの人には種類だけ)、
   access(2) と chdir は ACCESS (F_OK も)。st_blksize はサーバーの答え。キャッシュで読むとき、終わりより先まで読むなら、覚えた

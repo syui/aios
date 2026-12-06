@@ -23,7 +23,8 @@
 // - 開く (OPEN / OPENDIR) と fh: 開いた口ごとの inode (Handle) が持ち、最後の口が閉じたら RELEASE (待たない)。close の
 //   たびに FLUSH (その答えが close の答え)
 // - 読む: FOPEN_DIRECT_IO なら頼まれた大きさで、ほかはページ (4096) でキャッシュ (開くとき FOPEN_KEEP_CACHE でなければ
-//   捨てる)。書く: そのまま WRITE (書いたものはキャッシュにも。ページの一部だけは書きかけ (NodeSt::notup))
+//   捨てる)。先読みは Linux の ondemand readahead (開いた口ごとのまど Ra と、印のページ NodeSt::ra_mark)。書く: そのまま
+//   WRITE (書いたものはキャッシュにも。ページの一部だけは書きかけ (NodeSt::notup))
 // - mmap: FOPEN_DIRECT_IO の MAP_SHARED は ENODEV。フォルトは read-around (Node::fault_read)、MAP_SHARED で書いたページは
 //   msync / fsync / close / 外すときに FUSE_WRITE_CACHE の WRITE で書き出す (続いたページは max_pages までまとめて:
 //   Node::write_cache_page)
@@ -36,8 +37,8 @@
 // - fusectl (mount -t fusectl、/sys/fs/fuse/connections): つながりごとに waiting、abort、max_background、
 //   congestion_threshold (下の「fusectl」)
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (WRITEBACK_CACHE、POSIX_ACL、SPLICE、
-// passthrough ... はなし)。先読みはキャッシュにあるページの前で止める (Linux の ondemand readahead は 4 ページのまどから、
-// あるページはとばす)。INVAL_INODE は写した (mmap) ページは捨てない
+// passthrough ... はなし)。先読みは fadvise / madvise の RANDOM と SEQUENTIAL、実行の写し (VM_EXEC) を見ない。INVAL_INODE は
+// 写した (mmap) ページは捨てない
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -83,8 +84,10 @@ const DEFAULT_MAX_PAGES: u32 = 32;
 /// INIT で決まらなければ (Linux の FUSE_DEFAULT_MAX_BACKGROUND。congestion_threshold はその 3/4)
 const DEFAULT_MAX_BACKGROUND: u32 = 12;
 const MAX_PAGES_LIMIT: u32 = 256;
-/// 先読み (Linux の bdi の ra_pages: VM_READAHEAD_PAGES。INIT の max_readahead)
+/// 先読み (Linux の bdi の ra_pages: VM_READAHEAD_PAGES。INIT の答えの max_readahead がもっと小さければそれに)
 const READAHEAD: usize = 128 * 1024;
+/// 写したところのフォルトでキャッシュになかった数がこれより多くなったら read-around しない (Linux の MMAP_LOTSAMISS)
+const MMAP_LOTSAMISS: u16 = 100;
 /// 名前の長さの上限 (Linux の FUSE_NAME_MAX: READDIR の答え)。LOOKUP と知らせは、はじめ NAME_LOW_MAX で、INIT で
 /// MAX_PAGES の max_pages が 2 より多ければ NAME_MAX (Linux の fc->name_max)
 const NAME_MAX: usize = 4095;
@@ -342,6 +345,8 @@ struct St {
     max_write: u32,
     max_read: u32,
     max_pages: u32,
+    /// 先読みのまどの大きさ (ページ。Linux の bdi の ra_pages)
+    ra_pages: u32,
     user_id: u32,
     group_id: u32,
     allow_other: bool,
@@ -405,6 +410,10 @@ impl Conn {
     fn limits(&self) -> (usize, usize, usize) {
         let st = self.st.borrow();
         (st.max_read as usize, st.max_write as usize, st.max_pages as usize)
+    }
+
+    fn ra_pages(&self) -> u64 {
+        self.st.borrow().ra_pages as u64
     }
 
     fn has(&self, no: u32) -> bool {
@@ -742,6 +751,9 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
                     }
                 }
                 st.max_write = if minor < 5 { 4096 } else { u32_at(&o, 20).max(4096) };
+                // 先読みは max_readahead (6 より前は max_read) までに
+                let ra = if minor >= 6 { u32_at(&o, 8) } else { st.max_read } / PAGE as u32;
+                st.ra_pages = st.ra_pages.min(ra);
                 // max_background と congestion_threshold (0 は変えない。CAP_SYS_ADMIN のないサーバーは
                 // max_user_bgreq / max_user_congthresh まで: Linux の process_init_limits)
                 if minor >= 13 {
@@ -979,6 +991,7 @@ fn notify(conn: &Rc<Conn>, code: i32, b: &[u8]) -> Result<(), i64> {
                 let last = if len <= 0 { u64::MAX } else { (off as u64 + len as u64 - 1) / PAGE as u64 };
                 st.pages.retain(|&p, _| p < first || p > last);
                 st.notup.retain(|&p| p < first || p > last);
+                st.ra_mark.retain(|&p| p < first || p > last);
             }
             Ok(())
         }
@@ -1335,6 +1348,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             max_write: 4096,
             max_read: max_read.max(4096),
             max_pages: DEFAULT_MAX_PAGES,
+            ra_pages: (READAHEAD / PAGE) as u32,
             user_id: uid,
             group_id: gid,
             allow_other: ao,
@@ -1437,8 +1451,10 @@ struct NodeSt {
     /// ページのキャッシュ (ページの番号 → 中身)
     pages: BTreeMap<u64, Vec<u8>>,
     /// 書きかけのページ (Linux の uptodate でない folio: キャッシュになかったページに、その一部だけを書いた・STORE した、
-    /// 書けなかった)。中身はないが、先読みはそこで止まり、読むときはそのページだけを READ
+    /// 書けなかった)。中身はないが、先読みはとばし、読むときはそのページだけを READ
     notup: alloc::collections::BTreeSet<u64>,
+    /// 先読みの印のページ (Linux の PG_readahead: ここまで読んだら次の先読み。キャッシュにあるページだけ)
+    ra_mark: alloc::collections::BTreeSet<u64>,
     /// 前の読みのあとに LOOKUP したか、READDIRPLUS で覚えた名前を使った: 次の READDIR も READDIRPLUS に (ディレクトリ。
     /// Linux の FUSE_I_ADVISE_RDPLUS)
     advise_rdplus: bool,
@@ -1451,9 +1467,10 @@ impl NodeSt {
     fn drop_pages(&mut self) {
         self.pages.clear();
         self.notup.clear();
+        self.ra_mark.clear();
     }
 
-    /// キャッシュにある (先読みはここで止まる: 書きかけも)
+    /// キャッシュにある (先読みはとばす: 書きかけも)
     fn present(&self, pg: u64) -> bool {
         self.pages.contains_key(&pg) || self.notup.contains(&pg)
     }
@@ -1752,7 +1769,7 @@ impl Node {
             n.st.borrow_mut().drop_pages();
         }
         let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
-        let h = Rc::new(Handle { node: n.clone(), fh, flags, open_flags, dir: false, no_release: false, poll });
+        let h = Rc::new(Handle { node: n.clone(), fh, flags, open_flags, dir: false, no_release: false, poll, ra: Cell::new(Ra::NEW) });
         Ok(Some((n as InodeRef, h as InodeRef)))
     }
 
@@ -1790,88 +1807,280 @@ impl Node {
         self.conn.request(READ, self.nodeid, &[&a], size, true, How::Normal)
     }
 
-    /// ページのキャッシュから読む (ないページは、そこから先読みの分をまとめて READ。ファイルの終わりより先は読まない)
-    fn cached_read(&self, fh: u64, flags: u32, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
-        let size = self.meta().size as usize;
-        if off >= size || buf.is_empty() {
+    /// ページのキャッシュから読む (Linux の filemap_read と filemap_get_pages): 続いてキャッシュにあるページを、書きかけか
+    /// 先読みの印のページまで。なければ先読み (sync_ra)。終わりが印のページなら次の先読み (async_ra)、書きかけならそのページ
+    /// だけ READ (前にほかのページがあれば、そこまでを先に)。ファイルの終わりより先は読まない。前の読みの終わりを覚える
+    /// (prev_pos: 続けて読んでいるかを見る)
+    fn cached_read(&self, fh: u64, flags: u32, ra: &Cell<Ra>, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        if buf.is_empty() {
             return Ok(0);
         }
-        let end = (off + buf.len()).min(size);
+        let mut r = ra.get();
+        let want = off + buf.len();
+        let last_index = want.div_ceil(PAGE) as u64;
         let mut pos = off;
-        while pos < end {
-            let pg = (pos / PAGE) as u64;
-            if !self.st.borrow().pages.contains_key(&pg) {
-                if let Err(e) = self.fill(fh, flags, pg) {
-                    return if pos > off { Ok(pos - off) } else { Err(e) };
+        let mut last_pos = r.prev_pos;
+        let mut err = None;
+        while pos < want && pos < self.meta().size as usize {
+            let index = (pos / PAGE) as u64;
+            let mut n = self.read_batch(index, last_index);
+            if n == 0 {
+                self.sync_ra(fh, flags, &mut r, index, last_index - index);
+                n = self.read_batch(index, last_index);
+            }
+            if n == 0 {
+                // 先読みで入らなかった (Linux の filemap_create_folio)
+                if let Err(e) = self.read_pages(fh, flags, index, 1) {
+                    err = Some(e);
+                    break;
+                }
+                n = 1;
+            }
+            let last = index + n - 1;
+            if self.marked(last) {
+                self.async_ra(fh, flags, &mut r, last, last_index - last);
+            }
+            if self.st.borrow().notup.contains(&last) {
+                if n > 1 {
+                    n -= 1;
+                } else if let Err(e) = self.read_pages(fh, flags, last, 1) {
+                    err = Some(e);
+                    break;
                 }
             }
-            let at = pos % PAGE;
-            let n = (PAGE - at).min(end - pos);
-            // 共有で写しているページがあれば、そちら (写しで書いて、まだ書き出していないものも見える: Linux はページの
-            // キャッシュが 1 つ)
-            let dst = &mut buf[pos - off..pos - off + n];
-            if crate::vm::with_own_page(self.id(), pg as usize, |p| dst.copy_from_slice(&p[at..at + n])).is_none() {
-                let st = self.st.borrow();
-                let Some(page) = st.pages.get(&pg) else { break };
-                dst.copy_from_slice(&page[at..at + n]);
+            let end = want.min(self.meta().size as usize);
+            for pg in index..index + n {
+                if pos >= end {
+                    break;
+                }
+                let at = pos % PAGE;
+                let k = (PAGE - at).min(end - pos);
+                // そのあいだに捨てられたら、そこから読みなおす
+                if !self.copy_page(pg, at, &mut buf[pos - off..pos - off + k]) {
+                    break;
+                }
+                pos += k;
+                last_pos = pos as u64;
             }
-            pos += n;
         }
-        Ok(pos - off)
+        r.prev_pos = last_pos;
+        ra.set(r);
+        match err {
+            Some(e) if pos == off => Err(e),
+            _ => Ok(pos - off),
+        }
     }
 
-    /// 写したところのフォルトで読む (Linux の filemap_fault の read-around: ra_pages のまどを、フォルトのページを
-    /// まん中にして、ファイルの終わりまで。キャッシュにない続きを max_pages と max_read ずつ READ)。FOPEN_DIRECT_IO の
-    /// 口でもページのキャッシュで (Linux の fuse_file_mmap の MAP_PRIVATE は generic_file_mmap)
-    fn fault_read(&self, fh: u64, flags: u32, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    /// index から続いてキャッシュにあるページの数 (Linux の filemap_get_read_batch: last_index の前まで。書きかけか
+    /// 先読みの印のページは入れて止まる)
+    fn read_batch(&self, index: u64, last_index: u64) -> u64 {
+        let st = self.st.borrow();
+        let mut n = 0;
+        while index + n < last_index && st.present(index + n) {
+            n += 1;
+            if st.notup.contains(&(index + n - 1)) || st.ra_mark.contains(&(index + n - 1)) {
+                break;
+            }
+        }
+        n
+    }
+
+    fn marked(&self, pg: u64) -> bool {
+        self.st.borrow().ra_mark.contains(&pg)
+    }
+
+    /// キャッシュのページ pg の at からを dst へ (共有で写しているページがあればそちら: 写しで書いて、まだ書き出して
+    /// いないものも見える。Linux はページのキャッシュが 1 つ)。ページがなければ false
+    fn copy_page(&self, pg: u64, at: usize, dst: &mut [u8]) -> bool {
+        let n = dst.len();
+        if crate::vm::with_own_page(self.id(), pg as usize, |p| dst.copy_from_slice(&p[at..at + n])).is_some() {
+            return true;
+        }
+        let st = self.st.borrow();
+        let Some(page) = st.pages.get(&pg) else { return false };
+        dst.copy_from_slice(&page[at..at + n]);
+        true
+    }
+
+    /// 写したところのフォルトで読む (Linux の filemap_fault)。FOPEN_DIRECT_IO の口でもページのキャッシュで (Linux の
+    /// fuse_file_mmap の MAP_PRIVATE は generic_file_mmap)。キャッシュにあれば先読みの印を見て (do_async_mmap_readahead)、
+    /// なければ read-around (do_sync_mmap_readahead: ra_pages のまどをフォルトのページをまん中に、のこり 1/4 のところに
+    /// 印。キャッシュになかったフォルトが MMAP_LOTSAMISS より多くなったらしない)。書きかけと読めなかったページは、その
+    /// ページだけ READ
+    fn fault_read(&self, fh: u64, flags: u32, ra: &Cell<Ra>, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
         let size = self.meta().size as usize;
         if off >= size || buf.is_empty() {
             return Ok(0);
         }
         let pg = (off / PAGE) as u64;
-        // 書きかけはそのページだけ (Linux の filemap_fault の page_not_uptodate)
-        if self.st.borrow().notup.contains(&pg) {
-            self.read_pages(fh, flags, pg, 1)?;
-        }
-        if !self.st.borrow().present(pg) {
-            let ra = (READAHEAD / PAGE) as u64;
-            let last = ((size - 1) / PAGE) as u64;
-            let (max_read, _, max_pages) = self.conn.limits();
-            let most = (max_read / PAGE).min(max_pages).max(1) as u64;
-            let mut i = pg.saturating_sub(ra / 2);
-            let end = (i + ra - 1).min(last);
-            while i <= end {
-                if self.st.borrow().present(i) {
-                    i += 1;
-                    continue;
+        let ra_pages = self.conn.ra_pages();
+        let mut r = ra.get();
+        if self.st.borrow().present(pg) {
+            if ra_pages != 0 {
+                r.mmap_miss = r.mmap_miss.saturating_sub(1);
+                if self.marked(pg) {
+                    self.async_ra(fh, flags, &mut r, pg, ra_pages);
                 }
-                let mut n = 1;
-                while n < most && i + n <= end && !self.st.borrow().present(i + n) {
-                    n += 1;
-                }
-                // 先読みのしくじりは見ない (フォルトのページのものだけ)
-                if let Err(e) = self.read_pages(fh, flags, i, n)
-                    && (i..i + n).contains(&pg)
-                {
-                    return Err(e);
-                }
-                i += n;
+            }
+        } else if ra_pages != 0 {
+            if r.mmap_miss < MMAP_LOTSAMISS * 10 {
+                r.mmap_miss += 1;
+            }
+            if r.mmap_miss <= MMAP_LOTSAMISS {
+                r.start = pg.saturating_sub(ra_pages / 2);
+                r.size = ra_pages;
+                r.async_size = ra_pages / 4;
+                self.do_ra(fh, flags, r.start, r.size, r.async_size);
             }
         }
-        self.cached_read(fh, flags, off, buf)
+        ra.set(r);
+        if !self.st.borrow().pages.contains_key(&pg) {
+            self.read_pages(fh, flags, pg, 1)?;
+        }
+        let at = off % PAGE;
+        let n = buf.len().min(PAGE - at).min(size - off);
+        if !self.copy_page(pg, at, &mut buf[..n]) {
+            return Err(-EIO);
+        }
+        Ok(n)
     }
 
-    fn fill(&self, fh: u64, flags: u32, pg: u64) -> Result<(), i64> {
-        let size = self.meta().size as usize;
-        let last = (size.max(1) - 1) / PAGE;
-        let (max_read, _, max_pages) = self.conn.limits();
-        let most = (READAHEAD / PAGE).min(max_read / PAGE).min(max_pages).max(1) as u64;
-        let mut n = 1;
-        // 書きかけはそのページだけ (Linux の filemap_update_page)
-        while n < most && pg + n <= last as u64 && !self.st.borrow().notup.contains(&pg) && !self.st.borrow().present(pg + n) {
-            n += 1;
+    /// 先読みのまどのいちばん大きいもの (Linux の ractl_max_pages: 頼んだ分が ra_pages より多ければ io_pages (max_pages)
+    /// まで)
+    fn ra_max(&self, req: u64) -> u64 {
+        let ra = self.conn.ra_pages();
+        let io = self.conn.limits().2 as u64;
+        if req > ra && io > ra { req.min(io) } else { ra }
+    }
+
+    /// 読むページがキャッシュにない (Linux の page_cache_sync_ra): ファイルのはじめ、大きな読み、前の読みの続き (prev_pos)
+    /// なら、はじめのまど (get_init_ra_size)。ほかは前に続いてキャッシュにあるページを数え、頼んだ分より少なければ頼んだ
+    /// 分だけ読み (まどは変えない)、多ければそれだけ (はじめからみなあれば 2 倍) のまどで、印は 1 ページのこして
+    fn sync_ra(&self, fh: u64, flags: u32, r: &mut Ra, index: u64, req: u64) {
+        if self.conn.ra_pages() == 0 {
+            return self.do_ra(fh, flags, index, 1, 0);
         }
-        self.read_pages(fh, flags, pg, n)
+        let max = self.ra_max(req);
+        let prev = r.prev_pos >> PAGE.trailing_zeros();
+        if index == 0 || req > max || index.wrapping_sub(prev) <= 1 {
+            r.start = index;
+            r.size = init_ra_size(req, max);
+            r.async_size = if r.size > req { r.size - req } else { r.size >> 1 };
+        } else {
+            let miss = self.prev_miss(index - 1, max);
+            let mut contig = index.wrapping_sub(miss).wrapping_sub(1);
+            if contig <= req {
+                return self.do_ra(fh, flags, index, req, 0);
+            }
+            if miss == u64::MAX {
+                contig *= 2;
+            }
+            r.start = index;
+            r.size = (contig + req).min(max);
+            r.async_size = 1;
+        }
+        self.do_ra(fh, flags, r.start, r.size, r.async_size);
+    }
+
+    /// 先読みの印のページに来た (Linux の page_cache_async_ra。印は消す): まどの印なら次のまど (大きくして)、ほかの口の
+    /// 印なら、その先のキャッシュにないところから、あいだの分と頼んだ分をもとにしたまど。まどの終わりは 4 ページに
+    /// そろえ (Linux の ra->order + 2。large folio はないので order はいつも 0 から)、みな先読みの分 (次の印はまどのはじめ)
+    fn async_ra(&self, fh: u64, flags: u32, r: &mut Ra, index: u64, req: u64) {
+        if self.conn.ra_pages() == 0 {
+            return;
+        }
+        self.st.borrow_mut().ra_mark.remove(&index);
+        let max = self.ra_max(req);
+        if index == r.start.wrapping_add(r.size).wrapping_sub(r.async_size) {
+            r.start += r.size;
+            r.size = r.size.max(next_ra_size(r.size, max));
+        } else {
+            let start = self.next_miss(index + 1, max);
+            if start == 0 || start - index > max {
+                return;
+            }
+            r.start = start;
+            r.size = next_ra_size(start - index + req, max);
+        }
+        let align = 1u64 << 2u32.min(max.trailing_zeros());
+        let end = r.start + r.size;
+        let aligned = end & !(align - 1);
+        if aligned > r.start {
+            r.size -= end - aligned;
+        }
+        r.async_size = r.size;
+        self.do_ra(fh, flags, r.start, r.size, r.async_size);
+    }
+
+    /// index から前へ max_scan ページのうち、はじめのキャッシュにないページ (Linux の page_cache_prev_miss: なければ
+    /// index - max_scan、0 より前は u64::MAX)
+    fn prev_miss(&self, index: u64, max_scan: u64) -> u64 {
+        let st = self.st.borrow();
+        let mut i = index;
+        for k in 0..max_scan {
+            if k > 0 {
+                if i == 0 {
+                    return u64::MAX;
+                }
+                i -= 1;
+            }
+            if !st.present(i) {
+                return i;
+            }
+        }
+        i.wrapping_sub(1)
+    }
+
+    /// index から max_scan ページのうち、はじめのキャッシュにないページ (Linux の page_cache_next_miss: なければ
+    /// index + max_scan)
+    fn next_miss(&self, index: u64, max_scan: u64) -> u64 {
+        let st = self.st.borrow();
+        (index..index + max_scan).find(|&i| !st.present(i)).unwrap_or(index + max_scan)
+    }
+
+    /// index から nr ページを先読み (Linux の do_page_cache_ra と page_cache_ra_unbounded): ファイルの終わりのページまで
+    /// (そこまでなら印はつけない)、キャッシュにあるページはとばし、続いたものを max_pages と max_read ずつ READ (Linux の
+    /// fuse_readahead)。のこり lookahead ページのはじめのページに先読みの印。しくじった READ のページは書きかけに (読む
+    /// ときにそのページだけ読みなおす: Linux は uptodate でない folio がのこる)
+    fn do_ra(&self, fh: u64, flags: u32, index: u64, nr: u64, lookahead: u64) {
+        let size = self.meta().size;
+        if size == 0 || index > (size - 1) / PAGE as u64 {
+            return;
+        }
+        let last = (size - 1) / PAGE as u64;
+        let (mut nr, mut lookahead) = (nr, lookahead);
+        if nr > last - index {
+            nr = last - index + 1;
+            lookahead = 0;
+        }
+        let mark = if lookahead <= nr { index + nr - lookahead } else { u64::MAX };
+        let (max_read, _, max_pages) = self.conn.limits();
+        let most = (max_read / PAGE).min(max_pages).max(1) as u64;
+        let end = index + nr;
+        let mut i = index;
+        while i < end {
+            if self.st.borrow().present(i) {
+                i += 1;
+                continue;
+            }
+            let mut n = 1;
+            while i + n < end && !self.st.borrow().present(i + n) {
+                n += 1;
+            }
+            if (i..i + n).contains(&mark) {
+                self.st.borrow_mut().ra_mark.insert(mark);
+            }
+            let mut j = i;
+            while j < i + n {
+                let k = most.min(i + n - j);
+                if self.read_pages(fh, flags, j, k).is_err() {
+                    let mut st = self.st.borrow_mut();
+                    st.notup.extend(j..j + k);
+                }
+                j += k;
+            }
+            i += n;
+        }
     }
 
     /// ページ pg から n ページを 1 つの READ で読んで、キャッシュに
@@ -1984,6 +2193,7 @@ impl Node {
             let (first, last) = ((off / PAGE) as u64, ((off + done.max(1) - 1) / PAGE) as u64);
             st.pages.retain(|&p, _| p < first || p > last);
             st.notup.retain(|&p| p < first || p > last);
+            st.ra_mark.retain(|&p| p < first || p > last);
         }
         if let Some((a, b)) = failed.filter(|_| cached) {
             self.not_uptodate(a, b);
@@ -2581,6 +2791,49 @@ pub struct Handle {
     /// OPEN を送らなかった (サーバーが ENOSYS: no_open)。RELEASE もいらない
     no_release: bool,
     poll: Rc<PollWait>,
+    /// 先読みのまど (Linux の file_ra_state: 開いた口ごと)
+    ra: Cell<Ra>,
+}
+
+/// 先読みのまど (ページの番号で。Linux の file_ra_state): いまのまど [start, start + size) と、その終わりの async_size
+/// ページ (そのはじめに印)
+#[derive(Clone, Copy)]
+struct Ra {
+    start: u64,
+    size: u64,
+    async_size: u64,
+    /// 前の読みの終わり (バイト。u64::MAX はまだ読んでいない: Linux の -1)
+    prev_pos: u64,
+    /// 写したところのフォルトでキャッシュになかった数 (あったら 1 へらす: Linux の mmap_miss)
+    mmap_miss: u16,
+}
+
+impl Ra {
+    const NEW: Ra = Ra { start: 0, size: 0, async_size: 0, prev_pos: u64::MAX, mmap_miss: 0 };
+}
+
+/// はじめのまど (Linux の get_init_ra_size: 頼んだ分を 2 のべきに上げて、max の 1/32 までなら 4 倍、1/4 までなら 2 倍、
+/// ほかは max)
+fn init_ra_size(req: u64, max: u64) -> u64 {
+    let n = req.next_power_of_two();
+    if n <= max / 32 {
+        n * 4
+    } else if n <= max / 4 {
+        n * 2
+    } else {
+        max
+    }
+}
+
+/// 次のまど (Linux の get_next_ra_size: max の 1/16 より小さければ 4 倍、1/2 までなら 2 倍、ほかは max)
+fn next_ra_size(cur: u64, max: u64) -> u64 {
+    if cur < max / 16 {
+        4 * cur
+    } else if cur <= max / 2 {
+        2 * cur
+    } else {
+        max
+    }
 }
 
 /// poll で待つもの (Linux の fuse_file の kh と poll_wait)。起こしを頼んだら、つながりの polled からも (kh で引く)
@@ -2624,7 +2877,7 @@ impl Handle {
         if !dir && open_flags & FOPEN_KEEP_CACHE == 0 {
             node.st.borrow_mut().drop_pages();
         }
-        Ok(Rc::new(Handle { node, fh, flags, open_flags, dir, no_release, poll }))
+        Ok(Rc::new(Handle { node, fh, flags, open_flags, dir, no_release, poll, ra: Cell::new(Ra::NEW) }))
     }
 }
 
@@ -2669,7 +2922,7 @@ impl Inode for Handle {
         if off + buf.len() > self.meta().size as usize && !fresh(self.node.st.borrow().attr_until) {
             self.node.do_getattr(Some(self.fh))?;
         }
-        self.node.cached_read(self.fh, self.flags, off, buf)
+        self.node.cached_read(self.fh, self.flags, &self.ra, off, buf)
     }
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
         self.node.write_fh(self.fh, self.flags, off, buf, self.open_flags & FOPEN_DIRECT_IO == 0)
@@ -2763,7 +3016,7 @@ impl Inode for Handle {
         if self.dir {
             return Err(-vfs::EISDIR);
         }
-        self.node.fault_read(self.fh, self.flags, off, buf)
+        self.node.fault_read(self.fh, self.flags, &self.ra, off, buf)
     }
     fn write_page(&self, off: usize, buf: &[u8]) -> Result<(), i64> {
         self.node.write_cache_page(self.fh, off, buf)
