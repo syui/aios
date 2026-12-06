@@ -572,6 +572,11 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame, kind: u64) {
         _ => crate::smp::Cause::Irq,
     };
     crate::smp::seg_begin(&cause, t0);
+    // v1 の memory のしきい値をこえた入れものがあれば、eventfd に知らせる (ユーザーから入ったときだけ: カーネルの
+    // 中の割り込みでは、割りこまれたところが知らせの表を触っているかもしれない)
+    if from_user {
+        crate::memcg::events_due();
+    }
     let sw = crate::smp::SWITCHES.load(core::sync::atomic::Ordering::Relaxed);
     // ロックなしの munmap が外したファイルの写しの Rc を捨てる (割り込みではなく、プロセスの中で)
     if kind == EL0_SYNC {

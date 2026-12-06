@@ -30,6 +30,10 @@
 //              見る) といちばん多かったとき、上限に当たった数 (failcnt と memsw_failcnt: Linux の track_failcnt)、
 //              kmem (ページ表とスタック) のいちばん多かったとき、swappiness、oom_kill_disable と under_oom、
 //              memory.stat の pgpgin と pgpgout
+//   しきい値   v1 の cgroup.event_control の usage と memsw のしきい値 (Linux の mem_cgroup_threshold)。cgroup.rs が
+//              入れものごとに、いまの usage をはさむしきい値の窓 (下と上) を置く。charge と uncharge (スワップも) で窓を
+//              出たら印をつけ、ユーザーから大きなロックの道へ入ったところ (trap.rs が events_due を呼ぶ) で cgroup.rs が
+//              こえたしきい値の eventfd に知らせる (Linux は charge のその場で: aios の charge はロックなしの道からもする)
 use alloc::boxed::Box;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
@@ -134,6 +138,15 @@ pub struct Memcg {
     pub under_oom: AtomicU32,
     /// v1 の木のもの (回収の swappiness はこの入れもののもの。v2 は vm.swappiness)
     pub v1: AtomicBool,
+    /// v1: cgroup.event_control のしきい値の窓 (Linux の current_threshold の前後): usage が thr_lo より下か thr_hi 以上、
+    /// memsw (usage + swap) が msw_lo より下か msw_hi 以上になったら thr_due の印をつける。しきい値がなければ watch は
+    /// false (charge は見ない)
+    pub watch: AtomicBool,
+    pub thr_lo: AtomicU64,
+    pub thr_hi: AtomicU64,
+    pub msw_lo: AtomicU64,
+    pub msw_hi: AtomicU64,
+    pub thr_due: AtomicBool,
 }
 
 impl Memcg {
@@ -169,6 +182,12 @@ impl Memcg {
             oom_kill_disable: AtomicBool::new(false),
             under_oom: AtomicU32::new(0),
             v1: AtomicBool::new(false),
+            watch: AtomicBool::new(false),
+            thr_lo: AtomicU64::new(0),
+            thr_hi: AtomicU64::new(u64::MAX),
+            msw_lo: AtomicU64::new(0),
+            msw_hi: AtomicU64::new(u64::MAX),
+            thr_due: AtomicBool::new(false),
         }
     }
 
@@ -208,6 +227,8 @@ impl Memcg {
         self.oom_kill_disable.store(up.is_some_and(|p| p.oom_kill_disable.load(Relaxed)), Relaxed);
         self.under_oom.store(0, Relaxed);
         self.v1.store(false, Relaxed);
+        self.set_window(false, (0, u64::MAX), (0, u64::MAX));
+        self.thr_due.store(false, Relaxed);
         self.state.store(LIVE, Release);
     }
 
@@ -238,6 +259,28 @@ impl Memcg {
     pub fn empty(&self) -> bool {
         self.usage.load(Acquire) == 0 && self.swap.load(Acquire) == 0
     }
+
+    /// しきい値の窓を置く (cgroup.rs: 大きなロックを持って)。置くあいだに窓を出たかもしれないので、いまの usage でも見る
+    pub fn set_window(&self, watch: bool, thr: (u64, u64), msw: (u64, u64)) {
+        self.thr_lo.store(thr.0, Relaxed);
+        self.thr_hi.store(thr.1, Relaxed);
+        self.msw_lo.store(msw.0, Relaxed);
+        self.msw_hi.store(msw.1, Relaxed);
+        self.watch.store(watch, Release);
+        if watch {
+            self.check(self.usage.load(Relaxed));
+        }
+    }
+
+    /// usage (変わったあと) か memsw が、しきい値の窓を出たら印をつける (watch のときに)
+    // [lockless]
+    pub fn check(&self, usage: u64) {
+        let sw = usage + self.swap.load(Relaxed);
+        if usage < self.thr_lo.load(Relaxed) || usage >= self.thr_hi.load(Relaxed) || sw < self.msw_lo.load(Relaxed) || sw >= self.msw_hi.load(Relaxed) {
+            self.thr_due.store(true, Relaxed);
+            EVENTS_DUE.store(true, Release);
+        }
+    }
 }
 
 static SLOTS: [AtomicPtr<Memcg>; NSLOT] = [const { AtomicPtr::new(null_mut()) }; NSLOT];
@@ -247,6 +290,8 @@ static OWNER_N: AtomicUsize = AtomicUsize::new(0);
 /// memory_localevents (マウントのオプション: memory.events を events.local と同じく、その入れもののものだけに。
 /// Linux の CGRP_ROOT_MEMORY_LOCAL_EVENTS)
 pub static LOCAL_EVENTS: AtomicBool = AtomicBool::new(false);
+/// しきい値の窓を出た入れものがある (thr_due。events_due が cgroup.rs に知らせさせる)
+static EVENTS_DUE: AtomicBool = AtomicBool::new(false);
 
 /// 番号 s の入れもの (根と、まだ作っていない番号は None)
 // [lockless]
@@ -393,6 +438,9 @@ pub fn try_charge(s: u16, n: u64, lim: Limit) -> Result<(), u16> {
         m.watermark.fetch_max(new, Relaxed);
         m.local_wm.fetch_max(new, Relaxed);
         m.memsw_wm.fetch_max(new + swap, Relaxed);
+        if m.watch.load(Relaxed) {
+            m.check(new);
+        }
         c = m.parent.load(Relaxed);
     }
     Ok(())
@@ -402,7 +450,10 @@ pub fn try_charge(s: u16, n: u64, lim: Limit) -> Result<(), u16> {
 // [lockless]
 pub fn uncharge(s: u16, n: u64) {
     for (_, m) in chain(s) {
-        m.usage.fetch_sub(n, AcqRel);
+        let new = m.usage.fetch_sub(n, AcqRel).saturating_sub(n);
+        if m.watch.load(Relaxed) {
+            m.check(new);
+        }
     }
 }
 
@@ -530,6 +581,9 @@ pub fn try_charge_swap(s: u16) -> bool {
         }
         m.swap_wm.fetch_max(new, Relaxed);
         m.swap_local_wm.fetch_max(new, Relaxed);
+        if m.watch.load(Relaxed) {
+            m.check(m.usage.load(Relaxed));
+        }
         c = m.parent.load(Relaxed);
     }
     true
@@ -539,6 +593,9 @@ pub fn try_charge_swap(s: u16) -> bool {
 pub fn uncharge_swap(s: u16) {
     for (_, m) in chain(s) {
         m.swap.fetch_sub(1, AcqRel);
+        if m.watch.load(Relaxed) {
+            m.check(m.usage.load(Relaxed));
+        }
     }
 }
 
@@ -622,6 +679,8 @@ pub struct Hooks {
     pub high: fn(),
     /// memory.events / memory.swap.events のできごとを数えて、そのファイルを見張っているものに知らせる
     pub event: fn(u16, usize),
+    /// v1 のしきい値の窓を出た入れもの (thr_due) の、こえたしきい値の eventfd に知らせる (大きなロックを持って)
+    pub thresholds: fn(),
 }
 static HOOKS: crate::cell::Early<Option<Hooks>> = crate::cell::Early::new(None);
 
@@ -637,6 +696,17 @@ pub fn of_cgroup(id: u64) -> u16 {
 pub fn notify(s: u16, e: usize) {
     if let Some(h) = HOOKS.get() {
         (h.event)(s, e);
+    }
+}
+
+/// ユーザーから大きなロックの道へ入ったところで (trap.rs): しきい値の窓を出た入れものがあれば、cgroup.rs が知らせる
+#[inline]
+pub fn events_due() {
+    if EVENTS_DUE.load(Relaxed)
+        && EVENTS_DUE.swap(false, Acquire)
+        && let Some(h) = HOOKS.get()
+    {
+        (h.thresholds)();
     }
 }
 

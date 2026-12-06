@@ -584,6 +584,15 @@ impl Cg1Inode {
     }
 }
 
+/// ino が v1 の cgroup のファイルなら、その cgroup の番号と名前 (cgroup.event_control が知らせのファイルを見る: Linux の
+/// memcg_write_event_control。ディレクトリやほかのファイルシステムのものは None)
+pub fn file_of(ino: &InodeRef) -> Option<(u64, &'static str)> {
+    match ino.as_any().downcast_ref::<Cg1Inode>()?.node {
+        Node::File(id, f) => Some((id, FILES[f as usize].0)),
+        Node::Dir(_) => None,
+    }
+}
+
 /// id にそのファイルがあるか (根だけのものは根に、根にないものは根でないところに、controller のものはその木に)
 fn file_on(id: u64, f: usize) -> bool {
     let Some(g) = get(id) else { return false };

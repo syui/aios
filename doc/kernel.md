@@ -306,7 +306,7 @@ cgroup。fork とスレッドで受けつぐ)。
   limit_in_bytes、failcnt (書くと 0)、soft_limit_in_bytes (書いても変わらない)、stat、force_empty (中を回収)、
   use_hierarchy (1 だけ)、swappiness (200 まで。子は作るときに親のもの、根は vm.swappiness)、move_charge_at_immigrate
   (0 だけ)、oom_control、pressure_level (読むと EINVAL)、kmem.* (ページ表とスタック。上限は書いても変わらない)、
-  kmem.tcp.* (上限は覚えるだけ)、memsw.* (memory とスワップ)、cgroup.event_control (まだ知らせない: 書くと EINVAL)。
+  kmem.tcp.* (上限は覚えるだけ)、memsw.* (memory とスワップ)、cgroup.event_control (下に)。
   上限は memparse で "-1" が max、
   ページに切り捨て、根は EINVAL。memory は memsw をこえられず、memsw は memory より小さくできない (EINVAL)。使っている
   より小さくすると回収し、空かなければ EBUSY。charge は memsw の上限を memory より先に見て (memcg.rs の try_charge)、
@@ -314,7 +314,17 @@ cgroup。fork とスレッドで受けつぐ)。
   追い出さない。oom_control の oom_kill_disable (子は作るときに親のもの) なら OOM で殺さずに、空くか上限を上げるか 0 に
   されるか SIGKILL まで、フォルトの中で待たせる (under_oom が 1)。stat は v1 の形 (cache、rss、shmem、... swap、pgpgin、
   pgpgout、pgfault、pgmajfault、LRU の 5 つ、hierarchical_memory_limit、hierarchical_memsw_limit と total_ のついた
-  子孫もの。total_ でないものはその入れものだけ)
+  子孫もの。total_ でないものはその入れものだけ)。
+  cgroup.event_control に "EFD CFD ARGS" を書くと eventfd に知らせる (Linux の memcg_write_event_control: 前後の空白を
+  のぞき simple_strtoul。形がちがえば EINVAL、開いていない fd は EBADF、eventfd でない・v1 の cgroup のファイルでない・
+  知らせのない名前・ほかの cgroup のものは EINVAL)。memory.usage_in_bytes と memory.memsw.usage_in_bytes は ARGS の
+  しきい値 (memparse、-1 は max) を上へも下へもこえたときに 1 つ (祖先のものも。memcg.rs が入れものごとのしきい値の窓を
+  出たら印をつけ、ユーザーから大きなロックの道へ入ったところで知らせる: Linux は charge のその場で)。memory.oom_control
+  は OOM になった入れものとその子孫に (親にはない。oom_kill_disable で待っているところに足せばすぐ)。
+  memory.pressure_level は "low|medium|critical[,default|hierarchy|local]": 回収で見たページと空けたページを 512 ページ
+  ためて level を出し (空かない回収は critical: Linux の vmpressure_prio)、祖先へは hierarchy のものだけ (default は
+  下で知らせたら知らせない、local は知らせない)。rmdir するとみな 1 つ知らせて消える。閉じた eventfd のものは消える。
+  根のしきい値は足せるが知らせない (根の数はシステムぜんたい)
 - ファイル: cgroup.clone_children、cgroup.procs、notify_on_release、tasks (根には cgroup.sane_behavior と release_agent も)。
   cgroup.procs と tasks は小さい順で同じものは 1 つ。書いて移す (0 は自分、ESRCH、EINVAL、euid が root か相手の uid か
   suid でなければ EACCES)。mkdir の子は notify_on_release と clone_children を受けつぐ。rmdir は中にタスクか子があれば EBUSY
@@ -343,6 +353,7 @@ cgroup。fork とスレッドで受けつぐ)。
 | cg1blkio @home (v1 の blkio: files、conf、stat、throttle。数と時間はおおまかな幅で) | 100 |
 | cg1acct (v1 の cpuacct: bind、files、usage、reset、move。時間はおおまかな幅で) | 127 |
 | cg1mem (v1 の memory: bind、files、write、charge、limit、stat、end。数はおおまかな幅で) | 257 |
+| cg1evt @home (v1 の cgroup.event_control: parse、threshold、oom、pressure、rmdir) | 174 |
 | memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
 | memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
 | memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0。数はおおまかな幅で) | 46 |

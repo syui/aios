@@ -308,8 +308,14 @@ pub extern "C" fn kmain() -> ! {
     // (pick)。期間の終わりに quota を足す
     proc::register_cpu_hooks(proc::CpuHooks { tick: cgroup::cpu_tick, throttled: cgroup::cpu_throttled_task, charge: cgroup::cpuacct_charge });
     // memory controller: CLONE_INTO_CGROUP の子の入れもの、memory.max をこえた charge の回収と OOM、memory.high の回収と
-    // 待ち、memory.events のできごと (スワップの swap.max)
-    memcg::register_hooks(memcg::Hooks { of_cgroup: cgroup::mem_of, oom: cgroup::mem_oom, high: cgroup::mem_high, event: cgroup::mem_event });
+    // 待ち、memory.events のできごと (スワップの swap.max)、v1 の cgroup.event_control のしきい値の知らせ
+    memcg::register_hooks(memcg::Hooks {
+        of_cgroup: cgroup::mem_of,
+        oom: cgroup::mem_oom,
+        high: cgroup::mem_high,
+        event: cgroup::mem_event,
+        thresholds: cgroup::mem_thresholds,
+    });
     // io controller: CLONE_INTO_CGROUP の子の入れもの
     blkcg::register_hooks(blkcg::Hooks { of_cgroup: cgroup::io_of });
     timer::every(1, cgroup::cpu_period_tick);

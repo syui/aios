@@ -76,8 +76,12 @@
 //              oom_control、pressure_level と cgroup.event_control。上限は "-1" が max で、memory は memsw をこえられず
 //              (EINVAL)、使っているより小さくすると回収し、空かなければ EBUSY。memsw (memory とスワップ) の上限は memcg.rs の
 //              try_charge が memory より先に見る。oom_kill_disable なら OOM で殺さずに、空くか上限を上げるか 0 にされるか
-//              SIGKILL まで待たせる (under_oom: Linux の memcg1_oom_synchronize)
-// まだ: io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)
+//              SIGKILL まで待たせる (under_oom: Linux の memcg1_oom_synchronize)。cgroup.event_control に "EFD CFD ARGS"
+//              を書くと eventfd に知らせる (Linux の memcg_write_event_control): usage と memsw のしきい値 (memcg.rs の窓を
+//              出たら、ユーザーから入ったところで mem_thresholds が)、OOM (その入れものと子孫に)、pressure_level (回収で
+//              見たページと空けたページの 512 ページの窓から level。祖先へは mode で)。rmdir でみな 1 つ知らせて消える
+// まだ: io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)、v1 の根のしきい値 (根の数は
+// システムぜんたいで、memcg.rs は見張らない: 足せるが知らせない)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -1504,6 +1508,12 @@ fn mem_reclaim_as(s: u16, want: u64, proactive: bool, anon: bool) -> u64 {
         vm_event(s, scan, got);
         vm_event(s, steal, got);
     }
+    // v1 の memory.pressure_level (memory.reclaim のものは数えない: Linux の sc->proactive)。空かなければ窓いっぱい
+    // 空けられなかったことに (Linux の vmpressure_prio: 深く探しても空かないのは critical)
+    if !proactive {
+        let scanned = if got == 0 { PRESSURE_WIN } else { want.max(32).max(got) };
+        mem_pressure(s, scanned, got);
+    }
     got
 }
 
@@ -1544,6 +1554,7 @@ pub fn mem_oom(over: u16) -> bool {
     if m.oom_kill_disable.load(Ordering::Relaxed) {
         return mem_oom_wait(over);
     }
+    mem_oom_notify(over);
     mem_kill(over);
     false
 }
@@ -1571,6 +1582,7 @@ fn mem_oom_wait(over: u16) -> bool {
             x.under_oom.fetch_add(1, Ordering::Relaxed);
         }
     }
+    mem_oom_notify(over);
     let ok = loop {
         let Some(m) = memcg::get(over) else { break true };
         if m.fits(1) || !m.oom_kill_disable.load(Ordering::Relaxed) {
@@ -1623,8 +1635,9 @@ fn mem_over_max(c: u16) {
         return;
     }
     mem_event(c, memcg::E_OOM);
-    // v1 の oom_kill_disable なら殺さない (Linux はカーネルの中の charge なら、しくじらせるだけ)
+    // v1 の oom_kill_disable なら殺さない (Linux はカーネルの中の charge なら、知らせずにしくじらせるだけ)
     if !m.oom_kill_disable.load(Ordering::Relaxed) {
+        mem_oom_notify(c);
         mem_kill(c);
     }
 }
@@ -2600,6 +2613,7 @@ fn mem_v1_create(id: u64) {
 /// v1 の cgroup id の memory の入れものを使わなくする (rmdir、木を消した)。ページがなくなるまで残る
 fn mem_v1_destroy(id: u64) {
     let Some(g) = get(id).filter(|g| g.mem != 0) else { return };
+    mem_events_gone(g.mem);
     crate::memcg::offline(g.mem);
     V1_MEM_DYING.get().push(g.mem);
     g.mem = 0;
@@ -2901,7 +2915,279 @@ fn mem_v1_write(id: u64, s: u16, root: bool, name: &str, text: &str) -> Result<(
             }
             Ok(())
         }
+        "cgroup.event_control" => mem_event_control(id & !V1, s, text),
         _ => Err(crate::why::inval()),
+    }
+}
+
+// ---- v1 の cgroup.event_control (Linux の mm/memcontrol-v1.c: memcg_write_event_control と、しきい値、OOM、vmpressure
+// の知らせ) ----
+
+/// 知らせの種類
+#[derive(Clone, Copy, PartialEq)]
+enum MemEv {
+    /// memory.usage_in_bytes のしきい値 (ページ)
+    Usage(u64),
+    /// memory.memsw.usage_in_bytes のしきい値 (ページ)
+    Memsw(u64),
+    /// memory.oom_control
+    Oom,
+    /// memory.pressure_level: level (0 low、1 medium、2 critical) と mode (0 default、1 hierarchy、2 local)
+    Pressure(u8, u8),
+}
+
+/// 足した知らせ (Linux の mem_cgroup_event)。eventfd は弱く持つ: 閉じたら消えたものとする (Linux は EPOLLHUP で外す)
+struct MemEvent {
+    /// 入れもの (0 は根)
+    slot: u16,
+    ev: MemEv,
+    efd: Weak<core::cell::RefCell<crate::epoll::EventFd>>,
+}
+
+static MEM_EVENTS: Bkl<Vec<MemEvent>> = Bkl::new(Vec::new());
+/// しきい値を最後に見たときの usage と memsw (入れものごと: Linux の current_threshold を決めた usage)
+static THR_LAST: Bkl<BTreeMap<u16, (u64, u64)>> = Bkl::new(BTreeMap::new());
+/// pressure の窓: 入れものごとの、まだ知らせていない回収で見たページと空けたページ (Linux の tree_scanned と
+/// tree_reclaimed)
+static PRESSURE: Bkl<BTreeMap<u16, (u64, u64)>> = Bkl::new(BTreeMap::new());
+/// Linux の vmpressure_win (SWAP_CLUSTER_MAX * 16 ページ)
+const PRESSURE_WIN: u64 = 512;
+static WARN_OOMCTL: AtomicBool = AtomicBool::new(false);
+static WARN_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+fn ev_signal(e: &MemEvent) {
+    if let Some(r) = e.efd.upgrade() {
+        crate::epoll::signal(&r);
+    }
+}
+
+/// Linux の simple_strtoul (base 10): 頭の数字だけ (なければ 0)。(値, のこり)
+fn strtoul10(s: &str) -> (u64, &str) {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    (s.as_bytes()[..n].iter().fold(0u64, |v, d| v.wrapping_mul(10).wrapping_add((d - b'0') as u64)), &s[n..])
+}
+
+/// cgroup.event_control に "EFD CFD ARGS" を書く (Linux の memcg_write_event_control: 前後の空白をのぞき、数は
+/// simple_strtoul)。形がちがえば EINVAL、EFD が開いていなければ EBADF、eventfd でなければ EINVAL、CFD が開いて
+/// いなければ EBADF、読めなければそのしくじり、v1 の cgroup のファイルでない・知らせのない名前・ほかの cgroup のものは
+/// EINVAL。ARGS は、しきい値 (memparse: -1 は max。ページにきりすて) か、pressure_level の "level[,mode]" (19 字まで)。
+/// OOM の ARGS は見ない
+fn mem_event_control(id: u64, s: u16, text: &str) -> Result<(), i64> {
+    let inval = crate::why::inval;
+    let buf = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    let (efd, rest) = strtoul10(buf);
+    let rest = rest.strip_prefix(' ').ok_or_else(inval)?;
+    let (cfd, rest) = strtoul10(rest);
+    let args = if rest.is_empty() { "" } else { rest.strip_prefix(' ').ok_or_else(inval)? };
+    let me = proc::current();
+    let ef = me.files().get(efd as u32 as u64).cloned().ok_or(-EBADF)?;
+    let e = ef.borrow().kind.ops::<crate::epoll::EventFdFile>().ok_or_else(inval)?.0.clone();
+    let cf = me.files().get(cfd as u32 as u64).cloned().ok_or(-EBADF)?;
+    let ino = match &cf.borrow().kind {
+        crate::file::Kind::Inode(i, _) => Some(i.clone()),
+        _ => None,
+    };
+    if let Some(i) = &ino {
+        may(i, &i.meta(), crate::cred::current(), crate::cred::R)?;
+    }
+    let (cid, name) = ino.as_ref().and_then(crate::cgroup1::file_of).ok_or_else(inval)?;
+    let ev = match name {
+        "memory.usage_in_bytes" => MemEv::Usage(0),
+        "memory.memsw.usage_in_bytes" => MemEv::Memsw(0),
+        "memory.oom_control" => {
+            warn_once(
+                &WARN_OOMCTL,
+                "oom_control is deprecated and will be removed. Please report your usecase to linux-mm@kvack.org if you depend on this functionality.",
+            );
+            MemEv::Oom
+        }
+        "memory.pressure_level" => {
+            warn_once(
+                &WARN_PRESSURE,
+                "pressure_level is deprecated and will be removed. Please report your usecase to linux-mm@kvack.org if you depend on this functionality.",
+            );
+            MemEv::Pressure(0, 0)
+        }
+        _ => return Err(inval()),
+    };
+    // 同じ cgroup のファイル (Linux の css_tryget_online_from_dir と比べる)
+    if cid != id {
+        return Err(inval());
+    }
+    let ev = match ev {
+        MemEv::Usage(_) => MemEv::Usage(memparse_v1(args)?),
+        MemEv::Memsw(_) => MemEv::Memsw(memparse_v1(args)?),
+        MemEv::Pressure(..) => pressure_args(args)?,
+        MemEv::Oom => MemEv::Oom,
+    };
+    let thr = matches!(ev, MemEv::Usage(_) | MemEv::Memsw(_));
+    // しきい値: 足す前に、もうこえたものに知らせる (Linux の __mem_cgroup_usage_register_event)
+    if thr && s != 0 {
+        thr_check(s);
+    }
+    MEM_EVENTS.get().retain(|e| e.efd.strong_count() > 0);
+    let new = MemEvent { slot: s, ev, efd: Rc::downgrade(&e) };
+    // OOM で待っているところに足したら、すぐ知らせる (Linux の mem_cgroup_oom_register_event)
+    if ev == MemEv::Oom && crate::memcg::get(s).is_some_and(|m| m.under_oom.load(Ordering::Relaxed) > 0) {
+        ev_signal(&new);
+    }
+    MEM_EVENTS.get().push(new);
+    if thr && s != 0 {
+        let last = THR_LAST.get().get(&s).copied().unwrap_or_default();
+        thr_window(s, last);
+    }
+    Ok(())
+}
+
+/// pressure_level の ARGS: "level[,mode]" (Linux の vmpressure_register_event: 19 字までを ',' で分けて、ちょうど同じ
+/// 名前。3 つめからは見ない)
+fn pressure_args(args: &str) -> Result<MemEv, i64> {
+    let a = &args.as_bytes()[..args.len().min(19)];
+    let mut it = a.split(|&c| c == b',');
+    let level = match it.next() {
+        Some(b"low") => 0,
+        Some(b"medium") => 1,
+        Some(b"critical") => 2,
+        _ => return Err(crate::why::inval()),
+    };
+    let mode = match it.next() {
+        None | Some(b"default") => 0,
+        Some(b"hierarchy") => 1,
+        Some(b"local") => 2,
+        _ => return Err(crate::why::inval()),
+    };
+    Ok(MemEv::Pressure(level, mode))
+}
+
+/// 入れもの s の、前に見たときからこえたしきい値 (上へも下へも) に知らせて、窓を置きなおす (Linux の
+/// __mem_cgroup_threshold)
+fn thr_check(s: u16) {
+    let Some(m) = crate::memcg::get(s) else { return };
+    let now = (m.usage.load(Ordering::Relaxed), m.memsw());
+    let last = THR_LAST.get().insert(s, now).unwrap_or(now);
+    for e in MEM_EVENTS.get().iter().filter(|e| e.slot == s) {
+        let (t, a, b) = match e.ev {
+            MemEv::Usage(t) => (t, last.0, now.0),
+            MemEv::Memsw(t) => (t, last.1, now.1),
+            _ => continue,
+        };
+        if (t <= a) != (t <= b) {
+            ev_signal(e);
+        }
+    }
+    thr_window(s, now);
+}
+
+/// 入れもの s のしきい値の窓を、last (usage, memsw) をはさむように置く: 下は last 以下のいちばん大きいしきい値、上は
+/// last より大きいいちばん小さいしきい値 (なければ 0 と上なし)。しきい値がなければ見ない
+fn thr_window(s: u16, last: (u64, u64)) {
+    let Some(m) = crate::memcg::get(s) else { return };
+    let (mut thr, mut msw, mut any) = ((0, u64::MAX), (0, u64::MAX), false);
+    for e in MEM_EVENTS.get().iter().filter(|e| e.slot == s && e.efd.strong_count() > 0) {
+        let (t, w, l) = match e.ev {
+            MemEv::Usage(t) => (t, &mut thr, last.0),
+            MemEv::Memsw(t) => (t, &mut msw, last.1),
+            _ => continue,
+        };
+        any = true;
+        if t <= l {
+            w.0 = w.0.max(t);
+        } else {
+            w.1 = w.1.min(t);
+        }
+    }
+    m.set_window(any, thr, msw);
+}
+
+/// memcg.rs の events_due (ユーザーから大きなロックの道へ入ったところ): しきい値の窓を出た入れものの、こえたしきい値に
+/// 知らせる (Linux の mem_cgroup_threshold は charge のその場で)。閉じた eventfd の知らせは外す
+pub fn mem_thresholds() {
+    MEM_EVENTS.get().retain(|e| e.efd.strong_count() > 0);
+    let due: Vec<u16> = THR_LAST.get().keys().copied().filter(|&s| crate::memcg::get(s).is_some_and(|m| m.thr_due.swap(false, Ordering::Relaxed))).collect();
+    for s in due {
+        thr_check(s);
+    }
+}
+
+/// OOM になった入れもの over とその子孫の memory.oom_control の知らせ (Linux の mem_cgroup_oom_notify: 祖先には
+/// 知らせない)
+fn mem_oom_notify(over: u16) {
+    if !MEM_EVENTS.get().iter().any(|e| e.ev == MemEv::Oom) {
+        return;
+    }
+    let sub: Vec<u16> = crate::memcg::subtree(over).collect();
+    for e in MEM_EVENTS.get().iter().filter(|e| e.ev == MemEv::Oom && sub.contains(&e.slot)) {
+        ev_signal(e);
+    }
+}
+
+/// Linux の vmpressure_calc_level: 見たページのうち空けられなかった割合が 95 % 以上は critical、60 % 以上は medium、
+/// ほかは low
+fn pressure_level(scanned: u64, reclaimed: u64) -> u8 {
+    let mut p = 0;
+    if reclaimed < scanned {
+        let scale = scanned + reclaimed;
+        p = (scale - reclaimed * scale / scanned) * 100 / scale;
+    }
+    if p >= 95 {
+        2
+    } else if p >= 60 {
+        1
+    } else {
+        0
+    }
+}
+
+/// 入れもの s の回収で scanned ページを見て reclaimed ページを空けた (Linux の vmpressure の木のもの)。窓 (512 ページ)
+/// になったら level を出して、s から根へ pressure_level の知らせに (Linux の vmpressure_work_fn と vmpressure_event: 祖先の
+/// local は知らせない。どこかで知らせたら、その上の default は知らせない。level より上のものは知らせない)
+fn mem_pressure(s: u16, scanned: u64, reclaimed: u64) {
+    if !MEM_EVENTS.get().iter().any(|e| matches!(e.ev, MemEv::Pressure(..))) {
+        return;
+    }
+    let w = PRESSURE.get().entry(s).or_insert((0, 0));
+    w.0 += scanned;
+    w.1 += reclaimed;
+    if w.0 < PRESSURE_WIN {
+        return;
+    }
+    let (sc, re) = core::mem::take(w);
+    let level = pressure_level(sc, re);
+    let mut up: Vec<u16> = crate::memcg::chain(s).map(|(c, _)| c).collect();
+    up.push(0);
+    let (mut ancestor, mut signalled) = (false, false);
+    for c in up {
+        let mut sent = false;
+        for e in MEM_EVENTS.get().iter().filter(|e| e.slot == c) {
+            let MemEv::Pressure(lv, mode) = e.ev else { continue };
+            if (ancestor && mode == 2) || (signalled && mode == 0) || level < lv {
+                continue;
+            }
+            ev_signal(e);
+            sent = true;
+        }
+        signalled |= sent;
+        ancestor = true;
+    }
+}
+
+/// 消した入れもの s の知らせを、みな 1 つずつ知らせて外す (Linux の memcg1_css_offline と memcg_event_remove: しきい値は
+/// 外す前にもう一度見る)
+fn mem_events_gone(s: u16) {
+    if THR_LAST.get().contains_key(&s) {
+        thr_check(s);
+    }
+    THR_LAST.get().remove(&s);
+    PRESSURE.get().remove(&s);
+    MEM_EVENTS.get().retain(|e| {
+        if e.slot != s {
+            return true;
+        }
+        ev_signal(e);
+        false
+    });
+    if let Some(m) = crate::memcg::get(s) {
+        m.set_window(false, (0, u64::MAX), (0, u64::MAX));
     }
 }
 
