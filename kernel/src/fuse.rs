@@ -38,8 +38,10 @@
 //   vm.dirty_writeback_centisecs ごとに、dirty_expire_centisecs より前に書きはじめたファイルのものを書く
 // - fusectl (mount -t fusectl、/sys/fs/fuse/connections): つながりごとに waiting、abort、max_background、
 //   congestion_threshold (下の「fusectl」)
-// aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (WRITEBACK_CACHE、POSIX_ACL、SPLICE、
-// passthrough ... はなし)。INVAL_INODE と開くときに捨てるのは、写した (mmap) ページは捨てない
+// - 書き戻しのキャッシュ (WRITEBACK_CACHE): write はページのキャッシュにためて、fsync、close、sync、ときどきの書き出しで
+//   WRITE_CACHE の WRITE と時刻の SETATTR に。大きさと時刻はカーネルのもの
+// aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (POSIX_ACL、SPLICE、passthrough ...
+// はなし)。INVAL_INODE と開くときに捨てるのは、写した (mmap) ページは捨てない
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -144,14 +146,24 @@ const BIG_WRITES: u64 = 1 << 5;
 const HAS_IOCTL_DIR: u64 = 1 << 11;
 const DO_READDIRPLUS: u64 = 1 << 13;
 const READDIRPLUS_AUTO: u64 = 1 << 14;
+const WRITEBACK_CACHE: u64 = 1 << 16;
 const NO_OPEN_SUPPORT: u64 = 1 << 17;
 const PARALLEL_DIROPS: u64 = 1 << 18;
 const MAX_PAGES: u64 = 1 << 22;
 const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
 const INIT_EXT: u64 = 1 << 30;
-/// aios が受けられる機能 (Linux 7.4 の fuse_new_init はもっと多い: WRITEBACK_CACHE、POSIX_ACL ...)
-const INIT_FLAGS: u64 =
-    ASYNC_READ | BIG_WRITES | HAS_IOCTL_DIR | DO_READDIRPLUS | READDIRPLUS_AUTO | NO_OPEN_SUPPORT | PARALLEL_DIROPS | MAX_PAGES | NO_OPENDIR_SUPPORT | INIT_EXT;
+/// aios が受けられる機能 (Linux 7.4 の fuse_new_init はもっと多い: POSIX_ACL、SPLICE ...)
+const INIT_FLAGS: u64 = ASYNC_READ
+    | BIG_WRITES
+    | HAS_IOCTL_DIR
+    | DO_READDIRPLUS
+    | READDIRPLUS_AUTO
+    | WRITEBACK_CACHE
+    | NO_OPEN_SUPPORT
+    | PARALLEL_DIROPS
+    | MAX_PAGES
+    | NO_OPENDIR_SUPPORT
+    | INIT_EXT;
 
 // OPEN の答えの印
 const FOPEN_DIRECT_IO: u32 = 1 << 0;
@@ -166,6 +178,10 @@ const FATTR_SIZE: u32 = 1 << 3;
 const FATTR_ATIME: u32 = 1 << 4;
 const FATTR_MTIME: u32 = 1 << 5;
 const FATTR_FH: u32 = 1 << 6;
+const FATTR_LOCKOWNER: u32 = 1 << 9;
+const FATTR_CTIME: u32 = 1 << 10;
+/// 書き戻しのキャッシュで、1 つのファイルの汚れたページがこれだけになったら書き出す (Linux の balance_dirty_pages)
+const DIRTY_MAX: usize = 1024;
 
 const IOCTL_RETRY: u32 = 1 << 2;
 const IOCTL_DIR: u32 = 1 << 4;
@@ -265,6 +281,12 @@ fn attr_meta(a: &[u8], ty: u32) -> Meta {
     }
 }
 
+/// setattr_in の時刻 (秒を s、ナノ秒を n のところに)
+fn put_time(a: &mut [u8], s: usize, n: usize, ns: u64) {
+    a[s..s + 8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    a[n..n + 4].copy_from_slice(&((ns % 1_000_000_000) as u32).to_le_bytes());
+}
+
 // ---- 要求とつながり ----
 
 const PENDING: u8 = 0;
@@ -280,6 +302,9 @@ enum How {
     Force,
     /// 待たず、だれでもない (uid、gid、pid が 0。Linux の nocreds: INIT、RELEASE)
     NoCreds,
+    /// 書き出しのスレッドとして (uid と gid は 0、pid はそのスレッド: Linux の sync(2) と syncfs の write_inode は
+    /// flusher の kworker が送る)。待ち方は Normal と同じ
+    Flusher,
 }
 
 struct Req {
@@ -369,6 +394,8 @@ struct St {
     /// READDIR のかわりに READDIRPLUS (Linux の do_readdirplus)。auto なら、はじめから読むときと、すすめられたときだけ
     rdplus: bool,
     rdplus_auto: bool,
+    /// INIT の WRITEBACK_CACHE: 書いたものをページのキャッシュにためて、あとで書き出す (Linux の fc->writeback_cache)
+    writeback_cache: bool,
     nodes: BTreeMap<u64, Weak<Node>>,
     root: Weak<Node>,
     /// /dev/fuse の開いた口の数 (0 になったら切る)
@@ -417,6 +444,10 @@ impl Conn {
         self.st.borrow().ra_pages as u64
     }
 
+    fn wb(&self) -> bool {
+        self.st.borrow().writeback_cache
+    }
+
     fn has(&self, no: u32) -> bool {
         self.st.borrow().no & no == 0
     }
@@ -444,8 +475,9 @@ impl Conn {
     /// 要求を作る (まだ並べない)。Normal は INIT の答えまで待つ (Linux の fuse_get_req: SIGKILL でだけ起きる)
     #[allow(clippy::too_many_arguments)]
     fn make(&self, op: u32, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How, end: End) -> Result<Rc<Req>, i64> {
-        let _w = (how == How::Normal).then(|| Waiting::new(&self.waiting));
-        if how == How::Normal {
+        let normal = matches!(how, How::Normal | How::Flusher);
+        let _w = normal.then(|| Waiting::new(&self.waiting));
+        if normal {
             loop {
                 {
                     let st = self.st.borrow();
@@ -478,6 +510,7 @@ impl Conn {
         let len = IN_HEADER + args.iter().map(|a| a.len()).sum::<usize>();
         let (uid, gid, pid) = match how {
             How::NoCreds => (0, 0, 0),
+            How::Flusher => (0, 0, WRITEBACK.get().pid),
             _ => {
                 let c = crate::cred::current();
                 (c.fsuid, c.fsgid, crate::proc::current().pid)
@@ -574,7 +607,7 @@ impl Conn {
     fn request(&self, op: u32, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How) -> Result<Vec<u8>, i64> {
         let r = self.make(op, nodeid, args, out, argvar, how, None)?;
         self.queue(r.clone());
-        self.wait(&r, how != How::Normal)
+        self.wait(&r, !matches!(how, How::Normal | How::Flusher))
     }
 
     /// 答えを待つ: どのシグナルでも起き、サーバーが読んだあとなら INTERRUPT を送る。それからは SIGKILL でだけ起き、
@@ -743,6 +776,7 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
                     st.ioctl_dir = flags & HAS_IOCTL_DIR != 0;
                     st.rdplus = flags & DO_READDIRPLUS != 0;
                     st.rdplus_auto = st.rdplus && flags & READDIRPLUS_AUTO != 0;
+                    st.writeback_cache = flags & WRITEBACK_CACHE != 0;
                     if flags & MAX_PAGES != 0 {
                         st.max_pages = MAX_PAGES_LIMIT.min((u16::from_le_bytes([o[28], o[29]]) as u32).max(1));
                         // PATH_MAX の名前は 2 ページいることがある (rename)
@@ -1366,6 +1400,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             minor: 0,
             rdplus: false,
             rdplus_auto: false,
+            writeback_cache: false,
             nodes: BTreeMap::new(),
             root: Weak::new(),
             devs: 1,
@@ -1461,12 +1496,27 @@ struct NodeSt {
     advise_rdplus: bool,
     /// READDIRPLUS_AUTO の READDIRPLUS で覚えて、まだ使っていない (Linux の FUSE_I_INIT_RDPLUS)
     init_rdplus: bool,
+    /// 属性を一度は覚えた (書き戻しのキャッシュは、そのあと大きさと時刻をカーネルのものに)
+    have_attr: bool,
+    /// 書き戻しのキャッシュ: write で書いて、まだ書き出していないページ (中身は pages か、写しのページ)
+    dirty: alloc::collections::BTreeSet<u64>,
+    /// 書き戻しのキャッシュ: 更新時刻を変えて、まだ SETATTR で送っていない (Linux の I_DIRTY_SYNC)
+    times_dirty: bool,
+    /// dirty か times_dirty になった tick (Linux の dirtied_when: ときどきの書き出しが古いものから)
+    dirtied: Option<u64>,
+    /// 書き戻しのキャッシュの、書ける開いた口の fh (あとのものほどうしろ: Linux の fi->write_files。書き出しはいちばん
+    /// 新しいもので)
+    wfh: Vec<u64>,
+    /// 書き戻しのキャッシュの FLUSH のあと: 次の stat は聞きなおす (Linux の inval_mask の STATX_BLOCKS)
+    blocks_stale: bool,
 }
 
 impl NodeSt {
     /// キャッシュのページをみな捨てる (書きかけの印も)
     fn drop_pages(&mut self) {
-        self.pages.clear();
+        // 書き戻しのキャッシュの、まだ書き出していないページはのこす
+        let dirty = &self.dirty;
+        self.pages.retain(|p, _| dirty.contains(p));
         self.notup.clear();
         self.ra_mark.clear();
     }
@@ -1518,8 +1568,18 @@ impl Node {
     }
 
     fn set_attr(&self, a: &[u8], valid: u64, nsec: u32) {
+        let wb = self.conn.wb();
         let mut st = self.st.borrow_mut();
-        let m = attr_meta(a, st.meta.mode & S_IFMT);
+        let mut m = attr_meta(a, st.meta.mode & S_IFMT);
+        // 書き戻しのキャッシュのふつうのファイルは、大きさと更新時刻はカーネルのもの (Linux の fuse_get_cache_mask:
+        // 書いたものがまだサーバーにない)
+        if wb && st.have_attr && m.mode & S_IFMT == S_IFREG {
+            m.size = st.meta.size;
+            m.mtime = st.meta.mtime;
+            m.ctime = st.meta.ctime;
+        }
+        st.have_attr = true;
+        st.blocks_stale = false;
         // 大きさが変わったら読んだページを捨てる (Linux の fuse_change_attributes の truncate_pagecache)
         if m.size != st.meta.size {
             st.drop_pages();
@@ -1556,7 +1616,7 @@ impl Node {
         }
         let stale = {
             let st = self.st.borrow();
-            st.atime_stale || !fresh(st.attr_until)
+            st.atime_stale || st.blocks_stale || !fresh(st.attr_until)
         };
         if stale {
             self.do_getattr(fh)?;
@@ -1778,11 +1838,42 @@ impl Node {
         }
         let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         let h = Rc::new(Handle { node: n.clone(), fh, flags, open_flags, dir: false, no_release: false, poll, ra: Cell::new(Ra::new(n.conn.ra_pages())) });
+        n.link_write(fh, flags);
         Ok(Some((n as InodeRef, h as InodeRef)))
     }
 
-    /// SETATTR (Linux の fuse_do_setattr)。答えの属性を覚える
+    /// SETATTR (Linux の fuse_do_setattr)。答えの属性を覚える。書き戻しのキャッシュのふつうのファイルは、mode、持ち主、
+    /// 時刻を変える前に書いたものを書き出し、ctime もいまのものを送って覚える (更新時刻を変えるならそれも)
     fn setattr(&self, valid: u32, fh: Option<u64>, f: impl FnOnce(&mut [u8])) -> Result<(), i64> {
+        let wb = self.wb();
+        if wb && valid & (FATTR_MODE | FATTR_UID | FATTR_GID | FATTR_ATIME | FATTR_MTIME) != 0 {
+            self.write_back(How::Normal)?;
+        }
+        let now = crate::timer::stamp_ns();
+        let valid = valid | if wb { FATTR_CTIME } else { 0 };
+        let mut mtime = None;
+        let o = self.setattr_req(valid, fh, |a| {
+            if wb {
+                put_time(a, 48, 64, now);
+            }
+            f(a);
+            if valid & FATTR_MTIME != 0 {
+                mtime = Some(u64_at(a, 40) * 1_000_000_000 + u32_at(a, 60) as u64);
+            }
+        })?;
+        self.set_attr(&o[16..104], u64_at(&o, 0), u32_at(&o, 8));
+        if wb {
+            let mut st = self.st.borrow_mut();
+            st.meta.ctime = now;
+            if let Some(t) = mtime {
+                st.meta.mtime = t;
+            }
+        }
+        Ok(())
+    }
+
+    /// SETATTR を送って答え (attr_out) を返す (属性はまだ覚えない)
+    fn setattr_req(&self, valid: u32, fh: Option<u64>, f: impl FnOnce(&mut [u8])) -> Result<Vec<u8>, i64> {
         let mut a = alloc::vec![0u8; 88];
         let valid = valid | if fh.is_some() { FATTR_FH } else { 0 };
         a[0..4].copy_from_slice(&valid.to_le_bytes());
@@ -1793,14 +1884,299 @@ impl Node {
         if invalid_attr(attr) || (u32_at(attr, 60) ^ self.meta().mode) & S_IFMT != 0 {
             return Err(-EIO);
         }
-        self.set_attr(attr, u64_at(&o, 0), u32_at(&o, 8));
+        Ok(o)
+    }
+
+    /// 切りつめ。書き戻しのキャッシュのふつうのファイルは (Linux の fuse_do_setattr の is_wb_truncate)、SIZE、LOCKOWNER
+    /// と、ftruncate か大きさが変わるなら MTIME と CTIME (いまの時刻: カーネルのものを信じる) を送り、大きさは答えのものに。
+    /// それから汚れたページを書き出して (fuse_launder_folio: 新しい終わりまで) キャッシュを捨てる
+    fn truncate_fh(&self, len: usize, fh: Option<u64>) -> Result<(), i64> {
+        if !self.wb() {
+            self.setattr(FATTR_SIZE, fh, |a| a[16..24].copy_from_slice(&(len as u64).to_le_bytes()))?;
+            self.st.borrow_mut().drop_pages();
+            return Ok(());
+        }
+        let now = crate::timer::stamp_ns();
+        let times = fh.is_some() || len as u64 != self.meta().size;
+        let valid = FATTR_SIZE | FATTR_LOCKOWNER | if times { FATTR_MTIME | FATTR_CTIME } else { 0 };
+        let o = self.setattr_req(valid, fh, |a| {
+            a[16..24].copy_from_slice(&(len as u64).to_le_bytes());
+            if times {
+                put_time(a, 40, 60, now);
+                put_time(a, 48, 64, now);
+            }
+        })?;
+        self.set_attr(&o[16..104], u64_at(&o, 0), u32_at(&o, 8));
+        let size = u64_at(&o[16..104], 8);
+        {
+            let mut st = self.st.borrow_mut();
+            st.meta.size = size;
+            if times {
+                st.meta.mtime = now;
+                st.meta.ctime = now;
+            }
+            // 新しい終わりの先は捨て、終わりのページの先は 0 に (truncate_pagecache)
+            let last = size.div_ceil(PAGE as u64);
+            st.dirty.retain(|&p| p < last);
+            if size % PAGE as u64 != 0
+                && let Some(p) = st.pages.get_mut(&(size / PAGE as u64))
+            {
+                p[(size % PAGE as u64) as usize..].fill(0);
+            }
+        }
+        let _ = crate::vm::write_back_file(self.id());
+        let _ = self.write_dirty();
+        self.st.borrow_mut().drop_pages();
         Ok(())
     }
 
-    fn truncate_fh(&self, len: usize, fh: Option<u64>) -> Result<(), i64> {
-        self.setattr(FATTR_SIZE, fh, |a| a[16..24].copy_from_slice(&(len as u64).to_le_bytes()))?;
-        self.st.borrow_mut().drop_pages();
+    /// 書き戻しのキャッシュのふつうのファイル (Linux の fuse_get_cache_mask が 0 でない)
+    fn wb(&self) -> bool {
+        self.conn.wb() && self.meta().mode & S_IFMT == S_IFREG
+    }
+
+    /// 書ける口が開いた (書き戻しのキャッシュ: Linux の fuse_link_write_file)
+    fn link_write(&self, fh: u64, flags: u32) {
+        if flags & 3 != 0 && self.wb() {
+            self.st.borrow_mut().wfh.push(fh);
+        }
+    }
+
+    /// 汚れた (書き出すものがある) 印の時刻
+    fn mark_dirtied(st: &mut NodeSt) {
+        if st.dirtied.is_none() {
+            st.dirtied = Some(crate::timer::ticks());
+        }
+    }
+
+    /// 書き戻しのキャッシュに書く (Linux の fuse_cache_write_iter の writeback と iomap_file_buffered_write)。覚えが古ければ
+    /// 先に大きさと mode を聞きなおし (fuse_update_attributes)、更新時刻をいまに (あとで SETATTR)。ページに書いて汚れの印
+    /// (WRITE はあとで: fsync、close、msync、sync、ときどき)。キャッシュにないページの一部だけなら、ファイルの終わりより前の
+    /// ページはそのページを READ して (fuse_iomap_read_folio_range)、先は 0 から。大きさはカーネルのものを伸ばす
+    fn write_cached(&self, fh: u64, flags: u32, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        if !fresh(self.st.borrow().attr_until) {
+            self.do_getattr(Some(fh))?;
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let id = self.id();
+        {
+            let mut st = self.st.borrow_mut();
+            let now = crate::timer::stamp_ns();
+            st.meta.mtime = now;
+            st.meta.ctime = now;
+            st.times_dirty = true;
+            Self::mark_dirtied(&mut st);
+            // ファイルの終わりより先から書くなら、終わりのページの終わりの先は 0 (truncate_pagecache_range)
+            let old = st.meta.size as usize;
+            if off > old
+                && old % PAGE != 0
+                && let Some(p) = st.pages.get_mut(&((old / PAGE) as u64))
+            {
+                let end = (off - old / PAGE * PAGE).min(PAGE);
+                p[old % PAGE..end].fill(0);
+            }
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = off + done;
+            let (pg, at) = ((pos / PAGE) as u64, pos % PAGE);
+            let n = (PAGE - at).min(buf.len() - done);
+            let have = {
+                let st = self.st.borrow();
+                st.pages.contains_key(&pg) && !st.notup.contains(&pg)
+            };
+            if !have {
+                let mut p = alloc::vec![0u8; PAGE];
+                let own = crate::vm::with_own_page(id, pg as usize, |o| p.copy_from_slice(o)).is_some();
+                if !own && n < PAGE && (pg as usize) * PAGE < self.meta().size as usize {
+                    match self.read_req(fh, flags, pg as usize * PAGE, PAGE) {
+                        Ok(o) => {
+                            let k = o.len().min(PAGE);
+                            p[..k].copy_from_slice(&o[..k]);
+                        }
+                        Err(e) if done == 0 => return Err(e),
+                        Err(_) => break,
+                    }
+                }
+                let mut st = self.st.borrow_mut();
+                st.pages.insert(pg, p);
+                st.notup.remove(&pg);
+            }
+            let src = &buf[done..done + n];
+            crate::vm::with_own_page(id, pg as usize, |o| o[at..at + n].copy_from_slice(src));
+            let mut st = self.st.borrow_mut();
+            if let Some(p) = st.pages.get_mut(&pg) {
+                p[at..at + n].copy_from_slice(src);
+            }
+            st.dirty.insert(pg);
+            if (pos + n) as u64 > st.meta.size {
+                st.meta.size = (pos + n) as u64;
+            }
+            done += n;
+        }
+        if self.st.borrow().dirty.len() >= DIRTY_MAX {
+            let _ = self.write_dirty();
+        }
+        Ok(done)
+    }
+
+    /// 書き戻しのキャッシュの汚れたページを書き出す (Linux の fuse_writepages: WRITE_CACHE の WRITE を、続いたページを
+    /// max_pages と max_write までまとめて、ファイルの終わりまで。fh は書ける口のいちばん新しいもの: fuse_write_file_get)。
+    /// 書けなかったものは汚れたままに (切れたら捨てる)
+    fn write_dirty(&self) -> Result<(), i64> {
+        let Some(fh) = self.st.borrow().wfh.last().copied() else { return Ok(()) };
+        let (_, max_write, max_pages) = self.conn.limits();
+        let most = max_pages.min(max_write / PAGE).max(1) as u64;
+        let id = self.id();
+        loop {
+            let (first, n) = {
+                let mut st = self.st.borrow_mut();
+                let Some(&first) = st.dirty.iter().next() else { break };
+                let mut n = 1;
+                while n < most && st.dirty.contains(&(first + n)) {
+                    n += 1;
+                }
+                for p in first..first + n {
+                    st.dirty.remove(&p);
+                }
+                (first, n)
+            };
+            let size = self.meta().size as usize;
+            let off = first as usize * PAGE;
+            if off >= size {
+                continue;
+            }
+            let len = (size - off).min(n as usize * PAGE);
+            let mut buf = alloc::vec![0u8; len];
+            for (i, dst) in buf.chunks_mut(PAGE).enumerate() {
+                let pg = first + i as u64;
+                let k = dst.len();
+                if crate::vm::with_own_page(id, pg as usize, |o| dst.copy_from_slice(&o[..k])).is_none()
+                    && let Some(p) = self.st.borrow().pages.get(&pg)
+                {
+                    dst.copy_from_slice(&p[..k]);
+                }
+            }
+            if let Err(e) = self.write_cache_page(fh, off, &buf) {
+                if e != -ENOTCONN && e != -ECONNABORTED {
+                    self.st.borrow_mut().dirty.extend(first..first + n);
+                }
+                return Err(e);
+            }
+        }
         Ok(())
+    }
+
+    /// 更新時刻を送る (Linux の fuse_write_inode と fuse_flush_times: SETATTR の MTIME と、7.23 からは CTIME。書ける口が
+    /// あればその FH)。答えの属性は使わない
+    fn flush_times(&self, how: How) -> Result<(), i64> {
+        let (mt, ct, fh) = {
+            let mut st = self.st.borrow_mut();
+            if !core::mem::take(&mut st.times_dirty) {
+                return Ok(());
+            }
+            (st.meta.mtime, st.meta.ctime, st.wfh.last().copied())
+        };
+        let mut valid = FATTR_MTIME;
+        if self.conn.st.borrow().minor >= 23 {
+            valid |= FATTR_CTIME;
+        }
+        let mut a = alloc::vec![0u8; 88];
+        if let Some(fh) = fh {
+            valid |= FATTR_FH;
+            a[8..16].copy_from_slice(&fh.to_le_bytes());
+        }
+        a[0..4].copy_from_slice(&valid.to_le_bytes());
+        put_time(&mut a, 40, 60, mt);
+        put_time(&mut a, 48, 64, ct);
+        self.conn.request(SETATTR, self.nodeid, &[&a], 104, false, how).map(|_| ())
+    }
+
+    /// 書き戻しのキャッシュの汚れたページと時刻を書き出す (Linux の write_inode_now: 写しで書いたページ、write で書いた
+    /// ページ、それから write_inode)。how は SETATTR の送り手
+    fn write_back(&self, how: How) -> Result<(), i64> {
+        let mut err = crate::vm::write_back_file(self.id()).err();
+        if let Err(e) = self.write_dirty() {
+            err.get_or_insert(e);
+        }
+        if let Err(e) = self.flush_times(how) {
+            err.get_or_insert(e);
+        }
+        let mut st = self.st.borrow_mut();
+        if st.dirty.is_empty() && !st.times_dirty {
+            st.dirtied = None;
+        }
+        err.map_or(Ok(()), Err)
+    }
+
+    /// 書ける口の最後のものが閉じた (眠れないところかもしれないので、汚れたページと時刻の WRITE と SETATTR を待たずに
+    /// 並べる: Linux の fuse_release の write_inode_now)
+    fn queue_write_back(&self, fh: u64) {
+        let (_, max_write, max_pages) = self.conn.limits();
+        let most = (max_pages.min(max_write / PAGE).max(1)) as u64;
+        let size = self.meta().size as usize;
+        let id = self.id();
+        let (dirty, times) = {
+            let mut st = self.st.borrow_mut();
+            st.dirtied = None;
+            (core::mem::take(&mut st.dirty), core::mem::take(&mut st.times_dirty))
+        };
+        let pages: Vec<u64> = dirty.into_iter().collect();
+        let mut i = 0;
+        while i < pages.len() {
+            let first = pages[i];
+            let mut n = 1;
+            while i + (n as usize) < pages.len() && n < most && pages[i + n as usize] == first + n {
+                n += 1;
+            }
+            i += n as usize;
+            let off = first as usize * PAGE;
+            if off >= size {
+                continue;
+            }
+            let len = (size - off).min(n as usize * PAGE);
+            let mut buf = alloc::vec![0u8; len];
+            for (j, dst) in buf.chunks_mut(PAGE).enumerate() {
+                let pg = first + j as u64;
+                let k = dst.len();
+                if crate::vm::with_own_page(id, pg as usize, |o| dst.copy_from_slice(&o[..k])).is_none()
+                    && let Some(p) = self.st.borrow().pages.get(&pg)
+                {
+                    dst.copy_from_slice(&p[..k]);
+                }
+            }
+            let mut a = Vec::with_capacity(40);
+            put64(&mut a, fh);
+            put64(&mut a, off as u64);
+            put32(&mut a, len as u32);
+            put32(&mut a, WRITE_CACHE);
+            put64(&mut a, 0);
+            put32(&mut a, 0);
+            put32(&mut a, 0);
+            if let Ok(r) = self.conn.make(WRITE, self.nodeid, &[&a, &buf], 8, false, How::NoCreds, Some(ignore_end)) {
+                self.conn.queue(r);
+            }
+        }
+        if times {
+            let (mt, ct) = {
+                let st = self.st.borrow();
+                (st.meta.mtime, st.meta.ctime)
+            };
+            let mut valid = FATTR_MTIME | FATTR_FH;
+            if self.conn.st.borrow().minor >= 23 {
+                valid |= FATTR_CTIME;
+            }
+            let mut a = alloc::vec![0u8; 88];
+            a[0..4].copy_from_slice(&valid.to_le_bytes());
+            a[8..16].copy_from_slice(&fh.to_le_bytes());
+            put_time(&mut a, 40, 60, mt);
+            put_time(&mut a, 48, 64, ct);
+            if let Ok(r) = self.conn.make(SETATTR, self.nodeid, &[&a], 104, false, How::NoCreds, Some(ignore_end)) {
+                self.conn.queue(r);
+            }
+        }
     }
 
     fn read_req(&self, fh: u64, flags: u32, off: usize, size: usize) -> Result<Vec<u8>, i64> {
@@ -2271,9 +2647,13 @@ impl Node {
             if let Some(p) = st.pages.get_mut(&(((off + done) / PAGE) as u64)) {
                 p[at..at + n].copy_from_slice(&buf[done..done + n]);
             }
+            st.dirty.remove(&(((off + done) / PAGE) as u64));
             done += n;
         }
-        st.attr_until = 0;
+        // 書き戻しのキャッシュは時刻と大きさがカーネルのものなので、聞きなおさない (Linux の fuse_writepage_end)
+        if !self.conn.wb() {
+            st.attr_until = 0;
+        }
         Ok(())
     }
 
@@ -2394,12 +2774,20 @@ impl Node {
     }
 
     /// close のたび (Linux の fuse_flush): FOPEN_NOFLUSH でなければ、写しで書いたページを書き出してから FLUSH
+    /// close の FLUSH (Linux の fuse_flush): 書いたものを書き出してから (書き戻しのキャッシュは時刻も: write_inode_now。
+    /// そのときは FOPEN_NOFLUSH でも)。書き戻しのキャッシュは、そのあとの stat で聞きなおす (STATX_BLOCKS)
     fn flush_fh(&self, fh: u64, open_flags: u32) -> Result<(), i64> {
-        if open_flags & FOPEN_NOFLUSH != 0 {
+        let wb = self.wb();
+        if open_flags & FOPEN_NOFLUSH != 0 && !wb {
             return Ok(());
         }
-        crate::vm::write_back_file(self.id())?;
+        if wb {
+            self.write_back(How::Normal)?;
+        } else {
+            crate::vm::write_back_file(self.id())?;
+        }
         if !self.conn.has(NO_FLUSH) {
+            self.st.borrow_mut().blocks_stale |= wb;
             return Ok(());
         }
         let mut a = Vec::with_capacity(24);
@@ -2407,13 +2795,17 @@ impl Node {
         put32(&mut a, 0);
         put32(&mut a, 0);
         put64(&mut a, 0);
-        match self.conn.request(FLUSH, self.nodeid, &[&a], 0, false, How::Force) {
+        let r = match self.conn.request(FLUSH, self.nodeid, &[&a], 0, false, How::Force) {
             Err(e) if e == -ENOSYS => {
                 self.conn.set_no(NO_FLUSH);
                 Ok(())
             }
             r => r.map(|_| ()),
+        };
+        if r.is_ok() {
+            self.st.borrow_mut().blocks_stale |= wb;
         }
+        r
     }
 
     fn fsync_fh(&self, fh: u64, dir: bool, datasync: bool) -> Result<(), i64> {
@@ -2917,6 +3309,9 @@ impl Handle {
         if !dir && open_flags & FOPEN_KEEP_CACHE == 0 {
             node.invalidate();
         }
+        if !dir {
+            node.link_write(fh, flags);
+        }
         Ok(Rc::new(Handle { ra: Cell::new(Ra::new(node.conn.ra_pages())), node, fh, flags, open_flags, dir, no_release, poll }))
     }
 }
@@ -2925,6 +3320,19 @@ impl Drop for Handle {
     fn drop(&mut self) {
         let gone = self.node.conn.st.borrow_mut().polled.remove(&self.poll.kh);
         drop(gone);
+        // 書き戻しのキャッシュの書ける口: 最後のものなら、のこっている汚れたページと時刻を先に
+        if !self.dir && self.flags & 3 != 0 && self.node.wb() {
+            let last = {
+                let mut st = self.node.st.borrow_mut();
+                if let Some(i) = st.wfh.iter().rposition(|&f| f == self.fh) {
+                    st.wfh.remove(i);
+                }
+                st.wfh.is_empty() && (!st.dirty.is_empty() || st.times_dirty)
+            };
+            if last {
+                self.node.queue_write_back(self.fh);
+            }
+        }
         if self.no_release {
             return;
         }
@@ -2965,7 +3373,22 @@ impl Inode for Handle {
         self.node.cached_read(self.fh, self.flags, &self.ra, off, buf)
     }
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        if self.open_flags & FOPEN_DIRECT_IO == 0 && self.node.wb() {
+            return self.node.write_cached(self.fh, self.flags, off, buf);
+        }
         self.node.write_fh(self.fh, self.flags, off, buf, self.open_flags & FOPEN_DIRECT_IO == 0)
+    }
+    /// 写しで書いた (書き戻しのキャッシュ: 更新時刻をいまに。あとで SETATTR: Linux の page_mkwrite の file_update_time)
+    fn page_written(&self, _foff: usize, touch: bool) -> Result<(), i64> {
+        if touch && !self.dir && self.node.wb() {
+            let mut st = self.node.st.borrow_mut();
+            let now = crate::timer::stamp_ns();
+            st.meta.mtime = now;
+            st.meta.ctime = now;
+            st.times_dirty = true;
+            Node::mark_dirtied(&mut st);
+        }
+        Ok(())
     }
     fn sleeps(&self) -> bool {
         true
@@ -3034,12 +3457,28 @@ impl Inode for Handle {
     fn sync(&self) -> Result<(), i64> {
         self.node.fsync_fh(self.fh, self.dir, false)
     }
-    /// fsync / fdatasync / msync (Linux の fuse_fsync): 写しで書いたページを書き出してから FSYNC
+    /// fsync / fdatasync / msync (Linux の fuse_fsync): 写しで書いたページ (書き戻しのキャッシュは write で書いたページも)
+    /// を書き出し、書き戻しのキャッシュは時刻を SETATTR で (sync_inode_metadata: fdatasync も)、それから FSYNC
     fn fsync_file(&self, datasync: bool) -> Option<Result<(), i64>> {
         if self.dir {
             return None;
         }
-        Some(crate::vm::write_back_file(self.id()).and_then(|_| self.node.fsync_fh(self.fh, false, datasync)))
+        let n = &self.node;
+        let wb = n.wb();
+        Some(
+            crate::vm::write_back_file(self.id())
+                .and_then(|_| if wb { n.write_dirty() } else { Ok(()) })
+                .and_then(|_| if wb { n.flush_times(How::Normal) } else { Ok(()) })
+                .and_then(|_| {
+                    if wb {
+                        let mut st = n.st.borrow_mut();
+                        if st.dirty.is_empty() && !st.times_dirty {
+                            st.dirtied = None;
+                        }
+                    }
+                    n.fsync_fh(self.fh, false, datasync)
+                }),
+        )
     }
     /// Linux の fuse_file_mmap: FOPEN_DIRECT_IO の口は、MAP_SHARED なら ENODEV (FUSE_DIRECT_IO_ALLOW_MMAP はない)、
     /// MAP_PRIVATE ならキャッシュを捨ててからページのキャッシュで
@@ -3457,6 +3896,32 @@ struct Writeback {
 
 static WRITEBACK: crate::cell::Bkl<Writeback> = crate::cell::Bkl::new(Writeback { pid: 0, all: false });
 
+/// 書き戻しのキャッシュの汚れたファイルを書き出す (sync(2)、syncfs、ときどきの書き出し: Linux の writeback の
+/// writepages と write_inode)。fs があればそのファイルシステムだけ、older があればその tick までに汚れたものだけ。how は
+/// SETATTR の送り手 (sync(2) と syncfs は Flusher)
+fn write_back_all(fs: Option<usize>, older: Option<u64>, how: How) -> Result<(), i64> {
+    let conns: Vec<Rc<Conn>> = CONNS.get().iter().filter_map(|w| w.upgrade()).filter(|c| c.wb()).collect();
+    let mut err = None;
+    for c in conns {
+        if fs.is_some_and(|f| c.fs != f) {
+            continue;
+        }
+        let nodes: Vec<Rc<Node>> = c.st.borrow().nodes.values().filter_map(|w| w.upgrade()).collect();
+        for n in nodes {
+            let due = n.st.borrow().dirtied.is_some_and(|t| older.is_none_or(|o| t <= o));
+            if due && let Err(e) = n.write_back(how) {
+                err.get_or_insert(e);
+            }
+        }
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// sync(2) と syncfs から (vm::sync_sleepy: main.rs が置く): 書き戻しのキャッシュを、書き出しのスレッドとして
+pub fn sync_fs(fs: Option<usize>) -> Result<(), i64> {
+    write_back_all(fs, None, How::Flusher)
+}
+
 fn writeback_chan() -> usize {
     &WRITEBACK as *const _ as usize
 }
@@ -3492,9 +3957,11 @@ extern "C" fn writeback() -> ! {
         let sw = crate::smp::SWITCHES.load(Relaxed);
         if all {
             let _ = crate::vm::write_back_sleepy(None, None);
+            let _ = write_back_all(None, None, How::Normal);
         } else if every != 0 {
             let expire = crate::vm::DIRTY_EXPIRE.load(Relaxed) as u64 * HZ / 100;
             let _ = crate::vm::write_back_sleepy(None, Some(ticks().saturating_sub(expire)));
+            let _ = write_back_all(None, Some(ticks().saturating_sub(expire)), How::Normal);
         }
         let slept = crate::smp::SWITCHES.load(Relaxed) != sw;
         let t1 = crate::smp::timed_now();

@@ -292,6 +292,7 @@ pub extern "C" fn kmain() -> ! {
     vfs::register_filesystem("fuse", fuse::mount);
     vfs::register_filesystem("fusectl", fuse::mount_ctl);
     fuse::init();
+    vm::register_sleepy_sync(fuse::sync_fs);
     syscall::register_cgroup_fd(cgroup::into_cgroup);
     // fork とスレッドを作る前に pids.max を (cgroup v2 の pids controller)
     proc::register_fork_hook(cgroup::can_fork);

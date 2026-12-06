@@ -47,6 +47,7 @@ enum {
 #define FOPEN_KEEP_CACHE (1 << 1)
 #define DO_READDIRPLUS (1 << 13)
 #define READDIRPLUS_AUTO (1 << 14)
+#define WRITEBACK_CACHE (1 << 16)
 
 struct in_header {
     uint32_t len, opcode;
@@ -99,6 +100,11 @@ struct write_in {
 };
 struct write_out {
     uint32_t size, padding;
+};
+struct setattr_in {
+    uint32_t valid, padding;
+    uint64_t fh, size, lock_owner, atime, mtime, ctime;
+    uint32_t atimensec, mtimensec, ctimensec, mode, unused4, uid, gid, unused5;
 };
 struct fsync_in {
     uint64_t fh;
@@ -244,6 +250,8 @@ struct shared {
     volatile uint64_t kh;
     // INIT で答える max_background と congestion_threshold (0 なら前のまま)
     volatile uint16_t init_bg, init_cong;
+    // 書き戻しのキャッシュの段: SETATTR に答える (ほかの段は ENOSYS のまま)
+    volatile int wb;
 };
 static struct shared *sh;
 
@@ -499,6 +507,26 @@ static int serve_one(char *buf, ssize_t n) {
         if (w->offset + w->size > nd->size)
             nd->size = w->offset + w->size;
         struct write_out o = {w->size, 0};
+        reply(h->unique, 0, &o, sizeof o);
+        return 0;
+    }
+    case SETATTR: {
+        // 書き戻しのキャッシュの段だけ。valid と、大きさを変えるならその大きさを出す (時刻はいまの時刻なので出さない)
+        struct setattr_in *a = arg;
+        if (!sh->wb || !nd) {
+            logf_("%s %llu (not handled)", opname(h->opcode), (unsigned long long)h->nodeid);
+            return reply(h->unique, -ENOSYS, NULL, 0), 0;
+        }
+        logf_("SETATTR %llu valid %#x fh %llu size %llu (%s)", (unsigned long long)h->nodeid, a->valid, (unsigned long long)a->fh,
+              (unsigned long long)a->size, whom(h));
+        if ((a->valid & (1 << 3)) && nd->data == mapw && a->size <= sizeof mapw) {
+            if (a->size > nd->size)
+                memset(mapw + nd->size, 0, a->size - nd->size);
+            nd->size = a->size;
+        }
+        struct attr_out o = {0};
+        o.attr_valid = nd->valid;
+        fill_attr(&o.attr, nd);
         reply(h->unique, 0, &o, sizeof o);
         return 0;
     }
@@ -816,6 +844,18 @@ static void show(void) {
     __sync_synchronize();
     for (; shown < sh->n; shown++)
         printf("  srv: %s\n", sh->line[shown]);
+}
+
+// まだ見せていないサーバーの行に op ではじまるものが来るまで待つ (1 秒まで。後ろで送る RELEASE などが、umount で
+// 切られる前にとどくように)
+static void wait_srv(const char *op) {
+    for (int i = 0; i < 100; i++) {
+        __sync_synchronize();
+        for (int k = shown; k < sh->n; k++)
+            if (!strncmp(sh->line[k], op, strlen(op)))
+                return;
+        usleep(10000);
+    }
 }
 
 // サーバーに返った数: nodeid=知らせた数/FORGET で返った数 (どちらか 0 でないもの)
@@ -1892,12 +1932,85 @@ int main(int argc, char **argv) {
         dents(d, "root", 24);
         show();
         close(d);
+        wait_srv("RELEASEDIR ");
         forgets("auto");
         printf("umount: %s\n", err(umount2(mnt, 0)));
         wait_server(srv);
         __sync_synchronize();
         for (; shown < sh->n; shown++)
             printf("  srv: %s\n", sh->line[shown]);
+        init_flags = 0;
+    }
+
+    printf("== writeback cache\n");
+    {
+        // WRITEBACK_CACHE: 書いたものはページのキャッシュにため (ページの一部だけなら、ファイルの終わりより前のところを先に
+        // READ)、fsync、close (FLUSH の前)、msync、sync(2)、切りつめで WRITE_CACHE の WRITE と、更新時刻の SETATTR。
+        // 大きさと更新時刻はカーネルのものを信じる (時刻はいまの時刻なので出さない)
+        init_flags = WRITEBACK_CACHE;
+        sh->wb = 1;
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        show();
+        struct stat st;
+        char b[40] = "";
+        int c = open(at("mapw"), O_RDWR);
+        show();
+        printf("pwrite 5 at 0: %s\n", err(pwrite(c, "HELLO", 5, 0)));
+        show();
+        printf("pwrite 3 at 20: %s\n", err(pwrite(c, "xyz", 3, 20)));
+        fstat(c, &st);
+        printf("size %lld\n", (long long)st.st_size);
+        printf("pread: %s %.11s %.3s\n", err(pread(c, b, 30, 0)), b, b + 20);
+        show();
+        printf("fsync: %s\n", err(fsync(c)));
+        show();
+        static char w[4096];
+        memset(w, 'w', sizeof w);
+        printf("pwrite page 2: %s\n", err(pwrite(c, w, 4096, 8192)));
+        fstat(c, &st);
+        printf("size %lld\n", (long long)st.st_size);
+        show();
+        printf("ftruncate 10000: %s\n", err(ftruncate(c, 10000)));
+        fstat(c, &st);
+        printf("size %lld\n", (long long)st.st_size);
+        show();
+        int a = open(at("mapw"), O_WRONLY | O_APPEND);
+        printf("append: %s\n", err(write(a, "tail\n", 5)));
+        fstat(a, &st);
+        printf("size %lld\n", (long long)st.st_size);
+        show();
+        printf("close append: %s\n", err(close(a)));
+        show();
+        printf("close: %s\n", err(close(c)));
+        show();
+        printf("stat: %s\n", err(stat(at("mapw"), &st)));
+        printf("size %lld blocks %lld\n", (long long)st.st_size, (long long)st.st_blocks);
+        show();
+        c = open(at("mapw"), O_RDWR);
+        char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, c, 0);
+        printf("mmap: %s\n", p == MAP_FAILED ? err(-1) : "ok");
+        if (p != MAP_FAILED) {
+            p[1] = 'M';
+            printf("msync: %s\n", err(msync(p, 4096, MS_SYNC)));
+            show();
+            munmap(p, 4096);
+        }
+        printf("pwrite 1 at 2: %s\n", err(pwrite(c, "S", 1, 2)));
+        sync();
+        printf("sync\n");
+        show();
+        close(c);
+        show();
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        sh->wb = 0;
         init_flags = 0;
     }
 

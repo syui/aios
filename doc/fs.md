@@ -192,7 +192,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   mountinfo の形は Linux と同じ
 - INIT はマウントのときに送って答えを待たず、ほかの要求は INIT の答えまで待つ (SIGKILL でだけ起きる)。INIT で知らせる機能は
   aios が受けられるものだけ: ASYNC_READ、BIG_WRITES、HAS_IOCTL_DIR、DO_READDIRPLUS、READDIRPLUS_AUTO、NO_OPEN_SUPPORT、
-  PARALLEL_DIROPS、MAX_PAGES (256 ページまで)、NO_OPENDIR_SUPPORT (と flags2 のための INIT_EXT)。WRITEBACK_CACHE、POSIX_ACL、
+  PARALLEL_DIROPS、MAX_PAGES (256 ページまで)、NO_OPENDIR_SUPPORT、WRITEBACK_CACHE (と flags2 のための INIT_EXT)。POSIX_ACL、
   SPLICE、passthrough、io_uring はない
 - /dev/fuse の read: 割りこみ (INTERRUPT) が先、次に FORGET、入れ物が max(8192, 80 + max_write) より小さければ EINVAL、入らない要求は待つ人に
   EIO、マウントの前は EPERM、切れたら ENODEV (read と readv は sysfile の 64 KiB ずつに分けない: FileOps::readv)。write は答え
@@ -272,6 +272,21 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   vm.dirty_expire_centisecs (既定 3000) をすぎたページのあるファイルの書いたページをみな書く (Linux の inode の
   dirtied_when)。dirty_writeback_centisecs を 0 でないちがう値にすると、すぐにみな書く (0 なら書かない)。切れたつながりの
   ページは、書けなくても書いていない印をもどさない
+- 書き戻しのキャッシュ (INIT の WRITEBACK_CACHE。Linux の fc->writeback_cache): ふつうのファイルは、属性を一度覚えたら大きさと
+  mtime、ctime をカーネルが持つ (サーバーの答えで変えない: Linux の fuse_get_cache_mask)。キャッシュの口の write は、覚えが
+  古ければ GETATTR (fh つき) で聞き、security.capability を聞き、時刻をいまにして、ページのキャッシュに書いて汚れた印をつける
+  (ファイルの終わりより前のページの一部だけなら、先にそのページを READ。終わりより先は 0。大きさはカーネルで伸ばす)。汚れた
+  ページは WRITE_CACHE の WRITE (flags 0、uid / gid / pid は 0 の force の要求、fh はいちばんあとに開いた書ける口のもの。続いた
+  ページを max_pages と max_write まで、ファイルの終わりまで: Linux の fuse_writepages) で、変えた時刻は SETATTR (MTIME、
+  7.23 からは CTIME も、FH: Linux の fuse_flush_times) で書き出す。書き出すのは fsync / fdatasync / msync(MS_SYNC) (ページ、
+  SETATTR、FSYNC の順)、close (ページと時刻のあとに FLUSH。FOPEN_NOFLUSH でも書く。そのあとの stat は GETATTR で聞きなおす:
+  STATX_BLOCKS)、最後の書ける口を閉じたとき (RELEASE の前)、sync(2) と syncfs (SETATTR は書き出しのスレッドから)、ときどきの
+  書き出し、1 つのファイルの汚れたページが 1024 になったとき (Linux の balance_dirty_pages)。写し (MAP_SHARED) ではじめて
+  書くと時刻をいまに (Linux の page_mkwrite の file_update_time)。chmod、chown、utimes は書き出してから SETATTR (ctime は
+  カーネルでいまに)。切りつめは SETATTR (SIZE、LOCKOWNER と、大きさが変わるか ftruncate なら MTIME、CTIME も) で、大きさは
+  サーバーの答え。新しい終わりより先の汚れたページは捨て、のこりを書き出してからキャッシュを捨てる。書き出したあとも属性を
+  聞きなおさない (Linux の fuse_writepage_end)。aios のちがい: 汚れたページの上限はファイルごと (Linux はシステムの
+  dirty_ratio と書き出しの速さで決める)
 - 許し: allow_other がなければ、uid / gid がみなマウントした人のものでないプロセスは EACCES。default_permissions がなければ
   mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。許しを見るとき (Inode::permission) は覚えた属性が古ければ
   GETATTR で聞きなおし、default_permissions で EACCES ならまだ聞きなおしていなければもう 1 度 (Linux の fuse_permission)
@@ -307,7 +322,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   ちがい: ファイルの位置は動かせて write でも進む (Linux は nonseekable_open で lseek と pread / pwrite が ESPIPE、write では
   位置が進まないので同じ口で何度も書ける)、chmod と chown は EPERM (Linux は inode に残る)。max_background と
   congestion_threshold は覚えるだけ (aios はうしろの要求をためない)
-- ないもの: WRITEBACK_CACHE、POSIX_ACL、fuseblk。のこりは doc/todo.json の fuse
+- ないもの: POSIX_ACL、fuseblk。のこりは doc/todo.json の fuse
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは

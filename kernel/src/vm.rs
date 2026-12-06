@@ -271,6 +271,26 @@ pub fn write_back_sleepy(fs: Option<usize>, older: Option<u64>) -> Result<(), i6
     err.map_or(Ok(()), Err)
 }
 
+/// 書くのに眠るファイルシステムのキャッシュを書き出すもの (FUSE の書き戻しのキャッシュ: main.rs が fuse::sync_fs を置く)
+type SleepySync = fn(Option<usize>) -> Result<(), i64>;
+static SLEEPY_SYNC: crate::cell::Early<Option<SleepySync>> = crate::cell::Early::new(None);
+
+pub fn register_sleepy_sync(f: SleepySync) {
+    SLEEPY_SYNC.set(Some(f));
+}
+
+/// sync(2) と syncfs から: 眠るもの (FUSE) の写しで書いたページと書き戻しのキャッシュを書き出す (fs があればその
+/// ファイルシステムだけ)。しくじれば、はじめのエラー
+pub fn sync_sleepy(fs: Option<usize>) -> Result<(), i64> {
+    let mut err = write_back_sleepy(fs, None).err();
+    if let Some(f) = *SLEEPY_SYNC.get()
+        && let Err(e) = f(fs)
+    {
+        err.get_or_insert(e);
+    }
+    err.map_or(Ok(()), Err)
+}
+
 /// msync の前半 (PageTable::msync) が集めたもの: 書き出す (ファイル, はじめのページ, 終わりのページ)、fsync するファイル
 pub struct Msync {
     ranges: Vec<((usize, u64), usize, usize)>,
@@ -2577,9 +2597,7 @@ impl PageTable {
                         } else if !c.dirty {
                             c.dirty = true;
                             c.dirtied = crate::timer::ticks();
-                            if !c.own {
-                                let _ = ino.page_written(foff, true);
-                            }
+                            let _ = ino.page_written(foff, true);
                         }
                     }
                 });
@@ -3292,7 +3310,7 @@ impl PageTable {
                 shared_page(ino, &key, foff, &fault_ra)?
             };
             if wr {
-                let (hole, dirty, own) = shared_file().get(&key).map_or((false, false, false), |c| (c.hole, c.dirty, c.own));
+                let (hole, dirty) = shared_file().get(&key).map_or((false, false), |c| (c.hole, c.dirty));
                 if hole {
                     // 穴に書く: ブロックをとる。表の 0 のページがそのままブロックのページになる (adopt_hole)。とれなければ SIGBUS
                     match ino.page_frame(foff, true) {
@@ -3307,8 +3325,8 @@ impl PageTable {
                         }
                         _ => return Err(FaultErr::Bus),
                     }
-                } else if !dirty && !own && ino.page_written(foff, true).is_err() {
-                    // はじめて書く: 書き出す印と更新時刻 (Linux の page_mkwrite)
+                } else if !dirty && ino.page_written(foff, true).is_err() {
+                    // はじめて書く: 書き出す印と更新時刻 (Linux の page_mkwrite。読んだ写し (FUSE) は時刻だけ)
                     return Err(FaultErr::Bus);
                 }
             }

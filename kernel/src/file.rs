@@ -1288,7 +1288,7 @@ fn write_sleepy(f: &FileRef, ino: &InodeRef, path: &str, src: &[u8], append: Opt
     };
     let off = if append.unwrap_or(flags & O_APPEND != 0) { ino.meta().size as usize } else { off };
     let src = &src[..vfs::fsize_write(ino, off, src.len())?];
-    vfs::drop_privs(ino)?;
+    // setuid / setgid は呼ぶ側 (sysfile::write) が入れ物を写す前に落としている (2 回たずねない)
     let n = ino.write_at(off, src)?;
     f.borrow_mut().offset = off + n;
     if !nonotify {
