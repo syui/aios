@@ -638,9 +638,9 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         GETXATTRAT => sysfile::getxattrat(int(a[0]), a[1] as usize, a[2], a[3] as usize, a[4] as usize, a[5] as usize),
         LISTXATTRAT => sysfile::listxattrat(int(a[0]), a[1] as usize, a[2], a[3] as usize, a[4] as usize),
         REMOVEXATTRAT => sysfile::removexattrat(int(a[0]), a[1] as usize, a[2], a[3] as usize),
-        // 先読みのお願いは聞くだけ (ext4 の読み込みが自分で先読みする)
+        // 先読みのお願いは、先読みを自分でするもの (FUSE) に伝える (ext4 は読み込みが自分で先読みする)
         FADVISE64 => sysfile::fadvise(a[0], a[1] as i64, a[2] as i64, a[3]),
-        READAHEAD => Ok(0),
+        READAHEAD => sysfile::readahead(a[0], a[1] as i64, a[2] as usize),
         // nice (返り値は Linux と同じく 20 - nice)
         GETPRIORITY => sys_getpriority(a[0] as i32, a[1] as i32),
         SETPRIORITY => sys_setpriority(a[0] as i32, a[1] as i32, a[2] as i32),
@@ -2583,6 +2583,10 @@ fn sys_process_madvise(pidfd: i64, vec: usize, vlen: usize, advice: u64, flags: 
 fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u64) -> R {
     const ENOMEM: i64 = 12;
     const EACCES: i64 = 13;
+    const NORMAL: u64 = 0;
+    const RANDOM: u64 = 1;
+    const SEQUENTIAL: u64 = 2;
+    const WILLNEED: u64 = 3;
     const DONTNEED: u64 = 4;
     const FREE: u64 = 8;
     const REMOVE: u64 = 9;
@@ -2637,6 +2641,19 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
             gap
         }
         DODUMP | COLD | PAGEOUT => pt.advise(addr, end, |v| if matches!(v.back, Backing::Pages { .. }) { Err(crate::why::inval()) } else { Ok(()) }, |_| {})?,
+        // 先読みの知らせ (Linux の VM_RAND_READ と VM_SEQ_READ: 写しのフォルトの先読みが見る)
+        NORMAL | RANDOM | SEQUENTIAL => {
+            let ra = [0, crate::vm::RA_RANDOM, crate::vm::RA_SEQ][advice as usize];
+            pt.advise(addr, end, |_| Ok(()), |v| v.ra = ra)?
+        }
+        // 写したファイルのそこを先読み (Linux の madvise_willneed: ファイルの fadvise の WILLNEED)
+        WILLNEED => {
+            let gap = pt.advise(addr, end, |_| Ok(()), |_| {})?;
+            for (ino, off, len) in pt.file_parts(addr, end) {
+                ino.fadvise(WILLNEED, off as u64, len as u64);
+            }
+            gap
+        }
         _ => pt.advise(addr, end, |_| Ok(()), |_| {})?,
     };
     if gap {

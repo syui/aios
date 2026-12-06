@@ -260,7 +260,9 @@ sched (PELT の平均はないので 0)、mountstats、projid_map、timens_offse
 
 syscall.rs の sys_madvise、vm.rs の advise。Linux の do_madvise と同じ順と答え。DONTNEED は捨てる、FREE は私有の無名だけ
 (aios は捨てずに中身を残す: Linux もメモリが足りるうちは)、DONTFORK / DOFORK (Vma::dontcopy)、WIPEONFORK / KEEPONFORK
-(Vma::wipe)、POPULATE_READ / WRITE は先に写す、NORMAL、WILLNEED、COLD、PAGEOUT などは何もしない。まだないもの: REMOVE の
+(Vma::wipe)、POPULATE_READ / WRITE は先に写す、NORMAL / RANDOM / SEQUENTIAL は写しのフォルトの先読みの知らせ (Vma::ra:
+VM_RAND_READ と VM_SEQ_READ。smaps の VmFlags に rr と sr。先読みを自分でする FUSE が見る)、WILLNEED は写したファイルの
+そこを fadvise の WILLNEED (Inode::fadvise)、COLD、PAGEOUT などは何もしない。まだないもの: REMOVE の
 穴あけ (EOPNOTSUPP)、GUARD_INSTALL / REMOVE (Linux 6.13 の見張りのページ。EINVAL: glibc は mprotect で作る)。HUGEPAGE、
 MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
 

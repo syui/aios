@@ -227,7 +227,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   gid で。ほかのファイルシステムのように作ったあとで chown しない: Inode::owns_new)
 - 開いた口ごとに OPEN / OPENDIR の fh (vfs::Inode::open_file が開いた口の inode を作る)。close のたびに FLUSH (その答えが close の
   答え: Inode::flush。dup3 と close_range で閉じたものも。exit と exec の O_CLOEXEC では送らない)、最後の口で RELEASE (待たない)
-- 読むのはページのキャッシュ (FOPEN_KEEP_CACHE でなければ開くときに捨てる) か FOPEN_DIRECT_IO。先読みは Linux の ondemand
+- 読むのはページのキャッシュ (FOPEN_KEEP_CACHE でなければ開くときに捨てる。写しのページキャッシュも: Linux の
+  invalidate_inode_pages2。写しているページはそのまま) か FOPEN_DIRECT_IO。先読みは Linux の ondemand
   readahead (mm/readahead.c。large folio はない: Linux の手本も THP なし): 開いた口ごとのまど (Ra: start、size、async_size、
   前の読みの終わり) と、まどの async_size のはじめのページの印 (Linux の PG_readahead)。キャッシュにないページを読むと
   (page_cache_sync_ra)、ファイルのはじめ・前の読みの続き・ra_pages より大きな読みなら、頼んだ分を 2 のべきに上げて 4 倍か 2 倍
@@ -238,9 +239,14 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   ファイルの終わりまで (そこまでなら印はつけない)。しくじった READ のページは書きかけに (読むときにそのページだけ)。写しの
   フォルトでキャッシュにないページは read-around (ra_pages のまどをまん中に、のこり 1/4 に印。キャッシュにないフォルトが
   100 (MMAP_LOTSAMISS) より多くなったらしない)。ra_pages は 32 (128 KiB) と INIT の答えの max_readahead (7.6 より前は max_read)
-  の小さいほう、大きな読みのまどは max_pages (Linux の io_pages) まで。aios のちがい: posix_fadvise の RANDOM と SEQUENTIAL、
-  madvise の RANDOM と SEQUENTIAL、実行の写し (VM_EXEC: Linux は exec_folio_order にそろえて印なし) は見ない、fault-around は
-  ない (Linux は写すまわりのページで mmap_miss を減らす)。書くのはそのまま WRITE (キャッシュの口なら、書いたものはページのキャッシュ
+  の小さいほう、大きな読みのまどは max_pages (Linux の io_pages) まで。先読みの知らせ (Linux の generic_fadvise と
+  filemap_fault。FUSE は fadvise を持たない): posix_fadvise の RANDOM は先読みせず頼んだ分だけ (FMODE_RANDOM)、SEQUENTIAL は
+  その口のまどを 2 倍、NORMAL はもとに、WILLNEED と readahead(2) はそこを max_pages か ra_pages まで印なしで、DONTNEED は
+  まるごと入るページ (終わりがページの途中なら、ファイルの終わりでなければそのページはのこす) を写していなければ捨てる。
+  madvise の RANDOM (VM_RAND_READ) は写しのフォルトで先読みしない、SEQUENTIAL (VM_SEQ_READ) はふつうの先読み、WILLNEED は
+  写したファイルのそこを fadvise の WILLNEED で。実行の写し (VM_EXEC) は 16 ページ (arm64 の exec_folio_order) にそろえた
+  ra_pages のまどを写しの中だけ印なしで (RANDOM でも)。SEQUENTIAL と実行の写しは mmap_miss を数えない。aios のちがい:
+  fault-around はない (Linux は写すまわりのページで mmap_miss を減らす)。書くのはそのまま WRITE (キャッシュの口なら、書いたものはページのキャッシュ
   にも: Linux の fuse_perform_write。キャッシュになかったページの一部だけなら書きかけ (uptodate でない folio: 先読みはとばし、
   読むときはそのページだけ READ)。しくじった・短い WRITE のページも書きかけに。direct_io の口はそこのキャッシュを捨てる)。READDIR は getdents64 から (Inode::getdents。何か入れば、あとの EIO
   より入れた分を返す)、ioctl は _IOC の大きさで

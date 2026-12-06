@@ -1589,6 +1589,81 @@ int main(int argc, char **argv) {
         show();
     }
 
+    printf("== fadvise and madvise\n");
+    {
+        // 先読みの知らせ (Linux の generic_fadvise: FUSE は fadvise を持たない)
+        static char b[16384];
+        int r = open(at("ra"), O_RDONLY);
+        // RANDOM: 頼んだ分だけ読む (FMODE_RANDOM)
+        printf("fadvise RANDOM: %d\n", posix_fadvise(r, 0, 0, POSIX_FADV_RANDOM));
+        for (int i = 0; i < 4; i++)
+            pread(r, b, 4096, i * 4096L);
+        printf("pread pages 0-3\n");
+        show();
+        printf("pread 3 pages from 8: %zd\n", pread(r, b, 12288, 8 * 4096L));
+        show();
+        // SEQUENTIAL: まどが 2 倍
+        printf("fadvise SEQUENTIAL: %d\n", posix_fadvise(r, 0, 0, POSIX_FADV_SEQUENTIAL));
+        for (int i = 20; i < 40; i++)
+            pread(r, b, 4096, i * 4096L);
+        printf("pread pages 20-39\n");
+        show();
+        printf("fadvise NORMAL: %d\n", posix_fadvise(r, 0, 0, POSIX_FADV_NORMAL));
+        // WILLNEED: そこを先読み (ra_pages か io_pages まで)
+        printf("fadvise WILLNEED 60-67: %d\n", posix_fadvise(r, 60 * 4096L, 8 * 4096L, POSIX_FADV_WILLNEED));
+        show();
+        printf("fadvise WILLNEED 90-: %d\n", posix_fadvise(r, 90 * 4096L, 0, POSIX_FADV_WILLNEED));
+        show();
+        printf("readahead 70-71: %ld\n", (long)syscall(SYS_readahead, r, 70 * 4096L, 8192L));
+        show();
+        // DONTNEED: キャッシュを捨てる
+        printf("fadvise DONTNEED 60-63: %d\n", posix_fadvise(r, 60 * 4096L, 4 * 4096L, POSIX_FADV_DONTNEED));
+        printf("pread page 61: %zd\n", pread(r, b, 4096, 61 * 4096L));
+        printf("pread page 64: %zd\n", pread(r, b, 4096, 64 * 4096L));
+        show();
+        close(r);
+        show();
+        // madvise: RANDOM はフォルトのページだけ、SEQUENTIAL は先読み、WILLNEED はそこを先読み
+        r = open(at("ra"), O_RDONLY);
+        char *m = mmap(NULL, sizeof rabuf, PROT_READ, MAP_PRIVATE, r, 0);
+        if (m != MAP_FAILED) {
+            printf("madvise RANDOM: %d\n", madvise(m, sizeof rabuf, MADV_RANDOM));
+            printf("mmap page 50: %c\n", m[50 * 4096]);
+            show();
+            printf("madvise SEQUENTIAL: %d\n", madvise(m, sizeof rabuf, MADV_SEQUENTIAL));
+            printf("mmap page 10: %c\n", m[10 * 4096]);
+            show();
+            printf("mmap page 11: %c, 12: %c\n", m[11 * 4096], m[12 * 4096]);
+            show();
+            printf("madvise NORMAL: %d\n", madvise(m, sizeof rabuf, MADV_NORMAL));
+            printf("madvise WILLNEED 80-87: %d\n", madvise(m + 80 * 4096, 8 * 4096, MADV_WILLNEED));
+            show();
+            munmap(m, sizeof rabuf);
+        } else
+            printf("mmap ra: %s\n", err(-1));
+        close(r);
+        show();
+        // 実行の写し (VM_EXEC): 64 KiB にそろえたまど (exec_folio_order) を写しの中で、印なし
+        r = open(at("ra"), O_RDONLY);
+        m = mmap(NULL, 20 * 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, r, 40 * 4096);
+        if (m != MAP_FAILED) {
+            printf("exec mmap of pages 40-59, page 45: %c\n", m[5 * 4096]);
+            show();
+            munmap(m, 20 * 4096);
+        } else
+            printf("exec mmap ra: %s\n", err(-1));
+        m = mmap(NULL, 40 * 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, r, 0);
+        if (m != MAP_FAILED) {
+            printf("exec mmap of pages 0-39, page 3: %c\n", m[3 * 4096]);
+            printf("page 36: %c\n", m[36 * 4096]);
+            show();
+            munmap(m, 40 * 4096);
+        } else
+            printf("exec mmap ra: %s\n", err(-1));
+        close(r);
+        show();
+    }
+
     printf("== other user\n");
     {
         pid_t c = fork();

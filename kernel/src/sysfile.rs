@@ -1174,9 +1174,9 @@ pub fn pwritev(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
     Ok(done as i64)
 }
 
-/// posix_fadvise (fadvise64): DONTNEED だけ本当にする (ページキャッシュと ext4 のブロックのキャッシュから、だれも写して
-/// いない・まだ書いていないものを外す: そのあとの RWF_NOWAIT は EAGAIN)。ほかは Linux と同じく受けるだけ。
-/// パイプには ESPIPE、知らない advice と負の off / len は EINVAL
+/// posix_fadvise (fadvise64): DONTNEED はページキャッシュと ext4 のブロックのキャッシュから、だれも写していない・まだ
+/// 書いていないものを外す (そのあとの RWF_NOWAIT は EAGAIN)。先読みを自分でするもの (FUSE) には知らせをみな伝える
+/// (Inode::fadvise)。パイプには ESPIPE、知らない advice と負の off / len は EINVAL
 pub fn fadvise(fd: u64, off: i64, len: i64, advice: u64) -> R {
     const POSIX_FADV_DONTNEED: u64 = 4;
     let f = file_of(fd)?;
@@ -1186,12 +1186,30 @@ pub fn fadvise(fd: u64, off: i64, len: i64, advice: u64) -> R {
     if off < 0 || len < 0 || advice > 5 {
         return Err(crate::why::inval());
     }
-    if advice == POSIX_FADV_DONTNEED
-        && let Some((i, _)) = inode_path(&f)
-    {
-        crate::vm::uncache(&i, off as usize, len as usize);
-        i.uncache(off as u64, len as u64);
+    if let Some((i, _)) = inode_path(&f) {
+        if advice == POSIX_FADV_DONTNEED {
+            crate::vm::uncache(&i, off as usize, len as usize);
+            i.uncache(off as u64, len as u64);
+        }
+        i.fadvise(advice, off as u64, len as u64);
     }
+    Ok(0)
+}
+
+/// readahead(2): fd の off から count バイトを先読み (Linux の ksys_readahead: 読める口でなければ EBADF、ふつうの
+/// ファイルでなければ EINVAL、あとは fadvise の WILLNEED)
+pub fn readahead(fd: u64, off: i64, count: usize) -> R {
+    const POSIX_FADV_WILLNEED: u64 = 3;
+    let f = file_of(fd)?;
+    let acc = f.borrow().flags & file::O_ACCMODE;
+    if f.borrow().flags & file::O_PATH != 0 || acc == file::O_WRONLY {
+        return Err(-EBADF);
+    }
+    let Some((i, _)) = inode_path(&f) else { return Err(crate::why::inval()) };
+    if i.meta().mode & vfs::S_IFMT != vfs::S_IFREG || (count as i64) < 0 {
+        return Err(crate::why::inval());
+    }
+    i.fadvise(POSIX_FADV_WILLNEED, off as u64, count as u64);
     Ok(0)
 }
 

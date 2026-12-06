@@ -312,6 +312,13 @@ pub fn with_own_page<R>(id: (usize, u64), index: usize, f: impl FnOnce(&mut [u8]
     Some(f(unsafe { core::slice::from_raw_parts_mut(c.page, PGSIZE) }))
 }
 
+/// ファイル id のページ index をだれかが写している (ページキャッシュの表で使っているか、写しの表にある)。FUSE の
+/// posix_fadvise の DONTNEED が、写しているページをのこす (Linux の mapping_try_invalidate は写しているページを外さない)
+pub fn page_held(id: (usize, u64), index: usize) -> bool {
+    let key = (id.0, id.1, index);
+    PRIV.lock().pages.get(&key).is_some_and(|p| !p.idle()) || shared_file().contains_key(&key)
+}
+
 /// 新しく写すとき (mmap): ファイルの off から len を写し、そこに終わりのページがあって写しの表にあれば、終わりの先
 /// (同じページの中) を 0 にする (ほかの人が写しで書いたごみが見えない。その人の写しにも映る)。書き出すとき
 /// (WriteJob::run) とあわせて、いつ写しても終わりの先は 0: aios がえらんだちがい (mmap-eof-zero)。
@@ -929,7 +936,7 @@ pub fn read_cached(ino: &InodeRef, off: usize, buf: &mut [u8]) -> Result<usize, 
         let pos = off + done;
         let po = pos % PGSIZE;
         let k = (PGSIZE - po).min(n - done);
-        match file_page_or_hole(ino, pos - po, false) {
+        match file_page_or_hole(ino, pos - po, &crate::vfs::FaultRa::default()) {
             Some(Some(page)) => {
                 unsafe { core::ptr::copy_nonoverlapping(page.add(po), buf[done..].as_mut_ptr(), k) };
                 kalloc::put(page);
@@ -1085,8 +1092,9 @@ pub fn meta_ver(m: &crate::vfs::Meta) -> (u64, u64) {
 pub static MISS_LOG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// exec なら、実行できるように写すページ (命令キャッシュもあわせる)
-fn file_page(ino: &InodeRef, foff: usize, exec: bool) -> Option<*mut u8> {
-    match file_page_or_hole(ino, foff, exec)? {
+fn file_page(ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa) -> Option<*mut u8> {
+    let exec = ra.exec;
+    match file_page_or_hole(ino, foff, ra)? {
         Some(page) => Some(page),
         None => hole_page(ino, foff, exec),
     }
@@ -1094,7 +1102,8 @@ fn file_page(ino: &InodeRef, foff: usize, exec: bool) -> Option<*mut u8> {
 
 /// file_page と同じ。ただし穴 (ブロックがない) なら Some(None) で、写しの表に 0 のページを作らない
 /// (read から。0 のページは写す file_page だけが作る: 写すのをやめるときに表から外れる)
-fn file_page_or_hole(ino: &InodeRef, foff: usize, exec: bool) -> Option<Option<*mut u8>> {
+fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa) -> Option<Option<*mut u8>> {
+    let exec = ra.exec;
     if foff % PGSIZE != 0 {
         return None;
     }
@@ -1138,7 +1147,7 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, exec: bool) -> Option<Option<*
             let size = ver.1 as usize;
             if foff < size {
                 let buf = unsafe { core::slice::from_raw_parts_mut(page, (size - foff).min(PGSIZE)) };
-                if ino.fault_read(foff, buf).is_err() {
+                if ino.fault_read(foff, buf, ra).is_err() {
                     kalloc::free(page);
                     return None;
                 }
@@ -1222,7 +1231,8 @@ fn hole_page(ino: &InodeRef, foff: usize, exec: bool) -> Option<*mut u8> {
 
 /// 写しているファイルのページ (参照をひとつ足して): 表にあればそれ。なければファイルシステムのページそのもの
 /// (穴なら 0 のページ、ページで持たないものなら読んだ写し) を表に入れて
-fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, exec: bool) -> Result<*mut u8, FaultErr> {
+fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, ra: &crate::vfs::FaultRa) -> Result<*mut u8, FaultErr> {
+    let exec = ra.exec;
     if let Some(c) = shared_file().get(key) {
         // ほかが実行しないで写したものかもしれない
         if exec {
@@ -1239,7 +1249,7 @@ fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, exec: bool) -> Result
             let size = ino.meta().size as usize;
             if foff < size {
                 let buf = unsafe { core::slice::from_raw_parts_mut(page, (size - foff).min(PGSIZE)) };
-                if ino.fault_read(foff, buf).is_err() {
+                if ino.fault_read(foff, buf, ra).is_err() {
                     kalloc::free(page);
                     return Err(FaultErr::Bus);
                 }
@@ -1452,6 +1462,24 @@ pub struct Vma {
     /// mseal で封じた (VM_SEALED: 外す、prot を変える、動かす、上に写す、読むだけの無名のものを捨てる madvise は EPERM。
     /// fork した子もそのまま。exec で消える)
     pub sealed: bool,
+    /// 先読みの知らせ (MADV_RANDOM で RA_RANDOM: VM_RAND_READ、MADV_SEQUENTIAL で RA_SEQ: VM_SEQ_READ、MADV_NORMAL で 0)
+    pub ra: u8,
+}
+
+pub const RA_RANDOM: u8 = 1;
+pub const RA_SEQ: u8 = 2;
+
+impl Vma {
+    /// start から始まるこの領域の、file の off から写したところのフォルトの先読みの知らせ
+    fn fault_ra(&self, start: usize, off: usize) -> crate::vfs::FaultRa {
+        crate::vfs::FaultRa {
+            rand: self.ra == RA_RANDOM,
+            seq: self.ra == RA_SEQ,
+            exec: self.prot & PROT_EXEC != 0,
+            first: (off / PGSIZE) as u64,
+            end: ((off + (self.end - start)) / PGSIZE) as u64,
+        }
+    }
 }
 
 /// ページフォールトの結果
@@ -2405,7 +2433,7 @@ impl PageTable {
         self.unmap_inner(start, end);
         self.note(b'm', start, end, prot);
         self.last_end = end;
-        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
+        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, ra: 0 });
         // 共有の無名メモリは、fork のあとも同じページを指すように今作る
         if shared && matches!(self.vmas[&start].back, Backing::Anon) {
             let mut va = start;
@@ -2573,7 +2601,7 @@ impl PageTable {
             match self.vmas.get_mut(&start) {
                 Some(v) if v.end == old_end => v.end = new_end,
                 _ => {
-                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
+                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, ra: 0 });
                 }
             }
         } else if new_end < old_end {
@@ -3045,6 +3073,8 @@ impl PageTable {
                 (v.shared, "ms"),
                 (matches!(v.back, Backing::Pages { .. }), "pf"),
                 (v.locked, "lo"),
+                (v.ra == RA_SEQ, "sr"),
+                (v.ra == RA_RANDOM, "rr"),
                 (v.dontcopy, "dc"),
                 (v.onfault, "lf"),
                 (!v.shared && w, "ac"),
@@ -3239,6 +3269,10 @@ impl PageTable {
         *kind = 1;
         let (start, v) = self.find(va).ok_or(FaultErr::NoMap)?;
         let (prot, shared, back) = (v.prot, v.shared, v.back.clone());
+        let fault_ra = match &back {
+            Backing::File { off, .. } => v.fault_ra(start, *off),
+            _ => crate::vfs::FaultRa::default(),
+        };
         let page_va = pg_down(va);
         let pte = self.walk(page_va, true).ok_or(FaultErr::NoMem)?;
         let e = unsafe { *pte };
@@ -3255,7 +3289,7 @@ impl PageTable {
                 if *fend == usize::MAX && foff >= pg_up(ino.meta().size as usize) {
                     return Err(FaultErr::Bus);
                 }
-                shared_page(ino, &key, foff, prot & PROT_EXEC != 0)?
+                shared_page(ino, &key, foff, &fault_ra)?
             };
             if wr {
                 let (hole, dirty, own) = shared_file().get(&key).map_or((false, false, false), |c| (c.hole, c.dirty, c.own));
@@ -3337,7 +3371,7 @@ impl PageTable {
             self.rss_add(1);
         } else if let (false, false, false, Backing::File { ino, off, fend, .. }) = (has_page(e), write, force, &back)
             && fend.saturating_sub(page_va) >= PGSIZE
-            && let Some(page) = file_page(ino, off + (page_va - start), prot & PROT_EXEC != 0)
+            && let Some(page) = file_page(ino, off + (page_va - start), &fault_ra)
         {
             // 読むだけ: ページキャッシュの 1 枚を書きこみ禁止で (書いたらコピーオンライト)。まわりもキャッシュにあれば
             *kind = 5;
@@ -3904,7 +3938,7 @@ impl PageTable {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
-                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
+                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, ra: 0 });
                 Ok(va)
             }
             _ => Err((back, name)),
@@ -4349,6 +4383,20 @@ impl PageTable {
             apply(v);
         }
         Ok(gap)
+    }
+
+    /// [start, end) の、ファイルを写した領域のところ (ファイル, ファイルの off, 長さ)。MADV_WILLNEED がそのファイルに
+    /// 先読みを頼む (Linux の madvise_willneed の vfs_fadvise)
+    pub fn file_parts(&self, start: usize, end: usize) -> Vec<(InodeRef, usize, usize)> {
+        let first = self.vmas.range(..=start).next_back().filter(|(_, v)| v.end > start).map_or(start, |(&s, _)| s);
+        let mut parts = Vec::new();
+        for (&s, v) in self.vmas.range(first..end) {
+            if let Backing::File { ino, off, .. } = &v.back {
+                let (a, b) = (s.max(start), v.end.min(end));
+                parts.push((ino.clone(), off + (a - s), b - a));
+            }
+        }
+        parts
     }
 
     /// [start, end) のページを写しておく (MADV_POPULATE_READ / WRITE)。写していないところは false

@@ -93,6 +93,17 @@ pub struct DirEntry {
 }
 
 /// 1 つのファイルシステムの中のもの (ファイル、ディレクトリ、リンク、デバイス)
+/// 写したところのフォルトの先読みの知らせ (Linux の vma の VM_RAND_READ (MADV_RANDOM)、VM_SEQ_READ (MADV_SEQUENTIAL)、
+/// VM_EXEC と、写しのファイルのページの範囲 [first, end))
+#[derive(Clone, Copy, Default)]
+pub struct FaultRa {
+    pub rand: bool,
+    pub seq: bool,
+    pub exec: bool,
+    pub first: u64,
+    pub end: u64,
+}
+
 pub trait Inode {
     /// (ファイルシステムの番号, inode 番号)
     fn id(&self) -> (usize, u64);
@@ -132,10 +143,14 @@ pub trait Inode {
         Ok(())
     }
     /// ページで持たないもの (page_frame が ENODEV) を写したところのフォルトで読む (Linux の filemap_fault の read-around:
-    /// FUSE は FOPEN_DIRECT_IO の口でもページのキャッシュに)。既定は read_at
-    fn fault_read(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    /// FUSE は FOPEN_DIRECT_IO の口でもページのキャッシュに)。ra は写しの先読みの知らせ。既定は read_at
+    fn fault_read(&self, off: usize, buf: &mut [u8], _ra: &FaultRa) -> Result<usize, i64> {
         self.read_at(off, buf)
     }
+    /// ページのキャッシュの知らせ (posix_fadvise の advice: NORMAL 0、RANDOM 1、SEQUENTIAL 2、WILLNEED 3、DONTNEED 4、
+    /// NOREUSE 5。readahead(2) と madvise の WILLNEED も WILLNEED で)。off から len バイト (0 なら終わりまで)。先読みを
+    /// 自分でするもの (FUSE: Linux の generic_fadvise) だけ
+    fn fadvise(&self, _advice: u64, _off: u64, _len: u64) {}
     /// ページで持たないものの、写し (MAP_SHARED) で書いたページを書き出す (Linux の writepages: FUSE は WRITE_CACHE の
     /// WRITE を、だれでもないものとして)。既定は write_at
     fn write_page(&self, off: usize, buf: &[u8]) -> Result<(), i64> {
