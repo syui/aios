@@ -1,12 +1,16 @@
 // FUSE (Linux の fs/fuse): ふつうのプログラム (サーバー) がファイルシステムを作る。/dev/fuse (10, 229) を開いた口を
 // mount(2) の fd= にわたすと、そのマウントの下のシステムコールが要求 (fuse.h の 7.47 の形) になってサーバーに読まれ、
 // サーバーが書いた答えで返る (libfuse、fuser (mcpfs)、sshfs ...)。
-// - /dev/fuse の read: 要求を 1 つ (割りこみ (INTERRUPT) が先)。マウントの前は EPERM、入れ物が max(8192, 80 + max_write)
+// - /dev/fuse の read: 要求を 1 つ (割りこみ (INTERRUPT) が先、次に FORGET)。マウントの前は EPERM、入れ物が max(8192, 80 + max_write)
 //   より小さければ EINVAL、要求がなければ眠る (O_NONBLOCK なら EAGAIN)。切れたら (umount、/dev/fuse の口がみな閉じた) ENODEV
 // - write: 答え 1 つ (out_header と中身)。形のまちがいは EINVAL (待っている人には EIO)、知らない unique は ENOENT、
 //   unique 0 は知らせ (INVAL_INODE、INVAL_ENTRY、DELETE)
 // - INIT はマウントのときに送り (答えを待たない)、ほかの要求は INIT の答えまで待つ
 // - 名前と属性は答えの entry_valid / attr_valid のあいだ覚える (0 なら毎回聞く。nodeid 0 の答えは「ない」を覚える)。
+//   期限が切れたら LOOKUP で見なおし、同じ nodeid ならそのまま (Node::lookup)
+// - FORGET: サーバーが名前を知らせた数 (nlookup) を inode ごとに数え、だれも持たなくなったら (名前の覚えを捨てた、
+//   drop_caches の 2 ...) FORGET で返す。たまったら BATCH_FORGET にまとめ、要求が待っていても 16 回は先に読ませ、8 回
+//   ゆずる (Linux の forget_batch)。根と、umount のあとは送らない
 //   読んだもの (READ、READDIR、READLINK) の atime は古くなるので、次の stat は GETATTR で聞きなおす
 // - 開く (OPEN / OPENDIR) と fh: 開いた口ごとの inode (Handle) が持ち、最後の口が閉じたら RELEASE (待たない)。close の
 //   たびに FLUSH (その答えが close の答え)
@@ -17,8 +21,7 @@
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、
-// SPLICE、passthrough ... はなし)。FORGET は送らない (マウントのあいだ inode を覚えたまま)。O_CREAT は CREATE でなく
-// MKNOD と OPEN。mmap は写せない (ENODEV)
+// SPLICE、passthrough ... はなし)。O_CREAT は CREATE でなく MKNOD と OPEN。mmap は写せない (ENODEV)
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -31,6 +34,7 @@ use core::cell::{Cell, RefCell};
 const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
 const EIO: i64 = 5;
+const ENOMEM: i64 = 12;
 const EAGAIN: i64 = 11;
 const EACCES: i64 = 13;
 const EFAULT: i64 = 14;
@@ -66,6 +70,7 @@ const NAME_MAX: usize = 4095;
 
 // 要求 (opcode)
 const LOOKUP: u32 = 1;
+const FORGET: u32 = 2;
 const GETATTR: u32 = 3;
 const SETATTR: u32 = 4;
 const READLINK: u32 = 5;
@@ -94,6 +99,7 @@ const RELEASEDIR: u32 = 29;
 const ACCESS: u32 = 34;
 const INTERRUPT: u32 = 36;
 const IOCTL: u32 = 39;
+const BATCH_FORGET: u32 = 42;
 
 // INIT の機能の印
 const ASYNC_READ: u64 = 1 << 0;
@@ -275,6 +281,14 @@ struct St {
     pending: VecDeque<Rc<Req>>,
     processing: BTreeMap<u64, Rc<Req>>,
     interrupts: VecDeque<Rc<Req>>,
+    /// 忘れてよい inode (nodeid と、LOOKUP などで知らせた数 nlookup)。答えのいらない FORGET / BATCH_FORGET で送る
+    forgets: VecDeque<(u64, u64)>,
+    /// 要求が待っていても FORGET を先に読ませる残り (Linux の fiq->forget_batch: 16 回先にし、8 回ゆずる)
+    forget_batch: i32,
+    /// マウントされている (Linux の SB_ACTIVE)。umount のあとは inode を忘れても FORGET を送らない
+    active: bool,
+    /// サーバーの答えた fuse.h の版の小さいほう (16 より前は BATCH_FORGET がない)
+    minor: u32,
     nodes: BTreeMap<u64, Weak<Node>>,
     root: Weak<Node>,
     /// /dev/fuse の開いた口の数 (0 になったら切る)
@@ -435,6 +449,18 @@ impl Conn {
         self.kick();
     }
 
+    /// inode を忘れたことを知らせる (Linux の fuse_chan_queue_forget: 切れていれば何もしない)
+    fn queue_forget(&self, nodeid: u64, nlookup: u64) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.connected || !st.active {
+                return;
+            }
+            st.forgets.push_back((nodeid, nlookup));
+        }
+        self.kick();
+    }
+
     /// 要求を終える (答えた、切れた)
     fn finish(self: &Rc<Self>, r: &Rc<Req>, a: Result<Vec<u8>, i64>) {
         r.state.set(DONE);
@@ -459,6 +485,7 @@ impl Conn {
             st.connected = false;
             st.initialized = true;
             st.interrupts.clear();
+            st.forgets.clear();
             let mut v: Vec<Rc<Req>> = core::mem::take(&mut st.processing).into_values().collect();
             v.extend(st.pending.drain(..));
             v
@@ -470,18 +497,17 @@ impl Conn {
         self.kick();
     }
 
-    /// nodeid の inode (あれば属性を新しく。種類が変わっていれば作りなおす: Linux の fuse_iget)
+    /// nodeid の inode (あれば属性を新しく。種類が変わっていれば作りなおす: Linux の fuse_iget)。サーバーが知らせた
+    /// 数 (nlookup) を 1 つ足す
     fn iget(self: &Rc<Self>, nodeid: u64, attr: &[u8], valid: u64, nsec: u32) -> Rc<Node> {
         let ty = u32_at(attr, 60) & S_IFMT;
         let old = self.st.borrow().nodes.get(&nodeid).and_then(|w| w.upgrade());
-        if let Some(n) = old
-            && n.st.borrow().meta.mode & S_IFMT == ty
-        {
-            n.set_attr(attr, valid, nsec);
-            return n;
-        }
-        let n = Node::new(self, nodeid, Meta { mode: ty, ..Meta::default() });
+        let n = match old {
+            Some(n) if n.st.borrow().meta.mode & S_IFMT == ty => n,
+            _ => Node::new(self, nodeid, Meta { mode: ty, ..Meta::default() }),
+        };
         n.set_attr(attr, valid, nsec);
+        n.nlookup.set(n.nlookup.get() + 1);
         n
     }
 
@@ -512,6 +538,7 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
             Ok(mut o) if o.len() >= 8 && u32_at(&o, 0) == KERNEL_VERSION => {
                 o.resize(64, 0);
                 let minor = u32_at(&o, 4);
+                st.minor = minor.min(KERNEL_MINOR);
                 let mut flags = u32_at(&o, 12) as u64;
                 if flags & INIT_EXT != 0 {
                     flags |= (u32_at(&o, 32) as u64) << 32;
@@ -555,16 +582,32 @@ fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[
         if size < min {
             return Err(crate::why::inval());
         }
-        let (int, req) = {
+        let (int, forget, req) = {
             let mut st = conn.st.borrow_mut();
             if !st.connected {
                 return Err(-ENODEV);
             }
-            match st.interrupts.pop_front() {
-                Some(r) => (Some(r), None),
-                None => (None, st.pending.pop_front()),
+            if let Some(r) = st.interrupts.pop_front() {
+                (Some(r), None, None)
+            } else if !st.forgets.is_empty()
+                && (st.pending.is_empty() || {
+                    st.forget_batch -= 1;
+                    st.forget_batch >= 0
+                })
+            {
+                (None, Some(read_forget(&mut st, size)), None)
+            } else {
+                if !st.forgets.is_empty() && st.forget_batch <= -8 {
+                    st.forget_batch = 16;
+                }
+                (None, None, st.pending.pop_front())
             }
         };
+        // 忘れた inode: 答えはない (写せなければ、なくなる: Linux と同じ)
+        if let Some(m) = forget {
+            put(&m)?;
+            return Ok(m.len());
+        }
         // 割りこみ: unique は要求のものに 1 を足して、中身は要求の unique
         if let Some(r) = int {
             let mut m = Vec::with_capacity(IN_HEADER + 8);
@@ -602,6 +645,35 @@ fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[
         }
         crate::proc::sleep(conn.chan())?;
     }
+}
+
+/// FORGET か BATCH_FORGET を 1 つ作る (Linux の fuse_read_forget): 1 つだけ待っているか、サーバーが 7.16 より前なら
+/// FORGET、ほかは入れ物に入るだけ BATCH_FORGET にまとめる。unique はこのときにつける。uid、gid、pid は 0
+fn read_forget(st: &mut St, size: usize) -> Vec<u8> {
+    st.reqctr += 2;
+    let mut m = Vec::new();
+    if st.minor < 16 || st.forgets.len() == 1 {
+        let (nodeid, nlookup) = st.forgets.pop_front().unwrap();
+        put32(&mut m, (IN_HEADER + 8) as u32);
+        put32(&mut m, FORGET);
+        put64(&mut m, st.reqctr);
+        put64(&mut m, nodeid);
+        m.resize(IN_HEADER, 0);
+        put64(&mut m, nlookup);
+        return m;
+    }
+    let n = st.forgets.len().min((size - IN_HEADER - 8) / 16);
+    put32(&mut m, (IN_HEADER + 8 + n * 16) as u32);
+    put32(&mut m, BATCH_FORGET);
+    put64(&mut m, st.reqctr);
+    m.resize(IN_HEADER, 0);
+    put32(&mut m, n as u32);
+    put32(&mut m, 0);
+    for (nodeid, nlookup) in st.forgets.drain(..n) {
+        put64(&mut m, nodeid);
+        put64(&mut m, nlookup);
+    }
+    m
 }
 
 /// サーバーが答えを書く (Linux の fuse_dev_do_write)
@@ -779,7 +851,7 @@ impl FileOps for FuseDev {
             None => (false, true, true),
             Some(c) => {
                 let st = c.st.borrow();
-                (!st.connected || !st.pending.is_empty() || !st.interrupts.is_empty(), true, !st.connected)
+                (!st.connected || !st.pending.is_empty() || !st.interrupts.is_empty() || !st.forgets.is_empty(), true, !st.connected)
             }
         }
     }
@@ -790,7 +862,7 @@ impl FileOps for FuseDev {
         let st = c.st.borrow();
         Some(if !st.connected {
             POLLERR
-        } else if !st.pending.is_empty() || !st.interrupts.is_empty() {
+        } else if !st.pending.is_empty() || !st.interrupts.is_empty() || !st.forgets.is_empty() {
             POLLOUT | POLLWRNORM | 1 | POLLRDNORM
         } else {
             POLLOUT | POLLWRNORM
@@ -885,6 +957,10 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             pending: VecDeque::new(),
             processing: BTreeMap::new(),
             interrupts: VecDeque::new(),
+            forgets: VecDeque::new(),
+            forget_batch: 16,
+            active: true,
+            minor: 0,
             nodes: BTreeMap::new(),
             root: Weak::new(),
             devs: 1,
@@ -907,8 +983,34 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
     }
     vfs::set_fs_opts(fs, opts);
     *dev.conn.borrow_mut() = Some(conn.clone());
+    let l = CONNS.get();
+    l.retain(|w| w.strong_count() > 0);
+    l.push(Rc::downgrade(&conn));
     send_init(&conn);
     Ok(root)
+}
+
+/// いまあるつながり (drop_caches が覚えを捨てる相手)
+static CONNS: crate::cell::Bkl<Vec<Weak<Conn>>> = crate::cell::Bkl::new(Vec::new());
+
+/// /proc/sys/vm/drop_caches (sysctl.rs): 1 は読んだページのキャッシュ、2 は使われていない名前と inode の覚え (捨てた
+/// inode は FORGET でサーバーに返る)
+pub fn drop_caches(what: usize) {
+    let conns: Vec<Rc<Conn>> = CONNS.get().iter().filter_map(|w| w.upgrade()).collect();
+    for c in conns {
+        if what & 1 != 0 {
+            let nodes: Vec<Rc<Node>> = c.st.borrow().nodes.values().filter_map(|w| w.upgrade()).collect();
+            for n in &nodes {
+                n.st.borrow_mut().pages.clear();
+            }
+        }
+        let root = c.st.borrow().root.upgrade();
+        if what & 2 != 0
+            && let Some(r) = root
+        {
+            r.prune();
+        }
+    }
 }
 
 // ---- inode ----
@@ -918,6 +1020,8 @@ pub struct Node {
     conn: Rc<Conn>,
     nodeid: u64,
     me: Weak<Node>,
+    /// サーバーが名前を知らせた (LOOKUP、MKNOD、MKDIR、SYMLINK、LINK の答えの) 数。捨てるときに FORGET で返す
+    nlookup: Cell<u64>,
     st: RefCell<NodeSt>,
 }
 
@@ -935,9 +1039,31 @@ struct NodeSt {
     pages: BTreeMap<u64, Vec<u8>>,
 }
 
+/// だれも持たなくなった inode (Linux の fuse_evict_inode): 下の名前の覚えを先に捨て (Linux の dentry は親をつかむので、
+/// 子が先に消える)、知らせた数 (nlookup) を FORGET でサーバーに返す (マウントのあいだだけ。根は返さない)
+impl Drop for Node {
+    fn drop(&mut self) {
+        drop(core::mem::take(&mut self.st.get_mut().entries));
+        let n = self.nlookup.get();
+        if self.nodeid != ROOT_ID && n > 0 {
+            self.conn.queue_forget(self.nodeid, n);
+        }
+        let mut st = self.conn.st.borrow_mut();
+        if st.nodes.get(&self.nodeid).is_some_and(|w| w.ptr_eq(&self.me)) {
+            st.nodes.remove(&self.nodeid);
+        }
+    }
+}
+
 impl Node {
     fn new(conn: &Rc<Conn>, nodeid: u64, meta: Meta) -> Rc<Node> {
-        let n = Rc::new_cyclic(|me| Node { conn: conn.clone(), nodeid, me: me.clone(), st: RefCell::new(NodeSt { meta, ..NodeSt::default() }) });
+        let n = Rc::new_cyclic(|me| Node {
+            conn: conn.clone(),
+            nodeid,
+            me: me.clone(),
+            nlookup: Cell::new(0),
+            st: RefCell::new(NodeSt { meta, ..NodeSt::default() }),
+        });
         conn.st.borrow_mut().nodes.insert(nodeid, Rc::downgrade(&n));
         n
     }
@@ -993,6 +1119,27 @@ impl Node {
         Ok(())
     }
 
+    /// 使われていない名前の覚えを捨てる (drop_caches の 2: Linux の dcache の shrink)。「ない」の覚えはみな。inode の
+    /// 覚えは、ほかにだれも持っていない (開いた口、cwd、マウントがない) もので、その下の覚えも捨てたもの
+    fn prune(&self) {
+        let kids: Vec<Rc<Node>> = self.st.borrow().entries.values().filter_map(|(n, _)| n.clone()).collect();
+        for k in &kids {
+            k.prune();
+        }
+        drop(kids);
+        let gone: Vec<_> = {
+            let mut st = self.st.borrow_mut();
+            let names: Vec<String> = st
+                .entries
+                .iter()
+                .filter(|(_, (n, _))| n.as_ref().is_none_or(|n| Rc::strong_count(n) == 1 && n.st.borrow().entries.is_empty()))
+                .map(|(k, _)| k.clone())
+                .collect();
+            names.iter().filter_map(|k| st.entries.remove(k)).collect()
+        };
+        drop(gone);
+    }
+
     /// 名前を作る要求の答え (entry_out) から inode を作り、名前を覚える (Linux の create_new_entry)
     fn new_entry(&self, name: &str, o: &[u8], ty: u32) -> Result<InodeRef, i64> {
         let nodeid = u64_at(o, 0);
@@ -1001,10 +1148,16 @@ impl Node {
             return Err(-EIO);
         }
         let n = self.conn.iget(nodeid, attr, u64_at(o, 24), u32_at(o, 36));
-        let mut st = self.st.borrow_mut();
-        st.entries.insert(name.into(), (Some(n.clone()), until(u64_at(o, 16), u32_at(o, 32))));
-        st.attr_until = 0;
+        self.stale();
+        self.remember(name, Some(n.clone()), until(u64_at(o, 16), u32_at(o, 32)));
         Ok(n)
+    }
+
+    /// 名前の覚えを置く。期限が切れても、見なおすか drop_caches で捨てるまで残す (Linux の fuse_dentry_delete は
+    /// delete_stale (virtio-fs) のときだけ)。前の覚えは borrow を返してから捨てる (inode を捨てると FORGET を送る)
+    fn remember(&self, name: &str, n: Option<Rc<Node>>, t: u64) {
+        let gone = self.st.borrow_mut().entries.insert(name.into(), (n, t));
+        drop(gone);
     }
 
     fn mk(&self, op: u32, name: &str, args: &[&[u8]], ty: u32) -> Result<InodeRef, i64> {
@@ -1314,7 +1467,9 @@ impl Inode for Node {
     fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
         Some(Handle::open(self.rc(), flags).map(|h| h as InodeRef))
     }
+    /// umount: もう FORGET は送らない (Linux は SB_ACTIVE を落としてから inode を捨てる)
     fn unmounted(&self) {
+        self.conn.st.borrow_mut().active = false;
         self.conn.abort();
     }
     /// Linux の fuse_permission: default_permissions なら mode と持ち主で、ないなら mode はサーバーが決める (ふつうの
@@ -1484,15 +1639,39 @@ impl Inode for Node {
         if name.len() > NAME_MAX {
             return Err(-ENAMETOOLONG);
         }
-        if let Some((n, t)) = self.st.borrow().entries.get(name)
-            && fresh(*t)
-        {
-            return n.clone().map(|n| n as InodeRef).ok_or(-ENOENT);
+        let old = match self.st.borrow().entries.get(name) {
+            Some((n, t)) if fresh(*t) => return n.clone().map(|n| n as InodeRef).ok_or(-ENOENT),
+            Some((n, _)) => n.clone(),
+            None => None,
+        };
+        // 期限の切れた inode の覚え (Linux の fuse_dentry_revalidate): LOOKUP して、同じ nodeid なら覚えなおす (nlookup を
+        // 足す)。ちがう nodeid ならそれを忘れてもらい (FORGET)、しくじり (EINTR と ENOMEM のほか) や「ない」とともに、
+        // 覚えを捨てて LOOKUP しなおす。「ない」の覚えは、いつも LOOKUP しなおす
+        if let Some(old) = old {
+            match self.conn.request(LOOKUP, self.nodeid, &[&cname(name)], 128, false, How::Normal) {
+                Err(e) if e == -EINTR || e == -ENOMEM => return Err(e),
+                Ok(o) if u64_at(&o, 0) == old.nodeid => {
+                    old.nlookup.set(old.nlookup.get() + 1);
+                    let attr = &o[40..128];
+                    if !invalid_attr(attr) && (u32_at(attr, 60) ^ old.meta().mode) & S_IFMT == 0 {
+                        old.set_attr(attr, u64_at(&o, 24), u32_at(&o, 36));
+                        if let Some(e) = self.st.borrow_mut().entries.get_mut(name) {
+                            e.1 = until(u64_at(&o, 16), u32_at(&o, 32));
+                        }
+                        return Ok(old);
+                    }
+                }
+                Ok(o) if u64_at(&o, 0) != 0 => self.conn.queue_forget(u64_at(&o, 0), 1),
+                _ => {}
+            }
+            let gone = self.st.borrow_mut().entries.remove(name);
+            drop(gone);
         }
         let o = match self.conn.request(LOOKUP, self.nodeid, &[&cname(name)], 128, false, How::Normal) {
             Ok(o) => o,
             Err(e) => {
-                self.st.borrow_mut().entries.remove(name);
+                let gone = self.st.borrow_mut().entries.remove(name);
+                drop(gone);
                 return Err(e);
             }
         };
@@ -1500,15 +1679,16 @@ impl Inode for Node {
         let ev = until(u64_at(&o, 16), u32_at(&o, 32));
         // nodeid 0 は「ない」を期限のあいだ覚える
         if nodeid == 0 {
-            self.st.borrow_mut().entries.insert(name.into(), (None, ev));
+            self.remember(name, None, ev);
             return Err(-ENOENT);
         }
+        // 根は名前にならない (Linux の fuse_lookup も EIO)
         let attr = &o[40..128];
-        if invalid_attr(attr) || (nodeid == ROOT_ID && u64_at(&o, 8) != 0) {
+        if invalid_attr(attr) || nodeid == ROOT_ID {
             return Err(-EIO);
         }
         let n = self.conn.iget(nodeid, attr, u64_at(&o, 24), u32_at(&o, 36));
-        self.st.borrow_mut().entries.insert(name.into(), (Some(n.clone()), ev));
+        self.remember(name, Some(n.clone()), ev);
         Ok(n)
     }
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
@@ -1573,11 +1753,14 @@ impl Inode for Node {
     }
     fn unlink(&self, name: &str, rmdir: bool) -> Result<(), i64> {
         self.conn.request(if rmdir { RMDIR } else { UNLINK }, self.nodeid, &[&cname(name)], 0, false, How::Normal)?;
-        let mut st = self.st.borrow_mut();
-        if let Some((Some(n), _)) = st.entries.remove(name) {
+        let gone = {
+            let mut st = self.st.borrow_mut();
+            st.attr_until = 0;
+            st.entries.remove(name)
+        };
+        if let Some((Some(n), _)) = gone {
             n.stale();
         }
-        st.attr_until = 0;
         Ok(())
     }
     fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
@@ -1585,14 +1768,24 @@ impl Inode for Node {
         let mut a = Vec::with_capacity(8);
         put64(&mut a, nd.nodeid);
         self.conn.request(RENAME, self.nodeid, &[&a, &cname(old), &cname(new)], 0, false, How::Normal)?;
+        // 覚えた名前は新しい名前へ動かす (Linux の d_move: 期限もそのまま)。前からあった新しい名前の inode は捨てる
         let moved = self.st.borrow_mut().entries.remove(old);
         self.stale();
-        let mut st = nd.st.borrow_mut();
-        st.entries.remove(new);
-        st.attr_until = 0;
-        if let Some((Some(n), _)) = moved {
+        if let Some((Some(n), _)) = &moved {
             n.stale();
         }
+        let gone = {
+            let mut st = nd.st.borrow_mut();
+            st.attr_until = 0;
+            match moved {
+                Some(e @ (Some(_), _)) => st.entries.insert(new.into(), e),
+                _ => st.entries.remove(new),
+            }
+        };
+        if let Some((Some(n), _)) = &gone {
+            n.stale();
+        }
+        drop(gone);
         Ok(())
     }
     fn set_mode(&self, mode: u32) -> Result<(), i64> {

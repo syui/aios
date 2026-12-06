@@ -1467,6 +1467,11 @@ fn shrink_all(n: usize) {
     }
 }
 
+/// /proc/sys/vm/drop_caches の 1: shrinker みなに、捨てられるだけ捨ててもらう
+pub fn drop_caches() {
+    shrink_all(usize::MAX);
+}
+
 /// 次に回収をはじめるページ表 (順番に回す)
 static HAND: Bkl<usize> = Bkl::new(0);
 

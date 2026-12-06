@@ -163,6 +163,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `fs.inotify.max_queued_events` `fs.inotify.max_user_watches` | inotify にためておくできごとの数 (こえたら IN_Q_OVERFLOW)、1 つの inotify の watch の数 |
 | `fs.nr_open` | 読むだけ (開けるファイルの数の上限) |
 | `fs.suid_dumpable` | euid や egid を変えたプロセスの dumpable (0、1、2。既定 0: doc/syscall.md の「dumpable と /proc/PID の持ち主」) |
+| `vm.drop_caches` | 書くだけ (root も読めない)。1 はページのキャッシュ (ext4 のブロックのキャッシュの、だれも写していない書き出しの済んだもの、FUSE の読んだページ)、2 は使われていない名前と inode の覚え (FUSE。サーバーに FORGET が返る)、3 は両方。書くたびに kmsg に「COMM (PID): drop_caches: N」(4 を書くと以後は出さない) |
 | `vm.min_free_kbytes` | 空きがこれを割ったら swap へ回収する (その 4 倍になるまで) |
 
 ```sh

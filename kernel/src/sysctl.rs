@@ -21,7 +21,7 @@
 // /etc/sysctl.d/*.conf を読んでここに書く (aios apply の sysctl)
 use alloc::format;
 use alloc::string::{String, ToString};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::spinlock::SpinLock;
 
 // 値そのものは持ち主のところに (Linux の sysctl の表と同じく、ここは名前とその値の置き場を結ぶだけ)
@@ -45,6 +45,9 @@ const UTS_ADMIN: &[&str] = &["kernel/uname"];
 /// だれでも開いて書け、書いてよいかは書くときに見るもの (Linux の 0666: ns_last_pid は CAP_CHECKPOINT_RESTORE を見る)
 const ANY_WRITE: &[&str] = &["kernel/ns_last_pid"];
 
+/// 書くだけのもの (Linux の 0200: root も読めない。/proc/sys の許しは mode だけを見る)
+const WRITE_ONLY: &[&str] = &["vm/drop_caches"];
+
 impl Entry {
     pub fn writable(&self) -> bool {
         self.set.is_some()
@@ -57,6 +60,10 @@ impl Entry {
 
     pub fn any_write(&self) -> bool {
         ANY_WRITE.contains(&self.path)
+    }
+
+    pub fn write_only(&self) -> bool {
+        WRITE_ONLY.contains(&self.path)
     }
 
     /// いまのプロセスがこれを書いてよいか (root か、UTS_ADMIN のものを自分の UTS で)
@@ -143,6 +150,31 @@ fn num(s: &str, lo: usize, hi: usize) -> Result<usize, i64> {
     s.trim().parse::<usize>().ok().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| crate::why::inval())
 }
 
+/// 4 を書いたあとは、書いたことを kmsg に出さない (Linux の drop_caches_sysctl_handler の stfu)
+static DROP_CACHES_QUIET: AtomicBool = AtomicBool::new(false);
+
+/// vm/drop_caches (Linux の fs/drop_caches.c): 1 はページのキャッシュ (ext4 のブロックのキャッシュの、だれも写していない、
+/// 書き出しの済んだもの (vm の shrinker) と、FUSE の読んだページ)、2 は使われていない名前と inode の覚え (FUSE。捨てた
+/// inode は FORGET でサーバーへ)、3 は両方。4 は以後のメッセージを止める
+fn drop_caches(s: &str) -> Result<(), i64> {
+    let v = num(s, 1, 4)?;
+    if v & 1 != 0 {
+        crate::vm::drop_caches();
+        crate::fuse::drop_caches(1);
+    }
+    if v & 2 != 0 {
+        crate::fuse::drop_caches(2);
+    }
+    if !DROP_CACHES_QUIET.load(Ordering::Relaxed) {
+        let p = crate::proc::current();
+        crate::kmsg::push(&format!("{} ({}): drop_caches: {}\n", p.comm(), p.pid, v));
+    }
+    if v & 4 != 0 {
+        DROP_CACHES_QUIET.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 pub static TABLE: &[Entry] = &[
     Entry { path: "kernel/hostname", get: crate::syscall::hostname, set: Some(|s| crate::syscall::set_hostname(s.as_bytes())) },
     Entry { path: "kernel/domainname", get: crate::syscall::domainname, set: Some(|s| crate::syscall::set_domainname(s.as_bytes())) },
@@ -218,6 +250,7 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "fs/leases-enable", get: || format!("{}", crate::locks::LEASES_ENABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::locks::LEASES_ENABLE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/nr_open", get: || format!("{}", crate::proc::NOFILE), set: None },
     Entry { path: "fs/suid_dumpable", get: || format!("{}", SUID_DUMPABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(SUID_DUMPABLE.store(num(s, 0, 2)?, Ordering::Relaxed))) },
+    Entry { path: "vm/drop_caches", get: String::new, set: Some(drop_caches) },
     Entry {
         path: "vm/min_free_kbytes",
         get: || format!("{}", MIN_FREE_PAGES.load(Ordering::Relaxed) * crate::memlayout::PGSIZE / 1024),

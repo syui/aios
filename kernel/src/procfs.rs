@@ -1280,6 +1280,16 @@ impl Inode for ProcInode {
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].uts_scoped() && crate::ns::uts_admin() => {
                 Some(if want & !((m.mode >> 6) & 7) == 0 { Ok(()) } else { c.check(m, want) })
             }
+            // 書くだけのもの (drop_caches の 0200): root も mode のとおり (Linux の sysctl_perm の test_perm は、root なら
+            // 持ち主のビット、root のグループならグループのビットを見るだけで、CAP_DAC_OVERRIDE で通さない)
+            Node::Sys(i) if crate::sysctl::TABLE[i as usize].write_only() => {
+                let shift = match (c.euid, c.egid) {
+                    (0, _) => 6,
+                    (_, 0) => 3,
+                    _ => 0,
+                };
+                Some(if want & 7 & !((m.mode >> shift) & 7) == 0 { Ok(()) } else { Err(-EACCES) })
+            }
             _ => None,
         }
     }
@@ -1325,6 +1335,7 @@ impl Inode for ProcInode {
             Node::Root | Node::Pid(_) | Node::NetDir | Node::SysvipcDir | Node::SysDir(..) | Node::AiDir | Node::AiFdDir | Node::AiStackDir => S_IFDIR | 0o555,
             Node::AiCtl => S_IFREG | 0o664,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].any_write() => S_IFREG | 0o666,
+            Node::Sys(i) if crate::sysctl::TABLE[i as usize].write_only() => S_IFREG | 0o200,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].writable() => S_IFREG | 0o644,
             Node::FdDir(_) => S_IFDIR | 0o500,
             Node::FdInfoDir(_) => S_IFDIR | 0o555,

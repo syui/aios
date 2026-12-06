@@ -5,7 +5,8 @@
 //   OPEN / READ / FLUSH / RELEASE (ページキャッシュと FOPEN_DIRECT_IO)、OPENDIR / READDIR / RELEASEDIR、READLINK、
 //   GETXATTR / LISTXATTR、IOCTL、STATFS、ACCESS、エラーの答え、ほかの人 (allow_other なし)、/proc/self/mountinfo、
 //   umount したあとの read の ENODEV、サーバーが止まったあとの ENOTCONN、default_permissions でほかの人のマウントの
-//   根を stat する前に通る (属性を聞きなおす)
+//   根を stat する前に通る (属性を聞きなおす)、FORGET / BATCH_FORGET (nodeid ごとに、知らせた数が返るか。
+//   /proc/sys/vm/drop_caches の 2 で使われていないものを捨てる。umount では返らない)
 // 出すのは、それぞれのシステムコールの答えと、サーバーが受けとった要求 (受けとった順)。引数はマウントするところを
 // 作るディレクトリ
 #define _GNU_SOURCE
@@ -183,6 +184,10 @@ struct shared {
     volatile int n;
     volatile int barriers;
     char line[512][200];
+    // nodeid ごとの、LOOKUP で知らせた数と FORGET / BATCH_FORGET で返った数 (返るときはキャッシュしだいなので、
+    // 受けた順には出さず、親が forgets で出す)。bad_forget は形のおかしい FORGET の数
+    volatile long looked[16], forgot[16];
+    volatile int bad_forget;
 };
 static struct shared *sh;
 
@@ -307,6 +312,7 @@ static int serve_one(char *buf, ssize_t n) {
                 e.nodeid = nodes[i].id;
                 e.entry_valid = e.attr_valid = nodes[i].valid;
                 fill_attr(&e.attr, &nodes[i]);
+                sh->looked[e.nodeid]++;
                 reply(h->unique, 0, &e, sizeof e);
                 return 0;
             }
@@ -469,9 +475,31 @@ static int serve_one(char *buf, ssize_t n) {
         return 0;
     }
     case FORGET:
-    case BATCH_FORGET:
-        // 答えない。いつ来るかはキャッシュしだいなので出さない
+    case BATCH_FORGET: {
+        // 答えない。nodeid ごとに返った数を足す (FORGET は nodeid が header に、BATCH_FORGET は count と dummy のあとに
+        // (nodeid, nlookup) が count こ)。送るのはカーネル (uid、gid、pid は 0) で、unique はつく
+        if (h->uid || h->gid || h->pid || !h->unique)
+            sh->bad_forget++;
+        if (h->opcode == FORGET) {
+            if (h->len != sizeof *h + 8 || h->nodeid >= 16)
+                sh->bad_forget++;
+            else
+                sh->forgot[h->nodeid] += *(uint64_t *)arg;
+        } else {
+            uint32_t count = *(uint32_t *)arg;
+            uint64_t *one = (uint64_t *)((char *)arg + 8);
+            if (h->len != sizeof *h + 8 + 16 * count || h->nodeid || !count)
+                sh->bad_forget++;
+            for (uint32_t i = 0; i < count && sizeof *h + 8 + 16 * (i + 1) <= (size_t)n; i++) {
+                if (one[2 * i] < 16)
+                    sh->forgot[one[2 * i]] += one[2 * i + 1];
+                else
+                    sh->bad_forget++;
+            }
+        }
+        __sync_synchronize();
         return 0;
+    }
     case INTERRUPT:
         logf_("INTERRUPT");
         return 0;
@@ -539,9 +567,11 @@ static void server(int checks, int stop_after) {
             logf_("read: %s", err(n));
             _exit(0);
         }
+        uint32_t op = ((struct in_header *)buf)->opcode;
         if (serve_one(buf, n))
             _exit(0);
-        if (stop_after && ++served >= stop_after) {
+        // FORGET は数えない (来るかはキャッシュしだい)
+        if (stop_after && op != FORGET && op != BATCH_FORGET && ++served >= stop_after) {
             logf_("server stops");
             _exit(0);
         }
@@ -564,6 +594,28 @@ static void show(void) {
     __sync_synchronize();
     for (; shown < sh->n; shown++)
         printf("  srv: %s\n", sh->line[shown]);
+}
+
+// サーバーに返った数: nodeid=知らせた数/FORGET で返った数 (どちらか 0 でないもの)
+static void forgets(const char *what) {
+    __sync_synchronize();
+    printf("%s:", what);
+    for (int i = 1; i < 16; i++)
+        if (sh->looked[i] || sh->forgot[i])
+            printf(" %d=%ld/%ld", i, sh->looked[i], sh->forgot[i]);
+    printf("%s\n", sh->bad_forget ? " (bad forget)" : "");
+}
+
+// /proc/sys/vm/drop_caches に書く
+static int drop_caches(const char *v) {
+    int f = open("/proc/sys/vm/drop_caches", O_WRONLY);
+    if (f < 0)
+        return -1;
+    int r = write(f, v, strlen(v));
+    int e = errno;
+    close(f);
+    errno = e;
+    return r < 0 ? -1 : 0;
 }
 
 static const char *at(const char *name) {
@@ -932,12 +984,43 @@ int main(int argc, char **argv) {
         close(f2);
     }
 
+    printf("== forget\n");
+    {
+        // 名前を知らせた数 (LOOKUP の答え) は、inode を捨てるときに FORGET (たまっていれば BATCH_FORGET) で返る。期限の
+        // 切れた名前 (vol) も覚えたまま (見なおすと数が増える)。drop_caches の 2 で、使われていないものを捨てる (開いている
+        // keep (9) は閉じてから)。根は返らない。2 回ずつ書く (Linux の dcache は子を捨ててから親を捨てる)
+        show();
+        forgets("before");
+        struct stat st;
+        int r = stat("/proc/sys/vm/drop_caches", &st);
+        printf("drop_caches: %s mode %o\n", err(r), r == 0 ? st.st_mode : 0);
+        printf("open drop_caches for reading: %s\n", err(open("/proc/sys/vm/drop_caches", O_RDONLY)));
+        printf("drop_caches 0: %s\n", err(drop_caches("0")));
+        printf("drop_caches 5: %s\n", err(drop_caches("5")));
+        int k = open(at("keep"), O_RDONLY);
+        printf("drop_caches 2: %s\n", err(drop_caches("2")));
+        printf("drop_caches 2 again: %s\n", err(drop_caches("2")));
+        show();
+        forgets("dropped");
+        close(k);
+        drop_caches("2");
+        drop_caches("2");
+        show();
+        forgets("closed keep");
+        pstat("stat hello after", "hello");
+        pstat("stat dir/a after", "dir/a");
+        show();
+        forgets("looked again");
+    }
+
     printf("== umount\n");
     printf("umount: %s\n", err(umount2(mnt, 0)));
     wait_server(srv);
     __sync_synchronize();
     for (; shown < sh->n; shown++)
         printf("  srv: %s\n", sh->line[shown]);
+    // umount では返らない
+    forgets("after umount");
 
     printf("== default_permissions, owned by another user\n");
     {
