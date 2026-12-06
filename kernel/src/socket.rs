@@ -1043,13 +1043,16 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
                     check_autobind_udp(crate::inet::family(&u), bound)?;
                 }
             }
-            // AppArmor (aa_inet_connect_perm): AF_UNSPEC (つなぐのをやめる) は見ない
+            // AppArmor (aa_inet_connect_perm)。AF_UNSPEC (つなぐのをやめる) は相手の番地なし: Linux は (family, type) の
+            // connect の許し (aa_sk_perm)。aios の af_inet の決まり (apparmor-inet) では peer=(ip=none) の connect として
+            // 番地までたどる (番地の決まりのないプロファイルは、Linux と同じく (family, type) で決まる)
             if crate::apparmor::confined() {
                 if a.len() < 2 && crate::apparmor::net_mediated() {
                     return Err(crate::why::inval());
                 }
-                if a.len() >= 2 && u16::from_le_bytes([a[0], a[1]]) != 0 {
-                    aa_inet(&u, "connect", crate::apparmor::MAY_CONNECT, InetOp::Remote(Some(&a)))?;
+                if a.len() >= 2 {
+                    let unspec = u16::from_le_bytes([a[0], a[1]]) == 0;
+                    aa_inet(&u, "connect", crate::apparmor::MAY_CONNECT, InetOp::Remote(if unspec { None } else { Some(&a) }))?;
                 }
             }
             crate::inet::connect(&f, &u, &a)
@@ -1057,7 +1060,9 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
         Sock::Smol(s) => {
             if crate::apparmor::confined() {
                 let a = addr_in(addr, len)?;
-                aa_sk(&Sock::Smol(s.clone()), "connect", crate::apparmor::MAY_CONNECT, InetOp::Remote(Some(&a)))?;
+                // AF_UNSPEC は相手の番地なし (上の Inet と同じ)
+                let unspec = a.len() >= 2 && u16::from_le_bytes([a[0], a[1]]) == 0;
+                aa_sk(&Sock::Smol(s.clone()), "connect", crate::apparmor::MAY_CONNECT, InetOp::Remote(if unspec { None } else { Some(&a) }))?;
             }
             let v6 = s.borrow().proto == Proto::Raw6;
             let ep = read_addr(addr, len, v6)?;

@@ -86,6 +86,9 @@ aios は af_inet を名のり、apparmor_parser 5.0 が作る番地の決まり 
 3. 自分の番地の条件のない peer の決まり: parser が自分のところを「なんでも」で書くので、Ubuntu はどの相手にも許す。aios は
    CMD_ADDR と自分の番地まで見て決める
 
+AF_UNSPEC の connect (つなぐのをやめる) は、Linux 7.4 では番地を見ずに (inet, type) の connect の許し (aa_sk_perm)。aios の
+af_inet の決まりでは `peer=(ip=none)` の connect として番地までたどる (`network inet stream,` は通り、番地の条件のある connect の
+決まりだけでは止まる。番地の決まりのないプロファイルは Linux と同じ。test/apparmor.c の unspec-connect)。
 DENIED の info= には、どこでたどれなくなったか (failed local addr match など) が出る。ラベルの条件 (label= と
 peer=(label=)) はまだ区切りだけたどる (Ubuntu も。doc/better.json の apparmor-inet-label)。
 

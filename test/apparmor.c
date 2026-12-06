@@ -421,7 +421,7 @@ static int netchild(void) {
 #define N(name, v) printf("%s %d\n", name, v)
   struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
   socklen_t al = sizeof a;
-  int one = 1, t;
+  int one = 1, t, x;
   // inet の stream: みな
   int l = socket(AF_INET, SOCK_STREAM, 0);
   N("net-tcp-create", l < 0 ? errno : 0);
@@ -449,8 +449,17 @@ static int netchild(void) {
   N("net-udp-getopt", e(getsockopt(u, SOL_SOCKET, SO_TYPE, &t, &al)));
   N("net-udp-shutdown", e(shutdown(u, SHUT_RDWR)));
   N("net-udp-peername", e(getpeername(u, (struct sockaddr *)&ua, &al)));
+  // AF_UNSPEC の connect (つなぐのをやめる) も、番地を見ずに (family, type) の connect の許しで見る (Linux 7.4 の
+  // aa_inet_connect_perm: aa_sk_perm)。dgram は connect を許していないので止まり、stream (みな) は通る
+  struct sockaddr un = {.sa_family = AF_UNSPEC};
+  x = socket(AF_INET, SOCK_DGRAM, 0);
+  N("net-udp-unspec-connect", e(connect(x, &un, sizeof un)));
+  close(x);
+  x = socket(AF_INET, SOCK_STREAM, 0);
+  N("net-tcp-unspec-connect", e(connect(x, &un, sizeof un)));
+  close(x);
   // 決まりのない family と型
-  int x = socket(AF_INET6, SOCK_STREAM, 0);
+  x = socket(AF_INET6, SOCK_STREAM, 0);
   N("net-inet6", x < 0 ? errno : 0);
   x = socket(AF_NETLINK, SOCK_RAW, 0);
   N("net-netlink", x < 0 ? errno : 0);
@@ -545,6 +554,14 @@ static int inetchild(void) {
   N("inet-udp-send-other", e(sendto(u, "x", 1, 0, A(d2))));
   N("inet-udp-recv", e(recv(u, b, sizeof b, MSG_DONTWAIT) == 1 ? 0 : -1));
   N("inet-udp-setopt", e(setsockopt(u, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one)));
+  // AF_UNSPEC の connect は番地を見ない ((inet, type) の connect の許し): 番地の条件のある connect の決まりでは足りない
+  struct sockaddr un = {.sa_family = AF_UNSPEC};
+  x = socket(AF_INET, SOCK_STREAM, 0);
+  N("inet-unspec-connect", e(connect(x, &un, sizeof un)));
+  close(x);
+  x = socket(AF_INET, SOCK_DGRAM, 0);
+  N("inet-udp-unspec-connect", e(connect(x, &un, sizeof un)));
+  close(x);
   fflush(stdout);
 #undef A
 #undef N
@@ -782,7 +799,7 @@ static const char *want_unix[] = {
 static const char *want_inet[] = {
     "inet-create 0", "inet-bind 0", "inet-listen 0", "inet-getname 0", "inet-setopt 0", "inet-connect-deny 13",
     "inet-connect-other 13", "inet-priv-bind 0", "inet-priv-listen 0", "inet-udp-create 0", "inet-udp-bind 0",
-    "inet-udp-send 0", "inet-udp-recv 0", "inet-udp-setopt 13",
+    "inet-udp-send 0", "inet-udp-recv 0", "inet-udp-setopt 13", "inet-unspec-connect 13", "inet-udp-unspec-connect 13",
 };
 // aios は ip= と port= を見る (同じ順で want_inet_linux と組)
 static const char *want_inet_aios[] = {
@@ -804,6 +821,7 @@ static const char *want_net[] = {
     "net-tcp-create 0", "net-tcp-bind 0", "net-tcp-listen 0", "net-tcp-name 0", "net-tcp-connect 0", "net-tcp-accept 0",
     "net-tcp-send 0", "net-tcp-recv 0", "net-udp-create 0", "net-udp-bind 0", "net-udp-name 0", "net-udp-send 13",
     "net-udp-recv 13", "net-udp-setopt 13", "net-udp-getopt 13", "net-udp-shutdown 13", "net-udp-peername 107",
+    "net-udp-unspec-connect 13", "net-tcp-unspec-connect 0",
     "net-inet6 13", "net-netlink 13", "net-unix-stream 13", "net-unix-streampair 13", "net-unix-dgrampair 0",
     "net-unix-dgram-send 0", "net-unix-dgram-recv 0", "net-change-aacap 0", "net-file-write 13", "net-file-read 13",
     "net-file-unix-write 13", "net-file-delegated 0",
