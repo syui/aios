@@ -7,7 +7,8 @@
 //   OPEN_EXEC_PERM、答え (FAN_ALLOW、FAN_DENY、errno)、待つあいだのシグナル、kill、グループを閉じる、グループの順、
 //   開いたときに許しを待つグループがなかった口)。exec で開いたもの (OPEN | OPEN_EXEC、exec の中の読みの ACCESS と
 //   ACCESS_PERM、閉じるとき: #! のスクリプト、ELF でないもの、AT_EXECVE_CHECK、O_CLOEXEC の口との順は inotify で)。
-//   O_TMPFILE で開いたもの (OPEN_PERM、OPEN、名前 #番号、linkat のあと)。
+//   O_TMPFILE で開いたもの (OPEN_PERM、OPEN、名前 #番号、linkat のあと)。mmap で写したものの閉じる (写しを外したとき:
+//   munmap、上に写す、fork した子、終わる。inotify と flock も)。
 //   FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID: 作る、
 //   消す、名前を変える (FAN_RENAME)、属性、DELETE_SELF、MOVE_SELF、親と名前、まとめかた、ファイルシステムの印)。
 //   マウントの知らせ (FAN_REPORT_MNT と FAN_MARK_MNTNS: mount、bind、rbind、move、umount、lazy umount、ほかの namespace)。
@@ -27,6 +28,7 @@
 #include <sys/mount.h>
 #include <sched.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/sendfile.h>
 #include <sys/stat.h>
@@ -1061,6 +1063,141 @@ static void tmpfile_events(void) {
     unlink(t);
 }
 
+// ---- mmap で写したもの ----
+// 閉じる (CLOSE_WRITE / CLOSE_NOWRITE) のは開いたもの (struct file) の最後の参照を落としたとき (Linux の __fput)。写した
+// vma も持つ (vm_file) ので、fd を閉じても写しがあれば知らせず、最後の写しを外したとき (munmap、上に写す、終わる) に。
+// fork した子の写しも、分けた領域 (mprotect、一部の munmap) も持つ。inotify も同じ。flock も最後の参照で外れる
+static void mmap_events(void) {
+    char f[300];
+    touch("m");
+    path(f, "m");
+    child_pid = 0;
+    long pg = sysconf(_SC_PAGESIZE);
+    int fan = fan_init(FAN_CLASS_NOTIF | FAN_NONBLOCK | FAN_CLOEXEC, O_RDONLY | O_LARGEFILE);
+    if (fan < 0) {
+        printf("FAIL fanotify_init: %s\n", err(fan));
+        return;
+    }
+    printf("mark mmap file: %s\n", err(fan_mark(fan, FAN_MARK_ADD, FAN_OPEN | FAN_ACCESS | FAN_MODIFY | FAN_CLOSE, AT_FDCWD, f)));
+    // MAP_PRIVATE で読む: fd を閉じても CLOSE はなく、munmap で
+    {
+        int fd = open(f, O_RDONLY);
+        char *p = mmap(NULL, pg, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        drain(fan, "mmap: private, close fd");
+        printf("mmap: read %c\n", p != MAP_FAILED ? p[0] : '?');
+        drain(fan, "mmap: touch the mapping");
+        munmap(p, pg);
+        drain(fan, "mmap: munmap");
+    }
+    // MAP_SHARED で書く (O_RDWR): munmap で CLOSE_WRITE (写しに書いても MODIFY はない)
+    {
+        int fd = open(f, O_RDWR);
+        char *p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p != MAP_FAILED)
+            p[0] = 'H';
+        drain(fan, "mmap: shared write, close fd");
+        munmap(p, pg);
+        drain(fan, "mmap: munmap shared");
+    }
+    // 2 つ写して fd を閉じ、1 つずつ外す
+    {
+        int fd = open(f, O_RDONLY);
+        char *a = mmap(NULL, pg, PROT_READ, MAP_PRIVATE, fd, 0);
+        char *b = mmap(NULL, pg, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        drain(fan, "mmap: two mappings, close fd");
+        munmap(a, pg);
+        drain(fan, "mmap: unmap first");
+        munmap(b, pg);
+        drain(fan, "mmap: unmap second");
+    }
+    // 分けた領域: 2 ページ写して mprotect で分け、1 ページずつ外す
+    {
+        int fd = open(f, O_RDONLY);
+        char *p = mmap(NULL, 2 * pg, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        mprotect(p, pg, PROT_NONE);
+        drain(fan, "mmap: split, close fd");
+        munmap(p + pg, pg);
+        drain(fan, "mmap: unmap second page");
+        munmap(p, pg);
+        drain(fan, "mmap: unmap first page");
+    }
+    // 上に写す (MAP_FIXED の無名) と、外したことになる
+    {
+        int fd = open(f, O_RDONLY);
+        char *p = mmap(NULL, pg, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        drain(fan, "mmap: before map fixed");
+        void *q = mmap(p, pg, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        drain(fan, "mmap: map fixed over");
+        munmap(q, pg);
+    }
+    // fork した子も写しを持つ: 親が外しても、子が終わるまで
+    {
+        int fd = open(f, O_RDONLY);
+        char *p = mmap(NULL, pg, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        int pp[2];
+        pipe(pp);
+        pid_t c = fork();
+        if (c == 0) {
+            char ch;
+            close(pp[1]);
+            read(pp[0], &ch, 1);
+            _exit(0);
+        }
+        child_pid = c;
+        close(pp[0]);
+        munmap(p, pg);
+        drain(fan, "mmap: fork, parent unmap");
+        close(pp[1]);
+        waitpid(c, NULL, 0);
+        drain(fan, "mmap: child exit");
+    }
+    // 子が写して fd を閉じ、写したまま終わる
+    {
+        pid_t c = fork();
+        if (c == 0) {
+            int fd = open(f, O_RDONLY);
+            mmap(NULL, pg, PROT_READ, MAP_PRIVATE, fd, 0);
+            close(fd);
+            _exit(0);
+        }
+        child_pid = c;
+        waitpid(c, NULL, 0);
+        drain(fan, "mmap: child maps and exits");
+    }
+    close(fan);
+    // inotify も同じ (IN_CLOSE_NOWRITE は munmap で)
+    {
+        int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        printf("mmap: inotify watch: %s\n", err(inotify_add_watch(in, f, IN_OPEN | IN_CLOSE) > 0 ? 0 : -1));
+        int fd = open(f, O_RDONLY);
+        char *p = mmap(NULL, pg, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        in_drain(in, "mmap: inotify close fd");
+        munmap(p, pg);
+        in_drain(in, "mmap: inotify munmap");
+        close(in);
+    }
+    // flock も写しが持つ (見張りのないとき): fd を閉じても外れず、munmap で外れる
+    {
+        int fd = open(f, O_RDONLY);
+        printf("mmap: flock %s\n", err(flock(fd, LOCK_EX)));
+        char *p = mmap(NULL, pg, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        int fd2 = open(f, O_RDONLY);
+        printf("mmap: flock other while mapped %s\n", err(flock(fd2, LOCK_EX | LOCK_NB)));
+        munmap(p, pg);
+        printf("mmap: flock other after munmap %s\n", err(flock(fd2, LOCK_EX | LOCK_NB)));
+        close(fd2);
+    }
+    unlink(f);
+}
+
 static void perms(const char *self) {
     char f[300], d[300], prog[300];
     path(f, "p-file");
@@ -1866,6 +2003,7 @@ int main(int argc, char **argv) {
         if (i == 1)
             errors();
         events();
+        mmap_events();
         perms(self);
         fids();
         mnts_test();

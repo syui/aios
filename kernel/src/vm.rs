@@ -859,8 +859,10 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
         return None;
     }
     let Kind::Inode(ino, path) = &of.kind else { return None };
-    // 中身の前の許し (fanotify の FAN_PRE_ACCESS) を聞く口は、ふつうの道 (答えを待って眠る)
-    if of.hsm {
+    // 中身の前の許し (fanotify の FAN_PRE_ACCESS) を聞く口は、ふつうの道 (答えを待って眠る)。開く・閉じるの見張り、
+    // flock か OFD ロック、リースがあれば、写しが開いたものを持つ (Vma::file。閉じるのは写しを外したとき) ので、ふつうの道
+    let held = |n: &core::sync::atomic::AtomicUsize| n.load(core::sync::atomic::Ordering::Relaxed) != 0;
+    if of.hsm || of.locked || held(&crate::file::OPEN_WATCHED) || held(&crate::file::LEASES) {
         return None;
     }
     // 写すと atime を変えるかもしれなければ、ふつうの道 (file_accessed) へ
@@ -1241,6 +1243,11 @@ pub struct Vma {
     pub back: Backing,
     /// 写したファイルのパス (/proc/PID/maps と、落ちたときの知らせ)
     pub name: Option<alloc::rc::Rc<str>>,
+    /// 写したときの開いたもの (Linux の vm_file): fd を閉じても、写しがあるあいだは閉じない (CLOSE のできごと、flock と
+    /// OFD ロックとリースを外すのは、最後の写しを外したとき)。sys_mmap がふつうのファイルを写したときだけ。大きなロック
+    /// なしの mmap (fast_mmap_file) は持たない (Rc の数を変えない): 開く・閉じるの見張りもロックもリースもないときだけ
+    /// なので、閉じるのが fd を閉じたときでも見えない
+    pub file: Option<crate::file::FileRef>,
     /// fork した子には中身を写さない (0 のページから: Linux の VM_WIPEONFORK。MAP_DROPPABLE と MADV_WIPEONFORK)
     pub wipe: bool,
     /// MAP_DROPPABLE で作った (MADV_KEEPONFORK で wipe を外せない: VM_DROPPABLE)
@@ -2192,7 +2199,7 @@ impl PageTable {
         self.unmap_inner(start, end);
         self.note(b'm', start, end, prot);
         self.last_end = end;
-        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
+        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
         // 共有の無名メモリは、fork のあとも同じページを指すように今作る
         if shared && matches!(self.vmas[&start].back, Backing::Anon) {
             let mut va = start;
@@ -2359,7 +2366,7 @@ impl PageTable {
             match self.vmas.get_mut(&start) {
                 Some(v) if v.end == old_end => v.end = new_end,
                 _ => {
-                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
+                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
                 }
             }
         } else if new_end < old_end {
@@ -2373,6 +2380,14 @@ impl PageTable {
         let _m = self.mutating();
         if let Some(v) = self.vmas.get_mut(&start) {
             v.name = Some(alloc::rc::Rc::from(name));
+        }
+    }
+
+    /// start から始まる領域に、写したときの開いたもの (Vma::file) を持たせる
+    pub fn set_file(&mut self, start: usize, file: crate::file::FileRef) {
+        let _m = self.mutating();
+        if let Some(v) = self.vmas.get_mut(&start) {
+            v.file = Some(file);
         }
     }
 
@@ -3674,7 +3689,7 @@ impl PageTable {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
-                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
+                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false });
                 Ok(va)
             }
             _ => Err((back, name)),
@@ -3713,7 +3728,9 @@ impl PageTable {
                 && !v.sealed
                 && match v.back {
                     Backing::Anon => v.name.is_none() || whole(s, v),
-                    Backing::File { .. } => whole(s, v) && UNMAPPED_N.load(Ordering::Relaxed) < UNMAPPED_MAX,
+                    // 開いたものを持つ写し (Vma::file) は、ふつうの道で外す (閉じるのが、外したときになるように: CLOSE の
+                    // できごとや flock を外すのを、次に大きなロックを取るときまで遅らせない)
+                    Backing::File { .. } => whole(s, v) && v.file.is_none() && UNMAPPED_N.load(Ordering::Relaxed) < UNMAPPED_MAX,
                     Backing::Pages { .. } => false,
                 }
         });

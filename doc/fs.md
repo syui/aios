@@ -160,6 +160,11 @@ fanotify.rs (Linux の fs/notify/fanotify)。手本の Linux に FANOTIFY と FA
 - exec: プログラム、#! のインタプリタ、ld.so は本当の口で開き (exec::exec_open)、許しのあと OPEN | OPEN_EXEC。exec の中の読み
   (exec::kread) は 1 つごとに ACCESS_PERM と ACCESS。CLOSE_NOWRITE は、アドレス空間 (proc::Mm::files: Linux の mm->exe_file と
   写した vm_file) を最後に持っていたものが終わるか exec したとき
+- mmap で写したもの: 写した領域が開いたものを持つ (vm::Vma::file: Linux の vm_file) ので、CLOSE_WRITE / CLOSE_NOWRITE は fd と
+  写しのどちらも閉じて外したとき (munmap、上に写す、fork した子が終わる、exec、終わる)。分けた領域 (mprotect、一部の munmap)
+  も持つ。inotify の IN_CLOSE も、flock と OFD ロックとリースを外すのも同じ。大きなロックなしの mmap (vm::fast_mmap_file) は
+  Rc の数を変えないので持たない: 開く・閉じるの見張り (file::OPEN_WATCHED)、ロック、リースのどれかがあればふつうの道へ。持つ
+  写しは大きなロックなしの munmap もしない (閉じるのを次に大きなロックを取るときまで遅らせない)
 - O_TMPFILE で開くものも OPEN_PERM と OPEN。入っているディレクトリの子として名前 "#番号" で知らせる (d_tmpfile)
 - FID で知らせるグループ (FAN_REPORT_FID、DIR_FID、NAME、TARGET_FID): fd のかわりに f_fsid とファイルハンドル (上の「ファイル
   ハンドル」の AT_HANDLE_FID と同じもの)。fd を渡せないできごと (CREATE、DELETE、RENAME、MOVED_FROM / TO、MOVE_SELF、
@@ -173,8 +178,7 @@ fanotify.rs (Linux の fs/notify/fanotify)。手本の Linux に FANOTIFY と FA
   EOPNOTSUPP): 開いたときに印があった口 (OpenFile::hsm: FMODE_FSNOTIFY_HSM) の読む・書く・写す (mmap) の前と truncate。
   ファイルのどこかを fanotify_event_info_range で (ページの境目に切りさげ・切りあげ)。答えの FAN_DENY_ERRNO の errno も返す
 
-aios がえらんだちがい fanotify-read-error と fanotify-fd-perm。のこりは doc/todo.json の fanotify (mmap で写したファイルの
-CLOSE: aios は fd を閉じたとき、Linux は写しを外したとき)。test/fanotify.c は root で Linux 7.4-rc5 と 853 行同じ
+aios がえらんだちがい fanotify-read-error と fanotify-fd-perm。test/fanotify.c は root で Linux 7.4-rc5 と 901 行同じ
 (`test/ldiff.sh --root fanotify @home /tmp`)。
 
 ### FUSE

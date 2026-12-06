@@ -2152,7 +2152,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     // 写しかたの型 (Linux の MAP_TYPE: 1 MAP_SHARED、2 MAP_PRIVATE、3 MAP_SHARED_VALIDATE (ファイルだけ)、8 MAP_DROPPABLE
     // (無名だけ: fork した子では 0、Linux はメモリが足りなければ捨てる。aios は捨てない))。ほかは EINVAL
     let kind = flags & 0xf;
-    // 中身の前の許しを聞くファイル (写すところを決めたあと、開いたファイルを借りずに)
+    // 中身の前の許しを聞くファイル (写すところを決めたあと、開いたファイルを借りずに)。写しもこれを持つ (Vma::file)
     let mut pre: Option<crate::file::FileRef> = None;
     let back = if flags & MAP_ANONYMOUS == 0 {
         let fr = proc::current().files().get(fd as u64).cloned().ok_or(-EBADF)?;
@@ -2268,6 +2268,10 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     if let Some(p) = path {
         m.pt.set_name(va, &p);
     }
+    // 写しが開いたものを持つ (Linux の vm_file: 閉じるのは、fd と写しのどちらも閉じて外したとき)
+    if let Some(fr) = pre {
+        m.pt.set_file(va, fr);
+    }
     if kind == MAP_DROPPABLE {
         m.pt.set_wipe(va);
     }
@@ -2342,13 +2346,13 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
     let m = p.mm();
     // 領域の印 (Linux の vm_flags: これがみな同じ領域だけをまたげる)
     let key = |v: &crate::vm::Vma| (v.prot, v.shared, v.locked, v.onfault, v.wipe, v.droppable, v.dontcopy, v.sealed);
-    let (ino, name, vprot, locked, k0) = {
+    let (ino, name, file, vprot, locked, k0) = {
         let Some((_, v)) = m.pt.find(start) else { return Err(crate::why::inval()) };
         let Backing::File { ino, .. } = &v.back else { return Err(crate::why::inval()) };
         if !v.shared {
             return Err(crate::why::inval());
         }
-        (ino.clone(), v.name.clone(), v.prot, v.locked, key(v))
+        (ino.clone(), v.name.clone(), v.file.clone(), v.prot, v.locked, key(v))
     };
     if let Some(n) = &name {
         crate::security::mmap_file(n, vprot as u64, false, ino.meta().uid)?;
@@ -2368,6 +2372,9 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
     m.pt.map(start, end, vprot, true, back).ok_or(-ENOMEM)?;
     if let Some(n) = name {
         m.pt.set_name(start, &n);
+    }
+    if let Some(f) = file {
+        m.pt.set_file(start, f);
     }
     let populate = flags & MAP_NONBLOCK == 0;
     if locked || populate {
