@@ -219,7 +219,19 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   捨てる) か FOPEN_DIRECT_IO、書くのはそのまま WRITE。READDIR は getdents64 から (Inode::getdents。何か入れば、あとの EIO
   より入れた分を返す)、ioctl は _IOC の大きさで
   (FIONREAD は VFS が)、getxattr / listxattr は大きさのまま (ERANGE もサーバーが)、statfs は STATFS (ほかの人には種類だけ)、
-  access(2) と chdir は ACCESS (F_OK も)。st_blksize はサーバーの答え
+  access(2) と chdir は ACCESS (F_OK も)。st_blksize はサーバーの答え。キャッシュで読むとき、終わりより先まで読むなら、覚えた
+  属性が古ければ GETATTR (FUSE_GETATTR_FH) で大きさを聞きなおす (Linux の fuse_cache_read_iter)。FUSE は S_NOSEC を使わない
+  ので、キャッシュの口で書く・切りつめる・chown のたびに security.capability を大きさ 0 の GETXATTR で聞く (Linux の
+  file_remove_privs。GETXATTR が ENOSYS になるまで。direct_io の口の書きこみは聞かない)
+- mmap (Linux の fuse_file_mmap): FOPEN_DIRECT_IO の口は MAP_SHARED なら ENODEV、MAP_PRIVATE ならキャッシュを捨ててから
+  ページのキャッシュで (Inode::mmap_check)。フォルトは read-around (Linux の filemap_fault: 32 ページのまどをフォルトのページを
+  まん中に、終わりまで。キャッシュにない続きを max_pages / max_read ずつ READ: Inode::fault_read)。MAP_SHARED で書いた
+  ページは、msync(MS_SYNC)、fsync / fdatasync、close (FLUSH の前。FOPEN_NOFLUSH なら書かない)、写しを外したとき (RELEASE
+  の前) に WRITE で書き出す (write_flags は FUSE_WRITE_CACHE、flags と lock_owner は 0、uid / gid / pid は 0 の force の要求:
+  Linux の fuse_writepages。大きさはファイルの終わりまで: Inode::write_page)。書き出したページは書きこみ禁止にもどす
+  (つぎの書きこみでまたフォルト: Linux の page_mkclean)。msync(MS_SYNC) は書き出してから FSYNC (fsync_flags 1)、fsync は
+  FSYNC 0、fdatasync は FSYNC 1 (Inode::fsync_file)。MS_ASYNC は何もしない (Linux も)。read / write は写しと同じページを
+  見る (書き出す前の写しの書きこみも read で見え、write はすぐ写しに)
 - 許し: allow_other がなければ、uid / gid がみなマウントした人のものでないプロセスは EACCES。default_permissions がなければ
   mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。許しを見るとき (Inode::permission) は覚えた属性が古ければ
   GETATTR で聞きなおし、default_permissions で EACCES ならまだ聞きなおしていなければもう 1 度 (Linux の fuse_permission)
@@ -232,8 +244,9 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   として、読んだ人の uid と pid で: Linux の fuse_force_forget)。READDIRPLUS_AUTO なら、はじめから読むときと、前の読みのあとに
   LOOKUP した (見なおしでない) か READDIRPLUS で覚えた名前をはじめて使ったディレクトリだけ (Linux の FUSE_I_ADVISE_RDPLUS と
   FUSE_I_INIT_RDPLUS)
-- ないもの: WRITEBACK_CACHE、mmap の MAP_SHARED、POLL、NOTIFY_STORE / RETRIEVE、POSIX_ACL、fuseblk、fusectl。のこりは
-  doc/todo.json の fuse
+- ないもの: WRITEBACK_CACHE、POLL、NOTIFY_STORE / RETRIEVE、POSIX_ACL、fuseblk、fusectl。MAP_SHARED で書いたページは、
+  ときどきの書き出しと sync(2) では書かない (眠る要求を、表を借りたまま送れないので: 上の msync、fsync、close、外すときだけ)。
+  のこりは doc/todo.json の fuse
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは
@@ -243,7 +256,7 @@ fusermount3 -u (-z で lazy)。root は toybox の umount で (-l で lazy、-f 
 のようなコマンドになる。サーバーが死ねば ENOTCONN で、`fusermount3 -u ~/mcp` で外す (doc/tools.md の
 「MCP のサーバーをファイルに (aios mcp と ~/mcp)」)。
 
-test/fuse.c は root で Linux 7.4-rc5 と 362 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
+test/fuse.c は root で Linux 7.4-rc5 と 416 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
 
 ## マウント
 

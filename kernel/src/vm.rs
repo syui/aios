@@ -101,28 +101,134 @@ fn file_key(ino: &InodeRef, off: usize) -> FileKey {
 /// 写しで書いたページをファイルへ。ファイルシステムのページそのものなら中身はもうある: 終わりの先 (同じページの中) を
 /// 0 にして (Linux の書き出しと同じ: 写しで終わりの先に書いたものはファイルに残らない)、ディスクに書き出す印をつけなおす。
 /// 読んだ写し (own) なら write_at で書く
-fn write_back(key: &FileKey, c: &Cached) {
-    if c.hole {
-        return;
-    }
-    let size = c.ino.meta().size as usize;
-    let off = key.2 * PGSIZE;
-    if off >= size {
-        return;
-    }
-    let n = (size - off).min(PGSIZE);
-    let r = if c.own {
-        let data = unsafe { core::slice::from_raw_parts(c.page, n) };
-        c.ino.write_at(off, data).map(|_| ())
-    } else {
-        if n < PGSIZE {
-            unsafe { core::ptr::write_bytes(c.page.add(n), 0, PGSIZE - n) };
+/// 読んだ写し (own) は write_page で書く (FUSE の WRITE_CACHE の WRITE: 答えを待って眠る)。なので、表を借りたまま書かない:
+/// 書く 1 枚の (鍵、ページ (参照をひとつ足して)、inode) を写してから (WriteJob::of)、表を放して書く (run)
+struct WriteJob {
+    key: FileKey,
+    page: *mut u8,
+    ino: InodeRef,
+    own: bool,
+}
+
+impl WriteJob {
+    fn of(key: &FileKey, c: &Cached) -> Option<WriteJob> {
+        if c.hole {
+            return None;
         }
-        c.ino.page_written(off, false)
-    };
-    if r.is_err() {
-        println!("vm: write back of a shared mapping failed");
+        kalloc::get(c.page);
+        Some(WriteJob { key: *key, page: c.page, ino: c.ino.clone(), own: c.own })
     }
+
+    fn run(self) -> Result<(), i64> {
+        let size = self.ino.meta().size as usize;
+        let off = self.key.2 * PGSIZE;
+        let r = if off >= size {
+            Ok(())
+        } else {
+            let n = (size - off).min(PGSIZE);
+            if self.own {
+                self.ino.write_page(off, unsafe { core::slice::from_raw_parts(self.page, n) })
+            } else {
+                if n < PGSIZE {
+                    unsafe { core::ptr::write_bytes(self.page.add(n), 0, PGSIZE - n) };
+                }
+                self.ino.page_written(off, false)
+            }
+        };
+        if r.is_err() {
+            println!("vm: write back of a shared mapping failed");
+        }
+        kalloc::put(self.page);
+        r
+    }
+}
+
+fn write_back(key: &FileKey) -> Result<(), i64> {
+    match shared_file().get(key).and_then(|c| WriteJob::of(key, c)) {
+        Some(j) => j.run(),
+        None => Ok(()),
+    }
+}
+
+/// ファイル id のページ [first, last] のうち書いたものを、書いていないことにして (どの写しも書きこみ禁止にもどす: 次に
+/// 書けばまたフォルトで印がつく。Linux の clear_page_dirty_for_io と page_mkclean)、書くものを返す
+fn take_dirty(id: (usize, u64), first: usize, last: usize) -> Vec<WriteJob> {
+    let mut jobs = Vec::new();
+    for (k, c) in shared_file().range_mut((id.0, id.1, first)..=(id.0, id.1, last)) {
+        if !c.dirty {
+            continue;
+        }
+        let Some(j) = WriteJob::of(k, c) else { continue };
+        c.dirty = false;
+        jobs.push(j);
+    }
+    if !jobs.is_empty() {
+        crate::proc::each_pagetable(|pt| pt.wrprotect_file_range(id, first, last));
+    }
+    jobs
+}
+
+/// 書くものを書く (しくじったものは、まだ書いていない印にもどす: aios がえらんだちがい fsync-error-sticky と同じく、
+/// 次にまた書く)。はじめのエラー
+fn run_jobs(jobs: Vec<WriteJob>) -> Result<(), i64> {
+    let mut err = None;
+    for j in jobs {
+        let (key, page) = (j.key, j.page);
+        if let Err(e) = j.run() {
+            err.get_or_insert(e);
+            if let Some(c) = shared_file().get_mut(&key).filter(|c| c.page == page) {
+                c.dirty = true;
+            }
+        }
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// ファイル id の、写し (MAP_SHARED) で書いたページをみな書き出す (Linux の write_inode_now: FUSE の close の FLUSH と
+/// fsync の前)
+pub fn write_back_file(id: (usize, u64)) -> Result<(), i64> {
+    run_jobs(take_dirty(id, 0, usize::MAX))
+}
+
+/// msync の前半 (PageTable::msync) が集めたもの: 書き出す (ファイル, はじめのページ, 終わりのページ)、fsync するファイル
+pub struct Msync {
+    ranges: Vec<((usize, u64), usize, usize)>,
+    inos: Vec<InodeRef>,
+    gap: bool,
+    einval: bool,
+}
+
+/// msync の後半: 書いたページを書き出し、ファイルを fsync (datasync: Linux の msync は vfs_fsync_range(.., 1))。書けな
+/// ければそのエラー (Linux も vfs_fsync_range のエラーを先に。aios は書けるまで毎回: fsync-error-sticky)、それから EINVAL、
+/// すきまの ENOMEM
+pub fn msync_finish(m: Msync) -> Result<(), i64> {
+    let mut serr = None;
+    for (id, first, last) in m.ranges {
+        if let Err(e) = run_jobs(take_dirty(id, first, last)) {
+            serr.get_or_insert(e);
+        }
+    }
+    for i in m.inos {
+        if let Err(e) = i.fsync_file(true).unwrap_or_else(|| i.sync()) {
+            serr.get_or_insert(e);
+        }
+    }
+    if let Some(e) = serr {
+        Err(e)
+    } else if m.einval {
+        Err(-22)
+    } else if m.gap {
+        Err(-12)
+    } else {
+        Ok(())
+    }
+}
+
+/// 読んだ写し (own: ページで持たないファイルシステム) のページ index があれば、そのページで f を呼ぶ (眠らないこと)。
+/// FUSE の read と write が写しと同じページを見るように (Linux はページキャッシュが 1 つ)
+pub fn with_own_page<R>(id: (usize, u64), index: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+    let c = shared_file().get(&(id.0, id.1, index)).filter(|c| c.own && !c.hole)?;
+    Some(f(unsafe { core::slice::from_raw_parts_mut(c.page, PGSIZE) }))
 }
 
 /// 新しく写すとき (mmap): ファイルの off から len を写し、そこに終わりのページがあって写しの表にあれば、終わりの先
@@ -951,7 +1057,7 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, exec: bool) -> Option<Option<*
             let size = ver.1 as usize;
             if foff < size {
                 let buf = unsafe { core::slice::from_raw_parts_mut(page, (size - foff).min(PGSIZE)) };
-                if ino.read_at(foff, buf).is_err() {
+                if ino.fault_read(foff, buf).is_err() {
                     kalloc::free(page);
                     return None;
                 }
@@ -1052,7 +1158,7 @@ fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, exec: bool) -> Result
             let size = ino.meta().size as usize;
             if foff < size {
                 let buf = unsafe { core::slice::from_raw_parts_mut(page, (size - foff).min(PGSIZE)) };
-                if ino.read_at(foff, buf).is_err() {
+                if ino.fault_read(foff, buf).is_err() {
                     kalloc::free(page);
                     return Err(FaultErr::Bus);
                 }
@@ -1080,20 +1186,23 @@ pub fn shared_stats() -> (usize, usize) {
     (m.len(), m.values().filter(|c| c.dirty).count())
 }
 
-/// 書いたページをファイルに書き戻す (sync)。印はそのまま (まだ書けるように写っているかもしれない)
+/// 書いたページをファイルに書き戻す (sync)。印はそのまま (まだ書けるように写っているかもしれない)。書くのに眠るもの
+/// (FUSE) はしない (ここは眠れないところからも呼ばれる。msync、fsync、close、munmap で書く)
 pub fn sync_shared() {
-    for (k, c) in shared_file().iter().filter(|(_, c)| c.dirty) {
-        write_back(k, c);
+    let jobs: Vec<WriteJob> = shared_file().iter().filter(|(_, c)| c.dirty && !(c.own && c.ino.sleeps())).filter_map(|(k, c)| WriteJob::of(k, c)).collect();
+    for j in jobs {
+        let _ = j.run();
     }
 }
 
 /// keys のページを書き戻し、もうだれも写していないものは捨てる
 fn release_shared(keys: &[FileKey]) {
     for k in keys {
-        let Some(c) = shared_file().get(k) else { continue };
-        if c.dirty {
-            write_back(k, c);
+        if shared_file().get(k).is_some_and(|c| c.dirty) {
+            let _ = write_back(k);
         }
+        // 書くあいだに (FUSE は眠る) 表が変わったかもしれない
+        let Some(c) = shared_file().get(k) else { continue };
         // 表のほかに持っているのは、ファイルシステム (そのページそのものなら) と、ページキャッシュ (同じページを入れていれば)
         let mut others = 1u16;
         if !c.hole && !c.own {
@@ -2092,18 +2201,16 @@ impl PageTable {
         ranges
     }
 
-    /// msync: 範囲の書いたページをファイルへ (書き出す印をつけなおす)。sync なら MS_SYNC: そのファイルをディスクへ。
-    /// 領域のないところがまじっていれば Err (ENOMEM。写っているところはしてから: Linux と同じ)
-    /// 写したファイルを書き出す (sync なら MS_SYNC: ファイルも)。すきまがあれば ENOMEM、MS_SYNC で共有のカーネルのページ
-    /// (フレームバッファ、音、TCP: Linux では fsync のないファイル) にあたれば EINVAL (Linux の vfs_fsync_range)
-    pub fn msync(&self, start: usize, end: usize, sync: bool) -> Result<(), i64> {
-        let mut gap = false;
-        let mut einval = false;
-        let mut inos: Vec<InodeRef> = Vec::new();
+    /// msync の前半 (表を借りて): 範囲の写したファイルの、書いたページを書いていないことにして書くもの (Msync) を集める。
+    /// MS_SYNC のときだけ (Linux も MS_ASYNC では何もしない: 書き出しはふだんの sync で)。後半は msync_finish (表を
+    /// 放して: FUSE は答えを待って眠る)。すきまがあれば ENOMEM、MS_SYNC で共有のカーネルのページ (フレームバッファ、音、
+    /// TCP: Linux では fsync のないファイル) にあたれば EINVAL (Linux の vfs_fsync_range)
+    pub fn msync(&self, start: usize, end: usize, sync: bool) -> Msync {
+        let mut m = Msync { ranges: Vec::new(), inos: Vec::new(), gap: false, einval: false };
         let mut va = start;
         while va < end {
             let Some((s, v)) = self.find(va) else {
-                gap = true;
+                m.gap = true;
                 match self.vmas.range(va..end).next() {
                     Some((&n, _)) => {
                         va = n;
@@ -2113,40 +2220,57 @@ impl PageTable {
                 }
             };
             if sync && v.shared && matches!(v.back, Backing::Pages { .. }) {
-                einval = true;
+                m.einval = true;
                 break;
             }
-            if v.shared && let Backing::File { ino, off, .. } = &v.back {
-                let mut p = va;
-                while p < v.end.min(end) {
-                    let k = file_key(ino, off + (p - s));
-                    if let Some(c) = shared_file().get(&k).filter(|c| c.dirty) {
-                        write_back(&k, c);
-                    }
-                    p += PGSIZE;
-                }
-                if sync && !inos.iter().any(|i| i.id() == ino.id()) {
-                    inos.push(ino.clone());
+            if sync && v.shared && let Backing::File { ino, off, .. } = &v.back {
+                let first = (off + (va - s)) / PGSIZE;
+                let last = (off + (v.end.min(end) - s) - 1) / PGSIZE;
+                m.ranges.push((ino.id(), first, last));
+                // fsync はその写しの開いたもので (FUSE の FSYNC の fh)
+                if !m.inos.iter().any(|i| alloc::rc::Rc::ptr_eq(i, ino)) {
+                    m.inos.push(ino.clone());
                 }
             }
             va = v.end;
         }
-        // ディスクへ書けなければそのエラー (Linux の msync も vfs_fsync_range のエラーを先に。aios は書けるまで毎回:
-        // fsync-error-sticky)
-        let mut serr = None;
-        for i in inos {
-            if let Err(e) = i.sync() {
-                serr.get_or_insert(e);
+        m
+    }
+
+    /// ファイル id のページ [first, last] を共有で写しているところを、書きこみ禁止にもどす (take_dirty: 書き出したページ
+    /// にまた書けばフォルトで印がつく。Linux の page_mkclean)。take_dirty から、すべてのアドレス空間に
+    fn wrprotect_file_range(&mut self, id: (usize, u64), first: usize, last: usize) {
+        let _m = self.mutating();
+        let mut ranges = Vec::new();
+        for (&s, v) in &self.vmas {
+            if v.shared
+                && let Backing::File { ino, off, .. } = &v.back
+                && ino.id() == id
+            {
+                let lo = s + (first.saturating_mul(PGSIZE)).saturating_sub(*off);
+                let hi = match last.checked_add(1).and_then(|l| l.checked_mul(PGSIZE)) {
+                    Some(e) if e > *off => s.saturating_add(e - off),
+                    Some(_) => s,
+                    None => v.end,
+                };
+                let (lo, hi) = (lo.max(s), hi.min(v.end));
+                if lo < hi {
+                    ranges.push((lo, hi));
+                }
             }
         }
-        if let Some(e) = serr {
-            Err(e)
-        } else if einval {
-            Err(-22)
-        } else if gap {
-            Err(-12)
-        } else {
-            Ok(())
+        let mut vas = Vec::new();
+        for (lo, hi) in ranges {
+            self.each_entry(lo, hi, |va, pte| unsafe {
+                if *pte & PTE_VALID != 0 && *pte & PTE_RDONLY == 0 {
+                    *pte |= PTE_RDONLY;
+                    vas.push(va);
+                }
+            });
+        }
+        if !vas.is_empty() {
+            fence(Ordering::SeqCst);
+            flush_pages_in(self.root_pa(), &vas);
         }
     }
 
@@ -3074,6 +3198,11 @@ impl PageTable {
             let c = shared_file().get_mut(&key).ok_or(FaultErr::NoMem)?;
             if wr {
                 c.dirty = true;
+                // 読んだ写しは、書いた写しの開いたもので書き出す (FUSE の WRITE の fh: Linux の fuse_write_file_get は、
+                // 書けるように共有で写した口)
+                if c.own && !alloc::rc::Rc::ptr_eq(&c.ino, ino) {
+                    c.ino = ino.clone();
+                }
             }
             let p = if c.dirty { prot } else { ro(prot) };
             unsafe { *pte = make_pte(v2p(page as usize) as u64, p, false) };

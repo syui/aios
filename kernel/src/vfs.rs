@@ -126,6 +126,26 @@ pub trait Inode {
     fn page_written(&self, _foff: usize, _touch: bool) -> Result<(), i64> {
         Ok(())
     }
+    /// mmap で写す前に (Linux の f_op->mmap でファイルシステムが断るところ: FUSE の FOPEN_DIRECT_IO の口の MAP_SHARED は
+    /// ENODEV)。shared は MAP_SHARED
+    fn mmap_check(&self, _shared: bool) -> Result<(), i64> {
+        Ok(())
+    }
+    /// ページで持たないもの (page_frame が ENODEV) を写したところのフォルトで読む (Linux の filemap_fault の read-around:
+    /// FUSE は FOPEN_DIRECT_IO の口でもページのキャッシュに)。既定は read_at
+    fn fault_read(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        self.read_at(off, buf)
+    }
+    /// ページで持たないものの、写し (MAP_SHARED) で書いたページを書き出す (Linux の writepages: FUSE は WRITE_CACHE の
+    /// WRITE を、だれでもないものとして)。既定は write_at
+    fn write_page(&self, off: usize, buf: &[u8]) -> Result<(), i64> {
+        self.write_at(off, buf).map(|_| ())
+    }
+    /// fsync / fdatasync / msync (MS_SYNC) を、ファイルシステムがファイルごとに受ける (FUSE: 写しで書いたページを書き
+    /// 出してから FSYNC)。None なら受けない (aios はみなを書く: sysfile::sync_file)
+    fn fsync_file(&self, _datasync: bool) -> Option<Result<(), i64>> {
+        None
+    }
     // [lockless]
     fn page_cacheable(&self) -> bool {
         false
@@ -503,7 +523,15 @@ pub fn drop_privs(ino: &InodeRef) -> Result<(), i64> {
 /// ファイルの capability (security.capability) を消す (Linux の cap_inode_killpriv: 書く、切りつめる、chown で)
 pub fn kill_fcaps(ino: &InodeRef) -> Result<(), i64> {
     const ENODATA: i64 = 61;
-    if ino.may_have_xattrs() && ino.getxattr(crate::cred::FCAPS).is_ok() {
+    if !ino.may_have_xattrs() {
+        return Ok(());
+    }
+    // あるかは大きさだけ聞く (Linux の cap_inode_need_killpriv: __vfs_getxattr(..., NULL, 0) > 0)
+    let has = match ino.getxattr_sized(crate::cred::FCAPS, 0) {
+        Some(r) => matches!(r, Ok((n, _)) if n > 0),
+        None => ino.getxattr(crate::cred::FCAPS).is_ok(),
+    };
+    if has {
         match ino.setxattr(crate::cred::FCAPS, None, 0) {
             Ok(()) => {}
             Err(e) if e == -ENODATA => {}

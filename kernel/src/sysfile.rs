@@ -634,12 +634,14 @@ fn write_sync(f: &FileRef, flags: u32, done: usize) -> Result<(), i64> {
     if done == 0 || flags & SYNC_LATER != 0 {
         return Ok(());
     }
-    let dsync = {
+    // O_SYNC は __O_SYNC (0o4000000) と O_DSYNC。RWF_SYNC か O_SYNC ならデータだけでなく (Linux の IOCB_SYNC: fsync の
+    // datasync が 0)
+    let (dsync, full) = {
         let b = f.borrow();
-        b.flags & O_DSYNC != 0 && matches!(b.kind, Kind::Inode(..))
+        (b.flags & O_DSYNC != 0 && matches!(b.kind, Kind::Inode(..)), b.flags & 0o4000000 != 0)
     };
     if flags & (RWF_DSYNC | RWF_SYNC) != 0 || dsync {
-        sync_file(f)?;
+        sync_file(f, Some(!(full || flags & RWF_SYNC != 0)))?;
     }
     Ok(())
 }
@@ -889,7 +891,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
 /// fsync / fdatasync / syncfs (fs): 書き残しをみな書く (aios はファイルごとに分けない)。Linux と同じく、
 /// fd がない (O_PATH も) なら EBADF、fsync のできないもの (パイプ、端末、ソケット、/dev/null など) は EINVAL
 /// (syncfs はそのファイルシステムを書くだけなので、よい)
-pub fn fsync(fd: u64, fs: bool) -> R {
+pub fn fsync(fd: u64, fs: bool, datasync: bool) -> R {
     let f = file_of(fd)?;
     {
         let b = f.borrow();
@@ -900,19 +902,26 @@ pub fn fsync(fd: u64, fs: bool) -> R {
             return Err(crate::why::inval());
         }
     }
-    // syncfs も同じ (Linux の f_sb_err は 1 度だけ)
-    sync_file(&f).map(|_| 0)
+    // syncfs も同じ (Linux の f_sb_err は 1 度だけ)。fsync と fdatasync はファイルごとにも (FUSE の FSYNC)
+    sync_file(&f, (!fs).then_some(datasync)).map(|_| 0)
 }
 
 /// みなを書いて待ち (vfs::sync_all_wait)、f のファイルシステムの書き出しがしくじっていればそのエラー。aios がえらんだ
-/// ちがい (fsync-error-sticky): 書けなかったページはのこるので、書けるまで毎回エラーを返す (vfs::sync_error)
-fn sync_file(f: &FileRef) -> Result<(), i64> {
+/// ちがい (fsync-error-sticky): 書けなかったページはのこるので、書けるまで毎回エラーを返す (vfs::sync_error)。
+/// file が Some(datasync) なら、ファイルごとに受けるファイルシステム (FUSE: Inode::fsync_file) にも (Linux の
+/// f_op->fsync。sync_file_range と syncfs はしない)
+fn sync_file(f: &FileRef, file: Option<bool>) -> Result<(), i64> {
     let errs = vfs::sync_all_wait();
     let ino = match &f.borrow().kind {
         Kind::Inode(i, _) => Some(i.clone()),
         _ => None,
     };
-    ino.map_or(Ok(()), |i| vfs::sync_error(&i, &errs))
+    let Some(i) = ino else { return Ok(()) };
+    vfs::sync_error(&i, &errs)?;
+    match file.and_then(|d| i.fsync_file(d)) {
+        Some(r) => r,
+        None => Ok(()),
+    }
 }
 
 /// sync_file_range(fd, offset, nbytes, flags) (Linux の fs/sync.c)。書き出しを頼む (SYNC_FILE_RANGE_WRITE) なら、aios は
@@ -938,7 +947,7 @@ pub fn sync_file_range(fd: u64, off: i64, n: i64, flags: u64) -> R {
         return Err(-ESPIPE);
     }
     if flags & WRITE != 0 {
-        sync_file(&f)?;
+        sync_file(&f, None)?;
     }
     Ok(0)
 }

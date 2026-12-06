@@ -606,7 +606,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             let _ = crate::vfs::sync_all_wait();
             Ok(0)
         }
-        FSYNC | FDATASYNC | SYNCFS => sysfile::fsync(a[0], nr == SYNCFS),
+        FSYNC | FDATASYNC | SYNCFS => sysfile::fsync(a[0], nr == SYNCFS, nr == FDATASYNC),
         SYNC_FILE_RANGE => sysfile::sync_file_range(a[0], a[1] as i64, a[2] as i64, a[3] as u32 as u64),
         CLOSE => sysfile::close(a[0]),
         PIPE2 => sysfile::pipe2(a[0] as usize, a[1]),
@@ -2264,6 +2264,12 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     if !may_map(va, len, prot & PROT_WRITE != 0 && !shared) {
         return Err(-ENOMEM);
     }
+    // ファイルシステムが断る写しかた (Linux の mmap_region の f_op->mmap: FUSE の FOPEN_DIRECT_IO の MAP_SHARED は ENODEV)
+    if let Some(fr) = &pre
+        && let crate::file::Kind::Inode(ino, _) = &fr.borrow().kind
+    {
+        ino.mmap_check(shared)?;
+    }
     m.pt.map(va, va + len, prot_bits(prot), shared, back).ok_or(-ENOMEM)?;
     if let Some(p) = path {
         m.pt.set_name(va, &p);
@@ -2488,7 +2494,8 @@ fn sys_msync(addr: usize, len: usize, flags: u64) -> R {
     if end == addr {
         return Ok(0);
     }
-    proc::current().pt().msync(addr, end, flags & MS_SYNC != 0).map(|_| 0)
+    let m = proc::current().pt().msync(addr, end, flags & MS_SYNC != 0);
+    crate::vm::msync_finish(m).map(|_| 0)
 }
 
 fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {

@@ -8,7 +8,8 @@
 //   根を stat する前に通る (属性を聞きなおす)、FORGET / BATCH_FORGET (nodeid ごとに、知らせた数が返るか。
 //   /proc/sys/vm/drop_caches の 2 で使われていないものを捨てる。umount では返らない)、O_CREAT の CREATE (ENOSYS なら
 //   MKNOD と OPEN)、答えないサーバーの umount -f (MNT_FORCE でつながりを切る)、READDIRPLUS (覚えた名前と知らせた数、
-//   覚えられないものの FORGET、READDIRPLUS_AUTO でいつ使うか)
+//   覚えられないものの FORGET、READDIRPLUS_AUTO でいつ使うか)、mmap (MAP_PRIVATE、FOPEN_DIRECT_IO、MAP_SHARED で書いて
+//   WRITE で書き出す: msync、fsync と fdatasync の FSYNC、close の FLUSH、munmap。read / write と同じページ)
 // 出すのは、それぞれのシステムコールの答えと、サーバーが受けとった要求 (受けとった順)。引数はマウントするところを
 // 作るディレクトリ
 #define _GNU_SOURCE
@@ -86,6 +87,19 @@ struct read_in {
     uint32_t size, read_flags;
     uint64_t lock_owner;
     uint32_t flags, padding;
+};
+struct write_in {
+    uint64_t fh, offset;
+    uint32_t size, write_flags;
+    uint64_t lock_owner;
+    uint32_t flags, padding;
+};
+struct write_out {
+    uint32_t size, padding;
+};
+struct fsync_in {
+    uint64_t fh;
+    uint32_t fsync_flags, padding;
 };
 struct release_in {
     uint64_t fh;
@@ -229,6 +243,8 @@ struct node {
     int open_err;
 };
 static char big[20000];
+// mmap の段で、MAP_SHARED の写しから書き出される (WRITE) もの
+static char mapw[4096] = "mapped data\n";
 static struct node nodes[] = {
     {1, 0, "", 040755, NULL, 0, 100, 0, 0},
     {2, 1, "hello", 0100644, "hello, fuse\n", 12, 100, 0, 0},
@@ -239,10 +255,11 @@ static struct node nodes[] = {
     {7, 1, "eio", 0100644, "", 0, 100, 0, -EIO},
     {8, 1, "vol", 0100644, "v\n", 2, 0, 0, 0},
     {9, 1, "keep", 0100644, "kept\n", 5, 100, FOPEN_KEEP_CACHE, 0},
-    // CREATE と MKNOD で作るもの (10 から)
+    {10, 1, "mapw", 0100644, mapw, 12, 100, 0, 0},
+    // CREATE と MKNOD で作るもの (11 から)
     {0}, {0}, {0}, {0},
 };
-static int nnodes = 9;
+static int nnodes = 10;
 #define NNODES nnodes
 
 static struct node *node_of(uint64_t id) {
@@ -409,6 +426,30 @@ static int serve_one(char *buf, ssize_t n) {
         if (r->offset < nd->size)
             len = nd->size - r->offset < r->size ? nd->size - r->offset : r->size;
         reply(h->unique, 0, nd->data + (len ? r->offset : 0), len);
+        return 0;
+    }
+    case WRITE: {
+        // mapw だけ書ける (中身は改行の前まで出す)
+        struct write_in *w = arg;
+        const char *d = (const char *)(w + 1);
+        int show_len = 0;
+        while (show_len < (int)w->size && show_len < 40 && d[show_len] != '\n')
+            show_len++;
+        logf_("WRITE %llu fh %llu off %llu size %u write_flags %#x flags %#x (%s) %.*s", (unsigned long long)h->nodeid,
+              (unsigned long long)w->fh, (unsigned long long)w->offset, w->size, w->write_flags, w->flags, whom(h), show_len, d);
+        if (!nd || nd->data != mapw || w->offset + w->size > sizeof mapw)
+            return reply(h->unique, -EACCES, NULL, 0), 0;
+        memcpy(mapw + w->offset, d, w->size);
+        if (w->offset + w->size > nd->size)
+            nd->size = w->offset + w->size;
+        struct write_out o = {w->size, 0};
+        reply(h->unique, 0, &o, sizeof o);
+        return 0;
+    }
+    case FSYNC: {
+        struct fsync_in *f = arg;
+        logf_("FSYNC %llu fh %llu fsync_flags %u (%s)", (unsigned long long)h->nodeid, (unsigned long long)f->fh, f->fsync_flags, whom(h));
+        reply(h->unique, 0, NULL, 0);
         return 0;
     }
     case READDIR:
@@ -1052,6 +1093,76 @@ int main(int argc, char **argv) {
     printf("unlink hello: %s\n", err(unlink(at("hello"))));
     printf("chmod hello: %s\n", err(chmod(at("hello"), 0600)));
     show();
+
+    printf("== mmap\n");
+    {
+        // MAP_PRIVATE で読む (ページキャッシュに READ)。fd を閉じても読める
+        int a = open(at("hello"), O_RDONLY);
+        char *p = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, a, 0);
+        printf("mmap hello private: %s\n", p == MAP_FAILED ? err(-1) : "ok");
+        close(a);
+        if (p != MAP_FAILED) {
+            printf("  read %.11s, past the end %d\n", p, p[100]);
+            munmap(p, 4096);
+        }
+        show();
+        // FOPEN_DIRECT_IO のもの: MAP_PRIVATE は写せ (ページキャッシュで)、MAP_SHARED は ENODEV (DIRECT_IO_ALLOW_MMAP なし)
+        int b = open(at("big"), O_RDONLY);
+        p = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, b, 4096);
+        printf("mmap big private: %s\n", p == MAP_FAILED ? err(-1) : "ok");
+        if (p != MAP_FAILED) {
+            printf("  read %.4s %.4s\n", p, p + 4096);
+            munmap(p, 8192);
+        }
+        void *q = mmap(NULL, 4096, PROT_READ, MAP_SHARED, b, 0);
+        printf("mmap big shared: %s\n", q == MAP_FAILED ? err(-1) : "ok");
+        if (q != MAP_FAILED)
+            munmap(q, 4096);
+        close(b);
+        show();
+        // MAP_SHARED で書く: msync で書き出す (WRITE_CACHE の WRITE、ファイルの終わりまで。それから FSYNC)。fd を閉じると
+        // FLUSH。写しを外すと書き出してから RELEASE
+        int c = open(at("mapw"), O_RDWR);
+        p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, c, 0);
+        printf("mmap mapw shared: %s\n", p == MAP_FAILED ? err(-1) : "ok");
+        if (p != MAP_FAILED) {
+            printf("  read %.11s\n", p);
+            memcpy(p, "MAPPED", 6);
+            p[40] = 'x';
+            show();
+            // read と写しは同じページ: 書き出す前でも read に見え、write は写しに見える
+            char rb[16] = "";
+            printf("pread while dirty: %s %.11s\n", err(pread(c, rb, 11, 0)), rb);
+            show();
+            printf("msync: %s\n", err(msync(p, 4096, MS_SYNC)));
+            show();
+            printf("msync clean: %s\n", err(msync(p, 4096, MS_SYNC)));
+            show();
+            printf("pwrite: %s\n", err(pwrite(c, "w", 1, 1)));
+            printf("  mapping now %.11s\n", p);
+            show();
+            // fsync と fdatasync: 書いたページを書き出してから FSYNC (fsync_flags 0 と 1)
+            p[2] = 'p';
+            printf("fsync: %s\n", err(fsync(c)));
+            show();
+            printf("fdatasync: %s\n", err(fdatasync(c)));
+            show();
+            // 書いたまま閉じる: FLUSH の前に書き出す
+            p[3] = 'Q';
+            printf("close fd: %s\n", err(close(c)));
+            show();
+            p[6] = '!';
+            printf("munmap: %s\n", err(munmap(p, 4096)));
+            show();
+        } else
+            close(c);
+        readall("mapw", 100, 1);
+        show();
+        int r = open(at("mapw"), O_RDONLY);
+        printf("mmap shared write on rdonly: %s\n", mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, r, 0) == MAP_FAILED ? err(-1) : "ok");
+        close(r);
+        show();
+    }
 
     printf("== other user\n");
     {

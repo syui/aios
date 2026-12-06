@@ -19,12 +19,14 @@
 //   たびに FLUSH (その答えが close の答え)
 // - 読む: FOPEN_DIRECT_IO なら頼まれた大きさで、ほかはページ (4096) でキャッシュ (開くとき FOPEN_KEEP_CACHE でなければ
 //   捨てる)。書く: そのまま WRITE (キャッシュのそのところは捨てる)
+// - mmap: FOPEN_DIRECT_IO の MAP_SHARED は ENODEV。フォルトは read-around (Node::fault_read)、MAP_SHARED で書いたページは
+//   msync / fsync / close / 外すときに FUSE_WRITE_CACHE の WRITE で書き出す (Node::write_cache_page)
 // - allow_other がなければ、マウントした人 (user_id / group_id) のほかは EACCES。default_permissions がなければ mode を
 //   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)。umount -f (MNT_FORCE) は外せるかを見る前に切る
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (WRITEBACK_CACHE、POSIX_ACL、SPLICE、
-// passthrough ... はなし)。mmap は写せない (ENODEV)
+// passthrough ... はなし)。MAP_SHARED で書いたページは、ときどきの書き出しと sync(2) では書かない
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -92,6 +94,10 @@ const WRITE: u32 = 16;
 const STATFS: u32 = 17;
 const RELEASE: u32 = 18;
 const FSYNC: u32 = 20;
+/// WRITE の write_flags: ページのキャッシュ (写し) からの書き出し (Linux の FUSE_WRITE_CACHE)
+const WRITE_CACHE: u32 = 1;
+/// FSYNC の fsync_flags: fdatasync (Linux の FUSE_FSYNC_FDATASYNC)
+const FSYNC_FDATASYNC: u32 = 1;
 const SETXATTR: u32 = 21;
 const GETXATTR: u32 = 22;
 const LISTXATTR: u32 = 23;
@@ -1396,14 +1402,56 @@ impl Node {
                     return if pos > off { Ok(pos - off) } else { Err(e) };
                 }
             }
-            let st = self.st.borrow();
-            let Some(page) = st.pages.get(&pg) else { break };
             let at = pos % PAGE;
             let n = (PAGE - at).min(end - pos);
-            buf[pos - off..pos - off + n].copy_from_slice(&page[at..at + n]);
+            // 共有で写しているページがあれば、そちら (写しで書いて、まだ書き出していないものも見える: Linux はページの
+            // キャッシュが 1 つ)
+            let dst = &mut buf[pos - off..pos - off + n];
+            if crate::vm::with_own_page(self.id(), pg as usize, |p| dst.copy_from_slice(&p[at..at + n])).is_none() {
+                let st = self.st.borrow();
+                let Some(page) = st.pages.get(&pg) else { break };
+                dst.copy_from_slice(&page[at..at + n]);
+            }
             pos += n;
         }
         Ok(pos - off)
+    }
+
+    /// 写したところのフォルトで読む (Linux の filemap_fault の read-around: ra_pages のまどを、フォルトのページを
+    /// まん中にして、ファイルの終わりまで。キャッシュにない続きを max_pages と max_read ずつ READ)。FOPEN_DIRECT_IO の
+    /// 口でもページのキャッシュで (Linux の fuse_file_mmap の MAP_PRIVATE は generic_file_mmap)
+    fn fault_read(&self, fh: u64, flags: u32, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        let size = self.meta().size as usize;
+        if off >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let pg = (off / PAGE) as u64;
+        if !self.st.borrow().pages.contains_key(&pg) {
+            let ra = (READAHEAD / PAGE) as u64;
+            let last = ((size - 1) / PAGE) as u64;
+            let (max_read, _, max_pages) = self.conn.limits();
+            let most = (max_read / PAGE).min(max_pages).max(1) as u64;
+            let mut i = pg.saturating_sub(ra / 2);
+            let end = (i + ra - 1).min(last);
+            while i <= end {
+                if self.st.borrow().pages.contains_key(&i) {
+                    i += 1;
+                    continue;
+                }
+                let mut n = 1;
+                while n < most && i + n <= end && !self.st.borrow().pages.contains_key(&(i + n)) {
+                    n += 1;
+                }
+                // 先読みのしくじりは見ない (フォルトのページのものだけ)
+                if let Err(e) = self.read_pages(fh, flags, i, n)
+                    && (i..i + n).contains(&pg)
+                {
+                    return Err(e);
+                }
+                i += n;
+            }
+        }
+        self.cached_read(fh, flags, off, buf)
     }
 
     fn fill(&self, fh: u64, flags: u32, pg: u64) -> Result<(), i64> {
@@ -1415,6 +1463,11 @@ impl Node {
         while n < most && pg + n <= last as u64 && !self.st.borrow().pages.contains_key(&(pg + n)) {
             n += 1;
         }
+        self.read_pages(fh, flags, pg, n)
+    }
+
+    /// ページ pg から n ページを 1 つの READ で読んで、キャッシュに
+    fn read_pages(&self, fh: u64, flags: u32, pg: u64, n: u64) -> Result<(), i64> {
         let o = self.read_req(fh, flags, pg as usize * PAGE, n as usize * PAGE)?;
         let mut st = self.st.borrow_mut();
         for i in 0..n as usize {
@@ -1475,6 +1528,14 @@ impl Node {
                 break;
             }
         }
+        // 共有で写しているページにも書いたものを (Linux はページのキャッシュに写してから WRITE: 写しにすぐ見える)
+        let mut pos = off;
+        while pos < off + done {
+            let (pg, at) = (pos / PAGE, pos % PAGE);
+            let n = (PAGE - at).min(off + done - pos);
+            crate::vm::with_own_page(self.id(), pg, |p| p[at..at + n].copy_from_slice(&buf[pos - off..pos - off + n]));
+            pos += n;
+        }
         // 書いたところのキャッシュを捨て、大きさを足して、属性は聞きなおす (Linux の fuse_write_update_attr)
         let mut st = self.st.borrow_mut();
         let (first, last) = ((off / PAGE) as u64, ((off + done.max(1) - 1) / PAGE) as u64);
@@ -1484,6 +1545,29 @@ impl Node {
         }
         st.attr_until = 0;
         Ok(done)
+    }
+
+    /// 写しで書いたページを書き出す (Linux の fuse_writepages: WRITE_CACHE の WRITE を、待たずに答えを待つ force と、
+    /// だれでもない (uid、gid、pid が 0) nocreds で。flags と lock_owner は 0)。キャッシュのページも同じ中身に。書いた
+    /// あとは更新時刻が変わったかもしれないので、属性は聞きなおす (Linux の fuse_writepage_end)
+    fn write_cache_page(&self, fh: u64, off: usize, buf: &[u8]) -> Result<(), i64> {
+        let mut a = Vec::with_capacity(40);
+        put64(&mut a, fh);
+        put64(&mut a, off as u64);
+        put32(&mut a, buf.len() as u32);
+        put32(&mut a, WRITE_CACHE);
+        put64(&mut a, 0);
+        put32(&mut a, 0);
+        put32(&mut a, 0);
+        self.conn.request(WRITE, self.nodeid, &[&a, buf], 8, false, How::NoCreds)?;
+        let mut st = self.st.borrow_mut();
+        if let Some(p) = st.pages.get_mut(&((off / PAGE) as u64)) {
+            let at = off % PAGE;
+            let n = buf.len().min(PAGE - at);
+            p[at..at + n].copy_from_slice(&buf[..n]);
+        }
+        st.attr_until = 0;
+        Ok(())
     }
 
     /// READDIR を 1 回 (Linux の fuse_readdir_uncached: 入れ物の大きさは 4096 から max_pages まで)。linux_dirent64 を
@@ -1602,8 +1686,13 @@ impl Node {
         if result < 0 { Err(result) } else { Ok(result) }
     }
 
+    /// close のたび (Linux の fuse_flush): FOPEN_NOFLUSH でなければ、写しで書いたページを書き出してから FLUSH
     fn flush_fh(&self, fh: u64, open_flags: u32) -> Result<(), i64> {
-        if open_flags & FOPEN_NOFLUSH != 0 || !self.conn.has(NO_FLUSH) {
+        if open_flags & FOPEN_NOFLUSH != 0 {
+            return Ok(());
+        }
+        crate::vm::write_back_file(self.id())?;
+        if !self.conn.has(NO_FLUSH) {
             return Ok(());
         }
         let mut a = Vec::with_capacity(24);
@@ -1620,13 +1709,13 @@ impl Node {
         }
     }
 
-    fn fsync_fh(&self, fh: u64, dir: bool) -> Result<(), i64> {
+    fn fsync_fh(&self, fh: u64, dir: bool, datasync: bool) -> Result<(), i64> {
         if dir || !self.conn.has(NO_FSYNC) {
             return Ok(());
         }
         let mut a = Vec::with_capacity(16);
         put64(&mut a, fh);
-        put32(&mut a, 0);
+        put32(&mut a, if datasync { FSYNC_FDATASYNC } else { 0 });
         put32(&mut a, 0);
         match self.conn.request(FSYNC, self.nodeid, &[&a], 0, false, How::Normal) {
             Err(e) if e == -ENOSYS => {
@@ -1665,6 +1754,11 @@ impl Inode for Node {
     }
     fn getattr(&self) -> Result<(), i64> {
         self.refresh(None)
+    }
+    /// FUSE は S_NOSEC を使わない (Linux の fuse_fill_super_common が SB_NOSEC を外す): 書く、切りつめる、chown の
+    /// たびに security.capability を聞く (GETXATTR が ENOSYS になるまで)
+    fn may_have_xattrs(&self) -> bool {
+        self.conn.has(NO_GETXATTR)
     }
     fn blksize(&self) -> u32 {
         match self.st.borrow().blksize {
@@ -2083,10 +2177,13 @@ impl Inode for Handle {
             return Err(-vfs::EISDIR);
         }
         if self.open_flags & FOPEN_DIRECT_IO != 0 {
-            self.node.direct_read(self.fh, self.flags, off, buf)
-        } else {
-            self.node.cached_read(self.fh, self.flags, off, buf)
+            return self.node.direct_read(self.fh, self.flags, off, buf);
         }
+        // ファイルの終わりより先まで読むなら、覚えが古ければ大きさを聞きなおす (Linux の fuse_cache_read_iter)
+        if off + buf.len() > self.meta().size as usize && !fresh(self.node.st.borrow().attr_until) {
+            self.node.do_getattr(Some(self.fh))?;
+        }
+        self.node.cached_read(self.fh, self.flags, off, buf)
     }
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
         self.node.write_fh(self.fh, self.flags, off, buf)
@@ -2096,6 +2193,11 @@ impl Inode for Handle {
     }
     fn getattr(&self) -> Result<(), i64> {
         self.node.refresh(Some(self.fh))
+    }
+    /// direct_io の口の書きこみは security.capability を聞かない (Linux の fuse_direct_write_iter は file_remove_privs
+    /// をよばない。ftruncate は聞くが、aios はここで見分けられないので聞かない)
+    fn may_have_xattrs(&self) -> bool {
+        self.open_flags & FOPEN_DIRECT_IO == 0 && self.node.may_have_xattrs()
     }
     fn blksize(&self) -> u32 {
         self.node.blksize()
@@ -2107,7 +2209,34 @@ impl Inode for Handle {
         self.node.flush_fh(self.fh, self.open_flags)
     }
     fn sync(&self) -> Result<(), i64> {
-        self.node.fsync_fh(self.fh, self.dir)
+        self.node.fsync_fh(self.fh, self.dir, false)
+    }
+    /// fsync / fdatasync / msync (Linux の fuse_fsync): 写しで書いたページを書き出してから FSYNC
+    fn fsync_file(&self, datasync: bool) -> Option<Result<(), i64>> {
+        if self.dir {
+            return None;
+        }
+        Some(crate::vm::write_back_file(self.id()).and_then(|_| self.node.fsync_fh(self.fh, false, datasync)))
+    }
+    /// Linux の fuse_file_mmap: FOPEN_DIRECT_IO の口は、MAP_SHARED なら ENODEV (FUSE_DIRECT_IO_ALLOW_MMAP はない)、
+    /// MAP_PRIVATE ならキャッシュを捨ててからページのキャッシュで
+    fn mmap_check(&self, shared: bool) -> Result<(), i64> {
+        if self.open_flags & FOPEN_DIRECT_IO != 0 {
+            if shared {
+                return Err(-ENODEV);
+            }
+            self.node.st.borrow_mut().pages.clear();
+        }
+        Ok(())
+    }
+    fn fault_read(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        if self.dir {
+            return Err(-vfs::EISDIR);
+        }
+        self.node.fault_read(self.fh, self.flags, off, buf)
+    }
+    fn write_page(&self, off: usize, buf: &[u8]) -> Result<(), i64> {
+        self.node.write_cache_page(self.fh, off, buf)
     }
     fn getdents(&self, pos: u64, max: usize, out: &mut Vec<u8>) -> Option<Result<u64, i64>> {
         Some(self.node.readdir_fh(self.fh, self.flags, pos, max, out))
