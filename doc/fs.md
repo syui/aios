@@ -187,9 +187,9 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   blksize は EINVAL、fd が /dev/fuse でなければ EINVAL、閉じていれば EBADF。MS_RDONLY ならファイルシステムも読むだけ。
   mountinfo の形は Linux と同じ
 - INIT はマウントのときに送って答えを待たず、ほかの要求は INIT の答えまで待つ (SIGKILL でだけ起きる)。INIT で知らせる機能は
-  aios が受けられるものだけ: ASYNC_READ、BIG_WRITES、HAS_IOCTL_DIR、NO_OPEN_SUPPORT、PARALLEL_DIROPS、MAX_PAGES (256 ページ
-  まで)、NO_OPENDIR_SUPPORT (と flags2 のための INIT_EXT)。READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、SPLICE、passthrough、
-  io_uring はない
+  aios が受けられるものだけ: ASYNC_READ、BIG_WRITES、HAS_IOCTL_DIR、DO_READDIRPLUS、READDIRPLUS_AUTO、NO_OPEN_SUPPORT、
+  PARALLEL_DIROPS、MAX_PAGES (256 ページまで)、NO_OPENDIR_SUPPORT (と flags2 のための INIT_EXT)。WRITEBACK_CACHE、POSIX_ACL、
+  SPLICE、passthrough、io_uring はない
 - /dev/fuse の read: 割りこみ (INTERRUPT) が先、次に FORGET、入れ物が max(8192, 80 + max_write) より小さければ EINVAL、入らない要求は待つ人に
   EIO、マウントの前は EPERM、切れたら ENODEV (read と readv は sysfile の 64 KiB ずつに分けない: FileOps::readv)。write は答え
   1 つ (短い、長さがちがう、error が正か -512 以下は EINVAL、知らない unique は ENOENT、形のまちがいは書いた人に EINVAL で待つ人に
@@ -198,7 +198,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 - 名前と属性は entry_valid と attr_valid のあいだ覚える (0 は覚えない、nodeid 0 の答えは「ない」を覚える)。READ、READDIR、
   READLINK のあとの stat は GETATTR で聞きなおす (Linux の inval_mask の atime)。期限の切れた名前は LOOKUP で見なおし、同じ
   nodeid ならそのまま、ちがえばそれを FORGET で返して覚えを捨てる (Linux の fuse_dentry_revalidate)。名前を変えたら覚えも動かす
-- FORGET: サーバーが名前を知らせた数 (LOOKUP、MKNOD、MKDIR、SYMLINK、LINK の答え。Linux の nlookup) を inode ごとに数え、だれも
+- FORGET: サーバーが名前を知らせた数 (LOOKUP、MKNOD、MKDIR、SYMLINK、LINK、CREATE、READDIRPLUS の答え。Linux の nlookup) を inode ごとに数え、だれも
   持たなくなったら (名前の覚えを捨てた、消した、drop_caches) その数を FORGET で返す (答えはない)。たまっていれば BATCH_FORGET
   (サーバーが 7.16 から) にまとめ、要求が待っていても 16 回は FORGET を先に読ませて 8 回ゆずる (Linux の forget_batch)。根と、
   umount のあとは返さない (Linux は SB_ACTIVE を落としてから inode を捨てる)。期限の切れた名前も使っていなければ覚えたまま
@@ -212,7 +212,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 - 開いた口ごとに OPEN / OPENDIR の fh (vfs::Inode::open_file が開いた口の inode を作る)。close のたびに FLUSH (その答えが close の
   答え: Inode::flush。dup3 と close_range で閉じたものも。exit と exec の O_CLOEXEC では送らない)、最後の口で RELEASE (待たない)
 - 読むのはページのキャッシュ (先読みは max_pages と max_read まで、終わりより先は読まない、FOPEN_KEEP_CACHE でなければ開くときに
-  捨てる) か FOPEN_DIRECT_IO、書くのはそのまま WRITE。READDIR は getdents64 から (Inode::getdents)、ioctl は _IOC の大きさで
+  捨てる) か FOPEN_DIRECT_IO、書くのはそのまま WRITE。READDIR は getdents64 から (Inode::getdents。何か入れば、あとの EIO
+  より入れた分を返す)、ioctl は _IOC の大きさで
   (FIONREAD は VFS が)、getxattr / listxattr は大きさのまま (ERANGE もサーバーが)、statfs は STATFS (ほかの人には種類だけ)、
   access(2) と chdir は ACCESS (F_OK も)。st_blksize はサーバーの答え
 - 許し: allow_other がなければ、uid / gid がみなマウントした人のものでないプロセスは EACCES。default_permissions がなければ
@@ -221,7 +222,14 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 - umount でどの名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
   これからは ENOTCONN)。umount -f (MNT_FORCE) は外せるかを見る前に切る (Linux の fuse_umount_begin: 答えないサーバーを待って
   いる人が ECONNABORTED で出られる)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)
-- ないもの: mmap の MAP_SHARED、POLL、NOTIFY_STORE / RETRIEVE、fuseblk、fusectl。のこりは doc/todo.json の fuse
+- READDIRPLUS (サーバーが DO_READDIRPLUS と答えたら READDIR のかわりに。Linux の fuse_readdir_uncached): 1 つずつの entry_out で
+  名前と属性を覚える (知らせた数を足す。LOOKUP なしで stat できる)。読む人の入れ物に入らなかったものも覚え、. と .. と nodeid 0
+  は覚えない。根の nodeid、おかしな属性、名前の中の NUL は覚えず、その nodeid をすぐ FORGET 1 で返す (答えのない force の要求
+  として、読んだ人の uid と pid で: Linux の fuse_force_forget)。READDIRPLUS_AUTO なら、はじめから読むときと、前の読みのあとに
+  LOOKUP した (見なおしでない) か READDIRPLUS で覚えた名前をはじめて使ったディレクトリだけ (Linux の FUSE_I_ADVISE_RDPLUS と
+  FUSE_I_INIT_RDPLUS)
+- ないもの: WRITEBACK_CACHE、mmap の MAP_SHARED、POLL、NOTIFY_STORE / RETRIEVE、POSIX_ACL、fuseblk、fusectl。のこりは
+  doc/todo.json の fuse
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは
@@ -231,7 +239,7 @@ fusermount3 -u (-z で lazy)。root は toybox の umount で (-l で lazy、-f 
 のようなコマンドになる。サーバーが死ねば ENOTCONN で、`fusermount3 -u ~/mcp` で外す (doc/tools.md の
 「MCP のサーバーをファイルに (aios mcp と ~/mcp)」)。
 
-test/fuse.c は root で Linux 7.4-rc5 と 289 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
+test/fuse.c は root で Linux 7.4-rc5 と 362 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
 
 ## マウント
 

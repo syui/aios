@@ -7,7 +7,8 @@
 //   umount したあとの read の ENODEV、サーバーが止まったあとの ENOTCONN、default_permissions でほかの人のマウントの
 //   根を stat する前に通る (属性を聞きなおす)、FORGET / BATCH_FORGET (nodeid ごとに、知らせた数が返るか。
 //   /proc/sys/vm/drop_caches の 2 で使われていないものを捨てる。umount では返らない)、O_CREAT の CREATE (ENOSYS なら
-//   MKNOD と OPEN)、答えないサーバーの umount -f (MNT_FORCE でつながりを切る)
+//   MKNOD と OPEN)、答えないサーバーの umount -f (MNT_FORCE でつながりを切る)、READDIRPLUS (覚えた名前と知らせた数、
+//   覚えられないものの FORGET、READDIRPLUS_AUTO でいつ使うか)
 // 出すのは、それぞれのシステムコールの答えと、サーバーが受けとった要求 (受けとった順)。引数はマウントするところを
 // 作るディレクトリ
 #define _GNU_SOURCE
@@ -40,6 +41,8 @@ enum {
 };
 #define FOPEN_DIRECT_IO (1 << 0)
 #define FOPEN_KEEP_CACHE (1 << 1)
+#define DO_READDIRPLUS (1 << 13)
+#define READDIRPLUS_AUTO (1 << 14)
 
 struct in_header {
     uint32_t len, opcode;
@@ -195,6 +198,9 @@ struct shared {
     volatile int no_create;
     // 答えない LOOKUP (hang) を受けた
     volatile int hung;
+    // dir (4) の READDIRPLUS に、覚えられないもの (nodeid 0、根の nodeid、おかしな属性、名前の中の NUL) と、そのあとの
+    // ふつうのもの (late) を足す
+    volatile int plus_bad;
 };
 static struct shared *sh;
 
@@ -248,6 +254,8 @@ static struct node *node_of(uint64_t id) {
 
 // 属性の持ち主 (default_permissions の段では、root でない人がマウントしたときのように 65534)
 static uint32_t attr_uid;
+// INIT の答えの flags (readdirplus の段で DO_READDIRPLUS と READDIRPLUS_AUTO)
+static uint32_t init_flags;
 
 static void fill_attr(struct fattr *a, struct node *n) {
     memset(a, 0, sizeof *a);
@@ -403,37 +411,72 @@ static int serve_one(char *buf, ssize_t n) {
         reply(h->unique, 0, nd->data + (len ? r->offset : 0), len);
         return 0;
     }
-    case READDIR: {
+    case READDIR:
+    case READDIRPLUS: {
+        // READDIRPLUS は 1 つずつ entry_out (名前の LOOKUP の答え) を前につける。. は nodeid つき、.. は 0 (どちらも
+        // カーネルは覚えないので数えない)
         struct read_in *r = arg;
-        logf_("READDIR %llu fh %llu off %llu size %u", (unsigned long long)h->nodeid, (unsigned long long)r->fh,
-              (unsigned long long)r->offset, r->size);
+        int plus = h->opcode == READDIRPLUS;
+        logf_("%s %llu fh %llu off %llu size %u", opname(h->opcode), (unsigned long long)h->nodeid,
+              (unsigned long long)r->fh, (unsigned long long)r->offset, r->size);
         char out[65536];
         size_t used = 0;
         // . と .. のあとに中のもの (位置は 1 から)
+        static struct node dot, dotdot, extra[5];
+        struct node *ents[16];
         const char *names[16];
+        size_t lens[16];
         uint64_t inos[16];
         uint32_t types[16];
         int k = 0;
-        names[k] = ".", inos[k] = h->nodeid, types[k++] = DT_DIR;
-        names[k] = "..", inos[k] = nd ? (nd->parent ? nd->parent : 1) : 1, types[k++] = DT_DIR;
+        dot = nd ? *nd : nodes[0];
+        dotdot = (struct node){0};
+        ents[k] = &dot, names[k] = ".", inos[k] = h->nodeid, types[k++] = DT_DIR;
+        ents[k] = &dotdot, names[k] = "..", inos[k] = nd ? (nd->parent ? nd->parent : 1) : 1, types[k++] = DT_DIR;
         for (int i = 0; i < NNODES; i++)
             if (nodes[i].parent == h->nodeid && nodes[i].id != 1) {
+                ents[k] = &nodes[i];
                 names[k] = nodes[i].name;
                 inos[k] = nodes[i].id + 100;
                 types[k++] = (nodes[i].mode & S_IFMT) >> 12;
             }
+        for (int i = 0; i < k; i++)
+            lens[i] = strlen(names[i]);
+        if (plus && sh->plus_bad && h->nodeid == 4) {
+            // nodeid 0 (覚えない)、根 (1)、おかしな種類 (0)、名前の中の NUL、ふつうのもの
+            extra[0] = (struct node){0, 4, "zero", 0100644, "", 0, 100, 0, 0};
+            extra[1] = nodes[0];
+            extra[2] = (struct node){13, 4, "badattr", 0, "", 0, 100, 0, 0};
+            extra[3] = (struct node){14, 4, "nu\0l", 0100644, "", 0, 100, 0, 0};
+            extra[4] = (struct node){15, 4, "late", 0100600, "late\n", 5, 100, 0, 0};
+            const char *xn[] = {"zero", "rootid", "badattr", "nu\0l", "late"};
+            size_t xl[] = {4, 6, 7, 4, 4};
+            for (int i = 0; i < 5; i++) {
+                ents[k] = &extra[i], names[k] = xn[i], lens[k] = xl[i];
+                inos[k] = 200 + i, types[k++] = DT_REG;
+            }
+        }
         for (int i = (int)r->offset; i < k; i++) {
-            size_t nl = strlen(names[i]);
-            size_t rec = (sizeof(struct dirent_hdr) + nl + 7) & ~7UL;
+            size_t nl = lens[i];
+            size_t hdr = plus ? sizeof(struct entry_out) : 0;
+            size_t rec = (hdr + sizeof(struct dirent_hdr) + nl + 7) & ~7UL;
             if (used + rec > r->size || used + rec > sizeof out)
                 break;
-            struct dirent_hdr *d = (struct dirent_hdr *)(out + used);
             memset(out + used, 0, rec);
+            if (plus) {
+                struct entry_out *e = (struct entry_out *)(out + used);
+                e->nodeid = ents[i]->id;
+                e->entry_valid = e->attr_valid = ents[i]->valid;
+                fill_attr(&e->attr, ents[i]);
+                if (i >= 2 && e->nodeid && e->nodeid < 16)
+                    sh->looked[e->nodeid]++;
+            }
+            struct dirent_hdr *d = (struct dirent_hdr *)(out + used + hdr);
             d->ino = inos[i];
             d->off = i + 1;
             d->namelen = nl;
             d->type = types[i];
-            memcpy(out + used + sizeof *d, names[i], nl);
+            memcpy(out + used + hdr + sizeof *d, names[i], nl);
             used += rec;
         }
         reply(h->unique, 0, out, used);
@@ -527,6 +570,14 @@ static int serve_one(char *buf, ssize_t n) {
     case BATCH_FORGET: {
         // 答えない。nodeid ごとに返った数を足す (FORGET は nodeid が header に、BATCH_FORGET は count と dummy のあとに
         // (nodeid, nlookup) が count こ)。送るのはカーネル (uid、gid、pid は 0) で、unique はつく
+        if (h->opcode == FORGET && h->pid && h->len == sizeof *h + 8 && h->nodeid < 16) {
+            // 覚えられなかった READDIRPLUS の 1 つ (Linux の fuse_force_forget): 読んだ人の要求として、すぐに来る
+            logf_("FORGET %llu nlookup %llu (%s uid %u gid %u)", (unsigned long long)h->nodeid,
+                  (unsigned long long)*(uint64_t *)arg, whom(h), h->uid, h->gid);
+            sh->forgot[h->nodeid] += *(uint64_t *)arg;
+            __sync_synchronize();
+            return 0;
+        }
         if (h->uid || h->gid || h->pid || !h->unique)
             sh->bad_forget++;
         if (h->opcode == FORGET) {
@@ -596,7 +647,7 @@ static int serve_init(char *buf, int checks) {
     o.major = 7;
     o.minor = 47;
     o.max_readahead = in->max_readahead;
-    o.flags = 0;
+    o.flags = init_flags;
     o.max_write = 65536;
     o.time_gran = 1;
     reply(h->unique, 0, &o, sizeof o);
@@ -768,33 +819,34 @@ static void readall(const char *name, size_t chunk, int direct_show) {
     printf("close %s: %s\n", name, err(close(fd)));
 }
 
+// getdents64 を 1 回して出す
+static long dents(int fd, const char *name, size_t bufsize) {
+    char buf[65536];
+    long n = syscall(SYS_getdents64, fd, buf, bufsize);
+    printf("getdents %s (%zu): %s", name, bufsize, err(n));
+    for (long o = 0; o < n;) {
+        struct {
+            uint64_t ino;
+            int64_t off;
+            unsigned short reclen;
+            unsigned char type;
+            char name[];
+        } *d = (void *)(buf + o);
+        printf(" [%s ino %llu off %lld type %u]", d->name, (unsigned long long)d->ino, (long long)d->off, d->type);
+        o += d->reclen;
+    }
+    printf("\n");
+    return n;
+}
+
 static void listdir(const char *name, size_t bufsize) {
     int fd = open(at(name), O_RDONLY | O_DIRECTORY);
     if (fd < 0) {
         printf("opendir %s: %s\n", name, err(fd));
         return;
     }
-    char buf[65536];
-    for (;;) {
-        long n = syscall(SYS_getdents64, fd, buf, bufsize);
-        printf("getdents %s (%zu): %s", name, bufsize, err(n));
-        if (n <= 0) {
-            printf("\n");
-            break;
-        }
-        for (long o = 0; o < n;) {
-            struct {
-                uint64_t ino;
-                int64_t off;
-                unsigned short reclen;
-                unsigned char type;
-                char name[];
-            } *d = (void *)(buf + o);
-            printf(" [%s ino %llu off %lld type %u]", d->name, (unsigned long long)d->ino, (long long)d->off, d->type);
-            o += d->reclen;
-        }
-        printf("\n");
-    }
+    while (dents(fd, name, bufsize) > 0)
+        ;
     printf("close dir %s: %s\n", name, err(close(fd)));
 }
 
@@ -1157,6 +1209,86 @@ int main(int argc, char **argv) {
     __sync_synchronize();
     for (; shown < sh->n; shown++)
         printf("  srv: %s\n", sh->line[shown]);
+
+    printf("== readdirplus\n");
+    {
+        // DO_READDIRPLUS: READDIR のかわりにいつも READDIRPLUS。答えの名前と属性を覚え (知らせた数を足す)、LOOKUP なしで
+        // stat できる。読む人の入れ物に入らなかったものも覚える。. と .. と nodeid 0 は覚えない。根の nodeid、おかしな
+        // 属性、名前の中の NUL は覚えず、その nodeid にすぐ FORGET 1 (読んだ人の要求として)
+        for (int i = 0; i < 16; i++)
+            sh->looked[i] = sh->forgot[i] = 0;
+        init_flags = DO_READDIRPLUS;
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        show();
+        listdir("", 120);
+        show();
+        pstat("stat hello", "hello");
+        pstat("stat vol", "vol");
+        pstat("stat dir/a", "dir/a");
+        show();
+        forgets("listed");
+        sh->plus_bad = 1;
+        __sync_synchronize();
+        listdir("dir", 65536);
+        show();
+        pstat("stat dir/late", "dir/late");
+        pstat("stat dir/zero", "dir/zero");
+        show();
+        forgets("bad entries");
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        sh->plus_bad = 0;
+
+        // READDIRPLUS_AUTO: はじめから読むときと、前の読みのあとに LOOKUP したか、READDIRPLUS で覚えた名前を使った
+        // ときだけ READDIRPLUS (見なおしの LOOKUP と、ない名前ではすすめない)
+        for (int i = 0; i < 16; i++)
+            sh->looked[i] = sh->forgot[i] = 0;
+        init_flags = DO_READDIRPLUS | READDIRPLUS_AUTO;
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount auto: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        show();
+        int d = open(at("dir"), O_RDONLY | O_DIRECTORY);
+        dents(d, "dir", 24);
+        dents(d, "dir", 24);
+        show();
+        pstat("stat dir/a", "dir/a");
+        dents(d, "dir", 24);
+        dents(d, "dir", 24);
+        show();
+        close(d);
+        d = open(mnt, O_RDONLY | O_DIRECTORY);
+        dents(d, "root", 24);
+        dents(d, "root", 24);
+        show();
+        pstat("stat vol", "vol");
+        pstat("stat nosuch", "nosuch");
+        dents(d, "root", 24);
+        show();
+        drop_caches("2");
+        drop_caches("2");
+        pstat("stat hello", "hello");
+        dents(d, "root", 24);
+        dents(d, "root", 24);
+        show();
+        close(d);
+        forgets("auto");
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        init_flags = 0;
+    }
 
     printf("== umount -f, server does not answer\n");
     {

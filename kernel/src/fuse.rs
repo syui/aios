@@ -12,6 +12,9 @@
 //   drop_caches の 2 ...) FORGET で返す。たまったら BATCH_FORGET にまとめ、要求が待っていても 16 回は先に読ませ、8 回
 //   ゆずる (Linux の forget_batch)。根と、umount のあとは送らない
 //   読んだもの (READ、READDIR、READLINK) の atime は古くなるので、次の stat は GETATTR で聞きなおす
+// - READDIRPLUS: サーバーが DO_READDIRPLUS なら READDIR のかわりに。名前と属性 (entry_out) をそのまま覚え、覚えられない
+//   ものはすぐ FORGET で返す (Node::readdir_fh)。READDIRPLUS_AUTO なら、はじめから読むときと、LOOKUP したか READDIRPLUS で
+//   覚えた名前を使ったディレクトリだけ (Node::use_readdirplus)
 // - 開く (OPEN / OPENDIR) と fh: 開いた口ごとの inode (Handle) が持ち、最後の口が閉じたら RELEASE (待たない)。close の
 //   たびに FLUSH (その答えが close の答え)
 // - 読む: FOPEN_DIRECT_IO なら頼まれた大きさで、ほかはページ (4096) でキャッシュ (開くとき FOPEN_KEEP_CACHE でなければ
@@ -20,8 +23,8 @@
 //   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)。umount -f (MNT_FORCE) は外せるかを見る前に切る
-// aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、
-// SPLICE、passthrough ... はなし)。mmap は写せない (ENODEV)
+// aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (WRITEBACK_CACHE、POSIX_ACL、SPLICE、
+// passthrough ... はなし)。mmap は写せない (ENODEV)
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -103,18 +106,22 @@ const CREATE: u32 = 35;
 const INTERRUPT: u32 = 36;
 const IOCTL: u32 = 39;
 const BATCH_FORGET: u32 = 42;
+const READDIRPLUS: u32 = 44;
 
 // INIT の機能の印
 const ASYNC_READ: u64 = 1 << 0;
 const BIG_WRITES: u64 = 1 << 5;
 const HAS_IOCTL_DIR: u64 = 1 << 11;
+const DO_READDIRPLUS: u64 = 1 << 13;
+const READDIRPLUS_AUTO: u64 = 1 << 14;
 const NO_OPEN_SUPPORT: u64 = 1 << 17;
 const PARALLEL_DIROPS: u64 = 1 << 18;
 const MAX_PAGES: u64 = 1 << 22;
 const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
 const INIT_EXT: u64 = 1 << 30;
-/// aios が受けられる機能 (Linux 7.4 の fuse_new_init はもっと多い: READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL ...)
-const INIT_FLAGS: u64 = ASYNC_READ | BIG_WRITES | HAS_IOCTL_DIR | NO_OPEN_SUPPORT | PARALLEL_DIROPS | MAX_PAGES | NO_OPENDIR_SUPPORT | INIT_EXT;
+/// aios が受けられる機能 (Linux 7.4 の fuse_new_init はもっと多い: WRITEBACK_CACHE、POSIX_ACL ...)
+const INIT_FLAGS: u64 =
+    ASYNC_READ | BIG_WRITES | HAS_IOCTL_DIR | DO_READDIRPLUS | READDIRPLUS_AUTO | NO_OPEN_SUPPORT | PARALLEL_DIROPS | MAX_PAGES | NO_OPENDIR_SUPPORT | INIT_EXT;
 
 // OPEN の答えの印
 const FOPEN_DIRECT_IO: u32 = 1 << 0;
@@ -293,6 +300,9 @@ struct St {
     active: bool,
     /// サーバーの答えた fuse.h の版の小さいほう (16 より前は BATCH_FORGET がない)
     minor: u32,
+    /// READDIR のかわりに READDIRPLUS (Linux の do_readdirplus)。auto なら、はじめから読むときと、すすめられたときだけ
+    rdplus: bool,
+    rdplus_auto: bool,
     nodes: BTreeMap<u64, Weak<Node>>,
     root: Weak<Node>,
     /// /dev/fuse の開いた口の数 (0 になったら切る)
@@ -549,6 +559,8 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
                 }
                 if minor >= 6 {
                     st.ioctl_dir = flags & HAS_IOCTL_DIR != 0;
+                    st.rdplus = flags & DO_READDIRPLUS != 0;
+                    st.rdplus_auto = st.rdplus && flags & READDIRPLUS_AUTO != 0;
                     if flags & MAX_PAGES != 0 {
                         st.max_pages = MAX_PAGES_LIMIT.min((u16::from_le_bytes([o[28], o[29]]) as u32).max(1));
                     }
@@ -638,6 +650,11 @@ fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[
                 return Err(e);
             }
             r.state.set(SENT);
+            // 答えのない要求 (force の FORGET) は読まれたら終わり (Linux の FR_ISREPLY のないもの)
+            if u32_at(&r.msg, 4) == FORGET {
+                conn.finish(&r, Ok(Vec::new()));
+                return Ok(r.msg.len());
+            }
             conn.st.borrow_mut().processing.insert(r.unique, r.clone());
             if r.interrupted.get() {
                 conn.queue_interrupt(&r);
@@ -965,6 +982,8 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             forget_batch: 16,
             active: true,
             minor: 0,
+            rdplus: false,
+            rdplus_auto: false,
             nodes: BTreeMap::new(),
             root: Weak::new(),
             devs: 1,
@@ -1024,7 +1043,7 @@ pub struct Node {
     conn: Rc<Conn>,
     nodeid: u64,
     me: Weak<Node>,
-    /// サーバーが名前を知らせた (LOOKUP、MKNOD、MKDIR、SYMLINK、LINK の答えの) 数。捨てるときに FORGET で返す
+    /// サーバーが名前を知らせた (LOOKUP、MKNOD、MKDIR、SYMLINK、LINK、CREATE、READDIRPLUS の答えの) 数。捨てるときに FORGET で返す
     nlookup: Cell<u64>,
     st: RefCell<NodeSt>,
 }
@@ -1041,6 +1060,11 @@ struct NodeSt {
     entries: BTreeMap<String, (Option<Rc<Node>>, u64)>,
     /// ページのキャッシュ (ページの番号 → 中身)
     pages: BTreeMap<u64, Vec<u8>>,
+    /// 前の読みのあとに LOOKUP したか、READDIRPLUS で覚えた名前を使った: 次の READDIR も READDIRPLUS に (ディレクトリ。
+    /// Linux の FUSE_I_ADVISE_RDPLUS)
+    advise_rdplus: bool,
+    /// READDIRPLUS_AUTO の READDIRPLUS で覚えて、まだ使っていない (Linux の FUSE_I_INIT_RDPLUS)
+    init_rdplus: bool,
 }
 
 /// だれも持たなくなった inode (Linux の fuse_evict_inode): 下の名前の覚えを先に捨て (Linux の dentry は親をつかむので、
@@ -1150,11 +1174,19 @@ impl Node {
         if name.len() > NAME_MAX {
             return Err(-ENAMETOOLONG);
         }
-        let old = match self.st.borrow().entries.get(name) {
-            Some((n, t)) if fresh(*t) && !force => return n.clone().map(|n| n as InodeRef).ok_or(-ENOENT),
-            Some((n, _)) => n.clone(),
-            None => None,
+        let (old, hit) = match self.st.borrow().entries.get(name) {
+            Some((n, t)) => (n.clone(), fresh(*t) && !force),
+            None => (None, false),
         };
+        // 覚えている名前。READDIRPLUS で覚えた inode をはじめて使ったら、このディレクトリの次の読みも READDIRPLUS に
+        // (Linux の fuse_dentry_revalidate の FUSE_I_INIT_RDPLUS)
+        if hit {
+            let n = old.ok_or(-ENOENT)?;
+            if core::mem::take(&mut n.st.borrow_mut().init_rdplus) {
+                self.st.borrow_mut().advise_rdplus = true;
+            }
+            return Ok(n);
+        }
         // 期限の切れた inode の覚え (Linux の fuse_dentry_revalidate): LOOKUP して、同じ nodeid なら覚えなおす (nlookup を
         // 足す)。ちがう nodeid ならそれを忘れてもらい (FORGET)、しくじり (EINTR と ENOMEM のほか) や「ない」とともに、
         // 覚えを捨てて LOOKUP しなおす。「ない」の覚えは、いつも LOOKUP しなおす
@@ -1200,7 +1232,57 @@ impl Node {
         }
         let n = self.conn.iget(nodeid, attr, u64_at(&o, 24), u32_at(&o, 36));
         self.remember(name, Some(n.clone()), ev);
+        // LOOKUP で名前を知ったので、次の読みは READDIRPLUS に (Linux の fuse_lookup の fuse_advise_use_readdirplus)
+        self.st.borrow_mut().advise_rdplus = true;
         Ok(n)
+    }
+
+    /// READDIRPLUS の 1 つ (entry_out と名前) を覚える (Linux の fuse_direntplus_link)。nodeid 0 と . と .. は何もしない。
+    /// 覚えている inode と nodeid と種類が同じなら、知らせた数を足して属性と期限を新しく、ほかは iget で置きかえる。
+    /// 根の nodeid、おかしな属性、名前の中の NUL は EIO (呼ぶ人がすぐに FORGET で返す)
+    fn link_plus(&self, name: &[u8], o: &[u8]) -> Result<(), i64> {
+        let nodeid = u64_at(o, 0);
+        if nodeid == 0 || name == b"." || name == b".." {
+            return Ok(());
+        }
+        let attr = &o[40..128];
+        if nodeid == ROOT_ID || invalid_attr(attr) || name.contains(&0) {
+            return Err(-EIO);
+        }
+        let name = core::str::from_utf8(name).map_err(|_| -EIO)?;
+        let old = self.st.borrow().entries.get(name).and_then(|e| e.0.clone());
+        let n = match old {
+            Some(n) if n.nodeid == nodeid && (u32_at(attr, 60) ^ n.meta().mode) & S_IFMT == 0 => {
+                n.nlookup.set(n.nlookup.get() + 1);
+                n.set_attr(attr, u64_at(o, 24), u32_at(o, 36));
+                n
+            }
+            _ => self.conn.iget(nodeid, attr, u64_at(o, 24), u32_at(o, 36)),
+        };
+        if self.conn.st.borrow().rdplus_auto {
+            n.st.borrow_mut().init_rdplus = true;
+        }
+        self.remember(name, Some(n), until(u64_at(o, 16), u32_at(o, 32)));
+        Ok(())
+    }
+
+    /// 覚えられなかった READDIRPLUS の 1 つを、すぐに FORGET 1 で返す (Linux の fuse_force_forget: 答えのない force の
+    /// 要求として並べ、サーバーが読むまで待つ。しくじりは見ない)
+    fn force_forget(&self, nodeid: u64) {
+        if let Ok(r) = self.conn.make(FORGET, nodeid, &[&1u64.to_le_bytes()], 0, false, How::Force, None) {
+            self.conn.queue(r.clone());
+            let _ = self.conn.wait(&r, true);
+        }
+    }
+
+    /// READDIRPLUS を使うか (Linux の fuse_use_readdirplus): サーバーが DO_READDIRPLUS なら。READDIRPLUS_AUTO なら、
+    /// すすめられたとき (advise_rdplus。見たら消す) と、はじめから読むときだけ
+    fn use_readdirplus(&self, pos: u64) -> bool {
+        let (plus, auto) = {
+            let st = self.conn.st.borrow();
+            (st.rdplus, st.rdplus_auto)
+        };
+        plus && (!auto || core::mem::take(&mut self.st.borrow_mut().advise_rdplus) || pos == 0)
     }
 
     /// 名前を作る要求の答え (entry_out) から inode を作り、名前を覚える (Linux の create_new_entry)
@@ -1406,9 +1488,14 @@ impl Node {
 
     /// READDIR を 1 回 (Linux の fuse_readdir_uncached: 入れ物の大きさは 4096 から max_pages まで)。linux_dirent64 を
     /// out に、入るだけ。答えは次に読む位置
+    /// READDIR か READDIRPLUS を 1 つ送り、答えを linux_dirent64 にして out へ (Linux の fuse_readdir_uncached)。入れ物は
+    /// max (読む人の大きさ) を 1 ページからマウントの max_pages までにしたもの。READDIRPLUS は入らなくなっても終わりまで
+    /// 名前を覚え、覚えられなかったものはすぐに FORGET で返す。何か入れば、あとのしくじり (EIO) より入れた分を先に返す
+    /// (Linux の getdents64)。何も入らなければ EINVAL
     fn readdir_fh(&self, fh: u64, flags: u32, pos: u64, max: usize, out: &mut Vec<u8>) -> Result<u64, i64> {
         let (_, _, max_pages) = self.conn.limits();
         let size = max.clamp(PAGE, max_pages * PAGE);
+        let plus = self.use_readdirplus(pos);
         let mut a = Vec::with_capacity(40);
         put64(&mut a, fh);
         put64(&mut a, pos);
@@ -1417,40 +1504,61 @@ impl Node {
         put64(&mut a, 0);
         put32(&mut a, flags);
         put32(&mut a, 0);
-        let o = self.conn.request(READDIR, self.nodeid, &[&a], size, true, How::Normal)?;
+        let o = self.conn.request(if plus { READDIRPLUS } else { READDIR }, self.nodeid, &[&a], size, true, How::Normal);
+        // しくじっても atime は古い (Linux の fuse_invalidate_atime)
         self.st.borrow_mut().atime_stale = true;
-        let mut p = 0;
-        let mut next = pos;
-        while p + 24 <= o.len() {
-            let (ino, off, nl, ty) = (u64_at(&o, p), u64_at(&o, p + 8), u32_at(&o, p + 16) as usize, u32_at(&o, p + 20));
+        let o = o?;
+        // READDIRPLUS の 1 つは entry_out (128) と fuse_dirent
+        let ent = if plus { 128 } else { 0 };
+        let start = out.len();
+        let (mut p, mut next, mut over, mut small, mut err) = (0, pos, false, false, 0);
+        while p + ent + 24 <= o.len() {
+            let d = p + ent;
+            let (ino, off, nl, ty) = (u64_at(&o, d), u64_at(&o, d + 8), u32_at(&o, d + 16) as usize, u32_at(&o, d + 20));
             if nl == 0 || nl > NAME_MAX {
-                return Err(-EIO);
-            }
-            if p + 24 + nl > o.len() {
+                err = -EIO;
                 break;
             }
-            let name = &o[p + 24..p + 24 + nl];
+            let rec = (ent + 24 + nl + 7) & !7;
+            if p + rec > o.len() {
+                break;
+            }
+            let name = &o[d + 24..d + 24 + nl];
             if name.contains(&b'/') {
-                return Err(-EIO);
+                err = -EIO;
+                break;
             }
             let reclen = (19 + nl + 1 + 7) & !7;
-            if out.len() + reclen > max {
-                if out.is_empty() {
-                    return Err(crate::why::inval());
-                }
+            if !over && out.len() + reclen > max {
+                over = true;
+                small = out.len() == start;
+            }
+            if !over {
+                let at = out.len();
+                out.extend_from_slice(&ino.to_le_bytes());
+                out.extend_from_slice(&off.to_le_bytes());
+                out.extend_from_slice(&(reclen as u16).to_le_bytes());
+                out.push(ty as u8);
+                out.extend_from_slice(name);
+                out.resize(at + reclen, 0);
+                next = off;
+            } else if !plus {
                 break;
             }
-            let start = out.len();
-            out.extend_from_slice(&ino.to_le_bytes());
-            out.extend_from_slice(&off.to_le_bytes());
-            out.extend_from_slice(&(reclen as u16).to_le_bytes());
-            out.push(ty as u8);
-            out.extend_from_slice(name);
-            out.resize(start + reclen, 0);
-            next = off;
-            p += (24 + nl + 7) & !7;
+            if plus && self.link_plus(name, &o[p..d]).is_err() {
+                self.force_forget(u64_at(&o, p));
+            }
+            p += rec;
         }
-        Ok(next)
+        if out.len() > start {
+            Ok(next)
+        } else if err != 0 {
+            Err(err)
+        } else if small {
+            Err(crate::why::inval())
+        } else {
+            Ok(next)
+        }
     }
 
     fn ioctl_fh(&self, fh: u64, dir: bool, cmd: u32, arg: usize) -> Result<i64, i64> {
