@@ -204,6 +204,11 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   umount のあとは返さない (Linux は SB_ACTIVE を落としてから inode を捨てる)。期限の切れた名前も使っていなければ覚えたまま
   (Linux も、すぐ捨てるのは virtio-fs の delete_stale だけ)。/proc/sys/vm/drop_caches の 2 で、使われていない名前と inode を
   捨てる (開いた口、cwd、マウントのあるものは残す)
+- O_CREAT は (名前を覚えていなければ LOOKUP のあと) CREATE 1 つで作って開く (答えは entry_out と open_out。O_EXCL なら
+  O_TRUNC は送らない。サーバーの EEXIST は覚えた「ない」を捨てる)。CREATE が ENOSYS なら、それからは MKNOD と OPEN (Linux の
+  fuse_atomic_open: vfs::Inode::create_open)。O_CREAT と O_EXCL の名前と rename の行き先は、覚えていても LOOKUP で見なおす
+  (Linux の LOOKUP_EXCL と LOOKUP_RENAME_TARGET: Inode::lookup_fresh)。作ったものの持ち主はサーバーが決める (要求の uid と
+  gid で。ほかのファイルシステムのように作ったあとで chown しない: Inode::owns_new)
 - 開いた口ごとに OPEN / OPENDIR の fh (vfs::Inode::open_file が開いた口の inode を作る)。close のたびに FLUSH (その答えが close の
   答え: Inode::flush。dup3 と close_range で閉じたものも。exit と exec の O_CLOEXEC では送らない)、最後の口で RELEASE (待たない)
 - 読むのはページのキャッシュ (先読みは max_pages と max_read まで、終わりより先は読まない、FOPEN_KEEP_CACHE でなければ開くときに
@@ -215,7 +220,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   GETATTR で聞きなおし、default_permissions で EACCES ならまだ聞きなおしていなければもう 1 度 (Linux の fuse_permission)
 - umount でどの名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
   これからは ENOTCONN)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)
-- ないもの: O_CREAT は CREATE でなく MKNOD と OPEN、mmap の MAP_SHARED、POLL、
+- ないもの: mmap の MAP_SHARED、POLL、
   NOTIFY_STORE / RETRIEVE、fuseblk、fusectl。のこりは doc/todo.json の fuse
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
@@ -226,7 +231,7 @@ fusermount3 -u (-z で lazy)。/etc/mtab は Linux のディストリビュー�
 のようなコマンドになる。サーバーが死ねば ENOTCONN で、`fusermount3 -u ~/mcp` で外す (doc/tools.md の
 「MCP のサーバーをファイルに (aios mcp と ~/mcp)」)。
 
-test/fuse.c は root で Linux 7.4-rc5 と 251 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
+test/fuse.c は root で Linux 7.4-rc5 と 281 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
 
 ## マウント
 

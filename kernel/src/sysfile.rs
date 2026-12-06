@@ -331,6 +331,9 @@ fn sticky_ok(c: &Cred, parent: &InodeRef, name: &str) -> Result<(), i64> {
 /// 作ったものの持ち主を決める (setgid のディレクトリの下ならそのグループ)。ext4 は作るときに決めている
 /// (Linux の inode_init_owner) ので、もう同じなら inode を書きなおさない
 fn own_new(c: &Cred, parent: &InodeRef, ino: &InodeRef) -> Result<(), i64> {
+    if parent.owns_new() {
+        return Ok(());
+    }
     let pm = parent.meta();
     let gid = if pm.mode & cred::S_ISGID != 0 { pm.gid } else { c.fsgid };
     let m = ino.meta();
@@ -1239,7 +1242,7 @@ fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
             return Err(-EISDIR);
         }
         learn_parent(&p);
-        return open_found(create_target(p, follow)?, flags, mode);
+        return open_found(create_target(p, follow, flags & O_EXCL != 0)?, flags, mode);
     }
     // O_TMPFILE: そのディレクトリに名前のないファイル
     if flags & O_TMPFILE != 0 {
@@ -1271,10 +1274,11 @@ const SIMPLE_OPEN: u64 = 0o400000 | O_CLOEXEC | 0o400;
 /// O_CREAT で開くもの: あるもの (パス, inode) か、作るところ (親, 名前, パス)。Linux の open_last_lookups と同じく、
 /// 最後の名前がリンクなら (follow のとき) その中身をリンクのあるディレクトリからたどり、中身の最後の名前で
 /// また同じことを (合わせて 40 まで)。中身の終わりが / なら引く前に EISDIR、. や .. ならディレクトリ (EISDIR)。
-/// 指す先のないリンクなら、その指す先に作る
+/// 指す先のないリンクなら、その指す先に作る。O_EXCL なら最後の名前は覚えていても聞きなおす (Linux の LOOKUP_EXCL:
+/// Inode::lookup_fresh)
 type Found = Result<(String, InodeRef), (InodeRef, String, String)>;
 
-fn create_target(mut p: vfs::Parent, follow: bool) -> Result<Found, i64> {
+fn create_target(mut p: vfs::Parent, follow: bool, excl: bool) -> Result<Found, i64> {
     for _ in 0..40 {
         if p.last != vfs::Last::Norm {
             return Err(-EISDIR);
@@ -1287,7 +1291,7 @@ fn create_target(mut p: vfs::Parent, follow: bool) -> Result<Found, i64> {
         p.alive()?;
         p.name_ok()?;
         // あるものは、かぶせてあればその上のもの (ファイルの bind マウント: /etc/hosts などを O_CREAT で開いても下に書かない)
-        let link = match p.dir.lookup(&p.name).map(vfs::cross) {
+        let link = match if excl { p.dir.lookup_fresh(&p.name) } else { p.dir.lookup(&p.name) }.map(vfs::cross) {
             Ok(c) if follow && c.meta().mode & S_IFMT == vfs::S_IFLNK => c.readlink()?,
             Ok(c) => return Ok(Ok((p.full, c))),
             Err(e) if e == -ENOENT => return Ok(Err((p.dir, p.name, p.full))),
@@ -1420,7 +1424,8 @@ fn openat2_how(dirfd: i64, pathp: usize, howp: usize, size: usize) -> R {
             vfs::Resolved::Missing(..) => Err(-ENOENT),
         };
     }
-    let found = match vfs::lookup_resolve(start, &path, follow, resolve, flags & O_CREAT != 0)? {
+    let creat = flags & O_CREAT != 0;
+    let found = match vfs::lookup_resolve_excl(start, &path, follow, resolve, creat, creat && flags & O_EXCL != 0)? {
         vfs::Resolved::Found(full, ino) => Ok((full, ino)),
         vfs::Resolved::Missing(parent, dir, name) if flags & O_CREAT != 0 => {
             // name/ は作れない
@@ -1484,7 +1489,14 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             let c = cred::current();
             parent_writable(&c, &parent)?;
             break_deleg(&parent)?;
-            let ino = parent.create(&name, mode as u32 & 0o7777 & !umask(), NewNode::File)?;
+            // 作って、そのまま開けるファイルシステムは 1 度に (FUSE の CREATE)
+            let (ino, opened) = match parent.create_open(&name, mode as u32 & 0o7777 & !umask(), flags as u32) {
+                Some(r) => {
+                    let (ino, h) = r?;
+                    (ino, Some(h))
+                }
+                None => (parent.create(&name, mode as u32 & 0o7777 & !umask(), NewNode::File)?, None),
+            };
             own_new(&c, &parent, &ino)?;
             vfs::remember_new(&full, &parent, &name, &ino);
             inotify::entry(&parent, &name, &ino, inotify::IN_CREATE);
@@ -1495,10 +1507,13 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             // fanotify の開く許し (Linux の do_dentry_open の fsnotify_open_perm_and_set_mode: 作ったものも。だめでも作った
             // ものは残る)
             vfs::notify::perm(&full, &ino, vfs::notify::FS_OPEN_PERM)?;
-            // 開いた口ごとのもの (FUSE の OPEN)
-            let ino = match ino.open_file(flags as u32) {
-                Some(r) => r?,
-                None => ino,
+            // 開いた口ごとのもの (FUSE の OPEN。CREATE で開いたものはそれ)
+            let ino = match opened {
+                Some(h) => h,
+                None => match ino.open_file(flags as u32) {
+                    Some(r) => r?,
+                    None => ino,
+                },
             };
             inotify::file_event(&full, &ino, inotify::IN_OPEN);
             let f = file::new(Kind::Inode(ino, full), file_flags(flags));
@@ -2150,7 +2165,8 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     let moving = o.dir.lookup(&o.name)?;
     n.alive()?;
     n.name_ok()?;
-    let target = n.dir.lookup(&n.name).ok();
+    // 行き先は覚えていても聞きなおす (Linux の LOOKUP_RENAME_TARGET)
+    let target = n.dir.lookup_fresh(&n.name).ok();
     if flags & RENAME_NOREPLACE != 0 && target.is_some() {
         return Err(-EEXIST);
     }

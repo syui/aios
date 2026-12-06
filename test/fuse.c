@@ -6,7 +6,8 @@
 //   GETXATTR / LISTXATTR、IOCTL、STATFS、ACCESS、エラーの答え、ほかの人 (allow_other なし)、/proc/self/mountinfo、
 //   umount したあとの read の ENODEV、サーバーが止まったあとの ENOTCONN、default_permissions でほかの人のマウントの
 //   根を stat する前に通る (属性を聞きなおす)、FORGET / BATCH_FORGET (nodeid ごとに、知らせた数が返るか。
-//   /proc/sys/vm/drop_caches の 2 で使われていないものを捨てる。umount では返らない)
+//   /proc/sys/vm/drop_caches の 2 で使われていないものを捨てる。umount では返らない)、O_CREAT の CREATE (ENOSYS なら
+//   MKNOD と OPEN)
 // 出すのは、それぞれのシステムコールの答えと、サーバーが受けとった要求 (受けとった順)。引数はマウントするところを
 // 作るディレクトリ
 #define _GNU_SOURCE
@@ -32,9 +33,9 @@
 
 // ---- fuse.h (7.47) のうち使うもの ----
 enum {
-    LOOKUP = 1, FORGET = 2, GETATTR = 3, SETATTR = 4, READLINK = 5, OPEN = 14, READ = 15, WRITE = 16, STATFS = 17,
+    LOOKUP = 1, FORGET = 2, GETATTR = 3, SETATTR = 4, READLINK = 5, MKNOD = 8, OPEN = 14, READ = 15, WRITE = 16, STATFS = 17,
     RELEASE = 18, FSYNC = 20, SETXATTR = 21, GETXATTR = 22, LISTXATTR = 23, FLUSH = 25, INIT = 26, OPENDIR = 27,
-    READDIR = 28, RELEASEDIR = 29, ACCESS = 34, INTERRUPT = 36, DESTROY = 38, IOCTL = 39, POLL = 40, BATCH_FORGET = 42,
+    READDIR = 28, RELEASEDIR = 29, ACCESS = 34, CREATE = 35, INTERRUPT = 36, DESTROY = 38, IOCTL = 39, POLL = 40, BATCH_FORGET = 42,
     READDIRPLUS = 44, LSEEK = 46, STATX = 52,
 };
 #define FOPEN_DIRECT_IO (1 << 0)
@@ -135,6 +136,7 @@ struct dirent_hdr {
 static const char *opname(uint32_t op) {
     static const char *n[] = {
         [LOOKUP] = "LOOKUP", [FORGET] = "FORGET", [GETATTR] = "GETATTR", [SETATTR] = "SETATTR", [READLINK] = "READLINK",
+        [MKNOD] = "MKNOD", [CREATE] = "CREATE",
         [OPEN] = "OPEN", [READ] = "READ", [WRITE] = "WRITE", [STATFS] = "STATFS", [RELEASE] = "RELEASE", [FSYNC] = "FSYNC",
         [SETXATTR] = "SETXATTR", [GETXATTR] = "GETXATTR", [LISTXATTR] = "LISTXATTR", [FLUSH] = "FLUSH", [INIT] = "INIT",
         [OPENDIR] = "OPENDIR", [READDIR] = "READDIR", [RELEASEDIR] = "RELEASEDIR", [ACCESS] = "ACCESS",
@@ -188,6 +190,8 @@ struct shared {
     // 受けた順には出さず、親が forgets で出す)。bad_forget は形のおかしい FORGET の数
     volatile long looked[16], forgot[16];
     volatile int bad_forget;
+    // CREATE に ENOSYS と答える
+    volatile int no_create;
 };
 static struct shared *sh;
 
@@ -226,8 +230,11 @@ static struct node nodes[] = {
     {7, 1, "eio", 0100644, "", 0, 100, 0, -EIO},
     {8, 1, "vol", 0100644, "v\n", 2, 0, 0, 0},
     {9, 1, "keep", 0100644, "kept\n", 5, 100, FOPEN_KEEP_CACHE, 0},
+    // CREATE と MKNOD で作るもの (10 から)
+    {0}, {0}, {0}, {0},
 };
-#define NNODES (int)(sizeof nodes / sizeof nodes[0])
+static int nnodes = 9;
+#define NNODES nnodes
 
 static struct node *node_of(uint64_t id) {
     for (int i = 0; i < NNODES; i++)
@@ -328,6 +335,39 @@ static int serve_one(char *buf, ssize_t n) {
         a.attr_valid = nd->valid;
         fill_attr(&a.attr, nd);
         reply(h->unique, 0, &a, sizeof a);
+        return 0;
+    }
+    case CREATE:
+    case MKNOD: {
+        // CREATE は create_in (flags、mode、umask、open_flags)、MKNOD は mknod_in (mode、rdev、umask、padding)。そのあとに名前。
+        // 答えは entry_out (CREATE はそのあとに open_out)
+        uint32_t *in = arg;
+        const char *name = (const char *)arg + 16;
+        if (h->opcode == CREATE)
+            logf_("CREATE %llu %s flags %#x mode %o umask %o open_flags %u (%s uid %u gid %u)", (unsigned long long)h->nodeid, name,
+                  in[0], in[1], in[2], in[3], whom(h), h->uid, h->gid);
+        else
+            logf_("MKNOD %llu %s mode %o rdev %u umask %o (%s uid %u gid %u)", (unsigned long long)h->nodeid, name, in[0], in[1],
+                  in[2], whom(h), h->uid, h->gid);
+        if (h->opcode == CREATE && sh->no_create)
+            return reply(h->unique, -ENOSYS, NULL, 0), 0;
+        int exists = !strcmp(name, "neg");
+        for (int i = 0; i < NNODES; i++)
+            exists |= nodes[i].parent == h->nodeid && !strcmp(nodes[i].name, name);
+        if (exists || nnodes >= (int)(sizeof nodes / sizeof nodes[0]))
+            return reply(h->unique, exists ? -EEXIST : -ENOSPC, NULL, 0), 0;
+        struct node *c = &nodes[nnodes++];
+        *c = (struct node){(uint64_t)nnodes, h->nodeid, strdup(name), h->opcode == CREATE ? in[1] : in[0], "", 0, 100, 0, 0};
+        struct {
+            struct entry_out e;
+            struct open_out o;
+        } r = {0};
+        r.e.nodeid = c->id;
+        r.e.entry_valid = r.e.attr_valid = c->valid;
+        fill_attr(&r.e.attr, c);
+        r.o.fh = 1000 + c->id;
+        sh->looked[c->id]++;
+        reply(h->unique, 0, &r, h->opcode == CREATE ? sizeof r : sizeof r.e);
         return 0;
     }
     case OPEN:
@@ -1011,6 +1051,34 @@ int main(int argc, char **argv) {
         pstat("stat dir/a after", "dir/a");
         show();
         forgets("looked again");
+    }
+
+    printf("== create\n");
+    {
+        // O_CREAT は (名前を覚えていなければ LOOKUP のあと) CREATE 1 つで作って開く。O_EXCL であるものは要求なしに
+        // EEXIST (O_EXCL なら O_TRUNC は送らない)。サーバーの EEXIST は覚えた「ない」を捨てる。CREATE が ENOSYS なら、
+        // それからは MKNOD と OPEN (O_TRUNC は送らず、作ったばかりなので切りつめもしない)
+        umask(022);
+        int f = open(at("new"), O_CREAT | O_WRONLY, 0666);
+        printf("create new: %s\n", f >= 0 ? "ok" : err(f));
+        pstat("stat new", "new");
+        printf("close new: %s\n", err(close(f)));
+        show();
+        printf("create new again, excl: %s\n", err(open(at("new"), O_CREAT | O_EXCL | O_WRONLY, 0666)));
+        printf("create neg, excl, server says EEXIST: %s\n", err(open(at("neg"), O_CREAT | O_EXCL | O_TRUNC | O_WRONLY, 0600)));
+        pstat("stat neg after", "neg");
+        show();
+        sh->no_create = 1;
+        __sync_synchronize();
+        f = open(at("new2"), O_CREAT | O_RDWR | O_TRUNC, 0640);
+        printf("create new2, CREATE is ENOSYS: %s\n", f >= 0 ? "ok" : err(f));
+        close(f);
+        f = open(at("new3"), O_CREAT | O_RDWR, 0600);
+        printf("create new3: %s\n", f >= 0 ? "ok" : err(f));
+        close(f);
+        pstat("stat new3", "new3");
+        show();
+        forgets("created");
     }
 
     printf("== umount\n");

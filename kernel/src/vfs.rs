@@ -367,6 +367,21 @@ pub trait Inode {
     fn open_file(&self, _flags: u32) -> Option<Result<InodeRef, i64>> {
         None
     }
+    /// 覚えていても、ファイルシステムに聞きなおして引く (Linux の d_revalidate の LOOKUP_EXCL (O_CREAT と O_EXCL) と
+    /// LOOKUP_RENAME_TARGET (rename の行き先): FUSE は覚えた名前でも LOOKUP する)
+    fn lookup_fresh(&self, name: &str) -> Result<InodeRef, i64> {
+        self.lookup(name)
+    }
+    /// O_CREAT で、ふつうのファイルを作ってそのまま開く (Linux の i_op->atomic_open: FUSE の CREATE)。(作ったもの、開いた口
+    /// ごとの inode)。None なら create してから open_file で
+    fn create_open(&self, _name: &str, _mode: u32, _flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
+        None
+    }
+    /// 作ったものの持ち主をファイルシステムが決める (FUSE: サーバーが要求の uid と gid で。Linux の fuse は inode_init_owner
+    /// を使わない)。true なら作ったあとで持ち主を直さない (sysfile::own_new)
+    fn owns_new(&self) -> bool {
+        false
+    }
     /// close のたびに (Linux の f_op->flush: FUSE の FLUSH)。答えが close の答え
     fn flush(&self) -> Result<(), i64> {
         Ok(())
@@ -3083,6 +3098,11 @@ fn chain(path: &str) -> Result<Vec<Step>, i64> {
 ///   NO_XDEV: マウントをまたぐもの (入るのも、.. で出るのも、ほかのマウントへのリンクも) は EXDEV
 /// 最後の名前だけがなければ Missing (O_CREAT が作るところ)。答えは覚えない (lookup の PATHS は使わない)
 pub fn lookup_resolve(start: (InodeRef, String), path: &str, follow: bool, resolve: u64, creat: bool) -> Result<Resolved, i64> {
+    lookup_resolve_excl(start, path, follow, resolve, creat, false)
+}
+
+/// lookup_resolve の、O_CREAT と O_EXCL の open (excl): 最後の名前は覚えていても聞きなおす (Inode::lookup_fresh)
+pub fn lookup_resolve_excl(start: (InodeRef, String), path: &str, follow: bool, resolve: u64, creat: bool, excl: bool) -> Result<Resolved, i64> {
     let _p = crate::debug::span("vfs:resolve");
     let beneath = resolve & RESOLVE_BENEATH != 0;
     let in_root = resolve & RESOLVE_IN_ROOT != 0;
@@ -3152,7 +3172,7 @@ pub fn lookup_resolve(start: (InodeRef, String), path: &str, follow: bool, resol
         if c.len() > 255 {
             return Err(crate::why::at(-ENAMETOOLONG, &w, &c));
         }
-        let raw = match cur.lookup(&c) {
+        let raw = match if last && excl { cur.lookup_fresh(&c) } else { cur.lookup(&c) } {
             Ok(r) => r,
             Err(e) if e == -ENOENT && last => return Ok(Resolved::Missing(cur, w, c)),
             Err(e) => return Err(crate::why::at(e, &w, &c)),

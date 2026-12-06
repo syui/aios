@@ -21,7 +21,8 @@
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、
-// SPLICE、passthrough ... はなし)。O_CREAT は CREATE でなく MKNOD と OPEN。mmap は写せない (ENODEV)
+// SPLICE、passthrough ... はなし)。mmap は写せない (ENODEV)
+// - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -35,6 +36,7 @@ const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
 const EIO: i64 = 5;
 const ENOMEM: i64 = 12;
+const EEXIST: i64 = 17;
 const EAGAIN: i64 = 11;
 const EACCES: i64 = 13;
 const EFAULT: i64 = 14;
@@ -97,6 +99,7 @@ const OPENDIR: u32 = 27;
 const READDIR: u32 = 28;
 const RELEASEDIR: u32 = 29;
 const ACCESS: u32 = 34;
+const CREATE: u32 = 35;
 const INTERRUPT: u32 = 36;
 const IOCTL: u32 = 39;
 const BATCH_FORGET: u32 = 42;
@@ -144,6 +147,7 @@ const NO_LISTXATTR: u32 = 1 << 6;
 const NO_REMOVEXATTR: u32 = 1 << 7;
 const NO_INTERRUPT: u32 = 1 << 8;
 const NO_FSYNC: u32 = 1 << 9;
+const NO_CREATE: u32 = 1 << 10;
 
 // open の印
 const O_LARGEFILE: u32 = 0o400000;
@@ -1140,8 +1144,67 @@ impl Node {
         drop(gone);
     }
 
+    /// 覚えている名前 (期限のあいだ。force なら覚えていても見なおす) か LOOKUP (Linux の fuse_lookup と
+    /// fuse_dentry_revalidate)
+    fn lookup_in(&self, name: &str, force: bool) -> Result<InodeRef, i64> {
+        if name.len() > NAME_MAX {
+            return Err(-ENAMETOOLONG);
+        }
+        let old = match self.st.borrow().entries.get(name) {
+            Some((n, t)) if fresh(*t) && !force => return n.clone().map(|n| n as InodeRef).ok_or(-ENOENT),
+            Some((n, _)) => n.clone(),
+            None => None,
+        };
+        // 期限の切れた inode の覚え (Linux の fuse_dentry_revalidate): LOOKUP して、同じ nodeid なら覚えなおす (nlookup を
+        // 足す)。ちがう nodeid ならそれを忘れてもらい (FORGET)、しくじり (EINTR と ENOMEM のほか) や「ない」とともに、
+        // 覚えを捨てて LOOKUP しなおす。「ない」の覚えは、いつも LOOKUP しなおす
+        if let Some(old) = old {
+            match self.conn.request(LOOKUP, self.nodeid, &[&cname(name)], 128, false, How::Normal) {
+                Err(e) if e == -EINTR || e == -ENOMEM => return Err(e),
+                Ok(o) if u64_at(&o, 0) == old.nodeid => {
+                    old.nlookup.set(old.nlookup.get() + 1);
+                    let attr = &o[40..128];
+                    if !invalid_attr(attr) && (u32_at(attr, 60) ^ old.meta().mode) & S_IFMT == 0 {
+                        old.set_attr(attr, u64_at(&o, 24), u32_at(&o, 36));
+                        if let Some(e) = self.st.borrow_mut().entries.get_mut(name) {
+                            e.1 = until(u64_at(&o, 16), u32_at(&o, 32));
+                        }
+                        return Ok(old);
+                    }
+                }
+                Ok(o) if u64_at(&o, 0) != 0 => self.conn.queue_forget(u64_at(&o, 0), 1),
+                _ => {}
+            }
+            let gone = self.st.borrow_mut().entries.remove(name);
+            drop(gone);
+        }
+        let o = match self.conn.request(LOOKUP, self.nodeid, &[&cname(name)], 128, false, How::Normal) {
+            Ok(o) => o,
+            Err(e) => {
+                let gone = self.st.borrow_mut().entries.remove(name);
+                drop(gone);
+                return Err(e);
+            }
+        };
+        let nodeid = u64_at(&o, 0);
+        let ev = until(u64_at(&o, 16), u32_at(&o, 32));
+        // nodeid 0 は「ない」を期限のあいだ覚える
+        if nodeid == 0 {
+            self.remember(name, None, ev);
+            return Err(-ENOENT);
+        }
+        // 根は名前にならない (Linux の fuse_lookup も EIO)
+        let attr = &o[40..128];
+        if invalid_attr(attr) || nodeid == ROOT_ID {
+            return Err(-EIO);
+        }
+        let n = self.conn.iget(nodeid, attr, u64_at(&o, 24), u32_at(&o, 36));
+        self.remember(name, Some(n.clone()), ev);
+        Ok(n)
+    }
+
     /// 名前を作る要求の答え (entry_out) から inode を作り、名前を覚える (Linux の create_new_entry)
-    fn new_entry(&self, name: &str, o: &[u8], ty: u32) -> Result<InodeRef, i64> {
+    fn new_entry(&self, name: &str, o: &[u8], ty: u32) -> Result<Rc<Node>, i64> {
         let nodeid = u64_at(o, 0);
         let attr = &o[40..128];
         if nodeid == 0 || nodeid == ROOT_ID || invalid_attr(attr) || (u32_at(attr, 60) & S_IFMT) != ty {
@@ -1162,7 +1225,44 @@ impl Node {
 
     fn mk(&self, op: u32, name: &str, args: &[&[u8]], ty: u32) -> Result<InodeRef, i64> {
         let o = self.conn.request(op, self.nodeid, args, 128, false, How::Normal)?;
-        self.new_entry(name, &o, ty)
+        self.new_entry(name, &o, ty).map(|n| n as InodeRef)
+    }
+
+    /// CREATE (Linux の fuse_create_open): O_CREAT のふつうのファイルを作って開く。答えは entry_out と open_out。ENOSYS なら
+    /// 二度と聞かず、Ok(None) (MKNOD と OPEN で)。EEXIST なら覚えた名前を捨てる。答えがふつうのファイルでないなどは EIO
+    /// (開いた fh は返さない: Linux と同じ)
+    fn create_file(&self, name: &str, mode: u32, flags: u32) -> Result<Option<(InodeRef, InodeRef)>, i64> {
+        let umask = crate::proc::current().files().umask;
+        // O_EXCL なら O_TRUNC は送らない (Linux の lookup_open)
+        let trunc = if flags & O_EXCL != 0 { O_TRUNC } else { 0 };
+        let flags = (flags & !(O_NOCTTY | O_CLOEXEC | trunc)) | O_LARGEFILE;
+        let mut a = Vec::with_capacity(16);
+        put32(&mut a, flags);
+        put32(&mut a, S_IFREG | (mode & 0o7777 & !umask));
+        put32(&mut a, umask);
+        put32(&mut a, 0);
+        let o = match self.conn.request(CREATE, self.nodeid, &[&a, &cname(name)], 144, false, How::Normal) {
+            Ok(o) => o,
+            Err(e) if e == -ENOSYS => {
+                self.conn.set_no(NO_CREATE);
+                return Ok(None);
+            }
+            Err(e) => {
+                if e == -EEXIST {
+                    let gone = self.st.borrow_mut().entries.remove(name);
+                    drop(gone);
+                }
+                return Err(e);
+            }
+        };
+        let n = self.new_entry(name, &o, S_IFREG)?;
+        let (fh, open_flags) = (u64_at(&o, 128), u32_at(&o, 136));
+        if open_flags & FOPEN_KEEP_CACHE == 0 {
+            n.st.borrow_mut().pages.clear();
+        }
+        let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
+        let h = Rc::new(Handle { node: n.clone(), fh, flags, open_flags, dir: false, no_release: false });
+        Ok(Some((n as InodeRef, h as InodeRef)))
     }
 
     /// SETATTR (Linux の fuse_do_setattr)。答えの属性を覚える
@@ -1467,6 +1567,15 @@ impl Inode for Node {
     fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
         Some(Handle::open(self.rc(), flags).map(|h| h as InodeRef))
     }
+    fn create_open(&self, name: &str, mode: u32, flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
+        if !self.conn.has(NO_CREATE) {
+            return None;
+        }
+        self.create_file(name, mode, flags).transpose()
+    }
+    fn owns_new(&self) -> bool {
+        true
+    }
     /// umount: もう FORGET は送らない (Linux は SB_ACTIVE を落としてから inode を捨てる)
     fn unmounted(&self) {
         self.conn.st.borrow_mut().active = false;
@@ -1636,60 +1745,11 @@ impl Inode for Node {
     }
     /// 覚えている名前 (期限のあいだ) か LOOKUP (Linux の fuse_lookup と fuse_dentry_revalidate)
     fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
-        if name.len() > NAME_MAX {
-            return Err(-ENAMETOOLONG);
-        }
-        let old = match self.st.borrow().entries.get(name) {
-            Some((n, t)) if fresh(*t) => return n.clone().map(|n| n as InodeRef).ok_or(-ENOENT),
-            Some((n, _)) => n.clone(),
-            None => None,
-        };
-        // 期限の切れた inode の覚え (Linux の fuse_dentry_revalidate): LOOKUP して、同じ nodeid なら覚えなおす (nlookup を
-        // 足す)。ちがう nodeid ならそれを忘れてもらい (FORGET)、しくじり (EINTR と ENOMEM のほか) や「ない」とともに、
-        // 覚えを捨てて LOOKUP しなおす。「ない」の覚えは、いつも LOOKUP しなおす
-        if let Some(old) = old {
-            match self.conn.request(LOOKUP, self.nodeid, &[&cname(name)], 128, false, How::Normal) {
-                Err(e) if e == -EINTR || e == -ENOMEM => return Err(e),
-                Ok(o) if u64_at(&o, 0) == old.nodeid => {
-                    old.nlookup.set(old.nlookup.get() + 1);
-                    let attr = &o[40..128];
-                    if !invalid_attr(attr) && (u32_at(attr, 60) ^ old.meta().mode) & S_IFMT == 0 {
-                        old.set_attr(attr, u64_at(&o, 24), u32_at(&o, 36));
-                        if let Some(e) = self.st.borrow_mut().entries.get_mut(name) {
-                            e.1 = until(u64_at(&o, 16), u32_at(&o, 32));
-                        }
-                        return Ok(old);
-                    }
-                }
-                Ok(o) if u64_at(&o, 0) != 0 => self.conn.queue_forget(u64_at(&o, 0), 1),
-                _ => {}
-            }
-            let gone = self.st.borrow_mut().entries.remove(name);
-            drop(gone);
-        }
-        let o = match self.conn.request(LOOKUP, self.nodeid, &[&cname(name)], 128, false, How::Normal) {
-            Ok(o) => o,
-            Err(e) => {
-                let gone = self.st.borrow_mut().entries.remove(name);
-                drop(gone);
-                return Err(e);
-            }
-        };
-        let nodeid = u64_at(&o, 0);
-        let ev = until(u64_at(&o, 16), u32_at(&o, 32));
-        // nodeid 0 は「ない」を期限のあいだ覚える
-        if nodeid == 0 {
-            self.remember(name, None, ev);
-            return Err(-ENOENT);
-        }
-        // 根は名前にならない (Linux の fuse_lookup も EIO)
-        let attr = &o[40..128];
-        if invalid_attr(attr) || nodeid == ROOT_ID {
-            return Err(-EIO);
-        }
-        let n = self.conn.iget(nodeid, attr, u64_at(&o, 24), u32_at(&o, 36));
-        self.remember(name, Some(n.clone()), ev);
-        Ok(n)
+        self.lookup_in(name, false)
+    }
+    /// 覚えていても LOOKUP で見なおす (Linux の fuse_dentry_revalidate の LOOKUP_EXCL と LOOKUP_RENAME_TARGET)
+    fn lookup_fresh(&self, name: &str) -> Result<InodeRef, i64> {
+        self.lookup_in(name, true)
     }
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
         let h = Handle::open(self.rc(), 0o200000)?;
@@ -1972,11 +2032,20 @@ impl Inode for Handle {
     fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
         self.node.lookup(name)
     }
+    fn lookup_fresh(&self, name: &str) -> Result<InodeRef, i64> {
+        self.node.lookup_fresh(name)
+    }
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
         self.node.readdir()
     }
     fn create(&self, name: &str, mode: u32, node: NewNode) -> Result<InodeRef, i64> {
         self.node.create(name, mode, node)
+    }
+    fn create_open(&self, name: &str, mode: u32, flags: u32) -> Option<Result<(InodeRef, InodeRef), i64>> {
+        self.node.create_open(name, mode, flags)
+    }
+    fn owns_new(&self) -> bool {
+        true
     }
     fn link(&self, name: &str, target: &InodeRef) -> Result<(), i64> {
         self.node.link(name, target)
