@@ -268,7 +268,19 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   られない (EPERM)。切れたら待つ人を起こす (聞きなおすと ENOTCONN で POLLERR: Linux の fuse_end_polls)。聞くと眠るので、
   ファイルも epoll も借りずに聞く (Inode::poll)。epoll の fd の poll (入れ子) は、前に聞いたビットで答える (Linux は聞き
   なおす)
-- ないもの: WRITEBACK_CACHE、POSIX_ACL、fuseblk、fusectl。MAP_SHARED で書いたページは、
+- fusectl (mount -t fusectl、ふつうは /sys/fs/fuse/connections (0555 の空のディレクトリ)。Linux の fs/fuse/control.c): 1 つだけの
+  ファイルシステム (magic 0x65735543) に、マウントしたつながりごとのディレクトリ (名前はマウントの st_dev をカーネルの dev_t
+  (major << 20 | minor) にしたもの。0500、持ち主は user_id と group_id。新しいものから並ぶ)。消えるのは umount で切るとき
+  (abort や umount -f ではまだある)。waiting (0400) は終わっていない要求の数 (FORGET のほかはみな: INIT の答えを待つ要求、
+  INIT と RELEASE も)、abort (0200) は書くと切る、max_background と congestion_threshold (0600。前からは 12 と 9、INIT の答えで
+  0 でなければそれに。root でないサーバーなら RAM で決まる上限 (Linux の max_user_bgreq: RAM の 1/8192 を 392 で割ったもの)
+  まで) は位置 0 で kstrtoul (頭に +、0x は 16 進、0 は 8 進、終わりに改行 1 つまで、66 バイトまで。数がなければ EINVAL、
+  あふれたら ERANGE) で 0 から 65535 まで (CAP_SYS_ADMIN がなければ上限まで)。abort を読む、waiting に書くのは EINVAL。消えた
+  つながりのファイルは、読むと 0 バイト、書くと何もせずに長さ。作るのは EACCES、mkdir、消す、名前を変えるのは EPERM。aios の
+  ちがい: ファイルの位置は動かせて write でも進む (Linux は nonseekable_open で lseek と pread / pwrite が ESPIPE、write では
+  位置が進まないので同じ口で何度も書ける)、chmod と chown は EPERM (Linux は inode に残る)。max_background と
+  congestion_threshold は覚えるだけ (aios はうしろの要求をためない)
+- ないもの: WRITEBACK_CACHE、POSIX_ACL、fuseblk。MAP_SHARED で書いたページは、
   ときどきの書き出しと sync(2) では書かない (眠る要求を、表を借りたまま送れないので: 上の msync、fsync、close、外すときだけ)。
   のこりは doc/todo.json の fuse
 

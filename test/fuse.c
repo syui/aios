@@ -242,6 +242,8 @@ struct shared {
     volatile uint32_t poll_rev;
     volatile int poll_err, poll_wake, polls;
     volatile uint64_t kh;
+    // INIT で答える max_background と congestion_threshold (0 なら前のまま)
+    volatile uint16_t init_bg, init_cong;
 };
 static struct shared *sh;
 
@@ -765,6 +767,8 @@ static int serve_init(char *buf, int checks) {
     o.flags = init_flags;
     o.max_write = 65536;
     o.time_gran = 1;
+    o.max_background = sh->init_bg;
+    o.congestion_threshold = sh->init_cong;
     reply(h->unique, 0, &o, sizeof o);
     return 0;
 }
@@ -1007,6 +1011,124 @@ static void ewait_show(const char *what, int ep, int ms) {
     for (int i = 0; i < n; i++)
         printf(" %#x/%llu", e[i].events, (unsigned long long)e[i].data.u64);
     printf("\n");
+}
+
+// ---- fusectl ----
+static char ctlmnt[320];
+// つながり A と B のディレクトリの名前 (マウントのデバイスの番号。マシンごとにちがうので A と B と出す)
+static unsigned ctl_a, ctl_b;
+
+// マウントのデバイスの番号 (mountinfo の major:minor を、カーネルの dev_t (major << 20 | minor) に)
+static unsigned ctl_dev(const char *mp) {
+    FILE *m = fopen("/proc/self/mountinfo", "r");
+    char line[1024], path[512];
+    unsigned ma, mi, dev = 0;
+    while (m && fgets(line, sizeof line, m))
+        if (sscanf(line, "%*d %*d %u:%u %*s %511s", &ma, &mi, path) == 3 && !strcmp(path, mp))
+            dev = ma << 20 | mi;
+    if (m)
+        fclose(m);
+    return dev;
+}
+
+static const char *ctl_alias(const char *n) {
+    char x[16];
+    snprintf(x, sizeof x, "%u", ctl_a);
+    if (ctl_a && !strcmp(n, x))
+        return "A";
+    snprintf(x, sizeof x, "%u", ctl_b);
+    if (ctl_b && !strcmp(n, x))
+        return "B";
+    return n[0] >= '0' && n[0] <= '9' ? "other" : n;
+}
+
+// "A/waiting" のような名前を fusectl の下のパスに
+static const char *ctl_path(const char *rel) {
+    static char p[400];
+    if ((rel[0] == 'A' || rel[0] == 'B') && (rel[1] == 0 || rel[1] == '/'))
+        snprintf(p, sizeof p, "%s/%u%s", ctlmnt, rel[0] == 'A' ? ctl_a : ctl_b, rel + 1);
+    else
+        snprintf(p, sizeof p, "%s/%s", ctlmnt, rel);
+    return p;
+}
+
+static void ctl_list(const char *what, const char *rel) {
+    DIR *d = opendir(ctl_path(rel));
+    if (!d) {
+        printf("%s: %s\n", what, err(-1));
+        return;
+    }
+    printf("%s:", what);
+    struct dirent *e;
+    while ((e = readdir(d)))
+        printf(" %s(%d)", ctl_alias(e->d_name), e->d_type);
+    printf("\n");
+    closedir(d);
+}
+
+static void ctl_stat(const char *rel) {
+    struct stat s;
+    int r = lstat(ctl_path(rel), &s);
+    if (r < 0)
+        printf("stat %s: %s\n", rel, err(r));
+    else
+        printf("stat %s: mode %o uid %u gid %u nlink %lu size %lld\n", rel, s.st_mode, s.st_uid, s.st_gid, (unsigned long)s.st_nlink,
+               (long long)s.st_size);
+}
+
+static void put_esc(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\n')
+            printf("\\n");
+        else if (s[i] == 0)
+            printf("\\0");
+        else
+            putchar(s[i]);
+    }
+}
+
+static void ctl_read_fd(const char *what, int f) {
+    char b[64];
+    ssize_t n = read(f, b, sizeof b);
+    printf("%s: ", what);
+    if (n < 0) {
+        printf("%s\n", err(n));
+        return;
+    }
+    putchar('"');
+    put_esc(b, n);
+    printf("\"\n");
+}
+
+static void ctl_read(const char *rel) {
+    int f = open(ctl_path(rel), O_RDONLY);
+    char what[64];
+    snprintf(what, sizeof what, "read %s", rel);
+    if (f < 0) {
+        printf("%s: open %s\n", what, err(f));
+        return;
+    }
+    ctl_read_fd(what, f);
+    close(f);
+}
+
+static void ctl_write_fd(const char *what, int f, const char *s, size_t len) {
+    ssize_t n = write(f, s, len);
+    printf("%s \"", what);
+    put_esc(s, len);
+    printf("\": %s\n", err(n));
+}
+
+static void ctl_write(const char *rel, const char *s, size_t len) {
+    int f = open(ctl_path(rel), O_WRONLY);
+    char what[64];
+    snprintf(what, sizeof what, "write %s", rel);
+    if (f < 0) {
+        printf("%s: open %s\n", what, err(f));
+        return;
+    }
+    ctl_write_fd(what, f, s, len);
+    close(f);
 }
 
 int main(int argc, char **argv) {
@@ -1892,6 +2014,169 @@ int main(int argc, char **argv) {
         if (m)
             fclose(m);
         printf("mounted after: %s\n", still ? "yes" : "no");
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+    }
+
+    printf("== fusectl\n");
+    {
+        // /sys/fs/fuse/connections (Linux の fs/fuse/control.c): つながりごとのディレクトリ (名前はマウントのデバイスの番号) に
+        // waiting、abort、max_background、congestion_threshold。ファイルシステムは 1 つだけで、どこにマウントしても同じ
+        struct stat cs;
+        int r = stat("/sys/fs/fuse/connections", &cs);
+        printf("stat /sys/fs/fuse/connections: %s mode %o\n", err(r), r == 0 ? cs.st_mode : 0);
+        snprintf(ctlmnt, sizeof ctlmnt, "%s/fuse-ctl", base);
+        mkdir(ctlmnt, 0755);
+        printf("mount fusectl: %s\n", err(mount("fusectl", ctlmnt, "fusectl", 0, NULL)));
+        struct statfs sf;
+        r = statfs(ctlmnt, &sf);
+        printf("statfs: %s magic %#lx\n", err(r), r == 0 ? (unsigned long)sf.f_type : 0);
+        ctl_list("ls before", ".");
+        ctl_stat(".");
+
+        // A: root のつながり (INIT で上限を答えないので、前からの 12 と 9)。INIT は数えない
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount A: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        ctl_a = ctl_dev(mnt);
+        ctl_read("A/waiting");
+        srv = start(fd, 0, 0);
+        close(fd);
+        struct stat ms;
+        r = stat(mnt, &ms);
+        printf("stat A: %s, the dir is named by st_dev: %s\n", err(r),
+               r == 0 && (major(ms.st_dev) << 20 | minor(ms.st_dev)) == ctl_a ? "yes" : "no");
+
+        // B: user_id 1000 のつながり (INIT で 100 と 50)。ディレクトリとファイルの持ち主は 1000。root でなければ、上限は RAM で決まる
+        // 上限 (Linux の max_user_bgreq) まで
+        sh->init_bg = 100;
+        sh->init_cong = 50;
+        int fd2 = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=1000,group_id=1000", fd2);
+        printf("mount B: %s\n", err(mount("fusetest", mnt2, "fuse", 0, opts)));
+        ctl_b = ctl_dev(mnt2);
+        pid_t srv2 = start(fd2, 0, 0);
+        close(fd2);
+        pid_t c = fork();
+        if (c == 0) {
+            if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000))
+                _exit(1);
+            printf("uid 1000: stat B: %s\n", err(stat(mnt2, &ms)));
+            ctl_read("B/max_background");
+            ctl_write("B/max_background", "50", 2);
+            ctl_write("B/max_background", "65535", 5);
+            ctl_read("B/max_background");
+            ctl_read("A/waiting");
+            ctl_stat("A");
+            _exit(0);
+        }
+        int st;
+        waitpid(c, &st, 0);
+        sh->init_bg = sh->init_cong = 0;
+        ctl_list("ls", ".");
+        ctl_stat(".");
+        ctl_stat("A");
+        ctl_stat("B");
+        ctl_list("ls A", "A");
+        const char *files[] = {"waiting", "abort", "max_background", "congestion_threshold"};
+        char rel[64];
+        for (int i = 0; i < 4; i++) {
+            snprintf(rel, sizeof rel, "A/%s", files[i]);
+            ctl_stat(rel);
+        }
+        ctl_stat("B/max_background");
+        ctl_stat("A/nothing");
+        ctl_stat("12345");
+        ctl_read("A/waiting");
+        ctl_read("A/max_background");
+        ctl_read("A/congestion_threshold");
+        ctl_read("B/congestion_threshold");
+        ctl_read("A/abort");
+        ctl_write("A/waiting", "1", 1);
+
+        // 上限を書く (kstrtoul: 頭に +、0x は 16 進、0 は 8 進、終わりに改行 1 つまで。NUL で終わり。あふれたら ERANGE)
+        static const struct {
+            const char *s;
+            size_t len;
+        } ws[] = {{"20", 2}, {"0x20\n", 5}, {"010", 3}, {"+7", 2}, {"0", 1}, {"65535", 5}, {"65536", 5}, {"abc", 3}, {"12x", 3},
+                  {"12\n\n", 4}, {"-1", 2}, {" 5", 2}, {"", 0}, {"+", 1}, {"0x", 2}, {"08", 2}, {"0X1f", 4}, {"13\0junk", 8},
+                  {"99999999999999999999999", 23}, {"99999999999999999999999x", 24}};
+        for (size_t i = 0; i < sizeof ws / sizeof ws[0]; i++) {
+            ctl_write("A/max_background", ws[i].s, ws[i].len);
+            ctl_read("A/max_background");
+        }
+        char longv[80];
+        memset(longv, '0', sizeof longv);
+        longv[sizeof longv - 1] = '9';
+        ctl_write("A/congestion_threshold", longv, sizeof longv);
+        ctl_read("A/congestion_threshold");
+        longv[65] = '7';
+        ctl_write("A/congestion_threshold", longv, sizeof longv);
+        ctl_read("A/congestion_threshold");
+        ctl_write("A/max_background", "12", 2);
+        // 読んだあとは位置が 0 でないので EINVAL
+        int f = open(ctl_path("A/congestion_threshold"), O_RDWR);
+        ctl_read_fd("read", f);
+        ctl_write_fd("write after read", f, "5", 1);
+        close(f);
+
+        // 作る、消す、名前を変える
+        printf("mkdir: %s\n", err(mkdir(ctl_path("x"), 0755)));
+        printf("mkdir in A: %s\n", err(mkdir(ctl_path("A/x"), 0755)));
+        printf("creat: %s\n", err(open(ctl_path("x"), O_CREAT | O_WRONLY, 0644)));
+        printf("creat in A: %s\n", err(open(ctl_path("A/x"), O_CREAT | O_WRONLY, 0644)));
+        printf("symlink: %s\n", err(symlink("y", ctl_path("x"))));
+        printf("unlink A/waiting: %s\n", err(unlink(ctl_path("A/waiting"))));
+        printf("rmdir A: %s\n", err(rmdir(ctl_path("A"))));
+        char from[400];
+        snprintf(from, sizeof from, "%s", ctl_path("A/waiting"));
+        printf("rename A/waiting: %s\n", err(rename(from, ctl_path("A/w2"))));
+        f = open(ctl_path("A/max_background"), O_WRONLY | O_TRUNC);
+        // (fd の番号は出さない: 手本の Linux は 3 から 5 にテストの入れ物を開いている)
+        printf("open O_TRUNC: %s\n", err(f < 0 ? f : 0));
+        if (f >= 0)
+            close(f);
+        ctl_read("A/max_background");
+
+        // waiting: 答えを待つ要求の数。abort で切る (umount -f と同じ)
+        sh->hung = 0;
+        c = fork();
+        if (c == 0) {
+            struct stat s;
+            _exit(lstat(at("hang"), &s) < 0 ? errno : 0);
+        }
+        for (int i = 0; i < 500 && !sh->hung; i++)
+            usleep(10000);
+        usleep(50000);
+        ctl_read("A/waiting");
+        ctl_write("A/abort", "x", 1);
+        waitpid(c, &st, 0);
+        errno = WEXITSTATUS(st);
+        printf("stat hang: %s\n", err(errno ? -1 : 0));
+        ctl_read("A/waiting");
+        printf("stat A after abort: %s\n", err(stat(mnt, &ms)));
+        wait_server(srv);
+        ctl_list("ls A after abort", "A");
+
+        // 外すと消える。開いたままのファイルは、読むと 0 バイト、書くと (数なら) 何もせずに長さ
+        int keep = open(ctl_path("A/max_background"), O_RDWR);
+        int keepw = open(ctl_path("A/waiting"), O_RDONLY);
+        printf("umount A: %s\n", err(umount2(mnt, 0)));
+        ctl_list("ls after umount A", ".");
+        ctl_stat(".");
+        ctl_stat("A");
+        ctl_read_fd("read kept max_background", keep);
+        ctl_read_fd("read kept waiting", keepw);
+        ctl_write_fd("write kept", keep, "5", 1);
+        ctl_write_fd("write kept", keep, "abc", 3);
+        close(keep);
+        close(keepw);
+        printf("umount B: %s\n", err(umount2(mnt2, 0)));
+        wait_server(srv2);
+        ctl_list("ls after umount B", ".");
+        printf("umount fusectl: %s\n", err(umount2(ctlmnt, 0)));
+        rmdir(ctlmnt);
         __sync_synchronize();
         for (; shown < sh->n; shown++)
             printf("  srv: %s\n", sh->line[shown]);

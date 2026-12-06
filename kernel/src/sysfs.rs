@@ -83,6 +83,9 @@ enum Node {
     /// /sys/fs、/sys/fs/cgroup、/sys/kernel/cgroup とその中のファイル (CG_FILES の番号)
     Fs,
     FsCgroup,
+    /// /sys/fs/fuse と、fusectl のマウント点 connections (Linux の fuse_sysfs_init。どちらも空)
+    FsFuse,
+    FsFuseConns,
     KernelCgroup,
     KernelCgroupFile(u8),
     Module,
@@ -346,6 +349,8 @@ impl SysInode {
             Node::Security => 11,
             Node::Fs => 32,
             Node::FsCgroup => 33,
+            Node::FsFuse => 0xb_0000,
+            Node::FsFuseConns => 0xb_0001,
             Node::KernelCgroup => 34,
             Node::KernelCgroupFile(k) => 35 + k as u64,
             Node::Module => 12,
@@ -433,7 +438,7 @@ impl SysInode {
     fn is_dir(&self) -> bool {
         matches!(
             self.node,
-            Node::Root | Node::Block | Node::Disk | Node::Queue | Node::Part(_) | Node::Class | Node::ClassNet | Node::Net(_) | Node::NetStats(_) | Node::Devices | Node::System | Node::Cpu | Node::Vulns | Node::CpuN(_) | Node::Kernel | Node::Security | Node::Fs | Node::FsCgroup | Node::KernelCgroup | Node::Module | Node::ModAa | Node::ModAaParams | Node::Firmware | Node::Efi | Node::EfiVars | Node::Acpi | Node::AcpiTables | Node::AcpiSub(_) | Node::AcpiHotplug | Node::AcpiHp(_)
+            Node::Root | Node::Block | Node::Disk | Node::Queue | Node::Part(_) | Node::Class | Node::ClassNet | Node::Net(_) | Node::NetStats(_) | Node::Devices | Node::System | Node::Cpu | Node::Vulns | Node::CpuN(_) | Node::Kernel | Node::Security | Node::Fs | Node::FsCgroup | Node::FsFuse | Node::FsFuseConns | Node::KernelCgroup | Node::Module | Node::ModAa | Node::ModAaParams | Node::Firmware | Node::Efi | Node::EfiVars | Node::Acpi | Node::AcpiTables | Node::AcpiSub(_) | Node::AcpiHotplug | Node::AcpiHp(_)
                 | Node::Dev | Node::DevChar | Node::Bus | Node::BusPlatform | Node::Platform | Node::PlatDev(_) | Node::PlatClass(_) | Node::Chr(_) | Node::ClassOf(_)
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
@@ -445,7 +450,8 @@ impl SysInode {
         let l = || chrdevs();
         match self.node {
             Node::Root | Node::Block | Node::Class | Node::Devices | Node::Kernel | Node::Module | Node::Firmware | Node::Dev | Node::Bus | Node::Fs => Node::Root,
-            Node::FsCgroup => Node::Fs,
+            Node::FsCgroup | Node::FsFuse => Node::Fs,
+            Node::FsFuseConns => Node::FsFuse,
             Node::KernelCgroup => Node::Kernel,
             Node::KernelCgroupFile(_) => Node::KernelCgroup,
             Node::Disk => Node::Block,
@@ -688,6 +694,8 @@ impl Inode for SysInode {
     fn meta(&self) -> Meta {
         let link = self.link();
         let mode = match self.node {
+            // マウントするための空のディレクトリは 0555 (Linux の sysfs_create_mount_point)
+            Node::FsFuseConns => S_IFDIR | 0o555,
             // Linux の /sys のディレクトリは 0755 (kobject のディレクトリ。/proc は 0555)
             _ if self.is_dir() => S_IFDIR | 0o755,
             _ if link.is_some() => S_IFLNK | 0o777,
@@ -842,6 +850,8 @@ impl Inode for SysInode {
                 _ => return Err(-ENOENT),
             },
             Node::Fs if name == "cgroup" => Node::FsCgroup,
+            Node::Fs if name == "fuse" => Node::FsFuse,
+            Node::FsFuse if name == "connections" => Node::FsFuseConns,
             Node::Kernel if name == "cgroup" => Node::KernelCgroup,
             Node::KernelCgroup => Node::KernelCgroupFile(pos(&CG_FILES)?),
             Node::Dev if name == "char" => Node::DevChar,
@@ -1039,8 +1049,12 @@ impl Inode for SysInode {
                 add("firmware".into(), Node::Firmware);
                 add("fs".into(), Node::Fs);
             }
-            Node::Fs => add("cgroup".into(), Node::FsCgroup),
-            Node::FsCgroup => {}
+            Node::Fs => {
+                add("cgroup".into(), Node::FsCgroup);
+                add("fuse".into(), Node::FsFuse);
+            }
+            Node::FsFuse => add("connections".into(), Node::FsFuseConns),
+            Node::FsCgroup | Node::FsFuseConns => {}
             Node::KernelCgroup => {
                 for (k, n) in CG_FILES.iter().enumerate() {
                     add((*n).into(), Node::KernelCgroupFile(k as u8));

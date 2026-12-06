@@ -30,6 +30,8 @@
 //   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)。umount -f (MNT_FORCE) は外せるかを見る前に切る
+// - fusectl (mount -t fusectl、/sys/fs/fuse/connections): つながりごとに waiting、abort、max_background、
+//   congestion_threshold (下の「fusectl」)
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (WRITEBACK_CACHE、POSIX_ACL、SPLICE、
 // passthrough ... はなし)。MAP_SHARED で書いたページは、ときどきの書き出しと sync(2) では書かない。INVAL_INODE は写した
 // (mmap) ページは捨てない
@@ -75,6 +77,8 @@ const WRITE_IN: usize = 40;
 const PAGE: usize = 4096;
 /// 1 つの要求で運ぶページの数 (Linux の FUSE_DEFAULT_MAX_PAGES_PER_REQ) と、INIT の max_pages の上限 (fuse_max_pages_limit)
 const DEFAULT_MAX_PAGES: u32 = 32;
+/// INIT で決まらなければ (Linux の FUSE_DEFAULT_MAX_BACKGROUND。congestion_threshold はその 3/4)
+const DEFAULT_MAX_BACKGROUND: u32 = 12;
 const MAX_PAGES_LIMIT: u32 = 256;
 /// 先読み (Linux の bdi の ra_pages: VM_READAHEAD_PAGES。INIT の max_readahead)
 const READAHEAD: usize = 128 * 1024;
@@ -284,6 +288,24 @@ struct Req {
     answer: RefCell<Option<Result<Vec<u8>, i64>>>,
     /// 待つ人のいない要求 (INIT、RELEASE): 答えたら (切れても) 呼ぶ
     end: End,
+    /// fusectl の waiting に数える (Linux の FR_WAITING: FORGET のほかはみな。INIT と RELEASE も)
+    _waiting: Waiting,
+}
+
+/// 終わっていない要求の数え (Linux の num_waiting: fusectl の waiting。INIT の答えを待つあいだも)。落とすと減る
+struct Waiting(Rc<Cell<u64>>);
+
+impl Waiting {
+    fn new(c: &Rc<Cell<u64>>) -> Self {
+        c.set(c.get() + 1);
+        Waiting(c.clone())
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
 }
 
 /// 待つ人のいない要求の終わりに呼ぶもの
@@ -305,6 +327,8 @@ pub struct Conn {
     /// ファイルシステムの番号 (InodeRef::id の .0)
     fs: usize,
     st: RefCell<St>,
+    /// 終わっていない要求の数 (Waiting)
+    waiting: Rc<Cell<u64>>,
 }
 
 struct St {
@@ -350,6 +374,12 @@ struct St {
     khctr: u64,
     /// poll で起こしを頼んだ口 (kh から: Linux の fc->polled_files)
     polled: BTreeMap<u64, Weak<PollWait>>,
+    /// INIT で決まる上限 (fusectl の max_background と congestion_threshold。aios は使わない)
+    max_background: u32,
+    congestion: u32,
+    /// fusectl にある (マウントから umount まで: Linux の fuse_ctl_add_conn と fuse_ctl_remove_conn)。マウントした時
+    ctl: bool,
+    born: u64,
 }
 
 impl Conn {
@@ -401,6 +431,7 @@ impl Conn {
     /// 要求を作る (まだ並べない)。Normal は INIT の答えまで待つ (Linux の fuse_get_req: SIGKILL でだけ起きる)
     #[allow(clippy::too_many_arguments)]
     fn make(&self, op: u32, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How, end: End) -> Result<Rc<Req>, i64> {
+        let _w = (how == How::Normal).then(|| Waiting::new(&self.waiting));
         if how == How::Normal {
             loop {
                 {
@@ -425,12 +456,12 @@ impl Conn {
             st.reqctr += 2;
             st.reqctr
         };
-        Ok(Self::build(op, unique, nodeid, args, out, argvar, how, end))
+        Ok(self.build(op, unique, nodeid, args, out, argvar, how, end))
     }
 
     /// 要求の形を作る
     #[allow(clippy::too_many_arguments)]
-    fn build(op: u32, unique: u64, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How, end: End) -> Rc<Req> {
+    fn build(&self, op: u32, unique: u64, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How, end: End) -> Rc<Req> {
         let len = IN_HEADER + args.iter().map(|a| a.len()).sum::<usize>();
         let (uid, gid, pid) = match how {
             How::NoCreds => (0, 0, 0),
@@ -460,6 +491,7 @@ impl Conn {
             interrupted: Cell::new(false),
             answer: RefCell::new(None),
             end,
+            _waiting: Waiting::new(&self.waiting),
         })
     }
 
@@ -469,7 +501,7 @@ impl Conn {
         if !self.st.borrow().connected {
             return Err(-ENOTCONN);
         }
-        self.queue(Self::build(NOTIFY_REPLY, unique, nodeid, args, 0, false, How::Force, Some(ignore_end)));
+        self.queue(self.build(NOTIFY_REPLY, unique, nodeid, args, 0, false, How::Force, Some(ignore_end)));
         Ok(())
     }
 
@@ -707,6 +739,19 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
                     }
                 }
                 st.max_write = if minor < 5 { 4096 } else { u32_at(&o, 20).max(4096) };
+                // max_background と congestion_threshold (0 は変えない。CAP_SYS_ADMIN のないサーバーは
+                // max_user_bgreq / max_user_congthresh まで: Linux の process_init_limits)
+                if minor >= 13 {
+                    let admin = crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN);
+                    let lim = |v: u16| if admin { v as u32 } else { (v as u32).min(user_limit()) };
+                    let (bg, cg) = (u16::from_le_bytes([o[16], o[17]]), u16::from_le_bytes([o[18], o[19]]));
+                    if bg != 0 {
+                        st.max_background = lim(bg);
+                    }
+                    if cg != 0 {
+                        st.congestion = lim(cg);
+                    }
+                }
             }
             _ => st.conn_error = true,
         }
@@ -1305,7 +1350,12 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             name_max: NAME_LOW_MAX,
             khctr: 0,
             polled: BTreeMap::new(),
+            max_background: DEFAULT_MAX_BACKGROUND,
+            congestion: DEFAULT_MAX_BACKGROUND * 3 / 4,
+            ctl: true,
+            born: crate::timer::epoch_ns(),
         }),
+        waiting: Rc::new(Cell::new(0)),
     });
     // 根は rootmode で、属性はまだ覚えていない (はじめの stat で GETATTR: Linux の fuse_get_root_inode)
     let root = Node::new(&conn, ROOT_ID, Meta { ino: ROOT_ID, mode: rootmode, nlink: 1, ..Meta::default() });
@@ -2113,7 +2163,11 @@ impl Inode for Node {
     }
     /// umount: もう FORGET は送らない (Linux は SB_ACTIVE を落としてから inode を捨てる)
     fn unmounted(&self) {
-        self.conn.st.borrow_mut().active = false;
+        {
+            let mut st = self.conn.st.borrow_mut();
+            st.active = false;
+            st.ctl = false;
+        }
         self.conn.abort();
     }
     /// Linux の fuse_permission: default_permissions なら mode と持ち主で、ないなら mode はサーバーが決める (ふつうの
@@ -2706,5 +2760,254 @@ impl Inode for Handle {
     }
     fn try_statfs(&self) -> Result<[u8; 120], i64> {
         self.node.try_statfs()
+    }
+}
+
+// ---- fusectl (/sys/fs/fuse/connections: Linux の fs/fuse/control.c) ----
+//
+//   N/                     マウントしたつながり (N は FUSE のマウントのデバイスの番号 (st_dev)。0500、持ち主は user_id と
+//                          group_id。マウントで足し、umount で消す。新しいものが先)
+//   N/waiting              終わっていない要求の数 (0400。FORGET のほかはみな: INIT と RELEASE も)
+//   N/abort                書くとつながりを切る (0200。umount -f と同じ)
+//   N/max_background       INIT で決まる上限 (0600。書けるのは 0 から 65535 まで。aios は使わない)
+//   N/congestion_threshold (同じ)
+// ファイルシステムは 1 つだけ (どこにマウントしても同じもの: Linux の get_tree_single)。aios のちがい: ファイルの位置は
+// 動かせて write でも進む (Linux は nonseekable_open で ESPIPE、write では進まない)、chmod と chown はできない。上限は
+// 覚えるだけ (aios はうしろの要求をためない)
+
+const FUSECTL_MAGIC: u64 = 0x6573_5543;
+const ERANGE: i64 = 34;
+/// (名前, mode)。読む順は新しいものから (Linux の dcache_readdir)
+const CTL_FILES: [(&str, u32); 4] = [("waiting", 0o400), ("abort", 0o200), ("max_background", 0o600), ("congestion_threshold", 0o600)];
+
+/// いまの fusectl の根 (だれも持たなくなったら、次のマウントで作りなおす)
+static CTL_ROOT: crate::cell::Bkl<Option<Weak<CtlInode>>> = crate::cell::Bkl::new(None);
+
+#[derive(Clone)]
+enum Ctl {
+    Root,
+    Dir(Weak<Conn>),
+    File(Weak<Conn>, u8),
+}
+
+pub struct CtlInode {
+    fs: usize,
+    node: Ctl,
+    ino: u64,
+    uid: u32,
+    gid: u32,
+    born: u64,
+}
+
+/// mount -t fusectl
+pub fn mount_ctl(_data: &str) -> Result<InodeRef, i64> {
+    let r = CTL_ROOT.get();
+    if let Some(root) = r.as_ref().and_then(|w| w.upgrade()) {
+        return Ok(root);
+    }
+    let root = Rc::new(CtlInode { fs: vfs::new_fs_id(), node: Ctl::Root, ino: 1, uid: 0, gid: 0, born: crate::timer::epoch_ns() });
+    *r = Some(Rc::downgrade(&root));
+    Ok(root)
+}
+
+/// fusectl にあるつながり (新しいものから)
+fn ctl_conns() -> Vec<Rc<Conn>> {
+    CONNS.get().iter().rev().filter_map(|w| w.upgrade()).filter(|c| c.st.borrow().ctl).collect()
+}
+
+/// つながりのディレクトリの名前 (Linux の fc->dev: カーネルの dev_t)
+fn ctl_name(c: &Conn) -> String {
+    let (ma, mi) = vfs::fs_dev(c.fs);
+    alloc::format!("{}", (ma << 20) | mi)
+}
+
+/// root でないサーバーと書く人の上限 (Linux の max_user_bgreq と max_user_congthresh: RAM の 1/8192 を 392 で割ったもの)
+fn user_limit() -> u32 {
+    ((crate::memlayout::ram_size() >> 13) / 392).min(0xffff) as u32
+}
+
+/// Linux の kstrtoul (base 0): 頭の +、0x (16 進) と 0 (8 進)、終わりに改行 1 つまで。数がなければ EINVAL、あふれたら ERANGE
+fn kstrtoul(b: &[u8]) -> Result<u64, i64> {
+    let b = &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())];
+    let mut s = b.strip_prefix(b"+").unwrap_or(b);
+    let base = match s {
+        [b'0', x, h, ..] if x | 0x20 == b'x' && h.is_ascii_hexdigit() => 16,
+        [b'0', ..] => 8,
+        _ => 10,
+    };
+    if base == 16 {
+        s = &s[2..];
+    }
+    let (mut v, mut n, mut over) = (0u64, 0, false);
+    while let Some(d) = s.get(n).and_then(|&c| (c as char).to_digit(base)) {
+        match v.checked_mul(base as u64).and_then(|x| x.checked_add(d as u64)) {
+            Some(x) => v = x,
+            None => over = true,
+        }
+        n += 1;
+    }
+    if over {
+        return Err(-ERANGE);
+    }
+    let rest = &s[n..];
+    if n == 0 || !rest.strip_prefix(b"\n").unwrap_or(rest).is_empty() {
+        return Err(crate::why::inval());
+    }
+    Ok(v)
+}
+
+impl CtlInode {
+    /// まだ fusectl にあるつながり
+    fn conn(&self) -> Option<Rc<Conn>> {
+        match &self.node {
+            Ctl::Dir(w) | Ctl::File(w, _) => w.upgrade().filter(|c| c.st.borrow().ctl),
+            Ctl::Root => None,
+        }
+    }
+
+    fn dir_of(&self, c: &Rc<Conn>) -> CtlInode {
+        let st = c.st.borrow();
+        CtlInode { fs: self.fs, node: Ctl::Dir(Rc::downgrade(c)), ino: 2 + c.fs as u64 * 5, uid: st.user_id, gid: st.group_id, born: st.born }
+    }
+
+    fn file_of(&self, i: usize) -> CtlInode {
+        let Ctl::Dir(w) = &self.node else { unreachable!() };
+        CtlInode { fs: self.fs, node: Ctl::File(w.clone(), i as u8), ino: self.ino + 1 + i as u64, uid: self.uid, gid: self.gid, born: self.born }
+    }
+}
+
+impl Inode for CtlInode {
+    fn id(&self) -> (usize, u64) {
+        (self.fs, self.ino)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn meta(&self) -> Meta {
+        let (mode, nlink) = match &self.node {
+            Ctl::Root => (S_IFDIR | 0o755, 2 + ctl_conns().len() as u32),
+            Ctl::Dir(_) => (S_IFDIR | 0o500, 2),
+            Ctl::File(_, i) => (S_IFREG | CTL_FILES[*i as usize].1, 1),
+        };
+        let t = self.born;
+        Meta { ino: self.ino, mode, nlink, uid: self.uid, gid: self.gid, size: 0, rdev: 0, blocks: 0, mtime: t, ctime: t, atime: t }
+    }
+    /// 読む (abort は読めない: EINVAL)。消えたつながりは 0 バイト
+    fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        let Ctl::File(_, i) = self.node else { return Err(-vfs::EISDIR) };
+        if i == 1 {
+            return Err(crate::why::inval());
+        }
+        let Some(c) = self.conn() else { return Ok(0) };
+        let v = match i {
+            0 => c.waiting.get(),
+            2 => c.st.borrow().max_background as u64,
+            _ => c.st.borrow().congestion as u64,
+        };
+        let s = alloc::format!("{}\n", v);
+        let b = s.as_bytes();
+        let n = buf.len().min(b.len().saturating_sub(off));
+        buf[..n].copy_from_slice(&b[off..off + n]);
+        Ok(n)
+    }
+    /// abort は書けば切る (中身は見ない)。上限は頭から 1 回で、0 から 65535 まで (CAP_SYS_ADMIN がなければ user_limit
+    /// まで)。waiting は書けない
+    fn write_at(&self, off: usize, b: &[u8]) -> Result<usize, i64> {
+        let Ctl::File(_, i) = self.node else { return Err(-vfs::EISDIR) };
+        match i {
+            0 => Err(crate::why::inval()),
+            1 => {
+                if let Some(c) = self.conn() {
+                    c.abort();
+                }
+                Ok(b.len())
+            }
+            _ => {
+                if off != 0 {
+                    return Err(crate::why::inval());
+                }
+                let t = kstrtoul(&b[..b.len().min(66)])?;
+                let admin = crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN);
+                if t > if admin { 0xffff } else { user_limit() as u64 } {
+                    return Err(crate::why::inval());
+                }
+                if let Some(c) = self.conn() {
+                    let mut st = c.st.borrow_mut();
+                    if i == 2 {
+                        st.max_background = t as u32;
+                    } else {
+                        st.congestion = t as u32;
+                    }
+                }
+                Ok(b.len())
+            }
+        }
+    }
+    fn whole_write(&self) -> bool {
+        matches!(self.node, Ctl::File(..))
+    }
+    /// 0 バイトも数として読む (空なので EINVAL)
+    fn writes_empty(&self) -> bool {
+        matches!(self.node, Ctl::File(..))
+    }
+    fn truncate(&self, _: usize) -> Result<(), i64> {
+        Ok(())
+    }
+    fn readlink(&self) -> Result<String, i64> {
+        Err(crate::why::inval())
+    }
+    fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
+        match &self.node {
+            Ctl::Root => ctl_conns().iter().find(|c| ctl_name(c) == name).map(|c| Rc::new(self.dir_of(c)) as InodeRef).ok_or(-ENOENT),
+            Ctl::Dir(_) if self.conn().is_some() => {
+                let i = CTL_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)?;
+                Ok(Rc::new(self.file_of(i)))
+            }
+            Ctl::Dir(_) => Err(-ENOENT),
+            Ctl::File(..) => Err(-vfs::ENOTDIR),
+        }
+    }
+    fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
+        let mut v = Vec::new();
+        match &self.node {
+            Ctl::Root => {
+                for c in ctl_conns() {
+                    v.push(DirEntry { name: ctl_name(&c), ino: self.dir_of(&c).ino, mode: S_IFDIR | 0o500 });
+                }
+            }
+            Ctl::Dir(_) if self.conn().is_some() => {
+                for i in (0..CTL_FILES.len()).rev() {
+                    v.push(DirEntry { name: CTL_FILES[i].0.into(), ino: self.ino + 1 + i as u64, mode: S_IFREG | CTL_FILES[i].1 });
+                }
+            }
+            Ctl::Dir(_) => {}
+            Ctl::File(..) => return Err(-vfs::ENOTDIR),
+        }
+        Ok(v)
+    }
+    /// 作るのは EACCES (ふつうのファイル: Linux の lookup_open) か EPERM (mkdir など: i_op がない)
+    fn create(&self, _: &str, _: u32, kind: NewNode) -> Result<InodeRef, i64> {
+        Err(if matches!(kind, NewNode::File) { -EACCES } else { -EPERM })
+    }
+    fn link(&self, _: &str, _: &InodeRef) -> Result<(), i64> {
+        Err(-EPERM)
+    }
+    fn unlink(&self, _: &str, _: bool) -> Result<(), i64> {
+        Err(-EPERM)
+    }
+    fn rename(&self, _: &str, _: &InodeRef, _: &str) -> Result<(), i64> {
+        Err(-EPERM)
+    }
+    fn set_mode(&self, _: u32) -> Result<(), i64> {
+        Err(-EPERM)
+    }
+    fn set_owner(&self, _: Option<u32>, _: Option<u32>) -> Result<(), i64> {
+        Err(-EPERM)
+    }
+    fn set_mtime(&self, _: u64) -> Result<(), i64> {
+        Err(-EPERM)
+    }
+    fn statfs(&self) -> [u8; 120] {
+        crate::tmpfs::statfs_bytes(FUSECTL_MAGIC, 4096, 0, 0, 0, 0)
     }
 }
