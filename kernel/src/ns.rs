@@ -586,6 +586,14 @@ pub fn show_uid_raw(u: u32) -> u32 {
     }
 }
 
+/// show_uid_raw の gid
+pub fn show_gid_raw(g: u32) -> u32 {
+    match &crate::proc::current_cred_ref().ns.user {
+        Some(n) if g != u32::MAX => n.maps.borrow().gid.iter().flatten().find(|&&(_, o, c)| g >= o && g - o < c).map_or(u32::MAX, |&(i, o, _)| i + (g - o)),
+        _ => g,
+    }
+}
+
 // [lockless]
 pub fn show_gid(g: u32) -> u32 {
     match &crate::proc::current_cred_ref().ns.user {

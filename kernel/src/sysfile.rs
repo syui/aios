@@ -1865,10 +1865,15 @@ pub fn faccessat(dirfd: i64, pathp: usize, mode: u64, flags: u64) -> R {
     if let Some(r) = ino.access(want) {
         return r.map(|_| 0);
     }
-    let (c, real) = (cred::current(), flags & AT_EACCESS == 0);
-    if want != 0 && !c.may(&ino.meta(), want, real) {
-        crate::why::perm(&ino.meta(), want, c, real);
-        return Err(-cred::EACCES);
+    // ファイルシステムの許し (FUSE の default_permissions の聞きなおしと ACL も) を、実の id で (Linux の
+    // access_override_creds と inode_permission)
+    if want != 0 {
+        let c = cred::current();
+        if flags & AT_EACCESS == 0 {
+            vfs::may(&ino, &ino.meta(), &c.access_override(), want)?;
+        } else {
+            vfs::may(&ino, &ino.meta(), c, want)?;
+        }
     }
     Ok(0)
 }
@@ -4438,13 +4443,20 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
             }
             inode_of(fd)
         }
-        None => {
-            let ino = at(dirfd, pathp, flags)?;
-            if write {
+        // 書くなら、たどるのは 1 度 (Linux の filename_setxattr: たどってから mnt_want_write。2 度たどると FUSE の許しを
+        // 2 度たずねる)
+        None if write => {
+            let path = user_str(pathp)?;
+            if path.is_empty() {
+                let ino = at_path(dirfd, &path, flags)?;
                 writable_at(dirfd, pathp, flags)?;
+                return Ok(ino);
             }
+            let (p, ino) = at_full(dirfd, &path, flags)?;
+            vfs::check_writable(&p)?;
             Ok(ino)
         }
+        None => at(dirfd, pathp, flags),
     }
 }
 
@@ -4471,6 +4483,9 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
         proc::current().pt().copy_in(&mut v, value).ok_or(-EFAULT)?;
     }
     let ino = xattr_target(fd, dirfd, pathp, at_flags, true)?;
+    if let Some(k) = vfs::acl::kind(&name) {
+        return set_acl(fd, dirfd, pathp, &ino, k, (size != 0).then_some(&v[..]));
+    }
     if name == crate::cred::FCAPS && size != 0 && !crate::cred::fcaps_valid(&v) {
         // vfs_caps の形 (Linux の validheader: 版 2 は 20 バイト、版 3 は 24。版 1 はつけられない)
         return Err(crate::why::inval());
@@ -4483,10 +4498,63 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     Ok(0)
 }
 
+/// system.posix_acl_access と _default を書く・消す (Linux の do_set_acl、vfs_set_acl、vfs_remove_acl と set_posix_acl):
+/// 形 (呼ぶ人の namespace の id。版がちがえば EOPNOTSUPP、半端や知らない tag は EINVAL。頭だけなら消す)、変えられない
+/// ファイルは EPERM、delegation をこわし、ACL を持たなければ EOPNOTSUPP、ディレクトリでないものの default は EACCES (消す
+/// のは何もせずに 0)、持ち主か CAP_FOWNER でなければ EPERM、posix_acl_valid (EINVAL)、それからファイルシステム。
+/// XATTR_CREATE と XATTR_REPLACE は見ない
+fn set_acl(fd: Option<u64>, dirfd: i64, pathp: usize, ino: &InodeRef, kind: usize, v: Option<&[u8]>) -> R {
+    let acl = match v {
+        Some(v) => vfs::acl::from_xattr(v, &|u, id| if u { crate::ns::take_uid(id).ok() } else { crate::ns::take_gid(id).ok() })?,
+        None => None,
+    };
+    if ino.guard_flags() != 0 {
+        return Err(-cred::EPERM);
+    }
+    break_deleg(ino)?;
+    if !ino.posix_acl() {
+        return Err(-vfs::EOPNOTSUPP);
+    }
+    let m = ino.meta();
+    if kind == 1 && m.mode & S_IFMT != vfs::S_IFDIR {
+        if acl.is_some() {
+            return Err(-cred::EACCES);
+        }
+    } else {
+        if !cred::current().owns(&m) {
+            return Err(-cred::EPERM);
+        }
+        if let Some(a) = &acl {
+            vfs::acl::valid(a)?;
+        }
+        ino.set_acl(kind, acl.as_ref())?;
+    }
+    xattr_changed(fd, dirfd, pathp);
+    Ok(0)
+}
+
 /// getxattr、lgetxattr、fgetxattr、getxattrat (大きさ 0 は値の大きさ、小さければ ERANGE、65536 より大きい buf は 65536 に)
 pub fn getxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep: usize, value: usize, size: usize) -> R {
     let name = xattr_name(namep)?;
     let ino = xattr_target(fd, dirfd, pathp, at_flags, false)?;
+    // ACL は見せる形にしなおす (Linux の do_get_acl と vfs_get_acl: xattr_permission は見ない。持たない・シンボリック
+    // リンクは EOPNOTSUPP、なければ ENODATA)
+    if let Some(k) = vfs::acl::kind(&name) {
+        if !ino.posix_acl() || ino.meta().mode & S_IFMT == vfs::S_IFLNK {
+            return Err(-vfs::EOPNOTSUPP);
+        }
+        let a = ino.get_acl(k)?.ok_or(-XA_ENODATA)?;
+        let v = vfs::acl::to_xattr(&a, &|u, id| if u { crate::ns::show_uid_raw(id) } else { crate::ns::show_gid_raw(id) });
+        if size == 0 {
+            return Ok(v.len() as i64);
+        }
+        let room = size.min(XATTR_SIZE_MAX);
+        if v.len() > room {
+            return Err(if room >= XATTR_SIZE_MAX { -E2BIG } else { -ERANGE });
+        }
+        out(value, &v)?;
+        return Ok(v.len() as i64);
+    }
     xattr_permission(&ino, &name, false)?;
     // 大きさのままファイルシステムに聞くもの (FUSE の GETXATTR: ERANGE もサーバーが)
     if let Some(r) = ino.getxattr_sized(&name, size.min(XATTR_SIZE_MAX)) {
@@ -4548,6 +4616,9 @@ pub fn listxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, list:
 pub fn removexattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep: usize) -> R {
     let name = xattr_name(namep)?;
     let ino = xattr_target(fd, dirfd, pathp, at_flags, true)?;
+    if let Some(k) = vfs::acl::kind(&name) {
+        return set_acl(fd, dirfd, pathp, &ino, k, None);
+    }
     xattr_permission(&ino, &name, true)?;
     xattr_security(&name)?;
     break_deleg(&ino)?;

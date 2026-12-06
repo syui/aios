@@ -40,6 +40,20 @@ int main(int argc, char **argv) {
   mkdir(sd, 0755);
   symlink("f", l);
   mkfifo(fifo, 0644);
+  // ACL の名前 (system.posix_acl_access / _default): ACL を持たないファイルシステムでも、書くのは形をたしかめてから
+  {
+    unsigned char acl[28] = {2, 0, 0, 0, 1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff, 4, 0, 4, 0, 0xff, 0xff, 0xff, 0xff, 0x20, 0, 4, 0, 0xff, 0xff, 0xff, 0xff};
+    unsigned char bad[28];
+    memcpy(bad, acl, sizeof bad);
+    bad[0] = 3;
+    char av[256];
+    printf("acl get (access %d, default %d, dir default %d)\n", e(getxattr(f, "system.posix_acl_access", av, sizeof av)), e(getxattr(f, "system.posix_acl_default", av, sizeof av)),
+           e(getxattr(sd, "system.posix_acl_default", av, sizeof av)));
+    printf("acl set (valid %d, version 3 %d, partial %d, header only %d, empty %d, short %d, file default %d)\n", e(setxattr(f, "system.posix_acl_access", acl, sizeof acl, 0)),
+           e(setxattr(f, "system.posix_acl_access", bad, sizeof bad, 0)), e(setxattr(f, "system.posix_acl_access", acl, 10, 0)), e(setxattr(f, "system.posix_acl_access", acl, 4, 0)),
+           e(setxattr(f, "system.posix_acl_access", acl, 0, 0)), e(setxattr(f, "system.posix_acl_access", acl, 2, 0)), e(setxattr(f, "system.posix_acl_default", acl, sizeof acl, 0)));
+    printf("acl remove (access %d, default %d)\n", e(removexattr(f, "system.posix_acl_access")), e(removexattr(sd, "system.posix_acl_default")));
+  }
   int s = e(setxattr(f, "user.a", "hello", 5, 0));
   printf("set user.a %d\n", s);
   if (s == -EOPNOTSUPP) {

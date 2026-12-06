@@ -192,6 +192,13 @@ impl Cred {
         if bits & want == want {
             return true;
         }
+        self.may_cap(m, want, real)
+    }
+
+    /// mode のビット (や ACL) で足りないとき、capability で許すか (Linux の generic_permission の後半)
+    // [lockless]
+    fn may_cap(&self, m: &Meta, want: u32, real: bool) -> bool {
+        let uid = if real { self.uid } else { self.fsuid };
         // access(2) は実の id で、capability は実の uid が 0 なら permitted、ほかはなし (Linux の access_override_creds。
         // SECBIT_NO_SETUID_FIXUP ならそのまま)。ふつうは effective (fsuid を 0 でなくすとファイルのものは外れる)
         let caps = if real && self.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
@@ -224,6 +231,44 @@ impl Cred {
             crate::why::perm(m, want, self, false);
             Err(-EACCES)
         }
+    }
+
+    /// ACL を持つファイルシステムの許し (Linux の generic_permission の acl_permission_check と check_acl)。みなに
+    /// mode のビットがあって「ACL なし」を覚えている (none: Linux の no_acl_inode) ならよい。持ち主は mode のビットで、
+    /// ほかの人は組のビットがあれば acl (ACCESS の ACL を聞く) の ACL で、なければ組かほかのビットで。だめなら capability
+    /// (ACL を聞いたしくじりはそのまま返す)
+    pub fn check_acl(&self, m: &Meta, want: u32, none: bool, acl: &mut dyn FnMut() -> Result<Option<crate::vfs::acl::Acl>, i64>) -> Result<(), i64> {
+        let mask = want & 7;
+        let ok = if mask * 0o111 & !m.mode & 0o777 == 0 && none {
+            true
+        } else if m.uid == self.fsuid {
+            (m.mode >> 6) & mask == mask
+        } else {
+            match if m.mode & 0o070 != 0 { acl()? } else { None } {
+                Some(a) => crate::vfs::acl::permission(&a, m, self, mask)?,
+                None => {
+                    let bits = if self.fsgid == m.gid || self.groups.contains(&m.gid) { (m.mode >> 3) & 7 } else { m.mode & 7 };
+                    bits & mask == mask
+                }
+            }
+        };
+        if ok || self.may_cap(m, want, false) {
+            Ok(())
+        } else {
+            crate::why::perm(m, want, self, false);
+            Err(-EACCES)
+        }
+    }
+
+    /// access(2) の id (Linux の access_override_creds): fsuid と fsgid を実の id に、capability は実の uid が root なら
+    /// permitted、ほかはなし (SECBIT_NO_SETUID_FIXUP ならそのまま)
+    pub fn access_override(&self) -> Cred {
+        let mut c = self.clone();
+        (c.fsuid, c.fsgid) = (self.uid, self.gid);
+        if self.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
+            c.cap_eff = if crate::ns::is_root_kuid(self, self.uid) { self.cap_prm } else { 0 };
+        }
+        c
     }
 
     /// may の答えを決めた組: 0 持ち主、1 グループ、2 ほか、3 root (why.rs)

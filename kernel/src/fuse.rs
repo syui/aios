@@ -40,7 +40,9 @@
 //   congestion_threshold (下の「fusectl」)
 // - 書き戻しのキャッシュ (WRITEBACK_CACHE): write はページのキャッシュにためて、fsync、close、sync、ときどきの書き出しで
 //   WRITE_CACHE の WRITE と時刻の SETATTR に。大きさと時刻はカーネルのもの
-// aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (POSIX_ACL、SPLICE、passthrough ...
+// - POSIX ACL: system.posix_acl_* は GETXATTR / SETXATTR / REMOVEXATTR。POSIX_ACL なら default_permissions にし、許しに
+//   ACCESS の ACL を使う (inode ごとに覚え、属性を聞きなおすときなどに忘れる)
+// aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (SPLICE、passthrough ...
 // はなし)。INVAL_INODE と開くときに捨てるのは、写した (mmap) ページは捨てない
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
@@ -69,6 +71,8 @@ const ECONNABORTED: i64 = 103;
 const ENOTCONN: i64 = 107;
 const ECONNREFUSED: i64 = 111;
 const EPERM: i64 = 1;
+const E2BIG: i64 = 7;
+const ENODATA: i64 = 61;
 
 /// /dev/fuse (Linux の misc の FUSE_MINOR)
 const MAJOR: u32 = 10;
@@ -150,9 +154,10 @@ const WRITEBACK_CACHE: u64 = 1 << 16;
 const NO_OPEN_SUPPORT: u64 = 1 << 17;
 const PARALLEL_DIROPS: u64 = 1 << 18;
 const MAX_PAGES: u64 = 1 << 22;
+const POSIX_ACL: u64 = 1 << 20;
 const NO_OPENDIR_SUPPORT: u64 = 1 << 24;
 const INIT_EXT: u64 = 1 << 30;
-/// aios が受けられる機能 (Linux 7.4 の fuse_new_init はもっと多い: POSIX_ACL、SPLICE ...)
+/// aios が受けられる機能 (Linux 7.4 の fuse_new_init はもっと多い: SPLICE、HANDLE_KILLPRIV ...)
 const INIT_FLAGS: u64 = ASYNC_READ
     | BIG_WRITES
     | HAS_IOCTL_DIR
@@ -161,6 +166,7 @@ const INIT_FLAGS: u64 = ASYNC_READ
     | WRITEBACK_CACHE
     | NO_OPEN_SUPPORT
     | PARALLEL_DIROPS
+    | POSIX_ACL
     | MAX_PAGES
     | NO_OPENDIR_SUPPORT
     | INIT_EXT;
@@ -396,6 +402,8 @@ struct St {
     rdplus_auto: bool,
     /// INIT の WRITEBACK_CACHE: 書いたものをページのキャッシュにためて、あとで書き出す (Linux の fc->writeback_cache)
     writeback_cache: bool,
+    /// INIT の POSIX_ACL: default_permissions になり、許しを ACL でも見る (Linux の fc->posix_acl)
+    posix_acl: bool,
     nodes: BTreeMap<u64, Weak<Node>>,
     root: Weak<Node>,
     /// /dev/fuse の開いた口の数 (0 になったら切る)
@@ -777,6 +785,10 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
                     st.rdplus = flags & DO_READDIRPLUS != 0;
                     st.rdplus_auto = st.rdplus && flags & READDIRPLUS_AUTO != 0;
                     st.writeback_cache = flags & WRITEBACK_CACHE != 0;
+                    if flags & POSIX_ACL != 0 {
+                        st.default_permissions = true;
+                        st.posix_acl = true;
+                    }
                     if flags & MAX_PAGES != 0 {
                         st.max_pages = MAX_PAGES_LIMIT.min((u16::from_le_bytes([o[28], o[29]]) as u32).max(1));
                         // PATH_MAX の名前は 2 ページいることがある (rename)
@@ -806,6 +818,10 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
             _ => st.conn_error = true,
         }
         st.initialized = true;
+        // POSIX_ACL で default_permissions になった
+        if st.posix_acl {
+            vfs::set_fs_opts(conn.fs, show_opts(&st));
+        }
     }
     crate::proc::wakeup(conn.init_chan());
 }
@@ -1019,6 +1035,7 @@ fn notify(conn: &Rc<Conn>, code: i32, b: &[u8]) -> Result<(), i64> {
             }
             let n = conn.node(u64_at(b, 0)).ok_or(-ENOENT)?;
             let (off, len) = (u64_at(b, 8) as i64, u64_at(b, 16) as i64);
+            n.forget_acls();
             let mut st = n.st.borrow_mut();
             st.attr_until = 0;
             if off >= 0 {
@@ -1401,6 +1418,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             rdplus: false,
             rdplus_auto: false,
             writeback_cache: false,
+            posix_acl: false,
             nodes: BTreeMap::new(),
             root: Weak::new(),
             devs: 1,
@@ -1419,17 +1437,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
     // 根は rootmode で、属性はまだ覚えていない (はじめの stat で GETATTR: Linux の fuse_get_root_inode)
     let root = Node::new(&conn, ROOT_ID, Meta { ino: ROOT_ID, mode: rootmode, nlink: 1, ..Meta::default() });
     conn.st.borrow_mut().root = Rc::downgrade(&root);
-    // mountinfo のオプション (Linux の fuse_show_options)
-    let mut opts = alloc::format!(",user_id={},group_id={}", uid, gid);
-    if dp {
-        opts.push_str(",default_permissions");
-    }
-    if ao {
-        opts.push_str(",allow_other");
-    }
-    if max_read != u32::MAX {
-        opts.push_str(&alloc::format!(",max_read={}", max_read.max(4096)));
-    }
+    let opts = show_opts(&conn.st.borrow());
     vfs::set_fs_opts(fs, opts);
     *dev.conn.borrow_mut() = Some(conn.clone());
     let l = CONNS.get();
@@ -1437,6 +1445,21 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
     l.push(Rc::downgrade(&conn));
     send_init(&conn);
     Ok(root)
+}
+
+/// mountinfo のオプション (Linux の fuse_show_options。INIT の答えの POSIX_ACL で default_permissions も)
+fn show_opts(st: &St) -> String {
+    let mut opts = alloc::format!(",user_id={},group_id={}", st.user_id, st.group_id);
+    if st.default_permissions {
+        opts.push_str(",default_permissions");
+    }
+    if st.allow_other {
+        opts.push_str(",allow_other");
+    }
+    if st.max_read != u32::MAX {
+        opts.push_str(&alloc::format!(",max_read={}", st.max_read));
+    }
+    opts
 }
 
 /// いまあるつながり (drop_caches が覚えを捨てる相手)
@@ -1474,6 +1497,17 @@ pub struct Node {
     st: RefCell<NodeSt>,
 }
 
+/// POSIX ACL の覚え (Linux の i_acl と i_default_acl)
+#[derive(Default)]
+enum AclCache {
+    /// まだ聞いていない (忘れた: Linux の ACL_NOT_CACHED)
+    #[default]
+    NotCached,
+    /// 覚えない (POSIX_ACL がわかる前に作った inode。根もそう: Linux の fuse_init_inode の ACL_DONT_CACHE)
+    DontCache,
+    Cached(Option<vfs::acl::Acl>),
+}
+
 #[derive(Default)]
 struct NodeSt {
     meta: Meta,
@@ -1509,6 +1543,10 @@ struct NodeSt {
     wfh: Vec<u64>,
     /// 書き戻しのキャッシュの FLUSH のあと: 次の stat は聞きなおす (Linux の inval_mask の STATX_BLOCKS)
     blocks_stale: bool,
+    /// POSIX ACL の覚え (access と default)
+    acl: [AclCache; 2],
+    /// ACL を忘れるたびに増える (聞いているあいだに忘れたら覚えない: Linux の uncached_acl_sentinel)
+    acl_gen: u64,
 }
 
 impl NodeSt {
@@ -1545,12 +1583,13 @@ impl Drop for Node {
 
 impl Node {
     fn new(conn: &Rc<Conn>, nodeid: u64, meta: Meta) -> Rc<Node> {
+        let acl = if conn.st.borrow().posix_acl { [AclCache::NotCached, AclCache::NotCached] } else { [AclCache::DontCache, AclCache::DontCache] };
         let n = Rc::new_cyclic(|me| Node {
             conn: conn.clone(),
             nodeid,
             me: me.clone(),
             nlookup: Cell::new(0),
-            st: RefCell::new(NodeSt { meta, ..NodeSt::default() }),
+            st: RefCell::new(NodeSt { meta, acl, ..NodeSt::default() }),
         });
         conn.st.borrow_mut().nodes.insert(nodeid, Rc::downgrade(&n));
         n
@@ -1565,6 +1604,53 @@ impl Node {
     fn invalidate(&self) {
         self.st.borrow_mut().drop_pages();
         crate::vm::file_changed(self.id());
+    }
+
+    /// 覚えた ACL を忘れる (Linux の forget_all_cached_acls: 覚えないものはそのまま)。属性を聞きなおすとき、SETATTR、
+    /// ACL を書いたとき、名前を LOOKUP で見なおしたとき、INVAL_INODE
+    fn forget_acls(&self) {
+        let mut st = self.st.borrow_mut();
+        st.acl_gen += 1;
+        for a in st.acl.iter_mut() {
+            if !matches!(a, AclCache::DontCache) {
+                *a = AclCache::NotCached;
+            }
+        }
+    }
+
+    /// ACL (Linux の __fuse_get_acl): 覚えていればそれ、なければ GETXATTR をページの大きさで聞く (ENODATA と大きさ 0 は
+    /// なし、GETXATTR を持たないサーバーもなし、ERANGE は E2BIG、形のまちがいは EINVAL か EOPNOTSUPP)。覚えられる
+    /// inode なら覚える (しくじりは覚えない)
+    fn acl(&self, kind: usize) -> Result<Option<vfs::acl::Acl>, i64> {
+        let generation = {
+            let st = self.st.borrow();
+            if let AclCache::Cached(a) = &st.acl[kind] {
+                return Ok(a.clone());
+            }
+            st.acl_gen
+        };
+        let a = if !self.conn.has(NO_GETXATTR) {
+            None
+        } else {
+            match self.getxattr_sized(vfs::acl::name(kind), PAGE).unwrap() {
+                Ok((n, v)) if n > 0 => vfs::acl::from_xattr(&v, &|_, id| Some(id))?,
+                Ok(_) => None,
+                Err(e) if e == -ENODATA || (e == -EOPNOTSUPP && !self.conn.has(NO_GETXATTR)) => None,
+                Err(e) if e == -ERANGE => return Err(-E2BIG),
+                Err(e) => return Err(e),
+            }
+        };
+        let mut st = self.st.borrow_mut();
+        if st.acl_gen == generation && matches!(st.acl[kind], AclCache::NotCached) {
+            st.acl[kind] = AclCache::Cached(a.clone());
+        }
+        Ok(a)
+    }
+
+    /// POSIX_ACL の許し (Linux の generic_permission と check_acl: ACCESS の ACL を、覚えていなければ聞く)
+    fn check_acl(&self, cred: &crate::cred::Cred, m: &Meta, want: u32) -> Result<(), i64> {
+        let none = matches!(self.st.borrow().acl[0], AclCache::Cached(None));
+        cred.check_acl(m, want, none, &mut || self.acl(0))
     }
 
     fn set_attr(&self, a: &[u8], valid: u64, nsec: u32) {
@@ -1594,8 +1680,9 @@ impl Node {
         self.st.borrow_mut().attr_until = 0;
     }
 
-    /// GETATTR (fh があれば FUSE_GETATTR_FH で)
+    /// GETATTR (fh があれば FUSE_GETATTR_FH で)。覚えた ACL も忘れる (Linux の fuse_perm_getattr と fuse_update_get_attr)
     fn do_getattr(&self, fh: Option<u64>) -> Result<(), i64> {
+        self.forget_acls();
         let mut a = Vec::with_capacity(16);
         put32(&mut a, if fh.is_some() { GETATTR_FH } else { 0 });
         put32(&mut a, 0);
@@ -1686,6 +1773,7 @@ impl Node {
                     old.nlookup.set(old.nlookup.get() + 1);
                     let attr = &o[40..128];
                     if !invalid_attr(attr) && (u32_at(attr, 60) ^ old.meta().mode) & S_IFMT == 0 {
+                        old.forget_acls();
                         old.set_attr(attr, u64_at(&o, 24), u32_at(&o, 36));
                         if let Some(e) = self.st.borrow_mut().entries.get_mut(name) {
                             e.1 = until(u64_at(&o, 16), u32_at(&o, 32));
@@ -1883,6 +1971,10 @@ impl Node {
         let attr = &o[16..104];
         if invalid_attr(attr) || (u32_at(attr, 60) ^ self.meta().mode) & S_IFMT != 0 {
             return Err(-EIO);
+        }
+        // サーバーが ACL も変えたかもしれない (Linux の fuse_setattr)
+        if self.conn.st.borrow().posix_acl {
+            self.forget_acls();
         }
         Ok(o)
     }
@@ -2911,12 +3003,14 @@ impl Inode for Node {
         }
         let now = if refreshed { self.meta() } else { *m };
         if dp {
-            let mut r = cred.check(&now, want);
+            let posix = self.conn.st.borrow().posix_acl;
+            let check = |m: &Meta| if posix { self.check_acl(cred, m, want) } else { cred.check(m, want) };
+            let mut r = check(&now);
             if r == Err(-EACCES) && !refreshed {
                 if let Err(e) = self.do_getattr(None) {
                     return Some(Err(e));
                 }
-                r = cred.check(&self.meta(), want);
+                r = check(&self.meta());
             }
             return Some(r);
         }
@@ -3040,6 +3134,36 @@ impl Inode for Node {
                 r.map(|_| ())
             }
         }
+    }
+    /// FUSE はいつも ACL を持つ (Linux の fuse_fill_super_common の SB_POSIXACL。POSIX_ACL がなければ、ACL は聞いて
+    /// 書くだけで許しには使わない: fuse_get_inode_acl)
+    fn posix_acl(&self) -> bool {
+        true
+    }
+    fn get_acl(&self, kind: usize) -> Result<Option<vfs::acl::Acl>, i64> {
+        self.acl(kind)
+    }
+    /// Linux の fuse_set_acl: SETXATTR (flags 0) か REMOVEXATTR。POSIX_ACL なら覚えた ACL と属性を忘れる
+    fn set_acl(&self, kind: usize, acl: Option<&vfs::acl::Acl>) -> Result<(), i64> {
+        if !self.conn.has(NO_SETXATTR) {
+            return Err(-EOPNOTSUPP);
+        }
+        let name = vfs::acl::name(kind);
+        let r = match acl {
+            Some(a) => {
+                let v = vfs::acl::to_xattr(a, &|_, id| id);
+                if v.len() > PAGE {
+                    return Err(-E2BIG);
+                }
+                self.setxattr(name, Some(&v), 0)
+            }
+            None => self.setxattr(name, None, 0),
+        };
+        if self.conn.st.borrow().posix_acl {
+            self.forget_acls();
+            self.stale();
+        }
+        r
     }
     fn truncate(&self, len: usize) -> Result<(), i64> {
         self.truncate_fh(len, None)
@@ -3568,6 +3692,15 @@ impl Inode for Handle {
     }
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
         self.node.getxattr(name)
+    }
+    fn posix_acl(&self) -> bool {
+        true
+    }
+    fn get_acl(&self, kind: usize) -> Result<Option<vfs::acl::Acl>, i64> {
+        self.node.acl(kind)
+    }
+    fn set_acl(&self, kind: usize, acl: Option<&vfs::acl::Acl>) -> Result<(), i64> {
+        self.node.set_acl(kind, acl)
     }
     fn getxattr_sized(&self, name: &str, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
         self.node.getxattr_sized(name, size)

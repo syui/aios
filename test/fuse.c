@@ -33,13 +33,14 @@
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <grp.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
 // ---- fuse.h (7.47) のうち使うもの ----
 enum {
     LOOKUP = 1, FORGET = 2, GETATTR = 3, SETATTR = 4, READLINK = 5, MKNOD = 8, OPEN = 14, READ = 15, WRITE = 16, STATFS = 17,
-    RELEASE = 18, FSYNC = 20, SETXATTR = 21, GETXATTR = 22, LISTXATTR = 23, FLUSH = 25, INIT = 26, OPENDIR = 27,
+    RELEASE = 18, FSYNC = 20, SETXATTR = 21, GETXATTR = 22, LISTXATTR = 23, REMOVEXATTR = 24, FLUSH = 25, INIT = 26, OPENDIR = 27,
     READDIR = 28, RELEASEDIR = 29, ACCESS = 34, CREATE = 35, INTERRUPT = 36, DESTROY = 38, IOCTL = 39, POLL = 40, BATCH_FORGET = 42,
     NOTIFY_REPLY = 41, READDIRPLUS = 44, LSEEK = 46, STATX = 52,
 };
@@ -48,6 +49,7 @@ enum {
 #define DO_READDIRPLUS (1 << 13)
 #define READDIRPLUS_AUTO (1 << 14)
 #define WRITEBACK_CACHE (1 << 16)
+#define POSIX_ACL (1 << 20)
 
 struct in_header {
     uint32_t len, opcode;
@@ -120,6 +122,9 @@ struct flush_in {
     uint32_t unused, padding;
     uint64_t lock_owner;
 };
+struct setxattr_in {
+    uint32_t size, flags;
+};
 struct getxattr_in {
     uint32_t size, padding;
 };
@@ -181,7 +186,8 @@ static const char *opname(uint32_t op) {
         [LOOKUP] = "LOOKUP", [FORGET] = "FORGET", [GETATTR] = "GETATTR", [SETATTR] = "SETATTR", [READLINK] = "READLINK",
         [MKNOD] = "MKNOD", [CREATE] = "CREATE",
         [OPEN] = "OPEN", [READ] = "READ", [WRITE] = "WRITE", [STATFS] = "STATFS", [RELEASE] = "RELEASE", [FSYNC] = "FSYNC",
-        [SETXATTR] = "SETXATTR", [GETXATTR] = "GETXATTR", [LISTXATTR] = "LISTXATTR", [FLUSH] = "FLUSH", [INIT] = "INIT",
+        [SETXATTR] = "SETXATTR", [GETXATTR] = "GETXATTR", [LISTXATTR] = "LISTXATTR", [REMOVEXATTR] = "REMOVEXATTR",
+        [FLUSH] = "FLUSH", [INIT] = "INIT",
         [OPENDIR] = "OPENDIR", [READDIR] = "READDIR", [RELEASEDIR] = "RELEASEDIR", [ACCESS] = "ACCESS",
         [INTERRUPT] = "INTERRUPT", [DESTROY] = "DESTROY", [IOCTL] = "IOCTL", [POLL] = "POLL", [NOTIFY_REPLY] = "NOTIFY_REPLY", [BATCH_FORGET] = "BATCH_FORGET",
         [READDIRPLUS] = "READDIRPLUS", [LSEEK] = "LSEEK", [STATX] = "STATX",
@@ -226,10 +232,12 @@ static const char *err(long r) {
 }
 
 // ---- サーバーの受けた要求の記録 (親と子で分けあう) ----
+// 記録できる行の数 (こえた行は捨てる。足りないと、あとの段のサーバーの行が見えなくなる)
+#define LOG_MAX 4096
 struct shared {
     volatile int n;
     volatile int barriers;
-    char line[512][200];
+    char line[LOG_MAX][200];
     // nodeid ごとの、LOOKUP で知らせた数と FORGET / BATCH_FORGET で返った数 (返るときはキャッシュしだいなので、
     // 受けた順には出さず、親が forgets で出す)。bad_forget は形のおかしい FORGET の数
     volatile long looked[16], forgot[16];
@@ -257,7 +265,7 @@ static struct shared *sh;
 
 static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logf_(const char *fmt, ...) {
-    if (sh->n >= 512)
+    if (sh->n >= LOG_MAX)
         return;
     va_list ap;
     va_start(ap, fmt);
@@ -349,6 +357,57 @@ static const char *whom(struct in_header *h) {
     if (h->pid == 0)
         return "kernel";
     return "other";
+}
+
+// ---- POSIX ACL の xattr (Linux の posix_acl_xattr_header と posix_acl_xattr_entry。版 2) ----
+struct acl_ent {
+    uint16_t tag, perm;
+    uint32_t id;
+};
+enum { ACL_UO = 1, ACL_U = 2, ACL_GO = 4, ACL_G = 8, ACL_M = 0x10, ACL_O = 0x20 };
+
+static size_t acl_make(char *b, uint32_t ver, const struct acl_ent *e, int n) {
+    memcpy(b, &ver, 4);
+    memcpy(b + 4, e, n * sizeof *e);
+    return 4 + n * sizeof *e;
+}
+
+// 1 行に: 版のあとに tag/perm/id (tag は 16 進、perm は 8 進、id は 10 進で -1 は ACL_UNDEFINED_ID)
+static const char *acl_str(const char *b, size_t n) {
+    static char s[2][200];
+    static int k;
+    k ^= 1;
+    char *p = s[k];
+    int room = sizeof s[k], w = 0;
+    if (n < 4) {
+        snprintf(p, room, "(%zu bytes)", n);
+        return p;
+    }
+    uint32_t ver;
+    memcpy(&ver, b, 4);
+    w += snprintf(p + w, room - w, "v%u", ver);
+    for (size_t o = 4; o + 8 <= n && w < room - 24; o += 8) {
+        struct acl_ent e;
+        memcpy(&e, b + o, 8);
+        w += snprintf(p + w, room - w, " %x/%o/%d", e.tag, e.perm, (int)e.id);
+    }
+    if ((n - 4) % 8)
+        snprintf(p + w, room - w, " +%zu", (n - 4) % 8);
+    return p;
+}
+
+// サーバーの持つ hello (2) の system.posix_acl_access (はじめは acl_init。SETXATTR で変わり、REMOVEXATTR で消える)。
+// keep (9) は版のちがうもの、vol (8) は長さの半端なものを答える
+static const struct acl_ent acl_init[] = {{ACL_UO, 6, 0}, {ACL_U, 6, 1000}, {ACL_GO, 4, 5}, {ACL_M, 6, 9}, {ACL_O, 4, 7}};
+static char acl_hello[256];
+static size_t acl_hello_len;
+static int acl_loaded;
+
+static void acl_load(void) {
+    if (!acl_loaded) {
+        acl_loaded = 1;
+        acl_hello_len = acl_make(acl_hello, 2, acl_init, 5);
+    }
 }
 
 // 1 つの要求に答える。0 なら続ける、1 なら終わり
@@ -639,15 +698,61 @@ static int serve_one(char *buf, ssize_t n) {
         struct getxattr_in *g = arg;
         const char *name = (char *)arg + sizeof *g;
         logf_("GETXATTR %llu %s size %u", (unsigned long long)h->nodeid, name, g->size);
-        if (h->nodeid != 2 || strcmp(name, "user.k"))
+        const char *val = NULL;
+        size_t len = 0;
+        char tmp[64] = {0};
+        if (h->nodeid == 2 && !strcmp(name, "user.k")) {
+            val = "v1", len = 2;
+        } else if (!strcmp(name, "system.posix_acl_access")) {
+            acl_load();
+            if (h->nodeid == 2 && acl_hello_len) {
+                val = acl_hello, len = acl_hello_len;
+            } else if (h->nodeid == 9) {
+                const struct acl_ent e[] = {{ACL_UO, 6, 0}, {ACL_GO, 4, 0}, {ACL_O, 4, 0}};
+                val = tmp, len = acl_make(tmp, 3, e, 3);
+            } else if (h->nodeid == 8) {
+                const struct acl_ent e[] = {{ACL_UO, 6, 0}};
+                val = tmp, len = acl_make(tmp, 2, e, 1) + 2;
+            }
+        }
+        if (!val)
             return reply(h->unique, -ENODATA, NULL, 0), 0;
         if (g->size == 0) {
-            struct getxattr_out o = {2, 0};
+            struct getxattr_out o = {len, 0};
             return reply(h->unique, 0, &o, sizeof o), 0;
         }
-        if (g->size < 2)
+        if (g->size < len)
             return reply(h->unique, -ERANGE, NULL, 0), 0;
-        reply(h->unique, 0, "v1", 2);
+        reply(h->unique, 0, val, len);
+        return 0;
+    }
+    case SETXATTR: {
+        // system.* だけ (ほかは前のとおり ENOSYS)。hello の system.posix_acl_access は覚える
+        struct setxattr_in *x = arg;
+        const char *name = (char *)arg + sizeof *x;
+        const char *val = name + strlen(name) + 1;
+        if (strncmp(name, "system.", 7)) {
+            logf_("%s %llu (not handled)", opname(h->opcode), (unsigned long long)h->nodeid);
+            return reply(h->unique, -ENOSYS, NULL, 0), 0;
+        }
+        logf_("SETXATTR %llu %s size %u flags %#x: %s (%s)", (unsigned long long)h->nodeid, name, x->size, x->flags,
+              !strncmp(name, "system.posix_acl_", 17) ? acl_str(val, x->size) : "...", whom(h));
+        if (h->nodeid == 2 && !strcmp(name, "system.posix_acl_access") && x->size <= sizeof acl_hello) {
+            acl_loaded = 1;
+            memcpy(acl_hello, val, x->size);
+            acl_hello_len = x->size;
+        }
+        reply(h->unique, 0, NULL, 0);
+        return 0;
+    }
+    case REMOVEXATTR: {
+        const char *name = arg;
+        logf_("REMOVEXATTR %llu %s (%s)", (unsigned long long)h->nodeid, name, whom(h));
+        if (h->nodeid == 2 && !strcmp(name, "system.posix_acl_access")) {
+            acl_loaded = 1;
+            acl_hello_len = 0;
+        }
+        reply(h->unique, 0, NULL, 0);
         return 0;
     }
     case LISTXATTR: {
@@ -898,6 +1003,20 @@ static void pstat(const char *what, const char *name) {
     printf("%s: mode %o nlink %lu uid %u size %lld blocks %lld blksize %ld ino %llu mtime %lld\n", what, st.st_mode,
            (unsigned long)st.st_nlink, st.st_uid, (long long)st.st_size, (long long)st.st_blocks, (long)st.st_blksize,
            (unsigned long long)st.st_ino, (long long)st.st_mtime);
+}
+
+// ACL の xattr を読む (size 0 なら大きさだけ)
+static void acl_get(const char *what, const char *path, const char *name, size_t size) {
+    char b[256];
+    ssize_t n = getxattr(path, name, size ? b : NULL, size);
+    printf("%s: %s%s%s\n", what, err(n), n > 0 && size ? " " : "", n > 0 && size ? acl_str(b, n) : "");
+}
+
+// ACL の xattr を書く (n が -1 なら len バイトのまま)
+static void acl_set(const char *what, const char *path, const char *name, uint32_t ver, const struct acl_ent *e, int n, int flags) {
+    char b[256];
+    size_t len = acl_make(b, ver, e, n);
+    printf("%s: %s\n", what, err(setxattr(path, name, b, len, flags)));
 }
 
 static void mountinfo_at(const char *mnt) {
@@ -2005,6 +2124,124 @@ int main(int argc, char **argv) {
         show();
         close(c);
         show();
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        sh->wb = 0;
+        init_flags = 0;
+    }
+
+    printf("== posix acl xattrs\n");
+    {
+        // INIT に POSIX_ACL がなくても、system.posix_acl_access と _default は ACL として (Linux の vfs_get_acl と
+        // vfs_set_acl: 形をたしかめ、見せる形にしなおす。GETXATTR はページの大きさで、SETXATTR の flags は 0)
+        const char *A = "system.posix_acl_access", *D = "system.posix_acl_default";
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        show();
+        acl_get("get hello", at("hello"), A, 256);
+        acl_get("get hello size 0", at("hello"), A, 0);
+        acl_get("get hello size 10", at("hello"), A, 10);
+        acl_get("get hello default", at("hello"), D, 256);
+        acl_get("get keep (version 3)", at("keep"), A, 256);
+        acl_get("get vol (14 bytes)", at("vol"), A, 256);
+        show();
+        const struct acl_ent ok[] = {{ACL_UO, 6, 0}, {ACL_U, 4, 1000}, {ACL_GO, 4, 0}, {ACL_M, 6, 0}, {ACL_O, 0, 0}};
+        acl_set("set XATTR_CREATE", at("hello"), A, 2, ok, 5, XATTR_CREATE);
+        acl_get("get after set", at("hello"), A, 256);
+        acl_set("set version 3", at("hello"), A, 3, ok, 5, 0);
+        printf("set 7 bytes: %s\n", err(setxattr(at("hello"), A, "\2\0\0\0\1\0\6", 7, 0)));
+        printf("set 2 bytes: %s\n", err(setxattr(at("hello"), A, "\2\0", 2, 0)));
+        const struct acl_ent order[] = {{ACL_GO, 4, 0}, {ACL_UO, 6, 0}, {ACL_O, 0, 0}};
+        acl_set("set group before owner", at("hello"), A, 2, order, 3, 0);
+        const struct acl_ent nomask[] = {{ACL_UO, 6, 0}, {ACL_U, 4, 1000}, {ACL_GO, 4, 0}, {ACL_O, 0, 0}};
+        acl_set("set user without mask", at("hello"), A, 2, nomask, 4, 0);
+        const struct acl_ent badid[] = {{ACL_UO, 6, 0}, {ACL_U, 4, -1}, {ACL_GO, 4, 0}, {ACL_M, 6, 0}, {ACL_O, 0, 0}};
+        acl_set("set user -1", at("hello"), A, 2, badid, 5, 0);
+        const struct acl_ent badperm[] = {{ACL_UO, 016, 0}, {ACL_GO, 4, 0}, {ACL_O, 0, 0}};
+        acl_set("set perm 016", at("hello"), A, 2, badperm, 3, 0);
+        const struct acl_ent badtag[] = {{ACL_UO, 6, 0}, {0x40, 4, 0}, {ACL_O, 0, 0}};
+        acl_set("set tag 0x40", at("hello"), A, 2, badtag, 3, 0);
+        const struct acl_ent min[] = {{ACL_UO, 6, 9}, {ACL_GO, 4, 9}, {ACL_O, 4, 9}};
+        acl_set("set minimal", at("hello"), A, 2, min, 3, XATTR_REPLACE);
+        acl_set("set default on a file", at("hello"), D, 2, min, 3, 0);
+        acl_set("set default header only on a file", at("hello"), D, 2, NULL, 0, 0);
+        acl_set("set default on dir", at("dir"), D, 2, min, 3, 0);
+        acl_set("set header only", at("hello"), A, 2, NULL, 0, 0);
+        printf("set empty: %s\n", err(setxattr(at("hello"), A, "", 0, 0)));
+        printf("remove access: %s\n", err(removexattr(at("hello"), A)));
+        printf("remove default on a file: %s\n", err(removexattr(at("hello"), D)));
+        printf("set system.foo: %s\n", err(setxattr(at("hello"), "system.foo", "x", 1, 0)));
+        acl_get("get system.posix_acl_foo", at("hello"), "system.posix_acl_foo", 256);
+        show();
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+    }
+
+    printf("== posix acl\n");
+    {
+        // INIT の答えに POSIX_ACL: default_permissions になり、ほかの人の許しは system.posix_acl_access の ACL でも
+        // (Linux の acl_permission_check と check_acl: 聞いた ACL は覚え、属性を聞きなおすときと SETATTR、ACL を書いた
+        // ときに忘れる)。uid 1000 は hello (0644) に ACL の USER 1000 rw で書ける
+        init_flags = POSIX_ACL;
+        sh->wb = 1;
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0,allow_other", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        show();
+        mountinfo();
+        for (int round = 0; round < 3; round++) {
+            pid_t c = fork();
+            if (c == 0) {
+                if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000))
+                    _exit(9);
+                int f = open(at("hello"), O_WRONLY);
+                printf("uid 1000: open hello O_WRONLY: %s\n", f >= 0 ? "ok" : err(f));
+                if (f >= 0)
+                    close(f);
+                if (round == 0) {
+                    f = open(at("hello"), O_RDWR);
+                    printf("uid 1000: open hello O_RDWR again: %s\n", f >= 0 ? "ok" : err(f));
+                    if (f >= 0)
+                        close(f);
+                    printf("uid 1000: access hello X_OK: %s\n", err(access(at("hello"), X_OK)));
+                    f = open(at("dir/a"), O_RDONLY);
+                    printf("uid 1000: open dir/a: %s\n", f >= 0 ? "ok" : err(f));
+                    f = open(at("dir/a"), O_RDONLY);
+                    printf("uid 1000: open dir/a again: %s\n", f >= 0 ? "ok" : err(f));
+                    f = open(at("keep"), O_RDONLY);
+                    printf("uid 1000: open keep (version 3): %s\n", f >= 0 ? "ok" : err(f));
+                    if (f >= 0)
+                        close(f);
+                    acl_get("uid 1000: get hello", at("hello"), "system.posix_acl_access", 256);
+                    const struct acl_ent min[] = {{ACL_UO, 6, 0}, {ACL_GO, 4, 0}, {ACL_O, 4, 0}};
+                    acl_set("uid 1000: set hello", at("hello"), "system.posix_acl_access", 2, min, 3, 0);
+                }
+                _exit(0);
+            }
+            int st;
+            waitpid(c, &st, 0);
+            show();
+            if (round == 0) {
+                printf("chmod hello: %s\n", err(chmod(at("hello"), 0644)));
+                show();
+            } else if (round == 1) {
+                const struct acl_ent min[] = {{ACL_UO, 6, 0}, {ACL_GO, 4, 0}, {ACL_O, 4, 0}};
+                acl_set("set hello without user 1000", at("hello"), "system.posix_acl_access", 2, min, 3, 0);
+                pstat("stat hello", "hello");
+                show();
+            }
+        }
         printf("umount: %s\n", err(umount2(mnt, 0)));
         wait_server(srv);
         __sync_synchronize();

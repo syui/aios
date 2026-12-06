@@ -18,11 +18,18 @@ setxattr、getxattr、listxattr、removexattr と l・f のもの、setxattrat �
 - ext4 (extfs.rs) は Linux の fs/ext4/xattr.c と同じ置き方: まず inode の中 (128 + i_extra_isize から)、入らなければ i_file_acl
   のブロック (項と値のハッシュ、ブロックのハッシュとチェックサム)。空になればブロックを放し、共有のブロック (数え > 1) は写して
   から変える。名前空間は user.*、trusted.*、security.* (ファイルの capability: doc/security.md の「capability」)。ACL は
-  EOPNOTSUPP、値を別の inode に持つ ea_inode もない (ブロックに入らなければ ENOSPC)。aios が書いたものを e2fsck -fn は直す
+  手本の Linux と同じく持たない (EOPNOTSUPP)、値を別の inode に持つ ea_inode もない (ブロックに入らなければ ENOSPC)。aios が書いたものを e2fsck -fn は直す
   ものなしと見、debugfs の ea_list で読める
 - tmpfs は手本の Linux と同じく持たない (EOPNOTSUPP)
+- POSIX ACL (system.posix_acl_access と _default。vfs.rs の acl。Linux の fs/posix_acl.c): xattr_permission を通らず、
+  ファイルシステムの get_acl / set_acl へ。書くのは形を先に見て (版 2 の頭のあとに tag、perm、id の 8 バイトずつ。版が
+  ちがえば EOPNOTSUPP、半端や知らない tag、USER と GROUP の id が -1 なら EINVAL、頭だけなら消す。id は呼ぶ人の
+  namespace から)、chattr +i / +a は EPERM、delegation をこわし、ACL を持たないファイルシステムは EOPNOTSUPP、ディレクトリ
+  でないものの default は EACCES (消すのは何もせずに 0)、持ち主か CAP_FOWNER でなければ EPERM、posix_acl_valid (順、rwx
+  だけ、USER か GROUP があれば MASK が要る: EINVAL)。XATTR_CREATE と XATTR_REPLACE は見ない。読むのは見せる形にしなおし
+  (USER と GROUP のほかの id は -1)、なければ ENODATA。ACL で許しを見るのは FUSE だけ (下)
 
-test/xattr.c は Linux と ext4 で 16 行、tmpfs で 3 行同じ。
+test/xattr.c は Linux と ext4 で 19 行、tmpfs で 6 行同じ。
 
 ### chattr の印と file_getattr / file_setattr
 
@@ -192,8 +199,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   mountinfo の形は Linux と同じ
 - INIT はマウントのときに送って答えを待たず、ほかの要求は INIT の答えまで待つ (SIGKILL でだけ起きる)。INIT で知らせる機能は
   aios が受けられるものだけ: ASYNC_READ、BIG_WRITES、HAS_IOCTL_DIR、DO_READDIRPLUS、READDIRPLUS_AUTO、NO_OPEN_SUPPORT、
-  PARALLEL_DIROPS、MAX_PAGES (256 ページまで)、NO_OPENDIR_SUPPORT、WRITEBACK_CACHE (と flags2 のための INIT_EXT)。POSIX_ACL、
-  SPLICE、passthrough、io_uring はない
+  PARALLEL_DIROPS、MAX_PAGES (256 ページまで)、NO_OPENDIR_SUPPORT、WRITEBACK_CACHE、POSIX_ACL (と flags2 のための
+  INIT_EXT)。SPLICE、passthrough、io_uring はない
 - /dev/fuse の read: 割りこみ (INTERRUPT) が先、次に FORGET、入れ物が max(8192, 80 + max_write) より小さければ EINVAL、入らない要求は待つ人に
   EIO、マウントの前は EPERM、切れたら ENODEV (read と readv は sysfile の 64 KiB ずつに分けない: FileOps::readv)。write は答え
   1 つ (短い、長さがちがう、error が正か -512 以下は EINVAL、知らない unique は ENOENT、形のまちがいは書いた人に EINVAL で待つ人に
@@ -290,6 +297,14 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 - 許し: allow_other がなければ、uid / gid がみなマウントした人のものでないプロセスは EACCES。default_permissions がなければ
   mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。許しを見るとき (Inode::permission) は覚えた属性が古ければ
   GETATTR で聞きなおし、default_permissions で EACCES ならまだ聞きなおしていなければもう 1 度 (Linux の fuse_permission)
+- POSIX ACL (Linux の fs/fuse/acl.c): FUSE はいつも ACL を持つ。読むのは GETXATTR (ページの大きさ。ENODATA と大きさ 0 と
+  GETXATTR を持たないサーバーはなし、ERANGE は E2BIG)、書くのは SETXATTR (flags 0) か消すなら REMOVEXATTR。サーバーが
+  POSIX_ACL と答えたら default_permissions にし (mountinfo にも出る)、許しに ACL を使う (Linux の acl_permission_check:
+  みなにあるビットで ACL がないと覚えていればそれだけ、持ち主は mode、group のビットがあれば ACCESS の ACL、なければ group と
+  other のビット、それから capability)。ACL は inode ごとに覚え、属性を聞きなおすとき、SETATTR、ACL を書いたとき (属性も
+  忘れる)、LOOKUP の見なおし、INVAL_INODE で忘れる。POSIX_ACL がわかる前に作った inode (根) は覚えない (毎回聞く)。
+  POSIX_ACL でなければ ACL は読み書きできるだけ。access(2) は Linux と同じく実の uid / gid と、root なら許された
+  capability で (access_override_creds)
 - umount でどの名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
   これからは ENOTCONN)。umount -f (MNT_FORCE) は外せるかを見る前に切る (Linux の fuse_umount_begin: 答えないサーバーを待って
   いる人が ECONNABORTED で出られる)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)
@@ -322,7 +337,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   ちがい: ファイルの位置は動かせて write でも進む (Linux は nonseekable_open で lseek と pread / pwrite が ESPIPE、write では
   位置が進まないので同じ口で何度も書ける)、chmod と chown は EPERM (Linux は inode に残る)。max_background と
   congestion_threshold は覚えるだけ (aios はうしろの要求をためない)
-- ないもの: POSIX_ACL、fuseblk。のこりは doc/todo.json の fuse
+- ないもの: fuseblk、SETXATTR_EXT (ACL を書くときの KILL_SGID)。のこりは doc/todo.json の fuse
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは

@@ -188,6 +188,19 @@ pub trait Inode {
     fn listxattr(&self) -> Result<Vec<String>, i64> {
         Ok(Vec::new())
     }
+    /// POSIX ACL を持つ (Linux の IS_POSIXACL)。持たなければ getxattr、setxattr、removexattr の system.posix_acl_* は
+    /// EOPNOTSUPP (手本の Linux の ext4 と tmpfs も ACL なし)
+    fn posix_acl(&self) -> bool {
+        false
+    }
+    /// ACL (Linux の i_op->get_acl。kind は acl::kind)。Ok(None) は ACL がない
+    fn get_acl(&self, _kind: usize) -> Result<Option<acl::Acl>, i64> {
+        Ok(None)
+    }
+    /// ACL を書く (None は消す: Linux の i_op->set_acl)。形と許しは呼ぶほう (sysfile)
+    fn set_acl(&self, _kind: usize, _acl: Option<&acl::Acl>) -> Result<(), i64> {
+        Err(-EOPNOTSUPP)
+    }
     /// foff のページがメモリにあるか (mincore: Linux のページキャッシュにあるか)。読みこみはしない。None は分からない
     /// (vm.rs の写しの表だけを見る)
     fn resident(&self, _foff: usize) -> Option<bool> {
@@ -3348,6 +3361,155 @@ pub fn mkdir_p(path: &str, mode: u32) -> Result<InodeRef, i64> {
         };
     }
     Ok(cur)
+}
+
+// ---- POSIX ACL (Linux の fs/posix_acl.c) ----
+/// system.posix_acl_access と system.posix_acl_default の形 (版 2 の頭 4 バイトと、tag・perm・id の 8 バイトずつ)、
+/// たしかめ (posix_acl_valid)、許し (posix_acl_permission)。ACL を持つファイルシステムは Inode::get_acl と set_acl で
+pub mod acl {
+    use super::Meta;
+    use alloc::vec::Vec;
+
+    pub const ACCESS: &str = "system.posix_acl_access";
+    pub const DEFAULT: &str = "system.posix_acl_default";
+    pub const USER_OBJ: u16 = 0x01;
+    pub const USER: u16 = 0x02;
+    pub const GROUP_OBJ: u16 = 0x04;
+    pub const GROUP: u16 = 0x08;
+    pub const MASK: u16 = 0x10;
+    pub const OTHER: u16 = 0x20;
+    /// USER と GROUP のほかの id (Linux の ACL_UNDEFINED_ID)
+    const UNDEFINED_ID: u32 = u32::MAX;
+    const VERSION: u32 = 2;
+    const EINVAL: i64 = 22;
+    const EOPNOTSUPP: i64 = 95;
+    const EIO: i64 = 5;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Entry {
+        pub tag: u16,
+        pub perm: u16,
+        /// USER は uid、GROUP は gid (カーネルの番号)
+        pub id: u32,
+    }
+
+    /// 1 つ以上の entry (ないときは None で持つ)
+    pub type Acl = Vec<Entry>;
+
+    /// 名前の種類 (Linux の posix_acl_type): 0 は access、1 は default、ほかは None
+    pub fn kind(name: &str) -> Option<usize> {
+        match name {
+            ACCESS => Some(0),
+            DEFAULT => Some(1),
+            _ => None,
+        }
+    }
+
+    pub fn name(kind: usize) -> &'static str {
+        if kind == 0 { ACCESS } else { DEFAULT }
+    }
+
+    /// xattr の形から (Linux の posix_acl_from_xattr): 4 バイトより短い・entry の半端は EINVAL、版が 2 でなければ
+    /// EOPNOTSUPP、entry がなければ None、知らない tag と id が -1 (または id が写せない: map が None) の USER / GROUP は
+    /// EINVAL。map は id をカーネルの番号に (uid か gid か)
+    pub fn from_xattr(v: &[u8], map: &dyn Fn(bool, u32) -> Option<u32>) -> Result<Option<Acl>, i64> {
+        if v.len() < 4 {
+            return Err(-EINVAL);
+        }
+        if u32::from_le_bytes([v[0], v[1], v[2], v[3]]) != VERSION {
+            return Err(-EOPNOTSUPP);
+        }
+        if (v.len() - 4) % 8 != 0 {
+            return Err(-EINVAL);
+        }
+        let mut a = Vec::with_capacity((v.len() - 4) / 8);
+        for e in v[4..].chunks_exact(8) {
+            let tag = u16::from_le_bytes([e[0], e[1]]);
+            let perm = u16::from_le_bytes([e[2], e[3]]);
+            let mut id = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+            match tag {
+                USER_OBJ | GROUP_OBJ | MASK | OTHER => {}
+                USER | GROUP if id != UNDEFINED_ID => id = map(tag == USER, id).filter(|&k| k != UNDEFINED_ID).ok_or(-EINVAL)?,
+                _ => return Err(-EINVAL),
+            }
+            a.push(Entry { tag, perm, id });
+        }
+        Ok(if a.is_empty() { None } else { Some(a) })
+    }
+
+    /// xattr の形に (Linux の posix_acl_to_xattr): USER と GROUP のほかの id は -1。map は id を見せる番号に
+    pub fn to_xattr(a: &Acl, map: &dyn Fn(bool, u32) -> u32) -> Vec<u8> {
+        let mut v = Vec::with_capacity(4 + 8 * a.len());
+        v.extend_from_slice(&VERSION.to_le_bytes());
+        for e in a {
+            v.extend_from_slice(&e.tag.to_le_bytes());
+            v.extend_from_slice(&e.perm.to_le_bytes());
+            let id = match e.tag {
+                USER | GROUP => map(e.tag == USER, e.id),
+                _ => UNDEFINED_ID,
+            };
+            v.extend_from_slice(&id.to_le_bytes());
+        }
+        v
+    }
+
+    /// 書く ACL のたしかめ (Linux の posix_acl_valid): perm は rwx だけ、USER_OBJ、USER…、GROUP_OBJ、GROUP…、MASK、OTHER の
+    /// 順で 1 つずつ (USER か GROUP があれば MASK が要る)。ちがえば EINVAL
+    pub fn valid(a: &Acl) -> Result<(), i64> {
+        let (mut state, mut needs_mask) = (USER_OBJ, false);
+        for e in a {
+            if e.perm & !7 != 0 {
+                return Err(-EINVAL);
+            }
+            state = match e.tag {
+                USER_OBJ if state == USER_OBJ => USER,
+                USER if state == USER => {
+                    needs_mask = true;
+                    USER
+                }
+                GROUP_OBJ if state == USER => GROUP,
+                GROUP if state == GROUP => {
+                    needs_mask = true;
+                    GROUP
+                }
+                MASK if state == GROUP => OTHER,
+                OTHER if state == OTHER || (state == GROUP && !needs_mask) => 0,
+                _ => return Err(-EINVAL),
+            };
+        }
+        if state == 0 { Ok(()) } else { Err(-EINVAL) }
+    }
+
+    /// ACL で want (R/W/X) ができるか (Linux の posix_acl_permission): 持ち主は USER_OBJ、名前のある人は USER と MASK、
+    /// 組 (GROUP_OBJ と GROUP。どれかが足りれば MASK と) に入っていれば組のもの (どれも足りなければだめ)、ほかは OTHER。
+    /// 知らない tag や OTHER がなければ EIO。Ok(false) はだめ
+    pub fn permission(a: &Acl, m: &Meta, c: &crate::cred::Cred, want: u32) -> Result<bool, i64> {
+        let want = (want & 7) as u16;
+        let in_group = |g: u32| c.fsgid == g || c.groups.contains(&g);
+        let masked = |i: usize| match a[i + 1..].iter().find(|e| e.tag == MASK) {
+            Some(mk) => a[i].perm & mk.perm & want == want,
+            None => a[i].perm & want == want,
+        };
+        let mut found = false;
+        for (i, e) in a.iter().enumerate() {
+            match e.tag {
+                USER_OBJ if m.uid == c.fsuid => return Ok(e.perm & want == want),
+                USER_OBJ | MASK => {}
+                USER if e.id == c.fsuid => return Ok(masked(i)),
+                USER => {}
+                GROUP_OBJ | GROUP if in_group(if e.tag == GROUP_OBJ { m.gid } else { e.id }) => {
+                    found = true;
+                    if e.perm & want == want {
+                        return Ok(masked(i));
+                    }
+                }
+                GROUP_OBJ | GROUP => {}
+                OTHER => return Ok(!found && e.perm & want == want),
+                _ => return Err(-EIO),
+            }
+        }
+        Err(-EIO)
+    }
 }
 
 // ---- 出来事の知らせ (Linux の fsnotify: fs/notify/fsnotify.c と include/linux/fsnotify.h) ----
