@@ -1780,6 +1780,15 @@ impl OpenFile {
         })
     }
 
+    /// poll をファイルシステムに聞くもの (FUSE のふつうのファイル: Inode::polls) の inode。聞くと眠るので、借りずに
+    /// Inode::poll で
+    pub fn fs_poll(&self) -> Option<InodeRef> {
+        match &self.kind {
+            Kind::Inode(i, _) if i.polls() => Some(i.clone()),
+            _ => None,
+        }
+    }
+
     /// poll で待つときの印 (変わったときに poll_wake されるもの)。None はわからない (何かあれば起こす)
     pub fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         Some(match &self.kind {
@@ -1791,6 +1800,8 @@ impl OpenFile {
             Kind::SeccompNotify(l) => alloc::vec![l.chan()],
             // 知らせのあるもの (cgroup のファイル) は、知らせたときに起こされる印
             Kind::Inode(ino, _) if ino.poll_event().is_some() => alloc::vec![ino.poll_event().unwrap().1],
+            // ファイルシステムに聞くもの (FUSE) は、サーバーが起こす印
+            Kind::Inode(ino, _) if ino.poll_wakes().is_some() => alloc::vec![ino.poll_wakes().unwrap().0],
             // いつでも読み書きできる (待たない)
             Kind::Null | Kind::Zero | Kind::Random | Kind::Inode(..) => alloc::vec![],
             Kind::Ops(o) => return o.poll_keys(),

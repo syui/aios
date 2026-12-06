@@ -383,6 +383,22 @@ pub trait Inode {
     fn sleeps(&self) -> bool {
         false
     }
+    /// poll / select / epoll でファイルシステムに聞く (FUSE のふつうのファイルの POLL: Linux の fuse_file_poll)。聞くと
+    /// 眠るので、ファイルを借りずに poll で (OpenFile::fs_poll)
+    fn polls(&self) -> bool {
+        false
+    }
+    /// いまのビット (EPOLL*)。events は聞くビット (Linux の poll_requested_events)。待つ人 (poll_waiter) がいれば、
+    /// 変わったら起こすように頼む。既定は DEFAULT_POLLMASK (IN、OUT、RDNORM、WRNORM)
+    fn poll(&self, _events: u32) -> u32 {
+        0x145
+    }
+    /// poll で待つ人を足す・減らす (Linux の poll_wait で入れたもの。waitqueue_active: PollWaiter で)
+    fn poll_waiter(&self, _on: bool) {}
+    /// 起こされるときの印 (proc::poll_wake) と、起こされた回数
+    fn poll_wakes(&self) -> Option<(usize, u64)> {
+        None
+    }
     /// open で開いた口ごとの inode を作る (Linux の f_op->open: FUSE の OPEN と fh)。None はそのまま
     fn open_file(&self, _flags: u32) -> Option<Result<InodeRef, i64>> {
         None
@@ -450,6 +466,25 @@ pub const ERETRY: i64 = 512;
 
 /// write / pwrite / sendfile で off から len 書いてよいか (memfd の封)。
 /// 共有の写像の書き戻しはここを通らない (Linux でも F_SEAL_FUTURE_WRITE の前の写像は書ける)
+/// poll で待つ人 (Inode::poll_waiter: Linux の poll_wait で wait queue に入れたもの)。落とすと外す。inode は弱い参照で
+/// 持つ (epoll の登録が、閉じたファイルの RELEASE を止めないように)
+pub struct PollWaiter(alloc::rc::Weak<dyn Inode>);
+
+impl PollWaiter {
+    pub fn new(i: &InodeRef) -> Self {
+        i.poll_waiter(true);
+        PollWaiter(Rc::downgrade(i))
+    }
+}
+
+impl Drop for PollWaiter {
+    fn drop(&mut self) {
+        if let Some(i) = self.0.upgrade() {
+            i.poll_waiter(false);
+        }
+    }
+}
+
 pub fn write_sealed(ino: &InodeRef, off: usize, len: usize) -> Result<(), i64> {
     const F_SEAL_GROW: u32 = 4;
     const F_SEAL_WRITE: u32 = 8;

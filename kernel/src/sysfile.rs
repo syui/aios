@@ -4001,7 +4001,8 @@ pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
         }
     }
     // 待つかもしれないなら、見ているパイプに印 (タイムアウト 0 のぞき見はつけない)
-    let _watch = (!deadline.is_some_and(|d| d <= crate::timer::uptime_ns())).then(|| {
+    let peek = deadline.is_some_and(|d| d <= crate::timer::uptime_ns());
+    let _watch = (!peek).then(|| {
         let files = proc::current().files();
         let fs: alloc::vec::Vec<FileRef> = (0..nfds)
             .filter_map(|i| {
@@ -4011,6 +4012,7 @@ pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
             .collect();
         file::PollWatch::new(fs.iter())
     });
+    let mut fsp = FsPoll::new(peek);
     loop {
         let mut count = 0;
         for i in 0..nfds {
@@ -4019,11 +4021,21 @@ pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
             let events = i16::from_le_bytes(e[4..6].try_into().unwrap());
             let mut rev = 0i16;
             if fd >= 0 {
-                match proc::current().files().get(fd as u64) {
+                match proc::current().files().get(fd as u64).cloned() {
                     None => rev = POLLNVAL,
                     // O_PATH の fd は poll に使えない (Linux の fdget)
                     Some(f) if f.borrow().flags & file::O_PATH != 0 => rev = POLLNVAL,
                     Some(f) => {
+                        // ファイルシステムに聞くもの (FUSE): 聞くビットは頼まれたものと ERR と HUP (Linux の do_pollfd)
+                        let want = events as u16 as u32 | 0x18;
+                        if let Some(m) = fsp.ask(&f, want, count) {
+                            rev = (m & want) as u16 as i16;
+                            e[6..8].copy_from_slice(&rev.to_le_bytes());
+                            if rev != 0 {
+                                count += 1;
+                            }
+                            continue;
+                        }
                         // Linux と同じビットがわかるものは、そのうち頼まれたもの (と、いつも POLLERR と POLLHUP)
                         if let Some(m) = f.borrow().poll_mask() {
                             rev = (m & (events as u16 as u32 | 0x18)) as u16 as i16;
@@ -4056,7 +4068,47 @@ pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
             out(fds, &raw)?;
             return Ok(count);
         }
+        if fsp.next_pass() {
+            continue;
+        }
         proc::poll_sleep_ns(keys.clone(), deadline.unwrap_or(0))?;
+    }
+}
+
+/// poll と select で、ファイルシステムに聞くもの (FUSE: Inode::polls) を聞く。1 回目の見回りで、何か見つかる前に
+/// 聞いたものは待つ人になる (Linux の poll_wait は 1 回目だけで、見つかったら _qproc を NULL に。タイムアウト 0 なら
+/// はじめから NULL)。待つ人はシステムコールの終わりまで
+struct FsPoll {
+    first: bool,
+    peek: bool,
+    waiters: alloc::vec::Vec<vfs::PollWaiter>,
+    /// この見回りで聞いたものと、聞く前に起こされていた回数
+    asked: alloc::vec::Vec<(InodeRef, u64)>,
+}
+
+impl FsPoll {
+    fn new(peek: bool) -> Self {
+        FsPoll { first: true, peek, waiters: alloc::vec::Vec::new(), asked: alloc::vec::Vec::new() }
+    }
+
+    /// f がファイルシステムに聞くものなら聞いて、いまのビット (眠る: f は借りずに)。found はこの見回りで見つけた数
+    fn ask(&mut self, f: &FileRef, events: u32, found: i64) -> Option<u32> {
+        let ino = f.borrow().fs_poll()?;
+        if self.first && !self.peek && found == 0 {
+            self.waiters.push(vfs::PollWaiter::new(&ino));
+        }
+        let wakes = ino.poll_wakes().map_or(0, |w| w.1);
+        let m = ino.poll(events);
+        self.asked.push((ino, wakes));
+        Some(m)
+    }
+
+    /// 見回りの終わり: 聞いているあいだに起こされていたら true (眠らずにもう 1 回: Linux の poll_wqueues の triggered)
+    fn next_pass(&mut self) -> bool {
+        self.first = false;
+        let woken = self.asked.iter().any(|(i, w)| i.poll_wakes().is_some_and(|n| n.1 != *w));
+        self.asked.clear();
+        woken
     }
 }
 
@@ -4097,11 +4149,13 @@ pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
             }
         }
     }
-    let _watch = (!deadline.is_some_and(|d| d <= crate::timer::uptime_ns())).then(|| {
+    let peek = deadline.is_some_and(|d| d <= crate::timer::uptime_ns());
+    let _watch = (!peek).then(|| {
         let files = proc::current().files();
         let fs: alloc::vec::Vec<FileRef> = (0..nfds).filter(|&i| bit(&want_r, i) || bit(&want_w, i) || bit(&want_e, i)).filter_map(|i| files.get(i as u64).cloned()).collect();
         file::PollWatch::new(fs.iter())
     });
+    let mut fsp = FsPoll::new(peek);
     loop {
         let (mut got_r, mut got_w, mut got_e) = (vec![0u8; bytes], vec![0u8; bytes], vec![0u8; bytes]);
         let mut count = 0;
@@ -4115,10 +4169,18 @@ pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
                 return Err(-EBADF);
             }
             // Linux と同じビットがわかるもの: 読める = POLLIN_SET (IN、RDNORM、RDBAND、HUP、ERR)、書ける = POLLOUT_SET
-            // (OUT、WRNORM、WRBAND、ERR)、例外 = POLLPRI
-            let mask = f.borrow().poll_mask();
+            // (OUT、WRNORM、WRBAND、ERR)、例外 = POLLEX_SET (PRI、NVAL)。ファイルシステムに聞くもの (FUSE) に聞くビットは、
+            // POLLEX_SET と、読むなら POLLIN_SET、書くなら POLLOUT_SET (Linux の wait_key_set)
+            const IN_SET: u32 = 0x1 | 0x40 | 0x80 | 0x10 | 0x8;
+            const OUT_SET: u32 = 0x4 | 0x100 | 0x200 | 0x8;
+            const EX_SET: u32 = 0x2 | 0x20;
+            let key = EX_SET | if r_ { IN_SET } else { 0 } | if w_ { OUT_SET } else { 0 };
+            let mask = match fsp.ask(&f, key, count) {
+                Some(m) => Some(m),
+                None => f.borrow().poll_mask(),
+            };
             if let Some(m) = mask {
-                for (want, set, got) in [(r_, 0x1 | 0x40 | 0x80 | 0x10 | 0x8, &mut got_r), (w_, 0x4 | 0x100 | 0x200 | 0x8, &mut got_w), (e_, 0x2, &mut got_e)] {
+                for (want, set, got) in [(r_, IN_SET, &mut got_r), (w_, OUT_SET, &mut got_w), (e_, EX_SET, &mut got_e)] {
                     if want && m & set != 0 {
                         got[i / 8] |= 1 << (i % 8);
                         count += 1;
@@ -4147,6 +4209,9 @@ pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
                 }
             }
             return Ok(count);
+        }
+        if fsp.next_pass() {
+            continue;
         }
         proc::poll_sleep_ns(keys.clone(), deadline.unwrap_or(0))?;
     }

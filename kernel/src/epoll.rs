@@ -4,6 +4,8 @@
 // (poll と同じく poll_chan で起こされる)。EPOLLET は「前に知らせたときから新しく立った
 // ビットがあるか、ファイルの世代 (書かれた回数など) が進んだとき」に知らせる。
 // eventfd は書くたびに新しいイベントになる (mio の Waker はこれを当てにしている)。
+// ファイルシステムに聞くもの (FUSE の POLL: Inode::polls) だけは Linux の ready list のとおり: 入れたとき・変えたときと、
+// サーバーに起こされたときに聞き、知らせることがあったもの (EPOLLET でなければ) だけを次の待ちでまた聞く。
 use crate::file::{self, FileRef, Kind};
 use crate::proc;
 use alloc::collections::BTreeMap;
@@ -47,6 +49,24 @@ struct Entry {
     /// EPOLLET 用: 前に知らせたビットと世代
     last: u32,
     last_gen: u64,
+    /// ファイルシステムに聞くもの (FUSE)
+    fs: Option<FsEntry>,
+}
+
+/// ファイルシステムに聞くもの (Inode::polls) の登録: Linux の ready list にいるか (rdllink)、聞いたビット、起こされた回数
+struct FsEntry {
+    ino: alloc::rc::Weak<dyn crate::vfs::Inode>,
+    _waiter: crate::vfs::PollWaiter,
+    ready: bool,
+    mask: u32,
+    wakes: u64,
+}
+
+impl FsEntry {
+    fn new(ino: &crate::vfs::InodeRef) -> Self {
+        let wakes = ino.poll_wakes().map_or(0, |w| w.1);
+        FsEntry { ino: Rc::downgrade(ino), _waiter: crate::vfs::PollWaiter::new(ino), ready: false, mask: 0, wakes }
+    }
 }
 
 #[derive(Default)]
@@ -142,10 +162,28 @@ impl Epoll {
             if out.len() >= max {
                 break;
             }
+            let want = e.events | EPOLLERR | EPOLLHUP;
+            // ファイルシステムに聞くもの: ready list にいて、聞いたビットがあれば知らせる。知らせたら、EPOLLET と
+            // ONESHOT でなければ ready list に残る (Linux の ep_send_events)
+            if let Some(fs) = &mut e.fs {
+                let ready = fs.mask & want;
+                if !fs.ready || e.events & !(EPOLLET | EPOLLONESHOT) == 0 {
+                    continue;
+                }
+                if consume && (ready == 0 || e.events & (EPOLLET | EPOLLONESHOT) != 0) {
+                    fs.ready = false;
+                }
+                if ready != 0 {
+                    out.push((ready, e.data));
+                    if consume && e.events & EPOLLONESHOT != 0 {
+                        e.events &= EPOLLET | EPOLLONESHOT;
+                    }
+                }
+                continue;
+            }
             let Some(f) = e.file.upgrade() else { continue };
             let now = mask_of(&f);
             let now_gen = f.borrow().event_gen();
-            let want = e.events | EPOLLERR | EPOLLHUP;
             let mut ready = now & want;
             if e.events & EPOLLET != 0 && now_gen == e.last_gen {
                 ready &= !e.last;
@@ -180,8 +218,55 @@ impl Epoll {
         s
     }
 
+    /// epoll の fd の poll (入れ子の epoll も)。ファイルシステムに聞くものは、前に聞いたビットで (Linux は ready list の
+    /// ものに聞きなおす)
     pub fn readable(&mut self) -> bool {
         !self.collect(1, false).is_empty()
+    }
+
+    /// ファイルシステムに聞くもので、前に聞いてから起こされたものがある (Linux の ep_poll_callback で ready list に)
+    fn woken(&self) -> bool {
+        self.entries.values().any(|e| e.fs.as_ref().is_some_and(|fs| fs.ino.upgrade().and_then(|i| i.poll_wakes()).is_some_and(|w| w.1 != fs.wakes)))
+    }
+}
+
+/// ファイルシステムに聞くもの (FUSE) のうち、ready list にいるもの (と起こされたもの) に聞く。聞くと眠るので、epoll も
+/// ファイルも借りずに。止められた ONESHOT は聞かない
+fn ask_fs(ep: &EpollRef) {
+    let todo: alloc::vec::Vec<(i32, crate::vfs::InodeRef, u32)> = {
+        let mut b = ep.borrow_mut();
+        b.entries
+            .iter_mut()
+            .filter_map(|(&fd, e)| {
+                let events = e.events;
+                let on = events & !(EPOLLET | EPOLLONESHOT) != 0;
+                let fs = e.fs.as_mut()?;
+                let ino = fs.ino.upgrade()?;
+                let w = ino.poll_wakes().map_or(0, |w| w.1);
+                if w != fs.wakes {
+                    fs.wakes = w;
+                    fs.ready |= on;
+                }
+                (fs.ready && on).then_some((fd, ino, events | EPOLLERR | EPOLLHUP))
+            })
+            .collect()
+    };
+    for (fd, ino, events) in todo {
+        let m = ino.poll(events);
+        set_fs_mask(ep, fd, &ino, m, false);
+    }
+}
+
+/// 聞いたビットをしまう (登録がまだ同じファイルなら)。insert なら、知らせることがあれば ready list に (EPOLL_CTL_ADD と
+/// MOD: Linux の ep_insert と ep_modify。なくても外さない)
+fn set_fs_mask(ep: &EpollRef, fd: i32, ino: &crate::vfs::InodeRef, m: u32, insert: bool) {
+    let mut b = ep.borrow_mut();
+    let Some(e) = b.entries.get_mut(&fd) else { return };
+    let want = e.events | EPOLLERR | EPOLLHUP;
+    let Some(fs) = e.fs.as_mut().filter(|fs| fs.ino.upgrade().is_some_and(|i| Rc::ptr_eq(&i, ino))) else { return };
+    fs.mask = m;
+    if insert {
+        fs.ready |= m & want != 0;
     }
 }
 
@@ -223,6 +308,11 @@ fn pollable(f: &file::OpenFile) -> bool {
         Kind::Inode(ino, _) => {
             if ino.meta().is_dir() {
                 return false;
+            }
+            // ファイルシステムに聞くもの (FUSE のふつうのファイル: Linux の fuse_file_poll)。FUSE のほか (O_PATH ...) は
+            // statfs を聞かない (サーバーに STATFS が行く)
+            if ino.polls() || ino.sleeps() {
+                return ino.polls();
             }
             // 知らせのあるもの (cgroup のファイル: Linux の kernfs_fop_poll)
             if ino.poll_event().is_some() {
@@ -290,7 +380,8 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
             file::mark_epolled(&target);
             // epoll は開いたファイルを弱い参照で見る (閉じて落ちたら登録も消える): 棚にしまうと落ちないので、しまわない
             file::no_reuse(&target);
-            ep.entries.insert(fd, Entry { file: Rc::downgrade(&target), events, data, last: 0, last_gen: target.borrow().event_gen().wrapping_sub(1) });
+            let fs = target.borrow().fs_poll().map(|i| FsEntry::new(&i));
+            ep.entries.insert(fd, Entry { file: Rc::downgrade(&target), events, data, last: 0, last_gen: target.borrow().event_gen().wrapping_sub(1), fs });
             if let Some(t) = &target_ep {
                 t.borrow_mut().parents.push(Rc::downgrade(&ep_rc));
             }
@@ -311,6 +402,14 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
         }
         _ => return Err(crate::why::inval()),
     }
+    drop(ep);
+    // ファイルシステムに聞くもの (FUSE) は、入れたときと変えたときに聞く (Linux の ep_insert と ep_modify の ep_item_poll。
+    // 眠るので、借りずに)
+    let fsi = if op != EPOLL_CTL_DEL { target.borrow().fs_poll() } else { None };
+    if let Some(ino) = fsi {
+        let m = ino.poll(events | EPOLLERR | EPOLLHUP);
+        set_fs_mask(&ep_rc, fd, &ino, m, true);
+    }
     let _ = EPOLLPRI;
     // この epoll で眠っているものを起こしなおす (見張るものが変わった。印はこの epoll の場所)
     proc::poll_wake(key);
@@ -326,6 +425,7 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
     // 期限は起動からの ns (proc::sleep_until_ns: tick の境めでなく、そのときに起きる)
     let deadline = timeout_ns.map(proc::timeout_at);
     loop {
+        ask_fs(&ep);
         let got = {
             let _p = crate::prof::span("epoll:collect");
             ep.borrow_mut().collect(max as usize, true)
@@ -341,6 +441,10 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
         }
         if deadline.is_some_and(|d| crate::timer::uptime_ns() >= d) {
             return Ok(0);
+        }
+        // 聞いているあいだに起こされていたら、眠らずにもう 1 回
+        if ep.borrow().woken() {
+            continue;
         }
         // 見張っているものの印 (と、epoll_ctl で起こしなおすためのこの epoll の場所) で眠る。
         // 印のわからないものがあれば、何でも起こしてもらう。印がないと、どこかのパイプに書くたびに

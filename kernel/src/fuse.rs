@@ -7,7 +7,9 @@
 //   unique 0 は知らせ (notify)
 // - 知らせ (Linux の fs/fuse/notify.c): INVAL_INODE、INVAL_ENTRY / DELETE (名前の覚えを捨てる)、STORE (キャッシュに書く)、
 //   RETRIEVE (キャッシュを NOTIFY_REPLY の要求で返す)、RESEND (答えていない要求を unique に 1<<63 をつけて送りなおす)、
-//   INC_EPOCH (前に覚えた名前を使うときに捨てる)、PRUNE (使われていない名前を捨てて FORGET)。POLL は大きさだけ見る
+//   INC_EPOCH (前に覚えた名前を使うときに捨てる)、PRUNE (使われていない名前を捨てて FORGET)、POLL (kh の口を起こす)
+// - poll / select / epoll: ふつうのファイルは POLL で聞く (Handle::poll。fh と kh (開いた口の番号)、待つ人がいれば
+//   SCHEDULE_NOTIFY で起こしを頼む)。ENOSYS なら二度と聞かずにいつも読み書きできる。切れたら待つ人を起こす (POLLERR)
 // - INIT はマウントのときに送り (答えを待たない)、ほかの要求は INIT の答えまで待つ
 // - 名前と属性は答えの entry_valid / attr_valid のあいだ覚える (0 なら毎回聞く。nodeid 0 の答えは「ない」を覚える)。
 //   期限が切れたら LOOKUP で見なおし、同じ nodeid ならそのまま (Node::lookup)
@@ -119,6 +121,7 @@ const ACCESS: u32 = 34;
 const CREATE: u32 = 35;
 const INTERRUPT: u32 = 36;
 const IOCTL: u32 = 39;
+const POLL: u32 = 40;
 /// RETRIEVE の答え (unique はサーバーが決めたもの。答えはない)
 const NOTIFY_REPLY: u32 = 41;
 const BATCH_FORGET: u32 = 42;
@@ -173,6 +176,7 @@ const NO_REMOVEXATTR: u32 = 1 << 7;
 const NO_INTERRUPT: u32 = 1 << 8;
 const NO_FSYNC: u32 = 1 << 9;
 const NO_CREATE: u32 = 1 << 10;
+const NO_POLL: u32 = 1 << 11;
 
 // open の印
 const O_LARGEFILE: u32 = 0o400000;
@@ -342,6 +346,10 @@ struct St {
     epoch: u64,
     /// LOOKUP と知らせの名前の長さの上限 (Linux の fc->name_max)
     name_max: usize,
+    /// 開いた口の番号 (poll の kh: Linux の fc->khctr)
+    khctr: u64,
+    /// poll で起こしを頼んだ口 (kh から: Linux の fc->polled_files)
+    polled: BTreeMap<u64, Weak<PollWait>>,
 }
 
 impl Conn {
@@ -609,11 +617,35 @@ impl Conn {
             v.extend(st.pending.drain(..));
             v
         };
+        // poll で待つ人を起こす (聞きなおすと ENOTCONN で POLLERR: Linux の fuse_end_polls)
+        self.wake_polls(None);
         for r in reqs {
             self.finish(&r, Err(-ECONNABORTED));
         }
         crate::proc::wakeup(self.init_chan());
         self.kick();
+    }
+
+    /// 開く口の番号 (Linux の fuse_file_alloc の kh。OPEN / OPENDIR / CREATE を送る前に、しくじっても増える)
+    fn next_kh(&self) -> u64 {
+        let mut st = self.st.borrow_mut();
+        st.khctr += 1;
+        st.khctr
+    }
+
+    /// poll で起こしを頼んだ口を起こす (kh が None ならみな。Linux の fuse_notify_poll_wakeup と fuse_end_polls)
+    fn wake_polls(&self, kh: Option<u64>) {
+        let ws: Vec<Rc<PollWait>> = {
+            let st = self.st.borrow();
+            match kh {
+                Some(k) => st.polled.get(&k).and_then(|w| w.upgrade()).into_iter().collect(),
+                None => st.polled.values().filter_map(|w| w.upgrade()).collect(),
+            }
+        };
+        for w in ws {
+            w.wakes.set(w.wakes.get() + 1);
+            crate::proc::poll_wake(Rc::as_ptr(&w) as usize);
+        }
     }
 
     /// nodeid の inode (あれば属性を新しく。種類が変わっていれば作りなおす: Linux の fuse_iget)。サーバーが知らせた
@@ -877,13 +909,13 @@ fn notify(conn: &Rc<Conn>, code: i32, b: &[u8]) -> Result<(), i64> {
     const PRUNE: i32 = 9;
     let inval = crate::why::inval;
     match code {
-        // poll を待つ人を起こす (kh)。aios は FUSE の POLL を送らないので、起こす人はいない
+        // poll で起こしを頼んだ口 (kh) を起こす。知らない kh は何もしない
         POLL => {
-            if b.len() == 8 {
-                Ok(())
-            } else {
-                Err(inval())
+            if b.len() != 8 {
+                return Err(inval());
             }
+            conn.wake_polls(Some(u64_at(b, 0)));
+            Ok(())
         }
         // 属性と、off が 0 より小さくなければ、そこから len (0 以下なら終わりまで) のページを捨てる
         INVAL_INODE => {
@@ -1271,6 +1303,8 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             generation: 0,
             epoch: 1,
             name_max: NAME_LOW_MAX,
+            khctr: 0,
+            polled: BTreeMap::new(),
         }),
     });
     // 根は rootmode で、属性はまだ覚えていない (はじめの stat で GETATTR: Linux の fuse_get_root_inode)
@@ -1617,6 +1651,7 @@ impl Node {
         // O_EXCL なら O_TRUNC は送らない (Linux の lookup_open)
         let trunc = if flags & O_EXCL != 0 { O_TRUNC } else { 0 };
         let flags = (flags & !(O_NOCTTY | O_CLOEXEC | trunc)) | O_LARGEFILE;
+        let poll = PollWait::new(self.conn.next_kh());
         let mut a = Vec::with_capacity(16);
         put32(&mut a, flags);
         put32(&mut a, S_IFREG | (mode & 0o7777 & !umask));
@@ -1642,7 +1677,7 @@ impl Node {
             n.st.borrow_mut().pages.clear();
         }
         let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
-        let h = Rc::new(Handle { node: n.clone(), fh, flags, open_flags, dir: false, no_release: false });
+        let h = Rc::new(Handle { node: n.clone(), fh, flags, open_flags, dir: false, no_release: false, poll });
         Ok(Some((n as InodeRef, h as InodeRef)))
     }
 
@@ -2406,12 +2441,29 @@ pub struct Handle {
     dir: bool,
     /// OPEN を送らなかった (サーバーが ENOSYS: no_open)。RELEASE もいらない
     no_release: bool,
+    poll: Rc<PollWait>,
+}
+
+/// poll で待つもの (Linux の fuse_file の kh と poll_wait)。起こしを頼んだら、つながりの polled からも (kh で引く)
+struct PollWait {
+    kh: u64,
+    /// 待つ人の数 (Linux の waitqueue_active: vfs::PollWaiter)
+    waiters: Cell<u32>,
+    /// 起こされた回数 (NOTIFY_POLL と、つながりが切れたとき。聞いているあいだに起こされたかを見る)
+    wakes: Cell<u64>,
+}
+
+impl PollWait {
+    fn new(kh: u64) -> Rc<PollWait> {
+        Rc::new(PollWait { kh, waiters: Cell::new(0), wakes: Cell::new(0) })
+    }
 }
 
 impl Handle {
     fn open(node: Rc<Node>, flags: u32) -> Result<Rc<Handle>, i64> {
         let dir = node.meta().is_dir();
         let conn = node.conn.clone();
+        let poll = PollWait::new(conn.next_kh());
         let flags = (flags & !(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_CLOEXEC)) | O_LARGEFILE;
         let no = if dir { NO_OPENDIR } else { NO_OPEN };
         let (fh, open_flags, no_release) = if !conn.has(no) {
@@ -2433,12 +2485,14 @@ impl Handle {
         if !dir && open_flags & FOPEN_KEEP_CACHE == 0 {
             node.st.borrow_mut().pages.clear();
         }
-        Ok(Rc::new(Handle { node, fh, flags, open_flags, dir, no_release }))
+        Ok(Rc::new(Handle { node, fh, flags, open_flags, dir, no_release, poll }))
     }
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        let gone = self.node.conn.st.borrow_mut().polled.remove(&self.poll.kh);
+        drop(gone);
         if self.no_release {
             return;
         }
@@ -2483,6 +2537,49 @@ impl Inode for Handle {
     }
     fn sleeps(&self) -> bool {
         true
+    }
+    /// ふつうのファイルの poll はサーバーに聞く (Linux の fuse_file_poll。ディレクトリは DEFAULT_POLLMASK で、epoll には
+    /// 入れられない)
+    fn polls(&self) -> bool {
+        !self.dir
+    }
+    /// POLL (fh、kh、flags、events)。待つ人がいれば SCHEDULE_NOTIFY で起こしを頼む (kh を polled に)。ENOSYS なら二度と
+    /// 聞かずに DEFAULT_POLLMASK、ほかのしくじり (切れた ...) は POLLERR。ビットは Linux の mangle_poll / demangle_poll の
+    /// とおり、知っているものだけ
+    fn poll(&self, events: u32) -> u32 {
+        const DEFAULT_POLLMASK: u32 = 0x145;
+        const KNOWN: u32 = 0x27ff;
+        const SCHEDULE_NOTIFY: u32 = 1;
+        let conn = &self.node.conn;
+        if !conn.has(NO_POLL) {
+            return DEFAULT_POLLMASK;
+        }
+        let w = &self.poll;
+        let mut flags = 0;
+        if w.waiters.get() > 0 {
+            flags |= SCHEDULE_NOTIFY;
+            conn.st.borrow_mut().polled.entry(w.kh).or_insert_with(|| Rc::downgrade(w));
+        }
+        let mut a = Vec::with_capacity(24);
+        put64(&mut a, self.fh);
+        put64(&mut a, w.kh);
+        put32(&mut a, flags);
+        put32(&mut a, events & KNOWN);
+        match conn.request(POLL, self.node.nodeid, &[&a], 8, false, How::Normal) {
+            Ok(o) => u32_at(&o, 0) & KNOWN,
+            Err(e) if e == -ENOSYS => {
+                conn.set_no(NO_POLL);
+                DEFAULT_POLLMASK
+            }
+            Err(_) => crate::file::POLLERR,
+        }
+    }
+    fn poll_waiter(&self, on: bool) {
+        let w = &self.poll.waiters;
+        w.set(if on { w.get() + 1 } else { w.get() - 1 });
+    }
+    fn poll_wakes(&self) -> Option<(usize, u64)> {
+        (!self.dir).then(|| (Rc::as_ptr(&self.poll) as usize, self.poll.wakes.get()))
     }
     /// fstat も GETATTR_FH なし (Linux の fuse_getattr は file をわたさない。読むときの大きさの聞きなおしは FH つき)
     fn getattr(&self) -> Result<(), i64> {

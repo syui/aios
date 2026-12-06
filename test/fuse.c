@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -24,7 +25,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
 #include <sys/mount.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
@@ -159,6 +162,13 @@ struct notify_retrieve_in {
     uint32_t size, dummy2;
     uint64_t dummy3, dummy4;
 };
+struct poll_in {
+    uint64_t fh, kh;
+    uint32_t flags, events;
+};
+struct poll_out {
+    uint32_t revents, padding;
+};
 
 static const char *opname(uint32_t op) {
     static const char *n[] = {
@@ -227,6 +237,11 @@ struct shared {
     volatile int plus_bad;
     // 1: 次の READ に答えずに知らせ RESEND を書く。2: 送りなおされた READ を待つ
     volatile int resend;
+    // POLL の答え (poll_err が 0 でなければそのエラー)。poll_wake なら、起こしを頼まれたら少し待ってから読めるように
+    // して NOTIFY_POLL で起こす。kh は最後の POLL のもの、polls は POLL の数
+    volatile uint32_t poll_rev;
+    volatile int poll_err, poll_wake, polls;
+    volatile uint64_t kh;
 };
 static struct shared *sh;
 
@@ -677,6 +692,29 @@ static int serve_one(char *buf, ssize_t n) {
         __sync_synchronize();
         return 0;
     }
+    case POLL: {
+        struct poll_in *p = arg;
+        logf_("POLL %llu fh %llu kh %llu flags %#x events %#x", (unsigned long long)h->nodeid, (unsigned long long)p->fh,
+              (unsigned long long)p->kh, p->flags, p->events);
+        sh->kh = p->kh;
+        sh->polls++;
+        if (sh->poll_err)
+            return reply(h->unique, sh->poll_err, NULL, 0), 0;
+        struct poll_out r = {sh->poll_rev, 0};
+        reply(h->unique, 0, &r, sizeof r);
+        if (sh->poll_wake && (p->flags & 1)) {
+            sh->poll_wake = 0;
+            usleep(100000);
+            sh->poll_rev = POLLIN;
+            struct {
+                struct out_header oh;
+                uint64_t kh;
+            } nt = {{sizeof nt, N_POLL, 0}, p->kh};
+            ssize_t w = write(devfd, &nt, sizeof nt);
+            logf_("notify poll wakeup kh %llu: %s", (unsigned long long)p->kh, err(w));
+        }
+        return 0;
+    }
     case INTERRUPT:
         logf_("INTERRUPT");
         return 0;
@@ -935,6 +973,40 @@ static void notify(int nfd, const char *what, int code, const void *body, size_t
     if (len)
         memcpy(b + sizeof oh, body, len);
     printf("notify %s: %s\n", what, err(write(nfd, b, sizeof oh + len)));
+}
+
+// poll / select / epoll_wait の答え
+static void poll_show(const char *what, struct pollfd *p, int n, int ms) {
+    int r = poll(p, n, ms);
+    printf("%s: %s", what, err(r));
+    for (int i = 0; i < n; i++)
+        printf(" %#x", p[i].revents);
+    printf("\n");
+}
+
+static void select_show(const char *what, int f, int r, int w, int x, int ms) {
+    fd_set rs, ws, xs;
+    FD_ZERO(&rs);
+    FD_ZERO(&ws);
+    FD_ZERO(&xs);
+    if (r)
+        FD_SET(f, &rs);
+    if (w)
+        FD_SET(f, &ws);
+    if (x)
+        FD_SET(f, &xs);
+    struct timeval tv = {ms / 1000, ms % 1000 * 1000};
+    int n = select(f + 1, &rs, &ws, &xs, &tv);
+    printf("%s: %s r %d w %d x %d\n", what, err(n), FD_ISSET(f, &rs) != 0, FD_ISSET(f, &ws) != 0, FD_ISSET(f, &xs) != 0);
+}
+
+static void ewait_show(const char *what, int ep, int ms) {
+    struct epoll_event e[4];
+    int n = epoll_wait(ep, e, 4, ms);
+    printf("%s: %s", what, err(n));
+    for (int i = 0; i < n; i++)
+        printf(" %#x/%llu", e[i].events, (unsigned long long)e[i].data.u64);
+    printf("\n");
 }
 
 int main(int argc, char **argv) {
@@ -1641,6 +1713,152 @@ int main(int argc, char **argv) {
         for (; shown < sh->n; shown++)
             printf("  srv: %s\n", sh->line[shown]);
         forgets("after umount");
+    }
+
+    printf("== poll\n");
+    {
+        // ふつうのファイルの poll / select / epoll はサーバーに聞く (Linux の fuse_file_poll)。待つ人がいれば flags の
+        // SCHEDULE_NOTIFY (1) で起こしを頼み、サーバーは NOTIFY_POLL (kh) で起こす。kh は開いた口の番号
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        int nfd = fd;
+        show();
+        int h = open(at("hello"), O_RDONLY);
+        int k = open(at("keep"), O_RDWR);
+        show();
+        struct pollfd p[2];
+        // タイムアウト 0 は待たない (flags 0)。答えのうち、頼んだビットと ERR、HUP だけ
+        sh->poll_rev = POLLIN | POLLOUT | POLLPRI | POLLHUP;
+        p[0] = (struct pollfd){h, POLLIN, 0};
+        p[1] = (struct pollfd){k, POLLOUT | POLLPRI | POLLRDHUP, 0};
+        poll_show("poll hello IN, keep OUT PRI RDHUP, timeout 0", p, 2, 0);
+        show();
+        // 待つ (flags 1)。はじめは何もない。サーバーは少し待ってから、読めるようにして起こす
+        sh->poll_rev = 0;
+        sh->poll_wake = 1;
+        poll_show("poll hello IN, wait", p, 1, 3000);
+        show();
+        // 先に見つかったものがあれば、あとに聞くものは待つ人にならない (flags 0)
+        int pp[2];
+        printf("pipe: %s\n", err(pipe(pp)));
+        printf("write pipe: %s\n", err(write(pp[1], "x", 1)));
+        sh->poll_rev = POLLOUT;
+        p[0] = (struct pollfd){pp[0], POLLIN, 0};
+        p[1] = (struct pollfd){h, POLLIN | POLLOUT, 0};
+        poll_show("poll pipe, hello", p, 2, 3000);
+        p[0] = (struct pollfd){h, POLLIN | POLLOUT, 0};
+        p[1] = (struct pollfd){pp[0], POLLIN, 0};
+        poll_show("poll hello, pipe", p, 2, 3000);
+        show();
+        // select: 聞くビットは、例外の印と、読むなら POLLIN_SET、書くなら POLLOUT_SET
+        sh->poll_rev = POLLIN | POLLPRI;
+        select_show("select hello r, timeout 0", h, 1, 0, 0, 0);
+        select_show("select hello w x, timeout 0", h, 0, 1, 1, 0);
+        select_show("select hello r w x", h, 1, 1, 1, 1000);
+        show();
+        // ディレクトリは聞かない (いつも読み書きできる)。epoll にも入れられない
+        int d = open(at("dir"), O_RDONLY | O_DIRECTORY);
+        p[0] = (struct pollfd){d, POLLIN | POLLOUT, 0};
+        poll_show("poll dir", p, 1, 0);
+        int ep = epoll_create1(0);
+        struct epoll_event ev = {EPOLLIN, {.u64 = 7}};
+        printf("epoll add dir: %s\n", err(epoll_ctl(ep, EPOLL_CTL_ADD, d, &ev)));
+        show();
+        // epoll: 入れたとき・変えたときに聞き (flags 1)、待つたびに ready list にいるもの (前に知らせたもの、起こされた
+        // もの) だけを聞く
+        sh->poll_rev = POLLIN;
+        printf("epoll add hello: %s\n", err(epoll_ctl(ep, EPOLL_CTL_ADD, h, &ev)));
+        ewait_show("epoll wait", ep, 0);
+        ewait_show("epoll wait again", ep, 0);
+        sh->poll_rev = 0;
+        ewait_show("epoll wait, not ready", ep, 0);
+        ewait_show("epoll wait, not on the ready list", ep, 0);
+        show();
+        sh->poll_rev = POLLIN;
+        uint64_t kh = sh->kh;
+        notify(nfd, "poll wakeup hello", N_POLL, &kh, 8);
+        ewait_show("epoll wait after wakeup", ep, 0);
+        show();
+        // EPOLLET: 知らせたら ready list から外れる
+        ev.events = EPOLLIN | EPOLLET;
+        printf("epoll mod hello ET: %s\n", err(epoll_ctl(ep, EPOLL_CTL_MOD, h, &ev)));
+        ewait_show("epoll wait ET", ep, 0);
+        ewait_show("epoll wait ET again", ep, 0);
+        show();
+        // ONESHOT: 知らせたら止まる (起こされても聞かない)
+        ev.events = EPOLLIN | EPOLLONESHOT;
+        printf("epoll mod hello ONESHOT: %s\n", err(epoll_ctl(ep, EPOLL_CTL_MOD, h, &ev)));
+        ewait_show("epoll wait ONESHOT", ep, 0);
+        notify(nfd, "poll wakeup hello", N_POLL, &kh, 8);
+        ewait_show("epoll wait ONESHOT again", ep, 0);
+        show();
+        // 眠って待つ: サーバーが起こす
+        ev.events = EPOLLIN;
+        sh->poll_rev = 0;
+        sh->poll_wake = 1;
+        printf("epoll mod hello: %s\n", err(epoll_ctl(ep, EPOLL_CTL_MOD, h, &ev)));
+        ewait_show("epoll wait, woken by the server", ep, 3000);
+        show();
+        // 外すと待つ人でなくなる (flags 0)
+        printf("epoll del hello: %s\n", err(epoll_ctl(ep, EPOLL_CTL_DEL, h, NULL)));
+        p[0] = (struct pollfd){h, POLLIN, 0};
+        poll_show("poll hello after del, timeout 0", p, 1, 0);
+        show();
+        // サーバーのエラーは POLLERR。ENOSYS なら、それからは聞かずにいつも読み書きできる
+        sh->poll_err = -EIO;
+        poll_show("poll hello, server EIO", p, 1, 0);
+        sh->poll_err = -ENOSYS;
+        poll_show("poll hello, server ENOSYS", p, 1, 0);
+        poll_show("poll hello again", p, 1, 0);
+        sh->poll_err = 0;
+        show();
+        close(ep);
+        close(pp[0]);
+        close(pp[1]);
+        close(d);
+        close(k);
+        close(h);
+        show();
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        close(nfd);
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+    }
+
+    printf("== poll, umount -f\n");
+    {
+        // つながりが切れたら、poll で待つ人は起こされ、聞きなおすと POLLERR (Linux の fuse_end_polls)
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        int h = open(at("hello"), O_RDONLY);
+        sh->poll_rev = 0;
+        int before = sh->polls;
+        pid_t c = fork();
+        if (c == 0) {
+            struct pollfd p = {h, POLLIN, 0};
+            int r = poll(&p, 1, 5000);
+            printf("poll hello, umount -f: %s %#x\n", err(r), p.revents);
+            _exit(0);
+        }
+        for (int i = 0; i < 500 && sh->polls == before; i++)
+            usleep(10000);
+        usleep(100000);
+        umount2(mnt, MNT_FORCE);
+        int st;
+        waitpid(c, &st, 0);
+        close(h);
+        wait_server(srv);
+        umount2(mnt, MNT_DETACH);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
     }
 
     printf("== umount -f, server does not answer\n");

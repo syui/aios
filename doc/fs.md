@@ -199,7 +199,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   1 つ (短い、長さがちがう、error が正か -512 以下は EINVAL、知らない unique は ENOENT、形のまちがいは書いた人に EINVAL で待つ人に
   EIO、割りこみの答えの ENOSYS と EAGAIN)、unique 0 は知らせ (下)
 - 知らせ (Linux の fs/fuse/notify.c。知らない code と 0 以下は EINVAL、知らない nodeid は ENOENT):
-  POLL (大きさ 8 だけ見る。aios は POLL を送らないので起こす人はいない)。INVAL_INODE (属性と、off から len のページを捨てる)。
+  POLL (kh の口を起こす: 下の poll)。INVAL_INODE (属性と、off から len のページを捨てる)。
   INVAL_ENTRY / DELETE (親がディレクトリでなければ ENOTDIR、覚えていない名前は ENOENT。名前の覚えを捨てて親の属性を古くする。
   FUSE_EXPIRE_ONLY なら期限を切るだけ。DELETE は子の nodeid がちがえば (捨てたあとで) ENOENT、同じなら nlink 0)。
   STORE (キャッシュのページに書き、ファイルの大きさをのばして属性を古くする。キャッシュにないページは、0 から始まって 1 ページ
@@ -257,7 +257,18 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   として、読んだ人の uid と pid で: Linux の fuse_force_forget)。READDIRPLUS_AUTO なら、はじめから読むときと、前の読みのあとに
   LOOKUP した (見なおしでない) か READDIRPLUS で覚えた名前をはじめて使ったディレクトリだけ (Linux の FUSE_I_ADVISE_RDPLUS と
   FUSE_I_INIT_RDPLUS)
-- ないもの: WRITEBACK_CACHE、POLL、POSIX_ACL、fuseblk、fusectl。MAP_SHARED で書いたページは、
+- poll / select / epoll (Linux の fuse_file_poll): ふつうのファイルは POLL (fh、kh、flags、events) で聞く。kh は開いた口の
+  番号 (OPEN / OPENDIR / CREATE を送る前に、つながりごとに 1 から。しくじっても増える)。待つ人がいれば (poll と select は
+  1 回目の見回りで、読めるものが見つかる前に聞いたもの。タイムアウト 0 はいない。epoll は入れているあいだ: Linux の
+  waitqueue_active) SCHEDULE_NOTIFY で起こしを頼み、サーバーは NOTIFY_POLL (kh) で起こす。聞くビットは poll なら頼んだ
+  ものと ERR、HUP、select なら POLLEX_SET (PRI、NVAL) と読むなら POLLIN_SET、書くなら POLLOUT_SET、epoll なら登録の
+  ビットと ERR、HUP (知っているビットだけ: Linux の mangle_poll)。epoll は入れたとき・変えたときに聞き、待つたびに聞くのは
+  Linux の ready list にいるもの (知らせたもの (EPOLLET と ONESHOT でなければ)、起こされたもの) だけ。サーバーのしくじりは
+  POLLERR、ENOSYS ならそれからは聞かずに DEFAULT_POLLMASK。ディレクトリは聞かず (いつも読み書きできる)、epoll には入れ
+  られない (EPERM)。切れたら待つ人を起こす (聞きなおすと ENOTCONN で POLLERR: Linux の fuse_end_polls)。聞くと眠るので、
+  ファイルも epoll も借りずに聞く (Inode::poll)。epoll の fd の poll (入れ子) は、前に聞いたビットで答える (Linux は聞き
+  なおす)
+- ないもの: WRITEBACK_CACHE、POSIX_ACL、fuseblk、fusectl。MAP_SHARED で書いたページは、
   ときどきの書き出しと sync(2) では書かない (眠る要求を、表を借りたまま送れないので: 上の msync、fsync、close、外すときだけ)。
   のこりは doc/todo.json の fuse
 
