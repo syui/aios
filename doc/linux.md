@@ -372,13 +372,13 @@ tmpfs-extend) を小さく起こす。新しい版の Linux で直ったかを�
 aios (いまの aios)、better (aios がとる道)、why、src (手がかり)) に置く。どの AI のセッションも同じものを見て、1 つずつ
 移していく:
 
-- `idea`: 候補。手がかり (下) から Linux のふるまいを書いたもの。aios はまだ見ていない
+- `idea`: 候補。手がかり (下) から Linux のふるまいを書いたもの。aios の欄はソースを読んだところ (まだ動かしてはいない)
 - `seen`: 小さなプログラムで、手本の Linux (test/linux-vm.sh exec か ldiff) と aios の両方で動かして、ちがいをたしかめた
 - `doing`: 移しているところ
 - 移しおわったら: 「aios がえらんだちがい」の表と test/sysdiff.c の `chosen` に足し、カーネルのソースに「aios がえらんだ
   ちがい (名前)」の印、test/chosen.c (か ldiff のテスト) でたしかめて、doc/better.json の行を消す (同じ id をのこすと
   test/kernel-json.py が落ちる)
-- `wait`: Linux の次の版に入るのを待って合わせるもの
+- `wait`: Linux の次の版に入るのを待つもの。手本の Linux に入ったら、合わせるしごととして doc/todo.json へ移す
 - `keep`: Linux のままにすると決めたもの (why にわけ: そのふるまいに頼るプログラムがある、ABI)。あとで同じ候補を考えなおさ
   ないように残す
 
