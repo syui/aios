@@ -157,7 +157,12 @@ impl Cred {
     /// inode (m) に cap を持つか (Linux の capable_wrt_inode_uidgid): 自分のユーザーの namespace で cap を持ち、inode の
     /// 持ち主と組がその namespace に写っているとき (はじめの namespace ならいつも)
     pub fn capable_wrt(&self, m: &Meta, cap: u32) -> bool {
-        self.ns_cap(cap) && crate::ns::inode_mapped(self, m.uid, m.gid)
+        self.capable_wrt_ids(m.uid, m.gid, cap)
+    }
+
+    /// capable_wrt の、持ち主 uid と組 gid で
+    pub fn capable_wrt_ids(&self, uid: u32, gid: u32, cap: u32) -> bool {
+        self.ns_cap(cap) && crate::ns::inode_mapped(self, uid, gid)
     }
 
     /// ユーザーの namespace に入った (作った、setns で入った): 中ではみな持つ (Linux の set_cred_user_ns: inheritable と
@@ -316,8 +321,9 @@ pub fn fcaps_valid(v: &[u8]) -> bool {
 }
 
 /// exec で読むファイルの capability (Linux の get_vfs_caps_from_disk): (permitted, inheritable, effective)。版 1 は下の
-/// 32 ビットだけ。版 3 の rootid が 0 でなければ (はじめのユーザーの namespace の root のものでない) None。形がちがえば EINVAL
-pub fn fcaps_parse(v: &[u8]) -> Result<Option<(u64, u64, bool)>, i64> {
+/// 32 ビットだけ。版 3 の rootid (外の番号) が c のユーザーの namespace かその上の root でなければ None (版 1 と 2 は
+/// はじめの namespace の root のもの: rootid_owns_currentns)。形がちがえば EINVAL
+pub fn fcaps_parse(c: &Cred, v: &[u8]) -> Result<Option<(u64, u64, bool)>, i64> {
     if v.len() < 4 {
         return Err(-22);
     }
@@ -325,7 +331,7 @@ pub fn fcaps_parse(v: &[u8]) -> Result<Option<(u64, u64, bool)>, i64> {
     let two = match (magic & VFS_CAP_REVISION_MASK, v.len()) {
         (0x0100_0000, 12) => false,
         (VFS_CAP_REVISION_2, 20) => true,
-        (VFS_CAP_REVISION_3, 24) if fcaps_word(v, 5) != 0 => return Ok(None),
+        (VFS_CAP_REVISION_3, 24) if !crate::ns::rootid_owns(c, fcaps_word(v, 5)) => return Ok(None),
         (VFS_CAP_REVISION_3, 24) => true,
         _ => return Err(-22),
     };
@@ -337,19 +343,41 @@ pub fn fcaps_parse(v: &[u8]) -> Result<Option<(u64, u64, bool)>, i64> {
     Ok(Some((p & CAP_FULL, i & CAP_FULL, magic & VFS_CAP_FLAGS_EFFECTIVE != 0)))
 }
 
-/// getxattr で見せる形 (Linux の cap_inode_getsecurity): magic は版と effective のビットだけに。版 3 は rootid が 0 なら
-/// 版 2 に (このユーザーの namespace の root のもの)、ほかはそのまま。ほかの形は EINVAL
-pub fn fcaps_show(v: &[u8]) -> Result<Vec<u8>, i64> {
+/// getxattr で見せる形 (Linux の cap_inode_getsecurity): magic は版と effective のビットだけに。rootid (版 2 は 0) が
+/// c のユーザーの namespace に写っていて 0 でなければ、版 3 でその中の番号を。c の namespace かその上の root なら版 2。
+/// ほかは EOVERFLOW、ほかの形は EINVAL
+pub fn fcaps_show(c: &Cred, v: &[u8]) -> Result<Vec<u8>, i64> {
     let rev = if v.len() >= 4 { fcaps_word(v, 0) & VFS_CAP_REVISION_MASK } else { 0 };
     let eff = if v.len() >= 4 { fcaps_word(v, 0) & VFS_CAP_FLAGS_EFFECTIVE } else { 0 };
-    let (rev, len) = match (rev, v.len()) {
-        (VFS_CAP_REVISION_2, 20) => (VFS_CAP_REVISION_2, 20),
-        (VFS_CAP_REVISION_3, 24) if fcaps_word(v, 5) == 0 => (VFS_CAP_REVISION_2, 20),
-        (VFS_CAP_REVISION_3, 24) => (VFS_CAP_REVISION_3, 24),
+    let root = match (rev, v.len()) {
+        (VFS_CAP_REVISION_2, 20) => 0,
+        (VFS_CAP_REVISION_3, 24) => fcaps_word(v, 5),
         _ => return Err(-22),
     };
-    let mut out = v[..len].to_vec();
-    out[..4].copy_from_slice(&(rev | eff).to_le_bytes());
+    let mapped = crate::ns::show_uid_raw(root);
+    let mut out = v[..20].to_vec();
+    if mapped != u32::MAX && mapped != 0 {
+        out[..4].copy_from_slice(&(VFS_CAP_REVISION_3 | eff).to_le_bytes());
+        out.extend_from_slice(&mapped.to_le_bytes());
+    } else if crate::ns::rootid_owns(c, root) {
+        out[..4].copy_from_slice(&(VFS_CAP_REVISION_2 | eff).to_le_bytes());
+    } else {
+        return Err(-75);
+    }
+    Ok(out)
+}
+
+/// setxattr で書く形 (Linux の cap_convert_nscap。形と CAP_SETFCAP はもう見たもの): はじめの namespace の版 2 はそのまま、
+/// ほかは版 3 にして rootid を外の番号に (版 2 は呼ぶ人の namespace の root。写っていなければ EINVAL)
+pub fn fcaps_convert(c: &Cred, v: &[u8]) -> Result<Vec<u8>, i64> {
+    if v.len() == 20 && c.ns.user.is_none() {
+        return Ok(v.to_vec());
+    }
+    let root = if v.len() == 24 { fcaps_word(v, 5) } else { 0 };
+    let kroot = crate::ns::take_uid(root)?;
+    let mut out = v[..20].to_vec();
+    out[..4].copy_from_slice(&(VFS_CAP_REVISION_3 | fcaps_word(v, 0) & VFS_CAP_FLAGS_EFFECTIVE).to_le_bytes());
+    out.extend_from_slice(&kroot.to_le_bytes());
     Ok(out)
 }
 
@@ -658,8 +686,12 @@ pub fn getgroups(size: usize, list: usize) -> Res {
     Ok(g.len() as i64)
 }
 
+/// setgroups (Linux の may_setgroups と groups_from_user): 自分のユーザーの namespace で CAP_SETGID を持ち、setgroups の
+/// できる namespace (gid_map を書いて deny でない) でなければ EPERM。番号は中の番号を外に (写っていない・-1 は EINVAL)。
+/// 並べなおして持つ (groups_sort)
 pub fn setgroups(size: usize, list: usize) -> Res {
-    if !proc::current().cred.capable(CAP_SETGID) || proc::current().cred.ns.user.is_some() {
+    let c = &proc::current().cred;
+    if !c.ns_cap(CAP_SETGID) || !crate::ns::may_setgroups(c) {
         return Err(-EPERM);
     }
     if size > 65536 {
@@ -669,8 +701,13 @@ pub fn setgroups(size: usize, list: usize) -> Res {
     for i in 0..size {
         let mut b = [0u8; 4];
         proc::current().pt().copy_in(&mut b, list + i * 4).ok_or(-EFAULT)?;
-        g.push(u32::from_le_bytes(b));
+        let v = u32::from_le_bytes(b);
+        if v == u32::MAX {
+            return Err(crate::why::inval());
+        }
+        g.push(crate::ns::take_gid(v)?);
     }
+    g.sort_unstable();
     proc::current().cred.groups = g;
     Ok(0)
 }

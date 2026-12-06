@@ -612,6 +612,24 @@ pub fn is_root_kuid(c: &crate::cred::Cred, u: u32) -> bool {
     }
 }
 
+/// setgroups ができる namespace か (Linux の userns_may_setgroups: gid_map を書いたあとで、setgroups が deny でない)。
+/// はじめの namespace ならいつも
+pub fn may_setgroups(c: &crate::cred::Cred) -> bool {
+    match &c.ns.user {
+        Some(n) => {
+            let m = n.maps.borrow();
+            m.gid.is_some() && !m.setgroups_deny
+        }
+        None => true,
+    }
+}
+
+/// 外の uid u が、c のユーザーの namespace かその上の namespace の root か (Linux の rootid_owns_currentns: ファイルの
+/// capability の rootid)。aios のユーザーの namespace は入れ子にならないので、上ははじめの namespace (0) だけ
+pub fn rootid_owns(c: &crate::cred::Cred, u: u32) -> bool {
+    u == 0 || is_root_kuid(c, u)
+}
+
 /// 持ち主 uid と組 gid の inode が、c のユーザーの namespace に写っているか (Linux の privileged_wrt_inode_uidgid)。
 /// はじめの namespace ならいつも
 // [lockless]

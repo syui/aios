@@ -2620,24 +2620,26 @@ fn id_arg(v: u64) -> Option<u32> {
 /// chown で変えたあとの mode (Linux の chown_common と setattr_prepare): CAP_CHOWN がなければ、uid は持ち主が自分の
 /// ままにするだけ、gid は持ち主が自分の入っているグループへだけ (EPERM)。ディレクトリでなければ、だれが変えても (変えなくても)
 /// setuid を落とし、setgid はグループが実行できるか、変える人がそのグループでも CAP_FSETID もなければ落とす。落とすのも
-/// mode を変えることなので、持ち主か CAP_FOWNER だけ (EPERM)。ケーパビリティを見る順も Linux と同じ
+/// mode を変えることなので、持ち主か CAP_FOWNER だけ (EPERM)。ケーパビリティを見る順も Linux と同じ。capability は
+/// ユーザーの namespace の中なら、ファイルの持ち主と組がそこに写っているときだけ (capable_wrt_inode_uidgid)
 fn chown_mode(c: &Cred, (cur_uid, cur_gid, mode): (u32, u32, u32), uid: Option<u32>, gid: Option<u32>) -> Result<u32, i64> {
     let dir = mode & S_IFMT == vfs::S_IFDIR;
     let mut kill = cred::S_ISUID;
-    if !dir && mode & cred::S_ISGID != 0 && (mode & 0o010 != 0 || !(c.in_group(cur_gid) || c.capable(cred::CAP_FSETID))) {
+    let wrt = |cap: u32| c.capable_wrt_ids(cur_uid, cur_gid, cap);
+    if !dir && mode & cred::S_ISGID != 0 && (mode & 0o010 != 0 || !(c.in_group(cur_gid) || wrt(cred::CAP_FSETID))) {
         kill |= cred::S_ISGID;
     }
     let own = c.fsuid == cur_uid;
-    if uid.is_some_and(|u| !(own && u == cur_uid) && !c.capable(cred::CAP_CHOWN)) {
+    if uid.is_some_and(|u| !(own && u == cur_uid) && !wrt(cred::CAP_CHOWN)) {
         return Err(-cred::EPERM);
     }
-    if gid.is_some_and(|g| !(own && (g == cur_gid || c.in_group(g))) && !c.capable(cred::CAP_CHOWN)) {
+    if gid.is_some_and(|g| !(own && (g == cur_gid || c.in_group(g))) && !wrt(cred::CAP_CHOWN)) {
         return Err(-cred::EPERM);
     }
     if dir {
         return Ok(mode);
     }
-    if mode & kill != 0 && !own && !c.capable(cred::CAP_FOWNER) {
+    if mode & kill != 0 && !own && !wrt(cred::CAP_FOWNER) {
         return Err(-cred::EPERM);
     }
     Ok(mode & !kill)
@@ -4467,13 +4469,15 @@ fn xattr_permission(ino: &InodeRef, name: &str, write: bool) -> Result<(), i64> 
     Ok(())
 }
 
-/// security.* を変える・消す許し (commoncap): security.capability は CAP_SETFCAP、ほかは CAP_SYS_ADMIN
-fn xattr_security(name: &str) -> Result<(), i64> {
+/// security.* を変える・消す許し (commoncap): security.capability は CAP_SETFCAP (ユーザーの namespace の中なら、持ち主と
+/// 組が写っているファイルだけ: capable_wrt_inode_uidgid)、ほかは (はじめの namespace の) CAP_SYS_ADMIN
+fn xattr_security(name: &str, ino: &InodeRef) -> Result<(), i64> {
     if !name.starts_with("security.") {
         return Ok(());
     }
-    let cap = if name == "security.capability" { CAP_SETFCAP } else { cred::CAP_SYS_ADMIN };
-    if !cred::current().capable(cap) {
+    let c = cred::current();
+    let ok = if name == crate::cred::FCAPS { c.capable_wrt(&ino.meta(), CAP_SETFCAP) } else { c.capable(cred::CAP_SYS_ADMIN) };
+    if !ok {
         return Err(-cred::EPERM);
     }
     Ok(())
@@ -4536,12 +4540,23 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     if let Some(k) = vfs::acl::kind(&name) {
         return set_acl(fd, dirfd, pathp, &ino, k, (size != 0).then_some(&v[..]));
     }
-    if name == crate::cred::FCAPS && size != 0 && !crate::cred::fcaps_valid(&v) {
-        // vfs_caps の形 (Linux の validheader: 版 2 は 20 バイト、版 3 は 24。版 1 はつけられない)
-        return Err(crate::why::inval());
+    if name == crate::cred::FCAPS && size != 0 {
+        // vfs_caps の形 (Linux の validheader: 版 2 は 20 バイト、版 3 は 24。版 1 はつけられない)、CAP_SETFCAP、書く形
+        // (Linux の cap_convert_nscap: ユーザーの namespace の中や版 3 は rootid を外の番号にした版 3)
+        if !crate::cred::fcaps_valid(&v) {
+            return Err(crate::why::inval());
+        }
+        let c = cred::current();
+        if !c.capable_wrt(&ino.meta(), CAP_SETFCAP) {
+            return Err(-cred::EPERM);
+        }
+        v = crate::cred::fcaps_convert(c, &v)?;
     }
     xattr_permission(&ino, &name, true)?;
-    xattr_security(&name)?;
+    // security.capability の CAP_SETFCAP は上で見た (Linux の cap_inode_setxattr は見ない)
+    if !(name == crate::cred::FCAPS && size != 0) {
+        xattr_security(&name, &ino)?;
+    }
     break_deleg(&ino)?;
     ino.setxattr(&name, Some(&v), flags as u32)?;
     xattr_changed(fd, dirfd, pathp);
@@ -4618,7 +4633,7 @@ pub fn getxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     let mut v = ino.getxattr(&name)?;
     // ファイルの capability は見せる形に (Linux の cap_inode_getsecurity)
     if name == crate::cred::FCAPS {
-        v = crate::cred::fcaps_show(&v)?;
+        v = crate::cred::fcaps_show(cred::current(), &v)?;
     }
     if size == 0 {
         return Ok(v.len() as i64);
@@ -4670,7 +4685,7 @@ pub fn removexattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, nam
         return set_acl(fd, dirfd, pathp, &ino, k, None);
     }
     xattr_permission(&ino, &name, true)?;
-    xattr_security(&name)?;
+    xattr_security(&name, &ino)?;
     break_deleg(&ino)?;
     ino.setxattr(&name, None, 2)?;
     xattr_changed(fd, dirfd, pathp);

@@ -302,10 +302,12 @@ fn exec_depth(
     }
     // LSM: 新しいラベルでこのプログラムを写せるか (だめなら exec のあと SIGSEGV: Linux と同じ)
     bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &exe, m.uid);
-    // nosuid のマウントのものは setuid / setgid を見ない (Linux の bprm_fill_uid の mnt_may_suid)
+    // nosuid のマウントのものは setuid / setgid を見ない (Linux の bprm_fill_uid の mnt_may_suid)。ユーザーの namespace の
+    // 中では、持ち主と組がどちらもその namespace に写っているときだけ (vfsuid_has_mapping と vfsgid_has_mapping)
     let suid_ok = crate::vfs::mount_flags(exe.trim_start_matches('/')) & crate::vfs::ATTR_NOSUID == 0;
-    let setuid = (m.mode & crate::cred::S_ISUID != 0 && suid_ok).then_some(m.uid);
-    let setgid = (m.mode & crate::cred::S_ISGID != 0 && m.mode & 0o010 != 0 && suid_ok).then_some(m.gid);
+    let setid_ok = suid_ok && crate::ns::inode_mapped(crate::cred::current(), m.uid, m.gid);
+    let setuid = (m.mode & crate::cred::S_ISUID != 0 && setid_ok).then_some(m.uid);
+    let setgid = (m.mode & crate::cred::S_ISGID != 0 && m.mode & 0o010 != 0 && setid_ok).then_some(m.gid);
     let size = m.size as usize;
     let mut nondump = !crate::cred::current().may(&m, crate::cred::R, false);
     let mut pt = PageTable::new().ok_or(-ENOMEM)?;
@@ -387,10 +389,10 @@ fn exec_depth(
     crate::rand::fill(&mut img[random - sp..random - sp + 16]);
 
     let hw = hwcaps();
-    // exec のあとの id (proc::finish_exec と同じ: setuid / setgid は no_new_privs でもユーザーの namespace の中でもないとき)。
+    // exec のあとの id (proc::finish_exec と同じ: setuid / setgid は no_new_privs でないとき)。
     // 見せるのはその人のユーザーの namespace の番号 (Linux の from_kuid_munged)
     let c = crate::cred::current();
-    let keep = c.no_new_privs || c.ns.user.is_some();
+    let keep = c.no_new_privs;
     let euid = setuid.filter(|_| !keep).unwrap_or(c.euid);
     let egid = setgid.filter(|_| !keep).unwrap_or(c.egid);
     // capability (Linux の cap_bprm_creds_from_file)。no_new_privs か、CAP_SYS_PTRACE のない tracer に ptrace されて
@@ -401,7 +403,7 @@ fn exec_depth(
     // ファイルの capability (security.capability: Linux の get_file_caps。nosuid のマウントのものは見ない)
     let fcaps = if suid_ok && ino.may_have_xattrs() {
         match ino.getxattr(crate::cred::FCAPS) {
-            Ok(v) => crate::cred::fcaps_parse(&v)?,
+            Ok(v) => crate::cred::fcaps_parse(c, &v)?,
             Err(_) => None,
         }
     } else {

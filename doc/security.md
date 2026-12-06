@@ -178,7 +178,11 @@ cap_net_raw+ep、libcap の cap_set_proc が Linux と同じに動く。
 - prctl: KEEPCAPS、SECUREBITS、CAPBSET_READ / DROP、CAP_AMBIENT。/proc/PID/status の CapInh〜CapAmb は組そのまま (Linux の
   status は LSM を通らない)
 - ファイルの capability (security.capability): ext4 の security.* の拡張属性 (手本に EXT4_FS_SECURITY)。setxattr は版 2 と
-  版 3 だけで CAP_SETFCAP がいる。exec では版 3 の rootid が 0 でなければ見ない、nosuid でも見ない。書く・切りつめる・chown で
+  版 3 だけで CAP_SETFCAP がいる。書くのは、はじめの namespace の版 2 はそのまま、ほかは版 3 で rootid を外の番号に
+  (cap_convert_nscap: ユーザーの namespace の中の版 2 はその namespace の root、写っていない rootid は EINVAL)。読むのは
+  rootid が中に写っていて 0 でなければ中の番号の版 3、中か上の namespace の root なら版 2、ほかは EOVERFLOW
+  (cap_inode_getsecurity)。exec では rootid が中か上の namespace の root のものだけ見る (rootid_owns_currentns)、nosuid でも
+  見ない。書く・切りつめる・chown で
   消える (cap_inode_killpriv)。拡張属性のあるファイルはロックなしの書きたし (fast_append) を使わない (Linux の S_NOSEC のかわり)
 
 root かどうかで決めるところはみな、Linux と同じ capability を問う `Cred::capable(CAP_*)`。ファイルの許しは generic_permission
@@ -192,13 +196,18 @@ CAP_SYS_CHROOT、CAP_SYS_BOOT、CAP_SYS_MODULE、CAP_NET_ADMIN、CAP_NET_RAW、C
 - 作ると中ではみな持つ (Linux の set_cred_user_ns)。`Cred::capable` (Linux の capable) は、はじめの namespace にいるとき
   だけ。中の capability は時計、装置の mknod、はじめの UTS の名前、ほかの人のプロセスなどには効かない
 - 中のもの (`ns_cap`: Linux の ns_capable): set*uid、capset と prctl の CAP_SETPCAP、chroot、中で作った namespace は、その
-  namespace の組を見る。DAC を越えるものは、持ち主と組がその namespace に写っている inode だけ (capable_wrt_inode_uidgid)
-- exec と set*uid の「root」は、その namespace の 0 を写した外の uid (写していなければ root はいない)。入れ子のユーザーの
+  namespace の組を見る。DAC を越えるもの、chown の CAP_CHOWN (写した別の番号へ。写していない番号は EINVAL)、CAP_FSETID、
+  CAP_FOWNER、security.capability の CAP_SETFCAP は、持ち主と組がその namespace に写っている inode だけ
+  (capable_wrt_inode_uidgid)。setgroups は中の CAP_SETGID と、gid_map を書いて setgroups が deny でないとき
+  (userns_may_setgroups)。番号は中の番号で、並べなおして持つ
+- exec の setuid / setgid のビットは、持ち主と組がどちらもその namespace に写っているときだけ (bprm_fill_uid)。exec と
+  set*uid の「root」は、その namespace の 0 を写した外の uid (写していなければ root はいない)。入れ子のユーザーの
   namespace は aios ではつくれない
 
 たしかめ: `test/ldiff.sh --root caps @home` (root で ext4。status、capget、capset、DAC、setuid と KEEPCAPS、bounding、ambient、
-securebits、ファイルの capability) は Linux 7.4-rc4 と 142 行同じ。`test/ldiff.sh --root capsns @home` (root でない人で) は
-15 行同じ。のこりは doc/todo.json の caps。
+securebits、ファイルの capability) は Linux 7.4-rc4 と 142 行同じ。`test/ldiff.sh capsns @home` (root でない人で) は
+15 行同じ。`test/ldiff.sh --root capsmap @home` (root が "0 100000 1000" と "1000 1000 1" を写したユーザーの namespace の
+setuid / setgid、ファイルの capability の版と rootid、chown) は Linux 7.4-rc5 と 69 行同じ。
 
 ## seccomp の user notification
 
