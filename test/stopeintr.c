@@ -4,7 +4,7 @@
 // いたあいだを数えずにおそく終わるか (late: Linux の select や ppoll は、止まるときにのこりの時間を書きもどしてやりなおす
 // ので、止めていた分だけおそい) を見る。Linux は read や poll や nanosleep はつづけるが、epoll_wait、semop、sigtimedwait、
 // SO_RCVTIMEO / SO_SNDTIMEO のあるソケットなどは EINTR で戻す (signal(7) の「Interruption of system calls and library
-// functions by stop signals」。POSIX はみとめていない。better.json の stop-eintr)
+// functions by stop signals」。POSIX はみとめていない。aios がえらんだちがいの stop-eintr)
 //   cc -O2 -o stopeintr test/stopeintr.c && ./stopeintr [DIR]   (DIR にロックと inotify のファイルを作る。既定 /tmp)
 // 1 行に NAME: ok | EINTR | timeout on time | timeout late | errno N
 #define _GNU_SOURCE

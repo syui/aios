@@ -32,11 +32,11 @@ AI (Claude の aish、アイ) が aios をつかみ、自分で次の仕事を�
   `aios get health` (下の状態の木)
 - **毎日 (改善の種の報告)**: CI (.github/workflows/pkg.yml の report、毎日と手で) の `aish-pkg report` が、パッケージ (新しい版、
   タグだけで tarball のまだないもの、直っていない CVE、見られなかった配布元)、Linux (kernel.org の安定版と mainline が手本の
-  test/sysdiff/linux.sum より新しければ: 答えあわせのしなおし)、CI (main の unix がしくじっていれば)、課題 (todo.json の open と
+  test/sysdiff/linux.sum より新しければ: 答えあわせのしなおし)、CI (main の unix がしくじっていれば)、課題 (doc/todo.json の open と
   doing) を、GitHub のリリース pkg-updates の updates.json と Atom の feed (updates.atom) に置く。entry の id は中身で決まるので、
   aigpt の feed (`aios-pkg`) の `fetch_feed` は新しく出たものだけを見せる。`pkg_check` の `daily: true` は報告をすぐ読む (いつから
   遅れているか (since) も)。パッケージは `pkg_update` (daily で) でまとめて上げる
-- **課題の一覧 (todo.json)**: リポジトリの一番上の、機械が読める課題の一覧 (1 行 1 つ: id、area、status (open / doing)、
+- **課題の一覧 (doc/todo.json)**: 機械が読める課題の一覧 (1 行 1 つ: id、area、status (open / doing)、
   since、what、why、verify)。doc や記憶にばらばらに書いていた「のこり」をここへ。どの AI のセッションも同じものを見て続ける。
   とりかかったら doing、終わったら (verify のとおりに確かめてから) 行を消してコミットする (コミットのメッセージに id。終わった
   ものの記録は git の歴史と doc に)。新しく見つけたものは足す (test/aios-json.py などのたしかめが CI で見る)
@@ -47,13 +47,13 @@ AI (Claude の aish、アイ) が aios をつかみ、自分で次の仕事を�
   | `.aios.json` | OS の見取り図 (パッケージの版と組、プラグイン、カーネルの名前など)。`aigpt import os` で PDS の ai.syui.gpt.os に。OS の中の `/etc/aios.json` (のぞむ設定) とは別のもの | 人と aish-pkg (pkg を PKGBUILD にそろえる) | test/aios-json.py |
   | `pkg/upstream.json` | 配布元のどこを見るか | pkg_check (PKGBUILD と Arch の .nvchecker.toml から) | |
   | `pkg/ci.json` | CI で作る重いパッケージ | 人 | pkg.yml |
-  | `todo.json` | のこりの課題 (open と doing だけ) | 人 | aish-pkg report |
-  | `better.json` | Linux よりよくする候補 (移行リスト: idea / seen / doing / wait / keep。移したものは「aios がえらんだちがい」へ) | 人 | test/kernel-json.py |
+  | `doc/todo.json` | のこりの課題 (open と doing だけ) | 人 | aish-pkg report |
+  | `doc/better.json` | Linux よりよくする候補 (移行リスト: idea / seen / doing / wait / keep。移したものは「aios がえらんだちがい」へ) | 人 | test/kernel-json.py |
   パッケージの一覧 (name type src now latest) は `build/aish-pkg/pkg.json` に作り、リポジトリには入れない (PKGBUILD から
   作れて、配布元の最新は CI の毎日の報告にある)
 
-回り方: feed (や pkg_check daily) で新しい種を受けとる → `aios health` といまの様子で確かめる → なおす (todo.json の verify で
-確かめ、Linux とくらべるものは test/linux-vm.sh の手本と) → todo.json の行を消し doc を書きかえてコミット → 次の日の報告が消える。
+回り方: feed (や pkg_check daily) で新しい種を受けとる → `aios health` といまの様子で確かめる → なおす (doc/todo.json の verify で
+確かめ、Linux とくらべるものは test/linux-vm.sh の手本と) → doc/todo.json の行を消し doc を書きかえてコミット → 次の日の報告が消える。
 
 ## パッケージの手入れ (aish-pkg)
 
@@ -169,7 +169,7 @@ pkg_update。
 ### 毎日の見はり
 
 - 毎日の見はり: `aish-pkg report DIR [PREV]` が check をまるごと回して DIR に `updates.json` (改善の種として、Linux (kernel.org
-  の安定版と mainline が手本の test/sysdiff/linux.sum より新しいもの)、CI (main の unix がしくじっていれば)、todo.json の open
+  の安定版と mainline が手本の test/sysdiff/linux.sum より新しいもの)、CI (main の unix がしくじっていれば)、doc/todo.json の open
   と doing の課題も。まだ上げていない新しい版、タグだけで tarball がまだないもの、直っていない CVE、見られなかったもの。PREV
   (前の日のもの) から、はじめて見た日 `since` をうけつぐ) と `updates.atom` (そのやること (新しい版と CVE) の Atom の feed。id
   はパッケージと版か CVE の番号なので、同じものは次の日も同じ id) を書き、CI (`.github/workflows/pkg.yml` の report、毎日と手で)
@@ -639,7 +639,7 @@ test/madvfree.c (redis の起動のたしかめと同じ: 書いた無名のペ�
 のほかは同じ: Linux は fork のとき子の PTE を old にする (pte_mkold) が、aios は AF をハードウェアで立てない (TCR.HA なし)
 ので、old にすると子が触るたびにフォルトになる。aios の子は AF のまま (Referenced がそのぶん多い)
 
-/proc/PID の Linux にあって aios になかったもの (2026-11-15、todo.json の proc-pid。手本の Linux の test/linux.config では
+/proc/PID の Linux にあって aios になかったもの (2026-11-15、doc/todo.json の proc-pid。手本の Linux の test/linux.config では
 /proc/self に 41 こ、aios は 24 こだった。cgroup、io、wchan などは手本の Linux にもない) を、下のしくみから順に:
 
 - rlimit (proc.rs の rlimit / set_rlimit、syscall.rs の do_prlimit): 16 の表をスレッドグループで 1 つ (代表スレッドに。変えた
@@ -985,7 +985,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   して ESRCH (Linux の wake_up_state)。siginfo の形を si_code で決める (Linux の siginfo_layout: kill で送った
   SIGSEGV などは si_addr でなく si_pid と si_uid。カーネルの SIGTRAP でも番地がなく pid があればそちら: 共用体)、
   ptrace の知らせの止まり (PTRACE_EVENT_*、システムコールの入口と出口、グループの止まり) の si_pid と si_uid も
-  Linux の ptrace_do_notify と同じく入れる。のこりは todo.json の syscall-gaps
+  Linux の ptrace_do_notify と同じく入れる。のこりは doc/todo.json の syscall-gaps
 - perf_event_open (241。test/perf.c、Linux 7.4-rc3 と 15 行同じ。手本の Linux は PERF_EVENTS を入れ、PMU (ARM_PMU) は
   aios にまだないので切ってくらべる): perf.rs (extra)。ソフトウェアの数 (task-clock、cpu-clock、page-faults、
   page-faults-min / maj、context-switches、cpu-migrations、alignment-faults、emulation-faults、dummy、bpf-output) を
@@ -1011,7 +1011,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   みな。/proc/sys/kernel の perf_event_paranoid (2)、perf_event_max_sample_rate、perf_event_mlock_kb (516)、
   perf_event_max_stack、perf_cpu_time_max_percent、perf_event_max_contexts_per_stack と、/sys/bus/event_source
   (devices の breakpoint と software は /sys/devices/NAME へのリンク: type、perf_event_mux_interval_ms、subsystem、
-  uevent)。まだないもの (todo.json の syscall-gaps): PMU のハードウェアの数、サンプリング (mmap の輪、オーバーフローの
+  uevent)。まだないもの (doc/todo.json の syscall-gaps): PMU のハードウェアの数、サンプリング (mmap の輪、オーバーフローの
   シグナル)、CPU ごとのもの (root でも EOPNOTSUPP)
 - perf の PERF_TYPE_BREAKPOINT (test/perf2.c、Linux 7.4-rc3 と 7 行同じ): ハードウェアのブレークポイントと
   ウォッチポイントで数える。数えるスレッドの hwdebug.rs の State に perf のもの (イベントの id、種類、CPU の値、
@@ -2035,7 +2035,7 @@ bench smp の map-file (1 MiB のファイルを読むだけで MAP_PRIVATE に�
 ページフォルトが 1 回に 0.6 回ほど 33〜48 µs だった。フォルトのほとんど (fault-around で 16 ページずつ) はもうロックなしの
 fast_fault だが、mmap がいつも先へ写す (mmap_next) ので 2 MiB ごとにまだ L3 のテーブルがなく、テーブルを作るのはロックの道
 だった。bench のロックの表のいちばん上の pwrite64 (1 回 100〜200 µs) は、smpbench がはじめに 1 MiB のファイルを書いて伸ばす
-ところで、測っているループの外 (ext4 で伸ばす書きこみ。todo.json の bkl-file)。
+ところで、測っているループの外 (ext4 で伸ばす書きこみ。doc/todo.json の bkl-file)。
 
 munmap: スレッドで分けていない表の、自分だけの (MAP_PRIVATE の) ファイルの写しも、まるごと外すならロックなしの
 fast_unmap で外す。ページキャッシュのページは参照を返すだけで、無名のときと同じ (PTE を消し、TLB を消し、ページを返す)。
@@ -2045,7 +2045,7 @@ fast_unmap で外す。ページキャッシュのページは参照を返すだ
 drop_unmapped が捨てる。一部だけ外す (領域を分けると Rc を写す)、共有、スワップへ出したページのあるところ、あずけたものが
 1024 をこえたときは、いままでどおりロックの道。フォルト: fast_fault が途中のテーブルを作る (walk_fast: 0 にしたページを
 compare-exchange でつなぎ、同じ表のスレッドに負けたら返す。テーブルは表を捨てるまで返さないので、つないだものはそのまま
-使える)。ファイルの mmap は、inode の Rc を写すのでロックの道のまま (todo.json の bkl-file)。
+使える)。ファイルの mmap は、inode の Rc を写すのでロックの道のまま (doc/todo.json の bkl-file)。
 
 test/fastmap.c に、ファイルの写しの munmap (まるごと、一部、書いた写し、無名の領域とならぶもの、穴の 0 のページを外して
 からファイルに書いて写しなおす、3000 回、消したファイルの写しを外すと inode が片づく (statvfs の f_ffree がもどる)) を足した。
@@ -3130,7 +3130,7 @@ VM の起動が 8 秒おそくなった)。起動のときのヒープの区画�
 
 ### メモリこわれを調べる道具 (heap / page poison、とりおき)
 
-ときどきカーネルのヒープがこわれる (todo.json の mem-corrupt-stress) のを調べるために足した道具。ふだんは切ってあり、
+ときどきカーネルのヒープがこわれる (doc/todo.json の mem-corrupt-stress) のを調べるために足した道具。ふだんは切ってあり、
 /proc/ai/ctl に書くと入る (root で。切っているあいだは、返す・出すたびに atomic を 1 つ読むだけ):
 
 - `heap poison on|off`: 返したブロックを 0x6b で埋め (返したものを読むと 0x6b6b… の番地で落ちる)、72 バイトからの
@@ -3185,8 +3185,8 @@ PageTable::fast_fault、uart::intr_fast、vm::free_deferred など。関数の�
   (net は op ごとに)。`against` で 2 つの aios のカーネルを、`linux` で同じプログラム (同じ libc の静的なもの) を手本の Linux
   (test/linux-vm.sh の latest) の VM で動かして op ごとにくらべる。VM はどちらも QEMU の cortex-a72、同じ CPU の数、2 GiB
   (`LINUX_CPU` と `LINUX_SMP`)。TCG (x86 の上で aarch64 をまねる) なので、本物の機械とは比がちがうことがある
-- **記録** (`record`): bench/KIND.jsonl に 1 回 1 行 (いつ、コミット (作業中なら dirty)、VM とホスト、aios と Linux の op ごとの値、
-  時間の比、op ごとの part と CPU を使った区間の 1 回あたりの µs) を足し、bench/KIND.md (表) を作りなおす。表には、いちばん
+- **記録** (`record`): doc/bench/KIND.jsonl に 1 回 1 行 (いつ、コミット (作業中なら dirty)、VM とホスト、aios と Linux の op ごとの値、
+  時間の比、op ごとの part と CPU を使った区間の 1 回あたりの µs) を足し、doc/bench/KIND.md (表) を作りなおす。表には、いちばん
   新しい記録の aios と Linux と比、前の記録 (同じ VM と量のもの) からの比、part、CPU を使っている区間、「直すところの候補」
   (Linux より遅いもの、前の記録より 1 割より遅くなったもの)、これまでの値の並びが出る。記録はリポジトリに入れる
   (コミットしてから測って記録し、記録をコミットする)。`bench` はいつも前の記録からの変わりかたを `since_last` に出し、
@@ -3470,7 +3470,7 @@ capability の rootid がその namespace の root のもの、入れ子のユ�
 
 ### cgroup v2 の核 (2026-11-25)
 
-todo.json の proc-pid ののこり (/proc/PID/cgroup) から。aios に cgroup のしくみがなかったので、Linux の
+doc/todo.json の proc-pid ののこり (/proc/PID/cgroup) から。aios に cgroup のしくみがなかったので、Linux の
 kernel/cgroup/cgroup.c のうち controller のないもの (手本の test/linux.config に CGROUPS だけを足したもの: ふつうの
 配布の Linux もこれを入れる) を作った。cgroup.rs (extra) が木とファイルシステムを持ち、core はプロセスのいる番号だけ
 (Proc の cgroup: cgroup のディレクトリの ino と同じで、Linux の cgroup_id。pidfd の CGROUPID もこれ)。
@@ -3512,7 +3512,7 @@ kernel/cgroup/cgroup.c のうち controller のないもの (手本の test/linu
 
 ### cgroup v2 の pids controller (2026-11-26)
 
-todo.json の cgroup ののこりの controller から、いちばん小さい pids (Linux の kernel/cgroup/pids.c) を。手本の
+doc/todo.json の cgroup ののこりの controller から、いちばん小さい pids (Linux の kernel/cgroup/pids.c) を。手本の
 test/linux.config に CGROUP_PIDS を足した (ふつうの配布の Linux も入れる)。コンテナの道具 (runc / crun、systemd の
 TasksMax、aibox) が fork bomb を止めるのに使う。
 
@@ -3545,7 +3545,7 @@ TasksMax、aibox) が fork bomb を止めるのに使う。
 
 ### cgroup のファイルの知らせ (2026-12-01)
 
-todo.json の cgroup ののこりから。systemd は cgroup.events を inotify (IN_MODIFY) で見張り、中が空になった (populated 0)
+doc/todo.json の cgroup ののこりから。systemd は cgroup.events を inotify (IN_MODIFY) で見張り、中が空になった (populated 0)
 ことや凍ったこと (frozen 1) を知る。poll の POLLPRI で待つものもある。Linux の cgroup のファイルは kernfs なので、その
 しくみ (kernfs_notify と kernfs_generic_poll) に合わせた:
 
@@ -3569,7 +3569,7 @@ todo.json の cgroup ののこりから。systemd は cgroup.events を inotify 
 
 ### threaded の cgroup (2026-12-02)
 
-todo.json の cgroup ののこりから。cgroup v2 では、ふつうプロセスのスレッドはみな同じ cgroup にいるが、threaded の
+doc/todo.json の cgroup ののこりから。cgroup v2 では、ふつうプロセスのスレッドはみな同じ cgroup にいるが、threaded の
 controller (Linux では cpu、cpuset、perf_event、pids) のためには、スレッドを subtree の中にばらばらに置ける (Linux の
 kernel/cgroup/cgroup.c の cgroup_enable_threaded ほか)。前は cgroup.type に threaded を書くと EOPNOTSUPP だった:
 
@@ -3597,7 +3597,7 @@ kernel/cgroup/cgroup.c の cgroup_enable_threaded ほか)。前は cgroup.type �
 
 ### cgroup v2 の cpu controller (2026-12-02)
 
-todo.json の cgroup ののこりの controller から cpu を (Linux の kernel/sched/core.c の cpu_files と fair.c の
+doc/todo.json の cgroup ののこりの controller から cpu を (Linux の kernel/sched/core.c の cpu_files と fair.c の
 CFS_BANDWIDTH)。systemd の CPUWeight / CPUQuota、runc / crun の --cpus と --cpu-shares、aibox が使う。手本の
 test/linux.config に CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH を足した (ふつうの配布の Linux も入れる。RT_GROUP_SCHED
 は配布の Linux も切る)。cpu も threaded の controller なので、きのうの threaded の cgroup のきまりがそのまま使える:
@@ -3631,7 +3631,7 @@ test/linux.config に CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH を足し�
 
 ### cgroup v2 の memory controller (2026-12-03)
 
-todo.json の cgroup ののこりの controller から memory を (Linux の mm/memcontrol.c と mm/page_counter.c)。systemd の
+doc/todo.json の cgroup ののこりの controller から memory を (Linux の mm/memcontrol.c と mm/page_counter.c)。systemd の
 MemoryMax / MemoryHigh、runc / crun の --memory、aibox が使う。手本の test/linux.config に MEMCG を足した (ふつうの配布の
 Linux も入れる)。MEMCG は BLK_CGROUP を選ぶので、io controller も (io.stat だけ: 手本に io の方針 (IOCOST、
 BLK_DEV_THROTTLING) はない)。memory と io は domain の controller なので、threaded のきまりも変わる:
@@ -4235,7 +4235,7 @@ syscall::pos_guard。Linux の fdget_pos) は、札を持つ速い道が終わ�
 ふつうの stat (lookup_by) も、当たれば鍵を作らない。大きなロックの道はカーネルの中で 2.8 → 0.7 µs、速い道は 0.27 → 0.10 µs。
 umask 1.7 µs、getpgid 1.0、close(-1) 1.1、lseek 1.1、fstat 2.3、fstatat の dirfd 6.8〜7.4 (Linux 7.3 は 2.5、1.6、1.6、1.7、2.4、6.8)。
 
-いくつもの CPU で動かすと (bench/smp.md)、大きなロック (smp.rs、Linux 2.0 と同じ 1 つのロック) の中を通るものは 1 つずつしか
+いくつもの CPU で動かすと (doc/bench/smp.md)、大きなロック (smp.rs、Linux 2.0 と同じ 1 つのロック) の中を通るものは 1 つずつしか
 動けない。stat は 4 つのプロセスで 1 つのときの 0.81 倍しかまわせず (Linux は 2.11 倍)、時間は Linux の 1.71 倍で、大きなロックを
 待った時間は CPU 1.6 個ぶんだった。Linux は RCU-walk で、ロックを取らずにパスをたどり、とちゅうで変わっていれば (d_seq) ロックを
 取ってたどりなおす。aios はパスの覚え (vfs.rs の PATHS) の答えを、ロックの外から読める表に写して、同じ考えで答える (statc.rs):
@@ -4303,7 +4303,7 @@ IN_MODIFY の見張りを置くと、みなの許しが古くなる (できご�
 ところ (ページをまたぐ) に書きあうあいだに終わりを伸ばすもの、4 つのプロセス、半分写っていないバッファ、fsync で
 書き出されること (/proc/ai/fs の数) を確かめる (Linux でも同じに通る)。再起動のあとも中身が残ることも確かめた。
 write-4k は 1 つで 26.9 → 6.6 µs、4 つで 34.8 → 5.6 µs (同じホストで、前のカーネルとくらべて)、大きなロックを待った時間は
-161% → 7%。記録 (bench/smp.md) では 4 つで Linux 7.3 の 1.02 倍 (前は 3.70 倍)。
+161% → 7%。記録 (doc/bench/smp.md) では 4 つで Linux 7.3 の 1.02 倍 (前は 3.70 倍)。
 /proc/bkl の「ファイルのロックなしの pwrite」に、書いた数とふつうの道へ行ったわけ。
 
 open と close も大きなロックの中だった (open-close が 4 つで Linux の 1.86 倍)。Linux は RCU-walk でパスをたどり、
@@ -4324,7 +4324,7 @@ umount、IN_OPEN / IN_CLOSE の見張りを置くとき (それからはふつ�
 消したらディスクの空きが戻ること、rename での上書き、chmod 000、inotify のできごとの数、flock と POSIX のロックが閉じると
 外れること、dup、fork、ないパス、/proc/self/fd、4 つのプロセスが読むあいだに rename で入れかえつづけること (読んだ版が
 古くならない) を確かめる (Linux でも同じに通る)。open-close は 1 つで 11.7 → 7.2 µs、4 つで 14.2 → 7.9 µs、記録
-(bench/smp.md) では 4 つで Linux 7.3 の 0.75 倍 (前は 1.86 倍)、大きなロックを待った時間は 174% → 5%。
+(doc/bench/smp.md) では 4 つで Linux 7.3 の 0.75 倍 (前は 1.86 倍)、大きなロックを待った時間は 174% → 5%。
 /proc/bkl の「ロックなしの open / close」に数。
 /proc/bkl の「ロックなしの stat」に、答えた数とふつうの道へ行った数。
 
@@ -4346,7 +4346,7 @@ unlinkat は、消すものの覚え (パスの覚え、dcache) を消す前に�
 inode の id から捨てる (vfs::forget_ino。前は残って、消したファイルが orphan のままだった。test/orphan.c)。閉じたファイルの棚は、消す
 inode が棚にありそうなときだけなめる (inode の id のハッシュで 256 の箱に分けた数。前は消すたびに、みなのプロセスの fd を
 見ていた)。inode とブロックのビットマップは 64 ビットずつ探す (Linux の find_next_zero_bit。前は 1 ビットずつ)。
-create-unlink は 1 つで 235 → 126〜166 µs、4 つで 430 → 196〜235 µs (同じホストで、ぶれるので何回か)。記録 (bench/smp.md)
+create-unlink は 1 つで 235 → 126〜166 µs、4 つで 430 → 196〜235 µs (同じホストで、ぶれるので何回か)。記録 (doc/bench/smp.md)
 では 1 つで 290 → 148 µs (Linux 7.3 は 522 µs)、4 つで 369 → 209 µs、4 つで Linux 7.3 の 1.47 倍 (前は 3.22 倍)。4 つのとき
 大きなロックを持っている時間は openat 1 回 88 µs、unlinkat 89 µs で、ロックはいつもだれかが持っている (92%)。Linux 7.3 は
 4 つで 1 つの 3.7 倍伸びるので、ここから先は、作る・消すを大きなロックの外に出すしかない。ディスクのコピーで、作る・消す、600 の名前の
@@ -4377,7 +4377,7 @@ namespace で chroot していないプロセスだけなので、ほかの name
 見張りと読むだけのマウントは、印を立ててから ext4 のロックを取りなおし、いま書きかえているものが終わるのを待つ。
 statc の表のハッシュも直した: FNV-1a を右にずらして使っていたので、最後の 1 文字だけがちがう名前 (w0、w1 ...) が同じ
 箱に入り、たがいに追い出していた (最後にまぜる)。
-create-unlink は 1 つで 148 → 45〜47 µs、4 つで 209 → 57〜62 µs (同じホストで)。記録 (bench/smp.md) では 1 つで
+create-unlink は 1 つで 148 → 45〜47 µs、4 つで 209 → 57〜62 µs (同じホストで)。記録 (doc/bench/smp.md) では 1 つで
 148 → 64.8 µs (Linux 7.3 は 444 µs)、4 つで 209 → 61.8 µs、4 つで Linux 7.3 の 0.57 倍 (前は 1.47 倍)、大きなロックを待った
 時間は 237% → 20%。close はまだ大きなロックの中で、ExtInode を
 捨てるところで ext4 のロックを待つ。4 つが同じディレクトリでも、ちがうディレクトリでも、ext4 の中は 1 つずつなので、ここから
@@ -4412,7 +4412,7 @@ Cell は atomic にしたので、ふつうの道のコードはそのまま。�
 帳簿なしで読み、書き出すころかも数だけ読む。ロックは順 (rank) の小さいものから取り、まちがえると panic。新しい inode の
 generation の乱数は、CPU ごとにまとめて作る (Linux の get_random_u32: いままでは 1 つごとに鍵を進めて ChaCha20 のブロックを
 作り、時計も読んでいた)。create-unlink は 4 つで 55〜58 → 30〜34 µs (同じホストで、かわりばんこに)。1 つのときは、帳簿の
-ロックを取るぶん (1 回に 40 度ほど) 少し重い。記録 (bench/smp.md) では 4 つで 61.8 → 34.5 µs、Linux 7.3 の 0.57 倍 → 0.28 倍、
+ロックを取るぶん (1 回に 40 度ほど) 少し重い。記録 (doc/bench/smp.md) では 4 つで 61.8 → 34.5 µs、Linux 7.3 の 0.57 倍 → 0.28 倍、
 伸びは 1.05 倍 → 1.89 倍 (Linux は 4.08 倍)、大きなロックを待った時間は 20% → 6% (close が持つ時間は 27.2 → 6.5 µs)。
 
 4 つのとき Linux 7.3 より遅いのは write-4k だけになった (1.19 倍)。大きなロックなしの pwrite (vm::write_fast) は、1 回に
@@ -4425,7 +4425,7 @@ generation の乱数は、CPU ごとにまとめて作る (Linux の get_random_
 印は写したあとにつける: ページがもうみな書いたページの列にあり、写すあいだにファイルシステムが列を受けとらなければ
 (TAKEN が同じ)、PRIV を取りなおさない。ほかの道 (file_page) がページを表から外していても列には入れる (take_written は
 そのまま渡し、まだブロックのキャッシュのページなら書き出す印がつく)。write-4k は 4 つで 4.5〜4.9 → 2.8〜2.9 µs (1 つは
-4.4〜5.0 µs のまま。同じホストで、かわりばんこに)。記録 (bench/smp.md) では 4 つで 4.5 → 2.5 µs、Linux 7.3 の 1.19 倍 → 0.64 倍、
+4.4〜5.0 µs のまま。同じホストで、かわりばんこに)。記録 (doc/bench/smp.md) では 4 つで 4.5 → 2.5 µs、Linux 7.3 の 1.19 倍 → 0.64 倍、
 伸びは 1.04 倍 → 1.83 倍 (Linux は 2.39 倍)。これで 4 つのときに Linux 7.3 よりはっきり遅いものはなくなった (futex-wake、pipe、
 stat の 4 つは 1.01〜1.13 倍で、はっきりしたちがいなし: どれも、いちばん軽い getppid でも 4 つで 1 つより遅くなるところ
 (QEMU の TCG の中で、システムコールが 1 つずつになるらしい) に、Linux といっしょにはりついている)。はじめは印をつけるたびに PRIV を取りなおしてページごとに表を引き、
@@ -4991,9 +4991,9 @@ segs_out が 0 のまま (2026-11-23、種 10151)。test/chosen.c も確かめ�
 tmpfs-extend) を小さく起こす。新しい版の Linux で直ったかを、sysdiff の長い並びを待たずに見るため (2026-11-25: 7.4-rc4 は
 みな出る。2026-12-01: 7.4-rc5 は tmpfs-extend だけ。aios はみな ok)。
 
-#### Linux よりよくする候補 (better.json)
+#### Linux よりよくする候補 (doc/better.json)
 
-えらんだちがいの手前の候補は、リポジトリの一番上の `better.json` (移行リスト。1 行 1 つ: id、area、status、since、
+えらんだちがいの手前の候補は、`doc/better.json` (移行リスト。1 行 1 つ: id、area、status、since、
 linux (Linux のふるまい)、aios (いまの aios)、better (aios がとる道)、why、src (手がかり)) に置く。どの AI のセッションも
 同じものを見て、1 つずつ移していく:
 
@@ -5001,7 +5001,7 @@ linux (Linux のふるまい)、aios (いまの aios)、better (aios がとる�
 - `seen`: 小さなプログラムで、手本の Linux (test/linux-vm.sh exec か ldiff) と aios の両方で動かして、ちがいをたしかめた
 - `doing`: 移しているところ
 - 移しおわったら: 上の表と test/sysdiff.c の `chosen` に足し、カーネルのソースに「aios がえらんだちがい (名前)」の印、
-  test/chosen.c (か ldiff のテスト) でたしかめて、better.json の行を消す (同じ id をのこすと test/kernel-json.py が落ちる)
+  test/chosen.c (か ldiff のテスト) でたしかめて、doc/better.json の行を消す (同じ id をのこすと test/kernel-json.py が落ちる)
 - `wait`: Linux の次の版に入るのを待って合わせるもの
 - `keep`: Linux のままにすると決めたもの (why にわけ: そのふるまいに頼るプログラムがある、ABI)。あとで同じ候補を
   考えなおさないように残す

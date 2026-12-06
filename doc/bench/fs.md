@@ -1,6 +1,6 @@
 # ファイルまわりの速さ
 
-aish の `bench` (kind fs、linux、record) が作る。もとは bench/fs.jsonl (1 行 1 回の記録)。測るのは test/fsbench.c で、aios と
+aish の `bench` (kind fs、linux、record) が作る。もとは doc/bench/fs.jsonl (1 行 1 回の記録)。測るのは test/fsbench.c で、aios と
 Linux の VM で同じプログラム (同じ libc) を動かす。時間の比は aios / Linux (1 より小さければ aios が速い)。part は aios の
 /proc/ai/prof で CPU を使った時間の多いもの (眠って待った時間はのぞく)。VM は QEMU の TCG (x86 の上で aarch64 をまねる)
 なので、本物の機械とは比がちがうことがある

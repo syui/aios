@@ -530,7 +530,7 @@ fn daily() -> Value {
     if !since.is_empty() {
         text.push_str(&format!("behind: {}\n", since.join(", ")));
     }
-    // 改善の種: Linux の新しい版、CI のしくじり、課題の一覧 (todo.json)
+    // 改善の種: Linux の新しい版、CI のしくじり、課題の一覧 (doc/todo.json)
     for l in r["linux"].as_array().into_iter().flatten() {
         text.push_str(&format!("linux: {} ({}) is out; the reference is {}\n", l["version"].as_str().unwrap_or("?"), l["kind"].as_str().unwrap_or("?"), l["reference"].as_str().unwrap_or("?")));
     }
@@ -542,7 +542,7 @@ fn daily() -> Value {
             *m.entry(x["area"].as_str().unwrap_or("?")).or_default() += 1;
             m
         });
-        text.push_str(&format!("todo: {} open ({}) in todo.json\n", t.len(), areas.iter().map(|(a, n)| format!("{} {}", a, n)).collect::<Vec<_>>().join(", ")));
+        text.push_str(&format!("todo: {} open ({}) in doc/todo.json\n", t.len(), areas.iter().map(|(a, n)| format!("{a} {n}")).collect::<Vec<_>>().join(", ")));
     }
     let mut out = json!({ "text": text, "date": r["date"], "feed": r["feed"] });
     for k in ["new", "not_out", "vulns", "linux", "ci", "todo", "errors"] {

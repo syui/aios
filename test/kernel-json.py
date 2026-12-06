@@ -10,7 +10,7 @@
 # part:what (part は kernel.json の名前。/proc/ai/prof が part ごとに足す)
 # aios がえらんだちがい (Linux とちがうふるまいを、えらんでとったもの): test/sysdiff.c の chosen の名前は、doc/aios.md の
 # 表と、カーネルのソースの「aios がえらんだちがい (名前)」にもあること (Linux に合わせようとして消さないように)。
-# その手前の候補の一覧 (better.json) の形と、移したものが残っていないこと
+# その手前の候補の一覧 (doc/better.json) の形と、移したものが残っていないこと
 # 終わりの番号はくいちがいの数。おしまいに数と、core が extra を使っているところ (いまはまだ多い。減らしていく。
 # CORE_USES_EXTRA_MAX より増えれば落ちる)
 import json
@@ -156,39 +156,39 @@ for n in linux_bugs:
 for n in sorted(bugs_doc - set(linux_bugs)):
     err("linux bug %s is in doc/aios.md but not in test/sysdiff.c (the robot would not correct it)" % n)
 
-# Linux よりよくする候補 (better.json、移行リスト): 1 行 1 つ。status は idea (候補) → seen (Linux と aios で動かして
+# Linux よりよくする候補 (doc/better.json、移行リスト): 1 行 1 つ。status は idea (候補) → seen (Linux と aios で動かして
 # たしかめた) → doing → (えらんだちがいへ移したら、chosen に足して行を消す)。wait は Linux の次の版を待つもの、keep は
 # Linux のままにすると決めたもの (why にわけ)。移したものと手本の Linux のまちがいは、ここに残さない (1 つのことは 1 か所)
 BETTER_STATUS = ("idea", "seen", "doing", "wait", "keep")
 try:
-    with open(os.path.join(top, "better.json"), encoding="utf-8") as f:
+    with open(os.path.join(top, "doc", "better.json"), encoding="utf-8") as f:
         better = json.load(f)
 except (OSError, ValueError) as e:
     better = []
-    err("better.json: %s" % e)
+    err("doc/better.json: %s" % e)
 ids = set()
 for i, b in enumerate(better if isinstance(better, list) else []):
     bid = b.get("id", "") if isinstance(b, dict) else ""
     if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", bid):
-        err("better.json item %d: id %r is not kebab-case" % (i + 1, bid))
+        err("doc/better.json item %d: id %r is not kebab-case" % (i + 1, bid))
         continue
     if bid in ids:
-        err("better.json: %s twice" % bid)
+        err("doc/better.json: %s twice" % bid)
     ids.add(bid)
     if b.get("status") not in BETTER_STATUS:
-        err("better.json %s: status %r is not one of %s" % (bid, b.get("status"), "/".join(BETTER_STATUS)))
+        err("doc/better.json %s: status %r is not one of %s" % (bid, b.get("status"), "/".join(BETTER_STATUS)))
     need = ["area", "since", "linux", "why", "src"] + ([] if b.get("status") == "keep" else ["better"])
     for k in need:
         if not isinstance(b.get(k), str) or not b[k].strip():
-            err("better.json %s: no %s" % (bid, k))
+            err("doc/better.json %s: no %s" % (bid, k))
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(b.get("since", ""))):
-        err("better.json %s: since %r is not YYYY-MM-DD" % (bid, b.get("since")))
+        err("doc/better.json %s: since %r is not YYYY-MM-DD" % (bid, b.get("since")))
     if bid in chosen:
-        err("better.json %s is already chosen (test/sysdiff.c): remove the line from better.json" % bid)
+        err("doc/better.json %s is already chosen (test/sysdiff.c): remove the line from doc/better.json" % bid)
     if bid in linux_bugs:
-        err("better.json %s is a linux bug (test/sysdiff.c), not a candidate: remove the line from better.json" % bid)
+        err("doc/better.json %s is a linux bug (test/sysdiff.c), not a candidate: remove the line from doc/better.json" % bid)
 if not isinstance(better, list):
-    err("better.json: not a list")
+    err("doc/better.json: not a list")
 
 # 数と、core が extra を使っているところ (crate::NAME)
 lines = {t: sum(text[s].count("\n") for s, (_, k) in files.items() if k == t) for t in ("core", "extra")}
@@ -258,6 +258,6 @@ print("chosen (aios がえらんだちがい) %d: %s" % (len(chosen), " ".join(c
 print("linux bugs (手本の Linux のまちがい) %d: %s" % (len(linux_bugs), " ".join(linux_bugs)))
 if isinstance(better, list):
     by = {st: sum(1 for b in better if isinstance(b, dict) and b.get("status") == st) for st in BETTER_STATUS}
-    print("better (Linux よりよくする候補、better.json) %d: %s" % (len(better), ", ".join("%s %d" % kv for kv in by.items() if kv[1])))
+    print("better (Linux よりよくする候補、doc/better.json) %d: %s" % (len(better), ", ".join("%s %d" % kv for kv in by.items() if kv[1])))
 print("kernel-json: %d failed" % len(errors))
 sys.exit(min(len(errors), 125))

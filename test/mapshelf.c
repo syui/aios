@@ -1,7 +1,7 @@
 // 読むだけで開いたファイルを写す・閉じる・外す子 3 つと、そのあいだにファイルを作りなおして rename で置きかえる親
 // (ロックなしの open と close の棚 (file::Shelf)、ロックなしの munmap の UNMAPPED、棚を捨てる shelf_forget がすれちがう)。
 // 子は写しの中身がいつもどれかの版のページのままかを見る。カーネルがこわれていないかは、このあと ctests を動かして見る
-// (todo.json の mem-corrupt-stress: 1e077bc で、d と b を 3 回ずつのあとの ctests が 2 回に 1 回ほど落ちた)
+// (ヒープがこわれる mem-corrupt-stress を調べたとき: 1e077bc で、d と b を 3 回ずつのあとの ctests が 2 回に 1 回ほど落ちた)
 //   mode a: 子だけ (open RDONLY、mmap、close、さわる、munmap)。b: a に親の置きかえを足す。c: 子は O_RDWR (棚にしまわない)
 //   d: b の close を munmap のあとに
 // 出すだけのテスト: aios の中で (ext4 のホームで) ./mapshelf d 2000; ./mapshelf b 2000

@@ -25,8 +25,9 @@ on:
     - 'pkg/rust/uv/**'
     - 'pkg/desktop/**'
     - 'pkg/upstream.json'
-    # 課題の一覧 (aish-pkg report が pkg.yml で読む。イメージには入らない)
-    - 'todo.json'
+    # 課題の一覧 (aish-pkg report が pkg.yml で読む) と速さの記録 (aish の bench)。イメージには入らない
+    - 'doc/todo.json'
+    - 'doc/bench/**'
     - 'desktop/**'
   workflow_dispatch:
 

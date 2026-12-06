@@ -6,7 +6,7 @@
 #             下は人が書く (PKGBUILD のない、npm / uv で入れるもの)
 #   aish      plugins は base のパッケージが入れる aish-* (pkg/rust/base/PKGBUILD の install の並び)
 #   kernel    core / extra / quirk は kernel/kernel.json の名前 (test/kernel-json.py が見る)。ほかのキーは置かない
-#   ほか      上の段のキーは決まったものだけ (課題は todo.json に、のぞむ設定は OS の中の /etc/aios.json に)
+#   ほか      上の段のキーは決まったものだけ (課題は doc/todo.json に、のぞむ設定は OS の中の /etc/aios.json に)
 # aish-pkg の pkg_edit / pkg_build (aios_sync) が pkg を書きかえる。終わりの番号はくいちがいの数
 import json
 import os
@@ -28,10 +28,10 @@ with open(os.path.join(top, ".aios.json"), encoding="utf-8") as f:
 KEYS = ["branch", "arch", "updated", "repo", "toolchain", "graphics", "aish", "kernel", "pkg"]
 for k in aios:
     if k not in KEYS:
-        err("unknown top-level key %r (put todos in todo.json, settings in /etc/aios.json)" % k)
+        err("unknown top-level key %r (put todos in doc/todo.json, settings in /etc/aios.json)" % k)
 for k in aios.get("kernel", {}):
     if k not in ("core", "extra", "quirk"):
-        err("unknown kernel key %r (kernel.json has the parts; todos go to todo.json)" % k)
+        err("unknown kernel key %r (kernel.json has the parts; todos go to doc/todo.json)" % k)
 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(aios.get("updated", ""))):
     err("updated %r is not YYYY-MM-DD" % aios.get("updated"))
 

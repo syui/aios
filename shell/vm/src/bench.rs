@@ -8,7 +8,7 @@
 //   against  2 つの aios のカーネルを op ごとにくらべる
 //   linux    同じプログラムを Linux (test/linux-vm.sh の latest) の VM でも動かし、op ごとに aios の時間が Linux の何倍か。
 //            VM はどちらも QEMU の cortex-a72 (TCG)、smp 個の CPU、2 GiB
-//   record   結果を bench/KIND.jsonl (1 行 1 回の記録。リポジトリに入れる) に足し、bench/KIND.md (表) を作りなおす。
+//   record   結果を doc/bench/KIND.jsonl (1 行 1 回の記録。リポジトリに入れる) に足し、doc/bench/KIND.md (表) を作りなおす。
 //            いつも、前の記録 (同じ VM のもの) から op ごとにどれだけ変わったかも出す
 //   show     測らずに、記録のいちばん新しいものと、その前からの変わりかた
 use super::{note, sh, strings, sub, vmpy};
@@ -178,7 +178,7 @@ pub fn job(root: &Path, a: &Value) -> Result<Value, String> {
     }
     // 記録: 前の (同じ VM、同じ量の) ものからの変わりかた。record なら足す
     let rec = record_of(root, &cfg, spec, &mine, linux.as_ref(), &vm);
-    let file = root.join("bench").join(format!("{}.jsonl", kind));
+    let file = root.join("doc/bench").join(format!("{}.jsonl", kind));
     let history = read_records(&file);
     if let Some(last) = history.iter().rev().find(|r| same_setup(r, &rec)) {
         let (lines, _) = compare(&mine["ops"], &last["aios"], &format!("the last record ({} {})", s(last, "date"), s(last, "commit")));
@@ -188,7 +188,7 @@ pub fn job(root: &Path, a: &Value) -> Result<Value, String> {
         if !only.is_empty() || !off.is_empty() || against.is_some() {
             return Err("record: measure the whole set (no ops, off or against) so the records compare".into());
         }
-        let _ = std::fs::create_dir_all(root.join("bench"));
+        let _ = std::fs::create_dir_all(root.join("doc/bench"));
         let mut all = history.clone();
         all.push(rec.clone());
         let mut text = String::new();
@@ -196,7 +196,7 @@ pub fn job(root: &Path, a: &Value) -> Result<Value, String> {
             text.push_str(&format!("{}\n", r));
         }
         std::fs::write(&file, text).map_err(|e| format!("{}: {}", file.display(), e))?;
-        let md = root.join("bench").join(format!("{}.md", kind));
+        let md = root.join("doc/bench").join(format!("{}.md", kind));
         std::fs::write(&md, render_md(kind, &all)).map_err(|e| format!("{}: {}", md.display(), e))?;
         out["recorded"] = json!([file.display().to_string(), md.display().to_string()]);
     }
@@ -632,7 +632,7 @@ fn cell(v: &Value) -> String {
     }
 }
 
-/// bench/KIND.md: いちばん新しい記録の表 (aios、Linux、比、前の記録から、part) と、これまでの比の並び
+/// doc/bench/KIND.md: いちばん新しい記録の表 (aios、Linux、比、前の記録から、part) と、これまでの比の並び
 fn render_md(kind: &str, all: &[Value]) -> String {
     if kind == "smp" {
         return render_smp(all);
@@ -640,7 +640,7 @@ fn render_md(kind: &str, all: &[Value]) -> String {
     let title = if kind == "net" { "ループバックの速さ (TCP、UDP、AF_UNIX、パイプ)" } else { "ファイルまわりの速さ" };
     let mut md = format!("# {}\n\n", title);
     md.push_str(&format!(
-        "aish の `bench` (kind {k}、linux、record) が作る。もとは bench/{k}.jsonl (1 行 1 回の記録)。測るのは test/{p}.c で、aios と\n\
+        "aish の `bench` (kind {k}、linux、record) が作る。もとは doc/bench/{k}.jsonl (1 行 1 回の記録)。測るのは test/{p}.c で、aios と\n\
          Linux の VM で同じプログラム (同じ libc) を動かす。時間の比は aios / Linux (1 より小さければ aios が速い)。part は aios の\n\
          /proc/ai/prof で CPU を使った時間の多いもの (眠って待った時間はのぞく)。VM は QEMU の TCG (x86 の上で aarch64 をまねる)\n\
          なので、本物の機械とは比がちがうことがある\n\n",
@@ -726,12 +726,12 @@ fn render_md(kind: &str, all: &[Value]) -> String {
     md
 }
 
-/// bench/smp.md: いちばん新しい記録の、op ごとの 1 つと P この µs、伸び (aios と Linux)、P の時間の比、大きなロックを
+/// doc/bench/smp.md: いちばん新しい記録の、op ごとの 1 つと P この µs、伸び (aios と Linux)、P の時間の比、大きなロックを
 /// 待った割合と長く持ったシステムコール。それから、これまでの伸びの並び
 fn render_smp(all: &[Value]) -> String {
     let mut md = String::from("# いくつもの CPU でいっしょに動いたときの速さ\n\n");
     md.push_str(
-        "aish の `bench` (kind smp、linux、record) が作る。もとは bench/smp.jsonl (1 行 1 回の記録)。測るのは test/smpbench.c で、aios と\n\
+        "aish の `bench` (kind smp、linux、record) が作る。もとは doc/bench/smp.jsonl (1 行 1 回の記録)。測るのは test/smpbench.c で、aios と\n\
          Linux の VM で同じプログラム (同じ libc) を動かす。op ごとに、1 つのプロセスでまわしたものと、CPU の数 (P) だけのプロセスが\n\
          いっしょにまわしたもの (それぞれ自分のファイル、パイプ、ソケットを使う)。伸びは 1 つのときの何倍まわせたか (P なら CPU の数だけ\n\
          伸びた、1 なら 1 つずつしか動けていない)。時間の比は P のときの aios / Linux (1 より小さければ aios が速い)。BKL は P のときの\n\
@@ -822,12 +822,12 @@ fn render_smp(all: &[Value]) -> String {
     md
 }
 
-/// 測らずに、いちばん新しい記録と、その前 (同じ VM) からの変わりかた (bench/KIND.md も記録から作りなおす)
+/// 測らずに、いちばん新しい記録と、その前 (同じ VM) からの変わりかた (doc/bench/KIND.md も記録から作りなおす)
 fn show(root: &Path, kind: &str) -> Result<Value, String> {
-    let file = root.join("bench").join(format!("{}.jsonl", kind));
+    let file = root.join("doc/bench").join(format!("{}.jsonl", kind));
     let all = read_records(&file);
     let Some(last) = all.last() else { return Err(format!("{}: no records yet (bench with record: true)", file.display())) };
-    let _ = std::fs::write(root.join("bench").join(format!("{}.md", kind)), render_md(kind, &all));
+    let _ = std::fs::write(root.join("doc/bench").join(format!("{}.md", kind)), render_md(kind, &all));
     let mut out = json!({ "records": all.len(), "file": file.display().to_string(), "last": last });
     if let Some(prev) = all[..all.len() - 1].iter().rev().find(|r| same_setup(r, last)) {
         out["since_previous"] = json!(compare(&last["aios"], &prev["aios"], &format!("{} {}", s(prev, "date"), s(prev, "commit"))).0);

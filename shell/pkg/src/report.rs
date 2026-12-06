@@ -1,7 +1,7 @@
 // 毎日の見はり (aish-pkg report DIR [PREV]): check をまるごと回して、DIR に 2 つ書く。パッケージのほかに、改善の種も:
 //   linux: kernel.org の安定版と mainline が、手本 (test/sysdiff/linux.sum の linux) より新しければ (答えあわせのしなおし)
 //   ci: main の unix ワークフローの、いちばん新しい終わった run がしくじっていれば
-//   todo: リポジトリの todo.json (課題の一覧) の open と doing のもの
+//   todo: リポジトリの doc/todo.json (課題の一覧) の open と doing のもの
 //   updates.json: 機械が読むもの。まだ上げていない新しい版 (new)、タグだけで tarball がまだないもの (not_out)、
 //     直っていない CVE (vulns)、見られなかったもの (errors)、作りなおすもの (rebuild。repo/aarch64 があるときだけ)、
 //     check と同じ text。それぞれに、はじめて見た日 (since)
@@ -75,11 +75,11 @@ pub struct Seeds {
     pub linux: Result<(String, Vec<(String, String)>), String>,
     /// しくじった main の unix の run (短いコミット, URL)
     pub ci: Result<Option<(String, String)>, String>,
-    /// todo.json の open と doing
+    /// doc/todo.json の open と doing
     pub todo: Result<Vec<Value>, String>,
 }
 
-/// 改善の種を集める (kernel.org、GitHub の API、todo.json)
+/// 改善の種を集める (kernel.org、GitHub の API、doc/todo.json)
 pub fn gather(root: &Path) -> Seeds {
     Seeds { linux: linux_news(root), ci: ci_failure(), todo: todo(root) }
 }
@@ -203,7 +203,7 @@ pub fn write(root: &Path, out: &Path, prev: Option<&Path>, answer: &Value, rs: &
                 entries.push(Entry {
                     id: id.clone(),
                     title: format!("[{}] {}", t["area"].as_str().unwrap_or("?"), t["what"].as_str().unwrap_or("")),
-                    link: format!("{}/todo.json", BLOB),
+                    link: format!("{}/doc/todo.json", BLOB),
                     since: t["since"].as_str().map(|d| format!("{}T00:00:00Z", d)).unwrap_or_else(|| first(&id)),
                     summary: format!("{} (verify: {})", t["why"].as_str().unwrap_or(""), t["verify"].as_str().unwrap_or("")),
                 });
@@ -320,15 +320,15 @@ fn ci_failure() -> Result<Option<(String, String)>, String> {
     Ok(Some((sha, run["html_url"].as_str().unwrap_or("").to_string())))
 }
 
-/// todo.json (リポジトリの一番上の課題の一覧) の open と doing のもの。id がかさなっていればしくじる
+/// doc/todo.json (課題の一覧) の open と doing のもの。id がかさなっていればしくじる
 fn todo(root: &Path) -> Result<Vec<Value>, String> {
-    let t = fs::read_to_string(root.join("todo.json")).map_err(|e| format!("todo.json: {}", e))?;
-    let v: Vec<Value> = serde_json::from_str(&t).map_err(|e| format!("todo.json: {}", e))?;
+    let t = fs::read_to_string(root.join("doc/todo.json")).map_err(|e| format!("doc/todo.json: {}", e))?;
+    let v: Vec<Value> = serde_json::from_str(&t).map_err(|e| format!("doc/todo.json: {}", e))?;
     let mut seen = std::collections::HashSet::new();
     for x in &v {
-        let id = x["id"].as_str().ok_or("todo.json: an item has no id")?;
+        let id = x["id"].as_str().ok_or("doc/todo.json: an item has no id")?;
         if !seen.insert(id.to_string()) {
-            return Err(format!("todo.json: {} twice", id));
+            return Err(format!("doc/todo.json: {} twice", id));
         }
     }
     Ok(v.into_iter().filter(|x| matches!(x["status"].as_str(), Some("open" | "doing"))).collect())

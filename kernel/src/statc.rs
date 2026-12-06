@@ -1,5 +1,5 @@
 // 大きなロックなしの stat と statx (Linux の RCU-walk と seqcount の考え)。ふつうの道の newfstatat は大きなロック (smp.rs) の中で
-// パスをたどるので、いくつもの CPU で stat を呼ぶと 1 つずつしか動かない (bench/smp.md: 4 つで 1 つのときの 0.81 倍、
+// パスをたどるので、いくつもの CPU で stat を呼ぶと 1 つずつしか動かない (doc/bench/smp.md: 4 つで 1 つのときの 0.81 倍、
 // Linux は 2.11 倍)。Linux は RCU-walk で、ロックを取らずにパスをたどり、とちゅうで変わっていれば (d_seq) ロックを取って
 // たどりなおす。ここも同じ考えで、答えを覚えておく:
 //   ふつうの道 (大きなロックの中) の newfstatat か statx が答えたら learn が、その答え (file::Stat) と、それが正しいあいだの印

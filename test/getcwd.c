@@ -1,4 +1,4 @@
-// getcwd の答え (better.json の getcwd-unreachable): Linux とくらべる (test/ldiff.sh --root getcwd)。
+// getcwd の答え (aios がえらんだちがいの getcwd-unreachable): Linux とくらべる (test/ldiff.sh --root getcwd)。
 //   plain       ふつうのディレクトリ: システムコールの答えはパスの長さ (NUL まで)、小さい入れものは ERANGE
 //   deleted     消したディレクトリにいる: ENOENT
 //   outside     chroot の外にいる (chdir せずに chroot): Linux のシステムコールは "(unreachable)" ではじまるパス、libc の
