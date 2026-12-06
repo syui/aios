@@ -197,7 +197,19 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 - /dev/fuse の read: 割りこみ (INTERRUPT) が先、次に FORGET、入れ物が max(8192, 80 + max_write) より小さければ EINVAL、入らない要求は待つ人に
   EIO、マウントの前は EPERM、切れたら ENODEV (read と readv は sysfile の 64 KiB ずつに分けない: FileOps::readv)。write は答え
   1 つ (短い、長さがちがう、error が正か -512 以下は EINVAL、知らない unique は ENOENT、形のまちがいは書いた人に EINVAL で待つ人に
-  EIO、割りこみの答えの ENOSYS と EAGAIN)、unique 0 は知らせ (INVAL_INODE、INVAL_ENTRY、DELETE)
+  EIO、割りこみの答えの ENOSYS と EAGAIN)、unique 0 は知らせ (下)
+- 知らせ (Linux の fs/fuse/notify.c。知らない code と 0 以下は EINVAL、知らない nodeid は ENOENT):
+  POLL (大きさ 8 だけ見る。aios は POLL を送らないので起こす人はいない)。INVAL_INODE (属性と、off から len のページを捨てる)。
+  INVAL_ENTRY / DELETE (親がディレクトリでなければ ENOTDIR、覚えていない名前は ENOENT。名前の覚えを捨てて親の属性を古くする。
+  FUSE_EXPIRE_ONLY なら期限を切るだけ。DELETE は子の nodeid がちがえば (捨てたあとで) ENOENT、同じなら nlink 0)。
+  STORE (キャッシュのページに書き、ファイルの大きさをのばして属性を古くする。キャッシュにないページは、0 から始まって 1 ページ
+  まるごとかファイルの終わりまでのときだけ覚える。写したページにも書く。ふつうのファイルでなければ EINVAL)。RETRIEVE
+  (キャッシュから、はじめのないページの前までを NOTIFY_REPLY (41) の要求で返す。unique はサーバーがえらんだもの、uid / gid /
+  pid は書いた人、答えはない)。RESEND (読まれて答えていない要求を、unique に 1<<63 をつけて待っている要求の先頭へもどす)。
+  INC_EPOCH (それより前に覚えた名前は、つぎに使うとき見なおさずに捨てて LOOKUP しなおす: Linux の d_invalidate。使われて
+  いない inode は FORGET で返す)。PRUNE (count と nodeid の並び。使われていない名前の覚えを捨て、inode を FORGET で返す:
+  Linux の d_prune_aliases)。名前は 1024 (MAX_PAGES で max_pages が 1 より大きければ 4095) まで (LOOKUP と INVAL_ENTRY /
+  DELETE の名前、長ければ ENAMETOOLONG)。INVAL_INODE は写した (mmap) ページは捨てない (Linux は写しを外して捨てる)
 - 待つのは 3 つの段: どのシグナルでも起きて INTERRUPT を送る、SIGKILL でまだ読まれていなければ取りさげて EINTR、あとは答えまで
 - 名前と属性は entry_valid と attr_valid のあいだ覚える (0 は覚えない、nodeid 0 の答えは「ない」を覚える)。READ、READDIR、
   READLINK のあとの stat は GETATTR で聞きなおす (Linux の inval_mask の atime)。期限の切れた名前は LOOKUP で見なおし、同じ
@@ -220,7 +232,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   より入れた分を返す)、ioctl は _IOC の大きさで
   (FIONREAD は VFS が)、getxattr / listxattr は大きさのまま (ERANGE もサーバーが)、statfs は STATFS (ほかの人には種類だけ)、
   access(2) と chdir は ACCESS (F_OK も)。st_blksize はサーバーの答え。キャッシュで読むとき、終わりより先まで読むなら、覚えた
-  属性が古ければ GETATTR (FUSE_GETATTR_FH) で大きさを聞きなおす (Linux の fuse_cache_read_iter)。FUSE は S_NOSEC を使わない
+  属性が古ければ GETATTR (FUSE_GETATTR_FH) で大きさを聞きなおす (Linux の fuse_cache_read_iter。fstat の GETATTR は fh を
+  つけない: Linux の fuse_getattr)。FUSE は S_NOSEC を使わない
   ので、キャッシュの口で書く・切りつめる・chown のたびに security.capability を大きさ 0 の GETXATTR で聞く (Linux の
   file_remove_privs。GETXATTR が ENOSYS になるまで。direct_io の口の書きこみは聞かない)
 - mmap (Linux の fuse_file_mmap): FOPEN_DIRECT_IO の口は MAP_SHARED なら ENODEV、MAP_PRIVATE ならキャッシュを捨ててから
@@ -244,7 +257,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   として、読んだ人の uid と pid で: Linux の fuse_force_forget)。READDIRPLUS_AUTO なら、はじめから読むときと、前の読みのあとに
   LOOKUP した (見なおしでない) か READDIRPLUS で覚えた名前をはじめて使ったディレクトリだけ (Linux の FUSE_I_ADVISE_RDPLUS と
   FUSE_I_INIT_RDPLUS)
-- ないもの: WRITEBACK_CACHE、POLL、NOTIFY_STORE / RETRIEVE、POSIX_ACL、fuseblk、fusectl。MAP_SHARED で書いたページは、
+- ないもの: WRITEBACK_CACHE、POLL、POSIX_ACL、fuseblk、fusectl。MAP_SHARED で書いたページは、
   ときどきの書き出しと sync(2) では書かない (眠る要求を、表を借りたまま送れないので: 上の msync、fsync、close、外すときだけ)。
   のこりは doc/todo.json の fuse
 

@@ -38,7 +38,7 @@ enum {
     LOOKUP = 1, FORGET = 2, GETATTR = 3, SETATTR = 4, READLINK = 5, MKNOD = 8, OPEN = 14, READ = 15, WRITE = 16, STATFS = 17,
     RELEASE = 18, FSYNC = 20, SETXATTR = 21, GETXATTR = 22, LISTXATTR = 23, FLUSH = 25, INIT = 26, OPENDIR = 27,
     READDIR = 28, RELEASEDIR = 29, ACCESS = 34, CREATE = 35, INTERRUPT = 36, DESTROY = 38, IOCTL = 39, POLL = 40, BATCH_FORGET = 42,
-    READDIRPLUS = 44, LSEEK = 46, STATX = 52,
+    NOTIFY_REPLY = 41, READDIRPLUS = 44, LSEEK = 46, STATX = 52,
 };
 #define FOPEN_DIRECT_IO (1 << 0)
 #define FOPEN_KEEP_CACHE (1 << 1)
@@ -150,6 +150,16 @@ struct dirent_hdr {
     uint32_t namelen, type;
 };
 
+// サーバーの知らせ (out_header の unique が 0、error が番号)
+enum { N_POLL = 1, N_INVAL_INODE = 2, N_INVAL_ENTRY = 3, N_STORE = 4, N_RETRIEVE = 5, N_DELETE = 6, N_RESEND = 7, N_INC_EPOCH = 8, N_PRUNE = 9 };
+#define EXPIRE_ONLY (1 << 0)
+#define UNIQUE_RESEND (1ULL << 63)
+struct notify_retrieve_in {
+    uint64_t dummy1, offset;
+    uint32_t size, dummy2;
+    uint64_t dummy3, dummy4;
+};
+
 static const char *opname(uint32_t op) {
     static const char *n[] = {
         [LOOKUP] = "LOOKUP", [FORGET] = "FORGET", [GETATTR] = "GETATTR", [SETATTR] = "SETATTR", [READLINK] = "READLINK",
@@ -157,7 +167,7 @@ static const char *opname(uint32_t op) {
         [OPEN] = "OPEN", [READ] = "READ", [WRITE] = "WRITE", [STATFS] = "STATFS", [RELEASE] = "RELEASE", [FSYNC] = "FSYNC",
         [SETXATTR] = "SETXATTR", [GETXATTR] = "GETXATTR", [LISTXATTR] = "LISTXATTR", [FLUSH] = "FLUSH", [INIT] = "INIT",
         [OPENDIR] = "OPENDIR", [READDIR] = "READDIR", [RELEASEDIR] = "RELEASEDIR", [ACCESS] = "ACCESS",
-        [INTERRUPT] = "INTERRUPT", [DESTROY] = "DESTROY", [IOCTL] = "IOCTL", [POLL] = "POLL", [BATCH_FORGET] = "BATCH_FORGET",
+        [INTERRUPT] = "INTERRUPT", [DESTROY] = "DESTROY", [IOCTL] = "IOCTL", [POLL] = "POLL", [NOTIFY_REPLY] = "NOTIFY_REPLY", [BATCH_FORGET] = "BATCH_FORGET",
         [READDIRPLUS] = "READDIRPLUS", [LSEEK] = "LSEEK", [STATX] = "STATX",
     };
     static char b[16];
@@ -215,6 +225,8 @@ struct shared {
     // dir (4) の READDIRPLUS に、覚えられないもの (nodeid 0、根の nodeid、おかしな属性、名前の中の NUL) と、そのあとの
     // ふつうのもの (late) を足す
     volatile int plus_bad;
+    // 1: 次の READ に答えずに知らせ RESEND を書く。2: 送りなおされた READ を待つ
+    volatile int resend;
 };
 static struct shared *sh;
 
@@ -320,7 +332,31 @@ static int serve_one(char *buf, ssize_t n) {
         return 1;
     }
     struct node *nd = node_of(h->nodeid);
+    // RESEND: READ に答えずに知らせ RESEND を書くと、答えていない要求が unique に UNIQUE_RESEND をつけて送りなおされる
+    // (知らせがしくじれば、待たせずにふつうに答える)
+    if (h->opcode == READ && sh->resend == 1) {
+        struct out_header oh = {sizeof oh, N_RESEND, 0};
+        ssize_t w = write(devfd, &oh, sizeof oh);
+        logf_("READ %llu held, notify RESEND: %s", (unsigned long long)h->nodeid, err(w));
+        sh->resend = w < 0 ? 0 : 2;
+        if (w >= 0)
+            return 0;
+    }
+    if (h->opcode == READ && sh->resend == 2) {
+        sh->resend = 0;
+        logf_("READ %llu sent again, UNIQUE_RESEND %s", (unsigned long long)h->nodeid, h->unique & UNIQUE_RESEND ? "set" : "not set");
+    }
     switch (h->opcode) {
+    case NOTIFY_REPLY: {
+        // RETRIEVE の答え (この要求には答えない)
+        struct notify_retrieve_in *r = arg;
+        const char *d = (const char *)(r + 1);
+        const char *nl = memchr(d, '\n', r->size);
+        logf_("NOTIFY_REPLY %llu unique %#llx offset %llu size %u len %zd (%s) %.*s", (unsigned long long)h->nodeid,
+              (unsigned long long)h->unique, (unsigned long long)r->offset, r->size, n - (ssize_t)sizeof *h - (ssize_t)sizeof *r, whom(h),
+              nl ? (int)(nl - d) : (int)r->size, d);
+        return 0;
+    }
     case LOOKUP: {
         const char *name = arg;
         if (!strcmp(name, "__barrier")) {
@@ -891,6 +927,16 @@ static void listdir(const char *name, size_t bufsize) {
     printf("close dir %s: %s\n", name, err(close(fd)));
 }
 
+// 知らせを書く (len は中身の大きさ)
+static void notify(int nfd, const char *what, int code, const void *body, size_t len) {
+    static char b[8192];
+    struct out_header oh = {(uint32_t)(sizeof oh + len), code, 0};
+    memcpy(b, &oh, sizeof oh);
+    if (len)
+        memcpy(b + sizeof oh, body, len);
+    printf("notify %s: %s\n", what, err(write(nfd, b, sizeof oh + len)));
+}
+
 int main(int argc, char **argv) {
     const char *base = argc > 1 ? argv[1] : "/tmp";
     snprintf(mnt, sizeof mnt, "%s/fuse-mnt", base);
@@ -1399,6 +1445,202 @@ int main(int argc, char **argv) {
         for (; shown < sh->n; shown++)
             printf("  srv: %s\n", sh->line[shown]);
         init_flags = 0;
+    }
+
+    printf("== notify\n");
+    {
+        // サーバーの知らせ (Linux の fs/fuse/notify.c)。この段は親も /dev/fuse の口を持って書く (サーバーが要求に答えている
+        // あいだに書くと、その要求がとっているロックを待ちあうことがある)
+        for (int i = 0; i < 16; i++)
+            sh->looked[i] = sh->forgot[i] = 0;
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        int nfd = fd;
+        show();
+        char b[128];
+        struct stat st;
+        int h = open(at("hello"), O_RDONLY);
+        printf("pread hello: %s\n", err(pread(h, b, 12, 0)));
+        printf("pread hello again: %s\n", err(pread(h, b, 12, 0)));
+        show();
+
+        // INVAL_INODE: 属性を捨てる。off が 0 より小さくなければ、そこからのページも (len が 0 以下なら終わりまで)
+        struct {
+            uint64_t ino;
+            int64_t off, len;
+        } ii = {2, -1, 0};
+        notify(nfd, "inval_inode attrs only", N_INVAL_INODE, &ii, sizeof ii);
+        printf("pread hello: %s\n", err(pread(h, b, 12, 0)));
+        printf("fstat hello: %s size %lld\n", err(fstat(h, &st)), (long long)st.st_size);
+        show();
+        ii.off = 0;
+        notify(nfd, "inval_inode pages", N_INVAL_INODE, &ii, sizeof ii);
+        printf("pread hello: %s\n", err(pread(h, b, 12, 0)));
+        show();
+        ii.ino = 99;
+        notify(nfd, "inval_inode unknown nodeid", N_INVAL_INODE, &ii, sizeof ii);
+        notify(nfd, "inval_inode short", N_INVAL_INODE, &ii, 16);
+
+        // STORE: ページのキャッシュに書く (ファイルの終わりより先なら大きさも)。ないページは、はじめからまるごとか、
+        // 終わりまでのときだけ覚える
+        struct {
+            uint64_t nodeid, offset;
+            uint32_t size, padding;
+            char data[16];
+        } so = {2, 0, 6, 0, "HELLO!"};
+        notify(nfd, "store hello at 0", N_STORE, &so, 24 + 6);
+        printf("pread hello: %s %.12s", err(pread(h, b, 12, 0)), b);
+        so.offset = 12;
+        so.size = 5;
+        memcpy(so.data, "MORE\n", 5);
+        notify(nfd, "store past the end", N_STORE, &so, 24 + 5);
+        memset(b, 0, sizeof b);
+        ssize_t n = pread(h, b, 17, 0);
+        printf("pread hello 17: %s %.17s", err(n), b);
+        so.offset = 8192;
+        so.size = 4;
+        memcpy(so.data, "far\n", 4);
+        notify(nfd, "store far page", N_STORE, &so, 24 + 4);
+        memset(b, 0, sizeof b);
+        n = pread(h, b, 4, 8192);
+        printf("pread hello at 8192: %s %.4s", err(n), b);
+        show();
+        printf("fstat hello: %s size %lld\n", err(fstat(h, &st)), (long long)st.st_size);
+        printf("pread hello: %s\n", err(pread(h, b, 12, 0)));
+        show();
+        so.offset = 4096;
+        so.size = 3;
+        notify(nfd, "store hello, size does not match", N_STORE, &so, 24 + 4);
+        so.nodeid = 1;
+        notify(nfd, "store root dir", N_STORE, &so, 24 + 3);
+        so.nodeid = 99;
+        notify(nfd, "store unknown nodeid", N_STORE, &so, 24 + 3);
+
+        // RETRIEVE: キャッシュにあるページを NOTIFY_REPLY (unique はサーバーが決めたもの) で返す。はじめのないページの前まで
+        struct {
+            uint64_t notify_unique, nodeid, offset;
+            uint32_t size, padding;
+        } ro = {0x1234, 2, 0, 100, 0};
+        notify(nfd, "retrieve hello", N_RETRIEVE, &ro, sizeof ro);
+        ro.offset = 4;
+        ro.size = 4;
+        notify(nfd, "retrieve hello 4 at 4", N_RETRIEVE, &ro, sizeof ro);
+        ro.offset = 100;
+        notify(nfd, "retrieve hello past the end", N_RETRIEVE, &ro, sizeof ro);
+        pstat("stat keep", "keep");
+        ro.nodeid = 9;
+        ro.offset = 0;
+        notify(nfd, "retrieve keep, not cached", N_RETRIEVE, &ro, sizeof ro);
+        ro.nodeid = 1;
+        notify(nfd, "retrieve root dir", N_RETRIEVE, &ro, sizeof ro);
+        ro.nodeid = 99;
+        notify(nfd, "retrieve unknown nodeid", N_RETRIEVE, &ro, sizeof ro);
+        notify(nfd, "retrieve short", N_RETRIEVE, &ro, 24);
+        show();
+
+        // INVAL_ENTRY: 名前の覚えを捨てる (EXPIRE_ONLY なら期限を切るだけ)。覚えていない名前は ENOENT
+        struct {
+            uint64_t parent;
+            uint32_t namelen, flags;
+            char name[1200];
+        } ie = {1, 5, 0, "hello"};
+        pstat("stat hello", "hello");
+        notify(nfd, "inval_entry hello", N_INVAL_ENTRY, &ie, 16 + 6);
+        pstat("stat hello", "hello");
+        show();
+        ie.flags = EXPIRE_ONLY;
+        notify(nfd, "inval_entry hello, expire only", N_INVAL_ENTRY, &ie, 16 + 6);
+        pstat("stat hello", "hello");
+        show();
+        ie.flags = 0;
+        ie.name[5] = 'X';
+        notify(nfd, "inval_entry hello, no NUL", N_INVAL_ENTRY, &ie, 16 + 6);
+        ie.name[5] = 0;
+        notify(nfd, "inval_entry hello, not cached now", N_INVAL_ENTRY, &ie, 16 + 6);
+        notify(nfd, "inval_entry hello, size does not match", N_INVAL_ENTRY, &ie, 16 + 8);
+        ie.parent = 2;
+        notify(nfd, "inval_entry in a file", N_INVAL_ENTRY, &ie, 16 + 6);
+        ie.parent = 99;
+        notify(nfd, "inval_entry unknown parent", N_INVAL_ENTRY, &ie, 16 + 6);
+        ie.parent = 1;
+        memset(ie.name, 'n', sizeof ie.name);
+        ie.namelen = 1100;
+        ie.name[1100] = 0;
+        notify(nfd, "inval_entry name 1100", N_INVAL_ENTRY, &ie, 16 + 1101);
+        ie.namelen = 300;
+        ie.name[300] = 0;
+        notify(nfd, "inval_entry name 300", N_INVAL_ENTRY, &ie, 16 + 301);
+        show();
+
+        // DELETE: 名前を捨て、child が合えば inode のリンクを 0 に (合わなければ ENOENT。名前はもう捨てている)
+        struct {
+            uint64_t parent, child;
+            uint32_t namelen, padding;
+            char name[16];
+        } de = {4, 2, 1, 0, "a"};
+        pstat("stat dir/a", "dir/a");
+        notify(nfd, "delete dir/a, wrong child", N_DELETE, &de, 24 + 2);
+        pstat("stat dir/a", "dir/a");
+        int fa = open(at("dir/a"), O_RDONLY);
+        de.child = 5;
+        notify(nfd, "delete dir/a", N_DELETE, &de, 24 + 2);
+        printf("fstat dir/a: %s nlink %lu\n", err(fstat(fa, &st)), (unsigned long)st.st_nlink);
+        close(fa);
+        pstat("stat dir/a", "dir/a");
+        de.child = 0;
+        notify(nfd, "delete dir/a, child 0", N_DELETE, &de, 24 + 2);
+        de.parent = 99;
+        notify(nfd, "delete unknown parent", N_DELETE, &de, 24 + 2);
+        show();
+
+        // INC_EPOCH: それまでに覚えた名前はみな見なおす
+        pstat("stat hello", "hello");
+        pstat("stat dir/a", "dir/a");
+        show();
+        notify(nfd, "inc_epoch", N_INC_EPOCH, NULL, 0);
+        pstat("stat hello", "hello");
+        pstat("stat dir/a", "dir/a");
+        show();
+        notify(nfd, "inc_epoch with 8 bytes", N_INC_EPOCH, &ii, 8);
+        pstat("stat hello", "hello");
+        show();
+
+        // PRUNE: 使われていない名前を捨てる (だれも持たなくなった inode は FORGET で返る)
+        close(h);
+        show();
+        forgets("before prune");
+        struct {
+            uint32_t count, padding;
+            uint64_t spare;
+            uint64_t ids[3];
+        } pr = {3, 0, 0, {2, 4, 99}};
+        notify(nfd, "prune hello, dir, 99", N_PRUNE, &pr, 16 + 24);
+        show();
+        forgets("after prune");
+        notify(nfd, "prune, size does not match", N_PRUNE, &pr, 16 + 16);
+
+        // RESEND: 答えていない要求を、unique に UNIQUE_RESEND をつけて送りなおす
+        sh->resend = 1;
+        __sync_synchronize();
+        readall("vol", 4096, 1);
+        show();
+
+        // POLL (kh を見て起こす。覚えていない kh は何もしない) と、知らない番号
+        uint64_t kh = 12345;
+        notify(nfd, "poll wakeup, unknown kh", N_POLL, &kh, 8);
+        notify(nfd, "poll wakeup, short", N_POLL, &kh, 4);
+        notify(nfd, "code 0", 0, NULL, 0);
+        notify(nfd, "code 99", 99, NULL, 0);
+        notify(nfd, "code -1", -1, NULL, 0);
+        printf("umount: %s\n", err(umount2(mnt, 0)));
+        close(nfd);
+        wait_server(srv);
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+        forgets("after umount");
     }
 
     printf("== umount -f, server does not answer\n");

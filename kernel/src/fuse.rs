@@ -4,7 +4,10 @@
 // - /dev/fuse の read: 要求を 1 つ (割りこみ (INTERRUPT) が先、次に FORGET)。マウントの前は EPERM、入れ物が max(8192, 80 + max_write)
 //   より小さければ EINVAL、要求がなければ眠る (O_NONBLOCK なら EAGAIN)。切れたら (umount、/dev/fuse の口がみな閉じた) ENODEV
 // - write: 答え 1 つ (out_header と中身)。形のまちがいは EINVAL (待っている人には EIO)、知らない unique は ENOENT、
-//   unique 0 は知らせ (INVAL_INODE、INVAL_ENTRY、DELETE)
+//   unique 0 は知らせ (notify)
+// - 知らせ (Linux の fs/fuse/notify.c): INVAL_INODE、INVAL_ENTRY / DELETE (名前の覚えを捨てる)、STORE (キャッシュに書く)、
+//   RETRIEVE (キャッシュを NOTIFY_REPLY の要求で返す)、RESEND (答えていない要求を unique に 1<<63 をつけて送りなおす)、
+//   INC_EPOCH (前に覚えた名前を使うときに捨てる)、PRUNE (使われていない名前を捨てて FORGET)。POLL は大きさだけ見る
 // - INIT はマウントのときに送り (答えを待たない)、ほかの要求は INIT の答えまで待つ
 // - 名前と属性は答えの entry_valid / attr_valid のあいだ覚える (0 なら毎回聞く。nodeid 0 の答えは「ない」を覚える)。
 //   期限が切れたら LOOKUP で見なおし、同じ nodeid ならそのまま (Node::lookup)
@@ -26,7 +29,8 @@
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)。umount -f (MNT_FORCE) は外せるかを見る前に切る
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (WRITEBACK_CACHE、POSIX_ACL、SPLICE、
-// passthrough ... はなし)。MAP_SHARED で書いたページは、ときどきの書き出しと sync(2) では書かない
+// passthrough ... はなし)。MAP_SHARED で書いたページは、ときどきの書き出しと sync(2) では書かない。INVAL_INODE は写した
+// (mmap) ページは捨てない
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -72,8 +76,12 @@ const DEFAULT_MAX_PAGES: u32 = 32;
 const MAX_PAGES_LIMIT: u32 = 256;
 /// 先読み (Linux の bdi の ra_pages: VM_READAHEAD_PAGES。INIT の max_readahead)
 const READAHEAD: usize = 128 * 1024;
-/// 名前の長さの上限 (Linux の FUSE_NAME_MAX)
+/// 名前の長さの上限 (Linux の FUSE_NAME_MAX: READDIR の答え)。LOOKUP と知らせは、はじめ NAME_LOW_MAX で、INIT で
+/// MAX_PAGES の max_pages が 2 より多ければ NAME_MAX (Linux の fc->name_max)
 const NAME_MAX: usize = 4095;
+const NAME_LOW_MAX: usize = 1024;
+/// 知らせの位置の上限 (Linux の MAX_LFS_FILESIZE)
+const MAX_LFS_FILESIZE: u64 = i64::MAX as u64;
 
 // 要求 (opcode)
 const LOOKUP: u32 = 1;
@@ -111,6 +119,8 @@ const ACCESS: u32 = 34;
 const CREATE: u32 = 35;
 const INTERRUPT: u32 = 36;
 const IOCTL: u32 = 39;
+/// RETRIEVE の答え (unique はサーバーが決めたもの。答えはない)
+const NOTIFY_REPLY: u32 = 41;
 const BATCH_FORGET: u32 = 42;
 const READDIRPLUS: u32 = 44;
 
@@ -148,6 +158,8 @@ const IOCTL_DIR: u32 = 1 << 4;
 const GETATTR_FH: u32 = 1 << 0;
 /// INTERRUPT の unique の印 (要求の unique はいつも偶数)
 const INT_REQ_BIT: u64 = 1;
+/// 知らせ RESEND で送りなおした要求の unique の印
+const UNIQUE_RESEND: u64 = 1 << 63;
 
 // サーバーが「ない」と答えたもの (ENOSYS: 二度と聞かない。Linux の fc->no_*)
 const NO_OPEN: u32 = 1 << 0;
@@ -256,8 +268,9 @@ enum How {
 }
 
 struct Req {
-    unique: u64,
-    msg: Vec<u8>,
+    /// RESEND で UNIQUE_RESEND がつく (msg の頭のものも)
+    unique: Cell<u64>,
+    msg: RefCell<Vec<u8>>,
     /// 答えの中身の大きさ (argvar なら、それより短くてよい: Linux の out_argvar)
     out: usize,
     argvar: bool,
@@ -266,7 +279,17 @@ struct Req {
     interrupted: Cell<bool>,
     answer: RefCell<Option<Result<Vec<u8>, i64>>>,
     /// 待つ人のいない要求 (INIT、RELEASE): 答えたら (切れても) 呼ぶ
-    end: Option<fn(&Rc<Conn>, Result<Vec<u8>, i64>)>,
+    end: End,
+}
+
+/// 待つ人のいない要求の終わりに呼ぶもの
+type End = Option<fn(&Rc<Conn>, Result<Vec<u8>, i64>)>;
+
+impl Req {
+    fn set_unique(&self, u: u64) {
+        self.unique.set(u);
+        self.msg.borrow_mut()[8..16].copy_from_slice(&u.to_le_bytes());
+    }
 }
 
 fn req_chan(r: &Rc<Req>) -> usize {
@@ -315,6 +338,10 @@ struct St {
     devs: usize,
     /// 状態が変わるたびに増える (epoll の EPOLLET)
     generation: u64,
+    /// 名前の覚えの世代 (サーバーの INC_EPOCH で増える。前の世代の覚えは見なおさずに捨てる: Linux の fc->epoch)
+    epoch: u64,
+    /// LOOKUP と知らせの名前の長さの上限 (Linux の fc->name_max)
+    name_max: usize,
 }
 
 impl Conn {
@@ -365,7 +392,7 @@ impl Conn {
 
     /// 要求を作る (まだ並べない)。Normal は INIT の答えまで待つ (Linux の fuse_get_req: SIGKILL でだけ起きる)
     #[allow(clippy::too_many_arguments)]
-    fn make(&self, op: u32, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How, end: Option<fn(&Rc<Conn>, Result<Vec<u8>, i64>)>) -> Result<Rc<Req>, i64> {
+    fn make(&self, op: u32, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How, end: End) -> Result<Rc<Req>, i64> {
         if how == How::Normal {
             loop {
                 {
@@ -390,6 +417,12 @@ impl Conn {
             st.reqctr += 2;
             st.reqctr
         };
+        Ok(Self::build(op, unique, nodeid, args, out, argvar, how, end))
+    }
+
+    /// 要求の形を作る
+    #[allow(clippy::too_many_arguments)]
+    fn build(op: u32, unique: u64, nodeid: u64, args: &[&[u8]], out: usize, argvar: bool, how: How, end: End) -> Rc<Req> {
         let len = IN_HEADER + args.iter().map(|a| a.len()).sum::<usize>();
         let (uid, gid, pid) = match how {
             How::NoCreds => (0, 0, 0),
@@ -410,7 +443,73 @@ impl Conn {
         for a in args {
             msg.extend_from_slice(a);
         }
-        Ok(Rc::new(Req { unique, msg, out, argvar, state: Cell::new(PENDING), interrupted: Cell::new(false), answer: RefCell::new(None), end }))
+        Rc::new(Req {
+            unique: Cell::new(unique),
+            msg: RefCell::new(msg),
+            out,
+            argvar,
+            state: Cell::new(PENDING),
+            interrupted: Cell::new(false),
+            answer: RefCell::new(None),
+            end,
+        })
+    }
+
+    /// RETRIEVE の答え (Linux の fuse_simple_notify_reply): サーバーが決めた unique の NOTIFY_REPLY を、書いた人の名前で
+    /// 並べる (答えはない。読まれたら終わり)
+    fn notify_reply(&self, unique: u64, nodeid: u64, args: &[&[u8]]) -> Result<(), i64> {
+        if !self.st.borrow().connected {
+            return Err(-ENOTCONN);
+        }
+        self.queue(Self::build(NOTIFY_REPLY, unique, nodeid, args, 0, false, How::Force, Some(ignore_end)));
+        Ok(())
+    }
+
+    /// 答えていない要求を送りなおす (Linux の fuse_chan_resend: 知らせ RESEND)。読まれた要求をみな、unique に
+    /// UNIQUE_RESEND をつけて待つ列の頭へ (古いものから)。割りこみの列からは外す (読まれたら、また並ぶ)
+    fn resend(&self) {
+        {
+            let mut st = self.st.borrow_mut();
+            if !st.connected {
+                return;
+            }
+            let reqs: Vec<Rc<Req>> = core::mem::take(&mut st.processing).into_values().collect();
+            for r in reqs.iter().rev() {
+                r.state.set(PENDING);
+                r.set_unique(r.unique.get() | UNIQUE_RESEND);
+                st.interrupts.retain(|q| !Rc::ptr_eq(q, r));
+                st.pending.push_front(r.clone());
+            }
+        }
+        self.kick();
+    }
+
+    fn epoch(&self) -> u64 {
+        self.st.borrow().epoch
+    }
+
+    fn name_max(&self) -> usize {
+        self.st.borrow().name_max
+    }
+
+    /// 知らせ PRUNE の 1 つ (Linux の fuse_try_prune_one_inode と d_prune_aliases): その inode をさす名前の覚えを、ほかに
+    /// だれも持っていなくて (開いた口、cwd ...)、下に覚えた名前もなければ捨てる (inode も捨てて FORGET)
+    fn prune_node(&self, nodeid: u64) {
+        let Some(t) = self.node(nodeid) else { return };
+        let dirs: Vec<Rc<Node>> = self.st.borrow().nodes.values().filter_map(|w| w.upgrade()).filter(|d| !Rc::ptr_eq(d, &t)).collect();
+        let points = |e: &(Option<Rc<Node>>, u64, u64)| e.0.as_ref().is_some_and(|n| Rc::ptr_eq(n, &t));
+        let refs: usize = dirs.iter().map(|d| d.st.borrow().entries.values().filter(|e| points(e)).count()).sum();
+        if refs == 0 || Rc::strong_count(&t) != refs + 1 || !t.st.borrow().entries.is_empty() {
+            return;
+        }
+        let mut gone = Vec::new();
+        for d in &dirs {
+            let mut st = d.st.borrow_mut();
+            let names: Vec<String> = st.entries.iter().filter(|(_, e)| points(e)).map(|(k, _)| k.clone()).collect();
+            gone.extend(names.iter().filter_map(|k| st.entries.remove(k)));
+        }
+        drop(dirs);
+        drop(gone);
     }
 
     fn queue(&self, r: Rc<Req>) {
@@ -569,6 +668,10 @@ fn init_end(conn: &Rc<Conn>, r: Result<Vec<u8>, i64>) {
                     st.rdplus_auto = st.rdplus && flags & READDIRPLUS_AUTO != 0;
                     if flags & MAX_PAGES != 0 {
                         st.max_pages = MAX_PAGES_LIMIT.min((u16::from_le_bytes([o[28], o[29]]) as u32).max(1));
+                        // PATH_MAX の名前は 2 ページいることがある (rename)
+                        if st.max_pages > 1 {
+                            st.name_max = NAME_MAX;
+                        }
                     }
                 }
                 st.max_write = if minor < 5 { 4096 } else { u32_at(&o, 20).max(4096) };
@@ -635,9 +738,9 @@ fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[
             let mut m = Vec::with_capacity(IN_HEADER + 8);
             put32(&mut m, (IN_HEADER + 8) as u32);
             put32(&mut m, INTERRUPT);
-            put64(&mut m, r.unique | INT_REQ_BIT);
+            put64(&mut m, r.unique.get() | INT_REQ_BIT);
             m.resize(IN_HEADER, 0);
-            put64(&mut m, r.unique);
+            put64(&mut m, r.unique.get());
             if let Err(e) = put(&m) {
                 // 写せなければ、あとでもう一度
                 conn.st.borrow_mut().interrupts.push_front(r);
@@ -647,25 +750,30 @@ fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[
         }
         if let Some(r) = req {
             // 入れ物に入らない要求は、待っている人に EIO (Linux と同じ。読みなおす)
-            if size < r.msg.len() {
+            let (len, op) = {
+                let m = r.msg.borrow();
+                (m.len(), u32_at(&m, 4))
+            };
+            if size < len {
                 conn.finish(&r, Err(-EIO));
                 continue;
             }
-            if let Err(e) = put(&r.msg) {
+            let copied = put(&r.msg.borrow());
+            if let Err(e) = copied {
                 conn.finish(&r, Err(-EIO));
                 return Err(e);
             }
             r.state.set(SENT);
-            // 答えのない要求 (force の FORGET) は読まれたら終わり (Linux の FR_ISREPLY のないもの)
-            if u32_at(&r.msg, 4) == FORGET {
+            // 答えのない要求 (force の FORGET、NOTIFY_REPLY) は読まれたら終わり (Linux の FR_ISREPLY のないもの)
+            if op == FORGET || op == NOTIFY_REPLY {
                 conn.finish(&r, Ok(Vec::new()));
-                return Ok(r.msg.len());
+                return Ok(len);
             }
-            conn.st.borrow_mut().processing.insert(r.unique, r.clone());
+            conn.st.borrow_mut().processing.insert(r.unique.get(), r.clone());
             if r.interrupted.get() {
                 conn.queue_interrupt(&r);
             }
-            return Ok(r.msg.len());
+            return Ok(len);
         }
         if nonblock {
             return Err(-EAGAIN);
@@ -742,7 +850,7 @@ fn dev_write(conn: &Rc<Conn>, src: &[u8]) -> Result<usize, i64> {
         }
         return Ok(src.len());
     }
-    conn.st.borrow_mut().processing.remove(&r.unique);
+    conn.st.borrow_mut().processing.remove(&r.unique.get());
     let body = &src[OUT_HEADER..];
     // 形のまちがい: 書いた人に EINVAL、待っている人に EIO
     let (werr, ans) = if error != 0 {
@@ -756,18 +864,31 @@ fn dev_write(conn: &Rc<Conn>, src: &[u8]) -> Result<usize, i64> {
     if werr { Err(crate::why::inval()) } else { Ok(src.len()) }
 }
 
-/// サーバーからの知らせ (Linux の fuse_notify): INVAL_INODE (属性とキャッシュを捨てる)、INVAL_ENTRY と DELETE (名前の
-/// 覚えを捨てる)。POLL は何もしない (poll はない)。ほかは EINVAL
+/// サーバーからの知らせ (Linux の fuse_notify)。知らない番号は EINVAL
 fn notify(conn: &Rc<Conn>, code: i32, b: &[u8]) -> Result<(), i64> {
     const POLL: i32 = 1;
     const INVAL_INODE: i32 = 2;
     const INVAL_ENTRY: i32 = 3;
+    const STORE: i32 = 4;
+    const RETRIEVE: i32 = 5;
     const DELETE: i32 = 6;
+    const RESEND: i32 = 7;
+    const INC_EPOCH: i32 = 8;
+    const PRUNE: i32 = 9;
+    let inval = crate::why::inval;
     match code {
-        POLL => Ok(()),
+        // poll を待つ人を起こす (kh)。aios は FUSE の POLL を送らないので、起こす人はいない
+        POLL => {
+            if b.len() == 8 {
+                Ok(())
+            } else {
+                Err(inval())
+            }
+        }
+        // 属性と、off が 0 より小さくなければ、そこから len (0 以下なら終わりまで) のページを捨てる
         INVAL_INODE => {
             if b.len() != 24 {
-                return Err(crate::why::inval());
+                return Err(inval());
             }
             let n = conn.node(u64_at(b, 0)).ok_or(-ENOENT)?;
             let (off, len) = (u64_at(b, 8) as i64, u64_at(b, 16) as i64);
@@ -780,27 +901,181 @@ fn notify(conn: &Rc<Conn>, code: i32, b: &[u8]) -> Result<(), i64> {
             }
             Ok(())
         }
-        INVAL_ENTRY | DELETE => {
-            let head = if code == DELETE { 24 } else { 16 };
-            if b.len() < head {
-                return Err(crate::why::inval());
-            }
-            let nl = u32_at(b, if code == DELETE { 16 } else { 8 }) as usize;
-            if nl > NAME_MAX {
-                return Err(-ENAMETOOLONG);
-            }
-            if b.len() != head + nl + 1 || b[head + nl] != 0 {
-                return Err(crate::why::inval());
-            }
-            let name = core::str::from_utf8(&b[head..head + nl]).map_err(|_| crate::why::inval())?;
-            let parent = conn.node(u64_at(b, 0)).ok_or(-ENOENT)?;
-            let mut st = parent.st.borrow_mut();
-            st.entries.remove(name);
-            st.attr_until = 0;
+        INVAL_ENTRY | DELETE => notify_entry(conn, code == DELETE, b),
+        STORE => notify_store(conn, b),
+        RETRIEVE => notify_retrieve(conn, b),
+        // 答えていない要求を送りなおす (中身は見ない)
+        RESEND => {
+            conn.resend();
             Ok(())
         }
-        _ => Err(crate::why::inval()),
+        // 名前の覚えの世代を進める (中身は見ない)
+        INC_EPOCH => {
+            conn.st.borrow_mut().epoch += 1;
+            Ok(())
+        }
+        // count と nodeid の並び
+        PRUNE => {
+            if b.len() < 16 || (b.len() - 16) as u64 != u32_at(b, 0) as u64 * 8 {
+                return Err(inval());
+            }
+            for i in 0..u32_at(b, 0) as usize {
+                conn.prune_node(u64_at(b, 16 + i * 8));
+            }
+            Ok(())
+        }
+        _ => Err(inval()),
     }
+}
+
+/// INVAL_ENTRY (parent、namelen、flags、名前) と DELETE (parent、child、namelen、名前): Linux の fuse_reverse_inval_entry。
+/// 親がなければ ENOENT、ディレクトリでなければ ENOTDIR、名前を覚えていなければ ENOENT。親の属性を捨て、名前の覚えを
+/// 捨てる (FUSE_EXPIRE_ONLY なら期限を切るだけ)。DELETE は、そのあとで child の nodeid がちがえば ENOENT、合えば
+/// リンクの数を 0 に (ディレクトリなら、使っていない下の覚えを捨てて、まだ下にあれば ENOTEMPTY)。名前の終わりの NUL
+/// は見ない (Linux も 0 を書く)
+fn notify_entry(conn: &Rc<Conn>, delete: bool, b: &[u8]) -> Result<(), i64> {
+    const EXPIRE_ONLY: u32 = 1;
+    let head = if delete { 24 } else { 16 };
+    if b.len() < head {
+        return Err(crate::why::inval());
+    }
+    let nl = u32_at(b, if delete { 16 } else { 8 }) as usize;
+    if nl > conn.name_max() {
+        return Err(-ENAMETOOLONG);
+    }
+    if b.len() != head + nl + 1 {
+        return Err(crate::why::inval());
+    }
+    let (child, flags) = if delete { (u64_at(b, 8), 0) } else { (0, u32_at(b, 12)) };
+    let parent = conn.node(u64_at(b, 0)).ok_or(-ENOENT)?;
+    if !parent.meta().is_dir() {
+        return Err(-vfs::ENOTDIR);
+    }
+    // aios は UTF-8 でない名前を覚えない
+    let name = core::str::from_utf8(&b[head..head + nl]).map_err(|_| -ENOENT)?;
+    let entry = parent.st.borrow().entries.get(name).map(|e| e.0.clone()).ok_or(-ENOENT)?;
+    let gone = {
+        let mut st = parent.st.borrow_mut();
+        st.attr_until = 0;
+        if flags & EXPIRE_ONLY != 0 {
+            if let Some(e) = st.entries.get_mut(name) {
+                e.1 = 0;
+            }
+            None
+        } else {
+            st.entries.remove(name)
+        }
+    };
+    drop(gone);
+    let Some(n) = entry.filter(|_| child != 0) else { return Ok(()) };
+    if n.nodeid != child {
+        return Err(-ENOENT);
+    }
+    if n.meta().is_dir() {
+        n.prune();
+        if n.st.borrow().entries.values().any(|e| e.0.is_some()) {
+            return Err(-vfs::ENOTEMPTY);
+        }
+    }
+    n.st.borrow_mut().meta.nlink = 0;
+    Ok(())
+}
+
+/// STORE (nodeid、offset、size、中身): ページのキャッシュに書く (Linux の fuse_notify_store)。ふつうのファイルでなければ
+/// EINVAL。終わりより先なら大きさも伸ばして属性を捨てる (fuse_write_update_attr)。覚えているページ (共有で写して
+/// いるものも) は書きかえ、ないページは、はじめからまるごとか、ファイルの終わりまでのときだけ (のこりを 0 で) 覚える
+fn notify_store(conn: &Rc<Conn>, b: &[u8]) -> Result<(), i64> {
+    if b.len() < 24 {
+        return Err(crate::why::inval());
+    }
+    let (nodeid, off, size) = (u64_at(b, 0), u64_at(b, 8), u32_at(b, 16) as usize);
+    if b.len() - 24 != size || off >= MAX_LFS_FILESIZE {
+        return Err(crate::why::inval());
+    }
+    let n = conn.node(nodeid).ok_or(-ENOENT)?;
+    if n.meta().mode & S_IFMT != S_IFREG {
+        return Err(crate::why::inval());
+    }
+    let num = (size as u64).min(MAX_LFS_FILESIZE - off) as usize;
+    let (off, end) = (off as usize, off as usize + num);
+    let mut fsize = n.meta().size as usize;
+    if end > fsize {
+        fsize = end;
+        let mut st = n.st.borrow_mut();
+        st.meta.size = end as u64;
+        st.attr_until = 0;
+    }
+    let mut pos = off;
+    while pos < end {
+        let (pg, at) = (pos / PAGE, pos % PAGE);
+        let nr = (PAGE - at).min(end - pos);
+        let src = &b[24 + pos - off..24 + pos - off + nr];
+        crate::vm::with_own_page(n.id(), pg, |p| p[at..at + nr].copy_from_slice(src));
+        let mut st = n.st.borrow_mut();
+        match st.pages.get_mut(&(pg as u64)) {
+            Some(p) => p[at..at + nr].copy_from_slice(src),
+            None if at == 0 && (nr == PAGE || fsize == end) => {
+                let mut p = alloc::vec![0u8; PAGE];
+                p[..nr].copy_from_slice(src);
+                st.pages.insert(pg as u64, p);
+            }
+            None => {}
+        }
+        pos += nr;
+    }
+    Ok(())
+}
+
+/// RETRIEVE (notify_unique、nodeid、offset、size): キャッシュにあるページを、サーバーの決めた unique の NOTIFY_REPLY で
+/// 返す (Linux の fuse_retrieve)。max_write と、終わりまでと、max_pages まで。はじめのないページの前で止める
+fn notify_retrieve(conn: &Rc<Conn>, b: &[u8]) -> Result<(), i64> {
+    if b.len() != 32 {
+        return Err(crate::why::inval());
+    }
+    let (unique, nodeid, off, size) = (u64_at(b, 0), u64_at(b, 8), u64_at(b, 16), u32_at(b, 24) as usize);
+    if off >= MAX_LFS_FILESIZE {
+        return Err(crate::why::inval());
+    }
+    let n = conn.node(nodeid).ok_or(-ENOENT)?;
+    if n.meta().mode & S_IFMT != S_IFREG {
+        return Err(crate::why::inval());
+    }
+    let (_, max_write, max_pages) = conn.limits();
+    let fsize = n.meta().size;
+    let mut num = size.min(max_write);
+    if off > fsize {
+        num = 0;
+    } else if num as u64 > fsize - off {
+        num = (fsize - off) as usize;
+    }
+    let off = off as usize;
+    let pages = (num + off % PAGE).div_ceil(PAGE).min(max_pages);
+    num = num.min(pages * PAGE);
+    let mut data = Vec::with_capacity(num);
+    let mut pos = off;
+    let mut taken = 0;
+    while num > 0 && taken < pages {
+        let (pg, at) = (pos / PAGE, pos % PAGE);
+        let nr = (PAGE - at).min(num);
+        let got = crate::vm::with_own_page(n.id(), pg, |p| data.extend_from_slice(&p[at..at + nr]));
+        if got.is_none() {
+            let st = n.st.borrow();
+            let Some(p) = st.pages.get(&(pg as u64)) else { break };
+            data.extend_from_slice(&p[at..at + nr]);
+        }
+        taken += 1;
+        pos += nr;
+        num -= nr;
+    }
+    // fuse_notify_retrieve_in (fuse_write_in と同じ大きさ): dummy1、offset、size、dummy2、dummy3、dummy4
+    let mut a = Vec::with_capacity(40);
+    put64(&mut a, 0);
+    put64(&mut a, off as u64);
+    put32(&mut a, data.len() as u32);
+    put32(&mut a, 0);
+    put64(&mut a, 0);
+    put64(&mut a, 0);
+    conn.notify_reply(unique, nodeid, &[&a, &data])
 }
 
 impl FileOps for FuseDev {
@@ -994,6 +1269,8 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
             root: Weak::new(),
             devs: 1,
             generation: 0,
+            epoch: 1,
+            name_max: NAME_LOW_MAX,
         }),
     });
     // 根は rootmode で、属性はまだ覚えていない (はじめの stat で GETATTR: Linux の fuse_get_root_inode)
@@ -1062,8 +1339,8 @@ struct NodeSt {
     attr_until: u64,
     /// 読んだので atime が古い (Linux の inval_mask の STATX_ATIME: 次の stat は聞きなおす)
     atime_stale: bool,
-    /// 名前の覚え (ディレクトリ): (inode か「ない」, 期限)
-    entries: BTreeMap<String, (Option<Rc<Node>>, u64)>,
+    /// 名前の覚え (ディレクトリ): (inode か「ない」, 期限, 覚えた世代 (Conn の epoch))
+    entries: BTreeMap<String, (Option<Rc<Node>>, u64, u64)>,
     /// ページのキャッシュ (ページの番号 → 中身)
     pages: BTreeMap<u64, Vec<u8>>,
     /// 前の読みのあとに LOOKUP したか、READDIRPLUS で覚えた名前を使った: 次の READDIR も READDIRPLUS に (ディレクトリ。
@@ -1156,7 +1433,7 @@ impl Node {
     /// 使われていない名前の覚えを捨てる (drop_caches の 2: Linux の dcache の shrink)。「ない」の覚えはみな。inode の
     /// 覚えは、ほかにだれも持っていない (開いた口、cwd、マウントがない) もので、その下の覚えも捨てたもの
     fn prune(&self) {
-        let kids: Vec<Rc<Node>> = self.st.borrow().entries.values().filter_map(|(n, _)| n.clone()).collect();
+        let kids: Vec<Rc<Node>> = self.st.borrow().entries.values().filter_map(|(n, _, _)| n.clone()).collect();
         for k in &kids {
             k.prune();
         }
@@ -1166,7 +1443,7 @@ impl Node {
             let names: Vec<String> = st
                 .entries
                 .iter()
-                .filter(|(_, (n, _))| n.as_ref().is_none_or(|n| Rc::strong_count(n) == 1 && n.st.borrow().entries.is_empty()))
+                .filter(|(_, (n, _, _))| n.as_ref().is_none_or(|n| Rc::strong_count(n) == 1 && n.st.borrow().entries.is_empty()))
                 .map(|(k, _)| k.clone())
                 .collect();
             names.iter().filter_map(|k| st.entries.remove(k)).collect()
@@ -1177,12 +1454,24 @@ impl Node {
     /// 覚えている名前 (期限のあいだ。force なら覚えていても見なおす) か LOOKUP (Linux の fuse_lookup と
     /// fuse_dentry_revalidate)
     fn lookup_in(&self, name: &str, force: bool) -> Result<InodeRef, i64> {
-        if name.len() > NAME_MAX {
+        if name.len() > self.conn.name_max() {
             return Err(-ENAMETOOLONG);
         }
-        let (old, hit) = match self.st.borrow().entries.get(name) {
-            Some((n, t)) => (n.clone(), fresh(*t) && !force),
-            None => (None, false),
+        // 覚えた世代は LOOKUP を送る前のもの (答えを待つあいだの INC_EPOCH でも古くなる: Linux の fuse_lookup)
+        let epoch = self.conn.epoch();
+        let (old, hit, stale) = match self.st.borrow().entries.get(name) {
+            Some((n, t, ep)) => (n.clone(), fresh(*t) && !force, *ep < epoch),
+            None => (None, false, false),
+        };
+        // 前の世代の覚え (サーバーの INC_EPOCH の前) は見なおさずに捨て、LOOKUP しなおす (Linux の fuse_dentry_revalidate
+        // は invalid: d_invalidate で、使われていない下の覚えと inode も捨てる)
+        let (old, hit) = if stale {
+            drop(old);
+            let gone = self.st.borrow_mut().entries.remove(name);
+            drop(gone);
+            (None, false)
+        } else {
+            (old, hit)
         };
         // 覚えている名前。READDIRPLUS で覚えた inode をはじめて使ったら、このディレクトリの次の読みも READDIRPLUS に
         // (Linux の fuse_dentry_revalidate の FUSE_I_INIT_RDPLUS)
@@ -1228,7 +1517,7 @@ impl Node {
         let ev = until(u64_at(&o, 16), u32_at(&o, 32));
         // nodeid 0 は「ない」を期限のあいだ覚える
         if nodeid == 0 {
-            self.remember(name, None, ev);
+            self.remember_at(name, None, ev, epoch);
             return Err(-ENOENT);
         }
         // 根は名前にならない (Linux の fuse_lookup も EIO)
@@ -1237,7 +1526,7 @@ impl Node {
             return Err(-EIO);
         }
         let n = self.conn.iget(nodeid, attr, u64_at(&o, 24), u32_at(&o, 36));
-        self.remember(name, Some(n.clone()), ev);
+        self.remember_at(name, Some(n.clone()), ev, epoch);
         // LOOKUP で名前を知ったので、次の読みは READDIRPLUS に (Linux の fuse_lookup の fuse_advise_use_readdirplus)
         self.st.borrow_mut().advise_rdplus = true;
         Ok(n)
@@ -1307,7 +1596,11 @@ impl Node {
     /// 名前の覚えを置く。期限が切れても、見なおすか drop_caches で捨てるまで残す (Linux の fuse_dentry_delete は
     /// delete_stale (virtio-fs) のときだけ)。前の覚えは borrow を返してから捨てる (inode を捨てると FORGET を送る)
     fn remember(&self, name: &str, n: Option<Rc<Node>>, t: u64) {
-        let gone = self.st.borrow_mut().entries.insert(name.into(), (n, t));
+        self.remember_at(name, n, t, self.conn.epoch());
+    }
+
+    fn remember_at(&self, name: &str, n: Option<Rc<Node>>, t: u64, epoch: u64) {
+        let gone = self.st.borrow_mut().entries.insert(name.into(), (n, t, epoch));
         drop(gone);
     }
 
@@ -2025,7 +2318,7 @@ impl Inode for Node {
             st.attr_until = 0;
             st.entries.remove(name)
         };
-        if let Some((Some(n), _)) = gone {
+        if let Some((Some(n), _, _)) = gone {
             n.stale();
         }
         Ok(())
@@ -2038,18 +2331,18 @@ impl Inode for Node {
         // 覚えた名前は新しい名前へ動かす (Linux の d_move: 期限もそのまま)。前からあった新しい名前の inode は捨てる
         let moved = self.st.borrow_mut().entries.remove(old);
         self.stale();
-        if let Some((Some(n), _)) = &moved {
+        if let Some((Some(n), _, _)) = &moved {
             n.stale();
         }
         let gone = {
             let mut st = nd.st.borrow_mut();
             st.attr_until = 0;
             match moved {
-                Some(e @ (Some(_), _)) => st.entries.insert(new.into(), e),
+                Some(e @ (Some(_), _, _)) => st.entries.insert(new.into(), e),
                 _ => st.entries.remove(new),
             }
         };
-        if let Some((Some(n), _)) = &gone {
+        if let Some((Some(n), _, _)) = &gone {
             n.stale();
         }
         drop(gone);
@@ -2191,8 +2484,9 @@ impl Inode for Handle {
     fn sleeps(&self) -> bool {
         true
     }
+    /// fstat も GETATTR_FH なし (Linux の fuse_getattr は file をわたさない。読むときの大きさの聞きなおしは FH つき)
     fn getattr(&self) -> Result<(), i64> {
-        self.node.refresh(Some(self.fh))
+        self.node.refresh(None)
     }
     /// direct_io の口の書きこみは security.capability を聞かない (Linux の fuse_direct_write_iter は file_remove_privs
     /// をよばない。ftruncate は聞くが、aios はここで見分けられないので聞かない)
