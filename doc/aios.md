@@ -39,7 +39,8 @@ AI (Claude の aish、アイ) が aios をつかみ、自分で次の仕事を�
 - **課題の一覧 (doc/todo.json)**: 機械が読める課題の一覧 (1 行 1 つ: id、area、status (open / doing)、
   since、what、why、verify)。doc や記憶にばらばらに書いていた「のこり」をここへ。どの AI のセッションも同じものを見て続ける。
   とりかかったら doing、終わったら (verify のとおりに確かめてから) 行を消してコミットする (コミットのメッセージに id。終わった
-  ものの記録は git の歴史と doc に)。新しく見つけたものは足す (test/aios-json.py などのたしかめが CI で見る)
+  ものの記録は git の歴史と doc に)。一部が終わったら what をのこりだけに書きなおす (した日やはかった数は doc に)。
+  新しく見つけたものは足す (test/aios-json.py などのたしかめが CI で見る)
 - **リポジトリの JSON の役目**: 1 つのことは 1 か所 (本物) に書き、ほかはそこから作るか、たしかめるだけにする
   | ファイル | なにか | だれが書く | たしかめ |
   |---|---|---|---|
@@ -985,7 +986,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   して ESRCH (Linux の wake_up_state)。siginfo の形を si_code で決める (Linux の siginfo_layout: kill で送った
   SIGSEGV などは si_addr でなく si_pid と si_uid。カーネルの SIGTRAP でも番地がなく pid があればそちら: 共用体)、
   ptrace の知らせの止まり (PTRACE_EVENT_*、システムコールの入口と出口、グループの止まり) の si_pid と si_uid も
-  Linux の ptrace_do_notify と同じく入れる。のこりは doc/todo.json の syscall-gaps
+  Linux の ptrace_do_notify と同じく入れる
 - perf_event_open (241。test/perf.c、Linux 7.4-rc3 と 15 行同じ。手本の Linux は PERF_EVENTS を入れ、PMU (ARM_PMU) は
   aios にまだないので切ってくらべる): perf.rs (extra)。ソフトウェアの数 (task-clock、cpu-clock、page-faults、
   page-faults-min / maj、context-switches、cpu-migrations、alignment-faults、emulation-faults、dummy、bpf-output) を
@@ -1011,7 +1012,7 @@ ENOSYS のものを Linux 7.4 とくらべる)。順に Linux の答えにそろ
   みな。/proc/sys/kernel の perf_event_paranoid (2)、perf_event_max_sample_rate、perf_event_mlock_kb (516)、
   perf_event_max_stack、perf_cpu_time_max_percent、perf_event_max_contexts_per_stack と、/sys/bus/event_source
   (devices の breakpoint と software は /sys/devices/NAME へのリンク: type、perf_event_mux_interval_ms、subsystem、
-  uevent)。まだないもの (doc/todo.json の syscall-gaps): PMU のハードウェアの数、サンプリング (mmap の輪、オーバーフローの
+  uevent)。このときまだなかったもの (のちに下の項で): PMU のハードウェアの数、サンプリング (mmap の輪、オーバーフローの
   シグナル)、CPU ごとのもの (root でも EOPNOTSUPP)
 - perf の PERF_TYPE_BREAKPOINT (test/perf2.c、Linux 7.4-rc3 と 7 行同じ): ハードウェアのブレークポイントと
   ウォッチポイントで数える。数えるスレッドの hwdebug.rs の State に perf のもの (イベントの id、種類、CPU の値、
