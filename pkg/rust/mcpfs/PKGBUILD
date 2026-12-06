@@ -11,7 +11,7 @@
 _commit=48b359f59fb58b7d679594d42dadaa205fd2e62c
 pkgname=mcpfs
 pkgver=0.1.0.20261201
-pkgrel=3
+pkgrel=4
 pkgdesc='Expose MCP servers as a read-only filesystem (FUSE and virtio-fs)'
 arch=('aarch64')
 url='https://github.com/openai/mcpfs'
@@ -29,6 +29,10 @@ build() {
   export OPENSSL_DIR=$SYSROOT OPENSSL_STATIC=1
   unset CPPFLAGS LDFLAGS PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
   cd mcpfs
+  # 配布元の Cargo.lock のうち、直った版が出ているもの (cargo audit): rmcp (RUSTSEC-2026-0457 と RUSTSEC-2026-0462。
+  # 配布元は Cargo.toml で =3.6.0 にとめているので、とめる版も上げる。3.12.1 で配布元のテストはみな通る) と url (RUSTSEC-2026-0592)
+  sed -i '/^rmcp = /s/"=3\.6\.0"/"=3.12.1"/' Cargo.toml
+  cargo_update rmcp@3.12.1 url@2.5.9
   musl_build --workspace --locked
 }
 
