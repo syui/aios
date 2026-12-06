@@ -1,9 +1,10 @@
 # fontconfig: Library for configuring and customizing font access (shared, for aios)
 #   pkg/c/meson.sh の meson_cross で、Zig (aarch64-linux-musl) と meson でクロスビルドする。/opt/c に入る
 #   ビルドには meson、ninja、qemu-aarch64 (途中で aios 用のものを動かす) が要る
+#   道具 (fc-match、fc-list、fc-cache …) も Arch と同じに入れる (aime-wayland は候補の窓のフォントを fc-match で探す)
 pkgname=fontconfig
 pkgver=2.18.4
-pkgrel=1
+pkgrel=2
 pkgdesc='Library for configuring and customizing font access (shared, for aios)'
 arch=('aarch64')
 license=('HPND AND Unicode-DFS-2016')
@@ -23,7 +24,7 @@ build() {
   meson_cross zlib libpng freetype2 expat
   cd "fontconfig-$pkgver"
   meson setup build --wrap-mode=nofallback --cross-file "$srcdir/cross.ini" --prefix="$PREFIX" --libdir=lib --buildtype=release \
-    -Ddoc=disabled -Dtests=disabled -Dtools=disabled -Dcache-build=disabled -Dnls=disabled -Dsysconfdir=/etc -Dlocalstatedir=/var -Ddefault-fonts-dirs=/usr/share/fonts -Dcache-dir=/var/cache/fontconfig
+    -Ddoc=disabled -Dtests=disabled -Dtools=enabled -Dcache-build=disabled -Dnls=disabled -Dsysconfdir=/etc -Dlocalstatedir=/var -Ddefault-fonts-dirs=/usr/share/fonts -Dcache-dir=/var/cache/fontconfig
   ninja -C build
 }
 

@@ -4,7 +4,9 @@
 //   窓は横に並べる (sway の splith)。設定は ~/.config/aiwm/config か /etc/aiwm/config (sway と同じ書き方)
 //
 // できる Wayland: wl_compositor, wl_subcompositor, wl_shm, wl_seat (キーボード、ポインタ), wl_output,
-//   xdg_wm_base (toplevel と popup: メニューや候補の一覧)。
+//   xdg_wm_base (toplevel と popup: メニューや候補の一覧)、入力メソッド (日本語入力の aime-wayland など):
+//   zwp_text_input_manager_v3 (クライアントの入力欄)、zwp_input_method_manager_v2 (キーをつかんで、確定した字と
+//   下書きを入力欄へ。候補の窓は入力欄のカーソルの下)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)。
 // クライアントの絵 (wl_shm のバッファ) は commit のときに写して、すぐ release する
 #[path = "../lib/fb.rs"]
 mod fb;
@@ -36,7 +38,7 @@ const BAR_FONT: f32 = 14.0;
 const TAB_H: i32 = 22;
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
-const GLOBALS: [(u32, &str, u32); 7] = [
+const GLOBALS: [(u32, &str, u32); 10] = [
     (1, "wl_compositor", 4),
     (2, "wl_shm", 1),
     (3, "wl_seat", 5),
@@ -46,6 +48,10 @@ const GLOBALS: [(u32, &str, u32); 7] = [
     (6, "wl_data_device_manager", 3),
     // 窓の中の子の窓 (Firefox はページの中身をこれに描く)
     (7, "wl_subcompositor", 1),
+    // 入力メソッド (sway と同じ: キーはまず bindsym、次に入力メソッドがつかんでいればそちら、なければ作業中の窓)
+    (8, "zwp_text_input_manager_v3", 1),
+    (9, "zwp_input_method_manager_v2", 1),
+    (10, "zwp_virtual_keyboard_manager_v1", 1),
 ];
 
 enum Obj {
@@ -75,6 +81,19 @@ enum Obj {
     Subcompositor,
     /// wl_subsurface: 子の surface
     Subsurface(u32),
+    TextInputManager,
+    /// zwp_text_input_v3 (中身は Client::text_inputs)
+    TextInput,
+    ImManager,
+    /// zwp_input_method_v2 (使えるのは Wm::im のもの。2 つめは unavailable を送ったもの)
+    InputMethod,
+    /// zwp_input_popup_surface_v2: 候補の窓の surface
+    ImPopup(u32),
+    /// zwp_input_method_keyboard_grab_v2
+    ImGrab,
+    VkManager,
+    /// zwp_virtual_keyboard_v1
+    VirtualKeyboard,
 }
 
 /// 要求を振り分けるための Obj の種類
@@ -103,6 +122,14 @@ enum K {
     DataDevice,
     Subcompositor,
     Subsurface(u32),
+    TextInputManager,
+    TextInput,
+    ImManager,
+    InputMethod,
+    ImPopup(u32),
+    ImGrab,
+    VkManager,
+    VirtualKeyboard,
 }
 
 fn kind(o: &Obj) -> K {
@@ -130,6 +157,14 @@ fn kind(o: &Obj) -> K {
         Obj::DataDevice => K::DataDevice,
         Obj::Subcompositor => K::Subcompositor,
         Obj::Subsurface(s) => K::Subsurface(*s),
+        Obj::TextInputManager => K::TextInputManager,
+        Obj::TextInput => K::TextInput,
+        Obj::ImManager => K::ImManager,
+        Obj::InputMethod => K::InputMethod,
+        Obj::ImPopup(s) => K::ImPopup(*s),
+        Obj::ImGrab => K::ImGrab,
+        Obj::VkManager => K::VkManager,
+        Obj::VirtualKeyboard => K::VirtualKeyboard,
     }
 }
 
@@ -265,6 +300,51 @@ struct Surface {
     max_size: (i32, i32),
     /// 透けない絵 (XRGB): 重ねるときに 1 画素ずつ混ぜず、そのまま写す
     opaque: bool,
+    /// 入力メソッドの候補の窓 (zwp_input_popup_surface_v2)
+    im_popup: bool,
+}
+
+/// zwp_text_input_v3 の、commit でまとめて決まる中身
+#[derive(Default, Clone)]
+struct TiState {
+    /// set_surrounding_text: (カーソルのまわりの字, カーソル, anchor) (バイトの場所)
+    surrounding: Option<(String, u32, u32)>,
+    /// set_text_change_cause: 0 は入力メソッドが変えた、1 はほか
+    cause: u32,
+    /// set_content_type: (hint, purpose)
+    content: (u32, u32),
+    /// set_cursor_rectangle: 入力欄のカーソル (surface の中の場所)
+    rect: (i32, i32, i32, i32),
+}
+
+/// クライアントの入力欄 (zwp_text_input_v3)
+#[derive(Default)]
+struct TextInput {
+    /// enter を送った surface (キーボードの作業中の窓)
+    entered: Option<u32>,
+    enabled: bool,
+    /// enable (true) / disable (false) と、ほかの set_*: commit で current と enabled になる
+    pending_enable: Option<bool>,
+    pending: TiState,
+    current: TiState,
+    /// commit の数 (done の serial)
+    serial: u32,
+}
+
+/// 入力メソッド (zwp_input_method_v2。seat に 1 つだけ)
+struct Im {
+    client: usize,
+    id: u32,
+    /// grab_keyboard のもの: あればキーはこちらへ
+    grab: Option<u32>,
+    /// 候補の窓: (zwp_input_popup_surface_v2, surface)
+    popups: Vec<(u32, u32)>,
+    /// activate を送った (入力欄につないでいる)
+    active: bool,
+    /// commit まで待つもの: commit_string、set_preedit_string、delete_surrounding_text
+    commit: Option<String>,
+    preedit: Option<(String, i32, i32)>,
+    delete: (u32, u32),
 }
 
 struct Client {
@@ -276,6 +356,7 @@ struct Client {
     surfaces: HashMap<u32, Surface>,
     keyboards: Vec<u32>,
     pointers: Vec<u32>,
+    text_inputs: BTreeMap<u32, TextInput>,
     dead: bool,
 }
 
@@ -413,6 +494,9 @@ struct Wm {
     status_fd: Option<RawFd>,
     status_buf: Vec<u8>,
     clock: String,
+    /// 入力メソッドと、それにつないでいる入力欄 (クライアント, zwp_text_input_v3)
+    im: Option<Im>,
+    ti_active: Option<(usize, u32)>,
 }
 
 fn main() {
@@ -475,6 +559,8 @@ fn main() {
         status_fd: None,
         status_buf: vec![],
         clock: String::new(),
+        im: None,
+        ti_active: None,
     };
     if let Some((_, Some(cmd))) = wm.config.bar.clone() {
         wm.status_fd = wm.spawn_status(&cmd);
@@ -819,7 +905,7 @@ impl Wm {
             objs.insert(1, Obj::Display);
             let id = self.next_client;
             self.next_client += 1;
-            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], dead: false });
+            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), dead: false });
         }
     }
 
@@ -848,6 +934,14 @@ impl Wm {
 
     fn drop_client(&mut self, id: usize) {
         self.clients.remove(&id);
+        if self.im.as_ref().is_some_and(|im| im.client == id) {
+            self.im = None;
+            self.mark_all();
+        }
+        if self.ti_active.is_some_and(|t| t.0 == id) {
+            self.ti_active = None;
+            self.im_deactivate();
+        }
         if self.focus.is_some_and(|f| f.client == id) {
             self.focus = None;
         }
@@ -908,6 +1002,9 @@ impl Wm {
                     5 => Obj::WmBase,
                     6 => Obj::DataManager,
                     7 => Obj::Subcompositor,
+                    8 => Obj::TextInputManager,
+                    9 => Obj::ImManager,
+                    10 => Obj::VkManager,
                     _ => {
                         eprintln!("aiwm: client {}: bind of unknown global {} (closing it)", cid, name);
                         c.dead = true;
@@ -1085,6 +1182,10 @@ impl Wm {
                 }
                 self.unmap(Win { client: cid, surface: sid });
                 self.close_popup(cid, sid);
+                if let Some(im) = self.im.as_mut().filter(|im| im.client == cid && im.popups.iter().any(|p| p.1 == sid)) {
+                    im.popups.retain(|p| p.1 != sid);
+                    self.mark_all();
+                }
             }
             (K::Surface, 1) => {
                 let b = m.uint();
@@ -1243,6 +1344,179 @@ impl Wm {
                 }
             }
             (K::Toplevel(_), _) => {}
+            // zwp_text_input_manager_v3: destroy (0)、get_text_input (1: id, seat)
+            (K::TextInputManager, 0) => self.destroy(cid, m.id),
+            (K::TextInputManager, _) => {
+                let tid = new_obj!(Obj::TextInput);
+                let _seat = m.uint();
+                c.text_inputs.insert(tid, TextInput::default());
+                // すでに作業中の窓なら、すぐ enter
+                if let Some(f) = self.focus.filter(|f| f.client == cid) {
+                    c.conn.send(tid, 0, &[Arg::O(f.surface)]);
+                    c.text_inputs.get_mut(&tid).unwrap().entered = Some(f.surface);
+                }
+            }
+            // zwp_text_input_v3: destroy (0)、enable (1)、disable (2)、set_surrounding_text (3)、set_text_change_cause (4)、
+            // set_content_type (5)、set_cursor_rectangle (6)、commit (7)。commit までのものは pending に
+            (K::TextInput, 0) => {
+                let id = m.id;
+                c.text_inputs.remove(&id);
+                self.destroy(cid, id);
+                if self.ti_active == Some((cid, id)) {
+                    self.ti_active = None;
+                    self.im_deactivate();
+                }
+            }
+            (K::TextInput, 7) => {
+                let id = m.id;
+                let Some(t) = c.text_inputs.get_mut(&id) else { return };
+                t.serial = t.serial.wrapping_add(1);
+                if let Some(e) = t.pending_enable.take() {
+                    t.enabled = e;
+                }
+                t.current = t.pending.clone();
+                self.ti_commit(cid, id);
+            }
+            (K::TextInput, op) => {
+                let Some(t) = c.text_inputs.get_mut(&m.id) else { return };
+                match op {
+                    // enable は、まえの set_* をみな忘れる
+                    1 => {
+                        t.pending_enable = Some(true);
+                        t.pending = TiState::default();
+                    }
+                    2 => t.pending_enable = Some(false),
+                    3 => t.pending.surrounding = Some((m.string(), m.uint(), m.uint())),
+                    4 => t.pending.cause = m.uint(),
+                    5 => t.pending.content = (m.uint(), m.uint()),
+                    6 => t.pending.rect = (m.int(), m.int(), m.int(), m.int()),
+                    _ => {}
+                }
+            }
+            // zwp_input_method_manager_v2: get_input_method (0: seat, id)、destroy (1)
+            (K::ImManager, 0) => {
+                let _seat = m.uint();
+                let nid = m.uint();
+                c.objs.insert(nid, Obj::InputMethod);
+                if self.im.is_some() {
+                    // 入力メソッドはひとつだけ (あとのものは使えない)
+                    c.conn.send(nid, 6, &[]);
+                    return;
+                }
+                self.im = Some(Im { client: cid, id: nid, grab: None, popups: vec![], active: false, commit: None, preedit: None, delete: (0, 0) });
+                // もう入力欄が enable されていれば、すぐつなぐ
+                if self.ti_active.is_some() {
+                    self.im_send_state(true);
+                }
+            }
+            (K::ImManager, _) => self.destroy(cid, m.id),
+            // zwp_input_method_v2: commit_string (0)、set_preedit_string (1)、delete_surrounding_text (2)、commit (3)、
+            // get_input_popup_surface (4)、grab_keyboard (5)、destroy (6)
+            (K::InputMethod, op) => {
+                let id = m.id;
+                let mine = self.im.as_ref().is_some_and(|im| im.client == cid && im.id == id);
+                match op {
+                    0 => {
+                        let t = m.string();
+                        if let Some(im) = self.im.as_mut().filter(|_| mine) {
+                            im.commit = Some(t);
+                        }
+                    }
+                    1 => {
+                        let p = (m.string(), m.int(), m.int());
+                        if let Some(im) = self.im.as_mut().filter(|_| mine) {
+                            im.preedit = Some(p);
+                        }
+                    }
+                    2 => {
+                        let d = (m.uint(), m.uint());
+                        if let Some(im) = self.im.as_mut().filter(|_| mine) {
+                            im.delete = d;
+                        }
+                    }
+                    3 if mine => self.im_commit(),
+                    4 => {
+                        let nid = m.uint();
+                        let sid = m.uint();
+                        c.objs.insert(nid, Obj::ImPopup(sid));
+                        if let Some(s) = c.surfaces.get_mut(&sid) {
+                            s.im_popup = true;
+                        }
+                        if let Some(im) = self.im.as_mut().filter(|_| mine) {
+                            im.popups.push((nid, sid));
+                        }
+                        self.im_popup_rect();
+                    }
+                    5 => {
+                        let nid = m.uint();
+                        c.objs.insert(nid, Obj::ImGrab);
+                        if !mine {
+                            return;
+                        }
+                        // つかんだキーボードの配列とくり返しと、いまの修飾キー
+                        let format = if self.keymap_size > 0 { 1 } else { 0 };
+                        c.conn.send(nid, 0, &[Arg::U(format), Arg::Fd(self.keymap_fd), Arg::U(self.keymap_size)]);
+                        c.conn.send(nid, 3, &[Arg::I(25), Arg::I(600)]);
+                        let (d, l) = self.mods.mask();
+                        let serial = self.next_serial();
+                        let c = self.clients.get_mut(&cid).unwrap();
+                        c.conn.send(nid, 2, &[Arg::U(serial), Arg::U(d), Arg::U(0), Arg::U(l), Arg::U(0)]);
+                        if let Some(im) = self.im.as_mut() {
+                            im.grab = Some(nid);
+                        }
+                    }
+                    6 => {
+                        self.destroy(cid, id);
+                        if mine {
+                            self.im = None;
+                            self.mark_all();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // zwp_input_popup_surface_v2: destroy (0)
+            (K::ImPopup(sid), _) => {
+                let id = m.id;
+                if let Some(s) = c.surfaces.get_mut(&sid) {
+                    s.im_popup = false;
+                }
+                self.destroy(cid, id);
+                if let Some(im) = self.im.as_mut().filter(|im| im.client == cid) {
+                    im.popups.retain(|p| p.0 != id);
+                }
+                self.mark_all();
+            }
+            // zwp_input_method_keyboard_grab_v2: release (0)
+            (K::ImGrab, _) => {
+                let id = m.id;
+                self.destroy(cid, id);
+                if let Some(im) = self.im.as_mut().filter(|im| im.client == cid && im.grab == Some(id)) {
+                    im.grab = None;
+                }
+            }
+            // zwp_virtual_keyboard_manager_v1: create_virtual_keyboard (0: seat, id)
+            (K::VkManager, _) => {
+                let _seat = m.uint();
+                let nid = m.uint();
+                c.objs.insert(nid, Obj::VirtualKeyboard);
+            }
+            // zwp_virtual_keyboard_v1: keymap (0)、key (1)、modifiers (2)、destroy (3)。キーは作業中の窓へ。
+            // 配列は aiwm のもの (入力メソッドはつかんだキーボードの配列をそのまま渡してくる) なので、送られたものは使わない
+            (K::VirtualKeyboard, 0) => {
+                if let Some(fd) = c.conn.take_fd() {
+                    unsafe { libc::close(fd) };
+                }
+            }
+            (K::VirtualKeyboard, 1) => {
+                let (time, key, state) = (m.uint(), m.uint(), m.uint());
+                self.focus_send(3, &[time, key, state]);
+            }
+            (K::VirtualKeyboard, 2) => {
+                let v = [m.uint(), m.uint(), m.uint(), m.uint()];
+                self.focus_send(4, &v);
+            }
+            (K::VirtualKeyboard, _) => self.destroy(cid, m.id),
             #[allow(unreachable_patterns)]
             _ => {
                 eprintln!("aiwm: client {}: unknown request {} on {}", cid, m.op, m.id);
@@ -1251,6 +1525,143 @@ impl Wm {
         if resend {
             self.relayout();
         }
+    }
+
+    // ---- 入力メソッド ----
+
+    /// 入力欄の commit: 作業中の窓の enable した入力欄なら入力メソッドにつなぎ (activate)、いまの中身を送る。
+    /// disable したらはなす (deactivate)
+    fn ti_commit(&mut self, cid: usize, id: u32) {
+        let Some(t) = self.clients.get(&cid).and_then(|c| c.text_inputs.get(&id)) else { return };
+        let here = t.enabled && t.entered.is_some() && self.focus.is_some_and(|f| f.client == cid && t.entered == Some(f.surface));
+        let was = self.ti_active == Some((cid, id));
+        if here {
+            if !was {
+                // ほかの入力欄がつないでいたら、そちらをはなしてから
+                if self.ti_active.is_some() {
+                    self.im_deactivate();
+                }
+                self.ti_active = Some((cid, id));
+            }
+            self.im_send_state(!was);
+            self.im_popup_rect();
+        } else if was {
+            self.ti_active = None;
+            self.im_deactivate();
+        }
+    }
+
+    /// 入力メソッドへ入力欄の中身 (surrounding_text、text_change_cause、content_type) と done。activate なら先に activate
+    fn im_send_state(&mut self, activate: bool) {
+        let Some((tc, tid)) = self.ti_active else { return };
+        let Some(st) = self.clients.get(&tc).and_then(|c| c.text_inputs.get(&tid)).map(|t| t.current.clone()) else { return };
+        let Some(im) = self.im.as_mut() else { return };
+        if activate {
+            im.active = true;
+        } else if !im.active {
+            return;
+        }
+        let Some(c) = self.clients.get_mut(&im.client) else { return };
+        if activate {
+            c.conn.send(im.id, 0, &[]);
+        }
+        if let Some((text, cursor, anchor)) = &st.surrounding {
+            c.conn.send(im.id, 2, &[Arg::S(text), Arg::U(*cursor), Arg::U(*anchor)]);
+        }
+        c.conn.send(im.id, 3, &[Arg::U(st.cause)]);
+        c.conn.send(im.id, 4, &[Arg::U(st.content.0), Arg::U(st.content.1)]);
+        c.conn.send(im.id, 5, &[]);
+    }
+
+    /// 入力メソッドを入力欄からはなす (deactivate と done)。候補の窓も消える
+    fn im_deactivate(&mut self) {
+        let Some(im) = self.im.as_mut() else { return };
+        if !std::mem::take(&mut im.active) {
+            return;
+        }
+        im.commit = None;
+        im.preedit = None;
+        im.delete = (0, 0);
+        if let Some(c) = self.clients.get_mut(&im.client) {
+            c.conn.send(im.id, 1, &[]);
+            c.conn.send(im.id, 5, &[]);
+        }
+        self.mark_all();
+    }
+
+    /// 入力メソッドの commit: ためたもの (下書き、確定した字、消すまわりの字) を入力欄へ送り、done (serial は入力欄の commit の数)
+    fn im_commit(&mut self) {
+        let Some(im) = self.im.as_mut() else { return };
+        let commit = im.commit.take();
+        let preedit = im.preedit.take();
+        let delete = std::mem::take(&mut im.delete);
+        if !im.active {
+            return;
+        }
+        let Some((tc, tid)) = self.ti_active else { return };
+        let Some(c) = self.clients.get_mut(&tc) else { return };
+        let Some(serial) = c.text_inputs.get(&tid).map(|t| t.serial) else { return };
+        if let Some((text, b, e)) = &preedit {
+            c.conn.send(tid, 2, &[Arg::S(text), Arg::I(*b), Arg::I(*e)]);
+        }
+        if let Some(text) = &commit {
+            c.conn.send(tid, 3, &[Arg::S(text)]);
+        }
+        if delete != (0, 0) {
+            c.conn.send(tid, 4, &[Arg::U(delete.0), Arg::U(delete.1)]);
+        }
+        c.conn.send(tid, 5, &[Arg::U(serial)]);
+    }
+
+    /// 候補の窓を出すところ: (入力メソッドのクライアント, surface, 画面の x, y) と、入力欄のカーソル (画面の四角)。
+    /// 入力欄のカーソルのすぐ下 (はみ出すなら上)
+    fn im_popup_place(&self) -> Option<(usize, u32, i32, i32, Rect)> {
+        let im = self.im.as_ref().filter(|im| im.active)?;
+        let (tc, tid) = self.ti_active?;
+        let f = self.focus.filter(|f| f.client == tc)?;
+        let t = self.clients.get(&tc)?.text_inputs.get(&tid)?;
+        let (rx, ry, rw, rh) = t.current.rect;
+        let (ox, oy) = self.surface_origin(f)?;
+        let cur = Rect { x: ox + rx, y: oy + ry, w: rw.max(1), h: rh.max(1) };
+        let ic = self.clients.get(&im.client)?;
+        let &(_, sid) = im.popups.iter().find(|p| ic.surfaces.get(&p.1).is_some_and(|s| s.iw > 0))?;
+        let s = &ic.surfaces[&sid];
+        let (pw, ph) = (s.iw as i32, s.ih as i32);
+        let mut y = cur.y + cur.h;
+        if y + ph > self.height() && cur.y - ph >= 0 {
+            y = cur.y - ph;
+        }
+        let x = cur.x.clamp(0, (self.width() - pw).max(0));
+        Some((im.client, sid, x, y.clamp(0, (self.height() - ph).max(0)), cur))
+    }
+
+    /// 候補の窓に、入力欄のカーソルがどこか (候補の窓から見た四角) を知らせる
+    fn im_popup_rect(&mut self) {
+        let Some((ic, _, x, y, cur)) = self.im_popup_place() else { return };
+        // 出ている候補の窓が動くかもしれない (前の場所も描きなおす)
+        self.mark_all();
+        let popups = self.im.as_ref().map(|im| im.popups.clone()).unwrap_or_default();
+        let Some(c) = self.clients.get_mut(&ic) else { return };
+        for (pid, _) in popups {
+            c.conn.send(pid, 0, &[Arg::I(cur.x - x), Arg::I(cur.y - y), Arg::I(cur.w), Arg::I(cur.h)]);
+        }
+    }
+
+    /// 仮想キーボードのキー (op 3: time, key, state) や修飾キー (op 4: depressed, latched, locked, group) を作業中の窓へ
+    fn focus_send(&mut self, op: u16, v: &[u32]) {
+        let Some(f) = self.focus else { return };
+        let serial = self.next_serial();
+        let Some(c) = self.clients.get_mut(&f.client) else { return };
+        let mut args = vec![Arg::U(serial)];
+        args.extend(v.iter().map(|&x| Arg::U(x)));
+        for k in c.keyboards.clone() {
+            c.conn.send(k, op, &args);
+        }
+    }
+
+    /// 入力メソッドがつかんでいるキーボード: (クライアント, zwp_input_method_keyboard_grab_v2)
+    fn im_grab(&self) -> Option<(usize, u32)> {
+        self.im.as_ref().and_then(|im| im.grab.map(|g| (im.client, g)))
     }
 
     /// クライアントが消したもの: delete_id を返す
@@ -1293,6 +1704,11 @@ impl Wm {
                 }
                 c.conn.send(bid, 0, &[]);
             }
+        }
+        if s.im_popup {
+            // 候補の窓: 出すところは入力欄のカーソルで決まる (render)
+            self.mark_all();
+            return;
         }
         let is_top = s.toplevel.is_some();
         let w = Win { client: cid, surface: sid };
@@ -1693,6 +2109,16 @@ impl Wm {
                 for k in c.keyboards.clone() {
                     c.conn.send(k, 2, &[Arg::U(serial), Arg::O(old.surface)]);
                 }
+                // 入力欄にも leave。入力メソッドはその入力欄からはなす
+                for (&tid, t) in c.text_inputs.iter_mut() {
+                    if let Some(sid) = t.entered.take() {
+                        c.conn.send(tid, 1, &[Arg::O(sid)]);
+                    }
+                }
+            }
+            if self.ti_active.is_some_and(|t| t.0 == old.client) {
+                self.ti_active = None;
+                self.im_deactivate();
             }
         }
         self.focus = w;
@@ -1702,6 +2128,10 @@ impl Wm {
                 for k in c.keyboards.clone() {
                     c.conn.send(k, 1, &[Arg::U(serial), Arg::O(new.surface), Arg::A(&[])]);
                     c.conn.send(k, 4, &[Arg::U(serial), Arg::U(d), Arg::U(0), Arg::U(l), Arg::U(0)]);
+                }
+                for (&tid, t) in c.text_inputs.iter_mut() {
+                    c.conn.send(tid, 0, &[Arg::O(new.surface)]);
+                    t.entered = Some(new.surface);
                 }
             }
         }
@@ -1805,7 +2235,13 @@ impl Wm {
         let pressed = value == 1;
         if self.mods.update(code, pressed) {
             let (d, l) = self.mods.mask();
-            if let Some(f) = self.focus {
+            if let Some((ic, g)) = self.im_grab() {
+                // 入力メソッドがつかんでいれば、修飾キーもそちらへ (窓へは入力メソッドが仮想キーボードで送る)
+                let serial = self.next_serial();
+                if let Some(c) = self.clients.get_mut(&ic) {
+                    c.conn.send(g, 2, &[Arg::U(serial), Arg::U(d), Arg::U(0), Arg::U(l), Arg::U(0)]);
+                }
+            } else if let Some(f) = self.focus {
                 let serial = self.next_serial();
                 if let Some(c) = self.clients.get_mut(&f.client) {
                     for k in c.keyboards.clone() {
@@ -1822,6 +2258,13 @@ impl Wm {
             }
         } else if let Some(i) = self.eaten.iter().position(|&k| k == code) {
             self.eaten.remove(i);
+            return;
+        }
+        if let Some((ic, g)) = self.im_grab() {
+            let serial = self.next_serial();
+            if let Some(c) = self.clients.get_mut(&ic) {
+                c.conn.send(g, 1, &[Arg::U(serial), Arg::U(wl::now_ms()), Arg::U(code as u32), Arg::U(pressed as u32)]);
+            }
             return;
         }
         if let Some(f) = self.focus {
@@ -2135,6 +2578,14 @@ impl Wm {
             let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
             let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
             draw_tree(px, stride, c, w.surface, ox, oy, clip, 0);
+        }
+        // 入力メソッドの候補の窓は、そのまた上に
+        if let Some((ic, sid, x, y, _)) = self.im_popup_place() {
+            if let Some(c) = self.clients.get(&ic) {
+                let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+                let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
+                draw_tree(px, stride, c, sid, x, y, clip, 0);
+            }
         }
         if self.ptr_shown && !self.fb.hw_cursor() {
             self.draw_cursor(y0, y1);

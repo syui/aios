@@ -4,6 +4,7 @@
   {"name":"aigpt","skip":"aios"},
   {"name":"aikernel","skip":"aios"},
   {"name":"ailog","skip":"aios"},
+  {"name":"aime","skip":"aios"},
   {"name":"aimg","skip":"aios"},
   {"name":"aimodel","skip":"aios"},
   {"name":"aiterm","skip":"aios"},

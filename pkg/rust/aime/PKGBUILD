@@ -1,0 +1,64 @@
+# aios (aarch64) 用。bin/mkpkg.sh pkg/rust/aime
+# aime: 日本語の入力メソッド (git.syui.ai の ai/me)。mozc の辞書のラティスを下書きにし、zenz (かな漢字変換の言語
+#   モデル。llama.cpp で動かす) で文脈ごとたしかめて変換する
+#   aime: 変換のサーバー (aime serve) と CLI (aime setup で辞書とモデルを ~/.cache/aime に取ってくる、aime convert ...)
+#   aime-wayland: Wayland の input-method-unstable-v2 のフロント (aiwm の config に exec aime-wayland)。キーを aime serve の
+#     入力セッションに送り、候補を zwp_input_popup_surface_v2 に描く。扱わないキーは virtual-keyboard-v1 で素通し。
+#     切りかえは 半角/全角 か ctrl+space。モード (あ / A) は ~/.cache/aime/mode
+#   llama.cpp (C++) は llama-cpp-sys-2 が cmake と Zig の c++ で作る。Linux では -lstdc++ をつなぐので、同じ Zig で作った
+#   libc++ と libc++abi を指す libstdc++.a (リンカのスクリプト) を置いて、静的なバイナリにする。libxkbcommon も静的に
+#   上流は Cargo.lock を持たない (.gitignore) ので、作るときの最新の版になる
+pkgname=aime
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Japanese input method: mozc dictionary lattice checked by the zenz language model, with a Wayland front end'
+arch=('aarch64')
+url='https://git.syui.ai/ai/me'
+license=('custom')
+# aime setup は curl で辞書 (mozc) とモデル (zenz) を取ってくる。候補の窓の日本語のフォントは fc-match で探す
+depends=('ca-certificates' 'curl')
+optdepends=('fontconfig: 候補の窓のフォントを探す (aifont が入っていればそれ)')
+makedepends=('git' 'rustup' 'cmake' 'clang')
+source=("git+https://git.syui.ai/ai/me")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd me
+  printf '0.2.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  . "$startdir/../cross.sh"
+  musl_zig
+  . "$startdir/../../c/zig.sh"
+  c_deps libxkbcommon
+  unset CPPFLAGS LDFLAGS PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
+  local zig_dir libc cxx=$srcdir/cxx
+  zig_dir=$(dirname "$(command -v zig)")
+  libc=$zig_dir/lib/libc/include
+  # Zig の libc++ と libc++abi: 自分だけのキャッシュで小さな C++ をリンクして、そこにできたものを使う
+  rm -rf "$cxx"
+  mkdir -p "$cxx"
+  printf '#include <string>\nint main() { return std::string("a").size() - 1; }\n' > "$cxx/probe.cpp"
+  ZIG_GLOBAL_CACHE_DIR=$cxx/cache zig c++ -target aarch64-linux-musl -O2 -fPIC -static -o "$cxx/probe" "$cxx/probe.cpp"
+  printf 'INPUT(%s %s)\n' "$(find "$cxx/cache" -name 'libc++.a' | head -1)" "$(find "$cxx/cache" -name 'libc++abi.a' | head -1)" \
+    > "$cxx/libstdc++.a"
+  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-L native=$cxx -L native=$SYSROOT/lib"
+  # cc (llama.cpp の C++ の包み) は clang (Zig) だと -lc++ をつなぐ。どちらも同じ libstdc++.a に
+  export CXXSTDLIB_aarch64_unknown_linux_musl=stdc++
+  # bindgen (このマシンの libclang) に musl のヘッダーを
+  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl="--target=aarch64-linux-musl -isystem $libc/aarch64-linux-musl -isystem $libc/generic-musl -isystem $libc/any-linux-any"
+  # cmake にクロスだと知らせる (Zig の c++ の包みは musl_zig が作った)
+  export CMAKE_SYSTEM_NAME=Linux CMAKE_SYSTEM_PROCESSOR=aarch64
+  cd me
+  musl_build -p aime -p aime-wayland
+}
+
+package() {
+  cd me
+  local b
+  for b in aime aime-wayland; do
+    install -Dm755 "target/aarch64-unknown-linux-musl/release/$b" "$pkgdir/usr/bin/$b"
+  done
+  install -Dm644 app/icons/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/aime.svg"
+}

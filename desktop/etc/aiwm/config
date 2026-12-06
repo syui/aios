@@ -85,3 +85,8 @@ bar {
 
 # 起動したときに動かすもの
 exec $term
+
+# 日本語入力 (ap -S aime fontconfig。はじめに一度 aime setup で辞書とモデルを ~/.cache/aime に取ってくる)。
+#   半角/全角 か ctrl+space で あ / A を切りかえ、space で変換、enter で確定 (aiterm や GTK の窓で)
+# exec aime serve
+# exec aime-wayland

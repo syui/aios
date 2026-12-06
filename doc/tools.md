@@ -1,7 +1,7 @@
-# aios の道具 (aios コマンド、設定、aibox、ローカルの AI、改造)
+# aios の道具 (aios コマンド、設定、aibox、ローカルの AI、日本語入力、改造)
 
 `aios` コマンド (状態を読む get と health、aiosd に頼む do、望む状態にそろえる apply、改造)、ssh の鍵、カーネルの値と
-aios tune、砂場 (aibox) と MCP のサーバー (`~/mcp`)、aios の中の LLM。しくみのぜんたいは doc/aios.md の「段階」。
+aios tune、砂場 (aibox) と MCP のサーバー (`~/mcp`)、aios の中の LLM、日本語入力 (aime)。しくみのぜんたいは doc/aios.md の「段階」。
 コードは user/src/bin/aios.rs、user/src/lib/state.rs (状態の木と見たて)、user/src/bin/aiosd.rs。Claude は aish-sys の
 ツール (`get`、`health`、`do`、`tune`) で同じことをする。
 
@@ -305,6 +305,25 @@ llama bench                                # この機械での速さ (prompt �
   `systemctl disable llama-server`
 - モデルを替えるときは `bin/gitea.sh model ai.gguf` でリリース `model` に置きなおす (`ai.gguf.sha256` もいっしょに。
   大きいものは Cloudflare で 502 になるので、サーバーの上で `GITEA_URL=http://127.0.0.1:3000` をつけて)。git には入れない
+
+## 日本語入力 (aime)
+
+`ap -S aime fontconfig` (git.syui.ai の ai/me)。mozc の辞書のラティスを下書きにして、zenz (かな漢字変換の言語モデル、
+llama.cpp) で文脈ごとたしかめて変換する。aime と aime-wayland は静的なバイナリ (llama.cpp の C++ は Zig の libc++)。
+
+- はじめに一度 `aime setup` で辞書 (122 万語の sysdict.bin) とモデル (zenz-v3.2-small、Q5_K_M) を `~/.cache/aime` に取って
+  くる (curl。あわせて 120 MB ほど)
+- aiwm の config に `exec aime serve` (変換のサーバー。`~/.cache/aime/aime.sock`) と `exec aime-wayland` (/etc/aiwm/config の
+  見本)。半角/全角 か ctrl+space で あ / A (モードは `~/.cache/aime/mode`)、space で変換と候補 (数字でえらぶ)、enter で確定。
+  切りかえのキーと `debug` は `~/.config/ai.syui.me/config.json`
+- aiwm は sway と同じ入力メソッドのしくみを持つ: クライアントの入力欄は text-input-v3、aime-wayland は input-method-v2 で
+  キーをつかむ (bindsym のあと)。下書きと確定した字は、作業中の窓の enable した入力欄へ。使わないキーは
+  virtual-keyboard-v1 で作業中の窓へ戻る。候補の窓 (input popup surface) は入力欄のカーソルのすぐ下 (はみ出すなら上) に。
+  作業中の窓を移ると、前の入力欄は leave で disable し、下書きは捨てる
+- aiterm は text-input-v3 の入力欄を持ち、下書きをカーソルのところに下線つきで描き、確定した字をシェルへ送る。GTK
+  (firefox) も text-input-v3 を使う
+- 候補の窓のフォントは `fc-match 'sans-serif:lang=ja'` で探す (fontconfig の道具。aifont が見つかる)。なければ候補の窓は
+  出ず、下書きだけ
 
 ## 改造 (aios src / build / install)
 

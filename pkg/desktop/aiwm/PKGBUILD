@@ -17,7 +17,8 @@ license=('MIT')
 depends=('base' 'aikernel' 'aifont' 'aiterm')
 optdepends=('alsa-utils: 音を鳴らす (aplay、speaker-test)'
             'mesa: Vulkan / OpenGL を CPU で (lavapipe、llvmpipe)。vulkan-loader と'
-            'xkeyboard-config: winit などの Wayland の窓のキーボード (libxkbcommon)')
+            'xkeyboard-config: winit などの Wayland の窓のキーボード (libxkbcommon)'
+            'aime: 日本語入力 (aime-wayland。/etc/aiwm/config の exec aime serve と exec aime-wayland)')
 makedepends=('rustup')
 provides=('desktop')
 conflicts=('desktop' 'aisplash')

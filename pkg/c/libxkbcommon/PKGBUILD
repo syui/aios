@@ -1,10 +1,11 @@
 # libxkbcommon: キーボードのキーマップ (xkb) を読み、キーを文字や keysym にするライブラリ
-#   Wayland のアプリは、コンポジタ (aiwm) が渡すキーマップをこれで読む。共有ライブラリ (/opt/c/lib)
+#   Wayland のアプリは、コンポジタ (aiwm) が渡すキーマップをこれで読む。共有ライブラリ (/opt/c/lib)。静的なもの (.a) も
+#   置く (Rust の静的なバイナリ (aime-wayland) が c_deps でつなぐ)
 #   キーマップの名前から組み立てる (xkeyboard-config) ことはせず、渡された文字列から読むのに使う
 # ビルドには meson と ninja と bison が要る
 pkgname=libxkbcommon
 pkgver=1.13.2
-pkgrel=4
+pkgrel=5
 pkgdesc='Keymap handling library for toolkits and window systems (shared, for aios)'
 arch=('aarch64')
 url='https://xkbcommon.org/'
@@ -44,7 +45,7 @@ INI
   cd libxkbcommon
   # 前のビルドの build/ があると、meson は見つけたもの (icu-uc) を覚えたままにする
   rm -rf build
-  meson setup build --wrap-mode=nofallback --cross-file "$srcdir/cross.ini" --prefix="$PREFIX" --libdir=lib \
+  meson setup build --wrap-mode=nofallback --cross-file "$srcdir/cross.ini" --prefix="$PREFIX" --libdir=lib -Ddefault_library=both \
     -Denable-x11=false -Denable-wayland=false -Denable-docs=false -Denable-xkbregistry=false \
     -Denable-tools=false -Denable-bash-completion=false -Dxkb-config-root=/usr/share/X11/xkb
   ninja -C build

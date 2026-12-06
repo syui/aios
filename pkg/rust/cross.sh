@@ -52,13 +52,14 @@ musl_zig() {
   zig_env || return 1
   unset CC CXX AR RANLIB CFLAGS CXXFLAGS LDFLAGS
   # cc-rs が付ける --target=aarch64-unknown-linux-musl (Rust の名前) は Zig に通じないので外す。
-  # Zig は -O のないものに UBSan を入れる (__ubsan_handle_* は Rust のリンクにはない) ので切る
+  # Zig は -O のないものに UBSan を入れる (__ubsan_handle_* は Rust のリンクにはない) ので切る。
+  # -march=armv8-a (llama.cpp の ggml が付ける) は Zig に通じないので、同じ意味の -mcpu=generic に
   for t in cc c++; do
     cat > "$srcdir/zig-$t" <<ZIG
 #!/bin/sh
 for a; do
   shift
-  case \$a in --target=*) ;; *) set -- "\$@" "\$a" ;; esac
+  case \$a in --target=*) ;; -march=armv8-a) set -- "\$@" -mcpu=generic ;; *) set -- "\$@" "\$a" ;; esac
 done
 exec zig $t -target aarch64-linux-musl -fno-sanitize=undefined "\$@"
 ZIG

@@ -1,6 +1,8 @@
 // aiterm: aios の端末 (Wayland のクライアント)
 //   疑似端末 (/dev/ptmx) でシェル ($SHELL、なければ /bin/aish) を動かし、
-//   その出力を aifont で窓に描く。キーは evdev の番号から文字にして送る (配列は XKB_DEFAULT_LAYOUT)
+//   その出力を aifont で窓に描く。キーは evdev の番号から文字にして送る (配列は XKB_DEFAULT_LAYOUT)。
+//   日本語は入力メソッド (aime-wayland など) から text-input-v3 で受けとる: 下書き (preedit) はカーソルのところに
+//   下線つきで描き、確定した字をシェルへ送る
 //   aiterm [-e コマンド...]
 #[path = "../lib/glyph.rs"]
 mod glyph;
@@ -50,6 +52,15 @@ struct App {
     shm_global: u32,
     seat: u32,
     wm_base: u32,
+    /// zwp_text_input_manager_v3 と、その入力欄 (zwp_text_input_v3)
+    ti_manager: u32,
+    text_input: u32,
+    /// enable を送った (入力欄の enter のあと) と、最後に送ったカーソルの四角
+    ti_enabled: bool,
+    ti_rect: (i32, i32, i32, i32),
+    /// 入力メソッドの下書きと、done までためるもの (下書き、確定した字)
+    preedit: String,
+    ti_pending: (String, String),
     // 窓
     surface: u32,
     xdg: u32,
@@ -123,6 +134,12 @@ fn main() {
         shm_global: 0,
         seat: 0,
         wm_base: 0,
+        ti_manager: 0,
+        text_input: 0,
+        ti_enabled: false,
+        ti_rect: (0, 0, 0, 0),
+        preedit: String::new(),
+        ti_pending: (String::new(), String::new()),
         surface: 0,
         xdg: 0,
         toplevel: 0,
@@ -184,6 +201,7 @@ impl App {
                 "wl_shm" => 1,
                 "wl_seat" => 5,
                 "xdg_wm_base" => 2,
+                "zwp_text_input_manager_v3" => 1,
                 _ => continue,
             };
             let id = self.new_id();
@@ -192,6 +210,7 @@ impl App {
                 "wl_compositor" => self.compositor = id,
                 "wl_shm" => self.shm_global = id,
                 "wl_seat" => self.seat = id,
+                "zwp_text_input_manager_v3" => self.ti_manager = id,
                 _ => self.wm_base = id,
             }
         }
@@ -213,6 +232,10 @@ impl App {
             // マウスのホイールでスクロールバック
             self.pointer = self.new_id();
             self.conn.send(self.seat, 0, &[Arg::O(self.pointer)]);
+            if self.ti_manager != 0 {
+                self.text_input = self.new_id();
+                self.conn.send(self.ti_manager, 1, &[Arg::O(self.text_input), Arg::O(self.seat)]);
+            }
         }
         self.conn.send(self.surface, 6, &[]);
         let _ = self.conn.flush();
@@ -384,6 +407,7 @@ impl App {
                 }
             }
             self.draw();
+            self.update_cursor_rect();
             if self.conn.flush().is_err() {
                 break;
             }
@@ -431,6 +455,8 @@ impl App {
             // release: 写してもらったのでまた使える
         } else if id == self.keyboard {
             self.keyboard_event(m);
+        } else if id == self.text_input && id != 0 {
+            self.text_input_event(m);
         } else if id == self.pointer && m.op == 4 {
             // wl_pointer.axis (時刻, 軸, 値)。縦 (0) だけ。1 段 (10) で 3 行、負は上へ
             let (_time, axis, v) = (m.uint(), m.uint(), m.fixed());
@@ -474,6 +500,70 @@ impl App {
                 self.mods.caps = locked & keys::MOD_LOCK != 0;
             }
             _ => {}
+        }
+    }
+
+    /// 入力欄 (zwp_text_input_v3) のイベント: enter で enable (端末の欄)、leave で disable。
+    /// preedit_string と commit_string は done で決まる
+    fn text_input_event(&mut self, mut m: wl::Msg) {
+        let ti = self.text_input;
+        match m.op {
+            0 => {
+                self.conn.send(ti, 1, &[]);
+                // content_type: hint none、purpose terminal (13)
+                self.conn.send(ti, 5, &[Arg::U(0), Arg::U(13)]);
+                self.ti_enabled = true;
+                self.ti_rect = self.cursor_rect();
+                let r = self.ti_rect;
+                self.conn.send(ti, 6, &[Arg::I(r.0), Arg::I(r.1), Arg::I(r.2), Arg::I(r.3)]);
+                self.conn.send(ti, 7, &[]);
+            }
+            1 => {
+                self.conn.send(ti, 2, &[]);
+                self.conn.send(ti, 7, &[]);
+                self.ti_enabled = false;
+                self.set_preedit(String::new());
+            }
+            2 => self.ti_pending.0 = m.string(),
+            3 => self.ti_pending.1 = m.string(),
+            5 => {
+                let (preedit, commit) = std::mem::take(&mut self.ti_pending);
+                if !commit.is_empty() && !self.held {
+                    if self.term.view > 0 {
+                        self.term.scroll_view(-(self.term.view as isize));
+                    }
+                    self.write_pty(commit.as_bytes());
+                }
+                self.set_preedit(preedit);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_preedit(&mut self, p: String) {
+        if p != self.preedit {
+            self.preedit = p;
+            if self.term.cy < self.term.rows {
+                self.term.dirty[self.term.cy] = true;
+            }
+        }
+    }
+
+    /// カーソルの升目 (窓の中の四角)
+    fn cursor_rect(&self) -> (i32, i32, i32, i32) {
+        ((PAD + self.term.cx * self.cell_w) as i32, (PAD + self.term.cy * self.cell_h) as i32, self.cell_w as i32, self.cell_h as i32)
+    }
+
+    /// カーソルが動いたら入力欄の四角を送りなおす (入力メソッドが候補をそのすぐ下に出す)
+    fn update_cursor_rect(&mut self) {
+        if !self.ti_enabled {
+            return;
+        }
+        let r = self.cursor_rect();
+        if r != self.ti_rect {
+            self.ti_rect = r;
+            self.conn.send(self.text_input, 6, &[Arg::I(r.0), Arg::I(r.1), Arg::I(r.2), Arg::I(r.3)]);
+            self.conn.send(self.text_input, 7, &[]);
         }
     }
 
@@ -704,6 +794,41 @@ impl App {
                 if cell.ul {
                     let y = y0 + ch - 2;
                     px[y * w + x0..y * w + x0 + cw].fill(fg);
+                }
+            }
+            // 入力メソッドの下書き: カーソルのところから、下線をつけて重ねる (行の端で切る)
+            if row == self.term.cy && self.term.view == 0 && !self.preedit.is_empty() {
+                let mut col = self.term.cx;
+                for c in self.preedit.clone().chars() {
+                    let n = term::char_width(c).max(1);
+                    if col + n > self.term.cols {
+                        break;
+                    }
+                    let (x0, cw) = (PAD + col * self.cell_w, self.cell_w * n);
+                    for y in y0..y0 + ch {
+                        px[y * w + x0..y * w + x0 + cw].fill(term::BG);
+                    }
+                    let base = y0 as i32 + self.ascent;
+                    let g = self.glyph(c, false);
+                    let (gx, gy) = (x0 as i32 + g.left, base - g.top);
+                    for yy in 0..g.h {
+                        let y = gy + yy as i32;
+                        if y < y0 as i32 || y >= (y0 + ch) as i32 {
+                            continue;
+                        }
+                        for xx in 0..g.w {
+                            let x = gx + xx as i32;
+                            let a = g.alpha[yy * g.w + xx] as u32;
+                            if x < 0 || x as usize >= w || a == 0 {
+                                continue;
+                            }
+                            let p = &mut px[y as usize * w + x as usize];
+                            *p = mix(term::FG, *p, a);
+                        }
+                    }
+                    let y = y0 + ch - 2;
+                    px[y * w + x0..y * w + x0 + cw].fill(CURSOR);
+                    col += n;
                 }
             }
         }

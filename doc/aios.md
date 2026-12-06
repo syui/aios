@@ -71,7 +71,7 @@ AI (Claude の aish、アイ) が aios をつかみ、自分で次の仕事を�
 | ファイル | なにが書いてあるか |
 |---|---|
 | doc/aios.md | ここ (入口): 段階、AI が把握して直しつづけるしくみ、JSON の役目、doc の書きかた |
-| doc/tools.md | aios コマンド (状態の木、操作、設定ファイル /etc/aios.json)、ssh、カーネルの値 (sysctl と aios tune)、砂場 (aibox) と MCP (~/mcp)、ローカルの AI、改造 |
+| doc/tools.md | aios コマンド (状態の木、操作、設定ファイル /etc/aios.json)、ssh、カーネルの値 (sysctl と aios tune)、砂場 (aibox) と MCP (~/mcp)、ローカルの AI、日本語入力 (aime と aiwm の入力メソッド)、改造 |
 | doc/pkg.md | パッケージの手入れ (aish-pkg): ツール、作りなおしの見はり、CVE、毎日の見はり、ほかのものが前提にするライブラリ |
 | doc/image.md | container image (ap image)、docker/、gitea、atproto (bluesky-social)、chat と courier、aibox --image |
 | doc/kernel.md | カーネルの地図 (kernel/kernel.json)、だれが守るか (cell.rs)、カーネルの砂場 (aios.off=)、ヒープ、cgroup v2 |
