@@ -902,6 +902,17 @@ pub fn fsync(fd: u64, fs: bool, datasync: bool) -> R {
             return Err(crate::why::inval());
         }
     }
+    // syncfs は、そのファイルシステムの FUSE の MAP_SHARED で書いたページも (眠って WRITE。しくじればそのエラー: Linux の
+    // s_wb_err)
+    if fs {
+        let id = match &f.borrow().kind {
+            Kind::Inode(i, _) => Some(i.id().0),
+            _ => None,
+        };
+        if let Some(id) = id {
+            crate::vm::write_back_sleepy(Some(id), None)?;
+        }
+    }
     // syncfs も同じ (Linux の f_sb_err は 1 度だけ)。fsync と fdatasync はファイルごとにも (FUSE の FSYNC)
     sync_file(&f, (!fs).then_some(datasync)).map(|_| 0)
 }

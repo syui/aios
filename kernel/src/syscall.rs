@@ -602,7 +602,8 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         PWRITEV2 => sysfile::pwritev2(a[0], a[1] as usize, a[2] as usize, a[3] as i64, a[5] as u32),
         STATX => sysfile::statx(int(a[0]), a[1] as usize, a[2], a[3] as u32, a[4] as usize),
         SYNC => {
-            // sync(2) は void: しくじっても 0
+            // sync(2) は void: しくじっても 0。FUSE の MAP_SHARED で書いたページも (眠って WRITE)
+            let _ = crate::vm::write_back_sleepy(None, None);
             let _ = crate::vfs::sync_all_wait();
             Ok(0)
         }

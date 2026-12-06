@@ -165,6 +165,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `fs.suid_dumpable` | euid や egid を変えたプロセスの dumpable (0、1、2。既定 0: doc/syscall.md の「dumpable と /proc/PID の持ち主」) |
 | `vm.drop_caches` | 書くだけ (root も読めない)。1 はページのキャッシュ (ext4 のブロックのキャッシュの、だれも写していない書き出しの済んだもの、FUSE の読んだページ)、2 は使われていない名前と inode の覚え (FUSE。サーバーに FORGET が返る)、3 は両方。書くたびに kmsg に「COMM (PID): drop_caches: N」(4 を書くと以後は出さない) |
 | `vm.min_free_kbytes` | 空きがこれを割ったら swap へ回収する (その 4 倍になるまで) |
+| `vm.dirty_expire_centisecs` `vm.dirty_writeback_centisecs` | FUSE の MAP_SHARED で書いたページを、書きはじめてから dirty_expire_centisecs (既定 3000) をすぎたら、dirty_writeback_centisecs (既定 500。0 なら書かない) ごとに書き出す。dirty_writeback_centisecs を 0 でないちがう値にすると、すぐにみな書く (Linux と同じ)。ext4 は 5 秒ごと (これらは見ない) |
 
 ```sh
 sysctl -a                                  # ぜんぶ

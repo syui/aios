@@ -1013,6 +1013,29 @@ static void ewait_show(const char *what, int ep, int ms) {
     printf("\n");
 }
 
+// /proc/sys の値 (終わりの改行なし)
+static void sysctl_get(const char *name, char *v, size_t n) {
+    char p[128];
+    snprintf(p, sizeof p, "/proc/sys/%s", name);
+    FILE *f = fopen(p, "r");
+    v[0] = 0;
+    if (f) {
+        if (fgets(v, n, f))
+            v[strcspn(v, "\n")] = 0;
+        fclose(f);
+    }
+}
+
+static void sysctl_set(const char *name, const char *v) {
+    char p[128];
+    snprintf(p, sizeof p, "/proc/sys/%s", name);
+    int f = open(p, O_WRONLY);
+    if (f < 0 || write(f, v, strlen(v)) < 0)
+        printf("set %s: %s\n", name, err(-1));
+    if (f >= 0)
+        close(f);
+}
+
 // ---- fusectl ----
 static char ctlmnt[320];
 // つながり A と B のディレクトリの名前 (マウントのデバイスの番号。マシンごとにちがうので A と B と出す)
@@ -1387,6 +1410,34 @@ int main(int argc, char **argv) {
             show();
             printf("fdatasync: %s\n", err(fdatasync(c)));
             show();
+            // sync(2) と syncfs も書き出す (FSYNC は送らない。SYNCFS は virtiofs だけ)
+            p[4] = 's';
+            sync();
+            printf("sync: done\n");
+            show();
+            p[5] = 'S';
+            printf("syncfs: %s\n", err(syncfs(c)));
+            show();
+            printf("syncfs clean: %s\n", err(syncfs(c)));
+            show();
+            // ときどきの書き出し: dirty_writeback_centisecs ごとに、書きはじめてから dirty_expire_centisecs をすぎたもの
+            // (書く前に変える: dirty_writeback_centisecs を変えると、書いたものをみなすぐに書く)
+            char oe[32], ow[32];
+            sysctl_get("vm/dirty_expire_centisecs", oe, sizeof oe);
+            sysctl_get("vm/dirty_writeback_centisecs", ow, sizeof ow);
+            printf("dirty_expire_centisecs %s, dirty_writeback_centisecs %s\n", oe, ow);
+            sysctl_set("vm/dirty_expire_centisecs", "100");
+            sysctl_set("vm/dirty_writeback_centisecs", "50");
+            int before = sh->n;
+            p[4] = 'e';
+            usleep(300000);
+            printf("written in 0.3 s: %s\n", sh->n != before ? "yes" : "no");
+            for (int i = 0; i < 100 && sh->n == before; i++)
+                usleep(50000);
+            printf("written in 5 s: %s\n", sh->n != before ? "yes" : "no");
+            show();
+            sysctl_set("vm/dirty_writeback_centisecs", ow);
+            sysctl_set("vm/dirty_expire_centisecs", oe);
             // 書いたまま閉じる: FLUSH の前に書き出す
             p[3] = 'Q';
             printf("close fd: %s\n", err(close(c)));

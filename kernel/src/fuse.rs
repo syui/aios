@@ -30,11 +30,13 @@
 //   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
 //   (Node::permission)
 // - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)。umount -f (MNT_FORCE) は外せるかを見る前に切る
+// - MAP_SHARED で書いたページは、sync(2) と syncfs でも書き出し (FSYNC は送らない)、書き出しのスレッド (writeback) が
+//   vm.dirty_writeback_centisecs ごとに、dirty_expire_centisecs より前に書きはじめたファイルのものを書く
 // - fusectl (mount -t fusectl、/sys/fs/fuse/connections): つながりごとに waiting、abort、max_background、
 //   congestion_threshold (下の「fusectl」)
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (WRITEBACK_CACHE、POSIX_ACL、SPLICE、
-// passthrough ... はなし)。MAP_SHARED で書いたページは、ときどきの書き出しと sync(2) では書かない。INVAL_INODE は写した
-// (mmap) ページは捨てない
+// passthrough ... はなし)。MAP_SHARED で書いたページは 1 ページずつ WRITE (Linux は続いたものをまとめる)。INVAL_INODE は
+// 写した (mmap) ページは捨てない
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -1317,6 +1319,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
         return c.root().map(|r| r as InodeRef).ok_or(-ENOTCONN);
     }
     let fs = vfs::new_fs_id();
+    start_writeback();
     let conn = Rc::new(Conn {
         fs,
         st: RefCell::new(St {
@@ -3009,5 +3012,70 @@ impl Inode for CtlInode {
     }
     fn statfs(&self) -> [u8; 120] {
         crate::tmpfs::statfs_bytes(FUSECTL_MAGIC, 4096, 0, 0, 0, 0)
+    }
+}
+
+// ---- ときどきの書き出し (Linux の writeback の kupdate) ----
+//
+// MAP_SHARED で書いたページ (vm の読んだ写し) は書くのに眠る (WRITE の答えを待つ) ので、vfs の書き出しのスレッド
+// (flusher: ext4 を 5 秒ごとに) ではなく、FUSE のためのスレッドで書く (答えないサーバーを待っても ext4 の書き出しは
+// 止まらない)。はじめての FUSE のマウントで作る。vm.dirty_writeback_centisecs ごとに起き、vm.dirty_expire_centisecs
+// より前に書きはじめたページのあるファイルを書く (vm::write_back_sleepy)。dirty_writeback_centisecs を 0 でない
+// ちがう値にしたら、すぐに古くないものもみな (Linux の dirty_writeback_centisecs_handler の wakeup_flusher_threads)
+
+struct Writeback {
+    pid: u32,
+    /// 古くなくても、書いたものをみな
+    all: bool,
+}
+
+static WRITEBACK: crate::cell::Bkl<Writeback> = crate::cell::Bkl::new(Writeback { pid: 0, all: false });
+
+fn writeback_chan() -> usize {
+    &WRITEBACK as *const _ as usize
+}
+
+fn start_writeback() {
+    let w = WRITEBACK.get();
+    if w.pid == 0 {
+        match crate::proc::kthread(b"fuse-writeback", writeback) {
+            Some(pid) => w.pid = pid,
+            None => println!("fuse: no writeback thread (pages written through MAP_SHARED go out at msync, fsync, close, sync)"),
+        }
+    }
+}
+
+/// 書き出しのスレッドを起こす (all なら古くないものもみな)。sysctl の vm.dirty_writeback_centisecs から
+pub fn wake_writeback(all: bool) {
+    let w = WRITEBACK.get();
+    if w.pid != 0 {
+        w.all |= all;
+        crate::proc::wakeup(writeback_chan());
+    }
+}
+
+extern "C" fn writeback() -> ! {
+    use crate::timer::{HZ, ticks};
+    use core::sync::atomic::Ordering::Relaxed;
+    loop {
+        let all = core::mem::take(&mut WRITEBACK.get().all);
+        let every = crate::vm::DIRTY_WRITEBACK.load(Relaxed) as u64;
+        // 1 回ぶんの、大きなロックを持っていた時間を /proc/bkl の (kernel thread) に (vfs の flusher と同じ)
+        let t0 = crate::smp::timed_now();
+        crate::smp::seg_begin(&crate::smp::Cause::Kthread, t0);
+        let sw = crate::smp::SWITCHES.load(Relaxed);
+        if all {
+            let _ = crate::vm::write_back_sleepy(None, None);
+        } else if every != 0 {
+            let expire = crate::vm::DIRTY_EXPIRE.load(Relaxed) as u64 * HZ / 100;
+            let _ = crate::vm::write_back_sleepy(None, Some(ticks().saturating_sub(expire)));
+        }
+        let slept = crate::smp::SWITCHES.load(Relaxed) != sw;
+        let t1 = crate::smp::timed_now();
+        crate::smp::account(crate::smp::Cause::Kthread, t1.saturating_sub(t0), slept, t1);
+        if !WRITEBACK.get().all {
+            let wait = if every == 0 { 60 * HZ } else { (every * HZ / 100).max(1) };
+            let _ = crate::proc::sleep_until(writeback_chan(), ticks() + wait);
+        }
     }
 }

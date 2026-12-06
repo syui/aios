@@ -244,7 +244,13 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   Linux の fuse_writepages。大きさはファイルの終わりまで: Inode::write_page)。書き出したページは書きこみ禁止にもどす
   (つぎの書きこみでまたフォルト: Linux の page_mkclean)。msync(MS_SYNC) は書き出してから FSYNC (fsync_flags 1)、fsync は
   FSYNC 0、fdatasync は FSYNC 1 (Inode::fsync_file)。MS_ASYNC は何もしない (Linux も)。read / write は写しと同じページを
-  見る (書き出す前の写しの書きこみも read で見え、write はすぐ写しに)
+  見る (書き出す前の写しの書きこみも read で見え、write はすぐ写しに)。sync(2) と syncfs も書き出す (FSYNC は送らない。
+  SYNCFS は Linux も virtiofs だけ。syncfs は書けなければそのエラー: vm::write_back_sleepy)。ときどきの書き出し (Linux の
+  writeback の kupdate) は FUSE の書き出しのスレッド (fuse-writeback。はじめてのマウントで作る。答えないサーバーを待っても
+  ext4 の書き出しは止まらない) が、vm.dirty_writeback_centisecs (既定 500) ごとに、書きはじめてから
+  vm.dirty_expire_centisecs (既定 3000) をすぎたページのあるファイルの書いたページをみな書く (Linux の inode の
+  dirtied_when)。dirty_writeback_centisecs を 0 でないちがう値にすると、すぐにみな書く (0 なら書かない)。切れたつながりの
+  ページは、書けなくても書いていない印をもどさない
 - 許し: allow_other がなければ、uid / gid がみなマウントした人のものでないプロセスは EACCES。default_permissions がなければ
   mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。許しを見るとき (Inode::permission) は覚えた属性が古ければ
   GETATTR で聞きなおし、default_permissions で EACCES ならまだ聞きなおしていなければもう 1 度 (Linux の fuse_permission)
@@ -280,9 +286,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   ちがい: ファイルの位置は動かせて write でも進む (Linux は nonseekable_open で lseek と pread / pwrite が ESPIPE、write では
   位置が進まないので同じ口で何度も書ける)、chmod と chown は EPERM (Linux は inode に残る)。max_background と
   congestion_threshold は覚えるだけ (aios はうしろの要求をためない)
-- ないもの: WRITEBACK_CACHE、POSIX_ACL、fuseblk。MAP_SHARED で書いたページは、
-  ときどきの書き出しと sync(2) では書かない (眠る要求を、表を借りたまま送れないので: 上の msync、fsync、close、外すときだけ)。
-  のこりは doc/todo.json の fuse
+- ないもの: WRITEBACK_CACHE、POSIX_ACL、fuseblk。MAP_SHARED で書いたページは 1 ページずつ WRITE (Linux は続いたページを
+  max_pages まで 1 つにまとめる)。のこりは doc/todo.json の fuse
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは

@@ -81,7 +81,15 @@ struct Cached {
     /// ファイルシステムのページでなく、読んだ写し (ページで持たないもの)。書き戻しは write_at で
     own: bool,
     ino: InodeRef,
+    /// 書きはじめた時 (tick: dirty になったとき。ときどきの書き出しが DIRTY_EXPIRE とくらべる)
+    dirtied: u64,
 }
+
+/// 書きはじめてからこれ (1/100 秒) をすぎたページを、ときどきの書き出しが書く (Linux の vm.dirty_expire_centisecs。
+/// aios では FUSE の写しのページだけ: ほかは vfs の書き出しのスレッドが 5 秒ごとに)
+pub static DIRTY_EXPIRE: AtomicUsize = AtomicUsize::new(3000);
+/// ときどきの書き出しの間 (1/100 秒。0 なら書かない: Linux の vm.dirty_writeback_centisecs)
+pub static DIRTY_WRITEBACK: AtomicUsize = AtomicUsize::new(500);
 
 /// 表も 1 つ参照を持つ。だれも写さなくなったら (参照が表とファイルシステムとページキャッシュだけになったら) 書き戻して捨てる
 static SHARED_FILE: Bkl<BTreeMap<FileKey, Cached>> = Bkl::new(BTreeMap::new());
@@ -176,8 +184,13 @@ fn run_jobs(jobs: Vec<WriteJob>) -> Result<(), i64> {
         let (key, page) = (j.key, j.page);
         if let Err(e) = j.run() {
             err.get_or_insert(e);
+            // 切れた FUSE (ENOTCONN、ECONNABORTED) はもう書けないので、印をもどさない
+            if e == -107 || e == -103 {
+                continue;
+            }
             if let Some(c) = shared_file().get_mut(&key).filter(|c| c.page == page) {
                 c.dirty = true;
+                c.dirtied = crate::timer::ticks();
             }
         }
     }
@@ -188,6 +201,26 @@ fn run_jobs(jobs: Vec<WriteJob>) -> Result<(), i64> {
 /// fsync の前)
 pub fn write_back_file(id: (usize, u64)) -> Result<(), i64> {
     run_jobs(take_dirty(id, 0, usize::MAX))
+}
+
+/// 書くのに眠るもの (FUSE の読んだ写し) の、写しで書いたページを書き出す (sync(2)、syncfs、ときどきの書き出し: Linux の
+/// writeback。sync_shared は眠れないので書かない)。fs があればそのファイルシステムだけ。older があれば、その tick までに
+/// 書きはじめたページのあるファイルだけ (Linux の inode の dirtied_when: ファイルのどれかが古ければ、そのファイルのものを
+/// みな)。眠るので、表を借りたまま呼ばないこと
+pub fn write_back_sleepy(fs: Option<usize>, older: Option<u64>) -> Result<(), i64> {
+    let mut ids = alloc::collections::BTreeSet::new();
+    for (k, c) in shared_file().iter() {
+        if c.dirty && c.own && c.ino.sleeps() && fs.is_none_or(|f| k.0 == f) && older.is_none_or(|t| c.dirtied <= t) {
+            ids.insert((k.0, k.1));
+        }
+    }
+    let mut err = None;
+    for id in ids {
+        if let Err(e) = write_back_file(id) {
+            err.get_or_insert(e);
+        }
+    }
+    err.map_or(Ok(()), Err)
 }
 
 /// msync の前半 (PageTable::msync) が集めたもの: 書き出す (ファイル, はじめのページ, 終わりのページ)、fsync するファイル
@@ -1127,7 +1160,7 @@ fn hole_page(ino: &InodeRef, foff: usize, exec: bool) -> Option<*mut u8> {
         Some(c) => c.page,
         None => {
             let page = kalloc::alloc()?;
-            shared_file().insert(key, Cached { page, dirty: false, hole: true, own: false, ino: ino.clone() });
+            shared_file().insert(key, Cached { page, dirty: false, hole: true, own: false, ino: ino.clone(), dirtied: 0 });
             page
         }
     };
@@ -1171,7 +1204,7 @@ fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, exec: bool) -> Result
         sync_icache(page as usize, PGSIZE);
     }
     kalloc::get(page);
-    shared_file().insert(*key, Cached { page, dirty: false, hole, own, ino: ino.clone() });
+    shared_file().insert(*key, Cached { page, dirty: false, hole, own, ino: ino.clone(), dirtied: 0 });
     Ok(page)
 }
 
@@ -1187,7 +1220,8 @@ pub fn shared_stats() -> (usize, usize) {
 }
 
 /// 書いたページをファイルに書き戻す (sync)。印はそのまま (まだ書けるように写っているかもしれない)。書くのに眠るもの
-/// (FUSE) はしない (ここは眠れないところからも呼ばれる。msync、fsync、close、munmap で書く)
+/// (FUSE) はしない (ここは眠れないところからも呼ばれる。msync、fsync、close、munmap、sync(2)、syncfs、ときどきの
+/// 書き出しで write_back_sleepy が書く)
 pub fn sync_shared() {
     let jobs: Vec<WriteJob> = shared_file().iter().filter(|(_, c)| c.dirty && !(c.own && c.ino.sleeps())).filter_map(|(k, c)| WriteJob::of(k, c)).collect();
     for j in jobs {
@@ -2466,6 +2500,7 @@ impl PageTable {
                             unsafe { *pte = make_pte(*pte & PTE_ADDR, ro(prot), false) };
                         } else if !c.dirty {
                             c.dirty = true;
+                            c.dirtied = crate::timer::ticks();
                             if !c.own {
                                 let _ = ino.page_written(foff, true);
                             }
@@ -3109,7 +3144,7 @@ impl PageTable {
                         sync_icache(page as usize, PGSIZE);
                     }
                     kalloc::get(page);
-                    shared_file().insert(key, Cached { page, dirty: false, hole: false, own: false, ino: ino.clone() });
+                    shared_file().insert(key, Cached { page, dirty: false, hole: false, own: false, ino: ino.clone(), dirtied: 0 });
                     page
                 }
             };
@@ -3197,6 +3232,9 @@ impl PageTable {
             }
             let c = shared_file().get_mut(&key).ok_or(FaultErr::NoMem)?;
             if wr {
+                if !c.dirty {
+                    c.dirtied = crate::timer::ticks();
+                }
                 c.dirty = true;
                 // 読んだ写しは、書いた写しの開いたもので書き出す (FUSE の WRITE の fh: Linux の fuse_write_file_get は、
                 // 書けるように共有で写した口)

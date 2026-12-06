@@ -14,6 +14,8 @@
 //   /proc/sys/fs/nr_open                     読むだけ (開けるファイルの数の上限)
 //   /proc/sys/fs/suid_dumpable               uid や gid を変えたプロセスの dumpable (0、1、2: Linux と同じ)
 //   /proc/sys/vm/min_free_kbytes             空きがこれを割ったら swap へ回収する (その 4 倍まで)
+//   /proc/sys/vm/dirty_expire_centisecs      書きはじめてからこれをすぎた FUSE の写しのページを書く (vm::DIRTY_EXPIRE)
+//   /proc/sys/vm/dirty_writeback_centisecs   その書き出しの間 (0 なら書かない。fuse の writeback)
 //   /proc/sys/net/netfilter/nf_conntrack_*   conntrack の数、上限、時間切れ、tcp_loose など (conntrack.rs)
 //   /proc/sys/net/ipv6/conf/*/                口ごとの IPv6 の値 (addrconf::CONF)、net/ipv4/ping_group_range
 //
@@ -150,6 +152,17 @@ fn num(s: &str, lo: usize, hi: usize) -> Result<usize, i64> {
     s.trim().parse::<usize>().ok().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| crate::why::inval())
 }
 
+/// vm/dirty_writeback_centisecs: 0 でないちがう値にしたら、書いたものをみなすぐに書く (Linux の
+/// dirty_writeback_centisecs_handler の wakeup_flusher_threads)
+fn dirty_writeback(s: &str) -> Result<(), i64> {
+    let v = num(s, 0, i32::MAX as usize)?;
+    let old = crate::vm::DIRTY_WRITEBACK.swap(v, Ordering::Relaxed);
+    if v != 0 && v != old {
+        crate::fuse::wake_writeback(true);
+    }
+    Ok(())
+}
+
 /// 4 を書いたあとは、書いたことを kmsg に出さない (Linux の drop_caches_sysctl_handler の stfu)
 static DROP_CACHES_QUIET: AtomicBool = AtomicBool::new(false);
 
@@ -250,6 +263,8 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "fs/leases-enable", get: || format!("{}", crate::locks::LEASES_ENABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::locks::LEASES_ENABLE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/nr_open", get: || format!("{}", crate::proc::NOFILE), set: None },
     Entry { path: "fs/suid_dumpable", get: || format!("{}", SUID_DUMPABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(SUID_DUMPABLE.store(num(s, 0, 2)?, Ordering::Relaxed))) },
+    Entry { path: "vm/dirty_expire_centisecs", get: || format!("{}", crate::vm::DIRTY_EXPIRE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vm::DIRTY_EXPIRE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
+    Entry { path: "vm/dirty_writeback_centisecs", get: || format!("{}", crate::vm::DIRTY_WRITEBACK.load(Ordering::Relaxed)), set: Some(dirty_writeback) },
     Entry { path: "vm/drop_caches", get: String::new, set: Some(drop_caches) },
     Entry {
         path: "vm/min_free_kbytes",
