@@ -2515,12 +2515,18 @@ pub fn sleep_nointr(chan: usize) {
 /// chan で起こされるまで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ EINTR で起きる (Linux の
 /// TASK_KILLABLE: seccomp の WAIT_KILLABLE_RECV)
 pub fn sleep_killable(chan: usize) -> Result<(), i64> {
+    sleep_killable_until(chan, 0).map(|_| ())
+}
+
+/// sleep_killable の、deadline (tick、0 なら無し) にも起きるもの。時間切れなら Ok(false) (cgroup v1 の
+/// oom_kill_disable で待たせるところ)
+pub fn sleep_killable_until(chan: usize, deadline: u64) -> Result<bool, i64> {
     let p = current();
     if p.killed {
         return Err(-EINTR);
     }
     p.chan = chan;
-    p.wake_at = 0;
+    p.wake_at = deadline;
     p.killable = true;
     p.state = State::Sleeping;
     p.slept_at = crate::timer::ticks();
@@ -2531,7 +2537,9 @@ pub fn sleep_killable(chan: usize) -> Result<(), i64> {
     let p = current();
     p.chan = 0;
     p.killable = false;
-    if p.killed { Err(-EINTR) } else { Ok(()) }
+    let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
+    p.wake_at = 0;
+    if p.killed { Err(-EINTR) } else { Ok(!timed_out) }
 }
 
 pub fn sleep_until(chan: usize, deadline: u64) -> Result<bool, i64> {

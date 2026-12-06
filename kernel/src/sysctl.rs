@@ -16,6 +16,7 @@
 //   /proc/sys/vm/min_free_kbytes             空きがこれを割ったら swap へ回収する (その 4 倍まで)
 //   /proc/sys/vm/dirty_expire_centisecs      書きはじめてからこれをすぎた FUSE の写しのページを書く (vm::DIRTY_EXPIRE)
 //   /proc/sys/vm/dirty_writeback_centisecs   その書き出しの間 (0 なら書かない。fuse の writeback)
+//   /proc/sys/vm/swappiness                  無名のページをスワップへ出す度合い (0 から 200。cgroup v1 の memory.swappiness)
 //   /proc/sys/net/netfilter/nf_conntrack_*   conntrack の数、上限、時間切れ、tcp_loose など (conntrack.rs)
 //   /proc/sys/net/ipv6/conf/*/                口ごとの IPv6 の値 (addrconf::CONF)、net/ipv4/ping_group_range
 //
@@ -266,6 +267,12 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "vm/dirty_expire_centisecs", get: || format!("{}", crate::vm::DIRTY_EXPIRE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vm::DIRTY_EXPIRE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "vm/dirty_writeback_centisecs", get: || format!("{}", crate::vm::DIRTY_WRITEBACK.load(Ordering::Relaxed)), set: Some(dirty_writeback) },
     Entry { path: "vm/drop_caches", get: String::new, set: Some(drop_caches) },
+    // 0 から 200 (Linux の MAX_SWAPPINESS)
+    Entry {
+        path: "vm/swappiness",
+        get: || format!("{}", crate::vm::SWAPPINESS.load(Ordering::Relaxed)),
+        set: Some(|s| Ok(crate::vm::SWAPPINESS.store(num(s, 0, 200)?, Ordering::Relaxed))),
+    },
     Entry {
         path: "vm/min_free_kbytes",
         get: || format!("{}", MIN_FREE_PAGES.load(Ordering::Relaxed) * crate::memlayout::PGSIZE / 1024),

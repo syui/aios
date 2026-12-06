@@ -1,7 +1,8 @@
 // cgroup v2 の核 (Linux の kernel/cgroup/cgroup.c) と pids controller (kernel/cgroup/pids.c) と cpu controller
 // (kernel/sched の CGROUP_SCHED) と memory controller (mm/memcontrol.c) と io controller (block/blk-cgroup.c): 手本の
 // test/linux.config の CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING
-// (BLK_CGROUP を選ぶ)、CGROUP_CPUACCT (v1 の木にだけ: kernel/sched/cpuacct.c)
+// (BLK_CGROUP を選ぶ)、CGROUP_CPUACCT (v1 の木にだけ: kernel/sched/cpuacct.c)、MEMCG_V1 (v1 の木の memory:
+// mm/memcontrol-v1.c)
 //
 //   木         ディレクトリの木 1 つ (根の番号は 1)。プロセスのいるところは Proc の cgroup (番号: ディレクトリの ino と
 //              同じ。Linux の cgroup_id)。fork とスレッドは親のところ、clone3 の CLONE_INTO_CGROUP ならその fd のところ
@@ -33,7 +34,7 @@
 //              cgroup.procs に書けなければ EACCES (Linux の cgroup_procs_write_permission)。cgroup.threads は同じ domain
 //              の中だけ (EOPNOTSUPP)
 //   namespace  /proc/PID/cgroup のパスは、読む人の cgroup の namespace の根から (外のものは /../NAME)
-//   /proc/PID/cgroup、/proc/cgroups (v1 にもある controller: cpu、cpuacct、blkio、pids)、/sys/kernel/cgroup の delegate と features
+//   /proc/PID/cgroup、/proc/cgroups (v1 にもある controller: cpu、cpuacct、blkio、memory、pids)、/sys/kernel/cgroup の delegate と features
 //   は procfs と sysfs が、ここのものを見せる
 //   知らせ     cgroup.events (populated と frozen が変わったとき)、pids.events / pids.events.local (上限に当たったとき)、
 //              memory.events / events.local / swap.events: Linux の kernfs と同じく、開いた口は位置 0 から読むまで poll が
@@ -63,10 +64,19 @@
 //   io         +io で子に io.stat と io.max (入れものは blkcg.rs: タスクの入れものは Proc の iocg、task_refresh で
 //              なおす)。根の io.stat はディスクの読み書き。io.max は Linux の tg_set_limit の書きかた (ディスクは
 //              "MAJ:MIN" で、block.rs の disk_dev のものだけ: パーティションと、ないものは ENODEV)
-//   v1         v1 の木 (mount -t cgroup) は cgroup1.rs。v2 で使っていない cpu、pids、io は v1 の木へ移せる (v1_bind)。
-//              移したものの入れものは、v1 の cgroup ごとの影 (V1MAP) に v2 と同じ形で持ち、タスクの場所は at が引く。
-//              cpuacct は v1 の木にだけある (v2 には出ない: Linux の cgrp_dfl_inhibit_ss_mask)。走った時間は、proc.rs の
-//              スケジューラが切りかえるたびに cpuacct_charge で CPU ごとに足す (ACCT)
+//   v1         v1 の木 (mount -t cgroup) は cgroup1.rs。v2 で使っていない cpu、io、memory、pids は v1 の木へ移せる
+//              (v1_bind: v2 の子に入れもの (消えかけのものも) があれば EBUSY)。移したものの入れものは、v1 の cgroup ごとの影
+//              (V1MAP) に v2 と同じ形で持ち、タスクの場所は at が引く。cpuacct は v1 の木にだけある (v2 には出ない: Linux の
+//              cgrp_dfl_inhibit_ss_mask)。走った時間は、proc.rs のスケジューラが切りかえるたびに cpuacct_charge で CPU ごとに
+//              足す (ACCT)
+//   v1 の memory  入れものは memcg.rs のもの (根の影にはない: 根の数はシステムぜんたい)。ファイルは Linux の
+//              mem_cgroup_legacy_files と memsw_files (mem_v1_read と mem_v1_write): usage / max_usage / limit / failcnt
+//              (memory、memsw、kmem、kmem.tcp)、soft_limit (書いても変わらない)、stat (v1 の形: その入れものだけの数と
+//              total_ のついた子孫もの)、force_empty、use_hierarchy (1 だけ)、swappiness、move_charge_at_immigrate (0 だけ)、
+//              oom_control、pressure_level と cgroup.event_control。上限は "-1" が max で、memory は memsw をこえられず
+//              (EINVAL)、使っているより小さくすると回収し、空かなければ EBUSY。memsw (memory とスワップ) の上限は memcg.rs の
+//              try_charge が memory より先に見る。oom_kill_disable なら OOM で殺さずに、空くか上限を上げるか 0 にされるか
+//              SIGKILL まで待たせる (under_oom: Linux の memcg1_oom_synchronize)
 // まだ: io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
@@ -417,6 +427,7 @@ fn sweep() {
     for g in tree().values_mut() {
         g.mem_dying.retain(|&s| !crate::memcg::release(s));
     }
+    V1_MEM_DYING.get().retain(|&s| !crate::memcg::release(s));
     let used: Vec<u64> = proc::live().filter(|p| p.state != State::Unused).map(|p| p.cgroup).collect();
     let gone: Vec<(u64, u64)> = tree()
         .iter()
@@ -1350,13 +1361,17 @@ fn eff_mem(id: u64) -> u16 {
 /// タスクの入れもの (Proc の memcg と iocg) をなおす (移した、+memory / -memory、+io / -io、threaded にした)
 fn task_refresh() {
     for p in proc::live().filter(|p| p.state != State::Unused) {
-        p.memcg = eff_mem(p.cgroup);
+        p.memcg = eff_mem(at(p, C_MEMORY));
         p.iocg = eff_io(at(p, C_IO));
     }
 }
 
-/// memcg.rs の of_cgroup (clone3 の CLONE_INTO_CGROUP: 子の入れもの)
+/// memcg.rs の of_cgroup (clone3 の CLONE_INTO_CGROUP: 子の入れもの。memory を v1 の木へ移していれば、子は親の v1 の
+/// cgroup にいるので親のもの)
 pub fn mem_of(id: u64) -> u16 {
+    if V1_MASK.load(Ordering::Relaxed) & C_MEMORY != 0 {
+        return proc::current().memcg;
+    }
     eff_mem(id)
 }
 
@@ -1432,8 +1447,10 @@ fn mem_kill(over: u16) -> Oom {
         return Oom::Waiting;
     }
     let Some(m) = memcg::get(over) else { return Oom::Nobody };
-    // 全部のページ (Linux の mem_cgroup_get_max: memory.max とスワップ)
-    let swap = (crate::vm::swap_totals().0 as u64).min(m.swap_max.load(Ordering::Relaxed));
+    // 全部のページ (Linux の mem_cgroup_get_max: memory.max とスワップ。v1 は memsw の上限までのスワップ)
+    let swap = (crate::vm::swap_totals().0 as u64)
+        .min(m.swap_max.load(Ordering::Relaxed))
+        .min(m.memsw_max.load(Ordering::Relaxed).saturating_sub(m.max.load(Ordering::Relaxed)));
     let total = m.max.load(Ordering::Relaxed).saturating_add(swap).clamp(1, i64::MAX as u64 / 1000) as i64;
     let Some((tgid, rss, comm)) = crate::oom::pick(|p| memcg::descends(p.memcg, over), total) else {
         crate::println!("Out of memory and no killable processes...");
@@ -1474,10 +1491,11 @@ fn mem_kill(over: u16) -> Oom {
 /// ページはスワップへ)。memory.stat の pgscan と pgsteal (proactive は memory.reclaim から、でなければ direct) を数える。
 /// 空けた数
 fn mem_reclaim(s: u16, want: u64, proactive: bool) -> u64 {
-    mem_reclaim_as(s, want, proactive, true)
+    mem_reclaim_as(s, want, proactive, crate::memcg::may_swap(s))
 }
 
-/// mem_reclaim の、無名のページを追い出すか (anon: memory.reclaim の swappiness=0 なら false) を選べるもの
+/// mem_reclaim の、無名のページを追い出すか (anon: swappiness が 0、v1 の memsw の上限に当たっているなら false) を
+/// 選べるもの
 fn mem_reclaim_as(s: u16, want: u64, proactive: bool, anon: bool) -> u64 {
     use crate::memcg::*;
     let got = crate::vm::reclaim_memcg(s, want.max(32) as usize, anon) as u64;
@@ -1494,11 +1512,11 @@ fn mem_dirty() -> bool {
     crate::vfs::dirty_bytes() != (0, 0)
 }
 
-/// memcg.rs の oom (charge が memory.max でしくじった。大きなロックを持って: Linux の try_charge_memcg の終わり)。
-/// memory.events の max を数え、入れものの中を回収して (16 回やりなおす) 空けば true (すぐやりなおす)。空かなくて、
-/// まだディスクにないページがあれば、書き出しのスレッドに頼んで false (書き出すまで捨てられない)。なければ oom を数えて
-/// OOM で殺して false (vm.rs → trap.rs が、殺されたなら終わり、でなければ少し待ってやりなおす: 殺したものが終わって
-/// ページが戻るまで)
+/// memcg.rs の oom (charge が memory.max (か v1 の memsw の上限) でしくじった。大きなロックを持って: Linux の
+/// try_charge_memcg の終わり)。memory.events の max を数え、入れものの中を回収して (16 回やりなおす) 空けば true (すぐ
+/// やりなおす)。空かなくて、まだディスクにないページがあれば、書き出しのスレッドに頼んで false (書き出すまで捨てられ
+/// ない)。なければ oom を数えて OOM で殺して false (vm.rs → trap.rs が、殺されたなら終わり、でなければ少し待って
+/// やりなおす: 殺したものが終わってページが戻るまで)。v1 の oom_kill_disable なら殺さずに待つ (mem_oom_wait)
 pub fn mem_oom(over: u16) -> bool {
     use crate::memcg;
     let me = proc::current();
@@ -1507,7 +1525,7 @@ pub fn mem_oom(over: u16) -> bool {
     }
     let Some(m) = memcg::get(over) else { return true };
     mem_event(over, memcg::E_MAX);
-    let fits = || m.usage.load(Ordering::Relaxed) < m.max.load(Ordering::Relaxed);
+    let fits = || m.fits(1);
     for _ in 0..MAX_RECLAIM_RETRIES {
         if fits() {
             return true;
@@ -1523,8 +1541,51 @@ pub fn mem_oom(over: u16) -> bool {
         return false;
     }
     mem_event(over, memcg::E_OOM);
+    if m.oom_kill_disable.load(Ordering::Relaxed) {
+        return mem_oom_wait(over);
+    }
     mem_kill(over);
     false
+}
+
+static OOM_CHAN: u8 = 0;
+
+/// v1 の oom_kill_disable で待っているものの channel
+fn oom_key() -> usize {
+    &raw const OOM_CHAN as usize
+}
+
+/// v1 の oom_kill_disable で待っているものを起こす (上限を上げた、oom_control を 0 にした: Linux の memcg1_oom_recover)
+fn oom_recover() {
+    proc::wakeup(oom_key());
+}
+
+/// v1 の oom_kill_disable (Linux の memcg1_oom_prepare と memcg1_oom_synchronize): 殺さずに、over とその子孫に
+/// under_oom を立て、over に空きができる (ほかのものが返す: 100 ms ごとに見る) か、上限を上げるか、oom_kill_disable を
+/// 0 にされるまで眠る (SIGKILL でだけ起きる)。やりなおしてよければ true (0 にされたら、こんどは OOM で殺す道へ)
+fn mem_oom_wait(over: u16) -> bool {
+    use crate::memcg;
+    let marked: Vec<u16> = memcg::subtree(over).collect();
+    for &c in &marked {
+        if let Some(x) = memcg::get(c) {
+            x.under_oom.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let ok = loop {
+        let Some(m) = memcg::get(over) else { break true };
+        if m.fits(1) || !m.oom_kill_disable.load(Ordering::Relaxed) {
+            break true;
+        }
+        if proc::sleep_killable_until(oom_key(), crate::timer::ticks_after(100_000_000)).is_err() {
+            break false;
+        }
+    };
+    for &c in &marked {
+        if let Some(x) = memcg::get(c) {
+            x.under_oom.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    ok
 }
 
 /// 上限を見ずに charge した (ファイルのページ) あと、入れもの c が memory.max をこえていれば、memory.events の max を
@@ -1533,7 +1594,7 @@ pub fn mem_oom(over: u16) -> bool {
 fn mem_over_max(c: u16) {
     use crate::memcg;
     let Some(m) = memcg::get(c) else { return };
-    let over = || m.usage.load(Ordering::Relaxed).saturating_sub(m.max.load(Ordering::Relaxed));
+    let over = || m.over();
     if over() == 0 {
         return;
     }
@@ -1562,7 +1623,10 @@ fn mem_over_max(c: u16) {
         return;
     }
     mem_event(c, memcg::E_OOM);
-    mem_kill(c);
+    // v1 の oom_kill_disable なら殺さない (Linux はカーネルの中の charge なら、しくじらせるだけ)
+    if !m.oom_kill_disable.load(Ordering::Relaxed) {
+        mem_kill(c);
+    }
 }
 
 /// Linux の calculate_high_delay (HZ を 1000 として ms で): s から根の手前までで memory.high をこえた割合 (2^20 を 1) の
@@ -1590,7 +1654,7 @@ pub fn mem_high() {
     if s == 0 || n == 0 {
         return;
     }
-    let maxed: Vec<u16> = memcg::chain(s).filter(|(_, m)| m.usage.load(Ordering::Relaxed) > m.max.load(Ordering::Relaxed)).map(|(c, _)| c).collect();
+    let maxed: Vec<u16> = memcg::chain(s).filter(|(_, m)| m.over() > 0).map(|(c, _)| c).collect();
     for c in maxed {
         mem_over_max(c);
     }
@@ -1738,14 +1802,15 @@ fn mem_high_write(id: u64, text: &str) -> Result<(), i64> {
 
 /// memory.reclaim に書く (Linux の user_proactive_reclaim): "量 [swappiness=0〜200|max]"。のこりの 1/4 ずつ (32 ページ
 /// から) 入れものの中を回収し、空かないことが 16 回をこえたら EAGAIN、シグナルが来たら EINTR (根はページキャッシュを
-/// 捨てる)。swappiness=0 なら無名のページはスワップへ出さない (ほかの値は 0 でないことだけ見る)
+/// 捨てる)。swappiness=0 (書かなければ vm.swappiness) なら無名のページはスワップへ出さない (ほかの値は 0 でないことだけ
+/// 見る)
 fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
     let t = text.trim();
     let (bytes, rest) = memparse(t);
     if rest.len() == t.len() {
         return Err(crate::why::inval());
     }
-    let mut anon = true;
+    let mut anon = crate::vm::SWAPPINESS.load(Ordering::Relaxed) != 0;
     for tok in rest.trim().split(' ').filter(|x| !x.is_empty()) {
         match tok.strip_prefix("swappiness=") {
             Some("max") => anon = true,
@@ -1848,14 +1913,36 @@ const MEM_STAT_ZERO_EVENTS: [&str; 11] = [
     "pgdemote_proactive",
 ];
 
+/// 根の入れもの (数えない) のページ (Linux の根の memcg の数はシステムぜんたい): RAM から空きとキャッシュとページ表を
+/// のぞいたもの (anon)、キャッシュと shmem (file)、ページ表とカーネルのスタック (kernel)、スタック、ページ表、shmem
+struct RootPages {
+    anon: u64,
+    file: u64,
+    kernel: u64,
+    stack: u64,
+    tables: u64,
+    shmem: u64,
+}
+
+fn root_pages() -> RootPages {
+    let total = crate::memlayout::ram_size() / crate::memlayout::PGSIZE;
+    let (free, cached, tables, shm) = (crate::kalloc::nfree(), crate::vm::cached_pages(), crate::vm::table_pages(), crate::vm::shared_pages());
+    let stack = (proc::kstack_used() / crate::memlayout::PGSIZE) as u64;
+    RootPages {
+        anon: total.saturating_sub(free + cached + tables) as u64,
+        file: (cached + shm) as u64,
+        kernel: tables as u64 + stack,
+        stack,
+        tables: tables as u64,
+        shmem: shm as u64,
+    }
+}
+
 fn mem_stat_text(id: u64) -> Result<String, i64> {
     use crate::memcg::*;
     let (anon, file, kernel, stack, tables, shmem, vm) = if id == ROOT {
-        let total = crate::memlayout::ram_size() / crate::memlayout::PGSIZE;
-        let (free, cached, tables, shm) = (crate::kalloc::nfree(), crate::vm::cached_pages(), crate::vm::table_pages(), crate::vm::shared_pages());
-        let anon = total.saturating_sub(free + cached + tables) as u64;
-        let stack = (proc::kstack_used() / crate::memlayout::PGSIZE) as u64;
-        (anon, (cached + shm) as u64, tables as u64 + stack, stack, tables as u64, shm as u64, [0u64; NVM])
+        let r = root_pages();
+        (r.anon, r.file, r.kernel, r.stack, r.tables, r.shmem, [0u64; NVM])
     } else {
         let m = memcg_of(id)?;
         let st = |i: usize| m.stat[i].load(Ordering::Relaxed).max(0) as u64;
@@ -2082,7 +2169,7 @@ fn pids_max_write(id: u64, text: &str) -> Result<(), i64> {
 /// v1 の cgroup の影の番号のビット
 const V1: u64 = 1 << 60;
 static V1MAP: Bkl<BTreeMap<u64, Cg>> = Bkl::new(BTreeMap::new());
-/// v1 の木へ移した controller (C_CPU、C_CPUACCT、C_IO、C_PIDS: 移していなければ at はすぐ v2 の cgroup)
+/// v1 の木へ移した controller (C_CPU、C_CPUACCT、C_IO、C_MEMORY、C_PIDS: 移していなければ at はすぐ v2 の cgroup)
 static V1_MASK: AtomicU8 = AtomicU8::new(0);
 /// v1 の木へ移したもの: (木の番号, controller, 根の影)
 static BOUND: Bkl<Vec<(u32, u8, u64)>> = Bkl::new(Vec::new());
@@ -2181,8 +2268,9 @@ fn at(p: &proc::Proc, c: u8) -> u64 {
 }
 
 /// cgroup1.rs が新しい木 hid (根は cgroup1.rs の番号 top) を作るとき、controller mask を v2 から移す (Linux の
-/// rebind_subsystems): v2 の子が使っている (入れものを持つ cgroup がある) か、ほかの v1 の木にあれば EBUSY。v2 の根の
-/// cgroup.subtree_control からも外す (cgroup.controllers に出なくなり、+ は ENOENT)
+/// rebind_subsystems): v2 の子が使っている (入れものを持つ cgroup がある。memory は消えかけのものも: Linux の
+/// css_next_child は offline の css も見る) か、ほかの v1 の木にあれば EBUSY。v2 の根の cgroup.subtree_control からも
+/// 外す (cgroup.controllers に出なくなり、+ は ENOENT)
 pub fn v1_bind(hid: u32, top: u64, mask: u8) -> Result<(), i64> {
     if mask == 0 {
         return Ok(());
@@ -2190,7 +2278,12 @@ pub fn v1_bind(hid: u32, top: u64, mask: u8) -> Result<(), i64> {
     if V1_MASK.load(Ordering::Relaxed) & mask != 0 {
         return Err(-EBUSY);
     }
-    let used = |g: &Cg| (mask & C_CPU != 0 && g.cpu.is_some()) || (mask & C_IO != 0 && g.io != 0) || (mask & C_PIDS != 0 && g.pids.is_some());
+    let used = |g: &Cg| {
+        (mask & C_CPU != 0 && g.cpu.is_some())
+            || (mask & C_IO != 0 && g.io != 0)
+            || (mask & C_PIDS != 0 && g.pids.is_some())
+            || (mask & C_MEMORY != 0 && (g.mem != 0 || !g.mem_dying.is_empty()))
+    };
     if tree().iter().any(|(&id, g)| id != ROOT && used(g)) {
         return Err(-EBUSY);
     }
@@ -2221,6 +2314,7 @@ pub fn v1_unbind(hid: u32) {
     let ids: Vec<u64> = V1MAP.get().iter().filter(|(_, g)| g.hid == hid).map(|(&id, _)| id).collect();
     for id in ids {
         io_destroy(id);
+        mem_v1_destroy(id);
         ACCT.get().remove(&id);
         V1MAP.get().remove(&id);
     }
@@ -2251,6 +2345,9 @@ pub fn v1_create(hid: u32, id: u64, parent: u64) {
     if mask & C_PIDS != 0 {
         pids_create(V1 | id);
     }
+    if mask & C_MEMORY != 0 {
+        mem_v1_create(V1 | id);
+    }
     if mask & C_CPUACCT != 0 {
         ACCT.get().insert(V1 | id, NEW_ACCT);
     }
@@ -2261,6 +2358,7 @@ pub fn v1_destroy(id: u64) {
     let s = V1 | id;
     let Some(parent) = get(s).map(|g| g.parent) else { return };
     io_destroy(s);
+    mem_v1_destroy(s);
     ACCT.get().remove(&s);
     if V1MAP.get().remove(&s).is_some_and(|g| g.cpu.is_some()) {
         cpu_flags();
@@ -2357,6 +2455,7 @@ pub fn v1_read(id: u64, name: &str) -> Result<String, i64> {
             let now = c.self_at.map_or(0, |a| crate::timer::uptime_ns().saturating_sub(a));
             format!("throttled_time {}\n", c.self_ns + now)
         }
+        _ if name.starts_with("memory.") || name == "cgroup.event_control" => return mem_v1_read(g.mem, g.parent == 0, name),
         _ => match name.strip_prefix("cpuacct.") {
             Some(n) => return acct_read(s, g.parent == 0, n),
             None => return blkio_read(g.io, g.parent == 0, name),
@@ -2473,7 +2572,336 @@ pub fn v1_write(id: u64, name: &str, text: &str) -> Result<(), i64> {
             }
             Ok(())
         }
+        _ if name.starts_with("memory.") || name == "cgroup.event_control" => mem_v1_write(s, g.mem, root, name, text),
         _ => blkio_write(g.io, name, text),
+    }
+}
+
+// ---- v1 の memory (Linux の mm/memcontrol-v1.c) ----
+
+/// v1 の memory の入れもので、消したもの (rmdir、木を消した): charge したページがなくなるまで残す (sweep が空ける)
+static V1_MEM_DYING: Bkl<Vec<u16>> = Bkl::new(Vec::new());
+
+/// v1 の cgroup id に memory の入れものを作る (mkdir: 親の入れものの下に。根の影は持たない)
+fn mem_v1_create(id: u64) {
+    let up = get(id).and_then(|g| get(g.parent)).map_or(0, |p| p.mem);
+    let Some(s) = crate::memcg::create(up, id) else {
+        crate::println!("cgroup: no room for another memory cgroup");
+        return;
+    };
+    if let Some(m) = crate::memcg::get(s) {
+        m.v1.store(true, Ordering::Relaxed);
+    }
+    if let Some(g) = get(id) {
+        g.mem = s;
+    }
+}
+
+/// v1 の cgroup id の memory の入れものを使わなくする (rmdir、木を消した)。ページがなくなるまで残る
+fn mem_v1_destroy(id: u64) {
+    let Some(g) = get(id).filter(|g| g.mem != 0) else { return };
+    crate::memcg::offline(g.mem);
+    V1_MEM_DYING.get().push(g.mem);
+    g.mem = 0;
+    oom_recover();
+}
+
+/// 一度だけ kmsg に (Linux の pr_warn_once: 使わなくなっていくファイル)
+fn warn_once(done: &AtomicBool, text: &str) {
+    if !done.swap(true, Ordering::Relaxed) {
+        crate::println!("{}", text);
+    }
+}
+
+/// v1 の memory.stat の数 (Linux の memcg1_stats、memcg1_events と LRU の 5 つ): cache、rss、shmem、mapped_file、dirty、
+/// writeback、workingset_refault_anon、workingset_refault_file、swap、swapcached (ページ)、pgpgin、pgpgout、pgfault、
+/// pgmajfault (回数)、inactive_anon、active_anon、inactive_file、active_file、unevictable (ページ)。子孫のものもふくむ
+const V1_STAT: [&str; 19] = [
+    "cache",
+    "rss",
+    "shmem",
+    "mapped_file",
+    "dirty",
+    "writeback",
+    "workingset_refault_anon",
+    "workingset_refault_file",
+    "swap",
+    "swapcached",
+    "pgpgin",
+    "pgpgout",
+    "pgfault",
+    "pgmajfault",
+    "inactive_anon",
+    "active_anon",
+    "inactive_file",
+    "active_file",
+    "unevictable",
+];
+
+fn v1_counts(m: &crate::memcg::Memcg) -> [i64; 19] {
+    use crate::memcg::*;
+    let st = |i: usize| m.stat[i].load(Ordering::Relaxed).max(0);
+    let vm = |i: usize| m.vm[i].load(Ordering::Relaxed) as i64;
+    let (anon, file, shmem) = (st(S_ANON), st(S_FILE), st(S_SHMEM));
+    let swap = m.swap.load(Ordering::Relaxed) as i64;
+    [file, anon, shmem, 0, 0, 0, 0, 0, swap, 0, vm(V_PGPGIN), vm(V_PGPGOUT), vm(V_PGFAULT), vm(V_PGMAJFAULT), anon + shmem, 0, (file - shmem).max(0), 0, 0]
+}
+
+/// 根の数 (システムぜんたい。回数は子の入れもののもの)
+fn v1_root_counts() -> [i64; 19] {
+    let r = root_pages();
+    let swap = crate::vm::swap_totals();
+    let mut ev = [0i64; 19];
+    for k in crate::memcg::kids(0) {
+        let c = v1_counts(k);
+        for i in 10..14 {
+            ev[i] += c[i];
+        }
+    }
+    let (anon, file, shmem) = (r.anon as i64, r.file as i64, r.shmem as i64);
+    [file, anon, shmem, 0, 0, 0, 0, 0, (swap.0 - swap.1) as i64, 0, ev[10], ev[11], ev[12], ev[13], anon + shmem, 0, (file - shmem).max(0), 0, 0]
+}
+
+/// v1 の memory.stat (Linux の memcg1_stat_format): その入れものだけの数 (子の入れもののものを引く)、hierarchical_memory_limit
+/// と hierarchical_memsw_limit (祖先までの上限のいちばん小さいもの)、total_ のついた子孫もの。ページはバイトで
+fn mem_v1_stat(s: u16, root: bool) -> Result<String, i64> {
+    use crate::memcg;
+    let total = if root { v1_root_counts() } else { v1_counts(memcg::get(s).ok_or(-ENODEV)?) };
+    let mut local = total;
+    for k in memcg::kids(s) {
+        let c = v1_counts(k);
+        for i in 0..local.len() {
+            local[i] -= c[i];
+        }
+    }
+    let pg = crate::memlayout::PGSIZE as i64;
+    let val = |i: usize, v: i64| if (10..14).contains(&i) { v.max(0) } else { v.max(0) * pg };
+    let mut t = String::new();
+    for (i, k) in V1_STAT.iter().enumerate() {
+        t += &format!("{} {}\n", k, val(i, local[i]));
+    }
+    let (mut mem, mut sw) = (memcg::MAX, memcg::MAX);
+    for (_, m) in memcg::chain(s) {
+        mem = mem.min(m.max.load(Ordering::Relaxed));
+        sw = sw.min(m.memsw_max.load(Ordering::Relaxed));
+    }
+    t += &format!("hierarchical_memory_limit {}\nhierarchical_memsw_limit {}\n", mem * pg as u64, sw * pg as u64);
+    for (i, k) in V1_STAT.iter().enumerate() {
+        t += &format!("total_{} {}\n", k, val(i, total[i]));
+    }
+    Ok(t)
+}
+
+/// v1 の memory.* を読む (Linux の mem_cgroup_read_u64 ほか)。根は上限なし (数はシステムぜんたい: Linux の
+/// mem_cgroup_usage の根は NR_FILE_PAGES + NR_ANON_MAPPED とスワップ)。書くだけのもの (force_empty、cgroup.event_control)
+/// と pressure_level は EINVAL
+fn mem_v1_read(s: u16, root: bool, name: &str) -> Result<String, i64> {
+    use crate::memcg::{self, MAX};
+    let m = if root { None } else { Some(memcg::get(s).ok_or(-ENODEV)?) };
+    let ld = |a: &core::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    let (usage, memsw, kmem) = match m {
+        Some(m) => (ld(&m.usage), m.memsw(), m.stat[memcg::S_KERNEL].load(Ordering::Relaxed).max(0) as u64),
+        None => {
+            let r = root_pages();
+            let sw = crate::vm::swap_totals();
+            (r.anon + r.file, r.anon + r.file + (sw.0 - sw.1) as u64, r.kernel)
+        }
+    };
+    let bytes = |v: u64| format!("{}\n", v * crate::memlayout::PGSIZE as u64);
+    let num = |v: u64| format!("{}\n", v);
+    Ok(match name {
+        "memory.usage_in_bytes" => bytes(usage),
+        "memory.memsw.usage_in_bytes" => bytes(memsw),
+        "memory.kmem.usage_in_bytes" => bytes(kmem),
+        "memory.max_usage_in_bytes" => bytes(m.map_or(usage, |m| ld(&m.watermark))),
+        "memory.memsw.max_usage_in_bytes" => bytes(m.map_or(memsw, |m| ld(&m.memsw_wm))),
+        "memory.kmem.max_usage_in_bytes" => bytes(m.map_or(kmem, |m| ld(&m.kmem_wm))),
+        "memory.limit_in_bytes" => bytes(m.map_or(MAX, |m| ld(&m.max))),
+        "memory.memsw.limit_in_bytes" => bytes(m.map_or(MAX, |m| ld(&m.memsw_max))),
+        "memory.kmem.tcp.limit_in_bytes" => bytes(m.map_or(MAX, |m| ld(&m.tcp_max))),
+        "memory.soft_limit_in_bytes" | "memory.kmem.limit_in_bytes" => bytes(MAX),
+        "memory.kmem.tcp.usage_in_bytes" | "memory.kmem.tcp.max_usage_in_bytes" => bytes(0),
+        "memory.failcnt" => num(m.map_or(0, |m| ld(&m.failcnt))),
+        "memory.memsw.failcnt" => num(m.map_or(0, |m| ld(&m.memsw_failcnt))),
+        "memory.kmem.failcnt" | "memory.kmem.tcp.failcnt" | "memory.move_charge_at_immigrate" => num(0),
+        "memory.use_hierarchy" => num(1),
+        "memory.swappiness" => num(m.map_or(crate::vm::SWAPPINESS.load(Ordering::Relaxed) as u64, |m| m.swappiness.load(Ordering::Relaxed) as u64)),
+        "memory.oom_control" => format!(
+            "oom_kill_disable {}\nunder_oom {}\noom_kill {}\n",
+            m.is_some_and(|m| m.oom_kill_disable.load(Ordering::Relaxed)) as u8,
+            m.is_some_and(|m| m.under_oom.load(Ordering::Relaxed) > 0) as u8,
+            m.map_or(0, |m| ld(&m.ev[memcg::E_OOM_KILL]))
+        ),
+        "memory.stat" => return mem_v1_stat(s, root),
+        _ => return Err(crate::why::inval()),
+    })
+}
+
+/// Linux の page_counter_memparse (前とうしろの空白をとってから): "-1" は max、ほかは memparse のバイトをページに
+/// (切り捨て、max まで)。うしろに何か残れば EINVAL
+fn memparse_v1(t: &str) -> Result<u64, i64> {
+    if t == "-1" {
+        return Ok(crate::memcg::MAX);
+    }
+    let (bytes, rest) = memparse(t);
+    if !rest.is_empty() {
+        return Err(crate::why::inval());
+    }
+    Ok((bytes / crate::memlayout::PGSIZE as u64).min(crate::memcg::MAX))
+}
+
+static WARN_SOFT: AtomicBool = AtomicBool::new(false);
+static WARN_KMEM: AtomicBool = AtomicBool::new(false);
+static WARN_TCP: AtomicBool = AtomicBool::new(false);
+static WARN_HIER: AtomicBool = AtomicBool::new(false);
+static WARN_MOVE: AtomicBool = AtomicBool::new(false);
+static WARN_EMPTY: AtomicBool = AtomicBool::new(false);
+
+/// v1 の memory.limit_in_bytes / memsw.limit_in_bytes を変える (Linux の mem_cgroup_resize_max): memory は memsw を
+/// こえられず、memsw は memory より小さくできない (EINVAL)。使っているものが多ければ回収し (memsw なら無名のページは
+/// 追い出さない)、空かなければ EBUSY。シグナルが来たら EINTR。上げたら oom_kill_disable で待っているものを起こす
+fn mem_v1_resize(id: u64, s: u16, v: u64, memsw: bool) -> Result<(), i64> {
+    let m = crate::memcg::get(s).ok_or(-ENODEV)?;
+    let mut enlarge = false;
+    loop {
+        if crate::signal::deliverable(proc::current()) {
+            return Err(-crate::proc::EINTR);
+        }
+        let (lim, other) = if memsw { (&m.memsw_max, &m.max) } else { (&m.max, &m.memsw_max) };
+        let ok = if memsw { v >= other.load(Ordering::Relaxed) } else { v <= other.load(Ordering::Relaxed) };
+        if !ok {
+            return Err(crate::why::inval());
+        }
+        if v > lim.load(Ordering::Relaxed) {
+            enlarge = true;
+        }
+        let used = if memsw { m.memsw() } else { m.usage.load(Ordering::Relaxed) };
+        if used <= v {
+            lim.store(v, Ordering::Relaxed);
+            break;
+        }
+        if get(id).is_none_or(|g| g.mem != s) {
+            return Err(-ENODEV);
+        }
+        let anon = !memsw && crate::memcg::may_swap(s);
+        if mem_reclaim_as(s, 1, false, anon) == 0 {
+            return Err(-EBUSY);
+        }
+    }
+    if enlarge {
+        oom_recover();
+    }
+    Ok(())
+}
+
+/// v1 の memory.* に書く (Linux の mem_cgroup_write、mem_cgroup_reset と write_u64 のもの: kstrtoull)。根の上限と
+/// oom_control と force_empty は EINVAL。soft_limit と kmem.limit は読むだけで変えない
+fn mem_v1_write(id: u64, s: u16, root: bool, name: &str, text: &str) -> Result<(), i64> {
+    use crate::memcg;
+    let m = if root { None } else { Some(memcg::get(s).ok_or(-ENODEV)?) };
+    let set = |f: fn(&memcg::Memcg) -> (&core::sync::atomic::AtomicU64, u64)| {
+        if let Some(m) = m {
+            let (a, v) = f(m);
+            a.store(v, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+    match name {
+        "memory.limit_in_bytes"
+        | "memory.memsw.limit_in_bytes"
+        | "memory.kmem.limit_in_bytes"
+        | "memory.kmem.tcp.limit_in_bytes"
+        | "memory.soft_limit_in_bytes" => {
+            let v = memparse_v1(text.trim())?;
+            match (name, m) {
+                ("memory.soft_limit_in_bytes", _) => {
+                    warn_once(
+                        &WARN_SOFT,
+                        "soft_limit_in_bytes is deprecated and will be removed. Please report your usecase to linux-mm@kvack.org if you depend on this functionality.",
+                    );
+                    Ok(())
+                }
+                (_, None) => Err(crate::why::inval()),
+                ("memory.limit_in_bytes", _) => mem_v1_resize(id, s, v, false),
+                ("memory.memsw.limit_in_bytes", _) => mem_v1_resize(id, s, v, true),
+                ("memory.kmem.limit_in_bytes", _) => {
+                    warn_once(
+                        &WARN_KMEM,
+                        "kmem.limit_in_bytes is deprecated and will be removed. Writing any value to this file has no effect. Please report your usecase to linux-mm@kvack.org if you depend on this functionality.",
+                    );
+                    Ok(())
+                }
+                (_, Some(m)) => {
+                    warn_once(
+                        &WARN_TCP,
+                        "kmem.tcp.limit_in_bytes is deprecated and will be removed. Please report your usecase to linux-mm@kvack.org if you depend on this functionality.",
+                    );
+                    m.tcp_max.store(v, Ordering::Relaxed);
+                    Ok(())
+                }
+            }
+        }
+        // いちばん多かったときを今の数に、上限に当たった数を 0 に (Linux の mem_cgroup_reset: 書いたものは見ない)
+        "memory.max_usage_in_bytes" => set(|m| (&m.watermark, m.usage.load(Ordering::Relaxed))),
+        "memory.memsw.max_usage_in_bytes" => set(|m| (&m.memsw_wm, m.memsw())),
+        "memory.kmem.max_usage_in_bytes" => set(|m| (&m.kmem_wm, m.stat[memcg::S_KERNEL].load(Ordering::Relaxed).max(0) as u64)),
+        "memory.failcnt" => set(|m| (&m.failcnt, 0)),
+        "memory.memsw.failcnt" => set(|m| (&m.memsw_failcnt, 0)),
+        "memory.kmem.failcnt" | "memory.kmem.tcp.failcnt" | "memory.kmem.tcp.max_usage_in_bytes" => Ok(()),
+        // Linux の mem_cgroup_force_empty: 中を回収する (空かないことが 16 回まで)
+        "memory.force_empty" => {
+            let m = m.ok_or_else(crate::why::inval)?;
+            warn_once(&WARN_EMPTY, "memory.force_empty is deprecated and will be removed. Let us know if it is needed in your usecase at linux-mm@kvack.org");
+            let mut retries = MAX_RECLAIM_RETRIES;
+            while retries > 0 && m.usage.load(Ordering::Relaxed) > 0 {
+                if crate::signal::deliverable(proc::current()) {
+                    return Err(-crate::proc::EINTR);
+                }
+                if mem_reclaim(s, 1, false) == 0 {
+                    retries -= 1;
+                }
+            }
+            Ok(())
+        }
+        "memory.use_hierarchy" => {
+            if kstrtoull(text)? == 1 {
+                return Ok(());
+            }
+            warn_once(&WARN_HIER, "Non-hierarchical mode is deprecated. Please report your usecase to linux-mm@kvack.org if you depend on this functionality.");
+            Err(crate::why::inval())
+        }
+        "memory.move_charge_at_immigrate" => {
+            warn_once(
+                &WARN_MOVE,
+                "Cgroup memory moving (move_charge_at_immigrate) is deprecated. Please report your usecase to linux-mm@kvack.org if you depend on this functionality.",
+            );
+            if kstrtoull(text)? != 0 {
+                return Err(crate::why::inval());
+            }
+            Ok(())
+        }
+        // 200 まで (Linux の MAX_SWAPPINESS)。根は vm.swappiness
+        "memory.swappiness" => {
+            let v = kstrtoull(text)?;
+            if v > 200 {
+                return Err(crate::why::inval());
+            }
+            match m {
+                Some(m) => m.swappiness.store(v as u32, Ordering::Relaxed),
+                None => crate::vm::SWAPPINESS.store(v as usize, Ordering::Relaxed),
+            }
+            Ok(())
+        }
+        "memory.oom_control" => {
+            let v = kstrtoull(text)?;
+            let m = m.filter(|_| v <= 1).ok_or_else(crate::why::inval)?;
+            m.oom_kill_disable.store(v == 1, Ordering::Relaxed);
+            if v == 0 {
+                oom_recover();
+            }
+            Ok(())
+        }
+        _ => Err(crate::why::inval()),
     }
 }
 
@@ -2490,12 +2918,12 @@ pub fn proc_text(p: &proc::Proc) -> String {
     format!("0::{}{}\n", path_from(p.cgroup, from), if dead { " (deleted)" } else { "" })
 }
 
-/// /proc/cgroups (Linux の proc_cgroupstats_show): v1 にもある controller ごとに (v1 の名前: io は blkio。memory は
-/// MEMCG_V1 がないので出ない)、木の番号 (v2 の木は 0)、cgroup の数 (根と、消してもまだ残っているものをふくむ)、使えるか
+/// /proc/cgroups (Linux の proc_cgroupstats_show): v1 にもある controller ごとに (v1 の名前: io は blkio)、木の番号 (v2 の
+/// 木は 0)、cgroup の数 (根と、消してもまだ残っているものをふくむ)、使えるか
 pub fn proc_cgroups() -> String {
     let n = tree().len();
     let mut s = String::from("#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
-    for (name, bit) in [("cpu", C_CPU), ("cpuacct", C_CPUACCT), ("blkio", C_IO), ("pids", C_PIDS)] {
+    for (name, bit) in [("cpu", C_CPU), ("cpuacct", C_CPUACCT), ("blkio", C_IO), ("memory", C_MEMORY), ("pids", C_PIDS)] {
         // v1 の木へ移したものは、その木の番号と cgroup の数 (Linux の ss->root の hierarchy_id と nr_cgrps)
         let (h, c) = match BOUND.get().iter().find(|b| b.1 & bit != 0) {
             Some(&(hid, _, _)) => (hid, V1MAP.get().values().filter(|g| g.hid == hid).count()),

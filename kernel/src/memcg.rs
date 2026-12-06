@@ -25,9 +25,14 @@
 //              memcg_charge_kernel_stack)、終わるときに外す (memory.stat の kernel_stack と kernel)
 //   消えかけ   rmdir / -memory した入れものは、ページがなくなるまで番号を空けない (Linux の dying の memcg: 親の
 //              usage にもそのぶん残る)。cgroup.rs の片づけ (sweep) が、ページがなくなってから release する
+//   v1         cgroup v1 の木の入れもの (mount -t cgroup -o memory: Linux の MEMCG_V1) も同じ。v1 にだけあるもの:
+//              memory とスワップをあわせた上限 (memsw_max: Linux の memsw の page_counter。charge は memory より先に
+//              見る) といちばん多かったとき、上限に当たった数 (failcnt と memsw_failcnt: Linux の track_failcnt)、
+//              kmem (ページ表とスタック) のいちばん多かったとき、swappiness、oom_kill_disable と under_oom、
+//              memory.stat の pgpgin と pgpgout
 use alloc::boxed::Box;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 
 /// 入れものの数の上限 (番号 0 は根。Linux の MEM_CGROUP_ID_MAX は 65535)
 pub const NSLOT: usize = 1024;
@@ -65,7 +70,10 @@ pub const V_PGSCAN_PROACTIVE: usize = 4;
 pub const V_PGSTEAL_PROACTIVE: usize = 5;
 pub const V_PSWPIN: usize = 6;
 pub const V_PSWPOUT: usize = 7;
-pub const NVM: usize = 8;
+/// charge と uncharge したユーザーのページ (無名、ファイル、shmem: v1 の memory.stat の pgpgin と pgpgout)
+pub const V_PGPGIN: usize = 8;
+pub const V_PGPGOUT: usize = 9;
+pub const NVM: usize = 10;
 
 /// memory.events と memory.swap.events (Linux の enum memcg_memory_event の順)
 pub const E_LOW: usize = 0;
@@ -108,6 +116,24 @@ pub struct Memcg {
     pub ev: [AtomicU64; NEV],
     pub ev_local: [AtomicU64; NEV],
     pub oom_group: AtomicBool,
+    /// v1: memory.memsw.limit_in_bytes (memory とスワップをあわせたもの: usage + swap の上限) と、そのいちばん多かったとき
+    pub memsw_max: AtomicU64,
+    pub memsw_wm: AtomicU64,
+    /// v1: memory の上限と memsw の上限に当たって charge にしくじった数 (memory.failcnt と memory.memsw.failcnt)
+    pub failcnt: AtomicU64,
+    pub memsw_failcnt: AtomicU64,
+    /// v1: kmem (memory.stat の kernel: ページ表とスタック) のいちばん多かったとき
+    pub kmem_wm: AtomicU64,
+    /// v1: memory.kmem.tcp.limit_in_bytes (覚えて見せるだけ。aios はソケットのメモリを数えない)
+    pub tcp_max: AtomicU64,
+    /// v1: memory.swappiness (Linux の memcg->swappiness: 作るときに親のもの。0 なら回収で無名のページを追い出さない)
+    pub swappiness: AtomicU32,
+    /// v1: memory.oom_control の oom_kill_disable (上限に当たったら殺さずに待たせる。作るときに親のもの) と
+    /// under_oom (ここか祖先で上限に当たって待っているタスクの数: Linux の mem_cgroup_mark_under_oom)
+    pub oom_kill_disable: AtomicBool,
+    pub under_oom: AtomicU32,
+    /// v1 の木のもの (回収の swappiness はこの入れもののもの。v2 は vm.swappiness)
+    pub v1: AtomicBool,
 }
 
 impl Memcg {
@@ -133,6 +159,16 @@ impl Memcg {
             ev: [const { AtomicU64::new(0) }; NEV],
             ev_local: [const { AtomicU64::new(0) }; NEV],
             oom_group: AtomicBool::new(false),
+            memsw_max: AtomicU64::new(MAX),
+            memsw_wm: AtomicU64::new(0),
+            failcnt: AtomicU64::new(0),
+            memsw_failcnt: AtomicU64::new(0),
+            kmem_wm: AtomicU64::new(0),
+            tcp_max: AtomicU64::new(MAX),
+            swappiness: AtomicU32::new(60),
+            oom_kill_disable: AtomicBool::new(false),
+            under_oom: AtomicU32::new(0),
+            v1: AtomicBool::new(false),
         }
     }
 
@@ -140,10 +176,23 @@ impl Memcg {
     fn reset(&self, parent: u16, cg: u64) {
         self.parent.store(parent, Relaxed);
         self.cg.store(cg, Relaxed);
-        for a in [&self.usage, &self.watermark, &self.local_wm, &self.low, &self.min, &self.swap, &self.swap_wm, &self.swap_local_wm] {
+        for a in [
+            &self.usage,
+            &self.watermark,
+            &self.local_wm,
+            &self.low,
+            &self.min,
+            &self.swap,
+            &self.swap_wm,
+            &self.swap_local_wm,
+            &self.memsw_wm,
+            &self.failcnt,
+            &self.memsw_failcnt,
+            &self.kmem_wm,
+        ] {
             a.store(0, Relaxed);
         }
-        for a in [&self.max, &self.high, &self.swap_max, &self.swap_high] {
+        for a in [&self.max, &self.high, &self.swap_max, &self.swap_high, &self.memsw_max, &self.tcp_max] {
             a.store(MAX, Relaxed);
         }
         for a in &self.stat {
@@ -153,7 +202,36 @@ impl Memcg {
             a.store(0, Relaxed);
         }
         self.oom_group.store(false, Relaxed);
+        // v1 の swappiness と oom_kill_disable は親のもの (Linux の mem_cgroup_css_alloc。根の swappiness は vm.swappiness)
+        let up = get(parent);
+        self.swappiness.store(up.map_or(crate::vm::SWAPPINESS.load(Relaxed) as u32, |p| p.swappiness.load(Relaxed)), Relaxed);
+        self.oom_kill_disable.store(up.is_some_and(|p| p.oom_kill_disable.load(Relaxed)), Relaxed);
+        self.under_oom.store(0, Relaxed);
+        self.v1.store(false, Relaxed);
         self.state.store(LIVE, Release);
+    }
+
+    /// memory とスワップをあわせたもの (v1 の memsw.usage_in_bytes)
+    pub fn memsw(&self) -> u64 {
+        self.usage.load(Relaxed) + self.swap.load(Relaxed)
+    }
+
+    /// memory.max と v1 の memsw の上限を、こえているページの数 (大きいほう)
+    // [lockless]
+    pub fn over(&self) -> u64 {
+        let u = self.usage.load(Relaxed);
+        u.saturating_sub(self.max.load(Relaxed)).max((u + self.swap.load(Relaxed)).saturating_sub(self.memsw_max.load(Relaxed)))
+    }
+
+    /// あと n ページ足しても memory.max と v1 の memsw の上限をこえない
+    pub fn fits(&self, n: u64) -> bool {
+        let u = self.usage.load(Relaxed) + n;
+        u <= self.max.load(Relaxed) && u + self.swap.load(Relaxed) <= self.memsw_max.load(Relaxed)
+    }
+
+    /// v1 の memsw の上限に当たっている (スワップへ追い出しても空かない: Linux の MEMCG_RECLAIM_MAY_SWAP を落とす)
+    pub fn memsw_full(&self) -> bool {
+        self.memsw() >= self.memsw_max.load(Relaxed)
     }
 
     /// まだページを持つか (消えかけのものを空けてよいか)
@@ -282,18 +360,27 @@ pub enum Limit {
 }
 
 /// s から根の手前まで n ページ足す (Linux の page_counter_try_charge)。上限をこえるところがあれば、そこまでに足した
-/// ぶんを戻して、そのところ (Linux の mem_over_limit) を返す。いちばん多かったときも上げる
+/// ぶんを戻して、そのところ (Linux の mem_over_limit) を返す。いちばん多かったときも上げる。v1 の memsw の上限 (usage +
+/// swap) は memory の上限より先に見る (Linux の try_charge_memcg の do_memsw_account)。memory.max と memsw に当たったら
+/// failcnt を数える (速い道の high はのぞく: 大きなロックの道でもう一度 max で見る)
 // [lockless]
 pub fn try_charge(s: u16, n: u64, lim: Limit) -> Result<(), u16> {
     let mut c = s;
     while let Some(m) = get(c) {
         let new = m.usage.fetch_add(n, AcqRel) + n;
-        let cap = match lim {
-            Limit::None => u64::MAX,
-            Limit::Max => m.max.load(Relaxed),
-            Limit::High => m.max.load(Relaxed).min(m.high.load(Relaxed)),
+        let swap = m.swap.load(Relaxed);
+        let (max, cap) = match lim {
+            Limit::None => (u64::MAX, u64::MAX),
+            Limit::Max => (m.max.load(Relaxed), m.max.load(Relaxed)),
+            Limit::High => (m.max.load(Relaxed), m.max.load(Relaxed).min(m.high.load(Relaxed))),
         };
-        if new > cap {
+        let memsw_over = lim != Limit::None && new + swap > m.memsw_max.load(Relaxed);
+        if memsw_over || new > cap {
+            if memsw_over {
+                m.memsw_failcnt.fetch_add(1, Relaxed);
+            } else if new > max && lim == Limit::Max {
+                m.failcnt.fetch_add(1, Relaxed);
+            }
             m.usage.fetch_sub(n, AcqRel);
             let mut u = s;
             while u != c {
@@ -305,6 +392,7 @@ pub fn try_charge(s: u16, n: u64, lim: Limit) -> Result<(), u16> {
         }
         m.watermark.fetch_max(new, Relaxed);
         m.local_wm.fetch_max(new, Relaxed);
+        m.memsw_wm.fetch_max(new + swap, Relaxed);
         c = m.parent.load(Relaxed);
     }
     Ok(())
@@ -335,10 +423,17 @@ fn stat_add(s: u16, kind: u16, d: i64) {
         KSTACK => (S_KSTACK, Some(S_KERNEL)),
         _ => return,
     };
+    let user = matches!(kind, ANON | FILE | SHMEM);
     for (_, m) in chain(s) {
         m.stat[a].fetch_add(d, Relaxed);
         if let Some(b) = b {
-            m.stat[b].fetch_add(d, Relaxed);
+            let new = m.stat[b].fetch_add(d, Relaxed) + d;
+            if b == S_KERNEL {
+                m.kmem_wm.fetch_max(new.max(0) as u64, Relaxed);
+            }
+        }
+        if user {
+            m.vm[if d > 0 { V_PGPGIN } else { V_PGPGOUT }].fetch_add(d.unsigned_abs(), Relaxed);
         }
     }
 }
@@ -453,10 +548,10 @@ pub fn swap_room(s: u16) -> u64 {
     chain(s).map(|(_, m)| m.swap_max.load(Relaxed).saturating_sub(m.swap.load(Relaxed))).min().unwrap_or(u64::MAX)
 }
 
-/// s から根の手前のどこかが memory.max をこえている (上限を見ない charge のあと: ファイルのページ)
+/// s から根の手前のどこかが memory.max (か v1 の memsw の上限) をこえている (上限を見ない charge のあと: ファイルのページ)
 // [lockless]
 pub fn over_limit(s: u16) -> bool {
-    chain(s).any(|(_, m)| m.usage.load(Relaxed) > m.max.load(Relaxed))
+    chain(s).any(|(_, m)| m.over() > 0)
 }
 
 /// page (kalloc のページ) を charge した入れもの (していなければ 0)。入れものの中の回収 (ext4 のキャッシュ) が見る
@@ -558,7 +653,27 @@ pub fn handle_high() {
     crate::proc::current().memcg_high = 0;
 }
 
-/// いまのタスクの入れもので、memory.max をこえるところ (いまこえているもの: なければ 0)。charge のしくじりのあとに
+/// いまのタスクの入れもので、memory.max (か v1 の memsw の上限) をこえるところ (いまこえているもの: なければ 0)。
+/// charge のしくじりのあとに
 pub fn over_max(s: u16) -> u16 {
-    chain(s).find(|(_, m)| m.usage.load(Relaxed) + 1 > m.max.load(Relaxed)).map_or(0, |(c, _)| c)
+    chain(s).find(|(_, m)| !m.fits(1)).map_or(0, |(c, _)| c)
+}
+
+/// 子の入れもの (消えかけのものも: v1 の memory.stat の、その入れものだけの数をだすのに引く)
+pub fn kids(s: u16) -> impl Iterator<Item = &'static Memcg> {
+    (1..NSLOT as u16).filter_map(get).filter(move |m| m.state.load(Acquire) != FREE && m.parent.load(Relaxed) == s)
+}
+
+/// s とその子孫の入れものの番号 (消えかけのものも)
+pub fn subtree(s: u16) -> impl Iterator<Item = u16> {
+    (1..NSLOT as u16).filter(move |&c| get(c).is_some_and(|m| m.state.load(Acquire) != FREE) && descends(c, s))
+}
+
+/// 入れもの s の上限の回収で、無名のページをスワップへ追い出してよいか (Linux の get_scan_count: cgroup の回収で
+/// swappiness が 0 なら SCAN_FILE。v1 の swappiness はその入れもののもの、v2 は vm.swappiness。v1 の memsw の上限に
+/// 当たっているときも追い出さない: Linux の try_charge_memcg が MEMCG_RECLAIM_MAY_SWAP を落とす)
+pub fn may_swap(s: u16) -> bool {
+    let Some(m) = get(s) else { return true };
+    let sw = if m.v1.load(Relaxed) { m.swappiness.load(Relaxed) as usize } else { crate::vm::SWAPPINESS.load(Relaxed) };
+    sw != 0 && !m.memsw_full()
 }

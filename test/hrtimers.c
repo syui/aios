@@ -111,11 +111,12 @@ int main(void) {
   setitimer(ITIMER_REAL, &off, NULL);
   printf("itimer 1 ms x 50: at least 49 ms %d, under 200 ms %d, left <= interval %d, interval %ld us\n", el >= 49000000, el < 200000000, icur.it_value.tv_sec == 0 && icur.it_value.tv_usec <= 1000, (long)icur.it_interval.tv_usec);
   // 間 200 us の itimer をハンドラで受けながら眠る
-  sigprocmask(SIG_UNBLOCK, &al, NULL);
+  // (止める前に鳴った SIGALRM がまだ待っていることがあるので、ハンドラをつけてから受けるようにする)
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_alrm;
   sigaction(SIGALRM, &sa, NULL);
+  sigprocmask(SIG_UNBLOCK, &al, NULL);
   struct itimerval fast = {{0, 200}, {0, 200}};
   t0 = now();
   setitimer(ITIMER_REAL, &fast, NULL);

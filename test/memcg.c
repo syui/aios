@@ -1,6 +1,6 @@
 // cgroup v2 の memory controller (手本の test/linux.config の MEMCG。MEMCG は BLK_CGROUP を選ぶので io controller も)
 // が Linux と同じか:
-//   root      /proc/cgroups の blkio (io の v1 の名前) と memory の行 (memory は MEMCG_V1 がないので出ない)、根の
+//   root      /proc/cgroups の blkio (io の v1 の名前) と memory の行 (memory は MEMCG_V1 があるので出る)、根の
 //             cgroup.controllers、根の memory.* と io.* のファイル (memory.stat と memory.reclaim と io.stat)、memory.stat の
 //             言葉、memory.reclaim の書きかた
 //   files     子の memory.* (許可と既定)、cgroup.stat の nr_subsys_memory と nr_subsys_io、孫の cgroup.controllers

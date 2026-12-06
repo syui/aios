@@ -1,10 +1,10 @@
 // cgroup v1 の木 (Linux の kernel/cgroup/cgroup-v1.c): controller のない名前つきの木 (systemd の name=systemd や古い
-// コンテナの道具が使う) と、v2 で使っていない controller (cpu、pids、blkio) を移した木と、v1 にだけある cpuacct の木。
-// 手本の test/linux.config の CGROUPS と CGROUP_CPUACCT
+// コンテナの道具が使う) と、v2 で使っていない controller (cpu、blkio、memory、pids) を移した木と、v1 にだけある
+// cpuacct の木。手本の test/linux.config の CGROUPS、CGROUP_CPUACCT、MEMCG_V1
 //
 //   マウント  mount -t cgroup -o none,name=NAME は新しい木、name=NAME (none なし) はある木をかぶせる (なければ EINVAL)。
 //             NAME は [A-Za-z0-9._-] で 63 字まで (空、二度、ほかの字は EINVAL)。none だけ、知らない言葉も EINVAL。
-//             controller (cpu、cpuacct、blkio、pids。all となにも書かないときはみな) は、同じ組の木があればそれ、名前が
+//             controller (cpu、cpuacct、blkio、memory、pids。all となにも書かないときはみな) は、同じ組の木があればそれ、名前が
 //             同じで組がちがえば EBUSY。新しい木は cgroup.rs の v1_bind が v2 から移す (Linux の rebind_subsystems: v2 の子が
 //             使っているか、ほかの v1 の木にあれば EBUSY)。新しい木は cgroup の namespace のはじめのものの中だけ (EPERM)。
 //             release_agent= ははじめのユーザーの namespace の CAP_SYS_ADMIN (EINVAL)。ある木をかぶせるときは、名前と
@@ -19,8 +19,8 @@
 //             小さい順で同じものは 1 つ (Linux の pidlist): cgroup.procs はスレッドのいるプロセス、tasks はスレッド。
 //             notify_on_release と clone_children は kstrtoull (0 でなければ立つ)。release_agent に書くのははじめの
 //             ユーザーの namespace の CAP_SYS_ADMIN (EPERM)、前後の空白をのぞく。cgroup.sane_behavior に書くと EINVAL。
-//             0 バイトの書きこみはなにもしない。controller のファイル (cpu.*、cpuacct.*、blkio.*、pids.*) は木がその
-//             controller を持つときだけ
+//             0 バイトの書きこみはなにもしない。controller のファイル (cpu.*、cpuacct.*、blkio.*、memory.* と
+//             cgroup.event_control、pids.*) は木がその controller を持つときだけ
 //             (中身は cgroup.rs の v1_read と v1_write: v1 の cgroup ごとの影の入れもの)
 //   移す      cgroup.procs (プロセスのスレッドみな) か tasks (スレッド 1 つ) に pid を書く: 前後の空白をのぞいた
 //             kstrtoint (0 は自分)。数でない・負は EINVAL、いなければ ESRCH、カーネルのスレッドは EINVAL、書く人の
@@ -33,7 +33,7 @@
 // release_agent は覚えて見せるだけで、空になっても動かさない (aios に usermode helper がない)。xattr は見せるだけ。
 // cgroup の namespace は v2 だけ (v1 のパスは木の根から)
 use crate::cell::Bkl;
-use crate::cgroup::{C_CPU, C_CPUACCT, C_IO, C_PIDS};
+use crate::cgroup::{C_CPU, C_CPUACCT, C_IO, C_MEMORY, C_PIDS};
 use crate::proc::{self, State};
 use crate::vfs::*;
 use alloc::boxed::Box;
@@ -53,8 +53,8 @@ const NAME_MAX: usize = 63;
 /// release_agent の長さ (Linux の PATH_MAX: 終わりの 0 をのぞいて)
 const AGENT_MAX: usize = 4095;
 /// v1 にもある controller の名前 (Linux の legacy_name: /proc/cgroups と同じ) と cgroup.rs のビット (ssid の順)
-const SUBSYS: [(&str, u8); 4] = [("cpu", C_CPU), ("cpuacct", C_CPUACCT), ("blkio", C_IO), ("pids", C_PIDS)];
-const ALL: u8 = C_CPU | C_CPUACCT | C_IO | C_PIDS;
+const SUBSYS: [(&str, u8); 5] = [("cpu", C_CPU), ("cpuacct", C_CPUACCT), ("blkio", C_IO), ("memory", C_MEMORY), ("pids", C_PIDS)];
+const ALL: u8 = C_CPU | C_CPUACCT | C_IO | C_MEMORY | C_PIDS;
 
 const F_CLONE: u8 = 0;
 const F_PROCS: u8 = 1;
@@ -67,9 +67,9 @@ const ANY: u8 = 0;
 const ROOT_ONLY: u8 = 1;
 const NOT_ROOT: u8 = 2;
 /// (名前, 許し, どこにあるか, controller: 0 は cgroup のもの。木がその controller を持つときだけ)。controller のものは
-/// Linux の cpu_legacy_files、cpuacct.c の files、blkcg_legacy_files と throtl_legacy_files、pids_files_legacy (中身は
-/// cgroup.rs の v1_read と v1_write)
-const FILES: [(&str, u32, u8, u8); 34] = [
+/// Linux の cpu_legacy_files、cpuacct.c の files、blkcg_legacy_files と throtl_legacy_files、mem_cgroup_legacy_files と
+/// memsw_files (NUMA と SLUB_DEBUG のないとき)、pids_files_legacy (中身は cgroup.rs の v1_read と v1_write)
+const FILES: [(&str, u32, u8, u8); 59] = [
     ("cgroup.clone_children", 0o644, ANY, 0),
     ("cgroup.procs", 0o644, ANY, 0),
     ("cgroup.sane_behavior", 0o444, ROOT_ONLY, 0),
@@ -100,6 +100,31 @@ const FILES: [(&str, u32, u8, u8); 34] = [
     ("blkio.throttle.io_service_bytes_recursive", 0o444, ANY, C_IO),
     ("blkio.throttle.io_serviced", 0o444, ANY, C_IO),
     ("blkio.throttle.io_serviced_recursive", 0o444, ANY, C_IO),
+    ("memory.usage_in_bytes", 0o444, ANY, C_MEMORY),
+    ("memory.max_usage_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.limit_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.soft_limit_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.failcnt", 0o644, ANY, C_MEMORY),
+    ("memory.stat", 0o444, ANY, C_MEMORY),
+    ("memory.force_empty", 0o200, ANY, C_MEMORY),
+    ("memory.use_hierarchy", 0o644, ANY, C_MEMORY),
+    ("cgroup.event_control", 0o200, ANY, C_MEMORY),
+    ("memory.swappiness", 0o644, ANY, C_MEMORY),
+    ("memory.move_charge_at_immigrate", 0o644, ANY, C_MEMORY),
+    ("memory.oom_control", 0o644, ANY, C_MEMORY),
+    ("memory.pressure_level", 0o444, ANY, C_MEMORY),
+    ("memory.kmem.limit_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.kmem.usage_in_bytes", 0o444, ANY, C_MEMORY),
+    ("memory.kmem.failcnt", 0o644, ANY, C_MEMORY),
+    ("memory.kmem.max_usage_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.kmem.tcp.limit_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.kmem.tcp.usage_in_bytes", 0o444, ANY, C_MEMORY),
+    ("memory.kmem.tcp.failcnt", 0o644, ANY, C_MEMORY),
+    ("memory.kmem.tcp.max_usage_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.memsw.usage_in_bytes", 0o444, ANY, C_MEMORY),
+    ("memory.memsw.max_usage_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.memsw.limit_in_bytes", 0o644, ANY, C_MEMORY),
+    ("memory.memsw.failcnt", 0o644, ANY, C_MEMORY),
     ("pids.max", 0o644, NOT_ROOT, C_PIDS),
     ("pids.current", 0o444, NOT_ROOT, C_PIDS),
     ("pids.peak", 0o444, NOT_ROOT, C_PIDS),
@@ -107,6 +132,7 @@ const FILES: [(&str, u32, u8, u8); 34] = [
 ];
 /// cgroup ごとの番号の幅 (ディレクトリと、そのあとにファイルの ino)
 const STRIDE: u64 = 64;
+const _: () = assert!(FILES.len() < STRIDE as usize);
 
 /// 許しと持ち主と時刻 (Linux の kernfs の iattr)
 #[derive(Clone, Copy)]

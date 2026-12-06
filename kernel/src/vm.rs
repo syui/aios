@@ -90,6 +90,10 @@ struct Cached {
 pub static DIRTY_EXPIRE: AtomicUsize = AtomicUsize::new(3000);
 /// ときどきの書き出しの間 (1/100 秒。0 なら書かない: Linux の vm.dirty_writeback_centisecs)
 pub static DIRTY_WRITEBACK: AtomicUsize = AtomicUsize::new(500);
+/// 無名のページをどれだけスワップへ出すか (0 から 200: Linux の vm.swappiness)。aios の回収は、cgroup v1 の根の
+/// memory.swappiness と、v1 の入れものを作るときの初めの値に使う (入れものの回収は、その入れものの値が 0 なら
+/// 無名のページを追い出さない)
+pub static SWAPPINESS: AtomicUsize = AtomicUsize::new(60);
 
 /// 表も 1 つ参照を持つ。だれも写さなくなったら (参照が表とファイルシステムとページキャッシュだけになったら) 書き戻して捨てる
 static SHARED_FILE: Bkl<BTreeMap<FileKey, Cached>> = Bkl::new(BTreeMap::new());
@@ -3405,7 +3409,7 @@ impl PageTable {
         const WANT: usize = 32;
         let mut got = shrink_cache_memcg(over, WANT);
         got += shrink_memcg(over, WANT.saturating_sub(got));
-        if got < WANT && swap::has_room() {
+        if got < WANT && swap::has_room() && crate::memcg::may_swap(over) {
             if crate::memcg::swap_room(over) == 0 {
                 crate::memcg::notify(over, crate::memcg::E_SWAP_MAX);
                 crate::memcg::notify(over, crate::memcg::E_SWAP_FAIL);
