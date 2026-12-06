@@ -1,7 +1,7 @@
-# カーネル (地図、守り、ヒープ、cgroup)
+# カーネル (地図、守り、ヒープ、スタック、cgroup)
 
 カーネルのファイルの地図 (kernel/kernel.json) と core と extra のつなぎかた、だれが表を守るか (cell.rs)、切って起こす
-砂場 (aios.off=)、ヒープが足りないときの道、cgroup v2。
+砂場 (aios.off=)、ヒープが足りないときの道、カーネルのスタックのガード、cgroup v2。
 
 ## カーネルの地図 (kernel/kernel.json)
 
@@ -78,10 +78,10 @@ atomic な印: TSYNC がほかのスレッドの cred を書くのと競らな�
 | `Once<T>` | 1 度だけ入れる | 入ったあとは、どの CPU もロックなしで読む (ルートの ext4 など) |
 | `Early<T>` | 起動のとき (ほかの CPU を起こす前) だけ書く | 読むのはロックなし (DTB の写し、UART・割り込みの番地、RAM の上限、ディスクの区画、vDSO のページ)。ほかの CPU が動いてから書けば、呼んだ場所を知らせる |
 | `PerCpu<T>` | CPU ごとに 1 つ | 自分の CPU の分だけを、割り込みを止めて (ヒープの置き場、まとめて作った乱数、いまのスレッド、スケジューラの文脈)。割り込みが止まっているかは触るたびには見ない (QEMU では DAIF を読むのが重い)。かわりに `test/kernel-json.py` が、割り込みを開けるのはスケジューラが眠るところと SpinLock の戻しだけであることを見る |
-| `Raw<T>` | 番地を渡した先のきまり | Rust からは参照を作らず、番地だけ (ヒープの区画、カーネルのスタック、プロセスの表) |
+| `Raw<T>` | 番地を渡した先のきまり | Rust からは参照を作らず、番地だけ (ヒープの区画、カーネルのスタックとその写しの表、あふれ用のスタック、プロセスの表) |
 | `SpinLock<T>` | 自分のロック | kmsg の輪、パスの覚えの版の表、ヒープの「どこで取ったか」の表 |
 
-いまは Bkl 128、Once 8、Early 47、PerCpu 5、Raw 5 で、のこりは atomic。`static mut` は 1 つだけ (boot.rs のアセンブリが
+いまは Bkl 140、Once 8、Early 49、PerCpu 5、Raw 7 で、のこりは atomic。`static mut` は 1 つだけ (boot.rs のアセンブリが
 持つページ表 `boot_l1_hi`。extern の中なので型を変えられない)。`test/vm-check.sh` の `bkl-unlocked` と CI の VM test は
 `/proc/bkl` に unlocked があれば落ちる。`echo "bkl selftest" > /proc/ai/ctl` は BKL をいったん放して `Bkl` を触り、見はりが
 気づくかを確かめる (`bkl: selftest ok`)。Linux は、どのデータをどのロックが守るかをコメントに書き、lockdep は実行時に
@@ -134,6 +134,27 @@ alloc+free は 144 ns。TLSF を通ると 310 ns)。カーネルの中は IRQ �
 - `ctl` の `page cycle` は空きをみな取ってから返し、`page check` は空きの決まり (境目にそろう、重ならない、まとめ残しが
   ない、数があう、参照の数が 0) を確かめる (vm-check の ai-page-buddy)。大きさごとの数は `/proc/buddyinfo` と
   `/proc/ai/mem` の `ram.blocks` (aish の `mem`)
+
+## カーネルのスタック (ガードのページ)
+
+スレッドごとのカーネルのスタック (proc.rs の KSTACKS: 16 KiB ずつ 512 こ) は、そのまま (通常のメモリの写しの中) では
+使わず、TTBR1 の L1 の 1 つ (memlayout.rs の KSTACK_L1。装置の置き場の後ろに 1 つあけて) に 32 KiB ごとに写し、あいだの
+16 KiB は写さない (ガード: Linux の CONFIG_VMAP_STACK)。前は 16 KiB ずつすきまなしに並んでいて、あふれると、ひとつ前の
+スロットのスタックの上の TrapFrame をだまってこわした (cgroup1.rs の Cg が大きくなったとき、ほかのプロセスの sudo の
+戻り値がこわれて見つかった)。
+
+- 写しは 4 KiB のページで、実行しない (PXN と UXN)。KPTI のときは nG。v2p は写しの番地を KSTACKS の物理アドレスに
+  もどす (DMA の入れものがスタックにあっても)
+- スタックは 32 KiB にそろうので、中の sp は 14 ビットめが 0、下へあふれてガードに入ると 1。EL1 から入るベクタ
+  (trap.rs の VENTRY_EL1) は、TrapFrame を置く前に、レジスタをこわさずに 14 ビットめを見る (Linux の kernel_ventry と
+  同じ足し引き)。1 なら sp が写しの L1 の中かを見る (起動とスケジューラの CPU ごとのスタックはそこになく、あふれでは
+  ない)。あふれなら CPU ごとのあふれ用のスタック (16 KiB) に移り、Linux の handle_bad_stack と同じく
+  `Insufficient stack space to handle exception!`、ESR、FAR、スタックのはんい、CPU と PID と名前、pc / lr / sp を出して
+  `kernel stack overflow` で panic する (バックトレースは写しの中のフレームもたどる)。あふれたスタックはもう使えず、
+  大きなロックも持ったままなので、そのプロセスだけを止めることはしない (Linux も panic)
+- わざと起こす: `/proc/ai/ctl` に `stack exhaust` (root だけ。Linux の lkdtm の EXHAUST_STACK: 1 KiB のフレームで 64 段)。
+  VM が止まるので CI には入れず、手で `kpti=1` のときとそうでないときに確かめた (`Task stack` に、あふれたスタック)
+- 起動 (64 KiB) とスケジューラ (smp.rs、16 KiB) の CPU ごとのスタックにはまだガードがない
 
 ## cgroup v2
 

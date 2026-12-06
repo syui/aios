@@ -51,6 +51,8 @@
 //                             パケットを通してみる (counter も conntrack も変えない)。道は /proc/ai/fw の trace の行
 //               panic [TEXT]  カーネルを panic させる (root だけ。panic の出力とバックトレースを確かめる。Linux の
 //                             sysrq-trigger の c と同じ)
+//               stack exhaust  カーネルのスタックをわざとあふれさせる (root だけ。ガードのページで止まって panic するかを
+//                             確かめる: memlayout::map_kstacks。Linux の lkdtm の EXHAUST_STACK と同じ)
 use alloc::format;
 use alloc::string::String;
 use crate::debug::esc;
@@ -264,9 +266,28 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
             }
             panic!("/proc/ai/ctl: {}", if arg.is_empty() { "panic" } else { arg });
         }
+        "stack" if arg == "exhaust" => {
+            const EPERM: i64 = 1;
+            if crate::proc::current().cred.euid != 0 {
+                return Err(-EPERM);
+            }
+            crate::println!("aiproc: calling a function with a 1024 byte frame to depth 64 ...");
+            recursive_loop(64);
+            crate::println!("aiproc: FAIL: survived without exhausting stack?!");
+        }
         _ => return Err(crate::why::inval()),
     }
     Ok(())
+}
+
+/// stack exhaust: 1 KiB ずつスタックを使って remaining 段まで呼ぶ (Linux の lkdtm の recursive_loop)
+#[inline(never)]
+fn recursive_loop(remaining: usize) -> usize {
+    let mut buf = [0u8; 1024];
+    buf.fill(remaining as u8);
+    core::hint::black_box(&mut buf);
+    let ret = if remaining == 0 { 0 } else { recursive_loop(core::hint::black_box(remaining - 1)) };
+    core::hint::black_box(buf.iter().fold(ret, |a, &b| a + b as usize))
 }
 
 /// /proc/ai/threads: すべてのスレッドを 1 行 1 つの JSON で (AI が読む。aish-sys の threads と hang)。

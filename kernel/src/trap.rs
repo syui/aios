@@ -29,6 +29,35 @@ core::arch::global_asm!(
     b       trap_common
 .endm
 
+// EL1 (SP_EL1) から入るところ: カーネルのスタックのあふれ (Linux の VMAP_STACK の kernel_ventry): 置く前に、sp の
+// 14 ビットめを見る (memlayout::map_kstacks: 写したスタックの中なら 0、下のガードなら 1)。レジスタをこわさずに見る
+// (sp に x0 を足しておき、x0 = sp をつくり、もどす)。1 なら x0 を sp_el0 に置いて (EL1 のあいだ sp_el0 は使っておらず、
+// trap_common が置いて trap_ret がもどす)、sp が写したスタックの L1 の中かを見る。CPU ごとのスタック (起動とスケジューラ)
+// はそこになく、14 ビットめが 1 でもあふれではない
+.macro VENTRY_EL1 kind
+    .balign 0x80
+    sub     sp, sp, #272
+    add     sp, sp, x0
+    sub     x0, sp, x0
+    tbnz    x0, #14, 1f
+    sub     x0, sp, x0
+    sub     sp, sp, x0
+2:
+    stp     x0, x1, [sp, #0]
+    mov     x1, #\kind
+    b       trap_common
+1:
+    sub     x0, sp, x0
+    sub     sp, sp, x0
+    msr     sp_el0, x0
+    mov     x0, sp
+    ubfx    x0, x0, #30, #9
+    cmp     x0, #{kstack_l1}
+    mrs     x0, sp_el0
+    b.ne    2b
+    b       kstack_overflow
+.endm
+
 .macro VENTRY_BHB kind, how
     .balign 0x80
     sub     sp, sp, #272
@@ -68,10 +97,10 @@ core::arch::global_asm!(
     VENTRY 1
     VENTRY 2
     VENTRY 3
-    VENTRY 4
-    VENTRY 5
-    VENTRY 6
-    VENTRY 7
+    VENTRY_EL1 4
+    VENTRY_EL1 5
+    VENTRY_EL1 6
+    VENTRY_EL1 7
     .if \how == 0
     VENTRY 8
     VENTRY 9
@@ -99,6 +128,47 @@ core::arch::global_asm!(
     VTABLE vectors_bhb_insn, 2
     VTABLE vectors_bhb_hvc, 3
     VTABLE vectors_bhb_smc, 4
+
+// カーネルのスタックがあふれた (Linux の __bad_stack と handle_bad_stack): sp はガードの中。CPU ごとのあふれ用の
+// スタックに移り、TrapFrame を置いて kstack_overflow_handler へ (もどらない)。x0 は sp_el0 に、あふれた sp は
+// tpidrro_el0 に (EL1 のあいだは 0。もどらないので、ユーザーに見えることはない)
+kstack_overflow:
+    mov     x0, sp
+    msr     tpidrro_el0, x0
+    adrp    x0, {ovf}
+    add     x0, x0, :lo12:{ovf}
+    mov     sp, x0
+    mrs     x0, tpidr_el1
+    add     x0, x0, #1
+    lsl     x0, x0, #{ovf_shift}
+    add     sp, sp, x0
+    sub     sp, sp, #272
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    stp     x18, x19, [sp, #144]
+    stp     x20, x21, [sp, #160]
+    stp     x22, x23, [sp, #176]
+    stp     x24, x25, [sp, #192]
+    stp     x26, x27, [sp, #208]
+    stp     x28, x29, [sp, #224]
+    mrs     x2, elr_el1
+    stp     x30, x2, [sp, #240]
+    mrs     x0, sp_el0
+    stp     x0, x1, [sp, #0]
+    mrs     x2, spsr_el1
+    mrs     x3, tpidrro_el0
+    msr     tpidrro_el0, xzr
+    stp     x2, x3, [sp, #256]
+    mov     x0, sp
+    bl      kstack_overflow_handler
+3:  wfe
+    b       3b
 
 trap_common:
     stp     x2, x3, [sp, #16]
@@ -275,7 +345,39 @@ tramp_end:
     bhb_k = sym crate::cpuvuln::BHB_K,
     kpti = sym KPTI,
     tramp_vbar = sym TRAMP_VBAR,
+    kstack_l1 = const crate::memlayout::KSTACK_L1,
+    ovf = sym OVERFLOW_STACKS,
+    ovf_shift = const OVERFLOW_STACK_SIZE.trailing_zeros(),
 );
+
+/// CPU ごとの、カーネルのスタックがあふれたときに移るスタック (Linux の overflow_stack)
+const OVERFLOW_STACK_SIZE: usize = 16 * 1024;
+#[repr(C, align(16))]
+struct OverflowStacks([[u8; OVERFLOW_STACK_SIZE]; crate::smp::MAXCPU]);
+static OVERFLOW_STACKS: crate::cell::Raw<OverflowStacks> = crate::cell::Raw::new(OverflowStacks([[0; OVERFLOW_STACK_SIZE]; crate::smp::MAXCPU]));
+
+/// カーネルのスタックがあふれた (Linux の handle_bad_stack): あふれ用のスタックの上で、知らせて止まる。tf の sp_el0 の
+/// ところは、あふれた sp (例外の入口で TrapFrame の分をひいたもの)
+#[unsafe(no_mangle)]
+extern "C" fn kstack_overflow_handler(tf: &TrapFrame) -> ! {
+    let (esr, far) = (esr(), far());
+    let sp = tf.sp_el0 as usize + 272;
+    crate::println!("Insufficient stack space to handle exception!");
+    crate::println!("ESR: {:#018x} -- EC {:#x}", esr, esr >> 26);
+    crate::println!("FAR: {:#018x}", far);
+    // ガード (下の 16 KiB) は、その上のスタックのもの
+    let k = (sp.wrapping_sub(crate::memlayout::KSTACK_VA) + crate::memlayout::KSTACK_SIZE) / crate::memlayout::KSTACK_STRIDE;
+    let lo = crate::memlayout::KSTACK_VA + k * crate::memlayout::KSTACK_STRIDE;
+    crate::println!("Task stack:     [{:#018x}..{:#018x}]", lo, lo + crate::memlayout::KSTACK_SIZE);
+    let o = OVERFLOW_STACKS.ptr() as usize + crate::smp::id() * OVERFLOW_STACK_SIZE;
+    crate::println!("Overflow stack: [{:#018x}..{:#018x}]", o, o + OVERFLOW_STACK_SIZE);
+    match crate::proc::try_current() {
+        Some(p) => crate::println!("CPU: {} PID: {} Comm: {}", crate::smp::id(), p.pid, p.comm()),
+        None => crate::println!("CPU: {}", crate::smp::id()),
+    }
+    crate::println!("pc : {:#018x} lr : {:#018x} sp : {:#018x}", tf.elr, tf.x[30], sp);
+    panic!("kernel stack overflow");
+}
 
 /// KPTI をしているか (trap_common と trap_ret の asm が読む: 0 か 1)
 static KPTI: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);

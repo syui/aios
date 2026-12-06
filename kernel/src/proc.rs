@@ -64,7 +64,7 @@ pub fn default_rlimits() -> [[u64; 2]; RLIM_NLIMITS] {
         [INF, INF],              // RTTIME
     ]
 }
-const KSTACK_SIZE: usize = 16 * 1024;
+use crate::memlayout::KSTACK_SIZE;
 /// カーネルのスタックのページの数 (memory の入れものに数える: memcg::charge_stack)
 const KSTACK_PAGES: u64 = (KSTACK_SIZE / crate::memlayout::PGSIZE) as u64;
 
@@ -1168,8 +1168,9 @@ impl Proc {
         (self as *const Proc as usize - PROCS.ptr() as usize) / size_of::<Proc>()
     }
 
+    /// カーネルのスタックは KSTACKS を、ガードをはさんで写したところで使う (memlayout::map_kstacks)
     fn kstack_top(&self) -> usize {
-        KSTACKS.ptr() as usize + (self.slot() + 1) * KSTACK_SIZE
+        crate::memlayout::KSTACK_VA + self.slot() * crate::memlayout::KSTACK_STRIDE + KSTACK_SIZE
     }
 
     pub fn tf_ref(&self) -> &TrapFrame {
@@ -1239,11 +1240,17 @@ impl Proc {
     }
 }
 
-#[repr(C, align(16))]
+#[repr(C, align(4096))]
 struct KStacks([[u8; KSTACK_SIZE]; NPROC]);
 
-/// スレッドごとのカーネルのスタック (番地を切りかえと例外の入口に渡すだけ。中はそのスレッドが使う)
+/// スレッドごとのカーネルのスタック (番地を切りかえと例外の入口に渡すだけ。中はそのスレッドが使う)。ここをじかには
+/// 使わず、ガードのページをはさんで写したところ (kstack_top) で使う
 static KSTACKS: Raw<KStacks> = Raw::new(KStacks([[0; KSTACK_SIZE]; NPROC]));
+
+/// カーネルのスタックを、ガードのページをはさんで写す (Linux の VMAP_STACK)。KPTI を決めたあと、最初の Proc の前に
+pub fn map_kstacks() {
+    crate::memlayout::map_kstacks(KSTACKS.ptr() as usize);
+}
 /// プロセスとスレッドの表 (procs())
 static PROCS: Raw<[Proc; NPROC]> = Raw::new([const { Proc::UNUSED }; NPROC]);
 /// CPU ごと: いま走らせている Proc の添字と、スケジューラの文脈

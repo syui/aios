@@ -182,6 +182,8 @@ pub extern "C" fn kmain() -> ! {
     efirt::init();
     // CPU のぜい弱性 (Spectre / Meltdown) と、SSBS の手当て
     cpuvuln::init();
+    // カーネルのスタックを、ガードのページをはさんで写す (KPTI の nG を決めたあと、最初のプロセスの前に)
+    proc::map_kstacks();
     println!("initrd: {} entries", initrd::count());
     dtb::summary();
     // 実験のために切ったところ (aios.off=)
@@ -350,7 +352,7 @@ fn backtrace() {
     // ヒープを使わない (ヒープが足りなくて panic したときにも出せるように)
     print!("backtrace:");
     for _ in 0..32 {
-        if fp % 16 != 0 || fp < lo || fp + 16 > hi {
+        if fp % 16 != 0 || (fp < lo || fp + 16 > hi) && !memlayout::is_kstack(fp, 16) {
             break;
         }
         let (next, lr) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
