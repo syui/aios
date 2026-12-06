@@ -251,7 +251,7 @@ register_cgroup_changed)、pids.events。inotify はそのファイルと cgroup
 
 Linux の kernel/cgroup/cgroup-v1.c の v1 の階層: controller のない名前つきの木 (`mount -t cgroup -o none,name=NAME`。
 systemd の name=systemd や古いコンテナの道具が、プロセスの組の印に使う) と、controller の木 (`-o pids`、`-o cpu`: 古い
-docker や cgroupfs の道具。`-o blkio` も)。cgroup1.rs (extra) が木を持ち、core はプロセスのいる番号だけ (Proc の cg1: 根でない木ごとの
+docker や cgroupfs の道具。`-o blkio` と、v1 にだけある `-o cpu,cpuacct` も)。cgroup1.rs (extra) が木を持ち、core はプロセスのいる番号だけ (Proc の cg1: 根でない木ごとの
 cgroup。fork とスレッドで受けつぐ)。
 
 - マウント: none,name=NAME で新しい木、name=NAME だけはある木 (なければ EINVAL)。名前は [A-Za-z0-9._-] で 63 字まで。
@@ -274,6 +274,12 @@ cgroup。fork とスレッドで受けつぐ)。
   親の上限は子に効かない)。io_service_bytes と io_serviced (Read、Write、Sync、Async、Discard、Total の行と Total) と
   _recursive (子孫の和)、blkio.reset_stats。数えるのは、どこかでディスクの上限を書いてから (Linux の blk_throtl_init の
   あと)。aios の読み書きはみな Sync (Linux も読みと fsync の書き出しは REQ_SYNC。Async は書き出しのスレッドのもので根に)
+- cpuacct (Linux の kernel/sched/cpuacct.c。v2 にはない: cgroup.controllers に出ず、+cpuacct は EINVAL。いつでも v1 へ
+  移せる): cpuacct.usage、usage_user、usage_sys (ns)、usage_percpu (_user、_sys: CPU ごとに空白で)、usage_all ("cpu user
+  system" と CPU ごとの行)、stat (user と system: USER_HZ。走った時間に合わせ、前に見せたものより減らさない: Linux の
+  cputime_adjust)。走った時間は、スケジューラが切りかえるたびに (proc.rs から cgroup.rs の cpuacct_charge へ) いる cgroup と
+  祖先に CPU ごとに足す (Linux の update_curr の cpuacct_charge: 移ったあとの時間は移った先に)。usage に書けるのは 0 だけ
+  (自分の数を 0 に。親はそのまま、stat も減らない)。根の数はシステムぜんたい (/proc/stat と同じ。0 を書いても変わらない)
 - ファイル: cgroup.clone_children、cgroup.procs、notify_on_release、tasks (根には cgroup.sane_behavior と release_agent も)。
   cgroup.procs と tasks は小さい順で同じものは 1 つ。書いて移す (0 は自分、ESRCH、EINVAL、euid が root か相手の uid か
   suid でなければ EACCES)。mkdir の子は notify_on_release と clone_children を受けつぐ。rmdir は中にタスクか子があれば EBUSY
@@ -300,6 +306,7 @@ cgroup。fork とスレッドで受けつぐ)。
 | cgroup1 (v1 の名前つきの木: opts、mount、mkdir、files、again、perm、umount) | 132 |
 | cg1ctl (v1 の controller の木: bind、pids、cpu。時間はおおまかな幅で) | 163 |
 | cg1blkio @home (v1 の blkio: files、conf、stat、throttle。数と時間はおおまかな幅で) | 100 |
+| cg1acct (v1 の cpuacct: bind、files、usage、reset、move。時間はおおまかな幅で) | 127 |
 | memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
 | memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
 | memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0。数はおおまかな幅で) | 46 |

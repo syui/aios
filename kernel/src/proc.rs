@@ -2338,6 +2338,7 @@ pub fn scheduler() -> ! {
                     p.queued_at = 0;
                 }
                 p.pcount += 1;
+                let sys0 = p.sys_ns;
                 swtch(sched_ctx(), &p.context);
                 // 止まった: PMU のカウンタを読む (Linux の perf_event_task_sched_out)
                 if hw && let Some(h) = perf() {
@@ -2349,15 +2350,20 @@ pub fn scheduler() -> ! {
                 let q = &mut procs()[i];
                 let now = crate::timer::uptime_ns();
                 let c = crate::smp::id().min(MAXCPU - 1);
+                let run = if q.ran_at != 0 { now.saturating_sub(q.ran_at) } else { 0 };
                 if q.ran_at != 0 {
-                    q.cpu_ns += now.saturating_sub(q.ran_at);
-                    RUN_NS[c].fetch_add(now.saturating_sub(q.ran_at), Relaxed);
+                    q.cpu_ns += run;
+                    RUN_NS[c].fetch_add(run, Relaxed);
                     q.ran_at = 0;
                 }
                 if q.kern_at != 0 {
                     q.sys_ns += now.saturating_sub(q.kern_at);
                     SYS_NS[c].fetch_add(now.saturating_sub(q.kern_at), Relaxed);
                     q.kern_at = 0;
+                }
+                // v1 の cpuacct (Linux の update_curr の cpuacct_charge): この CPU で走ったぶんとカーネルのぶん
+                if let Some(h) = (*CPU_HOOKS.get()).filter(|_| run != 0 && CPU_ACCT.load(Relaxed)) {
+                    (h.charge)(q, c, run, q.sys_ns.saturating_sub(sys0));
                 }
                 set_cur(None);
                 ON_CPU[crate::smp::id()].store(0, Relaxed);
@@ -2881,10 +2887,14 @@ pub struct CpuHooks {
     pub tick: fn(&Proc, u64) -> u32,
     /// そのタスクが、cgroup の cpu.max (v1 は cpu.cfs_quota_us) で止められているか
     pub throttled: fn(&Proc) -> bool,
+    /// 切りかえで外したスレッドの、CPU の番号と走った ns とそのうちカーネルの ns (v1 の cpuacct: CPU_ACCT のときだけ)
+    pub charge: fn(&Proc, usize, u64, u64),
 }
 static CPU_HOOKS: crate::cell::Early<Option<CpuHooks>> = crate::cell::Early::new(None);
 /// 根でない cpu の入れものがある (なければ tick は nice の重みだけ)
 pub static CPU_GROUPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// cpuacct を v1 の木へ移している (なければ切りかえで charge を呼ばない)
+pub static CPU_ACCT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// どこかが cpu.max で止められている (なければ pick は見ない)
 pub static CPU_THROTTLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 

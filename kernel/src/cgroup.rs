@@ -1,7 +1,7 @@
 // cgroup v2 の核 (Linux の kernel/cgroup/cgroup.c) と pids controller (kernel/cgroup/pids.c) と cpu controller
 // (kernel/sched の CGROUP_SCHED) と memory controller (mm/memcontrol.c) と io controller (block/blk-cgroup.c): 手本の
 // test/linux.config の CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING
-// (BLK_CGROUP を選ぶ)
+// (BLK_CGROUP を選ぶ)、CGROUP_CPUACCT (v1 の木にだけ: kernel/sched/cpuacct.c)
 //
 //   木         ディレクトリの木 1 つ (根の番号は 1)。プロセスのいるところは Proc の cgroup (番号: ディレクトリの ino と
 //              同じ。Linux の cgroup_id)。fork とスレッドは親のところ、clone3 の CLONE_INTO_CGROUP ならその fd のところ
@@ -33,7 +33,7 @@
 //              cgroup.procs に書けなければ EACCES (Linux の cgroup_procs_write_permission)。cgroup.threads は同じ domain
 //              の中だけ (EOPNOTSUPP)
 //   namespace  /proc/PID/cgroup のパスは、読む人の cgroup の namespace の根から (外のものは /../NAME)
-//   /proc/PID/cgroup、/proc/cgroups (v1 にもある controller: cpu、blkio、pids)、/sys/kernel/cgroup の delegate と features
+//   /proc/PID/cgroup、/proc/cgroups (v1 にもある controller: cpu、cpuacct、blkio、pids)、/sys/kernel/cgroup の delegate と features
 //   は procfs と sysfs が、ここのものを見せる
 //   知らせ     cgroup.events (populated と frozen が変わったとき)、pids.events / pids.events.local (上限に当たったとき)、
 //              memory.events / events.local / swap.events: Linux の kernfs と同じく、開いた口は位置 0 から読むまで poll が
@@ -64,11 +64,14 @@
 //              なおす)。根の io.stat はディスクの読み書き。io.max は Linux の tg_set_limit の書きかた (ディスクは
 //              "MAJ:MIN" で、block.rs の disk_dev のものだけ: パーティションと、ないものは ENODEV)
 //   v1         v1 の木 (mount -t cgroup) は cgroup1.rs。v2 で使っていない cpu、pids、io は v1 の木へ移せる (v1_bind)。
-//              移したものの入れものは、v1 の cgroup ごとの影 (V1MAP) に v2 と同じ形で持ち、タスクの場所は at が引く
+//              移したものの入れものは、v1 の cgroup ごとの影 (V1MAP) に v2 と同じ形で持ち、タスクの場所は at が引く。
+//              cpuacct は v1 の木にだけある (v2 には出ない: Linux の cgrp_dfl_inhibit_ss_mask)。走った時間は、proc.rs の
+//              スケジューラが切りかえるたびに cpuacct_charge で CPU ごとに足す (ACCT)
 // まだ: io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::{Rc, Weak};
@@ -187,6 +190,8 @@ pub const C_CPU: u8 = 1;
 pub const C_IO: u8 = 2;
 pub const C_MEMORY: u8 = 4;
 pub const C_PIDS: u8 = 8;
+/// v1 の木にだけある controller (v2 の cgroup.controllers に出ず、+cpuacct は知らない名前と同じ EINVAL)
+pub const C_CPUACCT: u8 = 16;
 const CONTROLLERS: [(&str, u8); 4] = [("cpu", C_CPU), ("io", C_IO), ("memory", C_MEMORY), ("pids", C_PIDS)];
 /// threaded の controller (Linux の cgrp_dfl_threaded_ss_mask)
 const THREADED: u8 = C_CPU | C_PIDS;
@@ -249,7 +254,8 @@ struct Cg {
     /// 前に知らせたときの cgroup.events の (populated, frozen)
     ev_state: (bool, bool),
     dir: Attr,
-    files: [Attr; FILES.len()],
+    /// ファイルごと (別に置く: Cg を小さくして、BTreeMap の入れかえで大きなものをカーネルのスタックに積まない)
+    files: Box<[Attr; FILES.len()]>,
 }
 
 /// pids の入れもの (Linux の pids_cgroup)。数 (pids.current) はとっておかず、そのつど数える (count)
@@ -320,7 +326,7 @@ fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
         ev: [1; 6],
         ev_state: (false, false),
         dir: attr(S_IFDIR | mode, uid, gid),
-        files: FILES.map(|(_, m, _)| attr(S_IFREG | m, uid, gid)),
+        files: Box::new(FILES.map(|(_, m, _)| attr(S_IFREG | m, uid, gid))),
     }
 }
 
@@ -2076,10 +2082,94 @@ fn pids_max_write(id: u64, text: &str) -> Result<(), i64> {
 /// v1 の cgroup の影の番号のビット
 const V1: u64 = 1 << 60;
 static V1MAP: Bkl<BTreeMap<u64, Cg>> = Bkl::new(BTreeMap::new());
-/// v1 の木へ移した controller (C_CPU、C_IO、C_PIDS: 移していなければ at はすぐ v2 の cgroup)
+/// v1 の木へ移した controller (C_CPU、C_CPUACCT、C_IO、C_PIDS: 移していなければ at はすぐ v2 の cgroup)
 static V1_MASK: AtomicU8 = AtomicU8::new(0);
 /// v1 の木へ移したもの: (木の番号, controller, 根の影)
 static BOUND: Bkl<Vec<(u32, u8, u64)>> = Bkl::new(Vec::new());
+
+/// v1 の cpuacct の入れもの (Linux の struct cpuacct: CPU ごとの、走った時間とそのうちカーネルの時間 (ns)。子孫のものも)。
+/// 根の影は prev だけ使う (根の数はシステムぜんたい: proc.rs の cpu_times。Linux の root_cpuacct と kernel_cpustat)
+struct Acct {
+    cpu: [(u64, u64); crate::smp::MAXCPU],
+    /// cpuacct.stat に前に見せた (user, system) ns (Linux の cgroup の prev_cputime: 減らさない。reset でも)
+    prev: (u64, u64),
+}
+const NEW_ACCT: Acct = Acct { cpu: [(0, 0); crate::smp::MAXCPU], prev: (0, 0) };
+static ACCT: Bkl<BTreeMap<u64, Acct>> = Bkl::new(BTreeMap::new());
+
+/// スケジューラが p を CPU cpu から外したとき (proc.rs: cpuacct を v1 の木へ移しているあいだ): 走った run ns (そのうち
+/// カーネルの sys ns) を、いる cgroup から木の根の手前までに足す (Linux の cpuacct_charge と cpuacct_account_field)
+pub fn cpuacct_charge(p: &proc::Proc, cpu: usize, run: u64, sys: u64) {
+    if V1_MASK.load(Ordering::Relaxed) & C_CPUACCT == 0 {
+        return;
+    }
+    let mut c = at(p, C_CPUACCT);
+    while let Some(g) = get(c).filter(|g| g.parent != 0) {
+        if let Some(a) = ACCT.get().get_mut(&c) {
+            let x = &mut a.cpu[cpu.min(crate::smp::MAXCPU - 1)];
+            x.0 += run;
+            x.1 += sys.min(run);
+        }
+        c = g.parent;
+    }
+}
+
+/// cpuacct の CPU ごとの (走った時間, カーネルの時間) ns (Linux の for_each_possible_cpu)
+fn acct_cpus(s: u64, root: bool) -> Vec<(u64, u64)> {
+    let n = crate::smp::online().clamp(1, crate::smp::MAXCPU);
+    if root {
+        return (0..n).map(proc::cpu_times).map(|(r, k)| (r, k.min(r))).collect();
+    }
+    ACCT.get().get(&s).map_or(Vec::from([(0, 0); crate::smp::MAXCPU]), |a| Vec::from(a.cpu))[..n].to_vec()
+}
+
+/// Linux の cputime_adjust: 走った時間 rt を user と system (u と s) の比で分け、前に見せたもの (prev) より減らさない
+fn cputime_adjust(prev: &mut (u64, u64), rt: u64, u: u64, s: u64) -> (u64, u64) {
+    if prev.0 + prev.1 >= rt {
+        return *prev;
+    }
+    let st = match (u, s) {
+        (_, 0) => 0,
+        (0, _) => rt,
+        _ => ((s as u128 * rt as u128) / (s as u128 + u as u128)).min(rt as u128) as u64,
+    };
+    let st = st.max(prev.1);
+    let (ut, st) = if rt - st < prev.0 { (prev.0, rt - prev.0) } else { (rt - st, st) };
+    *prev = (ut, st);
+    *prev
+}
+
+/// v1 の cpuacct.* (Linux の kernel/sched/cpuacct.c の files: NAME は cpuacct. のあと)。時間は ns、stat は USER_HZ
+/// (10 ms) で、user と system を走った時間に合わせる (cputime_adjust)
+fn acct_read(s: u64, root: bool, name: &str) -> Result<String, i64> {
+    let v = acct_cpus(s, root);
+    let total = |x: &(u64, u64)| x.0;
+    let user = |x: &(u64, u64)| x.0 - x.1;
+    let sys = |x: &(u64, u64)| x.1;
+    let sum = |f: &dyn Fn(&(u64, u64)) -> u64| v.iter().map(f).sum::<u64>();
+    let list = |f: &dyn Fn(&(u64, u64)) -> u64| v.iter().map(|x| format!("{} ", f(x))).collect::<String>() + "\n";
+    Ok(match name {
+        "usage" => format!("{}\n", sum(&total)),
+        "usage_user" => format!("{}\n", sum(&user)),
+        "usage_sys" => format!("{}\n", sum(&sys)),
+        "usage_percpu" => list(&total),
+        "usage_percpu_user" => list(&user),
+        "usage_percpu_sys" => list(&sys),
+        "usage_all" => {
+            let mut t = String::from("cpu user system\n");
+            for (c, x) in v.iter().enumerate() {
+                t += &format!("{} {} {}\n", c, user(x), sys(x));
+            }
+            t
+        }
+        "stat" => {
+            let a = ACCT.get().get_mut(&s).ok_or(-ENODEV)?;
+            let (u, k) = cputime_adjust(&mut a.prev, sum(&total), sum(&user), sum(&sys));
+            format!("user {}\nsystem {}\n", u / 10_000_000, k / 10_000_000)
+        }
+        _ => return Err(crate::why::inval()),
+    })
+}
 
 /// p のいる、controller c の場所 (v2 の cgroup か、c を移した v1 の木の cgroup の影)
 fn at(p: &proc::Proc, c: u8) -> u64 {
@@ -2114,6 +2204,10 @@ pub fn v1_bind(hid: u32, top: u64, mask: u8) -> Result<(), i64> {
     if mask & C_IO != 0 {
         io_create(V1 | top);
     }
+    if mask & C_CPUACCT != 0 {
+        ACCT.get().insert(V1 | top, NEW_ACCT);
+        proc::CPU_ACCT.store(true, Ordering::Relaxed);
+    }
     BOUND.get().push((hid, mask, V1 | top));
     V1_MASK.fetch_or(mask, Ordering::Relaxed);
     task_refresh();
@@ -2127,7 +2221,11 @@ pub fn v1_unbind(hid: u32) {
     let ids: Vec<u64> = V1MAP.get().iter().filter(|(_, g)| g.hid == hid).map(|(&id, _)| id).collect();
     for id in ids {
         io_destroy(id);
+        ACCT.get().remove(&id);
         V1MAP.get().remove(&id);
+    }
+    if mask & C_CPUACCT != 0 {
+        proc::CPU_ACCT.store(false, Ordering::Relaxed);
     }
     V1_MASK.fetch_and(!mask, Ordering::Relaxed);
     task_refresh();
@@ -2153,6 +2251,9 @@ pub fn v1_create(hid: u32, id: u64, parent: u64) {
     if mask & C_PIDS != 0 {
         pids_create(V1 | id);
     }
+    if mask & C_CPUACCT != 0 {
+        ACCT.get().insert(V1 | id, NEW_ACCT);
+    }
 }
 
 /// cgroup1.rs の cgroup id を消した (rmdir: 中にタスクも子もない)
@@ -2160,6 +2261,7 @@ pub fn v1_destroy(id: u64) {
     let s = V1 | id;
     let Some(parent) = get(s).map(|g| g.parent) else { return };
     io_destroy(s);
+    ACCT.get().remove(&s);
     if V1MAP.get().remove(&s).is_some_and(|g| g.cpu.is_some()) {
         cpu_flags();
     }
@@ -2255,7 +2357,10 @@ pub fn v1_read(id: u64, name: &str) -> Result<String, i64> {
             let now = c.self_at.map_or(0, |a| crate::timer::uptime_ns().saturating_sub(a));
             format!("throttled_time {}\n", c.self_ns + now)
         }
-        _ => return blkio_read(g.io, g.parent == 0, name),
+        _ => match name.strip_prefix("cpuacct.") {
+            Some(n) => return acct_read(s, g.parent == 0, n),
+            None => return blkio_read(g.io, g.parent == 0, name),
+        },
     })
 }
 
@@ -2358,6 +2463,16 @@ pub fn v1_write(id: u64, name: &str, text: &str) -> Result<(), i64> {
             let c = cpu(s)?;
             set_bandwidth(s, c.period / 1000, c.quota.map(|q| q / 1000), v)
         }
+        // Linux の cpuusage_write: 0 だけ (CPU ごとの数を 0 に。根はシステムぜんたいなので変えない)
+        "cpuacct.usage" => {
+            if kstrtoull(text)? != 0 {
+                return Err(crate::why::inval());
+            }
+            if let Some(a) = ACCT.get().get_mut(&s).filter(|_| !root) {
+                a.cpu = [(0, 0); crate::smp::MAXCPU];
+            }
+            Ok(())
+        }
         _ => blkio_write(g.io, name, text),
     }
 }
@@ -2380,7 +2495,7 @@ pub fn proc_text(p: &proc::Proc) -> String {
 pub fn proc_cgroups() -> String {
     let n = tree().len();
     let mut s = String::from("#subsys_name\thierarchy\tnum_cgroups\tenabled\n");
-    for (name, bit) in [("cpu", C_CPU), ("blkio", C_IO), ("pids", C_PIDS)] {
+    for (name, bit) in [("cpu", C_CPU), ("cpuacct", C_CPUACCT), ("blkio", C_IO), ("pids", C_PIDS)] {
         // v1 の木へ移したものは、その木の番号と cgroup の数 (Linux の ss->root の hierarchy_id と nr_cgrps)
         let (h, c) = match BOUND.get().iter().find(|b| b.1 & bit != 0) {
             Some(&(hid, _, _)) => (hid, V1MAP.get().values().filter(|g| g.hid == hid).count()),
