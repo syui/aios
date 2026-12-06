@@ -494,6 +494,8 @@ fast_mremap_fail。表を変える人がいないときだけ): 古い場所に�
 それでも取れないフォルトは、いちばんメモリを持っているプロセス (init のほか) を SIGKILL で終わらせ、困ったスレッドは少
 し待って同じ命令からやりなおす (oom::on_fault。Linux の pagefault_out_of_memory)。`fail ... page` なら困ったものだけを
 殺す。test/bigmap.c (RAM の 1.5 倍のファイルを写して読む) と test/oomfault.c は、時間がかかるので ctests には入れない。
+終わるプロセスのスワップのスロットは、葉の表ごとに 1 度だけ大きなロックを取って返す (free_level。スロットごとに取ると、
+ほかの CPU のフォルトと順番を待ちあって、スワップに 1 GiB 出した hog の片づけだけで 15 分かかった。いまは oomfault ぜんぶで 4 分)。
 
 ## 眠りと起こし (futex、パイプ、AF_UNIX)
 

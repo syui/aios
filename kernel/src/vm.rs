@@ -5076,9 +5076,11 @@ pub fn wait_writer(pt: usize) {
 
 /// table (level 段目) から下を返す: 写っているページとスワップのスロットと、テーブルそのもの。unlocked なら大きなロックを
 /// 持たずに呼ばれている: ページは kalloc (スピンロックと atomic) だけで返せるが、スワップのスロット (swap.rs は大きなロックの中)
-/// を返すときだけ取る
+/// を返すときだけ取る。取るのは葉の表ごとに 1 度 (スロットごとに取ると、ほかの CPU のフォルトと順番を待ちあって、スワップに
+/// 1 GiB 出したプロセスの片づけに 15 分かかっていた)
 // [lockless]
 fn free_level(table: *mut u64, level: usize, unlocked: bool) {
+    let mut swapped = false;
     for i in 0..512 {
         let e = unsafe { *table.add(i) };
         if level < 3 {
@@ -5088,16 +5090,24 @@ fn free_level(table: *mut u64, level: usize, unlocked: bool) {
         } else if has_page(e) {
             kalloc::put(page_of(e));
         } else if is_swap(e) {
-            if unlocked {
-                // lockless-ok: ここで大きなロックを取る (スワップのスロットは大きなロックの中で)
-                crate::smp::lock();
+            swapped = true;
+        }
+    }
+    if swapped {
+        if unlocked {
+            // lockless-ok: ここで大きなロックを取る (スワップのスロットは大きなロックの中で)
+            crate::smp::lock();
+        }
+        for i in 0..512 {
+            let e = unsafe { *table.add(i) };
+            if is_swap(e) {
+                // lockless-ok: スワップのスロットは大きなロックを取ってから
+                swap::free(slot_of(e));
             }
-            // lockless-ok: スワップのスロットは大きなロックを取ってから
-            swap::free(slot_of(e));
-            if unlocked {
-                // lockless-ok: 取ったものを放す
-                crate::smp::unlock();
-            }
+        }
+        if unlocked {
+            // lockless-ok: 取ったものを放す
+            crate::smp::unlock();
         }
     }
     kalloc::free(table as *mut u8);
