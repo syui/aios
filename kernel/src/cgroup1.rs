@@ -67,9 +67,10 @@ const ANY: u8 = 0;
 const ROOT_ONLY: u8 = 1;
 const NOT_ROOT: u8 = 2;
 /// (名前, 許し, どこにあるか, controller: 0 は cgroup のもの。木がその controller を持つときだけ)。controller のものは
-/// Linux の cpu_legacy_files、cpuacct.c の files、blkcg_legacy_files と throtl_legacy_files、mem_cgroup_legacy_files と
-/// memsw_files (NUMA と SLUB_DEBUG のないとき)、pids_files_legacy (中身は cgroup.rs の v1_read と v1_write)
-const FILES: [(&str, u32, u8, u8); 59] = [
+/// Linux の cpu_legacy_files、cpuacct.c の files、blkcg_legacy_files と throtl_legacy_files と ioprio_files、
+/// mem_cgroup_legacy_files と memsw_files (NUMA と SLUB_DEBUG のないとき)、pids_files_legacy (中身は cgroup.rs の v1_read
+/// と v1_write)
+const FILES: [(&str, u32, u8, u8); 60] = [
     ("cgroup.clone_children", 0o644, ANY, 0),
     ("cgroup.procs", 0o644, ANY, 0),
     ("cgroup.sane_behavior", 0o444, ROOT_ONLY, 0),
@@ -100,6 +101,7 @@ const FILES: [(&str, u32, u8, u8); 59] = [
     ("blkio.throttle.io_service_bytes_recursive", 0o444, ANY, C_IO),
     ("blkio.throttle.io_serviced", 0o444, ANY, C_IO),
     ("blkio.throttle.io_serviced_recursive", 0o444, ANY, C_IO),
+    ("blkio.prio.class", 0o644, ANY, C_IO),
     ("memory.usage_in_bytes", 0o444, ANY, C_MEMORY),
     ("memory.max_usage_in_bytes", 0o644, ANY, C_MEMORY),
     ("memory.limit_in_bytes", 0o644, ANY, C_MEMORY),

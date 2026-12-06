@@ -15,6 +15,10 @@
 //   v1         v1 の木 (blkio) の入れもの: 上限は自分のものだけ (Linux の throtl_pd_init: v1 は平ら)。数は自分のもの
 //              (local) だけを足し、子孫の和は読むときに (blkio.throttle.*_recursive)。数えるのは、どこかで上限を
 //              決めてから (ACTIVE: Linux の blk_throtl_init のあとの blk_should_throtl)
+//   重さ       iocost (Linux の blk-iocost.c) が enable のあいだ (COST_ON: cgroup.rs の io.cost.qos)、v2 の入れものの
+//              読み書きの重さを入れものと祖先と根に足す (io.stat の cost.usage)。重さは io.cost.model の係数から
+//              (Linux の calc_vtime_cost: 前の読み書きの終わり (cursor) から 4096 ページより飛べば randio、でなければ
+//              seqio に、ページの数 × page)。単位は vtime (1 秒 = 1 << 37: Linux の VTIME_PER_SEC)
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
 
 /// 入れものの数の上限 (番号 0 は根)
@@ -26,6 +30,16 @@ pub const IOPS_MAX: u64 = u32::MAX as u64;
 const SLICE_NS: u64 = 100_000_000;
 /// ディスクの上限を決めたことがある (Linux の blk_throtl_activated: io.max か blkio.throttle.* に書いた。消えない)
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 重さを数える (iocost が enable)
+static COST_ON: AtomicBool = AtomicBool::new(false);
+/// 重さの係数 (vtime): [読み, 書き] × [page, seqio, randio] (Linux の lcoefs)
+static COEF: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+/// 根の重さ (子孫の和)
+static ROOT_COST: AtomicU64 = AtomicU64::new(0);
+/// 1 秒の vtime (Linux の VTIME_PER_SEC)
+const VTIME_PER_SEC: u64 = 1 << 37;
+/// これより遠くへ飛んだ読み書きは randio (ページ: Linux の LCOEF_RANDIO_PAGES)
+const RANDIO_PAGES: u64 = 4096;
 
 /// io.stat の数の順
 pub const RBYTES: usize = 0;
@@ -52,6 +66,10 @@ pub struct Blkcg {
     lim: [AtomicU64; 4],
     /// 上限ごとの、次に出せる時刻 (起動からの ns)
     next: [AtomicU64; 4],
+    /// 子孫もふくめた読み書きの重さ (vtime)
+    cost: AtomicU64,
+    /// 前の読み書きの終わりのセクタ (0 はまだない: Linux の iocg の cursor)
+    cursor: AtomicU64,
 }
 
 impl Blkcg {
@@ -65,6 +83,8 @@ impl Blkcg {
             local: [const { AtomicU64::new(0) }; 4],
             lim: [AtomicU64::new(BPS_MAX), AtomicU64::new(BPS_MAX), AtomicU64::new(IOPS_MAX), AtomicU64::new(IOPS_MAX)],
             next: [const { AtomicU64::new(0) }; 4],
+            cost: AtomicU64::new(0),
+            cursor: AtomicU64::new(0),
         }
     }
 }
@@ -104,6 +124,8 @@ pub fn create(parent: u16, v1: bool) -> Option<u16> {
     b.lim[WBPS].store(BPS_MAX, Relaxed);
     b.lim[RIOPS].store(IOPS_MAX, Relaxed);
     b.lim[WIOPS].store(IOPS_MAX, Relaxed);
+    b.cost.store(0, Relaxed);
+    b.cursor.store(0, Relaxed);
     b.used.store(true, Release);
     Some(s as u16)
 }
@@ -170,9 +192,39 @@ pub fn configure(s: u16, lim: Option<[u64; 4]>) {
     }
 }
 
-/// ディスクを bytes バイト、ios 回 読んだ・書いた (block.rs の count: 読み書きしたタスクの中で。大きなロックなしでも)。
-/// 入れものと祖先に足し、io.max の上限をこえていれば、ユーザーへ戻るときに待つ時刻をタスクに
-pub fn account(write: bool, bytes: u64, ios: u64) {
+/// io.cost.model の係数 (rbps rseqiops rrandiops wbps wseqiops wrandiops flushiops) から、重さの係数を決める (Linux の
+/// calc_lcoefs)。on は数えるか (cgroup.rs: io.cost.qos と io.cost.model を書いたとき)
+pub fn set_cost(on: bool, u: &[u64; 7]) {
+    for (w, c) in COEF.iter().enumerate() {
+        let (bps, seqiops, randiops) = (u[w * 3], u[w * 3 + 1], u[w * 3 + 2]);
+        let page = if bps == 0 { 0 } else { VTIME_PER_SEC.div_ceil(bps.div_ceil(4096)) };
+        let io = |iops: u64| if iops == 0 { 0 } else { VTIME_PER_SEC.div_ceil(iops).saturating_sub(page) };
+        c[0].store(page, Relaxed);
+        c[1].store(io(seqiops), Relaxed);
+        c[2].store(io(randiops), Relaxed);
+    }
+    COST_ON.store(on, Relaxed);
+}
+
+/// 入れもの s (0 は根) の読み書きの重さ (µs: Linux の cost.usage。vrate はいつも 100%)
+pub fn cost_us(s: u16) -> u64 {
+    let v = if s == 0 { ROOT_COST.load(Relaxed) } else { get(s).map_or(0, |b| b.cost.load(Relaxed)) };
+    v / (VTIME_PER_SEC / 1_000_000)
+}
+
+/// 入れもの b がディスクの sector から bytes バイト読み書きする重さ (Linux の calc_vtime_cost_builtin)
+fn vcost(b: &Blkcg, write: bool, sector: u64, bytes: u64) -> u64 {
+    let c = &COEF[write as usize];
+    let sectors = bytes / 512;
+    let cur = b.cursor.swap(sector + sectors, Relaxed);
+    let seek = if cur != 0 { sector.abs_diff(cur) >> 3 } else { 0 };
+    let io = c[if seek > RANDIO_PAGES { 2 } else { 1 }].load(Relaxed);
+    io + (sectors >> 3).max(1) * c[0].load(Relaxed)
+}
+
+/// ディスクの sector から bytes バイト、ios 回 読んだ・書いた (block.rs の count: 読み書きしたタスクの中で。大きなロック
+/// なしでも)。入れものと祖先に足し、io.max の上限をこえていれば、ユーザーへ戻るときに待つ時刻をタスクに
+pub fn account(write: bool, sector: u64, bytes: u64, ios: u64) {
     // 起動のとき (まだタスクがない) と、カーネルのスレッド (根にいる) は数えない
     let Some(p) = crate::proc::try_current() else { return };
     let s = p.iocg;
@@ -185,6 +237,14 @@ pub fn account(write: bool, bytes: u64, ios: u64) {
     let mut until = 0;
     // v1 は自分の数と上限だけ (祖先は行ができるだけ)
     let v1 = get(s).is_some_and(|b| b.v1.load(Relaxed));
+    // 重さは自分の cursor で決めて、祖先と根にも
+    let cost = match get(s) {
+        Some(b) if !v1 && bytes != 0 && COST_ON.load(Relaxed) => vcost(b, write, sector, bytes),
+        _ => 0,
+    };
+    if cost != 0 {
+        ROOT_COST.fetch_add(cost, Relaxed);
+    }
     for (n, b) in chain(s).enumerate() {
         b.seen.store(true, Relaxed);
         if v1 {
@@ -198,6 +258,7 @@ pub fn account(write: bool, bytes: u64, ios: u64) {
         } else {
             b.stat[sb].fetch_add(bytes, Relaxed);
             b.stat[si].fetch_add(ios, Relaxed);
+            b.cost.fetch_add(cost, Relaxed);
         }
         for (k, amount, max) in [(lb, bytes, BPS_MAX), (li, ios, IOPS_MAX)] {
             let lim = b.lim[k].load(Relaxed);

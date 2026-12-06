@@ -1,8 +1,8 @@
 // cgroup v2 の核 (Linux の kernel/cgroup/cgroup.c) と pids controller (kernel/cgroup/pids.c) と cpu controller
 // (kernel/sched の CGROUP_SCHED) と memory controller (mm/memcontrol.c) と io controller (block/blk-cgroup.c): 手本の
 // test/linux.config の CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING
-// (BLK_CGROUP を選ぶ)、CGROUP_CPUACCT (v1 の木にだけ: kernel/sched/cpuacct.c)、MEMCG_V1 (v1 の木の memory:
-// mm/memcontrol-v1.c)
+// (BLK_CGROUP を選ぶ)、BLK_CGROUP_IOCOST、BLK_CGROUP_IOLATENCY、BLK_CGROUP_IOPRIO、CGROUP_CPUACCT (v1 の木にだけ:
+// kernel/sched/cpuacct.c)、MEMCG_V1 (v1 の木の memory: mm/memcontrol-v1.c)
 //
 //   木         ディレクトリの木 1 つ (根の番号は 1)。プロセスのいるところは Proc の cgroup (番号: ディレクトリの ino と
 //              同じ。Linux の cgroup_id)。fork とスレッドは親のところ、clone3 の CLONE_INTO_CGROUP ならその fd のところ
@@ -63,7 +63,12 @@
 //              ページがなくなるまで残る (cgroup.stat の nr_dying_subsys_memory)
 //   io         +io で子に io.stat と io.max (入れものは blkcg.rs: タスクの入れものは Proc の iocg、task_refresh で
 //              なおす)。根の io.stat はディスクの読み書き。io.max は Linux の tg_set_limit の書きかた (ディスクは
-//              "MAJ:MIN" で、block.rs の disk_dev のものだけ: パーティションと、ないものは ENODEV)
+//              "MAJ:MIN" で、block.rs の disk_dev のものだけ: パーティションと、ないものは ENODEV)。子の io.weight
+//              (Linux の blk-iocost.c: 既定とディスクごとの重み) と io.latency (blk-iolatency.c: target)、根の
+//              io.cost.qos と io.cost.model (はじめて書いたときにディスクの iocost (IOC) ができる。既定は Linux の
+//              autop: virtio-blk は回るディスクの、SD は SSD のもの)、io.prio.class (blk-ioprio.c: 根にも、v1 の
+//              blkio.prio.class にも)。enable=1 のあいだ io.stat に cost.vrate (根) と cost.usage (blkcg.rs が数える
+//              読み書きの重さ)
 //   v1         v1 の木 (mount -t cgroup) は cgroup1.rs。v2 で使っていない cpu、io、memory、pids は v1 の木へ移せる
 //              (v1_bind: v2 の子に入れもの (消えかけのものも) があれば EBUSY)。移したものの入れものは、v1 の cgroup ごとの影
 //              (V1MAP) に v2 と同じ形で持ち、タスクの場所は at が引く。cpuacct は v1 の木にだけある (v2 には出ない: Linux の
@@ -82,7 +87,8 @@
 //              見たページと空けたページの 512 ページの窓から level。祖先へは mode で)。rmdir でみな 1 つ知らせて消える。
 //              根のしきい値は、根の数がシステムぜんたいなので窓でなく、ユーザーのページの出入り 128 ごとに見る (Linux の
 //              memcg1_check_events。根のページを外すのは数えない)
-// まだ: io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)
+// まだ: io.weight の重みで分けること、io.latency の待たせ、io.cost.qos の vrate を動かすこと、io.prio.class で読み書きの
+// 優先度を変えること (書いた値を持って見せるだけ。cost.vrate はいつも 100.00)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -102,6 +108,7 @@ const EAGAIN: i64 = 11;
 const EACCES: i64 = 13;
 const EBUSY: i64 = 16;
 const ERANGE: i64 = 34;
+const EOPNOTSUPP: i64 = 95;
 const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 
 /// 根の cgroup の番号 (ディレクトリの ino)
@@ -112,7 +119,7 @@ const PIDS_MAX: i64 = 4 * 1024 * 1024 + 1;
 
 /// ファイル (名前、許し、根にもあるか)。Linux の cgroup_base_files の順と、controller (ssid の順: cpu、io、memory、
 /// pids) のもの (その入れものを持つ cgroup だけ。根は根にもあるものだけ)
-const FILES: [(&str, u32, bool); 42] = [
+const FILES: [(&str, u32, bool); 47] = [
     ("cgroup.type", 0o644, false),
     ("cgroup.procs", 0o644, true),
     ("cgroup.threads", 0o644, true),
@@ -134,6 +141,11 @@ const FILES: [(&str, u32, bool); 42] = [
     ("cpu.max.burst", 0o644, false),
     ("io.stat", 0o444, true),
     ("io.max", 0o644, false),
+    ("io.latency", 0o644, false),
+    ("io.weight", 0o644, false),
+    ("io.cost.qos", 0o644, true),
+    ("io.cost.model", 0o644, true),
+    ("io.prio.class", 0o644, true),
     ("memory.current", 0o444, false),
     ("memory.peak", 0o644, false),
     ("memory.min", 0o644, false),
@@ -177,27 +189,32 @@ const F_CPU_MAX: u8 = 17;
 const F_CPU_BURST: u8 = 18;
 const F_IO_STAT: u8 = 19;
 const F_IO_MAX: u8 = 20;
-const F_MEM_CURRENT: u8 = 21;
-const F_MEM_PEAK: u8 = 22;
-const F_MEM_MIN: u8 = 23;
-const F_MEM_LOW: u8 = 24;
-const F_MEM_HIGH: u8 = 25;
-const F_MEM_MAX: u8 = 26;
-const F_MEM_EVENTS: u8 = 27;
-const F_MEM_EVENTS_LOCAL: u8 = 28;
-const F_MEM_STAT: u8 = 29;
-const F_MEM_OOM_GROUP: u8 = 30;
-const F_MEM_RECLAIM: u8 = 31;
-const F_SWAP_CURRENT: u8 = 32;
-const F_SWAP_HIGH: u8 = 33;
-const F_SWAP_MAX: u8 = 34;
-const F_SWAP_PEAK: u8 = 35;
-const F_SWAP_EVENTS: u8 = 36;
-const F_PIDS_MAX: u8 = 37;
-const F_PIDS_CURRENT: u8 = 38;
-const F_PIDS_PEAK: u8 = 39;
-const F_PIDS_EVENTS: u8 = 40;
-const F_PIDS_EVENTS_LOCAL: u8 = 41;
+const F_IO_LATENCY: u8 = 21;
+const F_IO_WEIGHT: u8 = 22;
+const F_IO_COST_QOS: u8 = 23;
+const F_IO_COST_MODEL: u8 = 24;
+const F_IO_PRIO: u8 = 25;
+const F_MEM_CURRENT: u8 = 26;
+const F_MEM_PEAK: u8 = 27;
+const F_MEM_MIN: u8 = 28;
+const F_MEM_LOW: u8 = 29;
+const F_MEM_HIGH: u8 = 30;
+const F_MEM_MAX: u8 = 31;
+const F_MEM_EVENTS: u8 = 32;
+const F_MEM_EVENTS_LOCAL: u8 = 33;
+const F_MEM_STAT: u8 = 34;
+const F_MEM_OOM_GROUP: u8 = 35;
+const F_MEM_RECLAIM: u8 = 36;
+const F_SWAP_CURRENT: u8 = 37;
+const F_SWAP_HIGH: u8 = 38;
+const F_SWAP_MAX: u8 = 39;
+const F_SWAP_PEAK: u8 = 40;
+const F_SWAP_EVENTS: u8 = 41;
+const F_PIDS_MAX: u8 = 42;
+const F_PIDS_CURRENT: u8 = 43;
+const F_PIDS_PEAK: u8 = 44;
+const F_PIDS_EVENTS: u8 = 45;
+const F_PIDS_EVENTS_LOCAL: u8 = 46;
 
 /// controller (Linux の ssid の順: cgroup.controllers に出す順)。cpu と pids は threaded の controller、io と memory は
 /// domain の controller (threaded の cgroup には入れものがない)
@@ -258,6 +275,8 @@ struct Cg {
     cpu: Option<CpuCg>,
     /// io の入れもの (blkcg.rs の番号。Linux の blkcg: 親が +io しているあいだ。0 はない。根も 0: 数えない)
     io: u16,
+    /// io の入れもののきまり (io.weight、io.latency、io.prio.class: 入れものを作るたびにはじめから)
+    io_conf: IoConf,
     /// memory の入れもの (memcg.rs の番号: 親が +memory しているあいだ。0 はない。根も 0: 数えない)
     mem: u16,
     /// 使わなくなった memory の入れもの (-memory、rmdir したもの): charge したページがなくなるまで (Linux の dying の
@@ -290,6 +309,47 @@ struct Pids {
 }
 
 const NEW_PIDS: Pids = Pids { max: PIDS_MAX, peak: 0, ev_max: 0, local_max: 0, forkfail: 0 };
+
+/// io の入れもののきまり (Linux の ioc_cgrp の dfl_weight、iocg の cfg_weight、iolatency_grp の min_lat_nsec、
+/// ioprio_blkcg の prio_policy)
+#[derive(Clone, Copy)]
+struct IoConf {
+    /// io.weight の既定 (1..10000)
+    dfl: u16,
+    /// io.weight のディスクの重み (0 はなし: 既定を使う)
+    weight: u16,
+    /// io.latency の target (ns。0 はなし)
+    lat_ns: u64,
+    /// io.prio.class (PRIO_CLASS の番号)
+    prio: u8,
+}
+
+const NEW_IO: IoConf = IoConf { dfl: 100, weight: 0, lat_ns: 0, prio: 0 };
+
+/// io.prio.class の名前 (Linux の blk-ioprio.c の policy_name)
+const PRIO_CLASS: [&str; 5] = ["no-change", "promote-to-rt", "restrict-to-be", "idle", "none-to-rt"];
+
+/// ディスクの iocost (Linux の struct ioc の enabled と params: io.cost.qos か io.cost.model にそのディスクをはじめて
+/// 書いたときにでき、消えない)
+#[derive(Clone, Copy)]
+struct Ioc {
+    enabled: bool,
+    /// io.cost.qos の ctrl=user (でなければ qos は autop のもの)
+    user_qos: bool,
+    /// rpct (ppm)、rlat (µs)、wpct (ppm)、wlat (µs)、min (ppm)、max (ppm) (Linux の QOS_*)
+    qos: [u32; 6],
+    /// io.cost.model の ctrl=user (でなければ lcoefs は autop のもの)
+    user_model: bool,
+    /// rbps、rseqiops、rrandiops、wbps、wseqiops、wrandiops、flushiops (Linux の I_LCOEF_*)
+    lcoefs: [u64; 7],
+}
+
+static IOC: Bkl<Option<Ioc>> = Bkl::new(None);
+const QOS_MIN: usize = 4;
+const QOS_MAX: usize = 5;
+/// io.cost.qos の min と max のはば (Linux の VRATE_MIN_PPM と VRATE_MAX_PPM: 1% と 10000%)
+const VRATE_MIN_PPM: i64 = 10_000;
+const VRATE_MAX_PPM: i64 = 100_000_000;
 
 static TREE: Bkl<BTreeMap<u64, Cg>> = Bkl::new(BTreeMap::new());
 static NEXT: Bkl<u64> = Bkl::new(ROOT + STRIDE);
@@ -336,6 +396,7 @@ fn new_cg(parent: u64, name: String, uid: u32, gid: u32, mode: u32) -> Cg {
         pids: None,
         cpu: None,
         io: 0,
+        io_conf: NEW_IO,
         mem: 0,
         mem_dying: Vec::new(),
         ev: [1; 6],
@@ -1256,10 +1317,11 @@ fn io_create(id: u64) {
     };
     let c = crate::cred::current();
     let g = get(id).unwrap();
-    for f in [F_IO_STAT, F_IO_MAX] {
+    for f in [F_IO_STAT, F_IO_MAX, F_IO_LATENCY, F_IO_WEIGHT, F_IO_PRIO] {
         g.files[f as usize] = attr(S_IFREG | FILES[f as usize].1, c.fsuid, c.fsgid);
     }
     g.io = s;
+    g.io_conf = NEW_IO;
 }
 
 /// id の io の入れものを捨てる (-io、rmdir、threaded にした)
@@ -1269,15 +1331,28 @@ fn io_destroy(id: u64) {
     }
 }
 
-/// 子の io.stat (Linux の blkcg_print_one_stat): 読み書きした (か io.max を書いた) ディスクの "MAJ:MIN " と、数があれば
-/// その数 (子孫のものもふくむ。discard はないので 0)
+/// 子の io.stat (Linux の blkcg_print_one_stat): 読み書きした (か io.max などを書いた) ディスクの "MAJ:MIN " と、数が
+/// あればその数 (子孫のものもふくむ。discard はないので 0)。iocost が enable なら cost.usage も (Linux の ioc_pd_stat)
 fn io_stat_text(s: u16) -> String {
     let (Some((ma, mi)), Some(c)) = (crate::block::disk_dev(), crate::blkcg::stat(s)) else { return String::new() };
     let mut t = format!("{}:{} ", ma, mi);
     if c.iter().any(|&v| v != 0) {
         t += &format!("rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0", c[0], c[1], c[2], c[3]);
     }
+    if IOC.get().is_some_and(|i| i.enabled) {
+        t += &format!(" cost.usage={}", crate::blkcg::cost_us(s));
+    }
     t.push('\n');
+    t
+}
+
+/// 根の io.stat: ディスクの数と、iocost が enable なら cost.vrate (いつも 100%) と cost.usage (子孫の和)
+fn io_root_stat_text() -> String {
+    let mut t = crate::block::cgroup_io_stat();
+    if IOC.get().is_some_and(|i| i.enabled) && t.ends_with('\n') {
+        t.pop();
+        t += &format!(" cost.vrate=100.00 cost.usage={}\n", crate::blkcg::cost_us(0));
+    }
     t
 }
 
@@ -1298,17 +1373,28 @@ fn scan_unsigned(t: &str) -> Option<(u64, &str)> {
     (n > 0).then(|| (v, &t[n..]))
 }
 
-/// 上限を書くディスク (Linux の blkg_conf_open_bdev: sscanf "%u:%u%n" のあとは空白。ディスクでない番号 (区画もふくむ) は
-/// ENODEV)。合えば上限を決めはじめ (blk_throtl_init)、のこりを返す
-fn io_dev(text: &str) -> Result<&str, i64> {
+/// Linux の isspace (空白、\t、\n、\v、\f、\r)
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+/// 書くディスク (Linux の blkg_conf_open_bdev: sscanf "%u:%u%n" のあとは空白。ディスクでない番号 (区画もふくむ) は
+/// ENODEV)。空白を飛ばしたのこりを返す
+fn io_bdev(text: &str) -> Result<&str, i64> {
     let (ma, rest) = scan_unsigned(text).ok_or(-EINVAL)?;
     let (mi, rest) = scan_unsigned(rest.strip_prefix(':').ok_or(-EINVAL)?).ok_or(-EINVAL)?;
-    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+    if !rest.starts_with(is_space) {
         return Err(-EINVAL);
     }
     if crate::block::disk_dev() != Some((ma as u32, mi as u32)) || ma > u32::MAX as u64 || mi > u32::MAX as u64 {
         return Err(-ENODEV);
     }
+    Ok(rest.trim_start_matches(is_space))
+}
+
+/// 上限を書くディスク (io_bdev)。合えば上限を決めはじめる (Linux の blk_throtl_init)
+fn io_dev(text: &str) -> Result<&str, i64> {
+    let rest = io_bdev(text)?;
     crate::blkcg::activate();
     Ok(rest)
 }
@@ -1341,6 +1427,304 @@ fn io_max_write(id: u64, text: &str) -> Result<(), i64> {
         }
     }
     crate::blkcg::configure(s, Some(v));
+    Ok(())
+}
+
+/// io を持つ生きた cgroup の、io の入れものの番号ときまり
+fn io_conf_of(id: u64) -> Result<(u16, &'static mut IoConf), i64> {
+    let g = get(id).filter(|g| !g.dead && g.io != 0).ok_or(-ENODEV)?;
+    Ok((g.io, &mut g.io_conf))
+}
+
+/// io.weight (Linux の ioc_weight_show): 既定と、重みを決めたディスク
+fn io_weight_text(c: &IoConf) -> String {
+    let mut t = format!("default {}\n", c.dfl);
+    if let Some((ma, mi)) = crate::block::disk_dev().filter(|_| c.weight != 0) {
+        t += &format!("{}:{} {}\n", ma, mi, c.weight);
+    }
+    t
+}
+
+/// io.weight に書く (Linux の ioc_weight_write): ":" がなければ既定 (sscanf "default %u" か "%u": 1..10000)。あれば
+/// "MAJ:MIN" のあとに重みか "default" (ディスクの重みを消す)。ディスクのものは、そのディスクの iocost ができる
+/// (io.cost.qos か io.cost.model を書く) まで EOPNOTSUPP。できていれば、重みがまちがっていても入れものに行ができる
+/// (blkg_conf_prep)
+fn io_weight_write(id: u64, text: &str) -> Result<(), i64> {
+    let (s, c) = io_conf_of(id)?;
+    let weight = |t: &str| match scan_unsigned(t) {
+        Some((v, _)) if (1..=10000).contains(&(v as u32)) => Ok(v as u32 as u16),
+        _ => Err(crate::why::inval()),
+    };
+    if !text.contains(':') {
+        let t = text.strip_prefix("default").filter(|t| scan_unsigned(t).is_some()).unwrap_or(text);
+        c.dfl = weight(t)?;
+        return Ok(());
+    }
+    let body = io_bdev(text)?;
+    if IOC.get().is_none() {
+        return Err(-EOPNOTSUPP);
+    }
+    crate::blkcg::configure(s, None);
+    c.weight = if body.starts_with("default") { 0 } else { weight(body)? };
+    Ok(())
+}
+
+/// io.latency (Linux の iolatency_prfill_limit): target を決めたディスク (µs)
+fn io_latency_text(c: &IoConf) -> String {
+    match crate::block::disk_dev().filter(|_| c.lat_ns != 0) {
+        Some((ma, mi)) => format!("{}:{} target={}\n", ma, mi, c.lat_ns / 1000),
+        None => String::new(),
+    }
+}
+
+/// io.latency に書く (Linux の iolatency_set_limit): "MAJ:MIN" のあとを " " で切り、どれも sscanf "%15[^=]=%20s" で
+/// target=µs か target=max (0 も max も消す)。ほかは EINVAL。ディスクが合えば、まちがっていても入れものに行ができる
+fn io_latency_write(id: u64, text: &str) -> Result<(), i64> {
+    let (s, c) = io_conf_of(id)?;
+    let body = io_bdev(text)?;
+    crate::blkcg::configure(s, None);
+    let mut ns = 0;
+    for tok in body.split(' ') {
+        let (key, val) = tok.split_once('=').ok_or(-EINVAL)?;
+        // %20s: 空白を飛ばし、空白までを 20 バイトまで (=のあとに何もなければ合わない)
+        let v = val.trim_start_matches(is_space).as_bytes();
+        let v = &v[..v.iter().take_while(|&&b| !is_space(b as char)).count().min(20)];
+        if key != "target" || val.is_empty() {
+            return Err(crate::why::inval());
+        }
+        ns = if v == b"max" {
+            0
+        } else {
+            let d = v.iter().take_while(|b| b.is_ascii_digit()).count();
+            if d == 0 {
+                return Err(crate::why::inval());
+            }
+            v[..d].iter().fold(0u64, |a, &b| a.wrapping_mul(10).wrapping_add((b - b'0') as u64)).wrapping_mul(1000)
+        };
+    }
+    c.lat_ns = ns;
+    Ok(())
+}
+
+/// io.prio.class に書く (Linux の ioprio_set_prio_policy: sysfs_match_string。終わりの改行 1 つはよい)
+fn io_prio_write(c: &mut IoConf, text: &str) -> Result<(), i64> {
+    let t = text.split('\0').next().unwrap_or("");
+    let t = t.strip_suffix('\n').unwrap_or(t);
+    c.prio = PRIO_CLASS.iter().position(|&n| n == t).ok_or_else(crate::why::inval)? as u8;
+    Ok(())
+}
+
+/// iocost の既定 (Linux の autop: virtio-blk は回るディスク (AUTOP_HDD)、SD は AUTOP_SSD_DFL)。qos と lcoefs
+fn autop() -> ([u32; 6], [u64; 7]) {
+    if crate::block::rotational() {
+        ([0, 250_000, 0, 250_000, VRATE_MIN_PPM as u32, VRATE_MAX_PPM as u32], [174_019_176, 41_708, 370, 178_075_866, 42_705, 378, 0])
+    } else {
+        ([0, 25_000, 0, 25_000, VRATE_MIN_PPM as u32, VRATE_MAX_PPM as u32], [488_636_629, 8_932, 8_518, 427_891_549, 28_755, 21_940, 0])
+    }
+}
+
+/// ディスクの iocost (なければ作る: Linux の blk_iocost_init。はじめは enable=0 で autop のもの)
+fn ioc() -> &'static mut Ioc {
+    IOC.get().get_or_insert_with(|| {
+        let (qos, lcoefs) = autop();
+        Ioc { enabled: false, user_qos: false, qos, user_model: false, lcoefs }
+    })
+}
+
+/// きまりを変えたあと (Linux の ioc_refresh_params): user でないものを autop に、blkcg.rs の数え方をなおす
+fn ioc_refresh(i: &mut Ioc) {
+    let (qos, lcoefs) = autop();
+    if !i.user_qos {
+        i.qos = qos;
+    }
+    if !i.user_model {
+        i.lcoefs = lcoefs;
+    }
+    crate::blkcg::set_cost(i.enabled, &i.lcoefs);
+}
+
+/// lib/parser.c の match_token の "%u" と match_u64: simple_strtoul の base 0 (0x は 16、0 は 8 進) でぜんぶ数でないと
+/// 合わない (None)。合っても u64 をこえれば Some(Err) (kstrtoull の ERANGE: 書いたものは EINVAL)
+fn match_u(t: &str) -> Option<Result<u64, i64>> {
+    let b = t.as_bytes();
+    let (base, start) = match b {
+        [b'0', x, h, ..] if x.eq_ignore_ascii_case(&b'x') && h.is_ascii_hexdigit() => (16, 2),
+        [b'0', ..] => (8, 0),
+        _ => (10, 0),
+    };
+    let digits = &b[start..];
+    if digits.is_empty() || !digits.iter().all(|&d| (d as char).to_digit(base).is_some()) {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &d in digits {
+        match v.checked_mul(base as u64).and_then(|v| v.checked_add((d as char).to_digit(base).unwrap() as u64)) {
+            Some(n) => v = n,
+            None => return Some(Err(crate::why::inval())),
+        }
+    }
+    Some(Ok(v))
+}
+
+/// lib/parser.c の match_token の "%s" のあとの、match_strlcpy で 32 バイトのバッファに入るもの (でなければ EINVAL)
+fn match_s32(t: &str) -> Result<&str, i64> {
+    if t.len() >= 32 { Err(crate::why::inval()) } else { Ok(t) }
+}
+
+/// sscanf の %lld (空白を飛ばし、- があってもよい)。数がなければ None
+fn scan_signed(t: &str) -> Option<(i64, &str)> {
+    let t = t.trim_start_matches(is_space);
+    let (neg, u) = match t.strip_prefix('-') {
+        Some(u) => (true, u),
+        None => (false, t),
+    };
+    let (v, rest) = scan_unsigned(u).filter(|_| u.starts_with(|c: char| c.is_ascii_digit()))?;
+    Some((if neg { (v as i64).wrapping_neg() } else { v as i64 }, rest))
+}
+
+/// Linux の cgroup_parse_float (dec_shift 2): sscanf "%lld.%n%lld%n" で、小数は 2 けたに (多ければ近いほうへ丸める)
+fn parse_float2(t: &str) -> Option<i64> {
+    let (whole, rest) = scan_signed(t)?;
+    let (mut frac, mut flen) = (0i64, 0usize);
+    if let Some(r) = rest.strip_prefix('.')
+        && let Some((f, r2)) = scan_signed(r)
+    {
+        (frac, flen) = (f, r.len() - r2.len());
+    }
+    if frac < 0 {
+        return None;
+    }
+    let pow10 = |n: usize| (0..n).fold(1u64, |a, _| a.wrapping_mul(10));
+    let frac = if flen < 2 { frac.wrapping_mul(pow10(2 - flen) as i64) } else { ((frac as u64).wrapping_add(pow10(flen - 2) / 2) / pow10(flen - 2)) as i64 };
+    Some(whole.wrapping_mul(100).wrapping_add(frac))
+}
+
+/// io.cost.qos (Linux の ioc_qos_prfill)
+fn io_cost_qos_text() -> String {
+    let (Some(i), Some((ma, mi))) = (*IOC.get(), crate::block::disk_dev()) else { return String::new() };
+    let q = i.qos;
+    let pct = |v: u32| format!("{}.{:02}", v / 10000, v % 10000 / 100);
+    format!(
+        "{}:{} enable={} ctrl={} rpct={} rlat={} wpct={} wlat={} min={} max={}\n",
+        ma,
+        mi,
+        i.enabled as u8,
+        if i.user_qos { "user" } else { "auto" },
+        pct(q[0]),
+        q[1],
+        pct(q[2]),
+        q[3],
+        pct(q[QOS_MIN]),
+        pct(q[QOS_MAX])
+    )
+}
+
+/// io.cost.qos に書く (Linux の ioc_qos_write): "MAJ:MIN" で iocost ができ (のこりがまちがっていても)、のこりを空白で
+/// 切って enable=N、ctrl=auto|user、rpct=、wpct= (0..100 の小数)、rlat=、wlat= (µs)、min=、max= (小数。1..10000 に
+/// 寄せる)。どれか値を書けば ctrl=user (書いた順に)。auto は autop にもどす。まちがいと min > max は EINVAL (何も
+/// 変えない)
+fn io_cost_qos_write(text: &str) -> Result<(), i64> {
+    let body = io_bdev(text)?;
+    let i = ioc();
+    let (mut qos, mut enable, mut user) = (i.qos, i.enabled, i.user_qos);
+    for p in body.split([' ', '\t', '\n']).filter(|p| !p.is_empty()) {
+        if let Some(v) = p.strip_prefix("enable=").and_then(match_u) {
+            enable = v? != 0;
+            continue;
+        }
+        if let Some(a) = p.strip_prefix("ctrl=").filter(|a| !a.is_empty()) {
+            user = match a {
+                "auto" => false,
+                "user" => true,
+                _ => return Err(crate::why::inval()),
+            };
+            continue;
+        }
+        let (k, a) = ["rpct=", "rlat=", "wpct=", "wlat=", "min=", "max="]
+            .iter()
+            .enumerate()
+            .find_map(|(k, key)| Some((k, p.strip_prefix(key)?)))
+            .ok_or_else(crate::why::inval)?;
+        let float = || parse_float2(match_s32(a)?).ok_or_else(crate::why::inval);
+        qos[k] = match k {
+            1 | 3 => match_u(a).ok_or_else(crate::why::inval)?? as u32,
+            0 | 2 => match float()? {
+                v @ 0..=10000 => (v * 100) as u32,
+                _ => return Err(crate::why::inval()),
+            },
+            _ => match float()? {
+                v if v < 0 => return Err(crate::why::inval()),
+                v => v.wrapping_mul(100).clamp(VRATE_MIN_PPM, VRATE_MAX_PPM) as u32,
+            },
+        };
+        user = true;
+    }
+    if qos[QOS_MIN] > qos[QOS_MAX] {
+        return Err(crate::why::inval());
+    }
+    i.enabled = enable;
+    i.user_qos = user;
+    if user {
+        i.qos = qos;
+    }
+    ioc_refresh(i);
+    Ok(())
+}
+
+/// io.cost.model (Linux の ioc_cost_model_prfill)
+fn io_cost_model_text() -> String {
+    let (Some(i), Some((ma, mi))) = (*IOC.get(), crate::block::disk_dev()) else { return String::new() };
+    let u = i.lcoefs;
+    format!(
+        "{}:{} ctrl={} model=linear rbps={} rseqiops={} rrandiops={} wbps={} wseqiops={} wrandiops={} flushiops={}\n",
+        ma,
+        mi,
+        if i.user_model { "user" } else { "auto" },
+        u[0],
+        u[1],
+        u[2],
+        u[3],
+        u[4],
+        u[5],
+        u[6]
+    )
+}
+
+/// io.cost.model に書く (Linux の ioc_cost_model_write): "MAJ:MIN" で iocost ができ、のこりを空白で切って
+/// ctrl=auto|user、model=linear、rbps= rseqiops= rrandiops= wbps= wseqiops= wrandiops= flushiops= (数)。数を書けば
+/// ctrl=user。まちがいは EINVAL (何も変えない)
+fn io_cost_model_write(text: &str) -> Result<(), i64> {
+    let body = io_bdev(text)?;
+    let i = ioc();
+    let (mut u, mut user) = (i.lcoefs, i.user_model);
+    for p in body.split([' ', '\t', '\n']).filter(|p| !p.is_empty()) {
+        if let Some(a) = p.strip_prefix("ctrl=").filter(|a| !a.is_empty()) {
+            user = match a {
+                "auto" => false,
+                "user" => true,
+                _ => return Err(crate::why::inval()),
+            };
+            continue;
+        }
+        if let Some(a) = p.strip_prefix("model=").filter(|a| !a.is_empty()) {
+            if a != "linear" {
+                return Err(crate::why::inval());
+            }
+            continue;
+        }
+        let (k, v) = ["rbps=", "rseqiops=", "rrandiops=", "wbps=", "wseqiops=", "wrandiops=", "flushiops="]
+            .iter()
+            .enumerate()
+            .find_map(|(k, key)| Some((k, match_u(p.strip_prefix(key)?)?)))
+            .ok_or_else(crate::why::inval)?;
+        u[k] = v?;
+        user = true;
+    }
+    i.user_model = user;
+    if user {
+        i.lcoefs = u;
+    }
+    ioc_refresh(i);
     Ok(())
 }
 
@@ -2470,6 +2854,7 @@ pub fn v1_read(id: u64, name: &str) -> Result<String, i64> {
             format!("throttled_time {}\n", c.self_ns + now)
         }
         _ if name.starts_with("memory.") || name == "cgroup.event_control" => return mem_v1_read(g.mem, g.parent == 0, name),
+        "blkio.prio.class" => format!("{}\n", PRIO_CLASS[g.io_conf.prio as usize]),
         _ => match name.strip_prefix("cpuacct.") {
             Some(n) => return acct_read(s, g.parent == 0, n),
             None => return blkio_read(g.io, g.parent == 0, name),
@@ -2587,6 +2972,7 @@ pub fn v1_write(id: u64, name: &str, text: &str) -> Result<(), i64> {
             Ok(())
         }
         _ if name.starts_with("memory.") || name == "cgroup.event_control" => mem_v1_write(s, g.mem, root, name, text),
+        "blkio.prio.class" => io_prio_write(&mut g.io_conf, text),
         _ => blkio_write(g.io, name, text),
     }
 }
@@ -3513,10 +3899,15 @@ fn content(id: u64, f: u8) -> Result<String, i64> {
         }
         F_PIDS_PEAK => format!("{}\n", pids()?.peak),
         // io.stat: 根はディスクの読み書き (Linux の blkcg_fill_root_iostats)、ほかは入れもの (と子孫) が読み書きしたもの
-        F_IO_STAT if id == ROOT => crate::block::cgroup_io_stat(),
-        F_IO_STAT | F_IO_MAX if g.io == 0 => return Err(-ENODEV),
+        F_IO_STAT if id == ROOT => io_root_stat_text(),
+        F_IO_COST_QOS => io_cost_qos_text(),
+        F_IO_COST_MODEL => io_cost_model_text(),
+        F_IO_STAT | F_IO_MAX | F_IO_LATENCY | F_IO_WEIGHT | F_IO_PRIO if id != ROOT && g.io == 0 => return Err(-ENODEV),
+        F_IO_PRIO => format!("{}\n", PRIO_CLASS[g.io_conf.prio as usize]),
         F_IO_STAT => io_stat_text(g.io),
         F_IO_MAX => io_max_text(g.io),
+        F_IO_LATENCY => io_latency_text(&g.io_conf),
+        F_IO_WEIGHT => io_weight_text(&g.io_conf),
         F_MEM_STAT => mem_stat_text(id)?,
         // memory.*: -memory したあとに開いたままの fd は ENODEV
         F_MEM_CURRENT => format!("{}\n", memcg_of(id)?.usage.load(Ordering::Relaxed) * crate::memlayout::PGSIZE as u64),
@@ -3684,6 +4075,12 @@ fn write(id: u64, f: u8, b: &[u8]) -> Result<(), i64> {
         F_MEM_MAX => mem_max_write(id, text),
         F_MEM_HIGH => mem_high_write(id, text),
         F_IO_MAX => io_max_write(id, text),
+        F_IO_LATENCY => io_latency_write(id, text),
+        F_IO_WEIGHT => io_weight_write(id, text),
+        F_IO_COST_QOS => io_cost_qos_write(text),
+        F_IO_COST_MODEL => io_cost_model_write(text),
+        F_IO_PRIO if id != ROOT && g.io == 0 => Err(-ENODEV),
+        F_IO_PRIO => io_prio_write(&mut g.io_conf, text),
         // Linux の memory_min_write などと swap_high_write、swap_max_write
         F_MEM_MIN | F_MEM_LOW | F_SWAP_HIGH | F_SWAP_MAX => {
             let v = memparse_pages(text.trim())?;
@@ -3821,8 +4218,9 @@ fn file_on(id: u64, f: usize) -> bool {
         F_PIDS_MAX.. => id != ROOT && g.is_some_and(|g| g.pids.is_some()),
         F_MEM_CURRENT..=F_SWAP_EVENTS if id == ROOT => FILES[f].2,
         F_MEM_CURRENT..=F_SWAP_EVENTS => g.is_some_and(|g| g.mem != 0),
-        F_IO_STAT => id == ROOT || g.is_some_and(|g| g.io != 0),
-        F_IO_MAX => id != ROOT && g.is_some_and(|g| g.io != 0),
+        F_IO_STAT | F_IO_PRIO => id == ROOT || g.is_some_and(|g| g.io != 0),
+        F_IO_MAX | F_IO_LATENCY | F_IO_WEIGHT => id != ROOT && g.is_some_and(|g| g.io != 0),
+        F_IO_COST_QOS | F_IO_COST_MODEL => id == ROOT,
         F_CPU_WEIGHT..=F_CPU_BURST => id != ROOT && g.is_some_and(|g| g.cpu.is_some()),
         _ => id != ROOT || FILES[f].2,
     }

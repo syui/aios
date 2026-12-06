@@ -578,7 +578,7 @@ impl SysInode {
                 _ => "0\n".into(),
             },
             Node::QueueFile(i) => match QUEUE_FILES[i as usize] {
-                "rotational" => "0\n".into(),
+                "rotational" => format!("{}\n", crate::block::rotational() as u8),
                 _ => format!("{}\n", crate::block::SECTOR),
             },
             Node::PartFile(n, i) => {

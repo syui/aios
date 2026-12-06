@@ -158,13 +158,14 @@ alloc+free は 144 ns。TLSF を通ると 310 ns)。カーネルの中は IRQ �
 
 ## cgroup v2
 
-Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory、io (io.stat と io.max)。systemd、runc / crun、aibox が
+Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory、io (io.stat、io.max、io.weight、io.latency、io.cost、
+io.prio.class)。systemd、runc / crun、aibox が
 使う。cgroup.rs (extra) が木とファイルシステムを持ち、core はプロセスのいる番号だけ (Proc の cgroup: ディレクトリの ino と
 同じで Linux の cgroup_id。pidfd の CGROUPID もこれ)。memory の数は memcg.rs (extra)。手本の test/linux.config には
-CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING を足した (ふつうの配布の
-Linux も入れる)。
-v1 (mount -t cgroup) は名前つきの木と、v2 で使っていない cpu、blkio、pids を移した木 (cgroup1.rs: 下の「v1 の木」)。のこりは
-doc/todo.json の cgroup。
+CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING、BLK_CGROUP_IOCOST、
+BLK_CGROUP_IOLATENCY、BLK_CGROUP_IOPRIO を足した (ふつうの配布の Linux も入れる)。
+v1 (mount -t cgroup) は名前つきの木と、v2 で使っていない cpu、blkio、pids を移した木 (cgroup1.rs: 下の「v1 の木」)。io の重みや
+latency の効き目は、まだ書いた値を持つだけ (下の「memory と io」)。
 
 ### 木とファイル
 
@@ -222,11 +223,13 @@ Linux の kernel/sched/core.c の cpu_files と fair.c の CFS_BANDWIDTH (system
 ### memory と io
 
 Linux の mm/memcontrol.c と mm/page_counter.c (systemd の MemoryMax / MemoryHigh、runc の --memory)。io は block/blk-cgroup.c の
-io.stat と block/blk-throttle.c の io.max (systemd の IOReadBandwidthMax / IOWriteIOPSMax、runc の --device-read-bps)。
-io.weight (IOCOST) と io.latency は手本にもない。
+io.stat と block/blk-throttle.c の io.max (systemd の IOReadBandwidthMax / IOWriteIOPSMax、runc の --device-read-bps)、
+blk-iocost.c の io.weight と io.cost.qos と io.cost.model (systemd の IOWeight、runc の --blkio-weight)、blk-iolatency.c の
+io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.class。
 
 - ファイル: memory.current、peak、min、low、high、max、events、events.local、stat、oom.group、reclaim と memory.swap.current、
-  high、max、peak、events。根には memory.stat、memory.reclaim、io.stat。書きかたは Linux の page_counter_memparse
+  high、max、peak、events。根には memory.stat、memory.reclaim、io.stat、io.cost.qos、io.cost.model、io.prio.class。書きかたは
+  Linux の page_counter_memparse
 - 数える (memcg.rs): ページ (kalloc の番号) ごとに持ち主の入れものと種類を持ち (Linux の folio の memcg_data)、kalloc::free が
   外す。数えるのは無名のページ、ユーザーのページ表、tmpfs、ext4 のキャッシュのページ (ディスクから読んだか、書くために作った
   タスクの入れものに: Linux の filemap_add_folio。プロセスが終わっても残る)、カーネルのスタック (16 KiB: 新しいタスクが入る
@@ -258,6 +261,20 @@ io.weight (IOCOST) と io.latency は手本にもない。
   ディスクは ENODEV)。読み書きするたびに上限ごとの「次に出せる時刻」を進め (使わなかったぶんは 100 ms まで: Linux の
   DFL_THROTL_SLICE)、いちばん遅いものまで、ユーザーへ戻るときにタスクを眠らせる (SIGKILL だけで起きる)。親の上限は
   子孫にもかかる。ちがい: Linux は bio をためておいて出す (同期の読み書きなら、どちらもそのぶんシステムコールが長い)
+- io.weight (子だけ): "default N" (はじめは 100)。":" のないものは既定 (sscanf "default %u" か "%u": 1..10000)、
+  "MAJ:MIN N" はディスクの重み ("MAJ:MIN default" で消す)。ディスクのものは、そのディスクの iocost ができる (io.cost.qos か
+  io.cost.model に書く) までは EOPNOTSUPP (Linux の blkg_conf_prep)。io.latency (子だけ): "MAJ:MIN target=µs" (max と 0 で
+  消す。Linux の iolatency_set_limit の " " で切った key=val)。ディスクが合えば、値がまちがっていても io.stat に行ができる
+- io.cost.qos と io.cost.model (根だけ): はじめは空で、ディスクを書くと iocost ができる (のこりがまちがっていても)。既定は
+  Linux の autop: virtio-blk は回るディスク (Linux の virtio-blk は rotational: /sys/block/vda/queue/rotational も 1) の
+  AUTOP_HDD、SD は AUTOP_SSD_DFL。qos は enable、ctrl、rpct、rlat、wpct、wlat、min、max (cgroup_parse_float の小数 2
+  けた、min と max は 1..10000 に寄せる、min > max は EINVAL)、model は ctrl、model=linear と 7 つの係数 (lib/parser.c の
+  match_token: base 0 の数)。値を書けば ctrl=user、ctrl=auto で autop にもどす (書いた順に)。enable=1 のあいだ io.stat に
+  cost.vrate (根) と cost.usage (blkcg.rs が読み書きのたびに係数から重さを足す: Linux の calc_vtime_cost。根は子孫の和)
+- io.prio.class (根にも、v1 の blkio.prio.class にも): no-change、promote-to-rt、restrict-to-be、idle、none-to-rt
+  (sysfs_match_string: 終わりの改行 1 つはよい)
+- まだ: 重みで分けること、io.latency の待たせ、vrate を動かすこと (cost.vrate はいつも 100.00)、io.prio.class で読み書きの
+  優先度を変えること。書いた値を持って見せるだけ
 
 ### ファイルの知らせ (cgroup.events)
 
@@ -293,7 +310,7 @@ cgroup。fork とスレッドで受けつぐ)。
   read_bps_device、write_bps_device、read_iops_device、write_iops_device ("MAJ:MIN 値"。0 は上限なし、iops は UINT_MAX
   まで、値が読めなければ EINVAL、ディスクの番号は io.max と同じ。根にもある)。上限は自分のものだけ (Linux の v1 は平ら:
   親の上限は子に効かない)。io_service_bytes と io_serviced (Read、Write、Sync、Async、Discard、Total の行と Total) と
-  _recursive (子孫の和)、blkio.reset_stats。数えるのは、どこかでディスクの上限を書いてから (Linux の blk_throtl_init の
+  _recursive (子孫の和)、blkio.reset_stats、blkio.prio.class (Linux の ioprio_files: v2 の io.prio.class と同じ)。数えるのは、どこかでディスクの上限を書いてから (Linux の blk_throtl_init の
   あと)。aios の読み書きはみな Sync (Linux も読みと fsync の書き出しは REQ_SYNC。Async は書き出しのスレッドのもので根に)
 - cpuacct (Linux の kernel/sched/cpuacct.c。v2 にはない: cgroup.controllers に出ず、+cpuacct は EINVAL。いつでも v1 へ
   移せる): cpuacct.usage、usage_user、usage_sys (ns)、usage_percpu (_user、_sys: CPU ごとに空白で)、usage_all ("cpu user
@@ -343,15 +360,15 @@ cgroup。fork とスレッドで受けつぐ)。
 
 | NAME | Linux と同じ行 |
 |---|---|
-| cgroup (proc、mount、mkdir、procs、kill、freeze、clone3、ns、pidfd、perm) | 290 |
+| cgroup (proc、mount、mkdir、procs、kill、freeze、clone3、ns、pidfd、perm) | 293 |
 | pids (root、files、fork、migrate、control、local) | 224 |
 | cgevents (populated、epoll と select、frozen、fork と exit、pids.events) | 140 |
 | threaded | 197 |
 | cpucg (時間はおおまかな幅で。手本が 1 CPU でも LINUX_SMP=4 でも) | 228 |
-| memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 362 |
+| memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 368 |
 | cgroup1 (v1 の名前つきの木: opts、mount、mkdir、files、again、perm、umount) | 132 |
 | cg1ctl (v1 の controller の木: bind、pids、cpu。時間はおおまかな幅で) | 163 |
-| cg1blkio @home (v1 の blkio: files、conf、stat、throttle。数と時間はおおまかな幅で) | 100 |
+| cg1blkio @home (v1 の blkio: files、conf、stat、throttle。数と時間はおおまかな幅で) | 102 |
 | cg1acct (v1 の cpuacct: bind、files、usage、reset、move。時間はおおまかな幅で) | 127 |
 | cg1mem (v1 の memory: bind、files、write、charge、limit、stat、end。数はおおまかな幅で) | 257 |
 | cg1evt @home (v1 の cgroup.event_control: parse、threshold、oom、pressure、rmdir、root) | 185 |
@@ -359,5 +376,6 @@ cgroup。fork とスレッドで受けつぐ)。
 | memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
 | memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0。数はおおまかな幅で) | 46 |
 | iocg @home (io: stat、max、throttle。数と時間はおおまかな幅で) | 75 |
+| iocost @home (io.weight、io.latency、io.cost.qos、io.cost.model、io.prio.class: files、weight、qos、model、latency、prio) | 166 |
 
-手本は Linux 7.4-rc5。
+手本は Linux 7.4-rc6 (mainline)。

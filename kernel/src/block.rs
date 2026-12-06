@@ -119,9 +119,10 @@ pub const MAX_PARTS: usize = 16;
 // BKL を持たない読み書き (fsync を待つあいだなど) からも足すので atomic
 static IO: [[AtomicU64; 6]; MAX_PARTS] = [const { [const { AtomicU64::new(0) }; 6] }; MAX_PARTS];
 
-fn count(p: &Part, write: bool, sectors: u64, t0: u64) {
+/// ディスクの sector (区画でなくディスクの番号) から sectors を読み書きした数
+fn count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64) {
     // cgroup の io.stat と io.max (読み書きしたタスクの入れものに。1 つの要求で 1 回)
-    crate::blkcg::account(write, sectors * SECTOR as u64, 1);
+    crate::blkcg::account(write, sector, sectors * SECTOR as u64, 1);
     let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
     let o = if write { 3 } else { 0 };
     for n in [0, p.num] {
@@ -151,7 +152,7 @@ pub fn read_part(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     crate::trace::blk(false, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_read(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
-    count(p, false, (buf.len() / SECTOR) as u64, t0);
+    count(p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0);
     r
 }
 
@@ -164,7 +165,7 @@ pub fn write_part(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     crate::trace::blk(true, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_write(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
-    count(p, true, (buf.len() / SECTOR) as u64, t0);
+    count(p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0);
     r
 }
 
@@ -191,6 +192,12 @@ pub fn proc_diskstats() -> String {
         );
     }
     s
+}
+
+/// 回るディスクか (/sys/block/*/queue/rotational と cgroup の iocost の既定: Linux の virtio-blk は回るもの
+/// (BLK_FEAT_ROTATIONAL)、SD (mmc) は回らない)
+pub fn rotational() -> bool {
+    DEV.val() == Some(Dev::Virtio)
 }
 
 /// ディスクの番号 (cgroup の io.stat と io.max の "MAJ:MIN"。区画でなくディスクそのもの)
@@ -230,7 +237,7 @@ pub fn read_wait(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     crate::trace::blk(false, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_read_wait(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
-    count(&p, false, (buf.len() / SECTOR) as u64, t0);
+    count(&p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0);
     r
 }
 
@@ -267,7 +274,7 @@ pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result
             raw_write_wait(d, p.start + at, &buf)
         };
         crate::trace::blk_done(t0);
-        count(&p, true, n, t0);
+        count(&p, true, p.start + at, n, t0);
         r?;
         at += n;
     }
@@ -285,7 +292,7 @@ pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
     crate::trace::blk(true, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_write_wait(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
-    count(&p, true, (buf.len() / SECTOR) as u64, t0);
+    count(&p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0);
     r
 }
 

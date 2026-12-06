@@ -640,6 +640,10 @@ static void sec_high(void) {
 
 static void sec_threaded(void) {
   puts("== threaded");
+  // 前の子が終わって m が空になるまで (Linux は終わったタスクを cgroup から外すのが wait より遅れることがあり、そのあいだ
+  // m の子は populated の domain なので threaded にできない)
+  for (int i = 0; i < 100 && !strstr(rd(path("m/cgroup.events")), "populated 0"); i++)
+    usleep(20000);
   // m は +memory をやめておく (threaded の子を作るため)
   wr("m/cgroup.subtree_control", "-memory");
   mk("m/t");
