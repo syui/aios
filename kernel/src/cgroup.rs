@@ -79,9 +79,10 @@
 //              SIGKILL まで待たせる (under_oom: Linux の memcg1_oom_synchronize)。cgroup.event_control に "EFD CFD ARGS"
 //              を書くと eventfd に知らせる (Linux の memcg_write_event_control): usage と memsw のしきい値 (memcg.rs の窓を
 //              出たら、ユーザーから入ったところで mem_thresholds が)、OOM (その入れものと子孫に)、pressure_level (回収で
-//              見たページと空けたページの 512 ページの窓から level。祖先へは mode で)。rmdir でみな 1 つ知らせて消える
-// まだ: io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)、v1 の根のしきい値 (根の数は
-// システムぜんたいで、memcg.rs は見張らない: 足せるが知らせない)
+//              見たページと空けたページの 512 ページの窓から level。祖先へは mode で)。rmdir でみな 1 つ知らせて消える。
+//              根のしきい値は、根の数がシステムぜんたいなので窓でなく、ユーザーのページの出入り 128 ごとに見る (Linux の
+//              memcg1_check_events。根のページを外すのは数えない)
+// まだ: io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -3022,7 +3023,7 @@ fn mem_event_control(id: u64, s: u16, text: &str) -> Result<(), i64> {
     };
     let thr = matches!(ev, MemEv::Usage(_) | MemEv::Memsw(_));
     // しきい値: 足す前に、もうこえたものに知らせる (Linux の __mem_cgroup_usage_register_event)
-    if thr && s != 0 {
+    if thr {
         thr_check(s);
     }
     MEM_EVENTS.get().retain(|e| e.efd.strong_count() > 0);
@@ -3032,7 +3033,7 @@ fn mem_event_control(id: u64, s: u16, text: &str) -> Result<(), i64> {
         ev_signal(&new);
     }
     MEM_EVENTS.get().push(new);
-    if thr && s != 0 {
+    if thr {
         let last = THR_LAST.get().get(&s).copied().unwrap_or_default();
         thr_window(s, last);
     }
@@ -3062,8 +3063,7 @@ fn pressure_args(args: &str) -> Result<MemEv, i64> {
 /// 入れもの s の、前に見たときからこえたしきい値 (上へも下へも) に知らせて、窓を置きなおす (Linux の
 /// __mem_cgroup_threshold)
 fn thr_check(s: u16) {
-    let Some(m) = crate::memcg::get(s) else { return };
-    let now = (m.usage.load(Ordering::Relaxed), m.memsw());
+    let Some(now) = thr_usage(s) else { return };
     let last = THR_LAST.get().insert(s, now).unwrap_or(now);
     for e in MEM_EVENTS.get().iter().filter(|e| e.slot == s) {
         let (t, a, b) = match e.ev {
@@ -3078,10 +3078,19 @@ fn thr_check(s: u16) {
     thr_window(s, now);
 }
 
+/// しきい値とくらべる入れもの s の (usage, memsw) (ページ)。根はシステムぜんたい (mem_v1_read と同じ)
+fn thr_usage(s: u16) -> Option<(u64, u64)> {
+    if s == 0 {
+        let (r, sw) = (root_pages(), crate::vm::swap_totals());
+        return Some((r.anon + r.file, r.anon + r.file + (sw.0 - sw.1) as u64));
+    }
+    crate::memcg::get(s).map(|m| (m.usage.load(Ordering::Relaxed), m.memsw()))
+}
+
 /// 入れもの s のしきい値の窓を、last (usage, memsw) をはさむように置く: 下は last 以下のいちばん大きいしきい値、上は
-/// last より大きいいちばん小さいしきい値 (なければ 0 と上なし)。しきい値がなければ見ない
+/// last より大きいいちばん小さいしきい値 (なければ 0 と上なし)。しきい値がなければ見ない。根は窓でなく、ページの出入り
+/// 128 ごとに見る (memcg.rs の ROOT_WATCH)
 fn thr_window(s: u16, last: (u64, u64)) {
-    let Some(m) = crate::memcg::get(s) else { return };
     let (mut thr, mut msw, mut any) = ((0, u64::MAX), (0, u64::MAX), false);
     for e in MEM_EVENTS.get().iter().filter(|e| e.slot == s && e.efd.strong_count() > 0) {
         let (t, w, l) = match e.ev {
@@ -3096,14 +3105,23 @@ fn thr_window(s: u16, last: (u64, u64)) {
             w.1 = w.1.min(t);
         }
     }
-    m.set_window(any, thr, msw);
+    if s == 0 {
+        crate::memcg::ROOT_WATCH.store(any, Ordering::Relaxed);
+    } else if let Some(m) = crate::memcg::get(s) {
+        m.set_window(any, thr, msw);
+    }
 }
 
-/// memcg.rs の events_due (ユーザーから大きなロックの道へ入ったところ): しきい値の窓を出た入れものの、こえたしきい値に
-/// 知らせる (Linux の mem_cgroup_threshold は charge のその場で)。閉じた eventfd の知らせは外す
+/// memcg.rs の events_due (ユーザーから大きなロックの道へ入ったところ): しきい値の窓を出た入れものと、ページの出入りが
+/// 128 になった根の、こえたしきい値に知らせる (Linux の mem_cgroup_threshold は charge のその場で)。閉じた eventfd の
+/// 知らせは外す
 pub fn mem_thresholds() {
     MEM_EVENTS.get().retain(|e| e.efd.strong_count() > 0);
-    let due: Vec<u16> = THR_LAST.get().keys().copied().filter(|&s| crate::memcg::get(s).is_some_and(|m| m.thr_due.swap(false, Ordering::Relaxed))).collect();
+    let mut due: Vec<u16> =
+        THR_LAST.get().keys().copied().filter(|&s| crate::memcg::get(s).is_some_and(|m| m.thr_due.swap(false, Ordering::Relaxed))).collect();
+    if crate::memcg::ROOT_DUE.swap(false, Ordering::Relaxed) && THR_LAST.get().contains_key(&0) {
+        due.push(0);
+    }
     for s in due {
         thr_check(s);
     }

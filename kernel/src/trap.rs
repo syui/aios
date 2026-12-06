@@ -524,8 +524,10 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame, kind: u64) {
     // 自分のことを読むだけのシステムコールと、自分だけの無名の領域のページフォルトはロックなしで (smp.rs)
     if kind == EL0_SYNC {
         let ec = esr >> 26;
+        let (nr, a0) = (tf.x[8], tf.x[0]);
         if ec == EC_SVC64 && syscall::fast(tf) {
             crate::smp::fs_check_released();
+            events_due_fast(|| crate::smp::Cause::sys(nr, a0));
             return;
         }
         // データと命令のフォルト (変換、アクセスフラグ、権限)。WnR は、キャッシュを整える命令 (CM) なら読んだことに (handle と同じ)
@@ -543,6 +545,7 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame, kind: u64) {
                 proc::cpu_sw(1);
                 crate::smp::FAST_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 crate::smp::FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                events_due_fast(|| crate::smp::Cause::Fault);
                 return;
             }
         }
@@ -593,6 +596,23 @@ pub extern "C" fn trap_handler(tf: &mut TrapFrame, kind: u64) {
     if from_user {
         proc::kernel_leave();
     }
+}
+
+/// ロックなしの道 (速いフォルトとシステムコール) で charge したページが、v1 の memory のしきい値を見る印をつけたら、
+/// ユーザーへ戻る前に大きなロックを取って知らせる (Linux は charge のその場で見る。次に大きなロックの道へ入るまで待つと、
+/// そのあいだにロックなしで外したページの数で見てしまう)
+#[inline]
+fn events_due_fast(cause: impl FnOnce() -> crate::smp::Cause) {
+    if !crate::memcg::due() {
+        return;
+    }
+    let cause = cause();
+    let t0 = crate::smp::lock();
+    crate::smp::seg_begin(&cause, t0);
+    crate::memcg::events_due();
+    let t1 = crate::smp::timed_now();
+    crate::smp::account(cause, t1.saturating_sub(t0), false, t1);
+    crate::smp::unlock_at(t1);
 }
 
 /// EL0 の MRS で ID レジスタ (op0 = 3, op1 = 0, CRn = 0) を読んだものに、Linux と同じく答える

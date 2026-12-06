@@ -32,8 +32,10 @@
 //              memory.stat の pgpgin と pgpgout
 //   しきい値   v1 の cgroup.event_control の usage と memsw のしきい値 (Linux の mem_cgroup_threshold)。cgroup.rs が
 //              入れものごとに、いまの usage をはさむしきい値の窓 (下と上) を置く。charge と uncharge (スワップも) で窓を
-//              出たら印をつけ、ユーザーから大きなロックの道へ入ったところ (trap.rs が events_due を呼ぶ) で cgroup.rs が
-//              こえたしきい値の eventfd に知らせる (Linux は charge のその場で: aios の charge はロックなしの道からもする)
+//              出たら印をつけ、ユーザーから大きなロックの道へ入ったところとロックなしの速い道のあと (trap.rs が events_due
+//              を呼ぶ) で cgroup.rs がこえたしきい値の eventfd に知らせる (Linux は charge のその場で: aios の charge は
+//              ロックなしの道からもする)。
+//              根は数えていないので、ユーザーのページの出入り 128 ごとに印をつける (ROOT_WATCH、ROOT_DUE)
 use alloc::boxed::Box;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
@@ -292,6 +294,22 @@ static OWNER_N: AtomicUsize = AtomicUsize::new(0);
 pub static LOCAL_EVENTS: AtomicBool = AtomicBool::new(false);
 /// しきい値の窓を出た入れものがある (thr_due。events_due が cgroup.rs に知らせさせる)
 static EVENTS_DUE: AtomicBool = AtomicBool::new(false);
+/// v1 の根の memory のしきい値がある (cgroup.rs が置く)。根の usage はシステムぜんたいで数えていないので、Linux の
+/// memcg1_check_events のように、ユーザーのページの出入り 128 ごとに見る印 (ROOT_DUE) をつける
+pub static ROOT_WATCH: AtomicBool = AtomicBool::new(false);
+pub static ROOT_DUE: AtomicBool = AtomicBool::new(false);
+static ROOT_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// ユーザーのページ (kind) を 1 つ足したか外した (根のページを外すのは数えない: Linux の uncharge_folio は根の
+/// nr_memory を足さない)。128 ごとに根のしきい値を見る印をつける
+// [lockless]
+#[inline]
+fn root_event(kind: u16) {
+    if ROOT_WATCH.load(Relaxed) && matches!(kind, ANON | FILE | SHMEM) && ROOT_EVENTS.fetch_add(1, Relaxed) % 128 == 127 {
+        ROOT_DUE.store(true, Relaxed);
+        EVENTS_DUE.store(true, Release);
+    }
+}
 
 /// 番号 s の入れもの (根と、まだ作っていない番号は None)
 // [lockless]
@@ -522,12 +540,14 @@ pub fn charge(page: *mut u8, kind: u16, lim: Limit) -> bool {
     let p = crate::proc::current();
     let s = p.memcg;
     if s == 0 {
+        root_event(kind);
         return true;
     }
     if try_charge(s, 1, lim).is_err() {
         return false;
     }
     commit(s, page, kind);
+    root_event(kind);
     // high か (上限を見ない charge: ファイルのページで) max をこえたら、ユーザーへ戻る前に回収する
     if lim != Limit::High && (over_high(s) || (lim == Limit::None && over_limit(s))) {
         p.memcg_high = p.memcg_high.saturating_add(1);
@@ -640,6 +660,7 @@ pub fn freed(i: usize) {
         let s = e & SLOT_MASK;
         stat_add(s, e >> 12, -1);
         uncharge(s, 1);
+        root_event(e >> 12);
     }
 }
 
@@ -697,6 +718,12 @@ pub fn notify(s: u16, e: usize) {
     if let Some(h) = HOOKS.get() {
         (h.event)(s, e);
     }
+}
+
+/// しきい値を見る印がある (trap.rs: ロックなしの道で charge したあと、ユーザーへ戻る前に events_due を呼ぶか)
+#[inline]
+pub fn due() -> bool {
+    EVENTS_DUE.load(Relaxed)
 }
 
 /// ユーザーから大きなロックの道へ入ったところで (trap.rs): しきい値の窓を出た入れものがあれば、cgroup.rs が知らせる

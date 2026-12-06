@@ -324,7 +324,8 @@ cgroup。fork とスレッドで受けつぐ)。
   memory.pressure_level は "low|medium|critical[,default|hierarchy|local]": 回収で見たページと空けたページを 512 ページ
   ためて level を出し (空かない回収は critical: Linux の vmpressure_prio)、祖先へは hierarchy のものだけ (default は
   下で知らせたら知らせない、local は知らせない)。rmdir するとみな 1 つ知らせて消える。閉じた eventfd のものは消える。
-  根のしきい値は足せるが知らせない (根の数はシステムぜんたい)
+  根のしきい値は、根の数がシステムぜんたいなので、ユーザーのページの出入り 128 ごとに見る (Linux の memcg1_check_events:
+  根のページを外すのは数えないので、根で下へこえたのは次に足したときに知らせる)
 - ファイル: cgroup.clone_children、cgroup.procs、notify_on_release、tasks (根には cgroup.sane_behavior と release_agent も)。
   cgroup.procs と tasks は小さい順で同じものは 1 つ。書いて移す (0 は自分、ESRCH、EINVAL、euid が root か相手の uid か
   suid でなければ EACCES)。mkdir の子は notify_on_release と clone_children を受けつぐ。rmdir は中にタスクか子があれば EBUSY
@@ -353,7 +354,7 @@ cgroup。fork とスレッドで受けつぐ)。
 | cg1blkio @home (v1 の blkio: files、conf、stat、throttle。数と時間はおおまかな幅で) | 100 |
 | cg1acct (v1 の cpuacct: bind、files、usage、reset、move。時間はおおまかな幅で) | 127 |
 | cg1mem (v1 の memory: bind、files、write、charge、limit、stat、end。数はおおまかな幅で) | 257 |
-| cg1evt @home (v1 の cgroup.event_control: parse、threshold、oom、pressure、rmdir) | 174 |
+| cg1evt @home (v1 の cgroup.event_control: parse、threshold、oom、pressure、rmdir、root) | 185 |
 | memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
 | memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
 | memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0。数はおおまかな幅で) | 46 |

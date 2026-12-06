@@ -10,6 +10,8 @@
 //   pressure   memory.pressure_level: ファイルのページを捨てて回収したら low。祖先へは hierarchy のものだけ (default
 //              は子のものが知らせたら知らせない、local は知らせない)。子に知らせるものがなければ祖先の default にも
 //   rmdir      消した cgroup の知らせは、みな 1 つ知らせて消える
+//   root       根のしきい値 (根の usage はシステムぜんたいのファイルと無名のページ): 根の子が触ると上へこえて知らせる。
+//              外しても知らせず (Linux は根のページを返すときにはしきい値を見ない)、次に根で触ったときに下へを知らせる
 // root で動かす (test/ldiff.sh --root cg1evt @home: ファイルのページは ext4 の上に)。上限のところは swappiness を 0 に
 // (aios の VM にはスワップがある。手本の Linux にはない)。知らせの数は、いくつ来てもよいところは some / none で。
 // 終わりの番号は思ったものでなかった数
@@ -609,6 +611,33 @@ static void sec_rmdir(void) {
   close(ua);
 }
 
+// 根: いまの usage (と memsw) より 16 MiB 上のしきい値を、根にいる子が 48 MiB 触ってこえ、外して戻り、1 MiB 触る
+static void sec_root(void) {
+  puts("== root");
+  int u = op("memory.usage_in_bytes"), w = op("memory.memsw.usage_in_bytes");
+  int r1 = efd_new(), r2 = efd_new();
+  char t[64];
+  snprintf(t, sizeof t, "%lld", strtoll(rd(at(M, "memory.usage_in_bytes")), NULL, 10) + 16 * MB);
+  reg("", "R1 root usage +16M", r1, u, t);
+  snprintf(t, sizeof t, "%lld", strtoll(rd(at(M, "memory.memsw.usage_in_bytes")), NULL, 10) + 16 * MB);
+  reg("", "R2 root memsw +16M", r2, w, t);
+  struct kid k = spawn("cgroup.procs");
+  ask(&k, "root: touch 48 MiB", 'a', 48);
+  count("R1 root usage +16M", wait_take(r1, 300), 1);
+  count("R2 root memsw +16M", wait_take(r2, 300), 1);
+  // 根のページを外すのは数えない (Linux の uncharge_folio) ので、下へこえたのは次にページを足したときに 1 つ (ほかの
+  // プロセスが根で足しても見るので、外したすぐあとは見ない)
+  ask(&k, "root: unmap 48 MiB", 'f', 0);
+  ask(&k, "root: touch 1 MiB", 'a', 1);
+  count("R1 root usage +16M", wait_take(r1, 300), 1);
+  count("R2 root memsw +16M", wait_take(r2, 300), 1);
+  printf("%-52s %s\n", "root child", finish(&k));
+  close(r1);
+  close(r2);
+  close(u);
+  close(w);
+}
+
 static void sec_end(void) {
   puts("== end");
   rm("a/c/d");
@@ -651,6 +680,7 @@ int main(int argc, char **argv) {
   sec_oom();
   sec_pressure();
   sec_rmdir();
+  sec_root();
   sec_end();
   printf("cg1evt: %d bad\n", bad);
   return bad;
