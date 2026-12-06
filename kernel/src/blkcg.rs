@@ -12,6 +12,9 @@
 //              DFL_THROTL_SLICE: 100 ms) までしかためない)、いちばん遅いものまでタスクを待たせる (Proc の io_until:
 //              ユーザーへ戻るときに眠る。Linux は bio をためて、その時刻に出す。同期の読み書きなら、どちらもそのぶん
 //              システムコールが長くなる。ロックを持ったまま眠らないように、待つのは戻るときにまとめて)
+//   v1         v1 の木 (blkio) の入れもの: 上限は自分のものだけ (Linux の throtl_pd_init: v1 は平ら)。数は自分のもの
+//              (local) だけを足し、子孫の和は読むときに (blkio.throttle.*_recursive)。数えるのは、どこかで上限を
+//              決めてから (ACTIVE: Linux の blk_throtl_init のあとの blk_should_throtl)
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::*};
 
 /// 入れものの数の上限 (番号 0 は根)
@@ -21,6 +24,8 @@ pub const BPS_MAX: u64 = u64::MAX;
 pub const IOPS_MAX: u64 = u32::MAX as u64;
 /// 使わなかったぶんをためる長さ (Linux の DFL_THROTL_SLICE: HZ / 10)
 const SLICE_NS: u64 = 100_000_000;
+/// ディスクの上限を決めたことがある (Linux の blk_throtl_activated: io.max か blkio.throttle.* に書いた。消えない)
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// io.stat の数の順
 pub const RBYTES: usize = 0;
@@ -39,7 +44,11 @@ pub struct Blkcg {
     pub parent: AtomicU16,
     /// io.stat に行を出す (Linux の blkg ができた)
     seen: AtomicBool,
+    /// v1 の木の入れもの (上限は自分のものだけ、数は local に)
+    v1: AtomicBool,
     stat: [AtomicU64; 4],
+    /// v1 の自分の数 (Linux の blkg の stat_bytes と stat_ios: ACTIVE のあとだけ)
+    local: [AtomicU64; 4],
     lim: [AtomicU64; 4],
     /// 上限ごとの、次に出せる時刻 (起動からの ns)
     next: [AtomicU64; 4],
@@ -51,7 +60,9 @@ impl Blkcg {
             used: AtomicBool::new(false),
             parent: AtomicU16::new(0),
             seen: AtomicBool::new(false),
+            v1: AtomicBool::new(false),
             stat: [const { AtomicU64::new(0) }; 4],
+            local: [const { AtomicU64::new(0) }; 4],
             lim: [AtomicU64::new(BPS_MAX), AtomicU64::new(BPS_MAX), AtomicU64::new(IOPS_MAX), AtomicU64::new(IOPS_MAX)],
             next: [const { AtomicU64::new(0) }; 4],
         }
@@ -78,13 +89,15 @@ fn chain(s: u16) -> impl Iterator<Item = &'static Blkcg> {
     })
 }
 
-/// 親 parent の下に入れものを作る (cgroup.rs: 大きなロックを持って)。いっぱいなら None
-pub fn create(parent: u16) -> Option<u16> {
+/// 親 parent の下に入れものを作る (cgroup.rs: 大きなロックを持って。v1 は v1 の木のもの)。いっぱいなら None
+pub fn create(parent: u16, v1: bool) -> Option<u16> {
     let (s, b) = SLOTS.iter().enumerate().skip(1).find(|(_, b)| !b.used.load(Acquire))?;
     b.parent.store(parent, Relaxed);
     b.seen.store(false, Relaxed);
+    b.v1.store(v1, Relaxed);
     for i in 0..4 {
         b.stat[i].store(0, Relaxed);
+        b.local[i].store(0, Relaxed);
         b.next[i].store(0, Relaxed);
     }
     b.lim[RBPS].store(BPS_MAX, Relaxed);
@@ -106,6 +119,37 @@ pub fn release(s: u16) {
 pub fn stat(s: u16) -> Option<[u64; 4]> {
     let b = get(s).filter(|b| b.seen.load(Relaxed))?;
     Some(core::array::from_fn(|i| b.stat[i].load(Relaxed)))
+}
+
+/// v1 の数 (blkio.throttle.io_service_bytes ほか: 行を出さないなら None。recursive なら子孫の和も: Linux の
+/// blkg_rwstat_recursive_sum。根は行がいつもある)
+pub fn stat_v1(s: u16, recursive: bool, root: bool) -> Option<[u64; 4]> {
+    let b = get(s).filter(|b| ACTIVE.load(Relaxed) && (root || b.seen.load(Relaxed)))?;
+    if !recursive {
+        return Some(core::array::from_fn(|i| b.local[i].load(Relaxed)));
+    }
+    let mut v = [0; 4];
+    for t in (1..NSLOT as u16).filter(|&t| chain(t).any(|x| core::ptr::eq(x, b))) {
+        let x = &SLOTS[t as usize];
+        for (i, v) in v.iter_mut().enumerate() {
+            *v += x.local[i].load(Relaxed);
+        }
+    }
+    Some(v)
+}
+
+/// blkio.reset_stats (Linux の blkcg_reset_stats: その入れものの数を 0 に)
+pub fn reset_v1(s: u16) {
+    if let Some(b) = get(s) {
+        for i in 0..4 {
+            b.local[i].store(0, Relaxed);
+        }
+    }
+}
+
+/// 上限を決めはじめる (io.max か blkio.throttle.* にディスクを書いた: Linux の blk_throtl_init)
+pub fn activate() {
+    ACTIVE.store(true, Relaxed);
 }
 
 /// io.max の上限 (rbps wbps riops wiops)
@@ -139,10 +183,22 @@ pub fn account(write: bool, bytes: u64, ios: u64) {
     let (lb, li) = if write { (WBPS, WIOPS) } else { (RBPS, RIOPS) };
     let now = crate::timer::uptime_ns();
     let mut until = 0;
-    for b in chain(s) {
+    // v1 は自分の数と上限だけ (祖先は行ができるだけ)
+    let v1 = get(s).is_some_and(|b| b.v1.load(Relaxed));
+    for (n, b) in chain(s).enumerate() {
         b.seen.store(true, Relaxed);
-        b.stat[sb].fetch_add(bytes, Relaxed);
-        b.stat[si].fetch_add(ios, Relaxed);
+        if v1 {
+            if n > 0 {
+                continue;
+            }
+            if ACTIVE.load(Relaxed) {
+                b.local[sb].fetch_add(bytes, Relaxed);
+                b.local[si].fetch_add(ios, Relaxed);
+            }
+        } else {
+            b.stat[sb].fetch_add(bytes, Relaxed);
+            b.stat[si].fetch_add(ios, Relaxed);
+        }
         for (k, amount, max) in [(lb, bytes, BPS_MAX), (li, ios, IOPS_MAX)] {
             let lim = b.lim[k].load(Relaxed);
             if lim >= max || amount == 0 {

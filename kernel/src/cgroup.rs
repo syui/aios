@@ -65,7 +65,7 @@
 //              "MAJ:MIN" で、block.rs の disk_dev のものだけ: パーティションと、ないものは ENODEV)
 //   v1         v1 の木 (mount -t cgroup) は cgroup1.rs。v2 で使っていない cpu、pids、io は v1 の木へ移せる (v1_bind)。
 //              移したものの入れものは、v1 の cgroup ごとの影 (V1MAP) に v2 と同じ形で持ち、タスクの場所は at が引く
-// まだ: v1 の blkio.* のファイル、io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)
+// まだ: io.weight と io.latency と io.cost (手本も IOCOST と BLK_CGROUP_IOLATENCY がない)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -1228,7 +1228,7 @@ fn io_create(id: u64) {
         return;
     }
     let up = get(g.parent).map_or(0, |p| p.io);
-    let Some(s) = crate::blkcg::create(up) else {
+    let Some(s) = crate::blkcg::create(up, id & V1 != 0) else {
         crate::println!("cgroup: no room for another io cgroup ({})", path_from(id, ROOT));
         return;
     };
@@ -1276,13 +1276,9 @@ fn scan_unsigned(t: &str) -> Option<(u64, &str)> {
     (n > 0).then(|| (v, &t[n..]))
 }
 
-/// io.max に書く (Linux の tg_set_limit): "MAJ:MIN" と空白のあとに key=val (rbps、wbps、riops、wiops。val は数か max)。
-/// 書かないものはそのまま。ディスクでない番号 (区画もふくむ) は ENODEV、0 は ERANGE、ほかのまちがいは EINVAL (どれか
-/// まちがえば何も変えない)。ディスクが合えば、上限を変えなくても入れものに行ができる (Linux の blkg_conf_prep)
-fn io_max_write(id: u64, text: &str) -> Result<(), i64> {
-    use crate::blkcg::{RBPS, RIOPS, WBPS, WIOPS};
-    let s = get(id).filter(|g| !g.dead && g.io != 0).ok_or(-ENODEV)?.io;
-    // Linux の blkg_conf_open_bdev: sscanf "%u:%u%n" のあとは空白
+/// 上限を書くディスク (Linux の blkg_conf_open_bdev: sscanf "%u:%u%n" のあとは空白。ディスクでない番号 (区画もふくむ) は
+/// ENODEV)。合えば上限を決めはじめ (blk_throtl_init)、のこりを返す
+fn io_dev(text: &str) -> Result<&str, i64> {
     let (ma, rest) = scan_unsigned(text).ok_or(-EINVAL)?;
     let (mi, rest) = scan_unsigned(rest.strip_prefix(':').ok_or(-EINVAL)?).ok_or(-EINVAL)?;
     if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
@@ -1291,6 +1287,17 @@ fn io_max_write(id: u64, text: &str) -> Result<(), i64> {
     if crate::block::disk_dev() != Some((ma as u32, mi as u32)) || ma > u32::MAX as u64 || mi > u32::MAX as u64 {
         return Err(-ENODEV);
     }
+    crate::blkcg::activate();
+    Ok(rest)
+}
+
+/// io.max に書く (Linux の tg_set_limit): "MAJ:MIN" と空白のあとに key=val (rbps、wbps、riops、wiops。val は数か max)。
+/// 書かないものはそのまま。ディスクでない番号 (区画もふくむ) は ENODEV、0 は ERANGE、ほかのまちがいは EINVAL (どれか
+/// まちがえば何も変えない)。ディスクが合えば、上限を変えなくても入れものに行ができる (Linux の blkg_conf_prep)
+fn io_max_write(id: u64, text: &str) -> Result<(), i64> {
+    use crate::blkcg::{RBPS, RIOPS, WBPS, WIOPS};
+    let s = get(id).filter(|g| !g.dead && g.io != 0).ok_or(-ENODEV)?.io;
+    let rest = io_dev(text)?;
     crate::blkcg::configure(s, None);
     let mut v = crate::blkcg::limits(s);
     for tok in rest.split_ascii_whitespace() {
@@ -2103,8 +2110,13 @@ pub fn v1_bind(hid: u32, top: u64, mask: u8) -> Result<(), i64> {
     let mut g = new_cg(0, String::new(), 0, 0, 0o755);
     g.hid = hid;
     V1MAP.get().insert(V1 | top, g);
+    // v1 の blkio は根にも数と上限がある (Linux の根の blkg)
+    if mask & C_IO != 0 {
+        io_create(V1 | top);
+    }
     BOUND.get().push((hid, mask, V1 | top));
     V1_MASK.fetch_or(mask, Ordering::Relaxed);
+    task_refresh();
     Ok(())
 }
 
@@ -2243,8 +2255,63 @@ pub fn v1_read(id: u64, name: &str) -> Result<String, i64> {
             let now = c.self_at.map_or(0, |a| crate::timer::uptime_ns().saturating_sub(a));
             format!("throttled_time {}\n", c.self_ns + now)
         }
+        _ => return blkio_read(g.io, g.parent == 0, name),
+    })
+}
+
+/// v1 の blkio.* (Linux の throtl_legacy_files): 上限は決めたものだけ "MAJ:MIN 値" (Linux の tg_prfill_conf_u64 と
+/// tg_prfill_conf_uint)。数は Read、Write、Sync、Async、Discard、Total の行と、終わりに Total (Linux の
+/// __blkg_prfill_rwstat。aios の読み書きはみな同期: Linux も読みと fsync の書き出しは REQ_SYNC)
+fn blkio_read(s: u16, root: bool, name: &str) -> Result<String, i64> {
+    use crate::blkcg::{BPS_MAX, IOPS_MAX, RBPS, RBYTES, RIOPS, RIOS, WBPS, WBYTES, WIOPS, WIOS};
+    let dev = crate::block::disk_dev().map(|(ma, mi)| format!("{}:{}", ma, mi));
+    let conf = |k: usize, max: u64| match (crate::blkcg::stat_v1(s, false, root), &dev) {
+        (Some(_), Some(d)) if crate::blkcg::limits(s)[k] < max => format!("{} {}\n", d, crate::blkcg::limits(s)[k]),
+        _ => String::new(),
+    };
+    let rw = |recursive: bool, (r, w): (usize, usize)| match (crate::blkcg::stat_v1(s, recursive, root), &dev) {
+        (Some(v), Some(d)) => {
+            let (r, w) = (v[r], v[w]);
+            format!("{d} Read {r}\n{d} Write {w}\n{d} Sync {}\n{d} Async 0\n{d} Discard 0\n{d} Total {}\nTotal {}\n", r + w, r + w, r + w)
+        }
+        _ => String::from("Total 0\n"),
+    };
+    Ok(match name {
+        "blkio.throttle.read_bps_device" => conf(RBPS, BPS_MAX),
+        "blkio.throttle.write_bps_device" => conf(WBPS, BPS_MAX),
+        "blkio.throttle.read_iops_device" => conf(RIOPS, IOPS_MAX),
+        "blkio.throttle.write_iops_device" => conf(WIOPS, IOPS_MAX),
+        "blkio.throttle.io_service_bytes" => rw(false, (RBYTES, WBYTES)),
+        "blkio.throttle.io_service_bytes_recursive" => rw(true, (RBYTES, WBYTES)),
+        "blkio.throttle.io_serviced" => rw(false, (RIOS, WIOS)),
+        "blkio.throttle.io_serviced_recursive" => rw(true, (RIOS, WIOS)),
         _ => return Err(crate::why::inval()),
     })
+}
+
+/// v1 の blkio.throttle.*_device に書く (Linux の tg_set_conf): ディスクのあとを sscanf "%llu" (読めなければ EINVAL)、
+/// 0 は上限なし、iops は UINT_MAX まで。ディスクが合えば、値がまちがっていても入れものに行ができる (blkg_conf_prep)
+fn blkio_write(s: u16, name: &str, text: &str) -> Result<(), i64> {
+    use crate::blkcg::{BPS_MAX, IOPS_MAX, RBPS, RIOPS, WBPS, WIOPS};
+    let (k, max) = match name {
+        "blkio.throttle.read_bps_device" => (RBPS, BPS_MAX),
+        "blkio.throttle.write_bps_device" => (WBPS, BPS_MAX),
+        "blkio.throttle.read_iops_device" => (RIOPS, IOPS_MAX),
+        "blkio.throttle.write_iops_device" => (WIOPS, IOPS_MAX),
+        // Linux の blkcg_reset_stats (書いたものは見ない)
+        "blkio.reset_stats" => {
+            crate::blkcg::reset_v1(s);
+            return Ok(());
+        }
+        _ => return Err(crate::why::inval()),
+    };
+    let rest = io_dev(text)?;
+    crate::blkcg::configure(s, None);
+    let (v, _) = scan_unsigned(rest).ok_or(-EINVAL)?;
+    let mut l = crate::blkcg::limits(s);
+    l[k] = if v == 0 { max } else { v.min(max) };
+    crate::blkcg::configure(s, Some(l));
+    Ok(())
 }
 
 /// v1 の controller のファイルに書く (Linux の cpu_legacy_files の write_u64 は kstrtoull、write_s64 は kstrtoll)。根の
@@ -2291,7 +2358,7 @@ pub fn v1_write(id: u64, name: &str, text: &str) -> Result<(), i64> {
             let c = cpu(s)?;
             set_bandwidth(s, c.period / 1000, c.quota.map(|q| q / 1000), v)
         }
-        _ => Err(crate::why::inval()),
+        _ => blkio_write(g.io, name, text),
     }
 }
 

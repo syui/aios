@@ -18,8 +18,9 @@
 //             小さい順で同じものは 1 つ (Linux の pidlist): cgroup.procs はスレッドのいるプロセス、tasks はスレッド。
 //             notify_on_release と clone_children は kstrtoull (0 でなければ立つ)。release_agent に書くのははじめの
 //             ユーザーの namespace の CAP_SYS_ADMIN (EPERM)、前後の空白をのぞく。cgroup.sane_behavior に書くと EINVAL。
-//             0 バイトの書きこみはなにもしない。controller のファイル (pids.*、cpu.*) は木がその controller を持つときだけ
-//             で、中身は cgroup.rs の v1_read と v1_write (v1 の cgroup ごとの影の入れもの)
+//             0 バイトの書きこみはなにもしない。controller のファイル (cpu.*、blkio.*、pids.*) は木がその controller を
+//             持つときだけ
+//             (中身は cgroup.rs の v1_read と v1_write: v1 の cgroup ごとの影の入れもの)
 //   移す      cgroup.procs (プロセスのスレッドみな) か tasks (スレッド 1 つ) に pid を書く: 前後の空白をのぞいた
 //             kstrtoint (0 は自分)。数でない・負は EINVAL、いなければ ESRCH、カーネルのスレッドは EINVAL、書く人の
 //             euid が root か相手の uid か suid でなければ EACCES (Linux の __cgroup1_procs_write)。終わりかけのもの
@@ -64,8 +65,9 @@ const ANY: u8 = 0;
 const ROOT_ONLY: u8 = 1;
 const NOT_ROOT: u8 = 2;
 /// (名前, 許し, どこにあるか, controller: 0 は cgroup のもの。木がその controller を持つときだけ)。controller のものは
-/// Linux の pids_files_legacy と cpu_legacy_files (中身は cgroup.rs の v1_read と v1_write)
-const FILES: [(&str, u32, u8, u8); 17] = [
+/// Linux の cpu_legacy_files、blkcg_legacy_files と throtl_legacy_files、pids_files_legacy (中身は cgroup.rs の
+/// v1_read と v1_write)
+const FILES: [(&str, u32, u8, u8); 26] = [
     ("cgroup.clone_children", 0o644, ANY, 0),
     ("cgroup.procs", 0o644, ANY, 0),
     ("cgroup.sane_behavior", 0o444, ROOT_ONLY, 0),
@@ -79,6 +81,15 @@ const FILES: [(&str, u32, u8, u8); 17] = [
     ("cpu.cfs_burst_us", 0o644, ANY, C_CPU),
     ("cpu.stat", 0o444, ANY, C_CPU),
     ("cpu.stat.local", 0o444, ANY, C_CPU),
+    ("blkio.reset_stats", 0o200, ANY, C_IO),
+    ("blkio.throttle.read_bps_device", 0o644, ANY, C_IO),
+    ("blkio.throttle.write_bps_device", 0o644, ANY, C_IO),
+    ("blkio.throttle.read_iops_device", 0o644, ANY, C_IO),
+    ("blkio.throttle.write_iops_device", 0o644, ANY, C_IO),
+    ("blkio.throttle.io_service_bytes", 0o444, ANY, C_IO),
+    ("blkio.throttle.io_service_bytes_recursive", 0o444, ANY, C_IO),
+    ("blkio.throttle.io_serviced", 0o444, ANY, C_IO),
+    ("blkio.throttle.io_serviced_recursive", 0o444, ANY, C_IO),
     ("pids.max", 0o644, NOT_ROOT, C_PIDS),
     ("pids.current", 0o444, NOT_ROOT, C_PIDS),
     ("pids.peak", 0o444, NOT_ROOT, C_PIDS),

@@ -142,7 +142,7 @@ Linux の kernel/cgroup/ の cgroup v2 と、controller の pids、cpu、memory�
 同じで Linux の cgroup_id。pidfd の CGROUPID もこれ)。memory の数は memcg.rs (extra)。手本の test/linux.config には
 CGROUPS、CGROUP_PIDS、CGROUP_SCHED、FAIR_GROUP_SCHED、CFS_BANDWIDTH、MEMCG、BLK_DEV_THROTTLING を足した (ふつうの配布の
 Linux も入れる)。
-v1 (mount -t cgroup) は名前つきの木と、v2 で使っていない cpu と pids を移した木 (cgroup1.rs: 下の「v1 の木」)。のこりは
+v1 (mount -t cgroup) は名前つきの木と、v2 で使っていない cpu、blkio、pids を移した木 (cgroup1.rs: 下の「v1 の木」)。のこりは
 doc/todo.json の cgroup。
 
 ### 木とファイル
@@ -251,7 +251,7 @@ register_cgroup_changed)、pids.events。inotify はそのファイルと cgroup
 
 Linux の kernel/cgroup/cgroup-v1.c の v1 の階層: controller のない名前つきの木 (`mount -t cgroup -o none,name=NAME`。
 systemd の name=systemd や古いコンテナの道具が、プロセスの組の印に使う) と、controller の木 (`-o pids`、`-o cpu`: 古い
-docker や cgroupfs の道具)。cgroup1.rs (extra) が木を持ち、core はプロセスのいる番号だけ (Proc の cg1: 根でない木ごとの
+docker や cgroupfs の道具。`-o blkio` も)。cgroup1.rs (extra) が木を持ち、core はプロセスのいる番号だけ (Proc の cg1: 根でない木ごとの
 cgroup。fork とスレッドで受けつぐ)。
 
 - マウント: none,name=NAME で新しい木、name=NAME だけはある木 (なければ EINVAL)。名前は [A-Za-z0-9._-] で 63 字まで。
@@ -261,14 +261,19 @@ cgroup。fork とスレッドで受けつぐ)。
   mountinfo は rw,cpu,pids,name=NAME の順 (release_agent= と clone_children も)、statfs は CGROUP_SUPER_MAGIC
 - controller を移す (Linux の rebind_subsystems): v2 の子がその controller を使っている (入れものを持つ cgroup がある) か、
   ほかの v1 の木にあれば EBUSY。移すと v2 の cgroup.controllers と cgroup.stat から消え、+NAME は ENOENT。木を消すと
-  v2 へ戻る。/proc/cgroups はその木の番号と cgroup の数。blkio は移せるが、まだ blkio.* のファイルがない (doc/todo.json
-  の cgroup)。memory は MEMCG_V1 がないので v1 にない (EINVAL)
+  v2 へ戻る。/proc/cgroups はその木の番号と cgroup の数。memory は MEMCG_V1 がないので v1 にない (EINVAL)
 - controller の中身は cgroup.rs が v2 と同じ入れもので持つ (v1 の cgroup ごとの影: cgroup.rs の V1MAP)。タスクの場所は、
   移した controller ならその木の cgroup。pids: pids.max、pids.current、pids.peak、pids.events (ここで fork にしくじった
   数: Linux の v1 の pids.events)。根にはない。cpu: cpu.shares (2 から 262144)、cpu.idle、cpu.cfs_period_us、
   cpu.cfs_quota_us (負は上限なし)、cpu.cfs_burst_us、cpu.stat (nr_periods、nr_throttled、throttled_time、nr_bursts、
   burst_time: ns)、cpu.stat.local (throttled_time)。根にもあり、根に書くと EINVAL。上限の比 (quota / period) は、上限の
   ある祖先より大きくできない (EINVAL: Linux の tg_cfs_schedulable_down の cgroup1 のとき)
+- blkio (Linux の throtl_legacy_files と blkcg_legacy_files。数と上限は blkcg.rs の v1 の入れもの): blkio.throttle の
+  read_bps_device、write_bps_device、read_iops_device、write_iops_device ("MAJ:MIN 値"。0 は上限なし、iops は UINT_MAX
+  まで、値が読めなければ EINVAL、ディスクの番号は io.max と同じ。根にもある)。上限は自分のものだけ (Linux の v1 は平ら:
+  親の上限は子に効かない)。io_service_bytes と io_serviced (Read、Write、Sync、Async、Discard、Total の行と Total) と
+  _recursive (子孫の和)、blkio.reset_stats。数えるのは、どこかでディスクの上限を書いてから (Linux の blk_throtl_init の
+  あと)。aios の読み書きはみな Sync (Linux も読みと fsync の書き出しは REQ_SYNC。Async は書き出しのスレッドのもので根に)
 - ファイル: cgroup.clone_children、cgroup.procs、notify_on_release、tasks (根には cgroup.sane_behavior と release_agent も)。
   cgroup.procs と tasks は小さい順で同じものは 1 つ。書いて移す (0 は自分、ESRCH、EINVAL、euid が root か相手の uid か
   suid でなければ EACCES)。mkdir の子は notify_on_release と clone_children を受けつぐ。rmdir は中にタスクか子があれば EBUSY
@@ -294,6 +299,7 @@ cgroup。fork とスレッドで受けつぐ)。
 | memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 362 |
 | cgroup1 (v1 の名前つきの木: opts、mount、mkdir、files、again、perm、umount) | 132 |
 | cg1ctl (v1 の controller の木: bind、pids、cpu。時間はおおまかな幅で) | 163 |
+| cg1blkio @home (v1 の blkio: files、conf、stat、throttle。数と時間はおおまかな幅で) | 100 |
 | memfile @home (ページキャッシュ: cache、reclaim、max、high、mmap、write。数はおおまかな幅で) | 60 |
 | memstack (カーネルのスタック: thread、fork、move、clone3) | 39 |
 | memswap @home (スワップ: swap.current、swap.max、swap.events、swap.peak、swappiness=0。数はおおまかな幅で) | 46 |
