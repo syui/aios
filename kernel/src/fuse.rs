@@ -23,9 +23,10 @@
 // - 開く (OPEN / OPENDIR) と fh: 開いた口ごとの inode (Handle) が持ち、最後の口が閉じたら RELEASE (待たない)。close の
 //   たびに FLUSH (その答えが close の答え)
 // - 読む: FOPEN_DIRECT_IO なら頼まれた大きさで、ほかはページ (4096) でキャッシュ (開くとき FOPEN_KEEP_CACHE でなければ
-//   捨てる)。書く: そのまま WRITE (キャッシュのそのところは捨てる)
+//   捨てる)。書く: そのまま WRITE (書いたものはキャッシュにも。ページの一部だけは書きかけ (NodeSt::notup))
 // - mmap: FOPEN_DIRECT_IO の MAP_SHARED は ENODEV。フォルトは read-around (Node::fault_read)、MAP_SHARED で書いたページは
-//   msync / fsync / close / 外すときに FUSE_WRITE_CACHE の WRITE で書き出す (Node::write_cache_page)
+//   msync / fsync / close / 外すときに FUSE_WRITE_CACHE の WRITE で書き出す (続いたページは max_pages までまとめて:
+//   Node::write_cache_page)
 // - allow_other がなければ、マウントした人 (user_id / group_id) のほかは EACCES。default_permissions がなければ mode を
 //   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
 //   (Node::permission)
@@ -35,8 +36,8 @@
 // - fusectl (mount -t fusectl、/sys/fs/fuse/connections): つながりごとに waiting、abort、max_background、
 //   congestion_threshold (下の「fusectl」)
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (WRITEBACK_CACHE、POSIX_ACL、SPLICE、
-// passthrough ... はなし)。MAP_SHARED で書いたページは 1 ページずつ WRITE (Linux は続いたものをまとめる)。INVAL_INODE は
-// 写した (mmap) ページは捨てない
+// passthrough ... はなし)。先読みはキャッシュにあるページの前で止める (Linux の ondemand readahead は 4 ページのまどから、
+// あるページはとばす)。INVAL_INODE は写した (mmap) ページは捨てない
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
 use crate::file::{FileOps, Kind};
 use crate::vfs::{self, DirEntry, Inode, InodeRef, Meta, NewNode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
@@ -977,6 +978,7 @@ fn notify(conn: &Rc<Conn>, code: i32, b: &[u8]) -> Result<(), i64> {
                 let first = off as u64 / PAGE as u64;
                 let last = if len <= 0 { u64::MAX } else { (off as u64 + len as u64 - 1) / PAGE as u64 };
                 st.pages.retain(|&p, _| p < first || p > last);
+                st.notup.retain(|&p| p < first || p > last);
             }
             Ok(())
         }
@@ -1097,8 +1099,12 @@ fn notify_store(conn: &Rc<Conn>, b: &[u8]) -> Result<(), i64> {
                 let mut p = alloc::vec![0u8; PAGE];
                 p[..nr].copy_from_slice(src);
                 st.pages.insert(pg as u64, p);
+                st.notup.remove(&(pg as u64));
             }
-            None => {}
+            // 一部だけなら書きかけ (Linux の filemap_grab_folio は folio を作る)
+            None => {
+                st.notup.insert(pg as u64);
+            }
         }
         pos += nr;
     }
@@ -1394,7 +1400,7 @@ pub fn drop_caches(what: usize) {
         if what & 1 != 0 {
             let nodes: Vec<Rc<Node>> = c.st.borrow().nodes.values().filter_map(|w| w.upgrade()).collect();
             for n in &nodes {
-                n.st.borrow_mut().pages.clear();
+                n.st.borrow_mut().drop_pages();
             }
         }
         let root = c.st.borrow().root.upgrade();
@@ -1430,11 +1436,27 @@ struct NodeSt {
     entries: BTreeMap<String, (Option<Rc<Node>>, u64, u64)>,
     /// ページのキャッシュ (ページの番号 → 中身)
     pages: BTreeMap<u64, Vec<u8>>,
+    /// 書きかけのページ (Linux の uptodate でない folio: キャッシュになかったページに、その一部だけを書いた・STORE した、
+    /// 書けなかった)。中身はないが、先読みはそこで止まり、読むときはそのページだけを READ
+    notup: alloc::collections::BTreeSet<u64>,
     /// 前の読みのあとに LOOKUP したか、READDIRPLUS で覚えた名前を使った: 次の READDIR も READDIRPLUS に (ディレクトリ。
     /// Linux の FUSE_I_ADVISE_RDPLUS)
     advise_rdplus: bool,
     /// READDIRPLUS_AUTO の READDIRPLUS で覚えて、まだ使っていない (Linux の FUSE_I_INIT_RDPLUS)
     init_rdplus: bool,
+}
+
+impl NodeSt {
+    /// キャッシュのページをみな捨てる (書きかけの印も)
+    fn drop_pages(&mut self) {
+        self.pages.clear();
+        self.notup.clear();
+    }
+
+    /// キャッシュにある (先読みはここで止まる: 書きかけも)
+    fn present(&self, pg: u64) -> bool {
+        self.pages.contains_key(&pg) || self.notup.contains(&pg)
+    }
 }
 
 /// だれも持たなくなった inode (Linux の fuse_evict_inode): 下の名前の覚えを先に捨て (Linux の dentry は親をつかむので、
@@ -1475,7 +1497,7 @@ impl Node {
         let m = attr_meta(a, st.meta.mode & S_IFMT);
         // 大きさが変わったら読んだページを捨てる (Linux の fuse_change_attributes の truncate_pagecache)
         if m.size != st.meta.size {
-            st.pages.clear();
+            st.drop_pages();
         }
         st.meta = m;
         st.blksize = u32_at(a, 80);
@@ -1727,7 +1749,7 @@ impl Node {
         let n = self.new_entry(name, &o, S_IFREG)?;
         let (fh, open_flags) = (u64_at(&o, 128), u32_at(&o, 136));
         if open_flags & FOPEN_KEEP_CACHE == 0 {
-            n.st.borrow_mut().pages.clear();
+            n.st.borrow_mut().drop_pages();
         }
         let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         let h = Rc::new(Handle { node: n.clone(), fh, flags, open_flags, dir: false, no_release: false, poll });
@@ -1752,7 +1774,7 @@ impl Node {
 
     fn truncate_fh(&self, len: usize, fh: Option<u64>) -> Result<(), i64> {
         self.setattr(FATTR_SIZE, fh, |a| a[16..24].copy_from_slice(&(len as u64).to_le_bytes()))?;
-        self.st.borrow_mut().pages.clear();
+        self.st.borrow_mut().drop_pages();
         Ok(())
     }
 
@@ -1807,7 +1829,11 @@ impl Node {
             return Ok(0);
         }
         let pg = (off / PAGE) as u64;
-        if !self.st.borrow().pages.contains_key(&pg) {
+        // 書きかけはそのページだけ (Linux の filemap_fault の page_not_uptodate)
+        if self.st.borrow().notup.contains(&pg) {
+            self.read_pages(fh, flags, pg, 1)?;
+        }
+        if !self.st.borrow().present(pg) {
             let ra = (READAHEAD / PAGE) as u64;
             let last = ((size - 1) / PAGE) as u64;
             let (max_read, _, max_pages) = self.conn.limits();
@@ -1815,12 +1841,12 @@ impl Node {
             let mut i = pg.saturating_sub(ra / 2);
             let end = (i + ra - 1).min(last);
             while i <= end {
-                if self.st.borrow().pages.contains_key(&i) {
+                if self.st.borrow().present(i) {
                     i += 1;
                     continue;
                 }
                 let mut n = 1;
-                while n < most && i + n <= end && !self.st.borrow().pages.contains_key(&(i + n)) {
+                while n < most && i + n <= end && !self.st.borrow().present(i + n) {
                     n += 1;
                 }
                 // 先読みのしくじりは見ない (フォルトのページのものだけ)
@@ -1841,7 +1867,8 @@ impl Node {
         let (max_read, _, max_pages) = self.conn.limits();
         let most = (READAHEAD / PAGE).min(max_read / PAGE).min(max_pages).max(1) as u64;
         let mut n = 1;
-        while n < most && pg + n <= last as u64 && !self.st.borrow().pages.contains_key(&(pg + n)) {
+        // 書きかけはそのページだけ (Linux の filemap_update_page)
+        while n < most && pg + n <= last as u64 && !self.st.borrow().notup.contains(&pg) && !self.st.borrow().present(pg + n) {
             n += 1;
         }
         self.read_pages(fh, flags, pg, n)
@@ -1857,6 +1884,7 @@ impl Node {
             let to = ((i + 1) * PAGE).min(o.len());
             p[..to - from].copy_from_slice(&o[from..to]);
             st.pages.insert(pg + i as u64, p);
+            st.notup.remove(&(pg + i as u64));
         }
         st.atime_stale = true;
         Ok(())
@@ -1884,10 +1912,16 @@ impl Node {
         Ok(done)
     }
 
-    fn write_fh(&self, fh: u64, flags: u32, off: usize, buf: &[u8]) -> Result<usize, i64> {
+    /// 書く (WRITE を max_write と max_pages ずつ)。cached (FOPEN_DIRECT_IO でない口) なら、Linux の fuse_perform_write の
+    /// ように書いたものをページのキャッシュにも: ページをみな書いたものはそのまま読めるページに、キャッシュにあるページは
+    /// 書きこみ、ないページの一部は書きかけに。書けなかった (しくじった、短い) WRITE のページは書きかけに
+    /// (ClearPageUptodate)。direct_io の口はそのところのキャッシュを捨てる
+    fn write_fh(&self, fh: u64, flags: u32, off: usize, buf: &[u8], cached: bool) -> Result<usize, i64> {
         let (_, max_write, max_pages) = self.conn.limits();
         let nmax = max_write.min(max_pages * PAGE).max(1);
         let mut done = 0;
+        // 書けなかった WRITE の (はじめ, おわり)
+        let mut failed = None;
         while done < buf.len() {
             let n = (buf.len() - done).min(nmax);
             let mut a = Vec::with_capacity(40);
@@ -1901,9 +1935,19 @@ impl Node {
             let r = self.conn.request(WRITE, self.nodeid, &[&a, &buf[done..done + n]], 8, false, How::Normal);
             let w = match r {
                 Ok(o) => (u32_at(&o, 0) as usize).min(n),
-                Err(e) if done == 0 => return Err(e),
-                Err(_) => break,
+                Err(e) => {
+                    if cached {
+                        self.not_uptodate(off + done, off + done + n);
+                    }
+                    if done == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
             };
+            if w < n {
+                failed = Some((off + done + w, off + done + n));
+            }
             done += w;
             if w < n {
                 break;
@@ -1917,15 +1961,49 @@ impl Node {
             crate::vm::with_own_page(self.id(), pg, |p| p[at..at + n].copy_from_slice(&buf[pos - off..pos - off + n]));
             pos += n;
         }
-        // 書いたところのキャッシュを捨て、大きさを足して、属性は聞きなおす (Linux の fuse_write_update_attr)
+        if cached {
+            // 書いたものをページのキャッシュに
+            let mut pos = off;
+            let mut st = self.st.borrow_mut();
+            while pos < off + done {
+                let (pg, at) = ((pos / PAGE) as u64, pos % PAGE);
+                let n = (PAGE - at).min(off + done - pos);
+                let src = &buf[pos - off..pos - off + n];
+                if let Some(p) = st.pages.get_mut(&pg) {
+                    p[at..at + n].copy_from_slice(src);
+                } else if n == PAGE {
+                    st.pages.insert(pg, src.to_vec());
+                    st.notup.remove(&pg);
+                } else {
+                    st.notup.insert(pg);
+                }
+                pos += n;
+            }
+        } else {
+            let mut st = self.st.borrow_mut();
+            let (first, last) = ((off / PAGE) as u64, ((off + done.max(1) - 1) / PAGE) as u64);
+            st.pages.retain(|&p, _| p < first || p > last);
+            st.notup.retain(|&p| p < first || p > last);
+        }
+        if let Some((a, b)) = failed.filter(|_| cached) {
+            self.not_uptodate(a, b);
+        }
+        // 大きさを足して、属性は聞きなおす (Linux の fuse_write_update_attr)
         let mut st = self.st.borrow_mut();
-        let (first, last) = ((off / PAGE) as u64, ((off + done.max(1) - 1) / PAGE) as u64);
-        st.pages.retain(|&p, _| p < first || p > last);
         if (off + done) as u64 > st.meta.size {
             st.meta.size = (off + done) as u64;
         }
         st.attr_until = 0;
         Ok(done)
+    }
+
+    /// [a, b) のかかるページを書きかけに (書けなかった WRITE: Linux の fuse_send_write_pages の ClearPageUptodate)
+    fn not_uptodate(&self, a: usize, b: usize) {
+        let mut st = self.st.borrow_mut();
+        for pg in (a / PAGE) as u64..=((b.max(a + 1) - 1) / PAGE) as u64 {
+            st.pages.remove(&pg);
+            st.notup.insert(pg);
+        }
     }
 
     /// 写しで書いたページを書き出す (Linux の fuse_writepages: WRITE_CACHE の WRITE を、待たずに答えを待つ force と、
@@ -1942,10 +2020,14 @@ impl Node {
         put32(&mut a, 0);
         self.conn.request(WRITE, self.nodeid, &[&a, buf], 8, false, How::NoCreds)?;
         let mut st = self.st.borrow_mut();
-        if let Some(p) = st.pages.get_mut(&((off / PAGE) as u64)) {
-            let at = off % PAGE;
-            let n = buf.len().min(PAGE - at);
-            p[at..at + n].copy_from_slice(&buf[..n]);
+        let mut done = 0;
+        while done < buf.len() {
+            let at = (off + done) % PAGE;
+            let n = (buf.len() - done).min(PAGE - at);
+            if let Some(p) = st.pages.get_mut(&(((off + done) / PAGE) as u64)) {
+                p[at..at + n].copy_from_slice(&buf[done..done + n]);
+            }
+            done += n;
         }
         st.attr_until = 0;
         Ok(())
@@ -2540,7 +2622,7 @@ impl Handle {
         };
         // FOPEN_KEEP_CACHE がなければ、読んだページを捨てる (Linux の fuse_finish_open の invalidate_inode_pages2)
         if !dir && open_flags & FOPEN_KEEP_CACHE == 0 {
-            node.st.borrow_mut().pages.clear();
+            node.st.borrow_mut().drop_pages();
         }
         Ok(Rc::new(Handle { node, fh, flags, open_flags, dir, no_release, poll }))
     }
@@ -2590,7 +2672,7 @@ impl Inode for Handle {
         self.node.cached_read(self.fh, self.flags, off, buf)
     }
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
-        self.node.write_fh(self.fh, self.flags, off, buf)
+        self.node.write_fh(self.fh, self.flags, off, buf, self.open_flags & FOPEN_DIRECT_IO == 0)
     }
     fn sleeps(&self) -> bool {
         true
@@ -2673,7 +2755,7 @@ impl Inode for Handle {
             if shared {
                 return Err(-ENODEV);
             }
-            self.node.st.borrow_mut().pages.clear();
+            self.node.st.borrow_mut().drop_pages();
         }
         Ok(())
     }
@@ -2685,6 +2767,11 @@ impl Inode for Handle {
     }
     fn write_page(&self, off: usize, buf: &[u8]) -> Result<(), i64> {
         self.node.write_cache_page(self.fh, off, buf)
+    }
+    /// 続いたページは max_pages と max_write まで 1 つの WRITE に (Linux の fuse_writepages)
+    fn write_pages_max(&self) -> usize {
+        let (_, max_write, max_pages) = self.node.conn.limits();
+        max_pages.min(max_write / PAGE).max(1)
     }
     fn getdents(&self, pos: u64, max: usize, out: &mut Vec<u8>) -> Option<Result<u64, i64>> {
         Some(self.node.readdir_fh(self.fh, self.flags, pos, max, out))

@@ -110,7 +110,8 @@ fn file_key(ino: &InodeRef, off: usize) -> FileKey {
 /// 0 にして (Linux の書き出しと同じ: 写しで終わりの先に書いたものはファイルに残らない)、ディスクに書き出す印をつけなおす。
 /// 読んだ写し (own) なら write_at で書く
 /// 読んだ写し (own) は write_page で書く (FUSE の WRITE_CACHE の WRITE: 答えを待って眠る)。なので、表を借りたまま書かない:
-/// 書く 1 枚の (鍵、ページ (参照をひとつ足して)、inode) を写してから (WriteJob::of)、表を放して書く (run)
+/// 書く 1 枚の (鍵、ページ (参照をひとつ足して: 落とすと返す)、inode) を写してから (WriteJob::of)、表を放して書く (run。
+/// 続いた読んだ写しは run_batch でまとめて)
 struct WriteJob {
     key: FileKey,
     page: *mut u8,
@@ -127,7 +128,7 @@ impl WriteJob {
         Some(WriteJob { key: *key, page: c.page, ino: c.ino.clone(), own: c.own })
     }
 
-    fn run(self) -> Result<(), i64> {
+    fn run(&self) -> Result<(), i64> {
         let size = self.ino.meta().size as usize;
         let off = self.key.2 * PGSIZE;
         let r = if off >= size {
@@ -146,16 +147,53 @@ impl WriteJob {
         if r.is_err() {
             println!("vm: write back of a shared mapping failed");
         }
-        kalloc::put(self.page);
         r
+    }
+
+    /// next が、このまとまり (同じ口の読んだ写しの続いたページ) の続きか
+    fn joins(&self, last: &WriteJob, next: &WriteJob) -> bool {
+        self.own
+            && next.own
+            && (next.key.0, next.key.1) == (self.key.0, self.key.1)
+            && next.key.2 == last.key.2 + 1
+            && alloc::rc::Rc::ptr_eq(&next.ino, &self.ino)
     }
 }
 
-fn write_back(key: &FileKey) -> Result<(), i64> {
-    match shared_file().get(key).and_then(|c| WriteJob::of(key, c)) {
-        Some(j) => j.run(),
-        None => Ok(()),
+impl Drop for WriteJob {
+    fn drop(&mut self) {
+        kalloc::put(self.page);
     }
+}
+
+/// 読んだ写しの続いたページを 1 つの write_page で書く (FUSE の WRITE: Linux の fuse_writepages がまとめるように。大きさは
+/// ファイルの終わりまで)。入れ物がとれなければ 1 ページずつ
+fn run_batch(b: &[WriteJob]) -> Result<(), i64> {
+    if b.len() == 1 {
+        return b[0].run();
+    }
+    let size = b[0].ino.meta().size as usize;
+    let off = b[0].key.2 * PGSIZE;
+    if off >= size {
+        return Ok(());
+    }
+    let n = (size - off).min(b.len() * PGSIZE);
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(n).is_err() {
+        return b.iter().map(|j| j.run()).fold(Ok(()), |a, r| a.and(r));
+    }
+    for j in b {
+        let take = (n - buf.len()).min(PGSIZE);
+        if take == 0 {
+            break;
+        }
+        buf.extend_from_slice(unsafe { core::slice::from_raw_parts(j.page, take) });
+    }
+    let r = b[0].ino.write_page(off, &buf);
+    if r.is_err() {
+        println!("vm: write back of a shared mapping failed");
+    }
+    r
 }
 
 /// ファイル id のページ [first, last] のうち書いたものを、書いていないことにして (どの写しも書きこみ禁止にもどす: 次に
@@ -176,21 +214,31 @@ fn take_dirty(id: (usize, u64), first: usize, last: usize) -> Vec<WriteJob> {
     jobs
 }
 
-/// 書くものを書く (しくじったものは、まだ書いていない印にもどす: aios がえらんだちがい fsync-error-sticky と同じく、
-/// 次にまた書く)。はじめのエラー
+/// 書くものを (鍵の順に) 書く。同じ口の読んだ写しの続いたページは、Inode::write_pages_max までまとめて 1 回で。しくじった
+/// ものは、まだ書いていない印にもどす (aios がえらんだちがい fsync-error-sticky と同じく、次にまた書く)。はじめのエラー
 fn run_jobs(jobs: Vec<WriteJob>) -> Result<(), i64> {
     let mut err = None;
-    for j in jobs {
-        let (key, page) = (j.key, j.page);
-        if let Err(e) = j.run() {
+    let mut jobs = jobs.into_iter().peekable();
+    while let Some(first) = jobs.next() {
+        let max = if first.own { first.ino.write_pages_max().max(1) } else { 1 };
+        let mut batch = alloc::vec![first];
+        while batch.len() < max
+            && let Some(next) = jobs.peek()
+            && batch[0].joins(&batch[batch.len() - 1], next)
+        {
+            batch.extend(jobs.next());
+        }
+        if let Err(e) = run_batch(&batch) {
             err.get_or_insert(e);
             // 切れた FUSE (ENOTCONN、ECONNABORTED) はもう書けないので、印をもどさない
             if e == -107 || e == -103 {
                 continue;
             }
-            if let Some(c) = shared_file().get_mut(&key).filter(|c| c.page == page) {
-                c.dirty = true;
-                c.dirtied = crate::timer::ticks();
+            for j in &batch {
+                if let Some(c) = shared_file().get_mut(&j.key).filter(|c| c.page == j.page) {
+                    c.dirty = true;
+                    c.dirtied = crate::timer::ticks();
+                }
             }
         }
     }
@@ -266,7 +314,7 @@ pub fn with_own_page<R>(id: (usize, u64), index: usize, f: impl FnOnce(&mut [u8]
 
 /// 新しく写すとき (mmap): ファイルの off から len を写し、そこに終わりのページがあって写しの表にあれば、終わりの先
 /// (同じページの中) を 0 にする (ほかの人が写しで書いたごみが見えない。その人の写しにも映る)。書き出すとき
-/// (write_back) とあわせて、いつ写しても終わりの先は 0: aios がえらんだちがい (mmap-eof-zero)。
+/// (WriteJob::run) とあわせて、いつ写しても終わりの先は 0: aios がえらんだちがい (mmap-eof-zero)。
 /// Linux は終わりの先に書いたものがページキャッシュに残り、あとの写しに見える (mmap(2) の BUGS)
 pub fn zero_eof_tail(ino: &InodeRef, off: usize, len: usize) {
     let size = ino.meta().size as usize;
@@ -1231,10 +1279,10 @@ pub fn sync_shared() {
 
 /// keys のページを書き戻し、もうだれも写していないものは捨てる
 fn release_shared(keys: &[FileKey]) {
+    // 書いたものを先に (続いた読んだ写しはまとめて: run_jobs。印はそのまま: まだほかの写しが書けるように写しているかも)
+    let jobs: Vec<WriteJob> = keys.iter().filter_map(|k| shared_file().get(k).filter(|c| c.dirty).and_then(|c| WriteJob::of(k, c))).collect();
+    let _ = run_jobs(jobs);
     for k in keys {
-        if shared_file().get(k).is_some_and(|c| c.dirty) {
-            let _ = write_back(k);
-        }
         // 書くあいだに (FUSE は眠る) 表が変わったかもしれない
         let Some(c) = shared_file().get(k) else { continue };
         // 表のほかに持っているのは、ファイルシステム (そのページそのものなら) と、ページキャッシュ (同じページを入れていれば)

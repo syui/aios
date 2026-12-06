@@ -273,7 +273,7 @@ struct node {
 };
 static char big[20000];
 // mmap の段で、MAP_SHARED の写しから書き出される (WRITE) もの
-static char mapw[4096] = "mapped data\n";
+static char mapw[16384] = "mapped data\n";
 static struct node nodes[] = {
     {1, 0, "", 040755, NULL, 0, 100, 0, 0},
     {2, 1, "hello", 0100644, "hello, fuse\n", 12, 100, 0, 0},
@@ -1428,6 +1428,8 @@ int main(int argc, char **argv) {
             printf("dirty_expire_centisecs %s, dirty_writeback_centisecs %s\n", oe, ow);
             sysctl_set("vm/dirty_expire_centisecs", "100");
             sysctl_set("vm/dirty_writeback_centisecs", "50");
+            // (変えたときの、みなを書くのが終わるのを待ってから書く)
+            usleep(200000);
             int before = sh->n;
             p[4] = 'e';
             usleep(300000);
@@ -1452,6 +1454,54 @@ int main(int argc, char **argv) {
         int r = open(at("mapw"), O_RDONLY);
         printf("mmap shared write on rdonly: %s\n", mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, r, 0) == MAP_FAILED ? err(-1) : "ok");
         close(r);
+        show();
+    }
+
+    printf("== mmap, pages together\n");
+    {
+        // 書き出しは、続いたページを 1 つの WRITE にまとめる (Linux の fuse_writepages: max_pages と max_write まで)
+        int c = open(at("mapw"), O_RDWR);
+        printf("pwrite at 16383: %s\n", err(pwrite(c, "z", 1, 16383)));
+        char *p = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, c, 0);
+        printf("mmap 4 pages: %s\n", p == MAP_FAILED ? err(-1) : "ok");
+        show();
+        if (p != MAP_FAILED) {
+            p[0] = 'A';
+            p[4096] = 'B';
+            p[3 * 4096] = 'D';
+            show();
+            printf("msync: %s\n", err(msync(p, 16384, MS_SYNC)));
+            show();
+            p[4096 + 1] = 'b';
+            p[2 * 4096] = 'C';
+            p[3 * 4096 + 1] = 'd';
+            printf("munmap: %s\n", err(munmap(p, 16384)));
+        }
+        close(c);
+        show();
+    }
+
+    printf("== write, then read from the cache\n");
+    {
+        // 書いたものはページのキャッシュにも (Linux の fuse_perform_write): ページをみな書けば読めるまま、キャッシュに
+        // なかったページの一部だけなら書きかけ (読むときはそのページだけ READ)
+        int c = open(at("mapw"), O_RDWR);
+        static char q[4096];
+        memset(q, 'q', sizeof q);
+        printf("pwrite page 1: %s\n", err(pwrite(c, q, 4096, 4096)));
+        printf("pwrite in page 2: %s\n", err(pwrite(c, "r", 1, 8192 + 10)));
+        show();
+        char b[8] = "";
+        printf("pread page 1: %s %.4s\n", err(pread(c, b, 4, 4096)), b);
+        show();
+        printf("pread page 2: %s %.1s\n", err(pread(c, b, 1, 8192 + 10)), b);
+        show();
+        // (先読みのまどに、キャッシュにあるページをはさんだ続きが入らない順に)
+        printf("pread page 3: %s %.1s\n", err(pread(c, b, 1, 12288)), b);
+        show();
+        printf("pread page 0: %s %.4s\n", err(pread(c, b, 4, 0)), b);
+        show();
+        close(c);
         show();
     }
 

@@ -141,6 +141,10 @@ pub trait Inode {
     fn write_page(&self, off: usize, buf: &[u8]) -> Result<(), i64> {
         self.write_at(off, buf).map(|_| ())
     }
+    /// write_page に続いたページをいくつまでまとめてよいか (FUSE: max_pages と max_write まで。既定は 1 ページずつ)
+    fn write_pages_max(&self) -> usize {
+        1
+    }
     /// fsync / fdatasync / msync (MS_SYNC) を、ファイルシステムがファイルごとに受ける (FUSE: 写しで書いたページを書き
     /// 出してから FSYNC)。None なら受けない (aios はみなを書く: sysfile::sync_file)
     fn fsync_file(&self, _datasync: bool) -> Option<Result<(), i64>> {

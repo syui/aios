@@ -228,7 +228,10 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
 - 開いた口ごとに OPEN / OPENDIR の fh (vfs::Inode::open_file が開いた口の inode を作る)。close のたびに FLUSH (その答えが close の
   答え: Inode::flush。dup3 と close_range で閉じたものも。exit と exec の O_CLOEXEC では送らない)、最後の口で RELEASE (待たない)
 - 読むのはページのキャッシュ (先読みは max_pages と max_read まで、終わりより先は読まない、FOPEN_KEEP_CACHE でなければ開くときに
-  捨てる) か FOPEN_DIRECT_IO、書くのはそのまま WRITE。READDIR は getdents64 から (Inode::getdents。何か入れば、あとの EIO
+  捨てる。aios のちがい: 先読みはキャッシュにあるページの前で止める。Linux の ondemand readahead は 4 ページのまどからはじめ、
+  まどの中のあるページはとばす) か FOPEN_DIRECT_IO、書くのはそのまま WRITE (キャッシュの口なら、書いたものはページのキャッシュ
+  にも: Linux の fuse_perform_write。キャッシュになかったページの一部だけなら書きかけ (uptodate でない folio: 先読みはそこで
+  止まり、読むときはそのページだけ READ)。しくじった・短い WRITE のページも書きかけに。direct_io の口はそこのキャッシュを捨てる)。READDIR は getdents64 から (Inode::getdents。何か入れば、あとの EIO
   より入れた分を返す)、ioctl は _IOC の大きさで
   (FIONREAD は VFS が)、getxattr / listxattr は大きさのまま (ERANGE もサーバーが)、statfs は STATFS (ほかの人には種類だけ)、
   access(2) と chdir は ACCESS (F_OK も)。st_blksize はサーバーの答え。キャッシュで読むとき、終わりより先まで読むなら、覚えた
@@ -241,7 +244,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   まん中に、終わりまで。キャッシュにない続きを max_pages / max_read ずつ READ: Inode::fault_read)。MAP_SHARED で書いた
   ページは、msync(MS_SYNC)、fsync / fdatasync、close (FLUSH の前。FOPEN_NOFLUSH なら書かない)、写しを外したとき (RELEASE
   の前) に WRITE で書き出す (write_flags は FUSE_WRITE_CACHE、flags と lock_owner は 0、uid / gid / pid は 0 の force の要求:
-  Linux の fuse_writepages。大きさはファイルの終わりまで: Inode::write_page)。書き出したページは書きこみ禁止にもどす
+  Linux の fuse_writepages。続いたページは max_pages と max_write まで 1 つの WRITE に。大きさはファイルの終わりまで:
+  Inode::write_page)。書き出したページは書きこみ禁止にもどす
   (つぎの書きこみでまたフォルト: Linux の page_mkclean)。msync(MS_SYNC) は書き出してから FSYNC (fsync_flags 1)、fsync は
   FSYNC 0、fdatasync は FSYNC 1 (Inode::fsync_file)。MS_ASYNC は何もしない (Linux も)。read / write は写しと同じページを
   見る (書き出す前の写しの書きこみも read で見え、write はすぐ写しに)。sync(2) と syncfs も書き出す (FSYNC は送らない。
@@ -286,8 +290,7 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   ちがい: ファイルの位置は動かせて write でも進む (Linux は nonseekable_open で lseek と pread / pwrite が ESPIPE、write では
   位置が進まないので同じ口で何度も書ける)、chmod と chown は EPERM (Linux は inode に残る)。max_background と
   congestion_threshold は覚えるだけ (aios はうしろの要求をためない)
-- ないもの: WRITEBACK_CACHE、POSIX_ACL、fuseblk。MAP_SHARED で書いたページは 1 ページずつ WRITE (Linux は続いたページを
-  max_pages まで 1 つにまとめる)。のこりは doc/todo.json の fuse
+- ないもの: WRITEBACK_CACHE、POSIX_ACL、fuseblk。のこりは doc/todo.json の fuse
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは
