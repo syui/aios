@@ -19,6 +19,8 @@
 //              ext4 の中では回収できないので、こえたらユーザーへ戻る前に cgroup.rs の mem_high が回収する。Linux の
 //              filemap_add_folio の charge)。回収は vm.rs の reclaim_memcg (ext4 の memcg の shrinker が、その入れものと
 //              子孫が持つ、写していない書いたあとのブロックを捨てる。足りなければ入れものの中のプロセスの写しを外す)
+//   スワップ   無名のページを追い出すとき、スロットをページの持ち主の入れものに足す (memory.swap.current。swap.max を
+//              こえるなら追い出さない)。スロットの持ち主は swap.rs が覚えていて、だれも使わなくなったら外す
 //   スタック   タスクを作るときに、カーネルのスタック (proc.rs の 16 KiB) を作るタスクの入れものに足し (Linux の
 //              memcg_charge_kernel_stack)、終わるときに外す (memory.stat の kernel_stack と kernel)
 //   消えかけ   rmdir / -memory した入れものは、ページがなくなるまで番号を空けない (Linux の dying の memcg: 親の
@@ -61,7 +63,9 @@ pub const V_PGSCAN_DIRECT: usize = 2;
 pub const V_PGSTEAL_DIRECT: usize = 3;
 pub const V_PGSCAN_PROACTIVE: usize = 4;
 pub const V_PGSTEAL_PROACTIVE: usize = 5;
-pub const NVM: usize = 6;
+pub const V_PSWPIN: usize = 6;
+pub const V_PSWPOUT: usize = 7;
+pub const NVM: usize = 8;
 
 /// memory.events と memory.swap.events (Linux の enum memcg_memory_event の順)
 pub const E_LOW: usize = 0;
@@ -410,6 +414,45 @@ pub fn uncharge_stack(s: u16, n: u64) {
     }
 }
 
+/// スワップのスロットを 1 つ、s から根の手前まで足す (Linux の __mem_cgroup_try_charge_swap: 無名のページを追い出すとき)。
+/// memory.swap.max をこえるところがあれば足さずに、s の memory.swap.events に max と fail を数えて false。いちばん多かった
+/// ときも上げる
+pub fn try_charge_swap(s: u16) -> bool {
+    let mut c = s;
+    while let Some(m) = get(c) {
+        let new = m.swap.fetch_add(1, AcqRel) + 1;
+        if new > m.swap_max.load(Relaxed) {
+            m.swap.fetch_sub(1, AcqRel);
+            let mut u = s;
+            while u != c {
+                let Some(x) = get(u) else { break };
+                x.swap.fetch_sub(1, AcqRel);
+                u = x.parent.load(Relaxed);
+            }
+            notify(s, E_SWAP_MAX);
+            notify(s, E_SWAP_FAIL);
+            return false;
+        }
+        m.swap_wm.fetch_max(new, Relaxed);
+        m.swap_local_wm.fetch_max(new, Relaxed);
+        c = m.parent.load(Relaxed);
+    }
+    true
+}
+
+/// try_charge_swap で足したスロットを外す (だれも使わなくなったとき: swap.rs の free)
+pub fn uncharge_swap(s: u16) {
+    for (_, m) in chain(s) {
+        m.swap.fetch_sub(1, AcqRel);
+    }
+}
+
+/// s がまだスワップへ追い出せるページの数 (s から根の手前までの memory.swap.max ののこりのいちばん小さいもの。Linux の
+/// mem_cgroup_get_nr_swap_pages: 0 なら無名のページは回収しない)
+pub fn swap_room(s: u16) -> u64 {
+    chain(s).map(|(_, m)| m.swap_max.load(Relaxed).saturating_sub(m.swap.load(Relaxed))).min().unwrap_or(u64::MAX)
+}
+
 /// s から根の手前のどこかが memory.max をこえている (上限を見ない charge のあと: ファイルのページ)
 // [lockless]
 pub fn over_limit(s: u16) -> bool {
@@ -482,6 +525,8 @@ pub struct Hooks {
     /// ユーザーへ戻る前: memory.high をこえて charge したぶん (Proc の memcg_high) を回収して待たせる。上限を見ない
     /// charge (ファイルのページ) で memory.max をこえたものも回収する
     pub high: fn(),
+    /// memory.events / memory.swap.events のできごとを数えて、そのファイルを見張っているものに知らせる
+    pub event: fn(u16, usize),
 }
 static HOOKS: crate::cell::Early<Option<Hooks>> = crate::cell::Early::new(None);
 
@@ -491,6 +536,13 @@ pub fn register_hooks(h: Hooks) {
 
 pub fn of_cgroup(id: u64) -> u16 {
     HOOKS.get().map_or(0, |h| (h.of_cgroup)(id))
+}
+
+/// memory.events / memory.swap.events のできごと (cgroup.rs が数えて知らせる)
+pub fn notify(s: u16, e: usize) {
+    if let Some(h) = HOOKS.get() {
+        (h.event)(s, e);
+    }
 }
 
 /// charge がしくじったあと (大きなロックを持って): やりなおしてよいか

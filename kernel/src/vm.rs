@@ -1649,8 +1649,13 @@ pub trait Swap: Sync {
     }
     /// スロットを共有する人が増える (fork)
     fn dup(&self, _slot: Slot) {}
-    /// スロットの共有をやめる
+    /// スロットの共有をやめる (だれも使わなくなったら、charge した入れものから外す)
     fn free(&self, _slot: Slot) {}
+    /// 追い出すページの持ち主の memory の入れもの (memcg.rs の番号) にスロットを charge する。memory.swap.max をこえる
+    /// なら false
+    fn charge(&self, _slot: Slot, _s: u16) -> bool {
+        true
+    }
     /// スロットからページ (カーネルの仮想アドレス) へ読む
     fn read(&self, _slot: Slot, _page: *mut u8) -> Result<(), i64> {
         Err(-5)
@@ -1691,6 +1696,9 @@ mod swap {
     }
     pub fn free(slot: Slot) {
         SWAP.val().free(slot);
+    }
+    pub fn charge(slot: Slot, s: u16) -> bool {
+        SWAP.val().charge(slot, s)
     }
     pub fn read(slot: Slot, page: *mut u8) -> Result<(), i64> {
         SWAP.val().read(slot, page)
@@ -1763,11 +1771,11 @@ fn shrink_memcg(s: u16, n: usize) -> usize {
 /// memory.max をこえたフォルトの回収 (cgroup.rs の mem_oom) のあいだ、そのフォルトの表 (ルート): reclaim_memcg が触らない
 static FAULTING: Bkl<usize> = Bkl::new(0);
 
-/// 入れもの s (と子孫) の charge したページを want 枚くらい空ける (Linux の try_to_free_mem_cgroup_pages のファイルの
-/// ページ: aios は無名のページを入れものごとにはスワップへ出さない)。まず写していないキャッシュのページ (表と ext4)、足りなければ
-/// 入れものの中のプロセスの表から、しばらく触れていないファイルのページの写しを外して (AF を落とすだけのことが多いので
-/// 何周か) 捨てる。空けた数
-pub fn reclaim_memcg(s: u16, want: usize) -> usize {
+/// 入れもの s (と子孫) の charge したページを want 枚くらい空ける (Linux の try_to_free_mem_cgroup_pages)。まず写して
+/// いないキャッシュのページ (表と ext4)、足りなければ入れものの中のプロセスの表から、しばらく触れていないファイルのページの
+/// 写しを外して (AF を落とすだけのことが多いので何周か) 捨てる。それでも足りなくて anon (memory.reclaim の swappiness=0
+/// でない) なら、その入れもののページを中のプロセスの表からスワップへ追い出す (memory.swap.max ののこりがあれば)。空けた数
+pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
     let mut freed = shrink_cache_memcg(s, want);
     freed += shrink_memcg(s, want.saturating_sub(freed));
     if freed >= want {
@@ -1795,7 +1803,20 @@ pub fn reclaim_memcg(s: u16, want: usize) -> usize {
         freed += shrink_cache_memcg(s, want - freed);
         freed += shrink_memcg(s, want.saturating_sub(freed));
         if freed >= want {
-            break;
+            return freed;
+        }
+    }
+    if !anon || !swap::has_room() || crate::memcg::swap_room(s) == 0 {
+        return freed;
+    }
+    for _ in 0..3 {
+        for &p in &pts {
+            // SAFETY: 上と同じ
+            let pt = unsafe { &mut *p };
+            freed += pt.swap_out_of((want - freed).min(RECLAIM_BATCH), s);
+            if freed >= want {
+                return freed;
+            }
         }
     }
     freed
@@ -3357,7 +3378,8 @@ impl PageTable {
         let mut tries = 0;
         while let Err(FaultErr::Memcg(over)) = r {
             tries += 1;
-            // 回収はこの表に触らない (いま借りている)
+            // まずこの表から (ほかの表は mem_oom の回収。そちらはこの表に触らない: いま借りている)
+            self.reclaim_own(over);
             let was = core::mem::replace(FAULTING.get(), self.id());
             let ok = tries <= 64 && crate::memcg::oom(over);
             *FAULTING.get() = was;
@@ -3372,6 +3394,34 @@ impl PageTable {
             FAULT_KIND[kind].1.fetch_add(crate::timer::uptime_ns().saturating_sub(t0) * crate::smp::SAMPLE, Ordering::Relaxed);
         }
         r
+    }
+
+    /// memory.max をこえたフォルトの回収のうち、この表の分 (Linux の try_charge の回収は入れものの LRU 全体から: aios は
+    /// 表ごとに)。入れもの over の写していないキャッシュのページを捨て、足りなければこの表の over のページをスワップへ
+    /// 追い出す (32 ページまで。memory.stat の pgscan_direct と pgsteal_direct)。スワップに空きはあるのに memory.swap.max
+    /// で追い出せなければ、memory.swap.events の max と fail を数える (Linux は 32 ページずつ追い出しにかかって、こえた
+    /// ところで charge がしくじる)
+    fn reclaim_own(&mut self, over: u16) {
+        const WANT: usize = 32;
+        let mut got = shrink_cache_memcg(over, WANT);
+        got += shrink_memcg(over, WANT.saturating_sub(got));
+        if got < WANT && swap::has_room() {
+            if crate::memcg::swap_room(over) == 0 {
+                crate::memcg::notify(over, crate::memcg::E_SWAP_MAX);
+                crate::memcg::notify(over, crate::memcg::E_SWAP_FAIL);
+            } else {
+                for _ in 0..3 {
+                    got += self.swap_out_of(WANT - got, over);
+                    if got >= WANT {
+                        break;
+                    }
+                }
+            }
+        }
+        if got > 0 {
+            crate::memcg::vm_event(over, crate::memcg::V_PGSCAN_DIRECT, got as u64);
+            crate::memcg::vm_event(over, crate::memcg::V_PGSTEAL_DIRECT, got as u64);
+        }
     }
 
     fn fault_page_inner(&mut self, va: usize, write: bool, force: bool, kind: &mut usize) -> Result<(), FaultErr> {
@@ -3474,6 +3524,10 @@ impl PageTable {
                 return Err(FaultErr::NoMem);
             }
             swap::free(slot_of(e));
+            let s = crate::proc::current().memcg;
+            if s != 0 {
+                crate::memcg::vm_event(s, crate::memcg::V_PSWPIN, 1);
+            }
             if prot & PROT_EXEC != 0 {
                 sync_icache(page as usize, PGSIZE);
             }
@@ -4749,6 +4803,12 @@ impl PageTable {
     }
 
     pub fn swap_out(&mut self, want: usize) -> usize {
+        self.swap_out_of(want, 0)
+    }
+
+    /// swap_out の、memory の入れもの only (0 でなければ) と子孫が charge したページだけのもの (入れものの中の回収)。
+    /// スロットはページの持ち主の入れものに charge し (memory.swap.current)、memory.swap.max をこえるページは追い出さない
+    pub fn swap_out_of(&mut self, want: usize, only: u16) -> usize {
         let _m = self.mutating();
         // 自分だけの領域を、針のところから一周
         let mut ranges = Vec::new();
@@ -4776,6 +4836,9 @@ impl PageTable {
                 if e & PTE_VALID == 0 || kalloc::refs(page_of(e)) != 1 {
                     return;
                 }
+                if only != 0 && !crate::memcg::descends(crate::memcg::owner(page_of(e)), only) {
+                    return;
+                }
                 if e & PTE_AF != 0 {
                     *pte = e & !PTE_AF;
                     aged = true;
@@ -4794,15 +4857,20 @@ impl PageTable {
         let mut out = Vec::new();
         for &(_, pte, e) in &victims {
             let Some(slot) = swap::alloc() else { break };
+            let owner = crate::memcg::owner(page_of(e));
+            if !swap::charge(slot, owner) {
+                swap::free(slot);
+                continue;
+            }
             unsafe { *pte = swap_pte(slot) };
-            out.push((pte, e, slot));
+            out.push((pte, e, slot, owner));
         }
         if aged || !out.is_empty() {
             flush_all();
             self.quiesce();
         }
         let mut n = 0;
-        for (pte, e, slot) in out {
+        for (pte, e, slot, owner) in out {
             let page = page_of(e);
             if swap::write(slot, page).is_err() {
                 unsafe { *pte = e };
@@ -4810,6 +4878,9 @@ impl PageTable {
                 continue;
             }
             kalloc::put(page);
+            if owner != 0 {
+                crate::memcg::vm_event(owner, crate::memcg::V_PSWPOUT, 1);
+            }
             n += 1;
         }
         self.rss_sub(n);

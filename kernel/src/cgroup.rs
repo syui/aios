@@ -48,7 +48,9 @@
 //   memory     親の cgroup.subtree_control に +memory で、子に memory.current / peak / min / low / high / max / events /
 //              events.local / stat / oom.group / reclaim と memory.swap.*。根にも memory.stat (システムぜんたい) と
 //              memory.reclaim。数と charge は memcg.rs (無名のページ、ページ表、tmpfs、ext4 のキャッシュ、カーネルのスタック:
-//              作ったタスクの入れものに)。回収は vm.rs の reclaim_memcg (mem_reclaim: 入れものと子孫のページキャッシュ)。memory.max をこえる
+//              作ったタスクの入れものに) と、スワップのスロット (swap.rs が出すときに charge し、memory.swap.max をこえれば
+//              出さない)。回収は vm.rs の reclaim_memcg (mem_reclaim: 入れものと子孫のページキャッシュと、swappiness が 0
+//              でなくスワップに空きがあれば無名のページ)。memory.max をこえる
 //              charge は memcg.rs → mem_oom: events の max を数えて回収し、だめなら oom を数えて中のプロセスで badness の
 //              いちばん大きいものを SIGKILL (oom.group なら中のみな)。上限を見ない ext4 のページで max か high をこえたら、
 //              mem_high がユーザーへ戻る前に回収し (max はだめなら OOM)、high はこえたぶん待たせる。memory.max / high を
@@ -59,8 +61,7 @@
 //              ページがなくなるまで残る (cgroup.stat の nr_dying_subsys_memory)
 //   io         +io で子に io.stat (空: 数えない)。根の io.stat はディスクの読み書き
 //   v1         名前つきの木 (mount -t cgroup -o none,name=NAME) は cgroup1.rs
-// まだ: v1 の controller (v2 にあるまま)、io の上限 (io.max、io.weight: 手本も BLK_DEV_THROTTLING と IOCOST がない)、無名のページの
-// 入れものごとのスワップ
+// まだ: v1 の controller (v2 にあるまま)、io の上限 (io.max、io.weight: 手本も BLK_DEV_THROTTLING と IOCOST がない)
 use crate::cell::Bkl;
 use crate::proc::{self, State};
 use crate::vfs::*;
@@ -1262,7 +1263,7 @@ fn mem_destroy(id: u64) {
 
 /// memory.events のできごと (memcg.rs の event) と、ファイルの知らせ (Linux の __memcg_memory_event: swap のものは
 /// memory.swap.events、ほかは memory.events と memory.events.local)
-fn mem_event(s: u16, e: usize) {
+pub fn mem_event(s: u16, e: usize) {
     use crate::memcg::{E_SWAP_FAIL, E_SWAP_HIGH, E_SWAP_MAX};
     let swap = matches!(e, E_SWAP_HIGH | E_SWAP_MAX | E_SWAP_FAIL);
     crate::memcg::event(s, e, |cg, local| match (local, swap) {
@@ -1331,11 +1332,17 @@ fn mem_kill(over: u16) -> Oom {
     Oom::Killed
 }
 
-/// 入れもの s (と子孫) から want ページくらいを回収する (Linux の try_to_free_mem_cgroup_pages: 32 ページから)。
-/// memory.stat の pgscan と pgsteal (proactive は memory.reclaim から、でなければ direct) を数える。空けた数
+/// 入れもの s (と子孫) から want ページくらいを回収する (Linux の try_to_free_mem_cgroup_pages: 32 ページから。無名の
+/// ページはスワップへ)。memory.stat の pgscan と pgsteal (proactive は memory.reclaim から、でなければ direct) を数える。
+/// 空けた数
 fn mem_reclaim(s: u16, want: u64, proactive: bool) -> u64 {
+    mem_reclaim_as(s, want, proactive, true)
+}
+
+/// mem_reclaim の、無名のページを追い出すか (anon: memory.reclaim の swappiness=0 なら false) を選べるもの
+fn mem_reclaim_as(s: u16, want: u64, proactive: bool, anon: bool) -> u64 {
     use crate::memcg::*;
-    let got = crate::vm::reclaim_memcg(s, want.max(32) as usize) as u64;
+    let got = crate::vm::reclaim_memcg(s, want.max(32) as usize, anon) as u64;
     if got > 0 {
         let (scan, steal) = if proactive { (V_PGSCAN_PROACTIVE, V_PGSTEAL_PROACTIVE) } else { (V_PGSCAN_DIRECT, V_PGSTEAL_DIRECT) };
         vm_event(s, scan, got);
@@ -1593,21 +1600,23 @@ fn mem_high_write(id: u64, text: &str) -> Result<(), i64> {
 
 /// memory.reclaim に書く (Linux の user_proactive_reclaim): "量 [swappiness=0〜200|max]"。のこりの 1/4 ずつ (32 ページ
 /// から) 入れものの中を回収し、空かないことが 16 回をこえたら EAGAIN、シグナルが来たら EINTR (根はページキャッシュを
-/// 捨てる)。aios は無名のページを入れものごとにはスワップへ出さない (swappiness は見るだけ)
+/// 捨てる)。swappiness=0 なら無名のページはスワップへ出さない (ほかの値は 0 でないことだけ見る)
 fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
     let t = text.trim();
     let (bytes, rest) = memparse(t);
     if rest.len() == t.len() {
         return Err(crate::why::inval());
     }
+    let mut anon = true;
     for tok in rest.trim().split(' ').filter(|x| !x.is_empty()) {
         match tok.strip_prefix("swappiness=") {
-            Some("max") => {}
+            Some("max") => anon = true,
             Some(v) => {
                 let n = kstrtoll(v)?;
                 if !(0..=200).contains(&n) {
                     return Err(crate::why::inval());
                 }
+                anon = n != 0;
             }
             None => return Err(crate::why::inval()),
         }
@@ -1620,7 +1629,7 @@ fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
             return Err(-crate::proc::EINTR);
         }
         let batch = (want - got) / 4;
-        let r = if s == 0 { crate::vm::shrink_cache(batch.max(32) as usize) as u64 } else { mem_reclaim(s, batch, true) };
+        let r = if s == 0 { crate::vm::shrink_cache(batch.max(32) as usize) as u64 } else { mem_reclaim_as(s, batch, true, anon) };
         if r == 0 {
             if retries == 0 {
                 return Err(-EAGAIN);
@@ -1759,8 +1768,8 @@ fn mem_stat_text(id: u64) -> Result<String, i64> {
         ("pgrefill", 0),
         ("pgscan", vm[V_PGSCAN_DIRECT] + vm[V_PGSCAN_PROACTIVE]),
         ("pgsteal", vm[V_PGSTEAL_DIRECT] + vm[V_PGSTEAL_PROACTIVE]),
-        ("pswpin", 0),
-        ("pswpout", 0),
+        ("pswpin", vm[V_PSWPIN]),
+        ("pswpout", vm[V_PSWPOUT]),
         ("pgfault", vm[V_PGFAULT]),
         ("pgmajfault", vm[V_PGMAJFAULT]),
         ("pgactivate", 0),

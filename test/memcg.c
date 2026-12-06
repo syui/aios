@@ -618,6 +618,8 @@ static void sec_oom(void) {
 static void sec_high(void) {
   puts("== high");
   mk("m/h");
+  // スワップがあると high より下まで追い出される。あるなしで変わらないように、ここではスワップを使わない
+  wr("m/h/memory.swap.max", "0");
   wr("m/h/memory.high", "8M");
   struct kid k = spawn("m/h");
   long long t0 = now_us();

@@ -47,6 +47,8 @@ struct Area {
     key: (usize, u64),
     /// スロットごとの参照の数 (0 は空き、BAD は見出しと悪いページ)
     refs: Vec<u16>,
+    /// スロットを charge した memory の入れもの (memcg.rs の番号。0 はしていない: Linux の swap_cgroup)
+    owner: Vec<u16>,
     /// 使えるスロットの数と、使っている数
     size: usize,
     used: usize,
@@ -103,7 +105,7 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
             (block::root(), map, Some(ino), max)
         }
     };
-    let mut a = Area { part, map, file, name, key: k, refs: Vec::new(), size: 0, used: 0, next: 1, draining: false };
+    let mut a = Area { part, map, file, name, key: k, refs: Vec::new(), owner: Vec::new(), size: 0, used: 0, next: 1, draining: false };
     let mut h = vec![0u8; PGSIZE];
     block::read_part(&a.part, sector_of_page(&a, 0), &mut h)?;
     if &h[PGSIZE - 10..] != b"SWAPSPACE2" || u32_at(&h, 1024) != 1 {
@@ -123,6 +125,7 @@ pub fn on(src: Source, name: String) -> Result<(), i64> {
         }
     }
     a.size = refs.iter().filter(|&&r| r == 0).count();
+    a.owner = vec![0u16; refs.len()];
     a.refs = refs;
     if let Some(f) = swap_file(&a) {
         f.set_swapfile(true);
@@ -194,7 +197,25 @@ pub fn free(slot: Slot) {
     *r -= 1;
     if *r == 0 {
         a.used -= 1;
+        // だれも使わなくなった: 入れものの memory.swap.current から外す (Linux の mem_cgroup_uncharge_swap)
+        if let Some(o) = a.owner.get_mut(slot as u32 as usize) {
+            crate::memcg::uncharge_swap(core::mem::take(o));
+        }
     }
+}
+
+/// 追い出すページの持ち主の入れもの s に、スロットを charge する (Linux の mem_cgroup_try_charge_swap)。memory.swap.max を
+/// こえるなら false (追い出さない)
+pub fn charge(slot: Slot, s: u16) -> bool {
+    if s == 0 {
+        return true;
+    }
+    let Some(o) = area(slot).and_then(|a| a.owner.get_mut(slot as u32 as usize)) else { return true };
+    if !crate::memcg::try_charge_swap(s) {
+        return false;
+    }
+    *o = s;
+    true
 }
 
 const SECTORS: u64 = (PGSIZE / SECTOR) as u64;
@@ -288,6 +309,9 @@ impl crate::vm::Swap for Ops {
     }
     fn free(&self, slot: Slot) {
         free(slot);
+    }
+    fn charge(&self, slot: Slot, s: u16) -> bool {
+        charge(slot, s)
     }
     fn read(&self, slot: Slot, page: *mut u8) -> Result<(), i64> {
         read(slot, page)
