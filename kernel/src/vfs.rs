@@ -420,6 +420,8 @@ pub trait Inode {
     }
     /// マウントがどの名前空間からもなくなった (Linux の kill_sb: FUSE はつながりを切る)
     fn unmounted(&self) {}
+    /// umount2 の MNT_FORCE: 外せるかを見る前に (Linux の umount_begin: FUSE はつながりを切り、答えを待つ人を起こす)
+    fn umount_begin(&self) {}
 }
 
 /// カーネルの中だけの戻り値: ディスクを眠って待つあいだにファイルシステムが書きかえられたので、読みを
@@ -1262,7 +1264,8 @@ fn mount_busy(ns: &MountNs, l: &[Mount], i: usize) -> bool {
 /// umount2 (Linux の do_umount): path (たどったあと) がマウントの根でなければ EINVAL (ルートも)。MNT_EXPIRE は
 /// DETACH か FORCE といっしょ、または root (chroot の根) のマウントなら EINVAL、使っていれば EBUSY、印がなければ印を
 /// つけて EAGAIN、あれば外す。MNT_DETACH は使っていても下のマウントごと外す。ほかは使っていれば EBUSY (mount_busy)。
-/// MNT_FORCE はファイルシステムに知らせるもの (Linux の umount_begin) がないので、ふつうと同じ。
+/// MNT_FORCE は、外せるかを見る前にファイルシステムに知らせる (Linux の umount_begin: Inode::umount_begin。FUSE はつながりを
+/// 切る。tmpfs と ext4 は何もしない)。
 /// ないもの: Linux はマウントを通ってたどるたび (mntput) に MNT_EXPIRE の印を消すが、aios は消さない (2 回目はいつも外す)
 pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     const EBUSY: i64 = 16;
@@ -1284,6 +1287,9 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
             marks.push(l[i].id);
             return Err(-EAGAIN);
         }
+    }
+    if flags & MNT_FORCE != 0 {
+        l[i].root.umount_begin();
     }
     if !detach && mount_busy(&ns, &l, i) {
         return Err(-EBUSY);

@@ -219,19 +219,19 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   mode を見ない (ふつうのファイルを動かすのだけは x がどれかに要る)。許しを見るとき (Inode::permission) は覚えた属性が古ければ
   GETATTR で聞きなおし、default_permissions で EACCES ならまだ聞きなおしていなければもう 1 度 (Linux の fuse_permission)
 - umount でどの名前空間からもなくなったら (Inode::unmounted)、/dev/fuse の口がみな閉じたら切る (待っている要求は ECONNABORTED、
-  これからは ENOTCONN)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)
-- ないもの: mmap の MAP_SHARED、POLL、
-  NOTIFY_STORE / RETRIEVE、fuseblk、fusectl。のこりは doc/todo.json の fuse
+  これからは ENOTCONN)。umount -f (MNT_FORCE) は外せるかを見る前に切る (Linux の fuse_umount_begin: 答えないサーバーを待って
+  いる人が ECONNABORTED で出られる)。読み書きと getdents は開いたファイルを借りたまま眠らない (Inode::sleeps)
+- ないもの: mmap の MAP_SHARED、POLL、NOTIFY_STORE / RETRIEVE、fuseblk、fusectl。のこりは doc/todo.json の fuse
 
 root でない人は fuse3 のパッケージ (libfuse) の setuid の fusermount3 でマウントする (setfsuid で自分になって /dev/fuse を開き、
 自分の書けるディレクトリに nosuid,nodev と自分の user_id= / group_id= で。fd は _FUSE_COMMFD のソケットで返す)。外すのは
-fusermount3 -u (-z で lazy)。/etc/mtab は Linux のディストリビューションと同じく ../proc/self/mounts へのリンク (fs.rs が起動の
+fusermount3 -u (-z で lazy)。root は toybox の umount で (-l で lazy、-f で答えないサーバーとのつながりを切る)。/etc/mtab は Linux のディストリビューションと同じく ../proc/self/mounts へのリンク (fs.rs が起動の
 ときに置く)。fusermount3 はその user_id= で自分のものかを見るので、ほかの人のものは「entry not found」。mcpfs (fuser) も root で
 なければこれを呼ぶ: `mcpfs-fusefs mount stdio:// ~/mcp -- aigpt server` で、アイの記憶の MCP のツールが `~/mcp/tools/read_core`
 のようなコマンドになる。サーバーが死ねば ENOTCONN で、`fusermount3 -u ~/mcp` で外す (doc/tools.md の
 「MCP のサーバーをファイルに (aios mcp と ~/mcp)」)。
 
-test/fuse.c は root で Linux 7.4-rc5 と 281 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
+test/fuse.c は root で Linux 7.4-rc5 と 289 行同じ (手本の Linux に FUSE_FS を足した。`test/ldiff.sh --root fuse /tmp`)。
 
 ## マウント
 
@@ -309,7 +309,8 @@ vfs::umount。Linux の do_umount と propagate_mount_busy のように、下の
 (fd を閉じた mmap、動かしているプログラム)。外すマウントはパスで決める (bind して根が同じでも)。
 
 - MNT_DETACH は使っていても下のものといっしょに外す (開いた fd はそのまま読める: Linux の umount_tree)
-- MNT_FORCE はふつうと同じ (tmpfs と ext4 は umount_begin がない)
+- MNT_FORCE は、外せるかを見る前にファイルシステムに知らせる (Linux の umount_begin: Inode::umount_begin。FUSE はつながりを
+  切る。tmpfs と ext4 は何もしない: Linux も umount_begin がない)
 - MNT_EXPIRE は 1 回目に印をつけて EAGAIN、2 回目に外す (使っていれば EBUSY)
 - UMOUNT_NOFOLLOW を見て、知らない flags は EINVAL
 - ないもの: たどるたびに MNT_EXPIRE の印を消すこと (Linux の mntput)、装置 (/dev/null など)、名前のあるパイプ、bind した

@@ -3688,7 +3688,7 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
 }
 
 /// umount2(target, flags): いちばん上にかぶせたものを外す。MNT_DETACH はその下のマウントもいっしょに、UMOUNT_NOFOLLOW は
-/// 最後のリンクをたどらない。知らない flags は EINVAL (MNT_FORCE と MNT_EXPIRE は受けるだけ)
+/// 最後のリンクをたどらない。MNT_FORCE はファイルシステムに先に知らせる (FUSE はつながりを切る)。知らない flags は EINVAL
 pub fn umount2(targetp: usize, flags: u64) -> R {
     const MNT_FORCE: u64 = 1;
     const MNT_DETACH: u64 = 2;

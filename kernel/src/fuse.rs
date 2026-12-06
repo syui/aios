@@ -19,7 +19,7 @@
 // - allow_other がなければ、マウントした人 (user_id / group_id) のほかは EACCES。default_permissions がなければ mode を
 //   見ない (サーバーが決める。access(2) と chdir は ACCESS で聞く)。許しを見る前に、覚えた属性が古ければ聞きなおす
 //   (Node::permission)
-// - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)
+// - umount で切る (Linux の fuse_kill_sb_anon: DESTROY は fuseblk だけ)。umount -f (MNT_FORCE) は外せるかを見る前に切る
 // aios のちがい (doc/fs.md の「FUSE」): INIT で知らせる機能は aios が受けられるものだけ (READDIRPLUS、WRITEBACK_CACHE、POSIX_ACL、
 // SPLICE、passthrough ... はなし)。mmap は写せない (ENODEV)
 // - O_CREAT は CREATE で作って開く (ENOSYS なら MKNOD と OPEN: Linux の fuse_atomic_open)。作ったものの持ち主はサーバーが決める
@@ -1575,6 +1575,11 @@ impl Inode for Node {
     }
     fn owns_new(&self) -> bool {
         true
+    }
+    /// umount -f (MNT_FORCE。Linux の fuse_umount_begin): つながりを切る (待っている要求は ECONNABORTED、サーバーの read は
+    /// ENODEV)。外せるかはそのあとで見る
+    fn umount_begin(&self) {
+        self.conn.abort();
     }
     /// umount: もう FORGET は送らない (Linux は SB_ACTIVE を落としてから inode を捨てる)
     fn unmounted(&self) {

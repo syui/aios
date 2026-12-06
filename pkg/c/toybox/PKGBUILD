@@ -1,11 +1,12 @@
 # toybox: ほかのパッケージにない小さな道具だけ: ネットワーク (nc / netcat、ping、host、traceroute)、
-#   lsof、bc、rev、getconf、iconv。
+#   lsof、bc、rev、getconf、iconv、mount と umount (root が使う。umount -l は MNT_DETACH、-f は MNT_FORCE。
+#   root でない人の FUSE は fuse3 の fusermount3 -u)。
 #   ほかのコマンドは coreutils などにあるので入れない (ソケットの一覧は netstat でなく iproute2 の ss)。静的なバイナリ 1 つと、名前ごとのリンクで /opt/c に入る
 #   ping はカーネルの ping ソケット (SOCK_DGRAM + IPPROTO_ICMP) を使う (root でなくてよい)
 pkgname=toybox
 pkgver=0.8.15
-pkgrel=6
-pkgdesc='Small tools from toybox: nc, ping, host, traceroute, lsof, bc, rev, getconf, iconv (static, for aios)'
+pkgrel=7
+pkgdesc='Small tools from toybox: nc, ping, host, traceroute, lsof, bc, rev, getconf, iconv, mount, umount (static, for aios)'
 arch=('aarch64')
 url='https://landley.net/toybox/'
 license=('0BSD')
@@ -14,7 +15,7 @@ sha256sums=('44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e')
 _latest_url=https://landley.net/toybox/downloads/
 _latest_regex='toybox-([0-9.]+)\.tar\.gz'
 
-_cmds='netcat ping host traceroute lsof bc rev getconf iconv'
+_cmds='netcat ping host traceroute lsof bc rev getconf iconv mount umount'
 
 prepare() {
   rm -rf "toybox-$pkgver"
@@ -42,7 +43,7 @@ package() {
   cd "toybox-$pkgver"
   local d="$pkgdir/opt/c/bin" c
   install -Dm755 toybox "$d/toybox"
-  for c in nc netcat ping ping6 host traceroute traceroute6 lsof bc rev getconf iconv; do
+  for c in nc netcat ping ping6 host traceroute traceroute6 lsof bc rev getconf iconv mount umount; do
     ln -s toybox "$d/$c"
   done
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

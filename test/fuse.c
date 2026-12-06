@@ -7,7 +7,7 @@
 //   umount したあとの read の ENODEV、サーバーが止まったあとの ENOTCONN、default_permissions でほかの人のマウントの
 //   根を stat する前に通る (属性を聞きなおす)、FORGET / BATCH_FORGET (nodeid ごとに、知らせた数が返るか。
 //   /proc/sys/vm/drop_caches の 2 で使われていないものを捨てる。umount では返らない)、O_CREAT の CREATE (ENOSYS なら
-//   MKNOD と OPEN)
+//   MKNOD と OPEN)、答えないサーバーの umount -f (MNT_FORCE でつながりを切る)
 // 出すのは、それぞれのシステムコールの答えと、サーバーが受けとった要求 (受けとった順)。引数はマウントするところを
 // 作るディレクトリ
 #define _GNU_SOURCE
@@ -168,6 +168,7 @@ static const char *err(long r) {
     case ERANGE: return "ERANGE";
     case ENOTTY: return "ENOTTY";
     case ENOTCONN: return "ENOTCONN";
+    case ECONNABORTED: return "ECONNABORTED";
     case ENODEV: return "ENODEV";
     case EAGAIN: return "EAGAIN";
     case ENOSYS: return "ENOSYS";
@@ -192,6 +193,8 @@ struct shared {
     volatile int bad_forget;
     // CREATE に ENOSYS と答える
     volatile int no_create;
+    // 答えない LOOKUP (hang) を受けた
+    volatile int hung;
 };
 static struct shared *sh;
 
@@ -301,6 +304,12 @@ static int serve_one(char *buf, ssize_t n) {
             return 0;
         }
         logf_("LOOKUP %llu %s (%s uid %u gid %u)", (unsigned long long)h->nodeid, name, whom(h), h->uid, h->gid);
+        if (!strcmp(name, "hang")) {
+            // 答えない (umount -f で切れるまで待たせる)
+            sh->hung = 1;
+            __sync_synchronize();
+            return 0;
+        }
         if (!strcmp(name, "neg")) {
             struct entry_out e = {0};
             e.entry_valid = 100;
@@ -1148,6 +1157,42 @@ int main(int argc, char **argv) {
     __sync_synchronize();
     for (; shown < sh->n; shown++)
         printf("  srv: %s\n", sh->line[shown]);
+
+    printf("== umount -f, server does not answer\n");
+    {
+        // MNT_FORCE は外せるかを見る前につながりを切る (Linux の fuse_umount_begin): 答えを待っていた人は ECONNABORTED、
+        // サーバーの read は ENODEV。外れたかは、待っていた人がもう出ていたかしだいなので出さず、MNT_DETACH で外す
+        fd = open("/dev/fuse", O_RDWR);
+        snprintf(opts, sizeof opts, "fd=%d,rootmode=40755,user_id=0,group_id=0", fd);
+        printf("mount: %s\n", err(mount("fusetest", mnt, "fuse", 0, opts)));
+        srv = start(fd, 0, 0);
+        close(fd);
+        pid_t c = fork();
+        if (c == 0) {
+            struct stat st;
+            printf("stat hang: %s\n", err(lstat(at("hang"), &st)));
+            _exit(0);
+        }
+        for (int i = 0; i < 500 && !sh->hung; i++)
+            usleep(10000);
+        usleep(50000);
+        umount2(mnt, MNT_FORCE);
+        int st;
+        waitpid(c, &st, 0);
+        wait_server(srv);
+        umount2(mnt, MNT_DETACH);
+        FILE *m = fopen("/proc/self/mounts", "r");
+        char line[1024];
+        int still = 0;
+        while (m && fgets(line, sizeof line, m))
+            still |= strstr(line, mnt) != NULL;
+        if (m)
+            fclose(m);
+        printf("mounted after: %s\n", still ? "yes" : "no");
+        __sync_synchronize();
+        for (; shown < sh->n; shown++)
+            printf("  srv: %s\n", sh->line[shown]);
+    }
     rmdir(mnt);
     rmdir(mnt2);
     return 0;
