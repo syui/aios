@@ -9,7 +9,7 @@
 # 入れなければ、aios は文字の画面だけの最小構成のまま
 pkgname=aiwm
 pkgver=0.0.1
-pkgrel=1
+pkgrel=2
 pkgdesc='aios desktop: aiwm (tiling Wayland compositor, sway-like config), aiterm, aifont, and the screen, input and sound drivers'
 arch=('aarch64')
 url='https://github.com/syui/aios'
