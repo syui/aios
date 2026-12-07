@@ -1,7 +1,8 @@
-// /sys の class の装置 (ディスク、ネット、入力) がどこにあるか: /sys/block、/sys/class/{block,net,input}、/sys/dev/block の
+// /sys の class の装置 (ディスク、ネット、NVMe、入力) がどこにあるか: /sys/block、/sys/class/{block,net,nvme,input}、/sys/dev/block の
 // リンクの先と、たどった先のディレクトリの中 (名前、mode、リンクの先。deep でなければ中身は読まない: 数が変わる stat など)。
 // 引数 deep なら、たどった先のファイルの中身も。virtio の装置の下の block/、net/、input/ (test/virtio.c ではたどらない
-// ところ)。入力の装置 (inputN) は capabilities/、id/、eventN/ の中も。/sys/dev/char の入力 (13:N) のリンクも。
+// ところ)。入力の装置 (inputN) は capabilities/、id/、eventN/ の中も。NVMe の diag/ の中も。/sys/dev/char の入力 (13:N) の
+// リンクも。
 // aios は test/ldiff.sh --root sysclass、Linux は test/linux-vm.sh rootexec に LINUX_QEMU_ARGS で同じ装置を
 #include <dirent.h>
 #include <errno.h>
@@ -81,7 +82,7 @@ static void list(const char *dir, int ind) {
       printf("%*s%s -> %s\n", ind, "", n[i], t);
     } else if (S_ISDIR(st.st_mode)) {
       printf("%*s%s/ %o\n", ind, "", n[i], st.st_mode & 07777);
-      if (strstr(dir, "/input/input") && sub(n[i]))
+      if ((strstr(dir, "/input/input") && sub(n[i])) || (strstr(dir, "/nvme/") && !strcmp(n[i], "diag")))
         list(p, ind + 2);
     } else {
       printf("%*s%s %o\n", ind, "", n[i], st.st_mode & 07777);
@@ -123,6 +124,7 @@ int main(int argc, char **argv) {
   links("/sys/class/block", 0);
   links("/sys/dev/block", 0);
   links("/sys/class/net", 1);
+  links("/sys/class/nvme", 1);
   links("/sys/class/input", 1);
   // 入力の eventN の文字デバイス (13:64 から)
   // /sys/dev/char には端末などもたくさんある

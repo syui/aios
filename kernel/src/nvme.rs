@@ -160,7 +160,38 @@ impl Queue {
     }
 }
 
+/// Identify で読んだもの (/sys の nvme0 と nvme0n1: Linux の nvme_ctrl、nvme_subsystem、nvme_ns_head)
+pub struct Ident {
+    /// PCI の装置の番号 (pci::devs)
+    pub pci: usize,
+    pub vid: u16,
+    pub sn: [u8; 20],
+    pub mn: [u8; 40],
+    pub fr: [u8; 8],
+    /// SUBNQN (なければ Linux の nvme_init_subnqn と同じく作る)
+    pub subnqn: alloc::string::String,
+    pub cntlid: u16,
+    pub cntrltype: u8,
+    pub dctype: u8,
+    /// Linux の NVME_QUIRK_BOGUS_NID (QEMU の 1b36:0010: 名前の ID を信じない)
+    pub bogus_nid: bool,
+    pub nsid: u32,
+    /// NUSE (LBA の数。起こしたときのもの)
+    pub nuse: u64,
+    /// 名前の ID (Linux の nvme_ns_ids: Identify の記述子の並びと namespace の EUI64、NGUID)
+    pub uuid: [u8; 16],
+    pub nguid: [u8; 16],
+    pub eui64: [u8; 8],
+    /// I/O のキューの深さ - 1 (Linux の sqsize)
+    pub sqsize: u16,
+}
+
+/// コマンドのしくじりの数 (Linux の ns->errors と ctrl->errors: /sys の diag/command_error_count。書きかえられる)
+pub static IO_ERRORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static ADMIN_ERRORS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 struct Nvme {
+    ident: Ident,
     io: Queue,
     nsid: u32,
     /// namespace の 512 バイトのセクタの数
@@ -203,6 +234,9 @@ fn admin(q: &mut Queue, c: Cmd) -> Result<(), u16> {
     loop {
         if let Some((id, st)) = q.reap() {
             if id == cid {
+                if st != 0 {
+                    ADMIN_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
                 return if st == 0 { Ok(()) } else { Err(st) };
             }
         }
@@ -223,7 +257,9 @@ pub fn init() -> bool {
     crate::pci::enable(i);
     // 起こすあいだは割り込みを止める (admin の完了でも INTx が立つ)
     w32(regs + INTMS, 1);
-    match start(regs, crate::pci::intx(i)) {
+    // QEMU の NVMe は名前の ID がでたらめ (Linux の nvme_id_table の NVME_QUIRK_BOGUS_NID)
+    let bogus_nid = crate::pci::devs().get(i).is_some_and(|d| (d.vendor, d.device) == (0x1b36, 0x0010));
+    match start(regs, crate::pci::intx(i), i, bogus_nid) {
         Some(n) => {
             println!(
                 "nvme: {} MiB, {}-byte blocks, {} KiB a command, version {:x}",
@@ -247,7 +283,7 @@ pub fn init() -> bool {
 }
 
 /// 装置を起こし (Linux の nvme_pci_configure_admin_queue と nvme_init_ctrl_finish、nvme_create_io_queues)、namespace を見る
-fn start(regs: usize, irq: Option<u32>) -> Option<Nvme> {
+fn start(regs: usize, irq: Option<u32>, pci: usize, bogus_nid: bool) -> Option<Nvme> {
     let cap = r64(regs + CAP);
     let mqes = (cap & 0xffff) as u16;
     let to_ms = ((cap >> 24) & 0xff).max(1) * 500;
@@ -282,9 +318,41 @@ fn start(regs: usize, irq: Option<u32>) -> Option<Nvme> {
     };
     let page = |o: usize| unsafe { *buf.add(o) };
     let le32 = |o: usize| u32::from_le_bytes([page(o), page(o + 1), page(o + 2), page(o + 3)]);
-    // controller: MDTS (77: 2^n の最小のページ。0 は上限なし)
+    let le16 = |o: usize| u16::from_le_bytes([page(o), page(o + 1)]);
+    let vs = r32(regs + VS);
+    // controller: MDTS (77: 2^n の最小のページ。0 は上限なし) と /sys に見せるもの
     id(&mut aq, 0, 1)?;
     let mdts = page(77);
+    let sn: [u8; 20] = core::array::from_fn(|k| page(4 + k));
+    let mn: [u8; 40] = core::array::from_fn(|k| page(24 + k));
+    let fr: [u8; 8] = core::array::from_fn(|k| page(64 + k));
+    let nqn: alloc::vec::Vec<u8> = (768..1024).map(page).take_while(|&c| c != 0).collect();
+    let subnqn = if !nqn.is_empty() && nqn.len() < 256 {
+        alloc::string::String::from_utf8_lossy(&nqn).into()
+    } else {
+        // Linux の nvme_init_subnqn の作りもの (sn と mn はそのまま。NUL で切れる)
+        let mut s = alloc::format!("nqn.2014.08.org.nvmexpress:{:04x}{:04x}", le16(0), le16(2)).into_bytes();
+        s.extend(sn.iter().chain(mn.iter()).take_while(|&&c| c != 0));
+        alloc::string::String::from_utf8_lossy(&s).into()
+    };
+    let mut ident = Ident {
+        pci,
+        vid: le16(0),
+        sn,
+        mn,
+        fr,
+        subnqn,
+        cntlid: le16(78),
+        cntrltype: page(111),
+        dctype: page(1806),
+        bogus_nid,
+        nsid: 0,
+        nuse: 0,
+        uuid: [0; 16],
+        nguid: [0; 16],
+        eui64: [0; 8],
+        sqsize: 0,
+    };
     let max_pages = if mdts == 0 || mdts >= 10 { PRP_PER_PAGE } else { (1usize << mdts).min(PRP_PER_PAGE) };
     // 使える namespace のはじめ (CNS 2: 番号の並び)
     id(&mut aq, 0, 2)?;
@@ -294,8 +362,34 @@ fn start(regs: usize, irq: Option<u32>) -> Option<Nvme> {
         crate::kalloc::free(buf);
         return None;
     }
+    // 名前の ID の記述子 (CNS 3。Linux の nvme_identify_ns_descs: 1.3 から)
+    if vs >= 0x10300 && !bogus_nid && id(&mut aq, nsid, 3).is_some() {
+        let mut o = 0;
+        while o + 4 <= 4096 {
+            let (t, l) = (page(o), page(o + 1) as usize);
+            if t == 0 || l == 0 || o + 4 + l > 4096 {
+                break;
+            }
+            match (t, l) {
+                (1, 8) => ident.eui64 = core::array::from_fn(|k| page(o + 4 + k)),
+                (2, 16) => ident.nguid = core::array::from_fn(|k| page(o + 4 + k)),
+                (3, 16) => ident.uuid = core::array::from_fn(|k| page(o + 4 + k)),
+                _ => {}
+            }
+            o += 4 + l;
+        }
+    }
     id(&mut aq, nsid, 0)?;
     let nsze = u64::from_le_bytes(core::array::from_fn(|k| page(k)));
+    ident.nsid = nsid;
+    ident.nuse = u64::from_le_bytes(core::array::from_fn(|k| page(16 + k)));
+    // namespace の EUI64 (1.1 から) と NGUID (1.2 から): 記述子になければ (Linux の nvme_ns_info_from_identify)
+    if !bogus_nid && vs >= 0x10100 && ident.eui64 == [0; 8] {
+        ident.eui64 = core::array::from_fn(|k| page(120 + k));
+    }
+    if !bogus_nid && vs >= 0x10200 && ident.nguid == [0; 16] {
+        ident.nguid = core::array::from_fn(|k| page(104 + k));
+    }
     let flbas = (page(26) & 0xf) as usize;
     let lbaf = le32(128 + 4 * flbas);
     let lba_shift = (lbaf >> 16) & 0xff;
@@ -307,6 +401,7 @@ fn start(regs: usize, irq: Option<u32>) -> Option<Nvme> {
     // I/O のキューを 1 つ (Linux の nvme_set_queue_count と adapter_alloc_cq / sq)
     let _ = admin(&mut aq, Cmd { cdw0: ADM_SET_FEATURES as u32, cdw10: FEAT_NUM_QUEUES, cdw11: 0, ..Default::default() });
     let depth = IO_DEPTH.min(mqes + 1);
+    ident.sqsize = depth - 1;
     let io = Queue::new(regs, 1, depth, dstrd)?;
     let ien = if irq.is_some() { 2 } else { 0 };
     let qsize = (depth as u32 - 1) << 16 | 1;
@@ -319,7 +414,12 @@ fn start(regs: usize, irq: Option<u32>) -> Option<Nvme> {
         return None;
     }
     let prp = crate::kalloc::alloc()? as *mut u64;
-    Some(Nvme { io, nsid, sectors: nsze << (lba_shift - 9), lba_shift, max_pages, prp, irq, busy: false, cid: 0, done: core::ptr::null_mut() })
+    Some(Nvme { ident, io, nsid, sectors: nsze << (lba_shift - 9), lba_shift, max_pages, prp, irq, busy: false, cid: 0, done: core::ptr::null_mut() })
+}
+
+/// Identify で読んだもの (/sys に見せる)
+pub fn ident() -> Option<&'static Ident> {
+    NVME.get().as_ref().map(|d| &d.ident)
 }
 
 /// namespace の 512 バイトのセクタの数
@@ -527,6 +627,7 @@ fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, 
     match unsafe { read_volatile(&done) } {
         Some(0) => Ok(()),
         Some(st) => {
+            IO_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             println!("nvme: {} of sector {} failed (status {:#x})", if write { "write" } else { "read" }, sector, st);
             Err(-EIO)
         }

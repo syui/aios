@@ -88,19 +88,27 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   同じ名前で: /sys/bus/platform/drivers の virtio-mmio と pci-host-generic、/sys/bus/pci/drivers の virtio-pci、nvme、
   xhci_hcd (xHCI は modprobe usbhid のあと)。画面の DRM の card0 は virtioN/drm の下。ディスクは virtioN/block/vda (区画は
   その中の vda1 など) で、/sys/block/vda、/sys/class/block/NAME、/sys/dev/block/MA:MI はそこへのリンク。ネットの eth0 は
-  virtioN/net/eth0、lo は /sys/devices/virtual/net/lo で、/sys/class/net/NAME はそこへのリンク (virtio でないディスクは
-  いままでどおり /sys/block にじかに、eth0 は /sys/devices/virtual/net の下に)。virtio-input は virtioN/input/inputN
-  (name、phys、uniq、modalias、properties、uevent、id/、capabilities/ は Linux の input_dev と同じ形と値。inhibited に 1 を
-  書くとイベントを捨てる) とその下の eventN (dev、uevent) で、/sys/class/input/{inputN,eventN} と /sys/dev/char/13:N は
-  そこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: USB の HID の /sys (Linux は USB の
-  装置の木の下)、features (aios のドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、platform の
-  装置の of_node と firmware_node (/sys/firmware/devicetree と /sys/devices/LNXSYSTM:00 がない)、ディスクの mq/ と bdi、
-  ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)
+  virtioN/net/eth0、lo は /sys/devices/virtual/net/lo で、/sys/class/net/NAME はそこへのリンク (virtio でも NVMe でも
+  ないディスク (SD) はいままでどおり /sys/block にじかに、eth0 は /sys/devices/virtual/net の下に)。virtio-input は
+  virtioN/input/inputN (name、phys、uniq、modalias、properties、uevent、id/、capabilities/ は Linux の input_dev と同じ
+  形と値。inhibited に 1 を書くとイベントを捨てる) とその下の eventN (dev、uevent) で、/sys/class/input/{inputN,eventN}
+  と /sys/dev/char/13:N はそこへのリンク。NVMe は PCI の装置の下の nvme/nvme0 (controller: address、cntlid、
+  cntrltype、dctype、firmware_rev、kato、model、numa_node、queue_count、quirks、rescan_controller、serial、sqsize、
+  state、subsysnqn、transport、uevent、passthru_err_log_enabled、diag/。Identify で読んだもの) と、その中のディスク
+  nvme0n1 (csi、metadata_bytes、nsid、nuse、wwid、passthru_err_log_enabled、diag/。uuid、nguid、eui は ID があるとき
+  だけ: QEMU の 1b36:0010 は Linux と同じく bogus_nid で ID を読まないので、wwid は nvme.VVVV-serial-model-nsid)。
+  /sys/class/nvme/nvme0 はそこへのリンク。diag の command_error_count はしくじったコマンドの数 (I/O と admin) で、
+  diag の数は書きかえられる (kstrtoul)。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: USB の HID
+  の /sys (Linux は USB の装置の木の下)、features (aios のドライバが話しあう機能は少ない)、ドライバの bind と unbind
+  (EOPNOTSUPP)、platform の装置の of_node と firmware_node (/sys/firmware/devicetree と /sys/devices/LNXSYSTM:00 が
+  ない)、ディスクの mq/ と bdi、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、NVMe の
+  admin_timeout、io_timeout、reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/: 文字デバイスがない)。
+  NVMe の sqsize は aios のキューの深さ - 1 で 63 (Linux は 1023)、nuse は起こしたときのもの
 - NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
-  INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。まだ: MSI-X、いくつものキュー、Flush と FUA、/dev/nvme0 と
-  /sys/class/nvme
+  INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。まだ: MSI-X、
+  いくつものキュー、Flush と FUA、/dev/nvme0
 - xHCI と USB の HID (kernel/src/xhci.rs と usbhid.rs、Linux の drivers/usb/host/xhci*.c と drivers/hid/): class 0c:03:30 の
   装置 (UEFI の機械や UTM のキーボードとマウス)。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
   リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる

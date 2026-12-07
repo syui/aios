@@ -85,6 +85,47 @@ const INP_FILES: [(&str, u32); 7] =
 const INP_CAPS: [(&str, u8); 9] = [("abs", 3), ("ev", 0), ("ff", 0x15), ("key", 1), ("led", 0x11), ("msc", 4), ("rel", 2), ("snd", 0x12), ("sw", 5)];
 const INP_IDS: [(&str, usize); 4] = [("bustype", 0), ("product", 2), ("vendor", 1), ("version", 3)];
 const EVDEV_FILES: [&str; 2] = ["dev", "uevent"];
+/// NVMe の controller (nvme0) のファイル (Linux の nvme_dev_attrs で PCIe の装置に見えるものと uevent。admin_timeout、
+/// io_timeout、reset_controller と dev (/dev/nvme0) はまだ)
+const NVME_FILES: [(&str, u32); 18] = [
+    ("address", 0o444),
+    ("cntlid", 0o444),
+    ("cntrltype", 0o444),
+    ("dctype", 0o444),
+    ("firmware_rev", 0o444),
+    ("kato", 0o444),
+    ("model", 0o444),
+    ("numa_node", 0o444),
+    ("passthru_err_log_enabled", 0o644),
+    ("queue_count", 0o444),
+    ("quirks", 0o444),
+    ("rescan_controller", 0o200),
+    ("serial", 0o444),
+    ("sqsize", 0o444),
+    ("state", 0o444),
+    ("subsysnqn", 0o444),
+    ("transport", 0o444),
+    ("uevent", 0o644),
+];
+/// NVMe の namespace (nvme0n1) のファイル (Linux の nvme_ns_attrs: uuid、nguid、eui は ID があるときだけ)
+const NS_FILES: [(&str, u32); 9] = [
+    ("csi", 0o444),
+    ("eui", 0o444),
+    ("metadata_bytes", 0o444),
+    ("nguid", 0o444),
+    ("nsid", 0o444),
+    ("nuse", 0o444),
+    ("passthru_err_log_enabled", 0o644),
+    ("uuid", 0o444),
+    ("wwid", 0o444),
+];
+/// NVMe の diag の中 (controller と namespace)
+const NVME_DIAG: [[&str; 2]; 2] = [["command_error_count", "reset_count"], ["command_error_count", "command_retries_count"]];
+/// diag の数のうち aios が数えないもの (reset_count と command_retries_count: aios は controller をリセットせず、コマンドを
+/// やりなおさない。書いた数のまま)
+static NVME_KEPT: [core::sync::atomic::AtomicU64; 2] = [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
+/// passthru_err_log_enabled (controller と namespace。aios に passthru のコマンドはないので覚えるだけ)
+static NVME_ERR_LOG: [core::sync::atomic::AtomicBool; 2] = [core::sync::atomic::AtomicBool::new(false), core::sync::atomic::AtomicBool::new(false)];
 const NET_FILES: [&str; 8] = ["address", "mtu", "operstate", "carrier", "ifindex", "type", "flags", "uevent"];
 const NET_STATS: [&str; 8] = ["rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"];
 const CPU_FILES: [&str; 3] = ["online", "possible", "present"];
@@ -129,6 +170,17 @@ enum Node {
     ClassInput,
     ClassInputLink(u8, u8),
     DevCharInput(u8),
+    /// NVMe: PCI の装置の下の nvme、controller の nvme0、そのファイル (NVME_FILES)、リンク (0 device、1 subsystem)、diag
+    /// (0 controller の、1 namespace の) とその中、nvme0n1 の NVMe のファイル (NS_FILES)、/sys/class/nvme とその中の nvme0
+    NvmeDir,
+    NvmeCtl,
+    NvmeFile(u8),
+    NvmeLink(u8),
+    NvmeDiag(u8),
+    NvmeDiagFile(u8, u8),
+    NsFile(u8),
+    ClassNvme,
+    ClassNvmeLink,
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
     Virtual,
     VirtualNet,
@@ -495,9 +547,107 @@ fn disk_virtio() -> Option<u8> {
     crate::block::virtio_index().map(|k| k as u8)
 }
 
-/// ディスクのディレクトリの道 (/sys から) と、その段の数: virtio-blk なら devices/.../virtioN/block/vda (Linux と同じ)、
-/// ほかは block/NAME
+/// ディスクの NVMe の controller (NVMe のディスクのとき: nvme.rs は virtio-blk がなければ起こす)
+fn disk_nvme() -> Option<&'static crate::nvme::Ident> {
+    crate::nvme::ident()
+}
+
+/// ディスクが装置の下にあるか (virtio-blk と NVMe: /sys/block/NAME はそこへのリンク、ディスクの中に device)
+fn disk_dev() -> bool {
+    disk_virtio().is_some() || disk_nvme().is_some()
+}
+
+/// NVMe の controller のディレクトリの道 (/sys から) と段の数: devices/PCI の装置/nvme/nvme0
+fn nvme_ctl_path() -> Option<(String, usize)> {
+    let p = crate::pci::path(disk_nvme()?.pci);
+    let n = p.split('/').count();
+    Some((format!("devices/{}/nvme/nvme0", p), n + 3))
+}
+
+/// nvme0n1 の NVMe のファイル f を置くか (Linux の nvme_ns_attrs_are_visible: uuid は UUID か NGUID、nguid と eui は
+/// その ID があるとき)
+fn ns_file(d: &crate::nvme::Ident, f: usize) -> bool {
+    match NS_FILES[f].0 {
+        "uuid" => d.uuid != [0; 16] || d.nguid != [0; 16],
+        "nguid" => d.nguid != [0; 16],
+        "eui" => d.eui64 != [0; 8],
+        _ => true,
+    }
+}
+
+/// nvme0n1 の NVMe のファイルの番号 (NVMe のディスクで、置くものなら)
+fn ns_find(name: &str) -> Option<u8> {
+    let d = disk_nvme()?;
+    (0..NS_FILES.len()).find(|&f| NS_FILES[f].0 == name && ns_file(d, f)).map(|f| f as u8)
+}
+
+/// Linux の %pU (16 バイトを前から、8-4-4-4-12 の小文字の 16 進)
+fn pu(b: &[u8; 16]) -> String {
+    let h = |r: core::ops::Range<usize>| b[r].iter().map(|c| format!("{:02x}", c)).collect::<String>();
+    format!("{}-{}-{}-{}-{}", h(0..4), h(4..6), h(6..8), h(8..10), h(10..16))
+}
+
+/// Linux の wwid_show: UUID、NGUID、EUI64 の順に。どれもなければ vendor、serial と model (終わりの空白と NUL を除いて
+/// 16 進) と nsid
+fn nvme_wwid(d: &crate::nvme::Ident) -> String {
+    let hex = |b: &[u8]| b.iter().map(|c| format!("{:02x}", c)).collect::<String>();
+    let trim = |b: &[u8]| hex(&b[..b.iter().rposition(|&c| c != b' ' && c != 0).map_or(0, |i| i + 1)]);
+    if d.uuid != [0; 16] {
+        format!("uuid.{}\n", pu(&d.uuid))
+    } else if d.nguid != [0; 16] {
+        format!("eui.{}\n", hex(&d.nguid))
+    } else if d.eui64 != [0; 8] {
+        format!("eui.{}\n", hex(&d.eui64))
+    } else {
+        format!("nvme.{:04x}-{}-{}-{:08x}\n", d.vid, trim(&d.sn), trim(&d.mn), d.nsid)
+    }
+}
+
+/// NVMe の diag の数 (w: 0 controller、1 namespace。f: NVME_DIAG の何番目か)
+fn nvme_diag(w: u8, f: u8) -> &'static core::sync::atomic::AtomicU64 {
+    match (w, f) {
+        (0, 0) => &crate::nvme::ADMIN_ERRORS,
+        (_, 0) => &crate::nvme::IO_ERRORS,
+        (0, _) => &NVME_KEPT[0],
+        _ => &NVME_KEPT[1],
+    }
+}
+
+fn nvme_err_log(w: usize) -> String {
+    if NVME_ERR_LOG[w].load(core::sync::atomic::Ordering::Relaxed) { "on\n" } else { "off\n" }.into()
+}
+
+/// Linux の kstrtobool (はじめの文字で決まる。on と off は 2 文字め)
+fn kstrtobool(b: &[u8]) -> Result<bool, i64> {
+    match b {
+        [b'y' | b'Y' | b't' | b'T' | b'1', ..] | [b'o' | b'O', b'n' | b'N', ..] => Ok(true),
+        [b'n' | b'N' | b'f' | b'F' | b'0', ..] | [b'o' | b'O', b'f' | b'F', ..] => Ok(false),
+        _ => Err(-EINVAL),
+    }
+}
+
+/// Linux の kstrtoul の base 0 (0x で始まれば 16 進、0 で始まれば 8 進。前の + と終わりの改行はよい)
+fn kstrtoul(b: &[u8]) -> Option<u64> {
+    let s = core::str::from_utf8(b).ok()?;
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let (r, d) = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => (16, h),
+        None if s.len() > 1 && s.starts_with('0') => (8, &s[1..]),
+        None => (10, s),
+    };
+    if d.is_empty() || !d.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(d, r).ok()
+}
+
+/// ディスクのディレクトリの道 (/sys から) と、その段の数: virtio-blk なら devices/.../virtioN/block/vda、NVMe なら
+/// devices/.../nvme/nvme0/nvme0n1 (Linux と同じ)、ほかは block/NAME
 fn disk_path() -> (String, usize) {
+    if let Some((p, n)) = nvme_ctl_path() {
+        return (format!("{}/{}", p, disk_name()), n + 1);
+    }
     match disk_virtio().and_then(virtio_path) {
         Some((p, n)) => (format!("devices/{}/block/{}", p, disk_name()), n + 3),
         None => (format!("block/{}", disk_name()), 2),
@@ -682,6 +832,15 @@ impl SysInode {
             Node::ClassInput => 0x7_8000,
             Node::ClassInputLink(n, e) => 0x7_8100 + ((n as u64) << 1) + e as u64,
             Node::DevCharInput(n) => 0x7_8200 + n as u64,
+            Node::NvmeDir => 0x5_0000,
+            Node::NvmeCtl => 0x5_0001,
+            Node::ClassNvme => 0x5_0002,
+            Node::ClassNvmeLink => 0x5_0003,
+            Node::NvmeFile(f) => 0x5_0100 + f as u64,
+            Node::NvmeLink(l) => 0x5_0200 + l as u64,
+            Node::NvmeDiag(w) => 0x5_0300 + w as u64,
+            Node::NvmeDiagFile(w, f) => 0x5_0400 + ((w as u64) << 4) + f as u64,
+            Node::NsFile(f) => 0x5_0500 + f as u64,
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::CpuFile(i) => 0x300 + i as u64,
             Node::Part(n) => 0x1_0000 + ((n as u64) << 8),
@@ -776,7 +935,7 @@ impl SysInode {
                 | Node::Dev | Node::DevChar | Node::Bus | Node::BusPlatform | Node::Platform | Node::VPlat(_) | Node::Virtio(_) | Node::PlatClass(_) | Node::Chr(_) | Node::ClassOf(_)
                 | Node::BusVirtio | Node::BusVirtioDevs | Node::BusVirtioDrivers | Node::VirtioDrv(_) | Node::BusPlatDevs | Node::BusPlatDrivers | Node::PlatDrv(_)
                 | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualNet
-                | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput
+                | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput | Node::NvmeDir | Node::NvmeCtl | Node::NvmeDiag(_) | Node::ClassNvme
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
         )
@@ -791,6 +950,7 @@ impl SysInode {
             Node::FsFuseConns => Node::FsFuse,
             Node::KernelCgroup => Node::Kernel,
             Node::KernelCgroupFile(_) => Node::KernelCgroup,
+            Node::Disk if disk_nvme().is_some() => Node::NvmeCtl,
             Node::Disk => match disk_virtio() {
                 Some(k) => Node::VDir(k, 0),
                 None => Node::Block,
@@ -810,6 +970,13 @@ impl SysInode {
             Node::ClassInput => Node::Class,
             Node::ClassInputLink(..) => Node::ClassInput,
             Node::DevCharInput(_) => Node::DevChar,
+            Node::NvmeDir => Node::PciDev(disk_nvme().map_or(0, |d| d.pci as u8)),
+            Node::NvmeCtl => Node::NvmeDir,
+            Node::NvmeFile(_) | Node::NvmeLink(_) | Node::NvmeDiag(0) => Node::NvmeCtl,
+            Node::NvmeDiag(_) | Node::NsFile(_) => Node::Disk,
+            Node::NvmeDiagFile(w, _) => Node::NvmeDiag(w),
+            Node::ClassNvme => Node::Class,
+            Node::ClassNvmeLink => Node::ClassNvme,
             Node::Virtual => Node::Devices,
             Node::VirtualNet => Node::Virtual,
             Node::ClassNetLink(_) => Node::ClassNet,
@@ -923,7 +1090,12 @@ impl SysInode {
             Node::InpLink(n, 1) => return Some(format!("{}class/input", up(inp_path(n)?.1))),
             Node::InpLink(n, 2) => return Some(format!("../../input{}", n)),
             Node::InpLink(n, _) => return Some(format!("{}class/input", up(inp_path(n)?.1 + 1))),
-            // ディスクと区画とインターフェースの device (virtioN) と subsystem
+            // NVMe の controller の device (PCI の装置) と subsystem、/sys/class/nvme/nvme0
+            Node::NvmeLink(0) => return Some(format!("../../../{}", crate::pci::devs()[disk_nvme()?.pci].name())),
+            Node::NvmeLink(_) => return Some(format!("{}class/nvme", up(nvme_ctl_path()?.1))),
+            Node::ClassNvmeLink => return Some(format!("../../{}", nvme_ctl_path()?.0)),
+            // ディスクと区画とインターフェースの device (virtioN。NVMe は controller) と subsystem
+            Node::DiskLink(0) if disk_nvme().is_some() => return Some("../../nvme0".into()),
             Node::DiskLink(0) => return Some(format!("../../../virtio{}", disk_virtio()?)),
             Node::DiskLink(_) => return Some(format!("{}class/block", up(disk_path().1))),
             Node::PartSubsys(_) => return Some(format!("{}class/block", up(disk_path().1 + 1))),
@@ -1033,6 +1205,48 @@ impl SysInode {
                 }
                 _ => "0\n".into(),
             },
+            // NVMe の controller (Linux の nvme_dev_attrs: 文字の欄は NUL まで。I/O のキューは 1 つ) と namespace
+            // (nvme_ns_attrs。nuse は起こしたときのもの)、diag の数
+            Node::NvmeFile(f) => {
+                let d = disk_nvme().ok_or(-ENOENT)?;
+                let s = |b: &[u8]| format!("{}\n", String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]));
+                match NVME_FILES[f as usize].0 {
+                    "address" => format!("{}\n", crate::pci::devs()[d.pci].name()),
+                    "cntlid" => format!("{}\n", d.cntlid),
+                    "cntrltype" => format!("{}\n", ["reserved", "io", "discovery", "admin"].get(d.cntrltype as usize).unwrap_or(&"reserved")),
+                    "dctype" => format!("{}\n", ["none", "ddc", "cdc"].get(d.dctype as usize).unwrap_or(&"reserved")),
+                    "firmware_rev" => s(&d.fr),
+                    "model" => s(&d.mn),
+                    "serial" => s(&d.sn),
+                    "numa_node" => "-1\n".into(),
+                    "passthru_err_log_enabled" => nvme_err_log(0),
+                    "queue_count" => "2\n".into(),
+                    "quirks" => if d.bogus_nid { "bogus_nid\n" } else { "none\n" }.into(),
+                    "rescan_controller" => return Err(-EACCES),
+                    "sqsize" => format!("{}\n", d.sqsize),
+                    "state" => "live\n".into(),
+                    "subsysnqn" => format!("{}\n", d.subnqn),
+                    "transport" => "pcie\n".into(),
+                    "uevent" => "NVME_TRTYPE=pcie\n".into(),
+                    _ => "0\n".into(),
+                }
+            }
+            Node::NsFile(f) => {
+                let d = disk_nvme().ok_or(-ENOENT)?;
+                match NS_FILES[f as usize].0 {
+                    "eui" => format!("{}\n", d.eui64.iter().map(|c| format!("{:02x}", c)).collect::<Vec<_>>().join(" ")),
+                    "nguid" => format!("{}\n", pu(&d.nguid)),
+                    "nsid" => format!("{}\n", d.nsid),
+                    "nuse" => format!("{}\n", d.nuse),
+                    "passthru_err_log_enabled" => nvme_err_log(1),
+                    // UUID がなければ NGUID (Linux の uuid_show: 前からのものとあわせて)
+                    "uuid" => format!("{}\n", pu(if d.uuid == [0; 16] { &d.nguid } else { &d.uuid })),
+                    "wwid" => nvme_wwid(d),
+                    // csi (NVM の 0) と metadata_bytes (aios はメタデータのある形を使わない)
+                    _ => "0\n".into(),
+                }
+            }
+            Node::NvmeDiagFile(w, f) => format!("{}\n", nvme_diag(w, f).load(core::sync::atomic::Ordering::Relaxed)),
             Node::QueueFile(i) => match QUEUE_FILES[i as usize] {
                 "rotational" => format!("{}\n", crate::block::rotational() as u8),
                 _ => format!("{}\n", crate::block::SECTOR),
@@ -1186,6 +1400,9 @@ impl Inode for SysInode {
             Node::DiskFile(f) => S_IFREG | DISK_FILES[f as usize].1,
             Node::PartFile(_, 9) | Node::NetFile(_, 7) | Node::InpSubFile(_, 2, 1) => S_IFREG | 0o644,
             Node::InpFile(_, f) => S_IFREG | INP_FILES[f as usize].1,
+            Node::NvmeFile(f) => S_IFREG | NVME_FILES[f as usize].1,
+            Node::NsFile(f) => S_IFREG | NS_FILES[f as usize].1,
+            Node::NvmeDiagFile(..) => S_IFREG | 0o644,
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
             Node::BusPciFile(k) => S_IFREG | crate::pci::BUS_FILES[k as usize].1,
@@ -1269,12 +1486,18 @@ impl Inode for SysInode {
             Node::DiskFile(19) | Node::PartFile(_, 9) | Node::NetFile(_, 7) | Node::InpFile(_, 5) | Node::InpSubFile(_, 2, 1) => Ok(b.len()),
             // Linux の inhibited_store: kstrtobool (はじめの文字で決まる)
             Node::InpFile(n, 0) => {
-                let on = match b {
-                    [b'y' | b'Y' | b't' | b'T' | b'1', ..] | [b'o' | b'O', b'n' | b'N', ..] => true,
-                    [b'n' | b'N' | b'f' | b'F' | b'0', ..] | [b'o' | b'O', b'f' | b'F', ..] => false,
-                    _ => return Err(-EINVAL),
-                };
-                crate::input::inhibit(n as usize, on);
+                crate::input::inhibit(n as usize, kstrtobool(b)?);
+                Ok(b.len())
+            }
+            // NVMe の rescan_controller (namespace を探しなおす。aios の namespace は 1 つで変わらない: 受けとるだけ) と
+            // uevent、passthru_err_log_enabled (kstrtobool) と diag の数 (kstrtoul。しくじりは EINVAL)
+            Node::NvmeFile(11 | 17) => Ok(b.len()),
+            Node::NvmeFile(8) | Node::NsFile(6) => {
+                NVME_ERR_LOG[matches!(self.node, Node::NsFile(_)) as usize].store(kstrtobool(b)?, core::sync::atomic::Ordering::Relaxed);
+                Ok(b.len())
+            }
+            Node::NvmeDiagFile(w, f) => {
+                nvme_diag(w, f).store(kstrtoul(b).ok_or(-EINVAL)?, core::sync::atomic::Ordering::Relaxed);
                 Ok(b.len())
             }
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
@@ -1435,6 +1658,7 @@ impl Inode for SysInode {
                         "subsystem" => Node::PciSubsys(i),
                         "link" => Node::PciLinkDir(i),
                         "driver" if crate::pci::driver(i as usize).is_some() => Node::PciDriver(i),
+                        "nvme" if disk_nvme().is_some_and(|d| d.pci == i as usize) => Node::NvmeDir,
                         _ if pci_virtio(i).is_some_and(|k| name == format!("virtio{}", k)) => Node::Virtio(pci_virtio(i).unwrap_or(0)),
                         _ if (0..13).any(|k| crate::pci::bar_file(d, k).is_some_and(|b| b.0 == name)) => {
                             Node::PciBar(i, (0..13).find(|&k| crate::pci::bar_file(d, k).is_some_and(|b| b.0 == name)).unwrap_or(0) as u8)
@@ -1549,7 +1773,7 @@ impl Inode for SysInode {
             Node::Module if name == "apparmor" => Node::ModAa,
             Node::ModAa if name == "parameters" => Node::ModAaParams,
             Node::ModAaParams if name == "enabled" => Node::ModAaEnabled,
-            Node::Block if name == disk_name() && has_disk() && disk_virtio().is_some() => Node::BlockLink,
+            Node::Block if name == disk_name() && has_disk() && disk_dev() => Node::BlockLink,
             Node::Block if name == disk_name() && has_disk() => Node::Disk,
             Node::VDir(k, 0) if disk_virtio() == Some(k) && name == disk_name() => Node::Disk,
             Node::VDir(k, 1) if net_virtio(0) == Some(k) && name == NETS[0] => Node::Net(0),
@@ -1572,8 +1796,21 @@ impl Inode for SysInode {
                 let n = inps().find(|&n| name == format!("input{}", n) || name == format!("event{}", n)).ok_or(-ENOENT)?;
                 Node::ClassInputLink(n, name.starts_with('e') as u8)
             }
+            Node::NvmeDir if name == "nvme0" => Node::NvmeCtl,
+            Node::NvmeCtl => match name {
+                "device" => Node::NvmeLink(0),
+                "subsystem" => Node::NvmeLink(1),
+                "diag" => Node::NvmeDiag(0),
+                _ if name == disk_name() && has_disk() => Node::Disk,
+                _ => Node::NvmeFile(NVME_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
+            },
+            Node::NvmeDiag(w) => Node::NvmeDiagFile(w, NVME_DIAG[w as usize].iter().position(|&f| f == name).ok_or(-ENOENT)? as u8),
+            Node::Class if name == "nvme" && disk_nvme().is_some() => Node::ClassNvme,
+            Node::ClassNvme if name == "nvme0" => Node::ClassNvmeLink,
             Node::Disk if name == "queue" => Node::Queue,
-            Node::Disk if name == "device" && disk_virtio().is_some() => Node::DiskLink(0),
+            Node::Disk if name == "device" && disk_dev() => Node::DiskLink(0),
+            Node::Disk if name == "diag" && disk_nvme().is_some() => Node::NvmeDiag(1),
+            Node::Disk if ns_find(name).is_some() => Node::NsFile(ns_find(name).unwrap_or(0)),
             Node::Disk if name == "subsystem" => Node::DiskLink(1),
             Node::Disk if DISK_DIRS.contains(&name) => Node::DiskSub(pos(&DISK_DIRS)?),
             Node::Disk => match (0..DISK_FILES.len()).find(|&f| DISK_FILES[f].0 == name && disk_file(f)) {
@@ -1700,7 +1937,7 @@ impl Inode for SysInode {
             Node::ModAaParams => add("enabled".into(), Node::ModAaEnabled),
             Node::Block => {
                 if !crate::block::parts().is_empty() {
-                    add(disk_name(), if disk_virtio().is_some() { Node::BlockLink } else { Node::Disk });
+                    add(disk_name(), if disk_dev() { Node::BlockLink } else { Node::Disk });
                 }
             }
             Node::VDir(k, 0) => {
@@ -1768,6 +2005,24 @@ impl Inode for SysInode {
                 }
             }
             Node::DiskSub(_) => {}
+            Node::NvmeDir => add("nvme0".into(), Node::NvmeCtl),
+            Node::NvmeCtl => {
+                for (i, f) in NVME_FILES.iter().enumerate() {
+                    add(f.0.into(), Node::NvmeFile(i as u8));
+                }
+                add("device".into(), Node::NvmeLink(0));
+                add("subsystem".into(), Node::NvmeLink(1));
+                add("diag".into(), Node::NvmeDiag(0));
+                if has_disk() {
+                    add(disk_name(), Node::Disk);
+                }
+            }
+            Node::NvmeDiag(w) => {
+                for (i, f) in NVME_DIAG[w as usize].iter().enumerate() {
+                    add((*f).into(), Node::NvmeDiagFile(w, i as u8));
+                }
+            }
+            Node::ClassNvme => add("nvme0".into(), Node::ClassNvmeLink),
             Node::Disk => {
                 for (i, f) in DISK_FILES.iter().enumerate().filter(|&(i, _)| disk_file(i)) {
                     add(f.0.into(), Node::DiskFile(i as u8));
@@ -1775,8 +2030,14 @@ impl Inode for SysInode {
                 for (i, d) in DISK_DIRS.iter().enumerate() {
                     add((*d).into(), Node::DiskSub(i as u8));
                 }
-                if disk_virtio().is_some() {
+                if disk_dev() {
                     add("device".into(), Node::DiskLink(0));
+                }
+                if let Some(d) = disk_nvme() {
+                    for f in (0..NS_FILES.len()).filter(|&f| ns_file(d, f)) {
+                        add(NS_FILES[f].0.into(), Node::NsFile(f as u8));
+                    }
+                    add("diag".into(), Node::NvmeDiag(1));
                 }
                 add("subsystem".into(), Node::DiskLink(1));
                 add("queue".into(), Node::Queue);
@@ -1806,6 +2067,9 @@ impl Inode for SysInode {
                 }
                 if !crate::block::parts().is_empty() {
                     add("block".into(), Node::ClassBlock);
+                }
+                if disk_nvme().is_some() {
+                    add("nvme".into(), Node::ClassNvme);
                 }
                 if crate::pci::root_bus().is_some() {
                     add("pci_bus".into(), Node::ClassPciBus);
@@ -1963,6 +2227,9 @@ impl Inode for SysInode {
                         }
                         if let Some(k) = pci_virtio(i) {
                             add(format!("virtio{}", k), Node::Virtio(k));
+                        }
+                        if disk_nvme().is_some_and(|d| d.pci == i as usize) {
+                            add("nvme".into(), Node::NvmeDir);
                         }
                         if d.below.is_some() {
                             add("pci_bus".into(), Node::PciBusDir(i));
