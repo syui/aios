@@ -12,7 +12,7 @@
 //   /proc/PID/fd/N      -> 開いているもの (ttyname はこれを読む)
 //   /proc/mounts, /proc/uptime, /proc/meminfo, /proc/cmdline (カーネルのコマンドライン), /proc/cpuinfo
 //   /proc/stat (CPU の時間、btime、processes ...), /proc/loadavg, /proc/version (ps や top、psutil が読む)
-//   /proc/vmstat, /proc/diskstats (vmstat や iostat、psutil が読む)
+//   /proc/vmstat, /proc/diskstats (vmstat や iostat、psutil が読む), /proc/partitions (fdisk -l、blkid)
 //   /proc/net/tcp, udp  ソケットの一覧 (ss や netstat が読む)
 //   /proc/net/dev       インターフェースごとの送り受けの数 (psutil や ifconfig が読む)
 //   /proc/net/pnp       DHCP でもらった DNS (Linux の ip=dhcp と同じ形。/etc/resolv.conf はここへのリンク)
@@ -74,6 +74,7 @@ enum Node {
     /// /proc/buddyinfo (物理ページの空きの、大きさごとのかたまりの数: kalloc.rs)
     Buddyinfo,
     Diskstats,
+    Partitions,
     /// /proc/sys の下のディレクトリ: sysctl の表の番号と、そのパスのはじめのいくつか
     SysDir(u16, u8),
     /// /proc/sys の下のファイル: sysctl の表の番号
@@ -297,6 +298,7 @@ impl ProcInode {
             Node::Vmstat => 30,
             Node::Buddyinfo => 24,
             Node::Diskstats => 36,
+            Node::Partitions => 63,
             Node::Loadavg => 14,
             Node::Version => 15,
             Node::Swaps => 10,
@@ -605,6 +607,7 @@ impl ProcInode {
             }
             Node::StatAll => stat_all(),
             Node::Diskstats => crate::block::proc_diskstats(),
+            Node::Partitions => crate::block::proc_partitions(),
             Node::Buddyinfo => buddyinfo(),
             Node::SysvipcShm => crate::shm::proc_text(),
             Node::SysvipcMsg => crate::msg::proc_text(),
@@ -1760,6 +1763,7 @@ impl Inode for ProcInode {
             (Node::Root, "vmstat") => Node::Vmstat,
             (Node::Root, "buddyinfo") => Node::Buddyinfo,
             (Node::Root, "diskstats") => Node::Diskstats,
+            (Node::Root, "partitions") => Node::Partitions,
             (Node::Root, "cmdline") => Node::KernelCmdline,
             (Node::Root, "cpuinfo") => Node::CpuInfo,
             (Node::Root, "meminfo") => Node::Meminfo,
@@ -1922,6 +1926,7 @@ impl Inode for ProcInode {
                 add("vmstat".into(), Node::Vmstat);
                 add("buddyinfo".into(), Node::Buddyinfo);
                 add("diskstats".into(), Node::Diskstats);
+                add("partitions".into(), Node::Partitions);
                 add("cmdline".into(), Node::KernelCmdline);
                 add("cpuinfo".into(), Node::CpuInfo);
                 add("meminfo".into(), Node::Meminfo);

@@ -35,6 +35,7 @@ t sys-in-mounts grep -q '^sysfs /sys sysfs' /proc/mounts
 # /proc
 t proc-net-dev grep -q 'eth0:' /proc/net/dev
 t proc-diskstats grep -q " $disk " /proc/diskstats
+t proc-partitions grep -q " $disk\$" /proc/partitions
 t proc-stat grep -q '^cpu ' /proc/stat
 t proc-self-fd test -L /proc/self/fd/0
 

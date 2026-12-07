@@ -184,6 +184,17 @@ pub fn write_part(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     r
 }
 
+/// /proc/partitions (Linux の block/genhd.c の show_partition: major minor #blocks (1 KiB) 名前。大きさのわからない
+/// ものは出さない。まだ: つないだ loop)
+pub fn proc_partitions() -> String {
+    let mut s = String::from("major minor  #blocks  name\n\n");
+    for p in parts().into_iter().filter(|p| p.len != 0 && p.len != u64::MAX) {
+        let (ma, mi) = dev_of_part(&p);
+        s += &format!("{:4}  {:7} {:10} {}\n", ma, mi, p.len / 2, part_name(&p).trim_start_matches("/dev/"));
+    }
+    s
+}
+
 /// /proc/diskstats (Linux と同じ 14 列: major minor 名前 読んだ回数 まとめた数 セクタ ms 書いた回数 まとめた数 セクタ ms
 /// 動いている数 ms 重みつき ms)
 pub fn proc_diskstats() -> String {
