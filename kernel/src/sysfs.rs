@@ -694,6 +694,11 @@ fn net_path(n: u8) -> (String, usize) {
     }
 }
 
+/// 入力の装置 n (inputN) の /dev/input/eventN の N (Linux と同じく、外した装置の番号はつぎの装置が使う)
+fn inp_ev(n: u8) -> usize {
+    crate::input::ev(n as usize).unwrap_or(n as usize)
+}
+
 /// 入力の装置 n の virtio の番号
 fn inp_virtio(n: u8) -> Option<u8> {
     crate::input::virtio_index(n as usize).map(|k| k as u8)
@@ -1117,7 +1122,7 @@ impl SysInode {
             Node::ClassNetLink(n) => return Some(format!("../../{}", net_path(n).0)),
             // /sys/class/input/{inputN,eventN} と /sys/dev/char/13:N、inputN と eventN の device と subsystem
             Node::ClassInputLink(n, 0) => return Some(format!("../../{}", inp_path(n)?.0)),
-            Node::ClassInputLink(n, _) | Node::DevCharInput(n) => return Some(format!("../../{}/event{}", inp_path(n)?.0, n)),
+            Node::ClassInputLink(n, _) | Node::DevCharInput(n) => return Some(format!("../../{}/event{}", inp_path(n)?.0, inp_ev(n))),
             Node::InpLink(n, 0) => match crate::sysusb::input_hid(n as usize) {
                 Some(h) => return Some(format!("../../../{}", h.name)),
                 None => return Some(format!("../../../virtio{}", inp_virtio(n)?)),
@@ -1319,8 +1324,8 @@ impl SysInode {
                 format!("{}\n", bitmap(&inp_sys(n)?.bits[t as usize], crate::input::max(t).unwrap_or(0)))
             }
             Node::InpSubFile(n, 1, f) => format!("{:04x}\n", inp_sys(n)?.id[INP_IDS[f as usize].1]),
-            Node::InpSubFile(n, _, 0) => format!("13:{}\n", 64 + n as u32),
-            Node::InpSubFile(n, _, _) => format!("MAJOR=13\nMINOR={}\nDEVNAME=input/event{}\n", 64 + n as u32, n),
+            Node::InpSubFile(n, _, 0) => format!("13:{}\n", 64 + inp_ev(n)),
+            Node::InpSubFile(n, _, _) => format!("MAJOR=13\nMINOR={}\nDEVNAME=input/event{}\n", 64 + inp_ev(n), inp_ev(n)),
             Node::NetFile(n, i) => {
                 let lo = NETS[n as usize] == "lo";
                 match NET_FILES[i as usize] {
@@ -1629,7 +1634,7 @@ impl Inode for SysInode {
             Node::Kernel if name == "cgroup" => Node::KernelCgroup,
             Node::KernelCgroup => Node::KernelCgroupFile(pos(&CG_FILES)?),
             Node::Dev if name == "char" => Node::DevChar,
-            Node::DevChar => match inps().find(|&n| name == format!("13:{}", 64 + n as u32)) {
+            Node::DevChar => match inps().find(|&n| name == format!("13:{}", 64 + inp_ev(n))) {
                 Some(n) => Node::DevCharInput(n),
                 None if name.starts_with("189:") => Node::Usb(crate::sysusb::dev_chars().into_iter().find(|c| c.0 == name).ok_or(-ENOENT)?.1),
                 None => {
@@ -1842,7 +1847,7 @@ impl Inode for SysInode {
                 "id" => Node::InpSub(n, 1),
                 "device" => Node::InpLink(n, 0),
                 "subsystem" => Node::InpLink(n, 1),
-                _ if name == format!("event{}", n) => Node::InpSub(n, 2),
+                _ if name == format!("event{}", inp_ev(n)) => Node::InpSub(n, 2),
                 _ => Node::InpFile(n, INP_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
             },
             Node::InpSub(n, 0) => Node::InpSubFile(n, 0, INP_CAPS.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
@@ -1852,7 +1857,7 @@ impl Inode for SysInode {
             Node::InpSub(n, _) => Node::InpSubFile(n, 2, pos(&EVDEV_FILES)?),
             Node::Class if name == "input" && inps().next().is_some() => Node::ClassInput,
             Node::ClassInput => {
-                let n = inps().find(|&n| name == format!("input{}", n) || name == format!("event{}", n)).ok_or(-ENOENT)?;
+                let n = inps().find(|&n| name == format!("input{}", n) || name == format!("event{}", inp_ev(n))).ok_or(-ENOENT)?;
                 Node::ClassInputLink(n, name.starts_with('e') as u8)
             }
             Node::NvmeDir if name == "nvme0" => Node::NvmeCtl,
@@ -2015,7 +2020,7 @@ impl Inode for SysInode {
                 }
                 add("capabilities".into(), Node::InpSub(n, 0));
                 add("id".into(), Node::InpSub(n, 1));
-                add(format!("event{}", n), Node::InpSub(n, 2));
+                add(format!("event{}", inp_ev(n)), Node::InpSub(n, 2));
                 add("device".into(), Node::InpLink(n, 0));
                 add("subsystem".into(), Node::InpLink(n, 1));
             }
@@ -2039,7 +2044,7 @@ impl Inode for SysInode {
             Node::ClassInput => {
                 for n in inps() {
                     add(format!("input{}", n), Node::ClassInputLink(n, 0));
-                    add(format!("event{}", n), Node::ClassInputLink(n, 1));
+                    add(format!("event{}", inp_ev(n)), Node::ClassInputLink(n, 1));
                 }
             }
             Node::VDir(k, _) => {
@@ -2152,7 +2157,7 @@ impl Inode for SysInode {
                     add(format!("{}:{}", d.major, d.minor), Node::DevCharLink(i as u8));
                 }
                 for n in inps() {
-                    add(format!("13:{}", 64 + n as u32), Node::DevCharInput(n));
+                    add(format!("13:{}", 64 + inp_ev(n)), Node::DevCharInput(n));
                 }
                 for (name, u) in crate::sysusb::dev_chars() {
                     add(name, Node::Usb(u));

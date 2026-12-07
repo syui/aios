@@ -8,7 +8,8 @@
 //   ENOTTY
 // まだ (EOPNOTSUPP): 転送 (CONTROL、BULK、SUBMITURB、REAPURB、DISCARDURB)、SETINTERFACE、SETCONFIGURATION、RESET、
 // RESETEP、CLEAR_HALT、ドライバを外す IOCTL (DISCONNECT) と DISCONNECT_CLAIM、CLAIM_PORT、stream、suspend のもの、
-// DISCSIGNAL、mmap (ENODEV)。256 からの minor (3 つ目のバスから) は /dev のノード (tmpfs の major << 8 | minor) に入らない
+// DISCSIGNAL、mmap (ENODEV)。装置を外すと (xhci.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、
+// ioctl)、poll は POLLHUP と POLLERR (Linux の usbdev_remove)。256 からの minor (3 つ目のバスから) は /dev のノード (tmpfs の major << 8 | minor) に入らない
 use crate::cell::Bkl;
 use crate::file::{FileOps, Kind};
 use crate::xhci::{Bus, UsbDev, buses};
@@ -39,12 +40,12 @@ pub fn minor(bu: &Bus, u: &UsbDev) -> u32 {
 
 /// minor の装置 (buses の何番目と、そのバスの devs の何番目)
 fn find(mi: u32) -> Option<(u8, u8)> {
-    buses().iter().enumerate().find_map(|(b, bu)| bu.devs.iter().position(|u| minor(bu, u) == mi).map(|d| (b as u8, d as u8)))
+    buses().iter().enumerate().find_map(|(b, bu)| bu.devs.iter().position(|u| u.as_ref().is_some_and(|u| minor(bu, u) == mi)).map(|d| (b as u8, d as u8)))
 }
 
 fn dev(b: u8, d: u8) -> Option<(&'static Bus, &'static UsbDev)> {
     let bu = buses().get(b as usize)?;
-    Some((bu, bu.devs.get(d as usize)?))
+    Some((bu, bu.devs.get(d as usize)?.as_ref()?))
 }
 
 /// usbfs がつかんでいる口: (バス, 装置, 口の番号, つかんだ開いたもの)
@@ -60,11 +61,22 @@ pub fn claimed(b: u8, d: u8, ifnum: u8) -> bool {
 /// /dev/bus/usb のノードと、それを開くもの (xhci.rs が装置を数えおえたら)
 pub fn init() {
     for bu in buses() {
-        for u in &bu.devs {
-            crate::fs::add_dev(&format!("bus/usb/{:03}/{:03}", bu.num, u.devnum), 0o600, false, MAJOR, minor(bu, u));
+        for u in bu.devs.iter().flatten() {
+            add(bu, u);
         }
     }
     crate::file::register_chrdev(MAJOR, open);
+}
+
+/// 装置のノード (つないだとき: Linux の usbdev_add は devtmpfs)
+pub fn add(bu: &Bus, u: &UsbDev) {
+    crate::fs::add_dev(&format!("bus/usb/{:03}/{:03}", bu.num, u.devnum), 0o600, false, MAJOR, minor(bu, u));
+}
+
+/// 外した装置 (バス b の d 番目) のノードを消し、つかんでいた口を放す (Linux の usbdev_remove)
+pub fn remove(b: u8, d: u8, bu: &Bus, u: &UsbDev) {
+    crate::fs::remove_dev(&format!("bus/usb/{:03}/{:03}", bu.num, u.devnum), false, MAJOR, minor(bu, u));
+    CLAIMS.get().retain(|c| (c.0, c.1) != (b, d));
 }
 
 /// Linux の usbdev_open: minor の装置がなければ ENODEV
@@ -224,6 +236,7 @@ impl FileOps for UsbFile {
     }
     /// Linux の usbdev_read: descriptor のならびの pos から
     fn read_at(&self, pos: usize, dst: &mut [u8]) -> Result<usize, i64> {
+        dev(self.b, self.d).ok_or(-ENODEV)?;
         let v = self.descriptors();
         let n = v.len().saturating_sub(pos).min(dst.len());
         dst[..n].copy_from_slice(&v[pos.min(v.len())..pos.min(v.len()) + n]);
@@ -232,12 +245,15 @@ impl FileOps for UsbFile {
     fn write_at(&self, _pos: usize, _src: &[u8]) -> Result<usize, i64> {
         Err(-EINVAL)
     }
-    /// Linux の usbdev_poll: 終わった転送がなければ何もない
+    /// Linux の usbdev_poll: 終わった転送がなければ何もない。外した装置は HUP と ERR
     fn readiness(&self) -> (bool, bool, bool) {
         (false, false, false)
     }
+    fn mask_readiness(&self) -> bool {
+        true
+    }
     fn poll_mask(&self) -> Option<u32> {
-        Some(0)
+        Some(if dev(self.b, self.d).is_some() { 0 } else { crate::file::POLLHUP | crate::file::POLLERR })
     }
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
         Some(self.do_ioctl(req, arg))

@@ -183,7 +183,7 @@ fn bus(b: u8) -> Option<&'static Bus> {
 }
 
 fn dev(x: D) -> Option<&'static UsbDev> {
-    bus(x.b)?.devs.get(x.d as usize)
+    bus(x.b)?.devs.get(x.d as usize)?.as_ref()
 }
 
 fn u16at(b: &[u8], o: usize) -> u16 {
@@ -254,7 +254,7 @@ fn name(x: D) -> Option<String> {
 fn parent_dev(x: D) -> Option<D> {
     let p = dev(x)?.ports();
     let up = p.get(..p.len().checked_sub(1)?)?;
-    let d = bus(x.b)?.devs.iter().position(|o| o.ports() == up)?;
+    let d = bus(x.b)?.devs.iter().position(|o| o.as_ref().is_some_and(|o| o.ports() == up))?;
     Some(D { b: x.b, d: d as u8, i: DEV })
 }
 
@@ -285,7 +285,7 @@ fn up(x: D) -> Option<String> {
 /// みなの装置と口
 fn all() -> impl Iterator<Item = D> {
     buses().iter().enumerate().flat_map(|(b, bu)| {
-        bu.devs.iter().enumerate().flat_map(move |(d, u)| {
+        bu.devs.iter().enumerate().filter_map(|(d, u)| Some((d, u.as_ref()?))).flat_map(move |(d, u)| {
             let x = D { b: b as u8, d: d as u8, i: DEV };
             core::iter::once(x).chain((0..intfs(u).len()).map(move |i| D { i: i as u8, ..x }))
         })
@@ -352,7 +352,7 @@ fn port_file_visible(x: D, f: usize) -> bool {
 fn port_dev(x: D, m: u8) -> Option<D> {
     let mut want = dev(x)?.ports();
     want.push(m);
-    let d = bus(x.b)?.devs.iter().position(|o| o.ports() == want)?;
+    let d = bus(x.b)?.devs.iter().position(|o| o.as_ref().is_some_and(|o| o.ports() == want))?;
     Some(D { b: x.b, d: d as u8, i: DEV })
 }
 

@@ -129,10 +129,13 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   CLAIMINTERFACE と RELEASEINTERFACE (/sys の口のドライバが usbfs に。閉じたら放す)、DROP_PRIVILEGES。
   USB 2 のハブ (Linux の drivers/usb/core/hub.c): hub descriptor を読んで slot をハブにし、ポートに電源を入れて、
   上の段から順に、つながったポートをリセットして数える (slot context の Route String と、HS のハブの下の LS と FS
-  の装置は TT。devnum は Linux と同じ順。QEMU はポートが 1 つしか空いていないとハブを足す)。
-  まだ: USB 3 のハブの下の装置、つないだり外したり (ハブの割り込みも)、Consumer のキー (音の大きさなど)、
-  ジョイスティックとペン、LED をつける出力、キーのくり返し、HID でない USB の装置 (ストレージなど)、usbfs の転送
-  (CONTROL、BULK、SUBMITURB など: libusb で装置と話すもの) とドライバを外す DISCONNECT (EOPNOTSUPP)
+  の装置は TT。devnum は Linux と同じ順。QEMU はポートが 1 つしか空いていないとハブを足す)。つないだり外したり
+  (Linux の hub_wq: kthread の usb-hub が、ルートのポートの Port Status Change とハブの状態の変化の端点で知る): 外れた
+  装置とその下を消し (evdev と /dev/bus/usb の開いている fd は ENODEV、poll は POLLHUP と POLLERR)、つながった装置を
+  数える。devnum は Linux の choose_devnum、inputN は通し番号、eventN は空いているいちばん小さい番号。
+  まだ: USB 3 のハブの下の装置、Consumer のキー (音の大きさなど)、ジョイスティックとペン、LED をつける出力、
+  キーのくり返し、HID でない USB の装置 (ストレージなど)、usbfs の転送 (CONTROL、BULK、SUBMITURB など: libusb で
+  装置と話すもの) とドライバを外す DISCONNECT (EOPNOTSUPP)
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
@@ -145,7 +148,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   「まだ」と urbnum のほか同じ (usb.c は装置を数えおわるまで待つ。sysclass.c は待たないので、手本の Linux では足りない
   ことがある)。ハブの下は `-device qemu-xhci,id=xhci -device usb-hub,bus=xhci.0,port=1 -device
   usb-kbd,bus=xhci.0,port=1.1 -device usb-mouse,bus=xhci.0,port=1.2 -device usb-tablet,bus=xhci.0,port=2` で、usb.c と
-  evdev.c が同じ (urbnum のほか)。
+  evdev.c が同じ (urbnum のほか)。つないだり外したりは test/usbplug.py (test/usbplug.c を手本の Linux と aios で
+  同時に動かし、それぞれの用意ができたら QEMU のモニタに device_del と device_add を送る) で、ルートのポート、ハブの
+  ポート、ハブごとが同じ。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、MSI-X の msi_irqs/ と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。
