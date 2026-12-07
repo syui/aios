@@ -84,12 +84,20 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
   INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。まだ: MSI-X、いくつものキュー、Flush と FUA、/dev/nvme0 と
   /sys/class/nvme
+- xHCI と USB の HID (kernel/src/xhci.rs と usbhid.rs、Linux の drivers/usb/host/xhci*.c と drivers/hid/): class 0c:03:30 の
+  装置 (UEFI の機械や UTM のキーボードとマウス)。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
+  リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
+  (/dev/input/eventN。名前は「メーカー 製品」、id は BUS_USB と bcdHID)。キー (MSC_SCAN をつけて)、ボタン、相対と絶対の軸、
+  ホイール (REL_WHEEL と REL_WHEEL_HI_RES)、LED。割り込みは INTx。まだ: ハブの下の装置、つないだり外したり、Consumer の
+  キー (音の大きさなど)、ジョイスティックとペン、LED をつける出力、キーのくり返し、HID でない USB の装置 (ストレージなど)
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)。virtio-pci の装置の /sys は virtio-mmio の形のまま (画面の DRM の
   親の名前も)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
   `AIOS_DISK_BUS=nvme` (QEMU の -device nvme。bin/run.sh、test/vm.py、test/acpi-boot.sh) で、DTB と ACPI の両方で
-  ext4 のルートと ctests まで。test/pci.c
+  ext4 のルートと ctests まで。USB は `AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet'`
+  と modprobe usbhid で、test/evdev.c (装置の一覧と、`evdev read SEC` で QEMU のモニタの sendkey や mouse_move のイベント) が
+  手本の Linux (`test/linux-vm.sh rootexec` に同じ LINUX_QEMU_ARGS) と同じ。DTB と ACPI の両方で。test/pci.c
   (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、DTB と ACPI の
   両方で手本の Linux と同じ (aios が見せていない of_node・driver・firmware_node のリンクのほか)。QEMU に装置を足すのは
   AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)

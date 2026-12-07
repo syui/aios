@@ -511,7 +511,7 @@ fn main() {
     });
     let inputs = input::Inputs::open();
     if inputs.is_empty() {
-        eprintln!("aiwm: no /dev/input/event* (sudo modprobe virtio_input)");
+        eprintln!("aiwm: no /dev/input/event* (sudo modprobe virtio_input, or usbhid for USB)");
     }
     let config = load_config();
     let (dir, listen) = open_socket().unwrap_or_else(|e| {

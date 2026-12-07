@@ -115,6 +115,7 @@ mod vfs;
 mod virtio;
 mod gpu;
 mod input;
+mod usbhid;
 mod sound;
 mod module;
 mod virtio_blk;
@@ -123,6 +124,7 @@ mod virtio_rng;
 mod vdso;
 mod vm;
 mod why;
+mod xhci;
 mod whylog;
 
 use core::panic::PanicInfo;

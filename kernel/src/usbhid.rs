@@ -1,0 +1,432 @@
+// USB の HID (Linux の drivers/hid/hid-core.c の report descriptor を読むところと、hid-input.c の evdev へのつなぎかた):
+// xhci.rs が見つけた HID の口 (interface) の report descriptor を読んで、入力の report の中の欄 (field) とその使いかた
+// (usage) を知り、Linux の hidinput_configure_usage と同じ決まりで evdev のできごと (キー、ボタン、相対と絶対の軸) に
+// あてる。report が来るたびに欄を切り出し、変わったものだけを input.rs へ (Linux の hidinput_hid_event と input の芯の
+// 決まり: キーは変わったときだけ、その前に MSC_SCAN、相対の軸は 0 でないときだけ、絶対の軸は変わったときだけ、ホイールは
+// 120 の細かさのものも)。あてるのは Keyboard (0x07)、Button (0x09)、Generic Desktop の X、Y、Z、Rx、Ry、Rz、Slider、
+// Dial、Wheel、出力の LED (0x08)
+//
+// まだ: Consumer (音の大きさなどのキー)、ジョイスティックとゲームパッドの決まり、デジタイザ (ペンとタッチ)、ハットスイッチ、
+// 出力の report (LED をつける)、キーのくり返し (EV_REP の soft repeat)
+use alloc::vec::Vec;
+
+pub const EV_SYN: u16 = 0x00;
+pub const EV_KEY: u16 = 0x01;
+pub const EV_REL: u16 = 0x02;
+pub const EV_ABS: u16 = 0x03;
+pub const EV_MSC: u16 = 0x04;
+pub const EV_LED: u16 = 0x11;
+pub const EV_REP: u16 = 0x14;
+const MSC_SCAN: u16 = 0x04;
+const REL_WHEEL: u16 = 0x08;
+const REL_WHEEL_HI_RES: u16 = 0x0b;
+const KEY_UNKNOWN: u16 = 240;
+const BTN_MISC: u16 = 0x100;
+const BTN_MOUSE: u16 = 0x110;
+/// それぞれの種類のビットの数の上限 (Linux の KEY_MAX、REL_MAX、ABS_MAX、MSC_MAX、LED_MAX)
+const KEY_MAX: u16 = 0x2ff;
+const REL_MAX: u16 = 0x0f;
+const ABS_MAX: u16 = 0x3f;
+const LED_MAX: u16 = 0x0f;
+
+const PAGE_GD: u32 = 0x01;
+const PAGE_KEYBOARD: u32 = 0x07;
+const PAGE_LED: u32 = 0x08;
+const PAGE_BUTTON: u32 = 0x09;
+const GD_POINTER: u32 = 0x0001_0001;
+const GD_MOUSE: u32 = 0x0001_0002;
+
+/// main item の flags
+const MAIN_CONSTANT: u32 = 1 << 0;
+const MAIN_VARIABLE: u32 = 1 << 1;
+const MAIN_RELATIVE: u32 = 1 << 2;
+
+/// HID の usage (Keyboard の page) から evdev のキーの番号 (Linux の hid-input.c の hid_keyboard。0 はなし)
+const UNK: u8 = KEY_UNKNOWN as u8;
+#[rustfmt::skip]
+static HID_KEYBOARD: [u8; 256] = [
+      0,  0,  0,  0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38,
+     50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,  2,  3,
+      4,  5,  6,  7,  8,  9, 10, 11, 28,  1, 14, 15, 57, 12, 13, 26,
+     27, 43, 43, 39, 40, 41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64,
+     65, 66, 67, 68, 87, 88, 99, 70,119,110,102,104,111,107,109,106,
+    105,108,103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,
+     72, 73, 82, 83, 86,127,116,117,183,184,185,186,187,188,189,190,
+    191,192,193,194,134,138,130,132,128,129,131,137,133,135,136,113,
+    115,114,UNK,UNK,UNK,121,UNK, 89, 93,124, 92, 94, 95,UNK,UNK,UNK,
+    122,123, 90, 91, 85,UNK,UNK,UNK,UNK,UNK,UNK,UNK,111,UNK,UNK,UNK,
+    UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,
+    UNK,UNK,UNK,UNK,UNK,UNK,179,180,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,
+    UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,
+    UNK,UNK,UNK,UNK,UNK,UNK,UNK,UNK,111,UNK,UNK,UNK,UNK,UNK,UNK,UNK,
+     29, 42, 56,125, 97, 54,100,126,164,166,165,163,161,115,114,113,
+    150,158,159,128,136,177,178,176,142,152,173,140,UNK,UNK,UNK,UNK,
+];
+
+/// report の中の 1 つの欄 (Input の main item ひとつ)
+struct Field {
+    id: u8,
+    /// report のはじめ (ID のバイトのあと) からのビットの位置
+    offset: u32,
+    size: u32,
+    count: u32,
+    flags: u32,
+    lmin: i32,
+    lmax: i32,
+    /// usage (page << 16 | id)。Variable なら値ごと、Array なら lmin からの番号ごと
+    usages: Vec<u32>,
+    /// evdev のあて先 (usages と同じ並び。種類 0 はあてない)
+    map: Vec<(u16, u16)>,
+    /// 前の値 (Variable は値ごと、Array は届いた番号)
+    old: Vec<i32>,
+}
+
+/// 1 つの HID の口: 欄と、evdev に見せる能力
+pub struct Report {
+    fields: Vec<Field>,
+    /// report の ID を使うか (使うなら report のはじめの 1 バイト)
+    ids: bool,
+    /// 種類ごとのビット (evdev の EVIOCGBIT): 種類 0 はどの種類があるか
+    pub bits: [Vec<u8>; 0x20],
+    /// 絶対の軸 (番号、min、max)
+    pub abs: Vec<(u16, i32, i32)>,
+    /// ホイールの 120 にたりないぶん (Linux の wheel_accumulated)
+    wheel: i32,
+}
+
+/// HID の short item の中身 (符号なし)
+fn udata(d: &[u8]) -> u32 {
+    d.iter().rev().fold(0u32, |a, &b| a << 8 | b as u32)
+}
+
+/// 符号つき (Linux の item_sdata)
+fn sdata(d: &[u8]) -> i32 {
+    match d.len() {
+        1 => d[0] as i8 as i32,
+        2 => i16::from_le_bytes([d[0], d[1]]) as i32,
+        4 => i32::from_le_bytes([d[0], d[1], d[2], d[3]]),
+        _ => 0,
+    }
+}
+
+fn set(bits: &mut Vec<u8>, n: u16) -> bool {
+    let (i, b) = (n as usize / 8, 1u8 << (n % 8));
+    if bits.len() <= i {
+        bits.resize(i + 1, 0);
+    }
+    let was = bits[i] & b != 0;
+    bits[i] |= b;
+    was
+}
+
+fn test(bits: &[u8], n: u16) -> bool {
+    bits.get(n as usize / 8).is_some_and(|b| b & (1 << (n % 8)) != 0)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Globals {
+    page: u32,
+    lmin: i32,
+    lmax: i32,
+    size: u32,
+    count: u32,
+    id: u8,
+}
+
+/// report descriptor を読む (Linux の hid_open_report と hid_parser_*)。evdev にあてられるものがなければ None
+pub fn parse(desc: &[u8]) -> Option<Report> {
+    let mut g = Globals::default();
+    let mut stack: Vec<Globals> = Vec::new();
+    // local の usage (値と、4 バイトで page もふくむか)
+    let (mut usages, mut umin, mut umax): (Vec<(u32, bool)>, Option<(u32, bool)>, Option<(u32, bool)>) = (Vec::new(), None, None);
+    // 開いている collection (種類と usage。欄の application と physical は、いちばん内の Application と Physical のもの)
+    let mut colls: Vec<(u8, u32)> = Vec::new();
+    // report の種類 (Input、Output) と ID ごとの次のビットの位置 (Linux の hid_report の size: 種類ごとに別)
+    let mut next: Vec<(u8, u8, u32)> = Vec::new();
+    let mut r = Report { fields: Vec::new(), ids: false, bits: Default::default(), abs: Vec::new(), wheel: 0 };
+    let mut leds: Vec<u32> = Vec::new();
+    let mut i = 0;
+    while i < desc.len() {
+        let b = desc[i];
+        if b == 0xfe {
+            // long item: とばす
+            let n = *desc.get(i + 1)? as usize;
+            i += 3 + n;
+            continue;
+        }
+        let n = [0, 1, 2, 4][(b & 3) as usize];
+        let d = desc.get(i + 1..i + 1 + n)?;
+        i += 1 + n;
+        let (tag, typ) = (b >> 4, (b >> 2) & 3);
+        // 2 バイトまでの usage は、main item のときの usage page をつける
+        let full = |(u, ext): (u32, bool), page: u32| if ext { u } else { page << 16 | (u & 0xffff) };
+        match (typ, tag) {
+            // Main: Input、Output、Collection、End Collection (Feature は数えない)
+            (0, 8) | (0, 9) => {
+                let flags = udata(d);
+                let list: Vec<u32> = if !usages.is_empty() {
+                    usages.iter().map(|&u| full(u, g.page)).collect()
+                } else if let (Some(a), Some(z)) = (umin, umax) {
+                    let (a, z) = (full(a, g.page), full(z, g.page));
+                    (a..=z.min(a + 0xffff)).collect()
+                } else {
+                    Vec::new()
+                };
+                let slot = match next.iter_mut().find(|e| e.0 == tag && e.1 == g.id) {
+                    Some(e) => e,
+                    None => {
+                        next.push((tag, g.id, 0));
+                        next.last_mut().unwrap()
+                    }
+                };
+                let offset = slot.2;
+                slot.2 += g.size * g.count;
+                if tag == 9 {
+                    // 出力の LED (EV_LED)
+                    leds.extend(list.iter().filter(|u| *u >> 16 == PAGE_LED));
+                } else if flags & MAIN_CONSTANT == 0 && !list.is_empty() && g.size > 0 && g.size <= 32 && g.count > 0 {
+                    let app = colls.iter().rev().find(|c| c.0 == 1).map_or(0, |c| c.1);
+                    let phys = colls.iter().rev().find(|c| c.0 == 0).map_or(0, |c| c.1);
+                    let mut f = Field {
+                        id: g.id,
+                        offset,
+                        size: g.size,
+                        count: g.count,
+                        flags,
+                        lmin: g.lmin,
+                        lmax: g.lmax,
+                        usages: list,
+                        map: Vec::new(),
+                        old: Vec::new(),
+                    };
+                    if flags & MAIN_VARIABLE != 0 {
+                        // 値ごとの usage (足りなければ最後のものをくりかえす: Linux の hid_add_field)
+                        let last = *f.usages.last().unwrap();
+                        f.usages.resize(f.count as usize, last);
+                    }
+                    f.old = alloc::vec![0; f.count as usize];
+                    f.map = f.usages.iter().map(|&u| configure(&mut r, u, flags, app, phys, g.lmin, g.lmax)).collect();
+                    r.fields.push(f);
+                }
+                usages.clear();
+                umin = None;
+                umax = None;
+            }
+            (0, 10) => {
+                let u = usages.first().or(umin.as_ref()).map_or(0, |&u| full(u, g.page));
+                colls.push((udata(d) as u8, u));
+                usages.clear();
+                umin = None;
+                umax = None;
+            }
+            (0, 12) => {
+                colls.pop();
+            }
+            (0, _) => {
+                usages.clear();
+                umin = None;
+                umax = None;
+            }
+            // Global
+            (1, 0) => g.page = udata(d),
+            (1, 1) => g.lmin = sdata(d),
+            (1, 2) => g.lmax = if g.lmin < 0 { sdata(d) } else { udata(d) as i32 },
+            (1, 7) => g.size = udata(d),
+            (1, 8) => {
+                g.id = udata(d) as u8;
+                r.ids = true;
+            }
+            (1, 9) => g.count = udata(d),
+            (1, 10) => stack.push(g),
+            (1, 11) => g = stack.pop().unwrap_or(g),
+            // Local
+            (2, 0) => usages.push((udata(d), n == 4)),
+            (2, 1) => umin = Some((udata(d), n == 4)),
+            (2, 2) => umax = Some((udata(d), n == 4)),
+            _ => {}
+        }
+    }
+    // LED (Linux の hidinput_configure_usage の HID_UP_LED)
+    for u in leds {
+        let code = match u & 0xffff {
+            0x01..=0x05 => (u & 0xffff) as u16 - 1,
+            0x27 => 5,
+            0x4c => 6,
+            0x09 => 7,
+            0x4b => 8,
+            0x19 => 9,
+            0x4d => 10,
+            _ => continue,
+        };
+        if code <= LED_MAX && !set(&mut r.bits[EV_LED as usize], code) {
+            set(&mut r.bits[0], EV_LED);
+        }
+    }
+    if r.bits[0].is_empty() {
+        return None;
+    }
+    // input の芯がいつもつけるもの (Linux の input_register_device: EV_SYN、KEY_RESERVED は消す)
+    set(&mut r.bits[0], EV_SYN);
+    if let Some(b) = r.bits[EV_KEY as usize].first_mut() {
+        *b &= !1;
+    }
+    Some(r)
+}
+
+/// 1 つの usage を evdev のものにあてる (Linux の hidinput_configure_usage のうちのいくつか)。あてなければ (0, 0)
+fn configure(r: &mut Report, u: u32, flags: u32, app: u32, phys: u32, lmin: i32, lmax: i32) -> (u16, u16) {
+    let id = u & 0xffff;
+    let (typ, code, max) = match u >> 16 {
+        PAGE_KEYBOARD => {
+            set(&mut r.bits[0], EV_REP);
+            if id < 256 {
+                if HID_KEYBOARD[id as usize] == 0 {
+                    return (0, 0);
+                }
+                (EV_KEY, HID_KEYBOARD[id as usize] as u16, KEY_MAX)
+            } else {
+                (EV_KEY, KEY_UNKNOWN, KEY_MAX)
+            }
+        }
+        PAGE_BUTTON => {
+            let c = (id.wrapping_sub(1) & 0xffff) as u16;
+            let base = if app == GD_MOUSE || app == GD_POINTER || phys == GD_MOUSE || phys == GD_POINTER { BTN_MOUSE } else { BTN_MISC };
+            (EV_KEY, c.wrapping_add(base), KEY_MAX)
+        }
+        PAGE_GD => match id {
+            0x30..=0x37 => {
+                if flags & MAIN_RELATIVE != 0 {
+                    (EV_REL, (id & 0xf) as u16, REL_MAX)
+                } else {
+                    (EV_ABS, (id & 0xf) as u16, ABS_MAX)
+                }
+            }
+            0x38 if flags & MAIN_RELATIVE != 0 => {
+                set(&mut r.bits[EV_REL as usize], REL_WHEEL);
+                (EV_REL, REL_WHEEL_HI_RES, REL_MAX)
+            }
+            0x38 => (EV_ABS, 8, ABS_MAX),
+            _ => return (0, 0),
+        },
+        _ => return (0, 0),
+    };
+    if code > max || set(&mut r.bits[typ as usize], code) {
+        // 同じものが前にあった (Linux の HID_STAT_DUP_DETECTED)
+        return (0, 0);
+    }
+    set(&mut r.bits[0], typ);
+    if typ == EV_ABS {
+        r.abs.push((code, lmin, lmax));
+    }
+    if typ == EV_KEY {
+        set(&mut r.bits[0], EV_MSC);
+        set(&mut r.bits[EV_MSC as usize], MSC_SCAN);
+    }
+    (typ, code)
+}
+
+/// report の bits ビット目から n ビット (小さい方から)
+fn extract(data: &[u8], bit: u32, n: u32) -> u32 {
+    let mut v: u64 = 0;
+    let first = (bit / 8) as usize;
+    for k in 0..((bit % 8 + n).div_ceil(8) as usize).min(5) {
+        v |= (*data.get(first + k).unwrap_or(&0) as u64) << (8 * k);
+    }
+    ((v >> (bit % 8)) & ((1u64 << n) - 1)) as u32
+}
+
+fn value(f: &Field, raw: u32) -> i32 {
+    if f.lmin < 0 && f.size < 32 {
+        // 符号をのばす
+        let s = 32 - f.size;
+        ((raw << s) as i32) >> s
+    } else {
+        raw as i32
+    }
+}
+
+/// 届いた report から evdev のできごと (種類、番号、値) を作る (Linux の hid_input_report と hidinput_hid_event)。
+/// keys は evdev のいまのキーの様子 (変わったときだけ出す)、abs はいまの軸の値
+pub fn process(r: &mut Report, data: &[u8], keys: &mut Vec<u8>, absv: &mut [i32; 64], out: &mut Vec<(u16, u16, i32)>) {
+    let (id, body) = if r.ids {
+        match data.split_first() {
+            Some((&id, b)) => (id, b),
+            None => return,
+        }
+    } else {
+        (0, data)
+    };
+    let mut wheel = r.wheel;
+    let mut emit = |typ: u16, code: u16, v: i32, scan: u32, out: &mut Vec<(u16, u16, i32)>| match typ {
+        EV_KEY => {
+            if code == 0 || test(keys, code) == (v != 0) {
+                return;
+            }
+            out.push((EV_MSC, MSC_SCAN, scan as i32));
+            out.push((EV_KEY, code, (v != 0) as i32));
+            if v != 0 {
+                set(keys, code);
+            } else if let Some(b) = keys.get_mut(code as usize / 8) {
+                *b &= !(1 << (code % 8));
+            }
+        }
+        EV_REL if code == REL_WHEEL_HI_RES => {
+            if v == 0 {
+                return;
+            }
+            let hi = v * 120;
+            wheel += hi;
+            let lo = wheel / 120;
+            wheel -= lo * 120;
+            if lo != 0 {
+                out.push((EV_REL, REL_WHEEL, lo));
+            }
+            out.push((EV_REL, REL_WHEEL_HI_RES, hi));
+        }
+        EV_REL => {
+            if v != 0 {
+                out.push((EV_REL, code, v));
+            }
+        }
+        EV_ABS => {
+            let a = &mut absv[code as usize & 63];
+            if *a != v {
+                *a = v;
+                out.push((EV_ABS, code, v));
+            }
+        }
+        _ => {}
+    };
+    for f in r.fields.iter_mut().filter(|f| f.id == id) {
+        if f.offset + f.size * f.count > body.len() as u32 * 8 {
+            continue;
+        }
+        let vals: Vec<i32> = (0..f.count).map(|k| value(f, extract(body, f.offset + k * f.size, f.size))).collect();
+        if f.flags & MAIN_VARIABLE != 0 {
+            for (k, &v) in vals.iter().enumerate() {
+                let (typ, code) = f.map[k];
+                emit(typ, code, v, f.usages[k], out);
+            }
+        } else {
+            // Array: 消えたものを離し、新しいものを押す (Linux の hid_input_array_field)
+            let ok = |v: i32| v >= f.lmin && v <= f.lmax && ((v - f.lmin) as usize) < f.usages.len();
+            // ErrorRollOver (押されたキーが多すぎる) の report は捨てる
+            if vals.iter().any(|&v| ok(v) && f.usages[(v - f.lmin) as usize] == PAGE_KEYBOARD << 16 | 1) {
+                continue;
+            }
+            for k in 0..f.count as usize {
+                let (o, n) = (f.old[k], vals[k]);
+                if ok(o) && !vals.contains(&o) {
+                    let (typ, code) = f.map[(o - f.lmin) as usize];
+                    emit(typ, code, 0, f.usages[(o - f.lmin) as usize], out);
+                }
+                if ok(n) && !f.old.contains(&n) {
+                    let (typ, code) = f.map[(n - f.lmin) as usize];
+                    emit(typ, code, 1, f.usages[(n - f.lmin) as usize], out);
+                }
+            }
+        }
+        f.old = vals;
+    }
+    r.wheel = wheel;
+}

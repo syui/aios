@@ -1,4 +1,4 @@
-// モジュール: カーネルに入っているが、起動しただけでは動かさないドライバ (画面、キーボードやマウス、音)
+// モジュール: カーネルに入っているが、起動しただけでは動かさないドライバ (画面、キーボードやマウス (virtio と USB)、音)
 //
 // aios のカーネルはあとから中身を読み込めないので、ドライバはぜんぶ中に入っていて、
 // modprobe (finit_module) で起こす。/usr/lib/modules/NAME.ko (unix パッケージ) は
@@ -15,10 +15,11 @@ struct Module {
     loaded: bool,
 }
 
-static MODULES: Bkl<[Module; 3]> = Bkl::new([
+static MODULES: Bkl<[Module; 4]> = Bkl::new([
     Module { name: "virtio_gpu", init: crate::gpu::init, loaded: false },
     Module { name: "virtio_input", init: input_init, loaded: false },
     Module { name: "virtio_snd", init: crate::sound::init, loaded: false },
+    Module { name: "usbhid", init: crate::xhci::init, loaded: false },
 ]);
 
 fn input_init() -> bool {
@@ -27,7 +28,7 @@ fn input_init() -> bool {
 }
 
 #[track_caller]
-fn modules() -> &'static mut [Module; 3] {
+fn modules() -> &'static mut [Module; 4] {
     MODULES.get()
 }
 
@@ -56,7 +57,11 @@ pub fn load(image: &[u8]) -> Result<i64, i64> {
         return Err(-EEXIST);
     }
     if !(m.init)() {
-        println!("module {}: no device (virtio:{})", name, crate::virtio::list());
+        if name.starts_with("virtio") {
+            println!("module {}: no device (virtio:{})", name, crate::virtio::list());
+        } else {
+            println!("module {}: no device", name);
+        }
         return Err(-ENODEV);
     }
     m.loaded = true;

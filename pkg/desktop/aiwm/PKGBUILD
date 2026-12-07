@@ -1,7 +1,7 @@
 # aiwm: aios のデスクトップ。タイル型の Wayland コンポジタ (sway の小さな親戚) と、それに要るもの (aiterm、aifont)
 #   このリポジトリの desktop/ から。前のまとめのパッケージ desktop と aisplash は、これにまとめた (replaces で
 #   ap -Syu のときに入れかわる。provides=desktop なので ap -S desktop でもこれが入る)
-#   aipkg -S aiwm して再起動すると、画面 (virtio_gpu) とキーボードやマウス (virtio_input)、音 (virtio_snd) の
+#   aipkg -S aiwm して再起動すると、画面 (virtio_gpu) とキーボードやマウス (virtio_input と、USB のもの usbhid)、音 (virtio_snd) の
 #   モジュールが起きる (/etc/modules-load.d/aiwm.conf)。窓は AIOS_DISPLAY=1 ./bin/run.sh
 #   設定は /etc/aiwm/config (~/.config/aiwm/config があればそちら)。aiwm で始め、$mod+Return で端末、$mod+Shift+e で終わる
 #   起動のときに画面に出すには sudo systemctl enable aiwm (aiwm.service、User=ai)
@@ -46,6 +46,7 @@ package() {
 virtio_gpu
 virtio_input
 virtio_snd
+usbhid
 CONF
   chmod 644 "$pkgdir/etc/modules-load.d/aiwm.conf"
 }

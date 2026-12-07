@@ -1,8 +1,9 @@
-// virtio-input (キーボード、タブレット = 絶対座標のマウス) を Linux の evdev と同じ形で見せる
+// キーボードやマウス (virtio-input と、xhci.rs の USB の HID) を Linux の evdev と同じ形で見せる
 //   /dev/input/eventN (char 13, 64 + N)。読むと struct input_event (24 バイト) が並ぶ
 //   ioctl: EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGABS
-// 装置は 8 バイトのイベント (type, code, value) を eventq に書いてくる。割り込みで受けて、
-// 時刻をつけて溜め、読む人と poll している人を起こす
+// virtio の装置は 8 バイトのイベント (type, code, value) を eventq に書いてくる。割り込みで受けて、
+// 時刻をつけて溜め、読む人と poll している人を起こす。USB の HID は xhci.rs が report を usbhid.rs で
+// イベントにして report で渡す (Linux の input_event と input_sync)
 use crate::cell::Bkl;
 use crate::memlayout::{v2p, PGSIZE};
 use crate::proc;
@@ -22,13 +23,37 @@ const CFG_ID_DEVIDS: u8 = 0x03;
 const CFG_EV_BITS: u8 = 0x11;
 const CFG_ABS_INFO: u8 = 0x12;
 
+/// /dev/input/eventN の数の上限 (Linux の EVDEV_MINORS)
+const MAX: usize = 32;
+
+/// どこから来るか
+enum Src {
+    Virtio { mmio: Mmio, q: Queue, bufs: *mut u8 },
+    Usb(Caps),
+}
+
+/// virtio でない装置の能力 (Linux の input_dev の id と evbit、keybit などと absinfo)
+pub struct Caps {
+    /// bustype, vendor, product, version
+    pub id: [u16; 4],
+    /// 種類ごとのビット (EVIOCGBIT): 0 はどの種類があるか
+    pub bits: [Vec<u8>; 0x20],
+    /// 絶対の軸 (番号、min、max)
+    pub abs: Vec<(u16, i32, i32)>,
+}
+
 pub struct Input {
-    mmio: Mmio,
-    q: Queue,
-    bufs: *mut u8,
+    src: Src,
     pub name: String,
     events: VecDeque<[u8; 24]>,
+    /// いま押されているキー (Linux の input_dev の key。USB の HID が変わったものだけを出すのに使う)
+    pub keys: Vec<u8>,
+    /// 絶対の軸のいまの値 (absinfo の value)
+    pub absv: [i32; 64],
 }
+
+/// 読む人が眠る channel の印 (装置の表が大きくなって動いても変わらないところ)
+static CHANS: [u8; MAX] = [0; MAX];
 
 static DEVS: Bkl<Vec<Input>> = Bkl::new(Vec::new());
 
@@ -43,22 +68,75 @@ pub fn count() -> usize {
 
 /// 読む人が眠る channel (と poll の印)
 pub fn chan(n: usize) -> usize {
-    devs().as_ptr() as usize + n * core::mem::size_of::<Input>()
+    CHANS.as_ptr() as usize + n
 }
 
-impl Input {
-    /// config の select / subsel の答え (大きさと中身)
-    fn config(&self, select: u8, subsel: u8) -> Vec<u8> {
-        self.mmio.config_w8(0, select);
-        self.mmio.config_w8(1, subsel);
-        let n = self.mmio.config8(2) as usize;
-        (0..n.min(128)).map(|i| self.mmio.config8(8 + i)).collect()
-    }
+/// virtio-input の config の select / subsel の答え (大きさと中身)
+fn config(mmio: &Mmio, select: u8, subsel: u8) -> Vec<u8> {
+    mmio.config_w8(0, select);
+    mmio.config_w8(1, subsel);
+    let n = mmio.config8(2) as usize;
+    (0..n.min(128)).map(|i| mmio.config8(8 + i)).collect()
+}
 
-    fn post(&mut self, i: usize) {
-        *self.q.desc(i) = virtio::Desc { addr: v2p(self.bufs as usize + i * 8) as u64, len: 8, flags: DESC_WRITE, next: 0 };
-        self.q.push(i as u16);
+fn post(q: &mut Queue, bufs: *mut u8, i: usize) {
+    *q.desc(i) = virtio::Desc { addr: v2p(bufs as usize + i * 8) as u64, len: 8, flags: DESC_WRITE, next: 0 };
+    q.push(i as u16);
+}
+
+/// 時刻をつけて溜める (読まれないものは古いものから捨てる)
+fn queue(d: &mut Input, ns: u64, e: &[u8]) {
+    let mut ev = [0u8; 24];
+    ev[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
+    ev[8..16].copy_from_slice(&((ns % 1_000_000_000) / 1000).to_le_bytes());
+    ev[16..24].copy_from_slice(e);
+    if d.events.len() >= KEEP {
+        d.events.pop_front();
     }
+    d.events.push_back(ev);
+}
+
+/// /dev/input/eventN を置く (Linux の evdev_connect: devtmpfs のノードと、それを開くもの)
+fn register(d: Input) -> Option<usize> {
+    let n = devs().len();
+    if n >= MAX {
+        return None;
+    }
+    println!("input: /dev/input/event{} {}", n, d.name);
+    crate::fs::add_dev(&alloc::format!("input/event{}", n), 0o666, false, 13, 64 + n as u32);
+    // Linux の register_chrdev: evdev の major 13、minor 64 から
+    crate::file::register_chrdev(13, |mi, _| (mi >= 64 && ((mi - 64) as usize) < count()).then(|| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(InputFile((mi - 64) as usize))))));
+    devs().push(d);
+    Some(n)
+}
+
+/// virtio でない装置を足す (xhci.rs の HID の口)。番号 (/dev/input/eventN の N)
+pub fn add(name: String, caps: Caps) -> Option<usize> {
+    register(Input { src: Src::Usb(caps), name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64] })
+}
+
+/// 装置 n のいまのキーと軸 (usbhid.rs が変わったものを見るのに)
+pub fn state(n: usize) -> Option<(&'static mut Vec<u8>, &'static mut [i32; 64])> {
+    devs().get_mut(n).map(|d| (&mut d.keys, &mut d.absv))
+}
+
+/// 1 つの report のイベント (種類、番号、値) を溜めて SYN_REPORT で閉じ、読む人を起こす (Linux の input_event と
+/// input_sync: なにもなければ SYN_REPORT も出さない)
+pub fn report(n: usize, evs: &[(u16, u16, i32)]) {
+    let Some(d) = devs().get_mut(n) else { return };
+    if evs.is_empty() {
+        return;
+    }
+    let ns = crate::timer::epoch_ns();
+    for &(t, c, v) in evs.iter().chain([(0, 0, 0)].iter()) {
+        let mut e = [0u8; 8];
+        e[0..2].copy_from_slice(&t.to_le_bytes());
+        e[2..4].copy_from_slice(&c.to_le_bytes());
+        e[4..8].copy_from_slice(&v.to_le_bytes());
+        queue(d, ns, &e);
+    }
+    proc::wakeup(chan(n));
+    proc::poll_wake(chan(n));
 }
 
 pub fn init() {
@@ -69,45 +147,42 @@ pub fn init() {
         let Some(bufs) = crate::kalloc::alloc() else { break };
         debug_assert!(QSIZE * 8 <= PGSIZE);
         virtio::ready(&mmio);
-        let mut d = Input { mmio, q, bufs, name: String::new(), events: VecDeque::new() };
-        d.name = String::from_utf8_lossy(&d.config(CFG_ID_NAME, 0)).trim_end_matches(['\0', ' ']).into();
+        let name = String::from_utf8_lossy(&config(&mmio, CFG_ID_NAME, 0)).trim_end_matches(['\0', ' ']).into();
+        let mut q = q;
         for i in 0..QSIZE {
-            d.post(i);
+            post(&mut q, bufs, i);
         }
-        d.q.notify(&d.mmio);
-        crate::irq::request(d.mmio.irq, |id| {
+        q.notify(&mmio);
+        let irq = mmio.irq;
+        if register(Input { src: Src::Virtio { mmio, q, bufs }, name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64] }).is_none() {
+            break;
+        }
+        crate::irq::request(irq, |id| {
             intr(id);
         });
-        println!("input: /dev/input/event{} {}", devs().len(), d.name);
-        // /dev/input/eventN (Linux の devtmpfs: 装置を見つけたものがノードを置く)
-        crate::fs::add_dev(&alloc::format!("input/event{}", devs().len()), 0o666, false, 13, 64 + devs().len() as u32);
-        // それを開くもの (Linux の register_chrdev: evdev の major 13、minor 64 から)
-        crate::file::register_chrdev(13, |mi, _| (mi >= 64 && ((mi - 64) as usize) < count()).then(|| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(InputFile((mi - 64) as usize))))));
-        devs().push(d);
     }
 }
 
 /// 割り込みの番号が input のものなら受けて true
 pub fn intr(irq: u32) -> bool {
-    let Some(n) = devs().iter().position(|d| d.mmio.irq == irq) else { return false };
+    let Some(n) = devs().iter().position(|d| matches!(&d.src, Src::Virtio { mmio, .. } if mmio.irq == irq)) else { return false };
     let d = &mut devs()[n];
-    d.mmio.ack();
     let ns = crate::timer::epoch_ns();
     let mut got = false;
-    while let Some((id, _)) = d.q.pop_used() {
-        let e = unsafe { core::slice::from_raw_parts(d.bufs.add(id as usize * 8), 8) };
-        let mut ev = [0u8; 24];
-        ev[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-        ev[8..16].copy_from_slice(&((ns % 1_000_000_000) / 1000).to_le_bytes());
-        ev[16..24].copy_from_slice(e);
-        if d.events.len() >= KEEP {
-            d.events.pop_front();
-        }
-        d.events.push_back(ev);
-        d.post(id as usize);
+    let mut evs = Vec::new();
+    let Src::Virtio { mmio, q, bufs } = &mut d.src else { return false };
+    mmio.ack();
+    while let Some((id, _)) = q.pop_used() {
+        let mut e = [0u8; 8];
+        e.copy_from_slice(unsafe { core::slice::from_raw_parts(bufs.add(id as usize * 8), 8) });
+        evs.push(e);
+        post(q, *bufs, id as usize);
         got = true;
     }
-    d.q.notify(&d.mmio);
+    q.notify(mmio);
+    for e in evs {
+        queue(d, ns, &e);
+    }
     if got {
         proc::wakeup(chan(n));
         proc::poll_wake(chan(n));
@@ -147,6 +222,7 @@ pub fn read(n: usize, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
 pub fn ioctl(n: usize, req: u64, arg: usize) -> Result<i64, i64> {
     const ENOTTY: i64 = 25;
     const EFAULT: i64 = 14;
+    const EINVAL: i64 = 22;
     let d = devs().get(n).ok_or(-19)?;
     let out = |b: &[u8]| proc::current().pt().copy_out(arg, b).ok_or(-EFAULT);
     let (dir, typ, nr, size) = ((req >> 30) & 3, (req >> 8) & 0xff, req & 0xff, ((req >> 16) & 0x3fff) as usize);
@@ -158,7 +234,10 @@ pub fn ioctl(n: usize, req: u64, arg: usize) -> Result<i64, i64> {
         0x01 => out(&0x010001u32.to_le_bytes()).map(|_| 0),
         // EVIOCGID: bustype, vendor, product, version (u16 4 つ)
         0x02 => {
-            let mut id = d.config(CFG_ID_DEVIDS, 0);
+            let mut id = match &d.src {
+                Src::Virtio { mmio, .. } => config(mmio, CFG_ID_DEVIDS, 0),
+                Src::Usb(c) => c.id.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            };
             id.resize(8, 0);
             out(&id).map(|_| 0)
         }
@@ -169,31 +248,59 @@ pub fn ioctl(n: usize, req: u64, arg: usize) -> Result<i64, i64> {
             b.truncate(size);
             out(&b).map(|_| b.len() as i64)
         }
-        // EVIOCGBIT(ev, len): ev 0 はどの種類のイベントがあるか
+        // EVIOCGBIT(ev, len): ev 0 はどの種類のイベントがあるか。種類ごとのビットの数 (Linux の EV_MAX、KEY_MAX ...) の
+        // long の数のバイトと len の小さいほうを写す (Linux の handle_eviocgbit と bits_to_user)
         0x20..=0x3f => {
             let ev = (nr - 0x20) as u8;
-            let mut bits = if ev == 0 {
-                let mut b = alloc::vec![0u8; 4];
-                for t in 1..32u8 {
-                    if !d.config(CFG_EV_BITS, t).is_empty() {
-                        b[t as usize / 8] |= 1 << (t % 8);
-                    }
-                }
-                // EV_SYN はいつも
-                b[0] |= 1;
-                b
-            } else {
-                d.config(CFG_EV_BITS, ev)
+            let max: usize = match ev {
+                0 => 0x1f,
+                1 => 0x2ff,
+                2 => 0x0f,
+                3 => 0x3f,
+                4 => 0x07,
+                0x11 => 0x0f,
+                0x12 => 0x07,
+                0x15 => 0x7f,
+                5 => 0x10,
+                _ => return Err(-EINVAL),
             };
-            bits.resize(size, 0);
-            out(&bits).map(|_| size as i64)
+            let mut bits = match &d.src {
+                Src::Virtio { mmio, .. } if ev == 0 => {
+                    let mut b = alloc::vec![0u8; 4];
+                    for t in 1..32u8 {
+                        if !config(mmio, CFG_EV_BITS, t).is_empty() {
+                            b[t as usize / 8] |= 1 << (t % 8);
+                        }
+                    }
+                    // EV_SYN はいつも
+                    b[0] |= 1;
+                    b
+                }
+                Src::Virtio { mmio, .. } => config(mmio, CFG_EV_BITS, ev),
+                Src::Usb(c) => c.bits[ev as usize].clone(),
+            };
+            let len = max.div_ceil(64) * 8;
+            bits.resize(len.min(size), 0);
+            out(&bits).map(|_| bits.len() as i64)
         }
         // EVIOCGABS(axis): value, min, max, fuzz, flat, resolution
         0x40..=0x7f if size == 24 => {
-            let a = d.config(CFG_ABS_INFO, (nr - 0x40) as u8);
-            let u = |o: usize| a.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+            let axis = (nr - 0x40) as u16;
+            let v: [u32; 6] = match &d.src {
+                Src::Virtio { mmio, .. } => {
+                    let a = config(mmio, CFG_ABS_INFO, axis as u8);
+                    let u = |o: usize| a.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+                    [0, u(0), u(4), u(8), u(12), u(16)]
+                }
+                // 軸のない装置は EINVAL (Linux: absinfo がない)
+                Src::Usb(c) if c.abs.is_empty() => return Err(-EINVAL),
+                Src::Usb(c) => {
+                    let (min, max) = c.abs.iter().find(|a| a.0 == axis).map_or((0, 0), |a| (a.1, a.2));
+                    [d.absv[axis as usize] as u32, min as u32, max as u32, 0, 0, 0]
+                }
+            };
             let mut b = [0u8; 24];
-            for (k, v) in [0, u(0), u(4), u(8), u(12), u(16)].iter().enumerate() {
+            for (k, v) in v.iter().enumerate() {
                 b[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
             out(&b).map(|_| 0)
