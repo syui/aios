@@ -6,6 +6,8 @@
 //                                       同じもの、メーカーの名前は「sysname release xhci-hcd」)
 //   .../usbN/N-0:1.0                    ルートハブの口 (hub のドライバ) と、ポートの usbN-portM (state、peer、device など)
 //   .../usbN/N-P                        ルートハブのポート P の装置 (descriptor、文字列、speed など。ドライバは usb)
+//   .../N-P/N-P.Q                       ハブ N-P のポート Q の装置 (その下は N-P.Q.R)。ハブの口 N-P:1.0 の下はポートの
+//                                       N-P-portQ (state、device など。peer はルートハブだけ)
 //   .../N-P/N-P:C.I                     装置の口 (usbhid がつかんだ HID の口なら usbhid)
 //   ep_XX                               装置 (ep_00) と口の端点 (bInterval は Linux の usb_parse_endpoint と同じになおす)
 //   .../N-P:C.I/BBBB:VVVV:PPPP.NNNN     HID の装置 (Linux の drivers/hid/hid-core.c。ドライバは hid-generic): country、
@@ -230,24 +232,44 @@ fn intf(x: D) -> Option<Intf> {
     intfs(dev(x)?).into_iter().nth(x.i as usize)
 }
 
-/// 名前 (usbN、N-P、N-P:C.I)
+/// Linux の devpath (ルートハブは 0、ハブの下は P.Q.R)
+fn devpath(u: &UsbDev) -> String {
+    let p = u.ports();
+    if p.is_empty() { "0".into() } else { p.iter().map(|q| format!("{}", q)).collect::<Vec<_>>().join(".") }
+}
+
+/// 名前 (usbN、N-P.Q、N-P.Q:C.I)
 fn name(x: D) -> Option<String> {
     let (bu, u) = (bus(x.b)?, dev(x)?);
     Some(if x.i != DEV {
-        format!("{}-{}:{}.{}", bu.num, u.port, u.cds[0][5], intf(x)?.desc[2])
+        format!("{}-{}:{}.{}", bu.num, devpath(u), u.cds[0][5], intf(x)?.desc[2])
     } else if u.port == 0 {
         format!("usb{}", bu.num)
     } else {
-        format!("{}-{}", bu.num, u.port)
+        format!("{}-{}", bu.num, devpath(u))
     })
 }
 
-/// /sys/devices からの道
+/// 上の装置 (ハブかルートハブ。ルートハブは None)
+fn parent_dev(x: D) -> Option<D> {
+    let p = dev(x)?.ports();
+    let up = p.get(..p.len().checked_sub(1)?)?;
+    let d = bus(x.b)?.devs.iter().position(|o| o.ports() == up)?;
+    Some(D { b: x.b, d: d as u8, i: DEV })
+}
+
+/// /sys/devices からの道 (ルートハブ、ハブを上から、装置、口)
 fn path(x: D) -> Option<String> {
     let bu = bus(x.b)?;
+    let mut up = Vec::new();
+    let mut y = D { i: DEV, ..x };
+    while let Some(p) = parent_dev(y) {
+        up.push(y);
+        y = p;
+    }
     let mut p = format!("{}/usb{}", crate::pci::path(bu.pci), bu.num);
-    if dev(x)?.port != 0 {
-        p = format!("{}/{}", p, name(D { i: DEV, ..x })?);
+    for y in up.into_iter().rev() {
+        p = format!("{}/{}", p, name(y)?);
     }
     if x.i != DEV {
         p = format!("{}/{}", p, name(x)?);
@@ -270,16 +292,20 @@ fn all() -> impl Iterator<Item = D> {
     })
 }
 
-/// 口をつかんでいるドライバ (DRIVERS の番号: ルートハブは hub、usbhid がつかんだ HID の口は usbhid、usbfs.rs が
-/// つかんだ口は usbfs)
+/// 口をつかんでいるドライバ (DRIVERS の番号: ルートハブとハブの口 (class 9) は hub、usbhid がつかんだ HID の口は
+/// usbhid、usbfs.rs がつかんだ口は usbfs)
 fn intf_driver(x: D) -> Option<u8> {
     let u = dev(x)?;
     if u.port == 0 {
         return Some(0);
     }
-    let n = intf(x)?.desc[2];
+    let i = intf(x)?;
+    let n = i.desc[2];
     if crate::usbfs::claimed(x.b, x.d, n) {
         return Some(2);
+    }
+    if i.desc[5] == 9 {
+        return Some(0);
     }
     u.hids.iter().any(|h| h.iface == n).then_some(3)
 }
@@ -322,15 +348,36 @@ fn port_file_visible(x: D, f: usize) -> bool {
     PORT_FILES[f].0 != "usb3_lpm_permit" || bus(x.b).is_some_and(|b| b.ss)
 }
 
-/// ポート m につながった装置
+/// ハブ (かルートハブ) x のポート m につながった装置
 fn port_dev(x: D, m: u8) -> Option<D> {
-    let d = bus(x.b)?.devs.iter().position(|u| u.port == m && m != 0)?;
+    let mut want = dev(x)?.ports();
+    want.push(m);
+    let d = bus(x.b)?.devs.iter().position(|o| o.ports() == want)?;
     Some(D { b: x.b, d: d as u8, i: DEV })
 }
 
-/// ポートの相手 (同じコントローラのもう一つの版のルートハブの、同じ番号のポート: Linux の find_default_peer)
+/// ハブ (かルートハブ) のポートの数 (Linux の maxchild)
+fn maxchild(x: D) -> u8 {
+    match (bus(x.b), dev(x)) {
+        (Some(bu), Some(u)) if u.port == 0 => bu.ports,
+        (_, Some(u)) => u.nports,
+        _ => 0,
+    }
+}
+
+/// ポートのディレクトリの名前 (ルートハブは usbN-portM、ハブは N-P.Q-portM)
+fn port_name(x: D, m: u8) -> Option<String> {
+    let (bu, u) = (bus(x.b)?, dev(x)?);
+    Some(if u.port == 0 { format!("usb{}-port{}", bu.num, m) } else { format!("{}-port{}", name(D { i: DEV, ..x })?, m) })
+}
+
+/// ポートの相手 (ルートハブだけ: 同じコントローラのもう一つの版のルートハブの、同じ番号のポート。Linux の
+/// find_default_peer)
 fn port_peer(x: D, m: u8) -> Option<&'static Bus> {
     let bu = bus(x.b)?;
+    if dev(x)?.port != 0 {
+        return None;
+    }
     buses().iter().find(|o| o.pci == bu.pci && o.ss != bu.ss && o.ports >= m)
 }
 
@@ -419,7 +466,7 @@ fn all_hids() -> impl Iterator<Item = (D, u8)> {
 /// HID の装置の phys (Linux の usbhid_probe: usb_make_path と /inputN)
 fn hid_phys(x: D, h: u8) -> Option<String> {
     let u = dev(x)?;
-    Some(format!("usb-{}-{}/input{}", crate::pci::devs()[bus(x.b)?.pci].name(), u.port, hid(x, h)?.iface))
+    Some(format!("usb-{}-{}/input{}", crate::pci::devs()[bus(x.b)?.pci].name(), devpath(u), hid(x, h)?.iface))
 }
 
 /// HID の装置の名前 (Linux の usbhid_probe: メーカーと製品をつなぐ。入力の装置の name も同じ)
@@ -553,7 +600,7 @@ pub fn parent(u: U) -> Up {
         U::Drv(_) => Up::U(U::Drivers),
         U::DrvFile(k, _) | U::DrvLink(k, _) => Up::U(U::Drv(k)),
         U::Dir(x) if x.i != DEV => Up::U(U::Dir(D { i: DEV, ..x })),
-        U::Dir(x) if dev(x).is_some_and(|u| u.port != 0) => Up::U(U::Dir(D { d: 0, ..x })),
+        U::Dir(x) if dev(x).is_some_and(|u| u.port != 0) => Up::U(U::Dir(parent_dev(x).unwrap_or(D { d: 0, ..x }))),
         U::Dir(x) => Up::Pci(bus(x.b).map_or(0, |b| b.pci)),
         U::File(x, _) | U::Link(x, _) | U::Ep(x, _) | U::Port(x, _) => Up::U(U::Dir(x)),
         U::EpFile(x, e, _) => Up::U(U::Ep(x, e)),
@@ -578,8 +625,8 @@ pub fn link(u: U) -> Option<String> {
         U::Link(x, 0) => format!("{}bus/usb/drivers/{}", up(x)?, DRIVERS[intf_driver(x)? as usize]),
         U::Link(x, 1) => format!("{}bus/usb", up(x)?),
         U::Link(x, _) => {
-            let (bu, u) = (bus(x.b)?, dev(x)?);
-            format!("../{}-0:1.0/usb{}-port{}", bu.num, bu.num, u.port)
+            let p = D { i: 0, ..parent_dev(x)? };
+            format!("../{}/{}", name(p)?, port_name(p, *dev(x)?.ports().last()?)?)
         }
         U::PortLink(x, m, 0) => format!("../../{}", name(port_dev(x, m)?)?),
         U::PortLink(x, m, _) => {
@@ -652,12 +699,12 @@ pub fn children(u: U) -> Vec<(String, U)> {
                     v.push((n, U::Dir(y)));
                 }
             }
-            // ルートハブの下は、そのポートの装置
-            if u.port == 0
-                && let Some(bu) = bus(x.b)
-            {
-                for d in (1..bu.devs.len()).map(|d| D { d: d as u8, ..x }) {
-                    if let Some(n) = name(d) {
+            // ハブ (とルートハブ) の下は、そのポートの装置
+            if let Some(bu) = bus(x.b) {
+                for d in (0..bu.devs.len()).map(|d| D { d: d as u8, ..x }) {
+                    if parent_dev(d) == Some(x)
+                        && let Some(n) = name(d)
+                    {
                         v.push((n, U::Dir(d)));
                     }
                 }
@@ -673,10 +720,9 @@ pub fn children(u: U) -> Vec<(String, U)> {
             for (e, d) in i.eps.iter().enumerate() {
                 v.push((format!("ep_{:02x}", d[2]), U::Ep(x, e as u8)));
             }
-            if let Some(bu) = bus(x.b).filter(|_| dev(x).is_some_and(|u| u.port == 0)) {
-                for m in 1..=bu.ports {
-                    v.push((format!("usb{}-port{}", bu.num, m), U::Port(x, m)));
-                }
+            // ハブの口の下はポート
+            if intf_driver(x) == Some(0) {
+                v.extend((1..=maxchild(x)).filter_map(|m| Some((port_name(x, m)?, U::Port(x, m)))));
             }
             v.extend(intf_hids(x).into_iter().filter_map(|h| Some((hid_name(x, h)?, U::Hid(x, h)))));
         }
@@ -814,7 +860,7 @@ fn dev_file(x: D, f: &str) -> Result<Vec<u8>, i64> {
         }
         "dev" => format!("{}:{}\n", crate::usbfs::MAJOR, crate::usbfs::minor(bu, u)),
         "devnum" => format!("{}\n", u.devnum),
-        "devpath" => format!("{}\n", u.port),
+        "devpath" => format!("{}\n", devpath(u)),
         "devspec" => "(null)\n".into(),
         "idProduct" => format!("{:04x}\n", u16at(dd, 10)),
         "idVendor" => format!("{:04x}\n", u16at(dd, 8)),
@@ -822,7 +868,7 @@ fn dev_file(x: D, f: &str) -> Result<Vec<u8>, i64> {
         "manufacturer" => format!("{}\n", u.manufacturer.as_deref().unwrap_or("")),
         "product" => format!("{}\n", u.product.as_deref().unwrap_or("")),
         "serial" => format!("{}\n", u.serial.as_deref().unwrap_or("")),
-        "maxchild" => format!("{}\n", if u.port == 0 { bu.ports } else { 0 }),
+        "maxchild" => format!("{}\n", maxchild(x)),
         "quirks" => "0x0\n".into(),
         "removable" => "unknown\n".into(),
         "remove" => return Err(-EACCES),

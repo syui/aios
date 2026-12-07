@@ -295,9 +295,11 @@ impl UsbFile {
                 for (k, v) in [24, bu.num as u32, u.devnum as u32, speed(u)].into_iter().enumerate() {
                     ci[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
                 }
-                if u.port != 0 {
-                    ci[16] = 1;
-                    ci[17] = u.port;
+                // ルートハブからのポートの道 (7 段まで)
+                let ports = u.ports();
+                ci[16] = ports.len() as u8;
+                for (k, q) in ports.iter().take(7).enumerate() {
+                    ci[17 + k] = *q;
                 }
                 copy_out(arg, &ci[..size.min(24)])
             }

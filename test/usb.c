@@ -63,7 +63,8 @@ static void content(const char *p, int ind) {
   printf("\"\n");
 }
 
-// 中もたどるディレクトリの名前: HID の装置 (BBBB:VVVV:PPPP.NNNN)、端点 (ep_NN)、ハブのポート (usbN-portM)
+// 中もたどるディレクトリの名前: HID の装置 (BBBB:VVVV:PPPP.NNNN)、端点 (ep_NN)、ハブのポート (ルートハブの usbN-portM と、
+// ハブの N-P.Q-portM)
 static int deep_name(const char *n) {
   unsigned a, b, c, d;
   char e;
@@ -71,7 +72,8 @@ static int deep_name(const char *n) {
     return 1;
   if (strlen(n) == 5 && sscanf(n, "ep_%2x%c", &a, &e) == 1)
     return 1;
-  return sscanf(n, "usb%u-port%u%c", &a, &b, &e) == 2;
+  const char *p = strstr(n, "-port");
+  return p && sscanf(p, "-port%u%c", &a, &e) == 1 && (!strncmp(n, "usb", 3) || (n[0] >= '0' && n[0] <= '9'));
 }
 
 // ディレクトリの中 (ファイルは中身も。ディレクトリは名前だけ、deep_name のものと、sub が 0 より大きいあいだは中も)

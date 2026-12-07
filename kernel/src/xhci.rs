@@ -6,14 +6,17 @@
 //              scratchpad、コマンドのリング、イベントのリング (interrupter 0) を置いて走らせる
 //   数える     つながっているルートのポートをリセットし (USB 2 のもの)、Enable Slot、Address Device。装置と設定の
 //              descriptor と文字列 (メーカーと製品の名前) を読み、SET_CONFIGURATION
+//   ハブ       USB 2 のハブ (class 9) は hub descriptor を読んで slot をハブに (Configure Endpoint)、ポートに電源を入れる。
+//              上の段から順に (Linux の devnum と同じ順)、つながったポートをリセットして数える (slot context の Route
+//              String と、HS のハブの下の LS と FS の装置は TT)
 //   HID        HID の口 (class 3) の割り込みの IN の端点を Configure Endpoint で開き、SET_IDLE (0)、report descriptor を
 //              usbhid.rs で読んで /dev/input/eventN に (名前は Linux と同じ「メーカー 製品」、id は BUS_USB と bcdHID)。
 //              report の届くたびにリングに戻す
 //   割り込み   INTx (線は分けあう) と、来なかったときのためのタイマ
 //
 // 数えた装置の descriptor と文字列は、ルートハブ (USB 2 と USB 3 のバス) とともに sysusb.rs の /sys/bus/usb に (buses)。
-// モジュール usbhid (modprobe usbhid で起こす。Linux の xhci_pci と usbhid)。まだ: ハブの下の装置、つないだり外したり
-// (Port Status Change)、HID でない装置 (ストレージなど)、MSI と MSI-X、HID の端点が止まったとき (STALL) のなおし (端点 0 は
+// モジュール usbhid (modprobe usbhid で起こす。Linux の xhci_pci と usbhid)。まだ: USB 3 のハブの下の装置、つないだり
+// 外したり (Port Status Change とハブの割り込み)、HID でない装置 (ストレージなど)、MSI と MSI-X、HID の端点が止まったとき (STALL) のなおし (端点 0 は
 // Reset Endpoint でもどす)
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
@@ -88,6 +91,17 @@ const DIR_IN: u32 = 1 << 16;
 /// 完了の番号: うまくいった、短い
 const CC_SUCCESS: u32 = 1;
 const CC_SHORT: u32 = 13;
+
+// ハブのポート (USB 2.0 の 11.24.2.7: wPortStatus と wPortChange のビット、SET_FEATURE と CLEAR_FEATURE の番号)
+const PS_CONNECTION: u16 = 1 << 0;
+const PS_ENABLE: u16 = 1 << 1;
+const PS_RESET: u16 = 1 << 4;
+const PS_LOW_SPEED: u16 = 1 << 9;
+const PS_HIGH_SPEED: u16 = 1 << 10;
+const HF_PORT_RESET: u16 = 4;
+const HF_PORT_POWER: u16 = 8;
+const HF_C_PORT_CONNECTION: u16 = 16;
+const HF_C_PORT_RESET: u16 = 20;
 
 /// 1 ページのリングの TRB の数 (最後はリングの先頭へもどる Link)
 const RING_TRBS: usize = PAGE / 16;
@@ -187,7 +201,21 @@ struct Hid {
     report: crate::usbhid::Report,
 }
 
-/// USB の装置 (ルートのポートに直に)
+/// 装置のある場所 (slot context の Route String、Root Hub Port Number、速さ、TT と、ハブのポートの道)
+#[derive(Clone)]
+struct At {
+    /// ルートのポート (1 から)
+    root: u32,
+    /// Route String (ハブの段ごとに 4 ビット)
+    route: u32,
+    speed: u32,
+    /// LS と FS の装置が HS のハブの下にあるときの TT (TT Hub Slot ID | TT Port Number << 8)
+    tt: u32,
+    /// ルートのポートの下のハブのポート (上から)
+    hub: Vec<u8>,
+}
+
+/// USB の装置 (ルートのポートか、ハブのポートに)
 struct Dev {
     slot: u32,
     ep0: Ring,
@@ -195,6 +223,9 @@ struct Dev {
     hids: Vec<Hid>,
     /// 出した要求の数 (/sys の urbnum: UsbDev と分けあう)
     urbs: &'static AtomicU32,
+    at: At,
+    /// ハブならポートの数と TT Think Time
+    hub: Option<(u8, u32)>,
 }
 
 struct Hc {
@@ -214,8 +245,10 @@ struct Hc {
     ports: u32,
     protos: Vec<(u8, u32, u32)>,
     ltc: bool,
-    /// 数えた装置 (xHCI のポートの番号と /sys に見せるもの)
+    /// 数えた装置 (xHCI のルートのポートの番号と /sys に見せるもの。Linux と同じく、上の段から順に)
     found: Vec<(u32, UsbDev)>,
+    /// 下のポートをまだ見ていないハブ (devs の番号)
+    hubq: Vec<usize>,
 }
 
 static HCS: Bkl<Vec<Hc>> = Bkl::new(Vec::new());
@@ -354,6 +387,25 @@ impl Hc {
         unsafe { self.devs[d].in_ctx.add(i * self.csz) as *mut u32 }
     }
 
+    /// input の context の slot context (Context Entries は entries。ハブなら Hub、ポートの数、TT Think Time も)
+    fn slot_ctx(&self, d: usize, entries: u32) {
+        let (a, hub) = (&self.devs[d].at, self.devs[d].hub);
+        let (n, think) = hub.map_or((0, 0), |(n, t)| (n as u32, t));
+        let p = self.ctx(d, 1);
+        unsafe {
+            write_volatile(p, a.route | a.speed << 20 | (hub.is_some() as u32) << 26 | entries << 27);
+            write_volatile(p.add(1), a.root << 16 | n << 24);
+            write_volatile(p.add(2), a.tt | think << 16);
+        }
+    }
+
+    /// ハブのポートの状態 (GET_STATUS: wPortStatus と wPortChange)
+    fn port_status(&mut self, d: usize, q: u8) -> Option<(u16, u16)> {
+        self.control(d, 0xa3, 0, 0, q as u16, 4).ok()?;
+        let b = unsafe { core::slice::from_raw_parts(self.buf, 4) };
+        Some((u16::from_le_bytes([b[0], b[1]]), u16::from_le_bytes([b[2], b[3]])))
+    }
+
     /// input の context を 0 に
     fn clear_in(&self, d: usize) {
         unsafe { core::ptr::write_bytes(self.devs[d].in_ctx, 0, PAGE) };
@@ -378,6 +430,13 @@ pub fn init() -> bool {
         let Some(mut hc) = start(base, crate::pci::intx(i)) else { continue };
         for p in 1..=hc.ports {
             attach(&mut hc, p);
+        }
+        // ハブの下 (Linux の hub_wq: 上の段から順に。下のハブは hubq の後ろに足される)
+        let mut k = 0;
+        while k < hc.hubq.len() {
+            let d = hc.hubq[k];
+            hub_ports(&mut hc, d);
+            k += 1;
         }
         add_buses(&mut buses, &mut hc, i);
         if hc.devs.iter().all(|d| d.hids.is_empty()) {
@@ -492,7 +551,8 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
     let buf = crate::kalloc::alloc()?;
     println!("xhci: version {:x}, {} ports, {} slots", r32(base) >> 16, (hcs1 >> 24) & 0xff, slots);
     let (ports, ltc) = ((hcs1 >> 24) & 0xff, hcc & HCC_LTC != 0);
-    Some(Hc { op, rt, db, csz: if hcc & (1 << 2) != 0 { 64 } else { 32 }, cmd, ev, dcbaa, buf, irq, devs: Vec::new(), ports, protos, ltc, found: Vec::new() })
+    let csz = if hcc & (1 << 2) != 0 { 64 } else { 32 };
+    Some(Hc { op, rt, db, csz, cmd, ev, dcbaa, buf, irq, devs: Vec::new(), ports, protos, ltc, found: Vec::new(), hubq: Vec::new() })
 }
 
 /// ルートのポート port (1 から) に装置があれば数える (Linux の hub_port_init と usb_new_device)
@@ -522,12 +582,87 @@ fn attach(hc: &mut Hc, port: u32) {
         return;
     }
     let speed = (v >> 10) & 0xf;
-    if let Err(e) = enumerate(hc, port, speed) {
+    if let Err(e) = enumerate(hc, At { root: port, route: 0, speed, tt: 0, hub: Vec::new() }) {
         println!("xhci: port {}: {}", port, e);
     }
 }
 
-fn enumerate(hc: &mut Hc, port: u32, speed: u32) -> Result<(), &'static str> {
+/// ハブ d の下のポートの装置 (Linux の hub_event と hub_port_connect: つながっていればリセットして数える)
+fn hub_ports(hc: &mut Hc, d: usize) {
+    let Some((n, _)) = hc.devs[d].hub else { return };
+    let (up, slot) = (hc.devs[d].at.clone(), hc.devs[d].slot);
+    for q in 1..=n {
+        let Some((st, _)) = hc.port_status(d, q) else { continue };
+        if st & PS_CONNECTION == 0 {
+            continue;
+        }
+        // リセット (SET_FEATURE PORT_RESET) して、終わる (C_PORT_RESET) のを待つ
+        let _ = hc.control(d, 0x23, 3, HF_PORT_RESET, q as u16, 0);
+        let mut done = false;
+        for _ in 0..50 {
+            delay_ms(10);
+            if hc.port_status(d, q).is_some_and(|(s, c)| s & PS_RESET == 0 && c & PS_RESET != 0) {
+                done = true;
+                break;
+            }
+        }
+        let _ = hc.control(d, 0x23, 1, HF_C_PORT_RESET, q as u16, 0);
+        let _ = hc.control(d, 0x23, 1, HF_C_PORT_CONNECTION, q as u16, 0);
+        let Some((st, _)) = hc.port_status(d, q).filter(|&(s, _)| done && s & PS_ENABLE != 0) else {
+            println!("xhci: hub port {}.{}: reset failed", up.root, q);
+            continue;
+        };
+        delay_ms(10);
+        // 速さ (USB 2 のハブ: LOW_SPEED と HIGH_SPEED のビット) を xHCI の番号に
+        let speed = if st & PS_LOW_SPEED != 0 {
+            2
+        } else if st & PS_HIGH_SPEED != 0 {
+            3
+        } else {
+            1
+        };
+        // LS と FS の装置は、いちばん近い HS のハブの TT を通る
+        let tt = if up.speed == 3 && speed != 3 { slot | (q as u32) << 8 } else { up.tt };
+        let mut hub = up.hub.clone();
+        hub.push(q);
+        let at = At { root: up.root, route: up.route | (q as u32) << (4 * up.hub.len()), speed, tt, hub };
+        if let Err(e) = enumerate(hc, at) {
+            println!("xhci: hub port {}.{}: {}", up.root, q, e);
+        }
+    }
+}
+
+/// ハブ (Linux の hub_configure: USB 2 のハブ): descriptor を読み、slot をハブに (Configure Endpoint)、ポートに電源を
+/// 入れる。Route String は 5 段まで
+fn hub_init(hc: &mut Hc, d: usize) {
+    if hc.devs[d].at.hub.len() >= 5 {
+        return;
+    }
+    let Ok(hd) = hc.descriptor(d, 0xa0, 0x29, 0, 0, 71) else { return };
+    if hd[0] < 7 || hd[1] != 0x29 {
+        return;
+    }
+    let (n, chars) = (hd[2].min(15), u16::from_le_bytes([hd[3], hd[4]]));
+    let think = if hc.devs[d].at.speed == 3 { ((chars >> 5) & 3) as u32 } else { 0 };
+    hc.devs[d].hub = Some((n, think));
+    hc.clear_in(d);
+    unsafe { write_volatile(hc.ctx(d, 0).add(1), 1) };
+    hc.slot_ctx(d, 1);
+    barrier();
+    let (in_pa, slot) = (v2p(hc.devs[d].in_ctx as usize) as u64, hc.devs[d].slot);
+    if hc.command([lo(in_pa), hi(in_pa), 0, TRB_CONFIGURE_EP << 10 | slot << 24]).is_err() {
+        println!("xhci: hub: Configure Endpoint failed");
+    }
+    for q in 1..=n {
+        let _ = hc.control(d, 0x23, 3, HF_PORT_POWER, q as u16, 0);
+    }
+    // 電源が落ち着くまで (bPwrOn2PwrGood、100 ms から: Linux の hub_power_on)
+    delay_ms((hd[5] as u64 * 2).max(100));
+    hc.hubq.push(d);
+}
+
+fn enumerate(hc: &mut Hc, at: At) -> Result<(), &'static str> {
+    let (port, speed) = (at.root, at.speed);
     let e = hc.command([0, 0, 0, TRB_ENABLE_SLOT << 10]).map_err(|_| "Enable Slot failed")?;
     let slot = e[3] >> 24;
     let out = crate::kalloc::alloc().ok_or("no memory")?;
@@ -535,7 +670,7 @@ fn enumerate(hc: &mut Hc, port: u32, speed: u32) -> Result<(), &'static str> {
     let ep0 = Ring::new().ok_or("no memory")?;
     unsafe { write_volatile(hc.dcbaa.add(slot as usize), v2p(out as usize) as u64) };
     let urbs: &'static AtomicU32 = alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicU32::new(0)));
-    hc.devs.push(Dev { slot, ep0, in_ctx, hids: Vec::new(), urbs });
+    hc.devs.push(Dev { slot, ep0, in_ctx, hids: Vec::new(), urbs, at, hub: None });
     let d = hc.devs.len() - 1;
     // 端点 0 の最大のパケット (はじめの見当。Linux の usb_ep0_reinit と hub_port_init)
     let mut mps0: u32 = match speed {
@@ -546,8 +681,7 @@ fn enumerate(hc: &mut Hc, port: u32, speed: u32) -> Result<(), &'static str> {
     let w = |p: *mut u32, k: usize, v: u32| unsafe { write_volatile(p.add(k), v) };
     hc.clear_in(d);
     w(hc.ctx(d, 0), 1, 0b11);
-    w(hc.ctx(d, 1), 0, speed << 20 | 1 << 27);
-    w(hc.ctx(d, 1), 1, port << 16);
+    hc.slot_ctx(d, 1);
     let ep0_pa = hc.devs[d].ep0.pa;
     let ep0 = hc.ctx(d, 2);
     w(ep0, 1, 3 << 1 | 4 << 3 | mps0 << 16);
@@ -653,8 +787,7 @@ fn enumerate(hc: &mut Hc, port: u32, speed: u32) -> Result<(), &'static str> {
         let last = hc.devs[d].hids.iter().map(|h| h.dci).fold(dci, u32::max);
         hc.clear_in(d);
         w(hc.ctx(d, 0), 1, 1 | 1 << dci);
-        w(hc.ctx(d, 1), 0, speed << 20 | last << 27);
-        w(hc.ctx(d, 1), 1, port << 16);
+        hc.slot_ctx(d, last);
         let ep = hc.ctx(d, 1 + dci as usize);
         w(ep, 0, iv << 16);
         w(ep, 1, 3 << 1 | 7 << 3 | mps << 16);
@@ -673,8 +806,13 @@ fn enumerate(hc: &mut Hc, port: u32, speed: u32) -> Result<(), &'static str> {
         let num = HID_NUM.fetch_add(1, Ordering::Relaxed) + 1;
         sys_hids.push(UsbHid { iface, country, version: bcd, rd, input, num });
     }
+    // USB 2 のハブ (USB 3 のハブの下はまだ)
+    if dd[4] == 9 && speed <= 3 {
+        hub_init(hc, d);
+    }
     let (speed, dd, manufacturer, product, hids) = (speed as u8, core::array::from_fn(|k| dd[k]), manu, prod, sys_hids);
-    let sys = UsbDev { port: 0, devnum: 0, speed, dd, cds, bos, manufacturer, product, serial, configuration, ifnames, hids, urbs };
+    let (hub, nports) = (hc.devs[d].at.hub.clone(), hc.devs[d].hub.map_or(0, |h| h.0));
+    let sys = UsbDev { port: 0, hub, nports, devnum: 0, speed, dd, cds, bos, manufacturer, product, serial, configuration, ifnames, hids, urbs };
     hc.found.push((port, sys));
     Ok(())
 }
@@ -743,6 +881,10 @@ fn poll() {
 pub struct UsbDev {
     /// ルートハブのポート (1 から。ルートハブそのものは 0)
     pub port: u8,
+    /// その下のハブのポート (上から。ルートハブのポートに直にあれば空)
+    pub hub: Vec<u8>,
+    /// ハブならポートの数 (Linux の maxchild。ほかは 0)
+    pub nports: u8,
     /// バスの中の番号 (Linux の devnum: ルートハブが 1、数えた順に 2 から)
     pub devnum: u8,
     /// 速さ (PORTSC の Port Speed: 1 full、2 low、3 high、4 super、5 super plus)
@@ -763,6 +905,13 @@ pub struct UsbDev {
     pub hids: Vec<UsbHid>,
     /// 出した要求の数 (Linux の urbnum)
     pub urbs: &'static AtomicU32,
+}
+
+impl UsbDev {
+    /// ルートハブからの道 (ポートの番号。devpath の P.Q.R: ルートハブは空)
+    pub fn ports(&self) -> Vec<u8> {
+        if self.port == 0 { Vec::new() } else { core::iter::once(self.port).chain(self.hub.iter().copied()).collect() }
+    }
 }
 
 /// HID の口 (Linux の struct hid_device の、/sys に見せるもの)
@@ -844,6 +993,8 @@ fn root_hub(ss: bool, pci: usize, ltc: bool) -> UsbDev {
     let bos = if ss { alloc::vec![5, 15, 15, 0, 1, 10, 16, 3, if ltc { 2 } else { 0 }, 8, 0, 1, 0, 0, 0] } else { Vec::new() };
     UsbDev {
         port: 0,
+        hub: Vec::new(),
+        nports: 0,
         devnum: 1,
         speed: if ss { 4 } else { 3 },
         dd,
