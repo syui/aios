@@ -1,9 +1,12 @@
 // /sys: デバイスの様子を見せる小さなファイルシステム (Linux の sysfs の、プログラムがよく読むところだけ)
 //
-//   /sys/block/vda/{size,stat,dev,ro,removable}      ディスク全体 (psutil はここがあるものを数える)
+//   /sys/block/vda/{size,stat,dev,ro,removable,uevent,...}  ディスク全体 (psutil はここがあるものを数える)。virtio-blk なら
+//                                                    Linux と同じく .../virtioN/block/vda へのリンク (ほかはじかに)。
+//                                                    /sys/class/block と /sys/dev/block (MA:MI) もそこへのリンク
 //   /sys/block/vda/queue/{hw_sector_size,logical_block_size,physical_block_size,rotational}
-//   /sys/block/vda/vda1/{size,start,stat,dev,partition,ro}   区画
-//   /sys/class/net/{eth0,lo}/{address,mtu,operstate,carrier,ifindex,type,flags}
+//   /sys/block/vda/vda1/{size,start,stat,dev,partition,ro,uevent,...}   区画
+//   /sys/class/net/{eth0,lo}/{address,mtu,operstate,carrier,ifindex,type,flags,uevent}  .../virtioN/net/eth0 と
+//                                                    /sys/devices/virtual/net/lo へのリンク
 //   /sys/class/net/IF/statistics/{rx,tx}_{bytes,packets,errors,dropped}
 //   /sys/devices/system/cpu/{online,possible,present} と cpuN/online
 //   /sys/devices/system/cpu/vulnerabilities/*       Spectre / Meltdown などの様子 (cpuvuln.rs。Linux 7.3 と同じ 19 のファイル)
@@ -43,10 +46,36 @@ const EACCES: i64 = 13;
 const EOPNOTSUPP: i64 = 95;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 
-const DISK_FILES: [&str; 5] = ["size", "stat", "dev", "ro", "removable"];
+/// ディスクのファイル (名前、mode: Linux の disk_attrs と uevent。cache_type と serial は virtio-blk のもの: virtblk_attrs。
+/// cache_type は CONFIG_WCE を話しあわないので読むだけ)
+const DISK_FILES: [(&str, u32); 20] = [
+    ("alignment_offset", 0o444),
+    ("cache_type", 0o444),
+    ("capability", 0o444),
+    ("dev", 0o444),
+    ("discard_alignment", 0o444),
+    ("diskseq", 0o444),
+    ("events", 0o444),
+    ("events_async", 0o444),
+    ("events_poll_msecs", 0o644),
+    ("ext_range", 0o444),
+    ("hidden", 0o444),
+    ("inflight", 0o444),
+    ("partscan", 0o444),
+    ("range", 0o444),
+    ("removable", 0o444),
+    ("ro", 0o444),
+    ("serial", 0o444),
+    ("size", 0o444),
+    ("stat", 0o444),
+    ("uevent", 0o644),
+];
+/// ディスクの中の空のディレクトリ (Linux の holders と slaves: 上にのせたもの、下にあるもの)
+const DISK_DIRS: [&str; 2] = ["holders", "slaves"];
 const QUEUE_FILES: [&str; 4] = ["hw_sector_size", "logical_block_size", "physical_block_size", "rotational"];
-const PART_FILES: [&str; 6] = ["size", "start", "stat", "dev", "partition", "ro"];
-const NET_FILES: [&str; 7] = ["address", "mtu", "operstate", "carrier", "ifindex", "type", "flags"];
+/// 区画のファイル (Linux の part_attrs と uevent)
+const PART_FILES: [&str; 10] = ["alignment_offset", "dev", "discard_alignment", "inflight", "partition", "ro", "size", "start", "stat", "uevent"];
+const NET_FILES: [&str; 8] = ["address", "mtu", "operstate", "carrier", "ifindex", "type", "flags", "uevent"];
 const NET_STATS: [&str; 8] = ["rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"];
 const CPU_FILES: [&str; 3] = ["online", "possible", "present"];
 const EFI_FILES: [&str; 2] = ["fw_platform_size", "systab"];
@@ -66,6 +95,25 @@ enum Node {
     Block,
     Disk,
     DiskFile(u8),
+    /// /sys/block/NAME (装置の下のディスクへのリンク)、ディスクの中のリンク (0 device、1 subsystem) と空のディレクトリ
+    /// (DISK_DIRS)、区画の subsystem
+    BlockLink,
+    DiskLink(u8),
+    DiskSub(u8),
+    PartSubsys(u16),
+    /// /sys/class/block と /sys/dev/block、その中のリンク (区画の番号: 0 はディスク)
+    ClassBlock,
+    ClassBlockLink(u16),
+    DevBlock,
+    DevBlockLink(u16),
+    /// virtio の装置の下の block (0) と net (1)
+    VDir(u8, u8),
+    /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
+    Virtual,
+    VirtualNet,
+    /// /sys/class/net の中のリンク、インターフェースの中のリンク (0 device、1 subsystem)
+    ClassNetLink(u8),
+    NetLink(u8, u8),
     Queue,
     QueueFile(u8),
     /// 区画 (番号)
@@ -412,6 +460,68 @@ pub fn new_root() -> InodeRef {
     Rc::new(SysInode { fs: new_fs_id(), node: Node::Root })
 }
 
+/// ディスクがあるか (区画の表かディスク全体の大きさが読めたとき)
+fn has_disk() -> bool {
+    !crate::block::parts().is_empty()
+}
+
+/// ディスクがのっている virtio の装置 (virtio-blk のとき。ほかのディスクは /sys/block にじかに置く)
+fn disk_virtio() -> Option<u8> {
+    crate::block::virtio_index().map(|k| k as u8)
+}
+
+/// ディスクのディレクトリの道 (/sys から) と、その段の数: virtio-blk なら devices/.../virtioN/block/vda (Linux と同じ)、
+/// ほかは block/NAME
+fn disk_path() -> (String, usize) {
+    match disk_virtio().and_then(virtio_path) {
+        Some((p, n)) => (format!("devices/{}/block/{}", p, disk_name()), n + 3),
+        None => (format!("block/{}", disk_name()), 2),
+    }
+}
+
+/// 区画の番号 (0 はディスク) のディレクトリの道 (/sys から)
+fn blk_path(num: u16) -> String {
+    let d = disk_path().0;
+    if num == 0 { d } else { format!("{}/{}", d, part_name(num)) }
+}
+
+/// ディスクと区画の名前と番号 (/sys/class/block の中: 0 はディスク)
+fn blk_names() -> Vec<(String, u16)> {
+    let mut v = Vec::new();
+    if !crate::block::parts().is_empty() {
+        v.push((disk_name(), 0));
+    }
+    for p in crate::block::parts().into_iter().filter(|p| p.num != 0) {
+        v.push((part_name(p.num as u16), p.num as u16));
+    }
+    v
+}
+
+/// 区画の番号 (0 はディスク) の MA:MI (/sys/dev/block の名前)
+fn dev_name(num: u16) -> String {
+    let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num: num as usize });
+    format!("{}:{}", ma, mi)
+}
+
+/// eth0 がのっている virtio の装置 (virtio-net のとき)
+fn net_virtio(n: u8) -> Option<u8> {
+    if NETS[n as usize] == "eth0" { crate::net::virtio_index().map(|k| k as u8) } else { None }
+}
+
+/// インターフェース n のディレクトリの道 (/sys から) と段の数: virtio-net の eth0 は devices/.../virtioN/net/eth0、
+/// ほか (lo) は devices/virtual/net/NAME (Linux と同じ)
+fn net_path(n: u8) -> (String, usize) {
+    match net_virtio(n).and_then(virtio_path) {
+        Some((p, d)) => (format!("devices/{}/net/{}", p, NETS[n as usize]), d + 3),
+        None => (format!("devices/virtual/net/{}", NETS[n as usize]), 4),
+    }
+}
+
+/// ディスクのファイル f を置くか (cache_type と serial は virtio-blk だけ)
+fn disk_file(f: usize) -> bool {
+    !matches!(DISK_FILES[f].0, "cache_type" | "serial") || disk_virtio().is_some()
+}
+
 /// ディスク全体の名前 (vda か mmcblk0)
 fn disk_name() -> String {
     crate::block::part_name(&crate::block::Part { start: 0, len: 0, num: 0 }).trim_start_matches("/dev/").to_string()
@@ -474,6 +584,19 @@ impl SysInode {
             Node::AcpiHpEnabled(i) => 0x781 + 2 * i as u64,
             Node::EfiFile(i) => 0x400 + i as u64,
             Node::DiskFile(i) => 0x100 + i as u64,
+            Node::DiskSub(i) => 0x180 + i as u64,
+            Node::DiskLink(i) => 0x190 + i as u64,
+            Node::BlockLink => 0x1a0,
+            Node::ClassBlock => 0x1a1,
+            Node::DevBlock => 0x1a2,
+            Node::Virtual => 0x1a3,
+            Node::VirtualNet => 0x1a4,
+            Node::ClassBlockLink(n) => 0x4_0000 + n as u64,
+            Node::DevBlockLink(n) => 0x4_8000 + n as u64,
+            Node::PartSubsys(n) => 0x1_0000 + ((n as u64) << 8) + 0x80,
+            Node::NetLink(n, i) => 0x2_0000 + ((n as u64) << 8) + 0x60 + i as u64,
+            Node::ClassNetLink(n) => 0x2_0000 + ((n as u64) << 8) + 0x70,
+            Node::VDir(k, c) => 0xe_0000 + ((k as u64) << 8) + 0x30 + c as u64,
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::CpuFile(i) => 0x300 + i as u64,
             Node::Part(n) => 0x1_0000 + ((n as u64) << 8),
@@ -567,6 +690,7 @@ impl SysInode {
             Node::Root | Node::Block | Node::Disk | Node::Queue | Node::Part(_) | Node::Class | Node::ClassNet | Node::Net(_) | Node::NetStats(_) | Node::Devices | Node::System | Node::Cpu | Node::Vulns | Node::CpuN(_) | Node::Kernel | Node::Security | Node::Fs | Node::FsCgroup | Node::FsFuse | Node::FsFuseConns | Node::KernelCgroup | Node::Module | Node::ModAa | Node::ModAaParams | Node::Firmware | Node::Efi | Node::EfiVars | Node::Acpi | Node::AcpiTables | Node::AcpiSub(_) | Node::AcpiHotplug | Node::AcpiHp(_)
                 | Node::Dev | Node::DevChar | Node::Bus | Node::BusPlatform | Node::Platform | Node::VPlat(_) | Node::Virtio(_) | Node::PlatClass(_) | Node::Chr(_) | Node::ClassOf(_)
                 | Node::BusVirtio | Node::BusVirtioDevs | Node::BusVirtioDrivers | Node::VirtioDrv(_) | Node::BusPlatDevs | Node::BusPlatDrivers | Node::PlatDrv(_)
+                | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualNet
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
         )
@@ -581,12 +705,29 @@ impl SysInode {
             Node::FsFuseConns => Node::FsFuse,
             Node::KernelCgroup => Node::Kernel,
             Node::KernelCgroupFile(_) => Node::KernelCgroup,
-            Node::Disk => Node::Block,
-            Node::DiskFile(_) | Node::Queue | Node::Part(_) => Node::Disk,
+            Node::Disk => match disk_virtio() {
+                Some(k) => Node::VDir(k, 0),
+                None => Node::Block,
+            },
+            Node::BlockLink => Node::Block,
+            Node::DiskFile(_) | Node::Queue | Node::Part(_) | Node::DiskLink(_) | Node::DiskSub(_) => Node::Disk,
+            Node::PartSubsys(n) => Node::Part(n),
+            Node::ClassBlock => Node::Class,
+            Node::ClassBlockLink(_) => Node::ClassBlock,
+            Node::DevBlock => Node::Dev,
+            Node::DevBlockLink(_) => Node::DevBlock,
+            Node::VDir(k, _) => Node::Virtio(k),
+            Node::Virtual => Node::Devices,
+            Node::VirtualNet => Node::Virtual,
+            Node::ClassNetLink(_) => Node::ClassNet,
+            Node::NetLink(n, _) => Node::Net(n),
             Node::QueueFile(_) => Node::Queue,
             Node::PartFile(n, _) => Node::Part(n),
             Node::ClassNet | Node::ClassOf(_) => Node::Class,
-            Node::Net(_) => Node::ClassNet,
+            Node::Net(n) => match net_virtio(n) {
+                Some(k) => Node::VDir(k, 1),
+                None => Node::VirtualNet,
+            },
             Node::NetFile(n, _) | Node::NetStats(n) => Node::Net(n),
             Node::NetStat(n, _) => Node::NetStats(n),
             Node::System | Node::Platform => Node::Devices,
@@ -678,6 +819,16 @@ impl SysInode {
             Node::PciHostSubsys | Node::VPlatSubsys(_) => return Some("../../../bus/platform".into()),
             Node::BusVirtioLink(k) => return Some(format!("../../../devices/{}", virtio_path(k)?.0)),
             Node::BusPlatLink(k) => return Some(format!("../../../devices/platform/{}", plat_dev(k)?.0)),
+            // /sys/block/NAME、/sys/class/block/NAME、/sys/dev/block/MA:MI、/sys/class/net/NAME
+            Node::BlockLink => return Some(format!("../{}", disk_path().0)),
+            Node::ClassBlockLink(n) | Node::DevBlockLink(n) => return Some(format!("../../{}", blk_path(n))),
+            Node::ClassNetLink(n) => return Some(format!("../../{}", net_path(n).0)),
+            // ディスクと区画とインターフェースの device (virtioN) と subsystem
+            Node::DiskLink(0) => return Some(format!("../../../virtio{}", disk_virtio()?)),
+            Node::DiskLink(_) => return Some(format!("{}class/block", up(disk_path().1))),
+            Node::PartSubsys(_) => return Some(format!("{}class/block", up(disk_path().1 + 1))),
+            Node::NetLink(n, 0) => return Some(format!("../../../virtio{}", net_virtio(n)?)),
+            Node::NetLink(n, _) => return Some(format!("{}class/net", up(net_path(n).1))),
             Node::PlatDrvLink(_, k) => return Some(format!("../../../../devices/platform/{}", plat_dev(k)?.0)),
             Node::PlatDriver(k) => return Some(format!("../../../bus/platform/drivers/{}", PLAT_DRIVERS[plat_dev(k)?.1])),
             Node::VirtioDrvLink(_, k) => return Some(format!("../../../../devices/{}", virtio_path(k)?.0)),
@@ -760,10 +911,23 @@ impl SysInode {
             Node::EvPmuEnt(0, i) => format!("{}\n", crate::pmu::cap(i as usize)),
             Node::EvPmuEnt(1, i) => format!("event=0x{:04x}\n", crate::pmu::events().get(i as usize).ok_or(-ENOENT)?.1),
             Node::EvPmuEnt(_, i) => format!("{}\n", crate::pmu::FORMAT[i as usize].1),
-            Node::DiskFile(i) => match DISK_FILES[i as usize] {
+            // Linux の disk_attrs と virtblk_attrs (diskseq はディスクを足した順: aios のディスクは 1 つ)
+            Node::DiskFile(i) => match DISK_FILES[i as usize].0 {
                 "size" => format!("{}\n", part(0).map_or(0, |p| p.len)),
                 "stat" => stat(0),
                 "dev" => dev(0),
+                "cache_type" => "write through\n".into(),
+                "diskseq" => "1\n".into(),
+                "events" | "events_async" | "serial" => String::new(),
+                "events_poll_msecs" => "-1\n".into(),
+                "ext_range" => "256\n".into(),
+                "inflight" => format!("{:8} {:8}\n", 0, 0),
+                "partscan" => "1\n".into(),
+                "range" => format!("{}\n", crate::block::minors()),
+                "uevent" => {
+                    let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num: 0 });
+                    format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ=1\n", ma, mi, disk_name())
+                }
                 _ => "0\n".into(),
             },
             Node::QueueFile(i) => match QUEUE_FILES[i as usize] {
@@ -778,6 +942,11 @@ impl SysInode {
                     "stat" => stat(p.num),
                     "dev" => dev(p.num),
                     "partition" => format!("{}\n", p.num),
+                    "inflight" => format!("{:8} {:8}\n", 0, 0),
+                    "uevent" => {
+                        let (ma, mi) = crate::block::dev_of_part(&p);
+                        format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nPARTN={}\n", ma, mi, part_name(n), p.num)
+                    }
                     _ => "0\n".into(),
                 }
             }
@@ -794,6 +963,7 @@ impl SysInode {
                     "ifindex" => format!("{}\n", if lo { crate::netlink::LO_INDEX } else { crate::netlink::ETH_INDEX }),
                     // ARPHRD_LOOPBACK と ARPHRD_ETHER
                     "type" => if lo { "772\n".into() } else { "1\n".into() },
+                    "uevent" => format!("INTERFACE={}\nIFINDEX={}\n", NETS[n as usize], if lo { crate::netlink::LO_INDEX } else { crate::netlink::ETH_INDEX }),
                     // dev->flags (Linux は IFF_RUNNING を入れない): IFF_UP | IFF_LOOPBACK と IFF_UP | IFF_BROADCAST | IFF_MULTICAST
                     _ => if lo { "0x9\n".into() } else { "0x1003\n".into() },
                 }
@@ -891,6 +1061,8 @@ impl Inode for SysInode {
             // uevent は root が書ける (Linux と同じ形。書いても何もしない)
             Node::ChrUevent(_) | Node::VirtioFile(_, 4) | Node::AcpiForceRemove | Node::AcpiHpEnabled(_) | Node::PciRootFile(0) => S_IFREG | 0o644,
             Node::VPlatFile(_, f) => S_IFREG | HOST_FILES[f as usize].1,
+            Node::DiskFile(f) => S_IFREG | DISK_FILES[f as usize].1,
+            Node::PartFile(_, 9) | Node::NetFile(_, 7) => S_IFREG | 0o644,
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
             Node::BusPciFile(k) => S_IFREG | crate::pci::BUS_FILES[k as usize].1,
@@ -971,6 +1143,9 @@ impl Inode for SysInode {
         match self.node {
             // uevent に書くと Linux はその装置のできごとをもう一度出す (udev の trigger)。aios には udev がないので受けとるだけ
             Node::VPlatFile(_, 2) | Node::ChrUevent(_) | Node::VirtioFile(_, 4) => Ok(b.len()),
+            Node::DiskFile(19) | Node::PartFile(_, 9) | Node::NetFile(_, 7) => Ok(b.len()),
+            // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
+            Node::DiskFile(8) => Ok(b.len()),
             Node::PciRootFile(0) | Node::PciHostFile(2) | Node::PciBusFile(_, 3) => Ok(b.len()),
             // /sys/bus/virtio と /sys/bus/platform の drivers_autoprobe、drivers_probe、uevent と、ドライバの uevent:
             // 受けとるだけ
@@ -1165,6 +1340,8 @@ impl Inode for SysInode {
             Node::Virtio(k) => match name {
                 "driver" if vdev(k)?.driver.is_some() => Node::VirtioLink(k, 0),
                 "subsystem" => Node::VirtioLink(k, 1),
+                "block" if disk_virtio() == Some(k) => Node::VDir(k, 0),
+                "net" if net_virtio(0) == Some(k) => Node::VDir(k, 1),
                 _ => match VIRTIO_FILES.iter().position(|f| f.0 == name) {
                     Some(f) => Node::VirtioFile(k, f as u8),
                     None => {
@@ -1233,9 +1410,15 @@ impl Inode for SysInode {
             Node::Module if name == "apparmor" => Node::ModAa,
             Node::ModAa if name == "parameters" => Node::ModAaParams,
             Node::ModAaParams if name == "enabled" => Node::ModAaEnabled,
-            Node::Block if name == disk_name() => Node::Disk,
+            Node::Block if name == disk_name() && has_disk() && disk_virtio().is_some() => Node::BlockLink,
+            Node::Block if name == disk_name() && has_disk() => Node::Disk,
+            Node::VDir(k, 0) if disk_virtio() == Some(k) && name == disk_name() => Node::Disk,
+            Node::VDir(k, 1) if net_virtio(0) == Some(k) && name == NETS[0] => Node::Net(0),
             Node::Disk if name == "queue" => Node::Queue,
-            Node::Disk => match DISK_FILES.iter().position(|x| *x == name) {
+            Node::Disk if name == "device" && disk_virtio().is_some() => Node::DiskLink(0),
+            Node::Disk if name == "subsystem" => Node::DiskLink(1),
+            Node::Disk if DISK_DIRS.contains(&name) => Node::DiskSub(pos(&DISK_DIRS)?),
+            Node::Disk => match (0..DISK_FILES.len()).find(|&f| DISK_FILES[f].0 == name && disk_file(f)) {
                 Some(i) => Node::DiskFile(i as u8),
                 None => {
                     let p = crate::block::parts().into_iter().find(|p| p.num != 0 && part_name(p.num as u16) == name).ok_or(-ENOENT)?;
@@ -1243,15 +1426,25 @@ impl Inode for SysInode {
                 }
             },
             Node::Queue => Node::QueueFile(pos(&QUEUE_FILES)?),
+            Node::Part(n) if name == "subsystem" => Node::PartSubsys(n),
             Node::Part(n) => Node::PartFile(n, pos(&PART_FILES)?),
             Node::Class if name == "net" => Node::ClassNet,
+            Node::Class if name == "block" && has_disk() => Node::ClassBlock,
+            Node::ClassBlock => Node::ClassBlockLink(blk_names().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
+            Node::Dev if name == "block" && has_disk() => Node::DevBlock,
+            Node::DevBlock => Node::DevBlockLink(blk_names().into_iter().map(|b| b.1).find(|&n| dev_name(n) == name).ok_or(-ENOENT)?),
+            Node::Devices if name == "virtual" => Node::Virtual,
+            Node::Virtual if name == "net" => Node::VirtualNet,
+            Node::VirtualNet => Node::Net((0..NETS.len() as u8).find(|&n| NETS[n as usize] == name && net_virtio(n).is_none()).ok_or(-ENOENT)?),
             Node::Class => {
                 let l = chrdevs();
                 let i = (0..l.len()).find(|&i| first_class(&l, i) && l[i].class == name).ok_or(-ENOENT)?;
                 Node::ClassOf(i as u8)
             }
-            Node::ClassNet => Node::Net(pos(&NETS)?),
+            Node::ClassNet => Node::ClassNetLink(pos(&NETS)?),
             Node::Net(n) if name == "statistics" => Node::NetStats(n),
+            Node::Net(n) if name == "device" && net_virtio(n).is_some() => Node::NetLink(n, 0),
+            Node::Net(n) if name == "subsystem" => Node::NetLink(n, 1),
             Node::Net(n) => Node::NetFile(n, pos(&NET_FILES)?),
             Node::NetStats(n) => Node::NetStat(n, pos(&NET_STATS)?),
             Node::Devices if name == "system" => Node::System,
@@ -1349,13 +1542,47 @@ impl Inode for SysInode {
             Node::ModAaParams => add("enabled".into(), Node::ModAaEnabled),
             Node::Block => {
                 if !crate::block::parts().is_empty() {
+                    add(disk_name(), if disk_virtio().is_some() { Node::BlockLink } else { Node::Disk });
+                }
+            }
+            Node::VDir(k, 0) => {
+                if disk_virtio() == Some(k) {
                     add(disk_name(), Node::Disk);
                 }
             }
-            Node::Disk => {
-                for (i, f) in DISK_FILES.iter().enumerate() {
-                    add((*f).into(), Node::DiskFile(i as u8));
+            Node::VDir(k, _) => {
+                if net_virtio(0) == Some(k) {
+                    add(NETS[0].into(), Node::Net(0));
                 }
+            }
+            Node::ClassBlock => {
+                for (name, n) in blk_names() {
+                    add(name, Node::ClassBlockLink(n));
+                }
+            }
+            Node::DevBlock => {
+                for (_, n) in blk_names() {
+                    add(dev_name(n), Node::DevBlockLink(n));
+                }
+            }
+            Node::Virtual => add("net".into(), Node::VirtualNet),
+            Node::VirtualNet => {
+                for n in (0..NETS.len() as u8).filter(|&n| net_virtio(n).is_none()) {
+                    add(NETS[n as usize].into(), Node::Net(n));
+                }
+            }
+            Node::DiskSub(_) => {}
+            Node::Disk => {
+                for (i, f) in DISK_FILES.iter().enumerate().filter(|&(i, _)| disk_file(i)) {
+                    add(f.0.into(), Node::DiskFile(i as u8));
+                }
+                for (i, d) in DISK_DIRS.iter().enumerate() {
+                    add((*d).into(), Node::DiskSub(i as u8));
+                }
+                if disk_virtio().is_some() {
+                    add("device".into(), Node::DiskLink(0));
+                }
+                add("subsystem".into(), Node::DiskLink(1));
                 add("queue".into(), Node::Queue);
                 for p in crate::block::parts().into_iter().filter(|p| p.num != 0) {
                     add(part_name(p.num as u16), Node::Part(p.num as u16));
@@ -1370,6 +1597,7 @@ impl Inode for SysInode {
                 for (i, f) in PART_FILES.iter().enumerate() {
                     add((*f).into(), Node::PartFile(n, i as u8));
                 }
+                add("subsystem".into(), Node::PartSubsys(n));
             }
             Node::Class => {
                 let l = chrdevs();
@@ -1377,6 +1605,9 @@ impl Inode for SysInode {
                     add(l[i].class.into(), Node::ClassOf(i as u8));
                 }
                 add("net".into(), Node::ClassNet);
+                if !crate::block::parts().is_empty() {
+                    add("block".into(), Node::ClassBlock);
+                }
                 if crate::pci::root_bus().is_some() {
                     add("pci_bus".into(), Node::ClassPciBus);
                 }
@@ -1388,7 +1619,12 @@ impl Inode for SysInode {
                     add(d.name.clone(), Node::ClassLink(j as u8));
                 }
             }
-            Node::Dev => add("char".into(), Node::DevChar),
+            Node::Dev => {
+                add("char".into(), Node::DevChar);
+                if !crate::block::parts().is_empty() {
+                    add("block".into(), Node::DevBlock);
+                }
+            }
             Node::DevChar => {
                 for (i, d) in chrdevs().iter().enumerate() {
                     add(format!("{}:{}", d.major, d.minor), Node::DevCharLink(i as u8));
@@ -1586,6 +1822,12 @@ impl Inode for SysInode {
                     add("driver".into(), Node::VirtioLink(k, 0));
                 }
                 add("subsystem".into(), Node::VirtioLink(k, 1));
+                if disk_virtio() == Some(k) {
+                    add("block".into(), Node::VDir(k, 0));
+                }
+                if net_virtio(0) == Some(k) {
+                    add("net".into(), Node::VDir(k, 1));
+                }
                 let l = chrdevs();
                 for j in (0..l.len()).filter(|&j| first_class_in(&l, j) && l[j].vdev == k as usize) {
                     add(l[j].class.into(), Node::PlatClass(j as u8));
@@ -1647,13 +1889,17 @@ impl Inode for SysInode {
             }
             Node::ClassNet => {
                 for (i, n) in NETS.iter().enumerate() {
-                    add((*n).into(), Node::Net(i as u8));
+                    add((*n).into(), Node::ClassNetLink(i as u8));
                 }
             }
             Node::Net(n) => {
                 for (i, f) in NET_FILES.iter().enumerate() {
                     add((*f).into(), Node::NetFile(n, i as u8));
                 }
+                if net_virtio(n).is_some() {
+                    add("device".into(), Node::NetLink(n, 0));
+                }
+                add("subsystem".into(), Node::NetLink(n, 1));
                 add("statistics".into(), Node::NetStats(n));
             }
             Node::NetStats(n) => {
@@ -1674,6 +1920,7 @@ impl Inode for SysInode {
                     add(format!("pci0000:{:02x}", b), Node::PciRoot);
                 }
                 add("system".into(), Node::System);
+                add("virtual".into(), Node::Virtual);
             }
             Node::System => add("cpu".into(), Node::Cpu),
             Node::Cpu => {

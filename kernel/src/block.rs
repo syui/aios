@@ -350,6 +350,20 @@ pub fn part_name(p: &Part) -> String {
     }
 }
 
+/// ディスクがのっている virtio の装置の番号 (virtio-blk のときだけ: /sys/block/vda はその下の block/vda へのリンク)
+pub fn virtio_index() -> Option<usize> {
+    if DEV.val() == Some(Dev::Virtio) { virtio_blk::virtio_index() } else { None }
+}
+
+/// ディスクの minor の数 (Linux の disk->minors: /sys/block/*/range。virtblk は 16、mmcblk は 8、NVMe は 0 (区画は blkext))
+pub fn minors() -> u32 {
+    match DEV.val() {
+        Some(Dev::Virtio) => 16,
+        Some(Dev::Sd) => 8,
+        _ => 0,
+    }
+}
+
 /// root の区画の名前 (/proc/mounts などに)
 pub fn name() -> String {
     part_name(&root())

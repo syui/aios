@@ -73,6 +73,11 @@ pub fn capacity() -> Option<u64> {
     DISK.get().as_ref().map(|d| d.capacity)
 }
 
+/// virtio のバスでの番号 (virtioN の N: /sys の block/vda はその下)
+pub fn virtio_index() -> Option<usize> {
+    DISK.get().as_ref().and_then(|d| crate::virtio::index_of(d.mmio.base))
+}
+
 #[track_caller]
 fn disk() -> &'static mut Disk {
     DISK.get().as_mut().expect("no disk")

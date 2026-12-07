@@ -85,9 +85,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   status、features、modalias、uevent と driver・subsystem のリンク。/sys/bus/virtio/drivers はドライバがつかんだ装置への
   リンク (モジュールの virtio_gpu、virtio_input、virtio_snd は読みこんだときだけ)。つないでいるほうのドライバも Linux と
   同じ名前で: /sys/bus/platform/drivers の virtio-mmio と pci-host-generic、/sys/bus/pci/drivers の virtio-pci、nvme、
-  xhci_hcd (xHCI は modprobe usbhid のあと)。画面の DRM の card0 は virtioN/drm の下。まだ: virtioN の下の block/、net/、
-  input/ (aios の /sys/block/vda と /sys/class/net/eth0 はリンクでなく、じかに置いたもの)、features (aios のドライバが
-  話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、ACPI の virtio-mmio の名前 (Linux は LNRO0005:NN)
+  xhci_hcd (xHCI は modprobe usbhid のあと)。画面の DRM の card0 は virtioN/drm の下。ディスクは virtioN/block/vda (区画は
+  その中の vda1 など) で、/sys/block/vda、/sys/class/block/NAME、/sys/dev/block/MA:MI はそこへのリンク。ネットの eth0 は
+  virtioN/net/eth0、lo は /sys/devices/virtual/net/lo で、/sys/class/net/NAME はそこへのリンク (virtio でないディスクは
+  いままでどおり /sys/block にじかに、eth0 は /sys/devices/virtual/net の下に)。まだ: virtioN の下の input/、features
+  (aios のドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、ACPI の virtio-mmio の名前 (Linux は
+  LNRO0005:NN)、ディスクの mq/ と bdi、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)
 - NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
@@ -111,7 +114,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。test/virtio.c (ldiff --root)
   は /sys/bus/virtio と virtioN で、virtio-mmio のふつうの VM (Linux は LINUX_QEMU_ARGS の bus=virtio-mmio-bus.N で同じ口
   に) と AIOS_VIRTIO=pci (Linux は LINUX_DISK=virtio-blk-pci,addr=2 と、ほかの装置を addr=N で) の両方で、上の「まだ」と
-  virtio_input (aios はモジュール) のほか同じ
+  virtio_input (aios はモジュール) のほか同じ。test/sysclass.c (ldiff --root。deep で中身も) は /sys/block、
+  /sys/class/block、/sys/dev/block、/sys/class/net、/sys/class/input のリンクの先とその中で、同じ 2 つの形で同じ (手本の
+  Linux の loop0-7 と sit0、区画 (手本のディスクには区画がない)、input と、上の「まだ」のほか)
 
 ## CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)
 
