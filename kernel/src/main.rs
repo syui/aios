@@ -94,6 +94,7 @@ mod procfs;
 mod ns;
 mod seccomp;
 mod sysfs;
+mod sysusb;
 mod sysrq;
 mod rand;
 mod signal;

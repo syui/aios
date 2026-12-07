@@ -203,7 +203,7 @@ fn bits(d: &Input, ev: u8) -> Vec<u8> {
     b
 }
 
-/// /sys に見せる装置 (Linux の input_dev。virtio の装置だけ: USB の HID はまだ装置の木がない)
+/// /sys に見せる装置 (Linux の input_dev。USB の HID の uniq は sysfs.rs が HID の装置から)
 pub struct Sys {
     pub name: String,
     /// CFG_ID_SERIAL (Linux の uniq)
@@ -218,10 +218,15 @@ pub struct Sys {
 
 pub fn sys(n: usize) -> Option<Sys> {
     let d = devs().get(n)?;
-    let Src::Virtio { mmio, .. } = &d.src else { return None };
-    let uniq = String::from_utf8_lossy(&config(mmio, CFG_ID_SERIAL, 0)).trim_end_matches('\0').into();
-    let mut prop = config(mmio, CFG_PROP_BITS, 0);
-    prop.truncate(4);
+    let (uniq, prop) = match &d.src {
+        Src::Virtio { mmio, .. } => {
+            let mut prop = config(mmio, CFG_PROP_BITS, 0);
+            prop.truncate(4);
+            (String::from_utf8_lossy(&config(mmio, CFG_ID_SERIAL, 0)).trim_end_matches('\0').into(), prop)
+        }
+        // USB の HID (Linux の hid-input は、ふつうのキーボードやマウスには INPUT_PROP_* を立てない)
+        Src::Usb(_) => (String::new(), Vec::new()),
+    };
     Some(Sys { name: d.name.clone(), uniq, id: id(d), prop, bits: (0..0x20).map(|t| bits(d, t)).collect(), inhibited: d.inhibited })
 }
 

@@ -181,6 +181,8 @@ enum Node {
     NsFile(u8),
     ClassNvme,
     ClassNvmeLink,
+    /// USB の装置の木 (/sys/bus/usb と PCI の装置の下の usbN: sysusb.rs が中を決める)
+    Usb(crate::sysusb::U),
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
     Virtual,
     VirtualNet,
@@ -692,23 +694,40 @@ fn net_path(n: u8) -> (String, usize) {
     }
 }
 
-/// 入力の装置 n の virtio の番号 (/sys に見せるのは virtio-input だけ)
+/// 入力の装置 n の virtio の番号
 fn inp_virtio(n: u8) -> Option<u8> {
     crate::input::virtio_index(n as usize).map(|k| k as u8)
 }
 
+/// /sys に見せる入力の装置 (virtio-input と、USB の HID の装置の下のもの)
 fn inps() -> impl Iterator<Item = u8> {
-    (0..crate::input::count() as u8).filter(|&n| inp_virtio(n).is_some())
+    (0..crate::input::count() as u8).filter(|&n| inp_virtio(n).is_some() || crate::sysusb::input_hid(n as usize).is_some())
 }
 
-/// 入力の装置 n のディレクトリの道 (/sys から) と段の数: devices/.../virtioN/input/inputN
+/// 入力の装置 n のディレクトリの道 (/sys から) と段の数: devices/.../virtioN/input/inputN か、USB の
+/// devices/.../N-P:C.I/BBBB:VVVV:PPPP.NNNN/input/inputN
 fn inp_path(n: u8) -> Option<(String, usize)> {
-    let (p, d) = virtio_path(inp_virtio(n)?)?;
+    let (p, d) = match crate::sysusb::input_hid(n as usize) {
+        Some(h) => (h.path.clone(), h.path.split('/').count()),
+        None => virtio_path(inp_virtio(n)?)?,
+    };
     Some((format!("devices/{}/input/input{}", p, n), d + 3))
 }
 
 fn inp_sys(n: u8) -> Result<crate::input::Sys, i64> {
-    crate::input::sys(n as usize).ok_or(-ENOENT)
+    let mut s = crate::input::sys(n as usize).ok_or(-ENOENT)?;
+    if let Some(h) = crate::sysusb::input_hid(n as usize) {
+        s.uniq = h.uniq;
+    }
+    Ok(s)
+}
+
+/// 入力の装置の phys (virtio は virtioN/input0、USB の HID は HID の装置のもの: usb-PCI-PORT/inputI)
+fn inp_phys(n: u8) -> String {
+    match crate::sysusb::input_hid(n as usize) {
+        Some(h) => h.phys,
+        None => format!("virtio{}/input0", inp_virtio(n).unwrap_or(0)),
+    }
 }
 
 /// Linux の input_print_bitmap: ビットの数を long にそろえて上から、0 でないはじめの long から空白でつなぐ (みな 0 なら 0)
@@ -732,10 +751,10 @@ fn inp_modalias(s: &crate::input::Sys) -> String {
 }
 
 /// Linux の input_dev_uevent
-fn inp_uevent(s: &crate::input::Sys, k: u8) -> String {
+fn inp_uevent(s: &crate::input::Sys, phys: &str) -> String {
     let i = s.id;
     let mut u = format!("PRODUCT={:x}/{:x}/{:x}/{:x}\nNAME=\"{}\"\n", i[0], i[1], i[2], i[3], s.name);
-    u += &format!("PHYS=\"virtio{}/input0\"\nUNIQ=\"{}\"\nPROP={}\nEV={}\n", k, s.uniq, bitmap(&s.prop, 0x1f), bitmap(&s.bits[0], 0x1f));
+    u += &format!("PHYS=\"{}\"\nUNIQ=\"{}\"\nPROP={}\nEV={}\n", phys, s.uniq, bitmap(&s.prop, 0x1f), bitmap(&s.bits[0], 0x1f));
     for (v, t) in [("KEY", 1), ("REL", 2), ("ABS", 3), ("MSC", 4), ("LED", 0x11), ("SND", 0x12), ("FF", 0x15), ("SW", 5)] {
         if s.bits[0].get(t / 8).is_some_and(|b| b & (1 << (t % 8)) != 0) {
             u += &format!("{}={}\n", v, bitmap(&s.bits[t], crate::input::max(t as u8).unwrap_or(0)));
@@ -841,6 +860,7 @@ impl SysInode {
             Node::NvmeDiag(w) => 0x5_0300 + w as u64,
             Node::NvmeDiagFile(w, f) => 0x5_0400 + ((w as u64) << 4) + f as u64,
             Node::NsFile(f) => 0x5_0500 + f as u64,
+            Node::Usb(u) => crate::sysusb::ino(u),
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::CpuFile(i) => 0x300 + i as u64,
             Node::Part(n) => 0x1_0000 + ((n as u64) << 8),
@@ -938,7 +958,7 @@ impl SysInode {
                 | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput | Node::NvmeDir | Node::NvmeCtl | Node::NvmeDiag(_) | Node::ClassNvme
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
-        )
+        ) || matches!(self.node, Node::Usb(u) if crate::sysusb::is_dir(u))
     }
 
     /// 親のディレクトリ (/sys は /sys)
@@ -963,7 +983,10 @@ impl SysInode {
             Node::DevBlock => Node::Dev,
             Node::DevBlockLink(_) => Node::DevBlock,
             Node::VDir(k, _) => Node::Virtio(k),
-            Node::Inp(n) => Node::VDir(inp_virtio(n).unwrap_or(0), 2),
+            Node::Inp(n) => match crate::sysusb::input_dir(n as usize) {
+                Some(u) => Node::Usb(u),
+                None => Node::VDir(inp_virtio(n).unwrap_or(0), 2),
+            },
             Node::InpFile(n, _) | Node::InpLink(n, 0 | 1) | Node::InpSub(n, _) => Node::Inp(n),
             Node::InpLink(n, _) => Node::InpSub(n, 2),
             Node::InpSubFile(n, d, _) => Node::InpSub(n, d),
@@ -977,6 +1000,11 @@ impl SysInode {
             Node::NvmeDiagFile(w, _) => Node::NvmeDiag(w),
             Node::ClassNvme => Node::Class,
             Node::ClassNvmeLink => Node::ClassNvme,
+            Node::Usb(u) => match crate::sysusb::parent(u) {
+                crate::sysusb::Up::U(p) => Node::Usb(p),
+                crate::sysusb::Up::Bus => Node::Bus,
+                crate::sysusb::Up::Pci(i) => Node::PciDev(i as u8),
+            },
             Node::Virtual => Node::Devices,
             Node::VirtualNet => Node::Virtual,
             Node::ClassNetLink(_) => Node::ClassNet,
@@ -1072,6 +1100,9 @@ impl SysInode {
     /// シンボリックリンクの先 (リンクでなければ None)
     fn link(&self) -> Option<String> {
         let up = |n: usize| "../".repeat(n);
+        if let Node::Usb(u) = self.node {
+            return crate::sysusb::link(u);
+        }
         match self.node {
             Node::BusPciLink(i) => return Some(format!("../../../devices/{}", crate::pci::path(i as usize))),
             Node::EvBusLink(k) => return Some(format!("../../../devices/{}", crate::perf::sources()[k as usize].0)),
@@ -1086,7 +1117,10 @@ impl SysInode {
             // /sys/class/input/{inputN,eventN} と /sys/dev/char/13:N、inputN と eventN の device と subsystem
             Node::ClassInputLink(n, 0) => return Some(format!("../../{}", inp_path(n)?.0)),
             Node::ClassInputLink(n, _) | Node::DevCharInput(n) => return Some(format!("../../{}/event{}", inp_path(n)?.0, n)),
-            Node::InpLink(n, 0) => return Some(format!("../../../virtio{}", inp_virtio(n)?)),
+            Node::InpLink(n, 0) => match crate::sysusb::input_hid(n as usize) {
+                Some(h) => return Some(format!("../../../{}", h.name)),
+                None => return Some(format!("../../../virtio{}", inp_virtio(n)?)),
+            },
             Node::InpLink(n, 1) => return Some(format!("{}class/input", up(inp_path(n)?.1))),
             Node::InpLink(n, 2) => return Some(format!("../../input{}", n)),
             Node::InpLink(n, _) => return Some(format!("{}class/input", up(inp_path(n)?.1 + 1))),
@@ -1273,9 +1307,9 @@ impl SysInode {
                     "inhibited" => format!("{}\n", s.inhibited as u8),
                     "modalias" => format!("{}\n", inp_modalias(&s)),
                     "name" => format!("{}\n", s.name),
-                    "phys" => format!("virtio{}/input0\n", inp_virtio(n).unwrap_or(0)),
+                    "phys" => format!("{}\n", inp_phys(n)),
                     "properties" => format!("{}\n", bitmap(&s.prop, 0x1f)),
-                    "uevent" => inp_uevent(&s, inp_virtio(n).unwrap_or(0)),
+                    "uevent" => inp_uevent(&s, &inp_phys(n)),
                     _ => format!("{}\n", s.uniq),
                 }
             }
@@ -1403,6 +1437,7 @@ impl Inode for SysInode {
             Node::NvmeFile(f) => S_IFREG | NVME_FILES[f as usize].1,
             Node::NsFile(f) => S_IFREG | NS_FILES[f as usize].1,
             Node::NvmeDiagFile(..) => S_IFREG | 0o644,
+            Node::Usb(u) => S_IFREG | crate::sysusb::mode(u),
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
             Node::BusPciFile(k) => S_IFREG | crate::pci::BUS_FILES[k as usize].1,
@@ -1427,6 +1462,10 @@ impl Inode for SysInode {
             None if matches!(self.node, Node::PciFile(_, f) if crate::pci::DEV_FILES[f as usize].0 == "config") => {
                 let Node::PciFile(i, _) = self.node else { unreachable!() };
                 pci_dev(i).map_or(0, |d| d.cfg_size as u64)
+            }
+            None if matches!(self.node, Node::Usb(_)) => {
+                let Node::Usb(u) = self.node else { unreachable!() };
+                crate::sysusb::size(u)
             }
             None if matches!(self.node, Node::AcpiTable(_)) => {
                 let Node::AcpiTable(i) = self.node else { unreachable!() };
@@ -1460,9 +1499,12 @@ impl Inode for SysInode {
             let n = buf.len().min(size - off);
             return Ok(d.read_config(off, &mut buf[..n]));
         }
-        // ACPI の表はそのままのバイト (Linux の acpi_table_show。root だけ)
-        let s;
-        let b = if let Node::AcpiTable(i) = self.node {
+        // ACPI の表はそのままのバイト (Linux の acpi_table_show。root だけ)。USB の descriptors もバイトのまま
+        let (s, v);
+        let b = if let Node::Usb(u) = self.node {
+            v = crate::sysusb::read(u)?;
+            &v[..]
+        } else if let Node::AcpiTable(i) = self.node {
             if !crate::cred::current().capable(crate::cred::CAP_DAC_READ_SEARCH) {
                 return Err(-EACCES);
             }
@@ -1500,6 +1542,7 @@ impl Inode for SysInode {
                 nvme_diag(w, f).store(kstrtoul(b).ok_or(-EINVAL)?, core::sync::atomic::Ordering::Relaxed);
                 Ok(b.len())
             }
+            Node::Usb(u) => crate::sysusb::write(u, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
             Node::PciRootFile(0) | Node::PciHostFile(2) | Node::PciBusFile(_, 3) => Ok(b.len()),
@@ -1609,6 +1652,17 @@ impl Inode for SysInode {
                 None => Node::PlatDrvLink(d, plat_devs().find(|&k| plat_dev(k).is_some_and(|p| p.0 == name && p.1 == d as usize)).ok_or(-ENOENT)?),
             },
             Node::Bus if name == "event_source" => Node::EvBus,
+            Node::Bus if name == "usb" => Node::Usb(crate::sysusb::U::Bus),
+            Node::Bus if name == "hid" => Node::Usb(crate::sysusb::U::HBus),
+            // HID の装置の input/ の中は入力の装置 (inputN)
+            Node::Usb(u) if crate::sysusb::hid_input(u).is_some() => {
+                let n = crate::sysusb::hid_input(u).unwrap_or(0);
+                if name != format!("input{}", n) {
+                    return Err(-ENOENT);
+                }
+                Node::Inp(n as u8)
+            }
+            Node::Usb(u) => Node::Usb(crate::sysusb::lookup(u, name)?),
             Node::EvBus => match name {
                 "devices" => Node::EvBusDevs,
                 "drivers" => Node::EvBusDrivers,
@@ -1648,8 +1702,11 @@ impl Inode for SysInode {
                     Node::PciDev(i) => (Some(i as usize), i),
                     _ => (None, ROOT_BUS),
                 };
+                let usb = up.map_or(Vec::new(), crate::sysusb::pci_children);
                 if let Some(j) = pci_children(up).find(|&j| crate::pci::devs()[j].name() == name) {
                     Node::PciDev(j as u8)
+                } else if let Some(c) = usb.into_iter().find(|c| c.0 == name) {
+                    Node::Usb(c.1)
                 } else if name == "pci_bus" && (up.is_none() || pci_dev(bus)?.below.is_some()) {
                     Node::PciBusDir(bus)
                 } else if let Node::PciDev(i) = self.node {
@@ -2099,8 +2156,18 @@ impl Inode for SysInode {
             Node::Bus => {
                 add("event_source".into(), Node::EvBus);
                 add("pci".into(), Node::BusPci);
+                add("hid".into(), Node::Usb(crate::sysusb::U::HBus));
                 add("platform".into(), Node::BusPlatform);
+                add("usb".into(), Node::Usb(crate::sysusb::U::Bus));
                 add("virtio".into(), Node::BusVirtio);
+            }
+            Node::Usb(u) => {
+                for (n, c) in crate::sysusb::children(u) {
+                    add(n, Node::Usb(c));
+                }
+                if let Some(n) = crate::sysusb::hid_input(u) {
+                    add(format!("input{}", n), Node::Inp(n as u8));
+                }
             }
             Node::EvBus => {
                 add("devices".into(), Node::EvBusDevs);
@@ -2230,6 +2297,9 @@ impl Inode for SysInode {
                         }
                         if disk_nvme().is_some_and(|d| d.pci == i as usize) {
                             add("nvme".into(), Node::NvmeDir);
+                        }
+                        for (n, c) in crate::sysusb::pci_children(i as usize) {
+                            add(n, Node::Usb(c));
                         }
                         if d.below.is_some() {
                             add("pci_bus".into(), Node::PciBusDir(i));
