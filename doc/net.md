@@ -168,7 +168,7 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
 - 知らせ: netlink、ioctl、DHCP で変わると RTM_NEWROUTE / DELROUTE / NEWADDR / DELADDR を RTMGRP_IPV4_ROUTE と
   RTMGRP_IPV4_IFADDR に (netlink で変えたものは送ったソケットのポートと seq、ほかはポート 0: netlink::changed)
 - リンク (rtnl_fill_ifinfo) は Linux 7.4 の属性の並びと lo と virtio-net の値 (PARENT_DEV_NAME の virtioN は
-  virtio::linux_index)。マルチキャストの一覧 (ip maddr) は AF_INET、AF_INET6 (addrconf::mc_list)、PF_PACKET。aios は IGMP
+  virtio::index_of)。マルチキャストの一覧 (ip maddr) は AF_INET、AF_INET6 (addrconf::mc_list)、PF_PACKET。aios は IGMP
   をしないが、入っている組は Linux と同じ
 
 確かめかた (`--net` の手本の Linux は ip=dhcp の virtio-net で、aios の VM と同じ 10.0.2.15/24 とゲートウェイ 10.0.2.2):

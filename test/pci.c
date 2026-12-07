@@ -2,7 +2,9 @@
 // ならび (名前の順、種類と許可、リンクの先)、読めるファイルの中身 (config は頭の 64 バイトと読めた長さ)、
 // root でないと config は 64 バイトだけ、/sys/class/pci_bus。aios は test/ldiff.sh --root pci、ACPI は
 // test/acpi-boot.sh、Linux は test/linux-vm.sh rootexec (LINUX_EFI=1 LINUX_ACPI=1 で ACPI)。
-// QEMU に装置を足して (AIOS_QEMU_ARGS と LINUX_QEMU_ARGS) ブリッジの下もくらべる
+// QEMU に装置を足して (AIOS_QEMU_ARGS と LINUX_QEMU_ARGS) ブリッジの下もくらべる。virtio-pci の装置の下の virtioN は
+// 名前だけ (中は test/virtio.c)
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -81,7 +83,7 @@ static void walk(const char *dir, int depth, int deep) {
       printf("%*s%s -> %s\n", depth * 2, "", names[i], t);
     } else if (S_ISDIR(st.st_mode)) {
       printf("%*s%s/ %o\n", depth * 2, "", names[i], st.st_mode & 07777);
-      if (deep)
+      if (deep && !(strncmp(names[i], "virtio", 6) == 0 && isdigit((unsigned char)names[i][6])))
         walk(p, depth + 1, deep);
     } else {
       printf("%*s%s %o size %lld\n", depth * 2, "", names[i], st.st_mode & 07777, (long long)st.st_size);

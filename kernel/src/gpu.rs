@@ -64,8 +64,8 @@ pub struct Gpu {
     pub virgl: bool,
     /// capset (id, いちばん新しい版, 大きさ): GET_CAPSET_INFO の答え
     pub capsets: Vec<(u32, u32, u32)>,
-    /// 1 本目の virtio-mmio の口の物理番地 (/sys/devices/platform/ADDR.virtio_mmio)
-    pub pa: usize,
+    /// virtio のバスでの番号 (virtioN の N: /sys の card0 はその下)
+    pub vdev: usize,
     /// 画面 0 の EDID (GET_EDID。なければ空) と、GET_DISPLAY_INFO の大きさ (なければ 0)
     pub edid: Vec<u8>,
     pub info: (u32, u32),
@@ -252,7 +252,7 @@ pub fn init() -> bool {
     // /dev/dri (drm.rs)。Linux と同じく 3D (virgl) がなくても置く: KMS は同じ、render の口は 2D のきまり (Mesa は virgl を
     // あきらめて llvmpipe に)
     if let Some(g) = get() {
-        crate::drm::init(g.pa);
+        crate::drm::init(g.vdev);
     }
     true
 }
@@ -263,8 +263,8 @@ fn probe_init() -> bool {
     let cq = Queue::new(&mmio, 1, Queue::max(&mmio, 1).min(16));
     virtio::ready(&mmio);
     let (Some(req), Some(resp), Some(creq)) = (kalloc::alloc(), kalloc::alloc(), kalloc::alloc()) else { return false };
-    let pa = v2p(mmio.base);
-    let mut g = Gpu { mmio, q, cq, creq, width: 0, height: 0, pages: Rc::new(Vec::new()), req, resp, virgl: feats & F_VIRGL != 0, capsets: Vec::new(), pa, edid: Vec::new(), info: (0, 0) };
+    let vdev = virtio::index_of(mmio.base).unwrap_or(0);
+    let mut g = Gpu { mmio, q, cq, creq, width: 0, height: 0, pages: Rc::new(Vec::new()), req, resp, virgl: feats & F_VIRGL != 0, capsets: Vec::new(), vdev, edid: Vec::new(), info: (0, 0) };
 
     // 3D の capset (virtio_gpu_config の num_capsets は 12 バイト目): Linux の virtio_gpu_get_capsets
     if g.virgl {

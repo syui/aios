@@ -79,6 +79,15 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (Linux の virtio_pci_modern.c) で、modern と transitional の装置のどちらも。割り込みは INTx (MSI-X は使わない) で、
   DTB の interrupt-map か ACPI の _PRT を引く。線は装置どうしで分けあう (irq.rs の request は同じ番号にちがう handler を
   並べて置ける: IRQF_SHARED)。探すのは virtio-mmio の口が先、そのあと PCI
+- virtio のバスの /sys (kernel/src/sysfs.rs、Linux の drivers/virtio/virtio.c): はじめに見るときに装置をみなバスにのせて
+  (virtio::register: virtio-mmio の口が先、そのあと PCI。リセットして ACKNOWLEDGE)、Linux と同じ virtioN の番号に。
+  virtioN は virtio-mmio の platform の装置 (/sys/devices/platform/ADDR.virtio_mmio) か PCI の装置の下で、device、vendor、
+  status、features、modalias、uevent と driver・subsystem のリンク。/sys/bus/virtio/drivers はドライバがつかんだ装置への
+  リンク (モジュールの virtio_gpu、virtio_input、virtio_snd は読みこんだときだけ)。つないでいるほうのドライバも Linux と
+  同じ名前で: /sys/bus/platform/drivers の virtio-mmio と pci-host-generic、/sys/bus/pci/drivers の virtio-pci、nvme、
+  xhci_hcd (xHCI は modprobe usbhid のあと)。画面の DRM の card0 は virtioN/drm の下。まだ: virtioN の下の block/、net/、
+  input/ (aios の /sys/block/vda と /sys/class/net/eth0 はリンクでなく、じかに置いたもの)、features (aios のドライバが
+  話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、ACPI の virtio-mmio の名前 (Linux は LNRO0005:NN)
 - NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
@@ -90,8 +99,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (/dev/input/eventN。名前は「メーカー 製品」、id は BUS_USB と bcdHID)。キー (MSC_SCAN をつけて)、ボタン、相対と絶対の軸、
   ホイール (REL_WHEEL と REL_WHEEL_HI_RES)、LED。割り込みは INTx。まだ: ハブの下の装置、つないだり外したり、Consumer の
   キー (音の大きさなど)、ジョイスティックとペン、LED をつける出力、キーのくり返し、HID でない USB の装置 (ストレージなど)
-- いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)。virtio-pci の装置の /sys は virtio-mmio の形のまま (画面の DRM の
-  親の名前も)
+- いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
   `AIOS_DISK_BUS=nvme` (QEMU の -device nvme。bin/run.sh、test/vm.py、test/acpi-boot.sh) で、DTB と ACPI の両方で
@@ -99,8 +107,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   と modprobe usbhid で、test/evdev.c (装置の一覧と、`evdev read SEC` で QEMU のモニタの sendkey や mouse_move のイベント) が
   手本の Linux (`test/linux-vm.sh rootexec` に同じ LINUX_QEMU_ARGS) と同じ。DTB と ACPI の両方で。test/pci.c
   (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、DTB と ACPI の
-  両方で手本の Linux と同じ (aios が見せていない of_node・driver・firmware_node のリンクのほか)。QEMU に装置を足すのは
-  AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)
+  両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、MSI-X の msi_irqs/ と irq の番号の
+  ほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。test/virtio.c (ldiff --root)
+  は /sys/bus/virtio と virtioN で、virtio-mmio のふつうの VM (Linux は LINUX_QEMU_ARGS の bus=virtio-mmio-bus.N で同じ口
+  に) と AIOS_VIRTIO=pci (Linux は LINUX_DISK=virtio-blk-pci,addr=2 と、ほかの装置を addr=N で) の両方で、上の「まだ」と
+  virtio_input (aios はモジュール) のほか同じ
 
 ## CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)
 

@@ -25,7 +25,9 @@
 # cortex-a72 にする
 # LINUX_WORK_SIZE は /work の ext4 の大きさ (既定 1G)、LINUX_WORK_DIR はその中身にするディレクトリ (mkfs.ext4 -d。
 # ふだんのしごとの test/workload.sh の道具と zig の tarball など)
-# LINUX_QEMU_ARGS は QEMU にそのまま足す (aios の bin/run.sh の AIOS_QEMU_ARGS と同じ。PCI の装置: test/pci.c)
+# LINUX_QEMU_ARGS は QEMU にそのまま足す (aios の bin/run.sh の AIOS_QEMU_ARGS と同じ。PCI の装置: test/pci.c)。
+# LINUX_DISK は作業用のディスクをつなぐ装置 (既定 virtio-blk-device。virtio-blk-pci,addr=2 なら PCI の 00:02.0: aios の
+# AIOS_VIRTIO=pci と virtioN の番号をそろえる。test/virtio.c)
 # 置き場は build/linux/ (VERSION/Image と、作るときのソースと tarball。作ったらソースは消す)。
 # 作るのに要るもの: aarch64-linux-gnu-gcc、make、flex、bison、bc、curl、xz。動かすのに qemu-system-aarch64、mkfs.ext4、debugfs
 set -e
@@ -207,7 +209,7 @@ boot() {
   fi
   timeout 1800 qemu-system-aarch64 -M "$machine" -cpu "${LINUX_CPU:-max}" -m 2G -smp "${LINUX_SMP:-1}" -nographic -no-reboot "$@" ${LINUX_QEMU_ARGS:-} \
     -kernel "$image" -initrd "$tmp/initrd" -append "$append" \
-    -drive file="$tmp/work.img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
+    -drive file="$tmp/work.img",if=none,format=raw,id=hd0 -device "${LINUX_DISK:-virtio-blk-device}",drive=hd0 \
     > "$tmp/serial" 2>&1 || true
 }
 

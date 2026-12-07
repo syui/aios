@@ -789,7 +789,7 @@ pub fn mac() -> Option<[u8; 6]> {
 
 /// eth0 の virtio の装置の、Linux の virtio バスでの番号 (virtioN)
 pub fn virtio_index() -> Option<usize> {
-    get().map(|n| crate::virtio::linux_index(n.dev.virtio.mmio.base))
+    get().and_then(|n| crate::virtio::index_of(n.dev.virtio.mmio.base))
 }
 
 /// 今のアドレスとネットマスクの長さ

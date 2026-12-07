@@ -381,6 +381,7 @@ pub fn init() -> bool {
         }
         let irq = hc.irq;
         hcs().push(hc);
+        crate::pci::bind(i, "xhci_hcd");
         if let Some(irq) = irq {
             crate::irq::request(irq, intr);
         }

@@ -234,6 +234,7 @@ pub fn init() -> bool {
             );
             let irq = n.irq;
             *NVME.get() = Some(n);
+            crate::pci::bind(i, "nvme");
             if let Some(irq) = irq {
                 crate::irq::request(irq, intr);
                 w32(regs + INTMC, 1);

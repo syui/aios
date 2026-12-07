@@ -4,7 +4,8 @@
 // BAR とブリッジの窓は、DTB なら Linux の pci_bus_size_bridges と pci_bus_assign_resources と同じ並べかたで割り当てて
 // 書き、ACPI はファームウェアのものをそのまま使う。PCIe のリンクの ASPM は、DTB なら両はしにあるもの (L0s、L1) を
 // 入れる (Linux 6.18 からの devicetree の既定)。見つけたものは /sys/bus/pci と /sys/devices/pci0000:00 (sysfs.rs) に。
-// ドライバはまだない (aios の virtio は virtio-mmio)
+// ドライバ (virtio-pci: virtio.rs、NVMe: nvme.rs、xHCI: xhci.rs) がつかむと bind で覚える (/sys の driver のリンクと
+// /sys/bus/pci/drivers)
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -508,6 +509,27 @@ pub fn enable(i: usize) {
 /// 使えるようにした装置 (/sys の enable: Linux の enable_cnt)
 static ENABLED: [core::sync::atomic::AtomicBool; 255] = [const { core::sync::atomic::AtomicBool::new(false) }; 255];
 
+/// aios にある PCI のドライバ (Linux の pci_register_driver の名前: /sys/bus/pci/drivers/NAME。ドライバは装置が
+/// なくても置く)
+pub const DRIVERS: [&str; 3] = ["nvme", "virtio-pci", "xhci_hcd"];
+/// /sys/bus/pci/drivers/NAME のファイル (Linux の driver の bind、unbind、uevent と、PCI の new_id、remove_id。どれも
+/// 書くだけ 0200)
+pub const DRIVER_FILES: [&str; 5] = ["bind", "new_id", "remove_id", "uevent", "unbind"];
+/// 装置をつかんだドライバ (DRIVERS の番号 + 1。0 はなし: Linux の dev->driver)
+static BOUND: [core::sync::atomic::AtomicU8; 255] = [const { core::sync::atomic::AtomicU8::new(0) }; 255];
+
+/// ドライバ name が装置 i をつかんだ (Linux の really_probe が driver のリンクを置く)
+pub fn bind(i: usize, name: &str) {
+    if let (Some(k), Some(b)) = (DRIVERS.iter().position(|d| *d == name), BOUND.get(i)) {
+        b.store(k as u8 + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 装置 i をつかんだドライバ (DRIVERS の番号)
+pub fn driver(i: usize) -> Option<usize> {
+    BOUND.get(i).map(|b| b.load(core::sync::atomic::Ordering::Relaxed) as usize).filter(|&k| k > 0).map(|k| k - 1)
+}
+
 impl Dev {
     /// 0000:BB:DD.F
     pub fn name(&self) -> String {
@@ -622,6 +644,16 @@ fn speed(v: u32) -> &'static str {
 }
 
 impl Dev {
+    /// devs の中の番号
+    fn index(&self) -> usize {
+        devs().iter().position(|o| core::ptr::eq(o, self)).unwrap_or(0)
+    }
+
+    /// つかんだドライバ (DRIVERS の番号)
+    pub fn driver(&self) -> Option<usize> {
+        driver(self.index())
+    }
+
     pub fn modalias(&self) -> String {
         format!("pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{:02X}sc{:02X}i{:02X}", self.vendor, self.device, self.subvendor, self.subdevice, self.class >> 16, (self.class >> 8) as u8, self.class as u8)
     }
@@ -643,7 +675,8 @@ impl Dev {
             "revision" => format!("{:#04x}\n", self.revision),
             "modalias" => format!("{}\n", self.modalias()),
             "uevent" => format!(
-                "PCI_CLASS={:X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={}\nMODALIAS={}\n",
+                "{}PCI_CLASS={:X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={}\nMODALIAS={}\n",
+                self.driver().map_or(String::new(), |k| format!("DRIVER={}\n", DRIVERS[k])),
                 self.class,
                 self.vendor,
                 self.device,
@@ -656,16 +689,14 @@ impl Dev {
             "irq" => format!("{}\n", if rd8(self.cfg, 0x3d) != 0 { rd8(self.cfg, 0x3c) } else { 0 }),
             "local_cpus" => cpus(false),
             "local_cpulist" => cpus(true),
-            // ドライバが決めるまでの既定 (Linux の pci_setup_device: 32 ビット)
-            "dma_mask_bits" | "consistent_dma_mask_bits" => "32\n".into(),
+            // ドライバが決めるまでの既定 (Linux の pci_setup_device: 32 ビット)。aios のドライバ (virtio-pci、NVMe、
+            // xHCI) は Linux と同じく 64 ビットにする (dma_set_mask_and_coherent)
+            "dma_mask_bits" | "consistent_dma_mask_bits" => format!("{}\n", if self.driver().is_some() { 64 } else { 32 }),
             "driver_override" => "(null)\n".into(),
             "msi_bus" => "1\n".into(),
             "power_state" => "D0\n".into(),
             "devspec" => String::new(),
-            "enable" => {
-                let i = devs().iter().position(|o| core::ptr::eq(o, self)).unwrap_or(0);
-                format!("{}\n", ENABLED[i.min(ENABLED.len() - 1)].load(core::sync::atomic::Ordering::Relaxed) as u8)
-            }
+            "enable" => format!("{}\n", ENABLED[self.index().min(ENABLED.len() - 1)].load(core::sync::atomic::Ordering::Relaxed) as u8),
             // LNKCAP2 の速さの並びがあればその上 (Linux の pcie_get_speed_cap)、なければ LNKCAP
             "max_link_speed" => {
                 let cap2 = lnk(0x2c) >> 1 & 0x7f;
@@ -686,10 +717,7 @@ impl Dev {
                 }
                 t
             }
-            "reset_method" => {
-                let i = devs().iter().position(|o| core::ptr::eq(o, self)).unwrap_or(0);
-                format!("{}\n", reset_methods(devs(), i).join(" "))
-            }
+            "reset_method" => format!("{}\n", reset_methods(devs(), self.index()).join(" ")),
             // ari_enabled、broken_parity_status、enable
             _ => "0\n".into(),
         }

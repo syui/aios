@@ -1,7 +1,10 @@
 // virtio の共通部分: デバイス探し、初期化、virtqueue。つなぎかたは virtio-mmio (version 2) と virtio-pci (modern:
 // PCI の vendor の capability が指す BAR の中の共通の設定、知らせ、ISR、装置の設定。Linux の virtio_pci_modern.c)。
-// 探すのは virtio-mmio の口が先、そのあと PCI (pci.rs が見つけて BAR を割り当てたもの)
+// 探すのは virtio-mmio の口が先、そのあと PCI (pci.rs が見つけて BAR を割り当てたもの)。見つけたものは起動のときに
+// virtio のバスにのせ (register: Linux の register_virtio_device と同じく、番号 virtioN をつけ、リセットして
+// ACKNOWLEDGE)、ドライバがつかむと名前と決めた機能を覚える (/sys/bus/virtio と virtioN: sysfs.rs)
 use crate::kalloc;
+use alloc::vec::Vec;
 use crate::memlayout::{p2v, v2p, PGSIZE};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
@@ -16,6 +19,7 @@ const IRQ_BASE: u32 = 32 + 16;
 const MAGIC: usize = 0x000;
 const VERSION: usize = 0x004;
 const DEVICE_ID: usize = 0x008;
+const VENDOR_ID: usize = 0x00c;
 const DEVICE_FEATURES: usize = 0x010;
 const DEVICE_FEATURES_SEL: usize = 0x014;
 const DRIVER_FEATURES: usize = 0x020;
@@ -44,6 +48,7 @@ const F_VERSION_1: u64 = 1 << 32;
 pub const DESC_NEXT: u16 = 1;
 pub const DESC_WRITE: u16 = 2;
 
+#[derive(Clone, Copy)]
 pub struct Mmio {
     /// virtio-mmio の口の番地 (virtio-pci なら共通の設定の番地)
     pub base: usize,
@@ -191,54 +196,101 @@ fn slots() -> alloc::vec::Vec<(usize, u32)> {
     slots
 }
 
-/// Linux の virtio バスでのその装置の番号 (virtioN: rtnetlink の IFLA_PARENT_DEV_NAME): Linux は DTB の順 (番地の小さい
-/// もの) に口を見て、装置のある (DEVICE_ID が 0 でない) ものにだけ番号をつける。base は Mmio の base
-pub fn linux_index(base: usize) -> usize {
-    slots()
-        .into_iter()
-        .filter(|&(pa, _)| p2v(pa) < base)
-        .filter(|&(pa, _)| {
-            let m = Mmio { base: p2v(pa), irq: 0, pci: None };
-            m.rd(MAGIC) == 0x7472_6976 && m.rd(DEVICE_ID) != 0
-        })
-        .count()
+/// virtio のバスにのせた装置 (Linux の struct virtio_device)。番号 (virtioN の N) は DEVS の中の位置
+#[derive(Clone, Copy)]
+pub struct Dev {
+    /// 装置の種類 (1 ネット、2 ディスク、4 乱数、16 画面、18 入力、25 音) と vendor (virtio-mmio は VendorID の
+    /// レジスタ、virtio-pci は PCI の subsystem の vendor: Linux の virtio_pci_modern_probe)
+    pub id: u32,
+    pub vendor: u32,
+    pub at: At,
+    m: Mmio,
+    /// つかんだドライバの名前 (Linux の virtio_driver の名前) と、決めた機能 (Linux の dev->features)
+    pub driver: Option<&'static str>,
+    pub features: u64,
+}
+
+/// 装置をつなぐもの: virtio-mmio の口 (物理番地) か、PCI の装置 (pci::devs の番号)
+#[derive(Clone, Copy, PartialEq)]
+pub enum At {
+    Mmio(usize),
+    Pci(usize),
+}
+
+static DEVS: crate::spinlock::SpinLock<Vec<Dev>> = crate::spinlock::SpinLock::new(Vec::new());
+static REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// 装置の種類ごとのドライバの名前 (Linux の virtio_driver の .driver.name。aios にあるものだけ)
+pub fn driver_name(id: u32) -> Option<&'static str> {
+    Some(match id {
+        1 => "virtio_net",
+        2 => "virtio_blk",
+        4 => "virtio_rng",
+        16 => "virtio_gpu",
+        18 => "virtio_input",
+        25 => "virtio_snd",
+        _ => return None,
+    })
+}
+
+/// 見つけた virtio の装置をバスにのせる (1 度だけ。はじめて装置を探すとき: 起動のときの乱数 (pci::init のあと) か
+/// ディスク)。Linux と同じく virtio-mmio の口 (番地の順: DTB の順に口を見て、装置のある DEVICE_ID が 0 でないもの
+/// だけ) が先、そのあと PCI の装置 (virtio-pci のドライバがつかんで使えるようにする: Linux の virtio_pci_probe)。どれもリセットして
+/// ACKNOWLEDGE を立てる (Linux の register_virtio_device。ドライバがなければそのまま: /sys の status は 0x1)
+pub fn register() {
+    if REGISTERED.swap(true, core::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut v = Vec::new();
+    for (pa, irq) in slots() {
+        let m = Mmio { base: p2v(pa), irq, pci: None };
+        if m.rd(MAGIC) == 0x7472_6976 && m.rd(DEVICE_ID) != 0 {
+            v.push(Dev { id: m.rd(DEVICE_ID), vendor: m.rd(VENDOR_ID), at: At::Mmio(pa), m, driver: None, features: 0 });
+        }
+    }
+    for (i, id) in crate::pci::virtio_devices() {
+        let Some(m) = pci_transport(i) else { continue };
+        crate::pci::bind(i, "virtio-pci");
+        v.push(Dev { id, vendor: crate::pci::devs()[i].subvendor as u32, at: At::Pci(i), m, driver: None, features: 0 });
+    }
+    for d in &v {
+        d.m.set_status(0);
+        d.m.set_status(STATUS_ACK);
+    }
+    *DEVS.lock() = v;
+}
+
+/// バスにのせた装置 (virtioN の順)
+pub fn devices() -> Vec<Dev> {
+    register();
+    DEVS.lock().clone()
+}
+
+/// k の装置の status (Linux の status_show: そのつど装置から読む)
+pub fn status(k: usize) -> u32 {
+    devices().get(k).map_or(0, |d| d.m.status())
+}
+
+/// その口 (Mmio の base) の装置の番号 (virtioN の N: rtnetlink の IFLA_PARENT_DEV_NAME や /sys の画面の親)
+pub fn index_of(base: usize) -> Option<usize> {
+    devices().iter().position(|d| d.m.base == base)
+}
+
+fn at_name(at: At) -> alloc::string::String {
+    match at {
+        At::Mmio(pa) => alloc::format!("{:#x}", pa),
+        At::Pci(i) => crate::pci::devs()[i].name(),
+    }
 }
 
 /// device_id の装置の nth 番目 (0 から)。キーボードとタブレットのように、同じ種類がいくつもあるとき
 pub fn probe_nth(device_id: u32, wanted: u64, nth: usize) -> Option<(Mmio, u64)> {
-    let mut seen = 0;
-    let mut found = None;
-    for (pa, irq) in slots() {
-        let m = Mmio { base: p2v(pa), irq, pci: None };
-        if m.rd(MAGIC) != 0x7472_6976 || m.rd(DEVICE_ID) != device_id {
-            continue;
-        }
-        seen += 1;
-        if seen <= nth {
-            continue;
-        }
-        if m.rd(VERSION) != 2 {
-            println!("virtio: legacy device (use -global virtio-mmio.force-legacy=false)");
-            return None;
-        }
-        found = Some((m, alloc::format!("{:#x}", pa)));
-        break;
+    let (k, d) = devices().into_iter().enumerate().filter(|(_, d)| d.id == device_id).nth(nth)?;
+    let (m, at) = (d.m, at_name(d.at));
+    if m.pci.is_none() && m.rd(VERSION) != 2 {
+        println!("virtio: legacy device (use -global virtio-mmio.force-legacy=false)");
+        return None;
     }
-    if found.is_none() {
-        // virtio-pci (pci.rs が見つけたもの。PCI の順)
-        for (i, id) in crate::pci::virtio_devices() {
-            if id != device_id {
-                continue;
-            }
-            seen += 1;
-            if seen <= nth {
-                continue;
-            }
-            found = Some((pci_transport(i)?, crate::pci::devs()[i].name()));
-            break;
-        }
-    }
-    let (m, at) = found?;
     m.set_status(0);
     m.set_status(STATUS_ACK | STATUS_DRIVER);
     let dev = m.device_features();
@@ -252,6 +304,9 @@ pub fn probe_nth(device_id: u32, wanted: u64, nth: usize) -> Option<(Mmio, u64)>
     if m.status() & STATUS_FEATURES_OK == 0 {
         println!("virtio: device {} at {} refused features {:#x}", device_id, at, feats);
         return None;
+    }
+    if let Some(e) = DEVS.lock().get_mut(k) {
+        e.features = feats;
     }
     Some((m, feats))
 }
@@ -287,22 +342,9 @@ fn pci_transport(i: usize) -> Option<Mmio> {
 
 /// 見えている virtio の装置 (「ID@番地」の並び。モジュールが装置を見つけられないときに出す)
 pub fn list() -> alloc::string::String {
-    let mut slots = alloc::vec::Vec::new();
-    if crate::dtb::described() {
-        crate::dtb::each_virtio(|base, _| slots.push(base as usize));
-        slots.sort();
-    } else {
-        slots.extend((0..MMIO_SLOTS).map(|i| MMIO_BASE + i * MMIO_STRIDE));
-    }
     let mut s = alloc::string::String::new();
-    for pa in slots {
-        let m = Mmio { base: p2v(pa), irq: 0, pci: None };
-        if m.rd(MAGIC) == 0x7472_6976 && m.rd(DEVICE_ID) != 0 {
-            s.push_str(&alloc::format!(" {}@{:#x}", m.rd(DEVICE_ID), pa));
-        }
-    }
-    for (i, id) in crate::pci::virtio_devices() {
-        s.push_str(&alloc::format!(" {}@{}", id, crate::pci::devs()[i].name()));
+    for d in devices() {
+        s.push_str(&alloc::format!(" {}@{}", d.id, at_name(d.at)));
     }
     if s.is_empty() {
         s.push_str(" none");
@@ -310,8 +352,12 @@ pub fn list() -> alloc::string::String {
     s
 }
 
+/// ドライバが使いはじめる (DRIVER_OK)。その装置をつかんだドライバの名前を覚える (/sys の driver のリンク)
 pub fn ready(m: &Mmio) {
     m.set_status(STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
+    if let Some(d) = DEVS.lock().iter_mut().find(|d| d.m.base == m.base) {
+        d.driver = driver_name(d.id);
+    }
 }
 
 #[repr(C)]

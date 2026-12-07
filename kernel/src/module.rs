@@ -68,6 +68,11 @@ pub fn load(image: &[u8]) -> Result<i64, i64> {
     Ok(0)
 }
 
+/// NAME のモジュールを起こしたか (/sys/bus/virtio/drivers のドライバ)
+pub fn loaded(name: &str) -> bool {
+    modules().iter().any(|m| m.name == name && m.loaded)
+}
+
 /// rmmod: 止めることはまだできない
 pub fn unload(name: &str) -> Result<i64, i64> {
     if !crate::proc::current().cred.capable(crate::cred::CAP_SYS_MODULE) {

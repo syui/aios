@@ -276,13 +276,9 @@ fn reap() {
     }
 }
 
-/// /dev/dri を置く (gpu.rs が 3D のある virtio-gpu を見つけたとき)
-pub fn init(pa: usize) {
-    let parent = format!("{:x}.virtio_mmio", pa);
-    let uevent = format!(
-        "DRIVER=virtio-mmio\nOF_NAME=virtio_mmio\nOF_FULLNAME=/virtio_mmio@{:x}\nOF_COMPATIBLE_0=virtio,mmio\nOF_COMPATIBLE_N=1\nMODALIAS=of:Nvirtio_mmioT(null)Cvirtio,mmio\n",
-        pa
-    );
+/// /dev/dri を置く (gpu.rs が virtio-gpu を見つけたとき)。/sys の card0 と renderD128 は、その virtio の装置 (vdev:
+/// virtioN の N) の下の drm/
+pub fn init(vdev: usize) {
     for (name, minor) in [("card0", 0), ("renderD128", RENDER)] {
         // Linux の devtmpfs は 0600 で、udev が video / render のグループに 0660 にする。aios には udev がないので、
         // /dev/fb0 と同じく、だれでも使える 0666
@@ -294,8 +290,7 @@ pub fn init(pa: usize) {
             devname: format!("dri/{}", name),
             devtype: "drm_minor",
             class: "drm",
-            parent: parent.clone(),
-            parent_uevent: uevent.clone(),
+            vdev,
         });
     }
     file::register_chrdev(MAJOR, |mi, _| (mi == 0 || mi == RENDER).then(|| Ok(Kind::Ops(Rc::new(DrmFile::new(mi))))));
