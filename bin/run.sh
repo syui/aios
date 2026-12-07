@@ -102,10 +102,13 @@ fi
 vt=device
 [ "${AIOS_VIRTIO:-}" = pci ] && vt=pci
 set -- -netdev "user,id=n0$fwd" -device virtio-net-$vt,netdev=n0 -global virtio-mmio.force-legacy=false
+# AIOS_DISK_BUS=nvme: ディスクを virtio-blk ではなく NVMe (PCIe) に (ほんものの UEFI の機械のディスク。kernel/src/nvme.rs)
+blk=virtio-blk-$vt
+[ "${AIOS_DISK_BUS:-}" = nvme ] && blk=nvme,serial=aios
 if [ -f "$disk" ]; then
   set -- "$@" \
     -drive file="$disk",if=none,format=raw,id=hd0${AIOS_DISK_OPTS:+,$AIOS_DISK_OPTS} \
-    -device virtio-blk-$vt,drive=hd0
+    -device $blk,drive=hd0
 fi
 set -- "$@" -device virtio-rng-$vt
 out=-nographic

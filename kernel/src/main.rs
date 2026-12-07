@@ -83,6 +83,7 @@ mod nfhook;
 mod conntrack;
 mod ctnetlink;
 mod parts;
+mod nvme;
 mod pci;
 mod pidfd;
 mod posix_timers;

@@ -1,13 +1,13 @@
-// ディスク: virtio-blk (QEMU virt) か SD カード (ラズパイ)。パーティション表を読んで、
+// ディスク: virtio-blk (QEMU virt) か NVMe (PCI の、UEFI の機械のディスク) か SD カード (ラズパイ)。パーティション表を読んで、
 //   root: ext の区画 (GPT の Linux root / Linux filesystem、MBR の 0x83)
 //   boot: FAT の区画 (GPT の EFI System Partition、MBR の 0x0b / 0x0c / 0x0e / 0xef)
 // を決める。root= で root の区画を選べる (systemd-boot などの loader entry と同じ書き方):
-//   root=/dev/vda2, root=/dev/mmcblk0p2      番号
+//   root=/dev/vda2, root=/dev/nvme0n1p2, root=/dev/mmcblk0p2      番号
 //   root=PARTUUID=<GPT の区画の GUID>        MBR なら PARTUUID=<ディスクの署名 8 桁>-<番号 2 桁>
 //   root=UUID=<ext の UUID>                  (blkid の UUID)
 // 表がなく、ディスク全体が ext なら、それが root。
 use crate::cell::Early;
-use crate::{sd, virtio_blk};
+use crate::{nvme, sd, virtio_blk};
 use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +17,7 @@ pub const SECTOR: usize = 512;
 #[derive(Clone, Copy, PartialEq)]
 enum Dev {
     Virtio,
+    Nvme,
     Sd,
 }
 
@@ -35,9 +36,19 @@ static BOOT: Early<Option<Part>> = Early::new(None);
 /// 見つけた区画 (/dev の vda1 など)。番号 0 はディスク全体 (大きさがわかるときだけ)
 static PARTS: Early<alloc::vec::Vec<Part>> = Early::new(alloc::vec::Vec::new());
 
-/// /dev のブロックデバイスの major (Linux の virtblk と mmcblk)
+/// /dev のブロックデバイスの major (Linux の virtblk と mmcblk、NVMe は blkext: 区画も 259 で、minor は 0 がディスク、
+/// 区画は見つけた順 (Linux の blk_alloc_ext_minor。区画の番号と同じになる))
 const VD_MAJOR: u32 = 254;
 const MMC_MAJOR: u32 = 179;
+const NVME_MAJOR: u32 = 259;
+
+fn major(d: Dev) -> u32 {
+    match d {
+        Dev::Virtio => VD_MAJOR,
+        Dev::Nvme => NVME_MAJOR,
+        Dev::Sd => MMC_MAJOR,
+    }
+}
 
 /// ディスクのルート (起動のとき: main.rs から fs::init へ。Linux の init/do_mounts.c の mount_root): ディスクを起こし、区画の
 /// ノード (/dev/vda、/dev/vda1 ...) を置き (fs::add_dev)、root の区画の ext2 / ext4 と、FAT の boot の区画を読む
@@ -45,6 +56,7 @@ pub fn mount_root() -> Option<crate::fs::DiskRoot> {
     // ブロックデバイスのノードを開くもの (Linux の register_blkdev)
     crate::file::register_blkdev(VD_MAJOR, |mi, _| part_of_dev(VD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p))))));
     crate::file::register_blkdev(MMC_MAJOR, |mi, _| part_of_dev(MMC_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p))))));
+    crate::file::register_blkdev(NVME_MAJOR, |mi, _| part_of_dev(NVME_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p))))));
     if !init() {
         return None;
     }
@@ -70,8 +82,7 @@ pub fn parts() -> alloc::vec::Vec<Part> {
 
 /// 区画の (major, minor)。minor は区画の番号
 pub fn dev_of_part(p: &Part) -> (u32, u32) {
-    let ma = if DEV.val() == Some(Dev::Sd) { MMC_MAJOR } else { VD_MAJOR };
-    (ma, p.num as u32)
+    (DEV.val().map_or(VD_MAJOR, major), p.num as u32)
 }
 
 /// /dev のノードの (major, minor) の区画
@@ -86,22 +97,25 @@ fn dev() -> Result<Dev, i64> {
 fn raw_read(d: Dev, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     match d {
         Dev::Virtio => virtio_blk::read(sector, buf),
+        Dev::Nvme => nvme::read(sector, buf),
         Dev::Sd => sd::read(sector, buf),
     }
 }
 
-/// 眠って待つ読み (virtio。SD はいままでどおり回って待つ)
+/// 眠って待つ読み (virtio と NVMe。SD はいままでどおり回って待つ)
 fn raw_read_wait(d: Dev, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     match d {
         Dev::Virtio => virtio_blk::read_wait(sector, buf),
+        Dev::Nvme => nvme::read_wait(sector, buf),
         Dev::Sd => sd::read(sector, buf),
     }
 }
 
-/// 眠って待つ書き (virtio。SD はいままでどおり回って待つ)
+/// 眠って待つ書き (virtio と NVMe。SD はいままでどおり回って待つ)
 fn raw_write_wait(d: Dev, sector: u64, buf: &[u8]) -> Result<(), i64> {
     match d {
         Dev::Virtio => virtio_blk::write_wait(sector, buf),
+        Dev::Nvme => nvme::write_wait(sector, buf),
         Dev::Sd => sd::write(sector, buf),
     }
 }
@@ -109,6 +123,7 @@ fn raw_write_wait(d: Dev, sector: u64, buf: &[u8]) -> Result<(), i64> {
 fn raw_write(d: Dev, sector: u64, buf: &[u8]) -> Result<(), i64> {
     match d {
         Dev::Virtio => virtio_blk::write(sector, buf),
+        Dev::Nvme => nvme::write(sector, buf),
         Dev::Sd => sd::write(sector, buf),
     }
 }
@@ -195,21 +210,20 @@ pub fn proc_diskstats() -> String {
 }
 
 /// 回るディスクか (/sys/block/*/queue/rotational と cgroup の iocost の既定: Linux の virtio-blk は回るもの
-/// (BLK_FEAT_ROTATIONAL)、SD (mmc) は回らない)
+/// (BLK_FEAT_ROTATIONAL)、NVMe と SD (mmc) は回らない)
 pub fn rotational() -> bool {
     DEV.val() == Some(Dev::Virtio)
 }
 
 /// ディスクの番号 (cgroup の io.stat と io.max の "MAJ:MIN"。区画でなくディスクそのもの)
 pub fn disk_dev() -> Option<(u32, u32)> {
-    let d = DEV.val()?;
-    Some((if d == Dev::Sd { MMC_MAJOR } else { VD_MAJOR }, 0))
+    Some((major(DEV.val()?), 0))
 }
 
 /// cgroup の根の io.stat (Linux の blkcg_print_stat: ディスクごとに "MAJ:MIN" と、読み書きがあれば数。ディスクは 1 つ)
 pub fn cgroup_io_stat() -> String {
     let Some(d) = DEV.val() else { return String::new() };
-    let ma = if d == Dev::Sd { MMC_MAJOR } else { VD_MAJOR };
+    let ma = major(d);
     let c = io_stats(0);
     let mut s = format!("{}:0 ", ma);
     if c[0] + c[3] > 0 {
@@ -246,13 +260,18 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
 }
 
 /// root の区画の sector から、pages (each バイトずつ) をつづけて、眠って待って書く (extfs の眠って書く書き出しの、
-/// ファイルの中身: キャッシュのページそのものから)。virtio は写さずに 1 つの要求で (入るだけずつ)、SD は 1 つの
+/// ファイルの中身: キャッシュのページそのものから)。virtio と NVMe は写さずに 1 つの要求で (入るだけずつ)、SD は 1 つの
 /// バッファに写してから
 pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result<(), i64> {
     let d = dev()?;
-    // 写さずに渡せるのは virtio でかたまりを 2 つ以上入れられるときだけ。ほかは 1 つのバッファに写して
-    let direct = d == Dev::Virtio && virtio_blk::max_segs() > 1;
-    let per = if direct { virtio_blk::max_segs() } else { pages.len().max(1) };
+    // 写さずに渡せるのは virtio でかたまりを 2 つ以上入れられるときと NVMe (ページごとの PRP)。ほかは 1 つのバッファに写して
+    let direct = (d == Dev::Virtio && virtio_blk::max_segs() > 1) || d == Dev::Nvme;
+    let per = match d {
+        Dev::Virtio if direct => virtio_blk::max_segs(),
+        // 1 つのコマンドのページの数 (each がページより小さければ、そのぶん多く)
+        Dev::Nvme => (nvme::max_pages() * crate::memlayout::PGSIZE / each.max(1)).max(1),
+        _ => pages.len().max(1),
+    };
     let spp = (each / SECTOR) as u64;
     let mut at = sector;
     for chunk in pages.chunks(per) {
@@ -264,7 +283,9 @@ pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result
         }
         let t0 = crate::timer::uptime_ns();
         crate::trace::blk(true, p.start + at, n);
-        let r = if direct {
+        let r = if d == Dev::Nvme {
+            nvme::write_pages_wait(p.start + at, chunk, each)
+        } else if direct {
             virtio_blk::write_pages_wait(p.start + at, chunk, each)
         } else {
             let mut buf = alloc::vec::Vec::with_capacity(chunk.len() * each);
@@ -310,6 +331,8 @@ pub fn part_name(p: &Part) -> String {
     match (d, p.num) {
         (Some(Dev::Virtio), 0) => "/dev/vda".into(),
         (Some(Dev::Virtio), n) => format!("/dev/vda{}", n),
+        (Some(Dev::Nvme), 0) => "/dev/nvme0n1".into(),
+        (Some(Dev::Nvme), n) => format!("/dev/nvme0n1p{}", n),
         (Some(Dev::Sd), 0) => "/dev/mmcblk0".into(),
         (Some(Dev::Sd), n) => format!("/dev/mmcblk0p{}", n),
         (None, _) => "none".into(),
@@ -406,13 +429,20 @@ const GPT_LINUX_FS: [u8; 16] = guid(b"0FC63DAF-8483-4772-8E79-3D69D8477DE4");
 pub fn init() -> bool {
     let d = if virtio_blk::init() {
         Dev::Virtio
+    } else if nvme::init() {
+        Dev::Nvme
     } else if sd::init() {
         Dev::Sd
     } else {
         return false;
     };
     DEV.set(Some(d));
-    if let Some(n) = virtio_blk::capacity().filter(|_| d == Dev::Virtio) {
+    let whole = match d {
+        Dev::Virtio => virtio_blk::capacity(),
+        Dev::Nvme => nvme::capacity(),
+        Dev::Sd => None,
+    };
+    if let Some(n) = whole {
         PARTS.get_mut().push(Part { start: 0, len: n, num: 0 });
     }
     let want = crate::dtb::arg("root").and_then(parse_root);
