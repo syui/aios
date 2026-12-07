@@ -12,9 +12,12 @@
 //   (Linux の check_ctrlrecip と checkintf: ドライバのある口は EBUSY)。中身はページに写して xhci.rs の submit へ (ルート
 //   ハブには xhci.rs の root_control がその場で答える)。閉じると出したままの転送をとりやめ、装置を外すと ESHUTDOWN で
 //   終わる (外したあとも REAPURB で受けとれる)
-// まだ (EOPNOTSUPP): isochronous の転送、終わりのシグナル (signr と DISCSIGNAL)、SETINTERFACE、SETCONFIGURATION、
-// RESET、RESETEP、CLEAR_HALT、ドライバを外す IOCTL (DISCONNECT) と DISCONNECT_CLAIM、CLAIM_PORT、stream、suspend の
-// もの、mmap (ENODEV)。装置を外すと (xhci.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、ioctl)、
+// - 端点と口と設定: CLEAR_HALT (装置に CLEAR_FEATURE を送る) と RESETEP は xHCI の端点の data toggle をもどし、
+//   SETINTERFACE (alternate 0) は SET_INTERFACE を送って口の端点をもどす。SETCONFIGURATION はどの口にもドライバが
+//   ないときだけ、同じ設定なら SET_CONFIGURATION を送って端点をもどす (Linux の usb_reset_configuration)
+// まだ (EOPNOTSUPP): isochronous の転送、終わりのシグナル (signr と DISCSIGNAL)、alternate 0 のほかの SETINTERFACE、
+// ほかの設定への SETCONFIGURATION、RESET、ドライバを外す IOCTL (DISCONNECT) と DISCONNECT_CLAIM、CLAIM_PORT、stream、
+// suspend のもの、mmap (ENODEV)。装置を外すと (xhci.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、ioctl)、
 // poll は POLLHUP と POLLERR (Linux の usbdev_remove)。256 からの minor (3 つ目のバスから) は /dev のノード (tmpfs の
 // major << 8 | minor) に入らない
 use crate::cell::Bkl;
@@ -42,6 +45,7 @@ const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
 const ENODATA: i64 = 61;
 const EOPNOTSUPP: i64 = 95;
+const EPIPE: i64 = 32;
 const ETIMEDOUT: i64 = 110;
 const EREMOTEIO: i64 = 121;
 const EACCES: i64 = 13;
@@ -346,6 +350,11 @@ impl UsbFile {
         r
     }
 
+    /// データのない制御転送 (Linux の usb_control_msg: 5 秒まで)
+    fn request(&self, setup: [u8; 8]) -> Result<(), i64> {
+        self.sync(Urb { id: 0, ep: 0, desc: (0, 64, 0), setup: Some(setup), len: 0, zero: false }, false, 0, 5000).map(|_| ())
+    }
+
     /// 終わった転送をひとつ (終わった順に) 返す (Linux の proc_reapurb と processcompl: IN の中身を写し、urb の status、
     /// actual_length、error_count を書いて、urb の番地を arg へ)。なければ待つ (nodelay なら EAGAIN)。外した装置は ENODEV
     fn reap(&self, arg: usize, nodelay: bool) -> Result<i64, i64> {
@@ -485,21 +494,22 @@ const SUBMITURB: u64 = ioc(2, 10, 56);
 const DISCARDURB: u64 = ioc(0, 11, 0);
 const REAPURB: u64 = ioc(1, 12, 8);
 const REAPURBNDELAY: u64 = ioc(1, 13, 8);
+const RESETEP: u64 = ioc(2, 3, 4);
+/// struct usbdevfs_setinterface { u32 interface, altsetting; }
+const SETINTERFACE: u64 = ioc(2, 4, 8);
+const SETCONFIGURATION: u64 = ioc(2, 5, 4);
+const CLEAR_HALT: u64 = ioc(2, 21, 4);
 /// usbdevfs_urb の type
 const URB_ISO: u8 = 0;
 const URB_INTERRUPT: u8 = 1;
 const URB_CONTROL: u8 = 2;
 const URB_BULK: u8 = 3;
-/// まだできないもの: RESETEP、SETINTERFACE、SETCONFIGURATION、DISCSIGNAL、IOCTL、RESET、CLEAR_HALT、CLAIM_PORT、
-/// RELEASE_PORT、DISCONNECT_CLAIM、ALLOC_STREAMS、FREE_STREAMS、FORBID_SUSPEND、ALLOW_SUSPEND、WAIT_FOR_RESUME
-const NOT_YET: [u64; 15] = [
-    ioc(2, 3, 4),
-    ioc(2, 4, 8),
-    ioc(2, 5, 4),
+/// まだできないもの: DISCSIGNAL、IOCTL、RESET、CLAIM_PORT、RELEASE_PORT、DISCONNECT_CLAIM、ALLOC_STREAMS、FREE_STREAMS、
+/// FORBID_SUSPEND、ALLOW_SUSPEND、WAIT_FOR_RESUME
+const NOT_YET: [u64; 11] = [
     ioc(2, 14, 16),
     ioc(3, 18, 16),
     ioc(0, 20, 0),
-    ioc(2, 21, 4),
     ioc(2, 24, 4),
     ioc(2, 25, 4),
     ioc(2, 27, 264),
@@ -628,6 +638,63 @@ impl UsbFile {
                 self.sync(Urb { id: 0, ep: ep as u8, desc, setup: None, len: len as usize, zero: false }, input, data, tmo)
             }
             SUBMITURB => self.submiturb(arg),
+            // Linux の proc_clearhalt: 装置に CLEAR_FEATURE (ENDPOINT_HALT) を送り (usb_clear_halt)、xHCI の端点ももどす
+            CLEAR_HALT => {
+                let ep = get_u32(arg)?;
+                self.claim(self.findintfep(ep)?)?;
+                self.request([0x02, 1, 0, 0, ep as u8, 0, 0, 0])?;
+                crate::xhci::reset_ep(self.b, self.d, ep as u8);
+                Ok(0)
+            }
+            // Linux の proc_resetep (usb_reset_endpoint: data toggle をもどす)
+            RESETEP => {
+                let ep = get_u32(arg)?;
+                self.claim(self.findintfep(ep)?)?;
+                crate::xhci::reset_ep(self.b, self.d, ep as u8);
+                Ok(0)
+            }
+            // Linux の proc_setintf と usb_set_interface: SET_INTERFACE を送り (alternate が 1 つの口は STALL してもよい)、
+            // 口の端点をもどす。alternate 0 のほかはまだ
+            SETINTERFACE => {
+                let mut c = [0u8; 8];
+                copy_in(arg, &mut c)?;
+                let (ifnum, alt) = (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), u32::from_le_bytes([c[4], c[5], c[6], c[7]]));
+                self.claim(ifnum)?;
+                let cd = u.cds.first().ok_or(-EINVAL)?;
+                let alts: Vec<u32> = walk(cd).filter(|(at, b)| b[1] == 4 && at.0 as u32 == ifnum).map(|(at, _)| at.1 as u32).collect();
+                if !alts.contains(&alt) {
+                    return Err(-EINVAL);
+                }
+                if alt != 0 {
+                    return Err(-EOPNOTSUPP);
+                }
+                match self.request([0x01, 11, 0, 0, ifnum as u8, 0, 0, 0]) {
+                    Err(e) if e != -EPIPE || alts.len() > 1 => return Err(e),
+                    _ => {}
+                }
+                let eps: Vec<u8> = walk(cd).filter(|(at, b)| at.0 as u32 == ifnum && b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
+                crate::xhci::close_eps(self.b, self.d, &eps);
+                Ok(0)
+            }
+            // Linux の proc_setconfig: どの口にもドライバがない (usbfs もつかんでいない) ときだけ。同じ設定なら
+            // usb_reset_configuration (SET_CONFIGURATION を送り、端点をもどす)。ほかの設定と、設定を外す 0 と -1 はまだ
+            SETCONFIGURATION => {
+                let c = get_u32(arg)? as i32;
+                let cd = u.cds.first().ok_or(-EINVAL)?;
+                if walk(cd).any(|(at, b)| b[1] == 4 && matches!(crate::sysusb::iface_driver(self.b, self.d, at.0 as u32), Some(Some(_)))) {
+                    return Err(-EBUSY);
+                }
+                if cd.len() > 5 && c == cd[5] as i32 {
+                    self.request([0x00, 9, c as u8, 0, 0, 0, 0, 0])?;
+                    let eps: Vec<u8> = walk(cd).filter(|(_, b)| b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
+                    crate::xhci::close_eps(self.b, self.d, &eps);
+                    return Ok(0);
+                }
+                if c != 0 && c != -1 && !u.cds.iter().any(|x| x.len() > 5 && x[5] as i32 == c) {
+                    return Err(-EINVAL);
+                }
+                Err(-EOPNOTSUPP)
+            }
             // Linux の proc_unlinkurb: arg は SUBMITURB の urb。まだ終わっていなければとりやめる (status は ENOENT)
             DISCARDURB => {
                 let id = ASYNCS.get().iter().find(|a| a.owner == self.id && !a.sync && a.userurb == arg && a.done.is_none()).map(|a| a.id);

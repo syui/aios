@@ -1468,6 +1468,11 @@ fn finish(i: usize, status: i64, actual: usize) {
 /// 転送をとりやめる (Linux の usb_kill_urb と xhci_urb_dequeue: Stop Endpoint、TD の TRB を No-Op に、止まったところが
 /// その TD の中なら Set TR Dequeue Pointer で次の TD へ。ドアベルでつづきを)。終わっていなければ ENOENT で usbfs::done
 pub fn cancel(id: u64) {
+    cancel_as(id, -ENOENT);
+}
+
+/// とりやめて status で終える (端点を閉じるときは ESHUTDOWN)
+fn cancel_as(id: u64, status: i64) {
     let Some(x) = XFERS.get().iter().find(|x| x.id == id) else { return };
     let (h, slot, dci, trbs, after) = (x.h, x.slot, x.dci, x.trbs.clone(), x.after);
     let hc = &mut hcs()[h];
@@ -1506,9 +1511,51 @@ pub fn cancel(id: u64) {
         }
     }
     if let Some(i) = XFERS.get().iter().position(|x| x.id == id) {
-        finish(i, -ENOENT, stopped);
+        finish(i, status, stopped);
     }
     w32(hc.db + 4 * slot as usize, dci);
+}
+
+/// usbfs が開いた端点を閉じる (Linux の usb_disable_endpoint: 出したままの転送は ESHUTDOWN で終わり、Configure Endpoint
+/// の drop。次に使うときに開きなおすので、data toggle ももどる: SETINTERFACE と SETCONFIGURATION)
+pub fn close_eps(b: u8, d: u8, eps: &[u8]) {
+    let Some(h) = BUSES.get().get(b as usize).map(|bu| bu.hc) else { return };
+    let hc = &mut hcs()[h];
+    let Some(x) = hc.devs.iter().position(|x| x.sys == Some((b, d))) else { return };
+    let slot = hc.devs[x].slot;
+    let drop: Vec<u32> = eps.iter().map(|&ep| (ep & 0xf) as u32 * 2 + (ep >> 7) as u32).filter(|&c| hc.devs[x].eps.iter().any(|e| e.dci == c)).collect();
+    if drop.is_empty() {
+        return;
+    }
+    while let Some(id) = XFERS.get().iter().find(|t| t.slot == slot && drop.contains(&t.dci)).map(|t| t.id) {
+        cancel_as(id, -ESHUTDOWN);
+    }
+    let dev = &hc.devs[x];
+    let keep = dev.hids.iter().map(|e| e.dci).chain(dev.status.iter().map(|e| e.dci)).chain(dev.eps.iter().map(|e| e.dci).filter(|c| !drop.contains(c)));
+    let last = keep.fold(1, u32::max);
+    hc.clear_in(x);
+    let w = |p: *mut u32, k: usize, v: u32| unsafe { write_volatile(p.add(k), v) };
+    w(hc.ctx(x, 0), 0, drop.iter().fold(0, |m, c| m | 1 << c));
+    w(hc.ctx(x, 0), 1, 1);
+    hc.slot_ctx(x, last);
+    barrier();
+    let in_pa = v2p(hc.devs[x].in_ctx as usize) as u64;
+    let _ = hc.command([lo(in_pa), hi(in_pa), 0, TRB_CONFIGURE_EP << 10 | slot << 24]);
+    let dev = &mut hc.devs[x];
+    while let Some(k) = dev.eps.iter().position(|e| drop.contains(&e.dci)) {
+        dev.eps.remove(k).ring.free();
+    }
+}
+
+/// 端点の data toggle をもどす (Linux の usb_reset_endpoint と xhci_endpoint_reset: CLEAR_HALT と RESETEP)。開いていれば
+/// 閉じて、次に使うときに開きなおす。転送を出したままならしない (Linux も EP not empty でことわる)
+pub fn reset_ep(b: u8, d: u8, ep: u8) {
+    let Some(h) = BUSES.get().get(b as usize).map(|bu| bu.hc) else { return };
+    let Some(slot) = hcs()[h].devs.iter().find(|x| x.sys == Some((b, d))).map(|x| x.slot) else { return };
+    let dci = (ep & 0xf) as u32 * 2 + (ep >> 7) as u32;
+    if !XFERS.get().iter().any(|t| t.slot == slot && t.dci == dci) {
+        close_eps(b, d, &[ep]);
+    }
 }
 
 /// イベントを読む (usbfs が転送の終わりを待つとき)

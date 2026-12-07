@@ -129,7 +129,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   CLAIMINTERFACE と RELEASEINTERFACE (/sys の口のドライバが usbfs に。閉じたら放す)、DROP_PRIVILEGES。転送 (libusb が
   装置と話すもの): CONTROL と BULK は終わるまで待ち (時間切れは ETIMEDOUT)、SUBMITURB (制御、bulk、割り込み) と
   REAPURB、REAPURBNDELAY、DISCARDURB。xHCI の端点ははじめて使うときに開き、とりやめは Stop Endpoint と Set TR
-  Dequeue Pointer。ルートハブへの制御転送は Linux の rh_call_control と同じにその場で答える。
+  Dequeue Pointer。ルートハブへの制御転送は Linux の rh_call_control と同じにその場で答える。CLEAR_HALT、RESETEP、
+  SETINTERFACE (alternate 0)、SETCONFIGURATION (どの口もドライバがないとき、同じ設定へ) は端点をもどす。
   USB 2 のハブ (Linux の drivers/usb/core/hub.c): hub descriptor を読んで slot をハブにし、ポートに電源を入れて、
   上の段から順に、つながったポートをリセットして数える (slot context の Route String と、HS のハブの下の LS と FS
   の装置は TT。devnum は Linux と同じ順。QEMU はポートが 1 つしか空いていないとハブを足す)。つないだり外したり
@@ -137,8 +138,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   装置とその下を消し (evdev と /dev/bus/usb の開いている fd は ENODEV、poll は POLLHUP と POLLERR)、つながった装置を
   数える。devnum は Linux の choose_devnum、inputN は通し番号、eventN は空いているいちばん小さい番号。
   まだ: USB 3 のハブの下の装置、Consumer のキー (音の大きさなど)、ジョイスティックとペン、LED をつける出力、
-  キーのくり返し、HID でない USB の装置 (ストレージなど)、usbfs の isochronous の転送と SETINTERFACE、
-  SETCONFIGURATION、CLEAR_HALT、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブへのハブの class の要求 (STALL)
+  キーのくり返し、HID でない USB の装置 (ストレージなど)、usbfs の isochronous の転送とほかの alternate、
+  ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブへのハブの class の要求 (STALL)
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
@@ -154,8 +155,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   evdev.c が同じ (urbnum のほか)。つないだり外したりは test/usbplug.py (test/usbplug.c を手本の Linux と aios で
   同時に動かし、それぞれの用意ができたら QEMU のモニタに device_del と device_add を送る) で、ルートのポート、ハブの
   ポート、ハブごとが同じ (出したままの転送は外すと ESHUTDOWN)。usbfs の転送は test/usbxfer.c (ldiff --root。usb.c と
-  同じ装置で: 装置ごとの CONTROL、usb-ccid の BULK、SUBMITURB と REAPURB、DISCARDURB) が、ルートのポートでもハブの下
-  でも同じ。
+  同じ装置で: 装置ごとの CONTROL、usb-ccid の BULK、SUBMITURB と REAPURB、DISCARDURB、CLEAR_HALT から
+  SETCONFIGURATION まで) が、ルートのポートでもハブの下でも同じ。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、MSI-X の msi_irqs/ と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。

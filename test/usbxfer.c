@@ -4,7 +4,8 @@
 // STALL: EPIPE。wLength が大きすぎる、data がない、読むだけで開いた)。BULK の端点のある装置 (usb-ccid) は
 // USBDEVFS_BULK で CCID の GetSlotStatus を送って答えを読む (ないものを読むと ETIMEDOUT)。そのあと SUBMITURB と
 // REAPURB / REAPURBNDELAY (制御と bulk。終わったものがあれば poll は POLLOUT。2 ページの制御転送と SHORT_NOT_OK)、
-// DISCARDURB (待っている bulk の IN をとりけす。出したまま閉じたあとも使える)
+// DISCARDURB (待っている bulk の IN をとりけす。出したまま閉じたあとも使える)。CLEAR_HALT、RESETEP、SETINTERFACE、
+// SETCONFIGURATION
 // 装置は test/usb.c と同じ (AIOS_QEMU_ARGS / LINUX_QEMU_ARGS='-device qemu-xhci,p2=8,p3=8 -device usb-kbd ...
 // -device usb-ccid'。aios は modprobe usbhid のあと test/ldiff.sh --root usbxfer)
 #include <dirent.h>
@@ -247,6 +248,36 @@ static void dev(const char *path, const char *sysname) {
     unsigned char m3[10] = {0x65, 0, 0, 0, 0, 0, 3, 0, 0, 0};
     bulk(fd, "BULK OUT after close", bout, m3, 10, 1000);
     bulk(fd, "BULK IN after close", bin, b, sizeof b, 1000);
+  }
+  // 端点と口と設定 (Linux の proc_clearhalt、proc_resetep、proc_setintf、proc_setconfig: ドライバのある口は EBUSY、
+  // 設定はどの口もドライバがない (usbfs もつかんでいない) ときだけ。同じ設定なら usb_reset_configuration)
+  unsigned int e = bin ? bin : 0x81;
+  res("CLEAR_HALT", ioctl(fd, USBDEVFS_CLEAR_HALT, &e));
+  res("RESETEP", ioctl(fd, USBDEVFS_RESETEP, &e));
+  e = 0x0f;
+  res("CLEAR_HALT 0x0f", ioctl(fd, USBDEVFS_CLEAR_HALT, &e));
+  res("RESETEP 0x0f", ioctl(fd, USBDEVFS_RESETEP, &e));
+  struct usbdevfs_setinterface si = {0, 0};
+  res("SETINTERFACE 0 0", ioctl(fd, USBDEVFS_SETINTERFACE, &si));
+  si.altsetting = 1;
+  res("SETINTERFACE 0 1", ioctl(fd, USBDEVFS_SETINTERFACE, &si));
+  si.interface = 9, si.altsetting = 0;
+  res("SETINTERFACE 9 0", ioctl(fd, USBDEVFS_SETINTERFACE, &si));
+  int cfg = 1;
+  res("SETCONFIGURATION 1", ioctl(fd, USBDEVFS_SETCONFIGURATION, &cfg));
+  if (bin && bout) {
+    unsigned int i0 = 0;
+    res("RELEASEINTERFACE 0", ioctl(fd, USBDEVFS_RELEASEINTERFACE, &i0));
+    if (strncmp(sysname, "usb", 3))
+      sysdrv(sysname, 0);
+    res("SETCONFIGURATION 1 released", ioctl(fd, USBDEVFS_SETCONFIGURATION, &cfg));
+    cfg = 2;
+    res("SETCONFIGURATION 2", ioctl(fd, USBDEVFS_SETCONFIGURATION, &cfg));
+    unsigned char m4[10] = {0x65, 0, 0, 0, 0, 0, 4, 0, 0, 0};
+    bulk(fd, "BULK OUT after SETCONFIGURATION", bout, m4, 10, 1000);
+    bulk(fd, "BULK IN after SETCONFIGURATION", bin, b, sizeof b, 1000);
+    if (strncmp(sysname, "usb", 3))
+      sysdrv(sysname, 0);
   }
   close(fd);
   // 読むだけで開くと EPERM
