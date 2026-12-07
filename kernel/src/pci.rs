@@ -101,8 +101,10 @@ pub fn root_bus() -> Option<u8> {
     ROOT.get().copied()
 }
 
+// 設定空間と BAR の読み書きは mmio.rs の 1 命令のもので (read_volatile だとコンパイラが番地を進める形の ldr を選ぶ
+// ことがあり、Mac の HVF は真似できずに QEMU が止まる: hvf_handle_exception の isv)
 fn rd32(va: usize, off: usize) -> u32 {
-    unsafe { core::ptr::read_volatile((va + (off & !3)) as *const u32) }
+    crate::mmio::r32(va + (off & !3))
 }
 
 fn rd16(va: usize, off: usize) -> u16 {
@@ -114,7 +116,7 @@ fn rd8(va: usize, off: usize) -> u8 {
 }
 
 fn wr32(va: usize, off: usize, v: u32) {
-    unsafe { core::ptr::write_volatile((va + (off & !3)) as *mut u32, v) }
+    crate::mmio::w32(va + (off & !3), v)
 }
 
 /// capability の並びから id のものの位置 (Linux の pci_find_capability)
@@ -695,7 +697,7 @@ impl Dev {
 }
 
 fn wr8(va: usize, off: usize, v: u8) {
-    unsafe { core::ptr::write_volatile((va + off) as *mut u8, v) }
+    crate::mmio::w8(va + off, v)
 }
 
 impl Dev {
@@ -767,7 +769,7 @@ fn res_name(i: usize) -> String {
 }
 
 fn wr16(va: usize, off: usize, v: u16) {
-    unsafe { core::ptr::write_volatile((va + (off & !1)) as *mut u16, v) }
+    crate::mmio::w16(va + (off & !1), v)
 }
 
 /// Linux の pci_size: 1 を書いて読んだ値から、いちばん下の立っているビットが大きさ
@@ -1407,16 +1409,14 @@ pub fn bar_rw(d: &Dev, k: usize, off: usize, buf: &mut [u8], write: bool) -> Res
     let n = buf.len().min(size - off);
     let Some(&io) = IO_CPU.get() else { return Err(-ENXIO) };
     let va = crate::memlayout::map_device((io + r.start) as usize + off, n).ok_or(-ENXIO)?;
-    unsafe {
-        match (n, write) {
-            (1, false) => buf[0] = core::ptr::read_volatile(va as *const u8),
-            (2, false) => buf[..2].copy_from_slice(&core::ptr::read_volatile(va as *const u16).to_le_bytes()),
-            (4, false) => buf[..4].copy_from_slice(&core::ptr::read_volatile(va as *const u32).to_le_bytes()),
-            (1, true) => core::ptr::write_volatile(va as *mut u8, buf[0]),
-            (2, true) => core::ptr::write_volatile(va as *mut u16, u16::from_le_bytes([buf[0], buf[1]])),
-            (4, true) => core::ptr::write_volatile(va as *mut u32, u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
-            _ => return Err(-EINVAL),
-        }
+    match (n, write) {
+        (1, false) => buf[0] = crate::mmio::r8(va),
+        (2, false) => buf[..2].copy_from_slice(&crate::mmio::r16(va).to_le_bytes()),
+        (4, false) => buf[..4].copy_from_slice(&crate::mmio::r32(va).to_le_bytes()),
+        (1, true) => crate::mmio::w8(va, buf[0]),
+        (2, true) => crate::mmio::w16(va, u16::from_le_bytes([buf[0], buf[1]])),
+        (4, true) => crate::mmio::w32(va, u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
+        _ => return Err(-EINVAL),
     }
     Ok(n)
 }
