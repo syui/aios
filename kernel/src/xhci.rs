@@ -401,6 +401,8 @@ pub fn init() -> bool {
         }
     }
     BUSES.set(buses);
+    // /dev/bus/usb (usbfs.rs)
+    crate::usbfs::init();
     if !hcs().is_empty() {
         crate::timer::every(1, poll);
     }

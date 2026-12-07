@@ -11,9 +11,11 @@
 //   .../N-P:C.I/BBBB:VVVV:PPPP.NNNN     HID の装置 (Linux の drivers/hid/hid-core.c。ドライバは hid-generic): country、
 //                                       report_descriptor、id/ と、その入力の装置の input/inputN (sysfs.rs の Node::Inp)
 //   /sys/bus/hid/{devices/NAME,drivers/hid-generic,drivers_autoprobe,drivers_probe,uevent}
-// CONFIG_PM のない Linux と同じく power/ はない。まだ: dev と uevent の MAJOR (/dev/bus/usb の usbfs がない)、HID の group
-// (いつも generic の 0001: Linux の hid_scan_report の multitouch など)、書いて変えるもの (authorized、remove、
-// bConfigurationValue、ポートの disable など: EOPNOTSUPP)、ドライバの bind と unbind
+//   /sys/dev/char/189:N                 装置へのリンク (usbfs.rs の /dev/bus/usb/BBB/DDD の番号。口を usbfs がつかめば、
+//                                       その口のドライバは usbfs)
+// CONFIG_PM のない Linux と同じく power/ はない。まだ: HID の group (いつも generic の 0001: Linux の hid_scan_report の
+// multitouch など)、書いて変えるもの (authorized、remove、bConfigurationValue、ポートの disable など: EOPNOTSUPP)、
+// ドライバの bind と unbind
 use crate::vfs::*;
 use crate::xhci::{Bus, UsbDev, buses};
 use alloc::format;
@@ -72,6 +74,8 @@ pub enum U {
     HDrv,
     HDrvFile(u8),
     HDrvLink(D, u8),
+    /// /sys/dev/char/189:N (装置へのリンク)
+    DevLink(D),
 }
 
 /// 親 (sysfs.rs の木のどこか)
@@ -81,6 +85,8 @@ pub enum Up {
     Bus,
     /// PCI の装置 (pci.rs の番号)
     Pci(usize),
+    /// /sys/dev/char
+    DevChar,
 }
 
 /// /sys/bus/usb のファイル (Linux の bus_attrs と uevent)
@@ -89,8 +95,8 @@ const BUS_FILES: [(&str, u32); 3] = [("drivers_autoprobe", 0o644), ("drivers_pro
 const DRIVERS: [&str; 4] = ["hub", "usb", "usbfs", "usbhid"];
 /// ドライバのファイル (口のドライバは new_id と remove_id も: Linux の usb_create_newid_files。usb は装置のドライバ)
 const DRV_FILES: [(&str, u32); 5] = [("bind", 0o200), ("new_id", 0o644), ("remove_id", 0o644), ("uevent", 0o200), ("unbind", 0o200)];
-/// 装置のファイル (Linux の dev_attrs、dev_string_attrs と dev_bin_attrs、ルートハブの usb_bus_attrs と uevent。dev はまだ)
-const DEV_FILES: [(&str, u32); 37] = [
+/// 装置のファイル (Linux の dev_attrs、dev_string_attrs と dev_bin_attrs、ルートハブの usb_bus_attrs、dev と uevent)
+const DEV_FILES: [(&str, u32); 38] = [
     ("authorized", 0o644),
     ("authorized_default", 0o644),
     ("avoid_reset_quirk", 0o644),
@@ -108,6 +114,7 @@ const DEV_FILES: [(&str, u32); 37] = [
     ("busnum", 0o444),
     ("configuration", 0o444),
     ("descriptors", 0o444),
+    ("dev", 0o444),
     ("devnum", 0o444),
     ("devpath", 0o444),
     ("devspec", 0o444),
@@ -263,13 +270,17 @@ fn all() -> impl Iterator<Item = D> {
     })
 }
 
-/// 口をつかんでいるドライバ (DRIVERS の番号: ルートハブは hub、usbhid がつかんだ HID の口は usbhid)
+/// 口をつかんでいるドライバ (DRIVERS の番号: ルートハブは hub、usbhid がつかんだ HID の口は usbhid、usbfs.rs が
+/// つかんだ口は usbfs)
 fn intf_driver(x: D) -> Option<u8> {
     let u = dev(x)?;
     if u.port == 0 {
         return Some(0);
     }
     let n = intf(x)?.desc[2];
+    if crate::usbfs::claimed(x.b, x.d, n) {
+        return Some(2);
+    }
     u.hids.iter().any(|h| h.iface == n).then_some(3)
 }
 
@@ -465,6 +476,21 @@ pub fn hid_input(u: U) -> Option<usize> {
     }
 }
 
+/// /sys/dev/char の USB の装置 (189:N と U)
+pub fn dev_chars() -> Vec<(String, U)> {
+    all().filter(|x| x.i == DEV).filter_map(|x| Some((format!("{}:{}", crate::usbfs::MAJOR, crate::usbfs::minor(bus(x.b)?, dev(x)?)), U::DevLink(x)))).collect()
+}
+
+// ---- usbfs.rs から ----
+
+/// 装置 (buses の b 番目のバスの d 番目) の口 (bInterfaceNumber) のドライバ: 口がなければ None、ドライバがなければ
+/// Some(None) (Linux の usb_ifnum_to_if と intf->dev.driver)
+pub fn iface_driver(b: u8, d: u8, ifnum: u32) -> Option<Option<&'static str>> {
+    let x = D { b, d, i: DEV };
+    let i = intfs(dev(x)?).iter().position(|f| f.desc[2] as u32 == ifnum)?;
+    Some(intf_driver(D { i: i as u8, ..x }).map(|k| DRIVERS[k as usize]))
+}
+
 /// PCI の装置 i の下のルートハブ (名前と U)
 pub fn pci_children(i: usize) -> Vec<(String, U)> {
     let mut v = Vec::new();
@@ -514,6 +540,7 @@ pub fn ino(u: U) -> u64 {
         U::HDrv => (27, 0),
         U::HDrvFile(f) => (28, f as u64),
         U::HDrvLink(x, h) => (29, d(x) | (h as u64) << 8),
+        U::DevLink(x) => (30, d(x)),
     };
     1 << 52 | k << 44 | v
 }
@@ -539,6 +566,7 @@ pub fn parent(u: U) -> Up {
         U::HBusLink(..) => Up::U(U::HDevs),
         U::HDrv => Up::U(U::HDrivers),
         U::HDrvFile(_) | U::HDrvLink(..) => Up::U(U::HDrv),
+        U::DevLink(_) => Up::DevChar,
     }
 }
 
@@ -562,6 +590,7 @@ pub fn link(u: U) -> Option<String> {
         U::HidLink(x, _, _) => format!("../{}bus/hid", up(x)?),
         U::HBusLink(x, h) => format!("../../../devices/{}", hid_path(x, h)?),
         U::HDrvLink(x, h) => format!("../../../../devices/{}", hid_path(x, h)?),
+        U::DevLink(x) => format!("../../devices/{}", path(x)?),
         _ => return None,
     })
 }
@@ -783,6 +812,7 @@ fn dev_file(x: D, f: &str) -> Result<Vec<u8>, i64> {
             }
             return Ok(v);
         }
+        "dev" => format!("{}:{}\n", crate::usbfs::MAJOR, crate::usbfs::minor(bu, u)),
         "devnum" => format!("{}\n", u.devnum),
         "devpath" => format!("{}\n", u.port),
         "devspec" => "(null)\n".into(),
@@ -798,7 +828,11 @@ fn dev_file(x: D, f: &str) -> Result<Vec<u8>, i64> {
         "remove" => return Err(-EACCES),
         "speed" => format!("{}\n", speed(u)),
         "uevent" => format!(
-            "DEVTYPE=usb_device\nDRIVER=usb\nPRODUCT={:x}/{:x}/{:x}\nTYPE={}/{}/{}\nBUSNUM={:03}\nDEVNUM={:03}\n",
+            "MAJOR={}\nMINOR={}\nDEVNAME=bus/usb/{:03}/{:03}\nDEVTYPE=usb_device\nDRIVER=usb\nPRODUCT={:x}/{:x}/{:x}\nTYPE={}/{}/{}\nBUSNUM={:03}\nDEVNUM={:03}\n",
+            crate::usbfs::MAJOR,
+            crate::usbfs::minor(bu, u),
+            bu.num,
+            u.devnum,
             u16at(dd, 8),
             u16at(dd, 10),
             u16at(dd, 12),

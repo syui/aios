@@ -229,7 +229,7 @@ pub trait FileOps: core::any::Any {
     fn write_at(&self, _pos: usize, _src: &[u8]) -> Result<usize, i64> {
         Err(-ESPIPE)
     }
-    /// 大きさ (lseek の SEEK_END。None は ESPIPE)
+    /// 大きさ (lseek の SEEK_END。None は ESPIPE、seekable なら SEEK_SET と SEEK_CUR だけ)
     fn size(&self) -> Option<i64> {
         None
     }
@@ -1879,7 +1879,13 @@ impl OpenFile {
         let size = match &self.kind {
             Kind::Inode(ino, _) => ino.meta().size as i64,
             Kind::Null | Kind::Zero | Kind::Random => 0,
-            Kind::Ops(o) => o.size().ok_or(-ESPIPE)?,
+            Kind::Ops(o) => match o.size() {
+                Some(s) => s,
+                // 大きさのない位置のあるもの (usbfs) は SEEK_SET と SEEK_CUR だけ (Linux の usbdev_lseek)
+                None if o.seekable() && whence <= 1 => 0,
+                None if o.seekable() => return Err(crate::why::inval()),
+                None => return Err(-ESPIPE),
+            },
             _ => return Err(-ESPIPE),
         };
         const SEEK_DATA: u32 = 3;

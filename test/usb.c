@@ -1,17 +1,21 @@
 // USB の装置の /sys (Linux の drivers/usb/core/sysfs.c、endpoint.c と drivers/hid/hid-core.c): /sys/bus/usb のならび
 // (devices のリンク、drivers の中、ファイル) と、装置ごとのディレクトリ (usbN のルートハブ、N-P の装置、N-P:C.I の口。
 // ファイルの中身と、driver・subsystem などのリンク)。口の下の HID の装置 (BBBB:VVVV:PPPP.NNNN)、端点 (ep_NN) とハブの
-// ポート (usbN-portM) の中も。power/ と input/ の中はたどらない (名前だけ。入力の装置は test/sysclass.c)。最後に
-// /sys/bus/hid のならびと /dev/bus/usb の中。
-// aios は modprobe usbhid のあと test/ldiff.sh --root usb (AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd ...')、Linux は
-// test/linux-vm.sh rootexec に同じ LINUX_QEMU_ARGS で
+// ポート (usbN-portM) の中も。power/ と input/ の中はたどらない (名前だけ。入力の装置は test/sysclass.c)。そのあと
+// /sys/bus/hid のならびと、/dev/bus/usb の中 (usbfs: 読んだ descriptor、位置、ioctl。ドライバのない口はつかんでみて /sys の
+// ドライバも) と /sys/dev/char/189:N。
+// aios は modprobe usbhid のあと test/ldiff.sh --root usb (AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd ...'。ドライバの
+// ない口は -device usb-ccid)、Linux は test/linux-vm.sh rootexec に同じ LINUX_QEMU_ARGS で
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/usbdevice_fs.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -101,6 +105,146 @@ static void list(const char *dir, int ind, int sub) {
   }
 }
 
+static void hex(const unsigned char *b, ssize_t n) {
+  for (ssize_t i = 0; i < n; i++)
+    printf("%s%02x", i ? " " : "", b[i]);
+  printf("\n");
+}
+
+// 答えか errno
+static void res(const char *what, long r) {
+  if (r < 0)
+    printf("    %s = %s\n", what, strerror(errno));
+  else
+    printf("    %s = %ld\n", what, r);
+}
+
+// 口のドライバ (/sys の口の driver のリンクの名前)
+static void sysdrv(const char *sys, int cfg, int ifnum) {
+  char p[PATH_MAX], t[PATH_MAX] = {0};
+  // 装置の N-P:C.I (ルートハブ usbN は N-0:C.I)
+  const char *base = strrchr(sys, '/') + 1;
+  if (strchr(base, '-'))
+    snprintf(p, sizeof p, "%s/%s:%d.%d/driver", sys, base, cfg, ifnum);
+  else
+    snprintf(p, sizeof p, "%s/%s-0:%d.%d/driver", sys, base + 3, cfg, ifnum);
+  if (readlink(p, t, sizeof t - 1) < 0)
+    printf("    /sys driver = %s\n", strerror(errno));
+  else
+    printf("    /sys driver = %s\n", strrchr(t, '/') + 1);
+}
+
+// usbfs の 1 つの装置 (Linux の drivers/usb/core/devio.c): 読む、位置、ioctl、口をつかむ
+static void usbfs(const char *p, unsigned ma, unsigned mi) {
+  printf(" %s:\n", p);
+  int fd = open(p, O_RDWR);
+  if (fd < 0) {
+    printf("    open = %s\n", strerror(errno));
+    return;
+  }
+  unsigned char b[4096];
+  ssize_t n = read(fd, b, sizeof b);
+  printf("    read %zd: ", n);
+  hex(b, n > 0 ? n : 0);
+  res("read at end", read(fd, b, 16));
+  unsigned char c[16];
+  ssize_t k = pread(fd, c, 7, 15);
+  printf("    pread 7 at 15 = %zd: ", k);
+  hex(c, k > 0 ? k : 0);
+  res("lseek SEEK_END", lseek(fd, 0, SEEK_END));
+  res("lseek SEEK_SET 5", lseek(fd, 5, SEEK_SET));
+  res("lseek SEEK_CUR 3", lseek(fd, 3, SEEK_CUR));
+  k = read(fd, c, 4);
+  printf("    read 4 = %zd: ", k);
+  hex(c, k > 0 ? k : 0);
+  res("lseek SEEK_DATA", lseek(fd, 0, 3));
+  res("write", write(fd, "x", 1));
+  struct pollfd pf = {fd, POLLIN | POLLOUT, 0};
+  int pr = poll(&pf, 1, 0);
+  printf("    poll = %d revents %x\n", pr, pf.revents);
+  struct usbdevfs_connectinfo ci;
+  memset(&ci, 0xaa, sizeof ci);
+  if (ioctl(fd, USBDEVFS_CONNECTINFO, &ci) < 0)
+    res("CONNECTINFO", -1);
+  else
+    printf("    CONNECTINFO = devnum %u slow %u\n", ci.devnum, ci.slow);
+  struct usbdevfs_conninfo_ex cx;
+  memset(&cx, 0xaa, sizeof cx);
+  if (ioctl(fd, USBDEVFS_CONNINFO_EX(sizeof cx), &cx) < 0)
+    res("CONNINFO_EX", -1);
+  else
+    printf("    CONNINFO_EX = size %u bus %u dev %u speed %u ports %u: %u %u\n", cx.size, cx.busnum, cx.devnum, cx.speed, cx.num_ports, cx.ports[0], cx.ports[1]);
+  memset(&cx, 0xaa, sizeof cx);
+  if (ioctl(fd, USBDEVFS_CONNINFO_EX(8), &cx) < 0)
+    res("CONNINFO_EX(8)", -1);
+  else
+    printf("    CONNINFO_EX(8) = size %u bus %u dev %x\n", cx.size, cx.busnum, cx.devnum);
+  res("CONNINFO_EX(2)", ioctl(fd, USBDEVFS_CONNINFO_EX(2), &cx));
+  unsigned caps = 0;
+  if (ioctl(fd, USBDEVFS_GET_CAPABILITIES, &caps) < 0)
+    res("GET_CAPABILITIES", -1);
+  else
+    printf("    GET_CAPABILITIES = %#x\n", caps);
+  res("GET_SPEED", ioctl(fd, USBDEVFS_GET_SPEED));
+  res("unknown ioctl", ioctl(fd, _IO('U', 99)));
+  res("TCGETS", ioctl(fd, 0x5401, b));
+  // 口ごと (使っている設定の bNumInterfaces、口の番号は 0 から)
+  char link[64], sys[PATH_MAX];
+  snprintf(link, sizeof link, "/sys/dev/char/%u:%u", ma, mi);
+  int havesys = realpath(link, sys) != NULL;
+  int cfg = n > 18 + 5 ? b[18 + 5] : 0, nif = n > 18 + 4 ? b[18 + 4] : 0;
+  for (int i = 0; i <= nif; i++) {
+    struct usbdevfs_getdriver gd = {.interface = i};
+    printf("   interface %d:\n", i);
+    if (ioctl(fd, USBDEVFS_GETDRIVER, &gd) < 0)
+      res("GETDRIVER", -1);
+    else
+      printf("    GETDRIVER = %s\n", gd.driver);
+    unsigned u = i;
+    int r = ioctl(fd, USBDEVFS_CLAIMINTERFACE, &u);
+    res("CLAIMINTERFACE", r);
+    if (r == 0) {
+      res("CLAIMINTERFACE again", ioctl(fd, USBDEVFS_CLAIMINTERFACE, &u));
+      if (ioctl(fd, USBDEVFS_GETDRIVER, &gd) == 0)
+        printf("    GETDRIVER = %s\n", gd.driver);
+      if (havesys)
+        sysdrv(sys, cfg, i);
+      // ほかの開いたものからは EBUSY。つかんだほうを閉じれば放す
+      int fd2 = open(p, O_RDWR);
+      res("CLAIMINTERFACE other", ioctl(fd2, USBDEVFS_CLAIMINTERFACE, &u));
+      res("RELEASEINTERFACE other", ioctl(fd2, USBDEVFS_RELEASEINTERFACE, &u));
+      res("RELEASEINTERFACE", ioctl(fd, USBDEVFS_RELEASEINTERFACE, &u));
+      res("RELEASEINTERFACE again", ioctl(fd, USBDEVFS_RELEASEINTERFACE, &u));
+      if (havesys)
+        sysdrv(sys, cfg, i);
+      res("CLAIMINTERFACE", ioctl(fd, USBDEVFS_CLAIMINTERFACE, &u));
+      close(fd);
+      fd = open(p, O_RDWR);
+      res("CLAIMINTERFACE other after close", ioctl(fd2, USBDEVFS_CLAIMINTERFACE, &u));
+      close(fd2);
+      // DROP_PRIVILEGES のあとは許した口だけ
+      unsigned mask = ~(1u << i);
+      res("DROP_PRIVILEGES", ioctl(fd, USBDEVFS_DROP_PRIVILEGES, &mask));
+      res("CLAIMINTERFACE dropped", ioctl(fd, USBDEVFS_CLAIMINTERFACE, &u));
+      close(fd);
+      fd = open(p, O_RDWR);
+    }
+  }
+  unsigned u = 64;
+  res("CLAIMINTERFACE 64", ioctl(fd, USBDEVFS_CLAIMINTERFACE, &u));
+  res("RELEASEINTERFACE 64", ioctl(fd, USBDEVFS_RELEASEINTERFACE, &u));
+  u = 9;
+  res("RELEASEINTERFACE 9", ioctl(fd, USBDEVFS_RELEASEINTERFACE, &u));
+  close(fd);
+  // 読むだけで開くと ioctl は EPERM
+  fd = open(p, O_RDONLY);
+  res("O_RDONLY GET_SPEED", ioctl(fd, USBDEVFS_GET_SPEED));
+  res("O_RDONLY unknown ioctl", ioctl(fd, _IO('U', 99)));
+  n = read(fd, b, 18);
+  printf("    O_RDONLY read %zd\n", n);
+  close(fd);
+}
+
 // dir の中の数
 static int count(const char *dir) {
   char *n[256];
@@ -151,11 +295,26 @@ int main(void) {
       char q[PATH_MAX];
       snprintf(q, sizeof q, "%s/%s", p, m[j]);
       struct stat st;
-      if (stat(q, &st) == 0)
+      if (stat(q, &st) == 0) {
         printf("  %s/%s %s %o %u:%u\n", n[i], m[j], S_ISCHR(st.st_mode) ? "char" : "other", st.st_mode & 07777, major(st.st_rdev), minor(st.st_rdev));
+        usbfs(q, major(st.st_rdev), minor(st.st_rdev));
+      }
       free(m[j]);
     }
     free(n[i]);
+  }
+  // /sys/dev/char/189:N (usbfs の番号から装置へ)
+  static char *c[4096];
+  k = names("/sys/dev/char", c, 4096);
+  printf("/sys/dev/char (189:N):\n");
+  for (int i = 0; i < k; i++) {
+    if (!strncmp(c[i], "189:", 4)) {
+      char p[PATH_MAX], t[PATH_MAX] = {0};
+      snprintf(p, sizeof p, "/sys/dev/char/%s", c[i]);
+      readlink(p, t, sizeof t - 1);
+      printf("%s -> %s\n", c[i], t);
+    }
+    free(c[i]);
   }
   return 0;
 }

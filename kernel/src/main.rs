@@ -117,6 +117,7 @@ mod virtio;
 mod gpu;
 mod input;
 mod usbhid;
+mod usbfs;
 mod sound;
 mod module;
 mod virtio_blk;

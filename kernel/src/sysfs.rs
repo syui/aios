@@ -1004,6 +1004,7 @@ impl SysInode {
                 crate::sysusb::Up::U(p) => Node::Usb(p),
                 crate::sysusb::Up::Bus => Node::Bus,
                 crate::sysusb::Up::Pci(i) => Node::PciDev(i as u8),
+                crate::sysusb::Up::DevChar => Node::DevChar,
             },
             Node::Virtual => Node::Devices,
             Node::VirtualNet => Node::Virtual,
@@ -1630,6 +1631,7 @@ impl Inode for SysInode {
             Node::Dev if name == "char" => Node::DevChar,
             Node::DevChar => match inps().find(|&n| name == format!("13:{}", 64 + n as u32)) {
                 Some(n) => Node::DevCharInput(n),
+                None if name.starts_with("189:") => Node::Usb(crate::sysusb::dev_chars().into_iter().find(|c| c.0 == name).ok_or(-ENOENT)?.1),
                 None => {
                     let l = chrdevs();
                     let i = l.iter().position(|d| format!("{}:{}", d.major, d.minor) == name).ok_or(-ENOENT)?;
@@ -2151,6 +2153,9 @@ impl Inode for SysInode {
                 }
                 for n in inps() {
                     add(format!("13:{}", 64 + n as u32), Node::DevCharInput(n));
+                }
+                for (name, u) in crate::sysusb::dev_chars() {
+                    add(name, Node::Usb(u));
                 }
             }
             Node::Bus => {

@@ -102,17 +102,17 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   番号は見つけた順) と、その下の N-P (装置)、N-P:C.I (口)、ep_NN (端点)、usbN-portM (ルートハブのポート: peer と、
   つながった装置への device のリンク) で、ファイル (descriptors、bos_descriptors、idVendor、speed、bMaxPower、
   bInterfaceClass、interval など) とその中身は Linux の drivers/usb/core/ と同じ (ルートハブの descriptor は Linux の
-  hcd.c の表、manufacturer は uname の「sysname release xhci-hcd」)。/sys/bus/usb/devices はそこへのリンクで、
-  drivers は hub、usb、usbfs と usbhid。HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、report_descriptor、
-  id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と /sys/class/input はそこへの
-  リンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features (aios のドライバが話しあう機能は
-  少ない)、ドライバの bind と unbind (EOPNOTSUPP)、USB の dev と /dev/bus/usb (usbfs の文字デバイスと、uevent の
-  MAJOR)、USB の authorized、remove、bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、HID の
-  group はいつも 0001、platform の装置の of_node と firmware_node (/sys/firmware/devicetree と
-  /sys/devices/LNXSYSTM:00 がない)、ディスクの mq/ と bdi、ネットのファイルのいくつか (broadcast、tx_queue_len、
-  queues/ など)、NVMe の admin_timeout、io_timeout、reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/:
-  文字デバイスがない)。NVMe の sqsize は aios のキューの深さ - 1 で 63 (Linux は 1023)、nuse は起こしたときのもの。
-  USB の urbnum は xhci.rs が送った転送の数 (コントロールと割り込み)
+  hcd.c の表、manufacturer は uname の「sysname release xhci-hcd」)。/sys/bus/usb/devices と /sys/dev/char/189:N は
+  そこへのリンクで、drivers は hub、usb、usbfs と usbhid。HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、
+  report_descriptor、id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と
+  /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features (aios の
+  ドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、USB の authorized、remove、
+  bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、HID の group はいつも 0001、platform の装置の
+  of_node と firmware_node (/sys/firmware/devicetree と /sys/devices/LNXSYSTM:00 がない)、ディスクの mq/ と bdi、
+  ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、NVMe の admin_timeout、io_timeout、
+  reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/: 文字デバイスがない)。NVMe の sqsize は aios の
+  キューの深さ - 1 で 63 (Linux は 1023)、nuse は起こしたときのもの。USB の urbnum は xhci.rs が送った転送の数
+  (コントロールと割り込み。Linux はルートハブの割り込みも数える)
 - NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
@@ -123,8 +123,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
   (/dev/input/eventN。名前は「メーカー 製品」、id は BUS_USB と bcdHID)。キー (MSC_SCAN をつけて)、ボタン、相対と絶対の軸、
   ホイール (REL_WHEEL と REL_WHEEL_HI_RES)、LED。割り込みは INTx。/sys は上の virtio のバスのところ (sysusb.rs)。
-  まだ: ハブの下の装置、つないだり外したり、Consumer のキー (音の大きさなど)、ジョイスティックとペン、LED をつける出力、
-  キーのくり返し、HID でない USB の装置 (ストレージなど)
+  /dev/bus/usb/BBB/DDD (usbfs.rs、Linux の drivers/usb/core/devio.c。189:N で 0600): 読むと descriptor のならび。
+  ioctl は CONNECTINFO、CONNINFO_EX、GET_CAPABILITIES、GET_SPEED、GETDRIVER と、ドライバのない口をつかむ
+  CLAIMINTERFACE と RELEASEINTERFACE (/sys の口のドライバが usbfs に。閉じたら放す)、DROP_PRIVILEGES。
+  まだ: ハブの下の装置 (QEMU はポートが 1 つしか空いていないとハブを足す)、つないだり外したり、Consumer のキー (音の
+  大きさなど)、ジョイスティックとペン、LED をつける出力、キーのくり返し、HID でない USB の装置 (ストレージなど)、
+  usbfs の転送 (CONTROL、BULK、SUBMITURB など: libusb で装置と話すもの) とドライバを外す DISCONNECT (EOPNOTSUPP)
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
@@ -132,8 +136,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ext4 のルートと ctests まで。USB は `AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet'`
   と modprobe usbhid で、test/evdev.c (装置の一覧と、`evdev read SEC` で QEMU のモニタの sendkey や mouse_move のイベント) が
   手本の Linux (`test/linux-vm.sh rootexec` に同じ LINUX_QEMU_ARGS) と同じ。DTB と ACPI の両方で。test/usb.c (ldiff
-  --root) も同じ装置で、/sys/bus/usb、装置ごとの中 (HID の装置、端点、ポートも) と /sys/bus/hid が、上の「まだ」と
-  urbnum のほか同じ (usb.c は装置を数えおわるまで待つ。sysclass.c は待たないので、手本の Linux では足りないことがある)。
+  --root) は qemu-xhci,p2=8,p3=8 に -device usb-ccid (ドライバのない口) も足して、/sys/bus/usb、装置ごとの中 (HID の
+  装置、端点、ポートも)、/sys/bus/hid、/dev/bus/usb (読む、位置、ioctl、口をつかむ) と /sys/dev/char/189:N が、上の
+  「まだ」と urbnum のほか同じ (usb.c は装置を数えおわるまで待つ。sysclass.c は待たないので、手本の Linux では足りない
+  ことがある)。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、MSI-X の msi_irqs/ と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。
