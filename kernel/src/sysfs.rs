@@ -356,7 +356,11 @@ fn vdev(k: u8) -> Result<crate::virtio::Dev, i64> {
 
 /// virtio-mmio の装置の platform の名前 (Linux の of_device_make_bus_id: 番地とノードの名前)
 fn vplat_name(pa: usize) -> String {
-    format!("{:x}.virtio_mmio", pa)
+    match crate::acpi::present().then(|| crate::acpi::instance("LNRO0005", pa as u64)).flatten() {
+        // ACPI: Linux の acpi_create_platform_device は ACPI の装置の名前 (_HID:NN) のまま
+        Some(n) => format!("LNRO0005:{:02x}", n),
+        None => format!("{:x}.virtio_mmio", pa),
+    }
 }
 
 /// PCI の装置 i にのっている virtio の装置の番号
@@ -969,9 +973,12 @@ impl SysInode {
             Node::BusVirtioFile(_) | Node::BusPlatFile(_) => String::new(),
             // 書くだけのもの (Linux は読むために開くと EACCES)
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => return Err(-EACCES),
-            // virtio-mmio の platform の装置 (Linux の driver_override_show、modalias_show、of_device_uevent)
+            // virtio-mmio の platform の装置 (Linux の driver_override_show、modalias_show、of_device_uevent。ACPI で
+            // 起こしたなら acpi_device_modalias と acpi_device_uevent_modalias)
             Node::VPlatFile(_, 0) => "(null)\n".into(),
+            Node::VPlatFile(_, 1) if crate::acpi::present() => "acpi:LNRO0005:\n".into(),
             Node::VPlatFile(_, 1) => "of:Nvirtio_mmioT(null)Cvirtio,mmio\n".into(),
+            Node::VPlatFile(_, _) if crate::acpi::present() => "DRIVER=virtio-mmio\nMODALIAS=acpi:LNRO0005:\n".into(),
             Node::VPlatFile(k, _) => match vdev(k)?.at {
                 crate::virtio::At::Mmio(pa) => format!(
                     "DRIVER=virtio-mmio\nOF_NAME=virtio_mmio\nOF_FULLNAME=/virtio_mmio@{:x}\nOF_COMPATIBLE_0=virtio,mmio\nOF_COMPATIBLE_N=1\nMODALIAS=of:Nvirtio_mmioT(null)Cvirtio,mmio\n",

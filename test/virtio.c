@@ -1,8 +1,9 @@
 // virtio の装置の /sys (Linux の drivers/virtio/virtio.c): /sys/bus/virtio のならび (devices のリンク、drivers の中、
 // ファイル) と、装置ごとの virtioN のディレクトリ (どこの下か: virtio-mmio の platform の装置か PCI の装置か。device、
 // vendor、status、features、modalias、uevent の中身と、driver と subsystem のリンク)。virtioN の下のディレクトリ (block、
-// net、input など: ドライバが置くもの) はたどらない。aios は test/ldiff.sh --root virtio (AIOS_VIRTIO=pci で PCI に)、
-// Linux は test/linux-vm.sh rootexec に LINUX_QEMU_ARGS で同じ装置を
+// net、input など: ドライバが置くもの) はたどらない。virtio-mmio なら、その platform の装置の中も (DTB は ADDR.virtio_mmio、
+// ACPI は LNRO0005:NN)。aios は test/ldiff.sh --root virtio (AIOS_VIRTIO=pci で PCI に)、Linux は test/linux-vm.sh rootexec
+// に LINUX_QEMU_ARGS で同じ装置を
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -107,6 +108,15 @@ int main(void) {
     char up[4200], t[512] = {0};
     snprintf(up, sizeof up, "%s/../driver", real);
     printf("  ../driver -> %s\n", readlink(up, t, sizeof t - 1) < 0 ? strerror(errno) : t);
+    // platform の装置 (virtio-mmio: DTB は ADDR.virtio_mmio、ACPI は LNRO0005:NN) なら、その中も
+    char sub[4200], st[512] = {0};
+    snprintf(sub, sizeof sub, "%s/../subsystem", real);
+    if (readlink(sub, st, sizeof st - 1) > 0 && strstr(st, "/bus/platform")) {
+      char par[4200];
+      snprintf(par, sizeof par, "%s/..", real);
+      printf("  ../ (platform):\n");
+      walk(par, 2, 0);
+    }
     free(names[i]);
   }
   return 0;

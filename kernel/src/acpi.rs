@@ -599,6 +599,12 @@ pub fn irq_cell(compatible: &str, idx: usize) -> Option<u32> {
     }
 }
 
+/// _HID が hid の装置のうち、番地が base のものが何番目か (Linux の acpi_device_set_name の HID:NN の NN: 名前空間の順)
+pub fn instance(hid: &str, base: u64) -> Option<usize> {
+    let i = INFO.get();
+    i.devs[..i.ndevs].iter().filter(|d| hid_is(d, hid)).position(|d| d.base == base)
+}
+
 /// virtio-mmio (LNRO0005) ごとに f(番地, SPI の番号)
 pub fn each_virtio(mut f: impl FnMut(u64, u32)) {
     let i = INFO.get();

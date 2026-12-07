@@ -81,7 +81,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   並べて置ける: IRQF_SHARED)。探すのは virtio-mmio の口が先、そのあと PCI
 - virtio のバスの /sys (kernel/src/sysfs.rs、Linux の drivers/virtio/virtio.c): はじめに見るときに装置をみなバスにのせて
   (virtio::register: virtio-mmio の口が先、そのあと PCI。リセットして ACKNOWLEDGE)、Linux と同じ virtioN の番号に。
-  virtioN は virtio-mmio の platform の装置 (/sys/devices/platform/ADDR.virtio_mmio) か PCI の装置の下で、device、vendor、
+  virtioN は virtio-mmio の platform の装置 (/sys/devices/platform/ADDR.virtio_mmio。ACPI で起こしたなら Linux と同じ
+  LNRO0005:NN で、modalias と uevent も acpi:LNRO0005:) か PCI の装置の下で、device、vendor、
   status、features、modalias、uevent と driver・subsystem のリンク。/sys/bus/virtio/drivers はドライバがつかんだ装置への
   リンク (モジュールの virtio_gpu、virtio_input、virtio_snd は読みこんだときだけ)。つないでいるほうのドライバも Linux と
   同じ名前で: /sys/bus/platform/drivers の virtio-mmio と pci-host-generic、/sys/bus/pci/drivers の virtio-pci、nvme、
@@ -92,8 +93,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (name、phys、uniq、modalias、properties、uevent、id/、capabilities/ は Linux の input_dev と同じ形と値。inhibited に 1 を
   書くとイベントを捨てる) とその下の eventN (dev、uevent) で、/sys/class/input/{inputN,eventN} と /sys/dev/char/13:N は
   そこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: USB の HID の /sys (Linux は USB の
-  装置の木の下)、features (aios のドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、ACPI の virtio-mmio の名前 (Linux は
-  LNRO0005:NN)、ディスクの mq/ と bdi、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)
+  装置の木の下)、features (aios のドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、platform の
+  装置の of_node と firmware_node (/sys/firmware/devicetree と /sys/devices/LNXSYSTM:00 がない)、ディスクの mq/ と bdi、
+  ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)
 - NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
@@ -117,7 +119,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。test/virtio.c (ldiff --root)
   は /sys/bus/virtio と virtioN で、virtio-mmio のふつうの VM (Linux は LINUX_QEMU_ARGS の bus=virtio-mmio-bus.N で同じ口
   に) と AIOS_VIRTIO=pci (Linux は LINUX_DISK=virtio-blk-pci,addr=2 と、ほかの装置を addr=N で) の両方で、上の「まだ」と
-  virtio_input (aios はモジュール) のほか同じ。test/sysclass.c (ldiff --root。deep で中身も) は /sys/block、
+  virtio_input (aios はモジュール) のほか同じ。virtio-mmio の platform の装置の中も。ACPI は test/acpi-boot.sh の
+  AIOS_ACPI_CMD で動かし、Linux は LINUX_EFI=1 LINUX_ACPI=1 で同じ口 (acpi-boot.sh はディスク、ネット、乱数の順に上の口から
+  とるので、Linux は bus=virtio-mmio-bus.30 にネット、.29 に乱数) にして同じ。test/sysclass.c (ldiff --root。deep で中身も) は /sys/block、
   /sys/class/block、/sys/dev/block、/sys/class/net、/sys/class/input のリンクの先とその中で、同じ 2 つの形で同じ (手本の
   Linux の loop0-7 と sit0、区画 (手本のディスクには区画がない) と、上の「まだ」のほか。input は modprobe virtio_input の
   あと、/sys/dev/char の 13:N も)
