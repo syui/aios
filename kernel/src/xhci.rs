@@ -16,11 +16,16 @@
 //   HID        HID の口 (class 3) の割り込みの IN の端点を Configure Endpoint で開き、SET_IDLE (0)、report descriptor を
 //              usbhid.rs で読んで /dev/input/eventN に (名前は Linux と同じ「メーカー 製品」、id は BUS_USB と bcdHID)。
 //              report の届くたびにリングに戻す
+//   usbfs      ドライバのない口の転送 (usbfs.rs の CONTROL、BULK、SUBMITURB): 端点ははじめて使うときに Configure
+//              Endpoint で開き (bulk のリングは 16 ページ)、中身のページごとに TRB を置く。終わりのイベントで usbfs::done、
+//              STALL は Reset Endpoint と Set TR Dequeue Pointer で次の TD へ。とりやめは Stop Endpoint (Linux の
+//              xhci_urb_dequeue)。ルートハブへの制御転送は root_control が答える (Linux の hcd.c の rh_call_control)
 //   割り込み   INTx (線は分けあう) と、来なかったときのためのタイマ
 //
 // 数えた装置の descriptor と文字列は、ルートハブ (USB 2 と USB 3 のバス) とともに sysusb.rs の /sys/bus/usb に (buses)。
 // モジュール usbhid (modprobe usbhid で起こす。Linux の xhci_pci と usbhid)。まだ: USB 3 のハブの下の装置、HID でない
-// 装置 (ストレージなど)、MSI と MSI-X、HID の端点が止まったとき (STALL) のなおし (端点 0 は Reset Endpoint でもどす)
+// 装置 (ストレージなど)、MSI と MSI-X、HID の端点が止まったとき (STALL) のなおし (端点 0 は Reset Endpoint でもどす)、
+// isochronous の転送、ルートハブへのハブの class の要求 (GetHubDescriptor、GetPortStatus など: STALL)
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::mmio::{r32, w32};
@@ -81,24 +86,44 @@ const TRB_SETUP: u32 = 2;
 const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
+const TRB_NOOP: u32 = 8;
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_EP: u32 = 12;
 const TRB_EVALUATE_CTX: u32 = 13;
 const TRB_RESET_EP: u32 = 14;
+const TRB_STOP_EP: u32 = 15;
 const TRB_SET_DEQ: u32 = 16;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
 const EV_PORT_STATUS: u32 = 34;
 const TRB_TC: u32 = 1 << 1;
+const TRB_CH: u32 = 1 << 4;
 const TRB_ISP: u32 = 1 << 2;
 const TRB_IOC: u32 = 1 << 5;
 const TRB_IDT: u32 = 1 << 6;
 const DIR_IN: u32 = 1 << 16;
 /// 完了の番号: うまくいった、短い
 const CC_SUCCESS: u32 = 1;
+const CC_BABBLE: u32 = 3;
+const CC_STALL: u32 = 6;
 const CC_SHORT: u32 = 13;
+const CC_STOPPED: u32 = 26;
+const CC_STOPPED_INVALID: u32 = 27;
+
+// usbfs に返すしくじり (Linux の errno)
+const ENOENT: i64 = 2;
+const EIO: i64 = 5;
+const ENOMEM: i64 = 12;
+const EBUSY: i64 = 16;
+const ENODEV: i64 = 19;
+const EINVAL: i64 = 22;
+const EPIPE: i64 = 32;
+const EPROTO: i64 = 71;
+const EOVERFLOW: i64 = 75;
+const EOPNOTSUPP: i64 = 95;
+const ESHUTDOWN: i64 = 108;
 
 // ハブのポート (USB 2.0 の 11.24.2.7: wPortStatus と wPortChange のビット、SET_FEATURE と CLEAR_FEATURE の番号)
 const PS_CONNECTION: u16 = 1 << 0;
@@ -125,26 +150,72 @@ fn barrier() {
     unsafe { core::arch::asm!("dsb st") };
 }
 
-/// コマンドと転送のリング (1 ページ、最後は Link)
+/// コマンドと転送のリング (segment は 1 ページずつ。それぞれの最後は次の segment への Link、最後の segment の Link は
+/// 先頭へ戻って cycle を変える)
 struct Ring {
-    base: *mut u32,
-    pa: u64,
+    segs: Vec<(*mut u32, u64)>,
+    seg: usize,
     enq: usize,
     cycle: u32,
 }
 
 impl Ring {
     fn new() -> Option<Ring> {
-        let base = crate::kalloc::alloc()? as *mut u32;
-        let pa = v2p(base as usize) as u64;
-        let r = Ring { base, pa, enq: 0, cycle: 1 };
-        r.write(RING_TRBS - 1, [pa as u32, (pa >> 32) as u32, 0, TRB_LINK << 10 | TRB_TC]);
+        Ring::with(1)
+    }
+
+    /// n ページのリング (usbfs の bulk の端点は大きな転送のために長く)
+    fn with(n: usize) -> Option<Ring> {
+        let mut r = Ring { segs: Vec::new(), seg: 0, enq: 0, cycle: 1 };
+        for _ in 0..n {
+            let Some(b) = crate::kalloc::alloc() else {
+                r.free();
+                return None;
+            };
+            r.segs.push((b as *mut u32, v2p(b as usize) as u64));
+        }
+        for k in 0..n {
+            let next = r.segs[(k + 1) % n].1;
+            r.write(k, RING_TRBS - 1, [lo(next), hi(next), 0, TRB_LINK << 10 | if k == n - 1 { TRB_TC } else { 0 }]);
+        }
         Some(r)
     }
 
-    fn write(&self, i: usize, t: [u32; 4]) {
+    /// はじめの segment の物理番地 (端点の context と CRCR が指す)
+    fn pa(&self) -> u64 {
+        self.segs[0].1
+    }
+
+    fn free(&self) {
+        for &(b, _) in &self.segs {
+            crate::kalloc::free(b as *mut u8);
+        }
+    }
+
+    /// TRB を置ける数 (Link のほか)
+    fn size(&self) -> usize {
+        self.segs.len() * (RING_TRBS - 1)
+    }
+
+    /// 次に置くところ (cycle つき: Set TR Dequeue Pointer に)
+    fn next(&self) -> u64 {
+        self.segs[self.seg].1 + (self.enq * 16) as u64 | self.cycle as u64
+    }
+
+    fn write(&self, seg: usize, i: usize, t: [u32; 4]) {
+        self.write_at(unsafe { self.segs[seg].0.add(i * 4) }, t);
+    }
+
+    /// 置いた TRB を No-Op に (cycle だけのこす: Linux の trb_to_noop)
+    fn noop(&self, at: u64) {
+        let Some(&(b, pa)) = self.segs.iter().find(|s| at >= s.1 && at < s.1 + PAGE as u64) else { return };
+        let p = unsafe { b.add((at - pa) as usize / 4) };
+        let c = unsafe { read_volatile(p.add(3)) } & 1;
+        self.write_at(p, [0, 0, 0, TRB_NOOP << 10 | c]);
+    }
+
+    fn write_at(&self, p: *mut u32, t: [u32; 4]) {
         unsafe {
-            let p = self.base.add(i * 4);
             for (k, &v) in t[..3].iter().enumerate() {
                 write_volatile(p.add(k), v);
             }
@@ -156,16 +227,20 @@ impl Ring {
 
     /// TRB を置き (cycle をつけて)、その物理番地を返す
     fn push(&mut self, t: [u32; 4]) -> u64 {
-        let i = self.enq;
-        self.write(i, [t[0], t[1], t[2], t[3] & !1 | self.cycle]);
-        let at = self.pa + (i * 16) as u64;
+        let (i, seg) = (self.enq, self.seg);
+        self.write(seg, i, [t[0], t[1], t[2], t[3] & !1 | self.cycle]);
+        let at = self.segs[seg].1 + (i * 16) as u64;
         self.enq += 1;
         if self.enq == RING_TRBS - 1 {
-            // Link を渡れるように cycle をいまのものにして、先頭へ (cycle が変わる)
-            let p = unsafe { self.base.add((RING_TRBS - 1) * 4 + 3) };
-            unsafe { write_volatile(p, read_volatile(p) & !1 | self.cycle) };
+            // Link を渡れるように cycle をいまのものに (TD の中ほどなら CH も: Linux の inc_enq) して、次の segment へ
+            // (最後のものからは先頭へ戻り、cycle が変わる)
+            let p = unsafe { self.segs[seg].0.add((RING_TRBS - 1) * 4 + 3) };
+            unsafe { write_volatile(p, read_volatile(p) & !(1 | TRB_CH) | self.cycle | t[3] & TRB_CH) };
             self.enq = 0;
-            self.cycle ^= 1;
+            self.seg = (seg + 1) % self.segs.len();
+            if self.seg == 0 {
+                self.cycle ^= 1;
+            }
         }
         at
     }
@@ -217,6 +292,13 @@ struct Status {
     mps: u32,
 }
 
+/// usbfs が使う端点 (ドライバのない口の bulk と割り込み。はじめて転送するときに Configure Endpoint で開く。Linux は
+/// SET_CONFIGURATION のときに口の端点をみな開く)
+struct Ep {
+    dci: u32,
+    ring: Ring,
+}
+
 /// 装置のある場所 (slot context の Route String、Root Hub Port Number、速さ、TT と、ハブのポートの道)
 #[derive(Clone)]
 struct At {
@@ -246,6 +328,8 @@ struct Dev {
     hub: Option<(u8, u32)>,
     /// ハブの状態の変化の端点
     status: Option<Status>,
+    /// usbfs が使う端点
+    eps: Vec<Ep>,
     /// /sys に見せているもの (BUSES の何番目と、そのバスの devs の何番目)
     sys: Option<(u8, u8)>,
 }
@@ -387,15 +471,15 @@ impl Hc {
         let dev = &mut self.devs[d];
         let slot = dev.slot;
         dev.urbs.fetch_add(1, Ordering::Relaxed);
-        dev.ep0.push([rt as u32 | (req as u32) << 8 | (value as u32) << 16, index as u32 | (len as u32) << 16, 8, TRB_SETUP << 10 | TRB_IDT | trt << 16]);
-        if len > 0 {
-            dev.ep0.push([lo(buf), hi(buf), len as u32, TRB_DATA << 10 | if input { DIR_IN } else { 0 }]);
-        }
+        let setup = [rt as u32 | (req as u32) << 8 | (value as u32) << 16, index as u32 | (len as u32) << 16, 8, TRB_SETUP << 10 | TRB_IDT | trt << 16];
+        let s = dev.ep0.push(setup);
+        let dt = if len > 0 { dev.ep0.push([lo(buf), hi(buf), len as u32, TRB_DATA << 10 | if input { DIR_IN } else { 0 }]) } else { s };
         let st = dev.ep0.push([0, 0, 0, TRB_STATUS << 10 | TRB_IOC | if len == 0 || !input { DIR_IN } else { 0 }]);
         barrier();
         w32(self.db + 4 * slot as usize, 1);
         loop {
-            let e = self.wait_event(1000, |e| typ(e) == EV_TRANSFER && e[3] >> 24 == slot && (e[3] >> 16) & 0x1f == 1).ok_or(0u32)?;
+            // この TD のイベントだけ (usbfs の転送が同じ端点 0 にあっても)
+            let e = self.wait_event(1000, |e| typ(e) == EV_TRANSFER && e[3] >> 24 == slot && [s, dt, st].contains(&ptr(e))).ok_or(0u32)?;
             match cc(&e) {
                 CC_SUCCESS | CC_SHORT if ptr(&e) == st => return Ok(()),
                 CC_SUCCESS | CC_SHORT => continue,
@@ -403,7 +487,7 @@ impl Hc {
                     // 止まった端点 0 をもどす (Linux の xhci_handle_halted_endpoint: Reset Endpoint と、のこりの TRB を
                     // とばす Set TR Dequeue Pointer。SET_IDLE を STALL するマウスなど)
                     let r = &self.devs[d].ep0;
-                    let deq = r.pa + (r.enq * 16) as u64 | r.cycle as u64;
+                    let deq = r.next();
                     let _ = self.command([0, 0, 0, TRB_RESET_EP << 10 | 1 << 16 | slot << 24]);
                     let _ = self.command([lo(deq), hi(deq), 0, TRB_SET_DEQ << 10 | 1 << 16 | slot << 24]);
                     return Err(c);
@@ -578,7 +662,7 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
     }
     w64(op + DCBAAP, v2p(dcbaa as usize) as u64);
     let cmd = Ring::new()?;
-    w64(op + CRCR, cmd.pa | 1);
+    w64(op + CRCR, cmd.pa() | 1);
     // イベントのリング (segment 1 つ)
     let ev_base = crate::kalloc::alloc()? as *mut u32;
     let erst = crate::kalloc::alloc()? as *mut u32;
@@ -718,8 +802,8 @@ fn hub_init(hc: &mut Hc, d: usize, cd: &[u8]) {
         let e = hc.ctx(d, 1 + x.dci as usize);
         w(e, 0, ep_interval(hc.devs[d].at.speed, interval) << 16);
         w(e, 1, 3 << 1 | 7 << 3 | x.mps << 16);
-        w(e, 2, lo(x.ring.pa) | 1);
-        w(e, 3, hi(x.ring.pa));
+        w(e, 2, lo(x.ring.pa()) | 1);
+        w(e, 3, hi(x.ring.pa()));
         w(e, 4, x.mps | x.mps << 16);
     }
     hc.devs[d].status = status;
@@ -745,7 +829,7 @@ fn enumerate(hc: &mut Hc, at: At) -> Result<(), &'static str> {
     let ep0 = Ring::new().ok_or("no memory")?;
     unsafe { write_volatile(hc.dcbaa.add(slot as usize), v2p(out as usize) as u64) };
     let urbs: &'static AtomicU32 = alloc::boxed::Box::leak(alloc::boxed::Box::new(AtomicU32::new(0)));
-    hc.devs.push(Dev { slot, ep0, out, in_ctx, hids: Vec::new(), urbs, at, hub: None, status: None, sys: None });
+    hc.devs.push(Dev { slot, ep0, out, in_ctx, hids: Vec::new(), urbs, at, hub: None, status: None, eps: Vec::new(), sys: None });
     let d = hc.devs.len() - 1;
     // 端点 0 の最大のパケット (はじめの見当。Linux の usb_ep0_reinit と hub_port_init)
     let mut mps0: u32 = match speed {
@@ -757,7 +841,7 @@ fn enumerate(hc: &mut Hc, at: At) -> Result<(), &'static str> {
     hc.clear_in(d);
     w(hc.ctx(d, 0), 1, 0b11);
     hc.slot_ctx(d, 1);
-    let ep0_pa = hc.devs[d].ep0.pa;
+    let ep0_pa = hc.devs[d].ep0.pa();
     let ep0 = hc.ctx(d, 2);
     w(ep0, 1, 3 << 1 | 4 << 3 | mps0 << 16);
     w(ep0, 2, lo(ep0_pa) | 1);
@@ -866,8 +950,8 @@ fn enumerate(hc: &mut Hc, at: At) -> Result<(), &'static str> {
         let ep = hc.ctx(d, 1 + dci as usize);
         w(ep, 0, iv << 16);
         w(ep, 1, 3 << 1 | 7 << 3 | mps << 16);
-        w(ep, 2, lo(ring.pa) | 1);
-        w(ep, 3, hi(ring.pa));
+        w(ep, 2, lo(ring.pa()) | 1);
+        w(ep, 3, hi(ring.pa()));
         w(ep, 4, mps | mps << 16);
         barrier();
         if hc.command([lo(in_pa), hi(in_pa), 0, TRB_CONFIGURE_EP << 10 | slot << 24]).is_err() {
@@ -968,7 +1052,7 @@ fn service(hc: &mut Hc) {
             wake = true;
             continue;
         }
-        if typ(&e) != EV_TRANSFER {
+        if typ(&e) != EV_TRANSFER || xfer_event(hc, &e) {
             continue;
         }
         let (slot, dci) = (e[3] >> 24, (e[3] >> 16) & 0x1f);
@@ -1172,18 +1256,310 @@ fn teardown(hc: &mut Hc, d: usize) {
     unsafe { write_volatile(hc.dcbaa.add(slot as usize), 0) };
     // その slot の古いイベント (あとで同じ番号の slot が来ても取りちがえない)
     hc.pending.retain(|e| !(typ(e) == EV_TRANSFER && e[3] >> 24 == slot));
+    // usbfs の転送は ESHUTDOWN で終わる (Linux の usb_hcd_flush_endpoint)
+    let rings: Vec<u64> = core::iter::once(hc.devs[d].ep0.pa()).chain(hc.devs[d].eps.iter().map(|x| x.ring.pa())).collect();
+    while let Some(i) = XFERS.get().iter().position(|x| rings.contains(&x.ring)) {
+        finish(i, -ESHUTDOWN, 0);
+    }
     let dev = hc.devs.remove(d);
     for x in dev.hids {
-        crate::kalloc::free(x.ring.base as *mut u8);
+        x.ring.free();
         crate::kalloc::free(x.buf);
     }
     if let Some(x) = dev.status {
-        crate::kalloc::free(x.ring.base as *mut u8);
+        x.ring.free();
         crate::kalloc::free(x.buf);
     }
-    crate::kalloc::free(dev.ep0.base as *mut u8);
+    for x in dev.eps {
+        x.ring.free();
+    }
+    dev.ep0.free();
     crate::kalloc::free(dev.in_ctx);
     crate::kalloc::free(dev.out);
+}
+
+// ---- usbfs の転送 (Linux の usb_submit_urb、xhci_urb_enqueue、handle_tx_event と xhci_urb_dequeue) ----
+
+/// usbfs が出す転送 (Linux の struct urb のうち、xHCI に渡すもの)
+pub struct Urb {
+    /// usbfs の番号 (終わると usbfs::done に)
+    pub id: u64,
+    /// 端点の番地 (0 は制御)
+    pub ep: u8,
+    /// 端点の descriptor の bmAttributes、wMaxPacketSize と bInterval (0 でない端点)
+    pub desc: (u8, u16, u8),
+    /// 制御転送の setup
+    pub setup: Option<[u8; 8]>,
+    pub len: usize,
+    /// OUT の長さが最大のパケットの倍数なら、長さ 0 のパケットを足す (URB_ZERO_PACKET)
+    pub zero: bool,
+}
+
+/// 出した転送: TD の TRB と、その次 (とりやめたり STALL したりしたら Set TR Dequeue Pointer でそこへ)
+struct Xfer {
+    id: u64,
+    h: usize,
+    slot: u32,
+    dci: u32,
+    /// リングのはじめの segment (装置を外すときに見つける)
+    ring: u64,
+    /// TRB の物理番地と運ぶ長さ (Setup と Status は 0)
+    trbs: Vec<(u64, u32)>,
+    after: u64,
+    ctrl: bool,
+    /// IN の制御転送の Data が短く終わったときの長さ (Status のイベントで終わる)
+    short: Option<usize>,
+}
+
+static XFERS: Bkl<Vec<Xfer>> = Bkl::new(Vec::new());
+
+/// usbfs の転送を出す: バス b の d 番目の装置 (ルートハブでないもの)。中身は pages (1 ページずつ)。終わると
+/// usbfs::done (状態と運んだ長さ)
+pub fn submit(b: u8, d: u8, u: &Urb, pages: &[*mut u8]) -> Result<(), i64> {
+    let h = BUSES.get().get(b as usize).ok_or(-ENODEV)?.hc;
+    let hc = &mut hcs()[h];
+    let x = hc.devs.iter().position(|x| x.sys == Some((b, d))).ok_or(-ENODEV)?;
+    let dci = if u.ep & 0xf == 0 { 1 } else { (u.ep & 0xf) as u32 * 2 + (u.ep >> 7) as u32 };
+    if dci != 1 {
+        open_ep(hc, x, u.ep, u.desc)?;
+    }
+    let (db, csz) = (hc.db, hc.csz);
+    let dev = &mut hc.devs[x];
+    let slot = dev.slot;
+    // 端点の最大のパケット (output の context から: TD Size を数える)
+    let mps = (unsafe { read_volatile((dev.out.add(dci as usize * csz) as *const u32).add(1)) } >> 16).max(1) as usize;
+    let ctrl = u.setup.is_some();
+    let input = u.setup.map_or(u.ep & 0x80 != 0, |s| s[0] & 0x80 != 0 && u.len > 0);
+    let chunks = u.len.div_ceil(PAGE);
+    let zero = u.zero && !ctrl && !input && u.len > 0 && u.len % mps == 0;
+    let need = if ctrl { chunks + 2 } else { chunks.max(1) + zero as usize };
+    let ring = if dci == 1 { &mut dev.ep0 } else { &mut dev.eps.iter_mut().find(|e| e.dci == dci).ok_or(-EINVAL)?.ring };
+    let busy: usize = XFERS.get().iter().filter(|x| x.ring == ring.pa()).map(|x| x.trbs.len()).sum();
+    if busy + need + 1 > ring.size() || pages.len() < chunks {
+        return Err(-ENOMEM);
+    }
+    let mut trbs = Vec::new();
+    if let Some(s) = u.setup {
+        let trt = if u.len == 0 {
+            0
+        } else if input {
+            3
+        } else {
+            2
+        };
+        let w = |k: usize| u32::from_le_bytes([s[k], s[k + 1], s[k + 2], s[k + 3]]);
+        trbs.push((ring.push([w(0), w(4), 8, TRB_SETUP << 10 | TRB_IDT | trt << 16]), 0));
+    }
+    // 中身の TRB は 1 ページずつ (最後のほかは CH。IN は短く終われるように ISP。TD Size はのこりのパケット: Linux の
+    // xhci_td_remainder)
+    let (total, mut done) = (u.len.div_ceil(mps), 0);
+    for (k, &p) in pages[..chunks].iter().enumerate() {
+        let n = (u.len - done).min(PAGE);
+        done += n;
+        let last = k + 1 == chunks && !zero;
+        let td = if last { 0 } else { (total - done / mps).min(31) as u32 };
+        let kind = if ctrl && k == 0 { TRB_DATA << 10 | if input { DIR_IN } else { 0 } } else { TRB_NORMAL << 10 };
+        let end = if !last {
+            TRB_CH
+        } else if ctrl {
+            0
+        } else {
+            TRB_IOC
+        };
+        let pa = v2p(p as usize) as u64;
+        trbs.push((ring.push([lo(pa), hi(pa), n as u32 | td << 17, kind | end | if input { TRB_ISP } else { 0 }]), n as u32));
+    }
+    if ctrl {
+        trbs.push((ring.push([0, 0, 0, TRB_STATUS << 10 | TRB_IOC | if input { 0 } else { DIR_IN }]), 0));
+    } else if chunks == 0 || zero {
+        // 長さ 0 の転送か、終わりの長さ 0 のパケット
+        trbs.push((ring.push([0, 0, 0, TRB_NORMAL << 10 | TRB_IOC | if input { TRB_ISP } else { 0 }]), 0));
+    }
+    let (after, rpa) = (ring.next(), ring.pa());
+    dev.urbs.fetch_add(1, Ordering::Relaxed);
+    XFERS.get().push(Xfer { id: u.id, h, slot, dci, ring: rpa, trbs, after, ctrl, short: None });
+    barrier();
+    w32(db + 4 * slot as usize, dci);
+    Ok(())
+}
+
+/// usbfs が使う端点を開く (Configure Endpoint。Linux は SET_CONFIGURATION のときに口の端点をみな: usb_hcd_alloc_bandwidth
+/// と xhci_endpoint_init)。bulk のリングは大きな転送のために 16 ページ
+fn open_ep(hc: &mut Hc, d: usize, ep: u8, (attr, wmps, interval): (u8, u16, u8)) -> Result<(), i64> {
+    let dci = (ep & 0xf) as u32 * 2 + (ep >> 7) as u32;
+    let dev = &hc.devs[d];
+    if dev.eps.iter().any(|e| e.dci == dci) {
+        return Ok(());
+    }
+    // HID とハブの端点 (口をつかめないので来ないはず)
+    if dev.hids.iter().any(|x| x.dci == dci) || dev.status.as_ref().is_some_and(|x| x.dci == dci) {
+        return Err(-EBUSY);
+    }
+    // isochronous はまだ
+    let kind = (attr & 3) as u32;
+    if kind == 1 {
+        return Err(-EOPNOTSUPP);
+    }
+    let ring = Ring::with(if kind == 2 { 16 } else { 1 }).ok_or(-ENOMEM)?;
+    let speed = dev.at.speed;
+    let last = dev.hids.iter().map(|x| x.dci).chain(dev.status.iter().map(|x| x.dci)).chain(dev.eps.iter().map(|x| x.dci)).fold(dci, u32::max);
+    // HS の割り込みは 1 マイクロフレームに 1 + mult 個 (Max Burst)。1 つの間隔に運ぶ長さ (Max ESIT Payload)
+    let (mps, mult) = ((wmps & 0x7ff) as u32, ((wmps >> 11) & 3) as u32);
+    let burst = if speed == 3 && kind == 3 { mult } else { 0 };
+    let esit = if kind == 3 { mps * (burst + 1) } else { 0 };
+    hc.clear_in(d);
+    let w = |p: *mut u32, k: usize, v: u32| unsafe { write_volatile(p.add(k), v) };
+    w(hc.ctx(d, 0), 1, 1 | 1 << dci);
+    hc.slot_ctx(d, last);
+    let e = hc.ctx(d, 1 + dci as usize);
+    w(e, 0, if kind == 3 { ep_interval(speed, interval) << 16 } else { 0 });
+    w(e, 1, 3 << 1 | (kind | (ep >> 7) as u32 * 4) << 3 | burst << 8 | mps << 16);
+    w(e, 2, lo(ring.pa()) | 1);
+    w(e, 3, hi(ring.pa()));
+    w(e, 4, esit | esit << 16);
+    barrier();
+    let (in_pa, slot) = (v2p(hc.devs[d].in_ctx as usize) as u64, hc.devs[d].slot);
+    if hc.command([lo(in_pa), hi(in_pa), 0, TRB_CONFIGURE_EP << 10 | slot << 24]).is_err() {
+        ring.free();
+        return Err(-EIO);
+    }
+    hc.devs[d].eps.push(Ep { dci, ring });
+    Ok(())
+}
+
+/// usbfs の転送のイベント (Linux の handle_tx_event と finish_td)。usbfs のものなら true
+fn xfer_event(hc: &mut Hc, e: &[u32; 4]) -> bool {
+    let (slot, dci, at) = (e[3] >> 24, (e[3] >> 16) & 0x1f, ptr(e));
+    let Some(i) = XFERS.get().iter().position(|x| x.slot == slot && x.dci == dci && x.trbs.iter().any(|t| t.0 == at)) else { return false };
+    let x = &mut XFERS.get()[i];
+    let k = x.trbs.iter().position(|t| t.0 == at).unwrap_or(0);
+    let total: usize = x.trbs.iter().map(|t| t.1 as usize).sum();
+    let got = x.trbs[..k].iter().map(|t| t.1 as usize).sum::<usize>() + (x.trbs[k].1 as usize).saturating_sub((e[2] & 0xff_ffff) as usize);
+    match cc(e) {
+        // とりやめた (cancel が見る)
+        CC_STOPPED | CC_STOPPED_INVALID => {}
+        CC_SUCCESS | CC_SHORT if x.ctrl && k + 1 < x.trbs.len() => x.short = Some(got),
+        CC_SUCCESS | CC_SHORT => {
+            finish(i, 0, if x.ctrl { x.short.unwrap_or(total) } else { got });
+        }
+        c => {
+            let st = match c {
+                CC_STALL => -EPIPE,
+                CC_BABBLE => -EOVERFLOW,
+                _ => -EPROTO,
+            };
+            let (actual, after) = (x.short.map_or(got, |s| s.min(got)), x.after);
+            // 止まった端点をもどし、この TD をとばす (Linux の xhci_handle_halted_endpoint: Reset Endpoint と Set TR
+            // Dequeue Pointer)。つづきの転送のためにドアベルも
+            let _ = hc.command([0, 0, 0, TRB_RESET_EP << 10 | dci << 16 | slot << 24]);
+            let _ = hc.command([lo(after), hi(after), 0, TRB_SET_DEQ << 10 | dci << 16 | slot << 24]);
+            finish(i, st, actual);
+            w32(hc.db + 4 * slot as usize, dci);
+        }
+    }
+    true
+}
+
+fn finish(i: usize, status: i64, actual: usize) {
+    let x = XFERS.get().remove(i);
+    crate::usbfs::done(x.id, status as i32, actual);
+}
+
+/// 転送をとりやめる (Linux の usb_kill_urb と xhci_urb_dequeue: Stop Endpoint、TD の TRB を No-Op に、止まったところが
+/// その TD の中なら Set TR Dequeue Pointer で次の TD へ。ドアベルでつづきを)。終わっていなければ ENOENT で usbfs::done
+pub fn cancel(id: u64) {
+    let Some(x) = XFERS.get().iter().find(|x| x.id == id) else { return };
+    let (h, slot, dci, trbs, after) = (x.h, x.slot, x.dci, x.trbs.clone(), x.after);
+    let hc = &mut hcs()[h];
+    let _ = hc.command([0, 0, 0, TRB_STOP_EP << 10 | dci << 16 | slot << 24]);
+    // 止めるまでに来た、この TD のイベント (終わっていれば、そのとおりに)
+    let (mut stopped, mut k) = (0, 0);
+    while k < hc.pending.len() {
+        let e = hc.pending[k];
+        let Some(j) = trbs.iter().position(|t| t.0 == ptr(&e)).filter(|_| typ(&e) == EV_TRANSFER) else {
+            k += 1;
+            continue;
+        };
+        hc.pending.remove(k);
+        match cc(&e) {
+            CC_STOPPED => stopped = trbs[..j].iter().map(|t| t.1 as usize).sum::<usize>() + (trbs[j].1 as usize).saturating_sub((e[2] & 0xff_ffff) as usize),
+            CC_STOPPED_INVALID => {}
+            _ => {
+                xfer_event(hc, &e);
+            }
+        }
+    }
+    if let Some(d) = hc.devs.iter().position(|x| x.slot == slot)
+        && XFERS.get().iter().any(|x| x.id == id)
+    {
+        let dev = &hc.devs[d];
+        if let Some(ring) = if dci == 1 { Some(&dev.ep0) } else { dev.eps.iter().find(|e| e.dci == dci).map(|e| &e.ring) } {
+            for &(t, _) in &trbs {
+                ring.noop(t);
+            }
+        }
+        // 止まったところ (output の context の TR Dequeue Pointer)
+        let p = unsafe { dev.out.add(dci as usize * hc.csz) } as *const u32;
+        let deq = unsafe { read_volatile(p.add(2)) as u64 | (read_volatile(p.add(3)) as u64) << 32 } & !0xf;
+        if trbs.iter().any(|t| t.0 == deq) {
+            let _ = hc.command([lo(after), hi(after), 0, TRB_SET_DEQ << 10 | dci << 16 | slot << 24]);
+        }
+    }
+    if let Some(i) = XFERS.get().iter().position(|x| x.id == id) {
+        finish(i, -ENOENT, stopped);
+    }
+    w32(hc.db + 4 * slot as usize, dci);
+}
+
+/// イベントを読む (usbfs が転送の終わりを待つとき)
+pub fn kick() {
+    poll();
+}
+
+/// ルートハブへの制御転送 (Linux の hcd.c の rh_call_control: 装置の標準の要求。BOS は xhci-hub.c の xhci_hub_control。
+/// ハブの class の要求はまだ: STALL)。答えの長さ
+pub fn root_control(b: u8, setup: [u8; 8], out: &mut [u8]) -> Result<usize, i64> {
+    let bu = BUSES.get().get(b as usize).ok_or(-ENODEV)?;
+    let u = bu.devs.first().and_then(|u| u.as_ref()).ok_or(-ENODEV)?;
+    u.urbs.fetch_add(1, Ordering::Relaxed);
+    let value = u16::from_le_bytes([setup[2], setup[3]]);
+    let wlen = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+    let v = match (setup[0], setup[1]) {
+        // GET_STATUS (self-powered)、GET_CONFIGURATION、GET_INTERFACE
+        (0x80, 0) => alloc::vec![1, 0],
+        (0x80, 8) => alloc::vec![1],
+        (0x80, 10) => alloc::vec![0],
+        (0x80, 6) => match (value >> 8, value as u8) {
+            (1, _) => u.dd.to_vec(),
+            (2, _) => u.cds[0].clone(),
+            (3, 0) => alloc::vec![4, 3, 9, 4],
+            (3, 1) => rh_string(u.serial.as_deref()),
+            (3, 2) => rh_string(u.product.as_deref()),
+            (3, 3) => rh_string(u.manufacturer.as_deref()),
+            (15, _) if bu.ss => u.bos.clone(),
+            _ => return Err(-EPIPE),
+        },
+        // 端点の GET_STATUS (止まっていない)
+        (0x82, 0) => alloc::vec![0, 0],
+        // CLEAR_FEATURE、SET_FEATURE、SET_ADDRESS、SET_CONFIGURATION、SET_INTERFACE と端点の CLEAR_FEATURE、SET_FEATURE
+        (0x00, 1 | 3 | 5 | 9 | 11) | (0x02, 1 | 3) => Vec::new(),
+        _ => return Err(-EPIPE),
+    };
+    let n = v.len().min(wlen).min(out.len());
+    out[..n].copy_from_slice(&v[..n]);
+    Ok(n)
+}
+
+/// ルートハブの文字列の descriptor (Linux の ascii2desc: 254 バイトまで)
+fn rh_string(s: Option<&str>) -> Vec<u8> {
+    let s = s.unwrap_or("");
+    let t = (2 + 2 * s.len()).min(254);
+    let mut v = alloc::vec![t as u8, 3];
+    for c in s.bytes() {
+        v.extend_from_slice(&[c, 0]);
+    }
+    v.truncate(t);
+    v
 }
 
 /// 割り込み (INTx: 線はほかの装置と分けあう)

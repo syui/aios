@@ -5,7 +5,9 @@
 //                    変わったあとのようすを出す。ようすは /sys/bus/usb/devices (devnum、product、ドライバ、場所)、
 //                    /dev/bus/usb、/sys/class/input (name と eventN)、/dev/input、/sys/bus/hid/devices と
 //                    /sys/dev/char の 189:N と 13:N のリンク。開いておいた /dev/input/eventN と /dev/bus/usb/BBB/DDD の
-//                    fd を、変わるたびに読み、poll し、ioctl する (外した装置は ENODEV、POLLHUP と POLLERR)
+//                    fd を、変わるたびに読み、poll し、ioctl する (外した装置は ENODEV、POLLHUP と POLLERR)。ドライバの
+//                    ない口の bulk の IN (usb-ccid) には転送を出しておき、REAPURBNDELAY で見る (外すと ESHUTDOWN で
+//                    終わる: Linux の usb_hcd_flush_endpoint)
 // 待つ前に「usbplug: ready N」を /dev/kmsg (シリアル) と /tmp/usbplug-ready に書く。test/usbplug.py がそれを見てモニタに
 // コマンドを送る
 #include <dirent.h>
@@ -172,8 +174,28 @@ static void take(void) {
 static struct {
   char path[64];
   int fd, usb;
+  struct usbdevfs_urb *urb;
 } held[64];
 static int nheld;
+
+// usbfs: ドライバのない口の bulk の IN に転送を出しておく (答えのないうちは終わらない)
+static struct usbdevfs_urb *pend(int fd) {
+  unsigned char d[4096];
+  long n = pread(fd, d, sizeof d, 0);
+  for (long o = 18; o + 7 <= n && d[o] >= 2; o += d[o])
+    if (d[o + 1] == 5 && (d[o + 3] & 3) == 2 && (d[o + 2] & 0x80)) {
+      struct usbdevfs_urb *u = calloc(1, sizeof *u + 64);
+      u->type = USBDEVFS_URB_TYPE_BULK;
+      u->endpoint = d[o + 2];
+      u->buffer = u + 1;
+      u->buffer_length = 64;
+      if (ioctl(fd, USBDEVFS_SUBMITURB, u) == 0)
+        return u;
+      free(u);
+      return NULL;
+    }
+  return NULL;
+}
 
 static void hold(const char *dir, const char *pre, int usb) {
   char *n[256];
@@ -190,6 +212,7 @@ static void hold(const char *dir, const char *pre, int usb) {
         snprintf(held[nheld].path, sizeof held[nheld].path, "%s", p);
         held[nheld].fd = fd;
         held[nheld].usb = usb;
+        held[nheld].urb = usb ? pend(fd) : NULL;
         nheld++;
       }
     }
@@ -237,6 +260,13 @@ static void probe(void) {
       printf(", CONNECTINFO %s", q < 0 ? err(q) : "ok");
       if (q == 0)
         printf(" devnum %u", ci.devnum);
+      if (held[i].urb) {
+        struct usbdevfs_urb *u = NULL;
+        q = ioctl(held[i].fd, USBDEVFS_REAPURBNDELAY, &u);
+        printf(", REAPURBNDELAY %s", err(q));
+        if (q == 0)
+          printf(" status %d actual %d", u->status, u->actual_length);
+      }
     } else {
       char name[128] = {0};
       long q = ioctl(held[i].fd, EVIOCGNAME(sizeof name - 1), name);

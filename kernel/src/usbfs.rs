@@ -6,24 +6,35 @@
 //   GET_CAPABILITIES、GET_SPEED、GETDRIVER)、口をつかむ CLAIMINTERFACE と RELEASEINTERFACE (ドライバのない口だけ。
 //   つかんだ口のドライバは /sys で usbfs になり、閉じたら放す) と DROP_PRIVILEGES (つかめる口をしぼる)。知らないものは
 //   ENOTTY
-// まだ (EOPNOTSUPP): 転送 (CONTROL、BULK、SUBMITURB、REAPURB、DISCARDURB)、SETINTERFACE、SETCONFIGURATION、RESET、
-// RESETEP、CLEAR_HALT、ドライバを外す IOCTL (DISCONNECT) と DISCONNECT_CLAIM、CLAIM_PORT、stream、suspend のもの、
-// DISCSIGNAL、mmap (ENODEV)。装置を外すと (xhci.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、
-// ioctl)、poll は POLLHUP と POLLERR (Linux の usbdev_remove)。256 からの minor (3 つ目のバスから) は /dev のノード (tmpfs の major << 8 | minor) に入らない
+// - 転送 (libusb が装置と話すもの): CONTROL と BULK (割り込みの端点にも) は終わるまで待ち (timeout の ms で終わら
+//   なければ、とりやめて ETIMEDOUT)、SUBMITURB (制御、bulk、割り込み) は出すだけで、REAPURB と REAPURBNDELAY が終わった
+//   順に返す (poll は POLLOUT)。DISCARDURB でとりやめる (status は ENOENT)。口と端点あての要求は、その口をつかむ
+//   (Linux の check_ctrlrecip と checkintf: ドライバのある口は EBUSY)。中身はページに写して xhci.rs の submit へ (ルート
+//   ハブには xhci.rs の root_control がその場で答える)。閉じると出したままの転送をとりやめ、装置を外すと ESHUTDOWN で
+//   終わる (外したあとも REAPURB で受けとれる)
+// まだ (EOPNOTSUPP): isochronous の転送、終わりのシグナル (signr と DISCSIGNAL)、SETINTERFACE、SETCONFIGURATION、
+// RESET、RESETEP、CLEAR_HALT、ドライバを外す IOCTL (DISCONNECT) と DISCONNECT_CLAIM、CLAIM_PORT、stream、suspend の
+// もの、mmap (ENODEV)。装置を外すと (xhci.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、ioctl)、
+// poll は POLLHUP と POLLERR (Linux の usbdev_remove)。256 からの minor (3 つ目のバスから) は /dev のノード (tmpfs の
+// major << 8 | minor) に入らない
 use crate::cell::Bkl;
 use crate::file::{FileOps, Kind};
-use crate::xhci::{Bus, UsbDev, buses};
+use crate::xhci::{Bus, Urb, UsbDev, buses};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub const MAJOR: u32 = 189;
 
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
+const ESRCH: i64 = 3;
+const EINTR: i64 = 4;
+const EAGAIN: i64 = 11;
+const ENOMEM: i64 = 12;
 const EFAULT: i64 = 14;
 const EBUSY: i64 = 16;
 const ENODEV: i64 = 19;
@@ -31,7 +42,15 @@ const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
 const ENODATA: i64 = 61;
 const EOPNOTSUPP: i64 = 95;
+const ETIMEDOUT: i64 = 110;
+const EREMOTEIO: i64 = 121;
 const EACCES: i64 = 13;
+
+const PAGE: usize = crate::memlayout::PGSIZE;
+/// 転送の長さの上 (Linux の USBFS_XFER_MAX)
+const XFER_MAX: u32 = u32::MAX / 2 - 1_000_000;
+/// 出したままの転送の中身は合わせてここまで (Linux の usbfs_memory_mb の既定: 16 MiB)
+const MEMORY_MAX: usize = 16 << 20;
 
 /// 装置の minor (Linux の usb_alloc_dev: (busnum - 1) * 128 + (devnum - 1))
 pub fn minor(bu: &Bus, u: &UsbDev) -> u32 {
@@ -73,10 +92,78 @@ pub fn add(bu: &Bus, u: &UsbDev) {
     crate::fs::add_dev(&format!("bus/usb/{:03}/{:03}", bu.num, u.devnum), 0o600, false, MAJOR, minor(bu, u));
 }
 
-/// 外した装置 (バス b の d 番目) のノードを消し、つかんでいた口を放す (Linux の usbdev_remove)
+/// 外した装置 (バス b の d 番目) のノードを消し、つかんでいた口を放す (Linux の usbdev_remove)。REAPURB と poll で
+/// 待っているものを起こす
 pub fn remove(b: u8, d: u8, bu: &Bus, u: &UsbDev) {
     crate::fs::remove_dev(&format!("bus/usb/{:03}/{:03}", bu.num, u.devnum), false, MAJOR, minor(bu, u));
     CLAIMS.get().retain(|c| (c.0, c.1) != (b, d));
+    crate::proc::wakeup(xfer_chan());
+    crate::proc::poll_wake(key(minor(bu, u)));
+}
+
+/// 出した転送 (Linux の struct async): 開いたもの (UsbFile の id)、装置の minor、ユーザーの urb (SUBMITURB のもの。
+/// CONTROL と BULK は sync)、IN の中身を写すところ、長さ、運ぶページ、終わり (状態、運んだ長さ、終わった順)
+struct Async {
+    id: u64,
+    owner: usize,
+    mi: u32,
+    sync: bool,
+    userurb: usize,
+    userbuf: usize,
+    len: usize,
+    /// 短く終わったら EREMOTEIO (URB_SHORT_NOT_OK)
+    short_not_ok: bool,
+    pages: Vec<*mut u8>,
+    done: Option<(i32, usize, u64)>,
+}
+
+static ASYNCS: Bkl<Vec<Async>> = Bkl::new(Vec::new());
+static NEXT_URB: AtomicU64 = AtomicU64::new(1);
+/// 終わった順
+static SEQ: AtomicU64 = AtomicU64::new(0);
+/// 転送の終わりを待つ印 (CONTROL、BULK と REAPURB)
+static XFER_CHAN: u8 = 0;
+/// poll の印 (minor ごと)
+static KEYS: [u8; 1024] = [0; 1024];
+
+fn xfer_chan() -> usize {
+    &XFER_CHAN as *const u8 as usize
+}
+
+fn key(mi: u32) -> usize {
+    KEYS.as_ptr() as usize + mi as usize % KEYS.len()
+}
+
+fn free_pages(pages: &[*mut u8]) {
+    for &p in pages {
+        crate::kalloc::free(p);
+    }
+}
+
+/// 転送が終わった (xhci.rs から。Linux の usb_hcd_giveback_urb と async_completed: SHORT_NOT_OK なら短いものは
+/// EREMOTEIO。poll と待っているものを起こす)
+pub fn done(id: u64, status: i32, actual: usize) {
+    let Some(a) = ASYNCS.get().iter_mut().find(|a| a.id == id) else { return };
+    let status = if status == 0 && a.short_not_ok && actual < a.len { -(EREMOTEIO as i32) } else { status };
+    a.done = Some((status, actual, SEQ.fetch_add(1, Ordering::Relaxed)));
+    crate::proc::wakeup(xfer_chan());
+    crate::proc::poll_wake(key(a.mi));
+}
+
+/// 設定の descriptor の中の descriptor をひとつずつ、そのときの口 (番号、alternate、class) とともに
+fn walk(cd: &[u8]) -> impl Iterator<Item = ((u8, u8, u8), &[u8])> + '_ {
+    let (mut o, mut at) = (0, (0, 0, 0));
+    core::iter::from_fn(move || {
+        if o + 2 > cd.len() || cd[o] < 2 || o + cd[o] as usize > cd.len() {
+            return None;
+        }
+        let b = &cd[o..o + cd[o] as usize];
+        o += b.len();
+        if b[1] == 4 && b.len() >= 9 {
+            at = (b[2], b[3], b[5]);
+        }
+        Some((at, b))
+    })
 }
 
 /// Linux の usbdev_open: minor の装置がなければ ENODEV
@@ -134,6 +221,211 @@ impl UsbFile {
         }
     }
 
+    /// 端点のある口 (Linux の findintfep: どの alternate のものでも)
+    fn findintfep(&self, ep: u32) -> Result<u32, i64> {
+        if ep & !0x8f != 0 {
+            return Err(-EINVAL);
+        }
+        let (_, u) = dev(self.b, self.d).ok_or(-ENODEV)?;
+        let cd = u.cds.first().ok_or(-ESRCH)?;
+        walk(cd).find(|(_, b)| b[1] == 5 && b.len() >= 7 && b[2] as u32 == ep).map(|(at, _)| at.0 as u32).ok_or(-ENOENT)
+    }
+
+    /// 使っている alternate (0) の端点 (Linux の ep_to_host_endpoint): bmAttributes、wMaxPacketSize、bInterval
+    fn ep_desc(&self, ep: u8) -> Option<(u8, u16, u8)> {
+        let (_, u) = dev(self.b, self.d)?;
+        walk(u.cds.first()?).find(|(at, b)| at.1 == 0 && b[1] == 5 && b.len() >= 7 && b[2] == ep).map(|(_, b)| (b[3], u16::from_le_bytes([b[4], b[5]]), b[6]))
+    }
+
+    /// 制御転送の宛先 (Linux の check_ctrlrecip: ベンダーの要求とプリンタの GET_DEVICE_ID はいつでも。口と端点あては、
+    /// その口をつかむ: checkintf)
+    fn ctrlrecip(&self, rt: u8, req: u8, index: u16) -> Result<(), i64> {
+        if rt & 0x60 == 0x40 {
+            return Ok(());
+        }
+        if rt == 0xa1
+            && req == 0
+            && let Some((_, u)) = dev(self.b, self.d)
+            && let Some(cd) = u.cds.first()
+            && walk(cd).any(|(at, b)| b[1] == 4 && at == ((index >> 8) as u8, index as u8, 7))
+        {
+            return Ok(());
+        }
+        let index = (index & 0xff) as u32;
+        match rt & 0x1f {
+            2 if index & !0x80 == 0 => Ok(()),
+            2 => {
+                let i = self.findintfep(index).or_else(|_| self.findintfep(index ^ 0x80))?;
+                self.claim(i).map(|_| ())
+            }
+            1 => self.claim(index).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
+    /// 転送を出す (中身のページを用意し、OUT ならユーザーの out から写す。ルートハブにはその場で答える: Linux の
+    /// rh_urb_enqueue)。async の番号
+    fn start(&self, mut u: Urb, userurb: usize, userbuf: usize, out: Option<usize>, short_not_ok: bool) -> Result<u64, i64> {
+        let (_, ud) = dev(self.b, self.d).ok_or(-ENODEV)?;
+        let root = ud.port == 0;
+        let used: usize = ASYNCS.get().iter().map(|a| a.len).sum();
+        if used + u.len > MEMORY_MAX {
+            return Err(-ENOMEM);
+        }
+        let mut pages = Vec::new();
+        for k in 0..u.len.div_ceil(PAGE) {
+            let Some(p) = crate::kalloc::alloc() else {
+                free_pages(&pages);
+                return Err(-ENOMEM);
+            };
+            pages.push(p);
+            let n = (u.len - k * PAGE).min(PAGE);
+            if let Some(src) = out
+                && copy_in(src + k * PAGE, unsafe { core::slice::from_raw_parts_mut(p, n) }).is_err()
+            {
+                free_pages(&pages);
+                return Err(-EFAULT);
+            }
+        }
+        u.id = NEXT_URB.fetch_add(1, Ordering::Relaxed);
+        let (id, owner, mi, len) = (u.id, self.id, self.mi, u.len);
+        ASYNCS.get().push(Async { id, owner, mi, sync: userurb == 0, userurb, userbuf, len, short_not_ok, pages: pages.clone(), done: None });
+        if root {
+            let setup = u.setup.unwrap_or_default();
+            let buf: &mut [u8] = match pages.first() {
+                Some(&p) => unsafe { core::slice::from_raw_parts_mut(p, PAGE) },
+                None => &mut [],
+            };
+            match crate::xhci::root_control(self.b, setup, buf) {
+                Ok(n) => done(u.id, 0, n),
+                Err(e) => done(u.id, e as i32, 0),
+            }
+        } else if let Err(e) = crate::xhci::submit(self.b, self.d, &u, &pages) {
+            ASYNCS.get().retain(|a| a.id != u.id);
+            free_pages(&pages);
+            return Err(e);
+        }
+        Ok(u.id)
+    }
+
+    /// 出した転送の終わりを待つ (Linux の usbfs_start_wait_urb: tmo ms で終わらなければ、とりやめて ETIMEDOUT。0 は
+    /// いつまでも。SIGKILL でだけ起きる)。状態、運んだ長さとページ
+    fn wait(&self, id: u64, tmo: u32) -> Result<(i32, usize, Vec<*mut u8>), i64> {
+        let deadline = if tmo == 0 { 0 } else { crate::timer::ticks() + (tmo as u64 * crate::timer::HZ).div_ceil(1000).max(1) };
+        loop {
+            crate::xhci::kick();
+            if let Some(k) = ASYNCS.get().iter().position(|a| a.id == id && a.done.is_some()) {
+                let a = ASYNCS.get().remove(k);
+                let (st, n, _) = a.done.unwrap_or_default();
+                return Ok((st, n, a.pages));
+            }
+            let late = deadline != 0 && crate::timer::ticks() >= deadline;
+            if late || crate::proc::sleep_killable_until(xfer_chan(), deadline).is_err() {
+                crate::xhci::cancel(id);
+                if let Some(k) = ASYNCS.get().iter().position(|a| a.id == id) {
+                    free_pages(&ASYNCS.get().remove(k).pages);
+                }
+                return Err(if late { -ETIMEDOUT } else { -EINTR });
+            }
+        }
+    }
+
+    /// sync の転送 (CONTROL と BULK): 終わったら、IN の中身を data へ。運んだ長さ
+    fn sync(&self, u: Urb, input: bool, data: usize, tmo: u32) -> Result<i64, i64> {
+        let len = u.len;
+        let id = self.start(u, 0, 0, (!input && len > 0).then_some(data), false)?;
+        let (st, n, pages) = self.wait(id, tmo)?;
+        let r = if st < 0 {
+            Err(st as i64)
+        } else if input && n > 0 {
+            copy_pages_out(data, &pages, n).map(|_| n as i64)
+        } else {
+            Ok(n as i64)
+        };
+        free_pages(&pages);
+        r
+    }
+
+    /// 終わった転送をひとつ (終わった順に) 返す (Linux の proc_reapurb と processcompl: IN の中身を写し、urb の status、
+    /// actual_length、error_count を書いて、urb の番地を arg へ)。なければ待つ (nodelay なら EAGAIN)。外した装置は ENODEV
+    fn reap(&self, arg: usize, nodelay: bool) -> Result<i64, i64> {
+        loop {
+            crate::xhci::kick();
+            let mine = ASYNCS.get().iter().enumerate().filter(|(_, a)| a.owner == self.id && !a.sync);
+            if let Some(k) = mine.filter_map(|(k, a)| Some((a.done?.2, k))).min().map(|(_, k)| k) {
+                let a = ASYNCS.get().remove(k);
+                let (st, n, _) = a.done.unwrap_or_default();
+                let r = (|| {
+                    if a.userbuf != 0 && n > 0 {
+                        copy_pages_out(a.userbuf, &a.pages, n)?;
+                    }
+                    copy_out(a.userurb + 4, &st.to_le_bytes())?;
+                    copy_out(a.userurb + 28, &(n as i32).to_le_bytes())?;
+                    copy_out(a.userurb + 40, &0i32.to_le_bytes())?;
+                    copy_out(arg, &(a.userurb as u64).to_le_bytes())
+                })();
+                free_pages(&a.pages);
+                return r;
+            }
+            if dev(self.b, self.d).is_none() {
+                return Err(-ENODEV);
+            }
+            if nodelay {
+                return Err(-EAGAIN);
+            }
+            crate::proc::sleep(xfer_chan())?;
+        }
+    }
+
+    /// Linux の proc_do_submiturb (制御、bulk、割り込み。isochronous はまだ)
+    fn submiturb(&self, arg: usize) -> Result<i64, i64> {
+        let mut b = [0u8; 56];
+        copy_in(arg, &mut b)?;
+        let (kind, mut ep) = (b[0], b[1]);
+        let flags = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let buffer = u64::from_le_bytes(b[16..24].try_into().unwrap_or_default()) as usize;
+        let buflen = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        // ISO_ASAP、SHORT_NOT_OK、BULK_CONTINUATION、NO_FSBR、ZERO_PACKET、NO_INTERRUPT
+        if flags & !0xe7 != 0 || buflen >= XFER_MAX || buflen > 0 && buffer == 0 {
+            return Err(-EINVAL);
+        }
+        let mut len = buflen as usize;
+        if !(kind == URB_CONTROL && ep & 0x7f == 0) {
+            let i = self.findintfep(ep as u32)?;
+            self.claim(i)?;
+        }
+        let desc = if ep & 0x7f == 0 { (0, 64, 0) } else { self.ep_desc(ep).ok_or(-ENOENT)? };
+        let xtype = desc.0 & 3;
+        let mut input = ep & 0x80 != 0;
+        let (mut setup, mut data) = (None, buffer);
+        match kind {
+            URB_CONTROL => {
+                if xtype != 0 || len < 8 {
+                    return Err(-EINVAL);
+                }
+                let mut s = [0u8; 8];
+                copy_in(buffer, &mut s)?;
+                let wl = u16::from_le_bytes([s[6], s[7]]) as usize;
+                if len < wl + 8 {
+                    return Err(-EINVAL);
+                }
+                self.ctrlrecip(s[0], s[1], u16::from_le_bytes([s[4], s[5]]))?;
+                (len, data) = (wl, buffer + 8);
+                input = s[0] & 0x80 != 0 && wl > 0;
+                ep = if input { ep | 0x80 } else { ep & !0x80 };
+                setup = Some(s);
+            }
+            // 割り込みの端点への bulk は 1 回の割り込みの転送
+            URB_BULK if xtype >= 2 => {}
+            URB_INTERRUPT if xtype == 3 => {}
+            URB_ISO if xtype == 1 => return Err(-EOPNOTSUPP),
+            _ => return Err(-EINVAL),
+        }
+        let u = Urb { id: 0, ep, desc, setup, len, zero: !input && setup.is_none() && flags & 0x40 != 0 };
+        self.start(u, arg, if input && len > 0 { data } else { 0 }, (!input && len > 0).then_some(data), input && flags & 1 != 0)?;
+        Ok(0)
+    }
+
     /// Linux の releaseintf (つかんでいなければ EINVAL)
     fn release_intf(&self, ifnum: u32) -> Result<i64, i64> {
         if ifnum >= 64 {
@@ -157,6 +449,15 @@ fn copy_out(arg: usize, b: &[u8]) -> Result<i64, i64> {
     crate::proc::current().pt().copy_out(arg, b).ok_or(-EFAULT).map(|_| 0)
 }
 
+/// ページにある n バイトをユーザーの dst へ
+fn copy_pages_out(dst: usize, pages: &[*mut u8], n: usize) -> Result<i64, i64> {
+    for (k, &p) in pages.iter().enumerate().take(n.div_ceil(PAGE)) {
+        let m = (n - k * PAGE).min(PAGE);
+        copy_out(dst + k * PAGE, unsafe { core::slice::from_raw_parts(p, m) })?;
+    }
+    Ok(0)
+}
+
 fn get_u32(arg: usize) -> Result<u32, i64> {
     let mut b = [0u8; 4];
     copy_in(arg, &mut b)?;
@@ -176,19 +477,25 @@ const DROP_PRIVILEGES: u64 = ioc(1, 30, 4);
 const GET_SPEED: u64 = ioc(0, 31, 0);
 /// CONNINFO_EX(大きさ)
 const CONNINFO_EX: u64 = ioc(2, 32, 0);
-/// まだできないもの: CONTROL、BULK、RESETEP、SETINTERFACE、SETCONFIGURATION、SUBMITURB、DISCARDURB、REAPURB、
-/// REAPURBNDELAY、DISCSIGNAL、IOCTL、RESET、CLEAR_HALT、CLAIM_PORT、RELEASE_PORT、DISCONNECT_CLAIM、ALLOC_STREAMS、
-/// FREE_STREAMS、FORBID_SUSPEND、ALLOW_SUSPEND、WAIT_FOR_RESUME
-const NOT_YET: [u64; 21] = [
-    ioc(3, 0, 24),
-    ioc(3, 2, 24),
+/// struct usbdevfs_ctrltransfer と usbdevfs_bulktransfer (24 バイト)
+const CONTROL: u64 = ioc(3, 0, 24);
+const BULK: u64 = ioc(3, 2, 24);
+/// struct usbdevfs_urb (56 バイト)
+const SUBMITURB: u64 = ioc(2, 10, 56);
+const DISCARDURB: u64 = ioc(0, 11, 0);
+const REAPURB: u64 = ioc(1, 12, 8);
+const REAPURBNDELAY: u64 = ioc(1, 13, 8);
+/// usbdevfs_urb の type
+const URB_ISO: u8 = 0;
+const URB_INTERRUPT: u8 = 1;
+const URB_CONTROL: u8 = 2;
+const URB_BULK: u8 = 3;
+/// まだできないもの: RESETEP、SETINTERFACE、SETCONFIGURATION、DISCSIGNAL、IOCTL、RESET、CLEAR_HALT、CLAIM_PORT、
+/// RELEASE_PORT、DISCONNECT_CLAIM、ALLOC_STREAMS、FREE_STREAMS、FORBID_SUSPEND、ALLOW_SUSPEND、WAIT_FOR_RESUME
+const NOT_YET: [u64; 15] = [
     ioc(2, 3, 4),
     ioc(2, 4, 8),
     ioc(2, 5, 4),
-    ioc(2, 10, 56),
-    ioc(0, 11, 0),
-    ioc(1, 12, 8),
-    ioc(1, 13, 8),
     ioc(2, 14, 16),
     ioc(3, 18, 16),
     ioc(0, 20, 0),
@@ -245,7 +552,7 @@ impl FileOps for UsbFile {
     fn write_at(&self, _pos: usize, _src: &[u8]) -> Result<usize, i64> {
         Err(-EINVAL)
     }
-    /// Linux の usbdev_poll: 終わった転送がなければ何もない。外した装置は HUP と ERR
+    /// Linux の usbdev_poll: 終わった転送 (SUBMITURB) があれば OUT。外した装置は HUP と ERR
     fn readiness(&self) -> (bool, bool, bool) {
         (false, false, false)
     }
@@ -253,14 +560,26 @@ impl FileOps for UsbFile {
         true
     }
     fn poll_mask(&self) -> Option<u32> {
-        Some(if dev(self.b, self.d).is_some() { 0 } else { crate::file::POLLHUP | crate::file::POLLERR })
+        use crate::file::{POLLERR, POLLHUP, POLLOUT, POLLWRNORM};
+        let done = ASYNCS.get().iter().any(|a| a.owner == self.id && !a.sync && a.done.is_some());
+        Some(if done { POLLOUT | POLLWRNORM } else { 0 } | if dev(self.b, self.d).is_some() { 0 } else { POLLHUP | POLLERR })
+    }
+    fn poll_keys(&self) -> Option<Vec<usize>> {
+        Some(alloc::vec![key(self.mi)])
     }
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
         Some(self.do_ioctl(req, arg))
     }
-    /// 閉じたら、つかんだ口を放す (Linux の usbdev_release)
+    /// 閉じたら、つかんだ口を放し、出したままの転送をとりやめる (Linux の usbdev_release と destroy_all_async)
     fn release(&self) {
         CLAIMS.get().retain(|c| c.3 != self.id);
+        let ids: Vec<u64> = ASYNCS.get().iter().filter(|a| a.owner == self.id && a.done.is_none()).map(|a| a.id).collect();
+        for id in ids {
+            crate::xhci::cancel(id);
+        }
+        while let Some(k) = ASYNCS.get().iter().position(|a| a.owner == self.id) {
+            free_pages(&ASYNCS.get().remove(k).pages);
+        }
     }
 }
 
@@ -270,8 +589,51 @@ impl UsbFile {
         if !self.write {
             return Err(-EPERM);
         }
+        // 終わった転送は外したあとも受けとれる (USBDEVFS_CAP_REAP_AFTER_DISCONNECT)
+        if req == REAPURB || req == REAPURBNDELAY {
+            return self.reap(arg, req == REAPURBNDELAY);
+        }
         let (bu, u) = dev(self.b, self.d).ok_or(-ENODEV)?;
         match req {
+            // Linux の proc_control: struct usbdevfs_ctrltransfer { u8 bRequestType, bRequest; u16 wValue, wIndex,
+            // wLength; u32 timeout; void *data; }。読んだ (書いた) 長さ
+            CONTROL => {
+                let mut c = [0u8; 24];
+                copy_in(arg, &mut c)?;
+                let setup: [u8; 8] = c[..8].try_into().unwrap_or_default();
+                let (index, len) = (u16::from_le_bytes([c[4], c[5]]), u16::from_le_bytes([c[6], c[7]]) as usize);
+                let tmo = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+                let data = u64::from_le_bytes(c[16..24].try_into().unwrap_or_default()) as usize;
+                self.ctrlrecip(c[0], c[1], index)?;
+                if len > PAGE {
+                    return Err(-EINVAL);
+                }
+                let input = c[0] & 0x80 != 0 && len > 0;
+                self.sync(Urb { id: 0, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, input, data, tmo)
+            }
+            // Linux の proc_bulk: struct usbdevfs_bulktransfer { u32 ep, len, timeout; void *data; } (割り込みの端点にも)
+            BULK => {
+                let mut c = [0u8; 24];
+                copy_in(arg, &mut c)?;
+                let w = |k: usize| u32::from_le_bytes([c[k], c[k + 1], c[k + 2], c[k + 3]]);
+                let (ep, len, tmo) = (w(0), w(4), w(8));
+                let data = u64::from_le_bytes(c[16..24].try_into().unwrap_or_default()) as usize;
+                let i = self.findintfep(ep)?;
+                self.claim(i)?;
+                if len >= i32::MAX as u32 - 256 {
+                    return Err(-EINVAL);
+                }
+                let desc = self.ep_desc(ep as u8).filter(|d| d.1 & 0x7ff != 0).ok_or(-EINVAL)?;
+                let input = ep & 0x80 != 0;
+                self.sync(Urb { id: 0, ep: ep as u8, desc, setup: None, len: len as usize, zero: false }, input, data, tmo)
+            }
+            SUBMITURB => self.submiturb(arg),
+            // Linux の proc_unlinkurb: arg は SUBMITURB の urb。まだ終わっていなければとりやめる (status は ENOENT)
+            DISCARDURB => {
+                let id = ASYNCS.get().iter().find(|a| a.owner == self.id && !a.sync && a.userurb == arg && a.done.is_none()).map(|a| a.id);
+                crate::xhci::cancel(id.ok_or(-EINVAL)?);
+                Ok(0)
+            }
             // Linux の proc_getdriver: struct usbdevfs_getdriver { unsigned int interface; char driver[256]; }
             GETDRIVER => {
                 let mut gd = [0u8; 260];
