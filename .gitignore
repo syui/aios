@@ -8,6 +8,7 @@
 /build
 /aios.img
 /aios.img.part
+/aios.img.old
 /disk.img
 /disk.img.part
 /repo

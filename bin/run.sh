@@ -11,10 +11,16 @@ cd "$(dirname "$0")/.."
 [ -z "$AIOS_DISK" ] && [ ! -f "$disk" ] && [ -f disk.img ] && disk=disk.img
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-if [ -z "$k" ] && [ ! -f "$disk" ]; then
+if [ -z "$k" ]; then
   for z in aios-aarch64.img.zst aios-unix-aarch64.img.zst; do
     [ -f "$z" ] || continue
-    echo "$disk: $z を展開します" >&2
+    if [ -f "$disk" ]; then
+      [ -z "$AIOS_DISK" ] && [ "$disk" = aios.img ] && [ "$z" -nt "$disk" ] || break
+      echo "$disk: $z のほうが新しいので展開しなおします (前のものは $disk.old に)" >&2
+      mv -f "$disk" "$disk.old"
+    else
+      echo "$disk: $z を展開します" >&2
+    fi
     zstd -d -q "$z" -o "$disk" || exit 1
     break
   done
