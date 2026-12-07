@@ -460,11 +460,12 @@ ARM_PMUV3 を入れてある。
   短くしない)。あふれすぎは 1 tick に perf_event_max_sample_rate / HZ でグループごと止め、次の tick で動かす
 - CPU ごとのもの (pid -1、cpu >= 0: perf stat -a、perf top、perf record -a): その CPU のみなの数 (proc::CPU_SW)。paranoid が
   0 より上なら CAP_PERFMON。ちがい: 仕事のない CPU (idle) では数えない (exclude_kernel なら Linux も同じ)
-- PMU: DTB の arm,armv8-pmuv3 があり PMUv3 なら使う (QEMU はカウンタ 6 つ)。perf の種類は armv8_pmuv3 の 8。HARDWARE /
+- PMU: DTB の arm,armv8-pmuv3 があるか ACPI の機械 (割り込みは MADT の GICC の Performance Interrupt) で、PMUv3 なら使う
+  (QEMU はカウンタ 6 つ)。perf の種類は armv8_pmuv3 (ACPI では Linux と同じく armv8_pmuv3_0) の 8。HARDWARE /
   HW_CACHE / RAW は Linux の __armv8_pmuv3_map_event と同じ。数えるのはスレッドが走っているあいだだけ (走らせる前にカウンタに
   わりあて、止まったら読んで足す: HW_RUNS。CPU ごとのものが先)。カウンタが足りなければグループごとに入れて tick ごとに回す
-  (merge_sched_in と perf_rotate_context。Linux は 4 ms ごと、aios は 10 ms ごと)。QEMU (TCG) の cycles は 1 ns に 1。まだ
-  ないもの: ACPI の機械の PMU
+  (merge_sched_in と perf_rotate_context。Linux は 4 ms ごと、aios は 10 ms ごと)。QEMU (TCG) の cycles は 1 ns に 1。
+  test/pmu.c は ACPI (test/acpi-boot.sh と LINUX_EFI=1 LINUX_ACPI=1 の Linux) でも 17 行同じ
 - rdpmc: /proc/sys/kernel/perf_user_access (既定 0)。config1:1 のものは mmap のページに cap_user_rdpmc、index、offset を書き、
   perf_user_access が 1 でカウンタにいるあいだは PMUSERENR_EL0 を立てる (使わないカウンタは 0 にして、ほかのスレッドの数を
   見せない)

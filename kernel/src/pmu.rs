@@ -1,6 +1,7 @@
 // CPU の PMU: ARMv8 PMUv3 (Linux の drivers/perf/arm_pmuv3.c と arm_pmu.c、arm_pmu_platform.c)。
-// DTB の "arm,armv8-pmuv3" があり ID_AA64DFR0_EL1.PMUVer が PMUv3 のときだけ (ACPI の機械ではまだ使わない)。
-// 名前は armv8_pmuv3、perf の種類の番号は 8 (Linux の perf_pmu_register: PERF_TYPE_MAX からの空き番号。cpu_clock と
+// DTB の "arm,armv8-pmuv3" があるか ACPI の機械 (割り込みは MADT の GICC の Performance Interrupt: Linux の
+// arm_pmu_acpi.c) で、ID_AA64DFR0_EL1.PMUVer が PMUv3 のときだけ。
+// 名前は armv8_pmuv3 (ACPI では armv8_pmuv3_0: Linux の arm_pmu_acpi_probe が番号をつける)、perf の種類の番号は 8 (Linux の perf_pmu_register: PERF_TYPE_MAX からの空き番号。cpu_clock と
 // task_clock が 6 と 7)。PERF_TYPE_HARDWARE / HW_CACHE / RAW / 8 の config を ARMv8 のできごとの番号にし (Linux の
 // __armv8_pmuv3_map_event: PMCEID にないもの・表にないものは ENOENT)、カウンタを Linux と同じ順にわりあてる (cycles は
 // PMCCNTR、ほかは PMEVCNTRn、64 ビットのものは PMUv3p5 より前なら 2 つをつなぐ)。カウンタを書く・読む・止めるのはここ、
@@ -24,6 +25,8 @@ const CPU_CYCLES: u16 = 0x11;
 const CHAIN: u16 = 0x1e;
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
+/// ACPI の表で見つけたか (名前に _0)
+static ACPI: AtomicBool = AtomicBool::new(false);
 /// PMCR_EL0.N (ふつうのカウンタの数)
 static NCNT: AtomicU32 = AtomicU32::new(0);
 /// ID_AA64DFR0_EL1.PMUVer
@@ -63,7 +66,8 @@ const INCLUDE_EL2: u64 = 1 << 27;
 
 /// 起動のとき (DTB を読んだあと): PMU があれば覚えて、この CPU を設定する
 pub fn init() {
-    if !crate::dtb::present() || crate::dtb::scan(|n| n.is_compatible("arm,armv8-pmuv3").then_some(())).is_none() {
+    let acpi = !crate::dtb::present() && crate::acpi::present();
+    if !acpi && (!crate::dtb::present() || crate::dtb::scan(|n| n.is_compatible("arm,armv8-pmuv3").then_some(())).is_none()) {
         return;
     }
     let ver = ((mrs!("id_aa64dfr0_el1") >> 8) & 0xf) as u32;
@@ -75,18 +79,23 @@ pub fn init() {
     let (e0, e1) = (mrs!("pmceid0_el0"), mrs!("pmceid1_el0"));
     PMCEID.store((e0 & 0xffff_ffff) | (e1 << 32), Relaxed);
     PMCEID_EXT.store((e0 >> 32) | (e1 & 0xffff_ffff_0000_0000), Relaxed);
-    // interrupts = <GIC_PPI n flags> (PPI は 16 から)
-    let irq = match (crate::dtb::irq_cell("arm,armv8-pmuv3", 0), crate::dtb::irq_cell("arm,armv8-pmuv3", 1)) {
-        (Some(1), Some(n)) => n + 16,
-        (Some(0), Some(n)) => n + 32,
-        _ => 0,
+    // interrupts = <GIC_PPI n flags> (PPI は 16 から)。ACPI は GSIV がそのまま GIC の番号
+    let irq = if acpi {
+        crate::acpi::pmu_gsiv()
+    } else {
+        match (crate::dtb::irq_cell("arm,armv8-pmuv3", 0), crate::dtb::irq_cell("arm,armv8-pmuv3", 1)) {
+            (Some(1), Some(n)) => n + 16,
+            (Some(0), Some(n)) => n + 32,
+            _ => 0,
+        }
     };
+    ACPI.store(acpi, Relaxed);
     IRQ.store(irq, Relaxed);
     crate::proc::PMU_IRQ.store(irq, Relaxed);
     PRESENT.store(true, Relaxed);
     cpu_ready();
     let n = NCNT.load(Relaxed);
-    crate::println!("hw perfevents: enabled with armv8_pmuv3 PMU driver, {} ({:x}) counters available", n + 1, counters_mask());
+    crate::println!("hw perfevents: enabled with {} PMU driver, {} ({:x}) counters available", name(), n + 1, counters_mask());
 }
 
 pub fn present() -> bool {
@@ -94,7 +103,7 @@ pub fn present() -> bool {
 }
 
 pub fn name() -> &'static str {
-    "armv8_pmuv3"
+    if ACPI.load(Relaxed) { "armv8_pmuv3_0" } else { "armv8_pmuv3" }
 }
 
 /// 使えるカウンタ (ビット: 0..N とサイクルの 31)

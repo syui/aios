@@ -41,6 +41,8 @@ pub struct Info {
     pub gic_version: u8,
     pub gicc: u64,
     pub gicr: u64,
+    /// GICC の Performance Interrupt (PMU の PPI の GSIV。はじめの使える CPU のもの。0 はなし)
+    pub perf_gsiv: u32,
     /// 使える CPU の MPIDR
     pub cpus: [u64; MAX_CPUS],
     pub ncpus: usize,
@@ -67,6 +69,7 @@ static INFO: crate::cell::Early<Info> = crate::cell::Early::new(Info {
     gic_version: 0,
     gicc: 0,
     gicr: 0,
+    perf_gsiv: 0,
     cpus: [0; MAX_CPUS],
     ncpus: 0,
     psci: false,
@@ -166,7 +169,7 @@ fn add_table(i: &mut Info, pa: u64, t: &[u8]) {
     }
 }
 
-/// MADT: GICC (0x0b: CPU ごと)、GICD (0x0c)、GICR (0x0e)
+/// MADT: GICC (0x0b: CPU ごと。PMU の割り込みも)、GICD (0x0c)、GICR (0x0e)
 fn madt(i: &mut Info, t: &[u8]) {
     let mut o = 44;
     while o + 2 <= t.len() {
@@ -182,6 +185,10 @@ fn madt(i: &mut Info, t: &[u8]) {
                 if flags & 1 != 0 && i.ncpus < MAX_CPUS {
                     i.cpus[i.ncpus] = u64_at(e, 68) & 0xff_00ff_ffff;
                     i.ncpus += 1;
+                    // Performance Interrupt GSIV (20。Linux の arm_pmu_acpi_register_irq)
+                    if i.perf_gsiv == 0 {
+                        i.perf_gsiv = u32_at(e, 20);
+                    }
                 }
                 if i.gicc == 0 {
                     i.gicc = u64_at(e, 32);
@@ -637,6 +644,11 @@ pub fn sysfs_tables() -> alloc::vec::Vec<(alloc::string::String, &'static [u8])>
 
 pub fn pm_profile() -> u8 {
     INFO.get().pm_profile
+}
+
+/// PMU の割り込み (MADT の GICC の Performance Interrupt。GIC の番号そのまま、0 はなし)
+pub fn pmu_gsiv() -> u32 {
+    INFO.get().perf_gsiv
 }
 
 /// QEMU の表か (OEM ID が BOCHS: ACPI に書いていない QEMU virt の PL031 を使ってよい)
