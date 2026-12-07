@@ -19,7 +19,9 @@ const QSIZE: usize = 64;
 const KEEP: usize = 4096;
 // virtio-input の config の select
 const CFG_ID_NAME: u8 = 0x01;
+const CFG_ID_SERIAL: u8 = 0x02;
 const CFG_ID_DEVIDS: u8 = 0x03;
+const CFG_PROP_BITS: u8 = 0x10;
 const CFG_EV_BITS: u8 = 0x11;
 const CFG_ABS_INFO: u8 = 0x12;
 
@@ -50,6 +52,8 @@ pub struct Input {
     pub keys: Vec<u8>,
     /// 絶対の軸のいまの値 (absinfo の value)
     pub absv: [i32; 64],
+    /// /sys の inhibited: 1 ならイベントを捨てる (Linux の input_inhibit_device)
+    inhibited: bool,
 }
 
 /// 読む人が眠る channel の印 (装置の表が大きくなって動いても変わらないところ)
@@ -86,6 +90,9 @@ fn post(q: &mut Queue, bufs: *mut u8, i: usize) {
 
 /// 時刻をつけて溜める (読まれないものは古いものから捨てる)
 fn queue(d: &mut Input, ns: u64, e: &[u8]) {
+    if d.inhibited {
+        return;
+    }
     let mut ev = [0u8; 24];
     ev[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
     ev[8..16].copy_from_slice(&((ns % 1_000_000_000) / 1000).to_le_bytes());
@@ -112,7 +119,7 @@ fn register(d: Input) -> Option<usize> {
 
 /// virtio でない装置を足す (xhci.rs の HID の口)。番号 (/dev/input/eventN の N)
 pub fn add(name: String, caps: Caps) -> Option<usize> {
-    register(Input { src: Src::Usb(caps), name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64] })
+    register(Input { src: Src::Usb(caps), name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64], inhibited: false })
 }
 
 /// 装置 n のいまのキーと軸 (usbhid.rs が変わったものを見るのに)
@@ -139,6 +146,100 @@ pub fn report(n: usize, evs: &[(u16, u16, i32)]) {
     proc::poll_wake(chan(n));
 }
 
+/// 種類ごとのビットの番号の上限 (Linux の EV_MAX、KEY_MAX ...: EVIOCGBIT が写すのも /sys に出すのも、これを long に
+/// そろえたもの)
+pub fn max(ev: u8) -> Option<usize> {
+    Some(match ev {
+        0 => 0x1f,
+        1 => 0x2ff,
+        2 => 0x0f,
+        3 => 0x3f,
+        4 => 0x07,
+        0x11 => 0x0f,
+        0x12 => 0x07,
+        0x15 => 0x7f,
+        5 => 0x10,
+        _ => return None,
+    })
+}
+
+/// bustype, vendor, product, version
+fn id(d: &Input) -> [u16; 4] {
+    match &d.src {
+        Src::Virtio { mmio, .. } => {
+            let b = config(mmio, CFG_ID_DEVIDS, 0);
+            core::array::from_fn(|i| b.get(i * 2..i * 2 + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]])))
+        }
+        Src::Usb(c) => c.id,
+    }
+}
+
+/// 種類 ev のビット (Linux の input_dev の evbit、keybit ...)。virtio の装置は Linux の virtio_input_probe と同じく、
+/// config に KEY、REL、ABS、MSC、SW、LED、SND のビットがあればその種類があり、EV_REP は config があるか。EV_SYN は
+/// いつもあり、KEY_RESERVED は落とす (input_register_device)。上限より先は落とす
+fn bits(d: &Input, ev: u8) -> Vec<u8> {
+    let Some(max) = max(ev) else { return Vec::new() };
+    let mut b = match &d.src {
+        Src::Virtio { mmio, .. } if ev == 0 => {
+            let mut b = alloc::vec![1u8, 0, 0, 0];
+            for t in [1u8, 2, 3, 4, 5, 0x11, 0x12, 0x14] {
+                if !config(mmio, CFG_EV_BITS, t).is_empty() {
+                    b[t as usize / 8] |= 1 << (t % 8);
+                }
+            }
+            b
+        }
+        Src::Virtio { .. } if ev == 0x15 => Vec::new(),
+        Src::Virtio { mmio, .. } => config(mmio, CFG_EV_BITS, ev),
+        Src::Usb(c) => c.bits[ev as usize].clone(),
+    };
+    b.truncate((max + 1).div_ceil(8));
+    if let Some(l) = b.get_mut(max / 8) {
+        *l &= ((2u16 << (max % 8)) - 1) as u8;
+    }
+    if ev == 1 && !b.is_empty() {
+        b[0] &= !1;
+    }
+    b
+}
+
+/// /sys に見せる装置 (Linux の input_dev。virtio の装置だけ: USB の HID はまだ装置の木がない)
+pub struct Sys {
+    pub name: String,
+    /// CFG_ID_SERIAL (Linux の uniq)
+    pub uniq: String,
+    pub id: [u16; 4],
+    /// INPUT_PROP_* (CFG_PROP_BITS)
+    pub prop: Vec<u8>,
+    /// 種類ごとのビット (0x20 こ: bits)
+    pub bits: Vec<Vec<u8>>,
+    pub inhibited: bool,
+}
+
+pub fn sys(n: usize) -> Option<Sys> {
+    let d = devs().get(n)?;
+    let Src::Virtio { mmio, .. } = &d.src else { return None };
+    let uniq = String::from_utf8_lossy(&config(mmio, CFG_ID_SERIAL, 0)).trim_end_matches('\0').into();
+    let mut prop = config(mmio, CFG_PROP_BITS, 0);
+    prop.truncate(4);
+    Some(Sys { name: d.name.clone(), uniq, id: id(d), prop, bits: (0..0x20).map(|t| bits(d, t)).collect(), inhibited: d.inhibited })
+}
+
+/// 装置 n が virtio の装置なら、その virtioN の N
+pub fn virtio_index(n: usize) -> Option<usize> {
+    match &devs().get(n)?.src {
+        Src::Virtio { mmio, .. } => virtio::index_of(mmio.base),
+        Src::Usb(_) => None,
+    }
+}
+
+/// /sys の inhibited に書く (Linux の inhibited_store。イベントを捨てるだけで、押されているキーは放さない)
+pub fn inhibit(n: usize, on: bool) {
+    if let Some(d) = devs().get_mut(n) {
+        d.inhibited = on;
+    }
+}
+
 pub fn init() {
     let mut n = 0;
     while let Some((mmio, _)) = virtio::probe_nth(DEVICE_INPUT, 0, n) {
@@ -154,7 +255,7 @@ pub fn init() {
         }
         q.notify(&mmio);
         let irq = mmio.irq;
-        if register(Input { src: Src::Virtio { mmio, q, bufs }, name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64] }).is_none() {
+        if register(Input { src: Src::Virtio { mmio, q, bufs }, name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64], inhibited: false }).is_none() {
             break;
         }
         crate::irq::request(irq, |id| {
@@ -233,14 +334,7 @@ pub fn ioctl(n: usize, req: u64, arg: usize) -> Result<i64, i64> {
         // EVIOCGVERSION
         0x01 => out(&0x010001u32.to_le_bytes()).map(|_| 0),
         // EVIOCGID: bustype, vendor, product, version (u16 4 つ)
-        0x02 => {
-            let mut id = match &d.src {
-                Src::Virtio { mmio, .. } => config(mmio, CFG_ID_DEVIDS, 0),
-                Src::Usb(c) => c.id.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            };
-            id.resize(8, 0);
-            out(&id).map(|_| 0)
-        }
+        0x02 => out(&id(d).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map(|_| 0),
         // EVIOCGNAME(len)
         0x06 => {
             let mut b = d.name.as_bytes().to_vec();
@@ -252,33 +346,8 @@ pub fn ioctl(n: usize, req: u64, arg: usize) -> Result<i64, i64> {
         // long の数のバイトと len の小さいほうを写す (Linux の handle_eviocgbit と bits_to_user)
         0x20..=0x3f => {
             let ev = (nr - 0x20) as u8;
-            let max: usize = match ev {
-                0 => 0x1f,
-                1 => 0x2ff,
-                2 => 0x0f,
-                3 => 0x3f,
-                4 => 0x07,
-                0x11 => 0x0f,
-                0x12 => 0x07,
-                0x15 => 0x7f,
-                5 => 0x10,
-                _ => return Err(-EINVAL),
-            };
-            let mut bits = match &d.src {
-                Src::Virtio { mmio, .. } if ev == 0 => {
-                    let mut b = alloc::vec![0u8; 4];
-                    for t in 1..32u8 {
-                        if !config(mmio, CFG_EV_BITS, t).is_empty() {
-                            b[t as usize / 8] |= 1 << (t % 8);
-                        }
-                    }
-                    // EV_SYN はいつも
-                    b[0] |= 1;
-                    b
-                }
-                Src::Virtio { mmio, .. } => config(mmio, CFG_EV_BITS, ev),
-                Src::Usb(c) => c.bits[ev as usize].clone(),
-            };
+            let max = max(ev).ok_or(-EINVAL)?;
+            let mut bits = bits(d, ev);
             let len = max.div_ceil(64) * 8;
             bits.resize(len.min(size), 0);
             out(&bits).map(|_| bits.len() as i64)

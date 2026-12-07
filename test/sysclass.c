@@ -1,7 +1,8 @@
 // /sys の class の装置 (ディスク、ネット、入力) がどこにあるか: /sys/block、/sys/class/{block,net,input}、/sys/dev/block の
 // リンクの先と、たどった先のディレクトリの中 (名前、mode、リンクの先。deep でなければ中身は読まない: 数が変わる stat など)。
 // 引数 deep なら、たどった先のファイルの中身も。virtio の装置の下の block/、net/、input/ (test/virtio.c ではたどらない
-// ところ)。aios は test/ldiff.sh --root sysclass、Linux は test/linux-vm.sh rootexec に LINUX_QEMU_ARGS で同じ装置を
+// ところ)。入力の装置 (inputN) は capabilities/、id/、eventN/ の中も。/sys/dev/char の入力 (13:N) のリンクも。
+// aios は test/ldiff.sh --root sysclass、Linux は test/linux-vm.sh rootexec に LINUX_QEMU_ARGS で同じ装置を
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -30,10 +31,10 @@ static int names(const char *dir, char **out, int max) {
   return n;
 }
 
-static void content(const char *p) {
+static void content(const char *p, int ind) {
   int fd = open(p, O_RDONLY);
   if (fd < 0) {
-    printf("    = %s\n", strerror(errno));
+    printf("%*s  = %s\n", ind, "", strerror(errno));
     return;
   }
   char b[512];
@@ -41,10 +42,10 @@ static void content(const char *p) {
   int err = errno;
   close(fd);
   if (n < 0) {
-    printf("    = %s\n", strerror(err));
+    printf("%*s  = %s\n", ind, "", strerror(err));
     return;
   }
-  printf("    = \"");
+  printf("%*s  = \"", ind, "");
   for (ssize_t i = 0; i < n; i++)
     if (b[i] == '\n')
       printf("\\n");
@@ -55,12 +56,17 @@ static void content(const char *p) {
   printf("\"\n");
 }
 
-// ディレクトリの中を 1 段だけ (ディレクトリは名前だけ)
-static void list(const char *dir) {
+static void list(const char *dir, int ind);
+
+// 入力の装置 (inputN) の中で、たどるディレクトリ (capabilities、id と eventN)
+static int sub(const char *name) { return !strcmp(name, "capabilities") || !strcmp(name, "id") || !strncmp(name, "event", 5); }
+
+// ディレクトリの中を 1 段だけ (ディレクトリは名前だけ。入力の装置の中の sub は中も)
+static void list(const char *dir, int ind) {
   char *n[256];
   int k = names(dir, n, 256);
   if (k < 0) {
-    printf("  %s: %s\n", dir, strerror(errno));
+    printf("%*s%s: %s\n", ind, "", dir, strerror(errno));
     return;
   }
   for (int i = 0; i < k; i++) {
@@ -68,17 +74,19 @@ static void list(const char *dir) {
     snprintf(p, sizeof p, "%s/%s", dir, n[i]);
     struct stat st;
     if (lstat(p, &st) < 0) {
-      printf("  %s: %s\n", n[i], strerror(errno));
+      printf("%*s%s: %s\n", ind, "", n[i], strerror(errno));
     } else if (S_ISLNK(st.st_mode)) {
       char t[PATH_MAX] = {0};
       readlink(p, t, sizeof t - 1);
-      printf("  %s -> %s\n", n[i], t);
+      printf("%*s%s -> %s\n", ind, "", n[i], t);
     } else if (S_ISDIR(st.st_mode)) {
-      printf("  %s/ %o\n", n[i], st.st_mode & 07777);
+      printf("%*s%s/ %o\n", ind, "", n[i], st.st_mode & 07777);
+      if (strstr(dir, "/input/input") && sub(n[i]))
+        list(p, ind + 2);
     } else {
-      printf("  %s %o\n", n[i], st.st_mode & 07777);
+      printf("%*s%s %o\n", ind, "", n[i], st.st_mode & 07777);
       if (deep && (st.st_mode & 0444) && strcmp(n[i], "stat") && strcmp(n[i], "inflight"))
-        content(p);
+        content(p, ind);
     }
     free(n[i]);
   }
@@ -102,7 +110,7 @@ static void links(const char *dir, int follow) {
     }
     if (follow && realpath(p, real)) {
       printf(" at %s\n", real);
-      list(real);
+      list(real, 2);
     }
     free(n[i]);
   }
@@ -115,6 +123,20 @@ int main(int argc, char **argv) {
   links("/sys/class/block", 0);
   links("/sys/dev/block", 0);
   links("/sys/class/net", 1);
-  links("/sys/class/input", 0);
+  links("/sys/class/input", 1);
+  // 入力の eventN の文字デバイス (13:64 から)
+  // /sys/dev/char には端末などもたくさんある
+  static char *n[4096];
+  int k = names("/sys/dev/char", n, 4096);
+  printf("/sys/dev/char (13:N):\n");
+  for (int i = 0; i < k; i++) {
+    if (!strncmp(n[i], "13:", 3)) {
+      char p[PATH_MAX], t[PATH_MAX] = {0};
+      snprintf(p, sizeof p, "/sys/dev/char/%s", n[i]);
+      readlink(p, t, sizeof t - 1);
+      printf("%s -> %s\n", n[i], t);
+    }
+    free(n[i]);
+  }
   return 0;
 }

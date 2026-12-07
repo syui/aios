@@ -88,8 +88,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   xhci_hcd (xHCI は modprobe usbhid のあと)。画面の DRM の card0 は virtioN/drm の下。ディスクは virtioN/block/vda (区画は
   その中の vda1 など) で、/sys/block/vda、/sys/class/block/NAME、/sys/dev/block/MA:MI はそこへのリンク。ネットの eth0 は
   virtioN/net/eth0、lo は /sys/devices/virtual/net/lo で、/sys/class/net/NAME はそこへのリンク (virtio でないディスクは
-  いままでどおり /sys/block にじかに、eth0 は /sys/devices/virtual/net の下に)。まだ: virtioN の下の input/、features
-  (aios のドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、ACPI の virtio-mmio の名前 (Linux は
+  いままでどおり /sys/block にじかに、eth0 は /sys/devices/virtual/net の下に)。virtio-input は virtioN/input/inputN
+  (name、phys、uniq、modalias、properties、uevent、id/、capabilities/ は Linux の input_dev と同じ形と値。inhibited に 1 を
+  書くとイベントを捨てる) とその下の eventN (dev、uevent) で、/sys/class/input/{inputN,eventN} と /sys/dev/char/13:N は
+  そこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: USB の HID の /sys (Linux は USB の
+  装置の木の下)、features (aios のドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、ACPI の virtio-mmio の名前 (Linux は
   LNRO0005:NN)、ディスクの mq/ と bdi、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)
 - NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
@@ -116,7 +119,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   に) と AIOS_VIRTIO=pci (Linux は LINUX_DISK=virtio-blk-pci,addr=2 と、ほかの装置を addr=N で) の両方で、上の「まだ」と
   virtio_input (aios はモジュール) のほか同じ。test/sysclass.c (ldiff --root。deep で中身も) は /sys/block、
   /sys/class/block、/sys/dev/block、/sys/class/net、/sys/class/input のリンクの先とその中で、同じ 2 つの形で同じ (手本の
-  Linux の loop0-7 と sit0、区画 (手本のディスクには区画がない)、input と、上の「まだ」のほか)
+  Linux の loop0-7 と sit0、区画 (手本のディスクには区画がない) と、上の「まだ」のほか。input は modprobe virtio_input の
+  あと、/sys/dev/char の 13:N も)
 
 ## CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)
 
