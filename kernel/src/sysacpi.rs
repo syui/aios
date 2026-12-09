@@ -74,6 +74,9 @@ pub struct Dev {
     sun: Option<u64>,
     hrv: Option<u64>,
     sta: Option<u64>,
+    /// _CRS がないか、動かして Buffer になったか (Linux の acpi_create_platform_device は acpi_dev_get_resources が
+    /// しくじれば platform の装置を作らない)
+    crs: bool,
 }
 
 static DEVS: Bkl<Option<Vec<Dev>>> = Bkl::new(None);
@@ -159,12 +162,14 @@ fn build() -> Vec<Dev> {
                 Some(Obj::Str(s)) => Some(s),
                 _ => None,
             };
-            // _STR は UTF-16LE (0 まで: Linux の utf16s_to_utf8s)
+            // _STR は UTF-16LE (0 まで: Linux の utf16s_to_utf8s)。String を返したら、ACPICA が
+            // Unicode の Buffer に直す (acpi_ns_convert_to_unicode) のと同じに、そのまま使う
             let desc = match obj(b"_STR") {
                 Some(Obj::Buf(b)) => {
                     let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
                     Some(String::from_utf16_lossy(&u))
                 }
+                Some(Obj::Str(s)) => Some(s),
                 _ => None,
             };
             out.push(Dev {
@@ -181,6 +186,7 @@ fn build() -> Vec<Dev> {
                 sun: obj(b"_SUN").map(|o| int_of(Some(o)).unwrap_or(0)),
                 hrv: obj(b"_HRV").map(|o| int_of(Some(o)).unwrap_or(0)),
                 sta,
+                crs: matches!(obj(b"_CRS"), None | Some(Obj::Buf(_))),
             });
             here = (out.len() - 1) as u16;
         }
@@ -268,9 +274,10 @@ fn named(name: &str) -> Option<u16> {
 /// メモリ、PNP のシステムの装置 (acpi_pnp)
 const HANDLED: [&str; 11] = ["PNP0A03", "PNP0A08", "PNP0C0F", "ACPI0007", "LNXCPU", "ACPI0004", "PNP0A05", "PNP0A06", "PNP0C80", "PNP0C01", "PNP0C02"];
 
-/// platform の装置になる装置 (Linux の acpi_default_enumeration: _HID があり、scan handler のないもの。名前空間の順)
+/// platform の装置になる装置 (Linux の acpi_default_enumeration: _HID があり、scan handler のないもの。名前空間の順)。
+/// _CRS を動かせないものはのぞく
 fn plats() -> impl Iterator<Item = &'static Dev> {
-    devs().iter().filter(|d| d.hid && !d.ids.iter().any(|i| HANDLED.contains(&i.as_str())))
+    devs().iter().filter(|d| d.hid && d.crs && !d.ids.iter().any(|i| HANDLED.contains(&i.as_str())))
 }
 
 /// platform の装置になる装置の数と、j 番目の名前と _HID、aml.rs の名前空間の番号 (sysfs.rs の platform の装置の番号
@@ -424,9 +431,18 @@ pub fn read(a: A) -> Result<Vec<u8>, i64> {
             v => format!("0x{:08x}\n", v),
         },
         "uid" => format!("{}\n", d.uid.as_deref().unwrap_or("")),
-        "sun" => format!("{}\n", d.sun.unwrap_or(0)),
-        "hrv" => format!("{}\n", d.hrv.unwrap_or(0)),
-        "status" => format!("{}\n", d.sta.unwrap_or(0)),
+        // _SUN、_HRV と _STA は読むたびに動かす (Linux の sun_show、hrv_show、status_show: 数でなければ EIO)
+        "sun" | "hrv" | "status" => {
+            let m: &[u8; 4] = match FILES[f as usize] {
+                "sun" => b"_SUN",
+                "hrv" => b"_HRV",
+                _ => b"_STA",
+            };
+            match aml::eval_child(d.node, m, &[]) {
+                Some(Obj::Int(v)) => format!("{}\n", v),
+                _ => return Err(-EIO),
+            }
+        }
         _ if d.ids.is_empty() => String::new(),
         _ => format!("MODALIAS={}\n", modalias()),
     };
@@ -434,6 +450,7 @@ pub fn read(a: A) -> Result<Vec<u8>, i64> {
 }
 
 const EACCES: i64 = 13;
+const EIO: i64 = 5;
 
 /// uevent に書くのは受けるだけ (知らせは出さない)
 pub fn write(a: A, b: &[u8]) -> Result<usize, i64> {

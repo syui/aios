@@ -41,8 +41,25 @@ pub enum Obj {
         acc: u8,
         rule: u8,
     },
+    /// Buffer Field (CreateBitField、CreateByteField、CreateWordField、CreateDWordField、CreateQWordField、
+    /// CreateField): Buffer のあるところと、はじめのビットとビットの数
+    BufField {
+        at: Loc,
+        bit: usize,
+        bits: usize,
+    },
+    /// Buffer か文字の Index の参照 (そのバイトの値)。ACPICA と同じく数としては使えず、DerefOf で読む
+    ByteRef(u8),
     /// わからないもの (値にできない Package の中の名前、中を見ない Field など)
     Other,
+}
+
+/// 書きかえられる値のあるところ: 名前空間の名前か、動いているメソッド (呼び出しの深さ) の Local と Arg
+#[derive(Clone, Copy)]
+pub enum Loc {
+    Node(usize),
+    Local(u32, u8),
+    Arg(u32, u8),
 }
 
 /// 名前空間の名前
@@ -368,6 +385,34 @@ fn walk(ns: &mut Vec<Node>, b: &'static [u8], mut i: usize, end: usize, cur: usi
                 ns[at].obj = Some(if v[0] == u64::MAX { Obj::Other } else { Obj::Region { space, base: v[0], len: v[1] } });
                 j - i
             }
+            // Scope や Device の中の CreateBitField などと CreateField: Buffer の名前、位置 (と CreateField の
+            // ビットの数)、名前 (ACPICA は使うときに Buffer を引く: まだない名前はここに作っておく)
+            (0x8a | 0x8b | 0x8c | 0x8d | 0x8f, _) | (0x5b, Some(0x13)) => {
+                let o = if b[i] == 0x5b { 2 } else { 1 };
+                let Some((segs, abs, up, sl)) = namestr(b, i + o) else { return };
+                let src = match lookup(ns, cur, &segs, abs, up) {
+                    Some(n) => n,
+                    None => {
+                        let p = resolve(ns, cur, segs, abs, up);
+                        node_at(ns, &p)
+                    }
+                };
+                let Some((Obj::Int(x), xl)) = data(b, i + o + sl) else { return };
+                let mut j = i + o + sl + xl;
+                let (bit, bits) = match field_of(b[i], x as usize) {
+                    Some(f) => f,
+                    None => {
+                        let Some((Obj::Int(n), nl)) = data(b, j) else { return };
+                        j += nl;
+                        (x as usize, n as usize)
+                    }
+                };
+                let Some((nsegs, nabs, nup, nl)) = namestr(b, j) else { return };
+                let p = resolve(ns, cur, nsegs, nabs, nup);
+                let at = node_at(ns, &p);
+                ns[at].obj = Some(Obj::BufField { at: Loc::Node(src), bit, bits });
+                j + nl - i
+            }
             // Mutex (名前と SyncFlags)、Event
             (0x5b, Some(0x01)) => 2 + namestr(b, i + 2).map_or(0, |n| n.3) + 1,
             (0x5b, Some(0x02)) => 2 + namestr(b, i + 2).map_or(0, |n| n.3),
@@ -385,6 +430,19 @@ fn walk(ns: &mut Vec<Node>, b: &'static [u8], mut i: usize, end: usize, cur: usi
         }
         i += step;
     }
+}
+
+/// CreateBitField (0x8d)、CreateByteField (0x8c)、CreateWordField (0x8b)、CreateDWordField (0x8a)、
+/// CreateQWordField (0x8f) の (はじめのビット, ビットの数)。x はビットかバイトの位置。CreateField (0x5b 0x13) は None
+fn field_of(op: u8, x: usize) -> Option<(usize, usize)> {
+    Some(match op {
+        0x8d => (x, 1),
+        0x8c => (x * 8, 8),
+        0x8b => (x * 8, 16),
+        0x8a => (x * 8, 32),
+        0x8f => (x * 8, 64),
+        _ => return None,
+    })
 }
 
 /// DSDT と SSDT を読んで名前空間に (根と、ACPICA があらかじめ置く名前: Linux と同じ並び。_SB_ と _TZ_ は Device)
@@ -452,6 +510,8 @@ struct Frame {
     code: &'static [u8],
     /// 名前を探しはじめるところ (メソッドの名前)
     scope: usize,
+    /// 呼び出しの深さ (Buffer Field の Loc::Local と Loc::Arg がどのメソッドのものか)
+    depth: u32,
     args: [Obj; 7],
     locals: [Obj; 8],
 }
@@ -479,6 +539,7 @@ fn value(r: &mut Run, n: usize, args: Vec<Obj>) -> Option<Obj> {
     match ns().nodes.get(n)?.obj.clone() {
         Some(Obj::Method { code, .. }) => call(r, n, code, args),
         Some(Obj::Field { .. }) => field(n, None).map(Obj::Int),
+        Some(Obj::BufField { at, bit, bits }) => bf_read(None, at, bit, bits),
         Some(o) => Some(o),
         None => Some(Obj::Ref(n)),
     }
@@ -493,7 +554,7 @@ fn call(r: &mut Run, n: usize, code: &'static [u8], args: Vec<Obj>) -> Option<Ob
     for (k, v) in args.into_iter().take(7).enumerate() {
         a[k] = v;
     }
-    let mut f = Frame { code, scope: n, args: a, locals: core::array::from_fn(|_| Obj::Int(0)) };
+    let mut f = Frame { code, scope: n, depth: r.depth, args: a, locals: core::array::from_fn(|_| Obj::Int(0)) };
     let flow = exec(r, &mut f, 0, code.len());
     r.depth -= 1;
     match flow? {
@@ -502,12 +563,14 @@ fn call(r: &mut Run, n: usize, code: &'static [u8], args: Vec<Obj>) -> Option<Ob
     }
 }
 
-/// 数にする (ACPI の暗黙の変換: Buffer は先頭 8 バイトの little endian、文字は 16 進)
+/// 数にする (ACPI の暗黙の変換: Buffer は先頭 8 バイトの little endian、文字は 16 進: ACPICA の
+/// acpi_ut_implicit_strtoul64)
 fn int(o: &Obj) -> Option<u64> {
     match o {
         Obj::Int(v) => Some(*v),
         Obj::Buf(b) => Some(b.iter().take(8).rev().fold(0u64, |a, &x| a << 8 | x as u64)),
         Obj::Str(s) => {
+            let s = s.trim_start();
             let s = s.trim_start_matches("0x").trim_start_matches("0X");
             let n = s.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(s.len());
             Some(u64::from_str_radix(&s[..n.min(16)], 16).unwrap_or(0))
@@ -544,6 +607,142 @@ fn to_buf(o: &Obj) -> Option<Vec<u8>> {
         }
         _ => None,
     }
+}
+
+/// 文字にする (ACPICA の acpi_ex_convert_to_string): 数は 0 を詰めた 16 桁の 16 進 (hex なら ToHexString の 0x を
+/// つけて 0 を詰めないもの)、Buffer は 0xNN を空白で (hex なら , で) 並べたもの
+fn to_str(o: &Obj, hex: bool) -> Option<String> {
+    Some(match o {
+        Obj::Str(s) => s.clone(),
+        Obj::Int(v) if hex => alloc::format!("0x{:X}", v),
+        Obj::Int(v) => alloc::format!("{:016X}", v),
+        Obj::Buf(b) => b.iter().map(|x| alloc::format!("0x{:02X}", x)).collect::<Vec<_>>().join(if hex { "," } else { " " }),
+        _ => return None,
+    })
+}
+
+/// ToDecimalString: 数は 10 進、Buffer はバイトを 10 進で , で並べたもの
+fn to_dec(o: &Obj) -> Option<String> {
+    Some(match o {
+        Obj::Str(s) => s.clone(),
+        Obj::Int(v) => alloc::format!("{}", v),
+        Obj::Buf(b) => b.iter().map(|x| alloc::format!("{}", x)).collect::<Vec<_>>().join(","),
+        _ => return None,
+    })
+}
+
+/// ToInteger: 文字は 0x があれば 16 進、なければ 10 進 (ACPICA の acpi_ut_explicit_strtoul64)
+fn explicit_int(o: &Obj) -> Option<u64> {
+    let Obj::Str(s) = o else { return int(o) };
+    let s = s.trim_start();
+    let (s, radix) = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => (h, 16),
+        None => (s, 10),
+    };
+    let n = s.find(|c: char| !c.is_digit(radix)).unwrap_or(s.len());
+    Some(u64::from_str_radix(&s[..n], radix).unwrap_or(0))
+}
+
+/// Buffer か文字の Index に書くバイト (数は下の 8 ビット、Buffer と文字ははじめのバイト)
+fn byte_of(v: &Obj) -> Option<u8> {
+    match v {
+        Obj::Int(x) => Some(*x as u8),
+        Obj::Buf(b) => Some(b.first().copied().unwrap_or(0)),
+        Obj::Str(s) => Some(s.as_bytes().first().copied().unwrap_or(0)),
+        Obj::ByteRef(x) => Some(*x),
+        _ => None,
+    }
+}
+
+/// ObjectType の値 (ACPICA の ACPI_TYPE_*: 名前の中身。dev は Device の名前)。Ref はその名前の中身の種類
+fn type_of(o: Option<&Obj>, dev: bool) -> u64 {
+    match o {
+        Some(Obj::Int(_)) => 1,
+        Some(Obj::Str(_)) => 2,
+        Some(Obj::Buf(_)) => 3,
+        Some(Obj::Pkg(_)) => 4,
+        Some(Obj::Field { .. }) => 5,
+        Some(Obj::Method { .. }) => 8,
+        Some(Obj::Region { .. }) => 10,
+        Some(Obj::BufField { .. } | Obj::ByteRef(_)) => 14,
+        Some(Obj::Ref(n)) => ns().nodes.get(*n).map_or(0, |d| match d.obj {
+            Some(Obj::Ref(_)) => 0,
+            ref o => type_of(o.as_ref(), d.dev),
+        }),
+        None if dev => 6,
+        _ => 0,
+    }
+}
+
+/// SuperName が Local、Arg か名前なら、そのあるところと長さ
+fn loc(f: &Frame, i: usize) -> Option<(Loc, usize)> {
+    let b = f.code;
+    let op = *b.get(i)?;
+    Some(match op {
+        0x60..=0x67 => (Loc::Local(f.depth, op - 0x60), 1),
+        0x68..=0x6e => (Loc::Arg(f.depth, op - 0x68), 1),
+        c if is_name(c) => {
+            let (segs, abs, up, nl) = namestr(b, i)?;
+            (Loc::Node(lookup(&ns().nodes, f.scope, &segs, abs, up)?), nl)
+        }
+        _ => return None,
+    })
+}
+
+/// あるところの値 (f は動いているメソッド。Local と Arg はそのメソッドのものだけ)
+fn slot(f: Option<&mut Frame>, at: Loc) -> Option<&mut Obj> {
+    match at {
+        Loc::Node(n) => ns().nodes.get_mut(n)?.obj.as_mut(),
+        Loc::Local(d, k) => f.filter(|f| f.depth == d).map(|f| &mut f.locals[k as usize]),
+        Loc::Arg(d, k) => f.filter(|f| f.depth == d).map(|f| &mut f.args[k as usize]),
+    }
+}
+
+/// Target の長さ (書かずに)
+fn target_len(b: &[u8], i: usize) -> Option<usize> {
+    Some(match *b.get(i)? {
+        0x00 | 0x60..=0x6e => 1,
+        0x5b if b.get(i + 1) == Some(&0x31) => 2,
+        c if is_name(c) => namestr(b, i)?.3,
+        _ => return None,
+    })
+}
+
+/// Buffer Field を読む: 64 ビットまでは数、それより長ければ Buffer (ACPICA の acpi_ex_read_data_from_field)
+fn bf_read(f: Option<&mut Frame>, at: Loc, bit: usize, bits: usize) -> Option<Obj> {
+    let Obj::Buf(b) = slot(f, at)? else { return None };
+    if bit + bits > b.len() * 8 {
+        return None;
+    }
+    let get = |k: usize| (b[k / 8] >> (k % 8)) & 1;
+    if bits <= 64 {
+        return Some(Obj::Int((0..bits).fold(0u64, |a, k| a | (get(bit + k) as u64) << k)));
+    }
+    let mut out = vec![0u8; bits.div_ceil(8)];
+    for k in 0..bits {
+        out[k / 8] |= get(bit + k) << (k % 8);
+    }
+    Some(Obj::Buf(out))
+}
+
+/// Buffer Field に書く: 数は 8 バイト、文字と Buffer はそのバイトで、足りないビットは 0
+fn bf_write(f: Option<&mut Frame>, at: Loc, bit: usize, bits: usize, v: &Obj) -> Option<()> {
+    let src = match v {
+        Obj::Int(x) => x.to_le_bytes().to_vec(),
+        Obj::Buf(b) => b.clone(),
+        Obj::Str(s) => s.as_bytes().to_vec(),
+        _ => return None,
+    };
+    let Obj::Buf(b) = slot(f, at)? else { return None };
+    if bit + bits > b.len() * 8 {
+        return None;
+    }
+    for k in 0..bits {
+        let x = src.get(k / 8).map_or(0, |c| (c >> (k % 8)) & 1);
+        let p = bit + k;
+        b[p / 8] = (b[p / 8] & !(1 << (p % 8))) | (x << (p % 8));
+    }
+    Some(())
 }
 
 /// TermList [i, end) を動かす
@@ -615,6 +814,34 @@ fn exec(r: &mut Run, f: &mut Frame, mut i: usize, end: usize) -> Option<Flow> {
             (0x5b, Some(0x21 | 0x22)) => i += 2 + term(r, f, i + 2)?.1,
             // Release (Mutex)、Signal と Reset (Event)
             (0x5b, Some(0x27 | 0x24 | 0x26)) => i += 2 + namestr(b, i + 2)?.3,
+            // CreateBitField、CreateByteField、CreateWordField、CreateDWordField、CreateQWordField (SourceBuff, Index,
+            // Name) と CreateField (SourceBuff, BitIndex, NumBits, Name): Buffer は Local、Arg か名前のもの (_OSC の
+            // Arg3 など)。はみ出すものは ACPICA と同じくしくじる (AE_AML_BUFFER_LIMIT)
+            (0x8a | 0x8b | 0x8c | 0x8d | 0x8f, _) | (0x5b, Some(0x13)) => {
+                let o = if op == 0x5b { 2 } else { 1 };
+                let (at, sl) = loc(f, i + o)?;
+                let (x, xl) = term(r, f, i + o + sl)?;
+                let x = int(&x)? as usize;
+                let mut j = i + o + sl + xl;
+                let (bit, bits) = match field_of(op, x) {
+                    Some(v) => v,
+                    None => {
+                        let (n, nl) = term(r, f, j)?;
+                        j += nl;
+                        (x, int(&n)? as usize)
+                    }
+                };
+                let (segs, abs, up, nl) = namestr(b, j)?;
+                match slot(Some(&mut *f), at)? {
+                    Obj::Buf(v) if bits > 0 && bit + bits <= v.len() * 8 => {}
+                    _ => return None,
+                }
+                let ns = &mut ns().nodes;
+                let p = resolve(ns, f.scope, segs, abs, up);
+                let n = node_at(ns, &p);
+                ns[n].obj = Some(Obj::BufField { at, bit, bits });
+                i = j + nl;
+            }
             // メソッドの中の Name (メソッドの下に置く)
             (0x08, _) => {
                 let (segs, abs, up, nl) = namestr(b, i + 1)?;
@@ -649,10 +876,10 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
         }
         0x60..=0x67 => (f.locals[(op - 0x60) as usize].clone(), 1),
         0x68..=0x6e => (f.args[(op - 0x68) as usize].clone(), 1),
-        // Store (TermArg, SuperName)、CopyObject (TermArg, SimpleName)
+        // Store (TermArg, SuperName)、CopyObject (TermArg, SimpleName: 型をそろえずに置く)
         0x70 | 0x9d => {
             let (v, l) = term(r, f, i + 1)?;
-            let tl = store(f, i + 1 + l, v.clone())?;
+            let tl = store_to(r, f, i + 1 + l, v.clone(), op == 0x9d)?;
             (v, 1 + l + tl)
         }
         // Add、Subtract、Multiply、ShiftLeft、ShiftRight、And、Nand、Or、Nor、Xor、Mod (Operand, Operand, Target)
@@ -673,7 +900,7 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
                 0x7f => x ^ y,
                 _ => x.checked_rem(y)?,
             };
-            let tl = store(f, i + 1 + la + lc, Obj::Int(v))?;
+            let tl = store(r, f, i + 1 + la + lc, Obj::Int(v))?;
             (Obj::Int(v), 1 + la + lc + tl)
         }
         // Divide (Dividend, Divisor, Remainder, Quotient)
@@ -682,21 +909,18 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
             let (c, lc) = term(r, f, i + 1 + la)?;
             let (x, y) = (int(&a)?, int(&c)?);
             let (q, m) = (x.checked_div(y)?, x % y);
-            let rl = store(f, i + 1 + la + lc, Obj::Int(m))?;
-            let ql = store(f, i + 1 + la + lc + rl, Obj::Int(q))?;
+            let rl = store(r, f, i + 1 + la + lc, Obj::Int(m))?;
+            let ql = store(r, f, i + 1 + la + lc + rl, Obj::Int(q))?;
             (Obj::Int(q), 1 + la + lc + rl + ql)
         }
-        // Concatenate (Data, Data, Target)
+        // Concatenate (Data, Data, Target): 2 つめは 1 つめの型に (ACPICA の acpi_ex_do_concatenate)
         0x73 => {
             let (a, la) = term(r, f, i + 1)?;
             let (c, lc) = term(r, f, i + 1 + la)?;
             let v = match (&a, &c) {
                 (Obj::Str(x), y) => {
                     let mut s = x.clone();
-                    match y {
-                        Obj::Str(t) => s.push_str(t),
-                        y => s.push_str(&alloc::format!("{:X}", int(y)?)),
-                    }
+                    s.push_str(&to_str(y, false)?);
                     Obj::Str(s)
                 }
                 (Obj::Int(x), y) => {
@@ -710,7 +934,7 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
                     Obj::Buf(v)
                 }
             };
-            let tl = store(f, i + 1 + la + lc, v.clone())?;
+            let tl = store(r, f, i + 1 + la + lc, v.clone())?;
             (v, 1 + la + lc + tl)
         }
         // Increment、Decrement (SuperName)
@@ -718,7 +942,7 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
             let (v, l) = term(r, f, i + 1)?;
             let x = int(&v)?;
             let v = Obj::Int(if op == 0x75 { x.wrapping_add(1) } else { x.wrapping_sub(1) });
-            store(f, i + 1, v.clone())?;
+            store(r, f, i + 1, v.clone())?;
             (v, 1 + l)
         }
         // Not、FindSetLeftBit、FindSetRightBit、ToInteger、ToBuffer (Operand, Target)
@@ -728,10 +952,10 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
                 0x80 => Obj::Int(!int(&a)?),
                 0x81 => Obj::Int(64 - int(&a)?.leading_zeros() as u64),
                 0x82 => Obj::Int(int(&a).map(|x| if x == 0 { 0 } else { x.trailing_zeros() as u64 + 1 })?),
-                0x99 => Obj::Int(int(&a)?),
+                0x99 => Obj::Int(explicit_int(&a)?),
                 _ => Obj::Buf(to_buf(&a)?),
             };
-            let tl = store(f, i + 1 + la, v.clone())?;
+            let tl = store(r, f, i + 1 + la, v.clone())?;
             (v, 1 + la + tl)
         }
         // LAnd、LOr (Operand, Operand)
@@ -769,37 +993,93 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
             };
             (Obj::Int(n as u64), 1 + l)
         }
-        // Index (BuffPkgStrObj, IndexValue, Target): その要素の値 (参照のかわりに)
+        // Index (BuffPkgStrObj, IndexValue, Target): Package はその要素の値 (ACPICA も使うときに参照をたどる)、
+        // Buffer と文字はそのバイトの参照 (ByteRef: ACPICA と同じく数としては使えない)。Index へ書くのは store
         0x88 => {
             let (a, la) = term(r, f, i + 1)?;
             let (c, lc) = term(r, f, i + 1 + la)?;
             let k = int(&c)? as usize;
             let v = match a {
                 Obj::Pkg(p) => p.get(k)?.clone(),
-                Obj::Buf(b) => Obj::Int(*b.get(k)? as u64),
-                Obj::Str(s) => Obj::Int(*s.as_bytes().get(k)? as u64),
+                Obj::Buf(b) => Obj::ByteRef(*b.get(k)?),
+                Obj::Str(s) => Obj::ByteRef(*s.as_bytes().get(k)?),
                 _ => return None,
             };
-            let tl = store(f, i + 1 + la + lc, v.clone())?;
+            let tl = store(r, f, i + 1 + la + lc, v.clone())?;
             (v, 1 + la + lc + tl)
         }
-        // DerefOf (ObjReference): Index が値を返すので、そのまま
+        // DerefOf (ObjReference): Index の参照はそのバイト、RefOf の名前はその値、Package の Index は値のまま
         0x83 => {
             let (v, l) = term(r, f, i + 1)?;
+            let v = match v {
+                Obj::ByteRef(x) => Obj::Int(x as u64),
+                Obj::Ref(n) if ns().nodes.get(n).is_some_and(|d| d.obj.is_some()) => value(r, n, Vec::new())?,
+                v => v,
+            };
             (v, 1 + l)
         }
-        // ObjectType (SuperName)
-        0x8e => {
-            let (v, l) = term(r, f, i + 1)?;
-            let t = match v {
-                Obj::Int(_) => 1,
-                Obj::Str(_) => 2,
-                Obj::Buf(_) => 3,
-                Obj::Pkg(_) => 4,
-                Obj::Ref(n) if ns().nodes[n].dev => 6,
-                _ => 0,
+        // RefOf (SuperName): 名前は Ref (DerefOf で読む)。Local と Arg はその値
+        0x71 => match *b.get(i + 1)? {
+            c if is_name(c) => {
+                let (segs, abs, up, nl) = namestr(b, i + 1)?;
+                (Obj::Ref(lookup(&ns().nodes, f.scope, &segs, abs, up)?), 1 + nl)
+            }
+            _ => {
+                let (v, l) = term(r, f, i + 1)?;
+                (v, 1 + l)
+            }
+        },
+        // ObjectType (SuperName): 名前は動かさずに中身の種類 (メソッドは 8、Buffer Field は 14)
+        0x8e => match *b.get(i + 1)? {
+            c if is_name(c) => {
+                let (segs, abs, up, nl) = namestr(b, i + 1)?;
+                let d = &ns().nodes[lookup(&ns().nodes, f.scope, &segs, abs, up)?];
+                (Obj::Int(type_of(d.obj.as_ref(), d.dev)), 1 + nl)
+            }
+            _ => {
+                let (v, l) = term(r, f, i + 1)?;
+                (Obj::Int(type_of(Some(&v), false)), 1 + l)
+            }
+        },
+        // ToDecimalString、ToHexString (Operand, Result)
+        0x97 | 0x98 => {
+            let (a, la) = term(r, f, i + 1)?;
+            let v = Obj::Str(if op == 0x97 { to_dec(&a)? } else { to_str(&a, true)? });
+            let tl = store(r, f, i + 1 + la, v.clone())?;
+            (v, 1 + la + tl)
+        }
+        // ToString (Source, Length, Result): Buffer のバイトを 0 か Length まで (Ones はみな)
+        0x9c => {
+            let (a, la) = term(r, f, i + 1)?;
+            let (n, ln) = term(r, f, i + 1 + la)?;
+            let bv = to_buf(&a)?;
+            let end = bv.iter().position(|&c| c == 0).unwrap_or(bv.len()).min(usize::try_from(int(&n)?).unwrap_or(usize::MAX));
+            let v = Obj::Str(String::from_utf8_lossy(&bv[..end]).into());
+            let tl = store(r, f, i + 1 + la + ln, v.clone())?;
+            (v, 1 + la + ln + tl)
+        }
+        // Mid (Source, Index, Length, Result): 文字か Buffer の一部 (外は切る)
+        0x9e => {
+            let (a, la) = term(r, f, i + 1)?;
+            let (x, lx) = term(r, f, i + 1 + la)?;
+            let (n, ln) = term(r, f, i + 1 + la + lx)?;
+            let x = usize::try_from(int(&x)?).unwrap_or(usize::MAX);
+            let n = usize::try_from(int(&n)?).unwrap_or(usize::MAX);
+            let cut = |len: usize| (x.min(len), x.saturating_add(n).min(len));
+            let v = match a {
+                Obj::Str(s) => {
+                    let (p, q) = cut(s.len());
+                    Obj::Str(String::from_utf8_lossy(&s.as_bytes()[p..q]).into())
+                }
+                a => {
+                    let bv = to_buf(&a)?;
+                    let (p, q) = cut(bv.len());
+                    Obj::Buf(bv[p..q].to_vec())
+                }
             };
-            (Obj::Int(t), 1 + l)
+            let used = 1 + la + lx + ln;
+            let tl = store(r, f, i + used, v.clone())?;
+            (v, used + tl)
         }
         0x5b => match *b.get(i + 1)? {
             // CondRefOf (SuperName, Target): 名前があるか
@@ -807,8 +1087,8 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
                 let (segs, abs, up, nl) = namestr(b, i + 2)?;
                 let n = lookup(&ns().nodes, f.scope, &segs, abs, up);
                 let tl = match n {
-                    Some(n) => store(f, i + 2 + nl, Obj::Ref(n))?,
-                    None => store(f, i + 2 + nl, Obj::Int(0))?,
+                    Some(n) => store(r, f, i + 2 + nl, Obj::Ref(n))?,
+                    None => store(r, f, i + 2 + nl, Obj::Int(0))?,
                 };
                 (truth(n.is_some()), 2 + nl + tl)
             }
@@ -834,6 +1114,7 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
                     }
                     (call(r, n, code, av)?, j - i)
                 }
+                Some(Obj::BufField { at, bit, bits }) => (bf_read(Some(&mut *f), at, bit, bits)?, nl),
                 _ => (value(r, n, Vec::new())?, nl),
             }
         }
@@ -842,7 +1123,13 @@ fn term(r: &mut Run, f: &mut Frame, i: usize) -> Option<(Obj, usize)> {
 }
 
 /// Target (SuperName) に v を書いて、Target の長さ
-fn store(f: &mut Frame, i: usize, v: Obj) -> Option<usize> {
+fn store(r: &mut Run, f: &mut Frame, i: usize, v: Obj) -> Option<usize> {
+    store_to(r, f, i, v, false)
+}
+
+/// store の中身。名前の数、Buffer と文字へは型をそろえる (ACPICA の acpi_ex_store_object_to_node の暗黙の変換:
+/// Buffer は長さをかえずに詰めるか切る)。copy (CopyObject) ならそのまま置く
+fn store_to(r: &mut Run, f: &mut Frame, i: usize, v: Obj, copy: bool) -> Option<usize> {
     let b = f.code;
     let op = *b.get(i)?;
     Some(match op {
@@ -858,6 +1145,31 @@ fn store(f: &mut Frame, i: usize, v: Obj) -> Option<usize> {
         }
         // Debug
         0x5b if b.get(i + 1) == Some(&0x31) => 2,
+        // Index (Source, Index, Target) へ (ACPICA の acpi_ex_store_object_to_index): Package は要素をかえ、Buffer と
+        // 文字はそのバイトに。Local、Arg か名前でない一時の値へは書かない
+        0x88 => {
+            let at = loc(f, i + 1);
+            let sl = match at {
+                Some((_, l)) => l,
+                None => term(r, f, i + 1)?.1,
+            };
+            let (k, kl) = term(r, f, i + 1 + sl)?;
+            let k = int(&k)? as usize;
+            let tl = target_len(b, i + 1 + sl + kl)?;
+            if let Some((at, _)) = at {
+                match slot(Some(&mut *f), at)? {
+                    Obj::Pkg(p) => *p.get_mut(k)? = v,
+                    Obj::Buf(bv) => *bv.get_mut(k)? = byte_of(&v)?,
+                    Obj::Str(s) if k < s.len() => {
+                        let mut bs = core::mem::take(s).into_bytes();
+                        bs[k] = byte_of(&v).unwrap_or(0);
+                        *s = String::from_utf8_lossy(&bs).into();
+                    }
+                    _ => return None,
+                }
+            }
+            1 + sl + kl + tl
+        }
         c if is_name(c) => {
             let (segs, abs, up, nl) = namestr(b, i)?;
             let n = lookup(&ns().nodes, f.scope, &segs, abs, up)?;
@@ -865,7 +1177,18 @@ fn store(f: &mut Frame, i: usize, v: Obj) -> Option<usize> {
                 Some(Obj::Field { .. }) => {
                     field(n, Some(int(&v)?))?;
                 }
+                Some(Obj::BufField { at, bit, bits }) => bf_write(Some(&mut *f), at, bit, bits, &v)?,
                 Some(Obj::Method { .. } | Obj::Region { .. }) | None => return None,
+                Some(Obj::Int(_)) if !copy => ns().nodes[n].obj = Some(Obj::Int(int(&v)?)),
+                Some(Obj::Str(_)) if !copy => ns().nodes[n].obj = Some(Obj::Str(to_str(&v, false)?)),
+                Some(Obj::Buf(ref cur)) if !copy => {
+                    let len = cur.len();
+                    let mut nb = to_buf(&v)?;
+                    if len > 0 {
+                        nb.resize(len, 0);
+                    }
+                    ns().nodes[n].obj = Some(Obj::Buf(nb));
+                }
                 _ => ns().nodes[n].obj = Some(v),
             }
             nl

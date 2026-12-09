@@ -7,7 +7,9 @@
 #   AIOS_ACPI_CMD があれば、プロンプトが出たらそれを打つ (そのあと AIOS_ACPI_WAIT 秒、既定 5 秒待つ)。AIOS_ACPI_MON
 #   があれば、打って 3 秒あとに QEMU のモニタのコマンドとして打つ (system_powerdown など: Ctrl-A c で切りかえて)。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す (PCI の装置: test/pci.c)。AIOS_VIRTIO=pci なら virtio の装置を PCIe に、
-#   AIOS_DISK_BUS=nvme ならディスクを NVMe に (bin/run.sh と同じ)
+#   AIOS_DISK_BUS=nvme ならディスクを NVMe に (bin/run.sh と同じ)。AIOS_ACPI_TABLES (ファイルを空白で) は ESP の
+#   /loader/acpi に置いて aiboot にファームウェアの ACPI の表に足させ (test/aml-ssdt.py の SSDT: test/aml.c)、
+#   AIOS_ACPI_AIBOOT は ESP の aiboot (EFI/BOOT/BOOTAA64.EFI) にするもの (既定は aios.img のもの)
 set -e
 top=$(cd "$(dirname "$0")/.." && pwd)
 cd "$top"
@@ -26,7 +28,19 @@ if [ ! -f "$disk" ] || [ aios.img -nt "$disk" ]; then
   cp --sparse=always aios.img "$disk"
 fi
 start=$(od -An -tu8 -j $((1024 + 32)) -N 8 "$disk" | tr -d ' ')
-mcopy -o -i "$disk@@$((start * 512))" build/acpi-boot/Image ::/Image
+esp="$disk@@$((start * 512))"
+mcopy -o -i "$esp" build/acpi-boot/Image ::/Image
+efi=${AIOS_ACPI_AIBOOT:-}
+if [ -z "$efi" ]; then
+  efi=build/acpi-boot/aiboot.efi
+  mcopy -o -i "aios.img@@$((start * 512))" ::/EFI/BOOT/BOOTAA64.EFI "$efi"
+fi
+mcopy -o -i "$esp" "$efi" ::/EFI/BOOT/BOOTAA64.EFI
+mdeltree -i "$esp" ::/loader/acpi 2>/dev/null || true
+if [ -n "${AIOS_ACPI_TABLES:-}" ]; then
+  mmd -i "$esp" ::/loader/acpi
+  for t in $AIOS_ACPI_TABLES; do mcopy -o -i "$esp" "$t" ::/loader/acpi/; done
+fi
 vars=build/acpi-boot/vars.fd
 tmpl=$(echo "$code" | sed 's/CODE\(\.[a-z-]*\)\{0,1\}\.fd$/VARS.fd/; s/-code\.fd$/-vars.fd/')
 if [ -f "$tmpl" ] && [ "$tmpl" != "$code" ]; then cp "$tmpl" "$vars"; else dd if=/dev/zero of="$vars" bs=1 count=0 seek="$(wc -c < "$code" | tr -d ' ')" 2>/dev/null; fi

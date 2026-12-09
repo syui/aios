@@ -3,6 +3,7 @@
 // systemd-boot と同じ書き方の設定を ESP から読んで、カーネル (EFI スタブつきの Image) を起動する。
 //   /loader/loader.conf         default PATTERN (* が使える), timeout N (秒、menu-force で待ちつづける)
 //   /loader/entries/*.conf      title, version, sort-key, machine-id, linux PATH, options ... (何行でも)
+//   /loader/acpi/*.aml          ACPI の表 (SSDT など) を名前の順にファームウェアの表に足す (EFI_ACPI_TABLE_PROTOCOL)
 // 並べかたと既定は systemd-boot と同じ: 残りが 0 の entry はうしろ、sort-key のあるものが前 (sort-key、machine-id、
 // version の新しい順)、あとは名前 (id) の新しい順 (systemd の strverscmp_improved)。default は並べたなかで最初に
 // 当たるもの (なければ先頭)。
@@ -44,6 +45,7 @@ const BS_LOAD_IMAGE: usize = 0xc8;
 const BS_START_IMAGE: usize = 0xd0;
 const BS_STALL: usize = 0xf8;
 const BS_SET_WATCHDOG: usize = 0x100;
+const BS_LOCATE_PROTOCOL: usize = 0x140;
 // EFI_LOADED_IMAGE_PROTOCOL
 const LI_DEVICE: usize = 0x18;
 const LI_OPTIONS_SIZE: usize = 0x30;
@@ -66,6 +68,8 @@ const LOADED_IMAGE_GUID: [u8; 16] = [0xa1, 0x31, 0x1b, 0x5b, 0x62, 0x95, 0xd2, 0
 const FILE_INFO_GUID: [u8; 16] = [0x92, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b];
 /// 964e5b22-6459-11d2-8e39-00a0c969723b
 const SIMPLE_FS_GUID: [u8; 16] = [0x22, 0x5b, 0x4e, 0x96, 0x59, 0x64, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b];
+/// ffe06bdd-6107-46a6-7bb2-5a9c7ec5275c (EFI_ACPI_TABLE_PROTOCOL)
+const ACPI_TABLE_GUID: [u8; 16] = [0xdd, 0x6b, 0xe0, 0xff, 0x07, 0x61, 0xa6, 0x46, 0x7b, 0xb2, 0x5a, 0x9c, 0x7e, 0xc5, 0x27, 0x5c];
 
 static mut ST: usize = 0;
 
@@ -488,6 +492,41 @@ fn menu(entries: &[Entry], def: usize, timeout: Option<usize>) -> usize {
     }
 }
 
+/// /loader/acpi/*.aml (名前の順) をファームウェアの ACPI の表に足す (EFI_ACPI_TABLE_PROTOCOL の InstallAcpiTable:
+/// XSDT につなぎ、チェックサムをなおす)。足すだけで、ある表はかえない。Linux の ACPI_TABLE_UPGRADE (initrd の
+/// kernel/firmware/acpi/) や GRUB の acpi のように、ファームウェアの表にない SSDT をわたす。起こすカーネルは
+/// ふつうの表として読む
+fn acpi_tables(root: &File) {
+    let Some(dir) = root.open("/loader/acpi") else { return };
+    let mut names: Vec<String> = dir.list().into_iter().filter(|n| n.to_ascii_lowercase().ends_with(".aml")).collect();
+    if names.is_empty() {
+        return;
+    }
+    names.sort();
+    let mut proto = 0usize;
+    if efi!(bs(), BS_LOCATE_PROTOCOL, (*const u8, usize, *mut usize), ACPI_TABLE_GUID.as_ptr(), 0, &mut proto) != SUCCESS || proto == 0 {
+        say("aiboot: no EFI_ACPI_TABLE_PROTOCOL, /loader/acpi is ignored\n");
+        return;
+    }
+    for n in names {
+        let path = alloc::format!("/loader/acpi/{}", n);
+        let Some(t) = root.open(&path).and_then(|f| f.read_all()) else { continue };
+        // 表の頭 (36 バイト) の長さがファイルの長さと同じもの
+        if t.len() < 36 || u32::from_le_bytes([t[4], t[5], t[6], t[7]]) as usize != t.len() {
+            say(&alloc::format!("aiboot: {} is not an ACPI table\n", path));
+            continue;
+        }
+        let mut key = 0usize;
+        let r = efi!(proto, 0x00, (usize, *const u8, usize, *mut usize), proto, t.as_ptr(), t.len(), &mut key);
+        let sig = core::str::from_utf8(&t[..4]).unwrap_or("????");
+        if r == SUCCESS {
+            say(&alloc::format!("aiboot: {} ({}) installed\n", path, sig));
+        } else {
+            say(&alloc::format!("aiboot: {} ({}): InstallAcpiTable failed ({:#x})\n", path, sig, r));
+        }
+    }
+}
+
 /// カーネルを読み込んで、options を渡して起動する (戻ってきたら失敗)
 fn boot(image: usize, root: &File, path: &str, options: &str) -> Status {
     say(&alloc::format!("aiboot: {} {}\n", path, options));
@@ -533,6 +572,7 @@ extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
         say("aiboot: cannot open the boot volume\n");
         return LOAD_ERROR;
     };
+    acpi_tables(&root);
 
     // loader.conf
     let mut default = String::new();
