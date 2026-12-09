@@ -4,6 +4,10 @@
 //   evdev read SEC   SEC 秒のあいだ、みなの装置のイベントを読んで出す (時刻は出さず、1 つの SYN_REPORT までの
 //                    まとまりが同じ時刻か、時刻が戻らないかだけ見る)。そのあいだに QEMU のモニタの sendkey や
 //                    mouse_move、mouse_button で動かす
+//   evdev clients    装置ごとに fd をいくつも開き (Linux の evdev_client)、fd に書いたイベント (evdev_write と
+//                    input_inject_event) をどの fd も読むか: 1 つの SYN_REPORT までのまとまりで読めること、同じキーの
+//                    押したままや 0 の REL は捨てること、EVIOCGRAB、EVIOCSCLOCKID (時計を変えると SYN_DROPPED)、
+//                    あふれ (SYN_DROPPED と、いちばん新しいもの)、EVIOCREVOKE、開くまえのイベントは読まないこと
 // 装置は QEMU の -device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet (aios は AIOS_QEMU_ARGS と
 // modprobe usbhid、Linux は test/linux-vm.sh rootexec と LINUX_QEMU_ARGS: ノードは root だけのもの)。1 行ずつ出す (aios と Linux で同じか、
 // test/ldiff.sh でくらべる)。終わりの番号は思ったものでなかった数
@@ -214,11 +218,313 @@ static void read_events(int sec) {
   }
 }
 
+// ---- evdev clients ----
+
+static const char *ename(int e) {
+  switch (e) {
+  case EAGAIN: return "EAGAIN";
+  case EBADF: return "EBADF";
+  case EBUSY: return "EBUSY";
+  case EINVAL: return "EINVAL";
+  case ENODEV: return "ENODEV";
+  case ENOTTY: return "ENOTTY";
+  case EFAULT: return "EFAULT";
+  }
+  static char b[16];
+  snprintf(b, sizeof b, "%d", e);
+  return b;
+}
+
+// 答えか、エラーの名前
+static void ret(const char *what, long r) {
+  if (r < 0)
+    printf("  %s = %s\n", what, ename(errno));
+  else
+    printf("  %s = %ld\n", what, r);
+}
+
+static int dev_open(const char *path) {
+  int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    printf("  open %s: %s\n", path, ename(errno));
+    bad++;
+  }
+  return fd;
+}
+
+// 1 つ目のキー (KEY_POWER は aios の init が見るので使わない)
+static int key_of(int fd) {
+  unsigned char b[KEY_MAX / 8 + 1] = {0};
+  int n = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof b), b);
+  for (int i = 1; i < n * 8; i++)
+    if (i != KEY_POWER && (b[i / 8] >> (i % 8) & 1))
+      return i;
+  return -1;
+}
+
+static int has_bit(int fd, int ev, int code) {
+  unsigned char b[KEY_MAX / 8 + 1] = {0};
+  int n = ioctl(fd, EVIOCGBIT(ev, sizeof b), b);
+  return code < n * 8 && (b[code / 8] >> (code % 8) & 1);
+}
+
+static struct input_event mk(int t, int c, int v) {
+  struct input_event e;
+  memset(&e, 0, sizeof e);
+  e.type = t;
+  e.code = c;
+  e.value = v;
+  return e;
+}
+
+// n このイベント (t, c, v の並び) を 1 度の write で
+static long put(int fd, int n, const int *tcv) {
+  struct input_event e[16];
+  for (int i = 0; i < n; i++)
+    e[i] = mk(tcv[i * 3], tcv[i * 3 + 1], tcv[i * 3 + 2]);
+  return write(fd, e, n * sizeof e[0]);
+}
+
+static void put_packet(const char *who, int fd, int k, int v) {
+  int ev[] = {EV_KEY, k, v, EV_SYN, SYN_REPORT, 0};
+  ret(who, put(fd, 2, ev));
+}
+
+// 読めるだけ読んで出す (多いときは頭の 4 つと終わりの 4 つ)
+static void drain(const char *who, int fd) {
+  struct input_event e[512];
+  long n = 0;
+  for (;;) {
+    long r = read(fd, e + n, (512 - n) * sizeof e[0]);
+    if (r < 0 && n == 0) {
+      printf("  %s: read %s\n", who, ename(errno));
+      return;
+    }
+    if (r <= 0 || n + r / (long)sizeof e[0] >= 512)
+      break;
+    n += r / sizeof e[0];
+  }
+  printf("  %s: %ld events:", who, n);
+  for (long i = 0; i < n; i++) {
+    if (n > 8 && i == 4) {
+      printf(" ...");
+      i = n - 4;
+    }
+    printf(" %s/%d/%d", type_name(e[i].type), e[i].code, e[i].value);
+  }
+  printf("\n");
+}
+
+static void show_poll(const char *who, int fd) {
+  struct pollfd p = {.fd = fd, .events = POLLIN | POLLOUT};
+  int r = poll(&p, 1, 0);
+  printf("  %s: poll %d%s%s%s%s\n", who, r, p.revents & POLLIN ? " IN" : "", p.revents & POLLOUT ? " OUT" : "",
+         p.revents & POLLHUP ? " HUP" : "", p.revents & POLLERR ? " ERR" : "");
+}
+
+// fd のいちばん新しいイベントの時刻が clk の時計に近いか (5 秒より近ければ near)
+static void near(const char *who, int fd, clockid_t clk) {
+  struct input_event e[64];
+  long r = read(fd, e, sizeof e);
+  if (r < (long)sizeof e[0]) {
+    printf("  %s: read %s\n", who, ename(errno));
+    return;
+  }
+  struct timespec now;
+  clock_gettime(clk, &now);
+  long d = now.tv_sec - e[0].input_event_sec;
+  printf("  %s: %s\n", who, d >= -5 && d <= 5 ? "near" : "far");
+}
+
+static void clients(struct dev *d) {
+  printf("%s\n", d->name);
+  int a = dev_open(d->path), b = dev_open(d->path);
+  if (a < 0 || b < 0)
+    return;
+  int k = key_of(a);
+  if (k < 0) {
+    printf("  no key\n");
+    close(a);
+    close(b);
+    return;
+  }
+  printf("  key %d\n", k);
+  // 開いたばかりは何もない
+  drain("a fresh", a);
+  show_poll("a fresh", a);
+  // どちらの fd も同じものを読む
+  int pr[] = {EV_KEY, k, 1, EV_SYN, SYN_REPORT, 0, EV_KEY, k, 0, EV_SYN, SYN_REPORT, 0};
+  ret("write a press+release", put(a, 4, pr));
+  show_poll("a", a);
+  drain("a", a);
+  drain("b", b);
+  // 大きさ: 0 はなにもしない、1 つより小さいと EINVAL、余りは捨てる
+  struct input_event e2[2] = {mk(EV_KEY, k, 1), mk(EV_SYN, SYN_REPORT, 0)};
+  ret("write 0", write(a, e2, 0));
+  ret("write 10", write(a, e2, 10));
+  ret("write 30 (press)", write(a, e2, 30));
+  drain("a before SYN", a);
+  show_poll("a before SYN", a);
+  ret("write SYN", write(a, &e2[1], sizeof e2[1]));
+  drain("a", a);
+  drain("b", b);
+  // 押したままをもう一度は捨てる (SYN_REPORT だけも出ない)
+  put_packet("write press again", a, k, 1);
+  drain("a", a);
+  put_packet("write release", a, k, 0);
+  drain("a", a);
+  drain("b", b);
+  // ないキー、ない種類、0 の REL
+  int nk[] = {EV_KEY, KEY_MAX, 1, EV_SYN, SYN_REPORT, 0};
+  ret("write KEY_MAX", put(a, 2, nk));
+  int na[] = {EV_ABS, ABS_MISC, 1, EV_SYN, SYN_REPORT, 0};
+  ret("write ABS_MISC", put(a, 2, na));
+  drain("a", a);
+  if (has_bit(a, EV_REL, REL_X)) {
+    int r0[] = {EV_REL, REL_X, 0, EV_SYN, SYN_REPORT, 0};
+    ret("write REL_X 0", put(a, 2, r0));
+    drain("a", a);
+    int r5[] = {EV_REL, REL_X, 5, EV_SYN, SYN_REPORT, 0};
+    ret("write REL_X 5", put(a, 2, r5));
+    drain("a", a);
+  }
+  if (has_bit(a, EV_ABS, ABS_X)) {
+    // まず 50 にしておく (前の値によらないように: 読んで捨てる)
+    int a0[] = {EV_ABS, ABS_X, 50, EV_SYN, SYN_REPORT, 0};
+    struct input_event junk[64];
+    put(a, 2, a0);
+    while (read(a, junk, sizeof junk) > 0 || read(b, junk, sizeof junk) > 0)
+      ;
+    int a1[] = {EV_ABS, ABS_X, 100, EV_SYN, SYN_REPORT, 0};
+    ret("write ABS_X 100", put(a, 2, a1));
+    drain("a", a);
+    ret("write ABS_X 100 again", put(a, 2, a1));
+    drain("a", a);
+  }
+  if (has_bit(a, EV_MSC, MSC_SCAN)) {
+    int ms[] = {EV_MSC, MSC_SCAN, 0x70004, EV_SYN, SYN_REPORT, 0};
+    ret("write MSC_SCAN", put(a, 2, ms));
+    drain("a", a);
+  }
+  // read の大きさ
+  char tiny[16];
+  ret("read a 0 (empty)", read(a, tiny, 0));
+  ret("read a 10", read(a, tiny, 10));
+  put_packet("write press", a, k, 1);
+  ret("read a 0", read(a, tiny, 0));
+  put_packet("write release", a, k, 0);
+  drain("a", a);
+  drain("b", b);
+
+  // EVIOCGRAB: つかんだ fd だけが読む。2 度目やほかの fd は EBUSY、つかんでいない fd が放すと EINVAL
+  ret("grab a", ioctl(a, EVIOCGRAB, (void *)1));
+  ret("grab b", ioctl(b, EVIOCGRAB, (void *)1));
+  ret("grab a again", ioctl(a, EVIOCGRAB, (void *)1));
+  ret("write b press+release", put(b, 4, pr));
+  drain("a", a);
+  drain("b", b);
+  ret("ungrab b", ioctl(b, EVIOCGRAB, (void *)0));
+  ret("ungrab a", ioctl(a, EVIOCGRAB, (void *)0));
+  ret("ungrab a again", ioctl(a, EVIOCGRAB, (void *)0));
+  ret("write b press+release", put(b, 4, pr));
+  drain("a", a);
+  drain("b", b);
+  // 閉じると放す
+  int c = dev_open(d->path);
+  ret("grab c", ioctl(c, EVIOCGRAB, (void *)1));
+  close(c);
+  ret("grab a after close c", ioctl(a, EVIOCGRAB, (void *)1));
+  ret("ungrab a", ioctl(a, EVIOCGRAB, (void *)0));
+
+  // EVIOCSCLOCKID: 時刻の時計 (既定は壁の時計)
+  int clk = 99;
+  ret("clock a 99", ioctl(a, EVIOCSCLOCKID, &clk));
+  clk = CLOCK_MONOTONIC;
+  ret("clock a MONOTONIC", ioctl(a, EVIOCSCLOCKID, &clk));
+  c = dev_open(d->path);
+  clk = CLOCK_BOOTTIME;
+  ret("clock c BOOTTIME", ioctl(c, EVIOCSCLOCKID, &clk));
+  ret("write a press+release", put(a, 4, pr));
+  near("a mono", a, CLOCK_MONOTONIC);
+  near("b real", b, CLOCK_REALTIME);
+  near("c boot", c, CLOCK_BOOTTIME);
+  close(c);
+  // 溜まっているときに時計を変えると、捨てて SYN_DROPPED (つぎの SYN_REPORT まで読めない)
+  put_packet("write press", a, k, 1);
+  clk = CLOCK_REALTIME;
+  ret("clock a REALTIME", ioctl(a, EVIOCSCLOCKID, &clk));
+  drain("a", a);
+  show_poll("a", a);
+  put_packet("write release", a, k, 0);
+  drain("a", a);
+  drain("b", b);
+  // 同じ時計なら捨てない
+  ret("write a press+release", put(a, 4, pr));
+  ret("clock a REALTIME again", ioctl(a, EVIOCSCLOCKID, &clk));
+  drain("a", a);
+  drain("b", b);
+
+  // あふれ: 古いものを捨てて SYN_DROPPED と、いちばん新しいもの
+  struct input_event many[160];
+  for (int i = 0; i < 40; i++) {
+    many[i * 4] = mk(EV_KEY, k, 1);
+    many[i * 4 + 1] = mk(EV_SYN, SYN_REPORT, 0);
+    many[i * 4 + 2] = mk(EV_KEY, k, 0);
+    many[i * 4 + 3] = mk(EV_SYN, SYN_REPORT, 0);
+  }
+  ret("write 40 packets", write(a, many, sizeof many));
+  drain("a", a);
+  drain("b", b);
+  ret("write 9 packets", write(a, many, 36 * sizeof many[0]));
+  drain("a", a);
+
+  // 開くまえのイベントは読まない
+  put_packet("write press", a, k, 1);
+  c = dev_open(d->path);
+  drain("c opened after", c);
+  put_packet("write release", a, k, 0);
+  drain("c", c);
+  close(c);
+  drain("a", a);
+  drain("b", b);
+
+  // EVIOCREVOKE: そのあと読む、書く、ioctl は ENODEV、poll は HUP と ERR。つかんでいれば放す
+  ret("revoke b 1", ioctl(b, EVIOCREVOKE, (void *)1));
+  ret("revoke b", ioctl(b, EVIOCREVOKE, (void *)0));
+  ret("write a press+release", put(a, 4, pr));
+  drain("a", a);
+  drain("b", b);
+  show_poll("b", b);
+  ret("write b", put(b, 4, pr));
+  int ver;
+  ret("version b", ioctl(b, EVIOCGVERSION, &ver));
+  ret("revoke b again", ioctl(b, EVIOCREVOKE, (void *)0));
+  drain("a", a);
+  c = dev_open(d->path);
+  ret("grab c", ioctl(c, EVIOCGRAB, (void *)1));
+  ret("revoke c", ioctl(c, EVIOCREVOKE, (void *)0));
+  ret("grab a after revoke c", ioctl(a, EVIOCGRAB, (void *)1));
+  ret("ungrab a", ioctl(a, EVIOCGRAB, (void *)0));
+  close(c);
+
+  // 知らない ioctl は EINVAL (端末のものも)、GRAB の大きさがちがうものも
+  struct termios_like {
+    char b[64];
+  } t;
+  ret("TCGETS", ioctl(a, 0x5401, &t));
+  ret("GRAB size 1", ioctl(a, _IOW('E', 0x90, char), (void *)1));
+  close(a);
+  close(b);
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   open_all();
   printf("devices: %d\n", ndev);
-  if (argc > 2 && !strcmp(argv[1], "read")) {
+  if (argc > 1 && !strcmp(argv[1], "clients")) {
+    for (int i = 0; i < ndev; i++)
+      clients(&devs[i]);
+  } else if (argc > 2 && !strcmp(argv[1], "read")) {
     printf("reading for %s s\n", argv[2]);
     read_events(atoi(argv[2]));
   } else {

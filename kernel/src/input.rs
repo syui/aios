@@ -1,24 +1,25 @@
 // キーボードやマウス (virtio-input と、xhci.rs の USB の HID) を Linux の evdev と同じ形で見せる
 //   /dev/input/eventN (char 13, 64 + N)。読むと struct input_event (24 バイト) が並ぶ
-//   ioctl: EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGABS
-// virtio の装置は 8 バイトのイベント (type, code, value) を eventq に書いてくる。割り込みで受けて、
-// 時刻をつけて溜め、読む人と poll している人を起こす。USB の HID は xhci.rs が report を usbhid.rs で
-// イベントにして report で渡す (Linux の input_event と input_sync)。USB の装置は外せる (remove: Linux の
-// evdev_disconnect。開いている fd は ENODEV、poll は POLLHUP | POLLERR)。inputN の N は足した順の通し番号 (Linux の
-// input_no)、eventN の N は空いているいちばん小さい番号 (Linux の input_get_new_minor)
+//   ioctl: EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGABS, EVIOCGRAB, EVIOCREVOKE, EVIOCSCLOCKID
+// virtio の装置は 8 バイトのイベント (type, code, value) を eventq に書いてくる。割り込みで受けて、Linux の
+// input_event と同じく、変わらないキーや 0 の REL を捨て (input_get_disposition)、SYN_REPORT までをまとめて開いた
+// fd ごとの輪に入れ (evdev_events: 輪は Linux の evdev_client。どの fd も同じものを読み、EVIOCGRAB した fd が
+// あればそれだけが読む)、読む人と poll している人を起こす。fd に書いたイベントも同じ道を通る (evdev_write と
+// input_inject_event)。USB の HID は xhci.rs が report を usbhid.rs でイベントにして report で渡す (usbhid.rs が
+// 変わったものだけにするので、ここでは捨てない)。USB の装置は外せる (remove: Linux の evdev_disconnect。開いている
+// fd は ENODEV、poll は POLLHUP | POLLERR)。inputN の N は足した順の通し番号 (Linux の input_no)、eventN の N は
+// 空いているいちばん小さい番号 (Linux の input_get_new_minor)
 use crate::cell::Bkl;
 use crate::memlayout::{v2p, PGSIZE};
 use crate::proc;
 use crate::virtio::{self, Mmio, Queue, DESC_WRITE};
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 const DEVICE_INPUT: u32 = 18;
 /// eventq の大きさ (イベント 1 つが 8 バイト)
 const QSIZE: usize = 64;
-/// 読まれずに溜めておくイベントの数
-const KEEP: usize = 4096;
 // virtio-input の config の select
 const CFG_ID_NAME: u8 = 0x01;
 const CFG_ID_SERIAL: u8 = 0x02;
@@ -51,9 +52,27 @@ pub struct Caps {
 pub struct Input {
     src: Src,
     pub name: String,
-    events: VecDeque<[u8; 24]>,
-    /// いま押されているキー (Linux の input_dev の key。USB の HID が変わったものだけを出すのに使う)
+    /// 種類ごとのビット (EVIOCGBIT。virtio の config は足すときに読んでおく: 割り込みのたびに読まない)
+    cbits: Vec<Vec<u8>>,
+    /// 絶対の軸 (番号、min、max、fuzz、flat、resolution: Linux の absinfo)
+    abs: Vec<(u16, [i32; 5])>,
+    /// 1 つの SYN_REPORT までのイベントの数の見こみ (Linux の hint_events_per_packet)。輪の大きさと、SYN_REPORT が
+    /// 来なくてもまとめて渡す数 (max_vals - 2) に
+    hint: usize,
+    /// 開いた fd ごとの輪 (Linux の evdev の client_list)
+    clients: Vec<Client>,
+    /// EVIOCGRAB した fd (Client の id)
+    grab: Option<usize>,
+    /// SYN_REPORT を待っているイベント (Linux の input_dev の vals)
+    vals: Vec<(u16, u16, i32)>,
+    /// いま押されているキー (Linux の input_dev の key。USB の HID が変わったものだけを出すのにも使う)
     pub keys: Vec<u8>,
+    /// LED、SND、SW のいまの様子 (Linux の input_dev の led、snd、sw)
+    led: u32,
+    snd: u32,
+    sw: u32,
+    /// EV_REP の REP_DELAY と REP_PERIOD (Linux の input_dev の rep)
+    rep: [i32; 2],
     /// 絶対の軸のいまの値 (absinfo の value)
     pub absv: [i32; 64],
     /// /sys の inhibited: 1 ならイベントを捨てる (Linux の input_inhibit_device)
@@ -63,6 +82,26 @@ pub struct Input {
     /// 外した (USB の装置を抜いた)
     gone: bool,
 }
+
+/// 開いた fd ごとのイベントの輪 (Linux の evdev_client)。大きさは 2 の冪で、head == tail になったら (あふれ) 読まれて
+/// いないものを捨てて SYN_DROPPED と、いちばん新しいものだけを残す。読めるのは packet (SYN_REPORT で閉じたところ) まで
+struct Client {
+    id: usize,
+    buf: Vec<[u8; 24]>,
+    head: usize,
+    tail: usize,
+    packet: usize,
+    /// 時刻の時計 (Linux の input_clock_type: 0 壁、1 起動から、2 BOOTTIME。EVIOCSCLOCKID で変える)
+    clk: u8,
+    /// EVIOCREVOKE した (そのあとは読む、書く、ioctl が ENODEV)
+    revoked: bool,
+}
+
+const SYN_REPORT: (u16, u16) = (0, 0);
+const SYN_DROPPED: u16 = 3;
+
+/// Client の id
+static NEXT: AtomicUsize = AtomicUsize::new(1);
 
 /// 読む人が眠る channel の印 (装置の表が大きくなって動いても変わらないところ)
 static CHANS: [u8; SLOTS] = [0; SLOTS];
@@ -107,19 +146,183 @@ fn post(q: &mut Queue, bufs: *mut u8, i: usize) {
     q.push(i as u16);
 }
 
-/// 時刻をつけて溜める (読まれないものは古いものから捨てる)
-fn queue(d: &mut Input, ns: u64, e: &[u8]) {
-    if d.inhibited {
-        return;
-    }
+/// 時刻 (ns) とイベントを struct input_event の 24 バイトに
+fn event_bytes(ns: u64, t: u16, c: u16, v: i32) -> [u8; 24] {
     let mut ev = [0u8; 24];
     ev[0..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
     ev[8..16].copy_from_slice(&((ns % 1_000_000_000) / 1000).to_le_bytes());
-    ev[16..24].copy_from_slice(e);
-    if d.events.len() >= KEEP {
-        d.events.pop_front();
+    ev[16..18].copy_from_slice(&t.to_le_bytes());
+    ev[18..20].copy_from_slice(&c.to_le_bytes());
+    ev[20..24].copy_from_slice(&v.to_le_bytes());
+    ev
+}
+
+/// 時計 clk (Client の clk) のいまの時刻。aios は眠らないので BOOTTIME は起動からの時計と同じ
+fn now(clk: u8) -> u64 {
+    if clk == 0 { crate::timer::epoch_ns() } else { crate::timer::uptime_ns() }
+}
+
+impl Client {
+    /// 輪に 1 つ入れる (Linux の __pass_event: あふれたら SYN_DROPPED といちばん新しいものだけに)
+    fn pass(&mut self, ev: [u8; 24]) {
+        let mask = self.buf.len() - 1;
+        self.buf[self.head] = ev;
+        self.head = (self.head + 1) & mask;
+        if self.head == self.tail {
+            self.tail = self.head.wrapping_sub(2) & mask;
+            let mut d = ev;
+            d[16..24].copy_from_slice(&event_bytes(0, 0, SYN_DROPPED, 0)[16..24]);
+            self.buf[self.tail] = d;
+            self.packet = self.tail;
+        }
+        if ev[16..20] == [0, 0, 0, 0] {
+            self.packet = self.head;
+        }
     }
-    d.events.push_back(ev);
+
+    /// 読まれていないものを捨てたしるしの SYN_DROPPED (Linux の __evdev_queue_syn_dropped: つぎの SYN_REPORT まで
+    /// 読めない)
+    fn syn_dropped(&mut self) {
+        let mask = self.buf.len() - 1;
+        self.buf[self.head] = event_bytes(now(self.clk), 0, SYN_DROPPED, 0);
+        self.head = (self.head + 1) & mask;
+        if self.head == self.tail {
+            self.tail = self.head.wrapping_sub(1) & mask;
+            self.packet = self.tail;
+        }
+    }
+
+    fn readable(&self) -> bool {
+        self.packet != self.tail
+    }
+}
+
+/// まとまったイベントを開いた fd の輪へ (Linux の evdev_events と evdev_pass_values: EVIOCGRAB した fd があれば
+/// それだけ、なければみなへ。EVIOCREVOKE したものは飛ばす。その fd に何も入っていない SYN_REPORT は入れない)
+fn deliver(d: &mut Input, vals: &[(u16, u16, i32)]) {
+    let (real, mono) = (crate::timer::epoch_ns(), crate::timer::uptime_ns());
+    let grab = d.grab;
+    for c in d.clients.iter_mut().filter(|c| !c.revoked && grab.is_none_or(|g| g == c.id)) {
+        let ns = if c.clk == 0 { real } else { mono };
+        for &(t, code, v) in vals {
+            if (t, code) == SYN_REPORT && c.packet == c.head {
+                continue;
+            }
+            c.pass(event_bytes(ns, t, code, v));
+        }
+    }
+}
+
+/// 装置 n のイベントを 1 つ、SYN_REPORT を待つ列に足す (Linux の input_event_dispose: SYN_REPORT で、ほかのものが
+/// あれば読む人へ。SYN_REPORT が来なくても hint の数になったら SYN_REPORT をつけて渡す)。起こしたら true
+fn dispose(d: &mut Input, t: u16, c: u16, v: i32) -> bool {
+    d.vals.push((t, c, v));
+    if (t, c) == SYN_REPORT {
+        let vals = core::mem::take(&mut d.vals);
+        if vals.len() < 2 {
+            return false;
+        }
+        deliver(d, &vals);
+    } else if d.vals.len() >= d.hint {
+        let mut vals = core::mem::take(&mut d.vals);
+        vals.push((0, 0, 0));
+        deliver(d, &vals);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn wake(n: usize) {
+    proc::wakeup(chan(n));
+    proc::poll_wake(chan(n));
+}
+
+fn bit(b: &[u8], i: usize) -> bool {
+    b.get(i / 8).is_some_and(|v| v & (1 << (i % 8)) != 0)
+}
+
+/// 1 つのイベントを渡すか (Linux の input_get_disposition と input_handle_abs_event: 変わらないキー、LED、SW、
+/// 軸と、0 の REL は捨てる。キーなどのいまの様子もここで変える。種類がない装置のものは捨てる: input_event の
+/// is_event_supported)
+fn disposition(d: &mut Input, t: u16, c: u16, v: i32) -> bool {
+    let (ci, has) = (c as usize, |t: usize| bit(d.cbits.get(t).map_or(&[][..], |b| b), c as usize));
+    if t != 0 && !bit(&d.cbits[0], t as usize) {
+        return false;
+    }
+    let flip = |st: &mut u32| {
+        let on = *st & (1 << ci) != 0;
+        if on != (v != 0) {
+            *st ^= 1 << ci;
+        }
+        on != (v != 0)
+    };
+    match t {
+        // SYN_REPORT、SYN_CONFIG、SYN_MT_REPORT
+        0 => c <= 2,
+        1 if has(1) => {
+            if v == 2 {
+                return true;
+            }
+            if d.keys.len() <= ci / 8 {
+                d.keys.resize(ci / 8 + 1, 0);
+            }
+            let on = d.keys[ci / 8] & (1 << (ci % 8)) != 0;
+            if on != (v != 0) {
+                d.keys[ci / 8] ^= 1 << (ci % 8);
+            }
+            on != (v != 0)
+        }
+        2 => has(2) && v != 0,
+        // MT の軸 (ABS_MT_SLOT から ABS_MT_TOOL_Y) はスロットごとの値を持たないので、そのまま渡す
+        3 if has(3) && (0x2f..=0x3d).contains(&c) => true,
+        3 if has(3) => {
+            let fuzz = d.abs.iter().find(|a| a.0 == c).map_or(0, |a| a.1[2]);
+            let old = d.absv[ci & 63];
+            let v = defuzz(v, old, fuzz);
+            d.absv[ci & 63] = v;
+            v != old
+        }
+        4 => has(4),
+        5 if has(5) => flip(&mut d.sw),
+        0x11 if has(0x11) => flip(&mut d.led),
+        0x12 if has(0x12) => {
+            flip(&mut d.snd);
+            true
+        }
+        0x14 => {
+            let ok = ci < 2 && v >= 0 && d.rep[ci] != v;
+            if ok {
+                d.rep[ci] = v;
+            }
+            ok
+        }
+        0x15 => v >= 0,
+        0x16 => true,
+        _ => false,
+    }
+}
+
+/// Linux の input_defuzz_abs_event: fuzz より小さな揺れは前の値に寄せる
+fn defuzz(v: i32, old: i32, fuzz: i32) -> i32 {
+    if fuzz != 0 {
+        if v > old - fuzz / 2 && v < old + fuzz / 2 {
+            return old;
+        }
+        if v > old - fuzz && v < old + fuzz {
+            return (old * 3 + v) / 4;
+        }
+        if v > old - fuzz * 2 && v < old + fuzz * 2 {
+            return (old + v) / 2;
+        }
+    }
+    v
+}
+
+/// 装置 n のイベントを 1 つ (Linux の input_handle_event: 渡すものなら列へ)。起こしたら true
+fn event(n: usize, t: u16, c: u16, v: i32) -> bool {
+    let d = &mut devs()[n];
+    disposition(d, t, c, v) && dispose(d, t, c, v)
 }
 
 /// /dev/input/eventN を置く (Linux の evdev_connect: devtmpfs のノードと、それを開くもの)
@@ -136,7 +339,7 @@ fn register(mut d: Input) -> Option<usize> {
     crate::file::register_chrdev(13, |mi, _| {
         let m = mi.checked_sub(64)? as usize;
         let n = devs().iter().position(|d| !d.gone && d.ev == m)?;
-        Some(Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(InputFile(n)))))
+        Some(Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(InputFile { n, id: open(n) }))))
     });
     devs().push(d);
     Some(n)
@@ -147,16 +350,88 @@ fn register(mut d: Input) -> Option<usize> {
 pub fn remove(n: usize) {
     let Ok(d) = live(n) else { return };
     d.gone = true;
-    d.events.clear();
     let ev = d.ev;
     crate::fs::remove_dev(&alloc::format!("input/event{}", ev), false, 13, 64 + ev as u32);
-    proc::wakeup(chan(n));
-    proc::poll_wake(chan(n));
+    wake(n);
+}
+
+/// 新しい装置 (種類ごとのビットと軸を読んでおき、hint を見つもる)
+fn new(src: Src, name: String) -> Input {
+    let mut d = Input {
+        src,
+        name,
+        cbits: Vec::new(),
+        abs: Vec::new(),
+        hint: 0,
+        clients: Vec::new(),
+        grab: None,
+        vals: Vec::new(),
+        keys: Vec::new(),
+        led: 0,
+        snd: 0,
+        sw: 0,
+        rep: [0; 2],
+        absv: [0; 64],
+        inhibited: false,
+        ev: 0,
+        gone: false,
+    };
+    d.cbits = (0..0x20).map(|t| probe_bits(&d, t)).collect();
+    d.abs = match &d.src {
+        Src::Virtio { mmio, .. } => (0..64u16)
+            .filter(|&a| bit(&d.cbits[3], a as usize))
+            .map(|a| {
+                let b = config(mmio, CFG_ABS_INFO, a as u8);
+                (a, core::array::from_fn(|i| b.get(i * 4..i * 4 + 4).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()))))
+            })
+            .collect(),
+        Src::Usb(c) => c.abs.iter().map(|&(a, min, max)| (a, [min, max, 0, 0, 0])).collect(),
+    };
+    d.hint = estimate(&d);
+    // Linux の input_register_device: EV_REP があって REP_DELAY と REP_PERIOD がなければ、ソフトのくり返し
+    // (250 ms、33 ms)
+    if bit(&d.cbits[0], 0x14) {
+        d.rep = [250, 33];
+    }
+    d
+}
+
+/// 1 つの SYN_REPORT までのイベントの数の見こみ (Linux の input_estimate_events_per_packet: MT のスロットの数と、軸、
+/// REL の数に、SYN_REPORT と、キーと MSC の 7)
+fn estimate(d: &Input) -> usize {
+    let abs = &d.cbits[3];
+    let range = |a: u16| d.abs.iter().find(|x| x.0 == a).map_or(0, |x| x.1[1] as i64 - x.1[0] as i64 + 1);
+    let slots = if bit(abs, 0x2f) {
+        range(0x2f).max(0) as usize
+    } else if bit(abs, 0x39) {
+        range(0x39).clamp(2, 32) as usize
+    } else if bit(abs, 0x35) {
+        2
+    } else {
+        0
+    };
+    let mut events = slots + 1;
+    if bit(&d.cbits[0], 3) {
+        events += (0..64).filter(|&i| bit(abs, i)).map(|i| if (0x2f..=0x3d).contains(&i) { slots } else { 1 }).sum::<usize>();
+    }
+    if bit(&d.cbits[0], 2) {
+        events += d.cbits[2].iter().map(|b| b.count_ones() as usize).sum::<usize>();
+    }
+    events + 7
+}
+
+/// fd を 1 つ開く (Linux の evdev_open: 輪の大きさは hint の 8 つぶんで、64 より小さくない 2 の冪)。Client の id
+fn open(n: usize) -> usize {
+    let d = &mut devs()[n];
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let size = (d.hint * 8).max(64).next_power_of_two();
+    d.clients.push(Client { id, buf: alloc::vec![[0; 24]; size], head: 0, tail: 0, packet: 0, clk: 0, revoked: false });
+    id
 }
 
 /// virtio でない装置を足す (xhci.rs の HID の口と、ged.rs の ACPI の電源ボタン)。番号 (/dev/input/eventN の N)
 pub fn add(name: String, caps: Caps) -> Option<usize> {
-    register(Input { src: Src::Usb(caps), name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64], inhibited: false, ev: 0, gone: false })
+    register(new(Src::Usb(caps), name))
 }
 
 /// 装置 n のいまのキーと軸 (usbhid.rs が変わったものを見るのに)
@@ -165,22 +440,19 @@ pub fn state(n: usize) -> Option<(&'static mut Vec<u8>, &'static mut [i32; 64])>
 }
 
 /// 1 つの report のイベント (種類、番号、値) を溜めて SYN_REPORT で閉じ、読む人を起こす (Linux の input_event と
-/// input_sync: なにもなければ SYN_REPORT も出さない)
+/// input_sync: なにもなければ SYN_REPORT も出さない。usbhid.rs と ged.rs が変わったものだけを渡すので、捨てはしない)
 pub fn report(n: usize, evs: &[(u16, u16, i32)]) {
     let Ok(d) = live(n) else { return };
-    if evs.is_empty() {
+    if d.inhibited {
         return;
     }
-    let ns = crate::timer::epoch_ns();
+    let mut woke = false;
     for &(t, c, v) in evs.iter().chain([(0, 0, 0)].iter()) {
-        let mut e = [0u8; 8];
-        e[0..2].copy_from_slice(&t.to_le_bytes());
-        e[2..4].copy_from_slice(&c.to_le_bytes());
-        e[4..8].copy_from_slice(&v.to_le_bytes());
-        queue(d, ns, &e);
+        woke |= dispose(d, t, c, v);
     }
-    proc::wakeup(chan(n));
-    proc::poll_wake(chan(n));
+    if woke {
+        wake(n);
+    }
 }
 
 /// 種類ごとのビットの番号の上限 (Linux の EV_MAX、KEY_MAX ...: EVIOCGBIT が写すのも /sys に出すのも、これを long に
@@ -201,7 +473,7 @@ pub fn max(ev: u8) -> Option<usize> {
 }
 
 /// bustype, vendor, product, version
-fn id(d: &Input) -> [u16; 4] {
+fn id_of(d: &Input) -> [u16; 4] {
     match &d.src {
         Src::Virtio { mmio, .. } => {
             let b = config(mmio, CFG_ID_DEVIDS, 0);
@@ -214,7 +486,7 @@ fn id(d: &Input) -> [u16; 4] {
 /// 種類 ev のビット (Linux の input_dev の evbit、keybit ...)。virtio の装置は Linux の virtio_input_probe と同じく、
 /// config に KEY、REL、ABS、MSC、SW、LED、SND のビットがあればその種類があり、EV_REP は config があるか。EV_SYN は
 /// いつもあり、KEY_RESERVED は落とす (input_register_device)。上限より先は落とす
-fn bits(d: &Input, ev: u8) -> Vec<u8> {
+fn probe_bits(d: &Input, ev: u8) -> Vec<u8> {
     let Some(max) = max(ev) else { return Vec::new() };
     let mut b = match &d.src {
         Src::Virtio { mmio, .. } if ev == 0 => {
@@ -238,6 +510,11 @@ fn bits(d: &Input, ev: u8) -> Vec<u8> {
         b[0] &= !1;
     }
     b
+}
+
+/// 種類 ev のビット (足すときに読んでおいたもの)
+fn bits(d: &Input, ev: u8) -> Vec<u8> {
+    d.cbits.get(ev as usize).cloned().unwrap_or_default()
 }
 
 /// /sys に見せる装置 (Linux の input_dev。USB の HID の uniq は sysfs.rs が HID の装置から)
@@ -264,7 +541,7 @@ pub fn sys(n: usize) -> Option<Sys> {
         // USB の HID (Linux の hid-input は、ふつうのキーボードやマウスには INPUT_PROP_* を立てない)
         Src::Usb(_) => (None, Vec::new()),
     };
-    Some(Sys { name: d.name.clone(), uniq, id: id(d), prop, bits: (0..0x20).map(|t| bits(d, t)).collect(), inhibited: d.inhibited })
+    Some(Sys { name: d.name.clone(), uniq, id: id_of(d), prop, bits: (0..0x20).map(|t| bits(d, t)).collect(), inhibited: d.inhibited })
 }
 
 /// 装置 n が virtio の装置なら、その virtioN の N
@@ -297,9 +574,7 @@ pub fn init() {
         }
         q.notify(&mmio);
         let irq = mmio.irq;
-        if register(Input { src: Src::Virtio { mmio, q, bufs }, name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64], inhibited: false, ev: 0, gone: false })
-            .is_none()
-        {
+        if register(new(Src::Virtio { mmio, q, bufs }, name)).is_none() {
             break;
         }
         crate::irq::request(irq, |id| {
@@ -312,73 +587,161 @@ pub fn init() {
 pub fn intr(irq: u32) -> bool {
     let Some(n) = devs().iter().position(|d| matches!(&d.src, Src::Virtio { mmio, .. } if mmio.irq == irq)) else { return false };
     let d = &mut devs()[n];
-    let ns = crate::timer::epoch_ns();
-    let mut got = false;
     let mut evs = Vec::new();
     let Src::Virtio { mmio, q, bufs } = &mut d.src else { return false };
     mmio.ack();
     while let Some((id, _)) = q.pop_used() {
-        let mut e = [0u8; 8];
-        e.copy_from_slice(unsafe { core::slice::from_raw_parts(bufs.add(id as usize * 8), 8) });
-        evs.push(e);
+        let e = unsafe { core::slice::from_raw_parts(bufs.add(id as usize * 8), 8) };
+        let (t, c) = (u16::from_le_bytes([e[0], e[1]]), u16::from_le_bytes([e[2], e[3]]));
+        evs.push((t, c, i32::from_le_bytes([e[4], e[5], e[6], e[7]])));
         post(q, *bufs, id as usize);
-        got = true;
     }
     q.notify(mmio);
-    for e in evs {
-        queue(d, ns, &e);
+    let mut woke = false;
+    if !d.inhibited {
+        for (t, c, v) in evs {
+            woke |= event(n, t, c, v);
+        }
     }
-    if got {
-        proc::wakeup(chan(n));
-        proc::poll_wake(chan(n));
+    if woke {
+        wake(n);
     }
     true
 }
 
-pub fn readable(n: usize) -> bool {
-    devs().get(n).is_some_and(|d| !d.events.is_empty() || d.gone)
+/// 装置 n の開いた fd id の輪 (外した装置と EVIOCREVOKE したものは ENODEV)
+fn client(n: usize, id: usize) -> Result<&'static mut Client, i64> {
+    live(n)?.clients.iter_mut().find(|c| c.id == id && !c.revoked).ok_or(-19)
 }
 
-/// 溜まっているイベントを dst へ (24 バイトずつ)。なければ待つ (nonblock なら EAGAIN)
-pub fn read(n: usize, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
+/// 溜まっているイベントを dst へ (24 バイトずつ、SYN_REPORT で閉じたところまで)。なければ待つ (nonblock なら EAGAIN)。
+/// Linux の evdev_read: 0 バイトは何もせず 0 (nonblock で何もなければ EAGAIN)、24 バイトより小さいと EINVAL
+pub fn read(n: usize, id: usize, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
     const EAGAIN: i64 = 11;
-    if dst.len() < 24 {
+    if !dst.is_empty() && dst.len() < 24 {
         return Err(crate::why::inval());
     }
     loop {
-        let d = live(n)?;
-        if !d.events.is_empty() {
-            let mut k = 0;
-            while k + 24 <= dst.len() {
-                let Some(ev) = d.events.pop_front() else { break };
-                dst[k..k + 24].copy_from_slice(&ev);
-                k += 24;
-            }
-            return Ok(k);
-        }
-        if nonblock {
+        let c = client(n, id)?;
+        if !c.readable() && nonblock {
             return Err(-EAGAIN);
+        }
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut k = 0;
+        while k + 24 <= dst.len() && c.readable() {
+            dst[k..k + 24].copy_from_slice(&c.buf[c.tail]);
+            c.tail = (c.tail + 1) & (c.buf.len() - 1);
+            k += 24;
+        }
+        if k > 0 {
+            return Ok(k);
         }
         proc::sleep(chan(n))?;
     }
 }
 
-/// evdev の ioctl
-pub fn ioctl(n: usize, req: u64, arg: usize) -> Result<i64, i64> {
-    const ENOTTY: i64 = 25;
+/// fd に書いたイベントを装置のイベントとして入れる (Linux の evdev_write と input_inject_event: 24 バイトずつ、余りは
+/// 捨てる。0 バイトは 0、24 バイトより小さいと EINVAL)。ほかのイベントと同じく変わらないものは捨て、SYN_REPORT で
+/// みなの fd へ
+pub fn write(n: usize, id: usize, src: &[u8]) -> Result<usize, i64> {
+    if !src.is_empty() && src.len() < 24 {
+        return Err(crate::why::inval());
+    }
+    client(n, id)?;
+    let mut woke = false;
+    for e in src.chunks_exact(24) {
+        let (t, c) = (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]));
+        woke |= event(n, t, c, i32::from_le_bytes([e[20], e[21], e[22], e[23]]));
+    }
+    if woke {
+        wake(n);
+    }
+    Ok(src.len() / 24 * 24)
+}
+
+/// fd を閉じた (Linux の evdev_release: つかんでいれば放す)
+fn release(n: usize, id: usize) {
+    if let Some(d) = devs().get_mut(n) {
+        d.clients.retain(|c| c.id != id);
+        if d.grab == Some(id) {
+            d.grab = None;
+        }
+    }
+}
+
+/// evdev の ioctl (Linux の evdev_do_ioctl: 知らないものは EINVAL)。fd id のもの: EVIOCGRAB (arg が 0 でなければ
+/// つかむ: ほかの fd がつかんでいたら、自分がつかんでいても EBUSY。0 は放す: つかんでいなければ EINVAL)、EVIOCREVOKE
+/// (arg は 0 だけ。つかんでいれば放す)、EVIOCSCLOCKID (CLOCK_REALTIME、MONOTONIC、BOOTTIME。変えたとき溜まっていれば
+/// 捨てて SYN_DROPPED: evdev_set_clk_type)
+pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
     const EFAULT: i64 = 14;
     const EINVAL: i64 = 22;
+    const EBUSY: i64 = 16;
+    // _IOW('E', nr, int)
+    const GRAB: u64 = 0x4004_4590;
+    const REVOKE: u64 = 0x4004_4591;
+    const CLOCKID: u64 = 0x4004_45a0;
+    client(n, id)?;
     let d = live(n)?;
+    let me = d.clients.iter().position(|c| c.id == id).ok_or(-EINVAL)?;
+    match req {
+        GRAB if arg != 0 => {
+            if d.grab.is_some() {
+                return Err(-EBUSY);
+            }
+            d.grab = Some(id);
+            return Ok(0);
+        }
+        GRAB => {
+            if d.grab != Some(id) {
+                return Err(-EINVAL);
+            }
+            d.grab = None;
+            return Ok(0);
+        }
+        REVOKE if arg != 0 => return Err(-EINVAL),
+        REVOKE => {
+            if d.grab == Some(id) {
+                d.grab = None;
+            }
+            d.clients[me].revoked = true;
+            wake(n);
+            return Ok(0);
+        }
+        CLOCKID => {
+            let mut b = [0u8; 4];
+            proc::current().pt().copy_in(&mut b, arg).ok_or(-EFAULT)?;
+            let clk = match i32::from_le_bytes(b) {
+                0 => 0,
+                1 => 1,
+                7 => 2,
+                _ => return Err(-EINVAL),
+            };
+            let c = &mut d.clients[me];
+            if c.clk != clk {
+                c.clk = clk;
+                if c.head != c.tail {
+                    c.head = c.tail;
+                    c.packet = c.tail;
+                    c.syn_dropped();
+                }
+            }
+            return Ok(0);
+        }
+        _ => {}
+    }
     let out = |b: &[u8]| proc::current().pt().copy_out(arg, b).ok_or(-EFAULT);
     let (dir, typ, nr, size) = ((req >> 30) & 3, (req >> 8) & 0xff, req & 0xff, ((req >> 16) & 0x3fff) as usize);
     if typ != b'E' as u64 || dir != 2 {
-        return Err(-ENOTTY);
+        return Err(-EINVAL);
     }
     match nr {
         // EVIOCGVERSION
         0x01 => out(&0x010001u32.to_le_bytes()).map(|_| 0),
         // EVIOCGID: bustype, vendor, product, version (u16 4 つ)
-        0x02 => out(&id(d).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map(|_| 0),
+        0x02 => out(&id_of(d).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map(|_| 0),
         // EVIOCGNAME(len)
         0x06 => {
             let mut b = d.name.as_bytes().to_vec();
@@ -396,38 +759,33 @@ pub fn ioctl(n: usize, req: u64, arg: usize) -> Result<i64, i64> {
             bits.resize(len.min(size), 0);
             out(&bits).map(|_| bits.len() as i64)
         }
-        // EVIOCGABS(axis): value, min, max, fuzz, flat, resolution
-        0x40..=0x7f if size == 24 => {
+        // EVIOCGABS(axis): value, min, max, fuzz, flat, resolution (len と 24 の小さいほう)。軸のない装置は EINVAL
+        // (Linux: absinfo がない)
+        0x40..=0x7f => {
+            if d.abs.is_empty() {
+                return Err(-EINVAL);
+            }
             let axis = (nr - 0x40) as u16;
-            let v: [u32; 6] = match &d.src {
-                Src::Virtio { mmio, .. } => {
-                    let a = config(mmio, CFG_ABS_INFO, axis as u8);
-                    let u = |o: usize| a.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-                    [0, u(0), u(4), u(8), u(12), u(16)]
-                }
-                // 軸のない装置は EINVAL (Linux: absinfo がない)
-                Src::Usb(c) if c.abs.is_empty() => return Err(-EINVAL),
-                Src::Usb(c) => {
-                    let (min, max) = c.abs.iter().find(|a| a.0 == axis).map_or((0, 0), |a| (a.1, a.2));
-                    [d.absv[axis as usize] as u32, min as u32, max as u32, 0, 0, 0]
-                }
-            };
+            let a = d.abs.iter().find(|a| a.0 == axis).map_or([0; 5], |a| a.1);
             let mut b = [0u8; 24];
-            for (k, v) in v.iter().enumerate() {
+            for (k, v) in core::iter::once(d.absv[axis as usize]).chain(a).enumerate() {
                 b[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
-            out(&b).map(|_| 0)
+            out(&b[..size.min(24)]).map(|_| 0)
         }
-        _ => Err(-ENOTTY),
+        _ => Err(-EINVAL),
     }
 }
 
-/// 開いたキーボードやマウス (/dev/input/eventN: file::Kind::Ops。Linux の evdev_fops)
-pub struct InputFile(pub usize);
+/// 開いたキーボードやマウス (/dev/input/eventN: file::Kind::Ops。Linux の evdev_fops)。n は装置、id は輪 (Client)
+pub struct InputFile {
+    n: usize,
+    id: usize,
+}
 
 impl crate::file::FileOps for InputFile {
     fn describe(&self) -> String {
-        alloc::format!("/dev/input/event{}", devs().get(self.0).map_or(0, |d| d.ev))
+        alloc::format!("/dev/input/event{}", devs().get(self.n).map_or(0, |d| d.ev))
     }
     fn class(&self) -> usize {
         7
@@ -442,31 +800,40 @@ impl crate::file::FileOps for InputFile {
         true
     }
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
-        read(self.0, dst, nonblock)
+        read(self.n, self.id, dst, nonblock)
+    }
+    fn write(&self, src: &[u8], _nonblock: bool) -> Result<usize, i64> {
+        write(self.n, self.id, src)
     }
     fn stat(&self) -> crate::file::Stat {
-        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o666, 13 << 8 | (64 + devs().get(self.0).map_or(0, |d| d.ev) as u64))
+        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o666, 13 << 8 | (64 + devs().get(self.n).map_or(0, |d| d.ev) as u64))
     }
     fn mount(&self) -> (u64, bool) {
         crate::file::dev_mount(&self.describe())
     }
     fn readiness(&self) -> (bool, bool, bool) {
-        (readable(self.0), false, false)
+        let m = self.poll_mask().unwrap_or(0);
+        (m & (crate::file::POLLIN | crate::file::POLLHUP) != 0, false, false)
     }
     fn mask_readiness(&self) -> bool {
         true
     }
-    /// Linux の evdev_poll: あれば OUT (書いてイベントを入れられる)、外したら HUP と ERR。溜まっていれば IN
+    /// Linux の evdev_poll: あれば OUT (書いてイベントを入れられる)、外したり EVIOCREVOKE したりしたら HUP と ERR。
+    /// SYN_REPORT で閉じたものが溜まっていれば IN
     fn poll_mask(&self) -> Option<u32> {
         use crate::file::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM};
-        let d = devs().get(self.0)?;
-        let m = if d.gone { POLLHUP | POLLERR } else { POLLOUT | POLLWRNORM };
-        Some(if d.events.is_empty() { m } else { m | POLLIN | POLLRDNORM })
+        let d = devs().get(self.n)?;
+        let c = d.clients.iter().find(|c| c.id == self.id)?;
+        let m = if d.gone || c.revoked { POLLHUP | POLLERR } else { POLLOUT | POLLWRNORM };
+        Some(if c.readable() { m | POLLIN | POLLRDNORM } else { m })
     }
     fn poll_keys(&self) -> Option<Vec<usize>> {
-        Some(alloc::vec![chan(self.0)])
+        Some(alloc::vec![chan(self.n)])
     }
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
-        Some(ioctl(self.0, req, arg))
+        Some(ioctl(self.n, self.id, req, arg))
+    }
+    fn release(&self) {
+        release(self.n, self.id);
     }
 }

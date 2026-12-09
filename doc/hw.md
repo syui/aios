@@ -73,9 +73,10 @@ acpi。
   呼び出し、Local と Arg、SystemMemory の Field の読み書き)。知らない命令では止まる。命令の数と深さに上限
 - 電源ボタン (kernel/src/ged.rs、Linux の drivers/acpi/evged.c と button.c): GED (ACPI0013) の _CRS の割り込み
   (edge) で _EVT を動かし、_EVT の Notify (PWRB, 0x80) で input の Power Button (BUS_HOST、/dev/input/event0) に
-  KEY_POWER を押して放す。init は KEY_POWER のあるボタンだけの装置を見て、/etc/systemd/logind.conf の
-  HandlePowerKey (既定 poweroff。reboot、halt、ignore) をする (systemd-logind と同じ)。QEMU のモニタの
-  system_powerdown で止まる。/sys の PNP0C0C:00/input/input0 と /sys/class/input は手本の Linux と同じ
+  KEY_POWER を押して放す。init は KEY_POWER のある装置 (電源ボタンとキーボード) を見て、
+  /etc/systemd/logind.conf の HandlePowerKey (既定 poweroff。reboot、halt、ignore) をする (systemd-logind と同じ)。
+  QEMU のモニタの system_powerdown (と、キーボードの sendkey power) で止まる。/sys の PNP0C0C:00/input/input0 と
+  /sys/class/input は手本の Linux と同じ
 - 確かめかた: `test/acpi-boot.sh [KERNEL]` (aios.img の写しの ESP の /Image をかえて、QEMU の `virt,acpi=on` と AAVMF で
   起こす。AIOS_GIC=3、AIOS_SMP、AIOS_ACPI_CMD と AIOS_ACPI_WAIT、AIOS_ACPI_MON=system_powerdown で電源ボタン)、
   `AIOS_ACPI=on bin/run.sh`、CI の Boot test (aavmf と edk2 に acpi)。GICv2 と GICv3、CPU 2 と 4 で、プロンプト、
@@ -156,6 +157,14 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
   MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。まだ:
   いくつものキュー、Flush と FUA、/dev/nvme0
+- evdev (kernel/src/input.rs、Linux の drivers/input/evdev.c と input.c): /dev/input/eventN は開いた fd ごとにイベントの
+  輪を持ち (evdev_client)、どの fd も同じイベントを読む。輪の大きさは 1 つの SYN_REPORT までの数の見こみ
+  (input_estimate_events_per_packet) の 8 つぶんで、64 より小さくない 2 の冪。あふれたら読まれていないものを捨てて
+  SYN_DROPPED、読めるのは SYN_REPORT で閉じたところまで、開くまえのイベントは読まない。変わらないキー、LED、SW、軸と
+  0 の REL は捨てる (input_get_disposition)。fd に書いたイベントも装置のイベントになる (evdev_write)。ioctl は
+  EVIOCGRAB (つかんだ fd だけが読む。閉じると放す)、EVIOCREVOKE (そのあと ENODEV、poll は POLLHUP と POLLERR)、
+  EVIOCSCLOCKID (時刻を CLOCK_REALTIME、MONOTONIC、BOOTTIME で。変えたとき溜まっていれば SYN_DROPPED) も。知らない
+  ioctl は EINVAL
 - xHCI と USB の HID (kernel/src/xhci.rs と usbhid.rs、Linux の drivers/usb/host/xhci*.c と drivers/hid/): class 0c:03:30 の
   装置 (UEFI の機械や UTM のキーボードとマウス)。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
   リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
@@ -200,7 +209,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   `AIOS_DISK_BUS=nvme` (QEMU の -device nvme。bin/run.sh、test/vm.py、test/acpi-boot.sh) で、DTB と ACPI の両方で
   ext4 のルートと ctests まで。USB は `AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet'`
   と modprobe usbhid で、test/evdev.c (装置の一覧と、`evdev read SEC` で QEMU のモニタの sendkey や mouse_move のイベント) が
-  手本の Linux (`test/linux-vm.sh rootexec` に同じ LINUX_QEMU_ARGS) と同じ。DTB と ACPI の両方で。test/usb.c (ldiff
+  手本の Linux (`test/linux-vm.sh rootexec` に同じ LINUX_QEMU_ARGS) と同じ。DTB と ACPI の両方で。`evdev clients` (fd を
+  いくつも開いて、書いたイベントをどれも読むか、GRAB、REVOKE、時計、あふれ) も、virtio-keyboard と virtio-tablet
+  (手本の Linux は `-global virtio-mmio.force-legacy=false` も: virtio_input は VERSION_1 だけ) と USB の 3 つで
+  同じ。test/usb.c (ldiff
   --root) は qemu-xhci,p2=8,p3=8 に -device usb-ccid (ドライバのない口) も足して、/sys/bus/usb、装置ごとの中 (HID の
   装置、端点、ポートも)、/sys/bus/hid、/dev/bus/usb (読む、位置、ioctl、口をつかむ) と /sys/dev/char/189:N が、上の
   「まだ」と urbnum のほか同じ (usb.c は装置を数えおわるまで待つ。sysclass.c は待たないので、手本の Linux では足りない

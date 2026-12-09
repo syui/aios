@@ -56,9 +56,8 @@ fn cstr(s: &str) -> CString {
 
 const KEY_POWER: usize = 116;
 
-/// 電源ボタン: KEY_POWER のある /dev/input/eventN のうち、ボタンだけのもの (キーが KEY_POWER、KEY_SLEEP、
-/// KEY_WAKEUP、KEY_SUSPEND のほかにない: ACPI の Power Button など) を開く (systemd-logind の power-switch の装置。
-/// キーボードは開かない: aios の evdev は開いた fd でイベントを分けあうので、デスクトップのキーを取ってしまう)
+/// 電源ボタン: KEY_POWER のある /dev/input/eventN (ACPI の Power Button と、キーボード) を開く (systemd-logind の
+/// power-switch の装置。evdev は開いた fd ごとにイベントを読むので、デスクトップのキーを取りはしない)
 fn power_keys() -> Vec<i32> {
     let mut v = Vec::new();
     let Ok(rd) = fs::read_dir("/dev/input") else { return v };
@@ -76,9 +75,7 @@ fn power_keys() -> Vec<i32> {
         let mut bits = [0u8; 96];
         let req = (2u64 << 30) | ((bits.len() as u64) << 16) | ((b'E' as u64) << 8) | 0x21;
         let n = unsafe { libc::ioctl(fd, req as _, bits.as_mut_ptr()) };
-        let has = |k: usize| bits[k / 8] & (1 << (k % 8)) != 0;
-        let only = (0..bits.len() * 8).filter(|&k| has(k)).all(|k| matches!(k, KEY_POWER | 142 | 143 | 205));
-        if n > 0 && has(KEY_POWER) && only {
+        if n > 0 && bits[KEY_POWER / 8] & (1 << (KEY_POWER % 8)) != 0 {
             v.push(fd);
         } else {
             unsafe { libc::close(fd) };
