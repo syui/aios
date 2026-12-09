@@ -117,6 +117,11 @@ impl Mmio {
         crate::mmio::r8(self.config() + off)
     }
 
+    /// 設定の領域の 16 ビット
+    pub fn config16(&self, off: usize) -> u16 {
+        crate::mmio::r16(self.config() + off)
+    }
+
     /// 設定の領域の 32 ビット
     pub fn config32(&self, off: usize) -> u32 {
         crate::mmio::r32(self.config() + off)

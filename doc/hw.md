@@ -236,6 +236,13 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ホストのファイルを fdatasync する)。書いたものはキャッシュにたまり、block::flush (VIRTIO_BLK_T_FLUSH、NVMe は Flush)
   でディスクへ。ext4 のジャーナルの順と fsync で出す (doc/perf.md の「書き出し」)。/sys/block/vda/cache_type は
   write back で、root は write through を書いてキャッシュを止められる (Linux の cache_type_store)
+- ディスクの形: virtio-blk は Linux と同じく GEOMETRY、BLK_SIZE、TOPOLOGY、DISCARD、WRITE_ZEROES も話しあい、設定から
+  形を読む (block.rs の Limits)。ioctl の BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKIOOPT、BLKALIGNOFF、BLKBSZGET、
+  BLKRAGET、HDIO_GETGEO (virtio-blk は GEOMETRY、NVMe は 64 と 32、SD は 4 と 16) と、捨てる BLKDISCARD (T_DISCARD)、
+  0 にする BLKZEROOUT (T_WRITE_ZEROES、できなければ 0 を書く)。使っている区画 (マウント、根、スワップ) にかかれば
+  EBUSY (Linux はキャッシュのページを捨てられるかで決める: doc/better.json の blkdiscard-busy)。/sys/block/vda/queue/
+  は Linux と同じファイルと iosched/ (書くのはまだ)。NVMe と SD の queue/ は 4 つだけ。たしかめは test/blkdev.c
+  (ldiff --root)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
   `AIOS_DISK_BUS=nvme` (QEMU の -device nvme。bin/run.sh、test/vm.py、test/acpi-boot.sh) で、DTB と ACPI の両方で

@@ -458,6 +458,11 @@ pub fn ident() -> Option<&'static Ident> {
     NVME.get().as_ref().map(|d| &d.ident)
 }
 
+/// LBA (論理ブロック) のバイト数
+pub fn lba_size() -> Option<u32> {
+    NVME.get().as_ref().map(|d| 1 << d.lba_shift)
+}
+
 /// namespace の 512 バイトのセクタの数
 pub fn capacity() -> Option<u64> {
     NVME.get().as_ref().map(|d| d.sectors)

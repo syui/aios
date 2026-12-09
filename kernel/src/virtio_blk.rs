@@ -13,6 +13,10 @@
 // 書きこみのキャッシュ (Linux と同じく FLUSH と CONFIG_WCE を話しあう): 話しあわないと QEMU は書くたびにキャッシュを
 // ディスクへ書き出す (書きぬけ)。話しあえば書いたものはキャッシュにためて、flush (T_FLUSH) で書き出す: ジャーナルの順
 // (jbd2.rs) と fsync のおわり (extfs.rs)。/sys の cache_type で書きぬけにもできる (設定の writeback)
+// ディスクの形 (Limits: Linux の virtblk_read_limits と同じく GEOMETRY、BLK_SIZE、TOPOLOGY、DISCARD、WRITE_ZEROES を
+// 話しあって設定から読む) は ioctl (block.rs) と /sys の queue/ に。DISCARD と WRITE_ZEROES は 1 つの範囲の要求で
+// (discard: BLKDISCARD、BLKZEROOUT と ext4 の FITRIM)
+use crate::block::Limits;
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::virtio::{self, Mmio, Queue, DESC_NEXT, DESC_WRITE};
@@ -21,12 +25,23 @@ const DEVICE_BLOCK: u32 = 2;
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
+const T_DISCARD: u32 = 11;
+const T_WRITE_ZEROES: u32 = 13;
 /// 1 つの要求のかたまりの数の上限 (設定の 12 バイトめの seg_max) を言う
 const F_SEG_MAX: u64 = 1 << 2;
+/// 設定の 16 バイトめに形 (cylinders、heads、sectors: HDIO_GETGEO) がある
+const F_GEOMETRY: u64 = 1 << 4;
+/// 設定の 20 バイトめに logical_block_size (blk_size) がある
+const F_BLK_SIZE: u64 = 1 << 6;
 /// 書きこみのキャッシュがあり、T_FLUSH でディスクへ書き出せる (VIRTIO_BLK_F_FLUSH)
 const F_FLUSH: u64 = 1 << 9;
 /// キャッシュを使うか (設定の writeback) をドライバが変えられる (VIRTIO_BLK_F_CONFIG_WCE)
 const F_CONFIG_WCE: u64 = 1 << 11;
+/// 設定の 24 バイトめから physical_block_exp、alignment_offset、min_io_size、opt_io_size がある
+const F_TOPOLOGY: u64 = 1 << 10;
+/// T_DISCARD と T_WRITE_ZEROES (設定の 36 バイトめからそれぞれの上限)
+const F_DISCARD: u64 = 1 << 13;
+const F_WRITE_ZEROES: u64 = 1 << 14;
 /// 設定の writeback のところ (struct virtio_blk_config の wce)
 const CFG_WCE: usize = 32;
 
@@ -37,6 +52,57 @@ struct ReqHeader {
     typ: u32,
     reserved: u32,
     sector: u64,
+}
+
+/// T_DISCARD と T_WRITE_ZEROES の中身の 1 つの範囲 (struct virtio_blk_discard_write_zeroes。16 にそろえて、ページを
+/// またがない)
+#[repr(C, align(16))]
+struct Range {
+    sector: u64,
+    num: u32,
+    flags: u32,
+}
+
+/// 設定から形を読む (Linux の virtblk_read_limits と virtblk_getgeo。話しあわなかったものと 0 は Linux の
+/// blk_validate_limits の既定)。feats は話しあった機能、segs は 1 つの要求のかたまりの数、depth はキューの大きさ
+/// (Linux の virtblk_probe の queue_depth: INDIRECT_DESC があれば記述子の数のまま)
+fn read_limits(mmio: &Mmio, feats: u64, segs: usize, depth: usize) -> Limits {
+    let has = |f: u64| feats & f != 0;
+    let logical = if has(F_BLK_SIZE) { mmio.config32(20) } else { SECTOR as u32 };
+    let logical = if logical.is_power_of_two() && (SECTOR as u32..=4096).contains(&logical) { logical } else { SECTOR as u32 };
+    let topo = |v: u32| if has(F_TOPOLOGY) && v != 0 { logical.saturating_mul(v) } else { 0 };
+    let (exp, align) = (mmio.config8(24) as u32, mmio.config8(25) as u32);
+    let physical = if has(F_TOPOLOGY) && exp != 0 && exp < 16 { logical << exp } else { logical };
+    let io_min = topo(mmio.config16(26) as u32).max(physical);
+    let io_opt = topo(mmio.config32(28));
+    let align = topo(align) & (physical - 1);
+    let (mut discard_gran, mut discard_max, mut discard_segs) = (0, 0, 0);
+    if has(F_DISCARD) {
+        let (max, seg, gran) = (mmio.config32(36), mmio.config32(40), mmio.config32(44));
+        discard_max = if max != 0 { max } else { u32::MAX };
+        discard_segs = if seg != 0 { seg } else { segs as u32 }.min(256);
+        discard_gran = if gran != 0 { gran.saturating_mul(512) } else { logical };
+    }
+    let zeroes_max = match mmio.config32(48) {
+        _ if !has(F_WRITE_ZEROES) => 0,
+        0 => u32::MAX,
+        v => v,
+    };
+    let geometry = has(F_GEOMETRY).then(|| (mmio.config16(16), mmio.config8(18), mmio.config8(19)));
+    Limits {
+        logical,
+        physical,
+        align,
+        io_min,
+        io_opt,
+        segments: segs as u32,
+        depth: depth as u32,
+        discard_gran,
+        discard_max,
+        discard_segs,
+        zeroes_max,
+        geometry,
+    }
 }
 
 struct Disk {
@@ -50,6 +116,7 @@ struct Disk {
     wce: bool,
     /// 書きこみのキャッシュを使っているか (Linux の virtblk_get_cache_mode)
     writeback: bool,
+    lim: Limits,
     /// 前の flush のあとに書いたか (書いていなければ flush は何もしない)
     unflushed: bool,
     /// 出したまま終わっていない要求があるか
@@ -67,7 +134,8 @@ static DISK: Bkl<Option<Disk>> = Bkl::new(None);
 
 /// 見つかったら true
 pub fn init() -> bool {
-    let Some((mmio, feats)) = virtio::probe(DEVICE_BLOCK, F_SEG_MAX | F_FLUSH | F_CONFIG_WCE) else { return false };
+    let want = F_SEG_MAX | F_GEOMETRY | F_BLK_SIZE | F_FLUSH | F_TOPOLOGY | F_CONFIG_WCE | F_DISCARD | F_WRITE_ZEROES;
+    let Some((mmio, feats)) = virtio::probe(DEVICE_BLOCK, want) else { return false };
     let max = Queue::max(&mmio, 0);
     let Some(size) = [256, 128, 64, 32, 16, 8].into_iter().find(|&n| n <= max) else { return false };
     let Some(q) = Queue::new(&mmio, 0, size) else { return false };
@@ -77,13 +145,14 @@ pub fn init() -> bool {
     let segs = seg_max.clamp(1, size - 2);
     let (flush, wce) = (feats & F_FLUSH != 0, feats & F_CONFIG_WCE != 0);
     let writeback = if wce { mmio.config8(CFG_WCE) != 0 } else { flush };
+    let lim = read_limits(&mmio, feats, segs, size);
     println!("virtio-blk: {} MiB, {} segments a request", capacity * SECTOR as u64 / (1024 * 1024), segs);
     crate::irq::request(mmio.irq, |id| {
         intr(id);
     });
     // ディスクの要求が終わっているのに割り込みが来ていなければ (眠って待つ人を起こす): tick ごとに見とどける
     crate::timer::every(1, poll);
-    *DISK.get() = Some(Disk { mmio, q, capacity, segs, flush, wce, writeback, unflushed: false, busy: false, done: core::ptr::null_mut() });
+    *DISK.get() = Some(Disk { mmio, q, capacity, segs, flush, wce, writeback, lim, unflushed: false, busy: false, done: core::ptr::null_mut() });
     true
 }
 
@@ -170,6 +239,38 @@ pub fn flush(sleep: bool) -> Result<(), i64> {
     submit(T_FLUSH, 0, &[], sleep).inspect_err(|_| disk().unflushed = true)
 }
 
+/// ディスクの形 (init で設定から読んだもの)。None はディスクがない
+pub fn limits() -> Option<Limits> {
+    DISK.get().as_ref().map(|d| d.lim)
+}
+
+/// sector から count セクタを捨てる (T_DISCARD: Linux の blkdev_issue_discard) か、0 にする (zero: T_WRITE_ZEROES。
+/// 捨ててよいの印 (unmap) はつけない: Linux の BLKZEROOUT の BLKDEV_ZERO_NOUNMAP)。1 つの要求に 1 つの範囲で、上限の
+/// セクタ数ずつ (分けるところは discard_granularity にそろえる)。話しあっていなければ EOPNOTSUPP。sleep なら眠って待つ
+pub fn discard(sector: u64, count: u64, zero: bool, sleep: bool) -> Result<(), i64> {
+    const EIO: i64 = 5;
+    const EOPNOTSUPP: i64 = 95;
+    let Some(d) = DISK.get().as_ref() else { return Err(-EIO) };
+    let (max, gran, cap) = (if zero { d.lim.zeroes_max } else { d.lim.discard_max }, (d.lim.discard_gran as u64 / 512).max(1), d.capacity);
+    if max == 0 {
+        return Err(-EOPNOTSUPP);
+    }
+    if sector.checked_add(count).is_none_or(|e| e > cap) {
+        return Err(-EIO);
+    }
+    let (mut s, end) = (sector, sector + count);
+    while s < end {
+        let mut n = (end - s).min(max as u64);
+        if !zero && s + n < end && n > (s + n) % gran {
+            n -= (s + n) % gran;
+        }
+        let mut r = Range { sector: s, num: n as u32, flags: 0 };
+        submit(if zero { T_WRITE_ZEROES } else { T_DISCARD }, 0, &[(&mut r as *mut Range as *mut u8, size_of::<Range>())], sleep)?;
+        s += n;
+    }
+    Ok(())
+}
+
 /// 1 つの要求に入れられる中身のかたまりの数 (頭と答えの記述子をのぞく)
 pub fn max_segs() -> usize {
     DISK.get().as_ref().map_or(1, |d| d.segs)
@@ -192,11 +293,12 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
     submit(if write { T_OUT } else { T_IN }, sector, segs, sleep)
 }
 
-/// typ の要求を 1 つ出して終わるまで待つ (頭、segs の中身、答え)。flush は中身なし
+/// typ の要求を 1 つ出して終わるまで待つ (頭、segs の中身、答え)。flush は中身なし、捨てると 0 にするは範囲が中身
 fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], sleep: bool) -> Result<(), i64> {
     const EIO: i64 = 5;
     let d = disk();
-    let write = typ == T_OUT;
+    // 中身をデバイスが読む要求 (書く、捨てる、0 にする)
+    let write = matches!(typ, T_OUT | T_DISCARD | T_WRITE_ZEROES);
     let t0 = crate::timer::uptime_ns();
     // ほかの人の要求が出ている: 眠れるなら空くまで眠る。眠れなければ、その終わりを見とどける (回って)。
     // 眠るのはシグナルで起きない眠り (sleep_nointr): シグナルで戻ると、大きなロックを持ったまま回り、終わりを受ける
@@ -210,7 +312,7 @@ fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], sleep: bool) -> Resu
     }
     // 書いたら flush の要る印、flush を出したら外す (出してから書いたものは、次の flush で)
     match typ {
-        T_OUT => d.unflushed = true,
+        T_OUT | T_DISCARD | T_WRITE_ZEROES => d.unflushed = true,
         T_FLUSH => d.unflushed = false,
         _ => {}
     }

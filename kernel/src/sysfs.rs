@@ -75,7 +75,99 @@ const DISK_FILES: [(&str, u32); 20] = [
 ];
 /// ディスクの中の空のディレクトリ (Linux の holders と slaves: 上にのせたもの、下にあるもの)
 const DISK_DIRS: [&str; 2] = ["holders", "slaves"];
-const QUEUE_FILES: [&str; 4] = ["hw_sector_size", "logical_block_size", "physical_block_size", "rotational"];
+/// 根のディスクの queue/ のファイルと mode (Linux の queue_attrs と blk_mq_queue_attrs で virtio-blk に見えるもの。
+/// io_timeout は timeout のある装置 (NVMe、SCSI) だけ。iosched は mq-deadline のつまみのディレクトリ)。中身は
+/// queue_file。NVMe と SD は QUEUE_BASIC だけ (Linux とまだくらべていない)。書けるものに書くのは、まだ (EOPNOTSUPP)
+const QUEUE_FILES: [(&str, u32); 49] = [
+    ("add_random", 0o644),
+    ("async_depth", 0o644),
+    ("atomic_write_boundary_bytes", 0o444),
+    ("atomic_write_max_bytes", 0o444),
+    ("atomic_write_unit_max_bytes", 0o444),
+    ("atomic_write_unit_min_bytes", 0o444),
+    ("chunk_sectors", 0o444),
+    ("dax", 0o444),
+    ("discard_granularity", 0o444),
+    ("discard_max_bytes", 0o644),
+    ("discard_max_hw_bytes", 0o444),
+    ("discard_zeroes_data", 0o444),
+    ("dma_alignment", 0o444),
+    ("fua", 0o444),
+    ("hw_sector_size", 0o444),
+    ("io_poll", 0o644),
+    ("io_poll_delay", 0o644),
+    ("iosched", 0),
+    ("iostats", 0o644),
+    ("iostats_passthrough", 0o644),
+    ("logical_block_size", 0o444),
+    ("max_discard_segments", 0o444),
+    ("max_hw_sectors_kb", 0o444),
+    ("max_integrity_segments", 0o444),
+    ("max_sectors_kb", 0o644),
+    ("max_segment_size", 0o444),
+    ("max_segments", 0o444),
+    ("max_write_streams", 0o444),
+    ("minimum_io_size", 0o444),
+    ("nomerges", 0o644),
+    ("nr_requests", 0o644),
+    ("nr_zones", 0o444),
+    ("optimal_io_size", 0o444),
+    ("physical_block_size", 0o444),
+    ("read_ahead_kb", 0o644),
+    ("rotational", 0o644),
+    ("rq_affinity", 0o644),
+    ("scheduler", 0o644),
+    ("stable_writes", 0o644),
+    ("virt_boundary_mask", 0o444),
+    ("write_cache", 0o644),
+    ("write_same_max_bytes", 0o444),
+    ("write_stream_granularity", 0o444),
+    ("write_zeroes_max_bytes", 0o444),
+    ("write_zeroes_unmap_max_bytes", 0o644),
+    ("write_zeroes_unmap_max_hw_bytes", 0o444),
+    ("zone_append_max_bytes", 0o444),
+    ("zone_write_granularity", 0o444),
+    ("zoned", 0o444),
+];
+const QUEUE_BASIC: [&str; 4] = ["hw_sector_size", "logical_block_size", "physical_block_size", "rotational"];
+
+/// queue/ にそのファイルがあるか (virtio-blk はみな、ほかは QUEUE_BASIC)
+fn queue_has(name: &str) -> bool {
+    crate::block::virtio_index().is_some() || QUEUE_BASIC.contains(&name)
+}
+
+/// 根のディスクの queue/ のファイルの中身 (Linux の queue_*_show。形は block::limits、要求の数は Linux の
+/// blk_mq_init_sched: 2 * min(タグの数, 128)。max_hw_sectors は virtio-blk の UINT_MAX、max_sectors は
+/// BLK_DEF_MAX_SECTORS_CAP (4 MiB) まで)
+fn queue_file(name: &str) -> String {
+    let l = crate::block::limits(&crate::block::root_disk());
+    let nr = 2 * l.depth.min(128);
+    let max_hw_kb = u32::MAX / 2;
+    match name {
+        "async_depth" | "nr_requests" => format!("{}\n", nr),
+        "discard_granularity" => format!("{}\n", l.discard_gran),
+        "discard_max_bytes" | "discard_max_hw_bytes" => format!("{}\n", l.discard_max as u64 * 512),
+        "dma_alignment" => format!("{}\n", l.logical - 1),
+        "hw_sector_size" | "logical_block_size" => format!("{}\n", l.logical),
+        "io_poll_delay" => "-1\n".into(),
+        "iostats" | "rq_affinity" => "1\n".into(),
+        "max_discard_segments" => format!("{}\n", l.discard_segs.max(1)),
+        "max_hw_sectors_kb" => format!("{}\n", max_hw_kb),
+        "max_sectors_kb" => format!("{}\n", max_hw_kb.min(4096)),
+        "max_segment_size" => format!("{}\n", u32::MAX),
+        "max_segments" => format!("{}\n", l.segments),
+        "minimum_io_size" => format!("{}\n", l.io_min),
+        "optimal_io_size" => format!("{}\n", l.io_opt),
+        "physical_block_size" => format!("{}\n", l.physical),
+        "read_ahead_kb" => format!("{}\n", if crate::block::rotational() { 8192 } else { 128 }),
+        "rotational" => format!("{}\n", crate::block::rotational() as u8),
+        "scheduler" => "none [mq-deadline] kyber \n".into(),
+        "write_cache" => if crate::block::write_cache() { "write back\n" } else { "write through\n" }.into(),
+        "write_zeroes_max_bytes" => format!("{}\n", l.zeroes_max as u64 * 512),
+        "zoned" => "none\n".into(),
+        _ => "0\n".into(),
+    }
+}
 /// 区画のファイル (Linux の part_attrs と uevent)
 const PART_FILES: [&str; 10] = ["alignment_offset", "dev", "discard_alignment", "inflight", "partition", "ro", "size", "start", "stat", "uevent"];
 /// 入力の装置のファイル (Linux の input_dev_attrs と uevent)、capabilities の中 (名前と種類)、id の中 (名前と
@@ -205,6 +297,9 @@ enum Node {
     NetLink(u8, u8),
     Queue,
     QueueFile(u8),
+    /// queue/iosched (mq-deadline) とそのファイル (sysscsi::IOSCHED_FILES)
+    Iosched,
+    IoschedFile(u8),
     /// 区画 (番号)
     Part(u16),
     PartFile(u16, u8),
@@ -1025,6 +1120,8 @@ impl SysInode {
             Node::AcpiNs(a) => crate::sysacpi::ino(a),
             Node::Tty(t) => crate::systty::ino(t),
             Node::QueueFile(i) => 0x200 + i as u64,
+            Node::Iosched => 0x240,
+            Node::IoschedFile(i) => 0x241 + i as u64,
             Node::CpuFile(i) => 0x300 + i as u64,
             Node::Part(n) => 0x1_0000 + ((n as u64) << 8),
             Node::PartFile(n, i) => 0x1_0000 + ((n as u64) << 8) + 1 + i as u64,
@@ -1122,7 +1219,7 @@ impl SysInode {
                 | Node::Dev | Node::DevChar | Node::Bus | Node::BusPlatform | Node::Platform | Node::VPlat(_) | Node::Virtio(_) | Node::PlatClass(_) | Node::Chr(_) | Node::ClassOf(_)
                 | Node::BusVirtio | Node::BusVirtioDevs | Node::BusVirtioDrivers | Node::VirtioDrv(_) | Node::BusPlatDevs | Node::BusPlatDrivers | Node::PlatDrv(_)
                 | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualNet | Node::VPlatInput(_)
-                | Node::VirtualBdi | Node::Bdi(_) | Node::ClassBdi
+                | Node::VirtualBdi | Node::Bdi(_) | Node::ClassBdi | Node::Iosched
                 | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput | Node::NvmeDir | Node::NvmeCtl | Node::NvmeDiag(_) | Node::ClassNvme
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciMsi(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
@@ -1213,7 +1310,8 @@ impl SysInode {
             Node::ClassBdiLink(_) => Node::ClassBdi,
             Node::ClassNetLink(_) => Node::ClassNet,
             Node::NetLink(n, _) => Node::Net(n),
-            Node::QueueFile(_) => Node::Queue,
+            Node::QueueFile(_) | Node::Iosched => Node::Queue,
+            Node::IoschedFile(_) => Node::Iosched,
             Node::PartFile(n, _) => Node::Part(n),
             Node::ClassNet | Node::ClassOf(_) => Node::Class,
             Node::Net(n) => match net_virtio(n) {
@@ -1458,6 +1556,8 @@ impl SysInode {
                 "dev" => dev(0),
                 "cache_type" => if crate::virtio_blk::writeback() == Some(true) { "write back\n" } else { "write through\n" }.into(),
                 "diskseq" => "1\n".into(),
+                "alignment_offset" => format!("{}\n", crate::block::alignment_offset(&crate::block::root_disk())),
+                "discard_alignment" => format!("{}\n", crate::block::discard_alignment(&crate::block::root_disk())),
                 "events" | "events_async" | "serial" => String::new(),
                 "events_poll_msecs" => "-1\n".into(),
                 "ext_range" => "256\n".into(),
@@ -1512,10 +1612,8 @@ impl SysInode {
                 }
             }
             Node::NvmeDiagFile(w, f) => format!("{}\n", nvme_diag(w, f).load(core::sync::atomic::Ordering::Relaxed)),
-            Node::QueueFile(i) => match QUEUE_FILES[i as usize] {
-                "rotational" => format!("{}\n", crate::block::rotational() as u8),
-                _ => format!("{}\n", crate::block::SECTOR),
-            },
+            Node::QueueFile(i) => queue_file(QUEUE_FILES[i as usize].0),
+            Node::IoschedFile(i) => format!("{}\n", crate::sysscsi::IOSCHED_FILES[i as usize].1),
             Node::PartFile(n, i) => {
                 let p = part(n).ok_or(-ENOENT)?;
                 match PART_FILES[i as usize] {
@@ -1524,6 +1622,8 @@ impl SysInode {
                     "stat" => stat(p.num),
                     "dev" => dev(p.num),
                     "partition" => format!("{}\n", p.num),
+                    "alignment_offset" => format!("{}\n", crate::block::alignment_offset(&p)),
+                    "discard_alignment" => format!("{}\n", crate::block::discard_alignment(&p)),
                     "inflight" => format!("{:8} {:8}\n", 0, 0),
                     "uevent" => {
                         let (ma, mi) = crate::block::dev_of_part(&p);
@@ -1667,6 +1767,8 @@ impl Inode for SysInode {
             Node::VPlatFile(_, f) => S_IFREG | HOST_FILES[f as usize].1,
             Node::DiskFile(1) if crate::virtio_blk::wce_writable() => S_IFREG | 0o644,
             Node::DiskFile(f) => S_IFREG | DISK_FILES[f as usize].1,
+            Node::QueueFile(i) => S_IFREG | QUEUE_FILES[i as usize].1,
+            Node::IoschedFile(_) => S_IFREG | 0o644,
             Node::PartFile(_, 9) | Node::NetFile(_, 7) | Node::InpSubFile(_, 2, 1) => S_IFREG | 0o644,
             Node::InpFile(_, f) => S_IFREG | INP_FILES[f as usize].1,
             Node::NvmeFile(f) => S_IFREG | NVME_FILES[f as usize].1,
@@ -1804,6 +1906,9 @@ impl Inode for SysInode {
             Node::Tty(t) => crate::systty::write(t, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
+            // queue/ のつまみと mq-deadline のつまみを変えるのは、まだ
+            Node::QueueFile(i) if QUEUE_FILES[i as usize].1 & 0o200 != 0 => Err(-EOPNOTSUPP),
+            Node::IoschedFile(_) => Err(-EOPNOTSUPP),
             // virtio-blk の書きこみのキャッシュ (Linux の cache_type_store: sysfs_match_string。書けるのは
             // CONFIG_WCE のとき: mode が 0444 なら root でも EACCES)
             Node::DiskFile(1) => {
@@ -2178,7 +2283,9 @@ impl Inode for SysInode {
                     Node::Part(p.num as u16)
                 }
             },
-            Node::Queue => Node::QueueFile(pos(&QUEUE_FILES)?),
+            Node::Queue if name == "iosched" && queue_has(name) => Node::Iosched,
+            Node::Queue => Node::QueueFile(QUEUE_FILES.iter().position(|f| f.0 == name && f.1 != 0 && queue_has(name)).ok_or(-ENOENT)? as u8),
+            Node::Iosched => Node::IoschedFile(crate::sysscsi::IOSCHED_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
             Node::Part(n) if name == "subsystem" => Node::PartSubsys(n),
             Node::Part(n) => Node::PartFile(n, pos(&PART_FILES)?),
             Node::Class if name == "net" => Node::ClassNet,
@@ -2445,8 +2552,13 @@ impl Inode for SysInode {
                 }
             }
             Node::Queue => {
-                for (i, f) in QUEUE_FILES.iter().enumerate() {
-                    add((*f).into(), Node::QueueFile(i as u8));
+                for (i, f) in QUEUE_FILES.iter().enumerate().filter(|(_, f)| queue_has(f.0)) {
+                    add(f.0.into(), if f.1 == 0 { Node::Iosched } else { Node::QueueFile(i as u8) });
+                }
+            }
+            Node::Iosched => {
+                for (i, f) in crate::sysscsi::IOSCHED_FILES.iter().enumerate() {
+                    add(f.0.into(), Node::IoschedFile(i as u8));
                 }
             }
             Node::Part(n) => {

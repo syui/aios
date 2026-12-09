@@ -546,8 +546,8 @@ pub fn init() -> bool {
     if !xhci::init() {
         return false;
     }
-    crate::file::register_blkdev(SD_MAJOR, |mi, _| {
-        block::part_of_dev(SD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(block::BlockFile::new(p)))))
+    crate::file::register_blkdev(SD_MAJOR, |mi, fl| {
+        block::part_of_dev(SD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(block::BlockFile::new(p, fl)))))
     });
     ACTIVE.store(true, Ordering::Relaxed);
     let mut list = Vec::new();

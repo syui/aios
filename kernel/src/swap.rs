@@ -332,6 +332,11 @@ pub fn totals() -> (usize, usize) {
     areas().iter().flatten().fold((0, 0), |(t, f), a| (t + a.size, f + a.size - a.used))
 }
 
+/// 区画 p をスワップに使っているか (block.rs: 使っている区画は捨てない)
+pub fn uses_part(p: &crate::block::Part) -> bool {
+    areas().iter().flatten().any(|a| a.file.is_none() && a.part == *p)
+}
+
 /// /proc/swaps
 pub fn proc_swaps() -> String {
     let mut s = String::from("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n");

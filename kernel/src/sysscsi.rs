@@ -270,7 +270,7 @@ const QUEUE_FILES: [(&str, u32, &str); 50] = [
     ("iosched", 0, ""),
 ];
 /// queue/iosched の mq-deadline のつまみ (Linux の deadline_attrs と既定の値: ms)
-const IOSCHED_FILES: [(&str, &str); 6] =
+pub const IOSCHED_FILES: [(&str, &str); 6] =
     [("fifo_batch", "16"), ("front_merges", "1"), ("prio_aging_expire", "10000"), ("read_expire", "500"), ("write_expire", "5000"), ("writes_starved", "2")];
 /// 区画のファイル (Linux の part_attrs と uevent)
 const PART_FILES: [(&str, u32); 10] = [

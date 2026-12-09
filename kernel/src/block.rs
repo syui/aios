@@ -21,6 +21,48 @@ enum Dev {
     Sd,
 }
 
+/// ディスクの形 (Linux の queue_limits のうち ioctl と /sys の queue/ に見えるもの)。大きさはバイト、数はセクタ
+/// (512 バイト)。virtio-blk は設定から (virtio_blk::read_limits)、ほかは論理ブロックの大きさだけ
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// logical_block_size、physical_block_size、alignment_offset、io_min、io_opt
+    pub logical: u32,
+    pub physical: u32,
+    pub align: u32,
+    pub io_min: u32,
+    pub io_opt: u32,
+    /// 1 つの要求の中身のかたまりの数の上限 (max_segments) と、出せる要求の数 (タグの数: queue_depth)
+    pub segments: u32,
+    pub depth: u32,
+    /// discard_granularity、1 つの捨てる要求のセクタ数の上限、範囲の数の上限 (捨てられなければみな 0)
+    pub discard_gran: u32,
+    pub discard_max: u32,
+    pub discard_segs: u32,
+    /// 1 つの 0 にする要求のセクタ数の上限 (できなければ 0)
+    pub zeroes_max: u32,
+    /// ディスクの言う (cylinders, heads, sectors) (virtio-blk の GEOMETRY)
+    pub geometry: Option<(u16, u8, u8)>,
+}
+
+impl Limits {
+    const fn of(logical: u32) -> Limits {
+        Limits {
+            logical,
+            physical: logical,
+            align: 0,
+            io_min: logical,
+            io_opt: 0,
+            segments: 1,
+            depth: 1,
+            discard_gran: 0,
+            discard_max: 0,
+            discard_segs: 0,
+            zeroes_max: 0,
+            geometry: None,
+        }
+    }
+}
+
 /// 区画 (始まりのセクタ、セクタ数、番号。番号 0 はディスク全体) と、のっているディスク (0 は根のディスク、ほかは
 /// add_disk で足したディスクの番号 + 1)
 #[derive(Clone, Copy, PartialEq)]
@@ -56,9 +98,11 @@ fn major(d: Dev) -> u32 {
 /// ノード (/dev/vda、/dev/vda1 ...) を置き (fs::add_dev)、root の区画の ext2 / ext4 と、FAT の boot の区画を読む
 pub fn mount_root() -> Option<crate::fs::DiskRoot> {
     // ブロックデバイスのノードを開くもの (Linux の register_blkdev)
-    crate::file::register_blkdev(VD_MAJOR, |mi, _| part_of_dev(VD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p))))));
-    crate::file::register_blkdev(MMC_MAJOR, |mi, _| part_of_dev(MMC_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p))))));
-    crate::file::register_blkdev(NVME_MAJOR, |mi, _| part_of_dev(NVME_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p))))));
+    crate::file::register_blkdev(VD_MAJOR, |mi, fl| part_of_dev(VD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p, fl))))));
+    crate::file::register_blkdev(MMC_MAJOR, |mi, fl| part_of_dev(MMC_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p, fl))))));
+    crate::file::register_blkdev(NVME_MAJOR, |mi, fl| {
+        part_of_dev(NVME_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p, fl)))))
+    });
     if !init() {
         return None;
     }
@@ -603,6 +647,95 @@ pub fn flush(sleep: bool) -> Result<(), i64> {
     }
 }
 
+/// 区画 p ののっているディスクの形 (足したディスク (sd、loop) は 512 バイトのブロックだけ)
+pub fn limits(p: &Part) -> Limits {
+    match dev() {
+        _ if p.disk != 0 => None,
+        Ok(Dev::Virtio) => virtio_blk::limits(),
+        Ok(Dev::Nvme) => nvme::lba_size().map(Limits::of),
+        _ => None,
+    }
+    .unwrap_or(Limits::of(SECTOR as u32))
+}
+
+/// 区画の alignment_offset (Linux の bdev_alignment_offset: ディスク全体は形のまま、区画は始まりから
+/// queue_limit_alignment_offset)
+pub fn alignment_offset(p: &Part) -> u32 {
+    let l = limits(p);
+    if p.num == 0 {
+        return l.align;
+    }
+    let g = l.physical.max(l.io_min) as u64;
+    ((g + l.align as u64 - p.start * SECTOR as u64 % g) % g) as u32
+}
+
+/// 区画の discard_alignment (Linux の bdev_discard_alignment: ディスク全体と捨てられないディスクは 0、区画は始まりの
+/// discard_granularity の中の位置から queue_limit_discard_alignment)
+pub fn discard_alignment(p: &Part) -> u32 {
+    let l = limits(p);
+    if p.num == 0 || l.discard_max == 0 {
+        return 0;
+    }
+    let g = (l.discard_gran as u64 / SECTOR as u64).max(1);
+    ((g - p.start % g) % g * SECTOR as u64) as u32
+}
+
+/// ディスクの形 (HDIO_GETGEO: heads、sectors、cylinders)。virtio-blk は GEOMETRY かなければ 64 と 32 (Linux の
+/// virtblk_getgeo)、NVMe も 64 と 32 (nvme_getgeo)、SD は 4 と 16 (mmc_blk_getgeo)。足したディスクは disk_geo
+fn getgeo(p: &Part) -> (u32, u32, u32) {
+    if p.disk != 0 {
+        return disk_geo(p.disk).unwrap_or((64, 32, 0));
+    }
+    let cap = PARTS.get().first().map_or(0, |d| d.len);
+    match (dev(), limits(p).geometry) {
+        (Ok(Dev::Virtio), Some((c, h, s))) => (h as u32, s as u32, c as u32),
+        (Ok(Dev::Sd), _) => (4, 16, (cap / 64) as u32),
+        _ => (64, 32, (cap >> 11) as u32),
+    }
+}
+
+/// 区画をだれかが使っているか (Linux の bd_holder: マウントの元、根のファイルシステム、スワップ)
+fn part_busy(p: &Part) -> bool {
+    if p.disk == 0 && *p == ROOT.val() {
+        return true;
+    }
+    let name = part_name(p);
+    let mounted = |ns: alloc::rc::Rc<crate::vfs::MountNs>| crate::vfs::mount_views(&ns).iter().any(|m| m.source == name);
+    mounted(crate::vfs::init_mnt_ns()) || mounted(crate::vfs::this_mnt_ns()) || crate::swap::uses_part(p)
+}
+
+/// 区画 p の sector から count セクタを捨てるか (zero) 0 にする (BLKDISCARD と BLKZEROOUT のなかみ)。使っている区画
+/// (自分も、重なるほかの区画も) にかかれば EBUSY。aios はページのキャッシュでなく使っているかで決める (Linux の
+/// truncate_bdev_range は、つかめなければキャッシュのページを捨てられるときだけ進む)。捨てるのは virtio-blk だけ
+/// (ほかは EOPNOTSUPP)。0 にするのは WRITE_ZEROES か、なければ 0 を書く (Linux の blkdev_issue_zeroout の
+/// blkdev_issue_zero_pages)
+fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64> {
+    const EBUSY: i64 = 16;
+    const EOPNOTSUPP: i64 = 95;
+    let (s, e) = (p.start + sector, p.start + sector + count);
+    let others: alloc::vec::Vec<Part> = match gendisk(p.disk) {
+        Some(g) => g.parts.clone(),
+        None => parts(),
+    };
+    if others.iter().any(|q| q.start < e && s < q.start.saturating_add(q.len) && part_busy(q)) {
+        return Err(-EBUSY);
+    }
+    let _p = crate::prof::span("block:discard");
+    let hw = if p.disk == 0 && dev() == Ok(Dev::Virtio) { virtio_blk::discard(s, count, zero, false) } else { Err(-EOPNOTSUPP) };
+    match hw {
+        Err(e) if e == -EOPNOTSUPP && zero => {}
+        r => return r,
+    }
+    let buf = alloc::vec![0u8; BLK_CHUNK];
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min((BLK_CHUNK / SECTOR) as u64);
+        write_part(p, sector + done, &buf[..n as usize * SECTOR])?;
+        done += n;
+    }
+    Ok(())
+}
+
 /// 根のディスクに書きこみのキャッシュがあるか (書いたものは flush までディスクにないかもしれない)
 pub fn write_cache() -> bool {
     match dev() {
@@ -610,6 +743,11 @@ pub fn write_cache() -> bool {
         Ok(Dev::Nvme) => nvme::ident().is_some_and(|i| i.vwc),
         _ => false,
     }
+}
+
+/// 根のディスクの全体 (番号 0 の区画)
+pub fn root_disk() -> Part {
+    PARTS.get().first().copied().unwrap_or(Part { start: 0, len: 0, num: 0, disk: 0 })
 }
 
 pub fn root() -> Part {
@@ -910,11 +1048,13 @@ fn blk_write(p: &Part, off: usize, src: &[u8]) -> Result<usize, i64> {
 }
 
 /// 開いたディスクや区画 (/dev/vda2 など)。閉じるまでディスクをつかむ (DiskRef)
-pub struct BlockFile(pub Part, #[allow(dead_code)] DiskRef);
+/// (区画、つかみ、書けるように開いたか: Linux の BLK_OPEN_WRITE)
+pub struct BlockFile(pub Part, #[allow(dead_code)] DiskRef, bool);
 
 impl BlockFile {
-    pub fn new(p: Part) -> BlockFile {
-        BlockFile(p, DiskRef::new(p.disk))
+    /// flags は open の flags
+    pub fn new(p: Part, flags: u32) -> BlockFile {
+        BlockFile(p, DiskRef::new(p.disk), flags & 3 != 0)
     }
 }
 
@@ -969,30 +1109,101 @@ impl crate::file::FileOps for BlockFile {
     fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         Some(alloc::vec![])
     }
-    /// BLKGETSIZE64 (バイト数)、BLKGETSIZE (セクタ数)、BLKSSZGET / BLKBSZGET / BLKPBSZGET / BLKIOMIN (セクタの大きさ)、
-    /// BLKROGET (書けないか)。足したディスク (sd) は BLKRAGET (先読みのセクタ数) と HDIO_GETGEO (disk_geo と区画の
-    /// 始まり) も
+    /// BLKGETSIZE64 (バイト数)、BLKGETSIZE (セクタ数)、ディスクの形 (BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKIOOPT、
+    /// BLKALIGNOFF、BLKDISCARDZEROES (いつも 0) と HDIO_GETGEO (getgeo と区画の始まり))、BLKBSZGET (Linux の
+    /// set_init_blocksize: 論理ブロックから、大きさが割りきれるあいだ 2 倍に、ページまで)、BLKROGET (書けないか)、
+    /// 捨てる (BLKDISCARD)、0 にする (BLKZEROOUT)、消す (BLKSECDISCARD: できない)、BLKRAGET (先読みのセクタ数: Linux の
+    /// bdi の ra_pages。根のディスクは bdi_file と同じ)
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
         const BLKROGET: u64 = 0x125e;
         const BLKGETSIZE: u64 = 0x1260;
         const BLKRAGET: u64 = 0x1263;
         const BLKSSZGET: u64 = 0x1268;
+        const BLKDISCARD: u64 = 0x1277;
         const BLKIOMIN: u64 = 0x1278;
+        const BLKIOOPT: u64 = 0x1279;
+        const BLKALIGNOFF: u64 = 0x127a;
         const BLKPBSZGET: u64 = 0x127b;
+        const BLKDISCARDZEROES: u64 = 0x127c;
+        const BLKSECDISCARD: u64 = 0x127d;
+        const BLKZEROOUT: u64 = 0x127f;
         const BLKBSZGET: u64 = 0x80081270;
         const BLKGETSIZE64: u64 = 0x80081272;
         const HDIO_GETGEO: u64 = 0x0301;
+        const EBADF: i64 = 9;
+        const EFAULT: i64 = 14;
+        const EINVAL: i64 = 22;
         const ENOTTY: i64 = 25;
-        let out = |b: &[u8]| crate::proc::current().pt().copy_out(arg, b).ok_or(-14).map(|_| 0);
+        const EOPNOTSUPP: i64 = 95;
+        let out = |b: &[u8]| crate::proc::current().pt().copy_out(arg, b).ok_or(-EFAULT).map(|_| 0);
+        let u32_out = |v: u32| out(&v.to_le_bytes());
+        // [start, len] (バイト)
+        let range = || {
+            let mut b = [0u8; 16];
+            crate::proc::current().pt().copy_in(&mut b, arg).ok_or(-EFAULT)?;
+            Ok::<_, i64>((u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..].try_into().unwrap())))
+        };
         let g = gendisk(self.0.disk);
+        let lim = limits(&self.0);
+        let size = blk_size(&self.0) as u64;
+        let ro = g.as_ref().is_some_and(|g| g.ro);
         Some(match req {
-            BLKGETSIZE64 => out(&(blk_size(&self.0) as u64).to_le_bytes()),
-            BLKGETSIZE => out(&((blk_size(&self.0) / SECTOR) as u64).to_le_bytes()),
-            BLKSSZGET | BLKBSZGET | BLKPBSZGET | BLKIOMIN => out(&(SECTOR as u32).to_le_bytes()),
-            BLKROGET => out(&(g.as_ref().is_some_and(|g| g.ro) as i32).to_le_bytes()),
-            BLKRAGET if let Some(g) = &g => out(&(g.ra_kb as u64 * 2).to_le_bytes()),
-            HDIO_GETGEO if g.is_some() => {
-                let (h, s, c) = disk_geo(self.0.disk).unwrap_or((64, 32, 0));
+            BLKGETSIZE64 => out(&size.to_le_bytes()),
+            BLKGETSIZE => out(&(size / SECTOR as u64).to_le_bytes()),
+            BLKSSZGET => u32_out(lim.logical),
+            BLKPBSZGET => u32_out(lim.physical),
+            BLKIOMIN => u32_out(lim.io_min),
+            BLKIOOPT => u32_out(lim.io_opt),
+            BLKALIGNOFF => u32_out(alignment_offset(&self.0)),
+            BLKDISCARDZEROES => u32_out(0),
+            BLKBSZGET => {
+                let mut b = lim.logical as u64;
+                while b < crate::memlayout::PGSIZE as u64 && size & b == 0 {
+                    b <<= 1;
+                }
+                u32_out(b as u32)
+            }
+            BLKROGET => out(&(ro as i32).to_le_bytes()),
+            BLKRAGET => out(&(g.as_ref().map_or(if rotational() { 8192 } else { 128 }, |g| g.ra_kb) as u64 * 2).to_le_bytes()),
+            // Linux の blk_ioctl_discard: 捨てられなければ EOPNOTSUPP、書けるように開いていなければ EBADF、書けない
+            // ディスクは EPERM、範囲は論理ブロックにそろって 0 でなく、大きさの中 (blk_validate_byte_range)
+            BLKDISCARD => (|| {
+                let (start, len) = range()?;
+                if lim.discard_max == 0 {
+                    return Err(-EOPNOTSUPP);
+                }
+                if !self.2 {
+                    return Err(-EBADF);
+                }
+                if ro {
+                    return Err(-1);
+                }
+                let mask = lim.logical as u64 - 1;
+                if (start | len) & mask != 0 || len == 0 || start.checked_add(len).is_none_or(|e| e > size) {
+                    return Err(-EINVAL);
+                }
+                discard_part(&self.0, start / SECTOR as u64, len / SECTOR as u64, false).map(|_| 0)
+            })(),
+            // Linux の blk_ioctl_secure_erase: virtio-blk の SECURE_ERASE は話しあわないので EOPNOTSUPP
+            BLKSECDISCARD => Err(if self.2 { -EOPNOTSUPP } else { -EBADF }),
+            // Linux の blk_ioctl_zeroout: 書けるように開いていなければ EBADF、範囲は 512 にそろって大きさの中、
+            // 論理ブロックにもそろう (blkdev_issue_zeroout)
+            BLKZEROOUT => (|| {
+                if !self.2 {
+                    return Err(-EBADF);
+                }
+                let (start, len) = range()?;
+                let end = start.wrapping_add(len).wrapping_sub(1);
+                if (start | len) & 511 != 0 || end >= size || end < start {
+                    return Err(-EINVAL);
+                }
+                if (start | len) & (lim.logical as u64 - 1) != 0 {
+                    return Err(-EINVAL);
+                }
+                discard_part(&self.0, start / SECTOR as u64, len / SECTOR as u64, true).map(|_| 0)
+            })(),
+            HDIO_GETGEO => {
+                let (h, s, c) = getgeo(&self.0);
                 let mut geo = [0u8; 16];
                 geo[0] = h as u8;
                 geo[1] = s as u8;
