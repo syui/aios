@@ -11,10 +11,10 @@
 //   /sys/bus/acpi/{devices,drivers,uevent}
 //                                     devices はみなへのリンク (drivers は空: 手本の Linux と同じ)
 //   cpuN、pci0000:00、platform の装置の firmware_node は ACPI の装置へのリンク
-// 名前空間で読むのは Scope、Device と、その中の Name と Method (Return (値) だけのもの: _STA などのメソッドは
-// 動かさない。それ以外のメソッドの _STA は 0x0f とみる)。Field などは長さでとばし、わからない命令があればその Scope
-// の残りを読まない。_STA が present も functioning もないものは下ものぞく (Linux の acpi_bus_check_add)。まだ:
+// 名前空間は aml.rs のもの。_HID、_STA などはメソッドなら動かす (動かせないメソッドの _STA は 0x0f とみる)。
+// _STA が present も functioning もないものは下ものぞく (Linux の acpi_bus_check_add)。まだ:
 // Processor、ThermalZone、PowerResource の装置 (LNXCPU、LNXTHERM、LNXPOWER)、power/ と power_state、eject
+use crate::aml::{self, Obj};
 use crate::cell::Bkl;
 use crate::vfs::*;
 use alloc::format;
@@ -55,32 +55,11 @@ pub enum Up {
 const FILES: [&str; 11] = ["path", "hid", "cid", "modalias", "description", "adr", "uid", "sun", "hrv", "status", "uevent"];
 const F_UEVENT: u8 = 10;
 
-/// AML の値 (Name の中身か、Return するだけのメソッドの値)
-#[derive(Clone)]
-enum Obj {
-    Int(u64),
-    Str(String),
-    Buf(Vec<u8>),
-    Pkg(Vec<Obj>),
-    /// わからないもの (中を動かさないメソッドなど)
-    Other,
-}
-
-/// 名前空間の Device (と Scope でできたほかの名前)
-struct Node {
-    /// \ からの NameSeg (根は空)
-    segs: Vec<[u8; 4]>,
-    /// Device か (\ と \_SB_、\_TZ_ も)
-    dev: bool,
-    children: Vec<usize>,
-    /// その中の Name と Method (名前と値)
-    objs: Vec<([u8; 4], Obj)>,
-}
-
 /// /sys の ACPI の装置
 pub struct Dev {
-    /// AML のパス (\_SB_.PCI0 など。根は \)
+    /// AML のパス (\_SB_.PCI0 など。根は \) と、aml.rs の名前空間の番号
     pub path: String,
+    pub node: usize,
     /// 親の装置 (devs の番号。根は 0 で自分)
     pub parent: u16,
     /// HID:NN
@@ -113,217 +92,6 @@ fn devs() -> &'static [Dev] {
     d.as_deref().unwrap_or(&[])
 }
 
-// ---- AML ----
-
-fn pkglen(b: &[u8], i: usize) -> Option<(usize, usize)> {
-    let lead = *b.get(i)?;
-    let n = (lead >> 6) as usize;
-    if n == 0 {
-        return Some(((lead & 0x3f) as usize, 1));
-    }
-    let mut v = (lead & 0x0f) as usize;
-    for k in 0..n {
-        v |= (*b.get(i + 1 + k)? as usize) << (4 + 8 * k);
-    }
-    Some((v, n + 1))
-}
-
-/// NameString: (NameSeg、\ から、^ の数、長さ)
-fn namestr(b: &[u8], i: usize) -> Option<(Vec<[u8; 4]>, bool, usize, usize)> {
-    let mut j = i;
-    let abs = *b.get(j)? == b'\\';
-    if abs {
-        j += 1;
-    }
-    let mut up = 0;
-    while *b.get(j)? == b'^' {
-        up += 1;
-        j += 1;
-    }
-    let seg = |k: usize| -> Option<[u8; 4]> { b.get(k..k + 4)?.try_into().ok() };
-    let segs = match *b.get(j)? {
-        0x00 => {
-            j += 1;
-            Vec::new()
-        }
-        0x2e => {
-            let s = vec![seg(j + 1)?, seg(j + 5)?];
-            j += 9;
-            s
-        }
-        0x2f => {
-            let c = *b.get(j + 1)? as usize;
-            let s = (0..c).map(|k| seg(j + 2 + 4 * k)).collect::<Option<Vec<_>>>()?;
-            j += 2 + 4 * c;
-            s
-        }
-        c if c == b'_' || c.is_ascii_uppercase() => {
-            let s = vec![seg(j)?];
-            j += 4;
-            s
-        }
-        _ => return None,
-    };
-    Some((segs, abs, up, j - i))
-}
-
-/// DataRefObject (数、文字、Buffer、Package): 値と長さ
-fn data(b: &[u8], i: usize) -> Option<(Obj, usize)> {
-    let int = |n: usize| -> Option<u64> { Some(b.get(i + 1..i + 1 + n)?.iter().rev().fold(0u64, |a, &x| a << 8 | x as u64)) };
-    Some(match *b.get(i)? {
-        0x00 => (Obj::Int(0), 1),
-        0x01 => (Obj::Int(1), 1),
-        0xff => (Obj::Int(u64::MAX), 1),
-        0x0a => (Obj::Int(int(1)?), 2),
-        0x0b => (Obj::Int(int(2)?), 3),
-        0x0c => (Obj::Int(int(4)?), 5),
-        0x0e => (Obj::Int(int(8)?), 9),
-        0x0d => {
-            let n = b.get(i + 1..)?.iter().position(|&c| c == 0)?;
-            (Obj::Str(String::from_utf8_lossy(&b[i + 1..i + 1 + n]).into()), n + 2)
-        }
-        0x11 => {
-            let (len, n) = pkglen(b, i + 1)?;
-            let (sz, m) = data(b, i + 1 + n)?;
-            let Obj::Int(sz) = sz else { return None };
-            let body = b.get(i + 1 + n + m..i + 1 + len)?;
-            (Obj::Buf(body[..(sz as usize).min(body.len())].to_vec()), 1 + len)
-        }
-        0x12 => {
-            let (len, n) = pkglen(b, i + 1)?;
-            let end = i + 1 + len;
-            let count = *b.get(i + 1 + n)? as usize;
-            let mut j = i + 2 + n;
-            let mut v = Vec::new();
-            while j < end && v.len() < count {
-                match data(b, j) {
-                    Some((o, l)) => {
-                        v.push(o);
-                        j += l;
-                    }
-                    None => {
-                        // 名前への参照など
-                        let (_, _, _, l) = namestr(b, j)?;
-                        v.push(Obj::Other);
-                        j += l;
-                    }
-                }
-            }
-            (Obj::Pkg(v), 1 + len)
-        }
-        0x13 => (Obj::Other, 1 + pkglen(b, i + 1)?.0),
-        0x5b if b.get(i + 1) == Some(&0x30) => (Obj::Int(0), 2),
-        _ => return None,
-    })
-}
-
-/// パスの名前 (なければ作る。間の名前も Device でないものとして)
-fn node_at(ns: &mut Vec<Node>, segs: &[[u8; 4]]) -> usize {
-    let mut cur = 0;
-    for (k, s) in segs.iter().enumerate() {
-        cur = match ns[cur].children.iter().copied().find(|&c| ns[c].segs.last() == Some(s)) {
-            Some(c) => c,
-            None => {
-                ns.push(Node { segs: segs[..=k].to_vec(), dev: false, children: Vec::new(), objs: Vec::new() });
-                let n = ns.len() - 1;
-                ns[cur].children.push(n);
-                n
-            }
-        };
-    }
-    cur
-}
-
-fn resolve(ns: &[Node], cur: usize, segs: Vec<[u8; 4]>, abs: bool, up: usize) -> Vec<[u8; 4]> {
-    if abs {
-        return segs;
-    }
-    let base = &ns[cur].segs;
-    let mut p = base[..base.len().saturating_sub(up)].to_vec();
-    p.extend(segs);
-    p
-}
-
-/// TermList [i, end) を名前空間 cur の中として読む
-fn walk(ns: &mut Vec<Node>, b: &[u8], mut i: usize, end: usize, cur: usize) {
-    while i < end {
-        let ext = b.get(i + 1).copied();
-        let step = match (b[i], ext) {
-            // Scope と Device
-            (0x10, _) | (0x5b, Some(0x82)) => {
-                let o = if b[i] == 0x10 { 1 } else { 2 };
-                let Some((len, n)) = pkglen(b, i + o) else { return };
-                let Some((segs, abs, up, nl)) = namestr(b, i + o + n) else { return };
-                let p = resolve(ns, cur, segs, abs, up);
-                let at = node_at(ns, &p);
-                if o == 2 {
-                    ns[at].dev = true;
-                }
-                walk(ns, b, i + o + n + nl, (i + o + len).min(end), at);
-                o + len
-            }
-            // Name
-            (0x08, _) => {
-                let Some((segs, _, _, nl)) = namestr(b, i + 1) else { return };
-                let Some((v, dl)) = data(b, i + 1 + nl) else { return };
-                if let (1, Some(s)) = (segs.len(), segs.last()) {
-                    ns[cur].objs.push((*s, v));
-                }
-                1 + nl + dl
-            }
-            // Method: Return (値) だけなら、その値
-            (0x14, _) => {
-                let Some((len, n)) = pkglen(b, i + 1) else { return };
-                let Some((segs, _, _, nl)) = namestr(b, i + 1 + n) else { return };
-                let body = b.get(i + 2 + n + nl..(i + 1 + len).min(b.len())).unwrap_or(&[]);
-                let v = match body.first() {
-                    Some(0xa4) => data(body, 1).filter(|(_, l)| 1 + l == body.len()).map_or(Obj::Other, |(v, _)| v),
-                    _ => Obj::Other,
-                };
-                if let (1, Some(s)) = (segs.len(), segs.last()) {
-                    ns[cur].objs.push((*s, v));
-                }
-                1 + len
-            }
-            // Field、IndexField、BankField、Processor、PowerResource、ThermalZone (中は見ない)
-            (0x5b, Some(0x81 | 0x86 | 0x87 | 0x83 | 0x84 | 0x85)) => {
-                let Some((len, _)) = pkglen(b, i + 2) else { return };
-                2 + len
-            }
-            // If、Else (名前空間の中の条件は見ない)
-            (0xa0 | 0xa1, _) => {
-                let Some((len, _)) = pkglen(b, i + 1) else { return };
-                1 + len
-            }
-            // OperationRegion: 名前、空間、番地、長さ
-            (0x5b, Some(0x80)) => {
-                let Some((_, _, _, nl)) = namestr(b, i + 2) else { return };
-                let mut j = i + 2 + nl + 1;
-                for _ in 0..2 {
-                    let Some((_, l)) = data(b, j) else { return };
-                    j += l;
-                }
-                j - i
-            }
-            // Mutex (名前と SyncFlags)、Event
-            (0x5b, Some(0x01)) => 2 + namestr(b, i + 2).map_or(0, |n| n.3) + 1,
-            (0x5b, Some(0x02)) => 2 + namestr(b, i + 2).map_or(0, |n| n.3),
-            // Alias、External
-            (0x06, _) => {
-                let Some((_, _, _, a)) = namestr(b, i + 1) else { return };
-                let Some((_, _, _, c)) = namestr(b, i + 1 + a) else { return };
-                1 + a + c
-            }
-            (0x15, _) => 1 + namestr(b, i + 1).map_or(0, |n| n.3) + 2,
-            _ => return,
-        };
-        if step == 0 {
-            return;
-        }
-        i += step;
-    }
-}
-
 /// 圧縮した EISA ID か文字の ID
 fn id_of(o: &Obj) -> Option<String> {
     match o {
@@ -336,35 +104,24 @@ fn id_of(o: &Obj) -> Option<String> {
     }
 }
 
-fn int_of(o: Option<&Obj>) -> Option<u64> {
+fn int_of(o: Option<Obj>) -> Option<u64> {
     match o? {
-        Obj::Int(v) => Some(*v),
+        Obj::Int(v) => Some(v),
         _ => None,
     }
 }
 
-/// DSDT と SSDT を読んで、名前空間を前からたどった順の装置に (Linux の acpi_bus_scan)
+/// aml.rs の名前空間を前からたどった順の装置に (Linux の acpi_bus_scan)
 fn build() -> Vec<Dev> {
-    // 根と、ACPICA があらかじめ置く名前 (Linux と同じ並び: _SB_ と _TZ_ は Device)
-    let mut ns = vec![Node { segs: Vec::new(), dev: true, children: Vec::new(), objs: Vec::new() }];
-    for (s, dev) in [(b"_GPE", false), (b"_PR_", false), (b"_SB_", true), (b"_SI_", false), (b"_TZ_", true)] {
-        let n = node_at(&mut ns, &[*s]);
-        ns[n].dev = dev;
-    }
-    for (name, t) in crate::acpi::sysfs_tables() {
-        if (name == "DSDT" || name.starts_with("SSDT")) && t.len() > 36 {
-            walk(&mut ns, t, 36, t.len(), 0);
-        }
-    }
     let mut out: Vec<Dev> = Vec::new();
     let mut count: Vec<(String, usize)> = Vec::new();
     // 名前空間を前から (子は作った順)。装置でない名前の下は、近い装置の下に
     let mut stack: Vec<(usize, u16)> = vec![(0, 0)];
     while let Some((n, up)) = stack.pop() {
-        let node = &ns[n];
-        let obj = |name: &[u8; 4]| node.objs.iter().rev().find(|o| &o.0 == name).map(|o| &o.1);
+        // 名前の値 (メソッドは動かす。動かせないものは Other)。動かすと名前空間がふえることがあるので、木はそのつど引く
+        let obj = |name: &[u8; 4]| aml::child(n, name).map(|c| aml::eval(c, &[]).unwrap_or(Obj::Other));
         let mut here = up;
-        if node.dev {
+        if aml::nodes()[n].dev {
             let sta = obj(b"_STA").map(|o| int_of(Some(o)).unwrap_or(0x0f));
             // present (1) も functioning (8) もなければ、下も
             if sta.is_some_and(|s| s & 0x9 == 0) {
@@ -372,16 +129,16 @@ fn build() -> Vec<Dev> {
             }
             let cids: Option<Vec<String>> = obj(b"_CID").map(|o| match o {
                 Obj::Pkg(v) => v.iter().filter_map(id_of).collect(),
-                o => id_of(o).into_iter().collect(),
+                o => id_of(&o).into_iter().collect(),
             });
             let mut ids: Vec<String> = Vec::new();
             if n == 0 {
                 ids.push("LNXSYSTM".into());
             } else {
-                ids.extend(obj(b"_HID").and_then(id_of));
+                ids.extend(obj(b"_HID").as_ref().and_then(id_of));
                 ids.extend(cids.iter().flatten().cloned());
                 // ID のない \_SB_ と \_TZ_ (Linux の acpi_object_is_system_bus と ACPI_BUS_HID)
-                if ids.is_empty() && matches!(node.segs[..], [[b'_', b'S', b'B', b'_'] | [b'_', b'T', b'Z', b'_']]) {
+                if ids.is_empty() && matches!(aml::nodes()[n].segs[..], [[b'_', b'S', b'B', b'_'] | [b'_', b'T', b'Z', b'_']]) {
                     ids.push("LNXSYBUS".into());
                 }
             }
@@ -396,21 +153,10 @@ fn build() -> Vec<Dev> {
                     0
                 }
             };
-            let path = if n == 0 {
-                "\\".into()
-            } else {
-                let mut p = String::from("\\");
-                for (j, s) in node.segs.iter().enumerate() {
-                    if j > 0 {
-                        p.push('.');
-                    }
-                    p.push_str(core::str::from_utf8(s).unwrap_or("????"));
-                }
-                p
-            };
+            let path = aml::path(n);
             let uid = match obj(b"_UID") {
                 Some(Obj::Int(v)) => Some(format!("{}", v)),
-                Some(Obj::Str(s)) => Some(s.clone()),
+                Some(Obj::Str(s)) => Some(s),
                 _ => None,
             };
             // _STR は UTF-16LE (0 まで: Linux の utf16s_to_utf8s)
@@ -423,9 +169,10 @@ fn build() -> Vec<Dev> {
             };
             out.push(Dev {
                 path,
+                node: n,
                 parent: up,
                 name: format!("{}:{:02x}", hid, k),
-                hid: n != 0 && obj(b"_HID").and_then(id_of).is_some(),
+                hid: n != 0 && obj(b"_HID").as_ref().and_then(id_of).is_some(),
                 ids,
                 cids,
                 uid,
@@ -437,7 +184,7 @@ fn build() -> Vec<Dev> {
             });
             here = (out.len() - 1) as u16;
         }
-        for &c in ns[n].children.iter().rev() {
+        for &c in aml::nodes()[n].children.iter().rev() {
             stack.push((c, here));
         }
     }
@@ -526,16 +273,17 @@ fn plats() -> impl Iterator<Item = &'static Dev> {
     devs().iter().filter(|d| d.hid && !d.ids.iter().any(|i| HANDLED.contains(&i.as_str())))
 }
 
-/// platform の装置になる装置の数と、j 番目の名前と _HID (sysfs.rs の platform の装置の番号 PLAT_ACPI から)
+/// platform の装置になる装置の数と、j 番目の名前と _HID、aml.rs の名前空間の番号 (sysfs.rs の platform の装置の番号
+/// PLAT_ACPI から)
 pub fn plat_count() -> usize {
     if present() { plats().count() } else { 0 }
 }
 
-pub fn plat_dev(j: u8) -> Option<(&'static str, &'static str)> {
+pub fn plat_dev(j: u8) -> Option<(&'static str, &'static str, usize)> {
     if !present() {
         return None;
     }
-    plats().nth(j as usize).map(|d| (d.name.as_str(), d.ids[0].as_str()))
+    plats().nth(j as usize).map(|d| (d.name.as_str(), d.ids[0].as_str(), d.node))
 }
 
 /// 名前が name の装置の modalias (platform の装置の modalias と uevent: Linux の acpi_device_modalias)

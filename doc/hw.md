@@ -61,16 +61,25 @@ acpi。
   名前空間の Device を、Linux と同じ名前 (HID:NN。ID のない \_SB_ と \_TZ_ は LNXSYBUS) と入れ子で。path、hid、cid、
   modalias、description (_STR)、adr、uid、status などはあるものだけ (Linux の acpi_show_attr)。uevent と subsystem、
   physical_node (ACPI0007 は cpuN、PNP0A08 は pci0000:00、ほかは同じ名前の platform の装置)。/sys/bus/acpi (devices と
-  空の drivers) と、cpuN、pci0000:00、platform の装置の firmware_node はそこへのリンク。AML のメソッドは動かさない
-  (Return だけの _STA は読む。ほかは 0x0f とみる)。_HID があり scan handler (PCI の根、CPU など) のない装置は
+  空の drivers) と、cpuN、pci0000:00、platform の装置の firmware_node はそこへのリンク。_HID や _STA などがメソッド
+  なら aml.rs で動かす (動かせない _STA は 0x0f とみる)。_HID があり scan handler (PCI の根、CPU など) のない装置は
   /sys/devices/platform の HID:NN (Linux の acpi_default_enumeration): driver_override、modalias、uevent、subsystem、
   firmware_node と、ドライバがなければ waiting_for_supplier (0)。ドライバは virtio-mmio (virtio の装置のある
-  LNRO0005) と sbsa-uart (ARMH0011)。/sys/devices/platform/uevent も。test/acpi-boot.sh で起こした QEMU の virt
-  (CPU 2) で手本の Linux と同じ (Linux の acpi-ged (ACPI0013) と acpi-button (PNP0C0C の input/) のドライバ、
-  ARMH0011:00 の下の serial-base の装置と tty/ttyAMA0 (physical_node1 と 2)、efivars.0 と rtc-efi.0 のほか)
+  LNRO0005)、sbsa-uart (ARMH0011)、acpi-ged (ACPI0013) と acpi-button (PNP0C0C。下に input/input0)。
+  /sys/devices/platform/uevent も。test/acpi-boot.sh で起こした QEMU の virt (CPU 2) で手本の Linux と同じ
+  (ARMH0011:00 の下の serial-base の装置と tty/ttyAMA0 (physical_node1 と 2)、efivars.0 と rtc-efi.0 のほか)
+- AML (kernel/src/aml.rs、Linux の ACPICA): DSDT と SSDT の名前空間 (Scope、Device、Name、Method、OperationRegion、
+  Field) と、メソッドを動かす小さな実行 (Store、算術とビット、論理、If / Else / While、Return、Notify、メソッドの
+  呼び出し、Local と Arg、SystemMemory の Field の読み書き)。知らない命令では止まる。命令の数と深さに上限
+- 電源ボタン (kernel/src/ged.rs、Linux の drivers/acpi/evged.c と button.c): GED (ACPI0013) の _CRS の割り込み
+  (edge) で _EVT を動かし、_EVT の Notify (PWRB, 0x80) で input の Power Button (BUS_HOST、/dev/input/event0) に
+  KEY_POWER を押して放す。init は KEY_POWER のあるボタンだけの装置を見て、/etc/systemd/logind.conf の
+  HandlePowerKey (既定 poweroff。reboot、halt、ignore) をする (systemd-logind と同じ)。QEMU のモニタの
+  system_powerdown で止まる。/sys の PNP0C0C:00/input/input0 と /sys/class/input は手本の Linux と同じ
 - 確かめかた: `test/acpi-boot.sh [KERNEL]` (aios.img の写しの ESP の /Image をかえて、QEMU の `virt,acpi=on` と AAVMF で
-  起こす。AIOS_GIC=3、AIOS_SMP、AIOS_ACPI_CMD と AIOS_ACPI_WAIT)、`AIOS_ACPI=on bin/run.sh`、CI の Boot test (aavmf と
-  edk2 に acpi)。GICv2 と GICv3、CPU 2 と 4 で、プロンプト、ext4 のルート、DHCP、swap まで。`test/acpi.c` は、
+  起こす。AIOS_GIC=3、AIOS_SMP、AIOS_ACPI_CMD と AIOS_ACPI_WAIT、AIOS_ACPI_MON=system_powerdown で電源ボタン)、
+  `AIOS_ACPI=on bin/run.sh`、CI の Boot test (aavmf と edk2 に acpi)。GICv2 と GICv3、CPU 2 と 4 で、プロンプト、
+  ext4 のルート、DHCP、swap まで。`test/acpi.c` は、
   `LINUX_EFI=1 LINUX_ACPI=1 test/linux-vm.sh rootexec` で同じ QEMU で ACPI で起こした手本の Linux 7.4-rc2 と 40 行同じ
 
 ## PCI と PCIe (kernel/src/pci.rs)

@@ -26,6 +26,7 @@ mod mmio;
 #[macro_use]
 mod uart;
 mod acpi;
+mod aml;
 mod kms;
 mod kmsg;
 mod landlock;
@@ -121,6 +122,7 @@ mod usbfs;
 mod usbstor;
 mod sysscsi;
 mod sysacpi;
+mod ged;
 mod sound;
 mod module;
 mod virtio_blk;
@@ -290,6 +292,8 @@ pub extern "C" fn kmain() -> ! {
         }
     }
     rand::summary();
+    // ACPI の電源ボタンと GED (QEMU の system_powerdown: GED の割り込みから AML の _EVT が Notify する)
+    ged::init();
     audit::init();
     // 装置のないファイルシステム (Linux の register_filesystem: mount(2) と、起動のときの /proc や /sys が引く)
     vfs::register_filesystem("proc", |_| Ok(procfs::new_root()));

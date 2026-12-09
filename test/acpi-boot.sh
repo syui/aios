@@ -4,7 +4,8 @@
 #   読むもの) を KERNEL (ELF。既定 build/aish-vm/kernels/work) から作ったものにかえて、QEMU の virt,acpi=on と AAVMF
 #   (EDK2) で起こす。ファームウェアは ACPI の表をわたし、DTB はわたさない (ほんものの UEFI の機械と同じ)。ディスクは
 #   -snapshot。シリアルは build/acpi-boot.log に、終わりを出す (AIOS_ACPI_TAIL 行。GIC の版は AIOS_GIC)
-#   AIOS_ACPI_CMD があれば、プロンプトが出たらそれを打つ (そのあと AIOS_ACPI_WAIT 秒、既定 5 秒待つ)。
+#   AIOS_ACPI_CMD があれば、プロンプトが出たらそれを打つ (そのあと AIOS_ACPI_WAIT 秒、既定 5 秒待つ)。AIOS_ACPI_MON
+#   があれば、打って 3 秒あとに QEMU のモニタのコマンドとして打つ (system_powerdown など: Ctrl-A c で切りかえて)。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す (PCI の装置: test/pci.c)。AIOS_VIRTIO=pci なら virtio の装置を PCIe に、
 #   AIOS_DISK_BUS=nvme ならディスクを NVMe に (bin/run.sh と同じ)
 set -e
@@ -41,9 +42,9 @@ set -- -machine "virt,acpi=on${AIOS_GIC:+,gic-version=$AIOS_GIC}" -cpu "${AIOS_C
   -global virtio-mmio.force-legacy=false -netdev user,id=n0 -device virtio-net-$vt,netdev=n0 -device virtio-rng-$vt \
   ${AIOS_QEMU_ARGS:-}
 if [ -n "$AIOS_ACPI_CMD" ]; then
-  python3 - "$secs" "$log" "$AIOS_ACPI_CMD" "${AIOS_ACPI_WAIT:-5}" qemu-system-aarch64 "$@" <<'EOF'
+  python3 - "$secs" "$log" "$AIOS_ACPI_CMD" "${AIOS_ACPI_WAIT:-5}" "${AIOS_ACPI_MON:-}" qemu-system-aarch64 "$@" <<'EOF'
 import os, select, subprocess, sys, time
-secs, log, cmd, wait, argv = float(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5:]
+secs, log, cmd, wait, mon, argv = float(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5], sys.argv[6:]
 p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 out, sent, end = b'', None, time.time() + secs
 while time.time() < end and p.poll() is None:
@@ -51,7 +52,14 @@ while time.time() < end and p.poll() is None:
         out += os.read(p.stdout.fileno(), 65536)
     if sent is None and (b'$ ' in out[-200:] or b'# ' in out[-200:]) and b'login' not in out[-200:].lower():
         p.stdin.write(cmd.encode() + b'\r'); p.stdin.flush(); sent = time.time(); end = min(end, sent + wait)
+    if mon and sent is not None and time.time() > sent + 3:
+        p.stdin.write(b'\x01c' + mon.encode() + b'\r\x01c'); p.stdin.flush(); mon = ''
 p.kill()
+while select.select([p.stdout], [], [], 0.5)[0]:
+    d = os.read(p.stdout.fileno(), 65536)
+    if not d:
+        break
+    out += d
 open(log, 'wb').write(out)
 EOF
 else

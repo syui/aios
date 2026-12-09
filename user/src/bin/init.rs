@@ -54,6 +54,46 @@ fn cstr(s: &str) -> CString {
     CString::new(s).unwrap_or_default()
 }
 
+const KEY_POWER: usize = 116;
+
+/// 電源ボタン: KEY_POWER のある /dev/input/eventN のうち、ボタンだけのもの (キーが KEY_POWER、KEY_SLEEP、
+/// KEY_WAKEUP、KEY_SUSPEND のほかにない: ACPI の Power Button など) を開く (systemd-logind の power-switch の装置。
+/// キーボードは開かない: aios の evdev は開いた fd でイベントを分けあうので、デスクトップのキーを取ってしまう)
+fn power_keys() -> Vec<i32> {
+    let mut v = Vec::new();
+    let Ok(rd) = fs::read_dir("/dev/input") else { return v };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("event") {
+            continue;
+        }
+        let p = cstr(&format!("/dev/input/{}", name));
+        let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if fd < 0 {
+            continue;
+        }
+        // EVIOCGBIT(EV_KEY, 96)
+        let mut bits = [0u8; 96];
+        let req = (2u64 << 30) | ((bits.len() as u64) << 16) | ((b'E' as u64) << 8) | 0x21;
+        let n = unsafe { libc::ioctl(fd, req as _, bits.as_mut_ptr()) };
+        let has = |k: usize| bits[k / 8] & (1 << (k % 8)) != 0;
+        let only = (0..bits.len() * 8).filter(|&k| has(k)).all(|k| matches!(k, KEY_POWER | 142 | 143 | 205));
+        if n > 0 && has(KEY_POWER) && only {
+            v.push(fd);
+        } else {
+            unsafe { libc::close(fd) };
+        }
+    }
+    v
+}
+
+/// 電源ボタンを押したときにすること (/etc/systemd/logind.conf の HandlePowerKey。既定は poweroff)
+fn power_key_action() -> String {
+    let conf = fs::read_to_string("/etc/systemd/logind.conf").unwrap_or_default();
+    let v = conf.lines().filter_map(|l| l.trim().strip_prefix("HandlePowerKey=")).last().unwrap_or("poweroff");
+    v.trim().to_string()
+}
+
 fn find_exe(prog: &str) -> Option<String> {
     if prog.starts_with('/') {
         return Some(prog.to_string());
@@ -456,11 +496,14 @@ fn main() {
         libc::chmod(ctl.as_ptr(), 0o622);
         libc::open(ctl.as_ptr(), libc::O_RDWR)
     };
+    // 電源ボタン (systemd-logind の HandlePowerKey)
+    let keys = power_keys();
     let mut buf = String::new();
     loop {
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let n = unsafe { libc::poll(&mut pfd, 1, 100) };
-        if n > 0 && pfd.revents & libc::POLLIN != 0 {
+        let pfd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut pfds: Vec<libc::pollfd> = std::iter::once(fd).chain(keys.iter().copied()).map(pfd).collect();
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 100) };
+        if n > 0 && pfds[0].revents & libc::POLLIN != 0 {
             let mut b = [0u8; 4096];
             let k = unsafe { libc::read(fd, b.as_mut_ptr() as *mut _, b.len()) };
             if k > 0 {
@@ -468,6 +511,21 @@ fn main() {
                 while let Some(i) = buf.find('\n') {
                     let line: String = buf.drain(..=i).collect();
                     init.command(line.trim());
+                }
+            }
+        }
+        for p in pfds[1..].iter().filter(|p| p.revents & libc::POLLIN != 0) {
+            // struct input_event (24 バイト): type (16)、code (18)、value (20)
+            let mut b = [0u8; 24 * 16];
+            let k = unsafe { libc::read(p.fd, b.as_mut_ptr() as *mut _, b.len()) };
+            let ev = |e: &[u8]| (u16::from_ne_bytes([e[16], e[17]]), u16::from_ne_bytes([e[18], e[19]]), i32::from_ne_bytes([e[20], e[21], e[22], e[23]]));
+            let pressed = b[..k.max(0) as usize].chunks_exact(24).map(ev).any(|e| e == (1, KEY_POWER as u16, 1));
+            if pressed {
+                let act = power_key_action();
+                println!("init: power key pressed ({})", act);
+                match act.as_str() {
+                    "poweroff" | "reboot" | "halt" => init.shutdown(act == "reboot"),
+                    _ => {}
                 }
             }
         }

@@ -154,7 +154,7 @@ pub fn remove(n: usize) {
     proc::poll_wake(chan(n));
 }
 
-/// virtio でない装置を足す (xhci.rs の HID の口)。番号 (/dev/input/eventN の N)
+/// virtio でない装置を足す (xhci.rs の HID の口と、ged.rs の ACPI の電源ボタン)。番号 (/dev/input/eventN の N)
 pub fn add(name: String, caps: Caps) -> Option<usize> {
     register(Input { src: Src::Usb(caps), name, events: VecDeque::new(), keys: Vec::new(), absv: [0; 64], inhibited: false, ev: 0, gone: false })
 }
@@ -243,8 +243,8 @@ fn bits(d: &Input, ev: u8) -> Vec<u8> {
 /// /sys に見せる装置 (Linux の input_dev。USB の HID の uniq は sysfs.rs が HID の装置から)
 pub struct Sys {
     pub name: String,
-    /// CFG_ID_SERIAL (Linux の uniq)
-    pub uniq: String,
+    /// CFG_ID_SERIAL (Linux の uniq。ないもの (ACPI の電源ボタン) は None: uevent に UNIQ を書かない)
+    pub uniq: Option<String>,
     pub id: [u16; 4],
     /// INPUT_PROP_* (CFG_PROP_BITS)
     pub prop: Vec<u8>,
@@ -259,10 +259,10 @@ pub fn sys(n: usize) -> Option<Sys> {
         Src::Virtio { mmio, .. } => {
             let mut prop = config(mmio, CFG_PROP_BITS, 0);
             prop.truncate(4);
-            (String::from_utf8_lossy(&config(mmio, CFG_ID_SERIAL, 0)).trim_end_matches('\0').into(), prop)
+            (Some(String::from_utf8_lossy(&config(mmio, CFG_ID_SERIAL, 0)).trim_end_matches('\0').into()), prop)
         }
         // USB の HID (Linux の hid-input は、ふつうのキーボードやマウスには INPUT_PROP_* を立てない)
-        Src::Usb(_) => (String::new(), Vec::new()),
+        Src::Usb(_) => (None, Vec::new()),
     };
     Some(Sys { name: d.name.clone(), uniq, id: id(d), prop, bits: (0..0x20).map(|t| bits(d, t)).collect(), inhibited: d.inhibited })
 }

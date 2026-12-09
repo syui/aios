@@ -522,6 +522,15 @@ pub fn alias(from: u32, to: u32) {
     }
 }
 
+/// SPI id を edge で受ける (Linux の irq_set_irq_type の IRQ_TYPE_EDGE_RISING: ACPI の _CRS の Interrupt の Edge)。
+/// 有効にする (request) 前に。GIC でなければ何もしない
+pub fn set_edge(id: u32) {
+    if let (Ctrl::Gic { d, .. } | Ctrl::Gic3 { d, .. }, 32..LPI_BASE) = (ctrl(), id) {
+        let r = d + GICD_ICFGR + (id as usize / 16) * 4;
+        wr(r, rd(r) | 2 << ((id % 16) * 2));
+    }
+}
+
 /// 割り込み id が来たら handler(id) を呼ぶようにして、割り込みを有効にする (id にまわす alias の番号も)。同じ番号と
 /// 同じ handler はいちどだけ、同じ番号でちがう handler は並べて置く (Linux の IRQF_SHARED: PCI の INTx の線は
 /// 装置どうしで分けあう。どれも自分の装置の理由を読んで、自分のでなければ何もしない)
