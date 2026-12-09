@@ -3,11 +3,11 @@
 // の usbdev_remove)
 //   usbplug STEPS    はじめのようすを出し、STEPS 回、変わるのを待って (変わって 1.5 秒そのままになるまで。60 秒まで)
 //                    変わったあとのようすを出す。ようすは /sys/bus/usb/devices (devnum、product、ドライバ、場所)、
-//                    /dev/bus/usb、/sys/class/input (name と eventN)、/dev/input、/sys/bus/hid/devices と
-//                    /sys/dev/char の 189:N と 13:N のリンク。開いておいた /dev/input/eventN と /dev/bus/usb/BBB/DDD の
-//                    fd を、変わるたびに読み、poll し、ioctl する (外した装置は ENODEV、POLLHUP と POLLERR)。ドライバの
-//                    ない口の bulk の IN (usb-ccid) には転送を出しておき、REAPURBNDELAY で見る (外すと ESHUTDOWN で
-//                    終わる: Linux の usb_hcd_flush_endpoint)
+//                    /dev/bus/usb (ルートハブのポートの GetPortStatus も)、/sys/class/input (name と eventN)、
+//                    /dev/input、/sys/bus/hid/devices と /sys/dev/char の 189:N と 13:N のリンク。開いておいた
+//                    /dev/input/eventN と /dev/bus/usb/BBB/DDD の fd を、変わるたびに読み、poll し、ioctl する (外した
+//                    装置は ENODEV、POLLHUP と POLLERR)。ドライバのない口の bulk の IN (usb-ccid) には転送を出しておき、
+//                    REAPURBNDELAY で見る (外すと ESHUTDOWN で終わる: Linux の usb_hcd_flush_endpoint)
 // 待つ前に「usbplug: ready N」を /dev/kmsg (シリアル) と /tmp/usbplug-ready に書く。test/usbplug.py がそれを見てモニタに
 // コマンドを送る
 #include <dirent.h>
@@ -162,6 +162,20 @@ static void take(void) {
         put("  %s/%s %u:%u %o\n", n[i], m[j], major(st.st_rdev), minor(st.st_rdev), st.st_mode & 07777);
       free(m[j]);
     }
+    // ルートハブのポートの状態 (GetPortStatus。Linux の hub_wq が変わった印を消したあと)
+    snprintf(p, sizeof p, "/dev/bus/usb/%s/001", n[i]);
+    int fd = open(p, O_RDWR);
+    unsigned char d[15] = {0};
+    struct usbdevfs_ctrltransfer hd = {0xa0, 6, 0x2a00, 0, sizeof d, 5000, d};
+    if (fd >= 0 && ioctl(fd, USBDEVFS_CONTROL, &hd) >= 3)
+      for (int q = 1; q <= d[2]; q++) {
+        unsigned char st[4];
+        struct usbdevfs_ctrltransfer ps = {0xa3, 0, 0, q, 4, 5000, st};
+        if (ioctl(fd, USBDEVFS_CONTROL, &ps) == 4)
+          put("  %s port %d: %02x%02x %02x%02x\n", n[i], q, st[1], st[0], st[3], st[2]);
+      }
+    if (fd >= 0)
+      close(fd);
     free(n[i]);
   }
   list("/sys/class/input", "/sys/class/input", 2);

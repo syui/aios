@@ -19,13 +19,14 @@
 //   usbfs      ドライバのない口の転送 (usbfs.rs の CONTROL、BULK、SUBMITURB): 端点ははじめて使うときに Configure
 //              Endpoint で開き (bulk のリングは 16 ページ)、中身のページごとに TRB を置く。終わりのイベントで usbfs::done、
 //              STALL は Reset Endpoint と Set TR Dequeue Pointer で次の TD へ。とりやめは Stop Endpoint (Linux の
-//              xhci_urb_dequeue)。ルートハブへの制御転送は root_control が答える (Linux の hcd.c の rh_call_control)
+//              xhci_urb_dequeue)。ルートハブへの制御転送は root_control が答える (Linux の hcd.c の rh_call_control
+//              と xhci-hub.c の xhci_hub_control: ハブの GetHubStatus、GetHubDescriptor、GetPortStatus も PORTSC から)
 //   割り込み   INTx (線は分けあう) と、来なかったときのためのタイマ
 //
 // 数えた装置の descriptor と文字列は、ルートハブ (USB 2 と USB 3 のバス) とともに sysusb.rs の /sys/bus/usb に (buses)。
 // モジュール usbhid (modprobe usbhid で起こす。Linux の xhci_pci と usbhid)。まだ: USB 3 のハブの下の装置、HID でない
 // 装置 (ストレージなど)、MSI と MSI-X、HID の端点が止まったとき (STALL) のなおし (端点 0 は Reset Endpoint でもどす)、
-// isochronous の転送、ルートハブへのハブの class の要求 (GetHubDescriptor、GetPortStatus など: STALL)
+// isochronous の転送、ルートハブのポートを変える要求 (SetPortFeature、ClearPortFeature など: STALL)
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::mmio::{r32, w32};
@@ -44,6 +45,8 @@ const HCSPARAMS2: usize = 0x08;
 const HCCPARAMS1: usize = 0x10;
 /// HCCPARAMS1 の LTC (Latency Tolerance Messaging: Linux の HCC_LTC)
 const HCC_LTC: u32 = 1 << 6;
+/// HCCPARAMS1 の PPC (ポートごとに電源を切れる: Linux の HCC_PPC)
+const HCC_PPC: u32 = 1 << 3;
 const DBOFF: usize = 0x14;
 const RTSOFF: usize = 0x18;
 // operational
@@ -74,6 +77,10 @@ const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
 const PORT_PRC: u32 = 1 << 21;
+/// Port Link State、Cold Attach Status、Device Removable
+const PORT_PLS: u32 = 0xf << 5;
+const PORT_CAS: u32 = 1 << 24;
+const PORT_DR: u32 = 1 << 30;
 /// 変わった印 (RW1C: CSC、PEC、WRC、OCC、PRC、PLC、CEC)
 const PORT_CHANGES: u32 = 0x7f << 17;
 /// 書くときに残すもの (Linux の xhci_port_state_to_neutral: XHCI_PORT_RO と XHCI_PORT_RWS。RW1C の変化の印と PED は
@@ -351,6 +358,7 @@ struct Hc {
     ports: u32,
     protos: Vec<(u8, u32, u32)>,
     ltc: bool,
+    ppc: bool,
     /// 数えた装置 (xHCI のルートのポートの番号、devs の番号と /sys に見せるもの。Linux と同じく、上の段から順に)
     found: Vec<(u32, usize, UsbDev)>,
     /// 下のポートをまだ見ていないハブ (devs の番号)
@@ -685,10 +693,10 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
     }
     let buf = crate::kalloc::alloc()?;
     println!("xhci: version {:x}, {} ports, {} slots", r32(base) >> 16, (hcs1 >> 24) & 0xff, slots);
-    let (ports, ltc) = ((hcs1 >> 24) & 0xff, hcc & HCC_LTC != 0);
+    let (ports, ltc, ppc) = ((hcs1 >> 24) & 0xff, hcc & HCC_LTC != 0, hcc & HCC_PPC != 0);
     let csz = if hcc & (1 << 2) != 0 { 64 } else { 32 };
     let (devs, found, hubq, pending, changed, hubchg) = (Vec::new(), Vec::new(), Vec::new(), VecDeque::new(), Vec::new(), Vec::new());
-    Some(Hc { op, rt, db, csz, cmd, ev, dcbaa, buf, irq, devs, ports, protos, ltc, found, hubq, pending, busy: false, changed, hubchg })
+    Some(Hc { op, rt, db, csz, cmd, ev, dcbaa, buf, irq, devs, ports, protos, ltc, ppc, found, hubq, pending, busy: false, changed, hubchg })
 }
 
 /// ルートのポート port (1 から) に装置があれば数える (Linux の hub_port_init と usb_new_device)
@@ -699,6 +707,10 @@ fn attach(hc: &mut Hc, port: u32) {
         w32(sc, v & PORT_KEEP | PORT_PP);
         delay_ms(20);
         v = r32(sc);
+    }
+    // 変わった印は消しておく (Linux の hub_activate。空いたポートにも残さない)
+    if v & PORT_CHANGES != 0 {
+        w32(sc, v & PORT_KEEP | v & PORT_CHANGES);
     }
     if v & PORT_CCS == 0 {
         return;
@@ -1563,8 +1575,8 @@ pub fn kick() {
     poll();
 }
 
-/// ルートハブへの制御転送 (Linux の hcd.c の rh_call_control: 装置の標準の要求。BOS は xhci-hub.c の xhci_hub_control。
-/// ハブの class の要求はまだ: STALL)。答えの長さ
+/// ルートハブへの制御転送 (Linux の hcd.c の rh_call_control: 装置の標準の要求。BOS とハブの class の要求は xhci-hub.c
+/// の xhci_hub_control。ポートや hub の feature を変える要求はまだ: STALL)。答えの長さ
 pub fn root_control(b: u8, setup: [u8; 8], out: &mut [u8]) -> Result<usize, i64> {
     let bu = BUSES.get().get(b as usize).ok_or(-ENODEV)?;
     let u = bu.devs.first().and_then(|u| u.as_ref()).ok_or(-ENODEV)?;
@@ -1588,6 +1600,28 @@ pub fn root_control(b: u8, setup: [u8; 8], out: &mut [u8]) -> Result<usize, i64>
         },
         // 端点の GET_STATUS (止まっていない)
         (0x82, 0) => alloc::vec![0, 0],
+        // ハブの class の要求 (Linux の xhci_hub_control): GetHubStatus (電源も過電流もポートごと)、GetHubDescriptor、
+        // GetPortStatus。答えの長さは rh_call_control が決める (GetPortStatus は wValue が 0 なら 4、ほかは 8)
+        (0xa0, 0) => alloc::vec![0; 4],
+        (0xa0, 6) => {
+            if bu.ss && (wlen < 12 || value >> 8 != 0x2a) {
+                return Err(-EPIPE);
+            }
+            rh_hub_desc(bu)
+        }
+        (0xa3, 0) => {
+            let p = u16::from_le_bytes([setup[4], setup[5]]) as u8 as usize;
+            let &x = bu.xports.get(p.wrapping_sub(1)).ok_or(-EPIPE)?;
+            let mut v = rh_port_status(rh_portsc(bu, x), bu.ss).to_le_bytes().to_vec();
+            if value == 2 {
+                // USB 3.1 の Extended Port Status (QEMU の xHCI は USB 3.0 なので Linux も EINVAL)
+                return Err(-EINVAL);
+            }
+            if value != 0 {
+                v.resize(8, 0);
+            }
+            v
+        }
         // CLEAR_FEATURE、SET_FEATURE、SET_ADDRESS、SET_CONFIGURATION、SET_INTERFACE と端点の CLEAR_FEATURE、SET_FEATURE
         (0x00, 1 | 3 | 5 | 9 | 11) | (0x02, 1 | 3) => Vec::new(),
         _ => return Err(-EPIPE),
@@ -1595,6 +1629,80 @@ pub fn root_control(b: u8, setup: [u8; 8], out: &mut [u8]) -> Result<usize, i64>
     let n = v.len().min(wlen).min(out.len());
     out[..n].copy_from_slice(&v[..n]);
     Ok(n)
+}
+
+/// ルートハブのポートの PORTSC
+fn rh_portsc(bu: &Bus, x: u32) -> u32 {
+    r32(hcs()[bu.hc].op + PORTSC + 0x10 * (x as usize - 1))
+}
+
+/// ルートハブのハブの descriptor (Linux の xhci_usb2_hub_descriptor と xhci_usb3_hub_descriptor。rh_call_control は
+/// struct usb_hub_descriptor の 15 バイトを返す)
+fn rh_hub_desc(bu: &Bus) -> Vec<u8> {
+    let n = bu.ports as usize;
+    // 電源はポートごとか、いつも入っているか。過電流はポートごと
+    let ch: u16 = if hcs()[bu.hc].ppc { 1 } else { 2 } | 8;
+    let removable = |i: usize| rh_portsc(bu, bu.xports[i]) & PORT_DR != 0;
+    let mut v = alloc::vec![0u8; 15];
+    v[1..5].copy_from_slice(&[if bu.ss { 0x2a } else { 0x29 }, n as u8, ch as u8, (ch >> 8) as u8]);
+    if bu.ss {
+        // bHubHdrDecLat と wHubDelay は 0、DeviceRemovable は 16 ビット (ビット 0 はつかわない)
+        let r = (0..n).filter(|&i| removable(i)).fold(0u16, |r, i| r | 1 << (i + 1));
+        v[0] = 12;
+        v[5] = 50;
+        v[10..12].copy_from_slice(&r.to_le_bytes());
+    } else {
+        // DeviceRemovable と PortPwrCtrlMask は 4 バイトずつ 0xff で、ポートのあるバイトだけ DeviceRemovable を入れる
+        v[0] = 7 + 2 * (1 + n / 8) as u8;
+        v[5] = 10;
+        v[7..].fill(0xff);
+        for b in 0..(n + 1 + 7) / 8 {
+            v[7 + b] = (0..n).filter(|&i| (i + 1) / 8 == b && removable(i)).fold(0, |r, i| r | 1 << ((i + 1) % 8));
+        }
+    }
+    v
+}
+
+/// GetPortStatus の wPortStatus と wPortChange (Linux の xhci_get_port_status)
+fn rh_port_status(sc: u32, ss: bool) -> u32 {
+    let pls = sc & PORT_PLS;
+    // 変わった印: CSC、PEC、OCC、PRC
+    let mut s = [(17, 0), (18, 1), (20, 3), (21, 4)].iter().filter(|&&(b, _)| sc & 1 << b != 0).fold(0, |s, &(_, c)| s | 1 << (16 + c));
+    if sc & PORT_CCS != 0 {
+        // つながっている。速さ (low 2、high 3。full とスーパーは 0)
+        s |= 1 | match (sc >> 10) & 0xf {
+            2 => 0x200,
+            3 => 0x400,
+            _ => 0,
+        };
+    }
+    // 使える、過電流、リセットしている
+    s |= [(1, 2), (3, 8), (4, 0x10)].iter().filter(|&&(b, _)| sc & 1 << b != 0).fold(0, |s, &(_, v)| s | v);
+    if !ss {
+        // USB 2: 電源 (つながりの状態は電源があるときだけ: U3 は suspend、U2 は L1)
+        if sc & PORT_PP != 0 {
+            s |= 0x100;
+            s |= match pls >> 5 {
+                3 => 4,
+                2 => 0x20,
+                _ => 0,
+            };
+        }
+        return s;
+    }
+    // USB 3: PLC (resume のあいだは知らせない)、WRC、CEC と電源
+    s |= [(22, 0x40), (19, 0x20), (23, 0x80)].iter().filter(|&&(b, c)| sc & 1 << b != 0 && (c != 0x40 || pls != 15 << 5)).fold(0, |s, &(_, c)| s | c << 16);
+    if sc & PORT_PP != 0 {
+        s |= 0x200;
+    }
+    // つながりの状態 (CAS なら Compliance Mode としてつながっていると見せ、resume は U3 と見せる)
+    s | if sc & PORT_CAS != 0 {
+        1 | if pls != 10 << 5 && pls != 6 << 5 { 10 << 5 } else { pls }
+    } else if pls == 15 << 5 {
+        3 << 5
+    } else {
+        pls
+    }
 }
 
 /// ルートハブの文字列の descriptor (Linux の ascii2desc: 254 バイトまで)
