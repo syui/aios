@@ -370,6 +370,13 @@ ext4 の書き出し (ジャーナルへのコミットと、もとの場所へ�
 - **放したブロックは、それがコミットされるまで取らない** (Cache::freed と freed_wb。Linux の ext4 と同じ)。中身はコ
   ミットより先に書くので、放したばかりの extent の葉をほかのファイルの中身に使うと、電源が切れたとき invalid extent
   node になる。ほかに空きがないときだけ取る
+- **ディスクの書きこみのキャッシュ** (virtio-blk の FLUSH、NVMe の VWC: block::flush) は順を入れかえるので、ジャーナル
+  の中身を書いて flush してからコミットのブロック、回復の印と頭を書いて flush してからもとの場所へ、ジャーナルを空にする
+  前にも flush (Linux のコミットの REQ_PREFLUSH と REQ_FUA、jbd2_cleanup_journal_tail)。fsync はコミットがなければ
+  (中身だけ、ジャーナルのないもの、ディスクに直に書いたもの) 最後に flush (ext4_sync_file の blkdev_issue_flush)。
+  キャッシュのないディスク (cache_type が write through、SD) は前と同じく、コミットも中身といっしょに書く。TCG の
+  QEMU では要求ひとつに 0.25 ms かかり、4 KiB の O_DSYNC の書きこみは 1 回 2.6 ms から 3.6 ms に (要求 10 が 14 に:
+  flush 3 つとコミット)。そのかわりホストの fdatasync は 10 回から 3 回に (ほんもののディスクでは、そちらが重い)
 
 **書き出しのスレッド** (vfs::flusher): カーネルのスレッド (proc::kthread) で、スケジューラから受けとった大きなロックを
 持って走り、眠るあいだは放す。init のすぐあとの pid 2 (Linux の kthreadd のところ)、ppid 0、アドレス空間も fd もない。

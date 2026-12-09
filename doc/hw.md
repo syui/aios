@@ -178,8 +178,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
-  MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。まだ:
-  いくつものキュー、Flush と FUA、/dev/nvme0
+  MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。書き込みの
+  キャッシュ (VWC) があれば Flush のコマンドで書き出す (下の「書きこみのキャッシュ」)。まだ: いくつものキュー、FUA、
+  /dev/nvme0
 - evdev (kernel/src/input.rs、Linux の drivers/input/evdev.c と input.c): /dev/input/eventN は開いた fd ごとにイベントの
   輪を持ち (evdev_client)、どの fd も同じイベントを読む。輪の大きさは 1 つの SYN_REPORT までの数の見こみ
   (input_estimate_events_per_packet) の 8 つぶんで、64 より小さくない 2 の冪。あふれたら読まれていないものを捨てて
@@ -231,6 +232,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   消す。開いた /dev/sdX は読むと 0 で大きさ 0、区画は EIO。開いているあいだ、ホストと sd の番号はとっておく)。
   まだ: /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS、ext4 などほかのファイルシステム
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
+- 書きこみのキャッシュ: virtio-blk は Linux と同じく FLUSH と CONFIG_WCE を話しあう (話しあわないと QEMU は書くたびに
+  ホストのファイルを fdatasync する)。書いたものはキャッシュにたまり、block::flush (VIRTIO_BLK_T_FLUSH、NVMe は Flush)
+  でディスクへ。ext4 のジャーナルの順と fsync で出す (doc/perf.md の「書き出し」)。/sys/block/vda/cache_type は
+  write back で、root は write through を書いてキャッシュを止められる (Linux の cache_type_store)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
   `AIOS_DISK_BUS=nvme` (QEMU の -device nvme。bin/run.sh、test/vm.py、test/acpi-boot.sh) で、DTB と ACPI の両方で

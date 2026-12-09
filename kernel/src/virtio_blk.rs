@@ -9,7 +9,10 @@
 //     眠っているあいだ、大きなロックはほかの CPU が使える (キャッシュにないファイルを読むあいだ、
 //     ほかのシステムコールが止まっていた)
 // 眠っている人の要求が終わる前に、回る人 (眠れないところ) が来たら、その人が終わりを見とどけて起こす。
-// 割り込みが来なくても止まらないように、タイマ (cpu0) でも終わりを見る
+// 割り込みが来なくても止まらないように、タイマ (cpu0) でも終わりを見る。
+// 書きこみのキャッシュ (Linux と同じく FLUSH と CONFIG_WCE を話しあう): 話しあわないと QEMU は書くたびにキャッシュを
+// ディスクへ書き出す (書きぬけ)。話しあえば書いたものはキャッシュにためて、flush (T_FLUSH) で書き出す: ジャーナルの順
+// (jbd2.rs) と fsync のおわり (extfs.rs)。/sys の cache_type で書きぬけにもできる (設定の writeback)
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::virtio::{self, Mmio, Queue, DESC_NEXT, DESC_WRITE};
@@ -17,8 +20,15 @@ use crate::virtio::{self, Mmio, Queue, DESC_NEXT, DESC_WRITE};
 const DEVICE_BLOCK: u32 = 2;
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
+const T_FLUSH: u32 = 4;
 /// 1 つの要求のかたまりの数の上限 (設定の 12 バイトめの seg_max) を言う
 const F_SEG_MAX: u64 = 1 << 2;
+/// 書きこみのキャッシュがあり、T_FLUSH でディスクへ書き出せる (VIRTIO_BLK_F_FLUSH)
+const F_FLUSH: u64 = 1 << 9;
+/// キャッシュを使うか (設定の writeback) をドライバが変えられる (VIRTIO_BLK_F_CONFIG_WCE)
+const F_CONFIG_WCE: u64 = 1 << 11;
+/// 設定の writeback のところ (struct virtio_blk_config の wce)
+const CFG_WCE: usize = 32;
 
 pub const SECTOR: usize = 512;
 
@@ -35,6 +45,13 @@ struct Disk {
     capacity: u64,
     /// 1 つの要求に入れる中身のかたまりの数の上限 (キューの大きさ - 2 と、デバイスの seg_max の小さいほう)
     segs: usize,
+    /// FLUSH と CONFIG_WCE を話しあったか
+    flush: bool,
+    wce: bool,
+    /// 書きこみのキャッシュを使っているか (Linux の virtblk_get_cache_mode)
+    writeback: bool,
+    /// 前の flush のあとに書いたか (書いていなければ flush は何もしない)
+    unflushed: bool,
     /// 出したまま終わっていない要求があるか
     busy: bool,
     /// その要求の「終わった」印 (出した人のスタックの上。終わったら true にして起こす)
@@ -50,7 +67,7 @@ static DISK: Bkl<Option<Disk>> = Bkl::new(None);
 
 /// 見つかったら true
 pub fn init() -> bool {
-    let Some((mmio, feats)) = virtio::probe(DEVICE_BLOCK, F_SEG_MAX) else { return false };
+    let Some((mmio, feats)) = virtio::probe(DEVICE_BLOCK, F_SEG_MAX | F_FLUSH | F_CONFIG_WCE) else { return false };
     let max = Queue::max(&mmio, 0);
     let Some(size) = [256, 128, 64, 32, 16, 8].into_iter().find(|&n| n <= max) else { return false };
     let Some(q) = Queue::new(&mmio, 0, size) else { return false };
@@ -58,13 +75,15 @@ pub fn init() -> bool {
     let capacity = mmio.config64(0);
     let seg_max = if feats & F_SEG_MAX != 0 { mmio.config32(12) as usize } else { 1 };
     let segs = seg_max.clamp(1, size - 2);
+    let (flush, wce) = (feats & F_FLUSH != 0, feats & F_CONFIG_WCE != 0);
+    let writeback = if wce { mmio.config8(CFG_WCE) != 0 } else { flush };
     println!("virtio-blk: {} MiB, {} segments a request", capacity * SECTOR as u64 / (1024 * 1024), segs);
     crate::irq::request(mmio.irq, |id| {
         intr(id);
     });
     // ディスクの要求が終わっているのに割り込みが来ていなければ (眠って待つ人を起こす): tick ごとに見とどける
     crate::timer::every(1, poll);
-    *DISK.get() = Some(Disk { mmio, q, capacity, segs, busy: false, done: core::ptr::null_mut() });
+    *DISK.get() = Some(Disk { mmio, q, capacity, segs, flush, wce, writeback, unflushed: false, busy: false, done: core::ptr::null_mut() });
     true
 }
 
@@ -116,6 +135,41 @@ pub fn poll() {
     }
 }
 
+/// 書きこみのキャッシュを使っているか (/sys の cache_type)。None はディスクがない
+pub fn writeback() -> Option<bool> {
+    DISK.get().as_ref().map(|d| d.writeback)
+}
+
+/// cache_type に書けるか (CONFIG_WCE を話しあった: Linux の virtblk_attrs_are_visible)
+pub fn wce_writable() -> bool {
+    DISK.get().as_ref().is_some_and(|d| d.wce)
+}
+
+/// 書きこみのキャッシュを使うかを変える (Linux の cache_type_store: 設定の writeback に書いて、読みなおす)。使わない
+/// ようにするときは、先にためたものをディスクへ (そのあと flush は出さないので)
+pub fn set_writeback(on: bool) -> Result<(), i64> {
+    const EINVAL: i64 = 22;
+    if !wce_writable() {
+        return Err(-EINVAL);
+    }
+    if !on {
+        flush(false)?;
+    }
+    let d = disk();
+    d.mmio.config_w8(CFG_WCE, on as u8);
+    d.writeback = d.mmio.config8(CFG_WCE) != 0;
+    Ok(())
+}
+
+/// 書きこみのキャッシュをディスクへ (Linux の REQ_PREFLUSH: VIRTIO_BLK_T_FLUSH)。キャッシュを使っていないか、前の flush
+/// から書いていなければ何もしない。sleep なら眠って待つ
+pub fn flush(sleep: bool) -> Result<(), i64> {
+    if !DISK.get().as_ref().is_some_and(|d| d.flush && d.writeback && d.unflushed) {
+        return Ok(());
+    }
+    submit(T_FLUSH, 0, &[], sleep).inspect_err(|_| disk().unflushed = true)
+}
+
 /// 1 つの要求に入れられる中身のかたまりの数 (頭と答えの記述子をのぞく)
 pub fn max_segs() -> usize {
     DISK.get().as_ref().map_or(1, |d| d.segs)
@@ -135,6 +189,14 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
     if segs.is_empty() || segs.len() > d.segs || len % SECTOR != 0 || sector + (len / SECTOR) as u64 > d.capacity {
         return Err(-EIO);
     }
+    submit(if write { T_OUT } else { T_IN }, sector, segs, sleep)
+}
+
+/// typ の要求を 1 つ出して終わるまで待つ (頭、segs の中身、答え)。flush は中身なし
+fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], sleep: bool) -> Result<(), i64> {
+    const EIO: i64 = 5;
+    let d = disk();
+    let write = typ == T_OUT;
     let t0 = crate::timer::uptime_ns();
     // ほかの人の要求が出ている: 眠れるなら空くまで眠る。眠れなければ、その終わりを見とどける (回って)。
     // 眠るのはシグナルで起きない眠り (sleep_nointr): シグナルで戻ると、大きなロックを持ったまま回り、終わりを受ける
@@ -146,7 +208,13 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
             core::hint::spin_loop();
         }
     }
-    let hdr = ReqHeader { typ: if write { T_OUT } else { T_IN }, reserved: 0, sector };
+    // 書いたら flush の要る印、flush を出したら外す (出してから書いたものは、次の flush で)
+    match typ {
+        T_OUT => d.unflushed = true,
+        T_FLUSH => d.unflushed = false,
+        _ => {}
+    }
+    let hdr = ReqHeader { typ, reserved: 0, sector };
     let mut status: u8 = 0xff;
     let mut done = false;
     *d.q.desc(0) = virtio::Desc { addr: v2p(&hdr as *const _ as usize) as u64, len: size_of::<ReqHeader>() as u32, flags: DESC_NEXT, next: 1 };

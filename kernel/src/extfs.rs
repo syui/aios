@@ -2969,7 +2969,15 @@ impl ExtFs {
         // 眠って書いてよいところ (proc::flush_sleepable: fsync、sync) か。その印はここで取る: 中で呼ぶ書き出し
         // (MAP_SHARED のページを書くときの maybe_flush など) は眠らせない
         let saved = crate::proc::flush_sleep_take();
-        let r = self.flush_inner(saved > 0 && crate::smp::holding());
+        let sleep = saved > 0 && crate::smp::holding();
+        let commits = self.cache.borrow().commits;
+        let mut r = self.flush_inner(sleep);
+        // fsync や sync は、ディスクの書きこみのキャッシュも (Linux の ext4_sync_file の blkdev_issue_flush: 中身だけの
+        // もの、ジャーナルのないもの、ディスクに直に書いたもの)。コミットしたなら、そこまでのものはそこでディスクへ
+        // 行っている (そのあとのジャーナルを空にする書きこみは、あとでよい: Linux も)
+        if saved > 0 && r.is_ok() && self.cache.borrow().commits == commits {
+            r = crate::block::flush(sleep);
+        }
         crate::proc::flush_sleep_restore(saved);
         r
     }

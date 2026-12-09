@@ -591,6 +591,27 @@ pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
     r
 }
 
+/// 根のディスクの書きこみのキャッシュをディスクへ (Linux の blkdev_issue_flush)。キャッシュのないもの (SD) と、前の
+/// flush から書いていないものは何もしない。sleep なら眠って待つ
+pub fn flush(sleep: bool) -> Result<(), i64> {
+    let Ok(d) = dev() else { return Ok(()) };
+    let _p = crate::prof::span("block:flush");
+    match d {
+        Dev::Virtio => virtio_blk::flush(sleep),
+        Dev::Nvme => nvme::flush(sleep),
+        Dev::Sd => Ok(()),
+    }
+}
+
+/// 根のディスクに書きこみのキャッシュがあるか (書いたものは flush までディスクにないかもしれない)
+pub fn write_cache() -> bool {
+    match dev() {
+        Ok(Dev::Virtio) => virtio_blk::writeback() == Some(true),
+        Ok(Dev::Nvme) => nvme::ident().is_some_and(|i| i.vwc),
+        _ => false,
+    }
+}
+
 pub fn root() -> Part {
     ROOT.val()
 }

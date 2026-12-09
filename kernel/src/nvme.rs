@@ -12,8 +12,10 @@
 //              ものは I/O の handler へまわす)。なければ INTx (ほかの装置と線を分けあう。起こすあいだは INTMS で止める)
 //   セクタ     block.rs は 512 バイトのセクタで話す。namespace の LBA が 4096 バイトなら、そのそろったものだけ
 //
-// まだ: MSI (MSI-X でないもの)、いくつものキュー、Flush と FUA (書き込みのキャッシュ (VWC) のある装置で、ジャーナルの
-// 順を守る)、2 つめの namespace と装置、/dev/nvme0 (管理の口) と /sys/class/nvme
+//   キャッシュ 書き込みのキャッシュ (VWC) があれば、flush で Flush のコマンドを出す (Linux の REQ_PREFLUSH:
+//              ジャーナルの順 (jbd2.rs) と fsync のおわり (extfs.rs))
+//
+// まだ: MSI (MSI-X でないもの)、いくつものキュー、FUA、2 つめの namespace と装置、/dev/nvme0 (管理の口)
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::mmio::{r32, r64, w32, w64};
@@ -50,6 +52,7 @@ const ADM_IDENTIFY: u8 = 0x06;
 const ADM_SET_FEATURES: u8 = 0x09;
 const FEAT_NUM_QUEUES: u32 = 0x07;
 // NVM のコマンド
+const IO_FLUSH: u8 = 0x00;
 const IO_WRITE: u8 = 0x01;
 const IO_READ: u8 = 0x02;
 
@@ -185,6 +188,8 @@ pub struct Ident {
     pub eui64: [u8; 8],
     /// I/O のキューの深さ - 1 (Linux の sqsize)
     pub sqsize: u16,
+    /// 書き込みのキャッシュがある (Identify の VWC)
+    pub vwc: bool,
 }
 
 /// コマンドのしくじりの数 (Linux の ns->errors と ctrl->errors: /sys の diag/command_error_count。書きかえられる)
@@ -203,6 +208,8 @@ struct Nvme {
     max_pages: usize,
     /// PRP の表のページ
     prp: *mut u64,
+    /// 前の flush のあとに書いたか (書いていなければ flush は何もしない)
+    unflushed: bool,
     irq: Option<u32>,
     busy: bool,
     /// 出したコマンドの番号と、その「終わった」印 (出した人のスタックの上: 状態を入れる)
@@ -367,6 +374,7 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) ->
         nguid: [0; 16],
         eui64: [0; 8],
         sqsize: 0,
+        vwc: page(525) & 1 != 0,
     };
     let max_pages = if mdts == 0 || mdts >= 10 { PRP_PER_PAGE } else { (1usize << mdts).min(PRP_PER_PAGE) };
     // 使える namespace のはじめ (CNS 2: 番号の並び)
@@ -429,7 +437,20 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) ->
         return None;
     }
     let prp = crate::kalloc::alloc()? as *mut u64;
-    Some(Nvme { ident, io, nsid, sectors: nsze << (lba_shift - 9), lba_shift, max_pages, prp, irq, busy: false, cid: 0, done: core::ptr::null_mut() })
+    Some(Nvme {
+        ident,
+        io,
+        nsid,
+        sectors: nsze << (lba_shift - 9),
+        lba_shift,
+        max_pages,
+        prp,
+        unflushed: false,
+        irq,
+        busy: false,
+        cid: 0,
+        done: core::ptr::null_mut(),
+    })
 }
 
 /// Identify で読んだもの (/sys に見せる)
@@ -615,10 +636,8 @@ fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, 
     };
     let slba = (sector * SECTOR as u64) >> d.lba_shift;
     let nlb = (bytes >> d.lba_shift) as u32 - 1;
-    let mut done: Option<u16> = None;
-    d.busy = true;
-    d.done = &mut done;
-    d.cid = d.io.submit(Cmd {
+    d.unflushed |= write;
+    let c = Cmd {
         cdw0: if write { IO_WRITE } else { IO_READ } as u32,
         nsid: d.nsid,
         prp1: pages[0],
@@ -627,7 +646,19 @@ fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, 
         cdw11: (slba >> 32) as u32,
         cdw12: nlb,
         ..Default::default()
-    });
+    };
+    exec(d, c, t0, sleep).map_err(|st| {
+        println!("nvme: {} of sector {} failed (status {:#x})", if write { "write" } else { "read" }, sector, st);
+        -EIO
+    })
+}
+
+/// I/O のコマンドを 1 つ出して終わるまで待つ (ほかのものが出ていないときに)。しくじれば状態 (終わらなければ !0)
+fn exec(d: &mut Nvme, c: Cmd, t0: u64, sleep: bool) -> Result<(), u16> {
+    let mut done: Option<u16> = None;
+    d.busy = true;
+    d.done = &mut done;
+    d.cid = d.io.submit(c);
     while unsafe { read_volatile(&done) }.is_none() {
         if sleep {
             crate::proc::sleep_nointr(chan());
@@ -641,13 +672,35 @@ fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, 
     }
     match unsafe { read_volatile(&done) } {
         Some(0) => Ok(()),
-        Some(st) => {
+        st => {
             IO_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            println!("nvme: {} of sector {} failed (status {:#x})", if write { "write" } else { "read" }, sector, st);
-            Err(-EIO)
+            Err(st.unwrap_or(!0))
         }
-        None => Err(-EIO),
     }
+}
+
+/// 書き込みのキャッシュをディスクへ (Linux の REQ_PREFLUSH: nvme_setup_flush)。VWC がないか、前の flush から書いていな
+/// ければ何もしない。sleep なら眠って待つ
+pub fn flush(sleep: bool) -> Result<(), i64> {
+    let Some(d) = NVME.get().as_mut() else { return Ok(()) };
+    if !d.ident.vwc || !d.unflushed {
+        return Ok(());
+    }
+    let t0 = crate::timer::uptime_ns();
+    while d.busy {
+        if sleep {
+            crate::proc::sleep_nointr(chan());
+        } else if !complete(d) {
+            core::hint::spin_loop();
+        }
+    }
+    // 出してから書いたものは、次の flush で
+    d.unflushed = false;
+    exec(d, Cmd { cdw0: IO_FLUSH as u32, nsid: d.nsid, ..Default::default() }, t0, sleep).map_err(|st| {
+        d.unflushed = true;
+        println!("nvme: flush failed (status {:#x})", st);
+        -EIO
+    })
 }
 
 pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), i64> {

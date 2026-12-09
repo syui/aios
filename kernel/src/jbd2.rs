@@ -338,6 +338,7 @@ impl ExtFs {
             replayed += 1;
         }
         println!("extfs: journal replayed {} blocks (up to transaction {})", replayed, seq.wrapping_sub(1));
+        crate::block::flush(false)?;
         put_be32(&mut j.sb, 0x1c, 0);
         put_be32(&mut j.sb, 0x18, seq);
         j.seq = seq;
@@ -432,12 +433,16 @@ impl ExtFs {
         if j.v3 {
             let c = crc32c(j.seed, &commit);
             put_be32(&mut commit, 16, c);
-            // チェックサムで確かめられるので、コミットも一緒に書く
+        }
+        if j.v3 && !crate::block::write_cache() {
+            // チェックサムで確かめられ、書いた順にディスクへ行くので、コミットも一緒に書く
             out.push(commit);
             self.jwrite_blocks(j, start, &out, sleep)?;
         } else {
-            // チェックサムがないので、中身を書き終えてからコミットを書く
+            // 中身を書き終えてからコミットを書く (チェックサムがないか、ディスクのキャッシュが順を入れかえる: 中身を
+            // ディスクへ送ってから。Linux の jbd2 のコミットのブロックの REQ_PREFLUSH)
             self.jwrite_blocks(j, start, &out, sleep)?;
+            crate::block::flush(sleep)?;
             self.jwrite(j, start + out.len() as u32, &commit, sleep)?;
         }
         // ここでトランザクションは確かになる: 回復の印を立ててから、ジャーナルの頭を指す。逆の順だと、そのあいだで電源が
@@ -448,11 +453,16 @@ impl ExtFs {
         put_be32(&mut j.sb, 0x1c, j.first);
         put_be32(&mut j.sb, 0x18, seq);
         self.write_jsb(j, sleep)?;
+        // コミットと回復の印がディスクのキャッシュからディスクへ行ってから、本当の場所へ書く (Linux のコミットの
+        // ブロックの REQ_FUA。fsync はここで確かになる)
+        crate::block::flush(sleep)?;
         Ok(true)
     }
 
     /// 本当の場所へ書き終えたら、ジャーナルを空に戻す
     pub(super) fn journal_done(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
+        // 本当の場所へ書いたものがディスクへ行ってから (Linux の jbd2_cleanup_journal_tail の flush)
+        crate::block::flush(sleep)?;
         j.seq = j.seq.wrapping_add(1);
         put_be32(&mut j.sb, 0x1c, 0);
         put_be32(&mut j.sb, 0x18, j.seq);

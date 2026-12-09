@@ -50,7 +50,7 @@ const EOPNOTSUPP: i64 = 95;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 
 /// ディスクのファイル (名前、mode: Linux の disk_attrs と uevent。cache_type と serial は virtio-blk のもの: virtblk_attrs。
-/// cache_type は CONFIG_WCE を話しあわないので読むだけ)
+/// cache_type は CONFIG_WCE を話しあえば書ける: virtblk_attrs_are_visible)
 const DISK_FILES: [(&str, u32); 20] = [
     ("alignment_offset", 0o444),
     ("cache_type", 0o444),
@@ -1456,7 +1456,7 @@ impl SysInode {
                 "size" => format!("{}\n", part(0).map_or(0, |p| p.len)),
                 "stat" => stat(0),
                 "dev" => dev(0),
-                "cache_type" => "write through\n".into(),
+                "cache_type" => if crate::virtio_blk::writeback() == Some(true) { "write back\n" } else { "write through\n" }.into(),
                 "diskseq" => "1\n".into(),
                 "events" | "events_async" | "serial" => String::new(),
                 "events_poll_msecs" => "-1\n".into(),
@@ -1665,6 +1665,7 @@ impl Inode for SysInode {
             Node::VPlatFile(_, PLAT_WAIT) => S_IFREG | 0o444,
             Node::PlatUevent => S_IFREG | 0o644,
             Node::VPlatFile(_, f) => S_IFREG | HOST_FILES[f as usize].1,
+            Node::DiskFile(1) if crate::virtio_blk::wce_writable() => S_IFREG | 0o644,
             Node::DiskFile(f) => S_IFREG | DISK_FILES[f as usize].1,
             Node::PartFile(_, 9) | Node::NetFile(_, 7) | Node::InpSubFile(_, 2, 1) => S_IFREG | 0o644,
             Node::InpFile(_, f) => S_IFREG | INP_FILES[f as usize].1,
@@ -1803,6 +1804,15 @@ impl Inode for SysInode {
             Node::Tty(t) => crate::systty::write(t, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
+            // virtio-blk の書きこみのキャッシュ (Linux の cache_type_store: sysfs_match_string。書けるのは
+            // CONFIG_WCE のとき: mode が 0444 なら root でも EACCES)
+            Node::DiskFile(1) => {
+                let s = core::str::from_utf8(b).map_err(|_| -EINVAL)?;
+                let s = s.strip_suffix('\n').unwrap_or(s);
+                let on = ["write through", "write back"].iter().position(|&t| t == s).ok_or(-EINVAL)?;
+                crate::virtio_blk::set_writeback(on == 1)?;
+                Ok(b.len())
+            }
             Node::PciRootFile(0) | Node::PciHostFile(2) | Node::PciBusFile(_, 3) => Ok(b.len()),
             // /sys/bus/virtio と /sys/bus/platform の drivers_autoprobe、drivers_probe、uevent と、ドライバの uevent:
             // 受けとるだけ
