@@ -1173,11 +1173,11 @@ fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
 
 // ---- マルチキャストの番地の一覧 (RTM_GETMULTICAST: ip maddr) ----
 //
-// aios は IGMP をしないが、入っている組は Linux と同じ: IPv4 はどの口も 224.0.0.1 (ip_mc_up)、IPv6 は addrconf.rs の
+// IPv4 は igmp.rs の list (224.0.0.1 とソケットが入れたもの。in_dev->mc_list で新しいものが先)、IPv6 は addrconf.rs の
 // mc_list (ff01::1 と ff02::1、eth0 の solicited-node、ソケットが入れたもの)。Linux の idev->mc_list は新しく入ったものが
 // 先。PF_PACKET (7.4 の dev_mc_dump) は eth0 の装置のマルチキャストの番地 (dev->mc: 入れた順) で、IPv6 の組は link-local
-// より狭くないものだけ (igmp6_group_added)。IPv6 の組ができる・なくなると RTNLGRP_IPV6_MCADDR に知らせる
-// (inet6_ifmcaddr_notify: RTM_NEWMULTICAST / RTM_DELMULTICAST)
+// より狭くないものだけ (igmp6_group_added)。組ができる・なくなると RTNLGRP_IPV4_MCADDR と RTNLGRP_IPV6_MCADDR に
+// 知らせる (inet_ifmcaddr_notify と inet6_ifmcaddr_notify: RTM_NEWMULTICAST / RTM_DELMULTICAST)
 
 const IFA_MULTICAST: u16 = 7;
 const IFA_MC_USERS: u16 = 12;
@@ -1185,6 +1185,7 @@ const RT_SCOPE_LINK_MC: u8 = 253;
 const RT_SCOPE_SITE: u8 = 200;
 const RTM_NEWMULTICAST: u16 = 56;
 const RTM_DELMULTICAST: u16 = 57;
+const RTNLGRP_IPV4_MCADDR: u32 = 37;
 const RTNLGRP_IPV6_MCADDR: u32 = 38;
 
 /// 1 つの組の答え (inet_fill_ifmcaddr / inet6_fill_ifmcaddr / dev_mc_fill_addr)。hdr は (家族、口、nlmsg の type と
@@ -1216,16 +1217,28 @@ fn put_mcast(d: &mut Vec<u8>, hdr: (u8, i32, u16, u16, u32, u32), addr: &[u8], u
     put_msg(d, typ, flags, seq, me, &p);
 }
 
+/// IPv4 の組ができた (users 1)・なくなった (users 0) 知らせ (inet_ifmcaddr_notify)
+pub fn mc4_notify(index: i32, g: u32, joined: bool) {
+    let mut d = Vec::new();
+    put_mcast(&mut d, (AF_INET, index, if joined { RTM_NEWMULTICAST } else { RTM_DELMULTICAST }, 0, 0, 0), &g.to_be_bytes(), joined as u32);
+    notify(RTNLGRP_IPV4_MCADDR, d);
+}
+
 /// eth0 の装置のマルチキャストの MAC (dev->mc: 入れた順) と、それを使う組の数。ff02::1 (ipv6_add_dev)、224.0.0.1
-/// (ip_mc_up)、そのあとの IPv6 の組 (scope が link-local より狭いもの (ff01::) はのぞく: igmp6_group_added)
+/// (ip_mc_up)、そのあとの組を入った順に: IPv6 (scope が link-local より狭いもの (ff01::) はのぞく: igmp6_group_added)
+/// と IPv4 (ip_mc_filter_add)
 pub fn eth_macs() -> Vec<([u8; 6], u32)> {
     let mut v: Vec<([u8; 6], u32)> = alloc::vec![([0x33, 0x33, 0, 0, 0, 1], 1), ([0x01, 0x00, 0x5e, 0, 0, 1], 1)];
-    for (g, _) in crate::addrconf::mc_list(ETH_INDEX) {
+    let mut gs: Vec<(u64, [u8; 6])> = crate::igmp::eth_groups().into_iter().map(|(seq, g)| (seq, crate::igmp::mac_of(g))).collect();
+    for (seq, g, _) in crate::addrconf::mc_list_seq(ETH_INDEX) {
         if g == crate::addrconf::ALL_NODES || ((g >> 112) & 0xf) < 2 {
             continue;
         }
         let b = g.to_be_bytes();
-        let m = [0x33, 0x33, b[12], b[13], b[14], b[15]];
+        gs.push((seq, [0x33, 0x33, b[12], b[13], b[14], b[15]]));
+    }
+    gs.sort_by_key(|x| x.0);
+    for (_, m) in gs {
         match v.iter_mut().find(|x| x.0 == m) {
             Some(x) => x.1 += 1,
             None => v.push((m, 1)),
@@ -1290,7 +1303,13 @@ fn dump_mcast(body: &[u8], family: u8, strict: bool, seq: u32, me: u32, out: &mu
         let eth = l.index == ETH_INDEX;
         let hdr = (family, l.index, RTM_GETMULTICAST, fl, seq, me);
         match family {
-            AF_INET => put_mcast(&mut d, hdr, &[224, 0, 0, 1], 1),
+            AF_INET => {
+                // 分けた NET の lo は 224.0.0.1 だけ (ソケットは組に入れない)
+                let v = if crate::ns::net().is_some() { alloc::vec![(crate::igmp::ALL_HOSTS, 1)] } else { crate::igmp::list(l.index) };
+                for (g, n) in v {
+                    put_mcast(&mut d, hdr, &g.to_be_bytes(), n);
+                }
+            }
             AF_INET6 => {
                 for (g, n) in crate::addrconf::mc_list(l.index).iter().rev() {
                     put_mcast(&mut d, hdr, &g.to_be_bytes(), *n);
@@ -3377,6 +3396,24 @@ pub fn proc_arp() -> alloc::string::String {
         let flags = if e.state & NUD_PERMANENT != 0 { 0x6 } else if e.state & NUD_VALID != 0 { 0x2 } else { 0 };
         let mac = e.mac.iter().map(|b| alloc::format!("{:02x}", b)).collect::<Vec<_>>().join(":");
         s.push_str(&alloc::format!("{:<16} 0x{:<10x}0x{:<10x}{:<17}     {:<8} {}\n", addr, 1, flags, mac, "*", crate::net::IFNAME));
+    }
+    s
+}
+
+/// /proc/net/igmp (igmp_mc_seq_show): 口ごとに番号、名前、組の数、問い合わせてきたルーターの版 (v1 / v2 を見ないので
+/// V3) を出し、その下に組 (新しいものが先) を 1 行ずつ: 番地 (__be32 をそのまま 16 進で)、users、タイマー (IGMPv3 の
+/// 報告は口ごとなので 0)、reporter (0)。組のない口 (分けた NET の DOWN の lo) は出さない
+pub fn proc_igmp() -> alloc::string::String {
+    let mut s = alloc::string::String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+    if crate::ns::net_lo().is_some_and(|st| st != crate::ns::Lo::Up) {
+        return s;
+    }
+    for l in view_links() {
+        let v = if crate::ns::net().is_some() { alloc::vec![(crate::igmp::ALL_HOSTS, 1)] } else { crate::igmp::list(l.index) };
+        s.push_str(&alloc::format!("{}\t{:<10}: {:>5} {:>7}\n", l.index, l.name, v.len(), "V3"));
+        for (g, n) in v {
+            s.push_str(&alloc::format!("\t\t\t\t{:08X} {:>5} 0:00000000\t\t0\n", g.swap_bytes(), n));
+        }
     }
     s
 }

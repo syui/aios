@@ -76,6 +76,7 @@ mod memlayout;
 mod prof;
 mod inet;
 mod addrconf;
+mod igmp;
 mod net;
 mod netif;
 mod netlink;

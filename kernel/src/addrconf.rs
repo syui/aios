@@ -244,7 +244,8 @@ static MC: Bkl<Vec<(i32, u128, u32, u64)>> = Bkl::new(Vec::new());
 /// 番地と組の作った順
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn next_seq() -> u64 {
+/// 番地と組 (IPv4 の組も: igmp.rs) の作った順
+pub fn next_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -258,6 +259,11 @@ pub fn solicited(a: u128) -> u128 {
 
 /// 口 (1 は lo、ETH_INDEX は eth0) の組と users。古いものが先
 pub fn mc_list(ifindex: i32) -> Vec<(u128, u32)> {
+    mc_list_seq(ifindex).into_iter().map(|x| (x.1, x.2)).collect()
+}
+
+/// mc_list と、それぞれの入った順
+pub fn mc_list_seq(ifindex: i32) -> Vec<(u64, u128, u32)> {
     let mut v: Vec<(u64, u128, u32)> = alloc::vec![(0, ALL_NODES_IF, 1), (0, ALL_NODES, 1)];
     let add = |v: &mut Vec<(u64, u128, u32)>, seq: u64, g: u128, n: u32| match v.iter_mut().find(|x| x.1 == g) {
         Some(x) => {
@@ -277,7 +283,7 @@ pub fn mc_list(ifindex: i32) -> Vec<(u128, u32)> {
         }
     }
     v.sort_by_key(|x| x.0);
-    v.into_iter().map(|x| (x.1, x.2)).collect()
+    v
 }
 
 /// 口がその組に入っているか (ipv6_chk_mcast_addr: 受けるか、自分あてに折りかえすか)

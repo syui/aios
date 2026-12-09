@@ -279,6 +279,8 @@ static ICMP6_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
 /// eth0 から来たマルチキャストの UDP (eth0 が入っている組あてのもの。IPv6 の頭から): smoltcp は 1 つのソケットにしか
 /// わたさず、ソケットが入れた組も知らないので、poll のあとで inet.rs が同じポートのソケットみなに
 static MC6_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
+/// IPv4 のものも (eth0 が入っている組あての UDP: igmp.rs)
+static MC4_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
 /// 送り受けの数 (eth0 と lo): 受けたバイト, 受けたフレーム, 出したバイト, 出したフレーム
 static ETH_STATS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 static LO_STATS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
@@ -344,6 +346,19 @@ impl Device for NetDev {
             // ファイアウォール (PRE_ROUTING と LOCAL_IN)。落とせば次のフレームを
             if !self.filter_in(&mut frame) {
                 continue;
+            }
+            // IPv4 のマルチキャスト (決まりを通ったもの。断片でないもの): IGMP は igmp.rs が読み (smoltcp にもわたす)、
+            // eth0 が入っている組あての UDP は inet.rs が同じポートのソケットみなに (ip_check_mc_rcu)
+            if ipv4_ok(&frame) && frame[23] == 2 {
+                crate::igmp::rx(&frame[14..]);
+            }
+            if ipv4_ok(&frame) && frame[23] == 17 && matches!(frame[20..22], [0 | 0x40, 0]) {
+                let dst = u32::from_be_bytes([frame[30], frame[31], frame[32], frame[33]]);
+                if crate::igmp::is_multicast(dst) && crate::igmp::has(crate::netlink::ETH_INDEX, dst) {
+                    let tot = 14 + u16::from_be_bytes([frame[16], frame[17]]) as usize;
+                    MC4_LATER.get().push(frame[14..tot].to_vec());
+                    continue;
+                }
             }
             // IPv6 (決まりを通ったもの): RA は addrconf が読み、NS / NA / RA は近くの番地の表に (どれも smoltcp にもわたす)
             if frame.len() >= 54 && frame[12..14] == [0x86, 0xdd] {
@@ -1037,9 +1052,15 @@ pub fn poll() {
     let Some(n) = get() else { return };
     // IPv6: DAD の NS と RS を出す、lifetime の切れたものを捨てる、変わったものを smoltcp に
     n.dev.flush();
-    for mut f in crate::addrconf::tick() {
+    for mut f in crate::addrconf::tick().into_iter().chain(crate::igmp::tick(false)) {
         if n.dev.filter_out(&mut f, false) {
             n.dev.txq.push_back(f);
+        }
+    }
+    // lo の IGMP の報告: ファイアウォールを通ったら数えるだけ (Linux も lo で受けて igmp_rcv が捨てる)
+    for mut f in crate::igmp::tick(true) {
+        if n.dev.filter_out(&mut f, true) {
+            count(true, false, f.len());
         }
     }
     n.dev.flush();
@@ -1073,6 +1094,10 @@ pub fn poll() {
     let mc6 = core::mem::take(MC6_LATER.get());
     for ip in mc6 {
         crate::inet::udp6_mcast_rx(&ip);
+    }
+    let mc4 = core::mem::take(MC4_LATER.get());
+    for ip in mc4 {
+        crate::inet::udp4_mcast_rx(&ip);
     }
     // 終わった孤児を片付ける
     let sockets = &mut n.sockets;

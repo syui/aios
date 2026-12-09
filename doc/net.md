@@ -168,8 +168,19 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
 - 知らせ: netlink、ioctl、DHCP で変わると RTM_NEWROUTE / DELROUTE / NEWADDR / DELADDR を RTMGRP_IPV4_ROUTE と
   RTMGRP_IPV4_IFADDR に (netlink で変えたものは送ったソケットのポートと seq、ほかはポート 0: netlink::changed)
 - リンク (rtnl_fill_ifinfo) は Linux 7.4 の属性の並びと lo と virtio-net の値 (PARENT_DEV_NAME の virtioN は
-  virtio::index_of)。マルチキャストの一覧 (ip maddr) は AF_INET、AF_INET6 (addrconf::mc_list)、PF_PACKET。aios は IGMP
-  をしないが、入っている組は Linux と同じ
+  virtio::index_of)。マルチキャストの一覧 (ip maddr) は AF_INET (igmp::list)、AF_INET6 (addrconf::mc_list)、PF_PACKET
+- IPv4 のマルチキャスト (kernel/src/igmp.rs と inet.rs、Linux の net/ipv4/igmp.c): IP_ADD_MEMBERSHIP / DROP_MEMBERSHIP
+  (ip_mreq と ip_mreqn) と SOL_IP の MCAST_JOIN_GROUP / LEAVE_GROUP で UDP のソケット (v6only でない AF_INET6 も) が組に
+  入る。口は番号、番地 (127.0.0.0/8 は lo)、組への道 (eth0) の順に決め、エラー (EINVAL、ENODEV、EADDRINUSE、
+  EADDRNOTAVAIL、TCP の EPROTO) と 1 つのソケットに 20 まで (igmp_max_memberships: ENOBUFS) も Linux と同じ。口の組は
+  新しいものが先で users を数え、できる・なくなると RTNLGRP_IPV4_MCADDR に知らせ、IGMPv3 の報告 (224.0.0.22 へ、
+  CHANGE_TO_EXCLUDE / INCLUDE を 2 回。lo では送り元が 0.0.0.0) を出し、eth0 なら virtio-net の MAC の表
+  (MAC_TABLE_SET) を変える。IGMPv3 の問い合わせには MODE_IS_EXCLUDE で答える。eth0 が入っている組あての UDP は
+  smoltcp にわたさず、同じポートのソケットのうち、bind した番地とつないだ相手が合い、その組に入っている (か
+  IP_MULTICAST_ALL の) ものみなに。送るときは IP_MULTICAST_TTL (1)、IP_MULTICAST_IF (口と送り元)、IP_MULTICAST_LOOP
+  (口がその組に入っていれば自分にも)。/proc/net/igmp (igmp_mc_seq_show) は口ごとの組と users。
+  まだ: 送り元をしぼる組 (IP_ADD_SOURCE_MEMBERSHIP、MCAST_JOIN_SOURCE_GROUP、IP_MSFILTER: /proc/net/mcfilter は見出し
+  だけ)、IGMPv1 / v2 のルーター、lo の口へ送るマルチキャスト (折りかえしだけ)
 
 確かめかた (`--net` の手本の Linux は ip=dhcp の virtio-net で、aios の VM と同じ 10.0.2.15/24 とゲートウェイ 10.0.2.2):
 
@@ -179,6 +190,8 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
 | `test/ldiff.sh --root --net rtnl` | ARP と知らせ、ioctl と netlink で道を消して足す、errno | 195 行同じ |
 | `test/ldiff.sh --root --net rtnladdr` | secondary と label つきの番地、ip route get、送り元、replace、errno、消す | 54 行同じ |
 | `test/ldiff.sh --net rtnllink` | lo と eth0 のリンクの属性と値、3 つの家族のマルチキャスト | 100 行同じ |
+| `test/ldiff.sh --net igmp` | IPv4 の組、知らせ、/proc/net/igmp、組あてに送って受ける、MULTICAST_IF | 157 行同じ |
+| `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net igmprep` | IGMPv3 の報告 (lo と eth0) | 147 行同じ |
 
 rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合わせた VM では、はじめの知らせがちがって見える。
 

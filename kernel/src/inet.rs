@@ -54,6 +54,7 @@ const EMSGSIZE: i64 = 90;
 const ENOPROTOOPT: i64 = 92;
 const EOPNOTSUPP: i64 = 95;
 const EAFNOSUPPORT: i64 = 97;
+const ENOBUFS: i64 = 105;
 const EADDRINUSE: i64 = 98;
 const EADDRNOTAVAIL: i64 = 99;
 const ENETUNREACH: i64 = 101;
@@ -349,6 +350,11 @@ pub struct Inet {
     mc_ttl: u8,
     mc_loop: bool,
     mc_all: bool,
+    /// 入っている IPv4 のマルチキャストの組 (inet->mc_list: 新しいものが先): (組、口、口の番地 (imr_address))
+    mc4: Vec<(u32, i32, u32)>,
+    /// IP_MULTICAST_IF (inet->mc_index と mc_addr): マルチキャストを送る口と送り元
+    mc_index: i32,
+    mc_addr: u32,
     recverr: bool,
     pktinfo: bool,
     recvtos: bool,
@@ -582,6 +588,9 @@ fn new_sock_as(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetR
         mc_ttl: 1,
         mc_loop: true,
         mc_all: true,
+        mc4: Vec::new(),
+        mc_index: 0,
+        mc_addr: 0,
         recverr: false,
         pktinfo: false,
         recvtos: false,
@@ -3559,6 +3568,154 @@ fn mc6_close(u: &InetRef) {
     }
 }
 
+/// IPv4 の組の口 (ip_mc_find_dev): 口の番号があればその口 (ない口は None)、番地があればその番地の口 (127.0.0.0/8 は lo:
+/// __ip_dev_find の local の表)、どちらもなければ組への道の口 (eth0)。分けた NET の中は None
+fn mc4_dev(netns: u64, g: u32, addr: u32, ifindex: i32) -> Option<i32> {
+    if netns != 0 {
+        return None;
+    }
+    if ifindex != 0 {
+        return crate::netlink::links().iter().any(|l| l.index == ifindex).then_some(ifindex);
+    }
+    if addr != 0 {
+        return if addr >> 24 == 127 {
+            Some(crate::netlink::LO_INDEX)
+        } else if net::is_eth_addr(addr) {
+            Some(crate::netlink::ETH_INDEX)
+        } else {
+            None
+        };
+    }
+    route(0, g, 0).ok().map(|_| crate::netlink::ETH_INDEX)
+}
+
+/// ソケットが IPv4 の組に入る (__ip_mc_join_group): マルチキャストでなければ EINVAL、口がなければ ENODEV、同じ組と口に
+/// もう入っていれば EADDRINUSE、20 (igmp_max_memberships) 入っていれば ENOBUFS
+fn mc4_join(u: &InetRef, g: u32, addr: u32, ifindex: i32) -> Result<(), i64> {
+    if !is_multicast(g) {
+        return Err(crate::why::inval());
+    }
+    let dev = mc4_dev(u.borrow().net, g, addr, ifindex).ok_or(-ENODEV)?;
+    {
+        let s = u.borrow();
+        if s.mc4.iter().any(|m| m.0 == g && m.1 == dev) {
+            return Err(-EADDRINUSE);
+        }
+        if s.mc4.len() >= 20 {
+            return Err(-ENOBUFS);
+        }
+    }
+    u.borrow_mut().mc4.insert(0, (g, dev, addr));
+    crate::igmp::inc(dev, g);
+    Ok(())
+}
+
+/// 組を出る (ip_mc_leave_group): 口の番号 (番地や道から決まったものも) があればその口のもの、なければ番地の合うもの。
+/// 口の番号も番地も 0 で道もなければ ENODEV、入っていなければ EADDRNOTAVAIL
+fn mc4_drop(u: &InetRef, g: u32, addr: u32, ifindex: i32) -> Result<(), i64> {
+    let dev = mc4_dev(u.borrow().net, g, addr, ifindex);
+    if ifindex == 0 && addr == 0 && dev.is_none() {
+        return Err(-ENODEV);
+    }
+    let idx = if ifindex != 0 { ifindex } else { dev.unwrap_or(0) };
+    let pos = u.borrow().mc4.iter().position(|m| m.0 == g && if idx != 0 { m.1 == idx } else { addr == m.2 }).ok_or(-EADDRNOTAVAIL)?;
+    let (_, d, _) = u.borrow_mut().mc4.remove(pos);
+    crate::igmp::dec(d, g);
+    Ok(())
+}
+
+/// 閉じるときに入っていた組をみな出る (ip_mc_drop_socket: 新しいものから)
+fn mc4_close(u: &InetRef) {
+    let v = core::mem::take(&mut u.borrow_mut().mc4);
+    for (g, dev, _) in v {
+        crate::igmp::dec(dev, g);
+    }
+}
+
+/// IPv4 のマルチキャストを送る (udp_sendmsg と ip_mc_output): TTL は付帯データの IP_TTL、なければ IP_MULTICAST_TTL。
+/// 口は IP_MULTICAST_IF (なければ eth0)。IP_MULTICAST_LOOP で口がその組に入っていれば自分にも (dev_loopback_xmit:
+/// 受けた口はその口。決まりには通さない)。lo の口へのものは外に出さない
+#[allow(clippy::too_many_arguments)]
+fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: Option<u8>, tos: Option<u8>, fw: bool) -> Result<(), i64> {
+    let (sport, my_tos, lp, mttl, oif) = {
+        let s = u.borrow();
+        (s.sport, s.tos, s.mc_loop, s.mc_ttl, s.mc_index)
+    };
+    let t = ttl.unwrap_or(mttl);
+    let tos = tos.unwrap_or(my_tos);
+    let dev = if oif == crate::netlink::LO_INDEX { oif } else { crate::netlink::ETH_INDEX };
+    if dev == crate::netlink::ETH_INDEX && fw && !fw_udp(u, saddr, sport, daddr, dport, data, tos, t, false)? {
+        return Ok(());
+    }
+    if lp && crate::igmp::has(dev, daddr) {
+        udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev);
+    }
+    if dev == crate::netlink::ETH_INDEX && t > 0 {
+        ext_udp_send(u, data, daddr, dport, Some(t))?;
+    }
+    Ok(())
+}
+
+/// IPv4 のマルチキャストの UDP を受ける (__udp4_lib_mcast_deliver と __udp_is_mcast_sock、ip_mc_sf_allow): 同じポートの
+/// AF_INET と v6only でない AF_INET6 のソケットのうち、bind した番地が 0 かその組で、つないだ相手が合い、受けた口で
+/// その組に入っている (入っていなければ IP_MULTICAST_ALL の) もの、みなに。だれもいなくても ICMP は返さない
+#[allow(clippy::too_many_arguments)]
+fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, data: &[u8], ttl: u8, tos: u8, ifindex: i32) {
+    let Some(v) = ports().get(&(netns, false, dport)) else { return };
+    let socks: Vec<InetRef> = v.values().filter_map(|w| w.upgrade()).collect();
+    for r in socks {
+        let ts = udp_truesize(data.len());
+        let ok = {
+            let mut x = r.borrow_mut();
+            let want = !x.tcp
+                && !x.dead
+                && !(x.family == AF_INET6 && x.v6only)
+                && (x.rcv_saddr == 0 || x.rcv_saddr == dst)
+                && (x.dport == 0 || x.dport == sport)
+                && (x.daddr == 0 || x.daddr == src)
+                && (x.mc_all || x.mc4.iter().any(|m| m.0 == dst && m.1 == ifindex));
+            let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
+            if want && !full {
+                x.rmem += ts;
+                x.dq.push_back(Dgram { data: data.to_vec(), from: (src, sport), to: dst, v6: None, tos, ttl, truesize: ts, ifindex: ifindex as u32 });
+            }
+            want && !full
+        };
+        if ok {
+            notify(&r);
+            wake_async(&r, crate::fasync::POLL_IN);
+        }
+    }
+}
+
+/// eth0 から来たマルチキャストの UDP (IPv4 の頭から。eth0 が入っている組あてのもの: net.rs が smoltcp に渡さずに)。
+/// チェックサムがおかしいものは捨てる (0 はチェックサムなし)
+pub fn udp4_mcast_rx(ip: &[u8]) {
+    let ihl = (ip[0] & 15) as usize * 4;
+    let tot = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+    if tot > ip.len() || tot < ihl + 8 {
+        return;
+    }
+    let udp = &ip[ihl..tot];
+    let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if ulen < 8 || ulen > udp.len() {
+        return;
+    }
+    let udp = &udp[..ulen];
+    if udp[6..8] != [0, 0] {
+        let mut sum = crate::nfhook::csum_add(0, &ip[12..20]);
+        sum = crate::nfhook::csum_add(sum, &[0, 17]);
+        sum = crate::nfhook::csum_add(sum, &(ulen as u16).to_be_bytes());
+        if crate::nfhook::csum_fold(crate::nfhook::csum_add(sum, udp)) != 0 {
+            return;
+        }
+    }
+    let src = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
+    let dst = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
+    let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
+    udp4_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[8], ip[1], crate::netlink::ETH_INDEX);
+}
+
 /// マルチキャストの UDP を受ける (__udp6_lib_mcast_deliver と __udp_v6_is_mcast_sock): 同じポートの AF_INET6 のソケット
 /// のうち、bind した番地が :: かその組で、つないだ相手が合い、その組に入っている (入っていなければ IPV6_MULTICAST_ALL
 /// の) もの、みなに。ifindex は受けた口 (自分が送ったものの折りかえしも eth0)。だれもいなくても ICMPv6 は返さない
@@ -3949,7 +4106,16 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         if !bcast && daddr == u32::MAX {
             return Err(-EACCES);
         }
-        (daddr, if saddr0 != 0 { saddr0 } else { eth() }, false)
+        // マルチキャストの送り元は bind した番地、なければ IP_MULTICAST_IF の番地、なければ口のもの (lo は 127.0.0.1)
+        let mc = if is_multicast(daddr) { u.borrow().mc_addr } else { 0 };
+        let lo = is_multicast(daddr) && u.borrow().mc_index == crate::netlink::LO_INDEX;
+        let src = match (saddr0, mc) {
+            (0, 0) if lo => LOOPBACK,
+            (0, 0) => eth(),
+            (0, m) => m,
+            (s, _) => s,
+        };
+        (daddr, src, false)
     } else {
         route(netns, daddr, saddr0)?
     };
@@ -3995,6 +4161,9 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         None => data,
     };
     let fw = netns == 0 && crate::nfhook::active();
+    if netns == 0 && is_multicast(daddr) {
+        return mc4_send(u, &data, saddr, daddr, dport, ttl, tos, fw).map(|_| len as i64);
+    }
     if !local {
         if fw {
             let (sport, my_tos, my_ttl) = {
@@ -4259,9 +4428,11 @@ fn udp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             let (rx6, rxhl, rxtc) = (s.rx_pktinfo6, s.rx_hoplimit, s.rx_tclass);
             let (pktinfo, recvtos, recvttl) = if d.v6.is_some() { (false, false, false) } else { (pktinfo, recvtos, recvttl) };
             if pktinfo {
+                // ipi_spec_dst (fib_compute_spec_dst): マルチキャストは送り元への道の prefsrc (eth0 の番地)
+                let spec = if is_multicast(d.to) { net::src4(d.from.0) } else { d.to };
                 let mut b = Vec::with_capacity(12);
                 b.extend_from_slice(&d.ifindex.to_le_bytes());
-                b.extend_from_slice(&d.to.to_be_bytes());
+                b.extend_from_slice(&spec.to_be_bytes());
                 b.extend_from_slice(&d.to.to_be_bytes());
                 r.cmsgs.push((0, 8, b));
             }
@@ -4703,6 +4874,12 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
         IPPROTO_UDP if !tcp => return Err(-ENOPROTOOPT),
         IPPROTO_IP => {
             let s = u.borrow();
+            // IP_MULTICAST_IF: 番地 (4 バイトまで)
+            if opt == 32 {
+                let mut b = s.mc_addr.to_be_bytes().to_vec();
+                b.truncate((len as usize).min(4));
+                return Ok(b);
+            }
             let val: i32 = match opt {
                 1 => s.tos as i32,
                 2 => if s.uc_ttl < 0 { 64 } else { s.uc_ttl },
@@ -5110,6 +5287,55 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
 
 /// IPPROTO_IP の setsockopt (Linux の do_ip_setsockopt: 長さ 1〜3 なら 1 バイトの値)
 fn ip_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
+    let be = |b: &[u8]| u32::from_be_bytes(b[..4].try_into().unwrap());
+    // IP_ADD_MEMBERSHIP / DROP_MEMBERSHIP (ip_mreq か ip_mreqn: 8 バイトから。TCP は EPROTO) と MCAST_JOIN_GROUP /
+    // LEAVE_GROUP (struct group_req: 口と、8 からの sockaddr_storage。AF_INET でなければ EINVAL。TCP も入れる)
+    if matches!(opt, 35 | 36 | 42 | 45) {
+        let (g, addr, ifindex) = if opt <= 36 {
+            if u.borrow().tcp {
+                return Err(-EPROTO);
+            }
+            if val.len() < 8 {
+                return Err(crate::why::inval());
+            }
+            (be(&val[..4]), be(&val[4..8]), if val.len() >= 12 { i32::from_le_bytes(val[8..12].try_into().unwrap()) } else { 0 })
+        } else {
+            if val.len() < 136 || u16::from_le_bytes([val[8], val[9]]) != AF_INET {
+                return Err(crate::why::inval());
+            }
+            (be(&val[12..16]), 0, i32::from_le_bytes(val[..4].try_into().unwrap()))
+        };
+        return if opt == 35 || opt == 42 { mc4_join(u, g, addr, ifindex) } else { mc4_drop(u, g, addr, ifindex) }.map(|_| 0);
+    }
+    // IP_MULTICAST_IF: ip_mreqn (12 バイトから)、ip_mreq (8: 口の番地)、in_addr (4)。口の番号がなければ番地の口 (0 なら
+    // もとにもどす)。ない口と番地は EADDRNOTAVAIL、TCP は EINVAL
+    if opt == 32 {
+        if u.borrow().tcp || val.len() < 4 {
+            return Err(crate::why::inval());
+        }
+        let (addr, ifindex) = match val.len() {
+            12.. => (be(&val[4..8]), i32::from_le_bytes(val[8..12].try_into().unwrap())),
+            8.. => (be(&val[4..8]), 0),
+            _ => (be(val), 0),
+        };
+        let mut s = u.borrow_mut();
+        if ifindex == 0 && addr == 0 {
+            s.mc_index = 0;
+            s.mc_addr = 0;
+            return Ok(0);
+        }
+        let lo = crate::netlink::LO_INDEX;
+        let dev = if ifindex != 0 {
+            (ifindex == lo || (s.net == 0 && crate::netlink::links().iter().any(|l| l.index == ifindex))).then_some(ifindex)
+        } else if addr >> 24 == 127 {
+            Some(lo)
+        } else {
+            (s.net == 0 && net::is_eth_addr(addr)).then_some(crate::netlink::ETH_INDEX)
+        };
+        s.mc_index = dev.ok_or(-EADDRNOTAVAIL)?;
+        s.mc_addr = addr;
+        return Ok(0);
+    }
     let v: i32 = if val.len() >= 4 {
         i32::from_le_bytes(val[..4].try_into().unwrap())
     } else if !val.is_empty() {
@@ -5209,6 +5435,7 @@ pub fn release(u: &InetRef) {
         s.dead = true;
     }
     mc6_close(u);
+    mc4_close(u);
     if u.borrow().tcp {
         tcp_close(u);
     } else {
