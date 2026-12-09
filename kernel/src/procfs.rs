@@ -948,7 +948,9 @@ fn stat_all() -> String {
     // 割りこみ: みなの数と、番号 (GIC の INTID) ごとの数 (Linux は irq の番号ごと。最後に来た番号まで)
     let irqs: Vec<u64> = crate::irq::COUNTS.iter().map(|c| c.load(core::sync::atomic::Ordering::Relaxed)).collect();
     let last = irqs.iter().rposition(|&n| n != 0).map_or(0, |i| i + 1);
-    let mut intr = format!("intr {}", irqs.iter().sum::<u64>());
+    // LPI (GICv3 の ITS の MSI) はみなの数にだけ
+    let lpis: u64 = crate::irq::LPI_COUNTS.iter().map(|c| c.load(core::sync::atomic::Ordering::Relaxed)).sum();
+    let mut intr = format!("intr {}", irqs.iter().sum::<u64>() + lpis);
     for n in &irqs[..last] {
         intr += &format!(" {}", n);
     }

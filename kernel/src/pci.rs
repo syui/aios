@@ -506,10 +506,10 @@ pub fn enable(i: usize) {
     ENABLED[i.min(ENABLED.len() - 1)].store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// MSI-X の口 (Linux の pci_alloc_irq_vectors と msix_capability_init): 装置 i の MSI-X の表のはじめの n 個を MSI の
-/// 割り込み (irq.rs の msi_alloc: GICv2m の SPI) に向けて MSI-X を入れ、INTx を止める (pci_intx_for_msi)。k 番目の口の
-/// INTID を返す。MSI-X のない装置、口が n 個ない装置、MSI の割り込みがない (GICv2m がない) とき、起動の引数
-/// pci=nomsi なら None (INTx のまま)。enable のあとで呼ぶ
+/// MSI-X の口 (Linux の pci_alloc_irq_vectors と msix_capability_init): 装置 i の MSI-X の表のはじめの n 個を MSI
+/// の割り込み (irq.rs の msi_alloc: GICv2m の SPI か ITS の LPI) に向けて MSI-X を入れ、INTx を止める
+/// (pci_intx_for_msi)。k 番目の口の INTID を返す。MSI-X のない装置、口が n 個ない装置、MSI の割り込みがない
+/// (GICv2m も ITS もない) とき、起動の引数 pci=nomsi なら None (INTx のまま)。enable のあとで呼ぶ
 pub fn msix(i: usize, n: usize) -> Option<Vec<u32>> {
     let d = devs().get(i)?;
     if n == 0 || crate::dtb::arg("pci").is_some_and(|a| a.split(',').any(|o| o == "nomsi")) {
@@ -523,7 +523,9 @@ pub fn msix(i: usize, n: usize) -> Option<Vec<u32>> {
     }
     let tbl = rd32(d.cfg, cap + 4);
     let va = bar_va(i, (tbl & 7) as usize, (tbl & !7) as u64, size * 16)?;
-    let (addr, first) = crate::irq::msi_alloc(n as u32)?;
+    // ITS の DeviceID は Requester ID のまま (QEMU の DTB の msi-map と ACPI の IORT は同じ番号へ写す)
+    let rid = (d.bus as u32) << 8 | (d.slot as u32) << 3 | d.func as u32;
+    let (addr, data, first) = crate::irq::msi_alloc(rid, n as u32)?;
     // 表を書くあいだは、口をみな止めておく (ENABLE と MASKALL)。使わない口は 1 つずつ止める
     wr16(d.cfg, cap + 2, ctrl | MSIX_ENABLE | MSIX_MASKALL);
     for k in 0..size {
@@ -531,7 +533,7 @@ pub fn msix(i: usize, n: usize) -> Option<Vec<u32>> {
         if k < n {
             crate::mmio::w32(e, addr as u32);
             crate::mmio::w32(e + 4, (addr >> 32) as u32);
-            crate::mmio::w32(e + 8, first + k as u32);
+            crate::mmio::w32(e + 8, data + k as u32);
             crate::mmio::w32(e + 12, 0);
         } else {
             crate::mmio::w32(e + 12, 1);

@@ -46,6 +46,8 @@ pub struct Info {
     /// MADT の GIC MSI Frame (GICv2m): 番地 (0 はなし) と、flags の 0 ビットが立っていれば SPI のはじめと数
     pub msi_frame: u64,
     pub msi_spis: Option<(u32, u32)>,
+    /// MADT の GIC ITS (GICv3 の MSI の口) の番地 (はじめのもの。0 はなし)
+    pub its: u64,
     /// 使える CPU の MPIDR
     pub cpus: [u64; MAX_CPUS],
     pub ncpus: usize,
@@ -75,6 +77,7 @@ static INFO: crate::cell::Early<Info> = crate::cell::Early::new(Info {
     perf_gsiv: 0,
     msi_frame: 0,
     msi_spis: None,
+    its: 0,
     cpus: [0; MAX_CPUS],
     ncpus: 0,
     psci: false,
@@ -174,7 +177,7 @@ fn add_table(i: &mut Info, pa: u64, t: &[u8]) {
     }
 }
 
-/// MADT: GICC (0x0b: CPU ごと。PMU の割り込みも)、GICD (0x0c)、GICR (0x0e)
+/// MADT: GICC (0x0b: CPU ごと。PMU の割り込みも)、GICD (0x0c)、GIC MSI Frame (0x0d)、GICR (0x0e)、GIC ITS (0x0f)
 fn madt(i: &mut Info, t: &[u8]) {
     let mut o = 44;
     while o + 2 <= t.len() {
@@ -214,6 +217,8 @@ fn madt(i: &mut Info, t: &[u8]) {
                     i.msi_spis = Some((u16_at(e, 22) as u32, u16_at(e, 20) as u32));
                 }
             }
+            // GIC ITS (20 バイト): ITS の ID (4)、番地 (8)。はじめのものだけ
+            0x0f if len >= 20 && i.its == 0 => i.its = u64_at(e, 8),
             _ => {}
         }
         o += len;
@@ -588,6 +593,7 @@ pub fn reg_of(compatible: &str, idx: usize) -> Option<(u64, u64)> {
         ("arm,cortex-a15-gic" | "arm,gic-400", 1) if i.gicc != 0 && i.gic_version < 3 => return Some((i.gicc, 0x2000)),
         ("arm,pl011", 0) if i.uart != 0 => return Some((i.uart, 0x1000)),
         ("arm,gic-v2m-frame", 0) if i.msi_frame != 0 => return Some((i.msi_frame, 0x1000)),
+        ("arm,gic-v3-its", 0) if i.its != 0 => return Some((i.its, 0x2_0000)),
         _ => {}
     }
     let hid = hid_of(compatible)?;

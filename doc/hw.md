@@ -79,13 +79,17 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (Linux の virtio_pci_modern.c) で、modern と transitional の装置のどちらも。割り込みは MSI-X があればそれで (下の
   MSI-X)、なければ INTx で DTB の interrupt-map か ACPI の _PRT を引く。INTx の線は装置どうしで分けあう (irq.rs の
   request は同じ番号にちがう handler を並べて置ける: IRQF_SHARED)。探すのは virtio-mmio の口が先、そのあと PCI
-- MSI-X (kernel/src/pci.rs の msix と irq.rs の GICv2m): GICv2 の MSI の口 (DTB の arm,gic-v2m-frame か MADT の GIC MSI
-  Frame。QEMU の virt は SPI 80〜143) から SPI をとり、PCI の装置の MSI-X の表に書いて、INTx を止める (Linux の
-  irq-gic-v2m.c と msix_capability_init)。NVMe は口 0 を admin のキュー、1 を I/O のキュー (Linux の nvme0q0 と
-  nvme0q1)、virtio-pci は口 0 を設定の変化、1 をすべてのキュー (Linux の vp_find_vqs_msix の口を分けあう形)、xHCI は
-  口 0 を割り込みの口 0 に。/sys の装置の下に msi_irqs/ (番号のファイルで中身は msix。番号は aios の INTID で、
-  Linux は virq)。起動の引数 pci=nomsi なら INTx のまま (Linux と同じ)。まだ: MSI (MSI-X でないもの)、GICv3 の
-  ITS (GICv3 の機械は INTx のまま)、キューごとの口 (Linux は virtio のキューごと、NVMe は CPU ごと)
+- MSI-X (kernel/src/pci.rs の msix と irq.rs の msi_alloc): MSI の口から割り込みをとり、PCI の装置の MSI-X の表に
+  書いて、INTx を止める (Linux の msix_capability_init)。MSI の口は GICv2 なら GICv2m (DTB の arm,gic-v2m-frame か
+  MADT の GIC MSI Frame。QEMU の virt は SPI 80〜143。Linux の irq-gic-v2m.c)、GICv3 なら ITS (DTB の
+  arm,gic-v3-its か MADT の GIC ITS。Linux の irq-gic-v3-its.c): LPI の設定の表と来ている印の表を cpu0 の
+  redistributor に、装置の表と collection の表と命令の列を ITS に置き、装置ごとに ITT (MAPD) と EventID から LPI
+  (8192 から。MAPTI) を。DeviceID は PCI の Requester ID のまま (QEMU の msi-map と IORT は同じ番号へ写す)。NVMe は
+  口 0 を admin のキュー、1 を I/O のキュー (Linux の nvme0q0 と nvme0q1)、virtio-pci は口 0 を設定の変化、1 を
+  すべてのキュー (Linux の vp_find_vqs_msix の口を分けあう形)、xHCI は口 0 を割り込みの口 0 に。/sys の装置の下に
+  msi_irqs/ (番号のファイルで中身は msix。番号は aios の INTID で、Linux は virq)。LPI の数は /proc/stat の intr の
+  みなの数にだけ入る。起動の引数 pci=nomsi なら INTx のまま (Linux と同じ)。まだ: MSI (MSI-X でないもの)、キュー
+  ごとの口 (Linux は virtio のキューごと、NVMe は CPU ごと)、DTB の msi-map と ACPI の IORT の写しかた
 - virtio のバスの /sys (kernel/src/sysfs.rs、Linux の drivers/virtio/virtio.c): はじめに見るときに装置をみなバスにのせて
   (virtio::register: virtio-mmio の口が先、そのあと PCI。リセットして ACKNOWLEDGE)、Linux と同じ virtioN の番号に。
   virtioN は virtio-mmio の platform の装置 (/sys/devices/platform/ADDR.virtio_mmio。ACPI で起こしたなら Linux と同じ

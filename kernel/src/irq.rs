@@ -3,8 +3,9 @@
 //   GICv3 (qemu virt,gic-version=3。Mac の Hypervisor (HVF) で動かすときはこちら):
 //         distributor と CPU ごとの redistributor はメモリ、CPU インターフェースはシステムレジスタ (ICC_*)
 //   BCM2836 (ラズパイ2/3): コアごとの local intc (タイマなど) + ARM control の IC (周辺機器)
-//   GICv2m (qemu virt の GICv2 の MSI の口): PCI の MSI-X の書きこみを SPI にする (msi_alloc。Linux の irq-gic-v2m.c)。
-//         GICv3 の ITS はまだ (MSI-X の装置も INTx のまま)
+//   GICv2m (qemu virt の GICv2 の MSI の口): PCI の MSI-X の書きこみを SPI にする (msi_alloc。Linux の irq-gic-v2m.c)
+//   GICv3 の ITS (qemu virt,gic-version=3 の MSI の口): PCI の MSI-X の書きこみを LPI (8192 から) にする
+//         (msi_alloc。Linux の irq-gic-v3-its.c)
 //
 // 割り込みの番号はこのカーネルの中では GIC の INTID に合わせる:
 //   タイマ (EL1 仮想タイマ) = 27、GIC の SPI n = 32 + n
@@ -12,7 +13,7 @@
 // タイマは CPU ごと (GIC の PPI は CPU ごとにある。BCM2836 はコアごとのレジスタ)。
 // 機器の割り込みはすべて cpu0 に届ける。
 use crate::dtb;
-use crate::memlayout::p2v;
+use crate::memlayout::{PGSIZE, p2v};
 use crate::mmio;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -20,13 +21,24 @@ pub const SPURIOUS: u32 = 1023;
 
 /// 割りこみの番号 (GIC の INTID、0〜1019) ごとに来た数 (/proc/stat の intr。Linux の kstat_irqs)
 pub static COUNTS: [core::sync::atomic::AtomicU64; SPURIOUS as usize] = [const { core::sync::atomic::AtomicU64::new(0) }; SPURIOUS as usize];
+/// LPI (LPI_BASE から NR_LPI 個) ごとに来た数
+pub static LPI_COUNTS: [core::sync::atomic::AtomicU64; NR_LPI] = [const { core::sync::atomic::AtomicU64::new(0) }; NR_LPI];
 
 /// claim の答えを数える (SPURIOUS は数えない)
 // [lockless]
 pub fn count(raw: u32) {
-    if let Some(c) = COUNTS.get((raw & 0x3ff) as usize) {
+    let id = id(raw);
+    let c = if id >= LPI_BASE { LPI_COUNTS.get((id - LPI_BASE) as usize) } else { COUNTS.get(id as usize) };
+    if let Some(c) = c {
         c.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// claim の答えの割り込みの番号 (GICv2 の SGI は 10..12 ビットに送り元の CPU があるので落とす。GICv3 の LPI は
+/// LPI_BASE からのまま)
+// [lockless]
+pub fn id(raw: u32) -> u32 {
+    if raw >= LPI_BASE { raw } else { raw & 0x3ff }
 }
 pub const TIMER: u32 = 27;
 /// CPU から CPU への割り込み (GIC の SGI 0、BCM2836 のメールボックス 0)
@@ -211,6 +223,7 @@ pub fn init() {
             }
             gic3_cpu(r);
             println!("irq: gicv3");
+            its_init(d, r);
         }
         Ctrl::Bcm { .. } => {
             println!("irq: bcm2836 local intc + bcm2835 armctrl");
@@ -245,12 +258,21 @@ fn v2m_init() {
     println!("irq: gicv2m [mem {:#010x}-{:#010x}], SPI[{}:{}]", pa, pa + 0xfff, base, base + num - 1);
 }
 
-/// MSI の割り込みを n 個つづけてとる (Linux の gicv2m_irq_domain_alloc): 装置が書く番地 (MSI_SETSPI_NS の物理の番地) と
-/// はじめの INTID (k 番目の口は + k で、書く値も INTID)。SPI は edge にする (1 回の書きこみが 1 つの割り込み)。
-/// GICv2m がないか足りなければ None
-pub fn msi_alloc(n: u32) -> Option<(u64, u32)> {
+/// MSI の割り込みを n 個つづけてとる (Linux の MSI の irq domain の alloc): 答えは装置が書く番地 (物理)、はじめの
+/// 書く値、はじめの INTID (k 番目の口は値 + k、INTID + k)。GICv2m (v2m_alloc) か ITS (its_alloc)。dev は装置の
+/// DeviceID (PCI の Requester ID: ITS だけが使う)。MSI の口がないか足りなければ None
+pub fn msi_alloc(dev: u32, n: u32) -> Option<(u64, u32, u32)> {
+    match ctrl() {
+        Ctrl::Gic { d, .. } => v2m_alloc(d, n).map(|(a, first)| (a, first, first)),
+        Ctrl::Gic3 { .. } => its_alloc(dev, n),
+        Ctrl::Bcm { .. } => None,
+    }
+}
+
+/// GICv2m の SPI を n 個 (Linux の gicv2m_irq_domain_alloc): MSI_SETSPI_NS の物理の番地と、はじめの INTID (書く値も
+/// INTID)。SPI は edge にする (1 回の書きこみが 1 つの割り込み)
+fn v2m_alloc(d: usize, n: u32) -> Option<(u64, u32)> {
     let (pa, base, num) = V2M.val();
-    let Ctrl::Gic { d, .. } = ctrl() else { return None };
     if pa == 0 || n == 0 {
         return None;
     }
@@ -267,6 +289,195 @@ pub fn msi_alloc(n: u32) -> Option<(u64, u32)> {
         wr(r, rd(r) | 2 << ((id % 16) * 2));
     }
     Some((pa + V2M_MSI_SETSPI_NS as u64, first))
+}
+
+// ---- GICv3 の ITS ----
+
+const GICD_TYPER: usize = 0x004;
+const GICR_CTLR: usize = 0x000;
+const GICR_PROPBASER: usize = 0x070;
+const GICR_PENDBASER: usize = 0x078;
+const GITS_CTLR: usize = 0x000;
+const GITS_TYPER: usize = 0x008;
+const GITS_CBASER: usize = 0x080;
+const GITS_CWRITER: usize = 0x088;
+const GITS_CREADR: usize = 0x090;
+const GITS_BASER: usize = 0x100;
+/// 装置が MSI を書く口 (ITS の 2 つめの 64 KiB の 0x40。書く値は EventID)
+const GITS_TRANSLATER: u64 = 0x1_0040;
+/// LPI のはじめの INTID
+pub const LPI_BASE: u32 = 8192;
+/// LPI の INTID のビット数 (14: 16383 まで。QEMU が受ける一番小さいもの)
+const LPI_BITS: u32 = 14;
+/// わりあてる LPI の数 (LPI_BASE から)
+pub const NR_LPI: usize = 128;
+/// 表のキャッシュの形: Inner Shareable と、Read/Write-allocate の write-back (Linux の GIC_BASER_CACHE_RaWaWb)
+const BASER_SHAREABLE: u64 = 1 << 10;
+const BASER_RAWAWB: u64 = 7;
+/// LPI の設定の表の 1 バイト: 優先度 0 (ほかの割り込みと同じ)、group 1 (RES1)、有効
+const LPI_PROP_ENABLED: u8 = (1 << 1) | 1;
+/// 装置の表に置く DeviceID の数 (PCI のバス 0 から 31 の Requester ID)
+const ITS_DEVS: u64 = 8192;
+/// 命令の列の大きさ (32 バイトの命令が 128)
+const ITS_CMDQ: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct Its {
+    /// ITS のレジスタ (仮想) と物理の番地 (0 はなし)
+    va: usize,
+    pa: u64,
+    /// 命令の列 (仮想)
+    cmdq: usize,
+    /// MAPC と SYNC の宛先の redistributor (GITS_TYPER.PTA なら物理の番地、でなければ processor number << 16)
+    target: u64,
+    /// ITT の 1 つの大きさ (バイト)
+    ite: usize,
+    /// LPI の設定の表 (仮想。LPI_BASE から 1 つ 1 バイト)
+    prop: usize,
+}
+static ITS: crate::cell::Early<Its> = crate::cell::Early::new(Its { va: 0, pa: 0, cmdq: 0, target: 0, ite: 0, prop: 0 });
+/// LPI のうち、わりあてた数
+static LPI_USED: AtomicU32 = AtomicU32::new(0);
+/// ITS の命令の列を書く人
+static ITS_CMD: crate::spinlock::SpinLock<()> = crate::spinlock::SpinLock::new(());
+
+/// ITS の表: 0 にした続いたページ (返さない)。物理の番地が align にそろわなければ None。答えは (仮想, 物理)
+fn its_table(bytes: usize, align: usize) -> Option<(usize, u64)> {
+    let n = bytes.max(align).next_power_of_two();
+    let p = crate::kalloc::take_contiguous(n)?;
+    let pa = crate::memlayout::v2p(p as usize);
+    if pa % align != 0 {
+        return None;
+    }
+    unsafe { core::ptr::write_bytes(p, 0, n) };
+    Some((p as usize, pa as u64))
+}
+
+/// GICv3 の ITS (DTB の arm,gic-v3-its か MADT の GIC ITS) を起こす (Linux の its_probe_one と its_cpu_init_lpis):
+/// LPI の設定の表と来ている印の表を cpu0 の redistributor に置いて LPI を受け、ITS に装置の表、collection の表、
+/// 命令の列を置いて、collection 0 を cpu0 へ (MAPC)。機器の割り込みはみな cpu0 なので、ほかの CPU の
+/// redistributor の LPI は使わない
+fn its_init(d: usize, r: usize) {
+    let Some((pa, _)) = dtb::reg_of("arm,gic-v3-its", 0) else { return };
+    let rd_ = my_redist(r);
+    let rtyper = mmio::r64(rd_ + GICR_TYPER);
+    let dtyper = rd(d + GICD_TYPER);
+    // LPI があり (GICD_TYPER.LPIS)、この redistributor が受けられ (GICR_TYPER.PLPIS)、まだ LPI を入れていない
+    if dtyper & (1 << 17) == 0 || rtyper & 1 == 0 || (dtyper >> 19 & 0x1f) + 1 < LPI_BITS || rd(rd_ + GICR_CTLR) & 1 != 0 {
+        println!("irq: its at {:#x}: no LPIs", pa);
+        return;
+    }
+    let va = p2v(pa as usize);
+    let typer = mmio::r64(va + GITS_TYPER);
+    let devbits = (typer >> 13 & 0x1f) + 1;
+    // 設定の表は LPI ごとに 1 バイト、来ている印の表は INTID ごとに 1 ビット (64 KiB にそろえる)
+    let (Some(prop), Some(pend), Some(cmdq)) =
+        (its_table((1 << LPI_BITS) - LPI_BASE as usize, PGSIZE), its_table((1 << LPI_BITS) / 8, 0x1_0000), its_table(ITS_CMDQ, PGSIZE))
+    else {
+        println!("irq: its: no memory for the tables");
+        return;
+    };
+    // 装置の表 (種類 1) と collection の表 (種類 4: collection 0 だけ)。4 KiB のページで平らに
+    for n in 0..8 {
+        let b = va + GITS_BASER + n * 8;
+        let v = mmio::r64(b);
+        let esz = (v >> 48 & 0x1f) + 1;
+        let entries = match v >> 56 & 7 {
+            1 => ITS_DEVS.min(1 << devbits),
+            4 => 1,
+            _ => continue,
+        };
+        let bytes = ((entries * esz) as usize).next_multiple_of(PGSIZE);
+        let Some((_, t)) = its_table(bytes, PGSIZE) else {
+            println!("irq: its: no memory for the tables");
+            return;
+        };
+        mmio::w64(b, 1 << 63 | BASER_RAWAWB << 59 | (v & (0xff << 48)) | t | BASER_SHAREABLE | (bytes / PGSIZE - 1) as u64);
+        // 4 KiB のページを受けなければ (Page_Size が残らない) あきらめる
+        if mmio::r64(b) & (1 << 63 | 3 << 8) != 1 << 63 {
+            println!("irq: its: BASER{} does not take 4K pages", n);
+            mmio::w64(b, 0);
+            return;
+        }
+    }
+    unsafe { core::arch::asm!("dsb ishst") };
+    mmio::w64(va + GITS_CBASER, 1 << 63 | BASER_RAWAWB << 59 | cmdq.1 | BASER_SHAREABLE);
+    mmio::w64(va + GITS_CWRITER, 0);
+    wr(va + GITS_CTLR, 1);
+    // cpu0 の redistributor で LPI を受ける
+    mmio::w64(rd_ + GICR_PROPBASER, prop.1 | BASER_SHAREABLE | BASER_RAWAWB << 7 | (LPI_BITS - 1) as u64);
+    mmio::w64(rd_ + GICR_PENDBASER, pend.1 | 1 << 62 | BASER_SHAREABLE | BASER_RAWAWB << 7);
+    wr(rd_ + GICR_CTLR, rd(rd_ + GICR_CTLR) | 1);
+    let target = if typer & (1 << 19) != 0 { crate::memlayout::v2p(rd_) as u64 } else { (rtyper >> 8 & 0xffff) << 16 };
+    let ite = (typer >> 4 & 0xf) as usize + 1;
+    ITS.set(Its { va, pa, cmdq: cmdq.0, target, ite, prop: prop.0 });
+    // MAPC: collection 0 を cpu0 へ。SYNC
+    its_cmd(&[[0x09, 0, 1 << 63 | target, 0], [0x05, 0, target, 0]]);
+    println!("irq: its [mem {:#010x}-{:#010x}], LPI[{}:{}]", pa, pa + 0x1_ffff, LPI_BASE, LPI_BASE as usize + NR_LPI - 1);
+}
+
+/// ITS に命令を書いて、みな終わるまで待つ (Linux の its_send_single_command。命令は 32 バイト: 64 ビットが 4 つ)
+fn its_cmd(cmds: &[[u64; 4]]) {
+    let its = ITS.val();
+    let _g = ITS_CMD.lock();
+    let mut w = mmio::r64(its.va + GITS_CWRITER) as usize & (ITS_CMDQ - 32);
+    for c in cmds {
+        for (k, x) in c.iter().enumerate() {
+            unsafe { ((its.cmdq + w + k * 8) as *mut u64).write_volatile(*x) };
+        }
+        w = (w + 32) % ITS_CMDQ;
+    }
+    unsafe { core::arch::asm!("dsb ishst") };
+    mmio::w64(its.va + GITS_CWRITER, w as u64);
+    for _ in 0..1_000_000 {
+        if mmio::r64(its.va + GITS_CREADR) as usize & (ITS_CMDQ - 32) == w {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    println!("irq: its: commands stalled (CREADR {:#x}, CWRITER {:#x})", mmio::r64(its.va + GITS_CREADR), w);
+}
+
+/// ITS の LPI を n 個 (Linux の its_irq_domain_alloc): 装置 dev に ITT を置き (MAPD)、EventID 0..n を LPI に (MAPTI)。
+/// 答えは GITS_TRANSLATER の物理の番地、はじめの書く値 (EventID 0)、はじめの INTID。LPI は enable で有効に
+fn its_alloc(dev: u32, n: u32) -> Option<(u64, u32, u32)> {
+    let its = ITS.val();
+    // 命令は MAPD、MAPTI が n、SYNC (命令の列の 128 より少なく)
+    const MAX: usize = 32;
+    if its.va == 0 || n == 0 || n as usize > MAX || dev as u64 >= ITS_DEVS {
+        return None;
+    }
+    // ITT: EventID の数 (2 から、2 のべき) の分。256 バイトにそろえる (ページで)
+    let events = n.next_power_of_two().max(2);
+    if events as usize * its.ite > PGSIZE {
+        return None;
+    }
+    let g = REQUEST.lock();
+    let used = LPI_USED.load(Ordering::Relaxed);
+    if used + n > NR_LPI as u32 {
+        return None;
+    }
+    LPI_USED.store(used + n, Ordering::Relaxed);
+    drop(g);
+    let itt = crate::kalloc::alloc()?;
+    let first = LPI_BASE + used;
+    let mut cmds = [[0u64; 4]; MAX + 2];
+    cmds[0] = [0x08 | (dev as u64) << 32, (events.trailing_zeros() - 1) as u64, 1 << 63 | crate::memlayout::v2p(itt as usize) as u64, 0];
+    for k in 0..n as usize {
+        cmds[1 + k] = [0x0a | (dev as u64) << 32, k as u64 | ((first as u64 + k as u64) << 32), 0, 0];
+    }
+    cmds[1 + n as usize] = [0x05, 0, its.target, 0];
+    its_cmd(&cmds[..n as usize + 2]);
+    Some((its.pa + GITS_TRANSLATER, 0, first))
+}
+
+/// LPI id を有効に: 設定の表に書き、ITS に読みなおさせる (INVALL と SYNC)
+fn its_enable(id: u32) {
+    let its = ITS.val();
+    let Some(i) = id.checked_sub(LPI_BASE).filter(|&i| its.prop != 0 && (i as usize) < NR_LPI) else { return };
+    unsafe { ((its.prop + i as usize) as *mut u8).write_volatile(LPI_PROP_ENABLED) };
+    unsafe { core::arch::asm!("dsb ishst") };
+    its_cmd(&[[0x0d, 0, 0, 0], [0x05, 0, its.target, 0]]);
 }
 
 /// DTB の interrupts (その機器のもの) をこのカーネルの番号に
@@ -359,6 +570,7 @@ pub fn enable(id: u32) {
             }
             wr(d + GICD_ISENABLER + (i / 32) * 4, 1 << (i % 32));
         }
+        Ctrl::Gic3 { .. } if id >= LPI_BASE => its_enable(id),
         Ctrl::Gic3 { d, r } => {
             let i = id as usize;
             if i < 32 {
@@ -391,7 +603,7 @@ pub fn enable(id: u32) {
     }
 }
 
-/// いま来ている割り込み。番号は & 0x3ff (なければ SPURIOUS)。complete にはこの値のまま渡す
+/// いま来ている割り込み。番号は id で (なければ SPURIOUS)。complete にはこの値のまま渡す
 /// (GIC の SGI は送り元の CPU の番号も入っていて、EOIR にもそれが要る)
 pub fn claim() -> u32 {
     match ctrl() {
