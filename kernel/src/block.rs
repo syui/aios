@@ -736,6 +736,20 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
     Ok(())
 }
 
+/// root の区画の sector から count セクタを捨てる (ext4 の FITRIM。空きのブロックだけなので、使っているかは見ない)。
+/// 捨てられるのは virtio-blk だけ (ほかは EOPNOTSUPP)
+pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
+    let p = root();
+    if sector.saturating_add(count) > p.len {
+        return Err(-5);
+    }
+    let _p = crate::prof::span("block:discard");
+    match dev() {
+        Ok(Dev::Virtio) => virtio_blk::discard(p.start + sector, count, false, false),
+        _ => Err(-95),
+    }
+}
+
 /// 根のディスクに書きこみのキャッシュがあるか (書いたものは flush までディスクにないかもしれない)
 pub fn write_cache() -> bool {
     match dev() {

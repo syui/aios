@@ -653,6 +653,20 @@ impl Ranges {
 
 /// ブロックの読み書き。1 ブロックを 1 ページに入れて覚えておく
 impl Cache {
+    /// 放したことがコミットされた (wb なら freed_wb、でなければ freed): そのグループには捨てていない空きができたので、
+    /// FITRIM でまた見る (Linux の ext4_free_data_in_buddy の EXT4_MB_GRP_CLEAR_TRIMMED)
+    fn untrim(&mut self, wb: bool, first: u64, bpg: u32) {
+        if self.trimmed.is_empty() {
+            return;
+        }
+        let r = if wb { &self.freed_wb } else { &self.freed };
+        for (&s, &e) in r.0.iter() {
+            for g in (s - first) / bpg as u64..=(e - 1 - first) / bpg as u64 {
+                self.trimmed.remove(&(g as u32));
+            }
+        }
+    }
+
     /// 書いていないもの (メタデータもファイルの中身も) でなく、だれも写していない (参照がこの表だけ: ページキャッシュや
     /// mmap の写しが見ているページは、捨てると別のページを読みこんで食いちがう) いちばん古いブロックを 1 つ捨てる。
     /// 捨てられないものは後ろへ回す (また古くなったら見る)。64 こ見て捨てられなければあきらめる (表は上限をこえて
@@ -858,6 +872,11 @@ struct Cache {
     freed: Ranges,
     /// 眠って書く書き出しがいまコミットしている、その写しの前に放したブロック (書き終わったら取れる)
     freed_wb: Ranges,
+    /// FITRIM で空きをみな捨てたグループ (Linux の EXT4_MB_GRP_WAS_TRIMMED)。放したことがコミットされたら外す (untrim)
+    trimmed: BTreeSet<u32>,
+    /// 前の FITRIM の minlen (ブロック。Linux の s_last_trim_minblks): これより小さい minlen なら、捨てたグループも
+    /// また見る
+    last_trim_min: u64,
 }
 
 /// inode とブロックを取る・返すときに書きかえたもの (書き出しで、チェックサムを直して書く)。ALLOC で守る
@@ -1426,6 +1445,8 @@ impl ExtFs {
                 skipped_flushes: 0,
                 freed: Ranges::default(),
                 freed_wb: Ranges::default(),
+                trimmed: BTreeSet::new(),
+                last_trim_min: 0,
             }),
             journal: Shared::new(None),
             sb_disk: Shared::new(None),
@@ -2154,9 +2175,9 @@ impl ExtFs {
         !self.sparse_super || g <= 1 || is_power_of(g, 3) || is_power_of(g, 5) || is_power_of(g, 7)
     }
 
-    /// 未初期化 (BLOCK_UNINIT) のグループのブロックビットマップを作る
+    /// 未初期化 (BLOCK_UNINIT) のグループのブロックビットマップの中身 (書かない。Linux の ext4_init_block_bitmap)
     // [lockless]
-    fn init_block_bitmap(&self, g: u32) -> Result<(), i64> {
+    fn uninit_bitmap(&self, g: u32) -> Vec<u8> {
         let start = self.group_start(g);
         let n = self.blocks_in_group(g);
         let mut used: Vec<u64> = vec![];
@@ -2172,19 +2193,23 @@ impl ExtFs {
             let t = self.inode_table(h);
             used.extend(t..t + itb);
         }
-        let bm = self.block_bitmap(g);
-        let bsize = self.bsize;
-        self.modify_block(bm, |d| {
-            d.fill(0);
-            for b in used.into_iter().filter(|&b| b >= start && b < start + n as u64) {
-                let bit = (b - start) as usize;
-                d[bit / 8] |= 1 << (bit % 8);
-            }
-            // グループに無いブロックの分は使用中にしておく
-            for bit in n as usize..bsize * 8 {
-                d[bit / 8] |= 1 << (bit % 8);
-            }
-        })?;
+        let mut d = vec![0u8; self.bsize];
+        for b in used.into_iter().filter(|&b| b >= start && b < start + n as u64) {
+            let bit = (b - start) as usize;
+            d[bit / 8] |= 1 << (bit % 8);
+        }
+        // グループに無いブロックの分は使用中にしておく
+        for bit in n as usize..self.bsize * 8 {
+            d[bit / 8] |= 1 << (bit % 8);
+        }
+        d
+    }
+
+    /// 未初期化 (BLOCK_UNINIT) のグループのブロックビットマップを作る
+    // [lockless]
+    fn init_block_bitmap(&self, g: u32) -> Result<(), i64> {
+        let bits = self.uninit_bitmap(g);
+        self.modify_block(self.block_bitmap(g), |d| d.copy_from_slice(&bits))?;
         self.gd_clear_flag(g, BG_BLOCK_UNINIT);
         self.adirty.borrow_mut().bb.insert(g);
         Ok(())
@@ -2537,6 +2562,89 @@ impl ExtFs {
         // 放したことがコミットされるまで、また取らない (alloc_block)
         c.freed.insert(b);
         Ok(())
+    }
+
+    /// FITRIM (Linux の ext4_trim_fs): start から len バイトのうち、空いていて minlen バイト以上つづくところを
+    /// ディスクで捨てる。捨てたブロックの数を返す。空きをみな見たグループは、そこで放したことがコミットされる
+    /// まで (Cache::untrim)、前より小さい minlen でなければまた見ない (Linux の EXT4_MB_GRP_WAS_TRIMMED)
+    fn trim(&self, start: u64, len: u64, minlen: u64) -> Result<u64, i64> {
+        let (bs, bpg, max) = (self.bsize as u64, self.bpg as u64, self.blocks_count());
+        let mut s = start / bs;
+        let mut min = minlen / bs;
+        if min > bpg || s >= max || len < bs {
+            return Err(-EINVAL);
+        }
+        // 捨てる大きさの単位より小さくは捨てない
+        let gran = crate::block::limits(&crate::block::root()).discard_gran as u64;
+        if minlen < gran {
+            min = gran / bs;
+            if min > bpg {
+                return Ok(0);
+            }
+        }
+        let end = (s.saturating_add(len / bs) - 1).min(max - 1);
+        if end <= self.first_data_block {
+            return Ok(0);
+        }
+        s = s.max(self.first_data_block);
+        let (g0, mut first) = ((s - self.first_data_block) / bpg, (s - self.first_data_block) % bpg);
+        let (g1, last) = ((end - self.first_data_block) / bpg, (end - self.first_data_block) % bpg);
+        let mut trimmed = 0;
+        for g in g0 as u32..=g1 as u32 {
+            let to = if g as u64 == g1 { last } else { bpg - 1 };
+            // 放したことがまだコミットされていないブロックは使っているもの (Linux の buddy にまだ戻っていない)
+            let held = self.held_in(self.group_start(g), self.blocks_in_group(g));
+            let free = (self.gd_cnt(g, 0xc, 0x2c) as u64).saturating_sub(held.iter().map(|&(a, b)| (b - a) as u64).sum());
+            let seen = {
+                let c = self.cache.borrow();
+                c.trimmed.contains(&g) && min >= c.last_trim_min
+            };
+            if free >= min && !seen {
+                trimmed += self.trim_group(g, first as u32, to as u32, min, free, &held)?;
+            }
+            first = 0;
+        }
+        self.cache.borrow_mut().last_trim_min = min;
+        Ok(trimmed)
+    }
+
+    /// trim のグループ g の first から to (ビット、両はし入る) の空きを捨てる (Linux の ext4_try_to_trim_range: 空きの
+    /// つづきは to をこえてグループの終わりまで捨てる。ディスクが捨てられなければ、そのグループはそこまで)
+    fn trim_group(&self, g: u32, first: u32, to: u32, min: u64, free: u64, held: &[(u32, u32)]) -> Result<u64, i64> {
+        let (gs, n) = (self.group_start(g), self.blocks_in_group(g));
+        let last = n - 1;
+        let mut d = if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 { self.uninit_bitmap(g) } else { self.with_block(self.block_bitmap(g), |d| d.to_vec())? };
+        for &(a, b) in held {
+            for bit in a..b {
+                d[(bit / 8) as usize] |= 1 << (bit % 8);
+            }
+        }
+        let spb = (self.bsize / crate::block::SECTOR) as u64;
+        let mut all = first == 0 && to >= last;
+        let (mut start, mut count, mut seen) = (first, 0u64, 0u64);
+        while start <= to {
+            let Some(s) = first_zero(&d, start, to + 1) else { break };
+            let next = first_one(&d, s, n);
+            if first == 0 && next >= last {
+                all = true;
+            }
+            let run = (next - s) as u64;
+            if run >= min {
+                match crate::block::discard_root((gs + s as u64) * spb, run * spb) {
+                    Err(e) if e != -EOPNOTSUPP => return Ok(count),
+                    _ => count += run,
+                }
+            }
+            seen += run;
+            start = next + 1;
+            if free.saturating_sub(seen) < min {
+                break;
+            }
+        }
+        if all {
+            self.cache.borrow_mut().trimmed.insert(g);
+        }
+        Ok(count)
     }
 
     fn alloc_inode(&self, goal_group: u32, dir: bool) -> Result<u32, i64> {
@@ -3064,7 +3172,9 @@ impl ExtFs {
         }
         let meta: Vec<u64> = self.cache.borrow().dirty.iter().copied().collect();
         if meta.is_empty() {
-            self.cache.borrow_mut().freed.clear();
+            let mut c = self.cache.borrow_mut();
+            c.untrim(false, self.first_data_block, self.bpg);
+            c.freed.clear();
             return Ok(());
         }
         self.flush_meta(&meta)?;
@@ -3074,6 +3184,7 @@ impl ExtFs {
         }
         c.written_meta += meta.len() as u64;
         // 放したことはディスクに行った: また取ってよい
+        c.untrim(false, self.first_data_block, self.bpg);
         c.freed.clear();
         Ok(())
     }
@@ -3179,6 +3290,7 @@ impl ExtFs {
                 if !meta.is_empty() {
                     c.commits += 1;
                 }
+                c.untrim(true, self.first_data_block, self.bpg);
                 c.freed_wb.clear();
             } else {
                 // コミットできなかった: 放したものは次の書き出しまで取らない
@@ -6515,6 +6627,36 @@ impl Inode for ExtInode {
     fn guard_flags(&self) -> u32 {
         let _e = fs_lock();
         self.fs.inode_flags(self.ino) & (IMMUTABLE_FL | APPEND_FL)
+    }
+
+    /// FITRIM (Linux の ext4_ioctl: CAP_SYS_ADMIN、捨てられないディスクは EOPNOTSUPP。struct fstrim_range の len に
+    /// 捨てたバイト数を返す)。ほかの ioctl は vfs へ
+    fn ioctl(&self, cmd: u64, arg: usize) -> Option<Result<i64, i64>> {
+        const FITRIM: u64 = 0xc018_5879;
+        const EFAULT: i64 = 14;
+        if cmd != FITRIM {
+            return None;
+        }
+        if !crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN) {
+            return Some(Err(-EPERM));
+        }
+        if crate::block::limits(&crate::block::root()).discard_max == 0 {
+            return Some(Err(-EOPNOTSUPP));
+        }
+        let pt = crate::proc::current().pt();
+        let mut b = [0u8; 24];
+        if pt.copy_in(&mut b, arg).is_none() {
+            return Some(Err(-EFAULT));
+        }
+        let at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let r = {
+            let _e = fs_lock();
+            self.fs.trim(at(0), at(8), at(16))
+        };
+        Some(r.and_then(|n| {
+            b[8..16].copy_from_slice(&(n * self.fs.bsize as u64).to_le_bytes());
+            pt.copy_out(arg, &b).ok_or(-EFAULT).map(|_| 0)
+        }))
     }
 
     /// Linux の ext4_fileattr_get: 見える印 (ふつうのファイルは PROJINHERIT を落とす)。ふつうのファイルとディレクトリだけ

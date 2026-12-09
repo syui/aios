@@ -119,6 +119,17 @@ test/fchroot.c は root で Linux と 8 行同じ。
   から手もとへ。待つのは SPLICE_F_NONBLOCK がないときだけで、fd の O_NONBLOCK は見ない。入れるのはそのときの写し (aios が
   えらんだちがい vmsplice-snapshot)。test/vmsplice.c は Linux と 23 行同じ
 
+### fstrim (FITRIM)
+
+ext4 の FITRIM (Linux の ext4_trim_fs): ファイルシステムのどのファイルの口からでも、struct fstrim_range の
+start から len バイトのうち、空いていて minlen バイト以上つづくところをディスクで捨てる (block::discard_root。
+virtio-blk の DISCARD)。CAP_SYS_ADMIN がなければ EPERM、捨てられないディスクは EOPNOTSUPP、len がブロックより
+小さい、start が終わりをこえる、minlen がグループより大きければ EINVAL (len は書き戻さない)。minlen は捨てる単位
+(discard_granularity) より小さくしない。len に捨てたバイト数を返す。放したことがまだコミットされていないブロックは
+使っているものとみる (Linux の buddy と同じ)。空きをみな見たグループは覚えておき、そこで放したことがコミットされる
+まで (Cache::untrim)、前より小さい minlen でなければまた見ない (Linux の EXT4_MB_GRP_WAS_TRIMMED と
+s_last_trim_minblks)。tmpfs は ENOTTY。test/fstrim.c は root で Linux と 13 行同じ
+
 ## 知らせとリース
 
 ### リースと delegation
