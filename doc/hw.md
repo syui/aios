@@ -87,8 +87,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   リンク (モジュールの virtio_gpu、virtio_input、virtio_snd は読みこんだときだけ)。つないでいるほうのドライバも Linux と
   同じ名前で: /sys/bus/platform/drivers の virtio-mmio と pci-host-generic、/sys/bus/pci/drivers の virtio-pci、nvme、
   xhci_hcd (xHCI は modprobe usbhid のあと)。画面の DRM の card0 は virtioN/drm の下。ディスクは virtioN/block/vda (区画は
-  その中の vda1 など) で、/sys/block/vda、/sys/class/block/NAME、/sys/dev/block/MA:MI はそこへのリンク。ネットの eth0 は
-  virtioN/net/eth0、lo は /sys/devices/virtual/net/lo で、/sys/class/net/NAME はそこへのリンク (virtio でも NVMe でも
+  その中の vda1 など) で、/sys/block/vda、/sys/class/block/NAME、/sys/dev/block/MA:MI はそこへのリンク。ディスクの
+  bdi は /sys/devices/virtual/bdi/MA:MI (max_bytes、max_ratio、read_ahead_kb など。中の bdi と /sys/class/bdi は
+  そこへのリンク。足したディスクの sdX も)。ネットの eth0 は virtioN/net/eth0、lo は /sys/devices/virtual/net/lo で、
+  /sys/class/net/NAME はそこへのリンク (virtio でも NVMe でも
   ないディスク (SD) はいままでどおり /sys/block にじかに、eth0 は /sys/devices/virtual/net の下に)。virtio-input は
   virtioN/input/inputN (name、phys、uniq、modalias、properties、uevent、id/、capabilities/ は Linux の input_dev と同じ
   形と値。inhibited に 1 を書くとイベントを捨てる) とその下の eventN (dev、uevent) で、/sys/class/input/{inputN,eventN}
@@ -110,8 +112,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features (aios の
   ドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、USB の authorized、remove、
   bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、HID の group はいつも 0001、platform の装置の
-  of_node と firmware_node (/sys/firmware/devicetree と /sys/devices/LNXSYSTM:00 がない)、ディスクの mq/ と bdi、
-  ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、NVMe の admin_timeout、io_timeout、
+  of_node と firmware_node (/sys/firmware/devicetree と /sys/devices/LNXSYSTM:00 がない)、ディスクの mq/、
+  bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
+  NVMe の admin_timeout、io_timeout、
   reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/: 文字デバイスがない)。NVMe の sqsize は aios の
   キューの深さ - 1 で 63 (Linux は 1023)、nuse は起こしたときのもの。USB の urbnum は xhci.rs が送った転送の数
   (コントロールと割り込み。Linux はルートハブの割り込みも数える)
@@ -156,7 +159,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   /sys/bus/scsi、/sys/class の scsi_host、scsi_device、scsi_disk、bsg、/sys/block、/sys/class/block、/sys/dev/block と
   /sys/dev/char/252:N。つないだり外したり (あとからつないだ装置もつかみ、外すと /dev、/proc/partitions、/sys から
   消す。開いた /dev/sdX は読むと 0 で大きさ 0、区画は EIO。開いているあいだ、ホストと sd の番号はとっておく)。
-  まだ: ディスクの bdi と /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS、ext4 などほかのファイルシステム
+  まだ: /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS、ext4 などほかのファイルシステム
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
@@ -178,7 +181,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   if=none,id=stick,format=raw,snapshot=on,file=build/usbstick.img -device usb-storage,drive=stick` と
   modprobe usb-storage で、test/usbstor.c (ldiff --root。build/usbstick.img の作りかたは usbstor.c の頭: MBR の区画
   1 つに FAT16) の /dev/sdX、/proc/partitions、ioctl、終わりのセクタの読み書き、vfat のマウントが同じ。`usbstor sys`
-  (/sys の SCSI の木と sdX) は bdi のリンクのほか同じ。つないだり外したりは USBPLUG_QEMU_ARGS に `-drive
+  (/sys の SCSI の木と sdX、bdi) も同じ。つないだり外したりは USBPLUG_QEMU_ARGS に `-drive
   if=none,id=stick,format=raw,snapshot=on,file=build/usbstick.img` を stick、stick2、stick3 の 3 つ足し、test/usbplug.py
   で `device_add usb-storage,id=st,drive=stick,bus=xhci.0,port=4` と `device_del st` を 3 回 (外した /dev/sdX の fd
   を開いたままの 2 回目は host1 と sdb、閉じたあとの 3 回目は host0 と sda) で同じ。

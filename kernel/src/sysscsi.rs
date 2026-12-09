@@ -345,13 +345,7 @@ fn path(n: S) -> Option<String> {
     })
 }
 
-/// from (ディレクトリ) に置く to へのリンク (Linux の sysfs_get_target_path: from と、to の親の共通の祖先まで上がる)
-fn rel(from: &str, to: &str) -> String {
-    let f: Vec<&str> = from.split('/').collect();
-    let t: Vec<&str> = to.split('/').collect();
-    let c = f.iter().zip(&t[..t.len() - 1]).take_while(|(a, b)| a == b).count();
-    format!("{}{}", "../".repeat(f.len() - c), t[c..].join("/"))
-}
+use crate::sysfs::rel;
 
 /// モジュール usb_storage を読みこんだか (/sys/bus/scsi や /sys/class/scsi_host を見せるか)
 pub fn present() -> bool {
@@ -490,6 +484,7 @@ pub fn link(n: S) -> Option<String> {
         S::ClsLink(k, c, 0) => at(S::Cls(k, c), &to(S::Sdev(k))?),
         S::ClsLink(k, c, _) => at(S::Cls(k, c), &format!("class/{}", SUBS[c as usize])),
         S::DiskLink(k, 0) => at(S::Disk(k), &to(S::Sdev(k))?),
+        S::DiskLink(k, 2) => at(S::Disk(k), &format!("devices/virtual/bdi/{}", crate::sysfs::bdi_name(st(k)?.disk)?)),
         S::DiskLink(k, _) => at(S::Disk(k), "class/block"),
         S::PartLink(k, n) => at(S::Part(k, n), "class/block"),
         S::ClassLink(c, k) => at(S::Class(c), &to([S::Shost(k), S::Cls(k, 2), S::Cls(k, 3), S::Cls(k, 1)][c as usize])?),
@@ -599,6 +594,7 @@ pub fn children(n: S) -> Vec<(String, S)> {
         S::Disk(k) => {
             let Some(g) = gd(k) else { return v };
             v.extend(DISK_FILES.iter().enumerate().map(|(f, x)| (x.0.into(), S::DiskFile(k, f as u8))));
+            v.push(("bdi".into(), S::DiskLink(k, 2)));
             v.push(("device".into(), S::DiskLink(k, 0)));
             v.push(("subsystem".into(), S::DiskLink(k, 1)));
             v.extend(DISK_DIRS.iter().enumerate().map(|(d, x)| ((*x).into(), S::DiskSub(k, d as u8))));

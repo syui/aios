@@ -188,6 +188,14 @@ enum Node {
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
     Virtual,
     VirtualNet,
+    /// ディスクの bdi (Linux の mm/backing-dev.c: /sys/devices/virtual/bdi/MAJ:MIN と /sys/class/bdi)。番号は 0 が根の
+    /// ディスク、ほかは block.rs の足したディスク。中のファイル (BDI_FILES) と subsystem
+    VirtualBdi,
+    Bdi(u8),
+    BdiFile(u8, u8),
+    BdiLink(u8),
+    ClassBdi,
+    ClassBdiLink(u8),
     /// /sys/class/net の中のリンク、インターフェースの中のリンク (0 device、1 subsystem)
     ClassNetLink(u8),
     NetLink(u8, u8),
@@ -664,7 +672,6 @@ fn blk_path(num: u16) -> String {
     if num == 0 { d } else { format!("{}/{}", d, part_name(num)) }
 }
 
-/// ディスクと区画の名前と番号 (/sys/class/block の中: 0 はディスク)
 /// USB の口のディレクトリの下の SCSI のホスト
 fn scsi_under(u: crate::sysusb::U) -> Vec<(String, crate::sysscsi::S)> {
     crate::sysusb::intf_of(u).map_or(Vec::new(), |(b, d, i)| crate::sysscsi::usb_children(b, d, i))
@@ -678,6 +685,63 @@ fn scsi_classes() -> Vec<(String, crate::sysscsi::S)> {
     crate::sysscsi::CLASSES.iter().enumerate().map(|(c, x)| (String::from(*x), crate::sysscsi::S::Class(c as u8))).collect()
 }
 
+/// from (/sys からのディレクトリ) に置く to へのリンク (Linux の sysfs_get_target_path: from と、to の親の共通の
+/// 祖先まで上がる)
+pub fn rel(from: &str, to: &str) -> String {
+    let f: Vec<&str> = from.split('/').collect();
+    let t: Vec<&str> = to.split('/').collect();
+    let c = f.iter().zip(&t[..t.len() - 1]).take_while(|(a, b)| a == b).count();
+    format!("{}{}", "../".repeat(f.len() - c), t[c..].join("/"))
+}
+
+/// bdi のファイル (Linux の bdi_dev_attrs と uevent)
+const BDI_FILES: [(&str, u32); 10] = [
+    ("max_bytes", 0o644),
+    ("max_ratio", 0o644),
+    ("max_ratio_fine", 0o644),
+    ("min_bytes", 0o644),
+    ("min_ratio", 0o644),
+    ("min_ratio_fine", 0o644),
+    ("read_ahead_kb", 0o644),
+    ("stable_pages_required", 0o444),
+    ("strict_limit", 0o644),
+    ("uevent", 0o644),
+];
+
+/// bdi のあるディスク: 名前 (MAJ:MIN) と番号 (0 は根のディスク、ほかは block.rs の足したディスク)
+fn bdis() -> Vec<(String, u8)> {
+    let mut v = Vec::new();
+    if has_disk()
+        && let Some((ma, mi)) = crate::block::disk_dev()
+    {
+        v.push((format!("{}:{}", ma, mi), 0));
+    }
+    v.extend(crate::block::gendisks().map(|(n, g)| (format!("{}:{}", g.major, g.first_minor), n)));
+    v
+}
+
+pub fn bdi_name(d: u8) -> Option<String> {
+    bdis().into_iter().find(|b| b.1 == d).map(|b| b.0)
+}
+
+/// bdi のファイルの中身。max_bytes は書き出しを待つページの上限 (Linux の bdi_get_bytes: max_ratio が 100 なので
+/// global_dirty_limits の dirty_thresh。dirty_ratio の 20% を空きのページに)。先読みは Linux の blk_apply_bdi_limits
+/// (回るディスク (virtio-blk) は 1 回に運ぶ上限 4 MiB の 2 倍、ほかは 128 KiB。足したディスクはそのドライバの ra_kb)
+fn bdi_file(d: u8, f: u8) -> String {
+    match BDI_FILES[f as usize].0 {
+        "max_bytes" => format!("{}\n", crate::kalloc::nfree() * 20 / 100 * crate::memlayout::PGSIZE),
+        "max_ratio" => "100\n".into(),
+        "max_ratio_fine" => "1000000\n".into(),
+        "read_ahead_kb" => match crate::block::gendisk(d) {
+            Some(g) if d != 0 => format!("{}\n", g.ra_kb),
+            _ => format!("{}\n", if crate::block::rotational() { 8192 } else { 128 }),
+        },
+        "uevent" => String::new(),
+        _ => "0\n".into(),
+    }
+}
+
+/// ディスクと区画の名前と番号 (/sys/class/block の中: 0 はディスク)
 fn blk_names() -> Vec<(String, u16)> {
     let mut v = Vec::new();
     if !crate::block::parts().is_empty() {
@@ -857,6 +921,12 @@ impl SysInode {
             Node::DevBlock => 0x1a2,
             Node::Virtual => 0x1a3,
             Node::VirtualNet => 0x1a4,
+            Node::VirtualBdi => 1 << 54,
+            Node::ClassBdi => 1 << 54 | 1,
+            Node::Bdi(d) => 1 << 54 | 2 << 16 | (d as u64) << 8,
+            Node::BdiLink(d) => 1 << 54 | 3 << 16 | (d as u64) << 8,
+            Node::ClassBdiLink(d) => 1 << 54 | 4 << 16 | (d as u64) << 8,
+            Node::BdiFile(d, f) => 1 << 54 | 5 << 16 | (d as u64) << 8 | f as u64,
             Node::ClassBlockLink(n) => 0x4_0000 + n as u64,
             Node::DevBlockLink(n) => 0x4_8000 + n as u64,
             Node::PartSubsys(n) => 0x1_0000 + ((n as u64) << 8) + 0x80,
@@ -976,6 +1046,7 @@ impl SysInode {
                 | Node::Dev | Node::DevChar | Node::Bus | Node::BusPlatform | Node::Platform | Node::VPlat(_) | Node::Virtio(_) | Node::PlatClass(_) | Node::Chr(_) | Node::ClassOf(_)
                 | Node::BusVirtio | Node::BusVirtioDevs | Node::BusVirtioDrivers | Node::VirtioDrv(_) | Node::BusPlatDevs | Node::BusPlatDrivers | Node::PlatDrv(_)
                 | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualNet
+                | Node::VirtualBdi | Node::Bdi(_) | Node::ClassBdi
                 | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput | Node::NvmeDir | Node::NvmeCtl | Node::NvmeDiag(_) | Node::ClassNvme
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
@@ -1039,7 +1110,11 @@ impl SysInode {
                 crate::sysscsi::Up::DevChar => Node::DevChar,
             },
             Node::Virtual => Node::Devices,
-            Node::VirtualNet => Node::Virtual,
+            Node::VirtualNet | Node::VirtualBdi => Node::Virtual,
+            Node::Bdi(_) => Node::VirtualBdi,
+            Node::BdiFile(d, _) | Node::BdiLink(d) => Node::Bdi(d),
+            Node::ClassBdi => Node::Class,
+            Node::ClassBdiLink(_) => Node::ClassBdi,
             Node::ClassNetLink(_) => Node::ClassNet,
             Node::NetLink(n, _) => Node::Net(n),
             Node::QueueFile(_) => Node::Queue,
@@ -1165,6 +1240,9 @@ impl SysInode {
             Node::NvmeLink(_) => return Some(format!("{}class/nvme", up(nvme_ctl_path()?.1))),
             Node::ClassNvmeLink => return Some(format!("../../{}", nvme_ctl_path()?.0)),
             // ディスクと区画とインターフェースの device (virtioN。NVMe は controller) と subsystem
+            Node::DiskLink(2) => return Some(rel(&disk_path().0, &format!("devices/virtual/bdi/{}", bdi_name(0)?))),
+            Node::BdiLink(_) => return Some("../../../../class/bdi".into()),
+            Node::ClassBdiLink(d) => return Some(format!("../../devices/virtual/bdi/{}", bdi_name(d)?)),
             Node::DiskLink(0) if disk_nvme().is_some() => return Some("../../nvme0".into()),
             Node::DiskLink(0) => return Some(format!("../../../virtio{}", disk_virtio()?)),
             Node::DiskLink(_) => return Some(format!("{}class/block", up(disk_path().1))),
@@ -1211,6 +1289,7 @@ impl SysInode {
             format!("{}:{}\n", ma, mi)
         };
         Ok(match self.node {
+            Node::BdiFile(d, f) => bdi_file(d, f),
             Node::EvBusFile(0) | Node::BusVirtioFile(0) | Node::BusPlatFile(0) => "1\n".into(),
             Node::BusVirtioFile(_) | Node::BusPlatFile(_) => String::new(),
             // 書くだけのもの (Linux は読むために開くと EACCES)
@@ -1474,6 +1553,7 @@ impl Inode for SysInode {
             Node::NsFile(f) => S_IFREG | NS_FILES[f as usize].1,
             Node::NvmeDiagFile(..) => S_IFREG | 0o644,
             Node::Usb(u) => S_IFREG | crate::sysusb::mode(u),
+            Node::BdiFile(_, f) => S_IFREG | BDI_FILES[f as usize].1,
             Node::Scsi(n) => S_IFREG | crate::sysscsi::mode(n),
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
@@ -1571,6 +1651,9 @@ impl Inode for SysInode {
             // uevent に書くと Linux はその装置のできごとをもう一度出す (udev の trigger)。aios には udev がないので受けとるだけ
             Node::VPlatFile(_, 2) | Node::ChrUevent(_) | Node::VirtioFile(_, 4) => Ok(b.len()),
             Node::DiskFile(19) | Node::PartFile(_, 9) | Node::NetFile(_, 7) | Node::InpFile(_, 5) | Node::InpSubFile(_, 2, 1) => Ok(b.len()),
+            // bdi の uevent は受けとるだけ。上限と先読みを変えるのは、まだ
+            Node::BdiFile(_, f) if BDI_FILES[f as usize].0 == "uevent" => Ok(b.len()),
+            Node::BdiFile(..) => Err(-EOPNOTSUPP),
             // Linux の inhibited_store: kstrtobool (はじめの文字で決まる)
             Node::InpFile(n, 0) => {
                 crate::input::inhibit(n as usize, kstrtobool(b)?);
@@ -1926,6 +2009,7 @@ impl Inode for SysInode {
             Node::Disk if name == "diag" && disk_nvme().is_some() => Node::NvmeDiag(1),
             Node::Disk if ns_find(name).is_some() => Node::NsFile(ns_find(name).unwrap_or(0)),
             Node::Disk if name == "subsystem" => Node::DiskLink(1),
+            Node::Disk if name == "bdi" && bdi_name(0).is_some() => Node::DiskLink(2),
             Node::Disk if DISK_DIRS.contains(&name) => Node::DiskSub(pos(&DISK_DIRS)?),
             Node::Disk => match (0..DISK_FILES.len()).find(|&f| DISK_FILES[f].0 == name && disk_file(f)) {
                 Some(i) => Node::DiskFile(i as u8),
@@ -1944,6 +2028,12 @@ impl Inode for SysInode {
             Node::DevBlock => Node::DevBlockLink(blk_names().into_iter().map(|b| b.1).find(|&n| dev_name(n) == name).ok_or(-ENOENT)?),
             Node::Devices if name == "virtual" => Node::Virtual,
             Node::Virtual if name == "net" => Node::VirtualNet,
+            Node::Virtual if name == "bdi" => Node::VirtualBdi,
+            Node::Class if name == "bdi" => Node::ClassBdi,
+            Node::VirtualBdi => Node::Bdi(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
+            Node::ClassBdi => Node::ClassBdiLink(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
+            Node::Bdi(d) if name == "subsystem" => Node::BdiLink(d),
+            Node::Bdi(d) => Node::BdiFile(d, BDI_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
             Node::VirtualNet => Node::Net((0..NETS.len() as u8).find(|&n| NETS[n as usize] == name && net_virtio(n).is_none()).ok_or(-ENOENT)?),
             Node::Class => {
                 let l = chrdevs();
@@ -2121,7 +2211,26 @@ impl Inode for SysInode {
                     add(name, Node::Scsi(n));
                 }
             }
-            Node::Virtual => add("net".into(), Node::VirtualNet),
+            Node::Virtual => {
+                add("bdi".into(), Node::VirtualBdi);
+                add("net".into(), Node::VirtualNet);
+            }
+            Node::VirtualBdi => {
+                for (name, d) in bdis() {
+                    add(name, Node::Bdi(d));
+                }
+            }
+            Node::ClassBdi => {
+                for (name, d) in bdis() {
+                    add(name, Node::ClassBdiLink(d));
+                }
+            }
+            Node::Bdi(d) => {
+                for (i, f) in BDI_FILES.iter().enumerate() {
+                    add(f.0.into(), Node::BdiFile(d, i as u8));
+                }
+                add("subsystem".into(), Node::BdiLink(d));
+            }
             Node::VirtualNet => {
                 for n in (0..NETS.len() as u8).filter(|&n| net_virtio(n).is_none()) {
                     add(NETS[n as usize].into(), Node::Net(n));
@@ -2163,6 +2272,9 @@ impl Inode for SysInode {
                     add("diag".into(), Node::NvmeDiag(1));
                 }
                 add("subsystem".into(), Node::DiskLink(1));
+                if bdi_name(0).is_some() {
+                    add("bdi".into(), Node::DiskLink(2));
+                }
                 add("queue".into(), Node::Queue);
                 for p in crate::block::parts().into_iter().filter(|p| p.num != 0) {
                     add(part_name(p.num as u16), Node::Part(p.num as u16));
@@ -2185,6 +2297,7 @@ impl Inode for SysInode {
                     add(l[i].class.into(), Node::ClassOf(i as u8));
                 }
                 add("net".into(), Node::ClassNet);
+                add("bdi".into(), Node::ClassBdi);
                 if inps().next().is_some() {
                     add("input".into(), Node::ClassInput);
                 }

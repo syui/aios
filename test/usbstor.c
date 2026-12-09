@@ -3,9 +3,9 @@
 //   usbstor       /dev/sdX、/proc/partitions、ブロック装置の ioctl (大きさ、セクタ、geometry) と読み書き (終わりの
 //                 セクタに書いて読みもどす)、区画の FAT をマウントして中を読む
 //   usbstor sys   /sys/block と /sys/class/block の sdX (ディスクと区画の中、queue/ も。stat と SCSI の数、
-//                 diskseq は名前だけ、uevent の DISKSEQ は N)、/sys/bus/scsi のならびと装置 (H:C:T:L と hostN、
-//                 targetH:C:T)、/sys/class の scsi_host、scsi_device、scsi_disk、bsg、/sys/dev/block の 8:N、
-//                 USB の口のドライバ (usb-storage)
+//                 diskseq と bdi の max_bytes は名前だけ、uevent の DISKSEQ は N)、bdi (8:0)、/sys/bus/scsi の
+//                 ならびと装置 (H:C:T:L と hostN、targetH:C:T)、/sys/class の scsi_host、scsi_device、scsi_disk、
+//                 bsg、/sys/dev/block の 8:N、USB の口のドライバ (usb-storage)
 // ディスクは build/usbstick.img (16 MiB、MBR の区画 1 つに FAT。署名も --invariant も決めてあるので、いつ作っても同じ):
 //   truncate -s 16M build/usbstick.img && printf 'label-id: 0x5e1f0001\n2048,,0c\n' | sfdisk -q build/usbstick.img &&
 //   mkfs.vfat --invariant -i 5e1f0001 -n STICK --offset 2048 build/usbstick.img 15360 &&
@@ -78,10 +78,11 @@ static void content(const char *p, int ind) {
   printf("\"\n");
 }
 
-// 中身が時間や Linux の出したコマンドの数で変わるもの (読み書きの数と ms、SCSI のコマンドの数)、ディスクの通し番号
+// 中身が時間や Linux の出したコマンドの数で変わるもの (読み書きの数と ms、SCSI のコマンドの数)、ディスクの通し番号、
+// bdi の max_bytes (書き出しを待つページの上限から: メモリの空きで変わる)
 static int volatile_name(const char *n) {
   return !strcmp(n, "stat") || !strcmp(n, "iodone_cnt") || !strcmp(n, "iorequest_cnt") || !strcmp(n, "ioerr_cnt") ||
-         !strcmp(n, "diskseq");
+         !strcmp(n, "diskseq") || !strcmp(n, "max_bytes");
 }
 
 // ディレクトリの中 (ファイルは中身も。ディレクトリは名前だけ、sub が 0 より大きいあいだは中も。power/ はたどらない)
@@ -182,6 +183,7 @@ int main(int argc, char **argv) {
   }
   at("sda", "/sys/block/sda", 1);
   at("sda1", "/sys/class/block/sda1", 1);
+  at("bdi", "/sys/block/sda/bdi", 0);
   printf("/sys/bus/scsi:\n");
   list("/sys/bus/scsi", 2, 2);
   at("0:0:0:0", "/sys/bus/scsi/devices/0:0:0:0", 1);
