@@ -295,7 +295,7 @@ fn integer(b: &[u8], i: usize) -> Option<(u64, usize)> {
 }
 
 /// 圧縮した EISA ID (PNP0A08 など) を文字に
-fn eisa(v: u32) -> [u8; 8] {
+pub fn eisa(v: u32) -> [u8; 8] {
     let v = v.swap_bytes();
     let c = |s: u32| b'@' + ((v >> s) & 0x1f) as u8;
     let h = |s: u32| b"0123456789ABCDEF"[((v >> s) & 0xf) as usize];

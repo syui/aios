@@ -4,9 +4,9 @@
 #   読むもの) を KERNEL (ELF。既定 build/aish-vm/kernels/work) から作ったものにかえて、QEMU の virt,acpi=on と AAVMF
 #   (EDK2) で起こす。ファームウェアは ACPI の表をわたし、DTB はわたさない (ほんものの UEFI の機械と同じ)。ディスクは
 #   -snapshot。シリアルは build/acpi-boot.log に、終わりを出す (AIOS_ACPI_TAIL 行。GIC の版は AIOS_GIC)
-#   AIOS_ACPI_CMD があれば、プロンプトが出たらそれを打つ (そのあと 5 秒待つ)。AIOS_QEMU_ARGS は QEMU にそのまま足す
-#   (PCI の装置: test/pci.c)。AIOS_VIRTIO=pci なら virtio の装置を PCIe に、AIOS_DISK_BUS=nvme ならディスクを NVMe に
-#   (bin/run.sh と同じ)
+#   AIOS_ACPI_CMD があれば、プロンプトが出たらそれを打つ (そのあと AIOS_ACPI_WAIT 秒、既定 5 秒待つ)。
+#   AIOS_QEMU_ARGS は QEMU にそのまま足す (PCI の装置: test/pci.c)。AIOS_VIRTIO=pci なら virtio の装置を PCIe に、
+#   AIOS_DISK_BUS=nvme ならディスクを NVMe に (bin/run.sh と同じ)
 set -e
 top=$(cd "$(dirname "$0")/.." && pwd)
 cd "$top"
@@ -41,16 +41,16 @@ set -- -machine "virt,acpi=on${AIOS_GIC:+,gic-version=$AIOS_GIC}" -cpu "${AIOS_C
   -global virtio-mmio.force-legacy=false -netdev user,id=n0 -device virtio-net-$vt,netdev=n0 -device virtio-rng-$vt \
   ${AIOS_QEMU_ARGS:-}
 if [ -n "$AIOS_ACPI_CMD" ]; then
-  python3 - "$secs" "$log" "$AIOS_ACPI_CMD" qemu-system-aarch64 "$@" <<'EOF'
+  python3 - "$secs" "$log" "$AIOS_ACPI_CMD" "${AIOS_ACPI_WAIT:-5}" qemu-system-aarch64 "$@" <<'EOF'
 import os, select, subprocess, sys, time
-secs, log, cmd, argv = float(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
+secs, log, cmd, wait, argv = float(sys.argv[1]), sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5:]
 p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 out, sent, end = b'', None, time.time() + secs
 while time.time() < end and p.poll() is None:
     if select.select([p.stdout], [], [], 0.2)[0]:
         out += os.read(p.stdout.fileno(), 65536)
     if sent is None and (b'$ ' in out[-200:] or b'# ' in out[-200:]) and b'login' not in out[-200:].lower():
-        p.stdin.write(cmd.encode() + b'\r'); p.stdin.flush(); sent = time.time(); end = min(end, sent + 5)
+        p.stdin.write(cmd.encode() + b'\r'); p.stdin.flush(); sent = time.time(); end = min(end, sent + wait)
 p.kill()
 open(log, 'wb').write(out)
 EOF

@@ -185,6 +185,8 @@ enum Node {
     Usb(crate::sysusb::U),
     /// USB のストレージの SCSI の木とディスク (/sys/bus/scsi、USB の口の下の hostN: sysscsi.rs が中を決める)
     Scsi(crate::sysscsi::S),
+    /// ACPI の装置 (/sys/devices/LNXSYSTM:00、/sys/bus/acpi、firmware_node: sysacpi.rs が中を決める)
+    AcpiNs(crate::sysacpi::A),
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
     Virtual,
     VirtualNet,
@@ -411,6 +413,15 @@ fn plat_dev(k: u8) -> Option<(String, usize)> {
 /// /sys/devices/platform の装置 (virtio の番号か PLAT_HOST)
 fn plat_devs() -> impl Iterator<Item = u8> {
     (0..crate::virtio::devices().len() as u8).chain(core::iter::once(PLAT_HOST)).filter(|&k| plat_dev(k).is_some())
+}
+
+/// platform の装置 name があるか、platform の装置 k の名前 (sysacpi.rs の physical_node と firmware_node)
+pub fn plat_exists(name: &str) -> bool {
+    plat_devs().any(|k| plat_dev(k).is_some_and(|d| d.0 == name))
+}
+
+pub fn plat_name(k: u8) -> Option<String> {
+    plat_dev(k).map(|d| d.0)
 }
 
 /// virtioN の名前の N (その装置があるときだけ)
@@ -957,6 +968,7 @@ impl SysInode {
             Node::NsFile(f) => 0x5_0500 + f as u64,
             Node::Usb(u) => crate::sysusb::ino(u),
             Node::Scsi(n) => crate::sysscsi::ino(n),
+            Node::AcpiNs(a) => crate::sysacpi::ino(a),
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::CpuFile(i) => 0x300 + i as u64,
             Node::Part(n) => 0x1_0000 + ((n as u64) << 8),
@@ -1059,6 +1071,7 @@ impl SysInode {
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
         ) || matches!(self.node, Node::Usb(u) if crate::sysusb::is_dir(u))
             || matches!(self.node, Node::Scsi(n) if crate::sysscsi::is_dir(n))
+            || matches!(self.node, Node::AcpiNs(a) if crate::sysacpi::is_dir(a))
     }
 
     /// 親のディレクトリ (/sys は /sys)
@@ -1115,6 +1128,14 @@ impl SysInode {
                 crate::sysscsi::Up::ClassBlock => Node::ClassBlock,
                 crate::sysscsi::Up::DevBlock => Node::DevBlock,
                 crate::sysscsi::Up::DevChar => Node::DevChar,
+            },
+            Node::AcpiNs(a) => match crate::sysacpi::parent(a) {
+                crate::sysacpi::Up::A(p) => Node::AcpiNs(p),
+                crate::sysacpi::Up::Devices => Node::Devices,
+                crate::sysacpi::Up::Bus => Node::Bus,
+                crate::sysacpi::Up::Cpu(n) => Node::CpuN(n),
+                crate::sysacpi::Up::PciRoot => Node::PciRoot,
+                crate::sysacpi::Up::Plat(k) => Node::VPlat(k),
             },
             Node::Virtual => Node::Devices,
             Node::VirtualNet | Node::VirtualBdi => Node::Virtual,
@@ -1222,6 +1243,9 @@ impl SysInode {
         }
         if let Node::Scsi(n) = self.node {
             return crate::sysscsi::link(n);
+        }
+        if let Node::AcpiNs(a) = self.node {
+            return crate::sysacpi::link(a);
         }
         match self.node {
             Node::BusPciLink(i) => return Some(format!("../../../devices/{}", crate::pci::path(i as usize))),
@@ -1565,6 +1589,7 @@ impl Inode for SysInode {
             Node::Usb(u) => S_IFREG | crate::sysusb::mode(u),
             Node::BdiFile(_, f) => S_IFREG | BDI_FILES[f as usize].1,
             Node::Scsi(n) => S_IFREG | crate::sysscsi::mode(n),
+            Node::AcpiNs(a) => S_IFREG | crate::sysacpi::mode(a),
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
             Node::BusPciFile(k) => S_IFREG | crate::pci::BUS_FILES[k as usize].1,
@@ -1639,6 +1664,9 @@ impl Inode for SysInode {
         } else if let Node::Scsi(n) = self.node {
             v = crate::sysscsi::read(n)?;
             &v[..]
+        } else if let Node::AcpiNs(a) = self.node {
+            v = crate::sysacpi::read(a)?;
+            &v[..]
         } else if let Node::AcpiTable(i) = self.node {
             if !crate::cred::current().capable(crate::cred::CAP_DAC_READ_SEARCH) {
                 return Err(-EACCES);
@@ -1682,6 +1710,7 @@ impl Inode for SysInode {
             }
             Node::Usb(u) => crate::sysusb::write(u, b),
             Node::Scsi(n) => crate::sysscsi::write(n, b),
+            Node::AcpiNs(a) => crate::sysacpi::write(a, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
             Node::PciRootFile(0) | Node::PciHostFile(2) | Node::PciBusFile(_, 3) => Ok(b.len()),
@@ -1797,6 +1826,8 @@ impl Inode for SysInode {
             Node::Bus if name == "hid" => Node::Usb(crate::sysusb::U::HBus),
             Node::Bus if name == "scsi" && crate::sysscsi::present() => Node::Scsi(crate::sysscsi::S::Bus),
             Node::Scsi(n) => Node::Scsi(crate::sysscsi::lookup(n, name)?),
+            Node::Bus if name == "acpi" && crate::sysacpi::present() => Node::AcpiNs(crate::sysacpi::A::Bus),
+            Node::AcpiNs(a) => Node::AcpiNs(crate::sysacpi::lookup(a, name)?),
             // USB のストレージの口の下の SCSI のホスト (hostN)
             Node::Usb(u) if let Some(c) = scsi_under(u).into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
             // HID の装置の input/ の中は入力の装置 (inputN)
@@ -1833,6 +1864,7 @@ impl Inode for SysInode {
                 _ => Node::BusPciFile(crate::pci::BUS_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
             },
             Node::BusPciDevs => Node::BusPciLink(crate::pci::devs().iter().position(|d| d.name() == name).ok_or(-ENOENT)? as u8),
+            Node::Devices if name == "LNXSYSTM:00" && crate::sysacpi::present() => Node::AcpiNs(crate::sysacpi::A::Dev(0)),
             Node::Devices if name == "platform" && has_platform() => Node::Platform,
             Node::Devices if crate::pci::host().is_none() && crate::pci::root_bus().is_some_and(|b| name == format!("pci0000:{:02x}", b)) => Node::PciRoot,
             Node::Platform if crate::pci::host().is_some_and(|h| h.dir == name) => Node::PciHost,
@@ -1842,6 +1874,7 @@ impl Inode for SysInode {
                 _ if crate::pci::root_bus().is_some_and(|b| name == format!("pci0000:{:02x}", b)) => Node::PciRoot,
                 _ => Node::PciHostFile(HOST_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
             },
+            Node::PciRoot if name == "firmware_node" && crate::sysacpi::pci_fw() => Node::AcpiNs(crate::sysacpi::A::FwPci),
             Node::PciRoot | Node::PciDev(_) => {
                 let (up, bus) = match self.node {
                     Node::PciDev(i) => (Some(i as usize), i),
@@ -1903,6 +1936,7 @@ impl Inode for SysInode {
             }
             Node::VPlat(k) => match name {
                 "driver" => Node::PlatDriver(k),
+                "firmware_node" if plat_dev(k).is_some_and(|d| crate::sysacpi::plat_fw(&d.0)) => Node::AcpiNs(crate::sysacpi::A::FwPlat(k)),
                 "subsystem" => Node::VPlatSubsys(k),
                 _ if name == format!("virtio{}", k) => Node::Virtio(k),
                 _ => Node::VPlatFile(k, HOST_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
@@ -2077,6 +2111,7 @@ impl Inode for SysInode {
                 }
             },
             Node::CpuN(n) if name == "online" => Node::CpuOnline(n),
+            Node::CpuN(n) if name == "firmware_node" && crate::sysacpi::cpu_fw(n) => Node::AcpiNs(crate::sysacpi::A::FwCpu(n)),
             _ if !self.is_dir() => return Err(-ENOTDIR),
             _ => return Err(-ENOENT),
         };
@@ -2358,6 +2393,9 @@ impl Inode for SysInode {
                 }
             }
             Node::Bus => {
+                if crate::sysacpi::present() {
+                    add("acpi".into(), Node::AcpiNs(crate::sysacpi::A::Bus));
+                }
                 add("event_source".into(), Node::EvBus);
                 add("pci".into(), Node::BusPci);
                 add("hid".into(), Node::Usb(crate::sysusb::U::HBus));
@@ -2371,6 +2409,11 @@ impl Inode for SysInode {
             Node::Scsi(n) => {
                 for (name, c) in crate::sysscsi::children(n) {
                     add(name, Node::Scsi(c));
+                }
+            }
+            Node::AcpiNs(a) => {
+                for (name, c) in crate::sysacpi::children(a) {
+                    add(name, Node::AcpiNs(c));
                 }
             }
             Node::Usb(u) => {
@@ -2535,6 +2578,9 @@ impl Inode for SysInode {
                             add(f.into(), Node::PciRootFile(k as u8));
                         }
                         add("pci_bus".into(), Node::PciBusDir(ROOT_BUS));
+                        if crate::sysacpi::pci_fw() {
+                            add("firmware_node".into(), Node::AcpiNs(crate::sysacpi::A::FwPci));
+                        }
                     }
                 }
             }
@@ -2576,6 +2622,9 @@ impl Inode for SysInode {
                     add(e.0.into(), Node::VPlatFile(k, f as u8));
                 }
                 add("subsystem".into(), Node::VPlatSubsys(k));
+                if plat_dev(k).is_some_and(|d| crate::sysacpi::plat_fw(&d.0)) {
+                    add("firmware_node".into(), Node::AcpiNs(crate::sysacpi::A::FwPlat(k)));
+                }
                 add(format!("virtio{}", k), Node::Virtio(k));
             }
             Node::Virtio(k) => {
@@ -2679,6 +2728,9 @@ impl Inode for SysInode {
                 for (k, s) in crate::perf::sources().iter().enumerate() {
                     add(s.0.into(), Node::EvDev(k as u8));
                 }
+                if crate::sysacpi::present() {
+                    add("LNXSYSTM:00".into(), Node::AcpiNs(crate::sysacpi::A::Dev(0)));
+                }
                 if has_platform() {
                     add("platform".into(), Node::Platform);
                 }
@@ -2704,7 +2756,12 @@ impl Inode for SysInode {
                     add((*f).into(), Node::Vuln(i as u8));
                 }
             }
-            Node::CpuN(n) => add("online".into(), Node::CpuOnline(n)),
+            Node::CpuN(n) => {
+                add("online".into(), Node::CpuOnline(n));
+                if crate::sysacpi::cpu_fw(n) {
+                    add("firmware_node".into(), Node::AcpiNs(crate::sysacpi::A::FwCpu(n)));
+                }
+            }
             _ => return Err(-ENOTDIR),
         }
         Ok(v)

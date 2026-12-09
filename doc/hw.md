@@ -57,10 +57,18 @@ acpi。
   arm,pl061 は ARMH0061)
 - /sys/firmware/acpi/ は Linux 7.4 と同じ形: `tables/` (表のバイト。root だけ)、`tables/data/` と `tables/dynamic/`、
   `pm_profile`、`hotplug/`、`pci_root`、`processor`。/sys/firmware/devicetree はない
+- /sys/devices/LNXSYSTM:00 (kernel/src/sysacpi.rs、Linux の drivers/acpi/scan.c と device_sysfs.c): DSDT と SSDT の
+  名前空間の Device を、Linux と同じ名前 (HID:NN。ID のない \_SB_ と \_TZ_ は LNXSYBUS) と入れ子で。path、hid、cid、
+  modalias、description (_STR)、adr、uid、status などはあるものだけ (Linux の acpi_show_attr)。uevent と subsystem、
+  physical_node (ACPI0007 は cpuN、PNP0A08 は pci0000:00、ほかは同じ名前の platform の装置)。/sys/bus/acpi (devices と
+  空の drivers) と、cpuN、pci0000:00、platform の装置の firmware_node はそこへのリンク。AML のメソッドは動かさない
+  (Return だけの _STA は読む。ほかは 0x0f とみる)。test/acpi-boot.sh で起こした QEMU の virt (CPU 2) で手本の Linux と
+  同じ (Linux が platform の装置にする ARMH0011、QEMU0002、PNP0C0C、ACPI0013 と、virtio のない LNRO0005 の
+  physical_node のほか)
 - 確かめかた: `test/acpi-boot.sh [KERNEL]` (aios.img の写しの ESP の /Image をかえて、QEMU の `virt,acpi=on` と AAVMF で
-  起こす。AIOS_GIC=3、AIOS_SMP、AIOS_ACPI_CMD)、`AIOS_ACPI=on bin/run.sh`、CI の Boot test (aavmf と edk2 に acpi)。GICv2 と
-  GICv3、CPU 2 と 4 で、プロンプト、ext4 のルート、DHCP、swap まで。`test/acpi.c` は、`LINUX_EFI=1 LINUX_ACPI=1
-  test/linux-vm.sh rootexec` で同じ QEMU で ACPI で起こした手本の Linux 7.4-rc2 と 40 行同じ
+  起こす。AIOS_GIC=3、AIOS_SMP、AIOS_ACPI_CMD と AIOS_ACPI_WAIT)、`AIOS_ACPI=on bin/run.sh`、CI の Boot test (aavmf と
+  edk2 に acpi)。GICv2 と GICv3、CPU 2 と 4 で、プロンプト、ext4 のルート、DHCP、swap まで。`test/acpi.c` は、
+  `LINUX_EFI=1 LINUX_ACPI=1 test/linux-vm.sh rootexec` で同じ QEMU で ACPI で起こした手本の Linux 7.4-rc2 と 40 行同じ
 
 ## PCI と PCIe (kernel/src/pci.rs)
 
@@ -125,7 +133,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features (aios の
   ドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、USB の authorized、remove、
   bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、HID の group はいつも 0001、platform の装置の
-  of_node と firmware_node (/sys/firmware/devicetree と /sys/devices/LNXSYSTM:00 がない)、ディスクの mq/、
+  of_node (/sys/firmware/devicetree がない)、ACPI の platform の装置 (virtio のある LNRO0005 のほか)、ディスクの mq/、
   bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
   NVMe の admin_timeout、io_timeout、
   reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/: 文字デバイスがない)。NVMe の sqsize は aios の
@@ -200,7 +208,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   で `device_add usb-storage,id=st,drive=stick,bus=xhci.0,port=4` と `device_del st` を 3 回 (外した /dev/sdX の fd
   を開いたままの 2 回目は host1 と sdb、閉じたあとの 3 回目は host0 と sda) で同じ。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
-  DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、msi_irqs/ の中と
+  DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node のリンクと、msi_irqs/ の中と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。
   test/virtio.c (ldiff --root)
   は /sys/bus/virtio と virtioN で、virtio-mmio のふつうの VM (Linux は LINUX_QEMU_ARGS の bus=virtio-mmio-bus.N で同じ口
