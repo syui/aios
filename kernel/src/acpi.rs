@@ -43,6 +43,9 @@ pub struct Info {
     pub gicr: u64,
     /// GICC の Performance Interrupt (PMU の PPI の GSIV。はじめの使える CPU のもの。0 はなし)
     pub perf_gsiv: u32,
+    /// MADT の GIC MSI Frame (GICv2m): 番地 (0 はなし) と、flags の 0 ビットが立っていれば SPI のはじめと数
+    pub msi_frame: u64,
+    pub msi_spis: Option<(u32, u32)>,
     /// 使える CPU の MPIDR
     pub cpus: [u64; MAX_CPUS],
     pub ncpus: usize,
@@ -70,6 +73,8 @@ static INFO: crate::cell::Early<Info> = crate::cell::Early::new(Info {
     gicc: 0,
     gicr: 0,
     perf_gsiv: 0,
+    msi_frame: 0,
+    msi_spis: None,
     cpus: [0; MAX_CPUS],
     ncpus: 0,
     psci: false,
@@ -202,6 +207,13 @@ fn madt(i: &mut Info, t: &[u8]) {
                 i.gic_version = e[20];
             }
             0x0e if len >= 16 => i.gicr = u64_at(e, 4),
+            // GIC MSI Frame (24 バイト): 番地 (8)、flags (16)、SPI の数 (20) とはじめ (22)。はじめのものだけ
+            0x0d if len >= 24 && i.msi_frame == 0 => {
+                i.msi_frame = u64_at(e, 8);
+                if u32_at(e, 16) & 1 != 0 {
+                    i.msi_spis = Some((u16_at(e, 22) as u32, u16_at(e, 20) as u32));
+                }
+            }
             _ => {}
         }
         o += len;
@@ -575,6 +587,7 @@ pub fn reg_of(compatible: &str, idx: usize) -> Option<(u64, u64)> {
         ("arm,cortex-a15-gic" | "arm,gic-400", 0) if i.gicd != 0 && i.gic_version < 3 => return Some((i.gicd, 0x1000)),
         ("arm,cortex-a15-gic" | "arm,gic-400", 1) if i.gicc != 0 && i.gic_version < 3 => return Some((i.gicc, 0x2000)),
         ("arm,pl011", 0) if i.uart != 0 => return Some((i.uart, 0x1000)),
+        ("arm,gic-v2m-frame", 0) if i.msi_frame != 0 => return Some((i.msi_frame, 0x1000)),
         _ => {}
     }
     let hid = hid_of(compatible)?;
@@ -613,6 +626,14 @@ pub fn each_virtio(mut f: impl FnMut(u64, u32)) {
             f(d.base, d.gsiv - 32);
         }
     }
+}
+
+/// MADT の GIC MSI Frame に書いた SPI のはじめと数 (flags の 0 ビット。なければ GICv2m の MSI_TYPER を読む)
+pub fn msi_spis() -> Option<(u32, u32)> {
+    if !present() {
+        return None;
+    }
+    INFO.get().msi_spis
 }
 
 pub fn psci_method() -> Option<&'static str> {

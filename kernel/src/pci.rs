@@ -506,6 +506,57 @@ pub fn enable(i: usize) {
     ENABLED[i.min(ENABLED.len() - 1)].store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// MSI-X の口 (Linux の pci_alloc_irq_vectors と msix_capability_init): 装置 i の MSI-X の表のはじめの n 個を MSI の
+/// 割り込み (irq.rs の msi_alloc: GICv2m の SPI) に向けて MSI-X を入れ、INTx を止める (pci_intx_for_msi)。k 番目の口の
+/// INTID を返す。MSI-X のない装置、口が n 個ない装置、MSI の割り込みがない (GICv2m がない) とき、起動の引数
+/// pci=nomsi なら None (INTx のまま)。enable のあとで呼ぶ
+pub fn msix(i: usize, n: usize) -> Option<Vec<u32>> {
+    let d = devs().get(i)?;
+    if n == 0 || crate::dtb::arg("pci").is_some_and(|a| a.split(',').any(|o| o == "nomsi")) {
+        return None;
+    }
+    let cap = find_cap(d.cfg, d.hdr, CAP_MSIX)?;
+    let ctrl = rd16(d.cfg, cap + 2);
+    let size = (ctrl & 0x7ff) as usize + 1;
+    if n > size {
+        return None;
+    }
+    let tbl = rd32(d.cfg, cap + 4);
+    let va = bar_va(i, (tbl & 7) as usize, (tbl & !7) as u64, size * 16)?;
+    let (addr, first) = crate::irq::msi_alloc(n as u32)?;
+    // 表を書くあいだは、口をみな止めておく (ENABLE と MASKALL)。使わない口は 1 つずつ止める
+    wr16(d.cfg, cap + 2, ctrl | MSIX_ENABLE | MSIX_MASKALL);
+    for k in 0..size {
+        let e = va + k * 16;
+        if k < n {
+            crate::mmio::w32(e, addr as u32);
+            crate::mmio::w32(e + 4, (addr >> 32) as u32);
+            crate::mmio::w32(e + 8, first + k as u32);
+            crate::mmio::w32(e + 12, 0);
+        } else {
+            crate::mmio::w32(e + 12, 1);
+        }
+    }
+    wr16(d.cfg, cap + 2, (ctrl | MSIX_ENABLE) & !MSIX_MASKALL);
+    wr16(d.cfg, 4, rd16(d.cfg, 4) | 1 << 10);
+    if let Some(m) = MSIX.get(i) {
+        m.store(first << 16 | n as u32, core::sync::atomic::Ordering::Relaxed);
+    }
+    Some((first..first + n as u32).collect())
+}
+
+/// 装置 i の MSI-X の割り込み (はじめの INTID と数: /sys の msi_irqs)
+pub fn msi_irqs(i: usize) -> Option<(u32, u32)> {
+    let v = MSIX.get(i)?.load(core::sync::atomic::Ordering::Relaxed);
+    (v != 0).then_some((v >> 16, v & 0xffff))
+}
+
+const CAP_MSIX: u8 = 0x11;
+const MSIX_ENABLE: u16 = 1 << 15;
+const MSIX_MASKALL: u16 = 1 << 14;
+/// 装置ごとの MSI-X (はじめの INTID << 16 | 数。0 は INTx)
+static MSIX: [core::sync::atomic::AtomicU32; 255] = [const { core::sync::atomic::AtomicU32::new(0) }; 255];
+
 /// 使えるようにした装置 (/sys の enable: Linux の enable_cnt)
 static ENABLED: [core::sync::atomic::AtomicBool; 255] = [const { core::sync::atomic::AtomicBool::new(false) }; 255];
 

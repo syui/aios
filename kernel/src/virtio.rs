@@ -52,7 +52,7 @@ pub const DESC_WRITE: u16 = 2;
 pub struct Mmio {
     /// virtio-mmio の口の番地 (virtio-pci なら共通の設定の番地)
     pub base: usize,
-    /// 割り込み (GIC の INTID。virtio-pci は INTx の線: 分けあうことがある)
+    /// 割り込み (GIC の INTID。virtio-pci は MSI-X の口か、INTx の線: 線は分けあうことがある)
     pub irq: u32,
     /// virtio-pci なら、その capability の場所
     pci: Option<Pci>,
@@ -66,6 +66,8 @@ struct Pci {
     mul: u32,
     isr: usize,
     device: usize,
+    /// MSI-X の口 (0 番が設定の変化、1 番がすべてのキュー。Mmio の irq は 1 番の INTID)。false は INTx
+    msix: bool,
 }
 
 /// virtio-pci の共通の設定 (struct virtio_pci_common_cfg)
@@ -73,6 +75,7 @@ const PCI_DFSELECT: usize = 0x00;
 const PCI_DF: usize = 0x04;
 const PCI_GFSELECT: usize = 0x08;
 const PCI_GF: usize = 0x0c;
+const PCI_MSIX_CONFIG: usize = 0x10;
 const PCI_STATUS: usize = 0x14;
 const PCI_Q_SELECT: usize = 0x16;
 const PCI_Q_SIZE: usize = 0x18;
@@ -308,11 +311,20 @@ pub fn probe_nth(device_id: u32, wanted: u64, nth: usize) -> Option<(Mmio, u64)>
     if let Some(e) = DEVS.lock().get_mut(k) {
         e.features = feats;
     }
+    // MSI-X の設定の変化の口 (装置を戻すと NO_VECTOR にもどるので、そのあとで。Linux の vp_find_vqs_msix)
+    if let Some(p) = m.pci.filter(|p| p.msix) {
+        crate::mmio::w16(p.common + PCI_MSIX_CONFIG, 0);
+        if crate::mmio::r16(p.common + PCI_MSIX_CONFIG) != 0 {
+            println!("virtio: device {} at {} has no MSI-X vector for config changes", device_id, at);
+        }
+    }
     Some((m, feats))
 }
 
 /// virtio-pci の装置 i をつなぐ: vendor の capability (common 1、notify 2、ISR 3、device 4) の BAR の中を写し、
-/// MEM の読み書きと bus master を入れ、INTx の線を引く (Linux の virtio_pci_modern_probe と vp_find_vqs_intx)
+/// MEM の読み書きと bus master を入れ、割り込みを決める (Linux の virtio_pci_modern_probe と vp_find_vqs): MSI-X が
+/// あれば口を 2 つ (設定の変化と、すべてのキュー: vp_find_vqs_msix の per_vq_vectors = false の形。設定の変化はキューの
+/// handler へまわす)、なければ INTx の線
 fn pci_transport(i: usize) -> Option<Mmio> {
     let (mut common, mut notify, mut mul, mut isr, mut device) = (0, 0, 0, 0, 0);
     for c in crate::pci::vendor_caps(i) {
@@ -332,12 +344,16 @@ fn pci_transport(i: usize) -> Option<Mmio> {
         println!("virtio: {}: no modern virtio-pci capabilities", crate::pci::devs()[i].name());
         return None;
     }
+    crate::pci::enable(i);
+    if let Some(v) = crate::pci::msix(i, 2) {
+        crate::irq::alias(v[0], v[1]);
+        return Some(Mmio { base: common, irq: v[1], pci: Some(Pci { common, notify, mul, isr, device, msix: true }) });
+    }
     let Some(irq) = crate::pci::intx(i) else {
         println!("virtio: {}: no INTx route", crate::pci::devs()[i].name());
         return None;
     };
-    crate::pci::enable(i);
-    Some(Mmio { base: common, irq, pci: Some(Pci { common, notify, mul, isr, device }) })
+    Some(Mmio { base: common, irq, pci: Some(Pci { common, notify, mul, isr, device, msix: false }) })
 }
 
 /// 見えている virtio の装置 (「ID@番地」の並び。モジュールが装置を見つけられないときに出す)
@@ -403,8 +419,12 @@ impl Queue {
                     crate::mmio::w32(p.common + o, pa as u32);
                     crate::mmio::w32(p.common + o + 4, (pa >> 32) as u32);
                 }
-                // MSI-X は使わない (INTx)
-                crate::mmio::w16(p.common + PCI_Q_MSIX, 0xffff);
+                // MSI-X なら 1 番の口 (すべてのキューで 1 つ)。INTx なら NO_VECTOR
+                let vec = if p.msix { 1 } else { 0xffff };
+                crate::mmio::w16(p.common + PCI_Q_MSIX, vec);
+                if crate::mmio::r16(p.common + PCI_Q_MSIX) != vec {
+                    println!("virtio: queue {} has no MSI-X vector", idx);
+                }
                 notify_at = p.notify + crate::mmio::r16(p.common + PCI_Q_NOFF) as usize * p.mul as usize;
                 crate::mmio::w16(p.common + PCI_Q_ENABLE, 1);
             }

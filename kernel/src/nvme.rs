@@ -7,12 +7,13 @@
 //   読み書き   要求は 1 度に 1 つ (virtio_blk.rs と同じ形)。中身はカーネルのメモリのまま、ページごとに PRP で渡す
 //              (2 ページをこえれば PRP の表: 1 ページの表で 512 ページまで。MDTS をこえるものと、ページの途中で切れる
 //              ものは分けて出す。4 バイトにそろわないメモリは 1 ページの写しを通す)。完了は完了キューの phase の印で
-//              見る。待つのは virtio_blk.rs と同じ 2 通り (回るか、眠って割り込み (INTx。ほかの装置と線を分けあう) か
-//              タイマに起こしてもらう)。起こすあいだは割り込みを止めておく (INTMS)
+//              見る。待つのは virtio_blk.rs と同じ 2 通り (回るか、眠って割り込みかタイマに起こしてもらう)
+//   割り込み   MSI-X があれば 0 番の口を admin のキュー、1 番を I/O のキューに (Linux の nvme0q0 と nvme0q1。admin の
+//              ものは I/O の handler へまわす)。なければ INTx (ほかの装置と線を分けあう。起こすあいだは INTMS で止める)
 //   セクタ     block.rs は 512 バイトのセクタで話す。namespace の LBA が 4096 バイトなら、そのそろったものだけ
 //
-// まだ: MSI と MSI-X、いくつものキュー、Flush と FUA (書き込みのキャッシュ (VWC) のある装置で、ジャーナルの順を守る)、
-// 2 つめの namespace と装置、/dev/nvme0 (管理の口) と /sys/class/nvme
+// まだ: MSI (MSI-X でないもの)、いくつものキュー、Flush と FUA (書き込みのキャッシュ (VWC) のある装置で、ジャーナルの
+// 順を守る)、2 つめの namespace と装置、/dev/nvme0 (管理の口) と /sys/class/nvme
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::mmio::{r32, r64, w32, w64};
@@ -255,11 +256,19 @@ pub fn init() -> bool {
         return false;
     };
     crate::pci::enable(i);
-    // 起こすあいだは割り込みを止める (admin の完了でも INTx が立つ)
-    w32(regs + INTMS, 1);
+    // MSI-X (Linux の nvme_setup_irqs)。なければ INTx で、起こすあいだは止める (admin の完了でも INTx が立つ。MSI-X の
+    // ときは INTMS と INTMC にさわらない: NVMe 1.4 の 3.1.3)
+    let msix = crate::pci::msix(i, 2);
+    if msix.is_none() {
+        w32(regs + INTMS, 1);
+    }
+    let (irq, iv) = match &msix {
+        Some(v) => (Some(v[1]), 1),
+        None => (crate::pci::intx(i), 0),
+    };
     // QEMU の NVMe は名前の ID がでたらめ (Linux の nvme_id_table の NVME_QUIRK_BOGUS_NID)
     let bogus_nid = crate::pci::devs().get(i).is_some_and(|d| (d.vendor, d.device) == (0x1b36, 0x0010));
-    match start(regs, crate::pci::intx(i), i, bogus_nid) {
+    match start(regs, irq, iv, i, bogus_nid) {
         Some(n) => {
             println!(
                 "nvme: {} MiB, {}-byte blocks, {} KiB a command, version {:x}",
@@ -271,9 +280,14 @@ pub fn init() -> bool {
             let irq = n.irq;
             *NVME.get() = Some(n);
             crate::pci::bind(i, "nvme");
+            if let Some(v) = &msix {
+                crate::irq::alias(v[0], v[1]);
+            }
             if let Some(irq) = irq {
                 crate::irq::request(irq, intr);
-                w32(regs + INTMC, 1);
+                if msix.is_none() {
+                    w32(regs + INTMC, 1);
+                }
             }
             crate::timer::every(1, poll);
             true
@@ -283,7 +297,8 @@ pub fn init() -> bool {
 }
 
 /// 装置を起こし (Linux の nvme_pci_configure_admin_queue と nvme_init_ctrl_finish、nvme_create_io_queues)、namespace を見る
-fn start(regs: usize, irq: Option<u32>, pci: usize, bogus_nid: bool) -> Option<Nvme> {
+/// irq があれば I/O の完了キューに割り込みを入れる (iv は MSI-X の口の番号)
+fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) -> Option<Nvme> {
     let cap = r64(regs + CAP);
     let mqes = (cap & 0xffff) as u16;
     let to_ms = ((cap >> 24) & 0xff).max(1) * 500;
@@ -405,7 +420,7 @@ fn start(regs: usize, irq: Option<u32>, pci: usize, bogus_nid: bool) -> Option<N
     let io = Queue::new(regs, 1, depth, dstrd)?;
     let ien = if irq.is_some() { 2 } else { 0 };
     let qsize = (depth as u32 - 1) << 16 | 1;
-    if let Err(st) = admin(&mut aq, Cmd { cdw0: ADM_CREATE_CQ as u32, prp1: io.cq_pa(), cdw10: qsize, cdw11: ien | 1, ..Default::default() }) {
+    if let Err(st) = admin(&mut aq, Cmd { cdw0: ADM_CREATE_CQ as u32, prp1: io.cq_pa(), cdw10: qsize, cdw11: iv << 16 | ien | 1, ..Default::default() }) {
         println!("nvme: creating the completion queue failed ({:#x})", st);
         return None;
     }
@@ -452,7 +467,7 @@ fn complete(d: &mut Nvme) -> bool {
     got
 }
 
-/// 割り込み (INTx: 線はほかの装置と分けあう)
+/// 割り込み (MSI-X か INTx: INTx の線はほかの装置と分けあう)
 fn intr(irq: u32) {
     if let Some(d) = NVME.get().as_mut().filter(|d| d.irq == Some(irq)) {
         complete(d);

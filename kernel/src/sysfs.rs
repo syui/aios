@@ -339,6 +339,10 @@ enum Node {
     /// BAR のファイル (resourceN、resourceN_wc、rom: pci::bar_file の番号) と、link/ の ASPM (pci::ASPM_FILES の番号)
     PciBar(u8, u8),
     PciAspm(u8, u8),
+    /// MSI-X の割り込み (Linux の msi_irqs/: 割り込みの番号のファイルで、中身は msix。番号は aios の INTID) と、
+    /// その k 番目
+    PciMsi(u8),
+    PciMsiFile(u8, u8),
     /// pci_bus (ルートのバスは ROOT_BUS、ほかはブリッジの装置の番号) と、その中の 0000:BB、ファイル (PCI_BUS_FILES)、
     /// リンク (0 device、1 subsystem)
     PciBusDir(u8),
@@ -1036,6 +1040,8 @@ impl SysInode {
             Node::PciFile(i, k) => 0x9_0000 + ((i as u64) << 8) + 0x40 + k as u64,
             Node::PciBar(i, k) => 0x9_0000 + ((i as u64) << 8) + 0x80 + k as u64,
             Node::PciAspm(i, k) => 0x9_0000 + ((i as u64) << 8) + 0xa0 + k as u64,
+            Node::PciMsi(i) => 0x9_0000 + ((i as u64) << 8) + 0xbf,
+            Node::PciMsiFile(i, k) => 0x9_0000 + ((i as u64) << 8) + 0xc0 + k as u64,
         }
     }
 
@@ -1048,7 +1054,7 @@ impl SysInode {
                 | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualNet
                 | Node::VirtualBdi | Node::Bdi(_) | Node::ClassBdi
                 | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput | Node::NvmeDir | Node::NvmeCtl | Node::NvmeDiag(_) | Node::ClassNvme
-                | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
+                | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciMsi(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
         ) || matches!(self.node, Node::Usb(u) if crate::sysusb::is_dir(u))
             || matches!(self.node, Node::Scsi(n) if crate::sysscsi::is_dir(n))
@@ -1192,6 +1198,8 @@ impl SysInode {
             },
             Node::PciFile(i, _) | Node::PciSubsys(i) | Node::PciLinkDir(i) | Node::PciBar(i, _) => Node::PciDev(i),
             Node::PciAspm(i, _) => Node::PciLinkDir(i),
+            Node::PciMsi(i) => Node::PciDev(i),
+            Node::PciMsiFile(i, _) => Node::PciMsi(i),
             Node::PciBusDir(b) => if b == ROOT_BUS { Node::PciRoot } else { Node::PciDev(b) },
             Node::PciBus(b) => Node::PciBusDir(b),
             Node::PciBusFile(b, _) | Node::PciBusLink(b, _) => Node::PciBus(b),
@@ -1476,6 +1484,7 @@ impl SysInode {
             Node::CpuOnline(_) => "1\n".into(),
             Node::BusPciFile(k) => crate::pci::bus_file(k as usize),
             Node::PciFile(i, f) => pci_dev(i)?.file(f as usize),
+            Node::PciMsiFile(..) => "msix\n".into(),
             Node::PciAspm(i, k) => crate::pci::aspm_file(i as usize, k as usize).ok_or(-ENOENT)?,
             Node::PciRootFile(k) => if k == 0 { String::new() } else { "0\n".into() },
             Node::PciBusFile(b, k) => match PCI_BUS_FILES[k as usize].0 {
@@ -1849,6 +1858,7 @@ impl Inode for SysInode {
                     match name {
                         "subsystem" => Node::PciSubsys(i),
                         "link" => Node::PciLinkDir(i),
+                        "msi_irqs" if crate::pci::msi_irqs(i as usize).is_some() => Node::PciMsi(i),
                         "driver" if crate::pci::driver(i as usize).is_some() => Node::PciDriver(i),
                         "nvme" if disk_nvme().is_some_and(|d| d.pci == i as usize) => Node::NvmeDir,
                         _ if pci_virtio(i).is_some_and(|k| name == format!("virtio{}", k)) => Node::Virtio(pci_virtio(i).unwrap_or(0)),
@@ -1860,6 +1870,11 @@ impl Inode for SysInode {
                 } else {
                     Node::PciRootFile(pci_root_files().find(|f| f.1 == name).ok_or(-ENOENT)?.0 as u8)
                 }
+            }
+            Node::PciMsi(i) => {
+                let (first, n) = crate::pci::msi_irqs(i as usize).ok_or(-ENOENT)?;
+                let k = (0..n).find(|k| name == format!("{}", first + k)).ok_or(-ENOENT)?;
+                Node::PciMsiFile(i, k as u8)
             }
             Node::PciLinkDir(i) => {
                 let k = crate::pci::ASPM_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)?;
@@ -2437,6 +2452,13 @@ impl Inode for SysInode {
                     }
                 }
             }
+            Node::PciMsi(i) => {
+                if let Some((first, n)) = crate::pci::msi_irqs(i as usize) {
+                    for k in 0..n {
+                        add(format!("{}", first + k), Node::PciMsiFile(i, k as u8));
+                    }
+                }
+            }
             Node::PciLinkDir(i) => {
                 for (k, f) in crate::pci::ASPM_FILES.iter().enumerate() {
                     if crate::pci::aspm_file(i as usize, k).is_some() {
@@ -2488,6 +2510,9 @@ impl Inode for SysInode {
                         }
                         add("subsystem".into(), Node::PciSubsys(i));
                         add("link".into(), Node::PciLinkDir(i));
+                        if crate::pci::msi_irqs(i as usize).is_some() {
+                            add("msi_irqs".into(), Node::PciMsi(i));
+                        }
                         if crate::pci::driver(i as usize).is_some() {
                             add("driver".into(), Node::PciDriver(i));
                         }

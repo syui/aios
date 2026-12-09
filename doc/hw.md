@@ -76,9 +76,16 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   の装置の下): vendor、device、class、config、resource、resourceN (IO の BAR は読み書きできる)、reset、ASPM、リンクの速さ
   と幅、ブリッジの下の装置など
 - virtio-pci (kernel/src/virtio.rs): virtio の装置を PCIe でつなぐ (UTM などの UEFI の仮想機械はこの形)。modern のつなぎかた
-  (Linux の virtio_pci_modern.c) で、modern と transitional の装置のどちらも。割り込みは INTx (MSI-X は使わない) で、
-  DTB の interrupt-map か ACPI の _PRT を引く。線は装置どうしで分けあう (irq.rs の request は同じ番号にちがう handler を
-  並べて置ける: IRQF_SHARED)。探すのは virtio-mmio の口が先、そのあと PCI
+  (Linux の virtio_pci_modern.c) で、modern と transitional の装置のどちらも。割り込みは MSI-X があればそれで (下の
+  MSI-X)、なければ INTx で DTB の interrupt-map か ACPI の _PRT を引く。INTx の線は装置どうしで分けあう (irq.rs の
+  request は同じ番号にちがう handler を並べて置ける: IRQF_SHARED)。探すのは virtio-mmio の口が先、そのあと PCI
+- MSI-X (kernel/src/pci.rs の msix と irq.rs の GICv2m): GICv2 の MSI の口 (DTB の arm,gic-v2m-frame か MADT の GIC MSI
+  Frame。QEMU の virt は SPI 80〜143) から SPI をとり、PCI の装置の MSI-X の表に書いて、INTx を止める (Linux の
+  irq-gic-v2m.c と msix_capability_init)。NVMe は口 0 を admin のキュー、1 を I/O のキュー (Linux の nvme0q0 と
+  nvme0q1)、virtio-pci は口 0 を設定の変化、1 をすべてのキュー (Linux の vp_find_vqs_msix の口を分けあう形)、xHCI は
+  口 0 を割り込みの口 0 に。/sys の装置の下に msi_irqs/ (番号のファイルで中身は msix。番号は aios の INTID で、
+  Linux は virq)。起動の引数 pci=nomsi なら INTx のまま (Linux と同じ)。まだ: MSI (MSI-X でないもの)、GICv3 の
+  ITS (GICv3 の機械は INTx のまま)、キューごとの口 (Linux は virtio のキューごと、NVMe は CPU ごと)
 - virtio のバスの /sys (kernel/src/sysfs.rs、Linux の drivers/virtio/virtio.c): はじめに見るときに装置をみなバスにのせて
   (virtio::register: virtio-mmio の口が先、そのあと PCI。リセットして ACKNOWLEDGE)、Linux と同じ virtioN の番号に。
   virtioN は virtio-mmio の platform の装置 (/sys/devices/platform/ADDR.virtio_mmio。ACPI で起こしたなら Linux と同じ
@@ -121,13 +128,14 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
-  INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。まだ: MSI-X、
+  MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。まだ:
   いくつものキュー、Flush と FUA、/dev/nvme0
 - xHCI と USB の HID (kernel/src/xhci.rs と usbhid.rs、Linux の drivers/usb/host/xhci*.c と drivers/hid/): class 0c:03:30 の
   装置 (UEFI の機械や UTM のキーボードとマウス)。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
   リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
   (/dev/input/eventN。名前は「メーカー 製品」、id は BUS_USB と bcdHID)。キー (MSC_SCAN をつけて)、ボタン、相対と絶対の軸、
-  ホイール (REL_WHEEL と REL_WHEEL_HI_RES)、LED。割り込みは INTx。/sys は上の virtio のバスのところ (sysusb.rs)。
+  ホイール (REL_WHEEL と REL_WHEEL_HI_RES)、LED。割り込みは MSI-X か INTx。/sys は上の virtio のバスのところ
+  (sysusb.rs)。
   /dev/bus/usb/BBB/DDD (usbfs.rs、Linux の drivers/usb/core/devio.c。189:N で 0600): 読むと descriptor のならび。
   ioctl は CONNECTINFO、CONNINFO_EX、GET_CAPABILITIES、GET_SPEED、GETDRIVER と、ドライバのない口をつかむ
   CLAIMINTERFACE と RELEASEINTERFACE (/sys の口のドライバが usbfs に。閉じたら放す)、DROP_PRIVILEGES。転送 (libusb が
@@ -186,7 +194,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   で `device_add usb-storage,id=st,drive=stick,bus=xhci.0,port=4` と `device_del st` を 3 回 (外した /dev/sdX の fd
   を開いたままの 2 回目は host1 と sdb、閉じたあとの 3 回目は host0 と sda) で同じ。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
-  DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、MSI-X の msi_irqs/ と
+  DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、msi_irqs/ の中と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。
   test/virtio.c (ldiff --root)
   は /sys/bus/virtio と virtioN で、virtio-mmio のふつうの VM (Linux は LINUX_QEMU_ARGS の bus=virtio-mmio-bus.N で同じ口

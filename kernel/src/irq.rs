@@ -3,6 +3,8 @@
 //   GICv3 (qemu virt,gic-version=3。Mac の Hypervisor (HVF) で動かすときはこちら):
 //         distributor と CPU ごとの redistributor はメモリ、CPU インターフェースはシステムレジスタ (ICC_*)
 //   BCM2836 (ラズパイ2/3): コアごとの local intc (タイマなど) + ARM control の IC (周辺機器)
+//   GICv2m (qemu virt の GICv2 の MSI の口): PCI の MSI-X の書きこみを SPI にする (msi_alloc。Linux の irq-gic-v2m.c)。
+//         GICv3 の ITS はまだ (MSI-X の装置も INTx のまま)
 //
 // 割り込みの番号はこのカーネルの中では GIC の INTID に合わせる:
 //   タイマ (EL1 仮想タイマ) = 27、GIC の SPI n = 32 + n
@@ -35,6 +37,7 @@ const GICD_CTLR: usize = 0x000;
 const GICD_ISENABLER: usize = 0x100;
 const GICD_IPRIORITYR: usize = 0x400;
 const GICD_ITARGETSR: usize = 0x800;
+const GICD_ICFGR: usize = 0xc00;
 const GICD_SGIR: usize = 0xf00;
 const GICC_CTLR: usize = 0x000;
 const GICC_PMR: usize = 0x004;
@@ -213,6 +216,57 @@ pub fn init() {
             println!("irq: bcm2836 local intc + bcm2835 armctrl");
         }
     }
+    if let Ctrl::Gic { .. } = c {
+        v2m_init();
+    }
+}
+
+// ---- GICv2m ----
+
+const V2M_MSI_TYPER: usize = 0x008;
+const V2M_MSI_SETSPI_NS: usize = 0x040;
+
+/// GICv2m の MSI のフレーム: 物理の番地と、MSI に使える SPI の INTID のはじめと数 (番地が 0 ならない)
+static V2M: crate::cell::Early<(u64, u32, u32)> = crate::cell::Early::new((0, 0, 0));
+/// V2M の SPI のうち、わりあてた数
+static V2M_USED: AtomicU32 = AtomicU32::new(0);
+
+/// GICv2m の MSI のフレーム (DTB の arm,gic-v2m-frame か MADT の GIC MSI Frame) を見る。SPI のはじめと数は MSI_TYPER
+/// (MADT の flags の 0 ビットが立っていれば表のもの: Linux の gicv2m_acpi_init)
+fn v2m_init() {
+    let Some((pa, _)) = dtb::reg_of("arm,gic-v2m-frame", 0) else { return };
+    let typer = rd(p2v(pa as usize) + V2M_MSI_TYPER);
+    let (base, num) = crate::acpi::msi_spis().unwrap_or(((typer >> 16) & 0x3ff, typer & 0x3ff));
+    if base < 32 || num == 0 || base + num > SPURIOUS - 3 {
+        println!("irq: gicv2m at {:#x} has no usable SPIs ({}, {})", pa, base, num);
+        return;
+    }
+    V2M.set((pa, base, num));
+    println!("irq: gicv2m [mem {:#010x}-{:#010x}], SPI[{}:{}]", pa, pa + 0xfff, base, base + num - 1);
+}
+
+/// MSI の割り込みを n 個つづけてとる (Linux の gicv2m_irq_domain_alloc): 装置が書く番地 (MSI_SETSPI_NS の物理の番地) と
+/// はじめの INTID (k 番目の口は + k で、書く値も INTID)。SPI は edge にする (1 回の書きこみが 1 つの割り込み)。
+/// GICv2m がないか足りなければ None
+pub fn msi_alloc(n: u32) -> Option<(u64, u32)> {
+    let (pa, base, num) = V2M.val();
+    let Ctrl::Gic { d, .. } = ctrl() else { return None };
+    if pa == 0 || n == 0 {
+        return None;
+    }
+    let g = REQUEST.lock();
+    let used = V2M_USED.load(Ordering::Relaxed);
+    if used + n > num {
+        return None;
+    }
+    V2M_USED.store(used + n, Ordering::Relaxed);
+    drop(g);
+    let first = base + used;
+    for id in first..first + n {
+        let r = d + GICD_ICFGR + (id as usize / 16) * 4;
+        wr(r, rd(r) | 2 << ((id % 16) * 2));
+    }
+    Some((pa + V2M_MSI_SETSPI_NS as u64, first))
 }
 
 /// DTB の interrupts (その機器のもの) をこのカーネルの番号に
@@ -239,9 +293,27 @@ static ACTIONS: [(AtomicU32, AtomicUsize); NR_ACTIONS] = [const { (AtomicU32::ne
 /// 置くほうだけ (同時に modprobe されても同じところに置かないように)。割り込みのほうはロックなしで読む
 static REQUEST: crate::spinlock::SpinLock<()> = crate::spinlock::SpinLock::new(());
 
-/// 割り込み id が来たら handler(id) を呼ぶようにして、割り込みを有効にする。同じ番号と同じ handler はいちどだけ、
-/// 同じ番号でちがう handler は並べて置く (Linux の IRQF_SHARED: PCI の INTx の線は装置どうしで分けあう。
-/// どれも自分の装置の理由を読んで、自分のでなければ何もしない)
+/// ほかの番号へまわす割り込み (from, to)。MSI-X の 2 つ目からの口 (NVMe の admin のキュー、virtio の設定の変化) を、
+/// ドライバの 1 つの割り込みの handler に渡す
+const NR_ALIAS: usize = 16;
+static ALIAS: [(AtomicU32, AtomicU32); NR_ALIAS] = [const { (AtomicU32::new(0), AtomicU32::new(0)) }; NR_ALIAS];
+
+/// 割り込み from が来たら to の handler を (番号 to で) 呼ぶ。from は to を request したときに有効にする
+pub fn alias(from: u32, to: u32) {
+    let g = REQUEST.lock();
+    let has = ACTIONS.iter().any(|a| a.0.load(Ordering::Relaxed) == to);
+    let Some((f, t)) = ALIAS.iter().find(|a| a.0.load(Ordering::Relaxed) == 0) else { panic!("irq: more than {} aliases", NR_ALIAS) };
+    t.store(to, Ordering::Relaxed);
+    f.store(from, Ordering::Release);
+    drop(g);
+    if has {
+        enable(from);
+    }
+}
+
+/// 割り込み id が来たら handler(id) を呼ぶようにして、割り込みを有効にする (id にまわす alias の番号も)。同じ番号と
+/// 同じ handler はいちどだけ、同じ番号でちがう handler は並べて置く (Linux の IRQF_SHARED: PCI の INTx の線は
+/// 装置どうしで分けあう。どれも自分の装置の理由を読んで、自分のでなければ何もしない)
 pub fn request(id: u32, handler: fn(u32)) {
     assert!(id != 0, "irq: request of 0");
     let g = REQUEST.lock();
@@ -252,10 +324,18 @@ pub fn request(id: u32, handler: fn(u32)) {
     n.store(id, Ordering::Release);
     drop(g);
     enable(id);
+    for (f, _) in ALIAS.iter().filter(|a| a.1.load(Ordering::Relaxed) == id) {
+        let from = f.load(Ordering::Acquire);
+        if from != 0 {
+            enable(from);
+        }
+    }
 }
 
-/// 割り込み id に置いたものをみな呼ぶ (なければ false: trap.rs が知らない割り込みとして出す)
+/// 割り込み id に置いたものをみな呼ぶ (alias なら、まわす先のもの。なければ false: trap.rs が知らない割り込みとして
+/// 出す)
 pub fn handle(id: u32) -> bool {
+    let id = ALIAS.iter().find(|a| a.0.load(Ordering::Acquire) == id).map_or(id, |a| a.1.load(Ordering::Relaxed));
     let mut any = false;
     for (n, h) in &ACTIONS {
         if n.load(Ordering::Acquire) == id {
