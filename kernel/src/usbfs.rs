@@ -352,7 +352,7 @@ impl UsbFile {
 
     /// データのない制御転送 (Linux の usb_control_msg: 5 秒まで)
     fn request(&self, setup: [u8; 8]) -> Result<(), i64> {
-        self.sync(Urb { id: 0, ep: 0, desc: (0, 64, 0), setup: Some(setup), len: 0, zero: false }, false, 0, 5000).map(|_| ())
+        self.sync(Urb { id: 0, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len: 0, zero: false }, false, 0, 5000).map(|_| ())
     }
 
     /// 終わった転送をひとつ (終わった順に) 返す (Linux の proc_reapurb と processcompl: IN の中身を写し、urb の status、
@@ -430,7 +430,7 @@ impl UsbFile {
             URB_ISO if xtype == 1 => return Err(-EOPNOTSUPP),
             _ => return Err(-EINVAL),
         }
-        let u = Urb { id: 0, ep, desc, setup, len, zero: !input && setup.is_none() && flags & 0x40 != 0 };
+        let u = Urb { id: 0, done, ep, desc, setup, len, zero: !input && setup.is_none() && flags & 0x40 != 0 };
         self.start(u, arg, if input && len > 0 { data } else { 0 }, (!input && len > 0).then_some(data), input && flags & 1 != 0)?;
         Ok(0)
     }
@@ -619,7 +619,7 @@ impl UsbFile {
                     return Err(-EINVAL);
                 }
                 let input = c[0] & 0x80 != 0 && len > 0;
-                self.sync(Urb { id: 0, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, input, data, tmo)
+                self.sync(Urb { id: 0, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, input, data, tmo)
             }
             // Linux の proc_bulk: struct usbdevfs_bulktransfer { u32 ep, len, timeout; void *data; } (割り込みの端点にも)
             BULK => {
@@ -635,7 +635,7 @@ impl UsbFile {
                 }
                 let desc = self.ep_desc(ep as u8).filter(|d| d.1 & 0x7ff != 0).ok_or(-EINVAL)?;
                 let input = ep & 0x80 != 0;
-                self.sync(Urb { id: 0, ep: ep as u8, desc, setup: None, len: len as usize, zero: false }, input, data, tmo)
+                self.sync(Urb { id: 0, done, ep: ep as u8, desc, setup: None, len: len as usize, zero: false }, input, data, tmo)
             }
             SUBMITURB => self.submiturb(arg),
             // Linux の proc_clearhalt: 装置に CLEAR_FEATURE (ENDPOINT_HALT) を送り (usb_clear_halt)、xHCI の端点ももどす

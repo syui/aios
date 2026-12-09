@@ -16,11 +16,12 @@
 //   HID        HID の口 (class 3) の割り込みの IN の端点を Configure Endpoint で開き、SET_IDLE (0)、report descriptor を
 //              usbhid.rs で読んで /dev/input/eventN に (名前は Linux と同じ「メーカー 製品」、id は BUS_USB と bcdHID)。
 //              report の届くたびにリングに戻す
-//   usbfs      ドライバのない口の転送 (usbfs.rs の CONTROL、BULK、SUBMITURB): 端点ははじめて使うときに Configure
-//              Endpoint で開き (bulk のリングは 16 ページ)、中身のページごとに TRB を置く。終わりのイベントで usbfs::done、
-//              STALL は Reset Endpoint と Set TR Dequeue Pointer で次の TD へ。とりやめは Stop Endpoint (Linux の
-//              xhci_urb_dequeue)。ルートハブへの制御転送は root_control が答える (Linux の hcd.c の rh_call_control
-//              と xhci-hub.c の xhci_hub_control: ハブの GetHubStatus、GetHubDescriptor、GetPortStatus も PORTSC から)
+//   usbfs      ドライバのない口の転送 (usbfs.rs の CONTROL、BULK、SUBMITURB) と usbstor.rs の Bulk-Only: 端点は
+//              はじめて使うときに Configure Endpoint で開き (bulk のリングは 16 ページ)、中身のページごとに TRB を
+//              置く。終わりのイベントで Urb の done (usbfs::done か usbstor::done)、STALL は Reset Endpoint と Set TR
+//              Dequeue Pointer で次の TD へ。とりやめは Stop Endpoint (Linux の xhci_urb_dequeue)。ルートハブへの
+//              制御転送は root_control が答える (Linux の hcd.c の rh_call_control と xhci-hub.c の xhci_hub_control:
+//              ハブの GetHubStatus、GetHubDescriptor、GetPortStatus も PORTSC から)
 //   割り込み   INTx (線は分けあう) と、来なかったときのためのタイマ
 //
 // 数えた装置の descriptor と文字列は、ルートハブ (USB 2 と USB 3 のバス) とともに sysusb.rs の /sys/bus/usb に (buses)。
@@ -1290,12 +1291,13 @@ fn teardown(hc: &mut Hc, d: usize) {
     crate::kalloc::free(dev.out);
 }
 
-// ---- usbfs の転送 (Linux の usb_submit_urb、xhci_urb_enqueue、handle_tx_event と xhci_urb_dequeue) ----
+// ---- usbfs と usbstor の転送 (Linux の usb_submit_urb、xhci_urb_enqueue、handle_tx_event と xhci_urb_dequeue) ----
 
-/// usbfs が出す転送 (Linux の struct urb のうち、xHCI に渡すもの)
+/// usbfs と usbstor が出す転送 (Linux の struct urb のうち、xHCI に渡すもの)
 pub struct Urb {
-    /// usbfs の番号 (終わると usbfs::done に)
+    /// 番号 (終わると done に: usbfs::done か usbstor::done)
     pub id: u64,
+    pub done: fn(u64, i32, usize),
     /// 端点の番地 (0 は制御)
     pub ep: u8,
     /// 端点の descriptor の bmAttributes、wMaxPacketSize と bInterval (0 でない端点)
@@ -1310,6 +1312,7 @@ pub struct Urb {
 /// 出した転送: TD の TRB と、その次 (とりやめたり STALL したりしたら Set TR Dequeue Pointer でそこへ)
 struct Xfer {
     id: u64,
+    done: fn(u64, i32, usize),
     h: usize,
     slot: u32,
     dci: u32,
@@ -1325,8 +1328,8 @@ struct Xfer {
 
 static XFERS: Bkl<Vec<Xfer>> = Bkl::new(Vec::new());
 
-/// usbfs の転送を出す: バス b の d 番目の装置 (ルートハブでないもの)。中身は pages (1 ページずつ)。終わると
-/// usbfs::done (状態と運んだ長さ)
+/// 転送を出す (usbfs と usbstor): バス b の d 番目の装置 (ルートハブでないもの)。中身は pages (1 ページずつ)。終わると
+/// u.done (状態と運んだ長さ)
 pub fn submit(b: u8, d: u8, u: &Urb, pages: &[*mut u8]) -> Result<(), i64> {
     let h = BUSES.get().get(b as usize).ok_or(-ENODEV)?.hc;
     let hc = &mut hcs()[h];
@@ -1389,7 +1392,7 @@ pub fn submit(b: u8, d: u8, u: &Urb, pages: &[*mut u8]) -> Result<(), i64> {
     }
     let (after, rpa) = (ring.next(), ring.pa());
     dev.urbs.fetch_add(1, Ordering::Relaxed);
-    XFERS.get().push(Xfer { id: u.id, h, slot, dci, ring: rpa, trbs, after, ctrl, short: None });
+    XFERS.get().push(Xfer { id: u.id, done: u.done, h, slot, dci, ring: rpa, trbs, after, ctrl, short: None });
     barrier();
     w32(db + 4 * slot as usize, dci);
     Ok(())
@@ -1474,11 +1477,11 @@ fn xfer_event(hc: &mut Hc, e: &[u32; 4]) -> bool {
 
 fn finish(i: usize, status: i64, actual: usize) {
     let x = XFERS.get().remove(i);
-    crate::usbfs::done(x.id, status as i32, actual);
+    (x.done)(x.id, status as i32, actual);
 }
 
 /// 転送をとりやめる (Linux の usb_kill_urb と xhci_urb_dequeue: Stop Endpoint、TD の TRB を No-Op に、止まったところが
-/// その TD の中なら Set TR Dequeue Pointer で次の TD へ。ドアベルでつづきを)。終わっていなければ ENOENT で usbfs::done
+/// その TD の中なら Set TR Dequeue Pointer で次の TD へ。ドアベルでつづきを)。終わっていなければ ENOENT で done
 pub fn cancel(id: u64) {
     cancel_as(id, -ENOENT);
 }

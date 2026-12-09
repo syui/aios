@@ -177,7 +177,7 @@ pub fn fs_json() -> String {
     let mut disk = alloc::vec::Vec::new();
     let mut parts = crate::block::parts();
     if !parts.iter().any(|p| p.num == 0) {
-        parts.insert(0, crate::block::Part { start: 0, len: 0, num: 0 });
+        parts.insert(0, crate::block::Part { start: 0, len: 0, num: 0, disk: 0 });
     }
     for p in parts {
         let io = crate::block::io_stats(p.num);

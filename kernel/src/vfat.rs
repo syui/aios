@@ -77,6 +77,34 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+/// マウントしているブロック装置の FAT (同じ装置は同じものを使う: Linux の get_tree_bdev の sget)
+static MOUNTED: crate::cell::Bkl<Vec<((u32, u32), alloc::rc::Weak<FatFs>)>> = crate::cell::Bkl::new(Vec::new());
+
+/// mount -t vfat DEV DIR (ブロック装置の FAT。Linux の vfat_fs_type の get_tree_bdev): 装置は lookup_bdev で、FAT で
+/// なければ EINVAL、書けない装置を書けるようには EACCES、同じ装置を ro と rw のちがいでは EBUSY。印は Linux の既定
+/// (fmask、dmask、codepage、iocharset、shortname、errors) を出す。data のオプションはまだ見ない
+pub fn mount_dev(source: Option<&str>, _data: &str, ro: bool) -> Result<InodeRef, i64> {
+    const EACCES: i64 = 13;
+    const EBUSY: i64 = 16;
+    let bd = crate::sysfile::lookup_bdev(source.ok_or_else(crate::why::inval)?)?;
+    MOUNTED.get().retain(|(_, w)| w.strong_count() > 0);
+    if let Some(fs) = MOUNTED.get().iter().find(|(d, _)| *d == bd).and_then(|(_, w)| w.upgrade()) {
+        if crate::vfs::sb_ro(fs.id) != ro {
+            return Err(-EBUSY);
+        }
+        return Ok(fs.root());
+    }
+    let p = block::part_of_dev(bd.0, bd.1).ok_or(-6)?;
+    if !ro && block::gendisk(p.disk).is_some_and(|g| g.ro) {
+        return Err(-EACCES);
+    }
+    let fs = FatFs::mount(p).map_err(|_| crate::why::inval())?;
+    crate::vfs::set_sb_ro(fs.id, ro);
+    crate::vfs::set_fs_opts(fs.id, String::from(",fmask=0022,dmask=0022,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro"));
+    MOUNTED.get().push((bd, Rc::downgrade(&fs)));
+    Ok(fs.root())
+}
+
 impl FatFs {
     /// 区画 p の FAT を開く
     pub fn mount(p: Part) -> Result<Rc<FatFs>, &'static str> {
@@ -670,11 +698,17 @@ impl Inode for FatNode {
             gid: 0,
             size,
             rdev: 0,
-            blocks: size.div_ceil(512),
+            // クラスタごとに数える (Linux の fat_fill_inode の i_blocks)
+            blocks: size.next_multiple_of(self.fs.csize as u64) / 512,
             mtime,
             ctime: mtime,
             atime: mtime,
         }
+    }
+
+    /// クラスタの大きさ (Linux の fat_getattr)
+    fn blksize(&self) -> u32 {
+        self.fs.csize as u32
     }
 
     fn as_any(&self) -> &dyn Any {

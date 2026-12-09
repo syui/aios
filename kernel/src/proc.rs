@@ -2511,6 +2511,27 @@ pub fn sleep_nointr(chan: usize) {
     p.nointr = false;
 }
 
+/// sleep_nointr の、deadline (tick、0 なら無し) にも起きるもの。時間切れなら false (USB のストレージの転送を待つ
+/// ところ: Linux の SCSI の時間切れ)
+pub fn sleep_nointr_until(chan: usize, deadline: u64) -> bool {
+    let p = current();
+    p.chan = chan;
+    p.wake_at = deadline;
+    p.nointr = true;
+    p.state = State::Sleeping;
+    p.slept_at = crate::timer::ticks();
+    crate::debug::trace_sleep(chan);
+    wq_enter();
+    sched();
+    wq_exit();
+    let p = current();
+    p.chan = 0;
+    p.nointr = false;
+    let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
+    p.wake_at = 0;
+    !timed_out
+}
+
 /// chan で起こされるか deadline (tick, 0 なら無し) まで眠る。時間切れなら Ok(false)
 /// chan で起こされるまで眠る。ふつうのシグナルでは起きず、SIGKILL (killed) でだけ EINTR で起きる (Linux の
 /// TASK_KILLABLE: seccomp の WAIT_KILLABLE_RECV)

@@ -15,11 +15,12 @@ struct Module {
     loaded: bool,
 }
 
-static MODULES: Bkl<[Module; 4]> = Bkl::new([
+static MODULES: Bkl<[Module; 5]> = Bkl::new([
     Module { name: "virtio_gpu", init: crate::gpu::init, loaded: false },
     Module { name: "virtio_input", init: input_init, loaded: false },
     Module { name: "virtio_snd", init: crate::sound::init, loaded: false },
     Module { name: "usbhid", init: crate::xhci::init, loaded: false },
+    Module { name: "usb_storage", init: crate::usbstor::init, loaded: false },
 ]);
 
 fn input_init() -> bool {
@@ -28,7 +29,7 @@ fn input_init() -> bool {
 }
 
 #[track_caller]
-fn modules() -> &'static mut [Module; 4] {
+fn modules() -> &'static mut [Module; 5] {
     MODULES.get()
 }
 

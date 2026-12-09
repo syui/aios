@@ -93,8 +93,8 @@ pub enum Up {
 
 /// /sys/bus/usb のファイル (Linux の bus_attrs と uevent)
 const BUS_FILES: [(&str, u32); 3] = [("drivers_autoprobe", 0o644), ("drivers_probe", 0o200), ("uevent", 0o200)];
-/// /sys/bus/usb/drivers のドライバ (usbhid はモジュールを読みこんだときだけ)
-const DRIVERS: [&str; 4] = ["hub", "usb", "usbfs", "usbhid"];
+/// /sys/bus/usb/drivers のドライバ (usbhid と usb-storage はモジュールを読みこんだときだけ)
+const DRIVERS: [&str; 5] = ["hub", "usb", "usbfs", "usbhid", "usb-storage"];
 /// ドライバのファイル (口のドライバは new_id と remove_id も: Linux の usb_create_newid_files。usb は装置のドライバ)
 const DRV_FILES: [(&str, u32); 5] = [("bind", 0o200), ("new_id", 0o644), ("remove_id", 0o644), ("uevent", 0o200), ("unbind", 0o200)];
 /// 装置のファイル (Linux の dev_attrs、dev_string_attrs と dev_bin_attrs、ルートハブの usb_bus_attrs、dev と uevent)
@@ -304,6 +304,9 @@ fn intf_driver(x: D) -> Option<u8> {
     if crate::usbfs::claimed(x.b, x.d, n) {
         return Some(2);
     }
+    if crate::usbstor::claimed(x.b, x.d, n) {
+        return Some(4);
+    }
     if i.desc[5] == 9 {
         return Some(0);
     }
@@ -311,7 +314,7 @@ fn intf_driver(x: D) -> Option<u8> {
 }
 
 fn drivers() -> impl Iterator<Item = u8> {
-    (0..DRIVERS.len() as u8).filter(|&k| k != 3 || crate::module::loaded("usbhid"))
+    (0..DRIVERS.len() as u8).filter(|&k| (k != 3 || crate::module::loaded("usbhid")) && (k != 4 || crate::module::loaded("usb_storage")))
 }
 
 fn drv_files(k: u8) -> impl Iterator<Item = u8> {

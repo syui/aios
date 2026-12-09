@@ -676,7 +676,7 @@ fn blk_names() -> Vec<(String, u16)> {
 
 /// 区画の番号 (0 はディスク) の MA:MI (/sys/dev/block の名前)
 fn dev_name(num: u16) -> String {
-    let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num: num as usize });
+    let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num: num as usize, disk: 0 });
     format!("{}:{}", ma, mi)
 }
 
@@ -775,7 +775,7 @@ fn disk_file(f: usize) -> bool {
 
 /// ディスク全体の名前 (vda か mmcblk0)
 fn disk_name() -> String {
-    crate::block::part_name(&crate::block::Part { start: 0, len: 0, num: 0 }).trim_start_matches("/dev/").to_string()
+    crate::block::part_name(&crate::block::Part { start: 0, len: 0, num: 0, disk: 0 }).trim_start_matches("/dev/").to_string()
 }
 
 fn part(num: u16) -> Option<crate::block::Part> {
@@ -784,7 +784,7 @@ fn part(num: u16) -> Option<crate::block::Part> {
 
 /// 区画の名前 (vda1、mmcblk0p1)
 fn part_name(num: u16) -> String {
-    crate::block::part_name(&crate::block::Part { start: 0, len: 0, num: num as usize }).trim_start_matches("/dev/").to_string()
+    crate::block::part_name(&crate::block::Part { start: 0, len: 0, num: num as usize, disk: 0 }).trim_start_matches("/dev/").to_string()
 }
 
 /// /sys/block/*/stat の 11 列 (読んだ回数 まとめた数 セクタ ms 書いた回数 まとめた数 セクタ ms 動いている数 ms 重みつき ms)
@@ -1177,7 +1177,7 @@ impl SysInode {
     fn content(&self) -> Result<String, i64> {
         let ncpu = crate::smp::online().max(1);
         let dev = |num: usize| {
-            let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num });
+            let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num, disk: 0 });
             format!("{}:{}\n", ma, mi)
         };
         Ok(match self.node {
@@ -1240,7 +1240,7 @@ impl SysInode {
                 "partscan" => "1\n".into(),
                 "range" => format!("{}\n", crate::block::minors()),
                 "uevent" => {
-                    let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num: 0 });
+                    let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num: 0, disk: 0 });
                     format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ=1\n", ma, mi, disk_name())
                 }
                 _ => "0\n".into(),

@@ -118,6 +118,7 @@ mod gpu;
 mod input;
 mod usbhid;
 mod usbfs;
+mod usbstor;
 mod sound;
 mod module;
 mod virtio_blk;
@@ -300,6 +301,7 @@ pub extern "C" fn kmain() -> ! {
     // FUSE (/dev/fuse とマウント: fuse.rs)
     vfs::register_filesystem("fuse", fuse::mount);
     vfs::register_filesystem_dev("fuseblk", fuse::mount_blk);
+    vfs::register_filesystem_dev("vfat", vfat::mount_dev);
     vfs::register_filesystem("fusectl", fuse::mount_ctl);
     fuse::init();
     loopdev::init();

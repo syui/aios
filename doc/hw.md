@@ -103,7 +103,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (ルートハブのポート: peer と、つながった装置への device のリンク。ハブのポートは N-P-portQ) で、ファイル
   (descriptors、bos_descriptors、idVendor、speed、bMaxPower、bInterfaceClass、interval など) とその中身は Linux の
   drivers/usb/core/ と同じ (ルートハブの descriptor は Linux の hcd.c の表、manufacturer は uname の「sysname release
-  xhci-hcd」)。/sys/bus/usb/devices と /sys/dev/char/189:N はそこへのリンクで、drivers は hub、usb、usbfs と usbhid。
+  xhci-hcd」)。/sys/bus/usb/devices と /sys/dev/char/189:N はそこへのリンクで、drivers は hub、usb、usbfs、usbhid と
+  usb-storage。
   HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、
   report_descriptor、id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と
   /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features (aios の
@@ -139,9 +140,19 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   装置とその下を消し (evdev と /dev/bus/usb の開いている fd は ENODEV、poll は POLLHUP と POLLERR)、つながった装置を
   数える。devnum は Linux の choose_devnum、inputN は通し番号、eventN は空いているいちばん小さい番号。
   まだ: USB 3 のハブの下の装置、Consumer のキー (音の大きさなど)、ジョイスティックとペン、LED をつける出力、
-  キーのくり返し、HID でない USB の装置 (ストレージなど)、usbfs の isochronous の転送とほかの alternate、
+  キーのくり返し、HID とストレージのほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
   ClearPortFeature: STALL)
+- USB のストレージ (kernel/src/usbstor.rs、Linux の drivers/usb/storage と drivers/scsi/sd.c): モジュール usb_storage
+  (`sudo modprobe usb-storage`)。class 8、subclass 6、protocol 0x50 (SCSI と Bulk-Only) の口をつかみ、CBW、中身、CSW で
+  SCSI のコマンドを送る (INQUIRY、TEST UNIT READY、READ CAPACITY、MODE SENSE、READ(10) と WRITE(10) を 1 回に 240
+  セクタ、SuperSpeed は 2048 まで。CHECK CONDITION は REQUEST SENSE を読み、UNIT ATTENTION は出しなおす。止まった端点は
+  CLEAR_FEATURE、おかしい CSW は Bulk-Only Mass Storage Reset)。LUN 0 のディスクを /dev/sdX (8:N、ディスクごとに 16。
+  0600) に、区画 (MBR と GPT) を /dev/sdXN に (block.rs の add_disk)。/proc/partitions と /proc/diskstats、ブロックの
+  ioctl (BLKGETSIZE64、BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKROGET、BLKRAGET、HDIO_GETGEO は Linux の
+  scsicam_bios_param と同じ形)。`mount -t vfat /dev/sda1 DIR` で中の FAT を (vfat.rs の mount_dev。/proc/mounts の印は
+  Linux の既定、stat の blksize はクラスタの大きさ)。まだ: /sys の SCSI (/sys/bus/scsi、hostN、targetH:C:T、H:C:T:L、
+  /sys/block/sdX)、外したときに消す、512 バイトでないセクタ、LUN が 2 つ以上、UAS、ext4 などほかのファイルシステム
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
@@ -159,7 +170,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ポート、ハブごとが同じ (出したままの転送は外すと ESHUTDOWN。ルートハブのポートの GetPortStatus も)。usbfs の転送は
   test/usbxfer.c (ldiff --root。usb.c と同じ装置で: 装置ごとの CONTROL、usb-ccid の BULK、SUBMITURB と REAPURB、
   DISCARDURB、ハブの GetHubDescriptor と GetPortStatus、CLEAR_HALT から SETCONFIGURATION まで) が、ルートのポートでも
-  ハブの下でも同じ。
+  ハブの下でも同じ。ストレージは `-device qemu-xhci -drive
+  if=none,id=stick,format=raw,snapshot=on,file=build/usbstick.img -device usb-storage,drive=stick` と
+  modprobe usb-storage で、test/usbstor.c (ldiff --root。build/usbstick.img の作りかたは usbstor.c の頭: MBR の区画
+  1 つに FAT16) の /dev/sdX、/proc/partitions、ioctl、終わりのセクタの読み書き、vfat のマウントが同じ。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、MSI-X の msi_irqs/ と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。
