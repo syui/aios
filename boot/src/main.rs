@@ -166,7 +166,8 @@ impl File {
         let name = utf16(&path.replace('/', "\\"));
         let mut h = 0usize;
         let r = efi!(self.0, F_OPEN, (usize, *mut usize, *const u16, usize, usize), self.0, &mut h, name.as_ptr(), FILE_MODE_READ, 0);
-        (r == SUCCESS && h != 0).then_some(File(h))
+        // then_some では File(h) を先に作るので、ないファイルのとき h (0) を Close して落ちる
+        (r == SUCCESS && h != 0).then(|| File(h))
     }
 
     /// 読み書きで開く (あるファイルだけ)
@@ -174,7 +175,7 @@ impl File {
         let name = utf16(&path.replace('/', "\\"));
         let mut h = 0usize;
         let r = efi!(self.0, F_OPEN, (usize, *mut usize, *const u16, usize, usize), self.0, &mut h, name.as_ptr(), FILE_MODE_READ | FILE_MODE_WRITE, 0);
-        (r == SUCCESS && h != 0).then_some(File(h))
+        (r == SUCCESS && h != 0).then(|| File(h))
     }
 
     /// 同じディレクトリの中で名前を変える (EFI_FILE_INFO の FileName を変えて SetInfo)。
@@ -566,7 +567,7 @@ extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
         .and_then(|dev| protocol(dev, &SIMPLE_FS_GUID))
         .and_then(|fs| {
             let mut h = 0usize;
-            (efi!(fs, 0x08, (usize, *mut usize), fs, &mut h) == SUCCESS).then_some(File(h))
+            (efi!(fs, 0x08, (usize, *mut usize), fs, &mut h) == SUCCESS).then(|| File(h))
         })
     else {
         say("aiboot: cannot open the boot volume\n");
