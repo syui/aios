@@ -348,15 +348,19 @@ impl Device for NetDev {
                 continue;
             }
             // IPv4 のマルチキャスト (決まりを通ったもの。断片でないもの): IGMP は igmp.rs が読み (smoltcp にもわたす)、
-            // eth0 が入っている組あての UDP は inet.rs が同じポートのソケットみなに (ip_check_mc_rcu)
+            // eth0 が入っている組あての UDP は、その送り元を受けるなら (ip_check_mc_rcu: 送り元のしぼり) inet.rs が同じ
+            // ポートのソケットみなに
             if ipv4_ok(&frame) && frame[23] == 2 {
                 crate::igmp::rx(&frame[14..]);
             }
             if ipv4_ok(&frame) && frame[23] == 17 && matches!(frame[20..22], [0 | 0x40, 0]) {
+                let src = u32::from_be_bytes([frame[26], frame[27], frame[28], frame[29]]);
                 let dst = u32::from_be_bytes([frame[30], frame[31], frame[32], frame[33]]);
                 if crate::igmp::is_multicast(dst) && crate::igmp::has(crate::netlink::ETH_INDEX, dst) {
-                    let tot = 14 + u16::from_be_bytes([frame[16], frame[17]]) as usize;
-                    MC4_LATER.get().push(frame[14..tot].to_vec());
+                    if crate::igmp::accepts(crate::netlink::ETH_INDEX, dst, src) {
+                        let tot = 14 + u16::from_be_bytes([frame[16], frame[17]]) as usize;
+                        MC4_LATER.get().push(frame[14..tot].to_vec());
+                    }
                     continue;
                 }
             }

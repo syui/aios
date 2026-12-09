@@ -3418,6 +3418,22 @@ pub fn proc_igmp() -> alloc::string::String {
     s
 }
 
+/// /proc/net/mcfilter (igmp_mcf_seq_show): 口ごとに、組 (新しいものが先) の送り元を 1 行ずつ: 口の番号と名前、組と
+/// 送り元 (16 進)、INCLUDE と EXCLUDE でしぼっているソケットの数。分けた NET の中は送り元がない
+pub fn proc_mcfilter() -> alloc::string::String {
+    let mut s = alloc::string::String::from("Idx Device        MCA        SRC    INC    EXC\n");
+    if crate::ns::net().is_some() {
+        return s;
+    }
+    for l in view_links() {
+        for (g, a, c) in crate::igmp::sources(l.index) {
+            let n = &l.name[..l.name.len().min(6)];
+            s.push_str(&alloc::format!("{:>3} {:>6} 0x{:08x} 0x{:08x} {:>6} {:>6}\n", l.index, n, g, a, c[1], c[0]));
+        }
+    }
+    s
+}
+
 /// AF_NETLINK のソケットの fd の中身 (file::Kind::Ops)
 pub struct NetlinkFile(pub NetlinkRef);
 

@@ -523,6 +523,7 @@ impl ProcInode {
                 "ipv6_route" => crate::netlink::proc_ipv6_route(),
                 "arp" => crate::netlink::proc_arp(),
                 "igmp" => crate::netlink::proc_igmp(),
+                "mcfilter" => crate::netlink::proc_mcfilter(),
                 "sockstat6" => {
                     let c = crate::inet::counts();
                     alloc::format!("TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n", c.inuse6, c.udp6)
