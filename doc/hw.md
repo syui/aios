@@ -62,9 +62,12 @@ acpi。
   modalias、description (_STR)、adr、uid、status などはあるものだけ (Linux の acpi_show_attr)。uevent と subsystem、
   physical_node (ACPI0007 は cpuN、PNP0A08 は pci0000:00、ほかは同じ名前の platform の装置)。/sys/bus/acpi (devices と
   空の drivers) と、cpuN、pci0000:00、platform の装置の firmware_node はそこへのリンク。AML のメソッドは動かさない
-  (Return だけの _STA は読む。ほかは 0x0f とみる)。test/acpi-boot.sh で起こした QEMU の virt (CPU 2) で手本の Linux と
-  同じ (Linux が platform の装置にする ARMH0011、QEMU0002、PNP0C0C、ACPI0013 と、virtio のない LNRO0005 の
-  physical_node のほか)
+  (Return だけの _STA は読む。ほかは 0x0f とみる)。_HID があり scan handler (PCI の根、CPU など) のない装置は
+  /sys/devices/platform の HID:NN (Linux の acpi_default_enumeration): driver_override、modalias、uevent、subsystem、
+  firmware_node と、ドライバがなければ waiting_for_supplier (0)。ドライバは virtio-mmio (virtio の装置のある
+  LNRO0005) と sbsa-uart (ARMH0011)。/sys/devices/platform/uevent も。test/acpi-boot.sh で起こした QEMU の virt
+  (CPU 2) で手本の Linux と同じ (Linux の acpi-ged (ACPI0013) と acpi-button (PNP0C0C の input/) のドライバ、
+  ARMH0011:00 の下の serial-base の装置と tty/ttyAMA0 (physical_node1 と 2)、efivars.0 と rtc-efi.0 のほか)
 - 確かめかた: `test/acpi-boot.sh [KERNEL]` (aios.img の写しの ESP の /Image をかえて、QEMU の `virt,acpi=on` と AAVMF で
   起こす。AIOS_GIC=3、AIOS_SMP、AIOS_ACPI_CMD と AIOS_ACPI_WAIT)、`AIOS_ACPI=on bin/run.sh`、CI の Boot test (aavmf と
   edk2 に acpi)。GICv2 と GICv3、CPU 2 と 4 で、プロンプト、ext4 のルート、DHCP、swap まで。`test/acpi.c` は、
@@ -133,7 +136,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features (aios の
   ドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、USB の authorized、remove、
   bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、HID の group はいつも 0001、platform の装置の
-  of_node (/sys/firmware/devicetree がない)、ACPI の platform の装置 (virtio のある LNRO0005 のほか)、ディスクの mq/、
+  of_node (/sys/firmware/devicetree がない)、ディスクの mq/、
   bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
   NVMe の admin_timeout、io_timeout、
   reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/: 文字デバイスがない)。NVMe の sqsize は aios の

@@ -85,8 +85,9 @@ pub struct Dev {
     pub parent: u16,
     /// HID:NN
     pub name: String,
-    /// _HID と _CID (Linux の pnp.ids。hid は先頭) と、_CID だけ (cid のファイル)
+    /// _HID と _CID (Linux の pnp.ids。hid は先頭) と、_CID だけ (cid のファイル)。hid は _HID があるか
     ids: Vec<String>,
+    hid: bool,
     cids: Option<Vec<String>>,
     uid: Option<String>,
     desc: Option<String>,
@@ -424,6 +425,7 @@ fn build() -> Vec<Dev> {
                 path,
                 parent: up,
                 name: format!("{}:{:02x}", hid, k),
+                hid: n != 0 && obj(b"_HID").and_then(id_of).is_some(),
                 ids,
                 cids,
                 uid,
@@ -513,6 +515,38 @@ fn cpu_node(n: u16) -> Option<u16> {
 /// 名前が name の装置
 fn named(name: &str) -> Option<u16> {
     devs().iter().position(|d| d.name == name).map(|i| i as u16)
+}
+
+/// scan handler (Linux の acpi_scan_attach_handler) がつかむ ID: PCI の根、PCI の割り込みの線、CPU、container、
+/// メモリ、PNP のシステムの装置 (acpi_pnp)
+const HANDLED: [&str; 11] = ["PNP0A03", "PNP0A08", "PNP0C0F", "ACPI0007", "LNXCPU", "ACPI0004", "PNP0A05", "PNP0A06", "PNP0C80", "PNP0C01", "PNP0C02"];
+
+/// platform の装置になる装置 (Linux の acpi_default_enumeration: _HID があり、scan handler のないもの。名前空間の順)
+fn plats() -> impl Iterator<Item = &'static Dev> {
+    devs().iter().filter(|d| d.hid && !d.ids.iter().any(|i| HANDLED.contains(&i.as_str())))
+}
+
+/// platform の装置になる装置の数と、j 番目の名前と _HID (sysfs.rs の platform の装置の番号 PLAT_ACPI から)
+pub fn plat_count() -> usize {
+    if present() { plats().count() } else { 0 }
+}
+
+pub fn plat_dev(j: u8) -> Option<(&'static str, &'static str)> {
+    if !present() {
+        return None;
+    }
+    plats().nth(j as usize).map(|d| (d.name.as_str(), d.ids[0].as_str()))
+}
+
+/// 名前が name の装置の modalias (platform の装置の modalias と uevent: Linux の acpi_device_modalias)
+pub fn modalias_of(name: &str) -> Option<String> {
+    let d = dev(named(name)?)?;
+    let mut s = String::from("acpi:");
+    for id in &d.ids {
+        s.push_str(id);
+        s.push(':');
+    }
+    Some(s)
 }
 
 /// cpuN、PCI の根、platform の装置 name に firmware_node があるか
@@ -630,14 +664,7 @@ pub fn lookup(a: A, name: &str) -> Result<A, i64> {
 pub fn read(a: A) -> Result<Vec<u8>, i64> {
     let A::File(i, f) = a else { return Err(-EINVAL) };
     let d = dev(i).ok_or(-ENOENT)?;
-    let modalias = || {
-        let mut s = String::from("acpi:");
-        for id in &d.ids {
-            s.push_str(id);
-            s.push(':');
-        }
-        s
-    };
+    let modalias = || modalias_of(&d.name).unwrap_or_default();
     let s = match FILES[f as usize] {
         "path" => format!("{}\n", d.path),
         "hid" => format!("{}\n", d.ids.first().ok_or(-ENOENT)?),

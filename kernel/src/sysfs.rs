@@ -258,8 +258,8 @@ enum Node {
     /// /sys/bus
     Bus,
     /// /sys/bus/platform と devices、drivers、ファイル (EV_BUS_FILES と同じもの)、devices の中のリンク (platform の装置:
-    /// virtio の番号か PLAT_HOST)、drivers の中のドライバ (PLAT_DRIVERS の番号) と、そのファイル (DRV_FILES) とリンク
-    /// (platform の装置)。platform の装置の driver のリンク
+    /// virtio の番号、PLAT_ACPI からの ACPI の装置か PLAT_HOST)、drivers の中のドライバ (PLAT_DRIVERS の番号) と、
+    /// そのファイル (DRV_FILES) とリンク (platform の装置)。platform の装置の driver のリンク
     BusPlatform,
     BusPlatDevs,
     BusPlatDrivers,
@@ -282,9 +282,11 @@ enum Node {
     EvPmuCpus,
     EvPmuDir(u8),
     EvPmuEnt(u8, u8),
-    /// /sys/devices/platform と、その中の virtio-mmio の装置 (virtio の番号: ADDR.virtio_mmio)、そのファイル (HOST_FILES と
-    /// 同じもの) と subsystem
+    /// /sys/devices/platform と、その中の virtio-mmio の装置 (virtio の番号: ADDR.virtio_mmio か LNRO0005:NN) と
+    /// ACPI の装置 (PLAT_ACPI から)、そのファイル (HOST_FILES と同じものと PLAT_WAIT) と subsystem
     Platform,
+    /// /sys/devices/platform/uevent (Linux の platform_bus の装置のもの。中は空)
+    PlatUevent,
     VPlat(u8),
     VPlatFile(u8, u8),
     VPlatSubsys(u8),
@@ -384,35 +386,52 @@ const VIRTIO_DRIVERS: [(&str, bool); 6] =
     [("virtio_blk", false), ("virtio_gpu", true), ("virtio_input", true), ("virtio_net", false), ("virtio_rng", false), ("virtio_snd", true)];
 /// ドライバのディレクトリのファイル (Linux の driver_attrs の bind、unbind と uevent: 書くだけ 0200)
 const DRV_FILES: [&str; 3] = ["bind", "uevent", "unbind"];
-/// /sys/bus/platform/drivers のドライバ (aios が /sys に置く platform の装置のもの: DTB の PCI のホストブリッジと
-/// virtio-mmio)
-const PLAT_DRIVERS: [&str; 2] = ["pci-host-generic", "virtio-mmio"];
-/// platform の装置の番号のうち、PCI のホストブリッジ (ほかは virtio の番号)
+/// /sys/bus/platform/drivers のドライバ (aios が /sys に置く platform の装置のもの: DTB の PCI のホストブリッジ、
+/// virtio-mmio、ACPI の UART (ARMH0011))
+const PLAT_DRIVERS: [&str; 3] = ["pci-host-generic", "virtio-mmio", "sbsa-uart"];
+/// platform の装置の番号のうち、PCI のホストブリッジと、ACPI の装置 (sysacpi::plat_dev の番号 + PLAT_ACPI。virtio の
+/// 装置のあるものは virtio の番号のほう)。ほかは virtio の番号
 const PLAT_HOST: u8 = 255;
+const PLAT_ACPI: u8 = 128;
+/// platform の装置のファイルのうち waiting_for_supplier (ドライバのない ACPI の装置だけ: Linux は fwnode のある装置に
+/// 置き、ドライバがつくと消す)
+const PLAT_WAIT: u8 = 3;
 
 fn virtio_drivers() -> impl Iterator<Item = usize> {
     (0..VIRTIO_DRIVERS.len()).filter(|&d| !VIRTIO_DRIVERS[d].1 || crate::module::loaded(VIRTIO_DRIVERS[d].0))
 }
 
-/// /sys/devices/platform に置くものがあるか (virtio-mmio の装置か、DTB の PCI のホストブリッジ)
+/// /sys/devices/platform に置くものがあるか (virtio-mmio の装置、ACPI の装置か、DTB の PCI のホストブリッジ)
 fn has_platform() -> bool {
-    crate::pci::host().is_some() || crate::virtio::devices().iter().any(|d| matches!(d.at, crate::virtio::At::Mmio(_)))
+    crate::pci::host().is_some() || crate::virtio::devices().iter().any(|d| matches!(d.at, crate::virtio::At::Mmio(_))) || crate::sysacpi::plat_count() > 0
 }
 
-/// platform の装置 (virtio の番号か PLAT_HOST) の名前と、つながっているドライバ (PLAT_DRIVERS の番号)
-fn plat_dev(k: u8) -> Option<(String, usize)> {
+/// platform の装置 (virtio の番号、PLAT_ACPI からか PLAT_HOST) の名前と、つながっているドライバ (PLAT_DRIVERS の
+/// 番号。aios のドライバのない ACPI の装置は None)
+fn plat_dev(k: u8) -> Option<(String, Option<usize>)> {
     if k == PLAT_HOST {
-        return crate::pci::host().map(|h| (h.dir.clone(), 0));
+        return crate::pci::host().map(|h| (h.dir.clone(), Some(0)));
+    }
+    if k >= PLAT_ACPI {
+        let (name, hid) = crate::sysacpi::plat_dev(k - PLAT_ACPI)?;
+        if crate::virtio::devices().iter().any(|d| matches!(d.at, crate::virtio::At::Mmio(pa) if vplat_name(pa) == name)) {
+            return None;
+        }
+        return Some((name.into(), (hid == "ARMH0011").then_some(2)));
     }
     match vdev(k).ok()?.at {
-        crate::virtio::At::Mmio(pa) => Some((vplat_name(pa), 1)),
+        crate::virtio::At::Mmio(pa) => Some((vplat_name(pa), Some(1))),
         _ => None,
     }
 }
 
-/// /sys/devices/platform の装置 (virtio の番号か PLAT_HOST)
+/// /sys/devices/platform の装置 (virtio の番号、PLAT_ACPI からか PLAT_HOST)
 fn plat_devs() -> impl Iterator<Item = u8> {
-    (0..crate::virtio::devices().len() as u8).chain(core::iter::once(PLAT_HOST)).filter(|&k| plat_dev(k).is_some())
+    let acpi = crate::sysacpi::plat_count().min((PLAT_HOST - PLAT_ACPI) as usize) as u8;
+    (0..(crate::virtio::devices().len() as u8).min(PLAT_ACPI))
+        .chain(PLAT_ACPI..PLAT_ACPI + acpi)
+        .chain(core::iter::once(PLAT_HOST))
+        .filter(|&k| plat_dev(k).is_some())
 }
 
 /// platform の装置 name があるか、platform の装置 k の名前 (sysacpi.rs の physical_node と firmware_node)
@@ -996,6 +1015,7 @@ impl SysInode {
             Node::EvPmuDir(d) => 0xa_0f10 + d as u64,
             Node::EvPmuEnt(d, i) => 0xa_1000 + ((d as u64) << 8) + i as u64,
             Node::Platform => 24,
+            Node::PlatUevent => 35,
             Node::DevCharLink(i) => 0x6_0000 + ((i as u64) << 5),
             Node::VPlat(k) => 0xe_0000 + ((k as u64) << 8),
             Node::VPlatFile(k, f) => 0xe_0000 + ((k as u64) << 8) + 3 + f as u64,
@@ -1155,6 +1175,7 @@ impl SysInode {
             Node::NetFile(n, _) | Node::NetStats(n) => Node::Net(n),
             Node::NetStat(n, _) => Node::NetStats(n),
             Node::System | Node::Platform => Node::Devices,
+            Node::PlatUevent => Node::Platform,
             Node::Cpu => Node::System,
             Node::CpuFile(_) | Node::CpuN(_) | Node::Vulns => Node::Cpu,
             Node::CpuOnline(n) => Node::CpuN(n),
@@ -1283,7 +1304,7 @@ impl SysInode {
             Node::NetLink(n, 0) => return Some(format!("../../../virtio{}", net_virtio(n)?)),
             Node::NetLink(n, _) => return Some(format!("{}class/net", up(net_path(n).1))),
             Node::PlatDrvLink(_, k) => return Some(format!("../../../../devices/platform/{}", plat_dev(k)?.0)),
-            Node::PlatDriver(k) => return Some(format!("../../../bus/platform/drivers/{}", PLAT_DRIVERS[plat_dev(k)?.1])),
+            Node::PlatDriver(k) => return Some(format!("../../../bus/platform/drivers/{}", PLAT_DRIVERS[plat_dev(k)?.1?])),
             Node::VirtioDrvLink(_, k) => return Some(format!("../../../../devices/{}", virtio_path(k)?.0)),
             // /sys/devices/道/virtioN/driver と subsystem
             Node::VirtioLink(k, 0) => return Some(format!("{}bus/virtio/drivers/{}", up(1 + virtio_path(k)?.1), vdev(k).ok()?.driver?)),
@@ -1327,12 +1348,22 @@ impl SysInode {
             Node::BusVirtioFile(_) | Node::BusPlatFile(_) => String::new(),
             // 書くだけのもの (Linux は読むために開くと EACCES)
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => return Err(-EACCES),
-            // virtio-mmio の platform の装置 (Linux の driver_override_show、modalias_show、of_device_uevent。ACPI で
-            // 起こしたなら acpi_device_modalias と acpi_device_uevent_modalias)
+            // virtio-mmio と ACPI の platform の装置 (Linux の driver_override_show、modalias_show、of_device_uevent。
+            // ACPI で起こしたなら acpi_device_modalias と acpi_device_uevent_modalias。waiting_for_supplier は
+            // 待っている装置がないので 0)
             Node::VPlatFile(_, 0) => "(null)\n".into(),
-            Node::VPlatFile(_, 1) if crate::acpi::present() => "acpi:LNRO0005:\n".into(),
+            Node::PlatUevent => String::new(),
+            Node::VPlatFile(_, PLAT_WAIT) => "0\n".into(),
+            Node::VPlatFile(k, f) if crate::acpi::present() => {
+                let (name, drv) = plat_dev(k).ok_or(-ENOENT)?;
+                let m = crate::sysacpi::modalias_of(&name).unwrap_or_default();
+                match (f, drv) {
+                    (1, _) => format!("{}\n", m),
+                    (_, Some(d)) => format!("DRIVER={}\nMODALIAS={}\n", PLAT_DRIVERS[d], m),
+                    _ => format!("MODALIAS={}\n", m),
+                }
+            }
             Node::VPlatFile(_, 1) => "of:Nvirtio_mmioT(null)Cvirtio,mmio\n".into(),
-            Node::VPlatFile(_, _) if crate::acpi::present() => "DRIVER=virtio-mmio\nMODALIAS=acpi:LNRO0005:\n".into(),
             Node::VPlatFile(k, _) => match vdev(k)?.at {
                 crate::virtio::At::Mmio(pa) => format!(
                     "DRIVER=virtio-mmio\nOF_NAME=virtio_mmio\nOF_FULLNAME=/virtio_mmio@{:x}\nOF_COMPATIBLE_0=virtio,mmio\nOF_COMPATIBLE_N=1\nMODALIAS=of:Nvirtio_mmioT(null)Cvirtio,mmio\n",
@@ -1579,6 +1610,8 @@ impl Inode for SysInode {
             Node::EfiFile(1) | Node::AcpiTable(_) => S_IFREG | 0o400,
             // uevent は root が書ける (Linux と同じ形。書いても何もしない)
             Node::ChrUevent(_) | Node::VirtioFile(_, 4) | Node::AcpiForceRemove | Node::AcpiHpEnabled(_) | Node::PciRootFile(0) => S_IFREG | 0o644,
+            Node::VPlatFile(_, PLAT_WAIT) => S_IFREG | 0o444,
+            Node::PlatUevent => S_IFREG | 0o644,
             Node::VPlatFile(_, f) => S_IFREG | HOST_FILES[f as usize].1,
             Node::DiskFile(f) => S_IFREG | DISK_FILES[f as usize].1,
             Node::PartFile(_, 9) | Node::NetFile(_, 7) | Node::InpSubFile(_, 2, 1) => S_IFREG | 0o644,
@@ -1687,7 +1720,7 @@ impl Inode for SysInode {
     fn write_at(&self, off: usize, b: &[u8]) -> Result<usize, i64> {
         match self.node {
             // uevent に書くと Linux はその装置のできごとをもう一度出す (udev の trigger)。aios には udev がないので受けとるだけ
-            Node::VPlatFile(_, 2) | Node::ChrUevent(_) | Node::VirtioFile(_, 4) => Ok(b.len()),
+            Node::VPlatFile(_, 2) | Node::PlatUevent | Node::ChrUevent(_) | Node::VirtioFile(_, 4) => Ok(b.len()),
             Node::DiskFile(19) | Node::PartFile(_, 9) | Node::NetFile(_, 7) | Node::InpFile(_, 5) | Node::InpSubFile(_, 2, 1) => Ok(b.len()),
             // bdi の uevent は受けとるだけ。上限と先読みを変えるのは、まだ
             Node::BdiFile(_, f) if BDI_FILES[f as usize].0 == "uevent" => Ok(b.len()),
@@ -1814,12 +1847,16 @@ impl Inode for SysInode {
             },
             Node::BusPlatDevs => Node::BusPlatLink(plat_devs().find(|&k| plat_dev(k).is_some_and(|d| d.0 == name)).ok_or(-ENOENT)?),
             Node::BusPlatDrivers => {
-                let d = PLAT_DRIVERS.iter().position(|d| *d == name).filter(|&d| plat_devs().any(|k| plat_dev(k).is_some_and(|p| p.1 == d))).ok_or(-ENOENT)?;
+                let d = PLAT_DRIVERS
+                    .iter()
+                    .position(|d| *d == name)
+                    .filter(|&d| plat_devs().any(|k| plat_dev(k).is_some_and(|p| p.1 == Some(d))))
+                    .ok_or(-ENOENT)?;
                 Node::PlatDrv(d as u8)
             }
             Node::PlatDrv(d) => match DRV_FILES.iter().position(|f| *f == name) {
                 Some(f) => Node::PlatDrvFile(d, f as u8),
-                None => Node::PlatDrvLink(d, plat_devs().find(|&k| plat_dev(k).is_some_and(|p| p.0 == name && p.1 == d as usize)).ok_or(-ENOENT)?),
+                None => Node::PlatDrvLink(d, plat_devs().find(|&k| plat_dev(k).is_some_and(|p| p.0 == name && p.1 == Some(d as usize))).ok_or(-ENOENT)?),
             },
             Node::Bus if name == "event_source" => Node::EvBus,
             Node::Bus if name == "usb" => Node::Usb(crate::sysusb::U::Bus),
@@ -1930,15 +1967,14 @@ impl Inode for SysInode {
                 };
                 Node::ClassPciBusLink(b)
             }
-            Node::Platform => {
-                let k = crate::virtio::devices().iter().position(|d| matches!(d.at, crate::virtio::At::Mmio(pa) if vplat_name(pa) == name)).ok_or(-ENOENT)?;
-                Node::VPlat(k as u8)
-            }
+            Node::Platform if name == "uevent" => Node::PlatUevent,
+            Node::Platform => Node::VPlat(plat_devs().find(|&k| k != PLAT_HOST && plat_dev(k).is_some_and(|d| d.0 == name)).ok_or(-ENOENT)?),
             Node::VPlat(k) => match name {
-                "driver" => Node::PlatDriver(k),
+                "driver" if plat_dev(k).is_some_and(|d| d.1.is_some()) => Node::PlatDriver(k),
                 "firmware_node" if plat_dev(k).is_some_and(|d| crate::sysacpi::plat_fw(&d.0)) => Node::AcpiNs(crate::sysacpi::A::FwPlat(k)),
                 "subsystem" => Node::VPlatSubsys(k),
-                _ if name == format!("virtio{}", k) => Node::Virtio(k),
+                "waiting_for_supplier" if k >= PLAT_ACPI && plat_dev(k).is_some_and(|d| d.1.is_none()) => Node::VPlatFile(k, PLAT_WAIT),
+                _ if k < PLAT_ACPI && name == format!("virtio{}", k) => Node::Virtio(k),
                 _ => Node::VPlatFile(k, HOST_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
             },
             Node::Virtio(k) => match name {
@@ -2481,7 +2517,7 @@ impl Inode for SysInode {
             }
             Node::BusPlatDrivers => {
                 for (d, n) in PLAT_DRIVERS.iter().enumerate() {
-                    if plat_devs().any(|k| plat_dev(k).is_some_and(|p| p.1 == d)) {
+                    if plat_devs().any(|k| plat_dev(k).is_some_and(|p| p.1 == Some(d))) {
                         add((*n).into(), Node::PlatDrv(d as u8));
                     }
                 }
@@ -2491,7 +2527,7 @@ impl Inode for SysInode {
                     add((*n).into(), Node::PlatDrvFile(d, f as u8));
                 }
                 for k in plat_devs() {
-                    if let Some((n, _)) = plat_dev(k).filter(|p| p.1 == d as usize) {
+                    if let Some((n, _)) = plat_dev(k).filter(|p| p.1 == Some(d as usize)) {
                         add(n, Node::PlatDrvLink(d, k));
                     }
                 }
@@ -2607,25 +2643,31 @@ impl Inode for SysInode {
                 }
             }
             Node::Platform => {
-                for (k, d) in crate::virtio::devices().iter().enumerate() {
-                    if let crate::virtio::At::Mmio(pa) = d.at {
-                        add(vplat_name(pa), Node::VPlat(k as u8));
-                    }
+                add("uevent".into(), Node::PlatUevent);
+                for k in plat_devs().filter(|&k| k != PLAT_HOST) {
+                    add(plat_dev(k).map_or(String::new(), |d| d.0), Node::VPlat(k));
                 }
                 if let Some(h) = crate::pci::host() {
                     add(h.dir.clone(), Node::PciHost);
                 }
             }
             Node::VPlat(k) => {
-                add("driver".into(), Node::PlatDriver(k));
+                let (name, drv) = plat_dev(k).ok_or(-ENOENT)?;
+                if drv.is_some() {
+                    add("driver".into(), Node::PlatDriver(k));
+                }
                 for (f, e) in HOST_FILES.iter().enumerate() {
                     add(e.0.into(), Node::VPlatFile(k, f as u8));
                 }
                 add("subsystem".into(), Node::VPlatSubsys(k));
-                if plat_dev(k).is_some_and(|d| crate::sysacpi::plat_fw(&d.0)) {
+                if crate::sysacpi::plat_fw(&name) {
                     add("firmware_node".into(), Node::AcpiNs(crate::sysacpi::A::FwPlat(k)));
                 }
-                add(format!("virtio{}", k), Node::Virtio(k));
+                if k < PLAT_ACPI {
+                    add(format!("virtio{}", k), Node::Virtio(k));
+                } else if drv.is_none() {
+                    add("waiting_for_supplier".into(), Node::VPlatFile(k, PLAT_WAIT));
+                }
             }
             Node::Virtio(k) => {
                 for (f, e) in VIRTIO_FILES.iter().enumerate() {
