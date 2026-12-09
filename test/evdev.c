@@ -8,6 +8,9 @@
 //                    input_inject_event) をどの fd も読むか: 1 つの SYN_REPORT までのまとまりで読めること、同じキーの
 //                    押したままや 0 の REL は捨てること、EVIOCGRAB、EVIOCSCLOCKID (時計を変えると SYN_DROPPED)、
 //                    あふれ (SYN_DROPPED と、いちばん新しいもの)、EVIOCREVOKE、開くまえのイベントは読まないこと
+//   evdev ioctls     装置ごとに EVIOCGPHYS、EVIOCGUNIQ、EVIOCGPROP、EVIOCGKEY / LED / SND / SW (いまの様子と、その
+//                    種類の溜まったイベントを捨てること)、EVIOCGREP / SREP、EVIOCGEFFECTS、EVIOCGMTSLOTS、EVIOCSABS、
+//                    EVIOCGMASK / SMASK (fd ごとに種類や番号を読まない)、押したままのキーのくり返し
 // 装置は QEMU の -device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet (aios は AIOS_QEMU_ARGS と
 // modprobe usbhid、Linux は test/linux-vm.sh rootexec と LINUX_QEMU_ARGS: ノードは root だけのもの)。1 行ずつ出す (aios と Linux で同じか、
 // test/ldiff.sh でくらべる)。終わりの番号は思ったものでなかった数
@@ -517,11 +520,212 @@ static void clients(struct dev *d) {
   close(b);
 }
 
+// ---- evdev ioctls ----
+
+// 文字の答え (EVIOCGPHYS、EVIOCGUNIQ): 長さと、NUL までの中身
+static void str_ioctl(const char *what, int fd, unsigned long req, int len) {
+  char b[256];
+  memset(b, 'x', sizeof b);
+  int r = ioctl(fd, req, b);
+  if (r < 0) {
+    printf("  %s = %s\n", what, ename(errno));
+    return;
+  }
+  printf("  %s = %d \"%.*s\"%s\n", what, r, (int)strnlen(b, r), b, r > 0 && b[r - 1] ? " (no NUL)" : "");
+}
+
+// ビットの答え: 長さと、立っている番号
+static void bits_ioctl(const char *what, int fd, unsigned long req) {
+  unsigned char b[256];
+  memset(b, 0, sizeof b);
+  int r = ioctl(fd, req, b);
+  if (r < 0) {
+    printf("  %s = %s\n", what, ename(errno));
+    return;
+  }
+  printf("  %s = %d:", what, r);
+  int any = 0;
+  for (int i = 0; i < r * 8; i++)
+    if (b[i / 8] >> (i % 8) & 1) {
+      printf(" %d", i);
+      any = 1;
+    }
+  printf("%s\n", any ? "" : " -");
+}
+
+struct mask {
+  unsigned int type, codes_size;
+  unsigned long long codes_ptr;
+};
+
+static void get_mask(const char *what, int fd, int type, int size) {
+  unsigned char b[128];
+  memset(b, 0xaa, sizeof b);
+  struct mask m = {type, size, (unsigned long long)(unsigned long)b};
+  int r = ioctl(fd, EVIOCGMASK, &m);
+  if (r < 0) {
+    printf("  %s = %s\n", what, ename(errno));
+    return;
+  }
+  printf("  %s = %d:", what, r);
+  for (int i = 0; i < size && i < 16; i++)
+    printf(" %02x", b[i]);
+  printf("\n");
+}
+
+static void set_mask(const char *what, int fd, int type, const unsigned char *codes, int size) {
+  struct mask m = {type, size, (unsigned long long)(unsigned long)codes};
+  ret(what, ioctl(fd, EVIOCSMASK, &m));
+}
+
+static void ioctls(struct dev *d) {
+  printf("%s\n", d->name);
+  int a = dev_open(d->path), b = dev_open(d->path);
+  if (a < 0 || b < 0)
+    return;
+  str_ioctl("phys", a, EVIOCGPHYS(256), 256);
+  str_ioctl("phys 4", a, EVIOCGPHYS(4), 4);
+  str_ioctl("uniq", a, EVIOCGUNIQ(256), 256);
+  bits_ioctl("prop", a, EVIOCGPROP(256));
+  bits_ioctl("prop 1", a, EVIOCGPROP(1));
+  bits_ioctl("key", a, EVIOCGKEY(256));
+  bits_ioctl("key 2", a, EVIOCGKEY(2));
+  bits_ioctl("led", a, EVIOCGLED(256));
+  bits_ioctl("snd", a, EVIOCGSND(256));
+  bits_ioctl("sw", a, EVIOCGSW(256));
+  int eff = -1;
+  ret("effects", ioctl(a, EVIOCGEFFECTS, &eff));
+  printf("  effects: %d\n", eff);
+  int slots[4] = {ABS_MT_SLOT};
+  ret("mtslots", ioctl(a, EVIOCGMTSLOTS(sizeof slots), slots));
+  unsigned int rep[2] = {7, 7};
+  ret("getrep", ioctl(a, EVIOCGREP, rep));
+  printf("  rep: %u %u\n", rep[0], rep[1]);
+  int k = key_of(a);
+  if (k < 0) {
+    printf("  no key\n");
+    close(a);
+    close(b);
+    return;
+  }
+  printf("  key %d\n", k);
+  // 押したままを EVIOCGKEY で見て、その fd に溜まった KEY を捨てる (ほかの種類と、ほかの fd は残る)
+  int msc = has_bit(a, EV_MSC, MSC_SCAN);
+  int pk[] = {EV_MSC, MSC_SCAN, 0x70004, EV_KEY, k, 1, EV_SYN, SYN_REPORT, 0};
+  ret("write press", msc ? put(a, 3, pk) : put(a, 2, pk + 3));
+  bits_ioctl("key", a, EVIOCGKEY(256));
+  drain("a", a);
+  drain("b", b);
+  int rk[] = {EV_KEY, k, 0, EV_SYN, SYN_REPORT, 0};
+  ret("write release", put(a, 2, rk));
+  bits_ioctl("key", a, EVIOCGKEY(256));
+  drain("a", a);
+  drain("b", b);
+  // EVIOCSREP: EV_REP のイベントになって、つぎの SYN_REPORT といっしょに読める
+  unsigned int nrep[2] = {500, 50};
+  ret("setrep 500 50", ioctl(a, EVIOCSREP, nrep));
+  ret("getrep", ioctl(a, EVIOCGREP, rep));
+  printf("  rep: %u %u\n", rep[0], rep[1]);
+  drain("a", a);
+  int pr[] = {EV_KEY, k, 1, EV_SYN, SYN_REPORT, 0, EV_KEY, k, 0, EV_SYN, SYN_REPORT, 0};
+  ret("write press+release", put(a, 4, pr));
+  drain("a", a);
+  nrep[0] = 250;
+  nrep[1] = 33;
+  ret("setrep 250 33", ioctl(a, EVIOCSREP, nrep));
+  ret("write press+release", put(a, 4, pr));
+  drain("a", a);
+  drain("b", b);
+  // ソフトのキーのくり返し (EV_REP のある装置): 押したまま 400 ms で value 2、その SYN_REPORT は value 1。放せば止まる
+  if (has_bit(a, 0, EV_REP)) {
+    put(a, 2, pr);
+    usleep(400000);
+    put(a, 2, pr + 6);
+    struct input_event e[256];
+    long n = read(a, e, sizeof e);
+    n = n < 0 ? 0 : n / sizeof e[0];
+    int reps = 0, ok = n >= 4;
+    for (long i = 2; i + 2 < n; i += 2) {
+      ok &= e[i].type == EV_KEY && e[i].code == k && e[i].value == 2 && e[i + 1].type == EV_SYN && e[i + 1].value == 1;
+      reps++;
+    }
+    printf("  repeat: %s %s/%d/%d %s/%d/%d ... %s/%d/%d %s/%d/%d\n", reps > 0 && ok ? "ok" : "bad", type_name(e[0].type), e[0].code,
+           e[0].value, type_name(e[2].type), e[2].code, e[2].value, type_name(e[n - 2].type), e[n - 2].code, e[n - 2].value,
+           type_name(e[n - 1].type), e[n - 1].code, e[n - 1].value);
+    usleep(300000);
+    drain("a after release", a);
+    while (read(b, e, sizeof e) > 0)
+      ;
+  }
+  // LED: EVIOCGLED で見えて、溜まった LED は捨てる
+  if (has_bit(a, EV_LED, LED_CAPSL)) {
+    int l1[] = {EV_LED, LED_CAPSL, 1, EV_SYN, SYN_REPORT, 0};
+    ret("write led on", put(a, 2, l1));
+    bits_ioctl("led", a, EVIOCGLED(256));
+    drain("a", a);
+    drain("b", b);
+    int l0[] = {EV_LED, LED_CAPSL, 0, EV_SYN, SYN_REPORT, 0};
+    ret("write led off", put(a, 2, l0));
+    bits_ioctl("led", b, EVIOCGLED(256));
+    drain("a", a);
+    drain("b", b);
+  }
+  // EVIOCSABS: 軸の決まりをかえる (なければ EINVAL)
+  struct input_absinfo ai, old;
+  ret("getabs x", ioctl(a, EVIOCGABS(ABS_X), &old));
+  ai = old;
+  ai.minimum = 3;
+  ai.maximum = 999;
+  ai.fuzz = 0;
+  ai.resolution = 5;
+  ret("setabs x", ioctl(a, EVIOCSABS(ABS_X), &ai));
+  memset(&ai, 0, sizeof ai);
+  if (ioctl(b, EVIOCGABS(ABS_X), &ai) == 0)
+    printf("  abs x: min %d max %d res %d\n", ai.minimum, ai.maximum, ai.resolution);
+  ret("setabs x back", ioctl(a, EVIOCSABS(ABS_X), &old));
+  ret("setabs mt_slot", ioctl(a, EVIOCSABS(ABS_MT_SLOT), &old));
+  // EVIOCGMASK / EVIOCSMASK
+  get_mask("getmask 0", a, 0, 8);
+  get_mask("getmask key", a, EV_KEY, 8);
+  get_mask("getmask 99", a, 99, 8);
+  unsigned char m0[8] = {0};
+  m0[0] = 1 << EV_SYN | 1 << EV_KEY;
+  set_mask("setmask 0 (SYN KEY)", a, 0, m0, sizeof m0);
+  get_mask("getmask 0", a, 0, 8);
+  if (msc) {
+    ret("write msc+press", put(a, 3, pk));
+    drain("a", a);
+    drain("b", b);
+    ret("write release", put(a, 2, rk));
+    drain("a", a);
+    drain("b", b);
+  }
+  unsigned char mk_[96] = {0};
+  set_mask("setmask key (none)", a, EV_KEY, mk_, sizeof mk_);
+  get_mask("getmask key", a, EV_KEY, 8);
+  ret("write press+release", put(a, 4, pr));
+  drain("a", a);
+  drain("b", b);
+  set_mask("setmask 99", a, 99, mk_, sizeof mk_);
+  memset(mk_, 0xff, sizeof mk_);
+  set_mask("setmask key (all)", a, EV_KEY, mk_, sizeof mk_);
+  set_mask("setmask 0 (all)", a, 0, mk_, 8);
+  ret("write press+release", put(a, 4, pr));
+  drain("a", a);
+  struct mask bad_ = {EV_KEY, 8, 1};
+  ret("setmask bad ptr", ioctl(a, EVIOCSMASK, &bad_));
+  close(a);
+  close(b);
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   open_all();
   printf("devices: %d\n", ndev);
-  if (argc > 1 && !strcmp(argv[1], "clients")) {
+  if (argc > 1 && !strcmp(argv[1], "ioctls")) {
+    for (int i = 0; i < ndev; i++)
+      ioctls(&devs[i]);
+  } else if (argc > 1 && !strcmp(argv[1], "clients")) {
     for (int i = 0; i < ndev; i++)
       clients(&devs[i]);
   } else if (argc > 2 && !strcmp(argv[1], "read")) {

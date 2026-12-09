@@ -163,8 +163,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   SYN_DROPPED、読めるのは SYN_REPORT で閉じたところまで、開くまえのイベントは読まない。変わらないキー、LED、SW、軸と
   0 の REL は捨てる (input_get_disposition)。fd に書いたイベントも装置のイベントになる (evdev_write)。ioctl は
   EVIOCGRAB (つかんだ fd だけが読む。閉じると放す)、EVIOCREVOKE (そのあと ENODEV、poll は POLLHUP と POLLERR)、
-  EVIOCSCLOCKID (時刻を CLOCK_REALTIME、MONOTONIC、BOOTTIME で。変えたとき溜まっていれば SYN_DROPPED) も。知らない
-  ioctl は EINVAL
+  EVIOCSCLOCKID (時刻を CLOCK_REALTIME、MONOTONIC、BOOTTIME で。変えたとき溜まっていれば SYN_DROPPED)、EVIOCGPHYS と
+  EVIOCGUNIQ (ないものは ENOENT)、EVIOCGPROP、EVIOCGKEY / LED / SND / SW (いまの様子。その fd に溜まったその種類の
+  イベントは捨てる: evdev_handle_get_val)、EVIOCGREP / SREP (EV_REP のイベントとして入れる。EV_REP のない装置は
+  ENOSYS)、EVIOCSABS、EVIOCGMASK / SMASK (fd ごとに読まない種類と番号)、EVIOCGEFFECTS (0)、EVIOCGMTSLOTS (EINVAL)
+  も。知らない ioctl は EINVAL。EV_REP のある装置は押したキーを REP_DELAY (250 ms) のあと REP_PERIOD (33 ms) ごとに
+  value 2 でくり返す (SYN_REPORT は value 1。Linux のソフトのくり返し: timer の hr_hook)
 - xHCI と USB の HID (kernel/src/xhci.rs と usbhid.rs、Linux の drivers/usb/host/xhci*.c と drivers/hid/): class 0c:03:30 の
   装置 (UEFI の機械や UTM のキーボードとマウス)。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
   リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
@@ -212,7 +216,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   手本の Linux (`test/linux-vm.sh rootexec` に同じ LINUX_QEMU_ARGS) と同じ。DTB と ACPI の両方で。`evdev clients` (fd を
   いくつも開いて、書いたイベントをどれも読むか、GRAB、REVOKE、時計、あふれ) も、virtio-keyboard と virtio-tablet
   (手本の Linux は `-global virtio-mmio.force-legacy=false` も: virtio_input は VERSION_1 だけ) と USB の 3 つで
-  同じ。test/usb.c (ldiff
+  同じ。`evdev ioctls` (上の ioctl と、押したままのくり返し) も同じ。test/usb.c (ldiff
   --root) は qemu-xhci,p2=8,p3=8 に -device usb-ccid (ドライバのない口) も足して、/sys/bus/usb、装置ごとの中 (HID の
   装置、端点、ポートも)、/sys/bus/hid、/dev/bus/usb (読む、位置、ioctl、口をつかむ) と /sys/dev/char/189:N が、上の
   「まだ」と urbnum のほか同じ (usb.c は装置を数えおわるまで待つ。sysclass.c は待たないので、手本の Linux では足りない

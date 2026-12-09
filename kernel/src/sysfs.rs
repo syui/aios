@@ -851,6 +851,12 @@ fn inp_sys(n: u8) -> Result<crate::input::Sys, i64> {
     Ok(s)
 }
 
+/// 入力の装置 n の phys と uniq (input.rs の EVIOCGPHYS と EVIOCGUNIQ)
+pub fn input_strs(n: usize) -> (String, Option<String>) {
+    let n = n as u8;
+    (inp_phys(n), inp_sys(n).ok().and_then(|s| s.uniq))
+}
+
 /// 入力の装置の phys (virtio は virtioN/input0、USB の HID は HID の装置のもの: usb-PCI-PORT/inputI、電源ボタンは
 /// HID/button/input0: Linux の acpi_button_probe)
 fn inp_phys(n: u8) -> String {
