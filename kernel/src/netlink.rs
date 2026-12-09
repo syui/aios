@@ -877,15 +877,26 @@ pub const ETH_FLAGS: u16 = 0x1043;
 /// IFF_LOWER_UP (netlink の ifi_flags だけ)
 const IFF_LOWER_UP: u32 = 0x10000;
 const IFF_UP: u32 = 0x1;
+const IFF_RUNNING: u32 = 0x40;
+const RTNLGRP_LINK: u32 = 1;
 const IFF_LOOPBACK: u32 = 0x8;
 
-/// 口の並び: lo と、ネットワークの装置があれば eth0
+/// 口の並び: lo と、ネットワークの装置があれば eth0 (リンクが下がっていれば IFF_RUNNING も IFF_LOWER_UP もない)
 pub fn links() -> Vec<Link> {
     let mut v = alloc::vec![Link { index: LO_INDEX, name: "lo", typ: 772, flags: LO_FLAGS as u32 | IFF_LOWER_UP, mtu: 65536, addr: [0; 6], brd: [0; 6], stats: crate::net::stats(true) }];
-    if crate::net::get().is_some() {
-        v.push(Link { index: ETH_INDEX, name: crate::net::IFNAME, typ: 1, flags: ETH_FLAGS as u32 | IFF_LOWER_UP, mtu: 1500, addr: crate::net::mac().unwrap_or_default(), brd: [0xff; 6], stats: crate::net::stats(false) });
+    if let Some((up, _, _)) = crate::net::carrier() {
+        let flags = if up { ETH_FLAGS as u32 | IFF_LOWER_UP } else { ETH_FLAGS as u32 & !IFF_RUNNING };
+        v.push(Link { index: ETH_INDEX, name: crate::net::IFNAME, typ: 1, flags, mtu: 1500, addr: crate::net::mac().unwrap_or_default(), brd: [0xff; 6], stats: crate::net::stats(false) });
     }
     v
+}
+
+/// eth0 のリンクが上がった・下がった (linkwatch の netif_state_change: RTNLGRP_LINK へ RTM_NEWLINK、ifi_change は 0)
+pub fn link_changed() {
+    let Some(l) = links().into_iter().find(|l| l.index == ETH_INDEX) else { return };
+    let mut d = Vec::new();
+    put_link(&mut d, &l, 0, 0, 0);
+    notify(RTNLGRP_LINK, d);
 }
 
 /// いまのプロセスから見える口 (Linux の dev_net)。分けた NET の中は、その NET の lo だけ: はじめは DOWN
@@ -1096,7 +1107,9 @@ fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
     attr_u32(&mut p, IFLA_TXQLEN, 1000);
     // IF_OPER_UNKNOWN (lo)、IF_OPER_DOWN (DOWN の lo: 分けた NET のはじめ) と IF_OPER_UP
     let up = l.flags & IFF_UP != 0;
-    attr(&mut p, IFLA_OPERSTATE, &[if lo && up { 0 } else if lo { 2 } else { 6 }]);
+    // eth0 は carrier がなければ IF_OPER_DOWN (rfc2863 の default_operstate)
+    let (carrier, ups, downs) = if lo { (true, 0, 0) } else { crate::net::carrier().unwrap_or((true, 1, 1)) };
+    attr(&mut p, IFLA_OPERSTATE, &[if lo && up { 0 } else if lo || !carrier { 2 } else { 6 }]);
     attr(&mut p, IFLA_LINKMODE, &[0]);
     // lo はほかの名前空間へ動かせない
     attr(&mut p, IFLA_NETNS_IMMUTABLE, &[lo as u8]);
@@ -1119,11 +1132,11 @@ fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
     attr_u32(&mut p, IFLA_MAX_PACING_OFFLOAD_HORIZON, 0);
     attr_u32(&mut p, IFLA_PACING_OFFLOAD, 0);
     attr_u32(&mut p, IFLA_NUM_RX_QUEUES, 1);
-    attr(&mut p, IFLA_CARRIER, &[1]);
-    // eth0 は起動のときに 1 度下がって上がった (virtio-net の probe)
-    attr_u32(&mut p, IFLA_CARRIER_CHANGES, if lo { 0 } else { 2 });
-    attr_u32(&mut p, IFLA_CARRIER_UP_COUNT, if lo { 0 } else { 1 });
-    attr_u32(&mut p, IFLA_CARRIER_DOWN_COUNT, if lo { 0 } else { 1 });
+    attr(&mut p, IFLA_CARRIER, &[carrier as u8]);
+    // eth0 は起動のときに 1 度下がって上がった (virtio-net の probe)。そのあとはリンクの上がり下がり
+    attr_u32(&mut p, IFLA_CARRIER_CHANGES, ups + downs);
+    attr_u32(&mut p, IFLA_CARRIER_UP_COUNT, ups);
+    attr_u32(&mut p, IFLA_CARRIER_DOWN_COUNT, downs);
     // virtio-net の hdr (12 バイト) の場所
     attr(&mut p, IFLA_HEADROOM, &(if lo { 0u16 } else { 12 }).to_le_bytes());
     attr(&mut p, IFLA_TAILROOM, &0u16.to_le_bytes());
@@ -1205,7 +1218,7 @@ fn put_mcast(d: &mut Vec<u8>, hdr: (u8, i32, u16, u16, u32, u32), addr: &[u8], u
 
 /// eth0 の装置のマルチキャストの MAC (dev->mc: 入れた順) と、それを使う組の数。ff02::1 (ipv6_add_dev)、224.0.0.1
 /// (ip_mc_up)、そのあとの IPv6 の組 (scope が link-local より狭いもの (ff01::) はのぞく: igmp6_group_added)
-fn eth_macs() -> Vec<([u8; 6], u32)> {
+pub fn eth_macs() -> Vec<([u8; 6], u32)> {
     let mut v: Vec<([u8; 6], u32)> = alloc::vec![([0x33, 0x33, 0, 0, 0, 1], 1), ([0x01, 0x00, 0x5e, 0, 0, 1], 1)];
     for (g, _) in crate::addrconf::mc_list(ETH_INDEX) {
         if g == crate::addrconf::ALL_NODES || ((g >> 112) & 0xf) < 2 {
@@ -1250,6 +1263,7 @@ pub fn mc6_sync() {
             crate::addrconf::mld_change(g, true);
         }
     }
+    crate::net::rx_mode_sync();
 }
 
 /// RTM_GETMULTICAST の dump (AF_INET、AF_INET6、AF_PACKET。中身と NLMSG_DONE は 1 つのデータグラム)。ifaddrmsg の

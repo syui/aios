@@ -52,14 +52,16 @@ fn dev(rest: &[&str]) -> std::io::Result<String> {
 /// n は並びの番号 (カーネルの番号が聞けなかったとき)。lo (分けた NET の中では lo だけが見える) は lo らしく
 fn header(i: &netif::If, n: usize) {
     let lo = i.name == "lo";
-    let flags = match (lo, i.up) {
-        (true, true) => "LOOPBACK,UP,LOWER_UP",
-        (true, false) => "LOOPBACK",
-        (false, true) => "BROADCAST,MULTICAST,UP,LOWER_UP",
-        (false, false) => "BROADCAST,MULTICAST",
+    // UP でリンクが下がっていれば (IFF_RUNNING がない) NO-CARRIER と state DOWN (iproute2 の print_link_flags)
+    let flags = match (lo, i.up, i.running) {
+        (true, true, _) => "LOOPBACK,UP,LOWER_UP",
+        (true, false, _) => "LOOPBACK",
+        (false, true, true) => "BROADCAST,MULTICAST,UP,LOWER_UP",
+        (false, true, false) => "NO-CARRIER,BROADCAST,MULTICAST,UP",
+        (false, false, _) => "BROADCAST,MULTICAST",
     };
     let n = if i.index > 0 { i.index as usize } else { n };
-    let state = if lo && i.up { "UNKNOWN" } else if i.up { "UP" } else { "DOWN" };
+    let state = if lo && i.up { "UNKNOWN" } else if i.up && i.running { "UP" } else { "DOWN" };
     println!("{}: {}: <{}> mtu {} state {}", n, i.name, flags, i.mtu, state);
     if lo {
         println!("    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00");

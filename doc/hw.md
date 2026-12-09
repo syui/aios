@@ -166,8 +166,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   usb-storage。
   HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、
   report_descriptor、id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と
-  /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features
-  (輪の機能は Linux と同じ。ネットとディスクの機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、
+  /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。features
+  (ドライバが話しあったもの) は輪もネットもディスクも Linux と同じ。まだ: ドライバの bind と unbind (EOPNOTSUPP)、
   USB の authorized、remove、bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、
   HID の group はいつも 0001、platform の装置の of_node (/sys/firmware/devicetree がない)、ディスクの mq/、
   bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
@@ -243,6 +243,15 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   EBUSY (Linux はキャッシュのページを捨てられるかで決める: doc/better.json の blkdiscard-busy)。/sys/block/vda/queue/
   は Linux と同じファイルと iosched/ (書くのはまだ)。NVMe と SD の queue/ は 4 つだけ。ext4 の fstrim (FITRIM) も
   DISCARD で捨てる (doc/fs.md の「fstrim」)。たしかめは test/blkdev.c と test/fstrim.c (ldiff --root)
+- ネット: virtio-net (kernel/src/virtio_net.rs) は Linux と同じく MRG_RXBUF (受けたものが何個のバッファにまたがるか)、
+  STATUS、CTRL_VQ と CTRL_RX、CTRL_VLAN、CTRL_MAC_ADDR、CTRL_GUEST_OFFLOADS、GUEST_ANNOUNCE も話しあう。はじめに
+  コントロールの輪 (3 つめ) で PROMISC と ALLMULTI を 0 にし、MAC_TABLE_SET で入れる multicast の MAC (IPv6 の
+  グループ) を渡す (QEMU はそれ以外の宛先を落とす)。リンク (設定の status の LINK_UP) が変わると設定の割り込みで
+  気づき、/sys/class/net/eth0/carrier と operstate、SIOCGIFFLAGS の IFF_RUNNING、netlink の IFLA_CARRIER と
+  OPERSTATE、CARRIER_CHANGES / UP / DOWN を変え、RTNLGRP_LINK に RTM_NEWLINK を送る (Linux の linkwatch。ip は
+  NO-CARRIER)。ANNOUNCE (仮想機械がうつったとき) は Linux の netdev_notify_peers と同じく、IPv4 のアドレスごとの
+  gratuitous ARP と IPv6 のアドレスごとの unsolicited NA (ff02::1、override) を出して ANNOUNCE_ACK を返す。たしかめは
+  test/vm.py の mon で `set_link n0 off` / `on` と `announce_self`。まだ: MAC を変える (CTRL_MAC_ADDR)、promisc の旗
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
   `AIOS_DISK_BUS=nvme` (QEMU の -device nvme。bin/run.sh、test/vm.py、test/acpi-boot.sh) で、DTB と ACPI の両方で

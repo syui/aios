@@ -903,6 +903,11 @@ fn dev_name(num: u16) -> String {
     format!("{}:{}", ma, mi)
 }
 
+/// eth0 のリンクが上がっているか (virtio-net の status)
+fn eth_carrier() -> bool {
+    crate::net::carrier().is_none_or(|c| c.0)
+}
+
 /// eth0 がのっている virtio の装置 (virtio-net のとき)
 fn net_virtio(n: u8) -> Option<u8> {
     if NETS[n as usize] == "eth0" { crate::net::virtio_index().map(|k| k as u8) } else { None }
@@ -1659,8 +1664,10 @@ impl SysInode {
                         format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n", m[0], m[1], m[2], m[3], m[4], m[5])
                     }
                     "mtu" => if lo { "65536\n".into() } else { "1500\n".into() },
-                    "operstate" => if lo { "unknown\n".into() } else { "up\n".into() },
-                    "carrier" => "1\n".into(),
+                    // eth0 は virtio-net の status のリンク (下がっていれば IF_OPER_DOWN と carrier 0)
+                    "operstate" if lo => "unknown\n".into(),
+                    "operstate" => if eth_carrier() { "up\n".into() } else { "down\n".into() },
+                    "carrier" => if lo || eth_carrier() { "1\n".into() } else { "0\n".into() },
                     "ifindex" => format!("{}\n", if lo { crate::netlink::LO_INDEX } else { crate::netlink::ETH_INDEX }),
                     // ARPHRD_LOOPBACK と ARPHRD_ETHER
                     "type" => if lo { "772\n".into() } else { "1\n".into() },

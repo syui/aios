@@ -11,7 +11,7 @@
 use crate::cell::Bkl;
 use crate::proc;
 use crate::timer;
-use crate::virtio_net::VirtioNet;
+use crate::virtio_net::{S_ANNOUNCE, S_LINK_UP, VirtioNet};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -57,6 +57,13 @@ pub struct NetDev {
     mac: [u8; 6],
     /// eth0 へ出すのを待つフレーム (virtio の送る入れ物は 16 こ: 断片がそれより多いとき。flush で出す)
     txq: VecDeque<Vec<u8>>,
+    /// リンク (virtio-net の status の LINK_UP: carrier) と、上がった・下がった数 (Linux の carrier_up_count と
+    /// carrier_down_count。virtnet_probe はいちど carrier を下げてから status を読む)
+    link: bool,
+    ups: u32,
+    downs: u32,
+    /// 装置に渡したマルチキャストの番地の表 (変われば受けるフレームの選びかたを送りなおす: rx_mode_sync)
+    mc_sent: Option<Vec<[u8; 6]>>,
 }
 
 /// 送り待ちの列がこれより長ければ smoltcp に送らせない
@@ -743,12 +750,14 @@ fn sync6(n: &mut Net) {
     routes_rebuild(n);
     crate::netlink::changed();
     crate::netlink::changed6();
+    rx_mode(n);
 }
 
 pub fn init() {
     let Some(virtio) = VirtioNet::probe() else { return };
     let mac = EthernetAddress(virtio.mac);
-    let mut dev = NetDev { mac: virtio.mac, virtio, lo: VecDeque::new(), txq: VecDeque::new() };
+    let link = virtio.status() & S_LINK_UP != 0;
+    let mut dev = NetDev { mac: virtio.mac, virtio, lo: VecDeque::new(), txq: VecDeque::new(), link, ups: link as u32, downs: 1, mc_sent: None };
     let mut cfg = Config::new(mac.into());
     cfg.random_seed = crate::rand::u64();
     let mut iface = Interface::new(cfg, &mut dev, now());
@@ -763,7 +772,72 @@ pub fn init() {
     crate::timer::every(5, crate::inet::tick);
     println!("net: {} (dhcp)", mac);
     *NET.get() = Some(Net { iface, sockets, dev, orphans: Vec::new(), dhcp: Some(dhcp), lease: None, v6gen: crate::addrconf::generation() });
+    rx_mode_sync();
     poll();
+}
+
+/// eth0 のリンク: (上がっているか、上がった数、下がった数)
+pub fn carrier() -> Option<(bool, u32, u32)> {
+    get().map(|n| (n.dev.link, n.dev.ups, n.dev.downs))
+}
+
+/// 受けるフレームの選びかたを装置に (Linux の dev_set_rx_mode → virtnet_set_rx_mode): promisc と allmulti はなしで、
+/// MAC の表はマルチキャストの番地 (netlink の eth_macs: ip maddr の dev->mc)。表が前と同じなら送らない。番地や組が
+/// 変わったとき (sync6、netlink の mc6_sync) に
+pub fn rx_mode_sync() {
+    if let Some(n) = get() {
+        rx_mode(n);
+    }
+}
+
+fn rx_mode(n: &mut Net) {
+    let mc: Vec<[u8; 6]> = crate::netlink::eth_macs().into_iter().map(|x| x.0).collect();
+    if n.dev.mc_sent.as_ref() == Some(&mc) {
+        return;
+    }
+    n.dev.virtio.set_rx_mode(false, false, &[], &mc);
+    n.dev.mc_sent = Some(mc);
+}
+
+/// eth0 の設定が変わった (設定の変化の割り込み。Linux の virtnet_config_changed_work): status の ANNOUNCE なら、
+/// まわりへ知らせてから ACK (netdev_notify_peers: IPv4 の番地ごとの gratuitous ARP と、IPv6 の使える番地ごとの
+/// unsolicited NA)。リンクが変われば carrier を変えて、RTM_NEWLINK を知らせる (linkwatch の netif_state_change)
+fn config_changed(n: &mut Net) {
+    let st = n.dev.virtio.status();
+    if st & S_ANNOUNCE != 0 {
+        let mac = n.dev.mac;
+        for a in crate::netlink::addrs().iter().filter(|a| a.index == crate::netlink::ETH_INDEX) {
+            // ARP の問い合わせ (arp_send の ARPOP_REQUEST): 送り元もあて先も自分の番地、あて先の MAC は 0
+            let mut f = Vec::with_capacity(42);
+            f.extend_from_slice(&[0xff; 6]);
+            f.extend_from_slice(&mac);
+            f.extend_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
+            f.extend_from_slice(&mac);
+            f.extend_from_slice(&a.addr);
+            f.extend_from_slice(&[0; 6]);
+            f.extend_from_slice(&a.addr);
+            n.dev.txq.push_back(f);
+        }
+        for mut f in crate::addrconf::unsol_na(mac) {
+            if n.dev.filter_out(&mut f, false) {
+                n.dev.txq.push_back(f);
+            }
+        }
+        n.dev.flush();
+        n.dev.virtio.ack_announce();
+    }
+    let up = st & S_LINK_UP != 0;
+    if up == n.dev.link {
+        return;
+    }
+    n.dev.link = up;
+    if up {
+        n.dev.ups += 1;
+    } else {
+        n.dev.downs += 1;
+    }
+    println!("net: {} link {}", IFNAME, if up { "up" } else { "down" });
+    crate::netlink::link_changed();
 }
 
 fn virtio_mac(d: &NetDev) -> [u8; 6] {
@@ -1029,8 +1103,11 @@ pub fn generation() -> u64 {
 }
 
 pub fn intr() {
-    if let Some(n) = get() {
-        n.dev.virtio.mmio.ack();
+    // ISR の 2 は設定の変化 (virtio-pci の MSI-X でも QEMU は立てる)
+    if let Some(n) = get()
+        && n.dev.virtio.mmio.ack() & 2 != 0
+    {
+        config_changed(n);
     }
     poll();
 }

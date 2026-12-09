@@ -11,6 +11,8 @@ pub struct If {
     pub mac: [u8; 6],
     pub mtu: i32,
     pub up: bool,
+    /// IFF_RUNNING (UP でリンクも上がっている。eth0 は virtio-net のリンク)
+    pub running: bool,
     /// DHCP でもらったアドレスか (/proc/net/pnp)
     pub dhcp: bool,
     /// カーネルの番号 (SIOCGIFINDEX。lo が 1、eth0 が 2。聞けなければ 0)
@@ -109,7 +111,8 @@ pub fn get(name: &str) -> io::Result<If> {
     let s = Sock::new()?;
     let mut r = ifreq(name);
     s.ioctl(SIOCGIFFLAGS, &mut r)?;
-    let up = u16::from_le_bytes([r[16], r[17]]) & 1 != 0;
+    let flags = u16::from_le_bytes([r[16], r[17]]);
+    let (up, running) = (flags & 1 != 0, flags & 0x40 != 0);
     let mut r = ifreq(name);
     s.ioctl(SIOCGIFHWADDR, &mut r)?;
     let mac: [u8; 6] = r[18..24].try_into().unwrap();
@@ -123,7 +126,7 @@ pub fn get(name: &str) -> io::Result<If> {
     let dhcp = std::fs::read_to_string("/proc/net/pnp").is_ok_and(|p| p.starts_with("#PROTO: DHCP"));
     let mut r = ifreq(name);
     let index = s.ioctl(SIOCGIFINDEX, &mut r).ok().map_or(0, |_| i32::from_le_bytes(r[16..20].try_into().unwrap()));
-    Ok(If { name: name.to_string(), addr, prefix, mac, mtu, up, dhcp, index })
+    Ok(If { name: name.to_string(), addr, prefix, mac, mtu, up, running, dhcp, index })
 }
 
 /// アドレスを決める (DHCP はやめる)

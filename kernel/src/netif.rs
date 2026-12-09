@@ -187,6 +187,8 @@ pub fn ioctl(req: u64, arg: usize) -> R {
         SIOCGIFFLAGS => {
             let f = IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST;
             debug_assert_eq!(f, crate::netlink::ETH_FLAGS);
+            // リンクが下がっていれば IFF_RUNNING はない (dev_get_flags の netif_oper_up)
+            let f = if net::carrier().is_some_and(|c| c.0) { f } else { f & !IFF_RUNNING };
             r[16..18].copy_from_slice(&f.to_le_bytes());
         }
         SIOCGIFADDR => {

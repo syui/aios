@@ -882,6 +882,19 @@ fn rs_frame(mac: [u8; 6], ll: u128) -> Vec<u8> {
     nd_frame(mac, [0x33, 0x33, 0, 0, 0, 2], ll, 0xff02u128 << 112 | 2, icmp)
 }
 
+/// まわりへの知らせ (ndisc_send_unsol_na: virtio-net の ANNOUNCE): 使える番地ごとに、その番地から ff02::1 へ、
+/// override つきで TLLA つきの NA
+pub fn unsol_na(mac: [u8; 6]) -> Vec<Vec<u8>> {
+    let na = |a: u128| {
+        let mut icmp = alloc::vec![136, 0, 0, 0, 0x20, 0, 0, 0];
+        icmp.extend_from_slice(&a.to_be_bytes());
+        icmp.extend_from_slice(&[2, 1]);
+        icmp.extend_from_slice(&mac);
+        nd_frame(mac, [0x33, 0x33, 0, 0, 0, 1], a, ALL_NODES, icmp)
+    };
+    usable_addrs().iter().map(|x| na(x.addr)).collect()
+}
+
 /// eth0 から来た IPv6 のフレーム: RA なら読む (ほかは見るだけ。smoltcp にもわたる)
 pub fn rx(f: &[u8]) {
     if f.len() >= 54 + 8 + 28 && f[12..14] == [0x86, 0xdd] && f[20] == 0 {
