@@ -241,7 +241,13 @@ fn physical(i: u16) -> Vec<String> {
     let p = match d.ids.first().map_or("", |s| s.as_str()) {
         "ACPI0007" => d.uid.as_deref().and_then(|u| u.parse::<u16>().ok()).filter(|&c| cpu_node(c) == Some(i)).map(|c| format!("devices/system/cpu/cpu{}", c)),
         "PNP0A08" | "PNP0A03" => pci_dir().filter(|_| pci_node() == Some(i)),
-        _ => crate::sysfs::plat_exists(&d.name).then(|| format!("devices/platform/{}", d.name)),
+        // UART は serial-base の ctrl と port も (Linux の acpi_bind_one: 同じ fwnode の装置)
+        _ if crate::sysfs::plat_exists(&d.name) => {
+            let mut v = vec![format!("devices/platform/{}", d.name)];
+            v.extend(crate::systty::physical(&d.name));
+            return v;
+        }
+        _ => None,
     };
     p.into_iter().collect()
 }
@@ -322,6 +328,19 @@ pub fn pci_fw() -> bool {
 
 pub fn plat_fw(name: &str) -> bool {
     present() && named(name).is_some()
+}
+
+/// UART (ARMH0011: Linux の sbsa-uart) の platform の装置の名前と、名前が name の装置のディレクトリ (/sys から):
+/// systty.rs の ttyAMA0 の親と firmware_node
+pub fn uart_name() -> Option<&'static str> {
+    if !present() {
+        return None;
+    }
+    plats().find(|d| d.ids.first().is_some_and(|i| i == "ARMH0011")).map(|d| d.name.as_str())
+}
+
+pub fn dir_of(name: &str) -> Option<String> {
+    dir(named(name)?)
 }
 
 pub fn is_dir(a: A) -> bool {

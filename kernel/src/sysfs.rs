@@ -187,6 +187,8 @@ enum Node {
     Scsi(crate::sysscsi::S),
     /// ACPI の装置 (/sys/devices/LNXSYSTM:00、/sys/bus/acpi、firmware_node: sysacpi.rs が中を決める)
     AcpiNs(crate::sysacpi::A),
+    /// tty (/sys/class/tty、/sys/devices/virtual/tty、UART の serial-base、/sys/bus/amba: systty.rs が中を決める)
+    Tty(crate::systty::T),
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
     Virtual,
     VirtualNet,
@@ -403,9 +405,18 @@ fn virtio_drivers() -> impl Iterator<Item = usize> {
     (0..VIRTIO_DRIVERS.len()).filter(|&d| !VIRTIO_DRIVERS[d].1 || crate::module::loaded(VIRTIO_DRIVERS[d].0))
 }
 
-/// /sys/devices/platform に置くものがあるか (virtio-mmio の装置、ACPI の装置か、DTB の PCI のホストブリッジ)
+/// /sys/devices/platform に置くものがあるか (virtio-mmio の装置、ACPI の装置、DTB の PCI のホストブリッジか AMBA の
+/// 装置)
 fn has_platform() -> bool {
-    crate::pci::host().is_some() || crate::virtio::devices().iter().any(|d| matches!(d.at, crate::virtio::At::Mmio(_))) || crate::sysacpi::plat_count() > 0
+    crate::pci::host().is_some()
+        || crate::virtio::devices().iter().any(|d| matches!(d.at, crate::virtio::At::Mmio(_)))
+        || crate::sysacpi::plat_count() > 0
+        || !crate::systty::platform().is_empty()
+}
+
+/// ACPI の UART の platform の装置の番号 (systty.rs の ctrl の親)
+fn uart_plat() -> Option<u8> {
+    plat_devs().find(|&k| plat_dev(k).is_some_and(|d| crate::systty::under_plat(&d.0).is_some()))
 }
 
 /// platform の装置 (virtio の番号、PLAT_ACPI からか PLAT_HOST) の名前と、つながっているドライバ (PLAT_DRIVERS の
@@ -668,7 +679,7 @@ fn nvme_err_log(w: usize) -> String {
 }
 
 /// Linux の kstrtobool (はじめの文字で決まる。on と off は 2 文字め)
-fn kstrtobool(b: &[u8]) -> Result<bool, i64> {
+pub fn kstrtobool(b: &[u8]) -> Result<bool, i64> {
     match b {
         [b'y' | b'Y' | b't' | b'T' | b'1', ..] | [b'o' | b'O', b'n' | b'N', ..] => Ok(true),
         [b'n' | b'N' | b'f' | b'F' | b'0', ..] | [b'o' | b'O', b'f' | b'F', ..] => Ok(false),
@@ -1012,6 +1023,7 @@ impl SysInode {
             Node::Usb(u) => crate::sysusb::ino(u),
             Node::Scsi(n) => crate::sysscsi::ino(n),
             Node::AcpiNs(a) => crate::sysacpi::ino(a),
+            Node::Tty(t) => crate::systty::ino(t),
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::CpuFile(i) => 0x300 + i as u64,
             Node::Part(n) => 0x1_0000 + ((n as u64) << 8),
@@ -1117,6 +1129,7 @@ impl SysInode {
         ) || matches!(self.node, Node::Usb(u) if crate::sysusb::is_dir(u))
             || matches!(self.node, Node::Scsi(n) if crate::sysscsi::is_dir(n))
             || matches!(self.node, Node::AcpiNs(a) if crate::sysacpi::is_dir(a))
+            || matches!(self.node, Node::Tty(t) if crate::systty::is_dir(t))
     }
 
     /// 親のディレクトリ (/sys は /sys)
@@ -1182,6 +1195,15 @@ impl SysInode {
                 crate::sysacpi::Up::Cpu(n) => Node::CpuN(n),
                 crate::sysacpi::Up::PciRoot => Node::PciRoot,
                 crate::sysacpi::Up::Plat(k) => Node::VPlat(k),
+            },
+            Node::Tty(t) => match crate::systty::parent(t) {
+                crate::systty::Up::T(p) => Node::Tty(p),
+                crate::systty::Up::Class => Node::Class,
+                crate::systty::Up::Virtual => Node::Virtual,
+                crate::systty::Up::Bus => Node::Bus,
+                crate::systty::Up::DevChar => Node::DevChar,
+                crate::systty::Up::Platform => Node::Platform,
+                crate::systty::Up::Plat => uart_plat().map_or(Node::Platform, Node::VPlat),
             },
             Node::Virtual => Node::Devices,
             Node::VirtualNet | Node::VirtualBdi => Node::Virtual,
@@ -1293,6 +1315,9 @@ impl SysInode {
         }
         if let Node::AcpiNs(a) = self.node {
             return crate::sysacpi::link(a);
+        }
+        if let Node::Tty(t) = self.node {
+            return crate::systty::link(t);
         }
         match self.node {
             Node::BusPciLink(i) => return Some(format!("../../../devices/{}", crate::pci::path(i as usize))),
@@ -1650,6 +1675,7 @@ impl Inode for SysInode {
             Node::BdiFile(_, f) => S_IFREG | BDI_FILES[f as usize].1,
             Node::Scsi(n) => S_IFREG | crate::sysscsi::mode(n),
             Node::AcpiNs(a) => S_IFREG | crate::sysacpi::mode(a),
+            Node::Tty(t) => S_IFREG | crate::systty::mode(t),
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
             Node::BusPciFile(k) => S_IFREG | crate::pci::BUS_FILES[k as usize].1,
@@ -1727,6 +1753,9 @@ impl Inode for SysInode {
         } else if let Node::AcpiNs(a) = self.node {
             v = crate::sysacpi::read(a)?;
             &v[..]
+        } else if let Node::Tty(t) = self.node {
+            v = crate::systty::read(t)?;
+            &v[..]
         } else if let Node::AcpiTable(i) = self.node {
             if !crate::cred::current().capable(crate::cred::CAP_DAC_READ_SEARCH) {
                 return Err(-EACCES);
@@ -1771,6 +1800,7 @@ impl Inode for SysInode {
             Node::Usb(u) => crate::sysusb::write(u, b),
             Node::Scsi(n) => crate::sysscsi::write(n, b),
             Node::AcpiNs(a) => crate::sysacpi::write(a, b),
+            Node::Tty(t) => crate::systty::write(t, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
             Node::PciRootFile(0) | Node::PciHostFile(2) | Node::PciBusFile(_, 3) => Ok(b.len()),
@@ -1860,6 +1890,7 @@ impl Inode for SysInode {
                 Some(n) => Node::DevCharInput(n),
                 None if name.starts_with("189:") => Node::Usb(crate::sysusb::dev_chars().into_iter().find(|c| c.0 == name).ok_or(-ENOENT)?.1),
                 None if let Some(c) = crate::sysscsi::dev_chars().into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
+                None if let Some(c) = crate::systty::dev_chars().into_iter().find(|c| c.0 == name) => Node::Tty(c.1),
                 None => {
                     let l = chrdevs();
                     let i = l.iter().position(|d| format!("{}:{}", d.major, d.minor) == name).ok_or(-ENOENT)?;
@@ -1890,6 +1921,8 @@ impl Inode for SysInode {
             Node::Bus if name == "hid" => Node::Usb(crate::sysusb::U::HBus),
             Node::Bus if name == "scsi" && crate::sysscsi::present() => Node::Scsi(crate::sysscsi::S::Bus),
             Node::Scsi(n) => Node::Scsi(crate::sysscsi::lookup(n, name)?),
+            Node::Tty(t) => Node::Tty(crate::systty::lookup(t, name)?),
+            Node::Bus if let Some(c) = crate::systty::buses().into_iter().find(|c| c.0 == name) => Node::Tty(c.1),
             Node::Bus if name == "acpi" && crate::sysacpi::present() => Node::AcpiNs(crate::sysacpi::A::Bus),
             Node::AcpiNs(a) => Node::AcpiNs(crate::sysacpi::lookup(a, name)?),
             // USB のストレージの口の下の SCSI のホスト (hostN)
@@ -1995,7 +2028,9 @@ impl Inode for SysInode {
                 Node::ClassPciBusLink(b)
             }
             Node::Platform if name == "uevent" => Node::PlatUevent,
+            Node::Platform if let Some(c) = crate::systty::platform().into_iter().find(|c| c.0 == name) => Node::Tty(c.1),
             Node::Platform => Node::VPlat(plat_devs().find(|&k| k != PLAT_HOST && plat_dev(k).is_some_and(|d| d.0 == name)).ok_or(-ENOENT)?),
+            Node::VPlat(k) if let Some(c) = plat_dev(k).and_then(|d| crate::systty::under_plat(&d.0)).filter(|c| c.0 == name) => Node::Tty(c.1),
             Node::VPlat(k) => match name {
                 "driver" if plat_dev(k).is_some_and(|d| d.1.is_some()) => Node::PlatDriver(k),
                 "firmware_node" if plat_dev(k).is_some_and(|d| crate::sysacpi::plat_fw(&d.0)) => Node::AcpiNs(crate::sysacpi::A::FwPlat(k)),
@@ -2144,7 +2179,9 @@ impl Inode for SysInode {
             Node::Devices if name == "virtual" => Node::Virtual,
             Node::Virtual if name == "net" => Node::VirtualNet,
             Node::Virtual if name == "bdi" => Node::VirtualBdi,
+            Node::Virtual if name == "tty" => Node::Tty(crate::systty::T::Virt),
             Node::Class if name == "bdi" => Node::ClassBdi,
+            Node::Class if name == "tty" => Node::Tty(crate::systty::T::Class),
             Node::VirtualBdi => Node::Bdi(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
             Node::ClassBdi => Node::ClassBdiLink(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
             Node::Bdi(d) if name == "subsystem" => Node::BdiLink(d),
@@ -2330,6 +2367,7 @@ impl Inode for SysInode {
             Node::Virtual => {
                 add("bdi".into(), Node::VirtualBdi);
                 add("net".into(), Node::VirtualNet);
+                add("tty".into(), Node::Tty(crate::systty::T::Virt));
             }
             Node::VirtualBdi => {
                 for (name, d) in bdis() {
@@ -2414,6 +2452,7 @@ impl Inode for SysInode {
                 }
                 add("net".into(), Node::ClassNet);
                 add("bdi".into(), Node::ClassBdi);
+                add("tty".into(), Node::Tty(crate::systty::T::Class));
                 if inps().next().is_some() {
                     add("input".into(), Node::ClassInput);
                 }
@@ -2456,6 +2495,9 @@ impl Inode for SysInode {
                 for (name, n) in crate::sysscsi::dev_chars() {
                     add(name, Node::Scsi(n));
                 }
+                for (name, t) in crate::systty::dev_chars() {
+                    add(name, Node::Tty(t));
+                }
             }
             Node::Bus => {
                 if crate::sysacpi::present() {
@@ -2470,6 +2512,14 @@ impl Inode for SysInode {
                 }
                 add("usb".into(), Node::Usb(crate::sysusb::U::Bus));
                 add("virtio".into(), Node::BusVirtio);
+                for (name, t) in crate::systty::buses() {
+                    add(name, Node::Tty(t));
+                }
+            }
+            Node::Tty(t) => {
+                for (name, c) in crate::systty::children(t) {
+                    add(name, Node::Tty(c));
+                }
             }
             Node::Scsi(n) => {
                 for (name, c) in crate::sysscsi::children(n) {
@@ -2679,9 +2729,15 @@ impl Inode for SysInode {
                 if let Some(h) = crate::pci::host() {
                     add(h.dir.clone(), Node::PciHost);
                 }
+                for (name, t) in crate::systty::platform() {
+                    add(name, Node::Tty(t));
+                }
             }
             Node::VPlat(k) => {
                 let (name, drv) = plat_dev(k).ok_or(-ENOENT)?;
+                if let Some((n, t)) = crate::systty::under_plat(&name) {
+                    add(n, Node::Tty(t));
+                }
                 if drv.is_some() {
                     add("driver".into(), Node::PlatDriver(k));
                 }

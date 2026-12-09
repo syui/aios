@@ -446,7 +446,8 @@ impl Kind {
                 tty::ref_slave(&t);
                 t
             }
-            (5, 1) => tty::console(),
+            // /dev/console と /dev/ttyAMA0 はどちらもコンソールの UART
+            (5, 1) | (204, 64) => tty::console(),
             (5, 2) => return Ok(Kind::PtyMaster(tty::open_ptmx()?)),
             (136, n) => tty::open_slave(n as usize)?,
             // 装置 (画面、キーボードやマウス、音 ...: register_chrdev で置いたもの)

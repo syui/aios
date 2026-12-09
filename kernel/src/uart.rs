@@ -98,6 +98,8 @@ pub fn tx_push(b: &[u8]) {
 
 static BASE: crate::cell::Early<usize> = crate::cell::Early::new(0);
 static IRQ: crate::cell::Early<u32> = crate::cell::Early::new(33);
+/// 物理アドレス (/sys の ttyAMA0 の iomem_base)
+static PHYS: crate::cell::Early<usize> = crate::cell::Early::new(0);
 
 // [lockless]
 fn reg(off: usize) -> usize {
@@ -107,7 +109,12 @@ fn reg(off: usize) -> usize {
 /// 何よりも先に (dtb::init のすぐ後): 出力の場所を決める
 pub fn early_init() {
     let pa = crate::dtb::reg_of("arm,pl011", 0).map_or(0x0900_0000, |(a, _)| a as usize);
+    PHYS.set(pa);
     BASE.set(crate::memlayout::p2v(pa));
+}
+
+pub fn phys() -> usize {
+    PHYS.val()
 }
 
 pub fn irq() -> u32 {

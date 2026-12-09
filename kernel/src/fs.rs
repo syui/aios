@@ -110,6 +110,8 @@ fn setup_dirs() {
         ("tty", 0o666, 5, 0),
         ("console", 0o620, 5, 1),
         ("ptmx", 0o666, 5, 2),
+        // コンソールの UART (Linux の devtmpfs と同じ 0600。/sys/dev/char/204:64)
+        ("ttyAMA0", 0o600, 204, 64),
     ] {
         let _ = dev.create(name, mode, NewNode::Dev(ma, mi));
     }

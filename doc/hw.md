@@ -68,8 +68,14 @@ acpi。
   firmware_node と、ドライバがなければ waiting_for_supplier (0)。_CRS を動かせない装置は作らない。ドライバは
   virtio-mmio (virtio の装置のある LNRO0005)、sbsa-uart (ARMH0011)、acpi-ged (ACPI0013) と acpi-button (PNP0C0C。
   下に input/input0)。/sys/devices/platform/uevent も。test/acpi-boot.sh で起こした QEMU の virt (CPU 2) で手本の
-  Linux と同じ (ARMH0011:00 の下の serial-base の装置と tty/ttyAMA0 (physical_node1 と 2)、efivars.0 と rtc-efi.0
-  のほか)
+  Linux と同じ (efivars.0 と rtc-efi.0 のほか)
+- tty の /sys (kernel/src/systty.rs、Linux の serial_core.c、serial_base_bus.c と drivers/amba/bus.c): コンソールの
+  UART の装置の下に serial-base の ctrl (NAME:0) と port (NAME:0.0)、その下に tty/ttyAMA0 (204:64。uartclk、type、
+  irq、iomem_base、xmit_fifo_size など)。UART の装置は ACPI なら ARMH0011:00 (physical_node1 と 2 は ctrl と port)、
+  DTB なら AMBA の装置 9000000.pl011 (/sys/bus/amba の uart-pl011。PL031 と PL061 も AMBA の装置: ID は PrimeCell
+  のレジスタから)。/sys/devices/virtual/tty の console (active)、ptmx、tty と /sys/class/tty、/sys/bus/serial-base、
+  /sys/dev/char の 5:N と 204:64、/dev/ttyAMA0 (コンソール)。ACPI (test/acpi-boot.sh) と DTB で手本の Linux と同じ
+  (irq は aios の INTID で Linux は virq。of_node、VT の tty0 ...、古い疑似端末と devlink のほか)
 - AML (kernel/src/aml.rs、Linux の ACPICA): DSDT と SSDT の名前空間 (Scope、Device、Name、Method、OperationRegion、
   Field) と、メソッドを動かす小さな実行 (Store、算術とビット、論理、If / Else / While、Return、Notify、メソッドの
   呼び出し、Local と Arg、SystemMemory の Field の読み書き)。Buffer の Field (CreateBitField から CreateQWordField と

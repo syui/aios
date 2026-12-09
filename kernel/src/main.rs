@@ -122,6 +122,7 @@ mod usbfs;
 mod usbstor;
 mod sysscsi;
 mod sysacpi;
+mod systty;
 mod ged;
 mod sound;
 mod module;
