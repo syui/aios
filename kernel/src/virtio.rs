@@ -44,6 +44,12 @@ const STATUS_FEATURES_OK: u32 = 8;
 
 /// VIRTIO_F_VERSION_1 (bit 32)
 const F_VERSION_1: u64 = 1 << 32;
+/// 輪の機能 (Linux の vring_transport_features と同じく、装置が言えばどのドライバでも): 間接の記述子 (28: 使わなくて
+/// よい)、知らせと割り込みの番号 (29: used_event と avail_event)、キューごとのリセット (40: virtio-pci だけ。使わなくて
+/// よい)
+const F_INDIRECT_DESC: u64 = 1 << 28;
+const F_EVENT_IDX: u64 = 1 << 29;
+const F_RING_RESET: u64 = 1 << 40;
 
 pub const DESC_NEXT: u16 = 1;
 pub const DESC_WRITE: u16 = 2;
@@ -56,6 +62,8 @@ pub struct Mmio {
     pub irq: u32,
     /// virtio-pci なら、その capability の場所
     pci: Option<Pci>,
+    /// EVENT_IDX を決めたか (Queue::new がキューに写す)
+    event_idx: bool,
 }
 
 /// virtio-pci の capability が指すところ (写した仮想番地)
@@ -246,7 +254,7 @@ pub fn register() {
     }
     let mut v = Vec::new();
     for (pa, irq) in slots() {
-        let m = Mmio { base: p2v(pa), irq, pci: None };
+        let m = Mmio { base: p2v(pa), irq, pci: None, event_idx: false };
         if m.rd(MAGIC) == 0x7472_6976 && m.rd(DEVICE_ID) != 0 {
             v.push(Dev { id: m.rd(DEVICE_ID), vendor: m.rd(VENDOR_ID), at: At::Mmio(pa), m, driver: None, features: 0 });
         }
@@ -289,7 +297,7 @@ fn at_name(at: At) -> alloc::string::String {
 /// device_id の装置の nth 番目 (0 から)。キーボードとタブレットのように、同じ種類がいくつもあるとき
 pub fn probe_nth(device_id: u32, wanted: u64, nth: usize) -> Option<(Mmio, u64)> {
     let (k, d) = devices().into_iter().enumerate().filter(|(_, d)| d.id == device_id).nth(nth)?;
-    let (m, at) = (d.m, at_name(d.at));
+    let (mut m, at) = (d.m, at_name(d.at));
     if m.pci.is_none() && m.rd(VERSION) != 2 {
         println!("virtio: legacy device (use -global virtio-mmio.force-legacy=false)");
         return None;
@@ -301,7 +309,8 @@ pub fn probe_nth(device_id: u32, wanted: u64, nth: usize) -> Option<(Mmio, u64)>
         println!("virtio: device {} at {} has no VERSION_1", device_id, at);
         return None;
     }
-    let feats = dev & (wanted | F_VERSION_1);
+    let ring = F_INDIRECT_DESC | F_EVENT_IDX | if m.pci.is_some() { F_RING_RESET } else { 0 };
+    let feats = dev & (wanted | F_VERSION_1 | ring);
     m.set_driver_features(feats);
     m.set_status(STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK);
     if m.status() & STATUS_FEATURES_OK == 0 {
@@ -311,6 +320,7 @@ pub fn probe_nth(device_id: u32, wanted: u64, nth: usize) -> Option<(Mmio, u64)>
     if let Some(e) = DEVS.lock().get_mut(k) {
         e.features = feats;
     }
+    m.event_idx = feats & F_EVENT_IDX != 0;
     // MSI-X の設定の変化の口 (装置を戻すと NO_VECTOR にもどるので、そのあとで。Linux の vp_find_vqs_msix)
     if let Some(p) = m.pci.filter(|p| p.msix) {
         crate::mmio::w16(p.common + PCI_MSIX_CONFIG, 0);
@@ -347,13 +357,13 @@ fn pci_transport(i: usize) -> Option<Mmio> {
     crate::pci::enable(i);
     if let Some(v) = crate::pci::msix(i, 2) {
         crate::irq::alias(v[0], v[1]);
-        return Some(Mmio { base: common, irq: v[1], pci: Some(Pci { common, notify, mul, isr, device, msix: true }) });
+        return Some(Mmio { base: common, irq: v[1], pci: Some(Pci { common, notify, mul, isr, device, msix: true }), event_idx: false });
     }
     let Some(irq) = crate::pci::intx(i) else {
         println!("virtio: {}: no INTx route", crate::pci::devs()[i].name());
         return None;
     };
-    Some(Mmio { base: common, irq, pci: Some(Pci { common, notify, mul, isr, device, msix: false }) })
+    Some(Mmio { base: common, irq, pci: Some(Pci { common, notify, mul, isr, device, msix: false }), event_idx: false })
 }
 
 /// 見えている virtio の装置 (「ID@番地」の並び。モジュールが装置を見つけられないときに出す)
@@ -384,7 +394,8 @@ pub struct Desc {
     pub next: u16,
 }
 
-/// 1 本の virtqueue。desc/avail/used はそれぞれ 1 ページ
+/// 1 本の virtqueue。desc/avail/used はそれぞれ 1 ページ。EVENT_IDX なら avail の輪の後ろに used_event (この番号の
+/// ものを使い終えたら割り込む)、used の輪の後ろに avail_event (装置がこの番号のものを待っている)
 pub struct Queue {
     idx: u32,
     /// virtio-pci の知らせる番地 (notify の BAR + queue_notify_off * 倍数。virtio-mmio は 0)
@@ -394,6 +405,9 @@ pub struct Queue {
     avail: *mut u16,
     used: *mut u16,
     last_used: u16,
+    event_idx: bool,
+    /// 前に知らせたときの avail の番号 (EVENT_IDX)
+    kicked: core::cell::Cell<u16>,
 }
 
 impl Queue {
@@ -438,7 +452,8 @@ impl Queue {
                 m.wr(QUEUE_READY, 1);
             }
         }
-        Some(Queue { idx, notify_at, size, desc: d as *mut Desc, avail: a as *mut u16, used: u as *mut u16, last_used: 0 })
+        let (desc, avail, used) = (d as *mut Desc, a as *mut u16, u as *mut u16);
+        Some(Queue { idx, notify_at, size, desc, avail, used, last_used: 0, event_idx: m.event_idx, kicked: core::cell::Cell::new(0) })
     }
 
     pub fn desc(&mut self, i: usize) -> &mut Desc {
@@ -457,7 +472,18 @@ impl Queue {
         }
     }
 
+    /// 装置に知らせる。EVENT_IDX なら、前に知らせてから装置の待つ番号 (avail_event) を越えたときだけ (Linux の
+    /// virtqueue_kick_prepare と vring_need_event)
     pub fn notify(&self, m: &Mmio) {
+        if self.event_idx {
+            fence(Ordering::SeqCst);
+            let new = unsafe { read_volatile(self.avail.add(1)) };
+            let old = self.kicked.replace(new);
+            let ev = unsafe { read_volatile(self.used.add(2 + 4 * self.size)) };
+            if new.wrapping_sub(ev).wrapping_sub(1) >= new.wrapping_sub(old) {
+                return;
+            }
+        }
         if self.notify_at != 0 {
             crate::mmio::w16(self.notify_at, self.idx as u16);
         } else {
@@ -465,12 +491,21 @@ impl Queue {
         }
     }
 
-    /// デバイスが使い終わったものを 1 つ: (head, 書かれた長さ)
+    /// デバイスが使い終わったものを 1 つ: (head, 書かれた長さ)。EVENT_IDX なら、次のものを使い終えたら割り込むように
+    /// used_event を進める (なかったときは、書いてからもう一度見る: そのあいだに使い終えたものは割り込まないことが
+    /// ある。Linux の virtqueue_enable_cb)
     pub fn pop_used(&mut self) -> Option<(u16, u32)> {
         unsafe {
-            let used_idx = read_volatile(self.used.add(1));
-            if used_idx == self.last_used {
-                return None;
+            let used_event = self.avail.add(2 + self.size);
+            if read_volatile(self.used.add(1)) == self.last_used {
+                if !self.event_idx {
+                    return None;
+                }
+                write_volatile(used_event, self.last_used);
+                fence(Ordering::SeqCst);
+                if read_volatile(self.used.add(1)) == self.last_used {
+                    return None;
+                }
             }
             fence(Ordering::SeqCst);
             // used ring の要素は u32 id + u32 len (先頭 4 バイトの後ろ)
@@ -478,6 +513,9 @@ impl Queue {
             let id = read_volatile(elem);
             let len = read_volatile(elem.add(1));
             self.last_used = self.last_used.wrapping_add(1);
+            if self.event_idx {
+                write_volatile(used_event, self.last_used);
+            }
             Some((id as u16, len))
         }
     }

@@ -166,10 +166,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   usb-storage。
   HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、
   report_descriptor、id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と
-  /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features (aios の
-  ドライバが話しあう機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、USB の authorized、remove、
-  bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、HID の group はいつも 0001、platform の装置の
-  of_node (/sys/firmware/devicetree がない)、ディスクの mq/、
+  /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。まだ: features
+  (輪の機能は Linux と同じ。ネットとディスクの機能は少ない)、ドライバの bind と unbind (EOPNOTSUPP)、
+  USB の authorized、remove、bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、
+  HID の group はいつも 0001、platform の装置の of_node (/sys/firmware/devicetree がない)、ディスクの mq/、
   bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
   NVMe の admin_timeout、io_timeout、
   reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/: 文字デバイスがない)。NVMe の sqsize は aios の
