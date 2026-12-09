@@ -56,9 +56,9 @@ fn major(d: Dev) -> u32 {
 /// ノード (/dev/vda、/dev/vda1 ...) を置き (fs::add_dev)、root の区画の ext2 / ext4 と、FAT の boot の区画を読む
 pub fn mount_root() -> Option<crate::fs::DiskRoot> {
     // ブロックデバイスのノードを開くもの (Linux の register_blkdev)
-    crate::file::register_blkdev(VD_MAJOR, |mi, _| part_of_dev(VD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p))))));
-    crate::file::register_blkdev(MMC_MAJOR, |mi, _| part_of_dev(MMC_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p))))));
-    crate::file::register_blkdev(NVME_MAJOR, |mi, _| part_of_dev(NVME_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile(p))))));
+    crate::file::register_blkdev(VD_MAJOR, |mi, _| part_of_dev(VD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p))))));
+    crate::file::register_blkdev(MMC_MAJOR, |mi, _| part_of_dev(MMC_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p))))));
+    crate::file::register_blkdev(NVME_MAJOR, |mi, _| part_of_dev(NVME_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p))))));
     if !init() {
         return None;
     }
@@ -92,7 +92,7 @@ pub fn dev_of_part(p: &Part) -> (u32, u32) {
 
 /// /dev のノードの (major, minor) の区画
 pub fn part_of_dev(ma: u32, mi: u32) -> Option<Part> {
-    parts().into_iter().chain(DISKS.get().iter().flatten().flat_map(|g| g.parts.clone())).find(|p| dev_of_part(p) == (ma, mi))
+    parts().into_iter().chain(gendisks().flat_map(|(_, g)| g.parts.clone())).find(|p| dev_of_part(p) == (ma, mi))
 }
 
 // ---- あとから足すディスク (USB のストレージ: usbstor.rs。Linux の add_disk と del_gendisk) ----
@@ -115,6 +115,12 @@ pub struct Gendisk {
     /// 同じ並び。ディスク全体は空)
     pub seq: u64,
     pub uuids: alloc::vec::Vec<String>,
+    /// 外した (Linux の del_gendisk のあと: /dev と /proc/partitions から消え、読み書きは EIO、ディスク全体の大きさは
+    /// 0)。開いている数 (BlockFile とマウントの DiskRef) が 0 になったら放し、ドライバの release (key) を呼ぶ (Linux
+    /// の sd_free_disk: sd とホストの番号はそこまで空かない)
+    pub dead: bool,
+    pub opens: usize,
+    pub release: fn(usize),
 }
 
 static DISKS: crate::cell::Bkl<alloc::vec::Vec<Option<Gendisk>>> = crate::cell::Bkl::new(alloc::vec::Vec::new());
@@ -125,9 +131,49 @@ pub fn gendisk(disk: u8) -> Option<&'static mut Gendisk> {
     DISKS.get().get_mut((disk as usize).checked_sub(1)?)?.as_mut()
 }
 
-/// 足したディスク (番号と中身)
+/// 足したディスク (番号と中身。外したものはのぞく)
 pub fn gendisks() -> impl Iterator<Item = (u8, &'static Gendisk)> {
-    DISKS.get().iter().enumerate().filter_map(|(i, g)| Some((i as u8 + 1, g.as_ref()?)))
+    DISKS.get().iter().enumerate().filter_map(|(i, g)| Some((i as u8 + 1, g.as_ref().filter(|g| !g.dead)?)))
+}
+
+/// ディスクを外す (Linux の del_gendisk): /dev のノードを消し、だれも開いていなければ放す
+pub fn del_disk(disk: u8) {
+    let Some(g) = gendisk(disk) else { return };
+    g.dead = true;
+    for p in g.parts.clone() {
+        let (ma, mi) = dev_of_part(&p);
+        crate::fs::remove_dev(part_name(&p).trim_start_matches("/dev/"), true, ma, mi);
+    }
+    if g.opens == 0 {
+        free_disk(disk);
+    }
+}
+
+fn free_disk(disk: u8) {
+    let Some(g) = DISKS.get().get_mut(disk as usize - 1).and_then(Option::take) else { return };
+    (g.release)(g.key);
+}
+
+/// 開いたディスクの参照 (Linux の blkdev_get_by_dev が gendisk をつかむ。根のディスク (0) は数えない)
+pub struct DiskRef(u8);
+
+impl DiskRef {
+    pub fn new(disk: u8) -> DiskRef {
+        if let Some(g) = gendisk(disk) {
+            g.opens += 1;
+        }
+        DiskRef(disk)
+    }
+}
+
+impl Drop for DiskRef {
+    fn drop(&mut self) {
+        let Some(g) = gendisk(self.0) else { return };
+        g.opens = g.opens.saturating_sub(1);
+        if g.dead && g.opens == 0 {
+            free_disk(self.0);
+        }
+    }
 }
 
 /// ディスクを足す: sectors セクタのディスクの区画表 (MBR か GPT) を読み、/dev にディスクと区画のノードを置く。Part の
@@ -361,6 +407,9 @@ pub fn read_part(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     }
     let t0 = crate::timer::uptime_ns();
     if let Some(g) = gendisk(p.disk) {
+        if g.dead {
+            return Err(-5);
+        }
         let r = (g.read)(g.key, p.start + sector, buf);
         gd_count(p, false, (buf.len() / SECTOR) as u64, t0);
         return r;
@@ -379,6 +428,9 @@ pub fn write_part(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     }
     let t0 = crate::timer::uptime_ns();
     if let Some(g) = gendisk(p.disk) {
+        if g.dead {
+            return Err(-5);
+        }
         if g.ro {
             return Err(-30);
         }
@@ -779,8 +831,11 @@ pub fn init() -> bool {
 /// 1 回の読み書きの大きさ
 const BLK_CHUNK: usize = 64 * 1024;
 
-/// 区画のバイト数
+/// 区画のバイト数 (外したディスクの全体は 0: Linux の blk_mark_disk_dead の set_capacity。区画はそのまま)
 pub fn blk_size(p: &Part) -> usize {
+    if p.num == 0 && gendisk(p.disk).is_some_and(|g| g.dead) {
+        return 0;
+    }
     p.len as usize * SECTOR
 }
 
@@ -833,8 +888,14 @@ fn blk_write(p: &Part, off: usize, src: &[u8]) -> Result<usize, i64> {
     Ok(n)
 }
 
-/// 開いたディスクや区画 (/dev/vda2 など)
-pub struct BlockFile(pub Part);
+/// 開いたディスクや区画 (/dev/vda2 など)。閉じるまでディスクをつかむ (DiskRef)
+pub struct BlockFile(pub Part, #[allow(dead_code)] DiskRef);
+
+impl BlockFile {
+    pub fn new(p: Part) -> BlockFile {
+        BlockFile(p, DiskRef::new(p.disk))
+    }
+}
 
 impl crate::file::FileOps for BlockFile {
     fn describe(&self) -> String {
@@ -905,7 +966,7 @@ impl crate::file::FileOps for BlockFile {
         let g = gendisk(self.0.disk);
         Some(match req {
             BLKGETSIZE64 => out(&(blk_size(&self.0) as u64).to_le_bytes()),
-            BLKGETSIZE => out(&self.0.len.to_le_bytes()),
+            BLKGETSIZE => out(&((blk_size(&self.0) / SECTOR) as u64).to_le_bytes()),
             BLKSSZGET | BLKBSZGET | BLKPBSZGET | BLKIOMIN => out(&(SECTOR as u32).to_le_bytes()),
             BLKROGET => out(&(g.as_ref().is_some_and(|g| g.ro) as i32).to_le_bytes()),
             BLKRAGET if let Some(g) = &g => out(&(g.ra_kb as u64 * 2).to_le_bytes()),

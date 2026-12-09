@@ -3,8 +3,9 @@
 # コマンド (device_del ID、device_add usb-kbd,id=ID,bus=xhci.0,port=P など) を送る。終わったら出力をくらべる
 #   test/usbplug.py [--linux-only] [--aios-only] [--kernel .] CMD...
 # QEMU の装置は USBPLUG_QEMU_ARGS (既定は下の ARGS: xHCI のルートのポートに 3 つ)。aios は VM をそれで起こしなおす
-# (test/vm.py start --kernel KERNEL --snapshot --www test。modprobe usbhid も)。Linux は test/linux-vm.sh rootexec
-# (LINUX_QEMU_ARGS にモニタの unix のソケットを足す。シリアルは linux-vm.sh の一時ディレクトリの serial)
+# (test/vm.py start --kernel KERNEL --snapshot --www test。modprobe usbhid と usb-storage も)。Linux は
+# test/linux-vm.sh rootexec (LINUX_QEMU_ARGS にモニタの unix のソケットを足す。シリアルは linux-vm.sh の一時
+# ディレクトリの serial)
 # 出力は build/usbplug/{linux,aios}.out。同じなら 0、ちがえば 1 (diff を出す)
 import glob
 import json
@@ -74,8 +75,10 @@ def main():
                            capture_output=True, text=True, timeout=600)
         if '"ready": true' not in r.stdout:
             sys.exit('usbplug: the aios VM did not come up: ' + r.stdout + r.stderr)
-        vm('run', "printf 'aios-module usbhid\\n' > /tmp/u.ko; sudo -n cp /tmp/u.ko /usr/lib/modules/usbhid.ko; sudo -n modprobe usbhid; "
-           'rm -f /tmp/usbplug-ready', '-t', '50')
+        # 手本の Linux は usbhid と usb-storage がカーネルの中
+        vm('run', "for m in usbhid usb_storage; do printf 'aios-module %s\\n' $m > /tmp/u.ko; "
+           'sudo -n cp /tmp/u.ko /usr/lib/modules/$m.ko; done; '
+           'sudo -n modprobe usbhid; sudo -n modprobe usb-storage; rm -f /tmp/usbplug-ready', '-t', '50')
         job = vm('bg', 'cd /tmp && fetch http://10.0.2.2:8000/bin/usbplug -o usbplug >/dev/null && chmod +x usbplug && '
                  'sudo -n ./usbplug %s > /tmp/usbplug.out 2>&1' % n)
         sides['aios'] = {'job': job, 'sent': 0}

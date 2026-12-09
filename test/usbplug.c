@@ -8,12 +8,15 @@
 //                    /dev/input/eventN と /dev/bus/usb/BBB/DDD の fd を、変わるたびに読み、poll し、ioctl する (外した
 //                    装置は ENODEV、POLLHUP と POLLERR)。ドライバのない口の bulk の IN (usb-ccid) には転送を出しておき、
 //                    REAPURBNDELAY で見る (外すと ESHUTDOWN で終わる: Linux の usb_hcd_flush_endpoint)
+// USB のストレージ: /dev/sdX と /proc/partitions、/sys/block、/sys/bus/scsi/devices、/sys/class の scsi_host と
+// scsi_disk。/dev/sdX の fd も開いておき (pread、BLKGETSIZE64)、外れたものは 2 度目に見たときに閉じる
 // 待つ前に「usbplug: ready N」を /dev/kmsg (シリアル) と /tmp/usbplug-ready に書く。test/usbplug.py がそれを見てモニタに
 // コマンドを送る
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <linux/input.h>
 #include <linux/usbdevice_fs.h>
 #include <poll.h>
@@ -142,6 +145,53 @@ static void devchar(void) {
   }
 }
 
+// USB のストレージ: /dev/sdX (番号)、/proc/partitions の sd、/sys/block の sd と /sys/bus/scsi/devices、/sys/class の
+// scsi_host、scsi_disk (リンクの先は /usb から)
+static void links(const char *title, const char *dir, const char *pre) {
+  char *n[256];
+  int k = names(dir, n, 256);
+  put("%s:", title);
+  if (k < 0)
+    put(" %s", strerror(errno));
+  put("\n");
+  for (int i = 0; i < k; i++) {
+    if (!strncmp(n[i], pre, strlen(pre))) {
+      char p[PATH_MAX], t[PATH_MAX] = {0};
+      snprintf(p, sizeof p, "%s/%s", dir, n[i]);
+      readlink(p, t, sizeof t - 1);
+      char *s = strstr(t, "/usb");
+      put("  %s -> %s\n", n[i], s ? s + 1 : t);
+    }
+    free(n[i]);
+  }
+}
+
+static void storage(void) {
+  char *n[256];
+  int k = names("/dev", n, 256);
+  put("/dev/sd*:\n");
+  for (int i = 0; i < k; i++) {
+    char p[PATH_MAX];
+    struct stat st;
+    snprintf(p, sizeof p, "/dev/%s", n[i]);
+    if (!strncmp(n[i], "sd", 2) && stat(p, &st) == 0)
+      put("  %s %u:%u %o\n", n[i], major(st.st_rdev), minor(st.st_rdev), st.st_mode & 07777);
+    free(n[i]);
+  }
+  FILE *f = fopen("/proc/partitions", "r");
+  char l[256];
+  put("/proc/partitions (sd):\n");
+  while (f && fgets(l, sizeof l, f))
+    if (strstr(l, " sd"))
+      put("  %s", l);
+  if (f)
+    fclose(f);
+  links("/sys/block (sd)", "/sys/block", "sd");
+  links("/sys/bus/scsi/devices", "/sys/bus/scsi/devices", "");
+  links("/sys/class/scsi_host", "/sys/class/scsi_host", "");
+  links("/sys/class/scsi_disk", "/sys/class/scsi_disk", "");
+}
+
 static void take(void) {
   at = 0;
   snap[0] = 0;
@@ -182,12 +232,13 @@ static void take(void) {
   list("/dev/input", "/dev/input", 0);
   list("/sys/bus/hid/devices", "/sys/bus/hid/devices", 3);
   devchar();
+  storage();
 }
 
 // 開いておいた装置
 static struct {
   char path[64];
-  int fd, usb;
+  int fd, usb, dead;
   struct usbdevfs_urb *urb;
 } held[64];
 static int nheld;
@@ -221,12 +272,13 @@ static void hold(const char *dir, const char *pre, int usb) {
     for (int j = 0; j < nheld; j++)
       have |= held[j].fd >= 0 && !strcmp(held[j].path, p);
     if (!have && !strncmp(n[i], pre, strlen(pre)) && nheld < 64) {
-      int fd = open(p, (usb ? O_RDWR : O_RDONLY) | O_NONBLOCK);
+      int fd = open(p, (usb == 1 ? O_RDWR : O_RDONLY) | O_NONBLOCK);
       if (fd >= 0) {
         snprintf(held[nheld].path, sizeof held[nheld].path, "%s", p);
         held[nheld].fd = fd;
         held[nheld].usb = usb;
-        held[nheld].urb = usb ? pend(fd) : NULL;
+        held[nheld].dead = 0;
+        held[nheld].urb = usb == 1 ? pend(fd) : NULL;
         nheld++;
       }
     }
@@ -236,6 +288,7 @@ static void hold(const char *dir, const char *pre, int usb) {
 
 static void holdall(void) {
   hold("/dev/input", "event", 0);
+  hold("/dev", "sd", 2);
   char *n[64];
   int k = names("/dev/bus/usb", n, 64);
   for (int i = 0; i < k; i++) {
@@ -261,14 +314,24 @@ static void probe(void) {
   for (int i = 0; i < nheld; i++) {
     if (held[i].fd < 0)
       continue;
-    char buf[64];
-    long r = read(held[i].fd, buf, held[i].usb ? 18 : 24);
+    char buf[512];
+    long r = held[i].usb == 2 ? pread(held[i].fd, buf, 512, 0) : read(held[i].fd, buf, held[i].usb ? 18 : 24);
     printf("  %s (opened) read %s", held[i].path, err(r));
     struct pollfd p = {held[i].fd, POLLIN | POLLOUT, 0};
     poll(&p, 1, 0);
     printf(", poll %s%s%s%s", p.revents & POLLIN ? "IN " : "", p.revents & POLLOUT ? "OUT " : "", p.revents & POLLHUP ? "HUP " : "",
            p.revents & POLLERR ? "ERR " : "");
-    if (held[i].usb) {
+    if (held[i].usb == 2) {
+      unsigned long long size = 0;
+      long q = ioctl(held[i].fd, BLKGETSIZE64, &size);
+      printf(", BLKGETSIZE64 %s", err(q));
+      if (q == 0)
+        printf(" %llu", size);
+      // 外れたディスク (ディスク全体は大きさ 0、区画は読めない): 2 度目に見たら閉じる (それまでは sd とホストの
+      // 番号が空かない)
+      if ((q == 0 && size == 0) || r < 0)
+        held[i].dead++;
+    } else if (held[i].usb) {
       struct usbdevfs_connectinfo ci;
       long q = ioctl(held[i].fd, USBDEVFS_CONNECTINFO, &ci);
       printf(", CONNECTINFO %s", q < 0 ? err(q) : "ok");
@@ -289,7 +352,7 @@ static void probe(void) {
         printf(" \"%s\"", name);
     }
     printf("\n");
-    if (r < 0 && errno == ENODEV) {
+    if ((r < 0 && errno == ENODEV) || held[i].dead >= 2) {
       close(held[i].fd);
       held[i].fd = -1;
     }

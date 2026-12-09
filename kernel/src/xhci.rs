@@ -12,7 +12,8 @@
 //   つなぐ     つないだり外したりは kthread の usb-hub (Linux の hub_wq): ルートのポートは Port Status Change のイベント、
 //              ハブのポートはハブの状態の変化の割り込みの端点で知り、外れた装置 (とその下) を evdev、/dev/bus/usb、/sys
 //              から消して slot を返し (Disable Slot)、つながった装置を数える (devnum は Linux の choose_devnum)。数える
-//              あいだ、そのコントローラのイベントはこの thread が読む
+//              あいだ、そのコントローラのイベントはこの thread が読む。usbstor.rs にも知らせる (外したら remove、
+//              数えおわったら added)
 //   HID        HID の口 (class 3) の割り込みの IN の端点を Configure Endpoint で開き、SET_IDLE (0)、report descriptor を
 //              usbhid.rs で読んで /dev/input/eventN に (名前は Linux と同じ「メーカー 製品」、id は BUS_USB と bcdHID)。
 //              report の届くたびにリングに戻す
@@ -1106,6 +1107,8 @@ fn service(hc: &mut Hc) {
     }
 }
 
+/// 数えおわって、まだドライバ (usbstor) に見せていない装置 (バスと番号)
+static ADDED: Bkl<Vec<(u8, u8)>> = Bkl::new(Vec::new());
 /// ハブの thread が眠る印と、待つときの印 (だれも起こさない)
 static HUB_CHAN: u8 = 0;
 static DELAY_CHAN: u8 = 0;
@@ -1136,6 +1139,11 @@ extern "C" fn hub_thread() -> ! {
             hcs()[h].busy = false;
             // 待つあいだにためたイベント (report と、ポートの変化)
             service(&mut hcs()[h]);
+        }
+        // つないだ装置をドライバに (Linux の usb_probe_interface。転送の終わりは、ほかと同じくイベントで読む)
+        while !ADDED.get().is_empty() {
+            let (b, k) = ADDED.get().remove(0);
+            crate::usbstor::added(b, k);
         }
         if !work {
             let _ = crate::proc::sleep(&HUB_CHAN as *const u8 as usize);
@@ -1180,6 +1188,7 @@ fn settle(h: usize) {
         let bu = &BUSES.get()[b as usize];
         if let Some(u) = &bu.devs[k as usize] {
             crate::usbfs::add(bu, u);
+            ADDED.get().push((b, k));
         }
         arm(hc, d);
     }
@@ -1255,6 +1264,7 @@ fn disconnect(h: usize, b: usize, i: usize) {
             crate::input::remove(x.input);
         }
         crate::usbfs::remove(b as u8, k as u8, bu, &u);
+        crate::usbstor::remove(b as u8, k as u8);
         let hc = &mut hcs()[h];
         if let Some(d) = hc.devs.iter().position(|x| x.sys == Some((b as u8, k as u8))) {
             teardown(hc, d);

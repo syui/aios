@@ -13,7 +13,9 @@
 //              Bulk-Only Mass Storage Reset でもどす
 // 転送は xhci.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)、待つのは sleep_nointr_until
 // (Linux の SCSI の時間切れ 30 秒)。モジュール usb_storage (modprobe usb-storage)。/sys の SCSI の木と sdX は
-// sysscsi.rs (slots と stor で読む)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS、外したときに消す (hotplug)
+// sysscsi.rs (slots と stor で読む)。あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
+// (Linux の usb_stor_disconnect: ディスクを block.rs の del_disk で外す。開いているあいだはホストと sd の番号を
+// とっておき、みな閉じたら release で空ける)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS
 use crate::block::{self, Gendisk, SECTOR};
 use crate::cell::Bkl;
 use crate::xhci::{self, Urb};
@@ -69,6 +71,8 @@ pub struct Stor {
     pub fua: bool,
     /// 出したコマンド、終わったコマンド、しくじったコマンドの数 (Linux の iorequest_cnt、iodone_cnt、ioerr_cnt)
     pub cnt: [u32; 3],
+    /// 外した (ディスクを開いているものがあるあいだ、ホストと sd の番号をとっておく)
+    pub gone: bool,
 }
 
 static STORS: Bkl<Vec<Option<Stor>>> = Bkl::new(Vec::new());
@@ -86,23 +90,54 @@ pub fn done(id: u64, status: i32, actual: usize) {
     crate::proc::wakeup(chan());
 }
 
-/// つかんだ口とディスク
+/// つかんだ口とディスク (外して、まだ番号をとっておくものも)
 pub fn stors() -> impl Iterator<Item = &'static Stor> {
     STORS.get().iter().flatten()
 }
 
-/// つかんだ口とディスク (番号つき: sysscsi.rs の /sys)
+/// つかんでいる口とディスク (番号つき: sysscsi.rs の /sys)
 pub fn slots() -> impl Iterator<Item = (u8, &'static Stor)> {
-    STORS.get().iter().enumerate().filter_map(|(k, s)| Some((k as u8, s.as_ref()?)))
+    STORS.get().iter().enumerate().filter_map(|(k, s)| Some((k as u8, s.as_ref().filter(|s| !s.gone)?)))
 }
 
 pub fn stor(k: u8) -> Option<&'static Stor> {
-    STORS.get().get(k as usize)?.as_ref()
+    STORS.get().get(k as usize)?.as_ref().filter(|s| !s.gone)
 }
 
 /// その口を usb-storage がつかんでいるか (sysusb.rs の口のドライバ)
 pub fn claimed(b: u8, d: u8, ifnum: u8) -> bool {
-    stors().any(|s| (s.b, s.d, s.iface) == (b, d, ifnum))
+    slots().any(|(_, s)| (s.b, s.d, s.iface) == (b, d, ifnum))
+}
+
+/// 外した装置 (バス b の d 番目: xhci.rs の disconnect から。Linux の usb_stor_disconnect、scsi_remove_host と
+/// sd_remove): ディスクを外し (block.rs の del_disk)、だれも開いていなければ番号も放す
+pub fn remove(b: u8, d: u8) {
+    let ks: Vec<usize> = slots().filter(|(_, s)| (s.b, s.d) == (b, d)).map(|(k, _)| k as usize).collect();
+    for k in ks {
+        let Some(s) = STORS.get()[k].as_mut() else { continue };
+        s.gone = true;
+        match s.disk {
+            0 => STORS.get()[k] = None,
+            disk => block::del_disk(disk),
+        }
+    }
+}
+
+/// 外したディスクをみな閉じた (block.rs の Gendisk の release): ホストと sd の番号を空ける
+fn release(key: usize) {
+    if let Some(s) = STORS.get().get_mut(key) {
+        *s = None;
+    }
+}
+
+/// モジュール usb_storage を読みこんだか
+static ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// あとからつないだ装置 (xhci.rs の usb-hub が数えたあと。Linux の usb_stor_probe1): mass storage の口ならつかむ
+pub fn added(b: u8, d: u8) {
+    if ACTIVE.load(Ordering::Relaxed) {
+        attach(b, d);
+    }
 }
 
 /// 転送を出して終わりを待つ (時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ
@@ -371,13 +406,6 @@ fn attach(b: u8, d: u8) {
     if claimed(b, d, iface) || crate::usbfs::claimed(b, d, iface) {
         return;
     }
-    // Get Max LUN (LUN 0 だけを見る)
-    let page = match alloc_pages(PAGE) {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    let _ = xfer(b, d, 0, (0, 64, 0), Some([0xa1, 0xfe, 0, 0, iface, 0, 1, 0]), &page, 1);
-    free_pages(&page);
     let used = |h: u32| stors().any(|s| s.host == h);
     let host = (0..).find(|&h| !used(h)).unwrap_or(0);
     let max_sectors = if u.speed >= 4 { MAX_SECTORS_SS } else { MAX_SECTORS };
@@ -400,6 +428,7 @@ fn attach(b: u8, d: u8) {
         wce: false,
         fua: false,
         cnt: [0; 3],
+        gone: false,
     };
     let k = match STORS.get().iter().position(Option::is_none) {
         Some(k) => {
@@ -412,6 +441,11 @@ fn attach(b: u8, d: u8) {
         }
     };
     println!("scsi host{}: usb-storage {}-{}:1.{}", host, bu.num, u.port, iface);
+    // Get Max LUN (LUN 0 だけを見る。口は上でつかんだので、usb-hub と modprobe の両方からは来ない)
+    if let Ok(page) = alloc_pages(PAGE) {
+        let _ = xfer(b, d, 0, (0, 64, 0), Some([0xa1, 0xfe, 0, 0, iface, 0, 1, 0]), &page, 1);
+        free_pages(&page);
+    }
     if let Err(e) = probe(k) {
         println!("usb-storage: host{}: no disk ({})", host, e);
     }
@@ -494,6 +528,9 @@ fn probe(k: usize) -> Result<(), i64> {
         ra_kb,
         seq: 0,
         uuids: Vec::new(),
+        dead: false,
+        opens: 0,
+        release,
     };
     let disk = block::add_disk(g, blocks);
     if let Some(s) = STORS.get()[k].as_mut() {
@@ -510,8 +547,9 @@ pub fn init() -> bool {
         return false;
     }
     crate::file::register_blkdev(SD_MAJOR, |mi, _| {
-        block::part_of_dev(SD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(block::BlockFile(p)))))
+        block::part_of_dev(SD_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(block::BlockFile::new(p)))))
     });
+    ACTIVE.store(true, Ordering::Relaxed);
     let mut list = Vec::new();
     for (b, bu) in xhci::buses().iter().enumerate() {
         for (d, u) in bu.devs.iter().enumerate() {

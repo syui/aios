@@ -51,6 +51,8 @@ pub struct FatFs {
     chains: RefCell<BTreeMap<u32, Rc<Vec<u32>>>>,
     /// FAT32 の FSInfo のセクタ (0 はなし)
     info: u64,
+    /// マウントしているあいだディスクをつかむ (外した USB のディスクは、umount まで放さない)
+    _disk: crate::block::DiskRef,
 }
 
 /// 1 回に読み書きする大きさの上限
@@ -170,6 +172,7 @@ impl FatFs {
             dirty: RefCell::new(BTreeSet::new()),
             chains: RefCell::new(BTreeMap::new()),
             info,
+            _disk: crate::block::DiskRef::new(p.disk),
         }))
     }
 

@@ -154,8 +154,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   Linux の既定、stat の blksize はクラスタの大きさ)。/sys (kernel/src/sysscsi.rs) は USB の口の下の hostN、
   targetH:0:0、H:0:0:0 (scsi_device/、scsi_disk/、bsg/) と block/sdX (queue/、iosched/、mq/0、区画の sdXN)、
   /sys/bus/scsi、/sys/class の scsi_host、scsi_device、scsi_disk、bsg、/sys/block、/sys/class/block、/sys/dev/block と
-  /sys/dev/char/252:N。まだ: ディスクの bdi と /dev/bsg、外したときに消す、512 バイトでないセクタ、LUN が 2 つ以上、
-  UAS、ext4 などほかのファイルシステム
+  /sys/dev/char/252:N。つないだり外したり (あとからつないだ装置もつかみ、外すと /dev、/proc/partitions、/sys から
+  消す。開いた /dev/sdX は読むと 0 で大きさ 0、区画は EIO。開いているあいだ、ホストと sd の番号はとっておく)。
+  まだ: ディスクの bdi と /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS、ext4 などほかのファイルシステム
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
@@ -177,7 +178,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   if=none,id=stick,format=raw,snapshot=on,file=build/usbstick.img -device usb-storage,drive=stick` と
   modprobe usb-storage で、test/usbstor.c (ldiff --root。build/usbstick.img の作りかたは usbstor.c の頭: MBR の区画
   1 つに FAT16) の /dev/sdX、/proc/partitions、ioctl、終わりのセクタの読み書き、vfat のマウントが同じ。`usbstor sys`
-  (/sys の SCSI の木と sdX) は bdi のリンクのほか同じ。
+  (/sys の SCSI の木と sdX) は bdi のリンクのほか同じ。つないだり外したりは USBPLUG_QEMU_ARGS に `-drive
+  if=none,id=stick,format=raw,snapshot=on,file=build/usbstick.img` を stick、stick2、stick3 の 3 つ足し、test/usbplug.py
+  で `device_add usb-storage,id=st,drive=stick,bus=xhci.0,port=4` と `device_del st` を 3 回 (外した /dev/sdX の fd
+  を開いたままの 2 回目は host1 と sdb、閉じたあとの 3 回目は host0 と sda) で同じ。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node・firmware_node のリンクと、MSI-X の msi_irqs/ と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。
