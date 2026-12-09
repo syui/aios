@@ -78,7 +78,8 @@ acpi。
   ToHexString、ToDecimalString、CopyObject と、Store と Concatenate の暗黙の変換も ACPICA と同じ。知らない命令では
   止まる。命令の数と深さに上限
 - aiboot は ESP の /loader/acpi/*.aml を、ファームウェアの EFI_ACPI_TABLE_PROTOCOL でその ACPI の表に足す (名前の順。
-  SSDT などを足してためす: Linux の ACPI_TABLE_UPGRADE の initrd の kernel/firmware/acpi/ にあたる)
+  SSDT などを足してためす: Linux の ACPI_TABLE_UPGRADE の initrd の kernel/firmware/acpi/ にあたる)。DSDT は
+  とりかえる (EDK2 は 2 つめの DSDT をことわるので、ACPI の Reclaim のメモリに写して FADT の DSDT と X_DSDT を向ける)
 - 電源ボタン (kernel/src/ged.rs、Linux の drivers/acpi/evged.c と button.c): GED (ACPI0013) の _CRS の割り込み
   (edge) で _EVT を動かし、_EVT の Notify (PWRB, 0x80) で input の Power Button (BUS_HOST、/dev/input/event0) に
   KEY_POWER を押して放す。init は KEY_POWER のある装置 (電源ボタンとキーボード) を見て、
@@ -102,8 +103,13 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   memlayout::map_device が TTBR1 のあきに写す (Linux の ioremap)
 - バスをたどる順、ブリッジのバスの番号 (DTB はいつもつけなおし、ACPI はファームウェアのもの)、設定空間の大きさは Linux と
   同じ。BAR とブリッジの窓は、ACPI でもファームウェアの割り当てを使わずに、Linux 7.4 の pbus_size_* と同じやりかたで
-  みな割り当てなおす (_DSM の「残せ」がなければ: pci_acpi_scan_root)。ホストブリッジの窓は DTB の ranges か ACPI の
-  PNP0A08 の _CRS。PCIe の ASPM は、DTB なら両はしにある L0s と L1 を入れる (Linux 6.18 からの devicetree の既定)
+  みな割り当てなおす (pci_acpi_scan_root)。ACPI の根の _DSM の関数 5 (PCI Boot Configuration) が 0 なら、
+  ファームウェアのものを残し (pci_bus_claim_resources: 窓は上から、つぎに BAR と ROM。入る窓がないか、かさなるものは
+  言って割り当てなおす。PCI ブリッジの窓はけずってみる)、ないものだけ割り当てる。ホストブリッジの窓は DTB の ranges か
+  ACPI の PNP0A08 の _CRS (Method なら aml.rs で動かす)。ACPI の根の _OSC は Linux の CONFIG_PCIEPORTBUS なしと同じく、
+  できることを問い合わせるだけで制御はもらわない (kmsg も同じ)。PCIe の ASPM は、DTB なら両はしにある L0s と L1 を入れる
+  (Linux 6.18 からの devicetree の既定)。`test/acpi-dsdt.py` で QEMU の DSDT を書きかえて (_DSM が 0 を返す、_OSC が
+  しくじる、_CRS が Method)、aios と手本の Linux 7.4-rc6 (ACPI_TABLE_UPGRADE) とで資源と link/ が同じ
 - /sys/bus/pci と装置のディレクトリは Linux 7.4 と同じ形 (ACPI は /sys/devices/pci0000:00、DTB はホストブリッジの platform
   の装置の下): vendor、device、class、config、resource、resourceN (IO の BAR は読み書きできる)、reset、ASPM、リンクの速さ
   と幅、ブリッジの下の装置など

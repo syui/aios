@@ -476,8 +476,8 @@ pub fn pci_prt() -> alloc::vec::Vec<(u32, u8, u32)> {
     v
 }
 
-/// PCI のホストブリッジ (PNP0A08 か PNP0A03) の _CRS の窓 (Linux の acpi_pci_root_create が読むもの): Word、DWord、
-/// QWord の Address Space のうち MEM と IO。(0 MEM / 1 IO, バスの番地, 長さ, CPU の番地との差, プリフェッチか)
+/// PCI のホストブリッジ (PNP0A08 か PNP0A03) の Name (_CRS) の窓 (Method の _CRS は pci.rs が aml.rs で動かして
+/// windows_of に): はじめの根のもの
 pub fn pci_windows() -> alloc::vec::Vec<(u8, u64, u64, u64, bool)> {
     let i = INFO.get();
     let mut v = alloc::vec::Vec::new();
@@ -490,35 +490,44 @@ pub fn pci_windows() -> alloc::vec::Vec<(u8, u64, u64, u64, bool)> {
             if !v.is_empty() || !device(body).is_some_and(|d| hid_is(&d, "PNP0A08") || hid_is(&d, "PNP0A03")) {
                 return;
             }
-            let Some(r) = crs_of(body, true) else { return };
-            let mut o = 0;
-            while o < r.len() {
-                let t = r[o];
-                if t & 0x80 == 0 {
-                    if (t >> 3) & 0xf == 0xf {
-                        break;
-                    }
-                    o += 1 + (t & 7) as usize;
-                    continue;
-                }
-                let l = u16_at(r, o + 1) as usize;
-                let Some(e) = r.get(o + 3..o + 3 + l) else { break };
-                let w = match t & 0x7f {
-                    0x08 if l >= 13 => Some((u16_at(e, 5) as u64, u16_at(e, 11) as u64, u16_at(e, 9) as u64)),
-                    0x07 if l >= 23 => Some((u32_at(e, 7) as u64, u32_at(e, 19) as u64, u32_at(e, 15) as u64)),
-                    0x0a if l >= 43 => Some((u64_at(e, 11), u64_at(e, 35), u64_at(e, 27))),
-                    _ => None,
-                };
-                if let Some((min, size, tra)) = w
-                    && e[0] <= 1
-                    && size > 0
-                {
-                    // MEM の種類のビット (1..2) が 3 ならプリフェッチ
-                    v.push((e[0], min, size, tra, e[0] == 0 && (e[2] >> 1) & 3 == 3));
-                }
-                o += 3 + l;
+            if let Some(r) = crs_of(body, true) {
+                v = windows_of(r);
             }
         });
+    }
+    v
+}
+
+/// ResourceTemplate の中の PCI の窓 (Linux の acpi_pci_root_create が読むもの): Word、DWord、QWord の Address Space
+/// のうち MEM と IO。(0 MEM / 1 IO, バスの番地, 長さ, CPU の番地との差, プリフェッチか)
+pub fn windows_of(r: &[u8]) -> alloc::vec::Vec<(u8, u64, u64, u64, bool)> {
+    let mut v = alloc::vec::Vec::new();
+    let mut o = 0;
+    while o < r.len() {
+        let t = r[o];
+        if t & 0x80 == 0 {
+            if (t >> 3) & 0xf == 0xf {
+                break;
+            }
+            o += 1 + (t & 7) as usize;
+            continue;
+        }
+        let l = u16_at(r, o + 1) as usize;
+        let Some(e) = r.get(o + 3..o + 3 + l) else { break };
+        let w = match t & 0x7f {
+            0x08 if l >= 13 => Some((u16_at(e, 5) as u64, u16_at(e, 11) as u64, u16_at(e, 9) as u64)),
+            0x07 if l >= 23 => Some((u32_at(e, 7) as u64, u32_at(e, 19) as u64, u32_at(e, 15) as u64)),
+            0x0a if l >= 43 => Some((u64_at(e, 11), u64_at(e, 35), u64_at(e, 27))),
+            _ => None,
+        };
+        if let Some((min, size, tra)) = w
+            && e[0] <= 1
+            && size > 0
+        {
+            // MEM の種類のビット (1..2) が 3 ならプリフェッチ
+            v.push((e[0], min, size, tra, e[0] == 0 && (e[2] >> 1) & 3 == 3));
+        }
+        o += 3 + l;
     }
     v
 }

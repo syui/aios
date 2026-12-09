@@ -3,7 +3,8 @@
 // systemd-boot と同じ書き方の設定を ESP から読んで、カーネル (EFI スタブつきの Image) を起動する。
 //   /loader/loader.conf         default PATTERN (* が使える), timeout N (秒、menu-force で待ちつづける)
 //   /loader/entries/*.conf      title, version, sort-key, machine-id, linux PATH, options ... (何行でも)
-//   /loader/acpi/*.aml          ACPI の表 (SSDT など) を名前の順にファームウェアの表に足す (EFI_ACPI_TABLE_PROTOCOL)
+//   /loader/acpi/*.aml          ACPI の表 (SSDT など) を名前の順にファームウェアの表に足す (EFI_ACPI_TABLE_PROTOCOL。
+//                               DSDT は FADT のさすものをとりかえる)
 // 並べかたと既定は systemd-boot と同じ: 残りが 0 の entry はうしろ、sort-key のあるものが前 (sort-key、machine-id、
 // version の新しい順)、あとは名前 (id) の新しい順 (systemd の strverscmp_improved)。default は並べたなかで最初に
 // 当たるもの (なければ先頭)。
@@ -37,7 +38,10 @@ const LOADER_DATA: usize = 2;
 const ST_CONIN: usize = 0x30;
 const ST_CONOUT: usize = 0x40;
 const ST_BOOT_SERVICES: usize = 0x60;
+const ST_NTABLES: usize = 0x68;
+const ST_TABLES: usize = 0x70;
 // EFI_BOOT_SERVICES
+const BS_ALLOCATE_PAGES: usize = 0x28;
 const BS_ALLOCATE_POOL: usize = 0x40;
 const BS_FREE_POOL: usize = 0x48;
 const BS_HANDLE_PROTOCOL: usize = 0x98;
@@ -70,6 +74,10 @@ const FILE_INFO_GUID: [u8; 16] = [0x92, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x11
 const SIMPLE_FS_GUID: [u8; 16] = [0x22, 0x5b, 0x4e, 0x96, 0x59, 0x64, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b];
 /// ffe06bdd-6107-46a6-7bb2-5a9c7ec5275c (EFI_ACPI_TABLE_PROTOCOL)
 const ACPI_TABLE_GUID: [u8; 16] = [0xdd, 0x6b, 0xe0, 0xff, 0x07, 0x61, 0xa6, 0x46, 0x7b, 0xb2, 0x5a, 0x9c, 0x7e, 0xc5, 0x27, 0x5c];
+/// 8868e871-e4f1-11d3-bc22-0080c73c8881 (EFI_ACPI_20_TABLE_GUID: 設定の表の RSDP)
+const ACPI20_GUID: [u8; 16] = [0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81];
+/// EfiACPIReclaimMemory
+const ACPI_RECLAIM: usize = 9;
 
 static mut ST: usize = 0;
 
@@ -494,9 +502,9 @@ fn menu(entries: &[Entry], def: usize, timeout: Option<usize>) -> usize {
 }
 
 /// /loader/acpi/*.aml (名前の順) をファームウェアの ACPI の表に足す (EFI_ACPI_TABLE_PROTOCOL の InstallAcpiTable:
-/// XSDT につなぎ、チェックサムをなおす)。足すだけで、ある表はかえない。Linux の ACPI_TABLE_UPGRADE (initrd の
-/// kernel/firmware/acpi/) や GRUB の acpi のように、ファームウェアの表にない SSDT をわたす。起こすカーネルは
-/// ふつうの表として読む
+/// XSDT につなぎ、チェックサムをなおす)。Linux の ACPI_TABLE_UPGRADE (initrd の kernel/firmware/acpi/) や GRUB の
+/// acpi のように、ファームウェアの表にない SSDT をわたす。DSDT はとりかえる (FADT がさすもの: replace_dsdt)。
+/// 起こすカーネルはふつうの表として読む
 fn acpi_tables(root: &File) {
     let Some(dir) = root.open("/loader/acpi") else { return };
     let mut names: Vec<String> = dir.list().into_iter().filter(|n| n.to_ascii_lowercase().ends_with(".aml")).collect();
@@ -517,15 +525,70 @@ fn acpi_tables(root: &File) {
             say(&alloc::format!("aiboot: {} is not an ACPI table\n", path));
             continue;
         }
+        let sig = core::str::from_utf8(&t[..4]).unwrap_or("????");
+        if sig == "DSDT" {
+            match replace_dsdt(&t) {
+                Some(pa) => say(&alloc::format!("aiboot: {} (DSDT) replaces the DSDT (at {:#x})\n", path, pa)),
+                None => say(&alloc::format!("aiboot: {} (DSDT): cannot replace the DSDT\n", path)),
+            }
+            continue;
+        }
         let mut key = 0usize;
         let r = efi!(proto, 0x00, (usize, *const u8, usize, *mut usize), proto, t.as_ptr(), t.len(), &mut key);
-        let sig = core::str::from_utf8(&t[..4]).unwrap_or("????");
         if r == SUCCESS {
             say(&alloc::format!("aiboot: {} ({}) installed\n", path, sig));
         } else {
             say(&alloc::format!("aiboot: {} ({}): InstallAcpiTable failed ({:#x})\n", path, sig, r));
         }
     }
+}
+
+/// 物理アドレス a からの n バイト (ブートサービスのあいだは、物理と仮想が同じ)
+fn mem(a: usize, n: usize) -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(a as *mut u8, n) }
+}
+
+fn le(b: &[u8]) -> u64 {
+    b.iter().rev().fold(0, |v, &x| v << 8 | x as u64)
+}
+
+/// ファームウェアの FADT (設定の表の RSDP から XSDT の FACP)
+fn fadt() -> Option<usize> {
+    let tables = rd(st() + ST_TABLES);
+    let rsdp = (0..rd(st() + ST_NTABLES)).map(|i| tables + i * 24).find(|&e| mem(e, 16) == ACPI20_GUID).map(|e| rd(e + 16))?;
+    let xsdt = le(&mem(rsdp + 24, 8)) as usize;
+    if xsdt == 0 || mem(xsdt, 4) != b"XSDT" {
+        return None;
+    }
+    let len = le(&mem(xsdt + 4, 4)) as usize;
+    (36..len).step_by(8).map(|o| le(&mem(xsdt + o, 8)) as usize).find(|&t| t != 0 && mem(t, 4) == b"FACP")
+}
+
+/// DSDT をとりかえる (EDK2 の InstallAcpiTable は 2 つめの DSDT をことわる): 4 GiB より下の EfiACPIReclaimMemory に
+/// 写し、FADT の DSDT (40。もとが 0 でなければ) と X_DSDT (140) をそこに向けて、FADT のチェックサムをなおす。
+/// 写したところの物理アドレス
+fn replace_dsdt(t: &[u8]) -> Option<usize> {
+    let f = fadt()?;
+    let flen = le(&mem(f + 4, 4)) as usize;
+    if flen < 44 {
+        return None;
+    }
+    // AllocateMaxAddress
+    let mut pa = 0xffff_ffffusize;
+    if efi!(bs(), BS_ALLOCATE_PAGES, (usize, usize, usize, *mut usize), 1, ACPI_RECLAIM, t.len().div_ceil(4096), &mut pa) != SUCCESS {
+        return None;
+    }
+    mem(pa, t.len()).copy_from_slice(t);
+    let fa = mem(f, flen);
+    if le(&fa[40..44]) != 0 || flen < 148 {
+        fa[40..44].copy_from_slice(&(pa as u32).to_le_bytes());
+    }
+    if flen >= 148 {
+        fa[140..148].copy_from_slice(&(pa as u64).to_le_bytes());
+    }
+    fa[9] = 0;
+    fa[9] = fa.iter().fold(0u8, |a, &x| a.wrapping_sub(x));
+    Some(pa)
 }
 
 /// カーネルを読み込んで、options を渡して起動する (戻ってきたら失敗)

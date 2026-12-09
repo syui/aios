@@ -256,6 +256,13 @@ fn pci_node() -> Option<u16> {
     devs().iter().position(|d| d.ids.first().is_some_and(|h| h == "PNP0A08" || h == "PNP0A03")).map(|i| i as u16)
 }
 
+/// PCI の根 (pci.rs の _OSC、_DSM、_CRS): aml.rs の名前空間の番号、名前 (PNP0A08:00)、PCIe の根 (ID のどれかが PNP0A08:
+/// Linux の is_pcie) か
+pub fn pci_root() -> Option<(usize, &'static str, bool)> {
+    let d = dev(pci_node()?)?;
+    Some((d.node, d.name.as_str(), d.ids.iter().any(|i| i == "PNP0A08")))
+}
+
 /// CPU n の装置 (ACPI0007 の _UID。CPU があるときだけ)
 fn cpu_node(n: u16) -> Option<u16> {
     if n as usize >= crate::smp::online().max(1) {

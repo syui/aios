@@ -44,6 +44,8 @@ pub struct Dev {
     io_win: bool,
     pref_win: bool,
     pref64: bool,
+    /// ファームウェアのつけたまま使う資源の印 (1 << 番号: Linux の res->parent。_DSM で残すときだけ)
+    claimed: u16,
 }
 
 /// ECAM の窓 (bus start..=end)
@@ -202,6 +204,7 @@ fn read_dev(cfg: usize, bus: u8, slot: u8, func: u8, up: Option<usize>, ext: boo
         io_win,
         pref_win,
         pref64,
+        claimed: 0,
     }
 }
 
@@ -347,6 +350,11 @@ fn find_ecam() -> Option<(u64, u64, u8, u8, &'static str)> {
 
 pub fn init() {
     let Some((pa, size, start, end, from)) = find_ecam() else { return };
+    // ACPI: PCI の根 (_OSC は ECAM を使うより前: Linux の acpi_pci_root_add)
+    let root = if host().is_none() { crate::sysacpi::pci_root() } else { None };
+    if let Some((n, name, pcie)) = root {
+        osc(n, name, pcie);
+    }
     // 窓に入るバスだけ (QEMU の下のほうの ECAM は 16 MiB: 16 本)
     let end = end.min(start.saturating_add(((size >> 20).max(1) - 1).min(0xff) as u8));
     let Some(va) = crate::memlayout::map_device(pa as usize, (((end - start) as usize) + 1) << 20) else {
@@ -354,6 +362,10 @@ pub fn init() {
         return;
     };
     println!("{}: ECAM at [mem {:#x}-{:#x}] for [bus {:02x}-{:02x}]", from, pa, pa + ((((end - start) as u64) + 1) << 20) - 1, start, end);
+    // _OSC で制御をもらわないので、OS がじかにさわる PCIe の機能はない (Linux の acpi_pci_root_create)
+    if let Some((_, name, _)) = root {
+        println!("acpi {}: OS native features: SHPCHotplug- PCIeHotplug- PME- AER- DPC- LTR-", name);
+    }
     let e = Ecam { va, start, end };
     let mut out = Vec::new();
     // DTB は Linux の pci-host-generic と同じく、ブリッジの番号をいつもつけなおす (ACPI はファームウェアのもの)
@@ -366,12 +378,17 @@ pub fn init() {
             assign_bus(&mut out, None, &mut wins);
         }
         Some(_) => println!("pci: no host bridge windows in ranges (or translated memory windows); BARs are left as they are"),
-        // ACPI: ホストブリッジの _CRS の窓で、やはりみな割り当てなおす (Linux の pci_acpi_scan_root: _DSM の
-        // 「ファームウェアのものを残す」がなければ。aios は _DSM (Method) を読めないので、いつも)
+        // ACPI: ホストブリッジの _CRS の窓で、やはりみな割り当てなおす (Linux の pci_acpi_scan_root)。_DSM の
+        // 「ファームウェアのものを残す」があれば、残せるものを残して、ほかを割り当てる。_CRS は Method でもよい
+        // (aml.rs で動かす。動かせなければ Name のものを読む)
         None => {
+            let crs = root.and_then(|(n, ..)| match crate::aml::eval_child(n, b"_CRS", &[]) {
+                Some(crate::aml::Obj::Buf(b)) => Some(crate::acpi::windows_of(&b)),
+                _ => None,
+            });
             let mut wins = Vec::new();
             let mut ok = true;
-            for (kind, min, len, tra, pref) in crate::acpi::pci_windows() {
+            for (kind, min, len, tra, pref) in crs.unwrap_or_else(crate::acpi::pci_windows) {
                 let mut flags = if kind == 1 { IORESOURCE_IO } else { IORESOURCE_MEM };
                 if pref {
                     flags |= IORESOURCE_PREFETCH;
@@ -387,6 +404,11 @@ pub fn init() {
                 wins.push(Win { res: Res { start: min, end: min + len - 1, flags }, used: Vec::new() });
             }
             if ok && !wins.is_empty() {
+                if root.is_some_and(|(n, ..)| preserve(n)) {
+                    let roots: Vec<Res> = wins.iter().map(|w| w.res).collect();
+                    claim_windows(&mut out, None, &roots);
+                    claim_devs(&mut out, None, &roots);
+                }
                 size_bridges(&mut out, None);
                 assign_bus(&mut out, None, &mut wins);
             } else {
@@ -398,6 +420,50 @@ pub fn init() {
     IMAP.set(if host().is_some() { dt_imap() } else { crate::acpi::pci_prt().into_iter().map(|(slot, pin, gsi)| (slot << 11, pin as u32 + 1, gsi)).collect() });
     ROOT.set(start);
     DEVS.set(out);
+}
+
+/// _OSC の UUID (33db4d5b-1ff7-401c-9657-7441c03dd766: PCI Host Bridge Device) と _DSM の UUID
+/// (e5c937d0-3553-4d7a-9117-ea4d19c3434d: PCI Firmware)。ACPI の ToUUID の並び
+const OSC_UUID: [u8; 16] = [0x5b, 0x4d, 0xdb, 0x33, 0xf7, 0x1f, 0x1c, 0x40, 0x96, 0x57, 0x74, 0x41, 0xc0, 0x3d, 0xd7, 0x66];
+const DSM_UUID: [u8; 16] = [0xd0, 0x37, 0xc9, 0xe5, 0x53, 0x35, 0x7a, 0x4d, 0x91, 0x17, 0xea, 0x4d, 0x19, 0xc3, 0x43, 0x4d];
+
+/// PCI の根の _OSC (Linux の negotiate_os_control): できること (ExtendedConfig、ASPM、ClockPM、Segments、MSI、
+/// HPX-Type3) を知らせる。PCIe のポートの機能 (pciehp、AER、PME など) はないので、Linux の CONFIG_PCIEPORTBUS
+/// なしと同じく制御はもらわず、問い合わせ (OSC_QUERY_ENABLE) だけ。しくじると Linux は ASPM をさわらなくなる
+/// (pcie_no_aspm) が、起動のときの ASPM はもう決めたあとで、link/ のファイルからの変更も止めないので (Linux で
+/// たしかめた)、aios ですることはない (止まるのは /sys/module/pcie_aspm/parameters/policy で、aios にない)
+fn osc(n: usize, name: &str, pcie: bool) {
+    use crate::aml::Obj;
+    println!("acpi {}: _OSC: OS supports [ExtendedConfig ASPM ClockPM Segments MSI HPX-Type3]", name);
+    println!("acpi {}: PCIe port services disabled; not requesting _OSC control", name);
+    let caps: Vec<u8> = [1u32, 0x11f, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let st = match crate::aml::child(n, b"_OSC") {
+        None => "AE_NOT_FOUND",
+        Some(m) => match crate::aml::eval(m, &[Obj::Buf(OSC_UUID.to_vec()), Obj::Int(1), Obj::Int(3), Obj::Buf(caps.clone())]) {
+            // 答えは同じ長さの Buffer で、CDW1 にしくじりの印がないもの (Linux の acpi_run_osc: 1 は見ない。問い合わせ
+            // では capabilities をけずった印 (0x10) も)
+            Some(Obj::Buf(b)) if b.len() == caps.len() => {
+                if u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0xe == 0 {
+                    return;
+                }
+                "AE_ERROR"
+            }
+            Some(_) => "AE_TYPE",
+            None => "AE_ERROR",
+        },
+    };
+    // _OSC は PCIe でない根にはなくてもよい
+    if st != "AE_NOT_FOUND" || pcie {
+        println!("acpi {}: _OSC: platform retains control of PCIe features ({})", name, st);
+    }
+}
+
+/// _DSM の関数 5 (PCI Boot Configuration、版 1) が Integer の 0 を返すか: ファームウェアのつけた資源を残す
+/// (Linux の pci_acpi_preserve_config。関数 0 でたしかめずに呼ぶ)
+fn preserve(n: usize) -> bool {
+    use crate::aml::Obj;
+    let args = [Obj::Buf(DSM_UUID.to_vec()), Obj::Int(1), Obj::Int(5), Obj::Pkg(Vec::new())];
+    matches!(crate::aml::eval_child(n, b"_DSM", &args), Some(Obj::Int(0)))
 }
 
 /// DTB の interrupt-map を読む: 1 つは子の番地 (3)、ピン (1)、親の phandle (1)、親の番地 (親の #address-cells)、
@@ -1062,12 +1128,13 @@ fn mem_align(aligns: &[u64; 28], max_order: usize) -> u64 {
     head
 }
 
-/// ブリッジ b の下の装置 (ROM と窓をふくむ) の資源のうち、sel にあうもの: (装置, 番号)
+/// ブリッジ b の下の装置 (ROM と窓をふくむ) の資源のうち、sel にあうもの: (装置, 番号)。ファームウェアのままに
+/// したものはのぞく
 fn child_res(out: &[Dev], b: usize, sel: impl Fn(u64) -> bool) -> Vec<(usize, usize)> {
     let mut v = Vec::new();
     for (k, d) in out.iter().enumerate().filter(|(_, d)| d.up == Some(b)) {
         for i in 0..NRES {
-            if d.res[i].flags != 0 && d.res[i].size() != 0 && sel(d.res[i].flags) {
+            if d.res[i].flags != 0 && d.res[i].size() != 0 && d.claimed & 1 << i == 0 && sel(d.res[i].flags) {
                 v.push((k, i));
             }
         }
@@ -1076,7 +1143,7 @@ fn child_res(out: &[Dev], b: usize, sel: impl Fn(u64) -> bool) -> Vec<(usize, us
 }
 
 /// ブリッジの窓の大きさを、下から決める (Linux の __pci_bus_size_bridges と pbus_size_io、pbus_size_mem。
-/// realloc_head なしなので、ホットプラグの余りはいちばん小さな大きさとして)
+/// realloc_head なしなので、ホットプラグの余りはいちばん小さな大きさとして)。ファームウェアのままにした窓はそのまま
 fn size_bridges(out: &mut [Dev], up: Option<usize>) {
     let kids: Vec<usize> = (0..out.len()).filter(|&k| out[k].up == up && out[k].below.is_some()).collect();
     for k in kids {
@@ -1085,7 +1152,7 @@ fn size_bridges(out: &mut [Dev], up: Option<usize>) {
     let Some(b) = up else { return };
     let hp = out[b].hotplug;
     // IO: 1 KiB より小さなものと大きなものをたし、4 KiB (か、下のいちばん大きな単位) にそろえる
-    if out[b].io_win {
+    if out[b].io_win && out[b].claimed & 1 << WIN_IO == 0 {
         let (mut size, mut size1, mut align) = (0u64, 0u64, 0x1000u64);
         for (k, i) in child_res(out, b, |f| f & IORESOURCE_IO != 0) {
             let s = out[k].res[i].size();
@@ -1107,7 +1174,7 @@ fn size_bridges(out: &mut [Dev], up: Option<usize>) {
     let pref_sel = move |f: u64, p64: bool| if p64 { f & pm == pm } else { f & (IORESOURCE_MEM | IORESOURCE_PREFETCH) == IORESOURCE_MEM | IORESOURCE_PREFETCH };
     let (pref, p64) = (out[b].pref_win, out[b].pref64);
     for w in [WIN_PREF, WIN_MEM] {
-        if w == WIN_PREF && !pref {
+        if (w == WIN_PREF && !pref) || out[b].claimed & 1 << w != 0 {
             continue;
         }
         let sel = move |f: u64| f & IORESOURCE_MEM != 0 && if w == WIN_PREF { pref_sel(f, p64) } else { !(pref && pref_sel(f, p64)) };
@@ -1224,45 +1291,77 @@ fn write_bar(d: &Dev, i: usize) {
     }
 }
 
-/// ブリッジの窓を書く (Linux の pci_setup_bridge_io、_mmio、_mmio_pref)。使わない窓は base > limit
-fn setup_bridge(d: &Dev) {
-    let (cfg, io, mem, pref) = (d.cfg, d.res[WIN_IO], d.res[WIN_MEM], d.res[WIN_PREF]);
-    if let Some((sec, sub)) = d.below {
-        if sec == sub { println!("pci {}: PCI bridge to [bus {:02x}]", d.name(), sec) } else { println!("pci {}: PCI bridge to [bus {:02x}-{:02x}]", d.name(), sec, sub) }
+/// 「PCI bridge to [bus 01]」(Linux の pci_read_bridge_bases と pci_setup_bridge)
+fn bridge_line(d: &Dev) {
+    match d.below {
+        Some((sec, sub)) if sec == sub => println!("pci {}: PCI bridge to [bus {:02x}]", d.name(), sec),
+        Some((sec, sub)) => println!("pci {}: PCI bridge to [bus {:02x}-{:02x}]", d.name(), sec, sub),
+        None => {}
     }
-    let (l, up16) = if io.flags & IORESOURCE_IO != 0 && io.size() != 0 {
-        println!("pci {}:   bridge window {}", d.name(), res_str(&io));
-        ((((io.end >> 8) & 0xf0) << 8 | ((io.start >> 8) & 0xf0)) as u16, ((io.end & 0xffff_0000) | (io.start >> 16)) as u32)
-    } else {
-        (0x00f0, 0)
-    };
-    wr32(cfg, 0x30, 0x0000_ffff);
-    wr16(cfg, 0x1c, l);
-    wr32(cfg, 0x30, up16);
-    let l = if mem.flags & IORESOURCE_MEM != 0 && mem.size() != 0 {
-        println!("pci {}:   bridge window {}", d.name(), res_str(&mem));
-        (((mem.start >> 16) & 0xfff0) | (mem.end & 0xfff0_0000)) as u32
-    } else {
-        0x0000_fff0
-    };
-    wr32(cfg, 0x20, l);
-    wr32(cfg, 0x2c, 0);
-    let (l, bu, lu) = if pref.flags & IORESOURCE_PREFETCH != 0 && pref.size() != 0 {
-        println!("pci {}:   bridge window {}", d.name(), res_str(&pref));
-        let hi = pref.flags & IORESOURCE_MEM_64 != 0;
-        ((((pref.start >> 16) & 0xfff0) | (pref.end & 0xfff0_0000)) as u32, if hi { (pref.start >> 32) as u32 } else { 0 }, if hi { (pref.end >> 32) as u32 } else { 0 })
-    } else {
-        (0x0000_fff0, 0, 0)
-    };
-    wr32(cfg, 0x24, l);
-    wr32(cfg, 0x28, bu);
-    wr32(cfg, 0x2c, lu);
+}
+
+/// ブリッジの窓を書く (Linux の pci_setup_bridge)
+fn setup_bridge(d: &Dev) {
+    bridge_line(d);
+    for w in [WIN_IO, WIN_MEM, WIN_PREF] {
+        setup_window(d, w);
+    }
+}
+
+/// ブリッジの窓をひとつ書く (Linux の pci_setup_bridge_io、_mmio、_mmio_pref)。使わない窓は base > limit
+fn setup_window(d: &Dev, w: usize) {
+    let (cfg, r) = (d.cfg, d.res[w]);
+    match w {
+        WIN_IO => {
+            let (l, up16) = if r.flags & IORESOURCE_IO != 0 && r.size() != 0 {
+                println!("pci {}:   bridge window {}", d.name(), res_str(&r));
+                ((((r.end >> 8) & 0xf0) << 8 | ((r.start >> 8) & 0xf0)) as u16, ((r.end & 0xffff_0000) | (r.start >> 16)) as u32)
+            } else {
+                (0x00f0, 0)
+            };
+            wr32(cfg, 0x30, 0x0000_ffff);
+            wr16(cfg, 0x1c, l);
+            wr32(cfg, 0x30, up16);
+        }
+        WIN_MEM => {
+            let l = if r.flags & IORESOURCE_MEM != 0 && r.size() != 0 {
+                println!("pci {}:   bridge window {}", d.name(), res_str(&r));
+                (((r.start >> 16) & 0xfff0) | (r.end & 0xfff0_0000)) as u32
+            } else {
+                0x0000_fff0
+            };
+            wr32(cfg, 0x20, l);
+        }
+        _ => {
+            // 上の 32 ビットの limit を先に 0 に (書きかえるあいだ窓を止める)
+            wr32(cfg, 0x2c, 0);
+            let (l, bu, lu) = if r.flags & IORESOURCE_PREFETCH != 0 && r.size() != 0 {
+                println!("pci {}:   bridge window {}", d.name(), res_str(&r));
+                let (bu, lu) = if r.flags & IORESOURCE_MEM_64 != 0 { ((r.start >> 32) as u32, (r.end >> 32) as u32) } else { (0, 0) };
+                ((((r.start >> 16) & 0xfff0) | (r.end & 0xfff0_0000)) as u32, bu, lu)
+            } else {
+                (0x0000_fff0, 0, 0)
+            };
+            wr32(cfg, 0x24, l);
+            wr32(cfg, 0x28, bu);
+            wr32(cfg, 0x2c, lu);
+        }
+    }
 }
 
 /// バスの装置の資源を、並べる単位の大きい順 (同じなら装置と番号の順) に窓へ置き、そのあとブリッジの下へ
 /// (Linux の __pci_bus_assign_resources と pbus_assign_resources_sorted)
 fn assign_bus(out: &mut [Dev], up: Option<usize>, wins: &mut [Win]) {
     let kids: Vec<usize> = (0..out.len()).filter(|&k| out[k].up == up).collect();
+    // ファームウェアのままにしたものは、その窓のなかでもう使っている
+    for &k in &kids {
+        for i in (0..NRES).filter(|&i| out[k].claimed & 1 << i != 0) {
+            let r = out[k].res[i];
+            if let Some(w) = wins.iter_mut().find(|w| (w.res.flags ^ r.flags) & IORESOURCE_TYPE_BITS == 0 && w.res.start <= r.start && r.end <= w.res.end) {
+                w.used.push((r.start, r.end));
+            }
+        }
+    }
     let mut list: Vec<(u64, usize, usize)> = Vec::new();
     for &k in &kids {
         // 種類のないものとホストブリッジにはさわらない (Linux の __dev_sort_resources)
@@ -1271,7 +1370,7 @@ fn assign_bus(out: &mut [Dev], up: Option<usize>, wins: &mut [Win]) {
         }
         for i in 0..NRES {
             let a = alignment(&out[k], i);
-            if out[k].res[i].flags == 0 || out[k].res[i].size() == 0 || a == 0 {
+            if out[k].res[i].flags == 0 || out[k].res[i].size() == 0 || a == 0 || out[k].claimed & 1 << i != 0 {
                 continue;
             }
             let pos = list.iter().position(|e| a > e.0).unwrap_or(list.len());
@@ -1300,6 +1399,94 @@ fn assign_bus(out: &mut [Dev], up: Option<usize>, wins: &mut [Win]) {
         let mut child: Vec<Win> = [WIN_IO, WIN_MEM, WIN_PREF].iter().filter(|&&w| out[k].res[w].size() != 0).map(|&w| Win { res: out[k].res[w], used: Vec::new() }).collect();
         assign_bus(out, Some(k), &mut child);
         setup_bridge(&out[k]);
+    }
+}
+
+/// バスの窓 (根なら _CRS の窓、ほかは上のブリッジの窓) のうち、r が入るもの (Linux の pci_find_parent_resource:
+/// 種類が同じで、なかに入るはじめのもの。プリフェッチの窓に入るプリフェッチでないものはまちがいとして None)
+fn find_parent(out: &[Dev], up: Option<usize>, roots: &[Res], r: &Res) -> Option<Res> {
+    let wins: Vec<Res> = match up {
+        None => roots.to_vec(),
+        Some(b) => [WIN_IO, WIN_MEM, WIN_PREF].iter().map(|&w| out[b].res[w]).collect(),
+    };
+    let w = wins.into_iter().find(|w| w.size() != 0 && (w.flags ^ r.flags) & IORESOURCE_TYPE_BITS == 0 && w.start <= r.start && r.end <= w.end)?;
+    (w.flags & IORESOURCE_PREFETCH == 0 || r.flags & IORESOURCE_PREFETCH != 0).then_some(w)
+}
+
+/// ファームウェアのつけた資源をそのまま使う (Linux の pci_claim_resource): バスの窓に入り、同じバスでもう使っている
+/// ものとかさならなければ。しくじれば言う
+fn claim(out: &mut [Dev], k: usize, i: usize, roots: &[Res]) -> bool {
+    let (r, up) = (out[k].res[i], out[k].up);
+    if find_parent(out, up, roots, &r).is_none() {
+        println!("pci {}: {} {}: can't claim; no compatible bridge window", out[k].name(), res_name(i), res_str(&r));
+        return false;
+    }
+    let hit = (0..out.len()).filter(|&j| out[j].up == up).flat_map(|j| (0..NRES).map(move |x| (j, x))).find(|&(j, x)| {
+        let o = out[j].res[x];
+        out[j].claimed & 1 << x != 0 && (o.flags ^ r.flags) & IORESOURCE_TYPE_BITS == 0 && o.start <= r.end && r.start <= o.end
+    });
+    if let Some((j, x)) = hit {
+        println!("pci {}: {} {}: can't claim; address conflict with {} {}", out[k].name(), res_name(i), res_str(&r), out[j].name(), res_str(&out[j].res[x]));
+        return false;
+    }
+    out[k].claimed |= 1 << i;
+    true
+}
+
+/// ブリッジの窓を上から残す (Linux の pci_bus_allocate_resources: pci_read_bridge_bases と
+/// pci_claim_bridge_resource)。残せない PCI ブリッジの窓は、バスの窓にはいるところまでけずってみる
+/// (pci_bus_clip_resource)。残せなかった窓は、あとで大きさを決めて割り当てる
+fn claim_windows(out: &mut [Dev], up: Option<usize>, roots: &[Res]) {
+    if let Some(b) = up {
+        bridge_line(&out[b]);
+        for w in [WIN_IO, WIN_MEM, WIN_PREF] {
+            let r = out[b].res[w];
+            if r.size() == 0 || claim(out, b, w, roots) {
+                continue;
+            }
+            let up2 = out[b].up;
+            let wins: Vec<Res> = match up2 {
+                None => roots.to_vec(),
+                Some(u) => [WIN_IO, WIN_MEM, WIN_PREF].iter().map(|&x| out[u].res[x]).collect(),
+            };
+            let clip = wins.iter().filter(|p| p.size() != 0 && (p.flags ^ r.flags) & IORESOURCE_TYPE_BITS == 0).find_map(|p| {
+                let (s, e) = (p.start.max(r.start), p.end.min(r.end));
+                (s <= e).then_some((s, e))
+            });
+            if out[b].class >> 8 == 0x0604
+                && let Some((s, e)) = clip
+                && (s, e) != (r.start, r.end)
+            {
+                out[b].res[w].start = s;
+                out[b].res[w].end = e;
+                println!("pci {}: {} clipped to {}", out[b].name(), res_str(&r), res_str(&out[b].res[w]));
+                setup_window(&out[b], w);
+                if claim(out, b, w, roots) {
+                    continue;
+                }
+            }
+            out[b].res[w] = Res { start: 1, end: 0, flags: r.flags };
+        }
+    }
+    let kids: Vec<usize> = (0..out.len()).filter(|&k| out[k].up == up && out[k].below.is_some()).collect();
+    for k in kids {
+        claim_windows(out, Some(k), roots);
+    }
+}
+
+/// 装置の BAR と ROM を残す (Linux の pci_bus_allocate_dev_resources: バスの装置の順に、ブリッジならその下も)。
+/// 残せなかったものは、あとで割り当てる
+fn claim_devs(out: &mut [Dev], up: Option<usize>, roots: &[Res]) {
+    let kids: Vec<usize> = (0..out.len()).filter(|&k| out[k].up == up).collect();
+    for k in kids {
+        for i in 0..=ROM {
+            if out[k].res[i].flags != 0 && out[k].res[i].size() != 0 && out[k].claimed & 1 << i == 0 {
+                claim(out, k, i, roots);
+            }
+        }
+        if out[k].below.is_some() {
+            claim_devs(out, Some(k), roots);
+        }
     }
 }
 

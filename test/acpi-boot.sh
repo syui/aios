@@ -8,7 +8,8 @@
 #   があれば、打って 3 秒あとに QEMU のモニタのコマンドとして打つ (system_powerdown など: Ctrl-A c で切りかえて)。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す (PCI の装置: test/pci.c)。AIOS_VIRTIO=pci なら virtio の装置を PCIe に、
 #   AIOS_DISK_BUS=nvme ならディスクを NVMe に (bin/run.sh と同じ)。AIOS_ACPI_TABLES (ファイルを空白で) は ESP の
-#   /loader/acpi に置いて aiboot にファームウェアの ACPI の表に足させ (test/aml-ssdt.py の SSDT: test/aml.c)、
+#   /loader/acpi に置いて aiboot にファームウェアの ACPI の表に足させ (test/aml-ssdt.py の SSDT: test/aml.c。
+#   DSDT ならとりかえる: test/acpi-dsdt.py)、
 #   AIOS_ACPI_AIBOOT は ESP の aiboot (EFI/BOOT/BOOTAA64.EFI) にするもの (既定は aios.img のもの)
 set -e
 top=$(cd "$(dirname "$0")/.." && pwd)
