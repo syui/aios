@@ -183,6 +183,8 @@ enum Node {
     ClassNvmeLink,
     /// USB の装置の木 (/sys/bus/usb と PCI の装置の下の usbN: sysusb.rs が中を決める)
     Usb(crate::sysusb::U),
+    /// USB のストレージの SCSI の木とディスク (/sys/bus/scsi、USB の口の下の hostN: sysscsi.rs が中を決める)
+    Scsi(crate::sysscsi::S),
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
     Virtual,
     VirtualNet,
@@ -663,6 +665,19 @@ fn blk_path(num: u16) -> String {
 }
 
 /// ディスクと区画の名前と番号 (/sys/class/block の中: 0 はディスク)
+/// USB の口のディレクトリの下の SCSI のホスト
+fn scsi_under(u: crate::sysusb::U) -> Vec<(String, crate::sysscsi::S)> {
+    crate::sysusb::intf_of(u).map_or(Vec::new(), |(b, d, i)| crate::sysscsi::usb_children(b, d, i))
+}
+
+/// /sys/class の SCSI のもの (モジュール usb_storage を読みこんでから)
+fn scsi_classes() -> Vec<(String, crate::sysscsi::S)> {
+    if !crate::sysscsi::present() {
+        return Vec::new();
+    }
+    crate::sysscsi::CLASSES.iter().enumerate().map(|(c, x)| (String::from(*x), crate::sysscsi::S::Class(c as u8))).collect()
+}
+
 fn blk_names() -> Vec<(String, u16)> {
     let mut v = Vec::new();
     if !crate::block::parts().is_empty() {
@@ -866,6 +881,7 @@ impl SysInode {
             Node::NvmeDiagFile(w, f) => 0x5_0400 + ((w as u64) << 4) + f as u64,
             Node::NsFile(f) => 0x5_0500 + f as u64,
             Node::Usb(u) => crate::sysusb::ino(u),
+            Node::Scsi(n) => crate::sysscsi::ino(n),
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::CpuFile(i) => 0x300 + i as u64,
             Node::Part(n) => 0x1_0000 + ((n as u64) << 8),
@@ -964,6 +980,7 @@ impl SysInode {
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
         ) || matches!(self.node, Node::Usb(u) if crate::sysusb::is_dir(u))
+            || matches!(self.node, Node::Scsi(n) if crate::sysscsi::is_dir(n))
     }
 
     /// 親のディレクトリ (/sys は /sys)
@@ -1010,6 +1027,16 @@ impl SysInode {
                 crate::sysusb::Up::Bus => Node::Bus,
                 crate::sysusb::Up::Pci(i) => Node::PciDev(i as u8),
                 crate::sysusb::Up::DevChar => Node::DevChar,
+            },
+            Node::Scsi(n) => match crate::sysscsi::parent(n) {
+                crate::sysscsi::Up::S(p) => Node::Scsi(p),
+                crate::sysscsi::Up::Usb(u) => Node::Usb(u),
+                crate::sysscsi::Up::Bus => Node::Bus,
+                crate::sysscsi::Up::Class => Node::Class,
+                crate::sysscsi::Up::Block => Node::Block,
+                crate::sysscsi::Up::ClassBlock => Node::ClassBlock,
+                crate::sysscsi::Up::DevBlock => Node::DevBlock,
+                crate::sysscsi::Up::DevChar => Node::DevChar,
             },
             Node::Virtual => Node::Devices,
             Node::VirtualNet => Node::Virtual,
@@ -1108,6 +1135,9 @@ impl SysInode {
         let up = |n: usize| "../".repeat(n);
         if let Node::Usb(u) = self.node {
             return crate::sysusb::link(u);
+        }
+        if let Node::Scsi(n) = self.node {
+            return crate::sysscsi::link(n);
         }
         match self.node {
             Node::BusPciLink(i) => return Some(format!("../../../devices/{}", crate::pci::path(i as usize))),
@@ -1444,6 +1474,7 @@ impl Inode for SysInode {
             Node::NsFile(f) => S_IFREG | NS_FILES[f as usize].1,
             Node::NvmeDiagFile(..) => S_IFREG | 0o644,
             Node::Usb(u) => S_IFREG | crate::sysusb::mode(u),
+            Node::Scsi(n) => S_IFREG | crate::sysscsi::mode(n),
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
             Node::BusPciFile(k) => S_IFREG | crate::pci::BUS_FILES[k as usize].1,
@@ -1472,6 +1503,10 @@ impl Inode for SysInode {
             None if matches!(self.node, Node::Usb(_)) => {
                 let Node::Usb(u) = self.node else { unreachable!() };
                 crate::sysusb::size(u)
+            }
+            None if matches!(self.node, Node::Scsi(_)) => {
+                let Node::Scsi(n) = self.node else { unreachable!() };
+                crate::sysscsi::size(n)
             }
             None if matches!(self.node, Node::AcpiTable(_)) => {
                 let Node::AcpiTable(i) = self.node else { unreachable!() };
@@ -1505,10 +1540,14 @@ impl Inode for SysInode {
             let n = buf.len().min(size - off);
             return Ok(d.read_config(off, &mut buf[..n]));
         }
-        // ACPI の表はそのままのバイト (Linux の acpi_table_show。root だけ)。USB の descriptors もバイトのまま
+        // ACPI の表はそのままのバイト (Linux の acpi_table_show。root だけ)。USB の descriptors と SCSI の inquiry も
+        // バイトのまま
         let (s, v);
         let b = if let Node::Usb(u) = self.node {
             v = crate::sysusb::read(u)?;
+            &v[..]
+        } else if let Node::Scsi(n) = self.node {
+            v = crate::sysscsi::read(n)?;
             &v[..]
         } else if let Node::AcpiTable(i) = self.node {
             if !crate::cred::current().capable(crate::cred::CAP_DAC_READ_SEARCH) {
@@ -1549,6 +1588,7 @@ impl Inode for SysInode {
                 Ok(b.len())
             }
             Node::Usb(u) => crate::sysusb::write(u, b),
+            Node::Scsi(n) => crate::sysscsi::write(n, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
             Node::PciRootFile(0) | Node::PciHostFile(2) | Node::PciBusFile(_, 3) => Ok(b.len()),
@@ -1637,6 +1677,7 @@ impl Inode for SysInode {
             Node::DevChar => match inps().find(|&n| name == format!("13:{}", 64 + inp_ev(n))) {
                 Some(n) => Node::DevCharInput(n),
                 None if name.starts_with("189:") => Node::Usb(crate::sysusb::dev_chars().into_iter().find(|c| c.0 == name).ok_or(-ENOENT)?.1),
+                None if let Some(c) = crate::sysscsi::dev_chars().into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
                 None => {
                     let l = chrdevs();
                     let i = l.iter().position(|d| format!("{}:{}", d.major, d.minor) == name).ok_or(-ENOENT)?;
@@ -1661,6 +1702,10 @@ impl Inode for SysInode {
             Node::Bus if name == "event_source" => Node::EvBus,
             Node::Bus if name == "usb" => Node::Usb(crate::sysusb::U::Bus),
             Node::Bus if name == "hid" => Node::Usb(crate::sysusb::U::HBus),
+            Node::Bus if name == "scsi" && crate::sysscsi::present() => Node::Scsi(crate::sysscsi::S::Bus),
+            Node::Scsi(n) => Node::Scsi(crate::sysscsi::lookup(n, name)?),
+            // USB のストレージの口の下の SCSI のホスト (hostN)
+            Node::Usb(u) if let Some(c) = scsi_under(u).into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
             // HID の装置の input/ の中は入力の装置 (inputN)
             Node::Usb(u) if crate::sysusb::hid_input(u).is_some() => {
                 let n = crate::sysusb::hid_input(u).unwrap_or(0);
@@ -1837,6 +1882,11 @@ impl Inode for SysInode {
             Node::Module if name == "apparmor" => Node::ModAa,
             Node::ModAa if name == "parameters" => Node::ModAaParams,
             Node::ModAaParams if name == "enabled" => Node::ModAaEnabled,
+            Node::Block if let Some(c) = crate::sysscsi::blocks().into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
+            Node::ClassBlock | Node::DevBlock if let Some(c) = crate::sysscsi::class_blocks(self.node == Node::DevBlock).into_iter().find(|c| c.0 == name) => {
+                Node::Scsi(c.1)
+            }
+            Node::Class if let Some(c) = scsi_classes().into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
             Node::Block if name == disk_name() && has_disk() && disk_dev() => Node::BlockLink,
             Node::Block if name == disk_name() && has_disk() => Node::Disk,
             Node::VDir(k, 0) if disk_virtio() == Some(k) && name == disk_name() => Node::Disk,
@@ -2003,6 +2053,9 @@ impl Inode for SysInode {
                 if !crate::block::parts().is_empty() {
                     add(disk_name(), if disk_dev() { Node::BlockLink } else { Node::Disk });
                 }
+                for (name, n) in crate::sysscsi::blocks() {
+                    add(name, Node::Scsi(n));
+                }
             }
             Node::VDir(k, 0) => {
                 if disk_virtio() == Some(k) {
@@ -2056,10 +2109,16 @@ impl Inode for SysInode {
                 for (name, n) in blk_names() {
                     add(name, Node::ClassBlockLink(n));
                 }
+                for (name, n) in crate::sysscsi::class_blocks(false) {
+                    add(name, Node::Scsi(n));
+                }
             }
             Node::DevBlock => {
                 for (_, n) in blk_names() {
                     add(dev_name(n), Node::DevBlockLink(n));
+                }
+                for (name, n) in crate::sysscsi::class_blocks(true) {
+                    add(name, Node::Scsi(n));
                 }
             }
             Node::Virtual => add("net".into(), Node::VirtualNet),
@@ -2132,6 +2191,9 @@ impl Inode for SysInode {
                 if !crate::block::parts().is_empty() {
                     add("block".into(), Node::ClassBlock);
                 }
+                for (name, n) in scsi_classes() {
+                    add(name, Node::Scsi(n));
+                }
                 if disk_nvme().is_some() {
                     add("nvme".into(), Node::ClassNvme);
                 }
@@ -2162,18 +2224,32 @@ impl Inode for SysInode {
                 for (name, u) in crate::sysusb::dev_chars() {
                     add(name, Node::Usb(u));
                 }
+                for (name, n) in crate::sysscsi::dev_chars() {
+                    add(name, Node::Scsi(n));
+                }
             }
             Node::Bus => {
                 add("event_source".into(), Node::EvBus);
                 add("pci".into(), Node::BusPci);
                 add("hid".into(), Node::Usb(crate::sysusb::U::HBus));
                 add("platform".into(), Node::BusPlatform);
+                if crate::sysscsi::present() {
+                    add("scsi".into(), Node::Scsi(crate::sysscsi::S::Bus));
+                }
                 add("usb".into(), Node::Usb(crate::sysusb::U::Bus));
                 add("virtio".into(), Node::BusVirtio);
+            }
+            Node::Scsi(n) => {
+                for (name, c) in crate::sysscsi::children(n) {
+                    add(name, Node::Scsi(c));
+                }
             }
             Node::Usb(u) => {
                 for (n, c) in crate::sysusb::children(u) {
                     add(n, Node::Usb(c));
+                }
+                for (n, c) in scsi_under(u) {
+                    add(n, Node::Scsi(c));
                 }
                 if let Some(n) = crate::sysusb::hid_input(u) {
                     add(format!("input{}", n), Node::Inp(n as u8));

@@ -8,7 +8,8 @@
 //   .../usbN/N-P                        ルートハブのポート P の装置 (descriptor、文字列、speed など。ドライバは usb)
 //   .../N-P/N-P.Q                       ハブ N-P のポート Q の装置 (その下は N-P.Q.R)。ハブの口 N-P:1.0 の下はポートの
 //                                       N-P-portQ (state、device など。peer はルートハブだけ)
-//   .../N-P/N-P:C.I                     装置の口 (usbhid がつかんだ HID の口なら usbhid)
+//   .../N-P/N-P:C.I                     装置の口 (usbhid がつかんだ HID の口なら usbhid、usbstor.rs なら usb-storage。
+//                                       その下の SCSI のホスト hostN は sysscsi.rs)
 //   ep_XX                               装置 (ep_00) と口の端点 (bInterval は Linux の usb_parse_endpoint と同じになおす)
 //   .../N-P:C.I/BBBB:VVVV:PPPP.NNNN     HID の装置 (Linux の drivers/hid/hid-core.c。ドライバは hid-generic): country、
 //                                       report_descriptor、id/ と、その入力の装置の input/inputN (sysfs.rs の Node::Inp)
@@ -539,6 +540,24 @@ pub fn iface_driver(b: u8, d: u8, ifnum: u32) -> Option<Option<&'static str>> {
     let x = D { b, d, i: DEV };
     let i = intfs(dev(x)?).iter().position(|f| f.desc[2] as u32 == ifnum)?;
     Some(intf_driver(D { i: i as u8, ..x }).map(|k| DRIVERS[k as usize]))
+}
+
+// ---- sysscsi.rs から ----
+
+/// 口のディレクトリならその装置と口 (バス、装置、bInterfaceNumber)
+pub fn intf_of(u: U) -> Option<(u8, u8, u8)> {
+    match u {
+        U::Dir(x) if x.i != DEV => Some((x.b, x.d, intf(x)?.desc[2])),
+        _ => None,
+    }
+}
+
+/// 装置の口 (bInterfaceNumber) のディレクトリと、/sys/devices からの道
+pub fn intf_dir(b: u8, d: u8, ifnum: u8) -> Option<(U, String)> {
+    let x = D { b, d, i: DEV };
+    let i = intfs(dev(x)?).iter().position(|f| f.desc[2] == ifnum)?;
+    let y = D { i: i as u8, ..x };
+    Some((U::Dir(y), path(y)?))
 }
 
 /// PCI の装置 i の下のルートハブ (名前と U)

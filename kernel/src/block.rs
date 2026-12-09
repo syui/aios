@@ -109,9 +109,16 @@ pub struct Gendisk {
     pub write: fn(usize, u64, &[u8]) -> Result<(), i64>,
     /// 区画ごとの読み書きの数 (IO と同じ形: [番号] = 読んだ回数、セクタ、ms、書いた回数、セクタ、ms)
     pub io: alloc::vec::Vec<[u64; 6]>,
+    /// 先読みの大きさ (KiB: BLKRAGET と queue/read_ahead_kb)
+    pub ra_kb: u32,
+    /// ディスクの通し番号 (Linux の diskseq: 根のディスクが 1、足すたびに 1 つ進む) と、区画の PARTUUID (parts と
+    /// 同じ並び。ディスク全体は空)
+    pub seq: u64,
+    pub uuids: alloc::vec::Vec<String>,
 }
 
 static DISKS: crate::cell::Bkl<alloc::vec::Vec<Option<Gendisk>>> = crate::cell::Bkl::new(alloc::vec::Vec::new());
+static DISKSEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(2);
 
 /// 足したディスク (Part の disk の番号から)
 pub fn gendisk(disk: u8) -> Option<&'static mut Gendisk> {
@@ -132,9 +139,12 @@ pub fn add_disk(mut g: Gendisk, sectors: u64) -> u8 {
     });
     let disk = k as u8 + 1;
     g.parts = alloc::vec![Part { start: 0, len: sectors, num: 0, disk }];
+    g.uuids = alloc::vec![String::new()];
+    g.seq = DISKSEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let (read, key) = (g.read, g.key);
-    for (start, len, num) in scan_parts(&|s, b| read(key, s, b), sectors) {
+    for (start, len, num, uuid) in scan_parts(&|s, b| read(key, s, b), sectors) {
         g.parts.push(Part { start, len, num, disk });
+        g.uuids.push(uuid);
     }
     g.io = alloc::vec![[0; 6]; g.parts.iter().map(|p| p.num).max().unwrap_or(0) + 1];
     DISKS.get()[k] = Some(g);
@@ -200,8 +210,8 @@ pub fn disk_geo(disk: u8) -> Option<(u32, u32, u32)> {
 }
 
 /// 区画表 (Linux の block/partitions の msdos と efi: MBR の 4 つと GPT。区画はディスクの終わりまでに切る)。
-/// (始まり, セクタ数, 番号)
-fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) -> alloc::vec::Vec<(u64, u64, usize)> {
+/// (始まり, セクタ数, 番号, PARTUUID: MBR は署名と番号、GPT は区画の GUID)
+fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) -> alloc::vec::Vec<(u64, u64, usize, String)> {
     let mut out = alloc::vec::Vec::new();
     let mut head = [0u8; SECTOR * 2];
     if read(0, &mut head).is_err() || head[510] != 0x55 || head[511] != 0xaa {
@@ -231,7 +241,9 @@ fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) ->
                 && last >= first
                 && let Some((s, n)) = fit(first, last + 1 - first)
             {
-                out.push((s, n, i + 1));
+                let g = swap_guid(e[16..32].try_into().unwrap());
+                let h = |r: core::ops::Range<usize>| g[r].iter().map(|c| format!("{:02x}", c)).collect::<String>();
+                out.push((s, n, i + 1, format!("{}-{}-{}-{}-{}", h(0..4), h(4..6), h(6..8), h(8..10), h(10..16))));
             }
         }
     } else {
@@ -243,7 +255,8 @@ fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) ->
                 && len != 0
                 && let Some((s, n)) = fit(start, len)
             {
-                out.push((s, n, i + 1));
+                let sig = u32::from_le_bytes(head[440..444].try_into().unwrap());
+                out.push((s, n, i + 1, format!("{:08x}-{:02x}", sig, i + 1)));
             }
         }
     }
@@ -875,8 +888,8 @@ impl crate::file::FileOps for BlockFile {
         Some(alloc::vec![])
     }
     /// BLKGETSIZE64 (バイト数)、BLKGETSIZE (セクタ数)、BLKSSZGET / BLKBSZGET / BLKPBSZGET / BLKIOMIN (セクタの大きさ)、
-    /// BLKROGET (書けないか)。足したディスク (sd) は BLKRAGET (先読みのセクタ数: Linux の usb-storage の io_opt の
-    /// 2 倍) と HDIO_GETGEO (disk_geo と区画の始まり) も
+    /// BLKROGET (書けないか)。足したディスク (sd) は BLKRAGET (先読みのセクタ数) と HDIO_GETGEO (disk_geo と区画の
+    /// 始まり) も
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
         const BLKROGET: u64 = 0x125e;
         const BLKGETSIZE: u64 = 0x1260;
@@ -895,7 +908,7 @@ impl crate::file::FileOps for BlockFile {
             BLKGETSIZE => out(&self.0.len.to_le_bytes()),
             BLKSSZGET | BLKBSZGET | BLKPBSZGET | BLKIOMIN => out(&(SECTOR as u32).to_le_bytes()),
             BLKROGET => out(&(g.as_ref().is_some_and(|g| g.ro) as i32).to_le_bytes()),
-            BLKRAGET if g.is_some() => out(&4096u64.to_le_bytes()),
+            BLKRAGET if let Some(g) = &g => out(&(g.ra_kb as u64 * 2).to_le_bytes()),
             HDIO_GETGEO if g.is_some() => {
                 let (h, s, c) = disk_geo(self.0.disk).unwrap_or((64, 32, 0));
                 let mut geo = [0u8; 16];

@@ -119,6 +119,7 @@ mod input;
 mod usbhid;
 mod usbfs;
 mod usbstor;
+mod sysscsi;
 mod sound;
 mod module;
 mod virtio_blk;

@@ -12,8 +12,8 @@
 //              ATTENTION なら出しなおす。端点が止まれば CLEAR_FEATURE (ENDPOINT_HALT) で、CSW がおかしければ
 //              Bulk-Only Mass Storage Reset でもどす
 // 転送は xhci.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)、待つのは sleep_nointr_until
-// (Linux の SCSI の時間切れ 30 秒)。モジュール usb_storage (modprobe usb-storage)。
-// まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS、外したときに消す (hotplug)、/sys の SCSI と sdX
+// (Linux の SCSI の時間切れ 30 秒)。モジュール usb_storage (modprobe usb-storage)。/sys の SCSI の木と sdX は
+// sysscsi.rs (slots と stor で読む)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS、外したときに消す (hotplug)
 use crate::block::{self, Gendisk, SECTOR};
 use crate::cell::Bkl;
 use crate::xhci::{self, Urb};
@@ -62,6 +62,13 @@ pub struct Stor {
     pub disk: u8,
     /// 1 回に運ぶセクタの上限
     pub max_sectors: usize,
+    /// INQUIRY が読めたか (SCSI の装置 H:0:0:0 がある)
+    pub sdev: bool,
+    /// 書き出しのキャッシュがあるか (MODE SENSE の Caching のページの WCE) と FUA (DPOFUA)
+    pub wce: bool,
+    pub fua: bool,
+    /// 出したコマンド、終わったコマンド、しくじったコマンドの数 (Linux の iorequest_cnt、iodone_cnt、ioerr_cnt)
+    pub cnt: [u32; 3],
 }
 
 static STORS: Bkl<Vec<Option<Stor>>> = Bkl::new(Vec::new());
@@ -82,6 +89,15 @@ pub fn done(id: u64, status: i32, actual: usize) {
 /// つかんだ口とディスク
 pub fn stors() -> impl Iterator<Item = &'static Stor> {
     STORS.get().iter().flatten()
+}
+
+/// つかんだ口とディスク (番号つき: sysscsi.rs の /sys)
+pub fn slots() -> impl Iterator<Item = (u8, &'static Stor)> {
+    STORS.get().iter().enumerate().filter_map(|(k, s)| Some((k as u8, s.as_ref()?)))
+}
+
+pub fn stor(k: u8) -> Option<&'static Stor> {
+    STORS.get().get(k as usize)?.as_ref()
 }
 
 /// その口を usb-storage がつかんでいるか (sysusb.rs の口のドライバ)
@@ -156,6 +172,7 @@ fn bulk_cmd(k: usize, cdb: &[u8], input: bool, data: &mut [u8]) -> Result<Cmd, i
     let s = STORS.get().get_mut(k).and_then(|s| s.as_mut()).ok_or(-ENODEV)?;
     let (b, d, iface, ein, eout) = (s.b, s.d, s.iface, s.ep_in, s.ep_out);
     s.tag = s.tag.wrapping_add(1);
+    s.cnt[0] = s.cnt[0].wrapping_add(1);
     let tag = s.tag;
     let len = data.len();
     // CBW: 'USBC'、tag、長さ、向き、LUN、コマンドの長さとコマンド
@@ -239,6 +256,12 @@ fn bulk_cmd(k: usize, cdb: &[u8], input: bool, data: &mut [u8]) -> Result<Cmd, i
         Ok(Cmd::Ok(moved.min(len.saturating_sub(residue))))
     })();
     free_pages(&page);
+    if let Some(s) = STORS.get().get_mut(k).and_then(|s| s.as_mut()) {
+        s.cnt[1] = s.cnt[1].wrapping_add(1);
+        if !matches!(r, Ok(Cmd::Ok(_))) {
+            s.cnt[2] = s.cnt[2].wrapping_add(1);
+        }
+    }
     r
 }
 
@@ -358,7 +381,26 @@ fn attach(b: u8, d: u8) {
     let used = |h: u32| stors().any(|s| s.host == h);
     let host = (0..).find(|&h| !used(h)).unwrap_or(0);
     let max_sectors = if u.speed >= 4 { MAX_SECTORS_SS } else { MAX_SECTORS };
-    let st = Stor { b, d, iface, ep_in, ep_out, host, tag: 0, inquiry: [0; 36], blocks: 0, bsize: SECTOR as u32, ro: false, index: 0, disk: 0, max_sectors };
+    let st = Stor {
+        b,
+        d,
+        iface,
+        ep_in,
+        ep_out,
+        host,
+        tag: 0,
+        inquiry: [0; 36],
+        blocks: 0,
+        bsize: SECTOR as u32,
+        ro: false,
+        index: 0,
+        disk: 0,
+        max_sectors,
+        sdev: false,
+        wce: false,
+        fua: false,
+        cnt: [0; 3],
+    };
     let k = match STORS.get().iter().position(Option::is_none) {
         Some(k) => {
             STORS.get()[k] = Some(st);
@@ -384,6 +426,7 @@ fn probe(k: usize) -> Result<(), i64> {
     }
     let s = STORS.get()[k].as_mut().ok_or(-ENODEV)?;
     s.inquiry = inq;
+    s.sdev = true;
     if inq[0] & 0x1f != 0 {
         return Err(-ENODEV);
     }
@@ -408,9 +451,24 @@ fn probe(k: usize) -> Result<(), i64> {
             bsize = u32::from_be_bytes(c16[8..12].try_into().unwrap());
         }
     }
-    // 書けないか (MODE SENSE(6) の device-specific parameter の WP)
-    let mut ms = [0u8; 4];
-    let ro = matches!(scsi_retry(k, &[0x1a, 0, 0x3f, 0, 4, 0], true, &mut ms)?, Ok(n) if n >= 3 && ms[2] & 0x80 != 0);
+    // 書けないか (MODE SENSE(6) の device-specific parameter の WP)、書き出しのキャッシュと FUA (Linux の
+    // sd_read_write_protect_flag と sd_read_cache_type: usb-storage は skip_ms_page_8 なので、ページ 0x3f を 192
+    // バイトで読んで Caching のページ 8 を探す。なければ write through)
+    let mut ms = [0u8; 192];
+    let (mut ro, mut wce, mut fua) = (false, false, false);
+    if let Ok(n) = scsi_retry(k, &[0x1a, 0, 0x3f, 0, 192, 0], true, &mut ms)?
+        && n >= 4
+    {
+        ro = ms[2] & 0x80 != 0;
+        let mut o = 4 + ms[3] as usize;
+        while o + 2 < n {
+            if ms[o] & 0x3f == 8 {
+                (wce, fua) = (ms[o + 2] & 0x04 != 0 && !ro, ms[2] & 0x10 != 0);
+                break;
+            }
+            o += 2 + ms[o + 1] as usize;
+        }
+    }
     if bsize as usize != SECTOR {
         println!("usb-storage: host{}: {} byte sectors (not yet)", STORS.get()[k].as_ref().map_or(0, |s| s.host), bsize);
         return Err(-EIO);
@@ -418,9 +476,25 @@ fn probe(k: usize) -> Result<(), i64> {
     let used = |i: u32| stors().any(|s| s.disk != 0 && s.index == i);
     let index = (0..).find(|&i| !used(i)).unwrap_or(0);
     let s = STORS.get()[k].as_mut().ok_or(-ENODEV)?;
-    (s.blocks, s.bsize, s.ro, s.index) = (blocks, bsize, ro, index);
+    (s.blocks, s.bsize, s.ro, s.index, s.wce, s.fua) = (blocks, bsize, ro, index, wce, fua);
     let name = sd_name(index);
-    let g = Gendisk { name: name.clone(), major: SD_MAJOR, first_minor: index * 16, ro, parts: Vec::new(), key: k, read, write, io: Vec::new() };
+    // 先読み (Linux の blk_apply_bdi_limits: 回るディスクで io_opt がなければ max_sectors の 2 倍、128 KiB より小さくは
+    // しない)
+    let ra_kb = (s.max_sectors as u32).max(128);
+    let g = Gendisk {
+        name: name.clone(),
+        major: SD_MAJOR,
+        first_minor: index * 16,
+        ro,
+        parts: Vec::new(),
+        key: k,
+        read,
+        write,
+        io: Vec::new(),
+        ra_kb,
+        seq: 0,
+        uuids: Vec::new(),
+    };
     let disk = block::add_disk(g, blocks);
     if let Some(s) = STORS.get()[k].as_mut() {
         s.disk = disk;

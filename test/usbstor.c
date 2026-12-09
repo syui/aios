@@ -2,9 +2,10 @@
 // 待ち (Linux の usb-storage は数えてから 1 秒待って SCSI の装置を探す: delay_use)、
 //   usbstor       /dev/sdX、/proc/partitions、ブロック装置の ioctl (大きさ、セクタ、geometry) と読み書き (終わりの
 //                 セクタに書いて読みもどす)、区画の FAT をマウントして中を読む
-//   usbstor sys   /sys/block と /sys/class/block の sdX (ディスクと区画の中、queue/ も。stat と SCSI の数は名前だけ)、
-//                 /sys/bus/scsi のならびと装置 (H:C:T:L と hostN、targetH:C:T)、/sys/class の scsi_host、scsi_device、
-//                 scsi_disk、bsg、/sys/dev/block の 8:N、USB の口のドライバ (usb-storage)
+//   usbstor sys   /sys/block と /sys/class/block の sdX (ディスクと区画の中、queue/ も。stat と SCSI の数、
+//                 diskseq は名前だけ、uevent の DISKSEQ は N)、/sys/bus/scsi のならびと装置 (H:C:T:L と hostN、
+//                 targetH:C:T)、/sys/class の scsi_host、scsi_device、scsi_disk、bsg、/sys/dev/block の 8:N、
+//                 USB の口のドライバ (usb-storage)
 // ディスクは build/usbstick.img (16 MiB、MBR の区画 1 つに FAT。署名も --invariant も決めてあるので、いつ作っても同じ):
 //   truncate -s 16M build/usbstick.img && printf 'label-id: 0x5e1f0001\n2048,,0c\n' | sfdisk -q build/usbstick.img &&
 //   mkfs.vfat --invariant -i 5e1f0001 -n STICK --offset 2048 build/usbstick.img 15360 &&
@@ -63,7 +64,12 @@ static void content(const char *p, int ind) {
   }
   printf("%*s  = \"", ind, "");
   for (ssize_t i = 0; i < n && i < 2048; i++)
-    if (b[i] == '\n')
+    if (i >= 8 && !memcmp(b + i - 8, "DISKSEQ=", 8) && b[i] >= '0' && b[i] <= '9') {
+      // ディスクの通し番号は、それまでに足したディスクの数 (Linux の loop も) で変わるので N に
+      while (i + 1 < n && b[i + 1] >= '0' && b[i + 1] <= '9')
+        i++;
+      putchar('N');
+    } else if (b[i] == '\n')
       printf("\\n");
     else if (b[i] >= 0x20 && b[i] < 0x7f)
       putchar(b[i]);
@@ -72,9 +78,10 @@ static void content(const char *p, int ind) {
   printf("\"\n");
 }
 
-// 中身が時間や Linux の出したコマンドの数で変わるもの (読み書きの数と ms、SCSI のコマンドの数)
+// 中身が時間や Linux の出したコマンドの数で変わるもの (読み書きの数と ms、SCSI のコマンドの数)、ディスクの通し番号
 static int volatile_name(const char *n) {
-  return !strcmp(n, "stat") || !strcmp(n, "iodone_cnt") || !strcmp(n, "iorequest_cnt") || !strcmp(n, "ioerr_cnt");
+  return !strcmp(n, "stat") || !strcmp(n, "iodone_cnt") || !strcmp(n, "iorequest_cnt") || !strcmp(n, "ioerr_cnt") ||
+         !strcmp(n, "diskseq");
 }
 
 // ディレクトリの中 (ファイルは中身も。ディレクトリは名前だけ、sub が 0 より大きいあいだは中も。power/ はたどらない)
@@ -158,8 +165,21 @@ int main(int argc, char **argv) {
   }
   if (!sys)
     goto dev;
-  printf("/sys/block:\n");
-  list("/sys/block", 2, 0);
+  // /sys/block の sd (ほかのディスクは機械ごとにちがう)
+  printf("/sys/block (sd):\n");
+  {
+    char *n[256];
+    int k = names("/sys/block", n, 256);
+    for (int i = 0; i < k; i++) {
+      if (!strncmp(n[i], "sd", 2)) {
+        char p[PATH_MAX], t[PATH_MAX] = {0};
+        snprintf(p, sizeof p, "/sys/block/%s", n[i]);
+        readlink(p, t, sizeof t - 1);
+        printf("  %s -> %s\n", n[i], t);
+      }
+      free(n[i]);
+    }
+  }
   at("sda", "/sys/block/sda", 1);
   at("sda1", "/sys/class/block/sda1", 1);
   printf("/sys/bus/scsi:\n");
