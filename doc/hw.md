@@ -88,8 +88,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   口 0 を admin のキュー、1 を I/O のキュー (Linux の nvme0q0 と nvme0q1)、virtio-pci は口 0 を設定の変化、1 を
   すべてのキュー (Linux の vp_find_vqs_msix の口を分けあう形)、xHCI は口 0 を割り込みの口 0 に。/sys の装置の下に
   msi_irqs/ (番号のファイルで中身は msix。番号は aios の INTID で、Linux は virq)。LPI の数は /proc/stat の intr の
-  みなの数にだけ入る。起動の引数 pci=nomsi なら INTx のまま (Linux と同じ)。まだ: MSI (MSI-X でないもの)、キュー
-  ごとの口 (Linux は virtio のキューごと、NVMe は CPU ごと)、DTB の msi-map と ACPI の IORT の写しかた
+  みなの数にだけ入る。MSI-X のない装置は MSI (pci.rs の msi。Linux の msi_capability_init) で口を 1 つ (xHCI だけ:
+  QEMU の nec-usb-xhci,msix=off。msi_irqs/ の中身は msi。Linux は口を CPU の数 + 1 まで)。起動の引数 pci=nomsi なら
+  INTx のまま (Linux と同じ)。まだ: キューごとの口 (Linux は virtio のキューごと、NVMe は CPU ごと)、NVMe の MSI
+  (QEMU の NVMe は MSI-X だけ)、DTB の msi-map と ACPI の IORT の写しかた
 - virtio のバスの /sys (kernel/src/sysfs.rs、Linux の drivers/virtio/virtio.c): はじめに見るときに装置をみなバスにのせて
   (virtio::register: virtio-mmio の口が先、そのあと PCI。リセットして ACKNOWLEDGE)、Linux と同じ virtioN の番号に。
   virtioN は virtio-mmio の platform の装置 (/sys/devices/platform/ADDR.virtio_mmio。ACPI で起こしたなら Linux と同じ

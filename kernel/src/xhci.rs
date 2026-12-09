@@ -23,11 +23,11 @@
 //              Dequeue Pointer で次の TD へ。とりやめは Stop Endpoint (Linux の xhci_urb_dequeue)。ルートハブへの
 //              制御転送は root_control が答える (Linux の hcd.c の rh_call_control と xhci-hub.c の xhci_hub_control:
 //              ハブの GetHubStatus、GetHubDescriptor、GetPortStatus も PORTSC から)
-//   割り込み   MSI-X の口 0 (なければ INTx: 線は分けあう) と、来なかったときのためのタイマ
+//   割り込み   MSI-X の口 0 (なければ MSI、INTx: 線は分けあう) と、来なかったときのためのタイマ
 //
 // 数えた装置の descriptor と文字列は、ルートハブ (USB 2 と USB 3 のバス) とともに sysusb.rs の /sys/bus/usb に (buses)。
-// モジュール usbhid (modprobe usbhid で起こす。Linux の xhci_pci と usbhid)。まだ: USB 3 のハブの下の装置、MSI
-// (MSI-X でないもの)、HID の端点が止まったとき (STALL) のなおし (端点 0 は Reset Endpoint でもどす)、
+// モジュール usbhid (modprobe usbhid で起こす。Linux の xhci_pci と usbhid)。まだ: USB 3 のハブの下の装置、
+// HID の端点が止まったとき (STALL) のなおし (端点 0 は Reset Endpoint でもどす)、
 // isochronous の転送、ルートハブのポートを変える要求 (SetPortFeature、ClearPortFeature など: STALL)
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
@@ -567,8 +567,8 @@ pub fn init() -> bool {
             continue;
         };
         crate::pci::enable(i);
-        // MSI-X があれば 0 番の口を割り込みの口 (interrupter) 0 に (Linux の xhci_try_enable_msi)。なければ INTx
-        let irq = crate::pci::msix(i, 1).map(|v| v[0]).or_else(|| crate::pci::intx(i));
+        // MSI-X があれば 0 番の口を割り込みの口 (interrupter) 0 に (Linux の xhci_try_enable_msi)。なければ MSI、INTx
+        let irq = crate::pci::msix(i, 1).map(|v| v[0]).or_else(|| crate::pci::msi(i)).or_else(|| crate::pci::intx(i));
         let Some(mut hc) = start(base, irq) else { continue };
         for p in 1..=hc.ports {
             attach(&mut hc, p);

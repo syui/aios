@@ -339,7 +339,8 @@ enum Node {
     /// BAR のファイル (resourceN、resourceN_wc、rom: pci::bar_file の番号) と、link/ の ASPM (pci::ASPM_FILES の番号)
     PciBar(u8, u8),
     PciAspm(u8, u8),
-    /// MSI-X の割り込み (Linux の msi_irqs/: 割り込みの番号のファイルで、中身は msix。番号は aios の INTID) と、
+    /// MSI-X か MSI の割り込み (Linux の msi_irqs/: 割り込みの番号のファイルで、中身は msix か msi。番号は aios の
+    /// INTID) と、
     /// その k 番目
     PciMsi(u8),
     PciMsiFile(u8, u8),
@@ -1484,7 +1485,7 @@ impl SysInode {
             Node::CpuOnline(_) => "1\n".into(),
             Node::BusPciFile(k) => crate::pci::bus_file(k as usize),
             Node::PciFile(i, f) => pci_dev(i)?.file(f as usize),
-            Node::PciMsiFile(..) => "msix\n".into(),
+            Node::PciMsiFile(i, _) => if crate::pci::msi_irqs(i as usize).is_none_or(|m| m.2) { "msix\n" } else { "msi\n" }.into(),
             Node::PciAspm(i, k) => crate::pci::aspm_file(i as usize, k as usize).ok_or(-ENOENT)?,
             Node::PciRootFile(k) => if k == 0 { String::new() } else { "0\n".into() },
             Node::PciBusFile(b, k) => match PCI_BUS_FILES[k as usize].0 {
@@ -1872,7 +1873,7 @@ impl Inode for SysInode {
                 }
             }
             Node::PciMsi(i) => {
-                let (first, n) = crate::pci::msi_irqs(i as usize).ok_or(-ENOENT)?;
+                let (first, n, _) = crate::pci::msi_irqs(i as usize).ok_or(-ENOENT)?;
                 let k = (0..n).find(|k| name == format!("{}", first + k)).ok_or(-ENOENT)?;
                 Node::PciMsiFile(i, k as u8)
             }
@@ -2453,7 +2454,7 @@ impl Inode for SysInode {
                 }
             }
             Node::PciMsi(i) => {
-                if let Some((first, n)) = crate::pci::msi_irqs(i as usize) {
+                if let Some((first, n, _)) = crate::pci::msi_irqs(i as usize) {
                     for k in 0..n {
                         add(format!("{}", first + k), Node::PciMsiFile(i, k as u8));
                     }

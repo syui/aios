@@ -547,17 +547,61 @@ pub fn msix(i: usize, n: usize) -> Option<Vec<u32>> {
     Some((first..first + n as u32).collect())
 }
 
-/// 装置 i の MSI-X の割り込み (はじめの INTID と数: /sys の msi_irqs)
-pub fn msi_irqs(i: usize) -> Option<(u32, u32)> {
-    let v = MSIX.get(i)?.load(core::sync::atomic::Ordering::Relaxed);
-    (v != 0).then_some((v >> 16, v & 0xffff))
+/// MSI の口 (MSI-X でないもの。Linux の msi_capability_init): 装置 i の MSI の capability を MSI の割り込み 1 つ
+/// (irq.rs の msi_alloc) に向けて入れ、INTx を止める。INTID を返す。MSI のない装置、MSI の割り込みがないとき、
+/// pci=nomsi なら None。口はいつも 1 つ (Multiple Message Enable は 0)。MSI-X があればそちらを先に (msix)
+pub fn msi(i: usize) -> Option<u32> {
+    let d = devs().get(i)?;
+    if crate::dtb::arg("pci").is_some_and(|a| a.split(',').any(|o| o == "nomsi")) {
+        return None;
+    }
+    let cap = find_cap(d.cfg, d.hdr, CAP_MSI)?;
+    let ctrl = rd16(d.cfg, cap + 2);
+    let rid = (d.bus as u32) << 8 | (d.slot as u32) << 3 | d.func as u32;
+    let (addr, data, first) = crate::irq::msi_alloc(rid, 1)?;
+    // 番地 (64 ビットの装置は上も)、値、口ごとに止める装置なら止めない印 (Linux の msi_setup_msi_desc の形)
+    let wide = ctrl & MSI_64BIT != 0;
+    if !wide && addr >> 32 != 0 {
+        return None;
+    }
+    wr32(d.cfg, cap + 4, addr as u32);
+    let data_at = if wide {
+        wr32(d.cfg, cap + 8, (addr >> 32) as u32);
+        cap + 12
+    } else {
+        cap + 8
+    };
+    wr16(d.cfg, data_at, data as u16);
+    if ctrl & MSI_MASKBIT != 0 {
+        wr32(d.cfg, data_at + 4, 0);
+    }
+    wr16(d.cfg, cap + 2, (ctrl & !MSI_MME) | MSI_ENABLE);
+    wr16(d.cfg, 4, rd16(d.cfg, 4) | 1 << 10);
+    if let Some(m) = MSIX.get(i) {
+        m.store(first << 16 | MSI_PLAIN | 1, core::sync::atomic::Ordering::Relaxed);
+    }
+    Some(first)
 }
 
+/// 装置 i の MSI か MSI-X の割り込み (はじめの INTID、数、MSI-X なら true: /sys の msi_irqs)
+pub fn msi_irqs(i: usize) -> Option<(u32, u32, bool)> {
+    let v = MSIX.get(i)?.load(core::sync::atomic::Ordering::Relaxed);
+    (v != 0).then_some((v >> 16, v & 0x7fff, v & MSI_PLAIN == 0))
+}
+
+const CAP_MSI: u8 = 0x05;
+const MSI_ENABLE: u16 = 1;
+/// Multiple Message Enable (6..4 ビット)
+const MSI_MME: u16 = 7 << 4;
+const MSI_64BIT: u16 = 1 << 7;
+/// 口ごとに止められる (Per-vector Masking)
+const MSI_MASKBIT: u16 = 1 << 8;
 const CAP_MSIX: u8 = 0x11;
 const MSIX_ENABLE: u16 = 1 << 15;
 const MSIX_MASKALL: u16 = 1 << 14;
-/// 装置ごとの MSI-X (はじめの INTID << 16 | 数。0 は INTx)
+/// 装置ごとの MSI-X か MSI (はじめの INTID << 16 | 数。MSI なら MSI_PLAIN も。0 は INTx)
 static MSIX: [core::sync::atomic::AtomicU32; 255] = [const { core::sync::atomic::AtomicU32::new(0) }; 255];
+const MSI_PLAIN: u32 = 1 << 15;
 
 /// 使えるようにした装置 (/sys の enable: Linux の enable_cnt)
 static ENABLED: [core::sync::atomic::AtomicBool; 255] = [const { core::sync::atomic::AtomicBool::new(false) }; 255];
