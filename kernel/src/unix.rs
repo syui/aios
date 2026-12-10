@@ -35,7 +35,6 @@ use alloc::vec::Vec;
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
 const EAGAIN: i64 = 11;
-const EACCES: i64 = 13;
 const EFAULT: i64 = 14;
 const ENOSPC: i64 = 28;
 const EPIPE: i64 = 32;
@@ -132,20 +131,22 @@ struct Msg {
     peeked: bool,
     /// fds のうち AF_UNIX のソケットの数 (INFLIGHT に足したもの)
     unix: usize,
+    /// 送ったときの時刻 (受ける口が SO_TIMESTAMP* のとき: Linux の __net_timestamp。0 は受けるときの時刻)
+    tstamp: u64,
 }
 
 impl Msg {
     fn new(data: Vec<u8>, fds: Vec<FileRef>, cred: Option<Cred>, sender: &UnixRef, truesize: usize) -> Msg {
         let unix = fds.iter().filter(|f| f.borrow().kind.ops_ref::<UnixFile>().is_some()).count();
         *INFLIGHT.get() += unix;
-        Msg { id: next_id(), data, used: 0, fds, cred, sender: Some(sender.clone()), truesize, peeked: false, unix }
+        Msg { id: next_id(), data, used: 0, fds, cred, sender: Some(sender.clone()), truesize, peeked: false, unix, tstamp: 0 }
     }
 
     /// fd も資格情報もない stream のバイト (fast_rw)。INFLIGHT にさわらない
     // [lockless]
     fn plain(data: Vec<u8>, sender: &UnixRef, truesize: usize) -> Msg {
         // lockless-ok: UnixRef は Arc (数は atomic)。fd も cred も持たない
-        Msg { id: next_id(), data, used: 0, fds: Vec::new(), cred: None, sender: Some(sender.clone()), truesize, peeked: false, unix: 0 }
+        Msg { id: next_id(), data, used: 0, fds: Vec::new(), cred: None, sender: Some(sender.clone()), truesize, peeked: false, unix: 0, tstamp: 0 }
     }
 
     fn len(&self) -> usize {
@@ -223,6 +224,16 @@ pub struct Unix {
     net: u64,
     /// SO_BINDTODEVICE / SO_BINDTOIFINDEX でむすんだ口 (sk_bound_dev_if: AF_UNIX では使わず、読み書きだけ)
     dev_if: i32,
+    /// ほかに使い道の少ない SOL_SOCKET の値 (socket.rs: SO_TIMESTAMP*、SO_MARK、SO_COOKIE など)
+    sk: crate::socket::SkOpts,
+    /// SO_INQ (stream: 受けたあとに SCM_INQ で読まれていないバイト数) と SO_RIGHTS_NOTRUNC (Linux の recvmsg_inq、
+    /// scm_rights_notrunc: accept した口に写す)
+    inq_cmsg: bool,
+    rights_notrunc: bool,
+    /// SO_BUF_LOCK: SO_SNDBUF (1) と SO_RCVBUF (2) で決めたか (Linux の sk_userlocks)
+    buf_lock: u8,
+    /// SO_PEERGROUPS: peercred の人の補助グループ (本当の番号)
+    peergroups: Vec<u32>,
     /// fstat に見せるもの (Linux の sockfs の inode: 番号、持ち主、許可 (fchmod で変わり、bind のファイルの許可に
     /// なる)、時刻 (作ったときから。utimensat で変わる))
     ino: u64,
@@ -370,6 +381,11 @@ fn notify(u: &UnixRef) {
 }
 
 /// いまのプロセスの (pid, euid, egid, tid) (SO_PEERCRED: Linux の cred_to_ucred は euid)
+/// いまのプロセスの補助グループ (SO_PEERGROUPS: Linux は peer_cred の group_info)
+fn my_groups() -> Vec<u32> {
+    proc::current_cred_ref().groups.clone()
+}
+
 pub fn me() -> Cred {
     let c = proc::current_cred_ref();
     let p = proc::current();
@@ -437,6 +453,11 @@ fn new_sock(typ: u8) -> UnixRef {
         has_file: true,
         net: crate::ns::net().unwrap_or(0),
         dev_if: 0,
+        sk: crate::socket::SkOpts::new(),
+        inq_cmsg: false,
+        rights_notrunc: false,
+        buf_lock: 0,
+        peergroups: Vec::new(),
         ino,
         uid: c.fsuid,
         gid: c.fsgid,
@@ -705,6 +726,7 @@ pub fn pair(a: &UnixRef, b: &UnixRef) {
         s.peer = Some(y.clone());
         s.state = State::Established;
         s.peercred = Some(cred);
+        s.peergroups = my_groups();
     }
 }
 
@@ -766,6 +788,7 @@ pub fn listen(u: &UnixRef, backlog: u32) -> R {
         s.state = State::Listen;
         // つないでくるものが写す資格情報
         s.peercred = Some(me());
+        s.peergroups = my_groups();
     }
     notify(u);
     Ok(0)
@@ -832,6 +855,9 @@ fn join(u: &UnixRef, other: &UnixRef, typ: u8) {
         es.peer = Some(u.clone());
         es.state = State::Established;
         es.peercred = Some(me());
+        es.peergroups = my_groups();
+        es.inq_cmsg = o.inq_cmsg;
+        es.rights_notrunc = o.rights_notrunc;
         es.addr = o.addr.clone();
         es.inode = o.inode.clone();
         es.fs_path = o.fs_path.clone();
@@ -846,7 +872,10 @@ fn join(u: &UnixRef, other: &UnixRef, typ: u8) {
     }
     {
         let mut s = u.borrow_mut();
-        s.peercred = other.borrow().peercred;
+        let o = other.borrow();
+        s.peercred = o.peercred;
+        s.peergroups = o.peergroups.clone();
+        drop(o);
         s.state = State::Established;
         s.peer = Some(e.clone());
     }
@@ -1349,8 +1378,15 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         break;
     }
     let ts = dgram_truesize(len);
-    let m = Msg::new(data, fds, cred, u, ts);
-    other.borrow_mut().q.push_back(m);
+    let mut m = Msg::new(data, fds, cred, u, ts);
+    {
+        let mut o = other.borrow_mut();
+        // 受ける口が SO_TIMESTAMP* なら、送ったときの時刻 (Linux の unix_dgram_sendmsg の __net_timestamp)
+        if o.sk.rcvtstamp {
+            m.tstamp = crate::timer::epoch_ns();
+        }
+        o.q.push_back(m);
+    }
     u.borrow_mut().wmem += ts;
     notify(&other);
     crate::fasync::kill(key(&other), crate::signal::SIGIO, crate::fasync::POLL_IN);
@@ -1400,11 +1436,24 @@ pub struct Recv {
     /// data のうちメッセージごとの長さ (MSG_PARTS のときだけ。splice でパイプに入れるとき、メッセージごとに箱を分ける:
     /// Linux の skb_splice_bits)
     pub parts: Vec<usize>,
+    /// 資格情報より前に入れる付帯データ (dgram の SO_TIMESTAMP*: (level, type, data))
+    pub ts: Vec<(i32, i32, Vec<u8>)>,
+    /// あとに入れる SCM_INQ (stream の SO_INQ)
+    pub inq: Option<u32>,
+    /// stream でメッセージを 1 つも読まなかった (EOF): 資格情報は 0 (Linux の memset した scm_cookie: pid 0、uid 0、
+    /// gid 0。メッセージについた「資格情報なし」は overflowuid)
+    pub cred_zero: bool,
 }
 
 impl Recv {
     fn new() -> Recv {
-        Recv { data: Vec::new(), ret: 0, from: None, scm: true, fds: Vec::new(), cred: None, flags: 0, parts: Vec::new() }
+        let (ts, inq) = (Vec::new(), None);
+        Recv { data: Vec::new(), ret: 0, from: None, scm: true, fds: Vec::new(), cred: None, flags: 0, parts: Vec::new(), ts, inq, cred_zero: false }
+    }
+
+    /// dgram と seqpacket の EOF (Linux の __unix_dgram_recvmsg: skb がなければ付帯データも書かない)
+    fn eof() -> Recv {
+        Recv { scm: false, ..Recv::new() }
     }
 }
 
@@ -1479,12 +1528,12 @@ fn dgram_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Rec
             if nonblock {
                 // 待たない SOCK_SEQPACKET は、相手が閉じていれば 0 (EOF)
                 if s.typ == SOCK_SEQPACKET && s.shutdown & RCV != 0 {
-                    return Ok(Recv::new());
+                    return Ok(Recv::eof());
                 }
                 return Err(-EAGAIN);
             }
             if s.shutdown & RCV != 0 {
-                return Ok(Recv::new());
+                return Ok(Recv::eof());
             }
             if s.typ == SOCK_SEQPACKET && s.state != State::Established {
                 return Err(-ENOTCONN);
@@ -1496,6 +1545,11 @@ fn dgram_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Rec
         };
         let passcred = may_passcred(&s);
         let from = sender_name(&s.q[i], &s, u);
+        // SO_TIMESTAMP* (Linux の __unix_dgram_recvmsg: SOCK_RCVTSTAMP なら __sock_recv_timestamp)
+        let mut tsc = Vec::new();
+        if s.sk.rcvtstamp {
+            crate::socket::rx_cmsgs(&s.sk, s.q[i].tstamp, None, None, &mut tsc);
+        }
         let m = &mut s.q[i];
         let len = m.len();
         let size = max.min(len - skip);
@@ -1509,6 +1563,7 @@ fn dgram_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Rec
         }
         out.ret = if flags & MSG_TRUNC != 0 { len - skip } else { size };
         out.from = from;
+        out.ts = tsc;
         if passcred {
             out.cred = m.cred;
         }
@@ -1758,10 +1813,15 @@ fn stream_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Re
     if out.data.is_empty() && err != 0 {
         return Err(-err);
     }
-    if let Some(c) = creds {
-        out.cred = c;
+    match creds {
+        Some(c) => out.cred = c,
+        None => out.cred_zero = true,
     }
     out.ret = out.data.len();
+    // SO_INQ: 読んだあとの、読まれていないバイト (Linux の unix_stream_read_generic の SCM_INQ)
+    let s = u.borrow();
+    out.inq = s.inq_cmsg.then_some(s.inq as u32);
+    drop(s);
     Ok(out)
 }
 
@@ -2403,7 +2463,6 @@ pub fn proc_net() -> String {
 
 // ---- getsockopt / setsockopt ----
 
-const SO_DEBUG: i32 = 1;
 const SO_REUSEADDR: i32 = 2;
 const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
@@ -2433,6 +2492,13 @@ const SO_PEERPIDFD: i32 = 77;
 const SO_PASSRIGHTS: i32 = 83;
 const SO_PASSPIDFD_THREAD: i32 = 86;
 const SO_PEERPIDFD_THREAD: i32 = 87;
+const SO_PEERNAME: i32 = 28;
+const SO_SNDBUFFORCE: i32 = 32;
+const SO_RCVBUFFORCE: i32 = 33;
+const SO_MEMINFO: i32 = 55;
+const SO_BUF_LOCK: i32 = 72;
+const SO_INQ: i32 = 84;
+const SO_RIGHTS_NOTRUNC: i32 = 85;
 const ENODATA: i64 = 61;
 
 fn timeval(ns: u64) -> Vec<u8> {
@@ -2450,13 +2516,21 @@ pub fn getsockopt(u: &UnixRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
     if len < 0 {
         return Err(crate::why::inval());
     }
+    // SO_PEERNAME (sk_getsockopt: getname の peer 2。つないでいなければ ENOTCONN、名前が len より短ければ EINVAL。
+    // 返すのは len バイト)
+    if opt == SO_PEERNAME {
+        let n = name(u, true).map_err(|_| -ENOTCONN)?;
+        if n.len() < len as usize {
+            return Err(crate::why::inval());
+        }
+        return Ok(n[..len as usize].to_vec());
+    }
     let mut s = u.borrow_mut();
     if opt == 25 || opt == 62 {
         return crate::netlink::bind_dev_get(s.net, s.dev_if, opt, len);
     }
     let int = |v: i64| (v as i32).to_le_bytes().to_vec();
     let mut v = match opt {
-        SO_DEBUG => int(0),
         SO_BROADCAST => int(s.broadcast as i64),
         SO_REUSEADDR => int(s.reuse as i64),
         SO_REUSEPORT => int(0),
@@ -2514,15 +2588,54 @@ pub fn getsockopt(u: &UnixRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
             b.extend_from_slice(&gid.to_le_bytes());
             b
         }
-        _ => return Err(-ENOPROTOOPT),
+        SO_BUF_LOCK => int(s.buf_lock as i64),
+        // SO_MEMINFO (AF_UNIX のメッセージは送った口の wmem につく: rmem は 0)
+        SO_MEMINFO => crate::socket::meminfo(0, s.rcvbuf, s.wmem, s.sndbuf, len),
+        _ => {
+            let k = sk_kind(&s);
+            return crate::socket::sk_get(&mut s.sk, k, opt, len).unwrap_or(Err(-ENOPROTOOPT));
+        }
     };
     v.truncate(len as usize);
     Ok(v)
 }
 
+fn sk_kind(s: &Unix) -> crate::socket::SkKind {
+    crate::socket::SkKind { unix: true, tcp: false, udp: false, tcp_closed: false, reuseport: false, bound_dev: s.dev_if, netns: s.net }
+}
+
+/// SO_PEERGROUPS: 相手の補助グループ (見せる番号)。相手がいなければ ENODATA (sk_getsockopt)
+pub fn peergroups(u: &UnixRef) -> Result<Vec<u8>, i64> {
+    let s = u.borrow();
+    if s.peercred.is_none() {
+        return Err(-ENODATA);
+    }
+    Ok(s.peergroups.iter().flat_map(|&g| crate::ns::show_gid(g).to_le_bytes()).collect())
+}
+
 pub fn setsockopt(u: &UnixRef, level: i32, opt: i32, val: &[u8]) -> R {
     if level != SOL_SOCKET {
         return Err(-EOPNOTSUPP);
+    }
+    // SO_INQ と SO_RIGHTS_NOTRUNC (Linux の unix_custom_sockopt: 長さはちょうど 4、値は 0 か 1。SO_INQ は stream だけ)
+    if opt == SO_INQ || opt == SO_RIGHTS_NOTRUNC {
+        if val.len() != 4 {
+            return Err(crate::why::inval());
+        }
+        let v = i32::from_le_bytes(val[..4].try_into().unwrap());
+        let mut s = u.borrow_mut();
+        if opt == SO_INQ && s.typ != SOCK_STREAM {
+            return Err(-ENOPROTOOPT);
+        }
+        if !(0..=1).contains(&v) {
+            return Err(crate::why::inval());
+        }
+        if opt == SO_INQ {
+            s.inq_cmsg = v != 0;
+        } else {
+            s.rights_notrunc = v != 0;
+        }
+        return Ok(0);
     }
     // SO_BINDTODEVICE と SO_BINDTOIFINDEX (sk_setsockopt のもの: どのソケットでも)
     if opt == 25 || opt == 62 {
@@ -2565,11 +2678,6 @@ pub fn setsockopt(u: &UnixRef, level: i32, opt: i32, val: &[u8]) -> R {
                 }
                 s.priority = v as u32;
             }
-            SO_DEBUG => {
-                if b && !proc::current_cred_ref().capable(crate::cred::CAP_NET_ADMIN) {
-                    return Err(-EACCES);
-                }
-            }
             SO_REUSEADDR => s.reuse = b,
             // SO_REUSEPORT は AF_INET だけ (0 はよい: Linux の sk_setsockopt)
             SO_REUSEPORT => {
@@ -2582,10 +2690,33 @@ pub fn setsockopt(u: &UnixRef, level: i32, opt: i32, val: &[u8]) -> R {
             SO_SNDBUF => {
                 let n = (v as u32 as usize).min(BUF_MAX).min(i32::MAX as usize / 2);
                 s.sndbuf = (n * 2).max(MIN_SNDBUF);
+                s.buf_lock |= 1;
             }
             SO_RCVBUF => {
                 let n = (v as u32 as usize).min(BUF_MAX).min(i32::MAX as usize / 2);
                 s.rcvbuf = (n * 2).max(MIN_RCVBUF);
+                s.buf_lock |= 2;
+            }
+            // SO_SNDBUFFORCE と SO_RCVBUFFORCE: CAP_NET_ADMIN、wmem_max / rmem_max を見ない
+            SO_SNDBUFFORCE | SO_RCVBUFFORCE => {
+                if !proc::current_cred_ref().capable(crate::cred::CAP_NET_ADMIN) {
+                    return Err(-EPERM);
+                }
+                let n = (v.max(0) as usize).min(i32::MAX as usize / 2);
+                if opt == SO_SNDBUFFORCE {
+                    s.sndbuf = (n * 2).max(MIN_SNDBUF);
+                    s.buf_lock |= 1;
+                } else {
+                    s.rcvbuf = (n * 2).max(MIN_RCVBUF);
+                    s.buf_lock |= 2;
+                }
+            }
+            // SO_BUF_LOCK: SOCK_SNDBUF_LOCK (1) と SOCK_RCVBUF_LOCK (2)
+            SO_BUF_LOCK => {
+                if v & !3 != 0 {
+                    return Err(crate::why::inval());
+                }
+                s.buf_lock = v as u8;
             }
             SO_KEEPALIVE => s.keepalive = b,
             SO_OOBINLINE => s.oobinline = b,
@@ -2604,7 +2735,10 @@ pub fn setsockopt(u: &UnixRef, level: i32, opt: i32, val: &[u8]) -> R {
             SO_PASSPIDFD => s.passpidfd = b,
             SO_PASSPIDFD_THREAD => s.passpidfd_thread = b,
             SO_PASSRIGHTS => s.passrights = b,
-            _ => return Err(-ENOPROTOOPT),
+            _ => {
+                let k = sk_kind(&s);
+                crate::socket::sk_set(&mut s.sk, k, opt, val).ok_or(-ENOPROTOOPT)??;
+            }
         }
     }
     // 入れ物が大きくなったら、待っている書く人を起こす
@@ -2614,10 +2748,10 @@ pub fn setsockopt(u: &UnixRef, level: i32, opt: i32, val: &[u8]) -> R {
 
 // ---- 受けた fd と資格情報を付帯データに (Linux の scm_recv_unix) ----
 
-/// 付帯データ: 入れ物の中のどこに何を書くか (資格情報、fd、pidfd、スレッドの pidfd の 4 つまで)、使った長さ
+/// 付帯データ: 入れ物の中のどこに何を書くか (時刻、資格情報、fd、pidfd、スレッドの pidfd、SCM_INQ)、使った長さ
 /// (msg_controllen に返すもの)、msg_flags (MSG_CTRUNC)
 pub struct ScmOut {
-    pub writes: [Option<(usize, Vec<u8>)>; 4],
+    pub writes: Vec<(usize, Vec<u8>)>,
     pub used: usize,
     pub flags: u32,
 }
@@ -2630,27 +2764,32 @@ fn cmsg_head(b: &mut [u8], len: usize, typ: i32) {
 
 const SCM_PIDFD: i32 = 4;
 const SCM_PIDFD_THREAD: i32 = 5;
+const SCM_INQ: i32 = 84;
 
 /// opts は scm_opts (SO_PASSCRED, SO_PASSPIDFD, SO_PASSPIDFD_THREAD)。space は入れ物の長さ (msg_control が NULL なら
 /// None)。fd はこのプロセスの fd にする (入らなかったものは閉じる)。並びは Linux 7.4 の scm_recv_unix と同じ:
-/// SCM_CREDENTIALS、SCM_RIGHTS、SCM_PIDFD、SCM_PIDFD_THREAD
+/// SCM_CREDENTIALS、SCM_RIGHTS、SCM_PIDFD、SCM_PIDFD_THREAD。その前に dgram の時刻 (__sock_recv_timestamp)、あとに
+/// stream の SCM_INQ
 pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, cloexec: bool) -> ScmOut {
     let (passcred, pidfd, pidfd_thread) = opts;
-    let mut out = ScmOut { writes: [None, None, None, None], used: 0, flags: 0 };
+    let mut out = ScmOut { writes: Vec::new(), used: 0, flags: 0 };
     let fds = core::mem::take(&mut r.fds);
     if !r.scm {
         return out;
     }
+    let (w, used, f) = crate::socket::put_cmsgs(&r.ts, space);
+    (out.writes, out.used, out.flags) = (w, used, f);
+    let inq: Vec<(i32, i32, Vec<u8>)> = r.inq.map(|n| (SOL_SOCKET, SCM_INQ, n.to_le_bytes().to_vec())).into_iter().collect();
     let Some(room) = space else {
-        if passcred || pidfd || pidfd_thread || !fds.is_empty() {
+        if passcred || pidfd || pidfd_thread || !fds.is_empty() || !inq.is_empty() {
             out.flags |= MSG_CTRUNC;
         }
         return out;
     };
-    let mut left = room;
+    let mut left = room - out.used;
     // SCM_CREDENTIALS (Linux の put_cmsg: 入らなければ切って MSG_CTRUNC)
     if passcred {
-        let (pid, uid, gid) = show_cred(r.cred);
+        let (pid, uid, gid) = if r.cred_zero { (0, crate::ns::show_uid(0), crate::ns::show_gid(0)) } else { show_cred(r.cred) };
         if left < 16 {
             out.flags |= MSG_CTRUNC;
         } else {
@@ -2665,7 +2804,7 @@ pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, clo
             b[20..24].copy_from_slice(&uid.to_le_bytes());
             b[24..28].copy_from_slice(&gid.to_le_bytes());
             b.truncate(cmlen);
-            out.writes[0] = Some((out.used, b));
+            out.writes.push((out.used, b));
             let step = 32.min(left);
             out.used += step;
             left -= step;
@@ -2687,7 +2826,7 @@ pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, clo
         if n > 0 {
             let cmlen = b.len();
             cmsg_head(&mut b, cmlen, SCM_RIGHTS);
-            out.writes[1] = Some((out.used, b));
+            out.writes.push((out.used, b));
             let step = ((cmlen + 7) & !7).min(left);
             out.used += step;
             left -= step;
@@ -2699,7 +2838,7 @@ pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, clo
     // SCM_PIDFD と SCM_PIDFD_THREAD (Linux の scm_pidfd_recv): 1 つ 20 バイトが入らなければ MSG_CTRUNC (送った人が
     // わからなくても)。わからなければ何も入れない。pidfd はいつも close-on-exec で、作れなければ -errno をそのまま入れる。
     // 送った人がもう片づけられていても作る (PIDFD_STALE)
-    for (slot, want, typ) in [(2, pidfd, SCM_PIDFD), (3, pidfd_thread, SCM_PIDFD_THREAD)] {
+    for (want, typ) in [(pidfd, SCM_PIDFD), (pidfd_thread, SCM_PIDFD_THREAD)] {
         if !want {
             continue;
         }
@@ -2713,11 +2852,16 @@ pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, clo
         let mut b = alloc::vec![0u8; 20];
         cmsg_head(&mut b, 20, typ);
         b[16..20].copy_from_slice(&fd.to_le_bytes());
-        out.writes[slot] = Some((out.used, b));
+        out.writes.push((out.used, b));
         let step = 24.min(left);
         out.used += step;
         left -= step;
     }
+    // SCM_INQ (put_cmsg)
+    let (w, used, f) = crate::socket::put_cmsgs(&inq, Some(left));
+    out.writes.extend(w.into_iter().map(|(o, b)| (out.used + o, b)));
+    out.used += used;
+    out.flags |= f;
     out
 }
 

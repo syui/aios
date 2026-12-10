@@ -252,6 +252,16 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   ::1 へ送ると eth0 で捨てる (その口の数に入る)。IPv6 で lo にむすぶと ::1 のほかは ENETUNREACH。UDP の disconnect で
   ほどける (TCP はそのまま)。IP_UNICAST_IF と IPV6_UNICAST_IF (口の番号は network byte order、長さは 4 だけ、ない口は
   EADDRNOTAVAIL、むすんでいれば EINVAL)。IP_MULTICAST_IF と IPV6_MULTICAST_IF も、むすんだ口とちがえば EINVAL
+- SOL_SOCKET のほかのオプション (socket.rs の SkOpts: inet と AF_UNIX で同じ): SO_TIMESTAMP、SO_TIMESTAMPNS と _NEW、
+  SO_TIMESTAMPING (印のたしかめ、OPT_ID、BIND_PHC)、SO_MARK (CAP_NET_RAW か CAP_NET_ADMIN)、SO_RCVMARK、
+  SO_RCVPRIORITY、SO_TXTIME、SO_ZEROCOPY (TCP と UDP)、SO_TXREHASH (TCP)、SO_BUSY_POLL のなかま、SO_COOKIE、
+  SO_NETNS_COOKIE、SO_MEMINFO、SO_PEERNAME、SO_BUF_LOCK と SO_SNDBUFFORCE / SO_RCVBUFFORCE、SO_DEBUG。UDP の受けた
+  ものの付帯データは SOL_SOCKET のもの (時刻、SO_MARK、SO_PRIORITY) が IP のものより先 (sock_recv_cmsgs)。送るときの
+  SOL_SOCKET の付帯データ (SO_MARK、SO_PRIORITY、SO_TIMESTAMPING、SCM_TXTIME、SCM_TS_OPT_ID) のたしかめも Linux の
+  __sock_cmsg_send と同じ。AF_UNIX の dgram と seqpacket は、受ける口が SO_TIMESTAMP* なら送ったときの時刻を資格情報より
+  先に。stream の SO_INQ (SCM_INQ) と SO_RIGHTS_NOTRUNC は accept した口に写す。SO_PEERGROUPS は入れ物が短ければ、いる
+  長さと ERANGE。stream の EOF の資格情報は 0 (uid 0)、dgram の EOF は付帯データなし。SO_ATTACH_FILTER (classic BPF の
+  フィルター) はまだで、長さと許しだけ見て ENOPROTOOPT
 
 ### eth0 の IPv6 (段階 2c)
 
@@ -338,6 +348,8 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net rawgrp` | raw のソケットが入った組あて、hop-by-hop つき、TTL 0 の組あて | 50 行同じ |
 | `test/ldiff.sh --net lomc` | lo の口へ送る組あて、IPV6_MULTICAST_IF、TTL / hop limit 0 が外に出るか | 114 行同じ |
 | `test/ldiff.sh --root --net bindif` | SO_BINDTODEVICE、*_UNICAST_IF、口でしぼる受けと送り | 164 行同じ |
+| `test/ldiff.sh [--root] sockopt` | SOL_SOCKET の 1〜90 (TCP、UDP、v6、AF_UNIX の stream と dgram) | 546 行同じ |
+| `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

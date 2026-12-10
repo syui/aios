@@ -188,6 +188,11 @@ struct Dgram {
     truesize: usize,
     /// 受けた口 (IPV6_PKTINFO の ipi6_ifindex: 自分あては lo、外からのものは eth0)
     ifindex: u32,
+    /// 受けた時刻 (CLOCK_REALTIME の ns: 受ける人が時刻をたのんでいたとき。0 なら読むときの時刻)、送った人の SO_MARK と
+    /// SO_PRIORITY (skb の mark と priority: 自分あてのもの)
+    tstamp: u64,
+    mark: u32,
+    prio: u32,
 }
 
 /// IP_RECVERR と IPV6_RECVERR のエラーの行列のもの (Linux の sock_exterr_skb): 送ったものの中身、errno、ICMP (v6 なら
@@ -291,6 +296,8 @@ pub struct Inet {
     /// 時刻の表にいるときの時刻 (0 ならいない)
     tkey: u64,
     // SOL_SOCKET
+    /// ほかに使い道の少ない SOL_SOCKET の値 (時刻、SO_MARK など: socket.rs の sk_set と sk_get)
+    sk: crate::socket::SkOpts,
     reuse: bool,
     reuseport: bool,
     keepalive: bool,
@@ -591,6 +598,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         hashed: false,
         pseq: 0,
         tkey: 0,
+        sk: crate::socket::SkOpts::new(),
         reuse: false,
         reuseport: false,
         keepalive: false,
@@ -1707,6 +1715,7 @@ fn syn(u: &InetRef, in_call: bool) {
             x.linger = l.linger;
             x.lock_sndbuf = l.lock_sndbuf;
             x.lock_rcvbuf = l.lock_rcvbuf;
+            x.sk = l.sk.child();
             x.recverr = l.recverr;
             x.pktinfo = l.pktinfo;
             x.recvtos = l.recvtos;
@@ -3244,7 +3253,7 @@ fn deliver_now(u: &InetRef, data: Vec<u8>, urg: bool) {
 /// (POSIX。AF_UNIX の stream は Linux でも ENOTCONN)。Linux は EPIPE と SIGPIPE (send(2) の BUGS)
 fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock: bool) -> R {
     let _p = crate::prof::span("inet:tcp_send");
-    let ctl_err = sock_cmsg_check(ctl, true).err();
+    let ctl_err = sock_cmsg_check(ctl, false, &u.borrow().sk, true).err();
     let nb = nonblock || flags & MSG_DONTWAIT != 0;
     loop {
         ext_sync(u);
@@ -3365,13 +3374,22 @@ fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock
     Ok(done as i64)
 }
 
-/// 付帯データ (Linux の sock_cmsg_send と ip_cmsg_send): cmsghdr の形、SOL_SOCKET の知らないものは EINVAL
-/// (SCM_RIGHTS と SCM_CREDENTIALS は AF_UNIX のものなので見ない)、IPPROTO_IP (UDP だけ) の IP_TTL / IP_TOS /
-/// IP_PKTINFO。(ttl, tos) を返す
-fn sock_cmsg_check(ctl: &[u8], tcp: bool) -> Result<(Option<u8>, Option<u8>), i64> {
+/// 送るときの付帯データで決めたもの (IP_TTL、IP_TOS、SO_MARK、SO_PRIORITY)
+#[derive(Default)]
+struct Cm {
+    ttl: Option<u8>,
+    tos: Option<u8>,
+    mark: Option<u32>,
+    prio: Option<u32>,
+}
+
+/// 付帯データ (Linux の __sock_cmsg_send と ip_cmsg_send): cmsghdr の形、SOL_SOCKET の知らないものは EINVAL
+/// (SCM_RIGHTS と SCM_CREDENTIALS は AF_UNIX のものなので見ない)、ip なら IPPROTO_IP の IP_TTL / IP_TOS /
+/// IP_PKTINFO。SCM_TXTIME は SO_TXTIME のあと、SCM_TS_OPT_ID は SOF_TIMESTAMPING_OPT_ID のあとの TCP でないもの
+fn sock_cmsg_check(ctl: &[u8], ip: bool, sk: &crate::socket::SkOpts, tcp: bool) -> Result<Cm, i64> {
     const SOL_IP: i32 = 0;
     const SOL_SOCKET: i32 = 1;
-    let (mut ttl, mut tos) = (None, None);
+    let mut cm = Cm::default();
     let mut off = 0usize;
     while off + 16 <= ctl.len() {
         let clen = u64::from_le_bytes(ctl[off..off + 8].try_into().unwrap()) as usize;
@@ -3393,6 +3411,7 @@ fn sock_cmsg_check(ctl: &[u8], tcp: bool) -> Result<(Option<u8>, Option<u8>), i6
                     if int().unwrap_or(0) as u32 > 6 && !crate::cred::net_prio_ok(proc::current_cred_ref()) {
                         return Err(-EPERM);
                     }
+                    cm.prio = int().map(|v| v as u32);
                 }
                 // SO_MARK
                 36 => {
@@ -3402,16 +3421,35 @@ fn sock_cmsg_check(ctl: &[u8], tcp: bool) -> Result<(Option<u8>, Option<u8>), i6
                     if clen != 20 {
                         return Err(crate::why::inval());
                     }
+                    cm.mark = int().map(|v| v as u32);
                 }
-                // SO_TIMESTAMPING
+                // SO_TIMESTAMPING: 送るときの印 (SOF_TIMESTAMPING_TX_RECORD_MASK) だけ
                 37 | 65 => {
+                    if clen != 20 || int().unwrap_or(0) as u32 & !0x40303 != 0 {
+                        return Err(crate::why::inval());
+                    }
+                }
+                // SCM_TXTIME (u64)
+                61 => {
+                    if sk.txtime.is_none() || clen != 24 {
+                        return Err(crate::why::inval());
+                    }
+                }
+                // SCM_TS_OPT_ID
+                81 => {
+                    if tcp || sk.tsflags & (1 << 7) == 0 || clen != 20 {
+                        return Err(crate::why::inval());
+                    }
+                }
+                // SCM_DEVMEM_DMABUF
+                79 => {
                     if clen != 20 {
                         return Err(crate::why::inval());
                     }
                 }
                 _ => return Err(crate::why::inval()),
             }
-        } else if level == SOL_IP && !tcp {
+        } else if level == SOL_IP && ip {
             match typ {
                 // IP_TTL
                 2 => {
@@ -3422,7 +3460,7 @@ fn sock_cmsg_check(ctl: &[u8], tcp: bool) -> Result<(Option<u8>, Option<u8>), i6
                     if !(1..=255).contains(&v) {
                         return Err(crate::why::inval());
                     }
-                    ttl = Some(v as u8);
+                    cm.ttl = Some(v as u8);
                 }
                 // IP_TOS
                 1 => {
@@ -3430,7 +3468,7 @@ fn sock_cmsg_check(ctl: &[u8], tcp: bool) -> Result<(Option<u8>, Option<u8>), i6
                     if !(0..=255).contains(&v) {
                         return Err(crate::why::inval());
                     }
-                    tos = Some(v as u8);
+                    cm.tos = Some(v as u8);
                 }
                 // IP_PKTINFO
                 8 => {
@@ -3445,10 +3483,16 @@ fn sock_cmsg_check(ctl: &[u8], tcp: bool) -> Result<(Option<u8>, Option<u8>), i6
         }
         off += clen.div_ceil(8) * 8;
     }
-    Ok((ttl, tos))
+    Ok(cm)
 }
 
 // ---- UDP ----
+
+/// 受けたものの時刻 (受ける人が SO_TIMESTAMP か SO_TIMESTAMPING の受けた時刻をたのんでいれば、いま。でなければ 0:
+/// Linux は netstamp_needed_key のあいだだけ skb の tstamp を書き、なければ読むときの時刻)
+fn rx_time(x: &Inet) -> u64 {
+    if x.sk.want_rx_time() { crate::timer::epoch_ns() } else { 0 }
+}
 
 /// データグラムの数えかた (Linux 7.3 arm64 の skb の truesize): 頭 (中身 + UDP 8 + IP 20 + 16) が 16064 に入れば
 /// kmalloc の箱 (640 まではそれ用の箱、そのうえは 2 のべき) + struct sk_buff (256)、入らなければ小さな頭 (896) と
@@ -4124,7 +4168,7 @@ fn mc4_close(u: &InetRef) {
 /// lo の口へのものは ip_mc_output を通らず (__mkroute_output: IFF_LOOPBACK) lo に出して lo で受ける:
 /// IP_MULTICAST_LOOP と TTL によらず、lo がその組のその送り元を受けるなら自分に。lo の 4 つのフックを通る
 #[allow(clippy::too_many_arguments)]
-fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: Option<u8>, tos: Option<u8>, fw: bool) -> Result<(), i64> {
+fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: Option<u8>, tos: Option<u8>, fw: bool, mp: (u32, u32)) -> Result<(), i64> {
     let (sport, my_tos, lp, mttl, oif) = {
         let s = u.borrow();
         (s.sport, s.tos, s.mc_loop, s.mc_ttl, if s.dev_if != 0 { s.dev_if } else { s.mc_index })
@@ -4135,7 +4179,7 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
     let lo = dev == crate::netlink::LO_INDEX;
     if lo {
         if crate::igmp::accepts(dev, daddr, saddr) && (!fw || fw_udp(u, saddr, sport, daddr, dport, data, tos, t, true)?) {
-            udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev);
+            udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev, mp);
         }
         return Ok(());
     }
@@ -4145,7 +4189,7 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
     // TTL 0 を外に出さないのも ip_mc_output (口がその組を受けるとき) だけ
     let local = crate::igmp::accepts(dev, daddr, saddr);
     if lp && local {
-        udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev);
+        udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev, mp);
     }
     if t > 0 || !local {
         ext_udp_send(u, data, daddr, dport, Some(t))?;
@@ -4158,7 +4202,7 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
 /// その組に入っていてその送り元をしぼっていない (入っていなければ IP_MULTICAST_ALL の) もの、みなに。だれもいなくても
 /// ICMP は返さない
 #[allow(clippy::too_many_arguments)]
-fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, data: &[u8], ttl: u8, tos: u8, ifindex: i32) {
+fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, data: &[u8], ttl: u8, tos: u8, ifindex: i32, mp: (u32, u32)) {
     let Some(v) = ports().get(&(netns, false, dport)) else { return };
     let socks: Vec<InetRef> = v.values().filter_map(|w| w.upgrade()).collect();
     for r in socks {
@@ -4180,7 +4224,20 @@ fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, da
             let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
             if want && !full {
                 x.rmem += ts;
-                x.dq.push_back(Dgram { data: data.to_vec(), from: (src, sport), to: dst, v6: None, tos, ttl, truesize: ts, ifindex: ifindex as u32 });
+                let tstamp = rx_time(&x);
+                x.dq.push_back(Dgram {
+                    data: data.to_vec(),
+                    from: (src, sport),
+                    to: dst,
+                    v6: None,
+                    tos,
+                    ttl,
+                    truesize: ts,
+                    ifindex: ifindex as u32,
+                    tstamp,
+                    mark: mp.0,
+                    prio: mp.1,
+                });
             }
             want && !full
         };
@@ -4216,14 +4273,14 @@ pub fn udp4_mcast_rx(ip: &[u8]) {
     let src = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
     let dst = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
     let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
-    udp4_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[8], ip[1], crate::netlink::ETH_INDEX);
+    udp4_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[8], ip[1], crate::netlink::ETH_INDEX, (0, 0));
 }
 
 /// マルチキャストの UDP を受ける (__udp6_lib_mcast_deliver と __udp_v6_is_mcast_sock): 同じポートの AF_INET6 のソケット
 /// のうち、bind した番地が :: かその組で、つないだ相手が合い、その組に入っている (入っていなければ IPV6_MULTICAST_ALL
 /// の) もの、みなに。ifindex は受けた口 (自分が送ったものの折りかえしも eth0)。だれもいなくても ICMPv6 は返さない
 #[allow(clippy::too_many_arguments)]
-fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, data: &[u8], hops: u8, tclass: u8, ifindex: i32) {
+fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, data: &[u8], hops: u8, tclass: u8, ifindex: i32, mp: (u32, u32)) {
     let Some(v) = ports().get(&(netns, false, dport)) else { return };
     let socks: Vec<InetRef> = v.values().filter_map(|w| w.upgrade()).collect();
     for r in socks {
@@ -4241,7 +4298,20 @@ fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, 
             let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
             if want && !full {
                 x.rmem += ts;
-                x.dq.push_back(Dgram { data: data.to_vec(), from: (LOOPBACK4_IPV6, sport), to: LOOPBACK4_IPV6, v6: Some((src, dst)), tos: tclass, ttl: hops, truesize: ts, ifindex: ifindex as u32 });
+                let tstamp = rx_time(&x);
+                x.dq.push_back(Dgram {
+                    data: data.to_vec(),
+                    from: (LOOPBACK4_IPV6, sport),
+                    to: LOOPBACK4_IPV6,
+                    v6: Some((src, dst)),
+                    tos: tclass,
+                    ttl: hops,
+                    truesize: ts,
+                    ifindex: ifindex as u32,
+                    tstamp,
+                    mark: mp.0,
+                    prio: mp.1,
+                });
             }
             want && !full
         };
@@ -4274,7 +4344,7 @@ pub fn udp6_mcast_rx(ip: &[u8]) {
     let dst = u128::from_be_bytes(ip[24..40].try_into().unwrap());
     let tclass = ((u16::from_be_bytes([ip[0], ip[1]]) >> 4) & 0xff) as u8;
     let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
-    udp6_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[7], tclass, crate::netlink::ETH_INDEX);
+    udp6_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[7], tclass, crate::netlink::ETH_INDEX, (0, 0));
 }
 
 /// sendmsg の付帯データの IPV6_DONTFRAG (ip6_datagram_send_ctl: int でなければ EINVAL)。ほかは見ない
@@ -4397,6 +4467,12 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     if dest.is_some() && dport == 0 {
         return Err(crate::why::inval());
     }
+    // SOL_SOCKET のもの (ip6_datagram_send_ctl の __sock_cmsg_send)。skb の mark と priority
+    let cm = sock_cmsg_check(ctl, false, &u.borrow().sk, false)?;
+    let mp = {
+        let s = u.borrow();
+        (cm.mark.unwrap_or(s.sk.mark), cm.prio.unwrap_or(s.priority))
+    };
     let cmsg_df = cmsg6_dontfrag(ctl)?;
     let daddr = if daddr == 0 { LOOPBACK6 } else { daddr };
     if is_mapped(rcv6) {
@@ -4480,7 +4556,7 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         };
         let looped = lp && crate::mld::accepts(crate::netlink::ETH_INDEX, daddr, src6);
         if looped {
-            udp6_mcast_deliver(netns, src6, sport, daddr, dport, &data, mh, tclass, crate::netlink::ETH_INDEX);
+            udp6_mcast_deliver(netns, src6, sport, daddr, dport, &data, mh, tclass, crate::netlink::ETH_INDEX, mp);
         }
         if (daddr >> 112) & 0xf > 1 && (mh != 0 || !looped) {
             if (limit, chunk) != (0, 0) {
@@ -4508,7 +4584,20 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
                 if !full {
                     x.rmem += ts;
-                    x.dq.push_back(Dgram { data, from: (LOOPBACK4_IPV6, sport), to: LOOPBACK4_IPV6, v6: Some((src6, daddr)), tos: tclass, ttl: hops, truesize: ts, ifindex: iif as u32 });
+                    let tstamp = rx_time(&x);
+                    x.dq.push_back(Dgram {
+                        data,
+                        from: (LOOPBACK4_IPV6, sport),
+                        to: LOOPBACK4_IPV6,
+                        v6: Some((src6, daddr)),
+                        tos: tclass,
+                        ttl: hops,
+                        truesize: ts,
+                        ifindex: iif as u32,
+                        tstamp,
+                        mark: mp.0,
+                        prio: mp.1,
+                    });
                 }
                 !full
             };
@@ -4594,8 +4683,8 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     }
     let corkreq = flags & MSG_MORE != 0;
     let pending = u.borrow().pending.as_ref().map(|p| (p.1, p.2, p.0.len()));
-    let (daddr, dport, ttl, tos) = if let Some((d, p, _)) = pending {
-        (d, p, None, None)
+    let (daddr, dport, cm) = if let Some((d, p, _)) = pending {
+        (d, p, Cm::default())
     } else {
         let (d, p) = match to {
             Some(a) => {
@@ -4619,8 +4708,14 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 (s.daddr, s.dport)
             }
         };
-        let (ttl, tos) = sock_cmsg_check(ctl, false)?;
-        (d, p, ttl, tos)
+        let cm = sock_cmsg_check(ctl, true, &u.borrow().sk, false)?;
+        (d, p, cm)
+    };
+    let (ttl, tos) = (cm.ttl, cm.tos);
+    // skb の mark と priority (付帯データの SO_MARK と SO_PRIORITY、なければソケットのもの)
+    let mp = {
+        let s = u.borrow();
+        (cm.mark.unwrap_or(s.sk.mark), cm.prio.unwrap_or(s.priority))
     };
     let (netns, saddr0, bcast, oif) = {
         let s = u.borrow();
@@ -4695,7 +4790,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     }
     let fw = netns == 0 && crate::nfhook::active();
     if netns == 0 && is_multicast(daddr) {
-        return mc4_send(u, &data, saddr, daddr, dport, ttl, tos, fw).map(|_| len as i64);
+        return mc4_send(u, &data, saddr, daddr, dport, ttl, tos, fw, mp).map(|_| len as i64);
     }
     if !local {
         if fw {
@@ -4730,7 +4825,9 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
                 if !full {
                     x.rmem += ts;
-                    x.dq.push_back(Dgram { data, from: (saddr, sport), to: daddr, v6: None, tos, ttl, truesize: ts, ifindex: iif as u32 });
+                    let tstamp = rx_time(&x);
+                    let (mark, prio) = mp;
+                    x.dq.push_back(Dgram { data, from: (saddr, sport), to: daddr, v6: None, tos, ttl, truesize: ts, ifindex: iif as u32, tstamp, mark, prio });
                     true
                 } else {
                     false
@@ -4961,6 +5058,8 @@ fn udp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             });
             let (rx6, rxhl, rxtc) = (s.rx_pktinfo6, s.rx_hoplimit, s.rx_tclass);
             let (pktinfo, recvtos, recvttl) = if d.v6.is_some() { (false, false, false) } else { (pktinfo, recvtos, recvttl) };
+            // SOL_SOCKET のもの (sock_recv_cmsgs) が先
+            crate::socket::rx_cmsgs(&s.sk, d.tstamp, Some(d.mark), Some(d.prio), &mut r.cmsgs);
             if pktinfo {
                 // ipi_spec_dst (fib_compute_spec_dst): マルチキャストは送り元への道の prefsrc (eth0 の番地)
                 let spec = if is_multicast(d.to) { net::src4(d.from.0) } else { d.to };
@@ -5316,11 +5415,18 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
             return Err(-ENOPROTOOPT);
         }
     }
+    // SO_PEERNAME (getname の peer 2: SYN_SENT でも相手を)。入れ物が名前より長ければ EINVAL
+    if level == SOL_SOCKET && opt == 28 {
+        let n = name(u, 2).map_err(|_| -ENOTCONN)?;
+        if (n.len() as i32) < len {
+            return Err(crate::why::inval());
+        }
+        return Ok(n[..len as usize].to_vec());
+    }
     let mut v = match level {
         SOL_SOCKET => {
             let mut s = u.borrow_mut();
             match opt {
-                1 => int(0),
                 2 => int(s.reuse as i64),
                 3 => int(if s.tcp { 1 } else { 2 }),
                 4 => {
@@ -5334,21 +5440,19 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 8 => int(s.rcvbuf as i64),
                 9 => int(s.keepalive as i64),
                 10 => int(s.oobinline as i64),
-                11 => int(0),
                 12 => int(s.priority as i64),
                 13 => {
                     let mut b = int(s.linger as i64);
                     b.extend_from_slice(&int(s.linger_secs.min(i32::MAX as u64) as i64));
                     b
                 }
-                14 => int(0),
                 15 => int(s.reuseport as i64),
                 16 => return Err(-EOPNOTSUPP),
                 // SO_BINDTODEVICE と SO_BINDTOIFINDEX
                 25 | 62 => return crate::netlink::bind_dev_get(s.net, s.dev_if, opt, len),
                 // SO_PASSPIDFD、SO_PASSPIDFD_THREAD、SO_PEERPIDFD_THREAD は AF_UNIX だけ。SO_PEERPIDFD は相手の pid がない
                 // (Linux 7.4 の sk_getsockopt)。入れ物が 4 より短ければ先に EINVAL (7.4-rc5 の sk_getsockopt_peerpidfd)
-                76 | 86 | 87 => return Err(-EOPNOTSUPP),
+                76 | 86 | 87 | 83 => return Err(-EOPNOTSUPP),
                 77 if len < 4 => return Err(crate::why::inval()),
                 77 => return Err(-61),
                 17 => {
@@ -5366,7 +5470,14 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 38 => int(s.protocol as i64),
                 39 => int(s.family as i64),
                 42 => int(s.peek_off as i64),
-                _ => return Err(-ENOPROTOOPT),
+                // SO_PEERGROUPS: 相手の資格情報は AF_UNIX だけ
+                59 => return Err(-61),
+                72 => int(s.lock_sndbuf as i64 | (s.lock_rcvbuf as i64) << 1),
+                55 => crate::socket::meminfo(s.rmem, s.rcvbuf, 0, s.sndbuf, len),
+                _ => {
+                    let k = sk_kind(&s);
+                    crate::socket::sk_get(&mut s.sk, k, opt, len).ok_or(-ENOPROTOOPT)??
+                }
             }
         }
         IPPROTO_TCP if tcp => {
@@ -5848,11 +5959,6 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
     {
         let mut s = u.borrow_mut();
         match opt {
-            1 => {
-                if b && !proc::current_cred_ref().capable(crate::cred::CAP_NET_ADMIN) {
-                    return Err(-EACCES);
-                }
-            }
             2 => s.reuse = b,
             15 => s.reuseport = b,
             5 => s.dontroute = b,
@@ -5867,9 +5973,30 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
                 s.lock_rcvbuf = true;
                 s.rcvbuf = (n * 2).max(MIN_RCVBUF);
             }
+            // SO_SNDBUFFORCE と SO_RCVBUFFORCE: CAP_NET_ADMIN、wmem_max / rmem_max を見ない
+            32 | 33 => {
+                if !proc::current_cred_ref().capable(crate::cred::CAP_NET_ADMIN) {
+                    return Err(-EPERM);
+                }
+                let n = (v.max(0) as usize).min(i32::MAX as usize / 2);
+                if opt == 32 {
+                    s.lock_sndbuf = true;
+                    s.sndbuf = (n * 2).max(MIN_SNDBUF);
+                } else {
+                    s.lock_rcvbuf = true;
+                    s.rcvbuf = (n * 2).max(MIN_RCVBUF);
+                }
+            }
+            // SO_BUF_LOCK: SOCK_SNDBUF_LOCK (1) と SOCK_RCVBUF_LOCK (2)
+            72 => {
+                if v & !3 != 0 {
+                    return Err(crate::why::inval());
+                }
+                s.lock_sndbuf = v & 1 != 0;
+                s.lock_rcvbuf = v & 2 != 0;
+            }
             9 => s.keepalive = b,
             10 => s.oobinline = b,
-            11 => {}
             12 => {
                 if !(0..=6).contains(&v) && !crate::cred::net_prio_ok(proc::current_cred_ref()) {
                     return Err(-EPERM);
@@ -5885,10 +6012,9 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
                     s.linger_secs = i32::from_le_bytes(val[4..8].try_into().unwrap()) as i64 as u64;
                 }
             }
-            14 => {}
             16 => return Err(-EOPNOTSUPP),
-            // SO_PASSPIDFD と SO_PASSPIDFD_THREAD は AF_UNIX だけ (Linux 7.4 の sk_setsockopt)
-            76 | 86 => return Err(-EOPNOTSUPP),
+            // SO_PASSPIDFD、SO_PASSPIDFD_THREAD、SO_PASSRIGHTS は AF_UNIX だけ (Linux 7.4 の sk_setsockopt)
+            76 | 86 | 83 => return Err(-EOPNOTSUPP),
             18 => {
                 let v = if v < 0 { i32::MAX } else { v };
                 if s.tcp {
@@ -5909,11 +6035,27 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
             20 | 66 => s.rcvtimeo = to_ns(val)?,
             21 | 67 => s.sndtimeo = to_ns(val)?,
             42 => s.peek_off = v,
-            _ => return Err(-ENOPROTOOPT),
+            _ => {
+                let k = sk_kind(&s);
+                crate::socket::sk_set(&mut s.sk, k, opt, val).ok_or(-ENOPROTOOPT)??;
+            }
         }
     }
     notify(u);
     Ok(0)
+}
+
+/// socket.rs の sk_set と sk_get にわたす、ソケットの種類
+fn sk_kind(s: &Inet) -> crate::socket::SkKind {
+    crate::socket::SkKind {
+        unix: false,
+        tcp: s.tcp,
+        udp: !s.tcp && s.protocol == 17,
+        tcp_closed: matches!(s.state, St::Close | St::Listen),
+        reuseport: s.reuseport,
+        bound_dev: s.dev_if,
+        netns: s.net,
+    }
 }
 
 /// IPPROTO_IP の setsockopt (Linux の do_ip_setsockopt: 長さ 1〜3 なら 1 バイトの値)
@@ -6820,15 +6962,20 @@ fn ext_udp_pull(u: &InetRef) {
         buf.truncate(k);
         let ts = udp_truesize(k);
         let mut s = u.borrow_mut();
+        let tstamp = rx_time(&s);
         // IPv4 のものは v6only でないもの、IPv6 のものは AF_INET6 のものだけ (同じポートの smoltcp のソケットは両方を受ける)
         let d = match meta.endpoint.addr {
             IpAddress::Ipv4(a) if !(s.family == AF_INET6 && s.v6only) => {
                 let to = meta.local_address.and_then(|l| if let IpAddress::Ipv4(x) = l { Some(u32::from_be_bytes(x.octets())) } else { None }).unwrap_or_else(eth);
-                Dgram { data: buf, from: (u32::from_be_bytes(a.octets()), meta.endpoint.port), to, v6: None, tos: 0, ttl: 64, truesize: ts, ifindex: crate::netlink::ETH_INDEX as u32 }
+                let from = (u32::from_be_bytes(a.octets()), meta.endpoint.port);
+                Dgram { data: buf, from, to, v6: None, tos: 0, ttl: 64, truesize: ts, ifindex: crate::netlink::ETH_INDEX as u32, tstamp, mark: 0, prio: 0 }
             }
             IpAddress::Ipv6(a) if s.family == AF_INET6 => {
                 let to = meta.local_address.and_then(|l| if let IpAddress::Ipv6(x) = l { Some(x.to_bits()) } else { None }).unwrap_or(s.rcv6);
-                Dgram { data: buf, from: (LOOPBACK4_IPV6, meta.endpoint.port), to: LOOPBACK4_IPV6, v6: Some((a.to_bits(), to)), tos: 0, ttl: 64, truesize: ts, ifindex: crate::netlink::ETH_INDEX as u32 }
+                let v6 = Some((a.to_bits(), to));
+                let from = (LOOPBACK4_IPV6, meta.endpoint.port);
+                let ifindex = crate::netlink::ETH_INDEX as u32;
+                Dgram { data: buf, from, to: LOOPBACK4_IPV6, v6, tos: 0, ttl: 64, truesize: ts, ifindex, tstamp, mark: 0, prio: 0 }
             }
             _ => continue,
         };

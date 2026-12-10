@@ -325,7 +325,8 @@ int main(void) {
     line("SEND flags 2", send_(k.l, id1, 0, 0, 2));
     line("SEND CONTINUE with a value", send_(k.l, id1, 1, 0, SECCOMP_USER_NOTIF_FLAG_CONTINUE));
     line("SEND another id", send_(k.l, id1 + 1000, 0, 0, 0));
-    line("SEND val 42", send_(k.l, id1, 42, 0, 0));
+    // 返す値は pid にならない数 (42 だと親の pid とぶつかることがある: 子は親の pid を 1000000 と見せる)
+    line("SEND val 7777777", send_(k.l, id1, 7777777, 0, 0));
     reply("  the child's getppid (ret errno handled)", &k);
     line("SEND again", send_(k.l, id1, 43, 0, 0));
     line("ID_VALID after the reply", ioctl(k.l, SECCOMP_IOCTL_NOTIF_ID_VALID, &id1));

@@ -33,6 +33,9 @@ const EADDRINUSE: i64 = 98;
 const ENETDOWN: i64 = 100;
 const ENOTCONN: i64 = 107;
 const ENETUNREACH: i64 = 101;
+const ENOENT: i64 = 2;
+const EBADF: i64 = 9;
+const ERANGE: i64 = 34;
 
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
@@ -1416,6 +1419,435 @@ pub fn getpeername(fd: u64, addr: usize, lenp: usize) -> R {
     Ok(0)
 }
 
+// ---- どのソケットにもある SOL_SOCKET のもの (Linux の net/core/sock.c の sk_setsockopt と sk_getsockopt) ----
+
+/// SOF_TIMESTAMPING_* (include/uapi/linux/net_tstamp.h)
+const TS_RX_SOFTWARE: u32 = 1 << 3;
+const TS_SOFTWARE: u32 = 1 << 4;
+const TS_OPT_ID: u32 = 1 << 7;
+const TS_OPT_STATS: u32 = 1 << 12;
+const TS_OPT_TSONLY: u32 = 1 << 11;
+const TS_BIND_PHC: u32 = 1 << 15;
+const TS_OPT_ID_TCP: u32 = 1 << 16;
+const TS_OPT_RX_FILTER: u32 = 1 << 17;
+const TS_MASK: u32 = (1 << 19) - 1;
+
+/// どの種類のソケットか (sk_is_unix、sk_is_tcp、SOCK_DGRAM の UDP)。tcp_closed は TCP の CLOSE か LISTEN、reuseport は
+/// SO_REUSEPORT (の組に入っている)、bound_dev はむすんだ口
+#[derive(Clone, Copy)]
+pub struct SkKind {
+    pub unix: bool,
+    pub tcp: bool,
+    pub udp: bool,
+    pub tcp_closed: bool,
+    pub reuseport: bool,
+    pub bound_dev: i32,
+    pub netns: u64,
+}
+
+/// inet.rs と unix.rs のソケットが持つ、ほかに使い道の少ない SOL_SOCKET の値 (Linux の sk_flags の SOCK_RCVTSTAMP
+/// など、sk_tsflags、sk_mark、sk_ll_usec、sk_max_pacing_rate、sk_txtime など)
+#[derive(Clone)]
+pub struct SkOpts {
+    /// SO_DEBUG (SOCK_DBG)
+    pub debug: bool,
+    pub no_check: bool,
+    /// SO_TIMESTAMP (SOCK_RCVTSTAMP)、SO_TIMESTAMPNS (SOCK_RCVTSTAMPNS)、_NEW のもの (SOCK_TSTAMP_NEW)
+    pub rcvtstamp: bool,
+    pub rcvtstampns: bool,
+    pub tstamp_new: bool,
+    /// SO_TIMESTAMPING の印と bind_phc
+    pub tsflags: u32,
+    pub bind_phc: i32,
+    pub mark: u32,
+    pub rcvmark: bool,
+    pub rcvprio: bool,
+    pub rxq_ovfl: bool,
+    pub wifi_status: bool,
+    pub nofcs: bool,
+    pub select_err: bool,
+    pub passsec: bool,
+    /// SO_LOCK_FILTER (SOCK_FILTER_LOCKED)
+    pub filter_locked: bool,
+    pub busy_poll: i32,
+    pub prefer_busy_poll: bool,
+    pub busy_budget: u16,
+    pub pacing: u64,
+    pub incoming_cpu: i32,
+    pub zerocopy: bool,
+    /// SO_TXTIME: (clockid, flags)。決めたら SOCK_TXTIME
+    pub txtime: Option<(i32, u32)>,
+    pub txrehash: u8,
+    /// sock_gen_cookie (0 ならまだ)
+    pub cookie: u64,
+}
+
+impl SkOpts {
+    /// 新しいソケット (sock_init_data: sk_incoming_cpu -1、sk_max_pacing_rate ~0、sk_txrehash は
+    /// net.core.txrehash の 1)
+    pub const fn new() -> Self {
+        SkOpts {
+            debug: false,
+            no_check: false,
+            rcvtstamp: false,
+            rcvtstampns: false,
+            tstamp_new: false,
+            tsflags: 0,
+            bind_phc: 0,
+            mark: 0,
+            rcvmark: false,
+            rcvprio: false,
+            rxq_ovfl: false,
+            wifi_status: false,
+            nofcs: false,
+            select_err: false,
+            passsec: false,
+            filter_locked: false,
+            busy_poll: 0,
+            prefer_busy_poll: false,
+            busy_budget: 0,
+            pacing: u64::MAX,
+            incoming_cpu: -1,
+            zerocopy: false,
+            txtime: None,
+            txrehash: 1,
+            cookie: 0,
+        }
+    }
+
+    /// accept で作る子 (sk_clone_lock: 値を写して、cookie は新しく)
+    pub fn child(&self) -> Self {
+        SkOpts { cookie: 0, ..self.clone() }
+    }
+
+    /// 受けたものに時刻を書くか (SO_TIMESTAMP* か、SO_TIMESTAMPING の SOFTWARE と RX_SOFTWARE)
+    pub fn want_rx_time(&self) -> bool {
+        self.rcvtstamp || (self.tsflags & TS_SOFTWARE != 0 && (self.tsflags & TS_RX_SOFTWARE != 0 || self.tsflags & TS_OPT_RX_FILTER == 0))
+    }
+}
+
+static NEXT_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// SOL_SOCKET の setsockopt のうち、どのソケットにもあるもの (val は 4 バイトから)。知らないものは None
+pub fn sk_set(o: &mut SkOpts, k: SkKind, opt: i32, val: &[u8]) -> Option<Result<(), i64>> {
+    use crate::cred::{CAP_NET_ADMIN, CAP_NET_RAW};
+    let v = i32::from_le_bytes(val[..4].try_into().unwrap());
+    let b = v != 0;
+    let c = proc::current_cred_ref();
+    let r = match opt {
+        // SO_DEBUG: 入れるのは CAP_NET_ADMIN
+        1 => {
+            if b && !c.capable(CAP_NET_ADMIN) {
+                Err(-EACCES)
+            } else {
+                o.debug = b;
+                Ok(())
+            }
+        }
+        11 => {
+            o.no_check = b;
+            Ok(())
+        }
+        14 | 49 | 53 => {
+            if opt == 49 {
+                o.incoming_cpu = v;
+            }
+            Ok(())
+        }
+        // SO_TIMESTAMP、SO_TIMESTAMPNS と _NEW のもの (sock_set_timestamp)
+        29 | 35 | 63 | 64 => {
+            o.rcvtstamp = b;
+            o.rcvtstampns = b && (opt == 35 || opt == 64);
+            if b {
+                o.tstamp_new = opt >= 63;
+            }
+            Ok(())
+        }
+        // SO_TIMESTAMPING (sock_set_timestamping): 8 バイトなら struct so_timestamping (flags と bind_phc)
+        37 | 65 => {
+            let (f, phc) = if val.len() == 8 { (v as u32, i32::from_le_bytes(val[4..8].try_into().unwrap())) } else { (v as u32, 0) };
+            if f & !TS_MASK != 0 || (f & TS_OPT_ID_TCP != 0 && f & TS_OPT_ID == 0) {
+                Err(crate::why::inval())
+            } else if f & TS_OPT_ID != 0 && o.tsflags & TS_OPT_ID == 0 && k.tcp && k.tcp_closed {
+                Err(crate::why::inval())
+            } else if f & TS_OPT_STATS != 0 && f & TS_OPT_TSONLY == 0 {
+                Err(crate::why::inval())
+            } else if f & TS_BIND_PHC != 0 {
+                // sock_timestamping_bind_phc: むすんだ口がなければ EOPNOTSUPP。口に PHC はない
+                Err(if k.bound_dev == 0 { -EOPNOTSUPP } else { crate::why::inval() })
+            } else {
+                o.tsflags = f;
+                o.bind_phc = phc;
+                o.tstamp_new = opt == 65;
+                Ok(())
+            }
+        }
+        // SO_DETACH_FILTER (sk_detach_filter: フィルターはつけられないので、いつもない)
+        27 => Err(if o.filter_locked { -EPERM } else { -ENOENT }),
+        44 => {
+            if o.filter_locked && !b {
+                Err(-EPERM)
+            } else {
+                o.filter_locked = b;
+                Ok(())
+            }
+        }
+        36 => {
+            if !c.capable(CAP_NET_RAW) && !c.capable(CAP_NET_ADMIN) {
+                Err(-EPERM)
+            } else {
+                o.mark = v as u32;
+                Ok(())
+            }
+        }
+        75 | 82 | 40 | 41 | 43 | 45 => {
+            *match opt {
+                75 => &mut o.rcvmark,
+                82 => &mut o.rcvprio,
+                40 => &mut o.rxq_ovfl,
+                41 => &mut o.wifi_status,
+                43 => &mut o.nofcs,
+                _ => &mut o.select_err,
+            } = b;
+            Ok(())
+        }
+        // SO_PASSSEC は AF_UNIX (と netlink) だけ
+        34 => {
+            if k.unix {
+                o.passsec = b;
+                Ok(())
+            } else {
+                Err(-EOPNOTSUPP)
+            }
+        }
+        46 => {
+            if v < 0 {
+                Err(crate::why::inval())
+            } else {
+                o.busy_poll = v;
+                Ok(())
+            }
+        }
+        69 => {
+            if b && !c.capable(CAP_NET_ADMIN) {
+                Err(-EPERM)
+            } else {
+                o.prefer_busy_poll = b;
+                Ok(())
+            }
+        }
+        70 => {
+            if v > o.busy_budget as i32 && !c.capable(CAP_NET_ADMIN) {
+                Err(-EPERM)
+            } else if !(0..=u16::MAX as i32).contains(&v) {
+                Err(crate::why::inval())
+            } else {
+                o.busy_budget = v as u16;
+                Ok(())
+            }
+        }
+        // SO_MAX_PACING_RATE: 8 バイトなら unsigned long、~0U は ~0UL
+        47 => {
+            o.pacing = if val.len() >= 8 {
+                u64::from_le_bytes(val[..8].try_into().unwrap())
+            } else if v as u32 == u32::MAX {
+                u64::MAX
+            } else {
+                v as u32 as u64
+            };
+            Ok(())
+        }
+        // SO_ATTACH_BPF と SO_ATTACH_REUSEPORT_EBPF: bpf のプログラムはないので、fd が何でも EOPNOTSUPP
+        50 | 52 => Err(if val.len() == 4 { -EOPNOTSUPP } else { crate::why::inval() }),
+        // SO_ATTACH_FILTER と SO_ATTACH_REUSEPORT_CBPF (copy_bpf_fprog_from_user: struct sock_fprog の 16 バイト。
+        // TCP につけるのは CAP_NET_ADMIN)。classic BPF のフィルターはまだつけられない
+        26 | 51 => Err(if opt == 26 && k.tcp && !c.capable(CAP_NET_ADMIN) {
+            -EPERM
+        } else if val.len() != 16 {
+            crate::why::inval()
+        } else {
+            -ENOPROTOOPT
+        }),
+        // SO_DETACH_REUSEPORT_BPF (reuseport_detach_prog)
+        68 => Err(if o.filter_locked {
+            -EPERM
+        } else if k.reuseport {
+            -ENOENT
+        } else {
+            crate::why::inval()
+        }),
+        // SO_ZEROCOPY: TCP と UDP だけ、0 か 1
+        60 => {
+            if !(k.tcp || k.udp) {
+                Err(-EOPNOTSUPP)
+            } else if !(0..=1).contains(&v) {
+                Err(crate::why::inval())
+            } else {
+                o.zerocopy = b;
+                Ok(())
+            }
+        }
+        // SO_TXTIME: struct sock_txtime (8 バイト)。CLOCK_MONOTONIC のほかは CAP_NET_ADMIN、REALTIME、MONOTONIC、
+        // TAI だけ (sockopt_validate_clockid)
+        61 => {
+            if val.len() != 8 {
+                Err(crate::why::inval())
+            } else {
+                let f = u32::from_le_bytes(val[4..8].try_into().unwrap());
+                if f & !3 != 0 {
+                    Err(crate::why::inval())
+                } else if v != 1 && !c.capable(CAP_NET_ADMIN) {
+                    Err(-EPERM)
+                } else if !matches!(v, 0 | 1 | 11) {
+                    Err(crate::why::inval())
+                } else {
+                    o.txtime = Some((v, f));
+                    Ok(())
+                }
+            }
+        }
+        // SO_RESERVE_MEM: 入れものの memcg で数えないので、ふやすのは EOPNOTSUPP (sock_reserve_memory)
+        73 => Err(if !(0..=1 << 30).contains(&v) { crate::why::inval() } else { -EOPNOTSUPP }),
+        74 => {
+            if !k.tcp {
+                Err(-EOPNOTSUPP)
+            } else if !(-1..=1).contains(&v) {
+                Err(crate::why::inval())
+            } else {
+                // SOCK_TXREHASH_DEFAULT (255) は net.core.txrehash (1)
+                o.txrehash = if v as u8 == 255 { 1 } else { v as u8 };
+                Ok(())
+            }
+        }
+        // SO_DEVMEM_DONTNEED: TCP だけ。struct dmabuf_token (8 バイト) を 128 まで。devmem のページはないので何もしない
+        80 => {
+            if !k.tcp {
+                Err(-EBADF)
+            } else if val.len() % 8 != 0 || val.len() > 8 * 128 {
+                Err(crate::why::inval())
+            } else {
+                Ok(())
+            }
+        }
+        _ => return None,
+    };
+    Some(r)
+}
+
+/// SOL_SOCKET の getsockopt のうち、どのソケットにもあるもの (len は入れ物の長さ。答えは len までに切る)。知らないもの
+/// は None
+pub fn sk_get(o: &mut SkOpts, k: SkKind, opt: i32, len: i32) -> Option<Result<Vec<u8>, i64>> {
+    let int = |v: i32| v.to_le_bytes().to_vec();
+    let mut b = match opt {
+        1 => int(o.debug as i32),
+        11 => int(o.no_check as i32),
+        14 | 56 | 73 => int(0),
+        29 => int((o.rcvtstamp && !o.tstamp_new && !o.rcvtstampns) as i32),
+        35 => int((o.rcvtstampns && !o.tstamp_new) as i32),
+        63 => int((o.rcvtstamp && o.tstamp_new) as i32),
+        64 => int((o.rcvtstampns && o.tstamp_new) as i32),
+        // struct so_timestamping。_NEW は _NEW で決めたときだけ
+        37 | 65 => {
+            let mut b = alloc::vec![0u8; 8];
+            if opt == 37 || o.tstamp_new {
+                b[..4].copy_from_slice(&o.tsflags.to_le_bytes());
+                b[4..].copy_from_slice(&o.bind_phc.to_le_bytes());
+            }
+            b
+        }
+        // SO_GET_FILTER: フィルターはないので 0 バイト
+        26 => Vec::new(),
+        34 if !k.unix => return Some(Err(-EOPNOTSUPP)),
+        34 => int(o.passsec as i32),
+        36 => int(o.mark as i32),
+        75 => int(o.rcvmark as i32),
+        82 => int(o.rcvprio as i32),
+        40 => int(o.rxq_ovfl as i32),
+        41 => int(o.wifi_status as i32),
+        43 => int(o.nofcs as i32),
+        44 => int(o.filter_locked as i32),
+        45 => int(o.select_err as i32),
+        46 => int(o.busy_poll),
+        69 => int(o.prefer_busy_poll as i32),
+        // SO_BPF_EXTENSIONS: SKF_AD_MAX
+        48 => int(64),
+        47 => {
+            if len >= 8 {
+                o.pacing.to_le_bytes().to_vec()
+            } else {
+                int(o.pacing.min(u32::MAX as u64) as u32 as i32)
+            }
+        }
+        49 => int(o.incoming_cpu),
+        57 => {
+            if len < 8 {
+                return Some(Err(crate::why::inval()));
+            }
+            if o.cookie == 0 {
+                o.cookie = NEXT_COOKIE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            o.cookie.to_le_bytes().to_vec()
+        }
+        // SO_NETNS_COOKIE: 長さはちょうど 8
+        71 => {
+            if len != 8 {
+                return Some(Err(crate::why::inval()));
+            }
+            (k.netns + 1).to_le_bytes().to_vec()
+        }
+        60 => int(o.zerocopy as i32),
+        61 => {
+            let (id, f) = o.txtime.unwrap_or((0, 0));
+            let mut b = int(id);
+            b.extend_from_slice(&f.to_le_bytes());
+            b
+        }
+        74 if !k.tcp => return Some(Err(-EOPNOTSUPP)),
+        74 => int(o.txrehash as i32),
+        _ => return None,
+    };
+    b.truncate(len as usize);
+    Some(Ok(b))
+}
+
+/// SO_MEMINFO の答え (sk_get_meminfo: rmem_alloc、rcvbuf、wmem_alloc、sndbuf、fwd_alloc、wmem_queued、optmem、
+/// backlog、drops の 9 つの u32 を len まで)
+pub fn meminfo(rmem: usize, rcvbuf: usize, wmem: usize, sndbuf: usize, len: i32) -> Vec<u8> {
+    let mut b: Vec<u8> = [rmem, rcvbuf, wmem, sndbuf, 0, 0, 0, 0, 0].iter().flat_map(|&x| (x as u32).to_le_bytes()).collect();
+    b.truncate(len.max(0) as usize);
+    b
+}
+
+/// 受けたものにつける SOL_SOCKET の付帯データ (Linux の __sock_recv_cmsgs と __sock_recv_timestamp: 時刻、
+/// SO_TIMESTAMPING の software の時刻、SO_MARK、SO_PRIORITY)。t は受けた時刻 (CLOCK_REALTIME の ns。0 なら読む時)
+pub fn rx_cmsgs(o: &SkOpts, t: u64, mark: Option<u32>, prio: Option<u32>, out: &mut Vec<(i32, i32, Vec<u8>)>) {
+    let t = if t == 0 { crate::timer::epoch_ns() } else { t };
+    let (sec, nsec) = ((t / 1_000_000_000) as i64, (t % 1_000_000_000) as i64);
+    if o.rcvtstamp {
+        let mut b = sec.to_le_bytes().to_vec();
+        if o.rcvtstampns {
+            b.extend_from_slice(&nsec.to_le_bytes());
+            out.push((1, if o.tstamp_new { 64 } else { 35 }, b));
+        } else {
+            b.extend_from_slice(&(nsec / 1000).to_le_bytes());
+            out.push((1, if o.tstamp_new { 63 } else { 29 }, b));
+        }
+    }
+    if o.tsflags & TS_SOFTWARE != 0 && (o.tsflags & TS_RX_SOFTWARE != 0 || o.tsflags & TS_OPT_RX_FILTER == 0) {
+        // struct scm_timestamping: ts[0] が software、[1] と [2] は 0
+        let mut b = alloc::vec![0u8; 48];
+        b[..8].copy_from_slice(&sec.to_le_bytes());
+        b[8..16].copy_from_slice(&nsec.to_le_bytes());
+        out.push((1, if o.tstamp_new { 65 } else { 37 }, b));
+    }
+    if let Some(m) = mark.filter(|_| o.rcvmark) {
+        out.push((1, 36, m.to_le_bytes().to_vec()));
+    }
+    if let Some(p) = prio.filter(|_| o.rcvprio) {
+        out.push((1, 12, p.to_le_bytes().to_vec()));
+    }
+}
+
 pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
     const SOL_SOCKET: u64 = 1;
     const SO_TYPE: u64 = 3;
@@ -1483,6 +1915,20 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
         let v = crate::inet::msfilter_get(&u, level as i32, opt as i32, &h)?;
         pt.copy_out(lenp, &(v.len() as u32).to_le_bytes()).ok_or(-EFAULT)?;
         pt.copy_out(val, &v).ok_or(-EFAULT)?;
+        return Ok(0);
+    }
+    // SO_PEERGROUPS (AF_UNIX: 入れ物が短ければ、いる長さを optlen に書いて ERANGE)
+    if let (SOL_SOCKET, 59, Sock::Unix(_, u)) = (level, opt, &s) {
+        if len < 0 {
+            return Err(crate::why::inval());
+        }
+        let g = crate::unix::peergroups(u)?;
+        if (len as usize) < g.len() {
+            pt.copy_out(lenp, &(g.len() as u32).to_le_bytes()).ok_or(-EFAULT)?;
+            return Err(-ERANGE);
+        }
+        pt.copy_out(val, &g).ok_or(-EFAULT)?;
+        pt.copy_out(lenp, &(g.len() as u32).to_le_bytes()).ok_or(-EFAULT)?;
         return Ok(0);
     }
     let v = match s {
@@ -1717,7 +2163,7 @@ pub fn mmsg(fd: u64, vec: usize, vlen: usize, flags: u64, send: bool, timeout: u
 
 /// 付帯データを入れ物に (Linux の put_cmsg: 頭が入らなければ MSG_CTRUNC だけ、中身が入らなければ切って MSG_CTRUNC)。
 /// (書くもの, 使った長さ, flags)
-fn put_cmsgs(list: &[(i32, i32, Vec<u8>)], space: Option<usize>) -> (Vec<(usize, Vec<u8>)>, usize, u32) {
+pub fn put_cmsgs(list: &[(i32, i32, Vec<u8>)], space: Option<usize>) -> (Vec<(usize, Vec<u8>)>, usize, u32) {
     let mut writes = Vec::new();
     let (mut used, mut flags) = (0usize, 0u32);
     for (level, typ, data) in list {
@@ -1788,7 +2234,7 @@ pub fn recvmsg(fd: u64, msg: usize, flags: u64) -> R {
             let space = (m.control != 0).then_some(m.controllen);
             let cloexec = flags & crate::unix::MSG_CMSG_CLOEXEC != 0;
             let out = crate::unix::scm_out(&mut r, crate::unix::scm_opts(&u), space, cloexec);
-            for (off, b) in out.writes.iter().flatten() {
+            for (off, b) in &out.writes {
                 pt.copy_out(m.control + off, b).ok_or(-EFAULT)?;
             }
             let mflags = r.flags | out.flags | (flags & crate::unix::MSG_CMSG_CLOEXEC) as u32;
