@@ -47,6 +47,10 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
 - IPv4 の送り元をえらぶ (`src/iface/interface/ipv4.rs` の `get_source_address_ipv4`): あて先が口の番地ならその番地、
   127.0.0.0/8 へは 127.0.0.1、ほかへはループバックでない番地 (Linux の local の道の src。もとはいつもはじめの番地で、
   aios の ping のソケットは 127.0.0.1 へも eth0 の番地から送った)。test/pingerr.c
+- 127.0.0.0/8 の番地 (`src/iface/interface/mod.rs` の `is_local_loopback`): 口に 127/8 の番地があれば、127.0.0.1 でない
+  127/8 の番地 (broadcast をのぞく) あてのものも受け (`process_ipv4`)、近所をさがさずに口の MAC へ出す
+  (`lookup_hardware_addr`。Linux の local 127.0.0.0/8 dev lo の道)。もとは 127.0.0.1 だけで、127.0.0.2 への ping に答え
+  なかった。test/lo8.c
 - 自分の番地あて (`src/iface/interface/mod.rs` の `lookup_hardware_addr`): 近所をさがさず、口の MAC へ (aios の
   net.rs が受け取りの列に折りかえす。Linux は lo で届けるので、近所をさがさない)。もとは自分の番地にも NS と ARP を
   出し、答えが来るまで ICMP の答えなどを捨てた。test/rawloop.c

@@ -865,6 +865,20 @@ impl InterfaceInner {
         self.ip_addrs.iter().any(|probe| probe.address() == addr)
     }
 
+    /// aios: Linux's `local 127.0.0.0/8 dev lo` route: with a loopback IPv4 address on the interface, every
+    /// address of 127.0.0.0/8 but its broadcast is the interface's own (received, and reached without discovery)
+    fn is_local_loopback(&self, addr: &IpAddress) -> bool {
+        match addr {
+            #[cfg(feature = "proto-ipv4")]
+            IpAddress::Ipv4(a) => {
+                let lo = |c: &IpCidr| matches!(c, IpCidr::Ipv4(c) if c.address().is_loopback());
+                a.is_loopback() && !self.is_broadcast_v4(*a) && self.ip_addrs.iter().any(lo)
+            }
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// Check whether the interface listens to given destination multicast IP address.
     fn has_multicast_group<T: Into<IpAddress>>(&self, addr: T) -> bool {
         let addr = addr.into();
@@ -1030,7 +1044,7 @@ impl InterfaceInner {
         // aios: an address of the interface itself is reached at the interface's own hardware address, without
         // discovery (Linux delivers it over lo); the device loops such frames back.
         #[cfg(feature = "medium-ethernet")]
-        if matches!(self.caps.medium, Medium::Ethernet) && self.has_ip_addr(*dst_addr) {
+        if matches!(self.caps.medium, Medium::Ethernet) && (self.has_ip_addr(*dst_addr) || self.is_local_loopback(dst_addr)) {
             return Ok((self.hardware_addr, tx_token));
         }
 

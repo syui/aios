@@ -185,6 +185,7 @@ impl InterfaceInner {
         }
 
         if !self.has_ip_addr(ipv4_repr.dst_addr)
+            && !self.is_local_loopback(&IpAddress::Ipv4(ipv4_repr.dst_addr))
             && !self.has_multicast_group(ipv4_repr.dst_addr)
             && !self.is_broadcast_v4(ipv4_repr.dst_addr)
         {

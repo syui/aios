@@ -294,6 +294,9 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   が 0 なので ENOTCONN (raw と ping も)。AF_UNSPEC の connect は相手を忘れ、bind で決めていない番地と id も手放す。
   ICMPv6 のエラーは中の echo の要求の id でくばり (packet too big は hard でない)、送るときの時刻も。IPV6_UNICAST_HOPS
   などは raw の ICMPv6 と同じ。SO_PROTOCOL と SO_DOMAIN も
+- 127.0.0.1 でない 127.0.0.0/8 の番地 (Linux の local 127.0.0.0/8 dev lo の道): どれも自分の番地で、ping のソケットと
+  raw の ICMP の echo に答える (送り元はそのあて先。smoltcp の is_local_loopback)。送り元は 127.0.0.1、bind した 127/8
+  の番地からも送れる。UDP と TCP は inet.rs が lo で受ける
 - UDP が受ける v4 の ICMP のエラー (inet.rs の icmp4_udp と icmp_err_udp: Linux の icmp_unreach と __udp4_lib_err): lo
   と eth0 で受けた自分あての ICMP のエラー (raw のソケットから流したものも) を、中の IP と UDP の頭 (中のあて先と送り
   元、受けた口) でさがしたソケットに。中の IP の頭と 8 バイトのないもの、code が 15 をこえる到達不能、断片の組みたての時
@@ -435,6 +438,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh txtstamp` | 送るときの時刻 (UDP と UDP6 の lo: SCHED と SND、OPT_ID、TSONLY、OPT_CMSG、付帯データ、poll) | 248 行同じ |
 | `test/ldiff.sh --root pingerr` | ping と raw の ICMP / ICMPv6 のエラーの行列 (たどりつけない、大きすぎる送り、送るときの時刻、SO_ERROR、poll) | 111 行同じ |
 | `test/ldiff.sh --root ping6` | ping6 のソケット (bind、送りのたしかめ、::1 の答え、connect、ICMPv6 のエラー、送るときの時刻) | 123 行同じ |
+| `test/ldiff.sh --root lo8` | 127.0.0.1 でない 127/8 の番地 (ping と raw の ICMP の echo の答え、送り元、UDP、TCP) | 26 行同じ |
 | `test/ldiff.sh --root udperr` | UDP が受ける v4 の ICMP のエラー (型と code ごとの errno、info、IP_PMTUDISC_DONT、connect と bind でしぼる、SO_ERROR、IP_PKTINFO) | 148 行同じ |
 | `test/ldiff.sh --net txtsnet` | 外 (QEMU のゲートウェイ) と組あて (eth0、lo) と broadcast の UDP と UDP6 の送るときの時刻 (口、中身の長さ、OPT_ID、TSONLY) | 92 行同じ |
 | `test/ldiff.sh tcptstamp` | TCP と TCP6 の受けるときの時刻 (SO_TIMESTAMP*、SCM_TIMESTAMPING、うけつぎ、MSG_PEEK、EOF、MSG_CTRUNC) | 80 行同じ |
