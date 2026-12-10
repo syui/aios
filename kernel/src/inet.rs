@@ -224,6 +224,18 @@ struct ErrMsg {
 }
 
 const EE_ORIGIN_LOCAL: u8 = 1;
+
+/// 送るときの時刻をたのんだ TCP の送り (Linux の tcp_tx_timestamp: sendmsg の最後のバイトの skb に印をつける)
+struct TxTs {
+    /// 送りの終わり (wseq の数えで、最後のバイトは end - 1)
+    end: u32,
+    /// 送る印 (TX_SCHED、TX_SOFTWARE、TX_ACK)
+    tx: u32,
+    /// SCHED と SND を出した (lo に流した)
+    sent: bool,
+    /// 最後のバイトの segment の中身 (ACK の知らせに写す: 送りなおしの行列の skb は中身だけ)
+    seg: Vec<u8>,
+}
 const EE_ORIGIN_TIMESTAMPING: u8 = 4;
 const EE_ORIGIN_ZEROCOPY: u8 = 5;
 /// SO_EE_CODE_ZEROCOPY_COPIED: ユーザーのページを使わずに写した
@@ -372,6 +384,15 @@ pub struct Inet {
     errq: VecDeque<ErrMsg>,
     /// MSG_ZEROCOPY の番号 (Linux の sk_zckey)
     zckey: u32,
+    /// TCP の送ったバイトの数え (つないでから。Linux の write_seq、送りだしたもの、snd_una にあたる): 書いた
+    /// (cork_buf にためたものも)、deliver にわたした、相手の行列に入った
+    wseq: u32,
+    txd: u32,
+    una: u32,
+    /// 送るときの時刻をたのんだ TCP の送り (送った順)
+    tx_ts: VecDeque<TxTs>,
+    /// 送りだした最後の segment (tx_ts があるときだけ)
+    last_seg: Vec<u8>,
     // IPPROTO_IP
     tos: u8,
     uc_ttl: i32,
@@ -673,6 +694,11 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         pending: None,
         errq: VecDeque::new(),
         zckey: 0,
+        wseq: 0,
+        txd: 0,
+        una: 0,
+        tx_ts: VecDeque::new(),
+        last_seg: Vec::new(),
         tos: 0,
         uc_ttl: -1,
         mc_ttl: 1,
@@ -3310,7 +3336,11 @@ fn room(u: &InetRef) -> Option<usize> {
 /// 列へ (fw_hold: 200 ms から倍に、120 秒まで。15 回で ETIMEDOUT: Linux の tcp_retries2)。フィルターが切ったものは
 /// 残したところまで届き、のこりを送りなおす
 fn deliver(u: &InetRef, data: Vec<u8>, urg: bool) {
-    let Some(p) = upgrade(&u.borrow().peer) else { return deliver_now(u, data, urg) };
+    tx_ts_sent(u, &data, urg);
+    let p = match upgrade(&u.borrow().peer) {
+        Some(p) => p,
+        None => return deliver_now(u, data, urg),
+    };
     let plain = !crate::nfhook::active() && p.borrow().sk.filter.is_none();
     if plain || data.is_empty() || Rc::ptr_eq(&p, u) {
         return deliver_now(u, data, urg);
@@ -3529,7 +3559,17 @@ fn deliver_now(u: &InetRef, data: Vec<u8>, urg: bool) {
         return;
     }
     let has = !data.is_empty();
+    let n = data.len() as u32;
     let (told, valid) = rx_data(&mut p.borrow_mut(), data, urg);
+    // 相手が受けた (ACK): 送るときの時刻の SCM_TSTAMP_ACK
+    let acked = {
+        let mut s = u.borrow_mut();
+        s.una = s.una.wrapping_add(n);
+        !s.tx_ts.is_empty()
+    };
+    if acked {
+        tx_ts_acked(u);
+    }
     // データの segment と、その ACK がたがいの窓を知らせる
     wnd_seen(&p);
     wnd_seen(u);
@@ -3553,7 +3593,8 @@ fn deliver_now(u: &InetRef, data: Vec<u8>, urg: bool) {
 /// (POSIX。AF_UNIX の stream は Linux でも ENOTCONN)。Linux は EPIPE と SIGPIPE (send(2) の BUGS)
 fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock: bool) -> R {
     let _p = crate::prof::span("inet:tcp_send");
-    let ctl_err = sock_cmsg_check(ctl, false, &u.borrow().sk, true).err();
+    let cm = sock_cmsg_check(ctl, false, &u.borrow().sk, true);
+    let ctl_err = cm.as_ref().err().copied();
     let nb = nonblock || flags & MSG_DONTWAIT != 0;
     loop {
         ext_sync(u);
@@ -3598,6 +3639,53 @@ fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock
     if u.borrow().ext.is_some() {
         return ext_send(u, src, len, flags, nb);
     }
+    // 送るときの時刻 (Linux の tcp_tx_timestamp): 送る印 (付帯データの SO_TIMESTAMPING があればそれ) があれば、この送りの
+    // 最後のバイトを lo に流したときと相手が受けたときに知らせる。送れたところまでに直す (なにも送れなければなし)
+    let txf = {
+        let s = u.borrow();
+        let ts = cm.as_ref().ok().and_then(|c| c.ts_tx);
+        ts.unwrap_or(s.sk.tsflags & TS_TX_RECORD_MASK) & (TS_TX_SCHED | TS_TX_SOFTWARE | TS_TX_ACK)
+    };
+    if txf == 0 {
+        return tcp_send_lo(u, src, len, flags, nb);
+    }
+    let start = {
+        let mut s = u.borrow_mut();
+        let start = s.wseq;
+        s.tx_ts.push_back(TxTs {
+            end: start.wrapping_add(len as u32),
+            tx: txf,
+            sent: false,
+            seg: Vec::new(),
+        });
+        start
+    };
+    let r = tcp_send_lo(u, src, len, flags, nb);
+    let fire = {
+        let mut s = u.borrow_mut();
+        let end = s.wseq;
+        let short = end != start.wrapping_add(len as u32);
+        if short {
+            let last = s.tx_ts.back().is_some_and(|t| !t.sent && t.end == start.wrapping_add(len as u32));
+            if last {
+                if end == start {
+                    s.tx_ts.pop_back();
+                } else if let Some(t) = s.tx_ts.back_mut() {
+                    t.end = end;
+                }
+            }
+        }
+        short
+    };
+    if fire {
+        tx_ts_sent(u, &[], false);
+        tx_ts_acked(u);
+    }
+    r
+}
+
+/// TCP の sendmsg の中どうしのもの: 相手の行列のあきだけ、ためるもの (MSG_MORE と TCP_CORK) は cork_buf に
+fn tcp_send_lo(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool) -> R {
     let oob = flags & MSG_OOB != 0;
     // ためる (Linux の TCP_NAGLE_CORK: MSS に満たない終わりは送らない。urgent のものはためない)
     let hold = (flags & MSG_MORE != 0 || u.borrow().cork) && !oob;
@@ -3645,6 +3733,10 @@ fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock
         let n = (len - done).min(space.saturating_sub(corked).max(1)).min(1 << 20);
         let chunk = take(src, done, n)?;
         done += n;
+        {
+            let mut s = u.borrow_mut();
+            s.wseq = s.wseq.wrapping_add(n as u32);
+        }
         if hold || corked > 0 {
             let mss = u.borrow().mss_cache.max(1) as usize;
             let out = {
@@ -5480,6 +5572,8 @@ const TS_TX_HARDWARE: u32 = 1 << 0;
 const TS_TX_SOFTWARE: u32 = 1 << 1;
 const TS_OPT_ID: u32 = 1 << 7;
 const TS_TX_SCHED: u32 = 1 << 8;
+const TS_TX_ACK: u32 = 1 << 9;
+const TS_OPT_ID_TCP: u32 = 1 << 16;
 const TS_OPT_CMSG: u32 = 1 << 10;
 const TS_OPT_TSONLY: u32 = 1 << 11;
 const TS_TX_COMPLETION: u32 = 1 << 18;
@@ -5547,6 +5641,126 @@ fn tx_tstamp(u: &InetRef, cm: &Cm, v6: bool, ends: (u128, u128), pkt: impl FnOnc
         }
     }
     notify(u);
+}
+
+/// TCP の送るときの時刻をエラーの行列へ (__skb_tstamp_tx と __skb_complete_tx_timestamp): 番号は OPT_ID なら
+/// 最後のバイトの数えから OPT_ID をつけたときのもの (sk_tskey) を引いたもの。SCHED と SND は lo に流したものの MAC の
+/// 頭からの写し (口は lo)、ACK は中身だけ (口なし)。OPT_TSONLY なら中身も口もなし
+fn tcp_ts_push(u: &InetRef, info: u32, end: u32, data: Vec<u8>, lo: bool) {
+    let mut s = u.borrow_mut();
+    let flags = s.sk.tsflags;
+    let tsonly = flags & TS_OPT_TSONLY != 0;
+    let id = flags & TS_OPT_ID != 0;
+    let key = if id { end.wrapping_sub(1).wrapping_sub(s.sk.tskey) } else { 0 };
+    let data = if tsonly { Vec::new() } else { data };
+    let used = s.rmem + s.errq.iter().map(|m| udp_truesize(m.data.len())).sum::<usize>();
+    if used + udp_truesize(data.len()) >= s.rcvbuf {
+        return;
+    }
+    let (src, dst) = match ends(&s, false) {
+        crate::nfhook::Ends::V4(a, b) => (a as u128, b as u128),
+        crate::nfhook::Ends::V6(a, b) => (a, b),
+    };
+    let v6 = s.v6;
+    s.errq.push_back(ErrMsg {
+        data,
+        errno: 42, // ENOMSG
+        v6,
+        info,
+        ee_data: key,
+        to: (dst, 0),
+        offender: src,
+        ifindex: if tsonly || !lo { 0 } else { crate::netlink::LO_INDEX as u32 },
+        local: dst,
+        origin: EE_ORIGIN_TIMESTAMPING,
+        tstamp: crate::timer::epoch_ns(),
+        ..Default::default()
+    });
+}
+
+/// TCP の data を lo に流した (deliver。data が空なら数えずに、送り終わったものだけを見る): 最後のバイトまで
+/// 流した送りの SCHED (__dev_queue_xmit) と SND (loopback_xmit)。中身はそのバイトをふくむ segment (MSS ずつ)
+fn tx_ts_sent(u: &InetRef, data: &[u8], urg: bool) {
+    let (start, txd, mss) = {
+        let mut s = u.borrow_mut();
+        let start = s.txd;
+        s.txd = start.wrapping_add(data.len() as u32);
+        if s.tx_ts.is_empty() {
+            return;
+        }
+        (start, s.txd, (s.mss_cache.max(536) as usize).min(65483))
+    };
+    // seq のバイトをふくむ segment (data の中になければ、前に流した最後のもの)
+    let seg_of = |seq: u32| -> Vec<u8> {
+        let off = seq.wrapping_sub(start) as usize;
+        if off < data.len() {
+            let at = off / mss * mss;
+            data[at..(at + mss).min(data.len())].to_vec()
+        } else {
+            u.borrow().last_seg.clone()
+        }
+    };
+    loop {
+        let next = {
+            let s = u.borrow();
+            s.tx_ts.iter().position(|t| !t.sent && !after(t.end, txd)).map(|i| (i, s.tx_ts[i].end, s.tx_ts[i].tx))
+        };
+        let Some((i, end, tx)) = next else { break };
+        let seg = seg_of(end.wrapping_sub(1));
+        if tx & (TS_TX_SCHED | TS_TX_SOFTWARE) != 0 {
+            let frame = {
+                let s = u.borrow();
+                let peer = upgrade(&s.peer);
+                let ip = data_pkt(&s, peer.as_ref(), s.ct_seq, &seg, urg);
+                let mut f = Vec::with_capacity(14 + ip.len());
+                f.extend_from_slice(&[0u8; 12]);
+                f.extend_from_slice(&(if s.v6 { 0x86ddu16 } else { 0x0800 }).to_be_bytes());
+                f.extend_from_slice(&ip);
+                f
+            };
+            for (bit, info) in [(TS_TX_SCHED, 1), (TS_TX_SOFTWARE, 0)] {
+                if tx & bit != 0 {
+                    tcp_ts_push(u, info, end, frame.clone(), true);
+                }
+            }
+        }
+        let mut s = u.borrow_mut();
+        s.tx_ts[i].sent = true;
+        if tx & TS_TX_ACK != 0 {
+            s.tx_ts[i].seg = seg;
+        }
+    }
+    if !data.is_empty() {
+        let at = (data.len() - 1) / mss * mss;
+        u.borrow_mut().last_seg = data[at..].to_vec();
+    }
+    notify(u);
+}
+
+/// 相手が受けた (deliver_now): una まで受けた送りの ACK (tcp_ack_tstamp) を出して、行列から外す
+fn tx_ts_acked(u: &InetRef) {
+    let mut any = false;
+    loop {
+        let done = {
+            let mut s = u.borrow_mut();
+            let una = s.una;
+            match s.tx_ts.front() {
+                Some(t) if t.sent && !after(t.end, una) => s.tx_ts.pop_front(),
+                _ => None,
+            }
+        };
+        let Some(t) = done else { break };
+        if t.tx & TS_TX_ACK != 0 {
+            tcp_ts_push(u, 2, t.end, t.seg, false);
+            any = true;
+        }
+    }
+    if u.borrow().tx_ts.is_empty() {
+        u.borrow_mut().last_seg = Vec::new();
+    }
+    if any {
+        notify(u);
+    }
 }
 
 /// UDP の recvmsg (Linux の udp_recvmsg と __skb_recv_udp): たまっているエラーが先、はじめのデータグラム (MSG_PEEK
@@ -6636,7 +6850,18 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
             42 => s.peek_off = v,
             _ => {
                 let k = sk_kind(&s);
+                let old = s.sk.tsflags;
                 crate::socket::sk_set(&mut s.sk, k, opt, val).ok_or(-ENOPROTOOPT)??;
+                // TCP の OPT_ID (Linux の sock_set_timestamping): CLOSE と LISTEN は EINVAL、番号は snd_una から
+                // (OPT_ID_TCP なら write_seq から)
+                let id_new = s.sk.tsflags & TS_OPT_ID != 0 && old & TS_OPT_ID == 0;
+                if s.tcp && (opt == 37 || opt == 65) && id_new {
+                    if matches!(s.state, St::Close | St::Listen) {
+                        s.sk.tsflags = old;
+                        return Err(crate::why::inval());
+                    }
+                    s.sk.tskey = if s.sk.tsflags & TS_OPT_ID_TCP != 0 { s.wseq } else { s.una };
+                }
             }
         }
     }

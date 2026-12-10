@@ -270,7 +270,13 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   ethertype)、OPT_TSONLY なら空で口もない。MSG_ERRQUEUE で読むと名前はなく、付帯データは SO_TIMESTAMP*、
   SCM_TIMESTAMPING、IP_PKTINFO / IPV6_PKTINFO、IP_RECVERR / IPV6_RECVERR の順 (v4 の送り元と PKTINFO は OPT_CMSG の
   ときだけ)。付帯データの SO_TIMESTAMPING はその 1 回だけ記録の印をかえる。TX_ACK は UDP では出ない。sk_err は
-  かえず (recv は EAGAIN)、poll は POLLOUT|POLLERR。rcvbuf をこえれば捨てる。eth0、組あて、raw、ping、TCP はまだ
+  かえず (recv は EAGAIN)、poll は POLLOUT|POLLERR。rcvbuf をこえれば捨てる。eth0、組あて、raw、ping はまだ
+- TCP の送るときの時刻 (inet.rs の tx_ts_sent と tx_ts_acked: Linux の tcp_tx_timestamp と tcp_ack_tstamp): 中どうし
+  の TCP と TCP6 で、送る印 (付帯データの SO_TIMESTAMPING も) のある sendmsg の最後のバイトを lo に流したときに SCHED と
+  SND (中身はそのバイトをふくむ segment の MAC の頭から、口は lo)、相手が受けたときに ACK (中身だけ、口なし)。
+  TCP_CORK でためたものは流したとき。OPT_ID の番号は最後のバイトの数えから、OPT_ID をつけたときの snd_una
+  (OPT_ID_TCP なら write_seq) を引いたもの。CLOSE と LISTEN の TCP に OPT_ID をつけると EINVAL。送りなおしの SCHED と
+  SND は出さない (Linux は送りなおすたびに出す)。eth0 の TCP (smoltcp) はまだ
 - TCP の受けるときの時刻 (Linux の tcp_update_recv_tstamps と tcp_recv_timestamp): 受ける人が SO_TIMESTAMP* か
   RX_SOFTWARE をたのんでいれば、受けたもの (inet.rs の Seg) に時刻をつけ、recvmsg は読んだものの最後の時刻を
   SO_TIMESTAMP* と SCM_TIMESTAMPING (読むときの印で: OPT_RX_FILTER も) で返す。MSG_PEEK でも、EOF (0 を返す) はなし。
@@ -397,6 +403,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
 | `test/ldiff.sh txtstamp` | 送るときの時刻 (UDP と UDP6 の lo: SCHED と SND、OPT_ID、TSONLY、OPT_CMSG、付帯データ、poll) | 248 行同じ |
 | `test/ldiff.sh tcptstamp` | TCP と TCP6 の受けるときの時刻 (SO_TIMESTAMP*、SCM_TIMESTAMPING、うけつぎ、MSG_PEEK、EOF、MSG_CTRUNC) | 80 行同じ |
+| `test/ldiff.sh tcptxts` | TCP と TCP6 の送るときの時刻 (SCHED、SND、ACK、OPT_ID と OPT_ID_TCP、TSONLY、OPT_CMSG と PKTINFO、TCP_CORK、付帯データ、OPT_ID の EINVAL) | 221 行同じ |
 | `test/ldiff.sh zerocopy` | MSG_ZEROCOPY の知らせ (UDP、UDP6、TCP、TCP6: 番号、まとまり、長さ 0、うけつぎ、時刻の知らせとまざる、sendmmsg) | 233 行同じ |
 | `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink と raw の ICMP / ICMPv6 と ping と TCP (lo) で動かす、UDP と TCP の SO_REUSEPORT の組からえらぶ | --root で 497 行、なしで 366 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
