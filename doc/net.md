@@ -243,6 +243,15 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   入った組あて (ff02::1 と solicited-node のほか) も eth0 で受ける (ip_check_mc_rcu と ipv6_chk_mcast_addr: 写しの
   smoltcp の set_host_groups)。hop-by-hop の頭がついたものは raw のソケットにその次の頭から渡す (raw6_local_deliver)。
   TTL / hop limit 0 の組あては外に出さず、折りかえしだけ。組あての TCP には RST を返さない
+- 口にむすぶ (sk_bound_dev_if): SO_BINDTODEVICE (名前は 15 バイトまで。空ならほどく。ない口は ENODEV)、
+  SO_BINDTOIFINDEX、scope id つきで bind か connect した IPv6 の link-local。むすびなおすには CAP_NET_RAW (でなければ
+  EPERM)。getsockopt は名前と NUL (16 バイトより短いと EINVAL)。AF_UNIX は読み書きだけ。むすんだソケットはその口から
+  来たものだけを受け、むすんでいないものより先にえらばれる (TCP の待つものと UDP)。ちがう口にむすんだもの同士はポートが
+  ぶつからない (SO_REUSEPORT の組は同じ口だけ)。自分あては、送る口か、あて先の番地を持つ口 (自分の eth0 の番地は eth0、
+  127/8 と ::1 は lo) から来たことにする (IP_PKTINFO の口)。lo にむすんでほかへ送ると lo で、eth0 にむすんで 127/8 や
+  ::1 へ送ると eth0 で捨てる (その口の数に入る)。IPv6 で lo にむすぶと ::1 のほかは ENETUNREACH。UDP の disconnect で
+  ほどける (TCP はそのまま)。IP_UNICAST_IF と IPV6_UNICAST_IF (口の番号は network byte order、長さは 4 だけ、ない口は
+  EADDRNOTAVAIL、むすんでいれば EINVAL)。IP_MULTICAST_IF と IPV6_MULTICAST_IF も、むすんだ口とちがえば EINVAL
 
 ### eth0 の IPv6 (段階 2c)
 
@@ -328,6 +337,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net rawloop` | raw のソケットが受けるもの、組あての折りかえし | 39 行同じ |
 | `test/ldiff.sh --root --net rawgrp` | raw のソケットが入った組あて、hop-by-hop つき、TTL 0 の組あて | 50 行同じ |
 | `test/ldiff.sh --net lomc` | lo の口へ送る組あて、IPV6_MULTICAST_IF、TTL / hop limit 0 が外に出るか | 114 行同じ |
+| `test/ldiff.sh --root --net bindif` | SO_BINDTODEVICE、*_UNICAST_IF、口でしぼる受けと送り | 164 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

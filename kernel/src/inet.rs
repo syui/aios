@@ -257,8 +257,10 @@ pub struct Inet {
     hops6: i32,
     mc_hops6: i32,
     mc_loop6: bool,
-    /// IPV6_MULTICAST_IF (np->mcast_oif): 口を決めていない組あてを送る口 (0 は道のとおり)
+    /// IPV6_MULTICAST_IF (np->mcast_oif): 口を決めていない組あてを送る口 (0 は道のとおり)。uc_oif6 は IPV6_UNICAST_IF
+    /// (np->ucast_oif: 口を決めていないユニキャストのもの)
     mc_oif6: i32,
+    uc_oif6: i32,
     /// 入っている IPv6 のマルチキャストの組 (np->ipv6_mc_list: 新しいものが先)。mc_all6 は IPV6_MULTICAST_ALL
     /// (入っていない組あてのものも受ける)
     mc6: Vec<Mc6>,
@@ -354,9 +356,13 @@ pub struct Inet {
     mc_all: bool,
     /// 入っている IPv4 のマルチキャストの組 (inet->mc_list: 新しいものが先)
     mc4: Vec<Mc4>,
-    /// IP_MULTICAST_IF (inet->mc_index と mc_addr): マルチキャストを送る口と送り元
+    /// IP_MULTICAST_IF (inet->mc_index と mc_addr): マルチキャストを送る口と送り元。uc_index は IP_UNICAST_IF
     mc_index: i32,
     mc_addr: u32,
+    uc_index: i32,
+    /// むすんだ口 (sk_bound_dev_if: SO_BINDTODEVICE、SO_BINDTOIFINDEX、IPv6 の link-local の scope id で bind か
+    /// connect したもの)。0 はむすんでいない。その口から来たものだけを受け、その口から送る
+    dev_if: i32,
     recverr: bool,
     pktinfo: bool,
     recvtos: bool,
@@ -564,6 +570,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         mc_hops6: 1,
         mc_loop6: true,
         mc_oif6: 0,
+        uc_oif6: 0,
         mc6: Vec::new(),
         mc_all6: true,
         srcprefs: 0,
@@ -638,6 +645,8 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         mc4: Vec::new(),
         mc_index: 0,
         mc_addr: 0,
+        uc_index: 0,
+        dev_if: 0,
         recverr: false,
         pktinfo: false,
         recvtos: false,
@@ -787,6 +796,71 @@ fn route(netns: u64, daddr: u32, saddr: u32) -> Result<(u32, u32, bool), i64> {
     }
     // 送り元は道の prefsrc (netlink で足した番地があれば、あて先の網のもの)
     Ok((daddr, if saddr != 0 { saddr } else { net::src4(daddr) }, false))
+}
+
+/// 口を決めた道 (flowi4_oif / flowi6_oif) が、ふつうの道とどうちがうか
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    /// ふつうの道 (口を決めていないか、決めた口がふつうの道と同じ)
+    Normal,
+    /// 自分あてで、受けた口はこれ (Linux の rt_iif: 決めた口)
+    Local(i32),
+    /// その口に出して、だれも受けない (lo へ自分のでない番地: ip_rcv が捨てる。eth0 へ 127.0.0.0/8 や ::1: local の
+    /// 道の口 lo と合わないので、ふつうの道で外へ出る)
+    Drop(i32),
+}
+
+/// 口を決めずに自分あてに送ったものを受ける口 (Linux の rt_iif: その番地の local の道の口。eth0 の番地は eth0、
+/// ほかは lo)
+fn iif4(netns: u64, daddr: u32) -> i32 {
+    if netns == 0 && net::is_eth_addr(daddr) { crate::netlink::ETH_INDEX } else { crate::netlink::LO_INDEX }
+}
+
+/// IPv6 のもの (::1 は lo、ほかの自分の番地は eth0 のもの)
+fn iif6(netns: u64, daddr: u128) -> i32 {
+    if netns == 0 && daddr != LOOPBACK6 { crate::netlink::ETH_INDEX } else { crate::netlink::LO_INDEX }
+}
+
+/// IPv4 のユニキャストを、決めた口から (ip_route_output_key_hash_rcu): ない口は ENODEV。lo からは自分の番地
+/// (127.0.0.0/8 と eth0 のもの) が自分あて、ほかは lo に出して捨てる (道がなくても、口のつながりにいるとみなす)。
+/// eth0 からは eth0 の番地が自分あて (受けた口は eth0)、127.0.0.0/8 は外へ出して捨てる
+fn via4(netns: u64, daddr: u32, oif: i32) -> Result<Via, i64> {
+    if oif == 0 {
+        return Ok(Via::Normal);
+    }
+    if !crate::netlink::dev_exists(netns, oif) {
+        return Err(-ENODEV);
+    }
+    let lo = oif == crate::netlink::LO_INDEX;
+    let loopback = daddr >> 24 == 127;
+    Ok(if daddr == 0 || (is_local(daddr, netns) && (lo || !loopback)) {
+        Via::Local(oif)
+    } else if lo || loopback {
+        Via::Drop(oif)
+    } else {
+        Via::Normal
+    })
+}
+
+/// IPv6 を決めた口から (ip6_route_output の RT6_LOOKUP_F_IFACE): lo からは ::1 だけ (ほかは ENETUNREACH: eth0 の
+/// 番地も lo の道にない)。eth0 からは eth0 の番地が自分あて、::1 は外へ出して捨てる。ほかの口は ENETUNREACH
+fn via6(netns: u64, daddr: u128, oif: i32) -> Result<Via, i64> {
+    if oif == 0 {
+        return Ok(Via::Normal);
+    }
+    if oif == crate::netlink::LO_INDEX {
+        return if daddr == LOOPBACK6 { Ok(Via::Local(oif)) } else { Err(-ENETUNREACH) };
+    }
+    if oif != crate::netlink::ETH_INDEX || netns != 0 {
+        return Err(-ENETUNREACH);
+    }
+    Ok(if daddr == LOOPBACK6 {
+        Via::Drop(oif)
+    } else if is_local6(daddr, netns) {
+        Via::Local(oif)
+    } else {
+        Via::Normal
+    })
 }
 
 /// sockaddr_in (16 バイト)
@@ -1001,10 +1075,27 @@ struct Me {
     reuse: bool,
     reuseport: bool,
     uid: u32,
+    dev_if: i32,
 }
 
 fn me_of(s: &Inet) -> Me {
-    Me { tcp: s.tcp, net: s.net, rcv_saddr: s.rcv_saddr, family: s.family, rcv6: s.rcv6, v6only: s.v6only, reuse: s.reuse, reuseport: s.reuseport, uid: s.uid }
+    Me {
+        tcp: s.tcp,
+        net: s.net,
+        rcv_saddr: s.rcv_saddr,
+        family: s.family,
+        rcv6: s.rcv6,
+        v6only: s.v6only,
+        reuse: s.reuse,
+        reuseport: s.reuseport,
+        uid: s.uid,
+        dev_if: s.dev_if,
+    }
+}
+
+/// むすんだ口が重なるか (どちらかがむすんでいないか、同じ口: inet_bind_conflict と udp_lib_lport_inuse)
+fn dev_overlap(me: &Me, o: &Inet) -> bool {
+    me.dev_if == 0 || o.dev_if == 0 || me.dev_if == o.dev_if
 }
 
 /// IPv6 の番地の種類 (ipv6_addr_type のうち bind に要るもの)
@@ -1049,9 +1140,9 @@ fn addr_overlap(me: &Me, o: &Inet) -> bool {
 }
 
 /// UDP の SO_REUSEPORT どうしで、同じ組に入れるほどそろっているか (Linux 7.4-rc5 の udp_sk_reuseport_match: family、
-/// IPV6_V6ONLY、SO_REUSEADDR、番地 (ワイルドカードでなく、そのもの) が同じ。aios は SO_BINDTODEVICE をもたない)
+/// IPV6_V6ONLY、SO_REUSEADDR、むすんだ口、番地 (ワイルドカードでなく、そのもの) が同じ)
 fn reuseport_match(me: &Me, o: &Inet) -> bool {
-    if me.family != o.family || me.v6only != o.v6only || me.reuse != o.reuse {
+    if me.family != o.family || me.v6only != o.v6only || me.reuse != o.reuse || me.dev_if != o.dev_if {
         return false;
     }
     if me.family != AF_INET6 {
@@ -1075,7 +1166,7 @@ fn conflicts(me: &Me, u: &InetRef, port: u16) -> bool {
     if me.tcp {
         return list.iter().filter(|o| !Rc::ptr_eq(o, u)).any(|o| {
             let o = o.borrow();
-            if !addr_overlap(me, &o) {
+            if !addr_overlap(me, &o) || !dev_overlap(me, &o) {
                 return false;
             }
             if me.reuse && o.reuse && o.state != St::Listen {
@@ -1086,7 +1177,7 @@ fn conflicts(me: &Me, u: &InetRef, port: u16) -> bool {
     }
     for o in list.iter().rev().filter(|o| !Rc::ptr_eq(o, u)) {
         let o = o.borrow();
-        if (!o.reuse || !me.reuse) && addr_overlap(me, &o) {
+        if (!o.reuse || !me.reuse) && dev_overlap(me, &o) && addr_overlap(me, &o) {
             if o.reuseport && me.reuseport && o.uid == me.uid {
                 if reuseport_match(me, &o) {
                     return false;
@@ -1251,11 +1342,16 @@ fn bind6(u: &InetRef, a: &[u8]) -> R {
         v4
     } else if native {
         if v6_needs_scope(addr) {
-            // 口 (scope id) がなければ EINVAL。口があっても、aios の口には link-local の番地がない
-            if scope == 0 {
+            // scope id があればその口にむすぶ (むすんでいたものも変える)。むすんだ口がなければ EINVAL、ない口は
+            // ENODEV。口があっても、aios の口には link-local の番地がない
+            if scope != 0 {
+                u.borrow_mut().dev_if = scope as i32;
+            }
+            let d = u.borrow().dev_if;
+            if d == 0 {
                 return Err(crate::why::inval());
             }
-            if !crate::netlink::links().iter().any(|l| l.index as u32 == scope) {
+            if !crate::netlink::dev_exists(netns, d) {
                 return Err(-ENODEV);
             }
         }
@@ -1422,9 +1518,9 @@ fn tuple_used(u: &InetRef, saddr: u32, sport: u16, daddr: u32, dport: u16) -> bo
     false
 }
 
-/// listen しているもの (Linux の __inet_lookup_listener: そのアドレスのものを先に、なければ 0.0.0.0 のもの。
-/// 同じなら新しいもの)
-fn lookup_listener(netns: u64, daddr: u32, dport: u16) -> Option<InetRef> {
+/// listen しているもの (Linux の __inet_lookup_listener: そのアドレスのものを先に、なければ 0.0.0.0 のもの。むすんだ
+/// 口は受けた口と同じものだけで、むすんだものを先に。同じなら新しいもの)
+fn lookup_listener(netns: u64, daddr: u32, dport: u16, dif: i32) -> Option<InetRef> {
     let k = (netns, dport);
     let v = listeners().get_mut(&k)?;
     // listen をやめたもの、ポートを持ちなおしたものは掃く
@@ -1442,26 +1538,36 @@ fn lookup_listener(netns: u64, daddr: u32, dport: u16) -> Option<InetRef> {
     let pick = |exact: bool| {
         let ok = |o: &&InetRef| {
             let o = o.borrow();
-            !o.v6only && if exact { o.rcv_saddr == daddr } else { o.rcv_saddr == 0 }
+            !o.v6only && (o.dev_if == 0 || o.dev_if == dif) && if exact { o.rcv_saddr == daddr } else { o.rcv_saddr == 0 }
         };
         let v: Vec<&InetRef> = list.iter().rev().filter(ok).collect();
-        v.iter().find(|o| o.borrow().family == AF_INET).or(v.first()).map(|o| (*o).clone())
+        let score = |o: &InetRef| {
+            let o = o.borrow();
+            (o.dev_if != 0) as u8 * 2 + (o.family == AF_INET) as u8
+        };
+        let best = v.iter().map(|o| score(o)).max()?;
+        v.into_iter().find(|o| score(o) == best).cloned()
     };
     pick(true).or_else(|| pick(false))
 }
 
 /// IPv6 のあて先に listen しているもの (inet6_lookup_listener: AF_INET6 だけ、その番地のものを先に、なければ ::)
-fn lookup_listener6(netns: u64, daddr: u128, dport: u16) -> Option<InetRef> {
+fn lookup_listener6(netns: u64, daddr: u128, dport: u16, dif: i32) -> Option<InetRef> {
     let k = (netns, dport);
     let v = listeners().get(&k)?;
     let list: Vec<InetRef> = v
         .iter()
-        .filter_map(|(&q, w)| w.upgrade().filter(|o| {
-            let o = o.borrow();
-            o.state == St::Listen && o.hashed && o.pseq == q && o.num == dport && o.family == AF_INET6
-        }))
+        .filter_map(|(&q, w)| {
+            w.upgrade().filter(|o| {
+                let o = o.borrow();
+                o.state == St::Listen && o.hashed && o.pseq == q && o.num == dport && o.family == AF_INET6 && (o.dev_if == 0 || o.dev_if == dif)
+            })
+        })
         .collect();
-    let pick = |want: u128| list.iter().rev().find(|o| o.borrow().rcv6 == want).cloned();
+    let pick = |want: u128| {
+        let v: Vec<&InetRef> = list.iter().rev().filter(|o| o.borrow().rcv6 == want).collect();
+        v.iter().find(|o| o.borrow().dev_if != 0).or(v.first()).map(|o| (*o).clone())
+    };
     pick(daddr).or_else(|| pick(0))
 }
 
@@ -1510,9 +1616,22 @@ fn adv_mss6(user_mss: i32) -> i32 {
 /// 中か (ファイアウォールが落としたわけを、そのシステムコールに残す。tick のやりなおしでは残さない)
 fn syn(u: &InetRef, in_call: bool) {
     let _p = crate::prof::span("inet:syn");
-    let (netns, saddr, sport, daddr, dport, my_mss, my_ttl, v6, saddr6, daddr6) = {
+    let (netns, saddr, sport, daddr, dport, my_mss, my_ttl, v6, saddr6, daddr6, oif) = {
         let s = u.borrow();
-        (s.net, s.saddr, s.num, s.daddr, s.dport, s.user_mss, if s.uc_ttl < 0 { 64 } else { s.uc_ttl }, s.v6, s.saddr6, s.daddr6)
+        (s.net, s.saddr, s.num, s.daddr, s.dport, s.user_mss, if s.uc_ttl < 0 { 64 } else { s.uc_ttl }, s.v6, s.saddr6, s.daddr6, s.dev_if)
+    };
+    // むすんだ口から: だれも受けない口へ出したものは、届かなかった SYN と同じ。受けた口はむすんだ口か、番地の口
+    let via = if v6 { via6(netns, daddr6, oif) } else { via4(netns, daddr, oif) }.unwrap_or(Via::Normal);
+    if let Via::Drop(_) = via {
+        if u.borrow().state == St::SynSent {
+            syn_lost(u);
+        }
+        return;
+    }
+    let dif = match via {
+        Via::Local(i) => i,
+        _ if v6 => iif6(netns, daddr6),
+        _ => iif4(netns, daddr),
     };
     // IPv6 のループバックの MSS と窓
     let (adv, half_client) = if v6 { (adv_mss6 as fn(i32) -> i32, HALF_WND_CLIENT6) } else { (adv_mss as fn(i32) -> i32, HALF_WND_CLIENT) };
@@ -1541,7 +1660,7 @@ fn syn(u: &InetRef, in_call: bool) {
         wake_async(u, crate::fasync::POLL_OUT);
         return;
     }
-    let found = if v6 { lookup_listener6(netns, daddr6, dport) } else { lookup_listener(netns, daddr, dport) };
+    let found = if v6 { lookup_listener6(netns, daddr6, dport, dif) } else { lookup_listener(netns, daddr, dport, dif) };
     let Some(l) = found else {
         // だれもいない: カーネルが返す RST (tcp_v4_send_reset) も決まりを通る。落ちれば SYN をやりなおす
         if fw && !fw_tcp(None, back, dport, sport, crate::nfhook::RST | crate::nfhook::ACK, 0, isn.wrapping_add(1), 0, false) {
@@ -1952,7 +2071,7 @@ pub fn icmp_error(r: &[u8]) {
             }
         }
         17 => {
-            if let Some(u) = udp_lookup(0, da, dp, sa, sp)
+            if let Some(u) = udp_lookup(0, da, dp, sa, sp, None)
                 && u.try_borrow_mut().is_ok()
             {
                 icmp_err_udp(&u, &inner[ihl + 8..], da, dp, sa, code, offender, crate::netlink::ETH_INDEX as u32);
@@ -2053,7 +2172,12 @@ fn tcp_v4_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     if is_multicast(daddr) || is_broadcast(daddr) {
         return Err(-ENETUNREACH);
     }
-    let (daddr, src, local) = route(netns, daddr, saddr0)?;
+    // むすんだ口から (だれも受けない口へ出すものは、自分あてと同じく syn が届かなかったことにする)
+    let via = via4(netns, daddr, u.borrow().dev_if)?;
+    let (daddr, src, local) = match via {
+        Via::Drop(_) => (daddr, if saddr0 != 0 { saddr0 } else { eth() }, true),
+        _ => route(netns, daddr, saddr0)?,
+    };
     {
         let mut s = u.borrow_mut();
         if s.saddr == 0 {
@@ -2125,8 +2249,18 @@ fn tcp_v6_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     if v6_multicast(daddr) {
         return Err(-ENETUNREACH);
     }
-    if v6_needs_scope(daddr) && scope == 0 {
-        return Err(crate::why::inval());
+    // link-local は scope id の口にむすぶ (むすんだ口とちがえば EINVAL)。口がなければ EINVAL
+    if v6_needs_scope(daddr) {
+        let d = u.borrow().dev_if;
+        if scope != 0 {
+            if d != 0 && d as u32 != scope {
+                return Err(crate::why::inval());
+            }
+            u.borrow_mut().dev_if = scope as i32;
+        }
+        if u.borrow().dev_if == 0 {
+            return Err(crate::why::inval());
+        }
     }
     if is_mapped(daddr) {
         if v6only {
@@ -2142,8 +2276,12 @@ fn tcp_v6_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     if is_mapped(rcv6) {
         return Err(-EAFNOSUPPORT);
     }
-    let (netns, prefs) = (u.borrow().net, u.borrow().srcprefs);
-    let (daddr, src, local) = route6(netns, daddr, rcv6, scope, prefs)?;
+    let (netns, prefs, oif) = (u.borrow().net, u.borrow().srcprefs, u.borrow().dev_if);
+    let via = via6(netns, daddr, oif)?;
+    let (daddr, src, local) = match via {
+        Via::Drop(_) => (daddr, rcv6, true),
+        _ => route6(netns, daddr, rcv6, oif as u32, prefs)?,
+    };
     {
         let mut s = u.borrow_mut();
         if s.rcv6 == 0 {
@@ -3326,7 +3464,7 @@ fn udp_truesize(len: usize) -> usize {
 
 /// 届け先 (Linux の __udp4_lib_lookup: そのアドレスに bind したものを先に、なければ 0.0.0.0 のもの。connect した
 /// ものは相手が同じときだけ。点の多いもの、同じなら新しいもの)
-fn udp_lookup(netns: u64, saddr: u32, sport: u16, daddr: u32, dport: u16) -> Option<InetRef> {
+fn udp_lookup(netns: u64, saddr: u32, sport: u16, daddr: u32, dport: u16, dif: Option<i32>) -> Option<InetRef> {
     let v = ports().get(&(netns, false, dport))?;
     let score = |o: &Inet, want: u32| -> i32 {
         // v6only の AF_INET6 は IPv4 を受けない
@@ -3334,6 +3472,13 @@ fn udp_lookup(netns: u64, saddr: u32, sport: u16, daddr: u32, dport: u16) -> Opt
             return -1;
         }
         let mut sc = 2;
+        // むすんだ口は受けた口と同じものだけ (udp_sk_bound_dev_eq)。むすんだものを先に
+        if let Some(d) = dif.filter(|_| o.dev_if != 0) {
+            if o.dev_if != d {
+                return -1;
+            }
+            sc += 4;
+        }
         if o.daddr != 0 {
             if o.daddr != saddr {
                 return -1;
@@ -3365,13 +3510,19 @@ fn udp_lookup(netns: u64, saddr: u32, sport: u16, daddr: u32, dport: u16) -> Opt
 
 /// IPv6 のあて先の UDP (udp6_lib_lookup の compute_score: AF_INET6 だけ、その番地のものを先に、なければ ::。
 /// connect したものは相手が合うこと)
-fn udp_lookup6(netns: u64, saddr: u128, sport: u16, daddr: u128, dport: u16) -> Option<InetRef> {
+fn udp_lookup6(netns: u64, saddr: u128, sport: u16, daddr: u128, dport: u16, dif: Option<i32>) -> Option<InetRef> {
     let v = ports().get(&(netns, false, dport))?;
     let score = |o: &Inet, want: u128| -> i32 {
         if o.family != AF_INET6 || o.rcv6 != want {
             return -1;
         }
         let mut sc = 2;
+        if let Some(d) = dif.filter(|_| o.dev_if != 0) {
+            if o.dev_if != d {
+                return -1;
+            }
+            sc += 4;
+        }
         if o.dport != 0 {
             if o.dport != sport {
                 return -1;
@@ -3456,17 +3607,48 @@ fn udp6_connect(u: &InetRef, a: &[u8]) -> R {
         }
         return v4(u, &sockaddr(daddr as u32, port));
     }
-    // ip6_datagram_connect: scope id は scope のいる番地のときだけ、組あてで口がなければ IPV6_MULTICAST_IF
-    let scope = if v6_needs_scope(daddr) { scope } else { 0 };
-    let scope = if scope == 0 && v6_multicast(daddr) { u.borrow().mc_oif6 as u32 } else { scope };
-    if v6_needs_scope(daddr) && scope == 0 {
-        return Err(crate::why::inval());
+    // ip6_datagram_connect: scope のいる番地は scope id の口にむすぶ (むすんだ口とちがえば EINVAL)、なければ組あては
+    // IPV6_MULTICAST_IF の口に。口がなければ EINVAL。道がなければ、むすんだ口はもとにもどす
+    let old_dev = u.borrow().dev_if;
+    if v6_needs_scope(daddr) {
+        if scope != 0 {
+            if old_dev != 0 && old_dev as u32 != scope {
+                return Err(crate::why::inval());
+            }
+            u.borrow_mut().dev_if = scope as i32;
+        }
+        if u.borrow().dev_if == 0 && v6_multicast(daddr) {
+            let m = u.borrow().mc_oif6;
+            u.borrow_mut().dev_if = m;
+        }
+        if u.borrow().dev_if == 0 {
+            return Err(crate::why::inval());
+        }
     }
     if is_mapped(rcv6) {
+        u.borrow_mut().dev_if = old_dev;
         return Err(-EAFNOSUPPORT);
     }
-    let (netns, prefs) = (u.borrow().net, u.borrow().srcprefs);
-    let (daddr, src, _) = route6(netns, daddr, rcv6, scope, prefs)?;
+    let (netns, prefs, oif) = {
+        let s = u.borrow();
+        let oif = match s.dev_if {
+            0 if v6_multicast(daddr) => s.mc_oif6,
+            0 => s.uc_oif6,
+            d => d,
+        };
+        (s.net, s.srcprefs, oif)
+    };
+    let routed = via6(netns, daddr, oif).and_then(|v| match v {
+        Via::Drop(_) => Ok((daddr, rcv6, false)),
+        _ => route6(netns, daddr, rcv6, oif as u32, prefs),
+    });
+    let (daddr, src, _) = match routed {
+        Ok(r) => r,
+        Err(e) => {
+            u.borrow_mut().dev_if = old_dev;
+            return Err(e);
+        }
+    };
     let mut s = u.borrow_mut();
     s.daddr6 = daddr;
     s.dport = port;
@@ -3502,11 +3684,13 @@ fn udp_connect4(u: &InetRef, a: &[u8]) -> R {
     if fam != AF_INET {
         return Err(-EAFNOSUPPORT);
     }
-    let (netns, saddr0, bcast) = {
+    let (netns, saddr0, bcast, oif) = {
         let s = u.borrow();
-        (s.net, s.saddr, s.broadcast)
+        (s.net, s.saddr, s.broadcast, if s.dev_if != 0 { s.dev_if } else { s.uc_index })
     };
     let (daddr, src) = if is_multicast(addr) {
+        (addr, if saddr0 != 0 { saddr0 } else { eth() })
+    } else if let Via::Drop(_) = via4(netns, addr, oif)? {
         (addr, if saddr0 != 0 { saddr0 } else { eth() })
     } else {
         let (d, s, _) = route(netns, addr, saddr0)?;
@@ -3528,7 +3712,7 @@ fn udp_connect4(u: &InetRef, a: &[u8]) -> R {
     Ok(0)
 }
 
-/// 相手を外す (Linux の __udp_disconnect: bind で決めていないアドレスとポートも手放す)
+/// 相手を外す (Linux の __udp_disconnect: むすんだ口と、bind で決めていないアドレスとポートも手放す)
 fn udp_disconnect(u: &InetRef) {
     let unhash = {
         let mut s = u.borrow_mut();
@@ -3536,6 +3720,7 @@ fn udp_disconnect(u: &InetRef) {
         s.daddr = 0;
         s.dport = 0;
         s.daddr6 = 0;
+        s.dev_if = 0;
         if !s.lock_addr {
             reset_saddr(&mut s);
         }
@@ -3545,6 +3730,8 @@ fn udp_disconnect(u: &InetRef) {
         put_port(u);
         ext_close(u);
         u.borrow_mut().sport = 0;
+    } else {
+        ext_rebind(u);
     }
 }
 
@@ -3940,7 +4127,7 @@ fn mc4_close(u: &InetRef) {
 fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: Option<u8>, tos: Option<u8>, fw: bool) -> Result<(), i64> {
     let (sport, my_tos, lp, mttl, oif) = {
         let s = u.borrow();
-        (s.sport, s.tos, s.mc_loop, s.mc_ttl, s.mc_index)
+        (s.sport, s.tos, s.mc_loop, s.mc_ttl, if s.dev_if != 0 { s.dev_if } else { s.mc_index })
     };
     let t = ttl.unwrap_or(mttl);
     let tos = tos.unwrap_or(my_tos);
@@ -3981,6 +4168,7 @@ fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, da
             let want = !x.tcp
                 && !x.dead
                 && !(x.family == AF_INET6 && x.v6only)
+                && (x.dev_if == 0 || x.dev_if == ifindex)
                 && (x.rcv_saddr == 0 || x.rcv_saddr == dst)
                 && (x.dport == 0 || x.dport == sport)
                 && (x.daddr == 0 || x.daddr == src)
@@ -4045,6 +4233,7 @@ fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, 
             let want = x.family == AF_INET6
                 && !x.tcp
                 && !x.dead
+                && (x.dev_if == 0 || x.dev_if == ifindex)
                 && (x.rcv6 == 0 || x.rcv6 == dst)
                 && (x.dport == 0 || x.dport == sport)
                 && (x.daddr6 == 0 || x.daddr6 == src)
@@ -4215,11 +4404,22 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     }
     let netns = u.borrow().net;
     let prefs = u.borrow().srcprefs;
-    // 口を決めていない組あては IPV6_MULTICAST_IF の口へ (udpv6_sendmsg の np->mcast_oif)
-    if scope == 0 && v6_multicast(daddr) {
-        scope = u.borrow().mc_oif6 as u32;
+    // 口: scope id、なければむすんだ口、なければ組あては IPV6_MULTICAST_IF、ほかは IPV6_UNICAST_IF (udpv6_sendmsg の
+    // np->mcast_oif と np->ucast_oif)
+    if scope == 0 {
+        let s = u.borrow();
+        scope = match s.dev_if {
+            0 if v6_multicast(daddr) => s.mc_oif6,
+            0 => s.uc_oif6,
+            d => d,
+        } as u32;
     }
-    let (daddr, src6, local) = route6(netns, daddr, if rcv6 != 0 { rcv6 } else { saddr6 }, scope, prefs)?;
+    let src0 = if rcv6 != 0 { rcv6 } else { saddr6 };
+    let via = via6(netns, daddr, scope as i32)?;
+    let (daddr, src6, local) = match via {
+        Via::Drop(_) => (daddr, src0, false),
+        _ => route6(netns, daddr, src0, scope, prefs)?,
+    };
     let (limit, chunk) = udp6_mtu_check(u, len, daddr, dport, local, cmsg_df)?;
     autobind(u)?;
     let e = take_err(u);
@@ -4230,6 +4430,10 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         return Err(-EPIPE);
     }
     let data = take(src, 0, len)?;
+    if let Via::Drop(dev) = via {
+        net::drop_sent(dev == crate::netlink::LO_INDEX, 62 + data.len());
+        return Ok(len as i64);
+    }
     let (netns, sport, hops, tclass, sk, prio) = {
         let s = u.borrow();
         (s.net, s.sport, if s.hops6 < 0 { 64 } else { s.hops6 as u8 }, s.tclass as u8, (s.uid, s.gid), s.priority)
@@ -4295,7 +4499,8 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         ext_udp_send6(u, &data, src6, daddr, dport, if hops < 0 { None } else { Some(hops as u8) })?;
         return Ok(len as i64);
     }
-    match udp_lookup6(netns, src6, sport, daddr, dport) {
+    let iif = if let Via::Local(i) = via { i } else { iif6(netns, daddr) };
+    match udp_lookup6(netns, src6, sport, daddr, dport, Some(iif)) {
         Some(r) => {
             let ts = udp_truesize(data.len());
             let ok = {
@@ -4303,7 +4508,7 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
                 if !full {
                     x.rmem += ts;
-                    x.dq.push_back(Dgram { data, from: (LOOPBACK4_IPV6, sport), to: LOOPBACK4_IPV6, v6: Some((src6, daddr)), tos: tclass, ttl: hops, truesize: ts, ifindex: 1 });
+                    x.dq.push_back(Dgram { data, from: (LOOPBACK4_IPV6, sport), to: LOOPBACK4_IPV6, v6: Some((src6, daddr)), tos: tclass, ttl: hops, truesize: ts, ifindex: iif as u32 });
                 }
                 !full
             };
@@ -4417,10 +4622,12 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         let (ttl, tos) = sock_cmsg_check(ctl, false)?;
         (d, p, ttl, tos)
     };
-    let (netns, saddr0, bcast) = {
+    let (netns, saddr0, bcast, oif) = {
         let s = u.borrow();
-        (s.net, s.saddr, s.broadcast)
+        (s.net, s.saddr, s.broadcast, if s.dev_if != 0 { s.dev_if } else { s.uc_index })
     };
+    // ユニキャストは決めた口から (むすんだ口、なければ IP_UNICAST_IF)
+    let mut via = Via::Normal;
     let (daddr, saddr, local) = if is_multicast(daddr) || daddr == u32::MAX {
         if !bcast && daddr == u32::MAX {
             return Err(-EACCES);
@@ -4435,7 +4642,11 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         };
         (daddr, src, false)
     } else {
-        route(netns, daddr, saddr0)?
+        via = via4(netns, daddr, oif)?;
+        match via {
+            Via::Drop(_) => (daddr, if saddr0 != 0 { saddr0 } else { eth() }, false),
+            _ => route(netns, daddr, saddr0)?,
+        }
     };
     if is_broadcast(daddr) && !bcast {
         return Err(-EACCES);
@@ -4478,6 +4689,10 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         }
         None => data,
     };
+    if let Via::Drop(dev) = via {
+        net::drop_sent(dev == crate::netlink::LO_INDEX, 42 + data.len());
+        return Ok(len as i64);
+    }
     let fw = netns == 0 && crate::nfhook::active();
     if netns == 0 && is_multicast(daddr) {
         return mc4_send(u, &data, saddr, daddr, dport, ttl, tos, fw).map(|_| len as i64);
@@ -4506,7 +4721,8 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     if fw && !fw_udp(u, saddr, sport, daddr, dport, &data, tos, ttl, true)? {
         return Ok(len as i64);
     }
-    match udp_lookup(netns, saddr, sport, daddr, dport) {
+    let iif = if let Via::Local(i) = via { i } else { iif4(netns, daddr) };
+    match udp_lookup(netns, saddr, sport, daddr, dport, Some(iif)) {
         Some(r) => {
             let ts = udp_truesize(data.len());
             let ok = {
@@ -4514,7 +4730,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
                 if !full {
                     x.rmem += ts;
-                    x.dq.push_back(Dgram { data, from: (saddr, sport), to: daddr, v6: None, tos, ttl, truesize: ts, ifindex: 1 });
+                    x.dq.push_back(Dgram { data, from: (saddr, sport), to: daddr, v6: None, tos, ttl, truesize: ts, ifindex: iif as u32 });
                     true
                 } else {
                     false
@@ -5128,6 +5344,8 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 14 => int(0),
                 15 => int(s.reuseport as i64),
                 16 => return Err(-EOPNOTSUPP),
+                // SO_BINDTODEVICE と SO_BINDTOIFINDEX
+                25 | 62 => return crate::netlink::bind_dev_get(s.net, s.dev_if, opt, len),
                 // SO_PASSPIDFD、SO_PASSPIDFD_THREAD、SO_PEERPIDFD_THREAD は AF_UNIX だけ。SO_PEERPIDFD は相手の pid がない
                 // (Linux 7.4 の sk_getsockopt)。入れ物が 4 より短ければ先に EINVAL (7.4-rc5 の sk_getsockopt_peerpidfd)
                 76 | 86 | 87 => return Err(-EOPNOTSUPP),
@@ -5201,6 +5419,8 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
             let val: i32 = match opt {
                 1 => s.tos as i32,
                 2 => if s.uc_ttl < 0 { 64 } else { s.uc_ttl },
+                // IP_UNICAST_IF (網の順)
+                50 => i32::from_le_bytes((s.uc_index as u32).to_be_bytes()),
                 3 => 0,
                 8 => s.pktinfo as i32,
                 10 => s.pmtudisc as i32,
@@ -5356,8 +5576,8 @@ fn ipv6_get(u: &InetRef, opt: i32) -> Result<Vec<u8>, i64> {
             }) | if p & 4 != 0 { 4 } else { 0x400 }
         }
         17 => s.mc_oif6 as i64,
-        // IPV6_UNICAST_IF
-        76 => 0,
+        // IPV6_UNICAST_IF (網の順)
+        76 => i32::from_le_bytes((s.uc_oif6 as u32).to_be_bytes()) as i64,
         // IPV6_TCLASS、IPV6_RECVPKTINFO、IPV6_RECVHOPLIMIT、IPV6_RECVTCLASS、IPV6_MTU_DISCOVER、IPV6_RECVERR
         67 => s.tclass as i64,
         49 => s.rx_pktinfo6 as i64,
@@ -5476,11 +5696,31 @@ fn ipv6_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
                 return Err(-ENOPROTOOPT);
             }
             let v = int()?;
-            let lo = crate::netlink::LO_INDEX;
-            if v != 0 && v != lo && !(s.net == 0 && crate::netlink::links().iter().any(|l| l.index == v)) {
+            if v != 0 && !crate::netlink::dev_exists(s.net, v) {
                 return Err(-ENODEV);
             }
+            // むすんだ口とちがう口は EINVAL
+            if v != 0 && s.dev_if != 0 && s.dev_if != v {
+                return Err(crate::why::inval());
+            }
             s.mc_oif6 = v;
+        }
+        // IPV6_UNICAST_IF: 網の順の口の番号 (4 バイトだけ。0 はもとにもどす)。ない口は EADDRNOTAVAIL、口にむすんで
+        // いれば EINVAL
+        76 => {
+            if val.len() != 4 {
+                return Err(crate::why::inval());
+            }
+            let idx = u32::from_be_bytes(val[..4].try_into().unwrap()) as i32;
+            if idx != 0 {
+                if !crate::netlink::dev_exists(s.net, idx) {
+                    return Err(-EADDRNOTAVAIL);
+                }
+                if s.dev_if != 0 {
+                    return Err(crate::why::inval());
+                }
+            }
+            s.uc_oif6 = idx;
         }
         18 => {
             if s.tcp {
@@ -5575,6 +5815,17 @@ fn ipv6_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
 }
 
 fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
+    // SO_BINDTODEVICE (名前は 4 バイトより短くてもよい) と SO_BINDTOIFINDEX: 口が変われば smoltcp のソケットも
+    if opt == 25 || opt == 62 {
+        let (net, cur) = {
+            let s = u.borrow();
+            (s.net, s.dev_if)
+        };
+        let d = crate::netlink::bind_dev_set(net, cur, opt, val)?;
+        u.borrow_mut().dev_if = d;
+        ext_rebind(u);
+        return Ok(0);
+    }
     if val.len() < 4 {
         return Err(crate::why::inval());
     }
@@ -5777,8 +6028,32 @@ fn ip_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
         } else {
             (s.net == 0 && net::is_eth_addr(addr)).then_some(crate::netlink::ETH_INDEX)
         };
-        s.mc_index = dev.ok_or(-EADDRNOTAVAIL)?;
+        let dev = dev.ok_or(-EADDRNOTAVAIL)?;
+        // むすんだ口とちがう口は EINVAL
+        if s.dev_if != 0 && dev != s.dev_if {
+            return Err(crate::why::inval());
+        }
+        s.mc_index = dev;
         s.mc_addr = addr;
+        return Ok(0);
+    }
+    // IP_UNICAST_IF: 網の順の口の番号 (4 バイトだけ。0 はもとにもどす)。ない口は EADDRNOTAVAIL、口にむすんでいれば
+    // EINVAL
+    if opt == 50 {
+        if val.len() != 4 {
+            return Err(crate::why::inval());
+        }
+        let idx = u32::from_be_bytes(val[..4].try_into().unwrap()) as i32;
+        let mut s = u.borrow_mut();
+        if idx != 0 {
+            if !crate::netlink::dev_exists(s.net, idx) {
+                return Err(-EADDRNOTAVAIL);
+            }
+            if s.dev_if != 0 {
+                return Err(crate::why::inval());
+            }
+        }
+        s.uc_index = idx;
         return Ok(0);
     }
     let v: i32 = if val.len() >= 4 {
@@ -6281,7 +6556,7 @@ fn udp_sock(h: SocketHandle) -> &'static mut udp::Socket<'static> {
 /// 外から届きうるか (分けていない NET で、0.0.0.0 か eth0 のアドレスに bind したもの。IPv6 は :: か eth0 の IPv6 の
 /// 番地に bind したもの)
 fn reachable_from_outside(s: &Inet) -> bool {
-    if s.net != 0 || net::get().is_none() {
+    if s.net != 0 || net::get().is_none() || (s.dev_if != 0 && s.dev_if != crate::netlink::ETH_INDEX) {
         return false;
     }
     if s.v6 || (s.family == AF_INET6 && s.v6only) {
@@ -6478,6 +6753,29 @@ fn ext_close(u: &InetRef) {
     }
 }
 
+/// むすぶ口を変えた (Linux の sk_prot->rehash): 外から届くかが変われば、bind した UDP と listen しているものの
+/// smoltcp のソケットを作るか閉じる
+fn ext_rebind(u: &InetRef) {
+    let (tcp, listen, num, reach, has) = {
+        let s = u.borrow();
+        (s.tcp, s.state == St::Listen, s.num, reachable_from_outside(&s), if s.tcp { s.ext_listen.is_some() } else { s.ext.is_some() })
+    };
+    if num == 0 || (tcp && !listen) || reach == has {
+        return;
+    }
+    if reach {
+        if tcp { ext_listen(u) } else { ext_udp_bind(u) }
+        return;
+    }
+    let h = {
+        let mut s = u.borrow_mut();
+        if tcp { s.ext_listen.take() } else { s.ext.take() }
+    };
+    if let (Some(h), Some(n)) = (h, net::get()) {
+        n.sockets.remove(h);
+    }
+}
+
 /// UDP の外との口: bind したポートで smoltcp の UDP のソケットを
 fn ext_udp_bind(u: &InetRef) {
     let (ok, port, ttl) = {
@@ -6608,7 +6906,7 @@ pub fn icmp6_error(ip: &[u8]) {
         crate::addrconf::pmtu_update(dst, info);
     }
     if proto == 17 {
-        if let Some(u) = udp_lookup6(0, dst, dport, src, sport)
+        if let Some(u) = udp_lookup6(0, dst, dport, src, sport, None)
             && u.try_borrow_mut().is_ok()
         {
             let payload = inner.get(thoff + 8..).unwrap_or(&[]);

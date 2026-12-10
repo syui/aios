@@ -221,6 +221,8 @@ pub struct Unix {
     has_file: bool,
     /// 抽象名前空間を分ける NET (作ったときの)
     net: u64,
+    /// SO_BINDTODEVICE / SO_BINDTOIFINDEX でむすんだ口 (sk_bound_dev_if: AF_UNIX では使わず、読み書きだけ)
+    dev_if: i32,
     /// fstat に見せるもの (Linux の sockfs の inode: 番号、持ち主、許可 (fchmod で変わり、bind のファイルの許可に
     /// なる)、時刻 (作ったときから。utimensat で変わる))
     ino: u64,
@@ -434,6 +436,7 @@ fn new_sock(typ: u8) -> UnixRef {
         sndtimeo: 0,
         has_file: true,
         net: crate::ns::net().unwrap_or(0),
+        dev_if: 0,
         ino,
         uid: c.fsuid,
         gid: c.fsgid,
@@ -2448,6 +2451,9 @@ pub fn getsockopt(u: &UnixRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
         return Err(crate::why::inval());
     }
     let mut s = u.borrow_mut();
+    if opt == 25 || opt == 62 {
+        return crate::netlink::bind_dev_get(s.net, s.dev_if, opt, len);
+    }
     let int = |v: i64| (v as i32).to_le_bytes().to_vec();
     let mut v = match opt {
         SO_DEBUG => int(0),
@@ -2517,6 +2523,16 @@ pub fn getsockopt(u: &UnixRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
 pub fn setsockopt(u: &UnixRef, level: i32, opt: i32, val: &[u8]) -> R {
     if level != SOL_SOCKET {
         return Err(-EOPNOTSUPP);
+    }
+    // SO_BINDTODEVICE と SO_BINDTOIFINDEX (sk_setsockopt のもの: どのソケットでも)
+    if opt == 25 || opt == 62 {
+        let (net, cur) = {
+            let s = u.borrow();
+            (s.net, s.dev_if)
+        };
+        let d = crate::netlink::bind_dev_set(net, cur, opt, val)?;
+        u.borrow_mut().dev_if = d;
+        return Ok(0);
     }
     if val.len() < 4 {
         return Err(crate::why::inval());

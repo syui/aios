@@ -294,6 +294,15 @@ fn count(lo: bool, rx: bool, len: usize) {
     s[i + 1].fetch_add(1, Ordering::Relaxed);
 }
 
+/// むすんだ口から出して、だれも受けないもの (inet.rs): lo は出して受けたところで捨てる (自分の番地でない)、eth0 は
+/// 外へ出たことにする (127.0.0.0/8 や ::1 へ: ルーターが捨てる)
+pub fn drop_sent(lo: bool, len: usize) {
+    count(lo, false, len);
+    if lo {
+        count(true, true, len);
+    }
+}
+
 /// (受けたバイト, 受けたフレーム, 出したバイト, 出したフレーム) (/sys/class/net と /proc/net/dev)
 pub fn stats(lo: bool) -> [u64; 4] {
     let s = if lo { &LO_STATS } else { &ETH_STATS };

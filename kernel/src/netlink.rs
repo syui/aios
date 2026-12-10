@@ -891,6 +891,73 @@ pub fn links() -> Vec<Link> {
     v
 }
 
+/// その NET の口の名前 (netdev_get_name): 分けた NET の中は lo だけ
+pub fn dev_name(netns: u64, idx: i32) -> Option<&'static str> {
+    if idx == LO_INDEX {
+        return Some("lo");
+    }
+    if netns != 0 {
+        return None;
+    }
+    links().into_iter().find(|l| l.index == idx).map(|l| l.name)
+}
+
+/// その NET に口があるか (dev_get_by_index)
+pub fn dev_exists(netns: u64, idx: i32) -> bool {
+    dev_name(netns, idx).is_some()
+}
+
+/// SO_BINDTODEVICE (25) か SO_BINDTOIFINDEX (62) で口にむすぶ (sock_setbindtodevice と sock_bindtoindex_locked):
+/// 新しい口の番号を返す。名前は 15 バイトまでの NUL の前 (空なら 0: むすばない)、ない口は ENODEV。番号は 4 バイト
+/// から (短ければ EINVAL) で、ない口でもよい。むすんでいるものを変えるのは CAP_NET_RAW だけ (EPERM)、負の番号は EINVAL
+pub fn bind_dev_set(netns: u64, cur: i32, opt: i32, val: &[u8]) -> Result<i32, i64> {
+    let idx = if opt == 25 {
+        let n = &val[..val.len().min(15)];
+        let n = &n[..n.iter().position(|&c| c == 0).unwrap_or(n.len())];
+        if n.is_empty() {
+            0
+        } else {
+            let mut all = links();
+            if netns != 0 {
+                all.retain(|l| l.index == LO_INDEX);
+            }
+            all.iter().find(|l| l.name.as_bytes() == n).map(|l| l.index).ok_or(-ENODEV)?
+        }
+    } else {
+        if val.len() < 4 {
+            return Err(crate::why::inval());
+        }
+        i32::from_le_bytes(val[..4].try_into().unwrap())
+    };
+    if cur != 0 && !crate::cred::current().capable(crate::cred::CAP_NET_RAW) {
+        return Err(-EPERM);
+    }
+    if idx < 0 {
+        return Err(crate::why::inval());
+    }
+    Ok(idx)
+}
+
+/// SO_BINDTODEVICE (名前と NUL。むすんでいなければ 0 バイト。入れ物が 16 より短ければ EINVAL、口がもうなければ
+/// ENODEV: sock_getbindtodevice) か SO_BINDTOIFINDEX (番号) を読む
+pub fn bind_dev_get(netns: u64, cur: i32, opt: i32, len: i32) -> Result<Vec<u8>, i64> {
+    if opt != 25 {
+        let mut b = cur.to_le_bytes().to_vec();
+        b.truncate(len.clamp(0, 4) as usize);
+        return Ok(b);
+    }
+    if cur == 0 {
+        return Ok(Vec::new());
+    }
+    if len < 16 {
+        return Err(crate::why::inval());
+    }
+    let n = dev_name(netns, cur).ok_or(-ENODEV)?;
+    let mut b = n.as_bytes().to_vec();
+    b.push(0);
+    Ok(b)
+}
+
 /// eth0 のリンクが上がった・下がった (linkwatch の netif_state_change: RTNLGRP_LINK へ RTM_NEWLINK、ifi_change は 0)
 pub fn link_changed() {
     let Some(l) = links().into_iter().find(|l| l.index == ETH_INDEX) else { return };

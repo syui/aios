@@ -1862,7 +1862,8 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
             if level as i32 != 1 {
                 return Err(-EOPNOTSUPP);
             }
-            if len < 4 {
+            // SO_BINDTODEVICE の名前は短くてもよい
+            if len < 4 && opt != 25 {
                 return Err(crate::why::inval());
             }
             b.truncate(16);
