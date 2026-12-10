@@ -327,15 +327,16 @@ impl Socket {
                 let sum = inet_checksum(&pkt[..20]);
                 pkt[10..12].copy_from_slice(&sum.to_be_bytes());
                 pkt[20..].copy_from_slice(buf);
-                // TTL 0 の組あては外に出さない (ip_mc_output: 折りかえしだけ)
-                if !mc || pkt[8] != 0 {
-                    raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
-                }
-                // ip_mc_output: IP_MULTICAST_LOOP で、eth0 がその組のその送り元を受けるなら (IGMP は入っていれば:
-                // ip_check_mc_rcu) 自分にも。IGMP は igmp.rs が読み、raw のソケットは net.rs の mc_loop から
+                // ip_mc_output (eth0 がその組のその送り元を受けるとき: ip_check_mc_rcu の RTCF_LOCAL。IGMP は入って
+                // いれば): IP_MULTICAST_LOOP なら自分にも、TTL 0 は外に出さない。IGMP は igmp.rs が読み、raw の
+                // ソケットは net.rs の mc_loop から
                 let (eth, g) = (crate::netlink::ETH_INDEX, u32::from_be_bytes(dst.octets()));
                 let (igmp, src) = (self.ipproto == 2, u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]));
-                if mc && self.mc_loop && if igmp { crate::igmp::has(eth, g) } else { crate::igmp::accepts(eth, g, src) } {
+                let local = mc && if igmp { crate::igmp::has(eth, g) } else { crate::igmp::accepts(eth, g, src) };
+                if !local || pkt[8] != 0 {
+                    raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
+                }
+                if local && self.mc_loop {
                     if igmp {
                         crate::igmp::rx(eth, &pkt);
                     }
@@ -367,8 +368,11 @@ impl Socket {
                 };
                 let mc = dst >> 120 == 0xff;
                 let hops = if mc { self.mc_hops.unwrap_or(1) } else { self.ttl.unwrap_or(crate::addrconf::hop_limit()) };
-                // hop limit 0 の組あては外に出さない (ip6_finish_output2: 折りかえしだけ)
-                let wire = !mc || hops != 0;
+                // ip6_finish_output2: eth0 がその送り元から受ける組あてのものは IPV6_MULTICAST_LOOP なら自分にも (MLD
+                // の問い合わせは mld.rs が読み、raw のソケットと echo の答えは net.rs の mc_loop から)、そのとき
+                // hop limit 0 なら外に出さない
+                let looped = mc && self.mc_loop && crate::mld::accepts(crate::netlink::ETH_INDEX, dst, src);
+                let wire = !looped || hops != 0;
                 let hbh = &self.hopopts[..];
                 let mut pkt = Vec::with_capacity(40 + hbh.len() + buf.len());
                 pkt.extend_from_slice(&[0x60, 0, 0, 0]);
@@ -408,9 +412,7 @@ impl Socket {
                 if wire {
                     raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
                 }
-                // ip6_finish_output2: eth0 がその送り元から受ける組あてのものは自分にも (MLD の問い合わせは mld.rs が
-                // 読み、raw のソケットと echo の答えは net.rs の mc_loop から)
-                if mc && self.mc_loop && crate::mld::accepts(crate::netlink::ETH_INDEX, dst, src) {
+                if looped {
                     crate::mld::query(&pkt);
                     net::mc_loop(&pkt);
                 }

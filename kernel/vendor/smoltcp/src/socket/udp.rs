@@ -197,18 +197,11 @@ impl<'a> Socket<'a> {
     /// A socket without an explicitly set hop limit value uses the default [IANA recommended]
     /// value (64).
     ///
-    /// # Panics
-    ///
-    /// This function panics if a hop limit value of 0 is given. See [RFC 1122 § 3.2.1.7].
+    /// aios: a hop limit of 0 is allowed (Linux sends multicast with a hop limit of 0 when the interface does not
+    /// loop it back to itself: ip_mc_output and ip6_finish_output2). The caller keeps it to multicast.
     ///
     /// [IANA recommended]: https://www.iana.org/assignments/ip-parameters/ip-parameters.xhtml
-    /// [RFC 1122 § 3.2.1.7]: https://tools.ietf.org/html/rfc1122#section-3.2.1.7
     pub fn set_hop_limit(&mut self, hop_limit: Option<u8>) {
-        // A host MUST NOT send a datagram with a hop limit value of 0
-        if let Some(0) = hop_limit {
-            panic!("the time-to-live value of a packet must not be zero")
-        }
-
         self.hop_limit = hop_limit
     }
 
@@ -727,10 +720,10 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "the time-to-live value of a packet must not be zero")]
     fn test_set_hop_limit_zero() {
         let mut s = socket(buffer(0), buffer(1));
         s.set_hop_limit(Some(0));
+        assert_eq!(s.hop_limit(), Some(0));
     }
 
     #[test]

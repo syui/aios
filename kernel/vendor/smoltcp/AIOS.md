@@ -46,5 +46,8 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   もとは次の頭が hop-by-hop のままで、ICMPv6 の raw のソケットが受けなかった。test/rawgrp.c
 - 組あての TCP (`src/iface/interface/tcp.rs`): RST を返さない (Linux の tcp_v4_rcv と tcp_v6_rcv は PACKET_HOST でない
   ものを捨てる)。set_host_groups で組あてを受けるようになったので
+- UDP のソケットの hop limit 0 (`src/socket/udp.rs` の `set_hop_limit`): panic しない。Linux は口が自分に折りかえさない
+  組あてを TTL / hop limit 0 のまま外に出す (ip_mc_output と ip6_finish_output2)。aios の inet.rs は組あてにだけ使う。
+  test/lomc.c
 
 smoltcp を上げるときは、新しい版の写しにこれらをあてなおす。

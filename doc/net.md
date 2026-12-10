@@ -192,9 +192,11 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
   eth0 が入っている組あての UDP は、口がその送り元を受けるなら (ip_check_mc_rcu) smoltcp にわたさず、同じポートの
   ソケットのうち、bind した番地とつないだ相手が合い、その組に入っていてその送り元をしぼっていない (入っていなければ
   IP_MULTICAST_ALL の: ip_mc_sf_allow) ものみなに。送るときは
-  IP_MULTICAST_TTL (1)、IP_MULTICAST_IF (口と送り元)、IP_MULTICAST_LOOP (口がその組のその送り元を受けるなら自分にも)。
+  IP_MULTICAST_TTL (1)、IP_MULTICAST_IF (口と送り元。口のものは inet_select_addr で、lo でも eth0 の番地)、
+  IP_MULTICAST_LOOP (口がその組のその送り元を受けるなら自分にも。そのとき TTL 0 は外に出さない: ip_mc_output)。lo の口
+  へのものは ip_mc_output を通らずに lo で受ける (IP_MULTICAST_LOOP と TTL によらず、lo がその組に入っていれば)。
   /proc/net/igmp (igmp_mc_seq_show) は口ごとの組と users、/proc/net/mcfilter (igmp_mcf_seq_show) は口の組の送り元と
-  INCLUDE / EXCLUDE の数。まだ: lo の口へ送るマルチキャスト (折りかえしだけ)
+  INCLUDE / EXCLUDE の数
 
 確かめかた (`--net` の手本の Linux は ip=dhcp の virtio-net で、aios の VM と同じ 10.0.2.15/24 とゲートウェイ 10.0.2.2):
 
@@ -276,7 +278,9 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
   の ICMPv6 のソケットは IPV6_HOPOPTS (どのあて先にも hop-by-hop の頭をはさむ。getsockopt はそのまま返す) と
   IPV6_MULTICAST_LOOP を持ち、口がその送り元を受ける
   組あての問い合わせは自分でも読む。組あてに送って自分で受けるときは、口がその送り元を受けるか (ipv6_chk_mcast_addr)
-  とソケットのしぼり (inet6_mc_check: 口は見ない) を見る。/proc/net/igmp6 (igmp6_mc_seq_show: 組、users、flags) と
+  とソケットのしぼり (inet6_mc_check: 口は見ない) を見る。折りかえしたときだけ hop limit 0 を外に出さない
+  (ip6_finish_output2)。IPV6_MULTICAST_IF は口を決めていない組あての口 (lo には組あての道がないので ENETUNREACH)。
+  scope id のない link-local や組あても道のとおり eth0 へ。/proc/net/igmp6 (igmp6_mc_seq_show: 組、users、flags) と
   /proc/net/mcfilter6 (igmp6_mcf_seq_show: 送り元と INCLUDE / EXCLUDE の数)
 - sysctl: /proc/sys/net/ipv6/conf/{all,default,lo,eth0}/ (addrconf::CONF。ip -6 link の IFLA_INET6_CONF にも)。accept_dad、
   accept_ra、autoconf、dad_transmits、hop_limit、mtu、use_tempaddr などを書けて、効くのは eth0 のもの。addr_gen_mode、
@@ -323,6 +327,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net rawproc` | /proc/net/raw と raw6、sockstat の RAW と RAW6 | 44 行同じ |
 | `test/ldiff.sh --root --net rawloop` | raw のソケットが受けるもの、組あての折りかえし | 39 行同じ |
 | `test/ldiff.sh --root --net rawgrp` | raw のソケットが入った組あて、hop-by-hop つき、TTL 0 の組あて | 50 行同じ |
+| `test/ldiff.sh --net lomc` | lo の口へ送る組あて、IPV6_MULTICAST_IF、TTL / hop limit 0 が外に出るか | 114 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

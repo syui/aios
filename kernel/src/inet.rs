@@ -257,6 +257,8 @@ pub struct Inet {
     hops6: i32,
     mc_hops6: i32,
     mc_loop6: bool,
+    /// IPV6_MULTICAST_IF (np->mcast_oif): 口を決めていない組あてを送る口 (0 は道のとおり)
+    mc_oif6: i32,
     /// 入っている IPv6 のマルチキャストの組 (np->ipv6_mc_list: 新しいものが先)。mc_all6 は IPV6_MULTICAST_ALL
     /// (入っていない組あてのものも受ける)
     mc6: Vec<Mc6>,
@@ -561,6 +563,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         hops6: -1,
         mc_hops6: 1,
         mc_loop6: true,
+        mc_oif6: 0,
         mc6: Vec::new(),
         mc_all6: true,
         srcprefs: 0,
@@ -836,9 +839,10 @@ fn is_local6(a: u128, netns: u64) -> bool {
 
 /// IPv6 のあて先へのみち (ip6_route_output と ip6_dst_lookup_tail): (あて先, 送り元, 自分あてか)。自分の番地へは
 /// lo (送り元はあて先そのもの)、ほかは addrconf の道の表 (なければ ENETUNREACH) で、送り元は決めていなければ
-/// ipv6_dev_get_saddr。scope のいる番地の口が eth0 でなければ ENETUNREACH。分けた NET の中は ::1 だけ
+/// ipv6_dev_get_saddr。scope のいる番地と組あての口が eth0 でなければ ENETUNREACH (lo には組あての道がない)。分けた
+/// NET の中は ::1 だけ
 fn route6(netns: u64, daddr: u128, saddr: u128, scope: u32, prefs: u32) -> Result<(u128, u128, bool), i64> {
-    if v6_needs_scope(daddr) && scope != 0 && scope != crate::netlink::ETH_INDEX as u32 {
+    if (v6_needs_scope(daddr) || v6_multicast(daddr)) && scope != 0 && scope != crate::netlink::ETH_INDEX as u32 {
         return Err(-ENETUNREACH);
     }
     // 分けた NET の lo が UP でなければ ::1 はない (送り元を選べない: Linux は EADDRNOTAVAIL)
@@ -3452,6 +3456,9 @@ fn udp6_connect(u: &InetRef, a: &[u8]) -> R {
         }
         return v4(u, &sockaddr(daddr as u32, port));
     }
+    // ip6_datagram_connect: scope id は scope のいる番地のときだけ、組あてで口がなければ IPV6_MULTICAST_IF
+    let scope = if v6_needs_scope(daddr) { scope } else { 0 };
+    let scope = if scope == 0 && v6_multicast(daddr) { u.borrow().mc_oif6 as u32 } else { scope };
     if v6_needs_scope(daddr) && scope == 0 {
         return Err(crate::why::inval());
     }
@@ -3925,8 +3932,10 @@ fn mc4_close(u: &InetRef) {
 }
 
 /// IPv4 のマルチキャストを送る (udp_sendmsg と ip_mc_output): TTL は付帯データの IP_TTL、なければ IP_MULTICAST_TTL。
-/// 口は IP_MULTICAST_IF (なければ eth0)。IP_MULTICAST_LOOP で口がその組のその送り元を受けるなら自分にも
-/// (dev_loopback_xmit と ip_check_mc_rcu: 受けた口はその口。決まりには通さない)。lo の口へのものは外に出さない
+/// 口は IP_MULTICAST_IF (なければ eth0)。口がその組のその送り元を受けるなら (ip_check_mc_rcu の RTCF_LOCAL)、
+/// IP_MULTICAST_LOOP で自分にも (dev_loopback_xmit: 受けた口はその口。決まりには通さない)、TTL 0 なら外に出さない。
+/// lo の口へのものは ip_mc_output を通らず (__mkroute_output: IFF_LOOPBACK) lo に出して lo で受ける:
+/// IP_MULTICAST_LOOP と TTL によらず、lo がその組のその送り元を受けるなら自分に。lo の 4 つのフックを通る
 #[allow(clippy::too_many_arguments)]
 fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: Option<u8>, tos: Option<u8>, fw: bool) -> Result<(), i64> {
     let (sport, my_tos, lp, mttl, oif) = {
@@ -3936,13 +3945,22 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
     let t = ttl.unwrap_or(mttl);
     let tos = tos.unwrap_or(my_tos);
     let dev = if oif == crate::netlink::LO_INDEX { oif } else { crate::netlink::ETH_INDEX };
-    if dev == crate::netlink::ETH_INDEX && fw && !fw_udp(u, saddr, sport, daddr, dport, data, tos, t, false)? {
+    let lo = dev == crate::netlink::LO_INDEX;
+    if lo {
+        if crate::igmp::accepts(dev, daddr, saddr) && (!fw || fw_udp(u, saddr, sport, daddr, dport, data, tos, t, true)?) {
+            udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev);
+        }
         return Ok(());
     }
-    if lp && crate::igmp::accepts(dev, daddr, saddr) {
+    if fw && !fw_udp(u, saddr, sport, daddr, dport, data, tos, t, false)? {
+        return Ok(());
+    }
+    // TTL 0 を外に出さないのも ip_mc_output (口がその組を受けるとき) だけ
+    let local = crate::igmp::accepts(dev, daddr, saddr);
+    if lp && local {
         udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev);
     }
-    if dev == crate::netlink::ETH_INDEX && t > 0 {
+    if t > 0 || !local {
         ext_udp_send(u, data, daddr, dport, Some(t))?;
     }
     Ok(())
@@ -4157,10 +4175,8 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 if d == 0 && is_mapped(saddr6) {
                     d = mapped(LOOPBACK);
                 }
-                if v6_needs_scope(d) && sc == 0 {
-                    return Err(crate::why::inval());
-                }
-                scope = sc;
+                // scope id は scope のいる番地のときだけ (なくても道のとおり)
+                scope = if v6_needs_scope(d) { sc } else { 0 };
                 dest = Some((d, port));
             }
             AF_INET => return if v6only { Err(-ENETUNREACH) } else { udp_send4(u, src, len, to, ctl, flags) },
@@ -4199,6 +4215,10 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     }
     let netns = u.borrow().net;
     let prefs = u.borrow().srcprefs;
+    // 口を決めていない組あては IPV6_MULTICAST_IF の口へ (udpv6_sendmsg の np->mcast_oif)
+    if scope == 0 && v6_multicast(daddr) {
+        scope = u.borrow().mc_oif6 as u32;
+    }
     let (daddr, src6, local) = route6(netns, daddr, if rcv6 != 0 { rcv6 } else { saddr6 }, scope, prefs)?;
     let (limit, chunk) = udp6_mtu_check(u, len, daddr, dport, local, cmsg_df)?;
     autobind(u)?;
@@ -4248,16 +4268,17 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     }
     // マルチキャスト (ip6_finish_output2): hop limit は IPV6_MULTICAST_HOPS。IPV6_MULTICAST_LOOP で eth0 がその組の
     // その送り元からのものを受けるなら自分にも (ipv6_chk_mcast_addr と dev_loopback_xmit: 受けた口は eth0。決まりには
-    // 通さない)。interface-local (ff01::) は外に出さない
+    // 通さない)、そのとき hop limit 0 なら外に出さない。interface-local (ff01::) は外に出さない
     if v6_multicast(daddr) {
         let (lp, mh) = {
             let s = u.borrow();
             (s.mc_loop6, s.mc_hops6 as u8)
         };
-        if lp && crate::mld::accepts(crate::netlink::ETH_INDEX, daddr, src6) {
+        let looped = lp && crate::mld::accepts(crate::netlink::ETH_INDEX, daddr, src6);
+        if looped {
             udp6_mcast_deliver(netns, src6, sport, daddr, dport, &data, mh, tclass, crate::netlink::ETH_INDEX);
         }
-        if (daddr >> 112) & 0xf > 1 {
+        if (daddr >> 112) & 0xf > 1 && (mh != 0 || !looped) {
             if (limit, chunk) != (0, 0) {
                 net::frag_hint(src6, daddr, sport, dport, limit, chunk);
             }
@@ -4404,11 +4425,10 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         if !bcast && daddr == u32::MAX {
             return Err(-EACCES);
         }
-        // マルチキャストの送り元は bind した番地、なければ IP_MULTICAST_IF の番地、なければ口のもの (lo は 127.0.0.1)
+        // マルチキャストの送り元は bind した番地、なければ IP_MULTICAST_IF の番地、なければ口のもの (inet_select_addr:
+        // lo の 127.0.0.1 は scope host なので、lo でもほかの口の eth0 のもの)
         let mc = if is_multicast(daddr) { u.borrow().mc_addr } else { 0 };
-        let lo = is_multicast(daddr) && u.borrow().mc_index == crate::netlink::LO_INDEX;
         let src = match (saddr0, mc) {
-            (0, 0) if lo => LOOPBACK,
             (0, 0) => eth(),
             (0, m) => m,
             (s, _) => s,
@@ -5335,8 +5355,9 @@ fn ipv6_get(u: &InetRef, opt: i32) -> Result<Vec<u8>, i64> {
                 0x100
             }) | if p & 4 != 0 { 4 } else { 0x400 }
         }
-        // IPV6_MULTICAST_IF、IPV6_UNICAST_IF
-        17 | 76 => 0,
+        17 => s.mc_oif6 as i64,
+        // IPV6_UNICAST_IF
+        76 => 0,
         // IPV6_TCLASS、IPV6_RECVPKTINFO、IPV6_RECVHOPLIMIT、IPV6_RECVTCLASS、IPV6_MTU_DISCOVER、IPV6_RECVERR
         67 => s.tclass as i64,
         49 => s.rx_pktinfo6 as i64,
@@ -5448,6 +5469,18 @@ fn ipv6_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
                 return Err(crate::why::inval());
             }
             s.hops6 = v;
+        }
+        // IPV6_MULTICAST_IF: ない口は ENODEV、TCP は ENOPROTOOPT
+        17 => {
+            if s.tcp {
+                return Err(-ENOPROTOOPT);
+            }
+            let v = int()?;
+            let lo = crate::netlink::LO_INDEX;
+            if v != 0 && v != lo && !(s.net == 0 && crate::netlink::links().iter().any(|l| l.index == v)) {
+                return Err(-ENODEV);
+            }
+            s.mc_oif6 = v;
         }
         18 => {
             if s.tcp {
