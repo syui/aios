@@ -41,14 +41,23 @@ impl InterfaceInner {
     /// **NOTE**: unlike for IPv6, no specific selection algorithm is implemented. The first IPv4
     /// address from the interface is returned.
     #[allow(unused)]
-    pub(crate) fn get_source_address_ipv4(&self, _dst_addr: &Ipv4Address) -> Option<Ipv4Address> {
-        for cidr in self.ip_addrs.iter() {
-            #[allow(irrefutable_let_patterns)] // if only ipv4 is enabled
-            if let IpCidr::Ipv4(cidr) = cidr {
-                return Some(cidr.address());
-            }
+    pub(crate) fn get_source_address_ipv4(&self, dst_addr: &Ipv4Address) -> Option<Ipv4Address> {
+        let v4 = || {
+            self.ip_addrs.iter().filter_map(|cidr| match cidr {
+                IpCidr::Ipv4(cidr) => Some(cidr.address()),
+                #[allow(unreachable_patterns)] // if only ipv4 is enabled
+                _ => None,
+            })
+        };
+        // aios: like Linux's local routes, an own address is its own source and the loopback address
+        // (127.0.0.1) is only for loopback destinations (127.0.0.0/8)
+        if let Some(a) = v4().find(|a| a == dst_addr) {
+            return Some(a);
         }
-        None
+        if dst_addr.is_loopback() {
+            return v4().find(|a| a.is_loopback());
+        }
+        v4().find(|a| !a.is_loopback()).or_else(|| v4().next())
     }
 
     /// Checks if an address is broadcast, taking into account ipv4 subnet-local

@@ -44,6 +44,9 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
 - ::1 を送り元にえらぶ (`src/iface/interface/ipv6.rs` の `is_candidate_source_address`): ループバックの番地はあて先も
   ループバックのときだけ。aios は ::1 を口の番地に入れ (raw の ICMPv6 を lo で折りかえすため)、ほかのあて先の送り元に
   ならないように。test/sockfilter.c
+- IPv4 の送り元をえらぶ (`src/iface/interface/ipv4.rs` の `get_source_address_ipv4`): あて先が口の番地ならその番地、
+  127.0.0.0/8 へは 127.0.0.1、ほかへはループバックでない番地 (Linux の local の道の src。もとはいつもはじめの番地で、
+  aios の ping のソケットは 127.0.0.1 へも eth0 の番地から送った)。test/pingerr.c
 - 自分の番地あて (`src/iface/interface/mod.rs` の `lookup_hardware_addr`): 近所をさがさず、口の MAC へ (aios の
   net.rs が受け取りの列に折りかえす。Linux は lo で届けるので、近所をさがさない)。もとは自分の番地にも NS と ARP を
   出し、答えが来るまで ICMP の答えなどを捨てた。test/rawloop.c

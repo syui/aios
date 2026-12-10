@@ -283,10 +283,13 @@ static ICMP6_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
 static MC6_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
 /// IPv4 のものも (eth0 が入っている組あての UDP: igmp.rs)
 static MC4_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
-/// eth0 に出したフレーム (MAC の頭から。断片ならはじめのもの): 送った時刻を待っている UDP のソケットがある
-/// (TXTS_WAIT) ときだけ写して、poll のあとで inet.rs の tx_ts_eth に (Linux の __dev_queue_xmit と start_xmit の
-/// skb_tx_timestamp)
-static TXTS_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
+/// smoltcp が出したフレーム (MAC の頭から。断片ならはじめのもの) と、lo に流したものか: 送った時刻を待っている
+/// ソケット (eth0 への UDP、raw と ping) がある (TXTS_WAIT) ときだけ写して、poll のあとで inet.rs の tx_ts_frame に
+/// (Linux の __dev_queue_xmit と start_xmit / loopback_xmit の skb_tx_timestamp)
+static TXTS_LATER: Bkl<Vec<(Vec<u8>, bool)>> = Bkl::new(Vec::new());
+/// 自分あての IPv4 の ICMP のエラー (IP の頭から) と受けた口: poll のあとで raw と ping のソケットに (socket.rs の
+/// icmp_err)
+static ICMP4_LATER: Bkl<Vec<(Vec<u8>, u32)>> = Bkl::new(Vec::new());
 pub static TXTS_WAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// 送り受けの数 (eth0 と lo): 受けたバイト, 受けたフレーム, 出したバイト, 出したフレーム
 static ETH_STATS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
@@ -319,9 +322,17 @@ fn is_local(ip: &[u8]) -> bool {
     ip[0] == 127 || is_eth_addr(u32::from_be_bytes([ip[0], ip[1], ip[2], ip[3]]))
 }
 
-/// 自分の番地あての ICMPv6 のエラー (type が 128 より小さいもの) のフレームか: inet.rs の icmp6_error に渡す
+/// 自分の番地 (::1 も) あての ICMPv6 のエラー (type が 128 より小さいもの) のフレームか: inet.rs の icmp6_error に渡す
 fn icmp6_err_to_me(f: &[u8]) -> bool {
-    f.len() >= 54 + 48 && f[12..14] == [0x86, 0xdd] && f[20] == 58 && f[54] < 128 && crate::addrconf::is_mine(u128::from_be_bytes(f[38..54].try_into().unwrap()))
+    let to_me = |a: u128| a == 1 || crate::addrconf::is_mine(a);
+    f.len() >= 54 + 48 && f[12..14] == [0x86, 0xdd] && f[20] == 58 && f[54] < 128 && to_me(u128::from_be_bytes(f[38..54].try_into().unwrap()))
+}
+
+/// ICMP のエラー (到達不能、source quench、時間切れ、parameter problem) の断片でないフレームか (raw と ping の
+/// ソケットに: poll のあとで socket.rs の icmp_err)
+fn icmp4_err(f: &[u8]) -> bool {
+    let at = 14 + f.get(14).map_or(0, |b| (b & 15) as usize * 4);
+    ipv4_ok(f) && f[23] == 1 && matches!(f[20..22], [0 | 0x40, 0]) && f.get(at).is_some_and(|t| matches!(t, 3 | 4 | 11 | 12))
 }
 
 /// 出すフレームが自分あてか (IPv4 の宛先、ARP の問い合わせ先、IPv6 の宛先と NS の問い合わせ先で見る)
@@ -373,6 +384,10 @@ impl Device for NetDev {
             // ファイアウォール (PRE_ROUTING と LOCAL_IN)。落とせば次のフレームを
             if !self.filter_in(&mut frame) {
                 continue;
+            }
+            // 自分あての ICMP のエラー
+            if icmp4_err(&frame) && u32::from_be_bytes([frame[30], frame[31], frame[32], frame[33]]) == eth_addr() {
+                ICMP4_LATER.get().push((frame[14..].to_vec(), crate::netlink::ETH_INDEX as u32));
             }
             // IPv4 のマルチキャスト (決まりを通ったもの。断片でないもの): IGMP は igmp.rs が読み (smoltcp にもわたす)、
             // eth0 が入っている組あての UDP は、その送り元を受けるなら (ip_check_mc_rcu: 送り元のしぼり) inet.rs が同じ
@@ -445,6 +460,12 @@ impl TxToken for Tx<'_> {
                 if icmp6_err_to_me(&buf) {
                     ICMP6_LATER.get().push(buf[14..].to_vec());
                 }
+                if icmp4_err(&buf) {
+                    ICMP4_LATER.get().push((buf[14..].to_vec(), crate::netlink::LO_INDEX as u32));
+                }
+                if TXTS_WAIT.load(Ordering::Relaxed) {
+                    TXTS_LATER.get().push((buf.clone(), true));
+                }
                 self.0.lo.push_back(buf);
             }
         } else if self.0.filter_out(&mut buf, false) {
@@ -457,7 +478,7 @@ impl TxToken for Tx<'_> {
             // MTU より大きければ断片に (決まりはまるごとのものを見た: Linux も断片にするのは POST_ROUTING のあと)
             let frags = fragments(buf);
             if let Some(f) = frags.first().filter(|_| TXTS_WAIT.load(Ordering::Relaxed)) {
-                TXTS_LATER.get().push(f.clone());
+                TXTS_LATER.get().push((f.clone(), false));
             }
             self.0.txq.extend(frags);
             self.0.flush();
@@ -1165,6 +1186,11 @@ pub fn poll() {
     let later = core::mem::take(ICMP_LATER.get());
     for r in later {
         crate::inet::icmp_error(&r);
+        crate::socket::icmp_err(&r, crate::netlink::LO_INDEX as u32);
+    }
+    let later4 = core::mem::take(ICMP4_LATER.get());
+    for (ip, dev) in later4 {
+        crate::socket::icmp_err(&ip, dev);
     }
     let later6 = core::mem::take(ICMP6_LATER.get());
     for r in later6 {
@@ -1179,8 +1205,8 @@ pub fn poll() {
         crate::inet::udp4_mcast_rx(&ip);
     }
     let txts = core::mem::take(TXTS_LATER.get());
-    for f in txts {
-        crate::inet::tx_ts_eth(&f);
+    for (f, lo) in txts {
+        crate::inet::tx_ts_frame(&f, lo);
     }
     // 終わった孤児を片付ける
     let sockets = &mut n.sockets;

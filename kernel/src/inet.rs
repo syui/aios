@@ -72,7 +72,7 @@ pub const MSG_PEEK: u64 = 0x2;
 pub const MSG_TRUNC: u64 = 0x20;
 pub const MSG_DONTWAIT: u64 = 0x40;
 const MSG_WAITALL: u64 = 0x100;
-const MSG_ERRQUEUE: u64 = 0x2000;
+pub const MSG_ERRQUEUE: u64 = 0x2000;
 pub const MSG_NOSIGNAL: u64 = 0x4000;
 const MSG_MORE: u64 = 0x8000;
 const MSG_ZEROCOPY: u64 = 0x400_0000;
@@ -574,6 +574,27 @@ pub fn mc_holder(family: u16) -> InetRef {
 pub fn mc_release(u: &InetRef) {
     mc6_close(u);
     mc4_close(u);
+}
+
+/// mc_holder にエラーがあるか (raw と ping の datagram_poll の POLLERR: sk_err かエラーの行列)
+pub fn has_err(u: &InetRef) -> bool {
+    let s = u.borrow();
+    s.err != 0 || !s.errq.is_empty()
+}
+
+/// mc_holder の変わった回数と起こす印 (エラーの行列に入れると notify が進めて起こす: raw と ping の epoll と poll)
+pub fn holder_wake(u: &InetRef) -> (u64, usize) {
+    (u.borrow().generation, key(u))
+}
+
+/// mc_holder にソケットの SOL_SOCKET の値を写す (送るときの時刻の印と、エラーの行列を読むときの SO_TIMESTAMP*)
+pub fn set_sk(u: &InetRef, sk: &crate::socket::SkOpts) {
+    u.borrow_mut().sk = sk.clone();
+}
+
+/// mc_holder の IP_MTU_DISCOVER (ping と raw の送る大きさ)
+pub fn pmtudisc(u: &InetRef) -> u8 {
+    u.borrow().pmtudisc
 }
 
 /// raw のソケットがその組あてのものを受けるか (raw_v4_input の ip_mc_sf_allow: 受けた口で入っている組なら送り元の
@@ -2411,7 +2432,7 @@ pub fn connect(f: &FileRef, u: &InetRef, a: &[u8]) -> R {
 }
 
 /// sk_err を取り出す (Linux の sock_error: 0 にする)
-fn take_err(u: &InetRef) -> i64 {
+pub fn take_err(u: &InetRef) -> i64 {
     let mut s = u.borrow_mut();
     let e = s.err;
     s.err = 0;
@@ -4867,7 +4888,7 @@ fn cmsg6_dontfrag(ctl: &[u8]) -> Result<Option<bool>, i64> {
 
 /// 送るときに分かったエラーをエラーの行列に (ipv6_local_error / ip_local_error: IPV6_RECVERR / IP_RECVERR のときだけ。
 /// sk_err は変えない)
-fn local_error(u: &InetRef, v6: bool, to: (u128, u16), info: u32) {
+pub fn local_error(u: &InetRef, v6: bool, to: (u128, u16), info: u32) {
     let mut s = u.borrow_mut();
     if if v6 { s.recverr6 } else { s.recverr } {
         s.errq.push_back(ErrMsg {
@@ -5397,6 +5418,68 @@ fn icmp_unreach(u: &InetRef, data: &[u8], daddr: u32, dport: u16, saddr: u32) {
     icmp_err_udp(u, data, daddr, dport, saddr, 3, daddr, 1);
 }
 
+/// raw と ping のソケット (socket.rs の icmp_err と icmp6_err) が受けた ICMP / ICMPv6 のエラー: ping は ping の
+/// ソケット (ほかは raw)、to は送ったもののあて先、offender は ICMP を送ってきた番地、local と ifindex はそれを受けた
+/// 番地と口、info は frag needed と packet too big の MTU、data は送ったものの IP の頭のうしろ
+pub struct IcmpErr<'a> {
+    pub v6: bool,
+    pub ping: bool,
+    pub typ: u8,
+    pub code: u8,
+    pub info: u32,
+    pub to: u128,
+    pub offender: u128,
+    pub local: u128,
+    pub ifindex: u32,
+    pub data: &'a [u8],
+}
+
+/// ICMP のエラーを raw と ping のソケット (mc_holder の u) に (ping_err、raw_err と rawv6_err)。errno は
+/// icmp_err_convert と icmpv6_err_convert から: frag needed は EMSGSIZE で IP_MTU_DISCOVER が DONT でなければ致命
+/// (ping は DONT なら知らせない)、packet too big は IPV6_MTU_DISCOVER が DO なら致命、source quench は ping だけ
+/// (EREMOTEIO)。
+/// IP_RECVERR / IPV6_RECVERR ならエラーの行列に入れて sk_err に、でなければ致命のもので connect したものだけ sk_err に
+pub fn sk_icmp_err(u: &InetRef, e: &IcmpErr, connected: bool) {
+    let (errno, hard) = {
+        let s = u.borrow();
+        match (e.v6, e.typ, e.code) {
+            (false, 3, 4) if e.ping && s.pmtudisc == 0 => return,
+            (false, 3, 4) => (EMSGSIZE, s.pmtudisc != 0),
+            (false, 3, c) => crate::nfhook::icmp_errno(c),
+            (false, 4, _) if !e.ping => return,
+            (false, 4, _) => (121, false), // EREMOTEIO
+            (false, 12, _) => (EPROTO, true),
+            (false, ..) => (113, false), // EHOSTUNREACH
+            (true, 2, _) => (EMSGSIZE, s.pmtudisc6 == 2),
+            (true, t, c) => icmp6_err(t, c).unwrap_or((EPROTO, false)),
+        }
+    };
+    let mut s = u.borrow_mut();
+    let recverr = if e.v6 { s.recverr6 } else { s.recverr };
+    if !recverr && !(hard && connected) {
+        return;
+    }
+    if recverr {
+        s.errq.push_back(ErrMsg {
+            data: e.data.to_vec(),
+            errno: errno as u32,
+            v6: e.v6,
+            typ: e.typ,
+            code: e.code,
+            info: e.info,
+            to: (e.to, 0),
+            offender: e.offender,
+            ifindex: e.ifindex,
+            local: e.local,
+            origin: if e.v6 { 3 } else { 2 },
+            ..Default::default()
+        });
+    }
+    s.err = -errno;
+    drop(s);
+    notify(u);
+}
+
 /// ICMP の到達不能 (code) を受けた UDP。IP_RECVERR ならいつも、でなければ致命のもの (icmp_err_convert の fatal) で
 /// connect したものだけ、エラーを覚える。offender は ICMP を送ってきたアドレス
 #[allow(clippy::too_many_arguments)]
@@ -5504,7 +5587,7 @@ fn exterr(m: &ErrMsg, fam6: bool, show: bool) -> Vec<u8> {
 /// MSG_ERRQUEUE (Linux の ip_recv_error と ipv6_recv_error): なければ EAGAIN。名前は送ったあて先、付帯データは
 /// IP_PKTINFO / IPV6_PKTINFO (その ICMP を受けた口と番地。たのんでいれば) と IP_RECVERR / IPV6_RECVERR。読んだら
 /// sk_err を次のものの errno に
-fn recv_error(u: &InetRef, len: usize) -> Result<Recv, i64> {
+pub fn recv_error(u: &InetRef, len: usize) -> Result<Recv, i64> {
     let mut s = u.borrow_mut();
     let Some(m) = s.errq.pop_front() else { return Err(-EAGAIN) };
     let mut r = Recv::new();
@@ -5609,6 +5692,14 @@ fn tx_want(u: &InetRef, cm: &Cm) -> Option<(u32, u32)> {
     (tx & (TS_TX_SOFTWARE | TS_TX_SCHED) != 0).then_some((tx, key))
 }
 
+/// raw と ping のソケット (mc_holder の u) の送るときの時刻 (付帯データなし)。sk はソケットの SOL_SOCKET の値: 進めた
+/// 番号を写しもどす
+pub fn raw_tx_want(u: &InetRef, sk: &mut crate::socket::SkOpts) -> Option<(u32, u32)> {
+    let w = tx_want(u, &Cm::default());
+    sk.tskey = u.borrow().sk.tskey;
+    w
+}
+
 /// 口 dev に出したものの時刻をエラーの行列に (__skb_tstamp_tx): TX_SCHED なら SCM_TSTAMP_SCHED (__dev_queue_xmit)、
 /// TX_SOFTWARE なら SCM_TSTAMP_SND (ドライバの skb_tx_timestamp)。中身は出したフレームの MAC の頭からの写し (OPT_TSONLY
 /// ならなし。口もなし)。ends は送り元とあて先。入れ物 (rcvbuf) があふれたら捨てる (sock_queue_err_skb)
@@ -5655,13 +5746,15 @@ fn tx_tstamp(u: &InetRef, cm: &Cm, v6: bool, ends: (u128, u128), pkt: impl FnOnc
     });
 }
 
-/// eth0 に出るのを待っている UDP の送った時刻 (smoltcp に渡したもの。ARP や近所さがしを待つこともある): 出た
-/// フレームを net.rs の Tx が写して、poll のあとで tx_ts_eth に。近所さがしがしくじって捨てられたものは 5 秒で忘れる
+/// 出るのを待っている送った時刻 (smoltcp に渡したもの: eth0 への UDP と、raw と ping。ARP や近所さがしを待つことも
+/// ある): 出たフレームを net.rs の Tx が写して、poll のあとで tx_ts_frame に。近所さがしがしくじって捨てられたものは
+/// 5 秒で忘れる。proto は IP のプロトコル、sport は UDP の送り元のポートか ping の echo の id (None は raw: どれでも)
 struct TxWait {
     sock: W,
     want: (u32, u32),
     v6: bool,
-    sport: u16,
+    proto: u8,
+    sport: Option<u16>,
     dst: u128,
     dport: u16,
     at: u64,
@@ -5670,13 +5763,24 @@ struct TxWait {
 static TX_WAIT: Bkl<VecDeque<TxWait>> = Bkl::new(VecDeque::new());
 
 fn tx_wait(u: &InetRef, want: Option<(u32, u32)>, v6: bool, dst: u128, dport: u16) {
-    let Some(want) = want else { return };
     let sport = u.borrow().sport;
+    tx_wait_for(u, want, (v6, 17, Some(sport)), (dst, dport));
+}
+
+/// raw と ping のソケットの送ったもの (mc_holder の u のエラーの行列に): proto は ICMP (1)、IGMP (2) か ICMPv6 (58)、
+/// id は ping の echo の id (raw は None)
+pub fn raw_tx_wait(u: &InetRef, want: Option<(u32, u32)>, v6: bool, (proto, id): (u8, Option<u16>), dst: u128) {
+    tx_wait_for(u, want, (v6, proto, id), (dst, 0));
+}
+
+fn tx_wait_for(u: &InetRef, want: Option<(u32, u32)>, (v6, proto, sport): (bool, u8, Option<u16>), (dst, dport): (u128, u16)) {
+    let Some(want) = want else { return };
     let at = net::now().total_millis() as u64;
     let w = TxWait {
         sock: Rc::downgrade(u),
         want,
         v6,
+        proto,
         sport,
         dst,
         dport,
@@ -5686,15 +5790,16 @@ fn tx_wait(u: &InetRef, want: Option<(u32, u32)>, v6: bool, dst: u128, dport: u1
     net::TXTS_WAIT.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// eth0 に出たフレーム f (MAC の頭から。断片ならはじめのもの) が時刻を待っている UDP のものなら、そのソケットの
-/// エラーの行列に (口は eth0、送り元とあて先はフレームの IP の頭のもの)
-pub fn tx_ts_eth(f: &[u8]) {
+/// net.rs が出したフレーム f (MAC の頭から。断片ならはじめのもの。lo は自分あてのもの) が時刻を待っているものなら、
+/// そのソケットのエラーの行列に (口は lo か eth0、送り元とあて先はフレームの IP の頭のもの。lo の MAC の頭は 0)
+pub fn tx_ts_frame(f: &[u8], lo: bool) {
     let now = net::now().total_millis() as u64;
     let q = TX_WAIT.get();
     q.retain(|w| w.sock.strong_count() > 0 && now.saturating_sub(w.at) < 5000);
-    let hit = match udp_frame_ends(f) {
-        Some((v6, src, sport, dst, dport)) => {
-            let i = q.iter().position(|w| w.v6 == v6 && w.sport == sport && w.dst == dst && w.dport == dport);
+    let hit = match frame_ends(f) {
+        Some((v6, proto, src, sport, dst, dport)) => {
+            let same = |w: &TxWait| (w.v6, w.proto, w.dst, w.dport) == (v6, proto, dst, dport) && w.sport.is_none_or(|p| p == sport);
+            let i = q.iter().position(same);
             i.and_then(|i| q.remove(i)).map(|w| (w, src, dst))
         }
         None => None,
@@ -5703,29 +5808,43 @@ pub fn tx_ts_eth(f: &[u8]) {
         net::TXTS_WAIT.store(false, core::sync::atomic::Ordering::Relaxed);
     }
     let Some((w, src, dst)) = hit else { return };
+    let dev = if lo { crate::netlink::LO_INDEX } else { crate::netlink::ETH_INDEX } as u32;
+    let frame = || {
+        let mut v = f.to_vec();
+        if lo {
+            v[..12].fill(0);
+        }
+        v
+    };
     if let Some(u) = w.sock.upgrade() {
-        tx_push(&u, w.want, w.v6, (src, dst), crate::netlink::ETH_INDEX as u32, || f.to_vec());
+        tx_push(&u, w.want, w.v6, (src, dst), dev, frame);
     }
 }
 
-/// UDP のフレーム (MAC の頭から) の (IPv6 か, 送り元, そのポート, あて先, そのポート)。IPv4 は断片のはじめのものだけ
-fn udp_frame_ends(f: &[u8]) -> Option<(bool, u128, u16, u128, u16)> {
+/// UDP と ICMP / ICMPv6 のフレーム (MAC の頭から) の (IPv6 か, プロトコル, 送り元, そのポート, あて先, そのポート)。
+/// ICMP のポートは echo の要求なら (id, 0)、ほかは (0, 0)。IPv4 は断片のはじめのものだけ
+fn frame_ends(f: &[u8]) -> Option<(bool, u8, u128, u16, u128, u16)> {
     let ip = f.get(14..)?;
-    let port = |at: usize| ip.get(at..at + 4).map(|p| (u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])));
+    let ports = |proto: u8, at: usize, echo: u8| {
+        let p = ip.get(at..at + 8)?;
+        let id = if p[0] == echo { u16::from_be_bytes([p[4], p[5]]) } else { 0 };
+        let udp = (u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]]));
+        Some(if proto == 17 { udp } else { (id, 0) })
+    };
     match u16::from_be_bytes([f[12], f[13]]) {
-        0x0800 if ip.len() >= 20 && ip[9] == 17 && u16::from_be_bytes([ip[6], ip[7]]) & 0x1fff == 0 => {
-            let (sp, dp) = port((ip[0] & 15) as usize * 4)?;
+        0x0800 if ip.len() >= 20 && matches!(ip[9], 1 | 2 | 17) && u16::from_be_bytes([ip[6], ip[7]]) & 0x1fff == 0 => {
+            let (sp, dp) = ports(ip[9], (ip[0] & 15) as usize * 4, 8)?;
             let a = |at: usize| u32::from_be_bytes(ip[at..at + 4].try_into().unwrap()) as u128;
-            Some((false, a(12), sp, a(16), dp))
+            Some((false, ip[9], a(12), sp, a(16), dp))
         }
         0x86dd if ip.len() >= 40 => {
             let (thoff, proto, _) = crate::nfhook::v6_l4(ip)?;
-            if proto != 17 {
+            if !matches!(proto, 17 | 58) {
                 return None;
             }
-            let (sp, dp) = port(thoff)?;
+            let (sp, dp) = ports(proto, thoff, 128)?;
             let a = |at: usize| u128::from_be_bytes(ip[at..at + 16].try_into().unwrap());
-            Some((true, a(8), sp, a(24), dp))
+            Some((true, proto, a(8), sp, a(24), dp))
         }
         _ => None,
     }
@@ -7973,6 +8092,13 @@ pub fn icmp6_error(ip: &[u8]) {
     let offender = u128::from_be_bytes(ip[8..24].try_into().unwrap());
     let inner = &ip[48..];
     let Some((thoff, proto, _)) = crate::nfhook::v6_l4(inner) else { return };
+    // 自分あてに送られたもの (送り元が ::1 か自分の番地) は lo で受けた
+    let ifindex = if offender == 1 || crate::addrconf::is_mine(offender) { 1 } else { crate::netlink::ETH_INDEX as u32 };
+    // 中が ICMPv6 のものは raw の ICMPv6 のソケットに (raw6_icmp_error)
+    if proto == 58 && inner.len() >= thoff + 4 {
+        crate::socket::icmp6_err(ip, 48 + thoff, ifindex);
+        return;
+    }
     if inner.len() < thoff + 4 || !matches!(proto, 6 | 17) {
         return;
     }
@@ -7988,8 +8114,6 @@ pub fn icmp6_error(ip: &[u8]) {
             && u.try_borrow_mut().is_ok()
         {
             let payload = inner.get(thoff + 8..).unwrap_or(&[]);
-            // 自分あてに送られたもの (送り元が自分の番地) は lo で受けた
-            let ifindex = if crate::addrconf::is_mine(offender) { 1 } else { crate::netlink::ETH_INDEX as u32 };
             udp6_icmp(&u, payload, src, dst, dport, ty, code, offender, ifindex, info);
         }
         return;
