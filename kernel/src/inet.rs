@@ -1197,13 +1197,40 @@ fn tcp_reuse_pick(from: &InetRef, l: InetRef, e: crate::nfhook::Ends, sport: u16
         (ip_tos(&s), ip_ttl(&s), s.sk.mark)
     };
     let v6 = matches!(e, crate::nfhook::Ends::V6(..));
-    let ts = (crate::timer::uptime_ns() / 1_000_000) as u32;
-    let opts = crate::nfhook::syn_opts(mss, ts, 0);
-    let win = if v6 { 65476 } else { 65495 };
-    let pkt = crate::nfhook::tcp_ends(e, sport, dport, isn, 0, crate::nfhook::SYN, win, &opts, tos, ttl, 0, &[]);
-    let hdr = if v6 { 40 } else { 20 } + 20 + opts.len();
+    let pkt = syn_pkt(e, sport, dport, crate::nfhook::SYN, isn, 0, mss, tos, ttl);
+    let hdr = if v6 { 40 } else { 20 } + 40;
     let i = with_ip_skb(&pkt, v6, hdr, Rx::Lo, mark, |skb| p.run(skb));
     reuse_nth(&g, i).unwrap_or(l)
+}
+
+/// Linux が lo に流す SYN か SYN-ACK (IP の頭から。オプションは MSS、SACK、timestamp、窓の倍率の 20 バイト)。窓は
+/// SYN が 65495、SYN-ACK が 65483 (lo の MTU と既定の入れ物での Linux の値。IPv6 は 65476 と 65464)。IP の id は
+/// SYN が乱数、ほかは 0
+#[allow(clippy::too_many_arguments)]
+fn syn_pkt(e: crate::nfhook::Ends, sport: u16, dport: u16, flags: u8, seq: u32, ack: u32, mss: u16, tos: u8, ttl: u8) -> Vec<u8> {
+    use crate::nfhook;
+    let v6 = matches!(e, nfhook::Ends::V6(..));
+    let synack = flags & nfhook::ACK != 0;
+    let ts = (crate::timer::uptime_ns() / 1_000_000) as u32;
+    let opts = nfhook::syn_opts(mss, ts, if synack { ts } else { 0 });
+    let (win, id) = match (synack, v6) {
+        (true, false) => (65483, 0),
+        (false, false) => (65495, crate::rand::u32() as u16),
+        (true, true) => (65464, 0),
+        (false, true) => (65476, 0),
+    };
+    nfhook::tcp_ends(e, sport, dport, seq, ack, flags, win, &opts, tos, ttl, id, &[])
+}
+
+/// TCP の SO_ATTACH_FILTER (tcp_filter: sk_filter_trim_cap を TCP の頭から、TCP の頭 (オプションも) より短くは
+/// 切らない)。pkt は lo に流れるもの (IP の頭から)、mark は送り手の。捨てるなら None、ほかは残す中身のバイト数
+fn tcp_filter(to: &InetRef, pkt: &[u8], v6: bool, mark: u32) -> Option<usize> {
+    let Some(f) = to.borrow().sk.filter.clone() else {
+        return Some(usize::MAX);
+    };
+    let ip = if v6 { 40 } else { 20 };
+    let doff = (pkt[ip + 12] >> 4) as usize * 4;
+    with_ip_skb(pkt, v6, ip, Rx::Lo, mark, |skb| crate::sockfilter::trim(&f, skb, doff)).map(|n| n - doff)
 }
 
 /// 表から出す (inet_num は 0 に。名前に見せるポートは TCP ではそのまま: Linux の inet_put_port)
@@ -1846,6 +1873,18 @@ fn syn(u: &InetRef, in_call: bool) {
         tcp_reset(u);
         return;
     };
+    // listen しているものの SO_ATTACH_FILTER (tcp_v4_rcv の tcp_filter: 行列を見る前)。落ちれば届かなかった SYN と同じ
+    if l.borrow().sk.filter.is_some() {
+        let (tos, ttl, mark) = {
+            let s = u.borrow();
+            (ip_tos(&s), ip_ttl(&s), s.sk.mark)
+        };
+        let pkt = syn_pkt(fwd, sport, dport, crate::nfhook::SYN, isn, 0, adv(my_mss) as u16, tos, ttl);
+        if tcp_filter(&l, &pkt, v6, mark).is_none() {
+            syn_lost(u);
+            return;
+        }
+    }
     let full = {
         let l = l.borrow();
         l.acceptq.len() as u32 > l.max_backlog
@@ -1859,6 +1898,20 @@ fn syn(u: &InetRef, in_call: bool) {
     if fw {
         let theirs = adv(l.borrow().user_mss) as u16;
         if !fw_tcp(None, back, dport, sport, crate::nfhook::SYN | crate::nfhook::ACK, sisn, isn.wrapping_add(1), theirs, false) {
+            syn_lost(u);
+            return;
+        }
+    }
+    // つなぐものの SO_ATTACH_FILTER (SYN_SENT で受ける SYN-ACK の tcp_filter)。落ちれば SYN をやりなおす (listen して
+    // いるほうは SYN-ACK を送りなおす)。3 つ目の ACK には listen しているものの filter をかけない
+    if u.borrow().sk.filter.is_some() {
+        let (theirs, tos, ttl, mark) = {
+            let l = l.borrow();
+            (adv(l.user_mss) as u16, ip_tos(&l), ip_ttl(&l), l.sk.mark)
+        };
+        let fl = crate::nfhook::SYN | crate::nfhook::ACK;
+        let pkt = syn_pkt(back, dport, sport, fl, sisn, isn.wrapping_add(1), theirs, tos, ttl);
+        if tcp_filter(u, &pkt, v6, mark).is_none() {
             syn_lost(u);
             return;
         }
@@ -2031,7 +2084,6 @@ fn syn_lost(u: &InetRef) {
 #[allow(clippy::too_many_arguments)]
 fn fw_tcp(from: Option<&InetRef>, e: crate::nfhook::Ends, sport: u16, dport: u16, flags: u8, seq: u32, ack: u32, mss: u16, in_call: bool) -> bool {
     use crate::nfhook;
-    let v6 = matches!(e, nfhook::Ends::V6(..));
     let (tos, ttl, sk, prio) = match from {
         Some(u) => {
             let s = u.borrow();
@@ -2039,18 +2091,8 @@ fn fw_tcp(from: Option<&InetRef>, e: crate::nfhook::Ends, sport: u16, dport: u16
         }
         None => (0, 64, None, 0),
     };
-    let ts = (crate::timer::uptime_ns() / 1_000_000) as u32;
     let mut pkt = if flags & nfhook::SYN != 0 {
-        // SYN は窓 65495、SYN-ACK は 65483 (lo の MTU と既定の入れ物での Linux の値。IPv6 は 65476 と 65464)。IP の id は
-        // SYN が乱数、ほかは 0
-        let opts = nfhook::syn_opts(mss, ts, if flags & nfhook::ACK != 0 { ts } else { 0 });
-        let (win, id) = match (flags & nfhook::ACK != 0, v6) {
-            (true, false) => (65483, 0),
-            (false, false) => (65495, crate::rand::u32() as u16),
-            (true, true) => (65464, 0),
-            (false, true) => (65476, 0),
-        };
-        nfhook::tcp_ends(e, sport, dport, seq, ack, flags, win, &opts, tos, ttl, id, &[])
+        syn_pkt(e, sport, dport, flags, seq, ack, mss, tos, ttl)
     } else {
         nfhook::tcp_ends(e, sport, dport, seq, ack, flags, 0, &[], tos, ttl, 0, &[])
     };
@@ -3227,15 +3269,14 @@ fn room(u: &InetRef) -> Option<usize> {
     Some(cap.saturating_sub(used).saturating_sub(held))
 }
 
-/// 相手 (aios の中) に届ける。ファイアウォールがあれば、データの segment (MSS ずつ) を Linux が lo に流すのと同じ形で
-/// 決まりに通し (相手の ACK も)、落ちたものとそのあとのものは送りなおしの列へ (fw_hold: 200 ms から倍に、
-/// 120 秒まで。15 回で ETIMEDOUT: Linux の tcp_retries2)
+/// 相手 (aios の中) に届ける。ファイアウォールか相手の SO_ATTACH_FILTER があれば、データの segment (MSS ずつ) を
+/// Linux が lo に流すのと同じ形で決まりとフィルターに通し (相手の ACK も)、落ちたものとそのあとのものは送りなおしの
+/// 列へ (fw_hold: 200 ms から倍に、120 秒まで。15 回で ETIMEDOUT: Linux の tcp_retries2)。フィルターが切ったものは
+/// 残したところまで届き、のこりを送りなおす
 fn deliver(u: &InetRef, data: Vec<u8>, urg: bool) {
-    if !crate::nfhook::active() || data.is_empty() {
-        return deliver_now(u, data, urg);
-    }
     let Some(p) = upgrade(&u.borrow().peer) else { return deliver_now(u, data, urg) };
-    if Rc::ptr_eq(&p, u) {
+    let plain = !crate::nfhook::active() && p.borrow().sk.filter.is_none();
+    if plain || data.is_empty() || Rc::ptr_eq(&p, u) {
         return deliver_now(u, data, urg);
     }
     // ファイアウォールが入る前につないだもの: ここから数える (conntrack は途中から拾う)
@@ -3258,11 +3299,20 @@ fn deliver(u: &InetRef, data: Vec<u8>, urg: bool) {
             s.ct_seq = q.wrapping_add(seg.len() as u32);
             q
         };
-        if !u.borrow().fw_hold.is_empty() || !fw_data(u, seq, &seg, surg) {
-            if u.borrow().state == St::Close {
-                return;
+        let held = !u.borrow().fw_hold.is_empty();
+        let k = if held { 0 } else { seg_pass(u, Some(&p), seq, &seg, surg) };
+        if u.borrow().state == St::Close {
+            return;
+        }
+        if k < seg.len() {
+            if k > 0 {
+                deliver_now(u, seg[..k].to_vec(), false);
+                ct_seg(&p, crate::nfhook::ACK);
+                if u.borrow().state == St::Close {
+                    return;
+                }
             }
-            fw_hold(u, seq, seg, surg);
+            fw_hold(u, seq.wrapping_add(k as u32), seg[k..].to_vec(), surg);
         } else {
             deliver_now(u, seg, surg);
             ct_seg(&p, crate::nfhook::ACK);
@@ -3274,24 +3324,47 @@ fn deliver(u: &InetRef, data: Vec<u8>, urg: bool) {
     }
 }
 
+/// データの segment を相手へ通す: ファイアウォール (あれば) と、相手の SO_ATTACH_FILTER (tcp_filter)。届く中身の
+/// バイト数 (0 なら落ちた)
+fn seg_pass(u: &InetRef, p: Option<&InetRef>, seq: u32, seg: &[u8], urg: bool) -> usize {
+    if crate::nfhook::active() && !fw_data(u, seq, seg, urg) {
+        return 0;
+    }
+    let p = match p {
+        Some(p) if p.borrow().sk.filter.is_some() => p,
+        _ => return seg.len(),
+    };
+    let (pkt, v6, mark) = {
+        let s = u.borrow();
+        (data_pkt(&s, Some(p), seq, seg, urg), s.v6, s.sk.mark)
+    };
+    tcp_filter(p, &pkt, v6, mark).map_or(0, |k| k.min(seg.len()))
+}
+
+/// Linux が lo に流すデータの segment (IP の頭から。PSH ACK、timestamp つき、窓 512)
+fn data_pkt(s: &Inet, peer: Option<&InetRef>, seq: u32, seg: &[u8], urg: bool) -> Vec<u8> {
+    use crate::nfhook;
+    let ack = peer.map_or(0, |p| p.borrow().ct_seq);
+    let ts = (crate::timer::uptime_ns() / 1_000_000) as u32;
+    let mut opt = [1u8, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+    opt[4..8].copy_from_slice(&ts.to_be_bytes());
+    opt[8..12].copy_from_slice(&ts.to_be_bytes());
+    let flags = nfhook::PSH | nfhook::ACK | if urg { 0x20 } else { 0 };
+    nfhook::tcp_ends(ends(s, false), s.sport, s.dport, seq, ack, flags, 512, &opt, ip_tos(s), ip_ttl(s), 0, seg)
+}
+
 /// データの segment を lo の決まりに通す (PSH ACK、timestamp つき、窓 512)。通れば true。reject の RST が届けば
 /// つながりはこわれる (ECONNRESET)。ICMP はつながったものにはやわらかいエラーなので何もしない
 fn fw_data(u: &InetRef, seq: u32, seg: &[u8], urg: bool) -> bool {
     // データの segment も ACK を運ぶ
     u.borrow_mut().ack_due = 0;
     use crate::nfhook;
-    let (e, sport, dport, tos, ttl, peer, sk, prio) = {
-        let s = u.borrow();
-        (ends(&s, false), s.sport, s.dport, ip_tos(&s), ip_ttl(&s), upgrade(&s.peer), (s.uid, s.gid), s.priority)
-    };
-    let ack = peer.as_ref().map_or(0, |p| p.borrow().ct_seq);
-    let ts = (crate::timer::uptime_ns() / 1_000_000) as u32;
-    let mut opt = [1u8, 1, 8, 10, 0, 0, 0, 0, 0, 0, 0, 0];
-    opt[4..8].copy_from_slice(&ts.to_be_bytes());
-    opt[8..12].copy_from_slice(&ts.to_be_bytes());
-    let flags = nfhook::PSH | nfhook::ACK | if urg { 0x20 } else { 0 };
     // 中身も (payload の決まりのため)
-    let mut pkt = nfhook::tcp_ends(e, sport, dport, seq, ack, flags, 512, &opt, tos, ttl, 0, seg);
+    let (mut pkt, sk, prio) = {
+        let s = u.borrow();
+        let peer = upgrade(&s.peer);
+        (data_pkt(&s, peer.as_ref(), seq, seg, urg), (s.uid, s.gid), s.priority)
+    };
     let reply = match nfhook::lo(&mut pkt, Some(sk), 0, prio) {
         nfhook::Path::Pass => return true,
         nfhook::Path::Out(r, _) | nfhook::Path::In(r, _) => r,
@@ -3317,13 +3390,35 @@ fn fw_hold(u: &InetRef, seq: u32, seg: Vec<u8>, urg: bool) {
     arm(u);
 }
 
-/// 送りなおし (tick から): はじめのものから決まりに通し、通ったものは届ける。また落ちれば待ちを倍に、15 回で ETIMEDOUT
+/// 送りなおし (tick から): はじめのものから決まりとフィルターに通し、通ったものは届ける。また落ちれば待ちを倍に、
+/// 15 回で ETIMEDOUT。フィルターが切ったものは残したところまで届け、のこりは倍にした待ちのあとに (Linux は進んだ
+/// ACK でも backoff を戻さない)
 fn fw_retransmit(u: &InetRef) {
     let peer = upgrade(&u.borrow().peer);
     loop {
         let front = u.borrow().fw_hold.front().cloned();
         let Some((seq, seg, urg)) = front else { break };
-        if !fw_data(u, seq, &seg, urg) {
+        let k = seg_pass(u, peer.as_ref(), seq, &seg, urg);
+        if k > 0 && k < seg.len() {
+            {
+                let mut s = u.borrow_mut();
+                s.fw_hold.pop_front();
+                s.fw_hold.push_front((seq.wrapping_add(k as u32), seg[k..].to_vec(), urg));
+                // 進んだので、あきらめるまでの数は 10 回まで
+                s.fw_tries = (s.fw_tries + 1).min(10);
+                s.fw_next = ticks() + ((HZ / 5) << s.fw_tries).min(120 * HZ);
+            }
+            deliver_now(u, seg[..k].to_vec(), false);
+            if let Some(p) = &peer {
+                ct_seg(p, crate::nfhook::ACK);
+            }
+            if u.borrow().state != St::Close {
+                arm(u);
+                notify(u);
+            }
+            return;
+        }
+        if k == 0 {
             if u.borrow().state == St::Close {
                 return;
             }

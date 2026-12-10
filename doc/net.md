@@ -273,7 +273,11 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   そこで A を返す)、mark、PAY_OFFSET、NLATTR など。raw の ICMP と ICMPv6 (raw_rcv と rawv6_rcv) は IPv4 は IP の頭から、
   IPv6 は ICMPv6 の頭から (IP の頭は SKF_NET_OFF で)、短く切るのは 1 まで。自分の番地からのものは lo (1 と 772、
   pkttype 0)、ほかは eth0。ping のソケット (ping_queue_rcv_skb) は ICMP の頭から (受けるのは echo の答えだけ:
-  ping_rcv)。TCP にはまだ動かさない
+  ping_rcv)。TCP (tcp_filter) は中どうしのつながりで、Linux が lo に流すものと同じ形のものを TCP の頭から見せる (TCP の
+  頭より短くは切らない): listen しているものは SYN に (落ちれば届かなかった SYN と同じく 1 秒からやりなおす)、
+  つなぐものは SYN-ACK に、つながったものはデータの segment に (落ちれば送りなおしの列へ。切ったものは残したところまで
+  届き、のこりは倍にした待ちのあと)。accept の子は listen しているもののフィルターを引きつぐ。3 つ目の ACK、データの
+  ない segment (ACK、FIN) と、外 (eth0) とのつながりにはかけない
 - SO_ATTACH_REUSEPORT_CBPF と SO_DETACH_REUSEPORT_BPF (Linux の reuseport_attach_prog と reuseport_select_sock): UDP は
   bind した順、TCP は listen した順の SO_REUSEPORT の組 (外れたら最後のものをその穴へ) のプログラムを、UDP は UDP の
   頭のうしろから、TCP は SYN (Linux が lo に流すもの) の TCP の頭のうしろから動かして (LEN は中身の長さ、SKF_NET_OFF
@@ -369,7 +373,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net bindif` | SO_BINDTODEVICE、*_UNICAST_IF、口でしぼる受けと送り | 164 行同じ |
 | `test/ldiff.sh [--root] sockopt` | SOL_SOCKET の 1〜90 (TCP、UDP、v6、AF_UNIX の stream と dgram) | 546 行同じ |
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
-| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink と raw の ICMP / ICMPv6 と ping で動かす、UDP と TCP の SO_REUSEPORT の組からえらぶ | --root で 433 行、なしで 366 行同じ |
+| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink と raw の ICMP / ICMPv6 と ping と TCP (lo) で動かす、UDP と TCP の SO_REUSEPORT の組からえらぶ | --root で 497 行、なしで 366 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

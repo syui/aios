@@ -5,7 +5,8 @@
 // CAP_NET_ADMIN。SO_ATTACH_REUSEPORT_CBPF / SO_DETACH_REUSEPORT_BPF の確かめと、UDP と TCP (v4 と v6) の SO_REUSEPORT
 // の組からえらぶもの (番号、組より大きい番号、SKF_AD_*、頭の読み、閉じたあとの並び、bind や listen の前につけたもの)。
 // root なら raw の ICMP と ICMPv6、ping のソケット (127.0.0.1 と ::1 への echo: 捨てる、切る、頭の読み、SKF_AD_*、GET
-// と LOCK)
+// と LOCK) と TCP と TCP6 の lo (listen しているものは SYN、つなぐものは SYN-ACK、つながったものはデータ: 捨てたものは
+// はずすと送りなおしで届く、切ったものは少しずつ届く、子が引きつぐ)
 // 出すだけのテスト (test/ldiff.sh sockfilter)
 //   aios の中で: ./sockfilter      aarch64-linux-gnu-gcc -O2 -static -o sockfilter test/sockfilter.c
 #define _GNU_SOURCE
@@ -20,8 +21,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef RTM_DELMULTICAST
@@ -1104,6 +1107,180 @@ static void rawrun(int kind) {
     close(fd);
 }
 
+// ---- TCP (lo): 受けるものに tcp_filter (TCP の頭から動かし、TCP の頭より短くは切らない)。listen しているものは
+// SYN に、つなぐものは SYN-ACK に、つながったものはデータに。落ちたものは送りなおしで届く。子は listen のものを
+// 引きつぐ ----
+
+static int tport = 7310;
+
+static socklen_t tlo(int v6, int port, struct sockaddr_storage *ss) {
+    memset(ss, 0, sizeof *ss);
+    if (v6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_addr = in6addr_loopback;
+        a->sin6_port = htons(port);
+        return sizeof *a;
+    }
+    struct sockaddr_in *a = (struct sockaddr_in *)ss;
+    a->sin_family = AF_INET;
+    a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a->sin_port = htons(port);
+    return sizeof *a;
+}
+
+static int tlisten(int v6, int port) {
+    struct sockaddr_storage ss;
+    socklen_t sl = tlo(v6, port, &ss);
+    int l = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    opt(l, SO_REUSEADDR, 1);
+    if (bind(l, (struct sockaddr *)&ss, sl) < 0 || listen(l, 8) < 0)
+        printf("tcp listen %s\n", en(errno));
+    return l;
+}
+
+static int tconnect(int v6, int port) {
+    struct sockaddr_storage ss;
+    socklen_t sl = tlo(v6, port, &ss);
+    int c = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (connect(c, (struct sockaddr *)&ss, sl) < 0 && errno != EINPROGRESS)
+        printf("tcp connect %s\n", en(errno));
+    return c;
+}
+
+// ms まで待って、つながったか、listen しているほうで accept できたか (できたものを返す)
+static int tdone(const char *what, int v6, int l, int c, int ms) {
+    struct pollfd p = {.fd = c, .events = POLLOUT};
+    int r = poll(&p, 1, ms), e = 0;
+    socklen_t el = sizeof e;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &e, &el);
+    printf("%s %-28s %s", v6 ? "tcp6" : "tcp ", what, r > 0 && !e ? "connected" : r > 0 ? en(e) : "in progress");
+    if (r > 0 && !e) {
+        struct pollfd q = {.fd = l, .events = POLLIN};
+        poll(&q, 1, 200);
+    }
+    int a = accept4(l, NULL, NULL, SOCK_NONBLOCK);
+    printf(" accept %s\n", a >= 0 ? "ok" : en(errno));
+    return a;
+}
+
+// listen しているものにつけて (side 0) か、つなぐものにつけて (side 1) つなぐ。get なら子の SO_GET_FILTER も
+static void tconn(const char *what, int v6, int side, struct sock_filter *f, int n, int get_child) {
+    int port = tport++;
+    int l = tlisten(v6, port);
+    int c = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int e = attach(side ? c : l, f, n);
+    if (e)
+        printf("tcp attach %s\n", en(e));
+    struct sockaddr_storage ss;
+    socklen_t sl = tlo(v6, port, &ss);
+    if (connect(c, (struct sockaddr *)&ss, sl) < 0 && errno != EINPROGRESS)
+        printf("tcp connect %s\n", en(errno));
+    int a = tdone(what, v6, l, c, 200);
+    if (a < 0) {
+        // はずすと、送りなおしでつながる
+        printf("%s detach %s\n", v6 ? "tcp6" : "tcp ", en(opt(side ? c : l, SO_DETACH_FILTER, 0)));
+        a = tdone("  after detach", v6, l, c, 2500);
+    }
+    if (a >= 0 && get_child)
+        get(a, v6 ? "tcp6 child" : "tcp child", 8);
+    if (a >= 0)
+        close(a);
+    close(c);
+    close(l);
+}
+#define TC(what, v6, side, ...)                      \
+    do {                                             \
+        struct sock_filter f_[] = {__VA_ARGS__};     \
+        tconn(what, v6, side, f_, N(f_), 0);         \
+    } while (0)
+
+// ms のあいだ (合わせて) a から読んで got に足す (recv ごとに | でつなぐ)。5 バイトで終わり
+static void trecv(int a, char *got, int *k, int ms) {
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    while (*k < 5) {
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        int left = ms - (int)((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000);
+        struct pollfd p = {.fd = a, .events = POLLIN};
+        if (left <= 0 || poll(&p, 1, left) <= 0)
+            break;
+        char b[8];
+        int r = recv(a, b, sizeof b, 0);
+        if (r <= 0)
+            break;
+        if (*k)
+            strcat(got, "|");
+        strncat(got, b, r);
+        *k += r;
+    }
+}
+
+// つながったものの受けるほうにつけて "hello" を送る。mode 0: 300 ms で届いたものと送り手の SIOCOUTQ、はずして 3 秒
+// までに届いたもの。1: 300 ms で届いたものだけ (届かないまま)。2: 3 秒までにみな (フィルターが切ったものは送りなおしで
+// 少しずつ届く)
+static void tdata(const char *what, int v6, struct sock_filter *f, int n, int mode) {
+    int port = tport++;
+    int l = tlisten(v6, port);
+    int c = tconnect(v6, port);
+    int a = tdone(what, v6, l, c, 200);
+    if (a < 0) {
+        close(c);
+        close(l);
+        return;
+    }
+    int e = attach(a, f, n);
+    if (e)
+        printf("tcp attach %s\n", en(e));
+    if (send(c, "hello", 5, 0) != 5)
+        printf("tcp send %s\n", en(errno));
+    char got[32] = "";
+    int k = 0;
+    for (int round = 0; round < (mode ? 1 : 2); round++) {
+        trecv(a, got, &k, round || mode == 2 ? 3000 : 300);
+        int q = -1;
+        ioctl(c, TIOCOUTQ, &q);
+        const char *when = round ? "then" : mode == 2 ? "in 3 s" : "in 300 ms";
+        printf("%s   %-26s got \"%s\" outq %d\n", v6 ? "tcp6" : "tcp ", when, got, q);
+        if (round == 0 && mode == 0)
+            printf("%s detach %s\n", v6 ? "tcp6" : "tcp ", en(opt(a, SO_DETACH_FILTER, 0)));
+    }
+    close(a);
+    close(c);
+    close(l);
+}
+#define TD(what, v6, mode, ...)                      \
+    do {                                             \
+        struct sock_filter f_[] = {__VA_ARGS__};     \
+        tdata(what, v6, f_, N(f_), mode);            \
+    } while (0)
+
+static void tfilt(int v6) {
+    int proto = v6 ? 0x86dd : 0x800;
+    TC("listen no filter", v6, 0, RET(0xffff));
+    TC("listen ret 0", v6, 0, RET(0));
+    TC("listen ret 1", v6, 0, RET(1));
+    TC("listen dport", v6, 0, LDH(2), IS(tport));
+    TC("listen other dport", v6, 0, LDH(2), IS(tport + 1));
+    TC("listen ad protocol", v6, 0, LDW(AD(PROTOCOL)), IS(proto));
+    TC("listen ad pkttype", v6, 0, LDW(AD(PKTTYPE)), IS(0));
+    TC("listen ad ifindex", v6, 0, LDW(AD(IFINDEX)), IS(1));
+    TC("listen net protocol", v6, 0, LDB(SKF_NET_OFF + (v6 ? 6 : 9)), IS(6));
+    TC("listen ll ethertype", v6, 0, LDH(SKF_LL_OFF + 12), IS(proto));
+    TC("connect ret 0", v6, 1, RET(0));
+    TC("connect ret 1", v6, 1, RET(1));
+    TC("connect syn-ack", v6, 1, LDB(13), IS(0x12));
+    TC("connect sport", v6, 1, LDH(0), IS(tport));
+    {
+        struct sock_filter f[] = {LDH(2), IS(tport)};
+        tconn("listen child", v6, 0, f, N(f), 1);
+    }
+    TD("data ret 0", v6, 0, RET(0));
+    TD("data ret 1", v6, 1, RET(1));
+    TD("data hdr + 2", v6, 2, LDB(12), S(BPF_ALU | BPF_RSH | BPF_K, 4), S(BPF_ALU | BPF_LSH | BPF_K, 2), ADD(2), RETA);
+    TD("data psh", v6, 2, LDB(13), J(BPF_JMP | BPF_JSET | BPF_K, 0x08, 0, 1), RET(0xffff), RET(0));
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     checks();
@@ -1121,5 +1298,10 @@ int main(void) {
     // ping のソケットはだれでも作れる aios と、ping_group_range が 1 0 の Linux でちがうので root だけ
     if (geteuid() == 0)
         rawrun(2);
+    // TCP につけるのは CAP_NET_ADMIN
+    if (geteuid() == 0) {
+        tfilt(0);
+        tfilt(1);
+    }
     return 0;
 }
