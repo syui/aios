@@ -29,9 +29,11 @@ impl InterfaceInner {
             }
         }
 
+        // aios: nor to a multicast destination (Linux's tcp_v4_rcv and tcp_v6_rcv drop what is not PACKET_HOST)
         if tcp_repr.control == TcpControl::Rst
             || ip_repr.dst_addr().is_unspecified()
             || ip_repr.src_addr().is_unspecified()
+            || ip_repr.dst_addr().is_multicast()
         {
             // Never reply to a TCP RST packet with another TCP RST packet. We also never want to
             // send a TCP RST packet with unspecified addresses.

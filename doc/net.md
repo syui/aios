@@ -237,8 +237,10 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   IPV6_MULTICAST_LOOP で、口がその組のその送り元を受けるなら (ip_check_mc_rcu。IGMP は入っていれば) eth0 で受けたもの
   として自分にも (dev_loopback_xmit: PRE_ROUTING と LOCAL_IN を通り、lo の数には入らない)。ff02::1 への echo には自分の
   link-local から答え (icmpv6_echo_ignore_multicast 0)、IPv4 の組あての echo には答えない
-  (icmp_echo_ignore_broadcasts)。自分の番地へは近所をさがさない (写しの smoltcp。Linux は lo で届ける)。まだ:
-  eth0 が入っている ff02::1 と solicited-node のほかの組あての ICMPv6 を raw のソケットが受けること (smoltcp が捨てる)
+  (icmp_echo_ignore_broadcasts)。自分の番地へは近所をさがさない (写しの smoltcp。Linux は lo で届ける)。ソケットが
+  入った組あて (ff02::1 と solicited-node のほか) も eth0 で受ける (ip_check_mc_rcu と ipv6_chk_mcast_addr: 写しの
+  smoltcp の set_host_groups)。hop-by-hop の頭がついたものは raw のソケットにその次の頭から渡す (raw6_local_deliver)。
+  TTL / hop limit 0 の組あては外に出さず、折りかえしだけ。組あての TCP には RST を返さない
 
 ### eth0 の IPv6 (段階 2c)
 
@@ -320,6 +322,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net hbh6` | IPV6_HOPOPTS と getsockopt | 61 行同じ |
 | `test/ldiff.sh --root --net rawproc` | /proc/net/raw と raw6、sockstat の RAW と RAW6 | 44 行同じ |
 | `test/ldiff.sh --root --net rawloop` | raw のソケットが受けるもの、組あての折りかえし | 39 行同じ |
+| `test/ldiff.sh --root --net rawgrp` | raw のソケットが入った組あて、hop-by-hop つき、TTL 0 の組あて | 50 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

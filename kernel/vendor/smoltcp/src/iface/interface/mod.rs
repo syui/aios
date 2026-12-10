@@ -153,6 +153,9 @@ pub struct InterfaceInner {
     /// calls `forget_failed_neighbors` (Linux's neigh_invalidate empties the whole arp_queue)
     #[cfg(feature = "alloc")]
     failed_neighbors: alloc::vec::Vec<IpAddress>,
+    /// aios: more multicast groups the interface listens to (the groups the host's sockets joined), besides the
+    /// all-systems / all-nodes and solicited-node groups.
+    host_groups: Option<fn(IpAddress) -> bool>,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -264,6 +267,7 @@ impl Interface {
                 neighbor_failed: alloc::vec::Vec::new(),
                 #[cfg(feature = "alloc")]
                 failed_neighbors: alloc::vec::Vec::new(),
+                host_groups: None,
                 #[cfg(feature = "medium-ieee802154")]
                 sequence_no,
                 #[cfg(feature = "medium-ieee802154")]
@@ -277,6 +281,12 @@ impl Interface {
                 rand,
             },
         }
+    }
+
+    /// aios: also listen to the multicast groups for which the function returns true (Linux's ip_check_mc_rcu and
+    /// ipv6_chk_mcast_addr on the groups the sockets joined).
+    pub fn set_host_groups(&mut self, f: Option<fn(IpAddress) -> bool>) {
+        self.inner.host_groups = f;
     }
 
     /// aios: take the IP packets (header first) that were dropped because neighbor discovery failed.
@@ -861,6 +871,10 @@ impl InterfaceInner {
 
         #[cfg(feature = "multicast")]
         if self.multicast.has_multicast_group(addr) {
+            return true;
+        }
+        // aios
+        if self.host_groups.is_some_and(|f| f(addr)) {
             return true;
         }
 

@@ -38,5 +38,13 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
 - 自分の番地あて (`src/iface/interface/mod.rs` の `lookup_hardware_addr`): 近所をさがさず、口の MAC へ (aios の
   net.rs が受け取りの列に折りかえす。Linux は lo で届けるので、近所をさがさない)。もとは自分の番地にも NS と ARP を
   出し、答えが来るまで ICMP の答えなどを捨てた。test/rawloop.c
+- 口が受ける組 (`src/iface/interface/mod.rs` の `set_host_groups` と `has_multicast_group`): aios の関数が true を返す
+  組あても受ける (Linux の ip_check_mc_rcu と ipv6_chk_mcast_addr: ソケットが入った組)。もとは 224.0.0.1、ff02::1、
+  solicited-node と smoltcp の join したものだけで、ほかの組あては捨てた。test/rawgrp.c
+- hop-by-hop の頭のついた IPv6 を raw のソケットに (`src/iface/interface/ipv6.rs` の `process_ipv6`): 次の頭と長さを
+  hop-by-hop のあとのものにして raw_socket_filter に渡す (Linux の raw6_local_deliver は ipv6_parse_hopopts のあと)。
+  もとは次の頭が hop-by-hop のままで、ICMPv6 の raw のソケットが受けなかった。test/rawgrp.c
+- 組あての TCP (`src/iface/interface/tcp.rs`): RST を返さない (Linux の tcp_v4_rcv と tcp_v6_rcv は PACKET_HOST でない
+  ものを捨てる)。set_host_groups で組あてを受けるようになったので
 
 smoltcp を上げるときは、新しい版の写しにこれらをあてなおす。

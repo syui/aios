@@ -236,8 +236,16 @@ impl InterfaceInner {
             }
         }
 
+        // aios: raw sockets see the header after a hop-by-hop header (Linux's raw6_local_deliver after
+        // ipv6_parse_hopopts)
         #[cfg(feature = "socket-raw")]
-        let handled_by_raw_socket = self.raw_socket_filter(sockets, &ipv6_repr.into(), ip_payload);
+        let raw_repr = Ipv6Repr {
+            next_header,
+            payload_len: ip_payload.len(),
+            ..ipv6_repr
+        };
+        #[cfg(feature = "socket-raw")]
+        let handled_by_raw_socket = self.raw_socket_filter(sockets, &raw_repr.into(), ip_payload);
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
 

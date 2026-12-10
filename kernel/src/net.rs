@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 
 use smoltcp::socket::dhcpv4;
 use smoltcp::wire::Ipv4Cidr;
@@ -504,6 +504,15 @@ pub fn mc_loop(ip: &[u8]) {
     }
 }
 
+/// smoltcp が受ける組 (224.0.0.1、ff02::1、solicited-node のほか): eth0 が入っている組 (ソケットが入ったもの。
+/// ip_check_mc_rcu と ip6_mc_input の ipv6_chk_mcast_addr)
+fn host_groups(a: IpAddress) -> bool {
+    match a {
+        IpAddress::Ipv4(g) => crate::igmp::has(crate::netlink::ETH_INDEX, g.to_bits()),
+        IpAddress::Ipv6(g) => mc_joined(g.to_bits()),
+    }
+}
+
 /// inject6 と、IPv4 の ICMP のエラー (受け取りの列と、poll のあとで inet.rs に)
 fn inject_to(n: &mut Net, ip: Vec<u8>) {
     let v6 = ip.first().is_some_and(|b| b >> 4 == 6);
@@ -810,6 +819,7 @@ pub fn init() {
     let mut cfg = Config::new(mac.into());
     cfg.random_seed = crate::rand::u64();
     let mut iface = Interface::new(cfg, &mut dev, now());
+    iface.set_host_groups(Some(host_groups));
     crate::addrconf::init(virtio_mac(&dev));
     set_addrs(&mut iface, None);
     let mut sockets = SocketSet::new(Vec::new());
