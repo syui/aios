@@ -78,7 +78,7 @@ image/*.json をみな 2 回作って 1 バイトもちがわないかを見て�
 ai/repo のパッケージが新しくなれば image も新しくなる。arm64 だけ (x86 では `--platform linux/arm64` と qemu)。
 
 ```sh
-docker run --rm ghcr.io/syui/aios-node:26.13.1 -e 'console.log(process.version)'
+docker run --rm ghcr.io/syui/aios-node:26.15.0 -e 'console.log(process.version)'
 ```
 
 ## gitea (image/gitea.json)
@@ -152,8 +152,8 @@ docker も root もいらない (user/src/bin/aibox.rs、user/src/lib/ocistore.r
 IMAGE のあとはみな image へ (docker run と同じ)。
 
 ```sh
-aibox --image ghcr.io/syui/aios-node:26.13.1 -e 'console.log(process.version)'   # なければ ap image pull で取る
-aibox -b ~/app:/app:ro -e NODE_ENV=production --image ghcr.io/syui/aios-node:26.13.1 /app/main.js
+aibox --image ghcr.io/syui/aios-node:26.15.0 -e 'console.log(process.version)'   # なければ ap image pull で取る
+aibox -b ~/app:/app:ro -e NODE_ENV=production --image ghcr.io/syui/aios-node:26.15.0 /app/main.js
 aibox --image public.ecr.aws/docker/library/alpine:3.22 sh                         # よその image も (arm64 のもの)
 aibox --image ./node.tar                                                          # ap image -o で作ったもの
 ap image pull NAME... / ap image ls / ap image rm NAME...                         # 置き場 (~/.cache/aios/images)

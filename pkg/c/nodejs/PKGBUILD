@@ -4,7 +4,7 @@
 #   共有ライブラリは musl の libc.so と libgcc_s.so.1 (libunwind パッケージ。Zig で作った LLVM の libunwind) だけ。
 #   npm -g で入れるもの (pnpm など) は /usr/local に (/opt/c/etc/npmrc の prefix)
 pkgname=nodejs
-pkgver=26.13.1
+pkgver=26.15.0
 pkgrel=1
 pkgdesc='JavaScript runtime built on V8, with npm (unofficial-builds linux-arm64-musl, for aios)'
 arch=('aarch64')
@@ -13,7 +13,7 @@ license=('MIT')
 depends=('musl' 'libunwind')
 backup=(opt/c/etc/npmrc)
 source=("https://unofficial-builds.nodejs.org/download/release/v$pkgver/node-v$pkgver-linux-arm64-musl.tar.xz")
-sha256sums=('8cc9e687c32c40d6d849a4058fdf4ab8a1248a95b5758fa22eaf1b7069869b76')
+sha256sums=('a3369dc58f87d7bf60c98acbc7ff50ea45b2f0628719fa550e67a24c9664aa69')
 
 prepare() {
   rm -rf "node-v$pkgver-linux-arm64-musl"

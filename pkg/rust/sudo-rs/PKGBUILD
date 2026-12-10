@@ -1,7 +1,7 @@
 # aios (aarch64) 用。Arch なら: CARCH=aarch64 makepkg (ほかでは bin/mkpkg.sh pkg/rust/sudo-rs)
 # aios には PAM ライブラリがないので、aios_pam.rs (/etc/shadow を見る小さな PAM) を中に入れる
 pkgname=sudo-rs
-pkgver=0.2.15
+pkgver=0.2.16
 pkgrel=1
 pkgdesc='Memory safe implementation of sudo and su, with a built-in PAM for aios'
 arch=('aarch64')

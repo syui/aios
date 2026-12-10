@@ -48,7 +48,7 @@
     "linux": {
       "rust": {
         "coreutils": "0.13.0",
-        "findutils": "0.11.0", "grep": "0.2.0", "sudo-rs": "0.2.15",
+        "findutils": "0.11.0", "grep": "0.2.0", "sudo-rs": "0.2.16",
         "ripgrep": "16.0.0", "uv": "0.13.13", "mcpfs": "0.1.0.20261201"
       },
       "c": {
@@ -65,11 +65,11 @@
 
         "ncurses": "6.6", "libevent": "2.1.13",
         "zsh": "5.9.2", "vim": "9.2.1470", "tmux": "3.8", "openssh": "10.6p2", "jq": "1.8.2",
-        "libunwind": "0.16.0", "nodejs": "26.13.1", "cargo": "1.100.1", "less": "710",
+        "libunwind": "0.16.0", "nodejs": "26.15.0", "cargo": "1.100.1", "less": "710",
 
         "procps-ng": "4.0.7", "gawk": "5.4.2", "libarchive": "3.8.11", "gzip": "1.15", "xz": "5.8.5",
         "bzip2": "1.0.8", "zstd": "1.6.0", "patch": "2.8.1", "make": "4.4.1", "file": "5.48", "tree": "2.3.2",
-        "toybox": "0.8.15", "iproute2": "7.3.0", "diffutils": "3.12", "sed": "4.10", "vlc": "3.0.24", "llama.cpp": "1.1.1", "claude": "2.1.337", "apparmor": "5.0.2", "nftables": "1.1.7", "pnpm": "12.26.0", "conntrack-tools": "1.4.9", "python": "3.13.18", "libdeflate": "1.27", "libjpeg-turbo": "3.2.1", "libtiff": "4.7.2", "fmt": "12.1.0", "imath": "3.2.3", "minizip-ng": "4.2.2", "onetbb": "2022.3.0", "openjph": "0.25.3", "pystring": "1.1.5", "yaml-cpp": "0.8.0", "opencolorio": "2.5.2", "openexr": "3.4.19", "opensubdiv": "3.7.0", "openimageio": "3.1.20.0", "blender": "5.3.1", "brotli": "1.2.1", "gitea": "28.4.0", "gcc-libs": "16.2.0", "openssl": "4.1.1", "go": "1.27.4", "postgresql": "19.0", "protobuf": "36.2", "redis": "8.12.1", "bash": "5.3.20", "fuse3": "3.18.3"
+        "toybox": "0.8.15", "iproute2": "7.3.0", "diffutils": "3.12", "sed": "4.10", "vlc": "3.0.24", "llama.cpp": "1.1.1", "claude": "2.1.337", "apparmor": "5.0.2", "nftables": "1.1.7", "pnpm": "12.28.0", "conntrack-tools": "1.4.9", "python": "3.13.18", "libdeflate": "1.27", "libjpeg-turbo": "3.2.1", "libtiff": "4.7.2", "fmt": "12.1.0", "imath": "3.2.3", "minizip-ng": "4.2.2", "onetbb": "2022.3.0", "openjph": "0.25.3", "pystring": "1.1.5", "yaml-cpp": "0.8.0", "opencolorio": "2.5.2", "openexr": "3.4.19", "opensubdiv": "3.7.0", "openimageio": "3.1.20.0", "blender": "5.3.1", "brotli": "1.2.1", "gitea": "28.4.0", "gcc-libs": "16.2.0", "openssl": "4.1.1", "go": "1.27.4", "postgresql": "19.0", "protobuf": "36.2", "redis": "8.12.1", "bash": "5.3.20", "fuse3": "3.18.3"
       },
       "uv":  { "python": "3.15.1" }
     }
