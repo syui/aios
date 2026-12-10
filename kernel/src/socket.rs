@@ -24,6 +24,7 @@ const ENOTSOCK: i64 = 88;
 const ESOCKTNOSUPPORT: i64 = 94;
 const ECONNABORTED: i64 = 103;
 const ENOBUFS: i64 = 105;
+const ENOPROTOOPT: i64 = 92;
 const EPROTONOSUPPORT: i64 = 93;
 const EOPNOTSUPP: i64 = 95;
 const EAFNOSUPPORT: i64 = 97;
@@ -92,6 +93,9 @@ pub struct Socket {
     isolated: bool,
     /// ICMP6_FILTER (Raw6。0 はみなとおす)
     filter6: [u32; 8],
+    /// 入っているマルチキャストの組 (IP_ADD_MEMBERSHIP、IPV6_JOIN_GROUP、送り元のしぼり: inet.rs の mc_holder。
+    /// はじめて使うときに作る)
+    mc: Option<crate::inet::InetRef>,
 }
 
 pub type SockRef = Rc<RefCell<Socket>>;
@@ -146,6 +150,9 @@ fn wait(nonblock: bool) -> Result<(), i64> {
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        if let Some(u) = self.mc.take() {
+            crate::inet::mc_release(&u);
+        }
         let Some(h) = self.handle.take() else { return };
         if let Some(n) = net::get() {
             n.sockets.remove(h);
@@ -153,7 +160,25 @@ impl Drop for Socket {
     }
 }
 
+/// raw と ping のソケットで inet.rs の組に渡す option: raw の ICMPv6 は SOL_IPV6 の IPV6_ADD / DROP_MEMBERSHIP、
+/// IPV6_MULTICAST_ALL、MCAST_*、ほかは SOL_IP の IP_ADD_MEMBERSHIP から IP_MULTICAST_ALL まで
+fn mc_opt(raw6: bool, level: u64, opt: u64) -> bool {
+    if raw6 { level == 41 && matches!(opt, 20 | 21 | 29 | 42..=48) } else { level == 0 && matches!(opt, 35..=49) }
+}
+
+/// ちがう版の level (raw の ICMPv6 の SOL_IP と、IPv4 の SOL_IPV6): ENOPROTOOPT (ipv6_setsockopt は SOCK_RAW の SOL_IP
+/// を UDP に渡さず、ip_setsockopt は SOL_IP のほかを見ない)
+fn other_level(raw6: bool, level: u64) -> bool {
+    level == if raw6 { 0 } else { 41 }
+}
+
 impl Socket {
+    /// 組を持つもの (はじめてなら作る)
+    fn mc(&mut self) -> crate::inet::InetRef {
+        let family = if self.proto == Proto::Raw6 { AF_INET6 } else { AF_INET } as u16;
+        self.mc.get_or_insert_with(|| crate::inet::mc_holder(family)).clone()
+    }
+
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
         self.recv(buf, false, false).map(|(n, _)| n)
     }
@@ -913,6 +938,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
                 ipproto: 58,
                 isolated,
                 filter6: [0; 8],
+                mc: None,
             };
             if !isolated {
                 s.bind_raw()?;
@@ -947,6 +973,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             ipproto: protocol as u8,
             isolated,
             filter6: [0; 8],
+            mc: None,
         };
         // raw は作ったときから受ける (traceroute は受ける口を poll で待つだけで、送らない)
         if s.proto == Proto::Raw && !isolated {
@@ -1339,16 +1366,19 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
     let len = i32::from_le_bytes(l);
     // IP_MSFILTER と MCAST_MSFILTER (IPv6 のものも): 頭 (組と口、たのむ送り元の数) を読んでから。頭より短ければ
     // EINVAL。書くのは頭とたのまれた数までの送り元 (len を見ない: do_ip_getsockopt と ipv6_get_msfilter)
-    if let Sock::Inet(_, u) = &s
-        && ((level == 0 && (opt == 41 || opt == 48)) || (level == 41 && opt == 48))
-    {
+    let msf = match &s {
+        Sock::Inet(_, u) if (level == 0 && (opt == 41 || opt == 48)) || (level == 41 && opt == 48) => Some(u.clone()),
+        Sock::Smol(x) if mc_opt(x.borrow().proto == Proto::Raw6, level, opt) && (opt == 41 || opt == 48) => Some(x.borrow_mut().mc()),
+        _ => None,
+    };
+    if let Some(u) = msf {
         let head = if opt == 41 { 16 } else { 144 };
         if len < head {
             return Err(crate::why::inval());
         }
         let mut h = alloc::vec![0u8; head as usize];
         pt.copy_in(&mut h, val).ok_or(-EFAULT)?;
-        let v = crate::inet::msfilter_get(u, level as i32, opt as i32, &h)?;
+        let v = crate::inet::msfilter_get(&u, level as i32, opt as i32, &h)?;
         pt.copy_out(lenp, &(v.len() as u32).to_le_bytes()).ok_or(-EFAULT)?;
         pt.copy_out(val, &v).ok_or(-EFAULT)?;
         return Ok(0);
@@ -1364,6 +1394,12 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
             let mut b = s.borrow().hopopts.clone();
             b.truncate(len as usize);
             b
+        }
+        Sock::Smol(s) if other_level(s.borrow().proto == Proto::Raw6, level) => return Err(-ENOPROTOOPT),
+        // IPV6_MULTICAST_ALL と IP_MULTICAST_ALL (組を持つもの。組に入る option は inet.rs が ENOPROTOOPT)
+        Sock::Smol(s) if mc_opt(s.borrow().proto == Proto::Raw6, level, opt) => {
+            let u = s.borrow_mut().mc();
+            crate::inet::getsockopt(&u, level as i32, opt as i32, len)?
         }
         // ICMP6_FILTER (raw の ICMPv6: 32 バイト)
         Sock::Smol(s) if (level, opt) == (58, 1) && s.borrow().proto == Proto::Raw6 => {
@@ -1745,6 +1781,23 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
             crate::inet::setsockopt(&u, level as i32, opt as i32, &b)
         }
         Sock::Smol(s) => {
+            let raw6 = s.borrow().proto == Proto::Raw6;
+            if other_level(raw6, level) {
+                return Err(-ENOPROTOOPT);
+            }
+            // マルチキャストの組 (inet.rs の UDP と同じ。長さの決まりも)
+            if mc_opt(raw6, level, opt) {
+                let msf = opt == 41 || opt == 48;
+                if msf && len > 131072 {
+                    return Err(-ENOBUFS);
+                }
+                b.resize((len as usize).min(if msf { 131072 } else { 512 }), 0);
+                if !b.is_empty() {
+                    proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
+                }
+                let u = s.borrow_mut().mc();
+                return crate::inet::setsockopt(&u, level as i32, opt as i32, &b);
+            }
             // ICMP6_FILTER (raw の ICMPv6: 32 バイトより長ければ 32 まで)
             if (level, opt) == (58, 1) && s.borrow().proto == Proto::Raw6 {
                 let mut v = [0u8; 32];

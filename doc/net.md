@@ -171,7 +171,9 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
   virtio::index_of)。マルチキャストの一覧 (ip maddr) は AF_INET (igmp::list)、AF_INET6 (addrconf::mc_list)、PF_PACKET
 - IPv4 のマルチキャスト (kernel/src/igmp.rs と inet.rs、Linux の net/ipv4/igmp.c): IP_ADD_MEMBERSHIP / DROP_MEMBERSHIP
   (ip_mreq と ip_mreqn) と SOL_IP の MCAST_JOIN_GROUP / LEAVE_GROUP で UDP のソケット (v6only でない AF_INET6 も) が組に
-  入る。口は番号、番地 (127.0.0.0/8 は lo)、組への道 (eth0) の順に決め、エラー (EINVAL、ENODEV、EADDRINUSE、
+  入る。raw と ping のソケット (socket.rs) も inet.rs の組だけを持つもの (mc_holder) で同じく入り、閉じると出る (raw の
+  ICMPv6 は SOL_IPV6 のもの。ちがう版の level は ENOPROTOOPT)。口は番号、番地 (127.0.0.0/8 は lo)、組への道 (eth0) の
+  順に決め、エラー (EINVAL、ENODEV、EADDRINUSE、
   EADDRNOTAVAIL、TCP の EPROTO) と 1 つのソケットに 20 まで (igmp_max_memberships: ENOBUFS) も Linux と同じ。口の組は新
   しいものが先で users を数え、できる・なくなると RTNLGRP_IPV4_MCADDR に知らせ、IGMPv3 の報告 (224.0.0.22 へ、robustness
   の 2 回。lo では送り元が 0.0.0.0) を出し、eth0 なら virtio-net の MAC の表 (MAC_TABLE_SET) を変える。送り元のしぼり
@@ -192,7 +194,7 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
   IP_MULTICAST_TTL (1)、IP_MULTICAST_IF (口と送り元)、IP_MULTICAST_LOOP (口がその組のその送り元を受けるなら自分にも)。
   /proc/net/igmp (igmp_mc_seq_show) は口ごとの組と users、/proc/net/mcfilter (igmp_mcf_seq_show) は口の組の送り元と
   INCLUDE / EXCLUDE の数。まだ: lo の口へ送るマルチキャスト (折りかえしだけ)、raw の IGMP のソケットが自分の折りかえし
-  を受けること
+  を受けること、raw のソケットが受けるときのソケットのしぼり (ip_mc_sf_allow。IPv6 は bind したものの inet6_mc_check)
 
 確かめかた (`--net` の手本の Linux は ip=dhcp の virtio-net で、aios の VM と同じ 10.0.2.15/24 とゲートウェイ 10.0.2.2):
 
@@ -207,6 +209,7 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
 | `test/ldiff.sh --net igmpsf` | 送り元をしぼる組の sockopt、/proc/net/mcfilter、受けるしぼり | 256 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net igmpsfrep` | ALLOW、BLOCK、TO_IN、TO_EX | 440 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net igmpq` | 問い合わせ (送り元、v1 / v2) | 966 行同じ |
+| `test/ldiff.sh --root --net rawmc` | raw のソケットの組 (IPv4 と IPv6)、送り元、閉じると出る | 47 行同じ |
 
 rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合わせた VM では、はじめの知らせがちがって見える。
 

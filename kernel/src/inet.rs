@@ -488,8 +488,35 @@ fn wait(chan: usize, timeo: u64, until: u64) -> Result<(), i64> {
 
 /// 新しいソケット (持ち主と NET を決めて: タイマから作るもの (受ける口、TIME_WAIT) は、いまのプロセスのものでない)
 fn new_sock_as(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef {
+    let u = new_inet(tcp, protocol, uid, gid, netns);
+    let a = all();
+    let sweep = SWEEP.get();
+    if a.len() >= *sweep {
+        a.retain(|w| w.strong_count() > 0);
+        *sweep = (a.len() * 2).max(64);
+    }
+    a.push(Rc::downgrade(&u));
+    u
+}
+
+/// raw と ping のソケット (socket.rs の smoltcp のもの) の組。Linux の raw と ping も inet_sock と ipv6_pinfo の組の
+/// 一覧を持ち、ip_mc_join_group と ipv6_sock_mc_join は UDP と同じ。組の欄だけを使う Inet (ソケットの表には入れない)
+pub fn mc_holder(family: u16) -> InetRef {
+    let c = proc::current_cred_ref();
+    let u = new_inet(false, 255, c.fsuid, c.fsgid, crate::ns::net().unwrap_or(0));
+    u.borrow_mut().family = family;
+    u
+}
+
+/// mc_holder の組を出る (閉じるとき: ipv6_sock_mc_close と ip_mc_drop_socket)
+pub fn mc_release(u: &InetRef) {
+    mc6_close(u);
+    mc4_close(u);
+}
+
+fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef {
     let now = crate::timer::coarse_epoch_ns();
-    let u = Rc::new(RefCell::new(Inet {
+    Rc::new(RefCell::new(Inet {
         tcp,
         unhashed: None,
         was_conn: false,
@@ -614,15 +641,7 @@ fn new_sock_as(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetR
         fw_next: 0,
         fw_tries: 0,
         fw_fin: false,
-    }));
-    let a = all();
-    let sweep = SWEEP.get();
-    if a.len() >= *sweep {
-        a.retain(|w| w.strong_count() > 0);
-        *sweep = (a.len() * 2).max(64);
-    }
-    a.push(Rc::downgrade(&u));
-    u
+    }))
 }
 
 /// socket(AF_INET, SOCK_STREAM | SOCK_DGRAM, protocol): 型と protocol は呼ぶほうで見た (socket.rs の inet_check)
