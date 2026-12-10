@@ -6,7 +6,7 @@
 #   ディスクは 15GB ほど、時間は 4 コアで数時間
 #   musl のためのパッチは Alpine Linux (aports/community/firefox) のものを使わせてもらっている
 pkgname=firefox
-pkgver=161.0.1
+pkgver=162.0
 pkgrel=1
 pkgdesc='Mozilla Firefox web browser (Wayland only, for aios)'
 arch=('aarch64')
@@ -23,9 +23,10 @@ source=("https://archive.mozilla.org/pub/firefox/releases/$pkgver/source/firefox
         sandbox-sched_setscheduler.patch
         aios-configure.patch
         wayland-without-dbus.patch
+        buffersurface-widgetutils.patch
         aios-prefs.js)
-sha256sums=('6b87d451c34a5d9887ba8943fd422b41178c0ec8e7fe5e06e96a9d7689947967'
-            SKIP SKIP SKIP SKIP SKIP SKIP)
+sha256sums=('a153aa09209517df35a7adf2c74a2b91d10f0a7f39603387e6cd926c3074d635'
+            SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
 
 # ビルドするマシンの LLVM (clang-20 / llvm-20 があればそれ)
 _llvm=${FIREFOX_LLVM:-20}
@@ -35,8 +36,11 @@ prepare() {
   tar -xf "${source[0]##*/}"
   cd "firefox-$pkgver"
   # musl の pthread_t (ポインタ) のための audio_thread_priority のパッチは、159.0 の 0.38.0 に入ったのでいらない
+  # buffersurface-widgetutils.patch: 162.0 の BufferSurface.cpp は GdkIsWaylandDisplay を使うのに WidgetUtilsGtk.h を
+  # 読まない (X11 のあるビルドでは unified の前のファイルが読んでいた)。Wayland だけのビルドで止まる。上流の main と同じ
   local p
-  for p in fix-fortify-system-wrappers musl-no-linux-prctl sandbox-sched_setscheduler aios-configure wayland-without-dbus; do
+  for p in fix-fortify-system-wrappers musl-no-linux-prctl sandbox-sched_setscheduler aios-configure \
+    wayland-without-dbus buffersurface-widgetutils; do
     patch -p1 < "$srcdir/$p.patch"
   done
 }

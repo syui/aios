@@ -9,7 +9,7 @@
     "/opt/c/lib/libz.so.1",
     "/opt/c/lib/libz.so.1.4",
     "/opt/c/lib/libzstd.so.1",
-    "/opt/c/lib/libzstd.so.1.5.7",
+    "/opt/c/lib/libzstd.so.1.6.0",
     "/opt/c/lib/postgresql",
     "/opt/c/share/postgresql",
     "/opt/c/bin/postgres",

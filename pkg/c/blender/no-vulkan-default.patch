@@ -1,5 +1,5 @@
---- blender-5.3.0/source/blender/windowmanager/intern/wm_files.cc
-+++ blender-5.3.0/source/blender/windowmanager/intern/wm_files.cc
+--- a/source/blender/windowmanager/intern/wm_files.cc
++++ b/source/blender/windowmanager/intern/wm_files.cc
 @@ -516,6 +516,13 @@
      return;
    }
