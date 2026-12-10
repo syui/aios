@@ -37,6 +37,10 @@ const ENOENT: i64 = 2;
 const EBADF: i64 = 9;
 const ERANGE: i64 = 34;
 const EMSGSIZE: i64 = 90;
+/// smoltcp の raw と ICMP のソケットの入れ物: 送るほうはいちばん大きいもの (IPv6 の頭と 65535 バイト) が 1 つ、受ける
+/// ほうは 2 つ入る大きさ (Linux は lo で 65535 バイトまでの echo を送り受けする。raw は送ったものの折りかえしと答え)
+const PKT_TX: usize = 40 + 65535;
+const PKT_RX: usize = 2 * PKT_TX;
 const ENODEV: i64 = 19;
 const EADDRNOTAVAIL: i64 = 99;
 
@@ -542,7 +546,7 @@ impl Socket {
                     self.sock_error()?;
                     let s = raw_sock(h);
                     if s.can_recv() {
-                        let mut pkt = vec![0u8; 65536];
+                        let mut pkt = vec![0u8; PKT_TX];
                         let k = if peek { s.peek_slice(&mut pkt) } else { s.recv_slice(&mut pkt) }.map_err(|_| crate::why::inval())?;
                         if k < 41 {
                             if peek {
@@ -780,7 +784,7 @@ impl Socket {
             (_, 2) => (IpVersion::Ipv4, IpProtocol::Igmp),
             _ => (IpVersion::Ipv4, IpProtocol::Icmp),
         };
-        let mut sock = raw::Socket::new(ver, proto, raw::PacketBuffer::new(meta(), vec![0; 16 * 1024]), raw::PacketBuffer::new(meta(), vec![0; 16 * 1024]));
+        let mut sock = raw::Socket::new(ver, proto, raw::PacketBuffer::new(meta(), vec![0; PKT_RX]), raw::PacketBuffer::new(meta(), vec![0; PKT_TX]));
         sock.set_filter(Some((raw_filter, self.ino)));
         let h = n()?.sockets.add(sock);
         self.handle = Some(h);
@@ -801,7 +805,7 @@ impl Socket {
             return Ok(h);
         }
         let meta = || vec![icmp::PacketMetadata::EMPTY; 16];
-        let mut sock = icmp::Socket::new(icmp::PacketBuffer::new(meta(), vec![0; 16 * 1024]), icmp::PacketBuffer::new(meta(), vec![0; 16 * 1024]));
+        let mut sock = icmp::Socket::new(icmp::PacketBuffer::new(meta(), vec![0; PKT_RX]), icmp::PacketBuffer::new(meta(), vec![0; PKT_TX]));
         let id = self.local.map(|l| l.port).filter(|&p| p != 0).unwrap_or_else(next_id);
         sock.bind(icmp::Endpoint::Ident(id)).map_err(|_| -EADDRINUSE)?;
         sock.set_hop_limit(self.ttl);
