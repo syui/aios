@@ -238,22 +238,9 @@ fn raw_match(m: &RawMatch, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> bool {
 /// 外のあて先と)。info は frag needed の MTU と parameter problem の場所
 pub fn icmp_err(ip: &[u8], ifindex: u32) {
     let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-    let ihl = (ip[0] & 15) as usize * 4;
-    let tot = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
-    let Some(icmp) = ip.get(ihl..tot) else { return };
-    // 中の IP の頭と 8 バイトがあるもの (icmp_socket_deliver の pskb_may_pull)
-    let iihl = icmp.get(8).map_or(0, |b| (b & 15) as usize * 4);
-    if iihl < 20 || icmp.len() < 8 + iihl + 8 {
-        return;
-    }
-    let (typ, code, inner) = (icmp[0], icmp[1], &icmp[8..]);
-    let info = match typ {
-        3 if code > 15 => return,
-        3 if code == 4 => u16::from_be_bytes([icmp[6], icmp[7]]) as u32,
-        12 => icmp[4] as u32,
-        3 | 4 | 11 => 0,
-        _ => return,
-    };
+    let Some(p) = crate::inet::icmp4_parse(ip) else { return };
+    let (typ, code, info, inner) = p;
+    let iihl = (inner[0] & 15) as usize * 4;
     let a = |x: u32| IpAddress::Ipv4(Ipv4Address::from_bits(x));
     let (isrc, idst, iproto, l4) = (be32(&inner[12..]), be32(&inner[16..]), inner[9], &inner[iihl..]);
     let echo = (iproto == 1 && l4[0] == 8 && l4[1] == 0).then(|| u16::from_be_bytes([l4[4], l4[5]]));

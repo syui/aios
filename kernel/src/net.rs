@@ -287,8 +287,8 @@ static MC4_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
 /// ソケット (eth0 への UDP、raw と ping) がある (TXTS_WAIT) ときだけ写して、poll のあとで inet.rs の tx_ts_frame に
 /// (Linux の __dev_queue_xmit と start_xmit / loopback_xmit の skb_tx_timestamp)
 static TXTS_LATER: Bkl<Vec<(Vec<u8>, bool)>> = Bkl::new(Vec::new());
-/// 自分あての IPv4 の ICMP のエラー (IP の頭から) と受けた口: poll のあとで raw と ping のソケットに (socket.rs の
-/// icmp_err)
+/// 自分あての IPv4 の ICMP のエラー (IP の頭から) と受けた口: poll のあとで raw と ping のソケット (socket.rs の
+/// icmp_err) と UDP (inet.rs の icmp4_udp) に
 static ICMP4_LATER: Bkl<Vec<(Vec<u8>, u32)>> = Bkl::new(Vec::new());
 pub static TXTS_WAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// 送り受けの数 (eth0 と lo): 受けたバイト, 受けたフレーム, 出したバイト, 出したフレーム
@@ -1191,6 +1191,7 @@ pub fn poll() {
     let later4 = core::mem::take(ICMP4_LATER.get());
     for (ip, dev) in later4 {
         crate::socket::icmp_err(&ip, dev);
+        crate::inet::icmp4_udp(&ip, dev);
     }
     let later6 = core::mem::take(ICMP6_LATER.get());
     for r in later6 {

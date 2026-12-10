@@ -2356,7 +2356,7 @@ pub fn icmp_error(r: &[u8]) {
             if let Some(u) = udp_lookup(0, da, dp, sa, sp, None)
                 && u.try_borrow_mut().is_ok()
             {
-                icmp_err_udp(&u, &inner[ihl + 8..], da, dp, sa, code, offender, crate::netlink::ETH_INDEX as u32);
+                unreach_udp(&u, &inner[ihl + 8..], da, dp, sa, code, offender, crate::netlink::ETH_INDEX as u32);
             }
         }
         _ => {}
@@ -5415,12 +5415,64 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
 
 /// ICMP の port unreachable を受けた (Linux の __udp4_lib_err と ip_icmp_error)
 fn icmp_unreach(u: &InetRef, data: &[u8], daddr: u32, dport: u16, saddr: u32) {
-    icmp_err_udp(u, data, daddr, dport, saddr, 3, daddr, 1);
+    unreach_udp(u, data, daddr, dport, saddr, 3, daddr, 1);
 }
 
-/// raw と ping のソケット (socket.rs の icmp_err と icmp6_err) が受けた ICMP / ICMPv6 のエラー: ping は ping の
-/// ソケット (ほかは raw)、to は送ったもののあて先、offender は ICMP を送ってきた番地、local と ifindex はそれを受けた
-/// 番地と口、info は frag needed と packet too big の MTU、data は送ったものの IP の頭のうしろ
+/// 自分あての ICMP のエラー (IP の頭から) の型、code、info と、中の IP の頭から (icmp_unreach と icmp_socket_deliver:
+/// 中の IP の頭と 8 バイトのないもの、code が 15 をこえる到達不能、断片の組みたての時間切れ、ほかの型は捨てる。info は
+/// frag needed の MTU と parameter problem の場所)
+pub fn icmp4_parse(ip: &[u8]) -> Option<(u8, u8, u32, &[u8])> {
+    let ihl = (*ip.first()? & 15) as usize * 4;
+    let tot = (u16::from_be_bytes([*ip.get(2)?, *ip.get(3)?]) as usize).min(ip.len());
+    let icmp = ip.get(ihl..tot)?;
+    let iihl = icmp.get(8).map_or(0, |b| (b & 15) as usize * 4);
+    if iihl < 20 || icmp.len() < 8 + iihl + 8 {
+        return None;
+    }
+    let (typ, code) = (icmp[0], icmp[1]);
+    let info = match (typ, code) {
+        (3, 4) => u16::from_be_bytes([icmp[6], icmp[7]]) as u32,
+        (3, c) if c > 15 => return None,
+        (12, _) => icmp[4] as u32,
+        (11, 1) => return None,
+        (3 | 4 | 11, _) => 0,
+        _ => return None,
+    };
+    Some((typ, code, info, &icmp[8..]))
+}
+
+/// 自分あての ICMP のエラー (IP の頭から。eth0 と lo で受けたもの) を、中の UDP のデータグラムを送ったソケットに
+/// (icmp_socket_deliver の __udp4_lib_err: さがすのは中のあて先と送り元と、受けた口)
+pub fn icmp4_udp(ip: &[u8], ifindex: u32) {
+    let Some((typ, code, info, inner)) = icmp4_parse(ip) else { return };
+    let ihl = (inner[0] & 15) as usize * 4;
+    if inner[9] != 17 {
+        return;
+    }
+    let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let (sa, da) = (be32(&inner[12..16]), be32(&inner[16..20]));
+    let sp = u16::from_be_bytes([inner[ihl], inner[ihl + 1]]);
+    let dp = u16::from_be_bytes([inner[ihl + 2], inner[ihl + 3]]);
+    let found = udp_lookup(0, da, dp, sa, sp, Some(ifindex as i32));
+    let Some(u) = found.filter(|u| u.try_borrow_mut().is_ok()) else { return };
+    let e = IcmpErr {
+        v6: false,
+        ping: false,
+        typ,
+        code,
+        info,
+        to: da as u128,
+        offender: be32(&ip[12..16]) as u128,
+        local: be32(&ip[16..20]) as u128,
+        ifindex,
+        data: &inner[ihl + 8..],
+    };
+    icmp_err_udp(&u, &e, sa, dp);
+}
+
+/// raw と ping のソケット (socket.rs の icmp_err と icmp6_err) と UDP (icmp4_udp) が受けた ICMP / ICMPv6 のエラー: ping
+/// は ping のソケット (ほかは raw)、to は送ったもののあて先、offender は ICMP を送ってきた番地、local と ifindex はそれ
+/// を受けた番地と口、info は frag needed と packet too big の MTU、data は送ったものの IP の頭のうしろ
 pub struct IcmpErr<'a> {
     pub v6: bool,
     pub ping: bool,
@@ -5481,35 +5533,64 @@ pub fn sk_icmp_err(u: &InetRef, e: &IcmpErr, connected: bool) {
     notify(u);
 }
 
-/// ICMP の到達不能 (code) を受けた UDP。IP_RECVERR ならいつも、でなければ致命のもの (icmp_err_convert の fatal) で
-/// connect したものだけ、エラーを覚える。offender は ICMP を送ってきたアドレス
+/// ICMP の到達不能 (code) を受けた UDP (lo の閉じたポートとファイアウォールが返すもの。data は送ったもので、ICMP に
+/// のるのは 576 バイトまで: IP と ICMP の頭、送ったものの IP と UDP の頭をのぞいた中身)。offender は ICMP を送ってきた
+/// アドレス
 #[allow(clippy::too_many_arguments)]
-fn icmp_err_udp(u: &InetRef, data: &[u8], daddr: u32, dport: u16, saddr: u32, code: u8, offender: u32, ifindex: u32) {
-    let (errno, fatal) = crate::nfhook::icmp_errno(code);
-    let deliver = {
+fn unreach_udp(u: &InetRef, data: &[u8], daddr: u32, dport: u16, saddr: u32, code: u8, offender: u32, ifindex: u32) {
+    let keep = data.len().min(576 - 20 - 8 - 20 - 8);
+    let e = IcmpErr {
+        v6: false,
+        ping: false,
+        typ: 3,
+        code,
+        info: 0,
+        to: daddr as u128,
+        offender: offender as u128,
+        local: saddr as u128,
+        ifindex,
+        data: &data[..keep],
+    };
+    icmp_err_udp(u, &e, saddr, dport);
+}
+
+/// ICMP のエラーを受けた UDP (Linux の __udp4_lib_err と ip_icmp_error)。errno は到達不能が icmp_err_convert (frag
+/// needed は EMSGSIZE で致命、IP_MTU_DISCOVER が DONT なら知らせない)、parameter problem が EPROTO (致命)、時間切れが
+/// EHOSTUNREACH で、source quench は知らせない。IP_RECVERR ならいつも、でなければ致命のもので connect したものだけ、
+/// エラーを覚える。saddr と dport は送ったものの送り元とあて先のポート
+fn icmp_err_udp(u: &InetRef, e: &IcmpErr, saddr: u32, dport: u16) {
+    let errno = {
         let s = u.borrow();
+        let (errno, fatal) = match (e.typ, e.code) {
+            (3, 4) if s.pmtudisc == 0 => return,
+            (3, 4) => (EMSGSIZE, true),
+            (3, c) => crate::nfhook::icmp_errno(c),
+            (4 | 5, _) => return,
+            (12, _) => (EPROTO, true),
+            _ => (113, false), // EHOSTUNREACH
+        };
         // 自分あてか (送り元と相手で、このソケットが受けるものか)
         let mine = s.rcv_saddr == 0 || s.rcv_saddr == saddr;
+        let daddr = e.to as u32;
         let peer_ok = s.daddr == 0 || (s.daddr == daddr && (s.dport == 0 || s.dport == dport));
-        mine && peer_ok && (s.recverr || (fatal && s.state == St::Established))
+        if !(mine && peer_ok && (s.recverr || (fatal && s.state == St::Established))) {
+            return;
+        }
+        errno
     };
-    if !deliver {
-        return;
-    }
     {
         let mut s = u.borrow_mut();
         if s.recverr {
-            // ICMP にのるのは 576 バイトまで (IP と ICMP の頭、送ったものの IP と UDP の頭をのぞいた中身)
-            let keep = data.len().min(576 - 20 - 8 - 20 - 8);
             s.errq.push_back(ErrMsg {
-                data: data[..keep].to_vec(),
+                data: e.data.to_vec(),
                 errno: errno as u32,
-                typ: 3,
-                code,
-                to: (daddr as u128, dport),
-                offender: offender as u128,
-                ifindex,
-                local: saddr as u128,
+                typ: e.typ,
+                code: e.code,
+                info: e.info,
+                to: (e.to, dport),
+                offender: e.offender,
+                ifindex: e.ifindex,
+                local: e.local,
                 origin: 2,
                 ..Default::default()
             });
@@ -5540,7 +5621,7 @@ fn fw_udp(u: &InetRef, saddr: u32, sport: u16, daddr: u32, dport: u16, data: &[u
         && let Some((3, code)) = nfhook::icmp_of(&r)
     {
         let offender = u32::from_be_bytes([r[12], r[13], r[14], r[15]]);
-        icmp_err_udp(u, data, daddr, dport, saddr, code, offender, 1);
+        unreach_udp(u, data, daddr, dport, saddr, code, offender, 1);
     }
     if out {
         crate::why::firewall(&why.text());
