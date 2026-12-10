@@ -260,8 +260,14 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   SOL_SOCKET の付帯データ (SO_MARK、SO_PRIORITY、SO_TIMESTAMPING、SCM_TXTIME、SCM_TS_OPT_ID) のたしかめも Linux の
   __sock_cmsg_send と同じ。AF_UNIX の dgram と seqpacket は、受ける口が SO_TIMESTAMP* なら送ったときの時刻を資格情報より
   先に。stream の SO_INQ (SCM_INQ) と SO_RIGHTS_NOTRUNC は accept した口に写す。SO_PEERGROUPS は入れ物が短ければ、いる
-  長さと ERANGE。stream の EOF の資格情報は 0 (uid 0)、dgram の EOF は付帯データなし。SO_ATTACH_FILTER (classic BPF の
-  フィルター) はまだで、長さと許しだけ見て ENOPROTOOPT
+  長さと ERANGE。stream の EOF の資格情報は 0 (uid 0)、dgram の EOF は付帯データなし
+- SO_ATTACH_FILTER (classic BPF のフィルター、sockfilter.rs: Linux の net/core/filter.c): つけるときの確かめは
+  bpf_check_classic と同じ (使える命令、0 の割り算と 32 からのシフト、跳び先、M[] を書く前に読まない、SKF_AD_* の番号、
+  最後は RET)、TCP につけるのは CAP_NET_ADMIN。SO_GET_FILTER は命令の数で答え、SO_DETACH_FILTER と SO_LOCK_FILTER も。
+  動かすのは AF_UNIX の dgram と seqpacket (受ける側のもの: 捨てたら送り手には送れたことにする) と UDP (rcvbuf を
+  見る前、UDP の頭より短くは切らない)。UDP の skb は MAC の頭 (lo は 0 の番地)、IP の頭、UDP の頭で、SKF_NET_OFF と
+  SKF_LL_OFF で読める。SKF_AD_* は protocol、pkttype、ifindex と hatype (lo は 1 と 772)、mark、PAY_OFFSET、NLATTR
+  など。netlink と TCP と raw にはまだ動かさない、SO_ATTACH_REUSEPORT_CBPF もまだ (ENOPROTOOPT)
 
 ### eth0 の IPv6 (段階 2c)
 
@@ -350,6 +356,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net bindif` | SO_BINDTODEVICE、*_UNICAST_IF、口でしぼる受けと送り | 164 行同じ |
 | `test/ldiff.sh [--root] sockopt` | SOL_SOCKET の 1〜90 (TCP、UDP、v6、AF_UNIX の stream と dgram) | 546 行同じ |
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
+| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP で動かす | 211 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

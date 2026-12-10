@@ -1312,7 +1312,7 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         return Err(-EMSGSIZE);
     }
     wait_wmem(u, nonblock)?;
-    let data = it.take(len)?;
+    let mut data = it.take(len)?;
     let Scm { fds, cred } = scm;
     let (typ, net) = {
         let s = u.borrow();
@@ -1322,6 +1322,10 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         Some(t) => find_other(t, typ, net)?,
         None => u.borrow().peer.clone().ok_or(-ENOTCONN)?,
     };
+    // 受ける側のフィルターが捨てたら、送り手には送れたことにする (sk_filter のあとの err = len)
+    if !filtered(&other, &mut data) {
+        return Ok(len as i64);
+    }
     let cred = add_creds(cred, u, &other);
     loop {
         // Linux の unix_may_send: 相手がほかにつないでいれば EPERM
@@ -1345,6 +1349,9 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
                 None => return Err(-ECONNRESET),
                 Some(t) => {
                     other = find_other(t, typ, net)?;
+                    if !filtered(&other, &mut data) {
+                        return Ok(len as i64);
+                    }
                     continue;
                 }
             }
@@ -1391,6 +1398,21 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
     notify(&other);
     crate::fasync::kill(key(&other), crate::signal::SIGIO, crate::fasync::POLL_IN);
     Ok(len as i64)
+}
+
+/// 受ける側の SO_ATTACH_FILTER を動かす (sk_filter: sk_filter_trim_cap の cap 1。skb は中身だけで、IP の頭は data と
+/// 同じところ、MAC の頭はない)。捨てるなら false、短くするなら data を切る (truesize はそのまま)
+fn filtered(other: &UnixRef, data: &mut Vec<u8>) -> bool {
+    let Some(f) = other.borrow().sk.filter.clone() else {
+        return true;
+    };
+    match crate::sockfilter::trim(&f, &crate::sockfilter::Skb::plain(data), 1) {
+        Some(n) => {
+            data.truncate(n);
+            true
+        }
+        None => false,
+    }
 }
 
 /// 読まれた・捨てたメッセージ: 送った口の wmem を返す。そちらが入れ物を待っていた (wmem が sndbuf をこえていた) か

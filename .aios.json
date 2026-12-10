@@ -33,7 +33,7 @@
               "uart", "console", "kmsg", "tty", "proc", "signal", "pidfd", "syscall", "exec", "vdso", "cpuvuln", "hwdebug", "fasync", "file", "futex", "sysfile", "vfs", "statc", "fastdir", "fs", "tmpfs",
               "initrd", "cred", "security", "ns", "crypto", "rand", "parts", "why", "debug"],
     "extra": ["aiproc", "apparmor", "bcm2835_rng", "cgroup", "cgroup1", "block", "efi", "efirt", "efivarfs", "epoll", "extfs", "gpu", "drm", "syncobj", "kms", "edid", "htree", "inet", "inotify", "fanotify", "fuse", "loopdev", "locks", "input", "usbhid", "usbfs", "usbstor", "jbd2", "landlock", "lsm_syscalls",
-              "module", "pci", "nvme", "xhci", "net", "addrconf", "igmp", "mld", "netif", "netlink", "nftables", "nfhook", "conntrack", "ctnetlink", "audit", "auditfilter", "procfs", "lockstat", "prof", "fail", "trace", "whylog", "sd", "seccomp", "securityfs", "socket", "perf", "pmu", "ptrace", "kcmp", "splice", "sound", "swap", "sysctl", "sysfs", "sysusb", "sysscsi", "sysacpi", "systty", "aml", "ged", "sysrq",
+              "module", "pci", "nvme", "xhci", "net", "addrconf", "igmp", "mld", "netif", "netlink", "nftables", "nfhook", "conntrack", "ctnetlink", "audit", "auditfilter", "procfs", "lockstat", "prof", "fail", "trace", "whylog", "sd", "seccomp", "securityfs", "socket", "sockfilter", "perf", "pmu", "ptrace", "kcmp", "splice", "sound", "swap", "sysctl", "sysfs", "sysusb", "sysscsi", "sysacpi", "systty", "aml", "ged", "sysrq",
               "posix_timers", "timerfd", "signalfd", "msg", "sem", "newmount", "shm", "unix", "vfat", "virtio", "virtio_blk", "virtio_net", "virtio_rng"],
     "quirk": ["tty-root-fdlink", "sound-min-period", "qemu-uart-burst"]
   },

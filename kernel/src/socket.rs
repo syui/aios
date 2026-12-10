@@ -1469,6 +1469,8 @@ pub struct SkOpts {
     pub passsec: bool,
     /// SO_LOCK_FILTER (SOCK_FILTER_LOCKED)
     pub filter_locked: bool,
+    /// SO_ATTACH_FILTER でつけた classic BPF (sk_filter。accept の子とは同じものを分けあう)
+    pub filter: Option<alloc::sync::Arc<crate::sockfilter::Prog>>,
     pub busy_poll: i32,
     pub prefer_busy_poll: bool,
     pub busy_budget: u16,
@@ -1503,6 +1505,7 @@ impl SkOpts {
             select_err: false,
             passsec: false,
             filter_locked: false,
+            filter: None,
             busy_poll: 0,
             prefer_busy_poll: false,
             busy_budget: 0,
@@ -1582,8 +1585,14 @@ pub fn sk_set(o: &mut SkOpts, k: SkKind, opt: i32, val: &[u8]) -> Option<Result<
                 Ok(())
             }
         }
-        // SO_DETACH_FILTER (sk_detach_filter: フィルターはつけられないので、いつもない)
-        27 => Err(if o.filter_locked { -EPERM } else { -ENOENT }),
+        // SO_DETACH_FILTER (sk_detach_filter: 止めてあれば EPERM、なければ ENOENT)
+        27 => {
+            if o.filter_locked {
+                Err(-EPERM)
+            } else {
+                o.filter.take().map(|_| ()).ok_or(-ENOENT)
+            }
+        }
         44 => {
             if o.filter_locked && !b {
                 Err(-EPERM)
@@ -1659,15 +1668,21 @@ pub fn sk_set(o: &mut SkOpts, k: SkKind, opt: i32, val: &[u8]) -> Option<Result<
         }
         // SO_ATTACH_BPF と SO_ATTACH_REUSEPORT_EBPF: bpf のプログラムはないので、fd が何でも EOPNOTSUPP
         50 | 52 => Err(if val.len() == 4 { -EOPNOTSUPP } else { crate::why::inval() }),
-        // SO_ATTACH_FILTER と SO_ATTACH_REUSEPORT_CBPF (copy_bpf_fprog_from_user: struct sock_fprog の 16 バイト。
-        // TCP につけるのは CAP_NET_ADMIN)。classic BPF のフィルターはまだつけられない
-        26 | 51 => Err(if opt == 26 && k.tcp && !c.capable(CAP_NET_ADMIN) {
-            -EPERM
-        } else if val.len() != 16 {
-            crate::why::inval()
-        } else {
-            -ENOPROTOOPT
-        }),
+        // SO_ATTACH_FILTER (TCP につけるのは CAP_NET_ADMIN、copy_bpf_fprog_from_user: struct sock_fprog の 16 バイト、
+        // sk_attach_filter: 止めてあれば EPERM、あとは sockfilter.rs の確かめ)。前のものは置きかえる
+        26 => {
+            if k.tcp && !c.capable(CAP_NET_ADMIN) {
+                Err(-EPERM)
+            } else if val.len() != 16 {
+                Err(crate::why::inval())
+            } else if o.filter_locked {
+                Err(-EPERM)
+            } else {
+                crate::sockfilter::load(val).map(|p| o.filter = Some(p))
+            }
+        }
+        // SO_ATTACH_REUSEPORT_CBPF: classic BPF の組えらびはまだ
+        51 => Err(if val.len() != 16 { crate::why::inval() } else { -ENOPROTOOPT }),
         // SO_DETACH_REUSEPORT_BPF (reuseport_detach_prog)
         68 => Err(if o.filter_locked {
             -EPERM
@@ -1755,8 +1770,8 @@ pub fn sk_get(o: &mut SkOpts, k: SkKind, opt: i32, len: i32) -> Option<Result<Ve
             }
             b
         }
-        // SO_GET_FILTER: フィルターはないので 0 バイト
-        26 => Vec::new(),
+        // SO_GET_FILTER: つけた命令のまま (len と optlen は命令の数なので、getsockopt が見る)
+        26 => return Some(Ok(o.filter.as_ref().map_or(Vec::new(), |p| p.orig_insns()))),
         34 if !k.unix => return Some(Err(-EOPNOTSUPP)),
         34 => int(o.passsec as i32),
         36 => int(o.mark as i32),
@@ -1931,9 +1946,16 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
         pt.copy_out(lenp, &(g.len() as u32).to_le_bytes()).ok_or(-EFAULT)?;
         return Ok(0);
     }
+    // SO_GET_FILTER (sk_get_filter): len と optlen はバイトでなく命令の数。len が 0 なら数だけ、たりなければ EINVAL、
+    // なければ 0
+    let blocks = (level, opt) == (SOL_SOCKET, 26) && matches!(s, Sock::Unix(..) | Sock::Inet(..));
+    if blocks && len < 0 {
+        return Err(crate::why::inval());
+    }
+    let qlen = if blocks { i32::MAX } else { len };
     let v = match s {
-        Sock::Unix(_, u) => crate::unix::getsockopt(&u, level as i32, opt as i32, len)?,
-        Sock::Inet(_, u) => crate::inet::getsockopt(&u, level as i32, opt as i32, len)?,
+        Sock::Unix(_, u) => crate::unix::getsockopt(&u, level as i32, opt as i32, qlen)?,
+        Sock::Inet(_, u) => crate::inet::getsockopt(&u, level as i32, opt as i32, qlen)?,
         // IPV6_HOPOPTS (raw の ICMPv6: ipv6_getsockopt_sticky。決めたものを len まで、なければ 0 バイト)
         Sock::Smol(s) if (level, opt) == (41, 54) && s.borrow().proto == Proto::Raw6 => {
             if len < 0 {
@@ -1968,10 +1990,14 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
             b
         }
     };
-    if !v.is_empty() {
+    if blocks && len != 0 && (len as usize) < v.len() / 8 {
+        return Err(crate::why::inval());
+    }
+    if !v.is_empty() && !(blocks && len == 0) {
         pt.copy_out(val, &v).ok_or(-EFAULT)?;
     }
-    pt.copy_out(lenp, &(v.len() as u32).to_le_bytes()).ok_or(-EFAULT)?;
+    let n = if blocks { v.len() / 8 } else { v.len() };
+    pt.copy_out(lenp, &(n as u32).to_le_bytes()).ok_or(-EFAULT)?;
     Ok(0)
 }
 

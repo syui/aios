@@ -1,0 +1,484 @@
+// SOL_SOCKET のフィルター (classic BPF): SO_ATTACH_FILTER の確かめ (sock_fprog の長さ、命令、跳び先、M[] の読み書き、
+// SKF_AD_*)、SO_GET_FILTER、SO_DETACH_FILTER、SO_LOCK_FILTER と、動かしたときのふるまい: AF_UNIX の dgram と seqpacket
+// (受ける側のもの。stream は動かさない)、UDP と UDP6 の lo (捨てる、切る (UDP の頭より短くはならない)、IP と MAC の
+// 頭の読み、SKF_AD_*)。TCP につけるのは CAP_NET_ADMIN
+// 出すだけのテスト (test/ldiff.sh sockfilter)
+//   aios の中で: ./sockfilter      aarch64-linux-gnu-gcc -O2 -static -o sockfilter test/sockfilter.c
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <linux/filter.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#ifndef SO_LOCK_FILTER
+#define SO_LOCK_FILTER 44
+#endif
+#ifndef SO_GET_FILTER
+#define SO_GET_FILTER SO_ATTACH_FILTER
+#endif
+
+#define N(a) (int)(sizeof(a) / sizeof((a)[0]))
+#define S BPF_STMT
+#define J BPF_JUMP
+#define RET(k) S(BPF_RET | BPF_K, k)
+#define RETA S(BPF_RET | BPF_A, 0)
+#define AD(x) (SKF_AD_OFF + SKF_AD_##x)
+// A が v なら受けて、ほかは捨てる
+#define IS(v) J(BPF_JMP | BPF_JEQ | BPF_K, v, 0, 1), RET(0xffff), RET(0)
+
+static const char *en(int e) {
+    static char b[16];
+    switch (e) {
+    case 0: return "ok";
+    case EINVAL: return "EINVAL";
+    case EPERM: return "EPERM";
+    case EFAULT: return "EFAULT";
+    case ENOENT: return "ENOENT";
+    case EAGAIN: return "EAGAIN";
+    case ENOPROTOOPT: return "ENOPROTOOPT";
+    }
+    snprintf(b, sizeof b, "e%d", e);
+    return b;
+}
+
+static int attach(int fd, struct sock_filter *f, int n) {
+    struct sock_fprog p = {.len = (unsigned short)n, .filter = f};
+    return setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &p, sizeof p) < 0 ? errno : 0;
+}
+
+static int opt(int fd, int o, int v) {
+    return setsockopt(fd, SOL_SOCKET, o, &v, sizeof v) < 0 ? errno : 0;
+}
+
+// ---- 確かめ (UDP のソケットにつける) ----
+
+static void check(const char *what, struct sock_filter *f, int n) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("check %-24s %s\n", what, en(attach(fd, f, n)));
+    close(fd);
+}
+#define CHECK(what, ...)                          \
+    do {                                          \
+        struct sock_filter f_[] = {__VA_ARGS__};  \
+        check(what, f_, N(f_));                   \
+    } while (0)
+
+static void checks(void) {
+    CHECK("ret k", RET(0));
+    CHECK("ret a", RETA);
+    CHECK("ret x", S(BPF_RET | BPF_X, 0));
+    CHECK("unknown code", {0xffff, 0, 0, 0}, RET(0));
+    CHECK("no ret at the end", S(BPF_LD | BPF_IMM, 1));
+    CHECK("div k 0", S(BPF_ALU | BPF_DIV | BPF_K, 0), RET(0));
+    CHECK("mod k 0", S(BPF_ALU | BPF_MOD | BPF_K, 0), RET(0));
+    CHECK("div x", S(BPF_ALU | BPF_DIV | BPF_X, 0), RET(0));
+    CHECK("lsh k 31", S(BPF_ALU | BPF_LSH | BPF_K, 31), RET(0));
+    CHECK("lsh k 32", S(BPF_ALU | BPF_LSH | BPF_K, 32), RET(0));
+    CHECK("rsh k 32", S(BPF_ALU | BPF_RSH | BPF_K, 32), RET(0));
+    CHECK("neg", S(BPF_ALU | BPF_NEG, 0), RET(0));
+    CHECK("neg x", S(BPF_ALU | BPF_NEG | BPF_X, 0), RET(0));
+    CHECK("xor x", S(BPF_ALU | BPF_XOR | BPF_X, 0), RET(0));
+    CHECK("ja 0", J(BPF_JMP | BPF_JA, 0, 0, 0), RET(0));
+    CHECK("ja past the end", J(BPF_JMP | BPF_JA, 1, 0, 0), RET(0));
+    CHECK("jeq", J(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 0), RET(0));
+    CHECK("jeq jt past the end", J(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0), RET(0));
+    CHECK("jgt jf past the end", J(BPF_JMP | BPF_JGT | BPF_X, 0, 0, 1), RET(0));
+    CHECK("jset x", J(BPF_JMP | BPF_JSET | BPF_X, 0, 0, 0), RET(0));
+    CHECK("st 16", S(BPF_ST, 16), RET(0));
+    CHECK("ld mem 16", S(BPF_ST, 0), S(BPF_LD | BPF_MEM, 16), RET(0));
+    CHECK("ld mem not stored", S(BPF_LD | BPF_MEM, 0), RET(0));
+    CHECK("ld mem after st", S(BPF_ST, 3), S(BPF_LD | BPF_MEM, 3), RET(0));
+    CHECK("ldx mem after stx", S(BPF_STX, 15), S(BPF_LDX | BPF_MEM, 15), RET(0));
+    CHECK("ld mem other word", S(BPF_ST, 3), S(BPF_LD | BPF_MEM, 4), RET(0));
+    CHECK("st on one path", J(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1), S(BPF_ST, 0), S(BPF_LD | BPF_MEM, 0), RET(0));
+    CHECK("st on both paths", S(BPF_ST, 0), J(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1), S(BPF_LD | BPF_IMM, 1),
+          S(BPF_LD | BPF_MEM, 0), RET(0));
+    CHECK("st after a jump", J(BPF_JMP | BPF_JA, 1, 0, 0), S(BPF_ST, 0), S(BPF_LD | BPF_MEM, 0), RET(0));
+    CHECK("ld protocol", S(BPF_LD | BPF_W | BPF_ABS, AD(PROTOCOL)), RET(0));
+    CHECK("ldb protocol", S(BPF_LD | BPF_B | BPF_ABS, AD(PROTOCOL)), RET(0));
+    CHECK("ld vlan tpid", S(BPF_LD | BPF_W | BPF_ABS, AD(VLAN_TPID)), RET(0));
+    CHECK("ld ad 64", S(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + 64), RET(0));
+    CHECK("ld ad 2", S(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF + 2), RET(0));
+    CHECK("ld ad - 1", S(BPF_LD | BPF_W | BPF_ABS, SKF_AD_OFF - 1), RET(0));
+    CHECK("ld ind ad", S(BPF_LD | BPF_W | BPF_IND, SKF_AD_OFF), RET(0));
+    CHECK("ldx msh ad", S(BPF_LDX | BPF_B | BPF_MSH, SKF_AD_OFF + 64), RET(0));
+    CHECK("ld net off", S(BPF_LD | BPF_W | BPF_ABS, SKF_NET_OFF), RET(0));
+    CHECK("ldx abs", S(BPF_LDX | BPF_W | BPF_ABS, 0), RET(0));
+    CHECK("ldh imm", S(BPF_LD | BPF_H | BPF_IMM, 0), RET(0));
+    CHECK("ldx msh h", S(BPF_LDX | BPF_H | BPF_MSH, 0), RET(0));
+    CHECK("ld len, ldx len", S(BPF_LD | BPF_W | BPF_LEN, 0), S(BPF_LDX | BPF_W | BPF_LEN, 0), RET(0));
+    CHECK("tax, txa", S(BPF_MISC | BPF_TAX, 0), S(BPF_MISC | BPF_TXA, 0), RET(0));
+    CHECK("misc 0x10", S(BPF_MISC | 0x10, 0), RET(0));
+
+    static struct sock_filter big[BPF_MAXINSNS + 1];
+    for (int i = 0; i < N(big); i++)
+        big[i] = (struct sock_filter)RET(0);
+    check("4096 insns", big, BPF_MAXINSNS);
+    check("4097 insns", big, BPF_MAXINSNS + 1);
+    check("len 0", big, 0);
+    check("NULL filter", NULL, 1);
+    check("bad address", (struct sock_filter *)8, 1);
+
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sock_fprog p = {.len = 1, .filter = big};
+    errno = 0;
+    printf("check %-24s %s\n", "optlen 15", en(setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &p, 15) < 0 ? errno : 0));
+    printf("check %-24s %s\n", "optlen 17", en(setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &p, 17) < 0 ? errno : 0));
+    printf("check %-24s %s\n", "optlen 3", en(setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &p, 3) < 0 ? errno : 0));
+    close(fd);
+
+    // TCP は CAP_NET_ADMIN、AF_UNIX の stream はつけられる (動かさない)
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    printf("check %-24s %s\n", "tcp", en(attach(fd, big, 1)));
+    close(fd);
+    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    printf("check %-24s %s\n", "unix stream", en(attach(fd, big, 1)));
+    close(fd);
+}
+
+// ---- SO_GET_FILTER、SO_DETACH_FILTER、SO_LOCK_FILTER ----
+
+static void get(int fd, const char *what, int len) {
+    unsigned char buf[256];
+    memset(buf, 0xee, sizeof buf);
+    socklen_t l = (socklen_t)len;
+    int r = getsockopt(fd, SOL_SOCKET, SO_GET_FILTER, buf, &l);
+    printf("get %-22s %s", what, r < 0 ? en(errno) : "ok");
+    if (r == 0) {
+        printf(" optlen %d", (int)l);
+        int n = (int)l * 8 < (int)sizeof buf ? (int)l * 8 : (int)sizeof buf;
+        if (len == 0)
+            n = 0;
+        printf(" [");
+        for (int i = 0; i < n; i++)
+            printf("%02x", buf[i]);
+        printf("] next %02x", buf[n]);
+    }
+    printf("\n");
+}
+
+static void getdetach(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    get(fd, "none", 8);
+    struct sock_filter f[] = {S(BPF_LD | BPF_H | BPF_ABS, 2), J(BPF_JMP | BPF_JGT | BPF_K, 0x1234, 0, 1), RET(0x56789a),
+                              RET(0)};
+    printf("attach %s\n", en(attach(fd, f, N(f))));
+    get(fd, "len 0", 0);
+    get(fd, "len 3", 3);
+    get(fd, "len 4", 4);
+    get(fd, "len 100", 100);
+    get(fd, "len -1", -1);
+    // しくじったものは前のものを残す
+    struct sock_filter bad[] = {S(BPF_LD | BPF_IMM, 1)};
+    printf("attach bad %s\n", en(attach(fd, bad, N(bad))));
+    get(fd, "after bad", 8);
+    // 置きかえる
+    struct sock_filter one[] = {RET(7)};
+    printf("attach one %s\n", en(attach(fd, one, N(one))));
+    get(fd, "after one", 8);
+    printf("detach %s\n", en(opt(fd, SO_DETACH_FILTER, 0)));
+    printf("detach again %s\n", en(opt(fd, SO_DETACH_FILTER, 0)));
+    get(fd, "after detach", 8);
+
+    printf("attach %s\n", en(attach(fd, one, N(one))));
+    printf("lock 1 %s\n", en(opt(fd, SO_LOCK_FILTER, 1)));
+    printf("attach locked %s\n", en(attach(fd, f, N(f))));
+    printf("detach locked %s\n", en(opt(fd, SO_DETACH_FILTER, 0)));
+    printf("lock 0 %s\n", en(opt(fd, SO_LOCK_FILTER, 0)));
+    printf("lock 1 again %s\n", en(opt(fd, SO_LOCK_FILTER, 1)));
+    get(fd, "locked", 8);
+    close(fd);
+
+    // フィルターなしで止めても、あとからつけられない
+    fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    printf("unix detach none %s\n", en(opt(fd, SO_DETACH_FILTER, 0)));
+    printf("unix lock 1 %s\n", en(opt(fd, SO_LOCK_FILTER, 1)));
+    printf("unix attach locked %s\n", en(attach(fd, one, N(one))));
+    get(fd, "unix locked none", 8);
+    close(fd);
+}
+
+// ---- AF_UNIX: 受ける側のフィルターを動かす ----
+
+static void show(const char *what, ssize_t sent, int fd) {
+    unsigned char buf[512];
+    ssize_t n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+    printf("%-30s sent %zd got ", what, sent);
+    if (n < 0) {
+        printf("%s\n", en(errno));
+        return;
+    }
+    printf("%zd [", n);
+    for (ssize_t i = 0; i < n && i < 8; i++)
+        printf("%02x", buf[i]);
+    printf("]\n");
+}
+
+static void urun(const char *what, int type, struct sock_filter *f, int n, const void *msg, int len) {
+    int sv[2];
+    if (socketpair(AF_UNIX, type, 0, sv) < 0) {
+        printf("%s: socketpair %s\n", what, en(errno));
+        return;
+    }
+    int e = attach(sv[1], f, n);
+    if (e) {
+        printf("%-30s attach %s\n", what, en(e));
+    } else {
+        ssize_t s = send(sv[0], msg, len, 0);
+        show(what, s < 0 ? -errno : s, sv[1]);
+    }
+    close(sv[0]);
+    close(sv[1]);
+}
+#define URUN(what, type, msg, len, ...)                 \
+    do {                                                \
+        struct sock_filter f_[] = {__VA_ARGS__};        \
+        urun(what, type, f_, N(f_), msg, len);          \
+    } while (0)
+#define D(what, ...) URUN(what, SOCK_DGRAM, M, 16, __VA_ARGS__)
+
+static const char M[] = "0123456789ABCDEF";
+
+static void unixrun(void) {
+    D("ret 0", RET(0));
+    D("ret 5", RET(5));
+    D("ret -1", RET(0xffffffff));
+    D("ld len; ret a", S(BPF_LD | BPF_W | BPF_LEN, 0), RETA);
+    D("ld len; sub 3", S(BPF_LD | BPF_W | BPF_LEN, 0), S(BPF_ALU | BPF_SUB | BPF_K, 3), RETA);
+    D("ldx len; txa", S(BPF_LDX | BPF_W | BPF_LEN, 0), S(BPF_MISC | BPF_TXA, 0), RETA);
+    D("ldb [0] is '0'", S(BPF_LD | BPF_B | BPF_ABS, 0), IS('0'));
+    D("ldb [0] is 'X'", S(BPF_LD | BPF_B | BPF_ABS, 0), IS('X'));
+    D("ldb [1] - '0'", S(BPF_LD | BPF_B | BPF_ABS, 1), S(BPF_ALU | BPF_SUB | BPF_K, '0'), RETA);
+    D("ldh [2]", S(BPF_LD | BPF_H | BPF_ABS, 2), IS(0x3233));
+    D("ld [12]", S(BPF_LD | BPF_W | BPF_ABS, 12), IS(0x43444546));
+    D("ld [13] past the end", S(BPF_LD | BPF_W | BPF_ABS, 13), RET(0xffff));
+    D("ldb [15]", S(BPF_LD | BPF_B | BPF_ABS, 15), IS('F'));
+    D("ldb [16]", S(BPF_LD | BPF_B | BPF_ABS, 16), RET(0xffff));
+    D("ld [100000]", S(BPF_LD | BPF_W | BPF_ABS, 100000), RET(0xffff));
+    D("ldx 2; ldb [x+1]", S(BPF_LDX | BPF_IMM, 2), S(BPF_LD | BPF_B | BPF_IND, 1), S(BPF_ALU | BPF_SUB | BPF_K, '0'), RETA);
+    D("ldx -1; ldb [x+2]", S(BPF_LDX | BPF_IMM, 0xffffffff), S(BPF_LD | BPF_B | BPF_IND, 2), IS('1'));
+    D("ldb [net+1]", S(BPF_LD | BPF_B | BPF_ABS, SKF_NET_OFF + 1), IS('1'));
+    D("ldb [net+16]", S(BPF_LD | BPF_B | BPF_ABS, SKF_NET_OFF + 16), RET(0xffff));
+    D("ldb [ll]", S(BPF_LD | BPF_B | BPF_ABS, SKF_LL_OFF), RET(0xffff));
+    D("ldb [ll-1]", S(BPF_LD | BPF_B | BPF_ABS, SKF_LL_OFF - 1), RET(0xffff));
+    static const unsigned char ip[] = {0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                       0, 0, 0, 0, 0, 0};
+    URUN("ldxb msh [0]", SOCK_DGRAM, ip, 32, S(BPF_LDX | BPF_B | BPF_MSH, 0), S(BPF_MISC | BPF_TXA, 0), RETA);
+    URUN("ldxb msh [32]", SOCK_DGRAM, ip, 32, S(BPF_LDX | BPF_B | BPF_MSH, 32), RET(0xffff));
+    D("alu chain", S(BPF_LD | BPF_IMM, 10), S(BPF_ALU | BPF_MUL | BPF_K, 3), S(BPF_ALU | BPF_SUB | BPF_K, 4),
+      S(BPF_ALU | BPF_DIV | BPF_K, 2), S(BPF_ALU | BPF_MOD | BPF_K, 5), S(BPF_ALU | BPF_OR | BPF_K, 0x100),
+      S(BPF_ALU | BPF_AND | BPF_K, 0xff), S(BPF_ALU | BPF_XOR | BPF_K, 1), S(BPF_ALU | BPF_LSH | BPF_K, 2),
+      S(BPF_ALU | BPF_RSH | BPF_K, 1), RETA);
+    D("alu x chain", S(BPF_LDX | BPF_IMM, 3), S(BPF_LD | BPF_IMM, 7), S(BPF_ALU | BPF_ADD | BPF_X, 0),
+      S(BPF_ALU | BPF_MUL | BPF_X, 0), S(BPF_ALU | BPF_MOD | BPF_X, 0), S(BPF_ALU | BPF_ADD | BPF_K, 9), RETA);
+    D("neg", S(BPF_LD | BPF_IMM, 0xfffffffb), S(BPF_ALU | BPF_NEG, 0), RETA);
+    D("wrap add", S(BPF_LD | BPF_IMM, 0xfffffffe), S(BPF_ALU | BPF_ADD | BPF_K, 5), RETA);
+    D("lsh x 33", S(BPF_LDX | BPF_IMM, 33), S(BPF_LD | BPF_IMM, 3), S(BPF_ALU | BPF_LSH | BPF_X, 0), S(BPF_ALU | BPF_ADD | BPF_K, 1),
+      RETA);
+    D("div x 0", S(BPF_LDX | BPF_IMM, 0), S(BPF_LD | BPF_IMM, 10), S(BPF_ALU | BPF_DIV | BPF_X, 0), RET(0xffff));
+    D("mod x 0", S(BPF_LDX | BPF_IMM, 0), S(BPF_LD | BPF_IMM, 10), S(BPF_ALU | BPF_MOD | BPF_X, 0), RET(0xffff));
+    D("st, ldx mem", S(BPF_LD | BPF_IMM, 7), S(BPF_ST, 2), S(BPF_LD | BPF_IMM, 0), S(BPF_LDX | BPF_MEM, 2),
+      S(BPF_MISC | BPF_TXA, 0), RETA);
+    D("stx, ld mem", S(BPF_LDX | BPF_IMM, 9), S(BPF_STX, 15), S(BPF_LD | BPF_MEM, 15), RETA);
+    D("jgt", S(BPF_LD | BPF_W | BPF_LEN, 0), J(BPF_JMP | BPF_JGT | BPF_K, 10, 0, 1), RET(3), RET(4));
+    D("jge", S(BPF_LD | BPF_W | BPF_LEN, 0), J(BPF_JMP | BPF_JGE | BPF_K, 16, 0, 1), RET(5), RET(6));
+    D("jset", S(BPF_LD | BPF_W | BPF_LEN, 0), J(BPF_JMP | BPF_JSET | BPF_K, 1, 0, 1), RET(7), RET(8));
+    D("jeq x", S(BPF_LDX | BPF_IMM, 16), S(BPF_LD | BPF_W | BPF_LEN, 0), J(BPF_JMP | BPF_JEQ | BPF_X, 0, 0, 1), RET(9),
+      RET(10));
+    D("jgt x unsigned", S(BPF_LDX | BPF_IMM, 1), S(BPF_LD | BPF_IMM, 0xffffffff), J(BPF_JMP | BPF_JGT | BPF_X, 0, 0, 1),
+      RET(11), RET(12));
+    D("ja", J(BPF_JMP | BPF_JA, 1, 0, 0), RET(0), RET(13));
+    D("ad protocol", S(BPF_LD | BPF_W | BPF_ABS, AD(PROTOCOL)), S(BPF_ALU | BPF_ADD | BPF_K, 1), RETA);
+    D("ad pkttype", S(BPF_LD | BPF_W | BPF_ABS, AD(PKTTYPE)), S(BPF_ALU | BPF_ADD | BPF_K, 2), RETA);
+    D("ad ifindex", S(BPF_LD | BPF_IMM, 7), S(BPF_LD | BPF_W | BPF_ABS, AD(IFINDEX)), S(BPF_ALU | BPF_ADD | BPF_K, 1), RETA);
+    D("ad hatype", S(BPF_LD | BPF_IMM, 9), S(BPF_LDX | BPF_IMM, 5), S(BPF_LD | BPF_H | BPF_ABS, AD(HATYPE)), RETA);
+    D("ad mark", S(BPF_LD | BPF_W | BPF_ABS, AD(MARK)), S(BPF_ALU | BPF_ADD | BPF_K, 3), RETA);
+    D("ad queue", S(BPF_LD | BPF_W | BPF_ABS, AD(QUEUE)), S(BPF_ALU | BPF_ADD | BPF_K, 4), RETA);
+    D("ad xor x", S(BPF_LD | BPF_IMM, 5), S(BPF_LDX | BPF_IMM, 3), S(BPF_LD | BPF_W | BPF_ABS, AD(ALU_XOR_X)), RETA);
+    D("ad vlan tag", S(BPF_LD | BPF_W | BPF_ABS, AD(VLAN_TAG)), S(BPF_ALU | BPF_ADD | BPF_K, 6), RETA);
+    D("ad vlan present", S(BPF_LD | BPF_B | BPF_ABS, AD(VLAN_TAG_PRESENT)), S(BPF_ALU | BPF_ADD | BPF_K, 7), RETA);
+    D("ad pay offset", S(BPF_LD | BPF_W | BPF_ABS, AD(PAY_OFFSET)), S(BPF_ALU | BPF_ADD | BPF_K, 8), RETA);
+    D("ad cpu", S(BPF_LD | BPF_W | BPF_ABS, AD(CPU)), J(BPF_JMP | BPF_JGT | BPF_K, 4096, 0, 1), RET(0), RET(14));
+
+    // netlink の属性 (型 5、型 7、入れ子の 0x8001 の中に型 3、長さ 4 の型 0x4009)
+    static const unsigned char nl[] = {8, 0, 5, 0, 'a', 'b', 'c', 'd', 8, 0, 7, 0, 'e', 'f', 'g', 'h',
+                                       12, 0, 1, 0x80, 8, 0, 3, 0, 'i', 'j', 'k', 'l', 4, 0, 9, 0x40};
+    URUN("nla 7", SOCK_DGRAM, nl, 32, S(BPF_LD | BPF_IMM, 0), S(BPF_LDX | BPF_IMM, 7), S(BPF_LD | BPF_W | BPF_ABS, AD(NLATTR)),
+         RETA);
+    URUN("nla 9 (type mask)", SOCK_DGRAM, nl, 32, S(BPF_LD | BPF_IMM, 0), S(BPF_LDX | BPF_IMM, 9),
+         S(BPF_LD | BPF_W | BPF_ABS, AD(NLATTR)), RETA);
+    URUN("nla 3 (not nested)", SOCK_DGRAM, nl, 32, S(BPF_LD | BPF_IMM, 0), S(BPF_LDX | BPF_IMM, 3),
+         S(BPF_LD | BPF_W | BPF_ABS, AD(NLATTR)), RETA);
+    URUN("nla 5 from 8", SOCK_DGRAM, nl, 32, S(BPF_LD | BPF_IMM, 8), S(BPF_LDX | BPF_IMM, 5),
+         S(BPF_LD | BPF_W | BPF_ABS, AD(NLATTR)), RETA);
+    URUN("nla a past the end", SOCK_DGRAM, nl, 32, S(BPF_LD | BPF_IMM, 29), S(BPF_LDX | BPF_IMM, 9),
+         S(BPF_LD | BPF_W | BPF_ABS, AD(NLATTR)), RETA);
+    URUN("nla nest 3", SOCK_DGRAM, nl, 32, S(BPF_LD | BPF_IMM, 16), S(BPF_LDX | BPF_IMM, 3),
+         S(BPF_LD | BPF_W | BPF_ABS, AD(NLATTR_NEST)), RETA);
+    URUN("nla nest 9", SOCK_DGRAM, nl, 32, S(BPF_LD | BPF_IMM, 16), S(BPF_LDX | BPF_IMM, 9),
+         S(BPF_LD | BPF_W | BPF_ABS, AD(NLATTR_NEST)), RETA);
+    URUN("nla nest bad len", SOCK_DGRAM, nl, 32, S(BPF_LD | BPF_IMM, 4), S(BPF_LDX | BPF_IMM, 3),
+         S(BPF_LD | BPF_W | BPF_ABS, AD(NLATTR_NEST)), RETA);
+
+    URUN("seqpacket ret 0", SOCK_SEQPACKET, M, 16, RET(0));
+    URUN("seqpacket ret 3", SOCK_SEQPACKET, M, 16, RET(3));
+    URUN("stream ret 0", SOCK_STREAM, M, 16, RET(0));
+
+    // 送る側のフィルターは送るものを見ない。名前へ送る dgram も受ける側のもの
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, sv);
+    struct sock_filter drop[] = {RET(0)};
+    attach(sv[0], drop, 1);
+    show("sender's filter", send(sv[0], M, 16, 0), sv[1]);
+    show("back to the filter", send(sv[1], M, 16, 0), sv[0]);
+    close(sv[0]);
+    close(sv[1]);
+    int a = socket(AF_UNIX, SOCK_DGRAM, 0), b = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct sockaddr_un un = {.sun_family = AF_UNIX};
+    memcpy(un.sun_path, "\0sockfilter", 11);
+    socklen_t ul = offsetof(struct sockaddr_un, sun_path) + 11;
+    bind(a, (struct sockaddr *)&un, ul);
+    attach(a, drop, 1);
+    show("sendto a name", sendto(b, M, 16, 0, (struct sockaddr *)&un, ul), a);
+    printf("detach %s\n", en(opt(a, SO_DETACH_FILTER, 0)));
+    show("after detach", sendto(b, M, 16, 0, (struct sockaddr *)&un, ul), a);
+    close(a);
+    close(b);
+}
+
+// ---- UDP と UDP6 の lo ----
+
+static void urecv(const char *what, ssize_t sent, int fd) {
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    poll(&p, 1, 200);
+    show(what, sent, fd);
+}
+
+static void udprun(const char *what, int v6, struct sock_filter *f, int n) {
+    int r = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0), s = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_storage ss = {0};
+    socklen_t sl;
+    if (v6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_addr = in6addr_loopback;
+        sl = sizeof *a;
+    } else {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        a->sin_family = AF_INET;
+        a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sl = sizeof *a;
+    }
+    bind(r, (struct sockaddr *)&ss, sl);
+    getsockname(r, (struct sockaddr *)&ss, &sl);
+    char w[64];
+    snprintf(w, sizeof w, "%s %s", v6 ? "udp6" : "udp", what);
+    int e = attach(r, f, n);
+    if (e)
+        printf("%-30s attach %s\n", w, en(e));
+    else
+        urecv(w, sendto(s, M, 16, 0, (struct sockaddr *)&ss, sl), r);
+    close(r);
+    close(s);
+}
+#define UDP(what, v6, ...)                               \
+    do {                                                 \
+        struct sock_filter f_[] = {__VA_ARGS__};         \
+        udprun(what, v6, f_, N(f_));                     \
+    } while (0)
+#define LDB(k) S(BPF_LD | BPF_B | BPF_ABS, k)
+#define LDH(k) S(BPF_LD | BPF_H | BPF_ABS, k)
+#define LDW(k) S(BPF_LD | BPF_W | BPF_ABS, k)
+#define ADD(k) S(BPF_ALU | BPF_ADD | BPF_K, k)
+#define SUB(k) S(BPF_ALU | BPF_SUB | BPF_K, k)
+
+static void udpruns(void) {
+    for (int v6 = 0; v6 <= 1; v6++) {
+        UDP("ret 0", v6, RET(0));
+        UDP("ret -1", v6, RET(0xffffffff));
+        UDP("ret 12", v6, RET(12));
+        UDP("ret 4 (cap 8)", v6, RET(4));
+        UDP("ret 1", v6, RET(1));
+        UDP("ld len", v6, S(BPF_LD | BPF_W | BPF_LEN, 0), IS(24));
+        UDP("ldh [4] udp len", v6, LDH(4), SUB(2), RETA);
+        UDP("ldb [8] payload", v6, LDB(8), SUB('0'), ADD(10), RETA);
+        UDP("ldb [24]", v6, LDB(24), RET(0xffff));
+        UDP("ldb [23]", v6, LDB(23), IS('F'));
+        UDP("ldx 2; ldh [x+2] (udp len)", v6, S(BPF_LDX | BPF_IMM, 2), S(BPF_LD | BPF_H | BPF_IND, 2), IS(24));
+        UDP("ad protocol", v6, LDW(AD(PROTOCOL)), IS(v6 ? 0x86dd : 0x800));
+        UDP("ad pkttype", v6, LDW(AD(PKTTYPE)), IS(0));
+        UDP("ad ifindex", v6, LDW(AD(IFINDEX)), IS(1));
+        UDP("ad hatype", v6, LDW(AD(HATYPE)), IS(772));
+        UDP("ad mark", v6, LDW(AD(MARK)), IS(0));
+        UDP("ad pay offset", v6, LDW(AD(PAY_OFFSET)), IS(8));
+        UDP("ad vlan present", v6, LDW(AD(VLAN_TAG_PRESENT)), IS(0));
+        UDP("ll ethertype", v6, LDH(SKF_LL_OFF + 12), IS(v6 ? 0x86dd : 0x800));
+        UDP("ll dst", v6, LDW(SKF_LL_OFF), IS(0));
+        UDP("ll src", v6, LDH(SKF_LL_OFF + 10), IS(0));
+        UDP("ll past the end", v6, LDB(SKF_LL_OFF + (v6 ? 78 : 58)), RET(0xffff));
+        UDP("ll last byte", v6, LDB(SKF_LL_OFF + (v6 ? 77 : 57)), IS('F'));
+        UDP("net past the end", v6, LDB(SKF_NET_OFF + (v6 ? 64 : 44)), RET(0xffff));
+        if (!v6) {
+            UDP("net ver ihl", 0, LDB(SKF_NET_OFF), IS(0x45));
+            UDP("net tot len", 0, LDH(SKF_NET_OFF + 2), IS(44));
+            UDP("net ttl", 0, LDB(SKF_NET_OFF + 8), IS(64));
+            UDP("net proto", 0, LDB(SKF_NET_OFF + 9), RETA);
+            UDP("net saddr", 0, LDW(SKF_NET_OFF + 12), IS(0x7f000001));
+            UDP("net daddr", 0, LDW(SKF_NET_OFF + 16), IS(0x7f000001));
+            UDP("net udp len after msh", 0, S(BPF_LDX | BPF_B | BPF_MSH, SKF_NET_OFF), S(BPF_LD | BPF_H | BPF_IND, SKF_NET_OFF + 4),
+                IS(24));
+            UDP("msh then txa", 0, S(BPF_LDX | BPF_B | BPF_MSH, SKF_NET_OFF), S(BPF_MISC | BPF_TXA, 0), IS(20));
+        } else {
+            UDP("net version", 1, LDB(SKF_NET_OFF), S(BPF_ALU | BPF_RSH | BPF_K, 4), IS(6));
+            UDP("net payload len", 1, LDH(SKF_NET_OFF + 4), IS(24));
+            UDP("net next header", 1, LDB(SKF_NET_OFF + 6), RETA);
+            UDP("net hop limit", 1, LDB(SKF_NET_OFF + 7), IS(64));
+            UDP("net saddr low", 1, LDW(SKF_NET_OFF + 20), IS(1));
+            UDP("net daddr", 1, LDW(SKF_NET_OFF + 24), IS(0));
+            UDP("net daddr low", 1, LDB(SKF_NET_OFF + 39), ADD(8), RETA);
+        }
+    }
+
+    // つけて、置きかえて、外す
+    int r = socket(AF_INET, SOCK_DGRAM, 0), s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t al = sizeof a;
+    bind(r, (struct sockaddr *)&a, al);
+    getsockname(r, (struct sockaddr *)&a, &al);
+    struct sock_filter drop[] = {RET(0)}, keep2[] = {RET(10)};
+    attach(r, drop, 1);
+    urecv("udp drop", sendto(s, M, 16, 0, (struct sockaddr *)&a, al), r);
+    attach(r, keep2, 1);
+    urecv("udp replaced", sendto(s, M, 16, 0, (struct sockaddr *)&a, al), r);
+    opt(r, SO_DETACH_FILTER, 0);
+    urecv("udp detached", sendto(s, M, 16, 0, (struct sockaddr *)&a, al), r);
+    // 0 バイトに切ったもの: MSG_TRUNC の答えも 0
+    attach(r, drop, 1);
+    attach(r, keep2, 1);
+    struct sock_filter cut[] = {RET(8)};
+    attach(r, cut, 1);
+    sendto(s, M, 16, 0, (struct sockaddr *)&a, al);
+    struct pollfd p = {.fd = r, .events = POLLIN};
+    poll(&p, 1, 200);
+    char buf[64];
+    ssize_t n = recv(r, buf, sizeof buf, MSG_DONTWAIT | MSG_TRUNC);
+    printf("udp cut to 0, MSG_TRUNC: %zd\n", n);
+    close(r);
+    close(s);
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    checks();
+    getdetach();
+    unixrun();
+    udpruns();
+    return 0;
+}

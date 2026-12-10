@@ -3506,6 +3506,65 @@ fn udp_truesize(len: usize) -> usize {
     a + 256
 }
 
+/// UDP のものがどこから来たか (SO_ATTACH_FILTER が読む skb の dev、pkt_type、MAC の頭)
+#[derive(Clone, Copy)]
+enum Rx {
+    /// lo の口 (自分あて: MAC の頭は 0 の番地の Ethernet、PACKET_HOST)
+    Lo,
+    /// eth0 の組あての自分への折りかえし (dev_loopback_xmit: MAC の頭は IP の頭のところ、PACKET_LOOPBACK)
+    Loop,
+    /// eth0 から (MAC の番地はわからないので 0。pkt_type はあて先から: PACKET_HOST、BROADCAST、MULTICAST)
+    Eth(u8),
+}
+
+impl Rx {
+    fn ifindex(self) -> i32 {
+        match self {
+            Rx::Lo => crate::netlink::LO_INDEX,
+            _ => crate::netlink::ETH_INDEX,
+        }
+    }
+}
+
+/// UDP のソケットの SO_ATTACH_FILTER (udp_queue_rcv_one_skb の sk_filter_trim_cap: rcvbuf を見る前、cap は UDP の
+/// 頭の 8 バイト)。skb->data は UDP の頭で、IP の頭がその前。捨てるなら None、ほかは残す中身の長さ (truesize は
+/// そのまま)。捨てたものは数えない (Linux は UDP の InErrors と sk_drops)
+#[allow(clippy::too_many_arguments)]
+fn udp_filter(x: &Inet, e: crate::nfhook::Ends, sport: u16, dport: u16, data: &[u8], tos: u8, ttl: u8, rx: Rx, mark: u32) -> Option<usize> {
+    let Some(f) = &x.sk.filter else {
+        return Some(data.len());
+    };
+    let v6 = matches!(e, crate::nfhook::Ends::V6(..));
+    let protocol: u16 = if v6 { 0x86dd } else { 0x0800 };
+    let mut buf = Vec::with_capacity(62 + data.len());
+    if !matches!(rx, Rx::Loop) {
+        buf.extend_from_slice(&[0u8; 12]);
+        buf.extend_from_slice(&protocol.to_be_bytes());
+    }
+    let net = buf.len();
+    buf.extend_from_slice(&crate::nfhook::udp_ends(e, sport, dport, data, tos, ttl, 0, true));
+    let (pkttype, hatype) = match rx {
+        Rx::Lo => (0, 772),
+        Rx::Loop => (5, 1),
+        Rx::Eth(t) => (t, 1),
+    };
+    let dev = Some((rx.ifindex(), hatype));
+    let data = net + if v6 { 40 } else { 20 };
+    let skb = crate::sockfilter::Skb {
+        buf: &buf,
+        data,
+        net,
+        mac: Some(0),
+        protocol,
+        pkttype,
+        mark,
+        queue: 0,
+        hash: 0,
+        dev,
+    };
+    crate::sockfilter::trim(f, &skb, 8).map(|n| n - 8)
+}
+
 /// 届け先 (Linux の __udp4_lib_lookup: そのアドレスに bind したものを先に、なければ 0.0.0.0 のもの。connect した
 /// ものは相手が同じときだけ。点の多いもの、同じなら新しいもの)
 fn udp_lookup(netns: u64, saddr: u32, sport: u16, daddr: u32, dport: u16, dif: Option<i32>) -> Option<InetRef> {
@@ -4179,7 +4238,7 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
     let lo = dev == crate::netlink::LO_INDEX;
     if lo {
         if crate::igmp::accepts(dev, daddr, saddr) && (!fw || fw_udp(u, saddr, sport, daddr, dport, data, tos, t, true)?) {
-            udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev, mp);
+            udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, Rx::Lo, mp);
         }
         return Ok(());
     }
@@ -4189,7 +4248,7 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
     // TTL 0 を外に出さないのも ip_mc_output (口がその組を受けるとき) だけ
     let local = crate::igmp::accepts(dev, daddr, saddr);
     if lp && local {
-        udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, dev, mp);
+        udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, Rx::Loop, mp);
     }
     if t > 0 || !local {
         ext_udp_send(u, data, daddr, dport, Some(t))?;
@@ -4202,7 +4261,8 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
 /// その組に入っていてその送り元をしぼっていない (入っていなければ IP_MULTICAST_ALL の) もの、みなに。だれもいなくても
 /// ICMP は返さない
 #[allow(clippy::too_many_arguments)]
-fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, data: &[u8], ttl: u8, tos: u8, ifindex: i32, mp: (u32, u32)) {
+fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, data: &[u8], ttl: u8, tos: u8, rx: Rx, mp: (u32, u32)) {
+    let ifindex = rx.ifindex();
     let Some(v) = ports().get(&(netns, false, dport)) else { return };
     let socks: Vec<InetRef> = v.values().filter_map(|w| w.upgrade()).collect();
     for r in socks {
@@ -4221,12 +4281,15 @@ fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, da
                     Some(Mc4 { sl: None, mode, .. }) => *mode == crate::igmp::EXCLUDE,
                     Some(Mc4 { sl: Some(l), mode, .. }) => l.contains(&src) == (*mode == crate::igmp::INCLUDE),
                 };
+            let keep = want
+                .then(|| udp_filter(&x, crate::nfhook::Ends::V4(src, dst), sport, dport, data, tos, ttl, rx, mp.0))
+                .flatten();
             let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
-            if want && !full {
+            if let Some(k) = keep.filter(|_| !full) {
                 x.rmem += ts;
                 let tstamp = rx_time(&x);
                 x.dq.push_back(Dgram {
-                    data: data.to_vec(),
+                    data: data[..k].to_vec(),
                     from: (src, sport),
                     to: dst,
                     v6: None,
@@ -4239,7 +4302,7 @@ fn udp4_mcast_deliver(netns: u64, src: u32, sport: u16, dst: u32, dport: u16, da
                     prio: mp.1,
                 });
             }
-            want && !full
+            keep.is_some() && !full
         };
         if ok {
             notify(&r);
@@ -4273,14 +4336,15 @@ pub fn udp4_mcast_rx(ip: &[u8]) {
     let src = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
     let dst = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
     let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
-    udp4_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[8], ip[1], crate::netlink::ETH_INDEX, (0, 0));
+    udp4_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[8], ip[1], Rx::Eth(2), (0, 0));
 }
 
 /// マルチキャストの UDP を受ける (__udp6_lib_mcast_deliver と __udp_v6_is_mcast_sock): 同じポートの AF_INET6 のソケット
 /// のうち、bind した番地が :: かその組で、つないだ相手が合い、その組に入っている (入っていなければ IPV6_MULTICAST_ALL
 /// の) もの、みなに。ifindex は受けた口 (自分が送ったものの折りかえしも eth0)。だれもいなくても ICMPv6 は返さない
 #[allow(clippy::too_many_arguments)]
-fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, data: &[u8], hops: u8, tclass: u8, ifindex: i32, mp: (u32, u32)) {
+fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, data: &[u8], hops: u8, tclass: u8, rx: Rx, mp: (u32, u32)) {
+    let ifindex = rx.ifindex();
     let Some(v) = ports().get(&(netns, false, dport)) else { return };
     let socks: Vec<InetRef> = v.values().filter_map(|w| w.upgrade()).collect();
     for r in socks {
@@ -4295,12 +4359,15 @@ fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, 
                 && (x.dport == 0 || x.dport == sport)
                 && (x.daddr6 == 0 || x.daddr6 == src)
                 && mc6_check(&x.mc6, x.mc_all6, dst, src);
+            let keep = want
+                .then(|| udp_filter(&x, crate::nfhook::Ends::V6(src, dst), sport, dport, data, tclass, hops, rx, mp.0))
+                .flatten();
             let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
-            if want && !full {
+            if let Some(k) = keep.filter(|_| !full) {
                 x.rmem += ts;
                 let tstamp = rx_time(&x);
                 x.dq.push_back(Dgram {
-                    data: data.to_vec(),
+                    data: data[..k].to_vec(),
                     from: (LOOPBACK4_IPV6, sport),
                     to: LOOPBACK4_IPV6,
                     v6: Some((src, dst)),
@@ -4313,7 +4380,7 @@ fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, 
                     prio: mp.1,
                 });
             }
-            want && !full
+            keep.is_some() && !full
         };
         if ok {
             notify(&r);
@@ -4344,7 +4411,7 @@ pub fn udp6_mcast_rx(ip: &[u8]) {
     let dst = u128::from_be_bytes(ip[24..40].try_into().unwrap());
     let tclass = ((u16::from_be_bytes([ip[0], ip[1]]) >> 4) & 0xff) as u8;
     let (sport, dport) = (u16::from_be_bytes([udp[0], udp[1]]), u16::from_be_bytes([udp[2], udp[3]]));
-    udp6_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[7], tclass, crate::netlink::ETH_INDEX, (0, 0));
+    udp6_mcast_deliver(0, src, sport, dst, dport, &udp[8..], ip[7], tclass, Rx::Eth(2), (0, 0));
 }
 
 /// sendmsg の付帯データの IPV6_DONTFRAG (ip6_datagram_send_ctl: int でなければ EINVAL)。ほかは見ない
@@ -4556,7 +4623,7 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         };
         let looped = lp && crate::mld::accepts(crate::netlink::ETH_INDEX, daddr, src6);
         if looped {
-            udp6_mcast_deliver(netns, src6, sport, daddr, dport, &data, mh, tclass, crate::netlink::ETH_INDEX, mp);
+            udp6_mcast_deliver(netns, src6, sport, daddr, dport, &data, mh, tclass, Rx::Loop, mp);
         }
         if (daddr >> 112) & 0xf > 1 && (mh != 0 || !looped) {
             if (limit, chunk) != (0, 0) {
@@ -4581,8 +4648,11 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
             let ts = udp_truesize(data.len());
             let ok = {
                 let mut x = r.borrow_mut();
+                let keep = udp_filter(&x, crate::nfhook::Ends::V6(src6, daddr), sport, dport, &data, tclass, hops, Rx::Lo, mp.0);
                 let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
-                if !full {
+                if let Some(k) = keep.filter(|_| !full) {
+                    let mut data = data;
+                    data.truncate(k);
                     x.rmem += ts;
                     let tstamp = rx_time(&x);
                     x.dq.push_back(Dgram {
@@ -4599,7 +4669,7 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                         prio: mp.1,
                     });
                 }
-                !full
+                keep.is_some() && !full
             };
             if ok {
                 notify(&r);
@@ -4822,8 +4892,11 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
             let ts = udp_truesize(data.len());
             let ok = {
                 let mut x = r.borrow_mut();
+                let keep = udp_filter(&x, crate::nfhook::Ends::V4(saddr, daddr), sport, dport, &data, tos, ttl, Rx::Lo, mp.0);
                 let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
-                if !full {
+                if let Some(k) = keep.filter(|_| !full) {
+                    let mut data = data;
+                    data.truncate(k);
                     x.rmem += ts;
                     let tstamp = rx_time(&x);
                     let (mark, prio) = mp;
@@ -6983,6 +7056,17 @@ fn ext_udp_pull(u: &InetRef) {
         if s.state == St::Established && s.dport != 0 && (s.dport != meta.endpoint.port || (d.v6.is_some() && s.daddr6 != d.v6.unwrap().0)) {
             continue;
         }
+        // フィルター (eth0 から。pkt_type は 255.255.255.255 あてなら PACKET_BROADCAST)
+        let e = match d.v6 {
+            Some((from, to)) => crate::nfhook::Ends::V6(from, to),
+            None => crate::nfhook::Ends::V4(d.from.0, d.to),
+        };
+        let pkttype = if d.v6.is_none() && d.to == u32::MAX { 1 } else { 0 };
+        let Some(k) = udp_filter(&s, e, d.from.1, s.sport, &d.data, d.tos, d.ttl, Rx::Eth(pkttype), 0) else {
+            continue;
+        };
+        let mut d = d;
+        d.data.truncate(k);
         if s.rmem + ts > s.rcvbuf && s.rmem != 0 {
             continue;
         }

@@ -102,6 +102,7 @@ mod sysrq;
 mod rand;
 mod signal;
 mod socket;
+mod sockfilter;
 mod spinlock;
 mod splice;
 mod cell;
