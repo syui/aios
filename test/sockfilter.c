@@ -4,12 +4,14 @@
 // 頭の読み、SKF_AD_*)、NETLINK_ROUTE (答え、ACK、dump、組の知らせ、ほかのソケットから)。TCP につけるのは
 // CAP_NET_ADMIN。SO_ATTACH_REUSEPORT_CBPF / SO_DETACH_REUSEPORT_BPF の確かめと、UDP と TCP (v4 と v6) の SO_REUSEPORT
 // の組からえらぶもの (番号、組より大きい番号、SKF_AD_*、頭の読み、閉じたあとの並び、bind や listen の前につけたもの)。
-// root なら raw の ICMP と ICMPv6 (127.0.0.1 と ::1 への echo: 捨てる、切る、頭の読み、SKF_AD_*、GET と LOCK)
+// root なら raw の ICMP と ICMPv6、ping のソケット (127.0.0.1 と ::1 への echo: 捨てる、切る、頭の読み、SKF_AD_*、GET
+// と LOCK)
 // 出すだけのテスト (test/ldiff.sh sockfilter)
 //   aios の中で: ./sockfilter      aarch64-linux-gnu-gcc -O2 -static -o sockfilter test/sockfilter.c
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -980,7 +982,12 @@ static void tpick(int v6) {
 }
 
 // ---- raw の ICMP と ICMPv6: lo へ echo を送ると、raw のソケットは要求と答えを受ける。IPv4 は IP の頭から、IPv6 は
-// ICMPv6 の頭から動かす ----
+// ICMPv6 の頭から動かす。ping のソケット (SOCK_DGRAM の ICMP) は答えだけを ICMP の頭から (ping_rcv) ----
+
+// 0 は raw の ICMP、1 は raw の ICMPv6、2 は ping
+static const char *kname(int kind) {
+    return kind == 2 ? "ping" : kind ? "raw6" : "raw ";
+}
 
 static unsigned short icsum(const unsigned char *p, int n) {
     unsigned long s = 0;
@@ -994,7 +1001,8 @@ static unsigned short icsum(const unsigned char *p, int n) {
 }
 
 // echo を送って、受けたものの ICMP の type と長さ
-static void rawecho(const char *what, int fd, int v6) {
+static void rawecho(const char *what, int fd, int kind) {
+    int v6 = kind == 1;
     unsigned char m[64] = {0};
     m[0] = v6 ? 128 : 8;
     m[5] = 0x42;
@@ -1018,7 +1026,7 @@ static void rawecho(const char *what, int fd, int v6) {
         a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         sl = sizeof *a;
     }
-    printf("%s %-24s", v6 ? "raw6" : "raw ", what);
+    printf("%s %-24s", kname(kind), what);
     if (sendto(fd, m, sizeof m, 0, (struct sockaddr *)&ss, sl) < 0) {
         printf(" send %s\n", en(errno));
         return;
@@ -1032,53 +1040,67 @@ static void rawecho(const char *what, int fd, int v6) {
         int k = recv(fd, b, sizeof b, MSG_DONTWAIT);
         if (k < 0)
             break;
-        int t = v6 ? b[0] : k > 20 ? b[20] : -1;
+        int t = kind ? b[0] : k > 20 ? b[20] : -1;
         printf(" %d/%d", t, k);
         got++;
     }
     printf("%s\n", got ? "" : " none");
 }
 
-#define RW(fd, v6, what, ...)                        \
-    do {                                             \
-        struct sock_filter f_[] = {__VA_ARGS__};     \
-        int e_ = attach(fd, f_, N(f_));              \
-        if (e_)                                      \
-            printf("raw attach %s\n", en(e_));       \
-        rawecho(what, fd, v6);                       \
+#define RW(fd, kind, what, ...)                                 \
+    do {                                                        \
+        struct sock_filter f_[] = {__VA_ARGS__};                \
+        int e_ = attach(fd, f_, N(f_));                         \
+        if (e_)                                                 \
+            printf("%s attach %s\n", kname(kind), en(e_));      \
+        rawecho(what, fd, kind);                                \
     } while (0)
 
-static void rawrun(int v6) {
-    int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
+// kind は rawecho と同じ。ping は Linux の net.ipv4.ping_group_range を広げてから (aios はだれでも)
+static void rawrun(int kind) {
+    int v6 = kind == 1;
+    if (kind == 2) {
+        int g = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY);
+        if (g >= 0) {
+            ssize_t w = write(g, "0 2147483647", 12);
+            (void)w;
+            close(g);
+        }
+    }
+    int fd = kind == 2 ? socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
+                       : socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
+    const char *k = kname(kind);
     if (fd < 0) {
-        printf("%s socket %s\n", v6 ? "raw6" : "raw ", en(errno));
+        printf("%s socket %s\n", k, en(errno));
         return;
     }
-    int t = v6 ? 129 : 0, ip = v6 ? 0 : 20;
-    rawecho("no filter", fd, v6);
-    RW(fd, v6, "ret 0xffff", RET(0xffff));
-    RW(fd, v6, "ret 0", RET(0));
-    RW(fd, v6, "ret 30", RET(30));
-    RW(fd, v6, "ret 1", RET(1));
-    RW(fd, v6, "reply only", LDB(ip), J(BPF_JMP | BPF_JEQ | BPF_K, t, 0, 1), RET(0xffff), RET(0));
-    RW(fd, v6, "len - 40", S(BPF_LD | BPF_W | BPF_LEN, 0), SUB(40), RETA);
-    RW(fd, v6, "ad protocol", LDW(AD(PROTOCOL)), SUB(v6 ? 0x86b5 : 0x7d0), RETA);
-    RW(fd, v6, "ad pkttype + 40", LDW(AD(PKTTYPE)), ADD(40), RETA);
-    RW(fd, v6, "ad ifindex + 39", LDW(AD(IFINDEX)), ADD(39), RETA);
-    RW(fd, v6, "ad hatype - 732", LDW(AD(HATYPE)), SUB(732), RETA);
-    RW(fd, v6, "net protocol", LDB(SKF_NET_OFF + (v6 ? 6 : 9)), ADD(v6 ? 0 : 39), RETA);
-    RW(fd, v6, "net len - 30", LDH(SKF_NET_OFF + (v6 ? 4 : 2)), SUB(30), RETA);
-    RW(fd, v6, "net ttl", LDB(SKF_NET_OFF + (v6 ? 7 : 8)), RETA);
-    RW(fd, v6, "ll ethertype", LDH(SKF_LL_OFF + 12), SUB(v6 ? 0x86b5 : 0x7d0), RETA);
-    get(fd, v6 ? "raw6 get" : "raw get", 8);
-    printf("%s detach %s\n", v6 ? "raw6" : "raw ", en(opt(fd, SO_DETACH_FILTER, 0)));
-    printf("%s detach again %s\n", v6 ? "raw6" : "raw ", en(opt(fd, SO_DETACH_FILTER, 0)));
-    rawecho("detached", fd, v6);
+    int t = v6 ? 129 : 0, ip = kind ? 0 : 20;
+    rawecho("no filter", fd, kind);
+    RW(fd, kind, "ret 0xffff", RET(0xffff));
+    RW(fd, kind, "ret 0", RET(0));
+    RW(fd, kind, "ret 30", RET(30));
+    RW(fd, kind, "ret 1", RET(1));
+    RW(fd, kind, "reply only", LDB(ip), J(BPF_JMP | BPF_JEQ | BPF_K, t, 0, 1), RET(0xffff), RET(0));
+    RW(fd, kind, "len - 40", S(BPF_LD | BPF_W | BPF_LEN, 0), SUB(40), RETA);
+    RW(fd, kind, "ad protocol", LDW(AD(PROTOCOL)), SUB(v6 ? 0x86b5 : 0x7d0), RETA);
+    RW(fd, kind, "ad pkttype + 40", LDW(AD(PKTTYPE)), ADD(40), RETA);
+    RW(fd, kind, "ad ifindex + 39", LDW(AD(IFINDEX)), ADD(39), RETA);
+    RW(fd, kind, "ad hatype - 732", LDW(AD(HATYPE)), SUB(732), RETA);
+    RW(fd, kind, "net protocol", LDB(SKF_NET_OFF + (v6 ? 6 : 9)), ADD(v6 ? 0 : 39), RETA);
+    RW(fd, kind, "net len - 30", LDH(SKF_NET_OFF + (v6 ? 4 : 2)), SUB(30), RETA);
+    RW(fd, kind, "net ttl", LDB(SKF_NET_OFF + (v6 ? 7 : 8)), RETA);
+    RW(fd, kind, "ll ethertype", LDH(SKF_LL_OFF + 12), SUB(v6 ? 0x86b5 : 0x7d0), RETA);
+    char g[16];
+    snprintf(g, sizeof g, "%s get", kind == 2 ? "ping" : v6 ? "raw6" : "raw");
+    get(fd, g, 8);
+    printf("%s detach %s\n", k, en(opt(fd, SO_DETACH_FILTER, 0)));
+    printf("%s detach again %s\n", k, en(opt(fd, SO_DETACH_FILTER, 0)));
+    rawecho("detached", fd, kind);
     struct sock_filter drop[] = {RET(0)};
-    printf("%s attach %s\n", v6 ? "raw6" : "raw ", en(attach(fd, drop, 1)));
-    printf("%s lock %s\n", v6 ? "raw6" : "raw ", en(opt(fd, SO_LOCK_FILTER, 1)));
-    printf("%s detach locked %s\n", v6 ? "raw6" : "raw ", en(opt(fd, SO_DETACH_FILTER, 0)));
-    rawecho("locked", fd, v6);
+    printf("%s attach %s\n", k, en(attach(fd, drop, 1)));
+    printf("%s lock %s\n", k, en(opt(fd, SO_LOCK_FILTER, 1)));
+    printf("%s detach locked %s\n", k, en(opt(fd, SO_DETACH_FILTER, 0)));
+    rawecho("locked", fd, kind);
     close(fd);
 }
 
@@ -1096,5 +1118,8 @@ int main(void) {
     tpick(1);
     rawrun(0);
     rawrun(1);
+    // ping のソケットはだれでも作れる aios と、ping_group_range が 1 0 の Linux でちがうので root だけ
+    if (geteuid() == 0)
+        rawrun(2);
     return 0;
 }

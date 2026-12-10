@@ -133,14 +133,29 @@ fn raw_filter(key: u64, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> Option<us
         return None;
     }
     match &m.prog {
-        Some(p) => raw_prog(p, ip, payload),
+        Some(p) => raw_prog(p, ip, payload, matches!(ip, smoltcp::wire::IpRepr::Ipv6(_))),
+        None => Some(usize::MAX),
+    }
+}
+
+/// smoltcp の ping のソケット (key は ino) が受けるか: echo の答えだけ (ping_rcv。smoltcp は id のあう要求も渡す)。
+/// SO_ATTACH_FILTER は ICMP の頭から (ping_queue_rcv_skb の sk_filter)。答えは ICMP の頭からのこす長さ
+fn ping_filter(key: u64, ip: &smoltcp::wire::IpRepr, msg: &[u8]) -> Option<usize> {
+    let reply = if matches!(ip, smoltcp::wire::IpRepr::Ipv6(_)) { 129 } else { 0 };
+    if msg.first() != Some(&reply) {
+        return None;
+    }
+    let prog = MATCH.get().get(&key).and_then(|m| m.prog.clone());
+    match prog {
+        Some(p) => raw_prog(&p, ip, msg, true).map(|k| k - ip.header_len()),
         None => Some(usize::MAX),
     }
 }
 
 /// SO_ATTACH_FILTER を動かす: skb は MAC の頭 (0 の番地)、IP の頭 (smoltcp が作りなおしたもの。受けるものと同じ)、
-/// 中身。skb->data は IPv4 は IP の頭、IPv6 は中身 (ICMPv6 の頭)。自分の番地からのものは lo、ほかは eth0
-fn raw_prog(p: &crate::sockfilter::Prog, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> Option<usize> {
+/// 中身。skb->data は at_payload なら中身 (ICMP の頭)、でなければ IP の頭。自分の番地からのものは lo、ほかは eth0。
+/// 答えは IP の頭からのこす長さ
+fn raw_prog(p: &crate::sockfilter::Prog, ip: &smoltcp::wire::IpRepr, payload: &[u8], at_payload: bool) -> Option<usize> {
     let hl = ip.header_len();
     let (v6, own, pkttype) = match (ip.src_addr(), ip.dst_addr()) {
         (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) => {
@@ -160,7 +175,7 @@ fn raw_prog(p: &crate::sockfilter::Prog, ip: &smoltcp::wire::IpRepr, payload: &[
     ip.emit(&mut buf[14..14 + hl], &smoltcp::phy::ChecksumCapabilities::default());
     buf[14 + hl..].copy_from_slice(payload);
     let (dev, pkttype) = if own { ((1, 772), 0) } else { ((crate::netlink::ETH_INDEX, 1), pkttype) };
-    let data = if v6 { 14 + hl } else { 14 };
+    let data = if at_payload { 14 + hl } else { 14 };
     let skb = crate::sockfilter::Skb {
         buf: &buf,
         data,
@@ -299,9 +314,9 @@ impl Socket {
         }
     }
 
-    /// raw_filter が見るものを写す (作ったとき、bind、connect、組、ICMP6_FILTER、SO_ATTACH_FILTER)
+    /// raw_filter と ping_filter が見るものを写す (作ったとき、bind、connect、組、ICMP6_FILTER、SO_ATTACH_FILTER)
     fn sync_match(&self) {
-        if matches!(self.proto, Proto::Raw | Proto::Raw6) {
+        if matches!(self.proto, Proto::Raw | Proto::Raw6 | Proto::Icmp) {
             let m = RawMatch {
                 peer: self.peer.map(|p| p.addr),
                 local: self.local.and_then(|l| l.addr),
@@ -555,6 +570,7 @@ impl Socket {
         let id = self.local.map(|l| l.port).filter(|&p| p != 0).unwrap_or_else(next_id);
         sock.bind(icmp::Endpoint::Ident(id)).map_err(|_| -EADDRINUSE)?;
         sock.set_hop_limit(self.ttl);
+        sock.set_filter(Some((ping_filter, self.ino)));
         let h = n()?.sockets.add(sock);
         self.local = Some(IpListenEndpoint { addr: None, port: id });
         self.handle = Some(h);

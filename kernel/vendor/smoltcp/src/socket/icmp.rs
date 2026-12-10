@@ -122,6 +122,10 @@ pub struct Socket<'a> {
     endpoint: Endpoint,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// aios: which accepted packets the socket takes (Linux's ping_rcv takes only echo replies, and the
+    /// socket's SO_ATTACH_FILTER): the function gets the key, the IP header and the ICMP message, and returns
+    /// how many octets of the message to take, or None to leave it.
+    filter: Option<(fn(u64, &IpRepr, &[u8]) -> Option<usize>, u64)>,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -136,6 +140,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             endpoint: Default::default(),
             hop_limit: None,
+            filter: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -506,6 +511,26 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// aios: set the filter of accepted packets (see `filter`). `None` takes every accepted packet.
+    pub fn set_filter(&mut self, filter: Option<(fn(u64, &IpRepr, &[u8]) -> Option<usize>, u64)>) {
+        self.filter = filter;
+    }
+
+    /// aios: run the filter over the emitted message and queue what it keeps
+    fn enqueue_filtered(&mut self, ip_repr: &IpRepr, src_addr: IpAddress, msg: &[u8]) {
+        let mut len = msg.len();
+        if let Some((f, key)) = self.filter {
+            match f(key, ip_repr, msg) {
+                Some(k) => len = len.min(k),
+                None => return,
+            }
+        }
+        match self.rx_buffer.enqueue(len, src_addr) {
+            Ok(packet_buf) => packet_buf.copy_from_slice(&msg[..len]),
+            Err(_) => net_trace!("icmp: buffer full, dropped incoming packet"),
+        }
+    }
+
     #[cfg(feature = "proto-ipv4")]
     pub(crate) fn process_v4(
         &mut self,
@@ -515,18 +540,12 @@ impl<'a> Socket<'a> {
     ) {
         net_trace!("icmp: receiving {} octets", icmp_repr.buffer_len());
 
-        match self
-            .rx_buffer
-            .enqueue(icmp_repr.buffer_len(), ip_repr.src_addr.into())
-        {
-            Ok(packet_buf) => {
-                icmp_repr.emit(
-                    &mut Icmpv4Packet::new_unchecked(packet_buf),
-                    &ChecksumCapabilities::default(),
-                );
-            }
-            Err(_) => net_trace!("icmp: buffer full, dropped incoming packet"),
-        }
+        let mut msg = alloc::vec![0u8; icmp_repr.buffer_len()];
+        icmp_repr.emit(
+            &mut Icmpv4Packet::new_unchecked(&mut msg[..]),
+            &ChecksumCapabilities::default(),
+        );
+        self.enqueue_filtered(&IpRepr::Ipv4(*ip_repr), ip_repr.src_addr.into(), &msg);
 
         #[cfg(feature = "async")]
         self.rx_waker.wake();
@@ -541,18 +560,14 @@ impl<'a> Socket<'a> {
     ) {
         net_trace!("icmp: receiving {} octets", icmp_repr.buffer_len());
 
-        match self
-            .rx_buffer
-            .enqueue(icmp_repr.buffer_len(), ip_repr.src_addr.into())
-        {
-            Ok(packet_buf) => icmp_repr.emit(
-                &ip_repr.src_addr,
-                &ip_repr.dst_addr,
-                &mut Icmpv6Packet::new_unchecked(packet_buf),
-                &ChecksumCapabilities::default(),
-            ),
-            Err(_) => net_trace!("icmp: buffer full, dropped incoming packet"),
-        }
+        let mut msg = alloc::vec![0u8; icmp_repr.buffer_len()];
+        icmp_repr.emit(
+            &ip_repr.src_addr,
+            &ip_repr.dst_addr,
+            &mut Icmpv6Packet::new_unchecked(&mut msg[..]),
+            &ChecksumCapabilities::default(),
+        );
+        self.enqueue_filtered(&IpRepr::Ipv6(*ip_repr), ip_repr.src_addr.into(), &msg);
 
         #[cfg(feature = "async")]
         self.rx_waker.wake();

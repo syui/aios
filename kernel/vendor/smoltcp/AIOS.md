@@ -37,6 +37,10 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   ソケットが受けたことにはなる (プロトコル到達不能を返さない)。test/rawloop.c。関数は Option<usize> を返し、None なら
   入れず、Some(n) なら頭とあわせて n バイトまでに切って入れる (SO_ATTACH_FILTER: Linux の sk_filter_trim_cap)。
   test/sockfilter.c
+- ICMP のソケットの受けるもののしぼり (`src/socket/icmp.rs` の `set_filter`): 受けたもの (accepts のあと) の ICMP の
+  メッセージを aios の関数にわたし、None なら入れず、Some(n) なら n バイトまでに切って入れる。aios の ping のソケットは
+  echo の答えだけを受け (Linux の ping_rcv。もとは id のあう echo の要求も受けた)、SO_ATTACH_FILTER を動かす。
+  test/sockfilter.c
 - ::1 を送り元にえらぶ (`src/iface/interface/ipv6.rs` の `is_candidate_source_address`): ループバックの番地はあて先も
   ループバックのときだけ。aios は ::1 を口の番地に入れ (raw の ICMPv6 を lo で折りかえすため)、ほかのあて先の送り元に
   ならないように。test/sockfilter.c
