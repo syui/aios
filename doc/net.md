@@ -277,6 +277,14 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   listen したソケットの印は accept したものにうつる。Linux はどれかのソケットが時刻をたのむと受けたものみなに時刻を
   つける (netstamp_needed_key) が、aios は受けるソケットだけを見る。eth0 の TCP は読んだときの時刻 (smoltcp は受けた
   時刻を持たない)
+- MSG_ZEROCOPY の知らせ (inet.rs の zc_notify: Linux の msg_zerocopy_realloc と __msg_zerocopy_callback): SO_ZEROCOPY
+  をつけた UDP と TCP (v6 も) で MSG_ZEROCOPY をつけて送ると、送るたびに番号 (sk_zckey、0 から) をとり、エラーの行列に
+  origin 5、ee_errno 0、ee_info から ee_data までの番号、ee_code は SO_EE_CODE_ZEROCOPY_COPIED (aios はいつも写す) を
+  入れる。行列の最後が続いた番号の知らせならそれをのばす (送った時刻の知らせがあいだにあればのばさない)。TCP は長さ 0
+  やなにも送れなかったものは番号をとらず、UDP は長さ 0 でもとる (EMSGSIZE などで送れなかったものはとらない)。名前も
+  知らせてきた番地もない。sendmmsg はひとつずつ、TCP の大きなものも sendmsg ひとつに番号ひとつ。listen したものの
+  SO_ZEROCOPY は accept したものにうつる。Linux の TCP は ACK で skb を手放したとき、UDP の MSG_MORE はためたものを
+  送ったときに知らせるが、aios は送ったときにすぐ
 - SO_ATTACH_FILTER (classic BPF のフィルター、sockfilter.rs: Linux の net/core/filter.c): つけるときの確かめは
   bpf_check_classic と同じ (使える命令、0 の割り算と 32 からのシフト、跳び先、M[] を書く前に読まない、SKF_AD_* の番号、
   最後は RET)、TCP につけるのは CAP_NET_ADMIN。SO_GET_FILTER は命令の数で答え、SO_DETACH_FILTER と SO_LOCK_FILTER も。
@@ -389,6 +397,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
 | `test/ldiff.sh txtstamp` | 送るときの時刻 (UDP と UDP6 の lo: SCHED と SND、OPT_ID、TSONLY、OPT_CMSG、付帯データ、poll) | 248 行同じ |
 | `test/ldiff.sh tcptstamp` | TCP と TCP6 の受けるときの時刻 (SO_TIMESTAMP*、SCM_TIMESTAMPING、うけつぎ、MSG_PEEK、EOF、MSG_CTRUNC) | 80 行同じ |
+| `test/ldiff.sh zerocopy` | MSG_ZEROCOPY の知らせ (UDP、UDP6、TCP、TCP6: 番号、まとまり、長さ 0、うけつぎ、時刻の知らせとまざる、sendmmsg) | 233 行同じ |
 | `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink と raw の ICMP / ICMPv6 と ping と TCP (lo) で動かす、UDP と TCP の SO_REUSEPORT の組からえらぶ | --root で 497 行、なしで 366 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |

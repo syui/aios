@@ -75,6 +75,7 @@ const MSG_WAITALL: u64 = 0x100;
 const MSG_ERRQUEUE: u64 = 0x2000;
 pub const MSG_NOSIGNAL: u64 = 0x4000;
 const MSG_MORE: u64 = 0x8000;
+const MSG_ZEROCOPY: u64 = 0x400_0000;
 
 use crate::unix::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM};
 
@@ -216,7 +217,7 @@ struct ErrMsg {
     local: u128,
     /// ee_origin: SO_EE_ORIGIN_LOCAL (1: 送るときに分かった EMSGSIZE。知らせてきた番地も付帯データの口もない)、
     /// SO_EE_ORIGIN_ICMP (2)、SO_EE_ORIGIN_ICMP6 (3)、SO_EE_ORIGIN_TIMESTAMPING (4: 送った時刻。送り元が offender、
-    /// あて先が local)
+    /// あて先が local)、SO_EE_ORIGIN_ZEROCOPY (5: MSG_ZEROCOPY で送ったものの番号が info から ee_data まで)
     origin: u8,
     /// 送った時刻 (CLOCK_REALTIME の ns)
     tstamp: u64,
@@ -224,6 +225,9 @@ struct ErrMsg {
 
 const EE_ORIGIN_LOCAL: u8 = 1;
 const EE_ORIGIN_TIMESTAMPING: u8 = 4;
+const EE_ORIGIN_ZEROCOPY: u8 = 5;
+/// SO_EE_CODE_ZEROCOPY_COPIED: ユーザーのページを使わずに写した
+const EE_CODE_ZEROCOPY_COPIED: u8 = 1;
 
 pub struct Inet {
     pub tcp: bool,
@@ -366,6 +370,8 @@ pub struct Inet {
     /// MSG_MORE でためているもの (中身、あて先)
     pending: Option<(Vec<u8>, u32, u16)>,
     errq: VecDeque<ErrMsg>,
+    /// MSG_ZEROCOPY の番号 (Linux の sk_zckey)
+    zckey: u32,
     // IPPROTO_IP
     tos: u8,
     uc_ttl: i32,
@@ -666,6 +672,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         rmem: 0,
         pending: None,
         errq: VecDeque::new(),
+        zckey: 0,
         tos: 0,
         uc_ttl: -1,
         mc_ttl: 1,
@@ -5411,14 +5418,16 @@ fn recv_error(u: &InetRef, len: usize) -> Result<Recv, i64> {
     r.flags |= MSG_ERRQUEUE as u32;
     let local = m.origin == EE_ORIGIN_LOCAL;
     let ts = m.origin == EE_ORIGIN_TIMESTAMPING;
-    // 送った時刻 (sock_recv_timestamp): SO_TIMESTAMP* と SCM_TIMESTAMPING。名前はない (ポートがない)
+    // 送った時刻と MSG_ZEROCOPY の知らせは名前がない (serr->port が 0)
+    let noname = ts || m.origin == EE_ORIGIN_ZEROCOPY;
+    // 送った時刻 (sock_recv_timestamp): SO_TIMESTAMP* と SCM_TIMESTAMPING
     if ts {
         crate::socket::err_tstamp_cmsgs(&s.sk, m.tstamp, &mut r.cmsgs);
     }
     // 付帯データの口と、知らせてきた番地 (ipv4_datagram_support_cmsg と ip6_datagram_support_cmsg): ICMP のものは
     // いつも、送った時刻は中身があるとき (口がある。IPv4 のソケットは SOF_TIMESTAMPING_OPT_CMSG も)
     let show = match m.origin {
-        EE_ORIGIN_LOCAL => false,
+        EE_ORIGIN_LOCAL | EE_ORIGIN_ZEROCOPY => false,
         EE_ORIGIN_TIMESTAMPING => m.ifindex != 0 && (s.family == AF_INET6 || s.sk.tsflags & TS_OPT_CMSG != 0),
         _ => true,
     };
@@ -5428,7 +5437,7 @@ fn recv_error(u: &InetRef, len: usize) -> Result<Recv, i64> {
             // ipv6_recv_error の scope は受けた口から (送るときのものは 0)
             name[24..28].fill(0);
         }
-        if !ts {
+        if !noname {
             r.from = Some(name.to_vec());
         }
         if s.rx_pktinfo6 && show {
@@ -5439,7 +5448,7 @@ fn recv_error(u: &InetRef, len: usize) -> Result<Recv, i64> {
         }
         r.cmsgs.push((41, 25, exterr(&m, true, show)));
     } else {
-        if !ts {
+        if !noname {
             r.from = Some(sockaddr(m.to.0 as u32, m.to.1).to_vec());
         }
         if s.pktinfo && show {
@@ -5664,14 +5673,53 @@ fn udp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
 
 /// sendmsg / sendto / write
 pub fn send(u: &InetRef, src: Src, len: usize, to: Option<&[u8]>, ctl: &[u8], flags: u64, nonblock: bool) -> R {
+    let zc = flags & MSG_ZEROCOPY != 0 && u.borrow().sk.zerocopy;
     if u.borrow().tcp {
         // TCP はあて先を見ない (connect したところへ)
         let r = tcp_send(u, &src, len, ctl, flags, nonblock);
+        // 送れたバイトがあれば (Linux の tcp_sendmsg_locked: 長さ 0 や、なにも送れなかったものは番号を返す)
+        if zc && r.is_ok_and(|n| n > 0) {
+            zc_notify(u);
+        }
         return r;
     }
     // UDP: 送る前に autobind (Linux の inet_send_prepare)
     autobind(u)?;
-    udp_send(u, &src, len, to, ctl, flags)
+    let r = udp_send(u, &src, len, to, ctl, flags);
+    // UDP は長さ 0 のものも (ip_append_data の長さは UDP の頭をふくむ)
+    if zc && r.is_ok() {
+        zc_notify(u);
+    }
+    r
+}
+
+/// MSG_ZEROCOPY の知らせ (Linux の msg_zerocopy_realloc と __msg_zerocopy_callback): 番号 (sk_zckey) をひとつとり、
+/// 送ったものを手放したことをエラーの行列へ。aios はいつも写すので SO_EE_CODE_ZEROCOPY_COPIED で、すぐに知らせる
+/// (Linux の TCP は ACK が来て skb を手放したとき)。行列の最後が続いた番号の知らせなら、それをのばす
+/// (skb_zerocopy_notify_extend)
+fn zc_notify(u: &InetRef) {
+    {
+        let mut s = u.borrow_mut();
+        let id = s.zckey;
+        s.zckey = id.wrapping_add(1);
+        let extend = match s.errq.back_mut() {
+            Some(t) if t.origin == EE_ORIGIN_ZEROCOPY && t.ee_data.wrapping_add(1) == id && t.ee_data.wrapping_sub(t.info) < u32::MAX - 1 => {
+                t.ee_data = id;
+                true
+            }
+            _ => false,
+        };
+        if !extend {
+            s.errq.push_back(ErrMsg {
+                origin: EE_ORIGIN_ZEROCOPY,
+                code: EE_CODE_ZEROCOPY_COPIED,
+                info: id,
+                ee_data: id,
+                ..Default::default()
+            });
+        }
+    }
+    notify(u);
 }
 
 /// recvmsg / recvfrom / read
