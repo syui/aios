@@ -4650,7 +4650,8 @@ fn mc4_close(u: &InetRef) {
 /// lo の口へのものは ip_mc_output を通らず (__mkroute_output: IFF_LOOPBACK) lo に出して lo で受ける:
 /// IP_MULTICAST_LOOP と TTL によらず、lo がその組のその送り元を受けるなら自分に。lo の 4 つのフックを通る
 #[allow(clippy::too_many_arguments)]
-fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: Option<u8>, tos: Option<u8>, fw: bool, mp: (u32, u32)) -> Result<(), i64> {
+fn mc4_send(u: &InetRef, cm: &Cm, data: &[u8], saddr: u32, daddr: u32, dport: u16, fw: bool, mp: (u32, u32)) -> Result<(), i64> {
+    let (ttl, tos) = (cm.ttl, cm.tos);
     let (sport, my_tos, lp, mttl, oif) = {
         let s = u.borrow();
         (s.sport, s.tos, s.mc_loop, s.mc_ttl, if s.dev_if != 0 { s.dev_if } else { s.mc_index })
@@ -4660,7 +4661,12 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
     let dev = if oif == crate::netlink::LO_INDEX { oif } else { crate::netlink::ETH_INDEX };
     let lo = dev == crate::netlink::LO_INDEX;
     if lo {
-        if crate::igmp::accepts(dev, daddr, saddr) && (!fw || fw_udp(u, saddr, sport, daddr, dport, data, tos, t, true)?) {
+        let joined = crate::igmp::accepts(dev, daddr, saddr);
+        let pass = !joined || !fw || fw_udp(u, saddr, sport, daddr, dport, data, tos, t, true)?;
+        // lo に出た (入っていなくても、受ける側の決まりで落ちても): 送った時刻
+        let ends = (saddr as u128, daddr as u128);
+        tx_tstamp(u, cm, false, ends, || udp_pkt4(u, saddr, sport, daddr, dport, data, tos, t));
+        if joined && pass {
             udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, Rx::Lo, mp);
         }
         return Ok(());
@@ -4674,7 +4680,7 @@ fn mc4_send(u: &InetRef, data: &[u8], saddr: u32, daddr: u32, dport: u16, ttl: O
         udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, Rx::Loop, mp);
     }
     if t > 0 || !local {
-        ext_udp_send(u, data, daddr, dport, Some(t))?;
+        ext_udp_send(u, data, daddr, dport, Some(t), tx_want(u, cm))?;
     }
     Ok(())
 }
@@ -5063,7 +5069,7 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
             if (limit, chunk) != (0, 0) {
                 net::frag_hint(src6, daddr, sport, dport, limit, chunk);
             }
-            ext_udp_send6(u, &data, src6, daddr, dport, Some(mh))?;
+            ext_udp_send6(u, &data, src6, daddr, dport, Some(mh), tx_want(u, &cm))?;
         }
         return Ok(len as i64);
     }
@@ -5073,7 +5079,8 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
             net::frag_hint(src6, daddr, sport, dport, limit, chunk);
         }
         let hops = u.borrow().hops6;
-        ext_udp_send6(u, &data, src6, daddr, dport, if hops < 0 { None } else { Some(hops as u8) })?;
+        let hops = if hops < 0 { None } else { Some(hops as u8) };
+        ext_udp_send6(u, &data, src6, daddr, dport, hops, tx_want(u, &cm))?;
         return Ok(len as i64);
     }
     // lo に出た: 送った時刻
@@ -5311,7 +5318,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     }
     let fw = netns == 0 && crate::nfhook::active();
     if netns == 0 && is_multicast(daddr) {
-        return mc4_send(u, &data, saddr, daddr, dport, ttl, tos, fw, mp).map(|_| len as i64);
+        return mc4_send(u, &cm, &data, saddr, daddr, dport, fw, mp).map(|_| len as i64);
     }
     if !local {
         if fw {
@@ -5325,7 +5332,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 return Ok(len as i64);
             }
         }
-        ext_udp_send(u, &data, daddr, dport, ttl)?;
+        ext_udp_send(u, &data, daddr, dport, ttl, tx_want(u, &cm))?;
         return Ok(len as i64);
     }
     let (sport, my_tos, my_ttl) = {
@@ -5579,17 +5586,15 @@ const TS_OPT_TSONLY: u32 = 1 << 11;
 const TS_TX_COMPLETION: u32 = 1 << 18;
 const TS_TX_RECORD_MASK: u32 = 0x40303;
 
-/// 送ったものの時刻 (Linux の sock_tx_timestamp と __skb_tstamp_tx): 送る印 (付帯データの SO_TIMESTAMPING があれば
-/// ソケットのものにかえて) が TX_SCHED なら SCM_TSTAMP_SCHED (__dev_queue_xmit)、TX_SOFTWARE なら SCM_TSTAMP_SND
-/// (loopback_xmit の skb_tx_timestamp) をエラーの行列に。中身は lo に流したものの MAC の頭 (0 の番地) からの写し
-/// (OPT_TSONLY ならなし。口もなし)。番号は OPT_ID なら時刻をたのんだ送りごとに 1 つ進む数 (SCM_TS_OPT_ID があれば
-/// その値で、数は進めない)。ends は送り元とあて先、pkt は IP の頭からのもの。入れ物 (rcvbuf) があふれたら捨てる
-/// (sock_queue_err_skb)
-fn tx_tstamp(u: &InetRef, cm: &Cm, v6: bool, ends: (u128, u128), pkt: impl FnOnce() -> Vec<u8>) {
+/// 送るものに時刻をたのむか (Linux の sock_tx_timestamp と __ip_append_data の tskey): 送る印 (付帯データの
+/// SO_TIMESTAMPING があればソケットのものにかえて) と番号 (OPT_ID なら時刻をたのんだ送りごとに 1 つ進む数。
+/// SCM_TS_OPT_ID があればその値で、数は進めない)。lo と eth0 のドライバに機械の時刻 (TX_HARDWARE) と送り終えた時刻
+/// (TX_COMPLETION) はないので、TX_SCHED も TX_SOFTWARE もなければ None (番号は進む)
+fn tx_want(u: &InetRef, cm: &Cm) -> Option<(u32, u32)> {
     let flags = u.borrow().sk.tsflags;
     let tx = cm.ts_tx.unwrap_or(flags & TS_TX_RECORD_MASK);
     if tx & (TS_TX_HARDWARE | TS_TX_SOFTWARE | TS_TX_SCHED | TS_TX_COMPLETION) == 0 {
-        return;
+        return None;
     }
     let key = match (flags & TS_OPT_ID != 0, cm.ts_id) {
         (false, _) => 0,
@@ -5601,21 +5606,15 @@ fn tx_tstamp(u: &InetRef, cm: &Cm, v6: bool, ends: (u128, u128), pkt: impl FnOnc
             k
         }
     };
-    // lo と eth0 のドライバに機械の時刻 (TX_HARDWARE) と送り終えた時刻 (TX_COMPLETION) はない
-    if tx & (TS_TX_SOFTWARE | TS_TX_SCHED) == 0 {
-        return;
-    }
-    let tsonly = flags & TS_OPT_TSONLY != 0;
-    let data = if tsonly {
-        Vec::new()
-    } else {
-        let ip = pkt();
-        let mut f = Vec::with_capacity(14 + ip.len());
-        f.extend_from_slice(&[0u8; 12]);
-        f.extend_from_slice(&(if v6 { 0x86ddu16 } else { 0x0800 }).to_be_bytes());
-        f.extend_from_slice(&ip);
-        f
-    };
+    (tx & (TS_TX_SOFTWARE | TS_TX_SCHED) != 0).then_some((tx, key))
+}
+
+/// 口 dev に出したものの時刻をエラーの行列に (__skb_tstamp_tx): TX_SCHED なら SCM_TSTAMP_SCHED (__dev_queue_xmit)、
+/// TX_SOFTWARE なら SCM_TSTAMP_SND (ドライバの skb_tx_timestamp)。中身は出したフレームの MAC の頭からの写し (OPT_TSONLY
+/// ならなし。口もなし)。ends は送り元とあて先。入れ物 (rcvbuf) があふれたら捨てる (sock_queue_err_skb)
+fn tx_push(u: &InetRef, (tx, key): (u32, u32), v6: bool, ends: (u128, u128), dev: u32, frame: impl FnOnce() -> Vec<u8>) {
+    let tsonly = u.borrow().sk.tsflags & TS_OPT_TSONLY != 0;
+    let data = if tsonly { Vec::new() } else { frame() };
     let now = crate::timer::epoch_ns();
     {
         let mut s = u.borrow_mut();
@@ -5632,7 +5631,7 @@ fn tx_tstamp(u: &InetRef, cm: &Cm, v6: bool, ends: (u128, u128), pkt: impl FnOnc
                 ee_data: key,
                 to: (ends.1, 0),
                 offender: ends.0,
-                ifindex: if tsonly { 0 } else { crate::netlink::LO_INDEX as u32 },
+                ifindex: if tsonly { 0 } else { dev },
                 local: ends.1,
                 origin: EE_ORIGIN_TIMESTAMPING,
                 tstamp: now,
@@ -5641,6 +5640,95 @@ fn tx_tstamp(u: &InetRef, cm: &Cm, v6: bool, ends: (u128, u128), pkt: impl FnOnc
         }
     }
     notify(u);
+}
+
+/// lo に流したものの時刻 (loopback_xmit の skb_tx_timestamp): フレームは 0 の MAC の頭に pkt (IP の頭からのもの)
+fn tx_tstamp(u: &InetRef, cm: &Cm, v6: bool, ends: (u128, u128), pkt: impl FnOnce() -> Vec<u8>) {
+    let Some(w) = tx_want(u, cm) else { return };
+    tx_push(u, w, v6, ends, crate::netlink::LO_INDEX as u32, || {
+        let ip = pkt();
+        let mut f = Vec::with_capacity(14 + ip.len());
+        f.extend_from_slice(&[0u8; 12]);
+        f.extend_from_slice(&(if v6 { 0x86ddu16 } else { 0x0800 }).to_be_bytes());
+        f.extend_from_slice(&ip);
+        f
+    });
+}
+
+/// eth0 に出るのを待っている UDP の送った時刻 (smoltcp に渡したもの。ARP や近所さがしを待つこともある): 出た
+/// フレームを net.rs の Tx が写して、poll のあとで tx_ts_eth に。近所さがしがしくじって捨てられたものは 5 秒で忘れる
+struct TxWait {
+    sock: W,
+    want: (u32, u32),
+    v6: bool,
+    sport: u16,
+    dst: u128,
+    dport: u16,
+    at: u64,
+}
+
+static TX_WAIT: Bkl<VecDeque<TxWait>> = Bkl::new(VecDeque::new());
+
+fn tx_wait(u: &InetRef, want: Option<(u32, u32)>, v6: bool, dst: u128, dport: u16) {
+    let Some(want) = want else { return };
+    let sport = u.borrow().sport;
+    let at = net::now().total_millis() as u64;
+    let w = TxWait {
+        sock: Rc::downgrade(u),
+        want,
+        v6,
+        sport,
+        dst,
+        dport,
+        at,
+    };
+    TX_WAIT.get().push_back(w);
+    net::TXTS_WAIT.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// eth0 に出たフレーム f (MAC の頭から。断片ならはじめのもの) が時刻を待っている UDP のものなら、そのソケットの
+/// エラーの行列に (口は eth0、送り元とあて先はフレームの IP の頭のもの)
+pub fn tx_ts_eth(f: &[u8]) {
+    let now = net::now().total_millis() as u64;
+    let q = TX_WAIT.get();
+    q.retain(|w| w.sock.strong_count() > 0 && now.saturating_sub(w.at) < 5000);
+    let hit = match udp_frame_ends(f) {
+        Some((v6, src, sport, dst, dport)) => {
+            let i = q.iter().position(|w| w.v6 == v6 && w.sport == sport && w.dst == dst && w.dport == dport);
+            i.and_then(|i| q.remove(i)).map(|w| (w, src, dst))
+        }
+        None => None,
+    };
+    if q.is_empty() {
+        net::TXTS_WAIT.store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+    let Some((w, src, dst)) = hit else { return };
+    if let Some(u) = w.sock.upgrade() {
+        tx_push(&u, w.want, w.v6, (src, dst), crate::netlink::ETH_INDEX as u32, || f.to_vec());
+    }
+}
+
+/// UDP のフレーム (MAC の頭から) の (IPv6 か, 送り元, そのポート, あて先, そのポート)。IPv4 は断片のはじめのものだけ
+fn udp_frame_ends(f: &[u8]) -> Option<(bool, u128, u16, u128, u16)> {
+    let ip = f.get(14..)?;
+    let port = |at: usize| ip.get(at..at + 4).map(|p| (u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])));
+    match u16::from_be_bytes([f[12], f[13]]) {
+        0x0800 if ip.len() >= 20 && ip[9] == 17 && u16::from_be_bytes([ip[6], ip[7]]) & 0x1fff == 0 => {
+            let (sp, dp) = port((ip[0] & 15) as usize * 4)?;
+            let a = |at: usize| u32::from_be_bytes(ip[at..at + 4].try_into().unwrap()) as u128;
+            Some((false, a(12), sp, a(16), dp))
+        }
+        0x86dd if ip.len() >= 40 => {
+            let (thoff, proto, _) = crate::nfhook::v6_l4(ip)?;
+            if proto != 17 {
+                return None;
+            }
+            let (sp, dp) = port(thoff)?;
+            let a = |at: usize| u128::from_be_bytes(ip[at..at + 16].try_into().unwrap());
+            Some((true, a(8), sp, a(24), dp))
+        }
+        _ => None,
+    }
 }
 
 /// TCP の送るときの時刻をエラーの行列へ (__skb_tstamp_tx と __skb_complete_tx_timestamp): 番号は OPT_ID なら
@@ -7837,7 +7925,7 @@ fn ext_udp_pull(u: &InetRef) {
     }
 }
 
-fn ext_udp_send(u: &InetRef, data: &[u8], daddr: u32, dport: u16, ttl: Option<u8>) -> Result<(), i64> {
+fn ext_udp_send(u: &InetRef, data: &[u8], daddr: u32, dport: u16, ttl: Option<u8>, ts: Option<(u32, u32)>) -> Result<(), i64> {
     if u.borrow().ext.is_none() {
         ext_udp_bind(u);
     }
@@ -7847,12 +7935,13 @@ fn ext_udp_send(u: &InetRef, data: &[u8], daddr: u32, dport: u16, ttl: Option<u8
         udp_sock(h).set_hop_limit(Some(t));
     }
     udp_sock(h).send_slice(data, ep).map_err(|_| -EAGAIN)?;
+    tx_wait(u, ts, false, daddr as u128, dport);
     net::poll();
     Ok(())
 }
 
 /// IPv6 の外への UDP (udpv6_sendmsg の ip6_dst_lookup のあと): 送り元を決めて smoltcp から
-fn ext_udp_send6(u: &InetRef, data: &[u8], src: u128, daddr: u128, dport: u16, hops: Option<u8>) -> Result<(), i64> {
+fn ext_udp_send6(u: &InetRef, data: &[u8], src: u128, daddr: u128, dport: u16, hops: Option<u8>, ts: Option<(u32, u32)>) -> Result<(), i64> {
     if u.borrow().ext.is_none() {
         ext_udp_bind(u);
     }
@@ -7860,6 +7949,7 @@ fn ext_udp_send6(u: &InetRef, data: &[u8], src: u128, daddr: u128, dport: u16, h
     let meta = smoltcp::socket::udp::UdpMetadata { endpoint: IpEndpoint::new(ip6(daddr), dport), local_address: Some(ip6(src)), meta: Default::default() };
     udp_sock(h).set_hop_limit(hops);
     udp_sock(h).send_slice(data, meta).map_err(|_| -EAGAIN)?;
+    tx_wait(u, ts, true, daddr, dport);
     net::poll();
     Ok(())
 }

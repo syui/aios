@@ -283,6 +283,11 @@ static ICMP6_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
 static MC6_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
 /// IPv4 のものも (eth0 が入っている組あての UDP: igmp.rs)
 static MC4_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
+/// eth0 に出したフレーム (MAC の頭から。断片ならはじめのもの): 送った時刻を待っている UDP のソケットがある
+/// (TXTS_WAIT) ときだけ写して、poll のあとで inet.rs の tx_ts_eth に (Linux の __dev_queue_xmit と start_xmit の
+/// skb_tx_timestamp)
+static TXTS_LATER: Bkl<Vec<Vec<u8>>> = Bkl::new(Vec::new());
+pub static TXTS_WAIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// 送り受けの数 (eth0 と lo): 受けたバイト, 受けたフレーム, 出したバイト, 出したフレーム
 static ETH_STATS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 static LO_STATS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
@@ -450,7 +455,11 @@ impl TxToken for Tx<'_> {
                 crate::netlink::nd_out(&buf);
             }
             // MTU より大きければ断片に (決まりはまるごとのものを見た: Linux も断片にするのは POST_ROUTING のあと)
-            self.0.txq.extend(fragments(buf));
+            let frags = fragments(buf);
+            if let Some(f) = frags.first().filter(|_| TXTS_WAIT.load(Ordering::Relaxed)) {
+                TXTS_LATER.get().push(f.clone());
+            }
+            self.0.txq.extend(frags);
             self.0.flush();
         }
         r
@@ -1168,6 +1177,10 @@ pub fn poll() {
     let mc4 = core::mem::take(MC4_LATER.get());
     for ip in mc4 {
         crate::inet::udp4_mcast_rx(&ip);
+    }
+    let txts = core::mem::take(TXTS_LATER.get());
+    for f in txts {
+        crate::inet::tx_ts_eth(&f);
     }
     // 終わった孤児を片付ける
     let sockets = &mut n.sockets;
