@@ -420,6 +420,8 @@ impl<'a> Socket<'a> {
                 }
                 #[cfg(feature = "proto-ipv6")]
                 Ok(IpVersion::Ipv6) => {
+                    // aios: the next header after a hop-by-hop header
+                    let after_hbh = buffer.get(crate::wire::IPV6_HEADER_LEN).copied();
                     let packet = match Ipv6Packet::new_checked(buffer) {
                         Ok(x) => x,
                         Err(_) => {
@@ -427,7 +429,11 @@ impl<'a> Socket<'a> {
                             return Ok(());
                         }
                     };
-                    if packet.next_header() != ip_protocol {
+                    // aios: a hop-by-hop header in front of the socket's protocol is sent as it is (Linux's
+                    // IPV6_HOPOPTS on a raw socket)
+                    let hbh_then_proto = packet.next_header() == IpProtocol::HopByHop
+                        && after_hbh == Some(u8::from(ip_protocol));
+                    if packet.next_header() != ip_protocol && !hbh_then_proto {
                         net_trace!("raw: sent ipv6 packet with wrong ip protocol, dropping.");
                         return Ok(());
                     }

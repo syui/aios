@@ -255,8 +255,8 @@ impl Socket {
             }
             // ICMPv6 のメッセージに IPv6 の頭をつけて (rawv6_sendmsg: 送り元は道の送り元のえらびかた、hop limit は
             // IPV6_UNICAST_HOPS か口のもの (マルチキャストは IPV6_MULTICAST_HOPS、既定 1)、チェックサムは擬似ヘッダー
-            // から)。IPV6_HOPOPTS があれば hop-by-hop をはさむ (マルチキャストあてのときだけ: smoltcp の raw は次の頭が
-            // ICMPv6 のものしか出さないので、eth0 にそのまま出す)
+            // から)。IPV6_HOPOPTS があれば hop-by-hop をはさむ (ipv6_push_nfrag_opts。写しの smoltcp の raw が、
+            // hop-by-hop のうしろが ICMPv6 のものも出す)
             Proto::Raw6 => {
                 let to = to.or(self.peer).ok_or(-EDESTADDRREQ)?;
                 let IpAddress::Ipv6(dst) = to.addr else { return Err(-EAFNOSUPPORT) };
@@ -276,7 +276,7 @@ impl Socket {
                 };
                 let mc = dst >> 120 == 0xff;
                 let hops = if mc { self.mc_hops.unwrap_or(1) } else { self.ttl.unwrap_or(crate::addrconf::hop_limit()) };
-                let hbh = if mc { &self.hopopts[..] } else { &[] };
+                let hbh = &self.hopopts[..];
                 let mut pkt = Vec::with_capacity(40 + hbh.len() + buf.len());
                 pkt.extend_from_slice(&[0x60, 0, 0, 0]);
                 pkt.extend_from_slice(&((hbh.len() + buf.len()) as u16).to_be_bytes());
@@ -300,7 +300,6 @@ impl Socket {
                     let mut p = pkt.clone();
                     let path = if crate::addrconf::is_mine(dst) { crate::nfhook::lo(&mut p, sk, 0, 0) } else { crate::nfhook::out_eth(&mut p, sk, 0, 0) };
                     match path {
-                        crate::nfhook::Path::Pass if !hbh.is_empty() => {}
                         crate::nfhook::Path::Pass => net::raw6_passed(pkt.clone()),
                         crate::nfhook::Path::Out(r, w) | crate::nfhook::Path::In(r, w) => {
                             if let Some(r) = r {
@@ -312,11 +311,7 @@ impl Socket {
                         }
                     }
                 }
-                if hbh.is_empty() {
-                    raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
-                } else {
-                    net::xmit6_mc(&pkt);
-                }
+                raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
                 // ip6_finish_output2: eth0 がその送り元から受ける組あてのものは自分にも (MLD の問い合わせを読む)
                 if mc && self.mc_loop && crate::mld::accepts(crate::netlink::ETH_INDEX, dst, src) {
                     crate::mld::query(&pkt);
@@ -1361,6 +1356,15 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
     let v = match s {
         Sock::Unix(_, u) => crate::unix::getsockopt(&u, level as i32, opt as i32, len)?,
         Sock::Inet(_, u) => crate::inet::getsockopt(&u, level as i32, opt as i32, len)?,
+        // IPV6_HOPOPTS (raw の ICMPv6: ipv6_getsockopt_sticky。決めたものを len まで、なければ 0 バイト)
+        Sock::Smol(s) if (level, opt) == (41, 54) && s.borrow().proto == Proto::Raw6 => {
+            if len < 0 {
+                return Err(crate::why::inval());
+            }
+            let mut b = s.borrow().hopopts.clone();
+            b.truncate(len as usize);
+            b
+        }
         // ICMP6_FILTER (raw の ICMPv6: 32 バイト)
         Sock::Smol(s) if (level, opt) == (58, 1) && s.borrow().proto == Proto::Raw6 => {
             let f = s.borrow().filter6;

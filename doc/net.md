@@ -253,7 +253,8 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
   もの、組と送り元へのもの (mld_marksources) に Linux と同じく答え、QRV (0 ならそのまま、2 より小さくしない)、QQIC、
   Maximum Response Delay を口ごとに覚える。24 バイトの MLDv1 の問い合わせのあとは QRV * QI + QRI のあいだ MLDv1 で
   (組ができると MLDv1 の報告をすぐと 10 秒までにもう 1 度、なくなると最後に報告していれば ff02::2 へ離れる知らせ)。raw
-  の ICMPv6 のソケットは IPV6_HOPOPTS (マルチキャストあてのとき) と IPV6_MULTICAST_LOOP を持ち、口がその送り元を受ける
+  の ICMPv6 のソケットは IPV6_HOPOPTS (どのあて先にも hop-by-hop の頭をはさむ。getsockopt はそのまま返す) と
+  IPV6_MULTICAST_LOOP を持ち、口がその送り元を受ける
   組あての問い合わせは自分でも読む。組あてに送って自分で受けるときは、口がその送り元を受けるか (ipv6_chk_mcast_addr)
   とソケットのしぼり (inet6_mc_check: 口は見ない) を見る。/proc/net/igmp6 (igmp6_mc_seq_show: 組、users、flags) と
   /proc/net/mcfilter6 (igmp6_mcf_seq_show: 送り元と INCLUDE / EXCLUDE の数)
@@ -272,8 +273,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 
 ### Linux とのちがい
 
-- 起動のときの solicited-node の組は報告しない (Linux は DAD のはじめにする)。raw の ICMPv6 の IPV6_HOPOPTS は
-  マルチキャストあてのものにだけつける (ユニキャストあてはつけずに送る)
+- 起動のときの solicited-node の組は報告しない (Linux は DAD のはじめにする)
 - TCP の MSS は smoltcp が変えられないので、packet too big のあともそのまま
 
 ### 確かめかた
@@ -299,6 +299,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --net mld6sf` | 送り元をしぼる組の sockopt、/proc/net/igmp6 と mcfilter6、受けるしぼり | 176 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldsfrep6` | ALLOW、BLOCK、TO_IN、TO_EX | 535 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldq6` | 問い合わせ (送り元、MLDv1) | 1308 行同じ |
+| `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net hbh6` | IPV6_HOPOPTS と getsockopt | 61 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

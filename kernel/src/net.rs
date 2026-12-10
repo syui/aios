@@ -469,19 +469,6 @@ pub fn raw6_passed(ip: Vec<u8>) {
     v.push(ip);
 }
 
-/// IPv6 のマルチキャストあてのパケット (IPv6 の頭から。ファイアウォールを通したもの) を eth0 にそのまま出す (raw の
-/// ICMPv6 の hop-by-hop つきのもの: smoltcp の raw は次の頭が ICMPv6 のものしか出さない)
-pub fn xmit6_mc(ip: &[u8]) {
-    let Some(n) = get() else { return };
-    let mut f = Vec::with_capacity(14 + ip.len());
-    f.extend_from_slice(&[0x33, 0x33]);
-    f.extend_from_slice(&ip[36..40]);
-    f.extend_from_slice(&n.dev.mac);
-    f.extend_from_slice(&[0x86, 0xdd]);
-    f.extend_from_slice(ip);
-    n.dev.txq.push_back(f);
-}
-
 /// 自分あてのもの (IPv6 の頭から: ファイアウォールが返した ICMPv6 や RST) を受け取りの列に (raw のソケットと smoltcp が
 /// 受ける)。ICMPv6 のエラーは poll のあとで inet.rs にも
 pub fn inject6(ip: Vec<u8>) {
@@ -696,13 +683,14 @@ impl NetDev {
         if nh == 17 {
             return true;
         }
-        if nh == 58 {
+        // raw の ICMPv6 は hop-by-hop の頭 (IPV6_HOPOPTS) がついていることもある
+        if nh == 58 || nh == 0 {
             let v = RAW6_PASSED.get();
             if let Some(i) = v.iter().position(|p| p[..] == f[14..tot]) {
                 v.remove(i);
                 return true;
             }
-            if lo && f.len() > 54 && matches!(f[54], 135 | 136) {
+            if nh == 58 && lo && f.len() > 54 && matches!(f[54], 135 | 136) {
                 return true;
             }
         }

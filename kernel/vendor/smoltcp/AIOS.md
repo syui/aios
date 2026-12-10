@@ -29,4 +29,8 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   捨てていたのを、IPv6 と同じくまるごとデバイスにわたす。aios の net.rs が断片にする (Linux の ip_fragment)。
   test/frag6.c
 
+- raw のソケットの IPv6 の送り出し (`src/socket/raw.rs` の `dispatch`): 次の頭が hop-by-hop で、そのうしろが
+  ソケットのプロトコルのものも出す (もとは次の頭がソケットのプロトコルでなければ捨てた)。aios の raw の ICMPv6 の
+  IPV6_HOPOPTS (Linux の ipv6_push_nfrag_opts)。test/hbh6.c
+
 smoltcp を上げるときは、新しい版の写しにこれらをあてなおす。
