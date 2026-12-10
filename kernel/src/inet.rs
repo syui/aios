@@ -235,6 +235,8 @@ struct TxTs {
     sent: bool,
     /// 最後のバイトの segment の中身 (ACK の知らせに写す: 送りなおしの行列の skb は中身だけ)
     seg: Vec<u8>,
+    /// eth0 のもの (smoltcp の TCP): end の TCP の番号 (出たフレームとくらべる)。中どうしのものは 0
+    seq: u32,
 }
 const EE_ORIGIN_TIMESTAMPING: u8 = 4;
 const EE_ORIGIN_ZEROCOPY: u8 = 5;
@@ -3657,16 +3659,17 @@ fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock
     if len == 0 {
         return Ok(0);
     }
-    if u.borrow().ext.is_some() {
-        return ext_send(u, src, len, flags, nb);
-    }
     // 送るときの時刻 (Linux の tcp_tx_timestamp): 送る印 (付帯データの SO_TIMESTAMPING があればそれ) があれば、この送りの
-    // 最後のバイトを lo に流したときと相手が受けたときに知らせる。送れたところまでに直す (なにも送れなければなし)
+    // 最後のバイトを lo に流したとき (eth0 なら出したとき) と相手が受けたときに知らせる。送れたところまでに直す (なにも
+    // 送れなければなし)
     let txf = {
         let s = u.borrow();
         let ts = cm.as_ref().ok().and_then(|c| c.ts_tx);
         ts.unwrap_or(s.sk.tsflags & TS_TX_RECORD_MASK) & (TS_TX_SCHED | TS_TX_SOFTWARE | TS_TX_ACK)
     };
+    if u.borrow().ext.is_some() {
+        return ext_send(u, src, len, flags, nb, txf);
+    }
     if txf == 0 {
         return tcp_send_lo(u, src, len, flags, nb);
     }
@@ -3678,6 +3681,7 @@ fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock
             tx: txf,
             sent: false,
             seg: Vec::new(),
+            seq: 0,
         });
         start
     };
@@ -5875,6 +5879,9 @@ fn tx_wait_for(u: &InetRef, want: Option<(u32, u32)>, (v6, proto, sport): (bool,
 /// net.rs が出したフレーム f (MAC の頭から。断片ならはじめのもの。lo は自分あてのもの) が時刻を待っているものなら、
 /// そのソケットのエラーの行列に (口は lo か eth0、送り元とあて先はフレームの IP の頭のもの。lo の MAC の頭は 0)
 pub fn tx_ts_frame(f: &[u8], lo: bool) {
+    if !lo {
+        tcp_ts_frame(f);
+    }
     let now = net::now().total_millis() as u64;
     let q = TX_WAIT.get();
     q.retain(|w| w.sock.strong_count() > 0 && now.saturating_sub(w.at) < 5000);
@@ -5886,7 +5893,7 @@ pub fn tx_ts_frame(f: &[u8], lo: bool) {
         }
         None => None,
     };
-    if q.is_empty() {
+    if q.is_empty() && TCP_TS.get().is_empty() {
         net::TXTS_WAIT.store(false, core::sync::atomic::Ordering::Relaxed);
     }
     let Some((w, src, dst)) = hit else { return };
@@ -5932,10 +5939,10 @@ fn frame_ends(f: &[u8]) -> Option<(bool, u8, u128, u16, u128, u16)> {
     }
 }
 
-/// TCP の送るときの時刻をエラーの行列へ (__skb_tstamp_tx と __skb_complete_tx_timestamp): 番号は OPT_ID なら
-/// 最後のバイトの数えから OPT_ID をつけたときのもの (sk_tskey) を引いたもの。SCHED と SND は lo に流したものの MAC の
-/// 頭からの写し (口は lo)、ACK は中身だけ (口なし)。OPT_TSONLY なら中身も口もなし
-fn tcp_ts_push(u: &InetRef, info: u32, end: u32, data: Vec<u8>, lo: bool) {
+/// TCP の送るときの時刻をエラーの行列へ (__skb_tstamp_tx と __skb_complete_tx_timestamp): 番号は OPT_ID なら最後のバイ
+/// トの数えから OPT_ID をつけたときのもの (sk_tskey) を引いたもの。SCHED と SND は lo に流したもの (eth0 なら出したも
+/// の) の MAC の頭からの写し (口 dev は lo か eth0)、ACK は中身だけ (口なし: dev 0)。OPT_TSONLY なら中身も口もなし
+fn tcp_ts_push(u: &InetRef, info: u32, end: u32, data: Vec<u8>, dev: u32) {
     let mut s = u.borrow_mut();
     let flags = s.sk.tsflags;
     let tsonly = flags & TS_OPT_TSONLY != 0;
@@ -5959,7 +5966,7 @@ fn tcp_ts_push(u: &InetRef, info: u32, end: u32, data: Vec<u8>, lo: bool) {
         ee_data: key,
         to: (dst, 0),
         offender: src,
-        ifindex: if tsonly || !lo { 0 } else { crate::netlink::LO_INDEX as u32 },
+        ifindex: if tsonly { 0 } else { dev },
         local: dst,
         origin: EE_ORIGIN_TIMESTAMPING,
         tstamp: crate::timer::epoch_ns(),
@@ -6009,7 +6016,7 @@ fn tx_ts_sent(u: &InetRef, data: &[u8], urg: bool) {
             };
             for (bit, info) in [(TS_TX_SCHED, 1), (TS_TX_SOFTWARE, 0)] {
                 if tx & bit != 0 {
-                    tcp_ts_push(u, info, end, frame.clone(), true);
+                    tcp_ts_push(u, info, end, frame.clone(), crate::netlink::LO_INDEX as u32);
                 }
             }
         }
@@ -6026,21 +6033,23 @@ fn tx_ts_sent(u: &InetRef, data: &[u8], urg: bool) {
     notify(u);
 }
 
-/// 相手が受けた (deliver_now): una まで受けた送りの ACK (tcp_ack_tstamp) を出して、行列から外す
+/// 相手が受けた (deliver_now。eth0 のものは poll のあとの ext_ts_poll): una まで受けた送りの ACK (tcp_ack_tstamp) を
+/// 出して、行列から外す (eth0 のものは、出たフレームを見のがしたものも)
 fn tx_ts_acked(u: &InetRef) {
     let mut any = false;
     loop {
         let done = {
             let mut s = u.borrow_mut();
             let una = s.una;
+            let ext = s.ext.is_some();
             match s.tx_ts.front() {
-                Some(t) if t.sent && !after(t.end, una) => s.tx_ts.pop_front(),
+                Some(t) if (t.sent || ext) && !after(t.end, una) => s.tx_ts.pop_front(),
                 _ => None,
             }
         };
         let Some(t) = done else { break };
         if t.tx & TS_TX_ACK != 0 {
-            tcp_ts_push(u, 2, t.end, t.seg, false);
+            tcp_ts_push(u, 2, t.end, t.seg, 0);
             any = true;
         }
     }
@@ -7149,7 +7158,8 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
                         s.sk.tsflags = old;
                         return Err(crate::why::inval());
                     }
-                    s.sk.tskey = if s.sk.tsflags & TS_OPT_ID_TCP != 0 { s.wseq } else { s.una };
+                    let una = ext_una(&s);
+                    s.sk.tskey = if s.sk.tsflags & TS_OPT_ID_TCP != 0 { s.wseq } else { una };
                 }
             }
         }
@@ -7968,31 +7978,191 @@ fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
     }
 }
 
-fn ext_send(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool) -> R {
+/// eth0 の TCP の sendmsg (smoltcp の送りの行列に書く)。txf は送るときの時刻の印: 書いたところの終わりにつける
+/// (ext_ts_mark。みな書けたなら、出す poll の前に)
+fn ext_send(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool, txf: u32) -> R {
     let mut done = 0;
-    while done < len {
-        let Some(h) = u.borrow().ext else { return Err(-ENOTCONN) };
+    let mut marked = false;
+    let r = loop {
+        if done >= len {
+            break Ok(done as i64);
+        }
+        let Some(h) = u.borrow().ext else { break Err(-ENOTCONN) };
         let t = tcp_sock(h);
         if !t.may_send() {
-            return if done > 0 { Ok(done as i64) } else { Err(stream_error(u, flags, -EPIPE)) };
+            break if done > 0 { Ok(done as i64) } else { Err(stream_error(u, flags, -EPIPE)) };
         }
         if t.can_send() {
             let n = (len - done).min(EXT_TX);
-            let data = take(src, done, n)?;
-            let k = t.send_slice(&data).map_err(|_| -EPIPE)?;
+            let data = match take(src, done, n) {
+                Ok(d) => d,
+                Err(e) => break Err(e),
+            };
+            let Ok(k) = t.send_slice(&data) else { break Err(-EPIPE) };
             done += k;
+            {
+                let mut s = u.borrow_mut();
+                s.wseq = s.wseq.wrapping_add(k as u32);
+            }
+            if txf != 0 && done == len {
+                ext_ts_mark(u, txf);
+                marked = true;
+            }
             net::poll();
             continue;
         }
         if nb {
-            return if done > 0 { Ok(done as i64) } else { Err(-EAGAIN) };
+            break if done > 0 { Ok(done as i64) } else { Err(-EAGAIN) };
         }
         let timeo = u.borrow().sndtimeo;
         if let Err(e) = wait(net::chan(), timeo, 0) {
-            return if done > 0 { Ok(done as i64) } else { Err(e) };
+            break if done > 0 { Ok(done as i64) } else { Err(e) };
+        }
+    };
+    if txf != 0 && done > 0 && !marked {
+        ext_ts_mark(u, txf);
+    }
+    r
+}
+
+/// eth0 の TCP (smoltcp) の送るときの時刻を待っているソケット (tx_ts に送りがあるもの): 出たフレームは tx_ts_frame から
+/// tcp_ts_frame に、相手が受けたかは poll のあとの ext_ts_poll で
+static TCP_TS: Bkl<Vec<W>> = Bkl::new(Vec::new());
+
+/// eth0 の TCP の送ったバイトのうち、相手が受けたところまでの数え (smoltcp の送りの行列にのこっているもの (まだ ACK の
+/// 来ないもの) を書いた数えから引く)。中どうしのものは una
+fn ext_una(s: &Inet) -> u32 {
+    match s.ext.filter(|_| s.tcp) {
+        Some(h) => s.wseq.wrapping_sub(tcp_sock(h).send_queue() as u32),
+        None => s.una,
+    }
+}
+
+/// eth0 の TCP の送り (smoltcp に書いたところまで) に送るときの時刻の印 (Linux の tcp_tx_timestamp): end は書いた
+/// バイトの数え、seq はその TCP の番号 (smoltcp の送りの行列のはじめの番号と長さから)
+fn ext_ts_mark(u: &InetRef, txf: u32) {
+    let Some(h) = u.borrow().ext else { return };
+    let t = tcp_sock(h);
+    let seq = t.local_seq_no().wrapping_add(t.send_queue() as u32);
+    let end = u.borrow().wseq;
+    u.borrow_mut().tx_ts.push_back(TxTs {
+        end,
+        tx: txf,
+        sent: false,
+        seg: Vec::new(),
+        seq,
+    });
+    let q = TCP_TS.get();
+    if !q.iter().any(|w| w.ptr_eq(&Rc::downgrade(u))) {
+        q.push(Rc::downgrade(u));
+    }
+    net::TXTS_WAIT.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// eth0 に出た TCP のフレーム (MAC の頭から): 送るときの時刻を待っている送りの最後のバイトをふくむものなら SCHED と
+/// SND を (__dev_queue_xmit と start_xmit の skb_tx_timestamp: 口は eth0、中身はフレームの写し)。ACK の知らせに写す
+/// segment の中身もとっておく
+fn tcp_ts_frame(f: &[u8]) {
+    let Some((sport, dst, dport, seq, pay)) = tcp_frame(f) else { return };
+    if pay.is_empty() {
+        return;
+    }
+    let socks: Vec<InetRef> = TCP_TS.get().iter().filter_map(|w| w.upgrade()).collect();
+    for u in socks {
+        let Some(h) = u.try_borrow().ok().and_then(|s| s.ext) else { continue };
+        let t = tcp_sock(h);
+        let ends = t.local_endpoint().zip(t.remote_endpoint());
+        let Some((l, r)) = ends else { continue };
+        let raddr = match r.addr {
+            IpAddress::Ipv4(a) => u32::from_be_bytes(a.octets()) as u128,
+            IpAddress::Ipv6(a) => a.to_bits(),
+        };
+        if (l.port, raddr, r.port) != (sport, dst, dport) {
+            continue;
+        }
+        let mut any = false;
+        loop {
+            let hit = {
+                let s = u.borrow();
+                let inside = |x: &TxTs| (x.seq.wrapping_sub(1).wrapping_sub(seq) as usize) < pay.len();
+                s.tx_ts.iter().position(|x| !x.sent && inside(x)).map(|i| (i, s.tx_ts[i].end, s.tx_ts[i].tx))
+            };
+            let Some((i, end, tx)) = hit else { break };
+            for (bit, info) in [(TS_TX_SCHED, 1), (TS_TX_SOFTWARE, 0)] {
+                if tx & bit != 0 {
+                    tcp_ts_push(&u, info, end, f.to_vec(), crate::netlink::ETH_INDEX as u32);
+                    any = true;
+                }
+            }
+            let mut s = u.borrow_mut();
+            s.tx_ts[i].sent = true;
+            if tx & TS_TX_ACK != 0 {
+                s.tx_ts[i].seg = pay.to_vec();
+            }
+        }
+        if any {
+            notify(&u);
+        }
+        break;
+    }
+}
+
+/// TCP のフレーム (MAC の頭から) の (送り元のポート, あて先, そのポート, 番号, 中身)。IPv4 は断片でないものだけ
+fn tcp_frame(f: &[u8]) -> Option<(u16, u128, u16, u32, &[u8])> {
+    let ip = f.get(14..)?;
+    let (dst, l4) = match u16::from_be_bytes([*f.get(12)?, *f.get(13)?]) {
+        0x0800 if ip.len() >= 20 && ip[9] == 6 && u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff == 0 => {
+            let tot = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
+            let dst = u32::from_be_bytes(ip[16..20].try_into().ok()?) as u128;
+            (dst, ip.get((ip[0] & 15) as usize * 4..tot)?)
+        }
+        0x86dd if ip.len() >= 40 => {
+            let (thoff, proto, _) = crate::nfhook::v6_l4(ip)?;
+            if proto != 6 {
+                return None;
+            }
+            let tot = (40 + u16::from_be_bytes([ip[4], ip[5]]) as usize).min(ip.len());
+            (u128::from_be_bytes(ip[24..40].try_into().ok()?), ip.get(thoff..tot)?)
+        }
+        _ => return None,
+    };
+    if l4.len() < 20 {
+        return None;
+    }
+    let pay = l4.get((l4[12] >> 4) as usize * 4..)?;
+    let seq = u32::from_be_bytes(l4[4..8].try_into().ok()?);
+    Some((u16::from_be_bytes([l4[0], l4[1]]), dst, u16::from_be_bytes([l4[2], l4[3]]), seq, pay))
+}
+
+/// poll のあとで (net.rs): eth0 の TCP の送るときの時刻を待っているソケットの、相手が受けたところ (ext_una) までの送り
+/// の ACK を出す。閉じたもの (smoltcp のものを手放した) は忘れる
+pub fn ext_ts_poll() {
+    if TCP_TS.get().is_empty() {
+        return;
+    }
+    let list = core::mem::take(TCP_TS.get());
+    let mut keep = Vec::new();
+    for w in list {
+        let Some(u) = w.upgrade() else { continue };
+        let Ok(mut s) = u.try_borrow_mut() else {
+            keep.push(w);
+            continue;
+        };
+        if s.ext.is_none() {
+            s.tx_ts.clear();
+            continue;
+        }
+        s.una = ext_una(&s);
+        drop(s);
+        tx_ts_acked(&u);
+        if !u.borrow().tx_ts.is_empty() {
+            keep.push(w);
         }
     }
-    Ok(done as i64)
+    TCP_TS.get().extend(keep);
+    if TCP_TS.get().is_empty() && TX_WAIT.get().is_empty() {
+        net::TXTS_WAIT.store(false, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// smoltcp のものを手放す (TCP は FIN を送り終わるまで net.rs が持つ)

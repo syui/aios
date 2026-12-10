@@ -1309,6 +1309,12 @@ impl<'a> Socket<'a> {
         self.tx_buffer.len()
     }
 
+    /// aios: the sequence number of the first octet in the transmit buffer (snd_una once the SYN is
+    /// acknowledged), so that local_seq_no() + send_queue() is the end of the written data
+    pub fn local_seq_no(&self) -> u32 {
+        self.local_seq_no.0 as u32
+    }
+
     /// Return the amount of octets queued in the receive buffer. This value can be larger than
     /// the slice read by the next `recv` or `peek` call because it includes all queued octets,
     /// and not only the octets that may be returned as a contiguous slice.

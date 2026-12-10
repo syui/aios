@@ -14,6 +14,8 @@
 #   --aios-only: Linux では動かさず、aios の出力と終わりの番号だけ (aios だけのテスト: /proc/ai や aios のロックなしの道を
 #     見るもの)。ふつうのときも、Linux が何も出さなければ aios の出力を出して 3 で終わる
 #   引数の @home は ext4 のところ: Linux は /work、aios はホーム ($HOME) に読みかえる (test/chosen.c @home /tmp など)
+#   引数の @fwd は外を一回りする口のホストのポート (中の TCP 7001 へ): Linux は LINUX_NET の P1 (--net でなければ 0)、
+#     aios は VM の AIOS_FWD の P1 (test/vm.py が起こすときに DIR/fwd に書く。test/tcptxtsnet.c)
 #     5. 手本の Linux に足りない機能 (aios にはある) を知らせる: test/features.c を両方で動かしてくらべる。テストが使う
 #        機能が手本の Linux になければ、ENOSYS や EINVAL がテストの答えにかくれて同じに見えることがある (そのときは
 #        test/linux.config に足す)。LDIFF_NO_FEATURES=1 で見ない
@@ -74,12 +76,16 @@ else
   echo "ldiff: running $name in Linux $v" >&2
   (
     set +e
+    # --net: ホストのポートは使っていないものを (中の 7001 と 7002 へ。テストは引数の @fwd で P1 を知る)
+    [ -z "$net" ] || export LINUX_NET=$((20000 + $$ % 20000)),$((40000 + $$ % 20000))
     for a in "$@"; do
       shift
-      case "$a" in @home*) set -- "$@" "/work${a#@home}" ;; *) set -- "$@" "$a" ;; esac
+      case "$a" in
+      @home*) set -- "$@" "/work${a#@home}" ;;
+      @fwd) set -- "$@" "$([ -n "$net" ] && echo "${LINUX_NET%%,*}" || echo 0)" ;;
+      *) set -- "$@" "$a" ;;
+      esac
     done
-    # --net: ホストのポートは使っていないものを (中の 7001 と 7002 へ。テストは使わない)
-    [ -z "$net" ] || export LINUX_NET=$((20000 + $$ % 20000)),$((40000 + $$ % 20000))
     sh test/linux-vm.sh "$([ -n "$root" ] && echo rootexec || echo exec)" "$v" "$bin" "$@" > "$ans.tmp" 2> "$ans.err"
     echo $? > "$ans.st"
     mv "$ans.tmp" "$ans.out"
@@ -102,6 +108,7 @@ args=
 for a in "$@"; do
   case "$a" in
   @home*) args="$args \"\$HOME\"'$(printf '%s' "${a#@home}" | sed "s/'/'\\\\''/g")'" ;;
+  @fwd) fwd=$(cut -d, -f1 "${AIOS_VM_DIR:-/tmp/aios-vm-$(id -u)}/fwd" 2>/dev/null || true); args="$args ${fwd:-0}" ;;
   *) args="$args '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'" ;;
   esac
 done

@@ -29,10 +29,20 @@
 #
 # 起こしたものは、うしろの小さなサーバー (serve) が持つ。シリアルはいつも読みつづけるので、カーネルの
 # 出力でつまらない。--www DIR で DIR を http://10.0.2.2:8000/ に出す (aios の中から fetch で取れる)。
-# 置き場は $AIOS_VM_DIR (既定 /tmp/aios-vm-UID): ctl (サーバーの口)、mon (QEMU のモニタ)、serial.log
+# 置き場は $AIOS_VM_DIR (既定 /tmp/aios-vm-UID): ctl (サーバーの口)、mon (QEMU のモニタ)、serial.log、fwd (外を一回りす
+# る口のホストのポート P1,P2: bin/run.sh の AIOS_FWD。なければあいているものを。test/ldiff.sh の @fwd)
 import json, os, pty, re, select, shutil, signal, socket, subprocess, sys, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+def free_port(kind):
+    # ホストの 127.0.0.1 であいているポート (QEMU の hostfwd に)
+    s = socket.socket(socket.AF_INET, kind)
+    s.bind(('127.0.0.1', 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
 DIR = os.environ.get('AIOS_VM_DIR') or '/tmp/aios-vm-%d' % os.getuid()
 CTL, MON, LOG = DIR + '/ctl', DIR + '/mon', DIR + '/serial.log'
 # カーネルがシリアルに出す、シグナルで終わったプロセスの知らせ (コマンドの出力にまざる)
@@ -90,6 +100,12 @@ class Serve:
         env = dict(os.environ)
         env.setdefault('AIOS_SSH', '0')
         env.setdefault('AIOS_DISPLAY', 'none')
+        # 外を一回りする口 (bin/run.sh の AIOS_FWD: ホストの 127.0.0.1:P1 → 中の TCP 7001、P2 → UDP 7002)。なければ
+        # あいているポートを。DIR/fwd に書いて、test/ldiff.sh が引数の @fwd を P1 に読みかえる (test/tcptxtsnet.c)
+        if not env.get('AIOS_FWD'):
+            env['AIOS_FWD'] = '%d,%d' % (free_port(socket.SOCK_STREAM), free_port(socket.SOCK_DGRAM))
+        with open(DIR + '/fwd', 'w') as f:
+            f.write(env['AIOS_FWD'] + '\n')
         env['AIOS_QEMU_ARGS'] = env.get('AIOS_QEMU_ARGS', '') + ' -monitor unix:%s,server,nowait' % MON
         self.q = subprocess.Popen([ROOT + '/bin/run.sh'] + ([os.environ['AIOS_KERNEL']] if os.environ.get('AIOS_KERNEL') else []), cwd=ROOT, stdin=s, stdout=s, stderr=s, env=env, close_fds=True, start_new_session=True)
         os.close(s)

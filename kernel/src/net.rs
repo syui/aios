@@ -1209,6 +1209,7 @@ pub fn poll() {
     for (f, lo) in txts {
         crate::inet::tx_ts_frame(&f, lo);
     }
+    crate::inet::ext_ts_poll();
     // 終わった孤児を片付ける
     let sockets = &mut n.sockets;
     n.orphans.retain(|&h| {
