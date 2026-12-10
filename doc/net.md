@@ -242,7 +242,9 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   (icmp_echo_ignore_broadcasts)。自分の番地へは近所をさがさない (写しの smoltcp。Linux は lo で届ける)。ソケットが
   入った組あて (ff02::1 と solicited-node のほか) も eth0 で受ける (ip_check_mc_rcu と ipv6_chk_mcast_addr: 写しの
   smoltcp の set_host_groups)。hop-by-hop の頭がついたものは raw のソケットにその次の頭から渡す (raw6_local_deliver)。
-  TTL / hop limit 0 の組あては外に出さず、折りかえしだけ。組あての TCP には RST を返さない
+  TTL / hop limit 0 の組あては外に出さず、折りかえしだけ。組あての TCP には RST を返さない。::1 への raw の ICMPv6 は
+  送り元を ::1 にして lo で折りかえし、echo にも答える (::1 は写しの smoltcp の番地で、送り元にえらぶのは ::1 あての
+  ときだけ。eth0 から来た ::1 のものは捨てる: ip6_rcv_core)
 - 口にむすぶ (sk_bound_dev_if): SO_BINDTODEVICE (名前は 15 バイトまで。空ならほどく。ない口は ENODEV)、
   SO_BINDTOIFINDEX、scope id つきで bind か connect した IPv6 の link-local。むすびなおすには CAP_NET_RAW (でなければ
   EPERM)。getsockopt は名前と NUL (16 バイトより短いと EINVAL)。AF_UNIX は読み書きだけ。むすんだソケットはその口から
@@ -268,7 +270,9 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   見る前、UDP の頭より短くは切らない) と netlink (受ける行列に入れる前: 答え、ACK、dump、組の知らせ、ほかのソケット
   からのもの、みな。データは nlmsghdr から、口はない)。UDP の skb は MAC の頭 (lo は 0 の番地)、IP の頭、UDP の頭で、
   SKF_NET_OFF と SKF_LL_OFF で読める。SKF_AD_* は protocol、pkttype、ifindex と hatype (lo は 1 と 772、口がなければ
-  そこで A を返す)、mark、PAY_OFFSET、NLATTR など。TCP と raw にはまだ動かさない
+  そこで A を返す)、mark、PAY_OFFSET、NLATTR など。raw の ICMP と ICMPv6 (raw_rcv と rawv6_rcv) は IPv4 は IP の頭から、
+  IPv6 は ICMPv6 の頭から (IP の頭は SKF_NET_OFF で)、短く切るのは 1 まで。自分の番地からのものは lo (1 と 772、
+  pkttype 0)、ほかは eth0。TCP と ping のソケットにはまだ動かさない
 - SO_ATTACH_REUSEPORT_CBPF と SO_DETACH_REUSEPORT_BPF (Linux の reuseport_attach_prog と reuseport_select_sock): UDP は
   bind した順、TCP は listen した順の SO_REUSEPORT の組 (外れたら最後のものをその穴へ) のプログラムを、UDP は UDP の
   頭のうしろから、TCP は SYN (Linux が lo に流すもの) の TCP の頭のうしろから動かして (LEN は中身の長さ、SKF_NET_OFF
@@ -364,7 +368,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net bindif` | SO_BINDTODEVICE、*_UNICAST_IF、口でしぼる受けと送り | 164 行同じ |
 | `test/ldiff.sh [--root] sockopt` | SOL_SOCKET の 1〜90 (TCP、UDP、v6、AF_UNIX の stream と dgram) | 546 行同じ |
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
-| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink で動かす、UDP と TCP の SO_REUSEPORT の組からえらぶ | 364 行同じ |
+| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink と raw の ICMP / ICMPv6 で動かす、UDP と TCP の SO_REUSEPORT の組からえらぶ | --root で 410 行、なしで 366 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

@@ -34,7 +34,12 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   IPV6_HOPOPTS (Linux の ipv6_push_nfrag_opts)。test/hbh6.c
 - raw のソケットの受けるもののしぼり (`src/socket/raw.rs` の `set_filter`): 受けるときに aios の関数を呼び、false なら
   そのソケットには入れない (Linux の raw_v4_match と raw_v6_match、ip_mc_sf_allow、icmpv6_filter)。入れなくても raw の
-  ソケットが受けたことにはなる (プロトコル到達不能を返さない)。test/rawloop.c
+  ソケットが受けたことにはなる (プロトコル到達不能を返さない)。test/rawloop.c。関数は Option<usize> を返し、None なら
+  入れず、Some(n) なら頭とあわせて n バイトまでに切って入れる (SO_ATTACH_FILTER: Linux の sk_filter_trim_cap)。
+  test/sockfilter.c
+- ::1 を送り元にえらぶ (`src/iface/interface/ipv6.rs` の `is_candidate_source_address`): ループバックの番地はあて先も
+  ループバックのときだけ。aios は ::1 を口の番地に入れ (raw の ICMPv6 を lo で折りかえすため)、ほかのあて先の送り元に
+  ならないように。test/sockfilter.c
 - 自分の番地あて (`src/iface/interface/mod.rs` の `lookup_hardware_addr`): 近所をさがさず、口の MAC へ (aios の
   net.rs が受け取りの列に折りかえす。Linux は lo で届けるので、近所をさがさない)。もとは自分の番地にも NS と ARP を
   出し、答えが来るまで ICMP の答えなどを捨てた。test/rawloop.c

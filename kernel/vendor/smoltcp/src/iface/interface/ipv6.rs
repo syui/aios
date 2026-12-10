@@ -51,6 +51,12 @@ impl InterfaceInner {
                 return false;
             }
 
+            // aios: the loopback address (::1, kept for the frames aios loops back) is only for loopback
+            // destinations
+            if src_addr.is_loopback() && !dst_addr.is_loopback() {
+                return false;
+            }
+
             true
         }
 

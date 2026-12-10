@@ -102,6 +102,8 @@ pub struct Socket {
     /// 作ったプロセスの fsuid (sk_uid: /proc/net/raw の uid) と NET
     uid: u32,
     netns: u64,
+    /// SOL_SOCKET の値 (SO_ATTACH_FILTER など: sk_set と sk_get)
+    sk: SkOpts,
 }
 
 /// 作ったソケット (/proc/net/raw と sockstat が数える。作った順)
@@ -115,15 +117,67 @@ struct RawMatch {
     local: Option<IpAddress>,
     mc: Option<InetRef>,
     filter6: [u32; 8],
+    /// SO_ATTACH_FILTER
+    prog: Option<alloc::sync::Arc<crate::sockfilter::Prog>>,
 }
 
 static MATCH: Bkl<alloc::collections::BTreeMap<u64, RawMatch>> = Bkl::new(alloc::collections::BTreeMap::new());
 
 /// smoltcp の raw のソケット (key は ino) が受けるか: connect した相手から、bind した番地あてのもの。組あては、IPv4 は
 /// 組の送り元のしぼり (ip_mc_sf_allow)、IPv6 は番地を bind したものだけ inet6_mc_check。ICMPv6 は ICMP6_FILTER も
-/// (icmpv6_filter: type のビットが立っているもの、ICMPv6 の頭の 4 バイトがないものは受けない)
-fn raw_filter(key: u64, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> bool {
-    let Some(m) = MATCH.get().get(&key) else { return true };
+/// (icmpv6_filter: type のビットが立っているもの、ICMPv6 の頭の 4 バイトがないものは受けない)。受けるものには
+/// SO_ATTACH_FILTER (raw_rcv_skb と rawv6_rcv_skb の sk_filter)。答えは IP の頭からのこす長さ
+fn raw_filter(key: u64, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> Option<usize> {
+    let Some(m) = MATCH.get().get(&key) else { return Some(usize::MAX) };
+    if !raw_match(m, ip, payload) {
+        return None;
+    }
+    match &m.prog {
+        Some(p) => raw_prog(p, ip, payload),
+        None => Some(usize::MAX),
+    }
+}
+
+/// SO_ATTACH_FILTER を動かす: skb は MAC の頭 (0 の番地)、IP の頭 (smoltcp が作りなおしたもの。受けるものと同じ)、
+/// 中身。skb->data は IPv4 は IP の頭、IPv6 は中身 (ICMPv6 の頭)。自分の番地からのものは lo、ほかは eth0
+fn raw_prog(p: &crate::sockfilter::Prog, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> Option<usize> {
+    let hl = ip.header_len();
+    let (v6, own, pkttype) = match (ip.src_addr(), ip.dst_addr()) {
+        (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) => {
+            let b = crate::nfhook::is_bcast_or_mcast(d.to_bits()) as u8;
+            (false, crate::nfhook::is_local(s.to_bits()), if d.is_multicast() { 2 } else { b })
+        }
+        (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) => {
+            let own = s.is_loopback() || crate::addrconf::is_mine(s.to_bits());
+            (true, own, if d.is_multicast() { 2 } else { 0 })
+        }
+        #[allow(unreachable_patterns)]
+        _ => return None,
+    };
+    let protocol: u16 = if v6 { 0x86dd } else { 0x0800 };
+    let mut buf = alloc::vec![0u8; 14 + hl + payload.len()];
+    buf[12..14].copy_from_slice(&protocol.to_be_bytes());
+    ip.emit(&mut buf[14..14 + hl], &smoltcp::phy::ChecksumCapabilities::default());
+    buf[14 + hl..].copy_from_slice(payload);
+    let (dev, pkttype) = if own { ((1, 772), 0) } else { ((crate::netlink::ETH_INDEX, 1), pkttype) };
+    let data = if v6 { 14 + hl } else { 14 };
+    let skb = crate::sockfilter::Skb {
+        buf: &buf,
+        data,
+        net: 14,
+        mac: Some(0),
+        protocol,
+        pkttype,
+        mark: 0,
+        queue: 0,
+        hash: 0,
+        dev: Some(dev),
+    };
+    crate::sockfilter::trim(p, &skb, 1).map(|k| k + (data - 14))
+}
+
+/// raw_v4_match と raw_v6_match (raw_filter)
+fn raw_match(m: &RawMatch, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> bool {
     let (src, dst) = (ip.src_addr(), ip.dst_addr());
     if m.peer.is_some_and(|p| p != src) {
         return false;
@@ -232,10 +286,29 @@ impl Socket {
         u
     }
 
-    /// raw_filter が見るものを写す (作ったとき、bind、connect、組、ICMP6_FILTER)
+    /// sk_set と sk_get にわたす種類
+    fn sk_kind(&self) -> SkKind {
+        SkKind {
+            unix: false,
+            tcp: false,
+            udp: false,
+            tcp_closed: false,
+            reuseport: false,
+            bound_dev: 0,
+            netns: self.netns,
+        }
+    }
+
+    /// raw_filter が見るものを写す (作ったとき、bind、connect、組、ICMP6_FILTER、SO_ATTACH_FILTER)
     fn sync_match(&self) {
         if matches!(self.proto, Proto::Raw | Proto::Raw6) {
-            let m = RawMatch { peer: self.peer.map(|p| p.addr), local: self.local.and_then(|l| l.addr), mc: self.mc.clone(), filter6: self.filter6 };
+            let m = RawMatch {
+                peer: self.peer.map(|p| p.addr),
+                local: self.local.and_then(|l| l.addr),
+                mc: self.mc.clone(),
+                filter6: self.filter6,
+                prog: self.sk.filter.clone(),
+            };
             MATCH.get().insert(self.ino, m);
         }
     }
@@ -363,7 +436,9 @@ impl Socket {
                     return Err(-90);
                 }
                 let h = self.bind_raw()?;
-                let src = if crate::addrconf::is_mine(dst) {
+                // 自分の番地あて (::1 も) は lo から
+                let lo = dst == 1 || crate::addrconf::is_mine(dst);
+                let src = if lo {
                     dst
                 } else {
                     crate::addrconf::lookup(dst).ok_or(-ENETUNREACH)?;
@@ -398,7 +473,7 @@ impl Socket {
                     let sk = proc::current().cred.uid;
                     let sk = Some((sk, proc::current().cred.gid));
                     let mut p = pkt.clone();
-                    let path = if crate::addrconf::is_mine(dst) { crate::nfhook::lo(&mut p, sk, 0, 0) } else { crate::nfhook::out_eth(&mut p, sk, 0, 0) };
+                    let path = if lo { crate::nfhook::lo(&mut p, sk, 0, 0) } else { crate::nfhook::out_eth(&mut p, sk, 0, 0) };
                     match path {
                         crate::nfhook::Path::Pass if wire => net::raw6_passed(pkt.clone()),
                         crate::nfhook::Path::Pass => {}
@@ -1023,6 +1098,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
                 mc: None,
                 uid: proc::current_cred_ref().fsuid,
                 netns: crate::ns::net().unwrap_or(0),
+                sk: SkOpts::new(),
             };
             if !isolated {
                 s.bind_raw()?;
@@ -1060,6 +1136,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             mc: None,
             uid: proc::current_cred_ref().fsuid,
             netns: crate::ns::net().unwrap_or(0),
+            sk: SkOpts::new(),
         };
         // raw は作ったときから受ける (traceroute は受ける口を poll で待つだけで、送らない)
         if s.proto == Proto::Raw && !isolated {
@@ -1967,7 +2044,7 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
     }
     // SO_GET_FILTER (sk_get_filter): len と optlen はバイトでなく命令の数。len が 0 なら数だけ、たりなければ EINVAL、
     // なければ 0
-    let blocks = (level, opt) == (SOL_SOCKET, 26) && matches!(s, Sock::Unix(..) | Sock::Inet(..));
+    let blocks = (level, opt) == (SOL_SOCKET, 26);
     if blocks && len < 0 {
         return Err(crate::why::inval());
     }
@@ -1998,15 +2075,27 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
             b
         }
         Sock::Smol(s) => {
-            let v: i32 = match (level, opt) {
-                (SOL_SOCKET, SO_TYPE) => if matches!(s.borrow().proto, Proto::Raw | Proto::Raw6) { 3 } else { 2 },
-                (0, 2) => s.borrow().ttl.unwrap_or(64) as i32,
-                (41, 18) if s.borrow().proto == Proto::Raw6 => s.borrow().mc_hops.unwrap_or(1) as i32,
-                _ => 0,
+            // SOL_SOCKET の SO_ATTACH_FILTER など (sk_get が知っているもの)
+            let k = s.borrow().sk_kind();
+            let sk = if level == SOL_SOCKET && opt != SO_TYPE {
+                sk_get(&mut s.borrow_mut().sk, k, opt as i32, qlen)
+            } else {
+                None
             };
-            let mut b = v.to_le_bytes().to_vec();
-            b.truncate(len.clamp(0, 4) as usize);
-            b
+            match sk {
+                Some(r) => r?,
+                None => {
+                    let v: i32 = match (level, opt) {
+                        (SOL_SOCKET, SO_TYPE) => if matches!(s.borrow().proto, Proto::Raw | Proto::Raw6) { 3 } else { 2 },
+                        (0, 2) => s.borrow().ttl.unwrap_or(64) as i32,
+                        (41, 18) if s.borrow().proto == Proto::Raw6 => s.borrow().mc_hops.unwrap_or(1) as i32,
+                        _ => 0,
+                    };
+                    let mut b = v.to_le_bytes().to_vec();
+                    b.truncate(len.clamp(0, 4) as usize);
+                    b
+                }
+            }
         }
     };
     if blocks && len != 0 && (len as usize) < v.len() / 8 {
@@ -2378,6 +2467,20 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
             let raw6 = s.borrow().proto == Proto::Raw6;
             if other_level(raw6, level) {
                 return Err(-ENOPROTOOPT);
+            }
+            // SOL_SOCKET (sk_setsockopt: SO_BINDTODEVICE のほかは 4 バイトから)。知らないものは受けるだけ
+            if level == 1 && opt != 25 {
+                if len < 4 {
+                    return Err(crate::why::inval());
+                }
+                proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
+                let k = s.borrow().sk_kind();
+                let r = sk_set(&mut s.borrow_mut().sk, k, opt as i32, &b);
+                if let Some(r) = r {
+                    r?;
+                    s.borrow().sync_match();
+                }
+                return Ok(0);
             }
             // マルチキャストの組 (inet.rs の UDP と同じ。長さの決まりも)
             if mc_opt(raw6, level, opt) {

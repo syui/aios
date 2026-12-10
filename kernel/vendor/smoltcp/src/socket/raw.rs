@@ -88,9 +88,10 @@ pub struct Socket<'a> {
     ip_protocol: IpProtocol,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
-    /// aios: which received packets the socket takes (Linux's raw_v4_match and raw_v6_match): the function
-    /// gets the key, the IP header and the payload, and returns true to take the packet.
-    filter: Option<(fn(u64, &IpRepr, &[u8]) -> bool, u64)>,
+    /// aios: which received packets the socket takes (Linux's raw_v4_match and raw_v6_match, and the socket's
+    /// SO_ATTACH_FILTER): the function gets the key, the IP header and the payload, and returns how many octets
+    /// of the packet (from the IP header) to take, or None to leave it.
+    filter: Option<(fn(u64, &IpRepr, &[u8]) -> Option<usize>, u64)>,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -342,7 +343,7 @@ impl<'a> Socket<'a> {
     }
 
     /// aios: set the filter of received packets (see `filter`). `None` takes every packet of the protocol.
-    pub fn set_filter(&mut self, filter: Option<(fn(u64, &IpRepr, &[u8]) -> bool, u64)>) {
+    pub fn set_filter(&mut self, filter: Option<(fn(u64, &IpRepr, &[u8]) -> Option<usize>, u64)>) {
         self.filter = filter;
     }
 
@@ -360,14 +361,16 @@ impl<'a> Socket<'a> {
     pub(crate) fn process(&mut self, cx: &mut Context, ip_repr: &IpRepr, payload: &[u8]) {
         debug_assert!(self.accepts(ip_repr));
         // aios: the packet still counts as handled by a raw socket (Linux's raw_local_deliver)
+        let mut keep = usize::MAX;
         if let Some((f, key)) = self.filter {
-            if !f(key, ip_repr, payload) {
-                return;
+            match f(key, ip_repr, payload) {
+                Some(k) => keep = k,
+                None => return,
             }
         }
 
         let header_len = ip_repr.header_len();
-        let total_len = header_len + payload.len();
+        let total_len = (header_len + payload.len()).min(keep);
 
         net_trace!(
             "raw:{}:{}: receiving {} octets",
@@ -378,8 +381,14 @@ impl<'a> Socket<'a> {
 
         match self.rx_buffer.enqueue(total_len, ()) {
             Ok(buf) => {
-                ip_repr.emit(&mut buf[..header_len], &cx.checksum_caps());
-                buf[header_len..].copy_from_slice(payload);
+                // aios: the filter may cut the packet, even inside the IP header
+                let mut head = [0u8; 40];
+                ip_repr.emit(&mut head[..header_len], &cx.checksum_caps());
+                let h = header_len.min(total_len);
+                buf[..h].copy_from_slice(&head[..h]);
+                if total_len > header_len {
+                    buf[header_len..].copy_from_slice(&payload[..total_len - header_len]);
+                }
             }
             Err(_) => net_trace!(
                 "raw:{}:{}: buffer full, dropped incoming packet",

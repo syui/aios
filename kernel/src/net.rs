@@ -324,7 +324,10 @@ fn loops_back(f: &[u8]) -> bool {
     if f.len() < 14 {
         return false;
     }
-    let mine6 = |b: &[u8]| crate::addrconf::is_mine(u128::from_be_bytes(b.try_into().unwrap()));
+    let mine6 = |b: &[u8]| {
+        let a = u128::from_be_bytes(b.try_into().unwrap());
+        a == 1 || crate::addrconf::is_mine(a)
+    };
     match u16::from_be_bytes([f[12], f[13]]) {
         0x0800 if f.len() >= 34 => is_local(&f[30..34]),
         0x0806 if f.len() >= 42 => is_local(&f[38..42]),
@@ -353,6 +356,11 @@ impl Device for NetDev {
             }
             let mut frame = self.virtio.recv()?;
             count(false, true, frame.len());
+            // ::1 からのもの、::1 あてのものは lo でしか受けない (ip6_rcv_core)
+            let lo6 = |o: usize| u128::from_be_bytes(frame[o..o + 16].try_into().unwrap()) == 1;
+            if frame.len() >= 54 && frame[12..14] == [0x86, 0xdd] && (lo6(22) || lo6(38)) {
+                continue;
+            }
             // ARP は近くの番地の表に (netlink の RTM_GETNEIGH。自分の MAC あてなら PACKET_HOST)
             if frame.len() >= 14 && frame[12..14] == [8, 6] {
                 crate::netlink::arp_in(&frame, frame[..6] == self.mac);
@@ -777,8 +785,8 @@ fn set_addrs(iface: &mut Interface, eth: Option<Ipv4Cidr>) {
         if let Some(c) = eth {
             let _ = a.push(IpCidr::Ipv4(c));
         }
-        // smoltcp の番地は 8 つまで: 127.0.0.1 と IPv6 の場所をのこして
-        let room = a.capacity().saturating_sub(a.len() + 1 + v6.len());
+        // smoltcp の番地は 8 つまで: 127.0.0.1 と IPv6 と ::1 の場所をのこして
+        let room = a.capacity().saturating_sub(a.len() + 2 + v6.len());
         for x in extra.iter().take(room) {
             let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::from_bits(x.addr), x.prefix)));
         }
@@ -786,6 +794,8 @@ fn set_addrs(iface: &mut Interface, eth: Option<Ipv4Cidr>) {
         for x in v6 {
             let _ = a.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(smoltcp::wire::Ipv6Address::from_bits(x.addr), x.prefix)));
         }
+        // ::1 (raw の ICMPv6 を lo で折りかえす: 受けて echo に答える。送り元には ::1 あてのときだけ)
+        let _ = a.push(IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(smoltcp::wire::Ipv6Address::LOCALHOST, 128)));
     });
 }
 

@@ -3,7 +3,8 @@
 // (受ける側のもの。stream は動かさない)、UDP と UDP6 の lo (捨てる、切る (UDP の頭より短くはならない)、IP と MAC の
 // 頭の読み、SKF_AD_*)、NETLINK_ROUTE (答え、ACK、dump、組の知らせ、ほかのソケットから)。TCP につけるのは
 // CAP_NET_ADMIN。SO_ATTACH_REUSEPORT_CBPF / SO_DETACH_REUSEPORT_BPF の確かめと、UDP と TCP (v4 と v6) の SO_REUSEPORT
-// の組からえらぶもの (番号、組より大きい番号、SKF_AD_*、頭の読み、閉じたあとの並び、bind や listen の前につけたもの)
+// の組からえらぶもの (番号、組より大きい番号、SKF_AD_*、頭の読み、閉じたあとの並び、bind や listen の前につけたもの)。
+// root なら raw の ICMP と ICMPv6 (127.0.0.1 と ::1 への echo: 捨てる、切る、頭の読み、SKF_AD_*、GET と LOCK)
 // 出すだけのテスト (test/ldiff.sh sockfilter)
 //   aios の中で: ./sockfilter      aarch64-linux-gnu-gcc -O2 -static -o sockfilter test/sockfilter.c
 #define _GNU_SOURCE
@@ -978,6 +979,109 @@ static void tpick(int v6) {
         close(a[i]);
 }
 
+// ---- raw の ICMP と ICMPv6: lo へ echo を送ると、raw のソケットは要求と答えを受ける。IPv4 は IP の頭から、IPv6 は
+// ICMPv6 の頭から動かす ----
+
+static unsigned short icsum(const unsigned char *p, int n) {
+    unsigned long s = 0;
+    for (int i = 0; i + 1 < n; i += 2)
+        s += p[i] << 8 | p[i + 1];
+    if (n & 1)
+        s += p[n - 1] << 8;
+    while (s >> 16)
+        s = (s & 0xffff) + (s >> 16);
+    return ~s & 0xffff;
+}
+
+// echo を送って、受けたものの ICMP の type と長さ
+static void rawecho(const char *what, int fd, int v6) {
+    unsigned char m[64] = {0};
+    m[0] = v6 ? 128 : 8;
+    m[5] = 0x42;
+    for (int i = 8; i < 64; i++)
+        m[i] = i;
+    if (!v6) {
+        unsigned short c = icsum(m, sizeof m);
+        m[2] = c >> 8;
+        m[3] = c & 0xff;
+    }
+    struct sockaddr_storage ss = {0};
+    socklen_t sl;
+    if (v6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_addr = in6addr_loopback;
+        sl = sizeof *a;
+    } else {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        a->sin_family = AF_INET;
+        a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sl = sizeof *a;
+    }
+    printf("%s %-24s", v6 ? "raw6" : "raw ", what);
+    if (sendto(fd, m, sizeof m, 0, (struct sockaddr *)&ss, sl) < 0) {
+        printf(" send %s\n", en(errno));
+        return;
+    }
+    int got = 0;
+    for (;;) {
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        if (poll(&p, 1, got < 2 ? 100 : 0) <= 0)
+            break;
+        unsigned char b[256];
+        int k = recv(fd, b, sizeof b, MSG_DONTWAIT);
+        if (k < 0)
+            break;
+        int t = v6 ? b[0] : k > 20 ? b[20] : -1;
+        printf(" %d/%d", t, k);
+        got++;
+    }
+    printf("%s\n", got ? "" : " none");
+}
+
+#define RW(fd, v6, what, ...)                        \
+    do {                                             \
+        struct sock_filter f_[] = {__VA_ARGS__};     \
+        int e_ = attach(fd, f_, N(f_));              \
+        if (e_)                                      \
+            printf("raw attach %s\n", en(e_));       \
+        rawecho(what, fd, v6);                       \
+    } while (0)
+
+static void rawrun(int v6) {
+    int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_RAW, v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
+    if (fd < 0) {
+        printf("%s socket %s\n", v6 ? "raw6" : "raw ", en(errno));
+        return;
+    }
+    int t = v6 ? 129 : 0, ip = v6 ? 0 : 20;
+    rawecho("no filter", fd, v6);
+    RW(fd, v6, "ret 0xffff", RET(0xffff));
+    RW(fd, v6, "ret 0", RET(0));
+    RW(fd, v6, "ret 30", RET(30));
+    RW(fd, v6, "ret 1", RET(1));
+    RW(fd, v6, "reply only", LDB(ip), J(BPF_JMP | BPF_JEQ | BPF_K, t, 0, 1), RET(0xffff), RET(0));
+    RW(fd, v6, "len - 40", S(BPF_LD | BPF_W | BPF_LEN, 0), SUB(40), RETA);
+    RW(fd, v6, "ad protocol", LDW(AD(PROTOCOL)), SUB(v6 ? 0x86b5 : 0x7d0), RETA);
+    RW(fd, v6, "ad pkttype + 40", LDW(AD(PKTTYPE)), ADD(40), RETA);
+    RW(fd, v6, "ad ifindex + 39", LDW(AD(IFINDEX)), ADD(39), RETA);
+    RW(fd, v6, "ad hatype - 732", LDW(AD(HATYPE)), SUB(732), RETA);
+    RW(fd, v6, "net protocol", LDB(SKF_NET_OFF + (v6 ? 6 : 9)), ADD(v6 ? 0 : 39), RETA);
+    RW(fd, v6, "net len - 30", LDH(SKF_NET_OFF + (v6 ? 4 : 2)), SUB(30), RETA);
+    RW(fd, v6, "net ttl", LDB(SKF_NET_OFF + (v6 ? 7 : 8)), RETA);
+    RW(fd, v6, "ll ethertype", LDH(SKF_LL_OFF + 12), SUB(v6 ? 0x86b5 : 0x7d0), RETA);
+    get(fd, v6 ? "raw6 get" : "raw get", 8);
+    printf("%s detach %s\n", v6 ? "raw6" : "raw ", en(opt(fd, SO_DETACH_FILTER, 0)));
+    printf("%s detach again %s\n", v6 ? "raw6" : "raw ", en(opt(fd, SO_DETACH_FILTER, 0)));
+    rawecho("detached", fd, v6);
+    struct sock_filter drop[] = {RET(0)};
+    printf("%s attach %s\n", v6 ? "raw6" : "raw ", en(attach(fd, drop, 1)));
+    printf("%s lock %s\n", v6 ? "raw6" : "raw ", en(opt(fd, SO_LOCK_FILTER, 1)));
+    printf("%s detach locked %s\n", v6 ? "raw6" : "raw ", en(opt(fd, SO_DETACH_FILTER, 0)));
+    rawecho("locked", fd, v6);
+    close(fd);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     checks();
@@ -990,5 +1094,7 @@ int main(void) {
     rpick(1);
     tpick(0);
     tpick(1);
+    rawrun(0);
+    rawrun(1);
     return 0;
 }
