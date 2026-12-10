@@ -5,7 +5,7 @@
 #   aime-wayland: Wayland の input-method-unstable-v2 のフロント (aiwm の config に exec aime-wayland)。キーを aime serve の
 #     入力セッションに送り、候補を zwp_input_popup_surface_v2 に描く。扱わないキーは virtual-keyboard-v1 で素通し。
 #     切りかえは 半角/全角 か ctrl+space。モード (あ / A) は ~/.cache/aime/mode
-#   llama.cpp (C++) は llama-cpp-sys-2 が cmake と Zig の c++ で作る。Linux では -lstdc++ をつなぐので、同じ Zig で作った
+#   llama.cpp (C++) は本家 (aime の submodule llama/llama.cpp) を aime-llama (llama/build.rs) が cmake と Zig の c++ で作る。Linux では -lstdc++ をつなぐので、同じ Zig で作った
 #   libc++ と libc++abi を指す libstdc++.a (リンカのスクリプト) を置いて、静的なバイナリにする。libxkbcommon も静的に
 #   上流は Cargo.lock を持たない (.gitignore) ので、作るときの最新の版になる
 pkgname=aime
@@ -18,9 +18,14 @@ license=('custom')
 # aime setup は curl で辞書 (mozc) とモデル (zenz) を取ってくる。候補の窓の日本語のフォントは fc-match で探す
 depends=('ca-certificates' 'curl')
 optdepends=('fontconfig: 候補の窓のフォントを探す (aifont が入っていればそれ)')
-makedepends=('git' 'rustup' 'cmake' 'clang')
+makedepends=('git' 'rustup' 'cmake')
 source=("git+https://git.syui.ai/ai/me")
 sha256sums=('SKIP')
+
+prepare() {
+  # 本家 llama.cpp (submodule)。aime が記録した commit を取る
+  git -C me submodule update --init --depth 1 llama/llama.cpp
+}
 
 pkgver() {
   cd me
@@ -33,9 +38,7 @@ build() {
   . "$startdir/../../c/zig.sh"
   c_deps libxkbcommon
   unset CPPFLAGS LDFLAGS PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR
-  local zig_dir libc cxx=$srcdir/cxx
-  zig_dir=$(dirname "$(command -v zig)")
-  libc=$zig_dir/lib/libc/include
+  local cxx=$srcdir/cxx
   # Zig の libc++ と libc++abi: 自分だけのキャッシュで小さな C++ をリンクして、そこにできたものを使う
   rm -rf "$cxx"
   mkdir -p "$cxx"
@@ -46,8 +49,6 @@ build() {
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-L native=$cxx -L native=$SYSROOT/lib"
   # cc (llama.cpp の C++ の包み) は clang (Zig) だと -lc++ をつなぐ。どちらも同じ libstdc++.a に
   export CXXSTDLIB_aarch64_unknown_linux_musl=stdc++
-  # bindgen (このマシンの libclang) に musl のヘッダーを
-  export BINDGEN_EXTRA_CLANG_ARGS_aarch64_unknown_linux_musl="--target=aarch64-linux-musl -isystem $libc/aarch64-linux-musl -isystem $libc/generic-musl -isystem $libc/any-linux-any"
   # cmake にクロスだと知らせる (Zig の c++ の包みは musl_zig が作った)
   export CMAKE_SYSTEM_NAME=Linux CMAKE_SYSTEM_PROCESSOR=aarch64
   cd me
