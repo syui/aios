@@ -1681,8 +1681,16 @@ pub fn sk_set(o: &mut SkOpts, k: SkKind, opt: i32, val: &[u8]) -> Option<Result<
                 crate::sockfilter::load(val).map(|p| o.filter = Some(p))
             }
         }
-        // SO_ATTACH_REUSEPORT_CBPF: classic BPF の組えらびはまだ
-        51 => Err(if val.len() != 16 { crate::why::inval() } else { -ENOPROTOOPT }),
+        // SO_ATTACH_REUSEPORT_CBPF (inet は inet.rs の reuse_attach。ほかは組がないので、確かめのあと EINVAL)
+        51 => {
+            if val.len() != 16 {
+                Err(crate::why::inval())
+            } else if o.filter_locked {
+                Err(-EPERM)
+            } else {
+                crate::sockfilter::load(val).and(Err(crate::why::inval()))
+            }
+        }
         // SO_DETACH_REUSEPORT_BPF (reuseport_detach_prog)
         68 => Err(if o.filter_locked {
             -EPERM

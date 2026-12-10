@@ -268,8 +268,13 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   見る前、UDP の頭より短くは切らない) と netlink (受ける行列に入れる前: 答え、ACK、dump、組の知らせ、ほかのソケット
   からのもの、みな。データは nlmsghdr から、口はない)。UDP の skb は MAC の頭 (lo は 0 の番地)、IP の頭、UDP の頭で、
   SKF_NET_OFF と SKF_LL_OFF で読める。SKF_AD_* は protocol、pkttype、ifindex と hatype (lo は 1 と 772、口がなければ
-  そこで A を返す)、mark、PAY_OFFSET、NLATTR など。TCP と raw にはまだ動かさない、SO_ATTACH_REUSEPORT_CBPF もまだ
-  (ENOPROTOOPT)
+  そこで A を返す)、mark、PAY_OFFSET、NLATTR など。TCP と raw にはまだ動かさない
+- SO_ATTACH_REUSEPORT_CBPF と SO_DETACH_REUSEPORT_BPF (Linux の reuseport_attach_prog と reuseport_select_sock): UDP の
+  SO_REUSEPORT の組 (bind した順、閉じたら最後のものをその穴へ) のプログラムを UDP の頭のうしろから動かして (LEN は
+  中身の長さ、SKF_NET_OFF と SKF_LL_OFF も読める)、答えの番号のものに渡す。組の数より大きければいままでのえらびかた。
+  えらんだものの SO_ATTACH_FILTER はそのあとで、捨ててもえらびなおさない。bind の前につけると組を作り、ほかの組に入ると
+  プログラムごと捨てる。表にあって組のないもの (bind のあとの SO_REUSEPORT) と AF_UNIX は EINVAL。TCP の listen した
+  ものにもつけられるが、えらぶのはまだ UDP だけ
 
 ### eth0 の IPv6 (段階 2c)
 
@@ -358,7 +363,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net bindif` | SO_BINDTODEVICE、*_UNICAST_IF、口でしぼる受けと送り | 164 行同じ |
 | `test/ldiff.sh [--root] sockopt` | SOL_SOCKET の 1〜90 (TCP、UDP、v6、AF_UNIX の stream と dgram) | 546 行同じ |
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
-| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink で動かす | 251 行同じ |
+| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink で動かす、UDP の SO_REUSEPORT の組からえらぶ | 318 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

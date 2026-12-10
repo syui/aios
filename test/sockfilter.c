@@ -1,7 +1,9 @@
 // SOL_SOCKET のフィルター (classic BPF): SO_ATTACH_FILTER の確かめ (sock_fprog の長さ、命令、跳び先、M[] の読み書き、
 // SKF_AD_*)、SO_GET_FILTER、SO_DETACH_FILTER、SO_LOCK_FILTER と、動かしたときのふるまい: AF_UNIX の dgram と seqpacket
 // (受ける側のもの。stream は動かさない)、UDP と UDP6 の lo (捨てる、切る (UDP の頭より短くはならない)、IP と MAC の
-// 頭の読み、SKF_AD_*)、NETLINK_ROUTE (答え、ACK、dump、組の知らせ、ほかのソケットから)。TCP につけるのは CAP_NET_ADMIN
+// 頭の読み、SKF_AD_*)、NETLINK_ROUTE (答え、ACK、dump、組の知らせ、ほかのソケットから)。TCP につけるのは
+// CAP_NET_ADMIN。SO_ATTACH_REUSEPORT_CBPF / SO_DETACH_REUSEPORT_BPF の確かめと、UDP と UDP6 の SO_REUSEPORT の組から
+// えらぶもの (番号、組より大きい番号、SKF_AD_*、閉じたあとの並び、bind の前につけたもの)
 // 出すだけのテスト (test/ldiff.sh sockfilter)
 //   aios の中で: ./sockfilter      aarch64-linux-gnu-gcc -O2 -static -o sockfilter test/sockfilter.c
 #define _GNU_SOURCE
@@ -21,6 +23,12 @@
 
 #ifndef RTM_DELMULTICAST
 #define RTM_DELMULTICAST 57
+#endif
+#ifndef SO_ATTACH_REUSEPORT_CBPF
+#define SO_ATTACH_REUSEPORT_CBPF 51
+#endif
+#ifndef SO_DETACH_REUSEPORT_BPF
+#define SO_DETACH_REUSEPORT_BPF 68
 #endif
 #ifndef SO_LOCK_FILTER
 #define SO_LOCK_FILTER 44
@@ -645,6 +653,207 @@ static void nlruns(void) {
     close(b);
 }
 
+// ---- SO_ATTACH_REUSEPORT_CBPF: UDP の SO_REUSEPORT の組からプログラムの答えの番号のものをえらぶ ----
+
+static int rattach(int fd, struct sock_filter *f, int n) {
+    struct sock_fprog p = {.len = (unsigned short)n, .filter = f};
+    return setsockopt(fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &p, sizeof p) < 0 ? errno : 0;
+}
+
+static int rsock(int v6, int type, int reuseport) {
+    int fd = socket(v6 ? AF_INET6 : AF_INET, type | SOCK_NONBLOCK, 0);
+    if (reuseport)
+        opt(fd, SO_REUSEPORT, 1);
+    return fd;
+}
+
+// lo の port に bind (0 なら空いているもの)。答えはポート (しくじりは -errno)
+static int rbind(int fd, int v6, int port) {
+    struct sockaddr_storage ss = {0};
+    socklen_t sl;
+    if (v6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_addr = in6addr_loopback;
+        a->sin6_port = htons(port);
+        sl = sizeof *a;
+    } else {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        a->sin_family = AF_INET;
+        a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a->sin_port = htons(port);
+        sl = sizeof *a;
+    }
+    if (bind(fd, (struct sockaddr *)&ss, sl) < 0)
+        return -errno;
+    getsockname(fd, (struct sockaddr *)&ss, &sl);
+    return ntohs(v6 ? ((struct sockaddr_in6 *)&ss)->sin6_port : ((struct sockaddr_in *)&ss)->sin_port);
+}
+
+// port へ len バイト (はじめのバイトは b) を送って、fds のどれが受けたか (名前は fds の番号。-1 は閉じたもの)。
+// 名前に hash のあるものはハッシュでえらぶ (どれになるかは決まらない) ので、1 つが受けたら one
+static void which(const char *what, int *fds, int n, int v6, int port, unsigned char b, int len) {
+    int s = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_storage ss = {0};
+    socklen_t sl;
+    if (v6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_addr = in6addr_loopback;
+        a->sin6_port = htons(port);
+        sl = sizeof *a;
+    } else {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        a->sin_family = AF_INET;
+        a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a->sin_port = htons(port);
+        sl = sizeof *a;
+    }
+    unsigned char m[16];
+    memset(m, 'x', sizeof m);
+    m[0] = b;
+    sendto(s, m, len, 0, (struct sockaddr *)&ss, sl);
+    close(s);
+    struct pollfd p[8];
+    for (int i = 0; i < n; i++)
+        p[i] = (struct pollfd){.fd = fds[i], .events = POLLIN};
+    poll(p, n, 200);
+    printf("%s %-34s got by", v6 ? "rp6" : "rp ", what);
+    int got = 0, hash = strstr(what, "hash") != NULL;
+    char out[32] = "";
+    for (int i = 0; i < n; i++) {
+        char buf[64];
+        if (fds[i] >= 0 && recv(fds[i], buf, sizeof buf, MSG_DONTWAIT) >= 0) {
+            snprintf(out + strlen(out), sizeof out - strlen(out), " %d", i);
+            got++;
+        }
+    }
+    printf("%s\n", got == 0 ? " none" : hash && got == 1 ? " one" : out);
+}
+
+static void rerrs(void) {
+    struct sock_filter ret0[] = {RET(0)}, bad[] = {S(BPF_LD | BPF_IMM, 1)};
+    int fd = rsock(0, SOCK_DGRAM, 0);
+    printf("rp unbound, no reuseport          %s\n", en(rattach(fd, ret0, 1)));
+    printf("rp detach, no group, no reuseport %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    opt(fd, SO_REUSEPORT, 1);
+    printf("rp detach, no group               %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    struct sock_fprog p = {.len = 1, .filter = ret0};
+    printf("rp optlen 8                       %s\n",
+           setsockopt(fd, SOL_SOCKET, SO_ATTACH_REUSEPORT_CBPF, &p, 8) < 0 ? en(errno) : "ok");
+    printf("rp bad program                    %s\n", en(rattach(fd, bad, 1)));
+    printf("rp unbound, reuseport             %s\n", en(rattach(fd, ret0, 1)));
+    printf("rp detach                         %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    printf("rp detach again                   %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    printf("rp bind                           %s\n", rbind(fd, 0, 0) > 0 ? "ok" : "fail");
+    printf("rp bound, reuseport               %s\n", en(rattach(fd, ret0, 1)));
+    printf("rp lock filter                    %s\n", en(opt(fd, SO_LOCK_FILTER, 1)));
+    printf("rp locked                         %s\n", en(rattach(fd, ret0, 1)));
+    printf("rp detach locked                  %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    printf("rp detach locked again            %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    close(fd);
+    fd = rsock(0, SOCK_DGRAM, 0);
+    rbind(fd, 0, 0);
+    printf("rp bound, no reuseport            %s\n", en(rattach(fd, ret0, 1)));
+    opt(fd, SO_REUSEPORT, 1);
+    printf("rp reuseport after bind           %s\n", en(rattach(fd, ret0, 1)));
+    printf("rp detach, reuseport after bind   %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    close(fd);
+    fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    printf("rp unix                           %s\n", en(rattach(fd, ret0, 1)));
+    printf("rp unix detach                    %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    close(fd);
+    fd = rsock(0, SOCK_STREAM, 1);
+    printf("rp tcp unbound, reuseport         %s\n", en(rattach(fd, ret0, 1)));
+    rbind(fd, 0, 0);
+    printf("rp tcp bound                      %s\n", en(rattach(fd, ret0, 1)));
+    listen(fd, 1);
+    printf("rp tcp listen                     %s\n", en(rattach(fd, ret0, 1)));
+    printf("rp tcp detach                     %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    printf("rp tcp detach again               %s\n", en(opt(fd, SO_DETACH_REUSEPORT_BPF, 0)));
+    close(fd);
+    fd = rsock(0, SOCK_STREAM, 0);
+    rbind(fd, 0, 0);
+    listen(fd, 1);
+    printf("rp tcp listen, no reuseport       %s\n", en(rattach(fd, ret0, 1)));
+    close(fd);
+}
+
+#define RP(fd, ...)                                     \
+    do {                                                \
+        struct sock_filter f_[] = {__VA_ARGS__};        \
+        int e_ = rattach(fd, f_, N(f_));                \
+        if (e_)                                         \
+            printf("rp attach %s\n", en(e_));           \
+    } while (0)
+
+static void rpick(int v6) {
+    int fds[4];
+    for (int i = 0; i < 3; i++)
+        fds[i] = rsock(v6, SOCK_DGRAM, 1);
+    int port = rbind(fds[0], v6, 0);
+    rbind(fds[1], v6, port);
+    rbind(fds[2], v6, port);
+    fds[3] = -1;
+    // 組のどれにつけても組のもの
+    RP(fds[1], LDB(0), RETA);
+    which("byte 0", fds, 3, v6, port, 0, 4);
+    which("byte 1", fds, 3, v6, port, 1, 4);
+    which("byte 2", fds, 3, v6, port, 2, 4);
+    which("byte 3 (hash)", fds, 3, v6, port, 3, 4);
+    which("byte 255 (hash)", fds, 3, v6, port, 255, 4);
+    // データは UDP の頭のうしろから
+    RP(fds[0], S(BPF_LD | BPF_W | BPF_LEN, 0), RETA);
+    which("len 1", fds, 3, v6, port, 9, 1);
+    which("len 2", fds, 3, v6, port, 9, 2);
+    RP(fds[0], LDW(AD(PROTOCOL)), SUB(v6 ? 0x86dc : 0x7ff), RETA);
+    which("ad protocol", fds, 3, v6, port, 9, 4);
+    RP(fds[0], LDW(AD(PKTTYPE)), ADD(2), RETA);
+    which("ad pkttype", fds, 3, v6, port, 9, 4);
+    RP(fds[0], LDW(AD(IFINDEX)), RETA);
+    which("ad ifindex", fds, 3, v6, port, 9, 4);
+    RP(fds[0], LDH(SKF_NET_OFF + (v6 ? 4 : 2)), SUB(v6 ? 10 : 30), RETA);
+    which("net len", fds, 3, v6, port, 9, 4);
+    RP(fds[0], LDB(SKF_LL_OFF + 13), SUB(v6 ? 0xdc : 0), ADD(v6 ? 0 : 1), RETA);
+    which("ll ethertype", fds, 3, v6, port, 9, 4);
+    // えらんだもののフィルターはそのあと: 捨てても、ほかのものにはしない
+    RP(fds[0], LDB(0), RETA);
+    struct sock_filter drop[] = {RET(0)};
+    attach(fds[1], drop, 1);
+    which("byte 1, its filter drops", fds, 3, v6, port, 1, 4);
+    opt(fds[1], SO_DETACH_FILTER, 0);
+    // 外れたら最後のものがその穴へ
+    close(fds[0]);
+    fds[0] = -1;
+    which("closed 0, byte 0", fds, 3, v6, port, 0, 4);
+    which("closed 0, byte 1", fds, 3, v6, port, 1, 4);
+    which("closed 0, byte 2 (hash)", fds, 3, v6, port, 2, 4);
+    fds[3] = rsock(v6, SOCK_DGRAM, 1);
+    rbind(fds[3], v6, port);
+    which("added 3, byte 2", fds, 4, v6, port, 2, 4);
+    // 組のプログラムを外す
+    printf("rp%s detach %s\n", v6 ? "6" : " ", en(opt(fds[3], SO_DETACH_REUSEPORT_BPF, 0)));
+    which("detached, byte 0 (hash)", fds, 4, v6, port, 0, 4);
+    for (int i = 0; i < 4; i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+
+    // bind する前につける: 組ができればそのまま、ほかの組に入れば組のもの
+    int a[3];
+    a[0] = rsock(v6, SOCK_DGRAM, 1);
+    RP(a[0], RET(1));
+    port = rbind(a[0], v6, 0);
+    a[1] = rsock(v6, SOCK_DGRAM, 1);
+    rbind(a[1], v6, port);
+    which("attached before bind", a, 2, v6, port, 0, 4);
+    a[2] = rsock(v6, SOCK_DGRAM, 1);
+    RP(a[2], RET(2));
+    rbind(a[2], v6, port);
+    which("joined, its program dropped", a, 3, v6, port, 0, 4);
+    for (int i = 0; i < 3; i++)
+        close(a[i]);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     checks();
@@ -652,5 +861,8 @@ int main(void) {
     unixrun();
     udpruns();
     nlruns();
+    rerrs();
+    rpick(0);
+    rpick(1);
     return 0;
 }

@@ -300,6 +300,8 @@ pub struct Inet {
     sk: crate::socket::SkOpts,
     reuse: bool,
     reuseport: bool,
+    /// SO_REUSEPORT の組
+    rgrp: Option<ReuseRef>,
     keepalive: bool,
     oobinline: bool,
     broadcast: bool,
@@ -406,6 +408,15 @@ pub struct Inet {
 
 pub type InetRef = Rc<RefCell<Inet>>;
 type W = Weak<RefCell<Inet>>;
+
+/// SO_REUSEPORT の組 (Linux の struct sock_reuseport): 組に入った順のソケット (外れたら最後のものをその穴へ:
+/// __reuseport_detach_sock) と、SO_ATTACH_REUSEPORT_CBPF のプログラム。UDP は bind で組に入る (TCP は組を
+/// プログラムの入れものにだけ使い、listen のえらびにはまだ使わない)
+struct Reuse {
+    socks: Vec<W>,
+    prog: Option<alloc::sync::Arc<crate::sockfilter::Prog>>,
+}
+type ReuseRef = Rc<RefCell<Reuse>>;
 type R = Result<i64, i64>;
 
 // ---- 表 ----
@@ -601,6 +612,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         sk: crate::socket::SkOpts::new(),
         reuse: false,
         reuseport: false,
+        rgrp: None,
         keepalive: false,
         oobinline: false,
         broadcast: false,
@@ -1048,6 +1060,104 @@ fn hash_port(u: &InetRef, port: u16) {
         ((s.net, s.tcp, port), q)
     };
     ports().entry(k).or_default().insert(q, Rc::downgrade(u));
+    if !k.1 && u.borrow().reuseport {
+        reuse_add(u, port);
+    }
+}
+
+/// 組をひとつ作る (reuseport_alloc: u だけの組)
+fn reuse_new(u: &InetRef) -> ReuseRef {
+    let socks = alloc::vec![Rc::downgrade(u)];
+    Rc::new(RefCell::new(Reuse { socks, prog: None }))
+}
+
+/// UDP の bind で SO_REUSEPORT の組に入る (udp_reuseport_add_sock: 同じ持ち主でそろったもの (reuseport_match) の組の
+/// うしろへ。bind する前に作った自分の組は捨てる (そのプログラムも)。そろったものがなければ自分の組 (bind する前に
+/// 作ったものはそのまま))
+fn reuse_add(u: &InetRef, port: u16) {
+    let me = me_of(&u.borrow());
+    let peer = owners(me.net, false, port).into_iter().filter(|o| !Rc::ptr_eq(o, u)).find(|o| {
+        let o = o.borrow();
+        o.reuseport && o.uid == me.uid && reuseport_match(&me, &o)
+    });
+    let g = match peer {
+        Some(o) => {
+            let g = o.borrow_mut().rgrp.get_or_insert_with(|| reuse_new(&o)).clone();
+            g.borrow_mut().socks.push(Rc::downgrade(u));
+            g
+        }
+        None => {
+            let g = u.borrow().rgrp.clone();
+            g.unwrap_or_else(|| reuse_new(u))
+        }
+    };
+    u.borrow_mut().rgrp = Some(g);
+}
+
+/// 組から出る (reuseport_detach_sock: 最後のものをその穴へ)
+fn reuse_detach(u: &InetRef) {
+    let Some(g) = u.borrow_mut().rgrp.take() else { return };
+    let mut g = g.borrow_mut();
+    if let Some(i) = g.socks.iter().position(|w| w.as_ptr() == Rc::as_ptr(u)) {
+        g.socks.swap_remove(i);
+    }
+}
+
+/// SO_ATTACH_REUSEPORT_CBPF (sk_reuseport_attach_filter: struct sock_fprog の 16 バイト、止めてあれば EPERM、
+/// プログラムの確かめ。reuseport_attach_prog: 表にないもの (UDP は bind の前、TCP は listen の前) は SO_REUSEPORT なら
+/// 組を作り (でなければ EINVAL)、表にあるのに組がなければ EINVAL。TCP の listen したものは組を作る (Linux では listen
+/// が作っている)。前のプログラムは置きかえる
+fn reuse_attach(u: &InetRef, val: &[u8]) -> Result<(), i64> {
+    if val.len() != 16 {
+        return Err(crate::why::inval());
+    }
+    if u.borrow().sk.filter_locked {
+        return Err(-EPERM);
+    }
+    let p = crate::sockfilter::load(val)?;
+    let g = {
+        let s = u.borrow();
+        match &s.rgrp {
+            Some(g) => g.clone(),
+            None if s.reuseport && (s.tcp || !s.hashed) => {
+                drop(s);
+                let g = reuse_new(u);
+                u.borrow_mut().rgrp = Some(g.clone());
+                g
+            }
+            None => return Err(crate::why::inval()),
+        }
+    };
+    g.borrow_mut().prog = Some(p);
+    Ok(())
+}
+
+/// SO_DETACH_REUSEPORT_BPF (止めてあれば EPERM。reuseport_detach_prog: 組がなければ SO_REUSEPORT で ENOENT、でなければ
+/// EINVAL。プログラムがなければ ENOENT)
+fn reuse_detach_prog(u: &InetRef) -> Result<(), i64> {
+    const ENOENT: i64 = 2;
+    let s = u.borrow();
+    if s.sk.filter_locked {
+        return Err(-EPERM);
+    }
+    let Some(g) = &s.rgrp else {
+        return Err(if s.reuseport { -ENOENT } else { crate::why::inval() });
+    };
+    g.borrow_mut().prog.take().map(|_| ()).ok_or(-ENOENT)
+}
+
+/// SO_REUSEPORT の組からえらぶ (reuseport_select_sock): 組のプログラムを UDP の頭のうしろから動かして
+/// (run_bpf_filter)、答えの番号のもの。プログラムがない、番号が組の数より大きいときは r のまま
+/// (Linux はハッシュでえらぶ)
+#[allow(clippy::too_many_arguments)]
+fn reuse_pick(r: InetRef, e: crate::nfhook::Ends, sport: u16, dport: u16, data: &[u8], tos: u8, ttl: u8, mark: u32) -> InetRef {
+    let g = r.borrow().rgrp.clone();
+    let Some(g) = g else { return r };
+    let p = g.borrow().prog.clone();
+    let Some(p) = p else { return r };
+    let i = with_udp_skb(e, sport, dport, data, tos, ttl, Rx::Lo, mark, true, |skb| p.run(skb)) as usize;
+    let pick = g.borrow().socks.get(i).and_then(|w| w.upgrade());
+    pick.unwrap_or(r)
 }
 
 /// 表から出す (inet_num は 0 に。名前に見せるポートは TCP ではそのまま: Linux の inet_put_port)
@@ -1063,6 +1173,9 @@ fn put_port(u: &InetRef) {
         s.pseq = 0;
         k
     };
+    if !k.0.1 {
+        reuse_detach(u);
+    }
     if let Some(v) = ports().get_mut(&k.0) {
         v.remove(&k.1);
         if v.is_empty() {
@@ -3534,6 +3647,25 @@ fn udp_filter(x: &Inet, e: crate::nfhook::Ends, sport: u16, dport: u16, data: &[
     let Some(f) = &x.sk.filter else {
         return Some(data.len());
     };
+    let cut = |skb: &crate::sockfilter::Skb| crate::sockfilter::trim(f, skb, 8).map(|n| n - 8);
+    with_udp_skb(e, sport, dport, data, tos, ttl, rx, mark, false, cut)
+}
+
+/// フィルターに見せる UDP の skb (MAC の頭 (lo は 0 の番地。折りかえしにはない)、IP の頭、UDP の頭、中身) を作って
+/// f に。skb->data は UDP の頭、pull なら UDP の頭のうしろ (reuseport の run_bpf_filter)
+#[allow(clippy::too_many_arguments)]
+fn with_udp_skb<T>(
+    e: crate::nfhook::Ends,
+    sport: u16,
+    dport: u16,
+    data: &[u8],
+    tos: u8,
+    ttl: u8,
+    rx: Rx,
+    mark: u32,
+    pull: bool,
+    f: impl FnOnce(&crate::sockfilter::Skb) -> T,
+) -> T {
     let v6 = matches!(e, crate::nfhook::Ends::V6(..));
     let protocol: u16 = if v6 { 0x86dd } else { 0x0800 };
     let mut buf = Vec::with_capacity(62 + data.len());
@@ -3549,7 +3681,7 @@ fn udp_filter(x: &Inet, e: crate::nfhook::Ends, sport: u16, dport: u16, data: &[
         Rx::Eth(t) => (t, 1),
     };
     let dev = Some((rx.ifindex(), hatype));
-    let data = net + if v6 { 40 } else { 20 };
+    let data = net + if v6 { 40 } else { 20 } + if pull { 8 } else { 0 };
     let skb = crate::sockfilter::Skb {
         buf: &buf,
         data,
@@ -3562,7 +3694,7 @@ fn udp_filter(x: &Inet, e: crate::nfhook::Ends, sport: u16, dport: u16, data: &[
         hash: 0,
         dev,
     };
-    crate::sockfilter::trim(f, &skb, 8).map(|n| n - 8)
+    f(&skb)
 }
 
 /// 届け先 (Linux の __udp4_lib_lookup: そのアドレスに bind したものを先に、なければ 0.0.0.0 のもの。connect した
@@ -4643,7 +4775,8 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         return Ok(len as i64);
     }
     let iif = if let Via::Local(i) = via { i } else { iif6(netns, daddr) };
-    match udp_lookup6(netns, src6, sport, daddr, dport, Some(iif)) {
+    let found = udp_lookup6(netns, src6, sport, daddr, dport, Some(iif));
+    match found.map(|r| reuse_pick(r, crate::nfhook::Ends::V6(src6, daddr), sport, dport, &data, tclass, hops, mp.0)) {
         Some(r) => {
             let ts = udp_truesize(data.len());
             let ok = {
@@ -4887,7 +5020,8 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         return Ok(len as i64);
     }
     let iif = if let Via::Local(i) = via { i } else { iif4(netns, daddr) };
-    match udp_lookup(netns, saddr, sport, daddr, dport, Some(iif)) {
+    let found = udp_lookup(netns, saddr, sport, daddr, dport, Some(iif));
+    match found.map(|r| reuse_pick(r, crate::nfhook::Ends::V4(saddr, daddr), sport, dport, &data, tos, ttl, mp.0)) {
         Some(r) => {
             let ts = udp_truesize(data.len());
             let ok = {
@@ -6012,6 +6146,13 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
     }
     if val.len() < 4 {
         return Err(crate::why::inval());
+    }
+    // SO_ATTACH_REUSEPORT_CBPF と SO_DETACH_REUSEPORT_BPF: 組のプログラム
+    if opt == 51 {
+        return reuse_attach(u, val).map(|_| 0);
+    }
+    if opt == 68 {
+        return reuse_detach_prog(u).map(|_| 0);
     }
     let v = i32::from_le_bytes(val[..4].try_into().unwrap());
     let b = v != 0;
