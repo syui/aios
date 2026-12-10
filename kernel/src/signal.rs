@@ -858,6 +858,9 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
     }
     let mut handled = false;
     loop {
+        // SIGKILL が来ていれば、ほかのシグナルのハンドラは呼ばずに終わる (止まっているあいだに来たものも: Linux の
+        // get_signal は SIGNAL_GROUP_EXIT を見て、たまっているものより先に終わる)
+        proc::check_killed();
         let Some((sig, info)) = dequeue(p, !p.sig_mask) else { break };
         // ptrace されていれば、受けとる前に止まって tracer に見せる (シグナルの知らせの止まり: Linux の ptrace_signal)。
         // tracer が続けさせたときのシグナルにする (0 なら捨てる、ちがう番号なら tracer が送ったものとして)

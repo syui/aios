@@ -726,9 +726,6 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
     Ok(done as i64)
 }
 
-/// pread64 / pwrite64 (と preadv / pwritev) の確かめ。Linux の ksys_pread64 と vfs_read と同じ順に: 位置が負なら
-/// EINVAL、fd がない (O_PATH も) なら EBADF、位置のないもの (パイプ、端末、ソケットなど) は ESPIPE、読めない
-/// (書けない) 口なら EBADF
 /// 位置を決めて読み書きするもの (pread64、pwrite64、preadv、pwritev) の fd。たしかめる順は Linux 7.4 の ksys_pread64 と
 /// do_preadv: fd がない (O_PATH も) は EBADF、負の off は EINVAL、位置のないもの (パイプ、ソケット) は ESPIPE、読めない・
 /// 書けないものは EBADF (7.3 までは負の off の EINVAL がいちばん先)。符号のない位置のファイル (/dev/mem) は aios にない

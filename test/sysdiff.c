@@ -2643,10 +2643,11 @@ static long long wstart_of(const struct op *o, int fd, long long size) {
         return cur;
     case PWRITE:
         return o->off;
+    // RWF_APPEND (0x10) は位置 (-1 でも) によらず終わりに
     case PWRITEV2:
-        if (o->off < 0)
-            return cur;
-        return (rwfs[o->rwf].v & 0x10) ? size : o->off;
+        if (rwfs[o->rwf].v & 0x10)
+            return size;
+        return o->off < 0 ? cur : o->off;
     // sendfile は書く口の位置に (O_APPEND なら終わりに)、copy_file_range と splice は位置をわたせばそこに
     case SENDFILE:
         return cur;
