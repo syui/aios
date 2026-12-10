@@ -76,8 +76,8 @@ pub struct Socket {
     /// connect 先
     peer: Option<IpEndpoint>,
     pub nonblock: bool,
-    /// /proc/PID/fd の socket:[N] の N (add_fd で決まる)
-    ino: usize,
+    /// /proc/PID/fd の socket:[N] の N と fstat の st_ino (add_fd で決まる: AF_UNIX と AF_INET と同じ数え)
+    ino: u64,
     /// setsockopt IP_TTL (なければ 64) / IPV6_UNICAST_HOPS
     ttl: Option<u8>,
     /// IPV6_MULTICAST_HOPS / IP_MULTICAST_TTL (raw のマルチキャストのあて先。なければ 1: Linux の np->mcast_hops と
@@ -96,7 +96,13 @@ pub struct Socket {
     /// 入っているマルチキャストの組 (IP_ADD_MEMBERSHIP、IPV6_JOIN_GROUP、送り元のしぼり: inet.rs の mc_holder。
     /// はじめて使うときに作る)
     mc: Option<crate::inet::InetRef>,
+    /// 作ったプロセスの fsuid (sk_uid: /proc/net/raw の uid) と NET
+    uid: u32,
+    netns: u64,
 }
+
+/// 作ったソケット (/proc/net/raw と sockstat が数える。作った順)
+static ALL: Bkl<Vec<alloc::rc::Weak<RefCell<Socket>>>> = Bkl::new(Vec::new());
 
 pub type SockRef = Rc<RefCell<Socket>>;
 
@@ -827,7 +833,10 @@ fn sock_args(domain: u64, typ: u64) -> Result<(u64, u64, u64), i64> {
 
 fn add_fd(s: Socket, cloexec: bool) -> R {
     let rc = Rc::new(RefCell::new(s));
-    rc.borrow_mut().ino = Rc::as_ptr(&rc) as usize & 0xffffff;
+    rc.borrow_mut().ino = crate::unix::new_ino();
+    let all = ALL.get();
+    all.retain(|w| w.strong_count() > 0);
+    all.push(Rc::downgrade(&rc));
     let f: FileRef = file::new(Kind::Ops(Rc::new(SockFile(rc))), 2);
     let fd = proc::current().files().add(f, cloexec, 0).ok_or(-EMFILE)?;
     Ok(fd as i64)
@@ -939,6 +948,8 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
                 isolated,
                 filter6: [0; 8],
                 mc: None,
+                uid: proc::current_cred_ref().fsuid,
+                netns: crate::ns::net().unwrap_or(0),
             };
             if !isolated {
                 s.bind_raw()?;
@@ -974,6 +985,8 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             isolated,
             filter6: [0; 8],
             mc: None,
+            uid: proc::current_cred_ref().fsuid,
+            netns: crate::ns::net().unwrap_or(0),
         };
         // raw は作ったときから受ける (traceroute は受ける口を poll で待つだけで、送らない)
         if s.proto == Proto::Raw && !isolated {
@@ -1162,6 +1175,23 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
                 return Err(-ENETUNREACH);
             }
             s.peer = Some(ep);
+            // raw の connect は、bind した番地がなければ道の送り元を自分の番地にする (ip4_datagram_connect と
+            // ip6_datagram_connect の rcv_saddr)
+            if matches!(s.proto, Proto::Raw | Proto::Raw6) && s.local.and_then(|l| l.addr).is_none() {
+                let src = match ep.addr {
+                    IpAddress::Ipv4(d) => {
+                        let d = u32::from_be_bytes(d.octets());
+                        Some(IpAddress::Ipv4(Ipv4Address::from_bits(if d >> 24 == 127 { 0x7f00_0001 } else { net::src4(d) })))
+                    }
+                    IpAddress::Ipv6(d) => {
+                        let d = d.to_bits();
+                        let a = if crate::addrconf::is_mine(d) { Some(d) } else { crate::addrconf::source_for(d) };
+                        a.map(|a| IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from_bits(a)))
+                    }
+                };
+                let port = s.local.map_or(0, |l| l.port);
+                s.local = Some(IpListenEndpoint { addr: src, port });
+            }
             match s.proto {
                 Proto::Icmp => s.bind_icmp().map(|_| 0),
                 Proto::Raw | Proto::Raw6 => s.bind_raw().map(|_| 0),
@@ -1905,20 +1935,69 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
     }
 }
 
+/// いまの NET の生きているソケット (作った順)
+fn live() -> Vec<SockRef> {
+    let netns = crate::ns::net().unwrap_or(0);
+    ALL.get().iter().filter_map(|w| w.upgrade()).filter(|s| s.try_borrow().is_ok_and(|s| s.netns == netns)).collect()
+}
+
+/// sockstat の RAW (raw_prot: IPv4 の raw) と sockstat6 の RAW6 (rawv6_prot) の inuse
+pub fn raw_inuse(v6: bool) -> usize {
+    live().iter().filter(|s| s.borrow().proto == if v6 { Proto::Raw6 } else { Proto::Raw }).count()
+}
+
+/// /proc/net/raw と raw6 (raw_seq_show と raw6_seq_show)。Linux はプロトコルを NET ごとのでたらめ (net_hash_mix) で
+/// まぜたバケツの順なので、aios はプロトコルの順でバケツはプロトコルの番号。同じプロトコルは新しいものが先
+/// (sk_add_node_rcu)。ポートはプロトコル、相手のポートは 0、st は connect したら 1 (ESTABLISHED) でなければ 7
+/// (CLOSE)、rx_queue は受けて読んでいないバイト、ref は 2、番地 (%pK) は 0
+pub fn proc_raw(v6: bool) -> alloc::string::String {
+    let mut out = alloc::string::String::from(if v6 {
+        "  sl  local_address                         remote_address                        "
+    } else {
+        "  sl  local_address rem_address   "
+    });
+    out.push_str("st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
+    let mut v: Vec<SockRef> = live().into_iter().filter(|s| s.borrow().proto == if v6 { Proto::Raw6 } else { Proto::Raw }).collect();
+    v.reverse();
+    v.sort_by_key(|s| s.borrow().ipproto);
+    let hex4 = |a: Option<IpAddress>| match a {
+        Some(IpAddress::Ipv4(a)) => alloc::format!("{:08X}", u32::from_le_bytes(a.octets())),
+        _ => alloc::string::String::from("00000000"),
+    };
+    let hex6 = |a: Option<IpAddress>| match a {
+        Some(IpAddress::Ipv6(a)) => a.octets().chunks(4).map(|c| alloc::format!("{:08X}", u32::from_le_bytes(c.try_into().unwrap()))).collect(),
+        _ => "0".repeat(32),
+    };
+    for s in v {
+        let s = s.borrow();
+        let (local, peer) = (s.local.and_then(|l| l.addr), s.peer.map(|p| p.addr));
+        let st = if s.peer.is_some() { 1 } else { 7 };
+        let rx = s.handle.map_or(0, |h| raw_sock(h).recv_queue());
+        let p = s.ipproto;
+        let addrs = if v6 {
+            alloc::format!("{:5}: {}:{:04X} {}:0000", p, hex6(local), p, hex6(peer))
+        } else {
+            alloc::format!("{:4}: {}:{:04X} {}:0000", p, hex4(local), p, hex4(peer))
+        };
+        out.push_str(&alloc::format!("{} {:02X} 00000000:{:08X} 00:00000000 00000000 {:5}        0 {} 2 0 0\n", addrs, st, rx, s.uid, s.ino));
+    }
+    out
+}
+
 /// /proc/net/sockstat (ss -s が読む): 使っているソケットの数
 pub fn proc_sockstat() -> alloc::string::String {
     let c = crate::inet::counts();
-    let raw = net::get().map_or(0, |n| n.sockets.iter().filter(|(_, s)| matches!(s, smoltcp::socket::Socket::Raw(_) | smoltcp::socket::Socket::Icmp(_))).count());
+    let smol = live().len();
     // sockets: used は Linux の sock_inuse_get: どの family のソケットも (AF_UNIX も。TIME_WAIT の tw はのぞく)
     alloc::format!(
         "sockets: used {}\nTCP: inuse {} orphan {} tw {} alloc {} mem 0\nUDP: inuse {} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse 0 memory 0\n",
-        c.alloc + c.udp_all + raw + crate::unix::live(),
+        c.alloc + c.udp_all + smol + crate::unix::live(),
         c.inuse,
         c.orphan,
         c.tw,
         c.alloc,
         c.udp,
-        raw
+        raw_inuse(false)
     )
 }
 
@@ -1994,7 +2073,7 @@ pub struct SockFile(pub SockRef);
 
 impl file::FileOps for SockFile {
     fn describe(&self) -> alloc::string::String {
-        alloc::format!("socket:[{}]", Rc::as_ptr(&self.0) as usize & 0xffffff)
+        alloc::format!("socket:[{}]", self.0.borrow().ino)
     }
     /// O_ASYNC の表の鍵 (fasync.rs: ソケットの番地。Linux の sock_fasync)
     fn fasync_key(&self) -> Option<usize> {
@@ -2013,7 +2092,8 @@ impl file::FileOps for SockFile {
         self.0.borrow_mut().write(src)
     }
     fn stat(&self) -> file::Stat {
-        file::Stat { dev: crate::vfs::encode_dev(crate::vfs::SOCK_DEV), ..file::Stat::dev(0o140000 | 0o777, 0) }
+        let s = self.0.borrow();
+        file::Stat { dev: crate::vfs::encode_dev(crate::vfs::SOCK_DEV), ino: s.ino, uid: s.uid, ..file::Stat::dev(0o140000 | 0o777, 0) }
     }
     fn mount(&self) -> (u64, bool) {
         (crate::vfs::SOCK_MNT, false)

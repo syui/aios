@@ -224,6 +224,12 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   connect、sendmsg のたしかめと errno、SOL_IPV6 のオプション (V6ONLY、HOPS、TCLASS、PKTINFO、RECVERR、MTU_DISCOVER、
   DONTFRAG、ADDR_PREFERENCES、JOIN_GROUP など) は Linux と同じ
 - /proc/net/tcp6、udp6、sockstat6、if_inet6、ipv6_route
+- /proc/net/raw と raw6 (raw_seq_show と raw6_seq_show: socket.rs の作ったソケットの表から)。ポートはプロトコル、st は
+  connect したら 1 (ESTABLISHED)、でなければ 7。raw の connect は、bind した番地がなければ道の送り元を自分の番地にする
+  (ip4_datagram_connect と ip6_datagram_connect)。同じプロトコルは新しいものが先。Linux の sl (バケツ) は NET ごとの
+  でたらめ (net_hash_mix) でプロトコルをまぜたもので、aios はプロトコルの番号でその順。sockstat の RAW と sockstat6 の
+  RAW6 はその数。raw と ping のソケットの inode は AF_UNIX と AF_INET と同じ数え (fstat の st_ino と
+  /proc/PID/fd の socket:[N])
 
 ### eth0 の IPv6 (段階 2c)
 
@@ -303,6 +309,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldsfrep6` | ALLOW、BLOCK、TO_IN、TO_EX | 535 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldq6` | 問い合わせ (送り元、MLDv1) | 1308 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net hbh6` | IPV6_HOPOPTS と getsockopt | 61 行同じ |
+| `test/ldiff.sh --root --net rawproc` | /proc/net/raw と raw6、sockstat の RAW と RAW6 | 44 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 
