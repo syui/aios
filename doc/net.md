@@ -180,14 +180,19 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
   (setsockopt と getsockopt) で、ソケットごとに INCLUDE か EXCLUDE と送り元 (10 まで: igmp_max_msf) を決める。長さ、家
   族、口、入っていない組、数、同じ送り元のエラーの順も Linux と同じ。口の組はソケットのモードの数と送り元ごとの数を持
   ち、しぼりかたが変われば CHANGE_TO_EXCLUDE / INCLUDE (新しい INCLUDE の組はのぞく: RFC 3376 の 5.1)、受ける送り元が変
-  われば ALLOW_NEW_SOURCES / BLOCK_OLD_SOURCES、なくなった INCLUDE の組はのこりの送り元の BLOCK を報告する。IGMPv3 の問
-  い合わせには MODE_IS_EXCLUDE / INCLUDE で答える。eth0 が入っている組あての UDP は、口がその送り元を受けるなら
-  (ip_check_mc_rcu) smoltcp にわたさず、同じポートのソケットのうち、bind した番地とつないだ相手が合い、その組に入ってい
-  てその送り元をしぼっていない (入っていなければ IP_MULTICAST_ALL の: ip_mc_sf_allow) ものみなに。送るときは
+  われば ALLOW_NEW_SOURCES / BLOCK_OLD_SOURCES、なくなった INCLUDE の組はのこりの送り元の BLOCK を報告する。問い合わせ
+  (igmp_heard_query): IGMPv3 の general には組みなを 1 つの報告で、組あてには組ごとに MODE_IS_EXCLUDE / INCLUDE で、送り
+  元つき (igmp_marksources) には INCLUDE ならたずねた送り元のうち受けるものだけ、EXCLUDE ならたずねた送り元がみなしぼら
+  れていれば答えない。QRV と QQIC を覚え (これからの報告の回数)、8 バイトの IGMPv1 / v2 のルーターがいるあいだは v1 / v2
+  の報告と v2 の離れる知らせ (224.0.0.2 へ) で、/proc/net/igmp の Querier と組のタイマーと reporter も。問い合わせは raw
+  の IGMP のソケット (root) で送れて、eth0 が入っている組あてなら自分にも折りかえす (ip_mc_output)。
+  eth0 が入っている組あての UDP は、口がその送り元を受けるなら (ip_check_mc_rcu) smoltcp にわたさず、同じポートの
+  ソケットのうち、bind した番地とつないだ相手が合い、その組に入っていてその送り元をしぼっていない (入っていなければ
+  IP_MULTICAST_ALL の: ip_mc_sf_allow) ものみなに。送るときは
   IP_MULTICAST_TTL (1)、IP_MULTICAST_IF (口と送り元)、IP_MULTICAST_LOOP (口がその組のその送り元を受けるなら自分にも)。
   /proc/net/igmp (igmp_mc_seq_show) は口ごとの組と users、/proc/net/mcfilter (igmp_mcf_seq_show) は口の組の送り元と
-  INCLUDE / EXCLUDE の数。まだ: IGMPv1 / v2 のルーター、組と送り元をたずねる問い合わせ (group-and-source-specific
-  query)、lo の口へ送るマルチキャスト (折りかえしだけ)
+  INCLUDE / EXCLUDE の数。まだ: lo の口へ送るマルチキャスト (折りかえしだけ)、raw の IGMP のソケットが自分の折りかえし
+  を受けること
 
 確かめかた (`--net` の手本の Linux は ip=dhcp の virtio-net で、aios の VM と同じ 10.0.2.15/24 とゲートウェイ 10.0.2.2):
 
@@ -201,6 +206,7 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net igmprep` | IGMPv3 の報告 (lo と eth0) | 147 行同じ |
 | `test/ldiff.sh --net igmpsf` | 送り元をしぼる組の sockopt、/proc/net/mcfilter、受けるしぼり | 256 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net igmpsfrep` | ALLOW、BLOCK、TO_IN、TO_EX | 440 行同じ |
+| `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net igmpq` | 問い合わせ (送り元、v1 / v2) | 966 行同じ |
 
 rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合わせた VM では、はじめの知らせがちがって見える。
 

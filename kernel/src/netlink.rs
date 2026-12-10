@@ -3396,19 +3396,21 @@ pub fn proc_arp() -> alloc::string::String {
     s
 }
 
-/// /proc/net/igmp (igmp_mc_seq_show): 口ごとに番号、名前、組の数、問い合わせてきたルーターの版 (v1 / v2 を見ないので
-/// V3) を出し、その下に組 (新しいものが先) を 1 行ずつ: 番地 (__be32 をそのまま 16 進で)、users、タイマー (IGMPv3 の
-/// 報告は口ごとなので 0)、reporter (0)。組のない口 (分けた NET の DOWN の lo) は出さない
+/// /proc/net/igmp (igmp_mc_seq_show): 口ごとに番号、名前、組の数、問い合わせてきたルーターの版 (V1、V2、V3) を出し、
+/// その下に組 (新しいものが先) を 1 行ずつ: 番地 (__be32 をそのまま 16 進で)、users、組のタイマー (動いているかと、
+/// のこりの 1/100 秒)、reporter (さいごに報告したのが自分か)。組のない口 (分けた NET の DOWN の lo) は出さない
 pub fn proc_igmp() -> alloc::string::String {
     let mut s = alloc::string::String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
     if crate::ns::net_lo().is_some_and(|st| st != crate::ns::Lo::Up) {
         return s;
     }
     for l in view_links() {
-        let v = if crate::ns::net().is_some() { alloc::vec![(crate::igmp::ALL_HOSTS, 1)] } else { crate::igmp::list(l.index) };
-        s.push_str(&alloc::format!("{}\t{:<10}: {:>5} {:>7}\n", l.index, l.name, v.len(), "V3"));
-        for (g, n) in v {
-            s.push_str(&alloc::format!("\t\t\t\t{:08X} {:>5} 0:00000000\t\t0\n", g.swap_bytes(), n));
+        let (querier, v) =
+            if crate::ns::net().is_some() { ("V3", alloc::vec![(crate::igmp::ALL_HOSTS, 1, None, false)]) } else { crate::igmp::proc_rows(l.index) };
+        s.push_str(&alloc::format!("{}\t{:<10}: {:>5} {:>7}\n", l.index, l.name, v.len(), querier));
+        for (g, n, left, reporter) in v {
+            let tm = alloc::format!("{}:{:08X}", left.is_some() as u8, left.unwrap_or(0));
+            s.push_str(&alloc::format!("\t\t\t\t{:08X} {:>5} {}\t\t{}\n", g.swap_bytes(), n, tm, reporter as u8));
         }
     }
     s

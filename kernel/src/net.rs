@@ -351,7 +351,7 @@ impl Device for NetDev {
             // eth0 が入っている組あての UDP は、その送り元を受けるなら (ip_check_mc_rcu: 送り元のしぼり) inet.rs が同じ
             // ポートのソケットみなに
             if ipv4_ok(&frame) && frame[23] == 2 {
-                crate::igmp::rx(&frame[14..]);
+                crate::igmp::rx(crate::netlink::ETH_INDEX, &frame[14..]);
             }
             if ipv4_ok(&frame) && frame[23] == 17 && matches!(frame[20..22], [0 | 0x40, 0]) {
                 let src = u32::from_be_bytes([frame[26], frame[27], frame[28], frame[29]]);

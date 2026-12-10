@@ -47,6 +47,7 @@ const MSG_PEEK: u64 = 0x2;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 const IPPROTO_ICMP: u64 = 1;
+const IPPROTO_IGMP: u64 = 2;
 /// 1 回の読み書きの上限 (Linux の MAX_RW_COUNT)
 const MAX_RW: usize = 0x7fff_f000;
 
@@ -55,8 +56,10 @@ enum Proto {
     /// ICMP の echo (Linux の ping ソケット: SOCK_DGRAM + IPPROTO_ICMP。aios ではだれでも ping できる: Linux の
     /// net.ipv4.ping_group_range を 0 2147483647 にしたもの)
     Icmp,
-    /// raw の ICMP (SOCK_RAW + IPPROTO_ICMP、root だけ)。受けるのは IP ヘッダーからの ICMP ぜんぶ (traceroute が
-    /// 途中のルーターの「時間切れ」を受ける)。送るものには IP ヘッダーをつける
+    /// raw の ICMP と IGMP (SOCK_RAW + IPPROTO_ICMP / IPPROTO_IGMP、root だけ)。受けるのは IP ヘッダーからのその
+    /// プロトコルのものぜんぶ (traceroute が途中のルーターの「時間切れ」を受ける)。送るものには IP ヘッダーをつける。
+    /// IGMP をマルチキャストに送ると、eth0 がその組に入っていれば IP_MULTICAST_LOOP で自分の IGMP にも (ip_mc_output:
+    /// 問い合わせは igmp.rs が読む。raw のソケットには折りかえさない)
     Raw,
     /// raw の ICMPv6 (AF_INET6 の SOCK_RAW + IPPROTO_ICMPV6、root だけ: ping6 など。Linux の rawv6)。送るのも受けるのも
     /// ICMPv6 の頭から (IPv6 の頭はカーネルがつけ、はずす)。チェックサムはカーネルが (IPV6_CHECKSUM は 2 にきまり)。
@@ -76,8 +79,13 @@ pub struct Socket {
     ino: usize,
     /// setsockopt IP_TTL (なければ 64) / IPV6_UNICAST_HOPS
     ttl: Option<u8>,
-    /// IPV6_MULTICAST_HOPS (raw の ICMPv6 のマルチキャストのあて先。なければ 1: Linux の np->mcast_hops)
+    /// IPV6_MULTICAST_HOPS / IP_MULTICAST_TTL (raw のマルチキャストのあて先。なければ 1: Linux の np->mcast_hops と
+    /// inet->mc_ttl)
     mc_hops: Option<u8>,
+    /// IP_MULTICAST_LOOP (raw の IGMP: 自分にも折りかえす。既定 1)
+    mc_loop: bool,
+    /// raw の IPv4 のプロトコル (ICMP 1 か IGMP 2)
+    ipproto: u8,
     /// 分けた NET (ns.rs) の中: どこへも送れない
     isolated: bool,
     /// ICMP6_FILTER (Raw6。0 はみなとおす)
@@ -213,7 +221,8 @@ impl Socket {
             return Err(-ENETUNREACH);
         }
         match self.proto {
-            // ICMP のメッセージに IP ヘッダーをつけて送る (Linux の raw で IP_HDRINCL なしと同じ)
+            // ICMP と IGMP のメッセージに IP ヘッダーをつけて送る (Linux の raw で IP_HDRINCL なしと同じ。TTL は
+            // マルチキャストなら IP_MULTICAST_TTL)
             Proto::Raw => {
                 let to = to.or(self.peer).ok_or(-EDESTADDRREQ)?;
                 let IpAddress::Ipv4(dst) = to.addr else { return Err(-EAFNOSUPPORT) };
@@ -222,17 +231,23 @@ impl Socket {
                 if total > 65535 {
                     return Err(crate::why::inval());
                 }
+                let mc = dst.is_multicast();
                 let mut pkt = alloc::vec![0u8; total];
                 pkt[0] = 0x45;
                 pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-                pkt[8] = self.ttl.unwrap_or(64);
-                pkt[9] = 1; // ICMP
+                pkt[8] = if mc { self.mc_hops.unwrap_or(1) } else { self.ttl.unwrap_or(64) };
+                pkt[9] = self.ipproto;
                 pkt[12..16].copy_from_slice(&net::addr().octets());
                 pkt[16..20].copy_from_slice(&dst.octets());
                 let sum = inet_checksum(&pkt[..20]);
                 pkt[10..12].copy_from_slice(&sum.to_be_bytes());
                 pkt[20..].copy_from_slice(buf);
                 raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
+                // ip_mc_output: eth0 が入っている組あての IGMP は自分にも
+                let g = u32::from_be_bytes(dst.octets());
+                if mc && self.mc_loop && self.ipproto == 2 && crate::igmp::has(crate::netlink::ETH_INDEX, g) {
+                    crate::igmp::rx(crate::netlink::ETH_INDEX, &pkt);
+                }
                 net::poll();
                 Ok(buf.len())
             }
@@ -317,7 +332,11 @@ impl Socket {
             return Ok(h);
         }
         let meta = || vec![raw::PacketMetadata::EMPTY; 16];
-        let (ver, proto) = if self.proto == Proto::Raw6 { (IpVersion::Ipv6, IpProtocol::Icmpv6) } else { (IpVersion::Ipv4, IpProtocol::Icmp) };
+        let (ver, proto) = match (&self.proto, self.ipproto) {
+            (Proto::Raw6, _) => (IpVersion::Ipv6, IpProtocol::Icmpv6),
+            (_, 2) => (IpVersion::Ipv4, IpProtocol::Igmp),
+            _ => (IpVersion::Ipv4, IpProtocol::Icmp),
+        };
         let sock = raw::Socket::new(ver, proto, raw::PacketBuffer::new(meta(), vec![0; 16 * 1024]), raw::PacketBuffer::new(meta(), vec![0; 16 * 1024]));
         let h = n()?.sockets.add(sock);
         self.handle = Some(h);
@@ -505,7 +524,8 @@ fn aa_sk(s: &Sock, op: &str, request: u32, what: InetOp) -> Result<(), i64> {
             }
             let (t, local, proto) = {
                 let s = s.borrow();
-                (if matches!(s.proto, Proto::Raw | Proto::Raw6) { 3 } else { 2 }, smol_name(&s), if s.proto == Proto::Raw6 { 58 } else { IPPROTO_ICMP as u32 })
+                let proto = if s.proto == Proto::Icmp { IPPROTO_ICMP as u32 } else { s.ipproto as u32 };
+                (if matches!(s.proto, Proto::Raw | Proto::Raw6) { 3 } else { 2 }, smol_name(&s), proto)
             };
             crate::apparmor::inet_perm(op, request, t, proto, &local, what, &crate::apparmor::NetAudit::default)
         }
@@ -864,7 +884,20 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             }
             n()?;
             let isolated = crate::ns::net().is_some();
-            let mut s = Socket { proto: Proto::Raw6, handle: None, local: None, peer: None, nonblock: flags & SOCK_NONBLOCK != 0, ino: 0, ttl: None, mc_hops: None, isolated, filter6: [0; 8] };
+            let mut s = Socket {
+                proto: Proto::Raw6,
+                handle: None,
+                local: None,
+                peer: None,
+                nonblock: flags & SOCK_NONBLOCK != 0,
+                ino: 0,
+                ttl: None,
+                mc_hops: None,
+                mc_loop: true,
+                ipproto: 58,
+                isolated,
+                filter6: [0; 8],
+            };
             if !isolated {
                 s.bind_raw()?;
             }
@@ -879,11 +912,25 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
     }
     let isolated = crate::ns::net().is_some();
     let protocol = protocol as u32 as u64;
-    // ping はだれでも (Linux の ping_group_range を広げたもの)。raw は root だけ、ICMP だけ
-    if (t == SOCK_DGRAM && protocol == IPPROTO_ICMP) || (t == SOCK_RAW && protocol == IPPROTO_ICMP && crate::cred::current().capable(crate::cred::CAP_NET_RAW)) {
+    // ping はだれでも (Linux の ping_group_range を広げたもの)。raw は root だけ、ICMP と IGMP だけ
+    let raw = t == SOCK_RAW && matches!(protocol, IPPROTO_ICMP | IPPROTO_IGMP) && crate::cred::current().capable(crate::cred::CAP_NET_RAW);
+    if (t == SOCK_DGRAM && protocol == IPPROTO_ICMP) || raw {
         n()?;
         let proto = if t == SOCK_RAW { Proto::Raw } else { Proto::Icmp };
-        let mut s = Socket { proto, handle: None, local: None, peer: None, nonblock: flags & SOCK_NONBLOCK != 0, ino: 0, ttl: None, mc_hops: None, isolated, filter6: [0; 8] };
+        let mut s = Socket {
+            proto,
+            handle: None,
+            local: None,
+            peer: None,
+            nonblock: flags & SOCK_NONBLOCK != 0,
+            ino: 0,
+            ttl: None,
+            mc_hops: None,
+            mc_loop: true,
+            ipproto: protocol as u8,
+            isolated,
+            filter6: [0; 8],
+        };
         // raw は作ったときから受ける (traceroute は受ける口を poll で待つだけで、送らない)
         if s.proto == Proto::Raw && !isolated {
             s.bind_raw()?;
@@ -1707,6 +1754,26 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
                     _ => return Err(crate::why::inval()),
                 };
                 s.borrow_mut().set_ttl(hops);
+                return Ok(0);
+            }
+            // IP_MULTICAST_TTL (-1 は 1) と IP_MULTICAST_LOOP (raw の IPv4: do_ip_setsockopt。int か 1 バイト)
+            if level == IPPROTO_IP && (opt == 33 || opt == 34) && s.borrow().proto == Proto::Raw {
+                if len < 1 {
+                    return Err(crate::why::inval());
+                }
+                let mut v = [0u8; 4];
+                let n = if len >= 4 { 4 } else { 1 };
+                proc::current().pt().copy_in(&mut v[..n], val).ok_or(-EFAULT)?;
+                let v = if n == 4 { i32::from_le_bytes(v) } else { v[0] as i32 };
+                if opt == 34 {
+                    s.borrow_mut().mc_loop = v != 0;
+                } else {
+                    s.borrow_mut().mc_hops = match v {
+                        -1 => Some(1),
+                        0..=255 => Some(v as u8),
+                        _ => return Err(crate::why::inval()),
+                    };
+                }
                 return Ok(0);
             }
             if (level, opt) == (IPPROTO_IP, IP_TTL) {
