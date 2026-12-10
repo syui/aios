@@ -271,6 +271,12 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   SCM_TIMESTAMPING、IP_PKTINFO / IPV6_PKTINFO、IP_RECVERR / IPV6_RECVERR の順 (v4 の送り元と PKTINFO は OPT_CMSG の
   ときだけ)。付帯データの SO_TIMESTAMPING はその 1 回だけ記録の印をかえる。TX_ACK は UDP では出ない。sk_err は
   かえず (recv は EAGAIN)、poll は POLLOUT|POLLERR。rcvbuf をこえれば捨てる。eth0、組あて、raw、ping、TCP はまだ
+- TCP の受けるときの時刻 (Linux の tcp_update_recv_tstamps と tcp_recv_timestamp): 受ける人が SO_TIMESTAMP* か
+  RX_SOFTWARE をたのんでいれば、受けたもの (inet.rs の Seg) に時刻をつけ、recvmsg は読んだものの最後の時刻を
+  SO_TIMESTAMP* と SCM_TIMESTAMPING (読むときの印で: OPT_RX_FILTER も) で返す。MSG_PEEK でも、EOF (0 を返す) はなし。
+  listen したソケットの印は accept したものにうつる。Linux はどれかのソケットが時刻をたのむと受けたものみなに時刻を
+  つける (netstamp_needed_key) が、aios は受けるソケットだけを見る。eth0 の TCP は読んだときの時刻 (smoltcp は受けた
+  時刻を持たない)
 - SO_ATTACH_FILTER (classic BPF のフィルター、sockfilter.rs: Linux の net/core/filter.c): つけるときの確かめは
   bpf_check_classic と同じ (使える命令、0 の割り算と 32 からのシフト、跳び先、M[] を書く前に読まない、SKF_AD_* の番号、
   最後は RET)、TCP につけるのは CAP_NET_ADMIN。SO_GET_FILTER は命令の数で答え、SO_DETACH_FILTER と SO_LOCK_FILTER も。
@@ -382,6 +388,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh [--root] sockopt` | SOL_SOCKET の 1〜90 (TCP、UDP、v6、AF_UNIX の stream と dgram) | 546 行同じ |
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
 | `test/ldiff.sh txtstamp` | 送るときの時刻 (UDP と UDP6 の lo: SCHED と SND、OPT_ID、TSONLY、OPT_CMSG、付帯データ、poll) | 248 行同じ |
+| `test/ldiff.sh tcptstamp` | TCP と TCP6 の受けるときの時刻 (SO_TIMESTAMP*、SCM_TIMESTAMPING、うけつぎ、MSG_PEEK、EOF、MSG_CTRUNC) | 80 行同じ |
 | `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink と raw の ICMP / ICMPv6 と ping と TCP (lo) で動かす、UDP と TCP の SO_REUSEPORT の組からえらぶ | --root で 497 行、なしで 366 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |

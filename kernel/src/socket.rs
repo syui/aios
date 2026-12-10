@@ -1623,6 +1623,12 @@ impl SkOpts {
     pub fn want_rx_time(&self) -> bool {
         self.rcvtstamp || (self.tsflags & TS_SOFTWARE != 0 && (self.tsflags & TS_RX_SOFTWARE != 0 || self.tsflags & TS_OPT_RX_FILTER == 0))
     }
+
+    /// 受けたものに時刻の印をつけさせるか (Linux の sock_enable_timestamp: SO_TIMESTAMP* か
+    /// SOF_TIMESTAMPING_RX_SOFTWARE。Linux はどれかのソケットがたのめば受けたものみなにつける: netstamp_needed_key)
+    pub fn netstamp(&self) -> bool {
+        self.rcvtstamp || self.tsflags & TS_RX_SOFTWARE != 0
+    }
 }
 
 static NEXT_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);

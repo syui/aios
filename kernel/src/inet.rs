@@ -163,11 +163,13 @@ enum Ss {
     Disconnecting,
 }
 
-/// TCP の受ける行列の 1 つ (Linux の skb): seq からのバイト。fin はそのあとの FIN (seq の 1 つぶん)
+/// TCP の受ける行列の 1 つ (Linux の skb): seq からのバイト。fin はそのあとの FIN (seq の 1 つぶん)。tstamp は受けた
+/// 時刻 (受ける人が時刻をたのんでいなければ 0: Linux の has_rxtstamp)
 struct Seg {
     seq: u32,
     data: Vec<u8>,
     fin: bool,
+    tstamp: u64,
 }
 
 impl Seg {
@@ -2628,7 +2630,13 @@ fn rx_data(s: &mut Inet, data: Vec<u8>, urg: bool) -> (bool, bool) {
     if len == 0 {
         return (told, valid);
     }
-    s.rq.push_back(Seg { seq, data, fin: false });
+    let tstamp = if s.sk.netstamp() { crate::timer::epoch_ns() } else { 0 };
+    s.rq.push_back(Seg {
+        seq,
+        data,
+        fin: false,
+        tstamp,
+    });
     s.rcv_nxt = s.rcv_nxt.wrapping_add(len);
     (told, valid)
 }
@@ -2660,7 +2668,12 @@ fn rx_fin(u: &InetRef) {
     let st = {
         let mut s = u.borrow_mut();
         let seq = s.rcv_nxt;
-        s.rq.push_back(Seg { seq, data: Vec::new(), fin: true });
+        s.rq.push_back(Seg {
+            seq,
+            data: Vec::new(),
+            fin: true,
+            tstamp: 0,
+        });
         s.rcv_nxt = seq.wrapping_add(1);
         s.shutdown |= RCV;
         s.done = true;
@@ -3040,6 +3053,8 @@ fn tcp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
     let mut left = len;
     let mut urg_hole = 0u32;
     let mut consumed = false;
+    // 読んだものの最後の時刻 (Linux の tcp_update_recv_tstamps)
+    let mut tstamp = 0u64;
     loop {
         let mut s = u.borrow_mut();
         let seq = if peek { peek_seq } else { s.copied_seq };
@@ -3105,6 +3120,9 @@ fn tcp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             }
             if s.urg_data != 0 && after(s.copied_seq, s.urg_seq) {
                 s.urg_data = 0;
+            }
+            if s.rq[i].tstamp != 0 {
+                tstamp = s.rq[i].tstamp;
             }
             let done_seg = used + off >= seglen;
             if done_seg {
@@ -3198,6 +3216,10 @@ fn tcp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
     };
     if wake {
         wake_peer(u);
+    }
+    // Linux の tcp_recv_timestamp: SO_TIMESTAMP* と SCM_TIMESTAMPING (読むときの印で)
+    if tstamp != 0 {
+        crate::socket::rx_cmsgs(&u.borrow().sk, tstamp, None, None, &mut r.cmsgs);
     }
     r.ret = copied;
     Ok(r)
@@ -7361,6 +7383,12 @@ fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             let mut r = Recv::new();
             r.ret = if flags & MSG_TRUNC != 0 { k } else { buf.len() };
             r.data = buf;
+            // 受けた時刻 (tcp_recv_timestamp): smoltcp は受けたときの時刻を持たないので、読んだときの時刻
+            let s = u.borrow();
+            if k > 0 && s.sk.netstamp() {
+                crate::socket::rx_cmsgs(&s.sk, crate::timer::epoch_ns(), None, None, &mut r.cmsgs);
+            }
+            drop(s);
             return Ok(r);
         }
         if !t.may_recv() {
