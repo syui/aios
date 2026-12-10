@@ -82,8 +82,10 @@ pub struct Socket {
     /// IPV6_MULTICAST_HOPS / IP_MULTICAST_TTL (raw のマルチキャストのあて先。なければ 1: Linux の np->mcast_hops と
     /// inet->mc_ttl)
     mc_hops: Option<u8>,
-    /// IP_MULTICAST_LOOP (raw の IGMP: 自分にも折りかえす。既定 1)
+    /// IP_MULTICAST_LOOP / IPV6_MULTICAST_LOOP (raw の IGMP と MLD: 自分にも折りかえす。既定 1)
     mc_loop: bool,
+    /// IPV6_HOPOPTS (Raw6: 送るものにつける hop-by-hop。空ならつけない)
+    hopopts: Vec<u8>,
     /// raw の IPv4 のプロトコル (ICMP 1 か IGMP 2)
     ipproto: u8,
     /// 分けた NET (ns.rs) の中: どこへも送れない
@@ -252,7 +254,9 @@ impl Socket {
                 Ok(buf.len())
             }
             // ICMPv6 のメッセージに IPv6 の頭をつけて (rawv6_sendmsg: 送り元は道の送り元のえらびかた、hop limit は
-            // IPV6_UNICAST_HOPS か口のもの (マルチキャストは IPV6_MULTICAST_HOPS、既定 1)、チェックサムは擬似ヘッダーから)
+            // IPV6_UNICAST_HOPS か口のもの (マルチキャストは IPV6_MULTICAST_HOPS、既定 1)、チェックサムは擬似ヘッダー
+            // から)。IPV6_HOPOPTS があれば hop-by-hop をはさむ (マルチキャストあてのときだけ: smoltcp の raw は次の頭が
+            // ICMPv6 のものしか出さないので、eth0 にそのまま出す)
             Proto::Raw6 => {
                 let to = to.or(self.peer).ok_or(-EDESTADDRREQ)?;
                 let IpAddress::Ipv6(dst) = to.addr else { return Err(-EAFNOSUPPORT) };
@@ -270,17 +274,24 @@ impl Socket {
                     crate::addrconf::lookup(dst).ok_or(-ENETUNREACH)?;
                     crate::addrconf::source_for(dst).ok_or(-ENETUNREACH)?
                 };
-                let hops = if dst >> 120 == 0xff { self.mc_hops.unwrap_or(1) } else { self.ttl.unwrap_or(crate::addrconf::hop_limit()) };
-                let mut pkt = Vec::with_capacity(40 + buf.len());
+                let mc = dst >> 120 == 0xff;
+                let hops = if mc { self.mc_hops.unwrap_or(1) } else { self.ttl.unwrap_or(crate::addrconf::hop_limit()) };
+                let hbh = if mc { &self.hopopts[..] } else { &[] };
+                let mut pkt = Vec::with_capacity(40 + hbh.len() + buf.len());
                 pkt.extend_from_slice(&[0x60, 0, 0, 0]);
-                pkt.extend_from_slice(&(buf.len() as u16).to_be_bytes());
-                pkt.extend_from_slice(&[58, hops]);
+                pkt.extend_from_slice(&((hbh.len() + buf.len()) as u16).to_be_bytes());
+                pkt.extend_from_slice(&[if hbh.is_empty() { 58 } else { 0 }, hops]);
                 pkt.extend_from_slice(&src.to_be_bytes());
                 pkt.extend_from_slice(&dst.to_be_bytes());
+                pkt.extend_from_slice(hbh);
+                if !hbh.is_empty() {
+                    pkt[40] = 58;
+                }
+                let o = 40 + hbh.len();
                 pkt.extend_from_slice(buf);
-                pkt[42..44].copy_from_slice(&[0, 0]);
-                let sum = crate::addrconf::icmp6_sum(src, dst, &pkt[40..]);
-                pkt[42..44].copy_from_slice(&sum.to_be_bytes());
+                pkt[o + 2..o + 4].copy_from_slice(&[0, 0]);
+                let sum = crate::addrconf::icmp6_sum(src, dst, &pkt[o..]);
+                pkt[o + 2..o + 4].copy_from_slice(&sum.to_be_bytes());
                 // ファイアウォール (ip6_local_out: 自分あては lo の 4 つ、外へは LOCAL_OUT と POST_ROUTING)。落ちたら EPERM、
                 // 返すもの (reject) は受け取りの列へ。通ったものは net.rs が通しなおさない
                 if crate::nfhook::active() {
@@ -289,6 +300,7 @@ impl Socket {
                     let mut p = pkt.clone();
                     let path = if crate::addrconf::is_mine(dst) { crate::nfhook::lo(&mut p, sk, 0, 0) } else { crate::nfhook::out_eth(&mut p, sk, 0, 0) };
                     match path {
+                        crate::nfhook::Path::Pass if !hbh.is_empty() => {}
                         crate::nfhook::Path::Pass => net::raw6_passed(pkt.clone()),
                         crate::nfhook::Path::Out(r, w) | crate::nfhook::Path::In(r, w) => {
                             if let Some(r) = r {
@@ -300,7 +312,15 @@ impl Socket {
                         }
                     }
                 }
-                raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
+                if hbh.is_empty() {
+                    raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
+                } else {
+                    net::xmit6_mc(&pkt);
+                }
+                // ip6_finish_output2: eth0 がその送り元から受ける組あてのものは自分にも (MLD の問い合わせを読む)
+                if mc && self.mc_loop && crate::mld::accepts(crate::netlink::ETH_INDEX, dst, src) {
+                    crate::mld::query(&pkt);
+                }
                 net::poll();
                 Ok(buf.len())
             }
@@ -894,6 +914,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
                 ttl: None,
                 mc_hops: None,
                 mc_loop: true,
+                hopopts: Vec::new(),
                 ipproto: 58,
                 isolated,
                 filter6: [0; 8],
@@ -927,6 +948,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             ttl: None,
             mc_hops: None,
             mc_loop: true,
+            hopopts: Vec::new(),
             ipproto: protocol as u8,
             isolated,
             filter6: [0; 8],
@@ -1754,6 +1776,39 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
                     _ => return Err(crate::why::inval()),
                 };
                 s.borrow_mut().set_ttl(hops);
+                return Ok(0);
+            }
+            // IPV6_MULTICAST_LOOP (raw の ICMPv6: int の 0 か 1)
+            if (level, opt) == (41, 19) && s.borrow().proto == Proto::Raw6 {
+                if len < 4 {
+                    return Err(crate::why::inval());
+                }
+                let mut v = [0u8; 4];
+                proc::current().pt().copy_in(&mut v, val).ok_or(-EFAULT)?;
+                s.borrow_mut().mc_loop = match i32::from_le_bytes(v) {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(crate::why::inval()),
+                };
+                return Ok(0);
+            }
+            // IPV6_HOPOPTS (raw の ICMPv6: ipv6_set_opt_hdr。8 の倍数で、頭の長さとあうもの。0 なら外す)
+            if (level, opt) == (41, 54) && s.borrow().proto == Proto::Raw6 {
+                let n = len as usize;
+                if n == 0 {
+                    s.borrow_mut().hopopts.clear();
+                    return Ok(0);
+                }
+                if n < 2 || n & 7 != 0 || n > 8 * 255 {
+                    return Err(crate::why::inval());
+                }
+                let mut v = alloc::vec![0u8; n];
+                proc::current().pt().copy_in(&mut v, val).ok_or(-EFAULT)?;
+                if (v[1] as usize + 1) * 8 > n {
+                    return Err(crate::why::inval());
+                }
+                v.truncate((v[1] as usize + 1) * 8);
+                s.borrow_mut().hopopts = v;
                 return Ok(0);
             }
             // IP_MULTICAST_TTL (-1 は 1) と IP_MULTICAST_LOOP (raw の IPv4: do_ip_setsockopt。int か 1 バイト)

@@ -3434,8 +3434,9 @@ pub fn proc_mcfilter() -> alloc::string::String {
 
 /// /proc/net/igmp6 (igmp6_mc_seq_show): 口ごとに、組 (新しいものが先) を 1 行ずつ: 口の番号と名前、組 (16 進)、users、
 /// flags (MAF_LOADED 4: 装置のマルチキャストの MAC に入れた (link-local より狭いものはのぞく)、MAF_NOREPORT 8: ff02::1
-/// と link-local より狭いもの、MAF_TIMER_RUNNING 1: 組あての問い合わせの答えを待つ)、そのタイマー (1/100 秒)。分けた
-/// NET の中は lo の ff02::1 と ff01::1 だけ
+/// と link-local より狭いもの、問い合わせのもの: MAF_TIMER_RUNNING 1 は答えを待つ、MAF_LAST_REPORTER 2 は最後に報告
+/// した、MAF_GSQUERY 0x10 は送り元の問い合わせ)、そのタイマー (1/100 秒)。分けた NET の中は lo の ff02::1 と ff01::1
+/// だけ
 pub fn proc_igmp6() -> alloc::string::String {
     let mut s = alloc::string::String::new();
     let netns = crate::ns::net().is_some();
@@ -3446,11 +3447,11 @@ pub fn proc_igmp6() -> alloc::string::String {
             crate::addrconf::mc_list(l.index).into_iter().rev().collect()
         };
         for (g, n) in v {
-            let left = if netns || l.index != ETH_INDEX { None } else { crate::mld::query_left(g) };
+            let (q, left) = if netns { (0, 0) } else { crate::mld::proc_flags(l.index, g) };
             let loaded = if (g >> 112) & 0xf < 2 { 0 } else { 4 };
             let noreport = if crate::mld::reportable(g) { 0 } else { 8 };
-            let fl = loaded | noreport | left.is_some() as u32;
-            let t = left.map_or(0, |ms| ms / 10);
+            let fl = loaded | noreport | q;
+            let t = if q & 1 != 0 { left / 10 } else { 0 };
             s.push_str(&alloc::format!("{:<4} {:<15} {:032x} {:>5} {:08X} {}\n", l.index, l.name, g, n, fl, t));
         }
     }

@@ -773,7 +773,7 @@ pub fn unsol_na(mac: [u8; 6]) -> Vec<Vec<u8>> {
 
 /// eth0 から来た IPv6 のフレーム: RA なら読む (ほかは見るだけ。smoltcp にもわたる)
 pub fn rx(f: &[u8]) {
-    if f.len() >= 54 + 8 + 28 && f[12..14] == [0x86, 0xdd] && f[20] == 0 {
+    if f.len() >= 54 + 8 + 24 && f[12..14] == [0x86, 0xdd] && f[20] == 0 {
         crate::mld::query(&f[14..]);
         return;
     }

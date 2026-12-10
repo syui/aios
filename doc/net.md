@@ -249,9 +249,14 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
   で、IPv4 とちがって EXCLUDE の送り元を外しきれば INCLUDE に変えられる。口の組は igmp.rs と同じ数えかた (いつもある組
   (ff02::1、solicited-node) は EXCLUDE で数える) で、ALLOW_NEW_SOURCES / BLOCK_OLD_SOURCES、CHANGE_TO_INCLUDE /
   EXCLUDE、なくなった組の記録を MLDv2 で報告し (lo にも。送り元は ::)、問い合わせには MODE_IS_EXCLUDE / INCLUDE で答え
-  る。組あてに送って自分で受けるときは、口がその送り元を受けるか (ipv6_chk_mcast_addr) とソケットのしぼり
-  (inet6_mc_check: 口は見ない) を見る。/proc/net/igmp6 (igmp6_mc_seq_show: 組、users、flags) と /proc/net/mcfilter6
-  (igmp6_mcf_seq_show: 送り元と INCLUDE / EXCLUDE の数)
+  る。問い合わせ (__mld_query_work: link-local から、hop limit 1、Router Alert の MLD つき) は、組みなへのもの、組への
+  もの、組と送り元へのもの (mld_marksources) に Linux と同じく答え、QRV (0 ならそのまま、2 より小さくしない)、QQIC、
+  Maximum Response Delay を口ごとに覚える。24 バイトの MLDv1 の問い合わせのあとは QRV * QI + QRI のあいだ MLDv1 で
+  (組ができると MLDv1 の報告をすぐと 10 秒までにもう 1 度、なくなると最後に報告していれば ff02::2 へ離れる知らせ)。raw
+  の ICMPv6 のソケットは IPV6_HOPOPTS (マルチキャストあてのとき) と IPV6_MULTICAST_LOOP を持ち、口がその送り元を受ける
+  組あての問い合わせは自分でも読む。組あてに送って自分で受けるときは、口がその送り元を受けるか (ipv6_chk_mcast_addr)
+  とソケットのしぼり (inet6_mc_check: 口は見ない) を見る。/proc/net/igmp6 (igmp6_mc_seq_show: 組、users、flags) と
+  /proc/net/mcfilter6 (igmp6_mcf_seq_show: 送り元と INCLUDE / EXCLUDE の数)
 - sysctl: /proc/sys/net/ipv6/conf/{all,default,lo,eth0}/ (addrconf::CONF。ip -6 link の IFLA_INET6_CONF にも)。accept_dad、
   accept_ra、autoconf、dad_transmits、hop_limit、mtu、use_tempaddr などを書けて、効くのは eth0 のもの。addr_gen_mode、
   disable_ipv6、forwarding は読むだけ (Linux は書ける)
@@ -265,9 +270,8 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 
 ### Linux とのちがい
 
-- MLDv1 のルーターには合わせない。起動のときの solicited-node の組は報告しない (Linux は DAD のはじめにする)。MLD の問い
-  合わせへの答えは、QEMU に問い合わせるものがいないので答えあわせしていない。送り元つきの問い合わせ (multicast address
-  and source specific query) には、組あてのものとして組みなで答える
+- 起動のときの solicited-node の組は報告しない (Linux は DAD のはじめにする)。raw の ICMPv6 の IPV6_HOPOPTS は
+  マルチキャストあてのものにだけつける (ユニキャストあてはつけずに送る)
 - TCP の MSS は smoltcp が変えられないので、packet too big のあともそのまま
 - 近所さがしの失敗で、1 つのソケットの列に同じあて先へのものがいくつもあると、捨てるのは先のものだけで、うしろはまた
   3 秒問い合わせる (Linux は待っていたものをみな捨てる)
@@ -293,6 +297,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldrep6` | MLDv2 の報告 (nftables の counter で数える) | 107 行同じ |
 | `test/ldiff.sh --net mld6sf` | 送り元をしぼる組の sockopt、/proc/net/igmp6 と mcfilter6、受けるしぼり | 176 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldsfrep6` | ALLOW、BLOCK、TO_IN、TO_EX | 535 行同じ |
+| `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldq6` | 問い合わせ (送り元、MLDv1) | 1308 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 
