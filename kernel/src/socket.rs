@@ -1273,11 +1273,10 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
     let mut l = [0u8; 4];
     pt.copy_in(&mut l, lenp).ok_or(-EFAULT)?;
     let len = i32::from_le_bytes(l);
-    // IP_MSFILTER と MCAST_MSFILTER: 頭 (組と口、たのむ送り元の数) を読んでから。頭より短ければ EINVAL。書くのは頭と
-    // たのまれた数までの送り元 (len を見ない: do_ip_getsockopt)
+    // IP_MSFILTER と MCAST_MSFILTER (IPv6 のものも): 頭 (組と口、たのむ送り元の数) を読んでから。頭より短ければ
+    // EINVAL。書くのは頭とたのまれた数までの送り元 (len を見ない: do_ip_getsockopt と ipv6_get_msfilter)
     if let Sock::Inet(_, u) = &s
-        && level == 0
-        && (opt == 41 || opt == 48)
+        && ((level == 0 && (opt == 41 || opt == 48)) || (level == 41 && opt == 48))
     {
         let head = if opt == 41 { 16 } else { 144 };
         if len < head {
@@ -1285,7 +1284,7 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
         }
         let mut h = alloc::vec![0u8; head as usize];
         pt.copy_in(&mut h, val).ok_or(-EFAULT)?;
-        let v = crate::inet::msfilter_get(u, opt as i32, &h)?;
+        let v = crate::inet::msfilter_get(u, level as i32, opt as i32, &h)?;
         pt.copy_out(lenp, &(v.len() as u32).to_le_bytes()).ok_or(-EFAULT)?;
         pt.copy_out(val, &v).ok_or(-EFAULT)?;
         return Ok(0);
@@ -1660,8 +1659,13 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
             crate::unix::setsockopt(&u, level as i32, opt as i32, &b)
         }
         Sock::Inet(_, u) => {
-            // struct group_req (MCAST_JOIN_GROUP) は 136 バイト
-            b.resize((len as usize).min(512), 0);
+            // struct group_req (MCAST_JOIN_GROUP) は 136 バイト。IP_MSFILTER と MCAST_MSFILTER は送り元の数だけ長く、
+            // optmem_max (131072) より長ければ写さずに ENOBUFS (ip_setsockopt と ipv6_set_mcast_msfilter)
+            let msf = (level == 0 && (opt == 41 || opt == 48)) || (level == 41 && opt == 48);
+            if msf && len > 131072 {
+                return Err(-ENOBUFS);
+            }
+            b.resize((len as usize).min(if msf { 131072 } else { 512 }), 0);
             if !b.is_empty() {
                 proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
             }

@@ -77,6 +77,7 @@ mod prof;
 mod inet;
 mod addrconf;
 mod igmp;
+mod mld;
 mod net;
 mod netif;
 mod netlink;

@@ -257,9 +257,9 @@ pub struct Inet {
     hops6: i32,
     mc_hops6: i32,
     mc_loop6: bool,
-    /// 入っている IPv6 のマルチキャストの組 (np->ipv6_mc_list: 新しいものが先): (組、口)。mc_all6 は IPV6_MULTICAST_ALL
+    /// 入っている IPv6 のマルチキャストの組 (np->ipv6_mc_list: 新しいものが先)。mc_all6 は IPV6_MULTICAST_ALL
     /// (入っていない組あてのものも受ける)
-    mc6: Vec<(u128, i32)>,
+    mc6: Vec<Mc6>,
     mc_all6: bool,
     /// IPV6_ADDR_PREFERENCES (np->srcprefs: IPV6_PREFER_SRC_TMP 1、PUBLIC 2、COA 4)
     srcprefs: u32,
@@ -3515,34 +3515,59 @@ fn udp_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], f
 /// AF_UNSPEC (connect したものへ)。写した番地と IPv4 は udp_sendmsg (v6only なら ENETUNREACH)。IPv6 は :: が ::1、
 /// ポート 0 は EINVAL、みち (::1 だけ)、autobind、届ける (だれもいなければ ICMPv6 の port unreachable: connect した相手
 /// なら次に ECONNREFUSED)
-/// ソケットが IPv6 のマルチキャストの組に入る (ipv6_sock_mc_join): マルチキャストでなければ EINVAL、同じ組 (口が 0 か
-/// 同じ口) にもう入っていれば EADDRINUSE。口が 0 なら道から (ff00::/8 は eth0)、ない口は ENODEV。組の表は netns 0 の
-/// 口のもの (ほかの netns では ENODEV)
-fn mc6_join(u: &InetRef, ifindex: i32, g: u128) -> Result<(), i64> {
+/// IPv6 の組の口 (ip6_mc_find_dev): 口の番号があればその口 (ない口は None)、なければ組への道の口 (ff00::/8 は eth0)。
+/// 組の表は netns 0 の口のもの (ほかの netns では None)
+fn mc6_dev(netns: u64, g: u128, ifindex: i32) -> Option<i32> {
+    if netns != 0 {
+        None
+    } else if ifindex == 0 {
+        crate::addrconf::lookup(g).map(|_| crate::netlink::ETH_INDEX)
+    } else {
+        crate::netlink::links().iter().any(|l| l.index == ifindex).then_some(ifindex)
+    }
+}
+
+/// ソケットが入っている IPv6 の組 (ipv6_mc_socklist)
+struct Mc6 {
+    g: u128,
+    /// 口 (ip6_mc_find_dev で決まったもの)
+    dev: i32,
+    /// しぼりかた (mld::EXCLUDE か INCLUDE) と送り元 (sflist: 入れた順。決めていないか空なら None)
+    mode: usize,
+    sl: Option<Vec<u128>>,
+}
+
+/// ソケットがその組のその送り元からのものを受けるか (inet6_mc_check: 口は見ずに、組の合う新しいもの。入っていなければ
+/// IPV6_MULTICAST_ALL)
+fn mc6_check(v: &[Mc6], all: bool, g: u128, src: u128) -> bool {
+    let Some(m) = v.iter().find(|m| m.g == g) else { return all };
+    match &m.sl {
+        None => m.mode == crate::mld::EXCLUDE,
+        Some(l) => l.contains(&src) == (m.mode == crate::mld::INCLUDE),
+    }
+}
+
+/// ソケットが IPv6 のマルチキャストの組に入る (ipv6_sock_mc_join_ssm): マルチキャストでなければ EINVAL、同じ組 (口が 0
+/// か同じ口) にもう入っていれば EADDRINUSE、口がなければ ENODEV。mode は ASM なら EXCLUDE、送り元を入れる前の SSM なら
+/// INCLUDE
+fn mc6_join(u: &InetRef, ifindex: i32, g: u128, mode: usize) -> Result<(), i64> {
     if !v6_multicast(g) {
         return Err(crate::why::inval());
     }
-    let netns = u.borrow().net;
-    if u.borrow().mc6.iter().any(|&(x, i)| x == g && (ifindex == 0 || i == ifindex)) {
+    if u.borrow().mc6.iter().any(|m| m.g == g && (ifindex == 0 || m.dev == ifindex)) {
         return Err(-EADDRINUSE);
     }
-    let dev = if netns != 0 {
-        0
-    } else if ifindex == 0 {
-        if crate::addrconf::lookup(g).is_some() { crate::netlink::ETH_INDEX } else { 0 }
-    } else if crate::netlink::links().iter().any(|l| l.index == ifindex) {
-        ifindex
-    } else {
-        0
-    };
-    if dev == 0 {
-        return Err(-ENODEV);
-    }
+    let dev = mc6_dev(u.borrow().net, g, ifindex).ok_or(-ENODEV)?;
     crate::netlink::mc6_sync();
-    crate::addrconf::mc_inc(dev, g);
+    crate::mld::inc(dev, g, mode);
     crate::netlink::mc6_sync();
-    u.borrow_mut().mc6.insert(0, (g, dev));
+    u.borrow_mut().mc6.insert(0, Mc6 { g, dev, mode, sl: None });
     Ok(())
+}
+
+/// 組を出たソケットの送り元を口の組から外す (ip6_mc_leave_src)
+fn mc6_leave_src(m: &Mc6) {
+    let _ = crate::mld::del_src(m.dev, m.g, m.mode, m.sl.as_deref().unwrap_or(&[]), false);
 }
 
 /// 組を出る (ipv6_sock_mc_drop): 口が 0 なら、その組のうち新しく入ったもの。入っていなければ EADDRNOTAVAIL
@@ -3550,22 +3575,122 @@ fn mc6_drop(u: &InetRef, ifindex: i32, g: u128) -> Result<(), i64> {
     if !v6_multicast(g) {
         return Err(crate::why::inval());
     }
-    let pos = u.borrow().mc6.iter().position(|&(x, i)| x == g && (ifindex == 0 || i == ifindex)).ok_or(-EADDRNOTAVAIL)?;
-    let (_, dev) = u.borrow_mut().mc6.remove(pos);
-    crate::netlink::mc6_sync();
-    crate::addrconf::mc_dec(dev, g);
-    crate::netlink::mc6_sync();
+    let pos = u.borrow().mc6.iter().position(|m| m.g == g && (ifindex == 0 || m.dev == ifindex)).ok_or(-EADDRNOTAVAIL)?;
+    let m = u.borrow_mut().mc6.remove(pos);
+    mc6_leave(&m);
     Ok(())
+}
+
+fn mc6_leave(m: &Mc6) {
+    crate::netlink::mc6_sync();
+    mc6_leave_src(m);
+    crate::mld::dec(m.dev, m.g);
+    crate::netlink::mc6_sync();
 }
 
 /// 閉じるときに入っていた組をみな出る (ipv6_sock_mc_close: 新しいものから)
 fn mc6_close(u: &InetRef) {
     let v = core::mem::take(&mut u.borrow_mut().mc6);
-    for (g, dev) in v {
-        crate::netlink::mc6_sync();
-        crate::addrconf::mc_dec(dev, g);
-        crate::netlink::mc6_sync();
+    for m in v {
+        mc6_leave(&m);
     }
+}
+
+/// 送り元を 1 つ足す・外す (ip6_mc_source): マルチキャストでなければ EINVAL、口がなければ ENODEV、組に入って (口が 0
+/// ならどの口でも、新しいもの) いなければ EINVAL。送り元を決めてあってしぼりかたがちがえば EINVAL (決めていないか空なら
+/// しぼりかたを変える)。外すとき、ない送り元は EADDRNOTAVAIL、INCLUDE の最後の 1 つなら組を出る。足すとき、64
+/// (mld_max_msf) あれば ENOBUFS、もうあれば EADDRNOTAVAIL。送り元は終わりに足し、口の組は ip6_mc_find_dev の口のもの
+fn mc6_source(u: &InetRef, add: bool, mode: usize, g: u128, src: u128, ifindex: i32) -> Result<(), i64> {
+    use crate::mld::INCLUDE;
+    if !v6_multicast(g) {
+        return Err(crate::why::inval());
+    }
+    let dev = mc6_dev(u.borrow().net, g, ifindex).ok_or(-ENODEV)?;
+    let mut s = u.borrow_mut();
+    let Some(m) = s.mc6.iter_mut().find(|m| m.g == g && (ifindex == 0 || m.dev == ifindex)) else { return Err(crate::why::inval()) };
+    if m.sl.is_some() {
+        if m.mode != mode {
+            return Err(crate::why::inval());
+        }
+    } else if m.mode != mode {
+        let _ = crate::mld::add_src(dev, g, mode, &[], false);
+        let _ = crate::mld::del_src(dev, g, m.mode, &[], false);
+        m.mode = mode;
+    }
+    if !add {
+        let sl = m.sl.as_mut().ok_or(-EADDRNOTAVAIL)?;
+        let i = sl.iter().position(|&a| a == src).ok_or(-EADDRNOTAVAIL)?;
+        if sl.len() == 1 && mode == INCLUDE {
+            drop(s);
+            return mc6_drop(u, ifindex, g);
+        }
+        let _ = crate::mld::del_src(dev, g, mode, &[src], true);
+        sl.remove(i);
+        if sl.is_empty() {
+            m.sl = None;
+        }
+        return Ok(());
+    }
+    if m.sl.as_ref().is_some_and(|l| l.len() >= 64) {
+        return Err(-ENOBUFS);
+    }
+    let sl = m.sl.get_or_insert_with(Vec::new);
+    if sl.contains(&src) {
+        return Err(-EADDRNOTAVAIL);
+    }
+    sl.push(src);
+    let _ = crate::mld::add_src(dev, g, mode, &[src], true);
+    Ok(())
+}
+
+/// 送り元をまとめて決める (ip6_mc_msfilter): マルチキャストでないか、しぼりかたが 0 (EXCLUDE) と 1 (INCLUDE) でなければ
+/// EINVAL、口がなければ ENODEV。INCLUDE で送り元がなければ組を出る。口の番号がそのまま合う組に入っていなければ EINVAL
+/// (口が 0 なら合わない)。新しい送り元を口の組に足してから、前のものを外す (同じ送り元が何度あってもよい)
+fn mc6_msfilter(u: &InetRef, g: u128, fmode: u32, srcs: Vec<u128>, ifindex: i32) -> Result<(), i64> {
+    use crate::mld::{EXCLUDE, INCLUDE};
+    if !v6_multicast(g) || fmode > 1 {
+        return Err(crate::why::inval());
+    }
+    let dev = mc6_dev(u.borrow().net, g, ifindex).ok_or(-ENODEV)?;
+    let mode = if fmode == 1 { INCLUDE } else { EXCLUDE };
+    if mode == INCLUDE && srcs.is_empty() {
+        return mc6_drop(u, ifindex, g);
+    }
+    let mut s = u.borrow_mut();
+    let Some(m) = s.mc6.iter_mut().find(|m| m.g == g && m.dev == ifindex) else { return Err(crate::why::inval()) };
+    let _ = crate::mld::add_src(dev, g, mode, &srcs, false);
+    let _ = crate::mld::del_src(dev, g, m.mode, m.sl.as_deref().unwrap_or(&[]), false);
+    m.sl = if srcs.is_empty() { None } else { Some(srcs) };
+    m.mode = mode;
+    Ok(())
+}
+
+/// IPv6 の MCAST_MSFILTER の getsockopt (ip6_mc_msfget): h は 144 バイトの頭。組が AF_INET6 でなければ EADDRNOTAVAIL、
+/// マルチキャストでなければ EINVAL、口の番号がそのまま合う組に入っていなければ EADDRNOTAVAIL。頭のしぼりかたと送り元の
+/// 数 (みなの数) を書きかえ、たのまれた数までの送り元を sockaddr_in6 (128 バイトずつ) でつづける
+fn msfilter_get6(u: &InetRef, h: &[u8]) -> Result<Vec<u8>, i64> {
+    if u16::from_le_bytes([h[8], h[9]]) != AF_INET6 {
+        return Err(-EADDRNOTAVAIL);
+    }
+    let g = u128::from_be_bytes(h[16..32].try_into().unwrap());
+    if !v6_multicast(g) {
+        return Err(crate::why::inval());
+    }
+    let dev = i32::from_le_bytes(h[..4].try_into().unwrap());
+    let want = u32::from_le_bytes(h[140..144].try_into().unwrap());
+    let s = u.borrow();
+    let m = s.mc6.iter().find(|m| m.g == g && m.dev == dev).ok_or(-EADDRNOTAVAIL)?;
+    let sl = m.sl.as_deref().unwrap_or(&[]);
+    let mut v = h.to_vec();
+    v[136..140].copy_from_slice(&(m.mode as u32).to_le_bytes());
+    v[140..144].copy_from_slice(&(sl.len() as u32).to_le_bytes());
+    for &a in sl.iter().take(want as usize) {
+        let mut ss = [0u8; 128];
+        ss[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        ss[8..24].copy_from_slice(&a.to_be_bytes());
+        v.extend_from_slice(&ss);
+    }
+    Ok(v)
 }
 
 /// IPv4 の組の口 (ip_mc_find_dev): 口の番号があればその口 (ない口は None)、番地があればその番地の口 (127.0.0.0/8 は lo:
@@ -3698,8 +3823,12 @@ fn mc4_msfilter(u: &InetRef, g: u32, iaddr: u32, fmode: u32, srcs: Vec<u32>, ifi
 /// 組の sockaddr_storage、136 にしぼりかた、140 に送り元の数) の getsockopt (ip_mc_msfget と ip_mc_gsfget): h は頭。
 /// IP_MSFILTER はマルチキャストでなければ EINVAL、口の番地の口 (なければ道の口) がなければ ENODEV、MCAST_MSFILTER は
 /// 組が AF_INET のマルチキャストでなければ EINVAL で、口の番号がそのまま合うもの。入っていなければ EADDRNOTAVAIL。
-/// 頭のしぼりかたと送り元の数 (みなの数) を書きかえ、たのまれた数までの送り元をつづける
-pub fn msfilter_get(u: &InetRef, opt: i32, h: &[u8]) -> Result<Vec<u8>, i64> {
+/// 頭のしぼりかたと送り元の数 (みなの数) を書きかえ、たのまれた数までの送り元をつづける。SOL_IPV6 のものは
+/// msfilter_get6
+pub fn msfilter_get(u: &InetRef, level: i32, opt: i32, h: &[u8]) -> Result<Vec<u8>, i64> {
+    if level == 41 {
+        return msfilter_get6(u, h);
+    }
     let le = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
     let be = |b: &[u8]| u32::from_be_bytes(b[..4].try_into().unwrap());
     let ip = opt == 41;
@@ -3865,7 +3994,7 @@ fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, 
                 && (x.rcv6 == 0 || x.rcv6 == dst)
                 && (x.dport == 0 || x.dport == sport)
                 && (x.daddr6 == 0 || x.daddr6 == src)
-                && (x.mc_all6 || x.mc6.iter().any(|m| m.0 == dst));
+                && mc6_check(&x.mc6, x.mc_all6, dst, src);
             let full = x.rmem + ts > x.rcvbuf && x.rmem != 0;
             if want && !full {
                 x.rmem += ts;
@@ -4081,14 +4210,15 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
             return Ok(len as i64);
         }
     }
-    // マルチキャスト (ip6_finish_output2): hop limit は IPV6_MULTICAST_HOPS。IPV6_MULTICAST_LOOP で eth0 がその組に
-    // 入っていれば自分にも (dev_loopback_xmit: 受けた口は eth0。決まりには通さない)。interface-local (ff01::) は外に出さない
+    // マルチキャスト (ip6_finish_output2): hop limit は IPV6_MULTICAST_HOPS。IPV6_MULTICAST_LOOP で eth0 がその組の
+    // その送り元からのものを受けるなら自分にも (ipv6_chk_mcast_addr と dev_loopback_xmit: 受けた口は eth0。決まりには
+    // 通さない)。interface-local (ff01::) は外に出さない
     if v6_multicast(daddr) {
         let (lp, mh) = {
             let s = u.borrow();
             (s.mc_loop6, s.mc_hops6 as u8)
         };
-        if lp && crate::addrconf::mc_has(crate::netlink::ETH_INDEX, daddr) {
+        if lp && crate::mld::accepts(crate::netlink::ETH_INDEX, daddr, src6) {
             udp6_mcast_deliver(netns, src6, sport, daddr, dport, &data, mh, tclass, crate::netlink::ETH_INDEX);
         }
         if (daddr >> 112) & 0xf > 1 {
@@ -5215,7 +5345,56 @@ fn ipv6_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
             }
             (u128::from_be_bytes(val[16..32].try_into().unwrap()), i32::from_le_bytes(val[..4].try_into().unwrap()))
         };
-        return if opt == 20 || opt == 42 { mc6_join(u, ifindex, g) } else { mc6_drop(u, ifindex, g) }.map(|_| 0);
+        return if opt == 20 || opt == 42 { mc6_join(u, ifindex, g, crate::mld::EXCLUDE) } else { mc6_drop(u, ifindex, g) }.map(|_| 0);
+    }
+    // MCAST_BLOCK_SOURCE / UNBLOCK_SOURCE / JOIN_SOURCE_GROUP / LEAVE_SOURCE_GROUP (struct group_source_req: 口と、8 と
+    // 136 からの sockaddr_storage: do_ipv6_mcast_group_source): 264 バイトより短ければ EINVAL、組か送り元が AF_INET6
+    // でなければ EADDRNOTAVAIL。JOIN は先に INCLUDE で組に入る (もう入っていてもよい)。TCP も
+    let fam = |o: usize| u16::from_le_bytes([val[o], val[o + 1]]);
+    let a6 = |o: usize| u128::from_be_bytes(val[o..o + 16].try_into().unwrap());
+    if matches!(opt, 43 | 44 | 46 | 47) {
+        use crate::mld::{EXCLUDE, INCLUDE};
+        if val.len() < 264 {
+            return Err(crate::why::inval());
+        }
+        if fam(8) != AF_INET6 || fam(136) != AF_INET6 {
+            return Err(-EADDRNOTAVAIL);
+        }
+        let (g, src, ifindex) = (a6(16), a6(144), i32::from_le_bytes(val[..4].try_into().unwrap()));
+        let (add, mode) = match opt {
+            43 => (true, EXCLUDE),
+            44 => (false, EXCLUDE),
+            46 => (true, INCLUDE),
+            _ => (false, INCLUDE),
+        };
+        if opt == 46 {
+            match mc6_join(u, ifindex, g, INCLUDE) {
+                Err(e) if e != -EADDRINUSE => return Err(e),
+                _ => {}
+            }
+        }
+        return mc6_source(u, add, mode, g, src, ifindex).map(|_| 0);
+    }
+    // MCAST_MSFILTER (struct group_filter: 口、8 からの組、136 にしぼりかた、140 に送り元の数、144 から送り元の
+    // sockaddr_storage: ipv6_set_mcast_msfilter): 頭より短ければ EINVAL、optmem_max より長いか送り元が 64 (mld_max_msf)
+    // より多ければ ENOBUFS、送り元が入りきらなければ EINVAL。組と送り元の家族は見ない
+    if opt == 48 {
+        let le = |o: usize| u32::from_le_bytes(val[o..o + 4].try_into().unwrap());
+        if val.len() < 144 {
+            return Err(crate::why::inval());
+        }
+        if val.len() > 131072 {
+            return Err(-ENOBUFS);
+        }
+        let n = le(140) as usize;
+        if n > 64 {
+            return Err(-ENOBUFS);
+        }
+        if 144 + 128 * n > val.len() {
+            return Err(crate::why::inval());
+        }
+        let srcs = (0..n).map(|i| a6(152 + 128 * i)).collect();
+        return mc6_msfilter(u, a6(16), le(136), srcs, le(0) as i32).map(|_| 0);
     }
     let mut s = u.borrow_mut();
     match opt {

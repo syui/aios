@@ -236,6 +236,16 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 - エラーの行列 (IPV6_RECVERR / IP_RECVERR と MSG_ERRQUEUE)、packet too big で下げる path MTU (例外の道、10 分で消える)、
   マルチキャストの組 (IPV6_JOIN_GROUP など) と MLDv2 の報告 (ff02::16 へ)、MTU より大きい UDP を eth0 で断片にする
   (net.rs の fragments。IPV6_DONTFRAG や IP_MTU_DISCOVER なら EMSGSIZE)
+- IPv6 の送り元をしぼるマルチキャスト (kernel/src/mld.rs と inet.rs、Linux の net/ipv6/mcast.c): MCAST_JOIN_SOURCE_GROUP
+  / LEAVE_SOURCE_GROUP / BLOCK_SOURCE / UNBLOCK_SOURCE (TCP も) と MCAST_MSFILTER (setsockopt と getsockopt) で、ソケッ
+  トごとに INCLUDE か EXCLUDE と送り元 (64 まで: mld_max_msf) を決める。長さ (264 バイトから)、家族、口 (0 ならどの口の
+  組でも新しいもの。MSFILTER は口の番号がそのまま合うもの)、入っていない組、数、同じ送り元のエラーの順も Linux と同じ
+  で、IPv4 とちがって EXCLUDE の送り元を外しきれば INCLUDE に変えられる。口の組は igmp.rs と同じ数えかた (いつもある組
+  (ff02::1、solicited-node) は EXCLUDE で数える) で、ALLOW_NEW_SOURCES / BLOCK_OLD_SOURCES、CHANGE_TO_INCLUDE /
+  EXCLUDE、なくなった組の記録を MLDv2 で報告し (lo にも。送り元は ::)、問い合わせには MODE_IS_EXCLUDE / INCLUDE で答え
+  る。組あてに送って自分で受けるときは、口がその送り元を受けるか (ipv6_chk_mcast_addr) とソケットのしぼり
+  (inet6_mc_check: 口は見ない) を見る。/proc/net/igmp6 (igmp6_mc_seq_show: 組、users、flags) と /proc/net/mcfilter6
+  (igmp6_mcf_seq_show: 送り元と INCLUDE / EXCLUDE の数)
 - sysctl: /proc/sys/net/ipv6/conf/{all,default,lo,eth0}/ (addrconf::CONF。ip -6 link の IFLA_INET6_CONF にも)。accept_dad、
   accept_ra、autoconf、dad_transmits、hop_limit、mtu、use_tempaddr などを書けて、効くのは eth0 のもの。addr_gen_mode、
   disable_ipv6、forwarding は読むだけ (Linux は書ける)
@@ -250,7 +260,8 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 ### Linux とのちがい
 
 - MLDv1 のルーターには合わせない。起動のときの solicited-node の組は報告しない (Linux は DAD のはじめにする)。MLD の問い
-  合わせへの答えは、QEMU に問い合わせるものがいないので答えあわせしていない
+  合わせへの答えは、QEMU に問い合わせるものがいないので答えあわせしていない。送り元つきの問い合わせ (multicast address
+  and source specific query) には、組あてのものとして組みなで答える
 - TCP の MSS は smoltcp が変えられないので、packet too big のあともそのまま
 - 近所さがしの失敗で、1 つのソケットの列に同じあて先へのものがいくつもあると、捨てるのは先のものだけで、うしろはまた
   3 秒問い合わせる (Linux は待っていたものをみな捨てる)
@@ -274,6 +285,8 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net pmtu6` | packet too big と path MTU | 22 行同じ |
 | `test/ldiff.sh --net mld6` | マルチキャストの組 | 110 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldrep6` | MLDv2 の報告 (nftables の counter で数える) | 107 行同じ |
+| `test/ldiff.sh --net mld6sf` | 送り元をしぼる組の sockopt、/proc/net/igmp6 と mcfilter6、受けるしぼり | 176 行同じ |
+| `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldsfrep6` | ALLOW、BLOCK、TO_IN、TO_EX | 535 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

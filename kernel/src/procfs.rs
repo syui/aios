@@ -202,7 +202,7 @@ const TASK_SHARED: [&str; 30] = [
 
 /// IPv6 と raw のもの: tcp6、udp6、sockstat6、if_inet6 は中身を作る (inet.rs の AF_INET6)。raw はまだ見出しだけ
 /// (なければ netstat がないと言って止まる)
-const NET_STUBS: [(&str, &str); 10] = [
+const NET_STUBS: [(&str, &str); 12] = [
     ("sockstat6", "TCP6: inuse 0\nUDP6: inuse 0\nUDPLITE6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n"),
     ("tcp6", "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"),
     ("udp6", "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"),
@@ -214,10 +214,12 @@ const NET_STUBS: [(&str, &str); 10] = [
     ("ipv6_route", ""),
     // IPv4 の近所 (arp_seq_show: netlink.rs が作る)
     ("arp", ""),
-    // IPv4 のマルチキャストの組 (igmp_mc_seq_show: netlink.rs が作る) と、送り元をしぼったもの (送り元のしぼりはまだ
-    // ないので見出しだけ)
+    // IPv4 と IPv6 のマルチキャストの組 (igmp_mc_seq_show と igmp6_mc_seq_show) と、送り元をしぼったもの
+    // (igmp_mcf_seq_show と igmp6_mcf_seq_show): netlink.rs が作る
     ("igmp", ""),
-    ("mcfilter", "Idx Device        MCA        SRC    INC    EXC\n"),
+    ("mcfilter", ""),
+    ("igmp6", ""),
+    ("mcfilter6", ""),
 ];
 
 /// プロセス pid のスレッド tid (終わったものはなし)
@@ -524,6 +526,8 @@ impl ProcInode {
                 "arp" => crate::netlink::proc_arp(),
                 "igmp" => crate::netlink::proc_igmp(),
                 "mcfilter" => crate::netlink::proc_mcfilter(),
+                "igmp6" => crate::netlink::proc_igmp6(),
+                "mcfilter6" => crate::netlink::proc_mcfilter6(),
                 "sockstat6" => {
                     let c = crate::inet::counts();
                     alloc::format!("TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n", c.inuse6, c.udp6)

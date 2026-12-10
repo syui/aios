@@ -1248,7 +1248,7 @@ pub fn eth_macs() -> Vec<([u8; 6], u32)> {
 }
 
 /// IPv6 の組の知らせ: いまの口ごとの組を前のものとくらべて、なくなったものは RTM_DELMULTICAST (users 0)、できたものは
-/// RTM_NEWMULTICAST。はじめは覚えるだけ
+/// RTM_NEWMULTICAST と、MLDv2 の報告 (mld::changed)。はじめは覚えるだけ
 static MC6_SNAP: Bkl<Option<Vec<(i32, u128)>>> = Bkl::new(None);
 
 pub fn mc6_sync() {
@@ -1264,17 +1264,13 @@ pub fn mc6_sync() {
         let mut d = Vec::new();
         put_mcast(&mut d, (AF_INET6, i, RTM_DELMULTICAST, 0, 0, 0), &g.to_be_bytes(), 0);
         notify(RTNLGRP_IPV6_MCADDR, d);
-        if i == ETH_INDEX {
-            crate::addrconf::mld_change(g, false);
-        }
+        crate::mld::changed(i, g, false);
     }
     for &(i, g, n) in now.iter().filter(|x| !old.contains(&(x.0, x.1))) {
         let mut d = Vec::new();
         put_mcast(&mut d, (AF_INET6, i, RTM_NEWMULTICAST, 0, 0, 0), &g.to_be_bytes(), n);
         notify(RTNLGRP_IPV6_MCADDR, d);
-        if i == ETH_INDEX {
-            crate::addrconf::mld_change(g, true);
-        }
+        crate::mld::changed(i, g, true);
     }
     crate::net::rx_mode_sync();
 }
@@ -3429,6 +3425,47 @@ pub fn proc_mcfilter() -> alloc::string::String {
         for (g, a, c) in crate::igmp::sources(l.index) {
             let n = &l.name[..l.name.len().min(6)];
             s.push_str(&alloc::format!("{:>3} {:>6} 0x{:08x} 0x{:08x} {:>6} {:>6}\n", l.index, n, g, a, c[1], c[0]));
+        }
+    }
+    s
+}
+
+/// /proc/net/igmp6 (igmp6_mc_seq_show): 口ごとに、組 (新しいものが先) を 1 行ずつ: 口の番号と名前、組 (16 進)、users、
+/// flags (MAF_LOADED 4: 装置のマルチキャストの MAC に入れた (link-local より狭いものはのぞく)、MAF_NOREPORT 8: ff02::1
+/// と link-local より狭いもの、MAF_TIMER_RUNNING 1: 組あての問い合わせの答えを待つ)、そのタイマー (1/100 秒)。分けた
+/// NET の中は lo の ff02::1 と ff01::1 だけ
+pub fn proc_igmp6() -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    let netns = crate::ns::net().is_some();
+    for l in view_links() {
+        let v: Vec<(u128, u32)> = if netns {
+            alloc::vec![(crate::addrconf::ALL_NODES, 1), (0xff01u128 << 112 | 1, 1)]
+        } else {
+            crate::addrconf::mc_list(l.index).into_iter().rev().collect()
+        };
+        for (g, n) in v {
+            let left = if netns || l.index != ETH_INDEX { None } else { crate::mld::query_left(g) };
+            let loaded = if (g >> 112) & 0xf < 2 { 0 } else { 4 };
+            let noreport = if crate::mld::reportable(g) { 0 } else { 8 };
+            let fl = loaded | noreport | left.is_some() as u32;
+            let t = left.map_or(0, |ms| ms / 10);
+            s.push_str(&alloc::format!("{:<4} {:<15} {:032x} {:>5} {:08X} {}\n", l.index, l.name, g, n, fl, t));
+        }
+    }
+    s
+}
+
+/// /proc/net/mcfilter6 (igmp6_mcf_seq_show): 口ごとに、組 (新しいものが先) の送り元を 1 行ずつ: 口の番号と名前、組と
+/// 送り元 (16 進)、INCLUDE と EXCLUDE でしぼっているソケットの数。分けた NET の中は送り元がない
+pub fn proc_mcfilter6() -> alloc::string::String {
+    let mut s = alloc::string::String::from("Idx Device                Multicast Address                   Source Address    INC    EXC\n");
+    if crate::ns::net().is_some() {
+        return s;
+    }
+    for l in view_links() {
+        for (g, a, c) in crate::mld::sources(l.index) {
+            let n = &l.name[..l.name.len().min(6)];
+            s.push_str(&alloc::format!("{:>3} {:>6} {:032x} {:032x} {:>6} {:>6}\n", l.index, n, g, a, c[1], c[0]));
         }
     }
     s

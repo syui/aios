@@ -1056,13 +1056,14 @@ pub fn poll() {
     let Some(n) = get() else { return };
     // IPv6: DAD の NS と RS を出す、lifetime の切れたものを捨てる、変わったものを smoltcp に
     n.dev.flush();
-    for mut f in crate::addrconf::tick().into_iter().chain(crate::igmp::tick(false)) {
+    for mut f in crate::mld::tick(false).into_iter().chain(crate::addrconf::tick()).chain(crate::igmp::tick(false)) {
         if n.dev.filter_out(&mut f, false) {
             n.dev.txq.push_back(f);
         }
     }
-    // lo の IGMP の報告: ファイアウォールを通ったら数えるだけ (Linux も lo で受けて igmp_rcv が捨てる)
-    for mut f in crate::igmp::tick(true) {
+    // lo の IGMP と MLD の報告: ファイアウォールを通ったら数えるだけ (Linux も lo で受けて igmp_rcv と
+    // igmp6_event_report が捨てる)
+    for mut f in crate::igmp::tick(true).into_iter().chain(crate::mld::tick(true)) {
         if n.dev.filter_out(&mut f, true) {
             count(true, false, f.len());
         }
