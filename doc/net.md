@@ -263,6 +263,14 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   __sock_cmsg_send と同じ。AF_UNIX の dgram と seqpacket は、受ける口が SO_TIMESTAMP* なら送ったときの時刻を資格情報より
   先に。stream の SO_INQ (SCM_INQ) と SO_RIGHTS_NOTRUNC は accept した口に写す。SO_PEERGROUPS は入れ物が短ければ、いる
   長さと ERANGE。stream の EOF の資格情報は 0 (uid 0)、dgram の EOF は付帯データなし
+- 送るときの時刻 (SO_TIMESTAMPING の TX_SCHED と TX_SOFTWARE、inet.rs の tx_tstamp: Linux の __skb_tstamp_tx):
+  自分あての UDP と UDP6 (lo を通るもの) だけ。送るたびに SCHED (ee_info 1) と SND (ee_info 0) をエラーの行列に入れる
+  (nftables の input で捨てたものも)。ee_errno は ENOMSG、origin は 4、OPT_ID なら ee_data は数え (OPT_ID を新しく
+  つけると 0 から、付帯データの SCM_TS_OPT_ID はその値で数えを進めない)。データは MAC の頭から (lo は 0 の番地と
+  ethertype)、OPT_TSONLY なら空で口もない。MSG_ERRQUEUE で読むと名前はなく、付帯データは SO_TIMESTAMP*、
+  SCM_TIMESTAMPING、IP_PKTINFO / IPV6_PKTINFO、IP_RECVERR / IPV6_RECVERR の順 (v4 の送り元と PKTINFO は OPT_CMSG の
+  ときだけ)。付帯データの SO_TIMESTAMPING はその 1 回だけ記録の印をかえる。TX_ACK は UDP では出ない。sk_err は
+  かえず (recv は EAGAIN)、poll は POLLOUT|POLLERR。rcvbuf をこえれば捨てる。eth0、組あて、raw、ping、TCP はまだ
 - SO_ATTACH_FILTER (classic BPF のフィルター、sockfilter.rs: Linux の net/core/filter.c): つけるときの確かめは
   bpf_check_classic と同じ (使える命令、0 の割り算と 32 からのシフト、跳び先、M[] を書く前に読まない、SKF_AD_* の番号、
   最後は RET)、TCP につけるのは CAP_NET_ADMIN。SO_GET_FILTER は命令の数で答え、SO_DETACH_FILTER と SO_LOCK_FILTER も。
@@ -373,6 +381,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net bindif` | SO_BINDTODEVICE、*_UNICAST_IF、口でしぼる受けと送り | 164 行同じ |
 | `test/ldiff.sh [--root] sockopt` | SOL_SOCKET の 1〜90 (TCP、UDP、v6、AF_UNIX の stream と dgram) | 546 行同じ |
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
+| `test/ldiff.sh txtstamp` | 送るときの時刻 (UDP と UDP6 の lo: SCHED と SND、OPT_ID、TSONLY、OPT_CMSG、付帯データ、poll) | 248 行同じ |
 | `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink と raw の ICMP / ICMPv6 と ping と TCP (lo) で動かす、UDP と TCP の SO_REUSEPORT の組からえらぶ | --root で 497 行、なしで 366 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |

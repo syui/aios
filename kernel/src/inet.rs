@@ -197,24 +197,31 @@ struct Dgram {
 
 /// IP_RECVERR と IPV6_RECVERR のエラーの行列のもの (Linux の sock_exterr_skb): 送ったものの中身、errno、ICMP (v6 なら
 /// ICMPv6) の種類、あて先、知らせてきた番地、その ICMP を受けた口と番地 (IPv4 の番地は下の 32 ビットに)
+#[derive(Default)]
 struct ErrMsg {
     data: Vec<u8>,
     errno: u32,
     v6: bool,
     typ: u8,
     code: u8,
-    /// ee_info (packet too big の MTU)
+    /// ee_info (packet too big の MTU、送った時刻の種類 SCM_TSTAMP_*)
     info: u32,
+    /// ee_data (送った時刻の OPT_ID の番号)
+    ee_data: u32,
     to: (u128, u16),
     offender: u128,
     ifindex: u32,
     local: u128,
     /// ee_origin: SO_EE_ORIGIN_LOCAL (1: 送るときに分かった EMSGSIZE。知らせてきた番地も付帯データの口もない)、
-    /// SO_EE_ORIGIN_ICMP (2)、SO_EE_ORIGIN_ICMP6 (3)
+    /// SO_EE_ORIGIN_ICMP (2)、SO_EE_ORIGIN_ICMP6 (3)、SO_EE_ORIGIN_TIMESTAMPING (4: 送った時刻。送り元が offender、
+    /// あて先が local)
     origin: u8,
+    /// 送った時刻 (CLOCK_REALTIME の ns)
+    tstamp: u64,
 }
 
 const EE_ORIGIN_LOCAL: u8 = 1;
+const EE_ORIGIN_TIMESTAMPING: u8 = 4;
 
 pub struct Inet {
     pub tcp: bool,
@@ -3645,6 +3652,9 @@ struct Cm {
     tos: Option<u8>,
     mark: Option<u32>,
     prio: Option<u32>,
+    /// SO_TIMESTAMPING (送るときの印) と SCM_TS_OPT_ID
+    ts_tx: Option<u32>,
+    ts_id: Option<u32>,
 }
 
 /// 付帯データ (Linux の __sock_cmsg_send と ip_cmsg_send): cmsghdr の形、SOL_SOCKET の知らないものは EINVAL
@@ -3689,9 +3699,10 @@ fn sock_cmsg_check(ctl: &[u8], ip: bool, sk: &crate::socket::SkOpts, tcp: bool) 
                 }
                 // SO_TIMESTAMPING: 送るときの印 (SOF_TIMESTAMPING_TX_RECORD_MASK) だけ
                 37 | 65 => {
-                    if clen != 20 || int().unwrap_or(0) as u32 & !0x40303 != 0 {
+                    if clen != 20 || int().unwrap_or(0) as u32 & !TS_TX_RECORD_MASK != 0 {
                         return Err(crate::why::inval());
                     }
+                    cm.ts_tx = int().map(|v| v as u32);
                 }
                 // SCM_TXTIME (u64)
                 61 => {
@@ -3701,9 +3712,10 @@ fn sock_cmsg_check(ctl: &[u8], ip: bool, sk: &crate::socket::SkOpts, tcp: bool) 
                 }
                 // SCM_TS_OPT_ID
                 81 => {
-                    if tcp || sk.tsflags & (1 << 7) == 0 || clen != 20 {
+                    if tcp || sk.tsflags & TS_OPT_ID == 0 || clen != 20 {
                         return Err(crate::why::inval());
                     }
+                    cm.ts_id = int().map(|v| v as u32);
                 }
                 // SCM_DEVMEM_DMABUF
                 79 => {
@@ -4731,7 +4743,14 @@ fn cmsg6_dontfrag(ctl: &[u8]) -> Result<Option<bool>, i64> {
 fn local_error(u: &InetRef, v6: bool, to: (u128, u16), info: u32) {
     let mut s = u.borrow_mut();
     if if v6 { s.recverr6 } else { s.recverr } {
-        s.errq.push_back(ErrMsg { data: Vec::new(), errno: EMSGSIZE as u32, v6, typ: 0, code: 0, info, to, offender: 0, ifindex: 0, local: 0, origin: EE_ORIGIN_LOCAL });
+        s.errq.push_back(ErrMsg {
+            errno: EMSGSIZE as u32,
+            v6,
+            info,
+            to,
+            origin: EE_ORIGIN_LOCAL,
+            ..Default::default()
+        });
         drop(s);
         notify(u);
     }
@@ -4900,6 +4919,10 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 crate::why::firewall(&w.text());
                 return Err(-EPERM);
             }
+            // lo に出た (受ける側の決まりで落ちた): 送った時刻
+            if local && !v6_multicast(daddr) {
+                tx_tstamp(u, &cm, true, (src6, daddr), || pkt);
+            }
             return Ok(len as i64);
         }
     }
@@ -4932,6 +4955,9 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         ext_udp_send6(u, &data, src6, daddr, dport, if hops < 0 { None } else { Some(hops as u8) })?;
         return Ok(len as i64);
     }
+    // lo に出た: 送った時刻
+    let e6 = crate::nfhook::Ends::V6(src6, daddr);
+    tx_tstamp(u, &cm, true, (src6, daddr), || crate::nfhook::udp_ends(e6, sport, dport, &data, tclass, hops, 0, false));
     let iif = if let Via::Local(i) = via { i } else { iif6(netns, daddr) };
     let found = udp_lookup6(netns, src6, sport, daddr, dport, Some(iif));
     match found.map(|r| reuse_pick(r, crate::nfhook::Ends::V6(src6, daddr), sport, dport, &data, tclass, hops, mp.0)) {
@@ -5027,7 +5053,20 @@ fn udp6_icmp(u: &InetRef, data: &[u8], src6: u128, daddr: u128, dport: u16, typ:
         if s.recverr6 {
             // ICMPv6 のエラーにのるのは 1280 バイトまで (IPv6 と ICMPv6 の頭、送ったものの IPv6 と UDP の頭をのぞいた中身)
             let keep = data.len().min(1280 - 40 - 8 - 40 - 8);
-            s.errq.push_back(ErrMsg { data: data[..keep].to_vec(), errno: errno as u32, v6: true, typ, code, info, to: (daddr, dport), offender, ifindex, local: src6, origin: 3 });
+            s.errq.push_back(ErrMsg {
+                data: data[..keep].to_vec(),
+                errno: errno as u32,
+                v6: true,
+                typ,
+                code,
+                info,
+                to: (daddr, dport),
+                offender,
+                ifindex,
+                local: src6,
+                origin: 3,
+                ..Default::default()
+            });
         }
         s.err = -errno;
     }
@@ -5174,7 +5213,11 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     };
     let ttl = ttl.unwrap_or(if my_ttl < 0 { 64 } else { my_ttl as u8 });
     let tos = tos.unwrap_or(my_tos);
-    if fw && !fw_udp(u, saddr, sport, daddr, dport, &data, tos, ttl, true)? {
+    let pass = !fw || fw_udp(u, saddr, sport, daddr, dport, &data, tos, ttl, true)?;
+    // lo に出た (受ける側の決まりで落ちても): 送った時刻
+    let ends = (saddr as u128, daddr as u128);
+    tx_tstamp(u, &cm, false, ends, || udp_pkt4(u, saddr, sport, daddr, dport, &data, tos, ttl));
+    if !pass {
         return Ok(len as i64);
     }
     let iif = if let Via::Local(i) = via { i } else { iif4(netns, daddr) };
@@ -5246,7 +5289,18 @@ fn icmp_err_udp(u: &InetRef, data: &[u8], daddr: u32, dport: u16, saddr: u32, co
         if s.recverr {
             // ICMP にのるのは 576 バイトまで (IP と ICMP の頭、送ったものの IP と UDP の頭をのぞいた中身)
             let keep = data.len().min(576 - 20 - 8 - 20 - 8);
-            s.errq.push_back(ErrMsg { data: data[..keep].to_vec(), errno: errno as u32, v6: false, typ: 3, code, info: 0, to: (daddr as u128, dport), offender: offender as u128, ifindex, local: saddr as u128, origin: 2 });
+            s.errq.push_back(ErrMsg {
+                data: data[..keep].to_vec(),
+                errno: errno as u32,
+                typ: 3,
+                code,
+                to: (daddr as u128, dport),
+                offender: offender as u128,
+                ifindex,
+                local: saddr as u128,
+                origin: 2,
+                ..Default::default()
+            });
         }
         s.err = -errno;
     }
@@ -5259,12 +5313,11 @@ fn icmp_err_udp(u: &InetRef, data: &[u8], daddr: u32, dport: u16, saddr: u32, co
 #[allow(clippy::too_many_arguments)]
 fn fw_udp(u: &InetRef, saddr: u32, sport: u16, daddr: u32, dport: u16, data: &[u8], tos: u8, ttl: u8, local: bool) -> Result<bool, i64> {
     use crate::nfhook;
-    let (sk, prio, df, connected) = {
+    let (sk, prio) = {
         let s = u.borrow();
-        (Some((s.uid, s.gid)), s.priority, s.pmtudisc != 0, s.state == St::Established)
+        (Some((s.uid, s.gid)), s.priority)
     };
-    let id = if df && !connected { 0 } else { crate::rand::u32() as u16 };
-    let mut pkt = nfhook::udp(saddr, sport, daddr, dport, data, tos, ttl, id, df);
+    let mut pkt = udp_pkt4(u, saddr, sport, daddr, dport, data, tos, ttl);
     let path = if local { nfhook::lo(&mut pkt, sk, 0, prio) } else { nfhook::out_eth(&mut pkt, sk, 0, prio) };
     let (reply, out, why) = match path {
         nfhook::Path::Pass => return Ok(true),
@@ -5284,22 +5337,33 @@ fn fw_udp(u: &InetRef, saddr: u32, sport: u16, daddr: u32, dport: u16, data: &[u
     Ok(false)
 }
 
+/// Linux が流す UDP のデータグラム (IP の頭から。DF は IP_MTU_DISCOVER が DONT でなければ、id は DF で connect して
+/// いなければ 0)
+#[allow(clippy::too_many_arguments)]
+fn udp_pkt4(u: &InetRef, saddr: u32, sport: u16, daddr: u32, dport: u16, data: &[u8], tos: u8, ttl: u8) -> Vec<u8> {
+    let (df, connected) = {
+        let s = u.borrow();
+        (s.pmtudisc != 0, s.state == St::Established)
+    };
+    let id = if df && !connected { 0 } else { crate::rand::u32() as u16 };
+    crate::nfhook::udp(saddr, sport, daddr, dport, data, tos, ttl, id, df)
+}
+
 /// AF_INET6 のソケットに見せる番地 (IPv4 のものは v4 を写した ::ffff:a.b.c.d)
 fn err_addr6(m: &ErrMsg, a: u128) -> u128 {
     if m.v6 { a } else { mapped(a as u32) }
 }
 
 /// IP_RECVERR / IPV6_RECVERR の付帯データ (struct sock_extended_err と、知らせてきた番地の sockaddr_in か sockaddr_in6)
-fn exterr(m: &ErrMsg, fam6: bool) -> Vec<u8> {
+fn exterr(m: &ErrMsg, fam6: bool, show: bool) -> Vec<u8> {
     let mut b = Vec::with_capacity(44);
     b.extend_from_slice(&m.errno.to_le_bytes());
-    // ee_origin (SO_EE_ORIGIN_ICMP6 か SO_EE_ORIGIN_ICMP)、ee_type、ee_code、ee_pad、ee_info (packet too big の MTU)、
-    // ee_data (0)
+    // ee_origin、ee_type、ee_code、ee_pad、ee_info (packet too big の MTU、時刻の種類)、ee_data (時刻の番号)
     b.extend_from_slice(&[m.origin, m.typ, m.code, 0]);
     b.extend_from_slice(&m.info.to_le_bytes());
-    b.extend_from_slice(&0u32.to_le_bytes());
-    // SO_EE_ORIGIN_LOCAL は知らせてきた番地がない (AF_UNSPEC)
-    if m.origin == EE_ORIGIN_LOCAL {
+    b.extend_from_slice(&m.ee_data.to_le_bytes());
+    // SO_EE_ORIGIN_LOCAL は知らせてきた番地がない (AF_UNSPEC)。送った時刻は付帯データを出すときだけ送り元
+    if !show {
         b.resize(b.len() + if fam6 { 28 } else { 16 }, 0);
     } else if fam6 {
         b.extend_from_slice(&sockaddr6(err_addr6(m, m.offender), 0));
@@ -5324,41 +5388,134 @@ fn recv_error(u: &InetRef, len: usize) -> Result<Recv, i64> {
     r.ret = n;
     r.flags |= MSG_ERRQUEUE as u32;
     let local = m.origin == EE_ORIGIN_LOCAL;
+    let ts = m.origin == EE_ORIGIN_TIMESTAMPING;
+    // 送った時刻 (sock_recv_timestamp): SO_TIMESTAMP* と SCM_TIMESTAMPING。名前はない (ポートがない)
+    if ts {
+        crate::socket::err_tstamp_cmsgs(&s.sk, m.tstamp, &mut r.cmsgs);
+    }
+    // 付帯データの口と、知らせてきた番地 (ipv4_datagram_support_cmsg と ip6_datagram_support_cmsg): ICMP のものは
+    // いつも、送った時刻は中身があるとき (口がある。IPv4 のソケットは SOF_TIMESTAMPING_OPT_CMSG も)
+    let show = match m.origin {
+        EE_ORIGIN_LOCAL => false,
+        EE_ORIGIN_TIMESTAMPING => m.ifindex != 0 && (s.family == AF_INET6 || s.sk.tsflags & TS_OPT_CMSG != 0),
+        _ => true,
+    };
     if s.family == AF_INET6 {
         let mut name = sockaddr6(err_addr6(&m, m.to.0), m.to.1);
         if local {
             // ipv6_recv_error の scope は受けた口から (送るときのものは 0)
             name[24..28].fill(0);
         }
-        r.from = Some(name.to_vec());
-        if s.rx_pktinfo6 && !local {
+        if !ts {
+            r.from = Some(name.to_vec());
+        }
+        if s.rx_pktinfo6 && show {
             let mut b = Vec::with_capacity(20);
             b.extend_from_slice(&err_addr6(&m, m.local).to_be_bytes());
             b.extend_from_slice(&m.ifindex.to_le_bytes());
             r.cmsgs.push((41, 50, b));
         }
-        r.cmsgs.push((41, 25, exterr(&m, true)));
+        r.cmsgs.push((41, 25, exterr(&m, true, show)));
     } else {
-        r.from = Some(sockaddr(m.to.0 as u32, m.to.1).to_vec());
-        if s.pktinfo && !local {
-            // in_pktinfo: 口、ipi_spec_dst (エラーでは 0)、そのあて先
+        if !ts {
+            r.from = Some(sockaddr(m.to.0 as u32, m.to.1).to_vec());
+        }
+        if s.pktinfo && show {
+            // in_pktinfo: 口、ipi_spec_dst (ICMP のものは 0、送った時刻は送り元)、そのあて先
+            let spec = if ts { m.offender as u32 } else { 0 };
             let mut b = Vec::with_capacity(12);
             b.extend_from_slice(&m.ifindex.to_le_bytes());
-            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&spec.to_be_bytes());
             b.extend_from_slice(&(m.local as u32).to_be_bytes());
             r.cmsgs.push((0, 8, b));
         }
-        r.cmsgs.push((0, 11, exterr(&m, false)));
+        r.cmsgs.push((0, 11, exterr(&m, false, show)));
     }
     // sock_dequeue_err_skb: 次が ICMP のものならその errno を sk_err に、ICMP のものを読んで次がなければ 0 に (送るときの
-    // エラーは sk_err を変えない)
-    let icmp_next = s.errq.front().is_some_and(|x| x.origin != EE_ORIGIN_LOCAL);
+    // エラーと送った時刻は sk_err を変えない)
+    let icmp = |o: u8| o == 2 || o == 3;
+    let icmp_next = s.errq.front().is_some_and(|x| icmp(x.origin));
     if icmp_next {
         s.err = -(s.errq.front().unwrap().errno as i64);
-    } else if !local {
+    } else if icmp(m.origin) {
         s.err = 0;
     }
     Ok(r)
+}
+
+/// SOF_TIMESTAMPING の送るときの印 (include/uapi/linux/net_tstamp.h。SOF_TIMESTAMPING_TX_RECORD_MASK は HARDWARE、
+/// SOFTWARE、SCHED、ACK、COMPLETION)
+const TS_TX_HARDWARE: u32 = 1 << 0;
+const TS_TX_SOFTWARE: u32 = 1 << 1;
+const TS_OPT_ID: u32 = 1 << 7;
+const TS_TX_SCHED: u32 = 1 << 8;
+const TS_OPT_CMSG: u32 = 1 << 10;
+const TS_OPT_TSONLY: u32 = 1 << 11;
+const TS_TX_COMPLETION: u32 = 1 << 18;
+const TS_TX_RECORD_MASK: u32 = 0x40303;
+
+/// 送ったものの時刻 (Linux の sock_tx_timestamp と __skb_tstamp_tx): 送る印 (付帯データの SO_TIMESTAMPING があれば
+/// ソケットのものにかえて) が TX_SCHED なら SCM_TSTAMP_SCHED (__dev_queue_xmit)、TX_SOFTWARE なら SCM_TSTAMP_SND
+/// (loopback_xmit の skb_tx_timestamp) をエラーの行列に。中身は lo に流したものの MAC の頭 (0 の番地) からの写し
+/// (OPT_TSONLY ならなし。口もなし)。番号は OPT_ID なら時刻をたのんだ送りごとに 1 つ進む数 (SCM_TS_OPT_ID があれば
+/// その値で、数は進めない)。ends は送り元とあて先、pkt は IP の頭からのもの。入れ物 (rcvbuf) があふれたら捨てる
+/// (sock_queue_err_skb)
+fn tx_tstamp(u: &InetRef, cm: &Cm, v6: bool, ends: (u128, u128), pkt: impl FnOnce() -> Vec<u8>) {
+    let flags = u.borrow().sk.tsflags;
+    let tx = cm.ts_tx.unwrap_or(flags & TS_TX_RECORD_MASK);
+    if tx & (TS_TX_HARDWARE | TS_TX_SOFTWARE | TS_TX_SCHED | TS_TX_COMPLETION) == 0 {
+        return;
+    }
+    let key = match (flags & TS_OPT_ID != 0, cm.ts_id) {
+        (false, _) => 0,
+        (true, Some(k)) => k,
+        (true, None) => {
+            let mut s = u.borrow_mut();
+            let k = s.sk.tskey;
+            s.sk.tskey = k.wrapping_add(1);
+            k
+        }
+    };
+    // lo と eth0 のドライバに機械の時刻 (TX_HARDWARE) と送り終えた時刻 (TX_COMPLETION) はない
+    if tx & (TS_TX_SOFTWARE | TS_TX_SCHED) == 0 {
+        return;
+    }
+    let tsonly = flags & TS_OPT_TSONLY != 0;
+    let data = if tsonly {
+        Vec::new()
+    } else {
+        let ip = pkt();
+        let mut f = Vec::with_capacity(14 + ip.len());
+        f.extend_from_slice(&[0u8; 12]);
+        f.extend_from_slice(&(if v6 { 0x86ddu16 } else { 0x0800 }).to_be_bytes());
+        f.extend_from_slice(&ip);
+        f
+    };
+    let now = crate::timer::epoch_ns();
+    {
+        let mut s = u.borrow_mut();
+        for (bit, info) in [(TS_TX_SCHED, 1), (TS_TX_SOFTWARE, 0)] {
+            let used = s.rmem + s.errq.iter().map(|m| udp_truesize(m.data.len())).sum::<usize>();
+            if tx & bit == 0 || used + udp_truesize(data.len()) >= s.rcvbuf {
+                continue;
+            }
+            s.errq.push_back(ErrMsg {
+                data: data.clone(),
+                errno: 42, // ENOMSG
+                v6,
+                info,
+                ee_data: key,
+                to: (ends.1, 0),
+                offender: ends.0,
+                ifindex: if tsonly { 0 } else { crate::netlink::LO_INDEX as u32 },
+                local: ends.1,
+                origin: EE_ORIGIN_TIMESTAMPING,
+                tstamp: now,
+                ..Default::default()
+            });
+        }
+    }
+    notify(u);
 }
 
 /// UDP の recvmsg (Linux の udp_recvmsg と __skb_recv_udp): たまっているエラーが先、はじめのデータグラム (MSG_PEEK

@@ -1552,6 +1552,8 @@ pub struct SkOpts {
     /// SO_TIMESTAMPING の印と bind_phc
     pub tsflags: u32,
     pub bind_phc: i32,
+    /// 送った時刻の番号 (sk_tskey: SOF_TIMESTAMPING_OPT_ID をつけたときに 0 から)
+    pub tskey: u32,
     pub mark: u32,
     pub rcvmark: bool,
     pub rcvprio: bool,
@@ -1589,6 +1591,7 @@ impl SkOpts {
             tstamp_new: false,
             tsflags: 0,
             bind_phc: 0,
+            tskey: 0,
             mark: 0,
             rcvmark: false,
             rcvprio: false,
@@ -1672,6 +1675,10 @@ pub fn sk_set(o: &mut SkOpts, k: SkKind, opt: i32, val: &[u8]) -> Option<Result<
                 // sock_timestamping_bind_phc: むすんだ口がなければ EOPNOTSUPP。口に PHC はない
                 Err(if k.bound_dev == 0 { -EOPNOTSUPP } else { crate::why::inval() })
             } else {
+                // OPT_ID を新しくつけたら番号は 0 から (TCP は送ったバイトの数から: aios の TCP は時刻を送らない)
+                if f & TS_OPT_ID != 0 && o.tsflags & TS_OPT_ID == 0 {
+                    o.tskey = 0;
+                }
                 o.tsflags = f;
                 o.bind_phc = phc;
                 o.tstamp_new = opt == 65;
@@ -1962,6 +1969,16 @@ pub fn rx_cmsgs(o: &SkOpts, t: u64, mark: Option<u32>, prio: Option<u32>, out: &
     if let Some(p) = prio.filter(|_| o.rcvprio) {
         out.push((1, 12, p.to_le_bytes().to_vec()));
     }
+}
+
+/// エラーの行列の送った時刻につける時刻 (__sock_recv_timestamp: SO_TIMESTAMP* と、SOFTWARE なら SCM_TIMESTAMPING。
+/// エラーの行列のものは RX_SOFTWARE や OPT_RX_FILTER を見ない)。t は送った時刻
+pub fn err_tstamp_cmsgs(o: &SkOpts, t: u64, out: &mut Vec<(i32, i32, Vec<u8>)>) {
+    let rx = SkOpts {
+        tsflags: o.tsflags & TS_SOFTWARE,
+        ..o.clone()
+    };
+    rx_cmsgs(&rx, t, None, None, out);
 }
 
 pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
