@@ -222,7 +222,7 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
 - Linux と同じく 1 つのソケットに v4 の欄と v6 の欄がある。IPv4 とのやりとり (`::ffff:a.b.c.d` へ、`::` で待つものへの
   IPv4) は v4 の欄でいつもの道を通り、写した番地で見せる。IPv6 だけのものは v4 の欄が LOOPBACK4_IPV6 (127.0.0.6) で v6only。
   ポートの表は v4 と v6 で 1 つ
-- SOCK_STREAM、SOCK_DGRAM、SOCK_RAW の IPPROTO_ICMPV6 (root)。ping ソケットは ping_group_range (1 0) で EACCES。bind、
+- SOCK_STREAM、SOCK_DGRAM、SOCK_RAW の IPPROTO_ICMPV6 (root)。ping ソケットはだれでも (下の ping6)。bind、
   connect、sendmsg のたしかめと errno、SOL_IPV6 のオプション (V6ONLY、HOPS、TCLASS、PKTINFO、RECVERR、MTU_DISCOVER、
   DONTFRAG、ADDR_PREFERENCES、JOIN_GROUP など) は Linux と同じ
 - /proc/net/tcp6、udp6、sockstat6、if_inet6、ipv6_route
@@ -285,8 +285,15 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   sk_err を見て、poll は POLLERR。大きすぎる送り (lo は 65535、eth0 は 1500。PMTUDISC_DO / PROBE / INTERFACE の
   とき) は EMSGSIZE と origin 1 のエラー (ee_info は MTU)。送るときの時刻 (TX_SCHED と TX_SOFTWARE) も lo と eth0
   で (inet.rs の tx_ts_frame)。エラーの行列とオプションは組だけを持つもの (mc_holder) に。v4 の送り元は自分の
-  番地ならそれ、127/8 なら 127.0.0.1、ほかは lo でない番地 (smoltcp の get_source_address_ipv4)。ping6 のソケットは
-  まだ
+  番地ならそれ、127/8 なら 127.0.0.1、ほかは lo でない番地 (smoltcp の get_source_address_ipv4)
+- ping6 のソケット (AF_INET6 の SOCK_DGRAM + IPPROTO_ICMPV6、socket.rs の Icmp6: Linux の net/ipv6/ping.c): v4 の ping
+  と同じくだれでも作れる。bind (ping_check_bind_addr: 28 バイト、AF_INET6、:: かユニキャスト、scope id と口、自分の番地)
+  で id を決め、2 度目は EINVAL。同じ id はいくつでも (INET_PROTOSW_REUSE)。送り (ping_v6_sendmsg) ははじめに id を決
+  め、65535 バイトまで、ICMPv6 の頭、MSG_OOB、code 0 の echo の要求、それからあて先の順にたしかめる (v4 に写した番地は
+  EINVAL)。答えは sockaddr_in6 (ポート 0) で、短い入れ物なら MSG_TRUNC。connect は送り元を決め、getpeername はポートの欄
+  が 0 なので ENOTCONN (raw と ping も)。AF_UNSPEC の connect は相手を忘れ、bind で決めていない番地と id も手放す。
+  ICMPv6 のエラーは中の echo の要求の id でくばり (packet too big は hard でない)、送るときの時刻も。IPV6_UNICAST_HOPS
+  などは raw の ICMPv6 と同じ。SO_PROTOCOL と SO_DOMAIN も
 - TCP の送るときの時刻 (inet.rs の tx_ts_sent と tx_ts_acked: Linux の tcp_tx_timestamp と tcp_ack_tstamp): 中どうし
   の TCP と TCP6 で、送る印 (付帯データの SO_TIMESTAMPING も) のある sendmsg の最後のバイトを lo に流したときに SCHED と
   SND (中身はそのバイトをふくむ segment の MAC の頭から、口は lo)、相手が受けたときに ACK (中身だけ、口なし)。
@@ -419,6 +426,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
 | `test/ldiff.sh txtstamp` | 送るときの時刻 (UDP と UDP6 の lo: SCHED と SND、OPT_ID、TSONLY、OPT_CMSG、付帯データ、poll) | 248 行同じ |
 | `test/ldiff.sh --root pingerr` | ping と raw の ICMP / ICMPv6 のエラーの行列 (たどりつけない、大きすぎる送り、送るときの時刻、SO_ERROR、poll) | 111 行同じ |
+| `test/ldiff.sh --root ping6` | ping6 のソケット (bind、送りのたしかめ、::1 の答え、connect、ICMPv6 のエラー、送るときの時刻) | 123 行同じ |
 | `test/ldiff.sh --net txtsnet` | 外 (QEMU のゲートウェイ) と組あて (eth0、lo) と broadcast の UDP と UDP6 の送るときの時刻 (口、中身の長さ、OPT_ID、TSONLY) | 92 行同じ |
 | `test/ldiff.sh tcptstamp` | TCP と TCP6 の受けるときの時刻 (SO_TIMESTAMP*、SCM_TIMESTAMPING、うけつぎ、MSG_PEEK、EOF、MSG_CTRUNC) | 80 行同じ |
 | `test/ldiff.sh tcptxts` | TCP と TCP6 の送るときの時刻 (SCHED、SND、ACK、OPT_ID と OPT_ID_TCP、TSONLY、OPT_CMSG と PKTINFO、TCP_CORK、付帯データ、OPT_ID の EINVAL) | 221 行同じ |

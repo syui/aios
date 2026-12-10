@@ -987,7 +987,7 @@ fn v6_needs_scope(a: u128) -> bool {
 }
 
 /// aios の中の IPv6 のアドレスか (::1 と eth0 のもの)。分けた NET は lo が UP のときの ::1 だけ
-fn is_local6(a: u128, netns: u64) -> bool {
+pub fn is_local6(a: u128, netns: u64) -> bool {
     if netns != 0 {
         return a == LOOPBACK6 && crate::ns::lo_state(netns) == crate::ns::Lo::Up;
     }
@@ -5436,8 +5436,8 @@ pub struct IcmpErr<'a> {
 
 /// ICMP のエラーを raw と ping のソケット (mc_holder の u) に (ping_err、raw_err と rawv6_err)。errno は
 /// icmp_err_convert と icmpv6_err_convert から: frag needed は EMSGSIZE で IP_MTU_DISCOVER が DONT でなければ致命
-/// (ping は DONT なら知らせない)、packet too big は IPV6_MTU_DISCOVER が DO なら致命、source quench は ping だけ
-/// (EREMOTEIO)。
+/// (ping は DONT なら知らせない)、packet too big は raw で IPV6_MTU_DISCOVER が DO なら致命 (ping6 は致命でない)、
+/// source quench は ping だけ (EREMOTEIO)。
 /// IP_RECVERR / IPV6_RECVERR ならエラーの行列に入れて sk_err に、でなければ致命のもので connect したものだけ sk_err に
 pub fn sk_icmp_err(u: &InetRef, e: &IcmpErr, connected: bool) {
     let (errno, hard) = {
@@ -5450,7 +5450,8 @@ pub fn sk_icmp_err(u: &InetRef, e: &IcmpErr, connected: bool) {
             (false, 4, _) => (121, false), // EREMOTEIO
             (false, 12, _) => (EPROTO, true),
             (false, ..) => (113, false), // EHOSTUNREACH
-            (true, 2, _) => (EMSGSIZE, s.pmtudisc6 == 2),
+            // ping6 は icmpv6_err_convert のまま (hard でない)、raw は IPV6_PMTUDISC_DO なら hard
+            (true, 2, _) => (EMSGSIZE, !e.ping && s.pmtudisc6 == 2),
             (true, t, c) => icmp6_err(t, c).unwrap_or((EPROTO, false)),
         }
     };

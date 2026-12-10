@@ -453,18 +453,31 @@ static void ping6(const char *dst, unsigned scope) {
     close(s);
 }
 
-// ping ソケット (SOCK_DGRAM の ICMPv6): ping_group_range の既定 (1 0) ではだれも作れない
+// ping ソケット (SOCK_DGRAM の ICMPv6): ping_group_range の既定 (1 0) ではだれも作れない Linux は、広げてから (aios は
+// だれでも作れる: test/ping6.c)
 static void ping_socket(void) {
-    int s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
-    printf("ping socket: %s\n", s < 0 ? en(errno) : "ok");
-    if (s >= 0)
-        close(s);
     char line[64] = "";
     FILE *f = fopen("/proc/sys/net/ipv4/ping_group_range", "r");
     if (f && fgets(line, sizeof line, f))
         printf("ping_group_range: %s", line);
     if (f)
         fclose(f);
+    int g = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY);
+    if (g >= 0) {
+        ssize_t w = write(g, "0 2147483647", 12);
+        (void)w;
+        close(g);
+    }
+    int s = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    printf("ping socket: %s\n", s < 0 ? en(errno) : "ok");
+    if (s >= 0)
+        close(s);
+    g = open("/proc/sys/net/ipv4/ping_group_range", O_WRONLY);
+    if (g >= 0) {
+        ssize_t w = write(g, "1 0", 3);
+        (void)w;
+        close(g);
+    }
 }
 
 static void sysctl(const char *p) {

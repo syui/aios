@@ -37,6 +37,8 @@ const ENOENT: i64 = 2;
 const EBADF: i64 = 9;
 const ERANGE: i64 = 34;
 const EMSGSIZE: i64 = 90;
+const ENODEV: i64 = 19;
+const EADDRNOTAVAIL: i64 = 99;
 
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
@@ -70,6 +72,9 @@ enum Proto {
     /// ICMPv6 の頭から (IPv6 の頭はカーネルがつけ、はずす)。チェックサムはカーネルが (IPV6_CHECKSUM は 2 にきまり)。
     /// 受けるものは ICMP6_FILTER (type ごとのビット: 立っていれば捨てる) をとおったもの
     Raw6,
+    /// ICMPv6 の echo (Linux の ping6 ソケット: AF_INET6 の SOCK_DGRAM + IPPROTO_ICMPV6、net/ipv6/ping.c。Icmp と同じく
+    /// だれでも)。送るのも受けるのも ICMPv6 の頭から、チェックサムは smoltcp が
+    Icmp6,
 }
 
 pub struct Socket {
@@ -105,6 +110,8 @@ pub struct Socket {
     netns: u64,
     /// SOL_SOCKET の値 (SO_ATTACH_FILTER など: sk_set と sk_get)
     sk: SkOpts,
+    /// bind で決めたもの (sk_userlocks の SOCK_BINDADDR_LOCK 1 と SOCK_BINDPORT_LOCK 2: AF_UNSPEC の connect でのこす)
+    locks: u8,
 }
 
 /// 作ったソケット (/proc/net/raw と sockstat が数える。作った順)
@@ -147,11 +154,17 @@ fn raw_filter(key: u64, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> Option<us
 /// smoltcp の ping のソケット (key は ino) が受けるか: echo の答えだけ (ping_rcv。smoltcp は id のあう要求も渡す)。
 /// SO_ATTACH_FILTER は ICMP の頭から (ping_queue_rcv_skb の sk_filter)。答えは ICMP の頭からのこす長さ
 fn ping_filter(key: u64, ip: &smoltcp::wire::IpRepr, msg: &[u8]) -> Option<usize> {
-    let reply = if matches!(ip, smoltcp::wire::IpRepr::Ipv6(_)) { 129 } else { 0 };
-    if msg.first() != Some(&reply) {
+    let v6 = matches!(ip, smoltcp::wire::IpRepr::Ipv6(_));
+    if msg.first() != Some(&if v6 { 129 } else { 0 }) {
         return None;
     }
-    let prog = MATCH.get().get(&key).and_then(|m| m.prog.clone());
+    // 同じ id の ping と ping6 は、それぞれの版の答えだけ
+    let m = MATCH.get();
+    let m = m.get(&key)?;
+    if (m.proto == Proto::Icmp6) != v6 {
+        return None;
+    }
+    let prog = m.prog.clone();
     match prog {
         Some(p) => raw_prog(&p, ip, msg, true).map(|k| k - ip.header_len()),
         None => Some(usize::MAX),
@@ -250,7 +263,7 @@ pub fn icmp_err(ip: &[u8], ifindex: u32) {
         let hit = match m.proto {
             Proto::Raw => m.ipproto == iproto && m.peer.is_none_or(|p| p == a(idst)) && m.local.is_none_or(|l| l == a(isrc)),
             Proto::Icmp => !ping && echo.is_some() && m.ident == echo && m.local.is_none_or(|l| l == a(be32(&ip[16..]))),
-            Proto::Raw6 => false,
+            Proto::Raw6 | Proto::Icmp6 => false,
         };
         if let Some(u) = m.mc.clone().filter(|_| hit) {
             ping |= m.proto == Proto::Icmp;
@@ -278,28 +291,38 @@ pub fn icmp_err(ip: &[u8], ifindex: u32) {
 }
 
 /// 自分あての ICMPv6 のエラー (IPv6 の頭から。中は ICMPv6 のもの: at はその頭の場所) を raw の ICMPv6 のソケットに
-/// (icmpv6_notify の raw6_icmp_error と rawv6_err: raw_v6_match は中の送り元が自分、中のあて先が相手)
+/// (icmpv6_notify の raw6_icmp_error と rawv6_err: raw_v6_match は中の送り元が自分、中のあて先が相手)。中が echo の
+/// 要求なら、その id の ping6 のソケット (bind した番地は外のあて先と同じもの) のはじめの 1 つにも (icmpv6_err の
+/// ping_err と ping_lookup)
 pub fn icmp6_err(ip: &[u8], at: usize, ifindex: u32) {
     let a6 = |o: usize| u128::from_be_bytes(ip[o..o + 16].try_into().unwrap());
     let a = |x: u128| IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from_bits(x));
     let end = (40 + u16::from_be_bytes([ip[4], ip[5]]) as usize).min(ip.len());
     let (isrc, idst) = (a6(48 + 8), a6(48 + 24));
-    let e = crate::inet::IcmpErr {
-        v6: true,
-        ping: false,
-        typ: ip[40],
-        code: ip[41],
-        info: u32::from_be_bytes([ip[44], ip[45], ip[46], ip[47]]),
-        to: idst,
-        offender: a6(8),
-        local: a6(24),
-        ifindex,
-        data: ip.get(at..end).unwrap_or(&[]),
-    };
-    let mine = |m: &&RawMatch| m.proto == Proto::Raw6 && m.netns == 0 && m.peer.is_none_or(|p| p == a(idst)) && m.local.is_none_or(|l| l == a(isrc));
-    let holder = |m: &RawMatch| Some((m.mc.clone()?, m.peer.is_some()));
-    let hits: Vec<(InetRef, bool)> = MATCH.get().values().filter(mine).filter_map(holder).collect();
-    for (u, connected) in &hits {
+    let l4 = ip.get(at..end).unwrap_or(&[]);
+    let echo = (l4.len() >= 8 && l4[..2] == [128, 0]).then(|| u16::from_be_bytes([l4[4], l4[5]]));
+    let raw = |m: &RawMatch| m.proto == Proto::Raw6 && m.peer.is_none_or(|p| p == a(idst)) && m.local.is_none_or(|l| l == a(isrc));
+    let ping = |m: &RawMatch| m.proto == Proto::Icmp6 && echo.is_some() && m.ident == echo && m.local.is_none_or(|l| l == a(a6(24)));
+    let mut hits: Vec<(InetRef, bool, bool)> = Vec::new();
+    for m in MATCH.get().values().filter(|m| m.netns == 0) {
+        let p = ping(m) && !hits.iter().any(|h| h.1);
+        if let Some(u) = m.mc.clone().filter(|_| p || raw(m)) {
+            hits.push((u, p, m.peer.is_some()));
+        }
+    }
+    for (u, ping, connected) in &hits {
+        let e = crate::inet::IcmpErr {
+            v6: true,
+            ping: *ping,
+            typ: ip[40],
+            code: ip[41],
+            info: u32::from_be_bytes([ip[44], ip[45], ip[46], ip[47]]),
+            to: idst,
+            offender: a6(8),
+            local: a6(24),
+            ifindex,
+            data: l4,
+        };
         crate::inet::sk_icmp_err(u, &e, *connected);
     }
     if !hits.is_empty() {
@@ -394,12 +417,45 @@ fn other_level(raw6: bool, level: u64) -> bool {
 }
 
 impl Socket {
+    fn new(proto: Proto, ipproto: u8, flags: u64, isolated: bool) -> Socket {
+        Socket {
+            proto,
+            handle: None,
+            local: None,
+            peer: None,
+            nonblock: flags & SOCK_NONBLOCK != 0,
+            ino: crate::unix::new_ino(),
+            ttl: None,
+            mc_hops: None,
+            mc_loop: true,
+            hopopts: Vec::new(),
+            ipproto,
+            isolated,
+            filter6: [0; 8],
+            mc: None,
+            uid: proc::current_cred_ref().fsuid,
+            netns: crate::ns::net().unwrap_or(0),
+            sk: SkOpts::new(),
+            locks: 0,
+        }
+    }
+
+    /// AF_INET6 のもの (raw の ICMPv6 と ping6)
+    fn v6(&self) -> bool {
+        matches!(self.proto, Proto::Raw6 | Proto::Icmp6)
+    }
+
+    /// ping と ping6 (echo の id を持つもの)
+    fn ping(&self) -> bool {
+        matches!(self.proto, Proto::Icmp | Proto::Icmp6)
+    }
+
     /// 組を持つもの (はじめてなら作る)
     fn mc(&mut self) -> crate::inet::InetRef {
         if let Some(u) = &self.mc {
             return u.clone();
         }
-        let family = if self.proto == Proto::Raw6 { AF_INET6 } else { AF_INET } as u16;
+        let family = if self.v6() { AF_INET6 } else { AF_INET } as u16;
         let u = crate::inet::mc_holder(family);
         self.mc = Some(u.clone());
         self.sync_match();
@@ -421,7 +477,7 @@ impl Socket {
 
     /// raw_filter と ping_filter が見るものを写す (作ったとき、bind、connect、組、ICMP6_FILTER、SO_ATTACH_FILTER)
     fn sync_match(&self) {
-        if matches!(self.proto, Proto::Raw | Proto::Raw6 | Proto::Icmp) {
+        {
             let m = RawMatch {
                 peer: self.peer.map(|p| p.addr),
                 local: self.local.and_then(|l| l.addr),
@@ -430,7 +486,7 @@ impl Socket {
                 prog: self.sk.filter.clone(),
                 proto: self.proto,
                 ipproto: self.ipproto,
-                ident: self.local.map(|l| l.port).filter(|_| self.proto == Proto::Icmp && self.handle.is_some()),
+                ident: self.local.map(|l| l.port).filter(|_| self.ping() && self.handle.is_some()),
                 netns: self.netns,
             };
             MATCH.get().insert(self.ino, m);
@@ -463,15 +519,15 @@ impl Socket {
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
-        self.recv(buf, false, false).map(|(n, _)| n)
+        self.recv(buf, false, false).map(|(n, ..)| n)
     }
 
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, i64> {
-        self.send(buf, None, false)
+        self.send(buf, None, 0)
     }
 
-    /// peek なら読んだものを取りださない (MSG_PEEK)
-    fn recv(&mut self, buf: &mut [u8], dontwait: bool, peek: bool) -> Result<(usize, Option<IpEndpoint>), i64> {
+    /// peek なら読んだものを取りださない (MSG_PEEK)。答えは (写した長さ、送り元、データグラムの長さ: MSG_TRUNC)
+    fn recv(&mut self, buf: &mut [u8], dontwait: bool, peek: bool) -> Result<(usize, Option<IpEndpoint>, usize), i64> {
         let nb = self.nonblock || dontwait;
         net::poll();
         match self.proto {
@@ -482,9 +538,11 @@ impl Socket {
                     self.sock_error()?;
                     let s = raw_sock(h);
                     if s.can_recv() {
-                        let k = if peek { s.peek_slice(buf) } else { s.recv_slice(buf) }.map_err(|_| crate::why::inval())?;
-                        let from = (k >= 20).then(|| IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(buf[12], buf[13], buf[14], buf[15])), 0));
-                        return Ok((k, from));
+                        let pkt = if peek { s.peek() } else { s.recv() }.map_err(|_| crate::why::inval())?;
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        let from = (pkt.len() >= 20).then(|| IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::new(pkt[12], pkt[13], pkt[14], pkt[15])), 0));
+                        return Ok((n, from, pkt.len()));
                     }
                     wait(nb)?;
                 }
@@ -508,20 +566,22 @@ impl Socket {
                         let n = (k - 40).min(buf.len());
                         buf[..n].copy_from_slice(&pkt[40..40 + n]);
                         let from = smoltcp::wire::Ipv6Address::from_bits(u128::from_be_bytes(pkt[8..24].try_into().unwrap()));
-                        return Ok((n, Some(IpEndpoint::new(IpAddress::Ipv6(from), 0))));
+                        return Ok((n, Some(IpEndpoint::new(IpAddress::Ipv6(from), 0)), k - 40));
                     }
                     wait(nb)?;
                 }
             }
-            // ICMP の echo reply (IP ヘッダーなし、ICMP ヘッダーから)
-            Proto::Icmp => {
+            // ICMP と ICMPv6 の echo reply (IP ヘッダーなし、ICMP ヘッダーから)
+            Proto::Icmp | Proto::Icmp6 => {
                 let h = self.bind_icmp()?;
                 loop {
                     self.sock_error()?;
                     let s = icmp_sock(h);
                     if s.can_recv() {
-                        let (k, from) = s.recv_slice(buf).map_err(|_| crate::why::inval())?;
-                        return Ok((k, Some(IpEndpoint::new(from, 0))));
+                        let (pkt, from) = s.recv().map_err(|_| crate::why::inval())?;
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        return Ok((n, Some(IpEndpoint::new(from, 0)), pkt.len()));
                     }
                     wait(nb)?;
                 }
@@ -529,7 +589,24 @@ impl Socket {
         }
     }
 
-    fn send(&mut self, buf: &[u8], to: Option<IpEndpoint>, _dontwait: bool) -> Result<usize, i64> {
+    /// AF_UNSPEC の connect (__udp_disconnect): 相手を忘れ、bind で決めていなければ番地と ping の id も手放す
+    fn disconnect(&mut self) {
+        self.peer = None;
+        let (addr, port) = (self.locks & 1 != 0, self.locks & 2 != 0 || !self.ping());
+        if let Some(l) = &mut self.local {
+            l.addr = l.addr.filter(|_| addr);
+            l.port = if port { l.port } else { 0 };
+        }
+        if !port {
+            let h = self.handle.take();
+            if let (Some(h), Some(n)) = (h, net::get()) {
+                n.sockets.remove(h);
+            }
+        }
+        self.sync_match();
+    }
+
+    fn send(&mut self, buf: &[u8], to: Option<IpEndpoint>, flags: u64) -> Result<usize, i64> {
         if self.isolated {
             return Err(-ENETUNREACH);
         }
@@ -659,29 +736,47 @@ impl Socket {
                 net::poll();
                 Ok(buf.len())
             }
-            // ICMP の echo request: Linux と同じく id をこのソケットの番号にして、チェックサムを計算しなおす
-            Proto::Icmp => {
-                let to = to.or(self.peer).ok_or(-EDESTADDRREQ)?;
-                let IpAddress::Ipv4(dst) = to.addr else { return Err(-EAFNOSUPPORT) };
-                // ping_common_sendmsg: 65535 バイトまでの echo の要求
+            // ICMP と ICMPv6 の echo request (ping_v4_sendmsg と ping_v6_sendmsg): はじめに id を決め
+            // (inet_send_prepare の autobind)、ping_common_sendmsg のたしかめ (65535 バイトまで、ICMP の頭、MSG_OOB、
+            // code 0 の echo の要求)、それからあて先 (v4 に写した v6 の番地は EINVAL)。id をこのソケットの番号にする。
+            // チェックサムは v4 はここで、v6 は smoltcp が
+            Proto::Icmp | Proto::Icmp6 => {
+                let v6 = self.proto == Proto::Icmp6;
+                let h = self.bind_icmp()?;
                 if buf.len() > 65535 {
                     return Err(-EMSGSIZE);
                 }
-                if buf.len() < 8 || buf[0] != 8 {
+                if buf.len() < 8 {
                     return Err(crate::why::inval());
                 }
-                let h = self.bind_icmp()?;
-                self.mtu_check4(buf.len(), dst.to_bits())?;
+                if flags & crate::inet::MSG_OOB != 0 {
+                    return Err(-EOPNOTSUPP);
+                }
+                if buf[..2] != [if v6 { 128 } else { 8 }, 0] {
+                    return Err(crate::why::inval());
+                }
+                let to = to.or(self.peer).ok_or(-EDESTADDRREQ)?;
+                let dst = match to.addr {
+                    IpAddress::Ipv4(d) if !v6 => d.to_bits() as u128,
+                    IpAddress::Ipv6(d) if v6 && d.to_bits() >> 32 == 0xffff => return Err(crate::why::inval()),
+                    IpAddress::Ipv6(d) if v6 => d.to_bits(),
+                    _ => return Err(-EAFNOSUPPORT),
+                };
+                if !v6 {
+                    self.mtu_check4(buf.len(), dst as u32)?;
+                }
                 let id = self.local.map_or(0, |l| l.port);
                 let mut pkt = buf.to_vec();
                 pkt[4..6].copy_from_slice(&id.to_be_bytes());
                 pkt[2..4].copy_from_slice(&[0, 0]);
-                let sum = inet_checksum(&pkt);
-                pkt[2..4].copy_from_slice(&sum.to_be_bytes());
+                if !v6 {
+                    let sum = inet_checksum(&pkt);
+                    pkt[2..4].copy_from_slice(&sum.to_be_bytes());
+                }
                 let u = self.mc();
                 let want = crate::inet::raw_tx_want(&u, &mut self.sk);
                 icmp_sock(h).send_slice(&pkt, to.addr).map_err(|_| -EAGAIN)?;
-                crate::inet::raw_tx_wait(&u, want, false, (1, Some(id)), dst.to_bits() as u128);
+                crate::inet::raw_tx_wait(&u, want, v6, (if v6 { 58 } else { 1 }, Some(id)), dst);
                 net::poll();
                 Ok(buf.len())
             }
@@ -708,7 +803,7 @@ impl Socket {
     /// setsockopt IP_TTL: 送るものの TTL (bind していれば、すぐ smoltcp のソケットに)
     fn set_ttl(&mut self, ttl: Option<u8>) {
         self.ttl = ttl;
-        if let (Some(h), Proto::Icmp) = (self.handle, &self.proto) {
+        if let Some(h) = self.handle.filter(|_| self.ping()) {
             icmp_sock(h).set_hop_limit(ttl);
         }
     }
@@ -725,7 +820,8 @@ impl Socket {
         sock.set_hop_limit(self.ttl);
         sock.set_filter(Some((ping_filter, self.ino)));
         let h = n()?.sockets.add(sock);
-        self.local = Some(IpListenEndpoint { addr: None, port: id });
+        let addr = self.local.and_then(|l| l.addr);
+        self.local = Some(IpListenEndpoint { addr, port: id });
         self.handle = Some(h);
         self.sync_match();
         Ok(h)
@@ -736,7 +832,7 @@ impl Socket {
         net::poll();
         let Some(h) = self.handle else { return 0 };
         match self.proto {
-            Proto::Icmp => usize::from(icmp_sock(h).can_recv()),
+            Proto::Icmp | Proto::Icmp6 => usize::from(icmp_sock(h).can_recv()),
             Proto::Raw => raw_sock(h).peek().map_or(0, |d| d.len()),
             Proto::Raw6 => raw_sock(h).peek().map_or(0, |d| d.len().saturating_sub(40)),
         }
@@ -747,7 +843,7 @@ impl Socket {
         net::poll();
         let Some(h) = self.handle else { return (false, true, false) };
         match self.proto {
-            Proto::Icmp => (icmp_sock(h).can_recv(), true, false),
+            Proto::Icmp | Proto::Icmp6 => (icmp_sock(h).can_recv(), true, false),
             Proto::Raw | Proto::Raw6 => (raw_sock(h).can_recv(), true, false),
         }
     }
@@ -898,10 +994,53 @@ fn aa_sk(s: &Sock, op: &str, request: u32, what: InetOp) -> Result<(), i64> {
 
 /// ICMP と raw のソケットの名前 (getsockname と同じ。raw の ICMPv6 は :: とポートの欄に protocol の 58: inet6_create)
 fn smol_name(s: &Socket) -> Vec<u8> {
-    if s.proto == Proto::Raw6 {
-        return endpoint_bytes(Some(IpEndpoint::new(s.local.and_then(|l| l.addr).unwrap_or(IpAddress::Ipv6(smoltcp::wire::Ipv6Address::UNSPECIFIED)), 58)));
+    if s.v6() {
+        // ping6 はポートの欄に id (inet6_getname の inet_sport)
+        let port = if s.proto == Proto::Raw6 { 58 } else { s.local.map_or(0, |l| l.port) };
+        let addr = s.local.and_then(|l| l.addr).unwrap_or(IpAddress::Ipv6(smoltcp::wire::Ipv6Address::UNSPECIFIED));
+        return endpoint_bytes(Some(IpEndpoint::new(addr, port)));
     }
     endpoint_bytes(s.local.map(|l| IpEndpoint::new(l.addr.unwrap_or(IpAddress::Ipv4(net::addr())), l.port)))
+}
+
+/// raw と ping のソケットの送り先 (ping6 は sockaddr_in6 の 28 バイトから: ping_v6_sendmsg)
+fn smol_dst(s: &Socket, va: usize, len: usize) -> Result<IpEndpoint, i64> {
+    if s.proto == Proto::Icmp6 && len < 28 {
+        return Err(crate::why::inval());
+    }
+    read_addr(va, len, s.v6())
+}
+
+/// recv の答えの長さ: raw は MSG_TRUNC ならデータグラムの長さ (raw_recvmsg と rawv6_recvmsg)、ping は写した長さ
+fn trunc_ret(s: &Socket, k: usize, full: usize, flags: u64) -> usize {
+    let raw = matches!(s.proto, Proto::Raw | Proto::Raw6);
+    if raw && flags & crate::inet::MSG_TRUNC != 0 { full } else { k }
+}
+
+/// ping6 の bind の名前 (ping_check_bind_addr): sockaddr_in6 の 28 バイト、AF_INET6、:: かユニキャスト (組あてと v4 に
+/// 写したものは EINVAL)、scope のいる番地は scope id (ない口は ENODEV)、自分の番地 (でなければ EADDRNOTAVAIL)
+fn ping6_bind_check(va: usize, len: usize, netns: u64) -> Result<(), i64> {
+    if len < 28 {
+        return Err(crate::why::inval());
+    }
+    let mut b = [0u8; 28];
+    proc::current().pt().copy_in(&mut b, va).ok_or(-EFAULT)?;
+    if u16::from_le_bytes([b[0], b[1]]) as u64 != AF_INET6 {
+        return Err(-EAFNOSUPPORT);
+    }
+    let a = u128::from_be_bytes(b[8..24].try_into().unwrap());
+    let scope = u32::from_le_bytes(b[24..28].try_into().unwrap());
+    let unicast = a >> 120 != 0xff && a >> 32 != 0xffff;
+    if (a != 0 && !unicast) || (crate::addrconf::is_link_local(a) && scope == 0) {
+        return Err(crate::why::inval());
+    }
+    if scope != 0 && !crate::netlink::dev_exists(netns, scope as i32) {
+        return Err(-ENODEV);
+    }
+    if a != 0 && !crate::inet::is_local6(a, netns) {
+        return Err(-EADDRNOTAVAIL);
+    }
+    Ok(())
 }
 
 /// AF_INET へ送る (security_socket_sendmsg)。landlock (hook_socket_sendmsg): TCP の MSG_FASTOPEN は送り先の CONNECT_TCP、
@@ -1242,8 +1381,14 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
         let fd = proc::current().files().add(crate::unix::file_of(u, flags), cloexec, 0).ok_or(-EMFILE)?;
         return Ok(fd as i64);
     }
-    // AF_INET6 (inet.rs の TCP と UDP。raw は ICMPv6 だけ。ping ソケットは ping_group_range で EACCES)
+    // AF_INET6 (inet.rs の TCP と UDP。raw は ICMPv6 だけ。ping6 のソケットは v4 の ping と同じくだれでも)
     if domain == AF_INET6 {
+        if t == SOCK_DGRAM && protocol as u32 == 58 {
+            n()?;
+            let mut s = Socket::new(Proto::Icmp6, 58, flags, crate::ns::net().is_some());
+            s.mc();
+            return add_fd(s, cloexec);
+        }
         inet_check(t, protocol, true)?;
         if t == SOCK_RAW {
             if protocol as u32 != 58 {
@@ -1251,25 +1396,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             }
             n()?;
             let isolated = crate::ns::net().is_some();
-            let mut s = Socket {
-                proto: Proto::Raw6,
-                handle: None,
-                local: None,
-                peer: None,
-                nonblock: flags & SOCK_NONBLOCK != 0,
-                ino: crate::unix::new_ino(),
-                ttl: None,
-                mc_hops: None,
-                mc_loop: true,
-                hopopts: Vec::new(),
-                ipproto: 58,
-                isolated,
-                filter6: [0; 8],
-                mc: None,
-                uid: proc::current_cred_ref().fsuid,
-                netns: crate::ns::net().unwrap_or(0),
-                sk: SkOpts::new(),
-            };
+            let mut s = Socket::new(Proto::Raw6, 58, flags, isolated);
             s.mc();
             if !isolated {
                 s.bind_raw()?;
@@ -1290,25 +1417,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
     if (t == SOCK_DGRAM && protocol == IPPROTO_ICMP) || raw {
         n()?;
         let proto = if t == SOCK_RAW { Proto::Raw } else { Proto::Icmp };
-        let mut s = Socket {
-            proto,
-            handle: None,
-            local: None,
-            peer: None,
-            nonblock: flags & SOCK_NONBLOCK != 0,
-            ino: crate::unix::new_ino(),
-            ttl: None,
-            mc_hops: None,
-            mc_loop: true,
-            hopopts: Vec::new(),
-            ipproto: protocol as u8,
-            isolated,
-            filter6: [0; 8],
-            mc: None,
-            uid: proc::current_cred_ref().fsuid,
-            netns: crate::ns::net().unwrap_or(0),
-            sk: SkOpts::new(),
-        };
+        let mut s = Socket::new(proto, protocol as u8, flags, isolated);
         s.mc();
         // raw は作ったときから受ける (traceroute は受ける口を poll で待つだけで、送らない)
         if s.proto == Proto::Raw && !isolated {
@@ -1364,11 +1473,22 @@ pub fn bind(fd: u64, addr: usize, len: usize) -> R {
                 }
                 aa_sk(&Sock::Smol(s.clone()), "bind", crate::apparmor::MAY_BIND, InetOp::Bind(&a))?;
             }
-            let v6 = s.borrow().proto == Proto::Raw6;
+            let (v6, ping) = (s.borrow().v6(), s.borrow().ping());
+            if s.borrow().proto == Proto::Icmp6 {
+                ping6_bind_check(addr, len, s.borrow().netns)?;
+            }
             let ep = read_addr(addr, len, v6)?;
             let mut s = s.borrow_mut();
+            // ping_bind: id を決めたものは EINVAL。決めたら id をとる (ping_get_port)
+            if ping && s.handle.is_some() {
+                return Err(crate::why::inval());
+            }
             let a = if ep.addr.is_unspecified() { None } else { Some(ep.addr) };
             s.local = Some(IpListenEndpoint { addr: a, port: ep.port });
+            s.locks = u8::from(a.is_some()) | if ep.port != 0 { 2 } else { 0 };
+            if ping && !s.isolated {
+                s.bind_icmp()?;
+            }
             s.sync_match();
             Ok(0)
         }
@@ -1491,16 +1611,26 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
                 let unspec = a.len() >= 2 && u16::from_le_bytes([a[0], a[1]]) == 0;
                 aa_sk(&Sock::Smol(s.clone()), "connect", crate::apparmor::MAY_CONNECT, InetOp::Remote(if unspec { None } else { Some(&a) }))?;
             }
-            let v6 = s.borrow().proto == Proto::Raw6;
+            // AF_UNSPEC は相手を忘れる (inet_dgram_connect の disconnect)
+            if len < 2 {
+                return Err(crate::why::inval());
+            }
+            let mut fam = [0u8; 2];
+            proc::current().pt().copy_in(&mut fam, addr).ok_or(-EFAULT)?;
+            if u16::from_le_bytes(fam) == 0 {
+                s.borrow_mut().disconnect();
+                return Ok(0);
+            }
+            let v6 = s.borrow().v6();
             let ep = read_addr(addr, len, v6)?;
             let mut s = s.borrow_mut();
             if s.isolated {
                 return Err(-ENETUNREACH);
             }
             s.peer = Some(ep);
-            // raw の connect は、bind した番地がなければ道の送り元を自分の番地にする (ip4_datagram_connect と
+            // connect は、bind した番地がなければ道の送り元を自分の番地にする (ip4_datagram_connect と
             // ip6_datagram_connect の rcv_saddr)
-            if matches!(s.proto, Proto::Raw | Proto::Raw6) && s.local.and_then(|l| l.addr).is_none() {
+            if s.local.and_then(|l| l.addr).is_none() {
                 let src = match ep.addr {
                     IpAddress::Ipv4(d) => {
                         let d = u32::from_be_bytes(d.octets());
@@ -1508,7 +1638,8 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
                     }
                     IpAddress::Ipv6(d) => {
                         let d = d.to_bits();
-                        let a = if crate::addrconf::is_mine(d) { Some(d) } else { crate::addrconf::source_for(d) };
+                        let mine = crate::inet::is_local6(d, s.netns);
+                        let a = if mine { Some(d) } else { crate::addrconf::source_for(d) };
                         a.map(|a| IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from_bits(a)))
                     }
                 };
@@ -1517,7 +1648,7 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
             }
             s.sync_match();
             match s.proto {
-                Proto::Icmp => s.bind_icmp().map(|_| 0),
+                Proto::Icmp | Proto::Icmp6 => s.bind_icmp().map(|_| 0),
                 Proto::Raw | Proto::Raw6 => s.bind_raw().map(|_| 0),
             }
         }
@@ -1550,11 +1681,10 @@ pub fn sendto(fd: u64, buf: usize, len: usize, flags: u64, addr: usize, alen: us
                 let to = if addr != 0 { Some(addr_in(addr, alen)?) } else { None };
                 aa_sk(&Sock::Smol(s.clone()), "sendmsg", crate::apparmor::MAY_SEND, InetOp::Remote(to.as_deref()))?;
             }
-            let v6 = s.borrow().proto == Proto::Raw6;
-            let to = if addr != 0 { Some(read_addr(addr, alen, v6)?) } else { None };
+            let to = if addr != 0 { Some(smol_dst(&s.borrow(), addr, alen)?) } else { None };
             let mut data = uninit(len.min(64 * 1024));
             proc::current().pt().copy_in(&mut data, buf).ok_or(-EFAULT)?;
-            let n = s.borrow_mut().send(&data, to, flags & MSG_DONTWAIT != 0)?;
+            let n = s.borrow_mut().send(&data, to, flags)?;
             Ok(n as i64)
         }
     }
@@ -1629,12 +1759,12 @@ pub fn recvfrom(fd: u64, buf: usize, len: usize, flags: u64, addr: usize, lenp: 
         }
         Sock::Smol(s) => {
             let mut data = uninit(len.min(64 * 1024));
-            let (k, from) = s.borrow_mut().recv(&mut data, flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+            let (k, from, full) = s.borrow_mut().recv(&mut data, flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
             proc::current().pt().copy_out(buf, &data[..k]).ok_or(-EFAULT)?;
             if addr != 0 {
                 addr_out(addr, lenp, &endpoint_bytes(from))?;
             }
-            Ok(k as i64)
+            Ok(trunc_ret(&s.borrow(), k, full, flags) as i64)
         }
     }
 }
@@ -1668,8 +1798,9 @@ pub fn getpeername(fd: u64, addr: usize, lenp: usize) -> R {
         Sock::Unix(_, u) => addr_out(addr, lenp, &crate::unix::name(&u, true)?)?,
         Sock::Inet(_, u) => addr_out(addr, lenp, &crate::inet::name(&u, 1)?)?,
         Sock::Smol(s) => {
+            // ポートの欄が 0 なら ENOTCONN (inet_getname と inet6_getname の inet_dport)
             let peer = s.borrow().peer;
-            if peer.is_none() {
+            if peer.is_none_or(|p| p.port == 0) {
                 return Err(-ENOTCONN);
             }
             addr_out(addr, lenp, &endpoint_bytes(peer))?;
@@ -2218,7 +2349,7 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
     // EINVAL。書くのは頭とたのまれた数までの送り元 (len を見ない: do_ip_getsockopt と ipv6_get_msfilter)
     let msf = match &s {
         Sock::Inet(_, u) if (level == 0 && (opt == 41 || opt == 48)) || (level == 41 && opt == 48) => Some(u.clone()),
-        Sock::Smol(x) if mc_opt(x.borrow().proto == Proto::Raw6, level, opt) && (opt == 41 || opt == 48) => Some(x.borrow_mut().mc()),
+        Sock::Smol(x) if mc_opt(x.borrow().v6(), level, opt) && (opt == 41 || opt == 48) => Some(x.borrow_mut().mc()),
         _ => None,
     };
     if let Some(u) = msf {
@@ -2266,7 +2397,7 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
             b.truncate(len as usize);
             b
         }
-        Sock::Smol(s) if other_level(s.borrow().proto == Proto::Raw6, level) => return Err(-ENOPROTOOPT),
+        Sock::Smol(s) if other_level(s.borrow().v6(), level) => return Err(-ENOPROTOOPT),
         // SO_ERROR (sock_error: 読んだら 0 に。ICMP のエラー)
         Sock::Smol(s) if (level, opt) == (SOL_SOCKET, SO_ERROR) => {
             if len < 0 {
@@ -2279,7 +2410,7 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
         }
         // IPV6_MULTICAST_ALL と IP_MULTICAST_ALL、エラーの行列のもの (組を持つもの。組に入る option は inet.rs が
         // ENOPROTOOPT)
-        Sock::Smol(s) if holder_opt(s.borrow().proto == Proto::Raw6, level, opt) => {
+        Sock::Smol(s) if holder_opt(s.borrow().v6(), level, opt) => {
             let u = s.borrow_mut().mc();
             crate::inet::getsockopt(&u, level as i32, opt as i32, len)?
         }
@@ -2293,7 +2424,7 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
         Sock::Smol(s) => {
             // SOL_SOCKET の SO_ATTACH_FILTER など (sk_get が知っているもの)
             let k = s.borrow().sk_kind();
-            let sk = if level == SOL_SOCKET && opt != SO_TYPE {
+            let sk = if level == SOL_SOCKET && !matches!(opt, SO_TYPE | 38 | 39) {
                 sk_get(&mut s.borrow_mut().sk, k, opt as i32, qlen)
             } else {
                 None
@@ -2303,8 +2434,12 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
                 None => {
                     let v: i32 = match (level, opt) {
                         (SOL_SOCKET, SO_TYPE) => if matches!(s.borrow().proto, Proto::Raw | Proto::Raw6) { 3 } else { 2 },
+                        // SO_PROTOCOL と SO_DOMAIN
+                        (SOL_SOCKET, 38) => s.borrow().ipproto as i32,
+                        (SOL_SOCKET, 39) => (if s.borrow().v6() { AF_INET6 } else { AF_INET }) as i32,
                         (0, 2) => s.borrow().ttl.unwrap_or(64) as i32,
-                        (41, 18) if s.borrow().proto == Proto::Raw6 => s.borrow().mc_hops.unwrap_or(1) as i32,
+                        (41, 16) if s.borrow().v6() => s.borrow().ttl.unwrap_or(64) as i32,
+                        (41, 18) if s.borrow().v6() => s.borrow().mc_hops.unwrap_or(1) as i32,
                         _ => 0,
                     };
                     let mut b = v.to_le_bytes().to_vec();
@@ -2420,15 +2555,14 @@ pub fn sendmsg(fd: u64, msg: usize, flags: u64) -> R {
                 let to = namelen.map(|n| addr_in(m.name, n)).transpose()?;
                 aa_sk(&Sock::Smol(s.clone()), "sendmsg", crate::apparmor::MAY_SEND, InetOp::Remote(to.as_deref()))?;
             }
-            let v6 = s.borrow().proto == Proto::Raw6;
-            let to = namelen.map(|n| read_addr(m.name, n, v6)).transpose()?;
+            let to = namelen.map(|n| smol_dst(&s.borrow(), m.name, n)).transpose()?;
             let mut data = Vec::new();
             for (base, len) in &m.iov {
                 let start = data.len();
                 data.resize(start + len, 0);
                 proc::current().pt().copy_in(&mut data[start..], *base).ok_or(-EFAULT)?;
             }
-            let n = s.borrow_mut().send(&data, to, flags & MSG_DONTWAIT != 0)?;
+            let n = s.borrow_mut().send(&data, to, flags)?;
             Ok(n as i64)
         }
     }
@@ -2609,14 +2743,15 @@ pub fn recvmsg(fd: u64, msg: usize, flags: u64) -> R {
         Sock::Smol(s) => {
             let total: usize = m.iov.iter().map(|(_, l)| l).sum();
             let mut data = uninit(total.min(64 * 1024));
-            let (k, from) = s.borrow_mut().recv(&mut data, flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+            let (k, from, full) = s.borrow_mut().recv(&mut data, flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
             copy_out_iov(&m.iov, &data[..k])?;
             if m.name != 0 {
                 addr_out(m.name, m.namelen_at, &endpoint_bytes(from))?;
             }
+            let mflags = if full > k { crate::inet::MSG_TRUNC as u32 } else { 0 };
             pt.copy_out(m.controllen_at, &0u64.to_le_bytes()).ok_or(-EFAULT)?;
-            pt.copy_out(m.flags_at, &0u32.to_le_bytes()).ok_or(-EFAULT)?;
-            Ok(k as i64)
+            pt.copy_out(m.flags_at, &mflags.to_le_bytes()).ok_or(-EFAULT)?;
+            Ok(trunc_ret(&s.borrow(), k, full, flags) as i64)
         }
     }
 }
@@ -2695,7 +2830,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
             crate::inet::setsockopt(&u, level as i32, opt as i32, &b)
         }
         Sock::Smol(s) => {
-            let raw6 = s.borrow().proto == Proto::Raw6;
+            let raw6 = s.borrow().v6();
             if other_level(raw6, level) {
                 return Err(-ENOPROTOOPT);
             }
@@ -2740,7 +2875,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
                 return Ok(0);
             }
             // IPV6_UNICAST_HOPS と IPV6_MULTICAST_HOPS (raw の ICMPv6。-1 は既定)
-            if (level, opt) == (41, 18) && s.borrow().proto == Proto::Raw6 {
+            if (level, opt) == (41, 18) && raw6 {
                 let mut v = [0u8; 4];
                 let n = (len as usize).min(4);
                 proc::current().pt().copy_in(&mut v[..n], val).ok_or(-EFAULT)?;
@@ -2751,7 +2886,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
                 };
                 return Ok(0);
             }
-            if (level, opt) == (41, 16) && s.borrow().proto == Proto::Raw6 {
+            if (level, opt) == (41, 16) && raw6 {
                 let mut v = [0u8; 4];
                 let n = (len as usize).min(4);
                 proc::current().pt().copy_in(&mut v[..n], val).ok_or(-EFAULT)?;
@@ -2765,7 +2900,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
                 return Ok(0);
             }
             // IPV6_MULTICAST_LOOP (raw の ICMPv6: int の 0 か 1)
-            if (level, opt) == (41, 19) && s.borrow().proto == Proto::Raw6 {
+            if (level, opt) == (41, 19) && raw6 {
                 if len < 4 {
                     return Err(crate::why::inval());
                 }

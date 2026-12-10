@@ -268,7 +268,7 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
 - UDP: 点数での相手さがし、ICMP の port unreachable (ECONNREFUSED、IP_RECVERR と MSG_ERRQUEUE)、MSG_MORE、truesize、
   SO_PEEK_OFF、IP_PKTINFO / IP_RECVTOS / IP_RECVTTL
 - TCP のソケットの mmap は tcp_mmap と同じ (書く・実行するは EPERM、SIGBUS)
-- ping のソケット (SOCK_DGRAM の ICMP) はだれでも使える (Linux は ping_group_range。aios は gid を見ない)
+- ping のソケット (SOCK_DGRAM の ICMP と ICMPv6) はだれでも使える (Linux は ping_group_range。aios は gid を見ない)
 - test/inetsock.c が、プロセスをまたぐところ (待つ accept / read、listen があふれたときのやりなおし、RST、SIGPIPE、
   TIME_WAIT とポート、/proc/net/tcp など) をたしかめる (Linux と同じ答え)
 
