@@ -212,9 +212,16 @@ impl Cache {
         }
     }
 
-    /// aios: the discovery of `protocol_addr` failed and was reported; the next packet starts a new one.
+    /// aios: the discovery of `protocol_addr` failed and was reported; the next packet starts a new one (unless one
+    /// has already started: a request long after the failure counts again from 1).
     pub(crate) fn forget_failed(&mut self, protocol_addr: &IpAddress) {
-        self.silent_until.remove(protocol_addr);
+        if self
+            .silent_until
+            .get(protocol_addr)
+            .is_some_and(|p| p.probes >= Self::MAX_PROBES)
+        {
+            self.silent_until.remove(protocol_addr);
+        }
     }
 
     pub(crate) fn flush(&mut self) {

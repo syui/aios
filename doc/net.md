@@ -265,16 +265,16 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 
 - だまる時間 (1 秒) はあて先ごと (Linux の neighbour ごと)。smoltcp は表全体で 1 つなので、写し (kernel/vendor/smoltcp、
   ルートの Cargo.toml の [patch.crates-io]) で直した。写しで変えたところは kernel/vendor/smoltcp/AIOS.md
-- 1 秒ごとに 3 度問い合わせて答えがなければ (neigh_invalidate)、待っていたパケットを捨てて、自分に「たどりつけない」の
-  ICMP / ICMPv6 を返す (net.rs の link_failure)。TCP の connect は 3 秒ほどで EHOSTUNREACH (なにも送らずに終わる)
+- 1 秒ごとに 3 度問い合わせて答えがなければ (neigh_invalidate)、そのあて先を待っていたパケット (どのソケットの列の
+  ものも) をみな捨てて、それぞれに自分から「たどりつけない」の ICMP / ICMPv6 を返す (net.rs の link_failure。
+  捨てるのは net.rs のその回の poll のあいだ: smoltcp の写しの failed_neighbors)。そのあとで送るものは、また問い合わせ
+  から。TCP の connect は 3 秒ほどで EHOSTUNREACH (なにも送らずに終わる)
 
 ### Linux とのちがい
 
 - 起動のときの solicited-node の組は報告しない (Linux は DAD のはじめにする)。raw の ICMPv6 の IPV6_HOPOPTS は
   マルチキャストあてのものにだけつける (ユニキャストあてはつけずに送る)
 - TCP の MSS は smoltcp が変えられないので、packet too big のあともそのまま
-- 近所さがしの失敗で、1 つのソケットの列に同じあて先へのものがいくつもあると、捨てるのは先のものだけで、うしろはまた
-  3 秒問い合わせる (Linux は待っていたものをみな捨てる)
 
 ### 確かめかた
 
@@ -288,6 +288,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net dad6` | DAD | 40 行同じ |
 | `test/ldiff.sh --root --net sysctl6` | /proc/sys/net/ipv6/conf | 88 行同じ |
 | `test/ldiff.sh --root --net ndsilence` | 近所さがしのだまる時間と失敗 | 17 行同じ |
+| `test/ldiff.sh --root --net neighq` | 近所さがしの失敗で、待っていたパケットをみな捨てる | 40 行同じ |
 | `test/ldiff.sh --root --net rtnl6` | ip -6 addr と route を足して入れかえて消す、errno、知らせ | 67 行同じ |
 | `test/ldiff.sh --root --net onlink6` | 口だけの道 | 27 行同じ |
 | `test/ldiff.sh recverr6` | エラーの行列 (v6 と v4) | 120 行同じ |

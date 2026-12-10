@@ -149,6 +149,10 @@ pub struct InterfaceInner {
     /// answer with ICMP errors (Linux's neigh_invalidate → error_report)
     #[cfg(feature = "alloc")]
     neighbor_failed: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+    /// aios: addresses whose discovery failed in this round; every packet waiting for them is dropped until the host
+    /// calls `forget_failed_neighbors` (Linux's neigh_invalidate empties the whole arp_queue)
+    #[cfg(feature = "alloc")]
+    failed_neighbors: alloc::vec::Vec<IpAddress>,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -258,6 +262,8 @@ impl Interface {
                 multicast: multicast::State::new(),
                 #[cfg(feature = "alloc")]
                 neighbor_failed: alloc::vec::Vec::new(),
+                #[cfg(feature = "alloc")]
+                failed_neighbors: alloc::vec::Vec::new(),
                 #[cfg(feature = "medium-ieee802154")]
                 sequence_no,
                 #[cfg(feature = "medium-ieee802154")]
@@ -277,6 +283,15 @@ impl Interface {
     #[cfg(feature = "alloc")]
     pub fn take_neighbor_failures(&mut self) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
         core::mem::take(&mut self.inner.neighbor_failed)
+    }
+
+    /// aios: end the round of failed discoveries: the next packet to such an address starts a new discovery (Linux's
+    /// __neigh_event_send on a NUD_FAILED neighbour). Call it after the polls that dropped what was waiting.
+    #[cfg(feature = "alloc")]
+    pub fn forget_failed_neighbors(&mut self) {
+        for addr in core::mem::take(&mut self.inner.failed_neighbors) {
+            self.inner.neighbor_cache.forget_failed(&addr);
+        }
     }
 
     /// Get the socket context.
@@ -973,8 +988,12 @@ impl InterfaceInner {
     fn has_neighbor(&self, addr: &IpAddress) -> bool {
         match self.route(addr, self.now) {
             Some(_routed_addr) => match self.caps.medium {
+                // aios: a failed address wakes the sockets waiting for it, so that they drop their packets too
                 #[cfg(feature = "medium-ethernet")]
-                Medium::Ethernet => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
+                Medium::Ethernet => matches!(
+                    self.neighbor_cache.lookup(&_routed_addr, self.now),
+                    NeighborAnswer::Found(_) | NeighborAnswer::Failed
+                ),
                 #[cfg(feature = "medium-ieee802154")]
                 Medium::Ieee802154 => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
                 #[cfg(feature = "medium-ip")]
@@ -1057,8 +1076,14 @@ impl InterfaceInner {
         match self.neighbor_cache.lookup(&dst_addr, self.now) {
             NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),
             NeighborAnswer::RateLimited => return Err(DispatchError::NeighborPending),
-            // aios: MAX_PROBES requests went unanswered: report it once, and let the next packet start again
+            // aios: MAX_PROBES requests went unanswered: every packet waiting for it fails until the host calls
+            // forget_failed_neighbors, then the next packet starts again
             NeighborAnswer::Failed => {
+                #[cfg(feature = "alloc")]
+                if !self.failed_neighbors.contains(&dst_addr) {
+                    self.failed_neighbors.push(dst_addr);
+                }
+                #[cfg(not(feature = "alloc"))]
                 self.neighbor_cache.forget_failed(&dst_addr);
                 return Err(DispatchError::NeighborFailed);
             }

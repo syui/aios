@@ -15,7 +15,10 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   終わってからさらに 1 秒あけば数えなおす)、`MAX_PROBES` (3) 度答えがなければ `Answer::Failed` と
   `DispatchError::NeighborFailed`。そのパケットは `InterfaceInner::neighbor_failed` にとっておき (16 まで、1232 バイトまで)、
   ソケットの送り出しでは送ったことにして列から外す (もとは列の先にいつまでも残った)。aios は
-  `Interface::take_neighbor_failures` で受けとって ICMP の到達不能を作る。答えが来たら数は消える (`fill`)
+  `Interface::take_neighbor_failures` で受けとって ICMP の到達不能を作る。答えが来たら数は消える (`fill`)。
+  しくじったあて先は `InterfaceInner::failed_neighbors` に入れ、aios が `Interface::forget_failed_neighbors` を呼ぶ
+  まで、それを待つパケットはみな失敗にする (Linux の neigh_invalidate が arp_queue をみな捨てるのと同じ。
+  `has_neighbor` も失敗したあて先で真にして、待っているソケットを起こす)。test/neighq.c
 - `tcp::Socket::forget`: なにも送らずにつながりを捨てる (`reset`)。`abort` と `close` は相手が決まったまま CLOSED に
   するので、SYN-SENT でも RST を送る (Linux は ICMP のエラーで SYN-SENT をやめるとき何も送らない)。test/ndsilence.c
 

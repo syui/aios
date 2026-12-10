@@ -1084,18 +1084,24 @@ pub fn poll() {
     n.dev.flush();
     sync6(n);
     let mut changed = n.iface.poll(now(), &mut n.dev, &mut n.sockets) == smoltcp::iface::PollResult::SocketStateChanged;
-    // 自分あてに出したものを受け取る (ARP の問い合わせ → 答え → パケット、と続くので何回か)
-    for _ in 0..16 {
+    // 自分あてに出したものを受け取る (ARP の問い合わせ → 答え → パケット、と続くので何回か)。近所さがしがしくじった
+    // あて先は、この回のあいだ、それを待っていたパケット (ソケットの列にあるもの。1 回の poll でソケットごとに 1 つ)
+    // をみな捨てる (Linux の neigh_invalidate が arp_queue をみな捨てる)。UDP の列は 16 まで
+    for _ in 0..32 {
         // 近所さがしがしくじって捨てたものには、自分から自分へ「たどりつけない」を (lo の列と、inet.rs のソケットに)
-        for p in n.iface.take_neighbor_failures() {
+        let failures = n.iface.take_neighbor_failures();
+        let failed = !failures.is_empty();
+        for p in failures {
             link_failure(n, &p);
             changed = true;
         }
-        if n.dev.lo.is_empty() {
+        if n.dev.lo.is_empty() && !failed {
             break;
         }
         changed |= n.iface.poll(now(), &mut n.dev, &mut n.sockets) == smoltcp::iface::PollResult::SocketStateChanged;
     }
+    // 次にそのあて先へ送るものは、また問い合わせから (__neigh_event_send の NUD_FAILED)
+    n.iface.forget_failed_neighbors();
     dhcp_event(n);
     sync6(n);
     expire4(n);
