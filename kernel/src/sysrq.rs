@@ -58,7 +58,7 @@ pub fn threads_text() -> alloc::string::String {
             p.nrun,
             core::str::from_utf8(&p.comm[..n]).unwrap_or("?")
         ));
-        // poll / select で眠っているなら、見張っている印 (パイプは pipe:[N] の N と同じ)。* は何でも
+        // poll / select で眠っているなら、見張っている印 (見張るものの場所の下 24 ビット)。* は何でも
         if p.state == proc::State::Sleeping && p.chan == proc::poll_chan() {
             match &p.poll_keys {
                 None => out.push_str("      poll *\n"),

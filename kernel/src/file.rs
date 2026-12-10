@@ -323,6 +323,10 @@ pub trait FileOps: core::any::Any {
     fn splice_to_pipe(&self, _f: &FileRef, _pos: i64, _p: &Rc<PipeCell>, _len: usize, _nonblock: bool) -> Option<Result<usize, i64>> {
         None
     }
+    /// splice でパイプから送る (Linux の splice_to_socket: SPLICE_F_MORE は MSG_MORE)。None なら write と同じ
+    fn splice_from_pipe(&self, _src: &[u8], _nonblock: bool, _more: bool) -> Option<Result<usize, i64>> {
+        None
+    }
 }
 
 /// 装置のノードのあるマウント (FileOps::mount: /dev の下の path)
@@ -1616,11 +1620,11 @@ impl OpenFile {
             Kind::Zero => Stat::dev(vfs::S_IFCHR | 0o666, (1 << 8) | 5),
             Kind::Random => Stat::dev(vfs::S_IFCHR | 0o666, (1 << 8) | 9),
             Kind::Inode(ino, _) => Stat::of_inode(ino),
-            // ino はパイプごとにちがう番号 (/proc/PID/fd の pipe:[N] と同じ)。diff <(a) <(b) などは
-            // dev と ino が同じなら同じファイルとみなす
+            // ino はパイプごとにちがう番号 (/proc/PID/fd の pipe:[N] と同じ。閉じたパイプの番号も使いまわさない)。
+            // diff <(a) <(b) などは dev と ino が同じなら同じファイルとみなす
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
                 use core::sync::atomic::Ordering::Relaxed;
-                Stat { dev: vfs::encode_dev(vfs::PIPE_DEV), ino: Rc::as_ptr(p) as usize as u64 & 0xffffff, uid: p.uid.load(Relaxed), gid: p.gid.load(Relaxed), atime: p.mtime.load(Relaxed), mtime: p.mtime.load(Relaxed), ctime: p.ctime.load(Relaxed), ..Stat::dev(S_IFIFO | p.perm.load(Relaxed), 0) }
+                Stat { dev: vfs::encode_dev(vfs::PIPE_DEV), ino: p.ino, uid: p.uid.load(Relaxed), gid: p.gid.load(Relaxed), atime: p.mtime.load(Relaxed), mtime: p.mtime.load(Relaxed), ctime: p.ctime.load(Relaxed), ..Stat::dev(S_IFIFO | p.perm.load(Relaxed), 0) }
             }
             // pidfd はプロセス (スレッド) ごとの inode (Linux の pidfs: 同じものを指す pidfd は同じ ino。aios の pid は
             // 使いまわさないので番号そのもの)
@@ -1704,7 +1708,7 @@ impl OpenFile {
             // nsfs の口は "uts:[N]" (Linux の ns_dname)
             Kind::Inode(ino, path) if ino.as_any().is::<crate::ns::NsInode>() => path.clone(),
             Kind::Inode(_, path) => alloc::format!("/{}", path),
-            Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => alloc::format!("pipe:[{}]", Rc::as_ptr(p) as usize & 0xffffff),
+            Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => alloc::format!("pipe:[{}]", p.ino),
             Kind::Ops(o) => o.describe(),
             Kind::PidFd(_) => "anon_inode:[pidfd]".into(),
             Kind::SeccompNotify(_) => "anon_inode:seccomp notify".into(),
@@ -2834,7 +2838,12 @@ pub struct PipeCell {
     pub ctime: core::sync::atomic::AtomicU64,
     /// 名前つきのパイプ (FIFO) のもの (sysfile::fifo_pipe)
     pub fifo: core::sync::atomic::AtomicBool,
+    /// fstat の ino と /proc/PID/fd の pipe:[N]。作るたびに 1 つ進め、使いまわさない (Linux の pipefs の get_next_ino)
+    pub ino: u64,
 }
+
+/// 次のパイプの ino
+static PIPE_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 pub struct PipeGuard<'a> {
     g: crate::spinlock::Guard<'a, Pipe>,
@@ -2847,7 +2856,8 @@ impl PipeCell {
         use core::sync::atomic::AtomicU64;
         let c = crate::cred::current();
         let t = crate::timer::coarse_epoch_ns();
-        Self { owner: core::sync::atomic::AtomicUsize::new(0), inner: crate::spinlock::SpinLock::new(p), uid: AtomicU32::new(c.fsuid), gid: AtomicU32::new(c.fsgid), perm: AtomicU32::new(0o600), mtime: AtomicU64::new(t), ctime: AtomicU64::new(t), fifo: core::sync::atomic::AtomicBool::new(false) }
+        let ino = PIPE_INO.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xffff_ffff;
+        Self { owner: core::sync::atomic::AtomicUsize::new(0), inner: crate::spinlock::SpinLock::new(p), uid: AtomicU32::new(c.fsuid), gid: AtomicU32::new(c.fsgid), perm: AtomicU32::new(0o600), mtime: AtomicU64::new(t), ctime: AtomicU64::new(t), fifo: core::sync::atomic::AtomicBool::new(false), ino }
     }
 
     /// 中身が変わった: mtime と ctime をいまに (Linux の pipefs と同じく粗い時計で: 読み書きのたびに時計を読まない)

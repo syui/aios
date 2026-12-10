@@ -430,7 +430,14 @@ struct PageCache {
     /// 中身のブロックに書き出す印をつける。since は列が空でなくなったときの ticks
     written: Vec<Written>,
     written_since: u64,
+    /// read で読んだ穴のページ (ページは持たない: 読めば 0)。Linux は穴も 0 のページとしてページキャッシュに入れる
+    /// ので、RWF_NOWAIT の読みは、一度読んだ穴を EAGAIN にしない。版は vers (穴だけのファイルも vers を持つ)。書いた
+    /// ところ (file_written)、捨てたところ (uncache、file_changed、drop_caches) は外す。pages とかさならない
+    holes: alloc::collections::BTreeSet<FileKey>,
 }
+
+/// holes に入れるのはここまで (ページを持たないので、捨てるのは drop_caches と書いたときだけ)
+const HOLES_MAX: usize = 1 << 16;
 
 /// written の列の 1 つ: (鍵, ページ)
 struct Written(FileKey, *mut u8);
@@ -450,7 +457,7 @@ impl PageCache {
     /// ページを外したあとに: ファイルのページがもうなければ、版も
     // [lockless]
     fn forget_if_empty(&mut self, id: (usize, u64)) {
-        if self.pages.range((id.0, id.1, 0)..=(id.0, id.1, usize::MAX)).next().is_none() {
+        if self.pages.range((id.0, id.1, 0)..=(id.0, id.1, usize::MAX)).next().is_none() && !self.has_holes(id) {
             self.vers.remove(&id);
             self.permits.remove(&id);
         }
@@ -461,8 +468,26 @@ impl PageCache {
     fn remove_file(&mut self, id: (usize, u64), freed: &mut Vec<*mut u8>) {
         // そのファイルのページを木からまとめて抜く (1 つずつ remove すると、大きなファイルで木を何万回もたどる)
         freed.extend(self.pages.extract_if((id.0, id.1, 0)..=(id.0, id.1, usize::MAX), |_, _| true).map(|(_, p)| p.page));
+        self.drop_holes(id, 0, usize::MAX);
         self.vers.remove(&id);
         self.permits.remove(&id);
+    }
+
+    // [lockless]
+    fn has_holes(&self, id: (usize, u64)) -> bool {
+        !self.holes.is_empty() && self.holes.range((id.0, id.1, 0)..=(id.0, id.1, usize::MAX)).next().is_some()
+    }
+
+    /// ファイル id のページ [first, last] の穴の印を外す
+    // [lockless]
+    fn drop_holes(&mut self, id: (usize, u64), first: usize, last: usize) {
+        if self.holes.is_empty() || first > last {
+            return;
+        }
+        let ks: Vec<FileKey> = self.holes.range((id.0, id.1, first)..=(id.0, id.1, last)).copied().collect();
+        for k in ks {
+            self.holes.remove(&k);
+        }
     }
 }
 
@@ -500,7 +525,14 @@ fn heap_crowded() -> bool {
 /// しばらく (priv_max / 8 枚ふえるまで) なめない: 読みこむたびに表をなめると、それだけで重い
 static NEXT_SHRINK: AtomicUsize = AtomicUsize::new(0);
 
-static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache { pages: BTreeMap::new(), vers: BTreeMap::new(), permits: BTreeMap::new(), written: Vec::new(), written_since: 0 });
+static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache {
+    pages: BTreeMap::new(),
+    vers: BTreeMap::new(),
+    permits: BTreeMap::new(),
+    written: Vec::new(),
+    written_since: 0,
+    holes: alloc::collections::BTreeSet::new(),
+});
 
 /// ページキャッシュのページの数 (/proc/meminfo の Cached)
 pub fn cached_pages() -> usize {
@@ -563,6 +595,7 @@ pub fn uncache(ino: &InodeRef, off: usize, len: usize) {
             kalloc::put(p.page);
         }
     }
+    c.drop_holes(id, first, last);
     c.forget_if_empty(id);
     drop(c);
     // 穴の 0 のページも、だれも写していなければ (参照が表だけ)
@@ -891,6 +924,7 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
                     p.synced = false;
                 }
             }
+            c.drop_holes(id, first, last);
             drop(c);
             for (_, p) in pages {
                 kalloc::put(p);
@@ -909,7 +943,9 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
                 p.synced = false;
             }
         }
-        let have = c.pages.range((id.0, id.1, 0)..=(id.0, id.1, usize::MAX)).next().is_some();
+        // 書いたところはもう穴でない (かもしれない)。のこる穴の印も版をいまに (穴だけのファイルも)
+        c.drop_holes(id, first, last);
+        let have = c.pages.range((id.0, id.1, 0)..=(id.0, id.1, usize::MAX)).next().is_some() || c.has_holes(id);
         if have || room {
             c.vers.insert(id, ver);
         }
@@ -925,6 +961,7 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
                 freed.push(page);
                 continue;
             }
+            c.holes.remove(&key);
             if let Some(o) = c.pages.insert(key, PrivPage { page, owned: true, synced: false, written: false }) {
                 freed.push(o.page);
             }
@@ -970,6 +1007,33 @@ fn make_room() -> bool {
     !heap_crowded()
 }
 
+/// read が読んだ穴のページ foff を holes に (版は (mtime, size)。読んでいるあいだにどこかのファイルが変わった
+/// (changes がちがう)、RWF_DONTCACHE、ほかの版のページがあれば、そのファイルの印をみな外してこの版で)
+fn note_hole(ino: &InodeRef, foff: usize, ver: (u64, u64), changes: usize) {
+    if CHANGES.load(Ordering::SeqCst) != changes || crate::proc::dontcache_on() || crate::proc::noio_on() {
+        return;
+    }
+    let key = file_key(ino, foff);
+    let id = (key.0, key.1);
+    let mut freed = Vec::new();
+    {
+        let mut c = PRIV.lock();
+        if c.holes.len() >= HOLES_MAX || c.holes.contains(&key) && c.vers.get(&id) == Some(&ver) {
+            return;
+        }
+        if c.vers.get(&id).is_some_and(|v| *v != ver) {
+            c.remove_file(id, &mut freed);
+        }
+        c.vers.insert(id, ver);
+        if !c.pages.contains_key(&key) {
+            c.holes.insert(key);
+        }
+    }
+    for p in freed {
+        kalloc::put(p);
+    }
+}
+
 /// ページキャッシュを通して読む (大きなロックを持って。ino は page_cacheable なもの)。ふつうのファイルでなければ
 /// そのまま read_at。読んだページは表に残るので、次からは read_fast (ロックなし) で読める
 pub fn read_cached(ino: &InodeRef, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
@@ -988,6 +1052,7 @@ pub fn read_cached(ino: &InodeRef, off: usize, buf: &mut [u8]) -> Result<usize, 
         let pos = off + done;
         let po = pos % PGSIZE;
         let k = (PGSIZE - po).min(n - done);
+        let changes = CHANGES.load(Ordering::SeqCst);
         match file_page_or_hole(ino, pos - po, &crate::vfs::FaultRa::default()) {
             Some(Some(page)) => {
                 unsafe { core::ptr::copy_nonoverlapping(page.add(po), buf[done..].as_mut_ptr(), k) };
@@ -997,6 +1062,7 @@ pub fn read_cached(ino: &InodeRef, off: usize, buf: &mut [u8]) -> Result<usize, 
             // 穴: 0 を写すだけ (写しの表の 0 のページは inode を持つので、read で作ると、だれも写していないのに
             // 残って、消したファイルが片づかない。Linux も穴の read は 0 を写すだけで inode を持たない)
             Some(None) => {
+                note_hole(ino, pos - po, meta_ver(&m), changes);
                 buf[done..done + k].fill(0);
                 done += k;
             }
@@ -1168,9 +1234,13 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa) -> O
     // ファイルシステムがキャッシュにあるブロックだけで読む (read_cached の None。穴もキャッシュになければ EAGAIN: Linux は
     // ページキャッシュにないページを NOWAIT で読まない)
     if crate::proc::noio_on() {
-        let c = shared_file().get(&key)?;
-        kalloc::get(c.page);
-        return Some(Some(c.page));
+        if let Some(c) = shared_file().get(&key) {
+            kalloc::get(c.page);
+            return Some(Some(c.page));
+        }
+        // 前に読んだ穴 (Linux のページキャッシュの 0 のページ)
+        let c = PRIV.lock();
+        return (c.vers.get(&(key.0, key.1)) == Some(&ver) && c.holes.contains(&key)).then_some(None);
     }
     let t0 = crate::timer::uptime_ns();
     struct Miss(u64);
@@ -1250,6 +1320,7 @@ fn keep_page(key: FileKey, ver: (u64, u64), page: *mut u8, owned: bool, exec: bo
             c.remove_file(id, &mut freed);
         }
         c.vers.insert(id, ver);
+        c.holes.remove(&key);
         // ほかが先に入れたものは外す。写しているところは自分の参照を持っている
         if let Some(o) = c.pages.insert(key, PrivPage { page, owned, synced: exec, written: false }) {
             freed.push(o.page);
@@ -1829,6 +1900,12 @@ pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
 /// /proc/sys/vm/drop_caches の 1: shrinker みなに、捨てられるだけ捨ててもらう
 pub fn drop_caches() {
     shrink_all(usize::MAX);
+    let mut c = PRIV.lock();
+    let ids: alloc::collections::BTreeSet<(usize, u64)> = c.holes.iter().map(|k| (k.0, k.1)).collect();
+    c.holes.clear();
+    for id in ids {
+        c.forget_if_empty(id);
+    }
 }
 
 /// 次に回収をはじめるページ表 (順番に回す)

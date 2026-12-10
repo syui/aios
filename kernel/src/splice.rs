@@ -38,6 +38,7 @@ pub fn fast(me: &proc::Proc, a: &[u64; 6]) -> Option<i64> {
 }
 
 const SPLICE_F_NONBLOCK: u64 = 2;
+const SPLICE_F_MORE: u64 = 4;
 /// SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT
 const SPLICE_F_ALL: u64 = 0x0f;
 
@@ -109,7 +110,7 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
             verify_pos(pos, len)?;
             // 中身の前の許し (Linux の do_splice_from の rw_verify_area)
             file::rw_perm(&fo, true, pos as u64, len)?;
-            let n = splice_pipe_to(&a, &fo, pos, len, nb(&fi))?;
+            let n = splice_pipe_to(&a, &fo, pos, len, nb(&fi), flags & SPLICE_F_MORE != 0)?;
             if n > 0 {
                 pos += n as i64;
                 match at_out {
@@ -254,8 +255,8 @@ fn vmsplice_to_user(p: &Rc<PipeCell>, v: &[(usize, usize)], total: usize, nonblo
 /// パイプ a の中身を fo の pos へ len バイトまで書く (Linux の iter_file_splice_write): 中身が来るまで待ち (書き手が
 /// いなければ 0、nonblock は EAGAIN)、パイプにあるだけ (len まで) 書いて、書けた分を読み減らす。ふつうのファイルは
 /// 大きさの上限 (EFBIG) を見てから setuid / setgid を落として書く。/dev/null は捨てるだけ、位置のないもの (端末、
-/// ソケット) はふつうに書く
-fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len: usize, nonblock: bool) -> Result<usize, i64> {
+/// ソケット) はふつうに書く。more (SPLICE_F_MORE) はソケットの MSG_MORE
+fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len: usize, nonblock: bool, more: bool) -> Result<usize, i64> {
     if matches!(fo.borrow().kind, Kind::Null) {
         return Pipe::discard(a, len, nonblock);
     }
@@ -280,9 +281,14 @@ fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len
             w
         }
         None => {
+            // ソケットへは SPLICE_F_MORE を MSG_MORE に (FileOps::splice_from_pipe)。待つかはソケットの O_NONBLOCK
+            // (Linux の splice_to_socket の MSG_DONTWAIT。SPLICE_F_NONBLOCK はパイプを待つときだけ)
+            let ops = ops_of(fo);
+            let onb = fo.borrow().flags & file::O_NONBLOCK != 0;
             let mut done = 0;
             while done < data.len() {
-                match file::write(fo, &data[done..]) {
+                let r = ops.as_ref().and_then(|o| o.splice_from_pipe(&data[done..], onb, more));
+                match r.unwrap_or_else(|| file::write(fo, &data[done..])) {
                     Ok(0) => break,
                     Ok(w) => done += w,
                     Err(e) if done == 0 => {

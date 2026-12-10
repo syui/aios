@@ -4218,7 +4218,8 @@ fn udp6_connect(u: &InetRef, a: &[u8]) -> R {
 }
 
 /// UDP の connect (Linux の inet_dgram_connect と __ip4_datagram_connect): AF_UNSPEC は相手を外す。先に autobind。
-/// 送り元のアドレスが決まっていなければ、みちの送り元に
+/// 送り元のアドレスが決まっていなければ、みちの送り元に。MSG_MORE でためているものは、あて先がこの相手になる
+/// (Linux はためたものの流れ inet->cork.fl を、connect のみちしらべに使って書きかえる)
 fn udp_connect4(u: &InetRef, a: &[u8]) -> R {
     if a.len() < 2 {
         return Err(crate::why::inval());
@@ -4258,6 +4259,10 @@ fn udp_connect4(u: &InetRef, a: &[u8]) -> R {
     }
     if s.rcv_saddr == 0 {
         s.rcv_saddr = src;
+    }
+    if let Some(p) = s.pending.as_mut() {
+        p.1 = daddr;
+        p.2 = port;
     }
     s.state = St::Established;
     Ok(0)
@@ -5299,13 +5304,16 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     if is_broadcast(daddr) && !bcast {
         return Err(-EACCES);
     }
-    // 送る入れ物を取る (Linux の sock_alloc_send_pskb: たまっているエラー、SEND の shutdown)
-    let e = take_err(u);
-    if e != 0 {
-        return Err(e);
-    }
-    if u.borrow().shutdown & SEND != 0 {
-        return Err(-EPIPE);
+    // 送る入れ物を取る (Linux の sock_alloc_send_pskb: たまっているエラー、SEND の shutdown)。ためているものに
+    // つなげるときは見ない (__ip_append_data は 2 つめからを alloc_skb でとる: shutdown のあとも足せて送れる)
+    if pending.is_none() {
+        let e = take_err(u);
+        if e != 0 {
+            return Err(e);
+        }
+        if u.borrow().shutdown & SEND != 0 {
+            return Err(-EPIPE);
+        }
     }
     // __ip_append_data: IP_MTU_DISCOVER が DO・PROBE・INTERFACE なら MTU (自分あては lo の 65536、ほかは eth0 の 1500) に、
     // ほかは断片にしても 65535 に入らなければ EMSGSIZE (IP_RECVERR なら SO_EE_ORIGIN_LOCAL、名前のポートはつないだ相手の)
@@ -8535,6 +8543,11 @@ impl file::FileOps for InetFile {
     }
     fn splice_stream(&self) -> bool {
         true
+    }
+    /// SPLICE_F_MORE は MSG_MORE: TCP は MSS に満たない終わりをためて、UDP は 1 つのデータグラムにためる
+    fn splice_from_pipe(&self, src: &[u8], nonblock: bool, more: bool) -> Option<Result<usize, i64>> {
+        let flags = if more { MSG_MORE } else { 0 };
+        Some(send(&self.0, Src::Kernel(src), src.len(), None, &[], flags, nonblock).map(|n| n as usize))
     }
     fn readv(&self, f: &file::FileRef, iov: &[(usize, usize)], nowait: bool) -> Option<Result<i64, i64>> {
         Some(crate::socket::inet_readv(f, &self.0, iov, nowait))

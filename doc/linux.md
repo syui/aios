@@ -165,7 +165,8 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 ### いまの答え
 
 - 7.4-rc5: CI の 800 case が 0 differ (ただしをしない答えも同じ: のこる 3 つの手本のまちがいはこの 800 case に出ない)
-- 7.4-rc6: ext4 の種 20001〜20300 (op 80)、tmpfs の種 30001〜30300 (op 200)
+- 7.4-rc6: ext4 の種 20001〜20300 (op 80) と 40001〜40300、50001〜50300 (op 200)、tmpfs の種 30001〜30300 と
+  60001〜60300 (op 200)
 - 7.4-rc4: ext4 の種 9001〜9300 (op 100) と 10001〜10600 (op 150)、tmpfs の種 9001〜9300 (op 100) と 10001〜10300 (op 150)
 - 7.2.11 と 7.3: ext4 で 3000 の種 (80 op)、tmpfs で 1000 の種 (80 op)
 
@@ -182,6 +183,7 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - ふつうのファイルの FIONREAD は、終わりより先なら負、int に入らなければ INT_MIN か INT_MAX
 - パイプは 4 KiB の箱 16 こで数え、PIPE_BUF までの write は分けない (test/pipeslots.c)。pipe(2) のパイプは書いても時刻が
   変わらない (名前つきの FIFO は変わる)。tmpfs のディレクトリの大きさは 40 + 名前ごとに 20
+- パイプの ino は使いまわさない (pipefs の get_next_ino と同じ)
 
 ### 読み書きのフラグ (preadv2 / pwritev2、NOWAIT)
 
@@ -189,6 +191,7 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   とパイプと /dev/null などだけ (tmpfs は EOPNOTSUPP)、ATOMIC はできない、DONTCACHE は ext4 だけ、ext4 のバッファ書きは
   NOWAIT ではできない
 - NOWAIT の読みでディスクを待つなら EAGAIN で、読もうとした範囲 (128 KiB まで) をみな読んでおく (未初期化の extent や穴も)
+- 一度読んだ穴はおぼえておき (Linux のページキャッシュの 0 のページ)、あとの NOWAIT の読みは待たない
 - RWF_DONTCACHE は読んだブロックも書いたページも (だれも写していなければ) 残さない。fadvise の DONTNEED は、まるごと入る
   ページだけ外す
 - パイプの readv は取り出す前に入れ物をたしかめる。読み手のいないパイプへの writev は、さわれない入れ物でも EPIPE が先。
@@ -268,8 +271,10 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
   は、つながったところで FIN を送る
 - 「一度つながったか」(えらんだちがい send-notconn) はソケットの印で見る (ESTABLISHED で立て、AF_UNSPEC の connect で下ろす)
 - O_APPEND のソケットや装置へのパイプからの splice は EINVAL (sendfile も)。ふつうのファイルへはえらんだちがい copy-append
+- ソケットへの splice の SPLICE_F_MORE は MSG_MORE、ソケットの O_NONBLOCK は MSG_DONTWAIT (splice_to_socket)
 - UDP: 点数での相手さがし、ICMP の port unreachable (ECONNREFUSED、IP_RECVERR と MSG_ERRQUEUE)、MSG_MORE、truesize、
-  SO_PEEK_OFF、IP_PKTINFO / IP_RECVTOS / IP_RECVTTL
+  SO_PEEK_OFF、IP_PKTINFO / IP_RECVTOS / IP_RECVTTL。MSG_MORE でためているあいだは、shutdown(SHUT_WR) やたまったエラーが
+  あっても足せる (はじめの skb だけ見る)。connect しなおすと、ためているものも新しい相手へ (cork.fl を書きかえる)
 - TCP のソケットの mmap は tcp_mmap と同じ (書く・実行するは EPERM、SIGBUS)
 - ping のソケット (SOCK_DGRAM の ICMP と ICMPv6) はだれでも使える (Linux は ping_group_range。aios は gid を見ない)
 - test/inetsock.c が、プロセスをまたぐところ (待つ accept / read、listen があふれたときのやりなおし、RST、SIGPIPE、
