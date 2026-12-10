@@ -187,14 +187,14 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
   元つき (igmp_marksources) には INCLUDE ならたずねた送り元のうち受けるものだけ、EXCLUDE ならたずねた送り元がみなしぼら
   れていれば答えない。QRV と QQIC を覚え (これからの報告の回数)、8 バイトの IGMPv1 / v2 のルーターがいるあいだは v1 / v2
   の報告と v2 の離れる知らせ (224.0.0.2 へ) で、/proc/net/igmp の Querier と組のタイマーと reporter も。問い合わせは raw
-  の IGMP のソケット (root) で送れて、eth0 が入っている組あてなら自分にも折りかえす (ip_mc_output)。
+  の IGMP のソケット (root) で送れて、eth0 が入っている組あてなら自分にも折りかえす (ip_mc_output: raw のソケットも
+  受ける)。
   eth0 が入っている組あての UDP は、口がその送り元を受けるなら (ip_check_mc_rcu) smoltcp にわたさず、同じポートの
   ソケットのうち、bind した番地とつないだ相手が合い、その組に入っていてその送り元をしぼっていない (入っていなければ
   IP_MULTICAST_ALL の: ip_mc_sf_allow) ものみなに。送るときは
   IP_MULTICAST_TTL (1)、IP_MULTICAST_IF (口と送り元)、IP_MULTICAST_LOOP (口がその組のその送り元を受けるなら自分にも)。
   /proc/net/igmp (igmp_mc_seq_show) は口ごとの組と users、/proc/net/mcfilter (igmp_mcf_seq_show) は口の組の送り元と
-  INCLUDE / EXCLUDE の数。まだ: lo の口へ送るマルチキャスト (折りかえしだけ)、raw の IGMP のソケットが自分の折りかえし
-  を受けること、raw のソケットが受けるときのソケットのしぼり (ip_mc_sf_allow。IPv6 は bind したものの inet6_mc_check)
+  INCLUDE / EXCLUDE の数。まだ: lo の口へ送るマルチキャスト (折りかえしだけ)
 
 確かめかた (`--net` の手本の Linux は ip=dhcp の virtio-net で、aios の VM と同じ 10.0.2.15/24 とゲートウェイ 10.0.2.2):
 
@@ -230,6 +230,15 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   でたらめ (net_hash_mix) でプロトコルをまぜたもので、aios はプロトコルの番号でその順。sockstat の RAW と sockstat6 の
   RAW6 はその数。raw と ping のソケットの inode は AF_UNIX と AF_INET と同じ数え (fstat の st_ino と
   /proc/PID/fd の socket:[N])
+- raw のソケットが受けるもの (raw_v4_match と raw_v6_match: 写しの smoltcp の raw が受けるときに socket.rs の
+  raw_filter を呼ぶ): connect した相手から、bind (connect) した番地あてのもの。組あては、IPv4 は組の送り元のしぼり
+  (ip_mc_sf_allow: 入っていなければ IP_MULTICAST_ALL)、IPv6 は番地を bind したものだけ inet6_mc_check。ICMP6_FILTER も
+  受けるときに見る (あとで変えても、もう受けたものは読める)。組あてに送ったものは IP_MULTICAST_LOOP /
+  IPV6_MULTICAST_LOOP で、口がその組のその送り元を受けるなら (ip_check_mc_rcu。IGMP は入っていれば) eth0 で受けたもの
+  として自分にも (dev_loopback_xmit: PRE_ROUTING と LOCAL_IN を通り、lo の数には入らない)。ff02::1 への echo には自分の
+  link-local から答え (icmpv6_echo_ignore_multicast 0)、IPv4 の組あての echo には答えない
+  (icmp_echo_ignore_broadcasts)。自分の番地へは近所をさがさない (写しの smoltcp。Linux は lo で届ける)。まだ:
+  eth0 が入っている ff02::1 と solicited-node のほかの組あての ICMPv6 を raw のソケットが受けること (smoltcp が捨てる)
 
 ### eth0 の IPv6 (段階 2c)
 
@@ -310,6 +319,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net mldq6` | 問い合わせ (送り元、MLDv1) | 1308 行同じ |
 | `LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root --net hbh6` | IPV6_HOPOPTS と getsockopt | 61 行同じ |
 | `test/ldiff.sh --root --net rawproc` | /proc/net/raw と raw6、sockstat の RAW と RAW6 | 44 行同じ |
+| `test/ldiff.sh --root --net rawloop` | raw のソケットが受けるもの、組あての折りかえし | 39 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

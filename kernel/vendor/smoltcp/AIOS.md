@@ -32,5 +32,11 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
 - raw のソケットの IPv6 の送り出し (`src/socket/raw.rs` の `dispatch`): 次の頭が hop-by-hop で、そのうしろが
   ソケットのプロトコルのものも出す (もとは次の頭がソケットのプロトコルでなければ捨てた)。aios の raw の ICMPv6 の
   IPV6_HOPOPTS (Linux の ipv6_push_nfrag_opts)。test/hbh6.c
+- raw のソケットの受けるもののしぼり (`src/socket/raw.rs` の `set_filter`): 受けるときに aios の関数を呼び、false なら
+  そのソケットには入れない (Linux の raw_v4_match と raw_v6_match、ip_mc_sf_allow、icmpv6_filter)。入れなくても raw の
+  ソケットが受けたことにはなる (プロトコル到達不能を返さない)。test/rawloop.c
+- 自分の番地あて (`src/iface/interface/mod.rs` の `lookup_hardware_addr`): 近所をさがさず、口の MAC へ (aios の
+  net.rs が受け取りの列に折りかえす。Linux は lo で届けるので、近所をさがさない)。もとは自分の番地にも NS と ARP を
+  出し、答えが来るまで ICMP の答えなどを捨てた。test/rawloop.c
 
 smoltcp を上げるときは、新しい版の写しにこれらをあてなおす。

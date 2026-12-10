@@ -88,6 +88,9 @@ pub struct Socket<'a> {
     ip_protocol: IpProtocol,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
+    /// aios: which received packets the socket takes (Linux's raw_v4_match and raw_v6_match): the function
+    /// gets the key, the IP header and the payload, and returns true to take the packet.
+    filter: Option<(fn(u64, &IpRepr, &[u8]) -> bool, u64)>,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -108,6 +111,7 @@ impl<'a> Socket<'a> {
             ip_protocol,
             rx_buffer,
             tx_buffer,
+            filter: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
@@ -337,6 +341,11 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
+    /// aios: set the filter of received packets (see `filter`). `None` takes every packet of the protocol.
+    pub fn set_filter(&mut self, filter: Option<(fn(u64, &IpRepr, &[u8]) -> bool, u64)>) {
+        self.filter = filter;
+    }
+
     pub(crate) fn accepts(&self, ip_repr: &IpRepr) -> bool {
         if ip_repr.version() != self.ip_version {
             return false;
@@ -350,6 +359,12 @@ impl<'a> Socket<'a> {
 
     pub(crate) fn process(&mut self, cx: &mut Context, ip_repr: &IpRepr, payload: &[u8]) {
         debug_assert!(self.accepts(ip_repr));
+        // aios: the packet still counts as handled by a raw socket (Linux's raw_local_deliver)
+        if let Some((f, key)) = self.filter {
+            if !f(key, ip_repr, payload) {
+                return;
+            }
+        }
 
         let header_len = ip_repr.header_len();
         let total_len = header_len + payload.len();

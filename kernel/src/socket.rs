@@ -76,7 +76,7 @@ pub struct Socket {
     /// connect 先
     peer: Option<IpEndpoint>,
     pub nonblock: bool,
-    /// /proc/PID/fd の socket:[N] の N と fstat の st_ino (add_fd で決まる: AF_UNIX と AF_INET と同じ数え)
+    /// /proc/PID/fd の socket:[N] の N と fstat の st_ino (作るときに決まる: AF_UNIX と AF_INET と同じ数え)
     ino: u64,
     /// setsockopt IP_TTL (なければ 64) / IPV6_UNICAST_HOPS
     ttl: Option<u8>,
@@ -103,6 +103,43 @@ pub struct Socket {
 
 /// 作ったソケット (/proc/net/raw と sockstat が数える。作った順)
 static ALL: Bkl<Vec<alloc::rc::Weak<RefCell<Socket>>>> = Bkl::new(Vec::new());
+
+/// raw のソケットの受けるもののしぼり (raw_v4_match と raw_v6_match): smoltcp の raw が受けるときに raw_filter が見る。
+/// ソケットは recv のあいだ借りられているので、ソケットの外に (ino ごと。sync_match が写す)
+struct RawMatch {
+    /// connect した相手と、bind (connect) した自分の番地
+    peer: Option<IpAddress>,
+    local: Option<IpAddress>,
+    mc: Option<InetRef>,
+    filter6: [u32; 8],
+}
+
+static MATCH: Bkl<alloc::collections::BTreeMap<u64, RawMatch>> = Bkl::new(alloc::collections::BTreeMap::new());
+
+/// smoltcp の raw のソケット (key は ino) が受けるか: connect した相手から、bind した番地あてのもの。組あては、IPv4 は
+/// 組の送り元のしぼり (ip_mc_sf_allow)、IPv6 は番地を bind したものだけ inet6_mc_check。ICMPv6 は ICMP6_FILTER も
+/// (icmpv6_filter: type のビットが立っているもの、ICMPv6 の頭の 4 バイトがないものは受けない)
+fn raw_filter(key: u64, ip: &smoltcp::wire::IpRepr, payload: &[u8]) -> bool {
+    let Some(m) = MATCH.get().get(&key) else { return true };
+    let (src, dst) = (ip.src_addr(), ip.dst_addr());
+    if m.peer.is_some_and(|p| p != src) {
+        return false;
+    }
+    match (src, dst) {
+        (IpAddress::Ipv4(s), IpAddress::Ipv4(d)) => {
+            let mc = || crate::inet::mc4_allow(m.mc.as_ref(), d.to_bits(), s.to_bits(), crate::netlink::ETH_INDEX);
+            m.local.is_none_or(|l| l == dst) && (!d.is_multicast() || mc())
+        }
+        (IpAddress::Ipv6(s), IpAddress::Ipv6(d)) => {
+            if payload.len() < 4 || (m.filter6[payload[0] as usize >> 5] >> (payload[0] & 31)) & 1 != 0 {
+                return false;
+            }
+            m.local.is_none_or(|l| l == dst || (d.is_multicast() && crate::inet::mc6_allow(m.mc.as_ref(), d.to_bits(), s.to_bits())))
+        }
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
 
 pub type SockRef = Rc<RefCell<Socket>>;
 
@@ -156,6 +193,7 @@ fn wait(nonblock: bool) -> Result<(), i64> {
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        MATCH.get().remove(&self.ino);
         if let Some(u) = self.mc.take() {
             crate::inet::mc_release(&u);
         }
@@ -181,8 +219,22 @@ fn other_level(raw6: bool, level: u64) -> bool {
 impl Socket {
     /// 組を持つもの (はじめてなら作る)
     fn mc(&mut self) -> crate::inet::InetRef {
+        if let Some(u) = &self.mc {
+            return u.clone();
+        }
         let family = if self.proto == Proto::Raw6 { AF_INET6 } else { AF_INET } as u16;
-        self.mc.get_or_insert_with(|| crate::inet::mc_holder(family)).clone()
+        let u = crate::inet::mc_holder(family);
+        self.mc = Some(u.clone());
+        self.sync_match();
+        u
+    }
+
+    /// raw_filter が見るものを写す (作ったとき、bind、connect、組、ICMP6_FILTER)
+    fn sync_match(&self) {
+        if matches!(self.proto, Proto::Raw | Proto::Raw6) {
+            let m = RawMatch { peer: self.peer.map(|p| p.addr), local: self.local.and_then(|l| l.addr), mc: self.mc.clone(), filter6: self.filter6 };
+            MATCH.get().insert(self.ino, m);
+        }
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i64> {
@@ -211,7 +263,8 @@ impl Socket {
                     wait(nb)?;
                 }
             }
-            // ICMPv6 の頭から。送り元は IPv6 の頭の中 (link-local なら scope は eth0)。ICMP6_FILTER で捨てるものは読みとばす
+            // ICMPv6 の頭から。送り元は IPv6 の頭の中 (link-local なら scope は eth0)。ICMP6_FILTER は受けるときに
+            // (raw_filter)
             Proto::Raw6 => {
                 let h = self.bind_raw()?;
                 loop {
@@ -219,8 +272,7 @@ impl Socket {
                     if s.can_recv() {
                         let mut pkt = vec![0u8; 65536];
                         let k = if peek { s.peek_slice(&mut pkt) } else { s.recv_slice(&mut pkt) }.map_err(|_| crate::why::inval())?;
-                        let blocked = k < 41 || (self.filter6[pkt[40] as usize >> 5] >> (pkt[40] & 31)) & 1 != 0;
-                        if blocked {
+                        if k < 41 {
                             if peek {
                                 let _ = s.recv_slice(&mut pkt);
                             }
@@ -276,10 +328,15 @@ impl Socket {
                 pkt[10..12].copy_from_slice(&sum.to_be_bytes());
                 pkt[20..].copy_from_slice(buf);
                 raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
-                // ip_mc_output: eth0 が入っている組あての IGMP は自分にも
-                let g = u32::from_be_bytes(dst.octets());
-                if mc && self.mc_loop && self.ipproto == 2 && crate::igmp::has(crate::netlink::ETH_INDEX, g) {
-                    crate::igmp::rx(crate::netlink::ETH_INDEX, &pkt);
+                // ip_mc_output: IP_MULTICAST_LOOP で、eth0 がその組のその送り元を受けるなら (IGMP は入っていれば:
+                // ip_check_mc_rcu) 自分にも。IGMP は igmp.rs が読み、raw のソケットは net.rs の mc_loop から
+                let (eth, g) = (crate::netlink::ETH_INDEX, u32::from_be_bytes(dst.octets()));
+                let (igmp, src) = (self.ipproto == 2, u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]));
+                if mc && self.mc_loop && if igmp { crate::igmp::has(eth, g) } else { crate::igmp::accepts(eth, g, src) } {
+                    if igmp {
+                        crate::igmp::rx(eth, &pkt);
+                    }
+                    net::mc_loop(&pkt);
                 }
                 net::poll();
                 Ok(buf.len())
@@ -343,9 +400,11 @@ impl Socket {
                     }
                 }
                 raw_sock(h).send_slice(&pkt).map_err(|_| -EAGAIN)?;
-                // ip6_finish_output2: eth0 がその送り元から受ける組あてのものは自分にも (MLD の問い合わせを読む)
+                // ip6_finish_output2: eth0 がその送り元から受ける組あてのものは自分にも (MLD の問い合わせは mld.rs が
+                // 読み、raw のソケットと echo の答えは net.rs の mc_loop から)
                 if mc && self.mc_loop && crate::mld::accepts(crate::netlink::ETH_INDEX, dst, src) {
                     crate::mld::query(&pkt);
+                    net::mc_loop(&pkt);
                 }
                 net::poll();
                 Ok(buf.len())
@@ -383,7 +442,8 @@ impl Socket {
             (_, 2) => (IpVersion::Ipv4, IpProtocol::Igmp),
             _ => (IpVersion::Ipv4, IpProtocol::Icmp),
         };
-        let sock = raw::Socket::new(ver, proto, raw::PacketBuffer::new(meta(), vec![0; 16 * 1024]), raw::PacketBuffer::new(meta(), vec![0; 16 * 1024]));
+        let mut sock = raw::Socket::new(ver, proto, raw::PacketBuffer::new(meta(), vec![0; 16 * 1024]), raw::PacketBuffer::new(meta(), vec![0; 16 * 1024]));
+        sock.set_filter(Some((raw_filter, self.ino)));
         let h = n()?.sockets.add(sock);
         self.handle = Some(h);
         Ok(h)
@@ -832,8 +892,8 @@ fn sock_args(domain: u64, typ: u64) -> Result<(u64, u64, u64), i64> {
 }
 
 fn add_fd(s: Socket, cloexec: bool) -> R {
+    s.sync_match();
     let rc = Rc::new(RefCell::new(s));
-    rc.borrow_mut().ino = crate::unix::new_ino();
     let all = ALL.get();
     all.retain(|w| w.strong_count() > 0);
     all.push(Rc::downgrade(&rc));
@@ -939,7 +999,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
                 local: None,
                 peer: None,
                 nonblock: flags & SOCK_NONBLOCK != 0,
-                ino: 0,
+                ino: crate::unix::new_ino(),
                 ttl: None,
                 mc_hops: None,
                 mc_loop: true,
@@ -976,7 +1036,7 @@ pub fn socket(domain: u64, typ: u64, protocol: u64) -> R {
             local: None,
             peer: None,
             nonblock: flags & SOCK_NONBLOCK != 0,
-            ino: 0,
+            ino: crate::unix::new_ino(),
             ttl: None,
             mc_hops: None,
             mc_loop: true,
@@ -1047,6 +1107,7 @@ pub fn bind(fd: u64, addr: usize, len: usize) -> R {
             let mut s = s.borrow_mut();
             let a = if ep.addr.is_unspecified() { None } else { Some(ep.addr) };
             s.local = Some(IpListenEndpoint { addr: a, port: ep.port });
+            s.sync_match();
             Ok(0)
         }
     }
@@ -1192,6 +1253,7 @@ pub fn connect(fd: u64, addr: usize, len: usize) -> R {
                 let port = s.local.map_or(0, |l| l.port);
                 s.local = Some(IpListenEndpoint { addr: src, port });
             }
+            s.sync_match();
             match s.proto {
                 Proto::Icmp => s.bind_icmp().map(|_| 0),
                 Proto::Raw | Proto::Raw6 => s.bind_raw().map(|_| 0),
@@ -1838,6 +1900,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
                     *w = u32::from_le_bytes(v[i * 4..i * 4 + 4].try_into().unwrap());
                 }
                 s.borrow_mut().filter6 = f;
+                s.borrow().sync_match();
                 return Ok(0);
             }
             // IPV6_UNICAST_HOPS と IPV6_MULTICAST_HOPS (raw の ICMPv6。-1 は既定)

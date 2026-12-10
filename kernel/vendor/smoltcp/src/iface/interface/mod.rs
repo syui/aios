@@ -1013,6 +1013,13 @@ impl InterfaceInner {
     where
         Tx: TxToken,
     {
+        // aios: an address of the interface itself is reached at the interface's own hardware address, without
+        // discovery (Linux delivers it over lo); the device loops such frames back.
+        #[cfg(feature = "medium-ethernet")]
+        if matches!(self.caps.medium, Medium::Ethernet) && self.has_ip_addr(*dst_addr) {
+            return Ok((self.hardware_addr, tx_token));
+        }
+
         if self.is_broadcast(dst_addr) {
             let hardware_addr = match self.caps.medium {
                 #[cfg(feature = "medium-ethernet")]

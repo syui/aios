@@ -54,6 +54,8 @@ pub fn now() -> Instant {
 pub struct NetDev {
     virtio: VirtioNet,
     lo: VecDeque<Vec<u8>>,
+    /// 組あてに送ったものの折りかえし (mc_loop: eth0 で受けたもの。lo の数には入れない)
+    looped: VecDeque<Vec<u8>>,
     mac: [u8; 6],
     /// eth0 へ出すのを待つフレーム (virtio の送る入れ物は 16 こ: 断片がそれより多いとき。flush で出す)
     txq: VecDeque<Vec<u8>>,
@@ -332,6 +334,9 @@ impl Device for NetDev {
             count(true, true, frame.len());
             return Some((Rx(frame), Tx(self)));
         }
+        if let Some(frame) = self.looped.pop_front() {
+            return Some((Rx(frame), Tx(self)));
+        }
         loop {
             self.flush();
             if self.txq.len() >= TXQ_MAX {
@@ -474,6 +479,29 @@ pub fn raw6_passed(ip: Vec<u8>) {
 pub fn inject6(ip: Vec<u8>) {
     let Some(n) = get() else { return };
     inject_to(n, ip);
+}
+
+/// raw のソケットが組あてに送ったものの折りかえし (IP の頭から。ip_mc_output と ip6_finish_output2 の
+/// dev_loopback_xmit: IP_MULTICAST_LOOP で、eth0 がその組のその送り元を受けるとき)。eth0 で受けたものとして
+/// PRE_ROUTING と LOCAL_IN に通して smoltcp に渡す (raw のソケットが受け、ICMPv6 の echo には答える。IPv4 の組あての
+/// echo には答えない: icmp_echo_ignore_broadcasts)
+pub fn mc_loop(ip: &[u8]) {
+    let Some(n) = get() else { return };
+    let v6 = ip[0] >> 4 == 6;
+    let mut f = Vec::with_capacity(14 + ip.len());
+    // 組の MAC (IPv6 は 33:33 と下の 32 ビット、IPv4 は 01:00:5e と下の 23 ビット)
+    if v6 {
+        f.extend_from_slice(&[0x33, 0x33]);
+        f.extend_from_slice(&ip[36..40]);
+    } else {
+        f.extend_from_slice(&[1, 0, 0x5e, ip[17] & 0x7f, ip[18], ip[19]]);
+    }
+    f.extend_from_slice(&n.dev.mac);
+    f.extend_from_slice(if v6 { &[0x86, 0xdd] } else { &[0x08, 0x00] });
+    f.extend_from_slice(ip);
+    if n.dev.filter_in(&mut f) {
+        n.dev.looped.push_back(f);
+    }
 }
 
 /// inject6 と、IPv4 の ICMP のエラー (受け取りの列と、poll のあとで inet.rs に)
@@ -777,7 +805,8 @@ pub fn init() {
     let Some(virtio) = VirtioNet::probe() else { return };
     let mac = EthernetAddress(virtio.mac);
     let link = virtio.status() & S_LINK_UP != 0;
-    let mut dev = NetDev { mac: virtio.mac, virtio, lo: VecDeque::new(), txq: VecDeque::new(), link, ups: link as u32, downs: 1, mc_sent: None };
+    let mut dev =
+        NetDev { mac: virtio.mac, virtio, lo: VecDeque::new(), looped: VecDeque::new(), txq: VecDeque::new(), link, ups: link as u32, downs: 1, mc_sent: None };
     let mut cfg = Config::new(mac.into());
     cfg.random_seed = crate::rand::u64();
     let mut iface = Interface::new(cfg, &mut dev, now());

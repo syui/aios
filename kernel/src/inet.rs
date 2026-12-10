@@ -514,6 +514,23 @@ pub fn mc_release(u: &InetRef) {
     mc4_close(u);
 }
 
+/// raw のソケットがその組あてのものを受けるか (raw_v4_input の ip_mc_sf_allow: 受けた口で入っている組なら送り元の
+/// しぼり、入っていなければ IP_MULTICAST_ALL。組がまだなければ入っていない)
+pub fn mc4_allow(u: Option<&InetRef>, g: u32, src: u32, ifindex: i32) -> bool {
+    let Some(x) = u.and_then(|u| u.try_borrow().ok()) else { return true };
+    match x.mc4.iter().find(|m| m.g == g && m.dev == ifindex) {
+        None => x.mc_all,
+        Some(Mc4 { sl: None, mode, .. }) => *mode == crate::igmp::EXCLUDE,
+        Some(Mc4 { sl: Some(l), mode, .. }) => l.contains(&src) == (*mode == crate::igmp::INCLUDE),
+    }
+}
+
+/// raw の ICMPv6 のソケットがその組あてのものを受けるか (raw_v6_match の inet6_mc_check: 番地を bind したものだけ)
+pub fn mc6_allow(u: Option<&InetRef>, g: u128, src: u128) -> bool {
+    let Some(x) = u.and_then(|u| u.try_borrow().ok()) else { return true };
+    mc6_check(&x.mc6, x.mc_all6, g, src)
+}
+
 fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef {
     let now = crate::timer::coarse_epoch_ns();
     Rc::new(RefCell::new(Inet {
