@@ -391,6 +391,16 @@ pub fn ready(m: &Mmio) {
     }
 }
 
+/// ドライバが k の装置をはなす (Linux の virtio_dev_remove: ドライバがリセットし、ACKNOWLEDGE だけを立てなおす。決めた
+/// 機能はそのまま)。キューの入れ物は呼ぶ側が、このあと Queue::free で
+pub fn release(k: usize) {
+    if let Some(d) = DEVS.lock().get_mut(k) {
+        d.m.set_status(0);
+        d.m.set_status(STATUS_ACK);
+        d.driver = None;
+    }
+}
+
 #[repr(C)]
 pub struct Desc {
     pub addr: u64,
@@ -459,6 +469,13 @@ impl Queue {
         }
         let (desc, avail, used) = (d as *mut Desc, a as *mut u16, u as *mut u16);
         Some(Queue { idx, notify_at, size, desc, avail, used, last_used: 0, event_idx: m.event_idx, kicked: core::cell::Cell::new(0) })
+    }
+
+    /// 入れ物のページを返す (装置をリセットしたあとで: Linux の vring_del_virtqueue)
+    pub fn free(self) {
+        kalloc::free(self.desc as *mut u8);
+        kalloc::free(self.avail as *mut u8);
+        kalloc::free(self.used as *mut u8);
     }
 
     pub fn desc(&mut self, i: usize) -> &mut Desc {

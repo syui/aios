@@ -46,6 +46,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 const EACCES: i64 = 13;
+const EBUSY: i64 = 16;
 const EOPNOTSUPP: i64 = 95;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 
@@ -281,6 +282,8 @@ enum Node {
     AcpiNs(crate::sysacpi::A),
     /// tty (/sys/class/tty、/sys/devices/virtual/tty、UART の serial-base、/sys/bus/amba: systty.rs が中を決める)
     Tty(crate::systty::T),
+    /// misc の装置 (/sys/class/misc、/sys/devices/virtual/misc、/sys/dev/char の 10:N: sysmisc.rs が中を決める)
+    Misc(crate::sysmisc::T),
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
     Virtual,
     VirtualNet,
@@ -782,8 +785,18 @@ pub fn kstrtobool(b: &[u8]) -> Result<bool, i64> {
     }
 }
 
+/// virtio のドライバの bind と unbind に書く名前 (virtioN。終わりの改行はよい: Linux の sysfs_streq)
+fn virtio_arg(b: &[u8]) -> Option<usize> {
+    let s = core::str::from_utf8(b).ok()?;
+    let n = s.strip_suffix('\n').unwrap_or(s).strip_prefix("virtio")?;
+    if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) || (n.len() > 1 && n.starts_with('0')) {
+        return None;
+    }
+    n.parse().ok()
+}
+
 /// Linux の kstrtoul の base 0 (0x で始まれば 16 進、0 で始まれば 8 進。前の + と終わりの改行はよい)
-fn kstrtoul(b: &[u8]) -> Option<u64> {
+pub fn kstrtoul(b: &[u8]) -> Option<u64> {
     let s = core::str::from_utf8(b).ok()?;
     let s = s.strip_suffix('\n').unwrap_or(s);
     let s = s.strip_prefix('+').unwrap_or(s);
@@ -1124,6 +1137,7 @@ impl SysInode {
             Node::Scsi(n) => crate::sysscsi::ino(n),
             Node::AcpiNs(a) => crate::sysacpi::ino(a),
             Node::Tty(t) => crate::systty::ino(t),
+            Node::Misc(m) => crate::sysmisc::ino(m),
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::Iosched => 0x240,
             Node::IoschedFile(i) => 0x241 + i as u64,
@@ -1232,6 +1246,7 @@ impl SysInode {
             || matches!(self.node, Node::Scsi(n) if crate::sysscsi::is_dir(n))
             || matches!(self.node, Node::AcpiNs(a) if crate::sysacpi::is_dir(a))
             || matches!(self.node, Node::Tty(t) if crate::systty::is_dir(t))
+            || matches!(self.node, Node::Misc(m) if crate::sysmisc::is_dir(m))
     }
 
     /// 親のディレクトリ (/sys は /sys)
@@ -1306,6 +1321,12 @@ impl SysInode {
                 crate::systty::Up::DevChar => Node::DevChar,
                 crate::systty::Up::Platform => Node::Platform,
                 crate::systty::Up::Plat => uart_plat().map_or(Node::Platform, Node::VPlat),
+            },
+            Node::Misc(m) => match crate::sysmisc::parent(m) {
+                crate::sysmisc::Up::T(p) => Node::Misc(p),
+                crate::sysmisc::Up::Class => Node::Class,
+                crate::sysmisc::Up::Virtual => Node::Virtual,
+                crate::sysmisc::Up::DevChar => Node::DevChar,
             },
             Node::Virtual => Node::Devices,
             Node::VirtualNet | Node::VirtualBdi => Node::Virtual,
@@ -1421,6 +1442,9 @@ impl SysInode {
         }
         if let Node::Tty(t) = self.node {
             return crate::systty::link(t);
+        }
+        if let Node::Misc(m) = self.node {
+            return crate::sysmisc::link(m);
         }
         match self.node {
             Node::BusPciLink(i) => return Some(format!("../../../devices/{}", crate::pci::path(i as usize))),
@@ -1786,6 +1810,7 @@ impl Inode for SysInode {
             Node::Scsi(n) => S_IFREG | crate::sysscsi::mode(n),
             Node::AcpiNs(a) => S_IFREG | crate::sysacpi::mode(a),
             Node::Tty(t) => S_IFREG | crate::systty::mode(t),
+            Node::Misc(m) => S_IFREG | crate::sysmisc::mode(m),
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
             Node::BusPciFile(k) => S_IFREG | crate::pci::BUS_FILES[k as usize].1,
@@ -1866,6 +1891,9 @@ impl Inode for SysInode {
         } else if let Node::Tty(t) = self.node {
             v = crate::systty::read(t)?;
             &v[..]
+        } else if let Node::Misc(m) = self.node {
+            v = crate::sysmisc::read(m)?;
+            &v[..]
         } else if let Node::AcpiTable(i) = self.node {
             if !crate::cred::current().capable(crate::cred::CAP_DAC_READ_SEARCH) {
                 return Err(-EACCES);
@@ -1911,6 +1939,7 @@ impl Inode for SysInode {
             Node::Scsi(n) => crate::sysscsi::write(n, b),
             Node::AcpiNs(a) => crate::sysacpi::write(a, b),
             Node::Tty(t) => crate::systty::write(t, b),
+            Node::Misc(m) => crate::sysmisc::write(m, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
             // queue/ のつまみと mq-deadline のつまみを変えるのは、まだ
@@ -1929,6 +1958,26 @@ impl Inode for SysInode {
             // /sys/bus/virtio と /sys/bus/platform の drivers_autoprobe、drivers_probe、uevent と、ドライバの uevent:
             // 受けとるだけ
             Node::BusVirtioFile(_) | Node::BusPlatFile(_) | Node::VirtioDrvFile(_, 1) | Node::PlatDrvFile(_, 1) | Node::BusPciDrvFile(_, 3) => Ok(b.len()),
+            // virtio のドライバをはなす・つかむ (Linux の unbind_store と bind_store: 名前は virtioN。そのドライバの
+            // 装置でなければ ENODEV、ドライバのつかんでいる装置への bind は EBUSY)。できるのは virtio_rng だけ
+            Node::VirtioDrvFile(d, f @ (0 | 2)) => {
+                let (name, unbind) = (VIRTIO_DRIVERS[d as usize].0, f == 2);
+                let k = virtio_arg(b).ok_or(-ENODEV)?;
+                let v = crate::virtio::devices().get(k).copied().ok_or(-ENODEV)?;
+                let ours = if unbind { v.driver } else { crate::virtio::driver_name(v.id) };
+                if ours != Some(name) {
+                    return Err(-ENODEV);
+                }
+                if !unbind && v.driver.is_some() {
+                    return Err(-EBUSY);
+                }
+                match (name, unbind) {
+                    ("virtio_rng", true) => crate::virtio_rng::unbind(k)?,
+                    ("virtio_rng", false) => crate::virtio_rng::bind(k)?,
+                    _ => return Err(-EOPNOTSUPP),
+                }
+                Ok(b.len())
+            }
             // ドライバをつけかえる (bind、unbind、new_id、remove_id) のは、まだできない
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => Err(-EOPNOTSUPP),
             // /sys/bus/pci の uevent と rescan、pci_bus と装置の rescan (たどりなおしても同じものしかない: 受けとるだけ)
@@ -2013,6 +2062,7 @@ impl Inode for SysInode {
                 None if name.starts_with("189:") => Node::Usb(crate::sysusb::dev_chars().into_iter().find(|c| c.0 == name).ok_or(-ENOENT)?.1),
                 None if let Some(c) = crate::sysscsi::dev_chars().into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
                 None if let Some(c) = crate::systty::dev_chars().into_iter().find(|c| c.0 == name) => Node::Tty(c.1),
+                None if let Some(c) = crate::sysmisc::dev_chars().into_iter().find(|c| c.0 == name) => Node::Misc(c.1),
                 None => {
                     let l = chrdevs();
                     let i = l.iter().position(|d| format!("{}:{}", d.major, d.minor) == name).ok_or(-ENOENT)?;
@@ -2044,6 +2094,7 @@ impl Inode for SysInode {
             Node::Bus if name == "scsi" && crate::sysscsi::present() => Node::Scsi(crate::sysscsi::S::Bus),
             Node::Scsi(n) => Node::Scsi(crate::sysscsi::lookup(n, name)?),
             Node::Tty(t) => Node::Tty(crate::systty::lookup(t, name)?),
+            Node::Misc(m) => Node::Misc(crate::sysmisc::lookup(m, name)?),
             Node::Bus if let Some(c) = crate::systty::buses().into_iter().find(|c| c.0 == name) => Node::Tty(c.1),
             Node::Bus if name == "acpi" && crate::sysacpi::present() => Node::AcpiNs(crate::sysacpi::A::Bus),
             Node::AcpiNs(a) => Node::AcpiNs(crate::sysacpi::lookup(a, name)?),
@@ -2304,8 +2355,10 @@ impl Inode for SysInode {
             Node::Virtual if name == "net" => Node::VirtualNet,
             Node::Virtual if name == "bdi" => Node::VirtualBdi,
             Node::Virtual if name == "tty" => Node::Tty(crate::systty::T::Virt),
+            Node::Virtual if name == "misc" => Node::Misc(crate::sysmisc::T::Virt),
             Node::Class if name == "bdi" => Node::ClassBdi,
             Node::Class if name == "tty" => Node::Tty(crate::systty::T::Class),
+            Node::Class if name == "misc" => Node::Misc(crate::sysmisc::T::Class),
             Node::VirtualBdi => Node::Bdi(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
             Node::ClassBdi => Node::ClassBdiLink(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
             Node::Bdi(d) if name == "subsystem" => Node::BdiLink(d),
@@ -2492,6 +2545,7 @@ impl Inode for SysInode {
                 add("bdi".into(), Node::VirtualBdi);
                 add("net".into(), Node::VirtualNet);
                 add("tty".into(), Node::Tty(crate::systty::T::Virt));
+                add("misc".into(), Node::Misc(crate::sysmisc::T::Virt));
             }
             Node::VirtualBdi => {
                 for (name, d) in bdis() {
@@ -2582,6 +2636,7 @@ impl Inode for SysInode {
                 add("net".into(), Node::ClassNet);
                 add("bdi".into(), Node::ClassBdi);
                 add("tty".into(), Node::Tty(crate::systty::T::Class));
+                add("misc".into(), Node::Misc(crate::sysmisc::T::Class));
                 if inps().next().is_some() {
                     add("input".into(), Node::ClassInput);
                 }
@@ -2627,6 +2682,9 @@ impl Inode for SysInode {
                 for (name, t) in crate::systty::dev_chars() {
                     add(name, Node::Tty(t));
                 }
+                for (name, m) in crate::sysmisc::dev_chars() {
+                    add(name, Node::Misc(m));
+                }
             }
             Node::Bus => {
                 if crate::sysacpi::present() {
@@ -2648,6 +2706,11 @@ impl Inode for SysInode {
             Node::Tty(t) => {
                 for (name, c) in crate::systty::children(t) {
                     add(name, Node::Tty(c));
+                }
+            }
+            Node::Misc(m) => {
+                for (name, c) in crate::sysmisc::children(m) {
+                    add(name, Node::Misc(c));
                 }
             }
             Node::Scsi(n) => {

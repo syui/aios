@@ -76,6 +76,16 @@ acpi。
   のレジスタから)。/sys/devices/virtual/tty の console (active)、ptmx、tty と /sys/class/tty、/sys/bus/serial-base、
   /sys/dev/char の 5:N と 204:64、/dev/ttyAMA0 (コンソール)。ACPI (test/acpi-boot.sh) と DTB で手本の Linux と同じ
   (irq は aios の INTID で Linux は virq。of_node、VT の tty0 ...、古い疑似端末と devlink のほか)
+- misc の装置と hw_random (kernel/src/sysmisc.rs と hwrng.rs、Linux の drivers/char/misc.c と
+  drivers/char/hw_random/core.c): fuse (10:229)、hw_random (10:183)、loop-control (10:237) を
+  /sys/devices/virtual/misc/NAME (dev、uevent、subsystem) に置き、/sys/class/misc と /sys/dev/char の 10:N は
+  そこへのリンク。/dev/hwrng (600) はえらんでいる乱数の装置から読む (なければ ENODEV、書くために開くと EINVAL)。
+  hw_random の rng_available、rng_current (none で外す、名前でえらぶ、ないものは ENODEV)、rng_selected、rng_quality
+  (1024 まで)。virtio_rng は virtio_rng.0 として置き、rand の池へもえらんでいるものから入れる (質が 0 なら入れない)。
+  /sys/bus/virtio/drivers/virtio_rng の unbind と bind で、はなしたり (リセットして ACKNOWLEDGE だけ: status 0x1)
+  つかみなおしたりする (ちがう装置は ENODEV、つかんでいる装置への bind は EBUSY)。test/hwrng.c (ldiff --root。手本の
+  Linux は LINUX_QEMU_ARGS='-device virtio-rng-device') で同じ。ちがい: virtio_rng がつかむのは 1 つだけ、Linux の
+  ほかの misc の装置 (cpu_dma_latency ...) はない
 - AML (kernel/src/aml.rs、Linux の ACPICA): DSDT と SSDT の名前空間 (Scope、Device、Name、Method、OperationRegion、
   Field) と、メソッドを動かす小さな実行 (Store、算術とビット、論理、If / Else / While、Return、Notify、メソッドの
   呼び出し、Local と Arg、SystemMemory の Field の読み書き)。Buffer の Field (CreateBitField から CreateQWordField と
@@ -167,8 +177,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、
   report_descriptor、id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と
   /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。features
-  (ドライバが話しあったもの) は輪もネットもディスクも Linux と同じ。まだ: ドライバの bind と unbind (EOPNOTSUPP)、
-  USB の authorized、remove、bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、
+  (ドライバが話しあったもの) は輪もネットもディスクも Linux と同じ。まだ: virtio_rng のほかのドライバの bind と
+  unbind (EOPNOTSUPP)、USB の authorized、remove、bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、
   HID の group はいつも 0001、platform の装置の of_node (/sys/firmware/devicetree がない)、ディスクの mq/、
   bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
   NVMe の admin_timeout、io_timeout、

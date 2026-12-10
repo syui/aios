@@ -1,13 +1,23 @@
 // virtio-rng (QEMU の -device virtio-rng-device): ホストの乱数を rand の池に入れる (rand.rs)。
 // 起こしたときに 64 バイト、あとは rand が 60 秒ごとに取りにくる (set_source)。どちらも返るまで回って待つ
-// (QEMU はすぐ返す。0.1 秒で返らなければ、それからは使わない)。割り込みは使わない
+// (QEMU はすぐ返す。0.1 秒で返らなければ、それからは使わない)。割り込みは使わない。hw_random (hwrng.rs) に
+// virtio_rng.0 として置き、/dev/hwrng からも読む。/sys/bus/virtio/drivers/virtio_rng の unbind と bind で
+// はなしたりつかみなおしたりする (Linux の virtrng_remove と virtrng_probe)。ちがい: つかむのは 1 つだけ
 use crate::memlayout::v2p;
 use crate::spinlock::SpinLock;
 use crate::virtio::{self, Mmio, Queue, DESC_WRITE};
 
 const DEVICE_ENTROPY: u32 = 4;
 
+/// hw_random の名前 (Linux は virtio_rng.N の N を装置ごとに。aios はつかむのが 1 つだけ)
+const NAME: &str = "virtio_rng.0";
+const ENOMEM: i64 = 12;
+const EBUSY: i64 = 16;
+const ENODEV: i64 = 19;
+
 struct Rng {
+    /// virtioN の N
+    k: usize,
     mmio: Mmio,
     q: Queue,
     /// 装置が書くところ
@@ -23,16 +33,54 @@ static RNG: SpinLock<Option<Rng>> = SpinLock::new(None);
 
 /// 見つかったら、64 バイトを rand へ入れて true
 pub fn init() -> bool {
-    let Some((mmio, _)) = virtio::probe(DEVICE_ENTROPY, 0) else { return false };
-    let Some(q) = Queue::new(&mmio, 0, 2) else { return false };
-    virtio::ready(&mmio);
-    *RNG.lock() = Some(Rng { mmio, q, buf: [0; 64], dead: false });
+    if start(0).is_err() {
+        return false;
+    }
     let mut b = [0u8; 64];
     let n = read(&mut b);
     crate::rand::seed("virtio-rng", &b[..n]);
     crate::crypto::wipe(&mut b);
-    crate::rand::set_source(read);
+    crate::rand::set_source(crate::hwrng::fill);
     true
+}
+
+/// 乱数の装置の nth 番目 (0 から) をつかんで hw_random に置く (Linux の virtrng_probe)
+fn start(nth: usize) -> Result<(), i64> {
+    let (mmio, _) = virtio::probe_nth(DEVICE_ENTROPY, 0, nth).ok_or(-ENODEV)?;
+    let q = Queue::new(&mmio, 0, 2).ok_or(-ENOMEM)?;
+    virtio::ready(&mmio);
+    let k = virtio::index_of(mmio.base).unwrap_or(0);
+    *RNG.lock() = Some(Rng { k, mmio, q, buf: [0; 64], dead: false });
+    crate::hwrng::register(NAME, read);
+    Ok(())
+}
+
+/// /sys/bus/virtio/drivers/virtio_rng/unbind (Linux の unbind_store と virtrng_remove: つかんでいなければ ENODEV)
+pub fn unbind(k: usize) -> Result<(), i64> {
+    let r = {
+        let mut g = RNG.lock();
+        if g.as_ref().map(|r| r.k) != Some(k) {
+            return Err(-ENODEV);
+        }
+        g.take()
+    };
+    crate::hwrng::unregister(NAME);
+    virtio::release(k);
+    if let Some(r) = r {
+        r.q.free();
+    }
+    Ok(())
+}
+
+/// /sys/bus/virtio/drivers/virtio_rng/bind (Linux の bind_store: 乱数の装置でなければ ENODEV、もうドライバが
+/// つかんでいれば EBUSY)
+pub fn bind(k: usize) -> Result<(), i64> {
+    let devs = virtio::devices();
+    let d = devs.get(k).filter(|d| d.id == DEVICE_ENTROPY).ok_or(-ENODEV)?;
+    if d.driver.is_some() || RNG.lock().is_some() {
+        return Err(-EBUSY);
+    }
+    start(devs[..k].iter().filter(|d| d.id == DEVICE_ENTROPY).count())
 }
 
 /// out にホストの乱数を (64 バイトまで)。入れたバイト数 (ほかの人が使っているところなら 0)
