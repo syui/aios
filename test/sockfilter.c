@@ -2,8 +2,8 @@
 // SKF_AD_*)、SO_GET_FILTER、SO_DETACH_FILTER、SO_LOCK_FILTER と、動かしたときのふるまい: AF_UNIX の dgram と seqpacket
 // (受ける側のもの。stream は動かさない)、UDP と UDP6 の lo (捨てる、切る (UDP の頭より短くはならない)、IP と MAC の
 // 頭の読み、SKF_AD_*)、NETLINK_ROUTE (答え、ACK、dump、組の知らせ、ほかのソケットから)。TCP につけるのは
-// CAP_NET_ADMIN。SO_ATTACH_REUSEPORT_CBPF / SO_DETACH_REUSEPORT_BPF の確かめと、UDP と UDP6 の SO_REUSEPORT の組から
-// えらぶもの (番号、組より大きい番号、SKF_AD_*、閉じたあとの並び、bind の前につけたもの)
+// CAP_NET_ADMIN。SO_ATTACH_REUSEPORT_CBPF / SO_DETACH_REUSEPORT_BPF の確かめと、UDP と TCP (v4 と v6) の SO_REUSEPORT
+// の組からえらぶもの (番号、組より大きい番号、SKF_AD_*、頭の読み、閉じたあとの並び、bind や listen の前につけたもの)
 // 出すだけのテスト (test/ldiff.sh sockfilter)
 //   aios の中で: ./sockfilter      aarch64-linux-gnu-gcc -O2 -static -o sockfilter test/sockfilter.c
 #define _GNU_SOURCE
@@ -653,7 +653,7 @@ static void nlruns(void) {
     close(b);
 }
 
-// ---- SO_ATTACH_REUSEPORT_CBPF: UDP の SO_REUSEPORT の組からプログラムの答えの番号のものをえらぶ ----
+// ---- SO_ATTACH_REUSEPORT_CBPF: UDP と TCP の SO_REUSEPORT の組からプログラムの答えの番号のものをえらぶ ----
 
 static int rattach(int fd, struct sock_filter *f, int n) {
     struct sock_fprog p = {.len = (unsigned short)n, .filter = f};
@@ -854,6 +854,130 @@ static void rpick(int v6) {
         close(a[i]);
 }
 
+// TCP: port に listen している fds へつないで、どれが受けたか (accept できたもの。名前に hash のあるものは which
+// と同じ)
+static void twhich(const char *what, int *fds, int n, int v6, int port) {
+    int c = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_storage ss = {0};
+    socklen_t sl;
+    if (v6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        a->sin6_family = AF_INET6;
+        a->sin6_addr = in6addr_loopback;
+        a->sin6_port = htons(port);
+        sl = sizeof *a;
+    } else {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        a->sin_family = AF_INET;
+        a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a->sin_port = htons(port);
+        sl = sizeof *a;
+    }
+    int r = connect(c, (struct sockaddr *)&ss, sl) < 0 ? errno : 0;
+    struct pollfd p[8];
+    for (int i = 0; i < n; i++)
+        p[i] = (struct pollfd){.fd = fds[i], .events = POLLIN};
+    poll(p, n, 200);
+    printf("%s %-34s", v6 ? "rpt6" : "rpt ", what);
+    if (r) {
+        printf(" connect %s\n", en(r));
+        close(c);
+        return;
+    }
+    int got = 0, hash = strstr(what, "hash") != NULL;
+    char out[32] = "";
+    for (int i = 0; i < n; i++) {
+        int a = fds[i] >= 0 ? accept(fds[i], NULL, NULL) : -1;
+        if (a >= 0) {
+            snprintf(out + strlen(out), sizeof out - strlen(out), " %d", i);
+            got++;
+            close(a);
+        }
+    }
+    printf(" got by%s\n", got == 0 ? " none" : hash && got == 1 ? " one" : out);
+    close(c);
+}
+
+// TCP の listen しているものの組: listen で組に入り (listen した順)、SYN の TCP の頭のうしろから動かす
+static void tpick(int v6) {
+    int fds[4], ip = v6 ? 40 : 20;
+    for (int i = 0; i < 3; i++)
+        fds[i] = rsock(v6, SOCK_STREAM, 1);
+    int port = rbind(fds[0], v6, 0);
+    rbind(fds[1], v6, port);
+    rbind(fds[2], v6, port);
+    for (int i = 0; i < 3; i++)
+        listen(fds[i], 8);
+    fds[3] = -1;
+    RP(fds[2], RET(0));
+    twhich("ret 0", fds, 3, v6, port);
+    RP(fds[0], RET(1));
+    twhich("ret 1", fds, 3, v6, port);
+    RP(fds[0], RET(2));
+    twhich("ret 2", fds, 3, v6, port);
+    RP(fds[0], RET(3));
+    twhich("ret 3 (hash)", fds, 3, v6, port);
+    // SYN の中身はない
+    RP(fds[0], S(BPF_LD | BPF_W | BPF_LEN, 0), ADD(1), RETA);
+    twhich("len", fds, 3, v6, port);
+    RP(fds[0], LDW(AD(PROTOCOL)), SUB(v6 ? 0x86dc : 0x7ff), RETA);
+    twhich("ad protocol", fds, 3, v6, port);
+    RP(fds[0], LDW(AD(PKTTYPE)), ADD(2), RETA);
+    twhich("ad pkttype", fds, 3, v6, port);
+    RP(fds[0], LDW(AD(IFINDEX)), RETA);
+    twhich("ad ifindex", fds, 3, v6, port);
+    RP(fds[0], LDB(SKF_NET_OFF + (v6 ? 6 : 9)), SUB(5), RETA);
+    twhich("net protocol", fds, 3, v6, port);
+    RP(fds[0], LDH(SKF_NET_OFF + (v6 ? 4 : 2)), SUB(v6 ? 38 : 58), RETA);
+    twhich("net len", fds, 3, v6, port);
+    RP(fds[0], LDB(SKF_NET_OFF + (v6 ? 7 : 8)), SUB(63), RETA);
+    twhich("net ttl", fds, 3, v6, port);
+    RP(fds[0], LDH(SKF_NET_OFF + ip + 2), SUB(port), ADD(2), RETA);
+    twhich("tcp dport", fds, 3, v6, port);
+    RP(fds[0], LDB(SKF_NET_OFF + ip + 12), S(BPF_ALU | BPF_RSH | BPF_K, 4), SUB(9), RETA);
+    twhich("tcp doff", fds, 3, v6, port);
+    RP(fds[0], LDB(SKF_NET_OFF + ip + 13), RETA);
+    twhich("tcp flags", fds, 3, v6, port);
+    RP(fds[0], LDB(SKF_LL_OFF + 13), SUB(v6 ? 0xdc : 0), ADD(v6 ? 0 : 1), RETA);
+    twhich("ll ethertype", fds, 3, v6, port);
+    // 外れたら最後のものがその穴へ
+    close(fds[0]);
+    fds[0] = -1;
+    RP(fds[1], RET(0));
+    twhich("closed 0, ret 0", fds, 3, v6, port);
+    RP(fds[1], RET(1));
+    twhich("closed 0, ret 1", fds, 3, v6, port);
+    RP(fds[1], RET(2));
+    twhich("closed 0, ret 2 (hash)", fds, 3, v6, port);
+    fds[3] = rsock(v6, SOCK_STREAM, 1);
+    rbind(fds[3], v6, port);
+    listen(fds[3], 8);
+    twhich("added 3, ret 2", fds, 4, v6, port);
+    printf("rpt%s detach %s\n", v6 ? "6" : " ", en(opt(fds[3], SO_DETACH_REUSEPORT_BPF, 0)));
+    twhich("detached (hash)", fds, 4, v6, port);
+    for (int i = 0; i < 4; i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+
+    // listen する前につける: 組ができればそのまま、ほかの組に入れば組のもの
+    int a[3];
+    a[0] = rsock(v6, SOCK_STREAM, 1);
+    port = rbind(a[0], v6, 0);
+    RP(a[0], RET(1));
+    listen(a[0], 8);
+    a[1] = rsock(v6, SOCK_STREAM, 1);
+    rbind(a[1], v6, port);
+    listen(a[1], 8);
+    twhich("attached before listen", a, 2, v6, port);
+    a[2] = rsock(v6, SOCK_STREAM, 1);
+    rbind(a[2], v6, port);
+    RP(a[2], RET(2));
+    listen(a[2], 8);
+    twhich("joined, its program dropped", a, 3, v6, port);
+    for (int i = 0; i < 3; i++)
+        close(a[i]);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     checks();
@@ -864,5 +988,7 @@ int main(void) {
     rerrs();
     rpick(0);
     rpick(1);
+    tpick(0);
+    tpick(1);
     return 0;
 }
