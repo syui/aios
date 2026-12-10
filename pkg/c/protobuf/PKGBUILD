@@ -5,7 +5,7 @@
 #   Linux の版でないと「FATAL: kernel too old」で止まる: aios では uname を linux の形にして動かす
 #   (/proc/sys/kernel/uname。aibox --image の中は既定で linux。pkg_test の VM も _uname=linux を見てそうする)
 pkgname=protobuf
-pkgver=36.2
+pkgver=37.0
 pkgrel=1
 pkgdesc='Protocol Buffers compiler (protoc) and well-known type definitions (official static linux-aarch_64 build, for aios)'
 arch=('aarch64')
@@ -14,7 +14,7 @@ license=('BSD-3-Clause')
 _uname=linux
 source=("https://github.com/protocolbuffers/protobuf/releases/download/v$pkgver/protoc-$pkgver-linux-aarch_64.zip"
         "LICENSE-$pkgver::https://raw.githubusercontent.com/protocolbuffers/protobuf/v$pkgver/LICENSE")
-sha256sums=('8b8f18bd2b30346efbc698dd5a73dd7c805f3ef8380f6dfc95c768f3f1852f6a'
+sha256sums=('65c266336ad9eaa4ba9eea385ba33f226286dedb04f299bc428f359bafa78460'
             '6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d')
 
 package() {

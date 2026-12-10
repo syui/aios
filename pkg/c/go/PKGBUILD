@@ -4,7 +4,7 @@
 #   バイナリになる (aios-static で動く)。GOTOOLCHAIN=local (go.mod の toolchain で別の Go を取ってこない) は
 #   /opt/c/go/go.env に。テスト (test/ と testdata) と、arm64 でない .syso は入れない
 pkgname=go
-pkgver=1.27.4
+pkgver=1.27.5
 pkgrel=1
 _latest_url='https://go.dev/dl/?mode=json'
 _latest_regex='"version": "go([0-9]+[.][0-9]+[.][0-9]+)"'
@@ -13,7 +13,7 @@ arch=('aarch64')
 url='https://go.dev'
 license=('BSD-3-Clause')
 source=("https://go.dev/dl/go$pkgver.linux-arm64.tar.gz")
-sha256sums=('3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaaeac92')
+sha256sums=('6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb')
 
 package() {
   install -d "$pkgdir/opt/c" "$pkgdir/opt/c/bin"
