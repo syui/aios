@@ -10,7 +10,7 @@
 #   上流は Cargo.lock を持たない (.gitignore) ので、作るときの最新の版になる
 pkgname=aime
 pkgver=0.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Japanese input method: mozc dictionary lattice checked by the zenz language model, with a Wayland front end'
 arch=('aarch64')
 url='https://git.syui.ai/ai/me'

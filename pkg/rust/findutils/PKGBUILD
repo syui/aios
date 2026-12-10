@@ -4,7 +4,7 @@
 # 終わるか殺されたものがあれば、走っているものを待ってから止める。テスト (tests/test_xargs.rs) も。配布元に出すまで
 pkgname=findutils
 pkgver=0.11.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Rust implementation of GNU findutils: find, xargs (uutils)'
 arch=('aarch64')
 url='https://github.com/uutils/findutils'
@@ -26,6 +26,9 @@ build() {
   cd findutils
   # 配布元の Cargo.lock のうち、直った版が出ているもの (cargo audit): chacha20 (0.10.0 は yanked)
   cargo_update chacha20@0.10.2
+  # serde_json (RUSTSEC-2026-0649 RawValue の検証ぬけ、0650 Value を読むときのスタックあふれ、
+  # 0659 bool のキーのエラーの文が UTF-8 でない): 1.0.157 で直った
+  cargo_update serde_json@1.0.157
   musl_build --bin find --bin xargs
 }
 

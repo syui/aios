@@ -4,7 +4,7 @@
 pkgname=aimg
 epoch=1
 pkgver=0.0.1
-pkgrel=1
+pkgrel=2
 pkgdesc='Convert, resize, crop and rotate images, and render svg (Rust, for aios)'
 arch=('aarch64')
 url='https://git.syui.ai/ai/mg'
@@ -21,6 +21,9 @@ pkgver() {
 build() {
   . "$startdir/../cross.sh"
   cd mg
+  # serde_json (RUSTSEC-2026-0649 RawValue の検証ぬけ、0650 Value を読むときのスタックあふれ、
+  # 0659 bool のキーのエラーの文が UTF-8 でない): 1.0.157 で直った
+  cargo_update serde_json@1.0.157
   musl_build
 }
 
