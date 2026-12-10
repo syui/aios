@@ -1898,6 +1898,17 @@ pub fn getsockopt(fd: u64, level: u64, opt: u64, val: usize, lenp: usize) -> R {
         if len < 0 {
             return Err(crate::why::inval());
         }
+        // SO_GET_FILTER: len と optlen は命令の数 (下の blocks と同じ)
+        if (level, opt) == (SOL_SOCKET, 26) {
+            if len != 0 && (len as usize) < v.len() / 8 {
+                return Err(crate::why::inval());
+            }
+            if len != 0 {
+                pt.copy_out(val, &v).ok_or(-EFAULT)?;
+            }
+            pt.copy_out(lenp, &((v.len() / 8) as u32).to_le_bytes()).ok_or(-EFAULT)?;
+            return Ok(0);
+        }
         let k = (len as usize).min(v.len());
         pt.copy_out(val, &v[..k]).ok_or(-EFAULT)?;
         pt.copy_out(lenp, &(k as u32).to_le_bytes()).ok_or(-EFAULT)?;

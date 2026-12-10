@@ -1,13 +1,15 @@
 // SOL_SOCKET のフィルター (classic BPF): SO_ATTACH_FILTER の確かめ (sock_fprog の長さ、命令、跳び先、M[] の読み書き、
 // SKF_AD_*)、SO_GET_FILTER、SO_DETACH_FILTER、SO_LOCK_FILTER と、動かしたときのふるまい: AF_UNIX の dgram と seqpacket
 // (受ける側のもの。stream は動かさない)、UDP と UDP6 の lo (捨てる、切る (UDP の頭より短くはならない)、IP と MAC の
-// 頭の読み、SKF_AD_*)。TCP につけるのは CAP_NET_ADMIN
+// 頭の読み、SKF_AD_*)、NETLINK_ROUTE (答え、ACK、dump、組の知らせ、ほかのソケットから)。TCP につけるのは CAP_NET_ADMIN
 // 出すだけのテスト (test/ldiff.sh sockfilter)
 //   aios の中で: ./sockfilter      aarch64-linux-gnu-gcc -O2 -static -o sockfilter test/sockfilter.c
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <linux/filter.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdint.h>
@@ -17,6 +19,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#ifndef RTM_DELMULTICAST
+#define RTM_DELMULTICAST 57
+#endif
 #ifndef SO_LOCK_FILTER
 #define SO_LOCK_FILTER 44
 #endif
@@ -474,11 +479,178 @@ static void udpruns(void) {
     close(s);
 }
 
+// ---- netlink (NETLINK_ROUTE): 答え、ACK、dump、組の知らせ、ほかのソケットから ----
+
+static int nlsock(unsigned groups) {
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_ROUTE);
+    struct sockaddr_nl a = {.nl_family = AF_NETLINK, .nl_groups = groups};
+    bind(fd, (struct sockaddr *)&a, sizeof a);
+    return fd;
+}
+
+static unsigned nlport(int fd) {
+    struct sockaddr_nl a;
+    socklen_t l = sizeof a;
+    getsockname(fd, (struct sockaddr *)&a, &l);
+    return a.nl_pid;
+}
+
+// RTM_GETLINK (index の口、dump)
+static int getlink(int fd, int index, int flags) {
+    struct {
+        struct nlmsghdr h;
+        struct ifinfomsg i;
+    } r = {.h = {.nlmsg_len = sizeof r, .nlmsg_type = RTM_GETLINK, .nlmsg_flags = NLM_F_REQUEST | flags, .nlmsg_seq = 1},
+           .i = {.ifi_family = AF_UNSPEC, .ifi_index = index}};
+    return send(fd, &r, sizeof r, 0) < 0 ? -errno : (int)sizeof r;
+}
+
+// 受けたデータグラムをみな出す: 長さ (64 より長ければ big)、型、NLMSG_ERROR ならその番号。dump なら 1 つめだけ
+static void nlshow(const char *what, int fd, int first) {
+    static unsigned char buf[65536];
+    printf("%-30s", what);
+    for (int k = 0;; k++) {
+        ssize_t n = recv(fd, buf, sizeof buf, 0);
+        if (n < 0) {
+            if (k == 0)
+                printf(" %s", en(errno));
+            break;
+        }
+        struct nlmsghdr *h = (struct nlmsghdr *)buf;
+        printf(n > 64 ? " [big" : " [%zd", n);
+        if (n >= 6)
+            printf(" t %d", h->nlmsg_type);
+        if (n >= 20 && h->nlmsg_type == NLMSG_ERROR)
+            printf(" e %d", ((struct nlmsgerr *)NLMSG_DATA(h))->error);
+        printf("]");
+        if (first) {
+            while (recv(fd, buf, sizeof buf, 0) >= 0)
+                ;
+            break;
+        }
+    }
+    printf("\n");
+}
+
+static void nlrun(const char *what, int index, int flags, struct sock_filter *f, int n) {
+    int fd = nlsock(0);
+    int e = n ? attach(fd, f, n) : 0;
+    if (e) {
+        printf("%-30s attach %s\n", what, en(e));
+    } else {
+        int r = getlink(fd, index, flags);
+        if (r < 0)
+            printf("%-30s send %s\n", what, en(-r));
+        else
+            nlshow(what, fd, flags & NLM_F_DUMP);
+    }
+    close(fd);
+}
+#define NL(what, index, flags, ...)                     \
+    do {                                                \
+        struct sock_filter f_[] = {__VA_ARGS__};        \
+        nlrun(what, index, flags, f_, N(f_));           \
+    } while (0)
+
+// RTNLGRP_IPV4_MCADDR (6.14 から) の知らせを待つソケット
+static int mclistener(void) {
+    int fd = nlsock(0), g = 37;
+    setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &g, sizeof g);
+    return fd;
+}
+
+// lo で 239.1.2.3 に入る・出る (RTM_NEWMULTICAST と RTM_DELMULTICAST の知らせ)
+static int mcjoin(int fd, int o) {
+    struct ip_mreqn m = {.imr_multiaddr.s_addr = htonl(0xef010203), .imr_ifindex = 1};
+    return setsockopt(fd, IPPROTO_IP, o, &m, sizeof m) < 0 ? errno : 0;
+}
+
+static void nlruns(void) {
+    nlrun("nl getlink lo, no filter", 1, NLM_F_ACK, NULL, 0);
+    NL("nl getlink lo, ret 0", 1, NLM_F_ACK, RET(0));
+    NL("nl getlink lo, ret -1", 1, NLM_F_ACK, RET(0xffffffff));
+    NL("nl getlink lo, ret 20", 1, NLM_F_ACK, RET(20));
+    NL("nl getlink lo, ret 1", 1, NLM_F_ACK, RET(1));
+    NL("nl getlink lo, no ack, ret 20", 1, 0, RET(20));
+    // nlmsg_type はホストの順 (little endian) なので、ldh は 8 ビットずらしたもの
+    NL("nl drop newlink", 1, NLM_F_ACK, LDH(4), J(BPF_JMP | BPF_JEQ | BPF_K, RTM_NEWLINK << 8, 0, 1), RET(0), RET(0xffff));
+    NL("nl keep newlink", 1, NLM_F_ACK, LDH(4), IS(RTM_NEWLINK << 8));
+    NL("nl keep ack (ldb)", 1, NLM_F_ACK, LDB(4), IS(NLMSG_ERROR));
+    NL("nl ld len", 1, NLM_F_ACK, S(BPF_LD | BPF_W | BPF_LEN, 0), IS(36));
+    NL("nl ldw [16] ack error", 1, NLM_F_ACK, LDW(16), IS(0));
+    NL("nl ifname attr at 32", 1, NLM_F_ACK, S(BPF_LD | BPF_IMM, 32), S(BPF_LDX | BPF_IMM, IFLA_IFNAME), LDW(AD(NLATTR)),
+       IS(32));
+    NL("nl ifname attr past the end", 1, NLM_F_ACK, S(BPF_LD | BPF_IMM, 33), S(BPF_LDX | BPF_IMM, IFLA_IFNAME),
+       LDW(AD(NLATTR)), IS(0));
+    NL("nl ad protocol", 1, NLM_F_ACK, LDW(AD(PROTOCOL)), IS(0));
+    NL("nl ad pkttype", 1, NLM_F_ACK, LDW(AD(PKTTYPE)), IS(0));
+    NL("nl ad ifindex (no dev)", 1, NLM_F_ACK, S(BPF_LD | BPF_IMM, 24), LDW(AD(IFINDEX)), RET(0));
+    NL("nl ad mark", 1, NLM_F_ACK, LDW(AD(MARK)), IS(0));
+    NL("nl getlink 999", 999, 0, S(BPF_LD | BPF_W | BPF_LEN, 0), RETA);
+    NL("nl getlink 999, ret 0", 999, 0, RET(0));
+    NL("nl getlink 999, ret 40", 999, 0, RET(40));
+    NL("nl getlink 999, ret 20", 999, NLM_F_ACK, RET(20));
+    NL("nl dump, ret 0", 0, NLM_F_DUMP, RET(0));
+    NL("nl dump, ret 20", 0, NLM_F_DUMP, RET(20));
+    NL("nl dump, ret -1", 0, NLM_F_DUMP, RET(0xffffffff));
+
+    // SO_GET_FILTER、SO_DETACH_FILTER、SO_LOCK_FILTER
+    int fd = nlsock(0);
+    struct sock_filter two[] = {LDH(4), RETA};
+    printf("nl attach %s\n", en(attach(fd, two, N(two))));
+    get(fd, "nl len 0", 0);
+    get(fd, "nl len 2", 2);
+    printf("nl detach %s\n", en(opt(fd, SO_DETACH_FILTER, 0)));
+    printf("nl detach again %s\n", en(opt(fd, SO_DETACH_FILTER, 0)));
+    printf("nl lock 1 %s\n", en(opt(fd, SO_LOCK_FILTER, 1)));
+    printf("nl attach locked %s\n", en(attach(fd, two, N(two))));
+    nlshow("nl locked none, getlink", fd, 0);
+    getlink(fd, 1, NLM_F_ACK);
+    nlshow("nl locked none, getlink", fd, 0);
+    close(fd);
+
+    // 組 (RTNLGRP_IPV4_MCADDR) の知らせ: RTM_DELMULTICAST だけを受ける、20 バイトに切る
+    int l1 = mclistener(), l2 = mclistener(), l3 = mclistener();
+    struct sock_filter del[] = {LDH(4), IS(RTM_DELMULTICAST << 8)}, cut[] = {RET(20)};
+    attach(l1, del, N(del));
+    attach(l2, cut, N(cut));
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    printf("nl join 239.1.2.3 on lo %s\n", en(mcjoin(fd, IP_ADD_MEMBERSHIP)));
+    printf("nl leave %s\n", en(mcjoin(fd, IP_DROP_MEMBERSHIP)));
+    close(fd);
+    nlshow("nl group, only delmulticast", l1, 0);
+    nlshow("nl group, ret 20", l2, 0);
+    nlshow("nl group, no filter", l3, 0);
+    close(l1);
+    close(l2);
+    close(l3);
+
+    // ほかのソケットから (NETLINK_ROUTE では CAP_NET_ADMIN)
+    int a = nlsock(0), b = nlsock(0);
+    struct sockaddr_nl to = {.nl_family = AF_NETLINK, .nl_pid = nlport(b)};
+    struct nlmsghdr h = {.nlmsg_len = 24, .nlmsg_type = 0x77};
+    unsigned char m[24] = {0};
+    memcpy(m, &h, sizeof h);
+    struct sock_filter four[] = {RET(4)}, none[] = {RET(0)};
+    attach(b, four, 1);
+    char w[64];
+    ssize_t s = sendto(a, m, sizeof m, 0, (struct sockaddr *)&to, sizeof to);
+    snprintf(w, sizeof w, "nl to a socket, ret 4: %s", s < 0 ? en(errno) : "sent");
+    nlshow(w, b, 0);
+    attach(b, none, 1);
+    s = sendto(a, m, sizeof m, 0, (struct sockaddr *)&to, sizeof to);
+    snprintf(w, sizeof w, "nl to a socket, ret 0: %s", s < 0 ? en(errno) : "sent");
+    nlshow(w, b, 0);
+    close(a);
+    close(b);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     checks();
     getdetach();
     unixrun();
     udpruns();
+    nlruns();
     return 0;
 }

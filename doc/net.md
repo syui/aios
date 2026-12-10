@@ -265,9 +265,11 @@ rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合
   bpf_check_classic と同じ (使える命令、0 の割り算と 32 からのシフト、跳び先、M[] を書く前に読まない、SKF_AD_* の番号、
   最後は RET)、TCP につけるのは CAP_NET_ADMIN。SO_GET_FILTER は命令の数で答え、SO_DETACH_FILTER と SO_LOCK_FILTER も。
   動かすのは AF_UNIX の dgram と seqpacket (受ける側のもの: 捨てたら送り手には送れたことにする) と UDP (rcvbuf を
-  見る前、UDP の頭より短くは切らない)。UDP の skb は MAC の頭 (lo は 0 の番地)、IP の頭、UDP の頭で、SKF_NET_OFF と
-  SKF_LL_OFF で読める。SKF_AD_* は protocol、pkttype、ifindex と hatype (lo は 1 と 772)、mark、PAY_OFFSET、NLATTR
-  など。netlink と TCP と raw にはまだ動かさない、SO_ATTACH_REUSEPORT_CBPF もまだ (ENOPROTOOPT)
+  見る前、UDP の頭より短くは切らない) と netlink (受ける行列に入れる前: 答え、ACK、dump、組の知らせ、ほかのソケット
+  からのもの、みな。データは nlmsghdr から、口はない)。UDP の skb は MAC の頭 (lo は 0 の番地)、IP の頭、UDP の頭で、
+  SKF_NET_OFF と SKF_LL_OFF で読める。SKF_AD_* は protocol、pkttype、ifindex と hatype (lo は 1 と 772、口がなければ
+  そこで A を返す)、mark、PAY_OFFSET、NLATTR など。TCP と raw にはまだ動かさない、SO_ATTACH_REUSEPORT_CBPF もまだ
+  (ENOPROTOOPT)
 
 ### eth0 の IPv6 (段階 2c)
 
@@ -356,7 +358,7 @@ kernel/src/addrconf.rs (Linux の addrconf.c と ndisc.c の RA のところ)。
 | `test/ldiff.sh --root --net bindif` | SO_BINDTODEVICE、*_UNICAST_IF、口でしぼる受けと送り | 164 行同じ |
 | `test/ldiff.sh [--root] sockopt` | SOL_SOCKET の 1〜90 (TCP、UDP、v6、AF_UNIX の stream と dgram) | 546 行同じ |
 | `test/ldiff.sh [--root] sockcmsg` | 受ける時刻、mark、priority、送る付帯データ、SO_INQ | 103 行 (root 106) 同じ |
-| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP で動かす | 211 行同じ |
+| `test/ldiff.sh [--root] sockfilter` | ATTACH の確かめ、GET / DETACH / LOCK、AF_UNIX と UDP と netlink で動かす | 251 行同じ |
 | `test/ldiff.sh --root --net temp6` | 一時アドレス | 83 行同じ |
 | `test/ldiff.sh --root --net frag6` | 断片 (eth0 の tx_packets と tx_bytes で数える) | 160 行同じ |
 

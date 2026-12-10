@@ -111,10 +111,13 @@ const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
 const SO_PASSCRED: u64 = 16;
+const SO_ATTACH_FILTER: u64 = 26;
+const SO_DETACH_FILTER: u64 = 27;
 const SO_SNDBUFFORCE: u64 = 32;
 const SO_RCVBUFFORCE: u64 = 33;
 const SO_PROTOCOL: u64 = 38;
 const SO_DOMAIN: u64 = 39;
+const SO_LOCK_FILTER: u64 = 44;
 const NETLINK_ADD_MEMBERSHIP: u64 = 1;
 const NETLINK_DROP_MEMBERSHIP: u64 = 2;
 const NETLINK_PKTINFO: u64 = 3;
@@ -160,6 +163,9 @@ pub struct Netlink {
     /// 作ったときの NET (0 ははじめのもの)。カーネルからの組への知らせ (口・番地・道の変わり、conntrack) は、はじめの
     /// NET のことなので、ほかの NET のソケットには送らない (Linux の netlink は NET ごと)
     net: u64,
+    /// SO_ATTACH_FILTER のフィルター (sockfilter.rs) と SO_LOCK_FILTER
+    filter: Option<alloc::sync::Arc<crate::sockfilter::Prog>>,
+    filter_locked: bool,
 }
 
 pub type NetlinkRef = Rc<RefCell<Netlink>>;
@@ -412,8 +418,16 @@ pub fn unicast(protocol: u32, portid: u32, msg: Vec<u8>) -> bool {
 }
 
 /// 受ける行列に入れて起こす (読んで待つ人と、poll / epoll で待つ人。入れ物があふれたら捨てる: Linux は ENOBUFS を
-/// 次に返す)。group は multicast の組のビット (recvmsg の nl_groups)
-pub fn deliver(n: &NetlinkRef, from: u32, group: u32, d: Vec<u8>) {
+/// 次に返す)。group は multicast の組のビット (recvmsg の nl_groups)。先にフィルター (netlink_unicast、
+/// do_one_broadcast、netlink_dump の sk_filter: 答え、ACK、dump、組の知らせ、ほかのソケットからのもの、みな) で
+/// 捨てるか切る
+pub fn deliver(n: &NetlinkRef, from: u32, group: u32, mut d: Vec<u8>) {
+    let f = n.borrow().filter.clone();
+    match f.map(|f| crate::sockfilter::trim(&f, &crate::sockfilter::Skb::plain(&d), 1)) {
+        Some(None) => return,
+        Some(Some(k)) => d.truncate(k),
+        None => {}
+    }
     {
         let mut s = n.borrow_mut();
         let used: usize = s.rq.iter().map(|x| x.2.len()).sum();
@@ -511,12 +525,28 @@ pub fn setsockopt(n: &NetlinkRef, level: u64, opt: u64, val: &[u8]) -> R {
     match level {
         SOL_SOCKET => {
             let v = int()? as i32;
+            // SO_ATTACH_FILTER (struct sock_fprog の 16 バイト、止めてあれば EPERM、あとは sockfilter.rs の確かめ)、
+            // SO_DETACH_FILTER (止めてあれば EPERM、なければ ENOENT)、SO_LOCK_FILTER (止めたら外せない)
+            let locked = n.borrow().filter_locked;
+            match opt {
+                SO_ATTACH_FILTER if val.len() != 16 => return Err(crate::why::inval()),
+                SO_ATTACH_FILTER | SO_DETACH_FILTER if locked => return Err(-EPERM),
+                SO_LOCK_FILTER if locked && v == 0 => return Err(-EPERM),
+                SO_ATTACH_FILTER => {
+                    let p = crate::sockfilter::load(val)?;
+                    n.borrow_mut().filter = Some(p);
+                    return Ok(0);
+                }
+                SO_DETACH_FILTER => return n.borrow_mut().filter.take().map(|_| 0).ok_or(-ENOENT),
+                _ => {}
+            }
             let mut s = n.borrow_mut();
             // Linux の sock_setsockopt: 2 倍にして、最小 (SOCK_MIN_RCVBUF 2304、SOCK_MIN_SNDBUF 4608) より小さくしない
             match opt {
                 SO_RCVBUF | SO_RCVBUFFORCE => s.rcvbuf = ((v.max(0) as usize).min(BUF_DEFAULT) * 2).max(2304),
                 SO_SNDBUF | SO_SNDBUFFORCE => s.sndbuf = ((v.max(0) as usize).min(BUF_DEFAULT) * 2).max(4608),
                 SO_PASSCRED => s.passcred = v != 0,
+                SO_LOCK_FILTER => s.filter_locked = v != 0,
                 _ => return Err(-ENOPROTOOPT),
             }
             Ok(0)
@@ -579,6 +609,9 @@ pub fn getsockopt(n: &NetlinkRef, level: u64, opt: u64) -> Result<Vec<u8>, i64> 
         (SOL_SOCKET, SO_RCVBUF) => Ok(int(s.rcvbuf as u32)),
         (SOL_SOCKET, SO_SNDBUF) => Ok(int(s.sndbuf as u32)),
         (SOL_SOCKET, SO_PASSCRED) => Ok(int(s.passcred as u32)),
+        // SO_GET_FILTER: つけた命令のまま (len と optlen は命令の数なので、socket.rs の getsockopt が見る)
+        (SOL_SOCKET, SO_ATTACH_FILTER) => Ok(s.filter.as_ref().map_or(Vec::new(), |p| p.orig_insns())),
+        (SOL_SOCKET, SO_LOCK_FILTER) => Ok(int(s.filter_locked as u32)),
         (SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) => Ok((s.groups as u32).to_le_bytes().to_vec()),
         (SOL_NETLINK, NETLINK_PKTINFO | NETLINK_BROADCAST_ERROR | NETLINK_NO_ENOBUFS | NETLINK_LISTEN_ALL_NSID | NETLINK_CAP_ACK | NETLINK_EXT_ACK | NETLINK_GET_STRICT_CHK) => Ok(int((s.opts >> opt) & 1)),
         (SOL_SOCKET | SOL_NETLINK, _) => Err(-ENOPROTOOPT),
