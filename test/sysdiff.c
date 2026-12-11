@@ -2984,8 +2984,14 @@ static void sockexec(int i, const struct op *o, int fd) {
         sayuaddr(o->x, o->y);
         say(")");
         r = syscall(o->kind == BIND ? SYS_bind : SYS_connect, fd, &a, l);
+        int ce = errno;
         ret(r);
         if (o->kind == CONNECT && r == 0 && ((struct sockaddr *)&a)->sa_family == AF_UNSPEC)
+            tcp_disconnected(fd);
+        // つなぎかけのまま閉じた (RST など) TCP の connect は、そのエラーを返して tcp_disconnect を通る (Linux の
+        // __inet_stream_connect の sock_error)。AF_UNSPEC で切ったのと同じく、一度つないだ印を外す (aios も同じ)
+        if (o->kind == CONNECT && r < 0 &&
+            (ce == ECONNREFUSED || ce == ECONNRESET || ce == EPIPE || ce == ETIMEDOUT || ce == ECONNABORTED || ce == EHOSTUNREACH || ce == ENETUNREACH))
             tcp_disconnected(fd);
         // linuxbug udp-cork-dst: つなぐと cork の流れは新しい相手に (Linux の ip4_datagram_connect)
         if (o->kind == CONNECT && r == 0) {
@@ -3263,6 +3269,16 @@ static void udp_cork_after(int fd, const struct op *o, long r, int e) {
                 u->dst.sin_addr.s_addr = htonl(0x7f000001);
         }
     }
+}
+
+// linuxbug tmpfs-extend: ファイルの off のページがあるか (tmpfs の SEEK_DATA はページのあるところ)。なければ終わりの
+// 先に書いたものはなく、0 を書くとページができて穴がうまる (位置はもどす)
+static int page_present(int fd, long long off) {
+    off_t pos = lseek(fd, 0, SEEK_CUR), p = (off_t)(off & ~4095LL);
+    off_t d = lseek(fd, p, SEEK_DATA);
+    if (pos >= 0)
+        lseek(fd, pos, SEEK_SET);
+    return d == p;
 }
 
 static void exec(int i, const struct op *o) {
@@ -4411,7 +4427,7 @@ static void exec(int i, const struct op *o) {
                 gend = wstart;
             if (gend > end0) {
                 say(" [linuxbug tmpfs-extend]");
-                if (!on_aios && !raw) {
+                if (!on_aios && !raw && page_present(xfd, end0)) {
                     static const unsigned char zeros[4096];
                     // 伸ばせた fd は書ける (O_APPEND は外して書き、もどす)
                     int fl = (int)syscall(SYS_fcntl, xfd, F_GETFL);
