@@ -607,11 +607,13 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
                     }
                     n
                 }
-                // 端末、ソケット、/dev/null など: ふつうに書く
+                // 端末、ソケット、/dev/null など: ふつうに書く。1 回に書くのは Linux の do_splice_direct の内側のパイプ
+                // (16 ページ) に読めるだけ: 読みはじめのページの中の位置から 16 ページめの終わりまで (SEQPACKET の
+                // ソケットでは 1 回が 1 つのメッセージなので、送れる数が同じになる)
                 None => {
                     let mut done = 0;
                     while done < count {
-                        let mut tmp = uninit((count - done).min(CHUNK))?;
+                        let mut tmp = uninit((count - done).min(CHUNK - (pos as usize + done) % PGSIZE))?;
                         let r = read_inode_at(&ii, pos as usize + done, &mut tmp);
                         let k = match r {
                             Ok(0) => break,

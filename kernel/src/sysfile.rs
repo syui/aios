@@ -1980,30 +1980,37 @@ pub fn mkdirat(dirfd: i64, pathp: usize, mode: u64) -> R {
 }
 
 pub fn mknodat(dirfd: i64, pathp: usize, mode: u64, dev: u64) -> R {
+    // Linux の mknodat は mode が umode_t (16 ビット)、dev が unsigned int。種類は名前をたどる前に見る (may_mknod:
+    // ディレクトリは EPERM、知らない種類は EINVAL)。dev は new_decode_dev (minor の上は 20 ビットめから)
+    let (mode, dev) = (mode as u16 as u32, dev as u32);
+    let (major, minor) = ((dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & 0xfff00));
+    let node = match mode & S_IFMT {
+        vfs::S_IFIFO => NewNode::Fifo,
+        vfs::S_IFSOCK => NewNode::Sock,
+        vfs::S_IFCHR => NewNode::Dev(major, minor),
+        vfs::S_IFBLK => NewNode::Blk(major, minor),
+        0 | vfs::S_IFREG => NewNode::File,
+        vfs::S_IFDIR => return Err(-cred::EPERM),
+        _ => return Err(crate::why::inval()),
+    };
     let path = user_str(pathp)?;
     let p = last_at(dirfd, &path)?;
     // あれば landlock より先に EEXIST (Linux と同じ)
     new_name(&p)?;
     let (parent, name, full) = (p.dir, p.name, p.full);
     vfs::check_writable(&full)?;
-    let mode = mode as u32;
-    crate::security::path_mknod(&full, mode, dev)?;
-    let node = match mode & S_IFMT {
-        vfs::S_IFIFO => NewNode::Fifo,
-        vfs::S_IFCHR => NewNode::Dev((dev >> 8) as u32 & 0xfff, (dev & 0xff) as u32),
-        vfs::S_IFBLK => NewNode::Blk((dev >> 8) as u32 & 0xfff, (dev & 0xff) as u32),
-        0 | vfs::S_IFREG => NewNode::File,
-        _ => return Err(crate::why::inval()),
-    };
+    crate::security::path_mknod(&full, mode, dev as u64)?;
     let c = cred::current();
-    if matches!(node, NewNode::Dev(..) | NewNode::Blk(..)) && !c.capable(cred::CAP_MKNOD) {
-        return Err(-cred::EPERM);
-    }
     // Linux と同じく、あれば書けなくても EEXIST (mkdir -p や create_dir_all がそれで「ある」とわかる)
     if parent.lookup(&name).is_ok() {
         return Err(-EEXIST);
     }
     parent_writable(&c, &parent)?;
+    // 装置は CAP_MKNOD (vfs_mknod: 書けるかのあと)。文字の装置の 0:0 は overlayfs の whiteout で、だれでも作れる
+    let whiteout = mode & S_IFMT == vfs::S_IFCHR && dev == 0;
+    if matches!(node, NewNode::Dev(..) | NewNode::Blk(..)) && !whiteout && !c.capable(cred::CAP_MKNOD) {
+        return Err(-cred::EPERM);
+    }
     break_deleg(&parent)?;
     let ino = parent.create(&name, mode & 0o7777 & !umask(), node)?;
     own_new(&c, &parent, &ino)?;

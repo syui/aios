@@ -560,10 +560,10 @@ enum {
     OPEN, OPENAT2, CLOSE, WRITE, PWRITE, READ, PREAD, LSEEK, FTRUNCATE, TRUNCATE, FSTAT, STAT, MKDIR, UNLINK, RMDIR,
     RENAME, LINK, SYMLINK, READLINK, CHMOD, FCHMOD, ACCESS, GETDENTS, DUP, DUP3, FCNTL, PIPE, FSYNC,
     CHOWN, FCHOWN, UTIMENS, UMASK, FALLOC, COPYRANGE, SENDFILE, STATX, SPLICE, TEE, READV, WRITEV, PREADV2, PWRITEV2, MMAP, MUNMAP, MSYNC, MREAD, MWRITE, FLOCK, RLOCK, FORK, KILL, WAIT, CHLDACT, SETPGID, GETPGID,
-    FTHREAD, FUTEX, SOCKET, SOCKPAIR, BIND, LISTEN, CONNECT, ACCEPT, SEND, RECV, SHUTDOWN, SOCKOPT, SOCKNAME, POLL, XATTR, NKIND};
+    FTHREAD, FUTEX, SOCKET, SOCKPAIR, BIND, LISTEN, CONNECT, ACCEPT, SEND, RECV, SHUTDOWN, SOCKOPT, SOCKNAME, POLL, XATTR, MKNOD, NKIND};
 static const unsigned weight[NKIND] = {14, 2, 5, 8, 4, 6, 3, 4, 3, 2, 4, 7, 6, 4, 3, 7, 4, 5, 3, 3, 2, 3, 4, 2, 2, 4, 4, 1,
                                        3, 2, 4, 1, 3, 3, 2, 3, 4, 2, 3, 3, 3, 3, 4, 1, 2, 4, 4, 5, 8, 4, 5, 5, 1, 2, 2,
-                                       1, 1, 2, 3, 2, 1, 2, 1, 4, 4, 1, 2, 1, 2, 4};
+                                       1, 1, 2, 3, 2, 1, 2, 1, 4, 4, 1, 2, 1, 2, 4, 3};
 // ソケットの case (case の 4 割): ソケットの op をこれだけ多く (つないで、送って、受けるところまで届くように)
 #define SOCKFOCUS 6
 // futex の case (のこりの 2 割): スレッドと futex の op をこれだけ多く
@@ -596,6 +596,16 @@ static const int xflv[] = {0, XATTR_CREATE, XATTR_REPLACE, XATTR_CREATE | XATTR_
 static const char *const xfln[] = {"0", "XATTR_CREATE", "XATTR_REPLACE", "XATTR_CREATE|XATTR_REPLACE", "4"};
 static const unsigned xflw[5] = {6, 3, 3, 1, 1};
 static int xfocus;
+// mknodat: 種類 (x: FIFO、ソケット、ふつうのファイル (S_IFREG と 0)、文字の装置 (dev 0 は whiteout で CAP_MKNOD は
+// 要らない)、ブロックの装置、ディレクトリ (EPERM)、ない種類 (EINVAL))、dev (y: 0、1:3、上の 32 ビットだけ (Linux は
+// unsigned int なので 0 になる)、7:0)
+static const unsigned mkv[] = {S_IFIFO, S_IFSOCK, S_IFREG, 0, S_IFCHR, S_IFBLK, S_IFDIR, 0110000, S_IFMT};
+static const char *const mkn[] = {"S_IFIFO", "S_IFSOCK", "S_IFREG", "0", "S_IFCHR", "S_IFBLK", "S_IFDIR", "0110000", "S_IFMT"};
+static const unsigned mkw[9] = {10, 4, 2, 1, 4, 1, 1, 1, 1};
+static const char mkt[] = {'p', 's', 'f', 'f', 'c', 0, 0, 0, 0};
+static const unsigned long long mkdev[] = {0, 0x103, 1ull << 32, 0x700};
+static const char *const mkdn[] = {"0", "1:3", "1<<32", "7:0"};
+static const unsigned mkdw[4] = {6, 2, 1, 1};
 
 static const char *names[] = {"a", "b", "c", "d"};
 
@@ -1317,7 +1327,7 @@ static void gen(uint64_t seed, int n) {
         if (nref == 0 && o->kind != OPENAT2 && o->kind != TRUNCATE && o->kind != STAT && o->kind != MKDIR && o->kind != UNLINK && o->kind != RMDIR &&
             o->kind != RENAME && o->kind != LINK && o->kind != SYMLINK && o->kind != READLINK && o->kind != CHMOD && o->kind != ACCESS &&
             o->kind != CHOWN && o->kind != UTIMENS && o->kind != UMASK && o->kind != STATX && o->kind != SOCKET && o->kind != SOCKPAIR &&
-            o->kind != FTHREAD && o->kind != FUTEX && o->kind != XATTR)
+            o->kind != FTHREAD && o->kind != FUTEX && o->kind != XATTR && o->kind != MKNOD)
             o->kind = o->kind >= SOCKET && o->kind < POLL ? (chance(60) ? SOCKPAIR : SOCKET) : chance(80) ? OPEN : PIPE;
         // splice と tee はパイプがないとたいてい EINVAL なので、まだなければたいていパイプを作る
         if ((o->kind == SPLICE || o->kind == TEE) && chance(70)) {
@@ -1369,6 +1379,9 @@ static void gen(uint64_t seed, int n) {
                 o->acc = 0;
                 o->of &= ~(B_CREAT | (1u << 2));
             }
+            // FIFO はたいてい読み書きで (O_RDONLY と O_WRONLY は相手がいなければ ENXIO か、読んでも 0)
+            if (k == 'p' && chance(50))
+                o->acc = 2;
             o->mode = (o->of & (B_CREAT | B_TMPFILE)) || chance(10) ? modes[pick(NMODES)] : 0;
             if (o->kind == OPENAT2)
                 for (int b = 0; b < 5; b++)
@@ -1441,6 +1454,15 @@ static void gen(uint64_t seed, int n) {
             genpath(o->p1, 0);
             o->mode = modes[pick(NMODES)];
             know(o->p1, 'd');
+            break;
+        case MKNOD:
+            o->d1 = gendir();
+            genpath(o->p1, 0);
+            o->x = (int)pickw(mkw, 9);
+            o->y = (int)pickw(mkdw, 4);
+            o->mode = modes[pick(NMODES)];
+            if (mkt[o->x])
+                know(o->p1, mkt[o->x]);
             break;
         case UNLINK:
         case RMDIR:
@@ -2208,6 +2230,15 @@ static void sayof(const struct op *o) {
             say("|%s", ofn[b]);
 }
 
+// FIFO を開くときは O_NONBLOCK をつける (1 つのプロセスの中では、相手を待つ open と空の FIFO の read が止まる。
+// F_SETFL も O_NONBLOCK を消さない)。O_PATH は開くだけなのでそのまま。そこが FIFO かは両方で同じに見る
+static void fifo_nonblock(struct op *t) {
+    struct stat st;
+    int nofollow = (t->of & (1u << 5)) ? AT_SYMLINK_NOFOLLOW : 0;
+    if (!(t->of & (1u << 8)) && fstatat(fdof(t->d1), t->p1, &st, nofollow) == 0 && S_ISFIFO(st.st_mode))
+        t->of |= 1u << 7;
+}
+
 // F_GETFL の答えを名前に (O_SYNC は O_DSYNC をふくむので先に)
 static void sayfl(int f) {
     static const struct {
@@ -2654,9 +2685,12 @@ static struct {
 static int nspliced;
 
 static int pipe_key(int fd, ino_t *ino, int *mode) {
-    struct stat st;
+    struct stat st, cw;
     int fl = (int)syscall(SYS_fcntl, fd, F_GETFL);
     if (fl < 0 || fstat(fd, &st) != 0 || !S_ISFIFO(st.st_mode))
+        return 0;
+    // 名前のある FIFO (case の場所の fs にある) は、Linux でもはじめから FMODE_NOWAIT がない (pipe2 のものだけ)
+    if (stat(".", &cw) == 0 && cw.st_dev == st.st_dev)
         return 0;
     *ino = st.st_ino;
     *mode = fl & O_ACCMODE;
@@ -3406,30 +3440,35 @@ static void exec(int i, const struct op *o) {
         if (o->kind == BIND || o->kind == LISTEN || o->kind == CONNECT || o->kind == SEND)
             noteport(i, fd);
         break;
-    case OPEN:
+    case OPEN: {
+        struct op t = *o;
+        fifo_nonblock(&t);
         say("openat(");
         saydir(o->d1);
         say(", ");
         sayq(o->p1);
         say(", ");
-        sayof(o);
+        sayof(&t);
         say(", %04o)", o->mode);
-        r = syscall(SYS_openat, fdof(o->d1), o->p1, ofval(o), o->mode);
+        r = syscall(SYS_openat, fdof(o->d1), o->p1, ofval(&t), o->mode);
         ret(r);
         if (r >= 0)
             res[i][0] = (int)r;
         born(i, r);
         break;
+    }
     case OPENAT2: {
+        struct op t = *o;
+        fifo_nonblock(&t);
         struct {
             uint64_t flags, mode, resolve;
-        } how = {(uint64_t)(unsigned)ofval(o), o->mode, (uint64_t)o->x};
+        } how = {(uint64_t)(unsigned)ofval(&t), o->mode, (uint64_t)o->x};
         say("openat2(");
         saydir(o->d1);
         say(", ");
         sayq(o->p1);
         say(", ");
-        sayof(o);
+        sayof(&t);
         say(", %04o, ", o->mode);
         if (!o->x)
             say("0");
@@ -3557,6 +3596,14 @@ static void exec(int i, const struct op *o) {
         sayq(o->p1);
         say(", %04o)", o->mode);
         ret(syscall(SYS_mkdirat, fdof(o->d1), o->p1, o->mode));
+        break;
+    case MKNOD:
+        say("mknodat(");
+        saydir(o->d1);
+        say(", ");
+        sayq(o->p1);
+        say(", %s|%04o, %s)", mkn[o->x], o->mode, mkdn[o->y]);
+        ret(syscall(SYS_mknodat, fdof(o->d1), o->p1, mkv[o->x] | o->mode, mkdev[o->y]));
         break;
     case UNLINK:
     case RMDIR:

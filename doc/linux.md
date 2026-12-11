@@ -123,7 +123,9 @@ flock と fcntl のレコードロック (取り合いが起きるように選�
 SIGCHLD の扱い、setpgid。子は kN、自分は me)、AF_UNIX (いつも SOCK_NONBLOCK)、ループバックの TCP と UDP (ポートは #j や
 P1、P2 と名前で。inetpair はつながった 2 つを作る。TCP はいつも TCP_NODELAY で 4096 バイトまで、MSG_MORE なし)、スレッドと
 futex (fthread を待たせ、futex の op のたびにスレッドの答えと 4 つの語を出す)、拡張属性 (set / get / list / remove の
-xattr と l・f・at のもの。名前空間、値と入れ物の大きさ、XATTR_CREATE / REPLACE。fd はパイプやソケットにも)。
+xattr と l・f・at のもの。名前空間、値と入れ物の大きさ、XATTR_CREATE / REPLACE。fd はパイプやソケットにも)、mknodat
+(FIFO、ソケット、ふつうのファイル、装置 (nobody は文字の装置の 0:0 の whiteout だけ作れる)、ディレクトリ、ない種類)。
+FIFO を開くときは O_NONBLOCK をつける (相手を待つ open と空の FIFO の read で止まらないように。両方で同じに見る)。
 
 答えが動く速さや動かすところによらないように:
 
@@ -167,7 +169,9 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 ### いまの答え
 
 - 7.4-rc5: CI の 800 case が 0 differ (ただしをしない答えも同じ: のこる 3 つの手本のまちがいはこの 800 case に出ない)
-- 7.4-rc6 (拡張属性の op を足してから): ext4 と tmpfs の種 1〜200 (op 200) と CI の 3 つの組
+- 7.4-rc6 (mknodat の op を足してから): ext4 と tmpfs の種 1〜200 (op 200)、ext4 の種 1〜300 (op 30) と 300001〜300400
+  (op 80)
+- 7.4-rc6 (拡張属性の op を足してから、mknodat の前): ext4 と tmpfs の種 1〜200 (op 200) と CI の 3 つの組
 - 7.4-rc6 (拡張属性の op を足す前): ext4 の種 20001〜20300 (op 80) と 40001〜40300、50001〜50300、70001〜70300、
   80001〜80300、100001〜100300 (op 200)、120001〜120600 (op 120)、140001〜140400 (op 180)、160001〜160400 と
   180001〜180400、200001〜200400 (op 200)、tmpfs の種 30001〜30300 と 60001〜60300、90001〜90300、110001〜110300
@@ -194,6 +198,11 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - パイプとソケットの fd の拡張属性は pipefs と sockfs の inode のもの: パイプの user.* は書くと EPERM、読むと ENODATA、
   ほかは EOPNOTSUPP で一覧は空。ソケットは user.* を持ち (持ち主だけ書ける。128 こ、値の和 128 KiB までで、こえると
   ENOSPC)、一覧の終わりに system.sockprotoname (読むとプロトコルの名前: UNIX-STREAM、UNIX、TCP、UDPv6 など)
+- mknodat は種類を名前をたどる前に見る (ディレクトリは EPERM、知らない種類は EINVAL)。装置の CAP_MKNOD は、あるか
+  (EEXIST) と書けるか (EACCES) のあと。文字の装置の 0:0 (overlayfs の whiteout) はだれでも作れる。mode は 16 ビット、
+  dev は 32 ビットで見る (上の 32 ビットだけの dev は 0)
+- ファイルからソケットや端末への sendfile は、内側のパイプ (16 ページ) に読めるだけずつ書く: 1 回めは読みはじめの
+  ページの中の位置から 16 ページめの終わりまで (SEQPACKET では 1 回が 1 つのメッセージなので、送れる数が変わる)
 
 ### 読み書きのフラグ (preadv2 / pwritev2、NOWAIT)
 
