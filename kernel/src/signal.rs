@@ -851,7 +851,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
     proc::freeze_while_frozen();
     let p = proc::current();
     // 他のスレッドの execve を引きついだばかり: 割り込まれたのは前のプログラムのシステムコールなので、やり直さない
-    let interrupted = if core::mem::take(&mut p.no_restart) { None } else { interrupted };
+    let mut interrupted = if core::mem::take(&mut p.no_restart) { None } else { interrupted };
     // PTRACE_INTERRUPT を受けた: PTRACE_EVENT_STOP で止まる (Linux の do_jobctl_trap)
     if core::mem::take(&mut p.pt_interrupt) && p.ptracer != 0 {
         traced_stop(tf, SIGTRAP);
@@ -970,6 +970,8 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                     proc::die(SIGSEGV);
                 }
                 handled = true;
+                // システムコールのやり直しは 1 つめのハンドラだけ (Linux の do_signal の forget_syscall)
+                interrupted = None;
                 // 1 命令ずつ進めているなら、ハンドラの 1 命令目で止まる (Linux の signal_setup_done の ptrace_notify(SIGTRAP):
                 // si_code は SIGTRAP)
                 if p.pt_step && p.ptracer != 0 {
@@ -977,7 +979,10 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                     ptrace_stop(tf, SIGTRAP << 8 | 0x7f, SIGTRAP, info);
                     proc::check_killed();
                 }
-                break;
+                // ユーザーに戻る前に、ハンドラのマスクでまだ受けられるものがあれば続けて受ける (Linux の
+                // exit_to_user_mode_loop が TIF_SIGPENDING のあいだ do_signal をくり返す): ハンドラならその上に
+                // わくを重ね (あとのものが先に動く)、終わらせるものならハンドラを動かさずに終わる
+                continue;
             }
         }
     }

@@ -58,6 +58,11 @@ static void fdmask(int fd) {
 
 static void on_usr2(int sig) { (void)sig; }
 
+// a0 から a1 までのミリ秒 (秒の桁だけをくらべると、秒をまたいだ速いものも遅いに見える)
+static long ms(struct timespec a0, struct timespec a1) {
+  return (a1.tv_sec - a0.tv_sec) * 1000 + (a1.tv_nsec - a0.tv_nsec) / 1000000;
+}
+
 int main(void) {
   struct signalfd_siginfo s[4];
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -191,12 +196,12 @@ int main(void) {
     if (k == 0) {
       n = epoll_wait(ep, out, 1, 2000);
       clock_gettime(CLOCK_MONOTONIC, &a1);
-      printf("epoll woken by kill %d %s\n", n, a1.tv_sec - a0.tv_sec < 1 ? "fast" : "slow");
+      printf("epoll woken by kill %d %s\n", n, ms(a0, a1) < 1000 ? "fast" : "slow");
     } else {
       p.revents = 0;
       n = poll(&p, 1, 2000);
       clock_gettime(CLOCK_MONOTONIC, &a1);
-      printf("poll woken by kill %d revents %x %s\n", n, p.revents, a1.tv_sec - a0.tv_sec < 1 ? "fast" : "slow");
+      printf("poll woken by kill %d revents %x %s\n", n, p.revents, ms(a0, a1) < 1000 ? "fast" : "slow");
     }
     waitpid(c, NULL, 0);
     rd(fd, s, 4);

@@ -224,6 +224,9 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - 孤児のプロセスグループには、SIGTSTP / SIGTTIN / SIGTTOU の止める既定の動作をしない (SIGSTOP は止める)
 - 止まっているあいだにハンドラのあるシグナルと SIGKILL が来たら、ハンドラは呼ばずに終わる (get_signal は
   SIGNAL_GROUP_EXIT を先に見る)
+- ユーザーに戻る前に、受けられるシグナルをみな受ける (exit_to_user_mode_loop が do_signal をくり返す): ハンドラの
+  わくを重ね (番号の大きいものが先に動く)、ふつうなら終わらせるもの (SIGTERM) があればハンドラを動かさずに終わる。
+  止めてためてから SIGCONT でも、マスクを外したときや sigsuspend でも (test/sigpend.c)
 - test/procwait.c がじかにたしかめる (Linux と同じ答え)
 
 ### ロック (flock と fcntl のレコードロック)

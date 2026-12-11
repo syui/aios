@@ -17,7 +17,9 @@ send_group が選んだスレッド (ブロックしていないものか、sigw
 預け、スレッドが終われば代表へ。ふつうのシグナルは、もう来ていれば、はじめのものの情報を残す (legacy_queue)。RT シグナル
 (32 から) は同じ番号も値も順も 4096 こまでためる (sig_more)。受けとる順はスレッドに来たもの、フォールトのもの (SIGSEGV など:
 SYNCHRONOUS_MASK)、番号の小さいもの (dequeue_signal)。siginfo の形は si_code で決める (siginfo_layout)。/proc/PID/status に
-SigQ、SigPnd、ShdPnd、SigBlk、SigIgn、SigCgt。test/sigstatus.c は Linux と 10 行同じ。
+SigQ、SigPnd、ShdPnd、SigBlk、SigIgn、SigCgt。test/sigstatus.c は Linux と 10 行同じ。ユーザーに戻る前に受けられる
+ものはみな受ける (deliver_now: ハンドラのわくを重ね、マスクはそのハンドラのもの。システムコールのやり直しは
+1 つめだけ)。test/sigpend.c は Linux と 15 行同じ。
 
 ### signalfd と sigqueue
 
