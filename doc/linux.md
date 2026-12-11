@@ -195,9 +195,17 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - パイプは 4 KiB の箱 16 こで数え、PIPE_BUF までの write は分けない (test/pipeslots.c)。pipe(2) のパイプは書いても時刻が
   変わらない (名前つきの FIFO は変わる)。tmpfs のディレクトリの大きさは 40 + 名前ごとに 20
 - パイプの ino は使いまわさない (pipefs の get_next_ino と同じ)
-- パイプとソケットの fd の拡張属性は pipefs と sockfs の inode のもの: パイプの user.* は書くと EPERM、読むと ENODATA、
-  ほかは EOPNOTSUPP で一覧は空。ソケットは user.* を持ち (持ち主だけ書ける。128 こ、値の和 128 KiB までで、こえると
-  ENOSPC)、一覧の終わりに system.sockprotoname (読むとプロトコルの名前: UNIX-STREAM、UNIX、TCP、UDPv6 など)
+- 名前つきのパイプ (FIFO) の fd は、そのファイルシステム (ext4、tmpfs) の inode と開いたパス (Linux の FIFO の
+  file の f_inode と f_path): fstat、statx の mnt_id、fstatfs、fdinfo の ino、fchmod、fchown、futimens、拡張属性、
+  /proc/PID/fd はその inode とパス。書くと mtime と ctime をいまに (fifo_pipe_write の file_update_time。読みだけの
+  マウントでは変えない)、読むと atime (relatime)。inotify と fanotify に開く、書く、読む、閉じるが届く。
+  test/fifoino.c が ext4 と tmpfs でたしかめる
+- 開いたまま消したファイル (FIFO も) の IN_DELETE_SELF と IN_IGNORED は、消したときでなく最後に閉じたとき (Linux
+  は dentry の最後の参照がなくなったとき。消したときは IN_ATTRIB)。/proc/PID/fd の readlink は「パス (deleted)」
+- pipe(2) のパイプとソケットの fd の拡張属性は pipefs と sockfs の inode のもの: パイプの user.* は書くと EPERM、
+  読むと ENODATA、ほかは EOPNOTSUPP で一覧は空。ソケットは user.* を持ち (持ち主だけ書ける。128 こ、値の和 128 KiB
+  までで、こえると ENOSPC)、一覧の終わりに system.sockprotoname (読むとプロトコルの名前: UNIX-STREAM、UNIX、TCP、
+  UDPv6 など)
 - mknodat は種類を名前をたどる前に見る (ディレクトリは EPERM、知らない種類は EINVAL)。装置の CAP_MKNOD は、あるか
   (EEXIST) と書けるか (EACCES) のあと。文字の装置の 0:0 (overlayfs の whiteout) はだれでも作れる。mode は 16 ビット、
   dev は 32 ビットで見る (上の 32 ビットだけの dev は 0)

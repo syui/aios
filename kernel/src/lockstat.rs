@@ -144,7 +144,7 @@ pub fn text() -> alloc::string::String {
     s.push_str(&format!("ロックなしの stat (statc.rs): {} 回 (ふつうの道へ {}、表 {})\n", crate::statc::HITS.load(Ordering::Relaxed), crate::statc::MISSES.load(Ordering::Relaxed), crate::statc::slots()));
     let uf: Vec<u64> = smp::UNIX_FAST.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     s.push_str(&format!("AF_UNIX のロックなしの読み書き: 読んだ {} 書いた {} (ふつうの道へ {})\n", uf[0], uf[1], uf[2]));
-    s.push_str(&format!("パイプのロックなしの読み書き: {} (うち起こしを頼んだ {}、空で終わりか EAGAIN を返した {}。ふつうの道へ: 大きさ {} 表を変えている途中 {} パイプでない {} ページ {} いっぱい {} 空き {} 空 {} 写せない {})\n", fr[0], fr[6], fr[7], fr[2], fr[3], fr[4], fr[5], fr[8], fr[9], fr[10], fr[11]));
+    s.push_str(&format!("パイプのロックなしの読み書き: {} (うち起こしを頼んだ {}、空で終わりか EAGAIN を返した {}。ふつうの道へ: 大きさ {} 表を変えている途中 {} パイプでない {} ページ {} いっぱい {} 空き {} 空 {} 写せない {} 名前つき {})\n", fr[0], fr[6], fr[7], fr[2], fr[3], fr[4], fr[5], fr[8], fr[9], fr[10], fr[11], fr[13]));
     let fo: Vec<u64> = crate::file::FAST_OPEN.iter().map(|c| c.load(Ordering::Relaxed)).collect();
     s.push_str(&format!("ロックなしの open / close (file の棚): 棚から開いた {} 新しく開いた {} ない (ENOENT) と答えた {} 棚にしまった {} (ふつうの道へ: statc にない {} 棚になく新しくも開けない {} 開けない形 {} しまえない {})\n", fo[0], fo[7], fo[1], fo[2], fo[3], fo[4], fo[5], fo[6]));
     let cs: Vec<u64> = crate::file::FAST_CLOSE_SHARED.iter().map(|c| c.load(Ordering::Relaxed)).collect();

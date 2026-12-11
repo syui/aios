@@ -3834,6 +3834,59 @@ pub mod notify {
         FAN.val().gone(ino);
     }
 
+    /// リンクが 0 になったのに、まだ開いている口 (OpenFile: O_PATH も) がある inode と、その口の数。最後の口を閉じた
+    /// ときに gone (DELETE_SELF と IGNORED: Linux は file が dentry を持つあいだ d_delete が inode を外さず、最後の
+    /// dput の dentry_unlink_inode で fsnotify_inoderemove)。写し (mmap) と cwd は数えない
+    static GONE_LATER: crate::cell::Bkl<alloc::vec::Vec<(InodeRef, usize)>> = crate::cell::Bkl::new(alloc::vec::Vec::new());
+    /// GONE_LATER の長さ (0 なら開く・閉じるで見ない)
+    static GONE_PENDING: AtomicUsize = AtomicUsize::new(0);
+
+    /// ファイルが消えた (リンクが 0): 開いている口がなければいま gone、あれば最後の口を閉じたとき (closed)。見張りが
+    /// なければ何もしない
+    pub fn gone_when_closed(ino: &InodeRef) {
+        if !active() {
+            return;
+        }
+        let id = ino.id();
+        // 開いたファイル (dup や fork で同じものがいくつもの fd にあっても 1 つ)
+        let mut seen: alloc::vec::Vec<*const crate::file::OpenFile> = alloc::vec::Vec::new();
+        crate::proc::each_open_file(|of| {
+            if of.node().is_some_and(|(i, _)| i.id() == id) && !seen.contains(&(of as *const _)) {
+                seen.push(of);
+            }
+        });
+        if seen.is_empty() {
+            return gone(ino);
+        }
+        GONE_LATER.get().push((ino.clone(), seen.len()));
+        GONE_PENDING.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 消えるのを待っている inode を開いた (/proc/PID/fd からなど)
+    pub fn node_opened(ino: &InodeRef) {
+        if GONE_PENDING.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        if let Some(e) = GONE_LATER.get().iter_mut().find(|(i, _)| i.id() == ino.id()) {
+            e.1 += 1;
+        }
+    }
+
+    /// 口を閉じた (OpenFile を捨てた): 消えるのを待っている inode の最後の口なら gone
+    pub fn node_closed(ino: &InodeRef) {
+        if GONE_PENDING.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let list = GONE_LATER.get();
+        let Some(k) = list.iter().position(|(i, _)| i.id() == ino.id()) else { return };
+        list[k].1 -= 1;
+        if list[k].1 == 0 {
+            let (i, _) = list.swap_remove(k);
+            GONE_PENDING.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            gone(&i);
+        }
+    }
+
     pub fn modify_watched() -> bool {
         NOTIFY.val().modify_watched() || FAN.val().modify_watched()
     }

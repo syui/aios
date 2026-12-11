@@ -513,6 +513,10 @@ pub struct OpenFile {
     /// 知らせのあるファイル (Inode::poll_event) で、この口が最後に読んだときの数 (開いたばかりは 0: Linux の kernfs の
     /// of->event)。ちがえば poll は POLLPRI | POLLERR も
     pub seen_event: u64,
+    /// 名前つきのパイプ (FIFO) を開いたもの: そのファイルシステムの inode と開いたパス (Linux の FIFO の file の
+    /// f_inode と f_path。中身のパイプは kind で、fstat や fchmod、xattr、/proc/PID/fd、inotify はこの inode と
+    /// パス: node)
+    pub fifo: Option<(InodeRef, String)>,
     /// この口の読み書きと閉じるのは知らせない (inotify にも fanotify にも: Linux の FMODE_NONOTIFY)。fanotify が渡す fd
     /// (見張る人が読んでも、できごとが続かないように) と O_PATH のもの
     pub nonotify: bool,
@@ -546,6 +550,7 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
     let mut hsm = false;
     if let Kind::Inode(ino, path) = &kind {
         ino.opened();
+        vfs::notify::node_opened(ino);
         hsm = flags & O_PATH == 0 && crate::vfs::notify::pre_watched(path, ino);
     }
     Rc::new(RefCell::new(OpenFile {
@@ -563,6 +568,7 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
         fown: None,
         created: false,
         seen_event: 0,
+        fifo: None,
         nonotify: flags & O_PATH != 0,
         noperm: crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0,
         hsm,
@@ -1206,7 +1212,11 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
     };
     match stream {
         Some((Kind::PipeWrite(_), _)) => Err(-EBADF),
-        Some((k, nonblock)) => read_stream(&k, dst, nonblock || dontwait),
+        Some((k, nonblock)) => {
+            let n = read_stream(&k, dst, nonblock || dontwait)?;
+            fifo_used(&f.borrow(), n, false);
+            Ok(n)
+        }
         None => {
             // ページキャッシュを通すふつうのファイル (ext4): 借りたままディスクを待たない (眠ることがある)
             let inode = {
@@ -1296,7 +1306,11 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
     };
     match stream {
         Some((Kind::PipeRead(_), _)) => Err(-EBADF),
-        Some((k, nonblock)) => write_stream(&k, src, nonblock || dontwait),
+        Some((k, nonblock)) => {
+            let n = write_stream(&k, src, nonblock || dontwait)?;
+            fifo_used(&f.borrow(), n, true);
+            Ok(n)
+        }
         None => {
             // 答えを待って眠るもの (FUSE): 借りたまま眠らない
             let sleepy = match &f.borrow().kind {
@@ -1341,19 +1355,40 @@ fn read_stream(k: &Kind, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
     }
 }
 
+/// 名前つきのパイプ (FIFO) を n バイト読み書きした: その inode の時刻と知らせ (Linux の fifo_pipe_read の
+/// file_accessed、fifo_pipe_write の file_update_time、vfs_read / vfs_write の fsnotify_access /
+/// fsnotify_modify)。FIFO でなければ何もしない
+fn fifo_used(f: &OpenFile, n: usize, write: bool) {
+    let Some((ino, path)) = &f.fifo else { return };
+    if n == 0 {
+        return;
+    }
+    if !write {
+        vfs::file_accessed(ino, path, f.flags);
+    } else {
+        // mtime と ctime が、いま (そのファイルシステムの細かさで) でなければ (Linux の need_cmtime_update)。読むだけの
+        // マウントでは変えない (mnt_get_write_access がしくじれば 0)
+        use crate::timer::{coarse_epoch_ns, stamp_ns};
+        let gran = ino.atime_gran().max(1);
+        let now = if gran >= 1_000_000_000 { coarse_epoch_ns() } else { stamp_ns() };
+        let now = now - now % gran;
+        let m = ino.meta();
+        if (m.mtime != now || m.ctime != now) && vfs::check_writable(path.trim_start_matches('/')).is_ok() {
+            let _ = ino.set_times(None, Some(now));
+        }
+    }
+    if !f.nonotify {
+        vfs::notify::file_event(path, ino, if write { vfs::notify::IN_MODIFY } else { vfs::notify::IN_ACCESS });
+    }
+}
+
 fn write_stream(k: &Kind, src: &[u8], nonblock: bool) -> Result<usize, i64> {
     match k {
         Kind::Tty(t) => tty::write(t, src, nonblock),
         Kind::PtyMaster(t) => tty::master_write(t, src, nonblock),
-        Kind::PipeWrite(p) | Kind::PipeRw(p) => {
-            let n = Pipe::write(p, src, nonblock)?;
-            // 名前つきのパイプ (FIFO) は、書けたら時刻を変える (Linux の fifo_pipe_write)。pipe(2) のものは変えない
-            // (Linux 6.7 から: anon_pipe_write)
-            if n > 0 && p.fifo.load(core::sync::atomic::Ordering::Relaxed) {
-                p.touch();
-            }
-            Ok(n)
-        }
+        // 名前つきのパイプ (FIFO) の時刻と知らせは呼ぶ側で (fifo_used)。pipe(2) のものは変えない (Linux 6.7 から:
+        // anon_pipe_write)
+        Kind::PipeWrite(p) | Kind::PipeRw(p) => Pipe::write(p, src, nonblock),
         Kind::Ops(o) => o.write(src, nonblock),
         _ => Err(-EBADF),
     }
@@ -1542,7 +1577,11 @@ impl OpenFile {
             Kind::PipeWrite(_) => Err(-EBADF),
             // landlock の決まりの束: 読み書きできる口だが、読めない (Linux の fop_dummy_read)
             Kind::Landlock(_) => Err(crate::why::inval()),
-            k => read_stream(k, dst, self.flags & O_NONBLOCK != 0),
+            k => {
+                let n = read_stream(k, dst, self.flags & O_NONBLOCK != 0)?;
+                fifo_used(self, n, false);
+                Ok(n)
+            }
         }
     }
 
@@ -1607,11 +1646,19 @@ impl OpenFile {
             }
             Kind::PipeRead(_) => Err(-EBADF),
             Kind::Landlock(_) => Err(crate::why::inval()),
-            k => write_stream(k, src, self.flags & O_NONBLOCK != 0),
+            k => {
+                let n = write_stream(k, src, self.flags & O_NONBLOCK != 0)?;
+                fifo_used(self, n, true);
+                Ok(n)
+            }
         }
     }
 
     pub fn stat(&self) -> Stat {
+        // 名前つきのパイプ (FIFO) はそのファイルシステムの inode (Linux の FIFO の file_inode は ext4 や tmpfs のもの)
+        if let Some((i, _)) = &self.fifo {
+            return Stat::of_inode(i);
+        }
         // デバイスは /dev のノードと同じ ino を見せる (musl の ttyname はそれを比べる)
         if matches!(self.kind, Kind::Tty(_) | Kind::PtyMaster(_) | Kind::Null | Kind::Zero | Kind::Random) || matches!(&self.kind, Kind::Ops(o) if o.opened()) {
             if let Ok(i) = vfs::resolve("", &self.describe(), true) {
@@ -1657,6 +1704,9 @@ impl OpenFile {
     /// このファイルのあるマウント (番号、その根か: statx と fdinfo の mnt_id)。開いたときのパスの、いまのプロセスの
     /// マウントの表で (vfs::mount_of)。名前のないもの (パイプ、ソケット、anon_inode、pidfd) は Linux の中のマウントの番号
     pub fn mount(&self) -> (u64, bool) {
+        if let Some((_, path)) = &self.fifo {
+            return vfs::mount_of(path.trim_start_matches('/'));
+        }
         match &self.kind {
             Kind::Inode(_, path) => vfs::mount_of(path.trim_start_matches('/')),
             Kind::PidFd(_) => (vfs::PIDFS_MNT, false),
@@ -1702,8 +1752,20 @@ impl OpenFile {
         }
     }
 
+    /// ファイルシステムの inode と開いたときのパス: Kind::Inode と、名前つきのパイプ (FIFO) を開いたもの (fifo)。
+    /// fd で inode の属性を見る・変えるもの (fstatfs、fchmod、fchown、futimens、xattr、AT_EMPTY_PATH) はこれで
+    pub fn node(&self) -> Option<(&InodeRef, &String)> {
+        match (&self.kind, &self.fifo) {
+            (Kind::Inode(i, p), _) | (_, Some((i, p))) => Some((i, p)),
+            _ => None,
+        }
+    }
+
     /// 何を開いているか (/proc/PID/fd/N の readlink)
     pub fn describe(&self) -> String {
+        if let Some((_, path)) = &self.fifo {
+            return alloc::format!("/{}", path);
+        }
         match &self.kind {
             Kind::Tty(t) => tty::name(t, false),
             Kind::PtyMaster(t) => tty::name(t, true),
@@ -2107,6 +2169,17 @@ impl Drop for OpenFile {
         reuse_off(self);
         // flock のロックと OFD ロックは OpenFile ごと (その場所で見分ける): 最後の参照が閉じたら外す
         locks().release_file(self as *const OpenFile as usize);
+        // 名前つきのパイプ (FIFO) を閉じた (Linux の __fput の fsnotify_close: f_op->release の前)
+        if let Some((ino, path)) = &self.fifo
+            && !self.nonotify
+        {
+            use crate::vfs::notify::{IN_CLOSE_NOWRITE, IN_CLOSE_WRITE};
+            let ev = if self.writable() { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE };
+            crate::vfs::notify::file_event(path, ino, ev);
+        }
+        if let Some((ino, _)) = &self.fifo {
+            crate::vfs::notify::node_closed(ino);
+        }
         match &self.kind {
             Kind::Ops(o) => o.release(),
             Kind::PidFd(pid) => crate::pidfd::closed(*pid),
@@ -2115,6 +2188,7 @@ impl Drop for OpenFile {
                     let ev = if self.writable() { crate::vfs::notify::IN_CLOSE_WRITE } else { crate::vfs::notify::IN_CLOSE_NOWRITE };
                     crate::vfs::notify::file_event(path, ino, ev);
                 }
+                crate::vfs::notify::node_closed(ino);
                 ino.released();
             }
             Kind::PipeRead(p) => {
@@ -2164,8 +2238,8 @@ pub const PIPE_SIZE: usize = 64 * 1024;
 
 /// 大きなロックなしの read/write (Pipe::fast_rw) の数: [0] はうまくいったもの、ほかはふつうの道へ行ったわけ
 /// (2 大きさ、3 fd の表をほかのスレッドが変えている途中、4 パイプでない、5 6 ... は fast_rw_inner を見よ)。7 は、うまくいった
-/// もののうち空のパイプで終わり (0) か EAGAIN を返したもの。/proc/bkl に出す
-pub static FAST_RW: [core::sync::atomic::AtomicU64; 13] = [const { core::sync::atomic::AtomicU64::new(0) }; 13];
+/// もののうち空のパイプで終わり (0) か EAGAIN を返したもの。13 は名前つきのパイプ (FIFO)。/proc/bkl に出す
+pub static FAST_RW: [core::sync::atomic::AtomicU64; 14] = [const { core::sync::atomic::AtomicU64::new(0) }; 14];
 /// 大きなロックなしのファイルの read (fast_read_file) の数: [0] うまくいったもの、ほかはふつうの道へ行ったわけ
 /// (1 大きさか、わざとしくじらせる決まりがある、2 IN_ACCESS の見張り、3 fd の表をほかのスレッドが変えている途中、4 ほかの人がその開いたファイルの
 /// 位置を使っている途中 (pos_slow)、5 ext4 のファイルでない、6 ページキャッシュにない、7 atime を変えるかもしれない
@@ -2838,11 +2912,10 @@ pub struct PipeCell {
     pub uid: core::sync::atomic::AtomicU32,
     pub gid: core::sync::atomic::AtomicU32,
     pub perm: core::sync::atomic::AtomicU32,
-    /// 時刻 (ns)。FIFO は書くと変わり (Linux の fifo_pipe_write の file_update_time)、utimensat で決められる
+    /// 時刻 (ns)。utimensat で決められる (書いても変えない: Linux 6.7 からの anon_pipe_write。名前つきのパイプ (FIFO)
+    /// の時刻はそのファイルシステムの inode のもの: OpenFile の fifo)
     pub mtime: core::sync::atomic::AtomicU64,
     pub ctime: core::sync::atomic::AtomicU64,
-    /// 名前つきのパイプ (FIFO) のもの (sysfile::fifo_pipe)
-    pub fifo: core::sync::atomic::AtomicBool,
     /// fstat の ino と /proc/PID/fd の pipe:[N]。作るたびに 1 つ進め、使いまわさない (Linux の pipefs の get_next_ino)
     pub ino: u64,
 }
@@ -2862,15 +2935,7 @@ impl PipeCell {
         let c = crate::cred::current();
         let t = crate::timer::coarse_epoch_ns();
         let ino = PIPE_INO.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xffff_ffff;
-        Self { owner: core::sync::atomic::AtomicUsize::new(0), inner: crate::spinlock::SpinLock::new(p), uid: AtomicU32::new(c.fsuid), gid: AtomicU32::new(c.fsgid), perm: AtomicU32::new(0o600), mtime: AtomicU64::new(t), ctime: AtomicU64::new(t), fifo: core::sync::atomic::AtomicBool::new(false), ino }
-    }
-
-    /// 中身が変わった: mtime と ctime をいまに (Linux の pipefs と同じく粗い時計で: 読み書きのたびに時計を読まない)
-    pub fn touch(&self) {
-        use core::sync::atomic::Ordering::Relaxed;
-        let t = crate::timer::coarse_epoch_ns();
-        self.mtime.store(t, Relaxed);
-        self.ctime.store(t, Relaxed);
+        Self { owner: core::sync::atomic::AtomicUsize::new(0), inner: crate::spinlock::SpinLock::new(p), uid: AtomicU32::new(c.fsuid), gid: AtomicU32::new(c.fsgid), perm: AtomicU32::new(0o600), mtime: AtomicU64::new(t), ctime: AtomicU64::new(t), ino }
     }
 
     pub fn borrow_mut(&self) -> PipeGuard<'_> {
@@ -3023,6 +3088,11 @@ impl Pipe {
             (Kind::PipeRead(p), false) | (Kind::PipeWrite(p), true) => p,
             _ => return Err(4),
         };
+        // 名前つきのパイプ (FIFO) は、inode の時刻と inotify があるのでふつうの道で (fifo_used)。開いたときに決まり、
+        // あとで変わらない
+        if of.fifo.is_some() {
+            return Err(13);
+        }
         // O_ASYNC の口があれば、知らせるのはふつうの道で
         if p.borrow().fasync {
             return Err(12);

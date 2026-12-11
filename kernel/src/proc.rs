@@ -1337,7 +1337,7 @@ pub fn each_files_in_mnt(mnt: u64, mut f: impl FnMut(&mut Files)) {
 /// マウントの namespace mnt のプロセスが使っているパス (先頭 / なし) を f に。Linux でマウントの数を増やしている
 /// もの: 開いたファイル (O_PATH も)、cwd と root、写したファイル (mmap と、動かしているプログラムのセグメント)。
 /// ファイルには inode の id もつける (同じところに重ねたマウントのどれのものか)。umount の EBUSY (vfs::umount) が数える。
-/// /dev/null などの装置、名前のあるパイプ、bind したソケットはパスを持たないので数えない
+/// /dev/null などの装置と bind したソケットはパスを持たないので数えない (名前つきのパイプ (FIFO) は数える: node)
 pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>)) {
     let mut tables: Vec<usize> = Vec::new();
     let mut pts: Vec<*const crate::vm::PageTable> = Vec::new();
@@ -1356,7 +1356,7 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
             f(&t.root, None);
             for fd in t.fds.iter().flatten() {
                 if let Ok(of) = fd.file.try_borrow()
-                    && let crate::file::Kind::Inode(ino, path) = &of.kind
+                    && let Some((ino, path)) = of.node()
                 {
                     f(path, Some(ino.id()));
                 }

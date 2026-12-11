@@ -1195,7 +1195,12 @@ fn fd_target(pid: u32, n: usize) -> Result<String, i64> {
     let p = leader(pid)?;
     let (f, _) = p.files().get_other(n as u64).ok_or(-ENOENT)?;
     let f = f.borrow();
-    Ok(f.describe())
+    let d = f.describe();
+    // 消したファイル (リンクが 0) は " (deleted)" つき (Linux の d_path: d_unlinked)
+    Ok(match f.node() {
+        Some((i, _)) if i.meta().nlink == 0 && !d.ends_with(" (deleted)") => alloc::format!("{} (deleted)", d),
+        _ => d,
+    })
 }
 
 /// /proc/PID/fd/N (と /dev/stdin のような、そこへのリンク) が指す、開いているもの (OpenFile)。
@@ -1269,7 +1274,7 @@ pub fn fd_link_file(cwd: &str, path: &str) -> Option<crate::file::FileRef> {
             let Node::Fd(pid, n) = pi.node else { return None };
             aa_ptrace(pid, true).ok()?;
             let (f, _) = leader(pid).ok()?.files().get_other(n as u64)?;
-            let named = matches!(f.borrow().kind, crate::file::Kind::Inode(..));
+            let named = f.borrow().node().is_some();
             return (!named).then_some(f);
         }
         // リンクの先は、リンクのあるディレクトリから
@@ -1344,10 +1349,7 @@ impl Inode for ProcInode {
         aa_ptrace(pid, true).ok()?;
         let (f, _) = leader(pid).ok()?.files().get_other(n as u64)?;
         let f = f.borrow();
-        match &f.kind {
-            crate::file::Kind::Inode(ino, path) => Some((path.clone(), ino.clone())),
-            _ => None,
-        }
+        f.node().map(|(ino, path)| (path.clone(), ino.clone()))
     }
 
     fn as_any(&self) -> &dyn Any {

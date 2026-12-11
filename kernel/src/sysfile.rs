@@ -89,10 +89,7 @@ pub fn file_of(fd: u64) -> Result<FileRef, i64> {
 fn inode_of(fd: u64) -> Result<InodeRef, i64> {
     let f = file_of(fd)?;
     let f = f.borrow();
-    match &f.kind {
-        Kind::Inode(i, _) => Ok(i.clone()),
-        _ => Err(crate::why::inval()),
-    }
+    f.node().map(|(i, _)| i.clone()).ok_or_else(crate::why::inval)
 }
 
 /// dirfd と path から、探索の基準にするディレクトリ (先頭 / なし)
@@ -181,10 +178,7 @@ fn old_path(dirfd: i64, pathp: usize, flags: u64) -> Result<String, i64> {
         }
         let f = file_of(dirfd as u64)?;
         let f = f.borrow();
-        return match &f.kind {
-            Kind::Inode(_, p) => Ok(p.trim_start_matches('/').into()),
-            _ => Err(crate::why::inval()),
-        };
+        return f.node().map(|(_, p)| p.trim_start_matches('/').into()).ok_or_else(crate::why::inval);
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     match base_ino(dirfd, &path)? {
@@ -255,9 +249,9 @@ fn writable_at(dirfd: i64, pathp: usize, flags: u64) -> Result<(), i64> {
 
 /// fd の開いているファイルが読むだけのマウントの下なら EROFS
 fn writable_fd(fd: u64) -> Result<(), i64> {
-    match &file_of(fd)?.borrow().kind {
-        Kind::Inode(_, p) => vfs::check_writable(p.trim_start_matches('/')),
-        _ => Ok(()),
+    match file_of(fd)?.borrow().node() {
+        Some((_, p)) => vfs::check_writable(p.trim_start_matches('/')),
+        None => Ok(()),
     }
 }
 
@@ -286,12 +280,12 @@ fn lsm_file(op: PathOp, f: &FileRef) -> Result<(), i64> {
     if !crate::security::path_mediated() {
         return Ok(());
     }
-    match &f.borrow().kind {
-        Kind::Inode(i, p) => {
+    match f.borrow().node() {
+        Some((i, p)) => {
             let m = i.meta();
             crate::security::path_perm(op, p, m.is_dir(), m.uid)
         }
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 
@@ -902,10 +896,7 @@ pub fn fsync(fd: u64, fs: bool, datasync: bool) -> R {
     // syncfs は、そのファイルシステムの FUSE の MAP_SHARED で書いたページと書き戻しのキャッシュも (眠って WRITE。
     // しくじればそのエラー: Linux の s_wb_err)
     if fs {
-        let id = match &f.borrow().kind {
-            Kind::Inode(i, _) => Some(i.id().0),
-            _ => None,
-        };
+        let id = f.borrow().node().map(|(i, _)| i.id().0);
         if let Some(id) = id {
             crate::vm::sync_sleepy(Some(id))?;
         }
@@ -1669,6 +1660,11 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         Some(r) => r?,
         None => ino,
     };
+    // 名前つきのパイプ (FIFO): fstat や fchmod、/proc/PID/fd はそのファイルシステムの inode と開いたパス
+    let fifo = matches!(kind, Some(Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_))).then(|| (ino.clone(), full.clone()));
+    if fifo.is_some() {
+        inotify::file_event(&full, &ino, inotify::IN_OPEN);
+    }
     if kind.is_none() {
         inotify::file_event(&full, &ino, inotify::IN_OPEN);
         // 切りつめたことは開いたあとに (Linux の do_open: vfs_open の fsnotify_open、それから handle_truncate)
@@ -1681,6 +1677,10 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     let kind = kind.unwrap_or(Kind::Inode(ino, full));
     let f = file::new(kind, file_flags(flags));
     f.borrow_mut().lsm_deny = lsm_deny;
+    if let Some((i, _)) = &fifo {
+        inotify::node_opened(i);
+    }
+    f.borrow_mut().fifo = fifo;
     if reuse {
         file::reuse_on(&f);
     }
@@ -1784,10 +1784,7 @@ pub fn newfstatat(dirfd: i64, pathp: usize, st: usize, flags: u64) -> R {
 
 /// 開いたファイルの属性を stat の前に新しく (FUSE の GETATTR: vfs::Inode::getattr)
 fn refresh(f: &FileRef) -> Result<(), i64> {
-    let ino = match &f.borrow().kind {
-        Kind::Inode(i, _) => Some(i.clone()),
-        _ => None,
-    };
+    let ino = f.borrow().node().map(|(i, _)| i.clone());
     ino.map_or(Ok(()), |i| i.getattr())
 }
 
@@ -1820,7 +1817,7 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
     let of_file = |f: &FileRef| {
         refresh(f)?;
         let b = f.borrow();
-        let mg = matches!(&b.kind, Kind::Inode(i, _) if mgtime(i));
+        let mg = b.node().is_some_and(|(i, _)| mgtime(i));
         Ok::<_, i64>((b.stat(), mg, b.mount()))
     };
     let (s, mg, mnt) = if path.is_empty() {
@@ -2121,8 +2118,10 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
         if !dir {
             inotify::self_event(&v, inotify::IN_ATTRIB);
         }
-        if dir || v.meta().nlink == 0 {
+        if dir {
             inotify::gone(&v);
+        } else if v.meta().nlink == 0 {
+            inotify::gone_when_closed(&v);
         }
         inotify::entry(&parent, &name, &v, inotify::IN_DELETE | if dir { inotify::IN_ISDIR } else { 0 });
     }
@@ -2157,7 +2156,7 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     }
     let follow = if flags & AT_SYMLINK_FOLLOW != 0 { 0 } else { AT_SYMLINK_NOFOLLOW };
     // AT_EMPTY_PATH で fd が inode でないもの (パイプなど) は、Linux では別のマウント (pipefs) のもの: None
-    let other = flags & AT_EMPTY_PATH != 0 && olddir != AT_FDCWD && user_str(oldp)?.is_empty() && !matches!(file_of(olddir as u64)?.borrow().kind, Kind::Inode(..));
+    let other = flags & AT_EMPTY_PATH != 0 && olddir != AT_FDCWD && user_str(oldp)?.is_empty() && file_of(olddir as u64)?.borrow().node().is_none();
     let ino = if other { None } else { Some(at(olddir, oldp, follow | (flags & AT_EMPTY_PATH))?) };
     // Linux の順: 元をたどり、新しい名前の親とその名前 (あれば EEXIST)、ファイルシステムがちがえば EXDEV、
     // ディレクトリは最後に EPERM (vfs_link)
@@ -2317,8 +2316,10 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     {
         if r.meta().is_dir() {
             vfs::dir_gone();
+            inotify::gone(&r);
+        } else {
+            inotify::gone_when_closed(&r);
         }
-        inotify::gone(&r);
     }
     Ok(0)
 }
@@ -2547,8 +2548,11 @@ pub fn fchmod(fd: u64, mode: u64) -> R {
     if let Some(r) = ops_of(&f).and_then(|o| o.chmod(mode as u32)) {
         return r;
     }
-    // パイプ: 持ち主か root が、fstat に見える許可を変えられる (Linux の pipefs の inode)
-    if let Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) = &f.borrow().kind {
+    // パイプ: 持ち主か root が、fstat に見える許可を変えられる (Linux の pipefs の inode)。名前つきのパイプ (FIFO) は
+    // そのファイルシステムの inode を (下で)
+    if let Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) = &f.borrow().kind
+        && f.borrow().fifo.is_none()
+    {
         use core::sync::atomic::Ordering::Relaxed;
         let c = cred::current();
         if c.fsuid != p.uid.load(Relaxed) && !c.capable(cred::CAP_FOWNER) {
@@ -2615,7 +2619,7 @@ fn notify_parent(full: &str) -> Option<(InodeRef, String)> {
 fn attrib_fd(fd: u64) {
     if inotify::active()
         && let Ok(f) = file_of(fd)
-        && let Kind::Inode(ino, p) = &f.borrow().kind
+        && let Some((ino, p)) = f.borrow().node()
     {
         let isdir = if ino.meta().is_dir() { inotify::IN_ISDIR } else { 0 };
         let parent = vfs::parent_of("", &alloc::format!("/{}", p)).ok();
@@ -2697,7 +2701,7 @@ fn chown_fd(fd: u64, uid: u64, gid: u64, opath_ok: bool) -> R {
         u.set_owner_mode(uid, gid, mode);
         return Ok(0);
     }
-    if let Some(p) = pipe_of(fd) {
+    if let Some(p) = pipe_of(fd).filter(|_| f.borrow().fifo.is_none()) {
         let (uid, gid) = chown_ids(uid, gid)?;
         let cur = (p.uid.load(Relaxed), p.gid.load(Relaxed), vfs::S_IFIFO | p.perm.load(Relaxed));
         let mode = chown_mode(&cred::current(), cur, uid, gid)?;
@@ -2778,8 +2782,9 @@ pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
         if omit {
             return Ok(0);
         }
-        // パイプとソケット (pipefs と sockfs の inode): 持ち主と許可は fstat に見せるもの
-        let pipe = pipe_of(dirfd as u64);
+        // パイプとソケット (pipefs と sockfs の inode): 持ち主と許可は fstat に見せるもの。名前つきのパイプ (FIFO) は
+        // そのファイルシステムの inode
+        let pipe = pipe_of(dirfd as u64).filter(|_| f.borrow().fifo.is_none());
         let sock = SockFs::of(&f);
         let owner = if let Some(p) = &pipe {
             use core::sync::atomic::Ordering::Relaxed;
@@ -2824,9 +2829,9 @@ pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
             return Ok(0);
         }
         let b = f.borrow();
-        match &b.kind {
-            Kind::Inode(i, p) => (i.clone(), String::from(p.trim_start_matches('/'))),
-            _ => return Ok(0),
+        match b.node() {
+            Some((i, p)) => (i.clone(), String::from(p.trim_start_matches('/'))),
+            None => return Ok(0),
         }
     } else {
         let full = old_path(dirfd, pathp, flags)?;
@@ -2886,10 +2891,7 @@ pub fn statfs(pathp: usize, buf: usize) -> R {
 
 pub fn fstatfs(fd: u64, buf: usize) -> R {
     let f = file_of(fd)?;
-    let ino = match &f.borrow().kind {
-        Kind::Inode(i, _) => Some(i.clone()),
-        _ => None,
-    };
+    let ino = f.borrow().node().map(|(i, _)| i.clone());
     let b = match ino {
         Some(i) => vfs::statfs(&i)?,
         None => vfs::statfs(&vfs::root())?,
@@ -3872,9 +3874,9 @@ pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, 
         } else {
             let f = file_of(dirfd as u64)?;
             let b = f.borrow();
-            match &b.kind {
-                Kind::Inode(i, p) => (p.trim_start_matches('/').into(), i.clone()),
-                _ => return Err(-EOPNOTSUPP),
+            match b.node() {
+                Some((i, p)) => (p.trim_start_matches('/').into(), i.clone()),
+                None => return Err(-EOPNOTSUPP),
             }
         }
     } else {
@@ -4323,7 +4325,6 @@ fn fifo_pipe(ino: &InodeRef) -> alloc::rc::Rc<crate::file::PipeCell> {
         return p;
     }
     let p = Pipe::empty();
-    p.fifo.store(true, core::sync::atomic::Ordering::Relaxed);
     fifos.push((ino.id(), alloc::rc::Rc::downgrade(&p)));
     p
 }
@@ -4497,8 +4498,8 @@ fn xattr_security(name: &str, ino: &Xt) -> Result<(), i64> {
 
 /// xattr の相手: inode か、inode のない fd (パイプとソケット: Linux の pipefs と sockfs の inode)。inode のないものは
 /// 持ち主と許可と、ソケットなら FileOps (sockfs の拡張属性: sock_xattrs)。パイプは拡張属性を持たない (IOP_XATTR が
-/// ない: EOPNOTSUPP、一覧は空)。FIFO もパイプと同じに (Linux ではファイルシステムの inode: ext4 なら security.* を
-/// 読むと ENODATA)
+/// ない: EOPNOTSUPP、一覧は空)。名前つきのパイプ (FIFO) の fd はそのファイルシステムの inode (Linux の FIFO の file の
+/// f_inode: user.* は書くと EPERM、読むと ENODATA)
 enum Xt {
     Ino(InodeRef),
     Anon(vfs::Meta, Option<alloc::rc::Rc<dyn file::FileOps>>),
@@ -4604,8 +4605,10 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
                 writable_fd(fd)?;
             }
             let mut m = vfs::Meta::default();
+            if let Some((i, _)) = f.borrow().node() {
+                return Ok(Xt::Ino(i.clone()));
+            }
             let sock = match &f.borrow().kind {
-                Kind::Inode(i, _) => return Ok(Xt::Ino(i.clone())),
                 Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
                     (m.mode, m.uid, m.gid) = (vfs::S_IFIFO | p.perm.load(Relaxed), p.uid.load(Relaxed), p.gid.load(Relaxed));
                     None
