@@ -3281,6 +3281,18 @@ static int page_present(int fd, long long off) {
     return d == p;
 }
 
+// NOWAIT の cold: DONTNEED のあとも off のページがページキャッシュにあるか (写しているページは外れない: Linux の
+// invalidate_mapping_pages は写されたものをとばす。aios も同じ)。あれば先読みの時間によらず読める
+static int page_cached(int fd, long long off) {
+    void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, (off_t)(off & ~4095LL));
+    if (m == MAP_FAILED)
+        return 0;
+    unsigned char v = 0;
+    int r = mincore(m, 4096, &v);
+    munmap(m, 4096);
+    return r == 0 && (v & 1);
+}
+
 static void exec(int i, const struct op *o) {
     long r = 0;
     struct stat st;
@@ -3952,7 +3964,7 @@ static void exec(int i, const struct op *o) {
         // 読んでおいて (どちらもキャッシュにある) 読めるのを見る。Linux は EAGAIN のときに先読みを出すので、前のがまだなら
         // 終わるのを待ってから外す
         long long at = -1;
-        int cold = 0;
+        int cold = 0, stays = 0;
         if (rd && v2 && (fl & 8)) {
             at = o->off >= 0 ? o->off : (long long)lseek(fd, 0, SEEK_CUR);
             if (at >= 0) {
@@ -3963,6 +3975,7 @@ static void exec(int i, const struct op *o) {
                         usleep(10000);
                     posix_fadvise(fd, (off_t)from, (off_t)(to - from), POSIX_FADV_DONTNEED);
                     cold = 1;
+                    stays = !on_aios && page_cached(fd, at);
                 } else {
                     syscall(SYS_pread64, fd, rbuf, (size_t)o->len, (off_t)at);
                 }
@@ -4002,9 +4015,9 @@ static void exec(int i, const struct op *o) {
         if (app && !on_aios)
             syscall(SYS_fcntl, fd, F_SETFL, fl0);
         // cold: Linux の 1 回めの答えは、先読みが間に合えば中身、でなければ EAGAIN (時間しだい) なので、EAGAIN にそろえる
-        // (読んでしまった位置ももどす)。aios は EAGAIN と決まっている (そのときそのページを読んでおく)。
-        // そのあと 2 回めを読む: どちらも読める (then)
-        if (cold && !on_aios && r > 0) {
+        // (読んでしまった位置ももどす)。aios は EAGAIN と決まっている (そのときそのページを読んでおく)。写していて外れ
+        // なかったページはどちらも読める。そのあと 2 回めを読む: どちらも読める (then)
+        if (cold && !on_aios && r > 0 && !stays) {
             r = -1;
             e = EAGAIN;
             if (o->off < 0)

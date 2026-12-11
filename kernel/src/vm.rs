@@ -3628,13 +3628,26 @@ impl PageTable {
             let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
             if let Backing::File { ino, off, fend, .. } = &back {
                 *kind = 7;
+                let foff = off + (page_va - start);
                 let n = PGSIZE.min(fend.saturating_sub(page_va));
-                if n > 0 {
-                    let buf = unsafe { core::slice::from_raw_parts_mut(page, n) };
-                    if ino.read_at(off + (page_va - start), buf).is_err() {
-                        kalloc::free(page);
-                        return Err(FaultErr::NoMem);
+                // 書くとき (コピーオンライト) も、ファイルのページ (ページキャッシュ) をとってから写す (Linux の
+                // do_cow_fault の __do_fault。tmpfs の穴はそこでファイルにページができる: shmem_fault の SGP_CACHE)。
+                // ページの途中で終わる領域 (ELF の bss の前) と、ページがとれないものはじかに読む
+                match if n == PGSIZE { file_page_or_hole(ino, foff, &fault_ra) } else { None } {
+                    Some(Some(src)) => {
+                        unsafe { core::ptr::copy_nonoverlapping(src, page, PGSIZE) };
+                        kalloc::put(src);
                     }
+                    // 穴: 0 のまま
+                    Some(None) => {}
+                    None if n > 0 => {
+                        let buf = unsafe { core::slice::from_raw_parts_mut(page, n) };
+                        if ino.read_at(foff, buf).is_err() {
+                            kalloc::free(page);
+                            return Err(FaultErr::NoMem);
+                        }
+                    }
+                    None => {}
                 }
                 if prot & PROT_EXEC != 0 {
                     sync_icache(page as usize, PGSIZE);
