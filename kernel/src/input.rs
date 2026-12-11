@@ -8,10 +8,11 @@
 // fd ごとの輪に入れ (evdev_events: 輪は Linux の evdev_client。どの fd も同じものを読み、EVIOCGRAB した fd が
 // あればそれだけが読む)、読む人と poll している人を起こす。fd に書いたイベントも同じ道を通る (evdev_write と
 // input_inject_event)。USB の HID は xhci.rs が report を usbhid.rs でイベントにして report で渡す (usbhid.rs が
-// 変わったものだけにするので、ここでは捨てない)。USB の装置は外せる (remove: Linux の evdev_disconnect。開いている
-// fd は ENODEV、poll は POLLHUP | POLLERR)。inputN の N は足した順の通し番号 (Linux の input_no)、eventN の N は
-// 空いているいちばん小さい番号 (Linux の input_get_new_minor)。EV_REP のある装置は、押したキーを REP_DELAY のあと
-// REP_PERIOD ごとに value 2 でくり返す (Linux の input_enable_softrepeat と input_repeat_key)
+// 変わったものだけにするので、ここでは捨てない)。USB の装置と、virtio_input の unbind ではなした装置は外す (remove:
+// Linux の evdev_disconnect。開いている fd は ENODEV、poll は POLLHUP | POLLERR)。inputN の N は足した順の通し番号
+// (Linux の input_no)、eventN の N は空いているいちばん小さい番号 (Linux の input_get_new_minor)。EV_REP のある
+// 装置は、押したキーを REP_DELAY のあと REP_PERIOD ごとに value 2 でくり返す (Linux の input_enable_softrepeat と
+// input_repeat_key)
 use crate::cell::Bkl;
 use crate::memlayout::{v2p, PGSIZE};
 use crate::proc;
@@ -676,26 +677,82 @@ pub fn inhibit(n: usize, on: bool) {
 
 pub fn init() {
     let mut n = 0;
-    while let Some((mmio, _)) = virtio::probe_nth(DEVICE_INPUT, 0, n) {
+    while let Some(r) = start(n) {
         n += 1;
-        let Some(q) = Queue::new(&mmio, 0, QSIZE) else { continue };
-        let Some(bufs) = crate::kalloc::alloc() else { break };
-        debug_assert!(QSIZE * 8 <= PGSIZE);
-        virtio::ready(&mmio);
-        let name = String::from_utf8_lossy(&config(&mmio, CFG_ID_NAME, 0)).trim_end_matches(['\0', ' ']).into();
-        let mut q = q;
-        for i in 0..QSIZE {
-            post(&mut q, bufs, i);
-        }
-        q.notify(&mmio);
-        let irq = mmio.irq;
-        if register(new(Src::Virtio { mmio, q, bufs }, name)).is_none() {
+        if r == Err(-ENOSPC) {
             break;
         }
-        crate::irq::request(irq, |id| {
-            intr(id);
-        });
     }
+}
+
+const ENOMEM: i64 = 12;
+const EBUSY: i64 = 16;
+const ENODEV: i64 = 19;
+const ENOSPC: i64 = 28;
+
+/// virtio の入力の装置の nth 番目 (0 から) をつかんで /dev/input/eventN を置く (Linux の virtinput_probe)。その装置が
+/// なければ None。つかめなければ装置をはなしてエラー
+fn start(nth: usize) -> Option<Result<(), i64>> {
+    let (mmio, _) = virtio::probe_nth(DEVICE_INPUT, 0, nth)?;
+    let k = virtio::index_of(mmio.base).unwrap_or(0);
+    // inputN と eventN の空き (register と同じ)
+    let full = devs().len() >= SLOTS || (0..MAX).all(|m| devs().iter().any(|o| !o.gone && o.ev == m));
+    let q = if full { None } else { Queue::new(&mmio, 0, QSIZE) };
+    let Some((mut q, bufs)) = q.and_then(|q| match crate::kalloc::alloc() {
+        Some(b) => Some((q, b)),
+        None => {
+            q.free();
+            None
+        }
+    }) else {
+        virtio::release(k);
+        return Some(Err(if full { -ENOSPC } else { -ENOMEM }));
+    };
+    debug_assert!(QSIZE * 8 <= PGSIZE);
+    virtio::ready(&mmio);
+    let name = String::from_utf8_lossy(&config(&mmio, CFG_ID_NAME, 0)).trim_end_matches(['\0', ' ']).into();
+    for i in 0..QSIZE {
+        post(&mut q, bufs, i);
+    }
+    q.notify(&mmio);
+    let irq = mmio.irq;
+    if register(new(Src::Virtio { mmio, q, bufs }, name)).is_none() {
+        return Some(Err(-ENOSPC));
+    }
+    crate::irq::request(irq, |id| {
+        intr(id);
+    });
+    Some(Ok(()))
+}
+
+/// /sys/bus/virtio/drivers/virtio_input/unbind (Linux の virtinput_remove: input_unregister_device で inputN と
+/// /dev/input/eventN を消し (開いている fd はこのあと ENODEV)、装置をリセットしてからキューを放す)。virtioN を
+/// つかんでいなければ ENODEV
+pub fn unbind(k: usize) -> Result<(), i64> {
+    let n = (0..devs().len()).find(|&n| ev(n).is_some() && virtio_index(n) == Some(k)).ok_or(-ENODEV)?;
+    remove(n);
+    virtio::release(k);
+    let none = Src::Usb(Caps {
+        id: [0; 4],
+        bits: Default::default(),
+        abs: Vec::new(),
+    });
+    if let Src::Virtio { q, bufs, .. } = core::mem::replace(&mut devs()[n].src, none) {
+        q.free();
+        crate::kalloc::free(bufs);
+    }
+    Ok(())
+}
+
+/// /sys/bus/virtio/drivers/virtio_input/bind (Linux の bind_store と virtinput_probe: 入力の装置でなければ ENODEV、
+/// もうドライバがつかんでいれば EBUSY。inputN の N は新しい番号、eventN の N は空いているいちばん小さい番号)
+pub fn bind(k: usize) -> Result<(), i64> {
+    let vs = virtio::devices();
+    let d = vs.get(k).filter(|d| d.id == DEVICE_INPUT).ok_or(-ENODEV)?;
+    if d.driver.is_some() {
+        return Err(-EBUSY);
+    }
+    start(vs[..k].iter().filter(|d| d.id == DEVICE_INPUT).count()).unwrap_or(Err(-ENODEV))
 }
 
 /// 割り込みの番号が input のものなら受けて true

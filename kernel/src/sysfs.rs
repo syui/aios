@@ -1959,7 +1959,8 @@ impl Inode for SysInode {
             // 受けとるだけ
             Node::BusVirtioFile(_) | Node::BusPlatFile(_) | Node::VirtioDrvFile(_, 1) | Node::PlatDrvFile(_, 1) | Node::BusPciDrvFile(_, 3) => Ok(b.len()),
             // virtio のドライバをはなす・つかむ (Linux の unbind_store と bind_store: 名前は virtioN。そのドライバの
-            // 装置でなければ ENODEV、ドライバのつかんでいる装置への bind は EBUSY)。できるのは virtio_rng だけ
+            // 装置でなければ ENODEV、ドライバのつかんでいる装置への bind は EBUSY)。できるのは virtio_rng と
+            // virtio_input
             Node::VirtioDrvFile(d, f @ (0 | 2)) => {
                 let (name, unbind) = (VIRTIO_DRIVERS[d as usize].0, f == 2);
                 let k = virtio_arg(b).ok_or(-ENODEV)?;
@@ -1974,6 +1975,8 @@ impl Inode for SysInode {
                 match (name, unbind) {
                     ("virtio_rng", true) => crate::virtio_rng::unbind(k)?,
                     ("virtio_rng", false) => crate::virtio_rng::bind(k)?,
+                    ("virtio_input", true) => crate::input::unbind(k)?,
+                    ("virtio_input", false) => crate::input::bind(k)?,
                     _ => return Err(-EOPNOTSUPP),
                 }
                 Ok(b.len())

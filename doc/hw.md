@@ -177,8 +177,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、
   report_descriptor、id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と
   /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。features
-  (ドライバが話しあったもの) は輪もネットもディスクも Linux と同じ。まだ: virtio_rng のほかのドライバの bind と
-  unbind (EOPNOTSUPP)、USB の authorized、remove、bConfigurationValue、ポートの disable などへの書きこみ (EOPNOTSUPP)、
+  (ドライバが話しあったもの) は輪もネットもディスクも Linux と同じ。まだ: virtio_rng と virtio_input のほかのドライバの
+  bind と unbind (EOPNOTSUPP)、USB の authorized、remove、bConfigurationValue、ポートの disable などへの書きこみ
+  (EOPNOTSUPP)、
   HID の group はいつも 0001、platform の装置の of_node (/sys/firmware/devicetree がない)、ディスクの mq/、
   bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
   NVMe の admin_timeout、io_timeout、
@@ -202,7 +203,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   イベントは捨てる: evdev_handle_get_val)、EVIOCGREP / SREP (EV_REP のイベントとして入れる。EV_REP のない装置は
   ENOSYS)、EVIOCSABS、EVIOCGMASK / SMASK (fd ごとに読まない種類と番号)、EVIOCGEFFECTS (0)、EVIOCGMTSLOTS (EINVAL)
   も。知らない ioctl は EINVAL。EV_REP のある装置は押したキーを REP_DELAY (250 ms) のあと REP_PERIOD (33 ms) ごとに
-  value 2 でくり返す (SYN_REPORT は value 1。Linux のソフトのくり返し: timer の hr_hook)
+  value 2 でくり返す (SYN_REPORT は value 1。Linux のソフトのくり返し: timer の hr_hook)。
+  /sys/bus/virtio/drivers/virtio_input の unbind ではなすと (Linux の virtinput_remove)、inputN と /dev/input/eventN を
+  消し (開いている fd は ENODEV で、読んで待っている人も起きる。poll は POLLHUP と POLLERR)、装置をリセットして
+  status は 0x1。bind でつかみなおすと新しい inputN (通し番号) と、空いているいちばん小さい eventN。test/vinput.c
+  (ldiff --root。両方に -device virtio-keyboard-device、手本の Linux には -global virtio-mmio.force-legacy=false も:
+  ないと virtinput_probe が VERSION_1 のない装置を黙って ENODEV にする) で同じ
 - xHCI と USB の HID (kernel/src/xhci.rs と usbhid.rs、Linux の drivers/usb/host/xhci*.c と drivers/hid/): class 0c:03:30 の
   装置 (UEFI の機械や UTM のキーボードとマウス)。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
   リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
