@@ -165,8 +165,8 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 ### いまの答え
 
 - 7.4-rc5: CI の 800 case が 0 differ (ただしをしない答えも同じ: のこる 3 つの手本のまちがいはこの 800 case に出ない)
-- 7.4-rc6: ext4 の種 20001〜20300 (op 80) と 40001〜40300、50001〜50300 (op 200)、tmpfs の種 30001〜30300 と
-  60001〜60300 (op 200)
+- 7.4-rc6: ext4 の種 20001〜20300 (op 80) と 40001〜40300、50001〜50300、70001〜70300、80001〜80300 (op 200)、tmpfs
+  の種 30001〜30300 と 60001〜60300 (op 200)
 - 7.4-rc4: ext4 の種 9001〜9300 (op 100) と 10001〜10600 (op 150)、tmpfs の種 9001〜9300 (op 100) と 10001〜10300 (op 150)
 - 7.2.11 と 7.3: ext4 で 3000 の種 (80 op)、tmpfs で 1000 の種 (80 op)
 
@@ -270,6 +270,9 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
   TCP_MAXSEG 32741 から 32768、IP_MTU 65535: Linux 7.3 で測った) も Linux と同じ。listen の前に shutdown(SHUT_WR) した口の子
   は、つながったところで FIN を送る
 - 「一度つながったか」(えらんだちがい send-notconn) はソケットの印で見る (ESTABLISHED で立て、AF_UNSPEC の connect で下ろす)
+- TCP の IP_MTU と IPV6_MTU は、みち (sk_dst_cache) を持つあいだ答える: connect でポートがとれたら持ち (つなぎかけ、
+  ことわられたあとも)、tcp_disconnect で捨てる。つなごうとしたものの listen は EINVAL (7.4 の unhashed_state) で、listen
+  の前にポートを持っていなければとったポートを返し、名前のポートは 0 (test/connfail.c)
 - O_APPEND のソケットや装置へのパイプからの splice は EINVAL (sendfile も)。ふつうのファイルへはえらんだちがい copy-append
 - ソケットへの splice の SPLICE_F_MORE は MSG_MORE、ソケットの O_NONBLOCK は MSG_DONTWAIT (splice_to_socket)
 - UDP: 点数での相手さがし、ICMP の port unreachable (ECONNREFUSED、IP_RECVERR と MSG_ERRQUEUE)、MSG_MORE、truesize、

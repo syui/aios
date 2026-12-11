@@ -252,6 +252,9 @@ pub struct Inet {
     /// TCP: 一度つながった (ESTABLISHED になった)。AF_UNSPEC の connect で切ると、つながったことのないものにもどる。
     /// aios がえらんだちがい send-notconn: つながったことのないものへ書くと ENOTCONN (Linux は EPIPE)
     was_conn: bool,
+    /// TCP: あて先へのみちを持つ (Linux の sk_dst_cache: connect でポートがとれたら持ち、tcp_disconnect で捨てる。
+    /// 受けた子ははじめから)。ことわられたり閉じたりしても持ったまま。IP_MTU と IPV6_MTU はこれで答える
+    dst: bool,
     /// SO_PROTOCOL
     protocol: u8,
     /// 分けた NET (なければ 0)
@@ -622,6 +625,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         tcp,
         unhashed: None,
         was_conn: false,
+        dst: false,
         protocol,
         net: netns,
         state: St::Close,
@@ -1685,19 +1689,31 @@ pub fn listen(u: &InetRef, backlog: u64) -> R {
         return Ok(0);
     }
     u.borrow_mut().state = St::Listen;
-    let num = u.borrow().num;
+    let (num, bound) = {
+        let s = u.borrow();
+        (s.num, s.hashed)
+    };
     if let Err(e) = get_port(u, num) {
         u.borrow_mut().state = St::Close;
         return Err(e);
     }
-    // つながろうとしたもの・つながったものは、表に入れられない (Linux 7.4 の __inet_hash: ポートはとったまま)
+    {
+        let mut s = u.borrow_mut();
+        s.sport = s.num;
+        s.dst = false;
+    }
+    // つながろうとしたもの・つながったものは、表に入れられない (Linux 7.4 の __inet_hash)。listen の前にポートを
+    // 持っていなければ、とったポートを返して名前のポートも 0 に (inet_csk_listen_start)
     if u.borrow().unhashed.is_some_and(|st| st != St::Listen) {
+        if !bound {
+            put_port(u);
+            u.borrow_mut().sport = 0;
+        }
         u.borrow_mut().state = St::Close;
         return Err(crate::why::inval());
     }
     let (k, q) = {
-        let mut s = u.borrow_mut();
-        s.sport = s.num;
+        let s = u.borrow();
         ((s.net, s.num), s.pseq)
     };
     listeners().entry(k).or_default().insert(q, Rc::downgrade(u));
@@ -1989,6 +2005,7 @@ fn syn(u: &InetRef, in_call: bool) {
             let mut x = c.borrow_mut();
             // accept されるまで fd はないが、閉じたもの (SOCK_DEAD) ではない
             x.has_file = false;
+            x.dst = true;
             x.reuse = l.reuse;
             x.reuseport = l.reuseport;
             x.keepalive = l.keepalive;
@@ -2497,6 +2514,7 @@ fn tcp_v4_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     {
         let mut s = u.borrow_mut();
         s.sport = s.num;
+        s.dst = true;
         // SYN を送るときの MSS (Linux の tcp_connect_init: mss_clamp は TCP_MAXSEG か 536、timestamp の 12 を引く)
         s.mss_cache = if s.user_mss != 0 { s.user_mss } else { MSS_DEFAULT } - 12;
     }
@@ -2598,6 +2616,7 @@ fn tcp_v6_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     {
         let mut s = u.borrow_mut();
         s.sport = s.num;
+        s.dst = true;
         s.mss_cache = if s.user_mss != 0 { s.user_mss } else { MSS_DEFAULT } - 12;
     }
     if !local {
@@ -2611,11 +2630,12 @@ fn tcp_v6_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     Ok(())
 }
 
-/// tcp_v4_connect / tcp_v6_connect がしくじった: CLOSE にもどす (bind で決めていないアドレスとポートは手放す)
+/// tcp_v4_connect / tcp_v6_connect がしくじった: CLOSE にもどす (bind で決めていないアドレスとポートは手放す。みちも)
 fn connect_failed(u: &InetRef) {
     let lock_port = {
         let mut s = u.borrow_mut();
         s.state = St::Close;
+        s.dst = false;
         if !s.lock_addr {
             reset_saddr(&mut s);
         }
@@ -2950,7 +2970,11 @@ fn close_state(s: &mut Inet) -> bool {
 fn tcp_disconnect(u: &InetRef) -> Result<(), i64> {
     let old = u.borrow().state;
     let lock_port = u.borrow().lock_port;
-    u.borrow_mut().was_conn = false;
+    {
+        let mut s = u.borrow_mut();
+        s.was_conn = false;
+        s.dst = false;
+    }
     if old != St::Close {
         unhash(&mut u.borrow_mut());
         u.borrow_mut().state = St::Close;
@@ -6650,9 +6674,10 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 11 => s.recverr as i32,
                 12 => s.recvttl as i32,
                 13 => s.recvtos as i32,
-                // IP_MTU: つながっていなければ ENOTCONN (ループバックは 65535)
+                // IP_MTU: みちがなければ ENOTCONN (ループバックは 65535)。TCP はつなぎかけやことわられたあとも
+                // (Linux の sk_dst_get)
                 14 => {
-                    let connected = if s.tcp { !matches!(s.state, St::Close | St::Listen | St::SynSent) } else { s.state == St::Established };
+                    let connected = if s.tcp { s.dst } else { s.state == St::Established };
                     if !connected {
                         return Err(-ENOTCONN);
                     }
@@ -6807,9 +6832,9 @@ fn ipv6_get(u: &InetRef, opt: i32) -> Result<Vec<u8>, i64> {
         51 => s.rx_hoplimit as i64,
         66 => s.rx_tclass as i64,
         23 => s.pmtudisc6 as i64,
-        // IPV6_MTU: つないだもののあて先への path MTU (つないでいなければ ENOTCONN)
+        // IPV6_MTU: つないだもののあて先への path MTU (みちがなければ ENOTCONN。TCP は IP_MTU と同じく dst)
         24 => {
-            if s.state != St::Established {
+            if !(if s.tcp { s.dst } else { s.state == St::Established }) {
                 return Err(-ENOTCONN);
             }
             crate::addrconf::path_mtu(if s.v6 { s.daddr6 } else { mapped(s.daddr) }) as i64
@@ -8439,6 +8464,7 @@ fn ext_accept(u: &InetRef) {
             x.ss = Ss::Connected;
             x.state = St::Established;
             x.was_conn = true;
+            x.dst = true;
             x.mss_cache = 1460 - 12;
             x.sndbuf = 87040;
             x.nodelay = l.nodelay;
