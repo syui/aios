@@ -1010,6 +1010,16 @@ impl Inode for TmpInode {
         Ok(())
     }
 
+    fn init_owner(&self, uid: u32, gid: u32) -> Result<(), i64> {
+        if self.attr.borrow().mode & S_IFMT == S_IFDIR {
+            crate::vfs::dir_changed(self.id());
+        }
+        let mut a = self.attr.borrow_mut();
+        a.uid = uid;
+        a.gid = gid;
+        Ok(())
+    }
+
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), i64> {
         if self.attr.borrow().mode & S_IFMT == S_IFDIR {
             crate::vfs::dir_changed(self.id());

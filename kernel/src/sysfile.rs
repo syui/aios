@@ -338,7 +338,7 @@ fn own_new(c: &Cred, parent: &InodeRef, ino: &InodeRef) -> Result<(), i64> {
     let gid = if pm.mode & cred::S_ISGID != 0 { pm.gid } else { c.fsgid };
     let m = ino.meta();
     if m.uid != c.fsuid || m.gid != gid {
-        ino.set_owner(Some(c.fsuid), Some(gid))?;
+        ino.init_owner(c.fsuid, gid)?;
     }
     if pm.mode & cred::S_ISGID != 0 && m.is_dir() && m.mode & cred::S_ISGID == 0 {
         ino.set_mode(m.mode | cred::S_ISGID)?;
@@ -1651,10 +1651,15 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
                 file::locks().break_lease(ino.id(), accmode != file::O_RDONLY, flags as u32 & O_NONBLOCK != 0)?;
             }
             // (書く口なら EROFS と ETXTBSY は上で見た: reg_write)
-            // O_TRUNC は O_RDONLY でも切りつめる (書く許可は上で確かめた。Linux の do_open と同じ)
+            // O_TRUNC は O_RDONLY でも切りつめる (書く許可は上で確かめた。Linux の do_open と同じ)。大きさが 0 の
+            // ままでも時刻はいまに (Linux の handle_truncate は ATTR_MTIME | ATTR_CTIME も渡す)
             if flags & O_TRUNC != 0 {
                 vfs::drop_privs(&ino)?;
+                let before = ino.meta().mtime;
                 ino.truncate(0)?;
+                if ino.meta().mtime == before {
+                    ino.set_times(None, Some(crate::timer::stamp_ns()))?;
+                }
             }
             None
         }
@@ -2373,12 +2378,13 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
     // 伸ばすなら RLIMIT_FSIZE の中で (Linux の setattr_prepare の inode_newsize_ok)
     vfs::fsize_grow(&ino, len as u64)?;
     vfs::drop_privs(&ino)?;
-    // ftruncate(2) は大きさが変わらなくても時刻を変える (Linux の do_truncate が ATTR_MTIME | ATTR_CTIME を渡す。
-    // truncate(2) は渡さないので、tmpfs は大きさが変わらなければ変えない: tmpfs::truncate)
+    // ftruncate(2) は大きさが変わらなくても時刻 (mtime と ctime) を変える (Linux の do_truncate が ATTR_MTIME |
+    // ATTR_CTIME を渡す。truncate(2) は渡さないので、tmpfs は大きさが変わらなければ変えない。ext4 は ext4_truncate が
+    // いつも変える)
     let before = ino.meta().mtime;
     ino.truncate(len as usize)?;
     if ino.meta().mtime == before {
-        ino.set_mtime(crate::timer::stamp_ns())?;
+        ino.set_times(None, Some(crate::timer::stamp_ns()))?;
     }
     if let Kind::Inode(_, p) = &f.borrow().kind {
         inotify::change_event(p, &ino, inotify::IN_MODIFY);

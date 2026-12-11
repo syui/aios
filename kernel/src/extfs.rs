@@ -6765,6 +6765,22 @@ impl Inode for ExtInode {
         })
     }
 
+    fn init_owner(&self, uid: u32, gid: u32) -> Result<(), i64> {
+        let _e = fs_lock();
+        let _p = crate::prof::span("extfs:setattr");
+        if self.meta().is_dir() {
+            crate::vfs::dir_changed(self.id());
+        }
+        self.write_op(|| {
+            self.update(|r| {
+                put16(&mut r.0, 2, uid as u16);
+                put16(&mut r.0, 120, (uid >> 16) as u16);
+                put16(&mut r.0, 24, gid as u16);
+                put16(&mut r.0, 122, (gid >> 16) as u16);
+            })
+        })
+    }
+
     fn set_mtime(&self, ns: u64) -> Result<(), i64> {
         let _e = fs_lock();
         let _p = crate::prof::span("extfs:setattr");

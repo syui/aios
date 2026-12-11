@@ -317,6 +317,11 @@ pub trait Inode {
 
     fn set_mode(&self, mode: u32) -> Result<(), i64>;
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), i64>;
+    /// 作ったばかりのものの持ち主 (sysfile::own_new)。chown とちがい時刻 (ctime) は変えない: 作った時刻のまま
+    /// (Linux の inode_init_owner)
+    fn init_owner(&self, uid: u32, gid: u32) -> Result<(), i64> {
+        self.set_owner(Some(uid), Some(gid))
+    }
     fn set_mtime(&self, ns: u64) -> Result<(), i64>;
     /// struct statfs
     fn statfs(&self) -> [u8; 120];
