@@ -1,7 +1,7 @@
 {
   "branch": "main",
   "arch": "aarch64",
-  "updated": "2026-12-10",
+  "updated": "2026-12-11",
   "repo": {
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
@@ -40,7 +40,7 @@
 
   "pkg": {
     "aios": {
-      "rust":    { "aiboot": "0.0.1", "aikernel": "0.0.1", "base": "0.0.1", "aigpt": "0.0.1", "ailog": "0.0.1", "aimg": "0.0.1", "aime": "0.2.0" },
+      "rust":    { "aiboot": "0.0.1", "aikernel": "0.0.1", "base": "0.0.1", "aigpt": "0.0.1", "ailog": "0.0.1", "aimg": "0.0.1", "aime": "0.2.0", "ailm": "0.0.1" },
       "c":       { "base-devel": "0.0.1", "aimodel": "0.0.1" },
       "desktop": { "aifont": "0.0.1", "aiterm": "0.0.1", "aiwm": "0.0.1" }
     },
