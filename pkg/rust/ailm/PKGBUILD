@@ -1,6 +1,9 @@
 # ailm: 自作の推論エンジン (Rust、依存なし)。llama の形の GGUF (f32、f16) を読んで、公式の llama.cpp の CPU と
-#   同じ答え (トークン、logits、greedy の続き、上位の確率) を出す。llama-server と同じ API の HTTP サーバー
-#   (ailm serve: /completion、/v1/chat/completions、/tokenize など) と、手本との照合 (ailm check) を持つ。
+#   同じ答え (トークン、logits、greedy の続き、上位の確率) を出す。photon (enc の形) の GGUF も、PyTorch の実装と
+#   同じ答えで動かす。llama-server と同じ API の HTTP サーバー (ailm serve: /completion、/v1/chat/completions、
+#   /tokenize など) と、手本との照合 (ailm check) と、速さの測り (ailm bench) を持つ。
+#   NEON の内積、スレッド (-t N。既定は速いコアの物理コアの数で 8 まで、数えられなければ 4)、まとめた prefill。
+#   答えはスレッドの数で変わらない (ビットまで同じ)。check は、まとめた prefill の状態が 1 トークンずつと同じかも見る。
 #   手本 (golden) は、ai/os のリリース model の ai-origin.gguf (ゼロから作ったモデル、f16) を公式の llama.cpp
 #   (b11887、CPU) で動かして取った答え。/usr/share/ailm/golden/ai-origin-f16 に置く (モデルはパッケージに入れない)。
 #   aios でたしかめる: sudo aimodel pull origin; ailm check /var/lib/ai/models/ai-origin.gguf /usr/share/ailm/golden/ai-origin-f16
@@ -8,7 +11,7 @@
 pkgname=ailm
 pkgver=0.0.1
 pkgrel=1
-pkgdesc='A small LLM inference engine (llama GGUF, f32/f16) with a llama-server compatible API and a golden check'
+pkgdesc='A small LLM inference engine (llama and photon GGUF, f32/f16, NEON, threads) with a llama-server compatible API and a golden check'
 arch=('aarch64')
 url='https://git.syui.ai/ai/lm'
 license=('MIT')
