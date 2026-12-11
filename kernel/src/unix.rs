@@ -242,6 +242,8 @@ pub struct Unix {
     mode: u32,
     mtime: u64,
     ctime: u64,
+    /// 拡張属性 (sockfs の inode の user.*)
+    xattrs: crate::vfs::SockXattrs,
     /// 状態が変わるたびに増える数 (epoll の EPOLLET)
     pub generation: u64,
     /// このソケットの印 (key) で眠っている数 (読む、書くのを待つ)。眠る前にロックの中で増やす (fast_rw が起こしを頼むか決める)
@@ -464,6 +466,7 @@ fn new_sock(typ: u8) -> UnixRef {
         mode: 0o777,
         mtime: crate::timer::coarse_epoch_ns(),
         ctime: crate::timer::coarse_epoch_ns(),
+        xattrs: Default::default(),
         generation: 0,
         sleepers: 0,
         watchers: 0,
@@ -3048,6 +3051,13 @@ impl file::FileOps for UnixFile {
     }
     fn touch(&self, mtime: Option<u64>) {
         touch(&self.0, mtime);
+    }
+    /// stream は UNIX-STREAM、dgram と seqpacket は UNIX (Linux の unix_stream_proto と unix_dgram_proto)
+    fn sock_xattrs(&self, f: &mut dyn FnMut(&mut crate::vfs::SockXattrs, &str)) -> bool {
+        let mut s = self.0.borrow_mut();
+        let proto = if s.typ == SOCK_STREAM { "UNIX-STREAM" } else { "UNIX" };
+        f(&mut s.xattrs, proto);
+        true
     }
     /// ネットワークのインターフェース (ip、networkd) と、SIOCOUTQ (送って読まれていない大きさ)、SIOCATMARK (MSG_OOB の印か)
     /// (Linux の unix_ioctl)

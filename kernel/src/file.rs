@@ -307,6 +307,11 @@ pub trait FileOps: core::any::Any {
     }
     fn set_owner_mode(&self, _uid: Option<u32>, _gid: Option<u32>, _mode: u32) {}
     fn touch(&self, _mtime: Option<u64>) {}
+    /// sockfs の inode の拡張属性: f に入れものとプロトコルの名前 (system.sockprotoname: Linux の sk_prot_creator の
+    /// name) を渡す。持たないものは false
+    fn sock_xattrs(&self, _f: &mut dyn FnMut(&mut crate::vfs::SockXattrs, &str)) -> bool {
+        false
+    }
     /// O_NONBLOCK が変わった (FIONBIO、F_SETFL)
     fn set_nonblock(&self, _on: bool) {}
     /// O_ASYNC の表の鍵 (fasync.rs: そのものの番地)。O_ASYNC を使えないもの (Linux の f_op->fasync がない) は None

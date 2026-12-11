@@ -4439,10 +4439,11 @@ fn xattr_name(p: usize) -> Result<String, i64> {
     }
 }
 
-/// Linux の xattr_permission: 書くなら変えられないファイル (chattr +i / +a) は EPERM。security.* と system.* は VFS では
-/// 見ない。trusted.* は CAP_SYS_ADMIN (なければ書くのは EPERM、読むのは ENODATA)。user.* はふつうのファイルとディレクトリ
-/// だけ (ほかは EPERM / ENODATA)、sticky なディレクトリに書くのは持ち主か CAP_FOWNER。それから inode の許し (EACCES)
-fn xattr_permission(ino: &InodeRef, name: &str, write: bool) -> Result<(), i64> {
+/// Linux の xattr_permission: 書くなら変えられないファイル (chattr +i / +a) は EPERM。security.* と system.* は VFS
+/// では見ない。trusted.* は CAP_SYS_ADMIN (なければ書くのは EPERM、読むのは ENODATA)。user.* はふつうのファイルと
+/// ディレクトリとソケットだけ (ほかは EPERM / ENODATA)、sticky なディレクトリとソケットに書くのは持ち主か CAP_FOWNER。
+/// それから inode の許し (EACCES)
+fn xattr_permission(ino: &Xt, name: &str, write: bool) -> Result<(), i64> {
     let c = cred::current();
     let m = ino.meta();
     if write && ino.guard_flags() != 0 {
@@ -4459,10 +4460,11 @@ fn xattr_permission(ino: &InodeRef, name: &str, write: bool) -> Result<(), i64> 
     }
     if name.starts_with("user.") {
         let t = m.mode & S_IFMT;
-        if t != vfs::S_IFREG && t != vfs::S_IFDIR {
+        if t != vfs::S_IFREG && t != vfs::S_IFDIR && t != vfs::S_IFSOCK {
             return Err(if write { -cred::EPERM } else { -XA_ENODATA });
         }
-        if t == vfs::S_IFDIR && m.mode & 0o1000 != 0 && write && m.uid != c.fsuid && !c.capable(cred::CAP_FOWNER) {
+        let owner_only = t == vfs::S_IFSOCK || (t == vfs::S_IFDIR && m.mode & 0o1000 != 0);
+        if owner_only && write && m.uid != c.fsuid && !c.capable(cred::CAP_FOWNER) {
             return Err(-cred::EPERM);
         }
     }
@@ -4474,7 +4476,7 @@ fn xattr_permission(ino: &InodeRef, name: &str, write: bool) -> Result<(), i64> 
 
 /// security.* を変える・消す許し (commoncap): security.capability は CAP_SETFCAP (ユーザーの namespace の中なら、持ち主と
 /// 組が写っているファイルだけ: capable_wrt_inode_uidgid)、ほかは (はじめの namespace の) CAP_SYS_ADMIN
-fn xattr_security(name: &str, ino: &InodeRef) -> Result<(), i64> {
+fn xattr_security(name: &str, ino: &Xt) -> Result<(), i64> {
     if !name.starts_with("security.") {
         return Ok(());
     }
@@ -4486,9 +4488,105 @@ fn xattr_security(name: &str, ino: &InodeRef) -> Result<(), i64> {
     Ok(())
 }
 
-/// xattr のシステムコールの相手: fd があればそれ (O_PATH や開いていないものは EBADF)、なければ dirfd と path (flags の
-/// AT_SYMLINK_NOFOLLOW と AT_EMPTY_PATH)。write なら読むだけのマウントは EROFS
-fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bool) -> Result<InodeRef, i64> {
+/// xattr の相手: inode か、inode のない fd (パイプとソケット: Linux の pipefs と sockfs の inode)。inode のないものは
+/// 持ち主と許可と、ソケットなら FileOps (sockfs の拡張属性: sock_xattrs)。パイプは拡張属性を持たない (IOP_XATTR が
+/// ない: EOPNOTSUPP、一覧は空)。FIFO もパイプと同じに (Linux ではファイルシステムの inode: ext4 なら security.* を
+/// 読むと ENODATA)
+enum Xt {
+    Ino(InodeRef),
+    Anon(vfs::Meta, Option<alloc::rc::Rc<dyn file::FileOps>>),
+}
+
+impl Xt {
+    fn meta(&self) -> vfs::Meta {
+        match self {
+            Xt::Ino(i) => i.meta(),
+            Xt::Anon(m, _) => *m,
+        }
+    }
+
+    fn guard_flags(&self) -> u32 {
+        match self {
+            Xt::Ino(i) => i.guard_flags(),
+            Xt::Anon(..) => 0,
+        }
+    }
+
+    fn posix_acl(&self) -> bool {
+        matches!(self, Xt::Ino(i) if i.posix_acl())
+    }
+
+    fn break_deleg(&self) -> Result<(), i64> {
+        match self {
+            Xt::Ino(i) => break_deleg(i),
+            Xt::Anon(..) => Ok(()),
+        }
+    }
+
+    fn get_acl(&self, kind: usize) -> Result<Option<vfs::acl::Acl>, i64> {
+        match self {
+            Xt::Ino(i) => i.get_acl(kind),
+            Xt::Anon(..) => Ok(None),
+        }
+    }
+
+    fn set_acl(&self, kind: usize, acl: Option<&vfs::acl::Acl>) -> Result<(), i64> {
+        match self {
+            Xt::Ino(i) => i.set_acl(kind, acl),
+            Xt::Anon(..) => Err(-vfs::EOPNOTSUPP),
+        }
+    }
+
+    /// ソケットの拡張属性で f を (ソケットでなければ None)
+    fn sock<T>(&self, f: impl FnOnce(&mut crate::vfs::SockXattrs, &str) -> T) -> Option<T> {
+        let Xt::Anon(_, Some(o)) = self else { return None };
+        let mut f = Some(f);
+        let mut r = None;
+        o.sock_xattrs(&mut |x, p| r = f.take().map(|f| f(x, p)));
+        r
+    }
+
+    fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
+        match self {
+            Xt::Ino(i) => i.getxattr(name),
+            Xt::Anon(..) => self.sock(|x, p| x.get(name, p)).unwrap_or(Err(-vfs::EOPNOTSUPP)),
+        }
+    }
+
+    fn setxattr(&self, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), i64> {
+        match self {
+            Xt::Ino(i) => i.setxattr(name, value, flags),
+            Xt::Anon(..) => self.sock(|x, _| x.set(name, value, flags)).unwrap_or(Err(-vfs::EOPNOTSUPP)),
+        }
+    }
+
+    fn listxattr(&self) -> Result<Vec<String>, i64> {
+        match self {
+            Xt::Ino(i) => i.listxattr(),
+            Xt::Anon(..) => Ok(self.sock(|x, _| x.names()).unwrap_or_default()),
+        }
+    }
+
+    fn getxattr_sized(&self, name: &str, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        match self {
+            Xt::Ino(i) => i.getxattr_sized(name, size),
+            Xt::Anon(..) => None,
+        }
+    }
+
+    fn listxattr_sized(&self, size: usize) -> Option<Result<(usize, Vec<u8>), i64>> {
+        match self {
+            Xt::Ino(i) => i.listxattr_sized(size),
+            Xt::Anon(..) => None,
+        }
+    }
+}
+
+/// xattr のシステムコールの相手: fd があればそれ (O_PATH や開いていないものは EBADF。パイプとソケットのほかの inode
+/// のないものは EINVAL)、なければ dirfd と path (flags の AT_SYMLINK_NOFOLLOW と AT_EMPTY_PATH)。write なら読むだけの
+/// マウントは EROFS
+fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bool) -> Result<Xt, i64> {
+    use core::sync::atomic::Ordering::Relaxed;
     match fd {
         Some(fd) => {
             let f = file_of(fd)?;
@@ -4498,7 +4596,20 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
             if write {
                 writable_fd(fd)?;
             }
-            inode_of(fd)
+            let mut m = vfs::Meta::default();
+            let sock = match &f.borrow().kind {
+                Kind::Inode(i, _) => return Ok(Xt::Ino(i.clone())),
+                Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
+                    (m.mode, m.uid, m.gid) = (vfs::S_IFIFO | p.perm.load(Relaxed), p.uid.load(Relaxed), p.gid.load(Relaxed));
+                    None
+                }
+                Kind::Ops(o) if let Some((uid, gid, mode)) = o.owner_mode() => {
+                    (m.mode, m.uid, m.gid) = (vfs::S_IFSOCK | mode, uid, gid);
+                    Some(o.clone())
+                }
+                _ => return Err(crate::why::inval()),
+            };
+            Ok(Xt::Anon(m, sock))
         }
         // 書くなら、たどるのは 1 度 (Linux の filename_setxattr: たどってから mnt_want_write。2 度たどると FUSE の許しを
         // 2 度たずねる)
@@ -4507,13 +4618,13 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
             if path.is_empty() {
                 let ino = at_path(dirfd, &path, flags)?;
                 writable_at(dirfd, pathp, flags)?;
-                return Ok(ino);
+                return Ok(Xt::Ino(ino));
             }
             let (p, ino) = at_full(dirfd, &path, flags)?;
             vfs::check_writable(&p)?;
-            Ok(ino)
+            Ok(Xt::Ino(ino))
         }
-        None => at(dirfd, pathp, flags),
+        None => at(dirfd, pathp, flags).map(Xt::Ino),
     }
 }
 
@@ -4560,7 +4671,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     if !(name == crate::cred::FCAPS && size != 0) {
         xattr_security(&name, &ino)?;
     }
-    break_deleg(&ino)?;
+    ino.break_deleg()?;
     ino.setxattr(&name, Some(&v), flags as u32)?;
     xattr_changed(fd, dirfd, pathp);
     Ok(0)
@@ -4571,7 +4682,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
 /// ファイルは EPERM、delegation をこわし、ACL を持たなければ EOPNOTSUPP、ディレクトリでないものの default は EACCES (消す
 /// のは何もせずに 0)、持ち主か CAP_FOWNER でなければ EPERM、posix_acl_valid (EINVAL)、それからファイルシステム。
 /// XATTR_CREATE と XATTR_REPLACE は見ない
-fn set_acl(fd: Option<u64>, dirfd: i64, pathp: usize, ino: &InodeRef, kind: usize, v: Option<&[u8]>) -> R {
+fn set_acl(fd: Option<u64>, dirfd: i64, pathp: usize, ino: &Xt, kind: usize, v: Option<&[u8]>) -> R {
     let acl = match v {
         Some(v) => vfs::acl::from_xattr(v, &|u, id| if u { crate::ns::take_uid(id).ok() } else { crate::ns::take_gid(id).ok() })?,
         None => None,
@@ -4579,7 +4690,7 @@ fn set_acl(fd: Option<u64>, dirfd: i64, pathp: usize, ino: &InodeRef, kind: usiz
     if ino.guard_flags() != 0 {
         return Err(-cred::EPERM);
     }
-    break_deleg(ino)?;
+    ino.break_deleg()?;
     if !ino.posix_acl() {
         return Err(-vfs::EOPNOTSUPP);
     }
@@ -4689,7 +4800,7 @@ pub fn removexattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, nam
     }
     xattr_permission(&ino, &name, true)?;
     xattr_security(&name, &ino)?;
-    break_deleg(&ino)?;
+    ino.break_deleg()?;
     ino.setxattr(&name, None, 2)?;
     xattr_changed(fd, dirfd, pathp);
     Ok(0)

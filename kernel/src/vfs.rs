@@ -59,6 +59,89 @@ impl Meta {
     }
 }
 
+/// ソケットの拡張属性 (Linux の sockfs の inode の sockfs_xattr_handlers): user.* を持ち (simple_xattr)、
+/// system.sockprotoname はプロトコルの名前を読むだけ。user.* は 128 こと値の和 128 KiB まで (Linux 7.4 の
+/// simple_xattr_set_limited: 先に数と大きさを足してみるので、128 こあれば書きかえも ENOSPC)。並びは書いた順
+/// (書きかえは同じところ)
+#[derive(Default)]
+pub struct SockXattrs {
+    list: Vec<(alloc::string::String, Vec<u8>)>,
+    size: usize,
+}
+
+impl SockXattrs {
+    const MAX_NR: usize = 128;
+    const MAX_SIZE: usize = 128 << 10;
+    const PROTONAME: &str = "system.sockprotoname";
+    const ENODATA: i64 = 61;
+    const EAGAIN: i64 = 11;
+
+    /// 読む (system.sockprotoname は名前と 0。user. と security. だけは EINVAL、ほかの名前空間と security.* は
+    /// EOPNOTSUPP)
+    pub fn get(&self, name: &str, proto: &str) -> Result<Vec<u8>, i64> {
+        if name == Self::PROTONAME {
+            let mut v = proto.as_bytes().to_vec();
+            v.push(0);
+            return Ok(v);
+        }
+        if name == "security." {
+            return Err(-EINVAL);
+        }
+        match name.strip_prefix("user.") {
+            Some("") => Err(-EINVAL),
+            Some(_) => self.list.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).ok_or(-Self::ENODATA),
+            None => Err(-EOPNOTSUPP),
+        }
+    }
+
+    /// 書く・消す (value が None。消すのは XATTR_REPLACE で: Linux の __vfs_removexattr)。security.* は LSM にまかせる
+    /// (sockfs_security_xattr_set の EAGAIN: 書くのは __vfs_setxattr_noperm で EOPNOTSUPP に、消すのはそのまま)
+    pub fn set(&mut self, name: &str, value: Option<&[u8]>, flags: u32) -> Result<(), i64> {
+        let user = match name.strip_prefix("user.") {
+            Some("") => return Err(-EINVAL),
+            None if name == "security." => return Err(-EINVAL),
+            Some(_) => true,
+            None => false,
+        };
+        if !user {
+            let lsm = name.starts_with("security.") && value.is_none();
+            return Err(if lsm { -Self::EAGAIN } else { -EOPNOTSUPP });
+        }
+        if let Some(v) = value
+            && (self.list.len() + 1 > Self::MAX_NR || self.size + v.len() > Self::MAX_SIZE)
+        {
+            return Err(-ENOSPC);
+        }
+        let at = self.list.iter().position(|(n, _)| n == name);
+        match (at, value) {
+            (Some(_), _) if flags & 1 != 0 => Err(-EEXIST),
+            (None, _) if flags & 2 != 0 => Err(-Self::ENODATA),
+            (Some(i), Some(v)) => {
+                self.size = self.size - self.list[i].1.len() + v.len();
+                self.list[i].1 = v.to_vec();
+                Ok(())
+            }
+            (Some(i), None) => {
+                self.size -= self.list.remove(i).1.len();
+                Ok(())
+            }
+            (None, Some(v)) => {
+                self.size += v.len();
+                self.list.push((name.into(), v.to_vec()));
+                Ok(())
+            }
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// 名前の一覧 (Linux の sockfs_listxattr: user.* のあとに system.sockprotoname)
+    pub fn names(&self) -> Vec<alloc::string::String> {
+        let mut v: Vec<alloc::string::String> = self.list.iter().map(|(n, _)| n.clone()).collect();
+        v.push(Self::PROTONAME.into());
+        v
+    }
+}
+
 /// create で作るもの
 pub enum NewNode {
     File,

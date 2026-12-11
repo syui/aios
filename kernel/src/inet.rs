@@ -431,6 +431,8 @@ pub struct Inet {
     mode: u32,
     mtime: u64,
     ctime: u64,
+    /// 拡張属性 (sockfs の inode の user.*)
+    xattrs: crate::vfs::SockXattrs,
     /// 状態が変わるたびに増える数 (epoll の EPOLLET)
     pub generation: u64,
     /// 中どうしの TCP で、決まりと conntrack に見せる次の seq (つないだときの ISN + 1 から、データの長さだけ進む。0 は
@@ -752,6 +754,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         mode: 0o777,
         mtime: now,
         ctime: now,
+        xattrs: Default::default(),
         generation: 0,
         ct_seq: 0,
         ack_due: 0,
@@ -8596,6 +8599,18 @@ impl file::FileOps for InetFile {
     }
     fn touch(&self, mtime: Option<u64>) {
         touch(&self.0, mtime);
+    }
+    /// TCP、TCPv6、UDP、UDPv6 (Linux の tcp_prot などの name)
+    fn sock_xattrs(&self, f: &mut dyn FnMut(&mut crate::vfs::SockXattrs, &str)) -> bool {
+        let mut s = self.0.borrow_mut();
+        let proto = match (s.tcp, s.family == AF_INET6) {
+            (true, false) => "TCP",
+            (true, true) => "TCPv6",
+            (false, false) => "UDP",
+            (false, true) => "UDPv6",
+        };
+        f(&mut s.xattrs, proto);
+        true
     }
     /// ネットワークのインターフェース (ip、networkd) と、SIOCOUTQ、SIOCATMARK、FIONREAD (Linux の tcp_ioctl と udp_ioctl)
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {

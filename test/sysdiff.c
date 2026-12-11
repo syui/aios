@@ -104,6 +104,16 @@
 #define SYS_pwritev2 287
 #endif
 #endif
+#ifndef SYS_setxattrat
+#define SYS_setxattrat 463
+#define SYS_getxattrat 464
+#define SYS_listxattrat 465
+#define SYS_removexattrat 466
+#endif
+#ifndef XATTR_CREATE
+#define XATTR_CREATE 1
+#define XATTR_REPLACE 2
+#endif
 #define FL_KEEP_SIZE 0x01
 #define FL_PUNCH_HOLE 0x02
 #define FL_ZERO_RANGE 0x10
@@ -248,6 +258,8 @@ static const char *ename(int e) {
     case EMLINK: return "EMLINK";
     case EPIPE: return "EPIPE";
     case ERANGE: return "ERANGE";
+    case E2BIG: return "E2BIG";
+    case ENODATA: return "ENODATA";
     case ENAMETOOLONG: return "ENAMETOOLONG";
     case ENOSYS: return "ENOSYS";
     case ENOTEMPTY: return "ENOTEMPTY";
@@ -548,10 +560,10 @@ enum {
     OPEN, OPENAT2, CLOSE, WRITE, PWRITE, READ, PREAD, LSEEK, FTRUNCATE, TRUNCATE, FSTAT, STAT, MKDIR, UNLINK, RMDIR,
     RENAME, LINK, SYMLINK, READLINK, CHMOD, FCHMOD, ACCESS, GETDENTS, DUP, DUP3, FCNTL, PIPE, FSYNC,
     CHOWN, FCHOWN, UTIMENS, UMASK, FALLOC, COPYRANGE, SENDFILE, STATX, SPLICE, TEE, READV, WRITEV, PREADV2, PWRITEV2, MMAP, MUNMAP, MSYNC, MREAD, MWRITE, FLOCK, RLOCK, FORK, KILL, WAIT, CHLDACT, SETPGID, GETPGID,
-    FTHREAD, FUTEX, SOCKET, SOCKPAIR, BIND, LISTEN, CONNECT, ACCEPT, SEND, RECV, SHUTDOWN, SOCKOPT, SOCKNAME, POLL, NKIND};
+    FTHREAD, FUTEX, SOCKET, SOCKPAIR, BIND, LISTEN, CONNECT, ACCEPT, SEND, RECV, SHUTDOWN, SOCKOPT, SOCKNAME, POLL, XATTR, NKIND};
 static const unsigned weight[NKIND] = {14, 2, 5, 8, 4, 6, 3, 4, 3, 2, 4, 7, 6, 4, 3, 7, 4, 5, 3, 3, 2, 3, 4, 2, 2, 4, 4, 1,
                                        3, 2, 4, 1, 3, 3, 2, 3, 4, 2, 3, 3, 3, 3, 4, 1, 2, 4, 4, 5, 8, 4, 5, 5, 1, 2, 2,
-                                       1, 1, 2, 3, 2, 1, 2, 1, 4, 4, 1, 2, 1, 2};
+                                       1, 1, 2, 3, 2, 1, 2, 1, 4, 4, 1, 2, 1, 2, 4};
 // ソケットの case (case の 4 割): ソケットの op をこれだけ多く (つないで、送って、受けるところまで届くように)
 #define SOCKFOCUS 6
 // futex の case (のこりの 2 割): スレッドと futex の op をこれだけ多く
@@ -565,6 +577,25 @@ static const unsigned fmasks[] = {1, 2, 3, 0xffffffffu, 0};
 static const unsigned fmaskw[5] = {3, 3, 2, 3, 1};
 static const int fnums[] = {0, 1, 2, INT_MAX, -1};
 static const unsigned fnumw[5] = {1, 6, 3, 3, 1};
+// xattr の case (のこりの 1 割): xattr の op をこれだけ多く
+#define XFOCUS 10
+// xattr: op (XATTR の x: set、get、list、remove) と、どこへ (y: パス、l のもの、f のもの、at のもの) の重み、名前
+// (mode: 長さ 256 は ERANGE、"" も ERANGE、名前空間のないものは EOPNOTSUPP、"user." だけは EINVAL、trusted と
+// security は root だけ)、set の値の長さ (65537 は E2BIG)、get と list の入れ物の長さ (0 は大きさだけ)、set の flags
+// (4 は EINVAL)
+static const unsigned xopw[4] = {6, 5, 3, 2};
+static const unsigned xtw[4] = {6, 2, 3, 3};
+static const char *const xnames[] = {"user.a", "user.b", "user.c", "trusted.t", "security.s", "foo", "", "user.", NULL};
+#define NXNAME 9
+static const unsigned xnamew[NXNAME] = {8, 5, 2, 1, 1, 1, 1, 1, 1};
+static const long long xvl[] = {0, 3, 100, 3000, 5000, 65536, 65537};
+static const unsigned xvlw[7] = {2, 8, 5, 2, 1, 1, 1};
+static const long long xgl[] = {0, 1, 3, 100, 65536};
+static const unsigned xglw[5] = {2, 1, 2, 5, 3};
+static const int xflv[] = {0, XATTR_CREATE, XATTR_REPLACE, XATTR_CREATE | XATTR_REPLACE, 4};
+static const char *const xfln[] = {"0", "XATTR_CREATE", "XATTR_REPLACE", "XATTR_CREATE|XATTR_REPLACE", "4"};
+static const unsigned xflw[5] = {6, 3, 3, 1, 1};
+static int xfocus;
 
 static const char *names[] = {"a", "b", "c", "d"};
 
@@ -1241,6 +1272,7 @@ static void gen(uint64_t seed, int n) {
     lastsock = 0;
     sfocus = chance(40);
     tfocus = !sfocus && chance(20);
+    xfocus = !sfocus && !tfocus && chance(12);
     // PI の語 (w3) の op は、case の中でみな PRIVATE か、みな共有か (ふつうのプログラムはまぜない)
     fpipriv = chance(65);
     ntref = 0;
@@ -1258,7 +1290,8 @@ static void gen(uint64_t seed, int n) {
     stfocus = sinet ? (chance(55) ? 0 : 1) : chance(45) ? 0 : chance(55) ? 2 : 1;
     unsigned w[NKIND];
     for (int k = 0; k < NKIND; k++)
-        w[k] = weight[k] * (sfocus && k >= SOCKET && k < POLL ? SOCKFOCUS : 1) * (tfocus && (k == FTHREAD || k == FUTEX) ? TFOCUS : 1);
+        w[k] = weight[k] * (sfocus && k >= SOCKET && k < POLL ? SOCKFOCUS : 1) * (tfocus && (k == FTHREAD || k == FUTEX) ? TFOCUS : 1) *
+               (xfocus && k == XATTR ? XFOCUS : 1);
     nref = 0;
     nmref = 0;
     nkref = 0;
@@ -1284,7 +1317,7 @@ static void gen(uint64_t seed, int n) {
         if (nref == 0 && o->kind != OPENAT2 && o->kind != TRUNCATE && o->kind != STAT && o->kind != MKDIR && o->kind != UNLINK && o->kind != RMDIR &&
             o->kind != RENAME && o->kind != LINK && o->kind != SYMLINK && o->kind != READLINK && o->kind != CHMOD && o->kind != ACCESS &&
             o->kind != CHOWN && o->kind != UTIMENS && o->kind != UMASK && o->kind != STATX && o->kind != SOCKET && o->kind != SOCKPAIR &&
-            o->kind != FTHREAD && o->kind != FUTEX)
+            o->kind != FTHREAD && o->kind != FUTEX && o->kind != XATTR)
             o->kind = o->kind >= SOCKET && o->kind < POLL ? (chance(60) ? SOCKPAIR : SOCKET) : chance(80) ? OPEN : PIPE;
         // splice と tee はパイプがないとたいてい EINVAL なので、まだなければたいていパイプを作る
         if ((o->kind == SPLICE || o->kind == TEE) && chance(70)) {
@@ -2029,6 +2062,26 @@ static void gen(uint64_t seed, int n) {
                 o->y = (int)pickw(sxfw, 6);
             }
             o->x = (int)pickw(sxmw, 4);
+            break;
+        case XATTR:
+            // at のものの acc: 0 フラグなし、1 AT_SYMLINK_NOFOLLOW、2 "" と AT_EMPTY_PATH で fd
+            o->x = (int)pickw(xopw, 4);
+            o->y = (int)pickw(xtw, 4);
+            if (o->y == 2 && nref == 0)
+                o->y = 0;
+            o->acc = o->y == 3 && nref && chance(20) ? 2 : o->y == 3 && chance(25);
+            if (o->y == 2)
+                o->fd = genfd(&pipe);
+            else if (o->acc == 2)
+                o->d1 = genfd(&pipe);
+            else {
+                if (o->y == 3)
+                    o->d1 = gendir();
+                genpath(o->p1, 0);
+            }
+            o->mode = pickw(xnamew, NXNAME);
+            o->len = o->x == 0 ? xvl[pickw(xvlw, 7)] : o->x == 3 ? 0 : xgl[pickw(xglw, 5)];
+            o->off = o->x == 0 ? (long long)pickw(xflw, 5) : 0;
             break;
         }
     }
@@ -4430,6 +4483,85 @@ static void exec(int i, const struct op *o) {
         say("%s(%d)", o->x ? "fdatasync" : "fsync", fd);
         ret(syscall(o->x ? SYS_fdatasync : SYS_fsync, fd));
         break;
+    case XATTR: {
+        // 値は書いた op ごとにちがう文字の並び (読んだものの頭で、どの op が書いたかわかる)
+        static char xv[65540], longn[257];
+        static const char *const pre[] = {"", "l", "f", ""};
+        static const char *const opn[] = {"setxattr", "getxattr", "listxattr", "removexattr"};
+        static const int atfv[] = {0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH};
+        static const char *const atfn[] = {"0", "AT_SYMLINK_NOFOLLOW", "AT_EMPTY_PATH"};
+        struct {
+            uint64_t value;
+            uint32_t size, flags;
+        } xa = {(uintptr_t)xv, (uint32_t)o->len, 0};
+        if (!longn[0])
+            memset(longn, 'x', 256);
+        const char *nm = xnames[o->mode] ? xnames[o->mode] : longn;
+        size_t n = (size_t)o->len;
+        say("%s%s%s(", pre[o->y], opn[o->x], o->y == 3 ? "at" : "");
+        if (o->y == 2)
+            say("%d", fd);
+        else if (o->y == 3) {
+            saydir(o->d1);
+            say(", ");
+            sayq(o->p1);
+            say(", %s", atfn[o->acc]);
+        } else
+            sayq(o->p1);
+        if (o->x != 2) {
+            say(", ");
+            sayq(nm);
+        }
+        if (o->x == 0) {
+            for (size_t k = 0; k < n; k++)
+                xv[k] = (char)('a' + (i * 7 + k) % 26);
+            xa.flags = (uint32_t)xflv[o->off];
+            say(", %zu, %s)", n, xfln[o->off]);
+            if (o->y == 3)
+                r = syscall(SYS_setxattrat, fdof(o->d1), o->p1, atfv[o->acc], nm, &xa, sizeof xa);
+            else if (o->y == 2)
+                r = syscall(SYS_fsetxattr, fd, nm, xv, n, xflv[o->off]);
+            else
+                r = syscall(o->y ? SYS_lsetxattr : SYS_setxattr, o->p1, nm, xv, n, xflv[o->off]);
+        } else if (o->x == 1) {
+            say(", %zu)", n);
+            if (o->y == 3)
+                r = syscall(SYS_getxattrat, fdof(o->d1), o->p1, atfv[o->acc], nm, &xa, sizeof xa);
+            else if (o->y == 2)
+                r = syscall(SYS_fgetxattr, fd, nm, xv, n);
+            else
+                r = syscall(o->y ? SYS_lgetxattr : SYS_getxattr, o->p1, nm, xv, n);
+        } else if (o->x == 2) {
+            say(", %zu)", n);
+            if (o->y == 3)
+                r = syscall(SYS_listxattrat, fdof(o->d1), o->p1, atfv[o->acc], xv, n);
+            else if (o->y == 2)
+                r = syscall(SYS_flistxattr, fd, xv, n);
+            else
+                r = syscall(o->y ? SYS_llistxattr : SYS_listxattr, o->p1, xv, n);
+        } else {
+            say(")");
+            if (o->y == 3)
+                r = syscall(SYS_removexattrat, fdof(o->d1), o->p1, atfv[o->acc], nm);
+            else if (o->y == 2)
+                r = syscall(SYS_fremovexattr, fd, nm);
+            else
+                r = syscall(o->y ? SYS_lremovexattr : SYS_removexattr, o->p1, nm);
+        }
+        ret(r);
+        // 読んだ値の頭 (8 バイトまで) と、一覧の名前 (返った順)
+        if (r > 0 && n > 0 && o->x == 1)
+            say(" %.*s", (int)(r < 8 ? r : 8), xv);
+        if (r > 0 && n > 0 && o->x == 2) {
+            say(" [");
+            for (long k = 0; k < r; k += (long)strnlen(xv + k, (size_t)(r - k)) + 1) {
+                say(k ? " " : "");
+                sayq(xv + k);
+            }
+            say("]");
+        }
+        break;
+    }
     }
     if (xt) {
         struct stat xs1;
