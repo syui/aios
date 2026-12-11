@@ -301,6 +301,9 @@ impl file::FileOps for TimerFile {
     fn describe(&self) -> alloc::string::String {
         "anon_inode:[timerfd]".into()
     }
+    fn noop_seek(&self) -> bool {
+        true
+    }
     fn class(&self) -> usize {
         8
     }

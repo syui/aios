@@ -629,6 +629,9 @@ impl file::FileOps for EpollFile {
     fn describe(&self) -> alloc::string::String {
         "anon_inode:[eventpoll]".into()
     }
+    fn noop_seek(&self) -> bool {
+        true
+    }
     fn fdinfo(&self) -> alloc::string::String {
         fdinfo(&self.0)
     }
@@ -646,6 +649,9 @@ pub struct EventFdFile(pub EventFdRef);
 impl file::FileOps for EventFdFile {
     fn describe(&self) -> alloc::string::String {
         "anon_inode:[eventfd]".into()
+    }
+    fn noop_seek(&self) -> bool {
+        true
     }
     fn class(&self) -> usize {
         5

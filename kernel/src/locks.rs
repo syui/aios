@@ -132,8 +132,13 @@ fn key(f: &OpenFile) -> Option<Key> {
     Some(match &f.kind {
         Kind::Inode(i, _) => i.id(),
         Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => (usize::MAX, Rc::as_ptr(p) as usize as u64),
-        Kind::PidFd(_) | Kind::Landlock(_) => return None,
-        Kind::Ops(o) if !o.lockable() => return None,
+        // pidfd は pidfs のプロセスごとの inode
+        Kind::PidFd(pid) => (usize::MAX - 3, *pid as u64),
+        Kind::Ops(o) if o.lockable() => (usize::MAX - 1, f as *const OpenFile as usize as u64),
+        // 名前のない inode (inotify、eventfd、timerfd、epoll ...): Linux ではみな 1 つの anon_inode_inode なので、
+        // ほかの種類の fd のロックともぶつかる
+        _ if f.anon() => (usize::MAX - 2, 0),
+        Kind::Ops(_) => return None,
         _ => (usize::MAX - 1, f as *const OpenFile as usize as u64),
     })
 }

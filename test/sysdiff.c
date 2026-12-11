@@ -44,6 +44,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <poll.h>
 #include <pthread.h>
 #include <linux/futex.h>
@@ -74,6 +75,9 @@
 #endif
 #ifndef SYS_fchmodat2
 #define SYS_fchmodat2 452
+#endif
+#ifndef IN_MASK_CREATE
+#define IN_MASK_CREATE 0x10000000
 #endif
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE 1
@@ -560,10 +564,10 @@ enum {
     OPEN, OPENAT2, CLOSE, WRITE, PWRITE, READ, PREAD, LSEEK, FTRUNCATE, TRUNCATE, FSTAT, STAT, MKDIR, UNLINK, RMDIR,
     RENAME, LINK, SYMLINK, READLINK, CHMOD, FCHMOD, ACCESS, GETDENTS, DUP, DUP3, FCNTL, PIPE, FSYNC,
     CHOWN, FCHOWN, UTIMENS, UMASK, FALLOC, COPYRANGE, SENDFILE, STATX, SPLICE, TEE, READV, WRITEV, PREADV2, PWRITEV2, MMAP, MUNMAP, MSYNC, MREAD, MWRITE, FLOCK, RLOCK, FORK, KILL, WAIT, CHLDACT, SETPGID, GETPGID,
-    FTHREAD, FUTEX, SOCKET, SOCKPAIR, BIND, LISTEN, CONNECT, ACCEPT, SEND, RECV, SHUTDOWN, SOCKOPT, SOCKNAME, POLL, XATTR, MKNOD, NKIND};
+    FTHREAD, FUTEX, SOCKET, SOCKPAIR, BIND, LISTEN, CONNECT, ACCEPT, SEND, RECV, SHUTDOWN, SOCKOPT, SOCKNAME, POLL, XATTR, MKNOD, INOTIFY, NKIND};
 static const unsigned weight[NKIND] = {14, 2, 5, 8, 4, 6, 3, 4, 3, 2, 4, 7, 6, 4, 3, 7, 4, 5, 3, 3, 2, 3, 4, 2, 2, 4, 4, 1,
                                        3, 2, 4, 1, 3, 3, 2, 3, 4, 2, 3, 3, 3, 3, 4, 1, 2, 4, 4, 5, 8, 4, 5, 5, 1, 2, 2,
-                                       1, 1, 2, 3, 2, 1, 2, 1, 4, 4, 1, 2, 1, 2, 4, 3};
+                                       1, 1, 2, 3, 2, 1, 2, 1, 4, 4, 1, 2, 1, 2, 4, 3, 2};
 // ソケットの case (case の 4 割): ソケットの op をこれだけ多く (つないで、送って、受けるところまで届くように)
 #define SOCKFOCUS 6
 // futex の case (のこりの 2 割): スレッドと futex の op をこれだけ多く
@@ -596,6 +600,46 @@ static const int xflv[] = {0, XATTR_CREATE, XATTR_REPLACE, XATTR_CREATE | XATTR_
 static const char *const xfln[] = {"0", "XATTR_CREATE", "XATTR_REPLACE", "XATTR_CREATE|XATTR_REPLACE", "4"};
 static const unsigned xflw[5] = {6, 3, 3, 1, 1};
 static int xfocus;
+// inotify の case (のこりの 1 割): inotify の op をこれだけ多く
+#define NFOCUS 40
+static int nfocus;
+// inotify: op (INOTIFY の x: inotify_init1、inotify_add_watch、inotify_rm_watch、read) の重み、init1 のフラグ (y。1 は
+// EINVAL)、rm_watch の wd、read の長さ (16 は名前のあるできごとに足りない: EINVAL)、add_watch の印のフラグとその確率
+static const unsigned inw[4] = {1, 6, 1, 5};
+static const int ninitv[] = {IN_NONBLOCK, IN_NONBLOCK | IN_CLOEXEC, IN_NONBLOCK | 1};
+static const char *const ninitn[] = {"IN_NONBLOCK", "IN_NONBLOCK|IN_CLOEXEC", "IN_NONBLOCK|1"};
+static const unsigned ninitw[3] = {6, 3, 1};
+static const int nwds[] = {1, 2, 3, -1, 1000};
+static const unsigned nwdw[5] = {5, 3, 2, 1, 1};
+static const long long nlens[] = {16, 32, 48, 4096};
+static const unsigned nlenw[4] = {1, 1, 1, 6};
+static const unsigned nflv[] = {IN_ONLYDIR, IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_MASK_ADD, IN_ONESHOT, IN_MASK_CREATE, IN_ISDIR};
+static const int nflc[] = {8, 10, 10, 10, 8, 5, 2};
+static const struct {
+    unsigned v;
+    const char *n;
+} inbits[] = {{IN_ACCESS, "ACCESS"},
+              {IN_MODIFY, "MODIFY"},
+              {IN_ATTRIB, "ATTRIB"},
+              {IN_CLOSE_WRITE, "CLOSE_WRITE"},
+              {IN_CLOSE_NOWRITE, "CLOSE_NOWRITE"},
+              {IN_OPEN, "OPEN"},
+              {IN_MOVED_FROM, "MOVED_FROM"},
+              {IN_MOVED_TO, "MOVED_TO"},
+              {IN_CREATE, "CREATE"},
+              {IN_DELETE, "DELETE"},
+              {IN_DELETE_SELF, "DELETE_SELF"},
+              {IN_MOVE_SELF, "MOVE_SELF"},
+              {IN_UNMOUNT, "UNMOUNT"},
+              {IN_Q_OVERFLOW, "Q_OVERFLOW"},
+              {IN_IGNORED, "IGNORED"},
+              {IN_ONLYDIR, "ONLYDIR"},
+              {IN_DONT_FOLLOW, "DONT_FOLLOW"},
+              {IN_EXCL_UNLINK, "EXCL_UNLINK"},
+              {IN_MASK_CREATE, "MASK_CREATE"},
+              {IN_MASK_ADD, "MASK_ADD"},
+              {IN_ISDIR, "ISDIR"},
+              {IN_ONESHOT, "ONESHOT"}};
 // mknodat: 種類 (x: FIFO、ソケット、ふつうのファイル (S_IFREG と 0)、文字の装置 (dev 0 は whiteout で CAP_MKNOD は
 // 要らない)、ブロックの装置、ディレクトリ (EPERM)、ない種類 (EINVAL))、dev (y: 0、1:3、上の 32 ビットだけ (Linux は
 // unsigned int なので 0 になる)、7:0)
@@ -876,6 +920,8 @@ static int lastsame, lastlock = -1;
 #define SK_PEND 512
 #define SK_DATA 1024
 static int refsock[2 * MAXOPS], lastsock;
+// inotify の fd の ref の印 (inotify_init1 で作ったもの。dup はそれを引きつぐ)
+static int refino[2 * MAXOPS], lastino;
 static int nbname, bnames[MAXOPS], bnref[MAXOPS], bnlisten[MAXOPS], sfocus, stfocus, sinet;
 static int niname, inames[MAXOPS], inref[MAXOPS], inlisten[MAXOPS], intype[MAXOPS];
 // ソケットの case の予定 (つなぐまでの op の並び: listen したら socket、connect、accept4 など)。7 割はそのとおりに
@@ -934,6 +980,8 @@ static int genmap(void) {
 static void addref(int r, int pipe, int likely, int acc) {
     refsock[nref] = lastsock;
     lastsock = 0;
+    refino[nref] = lastino;
+    lastino = 0;
     refs[nref] = r;
     refpipe[nref] = pipe;
     reflikely[nref] = likely;
@@ -944,7 +992,7 @@ static void addref(int r, int pipe, int likely, int acc) {
 }
 
 static int genfd2(int *pipe, int *likely) {
-    *pipe = *likely = lastacc = lastdir = lastsock = 0;
+    *pipe = *likely = lastacc = lastdir = lastsock = lastino = 0;
     lastorig = -1;
     if (nref == 0 || chance(4))
         return chance(50) ? REF_BAD : REF_BIG;
@@ -965,6 +1013,7 @@ static int genfd2(int *pipe, int *likely) {
     lastdir = refdir[i];
     lastorig = reforig[i];
     lastsock = refsock[i];
+    lastino = refino[i];
     return refs[i];
 }
 
@@ -993,7 +1042,7 @@ static int genpipe(int end) {
 static int genfile(int want) {
     int cand[2 * MAXOPS], n = 0, pipe;
     for (int i = 0; i < nref; i++)
-        if (!refpipe[i] && !refsock[i] && reflikely[i] && (refacc[i] & want))
+        if (!refpipe[i] && !refsock[i] && !refino[i] && reflikely[i] && (refacc[i] & want))
             cand[n++] = i;
     lastfile = 0;
     if (n == 0 || chance(10))
@@ -1012,7 +1061,7 @@ static int gensame(int want) {
     int cand[2 * MAXOPS], n = 0;
     lastsame = 0;
     for (int i = 0; i < nref; i++) {
-        if (refpipe[i] || refsock[i] || !reflikely[i] || reforig[i] < 0 || refdir[i])
+        if (refpipe[i] || refsock[i] || refino[i] || !reflikely[i] || reforig[i] < 0 || refdir[i])
             continue;
         const struct op *a = &ops[reforig[i]];
         int other = 0;
@@ -1061,7 +1110,7 @@ static int reopen_same(struct op *o, int i) {
     static const int accbits[] = {1, 2, 3, 0};
     lastdir = 0;
     lastorig = i;
-    lastsock = 0;
+    lastsock = lastino = 0;
     addref(2 * i, 0, 1, accbits[o->acc]);
     return 1;
 }
@@ -1069,6 +1118,36 @@ static int reopen_same(struct op *o, int i) {
 static int gendir(void) {
     int pipe;
     return chance(88) ? REF_CWD : genfd(&pipe);
+}
+
+// inotify の fd (近いものほど)。なければ (と 1 割は) ほかの fd
+static int genino(void) {
+    int cand[2 * MAXOPS], n = 0, pipe;
+    for (int i = 0; i < nref; i++)
+        if (refino[i])
+            cand[n++] = i;
+    if (n == 0 || chance(10))
+        return genfd(&pipe);
+    return refs[cand[chance(60) ? n - 1 - (int)pick(n < 3 ? n : 3) : (int)pick(n)]];
+}
+
+// inotify_add_watch の印: できごとのいくつか (4 分の 1 は IN_ALL_EVENTS。まれに 0 で EINVAL) とフラグ
+static unsigned genmask(void) {
+    unsigned m = 0;
+    if (chance(3))
+        return 0;
+    if (chance(25))
+        m = IN_ALL_EVENTS;
+    else
+        for (int b = 0; b < 12; b++)
+            if (chance(30))
+                m |= 1u << b;
+    if (!m)
+        m = IN_ALL_EVENTS;
+    for (int b = 0; b < 7; b++)
+        if (chance(nflc[b]))
+            m |= nflv[b];
+    return m;
 }
 
 // ソケットの fd (want の印がみなあり avoid の印がないものを多めに)。なければ (と 1 割は) ほかの fd。lastsock にその印
@@ -1283,6 +1362,7 @@ static void gen(uint64_t seed, int n) {
     sfocus = chance(40);
     tfocus = !sfocus && chance(20);
     xfocus = !sfocus && !tfocus && chance(12);
+    nfocus = !sfocus && !tfocus && !xfocus && chance(12);
     // PI の語 (w3) の op は、case の中でみな PRIVATE か、みな共有か (ふつうのプログラムはまぜない)
     fpipriv = chance(65);
     ntref = 0;
@@ -1301,7 +1381,9 @@ static void gen(uint64_t seed, int n) {
     unsigned w[NKIND];
     for (int k = 0; k < NKIND; k++)
         w[k] = weight[k] * (sfocus && k >= SOCKET && k < POLL ? SOCKFOCUS : 1) * (tfocus && (k == FTHREAD || k == FUTEX) ? TFOCUS : 1) *
-               (xfocus && k == XATTR ? XFOCUS : 1);
+               (xfocus && k == XATTR ? XFOCUS : 1) * (nfocus && k == INOTIFY ? NFOCUS : 1) *
+               // inotify の case は、ファイルの op で知らせが起きるように、ソケットとスレッドの op をしない
+               (nfocus && ((k >= SOCKET && k < POLL) || k == FTHREAD || k == FUTEX) ? 0 : 1);
     nref = 0;
     nmref = 0;
     nkref = 0;
@@ -1327,7 +1409,7 @@ static void gen(uint64_t seed, int n) {
         if (nref == 0 && o->kind != OPENAT2 && o->kind != TRUNCATE && o->kind != STAT && o->kind != MKDIR && o->kind != UNLINK && o->kind != RMDIR &&
             o->kind != RENAME && o->kind != LINK && o->kind != SYMLINK && o->kind != READLINK && o->kind != CHMOD && o->kind != ACCESS &&
             o->kind != CHOWN && o->kind != UTIMENS && o->kind != UMASK && o->kind != STATX && o->kind != SOCKET && o->kind != SOCKPAIR &&
-            o->kind != FTHREAD && o->kind != FUTEX && o->kind != XATTR && o->kind != MKNOD)
+            o->kind != FTHREAD && o->kind != FUTEX && o->kind != XATTR && o->kind != MKNOD && o->kind != INOTIFY)
             o->kind = o->kind >= SOCKET && o->kind < POLL ? (chance(60) ? SOCKPAIR : SOCKET) : chance(80) ? OPEN : PIPE;
         // splice と tee はパイプがないとたいてい EINVAL なので、まだなければたいていパイプを作る
         if ((o->kind == SPLICE || o->kind == TEE) && chance(70)) {
@@ -1393,7 +1475,7 @@ static void gen(uint64_t seed, int n) {
             static const int accbits[] = {1, 2, 3, 0};
             lastdir = k == 'd';
             lastorig = i;
-            lastsock = 0;
+            lastsock = lastino = 0;
             addref(2 * i, 0, o->d1 == REF_CWD && o->acc != 3 && !(o->of & odd) && (k || ((o->of & B_CREAT) && o->p1[0] && o->p1[0] != 'x')),
                    (o->of & (1u << 8)) ? 0 : accbits[o->acc]);
             break;
@@ -1545,7 +1627,7 @@ static void gen(uint64_t seed, int n) {
             o->x = chance(30);
             lastdir = 0;
             lastorig = -1;
-            lastsock = 0;
+            lastsock = lastino = 0;
             addref(2 * i, 1, 1, 1);
             addref(2 * i + 1, 2, 1, 2);
             break;
@@ -1988,7 +2070,7 @@ static void gen(uint64_t seed, int n) {
             o->mode = o->x == 2 ? (chance(75) ? 0u : chance(50) ? 1u : 2u) : 0u;
             lastdir = 0;
             lastorig = -1;
-            lastsock = 0;
+            lastsock = lastino = 0;
             if (o->x == 2)
                 addref(2 * i, 0, 1, 3);
             break;
@@ -2105,6 +2187,37 @@ static void gen(uint64_t seed, int n) {
             o->len = o->x == 0 ? xvl[pickw(xvlw, 7)] : o->x == 3 ? 0 : xgl[pickw(xglw, 5)];
             o->off = o->x == 0 ? (long long)pickw(xflw, 5) : 0;
             break;
+        case INOTIFY: {
+            int any = 0;
+            for (int k = 0; k < nref; k++)
+                any |= refino[k];
+            o->x = !any && chance(85) ? 0 : (int)pickw(inw, 4);
+            if (o->x == 0) {
+                o->y = (int)pickw(ninitw, 3);
+                lastdir = 0;
+                lastorig = -1;
+                lastsock = 0;
+                lastino = 1;
+                // 開けそうなもの (ほかの op が選ぶ fd) にしない: inotify の op は genino で選ぶ
+                addref(2 * i, 0, 0, 1);
+                break;
+            }
+            o->fd = genino();
+            if (o->x == 1) {
+                // 見張るところ: たいてい op が名前を作ったり消したりするところ (.) か、あるはずのもの
+                if (chance(30))
+                    strcpy(o->p1, ".");
+                else if (nknown && chance(70))
+                    strcpy(o->p1, known[pick(nknown)]);
+                else
+                    genpath(o->p1, 0);
+                o->mode = genmask();
+            } else if (o->x == 2)
+                o->y = nwds[pickw(nwdw, 5)];
+            else
+                o->len = nlens[pickw(nlenw, 4)];
+            break;
+        }
         }
     }
 }
@@ -2326,6 +2439,67 @@ static unsigned char wbuf[16384], rbuf[16384];
 static void *mres[MAXOPS];
 static size_t mlen[MAXOPS];
 static sigjmp_buf jb;
+
+// inotify の fd か (/proc/self/fd のリンク先で: dup したものも)
+static int isino(int fd) {
+    char p[64], l[64];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(p, l, sizeof l);
+    return n == 18 && memcmp(l, "anon_inode:inotify", 18) == 0;
+}
+
+// inotify の印の名前 (| でつなぐ。知らないビットは 16 進で)
+static const char *inmask(unsigned m, char *s, size_t n) {
+    s[0] = 0;
+    for (size_t b = 0; b < sizeof inbits / sizeof inbits[0]; b++)
+        if (m & inbits[b].v) {
+            snprintf(s + strlen(s), n - strlen(s), "%sIN_%s", s[0] ? "|" : "", inbits[b].n);
+            m &= ~inbits[b].v;
+        }
+    if (m || !s[0])
+        snprintf(s + strlen(s), n - strlen(s), "%s%#x", s[0] ? "|" : "", m);
+    return s;
+}
+
+// inotify から読んだできごと: [wd 印 cN 長さ "名前"]。cookie は 0 でなければ、この case で出た順の番号 (Linux のものは
+// 起きてから数えつづけるので、値はくらべない。MOVED_FROM と MOVED_TO が同じ番号か)。長さは名前の入れ物 (Linux は
+// struct inotify_event の大きさ (16) の倍に 0 でうめる)
+static void sayino(const unsigned char *b, long n) {
+    static uint32_t cook[64];
+    static int ncook;
+    for (long k = 0; k + 16 <= n;) {
+        struct inotify_event e;
+        char s[512], nm[300];
+        memcpy(&e, b + k, 16);
+        say(" [%d %s", e.wd, inmask(e.mask, s, sizeof s));
+        if (e.cookie) {
+            int c = 0;
+            while (c < ncook && cook[c] != e.cookie)
+                c++;
+            if (c == ncook && ncook < 64)
+                cook[ncook++] = e.cookie;
+            say(" c%d", c + 1);
+        }
+        if (e.len) {
+            long room = n - k - 16 < (long)e.len ? n - k - 16 : (long)e.len;
+            size_t l = strnlen((const char *)b + k + 16, (size_t)(room < 299 ? room : 299));
+            memcpy(nm, b + k + 16, l);
+            nm[l] = 0;
+            say(" %u ", e.len);
+            sayq(nm);
+        }
+        say("]");
+        k += 16 + (long)e.len;
+    }
+}
+
+// read で読んだもの: inotify ならできごと (cookie の値は出さない)、ほかは中身のハッシュ
+static void sayread(int fd, long r) {
+    if (isino(fd))
+        sayino(rbuf, r);
+    else
+        say(" h%08x", fnv(rbuf, r));
+}
 static volatile sig_atomic_t jsig, injmp;
 
 static void onsig(int s) {
@@ -3544,7 +3718,7 @@ static void exec(int i, const struct op *o) {
         }
         ret(r);
         if (r > 0)
-            say(" h%08x", fnv(rbuf, r));
+            sayread(fd, r);
         break;
     case LSEEK: {
         say("lseek(%d, %lld, %s)", fd, o->off, whn[o->x]);
@@ -4609,6 +4783,31 @@ static void exec(int i, const struct op *o) {
         }
         break;
     }
+    case INOTIFY:
+        if (o->x == 0) {
+            say("inotify_init1(%s)", ninitn[o->y]);
+            r = syscall(SYS_inotify_init1, ninitv[o->y]);
+            ret(r);
+            if (r >= 0)
+                res[i][0] = (int)r;
+            born(i, r);
+        } else if (o->x == 1) {
+            char s[512];
+            say("inotify_add_watch(%d, ", fd);
+            sayq(o->p1);
+            say(", %s)", inmask(o->mode, s, sizeof s));
+            ret(syscall(SYS_inotify_add_watch, fd, o->p1, o->mode));
+        } else if (o->x == 2) {
+            say("inotify_rm_watch(%d, %d)", fd, o->y);
+            ret(syscall(SYS_inotify_rm_watch, fd, o->y));
+        } else {
+            say("read(%d, %lld)", fd, o->len);
+            r = syscall(SYS_read, fd, rbuf, (size_t)o->len);
+            ret(r);
+            if (r > 0)
+                sayread(fd, r);
+        }
+        break;
     }
     if (xt) {
         struct stat xs1;

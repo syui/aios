@@ -238,7 +238,7 @@ pub trait FileOps: core::any::Any {
     fn bdev(&self) -> Option<(bool, u32)> {
         None
     }
-    /// lseek は何もせずいまの位置を返す (Linux の noop_llseek: fanotify)
+    /// lseek は何もせずいまの位置を返す (Linux の noop_llseek: inotify、fanotify、eventfd、signalfd、timerfd、epoll)
     fn noop_seek(&self) -> bool {
         false
     }
@@ -1749,6 +1749,17 @@ impl OpenFile {
             && ino.poll_seen(off, n)
         {
             self.seen_event = ev;
+        }
+    }
+
+    /// 名前のない inode のもの (Linux の anon_inode と pidfs: inotify、eventfd、timerfd、signalfd、epoll、fanotify、
+    /// pidfd など。/proc/PID/fd が anon_inode:...)。属性は変えられない (anon_inode_setattr と pidfs_setattr が
+    /// EOPNOTSUPP)
+    pub fn anon(&self) -> bool {
+        match &self.kind {
+            Kind::PidFd(_) | Kind::Landlock(_) | Kind::SeccompNotify(_) => true,
+            Kind::Ops(o) => o.describe().starts_with("anon_inode:"),
+            _ => false,
         }
     }
 

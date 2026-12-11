@@ -124,7 +124,10 @@ SIGCHLD の扱い、setpgid。子は kN、自分は me)、AF_UNIX (いつも SOC
 P1、P2 と名前で。inetpair はつながった 2 つを作る。TCP はいつも TCP_NODELAY で 4096 バイトまで、MSG_MORE なし)、スレッドと
 futex (fthread を待たせ、futex の op のたびにスレッドの答えと 4 つの語を出す)、拡張属性 (set / get / list / remove の
 xattr と l・f・at のもの。名前空間、値と入れ物の大きさ、XATTR_CREATE / REPLACE。fd はパイプやソケットにも)、mknodat
-(FIFO、ソケット、ふつうのファイル、装置 (nobody は文字の装置の 0:0 の whiteout だけ作れる)、ディレクトリ、ない種類)。
+(FIFO、ソケット、ふつうのファイル、装置 (nobody は文字の装置の 0:0 の whiteout だけ作れる)、ディレクトリ、ない種類)、
+inotify (init1、add_watch (できごとの印と ONLYDIR、DONT_FOLLOW、EXCL_UNLINK、MASK_ADD、ONESHOT、MASK_CREATE)、
+rm_watch、read。読んだできごとは wd、印の名前、cookie (case の中で 1 からふりなおす)、名前で出す。inotify の fd は
+ほかの op にも使う)。
 FIFO を開くときは O_NONBLOCK をつける (相手を待つ open と空の FIFO の read で止まらないように。両方で同じに見る)。
 
 答えが動く速さや動かすところによらないように:
@@ -206,6 +209,17 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   読むと ENODATA、ほかは EOPNOTSUPP で一覧は空。ソケットは user.* を持ち (持ち主だけ書ける。128 こ、値の和 128 KiB
   までで、こえると ENOSPC)、一覧の終わりに system.sockprotoname (読むとプロトコルの名前: UNIX-STREAM、UNIX、TCP、
   UDPv6 など)
+- 名前のない inode の fd (inotify、fanotify、eventfd、signalfd、timerfd、epoll、pidfd ...: Linux はみな 1 つの
+  anon_inode_inode か pidfs の inode): fchmod と fchown (-1, -1 でも) は EOPNOTSUPP。futimens は、いまの時刻に
+  するだけなら持ち主か書けるかを先に見て (EACCES)、ほかは EOPNOTSUPP。拡張属性は許し (user.* は読むと ENODATA、
+  書くと EPERM) を見てから EOPNOTSUPP で、一覧は空 (pidfs の trusted.* はまだ: doc/todo.json の pidfs-xattr)。
+  flock と fcntl のロックはとれて、同じ 1 つの inode のものなので、ほかの種類の fd のロックともぶつかる。inotify、
+  fanotify、eventfd、signalfd、timerfd、epoll の lseek はいつも 0 (noop_llseek)。splice で読み書きできない (EINVAL。
+  読むほうはパイプがあくのを先に待つ)
+- inotify の名前のあるものの変化 (chmod、chown、utimensat、拡張属性) は、変える前にたどったものに知らせる ("." の x を
+  落として、もうたどれなくても。リンクの先のものに)。同じ inotify の fd には、入っているディレクトリ (名前つき) が先、
+  そのものがあと。Linux の fsnotify_change と同じく、chown は -1, -1 で何も落とさなければ知らせない。utimensat は両方の
+  時刻なら IN_ATTRIB、atime だけなら IN_ACCESS、mtime だけなら IN_MODIFY
 - mknodat は種類を名前をたどる前に見る (ディレクトリは EPERM、知らない種類は EINVAL)。装置の CAP_MKNOD は、あるか
   (EEXIST) と書けるか (EACCES) のあと。文字の装置の 0:0 (overlayfs の whiteout) はだれでも作れる。mode は 16 ビット、
   dev は 32 ビットで見る (上の 32 ビットだけの dev は 0)

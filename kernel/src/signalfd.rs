@@ -47,6 +47,9 @@ impl file::FileOps for SignalFile {
     fn describe(&self) -> alloc::string::String {
         "anon_inode:[signalfd]".into()
     }
+    fn noop_seek(&self) -> bool {
+        true
+    }
     fn class(&self) -> usize {
         9
     }

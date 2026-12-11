@@ -106,18 +106,6 @@ pub fn base_ino(dirfd: i64, path: &str) -> Result<Option<(InodeRef, String)>, i6
     }
 }
 
-fn base_dir(dirfd: i64, path: &str) -> Result<String, i64> {
-    if path.starts_with('/') || dirfd == AT_FDCWD {
-        return Ok(proc::current().files().cwd.clone());
-    }
-    let f = file_of(dirfd as u64)?;
-    let f = f.borrow();
-    match &f.kind {
-        Kind::Inode(i, p) if i.meta().is_dir() => Ok(p.clone()),
-        _ => Err(-ENOTDIR),
-    }
-}
-
 /// dirfd + path の inode。path が空で AT_EMPTY_PATH なら dirfd 自身
 pub fn at(dirfd: i64, pathp: usize, flags: u64) -> Result<InodeRef, i64> {
     let path = user_str(pathp)?;
@@ -226,20 +214,6 @@ fn new_name(p: &vfs::Parent) -> Result<(), i64> {
         return Err(-ENOENT);
     }
     Ok(())
-}
-
-fn parent_at(dirfd: i64, pathp: usize) -> Result<(InodeRef, String), i64> {
-    parent_full(dirfd, pathp).map(|(p, n, _)| (p, n))
-}
-
-/// parent_at と、作る・消すもののパス (先頭 / なし。landlock でくらべる)
-fn parent_full(dirfd: i64, pathp: usize) -> Result<(InodeRef, String, String), i64> {
-    let path = user_str(pathp)?;
-    let base = base_dir(dirfd, &path)?;
-    let r = vfs::parent_path(&base, &path)?;
-    // 作る・消す・名前を変えるところ: 読むだけのマウントの下なら EROFS
-    vfs::check_writable(&r.2)?;
-    Ok(r)
 }
 
 /// dirfd + path が読むだけのマウントの下なら EROFS (chmod、chown、utimensat、truncate)
@@ -2561,6 +2535,10 @@ pub fn fchmod(fd: u64, mode: u64) -> R {
         p.perm.store(mode as u32 & 0o7777, Relaxed);
         return Ok(0);
     }
+    // 名前のない inode (inotify、eventfd ...: Linux の anon_inode_setattr と pidfs_setattr)
+    if f.borrow().anon() {
+        return Err(-vfs::EOPNOTSUPP);
+    }
     writable_fd(fd)?;
     lsm_fd(PathOp::Chmod, fd)?;
     chmod(&inode_of(fd)?, mode)?;
@@ -2571,8 +2549,9 @@ pub fn fchmod(fd: u64, mode: u64) -> R {
 pub fn fchmodat(dirfd: i64, pathp: usize, mode: u64) -> R {
     writable_at(dirfd, pathp, 0)?;
     lsm_at(PathOp::Chmod, dirfd, pathp, 0)?;
-    chmod(&at(dirfd, pathp, 0)?, mode)?;
-    attrib_at(dirfd, pathp);
+    let (ino, full) = at_attrib(dirfd, &user_str(pathp)?, 0)?;
+    chmod(&ino, mode)?;
+    attrib(full.as_deref(), &ino);
     Ok(0)
 }
 
@@ -2586,25 +2565,40 @@ pub fn fchmodat2(dirfd: i64, pathp: usize, mode: u64, flags: u64) -> R {
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         return fchmod(dirfd as u64, mode);
     }
-    let ino = at_path(dirfd, &path, flags & AT_SYMLINK_NOFOLLOW)?;
+    let (ino, full) = at_attrib(dirfd, &path, flags & AT_SYMLINK_NOFOLLOW)?;
     if ino.meta().mode & S_IFMT == vfs::S_IFLNK {
         return Err(-95); // EOPNOTSUPP
     }
     writable_at(dirfd, pathp, flags & AT_SYMLINK_NOFOLLOW)?;
     lsm_at(PathOp::Chmod, dirfd, pathp, flags & AT_SYMLINK_NOFOLLOW)?;
     chmod(&ino, mode)?;
-    attrib_at(dirfd, pathp);
+    attrib(full.as_deref(), &ino);
     Ok(0)
 }
 
-/// 属性が変わった (inotify の IN_ATTRIB): Linux と同じく、入っているディレクトリ (名前つき)、それからそのもの
-fn attrib_at(dirfd: i64, pathp: usize) {
-    if inotify::active()
-        && let Ok((parent, name)) = parent_at(dirfd, pathp)
-        && let Ok(ino) = parent.lookup(&name)
+/// 属性を変えるもの (at_path と同じ) と、見張る人がいればそのパス (先頭 / なし): 知らせ (inotify の IN_ATTRIB)
+/// は、変える前にたどったものに (Linux の dentry: "." の x を落として、もうたどりなおせなくても。リンクの先も)
+fn at_attrib(dirfd: i64, path: &str, flags: u64) -> Result<(InodeRef, Option<String>), i64> {
+    if inotify::active() && !path.is_empty() {
+        return at_full(dirfd, path, flags).map(|(p, i)| (i, Some(p)));
+    }
+    at_path(dirfd, path, flags).map(|i| (i, None))
+}
+
+/// 属性が変わった (inotify の IN_ATTRIB): Linux と同じく、入っているディレクトリ (名前つき)、それからそのもの。full は
+/// 変える前にたどったパス
+fn attrib(full: Option<&str>, ino: &InodeRef) {
+    changed(full, ino, inotify::IN_ATTRIB);
+}
+
+/// 名前のあるものが変わった (Linux の fsnotify_change。mask は IN_ATTRIB か、時刻の片方だけなら IN_ACCESS か IN_MODIFY)
+fn changed(full: Option<&str>, ino: &InodeRef, mask: u32) {
+    if let Some(full) = full
+        && inotify::active()
     {
         let isdir = if ino.meta().is_dir() { inotify::IN_ISDIR } else { 0 };
-        inotify::dentry(Some((&parent, &name)), &ino, inotify::IN_ATTRIB | isdir);
+        let parent = notify_parent(full);
+        inotify::dentry(parent.as_ref().map(|(d, n)| (d, n.as_str())), ino, mask | isdir);
     }
 }
 
@@ -2621,9 +2615,7 @@ fn attrib_fd(fd: u64) {
         && let Ok(f) = file_of(fd)
         && let Some((ino, p)) = f.borrow().node()
     {
-        let isdir = if ino.meta().is_dir() { inotify::IN_ISDIR } else { 0 };
-        let parent = vfs::parent_of("", &alloc::format!("/{}", p)).ok();
-        inotify::dentry(parent.as_ref().map(|(d, n)| (d, n.as_str())), ino, inotify::IN_ATTRIB | isdir);
+        attrib(Some(p), ino);
     }
 }
 
@@ -2666,7 +2658,9 @@ fn chown_ids(uid: u64, gid: u64) -> Result<(Option<u32>, Option<u32>), i64> {
     Ok((uid, gid))
 }
 
-fn chown(ino: &InodeRef, uid: u64, gid: u64) -> R {
+/// 答えは、知らせる (IN_ATTRIB) ものがあるか: Linux の fsnotify_change は ATTR_UID か ATTR_GID (同じ id にしても) か
+/// ATTR_MODE (setuid と setgid を落とした) だけを知らせる (-1, -1 で何も落とさなければ、時刻 ctime だけで知らせない)
+fn chown(ino: &InodeRef, uid: u64, gid: u64) -> Result<bool, i64> {
     may_setattr(ino)?;
     let c = cred::current();
     let m = ino.meta();
@@ -2683,7 +2677,7 @@ fn chown(ino: &InodeRef, uid: u64, gid: u64) -> R {
     if mode != m.mode {
         ino.set_mode(mode & 0o7777)?;
     }
-    Ok(0)
+    Ok(uid.is_some() || gid.is_some() || mode != m.mode)
 }
 
 /// fd のもの (ファイルとパイプ。パイプは pipefs の inode の持ち主を変える)。O_PATH の fd は、fchown では EBADF、
@@ -2715,11 +2709,17 @@ fn chown_fd(fd: u64, uid: u64, gid: u64, opath_ok: bool) -> R {
         p.ctime.store(crate::timer::stamp_ns(), Relaxed);
         return Ok(0);
     }
+    // 名前のない inode (Linux の anon_inode_setattr と pidfs_setattr: -1, -1 でも)。uid と gid の形は先に見る
+    if f.borrow().anon() {
+        chown_ids(uid, gid)?;
+        return Err(-vfs::EOPNOTSUPP);
+    }
     writable_fd(fd)?;
     lsm_fd(PathOp::Chown, fd)?;
     let ino = inode_of(fd)?;
-    chown(&ino, uid, gid)?;
-    attrib_fd(fd);
+    if chown(&ino, uid, gid)? {
+        attrib_fd(fd);
+    }
     Ok(0)
 }
 
@@ -2738,12 +2738,18 @@ pub fn fchownat(dirfd: i64, pathp: usize, uid: u64, gid: u64, flags: u64) -> R {
         }
         let cwd = proc::current().files().cwd.clone();
         vfs::check_writable(cwd.trim_start_matches('/'))?;
-        return chown(&vfs::cwd_inode(&cwd)?, uid, gid);
+        let ino = vfs::cwd_inode(&cwd)?;
+        if chown(&ino, uid, gid)? {
+            attrib(Some(&cwd), &ino);
+        }
+        return Ok(0);
     }
     writable_at(dirfd, pathp, flags)?;
     lsm_at(PathOp::Chown, dirfd, pathp, flags)?;
-    chown(&at(dirfd, pathp, flags)?, uid, gid)?;
-    attrib_at(dirfd, pathp);
+    let (ino, full) = at_attrib(dirfd, &path, flags)?;
+    if chown(&ino, uid, gid)? {
+        attrib(full.as_deref(), &ino);
+    }
     Ok(0)
 }
 
@@ -2795,6 +2801,23 @@ pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
                 (vfs::S_IFSOCK | mode, uid, gid)
             })
         };
+        // 名前のない inode (Linux の anon_inode_setattr と pidfs_setattr): いまの時刻にするだけなら、持ち主か書ける
+        // ことを先に見る (may_setattr の ATTR_TOUCH)
+        if f.borrow().anon() {
+            let ns_ok = |ns: i64| ns == UTIME_NOW || ns == UTIME_OMIT || (0..1_000_000_000).contains(&ns);
+            if t.is_some_and(|t| !ns_ok(t[0].1) || !ns_ok(t[1].1)) {
+                return Err(crate::why::inval());
+            }
+            let s = f.borrow().stat();
+            let mut m = vfs::Meta::default();
+            (m.mode, m.uid, m.gid) = (s.mode, s.uid, s.gid);
+            let c = cred::current();
+            let touch = t.is_none_or(|t| t[0].1 == UTIME_NOW && t[1].1 == UTIME_NOW);
+            if touch && !c.owns(&m) && !c.may(&m, PW, false) {
+                return Err(-cred::EACCES);
+            }
+            return Err(-vfs::EOPNOTSUPP);
+        }
         if let Some((mode, uid, gid)) = owner {
             use core::sync::atomic::Ordering::Relaxed;
             let ns_ok = |ns: i64| ns == UTIME_NOW || ns == UTIME_OMIT || (0..1_000_000_000).contains(&ns);
@@ -2875,11 +2898,13 @@ pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
     };
     break_deleg(&ino)?;
     ino.set_times(when(0), when(1))?;
-    if by_fd {
-        attrib_fd(dirfd as u64);
-    } else {
-        attrib_at(dirfd, pathp);
-    }
+    // 知らせ (Linux の fsnotify_change): 両方の時刻なら IN_ATTRIB、atime だけなら IN_ACCESS、mtime だけなら IN_MODIFY
+    let mask = match t.map(|t| (t[0].1 != UTIME_OMIT, t[1].1 != UTIME_OMIT)) {
+        Some((true, false)) => inotify::IN_ACCESS,
+        Some((false, true)) => inotify::IN_MODIFY,
+        _ => inotify::IN_ATTRIB,
+    };
+    changed(Some(&full), &ino, mask);
     Ok(0)
 }
 
@@ -4590,10 +4615,11 @@ impl Xt {
     }
 }
 
-/// xattr のシステムコールの相手: fd があればそれ (O_PATH や開いていないものは EBADF。パイプとソケットのほかの inode
-/// のないものは EINVAL)、なければ dirfd と path (flags の AT_SYMLINK_NOFOLLOW と AT_EMPTY_PATH)。write なら読むだけの
-/// マウントは EROFS
-fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bool) -> Result<Xt, i64> {
+/// xattr のシステムコールの相手: fd があればそれ (O_PATH や開いていないものは EBADF。パイプとソケットと名前のない
+/// inode のほかの、inode のないものは EINVAL)、なければ dirfd と path (flags の AT_SYMLINK_NOFOLLOW と
+/// AT_EMPTY_PATH)。write なら読むだけのマウントは EROFS。書くなら、パスでたどったもののパス (先頭 / なし: 変わった
+/// ことの知らせ。xattr_changed) も
+fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bool) -> Result<(Xt, Option<String>), i64> {
     use core::sync::atomic::Ordering::Relaxed;
     match fd {
         Some(fd) => {
@@ -4606,7 +4632,7 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
             }
             let mut m = vfs::Meta::default();
             if let Some((i, _)) = f.borrow().node() {
-                return Ok(Xt::Ino(i.clone()));
+                return Ok((Xt::Ino(i.clone()), None));
             }
             let sock = match &f.borrow().kind {
                 Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
@@ -4617,9 +4643,15 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
                     (m.mode, m.uid, m.gid) = (vfs::S_IFSOCK | mode, uid, gid);
                     Some(o.clone())
                 }
+                // 名前のない inode (inotify、eventfd ...: Linux の anon_inode_inode)。xattr はないが許しは見る
+                _ if f.borrow().anon() => {
+                    let s = f.borrow().stat();
+                    (m.mode, m.uid, m.gid) = (s.mode, s.uid, s.gid);
+                    None
+                }
                 _ => return Err(crate::why::inval()),
             };
-            Ok(Xt::Anon(m, sock))
+            Ok((Xt::Anon(m, sock), None))
         }
         // 書くなら、たどるのは 1 度 (Linux の filename_setxattr: たどってから mnt_want_write。2 度たどると FUSE の許しを
         // 2 度たずねる)
@@ -4628,21 +4660,23 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
             if path.is_empty() {
                 let ino = at_path(dirfd, &path, flags)?;
                 writable_at(dirfd, pathp, flags)?;
-                return Ok(Xt::Ino(ino));
+                let cwd = (dirfd == AT_FDCWD).then(|| proc::current().files().cwd.trim_start_matches('/').into());
+                return Ok((Xt::Ino(ino), cwd));
             }
             let (p, ino) = at_full(dirfd, &path, flags)?;
             vfs::check_writable(&p)?;
-            Ok(Xt::Ino(ino))
+            Ok((Xt::Ino(ino), Some(p)))
         }
-        None => at(dirfd, pathp, flags).map(Xt::Ino),
+        None => at(dirfd, pathp, flags).map(|i| (Xt::Ino(i), None)),
     }
 }
 
-/// 拡張属性が変わった (inotify の IN_ATTRIB)
-fn xattr_changed(fd: Option<u64>, dirfd: i64, pathp: usize) {
-    match fd {
-        Some(fd) => attrib_fd(fd),
-        None => attrib_at(dirfd, pathp),
+/// 拡張属性が変わった (inotify の IN_ATTRIB): fd か、変える前にたどったパス (xattr_target)
+fn xattr_changed(fd: Option<u64>, full: Option<&str>, ino: &Xt) {
+    match (fd, ino) {
+        (Some(fd), _) => attrib_fd(fd),
+        (None, Xt::Ino(i)) => attrib(full, i),
+        _ => {}
     }
 }
 
@@ -4660,9 +4694,9 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     if size != 0 {
         proc::current().pt().copy_in(&mut v, value).ok_or(-EFAULT)?;
     }
-    let ino = xattr_target(fd, dirfd, pathp, at_flags, true)?;
+    let (ino, full) = xattr_target(fd, dirfd, pathp, at_flags, true)?;
     if let Some(k) = vfs::acl::kind(&name) {
-        return set_acl(fd, dirfd, pathp, &ino, k, (size != 0).then_some(&v[..]));
+        return set_acl(fd, full.as_deref(), &ino, k, (size != 0).then_some(&v[..]));
     }
     if name == crate::cred::FCAPS && size != 0 {
         // vfs_caps の形 (Linux の validheader: 版 2 は 20 バイト、版 3 は 24。版 1 はつけられない)、CAP_SETFCAP、書く形
@@ -4683,7 +4717,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
     }
     ino.break_deleg()?;
     ino.setxattr(&name, Some(&v), flags as u32)?;
-    xattr_changed(fd, dirfd, pathp);
+    xattr_changed(fd, full.as_deref(), &ino);
     Ok(0)
 }
 
@@ -4692,7 +4726,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
 /// ファイルは EPERM、delegation をこわし、ACL を持たなければ EOPNOTSUPP、ディレクトリでないものの default は EACCES (消す
 /// のは何もせずに 0)、持ち主か CAP_FOWNER でなければ EPERM、posix_acl_valid (EINVAL)、それからファイルシステム。
 /// XATTR_CREATE と XATTR_REPLACE は見ない
-fn set_acl(fd: Option<u64>, dirfd: i64, pathp: usize, ino: &Xt, kind: usize, v: Option<&[u8]>) -> R {
+fn set_acl(fd: Option<u64>, full: Option<&str>, ino: &Xt, kind: usize, v: Option<&[u8]>) -> R {
     let acl = match v {
         Some(v) => vfs::acl::from_xattr(v, &|u, id| if u { crate::ns::take_uid(id).ok() } else { crate::ns::take_gid(id).ok() })?,
         None => None,
@@ -4718,14 +4752,14 @@ fn set_acl(fd: Option<u64>, dirfd: i64, pathp: usize, ino: &Xt, kind: usize, v: 
         }
         ino.set_acl(kind, acl.as_ref())?;
     }
-    xattr_changed(fd, dirfd, pathp);
+    xattr_changed(fd, full, ino);
     Ok(0)
 }
 
 /// getxattr、lgetxattr、fgetxattr、getxattrat (大きさ 0 は値の大きさ、小さければ ERANGE、65536 より大きい buf は 65536 に)
 pub fn getxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep: usize, value: usize, size: usize) -> R {
     let name = xattr_name(namep)?;
-    let ino = xattr_target(fd, dirfd, pathp, at_flags, false)?;
+    let (ino, _) = xattr_target(fd, dirfd, pathp, at_flags, false)?;
     // ACL は見せる形にしなおす (Linux の do_get_acl と vfs_get_acl: xattr_permission は見ない。持たない・シンボリック
     // リンクは EOPNOTSUPP、なければ ENODATA)
     if let Some(k) = vfs::acl::kind(&name) {
@@ -4772,7 +4806,7 @@ pub fn getxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
 
 /// listxattr、llistxattr、flistxattr、listxattrat: 名前を 0 で区切って。trusted.* は CAP_SYS_ADMIN のときだけ
 pub fn listxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, list: usize, size: usize) -> R {
-    let ino = xattr_target(fd, dirfd, pathp, at_flags, false)?;
+    let (ino, _) = xattr_target(fd, dirfd, pathp, at_flags, false)?;
     if let Some(r) = ino.listxattr_sized(size.min(XATTR_LIST_MAX)) {
         let (n, v) = r?;
         if size == 0 {
@@ -4804,15 +4838,15 @@ pub fn listxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, list:
 /// removexattr、lremovexattr、fremovexattr、removexattrat (なければ ENODATA)
 pub fn removexattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep: usize) -> R {
     let name = xattr_name(namep)?;
-    let ino = xattr_target(fd, dirfd, pathp, at_flags, true)?;
+    let (ino, full) = xattr_target(fd, dirfd, pathp, at_flags, true)?;
     if let Some(k) = vfs::acl::kind(&name) {
-        return set_acl(fd, dirfd, pathp, &ino, k, None);
+        return set_acl(fd, full.as_deref(), &ino, k, None);
     }
     xattr_permission(&ino, &name, true)?;
     xattr_security(&name, &ino)?;
     ino.break_deleg()?;
     ino.setxattr(&name, None, 2)?;
-    xattr_changed(fd, dirfd, pathp);
+    xattr_changed(fd, full.as_deref(), &ino);
     Ok(0)
 }
 

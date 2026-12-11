@@ -110,6 +110,10 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
             verify_pos(pos, len)?;
             // 中身の前の許し (Linux の do_splice_from の rw_verify_area)
             file::rw_perm(&fo, true, pos as u64, len)?;
+            // 名前のない inode (eventfd ...) は splice_write を持たない (Linux の do_splice_from: EINVAL)
+            if fo.borrow().anon() {
+                return Err(crate::why::inval());
+            }
             let n = splice_pipe_to(&a, &fo, pos, len, nb(&fi), flags & SPLICE_F_MORE != 0)?;
             if n > 0 {
                 pos += n as i64;
@@ -319,6 +323,10 @@ fn splice_stream_to_pipe(f: &FileRef, p: &alloc::rc::Rc<file::PipeCell>, len: us
     // AF_UNIX のソケット (FileOps::splice_to_pipe: Linux の sock_splice_read)
     if let Some(r) = ops_of(f).and_then(|o| o.splice_to_pipe(f, 0, p, len, nonblock)) {
         return r;
+    }
+    // 名前のない inode (inotify、eventfd ...) は splice_read を持たない (Linux の do_splice_read: EINVAL)
+    if f.borrow().anon() {
+        return Err(crate::why::inval());
     }
     let free = {
         let pp = p.borrow();
@@ -621,6 +629,10 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
                             Err(e) if done == 0 => return Err(e),
                             Err(_) => break,
                         };
+                        // 名前のない inode (eventfd ...) は splice_write がない (do_splice_from: 読めてから EINVAL)
+                        if fo.borrow().anon() {
+                            return Err(crate::why::inval());
+                        }
                         let w = match file::write(&fo, &tmp[..k]) {
                             Ok(w) => w,
                             Err(e) if done == 0 => {

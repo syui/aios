@@ -313,8 +313,8 @@ pub fn self_event(ino: &InodeRef, mask: u32) {
     }
 }
 
-/// 開いたファイルに起きたこと (書く、開く、閉じる、属性): その inode と、入っているディレクトリ (名前つき) に。
-/// path は開いたときのパス (先頭 / なし)
+/// 開いたファイルに起きたこと (書く、開く、閉じる、属性): 入っているディレクトリ (名前つき)、それからその inode に
+/// (Linux の fsnotify_handle_event: 同じ inotify の fd の列では親が先)。path は開いたときのパス (先頭 / なし)
 pub fn file_event(path: &str, ino: &InodeRef, mask: u32) {
     // 見張っている人がいても、このできごと (読むたびの IN_ACCESS など) をだれも待っていなければすぐ戻る。
     // 親ディレクトリを探す (パスをたどる) のは、ほかのものを見張っている (ディレクトリかもしれない) ときだけ
@@ -324,13 +324,13 @@ pub fn file_event(path: &str, ino: &InodeRef, mask: u32) {
         return;
     }
     let mask = if ino.meta().is_dir() { mask | IN_ISDIR } else { mask };
-    deliver(id, mask, 0, None);
     if others
         && let Some((dir, name)) = vfs::notify::parent(path)
         && !name.is_empty()
     {
         deliver(dir.id(), mask, 0, Some(&name));
     }
+    deliver(id, mask, 0, None);
 }
 
 /// inode がなくなった (リンクが 0 か、ディレクトリを消した): IN_DELETE_SELF、それから watch を外して IN_IGNORED
@@ -431,6 +431,9 @@ pub struct InotifyFile(pub InotifyRef);
 impl file::FileOps for InotifyFile {
     fn describe(&self) -> alloc::string::String {
         "anon_inode:inotify".into()
+    }
+    fn noop_seek(&self) -> bool {
+        true
     }
     fn fasync_key(&self) -> Option<usize> {
         Some(chan(&self.0))
