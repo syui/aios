@@ -6674,14 +6674,15 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 11 => s.recverr as i32,
                 12 => s.recvttl as i32,
                 13 => s.recvtos as i32,
-                // IP_MTU: みちがなければ ENOTCONN (ループバックは 65535)。TCP はつなぎかけやことわられたあとも
+                // IP_MTU: みちがなければ ENOTCONN。あて先が自分 (lo のみち) なら 65535 (lo の 65536 を IP_MAX_MTU で
+                // おさえる)、ほかは eth0 の 1500。bind した番地にはよらない。TCP はつなぎかけやことわられたあとも
                 // (Linux の sk_dst_get)
                 14 => {
                     let connected = if s.tcp { s.dst } else { s.state == St::Established };
                     if !connected {
                         return Err(-ENOTCONN);
                     }
-                    if s.ext.is_some() { 1500 } else { 65535 }
+                    if s.daddr == 0 || is_local(s.daddr, s.net) { 65535 } else { 1500 }
                 }
                 15 => s.freebind as i32,
                 21 => s.minttl as i32,

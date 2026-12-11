@@ -1,7 +1,8 @@
 // ことわられた TCP の connect のあとの名前 (getsockname の番地とポート) と IP_MTU: RST、2 度めの connect (sock_error
 // で tcp_disconnect)、待つ connect、AF_UNSPEC で切ったもの、そのあとの listen (Linux 7.4 の unhashed_state で EINVAL。
 // listen の前にポートを持っていなければ、とったポートを返して名前のポートは 0: inet_csk_listen_start)、bind で決めた
-// ポートは持ったまま。IP_MTU は sk_dst_cache があるあいだ (つなぎかけ、ことわられたあとも) 答える
+// ポートは持ったまま。IP_MTU は sk_dst_cache があるあいだ (つなぎかけ、ことわられたあとも) 答える。UDP の IP_MTU は
+// あて先へのみちの MTU
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -121,5 +122,26 @@ int main(void) {
     t = socket(AF_INET, SOCK_STREAM, 0);
     r = bind(t, (struct sockaddr *)&a, sizeof a);
     printf("bind same port %d\n", r < 0 ? -errno : r);
+
+    // 6: UDP の IP_MTU はあて先へのみちの MTU (lo なら 65535)。bind した番地 (0.0.0.0 でも) にはよらない
+    const char *how[] = {"udp unbound", "udp any", "udp lo"};
+    for (int i = 0; i < 3; i++)
+        for (int port = 0; port <= 9; port += 9) {
+            fd = socket(AF_INET, SOCK_DGRAM, 0);
+            struct sockaddr_in u = {.sin_family = AF_INET};
+            if (i == 2)
+                u.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (i)
+                bind(fd, (struct sockaddr *)&u, sizeof u);
+            name(how[i], fd);
+            printf("connect port %d: %d\n", port, conn(fd, port));
+            name(how[i], fd);
+            close(fd);
+        }
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in any = {.sin_family = AF_INET, .sin_port = htons(9)};
+    r = connect(fd, (struct sockaddr *)&any, sizeof any);
+    printf("udp connect 0.0.0.0 %d\n", r < 0 ? -errno : r);
+    name("udp to any", fd);
     return 0;
 }

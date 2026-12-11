@@ -165,8 +165,8 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 ### いまの答え
 
 - 7.4-rc5: CI の 800 case が 0 differ (ただしをしない答えも同じ: のこる 3 つの手本のまちがいはこの 800 case に出ない)
-- 7.4-rc6: ext4 の種 20001〜20300 (op 80) と 40001〜40300、50001〜50300、70001〜70300、80001〜80300 (op 200)、tmpfs
-  の種 30001〜30300 と 60001〜60300、90001〜90300 (op 200)
+- 7.4-rc6: ext4 の種 20001〜20300 (op 80) と 40001〜40300、50001〜50300、70001〜70300、80001〜80300、100001〜100300
+  (op 200)、120001〜120600 (op 120)、tmpfs の種 30001〜30300 と 60001〜60300、90001〜90300、110001〜110300 (op 200)
 - 7.4-rc4: ext4 の種 9001〜9300 (op 100) と 10001〜10600 (op 150)、tmpfs の種 9001〜9300 (op 100) と 10001〜10300 (op 150)
 - 7.2.11 と 7.3: ext4 で 3000 の種 (80 op)、tmpfs で 1000 の種 (80 op)
 
@@ -273,6 +273,8 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
 - TCP の IP_MTU と IPV6_MTU は、みち (sk_dst_cache) を持つあいだ答える: connect でポートがとれたら持ち (つなぎかけ、
   ことわられたあとも)、tcp_disconnect で捨てる。つなごうとしたものの listen は EINVAL (7.4 の unhashed_state) で、listen
   の前にポートを持っていなければとったポートを返し、名前のポートは 0 (test/connfail.c)
+- IP_MTU の答えはあて先へのみちの MTU: 自分あて (lo) は 65535、ほかは eth0 の 1500。UDP も bind した番地 (0.0.0.0 でも)
+  にはよらない (test/connfail.c)
 - O_APPEND のソケットや装置へのパイプからの splice は EINVAL (sendfile も)。ふつうのファイルへはえらんだちがい copy-append
 - ソケットへの splice の SPLICE_F_MORE は MSG_MORE、ソケットの O_NONBLOCK は MSG_DONTWAIT (splice_to_socket)
 - UDP: 点数での相手さがし、ICMP の port unreachable (ECONNREFUSED、IP_RECVERR と MSG_ERRQUEUE)、MSG_MORE、truesize、
