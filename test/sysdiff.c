@@ -3374,14 +3374,15 @@ static void exec(int i, const struct op *o) {
         if (r == 0 && fd >= 0 && fd < 1024)
             alive[fd] = 0;
         // chosen unix-gc-now: 送られている途中の fd があるソケットを閉じたら、aios はそのときに輪を片づける。Linux では
-        // ほかの AF_UNIX のソケットを閉じて片づけ (unix_gc。kworker で) を起こし、終わるのを少し待ってまねる
+        // ほかの AF_UNIX のソケットを閉じて片づけ (unix_gc。kworker で) を起こし、終わるのを待ってまねる。kworker の fput
+        // は delayed_fput で 1 jiffy (HZ 250 で 4 ms) おくれてソケットを放すので、20 ms 待つ
         if (r == 0 && sock && rights_sent) {
             if (!on_aios) {
                 int d = socket(AF_UNIX, SOCK_DGRAM, 0);
                 if (d >= 0)
                     close(d);
             }
-            usleep(2000);
+            usleep(on_aios ? 2000 : 20000);
             say(" [chosen unix-gc-now]");
         }
         break;
