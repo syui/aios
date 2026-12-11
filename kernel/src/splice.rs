@@ -582,7 +582,9 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
         splice_file_to_pipe(&fi, &mut at, &p, count, nonblock)?
     } else {
         verify_pos(out_pos, count)?;
-        if !seekable {
+        // 読むほうに位置を動かす口 (FMODE_LSEEK) がなければ EINVAL (Linux の splice_direct_to_actor。eventfd などの
+        // noop_llseek のものは通って、0 バイトなら 0、ほかは splice_read がなく EINVAL)
+        if !seekable && !matches!(&fi.borrow().kind, Kind::Ops(o) if o.noop_seek()) {
             return Err(crate::why::inval());
         }
         // 書くほうの中身の前の許し (Linux の do_sendfile の rw_verify_area(WRITE))

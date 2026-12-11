@@ -387,7 +387,8 @@ fn rwf_check(f: &FileRef, flags: u32, write: bool) -> Result<(), i64> {
         }
         _ => (false, false, false),
     };
-    if dir && flags & !RWF_HIPRI != 0 {
+    // read_iter / write_iter のないもの (ディレクトリ、inotify、fanotify、eventfd の書きなど) は do_loop_readv_writev
+    if (dir || b.kind.rw_iter(write) == Some(false)) && flags & !RWF_HIPRI != 0 {
         return Err(-EOPNOTSUPP);
     }
     if flags & !RWF_SUPPORTED != 0 {
@@ -520,9 +521,8 @@ fn nowait_kick(ino: &InodeRef, pos: usize, len: usize) {
 fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: usize) -> R {
     const EAGAIN: i64 = 11;
     let f = file_of(fd)?;
-    if f.borrow().readable() {
-        verify_area(&f, len, false)?;
-    }
+    file::rw_mode(&f, false)?;
+    verify_area(&f, len, false)?;
     // ソケット (FileOps::readv)
     if let Some(r) = ops_of(&f).and_then(|o| o.readv(&f, &[(buf, len)], flags & RWF_NOWAIT != 0 || dontwait)) {
         return r;
@@ -619,9 +619,8 @@ fn write_sync(f: &FileRef, flags: u32, done: usize) -> Result<(), i64> {
 /// RWF_NOWAIT: パイプなら待たない (ふつうのファイルは rwf_check で EOPNOTSUPP)
 fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>) -> R {
     let f = file_of(fd)?;
-    if f.borrow().writable() {
-        verify_area(&f, len, true)?;
-    }
+    file::rw_mode(&f, true)?;
+    verify_area(&f, len, true)?;
     // ソケット (FileOps::writev)
     if let Some(r) = ops_of(&f).and_then(|o| o.writev(&f, &[(buf, len)], flags & RWF_NOWAIT != 0, flags & RWF_NOSIGNAL != 0)) {
         return r;
@@ -961,14 +960,37 @@ pub fn readv(fd: u64, iov: usize, cnt: usize) -> R {
     readv2(fd, iov, cnt, 0)
 }
 
-/// readv (preadv2 の off が -1 のときも): Linux の do_readv → vfs_readv の順 (EBADF、iovec の EINVAL / EFAULT、長さ 0 なら
-/// flags も見ずに 0、位置のしらべ、flags、読む)。入れ物ごとに読み、2 つめからは待たない (パイプは 1 つめに入った分で)。
-/// しくじっても、それまでに読めた分があればそれ (さわれない入れ物の EFAULT など)
+/// readv (preadv2 の off が -1 のときも): Linux の do_readv → vfs_readv の順 (EBADF、read のないものは EINVAL、iovec の
+/// EINVAL / EFAULT、長さ 0 なら flags も見ずに 0、位置のしらべ、flags、読む)。入れ物ごとに読み、2 つめからは待たない
+/// (パイプは 1 つめに入った分で)。しくじっても、それまでに読めた分があればそれ (さわれない入れ物の EFAULT など)。
+/// read_iter のもの (eventfd、timerfd、signalfd: FileOps::rw_iter) は入れ物みなで 1 回読む
+/// readv / preadv の知らせ: Linux の vfs_readv は 0 バイト (入れ物がみな 0 か、終わり) でも IN_ACCESS (read は 1 バイト
+/// より多く読んだときだけ。読んだ分の知らせは read のほうで)
+fn readv_notify(f: &FileRef, r: R) -> R {
+    if r == Ok(0)
+        && !f.borrow().nonotify
+        && let Some((i, path)) = inode_path(f)
+    {
+        inotify::file_event(&path, &i, inotify::IN_ACCESS);
+    }
+    r
+}
+
 fn readv2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     let f = file_of(fd)?;
-    if !f.borrow().readable() {
-        return Err(-EBADF);
-    }
+    let r = readv2_in(&f, fd, iov, cnt, flags);
+    readv_notify(&f, r)
+}
+
+/// read だけのもの (FileOps::rw_iter が Some(false): inotify、fanotify、eventfd の書き) の readv / writev は、Linux の
+/// do_loop_readv_writev のとおり長さ 0 の入れ物でも read / write を呼ぶ (inotify は EINVAL、eventfd は EINVAL)
+fn loop_rw(f: &FileRef, write: bool) -> bool {
+    f.borrow().kind.rw_iter(write) == Some(false)
+}
+
+fn readv2_in(f: &FileRef, fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
+    let f = f.clone();
+    file::rw_mode(&f, false)?;
     let v = iovecs(iov, cnt)?;
     let total = iov_total(&v)?;
     if total == 0 {
@@ -980,9 +1002,13 @@ fn readv2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     if let Some(r) = ops_of(&f).and_then(|o| o.readv(&f, &v, flags & RWF_NOWAIT != 0)) {
         return r;
     }
+    if f.borrow().kind.rw_iter(false) == Some(true) {
+        return read_gather(&f, &v, total, flags & RWF_NOWAIT != 0);
+    }
+    let lp = loop_rw(&f, false);
     let mut done: usize = 0;
     for (base, len) in v {
-        if len == 0 {
+        if len == 0 && !lp {
             continue;
         }
         match read_flags(fd, base, len, flags, done > 0, total - done) {
@@ -1005,9 +1031,7 @@ fn readv2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
 /// 12000 バイトなら 4096)。読むほうは read_flags。doc/linux.md の「aios がえらんだちがい」
 fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     let f = file_of(fd)?;
-    if !f.borrow().writable() {
-        return Err(-EBADF);
-    }
+    file::rw_mode(&f, true)?;
     let v = iovecs(iov, cnt)?;
     let total = iov_total(&v)?;
     if total == 0 {
@@ -1026,10 +1050,11 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     } else {
         None
     };
+    let lp = loop_rw(&f, true);
     let done = write_wrapped(flags, || {
         let mut done: usize = 0;
         for (base, len) in v {
-            if len == 0 {
+            if len == 0 && !lp {
                 continue;
             }
             match write_flags(fd, base, len, flags | SYNC_LATER, append) {
@@ -1049,6 +1074,25 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     Ok(done as i64)
 }
 
+/// read_iter のもの (FileOps::rw_iter) の readv: 入れ物みなの長さ (64 KiB まで) で 1 回読み、入れ物に分けて写す
+/// (Linux の copy_to_iter。eventfd の 8 バイトが 5 と 5 の入れ物にまたがっても読める)
+fn read_gather(f: &FileRef, v: &[(usize, usize)], total: usize, nowait: bool) -> R {
+    let mut tmp = crate::heap::try_vec(total.min(65536), true)?;
+    let n = file::read_opt(f, &mut tmp, nowait)?;
+    let mut done = 0;
+    for &(base, len) in v {
+        if done >= n {
+            break;
+        }
+        let k = len.min(n - done);
+        if let Err(e) = out(base, &tmp[done..done + k]) {
+            return if done == 0 { Err(e) } else { Ok(done as i64) };
+        }
+        done += k;
+    }
+    Ok(done as i64)
+}
+
 /// preadv2: off が -1 なら、いまの位置で readv。ほかは preadv と同じ
 pub fn preadv2(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
     if off == -1 {
@@ -1061,6 +1105,12 @@ pub fn preadv2(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
 /// いまの位置になるのは preadv2 だけ。前は preadv も -1 をいまの位置にしていた)
 pub fn preadv(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
     let f = positional(fd, off, false)?;
+    let r = preadv_in(&f, fd, iov, cnt, off, flags);
+    readv_notify(&f, r)
+}
+
+fn preadv_in(f: &FileRef, fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
+    let f = f.clone();
     let v = iovecs(iov, cnt)?;
     let total = iov_total(&v)?;
     if total == 0 {

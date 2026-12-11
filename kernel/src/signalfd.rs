@@ -59,8 +59,15 @@ impl file::FileOps for SignalFile {
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         read(self, dst, nonblock)
     }
-    fn write(&self, _src: &[u8], _nonblock: bool) -> Result<usize, i64> {
-        Err(crate::why::inval())
+    /// 読むのは read_iter だけ (書くのは EINVAL)、RWF_NOWAIT で読める (Linux の signalfd_fops と FMODE_NOWAIT)
+    fn can_rw(&self) -> (bool, bool) {
+        (true, false)
+    }
+    fn rw_iter(&self, write: bool) -> Option<bool> {
+        (!write).then_some(true)
+    }
+    fn nowait(&self) -> bool {
+        true
     }
     fn fdinfo(&self) -> alloc::string::String {
         // Linux と同じ: 待っているシグナルの組 (16 進)

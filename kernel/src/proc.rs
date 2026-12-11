@@ -2796,8 +2796,24 @@ pub fn pidfd_key() -> usize {
     &raw const K as usize
 }
 
+/// poll の印ごとの、さいごに起こした順の数 (epoll の ready list に、起こされた順で並べる: Linux の ep_poll_callback)。
+/// 印は 1024 の箱に散らす (重なれば、ほかの印の数になって順が少し変わるだけ)
+static WAKE_SEQ: [core::sync::atomic::AtomicU64; 1024] = [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
+static WAKE_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn wake_slot(key: usize) -> usize {
+    ((key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize
+}
+
+/// key がさいごに poll_wake された順の数 (0 はまだ)
+pub fn poll_woken_at(key: usize) -> u64 {
+    WAKE_SEQ[wake_slot(key)].load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// key (パイプや端末など) が変わった: それを見張って poll で眠っているものだけを起こす
 pub fn poll_wake(key: usize) {
+    let n = WAKE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    WAKE_SEQ[wake_slot(key)].store(n, core::sync::atomic::Ordering::Relaxed);
     let chan = poll_chan();
     wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.contains(&key)));
 }

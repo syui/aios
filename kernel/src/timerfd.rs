@@ -14,7 +14,6 @@ use core::cell::RefCell;
 
 const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
-const EBADF: i64 = 9;
 
 const CLOCK_REALTIME: u64 = 0;
 const CLOCK_MONOTONIC: u64 = 1;
@@ -112,7 +111,7 @@ pub fn create(clock: u64, flags: u64) -> Result<i64, i64> {
 }
 
 fn timer_of(fd: u64) -> Result<TimerRef, i64> {
-    let f = proc::current().files().get(fd).cloned().ok_or(-EBADF)?;
+    let f = file::fget(fd)?;
     let k = f.borrow();
     match k.kind.ops::<TimerFile>() {
         Some(t) => Ok(t.0.clone()),
@@ -164,12 +163,18 @@ pub fn fdinfo(t: &TimerRef) -> alloc::string::String {
     )
 }
 
+/// timerfd_settime: Linux の順 (新しい値を写す (EFAULT)、flags か値がおかしい (EINVAL)、fd (EBADF、timerfd でなければ
+/// EINVAL))
 pub fn settime(fd: u64, flags: u64, new: usize, old: usize) -> Result<i64, i64> {
-    let t = timer_of(fd)?;
+    const TFD_TIMER_CANCEL_ON_SET: u64 = 2;
     let pt = proc::current().pt();
     let mut b = [0u8; 32];
     pt.copy_in(&mut b, new).ok_or(-EFAULT)?;
+    if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
+        return Err(crate::why::inval());
+    }
     let (interval, value) = (ts_ns(&b[0..16])?, ts_ns(&b[16..32])?);
+    let t = timer_of(fd)?;
     let prev = current_spec(&mut t.borrow_mut());
     {
         let mut tm = t.borrow_mut();
@@ -313,8 +318,15 @@ impl file::FileOps for TimerFile {
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         read(&self.0, dst, nonblock)
     }
-    fn write(&self, _src: &[u8], _nonblock: bool) -> Result<usize, i64> {
-        Err(crate::why::inval())
+    /// 読むのは read_iter だけ (書くのは EINVAL)、RWF_NOWAIT で読める (Linux の timerfd_fops と FMODE_NOWAIT)
+    fn can_rw(&self) -> (bool, bool) {
+        (true, false)
+    }
+    fn rw_iter(&self, write: bool) -> Option<bool> {
+        (!write).then_some(true)
+    }
+    fn nowait(&self) -> bool {
+        true
     }
     fn fdinfo(&self) -> alloc::string::String {
         fdinfo(&self.0)

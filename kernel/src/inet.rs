@@ -252,8 +252,8 @@ pub struct Inet {
     /// TCP: 一度つながった (ESTABLISHED になった)。AF_UNSPEC の connect で切ると、つながったことのないものにもどる。
     /// aios がえらんだちがい send-notconn: つながったことのないものへ書くと ENOTCONN (Linux は EPIPE)
     was_conn: bool,
-    /// TCP: あて先へのみちを持つ (Linux の sk_dst_cache: connect でポートがとれたら持ち、tcp_disconnect で捨てる。
-    /// 受けた子ははじめから)。ことわられたり閉じたりしても持ったまま。IP_MTU と IPV6_MTU はこれで答える
+    /// TCP: あて先へのみちを持つ (Linux の sk_dst_cache: connect でポートがとれたら持ち、tcp_disconnect と IPv4 の
+    /// bind で捨てる。受けた子ははじめから)。ことわられたり閉じたりしても持ったまま。IP_MTU と IPV6_MTU はこれで答える
     dst: bool,
     /// SO_PROTOCOL
     protocol: u8,
@@ -477,6 +477,9 @@ static LISTENERS: Bkl<BTreeMap<(u64, u16), BTreeMap<u64, W>>> = Bkl::new(BTreeMa
 static ORPHANS: Bkl<BTreeMap<usize, InetRef>> = Bkl::new(BTreeMap::new());
 /// すべて (/proc/net/tcp と udp)。消えたものは new_sock で掃く (数が SWEEP をこえたときだけ: 均せば 1 つに O(1))
 static ALL: Bkl<Vec<W>> = Bkl::new(Vec::new());
+/// deliver_now が、受けた相手のためていたもの (MSG_MORE) を送っているところ (その送りで届いたものからは、
+/// さらに送らない)
+static PEER_PUSH: Bkl<bool> = Bkl::new(false);
 static SWEEP: Bkl<usize> = Bkl::new(64);
 /// 時刻でやることがあるもの: (その時刻, key) の順 (SYN のやりなおし、FIN_WAIT2 / TIME_WAIT の終わり)。tick は
 /// 時刻の来たものだけを見る
@@ -1569,6 +1572,9 @@ pub fn bind(u: &InetRef, a: &[u8]) -> R {
         s.sport = s.num;
         s.daddr = 0;
         s.dport = 0;
+        // みちも捨てる (Linux の __inet_bind の sk_dst_reset: ことわられた TCP を bind しなおすと IP_MTU は ENOTCONN。
+        // IPv6 の __inet6_bind は捨てない)
+        s.dst = false;
     }
     ext_udp_bind(u);
     Ok(0)
@@ -3634,6 +3640,19 @@ fn deliver_now(u: &InetRef, data: Vec<u8>, urg: bool) {
     }
     if has {
         wake_async(&p, crate::fasync::POLL_IN);
+    }
+    // データを受けた相手は、MSG_MORE でためていたものを送る (Linux の tcp_rcv_established の tcp_data_snd_check:
+    // TCP_CORK でなければ。lo の中は送ったものがすぐ ACK されるので、Nagle でも止まらない)
+    if has && !Rc::ptr_eq(&p, u) && !*PEER_PUSH.get() {
+        let push = {
+            let s = p.borrow();
+            !s.cork && !s.cork_buf.is_empty() && matches!(s.state, St::Established | St::CloseWait)
+        };
+        if push {
+            *PEER_PUSH.get() = true;
+            flush_cork(&p);
+            *PEER_PUSH.get() = false;
+        }
     }
 }
 

@@ -1792,6 +1792,10 @@ impl file::FileOps for FanotifyFile {
     fn write(&self, src: &[u8], _nonblock: bool) -> Result<usize, i64> {
         write(&self.0, src)
     }
+    /// read と write だけ (Linux の fanotify_fops: readv / writev は入れ物ごと、flags は RWF_HIPRI のほかは EOPNOTSUPP)
+    fn rw_iter(&self, _write: bool) -> Option<bool> {
+        Some(false)
+    }
     fn fdinfo(&self) -> String {
         fdinfo(&self.0)
     }

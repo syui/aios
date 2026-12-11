@@ -45,6 +45,9 @@
 #include <sys/syscall.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <poll.h>
 #include <pthread.h>
 #include <linux/futex.h>
@@ -64,6 +67,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef SYS_epoll_pwait2
+#define SYS_epoll_pwait2 441
+#endif
 #ifndef SYS_close_range
 #define SYS_close_range 436
 #endif
@@ -564,10 +570,11 @@ enum {
     OPEN, OPENAT2, CLOSE, WRITE, PWRITE, READ, PREAD, LSEEK, FTRUNCATE, TRUNCATE, FSTAT, STAT, MKDIR, UNLINK, RMDIR,
     RENAME, LINK, SYMLINK, READLINK, CHMOD, FCHMOD, ACCESS, GETDENTS, DUP, DUP3, FCNTL, PIPE, FSYNC,
     CHOWN, FCHOWN, UTIMENS, UMASK, FALLOC, COPYRANGE, SENDFILE, STATX, SPLICE, TEE, READV, WRITEV, PREADV2, PWRITEV2, MMAP, MUNMAP, MSYNC, MREAD, MWRITE, FLOCK, RLOCK, FORK, KILL, WAIT, CHLDACT, SETPGID, GETPGID,
-    FTHREAD, FUTEX, SOCKET, SOCKPAIR, BIND, LISTEN, CONNECT, ACCEPT, SEND, RECV, SHUTDOWN, SOCKOPT, SOCKNAME, POLL, XATTR, MKNOD, INOTIFY, NKIND};
+    FTHREAD, FUTEX, SOCKET, SOCKPAIR, BIND, LISTEN, CONNECT, ACCEPT, SEND, RECV, SHUTDOWN, SOCKOPT, SOCKNAME, POLL, XATTR, MKNOD, INOTIFY,
+    EVENTFD, TIMERFD, EPOLL, NKIND};
 static const unsigned weight[NKIND] = {14, 2, 5, 8, 4, 6, 3, 4, 3, 2, 4, 7, 6, 4, 3, 7, 4, 5, 3, 3, 2, 3, 4, 2, 2, 4, 4, 1,
                                        3, 2, 4, 1, 3, 3, 2, 3, 4, 2, 3, 3, 3, 3, 4, 1, 2, 4, 4, 5, 8, 4, 5, 5, 1, 2, 2,
-                                       1, 1, 2, 3, 2, 1, 2, 1, 4, 4, 1, 2, 1, 2, 4, 3, 2};
+                                       1, 1, 2, 3, 2, 1, 2, 1, 4, 4, 1, 2, 1, 2, 4, 3, 2, 1, 1, 2};
 // ソケットの case (case の 4 割): ソケットの op をこれだけ多く (つないで、送って、受けるところまで届くように)
 #define SOCKFOCUS 6
 // futex の case (のこりの 2 割): スレッドと futex の op をこれだけ多く
@@ -650,6 +657,58 @@ static const char mkt[] = {'p', 's', 'f', 'f', 'c', 0, 0, 0, 0};
 static const unsigned long long mkdev[] = {0, 0x103, 1ull << 32, 0x700};
 static const char *const mkdn[] = {"0", "1:3", "1<<32", "7:0"};
 static const unsigned mkdw[4] = {6, 2, 1, 1};
+// eventfd / timerfd / epoll の case (のこりの 1 割): その op をこれだけ多く (パイプも)
+#define EFOCUS 60
+static int efocus;
+// eventfd: op (EVENTFD の x: eventfd2、read、write) の重み、eventfd2 のはじめの値と flags (いつも EFD_NONBLOCK。1 は
+// O_WRONLY で EINVAL)、write の値 (~0 は EINVAL、max はあふれないぎりぎり) と長さ、read の長さ (8 より短いと EINVAL)
+static const unsigned efw[3] = {2, 4, 5};
+static const unsigned efinit[] = {0, 1, 3, 0xffffffffu};
+static const unsigned efinitw[4] = {5, 3, 2, 1};
+static const int efflv[] = {EFD_NONBLOCK, EFD_NONBLOCK | EFD_CLOEXEC, EFD_NONBLOCK | EFD_SEMAPHORE, EFD_NONBLOCK | 1};
+static const char *const effln[] = {"EFD_NONBLOCK", "EFD_NONBLOCK|EFD_CLOEXEC", "EFD_NONBLOCK|EFD_SEMAPHORE", "EFD_NONBLOCK|1"};
+static const unsigned efflw[4] = {5, 2, 4, 1};
+static const unsigned long long efval[] = {1, 2, 0, 0xfffffffffffffffeull, 0xffffffffffffffffull};
+static const char *const efvaln[] = {"1", "2", "0", "max", "~0"};
+static const unsigned efvalw[5] = {6, 3, 1, 2, 1};
+static const long long eflens[] = {8, 4, 16};
+static const unsigned eflenw[3] = {8, 1, 1};
+// timerfd: op (TIMERFD の x: timerfd_create、settime、gettime、read) の重み、時計 (ALARM は CAP_WAKE_ALARM がなくて
+// EPERM、99 は EINVAL。CPU の時計は aios がえらんだちがい (timerfd-cputime) なので選ばない)、create の flags (いつも
+// TFD_NONBLOCK。1 は EINVAL)、settime の flags (4 は EINVAL)、期限 (0 は止める、now はすぐ (ABSTIME なら 1 秒前。切れる
+// まで待つ)、1000s は 1000 秒あと、nsec が 10 億と負の秒は EINVAL)、くり返し (0、1000 秒、nsec が 10 億)
+static const unsigned tfw[4] = {2, 5, 3, 4};
+static const int tclkv[] = {CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_BOOTTIME, CLOCK_REALTIME_ALARM, 99};
+static const char *const tclkn[] = {"CLOCK_MONOTONIC", "CLOCK_REALTIME", "CLOCK_BOOTTIME", "CLOCK_REALTIME_ALARM", "99"};
+static const unsigned tclkw[5] = {6, 3, 2, 1, 1};
+static const int tflv[] = {TFD_NONBLOCK, TFD_NONBLOCK | TFD_CLOEXEC, TFD_NONBLOCK | 1};
+static const char *const tfln[] = {"TFD_NONBLOCK", "TFD_NONBLOCK|TFD_CLOEXEC", "TFD_NONBLOCK|1"};
+static const unsigned tflw[3] = {6, 3, 1};
+static const int tsflv[] = {0, TFD_TIMER_ABSTIME, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, TFD_TIMER_CANCEL_ON_SET, 4};
+static const char *const tsfln[] = {"0", "TFD_TIMER_ABSTIME", "TFD_TIMER_ABSTIME|TFD_TIMER_CANCEL_ON_SET", "TFD_TIMER_CANCEL_ON_SET", "4"};
+static const unsigned tsflw[5] = {5, 4, 2, 1, 1};
+static const char *const tvaln[] = {"0", "now", "1000s", "bad-nsec", "-1s"};
+static const unsigned tvalw[5] = {3, 5, 4, 1, 1};
+static const char *const tintn[] = {"0", "1000s", "bad-nsec"};
+static const unsigned tintw[3] = {6, 3, 1};
+// epoll: op (EPOLL の x: epoll_create1、epoll_ctl、epoll_pwait、epoll_pwait2。待つ長さはいつも 0) の重み、create1 の
+// flags (1 は EINVAL)、ctl の op (0 は EINVAL)、待つ数 (0 と -1 は EINVAL)
+static const unsigned epw[4] = {1, 7, 5, 1};
+static const int epcv[] = {0, EPOLL_CLOEXEC, 1};
+static const char *const epcn[] = {"0", "EPOLL_CLOEXEC", "1"};
+static const unsigned epcw[3] = {5, 3, 1};
+static const int epopv[] = {EPOLL_CTL_ADD, EPOLL_CTL_MOD, EPOLL_CTL_DEL, 0};
+static const char *const epopn[] = {"EPOLL_CTL_ADD", "EPOLL_CTL_MOD", "EPOLL_CTL_DEL", "0"};
+static const unsigned epopw[4] = {8, 3, 2, 1};
+static const int epmax[] = {8, 1, 2, 0, -1};
+static const unsigned epmaxw[5] = {6, 2, 2, 1, 1};
+static const struct {
+    unsigned v;
+    const char *n;
+} epbits[] = {{EPOLLIN, "IN"},         {EPOLLPRI, "PRI"},       {EPOLLOUT, "OUT"},         {EPOLLERR, "ERR"},
+              {EPOLLHUP, "HUP"},       {EPOLLRDNORM, "RDNORM"}, {EPOLLRDBAND, "RDBAND"},   {EPOLLWRNORM, "WRNORM"},
+              {EPOLLWRBAND, "WRBAND"}, {EPOLLMSG, "MSG"},       {EPOLLRDHUP, "RDHUP"},     {EPOLLEXCLUSIVE, "EXCLUSIVE"},
+              {EPOLLWAKEUP, "WAKEUP"}, {EPOLLONESHOT, "ONESHOT"}, {EPOLLET, "ET"}};
 
 static const char *names[] = {"a", "b", "c", "d"};
 
@@ -920,8 +979,12 @@ static int lastsame, lastlock = -1;
 #define SK_PEND 512
 #define SK_DATA 1024
 static int refsock[2 * MAXOPS], lastsock;
-// inotify の fd の ref の印 (inotify_init1 で作ったもの。dup はそれを引きつぐ)
-static int refino[2 * MAXOPS], lastino;
+// 名前のない inode の fd の ref の印 (AN_*: inotify_init1、eventfd2、timerfd_create、epoll_create1 で作ったもの。dup は
+// それを引きつぐ)
+enum { AN_INO = 1, AN_EFD, AN_TFD, AN_EP };
+static int refanon[2 * MAXOPS], lastanon;
+// epoll_ctl で ADD した (epoll の ref、相手の ref): MOD と DEL はたいていそれに
+static int neptgt, eptgt[MAXOPS][2];
 static int nbname, bnames[MAXOPS], bnref[MAXOPS], bnlisten[MAXOPS], sfocus, stfocus, sinet;
 static int niname, inames[MAXOPS], inref[MAXOPS], inlisten[MAXOPS], intype[MAXOPS];
 // ソケットの case の予定 (つなぐまでの op の並び: listen したら socket、connect、accept4 など)。7 割はそのとおりに
@@ -980,8 +1043,8 @@ static int genmap(void) {
 static void addref(int r, int pipe, int likely, int acc) {
     refsock[nref] = lastsock;
     lastsock = 0;
-    refino[nref] = lastino;
-    lastino = 0;
+    refanon[nref] = lastanon;
+    lastanon = 0;
     refs[nref] = r;
     refpipe[nref] = pipe;
     reflikely[nref] = likely;
@@ -992,7 +1055,7 @@ static void addref(int r, int pipe, int likely, int acc) {
 }
 
 static int genfd2(int *pipe, int *likely) {
-    *pipe = *likely = lastacc = lastdir = lastsock = lastino = 0;
+    *pipe = *likely = lastacc = lastdir = lastsock = lastanon = 0;
     lastorig = -1;
     if (nref == 0 || chance(4))
         return chance(50) ? REF_BAD : REF_BIG;
@@ -1013,7 +1076,7 @@ static int genfd2(int *pipe, int *likely) {
     lastdir = refdir[i];
     lastorig = reforig[i];
     lastsock = refsock[i];
-    lastino = refino[i];
+    lastanon = refanon[i];
     return refs[i];
 }
 
@@ -1042,7 +1105,7 @@ static int genpipe(int end) {
 static int genfile(int want) {
     int cand[2 * MAXOPS], n = 0, pipe;
     for (int i = 0; i < nref; i++)
-        if (!refpipe[i] && !refsock[i] && !refino[i] && reflikely[i] && (refacc[i] & want))
+        if (!refpipe[i] && !refsock[i] && !refanon[i] && reflikely[i] && (refacc[i] & want))
             cand[n++] = i;
     lastfile = 0;
     if (n == 0 || chance(10))
@@ -1061,7 +1124,7 @@ static int gensame(int want) {
     int cand[2 * MAXOPS], n = 0;
     lastsame = 0;
     for (int i = 0; i < nref; i++) {
-        if (refpipe[i] || refsock[i] || refino[i] || !reflikely[i] || reforig[i] < 0 || refdir[i])
+        if (refpipe[i] || refsock[i] || refanon[i] || !reflikely[i] || reforig[i] < 0 || refdir[i])
             continue;
         const struct op *a = &ops[reforig[i]];
         int other = 0;
@@ -1110,7 +1173,7 @@ static int reopen_same(struct op *o, int i) {
     static const int accbits[] = {1, 2, 3, 0};
     lastdir = 0;
     lastorig = i;
-    lastsock = lastino = 0;
+    lastsock = lastanon = 0;
     addref(2 * i, 0, 1, accbits[o->acc]);
     return 1;
 }
@@ -1120,11 +1183,11 @@ static int gendir(void) {
     return chance(88) ? REF_CWD : genfd(&pipe);
 }
 
-// inotify の fd (近いものほど)。なければ (と 1 割は) ほかの fd
-static int genino(void) {
+// 名前のない inode の fd で種類が kind (0 はどれでも) のもの (近いものほど)。なければ (と 1 割は) ほかの fd
+static int genanon(int kind) {
     int cand[2 * MAXOPS], n = 0, pipe;
     for (int i = 0; i < nref; i++)
-        if (refino[i])
+        if (refanon[i] && (kind == 0 || refanon[i] == kind))
             cand[n++] = i;
     if (n == 0 || chance(10))
         return genfd(&pipe);
@@ -1147,6 +1210,56 @@ static unsigned genmask(void) {
     for (int b = 0; b < 7; b++)
         if (chance(nflc[b]))
             m |= nflv[b];
+    return m;
+}
+
+// 種類が kind の名前のない inode の fd があるか
+static int anyanon(int kind) {
+    for (int k = 0; k < nref; k++)
+        if (refanon[k] == kind)
+            return 1;
+    return 0;
+}
+
+// op i が作る名前のない inode の fd の ref。できそうなら (ok)、その種類として覚え、ほかの op (read、write、poll、fstat
+// など) もよく選ぶ (できなければ、次の op がまた作る)
+static void newanon(int i, int kind, int ok) {
+    lastdir = 0;
+    lastorig = -1;
+    lastsock = 0;
+    lastanon = ok ? kind : 0;
+    addref(2 * i, 0, ok, 1);
+}
+
+// epoll_ctl の相手: たいてい待てるもの (名前のない inode、パイプ、ソケット)。まれに epoll 自身 (EINVAL) やほかの fd
+// (ふつうのファイルとディレクトリは EPERM)。MOD と DEL (mod) は、たいていその epoll に ADD したもの
+static int gentarget(int ep, int mod) {
+    int cand[2 * MAXOPS], n = 0, pipe;
+    if (mod && chance(75)) {
+        for (int k = 0; k < neptgt; k++)
+            if (eptgt[k][0] == ep)
+                cand[n++] = eptgt[k][1];
+        if (n)
+            return cand[chance(60) ? n - 1 - (int)pick(n < 3 ? n : 3) : (int)pick(n)];
+    }
+    for (int i = 0; i < nref; i++)
+        if ((refanon[i] || refpipe[i] || refsock[i]) && refs[i] != ep)
+            cand[n++] = i;
+    if (n == 0 || chance(12))
+        return chance(30) ? ep : genfd(&pipe);
+    return refs[cand[chance(50) ? n - 1 - (int)pick(n < 3 ? n : 3) : (int)pick(n)]];
+}
+
+// epoll_ctl の印: 待つもの (IN、OUT、PRI、RDHUP、まれに RDNORM、ERR、HUP) とフラグ (ET、ONESHOT、EXCLUSIVE、WAKEUP:
+// CAP_BLOCK_SUSPEND がなければ消える)
+static unsigned genepmask(void) {
+    static const unsigned bv[] = {EPOLLIN, EPOLLOUT, EPOLLPRI, EPOLLRDHUP, EPOLLRDNORM, EPOLLERR, EPOLLHUP,
+                                  EPOLLET, EPOLLONESHOT, EPOLLEXCLUSIVE, EPOLLWAKEUP};
+    static const int bc[] = {70, 40, 10, 15, 5, 4, 4, 30, 15, 8, 4};
+    unsigned m = 0;
+    for (int b = 0; b < 11; b++)
+        if (chance(bc[b]))
+            m |= bv[b];
     return m;
 }
 
@@ -1363,6 +1476,8 @@ static void gen(uint64_t seed, int n) {
     tfocus = !sfocus && chance(20);
     xfocus = !sfocus && !tfocus && chance(12);
     nfocus = !sfocus && !tfocus && !xfocus && chance(12);
+    efocus = !sfocus && !tfocus && !xfocus && !nfocus && chance(30);
+    neptgt = 0;
     // PI の語 (w3) の op は、case の中でみな PRIVATE か、みな共有か (ふつうのプログラムはまぜない)
     fpipriv = chance(65);
     ntref = 0;
@@ -1373,6 +1488,12 @@ static void gen(uint64_t seed, int n) {
         wknown[k] = 0;
     }
     nplan = 0;
+    // eventfd などの case は、はじめに epoll と待てるもの (eventfd、パイプ、timerfd) を作る
+    if (efocus) {
+        planop(EPOLL);
+        planop(chance(50) ? EVENTFD : PIPE);
+        planop(chance(50) ? TIMERFD : EVENTFD);
+    }
     memset(speer, -1, sizeof speer);
     memset(spend, -1, sizeof spend);
     // ソケットの case の型 (たいていこれで作る: つないで送れるように)。AF_INET の case は TCP か UDP
@@ -1382,8 +1503,10 @@ static void gen(uint64_t seed, int n) {
     for (int k = 0; k < NKIND; k++)
         w[k] = weight[k] * (sfocus && k >= SOCKET && k < POLL ? SOCKFOCUS : 1) * (tfocus && (k == FTHREAD || k == FUTEX) ? TFOCUS : 1) *
                (xfocus && k == XATTR ? XFOCUS : 1) * (nfocus && k == INOTIFY ? NFOCUS : 1) *
+               (efocus && (k == EVENTFD || k == TIMERFD || k == EPOLL) ? EFOCUS : 1) * (efocus && (k == PIPE || k == POLL) ? 3 : 1) *
                // inotify の case は、ファイルの op で知らせが起きるように、ソケットとスレッドの op をしない
-               (nfocus && ((k >= SOCKET && k < POLL) || k == FTHREAD || k == FUTEX) ? 0 : 1);
+               // (eventfd などの case もスレッドの op はしない)
+               (nfocus && ((k >= SOCKET && k < POLL) || k == FTHREAD || k == FUTEX) ? 0 : 1) * (efocus && (k == FTHREAD || k == FUTEX) ? 0 : 1);
     nref = 0;
     nmref = 0;
     nkref = 0;
@@ -1409,7 +1532,8 @@ static void gen(uint64_t seed, int n) {
         if (nref == 0 && o->kind != OPENAT2 && o->kind != TRUNCATE && o->kind != STAT && o->kind != MKDIR && o->kind != UNLINK && o->kind != RMDIR &&
             o->kind != RENAME && o->kind != LINK && o->kind != SYMLINK && o->kind != READLINK && o->kind != CHMOD && o->kind != ACCESS &&
             o->kind != CHOWN && o->kind != UTIMENS && o->kind != UMASK && o->kind != STATX && o->kind != SOCKET && o->kind != SOCKPAIR &&
-            o->kind != FTHREAD && o->kind != FUTEX && o->kind != XATTR && o->kind != MKNOD && o->kind != INOTIFY)
+            o->kind != FTHREAD && o->kind != FUTEX && o->kind != XATTR && o->kind != MKNOD && o->kind != INOTIFY && o->kind != EVENTFD &&
+            o->kind != TIMERFD && o->kind != EPOLL)
             o->kind = o->kind >= SOCKET && o->kind < POLL ? (chance(60) ? SOCKPAIR : SOCKET) : chance(80) ? OPEN : PIPE;
         // splice と tee はパイプがないとたいてい EINVAL なので、まだなければたいていパイプを作る
         if ((o->kind == SPLICE || o->kind == TEE) && chance(70)) {
@@ -1475,7 +1599,7 @@ static void gen(uint64_t seed, int n) {
             static const int accbits[] = {1, 2, 3, 0};
             lastdir = k == 'd';
             lastorig = i;
-            lastsock = lastino = 0;
+            lastsock = lastanon = 0;
             addref(2 * i, 0, o->d1 == REF_CWD && o->acc != 3 && !(o->of & odd) && (k || ((o->of & B_CREAT) && o->p1[0] && o->p1[0] != 'x')),
                    (o->of & (1u << 8)) ? 0 : accbits[o->acc]);
             break;
@@ -1627,7 +1751,7 @@ static void gen(uint64_t seed, int n) {
             o->x = chance(30);
             lastdir = 0;
             lastorig = -1;
-            lastsock = lastino = 0;
+            lastsock = lastanon = 0;
             addref(2 * i, 1, 1, 1);
             addref(2 * i + 1, 2, 1, 2);
             break;
@@ -1892,6 +2016,7 @@ static void gen(uint64_t seed, int n) {
             }
             lastdir = 0;
             lastorig = -1;
+            lastanon = 0;
             // できそうか (できないものはソケットとして覚えない: その fd に送る op がむだにならないように)
             {
                 int ok = !(o->acc & 2);
@@ -2010,6 +2135,7 @@ static void gen(uint64_t seed, int n) {
             int t = lastsock & 15;
             lastdir = 0;
             lastorig = -1;
+            lastanon = 0;
             // connect が来ていなければ、たいていできない (ソケットとして覚えない)
             lastsock = pend ? (t ? t : 1) | SK_CONN | (lastsock & SK_INET) : 0;
             addref(2 * i, 0, pend, 3);
@@ -2070,7 +2196,7 @@ static void gen(uint64_t seed, int n) {
             o->mode = o->x == 2 ? (chance(75) ? 0u : chance(50) ? 1u : 2u) : 0u;
             lastdir = 0;
             lastorig = -1;
-            lastsock = lastino = 0;
+            lastsock = lastanon = 0;
             if (o->x == 2)
                 addref(2 * i, 0, 1, 3);
             break;
@@ -2102,7 +2228,7 @@ static void gen(uint64_t seed, int n) {
             break;
         case POLL:
             // x: 0 poll (POLLIN|POLLOUT|POLLPRI|POLLRDHUP。待たない)、1 ioctl FIONREAD
-            o->fd = anysock() && chance(sfocus ? 80 : 40) ? gensock(0) : genfd(&pipe);
+            o->fd = efocus && chance(60) ? genanon(0) : anysock() && chance(sfocus ? 80 : 40) ? gensock(0) : genfd(&pipe);
             o->x = chance(35);
             break;
         case MMAP: {
@@ -2190,19 +2316,19 @@ static void gen(uint64_t seed, int n) {
         case INOTIFY: {
             int any = 0;
             for (int k = 0; k < nref; k++)
-                any |= refino[k];
+                any |= refanon[k] == AN_INO;
             o->x = !any && chance(85) ? 0 : (int)pickw(inw, 4);
             if (o->x == 0) {
                 o->y = (int)pickw(ninitw, 3);
                 lastdir = 0;
                 lastorig = -1;
                 lastsock = 0;
-                lastino = 1;
-                // 開けそうなもの (ほかの op が選ぶ fd) にしない: inotify の op は genino で選ぶ
+                lastanon = AN_INO;
+                // 開けそうなもの (ほかの op が選ぶ fd) にしない: inotify の op は genanon で選ぶ
                 addref(2 * i, 0, 0, 1);
                 break;
             }
-            o->fd = genino();
+            o->fd = genanon(AN_INO);
             if (o->x == 1) {
                 // 見張るところ: たいてい op が名前を作ったり消したりするところ (.) か、あるはずのもの
                 if (chance(30))
@@ -2218,6 +2344,62 @@ static void gen(uint64_t seed, int n) {
                 o->len = nlens[pickw(nlenw, 4)];
             break;
         }
+        case EVENTFD:
+            o->x = !anyanon(AN_EFD) && chance(85) ? 0 : (int)pickw(efw, 3);
+            if (o->x == 0) {
+                o->y = (int)pickw(efflw, 4);
+                o->mode = efinit[pickw(efinitw, 4)];
+                newanon(i, AN_EFD, o->y != 3);
+                break;
+            }
+            o->fd = genanon(AN_EFD);
+            o->len = eflens[pickw(eflenw, 3)];
+            if (o->x == 2)
+                o->y = (int)pickw(efvalw, 5);
+            break;
+        case TIMERFD:
+            // settime の y は flags、mode は期限、acc はくり返し、off は前のものを受けとるか
+            o->x = !anyanon(AN_TFD) && chance(85) ? 0 : (int)pickw(tfw, 4);
+            if (o->x == 0) {
+                o->y = (int)pickw(tclkw, 5);
+                o->mode = pickw(tflw, 3);
+                newanon(i, AN_TFD, o->y < 3 && o->mode != 2);
+                break;
+            }
+            o->fd = genanon(AN_TFD);
+            if (o->x == 1) {
+                o->y = (int)pickw(tsflw, 5);
+                o->mode = pickw(tvalw, 5);
+                o->acc = pickw(tintw, 3);
+                o->off = chance(30);
+            } else if (o->x == 3)
+                o->len = eflens[pickw(eflenw, 3)];
+            break;
+        case EPOLL:
+            // ctl の y は op、d1 は相手、mode は印、off は event が NULL (ADD と MOD は EFAULT)。待つものの y は数
+            o->x = !anyanon(AN_EP) && chance(85) ? 0 : (int)pickw(epw, 4);
+            if (o->x == 0) {
+                o->y = (int)pickw(epcw, 3);
+                newanon(i, AN_EP, o->y != 2);
+                break;
+            }
+            o->fd = genanon(AN_EP);
+            if (o->x == 1) {
+                // まだ何も ADD していない epoll には、たいてい ADD
+                int added = 0;
+                for (int k = 0; k < neptgt; k++)
+                    added |= eptgt[k][0] == o->fd;
+                o->y = !added && chance(85) ? 0 : (int)pickw(epopw, 4);
+                o->d1 = gentarget(o->fd, epopv[o->y] != EPOLL_CTL_ADD);
+                o->mode = genepmask();
+                o->off = chance(3);
+                if (epopv[o->y] == EPOLL_CTL_ADD && neptgt < MAXOPS) {
+                    eptgt[neptgt][0] = o->fd;
+                    eptgt[neptgt++][1] = o->d1;
+                }
+            } else
+                o->y = (int)pickw(epmaxw, 5);
+            break;
         }
     }
 }
@@ -2440,12 +2622,56 @@ static void *mres[MAXOPS];
 static size_t mlen[MAXOPS];
 static sigjmp_buf jb;
 
-// inotify の fd か (/proc/self/fd のリンク先で: dup したものも)
-static int isino(int fd) {
+// 名前のない inode の fd の種類 (AN_*。/proc/self/fd のリンク先で: dup したものも)。ちがえば 0
+static int anonof(int fd) {
+    static const char *const ln[] = {"anon_inode:inotify", "anon_inode:[eventfd]", "anon_inode:[timerfd]", "anon_inode:[eventpoll]"};
     char p[64], l[64];
     snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(p, l, sizeof l);
-    return n == 18 && memcmp(l, "anon_inode:inotify", 18) == 0;
+    for (int k = 0; k < 4; k++)
+        if (n == (ssize_t)strlen(ln[k]) && memcmp(l, ln[k], (size_t)n) == 0)
+            return AN_INO + k;
+    return 0;
+}
+
+// epoll の印の名前 (| でつなぐ。知らないビットは 16 進で)
+static const char *epmask(unsigned m, char *s, size_t n) {
+    s[0] = 0;
+    for (size_t b = 0; b < sizeof epbits / sizeof epbits[0]; b++)
+        if (m & epbits[b].v) {
+            snprintf(s + strlen(s), n - strlen(s), "%sEPOLL%s", s[0] ? "|" : "", epbits[b].n);
+            m &= ~epbits[b].v;
+        }
+    if (m || !s[0])
+        snprintf(s + strlen(s), n - strlen(s), "%s%#x", s[0] ? "|" : "", m);
+    return s;
+}
+
+// timerfd の時計 (/proc/self/fdinfo の clockid)。わからなければ CLOCK_MONOTONIC
+static int tfclock(int fd) {
+    char p[64], b[512];
+    snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
+    int f = open(p, O_RDONLY | O_CLOEXEC);
+    if (f < 0)
+        return CLOCK_MONOTONIC;
+    ssize_t n = read(f, b, sizeof b - 1);
+    close(f);
+    b[n > 0 ? n : 0] = 0;
+    const char *c = strstr(b, "clockid:");
+    return c ? atoi(c + 8) : CLOCK_MONOTONIC;
+}
+
+// timerfd の時間: {のこり、くり返し}。のこりは時間しだいなので 10 秒に切り上げ (~1000s)、くり返しはそのまま
+static void sayits(const struct itimerspec *t) {
+    long long v = (long long)t->it_value.tv_sec * 1000000000 + t->it_value.tv_nsec;
+    if (v == 0)
+        say(" {0, ");
+    else
+        say(" {~%llds, ", (v + 9999999999ll) / 10000000000ll * 10);
+    if (t->it_interval.tv_nsec)
+        say("%lld.%09lds}", (long long)t->it_interval.tv_sec, t->it_interval.tv_nsec);
+    else
+        say("%llds}", (long long)t->it_interval.tv_sec);
 }
 
 // inotify の印の名前 (| でつなぐ。知らないビットは 16 進で)
@@ -2493,11 +2719,16 @@ static void sayino(const unsigned char *b, long n) {
     }
 }
 
-// read で読んだもの: inotify ならできごと (cookie の値は出さない)、ほかは中身のハッシュ
+// read で読んだもの: inotify ならできごと (cookie の値は出さない)、eventfd と timerfd は数、ほかは中身のハッシュ
 static void sayread(int fd, long r) {
-    if (isino(fd))
+    int an = anonof(fd);
+    unsigned long long v;
+    if (an == AN_INO)
         sayino(rbuf, r);
-    else
+    else if ((an == AN_EFD || an == AN_TFD) && r == 8) {
+        memcpy(&v, rbuf, 8);
+        say(" =%llu", v);
+    } else
         say(" h%08x", fnv(rbuf, r));
 }
 static volatile sig_atomic_t jsig, injmp;
@@ -3577,7 +3808,7 @@ static void exec(int i, const struct op *o) {
     int umark = uino && at_mark(fd);
     // chosen send-notconn: 書く op の書く先 (ret が見る)
     wfd = -1;
-    if (o->kind == WRITE || o->kind == WRITEV || o->kind == PWRITEV2 || o->kind == SEND)
+    if (o->kind == WRITE || o->kind == WRITEV || o->kind == PWRITEV2 || o->kind == SEND || (o->kind == EVENTFD && o->x == 2))
         wfd = fd;
     else if (o->kind == SENDFILE || o->kind == COPYRANGE || o->kind == SPLICE)
         wfd = fdref(o->d2, o->fb, fd);
@@ -4082,6 +4313,9 @@ static void exec(int i, const struct op *o) {
             // 写す (同じ開いたファイルなら位置もひとつ)。読むほうに位置がなければ (パイプ)、O_APPEND によらず EINVAL
             int sim = im || (self && !on_aios);
             long long p = !sim ? 0 : (o->x & 1) ? in : (long long)syscall(SYS_lseek, fd, 0, SEEK_CUR);
+            // 読むほうが位置をわたせないもの (eventfd などの noop_llseek のもの: pread が ESPIPE) は、位置を
+            // わたさずに写す
+            int nopos = sim && !(o->x & 1) && syscall(SYS_pread64, fd, NULL, (size_t)0, (off_t)0) < 0 && errno == ESPIPE;
             if (sim && p >= 0) {
                 long long back = syscall(SYS_lseek, to, 0, SEEK_CUR);
                 if (im)
@@ -4099,13 +4333,13 @@ static void exec(int i, const struct op *o) {
                             r = syscall(SYS_sendfile, to, fd, &p, (size_t)n);
                     }
                 } else
-                    r = syscall(SYS_sendfile, to, fd, &p, (size_t)o->len);
+                    r = syscall(SYS_sendfile, to, fd, nopos ? NULL : &p, (size_t)o->len);
                 e = errno;
                 if (r <= 0)
                     syscall(SYS_lseek, to, (off_t)back, SEEK_SET);
                 else if (o->x & 1)
                     in = p;
-                else
+                else if (!nopos)
                     syscall(SYS_lseek, fd, (off_t)p, SEEK_SET);
             } else if (f2p && !on_aios && readable_fd(fd) && (snap = snapshot(fd)) >= 0) {
                 // chosen splice-snapshot: Linux では、そのときの写しから入れる (位置は fd のものを使い、もどす)
@@ -4806,6 +5040,112 @@ static void exec(int i, const struct op *o) {
             ret(r);
             if (r > 0)
                 sayread(fd, r);
+        }
+        break;
+    case EVENTFD:
+        if (o->x == 0) {
+            say("eventfd2(%u, %s)", o->mode, effln[o->y]);
+            r = syscall(SYS_eventfd2, o->mode, efflv[o->y]);
+            ret(r);
+            if (r >= 0)
+                res[i][0] = (int)r;
+            born(i, r);
+        } else if (o->x == 1) {
+            say("read(%d, %lld)", fd, o->len);
+            r = syscall(SYS_read, fd, rbuf, (size_t)o->len);
+            ret(r);
+            if (r > 0)
+                sayread(fd, r);
+        } else {
+            memset(wbuf, 0, 16);
+            memcpy(wbuf, &efval[o->y], 8);
+            say("write(%d, %s, %lld)", fd, efvaln[o->y], o->len);
+            ret(syscall(SYS_write, fd, wbuf, (size_t)o->len));
+        }
+        break;
+    case TIMERFD:
+        if (o->x == 0) {
+            say("timerfd_create(%s, %s)", tclkn[o->y], tfln[o->mode]);
+            r = syscall(SYS_timerfd_create, tclkv[o->y], tflv[o->mode]);
+            ret(r);
+            if (r >= 0)
+                res[i][0] = (int)r;
+            born(i, r);
+        } else if (o->x == 1) {
+            // now はすぐ切れるもの: 1 ns (ABSTIME ならいまの時刻 (その timerfd の時計) の 1 秒前。くり返すものの次の
+            // 期限がいまの時刻によらないように。手本の Linux の VM は起きてすぐなので、MONOTONIC がまだ 1 秒に
+            // ならないときは時計のはじめから 1 ns)。1000s は、ABSTIME ならいまの時刻の 1000 秒あと
+            struct itimerspec nv, ov;
+            struct timespec now = {0, 0};
+            int abs = tsflv[o->y] & TFD_TIMER_ABSTIME;
+            memset(&nv, 0, sizeof nv);
+            if (abs && (o->mode == 1 || o->mode == 2))
+                clock_gettime(tfclock(fd), &now);
+            if (o->mode == 1)
+                nv.it_value = abs && now.tv_sec >= 1 ? (struct timespec){now.tv_sec - 1, now.tv_nsec} : (struct timespec){0, 1};
+            else if (o->mode == 2)
+                nv.it_value = (struct timespec){now.tv_sec + 1000, now.tv_nsec};
+            else if (o->mode == 3)
+                nv.it_value = (struct timespec){0, 1000000000};
+            else if (o->mode == 4)
+                nv.it_value = (struct timespec){-1, 0};
+            if (o->acc == 1)
+                nv.it_interval.tv_sec = 1000;
+            else if (o->acc == 2)
+                nv.it_interval.tv_nsec = 1000000000;
+            say("timerfd_settime(%d, %s, {%s, %s}%s)", fd, tsfln[o->y], tvaln[o->mode], tintn[o->acc], o->off ? ", old" : "");
+            r = syscall(SYS_timerfd_settime, fd, tsflv[o->y], &nv, o->off ? &ov : NULL);
+            ret(r);
+            if (r == 0 && o->off)
+                sayits(&ov);
+            // すぐ切れるものは、切れるまで待つ (次の op が見るときに、どちらでも切れているように)
+            if (r == 0 && o->mode == 1) {
+                struct pollfd q = {fd, POLLIN, 0};
+                poll(&q, 1, 5000);
+            }
+        } else if (o->x == 2) {
+            struct itimerspec cur;
+            say("timerfd_gettime(%d)", fd);
+            r = syscall(SYS_timerfd_gettime, fd, &cur);
+            ret(r);
+            if (r == 0)
+                sayits(&cur);
+        } else {
+            say("read(%d, %lld)", fd, o->len);
+            r = syscall(SYS_read, fd, rbuf, (size_t)o->len);
+            ret(r);
+            if (r > 0)
+                sayread(fd, r);
+        }
+        break;
+    case EPOLL:
+        if (o->x == 0) {
+            say("epoll_create1(%s)", epcn[o->y]);
+            r = syscall(SYS_epoll_create1, epcv[o->y]);
+            ret(r);
+            if (r >= 0)
+                res[i][0] = (int)r;
+            born(i, r);
+        } else if (o->x == 1) {
+            // data は相手の fd の番号
+            int t = fdref(o->d1, o->fb, fd);
+            struct epoll_event ev = {.events = o->mode, .data.u64 = (uint64_t)(unsigned)t};
+            char s[256];
+            say("epoll_ctl(%d, %s, %d, %s)", fd, epopn[o->y], t, o->off ? "NULL" : epmask(o->mode, s, sizeof s));
+            ret(syscall(SYS_epoll_ctl, fd, epopv[o->y], t, o->off ? NULL : &ev));
+        } else {
+            struct epoll_event evs[8];
+            char s[256];
+            if (o->x == 2) {
+                say("epoll_pwait(%d, %d, 0)", fd, epmax[o->y]);
+                r = syscall(SYS_epoll_pwait, fd, evs, epmax[o->y], 0, NULL, 8);
+            } else {
+                say("epoll_pwait2(%d, %d, {0, 0})", fd, epmax[o->y]);
+                r = syscall(SYS_epoll_pwait2, fd, evs, epmax[o->y], &(struct timespec){0, 0}, NULL, 8);
+            }
+            ret(r);
+            for (long k = 0; k < r && k < 8; k++)
+                say(" [%llu %s]", (unsigned long long)evs[k].data.u64, epmask(evs[k].events, s, sizeof s));
         }
         break;
     }

@@ -127,7 +127,10 @@ xattr と l・f・at のもの。名前空間、値と入れ物の大きさ、XA
 (FIFO、ソケット、ふつうのファイル、装置 (nobody は文字の装置の 0:0 の whiteout だけ作れる)、ディレクトリ、ない種類)、
 inotify (init1、add_watch (できごとの印と ONLYDIR、DONT_FOLLOW、EXCL_UNLINK、MASK_ADD、ONESHOT、MASK_CREATE)、
 rm_watch、read。読んだできごとは wd、印の名前、cookie (case の中で 1 からふりなおす)、名前で出す。inotify の fd は
-ほかの op にも使う)。
+ほかの op にも使う)、eventfd (eventfd2 のはじめの値と EFD_SEMAPHORE、read と write の値と長さ)、timerfd (create の時計、
+settime (相対と ABSTIME、くり返し、CANCEL_ON_SET。すぐ切れるものは切れるまで待つ)、gettime、read)、epoll (create1、ctl
+(ADD / MOD / DEL と ET、ONESHOT、EXCLUSIVE、入れ子)、待たない pwait / pwait2 で知らせる fd と印をその順で)。eventfd と
+timerfd と epoll の fd もほかの op に使い、case の 1 割はこの 3 つとパイプと poll を多くする。
 FIFO を開くときは O_NONBLOCK をつける (相手を待つ open と空の FIFO の read で止まらないように。両方で同じに見る)。
 
 答えが動く速さや動かすところによらないように:
@@ -172,6 +175,8 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 ### いまの答え
 
 - 7.4-rc5: CI の 800 case が 0 differ (ただしをしない答えも同じ: のこる 3 つの手本のまちがいはこの 800 case に出ない)
+- 7.4-rc6 (eventfd、timerfd、epoll の op を足してから): ext4 の種 1〜600 (op 80) と 1〜300 (op 30)、tmpfs の種 1〜300
+  (op 30)
 - 7.4-rc6 (mknodat の op を足してから): ext4 と tmpfs の種 1〜200 (op 200)、ext4 の種 1〜300 (op 30) と 300001〜300400
   (op 80)
 - 7.4-rc6 (拡張属性の op を足してから、mknodat の前): ext4 と tmpfs の種 1〜200 (op 200) と CI の 3 つの組
@@ -237,6 +242,32 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   ページだけ外す
 - パイプの readv は取り出す前に入れ物をたしかめる。読み手のいないパイプへの writev は、さわれない入れ物でも EPIPE が先。
   EFAULT の write でも setuid と setgid は落とす (file_modified は写す前)
+
+### 読み書きの口と eventfd、timerfd、epoll
+
+- read / write / readv / writev / preadv2 / pwritev2 は、口 (FMODE_READ / WRITE) がなければ EBADF、f_op に読み書きが
+  なければ EINVAL (FMODE_CAN_READ / CAN_WRITE: epoll は読み書きとも、timerfd、signalfd、inotify、fscontext は書くのが
+  ない)。名前のない inode の fd は位置を持たない (FMODE_PREAD がない) ので、pread と preadv は ESPIPE
+- read_iter や write_iter のないもの (inotify、fanotify、fscontext と、eventfd の書くほう) の readv / writev は
+  do_loop_readv_writev と同じ: RWF_HIPRI のほかのフラグは EOPNOTSUPP、長さ 0 の入れ物も 1 つずつ read / write に渡す
+  (inotify は長さ 0 の読みで、できごとがあれば EINVAL。eventfd は 8 バイトでない書きこみが EINVAL)
+- readv と preadv は、読んだのが 0 バイトでも (入れ物の長さが 0 でも、終わりでも) IN_ACCESS を知らせる (vfs_readv は
+  ret >= 0 で fsnotify_access)。read と writev は 1 バイトから
+- O_PATH の fd は、epoll_ctl、epoll_pwait、inotify_add_watch、timerfd_settime / gettime でも EBADF (fdget)
+- timerfd_settime は、写す (EFAULT)、flags と itimerspec (EINVAL)、fd (EBADF、timerfd でなければ EINVAL) の順
+- inotify_add_watch は、知らない印か、印がひとつもない (EINVAL)、fd (EBADF)、MASK_ADD と MASK_CREATE をいっしょ
+  (EINVAL)、inotify でない (EINVAL)、パスの順。できごとの印がなくても (IN_ONLYDIR などだけでも) 見張りを作る
+- epoll_ctl は、写す (DEL のほか。EFAULT)、epoll の fd (EBADF)、入れる fd (EBADF)、poll できない (EPERM)、epoll でないか
+  自分 (EINVAL)、EXCLUSIVE の決まり、ELOOP、op (EINVAL) の順。ADD と MOD は EPOLLERR と EPOLLHUP をいつも足す。
+  ONESHOT が知らせたあとは印を EP_PRIVATE_BITS (WAKEUP、ONESHOT、ET、EXCLUSIVE) だけにする (MOD するまで知らせない)
+- epoll_pwait / pwait2 は、fd (EBADF)、maxevents が 0 以下か INT_MAX / 16 より大きい (EINVAL)、epoll でない (EINVAL)
+  の順。知らせる順は Linux の ready list (rdllist) と同じ: ADD と MOD で準備ができていれば終わりへ、起こされたもの
+  (ep_poll_callback) は起こされた順に終わりへ (proc::poll_woken_at が起こした順を覚える)。知らせたら、ET と ONESHOT
+  は外し、ほかは終わりへまわす。知らせることがなくなったものは外し、maxevents で見なかったものは先頭のまま
+- epoll の ioctl は EPIOCSPARAMS と EPIOCGPARAMS (busy poll の usecs、budget、prefer) だけで、ほかは EINVAL。__pad が 0
+  でない、usecs が S32_MAX より大きい、prefer が 1 より大きいと EINVAL、budget が 64 より大きいのは CAP_NET_ADMIN がいる
+- sendfile の読むほうは FMODE_LSEEK (lseek があれば noop_llseek でも: eventfd など) がなければ EINVAL。長さ 0 は
+  そこで 0 (読めるかは見ない)
 
 ### mmap とファイルのページ
 
@@ -319,8 +350,9 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
   は、つながったところで FIN を送る
 - 「一度つながったか」(えらんだちがい send-notconn) はソケットの印で見る (ESTABLISHED で立て、AF_UNSPEC の connect で下ろす)
 - TCP の IP_MTU と IPV6_MTU は、みち (sk_dst_cache) を持つあいだ答える: connect でポートがとれたら持ち (つなぎかけ、
-  ことわられたあとも)、tcp_disconnect で捨てる。つなごうとしたものの listen は EINVAL (7.4 の unhashed_state) で、listen
-  の前にポートを持っていなければとったポートを返し、名前のポートは 0 (test/connfail.c)
+  ことわられたあとも)、tcp_disconnect と IPv4 の bind (__inet_bind の sk_dst_reset。IPv6 は捨てない) で捨てる。
+  つなごうとしたものの listen は EINVAL (7.4 の unhashed_state) で、listen の前にポートを持っていなければとった
+  ポートを返し、名前のポートは 0 (test/connfail.c)
 - IP_MTU の答えはあて先へのみちの MTU: 自分あて (lo) は 65535、ほかは eth0 の 1500。UDP も bind した番地 (0.0.0.0 でも)
   にはよらない (test/connfail.c)
 - O_APPEND のソケットや装置へのパイプからの splice は EINVAL (sendfile も)。ふつうのファイルへはえらんだちがい copy-append
@@ -328,6 +360,7 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
 - UDP: 点数での相手さがし、ICMP の port unreachable (ECONNREFUSED、IP_RECVERR と MSG_ERRQUEUE)、MSG_MORE、truesize、
   SO_PEEK_OFF、IP_PKTINFO / IP_RECVTOS / IP_RECVTTL。MSG_MORE でためているあいだは、shutdown(SHUT_WR) やたまったエラーが
   あっても足せる (はじめの skb だけ見る)。connect しなおすと、ためているものも新しい相手へ (cork.fl を書きかえる)
+- TCP がデータを受けると、MSG_MORE (SPLICE_F_MORE) でためていたものを出す (tcp_data_snd_check。TCP_CORK なら出さない)
 - TCP のソケットの mmap は tcp_mmap と同じ (書く・実行するは EPERM、SIGBUS)
 - ping のソケット (SOCK_DGRAM の ICMP と ICMPv6) はだれでも使える (Linux は ping_group_range。aios は gid を見ない)
 - test/inetsock.c が、プロセスをまたぐところ (待つ accept / read、listen があふれたときのやりなおし、RST、SIGPIPE、

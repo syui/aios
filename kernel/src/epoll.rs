@@ -15,7 +15,6 @@ use core::cell::RefCell;
 const EFAULT: i64 = 14;
 const EEXIST: i64 = 17;
 const ENOENT: i64 = 2;
-const EBADF: i64 = 9;
 const EPERM: i64 = 1;
 const EAGAIN: i64 = 11;
 const ELOOP: i64 = 40;
@@ -34,6 +33,8 @@ const EPOLLONESHOT: u32 = 1 << 30;
 const EPOLLET: u32 = 1 << 31;
 /// EPOLLEXCLUSIVE といっしょに使える印 (Linux の EPOLLEXCLUSIVE_OK_BITS)
 const EXCLUSIVE_OK: u32 = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE;
+/// 待つできごとでない印 (Linux の EP_PRIVATE_BITS。ONESHOT で知らせたら、これだけ残す)
+const EP_PRIVATE: u32 = EPOLLWAKEUP | EPOLLONESHOT | EPOLLET | EPOLLEXCLUSIVE;
 
 const EPOLL_CTL_ADD: u64 = 1;
 const EPOLL_CTL_DEL: u64 = 2;
@@ -44,6 +45,7 @@ const EVENT_SIZE: usize = 16;
 
 struct Entry {
     file: Weak<RefCell<file::OpenFile>>,
+    /// 待つできごと (EPOLLERR と EPOLLHUP はいつも。Linux の ep_insert / ep_modify)
     events: u32,
     data: u64,
     /// EPOLLET 用: 前に知らせたビットと世代
@@ -51,6 +53,8 @@ struct Entry {
     last_gen: u64,
     /// ファイルシステムに聞くもの (FUSE)
     fs: Option<FsEntry>,
+    /// ready list (Linux の rdllist) の中の順 (0 はいない)
+    rd: u64,
 }
 
 /// ファイルシステムに聞くもの (Inode::polls) の登録: Linux の ready list にいるか (rdllink)、聞いたビット、起こされた回数
@@ -75,6 +79,10 @@ pub struct Epoll {
     entries: BTreeMap<i32, Entry>,
     /// この epoll を入れた epoll (上へたどる深さのため。もう入れていないもの、消えたものもまじる: 見るときに確かめる)
     parents: alloc::vec::Vec<Weak<RefCell<Epoll>>>,
+    /// busy poll の決まり (EPIOCSPARAMS: busy_poll_usecs、busy_poll_budget、prefer_busy_poll。aios は覚えて返すだけ)
+    params: (u32, u16, u8),
+    /// ready list の順の数 (Entry::rd)
+    seq: u64,
 }
 
 /// epoll の入れ子の深さの上限 (Linux の EP_MAX_NESTS)
@@ -154,55 +162,92 @@ fn mask_of(f: &FileRef) -> u32 {
 }
 
 impl Epoll {
-    /// 知らせることのある (fd, events, data) を集める。consume なら EPOLLET/ONESHOT の状態を進める
+    /// 知らせることのある (events, data) を Linux の ready list (rdllist) の順で集める。ready list にいなくて知らせる
+    /// ことのあるものは、起こされた (Linux の ep_poll_callback) として、さいごに起こされた順 (proc::poll_woken_at) で
+    /// 終わりへ。consume なら Linux の ep_send_events と同じに list を動かす: 知らせることのなかったものは外し、
+    /// EPOLLET と ONESHOT のものは知らせたら外し、ほかは終わりへ。max で見なかったものは前のまま。EPOLLET と
+    /// ONESHOT の状態も進める
     fn collect(&mut self, max: usize, consume: bool) -> alloc::vec::Vec<(u32, u64)> {
         let mut out = alloc::vec::Vec::new();
         self.entries.retain(|_, e| e.file.strong_count() > 0);
-        for e in self.entries.values_mut() {
+        let mut seq = self.seq;
+        // (list の順、fd、知らせるビット、いまのビット、世代)。新しく入るものは、まず (起こされた順、fd) を
+        let mut list = alloc::vec::Vec::new();
+        let mut fresh = alloc::vec::Vec::new();
+        for (&fd, e) in self.entries.iter_mut() {
+            // ONESHOT で止められているものは list に入らない (Linux の ep_poll_callback も入れない)
+            if e.events & !EP_PRIVATE == 0 {
+                e.rd = 0;
+                continue;
+            }
+            let (ready, now, g) = if let Some(fs) = &e.fs {
+                // ファイルシステムに聞くもの: ready list にいれば、前に聞いたビットで
+                if !fs.ready {
+                    e.rd = 0;
+                    continue;
+                }
+                (fs.mask & e.events, 0, 0)
+            } else {
+                let Some(f) = e.file.upgrade() else { continue };
+                let now = mask_of(&f);
+                let g = f.borrow().event_gen();
+                let mut ready = now & e.events;
+                if e.events & EPOLLET != 0 && g == e.last_gen {
+                    ready &= !e.last;
+                }
+                (ready, now, g)
+            };
+            if e.rd == 0 && (ready != 0 || e.fs.is_some()) {
+                let at = match (&e.fs, e.file.upgrade().and_then(|f| f.borrow().poll_keys())) {
+                    (None, Some(keys)) => keys.iter().map(|&k| proc::poll_woken_at(k)).max().unwrap_or(0),
+                    _ => u64::MAX,
+                };
+                fresh.push((at, fd, ready, now, g));
+            } else if e.rd != 0 {
+                list.push((e.rd, fd, ready, now, g));
+            }
+        }
+        fresh.sort_unstable_by_key(|x| (x.0, x.1));
+        for (_, fd, ready, now, g) in fresh {
+            seq += 1;
+            if let Some(e) = self.entries.get_mut(&fd) {
+                e.rd = seq;
+            }
+            list.push((seq, fd, ready, now, g));
+        }
+        list.sort_unstable_by_key(|x| x.0);
+        for (_, fd, ready, now, g) in list {
             if out.len() >= max {
                 break;
             }
-            let want = e.events | EPOLLERR | EPOLLHUP;
-            // ファイルシステムに聞くもの: ready list にいて、聞いたビットがあれば知らせる。知らせたら、EPOLLET と
-            // ONESHOT でなければ ready list に残る (Linux の ep_send_events)
-            if let Some(fs) = &mut e.fs {
-                let ready = fs.mask & want;
-                if !fs.ready || e.events & !(EPOLLET | EPOLLONESHOT) == 0 {
-                    continue;
-                }
-                if consume && (ready == 0 || e.events & (EPOLLET | EPOLLONESHOT) != 0) {
-                    fs.ready = false;
-                }
+            let Some(e) = self.entries.get_mut(&fd) else { continue };
+            if !consume {
                 if ready != 0 {
                     out.push((ready, e.data));
-                    if consume && e.events & EPOLLONESHOT != 0 {
-                        e.events &= EPOLLET | EPOLLONESHOT;
-                    }
                 }
                 continue;
             }
-            let Some(f) = e.file.upgrade() else { continue };
-            let now = mask_of(&f);
-            let now_gen = f.borrow().event_gen();
-            let mut ready = now & want;
-            if e.events & EPOLLET != 0 && now_gen == e.last_gen {
-                ready &= !e.last;
-            }
-            if consume {
+            if e.fs.is_none() {
                 e.last = now;
-                e.last_gen = now_gen;
-            }
-            if e.events & !(EPOLLET | EPOLLONESHOT) == 0 {
-                // ONESHOT で止められているもの
-                continue;
+                e.last_gen = g;
             }
             if ready != 0 {
                 out.push((ready, e.data));
-                if consume && e.events & EPOLLONESHOT != 0 {
-                    e.events &= EPOLLET | EPOLLONESHOT;
+            }
+            if ready == 0 || e.events & (EPOLLET | EPOLLONESHOT) != 0 {
+                e.rd = 0;
+                if let Some(fs) = &mut e.fs {
+                    fs.ready = false;
                 }
+                if ready != 0 && e.events & EPOLLONESHOT != 0 {
+                    e.events &= EP_PRIVATE;
+                }
+            } else {
+                seq += 1;
+                e.rd = seq;
             }
         }
+        self.seq = seq;
         out
     }
 
@@ -239,7 +284,7 @@ fn ask_fs(ep: &EpollRef) {
             .iter_mut()
             .filter_map(|(&fd, e)| {
                 let events = e.events;
-                let on = events & !(EPOLLET | EPOLLONESHOT) != 0;
+                let on = events & !EP_PRIVATE != 0;
                 let fs = e.fs.as_mut()?;
                 let ino = fs.ino.upgrade()?;
                 let w = ino.poll_wakes().map_or(0, |w| w.1);
@@ -247,7 +292,7 @@ fn ask_fs(ep: &EpollRef) {
                     fs.wakes = w;
                     fs.ready |= on;
                 }
-                (fs.ready && on).then_some((fd, ino, events | EPOLLERR | EPOLLHUP))
+                (fs.ready && on).then_some((fd, ino, events))
             })
             .collect()
     };
@@ -261,12 +306,17 @@ fn ask_fs(ep: &EpollRef) {
 /// MOD: Linux の ep_insert と ep_modify。なくても外さない)
 fn set_fs_mask(ep: &EpollRef, fd: i32, ino: &crate::vfs::InodeRef, m: u32, insert: bool) {
     let mut b = ep.borrow_mut();
+    let b = &mut *b;
     let Some(e) = b.entries.get_mut(&fd) else { return };
-    let want = e.events | EPOLLERR | EPOLLHUP;
+    let want = e.events;
     let Some(fs) = e.fs.as_mut().filter(|fs| fs.ino.upgrade().is_some_and(|i| Rc::ptr_eq(&i, ino))) else { return };
     fs.mask = m;
-    if insert {
-        fs.ready |= m & want != 0;
+    if insert && m & want != 0 {
+        fs.ready = true;
+        if e.rd == 0 {
+            b.seq += 1;
+            e.rd = b.seq;
+        }
     }
 }
 
@@ -278,15 +328,6 @@ pub fn target_of(f: &file::FileRef, tfd: u32, toff: u32) -> Result<file::FileRef
     let ep = ep.0.borrow();
     let e = ep.entries.get(&(tfd as i32)).filter(|_| toff == 0).ok_or(-ENOENT)?;
     e.file.upgrade().ok_or(-ENOENT)
-}
-
-fn epoll_of(fd: i64) -> Result<EpollRef, i64> {
-    let f = proc::current().files().get(fd as u64).cloned().ok_or(-EBADF)?;
-    let b = f.borrow();
-    match b.kind.ops::<EpollFile>() {
-        Some(e) => Ok(e.0.clone()),
-        _ => Err(crate::why::inval()),
-    }
 }
 
 pub fn create1(flags: u64) -> Result<i64, i64> {
@@ -327,20 +368,9 @@ fn pollable(f: &file::OpenFile) -> bool {
     }
 }
 
+/// epoll_ctl: Linux の順 (DEL のほかは event を写す (EFAULT)、epoll の fd と相手の fd (EBADF)、poll のできない相手
+/// (EPERM)、自分を入れるか epoll でない (EINVAL)、EPOLLEXCLUSIVE、入れ子、op)
 pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
-    let ep = epoll_of(epfd)?;
-    let key = Rc::as_ptr(&ep) as usize;
-    let target = proc::current().files().get(fd as u64).cloned().ok_or(-EBADF)?;
-    // poll のできないもの (ふつうのファイルやディレクトリ、/dev/null など) は EPERM (Linux の file_can_poll。前の aios は
-    // 入れて、いつも読める・書けると答えていた)
-    if !pollable(&target.borrow()) {
-        return Err(-EPERM);
-    }
-    // 自分を入れるのは EINVAL (Linux の do_epoll_ctl の f.file == tf.file。輪になる入れ子は ep_loop_check の ELOOP)
-    let target_ep = target.borrow().kind.ops::<EpollFile>().map(|e| e.0.clone());
-    if target_ep.as_ref().is_some_and(|e| Rc::ptr_eq(e, &ep)) {
-        return Err(crate::why::inval());
-    }
     let (events, data) = if op == EPOLL_CTL_DEL {
         (0, 0)
     } else {
@@ -348,6 +378,20 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
         proc::current().pt().copy_in(&mut b, ev).ok_or(-EFAULT)?;
         (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
     };
+    let epf = file::fget(epfd as u64)?;
+    let target = file::fget(fd as u64)?;
+    // poll のできないもの (ふつうのファイルやディレクトリ、/dev/null など) は EPERM (Linux の file_can_poll。前の aios は
+    // 入れて、いつも読める・書けると答えていた)
+    if !pollable(&target.borrow()) {
+        return Err(-EPERM);
+    }
+    // 自分を入れるのは EINVAL (Linux の do_epoll_ctl の f.file == tf.file。輪になる入れ子は ep_loop_check の ELOOP)
+    let ep = epoll_in(&epf).ok_or_else(crate::why::inval)?;
+    let key = Rc::as_ptr(&ep) as usize;
+    let target_ep = target.borrow().kind.ops::<EpollFile>().map(|e| e.0.clone());
+    if target_ep.as_ref().is_some_and(|e| Rc::ptr_eq(e, &ep)) {
+        return Err(crate::why::inval());
+    }
     // EPOLLEXCLUSIVE (Linux の do_epoll_ctl): 入れるときだけ (MOD は EINVAL)。epoll は入れられず (入れ子の exclusive は
     // ない)、いっしょに使えるのは EXCLUSIVE_OK の印だけ。起こすのは Linux では 1 つ以上で、aios は待つものをみな起こす
     // (待つたびに見て回るので)
@@ -364,6 +408,10 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
             return Err(-ELOOP);
         }
     }
+    // 入れるときと変えるときは、待つできごとに EPOLLERR と EPOLLHUP を足し、いま知らせることがあれば ready list の
+    // 終わりへ (Linux の ep_insert / ep_modify の ep_item_poll。ファイルシステムに聞くものは下で聞く)
+    let events = events | EPOLLERR | EPOLLHUP;
+    let ready_now = op != EPOLL_CTL_DEL && target.borrow().fs_poll().is_none() && mask_of(&target) & events != 0;
     let ep_rc = ep.clone();
     let mut ep = ep.borrow_mut();
     let fd = fd as i32;
@@ -381,7 +429,13 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
             // epoll は開いたファイルを弱い参照で見る (閉じて落ちたら登録も消える): 棚にしまうと落ちないので、しまわない
             file::no_reuse(&target);
             let fs = target.borrow().fs_poll().map(|i| FsEntry::new(&i));
-            ep.entries.insert(fd, Entry { file: Rc::downgrade(&target), events, data, last: 0, last_gen: target.borrow().event_gen().wrapping_sub(1), fs });
+            let rd = if ready_now {
+                ep.seq += 1;
+                ep.seq
+            } else {
+                0
+            };
+            ep.entries.insert(fd, Entry { file: Rc::downgrade(&target), events, data, last: 0, last_gen: target.borrow().event_gen().wrapping_sub(1), fs, rd });
             if let Some(t) = &target_ep {
                 t.borrow_mut().parents.push(Rc::downgrade(&ep_rc));
             }
@@ -396,6 +450,13 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
             e.data = data;
             e.last = 0;
             e.last_gen = target.borrow().event_gen().wrapping_sub(1);
+            if ready_now && e.rd == 0 {
+                ep.seq += 1;
+                let s = ep.seq;
+                if let Some(e) = ep.entries.get_mut(&fd) {
+                    e.rd = s;
+                }
+            }
         }
         EPOLL_CTL_DEL => {
             ep.entries.remove(&fd).ok_or(-ENOENT)?;
@@ -407,7 +468,7 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
     // 眠るので、借りずに)
     let fsi = if op != EPOLL_CTL_DEL { target.borrow().fs_poll() } else { None };
     if let Some(ino) = fsi {
-        let m = ino.poll(events | EPOLLERR | EPOLLHUP);
+        let m = ino.poll(events);
         set_fs_mask(&ep_rc, fd, &ino, m, true);
     }
     let _ = EPOLLPRI;
@@ -416,12 +477,15 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
     Ok(0)
 }
 
-/// epoll_pwait (timeout はミリ秒、-1 で無限) / epoll_pwait2 (timespec)
+/// epoll_pwait (timeout はミリ秒、-1 で無限) / epoll_pwait2 (timespec)。Linux の do_epoll_wait の順: fd (EBADF)、待つ数
+/// (1 から EP_MAX_EVENTS まで。ほかは EINVAL)、epoll でなければ EINVAL
 pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Result<i64, i64> {
-    if max <= 0 {
+    const EP_MAX_EVENTS: i64 = i32::MAX as i64 / EVENT_SIZE as i64;
+    let f = file::fget(epfd as u64)?;
+    if max <= 0 || max > EP_MAX_EVENTS {
         return Err(crate::why::inval());
     }
-    let ep = epoll_of(epfd)?;
+    let ep = epoll_in(&f).ok_or_else(crate::why::inval)?;
     // 期限は起動からの ns (proc::sleep_until_ns: tick の境めでなく、そのときに起きる)
     let deadline = timeout_ns.map(proc::timeout_at);
     loop {
@@ -509,7 +573,7 @@ pub fn fdinfo(ep: &EpollRef) -> alloc::string::String {
             let f = f.borrow();
             (f.offset, f.stat())
         };
-        s.push_str(&alloc::format!("tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{:x}\n", fd, e.events | EPOLLERR | EPOLLHUP, e.data, pos, st.ino, st.kdev()));
+        s.push_str(&alloc::format!("tfd: {:8} events: {:8x} data: {:16x}  pos:{} ino:{:x} sdev:{:x}\n", fd, e.events, e.data, pos, st.ino, st.kdev()));
     }
     s
 }
@@ -555,8 +619,9 @@ pub fn read(e: &EventFdRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64
     }
 }
 
+/// 書くのはちょうど 8 バイト (Linux の eventfd_write: count != sizeof(ucnt) は EINVAL。読むのは 8 バイト以上)
 pub fn write(e: &EventFdRef, src: &[u8], nonblock: bool) -> Result<usize, i64> {
-    if src.len() < 8 {
+    if src.len() != 8 {
         return Err(crate::why::inval());
     }
     let v = u64::from_le_bytes(src[..8].try_into().unwrap());
@@ -641,6 +706,49 @@ impl file::FileOps for EpollFile {
     fn readiness(&self) -> (bool, bool, bool) {
         (self.0.borrow_mut().readable(), false, false)
     }
+    /// read も write もない (Linux の eventpoll_fops): どちらも EINVAL
+    fn can_rw(&self) -> (bool, bool) {
+        (false, false)
+    }
+    /// ioctl は busy poll の決まり (EPIOCSPARAMS / EPIOCGPARAMS) だけ。ほかはみな EINVAL (Linux の ep_eventpoll_ioctl:
+    /// FIONREAD も)
+    fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
+        Some(params_ioctl(&self.0, req, arg))
+    }
+}
+
+/// EPIOCSPARAMS / EPIOCGPARAMS (struct epoll_params: busy_poll_usecs u32、busy_poll_budget u16、prefer_busy_poll u8、
+/// __pad u8)。Linux の ep_eventpoll_bp_ioctl: __pad が 0 でない、usecs が S32_MAX をこえる、prefer が 1 をこえるのは
+/// EINVAL、budget が NAPI_POLL_WEIGHT (64) をこえるのは CAP_NET_ADMIN がなければ EPERM
+fn params_ioctl(ep: &EpollRef, req: u64, arg: usize) -> Result<i64, i64> {
+    const EPIOCSPARAMS: u64 = 0x4008_8a01;
+    const EPIOCGPARAMS: u64 = 0x8008_8a02;
+    match req {
+        EPIOCSPARAMS => {
+            let mut b = [0u8; 8];
+            proc::current().pt().copy_in(&mut b, arg).ok_or(-EFAULT)?;
+            let usecs = u32::from_le_bytes(b[0..4].try_into().unwrap());
+            let budget = u16::from_le_bytes(b[4..6].try_into().unwrap());
+            if b[7] != 0 || usecs > i32::MAX as u32 || b[6] > 1 {
+                return Err(crate::why::inval());
+            }
+            if budget > 64 && !crate::cred::current().capable(crate::cred::CAP_NET_ADMIN) {
+                return Err(-EPERM);
+            }
+            ep.borrow_mut().params = (usecs, budget, b[6]);
+            Ok(0)
+        }
+        EPIOCGPARAMS => {
+            let (usecs, budget, prefer) = ep.borrow().params;
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&usecs.to_le_bytes());
+            b[4..6].copy_from_slice(&budget.to_le_bytes());
+            b[6] = prefer;
+            proc::current().pt().copy_out(arg, &b).ok_or(-EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(crate::why::inval()),
+    }
 }
 
 /// eventfd の fd の中身 (file::Kind::Ops。Linux の eventfd_fops)
@@ -664,6 +772,14 @@ impl file::FileOps for EventFdFile {
     }
     fn write(&self, src: &[u8], nonblock: bool) -> Result<usize, i64> {
         write(&self.0, src, nonblock)
+    }
+    /// 読むのは read_iter (readv は入れ物みなで 8 バイト)、書くのは write だけ (writev は入れ物ごとに 8 バイト)
+    fn rw_iter(&self, write: bool) -> Option<bool> {
+        Some(!write)
+    }
+    /// RWF_NOWAIT で読める (Linux の do_eventfd の FMODE_NOWAIT)
+    fn nowait(&self) -> bool {
+        true
     }
     fn fdinfo(&self) -> alloc::string::String {
         eventfd_fdinfo(&self.0)

@@ -208,6 +208,13 @@ impl FileOps for FsCtx {
         dst[..n].copy_from_slice(m.as_bytes());
         Ok(n)
     }
+    /// read だけ (Linux の fscontext_fops: 書くのは EINVAL、readv は入れ物ごと)
+    fn can_rw(&self) -> (bool, bool) {
+        (true, false)
+    }
+    fn rw_iter(&self, _write: bool) -> Option<bool> {
+        Some(false)
+    }
 }
 
 /// fs のコンテキストの口を置く

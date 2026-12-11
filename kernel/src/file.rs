@@ -157,11 +157,23 @@ pub trait FileOps: core::any::Any {
     fn stream(&self) -> bool {
         false
     }
+    /// 読み書き (ないものは EINVAL: Linux の f_op に read も read_iter もないもの。口が読めなければ、呼ぶ前に EBADF)
     fn read(&self, _dst: &mut [u8], _nonblock: bool) -> Result<usize, i64> {
-        Err(-EBADF)
+        Err(crate::why::inval())
     }
     fn write(&self, _src: &[u8], _nonblock: bool) -> Result<usize, i64> {
-        Err(-EBADF)
+        Err(crate::why::inval())
+    }
+    /// 読めるか、書けるか (Linux の FMODE_CAN_READ / FMODE_CAN_WRITE: f_op に read か read_iter、write か write_iter が
+    /// あるもの)。ないものへの read、write、readv、writev は、入れ物を見る前に EINVAL
+    fn can_rw(&self) -> (bool, bool) {
+        (true, true)
+    }
+    /// readv / writev の形: Some(true) は Linux の read_iter / write_iter (入れ物みなで 1 回)、Some(false) は
+    /// read / write だけ (do_loop_readv_writev: 入れ物ごとで、preadv2 / pwritev2 の flags は RWF_HIPRI のほかは
+    /// EOPNOTSUPP)。None は入れ物ごとで、flags はふつうに見る
+    fn rw_iter(&self, _write: bool) -> Option<bool> {
+        None
     }
     fn stat(&self) -> Stat {
         Stat::dev(0o600, 0)
@@ -395,6 +407,27 @@ impl Kind {
             Kind::Inode(..) => true,
             Kind::Ops(o) => o.positional(),
             _ => false,
+        }
+    }
+
+    /// 読めるか (write なら書けるか): Linux の FMODE_CAN_READ / FMODE_CAN_WRITE (FileOps::can_rw。pidfd と seccomp の
+    /// listener は read も write もない)
+    pub fn can_rw(&self, write: bool) -> bool {
+        match self {
+            Kind::Ops(o) => {
+                let (r, w) = o.can_rw();
+                if write { w } else { r }
+            }
+            Kind::PidFd(_) | Kind::SeccompNotify(_) => false,
+            _ => true,
+        }
+    }
+
+    /// readv / writev の形 (FileOps::rw_iter)
+    pub fn rw_iter(&self, write: bool) -> Option<bool> {
+        match self {
+            Kind::Ops(o) => o.rw_iter(write),
+            _ => None,
         }
     }
 
@@ -1191,6 +1224,28 @@ pub fn mmap_perm(f: &FileRef, off: usize, len: usize) -> Result<(), i64> {
 
 pub fn read(f: &FileRef, dst: &mut [u8]) -> Result<usize, i64> {
     read_opt(f, dst, false)
+}
+
+/// fd の開いたファイル (Linux の fdget: O_PATH で開いたものは見えずに EBADF。inotify、epoll、timerfd の fd など)
+pub fn fget(fd: u64) -> Result<FileRef, i64> {
+    let f = proc::current().files().get(fd).cloned().ok_or(-EBADF)?;
+    if f.borrow().flags & O_PATH != 0 {
+        return Err(-EBADF);
+    }
+    Ok(f)
+}
+
+/// read と write の口のしらべ (Linux の vfs_read / vfs_write、vfs_readv / vfs_writev のはじめ): 読めない
+/// (書けない) 口は EBADF、read (write) のないものは EINVAL
+pub fn rw_mode(f: &FileRef, write: bool) -> Result<(), i64> {
+    let b = f.borrow();
+    if !(if write { b.writable() } else { b.readable() }) {
+        return Err(-EBADF);
+    }
+    if !b.kind.can_rw(write) {
+        return Err(crate::why::inval());
+    }
+    Ok(())
 }
 
 pub fn write(f: &FileRef, src: &[u8]) -> Result<usize, i64> {

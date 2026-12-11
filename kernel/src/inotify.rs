@@ -15,7 +15,6 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 const EAGAIN: i64 = 11;
-const EBADF: i64 = 9;
 const EEXIST: i64 = 17;
 const ENOTDIR: i64 = 20;
 const ENOSPC: i64 = 28;
@@ -134,7 +133,7 @@ pub fn init1(flags: u64) -> Result<i64, i64> {
 }
 
 fn of_fd(fd: u64) -> Result<InotifyRef, i64> {
-    let f = proc::current().files().get(fd).cloned().ok_or(-EBADF)?;
+    let f = file::fget(fd)?;
     let f = f.borrow();
     match f.kind.ops::<InotifyFile>() {
         Some(n) => Ok(n.0.clone()),
@@ -142,12 +141,31 @@ fn of_fd(fd: u64) -> Result<InotifyRef, i64> {
     }
 }
 
-/// inotify_add_watch(fd, path, mask) → wd
+/// inotify_add_watch(fd, path, mask) → wd。Linux の順: inotify の印でないビットがある、印がひとつもない (EINVAL)、fd
+/// (EBADF。O_PATH も)、IN_MASK_ADD と IN_MASK_CREATE をいっしょに (EINVAL)、inotify でない (EINVAL)、パス。できごとの
+/// ない印 (IN_DONT_FOLLOW だけなど) でも見張りは作る
 pub fn add_watch(fd: u64, path: &str, mask: u32) -> Result<i64, i64> {
-    let n = of_fd(fd)?;
-    if mask & IN_ALL_EVENTS == 0 || (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0) {
+    const IN_UNMOUNT: u32 = 0x2000;
+    const IN_ISDIR: u32 = 0x4000_0000;
+    const ALL_INOTIFY_BITS: u32 = IN_ALL_EVENTS
+        | IN_UNMOUNT
+        | IN_Q_OVERFLOW
+        | IN_IGNORED
+        | IN_ONLYDIR
+        | IN_DONT_FOLLOW
+        | IN_EXCL_UNLINK
+        | IN_MASK_CREATE
+        | IN_MASK_ADD
+        | IN_ISDIR
+        | IN_ONESHOT;
+    if mask & !ALL_INOTIFY_BITS != 0 || mask & ALL_INOTIFY_BITS == 0 {
         return Err(crate::why::inval());
     }
+    let f = file::fget(fd)?;
+    if mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
+        return Err(crate::why::inval());
+    }
+    let n = f.borrow().kind.ops::<InotifyFile>().map(|n| n.0.clone()).ok_or_else(crate::why::inval)?;
     let cwd = proc::current().files().cwd.clone();
     let (_, ino) = vfs::lookup(&cwd, path, mask & IN_DONT_FOLLOW == 0)?;
     if mask & IN_ONLYDIR != 0 && !ino.meta().is_dir() {
@@ -443,6 +461,10 @@ impl file::FileOps for InotifyFile {
     }
     fn read(&self, dst: &mut [u8], nonblock: bool) -> Result<usize, i64> {
         read(&self.0, dst, nonblock)
+    }
+    /// read だけ (Linux の inotify_fops: readv は入れ物ごと、preadv2 の flags は RWF_HIPRI のほかは EOPNOTSUPP)
+    fn rw_iter(&self, _write: bool) -> Option<bool> {
+        Some(false)
     }
     fn fdinfo(&self) -> alloc::string::String {
         fdinfo(&self.0)
