@@ -1,0 +1,38 @@
+# ailm: 自作の推論エンジン (Rust、依存なし)。llama の形の GGUF (f32、f16) を読んで、公式の llama.cpp の CPU と
+#   同じ答え (トークン、logits、greedy の続き、上位の確率) を出す。llama-server と同じ API の HTTP サーバー
+#   (ailm serve: /completion、/v1/chat/completions、/tokenize など) と、手本との照合 (ailm check) を持つ。
+#   手本 (golden) は、ai/os のリリース model の ai-origin.gguf (ゼロから作ったモデル、f16) を公式の llama.cpp
+#   (b11887、CPU) で動かして取った答え。/usr/share/ailm/golden/ai-origin-f16 に置く (モデルはパッケージに入れない)。
+#   aios でたしかめる: sudo aimodel pull origin; ailm check /var/lib/ai/models/ai-origin.gguf /usr/share/ailm/golden/ai-origin-f16
+#   合格の線は重みの型で決まる (f32: NMSE 1e-6、logprob 1e-3。f16: 2.2e-5、1.9e-2。手本どうしの差から決めたもの)
+pkgname=ailm
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='A small LLM inference engine (llama GGUF, f32/f16) with a llama-server compatible API and a golden check'
+arch=('aarch64')
+url='https://git.syui.ai/ai/lm'
+license=('MIT')
+makedepends=('git' 'rustup')
+source=("git+https://git.syui.ai/ai/lm")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd lm
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  . "$startdir/../cross.sh"
+  cd lm
+  musl_build --bin ailm
+}
+
+package() {
+  cd lm
+  install -Dm755 target/aarch64-unknown-linux-musl/release/ailm "$pkgdir/usr/bin/ailm"
+  # 手本は答えのファイルだけ (server.log は入れない)
+  local g=tests/golden/mac-cpu-f16 d="$pkgdir/usr/share/ailm/golden/ai-origin-f16" f
+  for f in "$g"/meta.txt "$g"/tokenize.tsv "$g"/completion.tsv "$g"/probs.tsv "$g"/logits/*.gguf; do
+    install -Dm644 "$f" "$d/${f#"$g"/}"
+  done
+}
