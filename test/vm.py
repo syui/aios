@@ -29,11 +29,17 @@
 #
 # 起こしたものは、うしろの小さなサーバー (serve) が持つ。シリアルはいつも読みつづけるので、カーネルの
 # 出力でつまらない。--www DIR で DIR を http://10.0.2.2:8000/ に出す (aios の中から fetch で取れる)。
+# AIOS_NET=restrict (bin/run.sh) で中から外へ出られなくしたときは、ホストは 10.0.2.100 になり、--www (8000) と
+# put (8001) の口だけを開ける (ほかに開けるものは AIOS_NET_ALLOW=PORT=HOST:HPORT)。
 # 置き場は $AIOS_VM_DIR (既定 /tmp/aios-vm-UID): ctl (サーバーの口)、mon (QEMU のモニタ)、serial.log、fwd (外を一回りす
 # る口のホストのポート P1,P2: bin/run.sh の AIOS_FWD。なければあいているものを。test/ldiff.sh の @fwd)
 import json, os, pty, re, select, shutil, signal, socket, subprocess, sys, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 中から見たホスト: いつもは 10.0.2.2。AIOS_NET=restrict (bin/run.sh) のときは 10.0.2.2 に届かないので、
+# 開けた口 (AIOS_NET_ALLOW、10.0.2.100) を使う
+RESTRICT = os.environ.get('AIOS_NET') == 'restrict'
+HOST = '10.0.2.100' if RESTRICT else '10.0.2.2'
 
 def free_port(kind):
     # ホストの 127.0.0.1 であいているポート (QEMU の hostfwd に)
@@ -106,6 +112,10 @@ class Serve:
             env['AIOS_FWD'] = '%d,%d' % (free_port(socket.SOCK_STREAM), free_port(socket.SOCK_DGRAM))
         with open(DIR + '/fwd', 'w') as f:
             f.write(env['AIOS_FWD'] + '\n')
+        if RESTRICT:
+            # 外へは出さないが、put (8001) と --www (8000) の口だけは開ける
+            ports = ['8001'] + (['8000'] if www else [])
+            env['AIOS_NET_ALLOW'] = ','.join([p + '=127.0.0.1:' + p for p in ports] + ([env['AIOS_NET_ALLOW']] if env.get('AIOS_NET_ALLOW') else []))
         env['AIOS_QEMU_ARGS'] = env.get('AIOS_QEMU_ARGS', '') + ' -monitor unix:%s,server,nowait' % MON
         self.q = subprocess.Popen([ROOT + '/bin/run.sh'] + ([os.environ['AIOS_KERNEL']] if os.environ.get('AIOS_KERNEL') else []), cwd=ROOT, stdin=s, stdout=s, stderr=s, env=env, close_fds=True, start_new_session=True)
         os.close(s)
@@ -401,7 +411,7 @@ def add_ca(vm):
         return
     shutil.copy(ca, DIR + '/xfer/host-ca.crt')
     dst = '/etc/ssl/certs/ca-certificates.crt'
-    vm.run("fetch http://10.0.2.2:8001/host-ca.crt -o /tmp/.host-ca.crt >/dev/null && "
+    vm.run("fetch http://%s:8001/host-ca.crt" % HOST + " -o /tmp/.host-ca.crt >/dev/null && "
            "sudo -n sh -c 'grep -q \"aios-vm: host CA\" %s || { echo \"# aios-vm: host CA\"; cat /tmp/.host-ca.crt; } >> %s'" % (dst, dst), 30)
 
 
@@ -505,7 +515,7 @@ def serve(www):
                 # DIR/xfer/NAME (put が置いた大きなファイル) を中の fetch で取る
                 import shlex
                 q = shlex.quote(req['path'])
-                r = vm.run('mkdir -p "$(dirname %s)" && fetch http://10.0.2.2:8001/%s -o %s >/dev/null' % (q, req['name'], q), 300)
+                r = vm.run('mkdir -p "$(dirname %s)" && fetch http://%s:8001/%s -o %s >/dev/null' % (q, HOST, req['name'], q), 300)
             elif op == 'keys':
                 vm.keys(req.get('keys', []))
                 r = {'ok': True}

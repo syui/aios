@@ -104,10 +104,26 @@ fi
 if [ -n "${AIOS_FWD:-}" ]; then
   fwd="$fwd,hostfwd=tcp:127.0.0.1:${AIOS_FWD%%,*}-:7001,hostfwd=udp:127.0.0.1:${AIOS_FWD#*,}-:7002"
 fi
+# AIOS_NET=restrict: 中から外へ出られなくする (QEMU の restrict=on。ネットにも、ホストの 127.0.0.1 (10.0.2.2) にも届かない)。
+#   ホストから中へ (AIOS_SSH、AIOS_FWD) はそのまま。既定 (なし) はいつものとおりネットにつながる
+#   AIOS_NET_ALLOW=PORT=HOST:HPORT[,...]: そのときだけ開ける口。中の 10.0.2.100:PORT → ホストの HOST:HPORT (1 つつなぐごとに nc)
+net=
+case "${AIOS_NET:-}" in
+  "") ;;
+  restrict)
+    if [ -n "${AIOS_NET_ALLOW:-}" ] && ! command -v nc >/dev/null 2>&1; then echo "./bin/run.sh: AIOS_NET_ALLOW には nc が要ります" >&2; exit 1; fi
+    net=",restrict=on"
+    for a in $(echo "${AIOS_NET_ALLOW:-}" | tr ',' ' '); do
+      h=${a#*=}
+      net="$net,guestfwd=tcp:10.0.2.100:${a%%=*}-cmd:nc ${h%:*} ${h##*:}"
+    done
+    echo "net: restrict${AIOS_NET_ALLOW:+ (open: $AIOS_NET_ALLOW at 10.0.2.100)}" >&2 ;;
+  *) echo "./bin/run.sh: AIOS_NET=$AIOS_NET は知りません (restrict だけ)" >&2; exit 1 ;;
+esac
 # AIOS_VIRTIO=pci: virtio の装置を virtio-mmio ではなく PCIe につなぐ (UTM などの UEFI の仮想機械と同じ。kernel/src/virtio.rs)
 vt=device
 [ "${AIOS_VIRTIO:-}" = pci ] && vt=pci
-set -- -netdev "user,id=n0$fwd" -device virtio-net-$vt,netdev=n0 -global virtio-mmio.force-legacy=false
+set -- -netdev "user,id=n0$fwd$net" -device virtio-net-$vt,netdev=n0 -global virtio-mmio.force-legacy=false
 # AIOS_DISK_BUS=nvme: ディスクを virtio-blk ではなく NVMe (PCIe) に (ほんものの UEFI の機械のディスク。kernel/src/nvme.rs)
 blk=virtio-blk-$vt
 [ "${AIOS_DISK_BUS:-}" = nvme ] && blk=nvme,serial=aios
