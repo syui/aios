@@ -3349,7 +3349,7 @@ impl Inode for Node {
         self.lookup_in(name, true)
     }
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
-        let h = Handle::open(self.rc(), 0o200000)?;
+        let h = Handle::open(self.rc(), crate::arch::abi::O_DIRECTORY)?;
         let mut list = Vec::new();
         let mut pos = 0;
         loop {
