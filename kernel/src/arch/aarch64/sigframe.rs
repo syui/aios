@@ -29,12 +29,12 @@ fn put(buf: &mut [u8], off: usize, v: &[u8]) {
     buf[off..off + v.len()].copy_from_slice(v);
 }
 
-/// スタックの天辺が sp のとき、枠を置くところ
-pub fn place(sp: u64) -> u64 {
+/// スタックの天辺が sp のとき、枠を置くところ (_alt はいま別のスタックに移ったか: red zone のある x86_64 だけが見る)
+pub fn place(sp: u64, _alt: bool) -> u64 {
     (sp - FRAME as u64) & !15
 }
 
-pub fn build(tf: &TrapFrame, info: &[u8; 128], c: &Uc, _restorer: Option<u64>) -> Vec<u8> {
+pub fn build(tf: &TrapFrame, _sp: u64, info: &[u8; 128], c: &Uc, _restorer: Option<u64>) -> Vec<u8> {
     let mut f = alloc::vec![0u8; FRAME];
     f[..UC].copy_from_slice(info);
     // uc_stack、uc_sigmask

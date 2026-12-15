@@ -298,23 +298,6 @@ pub fn reg_of(c: &str, i: usize) -> Option<(u64, u64)> {
     scan(|n| (n.is_compatible(c) && n.enabled()).then(|| n.reg(i)).flatten())
 }
 
-/// reg_of と同じだが、status が disabled のノードも (UEFI はファームウェアが使う RTC を
-/// disabled にして渡す。読むだけなら使える)
-pub fn reg_of_any(c: &str, i: usize) -> Option<(u64, u64)> {
-    if !present() {
-        return crate::acpi::reg_of(c, i);
-    }
-    scan(|n| n.is_compatible(c).then(|| n.reg(i)).flatten())
-}
-
-/// compatible が c のノードの interrupts の i 番目のセル
-pub fn irq_cell(c: &str, i: usize) -> Option<u32> {
-    if !present() {
-        return crate::acpi::irq_cell(c, i);
-    }
-    scan(|n| (n.is_compatible(c) && n.enabled()).then(|| n.interrupt_cell(i)).flatten())
-}
-
 /// /memory の最初の範囲
 pub fn memory() -> Option<(u64, u64)> {
     scan(|n| (n.depth() == 1 && (n.name() == "memory" || n.name().starts_with("memory@"))).then(|| n.reg(0)).flatten())
@@ -339,14 +322,6 @@ pub fn bootargs() -> Option<&'static str> {
 /// コマンドラインの key=value の value
 pub fn arg(key: &str) -> Option<&'static str> {
     bootargs()?.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
-}
-
-/// PSCI の呼び方 ("hvc" / "smc")。DTB がなければ ACPI の FADT、それもなければ qemu virt の hvc
-pub fn psci_method() -> Option<&'static str> {
-    if !present() {
-        return if crate::acpi::present() { crate::acpi::psci_method() } else { Some("hvc") };
-    }
-    scan(|n| (n.is_compatible("arm,psci") || n.is_compatible("arm,psci-0.2") || n.is_compatible("arm,psci-1.0")).then(|| n.str("method")).flatten())
 }
 
 /// CPU ごとに f(MPIDR の値, 起こし方 ("psci" / "spin-table"), spin-table の cpu-release-addr)

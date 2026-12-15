@@ -288,10 +288,10 @@ pub fn init() -> bool {
             *NVME.get() = Some(n);
             crate::pci::bind(i, "nvme");
             if let Some(v) = &msix {
-                crate::irq::alias(v[0], v[1]);
+                crate::irqact::alias(v[0], v[1]);
             }
             if let Some(irq) = irq {
-                crate::irq::request(irq, intr);
+                crate::irqact::request(irq, intr);
                 if msix.is_none() {
                     w32(regs + INTMC, 1);
                 }

@@ -262,6 +262,14 @@ fn pci_node() -> Option<u16> {
     devs().iter().position(|d| d.ids.first().is_some_and(|h| h == "PNP0A08" || h == "PNP0A03")).map(|i| i as u16)
 }
 
+/// DSDT の _S5 の SLP_TYPa と SLP_TYPb (電源を切るとき PM1 に書くもの: arch の power)
+pub fn s5() -> Option<(u8, u8)> {
+    use crate::aml::{self, Obj};
+    let Some(Obj::Pkg(p)) = aml::eval(aml::child(0, b"_S5_")?, &[]) else { return None };
+    let typ = |i: usize| if let Some(Obj::Int(v)) = p.get(i) { *v as u8 & 7 } else { 0 };
+    Some((typ(0), typ(1)))
+}
+
 /// PCI の根 (pci.rs の _OSC、_DSM、_CRS): aml.rs の名前空間の番号、名前 (PNP0A08:00)、PCIe の根 (ID のどれかが PNP0A08:
 /// Linux の is_pcie) か
 pub fn pci_root() -> Option<(usize, &'static str, bool)> {

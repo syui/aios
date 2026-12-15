@@ -15,7 +15,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 63 ファイル、extra 88 ファイル、quirk 3。
+type ごとに並べたもの。いまは core 69 ファイル、extra 88 ファイル、quirk 3。
 
 ### test/kernel-json.py が見ること
 
@@ -39,14 +39,18 @@ CPU の種類で変わるものは `kernel/src/arch/<種類>/` に置き、ほ�
 
 | ファイル | 中身 |
 |---|---|
-| boot、smpboot、efientry、kernel.ld | はじめの CPU とほかの CPU の入口、UEFI の入口、リンクの並び |
+| boot、smpboot、efientry、kernel.ld | はじめの CPU とほかの CPU の入口、UEFI の入口、リンクの並び。boot はファームウェアのくれるもの (RSDP、コマンドライン、メモリマップ) も |
 | trap、switch、irq、cpu | 例外の入口と TrapFrame、プロセスの切りかえ、割り込みの装置、短い命令 |
-| memlayout、paging、mmio、mem.S | 番地の配置、ユーザーのページ表の項目と TLB、装置の読み書き、memcpy |
+| memlayout、paging、mmio、mem.S | 番地の配置、ページ表の段の数と項目と TLB、装置の読み書き、memcpy |
 | abi、sysno、regs、sigframe、cpufeat、vdso | ユーザーから見える形: 構造体と open のフラグ、システムコールの番号、ptrace のレジスタ、シグナルの枠、CPU の印、vDSO |
-| cpuvuln、hwdebug、pmu、psci | ぜい弱性の手当て、ハードウェアのブレークポイント、性能の数え、電源 |
+| legacy | 古いシステムコール (open、stat、fork、poll など) を新しいものに。aarch64 にはない |
+| serial、rtc、power | シリアルのレジスタ (PL011)、時計 (PL031)、電源 (PSCI) |
+| cpuvuln、hwdebug、pmu | ぜい弱性の手当て、ハードウェアのブレークポイント、性能の数え |
+| fw | DTB と ACPI の表の、その CPU だけのところ (GIC と PSCI) |
 
 よく使う名前 (`crate::trap`、`crate::irq`、`crate::memlayout` など) は main.rs が `arch` から出す。TrapFrame は
 `sysno()`、`args()`、`set_ret()`、`pc()`、`sp()` などで触る。ビルドは CARGO_CFG_TARGET_ARCH のディレクトリの kernel.ld を使う。
+入ったあとの流れ (システムコール、フォルト、割り込みの順番と大きなロック) は entry.rs、装置の割り込みの表は irqact.rs で、どの CPU も同じ。
 
 ### core と extra のつなぎかた
 

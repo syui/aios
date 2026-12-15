@@ -379,7 +379,7 @@ pub fn init() {
         }
         Some(_) => println!("pci: no host bridge windows in ranges (or translated memory windows); BARs are left as they are"),
         // ACPI: ホストブリッジの _CRS の窓で、やはりみな割り当てなおす (Linux の pci_acpi_scan_root)。_DSM の
-        // 「ファームウェアのものを残す」があれば、残せるものを残して、ほかを割り当てる。_CRS は Method でもよい
+        // 「ファームウェアのものを残す」があれば (x86 はいつも)、残せるものを残して、ほかを割り当てる。_CRS は Method でもよい
         // (aml.rs で動かす。動かせなければ Name のものを読む)
         None => {
             let crs = root.and_then(|(n, ..)| match crate::aml::eval_child(n, b"_CRS", &[]) {
@@ -404,7 +404,7 @@ pub fn init() {
                 wins.push(Win { res: Res { start: min, end: min + len - 1, flags }, used: Vec::new() });
             }
             if ok && !wins.is_empty() {
-                if root.is_some_and(|(n, ..)| preserve(n)) {
+                if crate::arch::PCI_KEEP || root.is_some_and(|(n, ..)| preserve(n)) {
                     let roots: Vec<Res> = wins.iter().map(|w| w.res).collect();
                     claim_windows(&mut out, None, &roots);
                     claim_devs(&mut out, None, &roots);
@@ -417,7 +417,7 @@ pub fn init() {
         }
     }
     aspm_init(&out, host().is_some());
-    IMAP.set(if host().is_some() { dt_imap() } else { crate::acpi::pci_prt().into_iter().map(|(slot, pin, gsi)| (slot << 11, pin as u32 + 1, gsi)).collect() });
+    IMAP.set(if host().is_some() { dt_imap() } else { crate::acpi::pci_prt().into_iter().map(|(slot, pin, gsi)| (slot << 11, pin as u32 + 1, crate::irq::from_gsi(gsi))).collect() });
     ROOT.set(start);
     DEVS.set(out);
 }
@@ -918,7 +918,7 @@ const WIN_IO: usize = 7;
 const WIN_MEM: usize = 8;
 const WIN_PREF: usize = 9;
 pub const NRES: usize = 11;
-/// Linux の arm64 の PCIBIOS_MIN_IO と、ホットプラグのスロットの窓の余り (pci_hotplug_io_size など)
+/// Linux の PCIBIOS_MIN_IO (arm64 も x86 も同じ) と、ホットプラグのスロットの窓の余り (pci_hotplug_io_size など)
 const MIN_IO: u64 = 0x1000;
 const HP_IO: u64 = 256;
 const HP_MEM: u64 = 2 << 20;
@@ -1214,16 +1214,17 @@ struct Win {
 }
 
 /// 窓の中の [lo, hi] で、align にそろえた size のいちばん下のすきま (Linux の allocate_resource: 下から)
-fn first_fit(used: &[(u64, u64)], lo: u64, hi: u64, size: u64, align: u64) -> Option<u64> {
+fn first_fit(used: &[(u64, u64)], lo: u64, hi: u64, size: u64, align: u64, io: bool) -> Option<u64> {
     let mut v = used.to_vec();
     v.sort();
-    let mut s = align_up(lo, align);
+    let up = |v| crate::arch::pci_start(align_up(v, align), io);
+    let mut s = up(lo);
     for (a, b) in v {
         if s.checked_add(size - 1)? < a {
             break;
         }
         if b >= s {
-            s = align_up(b + 1, align);
+            s = up(b + 1);
         }
     }
     (s.checked_add(size - 1)? <= hi).then_some(s)
@@ -1257,7 +1258,7 @@ fn alloc(wins: &mut [Win], r: &Res, align: u64) -> Option<u64> {
                 if lo > hi || size - 1 > hi - lo {
                     continue;
                 }
-                if let Some(s) = first_fit(&w.used, lo, hi, size, align) {
+                if let Some(s) = first_fit(&w.used, lo, hi, size, align, r.flags & IORESOURCE_IO != 0) {
                     w.used.push((s, s + size - 1));
                     return Some(s);
                 }
@@ -1480,7 +1481,9 @@ fn claim_devs(out: &mut [Dev], up: Option<usize>, roots: &[Res]) {
     let kids: Vec<usize> = (0..out.len()).filter(|&k| out[k].up == up).collect();
     for k in kids {
         for i in 0..=ROM {
-            if out[k].res[i].flags != 0 && out[k].res[i].size() != 0 && out[k].claimed & 1 << i == 0 {
+            let r = out[k].res[i];
+            // x86 の Linux は 0 のままの BAR をためさない (pcibios_allocate_dev_resources)
+            if r.flags != 0 && r.size() != 0 && out[k].claimed & 1 << i == 0 && (r.start != 0 || !crate::arch::PCI_KEEP) {
                 claim(out, k, i, roots);
             }
         }

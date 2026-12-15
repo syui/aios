@@ -87,10 +87,10 @@ fn ged_add(n: usize) {
             for k in 0..crs[i + 4] as usize {
                 let Some(g) = crs.get(i + 5 + 4 * k..i + 9 + 4 * k).map(|g| u32::from_le_bytes([g[0], g[1], g[2], g[3]])) else { break };
                 if edge {
-                    crate::irq::set_edge(g);
+                    crate::irq::set_edge(crate::irq::from_gsi(g));
                 }
                 GEDS.get().push((g, edge, n));
-                crate::irq::request(g, ged_irq);
+                crate::irqact::request(crate::irq::from_gsi(g), ged_irq);
             }
         }
         i += 3 + len;

@@ -148,7 +148,7 @@ const RET_UNAFFECTED: i64 = 1;
 fn call(fid: u32, arg: u32) -> i64 {
     let mut r: u64 = fid as u64;
     unsafe {
-        match crate::dtb::psci_method() {
+        match super::fw::psci_method() {
             Some("smc") => core::arch::asm!("smc #0", inout("x0") r, in("x1") arg as u64, out("x2") _, out("x3") _, options(nostack)),
             Some("hvc") => core::arch::asm!("hvc #0", inout("x0") r, in("x1") arg as u64, out("x2") _, out("x3") _, options(nostack)),
             _ => return -1,
@@ -159,7 +159,7 @@ fn call(fid: u32, arg: u32) -> i64 {
 
 /// SMCCC 1.1 から (Linux の psci_init_smccc: PSCI 1.0 からで、PSCI_FEATURES が SMCCC_VERSION を知っていて、1.1 以上)
 fn smccc_1_1() -> bool {
-    if crate::dtb::psci_method().is_none() || (call(PSCI_VERSION, 0) as u32) >> 16 < 1 {
+    if super::fw::psci_method().is_none() || (call(PSCI_VERSION, 0) as u32) >> 16 < 1 {
         return false;
     }
     call(PSCI_FEATURES, SMCCC_VERSION) >= 0 && call(SMCCC_VERSION, 0) >= 0x10001
@@ -201,7 +201,7 @@ pub fn init() {
     let ssbs = field(pfr1, 4) >= 1;
     let ecbhb = field(mmfr1, 60) >= 1;
     let clrbhb = field(isar2, 28) >= 1;
-    let conduit = match crate::dtb::psci_method() {
+    let conduit = match super::fw::psci_method() {
         Some("hvc") => 1,
         Some("smc") => 2,
         _ => 0,

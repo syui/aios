@@ -565,7 +565,7 @@ pub fn collecting() -> bool {
 }
 
 fn names_ctx() -> Option<&'static mut Ctx> {
-    ctx_mut(&mut proc::current().audit).filter(|c| c.in_syscall && !c.dummy)
+    ctx_mut(&mut proc::try_current()?.audit).filter(|c| c.in_syscall && !c.dummy)
 }
 
 /// audit_alloc_name: 名前を足す (はじめてならいまのディレクトリを覚える)

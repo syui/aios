@@ -1931,6 +1931,13 @@ pub fn readlinkat(dirfd: i64, pathp: usize, buf: usize, len: usize) -> R {
 }
 
 pub fn getdents64(fd: u64, buf: usize, len: usize) -> R {
+    let v = dents(fd, len)?;
+    out(buf, &v)?;
+    Ok(v.len() as i64)
+}
+
+/// fd のディレクトリの、つぎの len バイトまで (struct linux_dirent64 の並び)
+pub fn dents(fd: u64, len: usize) -> Result<Vec<u8>, i64> {
     let f = file_of(fd)?;
     if f.borrow().flags & file::O_PATH != 0 {
         return Err(-EBADF);
@@ -1969,8 +1976,7 @@ pub fn getdents64(fd: u64, buf: usize, len: usize) -> R {
         vfs::file_accessed(&i, &path, flags);
     }
     r?;
-    out(buf, &v)?;
-    Ok(v.len() as i64)
+    Ok(v)
 }
 
 pub fn mkdirat(dirfd: i64, pathp: usize, mode: u64) -> R {
@@ -2804,8 +2810,6 @@ pub fn fchownat(dirfd: i64, pathp: usize, uid: u64, gid: u64, flags: u64) -> R {
 }
 
 pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
-    const UTIME_NOW: i64 = (1 << 30) - 1;
-    const UTIME_OMIT: i64 = (1 << 30) - 2;
     // Linux の utimensat の順: 時刻を写し、fd (パスが NULL) ならフラグは 0 だけ、パスなら AT_SYMLINK_NOFOLLOW と
     // AT_EMPTY_PATH だけ (EINVAL)。たどってから ns のまちがい (EINVAL。vfs_utimes)、読むだけのマウント (EROFS)、許可
     let t = if times == 0 {
@@ -2816,6 +2820,13 @@ pub fn utimensat(dirfd: i64, pathp: usize, times: usize, flags: u64) -> R {
         let w = |i: usize| i64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
         Some([(w(0), w(1)), (w(2), w(3))])
     };
+    utimens(dirfd, pathp, t, flags)
+}
+
+/// utimensat を、写してきた時刻 (秒、ns) 2 つで (None はいま)
+pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64) -> R {
+    const UTIME_NOW: i64 = (1 << 30) - 1;
+    const UTIME_OMIT: i64 = (1 << 30) - 2;
     // aios がえらんだちがい (utimensat-omit): どちらも OMIT でも、フラグと fd とパスはほかのときと同じにしらべる
     // (ないファイルは ENOENT、閉じた fd は EBADF。POSIX)。変えるものはないので、たどれたら許可や読むだけのマウントは
     // 見ずに 0。Linux はパスも見ずに 0 を返す (ないファイルでも)。doc/linux.md の「aios がえらんだちがい」
@@ -4148,11 +4159,6 @@ const POLLNVAL: i16 = 0x20;
 
 /// ppoll(fds, nfds, timeout) (シグナルマスクは syscall.rs で signal::wait_mask)
 pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
-    if nfds > proc::NOFILE {
-        return Err(crate::why::inval());
-    }
-    let mut raw = vec![0u8; nfds * 8];
-    proc::current().pt().copy_in(&mut raw, fds).ok_or(-EFAULT)?;
     let deadline = if tmo == 0 {
         None
     } else {
@@ -4161,6 +4167,16 @@ pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
         let ns = u64::from_le_bytes(ts[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(ts[8..].try_into().unwrap());
         Some(proc::timeout_at(ns))
     };
+    poll_until(fds, nfds, deadline)
+}
+
+/// poll を、期限 (起動からの ns。None はいつまでも) まで
+pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
+    if nfds > proc::NOFILE {
+        return Err(crate::why::inval());
+    }
+    let mut raw = vec![0u8; nfds * 8];
+    proc::current().pt().copy_in(&mut raw, fds).ok_or(-EFAULT)?;
     // 見張るものの印 (どれかわからないものがあれば、何でも起こしてもらう)
     let mut keys = Some(alloc::vec::Vec::new());
     for i in 0..nfds {
@@ -4291,6 +4307,19 @@ impl FsPoll {
 /// ビットがあれば、どの番号でも EBADF (POSIX)。Linux は fd の表の大きさ (はじめは 64) より先のビットを見ずにすてる
 /// (select(2) の BUGS)
 pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
+    let deadline = if tmo == 0 {
+        None
+    } else {
+        let mut ts = [0u8; 16];
+        proc::current().pt().copy_in(&mut ts, tmo).ok_or(-EFAULT)?;
+        let ns = u64::from_le_bytes(ts[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(ts[8..].try_into().unwrap());
+        Some(proc::timeout_at(ns))
+    };
+    select_until(nfds, rd, wr, ex, deadline)
+}
+
+/// select を、期限 (起動からの ns。None はいつまでも) まで
+pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Option<u64>) -> R {
     if nfds > proc::NOFILE {
         return Err(crate::why::inval());
     }
@@ -4304,14 +4333,6 @@ pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
     };
     let (want_r, want_w, want_e) = (load(rd)?, load(wr)?, load(ex)?);
     let bit = |b: &[u8], i: usize| b[i / 8] & (1 << (i % 8)) != 0;
-    let deadline = if tmo == 0 {
-        None
-    } else {
-        let mut ts = [0u8; 16];
-        proc::current().pt().copy_in(&mut ts, tmo).ok_or(-EFAULT)?;
-        let ns = u64::from_le_bytes(ts[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(ts[8..].try_into().unwrap());
-        Some(proc::timeout_at(ns))
-    };
     let mut keys = Some(alloc::vec::Vec::new());
     for i in 0..nfds {
         if bit(&want_r, i) || bit(&want_w, i) || bit(&want_e, i) {

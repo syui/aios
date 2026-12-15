@@ -1,4 +1,5 @@
-// ユーザー空間 (TTBR0, 4KiB granule, 39bit VA, L1-L3) とデマンドページング
+// ユーザー空間 (4 KiB のページ、L3 まで。上の段は arch の paging.rs の ROOT_LEVEL: aarch64 は TTBR0 の L1 から 39 ビット、
+// x86_64 は PML4 から 47 ビット) とデマンドページング
 //
 // アドレス空間は「領域」(Vma: 範囲、PROT_*、無名かファイルか) の並びとページテーブルからなる。
 // ページは最初に触れたときに作る (ページフォールト):
@@ -1683,6 +1684,12 @@ fn index(va: usize, level: usize) -> usize {
     (va >> (12 + 9 * (3 - level))) & 0x1ff
 }
 
+/// level 段目の表の、ユーザーの項目の数 (いちばん上の段は、上の半分をカーネルと分けあうことがある)
+// [lockless]
+fn entries(level: usize) -> usize {
+    if level == ROOT_LEVEL { ROOT_ENTRIES } else { 512 }
+}
+
 // [lockless]
 fn table_at(e: u64) -> *mut u64 {
     p2v((e & PTE_ADDR) as usize) as *mut u64
@@ -2139,20 +2146,16 @@ fn flush_all_in(root: usize) {
     }
 }
 
-/// 何も写していない L1 (スケジューラの中で TTBR0 に載せる)
-#[repr(C, align(4096))]
-struct Empty([u64; 512]);
-static EMPTY_L1: Empty = Empty([0; 512]);
-
 /// この CPU の TTBR0 からプロセスのページ表を外す
 pub fn deactivate() {
     ACTIVE_ROOT[crate::smp::id()].store(0, Ordering::Relaxed);
-    set_user_root(v2p(&raw const EMPTY_L1 as usize));
+    set_user_root(empty_root());
 }
 
 impl PageTable {
     pub fn new() -> Option<Self> {
         let root = kalloc::alloc()? as *mut u64;
+        init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
         Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: AtomicUsize::new(0), hiwater: AtomicUsize::new(0) })
     }
@@ -2176,7 +2179,7 @@ impl PageTable {
         // 前に置いたものがまだあれば (ロックを放さずに続けて exit した)、それはここで
         let old = DEFERRED[crate::smp::id()].swap(root as usize, Ordering::Relaxed);
         if old != 0 {
-            free_level(old as *mut u64, 1, false);
+            free_level(old as *mut u64, ROOT_LEVEL, false);
             RELEASING.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -2194,7 +2197,7 @@ impl PageTable {
             return None;
         }
         let mut table = self.root;
-        for level in 1..3 {
+        for level in ROOT_LEVEL..3 {
             let pte = unsafe { table.add(index(va, level)) };
             let e = unsafe { *pte };
             if e & PTE_VALID != 0 {
@@ -2225,7 +2228,7 @@ impl PageTable {
             return None;
         }
         let mut table = self.root;
-        for level in 1..3 {
+        for level in ROOT_LEVEL..3 {
             let slot = unsafe { AtomicU64::from_ptr(table.add(index(va, level))) };
             let mut e = slot.load(Ordering::Acquire);
             if e & PTE_VALID == 0 {
@@ -2275,11 +2278,15 @@ impl PageTable {
     fn unlink_tables_in(&self, start: usize, end: usize, keep: usize) -> Vec<*mut u8> {
         const L3_SPAN: usize = 1 << 21;
         const L2_SPAN: usize = 1 << 30;
+        const L1_SPAN: usize = 1 << 39;
         let empty = |t: *mut u64| (0..512).all(|i| unsafe { *t.add(i) } == 0);
         let mut freed = Vec::new();
         let mut g = start & !(L2_SPAN - 1);
         while g < end.min(MAXVA) {
-            let l1e = unsafe { self.root.add(index(g, 1)) };
+            let Some(l1e) = self.l1_slot(g) else {
+                g = (g & !(L1_SPAN - 1)) + L1_SPAN;
+                continue;
+            };
             let e1 = unsafe { *l1e };
             if e1 & PTE_VALID != 0 {
                 let l2 = table_at(e1);
@@ -2329,6 +2336,20 @@ impl PageTable {
         });
     }
 
+    /// va の L1 の項目 (1 GiB ぶん) の場所。L1 より上の段があって、そこに表がなければ None (512 GiB に何もない)
+    // [lockless]
+    fn l1_slot(&self, va: usize) -> Option<*mut u64> {
+        let mut t = self.root;
+        for level in ROOT_LEVEL..1 {
+            let e = unsafe { *t.add(index(va, level)) };
+            if e & PTE_VALID == 0 {
+                return None;
+            }
+            t = table_at(e);
+        }
+        Some(unsafe { t.add(index(va, 1)) })
+    }
+
     /// [start, end) の L3 の PTE の場所をみな (空のものも)。L3 のテーブル (2 MiB ぶん、512 個) は 1 度だけたどって、
     /// その中は並びのまま見る (ページごとに上から 4 段たどると、Firefox の大きな munmap が 1 回 0.5 ms かかった)。
     /// テーブルのないところは飛ばす: L2 のテーブルがなければ 1 GiB を、L3 のがなければ 2 MiB をまとめて (JS や wasm の
@@ -2337,7 +2358,10 @@ impl PageTable {
     fn each_slot(&self, start: usize, end: usize, mut f: impl FnMut(usize, *mut u64)) {
         let mut va = pg_down(start);
         while va < end && va < MAXVA {
-            let l1 = unsafe { *self.root.add(index(va, 1)) };
+            let Some(l1) = self.l1_slot(va).map(|p| unsafe { *p }) else {
+                va = (va & !0x7f_ffff_ffff) + 0x80_0000_0000;
+                continue;
+            };
             if l1 & PTE_VALID == 0 {
                 va = (va & !0x3fff_ffff) + 0x4000_0000;
                 continue;
@@ -2483,8 +2507,8 @@ impl PageTable {
         let mut vas = Vec::new();
         for (lo, hi) in ranges {
             self.each_entry(lo, hi, |va, pte| unsafe {
-                if *pte & PTE_VALID != 0 && *pte & PTE_RDONLY == 0 {
-                    *pte |= PTE_RDONLY;
+                if *pte & PTE_VALID != 0 && writable(*pte) {
+                    *pte = read_only(*pte);
                     vas.push(va);
                 }
             });
@@ -2914,7 +2938,7 @@ impl PageTable {
                 };
                 let refs = kalloc::refs(page) as u64;
                 let (mapcount, dirty) = match cached {
-                    Some(d) => (refs.saturating_sub(1).max(1), d || e & PTE_RDONLY == 0),
+                    Some(d) => (refs.saturating_sub(1).max(1), d || writable(e)),
                     None => (refs.max(1), true),
                 };
                 t[0] += pg;
@@ -3055,7 +3079,7 @@ impl PageTable {
             out = 1 << 63;
             // ファイルのページ: ページキャッシュのものか、ファイルの領域でまだ写していない (書けない PTE の) もの (aios は
             // ページキャッシュを持たないファイル (tmpfs) の私有の写しを、はじめから自分のページに読む)
-            let file_page = cached || (matches!(v.back, Backing::File { .. }) && e & PTE_RDONLY != 0);
+            let file_page = cached || (matches!(v.back, Backing::File { .. }) && !writable(e));
             // ページキャッシュにないファイルのページ (tmpfs のもの) も、ファイルシステムが 1 つ持っている
             let mapcount = if file_page && !cached { refs.saturating_sub(1).max(1) } else { mapcount };
             if file_page || v.shared {
@@ -3113,7 +3137,7 @@ impl PageTable {
                     };
                     let refs = kalloc::refs(page) as u64;
                     let (mapcount, dirty) = match cached {
-                        Some(d) => (refs.saturating_sub(1).max(1), d || e & PTE_RDONLY == 0),
+                        Some(d) => (refs.saturating_sub(1).max(1), d || writable(e)),
                         None => (refs.max(1), true),
                     };
                     rss += pg;
@@ -3585,7 +3609,7 @@ impl PageTable {
 
     /// ユーザーの va の物理アドレス。まだページがなければ作る (write なら書けるように)
     fn user_pa(&mut self, va: usize, write: bool, force: bool) -> Option<usize> {
-        let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || e & PTE_RDONLY == 0 || (force && kalloc::refs(page_of(e)) == 1));
+        let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e) || (force && kalloc::refs(page_of(e)) == 1));
         let e = self.walk(va, false).map(|p| unsafe { *p }).unwrap_or(0);
         if !ready(e) {
             if force {
@@ -3698,7 +3722,7 @@ impl PageTable {
         while done < src.len() {
             let e = self.walk(va, false).map_or(0, |p| unsafe { core::ptr::read_volatile(p) });
             let len = (PGSIZE - (va & (PGSIZE - 1))).min(src.len() - done);
-            if e & PTE_VALID == 0 || e & PTE_USER == 0 || e & PTE_RDONLY != 0 || n == pas.len() {
+            if e & PTE_VALID == 0 || e & PTE_USER == 0 || !writable(e) || n == pas.len() {
                 ok = false;
                 break;
             }
@@ -3818,7 +3842,7 @@ impl PageTable {
             let Some(page) = alloc_charged_fast() else { return (false, None) };
             (make_pte(v2p(page as usize) as u64, prot, false), Some(page), None)
         } else if write {
-            if e & PTE_RDONLY == 0 && e & PTE_AF != 0 {
+            if writable(e) && e & PTE_AF != 0 {
                 // もう書ける (ほかの CPU が先に片づけた)。TLB が古いだけ
                 flush_va_unlocked(self.root_pa(), page_va);
                 return (true, None);
@@ -4316,7 +4340,7 @@ impl PageTable {
                 return 0;
             }
             let mut n = 0;
-            for i in 0..512 {
+            for i in 0..entries(level) {
                 let e = unsafe { *t.add(i) };
                 if e & PTE_VALID != 0 {
                     n += 1 + tables(table_at(e), level + 1);
@@ -4324,7 +4348,7 @@ impl PageTable {
             }
             n
         }
-        m[7] = if self.root.is_null() { 0 } else { tables(self.root, 1) };
+        m[7] = if self.root.is_null() { 0 } else { tables(self.root, ROOT_LEVEL) };
         m
     }
 
@@ -4492,7 +4516,7 @@ impl PageTable {
             while va < vend {
                 let ok = !none && {
                     let e = self.walk(va, false).map(|p| unsafe { *p }).unwrap_or(0);
-                    (e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || e & PTE_RDONLY == 0)) || self.fault(va, write, exec).is_ok()
+                    (e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e))) || self.fault(va, write, exec).is_ok()
                 };
                 if !ok {
                     if !ignore_errors {
@@ -4744,7 +4768,7 @@ impl PageTable {
                 seen += 1;
                 next = va + PGSIZE;
                 let ent = *pte;
-                if ent & PTE_VALID == 0 || ent & PTE_RDONLY == 0 {
+                if ent & PTE_VALID == 0 || writable(ent) {
                     return;
                 }
                 let page = page_of(ent);
@@ -4952,7 +4976,7 @@ impl Drop for PageTable {
         unload(self.root_pa());
         let _m = self.mutating();
         let files = self.shared_ranges(0, MAXVA);
-        free_level(self.root, 1, false);
+        free_level(self.root, ROOT_LEVEL, false);
         release_shared_ranges(&files);
     }
 }
@@ -5018,7 +5042,7 @@ pub fn free_deferred() {
     if a.load(Ordering::Relaxed) != 0 {
         let root = a.swap(0, Ordering::Relaxed);
         if root != 0 {
-            free_level(root as *mut u64, 1, true);
+            free_level(root as *mut u64, ROOT_LEVEL, true);
             RELEASING.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -5067,7 +5091,7 @@ pub fn wait_writer(pt: usize) {
 // [lockless]
 fn free_level(table: *mut u64, level: usize, unlocked: bool) {
     let mut swapped = false;
-    for i in 0..512 {
+    for i in 0..entries(level) {
         let e = unsafe { *table.add(i) };
         if level < 3 {
             if e & PTE_VALID != 0 {

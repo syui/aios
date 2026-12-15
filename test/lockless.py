@@ -169,10 +169,13 @@ def functions(path):
     return out
 
 
-def main():
+def check(arch):
+    """CPU の種類 arch でビルドするファイルだけを見る (src/arch のほかの種類のものは、同じ名前の関数があるのでのぞく)"""
     fns = []
+    other = [os.path.join(ROOT, "arch", a) + os.sep for a in archs() if a != arch]
     for path in sorted(os.path.join(d, n) for d, _, ns in os.walk(ROOT) for n in ns if n.endswith(".rs")):
-        fns += functions(path)
+        if not path.startswith(tuple(other)):
+            fns += functions(path)
     by_name = {}
     for f in fns:
         by_name.setdefault(f["name"], []).append(f)
@@ -246,9 +249,18 @@ def main():
         if (f["file"], f["line"]) not in reach:
             errs.append("%s:%d: %s is marked [lockless] but no root reaches it (remove the mark)" % (f["file"], f["line"], f["name"]))
     for e in errs:
-        print("FAIL " + e)
-    print("lockless: %d marked functions, %d failed" % (len(marked), len(errs)))
+        print("FAIL %s: %s" % (arch, e))
+    print("lockless: %s: %d marked functions, %d failed" % (arch, len(marked), len(errs)))
     return 1 if errs else 0
+
+
+def archs():
+    top = os.path.join(ROOT, "arch")
+    return sorted(a for a in os.listdir(top) if os.path.isdir(os.path.join(top, a))) if os.path.isdir(top) else []
+
+
+def main():
+    return max([check(a) for a in archs()] or [check("")])
 
 
 if __name__ == "__main__":

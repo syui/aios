@@ -277,3 +277,16 @@ boot_l2_hi:
 "#,
     max_ram_gib = const crate::memlayout::MAX_RAM >> 30
 );
+
+/// ACPI の RSDP: UEFI の設定テーブルのもの (efi、なければ 0) だけ
+pub fn rsdp(efi: u64) -> u64 {
+    efi
+}
+
+/// コマンドライン: UEFI の LoadOptions のもの (efi) だけ。DTB の bootargs は dtb.rs
+pub fn cmdline(efi: Option<&'static str>) -> Option<&'static str> {
+    efi
+}
+
+/// UEFI でないファームウェアのメモリマップ (ない: DTB の /memory を dtb.rs が読む)
+pub fn memory_map(_save: impl FnOnce(usize, &dyn Fn(usize) -> (u32, u64, u64))) {}

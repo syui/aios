@@ -1,4 +1,4 @@
-// PL011 UART。場所と割り込みは DTB から (なければ qemu virt の PA 0x0900_0000, SPI 1)
+// コンソールのシリアル。レジスタは arch の serial.rs (aarch64 は PL011、x86_64 は 16550)
 //
 // コンソールへの write はここの輪 (TX) にためて、送信の割り込みで少しずつ出す。
 // 1 文字ごとの MMIO は仮想化だと 10 µs ほどかかるので、送り終わるまで待つと write 1 回で
@@ -7,18 +7,8 @@
 use crate::spinlock::SpinLock;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::mmio;
-
-const DR: usize = 0x00;
-const FR: usize = 0x18;
-const IMSC: usize = 0x38;
-const MIS: usize = 0x40;
-const ICR: usize = 0x44;
-const FR_RXFE: u32 = 1 << 4;
-const FR_TXFF: u32 = 1 << 5;
-const INT_RX: u32 = 1 << 4;
-const INT_TX: u32 = 1 << 5;
-const INT_RT: u32 = 1 << 6;
+use crate::arch::serial as hw;
+pub use crate::arch::serial::{irq, phys};
 
 /// コンソールへの出力の輪 (送信の割り込みで出す)
 struct Ring {
@@ -37,17 +27,15 @@ impl Ring {
     }
     /// FIFO にはいるだけ出す (QEMU の FIFO はいっぱいにならないので、1 回 32 文字まで。残りは割り込みで) [quirk qemu-uart-burst]。
     /// 空になったら送信の割り込みを止める
+    // [lockless]
     fn drain(&mut self) {
+        // lockless-ok: parts::off は起動のときに決まった印を読むだけ
         let upto = if crate::parts::off(crate::parts::Part::QemuUartBurst) { usize::MAX } else { self.tail + 32 };
-        while self.tail != self.head && self.tail != upto && mmio::r32(reg(FR)) & FR_TXFF == 0 {
-            mmio::w32(reg(DR), self.buf[self.tail % TXQ] as u32);
+        while self.tail != self.head && self.tail != upto && hw::tx_ready() {
+            hw::tx(self.buf[self.tail % TXQ]);
             self.tail += 1;
         }
-        let im = mmio::r32(reg(IMSC));
-        let want = if self.tail != self.head { im | INT_TX } else { im & !INT_TX };
-        if want != im {
-            mmio::w32(reg(IMSC), want);
-        }
+        hw::tx_irq(self.tail != self.head);
     }
     /// 全部出す (println の前と、止まるとき)
     fn flush(&mut self) {
@@ -73,18 +61,17 @@ pub fn tx_chan() -> usize {
 /// 受信があるか、空くのを待っている write を起こすなら false (intr へ)
 // [lockless]
 pub fn intr_fast() -> bool {
-    let mis = mmio::r32(reg(MIS));
-    if mis & (INT_RX | INT_RT) != 0 {
+    if hw::rx_pending() {
         return false;
     }
-    mmio::w32(reg(ICR), INT_TX);
+    hw::ack_tx();
     TX.lock().drain();
     !TX_WAITING.load(Ordering::Acquire)
 }
 
 /// 輪に足して、はいるぶんだけ出しはじめる。空きより多ければ余りは捨てる (tx_room で確かめてから)
 pub fn tx_push(b: &[u8]) {
-    if BASE.val() == 0 {
+    if !hw::present() {
         return;
     }
     let mut r = TX.lock();
@@ -96,44 +83,22 @@ pub fn tx_push(b: &[u8]) {
     r.drain();
 }
 
-static BASE: crate::cell::Early<usize> = crate::cell::Early::new(0);
-static IRQ: crate::cell::Early<u32> = crate::cell::Early::new(33);
-/// 物理アドレス (/sys の ttyAMA0 の iomem_base)
-static PHYS: crate::cell::Early<usize> = crate::cell::Early::new(0);
-
-// [lockless]
-fn reg(off: usize) -> usize {
-    BASE.val() + off
-}
-
 /// 何よりも先に (dtb::init のすぐ後): 出力の場所を決める
 pub fn early_init() {
-    let pa = crate::dtb::reg_of("arm,pl011", 0).map_or(0x0900_0000, |(a, _)| a as usize);
-    PHYS.set(pa);
-    BASE.set(crate::memlayout::p2v(pa));
-}
-
-pub fn phys() -> usize {
-    PHYS.val()
-}
-
-pub fn irq() -> u32 {
-    IRQ.val()
+    hw::early_init();
 }
 
 /// 受信の割り込みを有効にする (irq::init の後)
 pub fn init() {
-    if let Some(i) = crate::irq::from_dt("arm,pl011") {
-        IRQ.set(i);
-    }
-    mmio::w32(reg(IMSC), INT_RX | INT_RT);
+    hw::init();
+    hw::rx_irq(true);
     crate::irq::enable(irq());
 }
 
 /// 受信した文字をすべてコンソールへ渡す
 pub fn intr() {
     // 先に下げてから読む (読んだ後に下げると、その間に来た文字の割り込みを消してしまう)
-    mmio::w32(reg(ICR), INT_RX | INT_RT | INT_TX);
+    hw::ack();
     {
         let mut r = TX.lock();
         r.drain();
@@ -150,25 +115,23 @@ static RX_STOPPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 
 /// 端末が読まれて場所が空いたら (tty::read から): 止めていた受信を再開して、たまっていたものを読む
 pub fn rx_resume() {
-    if BASE.val() == 0 || !RX_STOPPED.swap(false, Ordering::AcqRel) {
+    if !hw::present() || !RX_STOPPED.swap(false, Ordering::AcqRel) {
         return;
     }
-    let im = mmio::r32(reg(IMSC));
-    mmio::w32(reg(IMSC), im | INT_RX | INT_RT);
+    hw::rx_irq(true);
     rx();
 }
 
 /// FIFO から読んで端末へ。端末がいっぱいなら、読まずに受信の割り込みを止める (流れの制御: 文字は QEMU に残り、
 /// 送り手 (端末に打つ人や test/vm.py) が待たされる。捨てない)
 fn rx() {
-    while mmio::r32(reg(FR)) & FR_RXFE == 0 {
+    while hw::rx_ready() {
         if !crate::tty::console_room() {
-            let im = mmio::r32(reg(IMSC));
-            mmio::w32(reg(IMSC), im & !(INT_RX | INT_RT));
+            hw::rx_irq(false);
             RX_STOPPED.store(true, Ordering::Release);
             return;
         }
-        let c = mmio::r32(reg(DR)) as u8;
+        let c = hw::rx();
         // Ctrl-] : 固まって見えるときのために、すべてのスレッドの状態をじかに出す (SysRq の t)
         if c == 0x1d {
             crate::debug::sysrq(b't');
@@ -179,11 +142,11 @@ fn rx() {
 }
 
 pub fn putc(c: u8) {
-    if BASE.val() == 0 {
+    if !hw::present() {
         return;
     }
-    while mmio::r32(reg(FR)) & FR_TXFF != 0 {}
-    mmio::w32(reg(DR), c as u32);
+    while !hw::tx_ready() {}
+    hw::tx(c);
 }
 
 pub struct Uart;

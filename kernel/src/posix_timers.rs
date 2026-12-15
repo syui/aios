@@ -49,7 +49,6 @@ fn setitimer(which: u64, new: usize, old: usize) -> R {
     if which != 0 {
         return Err(crate::why::inval()); // ITIMER_VIRTUAL/PROF はない
     }
-    let leader = proc::current_leader();
     if old != 0 {
         getitimer(which, old)?;
     }
@@ -59,20 +58,31 @@ fn setitimer(which: u64, new: usize, old: usize) -> R {
         proc::current().pt().copy_in(&mut b, new).ok_or(-EFAULT)?;
         let tv = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap()) * 1000;
         let (interval, value) = (tv(0), tv(16));
-        leader.itimer = if value == 0 { (0, 0, 0) } else { (crate::timer::uptime_ns().saturating_add(value).max(1), interval, 0) };
-        crate::timer::hr_at(hr, leader.itimer.0, false);
+        set_real(value, interval);
     }
     Ok(0)
+}
+
+/// ITIMER_REAL を value ns さきに (0 は止める)、それから interval ごとに
+pub fn set_real(value: u64, interval: u64) {
+    let leader = proc::current_leader();
+    leader.itimer = if value == 0 { (0, 0, 0) } else { (crate::timer::uptime_ns().saturating_add(value).max(1), interval, 0) };
+    crate::timer::hr_at(hr, leader.itimer.0, false);
+}
+
+/// ITIMER_REAL の残り (ns)。SIGALRM が来ていて受けとられていないあいだは 0 (止まっている)。動いていれば、過ぎていても
+/// 1 us (Linux の itimer_get_remtime)
+pub fn real_left() -> u64 {
+    let deadline = proc::current_leader().itimer.0;
+    if deadline == 0 { 0 } else { deadline.saturating_sub(crate::timer::uptime_ns()).max(1000) }
 }
 
 fn getitimer(which: u64, cur: usize) -> R {
     if which != 0 {
         return Err(crate::why::inval());
     }
-    // SIGALRM が来ていて受けとられていないあいだは 0 (止まっている)。動いていれば、過ぎていても 1 us (Linux の
-    // itimer_get_remtime)
-    let (deadline, interval, _) = proc::current_leader().itimer;
-    let left = if deadline == 0 { 0 } else { deadline.saturating_sub(crate::timer::uptime_ns()).max(1000) };
+    let interval = proc::current_leader().itimer.1;
+    let left = real_left();
     let tv = |ns: u64| {
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());

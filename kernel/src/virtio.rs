@@ -361,7 +361,7 @@ fn pci_transport(i: usize) -> Option<Mmio> {
     }
     crate::pci::enable(i);
     if let Some(v) = crate::pci::msix(i, 2) {
-        crate::irq::alias(v[0], v[1]);
+        crate::irqact::alias(v[0], v[1]);
         return Some(Mmio { base: common, irq: v[1], pci: Some(Pci { common, notify, mul, isr, device, msix: true }), event_idx: false });
     }
     let Some(irq) = crate::pci::intx(i) else {

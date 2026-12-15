@@ -210,7 +210,9 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         }
     }
     // 切ったところ (aios.off=。parts.rs) のシステムコールは、それを入れずに作った Linux と同じ ENOSYS
-    if let Some(p) = part_of(nr)
+    // 古いシステムコール (x86_64 だけ) は、中では新しいほうの番号と引数で
+    let (cnr, ca) = crate::arch::legacy::canon(nr, a);
+    if let Some(p) = part_of(crate::arch::legacy::alike(cnr))
         && crate::parts::off(p)
     {
         tf.set_ret((-ENOSYS) as u64);
@@ -236,10 +238,53 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         crate::security::audit_syscall_entry(nr, &a);
     }
     // 監査が名前を集めているなら、パスの名前と親やあるものを前に引く (audit.rs の audit_pre)
-    let plan = if p.audit.is_some() && !crate::security::audit_dummy_context() { crate::security::audit_names_pre(nr, &a) } else { None };
+    let plan = if p.audit.is_some() && !crate::security::audit_dummy_context() { crate::security::audit_names_pre(cnr, &ca) } else { None };
     // 開いたファイルの位置を使うもの (Linux の fdget_pos): 終わるまで、大きなロックなしの read などに位置を使わせない
-    let _pos = pos_guard(nr, &a);
-    let r = match tf.sysno() {
+    let _pos = pos_guard(cnr, &ca);
+    let r = call(tf, cnr, ca);
+    tf.set_ret(r.unwrap_or_else(|e| e) as u64);
+    io_account(cnr, r);
+    crate::debug::trace_sys_exit(nr, r.unwrap_or_else(|e| e));
+    if proc::current().audit.is_some() {
+        if let Some(plan) = plan {
+            crate::security::audit_names_post(plan, &r);
+        }
+        crate::security::audit_syscall_exit(r.unwrap_or_else(|e| e));
+    }
+    crate::debug::strace(nr, &a, r);
+    // しくじったわけ (whylog.rs)。rseq は glibc が起動のたびに呼んで ENOSYS を見るだけなので入れない
+    if let Err(e) = r
+        && nr != RSEQ
+    {
+        crate::why::done(nr, e, &a);
+    }
+    // ソケットを閉じたなら、送られている途中の輪を片づける (unix.rs の gc)
+    crate::file::release_deferred(false);
+    if r != Err(-EINTR_) {
+        return None;
+    }
+    // やりなおすもの: (ハンドラを呼ばなければ、SA_RESTART のハンドラのあとも、いつも)
+    let (restartable, sa, always) = match crate::arch::legacy::alike(cnr) {
+        FUTEX => crate::futex::restart_kind(a[1], a[3] as usize),
+        // Linux で ERESTARTSYS を返すもの。IOCTL: 端末の SIGTTOU (tty.rs の check_change) で止まって続けたら、やりなおす。
+        // FLOCK と FCNTL: ロックを待つもの (F_SETLKW、F_OFD_SETLKW)
+        READ | WRITE | READV | WRITEV | OPENAT | WAIT4 | WAITID | FUTEX_WAITV | ACCEPT | ACCEPT4 | RECVFROM | SENDTO | RECVMSG
+        | SENDMSG | CONNECT | IOCTL | FLOCK | FCNTL => (true, true, false),
+        // ハンドラを呼ばなければやりなおすもの (Linux の ERESTARTNOHAND と ERESTART_RESTARTBLOCK: 止めて SIGCONT で
+        // つづけたときなど)。aios がえらんだちがい (stop-eintr): Linux が EINTR でもどす epoll_pwait、semop、sigtimedwait も。
+        // 期限のあるものは、はじめの期限のままで (proc::timeout_at)
+        MSGRCV | MSGSND | NANOSLEEP | CLOCK_NANOSLEEP | PPOLL | PSELECT6 | EPOLL_PWAIT | EPOLL_PWAIT2 | SEMOP | SEMTIMEDOP
+        | RT_SIGTIMEDWAIT => (true, false, false),
+        _ => (false, false, false),
+    };
+    Some(Restart { restartable, sa, always, at: proc::current().call_at })
+}
+
+/// 番号 nr のシステムコールをする
+fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
+    use nr::*;
+    let p = proc::current();
+    match nr {
         GETCWD => sysfile::getcwd(a[0] as usize, a[1] as usize),
         CLOSE_RANGE => sysfile::close_range(a[0], a[1], a[2]),
         DUP => sysfile::dup(a[0]),
@@ -522,9 +567,10 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         // io_uring はない (libuv などは ENOSYS を見て、ふつうのシステムコールで動く)
         IO_URING_SETUP | IO_URING_ENTER | IO_URING_REGISTER => Err(-ENOSYS),
         // なくても動くところ (epoll と eventfd、timerfd、inotify、socket、module) が持つもの (register で置いたもの)
-        n => match handler(n) {
-            Some(h) => h(n, &a),
-            None => {
+        n => match (handler(n), crate::arch::legacy::sys(n, &a)) {
+            (Some(h), _) => h(n, &a),
+            (None, Some(r)) => r,
+            (None, None) => {
                 // 番号ごとに起動して最初の 1 回だけ (glibc の pthread_create の clone3 のように、毎回呼ぶものがある)
                 if unknown_first(n) {
                     let p = proc::current();
@@ -534,43 +580,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
                 Err(-ENOSYS)
             }
         },
-    };
-    tf.set_ret(r.unwrap_or_else(|e| e) as u64);
-    io_account(nr, r);
-    crate::debug::trace_sys_exit(nr, r.unwrap_or_else(|e| e));
-    if proc::current().audit.is_some() {
-        if let Some(plan) = plan {
-            crate::security::audit_names_post(plan, &r);
-        }
-        crate::security::audit_syscall_exit(r.unwrap_or_else(|e| e));
     }
-    crate::debug::strace(nr, &a, r);
-    // しくじったわけ (whylog.rs)。rseq は glibc が起動のたびに呼んで ENOSYS を見るだけなので入れない
-    if let Err(e) = r
-        && nr != RSEQ
-    {
-        crate::why::done(nr, e, &a);
-    }
-    // ソケットを閉じたなら、送られている途中の輪を片づける (unix.rs の gc)
-    crate::file::release_deferred(false);
-    if r != Err(-EINTR_) {
-        return None;
-    }
-    // やりなおすもの: (ハンドラを呼ばなければ、SA_RESTART のハンドラのあとも、いつも)
-    let (restartable, sa, always) = match nr {
-        FUTEX => crate::futex::restart_kind(a[1], a[3] as usize),
-        // Linux で ERESTARTSYS を返すもの。IOCTL: 端末の SIGTTOU (tty.rs の check_change) で止まって続けたら、やりなおす。
-        // FLOCK と FCNTL: ロックを待つもの (F_SETLKW、F_OFD_SETLKW)
-        READ | WRITE | READV | WRITEV | OPENAT | WAIT4 | WAITID | FUTEX_WAITV | ACCEPT | ACCEPT4 | RECVFROM | SENDTO | RECVMSG
-        | SENDMSG | CONNECT | IOCTL | FLOCK | FCNTL => (true, true, false),
-        // ハンドラを呼ばなければやりなおすもの (Linux の ERESTARTNOHAND と ERESTART_RESTARTBLOCK: 止めて SIGCONT で
-        // つづけたときなど)。aios がえらんだちがい (stop-eintr): Linux が EINTR でもどす epoll_pwait、semop、sigtimedwait も。
-        // 期限のあるものは、はじめの期限のままで (proc::timeout_at)
-        MSGRCV | MSGSND | NANOSLEEP | CLOCK_NANOSLEEP | PPOLL | PSELECT6 | EPOLL_PWAIT | EPOLL_PWAIT2 | SEMOP | SEMTIMEDOP
-        | RT_SIGTIMEDWAIT => (true, false, false),
-        _ => (false, false, false),
-    };
-    Some(Restart { restartable, sa, always, at: proc::current().call_at })
 }
 
 const EINTR_: i64 = 4;
@@ -616,8 +626,7 @@ const CLOCK_REALTIME_COARSE: u64 = 5;
 pub fn fast(tf: &mut TrapFrame) -> bool {
     use nr::*;
     // すべてのシステムコールがまずここを通るので、写すのは引数 (x0〜x5) と番号だけ
-    let a = tf.args();
-    let nr = tf.sysno();
+    let (nr, a) = crate::arch::legacy::canon(tf.sysno(), tf.args());
     let p = proc::current();
     // seccomp がかかっていれば、フィルタを通すためにふつうの道へ。PID の namespace の中も (番号を読みかえる)
     // LSM のラベルのついたもの (AppArmor のプロファイル) も (決まりを見るのはふつうの道だけ)

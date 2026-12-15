@@ -1,5 +1,5 @@
-// ARM generic timer (EL1 仮想タイマ, PPI 11 = INTID 27)。Mac の Hypervisor (HVF) では
-// 物理タイマは使えないので、仮想タイマとそのカウンタ (CNTVCT) を使う (EL2 から来たときは CNTVOFF = 0)
+// 時計と tick。カウンタとタイマは arch の cpu.rs: aarch64 は generic timer の EL1 仮想タイマ (PPI 11 = INTID 27) とそのカウンタ
+// (CNTVCT。Mac の Hypervisor (HVF) では物理タイマは使えない。EL2 から来たときは CNTVOFF = 0)、x86_64 は TSC と LAPIC のタイマ
 use crate::arch::{counter, timer_arm, timer_off};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -51,12 +51,11 @@ pub fn hr_arm(ns: u64) {
 }
 
 /// 壁の時計と起動からの時計の差 (ns: CLOCK_REALTIME = これ + 起動からの時間。Linux の tk の offs_real)。はじめは起動した
-/// ときの時刻: PL031 RTC があればそこから、なければ (ラズパイには RTC がない) カーネルを作った時刻から。
-/// UEFI から起動すると DTB の PL031 は disabled (ファームウェアの時計) だが、読むだけなのでそれも使う。
+/// ときの時刻: RTC (arch の rtc.rs) があればそこから、なければ (ラズパイには RTC がない) カーネルを作った時刻から。
 /// settimeofday、clock_settime、adjtimex の ADJ_SETOFFSET で変わる (set_realtime。負にもなりうるので足すのは wrapping)
 static REAL_OFF: AtomicU64 = AtomicU64::new(0);
 
-/// 起動の時刻を RTC (PL031) から読んだか (読めなければカーネルを作った時刻: main.rs が EFI の GetTime で合わせなおす)
+/// 起動の時刻を RTC から読んだか (読めなければカーネルを作った時刻: main.rs が EFI の GetTime で合わせなおす)
 static RTC: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn has_rtc() -> bool {
@@ -64,19 +63,9 @@ pub fn has_rtc() -> bool {
 }
 
 pub fn init() {
-    // ACPI は PL031 を書かない (Linux は EFI の GetTime): QEMU の表 (OEM が BOCHS) なら virt の決まった場所
-    let rtc = if crate::dtb::present() {
-        crate::dtb::reg_of_any("arm,pl031", 0).map(|(a, _)| a as usize)
-    } else if crate::acpi::present() {
-        crate::acpi::is_qemu().then_some(0x0901_0000)
-    } else {
-        Some(0x0901_0000)
-    };
+    let rtc = crate::arch::rtc::read();
     RTC.store(rtc.is_some(), Ordering::Relaxed);
-    let epoch = match rtc {
-        Some(pa) => crate::mmio::r32(crate::memlayout::p2v(pa)) as u64,
-        None => env!("AIOS_BUILD_EPOCH").parse().unwrap_or(0),
-    };
+    let epoch = rtc.unwrap_or_else(|| env!("AIOS_BUILD_EPOCH").parse().unwrap_or(0));
     REAL_OFF.store((epoch * 1_000_000_000).saturating_sub(uptime_ns()), Ordering::Relaxed);
     COARSE.fetch_max(uptime_ns(), Ordering::Relaxed);
     crate::irq::enable(IRQ);
@@ -149,6 +138,20 @@ pub fn real_off() -> u64 {
 // [lockless]
 pub fn epoch_ns() -> u64 {
     REAL_OFF.load(Ordering::Relaxed).wrapping_add(uptime_ns())
+}
+
+/// 日時 (UTC) を 1970 からの秒に (日の数は Howard Hinnant の days_from_civil)。範囲の外は None
+pub fn epoch_of(y: i64, m: i64, d: i64, hh: u64, mm: u64, ss: u64) -> Option<u64> {
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days as u64 * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
 /// 壁の時計を ns (UNIX) に合わせる (Linux の do_settimeofday64)。細かい時計でつけた時刻の床も同じだけ動かす (Linux の

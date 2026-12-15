@@ -3080,7 +3080,7 @@ fn killed_now() {
 
 pub const CLONE_VM: u64 = 0x0000_0100;
 const CLONE_FILES: u64 = 0x0000_0400;
-const CLONE_VFORK: u64 = 0x0000_4000;
+pub const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_SIGHAND: u64 = 0x0000_0800;
 const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_SETTLS: u64 = 0x0008_0000;

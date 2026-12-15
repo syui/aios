@@ -262,17 +262,14 @@ pub fn reserve(pa: usize, len: usize) {
     *n += 1;
 }
 
-/// 起動のとき (heap::init の前に)。early バイトをカーネルのすぐうしろから先に切り出して返し (起動のときのヒープの区画:
+/// 起動のとき (heap::init の前に)。early バイトをはじめの空きから (aarch64 ではカーネルのすぐうしろ) 先に切り出して返し (起動のときのヒープの区画:
 /// Linux の memblock のように buddy を作る前に。前のアロケータと同じ場所になる)、残りを buddy に積む
 pub fn init(early: usize) -> Option<*mut u8> {
-    unsafe extern "C" {
-        static __kernel_end: u8;
-    }
     let mut k = KMEM.lock();
-    let mut lo = idx_of(pg_round_up(&raw const __kernel_end as usize) as *mut u8);
+    let mut lo = (crate::memlayout::first_free() - ram_base()) / PGSIZE;
     let hi = ((phystop() - ram_base()) / PGSIZE).min(MAX_PAGES);
     // よけるところ (reserve: UEFI のランタイムサービスの RAM など。ファームウェアがあとも使う) はよける: ページの番号 [a, b) を順に
-    let mut resv = [(0usize, 0usize); RESV_MAX];
+    let mut resv = [(0usize, 0usize); RESV_MAX + 1];
     let mut nr = 0;
     let (given, ng) = RESV.val();
     for &(pa, len) in &given[..ng] {
@@ -289,13 +286,12 @@ pub fn init(early: usize) -> Option<*mut u8> {
         resv[j] = (a, b);
         nr += 1;
     }
-    let resv = &resv[..nr];
     // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト)。
     // よける領域にかかれば、その下へ (上に残るすきまは使わない)
     let words = hi.div_ceil(64);
     let tpages = (words * 8 + hi * 8).div_ceil(PGSIZE);
     let mut top = hi - tpages;
-    while let Some(r) = resv.iter().rev().find(|r| r.0 < top + tpages && r.1 > top) {
+    while let Some(r) = resv[..nr].iter().rev().find(|r| r.0 < top + tpages && r.1 > top) {
         if r.0 < tpages {
             break;
         }
@@ -306,16 +302,31 @@ pub fn init(early: usize) -> Option<*mut u8> {
     unsafe { ptr::write_bytes(k.heads, 0, words) };
     k.meta = unsafe { base.add(words * 8) } as *mut u64;
     let n = pg_round_up(early) / PGSIZE;
-    let got = if early > 0 && lo + n < top {
-        lo += n;
-        Some(page_of(lo - n))
+    // early は、よける領域にかからないはじめのところに
+    let mut at = lo;
+    for &(a, b) in &resv[..nr] {
+        if a >= at + n {
+            break;
+        }
+        at = at.max(b);
+    }
+    let got = if early > 0 && at + n < top {
+        if at == lo {
+            lo += n;
+        } else {
+            let j = resv[..nr].iter().position(|r| r.0 > at).unwrap_or(nr);
+            resv.copy_within(j..nr, j + 1);
+            resv[j] = (at, at + n);
+            nr += 1;
+        }
+        Some(page_of(at))
     } else {
         None
     };
     k.lo = lo;
     k.hi = top;
     let mut at = lo;
-    for &(a, b) in resv {
+    for &(a, b) in &resv[..nr] {
         if a > at {
             k.give_range(at, a.min(top));
         }

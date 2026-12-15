@@ -719,7 +719,7 @@ fn start(nth: usize) -> Option<Result<(), i64>> {
     if register(new(Src::Virtio { mmio, q, bufs }, name)).is_none() {
         return Some(Err(-ENOSPC));
     }
-    crate::irq::request(irq, |id| {
+    crate::irqact::request(irq, |id| {
         intr(id);
     });
     Some(Ok(()))

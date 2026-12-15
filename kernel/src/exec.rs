@@ -347,7 +347,7 @@ fn exec_depth(
     }
     let args_area = pg_up(strs + ptrs_size + 64);
     // vDSO を切っていれば (aios.off=vdso) 写さず、auxv にも書かない (libc はシステムコールで clock_gettime する)
-    let vdso = !crate::parts::off(crate::parts::Part::Vdso);
+    let vdso = crate::vdso::present() && !crate::parts::off(crate::parts::Part::Vdso);
     if vdso {
         crate::vdso::map(&mut pt).ok_or(-ENOMEM)?;
     }

@@ -147,7 +147,7 @@ pub fn init() -> bool {
     let writeback = if wce { mmio.config8(CFG_WCE) != 0 } else { flush };
     let lim = read_limits(&mmio, feats, segs, size);
     println!("virtio-blk: {} MiB, {} segments a request", capacity * SECTOR as u64 / (1024 * 1024), segs);
-    crate::irq::request(mmio.irq, |id| {
+    crate::irqact::request(mmio.irq, |id| {
         intr(id);
     });
     // ディスクの要求が終わっているのに割り込みが来ていなければ (眠って待つ人を起こす): tick ごとに見とどける

@@ -1,11 +1,11 @@
 // ACPI の表を読む (UEFI の機械で DTB のかわり。Linux の drivers/acpi/tables.c と arch/arm64/kernel/acpi.c の、起動に
-// 要るところ): EFI の設定テーブルの RSDP → XSDT → MADT (GIC の番地と版、CPU の MPIDR)、SPCR (シリアル)、FADT (PSCI の
+// 要るところ): EFI の設定テーブルの RSDP → XSDT → MADT (GIC の番地と版、CPU の MPIDR。PC は CPU の APIC ID)、SPCR (シリアル)、FADT (PSCI の
 // 呼び方 (hvc / smc) と DSDT)、DSDT の AML のうち Device の Name(_HID) と Name(_CRS) (virtio-mmio の LNRO0005、PL011 の
 // ARMH0011、PL061 の ARMH0061 など)。AML はインタプリタなしで、Device の中の名前だけをたどる (QEMU の virt と、
 // ふつうの機械の静的な表ならこれで足りる。メソッドで決まる _CRS (_PRS や Method(_CRS)) は読まない)。
 // 読むのは起動のはじめ (UART と kalloc の前) で、要るものを決まった大きさの表に写す。表そのものは EFI の ACPI Reclaim の
 // RAM に残る (efi.rs の reserve_firmware が kalloc からよける。/sys/firmware/acpi/tables のため)。
-// dtb.rs の口 (reg_of、irq_cell、each_virtio、each_cpu、psci_method) は、DTB がないときここに聞く (Linux の fwnode が
+// dtb.rs の口 (reg_of、each_virtio、each_cpu と、arch/aarch64/fw.rs の irq_cell、psci_method) は、DTB がないときここに聞く (Linux の fwnode が
 // DT と ACPI をならべるのと同じ向き)
 use crate::memlayout::p2v;
 
@@ -63,7 +63,7 @@ pub struct Info {
     pub ndevs: usize,
 }
 
-static INFO: crate::cell::Early<Info> = crate::cell::Early::new(Info {
+pub static INFO: crate::cell::Early<Info> = crate::cell::Early::new(Info {
     rsdp: 0,
     tables: [([0; 4], 0, 0); MAX_TABLES],
     ntables: 0,
@@ -131,19 +131,21 @@ fn sum(b: &[u8]) -> u8 {
 /// ACPI 2.0 の RSDP (EFI の設定テーブル: main が efi.rs からもらってわたす) から読む。DTB がないときに、何よりも先に
 pub fn init(rsdp: u64) -> bool {
     let Some(r) = phys(rsdp, 36) else { return false };
-    // "RSD PTR "、版 2 から XSDT。はじめの 20 バイトと全体の和は 0
-    if &r[..8] != b"RSD PTR " || r[15] < 2 || sum(&r[..20]) != 0 || sum(&r[..36]) != 0 {
+    // "RSD PTR "、版 2 から XSDT (番地が 8 バイトずつ)。前の版は RSDT (4 バイトずつ。QEMU の PC)。はじめの 20 バイトと
+    // (版 2 なら) 全体の和は 0
+    if &r[..8] != b"RSD PTR " || sum(&r[..20]) != 0 || (r[15] >= 2 && sum(&r[..36]) != 0) {
         return false;
     }
-    let Some(xsdt) = table(u64_at(r, 24)).filter(|t| &t[..4] == b"XSDT") else { return false };
+    let (root, sig, step) = if r[15] >= 2 { (u64_at(r, 24), b"XSDT", 8) } else { (u32_at(r, 16) as u64, b"RSDT", 4) };
+    let Some(xsdt) = table(root).filter(|t| &t[..4] == sig) else { return false };
     let i = INFO.get_mut();
     i.rsdp = rsdp;
     i.revision = r[15];
     i.oem.copy_from_slice(&r[9..15]);
     i.oem_table.copy_from_slice(&xsdt[16..24]);
-    add_table(i, u64_at(r, 24), xsdt);
-    for o in (36..xsdt.len()).step_by(8) {
-        let pa = u64_at(xsdt, o);
+    add_table(i, root, xsdt);
+    for o in (36..xsdt.len()).step_by(step) {
+        let pa = if step == 8 { u64_at(xsdt, o) } else { u32_at(xsdt, o) as u64 };
         let Some(t) = table(pa) else { continue };
         add_table(i, pa, t);
         match &t[..4] {
@@ -187,6 +189,15 @@ fn madt(i: &mut Info, t: &[u8]) {
         }
         let e = &t[o..o + len];
         match ty {
+            // PC の LAPIC (0: APIC ID が 1 バイト) と x2APIC (9: 4 バイト)。flags の 0 ビットが立っていれば使える
+            0x00 if len >= 8 && u32_at(e, 4) & 1 != 0 && i.ncpus < MAX_CPUS => {
+                i.cpus[i.ncpus] = e[3] as u64;
+                i.ncpus += 1;
+            }
+            0x09 if len >= 16 && u32_at(e, 8) & 1 != 0 && i.ncpus < MAX_CPUS => {
+                i.cpus[i.ncpus] = u32_at(e, 4) as u64;
+                i.ncpus += 1;
+            }
             0x0b if len >= 76 => {
                 // flags (12): bit 0 使える、bit 3 あとで使える (online capable)
                 let flags = u32_at(e, 12);
@@ -576,13 +587,13 @@ fn resources(r: &[u8], d: &mut Dev) {
 
 // ---- dtb.rs の口のかわり ----
 
-fn hid_is(d: &Dev, hid: &str) -> bool {
+pub fn hid_is(d: &Dev, hid: &str) -> bool {
     let n = d.hid.iter().position(|&c| c == 0).unwrap_or(8);
     &d.hid[..n] == hid.as_bytes()
 }
 
 /// DT の compatible に当たる ACPI の _HID (Linux のドライバの acpi_match_table と同じもの)
-fn hid_of(compatible: &str) -> Option<&'static str> {
+pub fn hid_of(compatible: &str) -> Option<&'static str> {
     Some(match compatible {
         "arm,pl011" => "ARMH0011",
         "arm,pl061" => "ARMH0061",
@@ -609,24 +620,6 @@ pub fn reg_of(compatible: &str, idx: usize) -> Option<(u64, u64)> {
     i.devs[..i.ndevs].iter().filter(|d| hid_is(d, hid) && d.size != 0).nth(idx).map(|d| (d.base, d.size))
 }
 
-/// interrupts の i 番目のセル (DT の GIC の形: <種類 (0 = SPI、1 = PPI) 番号 flags>)
-pub fn irq_cell(compatible: &str, idx: usize) -> Option<u32> {
-    let i = INFO.get();
-    let gsiv = match compatible {
-        "arm,pl011" if i.uart != 0 => i.uart_gsiv,
-        c => {
-            let hid = hid_of(c)?;
-            i.devs[..i.ndevs].iter().find(|d| hid_is(d, hid))?.gsiv
-        }
-    };
-    match idx {
-        0 => Some(if gsiv < 32 { 1 } else { 0 }),
-        1 => Some(if gsiv < 32 { gsiv.saturating_sub(16) } else { gsiv - 32 }),
-        2 => Some(4),
-        _ => None,
-    }
-}
-
 /// _HID が hid の装置のうち、番地が base のものが何番目か (Linux の acpi_device_set_name の HID:NN の NN: 名前空間の順)
 pub fn instance(hid: &str, base: u64) -> Option<usize> {
     let i = INFO.get();
@@ -643,20 +636,12 @@ pub fn each_virtio(mut f: impl FnMut(u64, u32)) {
     }
 }
 
-/// MADT の GIC MSI Frame に書いた SPI のはじめと数 (flags の 0 ビット。なければ GICv2m の MSI_TYPER を読む)
-pub fn msi_spis() -> Option<(u32, u32)> {
-    if !present() {
-        return None;
-    }
-    INFO.get().msi_spis
-}
-
 pub fn psci_method() -> Option<&'static str> {
     let i = INFO.get();
     i.psci.then_some(if i.psci_hvc { "hvc" } else { "smc" })
 }
 
-/// CPU ごとに f(MPIDR, "psci", None) (ACPI の arm64 は PSCI で起こす。parking protocol は使わない)
+/// CPU ごとに f(MPIDR か APIC ID, "psci", None) (ACPI の arm64 は PSCI で起こす。parking protocol は使わない)
 pub fn each_cpu(mut f: impl FnMut(u64, Option<&'static str>, Option<u64>)) {
     let i = INFO.get();
     for &m in &i.cpus[..i.ncpus] {
@@ -668,7 +653,7 @@ pub fn each_cpu(mut f: impl FnMut(u64, Option<&'static str>, Option<u64>)) {
 /// みな 1 から番号をつける (Linux の acpi_table_attr_init)
 pub fn sysfs_tables() -> alloc::vec::Vec<(alloc::string::String, &'static [u8])> {
     let i = INFO.get();
-    let list: alloc::vec::Vec<&([u8; 4], u64, u32)> = i.tables[..i.ntables].iter().filter(|t| &t.0 != b"XSDT").collect();
+    let list: alloc::vec::Vec<&([u8; 4], u64, u32)> = i.tables[..i.ntables].iter().filter(|t| !matches!(&t.0, b"XSDT" | b"RSDT")).collect();
     let mut out = alloc::vec::Vec::new();
     for (k, &&(sig, pa, len)) in list.iter().enumerate() {
         let Some(b) = phys(pa, len as usize) else { continue };
@@ -688,16 +673,6 @@ pub fn pm_profile() -> u8 {
     INFO.get().pm_profile
 }
 
-/// PMU の割り込み (MADT の GICC の Performance Interrupt。GIC の番号そのまま、0 はなし)
-pub fn pmu_gsiv() -> u32 {
-    INFO.get().perf_gsiv
-}
-
-/// QEMU の表か (OEM ID が BOCHS: ACPI に書いていない QEMU virt の PL031 を使ってよい)
-pub fn is_qemu() -> bool {
-    &INFO.get().oem == b"BOCHS "
-}
-
 /// 起動のときに見つけたものを出す
 pub fn summary() {
     let i = INFO.get();
@@ -709,6 +684,10 @@ pub fn summary() {
         print!(" {}", s(sig));
     }
     println!();
+    if i.gicd == 0 {
+        println!("acpi:   {} cpus, {} devices in the DSDT", i.ncpus, i.ndevs);
+        return;
+    }
     println!(
         "acpi:   gic v{} dist {:#x} {} {:#x}, {} cpus, psci {}, uart {:#x} irq {}",
         i.gic_version,

@@ -14,6 +14,11 @@ pub const VDSO_VA: usize = 0x3f_0000_0000;
 /// vvar (vDSO が読む値) のページ: vDSO のすぐ前 (Linux の [vvar] と同じく読むだけ。/proc/PID/maps の名前)
 pub const VVAR_VA: usize = VDSO_VA - PGSIZE;
 
+/// この CPU の種類の vDSO があるか
+pub fn present() -> bool {
+    true
+}
+
 core::arch::global_asm!(
     r#"
 .section .rodata

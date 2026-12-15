@@ -10,7 +10,7 @@
 //   4. そこへ自分を写し、キャッシュを掃き出し、MMU とキャッシュを切って primary へ (x0 = DTB)
 // ここはリンクした場所 (上位アドレス) ではないところで動くので、PC 相対でしか
 // 読み書きしない (パニックしない。static は adrp で PC 相対に指されるので、写す前の自分に書ける)。
-use crate::arch::efientry::efi_enter;
+use crate::arch::efientry::{efi_enter, place};
 use core::ptr::read_volatile;
 
 type Status = usize;
@@ -191,15 +191,19 @@ pub fn reserve_firmware() {
     }
 }
 
-/// ExitBootServices のあとのマップから MEM を作る。使える種類: LoaderCode / Data、BootServicesCode / Data、Conventional
-unsafe fn save_memory(buf: usize, map_size: usize, desc_size: usize) {
+/// メモリマップの i 番目: (種類, はじめ, 終わり)
+unsafe fn desc(buf: usize, desc_size: usize, i: usize) -> (u32, u64, u64) {
     unsafe {
+        let d = buf + i * desc_size;
+        (read_volatile(d as *const u32), rd64(d + 8) as u64, rd64(d + 8) as u64 + rd64(d + 24) as u64 * 4096)
+    }
+}
+
+/// ExitBootServices のあとのマップ (か、UEFI でないファームウェアのもの: arch の boot) から MEM を作る。desc(i) は n こ:
+/// (EFI の種類, はじめ, 終わり)。使える種類: LoaderCode / Data、BootServicesCode / Data、Conventional
+pub fn save_memory(n: usize, desc: impl Fn(usize) -> (u32, u64, u64)) {
+    {
         let m = MEM.get_mut();
-        let n = map_size / desc_size;
-        let desc = |i: usize| {
-            let d = buf + i * desc_size;
-            (read_volatile(d as *const u32), rd64(d + 8) as u64, rd64(d + 8) as u64 + rd64(d + 24) as u64 * 4096)
-        };
         // RAM の範囲: RAM の種類 (1..=10 と 14: Persistent)
         let (mut lo, mut hi) = (u64::MAX, 0u64);
         for i in 0..n {
@@ -464,7 +468,7 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
             say(st, b"aios: cannot get the memory map\n");
             return EFI_LOAD_ERROR;
         }
-        // RAM の先頭: RAM の種類 (LoaderCode .. ACPI NVS と Persistent) でいちばん低いところの 1 GiB の頭。
+        // カーネルを置くところを arch に聞く。RAM の先頭: RAM の種類 (LoaderCode .. ACPI NVS と Persistent) でいちばん低いところの 1 GiB の頭。
         // 読み込まれた場所 (base) は RAM の上のほうのこともある (RAM が 1 GiB より大きいとき)
         let mut ram = base;
         for i in 0..map_size / desc_size {
@@ -475,9 +479,12 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
             }
         }
 
-        // 3. RAM の先頭 + 0x80000 へ写す。Image ヘッダーの image_size (bss まで)
+        // 3. 置くところ (aarch64 は RAM の先頭 + 0x80000) へ写す。Image ヘッダーの image_size (bss まで)
         let size = rd64(base + 0x10);
-        let dest = (ram & !0x3fff_ffff) + 0x80000;
+        let Some(dest) = place(base, ram, size, map_size / desc_size, |i| desc(buf, desc_size, i)) else {
+            say(st, b"aios: no room for the kernel\n");
+            return EFI_LOAD_ERROR;
+        };
         if dest != base {
             let alloc: Fn4 = core::mem::transmute(rd64(bs + BS_ALLOCATE_PAGES));
             let mut addr = dest;
@@ -488,11 +495,11 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
             // 写す efi_enter はスタックを使わない。読み込まれた Image と DTB とは重ならないこと
             let ovl = |a: usize, n: usize| a < dest + size && dest < a + n;
             if st2 != EFI_SUCCESS && (!reusable(buf, map_size, desc_size, dest, size) || ovl(base, size) || (dtb != 0 && ovl(dtb, dtb_size))) {
-                say(st, b"aios: cannot reserve RAM base + 0x80000\n");
+                say(st, b"aios: cannot reserve memory for the kernel\n");
                 return EFI_LOAD_ERROR;
             }
             if st2 != EFI_SUCCESS {
-                say(st, b"aios: RAM base + 0x80000 is boot services memory; taking it after ExitBootServices\n");
+                say(st, b"aios: the kernel's place is boot services memory; taking it after ExitBootServices\n");
             }
         }
 
@@ -514,7 +521,7 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
         }
         save_runtime_map(buf, map_size, desc_size);
         if dtb == 0 {
-            save_memory(buf, map_size, desc_size);
+            save_memory(map_size / desc_size, |i| desc(buf, desc_size, i));
         }
         // もうファームウェアのブートサービスは使えない (ランタイムサービスは efirt.rs が呼ぶ)
         efi_enter(dest, base, size, dtb, dtb_size)

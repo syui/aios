@@ -760,15 +760,13 @@ fn siginfo_bytes(sig: i32, i: &SigInfo) -> [u8; FRAME_INFO] {
 
 /// ハンドラのための rt_sigframe (形は arch の sigframe.rs) をユーザーのスタックに積み、レジスタを向ける
 fn setup_frame(p: &mut Proc, tf: &mut TrapFrame, sig: i32, info: &SigInfo, a: &SigAction) -> Result<(), ()> {
-    let mut sp = tf.sp();
-    if a.flags & SA_ONSTACK != 0 && p.altstack.flags & SS_DISABLE == 0 && !p.altstack.on(sp) {
-        sp = p.altstack.sp + p.altstack.size;
-    }
-    let sp = sigframe::place(sp);
+    let sp = tf.sp();
+    let alt = a.flags & SA_ONSTACK != 0 && p.altstack.flags & SS_DISABLE == 0 && !p.altstack.on(sp);
+    let sp = sigframe::place(if alt { p.altstack.sp + p.altstack.size } else { sp }, alt);
     let ss_flags = if p.altstack.on(sp + 1) { SS_ONSTACK } else { p.altstack.flags };
     let uc = sigframe::Uc { stack: (p.altstack.sp, ss_flags, p.altstack.size), mask: p.saved_mask.take().unwrap_or(p.sig_mask), fault: info.addr };
     let restorer = if a.flags & SA_RESTORER != 0 { Some(a.restorer) } else { None };
-    let f = sigframe::build(tf, &siginfo_bytes(sig, info), &uc, restorer);
+    let f = sigframe::build(tf, sp, &siginfo_bytes(sig, info), &uc, restorer);
     p.pt().copy_out(sp as usize, &f).ok_or(())?;
     sigframe::enter(tf, sp, sig, a.handler, restorer);
     let mut m = p.sig_mask | a.mask;
@@ -853,13 +851,13 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                         let (pc, addr, ec) = p.last_fault;
                         // カーネルがフォールトで出したもの (si_code が正: SEGV_MAPERR、BUS_ADRERR、ILL_ILLOPC など) だけ、落ちた
                         // ところをくわしく。プロセスが送ったもの (kill、tkill、abort の raise: 0 以下) には落ちたところがないので、
-                        // だれが送ったかと、abort の文 (x0 などの文字列) だけ
+                        // だれが送ったかと、abort の文 (レジスタの指す文字列) だけ
                         let fault = info.code > 0;
                         if let Some((name, off)) = p.mm.as_ref().filter(|_| fault).and_then(|_| p.mm().pt.name_at(pc as usize)) {
                             println!("pid {}: pc {:#x} is {} + {:#x}", p.pid, pc, name, off);
                         }
                         if p.mm.as_ref().is_some() {
-                            for (r, v) in ["x0", "x1", "x19"].iter().zip(p.last_regs) {
+                            for (r, v) in crate::trap::NOTE_REGS.iter().zip(p.last_regs) {
                                 let mut b = [0u8; 160];
                                 if v > 0x1000 && p.mm().pt.copy_in(&mut b, v as usize).is_some() {
                                     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
@@ -877,10 +875,8 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                             let pt = &p.mm().pt;
                             println!("pid {}: addr {:#x} is {}", p.pid, addr, pt.region_text(addr as usize));
                             println!("pid {}: sp {:#x} is {}", p.pid, p.last_sp, pt.region_text(p.last_sp as usize));
-                            let e = p.last_esr;
-                            if matches!(e >> 26, 0x20 | 0x24) {
-                                // データ / 命令のアボート: ISS の WnR (書いた)、CM (キャッシュの命令)、FSC (なぜ)
-                                println!("pid {}: esr {:#x} (WnR {} CM {} FSC {:#x})", p.pid, e, (e >> 6) & 1, (e >> 8) & 1, e & 0x3f);
+                            if let Some(why) = crate::trap::fault_text(p.last_esr) {
+                                println!("pid {}: {}", p.pid, why);
                             }
                             // そのページにかかわった最近の mmap / mprotect / munmap (-N は N 回前)
                             for l in pt.hist_text(addr as usize).iter().rev().take(12).rev() {

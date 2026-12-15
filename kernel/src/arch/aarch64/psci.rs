@@ -9,7 +9,7 @@ pub fn cpu_on(mpidr: u64, entry: u64, ctx: u64) -> i64 {
     const CPU_ON: u64 = 0xc400_0003;
     let r: i64;
     unsafe {
-        match crate::dtb::psci_method() {
+        match super::fw::psci_method() {
             Some("smc") => core::arch::asm!("smc #0", inout("x0") CPU_ON => r, in("x1") mpidr, in("x2") entry, in("x3") ctx, options(nostack)),
             _ => core::arch::asm!("hvc #0", inout("x0") CPU_ON => r, in("x1") mpidr, in("x2") entry, in("x3") ctx, options(nostack)),
         }
@@ -18,12 +18,15 @@ pub fn cpu_on(mpidr: u64, entry: u64, ctx: u64) -> i64 {
 }
 
 fn call(fid: u64) {
-    match crate::dtb::psci_method() {
+    match super::fw::psci_method() {
         Some("hvc") => unsafe { core::arch::asm!("hvc #0", in("x0") fid, options(nostack)) },
         Some("smc") => unsafe { core::arch::asm!("smc #0", in("x0") fid, options(nostack)) },
         _ => crate::println!("aios: no PSCI; halted"),
     }
 }
+
+/// ACPI の _S5 は使わない (PSCI で切る)
+pub fn prepare(_s5: impl FnOnce() -> Option<(u8, u8)>) {}
 
 /// 電源を切る。PSCI がなければ戻る
 pub fn power_off() {

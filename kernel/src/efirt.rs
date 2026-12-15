@@ -36,9 +36,7 @@ const RT_QUERY_VARIABLE_INFO: usize = 0x80;
 /// 表の頭の HeaderSize (QueryVariableInfo は UEFI 2.0 から: 表がそこまであるか)
 const RT_HDR_SIZE: usize = 12;
 
-const VA_BITS: u32 = 39;
-
-/// 1:1 の表 (L1) の物理アドレス。0 ならランタイムサービスはない
+/// 1:1 の表の物理アドレス。0 ならランタイムサービスはない
 static ROOT: crate::cell::Early<usize> = crate::cell::Early::new(0);
 static LOCK: SpinLock<()> = SpinLock::new(());
 
@@ -71,10 +69,11 @@ pub fn init() {
     }
     let Some(root) = crate::kalloc::alloc() else { return };
     let root = root as *mut u64;
+    paging::init_root(root);
     for d in &rt.map[..rt.n] {
         let (pa, pages, attr) = (d[1] as usize, d[2] as usize, d[3]);
-        if pa + pages * 4096 > 1 << VA_BITS {
-            crate::println!("efi: runtime region {:#x} is above {} bits, runtime services disabled", pa, VA_BITS);
+        if pa + pages * 4096 > paging::MAXVA {
+            crate::println!("efi: runtime region {:#x} is too high, runtime services disabled", pa);
             return;
         }
         // キャッシュできるもの (RAM) は通常のメモリで実行してよい (XP なら実行しない、RO なら書けない)。
@@ -90,11 +89,11 @@ pub fn init() {
     ROOT.set(v2p(root as usize));
 }
 
-/// 1:1 の表に 1 ページ (L1 → L2 → L3)
+/// 1:1 の表に 1 ページ
 fn map(root: *mut u64, va: usize, pte: u64) -> Option<()> {
     let mut t = root;
-    for shift in [30, 21] {
-        let e = unsafe { t.add((va >> shift) & 511) };
+    for level in paging::ROOT_LEVEL..3 {
+        let e = unsafe { t.add((va >> (12 + 9 * (3 - level))) & 511) };
         if unsafe { *e } & paging::PTE_VALID == 0 {
             let p = crate::kalloc::alloc()?;
             unsafe { *e = paging::table_pte(v2p(p as usize)) };
@@ -154,21 +153,7 @@ pub fn get_time() -> Option<u64> {
     if call(RT_GET_TIME, [&mut t as *mut EfiTime as usize, 0, 0, 0, 0]) != SUCCESS {
         return None;
     }
-    epoch_of(t.year as i64, t.month as i64, t.day as i64, t.hour as u64, t.minute as u64, t.second as u64)
-}
-
-/// 日時 (UTC) を 1970 からの秒に (日の数は Howard Hinnant の days_from_civil)。範囲の外は None
-fn epoch_of(y: i64, m: i64, d: i64, hh: u64, mm: u64, ss: u64) -> Option<u64> {
-    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
-        return None;
-    }
-    let y2 = if m <= 2 { y - 1 } else { y };
-    let era = y2.div_euclid(400);
-    let yoe = y2 - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days as u64 * 86_400 + hh * 3600 + mm * 60 + ss)
+    crate::timer::epoch_of(t.year as i64, t.month as i64, t.day as i64, t.hour as u64, t.minute as u64, t.second as u64)
 }
 
 /// UEFI の変数の名前 (UTF-16、NUL で終わる) と GUID

@@ -57,6 +57,14 @@ pub fn v2p(va: usize) -> usize {
     va.wrapping_sub(KBASE + GIB).wrapping_add(ram_base())
 }
 
+/// kalloc が使ってよいはじめの物理アドレス: カーネルのすぐうしろ (その下は使わない)
+pub fn first_free() -> usize {
+    unsafe extern "C" {
+        static __kernel_end: u8;
+    }
+    v2p(pg_round_up(&raw const __kernel_end as usize))
+}
+
 /// RAM の終わり。DTB の /memory から決める (なければ 512 MiB)
 static PHYSTOP: crate::cell::Early<usize> = crate::cell::Early::new(0);
 
@@ -220,6 +228,12 @@ pub fn kpti_tables(va: usize, len: usize) {
         // nG にする前の (global の) カーネルの TLB を消す
         core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
     }
+}
+
+/// [va, va + len) がカーネルのスタックかもしれないところ (物理メモリの写しか、写したスタック) か: バックトレースが読む前に
+pub fn is_stack(va: usize, len: usize) -> bool {
+    let lo = p2v(ram_base());
+    va >= lo && va + len <= lo + ram_size() || is_kstack(va, len)
 }
 
 /// [pa, pa + len) が通常のメモリとして写像してある範囲か

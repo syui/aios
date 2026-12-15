@@ -174,10 +174,10 @@ pub fn frame_pointer() -> usize {
 }
 
 /// いまの例外レベル
-pub fn current_el() -> u64 {
+pub fn level() -> &'static str {
     let el: u64;
     unsafe { asm!("mrs {}, CurrentEL", out(reg) el) };
-    (el >> 2) & 0b11
+    if (el >> 2) & 0b11 == 1 { "EL1" } else { "EL2" }
 }
 
 // ---- あるかを聞く ----
@@ -267,4 +267,12 @@ pub unsafe fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
         crc = __crc32cb(crc, b);
     }
     crc
+}
+
+/// PCI: ファームウェアのつけた番地をいつも残すか (残さない: _DSM が「残す」と言ったときだけ。Linux の arm64 と同じ)
+pub const PCI_KEEP: bool = false;
+
+/// PCI の資源を置きはじめてよいところ (どこでもよい)
+pub fn pci_start(v: u64, _io: bool) -> u64 {
+    v
 }

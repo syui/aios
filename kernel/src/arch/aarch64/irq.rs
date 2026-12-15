@@ -15,7 +15,7 @@
 use crate::dtb;
 use crate::memlayout::{PGSIZE, p2v};
 use crate::mmio;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const SPURIOUS: u32 = 1023;
 
@@ -40,6 +40,12 @@ pub fn count(raw: u32) {
 pub fn id(raw: u32) -> u32 {
     if raw >= LPI_BASE { raw } else { raw & 0x3ff }
 }
+
+/// ACPI の表の割り込みの番号 (GSIV: GIC の INTID) を、このカーネルの番号に (同じもの)
+pub fn from_gsi(gsi: u32) -> u32 {
+    gsi
+}
+
 pub const TIMER: u32 = 27;
 /// CPU から CPU への割り込み (GIC の SGI 0、BCM2836 のメールボックス 0)
 pub const IPI: u32 = 0;
@@ -249,7 +255,7 @@ static V2M_USED: AtomicU32 = AtomicU32::new(0);
 fn v2m_init() {
     let Some((pa, _)) = dtb::reg_of("arm,gic-v2m-frame", 0) else { return };
     let typer = rd(p2v(pa as usize) + V2M_MSI_TYPER);
-    let (base, num) = crate::acpi::msi_spis().unwrap_or(((typer >> 16) & 0x3ff, typer & 0x3ff));
+    let (base, num) = super::fw::msi_spis().unwrap_or(((typer >> 16) & 0x3ff, typer & 0x3ff));
     if base < 32 || num == 0 || base + num > SPURIOUS - 3 {
         println!("irq: gicv2m at {:#x} has no usable SPIs ({}, {})", pa, base, num);
         return;
@@ -257,6 +263,9 @@ fn v2m_init() {
     V2M.set((pa, base, num));
     println!("irq: gicv2m [mem {:#010x}-{:#010x}], SPI[{}:{}]", pa, pa + 0xfff, base, base + num - 1);
 }
+
+/// MSI の番号をわりあてる人
+static MSI: crate::spinlock::SpinLock<()> = crate::spinlock::SpinLock::new(());
 
 /// MSI の割り込みを n 個つづけてとる (Linux の MSI の irq domain の alloc): 答えは装置が書く番地 (物理)、はじめの
 /// 書く値、はじめの INTID (k 番目の口は値 + k、INTID + k)。GICv2m (v2m_alloc) か ITS (its_alloc)。dev は装置の
@@ -276,7 +285,7 @@ fn v2m_alloc(d: usize, n: u32) -> Option<(u64, u32)> {
     if pa == 0 || n == 0 {
         return None;
     }
-    let g = REQUEST.lock();
+    let g = MSI.lock();
     let used = V2M_USED.load(Ordering::Relaxed);
     if used + n > num {
         return None;
@@ -452,7 +461,7 @@ fn its_alloc(dev: u32, n: u32) -> Option<(u64, u32, u32)> {
     if events as usize * its.ite > PGSIZE {
         return None;
     }
-    let g = REQUEST.lock();
+    let g = MSI.lock();
     let used = LPI_USED.load(Ordering::Relaxed);
     if used + n > NR_LPI as u32 {
         return None;
@@ -485,40 +494,15 @@ pub fn from_dt(compatible: &str) -> Option<u32> {
     match ctrl() {
         Ctrl::Gic { .. } | Ctrl::Gic3 { .. } => {
             // <種類 番号 flags>: 種類 0 = SPI, 1 = PPI
-            let kind = dtb::irq_cell(compatible, 0)?;
-            let n = dtb::irq_cell(compatible, 1)?;
+            let kind = super::fw::irq_cell(compatible, 0)?;
+            let n = super::fw::irq_cell(compatible, 1)?;
             Some(if kind == 1 { 16 + n } else { 32 + n })
         }
         Ctrl::Bcm { .. } => {
-            let bank = dtb::irq_cell(compatible, 0)?;
-            let n = dtb::irq_cell(compatible, 1)?;
+            let bank = super::fw::irq_cell(compatible, 0)?;
+            let n = super::fw::irq_cell(compatible, 1)?;
             Some(64 + bank * 32 + n)
         }
-    }
-}
-
-/// 装置の割り込みの表 (Linux の request_irq: 番号と、来たときに呼ぶもの)。装置を起こすとき (起動のときか、modprobe の
-/// とき) に request で置く。タイマ、IPI、uart は trap.rs が自分で見る (いつもある core のもの)。番号 0 (IPI) は空き
-const NR_ACTIONS: usize = 16;
-static ACTIONS: [(AtomicU32, AtomicUsize); NR_ACTIONS] = [const { (AtomicU32::new(0), AtomicUsize::new(0)) }; NR_ACTIONS];
-/// 置くほうだけ (同時に modprobe されても同じところに置かないように)。割り込みのほうはロックなしで読む
-static REQUEST: crate::spinlock::SpinLock<()> = crate::spinlock::SpinLock::new(());
-
-/// ほかの番号へまわす割り込み (from, to)。MSI-X の 2 つ目からの口 (NVMe の admin のキュー、virtio の設定の変化) を、
-/// ドライバの 1 つの割り込みの handler に渡す
-const NR_ALIAS: usize = 16;
-static ALIAS: [(AtomicU32, AtomicU32); NR_ALIAS] = [const { (AtomicU32::new(0), AtomicU32::new(0)) }; NR_ALIAS];
-
-/// 割り込み from が来たら to の handler を (番号 to で) 呼ぶ。from は to を request したときに有効にする
-pub fn alias(from: u32, to: u32) {
-    let g = REQUEST.lock();
-    let has = ACTIONS.iter().any(|a| a.0.load(Ordering::Relaxed) == to);
-    let Some((f, t)) = ALIAS.iter().find(|a| a.0.load(Ordering::Relaxed) == 0) else { panic!("irq: more than {} aliases", NR_ALIAS) };
-    t.store(to, Ordering::Relaxed);
-    f.store(from, Ordering::Release);
-    drop(g);
-    if has {
-        enable(from);
     }
 }
 
@@ -529,43 +513,6 @@ pub fn set_edge(id: u32) {
         let r = d + GICD_ICFGR + (id as usize / 16) * 4;
         wr(r, rd(r) | 2 << ((id % 16) * 2));
     }
-}
-
-/// 割り込み id が来たら handler(id) を呼ぶようにして、割り込みを有効にする (id にまわす alias の番号も)。同じ番号と
-/// 同じ handler はいちどだけ、同じ番号でちがう handler は並べて置く (Linux の IRQF_SHARED: PCI の INTx の線は
-/// 装置どうしで分けあう。どれも自分の装置の理由を読んで、自分のでなければ何もしない)
-pub fn request(id: u32, handler: fn(u32)) {
-    assert!(id != 0, "irq: request of 0");
-    let g = REQUEST.lock();
-    let same = |a: &&(AtomicU32, AtomicUsize)| a.0.load(Ordering::Relaxed) == id && a.1.load(Ordering::Relaxed) == handler as usize;
-    let slot = ACTIONS.iter().find(same).or_else(|| ACTIONS.iter().find(|a| a.0.load(Ordering::Relaxed) == 0));
-    let Some((n, h)) = slot else { panic!("irq: more than {} handlers", NR_ACTIONS) };
-    h.store(handler as usize, Ordering::Relaxed);
-    n.store(id, Ordering::Release);
-    drop(g);
-    enable(id);
-    for (f, _) in ALIAS.iter().filter(|a| a.1.load(Ordering::Relaxed) == id) {
-        let from = f.load(Ordering::Acquire);
-        if from != 0 {
-            enable(from);
-        }
-    }
-}
-
-/// 割り込み id に置いたものをみな呼ぶ (alias なら、まわす先のもの。なければ false: trap.rs が知らない割り込みとして
-/// 出す)
-pub fn handle(id: u32) -> bool {
-    let id = ALIAS.iter().find(|a| a.0.load(Ordering::Acquire) == id).map_or(id, |a| a.1.load(Ordering::Relaxed));
-    let mut any = false;
-    for (n, h) in &ACTIONS {
-        if n.load(Ordering::Acquire) == id {
-            // SAFETY: request が fn(u32) だけを置く
-            let f: fn(u32) = unsafe { core::mem::transmute::<usize, fn(u32)>(h.load(Ordering::Relaxed)) };
-            f(id);
-            any = true;
-        }
-    }
-    any
 }
 
 pub fn enable(id: u32) {

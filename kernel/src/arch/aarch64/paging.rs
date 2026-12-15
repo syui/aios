@@ -5,7 +5,7 @@ pub const PTE_VALID: u64 = 1 << 0;
 pub const PTE_TABLE: u64 = 1 << 1; // L1/L2 ではテーブル、L3 ではページ
 pub const PTE_ATTR_NORMAL: u64 = 1 << 2; // MAIR attr1
 pub const PTE_USER: u64 = 1 << 6; // AP[1]: EL0 から触れる
-pub const PTE_RDONLY: u64 = 1 << 7; // AP[2]
+const PTE_RDONLY: u64 = 1 << 7; // AP[2]
 pub const PTE_SH_INNER: u64 = 3 << 8;
 pub const PTE_AF: u64 = 1 << 10;
 pub const PTE_NG: u64 = 1 << 11;
@@ -17,6 +17,33 @@ pub const PTE_SWAP: u64 = 1 << 57;
 pub const PTE_ADDR: u64 = 0x0000_ffff_ffff_f000;
 
 pub const MAXVA: usize = 1 << 39;
+/// いちばん上の段 (3 段: L1 から) と、そこのユーザーの項目の数
+pub const ROOT_LEVEL: usize = 1;
+pub const ROOT_ENTRIES: usize = 512;
+
+/// 書ける項目か
+// [lockless]
+pub fn writable(e: u64) -> bool {
+    e & PTE_RDONLY == 0
+}
+
+/// 書けなくした項目
+pub fn read_only(e: u64) -> u64 {
+    e | PTE_RDONLY
+}
+
+/// 新しいプロセスの表の根 (0 にしたページ) に要るもの (カーネルは TTBR1 なので、なにもない)
+pub fn init_root(_root: *mut u64) {}
+
+/// 何も写していない L1 (スケジューラの中で TTBR0 に載せる)
+#[repr(C, align(4096))]
+struct Empty([u64; 512]);
+static EMPTY_L1: Empty = Empty([0; 512]);
+
+/// 何も写していない表の根 (物理)
+pub fn empty_root() -> usize {
+    super::memlayout::v2p(&raw const EMPTY_L1 as usize)
+}
 
 /// 下の段の表を指す項目 (pa は 0 で初期化したページ)
 // [lockless]

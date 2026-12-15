@@ -46,7 +46,9 @@ mod crypto;
 mod dtb;
 mod efi;
 mod epoll;
+mod irqact;
 mod inotify;
+mod entry;
 mod exec;
 mod extfs;
 mod fanotify;
@@ -144,13 +146,14 @@ pub extern "C" fn kmain() -> ! {
     // 出力の場所 (UART) は DTB で決まるので、何よりも先に DTB を読む
     let has_dtb = dtb::init();
     // DTB がなければ ACPI の表 (UEFI の機械。UART も SPCR から)
-    let has_acpi = !has_dtb && acpi::init(efi::runtime().acpi20);
+    arch::boot::memory_map(|n, desc| efi::save_memory(n, desc));
+    let has_acpi = !has_dtb && acpi::init(arch::boot::rsdp(efi::runtime().acpi20));
     // UEFI から起動したなら、そのコマンドライン (EFI スタブの efi.rs が覚えたもの) を DTB の bootargs より先に
-    dtb::set_cmdline(efi::cmdline());
+    dtb::set_cmdline(arch::boot::cmdline(efi::cmdline()));
     uart::early_init();
     println!();
-    println!("aios {} (aarch64)", env!("AIOS_RELEASE"));
-    println!("hello from EL{}", arch::current_el());
+    println!("aios {} ({})", env!("AIOS_RELEASE"), core::str::from_utf8(arch::abi::MACHINE).unwrap_or("?"));
+    println!("hello from {}", arch::level());
     // AIOS_TEST_HANG=1 でビルドしたもの (test/vm-boot.sh) だけ: aiosd まで来ない新しいカーネルのふりをする
     #[cfg(aios_test_hang)]
     {
@@ -287,6 +290,7 @@ pub extern "C" fn kmain() -> ! {
     rand::summary();
     // ACPI の電源ボタンと GED (QEMU の system_powerdown: GED の割り込みから AML の _EVT が Notify する)
     ged::init();
+    arch::power::prepare(sysacpi::s5);
     audit::init();
     // 装置のないファイルシステム (Linux の register_filesystem: mount(2) と、起動のときの /proc や /sys が引く)
     vfs::register_filesystem("proc", |_| Ok(procfs::new_root()));
@@ -360,12 +364,10 @@ fn panic(info: &PanicInfo) -> ! {
 /// addr2line -e カーネルの ELF -f -C 番地 ... で関数と行になる
 fn backtrace() {
     let mut fp = arch::frame_pointer();
-    let lo = memlayout::p2v(memlayout::ram_base());
-    let hi = lo + memlayout::ram_size();
     // ヒープを使わない (ヒープが足りなくて panic したときにも出せるように)
     print!("backtrace:");
     for _ in 0..32 {
-        if fp % 16 != 0 || (fp < lo || fp + 16 > hi) && !memlayout::is_kstack(fp, 16) {
+        if fp % 16 != 0 || !memlayout::is_stack(fp, 16) {
             break;
         }
         let (next, lr) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };

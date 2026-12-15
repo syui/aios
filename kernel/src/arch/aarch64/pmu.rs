@@ -81,9 +81,9 @@ pub fn init() {
     PMCEID_EXT.store((e0 >> 32) | (e1 & 0xffff_ffff_0000_0000), Relaxed);
     // interrupts = <GIC_PPI n flags> (PPI は 16 から)。ACPI は GSIV がそのまま GIC の番号
     let irq = if acpi {
-        crate::acpi::pmu_gsiv()
+        super::fw::pmu_gsiv()
     } else {
-        match (crate::dtb::irq_cell("arm,armv8-pmuv3", 0), crate::dtb::irq_cell("arm,armv8-pmuv3", 1)) {
+        match (super::fw::irq_cell("arm,armv8-pmuv3", 0), super::fw::irq_cell("arm,armv8-pmuv3", 1)) {
             (Some(1), Some(n)) => n + 16,
             (Some(0), Some(n)) => n + 32,
             _ => 0,

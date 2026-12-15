@@ -875,7 +875,7 @@ pub fn init() {
     let dhcp = sockets.add(dhcpv4::Socket::new());
     // 割り込み (Linux の request_irq) と、ときどき (5 tick ごと) 回すもの: smoltcp の poll (TCP の再送など) と、inet の
     // SYN のやりなおし・FIN_WAIT2 / TIME_WAIT の終わり (Linux では TCP がそれぞれ回す timer_list)
-    crate::irq::request(dev.virtio.mmio.irq, |_| intr());
+    crate::irqact::request(dev.virtio.mmio.irq, |_| intr());
     crate::timer::every(5, poll);
     crate::timer::every(5, crate::inet::tick);
     println!("net: {} (dhcp)", mac);
