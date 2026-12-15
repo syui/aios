@@ -171,9 +171,8 @@ def functions(path):
 
 def main():
     fns = []
-    for f in sorted(os.listdir(ROOT)):
-        if f.endswith(".rs"):
-            fns += functions(os.path.join(ROOT, f))
+    for path in sorted(os.path.join(d, n) for d, _, ns in os.walk(ROOT) for n in ns if n.endswith(".rs")):
+        fns += functions(path)
     by_name = {}
     for f in fns:
         by_name.setdefault(f["name"], []).append(f)

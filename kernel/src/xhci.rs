@@ -156,7 +156,7 @@ fn w64(a: usize, v: u64) {
 
 fn barrier() {
     // TRB と context を書いてから装置に知らせる (Linux の wmb)
-    unsafe { core::arch::asm!("dsb st") };
+    crate::arch::wmb();
 }
 
 /// コマンドと転送のリング (segment は 1 ページずつ。それぞれの最後は次の segment への Link、最後の segment の Link は
@@ -270,7 +270,7 @@ impl Events {
             return None;
         }
         // cycle を見てから中身を読む
-        unsafe { core::arch::asm!("dmb ld") };
+        crate::arch::dma_rmb();
         let t = core::array::from_fn(|k| unsafe { read_volatile(p.add(k)) });
         self.deq += 1;
         if self.deq == RING_TRBS {

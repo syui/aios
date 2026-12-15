@@ -1,5 +1,6 @@
 // ARM generic timer (EL1 仮想タイマ, PPI 11 = INTID 27)。Mac の Hypervisor (HVF) では
 // 物理タイマは使えないので、仮想タイマとそのカウンタ (CNTVCT) を使う (EL2 から来たときは CNTVOFF = 0)
+use crate::arch::{counter, timer_arm, timer_off};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const IRQ: u32 = crate::irq::TIMER;
@@ -10,10 +11,7 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 
 // [lockless]
 pub fn freq() -> u64 {
-    let f: u64;
-    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
-    // ファームウェアが設定していなければ、ラズパイの水晶 (19.2 MHz)
-    if f == 0 { 19_200_000 } else { f }
+    crate::arch::counter_freq()
 }
 
 /// CPU ごとの次の tick (カウンタの値) と、perf の時計のサンプルの期限 (0 はなし)。Linux の perf_swevent_hrtimer の
@@ -21,21 +19,12 @@ pub fn freq() -> u64 {
 static NEXT_TICK: [AtomicU64; crate::smp::MAXCPU] = [const { AtomicU64::new(0) }; crate::smp::MAXCPU];
 static HR: [AtomicU64; crate::smp::MAXCPU] = [const { AtomicU64::new(0) }; crate::smp::MAXCPU];
 
-fn counter() -> u64 {
-    let cnt: u64;
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt) };
-    cnt
-}
-
 /// 次の tick と perf の期限の早いほうでタイマを鳴らす
 fn program(cpu: usize) {
     let t = NEXT_TICK[cpu].load(Ordering::Relaxed);
     let h = HR[cpu].load(Ordering::Relaxed);
     let at = if h != 0 && h < t { h } else { t };
-    unsafe {
-        core::arch::asm!("msr cntv_cval_el0, {}", in(reg) at);
-        core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) 1u64);
-    }
+    timer_arm(at);
 }
 
 fn rearm() {
@@ -102,8 +91,7 @@ static NS_PER_TICK: AtomicU64 = AtomicU64::new(0);
 /// たびに 2 度読む (TCG では cntfrq の読みと 3 つの割り算が重い)
 // [lockless]
 pub fn uptime_ns() -> u64 {
-    let cnt: u64;
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) cnt) };
+    let cnt = counter();
     let k = NS_PER_TICK.load(Ordering::Relaxed);
     if k != 0 && k != u64::MAX {
         return cnt * k;
@@ -286,13 +274,10 @@ pub fn idle(on: bool) {
         let cpu = crate::smp::id();
         let h = HR[cpu].load(Ordering::Relaxed);
         if h != 0 {
-            unsafe {
-                core::arch::asm!("msr cntv_cval_el0, {}", in(reg) h);
-                core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) 1u64);
-            }
+            timer_arm(h);
             return;
         }
-        unsafe { core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) 0u64) };
+        timer_off();
     } else {
         rearm();
     }

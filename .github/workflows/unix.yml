@@ -157,7 +157,7 @@ jobs:
           sh test/sysdiff-ci.sh build gcc
 
       - name: mem.S test
-        # カーネルの memcpy / memmove / memset (kernel/src/mem.S) を、長さとずれと重なりのすべてで libc のものとくらべる
+        # カーネルの memcpy / memmove / memset (kernel/src/arch/aarch64/mem.S) を、長さとずれと重なりのすべてで libc のものとくらべる
         run: sh test/mem.sh gcc
 
       - name: VM test

@@ -310,7 +310,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 
 ## CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)
 
-`/sys/devices/system/cpu/vulnerabilities/` に Linux 7.3 と同じ 19 のファイルを出す (kernel/src/cpuvuln.rs)。「当たるか」は
+`/sys/devices/system/cpu/vulnerabilities/` に Linux 7.3 と同じ 19 のファイルを出す (kernel/src/arch/aarch64/cpuvuln.rs)。「当たるか」は
 Linux の arm64 と同じ決め方 (proton-pack.c と cpufeature.c): MIDR の安全なものの表、ID レジスタ (CSV2、CSV3、SSBS、ECBHB)、
 ファームウェアへの問いあわせ (SMCCC 1.1 の ARCH_WORKAROUND_1 / 2 / 3)、CLRBHB。「対策」は aios がしているものだけを書く:
 

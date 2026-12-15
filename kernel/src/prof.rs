@@ -73,9 +73,7 @@ pub fn on_cpu(t0: u64) {
 }
 
 fn now() -> u64 {
-    let c: u64;
-    unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
-    c
+    crate::arch::counter_sync()
 }
 
 pub struct Span {

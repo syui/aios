@@ -1,4 +1,4 @@
-// CPU のぜい弱性 (kernel/src/cpuvuln.rs): /sys/devices/system/cpu/vulnerabilities/* の中身と、prctl の
+// CPU のぜい弱性 (kernel/src/arch/aarch64/cpuvuln.rs): /sys/devices/system/cpu/vulnerabilities/* の中身と、prctl の
 // PR_GET/SET_SPECULATION_CTRL (PR_SPEC_STORE_BYPASS)、/proc/self/status の Speculation_Store_Bypass、PSTATE.SSBS
 // (CPU に SSBS があれば MRS で読む)。答えは出すだけ (CPU によってちがう): 同じ QEMU の CPU (cortex-a72 や max) の
 // Linux と出力をくらべる。root でなくてよい

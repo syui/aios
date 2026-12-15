@@ -1464,7 +1464,7 @@ impl Rb {
             }
         }
         self.head.set(nh);
-        unsafe { core::arch::asm!("dmb ish") };
+        crate::arch::smp_mb();
         self.put_hdr(1024, nh);
         if self.wakeup.get() != w0 {
             self.poll.set(file::POLLIN | file::POLLRDNORM);

@@ -2325,7 +2325,7 @@ pub fn scheduler() -> ! {
                     let ssb = p.spec_ssb;
                     crate::cpuvuln::task_spsr(&mut p.tf().spsr, ssb);
                 }
-                core::arch::asm!("msr tpidr_el0, {}", in(reg) p.tpidr);
+                crate::arch::set_user_tls(p.tpidr);
                 // 1 命令ずつとハードウェアのブレークポイント (Linux の hw_breakpoint_thread_switch)
                 if !p.kthread {
                     crate::hwdebug::switch_in(p);
@@ -2407,10 +2407,10 @@ pub fn scheduler() -> ! {
             // 割り込みを止めたまま wfi で眠る (止めていても、来ている割り込みがあれば起きる)。
             // 先に割り込みを開けると、そのすきに来た IPI をここで受けてしまい、そのあとの wfi で
             // 仕事があるのに眠りこむ (ほかの CPU が起こしたのに起きない)
-            unsafe { core::arch::asm!("dsb sy", "wfi") };
+            crate::arch::wait_irq();
             // 起こした割り込みをここで受ける
             crate::trap::intr_on();
-            unsafe { core::arch::asm!("isb") };
+            crate::arch::isync();
             crate::trap::intr_off();
             crate::timer::idle(false);
             crate::smp::set_idle(false);
@@ -2445,7 +2445,7 @@ fn sched() {
     let fs = crate::smp::fs_unlock_for_sleep();
     unsafe {
         fp_save(&mut p.fp);
-        core::arch::asm!("mrs {}, tpidr_el0", out(reg) p.tpidr);
+        p.tpidr = crate::arch::user_tls();
         swtch(&mut p.context, sched_ctx());
     }
     crate::smp::fs_relock_after_sleep(fs);
@@ -3364,7 +3364,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     child.audit = crate::security::audit_alloc(child);
     unsafe {
         fp_save(&mut child.fp);
-        core::arch::asm!("mrs {}, tpidr_el0", out(reg) child.tpidr);
+        child.tpidr = crate::arch::user_tls();
     }
     if flags & CLONE_SETTLS != 0 {
         child.tpidr = tls;

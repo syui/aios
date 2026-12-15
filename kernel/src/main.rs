@@ -10,21 +10,18 @@ mod apparmor;
 mod audit;
 mod auditfilter;
 mod perf;
-mod pmu;
 mod ptrace;
 mod kcmp;
 mod securityfs;
 mod efirt;
 mod efivarfs;
-mod cpuvuln;
 mod trace;
 mod fail;
 mod oom;
 mod bcm2835_rng;
-mod boot;
-mod mmio;
 #[macro_use]
 mod uart;
+mod arch;
 mod acpi;
 mod aml;
 mod kms;
@@ -62,17 +59,13 @@ mod lsm_syscalls;
 mod lockstat;
 mod fs;
 mod futex;
-mod irq;
 mod heap;
-mod hwdebug;
 mod fasync;
 mod tlsf;
-mod mem;
 mod initrd;
 mod kalloc;
 mod blkcg;
 mod memcg;
-mod memlayout;
 mod prof;
 mod inet;
 mod addrconf;
@@ -114,7 +107,6 @@ mod sysfile;
 mod timer;
 mod tmpfs;
 mod unix;
-mod trap;
 mod vfat;
 mod vfs;
 mod virtio;
@@ -134,26 +126,21 @@ mod module;
 mod virtio_blk;
 mod virtio_net;
 mod virtio_rng;
-mod vdso;
 mod vm;
 mod why;
 mod xhci;
 mod whylog;
 
+// CPU の種類ごとの部品は、どこからも crate::NAME で
+use arch::{cpuvuln, hwdebug, irq, memlayout, mmio, pmu, trap, vdso};
 use core::panic::PanicInfo;
-
-fn current_el() -> u64 {
-    let el: u64;
-    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) el) };
-    (el >> 2) & 0b11
-}
 
 #[unsafe(no_mangle)]
 // AIOS_TEST_HANG のものは途中で止まるので、そのあとはたどりつかない
 #[cfg_attr(aios_test_hang, allow(unreachable_code, unused_variables))]
 pub extern "C" fn kmain() -> ! {
     // CPU の番号 (smp::id) は 0
-    unsafe { core::arch::asm!("msr tpidr_el1, xzr") };
+    arch::set_boot_cpu_id();
     // 出力の場所 (UART) は DTB で決まるので、何よりも先に DTB を読む
     let has_dtb = dtb::init();
     // DTB がなければ ACPI の表 (UEFI の機械。UART も SPCR から)
@@ -163,7 +150,7 @@ pub extern "C" fn kmain() -> ! {
     uart::early_init();
     println!();
     println!("aios {} (aarch64)", env!("AIOS_RELEASE"));
-    println!("hello from EL{}", current_el());
+    println!("hello from EL{}", arch::current_el());
     // AIOS_TEST_HANG=1 でビルドしたもの (test/vm-boot.sh) だけ: aiosd まで来ない新しいカーネルのふりをする
     #[cfg(aios_test_hang)]
     {
@@ -358,7 +345,7 @@ pub extern "C" fn kmain() -> ! {
 
 fn halt() -> ! {
     loop {
-        unsafe { core::arch::asm!("wfe") };
+        arch::wait_event();
     }
 }
 
@@ -372,8 +359,7 @@ fn panic(info: &PanicInfo) -> ! {
 /// フレームポインタ (x29) をたどって、呼んだところの番地を出す (.cargo/config.toml の force-frame-pointers)。
 /// addr2line -e カーネルの ELF -f -C 番地 ... で関数と行になる
 fn backtrace() {
-    let mut fp: usize;
-    unsafe { core::arch::asm!("mov {}, x29", out(reg) fp) };
+    let mut fp = arch::frame_pointer();
     let lo = memlayout::p2v(memlayout::ram_base());
     let hi = lo + memlayout::ram_size();
     // ヒープを使わない (ヒープが足りなくて panic したときにも出せるように)

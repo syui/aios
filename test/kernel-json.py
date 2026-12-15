@@ -246,10 +246,10 @@ elif len(static_mut) < STATIC_MUT_MAX:
 cells = {c: sum(1 for t in text.values() for l in t.split("\n") if re.match(r"\s*(pub(\(\w+\))?\s+)?static \w+: (crate::cell::)?%s<" % c, l)) for c in ("Bkl", "Once", "Early", "PerCpu", "Raw")}
 print("static mut %d (cell: %s)" % (len(static_mut), ", ".join("%s %d" % c for c in cells.items())))
 # cell::PerCpu は割り込みを止めたまま触る (それを実行のたびには見ない: DAIF を読むのは QEMU で重い)。カーネルが割り込みを
-# 開けるのは、スケジューラが眠るところ (proc.rs が trap::intr_on を 1 度) と、開いていたものを戻す SpinLock (intr_restore)
-# だけであること。ほかで開けるなら、そこで触る PerCpu を考えなおして、ここを変える
+# 開けるのは、スケジューラが眠るところ (proc.rs が trap::intr_on を 1 度) と、開いていたものを戻す SpinLock (arch の cpu.rs の
+# intr_restore) だけであること。ほかで開けるなら、そこで触る PerCpu を考えなおして、ここを変える
 opens = [s for s in sources for l in text[s].split("\n") if "daifclr" in l.split("//")[0]]
-if sorted(opens) != ["src/spinlock.rs", "src/trap.rs"]:
+if sorted(opens) != ["src/arch/aarch64/cpu.rs", "src/arch/aarch64/trap.rs"]:
     err("IRQs should be opened (msr daifclr) only by trap::intr_on and the SpinLock restore, once each: %s (cell::PerCpu needs IRQs off)" % " ".join(opens))
 callers = ["%s:%d" % (s, i + 1) for s in sources for i, l in enumerate(text[s].split("\n")) if "intr_on()" in l.split("//")[0] and "fn intr_on" not in l]
 if callers != [c for c in callers if c.startswith("src/proc.rs:")] or len(callers) != 1:

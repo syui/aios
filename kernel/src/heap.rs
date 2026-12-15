@@ -163,8 +163,7 @@ fn callers() -> [usize; DEPTH] {
 // [lockless]
 fn callers_from(skip0: usize) -> [usize; DEPTH] {
     let mut at = [0; DEPTH];
-    let mut fp: usize;
-    unsafe { core::arch::asm!("mov {}, x29", out(reg) fp) };
+    let mut fp = crate::arch::frame_pointer();
     let mut i = 0;
     let mut skip = skip0;
     while i < DEPTH && fp != 0 && fp % 16 == 0 && fp >= crate::memlayout::KBASE {

@@ -196,11 +196,7 @@ fn unlocked_text() -> alloc::string::String {
 pub fn run() {
     use core::hint::black_box;
     let n = 100_000u64;
-    let cnt = || {
-        let c: u64;
-        unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
-        c
-    };
+    let cnt = crate::arch::counter_sync;
     let ns = |t: u64| t as f64 * 1e9 / crate::timer::freq() as f64 / n as f64;
     let l = crate::spinlock::SpinLock::new(0u64);
     let t0 = cnt();
@@ -284,11 +280,7 @@ pub fn run() {
 fn trap() {
     use core::hint::black_box;
     let n = 10_000u64;
-    let cnt = || {
-        let c: u64;
-        unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
-        c
-    };
+    let cnt = crate::arch::counter_sync;
     let ns = |t: u64| t as f64 * 1e9 / crate::timer::freq() as f64 / n as f64;
     let esr0 = trap::esr();
     // trap_handler は svc を esr で見分ける
@@ -362,11 +354,7 @@ fn trap() {
 /// 大きなロックを放して取りなおす 1 回の時間 (ns、10 万回の平均)。持って呼ぶ
 fn bkl() -> f64 {
     let n = 100_000u64;
-    let cnt = || {
-        let c: u64;
-        unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) c) };
-        c
-    };
+    let cnt = crate::arch::counter_sync;
     let t0 = cnt();
     for _ in 0..n {
         crate::smp::unlock();

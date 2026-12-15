@@ -10,6 +10,7 @@
 //   鍵: 池から ChaCha20 の鍵 (32 バイト) を作る (reseed: 数えるもとが来たときと、60 秒ごと)。
 //     出すたびに、ChaCha20 の最初のブロックの頭 32 バイトを次の鍵にして古い鍵を消し (fast key erasure)、
 //     残りの 32 バイトと、古い鍵の続きのブロックを渡す。出したものから、前に出したものも次に出すものもわからない
+use crate::arch::{self, counter};
 use crate::crypto::{self, Blake2s};
 use crate::spinlock::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -36,13 +37,6 @@ type Source = fn(&mut [u8]) -> usize;
 static SOURCE: SpinLock<Option<Source>> = SpinLock::new(None);
 const RESEED_NS: u64 = 60_000_000_000;
 
-// [lockless]
-fn counter() -> u64 {
-    let c: u64;
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) c, options(nomem, nostack, preserves_flags)) };
-    c
-}
-
 /// RNDR があるか (0: まだ見ていない、1: ない、2: ある)
 static RNDR: AtomicU8 = AtomicU8::new(0);
 
@@ -50,18 +44,13 @@ static RNDR: AtomicU8 = AtomicU8::new(0);
 // [lockless]
 fn cpu_random() -> Option<u64> {
     if RNDR.load(Ordering::Relaxed) == 0 {
-        let isar0: u64;
-        unsafe { core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags)) };
-        RNDR.store(if (isar0 >> 60) & 0xf != 0 { 2 } else { 1 }, Ordering::Relaxed);
+        RNDR.store(if arch::has_random() { 2 } else { 1 }, Ordering::Relaxed);
     }
     if RNDR.load(Ordering::Relaxed) != 2 {
         return None;
     }
     for _ in 0..10 {
-        let (v, ok): (u64, u64);
-        // しくじると Z が立つ (値は 0)
-        unsafe { core::arch::asm!("mrs {v}, s3_3_c2_c4_1", "cset {ok}, ne", v = out(reg) v, ok = out(reg) ok, options(nomem, nostack)) };
-        if ok != 0 {
+        if let Some(v) = arch::random() {
             return Some(v);
         }
     }

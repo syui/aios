@@ -140,7 +140,7 @@ impl Queue {
         unsafe { write_volatile(self.sq.add(self.tail as usize), c) };
         self.tail = (self.tail + 1) % self.depth;
         // キューに書いたものを装置が見る前に (Linux の writel の wmb)
-        unsafe { core::arch::asm!("dsb st") };
+        crate::arch::wmb();
         w32(self.sq_db, self.tail as u32);
         cid
     }
@@ -152,7 +152,7 @@ impl Queue {
             return None;
         }
         // 印を見てから中身を読む
-        unsafe { core::arch::asm!("dmb ld") };
+        crate::arch::dma_rmb();
         let e = unsafe { read_volatile(self.cq.add(self.head as usize)) };
         self.head += 1;
         if self.head == self.depth {

@@ -553,11 +553,9 @@ fn hw_crc() -> bool {
         2 => true,
         1 => false,
         _ => {
-            let isar0: u64;
-            unsafe { core::arch::asm!("mrs {}, id_aa64isar0_el1", out(reg) isar0, options(nomem, nostack, preserves_flags)) };
             // そろっていないところ、u64、のこりのどれも通るように、長さ 61 でずらして
             let probe: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
-            let has = (isar0 >> 16) & 0xf != 0;
+            let has = crate::arch::has_crc32();
             let ok = has && unsafe { crc32c_hw(!0, &probe[1..62]) } == crc32c_table(!0, &probe[1..62]);
             HW_CRC.store(if ok { 2 } else { 1 }, Relaxed);
             match (has, ok) {

@@ -114,9 +114,7 @@ impl<T> PerCpu<T> {
     pub fn ptr(&self) -> *mut T {
         #[cfg(debug_assertions)]
         {
-            let daif: u64;
-            unsafe { core::arch::asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
-            debug_assert!(daif & (1 << 7) != 0, "per-CPU data with IRQs open");
+            debug_assert!(crate::arch::irqs_off(), "per-CPU data with IRQs open");
         }
         let cpu = crate::smp::id();
         assert!(cpu < crate::smp::MAXCPU);

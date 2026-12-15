@@ -1998,9 +1998,7 @@ fn do_prlimit(t: &mut proc::Proc, resource: u32, new: Option<[u64; 2]>) -> Resul
 fn sys_personality(per: u32) -> R {
     const PER_LINUX32: u32 = 0x0008;
     if per & 0xff == PER_LINUX32 {
-        let pfr0: u64;
-        unsafe { core::arch::asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0) };
-        if pfr0 & 0xf != 2 {
+        if !crate::arch::has_32bit_user() {
             return Err(crate::why::inval());
         }
     }
@@ -3342,7 +3340,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     }
     // PSCI が無ければ止まる
     loop {
-        unsafe { core::arch::asm!("wfi") };
+        crate::arch::wait_irq();
     }
 }
 

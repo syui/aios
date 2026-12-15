@@ -75,9 +75,7 @@ pub fn kick(cpu: usize) {
 /// いまの CPU の番号 (0 から)
 // [lockless]
 pub fn id() -> usize {
-    let v: usize;
-    unsafe { core::arch::asm!("mrs {}, tpidr_el1", out(reg) v) };
-    v
+    crate::arch::cpu_id()
 }
 
 // [lockless]
@@ -184,7 +182,7 @@ pub fn lock() -> u64 {
         // 順番が来るまで wfe で休む (放す側が sev で起こす)。回りつづけると、QEMU (TCG) では待っている CPU が
         // 本当の CPU を取りあって、ロックを持っている CPU まで遅くなる
         while SERVING.load(Ordering::Acquire) != ticket {
-            unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
+            crate::arch::wait_event();
         }
         Some(t0)
     };
@@ -242,7 +240,7 @@ fn release(now: u64) {
     // SERVING を書くのは持っているものだけなので、読んで書くだけでいい
     SERVING.store(SERVING.load(Ordering::Relaxed) + 1, Ordering::Release);
     // wfe で待っている CPU を起こす
-    unsafe { core::arch::asm!("dsb ish", "sev", options(nostack)) };
+    crate::arch::send_event();
 }
 
 /// 放す。そのまえとあとに、大きなロックなしの道が頼んでいった「起こす」を片づける (defer_wake)。
@@ -362,12 +360,12 @@ fn wait_end(t0: u64) {
 // [lockless]
 pub fn wfe() {
     // 放す側が sev で起こす (大きなロックと同じ。回りつづけると TCG では持っている CPU まで遅くなる)
-    unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
+    crate::arch::wait_event();
 }
 
 // [lockless]
 pub fn sev() {
-    unsafe { core::arch::asm!("dsb ish", "sev", options(nostack)) };
+    crate::arch::send_event();
 }
 
 fn fs_acquire(me: usize) {

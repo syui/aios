@@ -1,4 +1,4 @@
-// kernel.ld を渡し、ワークスペース直下の rootfs/ を initramfs (cpio newc) に固める
+// CPU の種類の kernel.ld (src/arch/NAME/) を渡し、ワークスペース直下の rootfs/ を initramfs (cpio newc) に固める
 //   AIOS_INITRD=none   initramfs を空にする (パッケージのカーネル。ルートはディスク)
 //   AIOS_INITRD=DIR    DIR を initramfs にする
 //   AIOS_RELEASE=VER   uname -r に出す版 (なければ Cargo の版)
@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    println!("cargo:rustc-link-arg=-T{}", dir.join("kernel.ld").display());
-    println!("cargo:rerun-if-changed=kernel.ld");
+    let ld = dir.join("src/arch").join(std::env::var("CARGO_CFG_TARGET_ARCH").unwrap()).join("kernel.ld");
+    println!("cargo:rustc-link-arg=-T{}", ld.display());
+    println!("cargo:rerun-if-changed={}", ld.display());
 
     println!("cargo:rerun-if-env-changed=AIOS_INITRD");
     println!("cargo:rerun-if-env-changed=AIOS_RELEASE");

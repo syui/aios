@@ -2307,7 +2307,7 @@ impl PageTable {
                 // ページ表は memory の入れものの pagetables (上限は見ない)
                 crate::memcg::charge(next as *mut u8, crate::memcg::PGTABLE, crate::memcg::Limit::None);
                 // 0 にした中身が見えてから、ほかの CPU (copy_out_nofault) にたどらせる
-                unsafe { core::arch::asm!("dmb ishst") };
+                crate::arch::smp_wmb();
                 unsafe { *pte = v2p(next as usize) as u64 | PTE_VALID | PTE_TABLE };
                 table = next;
             }
@@ -2331,7 +2331,7 @@ impl PageTable {
                 // kalloc::alloc は 0 にしたページ。0 の中身が (表をたどる CPU にも) 見えてからつなぐ (walk と同じ)
                 let next = kalloc::alloc()?;
                 crate::memcg::charge(next, crate::memcg::PGTABLE, crate::memcg::Limit::None);
-                unsafe { core::arch::asm!("dmb ishst") };
+                crate::arch::smp_wmb();
                 let new = v2p(next as usize) as u64 | PTE_VALID | PTE_TABLE;
                 match slot.compare_exchange(e, new, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => {

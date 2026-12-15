@@ -1,6 +1,6 @@
-// カーネルの memcpy / memmove / memset (kernel/src/mem.S) を外でためす。名前を変えて (aios_*) いっしょに作り、
+// カーネルの memcpy / memmove / memset (kernel/src/arch/aarch64/mem.S) を外でためす。名前を変えて (aios_*) いっしょに作り、
 // qemu-aarch64 (ユーザーモード) で動かして、libc のものとくらべる (名前を変えるのは mem.S だけ。sh test/mem.sh):
-//   aarch64-linux-gnu-gcc -c -o build/mem.o -x assembler-with-cpp kernel/src/mem.S \
+//   aarch64-linux-gnu-gcc -c -o build/mem.o -x assembler-with-cpp kernel/src/arch/aarch64/mem.S \
 //     -Dmemcpy=aios_memcpy -Dmemmove=aios_memmove -Dmemset=aios_memset
 //   aarch64-linux-gnu-gcc -O2 -static -fno-builtin -o build/mem test/mem.c build/mem.o && qemu-aarch64 -cpu cortex-a72 build/mem
 // 長さ 0〜600 とページの大きさのまわり、src と dst のずれ 0〜15 のすべて、memmove は重なりかたのすべて (前と後ろ)、

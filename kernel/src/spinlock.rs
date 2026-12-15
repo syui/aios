@@ -1,6 +1,7 @@
 // 割り込みを止めて取るスピンロック。aios のカーネルはふつう割り込みを止めたまま走る (開けるのは、スケジューラが
 // 割り込みを待つときだけ: proc.rs) ので、止めるのも戻すのも、開いていたときだけ。DAIF に書くと QEMU の TCG では
 // そこで訳した命令のかたまりが終わるので重く (msr daif で 70〜130 ns)、取って放す 160〜270 ns の 8 割がこれだった
+use crate::arch::{intr_restore, intr_save};
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -64,27 +65,5 @@ impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
         intr_restore(self.daif);
-    }
-}
-
-/// DAIF の I (IRQ を止めている印)
-const DAIF_I: u64 = 1 << 7;
-
-/// IRQ を止める (もう止まっていれば何もしない)。前の DAIF を返す
-// [lockless]
-fn intr_save() -> u64 {
-    let daif: u64;
-    unsafe { core::arch::asm!("mrs {}, daif", out(reg) daif) };
-    if daif & DAIF_I == 0 {
-        unsafe { core::arch::asm!("msr daifset, #2") };
-    }
-    daif
-}
-
-/// intr_save の前に戻す: 開いていたときだけ開ける (ロックの中で DAIF は変えないこと)
-// [lockless]
-fn intr_restore(daif: u64) {
-    if daif & DAIF_I == 0 {
-        unsafe { core::arch::asm!("msr daifclr, #2") };
     }
 }
