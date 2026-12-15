@@ -15,7 +15,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 49 ファイル、extra 70 ファイル、quirk 3。
+type ごとに並べたもの。いまは core 63 ファイル、extra 88 ファイル、quirk 3。
 
 ### test/kernel-json.py が見ること
 
@@ -28,8 +28,25 @@ type ごとに並べたもの。いまは core 49 ファイル、extra 70 ファ
   でも) で、part は kernel.json の名前 (/proc/ai/prof が part ごとに足す: doc/perf.md)
 - core は extra を名前で呼ばない (`CORE_USES_EXTRA_MAX` は 0)。フックの向こうへ移したものは `BEHIND_HOOKS` に入り口と
   いっしょに書き、core がまた名前で呼べば落ちる
+- CPU の命令 (`asm!`、`core::arch`) と、TrapFrame のレジスタの名前は kernel/src/arch の中だけ (下の「CPU の種類ごとのところ (kernel/src/arch)」)
 - `static mut` は `STATIC_MUT_MAX` (1) まで。PerCpu の割り込みのきまり (下の「だれが守るか (kernel/src/cell.rs)」)
 - aios がえらんだちがいの名前と doc/better.json の形 (doc/linux.md の「aios がえらんだちがい」)
+
+### CPU の種類ごとのところ (kernel/src/arch)
+
+CPU の種類で変わるものは `kernel/src/arch/<種類>/` に置き、ほかのファイルは同じ名前で呼ぶ (Linux の arch/ と同じ考え)。
+いまあるのは aarch64 だけ。
+
+| ファイル | 中身 |
+|---|---|
+| boot、smpboot、efientry、kernel.ld | はじめの CPU とほかの CPU の入口、UEFI の入口、リンクの並び |
+| trap、switch、irq、cpu | 例外の入口と TrapFrame、プロセスの切りかえ、割り込みの装置、短い命令 |
+| memlayout、paging、mmio、mem.S | 番地の配置、ユーザーのページ表の項目と TLB、装置の読み書き、memcpy |
+| abi、sysno、regs、sigframe、cpufeat、vdso | ユーザーから見える形: 構造体と open のフラグ、システムコールの番号、ptrace のレジスタ、シグナルの枠、CPU の印、vDSO |
+| cpuvuln、hwdebug、pmu、psci | ぜい弱性の手当て、ハードウェアのブレークポイント、性能の数え、電源 |
+
+よく使う名前 (`crate::trap`、`crate::irq`、`crate::memlayout` など) は main.rs が `arch` から出す。TrapFrame は
+`sysno()`、`args()`、`set_ret()`、`pc()`、`sp()` などで触る。ビルドは CARGO_CFG_TARGET_ARCH のディレクトリの kernel.ld を使う。
 
 ### core と extra のつなぎかた
 

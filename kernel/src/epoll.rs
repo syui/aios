@@ -40,8 +40,8 @@ const EPOLL_CTL_ADD: u64 = 1;
 const EPOLL_CTL_DEL: u64 = 2;
 const EPOLL_CTL_MOD: u64 = 3;
 
-/// aarch64 の struct epoll_event (パックされない: u32 + 詰め物 + u64 = 16 バイト)
-const EVENT_SIZE: usize = 16;
+/// struct epoll_event (u32 の events と u64 の data。すき間は CPU の種類でちがう)
+use crate::arch::abi::{EPOLL_EVENT_DATA as EVENT_DATA, EPOLL_EVENT_SIZE as EVENT_SIZE};
 
 struct Entry {
     file: Weak<RefCell<file::OpenFile>>,
@@ -376,7 +376,7 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
     } else {
         let mut b = [0u8; EVENT_SIZE];
         proc::current().pt().copy_in(&mut b, ev).ok_or(-EFAULT)?;
-        (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[8..16].try_into().unwrap()))
+        (u32::from_le_bytes(b[0..4].try_into().unwrap()), u64::from_le_bytes(b[EVENT_DATA..EVENT_DATA + 8].try_into().unwrap()))
     };
     let epf = file::fget(epfd as u64)?;
     let target = file::fget(fd as u64)?;
@@ -498,7 +498,7 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
             let mut buf = alloc::vec![0u8; got.len() * EVENT_SIZE];
             for (i, (ev, data)) in got.iter().enumerate() {
                 buf[i * EVENT_SIZE..i * EVENT_SIZE + 4].copy_from_slice(&ev.to_le_bytes());
-                buf[i * EVENT_SIZE + 8..i * EVENT_SIZE + 16].copy_from_slice(&data.to_le_bytes());
+                buf[i * EVENT_SIZE + EVENT_DATA..i * EVENT_SIZE + EVENT_DATA + 8].copy_from_slice(&data.to_le_bytes());
             }
             proc::current().pt().copy_out(events, &buf).ok_or(-EFAULT)?;
             return Ok(got.len() as i64);

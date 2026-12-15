@@ -242,3 +242,29 @@ pub fn clear_page(page: *mut u8, len: usize) {
         unsafe { core::ptr::write_bytes(page, 0, len) };
     }
 }
+
+/// 起動した CPU のハードウェアの番号 (MPIDR_EL1 の Aff3〜Aff0: DTB の cpu ノードの reg と同じ形)
+pub fn hw_cpu_id() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) v) };
+    v & 0xff_00ff_ffff
+}
+
+/// CRC32C を CPU の命令で (has_crc32 のときだけ呼ぶ)
+#[target_feature(enable = "crc")]
+// [lockless]
+pub unsafe fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
+    use core::arch::aarch64::{__crc32cb, __crc32cd};
+    // 8 バイトにそろったところは u64 で (リトルエンディアンなので、バイトの順に読むのと同じ)
+    let (head, body, tail) = unsafe { data.align_to::<u64>() };
+    for &b in head {
+        crc = __crc32cb(crc, b);
+    }
+    for &w in body {
+        crc = __crc32cd(crc, w);
+    }
+    for &b in tail {
+        crc = __crc32cb(crc, b);
+    }
+    crc
+}

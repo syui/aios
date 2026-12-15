@@ -13,6 +13,85 @@ impl TrapFrame {
     pub const fn zeroed() -> Self {
         Self { x: [0; 31], elr: 0, spsr: 0, sp_el0: 0 }
     }
+
+    /// exec のあと: entry からユーザーで走る (EL0t、割り込み許可)
+    pub fn start_user(&mut self, entry: u64, sp: u64) {
+        self.elr = entry;
+        self.sp_el0 = sp;
+        self.spsr = 0;
+    }
+
+    /// システムコールの番号 (x8)
+    #[inline(always)]
+    // [lockless]
+    pub fn sysno(&self) -> u64 {
+        self.x[8]
+    }
+
+    /// システムコールの i 番めの引数 (x0〜x5)
+    #[inline(always)]
+    pub fn arg(&self, i: usize) -> u64 {
+        self.x[i]
+    }
+
+    /// システムコールの 6 つの引数
+    #[inline(always)]
+    // [lockless]
+    pub fn args(&self) -> [u64; 6] {
+        [self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5]]
+    }
+
+    /// システムコールの戻り値 (x0)
+    #[inline(always)]
+    pub fn ret(&self) -> u64 {
+        self.x[0]
+    }
+
+    #[inline(always)]
+    // [lockless]
+    pub fn set_ret(&mut self, v: u64) {
+        self.x[0] = v;
+    }
+
+    /// 番号と 1 つめの引数を置く (lockstat.rs の bench)
+    #[inline(always)]
+    pub fn set_syscall(&mut self, nr: u64, a0: u64) {
+        self.x[8] = nr;
+        self.x[0] = a0;
+    }
+
+    /// 割りこまれたシステムコールを、はじめの引数でもう一度 (svc の命令へ戻る。x0 は戻り値で上書きされているので orig)
+    pub fn restart_syscall(&mut self, orig: u64) {
+        self.elr -= 4;
+        self.x[0] = orig;
+    }
+
+    /// ユーザーの pc
+    #[inline(always)]
+    pub fn pc(&self) -> u64 {
+        self.elr
+    }
+
+    /// ユーザーの sp
+    #[inline(always)]
+    pub fn sp(&self) -> u64 {
+        self.sp_el0
+    }
+
+    #[inline(always)]
+    pub fn set_sp(&mut self, v: u64) {
+        self.sp_el0 = v;
+    }
+
+    /// フレームポインタ (x29)。[fp] = 前の fp、[fp + 8] = 戻り先
+    pub fn fp(&self) -> u64 {
+        self.x[29]
+    }
+
+    /// 戻り先のレジスタ (x30)
+    pub fn lr(&self) -> Option<u64> {
+        Some(self.x[30])
+    }
 }
 
 // ベクタは 5 とおり (cpuvuln.rs が起動のときに選ぶ: Linux の __bp_harden_el1_vectors と同じく、ユーザー (EL0) から
@@ -907,4 +986,21 @@ fn handle(tf: &mut TrapFrame, kind: u64, claimed: Option<u32>, esr: u64) {
         }
         _ => panic!("unexpected exception kind {} elr={:#x}", kind, tf.elr),
     }
+}
+
+/// ユーザーのシステムコールの入口と同じものを、カーネルの中から呼ぶ (lockstat.rs の bench)。fake_syscall で trap_handler が
+/// 見る ESR を svc のものにしてから。戻り値を fake_syscall_end に
+pub fn fake_syscall() -> u64 {
+    let old = esr();
+    unsafe { core::arch::asm!("msr esr_el1, {}", in(reg) EC_SVC64 << 26 | 1 << 25) };
+    old
+}
+
+#[inline(always)]
+pub fn syscall_entry(tf: &mut TrapFrame) {
+    trap_handler(tf, EL0_SYNC);
+}
+
+pub fn fake_syscall_end(old: u64) {
+    unsafe { core::arch::asm!("msr esr_el1, {}", in(reg) old) };
 }

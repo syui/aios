@@ -37,22 +37,8 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 
-const PTE_VALID: u64 = 1 << 0;
-const PTE_TABLE: u64 = 1 << 1; // L1/L2 ではテーブル、L3 ではページ
-const PTE_ATTR_NORMAL: u64 = 1 << 2; // MAIR attr1
-const PTE_USER: u64 = 1 << 6; // AP[1]: EL0 から触れる
-const PTE_RDONLY: u64 = 1 << 7; // AP[2]
-const PTE_SH_INNER: u64 = 3 << 8;
-const PTE_AF: u64 = 1 << 10;
-const PTE_NG: u64 = 1 << 11;
-const PTE_PXN: u64 = 1 << 53;
-const PTE_UXN: u64 = 1 << 54;
-const PTE_COW: u64 = 1 << 55;
-const PTE_PROTNONE: u64 = 1 << 56;
-const PTE_SWAP: u64 = 1 << 57;
-const PTE_ADDR: u64 = 0x0000_ffff_ffff_f000;
-
-pub const MAXVA: usize = 1 << 39;
+use crate::arch::paging::*;
+pub use crate::arch::paging::MAXVA;
 
 pub const PROT_READ: u8 = 1;
 pub const PROT_WRITE: u8 = 2;
@@ -2008,42 +1994,6 @@ fn slot_of(e: u64) -> Slot {
     (e & PTE_ADDR) >> 12
 }
 
-/// カーネルが書いたところを命令として実行できるように: データキャッシュを PoU まで書き出し、
-/// 命令キャッシュを (すべての CPU で) 消す。QEMU の TCG では要らないが、本物の CPU (HVF) では要る
-// [lockless]
-pub fn sync_icache(kva: usize, len: usize) {
-    let ctr: u64;
-    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr) };
-    // CTR_EL0: IDC (bit 28) ならデータキャッシュを PoU まで書き出さなくてよい、DIC (bit 29) なら命令キャッシュを
-    // 消さなくてよい (Apple の CPU など)。L1Ip (bit 15:14) が PIPT (0b11) なら、そのアドレスの分だけ消せば
-    // (ic ivau) ほかの写しにも効く。それ以外 (VIPT など) は、いままでどおり全部 (ic ialluis)。
-    // ic ialluis は QEMU の TCG ではすべての CPU の訳した命令を捨てるので、ページごとにすると重い
-    // (キャッシュにないファイルを読むと 1 ページに 1 回)
-    if ctr & (1 << 28) == 0 {
-        let line = 4usize << ((ctr >> 16) & 0xf);
-        let mut a = kva & !(line - 1);
-        while a < kva + len {
-            unsafe { core::arch::asm!("dc cvau, {}", in(reg) a) };
-            a += line;
-        }
-    }
-    unsafe { core::arch::asm!("dsb ish") };
-    if ctr & (1 << 29) == 0 {
-        if (ctr >> 14) & 3 == 3 {
-            let line = 4usize << (ctr & 0xf);
-            let mut a = kva & !(line - 1);
-            while a < kva + len {
-                unsafe { core::arch::asm!("ic ivau, {}", in(reg) a) };
-                a += line;
-            }
-            unsafe { core::arch::asm!("dsb ish") };
-        } else {
-            unsafe { core::arch::asm!("ic ialluis", "dsb ish") };
-        }
-    }
-    unsafe { core::arch::asm!("isb") };
-}
-
 // [lockless]
 fn page_of(e: u64) -> *mut u8 {
     table_at(e) as *mut u8
@@ -2055,25 +2005,6 @@ fn page_of(e: u64) -> *mut u8 {
 // [lockless]
 fn ro(prot: u8) -> u8 {
     (if prot & PROT_WRITE != 0 { prot | PROT_READ } else { prot }) & !PROT_WRITE
-}
-
-/// pa のページを prot で。cow なら書けるはずでも読み取り専用にして印をつける
-// [lockless]
-fn make_pte(pa: u64, prot: u8, cow: bool) -> u64 {
-    if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
-        return pa | PTE_PROTNONE;
-    }
-    let mut b = pa | PTE_VALID | PTE_TABLE | PTE_ATTR_NORMAL | PTE_SH_INNER | PTE_AF | PTE_NG | PTE_USER | PTE_PXN;
-    if prot & PROT_WRITE == 0 || cow {
-        b |= PTE_RDONLY;
-    }
-    if cow && prot & PROT_WRITE != 0 {
-        b |= PTE_COW;
-    }
-    if prot & PROT_EXEC == 0 {
-        b |= PTE_UXN;
-    }
-    b
 }
 
 /// 共有のぐあいを見て PTE を作りなおす (private で他と共有していれば COW)
@@ -2105,19 +2036,6 @@ fn around(start: usize, end: usize, fend: usize, page_va: usize) -> (usize, usiz
     (lo, hi)
 }
 
-// TLB はすべての CPU に (inner shareable) 消す: 同じアドレス空間のスレッドがほかの CPU で動いているかも
-// [lockless]
-fn flush_va(va: usize) {
-    unsafe {
-        core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) as u64);
-    }
-}
-
-// [lockless]
-fn flush_all() {
-    unsafe { core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb") };
-}
-
 /// すべての CPU に 1 ページずつ消させるのは、これより多くのページまで (TLBI_BATCH。calibrate_tlbi が決める)
 static TLBI_BATCH: AtomicUsize = AtomicUsize::new(64);
 
@@ -2129,7 +2047,7 @@ pub fn calibrate_tlbi() {
     const N: u64 = 8;
     let t0 = crate::timer::uptime_ns();
     for _ in 0..N {
-        unsafe { core::arch::asm!("dsb ishst", "tlbi vaae1is, xzr", "dsb ish") };
+        tlb_probe();
     }
     let each = crate::timer::uptime_ns().saturating_sub(t0) / N;
     let batch = if each > 5_000 { 1 } else { 64 };
@@ -2145,11 +2063,7 @@ fn flush_pages(vas: &[usize]) {
         return;
     }
     if vas.len() <= TLBI_BATCH.load(Ordering::Relaxed) {
-        unsafe { core::arch::asm!("dsb ishst") };
-        for &va in vas {
-            unsafe { core::arch::asm!("tlbi vaae1is, {}", in(reg) (va >> 12) as u64) };
-        }
-        unsafe { core::arch::asm!("dsb ish", "isb") };
+        flush_list(vas);
     } else {
         flush_all();
     }
@@ -2175,7 +2089,7 @@ fn local_ok(root: usize) -> bool {
 // [lockless]
 fn flush_va_in(root: usize, va: usize) {
     if local_ok(root) {
-        unsafe { core::arch::asm!("dsb nshst", "tlbi vaae1, {}", "dsb nsh", "isb", in(reg) (va >> 12) as u64) };
+        flush_va_local(va);
     } else {
         flush_va(va);
     }
@@ -2186,7 +2100,7 @@ fn flush_va_in(root: usize, va: usize) {
 /// TCG では …is がすべての CPU を止めるので、スレッドのあるプロセス (Firefox) でページごとに消すと重い
 fn flush_changed(root: usize, va: usize, old: u64) {
     if old & PTE_VALID == 0 || old & PTE_AF == 0 {
-        unsafe { core::arch::asm!("dsb ishst", "isb") };
+        pte_new();
     } else {
         flush_va_in(root, va);
     }
@@ -2210,20 +2124,16 @@ fn flush_pages_in(root: usize, vas: &[usize]) {
         return flush_pages(vas);
     }
     if vas.len() <= 64 {
-        unsafe { core::arch::asm!("dsb nshst") };
-        for &va in vas {
-            unsafe { core::arch::asm!("tlbi vaae1, {}", in(reg) (va >> 12) as u64) };
-        }
-        unsafe { core::arch::asm!("dsb nsh", "isb") };
+        flush_list_local(vas);
     } else {
-        unsafe { core::arch::asm!("dsb nshst", "tlbi vmalle1", "dsb nsh", "isb") };
+        flush_all_local();
     }
 }
 
 // [lockless]
 fn flush_all_in(root: usize) {
     if local_ok(root) {
-        unsafe { core::arch::asm!("dsb nshst", "tlbi vmalle1", "dsb nsh", "isb") };
+        flush_all_local();
     } else {
         flush_all();
     }
@@ -2237,16 +2147,7 @@ static EMPTY_L1: Empty = Empty([0; 512]);
 /// この CPU の TTBR0 からプロセスのページ表を外す
 pub fn deactivate() {
     ACTIVE_ROOT[crate::smp::id()].store(0, Ordering::Relaxed);
-    unsafe {
-        core::arch::asm!(
-            "msr ttbr0_el1, {}",
-            "isb",
-            "tlbi vmalle1",
-            "dsb ish",
-            "isb",
-            in(reg) v2p(&raw const EMPTY_L1 as usize),
-        );
-    }
+    set_user_root(v2p(&raw const EMPTY_L1 as usize));
 }
 
 impl PageTable {
@@ -2308,7 +2209,7 @@ impl PageTable {
                 crate::memcg::charge(next as *mut u8, crate::memcg::PGTABLE, crate::memcg::Limit::None);
                 // 0 にした中身が見えてから、ほかの CPU (copy_out_nofault) にたどらせる
                 crate::arch::smp_wmb();
-                unsafe { *pte = v2p(next as usize) as u64 | PTE_VALID | PTE_TABLE };
+                unsafe { *pte = table_pte(v2p(next as usize)) };
                 table = next;
             }
         }
@@ -2332,7 +2233,7 @@ impl PageTable {
                 let next = kalloc::alloc()?;
                 crate::memcg::charge(next, crate::memcg::PGTABLE, crate::memcg::Limit::None);
                 crate::arch::smp_wmb();
-                let new = v2p(next as usize) as u64 | PTE_VALID | PTE_TABLE;
+                let new = table_pte(v2p(next as usize));
                 match slot.compare_exchange(e, new, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => {
                         TABLES.fetch_add(1, Ordering::Relaxed);
@@ -3952,7 +3853,7 @@ impl PageTable {
             self.map_around_fast(start, v, page_va, pte);
         }
         if e & PTE_VALID == 0 || e & PTE_AF == 0 {
-            unsafe { core::arch::asm!("dsb ishst", "isb") };
+            pte_new();
         } else {
             flush_va_unlocked(self.root_pa(), page_va);
         }
@@ -4769,16 +4670,7 @@ impl PageTable {
 
     pub fn activate(&self) {
         ACTIVE_ROOT[crate::smp::id()].store(self.root_pa(), Ordering::Relaxed);
-        unsafe {
-            core::arch::asm!(
-                "msr ttbr0_el1, {}",
-                "isb",
-                "tlbi vmalle1",
-                "dsb ish",
-                "isb",
-                in(reg) self.root_pa(),
-            );
-        }
+        set_user_root(self.root_pa());
         // ほかのアドレス空間へ: Spectre v2 のファームウェアの手当て (Linux の switch_mm の arm64_apply_bp_hardening)
         crate::cpuvuln::bp_harden();
     }

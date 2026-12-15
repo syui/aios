@@ -33,8 +33,8 @@ const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const ETXTBSY: i64 = 26;
 // arm64 の値 (x86 とは違う)
-const O_DIRECTORY: u64 = 0o40000;
-const O_NOFOLLOW: u64 = 0o100000;
+const O_DIRECTORY: u64 = crate::arch::abi::O_DIRECTORY as u64;
+const O_NOFOLLOW: u64 = crate::arch::abi::O_NOFOLLOW as u64;
 const O_CLOEXEC: u64 = 0o2000000;
 
 const F_DUPFD: u64 = 0;
@@ -1319,7 +1319,7 @@ fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
 }
 
 /// 大きなロックなしの open が開けるフラグ (O_RDONLY と、O_LARGEFILE、O_CLOEXEC、O_NOCTTY): file::fast_open
-const SIMPLE_OPEN: u64 = 0o400000 | O_CLOEXEC | 0o400;
+const SIMPLE_OPEN: u64 = crate::arch::abi::O_LARGEFILE as u64 | O_CLOEXEC | 0o400;
 
 /// O_CREAT で開くもの: あるもの (パス, inode) か、作るところ (親, 名前, パス)。Linux の open_last_lookups と同じく、
 /// 最後の名前がリンクなら (follow のとき) その中身をリンクのあるディレクトリからたどり、中身の最後の名前で
@@ -3022,7 +3022,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             // O_NOATIME をつけるのは持ち主か root だけ (EPERM)、O_DIRECT はふつうのファイルとパイプだけ (EINVAL。setfl)。
             // aios がえらんだちがい (setfl-sync): O_DSYNC と O_SYNC も変えられる (write_sync が見る)。POSIX ではファイルの状態の
             // フラグで F_SETFL で変えられるが、Linux は黙って無視する (F_GETFL にも出ず、同期したつもりの書きこみが同期しない)
-            const O_DIRECT: u32 = 0o200000;
+            use crate::arch::abi::O_DIRECT;
             const O_NOATIME: u32 = 0o1000000;
             const O_SYNC: u32 = 0o4010000;
             const MASK: u32 = file::O_APPEND | O_NONBLOCK | O_DIRECT | O_NOATIME | O_SYNC;

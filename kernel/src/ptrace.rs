@@ -42,12 +42,10 @@ const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
 const PTRACE_O_SUSPEND_SECCOMP: u64 = proc::PT_SUSPEND_SECCOMP as u64;
 /// 知っている PTRACE_O_* (Linux の PTRACE_O_MASK)
 const PTRACE_O_MASK: u64 = 0x0030_00ff;
-/// GETREGSET の NT_PRSTATUS (struct user_pt_regs: x0〜x30、sp、pc、pstate の 272 バイト)
+/// GETREGSET の NT_PRSTATUS (struct user_pt_regs) と NT_PRFPREG (struct user_fpsimd_state): 形は arch の regs.rs
 const NT_PRSTATUS: u64 = 1;
-const PRSTATUS_SIZE: usize = 34 * 8;
-/// NT_PRFPREG (struct user_fpsimd_state: v0〜v31、fpsr、fpcr、と 8 バイトの空き: 528 バイト)
 const NT_PRFPREG: u64 = 2;
-const FPREG_SIZE: usize = 32 * 16 + 16;
+use crate::arch::regs::{self, FPREG_SIZE, PRSTATUS_SIZE};
 /// NT_ARM_SYSTEM_CALL (いまのシステムコールの番号: 4 バイト)
 const NT_ARM_SYSTEM_CALL: u64 = 0x404;
 /// NT_ARM_HW_BREAK と NT_ARM_HW_WATCH (struct user_hwdebug_state: dbg_info、pad、16 の (addr、ctrl、pad): 264 バイト)
@@ -60,8 +58,7 @@ const HW_R: u8 = 1;
 const HW_W: u8 = 2;
 const HW_RW: u8 = 3;
 const HW_X: u8 = 4;
-/// AUDIT_ARCH_AARCH64 (PTRACE_GET_SYSCALL_INFO の arch)
-const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+use crate::syscall::AUDIT_ARCH;
 
 pub const SYSCALLS: &[u64] = {
     use crate::syscall::nr::*;
@@ -104,7 +101,7 @@ fn resume(t: &mut Proc, sig: usize, syscall: bool, step: bool) -> R {
         return Err(-EIO);
     }
     if step && !t.pt_step {
-        t.tf().spsr |= hwdebug::SPSR_SS;
+        crate::arch::regs::single_step(t.tf());
     }
     t.pt_step = step;
     t.pt_syscall = syscall;
@@ -298,21 +295,21 @@ fn syscall_info(t: &mut Proc, size: usize, data: usize) -> R {
     let tf: &TrapFrame = unsafe { &*t.pt_tf };
     let mut b = [0u8; 80];
     b[0] = t.pt_kind;
-    b[4..8].copy_from_slice(&AUDIT_ARCH_AARCH64.to_le_bytes());
-    b[8..16].copy_from_slice(&tf.elr.to_le_bytes());
-    b[16..24].copy_from_slice(&tf.sp_el0.to_le_bytes());
+    b[4..8].copy_from_slice(&AUDIT_ARCH.to_le_bytes());
+    b[8..16].copy_from_slice(&tf.pc().to_le_bytes());
+    b[16..24].copy_from_slice(&tf.sp().to_le_bytes());
     let n = match t.pt_kind {
         1 => {
-            b[24..32].copy_from_slice(&t.pt_scno.unwrap_or(tf.x[8]).to_le_bytes());
+            b[24..32].copy_from_slice(&t.pt_scno.unwrap_or(tf.sysno()).to_le_bytes());
             // 引数の 1 つめは入口の x0 (orig_x0)
             b[32..40].copy_from_slice(&t.orig_x0.to_le_bytes());
             for i in 1..6 {
-                b[32 + i * 8..40 + i * 8].copy_from_slice(&tf.x[i].to_le_bytes());
+                b[32 + i * 8..40 + i * 8].copy_from_slice(&tf.arg(i).to_le_bytes());
             }
             80
         }
         2 => {
-            let rval = tf.x[0] as i64;
+            let rval = tf.ret() as i64;
             b[24..32].copy_from_slice(&rval.to_le_bytes());
             b[32] = (-4095..0).contains(&rval) as u8;
             33
@@ -340,19 +337,10 @@ fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
     let len = (u64::from_le_bytes(v[8..].try_into().unwrap()) as usize).min(size);
     if note == NT_PRFPREG {
         // 止まっている tracee の浮動小数のレジスタは、切りかえたときに p.fp へ (proc の sched)
-        let mut b = [0u8; FPREG_SIZE];
-        for (i, q) in t.fp.q.iter().enumerate() {
-            b[i * 16..i * 16 + 16].copy_from_slice(&q.to_le_bytes());
-        }
-        b[512..516].copy_from_slice(&(t.fp.fpsr as u32).to_le_bytes());
-        b[516..520].copy_from_slice(&(t.fp.fpcr as u32).to_le_bytes());
+        let mut b = regs::fpregs(&t.fp);
         if set {
             proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
-            for i in 0..32 {
-                t.fp.q[i] = u128::from_le_bytes(b[i * 16..i * 16 + 16].try_into().unwrap());
-            }
-            t.fp.fpsr = u32::from_le_bytes(b[512..516].try_into().unwrap()) as u64;
-            t.fp.fpcr = u32::from_le_bytes(b[516..520].try_into().unwrap()) as u64;
+            regs::set_fpregs(&mut t.fp, &b);
         } else {
             proc::put_user(base, &b[..len])?;
         }
@@ -360,7 +348,7 @@ fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
     }
     if note == NT_ARM_SYSTEM_CALL {
         let tf: &TrapFrame = unsafe { &*t.pt_tf };
-        let mut b = (t.pt_scno.unwrap_or(tf.x[8]) as i32).to_le_bytes();
+        let mut b = (t.pt_scno.unwrap_or(tf.sysno()) as i32).to_le_bytes();
         if set {
             proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
             t.pt_scno = Some(i32::from_le_bytes(b) as i64 as u64);
@@ -371,25 +359,10 @@ fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
     }
     // 止まっているあいだだけ (traced で確かめた)。tracee のカーネルのスタックの上のレジスタ
     let tf: &mut TrapFrame = unsafe { &mut *t.pt_tf };
-    let mut b = [0u8; PRSTATUS_SIZE];
-    for (i, r) in tf.x.iter().enumerate() {
-        b[i * 8..i * 8 + 8].copy_from_slice(&r.to_le_bytes());
-    }
-    b[248..256].copy_from_slice(&tf.sp_el0.to_le_bytes());
-    b[256..264].copy_from_slice(&tf.elr.to_le_bytes());
-    b[264..272].copy_from_slice(&tf.spsr.to_le_bytes());
+    let mut b = regs::prstatus(tf);
     if set {
         proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
-        let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
-        for i in 0..31 {
-            tf.x[i] = w(i);
-        }
-        tf.sp_el0 = w(31);
-        tf.elr = w(32);
-        // pstate は EL0 の印だけ (NZCV など)。モードは変えさせない (Linux の valid_user_regs)。SS は 1 命令ずつかで決める
-        // (Linux の user_regs_reset_single_step)
-        let ss = if t.pt_step { hwdebug::SPSR_SS } else { 0 };
-        tf.spsr = (tf.spsr & !(0xf000_0000 | hwdebug::SPSR_SS)) | (w(33) & 0xf000_0000) | ss;
+        regs::set_prstatus(tf, &b, t.pt_step);
     } else {
         proc::put_user(base, &b[..len])?;
     }

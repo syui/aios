@@ -11,7 +11,7 @@
 // (Linux も受け手がなければそう)
 use crate::cred::Cred;
 use crate::proc;
-use crate::syscall::AUDIT_ARCH_AARCH64;
+use crate::syscall::AUDIT_ARCH;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -565,7 +565,7 @@ pub fn check(s: &State, nr: u64, args: &[u64; 6], pc: u64) -> Verdict {
     }
     let mut d = [0u8; DATA_LEN as usize];
     d[0..4].copy_from_slice(&(nr as u32).to_le_bytes());
-    d[4..8].copy_from_slice(&AUDIT_ARCH_AARCH64.to_le_bytes());
+    d[4..8].copy_from_slice(&AUDIT_ARCH.to_le_bytes());
     d[8..16].copy_from_slice(&pc.to_le_bytes());
     for (i, v) in args.iter().enumerate() {
         d[16 + i * 8..24 + i * 8].copy_from_slice(&v.to_le_bytes());

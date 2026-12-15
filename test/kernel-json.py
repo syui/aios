@@ -75,6 +75,16 @@ for s in sources:
         elif s not in quirks[q]:
             err("%s: [quirk %s], but %s is not in its src" % (s, q, s))
 
+# CPU の種類ごとに書くものは src/arch の中だけ: ほかのファイルは、CPU の命令 (asm!、core::arch) も、その種類だけのレジスタ
+# (TrapFrame の x と elr など) もじかに書かない (arch/mod.rs の名前で呼ぶ。ほかの種類の CPU で動かせるように)
+for s in sources:
+    if s.startswith("src/arch/"):
+        continue
+    for i, l in enumerate(text[s].split("\n")):
+        m = re.search(r"\b(asm!|naked_asm!|core::arch::|target_arch|tf(\(\))?\.(x\[|elr\b|spsr\b|sp_el0\b))", l.split("//")[0])
+        if m:
+            err("%s:%d: %s belongs in src/arch (the CPU-specific part)" % (s, i + 1, m.group(1)))
+
 # 切れるもの (起動の引数 aios.off=): src/parts.rs の NAMES が kernel.json の off のあるものと同じで、Part がその順か
 parts_rs = text.get("src/parts.rs", "")
 m = re.search(r"const NAMES: \[&str; \d+\] = \[(.*?)\];", parts_rs, re.S)

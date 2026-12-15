@@ -346,11 +346,11 @@ const PSR_SSBS: u64 = 1 << 12;
 
 /// ユーザーに戻るときの PSTATE.SSBS をスレッドの印から (Linux の spectre_v4_enable_task_mitigation。いつも
 /// 「prctl で」の決まりなので、CPU に SSBS がなくても印のとおりにビットを置く: Linux と同じ)
-pub fn task_spsr(spsr: &mut u64, ssb: u8) {
+pub fn task_spsr(tf: &mut crate::trap::TrapFrame, ssb: u8) {
     if ssb & SSB_DISABLE != 0 {
-        *spsr &= !PSR_SSBS;
+        tf.spsr &= !PSR_SSBS;
     } else {
-        *spsr |= PSR_SSBS;
+        tf.spsr |= PSR_SSBS;
     }
 }
 

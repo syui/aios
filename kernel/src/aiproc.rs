@@ -348,8 +348,8 @@ pub fn ai_stack(tid: u32) -> Option<alloc::string::String> {
         return None;
     }
     let tf = p.tf_ref();
-    let (pc, sp) = (tf.elr, tf.sp_el0);
-    let x: alloc::vec::Vec<alloc::string::String> = (0..31).map(|i| alloc::format!("{}", tf.x[i])).collect();
+    let (pc, sp) = (tf.pc(), tf.sp());
+    let x: alloc::vec::Vec<alloc::string::String> = crate::arch::regs::general(tf).iter().map(|v| alloc::format!("{}", v)).collect();
     let pt = p.pt();
     let _h = pt.hold();
     let mut hex = alloc::string::String::new();
@@ -398,10 +398,10 @@ pub fn all_tids() -> alloc::vec::Vec<u32> {
 
 /// 眠っている p が待っているもの (JSON)
 fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
-    // futex: x0 がアドレス、x2 が待つ値
-    if p.last_sys.0 == 98 && p.chan != proc::poll_chan() {
+    // futex: 1 つめの引数がアドレス、3 つめが待つ値
+    if p.last_sys.0 == crate::syscall::nr::FUTEX && p.chan != proc::poll_chan() {
         let tf = p.tf_ref();
-        let (addr, val) = (tf.x[0], tf.x[2] as u32);
+        let (addr, val) = (tf.arg(0), tf.arg(2) as u32);
         let mut w = [0u8; 4];
         let pt = p.pt();
         let _h = pt.hold();
@@ -452,7 +452,7 @@ fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
                 }
             }
         }
-        return alloc::format!("{{\"poll\":[{}],\"epoll\":{}}}", fds.join(","), p.last_sys.0 == 22);
+        return alloc::format!("{{\"poll\":[{}],\"epoll\":{}}}", fds.join(","), p.last_sys.0 == crate::syscall::nr::EPOLL_PWAIT);
     }
     alloc::format!("{{\"chan\":{}}}", p.chan)
 }
@@ -462,14 +462,14 @@ fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
 pub fn raw_dump(tid: u32) {
     let Some(p) = proc::find_any(tid).filter(|p| p.mm.is_some()) else { return };
     let tf = p.tf_ref();
-    crate::println!("raw regs pc {:x} sp {:x}", tf.elr, tf.sp_el0);
-    for i in 0..31 {
-        crate::println!("raw x{} {:x}", i, tf.x[i]);
+    crate::println!("raw regs pc {:x} sp {:x}", tf.pc(), tf.sp());
+    for (i, v) in crate::arch::regs::general(tf).iter().enumerate() {
+        crate::println!("raw x{} {:x}", i, v);
     }
     let pt = p.pt();
     // ほかのプロセスの表を読む (大きなロックなしの mmap / munmap とすれちがう: vm::PageTable::hold)
     let _h = pt.hold();
-    let sp = tf.sp_el0 as usize;
+    let sp = tf.sp() as usize;
     let mut b = [0u8; 64];
     for off in (0..32 * 1024).step_by(64) {
         if pt.copy_in(&mut b, sp + off).is_none() {

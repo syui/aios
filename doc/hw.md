@@ -7,7 +7,7 @@ CPU のぜい弱性の手当て (Spectre、SSBS、KPTI)、GPU (DRM と virtio-gp
 
 プログラムは使える命令を AT_HWCAP と AT_HWCAP2 (getauxval) か /proc/cpuinfo の `Features` で知り、dotprod や fp16、i8mm を
 見て道を選ぶ (llama.cpp の ggml、zstd、dav1d など)。aios は Linux (cpufeature.c の arm64_elf_hwcaps) と同じ決まりで、cpuid
-のほかに ID レジスタから 42 の印を出す (kernel/src/exec.rs の CAPS。cpuinfo の名前と順も Linux と同じ)。
+のほかに ID レジスタから 42 の印を出す (kernel/src/arch/aarch64/cpufeat.rs の CAPS。cpuinfo の名前と順も Linux と同じ)。
 
 - カーネルが使わせていないもの (SVE と SME、MTE、BTI、ポインタ認証、GCS、MOPS、WFxT) と evtstrm は出さない。ssbs は出す
   (下の「CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)」)

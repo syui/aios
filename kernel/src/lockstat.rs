@@ -282,17 +282,13 @@ fn trap() {
     let n = 10_000u64;
     let cnt = crate::arch::counter_sync;
     let ns = |t: u64| t as f64 * 1e9 / crate::timer::freq() as f64 / n as f64;
-    let esr0 = trap::esr();
-    // trap_handler は svc を esr で見分ける
-    unsafe { core::arch::asm!("msr esr_el1, {}", in(reg) trap::EC_SVC64 << 26 | 1 << 25) };
+    let saved = trap::fake_syscall();
     let umask = crate::proc::current().files().umask;
     let mut tf = trap::TrapFrame::zeroed();
     let sys = |tf: &mut trap::TrapFrame, nr: u64| {
-        tf.x[8] = nr;
-        tf.x[0] = umask as u64;
+        tf.set_syscall(nr, umask as u64);
     };
-    const GETPPID: u64 = 173;
-    const UMASK: u64 = 166;
+    use crate::syscall::nr::{GETPPID, UMASK};
     let mut best = [f64::MAX; 6];
     for _ in 0..7 {
         let t0 = cnt();
@@ -310,13 +306,13 @@ fn trap() {
         let t0 = cnt();
         for _ in 0..n {
             sys(&mut tf, GETPPID);
-            trap::trap_handler(black_box(&mut tf), trap::EL0_SYNC);
+            trap::syscall_entry(black_box(&mut tf));
         }
         best[0] = best[0].min(ns(cnt() - t0));
         let t0 = cnt();
         for _ in 0..n {
             sys(&mut tf, UMASK);
-            trap::trap_handler(black_box(&mut tf), trap::EL0_SYNC);
+            trap::syscall_entry(black_box(&mut tf));
         }
         best[1] = best[1].min(ns(cnt() - t0));
         crate::smp::lock();
@@ -337,7 +333,7 @@ fn trap() {
         best[3] = best[3].min(ns(cnt() - t0));
     }
     crate::proc::current().files().umask = umask;
-    unsafe { core::arch::asm!("msr esr_el1, {}", in(reg) esr0) };
+    trap::fake_syscall_end(saved);
     crate::println!(
         "trapbench: getppid (fast) {:.1} ns, umask (BKL) {:.1} ns, dispatch {:.1} ns, exit {:.1} ns, mrs esr {:.1} ns, cpu id {:.1} ns (hold timed 1 in {})",
         best[0],

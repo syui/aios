@@ -226,7 +226,7 @@ const NO_CREATE: u32 = 1 << 10;
 const NO_POLL: u32 = 1 << 11;
 
 // open の印
-const O_LARGEFILE: u32 = 0o400000;
+const O_LARGEFILE: u32 = crate::arch::abi::O_LARGEFILE;
 const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
 const O_NOCTTY: u32 = 0o400;

@@ -1,4 +1,5 @@
 // 開いたファイル (fd の向こう側)
+use crate::arch::abi;
 use crate::tty::{self, TtyRef};
 use crate::memlayout::PGSIZE;
 use crate::vfs::{self, InodeRef, S_IFMT};
@@ -831,11 +832,11 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     if LEASES.load(Relaxed) != 0 {
         return None;
     }
-    const O_LARGEFILE: u64 = 0o400000;
+    const O_LARGEFILE: u64 = abi::O_LARGEFILE as u64;
     const O_CLOEXEC: u64 = 0o2000000;
-    const OPENAT: u64 = 56;
-    const O_DIRECTORY: u64 = 0o40000;
-    const O_NOFOLLOW: u64 = 0o100000;
+    const OPENAT: u64 = crate::syscall::nr::OPENAT;
+    const O_DIRECTORY: u64 = abi::O_DIRECTORY as u64;
+    const O_NOFOLLOW: u64 = abi::O_NOFOLLOW as u64;
     let acc = flags & O_ACCMODE as u64;
     let nofollow = flags & O_NOFOLLOW != 0;
     // O_DIRECTORY (opendir) は読むだけの口で、ディレクトリなら (ほかはふつうの道が EISDIR や ENOTDIR を)
@@ -1505,26 +1506,10 @@ impl Stat {
         ma << 20 | mi
     }
 
+
     // [lockless]
-    pub fn to_bytes(&self) -> [u8; 128] {
-        let mut b = [0u8; 128];
-        b[0..8].copy_from_slice(&self.dev.to_le_bytes());
-        b[8..16].copy_from_slice(&self.ino.to_le_bytes());
-        b[16..20].copy_from_slice(&self.mode.to_le_bytes());
-        b[20..24].copy_from_slice(&self.nlink.to_le_bytes());
-        // ユーザーの namespace の中なら、中の番号で見せる
-        b[24..28].copy_from_slice(&crate::ns::show_uid(self.uid).to_le_bytes());
-        b[28..32].copy_from_slice(&crate::ns::show_gid(self.gid).to_le_bytes());
-        b[32..40].copy_from_slice(&self.rdev.to_le_bytes());
-        b[48..56].copy_from_slice(&self.size.to_le_bytes());
-        b[56..60].copy_from_slice(&self.blksize.to_le_bytes()); // st_blksize
-        b[64..72].copy_from_slice(&self.blocks.to_le_bytes()); // st_blocks
-        let times = [(72, self.atime), (88, self.mtime), (104, self.ctime)];
-        for (off, ns) in times {
-            b[off..off + 8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
-            b[off + 8..off + 16].copy_from_slice(&(ns % 1_000_000_000).to_le_bytes());
-        }
-        b
+    pub fn to_bytes(&self) -> [u8; abi::STAT_SIZE] {
+        abi::stat_bytes(self)
     }
 
     /// struct statx (STATX_BASIC_STATS と、マウントの番号)
@@ -1746,9 +1731,7 @@ impl OpenFile {
     /// カーネルがいつも足す O_LARGEFILE を見せる (aios はしまわない: 棚の速い open が口をくらべるので)。O_PATH は O_PATH、
     /// O_DIRECTORY、O_NOFOLLOW だけ (Linux の O_PATH_FLAGS)
     pub fn linux_flags(&self) -> u32 {
-        const O_LARGEFILE: u32 = 0o400000;
-        const O_DIRECTORY: u32 = 0o40000;
-        const O_NOFOLLOW: u32 = 0o100000;
+        use abi::{O_DIRECTORY, O_LARGEFILE, O_NOFOLLOW};
         if self.flags & O_PATH != 0 {
             return self.flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW);
         }
@@ -2518,7 +2501,7 @@ pub fn fast_fcntl(me: &proc::Proc, fd: u64, cmd: u64, arg: u64) -> Option<i64> {
     const F_SETFD: u64 = 2;
     const F_GETFL: u64 = 3;
     const FD_CLOEXEC: u64 = 1;
-    const O_LARGEFILE: u32 = 0o400000;
+    use abi::O_LARGEFILE;
     if !matches!(cmd, F_GETFD | F_SETFD | F_GETFL) || crate::debug::FAIL_ON.load(core::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -2841,7 +2824,7 @@ pub fn fast_pread(me: &proc::Proc, fd: u64, va: usize, len: usize, off: i64) -> 
 pub fn fast_pwrite(me: &proc::Proc, fd: u64, va: usize, len: usize, off: i64) -> Option<i64> {
     const MAX: usize = 256 * 1024;
     const O_DSYNC: u32 = 0o10000;
-    const O_DIRECT: u32 = 0o200000;
+    use abi::O_DIRECT;
     if len == 0 || len > MAX || off < 0 || crate::debug::FAIL_ON.load(core::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -2885,7 +2868,7 @@ pub fn fast_pwrite(me: &proc::Proc, fd: u64, va: usize, len: usize, off: i64) ->
 pub fn fast_write_file(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Option<i64> {
     const FAST_WRITE_MAX: usize = 1024 * 1024;
     const O_DSYNC: u32 = 0o10000;
-    const O_DIRECT: u32 = 0o200000;
+    use abi::O_DIRECT;
     if len == 0
         || len > FAST_WRITE_MAX
         || crate::debug::FAIL_ON.load(core::sync::atomic::Ordering::Relaxed)

@@ -24,327 +24,12 @@ const EBADF: i64 = 9;
 const ENOSYS: i64 = 38;
 const EOPNOTSUPP: i64 = 95;
 
-// システムコールの番号 (nr::READ など) と名前 (name。/proc/bkl と strace で見せる)
-macro_rules! nrs {
-    ($($name:ident = $n:literal,)*) => {
-        pub mod nr {
-            $(pub const $name: u64 = $n;)*
-        }
-        /// 番号から名前 (大文字。知らない番号なら None)
-        pub fn name(n: u64) -> Option<&'static str> {
-            #[allow(unreachable_patterns)]
-            match n {
-                $($n => Some(stringify!($name)),)*
-                _ => None,
-            }
-        }
-        /// 名前 (大文字でも小文字でも) から番号 (fail.rs の ctl)
-        pub fn number(name: &str) -> Option<u64> {
-            $(if name.eq_ignore_ascii_case(stringify!($name)) { return Some($n); })*
-            None
-        }
-    };
-}
+// システムコールの番号 (nr::READ など) と名前 (name。/proc/bkl と strace で見せる)。表は CPU の種類ごと (arch の sysno.rs)
+pub use crate::arch::sysno::{name, nr, number};
 
-nrs! {
-    SETXATTR = 5,
-    LSETXATTR = 6,
-    FSETXATTR = 7,
-    GETXATTR = 8,
-    LGETXATTR = 9,
-    FGETXATTR = 10,
-    LISTXATTR = 11,
-    LLISTXATTR = 12,
-    FLISTXATTR = 13,
-    REMOVEXATTR = 14,
-    LREMOVEXATTR = 15,
-    FREMOVEXATTR = 16,
-    SETXATTRAT = 463,
-    GETXATTRAT = 464,
-    LISTXATTRAT = 465,
-    REMOVEXATTRAT = 466,
-    OPEN_TREE_ATTR = 467,
-    LISTNS = 470,
-    FCHROOT = 472,
-    PTRACE = 117,
-    FILE_GETATTR = 468,
-    FILE_SETATTR = 469,
-    MSEAL = 462,
-    PROCESS_MADVISE = 440,
-    SETNS = 268,
-    PROCESS_MRELEASE = 448,
-    FUTEX_WAKE2 = 454,
-    FUTEX_WAIT2 = 455,
-    FUTEX_REQUEUE2 = 456,
-    STATMOUNT = 457,
-    LISTMOUNT = 458,
-    GETCWD = 17,
-    FLOCK = 32,
-    MKNODAT = 33,
-    SWAPON = 224,
-    SWAPOFF = 225,
-    MKDIRAT = 34,
-    UNLINKAT = 35,
-    SYMLINKAT = 36,
-    LINKAT = 37,
-    RENAMEAT = 38,
-    STATFS = 43,
-    FSTATFS = 44,
-    TRUNCATE = 45,
-    FTRUNCATE = 46,
-    DUP = 23,
-    DUP3 = 24,
-    FCNTL = 25,
-    IOCTL = 29,
-    EVENTFD2 = 19,
-    TIMERFD_CREATE = 85,
-    TIMERFD_SETTIME = 86,
-    TIMERFD_GETTIME = 87,
-    INOTIFY_INIT1 = 26,
-    INOTIFY_ADD_WATCH = 27,
-    INOTIFY_RM_WATCH = 28,
-    FANOTIFY_INIT = 262,
-    FANOTIFY_MARK = 263,
-    EPOLL_CREATE1 = 20,
-    EPOLL_CTL = 21,
-    EPOLL_PWAIT = 22,
-    EPOLL_PWAIT2 = 441,
-    FACCESSAT = 48,
-    CHDIR = 49,
-    FCHDIR = 50,
-    CHROOT = 51,
-    MOUNT = 40,
-    UMOUNT2 = 39,
-    PIVOT_ROOT = 41,
-    NAME_TO_HANDLE_AT = 264,
-    OPEN_TREE = 428,
-    MOVE_MOUNT = 429,
-    FSOPEN = 430,
-    FSCONFIG = 431,
-    FSMOUNT = 432,
-    FSPICK = 433,
-    MOUNT_SETATTR = 442,
-    OPEN_BY_HANDLE_AT = 265,
-    FCHMOD = 52,
-    FCHMODAT = 53,
-    FCHOWNAT = 54,
-    FCHOWN = 55,
-    OPENAT = 56,
-    CLOSE = 57,
-    PIPE2 = 59,
-    GETDENTS64 = 61,
-    LSEEK = 62,
-    READ = 63,
-    WRITE = 64,
-    READV = 65,
-    WRITEV = 66,
-    PREAD64 = 67,
-    PWRITE64 = 68,
-    PREADV = 69,
-    PWRITEV = 70,
-    SENDFILE = 71,
-    PSELECT6 = 72,
-    PPOLL = 73,
-    SIGNALFD4 = 74,
-    VMSPLICE = 75,
-    SPLICE = 76,
-    TEE = 77,
-    READLINKAT = 78,
-    NEWFSTATAT = 79,
-    FSTAT = 80,
-    SYNC = 81,
-    FSYNC = 82,
-    FDATASYNC = 83,
-    SYNC_FILE_RANGE = 84,
-    SYNCFS = 267,
-    UTIMENSAT = 88,
-    EXIT = 93,
-    EXIT_GROUP = 94,
-    SET_TID_ADDRESS = 96,
-    FUTEX = 98,
-    SET_ROBUST_LIST = 99,
-    GET_ROBUST_LIST = 100,
-    FUTEX_WAITV = 449,
-    NANOSLEEP = 101,
-    GETITIMER = 102,
-    SETITIMER = 103,
-    TIMER_CREATE = 107,
-    TIMER_GETTIME = 108,
-    TIMER_GETOVERRUN = 109,
-    TIMER_SETTIME = 110,
-    TIMER_DELETE = 111,
-    CLOCK_GETTIME = 113,
-    CLOCK_GETRES = 114,
-    CLOCK_NANOSLEEP = 115,
-    SCHED_SETPARAM = 118,
-    SCHED_SETSCHEDULER = 119,
-    SCHED_GETSCHEDULER = 120,
-    SCHED_GETPARAM = 121,
-    SCHED_SETAFFINITY = 122,
-    SCHED_GETAFFINITY = 123,
-    SCHED_YIELD = 124,
-    SCHED_GET_PRIORITY_MAX = 125,
-    SCHED_GET_PRIORITY_MIN = 126,
-    KILL = 129,
-    TKILL = 130,
-    TGKILL = 131,
-    RT_SIGSUSPEND = 133,
-    SIGALTSTACK = 132,
-    RT_SIGACTION = 134,
-    RT_SIGPROCMASK = 135,
-    RT_SIGPENDING = 136,
-    RT_SIGTIMEDWAIT = 137,
-    RT_SIGQUEUEINFO = 138,
-    RT_SIGRETURN = 139,
-    REBOOT = 142,
-    SETREGID = 143,
-    SETGID = 144,
-    SETREUID = 145,
-    SETUID = 146,
-    SETRESUID = 147,
-    GETRESUID = 148,
-    SETRESGID = 149,
-    GETRESGID = 150,
-    SETFSUID = 151,
-    SETFSGID = 152,
-    GETGROUPS = 158,
-    SETGROUPS = 159,
-    SETPGID = 154,
-    PRCTL = 167,
-    CAPGET = 90,
-    CAPSET = 91,
-    IO_URING_SETUP = 425,
-    IO_URING_ENTER = 426,
-    IO_URING_REGISTER = 427,
-    GETPGID = 155,
-    GETSID = 156,
-    SETSID = 157,
-    UNAME = 160,
-    SETHOSTNAME = 161,
-    SETDOMAINNAME = 162,
-    GETCPU = 168,
-    SCHED_RR_GET_INTERVAL = 127,
-    RESTART_SYSCALL = 128,
-    VHANGUP = 58,
-    MLOCK = 228,
-    MUNLOCK = 229,
-    MLOCKALL = 230,
-    MUNLOCKALL = 231,
-    MLOCK2 = 284,
-    UNSHARE = 97,
-    GETRLIMIT = 163,
-    SETRLIMIT = 164,
-    PERSONALITY = 92,
-    UMASK = 166,
-    GETTIMEOFDAY = 169,
-    GETPID = 172,
-    GETPPID = 173,
-    GETUID = 174,
-    GETEUID = 175,
-    GETGID = 176,
-    GETEGID = 177,
-    GETTID = 178,
-    SYSINFO = 179,
-    SOCKET = 198,
-    SOCKETPAIR = 199,
-    BIND = 200,
-    LISTEN = 201,
-    ACCEPT = 202,
-    CONNECT = 203,
-    GETSOCKNAME = 204,
-    GETPEERNAME = 205,
-    SENDTO = 206,
-    RECVFROM = 207,
-    SETSOCKOPT = 208,
-    GETSOCKOPT = 209,
-    SHUTDOWN = 210,
-    SENDMSG = 211,
-    RECVMSG = 212,
-    RECVMMSG = 243,
-    SENDMMSG = 269,
-    IOPRIO_SET = 30,
-    IOPRIO_GET = 31,
-    BRK = 214,
-    MUNMAP = 215,
-    MREMAP = 216,
-    CLONE = 220,
-    CLONE3 = 435,
-    EXECVE = 221,
-    MMAP = 222,
-    FADVISE64 = 223,
-    READAHEAD = 213,
-    FALLOCATE = 47,
-    SETPRIORITY = 140,
-    GETPRIORITY = 141,
-    SCHED_SETATTR = 274,
-    CLOCK_SETTIME = 112,
-    SYSLOG = 116,
-    SETTIMEOFDAY = 170,
-    ADJTIMEX = 171,
-    CLOCK_ADJTIME = 266,
-    SCHED_GETATTR = 275,
-    MPROTECT = 226,
-    MSYNC = 227,
-    MINCORE = 232,
-    MADVISE = 233,
-    REMAP_FILE_PAGES = 234,
-    // NUMA (メモリをどのノードに置くか)。aios はノードが 1 つなので、Linux の NUMA なしと同じく何もせず成功
-    MBIND = 235,
-    GET_MEMPOLICY = 236,
-    SET_MEMPOLICY = 237,
-    RT_TGSIGQUEUEINFO = 240,
-    PERF_EVENT_OPEN = 241,
-    // System V の共有メモリ (shm.rs)
-    MSGGET = 186,
-    MSGCTL = 187,
-    MSGRCV = 188,
-    MSGSND = 189,
-    SEMGET = 190,
-    SEMCTL = 191,
-    SEMTIMEDOP = 192,
-    SEMOP = 193,
-    SHMGET = 194,
-    SHMCTL = 195,
-    SHMAT = 196,
-    SHMDT = 197,
-    ACCEPT4 = 242,
-    WAIT4 = 260,
-    WAITID = 95,
-    GETRUSAGE = 165,
-    TIMES = 153,
-    PIDFD_SEND_SIGNAL = 424,
-    PIDFD_OPEN = 434,
-    PIDFD_GETFD = 438,
-    LANDLOCK_CREATE_RULESET = 444,
-    SECCOMP = 277,
-    LANDLOCK_ADD_RULE = 445,
-    LANDLOCK_RESTRICT_SELF = 446,
-    PRLIMIT64 = 261,
-    INIT_MODULE = 105,
-    DELETE_MODULE = 106,
-    KCMP = 272,
-    FINIT_MODULE = 273,
-    RENAMEAT2 = 276,
-    COPY_FILE_RANGE = 285,
-    PREADV2 = 286,
-    PWRITEV2 = 287,
-    STATX = 291,
-    GETRANDOM = 278,
-    MEMFD_CREATE = 279,
-    MEMBARRIER = 283,
-    RSEQ = 293,
-    EXECVEAT = 281,
-    CLOSE_RANGE = 436,
-    OPENAT2 = 437,
-    FACCESSAT2 = 439,
-    FCHMODAT2 = 452,
-    LSM_GET_SELF_ATTR = 459,
-    LSM_SET_SELF_ATTR = 460,
-    LSM_LIST_MODULES = 461,
-}
 
 /// システムコールのアーキテクチャ (Linux の syscall_get_arch: seccomp_data の arch、SIGSYS の si_arch、audit の記録の arch=)
-pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+pub use crate::arch::abi::AUDIT_ARCH;
 
 /// 1 つめの引数が fd のシステムコールで、/proc/bkl がその fd の開いたものの種類 (file::CLASSES) ごとに分けて数えるもの
 /// (read がパイプか、ソケットか、ファイルかで、ロックを分ける場所がちがう)
@@ -441,9 +126,9 @@ fn pos_guard(nr: u64, a: &[u64; 6]) -> [Option<crate::file::PosSlow>; 2] {
 
 pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     use nr::*;
-    // 引数は 6 つ (x0〜x5)。tf.x を 31 ぜんぶ写すと、それだけでシステムコールごとに 248 バイト
-    let mut a = [tf.x[0], tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5]];
-    let mut nr = tf.x[8];
+    // 引数は 6 つ (x0〜x5)。TrapFrame をぜんぶ写すと、それだけでシステムコールごとに 248 バイト
+    let mut a = tf.args();
+    let mut nr = tf.sysno();
     crate::debug::trace_sys_enter(nr, a[0]);
     let p = proc::current();
     p.orig_x0 = a[0];
@@ -461,7 +146,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     // いれば見ない (CRIU が restore するあいだ)
     if let Some(s) = p.cred.seccomp.clone().filter(|_| !p.seccomp_suspended()) {
         let args = [a[0], a[1], a[2], a[3], a[4], a[5]];
-        let mut permit = crate::security::seccomp_permit_syscall(&s, nr, &args, tf.elr);
+        let mut permit = crate::security::seccomp_permit_syscall(&s, nr, &args, tf.pc());
         // SECCOMP_RET_TRACE (Linux の __seccomp_filter): PTRACE_O_TRACESECCOMP の tracer がいなければ ENOSYS。いれば
         // PTRACE_EVENT_SECCOMP で止まって見せ、tracer が番号を -1 にしたら呼ばない (x0 は tracer が書いたもの)。番号や
         // 引数を変えたかもしれないので、もう一度フィルタに (こんどの TRACE は通す)
@@ -477,11 +162,11 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
                     nr = n;
                 }
                 if nr as i32 == -1 {
-                    crate::debug::trace_sys_exit(nr, tf.x[0] as i64);
+                    crate::debug::trace_sys_exit(nr, tf.ret() as i64);
                     return None;
                 }
-                a = [tf.x[0], tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5]];
-                permit = match crate::security::seccomp_permit_syscall(&s, nr, &a, tf.elr) {
+                a = tf.args();
+                permit = match crate::security::seccomp_permit_syscall(&s, nr, &a, tf.pc()) {
                     crate::security::Permit::Trace(_) => crate::security::Permit::Allow,
                     v => v,
                 };
@@ -491,7 +176,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             crate::security::Permit::Allow => {}
             crate::security::Permit::Trace(_) => unreachable!(),
             crate::security::Permit::Errno(e) => {
-                tf.x[0] = e as u64;
+                tf.set_ret(e as u64);
                 crate::debug::trace_sys_exit(nr, e);
                 crate::debug::strace(nr, &a, Err(e));
                 crate::why::note(crate::why::Code::Seccomp, e, 0);
@@ -499,8 +184,8 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
                 return None;
             }
             crate::security::Permit::Trap(errno) => {
-                signal::force_sigsys(nr, tf.elr, errno);
-                tf.x[0] = (-ENOSYS) as u64;
+                signal::force_sigsys(nr, tf.pc(), errno);
+                tf.set_ret((-ENOSYS) as u64);
                 crate::debug::trace_sys_exit(nr, -ENOSYS);
                 return None;
             }
@@ -510,7 +195,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             }
             // user notification: listener が答えた値で返す (CONTINUE ならそのままシステムコールを: Allow)
             crate::security::Permit::Return(v) => {
-                tf.x[0] = v as u64;
+                tf.set_ret(v as u64);
                 crate::debug::trace_sys_exit(nr, v);
                 crate::debug::strace(nr, &a, if v < 0 && v > -4096 { Err(v) } else { Ok(v) });
                 return None;
@@ -518,7 +203,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             // listener を待つあいだにシグナルで割りこまれた: Linux の ERESTARTSYS (RESTART_BEFORE_RECV で受ける前なら
             // ERESTARTNOINTR)
             crate::security::Permit::Interrupted { always } => {
-                tf.x[0] = (-EINTR_) as u64;
+                tf.set_ret((-EINTR_) as u64);
                 crate::debug::trace_sys_exit(nr, -EINTR_);
                 return Some(Restart { restartable: true, sa: true, always, at: 0 });
             }
@@ -528,7 +213,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     if let Some(p) = part_of(nr)
         && crate::parts::off(p)
     {
-        tf.x[0] = (-ENOSYS) as u64;
+        tf.set_ret((-ENOSYS) as u64);
         crate::debug::trace_sys_exit(nr, -ENOSYS);
         crate::debug::strace(nr, &a, Err(-ENOSYS));
         crate::why::note(crate::why::Code::PartOff, -ENOSYS, 0);
@@ -537,7 +222,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     }
     // わざとしくじらせる (/proc/ai/ctl の fail。fail.rs): 決まりに合えば、動かさずにその errno
     if let Some(e) = crate::debug::should_fail_syscall(nr) {
-        tf.x[0] = (-e) as u64;
+        tf.set_ret((-e) as u64);
         crate::debug::trace_sys_exit(nr, -e);
         crate::debug::strace(nr, &a, Err(-e));
         crate::why::note(crate::why::Code::Injected, -e, 0);
@@ -554,7 +239,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     let plan = if p.audit.is_some() && !crate::security::audit_dummy_context() { crate::security::audit_names_pre(nr, &a) } else { None };
     // 開いたファイルの位置を使うもの (Linux の fdget_pos): 終わるまで、大きなロックなしの read などに位置を使わせない
     let _pos = pos_guard(nr, &a);
-    let r = match tf.x[8] {
+    let r = match tf.sysno() {
         GETCWD => sysfile::getcwd(a[0] as usize, a[1] as usize),
         CLOSE_RANGE => sysfile::close_range(a[0], a[1], a[2]),
         DUP => sysfile::dup(a[0]),
@@ -850,7 +535,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             }
         },
     };
-    tf.x[0] = r.unwrap_or_else(|e| e) as u64;
+    tf.set_ret(r.unwrap_or_else(|e| e) as u64);
     io_account(nr, r);
     crate::debug::trace_sys_exit(nr, r.unwrap_or_else(|e| e));
     if proc::current().audit.is_some() {
@@ -931,8 +616,8 @@ const CLOCK_REALTIME_COARSE: u64 = 5;
 pub fn fast(tf: &mut TrapFrame) -> bool {
     use nr::*;
     // すべてのシステムコールがまずここを通るので、写すのは引数 (x0〜x5) と番号だけ
-    let a = [tf.x[0], tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5]];
-    let nr = tf.x[8];
+    let a = tf.args();
+    let nr = tf.sysno();
     let p = proc::current();
     // seccomp がかかっていれば、フィルタを通すためにふつうの道へ。PID の namespace の中も (番号を読みかえる)
     // LSM のラベルのついたもの (AppArmor のプロファイル) も (決まりを見るのはふつうの道だけ)
@@ -1151,7 +836,7 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         },
         _ => return false,
     };
-    tf.x[0] = r as u64;
+    tf.set_ret(r as u64);
     io_account(nr, if r < 0 && r > -4096 { Err(r) } else { Ok(r) });
     // /proc/sysstat を読みはじめてから、速い道で終わったものだけ数える
     crate::debug::count_fast(nr);
@@ -1647,7 +1332,7 @@ fn sys_uname(buf: usize) -> R {
     let (hb, hl) = crate::ns::hostname();
     let release = crate::ns::release();
     let (db, dl) = crate::ns::domainname();
-    let fields: [&[u8]; 6] = [crate::ns::sysname().as_bytes(), &hb[..hl], release.as_bytes(), crate::ns::version().as_bytes(), b"aarch64", &db[..dl]];
+    let fields: [&[u8]; 6] = [crate::ns::sysname().as_bytes(), &hb[..hl], release.as_bytes(), crate::ns::version().as_bytes(), crate::arch::abi::MACHINE, &db[..dl]];
     let mut u = [0u8; FIELD * 6];
     for (i, f) in fields.iter().enumerate() {
         u[i * FIELD..i * FIELD + f.len()].copy_from_slice(f);
@@ -1993,7 +1678,7 @@ fn do_prlimit(t: &mut proc::Proc, resource: u32, new: Option<[u64; 2]>) -> Resul
 }
 
 /// personality (arm64_personality): 0xffffffff は読むだけ。PER_LINUX32 は CPU に 32 ビットの EL0 がなければ EINVAL
-/// (ID_AA64PFR0_EL1 の EL0 が 2: Linux の system_supports_32bit_el0。aios は 32 ビットのプログラムを動かさないが、印は
+/// (arch::has_32bit_user: Linux の system_supports_32bit_el0。aios は 32 ビットのプログラムを動かさないが、印は
 /// 覚える。uname は COMPAT のない Linux と同じく aarch64 のまま)。前の値を返す
 fn sys_personality(per: u32) -> R {
     const PER_LINUX32: u32 = 0x0008;
@@ -3316,14 +3001,12 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     const CMD_RESTART: u32 = 0x0123_4567;
     const CMD_HALT: u32 = 0xcdef_0123;
     const CMD_POWER_OFF: u32 = 0x4321_fedc;
-    const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
-    const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
     if magic1 != MAGIC1 || !MAGIC2.contains(&magic2) {
         return Err(crate::why::inval());
     }
-    let fid = match cmd {
-        CMD_POWER_OFF | CMD_HALT => PSCI_SYSTEM_OFF,
-        CMD_RESTART => PSCI_SYSTEM_RESET,
+    let off = match cmd {
+        CMD_POWER_OFF | CMD_HALT => true,
+        CMD_RESTART => false,
         _ => return Err(crate::why::inval()),
     };
     // 眠って書くあいだは、ほかの CPU が動く (終わりかけのプロセスが、閉じたファイルや消したが使っていたもの (orphan) を
@@ -3331,14 +3014,13 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     // 変わったものがなければすぐ終わる
     let _ = crate::vfs::sync_all_wait();
     crate::vfs::sync_all();
-    println!("aios: {}", if fid == PSCI_SYSTEM_OFF { "power off" } else { "restart" });
-    // PSCI の呼び方は DTB の /psci の method (DTB がなければ qemu virt の hvc)。無ければ止まるだけ
-    match crate::dtb::psci_method() {
-        Some("hvc") => unsafe { core::arch::asm!("hvc #0", in("x0") fid, options(nostack)) },
-        Some("smc") => unsafe { core::arch::asm!("smc #0", in("x0") fid, options(nostack)) },
-        _ => println!("aios: no PSCI; halted"),
+    println!("aios: {}", if off { "power off" } else { "restart" });
+    if off {
+        crate::arch::power::power_off();
+    } else {
+        crate::arch::power::restart();
     }
-    // PSCI が無ければ止まる
+    // 切れなければ止まる
     loop {
         crate::arch::wait_irq();
     }
@@ -3592,7 +3274,7 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
             }
             p.spec_ssb = crate::cpuvuln::prctl_set(arg as u64, arg3 as u64, p.spec_ssb)?;
             let ssb = p.spec_ssb;
-            crate::cpuvuln::task_spsr(&mut p.tf().spsr, ssb);
+            crate::cpuvuln::task_spsr(p.tf(), ssb);
         }
         // 知らないもの (手本の Linux の設定にないもの: SET_MM の中身、TID_ADDRESS、SET_VMA、MEMORY_MERGE、SVE など) は EINVAL
         _ => return Err(crate::why::inval()),

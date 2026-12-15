@@ -426,21 +426,9 @@ impl ProcInode {
             }
             Node::KernelCmdline => format!("{}\n", crate::dtb::bootargs().unwrap_or("")),
             Node::CpuInfo => {
-                let midr: u64;
-                unsafe { core::arch::asm!("mrs {}, midr_el1", out(reg) midr) };
                 let mut s = String::new();
-                let features = crate::exec::cpu_features();
                 for i in 0..crate::smp::online() {
-                    s += &format!(
-                        "processor\t: {}\nBogoMIPS\t: {}.00\nFeatures\t: {}\nCPU implementer\t: {:#04x}\nCPU architecture: 8\nCPU variant\t: {:#x}\nCPU part\t: {:#05x}\nCPU revision\t: {}\n\n",
-                        i,
-                        crate::timer::freq() * 2 / 1_000_000,
-                        features,
-                        (midr >> 24) & 0xff,
-                        (midr >> 20) & 0xf,
-                        (midr >> 4) & 0xfff,
-                        midr & 0xf
-                    );
+                    s += &crate::arch::cpufeat::cpuinfo(i);
                 }
                 s
             }
@@ -810,9 +798,9 @@ fn syscall_text(t: &mut Proc) -> String {
     let (nr, orig) = (t.sysno, t.orig_x0);
     let tf = t.tf_ref();
     if nr < 0 {
-        format!("{} {:#x} {:#x}\n", nr, tf.sp_el0, tf.elr)
+        format!("{} {:#x} {:#x}\n", nr, tf.sp(), tf.pc())
     } else {
-        format!("{} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}\n", nr, orig, tf.x[1], tf.x[2], tf.x[3], tf.x[4], tf.x[5], tf.sp_el0, tf.elr)
+        format!("{} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}\n", nr, orig, tf.arg(1), tf.arg(2), tf.arg(3), tf.arg(4), tf.arg(5), tf.sp(), tf.pc())
     }
 }
 
@@ -2166,7 +2154,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
             continue;
         }
         let tf = p.tf_ref();
-        let (pc, lr, fp, sp) = (tf.elr, tf.x[30], tf.x[29], tf.sp_el0);
+        let (pc, lr, fp, sp) = (tf.pc(), tf.lr(), tf.fp(), tf.sp());
         let n = p.comm.iter().position(|&c| c == 0).unwrap_or(16);
         let st = match p.state {
             State::Running => "run",
@@ -2186,12 +2174,12 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
             Some(alloc::format!("{}+{:#x}", f.rsplit('/').next().unwrap_or(&f), off))
         };
         // futex で待っているなら、そのアドレスと、待つときの値と、いまの値
-        if p.last_sys.0 == 98 && p.state == State::Sleeping {
+        if p.last_sys.0 == crate::syscall::nr::FUTEX && p.state == State::Sleeping {
             let mut w = [0u8; 4];
-            let now = pt.copy_in(&mut w, tf.x[0] as usize).map(|_| u32::from_le_bytes(w) as i64).unwrap_or(-1);
-            let _ = writeln!(out, "  futex {:#x} op {} val {} now {}", tf.x[0], tf.x[1], tf.x[2] as u32, now);
+            let now = pt.copy_in(&mut w, tf.arg(0) as usize).map(|_| u32::from_le_bytes(w) as i64).unwrap_or(-1);
+            let _ = writeln!(out, "  futex {:#x} op {} val {} now {}", tf.arg(0), tf.arg(1), tf.arg(2) as u32, now);
         }
-        for (what, va) in [("pc", pc), ("lr", lr)] {
+        for (what, va) in core::iter::once(("pc", pc)).chain(lr.map(|lr| ("lr", lr))) {
             let _ = writeln!(out, "  {} {:#x} {}", what, va, name(pt, va).unwrap_or_default());
         }
         // フレームポインタ: [fp] = 前の fp、[fp + 8] = 戻り先

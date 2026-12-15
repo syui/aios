@@ -7,6 +7,8 @@
 // もののまま渡せる。ランタイムの RAM は kalloc が使わない (kalloc::init)。
 // ファームウェアは同時に呼べないので 1 つのロックで (割り込みも止める)。FP/SIMD のレジスタ (ユーザーのもの) と
 // x18 (プラットフォームのレジスタ) は呼ぶ前と同じに戻す
+use crate::arch::efientry::efi_rt_call;
+use crate::arch::paging;
 use crate::efi;
 use crate::memlayout::{p2v, v2p};
 use crate::spinlock::SpinLock;
@@ -34,48 +36,11 @@ const RT_QUERY_VARIABLE_INFO: usize = 0x80;
 /// 表の頭の HeaderSize (QueryVariableInfo は UEFI 2.0 から: 表がそこまであるか)
 const RT_HDR_SIZE: usize = 12;
 
-// 1:1 の表の項目 (4 KiB のページ、39 ビット。MAIR の 0 は Device-nGnRnE、1 は通常のメモリ: boot.rs)
-const PTE_PAGE: u64 = 0b11;
-const PTE_NORMAL: u64 = 1 << 2;
-const PTE_SH_INNER: u64 = 3 << 8;
-const PTE_RDONLY: u64 = 1 << 7;
-const PTE_AF: u64 = 1 << 10;
-const PTE_NG: u64 = 1 << 11;
-const PTE_PXN: u64 = 1 << 53;
-const PTE_UXN: u64 = 1 << 54;
 const VA_BITS: u32 = 39;
 
 /// 1:1 の表 (L1) の物理アドレス。0 ならランタイムサービスはない
 static ROOT: crate::cell::Early<usize> = crate::cell::Early::new(0);
 static LOCK: SpinLock<()> = SpinLock::new(());
-
-unsafe extern "C" {
-    fn fp_save(st: *mut crate::proc::FpState);
-    fn fp_load(st: *const crate::proc::FpState);
-    fn efi_rt_call(f: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize;
-}
-
-core::arch::global_asm!(
-    r#"
-.section .text
-// efi_rt_call(f, a0, a1, a2, a3, a4): f(a0..a4) を呼ぶ。x18 はファームウェアが変えても戻す
-.global efi_rt_call
-efi_rt_call:
-    stp     x29, x30, [sp, #-32]!
-    mov     x29, sp
-    str     x18, [sp, #16]
-    mov     x9, x0
-    mov     x0, x1
-    mov     x1, x2
-    mov     x2, x3
-    mov     x3, x4
-    mov     x4, x5
-    blr     x9
-    ldr     x18, [sp, #16]
-    ldp     x29, x30, [sp], #32
-    ret
-"#
-);
 
 /// ランタイムサービスが使えるか
 pub fn available() -> bool {
@@ -114,14 +79,9 @@ pub fn init() {
         }
         // キャッシュできるもの (RAM) は通常のメモリで実行してよい (XP なら実行しない、RO なら書けない)。
         // ほか (フラッシュ、RTC などの MMIO) はデバイスで実行しない
-        let bits = if attr & efi::MEM_WB != 0 {
-            PTE_NORMAL | PTE_SH_INNER | if attr & efi::MEM_XP != 0 { PTE_PXN } else { 0 } | if attr & efi::MEM_RO != 0 { PTE_RDONLY } else { 0 }
-        } else {
-            PTE_PXN
-        };
         for i in 0..pages {
             let a = pa + i * 4096;
-            if map(root, a, a as u64 | PTE_PAGE | PTE_AF | PTE_NG | PTE_UXN | bits).is_none() {
+            if map(root, a, paging::firmware_pte(a, attr & efi::MEM_WB != 0, attr & efi::MEM_RO == 0, attr & efi::MEM_XP == 0)).is_none() {
                 crate::println!("efi: no memory for the runtime map");
                 return;
             }
@@ -135,11 +95,11 @@ fn map(root: *mut u64, va: usize, pte: u64) -> Option<()> {
     let mut t = root;
     for shift in [30, 21] {
         let e = unsafe { t.add((va >> shift) & 511) };
-        if unsafe { *e } & 1 == 0 {
+        if unsafe { *e } & paging::PTE_VALID == 0 {
             let p = crate::kalloc::alloc()?;
-            unsafe { *e = v2p(p as usize) as u64 | 0b11 };
+            unsafe { *e = paging::table_pte(v2p(p as usize)) };
         }
-        t = p2v((unsafe { *e } & 0x0000_ffff_ffff_f000) as usize) as *mut u64;
+        t = p2v((unsafe { *e } & paging::PTE_ADDR) as usize) as *mut u64;
     }
     unsafe { *t.add((va >> 12) & 511) = pte };
     Some(())
@@ -162,17 +122,12 @@ fn call(off: usize, a: [usize; 5]) -> Status {
         return UNSUPPORTED;
     }
     let _g = LOCK.lock();
-    let mut fp = crate::proc::FpState { q: [0; 32], fpcr: 0, fpsr: 0 };
-    let old: usize;
-    let r;
-    unsafe {
-        fp_save(&mut fp);
-        core::arch::asm!("mrs {}, ttbr0_el1", out(reg) old);
-        core::arch::asm!("msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb ish", "isb", in(reg) root);
-        r = efi_rt_call(f, a[0], a[1], a[2], a[3], a[4]);
-        core::arch::asm!("msr ttbr0_el1, {}", "isb", "tlbi vmalle1", "dsb ish", "isb", in(reg) old);
-        fp_load(&fp);
-    }
+    let fp = crate::proc::fp_snapshot();
+    let old = paging::user_root();
+    paging::set_user_root(root);
+    let r = unsafe { efi_rt_call(f, a[0], a[1], a[2], a[3], a[4]) };
+    paging::set_user_root(old);
+    crate::proc::fp_restore(&fp);
     r
 }
 

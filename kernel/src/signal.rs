@@ -1,4 +1,5 @@
 // シグナル: 送る、ためる、EL0 へ戻るときにハンドラを呼ぶ (Linux arm64 と同じ rt_sigframe)
+use crate::arch::sigframe;
 use crate::proc::{self, Proc, Shared};
 use crate::trap::TrapFrame;
 use alloc::vec::Vec;
@@ -518,7 +519,7 @@ pub fn signalfd_info(sig: i32, i: &SigInfo) -> [u8; 128] {
                 put(&mut b, 4, &i.timerid.to_le_bytes());
                 put(&mut b, 84, &i.status.to_le_bytes());
                 put(&mut b, 88, &i.addr.to_le_bytes());
-                put(&mut b, 96, &crate::syscall::AUDIT_ARCH_AARCH64.to_le_bytes());
+                put(&mut b, 96, &crate::syscall::AUDIT_ARCH.to_le_bytes());
             }
             SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP => put(&mut b, 72, &i.addr.to_le_bytes()),
             _ => {
@@ -698,16 +699,8 @@ pub struct Restart {
     pub at: u64,
 }
 
+/// siginfo_t の大きさ
 const FRAME_INFO: usize = 128;
-const UC_MCONTEXT: usize = 176;
-const MC_RESERVED: usize = 288;
-const RESERVED: usize = 4096;
-const FRAME: usize = FRAME_INFO + UC_MCONTEXT + MC_RESERVED + RESERVED + 16;
-/// シグナルを受けるのに要るスタック (auxv の AT_MINSIGSTKSZ: Linux の signal_minsigstksz と同じく、枠 + frame_record の
-/// 16 + そろえの 16)
-pub const MINSIGSTKSZ: usize = FRAME + 16 + 16;
-const FPSIMD_MAGIC: u32 = 0x4650_8001;
-const FPSIMD_SIZE: usize = 528;
 
 fn put(buf: &mut [u8], off: usize, v: &[u8]) {
     buf[off..off + v.len()].copy_from_slice(v);
@@ -744,7 +737,7 @@ fn siginfo_bytes(sig: i32, i: &SigInfo) -> [u8; FRAME_INFO] {
             put(&mut b, 4, &i.timerid.to_le_bytes());
             put(&mut b, 16, &i.addr.to_le_bytes());
             put(&mut b, 24, &i.status.to_le_bytes());
-            put(&mut b, 28, &crate::syscall::AUDIT_ARCH_AARCH64.to_le_bytes());
+            put(&mut b, 28, &crate::syscall::AUDIT_ARCH.to_le_bytes());
         }
         SIGCHLD => {
             put(&mut b, 16, &crate::ns::local_or_0(i.pid).to_le_bytes());
@@ -765,57 +758,19 @@ fn siginfo_bytes(sig: i32, i: &SigInfo) -> [u8; FRAME_INFO] {
     b
 }
 
-/// ハンドラのための rt_sigframe をユーザーのスタックに積み、レジスタを向ける
+/// ハンドラのための rt_sigframe (形は arch の sigframe.rs) をユーザーのスタックに積み、レジスタを向ける
 fn setup_frame(p: &mut Proc, tf: &mut TrapFrame, sig: i32, info: &SigInfo, a: &SigAction) -> Result<(), ()> {
-    let mut sp = tf.sp_el0;
+    let mut sp = tf.sp();
     if a.flags & SA_ONSTACK != 0 && p.altstack.flags & SS_DISABLE == 0 && !p.altstack.on(sp) {
         sp = p.altstack.sp + p.altstack.size;
     }
-    let sp = (sp - FRAME as u64) & !15;
-    let mut f = alloc::vec![0u8; FRAME];
-    f[..FRAME_INFO].copy_from_slice(&siginfo_bytes(sig, info));
-    let uc = FRAME_INFO;
-    // uc_stack
-    put(&mut f, uc + 16, &p.altstack.sp.to_le_bytes());
+    let sp = sigframe::place(sp);
     let ss_flags = if p.altstack.on(sp + 1) { SS_ONSTACK } else { p.altstack.flags };
-    put(&mut f, uc + 24, &ss_flags.to_le_bytes());
-    put(&mut f, uc + 32, &p.altstack.size.to_le_bytes());
-    let old_mask = p.saved_mask.take().unwrap_or(p.sig_mask);
-    put(&mut f, uc + 40, &old_mask.to_le_bytes());
-    // uc_mcontext
-    let mc = uc + UC_MCONTEXT;
-    put(&mut f, mc, &info.addr.to_le_bytes());
-    for (i, r) in tf.x.iter().enumerate() {
-        put(&mut f, mc + 8 + i * 8, &r.to_le_bytes());
-    }
-    put(&mut f, mc + 256, &tf.sp_el0.to_le_bytes());
-    put(&mut f, mc + 264, &tf.elr.to_le_bytes());
-    put(&mut f, mc + 272, &tf.spsr.to_le_bytes());
-    // __reserved: fpsimd_context と終わりの印
-    let r = mc + MC_RESERVED;
-    let fp = proc::fp_snapshot();
-    put(&mut f, r, &FPSIMD_MAGIC.to_le_bytes());
-    put(&mut f, r + 4, &(FPSIMD_SIZE as u32).to_le_bytes());
-    put(&mut f, r + 8, &(fp.fpsr as u32).to_le_bytes());
-    put(&mut f, r + 12, &(fp.fpcr as u32).to_le_bytes());
-    for (i, q) in fp.q.iter().enumerate() {
-        put(&mut f, r + 16 + i * 16, &q.to_le_bytes());
-    }
-    // frame record (fp, lr)
-    let rec = FRAME - 16;
-    put(&mut f, rec, &tf.x[29].to_le_bytes());
-    put(&mut f, rec + 8, &tf.x[30].to_le_bytes());
+    let uc = sigframe::Uc { stack: (p.altstack.sp, ss_flags, p.altstack.size), mask: p.saved_mask.take().unwrap_or(p.sig_mask), fault: info.addr };
+    let restorer = if a.flags & SA_RESTORER != 0 { Some(a.restorer) } else { None };
+    let f = sigframe::build(tf, &siginfo_bytes(sig, info), &uc, restorer);
     p.pt().copy_out(sp as usize, &f).ok_or(())?;
-
-    tf.x[0] = sig as u64;
-    tf.x[1] = sp;
-    tf.x[2] = sp + uc as u64;
-    tf.x[29] = sp + rec as u64;
-    // 戻り先: SA_RESTORER のもの (musl)、なければ vDSO の __kernel_rt_sigreturn (aarch64 の glibc。前は 0 で、
-    // ハンドラから戻ると番地 0 で SIGSEGV になった)
-    tf.x[30] = if a.flags & SA_RESTORER != 0 { a.restorer } else { crate::vdso::sigtramp().unwrap_or(0) };
-    tf.sp_el0 = sp;
-    tf.elr = a.handler;
+    sigframe::enter(tf, sp, sig, a.handler, restorer);
     let mut m = p.sig_mask | a.mask;
     if a.flags & SA_NODEFER == 0 {
         m |= bit(sig);
@@ -1145,8 +1100,7 @@ pub fn siginfo_of(sig: i32, info: &SigInfo) -> [u8; 128] {
 }
 
 fn restart(p: &Proc, tf: &mut TrapFrame) {
-    tf.elr -= 4;
-    tf.x[0] = p.orig_x0;
+    tf.restart_syscall(p.orig_x0);
 }
 
 // ---- システムコール ----
@@ -1286,40 +1240,19 @@ pub fn rt_sigtimedwait(set: usize, info: usize, timeout: usize) -> R {
 /// ハンドラから戻る: rt_sigframe の ucontext を戻す
 pub fn rt_sigreturn(tf: &mut TrapFrame) -> R {
     let p = proc::current();
-    let sp = tf.sp_el0 as usize;
-    let mut f = alloc::vec![0u8; FRAME - 16];
-    if p.pt().copy_in(&mut f, sp).is_none() {
+    let mut f = alloc::vec![0u8; sigframe::READ];
+    if p.pt().copy_in(&mut f, sigframe::at(tf)).is_none() {
         // die は戻らないので、先に片づける (残すともれる)
         drop(f);
         proc::die(SIGSEGV);
     }
-    let uc = FRAME_INFO;
-    let mc = uc + UC_MCONTEXT;
-    let u = |o: usize| u64::from_le_bytes(f[o..o + 8].try_into().unwrap());
-    p.sig_mask = u(uc + 40) & !UNBLOCKABLE;
-    for i in 0..31 {
-        tf.x[i] = u(mc + 8 + i * 8);
-    }
-    tf.sp_el0 = u(mc + 256);
-    tf.elr = u(mc + 264);
-    // EL0 のまま、条件フラグと SSBS だけ戻す (SSBS はユーザーも MSR で変えられる。Linux の valid_user_regs も残す)
-    tf.spsr = u(mc + 272) & (0xf000_0000 | 1 << 12);
-    let r = mc + MC_RESERVED;
-    if u32::from_le_bytes(f[r..r + 4].try_into().unwrap()) == FPSIMD_MAGIC {
-        let mut fp = proc::fp_snapshot();
-        fp.fpsr = u32::from_le_bytes(f[r + 8..r + 12].try_into().unwrap()) as u64;
-        fp.fpcr = u32::from_le_bytes(f[r + 12..r + 16].try_into().unwrap()) as u64;
-        for i in 0..32 {
-            fp.q[i] = u128::from_le_bytes(f[r + 16 + i * 16..r + 32 + i * 16].try_into().unwrap());
-        }
-        proc::fp_restore(&fp);
-    }
-    Ok(tf.x[0] as i64)
+    p.sig_mask = sigframe::restore(tf, &f) & !UNBLOCKABLE;
+    Ok(tf.ret() as i64)
 }
 
 pub fn sigaltstack(ss: usize, old: usize) -> R {
     let p = proc::current();
-    let user_sp = p.tf().sp_el0;
+    let user_sp = p.tf().sp();
     if old != 0 {
         let a = p.altstack;
         let mut b = [0u8; 24];

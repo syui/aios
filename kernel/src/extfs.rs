@@ -510,7 +510,7 @@ static CRC_TABLE: [u32; 256] = crc_table();
 // [lockless]
 fn crc32c(crc: u32, data: &[u8]) -> u32 {
     if hw_crc() {
-        unsafe { crc32c_hw(crc, data) }
+        unsafe { crate::arch::crc32c(crc, data) }
     } else {
         crc32c_table(crc, data)
     }
@@ -524,25 +524,7 @@ fn crc32c_table(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
-#[target_feature(enable = "crc")]
-// [lockless]
-unsafe fn crc32c_hw(mut crc: u32, data: &[u8]) -> u32 {
-    use core::arch::aarch64::{__crc32cb, __crc32cd};
-    // 8 バイトにそろったところは u64 で (リトルエンディアンなので、バイトの順に読むのと同じ)
-    let (head, body, tail) = unsafe { data.align_to::<u64>() };
-    for &b in head {
-        crc = __crc32cb(crc, b);
-    }
-    for &w in body {
-        crc = __crc32cd(crc, w);
-    }
-    for &b in tail {
-        crc = __crc32cb(crc, b);
-    }
-    crc
-}
-
-/// CRC32 の命令を使うか (0: まだ見ていない、1: 使わない、2: 使う)。ID_AA64ISAR0_EL1 の CRC32 (19:16) を見て、
+/// CRC32 の命令を使うか (0: まだ見ていない、1: 使わない、2: 使う)。CPU に命令があるか (arch::has_crc32) を見て、
 /// 表と同じ答えになるかも 1 度だけ確かめる (ずれたら ext4 のチェックサムがみなこわれるので)
 static HW_CRC: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
@@ -556,7 +538,7 @@ fn hw_crc() -> bool {
             // そろっていないところ、u64、のこりのどれも通るように、長さ 61 でずらして
             let probe: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
             let has = crate::arch::has_crc32();
-            let ok = has && unsafe { crc32c_hw(!0, &probe[1..62]) } == crc32c_table(!0, &probe[1..62]);
+            let ok = has && unsafe { crate::arch::crc32c(!0, &probe[1..62]) } == crc32c_table(!0, &probe[1..62]);
             HW_CRC.store(if ok { 2 } else { 1 }, Relaxed);
             match (has, ok) {
                 (true, true) => println!("extfs: crc32c with the CPU's CRC32 instructions"),

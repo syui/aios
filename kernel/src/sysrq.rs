@@ -26,7 +26,7 @@ fn dump() {
             proc::State::Unused => "unused",
         };
         let tf = p.tf_ref();
-        crate::println!("[{}] pid {} tgid {} ppid {} {} chan {:#x} wake_at {} pc {:#x} x8 {} x0 {:#x}", i, p.pid, p.tgid, p.ppid, st, p.chan, p.wake_at, tf.elr, tf.x[8], tf.x[0]);
+        crate::println!("[{}] pid {} tgid {} ppid {} {} chan {:#x} wake_at {} pc {:#x} x8 {} x0 {:#x}", i, p.pid, p.tgid, p.ppid, st, p.chan, p.wake_at, tf.pc(), tf.sysno(), tf.arg(0));
     }
     crate::println!("ticks {} current {:?}", crate::timer::ticks(), proc::cur());
 }

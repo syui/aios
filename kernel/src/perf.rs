@@ -1519,16 +1519,12 @@ fn sample_id(ev: &Event, v: &mut Vec<u8>) {
     }
 }
 
-/// レジスタ (arm64 の perf_regs: x0〜x30、sp、pc) を abi (64 ビット: 2) とマスクの順に
+/// レジスタ (Linux の perf_regs の順: arch の regs.rs) を abi (64 ビット: 2) とマスクの順に
 fn regs(v: &mut Vec<u8>, tf: &crate::trap::TrapFrame, mask: u64) {
     put64(v, 2);
-    for i in 0..33 {
+    for i in 0..crate::arch::regs::PERF_REGS {
         if mask >> i & 1 != 0 {
-            put64(v, match i {
-                0..=30 => tf.x[i],
-                31 => tf.sp_el0,
-                _ => tf.elr,
-            });
+            put64(v, crate::arch::regs::perf_reg(tf, i));
         }
     }
 }
@@ -1542,7 +1538,7 @@ fn sample_record(ev: &Event, tf: &crate::trap::TrapFrame, addr: u64, period: u64
         put64(&mut v, ev.id);
     }
     if st & SAMPLE_IP != 0 {
-        put64(&mut v, tf.elr);
+        put64(&mut v, tf.pc());
     }
     if st & SAMPLE_TID != 0 {
         put32(&mut v, crate::ns::local_or_0(me.tgid));
@@ -1572,10 +1568,10 @@ fn sample_record(ev: &Event, tf: &crate::trap::TrapFrame, addr: u64, period: u64
         let n = PerfFile(read_event(ev)).read_into(&mut b).unwrap_or(0);
         v.extend_from_slice(&b[..n]);
     }
-    // コールチェーン (Linux の perf_callchain_user: pc から、x29 の frame record をたどる。上へ進まなければやめる)
+    // コールチェーン (Linux の perf_callchain_user: pc から、フレームポインタの frame record をたどる。上へ進まなければやめる)
     if st & SAMPLE_CALLCHAIN != 0 {
-        let mut ips = alloc::vec![CONTEXT_USER, tf.elr];
-        let mut fp = tf.x[29];
+        let mut ips = alloc::vec![CONTEXT_USER, tf.pc()];
+        let mut fp = tf.fp();
         while ips.len() <= ev.max_stack as usize && fp != 0 && fp & 7 == 0 {
             let mut b = [0u8; 16];
             if me.pt().copy_in(&mut b, fp as usize).is_none() {
@@ -1609,7 +1605,7 @@ fn sample_record(ev: &Event, tf: &crate::trap::TrapFrame, addr: u64, period: u64
             let mut b = alloc::vec![0u8; size];
             let mut got = 0;
             while got < size {
-                let a = tf.sp_el0 as usize + got;
+                let a = tf.sp() as usize + got;
                 let n = (PG - a % PG).min(size - got);
                 if me.pt().copy_in(&mut b[got..got + n], a).is_none() {
                     break;

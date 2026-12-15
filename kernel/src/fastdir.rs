@@ -35,7 +35,7 @@ const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_NOCTTY: u64 = 0o400;
 const O_TRUNC: u64 = 0o1000;
-const O_LARGEFILE: u64 = 0o400000;
+const O_LARGEFILE: u64 = crate::arch::abi::O_LARGEFILE as u64;
 const O_CLOEXEC: u64 = 0o2000000;
 
 /// ロックなしの作る・消す・開く・stat の相手 (ルートの ext4: extfs.rs がルートをマウントしたときに register でつなぐ。
@@ -229,7 +229,7 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
         return None;
     }
     // O_DIRECTORY (opendir) はディレクトリを (呼ぶ側の file::fast_open が、表でディレクトリと確かめたもの)
-    let want_dir = flags & 0o40000 != 0;
+    let want_dir = flags & crate::arch::abi::O_DIRECTORY as u64 != 0;
     let ino = fs.fast_open(dir as u32, name, ino as u32, perm, want_dir, &me.cred)?;
     let f = file::new(Kind::Inode(ino, alloc::string::String::from(path)), crate::sysfile::file_flags(flags));
     // 閉じたら棚にしまってよいのは、読むだけの口のふつうのファイル (ふつうの道の open_found と同じ)
