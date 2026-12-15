@@ -1,0 +1,27 @@
+// x86_64
+pub mod abi;
+pub mod boot;
+pub mod cpu;
+pub mod cpufeat;
+pub mod cpuvuln;
+pub mod efientry;
+pub mod hwdebug;
+pub mod irq;
+pub mod legacy;
+pub mod memlayout;
+pub mod mmio;
+pub mod paging;
+pub mod pmu;
+pub mod power;
+pub mod regs;
+pub mod rtc;
+pub mod serial;
+pub mod sigframe;
+pub mod smpboot;
+pub mod switch;
+pub mod sysno;
+pub mod tables;
+pub mod trap;
+pub mod vdso;
+
+pub use cpu::*;

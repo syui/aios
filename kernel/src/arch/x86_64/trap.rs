@@ -1,0 +1,613 @@
+// 例外と割り込みの入口 (IDT)、システムコールの入口 (SYSCALL)、ユーザーへの帰り道。CPU ごとの GDT と TSS もここ
+//
+// GS: ユーザーのあいだはユーザーのもの、カーネルのあいだは PerCpu を指す (入口と出口で swapgs)
+use super::cpu::{MSR_CSTAR, MSR_FMASK, MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_STAR, cpuid, has_leaf, wrmsr};
+use crate::entry::Event;
+use crate::smp::MAXCPU;
+use crate::{proc, signal};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// セグメントのセレクタ (Linux と同じ番号: ユーザーの CS と SS は見える)
+const KERNEL_CS: u64 = 0x10;
+const USER_DS: u64 = 0x2b;
+const USER_CS: u64 = 0x33;
+const TSS_SEL: u16 = 0x40;
+
+/// ユーザーが変えてよい RFLAGS: CF PF AF ZF SF TF DF OF RF AC (Linux の FIX_EFLAGS)
+pub const FLAGS_USER: u64 = 0x50dd5;
+/// いつもの RFLAGS: 1 ビットめ (いつも 1) と IF
+const FLAGS_FIXED: u64 = 0x202;
+
+/// システムコールで入った印 (vec。例外と割り込みは 0〜255)
+const VEC_SYSCALL: u64 = 0x100;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrapFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rax: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    /// 来たもの (ベクタか VEC_SYSCALL)
+    pub vec: u64,
+    /// システムコールの番号 (orig_rax)。例外ではエラーコード
+    pub orig: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+const FRAME: usize = core::mem::size_of::<TrapFrame>();
+
+impl TrapFrame {
+    pub const fn zeroed() -> Self {
+        Self {
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            rbp: 0,
+            rbx: 0,
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 0,
+            rax: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            vec: 0,
+            orig: 0,
+            rip: 0,
+            cs: USER_CS,
+            rflags: FLAGS_FIXED,
+            rsp: 0,
+            ss: USER_DS,
+        }
+    }
+
+    /// exec のあと: entry からユーザーで走る
+    pub fn start_user(&mut self, entry: u64, sp: u64) {
+        (self.rip, self.rsp) = (entry, sp);
+        (self.cs, self.ss, self.rflags) = (USER_CS, USER_DS, FLAGS_FIXED);
+    }
+
+    /// システムコールの番号 (入ったときの rax)
+    #[inline(always)]
+    // [lockless]
+    pub fn sysno(&self) -> u64 {
+        self.orig
+    }
+
+    /// 番号だけ (tracer が変えたもの)
+    pub fn set_sysno(&mut self, nr: u64) {
+        self.orig = nr;
+    }
+
+    /// システムコールの i 番めの引数 (rdi、rsi、rdx、r10、r8、r9)
+    #[inline(always)]
+    pub fn arg(&self, i: usize) -> u64 {
+        self.args()[i]
+    }
+
+    /// システムコールの 6 つの引数
+    #[inline(always)]
+    // [lockless]
+    pub fn args(&self) -> [u64; 6] {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+
+    /// システムコールの戻り値 (rax)
+    #[inline(always)]
+    pub fn ret(&self) -> u64 {
+        self.rax
+    }
+
+    #[inline(always)]
+    // [lockless]
+    pub fn set_ret(&mut self, v: u64) {
+        self.rax = v;
+    }
+
+    /// 番号と 1 つめの引数を置く (lockstat.rs の bench)
+    #[inline(always)]
+    pub fn set_syscall(&mut self, nr: u64, a0: u64) {
+        self.orig = nr;
+        self.rdi = a0;
+    }
+
+    /// 割りこまれたシステムコールを、もう一度 (syscall の命令 (2 バイト) へ戻る。引数は残っていて、rax だけ番号に)
+    pub fn restart_syscall(&mut self, _orig: u64) {
+        self.rip -= 2;
+        self.rax = self.orig;
+    }
+
+    /// ユーザーの pc
+    #[inline(always)]
+    pub fn pc(&self) -> u64 {
+        self.rip
+    }
+
+    /// ユーザーの sp
+    #[inline(always)]
+    pub fn sp(&self) -> u64 {
+        self.rsp
+    }
+
+    #[inline(always)]
+    pub fn set_sp(&mut self, v: u64) {
+        self.rsp = v;
+    }
+
+    /// フレームポインタ (rbp)。[fp] = 前の fp、[fp + 8] = 戻り先
+    pub fn fp(&self) -> u64 {
+        self.rbp
+    }
+
+    /// 戻り先のレジスタ (x86 はスタックに積む)
+    pub fn lr(&self) -> Option<u64> {
+        None
+    }
+}
+
+core::arch::global_asm!(
+    r#"
+.section .text
+// 例外と割り込み: ベクタごとの 16 バイト。CPU がエラーコードを積まないものは 0 を積んで形をそろえる
+.balign 16
+.global trap_stubs
+trap_stubs:
+.set vec, 0
+.rept 256
+    .balign 16
+    .if vec == 8 || (vec >= 10 && vec <= 14) || vec == 17 || vec == 21 || vec == 29 || vec == 30
+    .else
+    push    0
+    .endif
+    push    vec
+    .if vec == 2 || vec == 8 || vec == 18
+    jmp     trap_ist
+    .else
+    jmp     trap_common
+    .endif
+    .set vec, vec + 1
+.endr
+
+.macro PUSH_REGS
+    push    rdi
+    push    rsi
+    push    rdx
+    push    rcx
+    push    rax
+    push    r8
+    push    r9
+    push    r10
+    push    r11
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+.endm
+
+.macro POP_REGS
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    pop     r11
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     rax
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    pop     rdi
+.endm
+
+.balign 16
+trap_common:
+    cld
+    test    byte ptr [rsp + 24], 3
+    jz      1f
+    swapgs
+1:  PUSH_REGS
+    mov     rdi, rsp
+    call    trap_handler
+    jmp     trap_ret
+
+// 別のスタック (IST) で来るもの (NMI、ダブルフォルト、マシンチェック): どこで来たかわからず GS も信じられないので、
+// スタックの天辺に置いてある PerCpu の番地を使う。もどらない
+trap_ist:
+    cld
+    PUSH_REGS
+    mov     rax, rsp
+    or      rax, {ist_mask}
+    mov     rax, [rax - 15]
+    mov     rdx, rax
+    shr     rdx, 32
+    mov     ecx, {gs_base}
+    wrmsr
+    mov     rdi, rsp
+    call    trap_fatal
+2:  hlt
+    jmp     2b
+
+// システムコール: rcx = 戻り先、r11 = RFLAGS。割り込みは FMASK が止めている
+.balign 16
+syscall_entry:
+    swapgs
+    mov     gs:[{scratch}], rsp
+    mov     rsp, gs:[{kstack}]
+    push    {user_ds}
+    push    gs:[{scratch}]
+    push    r11
+    push    {user_cs}
+    push    rcx
+    push    rax
+    push    {vec_syscall}
+    PUSH_REGS
+    mov     rdi, rsp
+    call    trap_syscall
+    // そのまま trap_ret へ
+
+// TrapFrame を戻して帰る (rsp = TrapFrame)。ユーザーへ帰るときは、次に入ってくるスタックをここ (TrapFrame の上) に
+.global trap_ret
+trap_ret:
+    test    byte ptr [rsp + {cs}], 3
+    jz      3f
+    lea     rax, [rsp + {frame}]
+    mov     gs:[{kstack}], rax
+    mov     gs:[{rsp0}], rax
+    // 48 ビットの決まりから外れた戻り先 (sigreturn や tracer が書ける) は、カーネルの中で落ちる (sysret も iretq も)。
+    // ユーザーの番地の上限のページ (なにも写らない) にして、ユーザーのフォルトにする
+    mov     rcx, [rsp + {rip}]
+    mov     rdx, rcx
+    shr     rdx, 47
+    jz      1f
+    mov     rcx, {maxva}
+    mov     [rsp + {rip}], rcx
+1:  // システムコールから変わっていなければ sysret で
+    cmp     rcx, [rsp + {rcx}]
+    jne     2f
+    mov     r11, [rsp + {rflags}]
+    cmp     r11, [rsp + {r11}]
+    jne     2f
+    test    r11, 0x10100
+    jnz     2f
+    cmp     qword ptr [rsp + {vec}], {vec_syscall}
+    jne     2f
+    POP_REGS
+    mov     rsp, [rsp + 40]
+    swapgs
+    sysretq
+2:  POP_REGS
+    add     rsp, 16
+    swapgs
+    iretq
+3:  POP_REGS
+    add     rsp, 16
+    iretq
+"#,
+    ist_mask = const IST_SIZE - 1,
+    gs_base = const MSR_GS_BASE,
+    scratch = const core::mem::offset_of!(PerCpu, scratch),
+    kstack = const core::mem::offset_of!(PerCpu, kstack),
+    rsp0 = const core::mem::offset_of!(PerCpu, tss) + 4,
+    user_ds = const USER_DS,
+    user_cs = const USER_CS,
+    vec_syscall = const VEC_SYSCALL,
+    frame = const FRAME,
+    cs = const core::mem::offset_of!(TrapFrame, cs),
+    rip = const core::mem::offset_of!(TrapFrame, rip),
+    rcx = const core::mem::offset_of!(TrapFrame, rcx),
+    r11 = const core::mem::offset_of!(TrapFrame, r11),
+    rflags = const core::mem::offset_of!(TrapFrame, rflags),
+    vec = const core::mem::offset_of!(TrapFrame, vec),
+    maxva = const super::paging::MAXVA,
+);
+
+/// CPU ごとのもの。カーネルのあいだの GS が指す (asm が offset_of! で読む)
+#[repr(C, align(64))]
+struct PerCpu {
+    /// CPU の番号 (cpu.rs の cpu_id が gs:[0] で読む)
+    id: usize,
+    /// ユーザーから入ったときのスタック (いまのプロセスの TrapFrame のすぐ上)
+    kstack: usize,
+    /// システムコールの入口で、ユーザーの rsp を置くところ
+    scratch: usize,
+    /// いま来ている割り込みのベクタ (irq.rs の claim)
+    vec: usize,
+    /// TSS (rsp0 は 4 バイトめ、ist1 は 36 バイトめから)
+    tss: Tss,
+    gdt: [u64; 10],
+}
+
+#[repr(C, packed(4))]
+struct Tss {
+    _r0: u32,
+    rsp: [u64; 3],
+    _r1: u64,
+    ist: [u64; 7],
+    _r2: u64,
+    _r3: u16,
+    iomap: u16,
+}
+
+static PERCPU: crate::cell::Raw<[PerCpu; MAXCPU]> = crate::cell::Raw::new(
+    [const { PerCpu { id: 0, kstack: 0, scratch: 0, vec: 0, tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }, gdt: [0; 10] } }; MAXCPU],
+);
+
+/// 別のスタック (IST): CPU ごとに、ダブルフォルト (カーネルのスタックのあふれ)、NMI、マシンチェック
+const IST_SIZE: usize = 8 * 1024;
+#[repr(C, align(8192))]
+struct IstStacks([[[u8; IST_SIZE]; 3]; MAXCPU]);
+static IST_STACKS: crate::cell::Raw<IstStacks> = crate::cell::Raw::new(IstStacks([[[0; IST_SIZE]; 3]; MAXCPU]));
+
+#[repr(C, align(16))]
+struct Idt([[u64; 2]; 256]);
+static IDT: crate::cell::Raw<Idt> = crate::cell::Raw::new(Idt([[0; 2]; 256]));
+
+/// SMAP を使っているか (入るたびに AC を落とす)
+static SMAP: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    static trap_stubs: u8;
+    #[link_name = "syscall_entry"]
+    fn entry_asm();
+}
+
+/// cpu 番めの CPU (呼んだ CPU) の GDT、TSS、IDT、GS、SYSCALL
+pub fn init_cpu(cpu: usize) {
+    let p = unsafe { &mut (*PERCPU.ptr())[cpu] };
+    let at = p as *mut PerCpu as u64;
+    p.id = cpu;
+    let stacks = IST_STACKS.ptr() as u64 + (cpu * 3 * IST_SIZE) as u64;
+    for k in 0..3 {
+        let top = stacks + ((k + 1) * IST_SIZE) as u64;
+        unsafe { *((top - 16) as *mut u64) = at };
+        p.tss.ist[k as usize] = top - 16;
+    }
+    let tss = &raw const p.tss as u64;
+    p.gdt = [
+        0,
+        0x00cf_9b00_0000_ffff, // 0x08: 32 ビットのカーネル (使わない)
+        0x00af_9b00_0000_ffff, // 0x10: カーネルのコード
+        0x00cf_9300_0000_ffff, // 0x18: カーネルのデータ
+        0x00cf_fb00_0000_ffff, // 0x20: 32 ビットのユーザー (使わない。sysret の決まりの並び)
+        0x00cf_f300_0000_ffff, // 0x28: ユーザーのデータ
+        0x00af_fb00_0000_ffff, // 0x30: ユーザーのコード
+        0,
+        103 | (tss & 0xff_ffff) << 16 | 0x89 << 40 | (tss >> 24 & 0xff) << 56, // 0x40: TSS
+        tss >> 32,
+    ];
+    if cpu == 0 {
+        let idt = unsafe { &mut (*IDT.ptr()).0 };
+        for (v, e) in idt.iter_mut().enumerate() {
+            let h = &raw const trap_stubs as u64 + v as u64 * 16;
+            // int3 と into はユーザーからも。別のスタックは ダブルフォルト 1、NMI 2、マシンチェック 3
+            let dpl = if v == 3 || v == 4 { 3 } else { 0 };
+            let ist = match v {
+                8 => 1,
+                2 => 2,
+                18 => 3,
+                _ => 0,
+            };
+            *e = [h & 0xffff | KERNEL_CS << 16 | ist << 32 | (0x8e | dpl << 5) << 40 | (h >> 16 & 0xffff) << 48, h >> 32];
+        }
+    }
+    #[repr(C, packed)]
+    struct Ptr(u16, u64);
+    let gdtr = Ptr(79, &raw const p.gdt as u64);
+    let idtr = Ptr(4095, IDT.ptr() as u64);
+    unsafe {
+        core::arch::asm!(
+            "lgdt [{g}]",
+            "push {cs}",
+            "lea {t}, [rip + 2f]",
+            "push {t}",
+            "retfq",
+            "2:",
+            "mov ds, {z:e}",
+            "mov es, {z:e}",
+            "mov fs, {z:e}",
+            "mov gs, {z:e}",
+            "mov ss, {ds:e}",
+            "ltr {tss:x}",
+            "lidt [{i}]",
+            g = in(reg) &gdtr,
+            i = in(reg) &idtr,
+            cs = const KERNEL_CS,
+            t = out(reg) _,
+            z = in(reg) 0u32,
+            ds = in(reg) 0x18u32,
+            tss = in(reg) TSS_SEL,
+        );
+    }
+    wrmsr(MSR_GS_BASE, at);
+    wrmsr(MSR_KERNEL_GS_BASE, 0);
+    // SYSCALL は CS 0x10 と SS 0x18、SYSRET は CS 0x33 と SS 0x2b。入るときに落とす RFLAGS は Linux と同じ
+    wrmsr(MSR_STAR, KERNEL_CS << 32 | 0x23 << 48);
+    wrmsr(MSR_LSTAR, entry_asm as *const () as u64);
+    wrmsr(MSR_CSTAR, 0);
+    wrmsr(MSR_FMASK, 0x25_7fd5);
+    if has_leaf(7) && cpuid(7, 0)[1] & 1 << 20 != 0 {
+        SMAP.store(true, Ordering::Relaxed);
+    }
+}
+
+/// この CPU の入口 (init_cpu が、CPU の番号を決めるときに置いてある)
+pub fn init() {}
+
+/// いま来ている割り込みのベクタ
+#[inline(always)]
+pub fn vector() -> u32 {
+    let v: usize;
+    unsafe { core::arch::asm!("mov {}, gs:[{}]", out(reg) v, const core::mem::offset_of!(PerCpu, vec), options(nostack, preserves_flags, readonly)) };
+    v as u32
+}
+
+pub fn intr_on() {
+    unsafe { core::arch::asm!("sti") };
+}
+
+pub fn intr_off() {
+    unsafe { core::arch::asm!("cli") };
+}
+
+fn cr2() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mov {}, cr2", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+const PF: u64 = 14;
+// #PF のエラーコード: 書こうとした、命令を取ろうとした
+const PF_WRITE: u64 = 1 << 1;
+const PF_EXEC: u64 = 1 << 4;
+
+/// ユーザーの例外の info (entry.rs にわたして、exception と note_exception にもどってくる): ベクタとエラーコード
+fn info(tf: &TrapFrame) -> u64 {
+    tf.vec << 32 | tf.orig & 0xffff_ffff
+}
+
+/// 例外と割り込み。カーネルの中の割り込みはスケジューラが割り込みを待っているとき (ロックを放している) だけ来る
+#[unsafe(no_mangle)]
+extern "C" fn trap_handler(tf: &mut TrapFrame) {
+    if SMAP.load(Ordering::Relaxed) {
+        unsafe { core::arch::asm!("clac", options(nomem, nostack)) };
+    }
+    let user = tf.cs & 3 != 0;
+    let ev = match tf.vec {
+        PF if user => Event::Fault { addr: cr2(), write: tf.orig & PF_WRITE != 0, exec: tf.orig & PF_EXEC != 0 },
+        0..32 if user => Event::Other,
+        0..32 => return kernel_exception(tf),
+        v => {
+            unsafe { core::arch::asm!("mov gs:[{}], {}", const core::mem::offset_of!(PerCpu, vec), in(reg) v, options(nostack, preserves_flags)) };
+            Event::Irq { user }
+        }
+    };
+    crate::entry::enter(tf, ev, info(tf));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn trap_syscall(tf: &mut TrapFrame) {
+    crate::entry::enter(tf, Event::Syscall, 0);
+}
+
+/// カーネルの中の例外: int3 だけ出してつづける
+fn kernel_exception(tf: &mut TrapFrame) {
+    if tf.vec == 3 {
+        println!("trap: int3 at {:#x}", tf.rip);
+        return;
+    }
+    regs(tf);
+    panic!("kernel exception {} (error {:#x}) rip={:#x} cr2={:#x}", tf.vec, tf.orig, tf.rip, cr2());
+}
+
+fn regs(tf: &TrapFrame) {
+    println!("rip {:016x} rsp {:016x} rflags {:08x} cs {:x}", tf.rip, tf.rsp, tf.rflags, tf.cs);
+    println!("rax {:016x} rbx {:016x} rcx {:016x} rdx {:016x}", tf.rax, tf.rbx, tf.rcx, tf.rdx);
+    println!("rsi {:016x} rdi {:016x} rbp {:016x} r8  {:016x}", tf.rsi, tf.rdi, tf.rbp, tf.r8);
+    println!("r9  {:016x} r10 {:016x} r11 {:016x} r12 {:016x}", tf.r9, tf.r10, tf.r11, tf.r12);
+    println!("r13 {:016x} r14 {:016x} r15 {:016x}", tf.r13, tf.r14, tf.r15);
+}
+
+/// 別のスタックで来たもの: 知らせて止まる
+#[unsafe(no_mangle)]
+extern "C" fn trap_fatal(tf: &TrapFrame) -> ! {
+    use super::memlayout::{KSTACK_SIZE, KSTACK_STRIDE, KSTACK_VA, is_guard};
+    regs(tf);
+    let a = cr2() as usize;
+    if tf.vec == 8 && is_guard(a) {
+        // ガード (下の 16 KiB) は、その上のスタックのもの
+        let lo = KSTACK_VA + (a - (KSTACK_VA - KSTACK_SIZE)) / KSTACK_STRIDE * KSTACK_STRIDE;
+        println!("Task stack:     [{:#018x}..{:#018x}]", lo, lo + KSTACK_SIZE);
+        match proc::try_current() {
+            Some(p) => println!("CPU: {} PID: {} Comm: {}", crate::smp::id(), p.pid, p.comm()),
+            None => println!("CPU: {}", crate::smp::id()),
+        }
+        panic!("kernel stack overflow");
+    }
+    panic!("{} at rip={:#x} cr2={:#x}", match tf.vec { 2 => "NMI", 8 => "double fault", _ => "machine check" }, tf.rip, a);
+}
+
+/// ユーザーの例外のうち、システムコールでもページのフォルトでもないもの (entry.rs から): シグナルにするなら
+/// (番号、si_code、番地)。片づけたか、自分でシグナルを置いたなら None (Linux の arch/x86/kernel/traps.c)
+pub fn exception(tf: &mut TrapFrame, info: u64) -> Option<(i32, i32, u64)> {
+    const SI_KERNEL: i32 = 0x80;
+    Some(match info >> 32 {
+        // 0 で割った、あふれた: FPE_INTDIV
+        0 => (signal::SIGFPE, 1, tf.rip),
+        1 => {
+            if let Some((code, addr)) = crate::hwdebug::exception(tf) {
+                signal::force(signal::SIGTRAP, signal::SigInfo { code, addr, ..signal::SigInfo::ZERO });
+            }
+            return None;
+        }
+        // int3: SI_KERNEL で、番地はない
+        3 => (signal::SIGTRAP, SI_KERNEL, 0),
+        // ILL_ILLOPN
+        6 => (signal::SIGILL, 2, tf.rip),
+        // x87 と SSE の例外 (種類はまだ見ない)
+        16 | 19 => (signal::SIGFPE, 0, tf.rip),
+        // BUS_ADRALN
+        17 => (signal::SIGBUS, 1, 0),
+        // SS
+        12 => (signal::SIGBUS, SI_KERNEL, 0),
+        // #GP ほか: SI_KERNEL で、番地はない
+        _ => (signal::SIGSEGV, SI_KERNEL, 0),
+    })
+}
+
+/// 例外でシグナルになったところを覚える (signal.rs が落ちたときに書く)
+pub fn note_exception(p: &mut proc::Proc, tf: &TrapFrame, info: u64, addr: u64) {
+    p.last_fault = (tf.rip, addr, info >> 32);
+    p.last_esr = info & 0xffff_ffff;
+    p.last_lr = 0;
+    p.last_regs = [tf.rax, tf.rdi, tf.rbx];
+    p.last_sp = tf.rsp;
+}
+
+/// note_exception の last_regs の名前
+pub const NOTE_REGS: [&str; 3] = ["rax", "rdi", "rbx"];
+
+/// ページのフォルトの理由: エラーコード (表にある、書いた、ユーザー、予約、命令)
+pub fn fault_text(e: u64) -> Option<alloc::string::String> {
+    Some(alloc::format!("error {:#x} (P {} W {} I {})", e, e & 1, e >> 1 & 1, e >> 4 & 1))
+}
+
+/// 例外の理由を読む速さを測るもの (lockstat.rs の bench): CR2
+pub fn esr() -> u64 {
+    cr2()
+}
+
+/// ユーザーのシステムコールの入口と同じものを、カーネルの中から呼ぶ (lockstat.rs の bench)
+pub fn fake_syscall() -> u64 {
+    0
+}
+
+#[inline(always)]
+pub fn syscall_entry(tf: &mut TrapFrame) {
+    trap_syscall(tf);
+}
+
+pub fn fake_syscall_end(_old: u64) {}

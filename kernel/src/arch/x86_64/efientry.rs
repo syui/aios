@@ -1,0 +1,99 @@
+// UEFI とのやりとりのアセンブリ: PE の入口、カーネルへ跳ぶところ (efi.rs)、ランタイムサービスを呼ぶところ (efirt.rs)。
+// 番地の表 (GOT: ほかのクレートの memset などはここを通して呼ぶ) はリンクした番地なので、入口で読み込まれたところにずらし、写す前に
+// もどす。UEFI は Microsoft の呼び方 (rcx、rdx、r8、r9、スタック。rdi と rsi は呼ばれたほうが残す)
+
+core::arch::global_asm!(
+    r#"
+.section .text
+// GOT のどの項目にも rax を足す (rcx と rdx を使う)
+got_add:
+    lea     rcx, [rip + _got_start]
+    lea     rdx, [rip + _got_end]
+1:  cmp     rcx, rdx
+    jae     2f
+    add     [rcx], rax
+    add     rcx, 8
+    jmp     1b
+2:  ret
+
+.global efi_entry
+efi_entry:
+    // rcx = ImageHandle, rdx = SystemTable
+    push    rbp
+    mov     rbp, rsp
+    push    rdi
+    push    rsi
+    and     rsp, -16
+    mov     rdi, rcx
+    mov     rsi, rdx
+    lea     r8, [rip + _start]
+    movabs  rax, offset _start
+    neg     rax
+    add     rax, r8
+    call    got_add
+    mov     rdx, r8
+    call    efi_main
+    lea     rsp, [rbp - 16]
+    pop     rsi
+    pop     rdi
+    pop     rbp
+    ret
+
+// efi_enter(dest, src, size, dtb, dtb_size): 写して、boot.rs の primary64 へ (DTB は使わない)。走るのは写すもとのまま
+.global efi_enter
+efi_enter:
+    cli
+    cld
+    mov     r12, rdi
+    mov     r13, rdx
+    lea     rcx, [rip + _start]
+    movabs  rax, offset _start
+    sub     rax, rcx
+    call    got_add
+    mov     rdx, r13
+    cmp     rdi, rsi
+    je      1f
+    mov     rcx, rdx
+    shr     rcx, 3
+    rep     movsq
+1:  xor     edi, edi
+    mov     rsi, r12
+    jmp     primary64
+
+// efi_rt_call(f, a0, a1, a2, a3, a4): f(a0..a4) を呼ぶ
+.global efi_rt_call
+efi_rt_call:
+    push    rbp
+    mov     rbp, rsp
+    sub     rsp, 48
+    and     rsp, -16
+    mov     rax, rdi
+    mov     [rsp + 32], r9
+    mov     r9, r8
+    mov     r8, rcx
+    mov     rcx, rsi
+    call    rax
+    leave
+    ret
+"#
+);
+
+/// カーネルを置くところ: 4 GiB より下の空き (EfiConventionalMemory) の、2 MiB にそろえたいちばん低いところ。下の 1 MiB は
+/// よける。読み込まれたところは 4 KiB にしかそろっていないので、いつも写す
+pub fn place(_base: usize, _ram: usize, size: usize, n: usize, desc: impl Fn(usize) -> (u32, u64, u64)) -> Option<usize> {
+    const MIB2: u64 = 2 << 20;
+    let mut best: Option<u64> = None;
+    for i in 0..n {
+        let (ty, a, b) = desc(i);
+        let at = (a.max(MIB2) + MIB2 - 1) & !(MIB2 - 1);
+        if ty == 7 && at + size as u64 <= b.min(1 << 32) && best.is_none_or(|x| at < x) {
+            best = Some(at);
+        }
+    }
+    best.map(|a| a as usize)
+}
+
+unsafe extern "C" {
+    pub fn efi_enter(dest: usize, src: usize, size: usize, dtb: usize, dtb_size: usize) -> !;
+    pub fn efi_rt_call(f: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize;
+}

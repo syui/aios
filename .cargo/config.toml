@@ -6,3 +6,7 @@ target = "aarch64-unknown-none-softfloat"
 rustflags = ["-C", "force-frame-pointers=yes"]
 # どこで cargo run しても、リポジトリの bin/run.sh を使う (CARGO_MANIFEST_DIR は kernel/)
 runner = ["sh", "-c", 'exec sh "$CARGO_MANIFEST_DIR/../bin/run.sh" "$@"', "run"]
+
+[target.x86_64-unknown-none]
+# UEFI から入ったところは、リンクした番地でないところで動くので、コードは位置によらない形に (pic)。リンクは決まった番地に
+rustflags = ["-C", "force-frame-pointers=yes", "-C", "relocation-model=pic", "-C", "link-arg=--no-pie"]

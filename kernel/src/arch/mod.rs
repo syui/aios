@@ -1,4 +1,4 @@
-// CPU の種類ごとに書くところ。同じ名前の部品と関数を、種類ごとのディレクトリ (aarch64) が持つ。ほかのファイルは
+// CPU の種類ごとに書くところ。同じ名前の部品と関数を、種類ごとのディレクトリ (aarch64 と x86_64) が持つ。ほかのファイルは
 // CPU の命令やレジスタをじかに書かず、ここの名前で呼ぶ (test/kernel-json.py が見はる)
 // システムコールの番号の表から: 番号 (nr::READ など)、名前 (name)、名前から番号 (number)。表は種類ごとの sysno.rs
 macro_rules! nrs {
@@ -26,3 +26,7 @@ macro_rules! nrs {
 mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::*;
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::*;

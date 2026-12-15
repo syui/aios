@@ -15,7 +15,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 69 ファイル、extra 88 ファイル、quirk 3。
+type ごとに並べたもの。いまは core 93 ファイル、extra 89 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
 
 ### test/kernel-json.py が見ること
 
@@ -29,28 +29,39 @@ type ごとに並べたもの。いまは core 69 ファイル、extra 88 ファ
 - core は extra を名前で呼ばない (`CORE_USES_EXTRA_MAX` は 0)。フックの向こうへ移したものは `BEHIND_HOOKS` に入り口と
   いっしょに書き、core がまた名前で呼べば落ちる
 - CPU の命令 (`asm!`、`core::arch`) と、TrapFrame のレジスタの名前は kernel/src/arch の中だけ (下の「CPU の種類ごとのところ (kernel/src/arch)」)
-- `static mut` は `STATIC_MUT_MAX` (1) まで。PerCpu の割り込みのきまり (下の「だれが守るか (kernel/src/cell.rs)」)
+- `static mut` は `STATIC_MUT_MAX` (4: 起動のページ表) まで。PerCpu の割り込みのきまり (下の「だれが守るか (kernel/src/cell.rs)」)
 - aios がえらんだちがいの名前と doc/better.json の形 (doc/linux.md の「aios がえらんだちがい」)
 
 ### CPU の種類ごとのところ (kernel/src/arch)
 
 CPU の種類で変わるものは `kernel/src/arch/<種類>/` に置き、ほかのファイルは同じ名前で呼ぶ (Linux の arch/ と同じ考え)。
-いまあるのは aarch64 だけ。
+aarch64 と、x86_64 (1 つの CPU で sh が動くところまで。のこりは doc/todo.json の `x86`)。どの CPU のものをビルドするかは
+`cargo build --target` (既定は aarch64-unknown-none-softfloat、x86_64 は x86_64-unknown-none)。
 
 | ファイル | 中身 |
 |---|---|
 | boot、smpboot、efientry、kernel.ld | はじめの CPU とほかの CPU の入口、UEFI の入口、リンクの並び。boot はファームウェアのくれるもの (RSDP、コマンドライン、メモリマップ) も |
 | trap、switch、irq、cpu | 例外の入口と TrapFrame、プロセスの切りかえ、割り込みの装置、短い命令 |
-| memlayout、paging、mmio、mem.S | 番地の配置、ページ表の段の数と項目と TLB、装置の読み書き、memcpy |
+| memlayout、paging、mmio、mem.S | 番地の配置、ページ表の段の数と項目と TLB、装置の読み書き、memcpy (mem.S は aarch64 だけ) |
 | abi、sysno、regs、sigframe、cpufeat、vdso | ユーザーから見える形: 構造体と open のフラグ、システムコールの番号、ptrace のレジスタ、シグナルの枠、CPU の印、vDSO |
 | legacy | 古いシステムコール (open、stat、fork、poll など) を新しいものに。aarch64 にはない |
-| serial、rtc、power | シリアルのレジスタ (PL011)、時計 (PL031)、電源 (PSCI) |
+| serial、rtc、power | シリアルのレジスタ (PL011、16550)、時計 (PL031、CMOS)、電源 (PSCI、ACPI の S5) |
 | cpuvuln、hwdebug、pmu | ぜい弱性の手当て、ハードウェアのブレークポイント、性能の数え |
-| fw | DTB と ACPI の表の、その CPU だけのところ (GIC と PSCI) |
+| fw (aarch64)、tables (x86_64) | DTB と ACPI の表の、その CPU だけのところ (GIC と PSCI、IOAPIC と FADT) |
 
 よく使う名前 (`crate::trap`、`crate::irq`、`crate::memlayout` など) は main.rs が `arch` から出す。TrapFrame は
 `sysno()`、`args()`、`set_ret()`、`pc()`、`sp()` などで触る。ビルドは CARGO_CFG_TARGET_ARCH のディレクトリの kernel.ld を使う。
 入ったあとの流れ (システムコール、フォルト、割り込みの順番と大きなロック) は entry.rs、装置の割り込みの表は irqact.rs で、どの CPU も同じ。
+
+x86_64 のきまり:
+
+- 入口は 2 つ: QEMU の -kernel に ELF をわたす (PVH、32 ビット) と、UEFI (aiboot の x86_64 版 BOOTX64.EFI か、じかに)。どちらも
+  2 MiB の境ならどこに置いてもよい (上の番地は 0xffffffff80000000 + 2 MiB にリンク)
+- 物理メモリの写しは 0xffff888000000000 から (16 GiB まで)。装置とカーネルのスタックは 0xffffc90000000000 から
+- 割り込みの番号はベクタ: IOAPIC の GSI n は 0x30 + n (`irq::from_gsi`)、MSI は 0x90 から。LAPIC は x2APIC か xAPIC
+- PCI の BAR はファームウェアのものを残す (`arch::PCI_KEEP`。Linux の x86 と同じ)
+- たしかめ: `python3 test/x86-boot.py SH` (PVH と UEFI の両方で sh を動かす)。test/*.c と test/sysdiff.c は x86_64 の gcc で作って動かせる
+  (sysdiff の答えは CPU の種類によらない)
 
 ### core と extra のつなぎかた
 
