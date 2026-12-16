@@ -22,7 +22,7 @@ out = os.path.join(top, "build", "x86-vm")
 # x86_64 の Linux でもしくじるもの、終わりの組は aios の x86_64 にまだないもの (doc/todo.json の x86)
 SKIP = {
     "apparmor", "cpuid", "cpuvuln", "deleg", "fasync", "perf3", "ptrace4", "rdpmc", "signalfd", "landlock-eexist",
-    "openfast", "pagecache", "procfiles", "ptrace3", "sigtramp", "seccomp", "vmsplice", "perf2",
+    "pagecache", "procfiles", "ptrace3", "sigtramp", "seccomp", "vmsplice", "perf2",
     "procknobs", "vdso",
 }
 # KVM でなければ動かさないもの: 100 ms に 100 回をこえるシグナルは、QEMU の TCG では Linux でも 60 回ほど

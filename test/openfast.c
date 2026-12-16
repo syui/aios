@@ -232,7 +232,7 @@ int main(int argc, char **argv) {
       char buf[4096];
       int n = 0, seen = 0;
       long r;
-      while ((r = syscall(61, fd, buf, sizeof buf)) > 0)
+      while ((r = syscall(SYS_getdents64, fd, buf, sizeof buf)) > 0)
         for (long o = 0; o < r;) {
           unsigned short reclen = *(unsigned short *)(buf + o + 16);
           const char *name = buf + o + 19;

@@ -3864,8 +3864,12 @@ pub mod notify {
 
     /// リンクが 0 になったのに、まだ開いている口 (OpenFile: O_PATH も) がある inode と、その口の数。最後の口を閉じた
     /// ときに gone (DELETE_SELF と IGNORED: Linux は file が dentry を持つあいだ d_delete が inode を外さず、最後の
-    /// dput の dentry_unlink_inode で fsnotify_inoderemove)。写し (mmap) と cwd は数えない
-    static GONE_LATER: crate::cell::Bkl<alloc::vec::Vec<(InodeRef, usize)>> = crate::cell::Bkl::new(alloc::vec::Vec::new());
+    /// dput の dentry_unlink_inode で fsnotify_inoderemove)。写し (mmap) と cwd は数えない。大きなロックなしの open
+    /// (file::fast_open) も見るので、自分のロックで守る。持ったまま gone は呼ばない
+    struct Later(alloc::vec::Vec<(InodeRef, usize)>);
+    // 入れるのと取りだすのは大きなロックの中だけで、ロックなしの側は id を見て数を足すだけ (Rc の数は変えない)
+    unsafe impl Send for Later {}
+    static GONE_LATER: crate::spinlock::SpinLock<Later> = crate::spinlock::SpinLock::new(Later(alloc::vec::Vec::new()));
     /// GONE_LATER の長さ (0 なら開く・閉じるで見ない)
     static GONE_PENDING: AtomicUsize = AtomicUsize::new(0);
 
@@ -3886,7 +3890,7 @@ pub mod notify {
         if seen.is_empty() {
             return gone(ino);
         }
-        GONE_LATER.get().push((ino.clone(), seen.len()));
+        GONE_LATER.lock().0.push((ino.clone(), seen.len()));
         GONE_PENDING.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
@@ -3895,7 +3899,7 @@ pub mod notify {
         if GONE_PENDING.load(core::sync::atomic::Ordering::Relaxed) == 0 {
             return;
         }
-        if let Some(e) = GONE_LATER.get().iter_mut().find(|(i, _)| i.id() == ino.id()) {
+        if let Some(e) = GONE_LATER.lock().0.iter_mut().find(|(i, _)| i.id() == ino.id()) {
             e.1 += 1;
         }
     }
@@ -3905,12 +3909,14 @@ pub mod notify {
         if GONE_PENDING.load(core::sync::atomic::Ordering::Relaxed) == 0 {
             return;
         }
-        let list = GONE_LATER.get();
+        let mut later = GONE_LATER.lock();
+        let list = &mut later.0;
         let Some(k) = list.iter().position(|(i, _)| i.id() == ino.id()) else { return };
         list[k].1 -= 1;
         if list[k].1 == 0 {
             let (i, _) = list.swap_remove(k);
             GONE_PENDING.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            drop(later);
             gone(&i);
         }
     }
