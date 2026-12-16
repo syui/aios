@@ -80,4 +80,10 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   eth0 の TCP の送るときの時刻 (SO_TIMESTAMPING) で、書いたバイトの終わりの TCP の番号を出したフレームとくらべる
   (local_seq_no + send_queue)。test/tcptxtsnet.c
 
+- TCP の受ける箱を広げる (`src/socket/tcp.rs` の `set_rx_max`、`tune_rx`、`rx_want`、`grow_rx_buffer`、`src/storage/ring_buffer.rs` の
+  `copy_to`): 足したもの。届くたびに往復の時間と 1 往復に読まれた量を測り、箱が足りなければ `rx_want` が大きさを言う。広げるのは
+  aios の inet.rs (読んだあと。メモリの都合を見る)。窓の倍率は `set_rx_max` の大きさから決める。SYN の窓は倍率をかけずに送るので、
+  `remote_last_win` には倍率で割ったものをおぼえ、`window_to_update` は SYN のあいだは言わない (SYN を送りなおしてしまう)。SACK は
+  3 つまで (もとは 1 つ)。このファイルのテスト (`test_rx_tune_*`、`test_grow_rx_buffer_*`) と test/x86-net.py
+
 smoltcp を上げるときは、新しい版の写しにこれらをあてなおす。

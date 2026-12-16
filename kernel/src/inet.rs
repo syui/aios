@@ -7866,8 +7866,40 @@ pub fn counts() -> Counts {
 
 // ---- 外 (smoltcp) ----
 
+/// 外の TCP の受ける箱のはじめの大きさ。相手は 1 往復に箱 1 つ分しか送れないので、遠い相手から速く来るものは広げる
+/// (smoltcp の rx_want: Linux の tcp_rcv_space_adjust)
 const EXT_RX: usize = 64 * 1024;
 const EXT_TX: usize = 32 * 1024;
+/// 受ける箱をどこまで広げるか (Linux の tcp_rmem[2] の半分が窓になるのと同じくらい: RAM の 256 分の 1 で、8 MiB まで)
+const EXT_RX_MAX: usize = 8 << 20;
+
+/// 受ける箱の上限。SO_RCVBUF を決めたソケットは、その半分 (残りの半分は、Linux では sk_buff の分)
+fn ext_rx_max(s: &Inet) -> usize {
+    let ram = crate::kalloc::npages() * crate::memlayout::PGSIZE;
+    let max = if s.lock_rcvbuf { s.rcvbuf / 2 } else { ram / 256 };
+    max.clamp(EXT_RX, EXT_RX_MAX)
+}
+
+/// 外の TCP のソケット (smoltcp の)
+fn ext_socket(rx_max: usize) -> tcp::Socket<'static> {
+    let mut sock = tcp::Socket::new(tcp::SocketBuffer::new(alloc::vec![0; EXT_RX]), tcp::SocketBuffer::new(alloc::vec![0; EXT_TX]));
+    sock.set_rx_max(rx_max);
+    sock
+}
+
+/// 受ける箱を、足りなければ広げる (読んだすぐあと。メモリがなければ、広げずにそのまま)。みなの箱をあわせて RAM の
+/// 16 分の 1 まで (Linux の tcp_mem の pressure)
+fn ext_grow(h: SocketHandle) {
+    let Some(want) = tcp_sock(h).rx_want() else { return };
+    let Some(n) = net::get() else { return };
+    let all: usize = n.sockets.iter().map(|(_, s)| if let smoltcp::socket::Socket::Tcp(t) = s { t.recv_capacity() } else { 0 }).sum();
+    if all + want > crate::kalloc::npages() * crate::memlayout::PGSIZE / 16 {
+        return;
+    }
+    if let Ok(v) = crate::heap::try_vec(want, false) {
+        tcp_sock(h).grow_rx_buffer(tcp::SocketBuffer::new(v));
+    }
+}
 
 fn tcp_sock(h: SocketHandle) -> &'static mut tcp::Socket<'static> {
     net::get().unwrap().sockets.get_mut::<tcp::Socket>(h)
@@ -7896,8 +7928,7 @@ fn ip6(a: u128) -> IpAddress {
 
 fn ext_connect(u: &InetRef) -> Result<(), i64> {
     let n = net::get().ok_or(-ENETUNREACH)?;
-    let sock = tcp::Socket::new(tcp::SocketBuffer::new(alloc::vec![0; EXT_RX]), tcp::SocketBuffer::new(alloc::vec![0; EXT_TX]));
-    let h = n.sockets.add(sock);
+    let h = n.sockets.add(ext_socket(ext_rx_max(&u.borrow())));
     let (daddr, dport, sport, v6, saddr6, daddr6) = {
         let s = u.borrow();
         (s.daddr, s.dport, s.num, s.v6, s.saddr6, s.daddr6)
@@ -8009,6 +8040,7 @@ fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             let k = if peek { t.peek_slice(&mut buf) } else { t.recv_slice(&mut buf) }.map_err(|_| -ECONNRESET)?;
             buf.truncate(k);
             if !peek {
+                ext_grow(h);
                 net::poll();
             }
             let mut r = Recv::new();
@@ -8474,7 +8506,7 @@ fn ext_listen(u: &InetRef) {
     let want = if s.ext_seen || busy > 0 { EXT_SPARE } else { 1 }.min(room);
     s.ext_seen |= busy > 0;
     for _ in l.len() - busy..want {
-        let mut sock = tcp::Socket::new(tcp::SocketBuffer::new(alloc::vec![0; EXT_RX]), tcp::SocketBuffer::new(alloc::vec![0; EXT_TX]));
+        let mut sock = ext_socket(ext_rx_max(&s));
         sock.set_timeout(Some(smoltcp::time::Duration::from_secs(SYNACK_SECS)));
         if sock.listen(IpListenEndpoint { addr: None, port: s.num }).is_err() {
             break;

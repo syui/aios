@@ -4,6 +4,7 @@
 #   QEMU のつなぎかた (user) は SYN-ACK にすぐ答えるので、ここではイーサネットのフレームを自分でやりとりする (-netdev dgram。
 #   QEMU 7.2 から)。DHCP も ARP も TCP の 3 つの手もこの中の小さな相手が話す。終わりに電源ボタンを押して、止まるかも見る
 #   (QEMU の system_powerdown: 固定のボタンは PM1 のできごとで SCI が来る。kernel/src/ged.rs)。しくじった数を終了コードで
+import hashlib
 import os
 import shutil
 import socket
@@ -16,6 +17,7 @@ import time
 
 top = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 out = os.path.join(top, "build", "x86-net")
+FAR, RTT = 12 << 20, 0.2
 PEER, GUEST = bytes([10, 0, 9, 1]), bytes([10, 0, 9, 15])
 PMAC = bytes([2, 0, 0, 0, 0, 1])
 SYN, FIN, RST, PSH, ACK = 2, 1, 4, 8, 16
@@ -26,6 +28,7 @@ mount -t proc proc /proc; mount -t sysfs sys /sys
 i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.2; done
 dd if=/dev/urandom of=/www/big bs=1k count=1024 2>/dev/null
 httpd -p 80 -h /www
+for f in far lossy; do echo "$f: $(wget -q -O - http://10.0.9.1/$f | md5sum)"; done
 for e in /sys/class/input/input*; do echo "input: $(cat $e/name) $(readlink -f $e | sed 's,.*/devices/,,; s,input/input.*,input,')"; done
 echo "x86-net: ready"
 echo "event: $(dd if=/dev/input/event0 bs=24 count=1 2>/dev/null | od -An -tu2 -j16 | tr -s ' ' | sed 's,^ ,,')"
@@ -49,6 +52,7 @@ class Peer:
         self.s.bind(("127.0.0.1", 0))
         self.to, self.gmac, self.got, self.cv = to, None, [], threading.Condition()
         self.port = self.s.getsockname()[1]
+        self.srv, self.took = {}, {}
         threading.Thread(target=self.run, daemon=True).start()
 
     def ip(self, proto, data, dst=GUEST, mac=None):
@@ -56,8 +60,8 @@ class Peer:
         h = h[:10] + struct.pack("!H", csum(h)) + h[12:]
         self.s.sendto((mac or self.gmac) + PMAC + b"\x08\x00" + h + data, self.to)
 
-    def tcp(self, sport, dport, seq, ack, flags, data=b""):
-        opt = b"\x02\x04\x05\xb4" if flags & SYN else b""
+    def tcp(self, sport, dport, seq, ack, flags, data=b"", opt=b""):
+        opt = opt or (b"\x02\x04\x05\xb4" if flags & SYN else b"")
         h = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xffffffff, ack & 0xffffffff, (20 + len(opt)) << 2, flags, 65535, 0, 0) + opt + data
         c = csum(PEER + GUEST + struct.pack("!BBH", 0, 6, len(h)) + h)
         self.ip(6, h[:16] + struct.pack("!H", c) + h[18:])
@@ -72,9 +76,87 @@ class Peer:
             elif f[12:14] == b"\x08\x00" and f[23] == 6 and f[30:34] == PEER:
                 t = f[34:14 + struct.unpack("!H", f[16:18])[0]]
                 sp, dp, seq, ack, off, fl = struct.unpack("!HHIIBB", t[:14])
+                if dp == 80:
+                    self.serve(sp, seq, ack, fl, struct.unpack("!H", t[14:16])[0], t[20:(off >> 4) * 4], t[(off >> 4) * 4:])
+                    continue
                 with self.cv:
                     self.got.append((time.time(), sp, dp, seq, ack, fl & 0x17, t[(off >> 4) * 4:]))
                     self.cv.notify_all()
+
+    def serve(self, sp, seq, ack, fl, win, opt, data):
+        """aios がこちらの 80 番から落とすとき。SYN のたびに、遠い相手 (send_far) を 1 つ"""
+        if fl & SYN and sp not in self.srv:
+            self.srv[sp] = []
+            threading.Thread(target=self.send_far, args=(sp, seq, opt), daemon=True).start()
+        elif sp in self.srv:
+            self.srv[sp].append((time.time() + RTT, ack, win, opt, data))
+
+    def send_far(self, sp, seq, opt):
+        """RTT 秒はなれた相手: 来たものを RTT 秒あとに見る。箱 (窓) と、倍々に増える cwnd の分だけ送る。/lossy は
+        ところどころ落とし、SACK を見て穴だけ送りなおす"""
+        def options(o):
+            i, r = 0, {}
+            while i < len(o) and o[i]:
+                if o[i] == 1:
+                    i += 1
+                    continue
+                r[o[i]] = o[i + 2:i + o[i + 1]]
+                i += max(2, o[i + 1])
+            return r
+        shift = options(opt).get(3, b"\0")[0]
+        me, inbox, at = 7000, self.srv[sp], 0
+        self.tcp(80, sp, me, seq + 1, SYN | ACK, opt=b"\x02\x04\x05\xb4\x01\x03\x03\x07\x04\x02\x01\x01")
+        base, peer, body, una, sent, edge, cwnd = me + 1, seq + 1, None, 0, 0, 0, 14600
+        lose, sacked, again, t0, moved = set(), set(), {}, time.time(), time.time()
+        while time.time() - t0 < 100:
+            while at < len(inbox) and inbox[at][0] <= time.time():
+                _, ack, win, o, data = inbox[at]
+                at += 1
+                if data:
+                    peer += len(data)
+                    name = data.split()[1].decode()[1:]
+                    body = b"HTTP/1.0 200 OK\r\n\r\n" + far_bytes()
+                    if name == "lossy":
+                        lose = {n * 1460 for n in (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000)}
+                    self.took[name] = None
+                    t0 = moved = time.time()
+                ack = (ack - base) & 0xffffffff
+                if ack > 1 << 31:
+                    continue
+                if ack > una:
+                    cwnd += ack - una
+                    una, moved = ack, time.time()
+                edge = max(edge, ack + (win << shift))
+                s = options(o).get(5, b"")
+                for k in range(0, len(s), 8):
+                    a, b = ((x - base) & 0xffffffff for x in struct.unpack("!II", s[k:k + 8]))
+                    sacked.update(range(a, b, 1460))
+                if body and una >= len(body):
+                    self.took[name] = time.time() - t0
+                    self.tcp(80, sp, base + len(body), peer, ACK | FIN)
+                    return
+            if not body:
+                time.sleep(0.001)
+                continue
+            top, out = max(sacked, default=0), []
+            for a in range(una, top, 1460):
+                if a not in sacked and time.time() - again.get(a, 0) > RTT * 1.2:
+                    out.append(a)
+            if time.time() - moved > 1 and sent > una:
+                out, moved = [una], time.time()
+            for a in out[:32]:
+                again[a] = time.time()
+                self.tcp(80, sp, base + a, peer, ACK, body[a:a + 1460])
+            n = 0
+            while n < 24 and sent < len(body) and sent + len(body[sent:sent + 1460]) <= min(edge, una + cwnd):
+                d = body[sent:sent + 1460]
+                if sent in lose:
+                    again[sent] = time.time()
+                else:
+                    self.tcp(80, sp, base + sent, peer, ACK, d)
+                sent += len(d)
+                n += 1
+            time.sleep(0.001)
 
     def dhcp(self, b, mac):
         o, kind = 240, 0
@@ -168,6 +250,10 @@ class Peer:
         return False, dup, time.time() - t0
 
 
+def far_bytes():
+    return b"".join(hashlib.sha256(b"%d" % i).digest() * 32 for i in range(FAR >> 10))
+
+
 def kernel():
     if os.environ.get("AIOS_KERNEL"):
         return os.environ["AIOS_KERNEL"]
@@ -225,6 +311,11 @@ def main():
         while "x86-net: ready" not in text() and "panic:" not in text() and time.time() < end and q.poll() is None:
             time.sleep(0.2)
         time.sleep(0.3)
+        # 64 KB の箱のままなら、1 往復 0.2 秒に 64 KB なので 38 秒かかる
+        for name, most in (("far", 12), ("lossy", 20)):
+            took, whole = peer.took.get(name), "%s: %s" % (name, hashlib.md5(far_bytes()).hexdigest()) in text()
+            check("12 MiB from a peer 200 ms away%s, in less than %d s" % (" that loses some" if name == "lossy" else "", most), whole and took and took < most, (whole, took))
+            print("   %s: %s s" % (name, took and round(took, 1)))
         for k, late in enumerate((0, 0.02, 0.3)):
             r = [peer.fetch(2000 + k * 10 + i, late) for i in range(3)]
             check("a connection whose ACK comes %d ms after the SYN-ACK" % (late * 1000), r == ["hello"] * 3, r)

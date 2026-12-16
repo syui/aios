@@ -494,10 +494,47 @@ pub struct Socket<'a> {
     /// 0 if not seen or timestamp not enabled
     last_remote_tsval: u32,
 
+    /// aios: how large the receive buffer may get, and what we measured to choose its size.
+    rx_max: usize,
+    rx_tune: RxTune,
+
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
     tx_waker: WakerRegistration,
+}
+
+/// aios: receive buffer auto-tuning (Linux: tcp_rcv_rtt_measure and tcp_rcv_space_adjust). The peer can send one
+/// window per round trip, so the window has to be larger than what the application reads in one.
+#[derive(Debug)]
+struct RxTune {
+    /// The shortest time one whole window took to arrive: the round trip, or a little more.
+    rtt: Option<Duration>,
+    /// Since when, and up to which sequence number, we are measuring `rtt`. What is past the window we offered
+    /// can only be sent after the peer saw a newer one.
+    win_at: Instant,
+    win_end: Option<TcpSeqNumber>,
+    /// The application had read up to `seq` at `at`.
+    at: Instant,
+    seq: TcpSeqNumber,
+    /// The most it read in one round trip.
+    space: usize,
+    /// The size the buffer should have.
+    want: usize,
+}
+
+impl RxTune {
+    const fn new() -> RxTune {
+        RxTune {
+            rtt: None,
+            win_at: Instant::ZERO,
+            win_end: None,
+            at: Instant::ZERO,
+            seq: TcpSeqNumber(0),
+            space: 10 * 1460,
+            want: 0,
+        }
+    }
 }
 
 const DEFAULT_MSS: usize = 536;
@@ -520,7 +557,6 @@ impl<'a> Socket<'a> {
         if rx_capacity > (1 << 30) {
             panic!("receiving buffer too large, cannot exceed 1 GiB")
         }
-        let rx_cap_log2 = mem::size_of::<usize>() * 8 - rx_capacity.leading_zeros() as usize;
 
         Socket {
             state: State::Closed,
@@ -541,7 +577,7 @@ impl<'a> Socket<'a> {
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
-            remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
+            remote_win_shift: Self::win_shift_for(rx_capacity),
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
@@ -558,6 +594,8 @@ impl<'a> Socket<'a> {
             nagle: true,
             tsval_generator: None,
             last_remote_tsval: 0,
+            rx_max: rx_capacity,
+            rx_tune: RxTune::new(),
             congestion_controller: congestion::AnyController::new(),
 
             #[cfg(feature = "async")]
@@ -826,10 +864,89 @@ impl<'a> Socket<'a> {
         self.state
     }
 
-    fn reset(&mut self) {
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
+    /// The window scale that lets us offer a window of `capacity` octets.
+    fn win_shift_for(capacity: usize) -> u8 {
+        let log2 = mem::size_of::<usize>() * 8 - capacity.leading_zeros() as usize;
+        log2.saturating_sub(16) as u8
+    }
 
+    /// aios: let the receive buffer grow up to `max` octets (see [rx_want](#method.rx_want)). The window scale is
+    /// settled in the handshake, so this has to be called before `connect` or `listen`.
+    pub fn set_rx_max(&mut self, max: usize) {
+        debug_assert!(matches!(self.state, State::Closed));
+        self.rx_max = max.min(1 << 30).max(self.rx_buffer.capacity());
+        self.remote_win_shift = Self::win_shift_for(self.rx_max);
+    }
+
+    /// aios: the size the receive buffer should have, if it is too small for how fast the application reads what
+    /// the peer sends in one round trip. Hand the new storage to [grow_rx_buffer](#method.grow_rx_buffer).
+    pub fn rx_want(&self) -> Option<usize> {
+        (self.rx_tune.want > self.rx_buffer.capacity()).then_some(self.rx_tune.want)
+    }
+
+    /// aios: go on with a larger receive buffer. What has arrived (also after a hole) is moved.
+    pub fn grow_rx_buffer<T>(&mut self, storage: T)
+    where
+        T: Into<SocketBuffer<'a>>,
+    {
+        let mut new: SocketBuffer<'a> = storage.into();
+        if new.capacity() <= self.rx_buffer.capacity() {
+            return;
+        }
+        let len = self.rx_buffer.len();
+        let held = len + self.assembler.iter_data(0).last().map_or(0, |(_, right)| right);
+        self.rx_buffer.copy_to(&mut new, held);
+        new.enqueue_unallocated(len);
+        self.rx_buffer = new;
+    }
+
+    /// aios: measure the round trip and how much the application reads in one (called when data has arrived).
+    fn tune_rx(&mut self, now: Instant) {
+        let capacity = self.rx_buffer.capacity();
+        // No window scaling: more than 64 KiB cannot be offered.
+        let max = self.rx_max.min((u16::MAX as usize) << self.remote_win_shift);
+        if capacity >= max {
+            return;
+        }
+        let Some(last_ack) = self.remote_last_ack else {
+            return;
+        };
+        let next = self.remote_seq_no + self.rx_buffer.len();
+        let offered = last_ack + ((self.remote_last_win as usize) << self.remote_win_shift);
+        let t = &mut self.rx_tune;
+        match t.win_end {
+            None => {
+                t.at = now;
+                t.seq = self.remote_seq_no;
+            }
+            Some(end) if next >= end => {
+                let took = (now - t.win_at).max(Duration::from_millis(1));
+                t.rtt = Some(t.rtt.map_or(took, |r| r.min(took)));
+            }
+            Some(_) => {}
+        }
+        if t.win_end.map_or(true, |end| next >= end) {
+            t.win_at = now;
+            t.win_end = Some(offered.max(next + 1));
+        }
+        let Some(rtt) = t.rtt else { return };
+        if now - t.at < rtt {
+            return;
+        }
+        let read = self.remote_seq_no - t.seq;
+        if read > t.space {
+            // Twice as much: a sender that is still getting faster sends twice as much in the next round trip.
+            let want = 2 * read + 16 * 1460;
+            if want > capacity {
+                t.want = want.max(2 * capacity).min(max);
+            }
+            t.space = read;
+        }
+        t.at = now;
+        t.seq = self.remote_seq_no;
+    }
+
+    fn reset(&mut self) {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
@@ -846,7 +963,8 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        self.remote_win_shift = Self::win_shift_for(self.rx_max);
+        self.rx_tune = RxTune::new();
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.recover = None;
@@ -1447,6 +1565,17 @@ impl<'a> Socket<'a> {
                     .map(|(left, right)| (left as u32, right as u32))
                     .next();
             }
+
+            // aios: and two more (Linux sends up to four), so that the sender can fill several holes at once.
+            let first = reply_repr.sack_ranges[0];
+            let ack = reply_repr.ack_number.map(|s| s.0 as usize).unwrap_or(0);
+            let mut others = self
+                .assembler
+                .iter_data(ack)
+                .map(|(left, right)| (left as u32, right as u32))
+                .filter(|r| Some(*r) != first);
+            reply_repr.sack_ranges[1] = others.next();
+            reply_repr.sack_ranges[2] = others.next();
         }
 
         // Since the sACK option may have changed the length of the payload, update that.
@@ -2096,6 +2225,7 @@ impl<'a> Socket<'a> {
                 self.rx_buffer.len() + contig_len
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
+            self.tune_rx(cx.now());
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]
@@ -2303,9 +2433,8 @@ impl<'a> Socket<'a> {
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
     fn window_to_update(&self) -> bool {
         match self.state {
-            State::SynSent
-            | State::SynReceived
-            | State::Established
+            // aios: not while the SYN is out: that would send it again.
+            State::Established
             | State::FinWait1
             | State::FinWait2 => {
                 let new_win = self.scaled_window();
@@ -2631,7 +2760,11 @@ impl<'a> Socket<'a> {
         // We've sent a packet successfully, so we can update the internal state now.
         self.remote_last_seq = repr.seq_number + repr.segment_len();
         self.remote_last_ack = repr.ack_number;
-        self.remote_last_win = repr.window_len;
+        // aios: the window of a SYN is not scaled.
+        self.remote_last_win = match repr.control {
+            TcpControl::Syn => repr.window_len >> self.remote_win_shift,
+            _ => repr.window_len,
+        };
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -8528,5 +8661,115 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    // =========================================================================================//
+    // aios: receive buffer auto-tuning.
+    // =========================================================================================//
+
+    /// A peer that always fills the window we offered `rtt` ms ago, over a link of `rate` octets per ms.
+    /// Returns the size of the receive buffer in the end.
+    fn far_peer(s: &mut TestSocket, rtt: i64, rate: usize, rounds: usize) -> usize {
+        let shift = s.remote_win_shift;
+        let data = [7u8; 1460];
+        let (mut sent, mut now) = (0usize, 1000);
+        let mut edge = s.rx_buffer.window().min(65535);
+        for _ in 0..rounds {
+            let (start, mut room, mut next) = (now, 0, edge);
+            while sent + 1460 <= edge {
+                if room < 1460 {
+                    now += 1;
+                    room += rate;
+                    continue;
+                }
+                room -= 1460;
+                let seg = TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + sent,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: &data,
+                    ..SEND_TEMPL
+                };
+                send(s, Instant::from_millis(now), &seg);
+                sent += 1460;
+                assert_eq!(s.recv_slice(&mut [0; 1460]), Ok(1460));
+                if let Some(want) = s.rx_want() {
+                    s.grow_rx_buffer(SocketBuffer::new(vec![0; want]));
+                    assert_eq!(s.recv_capacity(), want);
+                }
+                let cx = &mut s.cx;
+                cx.set_now(Instant::from_millis(now));
+                s.socket
+                    .dispatch(cx, |_, (_, r)| {
+                        let ack = (r.ack_number.unwrap() - (REMOTE_SEQ + 1)) as usize;
+                        next = next.max(ack + ((r.window_len as usize) << shift));
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+            }
+            now = now.max(start + rtt);
+            edge = next;
+        }
+        s.recv_capacity()
+    }
+
+    fn tuned(max: usize) -> TestSocket {
+        let mut s = socket_established_with_buffer_sizes(64, 65536);
+        s.state = State::Closed;
+        s.set_rx_max(max);
+        s.state = State::Established;
+        s.remote_last_win = s.scaled_window();
+        s
+    }
+
+    #[test]
+    fn test_rx_tune_far_peer_gets_the_whole_buffer() {
+        // 200 ms away, 125 MB/s: one window per round trip, so as much as we may.
+        assert_eq!(far_peer(&mut tuned(8 << 20), 200, 125_000, 16), 8 << 20);
+        // Without window scaling there is nothing to offer past 64 KiB.
+        let mut s = tuned(8 << 20);
+        s.remote_win_shift = 0;
+        s.remote_last_win = s.scaled_window();
+        assert_eq!(far_peer(&mut s, 200, 125_000, 16), 65536);
+        // Not allowed to grow: as before.
+        assert_eq!(far_peer(&mut tuned(65536), 200, 125_000, 16), 65536);
+    }
+
+    #[test]
+    fn test_rx_tune_stops_where_the_link_is_full() {
+        // 100 Mbit/s and 1 ms: 64 KiB are already more than the link holds.
+        assert!(far_peer(&mut tuned(8 << 20), 1, 12_500, 400) <= 512 << 10);
+        // 10 Mbit/s and 100 ms hold 125 KB: no more than a few times that.
+        assert!(far_peer(&mut tuned(8 << 20), 100, 1_250, 40) <= 1 << 20);
+    }
+
+    #[test]
+    fn test_grow_rx_buffer_keeps_what_came_after_a_hole() {
+        let mut s = tuned(1 << 20);
+        let bytes: Vec<u8> = (0..60_000u32).map(|i| (i * 7 / 3) as u8).collect();
+        let seg = |s: &mut TestSocket, a: usize, b: usize| {
+            let r = TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + a,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &bytes[a..b],
+                ..SEND_TEMPL
+            };
+            send(s, Instant::from_millis(0), &r);
+        };
+        // Read a part first, so that the ring starts in the middle and what comes later wraps around.
+        for a in (0..40_000).step_by(1000) {
+            seg(&mut s, a, a + 1000);
+        }
+        let mut got = vec![0; 39_000];
+        assert_eq!(s.recv_slice(&mut got), Ok(39_000));
+        assert_eq!(got[..], bytes[..39_000]);
+        seg(&mut s, 42_000, 45_000);
+        seg(&mut s, 50_000, 60_000);
+        s.grow_rx_buffer(SocketBuffer::new(vec![0xff; 1 << 20]));
+        assert_eq!((s.recv_capacity(), s.recv_queue()), (1 << 20, 1000));
+        seg(&mut s, 45_000, 50_000);
+        seg(&mut s, 40_000, 42_000);
+        let mut got = vec![0; 30_000];
+        assert_eq!(s.recv_slice(&mut got), Ok(21_000));
+        assert_eq!(got[..21_000], bytes[39_000..]);
     }
 }

@@ -166,7 +166,7 @@ Arch からでないもの: base、aikernel、aiboot、coreutils、sudo-rs、ca-
    | archive.archlinux.org | 0.27 秒 | 0.21 MB/s | 0.83 MB/s | 1.69 MB/s | 0.24 MB/s |
    | geo.mirror.pkgbuild.com | 0.14 秒 | 0.41 MB/s | 1.62 MB/s | 3.12 MB/s | 0.46 MB/s |
 
-   近い相手 (LAN) では往復が短いので 10 MB/s 出て、目立たなかった。直すのは、箱を大きくすること (doc/todo.json の `tcp-window`)
+   近い相手 (LAN) では往復が短いので 10 MB/s 出て、目立たなかった。直した: 箱を読む速さに合わせて広げる (doc/net.md)
 2. **fsync が、ほかのファイルの書き残しもみな待つ** (doc/fs.md の「fsync、sync_file_range と vmsplice」)。ap はパッケージごとに
    fsync するので、nvidia-utils を広げたあとの 0.2 MB の vulkan-icd-loader が、USB に 1 GB 書きおわるまで 4 分止まった。ap の
    ファイルが tmpfs にあっても同じ (`fsync-file`)

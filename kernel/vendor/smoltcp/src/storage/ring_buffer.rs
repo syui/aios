@@ -337,6 +337,18 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         size_1 + size_2
     }
 
+    /// aios: copy the first `n` elements, allocated or not, to the start of the empty buffer `to`.
+    pub fn copy_to(&self, to: &mut RingBuffer<'a, T>, n: usize)
+    where
+        T: Copy,
+    {
+        let n = n.min(self.capacity()).min(to.capacity());
+        let front = n.min(self.capacity() - self.read_at);
+        to.clear();
+        to.storage[..front].copy_from_slice(&self.storage[self.read_at..self.read_at + front]);
+        to.storage[front..n].copy_from_slice(&self.storage[..n - front]);
+    }
+
     /// Enqueue the given number of unallocated buffer elements.
     ///
     /// # Panics
