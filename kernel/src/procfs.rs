@@ -2323,7 +2323,7 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
         let t = files.get();
         for n in 0..t.fds.len() {
             if let Some((f, _)) = t.get_other(n as u64) {
-                let _ = writeln!(out, "fd {} {}", n, fd_state(&f.borrow()));
+                let _ = writeln!(out, "fd {} {}", n, f.try_borrow().map_or_else(|_| "busy".into(), |f| fd_state(&f)));
             }
         }
     }

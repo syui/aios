@@ -38,6 +38,15 @@ dd if=/dev/urandom of=/big bs=1M count=24 2>/dev/null; md5sum /big > /big.md5; s
 echo "count: $(cat /count)"
 echo 3 > /proc/sys/vm/drop_caches
 md5sum -c /big.md5
+# /boot (USB の FAT) に書くのを待って眠っているあいだに、ほかの CPU から、そのファイルを開いているプロセスをのぞく
+if [ -e /k ]; then
+  cmp /k /boot/Image && echo "fat again: ok"
+elif [ "$(cat /boot/esp)" = stick ] && [ -n "$(sed -n 's,^/dev/sda1 /boot vfat rw.*,y,p' /proc/mounts)" ]; then
+  mount -t tmpfs t /tmp; dd if=/dev/urandom of=/k bs=1M count=6 2>/dev/null; echo old > /boot/Image
+  (dd if=/k of=/boot/Image.new bs=8k 2>/dev/null; touch /tmp/fin) &
+  while [ ! -e /tmp/fin ]; do for p in /proc/[0-9]*; do cat $p/stack; ls -l $p/fd; done > /dev/null 2>&1; ls -l /boot > /dev/null; done
+  mv /boot/Image.new /boot/Image; cmp /k /boot/Image && [ ! -e /boot/Image.new ] && echo "fat: ok"
+fi
 o=$(cat /other 2>/dev/null)
 if [ -n "$o" ]; then
   blockdev --setrw /dev/$o && echo hello | dd of=/dev/$o bs=512 seek=40 conv=notrunc 2>/dev/null && echo "setrw: $(dd if=/dev/$o bs=512 skip=40 count=1 2>/dev/null | head -1)"
@@ -182,9 +191,9 @@ def main():
     log = boot(elf, "usb", "root=PARTUUID=%s rw" % stick.upper())
     check("root on USB by PARTUUID, the NVMe disk is left alone", log,
           ["leaving the NVMe disk alone", "root: stick on /dev/sda2 ext4", "boot: stick", "disks: sda sda1 sda2 sdb sdb1 \n", "write sda: yes (ro 0, 0)",
-           "write sdb: Operation not permitted (ro 1, 1)", "count: 1", "setrw: hello"] + good, ["nvme"])
+           "write sdb: Operation not permitted (ro 1, 1)", "count: 1", "setrw: hello", "fat: ok"] + good, ["nvme"])
     log = boot(elf, "again", "root=/dev/sda2")
-    check("again, by name: what was written is there", log, ["root: stick on /dev/sda2 ext4", "count: 2"] + good, ["nvme"])
+    check("again, by name: what was written is there", log, ["root: stick on /dev/sda2 ext4", "count: 2", "fat again: ok"] + good, ["nvme"])
     log = boot(elf, "hidden", "root=PARTUUID=%s" % linux)
     check("a root on the NVMe disk by PARTUUID is not looked for", log, ["leaving the NVMe disk alone", "block: PARTUUID=%s not found" % linux], ["nvme", "stick", "other"])
     log = boot(elf, "none", "")

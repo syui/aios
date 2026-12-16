@@ -4,8 +4,15 @@
 // 長い名前 (LFN) を読み書きする。8.3 に収まる名前は短い名前だけにし、小文字は
 // NT の小文字の印 (Linux の vfat や Windows と同じ) で表す。
 // 持ち主やモードはないので、ディレクトリは 0755、ファイルは 0755 (実行もできるように) に見せる。
-// FAT (クラスタの表) はメモリに持ち、書きかえたセクタを操作の終わりにすべての写しに書く。
+// FAT (クラスタの表) とディレクトリのセクタはメモリに持つ。書きかえたものは、名前を変える操作 (作る、消す、rename、
+// 切りつめる) なら終わりに書き、write なら close か sync か 1 秒ごとの書き出しまで待つ (write のたびに FAT の写しと
+// FSInfo とディレクトリを書くと、USB のメモリでは 20 MB に数分かかる)。順は、伸ばすときは FAT → ディレクトリ、
+// 放すときはディレクトリ → FAT (途中で電源が切れても、名前が空いたクラスタを指さないように)。
 // FAT32 の FSInfo (空きの数と次の空き) も FAT を書くときに書きなおす。
+//
+// USB のディスクは読み書きを待つあいだ眠る (ほかの CPU が大きなロックをとる) ので、操作はファイルシステムごとの眠る
+// ロック (lock) で 1 つずつにして、RefCell は読み書きをまたいで借りない。開いたファイルも借りたままにしない (sleeps)。
+// meta は、開いたファイルを借りて呼ばれることがある (lseek の SEEK_END) ので、覚えていればロックも読み書きもしない。
 use crate::block::{self, Part, SECTOR};
 use crate::tmpfs::statfs_bytes;
 use crate::vfs::*;
@@ -15,7 +22,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 const ATTR_RO: u8 = 0x01;
 const ATTR_VOLUME: u8 = 0x08;
@@ -47,6 +54,11 @@ pub struct FatFs {
     hint: RefCell<u32>,
     /// 書きかえて、まだディスクに書いていない FAT のセクタ
     dirty: RefCell<BTreeSet<u64>>,
+    /// ディレクトリのセクタの覚え (区画の中のセクタ → 中身と、まだディスクに書いていないか)
+    dirs: RefCell<BTreeMap<u64, ([u8; SECTOR], bool)>>,
+    /// 眠るロック: 持っているプロセスの pid と、重ねてとった数
+    owner: Cell<u32>,
+    depth: Cell<u32>,
     /// 鎖の覚え (最初のクラスタ → 鎖)。大きいファイルを何度もたどらないように
     chains: RefCell<BTreeMap<u32, Rc<Vec<u32>>>>,
     /// FAT32 の FSInfo のセクタ (0 はなし)
@@ -57,6 +69,30 @@ pub struct FatFs {
 
 /// 1 回に読み書きする大きさの上限
 const IO_MAX: usize = 64 * 1024;
+/// ディレクトリのセクタをいくつまで覚えるか (書いていないものは数によらず持つ)
+const DIRS_MAX: usize = 512;
+
+/// FatFs::lock の番
+struct Held<'a>(&'a FatFs);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let n = self.0.depth.get() - 1;
+        self.0.depth.set(n);
+        if n == 0 {
+            crate::proc::wakeup(self.0.chan());
+        }
+    }
+}
+
+impl Drop for FatFs {
+    /// umount のあと: ふつうは close か sync で書けている (MAP_SHARED で書いてすぐの umount だけのこる)
+    fn drop(&mut self) {
+        if let Err(e) = self.commit() {
+            crate::println!("vfat: error {}", e);
+        }
+    }
+}
 
 /// ディレクトリの中のエントリの場所: (ディレクトリの最初のクラスタ (0 は FAT16 のルート), 何番目か)
 #[derive(Clone, Copy, PartialEq)]
@@ -170,6 +206,9 @@ impl FatFs {
             fat: RefCell::new(fat),
             hint: RefCell::new(2),
             dirty: RefCell::new(BTreeSet::new()),
+            dirs: RefCell::new(BTreeMap::new()),
+            owner: Cell::new(0),
+            depth: Cell::new(0),
             chains: RefCell::new(BTreeMap::new()),
             info,
             _disk: crate::block::DiskRef::new(p.disk),
@@ -185,6 +224,21 @@ impl FatFs {
     }
 
     // ---- FAT (クラスタの鎖) ----
+
+    fn chan(&self) -> usize {
+        &self.owner as *const _ as usize
+    }
+
+    /// ファイルシステムの操作を 1 つずつに (読み書きを待って眠るあいだも)。同じプロセスは重ねてとれる
+    fn lock(&self) -> Held<'_> {
+        let me = crate::proc::try_current().map_or(0, |p| p.pid);
+        while self.depth.get() != 0 && self.owner.get() != me {
+            crate::proc::sleep_nointr(self.chan());
+        }
+        self.owner.set(me);
+        self.depth.set(self.depth.get() + 1);
+        Held(self)
+    }
 
     fn eoc(&self) -> u32 {
         if self.fat32 { 0x0fff_ffff } else { 0xffff }
@@ -234,27 +288,83 @@ impl FatFs {
         Ok(())
     }
 
-    /// 書きかえた FAT のセクタを、すべての写しに書く
-    fn flush(&self) -> Result<(), i64> {
+    /// 書きかえた FAT のセクタを、すべての写しに書く。しくじったら、書いていない印を戻す (次の書き出しでまた書く)
+    fn put_fat(&self) -> Result<(), i64> {
         let dirty = core::mem::take(&mut *self.dirty.borrow_mut());
         if dirty.is_empty() {
             return Ok(());
         }
-        if self.info != 0 {
-            let mut sec = [0u8; SECTOR];
-            block::read_part(&self.part, self.info, &mut sec)?;
-            sec[488..492].copy_from_slice(&(self.free_count() as u32).to_le_bytes());
-            sec[492..496].copy_from_slice(&self.hint.borrow().to_le_bytes());
-            block::write_part(&self.part, self.info, &sec)?;
+        let r = (|| {
+            if self.info != 0 {
+                let mut sec = [0u8; SECTOR];
+                block::read_part(&self.part, self.info, &mut sec)?;
+                sec[488..492].copy_from_slice(&(self.free_count() as u32).to_le_bytes());
+                sec[492..496].copy_from_slice(&self.hint.borrow().to_le_bytes());
+                block::write_part(&self.part, self.info, &sec)?;
+            }
+            // 続いたセクタはまとめて
+            let v: Vec<u64> = dirty.iter().copied().collect();
+            for run in v.chunk_by(|a, b| a + 1 == *b).flat_map(|r| r.chunks(IO_MAX / SECTOR)) {
+                let at = run[0] as usize * SECTOR;
+                let data = self.fat.borrow()[at..at + run.len() * SECTOR].to_vec();
+                for i in 0..self.nfats {
+                    block::write_part(&self.part, self.fat_start + i * self.fat_sectors + run[0], &data)?;
+                }
+            }
+            Ok(())
+        })();
+        if r.is_err() {
+            self.dirty.borrow_mut().extend(dirty);
         }
-        let fat = self.fat.borrow();
+        r
+    }
+
+    /// 書きかえたディレクトリのセクタを書く
+    fn put_dirs(&self) -> Result<(), i64> {
+        let dirty: Vec<u64> = self.dirs.borrow().iter().filter(|(_, d)| d.1).map(|(s, _)| *s).collect();
         for s in dirty {
-            let data = &fat[s as usize * SECTOR..(s as usize + 1) * SECTOR];
-            for i in 0..self.nfats {
-                block::write_part(&self.part, self.fat_start + i * self.fat_sectors + s, data)?;
+            let Some(sec) = self.dirs.borrow().get(&s).map(|d| d.0) else { continue };
+            block::write_part(&self.part, s, &sec)?;
+            if let Some(d) = self.dirs.borrow_mut().get_mut(&s) {
+                d.1 = d.0 != sec;
             }
         }
         Ok(())
+    }
+
+    /// 書いていないものをみな書く (FAT が先)
+    fn commit(&self) -> Result<(), i64> {
+        self.put_fat()?;
+        self.put_dirs()
+    }
+
+    /// ディレクトリのセクタ s の中身に f を (覚えていなければ読む)。f が真を返せば、書いていない印をつける
+    fn dir_sector<R>(&self, s: u64, f: impl FnOnce(&mut [u8; SECTOR]) -> (R, bool)) -> Result<R, i64> {
+        let known = self.dirs.borrow().contains_key(&s);
+        let _l = if known { None } else { Some(self.lock()) };
+        if !self.dirs.borrow().contains_key(&s) {
+            let mut sec = [0u8; SECTOR];
+            block::read_part(&self.part, s, &mut sec)?;
+            let mut m = self.dirs.borrow_mut();
+            if m.len() >= DIRS_MAX {
+                m.retain(|_, d| d.1);
+            }
+            m.insert(s, (sec, false));
+        }
+        let mut m = self.dirs.borrow_mut();
+        let d = m.get_mut(&s).ok_or(-EIO)?;
+        let (r, wrote) = f(&mut d.0);
+        d.1 |= wrote;
+        Ok(r)
+    }
+
+    /// クラスタ c が空くか、新しく使われる: ディレクトリだったときの覚えを捨てる
+    fn forget_dir(&self, c: u32) {
+        let s = self.cluster_sector(c);
+        let mut m = self.dirs.borrow_mut();
+        for k in s..s + (self.csize / SECTOR) as u64 {
+            m.remove(&k);
+        }
     }
 
     /// 空いたクラスタを 1 つとって鎖の終わりにする (zero なら中身を 0 に)
@@ -265,6 +375,7 @@ impl FatFs {
             if self.next(c) == 0 {
                 self.set_next(c, self.eoc())?;
                 *self.hint.borrow_mut() = c + 1;
+                self.forget_dir(c);
                 if zero {
                     self.write_cluster(c, 0, &vec![0u8; self.csize])?;
                 }
@@ -278,6 +389,7 @@ impl FatFs {
     fn free_chain(&self, mut c: u32) -> Result<(), i64> {
         while !self.is_end(c) {
             let n = self.next(c);
+            self.forget_dir(c);
             self.set_next(c, 0)?;
             c = n;
         }
@@ -378,17 +490,15 @@ impl FatFs {
 
     fn read_entry(&self, dir: u32, idx: usize) -> Result<Option<[u8; 32]>, i64> {
         let Some((s, o)) = self.entry_pos(dir, idx, false)? else { return Ok(None) };
-        let mut sec = [0u8; SECTOR];
-        block::read_part(&self.part, s, &mut sec)?;
-        Ok(Some(sec[o..o + 32].try_into().unwrap()))
+        self.dir_sector(s, |sec| (Some(sec[o..o + 32].try_into().unwrap()), false))
     }
 
     fn write_entry(&self, dir: u32, idx: usize, e: &[u8; 32]) -> Result<(), i64> {
         let (s, o) = self.entry_pos(dir, idx, true)?.ok_or(-EIO)?;
-        let mut sec = [0u8; SECTOR];
-        block::read_part(&self.part, s, &mut sec)?;
-        sec[o..o + 32].copy_from_slice(e);
-        block::write_part(&self.part, s, &sec)
+        self.dir_sector(s, |sec| {
+            sec[o..o + 32].copy_from_slice(e);
+            ((), true)
+        })
     }
 
     /// ディレクトリの中身: (名前, 短い名前のエントリの位置, その 32 バイト, LFN を含めた最初の位置)
@@ -718,7 +828,24 @@ impl Inode for FatNode {
         self
     }
 
+    /// USB のディスクは、読み書きを待つあいだ眠る
+    fn sleeps(&self) -> bool {
+        true
+    }
+
+    /// close: write がのこした FAT とディレクトリを書く
+    fn flush(&self) -> Result<(), i64> {
+        let _l = self.fs.lock();
+        self.fs.commit()
+    }
+
+    fn sync(&self) -> Result<(), i64> {
+        let _l = self.fs.lock();
+        self.fs.commit()
+    }
+
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
+        let _l = self.fs.lock();
         let e = self.entry()?.ok_or(-EISDIR)?;
         if e[11] & ATTR_DIR != 0 {
             return Err(-EISDIR);
@@ -735,6 +862,7 @@ impl Inode for FatNode {
     }
 
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        let _l = self.fs.lock();
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
         crate::vm::file_changed(self.id());
         let r = (|| -> Result<usize, i64> {
@@ -761,7 +889,6 @@ impl Inode for FatNode {
             last = Some(c);
             have += 1;
         }
-        self.fs.flush()?;
         let chain = self.fs.chain(cluster_of(&e));
         self.fs.file_io(&chain, off, buf.len(), |base, o, d, n| self.fs.io(base, o, n, |t, r| t[r].copy_from_slice(&buf[d..d + n]), true))?;
         if end > u32_at(&e, 28) as usize {
@@ -794,6 +921,8 @@ impl Inode for FatNode {
     }
 
     fn truncate(&self, len: usize) -> Result<(), i64> {
+        let _l = self.fs.lock();
+        self.fs.commit()?;
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を、前と後に捨てる
         crate::vm::file_changed(self.id());
         let r = (|| -> Result<(), i64> {
@@ -822,7 +951,8 @@ impl Inode for FatNode {
         e[28..32].copy_from_slice(&(len as u32).to_le_bytes());
         stamp_write(&mut e);
         self.save(&e)?;
-        self.fs.flush()
+        self.fs.put_dirs()?;
+        self.fs.put_fat()
             })();
         crate::vm::file_changed(self.id());
         r
@@ -833,6 +963,7 @@ impl Inode for FatNode {
     }
 
     fn lookup(&self, name: &str) -> Result<InodeRef, i64> {
+        let _l = self.fs.lock();
         let dir = self.check_dir()?;
         if name == "." {
             return Ok(self.node(self.loc));
@@ -842,6 +973,7 @@ impl Inode for FatNode {
     }
 
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
+        let _l = self.fs.lock();
         let dir = self.check_dir()?;
         Ok(self
             .fs
@@ -856,6 +988,7 @@ impl Inode for FatNode {
     }
 
     fn create(&self, name: &str, _mode: u32, node: NewNode) -> Result<InodeRef, i64> {
+        let _l = self.fs.lock();
         let dir = self.check_dir()?;
         if self.fs.find(dir, name).is_ok() {
             return Err(-EEXIST);
@@ -881,7 +1014,7 @@ impl Inode for FatNode {
             _ => return Err(-EPERM), // リンクやデバイスは作れない
         };
         self.fs.slot_changed(dir, idx);
-        self.fs.flush()?;
+        self.fs.commit()?;
         Ok(self.node(Some(Loc { dir, idx })))
     }
 
@@ -890,6 +1023,8 @@ impl Inode for FatNode {
     }
 
     fn unlink(&self, name: &str, rmdir: bool) -> Result<(), i64> {
+        let _l = self.fs.lock();
+        self.fs.commit()?;
         let dir = self.check_dir()?;
         let (idx, e, first) = self.fs.find(dir, name)?;
         let is_dir = e[11] & ATTR_DIR != 0;
@@ -901,11 +1036,14 @@ impl Inode for FatNode {
         }
         self.fs.slot_changed(dir, idx);
         self.fs.remove_entries(dir, first, idx)?;
+        self.fs.put_dirs()?;
         self.fs.free_chain(cluster_of(&e))?;
-        self.fs.flush()
+        self.fs.put_fat()
     }
 
     fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        let _l = self.fs.lock();
+        self.fs.commit()?;
         let dir = self.check_dir()?;
         let nd = newdir.as_any().downcast_ref::<FatNode>().ok_or(-EXDEV)?;
         let ndir = nd.check_dir()?;
@@ -913,11 +1051,11 @@ impl Inode for FatNode {
         if dir == ndir && old == new {
             return Ok(());
         }
-        // 置きかえられる先があれば消す
-        if let Ok((i2, e2, f2)) = self.fs.find(ndir, new) {
-            if dir == ndir && i2 == idx {
-                // 大文字小文字だけの違い: 消してから作りなおす
-            } else {
+        // 先があれば、そのエントリを書きかえる (Linux の vfat_rename も。消してから作ると、そのあいだに電源が切れたとき
+        // どちらの名前もない: /boot のカーネルを入れかえるところ)。大文字小文字だけの違いなら、消してから作りなおす
+        let mut gone = 0;
+        let to = match self.fs.find(ndir, new) {
+            Ok((i2, e2, _)) if dir != ndir || i2 != idx => {
                 if e2[11] & ATTR_DIR != 0 {
                     if e[11] & ATTR_DIR == 0 {
                         return Err(-EISDIR);
@@ -925,21 +1063,33 @@ impl Inode for FatNode {
                     if !self.fs.list(cluster_of(&e2))?.is_empty() {
                         return Err(-ENOTEMPTY);
                     }
+                } else if e[11] & ATTR_DIR != 0 {
+                    return Err(-ENOTDIR);
                 }
-                self.fs.slot_changed(ndir, i2);
-                self.fs.remove_entries(ndir, f2, i2)?;
-                self.fs.free_chain(cluster_of(&e2))?;
+                gone = cluster_of(&e2);
+                Some(i2)
             }
-        }
+            _ => None,
+        };
         self.fs.slot_changed(dir, idx);
-        self.fs.remove_entries(dir, first, idx)?;
-        let ni = self.fs.add_entry(ndir, new, e[11], cluster_of(&e), u32_at(&e, 28))?;
+        let ni = match to {
+            Some(i) => i,
+            None => {
+                self.fs.remove_entries(dir, first, idx)?;
+                self.fs.add_entry(ndir, new, e[11], cluster_of(&e), u32_at(&e, 28))?
+            }
+        };
         self.fs.slot_changed(ndir, ni);
         // 日時はそのまま
         let mut ne = self.fs.read_entry(ndir, ni)?.ok_or(-EIO)?;
-        ne[13..26].copy_from_slice(&e[13..26]);
+        ne[11] = e[11];
+        ne[13..32].copy_from_slice(&e[13..32]);
         set_cluster(&mut ne, cluster_of(&e));
         self.fs.write_entry(ndir, ni, &ne)?;
+        if to.is_some() {
+            self.fs.put_dirs()?;
+            self.fs.remove_entries(dir, first, idx)?;
+        }
         // ディレクトリを移したら .. を直す
         if e[11] & ATTR_DIR != 0 && dir != ndir {
             if let Some(mut dd) = self.fs.read_entry(cluster_of(&e), 1)? {
@@ -947,10 +1097,15 @@ impl Inode for FatNode {
                 self.fs.write_entry(cluster_of(&e), 1, &dd)?;
             }
         }
-        self.fs.flush()
+        // 新しい名前がディスクにのってから、置きかえられたものの場所を空ける
+        self.fs.put_fat()?;
+        self.fs.put_dirs()?;
+        self.fs.free_chain(gone)?;
+        self.fs.put_fat()
     }
 
     fn set_mode(&self, mode: u32) -> Result<(), i64> {
+        let _l = self.fs.lock();
         // 書けるかどうかだけを読み取り専用の印に
         if let Some(mut e) = self.entry()? {
             if mode & 0o222 == 0 { e[11] |= ATTR_RO } else { e[11] &= !ATTR_RO }
@@ -968,6 +1123,7 @@ impl Inode for FatNode {
     }
 
     fn set_mtime(&self, ns: u64) -> Result<(), i64> {
+        let _l = self.fs.lock();
         if let Some(mut e) = self.entry()? {
             let (date, time) = fat_datetime(ns / 1_000_000_000);
             e[22..24].copy_from_slice(&time.to_le_bytes());
