@@ -1059,7 +1059,9 @@ pub fn read_cached(ino: &InodeRef, off: usize, buf: &mut [u8]) -> Result<usize, 
             None => {
                 return match ino.read_at(pos, &mut buf[done..n]) {
                     Ok(k) => Ok(done + k),
-                    Err(_) if done > 0 => Ok(done),
+                    // 書かれたのでやりなおし (file::read_sleepable) は、ここまでの分にしない: ふつうのファイルの read が、
+                    // 終わりでもないのに短く返ることになる (Linux では起きないので、読めなかったとするプログラムがある)
+                    Err(e) if done > 0 && e != -crate::vfs::ERETRY => Ok(done),
                     Err(e) => Err(e),
                 };
             }
