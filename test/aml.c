@@ -1,6 +1,6 @@
 // ACPI の AML を動かした答えを /sys でくらべる (test/aml-ssdt.py の SSDT をわたして): /sys/bus/acpi
 // の AIOS000N:00 (と ARG のもの) ごとに、path、hid、uid、description、status (読むたびに _STA を動かす: 2 度読む)、
-// modalias と、/sys/devices/platform の同じ名前の装置があるか (_CRS を動かせたか: Linux の
+// modalias と、/sys/bus/platform/devices に同じ名前の装置があるか (_CRS を動かせたか: Linux の
 // acpi_create_platform_device)。
 // aios は test/acpi-boot.sh の AIOS_ACPI_CMD、Linux は LINUX_EFI=1 LINUX_ACPI=1 test/linux-vm.sh rootexec で
 // (aarch64-linux-gnu-gcc -O2 -static -o aml test/aml.c)
@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
       if (stat(p, &st) == 0)
         show(dir, files[k]);
     }
-    snprintf(p, sizeof p, "/sys/devices/platform/%s", names[i]);
+    snprintf(p, sizeof p, "/sys/bus/platform/devices/%s", names[i]);
     struct stat st;
     printf("  platform: %s\n", stat(p, &st) == 0 ? "yes" : strerror(errno));
   }

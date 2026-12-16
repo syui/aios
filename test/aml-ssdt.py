@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-# AML をためす SSDT を作る: python3 -I test/aml-ssdt.py OUT
+# AML をためす SSDT を作る: python3 -I test/aml-ssdt.py OUT [x86]
 #   aios には aiboot の /loader/acpi で (test/acpi-boot.sh の AIOS_ACPI_TABLES)、手本の Linux には initrd の
 #   kernel/firmware/acpi/ で (ACPI_TABLE_UPGRADE: test/linux-vm.sh の LINUX_FILES) わたし (QEMU の arm の virt は
-#   -acpitable を読まない)、test/aml.c で /sys/bus/acpi の AIOS000N:00 の hid、uid、description、status と、platform
+#   -acpitable を読まない)、x86 ならどちらも QEMU の -acpitable file=OUT でわたし、test/aml.c で /sys/bus/acpi の AIOS000N:00 の hid、uid、description、status と、platform
 #   の装置があるか (_CRS) をくらべる。iasl を使わず、AML のバイトをここで組む
 #   (ACPI 6.5 の 20 章)。ためすもの: CreateBitField、CreateByteField、CreateWordField、CreateDWordField、
 #   CreateQWordField、CreateField (メソッドの Name と Arg と Local の Buffer、Device の中の静的なもの)、Index の参照に
 #   Store と Increment、RefOf と DerefOf、ObjectType、Mid、ToString、ToHexString、ToDecimalString、Concatenate の暗黙の
-#   変換、While、メソッドの _HID、_UID、_STR、_STA、_CRS
+#   変換、While、メソッドの _HID、_UID、_STR、_STA、_CRS、Device の中にじかに書かれた If / Else と Store (_OSI で決める)、
+#   番地が名前や Arg の OperationRegion (SystemMemory と、x86 では SystemIO も)、IndexField、Alias、Timer と Sleep、小さな文字と * の ID、_STA が 0 の装置とその子
 import struct
 import sys
 
@@ -167,6 +168,49 @@ def lless(a, b):
     return op(0x95, a, b)
 
 
+def lgreater(a, b):
+    return op(0x94, a, b)
+
+
+def if_(pred, *body):
+    return b'\xa0' + pkg(pred + b''.join(body))
+
+
+def else_(*body):
+    return b'\xa1' + pkg(b''.join(body))
+
+
+def osi(s):
+    return name('\\_OSI') + string(s)
+
+
+def region(p, base, size, space=0):
+    # space は 0 SystemMemory、1 SystemIO
+    return op([0x5b, 0x80], name(p), bytes([space]), base, size)
+
+
+def field(reg, acc, *units):
+    # units: (名前, ビット) か (None, 飛ばすビット)。acc は AccessType (1 Byte、2 Word、3 DWord)
+    return b'\x5b\x81' + pkg(name(reg) + bytes([acc]) + b''.join(unit(*u) for u in units))
+
+
+def indexfield(idx, data, acc, *units):
+    return b'\x5b\x86' + pkg(name(idx) + name(data) + bytes([acc]) + b''.join(unit(*u) for u in units))
+
+
+def unit(p, bits):
+    # ビットの数は PkgLength と同じ形 (長さそのものは足さない)
+    if bits < 0x40:
+        n = bytes([bits])
+    else:
+        k = 1 if bits < 1 << 12 else 2
+        n = bytes([k << 6 | bits & 0x0f]) + bytes((bits >> (4 + 8 * j)) & 0xff for j in range(k))
+    return (seg(p) if p else NUL) + n
+
+
+TIMER = b'\x5b\x33'
+
+
 def while_(pred, *body):
     return b'\xa2' + pkg(pred + b''.join(body))
 
@@ -208,6 +252,16 @@ def ssdt(body):
     t[9] = (-sum(t)) & 0xff
     return bytes(t)
 
+
+# 装置のレジスタ: virt は PL031 の ID と fw_cfg (番号は 8 から 2 バイト、中身は 0)、x86 は HPET の ID と fw_cfg のポート
+# (番号は 0x510 から 2 バイト、中身は 0x511: 重なっている)
+X86 = sys.argv[2:] == ['x86']
+REGS = 0xfed00000 if X86 else 0x09010000
+IDS = (0, 2, 4, 6) if X86 else (0xfe0, 0xfe4, 0xfe8, 0xff0)
+if X86:
+    FWCFG = region('FWC0', num(0x510), num(2), 1) + field('FWC0', 1, (None, 8), ('FDAT', 8)) + field('FWC0', 2, ('FSEL', 16))
+else:
+    FWCFG = region('FWC0', num(0x09020000), num(16)) + field('FWC0', 1, ('FDAT', 8)) + field('FWC0', 2, (None, 64), ('FSEL', 16))
 
 aml = scope(
     '\\_SB',
@@ -342,6 +396,76 @@ aml = scope(
         nm('_HID', string('AIOS0007')),
         method('_UID', 0, nm('BUF2', buf([1, 2])), incr(index(name('BUF2'), NUL)), ret(num(1))),
         method('_STR', 0, ret(string('str'))),
+    ),
+    # TST7: Device の中にじかに書かれた If / Else と Store (読みながら動かす: Windows を見て決める BIOS の形)
+    device(
+        'TST7',
+        nm('_HID', string('AIOS0008')),
+        nm('MLC0', num(0)),
+        if_(
+            op([0x5b, 0x12], name('\\_OSI'), NUL),
+            if_(osi('Windows 2015'), store(num(0x70), name('MLC0'))),
+            if_(osi('Linux'), store(num(0x71), name('MLC0'))),
+        ),
+        nm('MLC1', num(0)),
+        if_(op(0x93, name('MLC0'), num(0)), store(num(1), name('MLC1'))),
+        else_(store(num(2), name('MLC1')), device('SUB0', nm('_HID', string('AIOS0009')), nm('_UID', num(9)))),
+        method(
+            '_UID', 0,
+            store(name('MLC0'), L[0]),
+            add(L[0], shl(name('MLC1'), num(8)), L[0]),
+            if_(osi('Windows 2022'), add(L[0], num(0x10000), L[0])),
+            if_(osi('Processor Aggregator Device'), add(L[0], num(0x20000), L[0])),
+            if_(osi('3.0 _SCP Extensions'), add(L[0], num(0x40000), L[0])),
+            if_(osi('Windows 3000'), add(L[0], num(0x80000), L[0])),
+            add(L[0], shl(name('\\_REV'), num(20)), L[0]),
+            ret(L[0]),
+        ),
+        nm('_STR', unicode('osi')),
+    ),
+    # TST8: 番地が名前の OperationRegion (ID のレジスタ) と、Arg の番地でメソッドの中に作るもの (2 度)、Alias
+    device(
+        'TST8',
+        nm('_HID', string('*aios000a')),
+        nm('_CID', string('aios00ff')),
+        nm('REGB', num(REGS)),
+        region('RGN0', name('REGB'), num(0x1000)),
+        field('RGN0', 3, *([(None, IDS[0] * 8)] if IDS[0] else []), ('PID0', 8), (None, (IDS[1] - IDS[0] - 1) * 8), ('PID1', 8)),
+        op(0x06, name('PID1'), name('ALI1')),
+        method('RD32', 1, region('RGN1', A[0], num(4)), field('RGN1', 3, ('VAL0', 32)), ret(name('VAL0'))),
+        method(
+            '_UID', 0,
+            store(name('RD32') + num(REGS + IDS[2] // 4 * 4), L[0]),
+            add(L[0], shl(name('RD32') + num(REGS + IDS[3] // 4 * 4), num(8)), L[0]),
+            add(L[0], shl(name('PID0'), num(16)), L[0]),
+            add(L[0], shl(name('ALI1'), num(24)), L[0]),
+            ret(L[0]),
+        ),
+    ),
+    # TST9: IndexField (fw_cfg: 番号 0 の署名の 1 バイトめは 'Q') と、Sleep のあいだに Timer が進むか
+    device(
+        'TST9',
+        nm('_HID', string('AIOS000B')),
+        FWCFG,
+        indexfield('FSEL', 'FDAT', 1, ('SIG0', 8), ('SIG1', 8)),
+        method(
+            '_UID', 0,
+            store(TIMER, L[0]),
+            op([0x5b, 0x22], num(20)),
+            store(op(0x74, TIMER, L[0], NUL), L[1]),
+            store(name('SIG0'), L[2]),
+            if_(lgreater(L[1], num(199999)), add(L[2], num(0x100), L[2])),
+            if_(lless(L[1], num(5000000)), add(L[2], num(0x200), L[2])),
+            add(L[2], shl(name('SIG1'), num(16)), L[2]),
+            ret(L[2]),
+        ),
+    ),
+    # TSTA: _STA が 0 の装置とその子: 名前はあるが、modalias は空 (子は自分の _STA で) で、platform の装置にならない
+    device(
+        'TSTA',
+        nm('_HID', string('AIOS000C')),
+        nm('_STA', num(0)),
+        device('SUB1', nm('_HID', string('AIOS000D')), nm('_UID', num(1))),
     ),
 )
 

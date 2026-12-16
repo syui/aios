@@ -25,8 +25,21 @@ fn call(fid: u64) {
     }
 }
 
-/// ACPI の _S5 は使わない (PSCI で切る)
-pub fn prepare(_s5: impl FnOnce() -> Option<(u8, u8)>) {}
+/// ACPI の _S5 と _PTS は使わない (PSCI で切る)
+pub fn prepare(_s5: impl FnOnce() -> Option<(u8, u8)>, _pts: fn()) {}
+
+/// 固定の電源ボタン (PC の PM1) はない
+pub fn has_button() -> bool {
+    false
+}
+
+pub fn button_init() -> Option<u32> {
+    None
+}
+
+pub fn button_pressed() -> bool {
+    false
+}
 
 /// 電源を切る。PSCI がなければ戻る
 pub fn power_off() {

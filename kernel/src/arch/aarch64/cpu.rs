@@ -284,3 +284,12 @@ pub const PCI_KEEP: bool = false;
 pub fn pci_start(v: u64, _io: bool) -> u64 {
     v
 }
+
+/// I/O ポートはない (AML の SystemIO: x86_64 の cpu.rs)
+pub const HAS_PORTS: bool = false;
+
+pub fn port_in(_port: u16, _w: u32) -> u64 {
+    u64::MAX
+}
+
+pub fn port_out(_port: u16, _w: u32, _v: u64) {}

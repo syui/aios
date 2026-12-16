@@ -1,9 +1,9 @@
-// ACPI の装置のドライバ: GED (ACPI0013。Linux の drivers/acpi/evged.c の acpi-ged) と電源ボタン (PNP0C0C。
-// drivers/acpi/button.c の acpi-button)
+// ACPI の装置のドライバ: GED (ACPI0013。Linux の drivers/acpi/evged.c の acpi-ged) と電源ボタン (PNP0C0C と、PC の固定の
+// ボタン LNXPWRBN。drivers/acpi/button.c の acpi-button)
 //   GED: _CRS の割り込み (Extended Interrupt の記述) を受けて、_EVT (なければ _Exx か _Lxx) をその番号で動かす
 //   (aml.rs)。ボタン: Notify (0x80) で input の "Power Button" に KEY_POWER を押して放す (init が見て止める:
 //   systemd-logind の HandlePowerKey)。QEMU の system_powerdown は GED の ESEL に 2 を立てて割り込み (SPI 41) を
-//   出し、_EVT が Notify (PWRB, 0x80) する
+//   出し、_EVT が Notify (PWRB, 0x80) する。固定のボタンは PM1 のできごとで、SCI の割り込みで来る (arch の power.rs)
 use crate::aml::{self, Obj};
 use crate::cell::Bkl;
 use alloc::string::String;
@@ -20,6 +20,8 @@ const NOTIFY_STATUS: u64 = 0x80;
 static GEDS: Bkl<Vec<(u32, bool, usize)>> = Bkl::new(Vec::new());
 /// 電源ボタン (名前空間の番号、input の番号)
 static BUTTONS: Bkl<Vec<(usize, usize)>> = Bkl::new(Vec::new());
+/// 固定のボタンの「名前空間の番号」(名前空間にはない)
+pub const FIXED: usize = usize::MAX;
 
 /// 名前 n の _HID
 fn hid_of(n: usize) -> Option<String> {
@@ -50,6 +52,22 @@ pub fn init() {
     for (n, _) in devs.iter().filter(|d| d.1 == "ACPI0013") {
         ged_add(*n);
     }
+    if let Some(irq) = crate::arch::power::button_init() {
+        button_add(FIXED);
+        crate::irqact::request(irq, sci_irq);
+    }
+}
+
+/// 固定の電源ボタンがあるか
+pub fn fixed() -> bool {
+    crate::arch::power::has_button()
+}
+
+/// SCI の割り込み (ほかのできごとは有効にしていない)
+fn sci_irq(_id: u32) {
+    if crate::arch::power::button_pressed() {
+        notify(FIXED, NOTIFY_STATUS);
+    }
 }
 
 fn button_add(n: usize) {
@@ -63,6 +81,10 @@ fn button_add(n: usize) {
     let caps = crate::input::Caps { id: [BUS_HOST, 0, 1, 0], bits, abs: Vec::new() };
     let Some(inp) = crate::input::add("Power Button".into(), caps) else { return };
     BUTTONS.get().push((n, inp));
+    if n == FIXED {
+        println!("ACPI: button: Power Button [PWRF]");
+        return;
+    }
     aml::install_notify(n, notify);
     let p = aml::path(n);
     println!("ACPI: button: Power Button [{}]", p.rsplit('.').next().unwrap_or(&p));

@@ -12,7 +12,8 @@
 //                                     devices はみなへのリンク (drivers は空: 手本の Linux と同じ)
 //   cpuN、pci0000:00、platform の装置の firmware_node は ACPI の装置へのリンク
 // 名前空間は aml.rs のもの。_HID、_STA などはメソッドなら動かす (動かせないメソッドの _STA は 0x0f とみる)。
-// _STA が present も functioning もないものは下ものぞく (Linux の acpi_bus_check_add)。まだ:
+// _STA が present も functioning もないものと、その下のものは、名前だけあって、platform の装置などにはならない (Linux の
+// acpi_bus_attach)。まだ:
 // Processor、ThermalZone、PowerResource の装置 (LNXCPU、LNXTHERM、LNXPOWER)、power/ と power_state、eject
 use crate::aml::{self, Obj};
 use crate::cell::Bkl;
@@ -74,6 +75,8 @@ pub struct Dev {
     sun: Option<u64>,
     hrv: Option<u64>,
     sta: Option<u64>,
+    /// あるか (_STA が present か functioning で、親もそう)
+    on: bool,
     /// _CRS がないか、動かして Buffer になったか (Linux の acpi_create_platform_device は acpi_dev_get_resources が
     /// しくじれば platform の装置を作らない)
     crs: bool,
@@ -102,7 +105,8 @@ fn id_of(o: &Obj) -> Option<String> {
             let e = crate::acpi::eisa(*v as u32);
             Some(String::from_utf8_lossy(&e[..7]).into())
         }
-        Obj::Str(s) => Some(s.clone()),
+        // 文字の ID は大文字に、頭の * は取る (ACPICA の acpi_ns_repair_HID)
+        Obj::Str(s) => Some(s.strip_prefix('*').unwrap_or(s).to_ascii_uppercase()),
         _ => None,
     }
 }
@@ -126,10 +130,8 @@ fn build() -> Vec<Dev> {
         let mut here = up;
         if aml::nodes()[n].dev {
             let sta = obj(b"_STA").map(|o| int_of(Some(o)).unwrap_or(0x0f));
-            // present (1) も functioning (8) もなければ、下も
-            if sta.is_some_and(|s| s & 0x9 == 0) {
-                continue;
-            }
+            // present (1) か functioning (8) で、親もそうか (Linux の acpi_bus_attach は、ないものの下を見ない)
+            let on = sta.is_none_or(|s| s & 0x9 != 0) && (out.is_empty() || out[up as usize].on);
             let cids: Option<Vec<String>> = obj(b"_CID").map(|o| match o {
                 Obj::Pkg(v) => v.iter().filter_map(id_of).collect(),
                 o => id_of(&o).into_iter().collect(),
@@ -186,6 +188,7 @@ fn build() -> Vec<Dev> {
                 sun: obj(b"_SUN").map(|o| int_of(Some(o)).unwrap_or(0)),
                 hrv: obj(b"_HRV").map(|o| int_of(Some(o)).unwrap_or(0)),
                 sta,
+                on,
                 crs: matches!(obj(b"_CRS"), None | Some(Obj::Buf(_))),
             });
             here = (out.len() - 1) as u16;
@@ -193,6 +196,26 @@ fn build() -> Vec<Dev> {
         for &c in aml::nodes()[n].children.iter().rev() {
             stack.push((c, here));
         }
+    }
+    // 名前空間にない、固定の電源ボタン (Linux の acpi_bus_scan_fixed)
+    if crate::ged::fixed() {
+        out.push(Dev {
+            path: String::new(),
+            node: crate::ged::FIXED,
+            parent: 0,
+            name: "LNXPWRBN:00".into(),
+            hid: true,
+            ids: vec!["LNXPWRBN".into()],
+            cids: None,
+            uid: None,
+            desc: None,
+            adr: None,
+            sun: None,
+            hrv: None,
+            sta: None,
+            on: true,
+            crs: true,
+        });
     }
     out
 }
@@ -222,6 +245,7 @@ fn dir(i: u16) -> Option<String> {
 /// 装置 i のファイル f があるか (Linux の acpi_show_attr)
 fn visible(d: &Dev, f: u8) -> bool {
     match FILES[f as usize] {
+        "path" => !d.path.is_empty(),
         "hid" | "modalias" => !d.ids.is_empty(),
         "cid" => d.cids.is_some(),
         "description" => d.desc.is_some(),
@@ -259,7 +283,7 @@ fn pci_dir() -> Option<String> {
 
 /// PCI の根の装置 (はじめの PNP0A08 か PNP0A03)
 fn pci_node() -> Option<u16> {
-    devs().iter().position(|d| d.ids.first().is_some_and(|h| h == "PNP0A08" || h == "PNP0A03")).map(|i| i as u16)
+    devs().iter().position(|d| d.on && d.ids.first().is_some_and(|h| h == "PNP0A08" || h == "PNP0A03")).map(|i| i as u16)
 }
 
 /// DSDT の _S5 の SLP_TYPa と SLP_TYPb (電源を切るとき PM1 に書くもの: arch の power)
@@ -268,6 +292,13 @@ pub fn s5() -> Option<(u8, u8)> {
     let Some(Obj::Pkg(p)) = aml::eval(aml::child(0, b"_S5_")?, &[]) else { return None };
     let typ = |i: usize| if let Some(Obj::Int(v)) = p.get(i) { *v as u8 & 7 } else { 0 };
     Some((typ(0), typ(1)))
+}
+
+/// _PTS (5) (電源を切る前の支度: Linux の acpi_sleep_prepare)。なければ何もしない
+pub fn pts5() {
+    if let Some(m) = aml::child(0, b"_PTS") {
+        aml::eval(m, &[Obj::Int(5)]);
+    }
 }
 
 /// PCI の根 (pci.rs の _OSC、_DSM、_CRS): aml.rs の名前空間の番号、名前 (PNP0A08:00)、PCIe の根 (ID のどれかが PNP0A08:
@@ -283,7 +314,7 @@ fn cpu_node(n: u16) -> Option<u16> {
         return None;
     }
     let uid = format!("{}", n);
-    devs().iter().position(|d| d.ids.first().is_some_and(|h| h == "ACPI0007") && d.uid.as_ref() == Some(&uid)).map(|i| i as u16)
+    devs().iter().position(|d| d.on && d.ids.first().is_some_and(|h| h == "ACPI0007") && d.uid.as_ref() == Some(&uid)).map(|i| i as u16)
 }
 
 /// 名前が name の装置
@@ -292,13 +323,18 @@ fn named(name: &str) -> Option<u16> {
 }
 
 /// scan handler (Linux の acpi_scan_attach_handler) がつかむ ID: PCI の根、PCI の割り込みの線、CPU、container、
-/// メモリ、PNP のシステムの装置 (acpi_pnp)
-const HANDLED: [&str; 11] = ["PNP0A03", "PNP0A08", "PNP0C0F", "ACPI0007", "LNXCPU", "ACPI0004", "PNP0A05", "PNP0A06", "PNP0C80", "PNP0C01", "PNP0C02"];
+/// メモリ、PNP の装置 (acpi_pnp: 表のうち PC にあるもの)。終わりの行は platform の装置にしない ID (acpi_platform.c の
+/// forbidden_id_list)
+const HANDLED: [&str; 27] = [
+    "PNP0A03", "PNP0A08", "PNP0C0F", "ACPI0007", "LNXCPU", "ACPI0004", "PNP0A05", "PNP0A06", "PNP0C80", "PNP0C01", "PNP0C02", //
+    "PNP0300", "PNP0301", "PNP0303", "PNP0320", "PNP0F03", "PNP0F13", "PNP0400", "PNP0401", "PNP0500", "PNP0501", "PNP0700", //
+    "PNP0000", "PNP0100", "PNP0200", "ACPI0009", "ACPI000A",
+];
 
 /// platform の装置になる装置 (Linux の acpi_default_enumeration: _HID があり、scan handler のないもの。名前空間の順)。
 /// _CRS を動かせないものはのぞく
 fn plats() -> impl Iterator<Item = &'static Dev> {
-    devs().iter().filter(|d| d.hid && d.crs && !d.ids.iter().any(|i| HANDLED.contains(&i.as_str())))
+    devs().iter().filter(|d| d.hid && d.on && d.crs && !d.ids.iter().any(|i| HANDLED.contains(&i.as_str())))
 }
 
 /// platform の装置になる装置の数と、j 番目の名前と _HID、aml.rs の名前空間の番号 (sysfs.rs の platform の装置の番号
@@ -314,9 +350,13 @@ pub fn plat_dev(j: u8) -> Option<(&'static str, &'static str, usize)> {
     plats().nth(j as usize).map(|d| (d.name.as_str(), d.ids[0].as_str(), d.node))
 }
 
-/// 名前が name の装置の modalias (platform の装置の modalias と uevent: Linux の acpi_device_modalias)
+/// 名前が name の装置の modalias (platform の装置の modalias と uevent: Linux の acpi_device_modalias)。装置がない (_STA が
+/// present でも functioning でもない) なら空
 pub fn modalias_of(name: &str) -> Option<String> {
     let d = dev(named(name)?)?;
+    if d.sta.is_some_and(|s| s & 0x9 == 0) {
+        return Some(String::new());
+    }
     let mut s = String::from("acpi:");
     for id in &d.ids {
         s.push_str(id);
@@ -458,7 +498,10 @@ pub fn read(a: A) -> Result<Vec<u8>, i64> {
         "path" => format!("{}\n", d.path),
         "hid" => format!("{}\n", d.ids.first().ok_or(-ENOENT)?),
         "cid" => format!("{}\n", d.cids.as_deref().unwrap_or(&[]).join(",")),
-        "modalias" => format!("{}\n", modalias()),
+        "modalias" => match modalias() {
+            m if m.is_empty() => m,
+            m => format!("{}\n", m),
+        },
         "description" => format!("{}\n", d.desc.as_deref().unwrap_or("")),
         "adr" => match d.adr.unwrap_or(0) {
             v if v > u32::MAX as u64 => format!("0x{:016x}\n", v),

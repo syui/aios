@@ -298,9 +298,9 @@ pub extern "C" fn kmain() -> ! {
         }
     }
     rand::summary();
-    // ACPI の電源ボタンと GED (QEMU の system_powerdown: GED の割り込みから AML の _EVT が Notify する)
+    // ACPI の電源ボタンと GED (QEMU の system_powerdown: GED の割り込みから AML の _EVT が Notify する。PC では PM1 のボタン)
     ged::init();
-    arch::power::prepare(sysacpi::s5);
+    arch::power::prepare(sysacpi::s5, sysacpi::pts5);
     audit::init();
     // 装置のないファイルシステム (Linux の register_filesystem: mount(2) と、起動のときの /proc や /sys が引く)
     vfs::register_filesystem("proc", |_| Ok(procfs::new_root()));

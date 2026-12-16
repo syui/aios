@@ -62,7 +62,8 @@ acpi。
   modalias、description (_STR)、adr、uid、status などはあるものだけ (Linux の acpi_show_attr)。uevent と subsystem、
   physical_node (ACPI0007 は cpuN、PNP0A08 は pci0000:00、ほかは同じ名前の platform の装置)。/sys/bus/acpi (devices と
   空の drivers) と、cpuN、pci0000:00、platform の装置の firmware_node はそこへのリンク。_HID や _STA などがメソッド
-  なら aml.rs で動かす (動かせない _STA は 0x0f とみる)。status、sun、hrv は読むたびに動かし (しくじれば EIO)、
+  なら aml.rs で動かす (動かせない _STA は 0x0f とみる)。_STA が 0 の装置も木には出し (modalias は空)、ドライバと platform の
+  装置は作らない (Linux 5.12 から)。status、sun、hrv は読むたびに動かし (しくじれば EIO)、
   _STR が String なら ACPICA と同じに直して description に。_HID があり scan handler (PCI の根、CPU など) のない装置は
   /sys/devices/platform の HID:NN (Linux の acpi_default_enumeration): driver_override、modalias、uevent、subsystem、
   firmware_node と、ドライバがなければ waiting_for_supplier (0)。_CRS を動かせない装置は作らない。ドライバは
@@ -86,13 +87,16 @@ acpi。
   つかみなおしたりする (ちがう装置は ENODEV、つかんでいる装置への bind は EBUSY)。test/hwrng.c (ldiff --root。手本の
   Linux は LINUX_QEMU_ARGS='-device virtio-rng-device') で同じ。ちがい: virtio_rng がつかむのは 1 つだけ、Linux の
   ほかの misc の装置 (cpu_dma_latency ...) はない
-- AML (kernel/src/aml.rs、Linux の ACPICA): DSDT と SSDT の名前空間 (Scope、Device、Name、Method、OperationRegion、
-  Field) と、メソッドを動かす小さな実行 (Store、算術とビット、論理、If / Else / While、Return、Notify、メソッドの
-  呼び出し、Local と Arg、SystemMemory の Field の読み書き)。Buffer の Field (CreateBitField から CreateQWordField と
+- AML (kernel/src/aml.rs、Linux の ACPICA): DSDT と SSDT を、ACPICA と同じく頭から順に動かして名前空間を作る (表の中の If や
+  Store も。_OSI は Linux 7.x と同じ名前に答える)。Scope、Device、Name、Alias、Method、OperationRegion、Field、IndexField。
+  OperationRegion の番地が式なら、はじめて使うときに計算する。メソッドを動かす小さな実行は、Store、算術とビット、論理、
+  If / Else / While、Return、Notify、メソッドの呼び出し、Local と Arg、SystemMemory と SystemIO (x86_64) の Field の読み書き、
+  Stall と Sleep (ほんとうに待つ。1 回の eval で合わせて 1 秒まで)。整数の幅は DSDT の版が 2 より古ければ 32 ビット。Buffer の Field (CreateBitField から CreateQWordField と
   CreateField: 名前の Buffer にも、メソッドの Local と Arg の Buffer にも)、Index (Package の要素と、Buffer と String
   のバイトの参照。バイトの参照は整数としては使えない: ACPICA と同じ)、RefOf と DerefOf、ObjectType、Mid、ToString、
   ToHexString、ToDecimalString、CopyObject と、Store と Concatenate の暗黙の変換も ACPICA と同じ。知らない命令では
-  止まる。命令の数と深さに上限
+  止まり、表の中のわからない文は飛ばして言う (acpi: AML [...] not understood)。命令の数と深さに上限。まだ: _INI、_REG、_PIC、
+  GPE、PCI_Config と EC の OperationRegion
 - aiboot は ESP の /loader/acpi/*.aml を、ファームウェアの EFI_ACPI_TABLE_PROTOCOL でその ACPI の表に足す (名前の順。
   SSDT などを足してためす: Linux の ACPI_TABLE_UPGRADE の initrd の kernel/firmware/acpi/ にあたる)。DSDT は
   とりかえる (EDK2 は 2 つめの DSDT をことわるので、ACPI の Reclaim のメモリに写して FADT の DSDT と X_DSDT を向ける)
@@ -100,6 +104,8 @@ acpi。
   (edge) で _EVT を動かし、_EVT の Notify (PWRB, 0x80) で input の Power Button (BUS_HOST、/dev/input/event0) に
   KEY_POWER を押して放す。init は KEY_POWER のある装置 (電源ボタンとキーボード) を見て、
   /etc/systemd/logind.conf の HandlePowerKey (既定 poweroff。reboot、halt、ignore) をする (systemd-logind と同じ)。
+  PC の固定の電源ボタン (FADT の flags の PWR_BUTTON が 0: LNXPWRBN:00) は PM1 のできごとで、SCI の割り込みで来る
+  (arch/x86_64/power.rs の button_init。ほかの PM1 のできごとと GPE はみな止めておく)。電源を切るときは _PTS (5) を動かしてから。
   QEMU のモニタの system_powerdown (と、キーボードの sendkey power) で止まる。/sys の PNP0C0C:00/input/input0 と
   /sys/class/input は手本の Linux と同じ
 - 確かめかた: `test/acpi-boot.sh [KERNEL]` (aios.img の写しの ESP の /Image をかえて、QEMU の `virt,acpi=on` と AAVMF で
@@ -109,7 +115,9 @@ acpi。
   `LINUX_EFI=1 LINUX_ACPI=1 test/linux-vm.sh rootexec` で同じ QEMU で ACPI で起こした手本の Linux 7.4-rc2 と 40 行同じ。
   AML は `test/aml-ssdt.py OUT` の SSDT (メソッドの _HID、_UID、_STR、_STA、_CRS で Buffer の Field などを動かす) を、
   aios には `AIOS_ACPI_TABLES=OUT test/acpi-boot.sh` で、手本の Linux には
-  `LINUX_FILES=kernel/firmware/acpi/amltest.aml=OUT` でわたし、`test/aml.c` で /sys を読んで 7.4-rc6 と 49 行同じ
+  `LINUX_FILES=kernel/firmware/acpi/amltest.aml=OUT` でわたし、`test/aml.c` で /sys を読んで 7.4-rc6 と 49 行同じ。
+  x86_64 は `test/aml-ssdt.py OUT x86` を QEMU の `-acpitable file=OUT` で両方にわたして、Linux 7.3 と 89 行同じ。
+  PC の固定の電源ボタンは test/x86-net.py の終わりで
 
 ## PCI と PCIe (kernel/src/pci.rs)
 

@@ -2,13 +2,15 @@
 # x86_64 のカーネルの TCP の受ける側を、本物の LAN のように遅れのある相手で見る: python3 test/x86-net.py BUSYBOX
 #   BUSYBOX は静的な x86_64 のもの (httpd か nc -l)。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。
 #   QEMU のつなぎかた (user) は SYN-ACK にすぐ答えるので、ここではイーサネットのフレームを自分でやりとりする (-netdev dgram。
-#   QEMU 7.2 から)。DHCP も ARP も TCP の 3 つの手もこの中の小さな相手が話す。しくじった数を終了コードで
+#   QEMU 7.2 から)。DHCP も ARP も TCP の 3 つの手もこの中の小さな相手が話す。終わりに電源ボタンを押して、止まるかも見る
+#   (QEMU の system_powerdown: 固定のボタンは PM1 のできごとで SCI が来る。kernel/src/ged.rs)。しくじった数を終了コードで
 import os
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -24,8 +26,10 @@ mount -t proc proc /proc; mount -t sysfs sys /sys
 i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.2; done
 dd if=/dev/urandom of=/www/big bs=1k count=1024 2>/dev/null
 httpd -p 80 -h /www
+for e in /sys/class/input/input*; do echo "input: $(cat $e/name) $(readlink -f $e | sed 's,.*/devices/,,; s,input/input.*,input,')"; done
 echo "x86-net: ready"
-while :; do sleep 1; done
+echo "event: $(dd if=/dev/input/event0 bs=24 count=1 2>/dev/null | od -An -tu2 -j16 | tr -s ' ' | sed 's,^ ,,')"
+poweroff -f
 """
 
 
@@ -204,8 +208,9 @@ def main():
     log = os.path.join(out, "serial.log")
     # 前の回の「ready」を見ないように
     open(log, "w").close()
+    mon = os.path.join(tempfile.mkdtemp(), "mon")
     q = subprocess.Popen(["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "4", "-m", "1G", "-display", "none",
-                          "-serial", "file:" + log, "-no-reboot", "-kernel", elf, "-append", "console=ttyS0 root=/dev/vda rw", "-drive", "if=none,id=d,format=raw,file=" + img, "-device", "virtio-blk-pci,drive=d",
+                          "-serial", "file:" + log, "-monitor", "unix:%s,server,nowait" % mon, "-no-reboot", "-kernel", elf, "-append", "console=ttyS0 root=/dev/vda rw", "-drive", "if=none,id=d,format=raw,file=" + img, "-device", "virtio-blk-pci,drive=d",
                           "-netdev", "dgram,id=n,local.type=inet,local.host=127.0.0.1,local.port=%d,remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (to[1], peer.port),
                           "-device", "virtio-net-pci,netdev=n"] + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.DEVNULL)
     text = lambda: open(log, errors="replace").read() if os.path.exists(log) else ""
@@ -258,6 +263,16 @@ def main():
         peer.tcp(5000, 81, 5000, 0, SYN)
         g = peer.wait(5000, lambda g: True, 2)
         check("a port nobody listens on answers with a RST", g and g[5] & RST, g)
+        m = socket.socket(socket.AF_UNIX)
+        m.connect(mon)
+        m.sendall(b"system_powerdown\n")
+        try:
+            q.wait(20)
+        except subprocess.TimeoutExpired:
+            pass
+        # EV_KEY (1) の KEY_POWER (116) が 1
+        want = ["input: Power Button platform/LNXPWRBN:00/input\n", "event: 1 116 1 0\n"]
+        check("the power button turns it off", q.poll() == 0 and all(w in text() for w in want), (q.poll(), want))
         check("no panic", "panic:" not in text())
     finally:
         q.kill()

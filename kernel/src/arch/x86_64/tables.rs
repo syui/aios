@@ -34,12 +34,43 @@ pub fn madt() -> (Vec<(u64, u32)>, Vec<Override>) {
     (io, over)
 }
 
+/// FADT の口のポート: 64 ビットのもの (x) が I/O ポートならそれ、なければ古い欄 (old)。ないと 0
+fn port(f: &[u8], x: usize, old: usize) -> u16 {
+    (if f.len() >= x + 12 && f[x] == 1 && le(f, x + 4, 8) != 0 { le(f, x + 4, 8) } else { le(f, old, 4) }) as u16
+}
+
 /// 電源を切る口: PM1a_CNT と PM1b_CNT のポート (b はないと 0)
 pub fn pm1_cnt() -> Option<(u16, u16)> {
     let f = table("FACP")?;
-    let port = |x: usize, old: usize| if f.len() >= x + 12 && f[x] == 1 && le(f, x + 4, 8) != 0 { le(f, x + 4, 8) } else { le(f, old, 4) } as u16;
-    let (a, b) = (port(172, 64), port(184, 68));
+    let (a, b) = (port(f, 172, 64), port(f, 184, 68));
     (a != 0).then_some((a, b))
+}
+
+/// ACPI のできごと (SCI) の口
+pub struct Events {
+    /// SCI の GSI
+    pub sci: u32,
+    /// PM1a と PM1b の、状態のポートと有効のポート (ないと 0)
+    pub pm1: [(u16, u16); 2],
+    /// GPE0 と GPE1 の、状態のポートと長さ (バイト。後ろ半分が有効のビット)。ないと 0
+    pub gpe: [(u16, u16); 2],
+    /// 固定の電源ボタンがあるか (PM1 の 8 ビットめ。FADT の PWR_BUTTON が立っていれば、ボタンは名前空間のものだけ)
+    pub button: bool,
+}
+
+/// FADT から (Hardware-reduced ACPI なら None)
+pub fn events() -> Option<Events> {
+    const PWR_BUTTON: u64 = 1 << 4;
+    const HW_REDUCED: u64 = 1 << 20;
+    let f = table("FACP")?;
+    let flags = le(f, 112, 4);
+    let (a, b, half) = (port(f, 148, 56), port(f, 160, 60), le(f, 88, 1) as u16 / 2);
+    if flags & HW_REDUCED != 0 || a == 0 || half < 2 {
+        return None;
+    }
+    let pm1 = [a, b].map(|p| if p != 0 { (p, p + half) } else { (0, 0) });
+    let gpe = [(port(f, 220, 80), le(f, 92, 1) as u16), (port(f, 232, 84), le(f, 93, 1) as u16)];
+    Some(Events { sci: le(f, 46, 2) as u32, pm1, gpe, button: flags & PWR_BUTTON == 0 })
 }
 
 /// ACPI のものにする口: SMI_CMD のポートと、書く ACPI_ENABLE (どちらも 0 でないときだけ)

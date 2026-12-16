@@ -63,6 +63,30 @@ pub fn inw(port: u16) -> u16 {
     v
 }
 
+/// I/O ポートがあるか (AML の SystemIO)
+pub const HAS_PORTS: bool = true;
+
+/// ポートを w バイトの幅で読む・書く (w は 1、2、4: Linux の acpi_os_read_port と acpi_os_write_port)
+pub fn port_in(port: u16, w: u32) -> u64 {
+    match w {
+        1 => inb(port) as u64,
+        2 => inw(port) as u64,
+        _ => {
+            let v: u32;
+            unsafe { asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags)) };
+            v as u64
+        }
+    }
+}
+
+pub fn port_out(port: u16, w: u32, v: u64) {
+    match w {
+        1 => outb(port, v as u8),
+        2 => outw(port, v as u16),
+        _ => unsafe { asm!("out dx, eax", in("dx") port, in("eax") v as u32, options(nomem, nostack, preserves_flags)) },
+    }
+}
+
 // ---- 順番 ----
 // x86 は TSO: 通常のメモリの読みどうし、書きどうしは順番のまま。コンパイラに入れかえさせないだけでよい。書いてから読むもの
 // だけ mfence
