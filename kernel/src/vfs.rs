@@ -426,6 +426,11 @@ pub trait Inode {
     fn sync(&self) -> Result<(), i64> {
         Ok(())
     }
+    /// このファイルの fsync は、このファイルシステムの sync だけで足りるか (ディスクの書きこみのキャッシュも出す ext4 と、
+    /// 出すもののない tmpfs)。false なら、ほかのファイルシステムもみな書いて待つ
+    fn sync_alone(&self) -> bool {
+        false
+    }
     /// /proc/PID/fd/N のような「魔法のリンク」: たどると、名前ではなくその fd のファイルそのもの
     /// (消えた memfd も開ける)。(パス, inode)
     fn magic_link(&self) -> Option<(String, InodeRef)> {
@@ -2087,6 +2092,17 @@ pub fn sync_all_wait() -> SyncErrors {
         crate::proc::flush_sleepable(sync_roots)
     } else {
         sync_roots()
+    }
+}
+
+/// ino のファイルシステムだけを書いて待つ (ino.sync_alone() のとき。待ちかたは sync_all_wait と同じ): tmpfs や速いディスクの
+/// ファイルの fsync が、遅いディスクの書き残しを待たないように
+pub fn sync_one_wait(ino: &InodeRef) -> Result<(), i64> {
+    crate::vm::sync_shared();
+    if crate::proc::try_current().is_some() && crate::smp::holding() {
+        crate::proc::flush_sleepable(|| ino.sync())
+    } else {
+        ino.sync()
     }
 }
 

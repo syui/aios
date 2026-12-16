@@ -6818,6 +6818,10 @@ impl Inode for ExtInode {
         self.fs.flush()
     }
 
+    fn sync_alone(&self) -> bool {
+        true
+    }
+
     fn max_bytes(&self) -> u64 {
         self.fs.max_bytes
     }

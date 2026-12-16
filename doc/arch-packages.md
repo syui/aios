@@ -169,4 +169,5 @@ Arch からでないもの: base、aikernel、aiboot、coreutils、sudo-rs、ca-
    近い相手 (LAN) では往復が短いので 10 MB/s 出て、目立たなかった。直した: 箱を読む速さに合わせて広げる (doc/net.md)
 2. **fsync が、ほかのファイルの書き残しもみな待つ** (doc/fs.md の「fsync、sync_file_range と vmsplice」)。ap はパッケージごとに
    fsync するので、nvidia-utils を広げたあとの 0.2 MB の vulkan-icd-loader が、USB に 1 GB 書きおわるまで 4 分止まった。ap の
-   ファイルが tmpfs にあっても同じ (`fsync-file`)
+   ファイルが tmpfs にあっても同じだった。直した: 待つのは、そのファイルのファイルシステムだけ (doc/fs.md)。同じディスクの
+   書き残しは、いまも待つ (doc/todo.json の `fsync-file`)

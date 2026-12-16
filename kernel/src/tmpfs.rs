@@ -583,6 +583,10 @@ pub fn parse_data(data: &str) -> Result<Options, i64> {
 }
 
 impl Inode for TmpInode {
+    fn sync_alone(&self) -> bool {
+        true
+    }
+
     fn path_cacheable(&self) -> bool {
         true
     }

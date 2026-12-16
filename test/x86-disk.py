@@ -38,6 +38,15 @@ dd if=/dev/urandom of=/big bs=1M count=24 2>/dev/null; md5sum /big > /big.md5; s
 echo "count: $(cat /count)"
 echo 3 > /proc/sys/vm/drop_caches
 md5sum -c /big.md5
+# tmpfs のファイルの fsync は、ディスクの書き残しを待たない (書かせもしない)。ディスクのファイルの fsync は書く
+dirty() { awk '/^Dirty:/ {print $2}' /proc/meminfo; }
+mkdir -p /t; mount -t tmpfs t /t; echo x > /t/x; i=0
+while [ $i -lt 8 ]; do
+  dd if=/dev/zero of=/new bs=1M count=16 2>/dev/null; a=$(dirty); fsync /t/x; b=$(dirty); fsync /new; c=$(dirty)
+  [ $a -gt 8000 ] && [ $b -gt 8000 ] && [ $c -lt 1000 ] && echo "fsync: ok" && break
+  i=$((i+1)); sleep 0.3
+done
+rm /new; umount /t
 # /boot (USB の FAT) に書くのを待って眠っているあいだに、ほかの CPU から、そのファイルを開いているプロセスをのぞく
 if [ -e /k ]; then
   cmp /k /boot/Image && echo "fat again: ok"
@@ -191,7 +200,7 @@ def main():
     log = boot(elf, "usb", "root=PARTUUID=%s rw" % stick.upper())
     check("root on USB by PARTUUID, the NVMe disk is left alone", log,
           ["leaving the NVMe disk alone", "root: stick on /dev/sda2 ext4", "boot: stick", "disks: sda sda1 sda2 sdb sdb1 \n", "write sda: yes (ro 0, 0)",
-           "write sdb: Operation not permitted (ro 1, 1)", "count: 1", "setrw: hello", "fat: ok"] + good, ["nvme"])
+           "write sdb: Operation not permitted (ro 1, 1)", "count: 1", "fsync: ok", "setrw: hello", "fat: ok"] + good, ["nvme"])
     log = boot(elf, "again", "root=/dev/sda2")
     check("again, by name: what was written is there", log, ["root: stick on /dev/sda2 ext4", "count: 2", "fat again: ok"] + good, ["nvme"])
     log = boot(elf, "hidden", "root=PARTUUID=%s" % linux)
@@ -202,7 +211,7 @@ def main():
     check("aios.disks=all: root on USB, the NVMe disk is there", log,
           ["root: stick on /dev/sda2 ext4", "nvme0n1 nvme0n1p1 nvme0n1p2 nvme0n1p3", "write nvme0n1: yes (ro 0, 0)", "write sdb: yes (ro 0, 0)", "count: 3"] + good, [])
     log = boot(elf, "nvme", "root=/dev/nvme0n1p3")
-    check("root on the NVMe disk by name", log, ["root: nvme on /dev/nvme0n1p3 ext4", "boot: win", "write nvme0n1: yes", "count: 1"] + good, ["stick", "other"])
+    check("root on the NVMe disk by name", log, ["root: nvme on /dev/nvme0n1p3 ext4", "boot: win", "write nvme0n1: yes", "count: 1", "fsync: ok"] + good, ["stick", "other"])
     print("x86-disk: %d failed" % bad)
     return min(bad, 125)
 

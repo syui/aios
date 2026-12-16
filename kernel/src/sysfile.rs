@@ -880,16 +880,21 @@ pub fn fsync(fd: u64, fs: bool, datasync: bool) -> R {
     sync_file(&f, (!fs).then_some(datasync)).map(|_| 0)
 }
 
-/// みなを書いて待ち (vfs::sync_all_wait)、f のファイルシステムの書き出しがしくじっていればそのエラー。aios がえらんだ
+/// f のファイルシステムを書いて待ち (sync_alone でなければ、みなを: vfs::sync_all_wait)、しくじっていればそのエラー。aios がえらんだ
 /// ちがい (fsync-error-sticky): 書けなかったページはのこるので、書けるまで毎回エラーを返す (vfs::sync_error)。
 /// file が Some(datasync) なら、ファイルごとに受けるファイルシステム (FUSE: Inode::fsync_file) にも (Linux の
 /// f_op->fsync。sync_file_range と syncfs はしない)
 fn sync_file(f: &FileRef, file: Option<bool>) -> Result<(), i64> {
-    let errs = vfs::sync_all_wait();
     let ino = match &f.borrow().kind {
         Kind::Inode(i, _) => Some(i.clone()),
         _ => None,
     };
+    if let Some(i) = &ino
+        && i.sync_alone()
+    {
+        return vfs::sync_one_wait(i);
+    }
+    let errs = vfs::sync_all_wait();
     let Some(i) = ino else { return Ok(()) };
     vfs::sync_error(&i, &errs)?;
     match file.and_then(|d| i.fsync_file(d)) {

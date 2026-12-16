@@ -106,14 +106,16 @@ test/fchroot.c は root で Linux と 8 行同じ。
 
 ### fsync、sync_file_range と vmsplice
 
-- fsync、fdatasync、syncfs: aios はファイルシステムをまるごと書いて待つ (vfs::sync_all_wait。ファイルごとに分けない)。
+- fsync、fdatasync、syncfs: aios はファイルごとに分けず、そのファイルのファイルシステムをまるごと書いて待つ
+  (vfs::sync_one_wait)。ext4 と tmpfs (書くものがない) のほか (vfat、ディスクそのもの、FUSE など) は、みなを書いて待つ
+  (vfs::sync_all_wait。Inode::sync_alone)。
   ディスクへ書けなければ、そのファイルのファイルシステムのものならエラー。書けなかったページはのこって次の書き出しでまた書くので、
   書けるまで毎回エラー、書けたら 0 (aios がえらんだちがい fsync-error-sticky。doc/linux.md の「aios がえらんだちがい」)。
   sync_file_range (WRITE)、msync (MS_SYNC)、O_SYNC / O_DSYNC と RWF_SYNC / RWF_DSYNC の write も同じ (write は書いた数でなく
   エラー)。sync(2) は何も返さない。たしかめは /proc/ai/ctl の fail io (doc/debug.md) と test/chosen.c。
   ほかの書き出しのとちゅうに来た fsync は、それが終わったあとに始まる 1 回でみなすむ (extfs の flush_seq と flush_done。
   Linux の jbd2 の group commit)。test/fsyncmany.c
-- sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じくみな (PostgreSQL の initdb と checkpointer が使う)。
+- sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じ (PostgreSQL の initdb と checkpointer が使う)。
   test/syncrange.c は Linux と 20 行同じ
 - vmsplice (splice.rs、extra): Linux の fs/splice.c と同じ順で flags、fd (O_PATH や読めも書けもしない口は EBADF)、iovec (1024
   まで) を見て、長さの和が 0 なら 0、パイプでなければ EBADF。書ける口なら手もとのメモリをパイプへ (入れ物の 1 ページの中の
