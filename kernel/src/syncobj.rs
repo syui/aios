@@ -5,17 +5,19 @@
 //   CREATE、DESTROY、HANDLE_TO_FD と FD_TO_HANDLE (EXPORT_SYNC_FILE、IMPORT_SYNC_FILE、TIMELINE)、WAIT、RESET、SIGNAL、
 //   TIMELINE_WAIT、QUERY、TRANSFER、TIMELINE_SIGNAL、EVENTFD
 // と、virtio_gpu の EXECBUFFER の in / out の syncobj (parse_deps と parse_post_deps)。エラーの順も Linux と同じ。
-// aios の GPU の命令はホストが終えてから返るので、箱に入る fence はみな終わっている。だから待つのは「fence が入るまで」
-// (WAIT_FOR_SUBMIT と WAIT_AVAILABLE: ほかのスレッドやプロセスが SIGNAL するまで) だけ。timeline の前の点も終わって
-// いるので、Linux の dma_fence_chain_walk と同じく、たどるとすぐ消える: 箱はいちばん新しい点だけを覚えればよい
+// fence はまだ終わっていないもの (Pend: NVIDIA の GPU の命令、画面の page flip) もあれば、はじめから終わっているもの
+// (virtio-gpu の命令はホストが終えてから返る) もある。終わったものの後始末 (待つ人、poll、eventfd、つづく fence) は signal が
+// 呼ぶ。timeline の前の点は、終わっていれば、たどるときに外す (Linux の dma_fence_chain_walk)
 use crate::cell::Bkl;
 use crate::file::{self, FileOps, Kind};
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 const ENOENT: i64 = 2;
@@ -70,24 +72,92 @@ pub fn size(nr: u32) -> Option<usize> {
     })
 }
 
-/// fence (Linux の dma_fence) のうち、syncobj と sync_file が持つもの。どれも終わっている (ts: 終わった時刻 ns)
+/// fence (Linux の dma_fence)
 #[derive(Clone)]
 pub enum Fence {
-    /// virtio-gpu の fence (番号)。EXECBUFFER の印は、ホストが終えるまで ts が 0
-    Gpu { seq: u64, ts: u64 },
-    /// 印だけの終わった fence (dma_fence_get_stub と dma_fence_allocate_private_stub)
+    /// 印だけの終わった fence (dma_fence_get_stub と dma_fence_allocate_private_stub)。ts は終わった時刻 (ns)
     Stub { ts: u64 },
-    /// timeline の点 (dma_fence_chain): 点の番号 (seqno)、同じ流れの前の点の番号 (prev_seqno: 流れが変われば 0)、流れ
-    /// (context)、中身。前の点はみな終わっていて、たどればすぐ消えるので持たない。signaled は終わった印 (Linux の
-    /// DMA_FENCE_FLAG_SIGNALED_BIT): 中身が終わっていても、だれかが終わったかを聞くまで立たない (dma_fence_is_signaled)。
-    /// 名前が変わる (sync_file_get_name)
-    Chain { seqno: u64, prev_seqno: u64, ctx: u64, inner: Rc<Fence>, signaled: Rc<core::cell::Cell<bool>> },
+    /// GPU の仕事の終わり: signal が来るまで終わっていない
+    Pend(Rc<Pend>),
+    /// timeline の点 (dma_fence_chain)
+    Chain(Rc<Chain>),
+    /// いくつかをまとめたもの (dma_fence_array): みな終われば終わり
+    Array(Rc<Array>),
+}
+
+/// まだ終わっていないかもしれない仕事の fence。終わったら signal を 1 度呼ぶ
+pub struct Pend {
+    ctx: u64,
+    seq: u64,
+    /// ドライバと流れの名前 (get_driver_name、get_timeline_name)
+    driver: &'static str,
+    timeline: String,
+    /// 終わった時刻 (ns。0 はまだ) と、エラー (dma_fence_set_error: 0 か負)
+    ts: Cell<u64>,
+    err: Cell<i32>,
+    /// 終わったら呼ぶもの (dma_fence_add_callback)
+    subs: RefCell<Vec<Box<dyn FnOnce()>>>,
+}
+
+/// timeline の点: 番号、同じ流れの前の点の番号 (流れが変われば 0)、流れ (context)、中身、前の点 (終わっていれば、たどる
+/// ときに外す)。signaled は終わった印 (Linux の DMA_FENCE_FLAG_SIGNALED_BIT): 中身が終わっていても、だれかが終わったかを
+/// 聞くまで立たない (dma_fence_is_signaled)。名前が変わる (sync_file_get_name)
+pub struct Chain {
+    seqno: u64,
+    prev_seqno: u64,
+    ctx: u64,
+    inner: Fence,
+    prev: RefCell<Option<Fence>>,
+    signaled: Cell<bool>,
+}
+
+pub struct Array {
+    ctx: u64,
+    fences: Vec<Fence>,
+}
+
+impl Drop for Chain {
+    /// 長い列を、深く入りこまずに落とす
+    fn drop(&mut self) {
+        let mut p = self.prev.get_mut().take();
+        while let Some(Fence::Chain(c)) = p {
+            p = Rc::try_unwrap(c).ok().and_then(|mut c| c.prev.get_mut().take());
+        }
+    }
 }
 
 /// dma_fence_get_stub の終わった時刻 (Linux は起動のとき。aios ははじめて使うとき)
 static STUB_TS: AtomicU64 = AtomicU64::new(0);
 /// dma_fence_context_alloc (0 は stub、1 は virtio-gpu の controlq)
 static NEXT_CTX: AtomicU64 = AtomicU64::new(2);
+
+pub fn new_ctx() -> u64 {
+    NEXT_CTX.fetch_add(1, Relaxed)
+}
+
+impl Pend {
+    pub fn new(driver: &'static str, timeline: String, ctx: u64, seq: u64) -> Rc<Pend> {
+        Rc::new(Pend { ctx, seq, driver, timeline, ts: Cell::new(0), err: Cell::new(0), subs: RefCell::new(Vec::new()) })
+    }
+
+    fn key(&self) -> usize {
+        self as *const Pend as usize
+    }
+
+    /// 終わった (err は 0 か負)。つづくものを呼び、待っているものを起こす。2 度めからは何もしない
+    pub fn signal(&self, err: i32) {
+        if self.ts.get() != 0 {
+            return;
+        }
+        self.err.set(err);
+        self.ts.set(crate::timer::uptime_ns().max(1));
+        for f in self.subs.take() {
+            f();
+        }
+        crate::proc::wakeup(chan());
+        crate::proc::poll_wake(self.key());
+    }
+}
 
 impl Fence {
     /// だれでも使う終わった印 (dma_fence_get_stub)
@@ -105,42 +175,123 @@ impl Fence {
 
     pub fn ts(&self) -> u64 {
         match self {
-            Fence::Gpu { ts, .. } | Fence::Stub { ts } => *ts,
-            Fence::Chain { inner, .. } => inner.ts(),
+            Fence::Stub { ts } => *ts,
+            Fence::Pend(p) => p.ts.get(),
+            Fence::Chain(c) => c.inner.ts(),
+            Fence::Array(a) => a.fences.iter().map(|f| f.ts()).max().unwrap_or(0),
         }
     }
 
     /// 中の fence (dma_fence_unwrap_for_each で出てくるもの)
     pub fn leaves(&self) -> Vec<Fence> {
-        match self {
-            Fence::Chain { inner, .. } => inner.leaves(),
-            f => vec![f.clone()],
+        let mut v = Vec::new();
+        let mut it = Some(self.clone());
+        while let Some(f) = it {
+            match if let Fence::Chain(c) = &f { &c.inner } else { &f } {
+                Fence::Array(a) => v.extend(a.fences.iter().cloned()),
+                g => v.push(g.clone()),
+            }
+            it = f.walk();
+        }
+        v
+    }
+
+    /// timeline の前の点: 終わっているものは飛ばして、列からも外す (dma_fence_chain_walk)
+    fn walk(&self) -> Option<Fence> {
+        let Fence::Chain(c) = self else { return None };
+        loop {
+            let prev = c.prev.borrow().clone()?;
+            let next = match &prev {
+                Fence::Chain(p) if !p.inner.done() => return Some(prev),
+                Fence::Chain(p) => p.prev.borrow().clone(),
+                f if !f.done() => return Some(prev),
+                _ => None,
+            };
+            *c.prev.borrow_mut() = next;
         }
     }
 
-    /// 終わった印が立っているか (dma_fence_test_signaled_flag)。GPU の fence は答えが来たとき、stub は作ったときに立つ
+    /// 終わった印が立っているか (dma_fence_test_signaled_flag)。stub は作ったときに立つ
     fn flagged(&self) -> bool {
         match self {
-            Fence::Gpu { ts, .. } => *ts != 0,
             Fence::Stub { .. } => true,
-            Fence::Chain { signaled, .. } => signaled.get(),
+            Fence::Pend(p) => p.ts.get() != 0,
+            Fence::Chain(c) => c.signaled.get(),
+            Fence::Array(a) => a.fences.iter().all(|f| f.flagged()),
         }
     }
 
-    /// 終わったかを聞く (dma_fence_is_signaled): 中身はみな終わっているので、timeline の点にも印が立つ
-    pub fn check(&self) {
-        if let Fence::Chain { signaled, .. } = self {
-            signaled.set(true);
+    /// 終わったかを聞く (dma_fence_is_signaled): 前の点と中身がみな終わっていれば、timeline の点にも印が立つ
+    pub fn done(&self) -> bool {
+        if self.flagged() {
+            return true;
         }
+        let Fence::Chain(c) = self else { return false };
+        let mut it = Some(self.clone());
+        while let Some(f) = it {
+            if !(if let Fence::Chain(c) = &f { c.inner.flagged() } else { f.flagged() }) {
+                return false;
+            }
+            it = f.walk();
+        }
+        c.signaled.set(true);
+        true
+    }
+
+    /// 様子 (dma_fence_get_status): 1 は終わった、0 はまだ、負はエラー
+    pub fn status(&self) -> i32 {
+        if !self.done() {
+            return 0;
+        }
+        match self {
+            Fence::Pend(p) if p.err.get() < 0 => p.err.get(),
+            _ => 1,
+        }
+    }
+
+    /// まだ終わっていない仕事を 1 つ
+    fn pending(&self) -> Option<Rc<Pend>> {
+        self.leaves().into_iter().find_map(|f| match f {
+            Fence::Pend(p) if p.ts.get() == 0 => Some(p),
+            _ => None,
+        })
+    }
+
+    /// 終わったら呼ぶ (もう終わっていれば、いま)
+    pub fn then(&self, f: Box<dyn FnOnce()>) {
+        match self.pending() {
+            Some(p) => {
+                let me = self.clone();
+                p.subs.borrow_mut().push(Box::new(move || me.then(f)));
+            }
+            None => {
+                self.done();
+                f();
+            }
+        }
+    }
+
+    /// 終わるまで眠る。シグナルなら EINTR (Linux の dma_fence_wait の intr)
+    pub fn wait(&self) -> Result<(), i64> {
+        while !self.done() {
+            crate::proc::sleep(chan())?;
+        }
+        Ok(())
+    }
+
+    /// poll で待つときの印: まだ終わっていない仕事
+    pub fn keys(&self) -> Vec<usize> {
+        self.leaves().iter().filter_map(|f| if let Fence::Pend(p) = f { Some(p.key()) } else { None }).collect()
     }
 
     /// (流れの名前、ドライバの名前、context、seqno)。終わった印が立っていれば、Linux 6.17 からの dma_fence_driver_name と
     /// dma_fence_timeline_name と同じく detached-driver と signaled-timeline (ドライバが外れていてもよいように)
-    fn ids(&self) -> (&'static str, &'static str, u64, u64) {
+    fn ids(&self) -> (&str, &'static str, u64, u64) {
         let (tl, drv, ctx, seq) = match self {
-            Fence::Gpu { seq, .. } => ("controlq", "virtio_gpu", 1, *seq),
             Fence::Stub { .. } => ("stub", "stub", 0, 0),
-            Fence::Chain { seqno, ctx, .. } => ("unbound", "dma_fence_chain", *ctx, *seqno),
+            Fence::Pend(p) => (p.timeline.as_str(), p.driver, p.ctx, p.seq),
+            Fence::Chain(c) => ("unbound", "dma_fence_chain", c.ctx, c.seqno),
+            Fence::Array(a) => ("unbound", "dma_fence_array", a.ctx, 1),
         };
         if self.flagged() { ("signaled-timeline", "detached-driver", ctx, seq) } else { (tl, drv, ctx, seq) }
     }
@@ -152,26 +303,53 @@ impl Fence {
     }
 
     /// sync_fence_info の (obj_name、driver_name): 流れとドライバの名前
-    pub fn names(&self) -> (&'static str, &'static str) {
+    pub fn names(&self) -> (&str, &'static str) {
         let (tl, drv, _, _) = self.ids();
         (tl, drv)
     }
 
-    /// 点 point の fence (dma_fence_chain_find_seqno)。0 ならこれ、timeline でないか、まだその点がなければ None。前の点
-    /// (たどって消えたところ) なら stub
+    /// 点 point の fence (dma_fence_chain_find_seqno)。0 ならこれ、timeline でないか、まだその点がなければ None。前の点が
+    /// みな終わって消えていれば stub
     fn find_seqno(&self, point: u64) -> Option<Fence> {
         if point == 0 {
             return Some(self.clone());
         }
-        match self {
-            Fence::Chain { seqno, prev_seqno, .. } if *seqno >= point => Some(if *prev_seqno < point { self.clone() } else { Fence::stub() }),
-            _ => None,
+        let Fence::Chain(c) = self else { return None };
+        if c.seqno < point {
+            return None;
         }
+        let mut it = Some(self.clone());
+        while let Some(f) = it {
+            match &f {
+                Fence::Chain(n) if n.ctx == c.ctx && n.prev_seqno >= point => it = f.walk(),
+                _ => return Some(f),
+            }
+        }
+        Some(Fence::stub())
     }
 
-    /// 終わったものをまとめた fence (dma_fence_unwrap_merge: 終わっていないものがなければ、いちばん遅い時刻の stub)
+    /// まとめた fence (dma_fence_unwrap_merge): まだ終わっていないものがなければいちばん遅い時刻の stub、1 つならそれ、
+    /// でなければ array (同じ流れのものは、あとのほうだけ)
     pub fn merged(fs: &[Fence]) -> Fence {
-        Fence::Stub { ts: fs.iter().flat_map(|f| f.leaves()).map(|f| f.ts()).max().unwrap_or(0) }
+        let leaves: Vec<Fence> = fs.iter().flat_map(|f| f.leaves()).collect();
+        let mut left: Vec<Rc<Pend>> = Vec::new();
+        for f in &leaves {
+            let Fence::Pend(p) = f else { continue };
+            if p.ts.get() != 0 {
+                continue;
+            }
+            match left.iter_mut().find(|q| q.ctx == p.ctx) {
+                Some(q) if q.seq < p.seq => *q = p.clone(),
+                Some(_) => {}
+                None => left.push(p.clone()),
+            }
+        }
+        left.sort_by_key(|p| p.ctx);
+        match left.len() {
+            0 => Fence::Stub { ts: leaves.iter().map(|f| f.ts()).max().unwrap_or(0) },
+            1 => Fence::Pend(left.remove(0)),
+            _ => Fence::Array(Rc::new(Array { ctx: new_ctx(), fences: left.into_iter().map(Fence::Pend).collect() })),
+        }
     }
 }
 
@@ -203,18 +381,24 @@ impl Syncobj {
         self.st.get().fence.as_ref().and_then(|f| f.find_seqno(point))
     }
 
-    /// QUERY の答え: timeline ならいちばん新しい点の番号 (前の点もみな終わっている)、でなければ 0。LAST_SUBMITTED でなければ
-    /// いちばん新しい点が終わったかを聞く (印が立つ)
+    /// QUERY の答え: timeline なら、終わったいちばん新しい点の番号 (LAST_SUBMITTED なら、終わっていなくてもいちばん新しい
+    /// 点)、でなければ 0
     fn point(&self, last_submitted: bool) -> u64 {
-        match &self.st.get().fence {
-            Some(f @ Fence::Chain { seqno, .. }) => {
-                if !last_submitted {
-                    f.check();
-                }
-                *seqno
-            }
-            _ => 0,
+        let Some(head @ Fence::Chain(c)) = &self.st.get().fence else { return 0 };
+        if last_submitted {
+            return c.seqno;
         }
+        // まだのもののうち、いちばん古い点まで
+        let mut last = c.clone();
+        let mut it = head.walk();
+        while let Some(f) = it {
+            match &f {
+                Fence::Chain(n) if n.ctx == c.ctx => last = n.clone(),
+                _ => break,
+            }
+            it = f.walk();
+        }
+        if Fence::Chain(last.clone()).done() { last.seqno } else { last.prev_seqno }
     }
 
     /// fence を入れかえる (drm_syncobj_replace_fence。None で空に)
@@ -226,34 +410,43 @@ impl Syncobj {
     /// timeline に点を足す (drm_syncobj_add_point と dma_fence_chain_init: 前の点が同じ流れで point がそのあとなら流れを
     /// つぐ。でなければ新しい流れで、番号は前の点より小さくならない)
     pub fn add_point(&self, f: Fence, point: u64) {
-        let st = self.st.get();
-        let chain = match &st.fence {
-            Some(Fence::Chain { seqno, ctx, .. }) if point > *seqno => Fence::Chain { seqno: point, prev_seqno: *seqno, ctx: *ctx, inner: Rc::new(f), signaled: Default::default() },
-            prev => {
-                let seqno = match prev {
-                    Some(Fence::Chain { seqno, .. }) => point.max(*seqno),
-                    _ => point,
-                };
-                Fence::Chain { seqno, prev_seqno: 0, ctx: NEXT_CTX.fetch_add(1, Relaxed), inner: Rc::new(f), signaled: Default::default() }
-            }
+        // 中身に timeline の点は入れない (深く入りこまないように、その中の fence をじかに)
+        let inner = match &f {
+            Fence::Chain(_) => match f.leaves() {
+                mut l if l.len() == 1 => l.remove(0),
+                _ => Fence::merged(&[f]),
+            },
+            _ => f,
         };
+        let st = self.st.get();
+        let (seqno, prev_seqno, ctx) = match &st.fence {
+            Some(Fence::Chain(c)) if point > c.seqno => (point, c.seqno, c.ctx),
+            Some(Fence::Chain(c)) => (c.seqno, 0, new_ctx()),
+            _ => (point, 0, new_ctx()),
+        };
+        let chain = Fence::Chain(Rc::new(Chain { seqno, prev_seqno, ctx, inner, prev: RefCell::new(st.fence.take()), signaled: Cell::new(false) }));
+        // 終わっている前の点を外す
+        let mut it = chain.walk();
+        while let Some(f) = it {
+            it = f.walk();
+        }
         st.fence = Some(chain);
         self.changed();
     }
 
-    /// 中身が変わった: 点の fence が入った EVENTFD に知らせ (fence はみな終わっているので、入ればすぐ)、待つ人を起こす
+    /// 中身が変わった: 点の fence が入った EVENTFD は、終わったら (WAIT_AVAILABLE ならいま) 知らせ、待つ人を起こす
     fn changed(&self) {
         let st = self.st.get();
         let mut i = 0;
         while i < st.eventfds.len() {
             let (point, flags) = (st.eventfds[i].1, st.eventfds[i].2);
             if let Some(f) = st.fence.as_ref().and_then(|f| f.find_seqno(point)) {
-                // WAIT_AVAILABLE でなければ、終わりを待つ (dma_fence_add_callback: timeline の点にも印が立つ)
-                if flags & WAIT_AVAILABLE == 0 {
-                    f.check();
-                }
                 let (e, _, _) = st.eventfds.remove(i);
-                crate::epoll::signal(&e);
+                if flags & WAIT_AVAILABLE != 0 {
+                    crate::epoll::signal(&e);
+                } else {
+                    f.then(Box::new(move || crate::epoll::signal(&e)));
+                }
             } else {
                 i += 1;
             }
@@ -276,7 +469,7 @@ fn add_handle(tab: &Bkl<Table>, s: Rc<Syncobj>) -> u32 {
     h
 }
 
-fn find(tab: &Bkl<Table>, h: u32) -> Option<Rc<Syncobj>> {
+pub fn find(tab: &Bkl<Table>, h: u32) -> Option<Rc<Syncobj>> {
     tab.get().get(&h).cloned()
 }
 
@@ -317,7 +510,7 @@ fn sleep(dl: u64) -> Result<(), i64> {
 
 /// ハンドルの syncobj の点 point の fence (drm_syncobj_find_fence)。flags は WAIT_FOR_SUBMIT だけで、そのときは入るまで
 /// 5 秒待つ (ETIME)
-fn find_fence(tab: &Bkl<Table>, h: u32, point: u64, flags: u32) -> Result<Fence, i64> {
+pub fn find_fence(tab: &Bkl<Table>, h: u32, point: u64, flags: u32) -> Result<Fence, i64> {
     let s = find(tab, h).ok_or(-ENOENT)?;
     if flags & !WAIT_FOR_SUBMIT != 0 {
         return Err(-EINVAL);
@@ -364,36 +557,28 @@ fn points(ptr: u64, n: usize) -> Result<Vec<u64>, i64> {
     Ok((0..n).map(|i| le64(&b, i * 8)).collect())
 }
 
-/// WAIT と TIMELINE_WAIT (drm_syncobj_array_wait_timeout)。はじめに見て、入っていないものがあれば (WAIT_FOR_SUBMIT と
-/// WAIT_AVAILABLE でなければ EINVAL)、入るまで期限まで眠る (ETIME)。答えは first_signaled: はじめに見たときにあった
-/// いちばん前のもの。WAIT_ALL でなければ待ったあとに入ったいちばん前のもの (WAIT_ALL で待ったなら、はじめの答えのまま:
-/// なければ ~0)
+/// WAIT と TIMELINE_WAIT (drm_syncobj_array_wait_timeout)。fence が入っていないものがあれば (WAIT_FOR_SUBMIT と
+/// WAIT_AVAILABLE でなければ EINVAL) 入るまで、入っていれば終わるまで (WAIT_AVAILABLE は入るまで)、期限まで眠る (ETIME)。
+/// 答えは first_signaled: はじめに見たときに終わっていたいちばん前のもの。WAIT_ALL でなければ待ったあとに終わったいちばん前の
+/// もの (WAIT_ALL で待ったなら、はじめの答えのまま: なければ ~0)
 fn array_wait(objs: &[Rc<Syncobj>], points: &[u64], flags: u32, timeout: i64) -> Result<u32, i64> {
     let submit = flags & (WAIT_FOR_SUBMIT | WAIT_AVAILABLE) != 0;
     let all = flags & WAIT_ALL != 0;
+    // None は fence がまだ入っていない
+    let look = |i: usize, s: &Rc<Syncobj>| s.find(points[i]).map(|f| flags & WAIT_AVAILABLE != 0 || f.done());
     let mut first = !0;
     let mut signaled = 0;
-    // 入っている fence は終わったかを聞く (WAIT_AVAILABLE でなければ: dma_fence_is_signaled。timeline の点に印が立つ)
-    let found = |i: usize, s: &Rc<Syncobj>| {
-        let f = s.find(points[i]);
-        if let Some(f) = &f
-            && flags & WAIT_AVAILABLE == 0
-        {
-            f.check();
-        }
-        f.is_some()
-    };
     for (i, s) in objs.iter().enumerate() {
-        if !found(i, s) {
-            if submit {
-                continue;
+        match look(i, s) {
+            None if !submit => return Err(-EINVAL),
+            Some(true) => {
+                if signaled == 0 {
+                    first = i as u32;
+                }
+                signaled += 1;
             }
-            return Err(-EINVAL);
+            _ => {}
         }
-        if signaled == 0 {
-            first = i as u32;
-        }
-        signaled += 1;
     }
     if signaled == objs.len() || (signaled > 0 && !all) {
         return Ok(first);
@@ -402,7 +587,7 @@ fn array_wait(objs: &[Rc<Syncobj>], points: &[u64], flags: u32, timeout: i64) ->
     loop {
         let mut n = 0;
         for (i, s) in objs.iter().enumerate() {
-            if found(i, s) {
+            if look(i, s) == Some(true) {
                 if !all {
                     return Ok(i as u32);
                 }
@@ -444,15 +629,15 @@ pub fn ioctl(tab: &Bkl<Table>, nr: u32, a: &mut [u8]) -> Result<(), i64> {
                 return Err(-EINVAL);
             }
             let point = if flags & FD_TIMELINE != 0 { le64(a, 16) } else { 0 };
-            let ops: Rc<dyn FileOps> = if flags & EXPORT_SYNC_FILE != 0 {
-                Rc::new(crate::drm::SyncFile::new(find_fence(tab, h, point, 0)?))
+            let fd = if flags & EXPORT_SYNC_FILE != 0 {
+                crate::drm::sync_file_fd(find_fence(tab, h, point, 0)?)?
             } else {
                 if le64(a, 16) != 0 {
                     return Err(-EINVAL);
                 }
-                Rc::new(SyncobjFile(find(tab, h).ok_or(-EINVAL)?))
+                let ops = Rc::new(SyncobjFile(find(tab, h).ok_or(-EINVAL)?));
+                me.files().add(file::new(Kind::Ops(ops), file::O_RDONLY), true, 0).ok_or(-EMFILE)?
             };
-            let fd = me.files().add(file::new(Kind::Ops(ops), file::O_RDONLY), true, 0).ok_or(-EMFILE)?;
             set32(a, 8, fd as u32);
             Ok(())
         }
@@ -590,8 +775,8 @@ pub fn exec_out(tab: &Bkl<Table>, ptr: u64, stride: u32, n: u32) -> Result<Vec<(
     Ok(v)
 }
 
-/// in の syncobj (virtio_gpu_parse_deps): flags は RESET だけ、点の fence がなければ EINVAL (待たない)。fence は終わって
-/// いるので待たない。RESET のものは出したあとで空にする (その列を返す)
+/// in の syncobj (virtio_gpu_parse_deps): flags は RESET だけ、点の fence がなければ EINVAL。終わっていなければ待つ。RESET の
+/// ものは出したあとで空にする (その列を返す)
 pub fn exec_in(tab: &Bkl<Table>, ptr: u64, stride: u32, n: u32) -> Result<Vec<Rc<Syncobj>>, i64> {
     let mut reset = Vec::new();
     for i in 0..n {
@@ -599,7 +784,7 @@ pub fn exec_in(tab: &Bkl<Table>, ptr: u64, stride: u32, n: u32) -> Result<Vec<Rc
         if flags & !EXEC_RESET != 0 {
             return Err(-EINVAL);
         }
-        find_fence(tab, h, point, 0)?;
+        find_fence(tab, h, point, 0)?.wait()?;
         if flags & EXEC_RESET != 0 {
             reset.push(find(tab, h).ok_or(-EINVAL)?);
         }

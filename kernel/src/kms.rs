@@ -1,32 +1,31 @@
-// KMS (Linux の drivers/gpu/drm の drm_mode_*、drm_crtc.c、drm_plane.c、drm_framebuffer.c、drm_connector.c、
-// drm_property.c と virtio/virtgpu_display.c、virtgpu_plane.c): 画面に出す口 (/dev/dri/card0 の MODE_* の ioctl)。
+// KMS (Linux の drivers/gpu/drm の drm_mode_*、drm_crtc.c、drm_plane.c、drm_framebuffer.c、drm_connector.c、drm_property.c、
+// drm_atomic*.c) の、どの GPU でも同じ部分: 画面に出す口 (/dev/dri/cardN の MODE_* の ioctl)。
 //
-// virtio-gpu の画面 0 を、Linux 6.18 の virtio_gpu と同じ番号のもので見せる: plane 33 (primary: XR24) と 34 (cursor:
-// AR24)、crtc 37、connector 38 (Virtual-1)、encoder 39、EDID の blob 40、/dev/fb0 の framebuffer 41 (Linux の fbdev の
-// もの)。プロパティの番号も同じ (EDID 1、DPMS 2、TILE 4、link-status 5、non-desktop 6、type 8、VRR_ENABLED 24、
-// HOTSPOT_X 35、HOTSPOT_Y 36)。モードは EDID から (edid.rs)。
-//   framebuffer   ADDFB / ADDFB2 で BO (GEM のハンドル) から作る。形は XRGB8888 と ARGB8888 (virtio_gpu と同じ)
-//   dumb          CREATE_DUMB は 2D の資源 (RESOURCE_CREATE_2D、B8G8R8X8)。映すときと DIRTYFB でホストへ写す
-//   SETCRTC       モードと framebuffer を映す (SET_SCANOUT と RESOURCE_FLUSH)
-//   PAGE_FLIP     framebuffer をかえて、終わったら FLIP_COMPLETE のできごと (read で読む。vblank はないので数は 0)
-// 映す命令もホストが終えるまで待つ (drm.rs と同じ)。はじめは /dev/fb0 を映していて (fb 41)、card0 の最後のファイルを
-// 閉じると /dev/fb0 にもどす (Linux の fbdev の restore)。master は card0 をはじめに開いたファイル。
-//   atomic        MODE_ATOMIC (drm_atomic_uapi.c と drm_atomic_helper.c と virtio_gpu の atomic_check): いまの状態の写しに
-//                 プロパティをあて、たしかめてから映す。atomic のプロパティ (SRC_*、CRTC_*、FB_ID、IN_FENCE_FD、OUT_FENCE_PTR、
-//                 CRTC_ID、FB_DAMAGE_CLIPS、ACTIVE、MODE_ID: 番号 9〜23) は DRM_CLIENT_CAP_ATOMIC を言ったファイルにだけ見える。
-//                 カーソルの plane は、仮想の GPU なので CURSOR_PLANE_HOTSPOT を言わない atomic のファイルには見せない。
-//                 OUT_FENCE_PTR は終わった sync_file (映す命令はホストが終えるまで待つので)
-//   cursor        カーソルの plane (AR24、拡大なし、どこへでも) を virtio-gpu のカーソルのキューへ (UPDATE_CURSOR / MOVE_CURSOR)。
-//                 古い MODE_CURSOR と CURSOR2 は BO から framebuffer を作って plane に (drm_mode_cursor_universal)
-// まだ: vblank (WAIT_VBLANK は EOPNOTSUPP: virtio_gpu と同じ)、lease、画面の大きさがかわったときのできごと (hotplug)、
-// IN_FENCE_FD は -1 と終わった sync_file だけ
-use crate::drm::{Bo, DrmFile};
-use crate::edid::{self, Mode};
+// 画面は plane (primary、cursor、overlay) → crtc (走査) → encoder → connector (モニター) でできていて、それぞれいくつあるか、
+// 番号、形、プロパティはドライバが決める (Kms を作って渡す)。いまの様子 (State) の写しにかえるところをあて、たしかめ (check)、
+// ドライバが映して (commit)、いまの様子にする。古い ioctl (SETCRTC、PAGE_FLIP、SETPLANE、CURSOR、DPMS ...) も、Linux の
+// drm_atomic_helper と同じく、みなこの 1 つの道を通る。
+//   framebuffer   ADDFB / ADDFB2 で GEM のハンドルから作る。形 (format と modifier) はドライバの plane が受けるもの
+//   できごと      PAGE_FLIP と atomic の EVENT は、ドライバが映し終えたら FLIP_COMPLETE (read で読む。vblank はないので数は 0)。
+//                 すぐ映し終えるもの (virtio-gpu) はすぐ、そうでないもの (NVIDIA) は flip_done が来たとき
+//   fence         IN_FENCE_FD は映す前に待ち (ドライバが自分で待てるなら渡す)、OUT_FENCE_PTR は映し終えたら終わる sync_file
+//   lock          Kms は眠れるロック (Held) が守る: 映す命令は大きなロックを放して眠ることがあるので (Linux の
+//                 mode_config.mutex と drm_modeset_lock)。ファイルを閉じたときの片づけは、ロックがあいてから
+// atomic のプロパティ (番号 9〜23) は DRM_CLIENT_CAP_ATOMIC を言ったファイルにだけ見える。仮想の GPU のカーソルの plane は、
+// CURSOR_PLANE_HOTSPOT を言わない atomic のファイルには見せない。
+// まだ: vblank (WAIT_VBLANK は EOPNOTSUPP: virtio_gpu も nvidia-drm も同じ)、gamma と色の表、lease、hotplug の uevent
 use crate::cell::Bkl;
-use alloc::collections::BTreeMap;
+use crate::drm::{le32, le64, set32, set64, Device, DrmFile, Events, Gem};
+use crate::edid::{self, Mode};
+use crate::syncobj::{Fence, Pend};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::any::Any;
+use core::cell::Cell;
 
 const ENOENT: i64 = 2;
 const ENOMEM: i64 = 12;
@@ -36,19 +35,7 @@ const EINVAL: i64 = 22;
 const ENOSPC: i64 = 28;
 const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
-const EOPNOTSUPP: i64 = 95;
 const EPERM: i64 = 1;
-
-pub const PLANE_PRIMARY: u32 = 33;
-pub const PLANE_CURSOR: u32 = 34;
-pub const CRTC: u32 = 37;
-pub const CONNECTOR: u32 = 38;
-pub const ENCODER: u32 = 39;
-const EDID_BLOB: u32 = 40;
-/// /dev/fb0 の framebuffer (Linux の fbdev のもの)
-const FBDEV: u32 = 41;
-/// ユーザーの framebuffer と blob の番号の始まり (いちばん小さい空いた番号: Linux の idr_alloc)
-const FIRST_ID: u32 = 42;
 
 const OBJ_CRTC: u32 = 0xcccc_cccc;
 const OBJ_CONNECTOR: u32 = 0xc0c0_c0c0;
@@ -58,137 +45,829 @@ const OBJ_FB: u32 = 0xfbfb_fbfb;
 const OBJ_BLOB: u32 = 0xbbbb_bbbb;
 const OBJ_PLANE: u32 = 0xeeee_eeee;
 
-const fn fourcc(s: &[u8; 4]) -> u32 {
+pub const fn fourcc(s: &[u8; 4]) -> u32 {
     s[0] as u32 | (s[1] as u32) << 8 | (s[2] as u32) << 16 | (s[3] as u32) << 24
 }
-const XRGB8888: u32 = fourcc(b"XR24");
-const ARGB8888: u32 = fourcc(b"AR24");
+pub const XRGB8888: u32 = fourcc(b"XR24");
+pub const ARGB8888: u32 = fourcc(b"AR24");
+
+// plane の種類 (type のプロパティの値)
+pub const OVERLAY: u8 = 0;
+pub const PRIMARY: u8 = 1;
+pub const CURSOR: u8 = 2;
 
 // プロパティの形 (DRM_MODE_PROP_*)
-const P_RANGE: u32 = 1 << 1;
-const P_IMMUTABLE: u32 = 1 << 2;
-const P_ENUM: u32 = 1 << 3;
-const P_BLOB: u32 = 1 << 4;
-const P_SIGNED_RANGE: u32 = 2 << 6;
+pub const P_RANGE: u32 = 1 << 1;
+pub const P_IMMUTABLE: u32 = 1 << 2;
+pub const P_ENUM: u32 = 1 << 3;
+pub const P_BLOB: u32 = 1 << 4;
+pub const P_BITMASK: u32 = 1 << 5;
 const P_OBJECT: u32 = 1 << 6;
+pub const P_SIGNED_RANGE: u32 = 2 << 6;
+/// DRM_MODE_PROP_EXTENDED_TYPE (OBJECT と SIGNED_RANGE はこの中の数)
+const P_EXT: u32 = 0xffc0;
 /// atomic を言ったファイルにだけ見えるもの
 const P_ATOMIC: u32 = 0x8000_0000;
 
-struct Prop {
-    id: u32,
-    name: &'static str,
-    flags: u32,
-    values: &'static [u64],
-    enums: &'static [(u64, &'static str)],
+pub struct Prop {
+    pub id: u32,
+    pub name: &'static str,
+    pub flags: u32,
+    pub values: &'static [u64],
+    pub enums: &'static [(u64, &'static str)],
 }
 
-const I32_MIN: u64 = i32::MIN as i64 as u64;
-const I32_MAX: u64 = i32::MAX as u64;
-const U32_MAX: u64 = u32::MAX as u64;
+pub const I32_MIN: u64 = i32::MIN as i64 as u64;
+pub const I32_MAX: u64 = i32::MAX as u64;
+pub const U32_MAX: u64 = u32::MAX as u64;
 const NEG1: u64 = -1i64 as u64;
-const PROPS: [Prop; 24] = [
-    Prop { id: 1, name: "EDID", flags: P_BLOB | P_IMMUTABLE, values: &[], enums: &[] },
-    Prop { id: 2, name: "DPMS", flags: P_ENUM, values: &[0, 1, 2, 3], enums: &[(0, "On"), (1, "Standby"), (2, "Suspend"), (3, "Off")] },
-    Prop { id: 4, name: "TILE", flags: P_BLOB | P_IMMUTABLE, values: &[], enums: &[] },
-    Prop { id: 5, name: "link-status", flags: P_ENUM, values: &[0, 1], enums: &[(0, "Good"), (1, "Bad")] },
-    Prop { id: 6, name: "non-desktop", flags: P_RANGE | P_IMMUTABLE, values: &[0, 1], enums: &[] },
-    Prop { id: 8, name: "type", flags: P_ENUM | P_IMMUTABLE, values: &[0, 1, 2], enums: &[(0, "Overlay"), (1, "Primary"), (2, "Cursor")] },
-    // atomic のもの (drm_mode_create_standard_properties の順)
-    Prop { id: 9, name: "SRC_X", flags: P_ATOMIC | P_RANGE, values: &[0, U32_MAX], enums: &[] },
+
+// どの GPU にもあるもの (drm_mode_create_standard_properties の順で、番号も Linux と同じ)。ほかは State の extra に入れて、
+// ドライバが読む
+pub const EDID: u32 = 1;
+pub const DPMS: u32 = 2;
+pub const TILE: u32 = 4;
+pub const LINK_STATUS: u32 = 5;
+pub const NON_DESKTOP: u32 = 6;
+const TYPE: u32 = 8;
+const SRC_X: u32 = 9;
+const SRC_H: u32 = 12;
+const CRTC_X: u32 = 13;
+const CRTC_Y: u32 = 14;
+const CRTC_W: u32 = 15;
+const CRTC_H: u32 = 16;
+const FB_ID: u32 = 17;
+const IN_FENCE_FD: u32 = 18;
+const OUT_FENCE_PTR: u32 = 19;
+pub const CRTC_ID: u32 = 20;
+pub const FB_DAMAGE_CLIPS: u32 = 21;
+const ACTIVE: u32 = 22;
+const MODE_ID: u32 = 23;
+pub const VRR_ENABLED: u32 = 24;
+pub const IN_FORMATS: u32 = 30;
+/// plane のはじめのもの (__drm_universal_plane_init の順)
+pub const PLANE_PROPS: [u32; 12] = [TYPE, FB_ID, IN_FENCE_FD, CRTC_ID, CRTC_X, CRTC_Y, CRTC_W, CRTC_H, SRC_X, 10, 11, SRC_H];
+/// crtc のはじめのもの (__drm_crtc_init_with_planes の順)
+pub const CRTC_PROPS: [u32; 4] = [ACTIVE, MODE_ID, OUT_FENCE_PTR, VRR_ENABLED];
+
+pub static STANDARD: [Prop; 23] = [
+    Prop { id: EDID, name: "EDID", flags: P_BLOB | P_IMMUTABLE, values: &[], enums: &[] },
+    Prop { id: DPMS, name: "DPMS", flags: P_ENUM, values: &[0, 1, 2, 3], enums: &[(0, "On"), (1, "Standby"), (2, "Suspend"), (3, "Off")] },
+    Prop { id: TILE, name: "TILE", flags: P_BLOB | P_IMMUTABLE, values: &[], enums: &[] },
+    Prop { id: LINK_STATUS, name: "link-status", flags: P_ENUM, values: &[0, 1], enums: &[(0, "Good"), (1, "Bad")] },
+    Prop { id: NON_DESKTOP, name: "non-desktop", flags: P_RANGE | P_IMMUTABLE, values: &[0, 1], enums: &[] },
+    Prop { id: TYPE, name: "type", flags: P_ENUM | P_IMMUTABLE, values: &[0, 1, 2], enums: &[(0, "Overlay"), (1, "Primary"), (2, "Cursor")] },
+    Prop { id: SRC_X, name: "SRC_X", flags: P_ATOMIC | P_RANGE, values: &[0, U32_MAX], enums: &[] },
     Prop { id: 10, name: "SRC_Y", flags: P_ATOMIC | P_RANGE, values: &[0, U32_MAX], enums: &[] },
     Prop { id: 11, name: "SRC_W", flags: P_ATOMIC | P_RANGE, values: &[0, U32_MAX], enums: &[] },
-    Prop { id: 12, name: "SRC_H", flags: P_ATOMIC | P_RANGE, values: &[0, U32_MAX], enums: &[] },
-    Prop { id: 13, name: "CRTC_X", flags: P_ATOMIC | P_SIGNED_RANGE, values: &[I32_MIN, I32_MAX], enums: &[] },
-    Prop { id: 14, name: "CRTC_Y", flags: P_ATOMIC | P_SIGNED_RANGE, values: &[I32_MIN, I32_MAX], enums: &[] },
-    Prop { id: 15, name: "CRTC_W", flags: P_ATOMIC | P_RANGE, values: &[0, I32_MAX], enums: &[] },
-    Prop { id: 16, name: "CRTC_H", flags: P_ATOMIC | P_RANGE, values: &[0, I32_MAX], enums: &[] },
-    Prop { id: 17, name: "FB_ID", flags: P_ATOMIC | P_OBJECT, values: &[OBJ_FB as u64], enums: &[] },
-    Prop { id: 18, name: "IN_FENCE_FD", flags: P_ATOMIC | P_SIGNED_RANGE, values: &[NEG1, I32_MAX], enums: &[] },
-    Prop { id: 19, name: "OUT_FENCE_PTR", flags: P_ATOMIC | P_RANGE, values: &[0, u64::MAX], enums: &[] },
-    Prop { id: 20, name: "CRTC_ID", flags: P_ATOMIC | P_OBJECT, values: &[OBJ_CRTC as u64], enums: &[] },
-    Prop { id: 21, name: "FB_DAMAGE_CLIPS", flags: P_ATOMIC | P_BLOB, values: &[], enums: &[] },
-    Prop { id: 22, name: "ACTIVE", flags: P_ATOMIC | P_RANGE, values: &[0, 1], enums: &[] },
-    Prop { id: 23, name: "MODE_ID", flags: P_ATOMIC | P_BLOB, values: &[], enums: &[] },
-    Prop { id: 24, name: "VRR_ENABLED", flags: P_RANGE, values: &[0, 1], enums: &[] },
-    Prop { id: 35, name: "HOTSPOT_X", flags: P_SIGNED_RANGE, values: &[I32_MIN, i32::MAX as u64], enums: &[] },
-    Prop { id: 36, name: "HOTSPOT_Y", flags: P_SIGNED_RANGE, values: &[I32_MIN, i32::MAX as u64], enums: &[] },
+    Prop { id: SRC_H, name: "SRC_H", flags: P_ATOMIC | P_RANGE, values: &[0, U32_MAX], enums: &[] },
+    Prop { id: CRTC_X, name: "CRTC_X", flags: P_ATOMIC | P_SIGNED_RANGE, values: &[I32_MIN, I32_MAX], enums: &[] },
+    Prop { id: CRTC_Y, name: "CRTC_Y", flags: P_ATOMIC | P_SIGNED_RANGE, values: &[I32_MIN, I32_MAX], enums: &[] },
+    Prop { id: CRTC_W, name: "CRTC_W", flags: P_ATOMIC | P_RANGE, values: &[0, I32_MAX], enums: &[] },
+    Prop { id: CRTC_H, name: "CRTC_H", flags: P_ATOMIC | P_RANGE, values: &[0, I32_MAX], enums: &[] },
+    Prop { id: FB_ID, name: "FB_ID", flags: P_ATOMIC | P_OBJECT, values: &[OBJ_FB as u64], enums: &[] },
+    Prop { id: IN_FENCE_FD, name: "IN_FENCE_FD", flags: P_ATOMIC | P_SIGNED_RANGE, values: &[NEG1, I32_MAX], enums: &[] },
+    Prop { id: OUT_FENCE_PTR, name: "OUT_FENCE_PTR", flags: P_ATOMIC | P_RANGE, values: &[0, u64::MAX], enums: &[] },
+    Prop { id: CRTC_ID, name: "CRTC_ID", flags: P_ATOMIC | P_OBJECT, values: &[OBJ_CRTC as u64], enums: &[] },
+    Prop { id: FB_DAMAGE_CLIPS, name: "FB_DAMAGE_CLIPS", flags: P_ATOMIC | P_BLOB, values: &[], enums: &[] },
+    Prop { id: ACTIVE, name: "ACTIVE", flags: P_ATOMIC | P_RANGE, values: &[0, 1], enums: &[] },
+    Prop { id: MODE_ID, name: "MODE_ID", flags: P_ATOMIC | P_BLOB, values: &[], enums: &[] },
+    Prop { id: VRR_ENABLED, name: "VRR_ENABLED", flags: P_RANGE, values: &[0, 1], enums: &[] },
+    Prop { id: IN_FORMATS, name: "IN_FORMATS", flags: P_BLOB | P_IMMUTABLE, values: &[], enums: &[] },
 ];
 
+/// GET_CAP の KMS のもの
+#[derive(Default)]
+pub struct Caps {
+    /// DUMB_PREFERRED_DEPTH、DUMB_PREFER_SHADOW、ASYNC_PAGE_FLIP、ATOMIC_ASYNC_PAGE_FLIP
+    pub depth: u64,
+    pub shadow: bool,
+    pub async_flip: bool,
+    pub atomic_async: bool,
+    /// CURSOR_WIDTH と CURSOR_HEIGHT (Linux は決めていなければ 64)
+    pub cursor: u64,
+    /// ADDFB2_MODIFIERS
+    pub modifiers: bool,
+    /// 仮想の GPU (DRIVER_CURSOR_HOTSPOT): カーソルの plane は、hotspot を言わない atomic のファイルには見せない
+    pub virt: bool,
+}
+
+/// GPU ごとの部分 (Linux の drm_mode_config_funcs と drm_*_helper_funcs)
+pub trait Driver {
+    fn caps(&self) -> Caps;
+    /// 映す命令が大きなロックを放して眠る (ファイルを閉じた片づけは later で)
+    fn sleeps(&self) -> bool {
+        false
+    }
+    /// 片づけ (run) を、別のスレッドで
+    fn later(&self, _dev: &'static Device) {}
+    /// master がいる、いなくなった
+    fn master(&self, _k: &mut Kms, _on: bool) {}
+    /// framebuffer のドライバの中身 (形とメモリをたしかめて)
+    fn fb(&self, k: &Kms, fb: &Fb) -> Result<Box<dyn Any>, i64>;
+    /// connector conn のモードとしてよいか
+    fn mode_ok(&self, k: &Kms, conn: usize, m: &Mode) -> bool;
+    /// connector conn のモニターを見なおす (GETCONNECTOR の count_modes が 0 のとき)
+    fn detect(&self, _k: &mut Kms, _conn: usize) {}
+    /// 様子 s にできるか (いまの様子は k.st)
+    fn check(&self, k: &Kms, s: &State) -> Result<(), i64>;
+    /// s にすると、crtc に flip_done が何回来るか
+    fn flips(&self, _k: &Kms, _s: &State, _crtc: usize) -> u32 {
+        0
+    }
+    /// IN_FENCE_FD を自分で待てる (でなければ、映す前に待つ)
+    fn fences(&self) -> bool {
+        false
+    }
+    /// 映す
+    fn commit(&self, k: &Kms, s: &State) -> Result<(), i64>;
+    /// DIRTYFB: framebuffer の中の変わった四角 (x0, y0, x1, y1) (なければ全部)
+    fn dirty(&self, _k: &Kms, _fb: u32, _clips: &[(u32, u32, u32, u32)]) -> Result<(), i64> {
+        Err(-ENOSYS)
+    }
+}
+
+pub struct Plane {
+    pub id: u32,
+    pub kind: u8,
+    /// つなげる crtc (ビット)
+    pub crtcs: u32,
+    pub formats: Vec<u32>,
+    /// 受ける modifier (caps の modifiers がなければ見ない)
+    pub modifiers: Vec<u64>,
+    /// IN_FORMATS の blob (0 はなし)
+    pub in_formats: u32,
+    pub props: Vec<u32>,
+}
+
+pub struct Crtc {
+    pub id: u32,
+    pub primary: usize,
+    pub cursor: Option<usize>,
+    pub props: Vec<u32>,
+    /// 古い MODE_CURSOR の MOVE で覚えた位置 (crtc->cursor_x / cursor_y)
+    cur_pos: (i32, i32),
+    /// OUT_FENCE_PTR の fence の流れ (0 はまだ) と番号
+    fence: Cell<(u64, u64)>,
+}
+
+pub struct Encoder {
+    pub id: u32,
+    /// DRM_MODE_ENCODER_* とつなげる crtc、いっしょに映せる encoder (ビット)
+    pub typ: u32,
+    pub crtcs: u32,
+    pub clones: u32,
+}
+
+pub struct Connector {
+    pub id: u32,
+    /// DRM_MODE_CONNECTOR_* と、その種類の中の番号
+    pub typ: u32,
+    pub type_id: u32,
+    /// つなげる encoder と、いまのモニターのもの (encs の番号)
+    pub encs: Vec<usize>,
+    pub enc: usize,
+    pub connected: bool,
+    pub mm: (u32, u32),
+    pub modes: Vec<Mode>,
+    /// EDID の blob (0 はなし)
+    pub edid: u32,
+    pub props: Vec<u32>,
+}
+
 /// framebuffer (Linux の drm_framebuffer)
-struct Fb {
+pub struct Fb {
+    pub id: u32,
     /// 作ったファイル (0 はカーネルのもの、または CLOSEFB で手放したもの)
-    owner: u32,
+    owner: Cell<u32>,
     /// 作った順 (GETRESOURCES は新しいものから)
     seq: u64,
-    w: u32,
-    h: u32,
-    format: u32,
-    pitch: u32,
-    offset: u32,
-    /// BO (なければ /dev/fb0)
-    bo: Option<Rc<Bo>>,
+    pub w: u32,
+    pub h: u32,
+    pub format: u32,
+    pub modifier: u64,
+    /// ADDFB2 の flags に MODIFIERS があった
+    #[cfg_attr(not(aios_nvidia), allow(dead_code))]
+    pub explicit: bool,
+    /// 面ごとの (GEM、1 行のバイト、はじまり)。GEM のないもの (None) は、ハンドルがなかったか /dev/fb0
+    pub planes: Vec<(Option<Rc<Gem>>, u32, u32)>,
+    pub data: Box<dyn Any>,
 }
 
-struct Kms {
-    modes: Vec<Mode>,
-    edid: Vec<u8>,
-    mm: (u32, u32),
-    connected: bool,
-    /// CRTC: モード (None はとまっている)、映している framebuffer (0 はなし)、framebuffer の中の左上
-    mode: Option<Mode>,
-    fb: u32,
-    x: u32,
-    y: u32,
+/// 中身だけのもの (Linux の drm_property_blob)
+struct Blob {
+    /// 作ったファイル (0 はカーネルのもの)
+    owner: u32,
+    /// 使っていなくても残す (EDID、IN_FORMATS)
+    keep: bool,
+    data: Rc<[u8]>,
+}
+
+/// plane の様子 (atomic のプロパティの形): framebuffer、crtc (番号。0 はなし)、framebuffer の中の四角 (16.16)、crtc の中の四角
+#[derive(Clone, Default)]
+pub struct PlaneSt {
+    pub fb: u32,
+    pub crtc: u32,
+    pub src: [u32; 4],
+    pub dst: (i32, i32, u32, u32),
+    /// ほかのプロパティ (番号, 値)
+    pub extra: Vec<(u32, u64)>,
+    /// IN_FENCE_FD (このコミットだけのもの)
+    pub fence: Option<Fence>,
+}
+
+#[derive(Clone, Default)]
+pub struct CrtcSt {
+    /// DPMS の On と Off もこれをかえる (drm_atomic_helper_connector_dpms)
+    pub active: bool,
+    pub mode: Option<Mode>,
+    /// MODE_ID の blob (0 はモードなし)
+    blob: u32,
+    pub extra: Vec<(u32, u64)>,
+    /// OUT_FENCE_PTR (このコミットだけのもの)
+    out: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct ConnSt {
+    /// つながっている crtc (番号。0 はなし)
+    pub crtc: u32,
     dpms: u64,
     link: u64,
-    vrr: u64,
-    hotspot: (u64, u64),
-    /// CRTC の ACTIVE (atomic。DPMS の On と Off もこれをかえる: drm_atomic_helper_connector_dpms)、MODE_ID の blob
-    /// (いまのモードのもの。0 はモードなし)、connector がつながっている CRTC (0 か CRTC)
-    active: bool,
-    mode_blob: u32,
-    conn_crtc: u32,
-    /// カーソルの plane と、古い MODE_CURSOR の MOVE で覚えた位置 (crtc->cursor_x / cursor_y)
-    cur: Cursor,
-    cur_pos: (i32, i32),
-    fbs: BTreeMap<u32, Fb>,
-    /// ユーザーの blob (CREATEPROPBLOB: 作ったファイル、中身)
-    blobs: BTreeMap<u32, (u32, Vec<u8>)>,
+    pub extra: Vec<(u32, u64)>,
+}
+
+/// 画面の様子 (Linux の drm_atomic_state)
+#[derive(Clone, Default)]
+pub struct State {
+    pub planes: Vec<PlaneSt>,
+    pub crtcs: Vec<CrtcSt>,
+    pub conns: Vec<ConnSt>,
+    /// このコミットに入っているもの (番号のビット)
+    pub p_in: u64,
+    pub c_in: u32,
+    /// モードや crtc と connector のつなぎかえをしてよい (MODE_ATOMIC では ALLOW_MODESET のときだけ)
+    modeset: bool,
+    /// vblank を待たずに替える (DRM_MODE_PAGE_FLIP_ASYNC)
+    pub tear: bool,
+    /// framebuffer がなくなって plane を外すもの (RMFB と、閉じたファイル)
+    pub removing: bool,
+}
+
+pub fn extra(v: &[(u32, u64)], prop: u32) -> Option<u64> {
+    v.iter().find(|p| p.0 == prop).map(|p| p.1)
+}
+
+pub struct Kms {
+    pub dev: &'static Device,
+    pub planes: Vec<Plane>,
+    pub crtcs: Vec<Crtc>,
+    pub encs: Vec<Encoder>,
+    pub conns: Vec<Connector>,
+    pub props: Vec<&'static Prop>,
+    pub fbs: BTreeMap<u32, Rc<Fb>>,
+    blobs: BTreeMap<u32, Blob>,
+    /// いまの様子
+    pub st: State,
+    /// framebuffer の大きさ (いちばん小さい、いちばん大きい)
+    pub size: (u32, u32),
+    /// /dev/fb0 の framebuffer (だれも開いていないあいだ映す: Linux の fbdev。0 はなし)
+    fbdev: u32,
+    /// framebuffer と blob の番号の始まり
+    first: u32,
     seq: u64,
 }
 
-/// カーソルの plane: framebuffer (0 は消えている)、CRTC の中の四角、framebuffer の中の四角 (16.16)
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Cursor {
-    fb: u32,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    src: [u32; 4],
+impl Kms {
+    /// ドライバが中身を足してから drm::add に渡す。size は framebuffer のいちばん小さい、いちばん大きい大きさ
+    pub fn new(dev: &'static Device, size: (u32, u32), props: &'static [Prop]) -> Kms {
+        Kms {
+            dev,
+            planes: Vec::new(),
+            crtcs: Vec::new(),
+            encs: Vec::new(),
+            conns: Vec::new(),
+            props: STANDARD.iter().chain(props).collect(),
+            fbs: BTreeMap::new(),
+            blobs: BTreeMap::new(),
+            st: State::default(),
+            size,
+            fbdev: 0,
+            first: 1,
+            seq: 0,
+        }
+    }
+
+    pub fn add_plane(&mut self, p: Plane, extra: Vec<(u32, u64)>) -> usize {
+        self.first = self.first.max(p.id + 1);
+        self.planes.push(p);
+        self.st.planes.push(PlaneSt { extra, ..PlaneSt::default() });
+        self.planes.len() - 1
+    }
+
+    pub fn add_crtc(&mut self, id: u32, primary: usize, cursor: Option<usize>, props: &[u32], extra: Vec<(u32, u64)>) {
+        self.first = self.first.max(id + 1);
+        self.crtcs.push(Crtc { id, primary, cursor, props: [&CRTC_PROPS[..], props].concat(), cur_pos: (0, 0), fence: Cell::new((0, 0)) });
+        self.st.crtcs.push(CrtcSt { extra, ..CrtcSt::default() });
+    }
+
+    pub fn add_enc(&mut self, e: Encoder) {
+        self.first = self.first.max(e.id + 1);
+        self.encs.push(e);
+    }
+
+    pub fn add_conn(&mut self, c: Connector, extra: Vec<(u32, u64)>) {
+        self.first = self.first.max(c.id + 1);
+        self.conns.push(c);
+        self.st.conns.push(ConnSt { extra, ..ConnSt::default() });
+    }
+
+    /// 残しておくカーネルの blob (EDID、IN_FORMATS)。id が 0 なら空いた番号
+    pub fn keep_blob(&mut self, id: u32, data: &[u8]) -> u32 {
+        let id = if id == 0 { self.new_id() } else { id };
+        self.blobs.insert(id, Blob { owner: 0, keep: true, data: data.into() });
+        id
+    }
+
+    /// connector の EDID を入れかえる (空ならなし)
+    #[cfg_attr(not(aios_nvidia), allow(dead_code))]
+    pub fn set_edid(&mut self, conn: usize, data: &[u8]) {
+        let old = self.conns[conn].edid;
+        if self.blobs.get(&old).is_some_and(|b| *b.data == *data) {
+            return;
+        }
+        self.blobs.remove(&old);
+        self.conns[conn].edid = if data.is_empty() { 0 } else { self.keep_blob(0, data) };
+    }
+
+    /// 番号からあとを framebuffer と blob に使う
+    pub fn ids_from(&mut self, first: u32) {
+        self.first = first;
+    }
+
+    /// /dev/fb0 の framebuffer (GEM のないもの) を置いて、connector 0 のはじめのモードで映しているものとする
+    pub fn set_fbdev(&mut self, id: u32, w: u32, h: u32, format: u32) {
+        let fb = Fb { id, owner: Cell::new(0), seq: 0, w, h, format, modifier: 0, explicit: false, planes: vec![(None, w * 4, 0)], data: Box::new(()) };
+        self.fbs.insert(id, Rc::new(fb));
+        self.fbdev = id;
+        self.st = self.fbdev_state();
+    }
+
+    pub fn crtc_at(&self, id: u32) -> Option<usize> {
+        self.crtcs.iter().position(|c| c.id == id)
+    }
+
+    /// いちばん小さい空いた番号 (framebuffer と blob で同じ数え方: Linux の idr_alloc)
+    fn new_id(&self) -> u32 {
+        let mut id = self.first;
+        while self.fbs.contains_key(&id) || self.blobs.contains_key(&id) {
+            id += 1;
+        }
+        id
+    }
+
+    /// カーネルの blob を作る (MODE_ID: モードを変えたとき)
+    fn mode_blob(&mut self, m: &Mode) -> u32 {
+        let id = self.new_id();
+        self.blobs.insert(id, Blob { owner: 0, keep: false, data: m.to_user(true).as_slice().into() });
+        id
+    }
+
+    /// 手放した framebuffer (CLOSEFB) で、もう映していないものを落とす。カーネルの持ちもの (owner 0) の blob で、もう MODE_ID に
+    /// 使っていないものも (Linux は参照の数で)
+    fn gc(&mut self) {
+        let (st, fbdev) = (&self.st, self.fbdev);
+        self.fbs.retain(|&id, fb| id == fbdev || fb.owner.get() != 0 || st.planes.iter().any(|p| p.fb == id));
+        self.blobs.retain(|&id, b| b.owner != 0 || b.keep || st.crtcs.iter().any(|c| c.blob == id));
+    }
+
+    /// いまの様子の写し。modeset は、モードをかえてよいか
+    pub fn state(&self, modeset: bool) -> State {
+        State { modeset, ..self.st.clone() }
+    }
+
+    /// /dev/fb0 を、はじめのモードで映す様子 (drm_client_modeset_commit: ほかの plane は消す)
+    fn fbdev_state(&mut self) -> State {
+        let mut s = self.state(true);
+        let fb = self.fbs[&self.fbdev].clone();
+        let mode = self.conns[0].modes.first().copied().filter(|m| m.hd as u32 <= fb.w && m.vd as u32 <= fb.h);
+        self.set_mode(&mut s, 0, mode);
+        for i in 0..self.planes.len() {
+            s.set_plane(self, i, 0, 0, Default::default(), Default::default());
+            // カーソルの HOTSPOT も、はじめのもの (0) に
+            s.planes[i].extra.iter_mut().filter(|_| self.dev_virt()).for_each(|e| e.1 = 0);
+        }
+        s.conns[0].crtc = 0;
+        if let Some(m) = mode {
+            s.conns[0].crtc = self.crtcs[0].id;
+            s.full(self, 0, fb.id, &m, 0, 0);
+        }
+        s
+    }
+
+    fn dev_virt(&self) -> bool {
+        self.dev.drv.kms().caps().virt
+    }
+
+    /// crtc のモード (None はとめる): 変われば新しい MODE_ID の blob (drm_atomic_set_mode_for_crtc)
+    fn set_mode(&mut self, s: &mut State, crtc: usize, mode: Option<Mode>) {
+        s.c_in |= 1 << crtc;
+        let c = &mut s.crtcs[crtc];
+        if c.mode != mode {
+            c.blob = mode.as_ref().map_or(0, |m| self.mode_blob(m));
+        }
+        c.mode = mode;
+        c.active = mode.is_some();
+    }
 }
 
-static KMS: Bkl<Option<Kms>> = Bkl::new(None);
+impl State {
+    /// plane をつなぐ (crtc と fb が 0 なら外す)。前の crtc も、このコミットに入る (drm_atomic_get_plane_state)
+    fn set_plane(&mut self, k: &Kms, i: usize, crtc: u32, fb: u32, src: [u32; 4], dst: (i32, i32, u32, u32)) {
+        self.enter_plane(k, i);
+        self.c_in |= k.crtc_at(crtc).map_or(0, |c| 1 << c);
+        let p = &mut self.planes[i];
+        (p.crtc, p.fb, p.src, p.dst) = (crtc, fb, src, dst);
+    }
 
-fn kms() -> Result<&'static mut Kms, i64> {
-    KMS.get().as_mut().ok_or(-EOPNOTSUPP)
+    fn enter_plane(&mut self, k: &Kms, i: usize) {
+        self.p_in |= 1 << i;
+        self.c_in |= k.crtc_at(self.planes[i].crtc).map_or(0, |c| 1 << c);
+    }
+
+    /// crtc の primary plane に、framebuffer の (x, y) からをモードの大きさで
+    fn full(&mut self, k: &Kms, crtc: usize, fb: u32, m: &Mode, x: u32, y: u32) {
+        let (w, h) = (m.hd as u32, m.vd as u32);
+        self.set_plane(k, k.crtcs[crtc].primary, k.crtcs[crtc].id, fb, [x << 16, y << 16, w << 16, h << 16], (0, 0, w, h));
+    }
+
+    /// モードか、つながっている connector が変わるか (drm_atomic_crtc_needs_modeset)
+    pub fn needs_modeset(&self, k: &Kms, crtc: usize) -> bool {
+        let (a, b, id) = (&k.st.crtcs[crtc], &self.crtcs[crtc], k.crtcs[crtc].id);
+        a.mode != b.mode || a.active != b.active || k.st.conns.iter().zip(&self.conns).any(|(x, y)| (x.crtc == id) != (y.crtc == id))
+    }
+
+    /// 1 つのプロパティ (drm_atomic_set_property)
+    fn set(&mut self, k: &Kms, f: &DrmFile, obj: u32, prop: u32, v: u64) -> Result<(), i64> {
+        // プロパティのないオブジェクト (encoder、framebuffer、blob) とないものは ENOENT
+        let o = k.obj(obj).ok_or(-ENOENT)?;
+        let has = k.props_of(o).ok_or(-ENOENT)?;
+        if matches!(o, Obj::Plane(i) if !plane_visible(k, f, i)) || !has.contains(&prop) {
+            return Err(-ENOENT);
+        }
+        let p = k.props.iter().find(|p| p.id == prop).ok_or(-ENOENT)?;
+        if !value_ok(k, p, v) {
+            return Err(-EINVAL);
+        }
+        match o {
+            Obj::Plane(i) => {
+                self.enter_plane(k, i);
+                let pl = &mut self.planes[i];
+                match prop {
+                    FB_ID => pl.fb = v as u32,
+                    CRTC_ID => {
+                        pl.crtc = v as u32;
+                        self.c_in |= k.crtc_at(v as u32).map_or(0, |c| 1 << c);
+                    }
+                    CRTC_X => pl.dst.0 = v as i64 as i32,
+                    CRTC_Y => pl.dst.1 = v as i64 as i32,
+                    CRTC_W => pl.dst.2 = v as u32,
+                    CRTC_H => pl.dst.3 = v as u32,
+                    SRC_X..=SRC_H => pl.src[(prop - SRC_X) as usize] = v as u32,
+                    // 2 度はつけられない。-1 はなし
+                    IN_FENCE_FD if pl.fence.is_some() => return Err(-EINVAL),
+                    IN_FENCE_FD if v == NEG1 => {}
+                    IN_FENCE_FD => pl.fence = Some(crate::drm::sync_file_fence(v as i64 as i32).ok_or(-EINVAL)?),
+                    FB_DAMAGE_CLIPS => {}
+                    _ => set_extra(&mut pl.extra, prop, v)?,
+                }
+            }
+            Obj::Crtc(i) => {
+                self.c_in |= 1 << i;
+                let c = &mut self.crtcs[i];
+                match prop {
+                    ACTIVE => c.active = v != 0,
+                    MODE_ID if v as u32 == c.blob => {}
+                    MODE_ID => {
+                        // モードの blob は drm_mode_modeinfo の大きさで、正しいモード (drm_atomic_set_mode_prop_for_crtc)
+                        c.mode = match v {
+                            0 => None,
+                            _ => Some(Mode::from_user(<&[u8; 68]>::try_from(&*k.blobs.get(&(v as u32)).ok_or(-EINVAL)?.data).map_err(|_| -EINVAL)?)?),
+                        };
+                        c.blob = v as u32;
+                    }
+                    OUT_FENCE_PTR => {
+                        // はじめは -1 (drm_atomic_crtc_set_property)
+                        if v != 0 {
+                            copy_out(v, &(-1i32).to_le_bytes())?;
+                        }
+                        c.out = v;
+                    }
+                    _ => set_extra(&mut c.extra, prop, v)?,
+                }
+            }
+            Obj::Conn(i) => {
+                let c = &mut self.conns[i];
+                self.c_in |= k.crtc_at(c.crtc).map_or(0, |c| 1 << c);
+                match prop {
+                    CRTC_ID => {
+                        c.crtc = v as u32;
+                        self.c_in |= k.crtc_at(v as u32).map_or(0, |c| 1 << c);
+                    }
+                    // DPMS は古い道だけ (drm_atomic_connector_set_property)
+                    DPMS => return Err(-EINVAL),
+                    // link-status: Good からはユーザーが下げられない
+                    LINK_STATUS => {
+                        if c.link != 0 {
+                            c.link = v;
+                        }
+                    }
+                    _ => set_extra(&mut c.extra, prop, v)?,
+                }
+            }
+            _ => return Err(-ENOENT),
+        }
+        Ok(())
+    }
 }
 
-fn le32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+fn set_extra(e: &mut [(u32, u64)], prop: u32, v: u64) -> Result<(), i64> {
+    e.iter_mut().find(|p| p.0 == prop).map(|p| p.1 = v).ok_or(-EINVAL)
 }
 
-fn le64(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+// ---- ロックと、あとで終わるもの ----
+
+/// ロックの外から頼まれた仕事 (ロックをとった人が、はじめにする)
+enum Work {
+    /// ファイルを閉じた (番号)
+    Closed(u32),
+    /// 最後のファイルを閉じた (drm_lastclose)
+    Last,
+    /// master がいる、いなくなった
+    Master(bool),
 }
 
-fn set32(b: &mut [u8], o: usize, v: u32) {
-    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+/// 映し終わるのを待っているコミット (crtc ごとの列)
+struct Flip {
+    /// あと何回 flip_done が来るか
+    left: u32,
+    /// 知らせるもの: ファイルの列と user_data、fence
+    tell: Vec<Tell>,
 }
 
-fn set64(b: &mut [u8], o: usize, v: u64) {
-    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+struct Tell {
+    crtc: u32,
+    event: Option<(Rc<Events>, u64)>,
+    fence: Option<Rc<Pend>>,
 }
+
+impl Tell {
+    /// 映し終わった: drm_event_vblank の FLIP_COMPLETE (2) と OUT_FENCE
+    fn done(self) {
+        if let Some((e, user)) = self.event {
+            let now = crate::timer::uptime_ns();
+            let mut b = [0u8; 32];
+            set32(&mut b, 0, 2);
+            set32(&mut b, 4, 32);
+            set64(&mut b, 8, user);
+            // tv_sec、tv_usec (CLOCK_MONOTONIC)、sequence (vblank はないので 0)、crtc_id
+            set32(&mut b, 16, (now / 1_000_000_000) as u32);
+            set32(&mut b, 20, (now % 1_000_000_000 / 1000) as u32);
+            set32(&mut b, 28, self.crtc);
+            e.push(&b);
+        }
+        if let Some(f) = self.fence {
+            f.signal(0);
+        }
+    }
+
+    /// 映せなかった: できごとの場所を返し、fence はエラーで終える
+    fn cancel(self) {
+        if let Some((e, _)) = self.event {
+            e.cancel(32);
+        }
+        if let Some(f) = self.fence {
+            f.signal(-EINVAL as i32);
+        }
+    }
+}
+
+/// Device の持つ KMS の入れもの
+pub struct Slot {
+    k: Bkl<Option<Kms>>,
+    held: Cell<bool>,
+    work: Bkl<Vec<Work>>,
+    flips: Bkl<Vec<VecDeque<Flip>>>,
+}
+
+// held は大きなロックを持っているときだけ触る
+unsafe impl Sync for Slot {}
+
+/// 1 回のコミットの flip を待つ長さ (nvidia-drm の nv_drm_atomic_commit: 3 秒)
+const FLIP_TIMEOUT_NS: u64 = 3_000_000_000;
+
+impl Slot {
+    pub fn new() -> Slot {
+        Slot { k: Bkl::new(None), held: Cell::new(false), work: Bkl::new(Vec::new()), flips: Bkl::new(Vec::new()) }
+    }
+
+    pub fn set(&self, k: Kms) {
+        *self.flips.get() = k.crtcs.iter().map(|_| VecDeque::new()).collect();
+        *self.k.get() = Some(k);
+    }
+
+    fn chan(&self) -> usize {
+        self as *const Slot as usize
+    }
+
+    /// Kms のロック: あくまで眠り (intr ならシグナルで EINTR)、頼まれていた仕事をしてから返る
+    fn lock(&'static self, intr: bool) -> Result<Held, i64> {
+        while self.held.get() {
+            if intr {
+                crate::proc::sleep(self.chan())?;
+            } else {
+                crate::proc::sleep_nointr(self.chan());
+            }
+        }
+        self.held.set(true);
+        let mut h = Held(self);
+        h.work();
+        Ok(h)
+    }
+
+    /// master がかわった
+    pub fn master(&'static self, dev: &'static Device, on: bool) {
+        if dev.drv.kms().sleeps() {
+            self.work.get().push(Work::Master(on));
+            self.run(dev, on);
+        }
+    }
+
+    /// ファイルを閉じた。last は最後のファイル
+    pub fn closed(&'static self, dev: &'static Device, id: u32, last: bool) {
+        self.work.get().push(Work::Closed(id));
+        if last {
+            self.work.get().push(Work::Last);
+        }
+        self.run(dev, false);
+    }
+
+    /// 頼まれた仕事を: 眠るドライバなら別のスレッドで (now なら、ここで)、でなければロックがあいていればいま (あいていなければ、
+    /// 持っている人が放すときに)
+    fn run(&'static self, dev: &'static Device, now: bool) {
+        if dev.drv.kms().sleeps() && !now {
+            dev.drv.kms().later(dev);
+        } else if now || !self.held.get() {
+            drop(self.lock(false));
+        }
+    }
+
+    /// ロックを持って f を (ドライバのスレッドから: モニターを見なおす)
+    #[cfg_attr(not(aios_nvidia), allow(dead_code))]
+    pub fn with<R>(&'static self, f: impl FnOnce(&mut Kms) -> R) -> Option<R> {
+        self.lock(false).ok().map(|mut k| f(&mut k))
+    }
+
+    /// 頼まれた仕事をする (Driver::later のスレッドから)
+    #[cfg_attr(not(aios_nvidia), allow(dead_code))]
+    pub fn work(&'static self) {
+        if !self.work.get().is_empty() {
+            drop(self.lock(false));
+        }
+    }
+
+    /// ハードウェアが crtc を映しかえた (大きなロックを持って。眠らない)
+    pub fn flip_done(&self, crtc: usize) {
+        let Some(q) = self.flips.get().get_mut(crtc) else { return };
+        let Some(f) = q.front_mut() else { return };
+        f.left = f.left.saturating_sub(1);
+        if f.left == 0 {
+            let f = q.pop_front();
+            f.into_iter().flat_map(|f| f.tell).for_each(Tell::done);
+            crate::proc::wakeup(self.flips.get().as_ptr() as usize);
+        }
+    }
+
+    /// crtc の flip がみな終わるまで待つ (来なければ 3 秒であきらめて、終わったことに)
+    fn flips_wait(&self, crtc: usize) {
+        let end = crate::timer::ticks_after(FLIP_TIMEOUT_NS);
+        while !self.flips.get()[crtc].is_empty() {
+            if crate::timer::ticks() >= end {
+                println!("drm: flip timeout on crtc {}", crtc);
+                while !self.flips.get()[crtc].is_empty() {
+                    self.flip_done(crtc);
+                }
+                return;
+            }
+            crate::proc::sleep_nointr_until(self.flips.get().as_ptr() as usize, end);
+        }
+    }
+}
+
+/// ロックを持っているあいだの Kms
+pub struct Held(&'static Slot);
+
+impl core::ops::Deref for Held {
+    type Target = Kms;
+    fn deref(&self) -> &Kms {
+        self.0.k.get().as_ref().unwrap()
+    }
+}
+
+impl core::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Kms {
+        self.0.k.get().as_mut().unwrap()
+    }
+}
+
+impl Held {
+    fn work(&mut self) {
+        while !self.0.work.get().is_empty() {
+            let w = self.0.work.get().remove(0);
+            let k: &mut Kms = self;
+            match w {
+                Work::Closed(id) => file_closed(k, id),
+                Work::Last => lastclose(k),
+                Work::Master(on) => k.dev.drv.kms().master(k, on),
+            }
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.work();
+        self.0.held.set(false);
+        crate::proc::wakeup(self.0.chan());
+    }
+}
+
+/// ファイルを閉じた (drm_fb_release と、ユーザーの blob を消す)。映しているものを作ったファイルなら、plane を外す
+fn file_closed(k: &mut Kms, id: u32) {
+    let mine: Vec<u32> = k.fbs.values().filter(|fb| fb.owner.get() == id).map(|fb| fb.id).collect();
+    for i in mine {
+        remove_fb(k, i);
+    }
+    // ファイルの blob: MODE_ID に使っているものはカーネルのものに
+    k.blobs.values_mut().filter(|b| b.owner == id).for_each(|b| b.owner = 0);
+    k.gc();
+}
+
+/// 最後の DRM のファイルを閉じた (Linux の drm_lastclose → fbdev の restore): /dev/fb0 を、はじめのモードで映す
+fn lastclose(k: &mut Kms) {
+    if k.fbdev != 0 {
+        let s = k.fbdev_state();
+        let _ = commit(k, s, false, None);
+        k.st.conns.iter_mut().for_each(|c| c.dpms = 0);
+    }
+}
+
+/// framebuffer を手放して、映していれば plane を外す (atomic_remove_fb: crtc は動いたまま)
+fn remove_fb(k: &mut Kms, id: u32) {
+    let mut s = k.state(true);
+    for i in 0..k.planes.len() {
+        if s.planes[i].fb == id {
+            s.set_plane(k, i, 0, 0, Default::default(), Default::default());
+        }
+    }
+    if s.p_in != 0 {
+        s.removing = true;
+        if let Err(e) = commit(k, s, false, None) {
+            println!("drm: cannot take framebuffer {} off the screen: {}", id, e);
+            for p in &mut k.st.planes {
+                if p.fb == id {
+                    (p.fb, p.crtc) = (0, 0);
+                }
+            }
+        }
+    }
+    if let Some(fb) = k.fbs.get(&id) {
+        fb.owner.set(0);
+    }
+    k.gc();
+}
+
+/// 画面をとめる: plane をみな外し、crtc をとめて connector を外す (drm_atomic_helper_disable_all)
+#[cfg_attr(not(aios_nvidia), allow(dead_code))]
+pub fn disable_all(k: &mut Kms) {
+    let mut s = k.state(true);
+    for i in 0..k.crtcs.len() {
+        if s.crtcs[i].mode.is_some() {
+            k.set_mode(&mut s, i, None);
+        }
+    }
+    for i in 0..k.planes.len() {
+        if s.planes[i].fb != 0 {
+            s.set_plane(k, i, 0, 0, Default::default(), Default::default());
+        }
+    }
+    s.conns.iter_mut().for_each(|c| c.crtc = 0);
+    if s.c_in != 0 && commit(k, s, false, None).is_ok() {
+        k.gc();
+    }
+}
+
+// ---- ioctl ----
 
 fn copy_out(va: u64, b: &[u8]) -> Result<(), i64> {
     if b.is_empty() {
@@ -204,15 +883,21 @@ fn copy_in(va: u64, b: &mut [u8]) -> Result<(), i64> {
     crate::proc::current().pt().copy_in(b, va as usize).ok_or(-EFAULT)
 }
 
+fn bytes32(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn bytes64(v: &[u64]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
 /// 番号の並びを、置き場に入るだけ (count は置き場の大きさ。Linux の put_user をくり返すもの)
 fn put_ids(va: u64, count: u32, ids: &[u32]) -> Result<(), i64> {
-    let n = ids.len().min(count as usize);
-    let b: Vec<u8> = ids[..n].iter().flat_map(|x| x.to_le_bytes()).collect();
-    copy_out(va, &b)
+    copy_out(va, &bytes32(&ids[..ids.len().min(count as usize)]))
 }
 
 /// 形 (fourcc) の (面の数, 面ごとのバイト, 横と縦の間引き, 深さ)。知らないものは None (drm_fourcc.c の一部)
-fn format_info(f: u32) -> Option<(usize, [u32; 3], u32, u32, u32)> {
+pub fn format_info(f: u32) -> Option<(usize, [u32; 3], u32, u32, u32)> {
     let one = |cpp: u32, depth: u32| Some((1, [cpp, 0, 0], 1, 1, depth));
     match &f.to_le_bytes() {
         b"C8  " => one(1, 8),
@@ -225,50 +910,32 @@ fn format_info(f: u32) -> Option<(usize, [u32; 3], u32, u32, u32)> {
         b"XR24" | b"XB24" | b"RX24" | b"BX24" => one(4, 24),
         b"AR24" | b"AB24" | b"RA24" | b"BA24" => one(4, 32),
         b"XR30" | b"XB30" | b"AR30" | b"AB30" => one(4, 30),
+        b"XB4H" | b"AB4H" | b"XR4H" | b"AR4H" | b"XB48" | b"AB48" | b"XR48" | b"AR48" => one(8, 0),
         b"YUYV" | b"YVYU" | b"UYVY" | b"VYUY" => Some((1, [2, 0, 0], 2, 1, 0)),
         b"NV12" | b"NV21" => Some((2, [1, 2, 0], 2, 2, 0)),
+        b"NV16" | b"NV61" => Some((2, [1, 2, 0], 2, 1, 0)),
+        b"NV24" | b"NV42" => Some((2, [1, 2, 0], 1, 1, 0)),
+        b"P010" | b"P012" => Some((2, [2, 4, 0], 2, 2, 0)),
+        b"P210" | b"P212" => Some((2, [2, 4, 0], 2, 1, 0)),
+        b"P410" | b"P412" => Some((2, [2, 4, 0], 1, 1, 0)),
         b"YU12" | b"YV12" => Some((3, [1, 1, 1], 2, 2, 0)),
         _ => None,
     }
 }
 
-/// /dev/dri を置くとき (drm::init): EDID と画面の大きさからモード、はじめは /dev/fb0 を映している
-pub fn init(g: &crate::gpu::Gpu) {
-    let modes = edid::modes(&g.edid, g.info.0, g.info.1);
-    let mut fbs = BTreeMap::new();
-    fbs.insert(FBDEV, Fb { owner: 0, seq: 0, w: g.width, h: g.height, format: XRGB8888, pitch: g.width * 4, offset: 0, bo: None });
-    let mode = modes.first().copied().filter(|m| m.hd as u32 <= g.width && m.vd as u32 <= g.height);
-    // はじめのモードの MODE_ID の blob (Linux の fbdev がモードを決めたときに作るもの。カーネルの持ちもの)
-    let mut blobs = BTreeMap::new();
-    let mode_blob = match &mode {
-        Some(m) => {
-            blobs.insert(FIRST_ID, (0, m.to_user(true).to_vec()));
-            FIRST_ID
-        }
-        None => 0,
-    };
-    *KMS.get() = Some(Kms {
-        modes,
-        edid: g.edid.clone(),
-        mm: edid::size_mm(&g.edid),
-        connected: true,
-        mode,
-        fb: if mode.is_some() { FBDEV } else { 0 },
-        x: 0,
-        y: 0,
-        dpms: 0,
-        link: 0,
-        vrr: 0,
-        hotspot: (0, 0),
-        active: mode.is_some(),
-        mode_blob,
-        conn_crtc: if mode.is_some() { CRTC } else { 0 },
-        cur: Cursor::default(),
-        cur_pos: (0, 0),
-        fbs,
-        blobs,
-        seq: 0,
-    });
+/// IN_FORMATS の blob の中身 (drm_format_modifier_blob: どの modifier でも、みなの形)
+#[cfg_attr(not(aios_nvidia), allow(dead_code))]
+pub fn in_formats(formats: &[u32], modifiers: &[u64]) -> Vec<u8> {
+    // version、flags、count_formats、formats_offset、count_modifiers、modifiers_offset
+    let at = 24 + (formats.len() * 4).next_multiple_of(8);
+    let mut b = bytes32(&[1, 0, formats.len() as u32, 24, modifiers.len() as u32, at as u32]);
+    b.extend(bytes32(formats));
+    b.resize(at, 0);
+    for &m in modifiers {
+        // formats (形のビット)、offset、pad、modifier
+        b.extend(bytes64(&[if formats.len() >= 64 { !0 } else { (1 << formats.len()) - 1 }, 0, m]));
+    }
+    b
 }
 
 /// ioctl の (カーネルの形の大きさ, 向き: bit 0 書きこみ、bit 1 読みだし, master だけか)。KMS でない番号は None
@@ -314,16 +981,26 @@ pub fn spec(nr: u32) -> Option<(usize, u8, bool)> {
 
 /// KMS の ioctl (drm.rs の do_ioctl が、番号、口、master をたしかめてから)
 pub fn ioctl(f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64> {
-    let k = kms()?;
+    // GPU のメモリだけのもの (画面は見ない)
+    match nr {
+        0xa8 | 0xa9 => return Ok(()),
+        0xb2 => return create_dumb(f, a),
+        0xb3 => {
+            set64(a, 8, f.map_offset(le32(a, 0))?);
+            return Ok(());
+        }
+        0xb4 => return f.gem_close(le32(a, 0)),
+        _ => {}
+    }
+    let mut held = f.dev.kms.lock(true)?;
+    let k: &mut Kms = &mut held;
     match nr {
         0xa0 => getresources(k, f, a),
         0xa1 => getcrtc(k, f, a),
         0xa2 => setcrtc(k, a),
         0xa3 | 0xbb => cursor_legacy(k, f, a, nr == 0xbb),
         0xa4 | 0xa5 => {
-            if le32(a, 0) != CRTC {
-                return Err(-ENOENT);
-            }
+            k.crtc_at(le32(a, 0)).ok_or(-ENOENT)?;
             // gamma の表はない (gamma_size 0)。SETGAMMA は gamma_set のない CRTC の答え
             if nr == 0xa5 {
                 return Err(-ENOSYS);
@@ -332,33 +1009,17 @@ pub fn ioctl(f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64> {
         }
         0xa6 => getencoder(k, a),
         0xa7 => getconnector(k, f, a),
-        0xa8 | 0xa9 => Ok(()),
-        0xaa => getproperty(a),
-        0xab => {
-            let (v, p, o) = (le64(a, 0), le32(a, 8), le32(a, 12));
-            setprop(k, f, o, OBJ_CONNECTOR, p, v)
-        }
+        0xaa => getproperty(k, a),
+        0xab => setprop(k, f, le32(a, 12), OBJ_CONNECTOR, le32(a, 8), le64(a, 0)),
         0xac => getpropblob(k, a),
         0xad => getfb(k, f, a),
         0xae => addfb(k, f, a),
         0xaf => rmfb(k, f, le32(a, 0), true),
         0xb0 => page_flip(k, f, a),
         0xb1 => dirtyfb(k, a),
-        0xb2 => create_dumb(f, a),
-        0xb3 => {
-            set64(a, 8, f.map_offset(le32(a, 0))?);
-            Ok(())
-        }
-        0xb4 => f.gem_close(le32(a, 0)),
         0xb5 => {
-            let ids: &[u32] = if !f.universal_planes() {
-                &[]
-            } else if !cursor_visible(f) {
-                &[PLANE_PRIMARY]
-            } else {
-                &[PLANE_PRIMARY, PLANE_CURSOR]
-            };
-            put_ids(le64(a, 0), le32(a, 8), ids)?;
+            let ids: Vec<u32> = (0..k.planes.len()).filter(|&i| (f.universal_planes() || k.planes[i].kind == OVERLAY) && plane_visible(k, f, i)).map(|i| k.planes[i].id).collect();
+            put_ids(le64(a, 0), le32(a, 8), &ids)?;
             set32(a, 8, ids.len() as u32);
             Ok(())
         }
@@ -366,14 +1027,10 @@ pub fn ioctl(f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64> {
         0xb7 => setplane(k, a),
         0xb8 => addfb2(k, f, a),
         0xb9 => {
-            let (id, typ) = (le32(a, 20), le32(a, 24));
-            let props = obj_props(k, id, typ, f.atomic())?;
+            let props = obj_props(k, le32(a, 20), le32(a, 24), f.atomic())?;
             put_props(a, 0, 8, 16, &props)
         }
-        0xba => {
-            let (v, p, o, t) = (le64(a, 0), le32(a, 8), le32(a, 12), le32(a, 16));
-            setprop(k, f, o, t, p, v)
-        }
+        0xba => setprop(k, f, le32(a, 12), le32(a, 16), le32(a, 8), le64(a, 0)),
         0xbc => atomic(k, f, a),
         0xbd => {
             let len = le32(a, 8) as usize;
@@ -382,26 +1039,20 @@ pub fn ioctl(f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64> {
             }
             let mut b = vec![0u8; len];
             copy_in(le64(a, 0), &mut b)?;
-            let id = new_id(k);
-            k.blobs.insert(id, (f.id(), b));
+            let id = k.new_id();
+            k.blobs.insert(id, Blob { owner: f.id(), keep: false, data: b.into() });
             set32(a, 12, id);
             Ok(())
         }
         0xbe => {
-            let id = le32(a, 0);
-            match k.blobs.get(&id) {
-                None if id == EDID_BLOB && !k.edid.is_empty() => Err(-EPERM),
-                None => Err(-ENOENT),
-                Some((o, _)) if *o != f.id() => Err(-EPERM),
-                Some(_) => {
-                    // 使っている (MODE_ID) ものは、ファイルの持ちものでなくなるだけ (Linux は参照を持っている)
-                    if let Some(b) = k.blobs.get_mut(&id) {
-                        b.0 = 0;
-                    }
-                    gc_blobs(k);
-                    Ok(())
-                }
+            let b = k.blobs.get_mut(&le32(a, 0)).ok_or(-ENOENT)?;
+            if b.owner != f.id() {
+                return Err(-EPERM);
             }
+            // 使っている (MODE_ID) ものは、ファイルの持ちものでなくなるだけ (Linux は参照を持っている)
+            b.owner = 0;
+            k.gc();
+            Ok(())
         }
         0xce => getfb2(k, f, a),
         0xd0 => {
@@ -414,93 +1065,140 @@ pub fn ioctl(f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64> {
     }
 }
 
-/// いちばん小さい空いた番号 (framebuffer と blob で同じ数え方)
-fn new_id(k: &Kms) -> u32 {
-    let mut id = FIRST_ID;
-    while k.fbs.contains_key(&id) || k.blobs.contains_key(&id) {
-        id += 1;
+/// GET_CAP の KMS のもの (drm_getcap)。知らないものは EINVAL
+pub fn cap(k: &Caps, c: u64) -> Result<u64, i64> {
+    Ok(match c {
+        // DUMB_BUFFER、VBLANK_HIGH_CRTC
+        1 | 2 => 1,
+        // DUMB_PREFERRED_DEPTH、DUMB_PREFER_SHADOW
+        3 => k.depth,
+        4 => k.shadow as u64,
+        7 => k.async_flip as u64,
+        8 | 9 => k.cursor,
+        0x10 => k.modifiers as u64,
+        // PAGE_FLIP_TARGET、CRTC_IN_VBLANK_EVENT
+        0x11 => 0,
+        0x12 => 1,
+        0x15 => k.atomic_async as u64,
+        _ => return Err(-EINVAL),
+    })
+}
+
+/// 番号のさすもの (Linux の drm_mode_object)
+#[derive(Clone, Copy)]
+enum Obj {
+    Plane(usize),
+    Crtc(usize),
+    Enc,
+    Conn(usize),
+    Prop,
+    Fb,
+    Blob,
+}
+
+impl Kms {
+    fn obj(&self, id: u32) -> Option<Obj> {
+        let at = |v: Option<usize>, f: fn(usize) -> Obj| v.map(f);
+        at(self.planes.iter().position(|p| p.id == id), Obj::Plane)
+            .or_else(|| at(self.crtc_at(id), Obj::Crtc))
+            .or_else(|| at(self.encs.iter().position(|e| e.id == id), |_| Obj::Enc))
+            .or_else(|| at(self.conns.iter().position(|c| c.id == id), Obj::Conn))
+            .or_else(|| self.props.iter().any(|p| p.id == id).then_some(Obj::Prop))
+            .or_else(|| self.fbs.contains_key(&id).then_some(Obj::Fb))
+            .or_else(|| self.blobs.contains_key(&id).then_some(Obj::Blob))
     }
-    id
+
+    /// プロパティの並び (持たないものは None)
+    fn props_of(&self, o: Obj) -> Option<&[u32]> {
+        match o {
+            Obj::Plane(i) => Some(&self.planes[i].props),
+            Obj::Crtc(i) => Some(&self.crtcs[i].props),
+            Obj::Conn(i) => Some(&self.conns[i].props),
+            _ => None,
+        }
+    }
+
+    /// プロパティのいまの値
+    fn value(&self, o: Obj, prop: u32) -> u64 {
+        match o {
+            Obj::Plane(i) => {
+                let (p, st) = (&self.planes[i], &self.st.planes[i]);
+                match prop {
+                    TYPE => p.kind as u64,
+                    FB_ID => st.fb as u64,
+                    IN_FENCE_FD => NEG1,
+                    CRTC_ID => st.crtc as u64,
+                    CRTC_X => st.dst.0 as i64 as u64,
+                    CRTC_Y => st.dst.1 as i64 as u64,
+                    CRTC_W => st.dst.2 as u64,
+                    CRTC_H => st.dst.3 as u64,
+                    SRC_X..=SRC_H => st.src[(prop - SRC_X) as usize] as u64,
+                    IN_FORMATS => p.in_formats as u64,
+                    _ => extra(&st.extra, prop).unwrap_or(0),
+                }
+            }
+            Obj::Crtc(i) => {
+                let st = &self.st.crtcs[i];
+                match prop {
+                    ACTIVE => st.active as u64,
+                    MODE_ID => st.blob as u64,
+                    _ => extra(&st.extra, prop).unwrap_or(0),
+                }
+            }
+            Obj::Conn(i) => {
+                let st = &self.st.conns[i];
+                match prop {
+                    EDID => self.conns[i].edid as u64,
+                    DPMS => st.dpms,
+                    LINK_STATUS => st.link,
+                    CRTC_ID => st.crtc as u64,
+                    _ => extra(&st.extra, prop).unwrap_or(0),
+                }
+            }
+            _ => 0,
+        }
+    }
 }
 
-/// CRTC が動いているか (モードがある。framebuffer がなくても: RMFB で primary だけ外れたとき)
-fn enabled(k: &Kms) -> bool {
-    k.mode.is_some()
-}
-
-/// primary plane が CRTC につながっているか
-fn active(k: &Kms) -> bool {
-    k.mode.is_some() && k.fb != 0
+/// plane を見せるか: 仮想の GPU (virtio_gpu は DRIVER_CURSOR_HOTSPOT) のカーソルは、atomic のファイルには
+/// CURSOR_PLANE_HOTSPOT を言ったときだけ (drm_plane の「Disable the cursor plane on atomic contexts with virtualized drivers」)
+fn plane_visible(k: &Kms, f: &DrmFile, i: usize) -> bool {
+    k.planes[i].kind != CURSOR || !f.atomic() || f.cursor_hotspot() || !k.dev_virt()
 }
 
 fn getresources(k: &Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
     // 自分の framebuffer (新しいものから)
-    let mut mine: Vec<(u64, u32)> = k.fbs.iter().filter(|(_, fb)| fb.owner == f.id() && fb.owner != 0).map(|(&id, fb)| (fb.seq, id)).collect();
-    mine.sort_by(|a, b| b.0.cmp(&a.0));
-    let ids: Vec<u32> = mine.into_iter().map(|x| x.1).collect();
-    put_ids(le64(a, 0), le32(a, 32), &ids)?;
-    set32(a, 32, ids.len() as u32);
-    put_ids(le64(a, 8), le32(a, 36), &[CRTC])?;
-    set32(a, 36, 1);
-    put_ids(le64(a, 16), le32(a, 40), &[CONNECTOR])?;
-    set32(a, 40, 1);
-    put_ids(le64(a, 24), le32(a, 44), &[ENCODER])?;
-    set32(a, 44, 1);
-    // min_width、max_width、min_height、max_height (virtio_gpu の XRES_MIN ... YRES_MAX)
-    set32(a, 48, 32);
-    set32(a, 52, edid::MAX);
-    set32(a, 56, 32);
-    set32(a, 60, edid::MAX);
+    let mut mine: Vec<&Rc<Fb>> = k.fbs.values().filter(|fb| fb.owner.get() == f.id()).collect();
+    mine.sort_by_key(|fb| core::cmp::Reverse(fb.seq));
+    let lists = [
+        mine.iter().map(|fb| fb.id).collect::<Vec<u32>>(),
+        k.crtcs.iter().map(|c| c.id).collect(),
+        k.conns.iter().map(|c| c.id).collect(),
+        k.encs.iter().map(|e| e.id).collect(),
+    ];
+    for (i, ids) in lists.iter().enumerate() {
+        put_ids(le64(a, i * 8), le32(a, 32 + i * 4), ids)?;
+        set32(a, 32 + i * 4, ids.len() as u32);
+    }
+    // min_width、max_width、min_height、max_height
+    for (i, v) in [k.size.0, k.size.1, k.size.0, k.size.1].into_iter().enumerate() {
+        set32(a, 48 + i * 4, v);
+    }
     Ok(())
 }
 
 fn getcrtc(k: &Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
-    if le32(a, 12) != CRTC {
-        return Err(-ENOENT);
-    }
+    let i = k.crtc_at(le32(a, 12)).ok_or(-ENOENT)?;
+    let p = &k.st.planes[k.crtcs[i].primary];
     set32(a, 28, 0);
-    set32(a, 16, k.fb);
-    set32(a, 20, if k.fb != 0 { k.x } else { 0 });
-    set32(a, 24, if k.fb != 0 { k.y } else { 0 });
-    match k.mode {
-        Some(m) => {
-            set32(a, 32, 1);
-            a[36..104].copy_from_slice(&m.to_user(f.aspect_ratio()));
-        }
-        None => set32(a, 32, 0),
+    set32(a, 16, p.fb);
+    set32(a, 20, if p.fb != 0 { p.src[0] >> 16 } else { 0 });
+    set32(a, 24, if p.fb != 0 { p.src[1] >> 16 } else { 0 });
+    set32(a, 32, k.st.crtcs[i].mode.is_some() as u32);
+    if let Some(m) = k.st.crtcs[i].mode {
+        a[36..104].copy_from_slice(&m.to_user(f.aspect_ratio()));
     }
     Ok(())
-}
-
-/// 映しているものを画面へ (virtio_gpu_primary_plane_update)。dirty は framebuffer の中の変わった四角 (なければ全部)
-fn present(k: &Kms, dirty: Option<(u32, u32, u32, u32)>) {
-    let Some(g) = crate::gpu::get() else { return };
-    let (Some(m), Some(fb)) = (k.mode, k.fbs.get(&k.fb)) else {
-        g.scanout(0, 0, 0, 0, 0);
-        return;
-    };
-    if !k.active {
-        g.scanout(0, 0, 0, 0, 0);
-        return;
-    }
-    let (w, h) = (m.hd as u32, m.vd as u32);
-    let (x, y, dw, dh) = dirty.unwrap_or((k.x, k.y, w, h));
-    match &fb.bo {
-        // /dev/fb0 (資源 1): ページはもうホストへ写してある
-        None => {
-            g.scanout(1, k.x, k.y, w, h);
-            g.flush_all();
-        }
-        Some(bo) => {
-            if bo.dumb {
-                // dumb (2D の資源) は、ゲストのページからホストへ写す
-                let off = fb.offset as u64 + y as u64 * fb.pitch as u64 + x as u64 * 4;
-                g.transfer_2d(bo.res, x, y, dw, dh, off);
-            }
-            g.scanout(bo.res, k.x, k.y, w, h);
-            g.flush_res(bo.res, x, y, dw, dh);
-        }
-    }
 }
 
 /// 映すものの大きさが framebuffer に入るか (drm_crtc_check_viewport)
@@ -509,218 +1207,142 @@ fn viewport_ok(m: &Mode, x: u32, y: u32, fb: &Fb) -> bool {
     w <= fb.w && h <= fb.h && x <= fb.w - w && y <= fb.h - h
 }
 
-/// connector のモードとしてよいか (virtio_gpu_conn_mode_valid: preferred は画面の大きさの 16 以内)
-fn mode_ok(m: &Mode) -> bool {
-    if m.typ & edid::TYPE_PREFERRED == 0 || (m.hd, m.vd) == (1024, 768) {
-        return true;
-    }
-    let (w, h) = crate::gpu::get().map_or((0, 0), |g| g.info);
-    m.hd as u32 <= w && m.hd as u32 + 16 >= w && m.vd as u32 <= h && m.vd as u32 + 16 >= h
+/// plane が framebuffer の形を受けるか (drm_plane_has_format)
+fn format_ok(k: &Kms, plane: usize, fb: &Fb) -> bool {
+    let p = &k.planes[plane];
+    p.formats.contains(&fb.format) && (p.modifiers.is_empty() || p.modifiers.contains(&fb.modifier))
 }
 
+/// SETCRTC (drm_mode_setcrtc と drm_atomic_helper_set_config)
 fn setcrtc(k: &mut Kms, a: &mut [u8]) -> Result<(), i64> {
     let (conns, nconn, crtc, fb_id, x, y, valid) = (le64(a, 0), le32(a, 8), le32(a, 12), le32(a, 16), le32(a, 20), le32(a, 24), le32(a, 32));
     if x & 0xffff_0000 != 0 || y & 0xffff_0000 != 0 {
         return Err(-ERANGE);
     }
-    if crtc != CRTC {
-        return Err(-ENOENT);
-    }
-    let mut mode = None;
-    let mut fb = 0;
+    let i = k.crtc_at(crtc).ok_or(-ENOENT)?;
+    let primary = k.crtcs[i].primary;
+    let mut set = None;
     if valid != 0 {
-        fb = if fb_id == u32::MAX {
-            if k.fb == 0 {
-                return Err(-EINVAL);
-            }
-            k.fb
-        } else {
-            if !k.fbs.contains_key(&fb_id) {
-                return Err(-ENOENT);
-            }
-            fb_id
-        };
+        let id = if fb_id == u32::MAX { k.st.planes[primary].fb } else { fb_id };
+        let fb = k.fbs.get(&id).cloned().ok_or(if fb_id == u32::MAX { -EINVAL } else { -ENOENT })?;
         let m = Mode::from_user(&a[36..104])?;
-        let f = &k.fbs[&fb];
-        if f.format != XRGB8888 {
+        if !format_ok(k, primary, &fb) {
             return Err(-EINVAL);
         }
-        if !viewport_ok(&m, x, y, f) {
+        if !viewport_ok(&m, x, y, &fb) {
             return Err(-ENOSPC);
         }
-        mode = Some(m);
+        set = Some((m, id));
     }
-    if nconn == 0 && mode.is_some() {
+    if (nconn == 0) != set.is_none() || nconn as usize > k.conns.len() {
         return Err(-EINVAL);
     }
-    if nconn > 0 && mode.is_none() {
-        return Err(-EINVAL);
+    let mut ids = vec![0u8; nconn as usize * 4];
+    copy_in(conns, &mut ids)?;
+    let mut s = k.state(true);
+    s.conns.iter_mut().filter(|c| c.crtc == crtc).for_each(|c| c.crtc = 0);
+    for id in ids.chunks(4) {
+        let c = k.conns.iter().position(|c| c.id == le32(id, 0)).ok_or(-ENOENT)?;
+        s.c_in |= k.crtc_at(s.conns[c].crtc).map_or(0, |c| 1 << c);
+        s.conns[c].crtc = crtc;
     }
-    if nconn > 1 {
-        return Err(-EINVAL);
+    k.set_mode(&mut s, i, set.map(|m| m.0));
+    match set {
+        Some((m, fb)) => s.full(k, i, fb, &m, x, y),
+        None => s.set_plane(k, primary, 0, 0, Default::default(), Default::default()),
     }
-    if nconn == 1 {
-        let mut b = [0u8; 4];
-        copy_in(conns, &mut b)?;
-        if u32::from_le_bytes(b) != CONNECTOR {
-            return Err(-ENOENT);
+    // connector をとられた crtc はとめる (update_output_state)
+    let others = s.c_in & !(1 << i);
+    for j in (0..k.crtcs.len()).filter(|j| others & 1 << j != 0) {
+        if !s.conns.iter().any(|c| c.crtc == k.crtcs[j].id) {
+            k.set_mode(&mut s, j, None);
+            s.set_plane(k, k.crtcs[j].primary, 0, 0, Default::default(), Default::default());
         }
     }
-    if let Some(m) = &mode {
-        if !mode_ok(m) {
-            return Err(-EINVAL);
-        }
-    }
-    // モードが変われば、新しい MODE_ID の blob (drm_atomic_set_mode_for_crtc)
-    if mode != k.mode {
-        k.mode_blob = match &mode {
-            Some(m) => kernel_blob(k, m.to_user(true).to_vec()),
-            None => 0,
-        };
-    }
-    k.mode = mode;
-    k.fb = fb;
-    k.x = if mode.is_some() { x } else { 0 };
-    k.y = if mode.is_some() { y } else { 0 };
-    k.active = mode.is_some();
-    k.conn_crtc = if mode.is_some() { CRTC } else { 0 };
-    if mode.is_some() {
-        k.dpms = 0;
-    }
-    present(k, None);
-    gc(k);
-    Ok(())
-}
-
-/// 手放した framebuffer (CLOSEFB) で、もう映していないものを落とす
-fn gc(k: &mut Kms) {
-    let (cur, cursor) = (k.fb, k.cur.fb);
-    k.fbs.retain(|&id, fb| id == FBDEV || fb.owner != 0 || id == cur || id == cursor);
-    gc_blobs(k);
-}
-
-/// カーネルの持ちもの (owner 0) の blob で、もう MODE_ID に使っていないものを落とす (Linux は参照の数で)
-fn gc_blobs(k: &mut Kms) {
-    let used = k.mode_blob;
-    k.blobs.retain(|&id, b| b.0 != 0 || id == used);
-}
-
-/// カーネルの blob を作る (MODE_ID: モードを変えたとき)
-fn kernel_blob(k: &mut Kms, data: Vec<u8>) -> u32 {
-    let id = new_id(k);
-    k.blobs.insert(id, (0, data));
-    id
+    commit(k, s, false, None)
 }
 
 fn getencoder(k: &Kms, a: &mut [u8]) -> Result<(), i64> {
-    if le32(a, 0) != ENCODER {
-        return Err(-ENOENT);
-    }
-    // DRM_MODE_ENCODER_VIRTUAL (5)
-    set32(a, 4, 5);
-    set32(a, 8, if enabled(k) { CRTC } else { 0 });
-    set32(a, 12, 1);
-    set32(a, 16, 1);
+    let i = k.encs.iter().position(|e| e.id == le32(a, 0)).ok_or(-ENOENT)?;
+    let crtc = k.conns.iter().zip(&k.st.conns).find(|(c, s)| s.crtc != 0 && c.enc == i).map_or(0, |(_, s)| s.crtc);
+    let e = &k.encs[i];
+    set32(a, 4, e.typ);
+    set32(a, 8, crtc);
+    set32(a, 12, e.crtcs);
+    set32(a, 16, e.clones);
     Ok(())
 }
 
-fn getconnector(k: &Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
-    if le32(a, 48) != CONNECTOR {
-        return Err(-ENOENT);
+fn getconnector(k: &mut Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
+    let i = k.conns.iter().position(|c| c.id == le32(a, 48)).ok_or(-ENOENT)?;
+    // モードの数を聞かれたら、モニターを見なおす (master だけ)
+    if le32(a, 32) == 0 && f.master() {
+        k.dev.drv.kms().detect(k, i);
     }
-    if le32(a, 40) >= 1 {
-        put_ids(le64(a, 0), 1, &[ENCODER])?;
+    let c = &k.conns[i];
+    let encs: Vec<u32> = c.encs.iter().map(|&e| k.encs[e].id).collect();
+    if le32(a, 40) as usize >= encs.len() {
+        put_ids(le64(a, 0), le32(a, 40), &encs)?;
     }
-    set32(a, 40, 1);
-    // DRM_MODE_CONNECTOR_VIRTUAL (15) の 1 番 (Virtual-1)
-    set32(a, 52, 15);
-    set32(a, 56, 1);
-    set32(a, 64, k.mm.0);
-    set32(a, 68, k.mm.1);
+    set32(a, 40, encs.len() as u32);
+    set32(a, 52, c.typ);
+    set32(a, 56, c.type_id);
+    set32(a, 64, c.mm.0);
+    set32(a, 68, c.mm.1);
     // display_info.subpixel_order (SubPixelUnknown)
     set32(a, 72, 0);
-    set32(a, 60, if k.connected { 1 } else { 2 });
+    set32(a, 60, if c.connected { 1 } else { 2 });
     let ar = f.aspect_ratio();
-    let list: Vec<Mode> = if ar { k.modes.clone() } else { edid::exposed(&k.modes) };
-    let want = le32(a, 32) as usize;
-    if want >= list.len() && !list.is_empty() {
+    let list: Vec<Mode> = if ar { c.modes.clone() } else { edid::exposed(&c.modes) };
+    if le32(a, 32) as usize >= list.len() && !list.is_empty() {
         let b: Vec<u8> = list.iter().flat_map(|m| m.to_user(ar)).collect();
         copy_out(le64(a, 8), &b)?;
     }
     set32(a, 32, list.len() as u32);
-    set32(a, 44, if enabled(k) { ENCODER } else { 0 });
-    let props = obj_props(k, CONNECTOR, OBJ_CONNECTOR, f.atomic())?;
+    set32(a, 44, if k.st.conns[i].crtc != 0 { k.encs[c.enc].id } else { 0 });
+    let props = obj_props(k, c.id, OBJ_CONNECTOR, f.atomic())?;
     put_props(a, 16, 24, 36, &props)
 }
 
 /// オブジェクトのプロパティ (番号, 値)。ないものは ENOENT、プロパティを持たないもの (encoder、framebuffer、blob ...) は EINVAL。
 /// atomic のファイルには atomic のものも (Linux の drm_mode_object_get_properties: DRM_MODE_PROP_ATOMIC は atomic のときだけ)
 fn obj_props(k: &Kms, id: u32, typ: u32, atomic: bool) -> Result<Vec<(u32, u64)>, i64> {
-    let t = match id {
-        PLANE_PRIMARY | PLANE_CURSOR => OBJ_PLANE,
-        CRTC => OBJ_CRTC,
-        CONNECTOR => OBJ_CONNECTOR,
-        ENCODER => OBJ_ENCODER,
-        EDID_BLOB if !k.edid.is_empty() => OBJ_BLOB,
-        _ if PROPS.iter().any(|p| p.id == id) => OBJ_PROPERTY,
-        _ if k.fbs.contains_key(&id) => OBJ_FB,
-        _ if k.blobs.contains_key(&id) => OBJ_BLOB,
-        _ => return Err(-ENOENT),
+    let o = k.obj(id).ok_or(-ENOENT)?;
+    let t = match o {
+        Obj::Plane(_) => OBJ_PLANE,
+        Obj::Crtc(_) => OBJ_CRTC,
+        Obj::Enc => OBJ_ENCODER,
+        Obj::Conn(_) => OBJ_CONNECTOR,
+        Obj::Prop => OBJ_PROPERTY,
+        Obj::Fb => OBJ_FB,
+        Obj::Blob => OBJ_BLOB,
     };
     if typ != 0 && typ != t {
         return Err(-ENOENT);
     }
-    let edid = if k.edid.is_empty() { 0 } else { EDID_BLOB as u64 };
-    // plane の atomic のもの: FB_ID、IN_FENCE_FD、CRTC_ID、CRTC_X/Y/W/H、SRC_X/Y/W/H (drm_plane_create の順)
-    let plane = |p: &PlaneSt| {
-        vec![
-            (17, p.fb as u64),
-            (18, NEG1),
-            (20, p.crtc as u64),
-            (13, p.dst.0 as i64 as u64),
-            (14, p.dst.1 as i64 as u64),
-            (15, p.dst.2 as u64),
-            (16, p.dst.3 as u64),
-            (9, p.src[0] as u64),
-            (10, p.src[1] as u64),
-            (11, p.src[2] as u64),
-            (12, p.src[3] as u64),
-        ]
-    };
-    Ok(match id {
-        PLANE_PRIMARY if atomic => [vec![(8, 1)], plane(&primary_state(k)), vec![(21, 0)]].concat(),
-        PLANE_CURSOR if atomic => [vec![(8, 2)], plane(&cursor_state(k)), vec![(35, k.hotspot.0), (36, k.hotspot.1)]].concat(),
-        CRTC if atomic => vec![(22, k.active as u64), (23, k.mode_blob as u64), (19, 0), (24, k.vrr)],
-        CONNECTOR if atomic => vec![(2, k.dpms), (5, k.link), (6, 0), (4, 0), (20, k.conn_crtc as u64), (1, edid)],
-        PLANE_PRIMARY => vec![(8, 1)],
-        PLANE_CURSOR => vec![(8, 2), (35, k.hotspot.0), (36, k.hotspot.1)],
-        CRTC => vec![(24, k.vrr)],
-        CONNECTOR => vec![(2, k.dpms), (5, k.link), (6, 0), (4, 0), (1, edid)],
-        _ => return Err(-EINVAL),
-    })
+    let shown = |p: &&u32| atomic || k.props.iter().any(|q| q.id == **p && q.flags & P_ATOMIC == 0);
+    Ok(k.props_of(o).ok_or(-EINVAL)?.iter().filter(shown).map(|&p| (p, k.value(o, p))).collect())
 }
 
 /// プロパティの番号と値を置き場へ (入るだけ)、数を cnt に
 fn put_props(a: &mut [u8], ids_at: usize, vals_at: usize, cnt: usize, props: &[(u32, u64)]) -> Result<(), i64> {
     let n = props.len().min(le32(a, cnt) as usize);
-    let ids: Vec<u8> = props[..n].iter().flat_map(|p| p.0.to_le_bytes()).collect();
-    let vals: Vec<u8> = props[..n].iter().flat_map(|p| p.1.to_le_bytes()).collect();
-    copy_out(le64(a, ids_at), &ids)?;
-    copy_out(le64(a, vals_at), &vals)?;
+    let (ids, vals): (Vec<u32>, Vec<u64>) = props[..n].iter().copied().unzip();
+    copy_out(le64(a, ids_at), &bytes32(&ids))?;
+    copy_out(le64(a, vals_at), &bytes64(&vals))?;
     set32(a, cnt, props.len() as u32);
     Ok(())
 }
 
-fn getproperty(a: &mut [u8]) -> Result<(), i64> {
-    let p = PROPS.iter().find(|p| p.id == le32(a, 16)).ok_or(-ENOENT)?;
+fn getproperty(k: &Kms, a: &mut [u8]) -> Result<(), i64> {
+    let p = k.props.iter().find(|p| p.id == le32(a, 16)).ok_or(-ENOENT)?;
     a[24..56].fill(0);
     a[24..24 + p.name.len()].copy_from_slice(p.name.as_bytes());
     set32(a, 20, p.flags);
     let n = p.values.len().min(le32(a, 56) as usize);
-    let vals: Vec<u8> = p.values[..n].iter().flat_map(|v| v.to_le_bytes()).collect();
-    copy_out(le64(a, 0), &vals)?;
+    copy_out(le64(a, 0), &bytes64(&p.values[..n]))?;
     set32(a, 56, p.values.len() as u32);
-    if p.flags & P_ENUM != 0 {
+    if p.flags & (P_ENUM | P_BITMASK) != 0 {
         let n = p.enums.len().min(le32(a, 60) as usize);
         let mut b = Vec::with_capacity(n * 40);
         for (v, name) in &p.enums[..n] {
@@ -737,62 +1359,34 @@ fn getproperty(a: &mut [u8]) -> Result<(), i64> {
     Ok(())
 }
 
-/// プロパティを変える (drm_mode_obj_set_property_ioctl と、atomic のドライバの set_property_atomic: atomic のプロパティは
-/// それだけの atomic のコミットで。モードを変えてもよい)
+/// プロパティを変える (drm_mode_obj_set_property_ioctl と、atomic のドライバの set_property_atomic: それだけの atomic の
+/// コミットで。モードを変えてもよい)
 fn setprop(k: &mut Kms, f: &DrmFile, obj: u32, typ: u32, prop: u32, v: u64) -> Result<(), i64> {
-    let props = obj_props(k, obj, typ, true)?;
-    if !props.iter().any(|p| p.0 == prop) {
+    if !obj_props(k, obj, typ, true)?.iter().any(|p| p.0 == prop) {
         return Err(-EINVAL);
     }
-    if PROPS.iter().any(|p| p.id == prop && p.flags & P_ATOMIC != 0) {
-        let mut s = St::now(k);
-        let mut incl = false;
-        s.set(k, f, obj, prop, v, &mut incl)?;
-        return commit(k, f, s, ALLOW_MODESET, 0, incl);
+    let mut s = k.state(true);
+    let conn = k.conns.iter().position(|c| c.id == obj);
+    let (Some(c), DPMS) = (conn, prop) else {
+        s.set(k, f, obj, prop, v)?;
+        return commit(k, s, false, None);
+    };
+    // DPMS: On のほかは Off。とめる・映すをかえる (drm_atomic_connector_commit_dpms: crtc の ACTIVE は、どれかの connector が On か)
+    let (v, old) = (if v == 0 { 0 } else { 3 }, k.st.conns[c].dpms);
+    if v == old {
+        return Ok(());
     }
-    match (obj, prop) {
-        // DPMS: On のほかは Off。とまる・映すをかえる (atomic のドライバでは CRTC の ACTIVE)
-        (CONNECTOR, 2) => {
-            let d = if v == 0 { 0 } else { 3 };
-            if d != k.dpms {
-                k.dpms = d;
-                if k.mode.is_some() {
-                    k.active = d == 0;
-                }
-                present(k, None);
-            }
-            Ok(())
-        }
-        // link-status: Good からはユーザーが下げられない (受けとるだけ)
-        (CONNECTOR, 5) => {
-            if k.link != 0 {
-                k.link = v;
-            }
-            Ok(())
-        }
-        (CRTC, 24) => {
-            k.vrr = (v != 0) as u64;
-            Ok(())
-        }
-        (PLANE_CURSOR, 35) => {
-            k.hotspot.0 = v;
-            Ok(())
-        }
-        (PLANE_CURSOR, 36) => {
-            k.hotspot.1 = v;
-            Ok(())
-        }
-        _ => Err(-EINVAL),
-    }
+    s.conns[c].dpms = v;
+    k.st.conns[c].dpms = v;
+    let id = s.conns[c].crtc;
+    let Some(i) = k.crtc_at(id) else { return Ok(()) };
+    s.c_in |= 1 << i;
+    s.crtcs[i].active = s.conns.iter().any(|c| c.crtc == id && c.dpms == 0);
+    commit(k, s, false, None).inspect_err(|_| k.st.conns[c].dpms = old)
 }
 
 fn getpropblob(k: &Kms, a: &mut [u8]) -> Result<(), i64> {
-    let id = le32(a, 0);
-    let data: &[u8] = match k.blobs.get(&id) {
-        Some((_, b)) => b,
-        None if id == EDID_BLOB && !k.edid.is_empty() => &k.edid,
-        None => return Err(-ENOENT),
-    };
+    let data = &k.blobs.get(&le32(a, 0)).ok_or(-ENOENT)?.data;
     if le32(a, 4) as usize == data.len() {
         copy_out(le64(a, 8), data)?;
     }
@@ -800,13 +1394,21 @@ fn getpropblob(k: &Kms, a: &mut [u8]) -> Result<(), i64> {
     Ok(())
 }
 
-/// GETFB と GETFB2 のハンドル: master か CAP_SYS_ADMIN のときだけ、このファイルの新しいハンドル (Linux と同じ。ほかは 0)
-fn fb_handle(f: &DrmFile, fb: &Fb) -> u32 {
-    let Some(bo) = &fb.bo else { return 0 };
+/// GETFB と GETFB2 のハンドル: master か CAP_SYS_ADMIN のときだけ、このファイルの新しいハンドル (Linux と同じ。ほかは 0)。
+/// 面が同じ GEM なら、同じハンドル
+fn fb_handles(f: &DrmFile, fb: &Fb) -> [u32; 4] {
+    let mut h = [0; 4];
     if !f.master() && !crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN) {
-        return 0;
+        return h;
     }
-    f.new_handle(bo.clone())
+    for i in 0..fb.planes.len() {
+        let Some(g) = &fb.planes[i].0 else { continue };
+        h[i] = match fb.planes[..i].iter().position(|p| p.0.as_ref().is_some_and(|o| Rc::ptr_eq(o, g))) {
+            Some(j) => h[j],
+            None => f.new_handle(g.clone()),
+        };
+    }
+    h
 }
 
 fn getfb(k: &Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
@@ -815,25 +1417,26 @@ fn getfb(k: &Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
     if planes > 1 {
         return Err(-EINVAL);
     }
-    set32(a, 4, fb.w);
-    set32(a, 8, fb.h);
-    set32(a, 12, fb.pitch);
-    set32(a, 16, cpp[0] * 8);
-    set32(a, 20, depth);
-    set32(a, 24, fb_handle(f, fb));
+    for (o, v) in [(4, fb.w), (8, fb.h), (12, fb.planes[0].1), (16, cpp[0] * 8), (20, depth), (24, fb_handles(f, fb)[0])] {
+        set32(a, o, v);
+    }
     Ok(())
 }
 
 fn getfb2(k: &Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
     let fb = k.fbs.get(&le32(a, 0)).ok_or(-ENOENT)?;
-    set32(a, 4, fb.w);
-    set32(a, 8, fb.h);
-    set32(a, 12, fb.format);
-    set32(a, 16, 0);
+    let modifiers = k.dev.drv.kms().caps().modifiers;
+    for (o, v) in [(4, fb.w), (8, fb.h), (12, fb.format), (16, if modifiers { FB_MODIFIERS } else { 0 })] {
+        set32(a, o, v);
+    }
     a[20..104].fill(0);
-    set32(a, 20, fb_handle(f, fb));
-    set32(a, 36, fb.pitch);
-    set32(a, 52, fb.offset);
+    let h = fb_handles(f, fb);
+    for (i, p) in fb.planes.iter().enumerate() {
+        set32(a, 20 + i * 4, h[i]);
+        set32(a, 36 + i * 4, p.1);
+        set32(a, 52 + i * 4, p.2);
+        set64(a, 72 + i * 8, if modifiers { fb.modifier } else { 0 });
+    }
     Ok(())
 }
 
@@ -850,34 +1453,43 @@ fn addfb(k: &mut Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
         _ => return Err(-EINVAL),
     };
     let mut r = [0u8; 104];
-    set32(&mut r, 4, le32(a, 4));
-    set32(&mut r, 8, le32(a, 8));
-    set32(&mut r, 12, format);
-    set32(&mut r, 20, le32(a, 24));
-    set32(&mut r, 36, le32(a, 12));
+    for (o, v) in [(4, le32(a, 4)), (8, le32(a, 8)), (12, format), (20, le32(a, 24)), (36, le32(a, 12))] {
+        set32(&mut r, o, v);
+    }
     addfb2(k, f, &mut r)?;
     set32(a, 0, le32(&r, 0));
     Ok(())
 }
 
+const FB_INTERLACED: u32 = 1;
+const FB_MODIFIERS: u32 = 2;
+
 /// ADDFB2 (drm_mode_fb_cmd2: fb_id、width、height、pixel_format、flags、handles[4]、pitches[4]、offsets[4]、modifier[4])
 fn addfb2(k: &mut Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
-    const INTERLACED: u32 = 1;
-    const MODIFIERS: u32 = 2;
+    let id = new_fb(k, f, a, f.id())?;
+    set32(a, 0, id);
+    Ok(())
+}
+
+/// framebuffer を作る (drm_internal_framebuffer_create と framebuffer_check)
+fn new_fb(k: &mut Kms, f: &DrmFile, a: &[u8], owner: u32) -> Result<u32, i64> {
     let (w, h, format, flags) = (le32(a, 4), le32(a, 8), le32(a, 12), le32(a, 16));
     let handle = |i: usize| le32(a, 20 + i * 4);
     let pitch = |i: usize| le32(a, 36 + i * 4);
     let offset = |i: usize| le32(a, 52 + i * 4);
     let modifier = |i: usize| le64(a, 72 + i * 8);
-    if flags & !(INTERLACED | MODIFIERS) != 0 || !(32..=edid::MAX).contains(&w) || !(32..=edid::MAX).contains(&h) {
+    let range = k.size.0..=k.size.1;
+    if flags & !(FB_INTERLACED | FB_MODIFIERS) != 0 || !range.contains(&w) || !range.contains(&h) {
         return Err(-EINVAL);
     }
-    // virtio_gpu は modifier を受けない (fb_modifiers_not_supported)
-    if flags & MODIFIERS != 0 {
+    let explicit = flags & FB_MODIFIERS != 0;
+    if explicit && !k.dev.drv.kms().caps().modifiers {
         return Err(-EINVAL);
     }
     let (planes, cpp, hsub, vsub, _) = format_info(format).ok_or(-EINVAL)?;
-    // framebuffer_check
+    if w == 0 || h == 0 {
+        return Err(-EINVAL);
+    }
     for i in 0..planes {
         let (pw, ph) = if i == 0 { (w, h) } else { (w.div_ceil(hsub), h.div_ceil(vsub)) };
         if handle(i) == 0 {
@@ -887,103 +1499,77 @@ fn addfb2(k: &mut Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
         if min_pitch > u32::MAX as u64 || ph as u64 * pitch(i) as u64 + offset(i) as u64 > u32::MAX as u64 {
             return Err(-ERANGE);
         }
-        if (pitch(i) as u64) < min_pitch || modifier(i) != 0 {
+        if (pitch(i) as u64) < min_pitch || modifier(i) != if explicit { modifier(0) } else { 0 } {
             return Err(-EINVAL);
         }
     }
-    if (planes..4).any(|i| modifier(i) != 0) {
+    if (planes..4).any(|i| modifier(i) != 0 || explicit && (handle(i) | pitch(i) | offset(i)) != 0) {
         return Err(-EINVAL);
     }
-    // virtio_gpu_user_framebuffer_create: XRGB8888 と ARGB8888 だけ、ハンドルがなければ EINVAL
-    if format != XRGB8888 && format != ARGB8888 {
-        return Err(-ENOENT);
-    }
-    let bo = f.bo(handle(0)).ok_or(-EINVAL)?;
-    let id = new_id(k);
+    let id = k.new_id();
     k.seq += 1;
-    k.fbs.insert(id, Fb { owner: f.id(), seq: k.seq, w, h, format, pitch: pitch(0), offset: offset(0), bo: Some(bo) });
-    set32(a, 0, id);
-    Ok(())
+    let planes = (0..planes).map(|i| (f.gem(handle(i)), pitch(i), offset(i))).collect();
+    let mut fb = Fb { id, owner: Cell::new(owner), seq: k.seq, w, h, format, modifier: modifier(0), explicit, planes, data: Box::new(()) };
+    fb.data = k.dev.drv.kms().fb(k, &fb)?;
+    k.fbs.insert(id, Rc::new(fb));
+    Ok(id)
 }
 
 /// RMFB と CLOSEFB: 自分の framebuffer だけ (ほかは ENOENT)。RMFB は映していれば外す (drm_framebuffer_remove)
 fn rmfb(k: &mut Kms, f: &DrmFile, id: u32, remove: bool) -> Result<(), i64> {
-    match k.fbs.get(&id) {
-        Some(fb) if fb.owner == f.id() && fb.owner != 0 => {}
-        _ => return Err(-ENOENT),
+    let fb = k.fbs.get(&id).filter(|fb| fb.owner.get() == f.id()).ok_or(-ENOENT)?;
+    if remove {
+        remove_fb(k, id);
+    } else {
+        fb.owner.set(0);
+        k.gc();
     }
-    // 映していれば primary plane を外す (atomic_remove_fb: CRTC は動いたまま、画面は消える)。カーソルも
-    if remove && k.fb == id {
-        k.fb = 0;
-        present(k, None);
-    }
-    if remove && k.cur.fb == id {
-        let old = k.cur;
-        k.cur = Cursor::default();
-        cursor_update(k, old);
-    }
-    if let Some(fb) = k.fbs.get_mut(&id) {
-        fb.owner = 0;
-    }
-    gc(k);
     Ok(())
 }
 
+/// PAGE_FLIP (drm_mode_page_flip_ioctl と drm_atomic_helper_page_flip)
 fn page_flip(k: &mut Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
-    const EVENT: u32 = 1;
-    const ASYNC: u32 = 2;
     const TARGET: u32 = 4 | 8;
     let (crtc, fb_id, flags, seq, user) = (le32(a, 0), le32(a, 4), le32(a, 8), le32(a, 12), le64(a, 16));
     if flags & !(EVENT | ASYNC | TARGET) != 0 || (seq != 0 && flags & TARGET == 0) || flags & TARGET == TARGET {
         return Err(-EINVAL);
     }
-    // 待たずに替えることも、vblank を選ぶこともできない
-    if flags & ASYNC != 0 {
+    // vblank を待たずに替えられるのは、ドライバができるときだけ
+    if flags & ASYNC != 0 && !k.dev.drv.kms().caps().async_flip {
         return Err(-EINVAL);
     }
-    if crtc != CRTC {
-        return Err(-ENOENT);
-    }
+    let i = k.crtc_at(crtc).ok_or(-ENOENT)?;
+    // vblank を選ぶことはできない
     if flags & TARGET != 0 {
         return Err(-EINVAL);
     }
-    if k.fb == 0 {
+    let primary = k.crtcs[i].primary;
+    let now = k.st.planes[primary].clone();
+    if now.fb == 0 {
         return Err(-EBUSY);
     }
     let new = k.fbs.get(&fb_id).ok_or(-ENOENT)?;
-    let m = k.mode.ok_or(-EINVAL)?;
-    if !viewport_ok(&m, k.x, k.y, new) {
+    if !src_ok(&now.src, new) {
         return Err(-ENOSPC);
     }
-    if new.format != k.fbs[&k.fb].format {
+    if new.format != k.fbs[&now.fb].format {
         return Err(-EINVAL);
     }
-    if flags & EVENT != 0 && !f.event_room(32) {
+    let event = (flags & EVENT != 0).then(|| (f.events.clone(), user));
+    if event.is_some() && !f.events.reserve(32) {
         return Err(-ENOMEM);
     }
-    if k.dpms != 0 {
-        return Err(-EINVAL);
+    let mut s = k.state(false);
+    s.tear = flags & ASYNC != 0;
+    s.set_plane(k, primary, now.crtc, fb_id, now.src, now.dst);
+    let r = if k.st.crtcs[i].active { commit(k, s, true, event.clone().map(|e| (i, e))) } else { Err(-EINVAL) };
+    if let (Err(_), Some((e, _))) = (r, event) {
+        e.cancel(32);
     }
-    k.fb = fb_id;
-    present(k, None);
-    gc(k);
-    if flags & EVENT != 0 {
-        // drm_event_vblank: type (FLIP_COMPLETE 2)、length、user_data、tv_sec、tv_usec (CLOCK_MONOTONIC)、sequence、crtc_id
-        let now = crate::timer::uptime_ns();
-        let mut e = [0u8; 32];
-        set32(&mut e, 0, 2);
-        set32(&mut e, 4, 32);
-        set64(&mut e, 8, user);
-        set32(&mut e, 16, (now / 1_000_000_000) as u32);
-        set32(&mut e, 20, (now % 1_000_000_000 / 1000) as u32);
-        set32(&mut e, 24, 0);
-        set32(&mut e, 28, CRTC);
-        f.push_event(&e);
-    }
-    Ok(())
+    r
 }
 
-/// DIRTYFB: 変わった四角を画面へ (drm_atomic_helper_dirtyfb: 四角はまとめて 1 つの外枠に)
+/// DIRTYFB: 変わった四角を画面へ (drm_mode_dirtyfb_ioctl)
 fn dirtyfb(k: &mut Kms, a: &mut [u8]) -> Result<(), i64> {
     const ANNOTATE_COPY: u32 = 1;
     const FLAGS: u32 = 3;
@@ -996,29 +1582,9 @@ fn dirtyfb(k: &mut Kms, a: &mut [u8]) -> Result<(), i64> {
     }
     let mut c = vec![0u8; n * 8];
     copy_in(clips, &mut c)?;
-    if k.fb != id || !active(k) {
-        return Ok(());
-    }
-    let m = k.mode.unwrap();
-    let (x0, y0, x1, y1) = (k.x, k.y, k.x + m.hd as u32, k.y + m.vd as u32);
-    let mut r: Option<(u32, u32, u32, u32)> = None;
-    for cl in c.chunks(8) {
-        let v = |o: usize| u16::from_le_bytes([cl[o], cl[o + 1]]) as u32;
-        let (a0, b0, a1, b1) = (v(0).max(x0), v(2).max(y0), v(4).min(x1), v(6).min(y1));
-        if a0 >= a1 || b0 >= b1 {
-            continue;
-        }
-        r = Some(match r {
-            None => (a0, b0, a1, b1),
-            Some((p, q, s, t)) => (p.min(a0), q.min(b0), s.max(a1), t.max(b1)),
-        });
-    }
-    if n == 0 {
-        present(k, None);
-    } else if let Some((p, q, s, t)) = r {
-        present(k, Some((p, q, s - p, t - q)));
-    }
-    Ok(())
+    let v = |c: &[u8], o: usize| u16::from_le_bytes([c[o], c[o + 1]]) as u32;
+    let clips: Vec<_> = c.chunks(8).map(|c| (v(c, 0), v(c, 2), v(c, 4), v(c, 6))).collect();
+    k.dev.drv.kms().dirty(k, id, &clips)
 }
 
 fn create_dumb(f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
@@ -1037,303 +1603,119 @@ fn create_dumb(f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
     set32(a, 16, 0);
     set32(a, 20, 0);
     set64(a, 24, 0);
-    // virtio_gpu_mode_dumb_create: 32 bpp だけ
-    if bpp != 32 {
-        return Err(-EINVAL);
-    }
-    let pitch = w * 4;
-    let size = ((pitch as u64 * h as u64) + 4095) & !4095;
-    let handle = f.create_dumb(w, h, size as usize)?;
-    set32(a, 16, handle);
+    let (gem, pitch) = f.dev.drv.dumb(f, w, h, bpp)?;
+    let size = gem.size as u64;
+    set32(a, 16, f.new_handle(gem));
     set32(a, 20, pitch);
     set64(a, 24, size);
     Ok(())
 }
 
 fn getplane(k: &Kms, a: &mut [u8]) -> Result<(), i64> {
-    let id = le32(a, 0);
-    let fmt = match id {
-        PLANE_PRIMARY => XRGB8888,
-        PLANE_CURSOR => ARGB8888,
-        _ => return Err(-ENOENT),
-    };
-    let (crtc, fb) = match id {
-        PLANE_PRIMARY if active(k) => (CRTC, k.fb),
-        PLANE_CURSOR if k.cur.fb != 0 => (CRTC, k.cur.fb),
-        _ => (0, 0),
-    };
-    set32(a, 4, crtc);
-    set32(a, 8, fb);
-    set32(a, 12, 1);
+    let i = k.planes.iter().position(|p| p.id == le32(a, 0)).ok_or(-ENOENT)?;
+    let (p, st) = (&k.planes[i], &k.st.planes[i]);
+    set32(a, 4, st.crtc);
+    set32(a, 8, st.fb);
+    set32(a, 12, p.crtcs);
     set32(a, 16, 0);
-    if le32(a, 20) >= 1 {
-        copy_out(le64(a, 24), &fmt.to_le_bytes())?;
+    if le32(a, 20) as usize >= p.formats.len() {
+        copy_out(le64(a, 24), &bytes32(&p.formats))?;
     }
-    set32(a, 20, 1);
+    set32(a, 20, p.formats.len() as u32);
     Ok(())
 }
 
-/// SETPLANE: primary は CRTC 全体に、大きさをかえずに (virtio_gpu_plane_atomic_check)。カーソルはまだ
+/// framebuffer の中の四角 (16.16) が入るか (drm_framebuffer_check_src_coords)
+fn src_ok(src: &[u32; 4], fb: &Fb) -> bool {
+    let (fw, fh) = ((fb.w as u64) << 16, (fb.h as u64) << 16);
+    let [x, y, w, h] = src.map(|v| v as u64);
+    w <= fw && x <= fw - w && h <= fh && y <= fh - h
+}
+
+/// crtc の中の四角が数におさまるか
+fn dst_ok(d: &(i32, i32, u32, u32)) -> bool {
+    let max = i32::MAX as i64;
+    d.2 as i64 <= max && d.3 as i64 <= max && d.0 as i64 <= max - d.2 as i64 && d.1 as i64 <= max - d.3 as i64
+}
+
+/// SETPLANE (drm_mode_setplane と drm_atomic_helper_update_plane / disable_plane)
 fn setplane(k: &mut Kms, a: &mut [u8]) -> Result<(), i64> {
-    let (plane, crtc, fb_id) = (le32(a, 0), le32(a, 4), le32(a, 8));
-    let (cx, cy, cw, ch) = (le32(a, 16) as i32, le32(a, 20) as i32, le32(a, 24), le32(a, 28));
-    let (sx, sy, sh, sw) = (le32(a, 32), le32(a, 36), le32(a, 40), le32(a, 44));
-    if plane != PLANE_PRIMARY && plane != PLANE_CURSOR {
+    let (plane, crtc, fb) = (le32(a, 0), le32(a, 4), le32(a, 8));
+    let dst = (le32(a, 16) as i32, le32(a, 20) as i32, le32(a, 24), le32(a, 28));
+    let src = [le32(a, 32), le32(a, 36), le32(a, 44), le32(a, 40)];
+    let i = k.planes.iter().position(|p| p.id == plane).ok_or(-ENOENT)?;
+    if fb != 0 && (!k.fbs.contains_key(&fb) || k.crtc_at(crtc).is_none()) {
         return Err(-ENOENT);
     }
-    if fb_id == 0 {
-        // primary は CRTC が動いているあいだは外せない
-        return if plane == PLANE_CURSOR { Ok(()) } else { Err(-EINVAL) };
+    place(k, i, crtc, fb, src, dst)
+}
+
+/// plane を置く (fb が 0 なら外す)
+fn place(k: &mut Kms, i: usize, crtc: u32, fb: u32, src: [u32; 4], dst: (i32, i32, u32, u32)) -> Result<(), i64> {
+    let mut s = k.state(true);
+    if fb == 0 {
+        s.set_plane(k, i, 0, 0, Default::default(), Default::default());
+    } else {
+        let f = &k.fbs[&fb];
+        if k.planes[i].crtcs & k.crtc_at(crtc).map_or(0, |c| 1 << c) == 0 || !format_ok(k, i, f) {
+            return Err(-EINVAL);
+        }
+        if !dst_ok(&dst) {
+            return Err(-ERANGE);
+        }
+        if !src_ok(&src, f) {
+            return Err(-ENOSPC);
+        }
+        s.set_plane(k, i, crtc, fb, src, dst);
     }
-    if crtc != CRTC {
-        return Err(-ENOENT);
-    }
-    let fb = k.fbs.get(&fb_id).ok_or(-ENOENT)?;
-    if plane == PLANE_CURSOR {
+    commit(k, s, false, None)
+}
+
+/// MODE_CURSOR と CURSOR2 (drm_mode_cursor_common と drm_mode_cursor_universal): GEM から AR24 の framebuffer を作って
+/// カーソルの plane に。GEM がなければ消す。MOVE がなければ前の位置
+fn cursor_legacy(k: &mut Kms, f: &DrmFile, a: &mut [u8], v2: bool) -> Result<(), i64> {
+    const BO: u32 = 1;
+    const MOVE: u32 = 2;
+    let flags = le32(a, 0);
+    if flags == 0 || flags & !(BO | MOVE) != 0 {
         return Err(-EINVAL);
     }
-    if fb.format != XRGB8888 {
-        return Err(-EINVAL);
-    }
-    let m = k.mode.ok_or(-EINVAL)?;
-    if cx != 0 || cy != 0 || cw != m.hd as u32 || ch != m.vd as u32 || sw >> 16 != cw || sh >> 16 != ch {
-        return Err(-EINVAL);
-    }
-    let (x, y) = (sx >> 16, sy >> 16);
-    if !viewport_ok(&m, x, y, fb) {
-        return Err(-ENOSPC);
-    }
-    k.fb = fb_id;
-    k.x = x;
-    k.y = y;
-    present(k, None);
-    gc(k);
-    Ok(())
-}
-
-/// ファイルを閉じた (drm_fb_release と、ユーザーの blob を消す)。映しているものを作ったファイルなら、primary を外す
-pub fn file_closed(id: u32) {
-    let Some(k) = KMS.get().as_mut() else { return };
-    let mine: Vec<u32> = k.fbs.iter().filter(|(_, fb)| fb.owner == id).map(|(&i, _)| i).collect();
-    for i in mine {
-        if k.fb == i {
-            k.fb = 0;
-            present(k, None);
-        }
-        if k.cur.fb == i {
-            let old = k.cur;
-            k.cur = Cursor::default();
-            cursor_update(k, old);
-        }
-        k.fbs.remove(&i);
-    }
-    // ファイルの blob: MODE_ID に使っているものはカーネルのものに
-    for b in k.blobs.values_mut() {
-        if b.0 == id {
-            b.0 = 0;
+    let i = k.crtc_at(le32(a, 4)).ok_or(-ENOENT)?;
+    let cursor = k.crtcs[i].cursor.ok_or(-6)?;
+    let (x, y, w, h, handle) = (le32(a, 8) as i32, le32(a, 12) as i32, le32(a, 16), le32(a, 20), le32(a, 24));
+    let mut fb = k.st.planes[cursor].fb;
+    if flags & BO != 0 {
+        fb = 0;
+        if handle != 0 {
+            let mut r = [0u8; 104];
+            for (o, v) in [(4, w), (8, h), (12, ARGB8888), (20, handle), (36, w.wrapping_mul(4))] {
+                set32(&mut r, o, v);
+            }
+            fb = new_fb(k, f, &r, 0)?;
+            // hotspot は、仮想の GPU の plane だけにある (HOTSPOT_X、HOTSPOT_Y)
+            if k.dev_virt() {
+                let hot = if v2 { [le32(a, 28), le32(a, 32)] } else { [0, 0] };
+                k.st.planes[cursor].extra.iter_mut().zip(hot).for_each(|(e, v)| e.1 = v as i32 as i64 as u64);
+            }
         }
     }
-    gc_blobs(k);
-}
-
-/// 最後の DRM のファイルを閉じた (Linux の drm_lastclose → fbdev の restore): /dev/fb0 を、はじめのモードで映す
-pub fn lastclose() {
-    let Some(k) = KMS.get().as_mut() else { return };
-    let Some(g) = crate::gpu::get() else { return };
-    let mode = k.modes.first().copied().filter(|m| m.hd as u32 <= g.width && m.vd as u32 <= g.height);
-    if mode != k.mode {
-        k.mode_blob = match &mode {
-            Some(m) => kernel_blob(k, m.to_user(true).to_vec()),
-            None => 0,
-        };
+    let (cx, cy) = if flags & MOVE != 0 { (x, y) } else { k.crtcs[i].cur_pos };
+    let (w, h) = k.fbs.get(&fb).map_or((0, 0), |f| (f.w, f.h));
+    let r = place(k, cursor, k.crtcs[i].id, fb, [0, 0, w << 16, h << 16], (cx, cy, w, h));
+    if r.is_ok() && flags & MOVE != 0 {
+        k.crtcs[i].cur_pos = (x, y);
     }
-    k.mode = mode;
-    k.fb = if k.mode.is_some() { FBDEV } else { 0 };
-    k.x = 0;
-    k.y = 0;
-    k.dpms = 0;
-    k.active = k.mode.is_some();
-    k.conn_crtc = if k.mode.is_some() { CRTC } else { 0 };
-    k.hotspot = (0, 0);
-    // ほかの plane (カーソル) は消す (drm_client_modeset_commit)
-    let old = k.cur;
-    k.cur = Cursor::default();
-    cursor_update(k, old);
-    present(k, None);
-    gc(k);
+    k.gc();
+    r
 }
 
-/// GET_CAP の KMS のもの (drm_getcap)。知らないものは EINVAL
-pub fn cap(c: u64) -> Result<u64, i64> {
-    Ok(match c {
-        // DUMB_BUFFER、VBLANK_HIGH_CRTC
-        1 | 2 => 1,
-        // DUMB_PREFERRED_DEPTH、DUMB_PREFER_SHADOW、ASYNC_PAGE_FLIP (virtio_gpu は決めていない: 0)
-        3 | 4 | 7 => 0,
-        // CURSOR_WIDTH、CURSOR_HEIGHT (決めていなければ 64)
-        8 | 9 => 64,
-        // ADDFB2_MODIFIERS (fb_modifiers_not_supported)、PAGE_FLIP_TARGET、ATOMIC_ASYNC_PAGE_FLIP
-        0x10 | 0x11 | 0x15 => 0,
-        // CRTC_IN_VBLANK_EVENT
-        0x12 => 1,
-        _ => return Err(-EINVAL),
-    })
-}
-
-// ---- atomic (drm_atomic_uapi.c、drm_atomic.c、drm_atomic_helper.c と virtio_gpu の atomic_check) ----
+// ---- atomic (drm_atomic_uapi.c、drm_atomic.c、drm_atomic_helper.c) ----
 
 const EVENT: u32 = 1;
 const ASYNC: u32 = 2;
 const TEST_ONLY: u32 = 0x100;
 const NONBLOCK: u32 = 0x200;
 const ALLOW_MODESET: u32 = 0x400;
-/// DRM_MODE_PROP_EXTENDED_TYPE (OBJECT と SIGNED_RANGE はこの中の数)
-const P_EXT: u32 = 0xffc0;
-
-/// plane の状態 (atomic のプロパティの形): framebuffer、CRTC、framebuffer の中の四角 (16.16)、CRTC の中の四角
-#[derive(Clone, Copy, Default, PartialEq)]
-struct PlaneSt {
-    fb: u32,
-    crtc: u32,
-    src: [u32; 4],
-    dst: (i32, i32, u32, u32),
-}
-
-/// primary はいつも CRTC 全体を大きさをかえずに (virtio_gpu_plane_atomic_check)。framebuffer の中の左上だけ選べる
-fn primary_state(k: &Kms) -> PlaneSt {
-    match k.mode {
-        Some(m) if k.fb != 0 => {
-            let (w, h) = (m.hd as u32, m.vd as u32);
-            PlaneSt { fb: k.fb, crtc: CRTC, src: [k.x << 16, k.y << 16, w << 16, h << 16], dst: (0, 0, w, h) }
-        }
-        _ => PlaneSt::default(),
-    }
-}
-
-/// カーソルの plane (消したあとも、atomic で決めた位置と大きさは残る: Linux の plane_state)
-fn cursor_state(k: &Kms) -> PlaneSt {
-    let c = &k.cur;
-    PlaneSt { fb: c.fb, crtc: if c.fb != 0 { CRTC } else { 0 }, src: c.src, dst: (c.x, c.y, c.w, c.h) }
-}
-
-/// カーソルの plane を見せるか: 仮想の GPU (virtio_gpu は DRIVER_CURSOR_HOTSPOT) では、atomic のファイルは
-/// CURSOR_PLANE_HOTSPOT を言ったときだけ (drm_plane の「Disable the cursor plane on atomic contexts with virtualized drivers」)
-fn cursor_visible(f: &DrmFile) -> bool {
-    !f.atomic() || f.cursor_hotspot()
-}
-
-/// コミットする状態 (drm_atomic_state: いまの状態の写しにプロパティをあてたもの)
-#[derive(Clone)]
-struct St {
-    active: bool,
-    mode_blob: u32,
-    conn_crtc: u32,
-    vrr: u64,
-    link: u64,
-    p: [PlaneSt; 2],
-    hot: (u64, u64),
-    fence_ptr: u64,
-}
-
-impl St {
-    fn now(k: &Kms) -> St {
-        St { active: k.active, mode_blob: k.mode_blob, conn_crtc: k.conn_crtc, vrr: k.vrr, link: k.link, p: [primary_state(k), cursor_state(k)], hot: k.hotspot, fence_ptr: 0 }
-    }
-
-    /// 1 つのプロパティ (drm_atomic_set_property)。incl は CRTC がこの状態に入ったか (できごとを出せるか)
-    fn set(&mut self, k: &Kms, f: &DrmFile, obj: u32, prop: u32, v: u64, incl: &mut bool) -> Result<(), i64> {
-        // プロパティのないオブジェクト (encoder、framebuffer、blob) とないものは ENOENT
-        let props = obj_props(k, obj, 0, true).map_err(|_| -ENOENT)?;
-        if obj == PLANE_CURSOR && !cursor_visible(f) {
-            return Err(-ENOENT);
-        }
-        if !props.iter().any(|p| p.0 == prop) {
-            return Err(-ENOENT);
-        }
-        let p = PROPS.iter().find(|p| p.id == prop).ok_or(-ENOENT)?;
-        if !value_ok(k, p, v) {
-            return Err(-EINVAL);
-        }
-        match obj {
-            PLANE_PRIMARY | PLANE_CURSOR => {
-                let i = (obj == PLANE_CURSOR) as usize;
-                // plane の状態をとると、いまつながっている CRTC も入る (drm_atomic_get_plane_state)
-                if self.p[i].crtc != 0 {
-                    *incl = true;
-                }
-                let pl = &mut self.p[i];
-                match prop {
-                    17 => pl.fb = v as u32,
-                    20 => {
-                        pl.crtc = v as u32;
-                        *incl |= v != 0;
-                    }
-                    13 => pl.dst.0 = v as i64 as i32,
-                    14 => pl.dst.1 = v as i64 as i32,
-                    15 => pl.dst.2 = v as u32,
-                    16 => pl.dst.3 = v as u32,
-                    9..=12 => pl.src[(prop - 9) as usize] = v as u32,
-                    // -1 か、終わった sync_file
-                    18 if v as i64 != -1 && !sync_file_ok(v as i64 as i32) => return Err(-EINVAL),
-                    18 | 21 => {}
-                    35 => self.hot.0 = v,
-                    36 => self.hot.1 = v,
-                    _ => return Err(-EINVAL),
-                }
-            }
-            CRTC => {
-                *incl = true;
-                match prop {
-                    22 => self.active = v != 0,
-                    23 => {
-                        // モードの blob は drm_mode_modeinfo の大きさで、正しいモード (drm_atomic_set_mode_prop_for_crtc)
-                        if v != 0 {
-                            let b = &k.blobs.get(&(v as u32)).ok_or(-EINVAL)?.1;
-                            if b.len() != 68 {
-                                return Err(-EINVAL);
-                            }
-                            Mode::from_user(b)?;
-                        }
-                        self.mode_blob = v as u32;
-                    }
-                    19 => self.fence_ptr = v,
-                    24 => self.vrr = (v != 0) as u64,
-                    _ => return Err(-EINVAL),
-                }
-            }
-            CONNECTOR => {
-                if self.conn_crtc != 0 {
-                    *incl = true;
-                }
-                match prop {
-                    20 => {
-                        self.conn_crtc = v as u32;
-                        *incl |= v != 0;
-                    }
-                    // DPMS は古い道だけ (drm_atomic_connector_set_property)
-                    2 => return Err(-EINVAL),
-                    // link-status: Good からはユーザーが下げられない
-                    5 => {
-                        if self.link != 0 {
-                            self.link = v;
-                        }
-                    }
-                    _ => return Err(-EINVAL),
-                }
-            }
-            _ => return Err(-ENOENT),
-        }
-        Ok(())
-    }
-
-    /// MODE_ID のモード
-    fn mode(&self, k: &Kms) -> Option<Mode> {
-        if self.mode_blob == k.mode_blob {
-            return k.mode;
-        }
-        k.blobs.get(&self.mode_blob).and_then(|b| Mode::from_user(&b.1).ok())
-    }
-}
 
 /// プロパティの値としてよいか (drm_property_change_valid_get)
 fn value_ok(k: &Kms, p: &Prop, v: u64) -> bool {
@@ -1346,23 +1728,28 @@ fn value_ok(k: &Kms, p: &Prop, v: u64) -> bool {
     if p.flags & P_EXT == P_SIGNED_RANGE {
         return v as i64 >= p.values[0] as i64 && v as i64 <= p.values[1] as i64;
     }
+    if p.flags & P_BITMASK != 0 {
+        return v & !p.values.iter().fold(0, |m, b| m | 1 << b) == 0;
+    }
     if p.flags & P_ENUM != 0 {
         return p.values.contains(&v);
     }
+    let o = if v <= U32_MAX { k.obj(v as u32) } else { None };
     if p.flags & P_BLOB != 0 {
-        return v == 0 || k.blobs.contains_key(&(v as u32)) || (v == EDID_BLOB as u64 && !k.edid.is_empty());
+        return v == 0 || matches!(o, Some(Obj::Blob));
     }
     if p.flags & P_EXT == P_OBJECT {
-        return v == 0 || (p.values[0] == OBJ_FB as u64 && k.fbs.contains_key(&(v as u32))) || (p.values[0] == OBJ_CRTC as u64 && v == CRTC as u64);
+        return v == 0 || matches!((p.values[0] as u32, o), (OBJ_FB, Some(Obj::Fb)) | (OBJ_CRTC, Some(Obj::Crtc(_))));
     }
     false
 }
 
-/// たしかめる (drm_atomic_check_only: plane、CRTC と connector、ドライバ)
-fn check(k: &Kms, s: &St, allow_modeset: bool) -> Result<(), i64> {
-    let mode = s.mode(k);
-    // plane: CRTC と framebuffer はいっしょに、形、framebuffer の中の四角 (drm_atomic_plane_check)
-    for (i, p) in s.p.iter().enumerate() {
+/// たしかめる (drm_atomic_check_only と drm_atomic_helper_check_modeset、ドライバの check)
+fn check(k: &Kms, s: &mut State) -> Result<(), i64> {
+    let planes = |s: &State| (0..k.planes.len()).filter(|i| s.p_in & 1 << i != 0).collect::<Vec<_>>();
+    // plane: crtc と framebuffer はいっしょに、crtc と形、四角 (drm_atomic_plane_check)
+    for i in planes(s) {
+        let p = &s.planes[i];
         if (p.crtc != 0) != (p.fb != 0) {
             return Err(-EINVAL);
         }
@@ -1370,123 +1757,128 @@ fn check(k: &Kms, s: &St, allow_modeset: bool) -> Result<(), i64> {
             continue;
         }
         let fb = k.fbs.get(&p.fb).ok_or(-EINVAL)?;
-        if fb.format != if i == 0 { XRGB8888 } else { ARGB8888 } {
+        if k.planes[i].crtcs & 1 << k.crtc_at(p.crtc).ok_or(-EINVAL)? == 0 || !format_ok(k, i, fb) {
             return Err(-EINVAL);
         }
-        let (fw, fh) = ((fb.w as u64) << 16, (fb.h as u64) << 16);
-        let [sx, sy, sw, sh] = p.src.map(|v| v as u64);
-        if sw > fw || sx > fw - sw || sh > fh || sy > fh - sh {
+        if !dst_ok(&p.dst) {
+            return Err(-ERANGE);
+        }
+        if !src_ok(&p.src, fb) {
             return Err(-ENOSPC);
         }
     }
-    // CRTC: ACTIVE にはモードが、モードのある CRTC には connector がいる (drm_atomic_helper_check_modeset)
-    let enable = mode.is_some();
-    if s.active && !enable {
-        return Err(-EINVAL);
-    }
-    if enable != (s.conn_crtc == CRTC) {
-        return Err(-EINVAL);
-    }
-    if let Some(m) = &mode {
-        if s.mode_blob != k.mode_blob && !mode_ok(m) {
+    let mut modeset = false;
+    for i in (0..k.crtcs.len()).filter(|i| s.c_in & 1 << i != 0).collect::<Vec<_>>() {
+        // ACTIVE にはモードが、モードのある crtc には connector がいる
+        let (c, id) = (&s.crtcs[i], k.crtcs[i].id);
+        if c.active && c.mode.is_none() {
             return Err(-EINVAL);
         }
-    }
-    // plane と CRTC: 拡大はしない (ERANGE)、primary は CRTC 全体 (drm_atomic_helper_check_plane_state)
-    for (i, p) in s.p.iter().enumerate() {
-        if p.fb == 0 {
+        let conns: Vec<usize> = (0..k.conns.len()).filter(|&j| s.conns[j].crtc == id).collect();
+        if c.mode.is_some() == conns.is_empty() {
+            return Err(-EINVAL);
+        }
+        if !s.needs_modeset(k, i) {
             continue;
         }
-        let Some(m) = &mode else { return Err(-EINVAL) };
-        if p.src[2] >> 16 != p.dst.2 || p.src[3] >> 16 != p.dst.3 || p.src[2] & 0xffff != 0 || p.src[3] & 0xffff != 0 {
-            return Err(-ERANGE);
+        modeset = true;
+        for j in conns {
+            if k.encs[k.conns[j].enc].crtcs & 1 << i == 0 {
+                return Err(-EINVAL);
+            }
+            if let Some(m) = &c.mode
+                && !k.dev.drv.kms().mode_ok(k, j, m)
+            {
+                return Err(-EINVAL);
+            }
         }
-        if i == 0 && (p.dst.0 != 0 || p.dst.1 != 0 || p.dst.2 != m.hd as u32 || p.dst.3 != m.vd as u32) {
-            return Err(-EINVAL);
+        // モードの変わる crtc の plane は、みなこのコミットに入る (drm_atomic_add_affected_planes)
+        for j in 0..k.planes.len() {
+            if k.st.planes[j].crtc == id {
+                s.p_in |= 1 << j;
+            }
         }
     }
-    // モードのある CRTC には primary がいる (drm_atomic_helper_check_crtc_primary_plane)
-    if enable && s.p[0].fb == 0 {
-        return Err(-EINVAL);
-    }
-    // モードを変えるもの (drm_atomic_crtc_needs_modeset) は ALLOW_MODESET がいる
-    if (mode != k.mode || s.active != k.active || s.conn_crtc != k.conn_crtc) && !allow_modeset {
-        return Err(-EINVAL);
-    }
-    Ok(())
+    k.dev.drv.kms().check(k, s)?;
+    if modeset && !s.modeset { Err(-EINVAL) } else { Ok(()) }
 }
 
-/// コミット: できごとと OUT_FENCE_PTR を用意して (prepare_signaling)、たしかめ、TEST_ONLY でなければ映す
-fn commit(k: &mut Kms, f: &DrmFile, s: St, flags: u32, user: u64, incl: bool) -> Result<(), i64> {
-    let test = flags & TEST_ONLY != 0;
-    // できごとを待つのに、それを出す CRTC がない
-    if flags & EVENT != 0 && !incl {
-        return Err(-EINVAL);
-    }
-    if flags & EVENT != 0 && !test && !f.event_room(32) {
-        return Err(-ENOMEM);
-    }
-    let mut fence = None;
-    if s.fence_ptr != 0 && !test {
-        let fd = sync_file_fd()?;
-        if copy_out(s.fence_ptr, &(fd as i32).to_le_bytes()).is_err() {
-            let _ = crate::sysfile::close(fd as u64);
-            return Err(-EFAULT);
-        }
-        fence = Some(fd);
-    }
-    if let Err(e) = check(k, &s, flags & ALLOW_MODESET != 0) {
-        if let Some(fd) = fence {
-            let _ = crate::sysfile::close(fd as u64);
-        }
-        return Err(e);
-    }
-    if test {
-        return Ok(());
-    }
-    apply(k, s);
-    if flags & EVENT != 0 {
-        // drm_event_vblank の FLIP_COMPLETE (page_flip と同じ形)
-        let now = crate::timer::uptime_ns();
-        let mut e = [0u8; 32];
-        set32(&mut e, 0, 2);
-        set32(&mut e, 4, 32);
-        set64(&mut e, 8, user);
-        set32(&mut e, 16, (now / 1_000_000_000) as u32);
-        set32(&mut e, 20, (now % 1_000_000_000 / 1000) as u32);
-        set32(&mut e, 28, CRTC);
-        f.push_event(&e);
-    }
-    Ok(())
+/// コミット (drm_atomic_commit と drm_atomic_nonblocking_commit): たしかめて、映して、いまの様子にする。nonblock は、前のものが
+/// まだ映し終わっていなければ EBUSY、でなければ映し終わるまで待つ。event は (crtc, できごと) で、場所はもうとってある
+/// (しくじったら呼ぶ側が返す)
+fn commit(k: &mut Kms, s: State, nonblock: bool, event: Option<(usize, (Rc<Events>, u64))>) -> Result<(), i64> {
+    let tell = event.into_iter().map(|(i, e)| (i, Tell { crtc: k.crtcs[i].id, event: Some(e), fence: None })).collect();
+    commit_tell(k, s, nonblock, tell).map_err(|(e, _)| e)
 }
 
-/// たしかめた状態を映す (drm_atomic_helper_commit。映す命令はホストが終えるまで待つので、終わってから返る)
-fn apply(k: &mut Kms, s: St) {
-    let mode = s.mode(k);
-    let modeset = mode != k.mode || s.active != k.active || s.conn_crtc != k.conn_crtc;
-    let (old_primary, old_cur) = (primary_state(k), k.cur);
-    k.mode = mode;
-    k.mode_blob = s.mode_blob;
-    k.active = s.active;
-    k.conn_crtc = s.conn_crtc;
-    k.vrr = s.vrr;
-    k.link = s.link;
+/// tell は (crtc, 知らせるもの)。しくじったら、そのまま返す
+fn commit_tell(k: &mut Kms, mut s: State, nonblock: bool, tell: Vec<(usize, Tell)>) -> Result<(), (i64, Vec<Tell>)> {
+    let drv = k.dev.drv.kms();
+    let slot = &k.dev.kms;
+    let crtcs: Vec<usize> = (0..k.crtcs.len()).filter(|i| s.c_in & 1 << i != 0).collect();
+    let back = |t: Vec<(usize, Tell)>| t.into_iter().map(|t| t.1).collect();
+    if let Err(e) = check(k, &mut s) {
+        return Err((e, back(tell)));
+    }
+    if nonblock && crtcs.iter().any(|&i| !slot.flips.get()[i].is_empty()) {
+        return Err((-EBUSY, back(tell)));
+    }
+    // ドライバが待てなければ、前の fence をここで待つ (drm_atomic_helper_wait_for_fences)
+    if !drv.fences() {
+        for p in &s.planes {
+            if let Some(f) = &p.fence
+                && let Err(e) = f.wait()
+            {
+                return Err((e, back(tell)));
+            }
+        }
+    }
+    // 映す前に列に入れる (映しているあいだに flip_done が来る)
+    let mut now = Vec::new();
+    let mut queued = Vec::new();
+    let mut tell: Vec<Option<(usize, Tell)>> = tell.into_iter().map(Some).collect();
+    for &i in &crtcs {
+        let t: Vec<Tell> = tell.iter_mut().filter_map(|t| t.take_if(|t| t.0 == i)).map(|t| t.1).collect();
+        match drv.flips(k, &s, i) {
+            0 => now.push((i, t)),
+            left => {
+                slot.flips.get()[i].push_back(Flip { left, tell: t });
+                queued.push(i);
+            }
+        }
+    }
+    if let Err(e) = drv.commit(k, &s) {
+        let mut t: Vec<Tell> = now.into_iter().flat_map(|n| n.1).collect();
+        for i in queued {
+            t.extend(slot.flips.get()[i].pop_back().into_iter().flat_map(|f| f.tell));
+        }
+        return Err((e, t));
+    }
+    for (i, t) in now {
+        // すぐ映し終わったもの。前の flip がまだなら、そのあとで (できごとの順)
+        match slot.flips.get()[i].back_mut() {
+            Some(f) => f.tell.extend(t),
+            None => t.into_iter().for_each(Tell::done),
+        }
+    }
     // DPMS は ACTIVE についていく (drm_atomic_helper_update_legacy_modeset_state)
-    if modeset {
-        k.dpms = if s.active { 0 } else { 3 };
+    for j in 0..k.conns.len() {
+        match k.crtc_at(s.conns[j].crtc) {
+            Some(c) if s.c_in & 1 << c != 0 && s.needs_modeset(k, c) => s.conns[j].dpms = if s.crtcs[c].active { 0 } else { 3 },
+            None if k.st.conns[j].crtc != 0 => s.conns[j].dpms = 3,
+            _ => {}
+        }
     }
-    let p = s.p[0];
-    k.fb = p.fb;
-    k.x = p.src[0] >> 16;
-    k.y = p.src[1] >> 16;
-    let c = s.p[1];
-    k.cur = Cursor { fb: c.fb, x: c.dst.0, y: c.dst.1, w: c.dst.2, h: c.dst.3, src: c.src };
-    k.hotspot = s.hot;
-    if modeset || primary_state(k) != old_primary {
-        present(k, None);
+    // このコミットだけのものは残さない
+    s.planes.iter_mut().for_each(|p| p.fence = None);
+    s.crtcs.iter_mut().for_each(|c| c.out = 0);
+    (s.p_in, s.c_in, s.removing, s.tear) = (0, 0, false, false);
+    k.st = s;
+    k.gc();
+    if !nonblock {
+        crtcs.iter().for_each(|&i| slot.flips_wait(i));
     }
-    cursor_update(k, old_cur);
-    gc(k);
+    Ok(())
 }
 
 /// MODE_ATOMIC (drm_mode_atomic_ioctl)
@@ -1500,140 +1892,88 @@ fn atomic(k: &mut Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
     if flags & !FLAGS != 0 || reserved != 0 {
         return Err(-EINVAL);
     }
-    // 待たずに替えること (async page flip) はできない
-    if flags & ASYNC != 0 {
+    if flags & ASYNC != 0 && !k.dev.drv.kms().caps().atomic_async {
         return Err(-EINVAL);
     }
-    if flags & TEST_ONLY != 0 && flags & EVENT != 0 {
+    let test = flags & TEST_ONLY != 0;
+    if test && flags & EVENT != 0 {
         return Err(-EINVAL);
     }
-    let mut s = St::now(k);
-    let mut incl = false;
+    let mut s = k.state(flags & ALLOW_MODESET != 0);
+    s.tear = flags & ASYNC != 0;
     let mut at = 0u64;
     for i in 0..nobj as u64 {
         let mut b = [0u8; 4];
-        copy_in(objs + i * 4, &mut b)?;
+        copy_in(objs.wrapping_add(i * 4), &mut b)?;
         let obj = u32::from_le_bytes(b);
-        copy_in(counts + i * 4, &mut b)?;
+        copy_in(counts.wrapping_add(i * 4), &mut b)?;
         let n = u32::from_le_bytes(b);
-        obj_props(k, obj, 0, true).map_err(|_| -ENOENT)?;
+        k.obj(obj).and_then(|o| k.props_of(o)).ok_or(-ENOENT)?;
         for _ in 0..n {
             let mut pb = [0u8; 4];
             let mut vb = [0u8; 8];
-            copy_in(props + at * 4, &mut pb)?;
-            copy_in(vals + at * 8, &mut vb)?;
+            copy_in(props.wrapping_add(at * 4), &mut pb)?;
+            copy_in(vals.wrapping_add(at * 8), &mut vb)?;
             at += 1;
-            s.set(k, f, obj, u32::from_le_bytes(pb), u64::from_le_bytes(vb), &mut incl)?;
+            s.set(k, f, obj, u32::from_le_bytes(pb), u64::from_le_bytes(vb))?;
         }
     }
-    commit(k, f, s, flags, user, incl)
-}
-
-/// カーソルをホストへ (virtio_gpu_cursor_plane_update): 絵がかわれば資源を写して UPDATE_CURSOR、位置だけなら MOVE_CURSOR
-fn cursor_update(k: &Kms, old: Cursor) {
-    let Some(g) = crate::gpu::get() else { return };
-    let c = k.cur;
-    if c.fb != old.fb {
-        let mut res = 0;
-        if let Some(fb) = k.fbs.get(&c.fb)
-            && let Some(bo) = &fb.bo
-        {
-            if bo.dumb {
-                g.transfer_2d(bo.res, 0, 0, c.w.min(fb.w), c.h.min(fb.h), fb.offset as u64);
-            }
-            res = bo.res;
-        }
-        g.cursor(true, res, c.x, c.y, (k.hotspot.0 as u32, k.hotspot.1 as u32));
-    } else if c.fb != 0 && (c.x, c.y) != (old.x, old.y) {
-        g.cursor(false, 0, c.x, c.y, (0, 0));
+    if test {
+        return check(k, &mut s);
     }
-}
-
-/// MODE_CURSOR と CURSOR2 (drm_mode_cursor_common と drm_mode_cursor_universal): BO から AR24 の framebuffer を作って
-/// カーソルの plane に。BO がなければ消す。MOVE がなければ前の位置
-fn cursor_legacy(k: &mut Kms, f: &DrmFile, a: &mut [u8], v2: bool) -> Result<(), i64> {
-    const BO: u32 = 1;
-    const MOVE: u32 = 2;
-    let flags = le32(a, 0);
-    if flags == 0 || flags & !(BO | MOVE) != 0 {
+    // できごとを待つのに、それを出す crtc がない
+    if flags & EVENT != 0 && s.c_in == 0 {
         return Err(-EINVAL);
     }
-    if le32(a, 4) != CRTC {
-        return Err(-ENOENT);
-    }
-    let (x, y, w, h, handle) = (le32(a, 8) as i32, le32(a, 12) as i32, le32(a, 16), le32(a, 20), le32(a, 24));
-    let hot = if v2 { (le32(a, 28) as i32 as i64 as u64, le32(a, 32) as i32 as i64 as u64) } else { (0, 0) };
-    let mut s = St::now(k);
-    let mut fb = s.p[1].fb;
-    let mut made = None;
-    if flags & BO != 0 {
-        fb = 0;
-        if handle != 0 {
-            // virtio_gpu の fb_create は BO の大きさを見ない (Linux と同じ答え)
-            let bo = f.bo(handle).ok_or(-EINVAL)?;
-            if w == 0 || h == 0 || w > edid::MAX || h > edid::MAX {
-                return Err(-EINVAL);
+    // できごとと OUT_FENCE_PTR を用意する (prepare_signaling)
+    let mut tell: Vec<(usize, Tell)> = Vec::new();
+    let mut fds = Vec::new();
+    let mut r = Ok(());
+    for i in (0..k.crtcs.len()).filter(|i| s.c_in & 1 << i != 0) {
+        let mut t = Tell { crtc: k.crtcs[i].id, event: None, fence: None };
+        if flags & EVENT != 0 {
+            if !f.events.reserve(32) {
+                r = Err(-ENOMEM);
+                break;
             }
-            let id = new_id(k);
-            k.seq += 1;
-            k.fbs.insert(id, Fb { owner: 0, seq: k.seq, w, h, format: ARGB8888, pitch: w * 4, offset: 0, bo: Some(bo) });
-            made = Some(id);
-            fb = id;
-            s.hot = hot;
+            t.event = Some((f.events.clone(), user));
+        }
+        let out = s.crtcs[i].out;
+        if out != 0 {
+            let p = out_fence(k, i);
+            match crate::drm::sync_file_fd(Fence::Pend(p.clone())) {
+                Ok(fd) => {
+                    fds.push(fd);
+                    t.fence = Some(p);
+                    r = copy_out(out, &(fd as i32).to_le_bytes());
+                }
+                Err(e) => r = Err(e),
+            }
+        }
+        tell.push((i, t));
+        if r.is_err() {
+            break;
         }
     }
-    let (cx, cy) = if flags & MOVE != 0 { (x, y) } else { k.cur_pos };
-    s.p[1] = match fb {
-        0 => PlaneSt::default(),
-        id => {
-            let (w, h) = (k.fbs[&id].w, k.fbs[&id].h);
-            PlaneSt { fb: id, crtc: CRTC, src: [0, 0, w << 16, h << 16], dst: (cx, cy, w, h) }
-        }
+    let r = match r {
+        Ok(()) => commit_tell(k, s, flags & NONBLOCK != 0, tell),
+        Err(e) => Err((e, tell.into_iter().map(|t| t.1).collect())),
     };
-    if let Err(e) = check(k, &s, false) {
-        if let Some(id) = made {
-            k.fbs.remove(&id);
-        }
-        return Err(e);
+    let Err((e, tell)) = r else { return Ok(()) };
+    tell.into_iter().for_each(Tell::cancel);
+    for fd in fds {
+        let _ = crate::sysfile::close(fd as u64);
     }
-    apply(k, s);
-    if flags & MOVE != 0 {
-        k.cur_pos = (x, y);
-    }
-    Ok(())
+    Err(e)
 }
 
-/// 終わった fence の sync_file (OUT_FENCE_PTR: 映す命令はホストが終えるまで待つので、返るときには終わっている)
-struct SyncFile;
-
-impl crate::file::FileOps for SyncFile {
-    fn describe(&self) -> alloc::string::String {
-        "anon_inode:sync_file".into()
+/// crtc の OUT_FENCE (drm_crtc_create_fence: 流れの名前は CRTC:番号-crtc-N)
+fn out_fence(k: &Kms, i: usize) -> Rc<Pend> {
+    let c = &k.crtcs[i];
+    let (mut ctx, seq) = c.fence.get();
+    if ctx == 0 {
+        ctx = crate::syncobj::new_ctx();
     }
-    fn class(&self) -> usize {
-        9
-    }
-    fn stream(&self) -> bool {
-        true
-    }
-    fn read(&self, _dst: &mut [u8], _nonblock: bool) -> Result<usize, i64> {
-        Err(-EINVAL)
-    }
-    fn write(&self, _src: &[u8], _nonblock: bool) -> Result<usize, i64> {
-        Err(-EINVAL)
-    }
-    fn readiness(&self) -> (bool, bool, bool) {
-        (true, false, false)
-    }
-}
-
-/// sync_file を開く (O_CLOEXEC: Linux の sync_file_get_fd)
-fn sync_file_fd() -> Result<usize, i64> {
-    let file = crate::file::new(crate::file::Kind::Ops(Rc::new(SyncFile)), 0);
-    crate::proc::current().files().add(file, true, 0).ok_or(-24)
-}
-
-/// fd が sync_file か (IN_FENCE_FD)
-fn sync_file_ok(fd: i32) -> bool {
-    fd >= 0 && crate::proc::current().files().get(fd as u64).is_some_and(|f| f.borrow().describe() == "anon_inode:sync_file")
+    c.fence.set((ctx, seq + 1));
+    Pend::new(k.dev.drv.version().0, format!("CRTC:{}-crtc-{}", c.id, i), ctx, seq + 1)
 }

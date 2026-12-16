@@ -1,0 +1,36 @@
+diff --git a/src/nvidia-modeset/exports_link_command.txt b/src/nvidia-modeset/exports_link_command.txt
+index 7606407..54d6a95 100644
+--- a/src/nvidia-modeset/exports_link_command.txt
++++ b/src/nvidia-modeset/exports_link_command.txt
+@@ -1 +1 @@
+- --undefined=nvKmsIoctl --undefined=nvKmsClose --undefined=nvKmsOpen --undefined=nvKmsModuleLoad --undefined=nvKmsModuleUnload --undefined=nvKmsSuspend --undefined=nvKmsResume --undefined=nvKmsGetProcFiles --undefined=nvKmsReadConf --undefined=nvKmsKapiHandleEventQueueChange --undefined=nvKmsKapiGetFunctionsTableInternal --undefined=nvKmsKapiProbe --undefined=nvKmsKapiRemove --undefined=nvKmsKapiSuspendResume --undefined=nvKmsSetBacklight --undefined=nvKmsGetBacklight --undefined=nvKmsKapiF16ToF32Internal --undefined=nvKmsKapiF32ToF16Internal --undefined=nvKmsKapiF32MulInternal --undefined=nvKmsKapiF32DivInternal --undefined=nvKmsKapiF32AddInternal --undefined=nvKmsKapiF32ToUI32RMinMagInternal --undefined=nvKmsKapiUI32ToF32Internal
++ --undefined=nvKmsIoctl --undefined=nvKmsClose --undefined=nvKmsOpen --undefined=nvKmsModuleLoad --undefined=nvKmsModuleUnload --undefined=nvKmsSuspend --undefined=nvKmsResume --undefined=nvKmsGetProcFiles --undefined=nvKmsReadConf --undefined=nvKmsKapiHandleEventQueueChange --undefined=nvKmsKapiGetFunctionsTableInternal --undefined=nvKmsKapiProbe --undefined=nvKmsKapiRemove --undefined=nvKmsKapiSuspendResume --undefined=nvKmsKapiSemaphoreSurfaceSize --undefined=nvKmsSetBacklight --undefined=nvKmsGetBacklight --undefined=nvKmsKapiF16ToF32Internal --undefined=nvKmsKapiF32ToF16Internal --undefined=nvKmsKapiF32MulInternal --undefined=nvKmsKapiF32DivInternal --undefined=nvKmsKapiF32AddInternal --undefined=nvKmsKapiF32ToUI32RMinMagInternal --undefined=nvKmsKapiUI32ToF32Internal
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi-sync.c b/src/nvidia-modeset/kapi/src/nvkms-kapi-sync.c
+index 9795c38..9e7d5f2 100644
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi-sync.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi-sync.c
+@@ -181,8 +181,16 @@ struct NvKmsKapiSemaphoreSurface {
+ 
+     NvHandle hSemaphoreMem;
+     NvHandle hMaxSubmittedMem;
++
++    NvU64 mappedSize;
+ };
+ 
++// How many bytes of the semaphore memory importSemaphoreSurface() mapped
++NvU64 nvKmsKapiSemaphoreSurfaceSize(const struct NvKmsKapiSemaphoreSurface *ss)
++{
++    return ss->mappedSize;
++}
++
+ struct NvKmsKapiSemaphoreSurface*
+ nvKmsKapiImportSemaphoreSurface
+ (
+@@ -284,6 +292,7 @@ nvKmsKapiImportSemaphoreSurface
+ 
+     ss->hSemaphoreMem = refParams.hSemaphoreMem;
+     ss->hMaxSubmittedMem = refParams.hMaxSubmittedMem;
++    ss->mappedSize = p.semaphoreSurfaceSize;
+ 
+     nvkms_lock_pm_from_kapi();
+ 

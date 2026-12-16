@@ -1001,10 +1001,15 @@ NV_STATUS NV_API_CALL nv_get_num_phys_pages(void *alloc, NvU32 *n)
     return NV_ERR_NOT_SUPPORTED;
 }
 
+// Linux は struct page だが、使うのはつなぎ (drm.c) だけなので番地で
 NV_STATUS NV_API_CALL nv_get_phys_pages(void *alloc, void *pages, NvU32 *n)
 {
-    ABSENT();
-    return NV_ERR_NOT_SUPPORTED;
+    const struct pages *p = alloc;
+    if (!pages || !n)
+        return NV_ERR_INVALID_ARGUMENT;
+    *n = NV_MIN(*n, p->n);
+    os_mem_copy(pages, p->pa, *n * sizeof p->pa[0]);
+    return NV_OK;
 }
 
 // ---- 割り込みのあとの仕事とタイマ ----

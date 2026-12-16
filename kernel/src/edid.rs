@@ -657,6 +657,16 @@ pub fn modes(edid: &[u8], w: u32, h: u32) -> Vec<Mode> {
             p.push(md);
         }
     }
+    // preferred は画面の大きさの 16 以内か 1024x768
+    let (dw, dh) = if w == 0 || h == 0 { (DEF.0 as u32, DEF.1 as u32) } else { (w, h) };
+    settle(p, MAX, |md| {
+        md.typ & TYPE_PREFERRED == 0 || (md.hd, md.vd) == DEF || (md.hd as u32 <= dw && md.hd as u32 + 16 >= dw && md.vd as u32 <= dh && md.vd as u32 + 16 >= dh)
+    })
+}
+
+/// 見つけたモードをまとめて、たしかめて、ならべる (drm_helper_probe_single_connector_modes の後ろ半分)。max はいちばん大きい
+/// 幅と高さ、ok はドライバの mode_valid
+pub fn settle(p: Vec<Mode>, max: u32, ok: impl Fn(&Mode) -> bool) -> Vec<Mode> {
     // 同じものをまとめる (drm_connector_list_update)
     let mut list: Vec<Mode> = Vec::new();
     for pm in p {
@@ -670,15 +680,8 @@ pub fn modes(edid: &[u8], w: u32, h: u32) -> Vec<Mode> {
             None => list.push(pm),
         }
     }
-    // たしかめる: 形、大きさ、インターレースと二重走査と立体はなし、preferred は画面の大きさの 16 以内か 1024x768
-    let (dw, dh) = if w == 0 || h == 0 { (DEF.0 as u32, DEF.1 as u32) } else { (w, h) };
-    list.retain(|md| {
-        md.valid()
-            && md.hd as u32 <= MAX
-            && md.vd as u32 <= MAX
-            && md.flags & (FLAG_INTERLACE | FLAG_DBLSCAN | FLAG_3D_MASK) == 0
-            && (md.typ & TYPE_PREFERRED == 0 || (md.hd, md.vd) == DEF || (md.hd as u32 <= dw && md.hd as u32 + 16 >= dw && md.vd as u32 <= dh && md.vd as u32 + 16 >= dh))
-    });
+    // たしかめる: 形、大きさ、インターレースと二重走査と立体はなし
+    list.retain(|md| md.valid() && md.hd as u32 <= max && md.vd as u32 <= max && md.flags & (FLAG_INTERLACE | FLAG_DBLSCAN | FLAG_3D_MASK) == 0 && ok(md));
     // ならべる (drm_mode_compare: preferred、面積、リフレッシュ、時計の大きい順。同じなら前のまま)
     list.sort_by(|a, b| {
         let key = |m: &Mode| ((m.typ & TYPE_PREFERRED != 0) as i64, m.hd as i64 * m.vd as i64, m.vrefresh() as i64, m.clock as i64);

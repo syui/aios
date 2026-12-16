@@ -6,6 +6,8 @@
 // RM と NVKMS は、プロセス (かカーネルのスレッド) から、大きなロックを放して呼ぶ (smp::unlocked)。ロックは自前で持っている
 // ので、眠って待つときだけ、ここで大きなロックを取る。待つところはみな 1 つの chan で、起きたらそれぞれ見なおす
 //
+// /dev/dri (nvidia-drm) は nvdrm.rs
+//
 // 割り込みは、カーネルのほかのところと同じく止めたまま走る。RM は長く走る (GSP を待つ) ので、大きなロックもスピンロックも
 // 持たないところ (スピンロックを放したとき、待って回るとき) で、たまっているものを受ける (window)
 //
@@ -27,6 +29,8 @@ use alloc::vec::Vec;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
+// MapPages は C のほうでは中を見ない
+#[allow(improper_ctypes)]
 unsafe extern "C" {
     fn aios_nv_version() -> *const c_char;
     fn aios_nv_start() -> *const c_char;
@@ -63,7 +67,7 @@ fn chan() -> usize {
 }
 
 /// 大きなロックを持って f をする (持っていればそのまま)
-fn locked<R>(f: impl FnOnce() -> R) -> R {
+pub fn locked<R>(f: impl FnOnce() -> R) -> R {
     if holding() {
         return f();
     }
@@ -269,7 +273,7 @@ extern "C" fn aios_nv_spin_us(us: u64) {
 
 // ---- あとでする仕事の列 ----
 
-type Job = extern "C" fn(*mut c_void);
+pub type Job = extern "C" fn(*mut c_void);
 
 /// 列ごとに 1 つのスレッドが、入れた順にする。番号は aios.h の AIOS_NV_Q_*
 struct Queue {
@@ -279,12 +283,12 @@ struct Queue {
     waiters: AtomicU32,
 }
 
-const QUEUES: usize = 6;
+const QUEUES: usize = 8;
 static QUEUE: [Queue; QUEUES] = [const { Queue { list: SpinLock::new(VecDeque::new()), added: AtomicU64::new(0), done: AtomicU64::new(0), waiters: AtomicU32::new(0) } }; QUEUES];
 
 /// どこからでも (割り込みとスピンロックの中も)
 #[unsafe(no_mangle)]
-extern "C" fn aios_nv_queue(q: u32, f: Job, data: *mut c_void) {
+pub extern "C" fn aios_nv_queue(q: u32, f: Job, data: *mut c_void) {
     let q = &QUEUE[q as usize];
     q.list.lock().push_back((f, data as usize));
     q.added.fetch_add(1, SeqCst);
@@ -293,7 +297,7 @@ extern "C" fn aios_nv_queue(q: u32, f: Job, data: *mut c_void) {
 
 /// ここまでに入れたものが終わるまで待つ
 #[unsafe(no_mangle)]
-extern "C" fn aios_nv_flush(q: u32) {
+pub extern "C" fn aios_nv_flush(q: u32) {
     let q = &QUEUE[q as usize];
     let n = q.added.load(SeqCst);
     wait(&q.waiters, false, || q.done.load(SeqCst) >= n);
@@ -318,10 +322,13 @@ extern "C" fn worker<const Q: usize>() -> ! {
 
 /// つなぎの struct aios_timer
 #[repr(C)]
-struct Timer {
-    f: Job,
-    data: *mut c_void,
+pub struct Timer {
+    pub f: Job,
+    pub data: *mut c_void,
 }
+
+// 番地を渡すだけ (data は f の中でだけ見る)
+unsafe impl Sync for Timer {}
 
 struct Timers {
     /// (期限 (起動からの ns), Timer の番地)
@@ -338,7 +345,7 @@ static TIMER_TID: AtomicU32 = AtomicU32::new(0);
 
 /// ns たったら 1 度呼ぶ。置いてあれば、期限を置きなおす
 #[unsafe(no_mangle)]
-extern "C" fn aios_nv_timer_set(t: *const Timer, ns: u64) {
+pub extern "C" fn aios_nv_timer_set(t: *const Timer, ns: u64) {
     let at = crate::timer::uptime_ns().saturating_add(ns).max(1);
     let mut g = TIMERS.lock();
     g.set.retain(|e| e.1 != t as usize);
@@ -529,7 +536,7 @@ extern "C" fn aios_nv_device_pages(va: u64, n: u64, pa: *mut u64) -> c_int {
 
 /// RAM の番地の、カーネルのふつうの写し
 #[unsafe(no_mangle)]
-extern "C" fn aios_nv_ram(pa: u64) -> *mut u8 {
+pub extern "C" fn aios_nv_ram(pa: u64) -> *mut u8 {
     p2v(pa as usize) as *mut u8
 }
 
@@ -720,10 +727,12 @@ impl Drop for NvFile {
     }
 }
 
-/// aios_nv_mmap が 1 枚ずつ答えるところ
-struct MapPages {
-    v: Vec<*mut u8>,
-    full: bool,
+/// aios_nv_mmap と aios_nv_drm_pages が 1 枚ずつ答えるところ
+#[repr(C)]
+#[derive(Default)]
+pub struct MapPages {
+    pub v: Vec<*mut u8>,
+    pub full: bool,
 }
 
 #[unsafe(no_mangle)]
@@ -808,7 +817,7 @@ impl FileOps for NvFile {
             return Some(Err(-EINVAL));
         }
         let file = fr.borrow().kind.ops::<NvFile>()?;
-        let mut pages = MapPages { v: Vec::new(), full: false };
+        let mut pages = MapPages::default();
         let mut hold = core::ptr::null_mut();
         // SAFETY: 眠らない
         let r = unsafe { aios_nv_mmap(file.h.get(), len.div_ceil(PGSIZE) as u64, &mut pages, &mut hold) };
@@ -1124,6 +1133,8 @@ pub fn init() {
     run(b"nvidia-work", worker::<3>);
     run(b"nvidia-close", worker::<4>);
     run(b"nvidia-modeset", worker::<5>);
+    run(b"nvidia-drm", worker::<6>);
+    run(b"nvidia-fence", worker::<7>);
     run(b"nvidia-timer", timer_thread);
     if test {
         for name in [&b"nvidia"[..], b"nvidia-1", b"nvidia-2", b"nvidia-3"] {
@@ -1156,7 +1167,7 @@ fn add_nodes(minor: u32, d: &crate::pci::Dev, texts: [String; 3]) {
     if !ONCE.swap(true, Relaxed) {
         crate::procfs::add_driver("nvidia/params", params);
         crate::procfs::add_driver("nvidia/version", version);
-        ["nvidia", "nvidia_modeset"].into_iter().for_each(crate::sysfs::add_module);
+        ["nvidia", "nvidia_modeset", "nvidia_drm"].into_iter().for_each(crate::sysfs::add_module);
     }
     crate::procfs::add_driver(&format!("nvidia/gpus/{}/information", d.name()), info);
 }
@@ -1176,6 +1187,7 @@ extern "C" fn start_thread() -> ! {
                 crate::pci::bind(i, "nvidia");
                 let texts = [0, 1, 2].map(|what| proc_text(what, minor));
                 locked(|| add_nodes(minor, d, texts));
+                crate::nvdrm::start(i, d);
                 println!("nvidia: {} {:04x}:{:04x} is running, RM {} ({} ms)", d.name(), d.vendor, d.device, text(unsafe { aios_nv_version() }), ms);
             } else {
                 println!("nvidia: {} {:04x}:{:04x} does not start: {} ({} ms)", d.name(), d.vendor, d.device, bad, ms);
@@ -1345,8 +1357,6 @@ static TIMER: Timer = Timer { f: on_timer, data: core::ptr::null_mut() };
 /// 最後に呼ばれた時刻
 static FIRED: AtomicU64 = AtomicU64::new(0);
 
-// SAFETY: 中は関数の番地と、自分の持ちもの
-unsafe impl Sync for Timer {}
 
 extern "C" fn on_timer(_: *mut c_void) {
     FIRED.store(crate::timer::uptime_ns(), SeqCst);

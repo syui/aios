@@ -37,7 +37,7 @@ void aios_nv_sleep_us(aios_u64 us); // 眠れないところなら回って待�
 void aios_nv_spin_us(aios_u64 us);  // 眠らない
 
 // あとでする仕事の列。どこからでも入れられ、列ごとに 1 つのスレッドが順にする
-enum { AIOS_NV_Q_IRQ, AIOS_NV_Q_FAULT, AIOS_NV_Q_GPU, AIOS_NV_Q_WORK, AIOS_NV_Q_CLOSE, AIOS_NV_Q_KMS };
+enum { AIOS_NV_Q_IRQ, AIOS_NV_Q_FAULT, AIOS_NV_Q_GPU, AIOS_NV_Q_WORK, AIOS_NV_Q_CLOSE, AIOS_NV_Q_KMS, AIOS_NV_Q_DRM, AIOS_NV_Q_FENCE };
 void aios_nv_queue(aios_u32 q, void (*f)(void *), void *data);
 void aios_nv_flush(aios_u32 q); // ここまでに入れたものが終わるまで待つ
 
@@ -145,6 +145,66 @@ void *aios_nv_kms_open(void);
 void aios_nv_kms_close(void *file);
 long aios_nv_kms_ioctl(void *file, aios_u32 cmd, aios_u64 arg);
 aios_u32 aios_nv_kms_poll(void *file);
+
+// /dev/dri (drm.c)。形は nvdrm.rs と同じに
+enum { AIOS_DRM_LAYERS = 8, AIOS_DRM_OPAQUE = 3 };
+// blend は透けかた (pixel blend mode と alpha) を決められるか、rotate はできる向き (NvKmsRRParamsToCapBit のビット)
+struct aios_drm_caps {
+    aios_u32 gpu, heads, size[4]; // framebuffer のいちばん小さい幅と高さ、いちばん大きい幅と高さ
+    aios_u32 cursor, cursor_blend, pitch, vidmem, kind, sems;
+    aios_u64 cursor_formats, sem_stride, sem_max;
+    aios_u32 layers[4];
+    struct { aios_u64 formats; aios_u32 blend, rotate; } layer[AIOS_DRM_LAYERS];
+};
+// connector と encoder は DRM_MODE_CONNECTOR_* と DRM_MODE_ENCODER_*
+struct aios_drm_display { aios_u32 handle, heads, index, connector, encoder; char path[64]; };
+struct aios_drm_monitor { aios_u32 connected, vrr, width, height, edid; };
+struct aios_drm_mode { aios_u32 clock, hz, h[5], v[4], flags; char name[32]; };
+struct aios_drm_layer {
+    void *surface; // なければ消す
+    aios_u32 src[4];
+    int dst[4];
+    aios_u32 rotate, blend, alpha, space, full, yuv, tear, touched;
+    int sem; // 待つ印の番号 (負はなし)
+    aios_u32 pad;
+};
+struct aios_drm_head {
+    aios_u32 active, vrr, displays, display[4], pad;
+    struct aios_drm_mode mode;
+    struct aios_drm_layer cursor, layer[AIOS_DRM_LAYERS];
+};
+struct aios_drm_surface { void *mem[3]; aios_u32 offset[3], pitch[3], w, h, format, explicit; aios_u64 modifier; };
+enum { AIOS_DRM_FLIP, AIOS_DRM_DISPLAY };
+void aios_nv_drm_event(void *data, aios_u32 what, aios_u32 v); // aikernel のもの: crtc v が映しかわった、出口 v が変わった
+void *aios_nv_drm_start(aios_u32 bdf, void *data, struct aios_drm_caps *c);
+int aios_nv_drm_listen(void *d);
+int aios_nv_drm_own(void *d, int on);
+int aios_nv_drm_crc(void *d, aios_u32 head, aios_u32 *v); // 3 組の (値, あるか)
+aios_u32 aios_nv_drm_format(aios_u32 i);
+aios_u32 aios_nv_drm_displays(void *d, aios_u32 *h, aios_u32 n);
+int aios_nv_drm_display(void *d, aios_u32 h, struct aios_drm_display *o);
+int aios_nv_drm_detect(void *d, aios_u32 h, struct aios_drm_monitor *m, aios_u8 *edid);
+int aios_nv_drm_mode(void *d, aios_u32 h, aios_u32 i, struct aios_drm_mode *m);
+int aios_nv_drm_mode_ok(void *d, aios_u32 h, const struct aios_drm_mode *m);
+enum { AIOS_DRM_TILED = 1, AIOS_DRM_OFFSCREEN = 2, AIOS_DRM_UNCACHED = 4, AIOS_DRM_VIDMEM = 8 };
+void *aios_nv_drm_alloc(void *d, aios_u64 size, aios_u32 flags, aios_u8 *compressible);
+void *aios_nv_drm_import(void *d, aios_u64 size, aios_u64 p, aios_u64 n);
+int aios_nv_drm_export(void *d, void *m, aios_u64 p, aios_u64 n);
+void aios_nv_drm_free(void *d, void *m);
+int aios_nv_drm_is_vidmem(void *m);
+aios_u64 aios_nv_drm_map(void *d, void *m);
+void aios_nv_drm_unmap(void *d, void *m, aios_u64 pa);
+int aios_nv_drm_pages(void *d, void *m, void *ctx);
+void *aios_nv_drm_surface(void *d, const struct aios_drm_surface *s);
+void aios_nv_drm_free_surface(void *d, void *s);
+int aios_nv_drm_commit(void *d, aios_u32 heads, const struct aios_drm_head *n, const struct aios_drm_head *o, int commit);
+int aios_nv_drm_display_sem(void *d, aios_u32 i, int op);
+void *aios_nv_drm_sem_import(void *d, aios_u64 p, aios_u64 n, void **map, void **max, aios_u64 *size);
+void aios_nv_drm_sem_free(void *d, void *s);
+enum { AIOS_DRM_SEM_BAD, AIOS_DRM_SEM_WAITING, AIOS_DRM_SEM_DONE };
+int aios_nv_drm_sem_wait(void *d, void *s, void (*f)(void *), void *data, aios_u64 index, aios_u64 wait, aios_u64 next, void **h);
+int aios_nv_drm_sem_unwait(void *d, void *s, aios_u64 index, aios_u64 wait, void *h);
+
 // kms.c が os.c に頼むもの: 動いている GPU を info に並べて数を返す、使う・使い終わる (あれば 1)
 aios_u32 aios_nv_gpu_list(void *info);
 int aios_nv_gpu_use(aios_u32 id, int on, int reset_aware);

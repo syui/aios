@@ -1,5 +1,5 @@
 #!/bin/sh
-# ほんものの NVIDIA の GPU をカーネルに持たせて、nvidia-smi と、画面なしの Vulkan を動かす (doc/kernel.md の「NVIDIA の GPU のドライバ」)。x86_64 の
+# ほんものの NVIDIA の GPU をカーネルに持たせて、nvidia-smi と Vulkan と、つながっているモニタを動かす (doc/kernel.md の「NVIDIA の GPU のドライバ」)。x86_64 の
 # Linux の、IOMMU と KVM のある機械で、root で:
 #   test/nvidia-gpu.sh KERNEL SH PCI...
 #     KERNEL  AIOS_NVIDIA をつけてビルドしたカーネル
@@ -11,19 +11,36 @@
 #   要るもの: qemu-system-x86_64、mkfs.ext4、同じ版の nvidia-smi と libnvidia-ml と GSP のファームウェア (Arch なら nvidia-utils と
 #   linux-firmware-nvidia か nvidia-open)
 # Vulkan は、Linux の答えと比べる。GPU がまだ Linux の NVIDIA のドライバにあるときに、先に (root で):
-#   test/nvidia-draw/build.sh DRAW; test/nvidia-gpu.sh record DIR DRAW
-# と覚えておき、上のものを VULKAN=DIR をつけて走らせる (vulkaninfo と Vulkan のローダが要る)
+#   test/nvidia-draw/build.sh DRAW; test/nvidia-gpu.sh record DIR DRAW [KMS AIWM]
+# と覚えておき、上のものを VULKAN=DIR をつけて走らせる (vulkaninfo と Vulkan のローダが要る)。KMS と AIWM を渡せば画面も
+# (GPU につないだモニタと vkcube が要る。モニタに絵が出る):
+#   KMS     gcc -O2 -static -o KMS test/nvidia-kms.c $(pkg-config --cflags libdrm)
+#   AIWM    静的な aiwm (desktop/ を x86_64-unknown-linux-musl で)
+# モニタへ送った絵は、GPU が数えた CRC でくらべる
 # ok か FAIL を 1 行ずつ。終了コードは、しくじった数。ログは $TMPDIR/nvidia-gpu/log
 set -eu
-[ $# -ge 3 ] || { sed -n '2,17p' "$0"; exit 2; }
-# 層 (Mesa のものなど) は両方なしで。/dev/dri (nvidia-drm) は aikernel にまだないので、Linux でも隠す
+[ $# -ge 3 ] || { sed -n '2,21p' "$0"; exit 2; }
+# 層 (Mesa のものなど) は両方なしで
 vk="env -i PATH=/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp VK_LOADER_LAYERS_DISABLE='~all~' VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json"
+cube='exec vkcube --wsi wayland --c 600'
 if [ "$1" = record ]; then
   mkdir -p "$2" && cp "$3" "$2/draw"
+  [ $# -lt 5 ] || { cp "$4" "$2/kms" && cp "$5" "$2/aiwm" && chmod 755 "$2/kms" "$2/aiwm"; }
   cd "$2"
-  unshare -m sh -c "mount -t tmpfs none /dev/dri 2>/dev/null; $vk ./draw 300 > draw.txt 2>&1; $vk vulkaninfo > info.txt 2>&1" || true
+  sh -c "$vk ./draw 300 > draw.txt 2>&1; $vk vulkaninfo > info.txt 2>&1" || true
   cat draw.txt
   wc -l info.txt
+  if [ -e kms ]; then
+    ./kms show > show.txt 2>&1 || true
+    tail -1 show.txt
+    t=$(mktemp -d) && mkdir -p "$t/.config/aiwm" && echo "$cube" > "$t/.config/aiwm/config"
+    sh -c "$vk HOME=$t XDG_RUNTIME_DIR=$t timeout 14 ./aiwm > aiwm.txt 2>&1" &
+    sleep 0.5
+    ./kms watch 12 > watch.txt 2>&1 || true
+    wait
+    rm -rf "$t"
+    tail -2 watch.txt
+  fi
   exit
 fi
 vulkan=${VULKAN:+$(realpath "$VULKAN")}
@@ -66,6 +83,13 @@ if [ -n "$vulkan" ]; then
   done
   for d in $(ldd root/usr/bin/vulkaninfo root/usr/bin/draw root/usr/bin/env | grep -oE '/[^ ):]+\.so[^ ):]*' | sort -u); do cp -uL "$d" root/usr/lib/ || true; done
 fi
+if [ -n "$vulkan" ] && [ -e "$vulkan/kms" ]; then
+  mkdir -p root/etc/aiwm && echo "$cube" > root/etc/aiwm/config
+  cp "$vulkan/kms" "$vulkan/aiwm" /usr/bin/vkcube /usr/bin/timeout root/usr/bin/
+  # Wayland の窓のために ICD が dlopen するもの
+  for l in libwayland-client.so.0 libnvidia-allocator.so.1 $(cd /usr/lib && ls libxkbcommon.so.0 libdecor-0.so.0 2>/dev/null); do cp -uL "/usr/lib/$l" root/usr/lib/; done
+  for d in $(ldd root/usr/bin/vkcube root/usr/bin/timeout /usr/lib/libwayland-client.so.0 /usr/lib/libnvidia-allocator.so.1 | grep -oE '/[^ ):]+\.so[^ ):]*' | sort -u); do cp -uL "$d" root/usr/lib/ || true; done
+fi
 truncate -s 2G root.img && mkfs.ext4 -q -b 4096 -d root root.img
 
 # 打つもの。@文字 は、それが出るまで待つ
@@ -88,19 +112,25 @@ sleep 15; nvidia-smi --query-gpu=pstate,power.draw,memory.used --format=csv,nohe
 @idle:0
 C
 [ -z "$vulkan" ] || cat >> cmds <<C
-echo "== draw"; $vk draw 300; echo draw:\$?
-@draw:
+echo "== draw"; $vk draw 300; echo draw:\$((1))
+@draw:1
 i=0; while [ \$i -lt 20 ]; do $vk draw 100 > /tmp/o 2>&1 || { echo bad; cat /tmp/o; }; i=\$((i+1)); done; echo draws:\$i
 @draws:20
 for i in 1 2 3 4; do $vk draw 300 > /tmp/o\$i 2>&1 || echo bad & done; wait; echo "== four"; cat /tmp/o1 /tmp/o2 /tmp/o3 /tmp/o4; echo "== done"; echo four:\$?
 @four:0
-f() { sleep 2; echo "\$1 \$(grep MemFree /proc/meminfo | grep -oE '[0-9]+') \$(grep -oE '"used":[0-9]+' /proc/ai/heap | grep -oE '[0-9]+')"; }; f left1; i=0; while [ \$i -lt 200 ]; do $vk draw 1 > /tmp/o 2>&1 || echo bad; i=\$((i+1)); done; f left2; echo leak:\$?
+left() { sleep 2; echo "left\$1 \$(grep MemFree /proc/meminfo | grep -oE '[0-9]+') \$(grep -oE '"used":[0-9]+' /proc/ai/heap | grep -oE '[0-9]+')"; }; left 1; i=0; while [ \$i -lt 200 ]; do $vk draw 1 > /tmp/o 2>&1 || echo bad; i=\$((i+1)); done; left 2; echo leak:\$?
 @leak:0
 sleep 15; nvidia-smi --query-gpu=pstate,memory.used --format=csv,noheader; echo after:\$?
 @after:0
 C
+[ ! -e root/usr/bin/kms ] || cat >> cmds <<C
+echo "== show"; kms show; echo "== end"; echo show:\$((1))
+@show:1
+for i in 1 2 3 4; do $vk timeout 14 aiwm > /tmp/o 2>&1 & sleep 0.5; echo "== watch"; kms watch 12; wait; cat /tmp/o; left w\$i; done; echo "== end"; echo watch:\$?
+@watch:0
+C
 rm -f in && mkfifo in && exec 3<>in
-timeout 400 qemu-system-x86_64 -M q35,accel=kvm -cpu host -smp 4 -m 4G -nographic -monitor none -no-reboot -kernel "$kernel" \
+timeout 700 qemu-system-x86_64 -M q35,accel=kvm -cpu host -smp 4 -m 4G -nographic -monitor none -no-reboot -kernel "$kernel" \
   -append "console=ttyS0 root=/dev/vda init=/bin/sh" -drive file=root.img,if=none,id=d,format=raw,snapshot=on \
   -device virtio-blk-pci,drive=d -device pcie-root-port,id=gpu,chassis=1,slot=1 $devs < in > log 2>&1 &
 qemu=$!
@@ -151,6 +181,25 @@ if [ -n "$vulkan" ]; then
   set -- $(sed -n 's/^left[12] //p' text)
   if [ $# = 4 ] && [ $(($1 - $3)) -lt 200 ] && [ $(($4 - $2)) -lt 100000 ]; then echo "ok nothing left in the kernel after 200 runs ($(($1 - $3)) KB of pages, $(($4 - $2)) bytes of heap)"; else echo "FAIL memory left in the kernel after 200 runs: $*"; fail=$((fail + 1)); fi
   check "nothing left on the GPU" "^P8, [0-9] MiB|^P8, [12][0-9] MiB"
+fi
+if [ -e root/usr/bin/kms ]; then
+  # どの crtc にも同じ絵が、同じ順で。出ていくところ (scanned out) まで。wire は線の上の形 (HDMI の音でもかわる)、time は時計
+  plain() { grep -vE '^(wire|time)|^nvidia-modeset: ' | sed 's/ *$//'; }
+  sed -n '/^== show$/,/^== end$/p' text | sed '1d;$d' | plain > show.aikernel
+  plain < "$vulkan/show.txt" > show.linux
+  if grep -q '^0 bad' show.linux && diff show.linux show.aikernel > show.diff; then echo "ok the same pictures on the monitors as Linux ($(grep -c ': [0-9a-f]\{8\}' show.linux) CRCs)"; else echo "FAIL the same pictures on the monitors as Linux ($dir/show.diff)"; fail=$((fail + 1)); fi
+  # aiwm の窓で回る vkcube: Linux で見えた絵 (重ねた絵と、出ていく絵) が、aikernel でも見えたか。CRC を 1 つ読むあいだに 2、3 枚
+  # 進むので、4 回ぶんを合わせる (1 回で 4 割、4 回で 87% ほど)。はじめの絵は、モニタがつく前に過ぎることがあるので、aikernel で
+  # 見えたはじめのものから
+  set -- $(awk '
+    FNR == 1 { file++ }
+    $1 == "crtc" && $3 ~ /^#/ { k = $5 " " $6; if (file == 1) seen[k] = 1; else if ($2 == 0) { if (k in seen) on = 1; if (on && !(k in did)) { did[k] = 1; n++; if (k in seen) same++ } } }
+    END { print same + 0, n + 0 }' text "$vulkan/watch.txt")
+  if [ "$1" -gt 100 ] && [ $(($1 * 100)) -ge $(($2 * 70)) ]; then echo "ok vkcube in a window of aiwm draws the same pictures as Linux ($1 of $2)"; else echo "FAIL vkcube in a window of aiwm: $1 of the $2 pictures of Linux"; fail=$((fail + 1)); fi
+  set -- $(sed -n 's/^leftw[14] //p' text)
+  if [ $# = 4 ] && [ $(($1 - $3)) -lt 200 ] && [ $(($4 - $2)) -lt 100000 ]; then echo "ok nothing left in the kernel after aiwm ($(($1 - $3)) KB of pages, $(($4 - $2)) bytes of heap)"; else echo "FAIL memory left in the kernel after aiwm: $*"; fail=$((fail + 1)); fi
+  check "the window is on a plane of its own" "^plane .* modifier 3[0-9a-f]{14}"
+  check "nothing wrong with the monitors" "-^[1-9][0-9]* bad"
 fi
 check "no errors" "-^bad|^FAIL|Xid|is not there yet|panic: |Assertion failed"
 echo "nvidia-gpu: $fail failed ($dir/log)"

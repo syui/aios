@@ -1,6 +1,6 @@
 #!/bin/sh
 # NVIDIA のオープンなカーネルモジュールの、OS によらない 2 つの部品 (RM と画面の NVKMS) を clang で建て、つなぎ (os.c、
-# kms.c、none.c、fmt.c) とあわせて 1 つの .o にする。カーネル (x86_64 だけ) に入れるには、その場所を AIOS_NVIDIA で:
+# kms.c、drm.c、none.c、fmt.c) とあわせて 1 つの .o にする。カーネル (x86_64 だけ) に入れるには、その場所を AIOS_NVIDIA で:
 #   kernel/nvidia/build.sh && AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o cargo build --release --target x86_64-unknown-none
 # 出すものは build/nvidia/ (か引数の場所) に。NVIDIA のソース (MIT か GPL-2) は、ここに置かずに版をコミットで決めて取ってくる。
 # 要るもの: git、make、clang と、rustup の llvm-tools (か、LLVM の ld.lld、llvm-ar、llvm-nm、llvm-objcopy)。Mac でも
@@ -44,7 +44,8 @@ if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null || true)" != "$COMMIT" ]; then
   git -C "$src" checkout -q FETCH_HEAD
   [ "$(git -C "$src" rev-parse HEAD)" = "$COMMIT" ]
 fi
-# 直すところ (bar1-reuse.patch: BAR1 の写しをやめても残る表。番地が鍵なので、アロケータしだいでふえつづける)
+# 直すところ (bar1-reuse.patch: BAR1 の写しをやめても残る表。番地が鍵なので、アロケータしだいでふえつづける。
+# semsurf-size.patch: semaphore surface の写した大きさを聞けるように)
 for p in "$here"/*.patch; do
   git -C "$src" apply -R --check "$p" 2>/dev/null || git -C "$src" apply "$p"
 done
@@ -71,11 +72,12 @@ rmi="$common $port -DNVRM -D_LANGUAGE_C -D__NO_CTYPE -include $src/src/common/sd
 kmsi="$common -I$src/src/nvidia-modeset/os-interface/include -I$src/src/nvidia-modeset/kapi/interface -I$src/src/nvidia-modeset/interface -I$src/src/common/unix/common/inc -I$src/src/common/inc/displayport -I$src/src/nvidia/arch/nvalloc/unix/include"
 "$out/bin/cc" $flags $rmi -c "$here/os.c" -o "$out/os.o"
 "$out/bin/cc" $flags $kmsi -c "$here/kms.c" -o "$out/kms.o"
+"$out/bin/cc" $flags $kmsi -c "$here/drm.c" -o "$out/drm.o"
 "$out/bin/cc" $flags -c "$here/none.c" -o "$out/none.o"
 "$out/bin/cc" $flags -c "$here/fmt.c" -o "$out/fmt.o"
 
 # 1 つに。外に見せるのは aios_nv_ のものだけ (カーネルの名前とぶつからないように)
-"$out/bin/ld" -r -o "$out/all.o" "$rm_o" "$out/nvkms.o" "$out/os.o" "$out/kms.o" "$out/none.o" "$out/fmt.o"
+"$out/bin/ld" -r -o "$out/all.o" "$rm_o" "$out/nvkms.o" "$out/os.o" "$out/kms.o" "$out/drm.o" "$out/none.o" "$out/fmt.o"
 "$out/bin/objcopy" --wildcard --keep-global-symbol='aios_nv_*' "$out/all.o" "$out/nvidia.o"
 rm "$out/all.o"
 # 決まっていない名前は、aikernel の口 (nvidia.rs) とコンパイラの 4 つだけ

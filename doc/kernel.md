@@ -71,14 +71,16 @@ x86_64 のきまり:
 ### NVIDIA の GPU のドライバ (kernel/nvidia、x86_64 だけ)
 
 NVIDIA のオープンなカーネルモジュール (620.85.02) の、OS によらない 2 つの部品 (GPU の本体の RM と、画面の NVKMS) を、
-カーネルにつなぐ。自分で書きなおさないのは、RM が GPU の中の GSP のファームウェアと 1 つの組だから。いまは `nvidia-smi` と、
-画面なしの Vulkan が Linux と同じに動くところまで (画面はまだ: のこりは doc/todo.json の `nvidia`)。
+カーネルにつなぐ。自分で書きなおさないのは、RM が GPU の中の GSP のファームウェアと 1 つの組だから。`nvidia-smi` と
+Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と GPU で描く窓が出る (のこりは doc/todo.json の `nvidia`)。
 
 | もの | 中身 |
 |---|---|
 | build.sh | NVIDIA のソースをコミットで決めて取ってきて (このリポジトリには置かない)、clang で建て、つなぎとあわせて build/nvidia/nvidia.o に |
 | bar1-reuse.patch | NVIDIA のソースで直すところ。BAR1 の写しをやめても、その種類の空の表が残る。鍵が番地なので、同じ番地をすぐ使いまわさないアロケータでは、Vulkan のプログラムを 1 回動かすごとに 1 KB ほどふえる |
+| semsurf-size.patch | NVIDIA のソースで直すところ。semaphore surface をどれだけ写したかを聞けるように (ioctl の `index` を、写した大きさとくらべる) |
 | os.c、kms.c | RM と NVKMS が OS に求める関数。NVIDIA のヘッダーでコンパイルするので、型がちがえば建たない |
+| drm.c と src/nvdrm.rs | /dev/dri (Linux の nvidia-drm)。NVKMS の、カーネルの中の人むけの口 (KAPI) を呼ぶ C のつなぎと、drm.rs と kms.rs (doc/hw.md) の NVIDIA のドライバ |
 | none.c | ない機能の関数 (仮想マシン、NVLink、Tegra など) の決まった答え |
 | fmt.c | printf の書式 (RM のログと名前)。test/nvidia-fmt.c が libc とくらべる |
 | aios.h と src/nvidia.rs | つなぎが aikernel に求める少しの口 (ロック、メモリと写し、仕事の列、タイマ、割り込み、ファイル、時計、PCI) と、/dev/nvidia* |
@@ -107,18 +109,40 @@ NVIDIA のオープンなカーネルモジュール (620.85.02) の、OS によ
 - 画面の部品 (NVKMS) の `/dev/nvidia-modeset` は ioctl と poll。できごとの知らせとタイマは `nvidia-modeset` のスレッドから
 - ユーザーの側のライブラリが読むもの: `/proc/driver/nvidia` の params、version、gpus/*/information (Linux の nv-procfs.c と同じ形)、
   `/sys/module/nvidia/initstate` と `nvidia_modeset`、`/dev/char/195:N` のリンク
-- まだないもの (dma-buf など) を RM が呼ぶと、名前を 1 度だけログに出して
+- `/dev/dri` の GEM は、GPU のメモリ 1 つ。Vulkan は RM で作ったメモリを `IMPORT_NVKMS_MEMORY` で GEM にし、dma-buf でほかの
+  プロセスへ渡す。受けたほうは `EXPORT_NVKMS_MEMORY` で RM のメモリにもどす。CPU からは BAR1 (WC) の mmap で見える。
+  `GET_DEV_INFO` の `mig_device` は、MIG でなければ 0 (ちがうと Vulkan は「この GPU は Wayland に出せない」と言う)
+- モニタの出口 (head) が crtc で、primary、overlay (いつも primary の上)、cursor の plane を 1 つずつ持つ。拡大と回転はない。
+  モードは NVKMS が EDID から決めたもの。番号は Linux の nvidia-drm ともちがう (Linux も作った順でかわる)
+- 描き終わりを待つもの: Vulkan の timeline は semaphore surface (64 ビットの数がならぶ GPU のメモリ)。`SEMSURF_FENCE_CREATE` は
+  「ある値になったら」を fence (sync_file か syncobj の点) に、`SEMSURF_FENCE_WAIT` は fence が終わったら値を進める。値の
+  知らせは RM の割り込みから来る。plane の IN_FENCE は、GPU が映す前に見る印 (display semaphore) にして、CPU は待たない
+- KAPI は眠るので、みな大きなロックを放して呼ぶ (kms.rs の `Kms` は眠れるロックが守る)。映し終わりの知らせと GEM の片づけは、
+  列のスレッド (`nvidia-drm` と `nvidia-fence`) で
+- モニタへ送った絵のたしかめ: `GET_CRTC_CRC32_V2` で、GPU が数えた CRC を 3 つ聞ける (test/nvidia-kms.c の show と watch)。
+  同じ絵なら Linux でも aikernel でも同じ数なので、モニタを見なくても「Linux と同じ絵」と言える。**1 つめだけでは足りない**:
+  1. plane を重ねた絵。モニタに真っ黒が出ていても、ここは正しいことがある (出口の倍率 `olutFpNormScale` を 0 で渡したとき)
+  2. 走査: 出口の表とディザのあとの、モニタへ出ていく絵。8 ビットで割り切れない色 (半分すけたところ) があると、ディザの模様で
+     フレームごとにかわる (4 つの模様のくり返しになるモニタも、毎回ちがうモニタもある)。くり返すものは、読むフレームを
+     ずらして全部集めると同じになる
+  3. 線の上の形。HDMI では音のデータでもかわる (Linux でも、音の装置を起こさなければ aikernel と同じ数)
+- `NvKmsKapiHeadModeSetConfig` は、0 で埋めただけでは「そのまま」にならないものがある: `olutFpNormScale` (0 は真っ黒) と
+  `colorFormat` (0 は RGB にきめること。おまかせは 3)
+- まだないものを RM が呼ぶと、名前を 1 度だけログに出して
   しくじる (`ABSENT`)
 - 起動の引数 `aios.nvidia=test` は、GPU なしで、4 つのスレッドでロックを、それから写し、列とタイマ、ファイルをたしかめ、RM と NVKMS を
   始めて終え、のこったメモリとスタックの深さを出す。QEMU の `-device edu` があれば、割り込みと DMA も。
   `nvidia.NVreg_RmMsg=:` で RM のログがみな出る (NVreg_ の名前は Linux の nvidia.ko と同じ)
 - たしかめ: AIOS_NVIDIA をつけて test/x86-boot.py と test/x86-vm.py (mmap とページを見せるところは test/nvidia-map.c が、
   `aios.nvidia=test` の置く `/dev/nvidia-test` と edu の BAR で)。GPU は、IOMMU のある機械で test/nvidia-gpu.sh (GPU を VM に渡して
-  nvidia-smi と、画面なしの Vulkan (test/nvidia-draw と vulkaninfo) を動かし、Linux の答えと比べ、200 回動かしてカーネルに何も残らないかを見る)
+  nvidia-smi と、画面なしの Vulkan (test/nvidia-draw と vulkaninfo) を動かし、Linux の答えと比べ、200 回動かしてカーネルに何も残らないかを
+  見る。モニタがつないであれば、test/nvidia-kms.c の絵と、aiwm の窓で回る vkcube の絵も、CRC で Linux と比べる)。
+  test/nvidia-shot.py は、いま出ている plane を重ねて PNG にする
 - NVIDIA の Vulkan は、画面を使わなくても EGL を始める。`libEGL.so.1` (libglvnd)、`libEGL_nvidia.so.0`、`libnvidia-eglcore` と
   `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` がないと、Linux でも `vkCreateInstance` が ERROR_INCOMPATIBLE_DRIVER (-9) になる
+- Vulkan の窓 (Wayland) には、`libwayland-client.so.0` と `libnvidia-allocator.so.1` もいる
 - Linux では、起動のときの画面 (UEFI の GOP) が GPU の上にあれば、NVKMS がそれを映しなおす (`nv_get_screen_info`)。aikernel は
-  まだ「ない」と答えるので、モニタは点かない。点いていないモニタには、眠って線を切る (見えなくなる) ものがある
+  まだ「ない」と答え、コンソールも映さないので、モニタは aiwm などが映すまで点かない。点いていないモニタには、眠って線を切る (見えなくなる) ものがある
 
 ### core と extra のつなぎかた
 

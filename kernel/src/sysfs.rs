@@ -652,6 +652,40 @@ fn of_modalias(h: &crate::pci::Host) -> String {
     s
 }
 
+/// 文字デバイスを下に置く装置: virtioN の N か、PCI の装置 (pci::devs の番号)
+#[derive(Clone, Copy, PartialEq)]
+pub enum Parent {
+    Virtio(usize),
+    #[cfg_attr(not(aios_nvidia), allow(dead_code))]
+    Pci(usize),
+}
+
+impl Parent {
+    /// /sys/devices からの道と、その段の数
+    fn path(self) -> Option<(String, usize)> {
+        match self {
+            Parent::Virtio(k) => virtio_path(k as u8),
+            Parent::Pci(i) => {
+                let p = crate::pci::path(i);
+                let n = p.split('/').count();
+                Some((p, n))
+            }
+        }
+    }
+
+    fn node(self) -> Node {
+        match self {
+            Parent::Virtio(k) => Node::Virtio(k as u8),
+            Parent::Pci(i) => Node::PciDev(i as u8),
+        }
+    }
+
+    /// この装置の下の CLASS の並び (はじめの文字デバイスの番号)
+    fn classes(self, l: &[ChrDev]) -> impl Iterator<Item = usize> {
+        (0..l.len()).filter(move |&j| l[j].parent == self && first_class_in(l, j))
+    }
+}
+
 /// ドライバが置く文字デバイス (Linux の device_create のうち、プログラムが読むところ)
 #[derive(Clone)]
 pub struct ChrDev {
@@ -665,8 +699,7 @@ pub struct ChrDev {
     pub devtype: &'static str,
     /// /sys/class の下の名前 (drm)
     pub class: &'static str,
-    /// その下に置く virtio の装置 (virtioN の N)
-    pub vdev: usize,
+    pub parent: Parent,
 }
 
 static CHRDEVS: crate::spinlock::SpinLock<Vec<ChrDev>> = crate::spinlock::SpinLock::new(Vec::new());
@@ -695,7 +728,7 @@ fn first_class(l: &[ChrDev], i: usize) -> bool {
 }
 
 fn first_class_in(l: &[ChrDev], i: usize) -> bool {
-    !l[..i].iter().any(|o| o.vdev == l[i].vdev && o.class == l[i].class)
+    !l[..i].iter().any(|o| o.parent == l[i].parent && o.class == l[i].class)
 }
 
 pub struct SysInode {
@@ -1407,11 +1440,11 @@ impl SysInode {
             Node::BusPciDrv(_) => Node::BusPciSub(0),
             Node::BusPciDrvFile(d, _) | Node::BusPciDrvLink(d, _) => Node::BusPciDrv(d),
             Node::PciDriver(i) => Node::PciDev(i),
-            Node::PlatClass(i) => Node::Virtio(l().get(i as usize).map_or(0, |d| d.vdev) as u8),
+            Node::PlatClass(i) => l().get(i as usize).map_or(Node::Virtio(0), |d| d.parent.node()),
             Node::Chr(i) => {
                 let l = l();
-                let c = l.get(i as usize).map(|d| (d.vdev, d.class));
-                Node::PlatClass((0..l.len()).find(|&j| first_class_in(&l, j) && Some((l[j].vdev, l[j].class)) == c).unwrap_or(0) as u8)
+                let c = l.get(i as usize).map(|d| (d.parent, d.class));
+                Node::PlatClass((0..l.len()).find(|&j| first_class_in(&l, j) && Some((l[j].parent, l[j].class)) == c).unwrap_or(0) as u8)
             }
             Node::ChrUevent(i) | Node::ChrDev(i) | Node::ChrDevice(i) | Node::ChrSubsys(i) => Node::Chr(i),
             Node::BusPci => Node::Bus,
@@ -1520,10 +1553,10 @@ impl SysInode {
             Node::DevCharLink(i) | Node::ChrDevice(i) | Node::ChrSubsys(i) | Node::ClassLink(i) => chrdev(i).ok()?,
             _ => return None,
         };
-        let (p, n) = virtio_path(d.vdev as u8)?;
+        let (p, n) = d.parent.path()?;
         Some(match self.node {
             // .../virtioN/CLASS/NAME/device は virtioN へ
-            Node::ChrDevice(_) => format!("../../../virtio{}", d.vdev),
+            Node::ChrDevice(_) => format!("../../../{}", p.rsplit('/').next()?),
             Node::ChrSubsys(_) => format!("{}class/{}", up(1 + n + 2), d.class),
             _ => format!("../../devices/{}/{}/{}", p, d.class, d.name),
         })
@@ -2183,6 +2216,11 @@ impl Inode for SysInode {
                         "msi_irqs" if crate::pci::msi_irqs(i as usize).is_some() => Node::PciMsi(i),
                         "driver" if crate::pci::driver(i as usize).is_some() => Node::PciDriver(i),
                         "nvme" if disk_nvme().is_some_and(|d| d.pci == i as usize) => Node::NvmeDir,
+                        _ if let l = chrdevs()
+                            && let Some(j) = Parent::Pci(i as usize).classes(&l).find(|&j| l[j].class == name) =>
+                        {
+                            Node::PlatClass(j as u8)
+                        }
                         _ if pci_virtio(i).is_some_and(|k| name == format!("virtio{}", k)) => Node::Virtio(pci_virtio(i).unwrap_or(0)),
                         _ if (0..13).any(|k| crate::pci::bar_file(d, k).is_some_and(|b| b.0 == name)) => {
                             Node::PciBar(i, (0..13).find(|&k| crate::pci::bar_file(d, k).is_some_and(|b| b.0 == name)).unwrap_or(0) as u8)
@@ -2241,7 +2279,7 @@ impl Inode for SysInode {
                     Some(f) => Node::VirtioFile(k, f as u8),
                     None => {
                         let l = chrdevs();
-                        let j = (0..l.len()).find(|&j| first_class_in(&l, j) && l[j].vdev == k as usize && l[j].class == name).ok_or(-ENOENT)?;
+                        let j = Parent::Virtio(k as usize).classes(&l).find(|&j| l[j].class == name).ok_or(-ENOENT)?;
                         Node::PlatClass(j as u8)
                     }
                 },
@@ -2249,7 +2287,7 @@ impl Inode for SysInode {
             Node::PlatClass(i) => {
                 let l = chrdevs();
                 let c = l.get(i as usize).ok_or(-ENOENT)?;
-                let j = l.iter().position(|d| d.vdev == c.vdev && d.class == c.class && d.name == name).ok_or(-ENOENT)?;
+                let j = l.iter().position(|d| d.parent == c.parent && d.class == c.class && d.name == name).ok_or(-ENOENT)?;
                 Node::Chr(j as u8)
             }
             Node::Bus if name == "virtio" => Node::BusVirtio,
@@ -2902,6 +2940,10 @@ impl Inode for SysInode {
                         for (n, c) in crate::sysusb::pci_children(i as usize) {
                             add(n, Node::Usb(c));
                         }
+                        let l = chrdevs();
+                        for j in Parent::Pci(i as usize).classes(&l) {
+                            add(l[j].class.into(), Node::PlatClass(j as u8));
+                        }
                         if d.below.is_some() {
                             add("pci_bus".into(), Node::PciBusDir(i));
                         }
@@ -2998,14 +3040,14 @@ impl Inode for SysInode {
                     add("input".into(), Node::VDir(k, 2));
                 }
                 let l = chrdevs();
-                for j in (0..l.len()).filter(|&j| first_class_in(&l, j) && l[j].vdev == k as usize) {
+                for j in Parent::Virtio(k as usize).classes(&l) {
                     add(l[j].class.into(), Node::PlatClass(j as u8));
                 }
             }
             Node::PlatClass(i) => {
                 let l = chrdevs();
                 if let Some(c) = l.get(i as usize).cloned() {
-                    for (j, d) in l.iter().enumerate().filter(|(_, d)| d.vdev == c.vdev && d.class == c.class) {
+                    for (j, d) in l.iter().enumerate().filter(|(_, d)| d.parent == c.parent && d.class == c.class) {
                         add(d.name.clone(), Node::Chr(j as u8));
                     }
                 }

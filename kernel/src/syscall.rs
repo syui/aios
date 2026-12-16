@@ -1906,23 +1906,19 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
                 crate::vm::zero_eof_tail(ino, off, len.saturating_add(0xfff) & !0xfff);
                 Backing::File { ino: ino.clone(), off, fend: usize::MAX, ver: crate::vm::file_ver(ino) }
             }
-            // 装置やソケット (画面、音の再生の口、TCP のソケット: file.rs の mmap_dev。Linux の f_op->mmap)。ほかは ENODEV
-            k => {
-                if let crate::file::Kind::Ops(o) = k
-                    && o.mmap_shared_only()
-                    && flags & MAP_SHARED == 0
-                {
+            // 装置やソケット (画面、音の再生の口、TCP のソケット: FileOps の mmap)。用意で眠ることがある (GPU のメモリ) ので、
+            // 開いたファイルを借りずに。ほかは ENODEV
+            crate::file::Kind::Ops(o) => {
+                let o = o.clone();
+                drop(f);
+                if o.mmap_shared_only() && flags & MAP_SHARED == 0 {
                     return Err(crate::why::inval());
                 }
                 // perf の MMAP の記録の名前 (Linux の d_path: anon_inode:[perf_event] など)
-                if let crate::file::Kind::Ops(o) = k {
-                    dev_name = Some(o.describe());
-                }
-                match crate::file::mmap_dev(k, &fr, off, len, prot) {
-                    Some(b) => b?,
-                    None => return Err(-ENODEV),
-                }
+                dev_name = Some(o.describe());
+                o.mmap(&fr, off, len, prot).unwrap_or(Err(-ENODEV))?
             }
+            _ => return Err(-ENODEV),
         }
     } else {
         if len == 0 || !matches!(kind, 1 | 2 | MAP_DROPPABLE) {

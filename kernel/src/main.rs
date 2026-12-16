@@ -41,6 +41,7 @@ mod security;
 mod debug;
 mod drm;
 mod syncobj;
+mod virtgpu;
 mod edid;
 mod crypto;
 mod dtb;
@@ -82,6 +83,8 @@ mod conntrack;
 mod ctnetlink;
 mod parts;
 mod nvme;
+#[cfg(aios_nvidia)]
+mod nvdrm;
 #[cfg(aios_nvidia)]
 mod nvidia;
 mod pci;

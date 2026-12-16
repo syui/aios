@@ -265,7 +265,10 @@ pub trait FileOps: core::any::Any {
     fn ioctl(&self, _req: u64, _arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
         None
     }
-    /// mmap (None は写せない: ENODEV)
+    /// mmap (Linux の f_op->mmap: syscall.rs の mmap から。眠ってもよい)。画面 (/dev/fb0) はフレームバッファのページを
+    /// そのまま、音の再生の口はリングバッファのページ、TCP のソケットはページのない写し (Linux の tcp_mmap: 書くもの、
+    /// 実行するものは EPERM。さわると SIGBUS。Linux は getsockopt の TCP_ZEROCOPY_RECEIVE で受けたものをここに入れる)。
+    /// 写せない種類は None (ENODEV)
     fn mmap(&self, _fr: &FileRef, _off: usize, _len: usize, _prot: u64) -> Option<Result<crate::vm::Backing, i64>> {
         None
     }
@@ -2558,17 +2561,6 @@ pub fn fast_getcwd(me: &proc::Proc, buf: usize, len: usize) -> Option<i64> {
 // [lockless]
 pub fn fast_close_badf(me: &proc::Proc, fd: u64) -> bool {
     me.files.as_ref().is_some_and(|files| files.private() && files.get().get(fd).is_none())
-}
-
-/// 装置やソケットの mmap (Linux の f_op->mmap: syscall.rs の mmap から)。画面 (/dev/fb0) はフレームバッファのページを
-/// そのまま、音の再生の口はリングバッファのページ、TCP のソケットはページのない写し (Linux の tcp_mmap: 書くもの、
-/// 実行するものは EPERM。さわると SIGBUS。Linux は getsockopt の TCP_ZEROCOPY_RECEIVE で受けたものをここに入れる)。
-/// 写せない種類は None (ENODEV)
-pub fn mmap_dev(kind: &Kind, fr: &FileRef, off: usize, len: usize, prot: u64) -> Option<Result<crate::vm::Backing, i64>> {
-    match kind {
-        Kind::Ops(o) => o.mmap(fr, off, len, prot),
-        _ => None,
-    }
 }
 
 /// 大きなロックなしのソケット (AF_UNIX) の read / write (syscall::fast。unix.rs の fast_rw)

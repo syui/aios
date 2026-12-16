@@ -348,16 +348,20 @@ Linux の UNMAP_KERNEL_AT_EL0 (trap.rs と memlayout.rs)。Meltdown に当たる
 ## GPU (DRM と virtio-gpu の 3D)
 
 Linux と同じ DRM (/dev/dri/card0 と /dev/dri/renderD128、major 226) で、virtio-gpu の 2D と virgl の 3D、KMS、atomic、
-カーソルの plane、PRIME、syncobj がある (kernel/src/drm.rs、kms.rs、edid.rs、syncobj.rs。extra)。Mesa (pkg/c/mesa:
+カーソルの plane、PRIME、syncobj がある (kernel/src/drm.rs、kms.rs、edid.rs、syncobj.rs と、GPU ごとのドライバの
+virtgpu.rs。extra。NVIDIA の GPU の nvdrm.rs は doc/kernel.md の「NVIDIA の GPU のドライバ」)。Mesa (pkg/c/mesa:
 `-Dgallium-drivers=llvmpipe,virgl`、`-Dgbm=enabled`) は、/dev/dri があれば virgl でホストの GPU に描かせ、なければ
 llvmpipe と lavapipe で CPU で描く。のこり (Vulkan の venus など) は doc/todo.json の gpu。
 
-- render の口 (drm.rs): 開くたびにコンテキストを作る。BO (GEM) はカーネルのページで、mmap はそのページをそのまま。3D のない
+- drm.rs (ファイル、ハンドル、PRIME、sync_file)、kms.rs (plane、crtc、connector とプロパティ、atomic)、syncobj.rs は、どの GPU でも
+  同じ。GPU ごとのもの (ioctl、plane がいくつで何を映せるか、どう映すか、どれだけ待つか) は `drm::Driver` と `kms::Driver`
+  の口の向こうで、virtgpu.rs か nvdrm.rs
+- render の口 (virtgpu.rs): 開くたびにコンテキストを作る。BO (GEM) はカーネルのページで、mmap はそのページをそのまま。3D のない
   virtio-gpu でも、Linux と同じく /dev/dri を置き、Linux の 2D のきまりで答える (Mesa の virgl はそこであきらめて llvmpipe で
   描く)。/sys は libdrm が読むところ (sysfs.rs の add_chrdev)
 - 命令はどれもホストが答えるまで待つ (描く命令には fence の印をつけるので、答えはホストが描き終えたとき)。だから sync_file は
   いつも「終わった」。長い SUBMIT_3D は大きなロックを放して待つ
-- KMS (kms.rs): Linux 6.18 の virtio_gpu と同じ番号の plane、crtc、connector、encoder、プロパティ。はじめは /dev/fb0 を
+- KMS (kms.rs と virtgpu.rs): Linux 6.18 の virtio_gpu と同じ番号の plane、crtc、connector、encoder、プロパティ。はじめは /dev/fb0 を
   映していて、card0 の最後のファイルを閉じると /dev/fb0 にもどす。master、flip のできごとも Linux と同じ。モード (edid.rs) は
   Linux の drm_edid.c と同じ順で EDID から作る (QEMU の EDID から同じ 26 こ)
 - atomic: DRM_CLIENT_CAP_ATOMIC を言ったファイルにだけ atomic のプロパティが見え、MODE_ATOMIC のたしかめとエラーの番号も
