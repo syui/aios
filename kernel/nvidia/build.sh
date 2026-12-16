@@ -62,7 +62,7 @@ if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null || true)" != "$COMMIT" ]; then
   [ "$(git -C "$src" rev-parse HEAD)" = "$COMMIT" ]
 fi
 # 直すところ (bar1-reuse.patch: BAR1 の写しをやめても残る表。番地が鍵なので、アロケータしだいでふえつづける。
-# semsurf-size.patch: semaphore surface の写した大きさを聞けるように)
+# semsurf-size.patch: semaphore surface の写した大きさを聞けるように。no-snoop.patch: GPU の DMA に、いつも CPU のキャッシュを見せる)
 for p in "$here"/*.patch; do
   git -C "$src" apply -R --check "$p" 2>/dev/null || git -C "$src" apply "$p"
 done

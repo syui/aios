@@ -1,0 +1,19 @@
+diff --git a/src/nvidia/src/kernel/platform/chipset/chipset_pcie.c b/src/nvidia/src/kernel/platform/chipset/chipset_pcie.c
+index af3779a..7e1c00c 100644
+--- a/src/nvidia/src/kernel/platform/chipset/chipset_pcie.c
++++ b/src/nvidia/src/kernel/platform/chipset/chipset_pcie.c
+@@ -1275,12 +1275,9 @@ clUpdatePcieConfig_IMPL(OBJGPU *pGpu, OBJCL *pCl)
+     objClLoadPcieVirtualConfigBits(pGpu);
+ 
+     //
+-    // Disable NOSNOOP bit for Passthrough.
++    // Disable NOSNOOP bit: aikernel maps all RAM write-back, so every DMA must snoop.
+     //
+-    if (IS_PASSTHRU(pGpu))
+-    {
+-        pCl->setProperty(pCl, PDB_PROP_CL_NOSNOOP_NOT_CAPABLE, NV_TRUE);
+-    }
++    pCl->setProperty(pCl, PDB_PROP_CL_NOSNOOP_NOT_CAPABLE, NV_TRUE);
+ 
+     objClBuildPcieAtomicsAllowList(pGpu, pCl);
+ 

@@ -87,6 +87,7 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
 | build.sh | NVIDIA のソースをコミットで決めて取ってきて (このリポジトリには置かない)、clang で建て、つなぎとあわせて build/nvidia/nvidia.o に |
 | bar1-reuse.patch | NVIDIA のソースで直すところ。BAR1 の写しをやめても、その種類の空の表が残る。鍵が番地なので、同じ番地をすぐ使いまわさないアロケータでは、Vulkan のプログラムを 1 回動かすごとに 1 KB ほどふえる |
 | semsurf-size.patch | NVIDIA のソースで直すところ。semaphore surface をどれだけ写したかを聞けるように (ioctl の `index` を、写した大きさとくらべる) |
+| no-snoop.patch | NVIDIA のソースで直すところ。RM は PCIe の No Snoop を自分で入れなおす (VM に渡された GPU のときだけは切る)。いつも切らせる |
 | os.c、kms.c | RM と NVKMS が OS に求める関数。NVIDIA のヘッダーでコンパイルするので、型がちがえば建たない |
 | drm.c と src/nvdrm.rs | /dev/dri (Linux の nvidia-drm)。NVKMS の、カーネルの中の人むけの口 (KAPI) を呼ぶ C のつなぎと、drm.rs と kms.rs (doc/hw.md) の NVIDIA のドライバ |
 | none.c | ない機能の関数 (仮想マシン、NVLink、Tegra など) の決まった答え |
@@ -105,7 +106,8 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
   (スピンロックを放したとき、回って待つとき) でだけ、たまっているものを受ける (`window`)。GPU の割り込み (MSI) は大きなロックを
   持って RM の上の半分 (`rm_isr`) を呼び、あとの半分は列のスレッドで
 - IOMMU は使わず、物理の番地がそのままバスの番地。RAM はどれもふつうに (WB で) 写し、PCIe の No Snoop を切って、GPU の DMA が
-  いつも CPU のキャッシュを見るようにする (RM が「キャッシュしない」と言うものも)
+  いつも CPU のキャッシュを見るようにする (RM が「キャッシュしない」と言うものも)。VM に渡した GPU では、IOMMU がいつも見せる
+  ので、切れていなくても分からない。実機で、入ったままなら RM がメモリのためしでしくじる (RmInitAdapter の 0x25:0x40)
 - `/dev/nvidia*` の mmap は、すぐ前の ioctl が決めたもの。写しがあるあいだ、RM が返してもページは空かない。RM が読むだけと
   決めたものは mprotect でも書けない。閉じたあとの片づけは `nvidia-close` のスレッドで、次に開く人はそれを待つ。
   片づけのあいだの tgid と euid は、開いた人のもの (RM は、client を作った人でなければ写しを外させない)

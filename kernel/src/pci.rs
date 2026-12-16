@@ -924,10 +924,12 @@ impl Dev {
 
     /// DMA で CPU のキャッシュを見ないこと (No Snoop) をやめさせる (PCIe の Device Control のビット 11)。RAM はどこもふつうに
     /// (WB で) 写しているので、装置にはいつもキャッシュを見てもらう
-    pub fn always_snoop(&self) {
-        if let Some(p) = self.pcie_cap() {
-            wr16(self.cfg, p + 8, rd16(self.cfg, p + 8) & !(1 << 11));
-        }
+    /// もう切れていたなら false
+    pub fn always_snoop(&self) -> bool {
+        let Some(p) = self.pcie_cap() else { return false };
+        let v = rd16(self.cfg, p + 8);
+        wr16(self.cfg, p + 8, v & !(1 << 11));
+        v & 1 << 11 != 0
     }
 
     #[cfg(aios_nvidia)]

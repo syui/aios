@@ -1214,6 +1214,9 @@ extern "C" fn start_thread() -> ! {
             let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
             if bad.is_empty() {
                 crate::pci::bind(i, "nvidia");
+                if d.always_snoop() {
+                    println!("nvidia: {} turned No Snoop back on", d.name());
+                }
                 let texts = [0, 1, 2].map(|what| proc_text(what, minor));
                 locked(|| add_nodes(minor, d, texts));
                 crate::nvdrm::start(i, d);
