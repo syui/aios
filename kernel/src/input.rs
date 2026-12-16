@@ -283,6 +283,12 @@ fn deliver(d: &mut Input, vals: &[(u16, u16, i32)]) {
             c.pass(event_bytes(ns, t, code, v));
         }
     }
+    // 画面のコンソールにも (Linux の input の handler の kbd)
+    if grab.is_none() {
+        for &(_, code, v) in vals.iter().filter(|e| e.0 == 1) {
+            crate::kbd::key(code, v);
+        }
+    }
 }
 
 /// 装置 n のイベントを 1 つ、SYN_REPORT を待つ列に足す (Linux の input_event_dispose: SYN_REPORT で、ほかのものが

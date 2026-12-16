@@ -68,6 +68,7 @@ mod fasync;
 mod tlsf;
 mod initrd;
 mod kalloc;
+mod kbd;
 mod blkcg;
 mod memcg;
 mod prof;

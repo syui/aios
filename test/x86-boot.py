@@ -6,7 +6,8 @@
 #   uefi  ESP に aiboot (BOOTX64.EFI) と /Image を置いて、EDK2 から (mtools が要る。ファームウェアは AIOS_EFI_CODE か下の CODES)。
 #         initrd には、AMD のどの CPU にも当たる、にせのマイクロコード (本物の CPU は署名のないものをことわるし、KVM は書きこみを
 #         すてる)。CPU は、TCG なら Zen 3 のふり、どちらもハイパーバイザーの印なし
-#         画面 (QEMU の VGA) にもシリアルと同じ字が出るか (kernel/src/fbcon.rs) も、画面を撮って font.txt で読みもどして見る
+#         画面 (QEMU の VGA) にもシリアルと同じ字が出るか (kernel/src/fbcon.rs) も、画面を撮って font.txt で読みもどして見る。
+#         SH のとなりに modprobe (user/) があれば、USB のキーボードで打った字がコンソールに届くか (kernel/src/kbd.rs) も
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
 #   AIOS_NVIDIA (kernel/nvidia/build.sh の nvidia.o) があれば、それを入れたカーネルで、RM の始めと終わりもたしかめる (GPU はなくてよい。装置は QEMU の edu)。
@@ -44,6 +45,11 @@ def build(sh):
         os.makedirs(os.path.join(root, d))
     shutil.copy(sh, os.path.join(root, "bin", "sh"))
     os.chmod(os.path.join(root, "bin", "sh"), 0o755)
+    mod = os.path.join(os.path.dirname(os.path.abspath(sh)), "modprobe")
+    if os.path.exists(mod):
+        shutil.copy(mod, os.path.join(root, "bin"))
+        os.makedirs(os.path.join(root, "usr", "lib", "modules"))
+        open(os.path.join(root, "usr", "lib", "modules", "usbhid.ko"), "w").write("aios-module usbhid\n")
     env = dict(os.environ, AIOS_INITRD=root, CARGO_TARGET_DIR=os.path.join(out, "target"))
     subprocess.run([os.path.join(top, "bin", "kernel-x86.sh")], env=env, check=True)
     return os.path.join(out, "target", "x86_64-unknown-none", "release", "aios")
@@ -137,6 +143,26 @@ def screen(mon):
     return "\n".join(lines) + "\n"
 
 
+def keyboard(mon, until, length):
+    """QEMU の USB のキーボードで打つ: Shift、記号、Backspace、Ctrl (行を捨てる)、矢印 (1 つ前の行)"""
+    keys = [("e c h o spc shift-k b d shift-minus 1 2 shift-equal 3 x backspace ret", "Kbd_12+3"),
+            ("e c h o spc n o ctrl-u e c h o spc shift-4 shift-9 shift-9 6 shift-8 7 shift-0 shift-0 ret", "42"),
+            ("up up ret", "Kbd_12+3")]
+    bad = 0
+    for k, want in keys:
+        at = length()
+        for c in k.split():
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(mon)
+            s.sendall(("sendkey %s 20\n" % c).encode())
+            time.sleep(0.1)
+            s.close()
+        ok = until(b"\n" + want.encode() + b"\n", 10, at)
+        print("%s uefi: the USB keyboard types: %s" % ("ok" if ok else "FAIL", want))
+        bad += not ok
+    return bad
+
+
 def check(name, args):
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     smp = os.environ.get("AIOS_SMP", "4")
@@ -147,7 +173,7 @@ def check(name, args):
     mon = None
     if name == "uefi":
         mon = os.path.join(tempfile.mkdtemp(), "mon")
-        args = args + ["-vga", "std", "-monitor", "unix:%s,server,nowait" % mon]
+        args = args + ["-vga", "std", "-monitor", "unix:%s,server,nowait" % mon, "-device", "qemu-xhci", "-device", "usb-kbd"]
     p = subprocess.Popen(qemu + args + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = b""
 
@@ -185,6 +211,11 @@ def check(name, args):
             if not ok:
                 print("   no: %s\n%s" % (miss, text.replace("\x00", "~")))
             bad += not ok
+            if os.path.exists(os.path.join(out, "root", "bin", "modprobe")):
+                p.stdin.write(b"modprobe usbhid; echo loaded\r")
+                p.stdin.flush()
+                until(b"\nloaded\n", 10, 0)
+                bad += keyboard(mon, until, lambda: len(buf))
         if name == "uefi":
             # Intel には、渡すものがない
             line = re.search(r"^microcode: .*$", buf.decode(errors="replace"), re.M)
