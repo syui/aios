@@ -19,6 +19,52 @@ x86_64 の aios が、`ap` で Arch Linux の置き場から取るパッケー�
 Arch からでないもの: base、aikernel、aiboot、coreutils、sudo-rs、ca-certificates、aiwm、aiterm、aifont、nvidia (版を合わせる
 だけの小さいもの) と airse。Arch の filesystem、sh、bash は base が持つ (provides) ので取らない。
 
+## arm とくらべる
+
+同じもの (base aikernel aiboot aiwm) を入れたとき:
+
+| | aarch64 | x86_64 |
+| --- | ---: | ---: |
+| パッケージ | 20 | 62 |
+| そのうち Arch から | 0 | 53 |
+| 落とす大きさ | 25 MB | 66 MB |
+
+x86_64 が多いわけは 2 つ。どちらも土台には要らない:
+
+- aarch64 の C の道具 (pkg/c) は、要るライブラリを中に入れた静的な 1 つのファイル (curl が使うのは ca-certificates だけ)。Arch は
+  共有ライブラリに分けるので、tar 1 つに icu まで、sudo でない pam や、使わない krb5 と その 8 つもつく
+- glibc が要るのは、NVIDIA のライブラリとゲームだけ。x86_64 の土台を作りはじめるときに、どうせ glibc が入るからと、C の道具も
+  Arch のものにした
+
+## 移す計画
+
+Arch から取るものを、NVIDIA とゲームに本当に要るものだけにする。数は、そのだんが終わったときに Arch から取るもの (落とす大きさ):
+
+| だん | すること | 土台 | + nvidia | + airse |
+| --- | --- | ---: | ---: | ---: |
+| いま | | 53 (60 MB) | 96 (488 MB) | 101 (491 MB) |
+| A | C の道具を x86_64 でも自分で作る | **0** | 44 (449 MB) | |
+| B | mesa を入れない | 0 | 31 (387 MB) | |
+| C | airse の、ログインの窓 (CEF) のものを決める | 0 | 31 | 下の C |
+
+- **A. 土台を Arch から離す** (はじめにする。ほかのどれも待たない)
+  1. pkg/c/zig.sh と pkg/rust/cross.sh の musl_zig の、aarch64-linux-musl と書いてあるところを CARCH で決める
+  2. sed diffutils gzip less gawk ncurses procps-ng zsh libarchive curl openssh と、Rust の grep findutils ripgrep を x86_64 でも
+     作る。PKGBUILD で変えるのは、どれも 2〜4 行 (arch、--host、できたものの場所)
+  3. base の x86_64 だけの depends (glibc、iana-etc) を外して nvidia に移す。/etc/services などは base が持つ
+  4. 名前がぶつかるもの: 自分の ncurses には libncursesw.so がないので、Arch の libedit (llvm-libs → mesa) が動かない。B と
+     いっしょに片づくまで、自分の ncurses は共有ライブラリも持つか、名前を変える
+  5. たしかめ: なにも入っていない USB に base aikernel aiboot aiwm だけを入れて起こし、glibc がなくても ssh、ap、aiwm が動く
+- **B. NVIDIA のまわりを減らす**: mesa がなくても動く (GPU は NVIDIA のものだけ)。要るのは mesa の中の libgbm.so.1 だけなので、
+  nvidia のパッケージが libgbm を持って `provides=mesa` にする。13 減り、いちばん大きい llvm-libs (43 MB) がなくなる。nvidia-utils (354 MB) は
+  小さくできない (NVIDIA が作って配っているもので、分けて配れるかは使用許諾を見てから)
+- **C. airse**: ログインの窓は CEF (Chromium) で、glib、pango、cairo、at-spi2 など 26 のライブラリを使う。いまの airse のパッケージは
+  それを depends に書いていない (手で置いたものが USB に残っていて、気づかなかった)。公開の前に書く。書くと Arch から 32 増える
+  (16 MB)。そのあとで、ログインを aish か ブラウザでできるようにして、CEF を外す
+- しないこと: glibc を自分で作ること (NVIDIA のライブラリと版を合わせる手間だけが増える)
+
+順番は A → B → C。A だけで、GPU を使わない PC や VM は Arch なしになり、arm と同じ 20 になる。進みは doc/todo.json の `arch-free`。
+
 ## 目につくところ
 
 - nvidia-utils が、落とす大きさの 72% (354 MB)
