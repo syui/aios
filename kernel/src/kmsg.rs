@@ -45,6 +45,27 @@ pub fn push(s: &str) {
     }
 }
 
+/// いままでのものを (消えていないぶん)、行の頭の時間なしで 1 バイトずつ f に (画面を出しはじめるとき: fbcon.rs)
+pub fn replay(mut f: impl FnMut(u8)) {
+    let r = RING.lock();
+    // 2: 時間の中、1: "] " の空き、0: 中身
+    let mut head = 2;
+    for at in r.head.saturating_sub(SIZE)..r.head {
+        let b = r.buf[at % SIZE];
+        match (head, b) {
+            (0, _) => {
+                f(b);
+                if b == b'\n' {
+                    head = 2;
+                }
+            }
+            (2, b']') => head = 1,
+            (1, _) => head = 0,
+            _ => {}
+        }
+    }
+}
+
 /// "[    12.345678] " を書いて長さを返す (format! はヒープを使うので、ここでは使わない)
 fn fmt_time(out: &mut [u8; 32], ns: u64) -> usize {
     let (sec, us) = (ns / 1_000_000_000, ns / 1000 % 1_000_000);

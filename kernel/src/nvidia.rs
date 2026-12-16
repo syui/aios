@@ -615,6 +615,13 @@ extern "C" fn aios_nv_file(path: *const c_char, p: &mut *const u8, len: &mut u32
     }
 }
 
+/// ファームウェアの画面 (fbcon.rs が字を出しているもの): 物理の番地 (0 ならない) と、幅、高さ、1 行のバイト
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_screen(base: &mut u64, whp: &mut [u32; 3]) {
+    let s = crate::efi::screen();
+    (*base, *whp) = (s.base, [s.w, s.h, s.stride * 4]);
+}
+
 fn read_file(path: &str) -> Result<(Blob, usize), i64> {
     let (_, ino) = crate::vfs::lookup("", path, true)?;
     let len = ino.meta().size as usize;

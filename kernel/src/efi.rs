@@ -30,6 +30,7 @@ const BS_GET_MEMORY_MAP: usize = 0x38;
 const BS_ALLOCATE_POOL: usize = 0x40;
 const BS_HANDLE_PROTOCOL: usize = 0x98;
 const BS_EXIT_BOOT_SERVICES: usize = 0xe8;
+const BS_LOCATE_HANDLE_BUFFER: usize = 0x138;
 const BS_LOCATE_PROTOCOL: usize = 0x140;
 const ALLOCATE_ADDRESS: usize = 2;
 const LOADER_DATA: usize = 2;
@@ -109,6 +110,70 @@ unsafe fn save_seed(bs: usize, st: usize) {
         if get(rng, 0, 32, buf.add(1) as usize) == EFI_SUCCESS {
             core::ptr::write_volatile(buf, 32);
             say(st, b"aios: 32 random bytes from EFI_RNG_PROTOCOL\n");
+        }
+    }
+}
+
+/// EFI_GRAPHICS_OUTPUT_PROTOCOL (9042a9de-23dc-4a38-96fb-7aded080516a) と EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL
+/// (387477c2-69c7-11d2-8e39-00a0c969723b)
+const GOP_GUID: [u8; 16] = [0xde, 0xa9, 0x42, 0x90, 0xdc, 0x23, 0x38, 0x4a, 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a];
+const TEXT_GUID: [u8; 16] = [0xc2, 0x77, 0x74, 0x38, 0xc7, 0x69, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b];
+
+/// ファームウェアが映している画面 (main.rs が fbcon.rs に渡す)
+#[unsafe(link_section = ".data")]
+static SCREEN: crate::cell::Early<crate::fbcon::Screen> = crate::cell::Early::new(crate::fbcon::Screen { base: 0, w: 0, h: 0, stride: 0, mask: [0; 3] });
+
+pub fn screen() -> &'static crate::fbcon::Screen {
+    SCREEN.get()
+}
+
+/// 映している画面を覚える (Linux の libstub の setup_gop): GOP のあるもののうち、じかに書けるもの。文字の画面 (ConOut) の
+/// あるものを先に
+unsafe fn save_screen(bs: usize) {
+    unsafe {
+        let locate: Fn5 = core::mem::transmute(rd64(bs + BS_LOCATE_HANDLE_BUFFER));
+        let handle: extern "efiapi" fn(usize, usize, usize) -> Status = core::mem::transmute(rd64(bs + BS_HANDLE_PROTOCOL));
+        let (mut n, mut handles) = (0usize, 0usize);
+        // ByProtocol
+        if locate(2, GOP_GUID.as_ptr() as usize, 0, &mut n as *mut usize as usize, &mut handles as *mut usize as usize) != EFI_SUCCESS {
+            return;
+        }
+        let out = SCREEN.get_mut();
+        for i in 0..n {
+            let h = rd64(handles + i * 8);
+            let (mut gop, mut text) = (0usize, 0usize);
+            if handle(h, GOP_GUID.as_ptr() as usize, &mut gop as *mut usize as usize) != EFI_SUCCESS || gop == 0 {
+                continue;
+            }
+            // Mode: 番号の数、番号、Info、Info の大きさ、FrameBufferBase
+            let mode = rd64(gop + 0x18);
+            let info = if mode == 0 { 0 } else { rd64(mode + 8) };
+            if info == 0 {
+                continue;
+            }
+            let at = |o: usize| read_volatile((info + o) as *const u32);
+            // 点の形: 0 は R G B の順のバイト、1 は B G R、2 はビットで、3 はじかには書けない
+            let mask = match at(12) {
+                0 => [0xff, 0xff00, 0xff_0000],
+                1 => [0xff_0000, 0xff00, 0xff],
+                2 => [at(16), at(20), at(24)],
+                _ => continue,
+            };
+            // 4 バイトの点だけ (ビットで書いてあれば、使うビットのいちばん上で分かる)
+            if at(12) == 2 && (mask[0] | mask[1] | mask[2] | at(28)) >> 24 == 0 {
+                continue;
+            }
+            let s = crate::fbcon::Screen { base: rd64(mode + 0x18) as u64, w: at(4), h: at(8), stride: at(32), mask };
+            if s.base == 0 || s.base % 4 != 0 || s.w == 0 || s.h == 0 || s.stride < s.w || s.stride > 1 << 16 || s.h > 1 << 16 {
+                continue;
+            }
+            let shown = handle(h, TEXT_GUID.as_ptr() as usize, &mut text as *mut usize as usize) == EFI_SUCCESS;
+            if out.base == 0 || shown {
+                *out = s;
+                if shown {
+                    return;
+                }
+            }
         }
     }
 }
@@ -458,6 +523,7 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
         let dtb_size = if dtb == 0 { 0 } else { u32::from_be(read_volatile((dtb + 4) as *const u32)) as usize };
         save_options(image, bs, st);
         save_seed(bs, st);
+        save_screen(bs);
         save_runtime(st);
 
         // 2. メモリマップ (RAM の先頭を探すのと、ExitBootServices の key に使う)

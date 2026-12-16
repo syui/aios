@@ -15,7 +15,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 93 ファイル、extra 91 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
+type ごとに並べたもの。いまは core 94 ファイル、extra 93 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
 
 ### test/kernel-json.py が見ること
 
@@ -63,6 +63,8 @@ x86_64 のきまり:
 - ほかの CPU の TLB を消す命令がないので、割り込みで頼む (`smpboot::shootdown`)。カーネルは割り込みを止めて走り、ユーザーのページは
   物理メモリの写しのほうで触るので、カーネルの中にいる CPU は待たない: ユーザーへ戻る前に自分で消す (trap.rs の `trap_ret`)。
   待つのはユーザーで走っている CPU だけ。外したページ表のページは、みなが消し終わるまで返さない (`retire_table`)
+- シリアルの口のない PC では、UEFI のファームウェアの画面 (GOP) に println とコンソールの字を出す (fbcon.rs。x86_64 は 2 MiB のページの
+  PAT で WC に写す)。GPU のドライバ (nvidia-drm、virtio_gpu) が画面を持つまで
 - PCI の BAR はファームウェアのものを残す (`arch::PCI_KEEP`。Linux の x86 と同じ)
 - 書くのは root のあるディスクだけ、NVMe は言われなければ起こさない (aios.disks=。doc/hw.md)
 - たしかめ: `python3 test/x86-boot.py SH` (PVH と UEFI の両方で sh を動かす) と、

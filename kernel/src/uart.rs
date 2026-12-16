@@ -1,4 +1,5 @@
 // コンソールのシリアル。レジスタは arch の serial.rs (aarch64 は PL011、x86_64 は 16550)
+// シリアルの口がなくてもよい (ふつうの PC)。画面にも出す (fbcon.rs)
 //
 // コンソールへの write はここの輪 (TX) にためて、送信の割り込みで少しずつ出す。
 // 1 文字ごとの MMIO は仮想化だと 10 µs ほどかかるので、送り終わるまで待つと write 1 回で
@@ -71,6 +72,7 @@ pub fn intr_fast() -> bool {
 
 /// 輪に足して、はいるぶんだけ出しはじめる。空きより多ければ余りは捨てる (tx_room で確かめてから)
 pub fn tx_push(b: &[u8]) {
+    crate::fbcon::write(b, false);
     if !hw::present() {
         return;
     }
@@ -156,6 +158,7 @@ pub static LOCK: SpinLock<()> = SpinLock::new(());
 impl fmt::Write for Uart {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         crate::kmsg::push(s);
+        crate::fbcon::write(s.as_bytes(), true);
         // 先に輪のぶんを出してから (順番を守る)
         if let Some(mut r) = TX.try_lock() {
             r.flush();

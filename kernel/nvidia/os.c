@@ -687,11 +687,21 @@ void NV_API_CALL nv_put_firmware(const void *h)
     aios_nv_put_file((void *)h);
 }
 
-// ファームウェアが GPU のメモリに置いた画面 (RM はそこをよける)。aikernel は GOP の画面に何も出さないので、ないと答える
+// ファームウェアが GPU のメモリに置いた画面 (kernel/src/fbcon.rs が字を出している)。RM は、モードを決めるまでそこをよける
 void NV_API_CALL nv_get_screen_info(nv_state_t *nv, NvU64 *pa, NvU32 *w, NvU32 *h, NvU32 *depth, NvU32 *pitch, NvU64 *size)
 {
-    *pa = *size = 0;
-    *w = *h = *depth = *pitch = 0;
+    aios_u64 base = 0;
+    aios_u32 g[3] = { 0 };
+    aios_nv_screen(&base, g);
+    // ほかの GPU の画面なら、この GPU にはない
+    if (!nv->fb || base < nv->fb->cpu_address || base - nv->fb->cpu_address >= nv->fb->size)
+        base = g[0] = g[1] = g[2] = 0;
+    *pa = base;
+    *w = g[0];
+    *h = g[1];
+    *pitch = g[2];
+    *depth = base ? 32 : 0;
+    *size = (NvU64)g[1] * g[2];
 }
 
 void NV_API_CALL nv_get_updated_emu_seg(NvU32 *start, NvU32 *end)

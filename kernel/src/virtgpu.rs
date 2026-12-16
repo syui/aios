@@ -191,6 +191,7 @@ fn alloc_bo(dev: &'static Device, size: usize, dumb: bool, create: impl FnOnce(u
 /// /dev/dri を置く (gpu.rs が virtio-gpu を見つけたとき)。/sys の card0 と renderD128 は、その virtio の装置 (vdev:
 /// virtioN の N) の下の drm/
 pub fn init(g: &gpu::Gpu) {
+    crate::fbcon::off("virtio_gpu");
     let dev = crate::drm::add(Box::new(Virtio { vdev: g.vdev }), |dev| modeset_init(dev, g));
     println!("drm: /dev/dri/card{} and renderD{} (virtio_gpu: {})", dev.index, 128 + dev.index, if g.virgl { "virgl" } else { "2D" });
 }

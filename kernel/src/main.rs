@@ -21,6 +21,7 @@ mod oom;
 mod bcm2835_rng;
 #[macro_use]
 mod uart;
+mod fbcon;
 mod arch;
 mod acpi;
 mod aml;
@@ -156,6 +157,7 @@ pub extern "C" fn kmain() -> ! {
     // UEFI から起動したなら、そのコマンドライン (EFI スタブの efi.rs が覚えたもの) を DTB の bootargs より先に
     dtb::set_cmdline(arch::boot::cmdline(efi::cmdline()));
     uart::early_init();
+    fbcon::init(efi::screen());
     println!();
     println!("aios {} ({})", env!("AIOS_RELEASE"), core::str::from_utf8(arch::abi::MACHINE).unwrap_or("?"));
     println!("hello from {}", arch::level());
@@ -185,6 +187,7 @@ pub extern "C" fn kmain() -> ! {
         // UEFI のランタイムサービスの RAM はよけて (Linux の efi_init と memblock)
         efi::reserve_runtime();
     }
+    fbcon::init(efi::screen());
     let early = kalloc::init(heap::boot_extra());
     heap::init(early);
     // 大きなロックなしの stat の表の大きさを RAM から (ほかの CPU とユーザーの前に)

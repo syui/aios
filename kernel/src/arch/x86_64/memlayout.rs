@@ -22,6 +22,8 @@ pub const DEV_PDS: usize = 4;
 const ATTR_RAM: u64 = 1 << 63 | 0x1e3;
 /// 装置: さらに PCD | PWT (PAT の 3 番: UC)
 const ATTR_DEVICE: u64 = ATTR_RAM | 0x18;
+/// 画面: 2 MiB の項目の PAT (ビット 12) で 4 番 (WC: 続けた書きこみをまとめる)
+const ATTR_SCREEN: u64 = ATTR_RAM | 1 << 12;
 
 unsafe extern "C" {
     static boot_image_pa: u64;
@@ -128,6 +130,15 @@ static DEV_USED: AtomicUsize = AtomicUsize::new(0);
 /// 装置の [pa, pa + len) を写して、その仮想アドレスを返す (Linux の ioremap)。2 MiB ずつ、キャッシュしない。写してあれば
 /// 使いまわす。起動のとき (ほかの CPU の前) に呼ぶ
 pub fn map_device(pa: usize, len: usize) -> Option<usize> {
+    map_as(pa, len, ATTR_DEVICE)
+}
+
+/// 画面 (fbcon.rs) を、書きこみをまとめる形で
+pub fn map_screen(pa: usize, len: usize) -> Option<usize> {
+    map_as(pa, len, ATTR_SCREEN)
+}
+
+fn map_as(pa: usize, len: usize, attr: u64) -> Option<usize> {
     let end = pa.checked_add(len)?;
     if len == 0 || end > 1 << 46 {
         return None;
@@ -135,7 +146,7 @@ pub fn map_device(pa: usize, len: usize) -> Option<usize> {
     let first = pa & !(MIB2 - 1);
     let n = (end - first).div_ceil(MIB2);
     let pd = unsafe { &mut *(&raw mut boot_pd_dev) };
-    let want = |k: usize| (first + k * MIB2) as u64 | ATTR_DEVICE;
+    let want = |k: usize| (first + k * MIB2) as u64 | attr;
     let used = DEV_USED.load(Ordering::Relaxed);
     let slot = match (0..(used + 1).saturating_sub(n)).find(|&s| (0..n).all(|k| pd[s + k] == want(k))) {
         Some(s) => s,

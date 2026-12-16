@@ -4,6 +4,7 @@
 #     cd user && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu --bin aish
 #   pvh   QEMU の -kernel に ELF をわたす (32 ビットの入口)
 #   uefi  ESP に aiboot (BOOTX64.EFI) と /Image を置いて、EDK2 から (mtools が要る。ファームウェアは AIOS_EFI_CODE か下の CODES)
+#         画面 (QEMU の VGA) にもシリアルと同じ字が出るか (kernel/src/fbcon.rs) も、画面を撮って font.txt で読みもどして見る
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
 #   AIOS_NVIDIA (kernel/nvidia/build.sh の nvidia.o) があれば、それを入れたカーネルで、RM の始めと終わりもたしかめる (GPU はなくてよい。装置は QEMU の edu)。
@@ -11,9 +12,11 @@
 import os
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -73,12 +76,57 @@ def esp(elf):
     return img
 
 
+def font():
+    """kernel/src/font.txt の字: 16 バイト -> 文字"""
+    glyphs, at = {}, None
+    for l in open(os.path.join(top, "kernel", "src", "font.txt")).read().split("\n"):
+        if l.startswith("= "):
+            ch, row = l[2:].rsplit(" ", 1)
+            at = glyphs[ch] = [0] * 16
+            row = int(row)
+        elif at and row < 16:
+            at[row] = sum(0x80 >> i for i, c in enumerate(l) if c == "#")
+            row += 1
+    return {bytes(v): k for k, v in glyphs.items()} | {bytes(16): " "}
+
+
+def screen(mon):
+    """QEMU の画面を撮って、字に読みもどす"""
+    ppm = os.path.join(out, "screen.ppm")
+    if os.path.exists(ppm):
+        os.remove(ppm)
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(mon)
+    s.sendall(("screendump %s\n" % ppm).encode())
+    end = time.time() + 10
+    while time.time() < end and not (os.path.exists(ppm) and os.path.getsize(ppm) > 20):
+        time.sleep(0.1)
+    time.sleep(0.5)
+    s.close()
+    d = open(ppm, "rb").read()
+    _, w, h, _ = d.split(None, 4)[:4]
+    w, h = int(w), int(h)
+    px = d[len(d) - w * h * 3:]
+    glyphs, lines = font(), []
+    for y in range(0, h - 15, 16):
+        l = ""
+        for x in range(0, w - 7, 8):
+            g = bytes(sum(0x80 >> k for k in range(8) if max(px[((y + r) * w + x + k) * 3:][:3]) > 100) for r in range(16))
+            l += glyphs.get(g) or glyphs.get(bytes(b ^ 0xff for b in g), "\x00")
+        lines.append(l.rstrip())
+    return "\n".join(lines) + "\n"
+
+
 def check(name, args):
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     smp = os.environ.get("AIOS_SMP", "4")
     qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", os.environ.get("AIOS_CPU", "host" if accel == "kvm" else "max"), "-smp", smp, "-m", os.environ.get("AIOS_MEM", "2G"), "-nographic", "-no-reboot"]
     if NVIDIA:
         args = args + ["-device", "edu"]
+    mon = None
+    if name == "uefi":
+        mon = os.path.join(tempfile.mkdtemp(), "mon")
+        args = args + ["-vga", "std", "-monitor", "unix:%s,server,nowait" % mon]
     p = subprocess.Popen(qemu + args + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = b""
 
@@ -107,6 +155,14 @@ def check(name, args):
             p.stdin.flush()
             ok = until(b"\n" + want.encode() + b"\n", 15, at)
             print("%s %s: %s" % ("ok" if ok else "FAIL", name, cmd))
+            bad += not ok
+        if mon:
+            text = screen(mon)
+            miss = [w for w in ["smp: %s cpus" % smp, "init: /bin/sh"] + [w for _, w in STEPS] if "\n%s\n" % w not in text]
+            ok = not miss and "\x00" not in text
+            print("%s %s: the same text on the screen" % ("ok" if ok else "FAIL", name))
+            if not ok:
+                print("   no: %s\n%s" % (miss, text.replace("\x00", "~")))
             bad += not ok
         ok = smp == "1" or b"smp: %s cpus\n" % smp.encode() in buf
         print("%s %s: %s cpus" % ("ok" if ok else "FAIL", name, smp))

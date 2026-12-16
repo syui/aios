@@ -146,6 +146,11 @@ pub fn map_device(pa: usize, len: usize) -> Option<usize> {
     }
 }
 
+/// 画面 (fbcon.rs)。装置と同じ形で (RAM を決めるまでは写せない)
+pub fn map_screen(pa: usize, len: usize) -> Option<usize> {
+    map_device(pa, len)
+}
+
 /// カーネルのスタックの写し (Linux の VMAP_STACK): TTBR1 の L1 の KSTACK_L1 番め (1 GiB) に、32 KiB ごとに 16 KiB の
 /// スタックを 4 KiB のページで写し、あいだの 16 KiB は写さない (ガード)。スタックは 32 KiB にそろうので、中の sp は
 /// 14 ビットめが 0、下へあふれてガードに入ると 1 (trap.rs のベクタが見る)。0 番めのガードは 1 つ前の L1 (装置の置き場の

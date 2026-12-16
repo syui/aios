@@ -264,6 +264,7 @@ pub fn start(i: usize, p: &crate::pci::Dev) {
         seen: AtomicBool::new(false),
     }));
     let dev = locked(|| {
+        crate::fbcon::off("nvidia-drm");
         let dev = crate::drm::add(Box::new(Driver(nv)), |dev| nv.modeset_init(dev, &shown));
         nv.dev.set(Some(dev));
         home.set(Some(nv));
