@@ -123,7 +123,7 @@ def kernel():
     if os.environ.get("AIOS_KERNEL"):
         return os.environ["AIOS_KERNEL"]
     env = dict(os.environ, AIOS_INITRD="none", CARGO_TARGET_DIR=os.path.join(out, "target"))
-    subprocess.run(["cargo", "build", "--release", "--target", "x86_64-unknown-none"], cwd=top, env=env, check=True)
+    subprocess.run([os.path.join(top, "bin", "kernel-x86.sh")], env=env, check=True)
     return os.path.join(out, "target", "x86_64-unknown-none", "release", "aios")
 
 

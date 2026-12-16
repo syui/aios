@@ -2,7 +2,7 @@
 //
 // systemd-boot と同じ書き方の設定を ESP から読んで、カーネル (EFI スタブつきの Image) を起動する。
 //   /loader/loader.conf         default PATTERN (* が使える), timeout N (秒、menu-force で待ちつづける)
-//   /loader/entries/*.conf      title, version, sort-key, machine-id, linux PATH, options ... (何行でも)
+//   /loader/entries/*.conf      title, version, sort-key, machine-id, linux PATH, initrd PATH、options ... (何行でも)
 //   /loader/acpi/*.aml          ACPI の表 (SSDT など) を名前の順にファームウェアの表に足す (EFI_ACPI_TABLE_PROTOCOL。
 //                               DSDT は FADT のさすものをとりかえる)
 // 並べかたと既定は systemd-boot と同じ: 残りが 0 の entry はうしろ、sort-key のあるものが前 (sort-key、machine-id、
@@ -16,6 +16,8 @@
 // (数字で選ぶ、Enter で既定、ほかのキーで数えるのを止める)。
 // カーネルは LoadImage でメモリから読み込み、options を LoadOptions (UTF-16) に入れて StartImage する。
 // aios のカーネルはここからコマンドラインを受けとる (kernel/src/efi.rs)。Linux の EFI スタブも同じ。
+// initrd はつないで、Linux の EFI スタブのきまり (LINUX_EFI_INITRD_MEDIA_GUID の EFI_LOAD_FILE2_PROTOCOL) でわたす。aios の
+// カーネルは、x86_64 の CPU のマイクロコード (Arch の amd-ucode.img) だけに使う
 #![no_std]
 #![no_main]
 
@@ -32,6 +34,8 @@ type Status = usize;
 const SUCCESS: Status = 0;
 const LOAD_ERROR: Status = (1 << 63) | 1;
 const NOT_FOUND: Status = (1 << 63) | 14;
+const INVALID_PARAMETER: Status = (1 << 63) | 2;
+const BUFFER_TOO_SMALL: Status = (1 << 63) | 5;
 const LOADER_DATA: usize = 2;
 
 // EFI_SYSTEM_TABLE
@@ -44,6 +48,7 @@ const ST_TABLES: usize = 0x70;
 const BS_ALLOCATE_PAGES: usize = 0x28;
 const BS_ALLOCATE_POOL: usize = 0x40;
 const BS_FREE_POOL: usize = 0x48;
+const BS_INSTALL_PROTOCOL: usize = 0x80;
 const BS_HANDLE_PROTOCOL: usize = 0x98;
 const BS_LOAD_IMAGE: usize = 0xc8;
 const BS_START_IMAGE: usize = 0xd0;
@@ -76,6 +81,12 @@ const SIMPLE_FS_GUID: [u8; 16] = [0x22, 0x5b, 0x4e, 0x96, 0x59, 0x64, 0xd2, 0x11
 const ACPI_TABLE_GUID: [u8; 16] = [0xdd, 0x6b, 0xe0, 0xff, 0x07, 0x61, 0xa6, 0x46, 0x7b, 0xb2, 0x5a, 0x9c, 0x7e, 0xc5, 0x27, 0x5c];
 /// 8868e871-e4f1-11d3-bc22-0080c73c8881 (EFI_ACPI_20_TABLE_GUID: 設定の表の RSDP)
 const ACPI20_GUID: [u8; 16] = [0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81];
+/// 09576e91-6d3f-11d2-8e39-00a0c969723b (EFI_DEVICE_PATH_PROTOCOL)
+const DEVICE_PATH_GUID: [u8; 16] = [0x91, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b];
+/// 4006c0c1-fcb3-403e-996d-4a6c8724e06d (EFI_LOAD_FILE2_PROTOCOL)
+const LOAD_FILE2_GUID: [u8; 16] = [0xc1, 0xc0, 0x06, 0x40, 0xb3, 0xfc, 0x3e, 0x40, 0x99, 0x6d, 0x4a, 0x6c, 0x87, 0x24, 0xe0, 0x6d];
+/// Linux の LINUX_EFI_INITRD_MEDIA_GUID (5568e427-68fc-4f3d-ac74-ca555231cc68) の装置のパスと、その終わり
+static INITRD_PATH: [u8; 24] = [4, 3, 20, 0, 0x27, 0xe4, 0x68, 0x55, 0xfc, 0x68, 0x3d, 0x4f, 0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68, 0x7f, 0xff, 4, 0];
 /// EfiACPIReclaimMemory
 const ACPI_RECLAIM: usize = 9;
 
@@ -267,6 +278,7 @@ struct Entry {
     id: String,
     title: String,
     linux: String,
+    initrd: Vec<String>,
     options: String,
     sort_key: String,
     machine_id: String,
@@ -311,6 +323,7 @@ fn parse_entry(file: &str, text: &str) -> Option<Entry> {
         id,
         title: String::new(),
         linux: String::new(),
+        initrd: Vec::new(),
         options: String::new(),
         sort_key: String::new(),
         machine_id: String::new(),
@@ -336,7 +349,7 @@ fn parse_entry(file: &str, text: &str) -> Option<Entry> {
                 }
                 e.options.push_str(v);
             }
-            "initrd" => say("aiboot: initrd is not supported, ignored\n"),
+            "initrd" => e.initrd.push(v.into()),
             _ => {}
         }
     }
@@ -591,9 +604,55 @@ fn replace_dsdt(t: &[u8]) -> Option<usize> {
     Some(pa)
 }
 
-/// カーネルを読み込んで、options を渡して起動する (戻ってきたら失敗)
-fn boot(image: usize, root: &File, path: &str, options: &str) -> Status {
+/// いまの entry の initrd をつないだもの (load_file がカーネルにわたす)
+static mut INITRD: Vec<u8> = Vec::new();
+/// EFI_LOAD_FILE2_PROTOCOL: LoadFile だけの表
+static LOAD_FILE2: extern "efiapi" fn(usize, usize, u8, *mut usize, *mut u8) -> Status = load_file;
+
+extern "efiapi" fn load_file(_this: usize, _path: usize, _policy: u8, size: *mut usize, buf: *mut u8) -> Status {
+    let data = unsafe { &*&raw const INITRD };
+    if size.is_null() {
+        return INVALID_PARAMETER;
+    }
+    if data.is_empty() {
+        return NOT_FOUND;
+    }
+    let room = unsafe { size.replace(data.len()) };
+    if buf.is_null() || room < data.len() {
+        return BUFFER_TOO_SMALL;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len()) };
+    SUCCESS
+}
+
+/// initrd を読んでつなぎ (4 バイトにそろえる)、カーネルが聞けるようにする。読めないものがあれば、その名前
+fn initrd<'a>(root: &File, paths: &'a [String]) -> Result<(), &'a str> {
+    static mut HANDLE: usize = 0;
+    let data = unsafe { &mut *&raw mut INITRD };
+    data.clear();
+    for p in paths {
+        data.extend(root.open(p).and_then(|f| f.read_all()).ok_or(p.as_str())?);
+        data.resize(data.len().next_multiple_of(4), 0);
+    }
+    let h = &raw mut HANDLE;
+    if !data.is_empty() && unsafe { *h } == 0 {
+        // InstallProtocolInterface (EFI_NATIVE_INTERFACE は 0)。1 度つければ、つぎの entry でも同じものが答える
+        for (guid, at) in [(&DEVICE_PATH_GUID, &raw const INITRD_PATH as usize), (&LOAD_FILE2_GUID, &raw const LOAD_FILE2 as usize)] {
+            if efi!(bs(), BS_INSTALL_PROTOCOL, (*mut usize, *const u8, usize, usize), h, guid.as_ptr(), 0, at) != SUCCESS {
+                say("aiboot: cannot offer the initrd\n");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// カーネルを読み込んで、options と initrd を渡して起動する (戻ってきたら失敗)
+fn boot(image: usize, root: &File, path: &str, initrds: &[String], options: &str) -> Status {
     say(&alloc::format!("aiboot: {} {}\n", path, options));
+    if let Err(p) = initrd(root, initrds) {
+        say(&alloc::format!("aiboot: cannot read {}\n", p));
+        return NOT_FOUND;
+    }
     let Some(data) = root.open(path).and_then(|f| f.read_all()) else {
         say(&alloc::format!("aiboot: cannot read {}\n", path));
         return NOT_FOUND;
@@ -665,7 +724,7 @@ extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
     entries.sort_by(compare);
     if entries.is_empty() {
         say("aiboot: no entries in /loader/entries, booting /Image\n");
-        return boot(image, &root, "/Image", "");
+        return boot(image, &root, "/Image", &[], "");
     }
     let default = default.to_ascii_lowercase();
     let def = if default.is_empty() { 0 } else { entries.iter().position(|e| is_default(&default, e)).unwrap_or(0) };
@@ -679,9 +738,9 @@ extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
         let e = &mut entries[pick];
         bump(&root, e);
         if why.is_empty() {
-            boot(image, &root, &e.linux, &e.options);
+            boot(image, &root, &e.linux, &e.initrd, &e.options);
         } else {
-            boot(image, &root, &e.linux, alloc::format!("{} aios.fallback_why={}", e.options, why).trim_start());
+            boot(image, &root, &e.linux, &e.initrd, alloc::format!("{} aios.fallback_why={}", e.options, why).trim_start());
         }
         // ここに来たら、いまの項目は読めなかった (boot はうまくいけば戻らない)
         if e.tries.is_some() {

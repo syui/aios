@@ -1,5 +1,5 @@
-// CPU のぜい弱性 (kernel/src/arch/aarch64/cpuvuln.rs): /sys/devices/system/cpu/vulnerabilities/* の中身と、prctl の
-// PR_GET/SET_SPECULATION_CTRL (PR_SPEC_STORE_BYPASS)、/proc/self/status の Speculation_Store_Bypass、PSTATE.SSBS
+// CPU のぜい弱性 (kernel/src/arch/*/cpuvuln.rs): /sys/devices/system/cpu/vulnerabilities/* の中身と、prctl の
+// PR_GET/SET_SPECULATION_CTRL (PR_SPEC_STORE_BYPASS と、x86 の PR_SPEC_INDIRECT_BRANCH)、/proc/self/status の Speculation*、PSTATE.SSBS
 // (CPU に SSBS があれば MRS で読む)。答えは出すだけ (CPU によってちがう): 同じ QEMU の CPU (cortex-a72 や max) の
 // Linux と出力をくらべる。root でなくてよい
 //   aios の中で: zig cc -target aarch64-linux-musl -O2 -static -o cpuvuln test/cpuvuln.c; ./cpuvuln
@@ -61,11 +61,22 @@ static void status(const char *what) {
 
 // PSTATE.SSBS (EL0 から MRS で読める。SSBS のない CPU では読まない)
 static long ssbs(void) {
-    if (!(getauxval(AT_HWCAP) & HWCAP_SSBS))
-        return -1;
-    unsigned long v;
-    __asm__ volatile("mrs %0, s3_3_c4_c2_6" : "=r"(v));
-    return (v >> 12) & 1;
+#ifdef __aarch64__
+    if (getauxval(AT_HWCAP) & HWCAP_SSBS) {
+        unsigned long v;
+        __asm__ volatile("mrs %0, s3_3_c4_c2_6" : "=r"(v));
+        return (v >> 12) & 1;
+    }
+#endif
+    return -1;
+}
+
+// 間接の分岐の予測 (x86。arm64 はみな ENODEV)
+static void indirect(const char *what, unsigned long ctrl) {
+    if (ctrl)
+        printf("indirect set %s %ld\n", what, r(prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, ctrl, 0, 0)));
+    printf("indirect %s: get %ld\n", what, r(prctl(PR_GET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, 0, 0, 0)));
+    status(what);
 }
 
 static void show(const char *what) {
@@ -85,6 +96,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--after-exec")) {
         show("after exec");
         status("after exec");
+        indirect("after exec", 0);
         return 0;
     }
     // ファイルの一覧と中身
@@ -166,5 +178,24 @@ int main(int argc, char **argv) {
         _exit(0);
     }
     waitpid(c, NULL, 0);
+    // 間接の分岐
+    indirect("enable", PR_SPEC_ENABLE);
+    indirect("noexec", PR_SPEC_DISABLE_NOEXEC);
+    indirect("bad", 3);
+    indirect("disable", PR_SPEC_DISABLE);
+    fflush(stdout);
+    c = fork();
+    if (c == 0) {
+        // 止めたのは exec でものこる
+        execl("/proc/self/exe", argv[0], "--after-exec", (char *)NULL);
+        _exit(1);
+    }
+    waitpid(c, NULL, 0);
+    indirect("enable again", PR_SPEC_ENABLE);
+    indirect("force", PR_SPEC_FORCE_DISABLE);
+    indirect("force then enable", PR_SPEC_ENABLE);
+    indirect("force then disable", PR_SPEC_DISABLE);
+    printf("set l1d %ld\n", r(prctl(PR_SET_SPECULATION_CTRL, 2, PR_SPEC_ENABLE, 0, 0)));
+    printf("get unknown %ld set unknown %ld\n", r(prctl(PR_GET_SPECULATION_CTRL, 3, 0, 0, 0)), r(prctl(PR_SET_SPECULATION_CTRL, 3, PR_SPEC_ENABLE, 0, 0)));
     return 0;
 }

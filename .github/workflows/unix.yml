@@ -62,12 +62,18 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add x86_64-unknown-none x86_64-unknown-uefi x86_64-unknown-linux-gnu
+          # カーネルは core ごと建てる (bin/kernel-x86.sh)
+          rustup component add rust-src
 
       - name: Boot test
         # PVH (QEMU の -kernel) と UEFI (aiboot) で、aish をシェルに
         run: |
           (cd user && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu --bin aish)
           AIOS_ACCEL=kvm python3 test/x86-boot.py user/target/x86_64-unknown-linux-gnu/release/aish
+
+      - name: Branch thunks
+        # どの ret と間接の分岐も、ぜい弱性の手当てを通るか
+        run: python3 test/x86-thunk.py build/x86-boot/target/x86_64-unknown-none/release/aios
 
       - name: VM test
         run: |

@@ -27,10 +27,27 @@ SECTIONS
 
     .text : AT(ADDR(.text) - KTEXT) {
         KEEP(*(.text.boot))
+        /* Zen 3 と 4 の Safe RET (cpuvuln.rs): untrain と safe は、2、8、14、20 ビットめだけがちがう番地に。あいだには
+           ライブラリのコードを (1 MiB に入る) */
+        . = KTEXT + 0x202000;
+        KEEP(*(.rethunk.untrain))
+        *libcore-*.rlib:(.text .text.*)
+        *liballoc-*.rlib:(.text .text.*)
+        *libsmoltcp-*.rlib:(.text .text.*)
+        *libcompiler_builtins-*.rlib:(.text .text.*)
+        . = srso_alias_untrain_ret | 0x104104;
+        KEEP(*(.rethunk.safe))
         *(.text .text.*)
     } :text
     .note.pvh : AT(ADDR(.note.pvh) - KTEXT) { KEEP(*(.note.pvh)) } :text :note
-    .rodata : AT(ADDR(.rodata) - KTEXT) ALIGN(4096) { *(.rodata .rodata.*) } :text
+    .rodata : AT(ADDR(.rodata) - KTEXT) ALIGN(4096) {
+        *(.rodata .rodata.*)
+        /* 手当てで書きかえるところ (cpuvuln.rs の patch) */
+        . = ALIGN(8);
+        _patch_start = .;
+        KEEP(*(.patch))
+        _patch_end = .;
+    } :text
     .data : AT(ADDR(.data) - KTEXT) ALIGN(4096) {
         _sdata = .;
         *(.data .data.*)

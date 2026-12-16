@@ -15,7 +15,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 94 ファイル、extra 94 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
+type ごとに並べたもの。いまは core 95 ファイル、extra 94 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
 
 ### test/kernel-json.py が見ること
 
@@ -36,7 +36,8 @@ type ごとに並べたもの。いまは core 94 ファイル、extra 94 ファ
 
 CPU の種類で変わるものは `kernel/src/arch/<種類>/` に置き、ほかのファイルは同じ名前で呼ぶ (Linux の arch/ と同じ考え)。
 aarch64 と、x86_64 (16 CPU、64 GiB まで。C のテストと sysdiff が通る。のこりは doc/todo.json の `x86`)。どの CPU のものをビルドするかは
-`cargo build --target` (既定は aarch64-unknown-none-softfloat、x86_64 は x86_64-unknown-none)。
+`cargo build --target` (既定は aarch64-unknown-none-softfloat、x86_64 は x86_64-unknown-none)。x86_64 は、分岐のぜい弱性の
+手当てつきの `bin/kernel-x86.sh` で建てる (core ごと。rust-src が要る)。
 
 | ファイル | 中身 |
 |---|---|
@@ -47,6 +48,7 @@ aarch64 と、x86_64 (16 CPU、64 GiB まで。C のテストと sysdiff が通�
 | legacy | 古いシステムコール (open、stat、fork、poll など) を新しいものに。aarch64 にはない |
 | serial、rtc、power | シリアルのレジスタ (PL011、16550)、時計 (PL031、CMOS)、電源 (PSCI、ACPI の S5) |
 | cpuvuln、hwdebug、pmu | ぜい弱性の手当て、ハードウェアのブレークポイント、性能の数え |
+| microcode (x86_64) | CPU のマイクロコードをあたらしくする |
 | fw (aarch64)、tables (x86_64) | DTB と ACPI の表の、その CPU だけのところ (GIC と PSCI、IOAPIC と FADT) |
 
 よく使う名前 (`crate::trap`、`crate::irq`、`crate::memlayout` など) は main.rs が `arch` から出す。TrapFrame は
@@ -67,6 +69,8 @@ x86_64 のきまり:
   PAT で WC に写す)。GPU のドライバ (nvidia-drm、virtio_gpu) が画面を持つまで
 - PCI の BAR はファームウェアのものを残す (`arch::PCI_KEEP`。Linux の x86 と同じ)
 - 書くのは root のあるディスクだけ、NVMe は言われなければ起こさない (aios.disks=。doc/hw.md)
+- アセンブリにも裸の `ret` と、レジスタやメモリからの `jmp`、`call` を書かない: `jmp __x86_return_thunk` と、r11 に入れて
+  `__x86_indirect_thunk_r11` (ぜい弱性の手当て: doc/hw.md)。`python3 test/x86-thunk.py ELF` がカーネルぜんぶを見る
 - たしかめ: `python3 test/x86-boot.py SH` (PVH と UEFI の両方で sh を動かす) と、
   `python3 test/x86-vm.py build` (x86_64 の Linux で) と `run` (test/*.c と sysdiff。sysdiff の答えは CPU の種類によらない)。
   /dev/kvm があれば KVM で。CI の unix.yml の x86_64 も同じものを動かす
@@ -89,7 +93,7 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
 | aios.h と src/nvidia.rs | つなぎが aikernel に求める少しの口 (ロック、メモリと写し、仕事の列、タイマ、割り込み、ファイル、時計、PCI) と、/dev/nvidia* |
 | src/arch/x86_64/vmap.rs | あとから写して外せる番地の窓 (4 GiB)。WC の写しと、ばらばらのページをつづけて見せるのに。外したところは、64 MiB か 1024 か所たまるごとに、全部の CPU の TLB を消してまた使う |
 
-- 入れるのは頼んだときだけ: `kernel/nvidia/build.sh` のあと、`AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o` をつけてビルドする
+- 入れるのは頼んだときだけ: `kernel/nvidia/build.sh` のあと、`AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o` をつけて `bin/kernel-x86.sh`
   (cfg の `aios_nvidia`)。つけなければ、カーネルは何も変わらない
 - GPU があれば、起動のときに `nvidia` のスレッドが始める (1.6 秒。ほとんどは GSP の起動)。だれも開いていなくても止めない。
   `aios.nvidia=off` なら触らない。ファームウェアは、ルートの `/lib/firmware/nvidia/620.85.02/` の `gsp_*.bin` と `ucodes_*.bin`

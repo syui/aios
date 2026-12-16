@@ -191,6 +191,8 @@ extern "C" fn ap_main() -> ! {
     let cpu = AP_CPU.load(Ordering::SeqCst);
     super::trap::init_cpu(cpu);
     super::cpu::init();
+    super::microcode::load(false);
+    super::cpuvuln::init_cpu();
     if has_leaf(7) && cpuid(7, 0)[1] & 1 << 1 != 0 {
         let want = TSC_ADJUST.load(Ordering::Relaxed);
         if rdmsr(MSR_TSC_ADJUST) != want {

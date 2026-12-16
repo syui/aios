@@ -3,14 +3,15 @@
 // UEFI はこの Image を好きな場所に読み込み、恒等写像の MMU を入れたまま efi_entry を呼ぶ。
 // カーネルは RAM の先頭 + 0x80000 で動く作りなので (boot.rs)、
 //   1. 設定テーブルから DTB を探し、LoadOptions (systemd-boot の options や UEFI シェルの引数) を
-//      カーネルのコマンドラインとして覚える。EFI_RNG_PROTOCOL があれば乱数を 32 バイトもらっておく (rand のもと)
+//      カーネルのコマンドラインとして覚える。EFI_RNG_PROTOCOL があれば乱数を 32 バイトもらっておく (rand のもと)。
+//      ブートローダーの initrd は、x86_64 の CPU のマイクロコードだけに使う (arch の efientry.rs)
 //   2. メモリマップから RAM の先頭を探し、RAM の先頭 + 0x80000 を AllocatePages で押さえる
 //   3. ExitBootServices。そのときのメモリマップから、あとも使えるランタイムサービスの領域 (EFI_MEMORY_RUNTIME) を
 //      覚えておく (efirt.rs が呼ぶ。kalloc はそこを使わない)
 //   4. そこへ自分を写し、キャッシュを掃き出し、MMU とキャッシュを切って primary へ (x0 = DTB)
 // ここはリンクした場所 (上位アドレス) ではないところで動くので、PC 相対でしか
 // 読み書きしない (パニックしない。static は adrp で PC 相対に指されるので、写す前の自分に書ける)。
-use crate::arch::efientry::{efi_enter, place};
+use crate::arch::efientry::{self, efi_enter, place};
 use core::ptr::read_volatile;
 
 type Status = usize;
@@ -29,6 +30,8 @@ const BS_ALLOCATE_PAGES: usize = 0x28;
 const BS_GET_MEMORY_MAP: usize = 0x38;
 const BS_ALLOCATE_POOL: usize = 0x40;
 const BS_HANDLE_PROTOCOL: usize = 0x98;
+const BS_FREE_POOL: usize = 0x48;
+const BS_LOCATE_DEVICE_PATH: usize = 0xb8;
 const BS_EXIT_BOOT_SERVICES: usize = 0xe8;
 const BS_LOCATE_HANDLE_BUFFER: usize = 0x138;
 const BS_LOCATE_PROTOCOL: usize = 0x140;
@@ -84,6 +87,39 @@ unsafe fn save_options(image: usize, bs: usize, st: usize) {
         if n > 0 {
             say(st, b"aios: command line from LoadOptions\n");
         }
+    }
+}
+
+/// EFI_LOAD_FILE2_PROTOCOL (4006c0c1-fcb3-403e-996d-4a6c8724e06d)
+const LOAD_FILE2_GUID: [u8; 16] = [0xc1, 0xc0, 0x06, 0x40, 0xb3, 0xfc, 0x3e, 0x40, 0x99, 0x6d, 0x4a, 0x6c, 0x87, 0x24, 0xe0, 0x6d];
+/// initrd をくれる装置のパス (Linux の LINUX_EFI_INITRD_MEDIA_GUID、5568e427-68fc-4f3d-ac74-ca555231cc68) と、その終わり
+const INITRD_PATH: [u8; 24] = [4, 3, 20, 0, 0x27, 0xe4, 0x68, 0x55, 0xfc, 0x68, 0x3d, 0x4f, 0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68, 0x7f, 0xff, 4, 0];
+
+/// ブートローダーの initrd を読んで、arch にわたす (Linux の efi_load_initrd_dev_path)。読むあいだだけのもの
+unsafe fn read_initrd(bs: usize) {
+    unsafe {
+        let (mut path, mut handle, mut lf, mut size, mut buf) = (INITRD_PATH.as_ptr() as usize, 0usize, 0usize, 0usize, 0usize);
+        let locate: extern "efiapi" fn(usize, usize, usize) -> Status = core::mem::transmute(rd64(bs + BS_LOCATE_DEVICE_PATH));
+        let protocol: extern "efiapi" fn(usize, usize, usize) -> Status = core::mem::transmute(rd64(bs + BS_HANDLE_PROTOCOL));
+        let guid = LOAD_FILE2_GUID.as_ptr() as usize;
+        if locate(guid, &mut path as *mut usize as usize, &mut handle as *mut usize as usize) != EFI_SUCCESS
+            || protocol(handle, guid, &mut lf as *mut usize as usize) != EFI_SUCCESS
+            || lf == 0
+        {
+            return;
+        }
+        let load: Fn5 = core::mem::transmute(rd64(lf));
+        // はじめは大きさだけ (EFI_BUFFER_TOO_SMALL)
+        load(lf, path, 0, &mut size as *mut usize as usize, 0);
+        let pool: extern "efiapi" fn(usize, usize, usize) -> Status = core::mem::transmute(rd64(bs + BS_ALLOCATE_POOL));
+        if size == 0 || pool(LOADER_DATA, size, &mut buf as *mut usize as usize) != EFI_SUCCESS {
+            return;
+        }
+        if load(lf, path, 0, &mut size as *mut usize as usize, buf) == EFI_SUCCESS {
+            efientry::initrd(core::slice::from_raw_parts(buf as *const u8, size));
+        }
+        let free: extern "efiapi" fn(usize) -> Status = core::mem::transmute(rd64(bs + BS_FREE_POOL));
+        free(buf);
     }
 }
 
@@ -523,6 +559,9 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
         let dtb_size = if dtb == 0 { 0 } else { u32::from_be(read_volatile((dtb + 4) as *const u32)) as usize };
         save_options(image, bs, st);
         save_seed(bs, st);
+        if efientry::INITRD {
+            read_initrd(bs);
+        }
         save_screen(bs);
         save_runtime(st);
 

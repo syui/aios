@@ -14,7 +14,7 @@ got_add:
     add     [rcx], rax
     add     rcx, 8
     jmp     1b
-2:  ret
+2:  jmp     __x86_return_thunk
 
 .global efi_entry
 efi_entry:
@@ -37,7 +37,7 @@ efi_entry:
     pop     rsi
     pop     rdi
     pop     rbp
-    ret
+    jmp     __x86_return_thunk
 
 // efi_enter(dest, src, size, dtb, dtb_size): 写して、boot.rs の primary64 へ (DTB は使わない)。走るのは写すもとのまま
 .global efi_enter
@@ -60,9 +60,8 @@ efi_enter:
     mov     rsi, r12
     jmp     primary64
 
-// efi_rt_call(f, a0, a1, a2, a3, a4): f(a0..a4) を呼ぶ
-.global efi_rt_call
-efi_rt_call:
+// rt_call(f, a0, a1, a2, a3, a4): f(a0..a4) を呼ぶ (ファームウェアも ret で戻る。呼ぶあいだは IBRS: cpuvuln.rs)
+rt_call:
     push    rbp
     mov     rbp, rsp
     sub     rsp, 48
@@ -72,11 +71,18 @@ efi_rt_call:
     mov     r9, r8
     mov     r8, rcx
     mov     rcx, rsi
-    call    rax
+    mov     r11, rax
+    call    __x86_indirect_thunk_r11
     leave
-    ret
+    jmp     __x86_return_thunk
 "#
 );
+
+/// ブートローダーの initrd を読むか: CPU のマイクロコードに (microcode.rs)
+pub const INITRD: bool = true;
+pub fn initrd(b: &[u8]) {
+    super::microcode::from_initrd(b);
+}
 
 /// カーネルを置くところ: 4 GiB より下の空き (EfiConventionalMemory) の、2 MiB にそろえたいちばん低いところ。下の 1 MiB は
 /// よける。読み込まれたところは 4 KiB にしかそろっていないので、いつも写す
@@ -95,5 +101,13 @@ pub fn place(_base: usize, _ram: usize, size: usize, n: usize, desc: impl Fn(usi
 
 unsafe extern "C" {
     pub fn efi_enter(dest: usize, src: usize, size: usize, dtb: usize, dtb_size: usize) -> !;
-    pub fn efi_rt_call(f: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize;
+    fn rt_call(f: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize;
+}
+
+/// ランタイムサービス f を呼ぶ (efirt.rs)
+pub unsafe fn efi_rt_call(f: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize {
+    super::cpuvuln::firmware(true);
+    let r = unsafe { rt_call(f, a0, a1, a2, a3, a4) };
+    super::cpuvuln::firmware(false);
+    r
 }

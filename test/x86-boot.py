@@ -3,13 +3,16 @@
 #   SH は静的な x86_64 のシェル (initramfs の /bin/sh にする)。aios のものなら、x86_64 の Linux で
 #     cd user && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu --bin aish
 #   pvh   QEMU の -kernel に ELF をわたす (32 ビットの入口)
-#   uefi  ESP に aiboot (BOOTX64.EFI) と /Image を置いて、EDK2 から (mtools が要る。ファームウェアは AIOS_EFI_CODE か下の CODES)
+#   uefi  ESP に aiboot (BOOTX64.EFI) と /Image を置いて、EDK2 から (mtools が要る。ファームウェアは AIOS_EFI_CODE か下の CODES)。
+#         initrd には、AMD のどの CPU にも当たる、にせのマイクロコード (本物の CPU は署名のないものをことわるし、KVM は書きこみを
+#         すてる)。CPU は、TCG なら Zen 3 のふり、どちらもハイパーバイザーの印なし
 #         画面 (QEMU の VGA) にもシリアルと同じ字が出るか (kernel/src/fbcon.rs) も、画面を撮って font.txt で読みもどして見る
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
 #   AIOS_NVIDIA (kernel/nvidia/build.sh の nvidia.o) があれば、それを入れたカーネルで、RM の始めと終わりもたしかめる (GPU はなくてよい。装置は QEMU の edu)。
 #   しくじった数を終了コードで
 import os
+import re
 import select
 import shutil
 import socket
@@ -42,7 +45,7 @@ def build(sh):
     shutil.copy(sh, os.path.join(root, "bin", "sh"))
     os.chmod(os.path.join(root, "bin", "sh"), 0o755)
     env = dict(os.environ, AIOS_INITRD=root, CARGO_TARGET_DIR=os.path.join(out, "target"))
-    subprocess.run(["cargo", "build", "--release", "--target", "x86_64-unknown-none"], cwd=top, env=env, check=True)
+    subprocess.run([os.path.join(top, "bin", "kernel-x86.sh")], env=env, check=True)
     return os.path.join(out, "target", "x86_64-unknown-none", "release", "aios")
 
 
@@ -59,12 +62,28 @@ def image(elf, to):
     open(to, "wb").write(buf)
 
 
+def microcode(to):
+    """にせの amd-ucode.img: cpio の中の AuthenticAMD.bin に、family 0x17、0x19、0x1a のどの model と stepping の版も 1 つずつ"""
+    d = b"DMA\0" + struct.pack("<II", 0, 16) + bytes(16)
+    for i in range(3 << 12):
+        rev = (8, 10, 11)[i >> 12] << 24 | (i >> 8 & 15) << 20 | (i >> 4 & 15) << 12 | (i & 15) << 8 | 0xfe
+        d += struct.pack("<II", 1, 64) + struct.pack("<II", 0x20261216, rev) + bytes(56)
+    f = b""
+    for name, data in (("kernel", b""), ("kernel/x86/microcode/AuthenticAMD.bin", d), ("TRAILER!!!", b"")):
+        n = name.encode() + b"\0"
+        f += b"070701" + b"".join(b"%08x" % v for v in (0, 0o100644, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(n), 0)) + n
+        f += bytes(-len(f) % 4) + data
+        f += bytes(-len(f) % 4)
+    open(to, "wb").write(bytes(512) + f)
+
+
 def esp(elf):
     boot = os.path.join(top, "boot")
     subprocess.run(["cargo", "build", "--release", "--target", "x86_64-unknown-uefi"], cwd=boot, env=dict(os.environ, CARGO_TARGET_DIR=os.path.join(out, "target")), check=True)
-    img, kernel, conf = (os.path.join(out, n) for n in ("esp.img", "Image", "aios.conf"))
+    img, kernel, ucode, conf = (os.path.join(out, n) for n in ("esp.img", "Image", "ucode.img", "aios.conf"))
     image(elf, kernel)
-    open(conf, "w").write("title aios\nlinux /Image\noptions %s\n" % ARGS)
+    microcode(ucode)
+    open(conf, "w").write("title aios\nlinux /Image\ninitrd /ucode.img\noptions %s\n" % ARGS)
     with open(img, "wb") as f:
         f.truncate(96 << 20)
     run = lambda *a: subprocess.run([a[0], "-i", img, *a[1:]], check=True)
@@ -72,6 +91,7 @@ def esp(elf):
     run("mmd", "::/EFI", "::/EFI/BOOT", "::/loader", "::/loader/entries")
     run("mcopy", os.path.join(out, "target", "x86_64-unknown-uefi", "release", "aiboot.efi"), "::/EFI/BOOT/BOOTX64.EFI")
     run("mcopy", kernel, "::/Image")
+    run("mcopy", ucode, "::/ucode.img")
     run("mcopy", conf, "::/loader/entries/aios.conf")
     return img
 
@@ -120,7 +140,8 @@ def screen(mon):
 def check(name, args):
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     smp = os.environ.get("AIOS_SMP", "4")
-    qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", os.environ.get("AIOS_CPU", "host" if accel == "kvm" else "max"), "-smp", smp, "-m", os.environ.get("AIOS_MEM", "2G"), "-nographic", "-no-reboot"]
+    cpu = os.environ.get("AIOS_CPU") or ("host" if accel == "kvm" else "max") + ((",-hypervisor" if accel == "kvm" else ",-hypervisor,family=25,model=33,stepping=2") if name == "uefi" else "")
+    qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", cpu, "-smp", smp, "-m", os.environ.get("AIOS_MEM", "2G"), "-nographic", "-no-reboot"]
     if NVIDIA:
         args = args + ["-device", "edu"]
     mon = None
@@ -163,6 +184,13 @@ def check(name, args):
             print("%s %s: the same text on the screen" % ("ok" if ok else "FAIL", name))
             if not ok:
                 print("   no: %s\n%s" % (miss, text.replace("\x00", "~")))
+            bad += not ok
+        if name == "uefi":
+            # Intel には、渡すものがない
+            line = re.search(r"^microcode: .*$", buf.decode(errors="replace"), re.M)
+            vuln = re.search(r"^cpu: spectre_v2: .*$", buf.decode(errors="replace"), re.M)
+            ok = bool(line) and (not vuln or re.search(r"0x[0-9a-f]+fe\b", line.group()) is not None)
+            print("%s %s: %s" % ("ok" if ok else "FAIL", name, line.group() if line else "no microcode line"))
             bad += not ok
         ok = smp == "1" or b"smp: %s cpus\n" % smp.encode() in buf
         print("%s %s: %s cpus" % ("ok" if ok else "FAIL", name, smp))

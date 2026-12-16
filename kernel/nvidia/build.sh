@@ -1,7 +1,7 @@
 #!/bin/sh
 # NVIDIA のオープンなカーネルモジュールの、OS によらない 2 つの部品 (RM と画面の NVKMS) を clang で建て、つなぎ (os.c、
 # kms.c、drm.c、none.c、fmt.c) とあわせて 1 つの .o にする。カーネル (x86_64 だけ) に入れるには、その場所を AIOS_NVIDIA で:
-#   kernel/nvidia/build.sh && AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o cargo build --release --target x86_64-unknown-none
+#   kernel/nvidia/build.sh && AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o bin/kernel-x86.sh
 # 出すものは build/nvidia/ (か引数の場所) に。NVIDIA のソース (MIT か GPL-2) は、ここに置かずに版をコミットで決めて取ってくる。
 # 要るもの: git、make、clang と、rustup の llvm-tools (か、LLVM の ld.lld、llvm-ar、llvm-nm、llvm-objcopy)。Mac でも
 set -eu
@@ -27,8 +27,25 @@ tool() {
 }
 wrap() { printf '#!/bin/sh\nexec %s "$@"\n' "$2" > "$out/bin/$1" && chmod +x "$out/bin/$1"; }
 clang=${CLANG:-clang}
-wrap cc "$clang --target=x86_64-unknown-linux-gnu"
-wrap c++ "${clang}++ --target=x86_64-unknown-linux-gnu"
+# 間接の分岐と ret は、カーネルの手当て (arch/x86_64/cpuvuln.rs の thunk) を通す
+target="--target=x86_64-unknown-linux-gnu -mretpoline-external-thunk -mfunction-return=thunk-extern"
+wrap cc "$clang $target"
+# clang は、C++ の仮想関数の中継ぎ (_ZThn… と _ZTv…) の ret だけは thunk にしないので、C++ はアセンブリのところで直す
+cat > "$out/bin/c++" <<EOF
+#!/bin/sh
+o= c= p=
+for a; do
+  if [ "\$p" = -o ]; then o=\$a; fi
+  if [ "\$a" = -c ]; then c=1; fi
+  p=\$a
+done
+if [ -z "\$c" ] || [ -z "\$o" ]; then exec ${clang}++ $target "\$@"; fi
+set -e
+${clang}++ $target "\$@" -S -o "\$o.raw"
+sed 's/^[[:space:]]*retq[[:space:]]*\$/	jmp	__x86_return_thunk/' "\$o.raw" > "\$o.s"
+exec $clang $target -Wno-unused-command-line-argument -c -x assembler "\$o.s" -o "\$o"
+EOF
+chmod +x "$out/bin/c++"
 lld=$(tool rust-lld ld.lld)
 case $lld in *rust-lld) lld="$lld -flavor gnu" ;; esac
 wrap ld "$lld"
@@ -50,6 +67,11 @@ for p in "$here"/*.patch; do
   git -C "$src" apply -R --check "$p" 2>/dev/null || git -C "$src" apply "$p"
 done
 
+# 建て方がかわったら、はじめから (make は引数を見ない)
+if ! cat "$out/bin/cc" "$out/bin/c++" | cmp -s - "$out/how"; then
+  rm -rf "$src/src/nvidia/_out" "$src/src/nvidia-modeset/_out"
+  cat "$out/bin/cc" "$out/bin/c++" > "$out/how"
+fi
 # 2 つの部品。だれがいつ建てたかは入れない (入れるのは版だけ)
 for d in nvidia nvidia-modeset; do
   (cd "$src/src/$d" && make -j"$jobs" TARGET_OS=Linux TARGET_ARCH=x86_64 NV_BUILD_USER=ai NV_BUILD_HOST=aios DATE="echo aios" CC="$out/bin/cc" CXX="$out/bin/c++" LD="$out/bin/ld" AR="$out/bin/ar" NM="$out/bin/nm" OBJCOPY="$out/bin/objcopy" STRIP="$out/bin/strip") > "$out/$d.log" 2>&1 || {
@@ -80,8 +102,8 @@ kmsi="$common -I$src/src/nvidia-modeset/os-interface/include -I$src/src/nvidia-m
 "$out/bin/ld" -r -o "$out/all.o" "$rm_o" "$out/nvkms.o" "$out/os.o" "$out/kms.o" "$out/drm.o" "$out/none.o" "$out/fmt.o"
 "$out/bin/objcopy" --wildcard --keep-global-symbol='aios_nv_*' "$out/all.o" "$out/nvidia.o"
 rm "$out/all.o"
-# 決まっていない名前は、aikernel の口 (nvidia.rs) とコンパイラの 4 つだけ
-bad=$("$out/bin/nm" -u "$out/nvidia.o" | awk '{print $NF}' | grep -vE '^(aios_nv_.*|mem(cpy|move|set|cmp))$' || true)
+# 決まっていない名前は、aikernel の口 (nvidia.rs)、コンパイラの 4 つ、分岐の thunk だけ
+bad=$("$out/bin/nm" -u "$out/nvidia.o" | awk '{print $NF}' | grep -vE '^(aios_nv_.*|mem(cpy|move|set|cmp)|__x86_(return_thunk|indirect_thunk_r11))$' || true)
 if [ -n "$bad" ]; then
   echo "build.sh: つなぎにないもの:" $bad >&2
   exit 1

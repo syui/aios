@@ -9,6 +9,7 @@ pub mod hwdebug;
 pub mod irq;
 pub mod legacy;
 pub mod memlayout;
+pub mod microcode;
 pub mod mmio;
 pub mod paging;
 pub mod pmu;

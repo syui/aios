@@ -2370,7 +2370,16 @@ fn spec_status(ssb: u8) -> String {
         _ => "vulnerable",
     };
     // arm64 は PR_SPEC_INDIRECT_BRANCH を ENODEV で答えるので unknown
-    alloc::format!("Speculation_Store_Bypass:\t{}\nSpeculationIndirectBranch:\tunknown\n", ssb_s)
+    let ib = match crate::cpuvuln::prctl_get(1, ssb) {
+        Ok(0) => "not affected",
+        Ok(9) => "conditional force disabled",
+        Ok(5) => "conditional disabled",
+        Ok(3) => "conditional enabled",
+        Ok(2) => "always enabled",
+        Ok(4) => "always disabled",
+        _ => "unknown",
+    };
+    alloc::format!("Speculation_Store_Bypass:\t{}\nSpeculationIndirectBranch:\t{}\n", ssb_s, ib)
 }
 
 /// CPU のビットを Linux の並べかたで (0-3,5)

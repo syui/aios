@@ -143,6 +143,7 @@ pub fn send_event() {
 /// また止める
 #[inline(always)]
 pub fn wait_irq() {
+    super::cpuvuln::before_idle();
     unsafe { asm!("sti", "hlt", "cli") };
 }
 

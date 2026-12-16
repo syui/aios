@@ -1,6 +1,7 @@
 // 例外と割り込みの入口 (IDT)、システムコールの入口 (SYSCALL)、ユーザーへの帰り道。CPU ごとの GDT と TSS もここ
 //
 // GS: ユーザーのあいだはユーザーのもの、カーネルのあいだは PerCpu を指す (入口と出口で swapgs)
+use super::cpuvuln::{self, Site};
 use super::cpu::{MSR_CSTAR, MSR_FMASK, MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTAR, MSR_STAR, cpuid, has_leaf, wrmsr};
 use crate::entry::Event;
 use crate::smp::MAXCPU;
@@ -166,6 +167,29 @@ impl TrapFrame {
 
 core::arch::global_asm!(
     r#"
+// ぜい弱性の手当てで書きかえるところ (cpuvuln.rs の patch)。はじめは何もしない命令で、(番地、種類) を .patch に
+.macro PATCH_AT kind
+    .pushsection .patch, "a"
+    .balign 8
+    .quad   772b
+    .quad   \kind
+    .popsection
+.endm
+.macro FENCE_SWAPGS
+772:.byte   0x0f, 0x1f, 0x00
+    PATCH_AT {p_fence}
+.endm
+// ユーザーから入ったら、はじめの ret より前に (スタックが要る)
+.macro UNTRAIN_RET
+772:.byte   0x0f, 0x1f, 0x44, 0x00, 0x00
+    PATCH_AT {p_untrain}
+.endm
+// ZF がかわる
+.macro CLEAR_CPU_BUFFERS
+772:.byte   0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00
+    PATCH_AT {p_verw}
+.endm
+
 .section .text
 // 例外と割り込み: ベクタごとの 16 バイト。CPU がエラーコードを積まないものは 0 を積んで形をそろえる
 .balign 16
@@ -205,6 +229,24 @@ trap_stubs:
     push    r15
 .endm
 
+// 積んだあとは、ユーザーの値を投機にも使わせない (Linux の PUSH_AND_CLEAR_REGS)。rbp は、カーネルの中から来たときは
+// バックトレースがたどるので残す
+.macro CLEAR_REGS
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    xor     eax, eax
+    xor     r8d, r8d
+    xor     r9d, r9d
+    xor     r10d, r10d
+    xor     r11d, r11d
+    xor     ebx, ebx
+    xor     r12d, r12d
+    xor     r13d, r13d
+    xor     r14d, r14d
+    xor     r15d, r15d
+.endm
+
 .macro POP_REGS
     pop     r15
     pop     r14
@@ -229,9 +271,17 @@ trap_common:
     test    byte ptr [rsp + 24], 3
     jz      1f
     swapgs
+    FENCE_SWAPGS
     mov     qword ptr gs:[{user}], 0
-1:  PUSH_REGS
-    mov     rdi, rsp
+    PUSH_REGS
+    CLEAR_REGS
+    xor     ebp, ebp
+    UNTRAIN_RET
+    jmp     2f
+1:  FENCE_SWAPGS
+    PUSH_REGS
+    CLEAR_REGS
+2:  mov     rdi, rsp
     call    trap_handler
     jmp     trap_ret
 
@@ -267,6 +317,9 @@ syscall_entry:
     push    rax
     push    {vec_syscall}
     PUSH_REGS
+    CLEAR_REGS
+    xor     ebp, ebp
+    UNTRAIN_RET
     mov     rdi, rsp
     call    trap_syscall
     // そのまま trap_ret へ
@@ -309,10 +362,12 @@ trap_ret:
     POP_REGS
     mov     rsp, [rsp + 40]
     swapgs
+    CLEAR_CPU_BUFFERS
     sysretq
 2:  POP_REGS
     add     rsp, 16
     swapgs
+    CLEAR_CPU_BUFFERS
     iretq
 3:  POP_REGS
     add     rsp, 16
@@ -337,6 +392,9 @@ trap_ret:
     rflags = const core::mem::offset_of!(TrapFrame, rflags),
     vec = const core::mem::offset_of!(TrapFrame, vec),
     maxva = const super::paging::MAXVA,
+    p_fence = const Site::Fence as u64,
+    p_untrain = const Site::Untrain as u64,
+    p_verw = const Site::Verw as u64,
 );
 
 /// CPU ごとのもの。カーネルのあいだの GS が指す (asm が offset_of! で読む)
@@ -527,6 +585,9 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
         unsafe { core::arch::asm!("clac", options(nomem, nostack)) };
     }
     let user = tf.cs & 3 != 0;
+    if !user {
+        cpuvuln::interrupted(tf);
+    }
     let ev = match tf.vec {
         PF if user => Event::Fault { addr: cr2(), write: tf.orig & PF_WRITE != 0, exec: tf.orig & PF_EXEC != 0 },
         0..32 if user => Event::Other,
@@ -553,6 +614,10 @@ extern "C" fn trap_syscall(tf: &mut TrapFrame) {
 fn kernel_exception(tf: &mut TrapFrame) {
     if tf.vec == 3 {
         println!("trap: int3 at {:#x}", tf.rip);
+        return;
+    }
+    if tf.vec == 13 && let Some(to) = cpuvuln::wrmsr_fixup(tf.rip) {
+        tf.rip = to;
         return;
     }
     regs(tf);

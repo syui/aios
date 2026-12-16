@@ -29,6 +29,7 @@ const FLAGS: &[(u32, u32, usize, &[(u8, &str)])] = &[
             (23, "popcnt"), (24, "tsc_deadline_timer"), (25, "aes"), (26, "xsave"), (28, "avx"), (29, "f16c"), (30, "rdrand"), (31, "hypervisor"),
         ],
     ),
+    (0x8000_0008, 0, 1, &[(0, "clzero"), (1, "irperf"), (2, "xsaveerptr"), (4, "rdpru"), (9, "wbnoinvd"), (12, "ibpb"), (14, "ibrs"), (15, "stibp"), (24, "ssbd")]),
     (0x8000_0001, 0, 2, &[(0, "lahf_lm"), (2, "svm"), (5, "abm"), (6, "sse4a"), (7, "misalignsse"), (8, "3dnowprefetch")]),
     (
         7,
@@ -83,13 +84,14 @@ pub fn cpuinfo(i: usize) -> String {
     let hz = super::cpu::counter_freq();
     let phys = if has_leaf(0x8000_0008) { cpuid(0x8000_0008, 0)[0] } else { 0x3024 };
     alloc::format!(
-        "processor\t: {}\nvendor_id\t: {}\ncpu family\t: {}\nmodel\t\t: {}\nmodel name\t: {}\nstepping\t: {}\ncpu MHz\t\t: {}.{:03}\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {}\ncpu cores\t: {}\napicid\t\t: {}\ninitial apicid\t: {}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {}\nwp\t\t: yes\nflags\t\t: {}\nbugs\t\t:\nbogomips\t: {}.{:02}\nclflush size\t: {}\ncache_alignment\t: 64\naddress sizes\t: {} bits physical, {} bits virtual\npower management:\n\n",
+        "processor\t: {}\nvendor_id\t: {}\ncpu family\t: {}\nmodel\t\t: {}\nmodel name\t: {}\nstepping\t: {}\nmicrocode\t: {:#x}\ncpu MHz\t\t: {}.{:03}\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {}\ncpu cores\t: {}\napicid\t\t: {}\ninitial apicid\t: {}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {}\nwp\t\t: yes\nflags\t\t: {}\nbugs\t\t: {}\nbogomips\t: {}.{:02}\nclflush size\t: {}\ncache_alignment\t: 64\naddress sizes\t: {} bits physical, {} bits virtual\npower management:\n\n",
         i,
         text(&[b, d, c]),
         family,
         model,
         model_name(),
         v & 0xf,
+        super::microcode::revision(),
         hz / 1_000_000,
         hz / 1000 % 1000,
         crate::smp::online(),
@@ -99,6 +101,7 @@ pub fn cpuinfo(i: usize) -> String {
         i,
         cpuid(0, 0)[0],
         flags(),
+        super::cpuvuln::bugs(),
         hz * 2 / 1_000_000,
         hz * 2 / 10_000 % 100,
         (cpuid(1, 0)[1] >> 8 & 0xff) * 8,

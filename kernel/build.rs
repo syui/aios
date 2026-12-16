@@ -33,6 +33,14 @@ fn main() {
         println!("cargo:rustc-cfg=aios_nvidia");
     }
     println!("cargo::rustc-check-cfg=cfg(aios_nvidia)");
+    // 分岐のぜい弱性の手当てつきで建てているか (bin/kernel-x86.sh。src/arch/x86_64/cpuvuln.rs)
+    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    for (flag, cfg) in [("-Zretpoline-external-thunk", "aios_retpoline"), ("-Zfunction-return=thunk-extern", "aios_rethunk")] {
+        println!("cargo::rustc-check-cfg=cfg({cfg})");
+        if flags.split('\x1f').any(|f| f == flag) {
+            println!("cargo:rustc-cfg={cfg}");
+        }
+    }
     // RTC のない機械 (ラズパイ) の時計の始まり
     let epoch = std::env::var("SOURCE_DATE_EPOCH").ok().unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string()

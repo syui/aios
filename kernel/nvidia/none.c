@@ -114,8 +114,3 @@ LOUD(nv_uvm_resume) LOUD(nv_uvm_suspend)
 
 NO(os_get_grid_csp_support) NO(os_is_grid_supported) NO(os_is_vgx_hyper)
 NOSUP(os_call_vgpu_vfio) NOSUP(os_inject_vgx_msi)
-
-// ---- コンパイラが呼ぶもの ----
-
-// clang の -mfunction-return=thunk-extern の行き先。Linux は CPU ごとの手当て (retbleed など) に書きかえる
-__asm__(".globl __x86_return_thunk\n.type __x86_return_thunk, @function\n__x86_return_thunk: ret\nint3\n.size __x86_return_thunk, . - __x86_return_thunk");

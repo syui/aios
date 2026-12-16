@@ -97,6 +97,8 @@ acpi。
   ToHexString、ToDecimalString、CopyObject と、Store と Concatenate の暗黙の変換も ACPICA と同じ。知らない命令では
   止まり、表の中のわからない文は飛ばして言う (acpi: AML [...] not understood)。命令の数と深さに上限。まだ: _INI、_REG、_PIC、
   GPE、PCI_Config と EC の OperationRegion
+- aiboot の entry の `initrd` (何行でも) は、systemd-boot と同じく Linux の EFI スタブのきまり (EFI_LOAD_FILE2_PROTOCOL) で
+  カーネルにわたす。aios のカーネルは CPU のマイクロコードだけに使う (下の「CPU のぜい弱性」)
 - aiboot は ESP の /loader/acpi/*.aml を、ファームウェアの EFI_ACPI_TABLE_PROTOCOL でその ACPI の表に足す (名前の順。
   SSDT などを足してためす: Linux の ACPI_TABLE_UPGRADE の initrd の kernel/firmware/acpi/ にあたる)。DSDT は
   とりかえる (EDK2 は 2 つめの DSDT をことわるので、ACPI の Reclaim のメモリに写して FADT の DSDT と X_DSDT を向ける)
@@ -357,6 +359,32 @@ Linux の arm64 と同じ決め方 (proton-pack.c と cpufeature.c): MIDR の安
 SSBS: prctl の PR_GET/SET_SPECULATION_CTRL (PR_SPEC_STORE_BYPASS) と /proc/PID/status の `Speculation_Store_Bypass` は Linux
 と同じ。印はスレッドごとで fork で受けつぎ、DISABLE_NOEXEC は exec で外れ、PSTATE.SSBS はスケジューラが切りかえのたびに印
 から決めなおす (Linux の __switch_to と同じ)。
+
+### x86_64 (AMD の Zen から)
+
+kernel/src/arch/x86_64/cpuvuln.rs。Linux 7.3 の bugs.c と同じ決め方と字で、手当てするのは AMD だけ。ほかの会社の CPU は
+`Unknown: No mitigations` と書く (調べていない。入口の lfence とユーザーのレジスタを 0 にすることは、どれでもする)。
+
+| ファイル | aios (Linux と同じ) |
+|---|---|
+| spectre_v1 | ユーザーのポインタはページ表を引いてから、物理メモリの写しで読み書きする。入ったところでユーザーのレジスタを 0 に |
+| spectre_v2 | 間接の分岐は retpoline、切りかえのたびに RSB を埋める。STIBP はいつも。IBPB は、prctl (PR_SPEC_INDIRECT_BRANCH) で頼んだスレッドとの切りかえだけ (conditional)。UEFI を呼ぶあいだは IBRS |
+| spec_rstack_overflow | Zen 3 と 4 は Safe RET: 関数から戻るところがみな 1 つの thunk を通り、ユーザーから入るたびに、その予測を消す |
+| tsa | ユーザーへ戻る前と眠る前に VERW。マイクロコードが新しくなければ Vulnerable: No microcode |
+| spec_store_bypass | prctl で止めたスレッドだけ SSBD |
+| vmscape | aios は VM を動かさない (KVM がない) ので Not affected。ここだけ Linux とちがう |
+
+- retpoline と thunk はコンパイラがつける (`bin/kernel-x86.sh`: rustc の `-Zretpoline-external-thunk` と
+  `-Zfunction-return=thunk-extern` で、core もいっしょに)。ふつうの `cargo build` のカーネルは、当たることをそのまま書く。
+  NVIDIA のコード (clang) も同じ thunk を通る
+- 要らない手当ては nop のままで、要るところだけ起動のときに書きかえる (リンクの `.patch` の表)。切る引数は Linux と同じ
+  `mitigations=off`、`spectre_v2=off`、`spec_rstack_overflow=off`、`tsa=off`、`spec_store_bypass_disable=off`
+- 重さ (Zen 3、KVM の上の aios。みなあり / `mitigations=off`): システムコール 251 / 39 ns、ページフォルト 644 / 437 ns、パイプの
+  往復 4.2 / 1.9 us。同じ機械の Linux 7.3 (じか) はシステムコール 269 ns、フォルト 1219 ns、パイプ 5.3 us
+- マイクロコード (microcode.rs): aiboot の entry の `initrd /amd-ucode.img` (Linux のディストリビューションのものがそのまま使える。
+  systemd-boot からでも) の中の、この CPU のものを、どの CPU にも起動のたびに書く。版は dmesg の `microcode:` と /proc/cpuinfo
+- たしかめ: `python3 test/x86-thunk.py ELF` (裸の ret と間接の分岐が thunk の外にないか)、`test/cpuvuln.c` (Zen 3 で、Linux 7.3 と
+  99 行のうち vmscape のほか同じ)、`test/x86-boot.py` の uefi (にせのマイクロコードを initrd で)
 
 ### KPTI (Meltdown)
 
