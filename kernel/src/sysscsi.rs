@@ -791,7 +791,7 @@ fn disk_file(k: u8, n: u8, f: &str) -> Result<String, i64> {
         "partscan" => "1\n".into(),
         "range" => "16\n".into(),
         "removable" => format!("{}\n", (s.inquiry[1] & 0x80 != 0) as u8),
-        "ro" => format!("{}\n", g.ro as u8),
+        "ro" => format!("{}\n", crate::block::read_only(&p) as u8),
         "size" => format!("{}\n", p.len),
         "start" => format!("{}\n", p.start),
         "stat" => {

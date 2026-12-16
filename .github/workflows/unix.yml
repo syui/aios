@@ -76,6 +76,12 @@ jobs:
           # いまの AMD や Intel にあるものを使わない道: TSC deadline と x2APIC と FSGSBASE なし、CPU 1 つ
           AIOS_ACCEL=kvm AIOS_CPU=host,-tsc-deadline,-x2apic,-fsgsbase python3 test/x86-vm.py run threadmap tlbrace fpregs forkcow hrtimers itimerq
           AIOS_ACCEL=kvm AIOS_SMP=1 python3 test/x86-vm.py run tlbrace fpregs forkcow hrtimers itimerq
+          # root を USB のストレージに
+          AIOS_ACCEL=kvm AIOS_DISK_BUS=usb python3 test/x86-vm.py run
+
+      - name: Disk test
+        # root のあるディスクのほかに書かないこと、USB のストレージの root
+        run: AIOS_ACCEL=kvm python3 test/x86-disk.py /bin/busybox
 
       - name: Serial log
         if: failure()

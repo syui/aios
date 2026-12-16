@@ -246,7 +246,18 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   /sys/bus/scsi、/sys/class の scsi_host、scsi_device、scsi_disk、bsg、/sys/block、/sys/class/block、/sys/dev/block と
   /sys/dev/char/252:N。つないだり外したり (あとからつないだ装置もつかみ、外すと /dev、/proc/partitions、/sys から
   消す。開いた /dev/sdX は読むと 0 で大きさ 0、区画は EIO。開いているあいだ、ホストと sd の番号はとっておく)。
-  まだ: /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS、ext4 などほかのファイルシステム
+  まだ: /dev/bsg、512 バイトでないセクタ、LUN が 2 つ以上、UAS、ext4 などほかのファイルシステム (root でなければ)
+- USB のストレージを root に: `root=/dev/sda2`、`root=PARTUUID=...`、`root=UUID=...` (はじめのディスクになければ、usb_storage を
+  起こして 10 秒まで待つ)。ESP も同じディスクから /boot に。SCSI のコマンドは 1 つずつ、CBW、中身、CSW と進める機械にして、
+  眠れるもの (大きなロックを放す) も眠れないものも、割り込みも、だれでも先へ進められる。中身は写さずに、ページの
+  キャッシュのページをそのまま並べて出す (そろっていないメモリだけ、ディスクごとに持っている 64 KiB を通す: メモリが
+  足りないときの書き出しにページを取らない)。SuperSpeed の端点は companion の bMaxBurst で開く。キャッシュは
+  SYNCHRONIZE CACHE で (MODE SENSE の WCE)
+- 書いてよいディスク (block.rs の aios.disks=): `root` なら root のあるディスクだけで、ほかは読むだけにする (BLKROGET は 1、
+  書けば EPERM、読み書きのマウントは EACCES: Linux の読むだけのディスクと同じ。BLKROSET で root が書けるようにできる)。
+  NVMe は root=/dev/nvme0n1pN と言われたときだけ起こし、PARTUUID と UUID では探さない (コントローラに触らない)。`all` なら
+  Linux と同じくみな使う。x86_64 は `root` が既定 (ほかの OS のはいった PC で起こすので)、aarch64 は `all`。たしかめは
+  test/x86-disk.py (ほかの OS のはいった NVMe と USB のストレージ 2 つで、触ってはいけないディスクが 1 バイトも変わらない)
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 書きこみのキャッシュ: virtio-blk は Linux と同じく FLUSH と CONFIG_WCE を話しあう (話しあわないと QEMU は書くたびに
   ホストのファイルを fdatasync する)。書いたものはキャッシュにたまり、block::flush (VIRTIO_BLK_T_FLUSH、NVMe は Flush)

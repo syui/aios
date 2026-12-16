@@ -6,7 +6,7 @@
 #   動かす (どこでも):         python3 test/x86-vm.py run [ctests] [sysdiff] [NAME...]   NAME をあげれば、その C のテストだけ
 #   カーネルは動かすたびにビルドする (AIOS_KERNEL に ELF があればそれを)。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)
 #   AIOS_NVIDIA (kernel/nvidia/build.sh の nvidia.o) があれば、それを入れたカーネルで、aios.nvidia=test もいっしょに走らせる (装置は QEMU の edu)。
-#   AIOS_SMP (4)、AIOS_MEM (4G)、AIOS_CPU、AIOS_QEMU_ARGS。mke2fs と debugfs (e2fsprogs) が要る。しくじった数を終了コードで
+#   AIOS_SMP (4)、AIOS_MEM (4G)、AIOS_CPU、AIOS_QEMU_ARGS。AIOS_DISK_BUS=usb なら root を USB のストレージに。mke2fs と debugfs (e2fsprogs) が要る。しくじった数を終了コードで
 import os
 import platform
 import re
@@ -140,10 +140,11 @@ def run(args):
         what.add("ctests")
     what = what or {"ctests", "sysdiff"}
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
+    usb = os.environ.get("AIOS_DISK_BUS") == "usb"
     img = root(what, names or [n for n in tests() if accel == "kvm" or n not in SLOW])
     qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", os.environ.get("AIOS_CPU", "host" if accel == "kvm" else "max"), "-smp", os.environ.get("AIOS_SMP", "4"),
-            "-m", os.environ.get("AIOS_MEM", "4G"), "-nographic", "-no-reboot", "-kernel", kernel(), "-append", "console=ttyS0 init=/init" + (" aios.nvidia=test" if os.environ.get("AIOS_NVIDIA") else ""),
-            "-drive", "if=none,id=d,format=raw,file=" + img, "-device", "virtio-blk-pci,drive=d", "-netdev", "user,id=n", "-device", "virtio-net-pci,netdev=n"]
+            "-m", os.environ.get("AIOS_MEM", "4G"), "-nographic", "-no-reboot", "-kernel", kernel(), "-append", "console=ttyS0 init=/init" + (" root=/dev/sda" if usb else "") + (" aios.nvidia=test" if os.environ.get("AIOS_NVIDIA") else ""),
+            "-drive", "if=none,id=d,format=raw,file=" + img, *(["-device", "qemu-xhci", "-device", "usb-storage,drive=d"] if usb else ["-device", "virtio-blk-pci,drive=d"]), "-netdev", "user,id=n", "-device", "virtio-net-pci,netdev=n"]
     if os.environ.get("AIOS_NVIDIA"):
         qemu += ["-device", "edu"]
     print("x86-vm: %s" % " ".join(qemu[3:11]), flush=True)

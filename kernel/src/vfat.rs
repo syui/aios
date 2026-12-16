@@ -97,7 +97,7 @@ pub fn mount_dev(source: Option<&str>, _data: &str, ro: bool) -> Result<InodeRef
         return Ok(fs.root());
     }
     let p = block::part_of_dev(bd.0, bd.1).ok_or(-6)?;
-    if !ro && block::gendisk(p.disk).is_some_and(|g| g.ro) {
+    if !ro && block::read_only(&p) {
         return Err(-EACCES);
     }
     let fs = FatFs::mount(p).map_err(|_| crate::why::inval())?;

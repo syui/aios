@@ -26,7 +26,7 @@
 //   割り込み   MSI-X の口 0 (なければ MSI、INTx: 線は分けあう) と、来なかったときのためのタイマ
 //
 // 数えた装置の descriptor と文字列は、ルートハブ (USB 2 と USB 3 のバス) とともに sysusb.rs の /sys/bus/usb に (buses)。
-// モジュール usbhid (modprobe usbhid で起こす。Linux の xhci_pci と usbhid)。まだ: USB 3 のハブの下の装置、
+// モジュール usbhid (modprobe usbhid で起こす。Linux の xhci_pci と usbhid。root が USB にあれば、block.rs が起動のときに)。まだ: USB 3 のハブの下の装置、
 // HID の端点が止まったとき (STALL) のなおし (端点 0 は Reset Endpoint でもどす)、
 // isochronous の転送、ルートハブのポートを変える要求 (SetPortFeature、ClearPortFeature など: STALL)
 use crate::cell::Bkl;
@@ -378,6 +378,8 @@ struct Hc {
 static HCS: Bkl<Vec<Hc>> = Bkl::new(Vec::new());
 /// 起こしたか (modprobe を何度しても、コントローラのリセットとタイマを重ねない)
 static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// ハブの thread を起こしたか
+static HUB: AtomicBool = AtomicBool::new(false);
 
 fn hcs() -> &'static mut Vec<Hc> {
     HCS.get()
@@ -395,9 +397,9 @@ fn wait_until(ms: u64, mut cond: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// 待つ。ハブの thread では眠る (大きなロックを放す)、起こすとき (modprobe) は回って
+/// 待つ。ハブの thread では眠る (大きなロックを放す)、起こすとき (modprobe と、root を探す起動のとき) は回って
 fn delay_ms(ms: u64) {
-    if !IN_HUB.load(Ordering::Relaxed) {
+    if !IN_HUB.load(Ordering::Relaxed) || crate::proc::try_current().is_none() {
         wait_until(ms, || false);
         return;
     }
@@ -596,12 +598,22 @@ pub fn init() -> bool {
     crate::usbfs::init();
     if !hcs().is_empty() {
         crate::timer::every(1, poll);
-        // つないだり外したり (Linux の hub_wq)
-        if crate::proc::kthread(b"usb-hub", hub_thread).is_none() {
-            println!("xhci: no hub thread");
+        if crate::proc::try_current().is_some() {
+            start_hub();
         }
     }
     !hcs().is_empty()
+}
+
+/// つないだり外したりを見る thread (Linux の hub_wq) を 1 度だけ起こす。起動のとき (block.rs が USB の root を探した)
+/// はまだプロセスがないので、main.rs が init のあとで呼ぶ (それまでは block.rs が hub_work を呼ぶ)
+pub fn start_hub() {
+    if hcs().is_empty() || HUB.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if crate::proc::kthread(b"usb-hub", hub_thread).is_none() {
+        println!("xhci: no hub thread");
+    }
 }
 
 /// ハブの下 (Linux の hub_wq: 上の段から順に。下のハブは hubq の後ろに足される)
@@ -1018,6 +1030,22 @@ fn ep_interval(speed: u32, interval: u8) -> u32 {
     if speed >= 3 { (interval as u32).clamp(1, 16) - 1 } else { (32 - (8 * interval as u32).leading_zeros()).saturating_sub(1).clamp(3, 10) }
 }
 
+/// SuperSpeed の端点 ep の bMaxBurst (端点の descriptor のすぐあとの companion (0x30): Linux の usb_parse_ss_endpoint_companion)
+fn max_burst(cds: &[Vec<u8>], ep: u8) -> u32 {
+    let Some(cd) = cds.first() else { return 0 };
+    let (mut o, mut mine) = (0, false);
+    while o + 2 <= cd.len() && cd[o] >= 2 && o + cd[o] as usize <= cd.len() {
+        let b = &cd[o..o + cd[o] as usize];
+        match b[1] {
+            5 if b.len() >= 7 => mine = b[2] == ep,
+            0x30 if b.len() >= 6 && mine => return (b[2] as u32).min(15),
+            _ => {}
+        }
+        o += b.len();
+    }
+    0
+}
+
 /// 設定の descriptor の中の端点: (口の class、番地、bmAttributes、最大のパケット、間隔)
 fn endpoints(cd: &[u8]) -> impl Iterator<Item = (u8, u8, u8, u32, u8)> + '_ {
     let mut o = 0;
@@ -1040,12 +1068,33 @@ fn endpoints(cd: &[u8]) -> impl Iterator<Item = (u8, u8, u8, u32, u8)> + '_ {
     })
 }
 
+/// ハブの thread が装置を数えているあいだ: 待っているところ (command と control) のイベントはとっておき、usbfs と
+/// usbstor の転送の終わりだけを渡す (root のディスクを待たせない)
+fn transfers(hc: &mut Hc) {
+    let mut any = false;
+    while let Some(e) = hc.ev.pop() {
+        any = true;
+        if hc.pending.len() >= 256 {
+            hc.pending.pop_front();
+        }
+        hc.pending.push_back(e);
+    }
+    if any {
+        hc.ack();
+    }
+    let mine = |e: &[u32; 4]| typ(e) == EV_TRANSFER && XFERS.get().iter().any(|x| x.slot == e[3] >> 24 && x.trbs.iter().any(|t| t.0 == ptr(e)));
+    while let Some(e) = hc.pending.iter().position(mine).and_then(|k| hc.pending.remove(k)) {
+        xfer_event(hc, &e);
+    }
+}
+
 /// イベントを読んで、届いた report を evdev へ (Linux の xhci_irq と handle_tx_event、hid_irq_in)。ポートの変化は
 /// ハブの thread へ (Linux の handle_port_status と usb_hcd_poll_rh_status)
 fn service(hc: &mut Hc) {
     w32(hc.op + USBSTS, STS_EINT);
     w32(hc.rt + IMAN, IMAN_IP | IMAN_IE);
     if hc.busy {
+        transfers(hc);
         return;
     }
     let (mut any, mut wake) = (false, false);
@@ -1121,36 +1170,42 @@ static IN_HUB: AtomicBool = AtomicBool::new(false);
 /// 数える)。数えるあいだ、そのコントローラのイベントはここが読む (busy)
 extern "C" fn hub_thread() -> ! {
     loop {
-        let mut work = false;
-        for h in 0..hcs().len() {
-            if hcs()[h].changed.is_empty() && hcs()[h].hubchg.is_empty() {
-                continue;
-            }
-            work = true;
-            hcs()[h].busy = true;
-            IN_HUB.store(true, Ordering::Relaxed);
-            while !hcs()[h].changed.is_empty() {
-                let p = hcs()[h].changed.remove(0);
-                port_change(h, p);
-            }
-            while !hcs()[h].hubchg.is_empty() {
-                let slot = hcs()[h].hubchg.remove(0);
-                hub_change(h, slot);
-            }
-            IN_HUB.store(false, Ordering::Relaxed);
-            hcs()[h].busy = false;
-            // 待つあいだにためたイベント (report と、ポートの変化)
-            service(&mut hcs()[h]);
-        }
-        // つないだ装置をドライバに (Linux の usb_probe_interface。転送の終わりは、ほかと同じくイベントで読む)
-        while !ADDED.get().is_empty() {
-            let (b, k) = ADDED.get().remove(0);
-            crate::usbstor::added(b, k);
-        }
-        if !work {
+        if !hub_work() {
             let _ = crate::proc::sleep(&HUB_CHAN as *const u8 as usize);
         }
     }
+}
+
+/// いま来ているポートの変化をみな見る。変わったポートがあれば true
+pub fn hub_work() -> bool {
+    poll();
+    let mut work = false;
+    for h in 0..hcs().len() {
+        if hcs()[h].changed.is_empty() && hcs()[h].hubchg.is_empty() {
+            continue;
+        }
+        work = true;
+        hcs()[h].busy = true;
+        IN_HUB.store(true, Ordering::Relaxed);
+        while !hcs()[h].changed.is_empty() {
+            let p = hcs()[h].changed.remove(0);
+            port_change(h, p);
+        }
+        while !hcs()[h].hubchg.is_empty() {
+            let slot = hcs()[h].hubchg.remove(0);
+            hub_change(h, slot);
+        }
+        IN_HUB.store(false, Ordering::Relaxed);
+        hcs()[h].busy = false;
+        // 待つあいだにためたイベント (report と、ポートの変化)
+        service(&mut hcs()[h]);
+    }
+    // つないだ装置をドライバに (Linux の usb_probe_interface。転送の終わりは、ほかと同じくイベントで読む)
+    while !ADDED.get().is_empty() {
+        let (b, k) = ADDED.get().remove(0);
+        crate::usbstor::added(b, k);
+    }
+    work
 }
 
 /// コントローラ h のルートのポート port の状態が変わった (Linux の port_event と hub_port_connect_change)
@@ -1340,9 +1395,18 @@ struct Xfer {
 
 static XFERS: Bkl<Vec<Xfer>> = Bkl::new(Vec::new());
 
-/// 転送を出す (usbfs と usbstor): バス b の d 番目の装置 (ルートハブでないもの)。中身は pages (1 ページずつ)。終わると
-/// u.done (状態と運んだ長さ)
-pub fn submit(b: u8, d: u8, u: &Urb, pages: &[*mut u8]) -> Result<(), i64> {
+/// 転送の中身のかたまり: 物理番地と長さ (ページをこえない。終わりのもののほかは、足した長さが最大のパケットにそろう:
+/// 途中でリングの segment が変わるとき、Link の前はパケットの切れめでなければならない。xHCI の 4.11.7.1)
+pub type Seg = (u64, usize);
+
+/// 1 ページずつの len バイト
+pub fn segs(pages: &[*mut u8], len: usize) -> Vec<Seg> {
+    pages.iter().enumerate().take(len.div_ceil(PAGE)).map(|(k, &p)| (v2p(p as usize) as u64, (len - k * PAGE).min(PAGE))).collect()
+}
+
+/// 転送を出す (usbfs と usbstor): バス b の d 番目の装置 (ルートハブでないもの)。中身は segs (あわせて u.len バイト)。
+/// 終わると u.done (状態と運んだ長さ)
+pub fn submit(b: u8, d: u8, u: &Urb, segs: &[Seg]) -> Result<(), i64> {
     let h = BUSES.get().get(b as usize).ok_or(-ENODEV)?.hc;
     let hc = &mut hcs()[h];
     let x = hc.devs.iter().position(|x| x.sys == Some((b, d))).ok_or(-ENODEV)?;
@@ -1357,12 +1421,12 @@ pub fn submit(b: u8, d: u8, u: &Urb, pages: &[*mut u8]) -> Result<(), i64> {
     let mps = (unsafe { read_volatile((dev.out.add(dci as usize * csz) as *const u32).add(1)) } >> 16).max(1) as usize;
     let ctrl = u.setup.is_some();
     let input = u.setup.map_or(u.ep & 0x80 != 0, |s| s[0] & 0x80 != 0 && u.len > 0);
-    let chunks = u.len.div_ceil(PAGE);
+    let chunks = segs.len();
     let zero = u.zero && !ctrl && !input && u.len > 0 && u.len % mps == 0;
     let need = if ctrl { chunks + 2 } else { chunks.max(1) + zero as usize };
     let ring = if dci == 1 { &mut dev.ep0 } else { &mut dev.eps.iter_mut().find(|e| e.dci == dci).ok_or(-EINVAL)?.ring };
     let busy: usize = XFERS.get().iter().filter(|x| x.ring == ring.pa()).map(|x| x.trbs.len()).sum();
-    if busy + need + 1 > ring.size() || pages.len() < chunks {
+    if busy + need + 1 > ring.size() {
         return Err(-ENOMEM);
     }
     let mut trbs = Vec::new();
@@ -1377,11 +1441,10 @@ pub fn submit(b: u8, d: u8, u: &Urb, pages: &[*mut u8]) -> Result<(), i64> {
         let w = |k: usize| u32::from_le_bytes([s[k], s[k + 1], s[k + 2], s[k + 3]]);
         trbs.push((ring.push([w(0), w(4), 8, TRB_SETUP << 10 | TRB_IDT | trt << 16]), 0));
     }
-    // 中身の TRB は 1 ページずつ (最後のほかは CH。IN は短く終われるように ISP。TD Size はのこりのパケット: Linux の
+    // 中身の TRB はかたまりごと (最後のほかは CH。IN は短く終われるように ISP。TD Size はのこりのパケット: Linux の
     // xhci_td_remainder)
     let (total, mut done) = (u.len.div_ceil(mps), 0);
-    for (k, &p) in pages[..chunks].iter().enumerate() {
-        let n = (u.len - done).min(PAGE);
+    for (k, &(pa, n)) in segs.iter().enumerate() {
         done += n;
         let last = k + 1 == chunks && !zero;
         let td = if last { 0 } else { (total - done / mps).min(31) as u32 };
@@ -1393,7 +1456,6 @@ pub fn submit(b: u8, d: u8, u: &Urb, pages: &[*mut u8]) -> Result<(), i64> {
         } else {
             TRB_IOC
         };
-        let pa = v2p(p as usize) as u64;
         trbs.push((ring.push([lo(pa), hi(pa), n as u32 | td << 17, kind | end | if input { TRB_ISP } else { 0 }]), n as u32));
     }
     if ctrl {
@@ -1432,7 +1494,14 @@ fn open_ep(hc: &mut Hc, d: usize, ep: u8, (attr, wmps, interval): (u8, u16, u8))
     let last = dev.hids.iter().map(|x| x.dci).chain(dev.status.iter().map(|x| x.dci)).chain(dev.eps.iter().map(|x| x.dci)).fold(dci, u32::max);
     // HS の割り込みは 1 マイクロフレームに 1 + mult 個 (Max Burst)。1 つの間隔に運ぶ長さ (Max ESIT Payload)
     let (mps, mult) = ((wmps & 0x7ff) as u32, ((wmps >> 11) & 3) as u32);
-    let burst = if speed == 3 && kind == 3 { mult } else { 0 };
+    let burst = if speed == 3 && kind == 3 {
+        mult
+    } else if speed >= 4 {
+        // SS は companion の bMaxBurst (1 度に続けて送れるパケットの数 - 1)
+        dev.sys.and_then(|(b, k)| BUSES.get().get(b as usize)?.devs.get(k as usize)?.as_ref()).map_or(0, |u| max_burst(&u.cds, ep))
+    } else {
+        0
+    };
     let esit = if kind == 3 { mps * (burst + 1) } else { 0 };
     hc.clear_in(d);
     let w = |p: *mut u32, k: usize, v: u32| unsafe { write_volatile(p.add(k), v) };

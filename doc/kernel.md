@@ -64,6 +64,7 @@ x86_64 のきまり:
   物理メモリの写しのほうで触るので、カーネルの中にいる CPU は待たない: ユーザーへ戻る前に自分で消す (trap.rs の `trap_ret`)。
   待つのはユーザーで走っている CPU だけ。外したページ表のページは、みなが消し終わるまで返さない (`retire_table`)
 - PCI の BAR はファームウェアのものを残す (`arch::PCI_KEEP`。Linux の x86 と同じ)
+- 書くのは root のあるディスクだけ、NVMe は言われなければ起こさない (aios.disks=。doc/hw.md)
 - たしかめ: `python3 test/x86-boot.py SH` (PVH と UEFI の両方で sh を動かす) と、
   `python3 test/x86-vm.py build` (x86_64 の Linux で) と `run` (test/*.c と sysdiff。sysdiff の答えは CPU の種類によらない)。
   /dev/kvm があれば KVM で。CI の unix.yml の x86_64 も同じものを動かす

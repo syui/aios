@@ -10,15 +10,20 @@
 //   読み書き   READ(10) と WRITE(10) を 1 回に max_sectors (240。SuperSpeed は 2048: Linux の device_configure)
 //              まで。CSW が失敗なら REQUEST SENSE を読み (Linux の usb_stor_invoke_transport の auto-sense)、UNIT
 //              ATTENTION なら出しなおす。端点が止まれば CLEAR_FEATURE (ENDPOINT_HALT) で、CSW がおかしければ
-//              Bulk-Only Mass Storage Reset でもどす
-// 転送は xhci.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)、待つのは sleep_nointr_until
-// (Linux の SCSI の時間切れ 30 秒)。モジュール usb_storage (modprobe usb-storage)。/sys の SCSI の木と sdX は
+//              Bulk-Only Mass Storage Reset でもどす。書き出しのキャッシュがあれば SYNCHRONIZE CACHE(10) (flush)
+//   コマンド   1 つのディスクに 1 度に 1 つ (Cmd: いま CBW、中身、CSW のどれを待っているか)。次へ進めるのは、見に来た
+//              ものならだれでもよい (step): root のディスクなので、眠って待つもの (大きなロックを放す) と、眠れずに
+//              回って待つもの (extfs の読み書きの一部と、起動のとき) が同じディスクを使う。回るものは、眠っている人の
+//              コマンドを終わりまで進めてから、自分のを出す (nvme.rs と同じ)。中身は写さずに (そろっていないメモリだけ、
+//              ディスクごとに持っているページを通して): メモリの足りないときの書き出しも、ページを取らずに進む
+// 転送は xhci.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)、時間切れは Linux の SCSI の 30 秒。
+// モジュール usb_storage (modprobe usb-storage)。/sys の SCSI の木と sdX は
 // sysscsi.rs (slots と stor で読む)。あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
 // (Linux の usb_stor_disconnect: ディスクを block.rs の del_disk で外す。開いているあいだはホストと sd の番号を
 // とっておき、みな閉じたら release で空ける)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS
 use crate::block::{self, Gendisk, SECTOR};
 use crate::cell::Bkl;
-use crate::xhci::{self, Urb};
+use crate::xhci::{self, Seg, Urb};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +43,12 @@ const MAX_SECTORS: usize = 240;
 const MAX_SECTORS_SS: usize = 2048;
 /// コマンドの時間切れ (Linux の SD_TIMEOUT: 30 秒)
 const TIMEOUT_MS: u64 = 30_000;
+/// 写して運ぶ大きさ (そろっていないメモリ)
+const BOUNCE: usize = 64 << 10;
+/// 写さずに運べるそろい方 (SuperSpeed の bulk のパケット)
+const ALIGN: usize = 1024;
+/// 端点をもどす制御転送の時間切れ (Linux の usb_stor_clear_halt の 3 秒)
+const CTRL_MS: u64 = 3_000;
 
 /// つかんだ口と、そのディスク
 pub struct Stor {
@@ -73,20 +84,69 @@ pub struct Stor {
     pub cnt: [u32; 3],
     /// 外した (ディスクを開いているものがあるあいだ、ホストと sd の番号をとっておく)
     pub gone: bool,
+    /// 出ているコマンド
+    cmd: Option<Cmd>,
+    /// CBW と CSW のページ、REQUEST SENSE の答えのページ、写して運ぶページ (BOUNCE)
+    bufs: Vec<*mut u8>,
+    /// 前の flush のあとに書いたか
+    unflushed: bool,
+}
+
+/// コマンドのどこか (Linux の usb_stor_Bulk_transport の順)
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Phase {
+    Cbw,
+    Data,
+    /// CSW (止まっていたので、もどして読みなおした)
+    Csw(bool),
+}
+
+/// 出ているコマンド (Bulk-Only の 1 つ)
+struct Cmd {
+    phase: Phase,
+    /// 待っている転送の番号と、終わっていれば状態と運んだ長さ
+    id: u64,
+    st: Option<(i32, usize)>,
+    /// いつまで待つか (uptime_ns)
+    end: u64,
+    tag: u32,
+    input: bool,
+    len: usize,
+    moved: usize,
+    segs: Vec<Seg>,
+    /// 読んだものを、写して運ぶページから移す先
+    back: Option<*mut u8>,
+    /// しくじったコマンドのわけを読んでいる (auto-sense)
+    sensing: bool,
+    /// 出した人のスタックの上: 終わったら答えを入れる
+    out: *mut Option<Result<Done, i64>>,
+}
+
+/// コマンドの終わり
+#[derive(Clone, Copy)]
+enum Done {
+    /// 運んだバイト数 (CSW の residue を引いたもの)
+    Ok(usize),
+    /// CHECK CONDITION (CSW の status 1): REQUEST SENSE の (sense key, ASC, ASCQ)
+    Check(u8, u8, u8),
 }
 
 static STORS: Bkl<Vec<Option<Stor>>> = Bkl::new(Vec::new());
-/// 終わった転送: (番号, 状態, 運んだ長さ)
+/// 終わった制御転送: (番号, 状態, 運んだ長さ)
 static DONE: Bkl<Vec<(u64, i32, usize)>> = Bkl::new(Vec::new());
+/// 転送の番号 (usbfs のものと分ける)
 static NEXT: AtomicU64 = AtomicU64::new(1 << 62);
 
 fn chan() -> usize {
-    &DONE as *const _ as usize
+    &NEXT as *const _ as usize
 }
 
 /// 転送が終わった (xhci.rs から)
 pub fn done(id: u64, status: i32, actual: usize) {
-    DONE.get().push((id, status, actual));
+    match STORS.get().iter_mut().flatten().filter_map(|s| s.cmd.as_mut()).find(|c| c.id == id) {
+        Some(c) => c.st = Some((status, actual)),
+        None => DONE.get().push((id, status, actual)),
+    }
     crate::proc::wakeup(chan());
 }
 
@@ -117,7 +177,7 @@ pub fn remove(b: u8, d: u8) {
         let Some(s) = STORS.get()[k].as_mut() else { continue };
         s.gone = true;
         match s.disk {
-            0 => STORS.get()[k] = None,
+            0 => release(k),
             disk => block::del_disk(disk),
         }
     }
@@ -125,8 +185,8 @@ pub fn remove(b: u8, d: u8) {
 
 /// 外したディスクをみな閉じた (block.rs の Gendisk の release): ホストと sd の番号を空ける
 fn release(key: usize) {
-    if let Some(s) = STORS.get().get_mut(key) {
-        *s = None;
+    if let Some(s) = STORS.get().get_mut(key).and_then(Option::take) {
+        free_pages(&s.bufs);
     }
 }
 
@@ -140,24 +200,27 @@ pub fn added(b: u8, d: u8) {
     }
 }
 
-/// 転送を出して終わりを待つ (時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ
-fn xfer(b: u8, d: u8, ep: u8, desc: (u8, u16, u8), setup: Option<[u8; 8]>, pages: &[*mut u8], len: usize) -> Result<(i32, usize), i64> {
+fn now_ns() -> u64 {
+    crate::timer::uptime_ns()
+}
+
+/// 制御転送を出して、回って終わりを待つ (数えるときと、端点をもどすとき。時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ
+fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize) -> Result<(i32, usize), i64> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let u = Urb { id, done, ep, desc, setup, len, zero: false };
-    xhci::submit(b, d, &u, pages)?;
-    let deadline = crate::timer::ticks() + (TIMEOUT_MS * crate::timer::HZ).div_ceil(1000);
+    xhci::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, &xhci::segs(pages, len))?;
+    let end = now_ns() + CTRL_MS * 1_000_000;
     loop {
         xhci::kick();
         if let Some(k) = DONE.get().iter().position(|x| x.0 == id) {
             let (_, st, n) = DONE.get().remove(k);
             return Ok((st, n));
         }
-        if crate::timer::ticks() >= deadline {
+        if now_ns() >= end {
             xhci::cancel(id);
             DONE.get().retain(|x| x.0 != id);
             return Err(-ETIMEDOUT);
         }
-        crate::proc::sleep_nointr_until(chan(), deadline);
+        core::hint::spin_loop();
     }
 }
 
@@ -182,182 +245,362 @@ fn free_pages(v: &[*mut u8]) {
     }
 }
 
-/// 制御転送 (中身なし)
-fn control(b: u8, d: u8, setup: [u8; 8]) -> Result<(), i64> {
-    let (st, _) = xfer(b, d, 0, (0, 64, 0), Some(setup), &[], 0)?;
-    if st < 0 { Err(st as i64) } else { Ok(()) }
-}
-
 /// 止まった端点をもどす (Linux の usb_stor_clear_halt: CLEAR_FEATURE (ENDPOINT_HALT) と端点のリセット)
 fn clear_halt(b: u8, d: u8, ep: u8) {
-    let _ = control(b, d, [0x02, 1, 0, 0, ep, 0, 0, 0]);
+    let _ = control(b, d, [0x02, 1, 0, 0, ep, 0, 0, 0], &[], 0);
     xhci::reset_ep(b, d, ep);
 }
 
-/// SCSI のコマンドの終わり
-enum Cmd {
-    /// 運んだバイト数 (CSW の residue を引いたもの)
-    Ok(usize),
-    /// CHECK CONDITION (CSW の status 1)
-    Check,
+fn stor_mut(k: usize) -> Result<&'static mut Stor, i64> {
+    STORS.get().get_mut(k).and_then(|s| s.as_mut()).ok_or(-ENODEV)
 }
 
-/// Bulk-Only でコマンドを 1 つ (Linux の usb_stor_Bulk_transport)。data は IN なら読んだものを入れ、OUT なら送る
-fn bulk_cmd(k: usize, cdb: &[u8], input: bool, data: &mut [u8]) -> Result<Cmd, i64> {
-    let s = STORS.get().get_mut(k).and_then(|s| s.as_mut()).ok_or(-ENODEV)?;
-    let (b, d, iface, ein, eout) = (s.b, s.d, s.iface, s.ep_in, s.ep_out);
+/// 出ているコマンドの bulk の転送を 1 つ出す (out なら OUT の端点へ)
+fn issue(s: &mut Stor, out: bool, segs: &[Seg], len: usize) -> Result<(), i64> {
+    let ep = if out { s.ep_out } else { s.ep_in };
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    if let Some(c) = s.cmd.as_mut() {
+        (c.id, c.st) = (id, None);
+    }
+    xhci::submit(s.b, s.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len, zero: false }, segs)
+}
+
+/// CBW を出す: 'USBC'、tag、長さ、向き、LUN、コマンドの長さとコマンド
+fn send_cbw(s: &mut Stor, cdb: &[u8]) -> Result<(), i64> {
     s.tag = s.tag.wrapping_add(1);
-    s.cnt[0] = s.cnt[0].wrapping_add(1);
-    let tag = s.tag;
-    let len = data.len();
-    // CBW: 'USBC'、tag、長さ、向き、LUN、コマンドの長さとコマンド
-    let page = alloc_pages(PAGE)?;
-    let cbw = unsafe { core::slice::from_raw_parts_mut(page[0], 31) };
+    let (tag, page) = (s.tag, s.bufs[0]);
+    let Some(c) = s.cmd.as_mut() else { return Err(-ENODEV) };
+    (c.phase, c.tag, c.moved) = (Phase::Cbw, tag, 0);
+    let cbw = unsafe { core::slice::from_raw_parts_mut(page, 31) };
     cbw.fill(0);
     cbw[0..4].copy_from_slice(&0x4342_5355u32.to_le_bytes());
     cbw[4..8].copy_from_slice(&tag.to_le_bytes());
-    cbw[8..12].copy_from_slice(&(len as u32).to_le_bytes());
-    cbw[12] = if input && len > 0 { 0x80 } else { 0 };
+    cbw[8..12].copy_from_slice(&(c.len as u32).to_le_bytes());
+    cbw[12] = if c.input && c.len > 0 { 0x80 } else { 0 };
     cbw[14] = cdb.len() as u8;
     cbw[15..15 + cdb.len()].copy_from_slice(cdb);
-    let r = (|| {
-        let (st, _) = xfer(b, d, eout.0, eout.1, None, &page, 31)?;
-        if st < 0 {
-            if st as i64 == -EPIPE {
-                clear_halt(b, d, eout.0);
-            }
-            return Err(-EIO);
+    issue(s, true, &xhci::segs(&[page], 31), 31)
+}
+
+/// CSW を受ける (CBW のページの後ろ半分でなく、はじめから: CBW はもう送った)
+fn recv_csw(s: &mut Stor, again: bool) -> Result<(), i64> {
+    if let Some(c) = s.cmd.as_mut() {
+        c.phase = Phase::Csw(again);
+    }
+    let page = s.bufs[0];
+    issue(s, false, &xhci::segs(&[page], 13), 13)
+}
+
+/// ディスク k の出ているコマンドを、来ている答えのぶんだけ進める (Linux の usb_stor_Bulk_transport と
+/// usb_stor_invoke_transport)。終わったら答えを出した人に渡し、ディスクを空ける。呼ぶ前に xhci の kick を
+fn step(k: usize) {
+    let Ok(s) = stor_mut(k) else { return };
+    let Some(c) = s.cmd.as_mut() else { return };
+    let (b, d) = (s.b, s.d);
+    let r = match c.st {
+        None if now_ns() < c.end => return,
+        None => {
+            // 時間切れ: 転送をとりやめて、装置をもどす
+            let id = c.id;
+            xhci::cancel(id);
+            recover(b, d, s);
+            Err(-ETIMEDOUT)
         }
-        // 中身
-        let mut moved = 0;
-        if len > 0 {
-            let pages = alloc_pages(len)?;
-            if !input {
-                for (i, &p) in pages.iter().enumerate() {
-                    let n = (len - i * PAGE).min(PAGE);
-                    unsafe { core::slice::from_raw_parts_mut(p, n) }.copy_from_slice(&data[i * PAGE..i * PAGE + n]);
-                }
-            }
-            let ep = if input { ein } else { eout };
-            let r = xfer(b, d, ep.0, ep.1, None, &pages, len);
-            if let Ok((st, n)) = r {
-                moved = n;
-                if input {
-                    for (i, &p) in pages.iter().enumerate().take(n.div_ceil(PAGE)) {
-                        let m = (n - i * PAGE).min(PAGE);
-                        data[i * PAGE..i * PAGE + m].copy_from_slice(unsafe { core::slice::from_raw_parts(p, m) });
-                    }
-                }
-                // 止まった端点はもどして CSW を読む (Linux と同じ)
-                if st as i64 == -EPIPE {
-                    clear_halt(b, d, ep.0);
-                } else if st < 0 {
-                    free_pages(&pages);
-                    return Err(-EIO);
-                }
-            }
-            free_pages(&pages);
-            r?;
+        Some((st, n)) => match advance(s, st as i64, n) {
+            Ok(None) => return,
+            Ok(Some(r)) => Ok(r),
+            Err(e) => Err(e),
+        },
+    };
+    // わけ (auto-sense) を読むコマンドを、つづけて出す
+    if let Ok(Done::Check(..)) = r
+        && let Some(c) = s.cmd.as_mut()
+        && !c.sensing
+    {
+        (c.sensing, c.input, c.len, c.back) = (true, true, 18, None);
+        c.segs = xhci::segs(&s.bufs[1..2], 18);
+        c.end = now_ns() + TIMEOUT_MS * 1_000_000;
+        s.cnt[0] = s.cnt[0].wrapping_add(1);
+        if send_cbw(s, &[0x03, 0, 0, 0, 18, 0]).is_ok() {
+            return;
         }
-        // CSW: 'USBS'、tag、residue、status (止まっていたら、もどして 1 度だけ読みなおす)
-        let mut csw = [0u8; 13];
-        for retry in 0..2 {
-            let (st, n) = xfer(b, d, ein.0, ein.1, None, &page, 13)?;
-            if st as i64 == -EPIPE && retry == 0 {
-                clear_halt(b, d, ein.0);
-                continue;
+    }
+    let Some(c) = s.cmd.take() else { return };
+    s.cnt[1] = s.cnt[1].wrapping_add(1);
+    let r = match (c.sensing, r) {
+        (true, Ok(Done::Ok(_))) => {
+            let x = unsafe { core::slice::from_raw_parts(s.bufs[1], 18) };
+            Ok(Done::Check(x[2] & 0xf, x[12], x[13]))
+        }
+        (true, _) => Err(-EIO),
+        (false, r) => r,
+    };
+    if !matches!(r, Ok(Done::Ok(_))) {
+        s.cnt[2] = s.cnt[2].wrapping_add(1);
+    }
+    if let (Some(to), Ok(Done::Ok(n))) = (c.back, r) {
+        copy(&s.bufs[2..], to, n, false);
+    }
+    if let Err(e) = r {
+        println!("usb-storage: host{}: {} of {} bytes ended with {} ({:?}, transfer {:?})", s.host, if c.input { "read" } else { "write" }, c.len, e, c.phase, c.st);
+    }
+    unsafe { *c.out = Some(r) };
+    crate::proc::wakeup(chan());
+}
+
+/// おかしい CSW と phase error、時間切れ: Bulk-Only Mass Storage Reset と、両方の端点をもどす (Linux の
+/// usb_stor_Bulk_reset)
+fn recover(b: u8, d: u8, s: &Stor) {
+    let _ = control(b, d, [0x21, 0xff, 0, 0, s.iface, 0, 0, 0], &[], 0);
+    clear_halt(b, d, s.ep_in.0);
+    clear_halt(b, d, s.ep_out.0);
+}
+
+/// いまの転送が状態 st で n バイト運んで終わったので、次のを出す。コマンドが終わったら Some
+fn advance(s: &mut Stor, st: i64, n: usize) -> Result<Option<Done>, i64> {
+    let (b, d, ein, eout) = (s.b, s.d, s.ep_in.0, s.ep_out.0);
+    let Some(c) = s.cmd.as_mut() else { return Err(-ENODEV) };
+    match c.phase {
+        Phase::Cbw => {
+            if st < 0 {
+                if st == -EPIPE {
+                    clear_halt(b, d, eout);
+                }
+                return Err(-EIO);
             }
+            if c.len == 0 {
+                return recv_csw(s, false).map(|_| None);
+            }
+            c.phase = Phase::Data;
+            let (out, len, segs) = (!c.input, c.len, core::mem::take(&mut c.segs));
+            issue(s, out, &segs, len).map(|_| None)
+        }
+        Phase::Data => {
+            c.moved = n;
+            // 止まった端点はもどして CSW を読む (Linux と同じ)
+            if st == -EPIPE {
+                clear_halt(b, d, if c.input { ein } else { eout });
+            } else if st < 0 {
+                return Err(-EIO);
+            }
+            recv_csw(s, false).map(|_| None)
+        }
+        // 止まっていたら、もどして 1 度だけ読みなおす
+        Phase::Csw(false) if st == -EPIPE => {
+            clear_halt(b, d, ein);
+            recv_csw(s, true).map(|_| None)
+        }
+        Phase::Csw(_) => {
             if st < 0 || n != 13 {
                 return Err(-EIO);
             }
-            csw.copy_from_slice(unsafe { core::slice::from_raw_parts(page[0], 13) });
-            break;
-        }
-        let sig = u32::from_le_bytes(csw[0..4].try_into().unwrap());
-        let ctag = u32::from_le_bytes(csw[4..8].try_into().unwrap());
-        let residue = u32::from_le_bytes(csw[8..12].try_into().unwrap()) as usize;
-        if sig != 0x5342_5355 || ctag != tag || csw[12] > 1 {
-            // おかしい CSW と phase error: Bulk-Only Mass Storage Reset と、両方の端点をもどす (Linux の
-            // usb_stor_Bulk_reset)
-            let _ = control(b, d, [0x21, 0xff, 0, 0, iface, 0, 0, 0]);
-            clear_halt(b, d, ein.0);
-            clear_halt(b, d, eout.0);
-            return Err(-EIO);
-        }
-        if csw[12] == 1 {
-            return Ok(Cmd::Check);
-        }
-        // 運んだ長さ (Linux は residue と運んだものの多いほうを残りとする)
-        Ok(Cmd::Ok(moved.min(len.saturating_sub(residue))))
-    })();
-    free_pages(&page);
-    if let Some(s) = STORS.get().get_mut(k).and_then(|s| s.as_mut()) {
-        s.cnt[1] = s.cnt[1].wrapping_add(1);
-        if !matches!(r, Ok(Cmd::Ok(_))) {
-            s.cnt[2] = s.cnt[2].wrapping_add(1);
+            // 'USBS'、tag、residue、status
+            let csw = unsafe { core::slice::from_raw_parts(s.bufs[0], 13) };
+            let w = |o: usize| u32::from_le_bytes(csw[o..o + 4].try_into().unwrap());
+            if w(0) != 0x5342_5355 || w(4) != c.tag || csw[12] > 1 {
+                recover(b, d, s);
+                return Err(-EIO);
+            }
+            if csw[12] == 1 {
+                return Ok(Some(Done::Check(0, 0, 0)));
+            }
+            // 運んだ長さ (Linux は residue と運んだものの多いほうを残りとする)
+            Ok(Some(Done::Ok(c.moved.min(c.len.saturating_sub(w(8) as usize)))))
         }
     }
-    r
 }
 
-/// コマンドと、CHECK CONDITION なら REQUEST SENSE (sense key, ASC, ASCQ)
-fn scsi(k: usize, cdb: &[u8], input: bool, data: &mut [u8]) -> Result<Result<usize, (u8, u8, u8)>, i64> {
-    match bulk_cmd(k, cdb, input, data)? {
-        Cmd::Ok(n) => Ok(Ok(n)),
-        Cmd::Check => {
-            let mut sense = [0u8; 18];
-            match bulk_cmd(k, &[0x03, 0, 0, 0, 18, 0], true, &mut sense)? {
-                Cmd::Ok(_) => Ok(Err((sense[2] & 0xf, sense[12], sense[13]))),
-                Cmd::Check => Err(-EIO),
+/// 写して運ぶページと p の n バイト (put なら p から)
+fn copy(pages: &[*mut u8], p: *mut u8, n: usize, put: bool) {
+    for (k, &page) in pages.iter().enumerate().take(n.div_ceil(PAGE)) {
+        let (at, m) = (unsafe { p.add(k * PAGE) }, (n - k * PAGE).min(PAGE));
+        let (from, to) = if put { (at, page) } else { (page, at) };
+        unsafe { core::ptr::copy_nonoverlapping(from, to, m) };
+    }
+}
+
+/// 写さずに運べるか: どのかたまりも ALIGN にそろって始まり、終わりのもののほかは ALIGN の倍数
+fn direct(data: &[(*mut u8, usize)]) -> bool {
+    data.iter().all(|x| x.0 as usize % ALIGN == 0) && data.iter().rev().skip(1).all(|x| x.1 % ALIGN == 0)
+}
+
+/// Bulk-Only でコマンドを 1 つ出して、終わりを待つ。中身は data (カーネルのメモリのかたまり。direct でないなら 1 つだけで、
+/// BOUNCE まで)。sleep なら眠って
+fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: bool) -> Result<Done, i64> {
+    // 起動のとき (まだプロセスがない) は眠れない
+    let sleep = sleep && crate::proc::try_current().is_some();
+    let t0 = now_ns();
+    let wait = |until: u64| {
+        if sleep {
+            let left = until.saturating_sub(now_ns()) / 1_000_000;
+            crate::proc::sleep_nointr_until(chan(), crate::timer::ticks() + (left * crate::timer::HZ).div_ceil(1000).max(1));
+        } else {
+            core::hint::spin_loop();
+        }
+    };
+    let look = || {
+        xhci::kick();
+        step(k);
+    };
+    let len: usize = data.iter().map(|x| x.1).sum();
+    let mut segs: Vec<Seg> = Vec::with_capacity(len.div_ceil(PAGE) + data.len());
+    let straight = direct(data);
+    if straight {
+        for &(p, n) in data {
+            let (mut va, end) = (p as usize, p as usize + n);
+            while va < end {
+                let m = (PAGE - va % PAGE).min(end - va);
+                segs.push((crate::memlayout::v2p(va) as u64, m));
+                va += m;
             }
         }
+    } else if data.len() != 1 || len > BOUNCE {
+        return Err(-EIO);
     }
+    // ほかの人のコマンドが終わるまで
+    while let Some(end) = stor_mut(k)?.cmd.as_ref().map(|c| c.end) {
+        look();
+        if stor_mut(k)?.cmd.is_some() {
+            wait(end);
+        }
+    }
+    let mut out: Option<Result<Done, i64>> = None;
+    let s = stor_mut(k)?;
+    let mut back = None;
+    if !straight {
+        segs.extend(xhci::segs(&s.bufs[2..], len));
+        if input {
+            back = Some(data[0].0);
+        } else {
+            copy(&s.bufs[2..], data[0].0, len, true);
+        }
+    }
+    let end = now_ns() + TIMEOUT_MS * 1_000_000;
+    s.cnt[0] = s.cnt[0].wrapping_add(1);
+    s.cmd = Some(Cmd { phase: Phase::Cbw, id: 0, st: None, end, tag: 0, input, len, moved: 0, segs, back, sensing: false, out: &mut out });
+    if let Err(e) = send_cbw(s, cdb) {
+        s.cmd = None;
+        return Err(e);
+    }
+    loop {
+        look();
+        if let Some(r) = unsafe { core::ptr::read_volatile(&out) } {
+            crate::smp::dev_wait(0, t0);
+            return r;
+        }
+        // 数えている途中で外した
+        stor_mut(k)?;
+        wait(end);
+    }
+}
+
+/// コマンドの終わりを、運んだバイト数か、CHECK CONDITION の (sense key, ASC, ASCQ) に
+fn scsi_segs(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: bool) -> Result<Result<usize, (u8, u8, u8)>, i64> {
+    Ok(match exec(k, cdb, input, data, sleep)? {
+        Done::Ok(n) => Ok(n),
+        Done::Check(a, b, c) => Err((a, b, c)),
+    })
+}
+
+fn scsi(k: usize, cdb: &[u8], input: bool, data: &mut [u8], sleep: bool) -> Result<Result<usize, (u8, u8, u8)>, i64> {
+    if data.is_empty() { scsi_segs(k, cdb, input, &[], sleep) } else { scsi_segs(k, cdb, input, &[(data.as_mut_ptr(), data.len())], sleep) }
 }
 
 /// コマンドを、UNIT ATTENTION (6) のあいだは 3 回まで出しなおす (Linux の scsi_check_sense の NEEDS_RETRY)
-fn scsi_retry(k: usize, cdb: &[u8], input: bool, data: &mut [u8]) -> Result<Result<usize, (u8, u8, u8)>, i64> {
-    let mut r = scsi(k, cdb, input, data)?;
+fn retry(mut f: impl FnMut() -> Result<Result<usize, (u8, u8, u8)>, i64>) -> Result<Result<usize, (u8, u8, u8)>, i64> {
+    let mut r = f()?;
     for _ in 0..3 {
         match r {
-            Err((6, _, _)) => r = scsi(k, cdb, input, data)?,
+            Err((6, _, _)) => r = f()?,
             _ => break,
         }
     }
     Ok(r)
 }
 
-/// READ(10) と WRITE(10) (ブロックは 512 バイト)
-fn rw(k: usize, sector: u64, buf: &mut [u8], write: bool) -> Result<(), i64> {
-    let total = buf.len() / SECTOR;
-    let max = STORS.get().get(k).and_then(|s| s.as_ref()).map_or(MAX_SECTORS, |s| s.max_sectors);
+fn scsi_retry(k: usize, cdb: &[u8], input: bool, data: &mut [u8], sleep: bool) -> Result<Result<usize, (u8, u8, u8)>, i64> {
+    retry(|| scsi(k, cdb, input, data, sleep))
+}
+
+/// READ(10) と WRITE(10) (ブロックは 512 バイト): data (カーネルのメモリのかたまり) を sector からつづけて
+fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool) -> Result<(), i64> {
+    let n = data.iter().map(|x| x.1).sum::<usize>() / SECTOR;
+    if n == 0 || sector + n as u64 > u32::MAX as u64 {
+        return if n == 0 { Ok(()) } else { Err(-EIO) };
+    }
+    let op = if write { 0x2a } else { 0x28 };
+    let l = (sector as u32).to_be_bytes();
+    let c = (n as u16).to_be_bytes();
+    let cdb = [op, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0];
+    match retry(|| scsi_segs(k, &cdb, !write, data, sleep))? {
+        Ok(m) if m == n * SECTOR => Ok(()),
+        r => {
+            println!("usb-storage: {} of sector {} + {} failed ({:?})", if write { "write" } else { "read" }, sector, n, r);
+            Err(-EIO)
+        }
+    }
+}
+
+/// つづいたメモリ (buf, len) を、1 回のコマンドで運べるぶんずつ
+fn rw_buf(k: usize, sector: u64, buf: *mut u8, len: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    let max = if direct(&[(buf, len)]) { stor_mut(k)?.max_sectors * SECTOR } else { BOUNCE };
     let mut at = 0;
-    while at < total {
-        let n = (total - at).min(max);
-        let lba = sector + at as u64;
-        if lba + n as u64 > u32::MAX as u64 {
-            return Err(-EIO);
-        }
-        let op = if write { 0x2a } else { 0x28 };
-        let l = (lba as u32).to_be_bytes();
-        let c = (n as u16).to_be_bytes();
-        let cdb = [op, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0];
-        match scsi_retry(k, &cdb, !write, &mut buf[at * SECTOR..(at + n) * SECTOR])? {
-            Ok(m) if m == n * SECTOR => at += n,
-            _ => return Err(-EIO),
-        }
+    while at < len {
+        let n = (len - at).min(max);
+        rw(k, sector + (at / SECTOR) as u64, &[(unsafe { buf.add(at) }, n)], write, sleep)?;
+        at += n;
     }
     Ok(())
 }
 
 /// block.rs から: ディスク (key は STORS の番号) の sector から読む
-fn read(key: usize, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
-    rw(key, sector, buf, false)
+fn read(key: usize, sector: u64, buf: &mut [u8], sleep: bool) -> Result<(), i64> {
+    rw_buf(key, sector, buf.as_mut_ptr(), buf.len(), false, sleep)
 }
 
-fn write(key: usize, sector: u64, buf: &[u8]) -> Result<(), i64> {
-    // WRITE は送るだけなので、写してから
-    let mut v = buf.to_vec();
-    rw(key, sector, &mut v, true)
+fn write(key: usize, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
+    stor_mut(key)?.unflushed = true;
+    rw_buf(key, sector, buf.as_ptr() as *mut u8, buf.len(), true, sleep)
+}
+
+/// pages (each バイトずつ) をつづけて書く (ページのキャッシュから、写さずに)
+fn write_pages(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep: bool) -> Result<(), i64> {
+    let s = stor_mut(key)?;
+    s.unflushed = true;
+    let (per, spp) = ((s.max_sectors * SECTOR / each).max(1), (each / SECTOR) as u64);
+    let mut at = sector;
+    for chunk in pages.chunks(per) {
+        let v: Vec<(*mut u8, usize)> = chunk.iter().map(|&p| (p as *mut u8, each)).collect();
+        if direct(&v) {
+            rw(key, at, &v, true, sleep)?;
+        } else {
+            for (i, x) in v.iter().enumerate() {
+                rw_buf(key, at + i as u64 * spp, x.0, x.1, true, sleep)?;
+            }
+        }
+        at += chunk.len() as u64 * spp;
+    }
+    Ok(())
+}
+
+/// 書き出しのキャッシュをディスクへ (Linux の sd_sync_cache)。キャッシュがないか、前の flush から書いていなければ何もしない
+fn flush(key: usize, sleep: bool) -> Result<(), i64> {
+    let s = stor_mut(key)?;
+    if !s.wce || !s.unflushed {
+        return Ok(());
+    }
+    s.unflushed = false;
+    match scsi_retry(key, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], sleep) {
+        Ok(Ok(_)) => Ok(()),
+        // ILLEGAL REQUEST: このコマンドを知らない装置 (Linux も、しくじりにしない)
+        Ok(Err((5, 0x20, _))) => Ok(()),
+        r => {
+            if let Ok(s) = stor_mut(key) {
+                s.unflushed = true;
+            }
+            Err(r.err().unwrap_or(-EIO))
+        }
+    }
 }
 
 /// mass storage の Bulk-Only の口: (口の番号, bulk IN, bulk OUT)
@@ -406,6 +649,7 @@ fn attach(b: u8, d: u8) {
     if claimed(b, d, iface) || crate::usbfs::claimed(b, d, iface) {
         return;
     }
+    let Ok(bufs) = alloc_pages(2 * PAGE + BOUNCE) else { return };
     let used = |h: u32| stors().any(|s| s.host == h);
     let host = (0..).find(|&h| !used(h)).unwrap_or(0);
     let max_sectors = if u.speed >= 4 { MAX_SECTORS_SS } else { MAX_SECTORS };
@@ -429,6 +673,9 @@ fn attach(b: u8, d: u8) {
         fua: false,
         cnt: [0; 3],
         gone: false,
+        cmd: None,
+        bufs,
+        unflushed: false,
     };
     let k = match STORS.get().iter().position(Option::is_none) {
         Some(k) => {
@@ -443,7 +690,7 @@ fn attach(b: u8, d: u8) {
     println!("scsi host{}: usb-storage {}-{}:1.{}", host, bu.num, u.port, iface);
     // Get Max LUN (LUN 0 だけを見る。口は上でつかんだので、usb-hub と modprobe の両方からは来ない)
     if let Ok(page) = alloc_pages(PAGE) {
-        let _ = xfer(b, d, 0, (0, 64, 0), Some([0xa1, 0xfe, 0, 0, iface, 0, 1, 0]), &page, 1);
+        let _ = control(b, d, [0xa1, 0xfe, 0, 0, iface, 0, 1, 0], &page, 1);
         free_pages(&page);
     }
     if let Err(e) = probe(k) {
@@ -454,7 +701,7 @@ fn attach(b: u8, d: u8) {
 /// LUN 0 を見て、ディスクなら sd を作る
 fn probe(k: usize) -> Result<(), i64> {
     let mut inq = [0u8; 36];
-    match scsi_retry(k, &[0x12, 0, 0, 0, 36, 0], true, &mut inq)? {
+    match scsi_retry(k, &[0x12, 0, 0, 0, 36, 0], true, &mut inq, true)? {
         Ok(n) if n >= 5 => {}
         _ => return Err(-EIO),
     }
@@ -466,19 +713,19 @@ fn probe(k: usize) -> Result<(), i64> {
     }
     // 用意ができるまで (UNIT ATTENTION と NOT READY を 5 回まで)
     for _ in 0..5 {
-        if let Ok(Ok(_)) = scsi(k, &[0, 0, 0, 0, 0, 0], false, &mut []) {
+        if let Ok(Ok(_)) = scsi(k, &[0, 0, 0, 0, 0, 0], false, &mut [], true) {
             break;
         }
     }
     let mut cap = [0u8; 8];
-    let (mut blocks, mut bsize) = match scsi_retry(k, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, &mut cap)? {
+    let (mut blocks, mut bsize) = match scsi_retry(k, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], true, &mut cap, true)? {
         Ok(8) => (u32::from_be_bytes(cap[0..4].try_into().unwrap()) as u64 + 1, u32::from_be_bytes(cap[4..8].try_into().unwrap())),
         _ => return Err(-EIO),
     };
     if blocks == 1 << 32 {
         // READ CAPACITY(16) (SERVICE ACTION IN 0x10)
         let mut c16 = [0u8; 32];
-        if let Ok(Ok(n)) = scsi_retry(k, &[0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0], true, &mut c16)
+        if let Ok(Ok(n)) = scsi_retry(k, &[0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0], true, &mut c16, true)
             && n >= 12
         {
             blocks = u64::from_be_bytes(c16[0..8].try_into().unwrap()) + 1;
@@ -490,7 +737,7 @@ fn probe(k: usize) -> Result<(), i64> {
     // バイトで読んで Caching のページ 8 を探す。なければ write through)
     let mut ms = [0u8; 192];
     let (mut ro, mut wce, mut fua) = (false, false, false);
-    if let Ok(n) = scsi_retry(k, &[0x1a, 0, 0x3f, 0, 192, 0], true, &mut ms)?
+    if let Ok(n) = scsi_retry(k, &[0x1a, 0, 0x3f, 0, 192, 0], true, &mut ms, true)?
         && n >= 4
     {
         ro = ms[2] & 0x80 != 0;
@@ -524,6 +771,11 @@ fn probe(k: usize) -> Result<(), i64> {
         key: k,
         read,
         write,
+        write_pages,
+        flush,
+        ro_set: 0,
+        wce,
+        kinds: Vec::new(),
         io: Vec::new(),
         ra_kb,
         seq: 0,

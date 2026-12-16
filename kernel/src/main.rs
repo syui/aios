@@ -349,6 +349,7 @@ pub extern "C" fn kmain() -> ! {
     smp::lock();
     proc::user_init();
     vfs::start_flusher();
+    xhci::start_hub();
     // NVIDIA の GPU (AIOS_NVIDIA をつけてビルドしたものだけ)
     #[cfg(aios_nvidia)]
     nvidia::init();

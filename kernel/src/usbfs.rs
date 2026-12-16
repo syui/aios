@@ -304,7 +304,7 @@ impl UsbFile {
                 Ok(n) => done(u.id, 0, n),
                 Err(e) => done(u.id, e as i32, 0),
             }
-        } else if let Err(e) = crate::xhci::submit(self.b, self.d, &u, &pages) {
+        } else if let Err(e) = crate::xhci::submit(self.b, self.d, &u, &crate::xhci::segs(&pages, len)) {
             ASYNCS.get().retain(|a| a.id != u.id);
             free_pages(&pages);
             return Err(e);

@@ -22,6 +22,7 @@ use crate::mmio::{r32, r64, w32, w64};
 use core::ptr::{read_volatile, write_volatile};
 
 const EIO: i64 = 5;
+const EROFS: i64 = 30;
 const PAGE: usize = crate::memlayout::PGSIZE;
 /// block.rs のセクタ
 const SECTOR: usize = 512;
@@ -218,6 +219,12 @@ struct Nvme {
 }
 
 static NVME: Bkl<Option<Nvme>> = Bkl::new(None);
+/// 書いてよいか (block.rs の aios.disks: root のあるディスクか、みなに書いてよいとき)。書くコマンドを出すところで見る
+static WRITABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_writable(on: bool) {
+    WRITABLE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
 
 fn chan() -> usize {
     &NVME as *const _ as usize
@@ -617,6 +624,9 @@ fn bounced_in(bounce: *mut u8, lba: usize, sector: u64, segs: &[(*mut u8, usize)
 
 /// 1 つの読み書きのコマンド (pages: ページごとの物理アドレス。はじめのものだけページの途中からでよい)
 fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    if write && !WRITABLE.load(core::sync::atomic::Ordering::Relaxed) {
+        return Err(-EROFS);
+    }
     if bytes % (1 << d.lba_shift) != 0 {
         return Err(-EIO);
     }

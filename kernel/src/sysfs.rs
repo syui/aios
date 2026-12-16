@@ -1640,6 +1640,7 @@ impl SysInode {
                 "inflight" => format!("{:8} {:8}\n", 0, 0),
                 "partscan" => "1\n".into(),
                 "range" => format!("{}\n", crate::block::minors()),
+                "ro" => format!("{}\n", crate::block::read_only(&crate::block::root_disk()) as u8),
                 "uevent" => {
                     let (ma, mi) = crate::block::dev_of_part(&crate::block::Part { start: 0, len: 0, num: 0, disk: 0 });
                     format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ=1\n", ma, mi, disk_name())
@@ -1698,6 +1699,7 @@ impl SysInode {
                     "stat" => stat(p.num),
                     "dev" => dev(p.num),
                     "partition" => format!("{}\n", p.num),
+                    "ro" => format!("{}\n", crate::block::read_only(&p) as u8),
                     "alignment_offset" => format!("{}\n", crate::block::alignment_offset(&p)),
                     "discard_alignment" => format!("{}\n", crate::block::discard_alignment(&p)),
                     "inflight" => format!("{:8} {:8}\n", 0, 0),

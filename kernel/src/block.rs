@@ -1,10 +1,12 @@
-// ディスク: virtio-blk (QEMU virt) か NVMe (PCI の、UEFI の機械のディスク) か SD カード (ラズパイ)。パーティション表を読んで、
+// ディスク: virtio-blk (QEMU virt) か NVMe (PCI の、UEFI の機械のディスク) か SD カード (ラズパイ)、あとから足す USB の
+// ストレージ (usbstor.rs。root をそこに置いてもよい)。パーティション表を読んで、
 //   root: ext の区画 (GPT の Linux root / Linux filesystem、MBR の 0x83)
 //   boot: FAT の区画 (GPT の EFI System Partition、MBR の 0x0b / 0x0c / 0x0e / 0xef)
 // を決める。root= で root の区画を選べる (systemd-boot などの loader entry と同じ書き方):
 //   root=/dev/vda2, root=/dev/nvme0n1p2, root=/dev/mmcblk0p2      番号
 //   root=PARTUUID=<GPT の区画の GUID>        MBR なら PARTUUID=<ディスクの署名 8 桁>-<番号 2 桁>
 //   root=UUID=<ext の UUID>                  (blkid の UUID)
+//   root=/dev/sda2                           USB のストレージ (PARTUUID と UUID も、はじめのディスクになければ USB を見る)
 // 表がなく、ディスク全体が ext なら、それが root。
 use crate::cell::Early;
 use crate::{nvme, sd, virtio_blk};
@@ -103,12 +105,16 @@ pub fn mount_root() -> Option<crate::fs::DiskRoot> {
     crate::file::register_blkdev(NVME_MAJOR, |mi, fl| {
         part_of_dev(NVME_MAJOR, mi).map(|p| Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(BlockFile::new(p, fl)))))
     });
-    if !init() {
-        return None;
-    }
+    let found = init();
     for p in parts() {
         let (ma, mi) = dev_of_part(&p);
         crate::fs::add_dev(part_name(&p).trim_start_matches("/dev/"), 0o660, true, ma, mi);
+    }
+    if !found {
+        if DEV.val().is_some() {
+            println!("fs: no root on the disk, using initramfs");
+        }
+        return None;
     }
     match crate::extfs::ExtFs::mount() {
         Ok(fs) => {
@@ -149,8 +155,17 @@ pub struct Gendisk {
     pub ro: bool,
     pub parts: alloc::vec::Vec<Part>,
     pub key: usize,
-    pub read: fn(usize, u64, &mut [u8]) -> Result<(), i64>,
-    pub write: fn(usize, u64, &[u8]) -> Result<(), i64>,
+    /// 終わりの bool は、眠って待ってよいか (だめなら回って)
+    pub read: fn(usize, u64, &mut [u8], bool) -> Result<(), i64>,
+    pub write: fn(usize, u64, &[u8], bool) -> Result<(), i64>,
+    /// ページのキャッシュから写さずに、pages を (each バイトずつ) つづけて書く
+    pub write_pages: fn(usize, u64, &[*const u8], usize, bool) -> Result<(), i64>,
+    /// 書きこみのキャッシュをディスクへ
+    pub flush: fn(usize, bool) -> Result<(), i64>,
+    /// 書けなくした区画 (番号のビット。0 はディスク全体: BLKROSET と、aios.disks=root の守り)
+    pub ro_set: u32,
+    /// 書きこみのキャッシュがある
+    pub wce: bool,
     /// 区画ごとの読み書きの数 (IO と同じ形: [番号] = 読んだ回数、セクタ、ms、書いた回数、セクタ、ms)
     pub io: alloc::vec::Vec<[u64; 6]>,
     /// 先読みの大きさ (KiB: BLKRAGET と queue/read_ahead_kb)
@@ -159,6 +174,8 @@ pub struct Gendisk {
     /// 同じ並び。ディスク全体は空)
     pub seq: u64,
     pub uuids: alloc::vec::Vec<String>,
+    /// 区画の使いみち (parts と同じ並び)
+    pub kinds: alloc::vec::Vec<Kind>,
     /// 外した (Linux の del_gendisk のあと: /dev と /proc/partitions から消え、読み書きは EIO、ディスク全体の大きさは
     /// 0)。開いている数 (BlockFile とマウントの DiskRef) が 0 になったら放し、ドライバの release (key) を呼ぶ (Linux
     /// の sd_free_disk: sd とホストの番号はそこまで空かない)
@@ -230,11 +247,15 @@ pub fn add_disk(mut g: Gendisk, sectors: u64) -> u8 {
     let disk = k as u8 + 1;
     g.parts = alloc::vec![Part { start: 0, len: sectors, num: 0, disk }];
     g.uuids = alloc::vec![String::new()];
+    g.kinds = alloc::vec![Kind::Other];
+    // 根のディスクと決まるまでは書かせない (init が root の区画を見つけたら外す)
+    g.ro_set = !write_all() as u32;
     g.seq = DISKSEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let (read, key) = (g.read, g.key);
-    for (start, len, num, uuid) in scan_parts(&|s, b| read(key, s, b), sectors) {
-        g.parts.push(Part { start, len, num, disk });
-        g.uuids.push(uuid);
+    for f in scan_parts(&|s, b| read(key, s, b, true), sectors) {
+        g.parts.push(Part { start: f.start, len: f.len, num: f.num, disk });
+        g.uuids.push(f.uuid);
+        g.kinds.push(f.kind);
     }
     g.io = alloc::vec![[0; 6]; g.parts.iter().map(|p| p.num).max().unwrap_or(0) + 1];
     DISKS.get()[k] = Some(g);
@@ -252,7 +273,7 @@ pub fn disk_geo(disk: u8) -> Option<(u32, u32, u32)> {
     let g = gendisk(disk)?;
     let cap = g.parts.first()?.len;
     let mut mbr = [0u8; SECTOR];
-    if (g.read)(g.key, 0, &mut mbr).is_ok() && mbr[510] == 0x55 && mbr[511] == 0xaa {
+    if (g.read)(g.key, 0, &mut mbr, true).is_ok() && mbr[510] == 0x55 && mbr[511] == 0xaa {
         let ent = |i: usize| &mbr[446 + i * 16..462 + i * 16];
         let cyl_of = |c: u8, s: u8| c as i64 + (((s & 0xc0) as i64) << 2);
         let mut best: Option<(i64, usize)> = None;
@@ -299,9 +320,27 @@ pub fn disk_geo(disk: u8) -> Option<(u32, u32, u32)> {
     Some((h as u32, s as u32, c as u32))
 }
 
-/// 区画表 (Linux の block/partitions の msdos と efi: MBR の 4 つと GPT。区画はディスクの終わりまでに切る)。
-/// (始まり, セクタ数, 番号, PARTUUID: MBR は署名と番号、GPT は区画の GUID)
-fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) -> alloc::vec::Vec<(u64, u64, usize, String)> {
+/// 区画の使いみち (GPT の種類の GUID か、MBR の種類の番号から)
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// Linux のファイルシステム (root を言われなければ、はじめのこれ)
+    Root,
+    /// ESP か FAT (/boot に)
+    Boot,
+    Other,
+}
+
+/// 区画表の 1 つ。uuid は PARTUUID (MBR は署名と番号、GPT は区画の GUID)
+struct Found {
+    start: u64,
+    len: u64,
+    num: usize,
+    uuid: String,
+    kind: Kind,
+}
+
+/// 区画表 (Linux の block/partitions の msdos と efi: MBR の 4 つと GPT。区画はディスクの終わりまでに切る)
+fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) -> alloc::vec::Vec<Found> {
     let mut out = alloc::vec::Vec::new();
     let mut head = [0u8; SECTOR * 2];
     if read(0, &mut head).is_err() || head[510] != 0x55 || head[511] != 0xaa {
@@ -309,6 +348,7 @@ fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) ->
     }
     let fit = |start: u64, len: u64| (start < sectors).then(|| (start, len.min(sectors - start)));
     if head[446 + 4] == 0xee {
+        // GPT (保護用の MBR の後ろ、LBA 1 にヘッダー)
         let h = &head[SECTOR..SECTOR * 2];
         if &h[0..8] != b"EFI PART" {
             return out;
@@ -316,7 +356,7 @@ fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) ->
         let lba = u64::from_le_bytes(h[72..80].try_into().unwrap());
         let count = u32::from_le_bytes(h[80..84].try_into().unwrap()) as usize;
         let esize = u32::from_le_bytes(h[84..88].try_into().unwrap()) as usize;
-        if esize < 128 || count > 256 {
+        if esize < 128 || esize > SECTOR * 8 || count > 256 {
             return out;
         }
         let mut table = alloc::vec![0u8; (count * esize).div_ceil(SECTOR) * SECTOR];
@@ -325,15 +365,22 @@ fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) ->
         }
         for i in 0..count {
             let e = &table[i * esize..i * esize + 128];
+            let ty: [u8; 16] = e[0..16].try_into().unwrap();
             let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
             let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
-            if e[0..16] != [0; 16]
+            if ty != [0; 16]
                 && last >= first
-                && let Some((s, n)) = fit(first, last + 1 - first)
+                && let Some((start, len)) = fit(first, last + 1 - first)
             {
                 let g = swap_guid(e[16..32].try_into().unwrap());
                 let h = |r: core::ops::Range<usize>| g[r].iter().map(|c| format!("{:02x}", c)).collect::<String>();
-                out.push((s, n, i + 1, format!("{}-{}-{}-{}-{}", h(0..4), h(4..6), h(6..8), h(8..10), h(10..16))));
+                let uuid = format!("{}-{}-{}-{}-{}", h(0..4), h(4..6), h(6..8), h(8..10), h(10..16));
+                let kind = match ty {
+                    GPT_ROOT | GPT_LINUX_FS => Kind::Root,
+                    GPT_ESP => Kind::Boot,
+                    _ => Kind::Other,
+                };
+                out.push(Found { start, len, num: i + 1, uuid, kind });
             }
         }
     } else {
@@ -343,10 +390,15 @@ fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) ->
             let len = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
             if e[4] != 0
                 && len != 0
-                && let Some((s, n)) = fit(start, len)
+                && let Some((start, len)) = fit(start, len)
             {
                 let sig = u32::from_le_bytes(head[440..444].try_into().unwrap());
-                out.push((s, n, i + 1, format!("{:08x}-{:02x}", sig, i + 1)));
+                let kind = match e[4] {
+                    0x83 => Kind::Root,
+                    0x0b | 0x0c | 0x0e | 0xef => Kind::Boot,
+                    _ => Kind::Other,
+                };
+                out.push(Found { start, len, num: i + 1, uuid: format!("{:08x}-{:02x}", sig, i + 1), kind });
             }
         }
     }
@@ -443,21 +495,83 @@ pub fn io_stats(num: usize) -> [u64; 6] {
     IO.get(num).map(|c| core::array::from_fn(|i| c[i].load(Ordering::Relaxed))).unwrap_or([0; 6])
 }
 
+/// 足したディスクの区画の読み書き (範囲は見てある)
+fn gd_read(p: &Part, sector: u64, buf: &mut [u8], sleep: bool) -> Result<(), i64> {
+    let g = gendisk(p.disk).filter(|g| !g.dead).ok_or(-5)?;
+    let t0 = crate::timer::uptime_ns();
+    let r = (g.read)(g.key, p.start + sector, buf, sleep);
+    gd_count(p, false, (buf.len() / SECTOR) as u64, t0);
+    r
+}
+
+fn gd_write(p: &Part, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
+    let g = gendisk(p.disk).filter(|g| !g.dead).ok_or(-5)?;
+    if read_only(p) {
+        return Err(-30);
+    }
+    let t0 = crate::timer::uptime_ns();
+    let r = (g.write)(g.key, p.start + sector, buf, sleep);
+    gd_count(p, true, (buf.len() / SECTOR) as u64, t0);
+    r
+}
+
+// ---- 書いてよいディスク ----
+// aios.disks=root なら、書くのは root のあるディスクだけ: ほかのディスクは書けないものにし (BLKROGET が 1、書けば EROFS)、
+// NVMe は root= が名前で指さなければ起こしもしない。aios.disks=all なら Linux と同じにみな書ける。言わなければ CPU の
+// 種類のもの (arch の ONLY_ROOT_DISK): x86_64 の PC には、ほかの OS のディスクがある。動かしてからは BLKROSET
+// (blockdev --setrw) で、ディスクごとに書けるようにできる (CAP_SYS_ADMIN)
+
+/// みなに書いてよいか (aios.disks)
+fn write_all() -> bool {
+    match crate::dtb::arg("aios.disks") {
+        Some("all") => true,
+        Some("root") => false,
+        _ => !crate::arch::abi::ONLY_ROOT_DISK,
+    }
+}
+
+/// はじめのディスク (disk 0) の書けなくした区画 (Gendisk の ro_set と同じ)
+static RO0: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// 書けないか (Linux の bdev_read_only: ディスクが書けないか、ディスク全体か区画を書けなくした)
+pub fn read_only(p: &Part) -> bool {
+    let (hw, set) = match gendisk(p.disk) {
+        Some(g) => (g.ro, g.ro_set),
+        None => (false, RO0.load(Ordering::Relaxed)),
+    };
+    hw || set & (1 | 1 << p.num.min(31)) != 0
+}
+
+/// 書けなくする・書けるようにする (Linux の bdev_set_flag(BD_READ_ONLY))
+fn set_read_only(p: &Part, on: bool) {
+    let bit = 1 << p.num.min(31);
+    let set = |v: u32| if on { v | bit } else { v & !bit };
+    let v = match gendisk(p.disk) {
+        Some(g) => {
+            g.ro_set = set(g.ro_set);
+            g.ro_set
+        }
+        None => {
+            RO0.store(set(RO0.load(Ordering::Relaxed)), Ordering::Relaxed);
+            RO0.load(Ordering::Relaxed)
+        }
+    };
+    if p.disk == 0 && DEV.val() == Some(Dev::Nvme) {
+        // NVMe はドライバも自分で見る
+        nvme::set_writable(v & 1 == 0);
+    }
+}
+
 /// 区画 p の中の sector から読む
 pub fn read_part(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     let _p = crate::prof::span("block:read");
     if sector + (buf.len() / SECTOR) as u64 > p.len {
         return Err(-5);
     }
-    let t0 = crate::timer::uptime_ns();
-    if let Some(g) = gendisk(p.disk) {
-        if g.dead {
-            return Err(-5);
-        }
-        let r = (g.read)(g.key, p.start + sector, buf);
-        gd_count(p, false, (buf.len() / SECTOR) as u64, t0);
-        return r;
+    if p.disk != 0 {
+        return gd_read(p, sector, buf, true);
     }
+    let t0 = crate::timer::uptime_ns();
     crate::trace::blk(false, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_read(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
@@ -470,18 +584,13 @@ pub fn write_part(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     if sector + (buf.len() / SECTOR) as u64 > p.len || crate::debug::should_fail_io() {
         return Err(-5);
     }
-    let t0 = crate::timer::uptime_ns();
-    if let Some(g) = gendisk(p.disk) {
-        if g.dead {
-            return Err(-5);
-        }
-        if g.ro {
-            return Err(-30);
-        }
-        let r = (g.write)(g.key, p.start + sector, buf);
-        gd_count(p, true, (buf.len() / SECTOR) as u64, t0);
-        return r;
+    if p.disk != 0 {
+        return gd_write(p, sector, buf, true);
     }
+    if read_only(p) {
+        return Err(-30);
+    }
+    let t0 = crate::timer::uptime_ns();
     crate::trace::blk(true, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_write(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
@@ -528,22 +637,25 @@ pub fn proc_diskstats() -> String {
 }
 
 /// 回るディスクか (/sys/block/*/queue/rotational と cgroup の iocost の既定: Linux の virtio-blk は回るもの
-/// (BLK_FEAT_ROTATIONAL)、NVMe と SD (mmc) は回らない)
+/// (BLK_FEAT_ROTATIONAL)、USB の sd も回るもの (sd_read_block_characteristics で知らされなければ)、NVMe と SD (mmc) は
+/// 回らない)
 pub fn rotational() -> bool {
-    DEV.val() == Some(Dev::Virtio)
+    root().disk != 0 || DEV.val() == Some(Dev::Virtio)
 }
 
 /// ディスクの番号 (cgroup の io.stat と io.max の "MAJ:MIN"。区画でなくディスクそのもの)
 pub fn disk_dev() -> Option<(u32, u32)> {
+    if let Some(g) = gendisk(root().disk) {
+        return Some((g.major, g.first_minor));
+    }
     Some((major(DEV.val()?), 0))
 }
 
 /// cgroup の根の io.stat (Linux の blkcg_print_stat: ディスクごとに "MAJ:MIN" と、読み書きがあれば数。ディスクは 1 つ)
 pub fn cgroup_io_stat() -> String {
-    let Some(d) = DEV.val() else { return String::new() };
-    let ma = major(d);
-    let c = io_stats(0);
-    let mut s = format!("{}:0 ", ma);
+    let Some((ma, mi)) = disk_dev() else { return String::new() };
+    let c = part_io(&Part { num: 0, ..root() });
+    let mut s = format!("{}:{} ", ma, mi);
     if c[0] + c[3] > 0 {
         s += &format!("rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0", c[1] * SECTOR as u64, c[4] * SECTOR as u64, c[0], c[3]);
     }
@@ -554,7 +666,12 @@ pub fn cgroup_io_stat() -> String {
 /// root の区画から読む (extfs)。読んだバイトは読ませたスレッドの /proc/PID/io の read_bytes に (Linux の submit_bio)
 pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     crate::proc::io_add(crate::proc::IO_READ_BYTES, buf.len() as u64);
-    read_part(&root(), sector, buf)
+    let p = root();
+    if p.disk != 0 && sector + (buf.len() / SECTOR) as u64 <= p.len {
+        let _p = crate::prof::span("block:read");
+        return gd_read(&p, sector, buf, false);
+    }
+    read_part(&p, sector, buf)
 }
 
 /// root の区画から、眠って待って読む (extfs の読むだけの道。大きなロックはほかの CPU が使う)
@@ -565,6 +682,9 @@ pub fn read_wait(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     if sector + (buf.len() / SECTOR) as u64 > p.len {
         return Err(-5);
     }
+    if p.disk != 0 {
+        return gd_read(&p, sector, buf, true);
+    }
     let t0 = crate::timer::uptime_ns();
     crate::trace::blk(false, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_read_wait(dev()?, p.start + sector, buf);
@@ -574,14 +694,40 @@ pub fn read_wait(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
 }
 
 pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
-    write_part(&root(), sector, buf)
+    let p = root();
+    if p.disk != 0 && sector + (buf.len() / SECTOR) as u64 <= p.len {
+        let _p = crate::prof::span("block:write");
+        if crate::debug::should_fail_io() {
+            return Err(-5);
+        }
+        return gd_write(&p, sector, buf, false);
+    }
+    write_part(&p, sector, buf)
 }
 
 /// root の区画の sector から、pages (each バイトずつ) をつづけて、眠って待って書く (extfs の眠って書く書き出しの、
 /// ファイルの中身: キャッシュのページそのものから)。virtio と NVMe は写さずに 1 つの要求で (入るだけずつ)、SD は 1 つの
 /// バッファに写してから
 pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result<(), i64> {
+    let p = root();
+    if let Some(g) = gendisk(p.disk) {
+        let _p = crate::prof::span("block:write");
+        let n = (pages.len() * each / SECTOR) as u64;
+        if sector + n > p.len || g.dead || crate::debug::should_fail_io() {
+            return Err(-5);
+        }
+        if read_only(&p) {
+            return Err(-30);
+        }
+        let t0 = crate::timer::uptime_ns();
+        let r = (g.write_pages)(g.key, p.start + sector, pages, each, true);
+        gd_count(&p, true, n, t0);
+        return r;
+    }
     let d = dev()?;
+    if read_only(&root()) {
+        return Err(-30);
+    }
     // 写さずに渡せるのは virtio でかたまりを 2 つ以上入れられるときと NVMe (ページごとの PRP)。ほかは 1 つのバッファに写して
     let direct = (d == Dev::Virtio && virtio_blk::max_segs() > 1) || d == Dev::Nvme;
     let per = match d {
@@ -627,6 +773,12 @@ pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
     if sector + (buf.len() / SECTOR) as u64 > p.len || crate::debug::should_fail_io() {
         return Err(-5);
     }
+    if p.disk != 0 {
+        return gd_write(&p, sector, buf, true);
+    }
+    if read_only(&p) {
+        return Err(-30);
+    }
     let t0 = crate::timer::uptime_ns();
     crate::trace::blk(true, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_write_wait(dev()?, p.start + sector, buf);
@@ -638,6 +790,10 @@ pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
 /// 根のディスクの書きこみのキャッシュをディスクへ (Linux の blkdev_issue_flush)。キャッシュのないもの (SD) と、前の
 /// flush から書いていないものは何もしない。sleep なら眠って待つ
 pub fn flush(sleep: bool) -> Result<(), i64> {
+    if let Some(g) = gendisk(root().disk) {
+        let _p = crate::prof::span("block:flush");
+        return if g.dead { Err(-5) } else { (g.flush)(g.key, sleep) };
+    }
     let Ok(d) = dev() else { return Ok(()) };
     let _p = crate::prof::span("block:flush");
     match d {
@@ -696,7 +852,7 @@ fn getgeo(p: &Part) -> (u32, u32, u32) {
 
 /// 区画をだれかが使っているか (Linux の bd_holder: マウントの元、根のファイルシステム、スワップ)
 fn part_busy(p: &Part) -> bool {
-    if p.disk == 0 && *p == ROOT.val() {
+    if *p == ROOT.val() {
         return true;
     }
     let name = part_name(p);
@@ -719,6 +875,9 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
     };
     if others.iter().any(|q| q.start < e && s < q.start.saturating_add(q.len) && part_busy(q)) {
         return Err(-EBUSY);
+    }
+    if read_only(p) {
+        return Err(-1);
     }
     let _p = crate::prof::span("block:discard");
     let hw = if p.disk == 0 && dev() == Ok(Dev::Virtio) { virtio_blk::discard(s, count, zero, false) } else { Err(-EOPNOTSUPP) };
@@ -745,13 +904,16 @@ pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
     }
     let _p = crate::prof::span("block:discard");
     match dev() {
-        Ok(Dev::Virtio) => virtio_blk::discard(p.start + sector, count, false, false),
+        Ok(Dev::Virtio) if p.disk == 0 && !read_only(&p) => virtio_blk::discard(p.start + sector, count, false, false),
         _ => Err(-95),
     }
 }
 
 /// 根のディスクに書きこみのキャッシュがあるか (書いたものは flush までディスクにないかもしれない)
 pub fn write_cache() -> bool {
+    if let Some(g) = gendisk(root().disk) {
+        return g.wce;
+    }
     match dev() {
         Ok(Dev::Virtio) => virtio_blk::writeback() == Some(true),
         Ok(Dev::Nvme) => nvme::ident().is_some_and(|i| i.vwc),
@@ -759,7 +921,7 @@ pub fn write_cache() -> bool {
     }
 }
 
-/// 根のディスクの全体 (番号 0 の区画)
+/// はじめのディスクの全体 (番号 0 の区画)
 pub fn root_disk() -> Part {
     PARTS.get().first().copied().unwrap_or(Part { start: 0, len: 0, num: 0, disk: 0 })
 }
@@ -833,35 +995,53 @@ fn swap_guid(r: [u8; 16]) -> [u8; 16] {
 
 /// root= で選ぶもの
 enum Want {
+    /// はじめのディスクの区画の番号
     Num(usize),
-    /// GPT の区画の GUID (ディスク上の並び)
-    PartGuid([u8; 16]),
-    /// MBR: ディスクの署名と番号
-    PartMbr(u32, usize),
+    /// 足したディスクの名前と区画の番号 (sda と 2)
+    Sd(String, usize),
+    /// PARTUUID (GPT の区画の GUID か、MBR のディスクの署名と番号。小文字)
+    PartUuid(String),
     /// ext の UUID
     FsUuid([u8; 16]),
 }
 
+impl Want {
+    /// 足したディスク (USB) も見るか
+    fn added(&self) -> bool {
+        !matches!(self, Want::Num(_))
+    }
+
+    /// 区画 p (PARTUUID は uuid) がそれか
+    fn is(&self, p: &Part, uuid: &str) -> bool {
+        match self {
+            Want::Num(n) => p.disk == 0 && *n == p.num,
+            Want::Sd(name, n) => *n == p.num && gendisk(p.disk).is_some_and(|g| g.name == *name),
+            Want::PartUuid(u) => p.num != 0 && u == uuid,
+            Want::FsUuid(u) => fs_uuid(p) == Some(*u),
+        }
+    }
+}
+
 fn parse_root(r: &str) -> Option<Want> {
     if let Some(u) = r.strip_prefix("PARTUUID=") {
-        if let Some((sig, n)) = u.split_once('-').filter(|(a, _)| a.len() == 8 && u.len() == 11) {
-            return Some(Want::PartMbr(u32::from_str_radix(sig, 16).ok()?, usize::from_str_radix(n, 16).ok()?));
-        }
-        return hex16(u).map(|g| Want::PartGuid(swap_guid(g)));
+        return Some(Want::PartUuid(u.to_ascii_lowercase()));
     }
     if let Some(u) = r.strip_prefix("UUID=") {
         return hex16(u).map(Want::FsUuid);
     }
     // 最後の数字 (vda2 の 2、mmcblk0p2 の 2)
     let digits = r.len() - r.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-    let n = &r[r.len() - digits..];
-    (r.contains('p') || r.starts_with("/dev/vd") || r.starts_with("/dev/sd")).then(|| n.parse::<usize>().ok().map(Want::Num)).flatten()
+    let (name, n) = r.split_at(r.len() - digits);
+    if let Some(sd) = name.strip_prefix("/dev/").filter(|s| s.starts_with("sd")) {
+        return Some(Want::Sd(sd.into(), n.parse().unwrap_or(0)));
+    }
+    (r.contains('p') || r.starts_with("/dev/vd")).then(|| n.parse::<usize>().ok().map(Want::Num)).flatten()
 }
 
 /// 区画の中の ext の UUID
-fn fs_uuid(d: Dev, p: &Part) -> Option<[u8; 16]> {
+fn fs_uuid(p: &Part) -> Option<[u8; 16]> {
     let mut sb = [0u8; SECTOR * 2];
-    raw_read(d, p.start + 2, &mut sb).ok()?;
+    read_part(p, 2, &mut sb).ok()?;
     (u16::from_le_bytes([sb[56], sb[57]]) == 0xef53).then(|| sb[104..120].try_into().unwrap())
 }
 
@@ -891,21 +1071,62 @@ const fn guid(s: &[u8; 36]) -> [u8; 16] {
 }
 
 const GPT_ESP: [u8; 16] = guid(b"C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
-const GPT_ROOT_ARM64: [u8; 16] = guid(b"B921B045-1DF0-41C3-AF44-4C6F280D3FAE");
+/// Discoverable Partitions Specification の、この CPU の種類の root
+const GPT_ROOT: [u8; 16] = guid(crate::arch::abi::GPT_ROOT);
 const GPT_LINUX_FS: [u8; 16] = guid(b"0FC63DAF-8483-4772-8E79-3D69D8477DE4");
 
-/// ディスクを見つけ、root と boot の区画を決める
-pub fn init() -> bool {
-    let d = if virtio_blk::init() {
-        Dev::Virtio
-    } else if nvme::init() {
-        Dev::Nvme
+/// ディスクを見つけ、root と boot の区画を決める。はじめのディスク (virtio、NVMe、SD のどれか) になければ、USB の
+/// ストレージからも (Linux の rootwait のように、つながるのを待って)。root があれば true
+fn init() -> bool {
+    let arg = crate::dtb::arg("root");
+    let want = arg.and_then(parse_root);
+    let all = write_all();
+    // NVMe は、書いてよいのが root のディスクだけのときは、名前で言われたときだけ起こす (ほかの OS のディスクかもしれない)
+    let named = arg.is_some_and(|r| r.starts_with("/dev/nvme"));
+    let dev = if named && nvme::init() {
+        Some(Dev::Nvme)
+    } else if virtio_blk::init() {
+        Some(Dev::Virtio)
+    } else if !named && all && nvme::init() {
+        Some(Dev::Nvme)
     } else if sd::init() {
-        Dev::Sd
+        Some(Dev::Sd)
     } else {
-        return false;
+        None
     };
-    DEV.set(Some(d));
+    if !named && !all && crate::pci::devs().iter().any(|d| d.class == 0x010802) {
+        println!("block: leaving the NVMe disk alone (aios.disks=all or root=/dev/nvme0n1pN to use it)");
+    }
+    let mut root = None;
+    if let Some(d) = dev {
+        DEV.set(Some(d));
+        RO0.store(!all as u32, Ordering::Relaxed);
+        nvme::set_writable(all);
+        root = scan_first(d, want.as_ref());
+    }
+    if root.is_none() && want.as_ref().is_some_and(Want::added) {
+        root = added_root(want.as_ref().unwrap());
+    }
+    match &root {
+        Some((r, b)) => {
+            println!("block: root {} (sector {})", part_name(r), r.start);
+            ROOT.set(*r);
+            if let Some(b) = b {
+                println!("block: boot {} (sector {})", part_name(b), b.start);
+                BOOT.set(Some(*b));
+            }
+            // root のあるディスクには書いてよい
+            set_read_only(&Part { num: 0, ..*r }, false);
+        }
+        None if want.is_some() => println!("block: {} not found", arg.unwrap_or("")),
+        None => {}
+    }
+    root.is_some()
+}
+
+/// はじめのディスク d の区画を見て、root と boot を選ぶ。root= がなければ、区画のない ext はディスク全体、あれば
+/// Linux のファイルシステムのはじめのもの
+fn scan_first(d: Dev, want: Option<&Want>) -> Option<(Part, Option<Part>)> {
     let whole = match d {
         Dev::Virtio => virtio_blk::capacity(),
         Dev::Nvme => nvme::capacity(),
@@ -914,89 +1135,46 @@ pub fn init() -> bool {
     if let Some(n) = whole {
         PARTS.get_mut().push(Part { start: 0, len: n, num: 0, disk: 0 });
     }
-    let want = crate::dtb::arg("root").and_then(parse_root);
-    let mut head = [0u8; SECTOR * 4];
-    if raw_read(d, 0, &mut head).is_err() {
-        return true;
+    let mut sb = [0u8; SECTOR];
+    if want.is_none() && raw_read(d, 2, &mut sb).is_ok() && u16::from_le_bytes([sb[56], sb[57]]) == 0xef53 {
+        return Some((ROOT.val(), None));
     }
-    // ディスク全体が ext なら区画はない
-    if u16::from_le_bytes([head[1024 + 56], head[1024 + 57]]) == 0xef53 && want.is_none() {
-        return true;
-    }
-    if head[510] != 0x55 || head[511] != 0xaa {
-        return true;
-    }
-    let mut root: Option<Part> = None;
-    let mut boot: Option<Part> = None;
-    // id: GPT なら区画の GUID、MBR なら (署名, 番号) で照らし合わせる
-    let sig = u32::from_le_bytes(head[440..444].try_into().unwrap());
-    let mut pick = |p: Part, guid: Option<[u8; 16]>, is_root: bool, is_boot: bool| {
+    let (mut root, mut boot) = (None, None);
+    for f in scan_parts(&|s, b| raw_read(d, s, b), whole.unwrap_or(u64::MAX)) {
+        let p = Part { start: f.start, len: f.len, num: f.num, disk: 0 };
         PARTS.get_mut().push(p);
-        let chosen = match &want {
-            Some(Want::Num(n)) => *n == p.num,
-            Some(Want::PartGuid(g)) => guid == Some(*g),
-            Some(Want::PartMbr(s, n)) => guid.is_none() && *s == sig && *n == p.num,
-            Some(Want::FsUuid(u)) => fs_uuid(d, &p) == Some(*u),
-            None => is_root,
-        };
-        if chosen && root.is_none() {
+        if root.is_none() && want.map_or(f.kind == Kind::Root, |w| w.is(&p, &f.uuid)) {
             root = Some(p);
         }
-        if is_boot && boot.is_none() {
+        if boot.is_none() && f.kind == Kind::Boot {
             boot = Some(p);
         }
-    };
-    if head[446 + 4] == 0xee {
-        // GPT (保護用の MBR の後ろ、LBA 1 にヘッダー)
-        let h = &head[SECTOR..SECTOR * 2];
-        if &h[0..8] != b"EFI PART" {
-            return true;
-        }
-        let lba = u64::from_le_bytes(h[72..80].try_into().unwrap());
-        let count = u32::from_le_bytes(h[80..84].try_into().unwrap()) as usize;
-        let esize = u32::from_le_bytes(h[84..88].try_into().unwrap()) as usize;
-        if esize < 128 || count > 256 {
-            return true;
-        }
-        let mut table = alloc::vec![0u8; (count * esize).div_ceil(SECTOR) * SECTOR];
-        if raw_read(d, lba, &mut table).is_err() {
-            return true;
-        }
-        for i in 0..count {
-            let e = &table[i * esize..i * esize + 128];
-            let ty: [u8; 16] = e[0..16].try_into().unwrap();
-            if ty == [0; 16] {
-                continue;
+    }
+    root.map(|r| (r, boot))
+}
+
+/// 足したディスク (USB のストレージ) から root を探す: xHCI を起こし、つながるのを待つ
+fn added_root(want: &Want) -> Option<(Part, Option<Part>)> {
+    const WAIT_MS: u64 = 10_000;
+    if !crate::usbstor::init() {
+        return None;
+    }
+    let end = crate::timer::uptime_ns() + WAIT_MS * 1_000_000;
+    let mut seen = 0;
+    loop {
+        for (_, g) in gendisks().skip(seen) {
+            seen += 1;
+            if let Some(i) = g.parts.iter().zip(&g.uuids).position(|(p, u)| want.is(p, u)) {
+                let boot = g.parts.iter().zip(&g.kinds).find(|(_, k)| **k == Kind::Boot).map(|(p, _)| *p);
+                return Some((g.parts[i], boot));
             }
-            let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
-            let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
-            let p = Part { start: first, len: last + 1 - first, num: i + 1, disk: 0 };
-            pick(p, Some(e[16..32].try_into().unwrap()), ty == GPT_ROOT_ARM64 || ty == GPT_LINUX_FS, ty == GPT_ESP);
         }
-    } else {
-        for i in 0..4 {
-            let e = &head[446 + i * 16..446 + i * 16 + 16];
-            let ty = e[4];
-            let start = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
-            let len = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
-            if ty == 0 || start == 0 {
-                continue;
-            }
-            pick(Part { start, len, num: i + 1, disk: 0 }, None, ty == 0x83, matches!(ty, 0x0b | 0x0c | 0x0e | 0xef));
+        if crate::timer::uptime_ns() > end {
+            return None;
         }
+        crate::xhci::hub_work();
+        core::hint::spin_loop();
     }
-    if root.is_none() && want.is_some() {
-        println!("block: {} not found", crate::dtb::arg("root").unwrap_or(""));
-    }
-    if let Some(r) = root {
-        println!("block: root {} (sector {})", part_name(&r), r.start);
-        ROOT.set(r);
-    }
-    if let Some(b) = boot {
-        println!("block: boot {} (sector {})", part_name(&b), b.start);
-        BOOT.set(Some(b));
-    }
-    true
 }
 
 // ---- 開いたディスクや区画 (file::Kind::Ops。Linux の def_blk_fops)。セクタに合わないところは読んでから書く ----
@@ -1101,13 +1279,17 @@ impl crate::file::FileOps for BlockFile {
         blk_read(&self.0, pos, dst)
     }
     fn write_at(&self, pos: usize, src: &[u8]) -> Result<usize, i64> {
+        // Linux の blkdev_write_iter
+        if read_only(&self.0) {
+            return Err(-1);
+        }
         blk_write(&self.0, pos, src)
     }
     fn size(&self) -> Option<i64> {
         Some(blk_size(&self.0) as i64)
     }
     fn bdev(&self) -> Option<(bool, u32)> {
-        Some((gendisk(self.0.disk).is_some_and(|g| g.ro), SECTOR as u32))
+        Some((read_only(&self.0), SECTOR as u32))
     }
     fn stat(&self) -> crate::file::Stat {
         let (ma, mi) = dev_of_part(&self.0);
@@ -1125,10 +1307,11 @@ impl crate::file::FileOps for BlockFile {
     }
     /// BLKGETSIZE64 (バイト数)、BLKGETSIZE (セクタ数)、ディスクの形 (BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKIOOPT、
     /// BLKALIGNOFF、BLKDISCARDZEROES (いつも 0) と HDIO_GETGEO (getgeo と区画の始まり))、BLKBSZGET (Linux の
-    /// set_init_blocksize: 論理ブロックから、大きさが割りきれるあいだ 2 倍に、ページまで)、BLKROGET (書けないか)、
+    /// set_init_blocksize: 論理ブロックから、大きさが割りきれるあいだ 2 倍に、ページまで)、BLKROGET と BLKROSET (書けないか)、
     /// 捨てる (BLKDISCARD)、0 にする (BLKZEROOUT)、消す (BLKSECDISCARD: できない)、BLKRAGET (先読みのセクタ数: Linux の
     /// bdi の ra_pages。根のディスクは bdi_file と同じ)
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
+        const BLKROSET: u64 = 0x125d;
         const BLKROGET: u64 = 0x125e;
         const BLKGETSIZE: u64 = 0x1260;
         const BLKRAGET: u64 = 0x1263;
@@ -1160,7 +1343,7 @@ impl crate::file::FileOps for BlockFile {
         let g = gendisk(self.0.disk);
         let lim = limits(&self.0);
         let size = blk_size(&self.0) as u64;
-        let ro = g.as_ref().is_some_and(|g| g.ro);
+        let ro = read_only(&self.0);
         Some(match req {
             BLKGETSIZE64 => out(&size.to_le_bytes()),
             BLKGETSIZE => out(&(size / SECTOR as u64).to_le_bytes()),
@@ -1177,6 +1360,16 @@ impl crate::file::FileOps for BlockFile {
                 }
                 u32_out(b as u32)
             }
+            // Linux の blkdev_roset
+            BLKROSET => (|| {
+                if !crate::proc::current().cred.has_cap(crate::cred::CAP_SYS_ADMIN) {
+                    return Err(-13);
+                }
+                let mut b = [0u8; 4];
+                crate::proc::current().pt().copy_in(&mut b, arg).ok_or(-EFAULT)?;
+                set_read_only(&self.0, b != [0; 4]);
+                Ok(0)
+            })(),
             BLKROGET => out(&(ro as i32).to_le_bytes()),
             BLKRAGET => out(&(g.as_ref().map_or(if rotational() { 8192 } else { 128 }, |g| g.ra_kb) as u64 * 2).to_le_bytes()),
             // Linux の blk_ioctl_discard: 捨てられなければ EOPNOTSUPP、書けるように開いていなければ EBADF、書けない

@@ -10,6 +10,11 @@ pub const EM: u16 = 62;
 /// AUDIT_ARCH_X86_64 (EM_X86_64 と、64 ビットと little endian の印)
 pub const AUDIT_ARCH: u32 = 0xc000_003e;
 
+/// GPT の root の区画の種類 (Discoverable Partitions Specification の SD_GPT_ROOT_X86_64)
+pub const GPT_ROOT: &[u8; 36] = b"4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709";
+/// 言わなければ、root のあるディスクのほかには書かない (block.rs の aios.disks): PC には、ほかの OS のディスクがある
+pub const ONLY_ROOT_DISK: bool = true;
+
 // open のフラグ (asm-generic のまま)
 pub const O_DIRECTORY: u32 = 0o200000;
 pub const O_NOFOLLOW: u32 = 0o400000;

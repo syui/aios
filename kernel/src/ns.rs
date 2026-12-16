@@ -406,9 +406,9 @@ fn current_uname(c: &crate::cred::Cred) -> Uname {
     }
 }
 
-/// いまのプロセスから見た uname の形
+/// いまのプロセスから見た uname の形 (起動のとき、まだプロセスがなければ、はじめの UTS のもの)
 pub fn uname() -> Uname {
-    current_uname(&crate::proc::current().cred)
+    current_uname(crate::proc::current_cred_ref())
 }
 
 /// uname の形を変える (いまのプロセスの UTS の)。許しは呼ぶほう (sysctl の書き手) で見る (ホスト名と同じ)
