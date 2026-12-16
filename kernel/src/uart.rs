@@ -90,9 +90,13 @@ pub fn early_init() {
     hw::early_init();
 }
 
-/// 受信の割り込みを有効にする (irq::init の後)
+/// 受信の割り込みを有効にする (irq::init の後)。口がなければ開けない: PC のつながっていない ISA の線は、上がったままに見える
+/// ので、レベルで受けると鳴りつづけて、起動が進まない
 pub fn init() {
     hw::init();
+    if !hw::present() {
+        return;
+    }
     hw::rx_irq(true);
     crate::irq::enable(irq());
 }
