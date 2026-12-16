@@ -95,7 +95,8 @@ def check(name, args):
     else:
         for cmd, want in STEPS:
             at = len(buf)
-            p.stdin.write(cmd.encode() + b"\n")
+            # Enter は CR: シェルが行の編集 (raw) に入っていれば、LF では行が終わらない (cooked なら ICRNL が LF にする)
+            p.stdin.write(cmd.encode() + b"\r")
             p.stdin.flush()
             ok = until(b"\n" + want.encode() + b"\n", 15, at)
             print("%s %s: %s" % ("ok" if ok else "FAIL", name, cmd))

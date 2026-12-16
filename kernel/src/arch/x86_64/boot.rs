@@ -265,8 +265,10 @@ boot_dtb:
 .global boot_pml4
 boot_pml4:
     .skip   4096
+.global boot_pdpt_id
 boot_pdpt_id:
     .skip   4096
+.global boot_pd_id
 boot_pd_id:
     .skip   4096
 boot_pdpt_hi:

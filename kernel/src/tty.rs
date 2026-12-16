@@ -67,7 +67,7 @@ const OUTQ: usize = 64 * 1024;
 /// 入力の列で「ここでファイルの終わり」(行頭の Ctrl-D) を表す印
 const EOF_MARK: u16 = 0x100;
 
-/// カーネルの struct termios (36 バイト)
+/// カーネルの struct termios (36 バイト) と、うしろに速さの 2 つがついた termios2 (44 バイト)
 #[derive(Clone, Copy)]
 pub struct Termios {
     pub iflag: u32,
@@ -76,6 +76,27 @@ pub struct Termios {
     pub lflag: u32,
     pub line: u8,
     pub cc: [u8; NCCS],
+    pub ispeed: u32,
+    pub ospeed: u32,
+}
+
+/// c_cflag の速さ (CBAUD) が「c_ispeed と c_ospeed の数のまま」
+const BOTHER: u32 = 0o10000;
+const CBAUD: u32 = 0o10017;
+/// c_cflag の入力の速さのところ (IBSHIFT)
+const IBSHIFT: u32 = 16;
+/// B0 から B4000000 までの速さ (Linux の baud_table)。B57600 からは BOTHER のビットに 1 から足していく
+static BAUD: [u32; 31] = [
+    0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600,
+    1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000,
+];
+
+/// c_cflag の速さ b を数に (BOTHER なら other)
+fn baud(b: u32, other: u32) -> u32 {
+    match b & CBAUD {
+        BOTHER => other,
+        b => BAUD[if b & BOTHER != 0 { (b & !BOTHER) + 15 } else { b } as usize],
+    }
 }
 
 impl Termios {
@@ -87,24 +108,32 @@ impl Termios {
         line: 0,
         // ^C ^\ DEL ^U ^D 0 1 0 ^Q ^S ^Z 0 ^R ^O ^W ^V 0 0 0
         cc: [3, 0x1c, 0x7f, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a, 0, 0x12, 0x0f, 0x17, 0x16, 0, 0, 0],
+        ispeed: 38400,
+        ospeed: 38400,
     };
 
-    fn to_bytes(&self) -> [u8; 36] {
-        let mut b = [0u8; 36];
+    fn to_bytes(&self) -> [u8; 44] {
+        let mut b = [0u8; 44];
         b[0..4].copy_from_slice(&self.iflag.to_le_bytes());
         b[4..8].copy_from_slice(&self.oflag.to_le_bytes());
         b[8..12].copy_from_slice(&self.cflag.to_le_bytes());
         b[12..16].copy_from_slice(&self.lflag.to_le_bytes());
         b[16] = self.line;
         b[17..36].copy_from_slice(&self.cc);
+        b[36..40].copy_from_slice(&self.ispeed.to_le_bytes());
+        b[40..44].copy_from_slice(&self.ospeed.to_le_bytes());
         b
     }
 
-    fn from_bytes(b: &[u8; 36]) -> Termios {
+    /// 速さは c_cflag から決めて数にもする (Linux の set_termios): BOTHER でなければ b の数は見ない
+    fn from_bytes(b: &[u8; 44]) -> Termios {
         let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
         let mut cc = [0u8; NCCS];
         cc.copy_from_slice(&b[17..36]);
-        Termios { iflag: w(0), oflag: w(4), cflag: w(8), lflag: w(12), line: b[16], cc }
+        let cflag = w(8);
+        let ospeed = baud(cflag, w(40));
+        let ispeed = if cflag >> IBSHIFT & CBAUD == 0 { ospeed } else { baud(cflag >> IBSHIFT, w(36)) };
+        Termios { iflag: w(0), oflag: w(4), cflag, lflag: w(12), line: b[16], cc, ispeed, ospeed }
     }
 }
 
@@ -854,6 +883,11 @@ const TCGETS: u64 = 0x5401;
 const TCSETS: u64 = 0x5402;
 const TCSETSW: u64 = 0x5403;
 const TCSETSF: u64 = 0x5404;
+/// 速さを数で持つ termios2 のもの。glibc は 2.42 から、tcgetattr も isatty もこれだけ
+const TCGETS2: u64 = 0x802c542a;
+const TCSETS2: u64 = 0x402c542b;
+const TCSETSW2: u64 = 0x402c542c;
+const TCSETSF2: u64 = 0x402c542d;
 const TCSBRK: u64 = 0x5409;
 const TCXONC: u64 = 0x540a;
 const TCFLSH: u64 = 0x540b;
@@ -902,18 +936,31 @@ fn check_change(tty: &TtyRef) -> Result<(), i64> {
 }
 
 pub fn ioctl(tty: &TtyRef, master: bool, req: u64, arg: usize) -> Result<i64, i64> {
-    if !master && matches!(req, TCSETS | TCSETSW | TCSETSF | TCFLSH | TCXONC | TCSBRK | TIOCSPGRP) {
+    if !master && matches!(req, TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 | TCFLSH | TCXONC | TCSBRK | TIOCSPGRP) {
         check_change(tty)?;
     }
     match req {
         TCGETS => {
             let b = tty.borrow().t.to_bytes();
+            out(arg, &b[..36])?;
+        }
+        TCGETS2 => {
+            let b = tty.borrow().t.to_bytes();
             out(arg, &b)?;
         }
-        TCSETS | TCSETSW | TCSETSF => {
-            let t = Termios::from_bytes(&inp::<36>(arg)?);
+        TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 => {
+            let b = if matches!(req, TCSETS | TCSETSW | TCSETSF) {
+                // 速さの数はいまのまま
+                let old = inp::<36>(arg)?;
+                let mut b = tty.borrow().t.to_bytes();
+                b[..36].copy_from_slice(&old);
+                b
+            } else {
+                inp::<44>(arg)?
+            };
+            let t = Termios::from_bytes(&b);
             let mut tt = tty.borrow_mut();
-            if req == TCSETSF {
+            if matches!(req, TCSETSF | TCSETSF2) {
                 tt.flush_input();
             }
             let was = tt.canon();

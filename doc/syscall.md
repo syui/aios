@@ -36,6 +36,9 @@ tty.rs の check_change: うしろのジョブが端末の設定を変える (TC
 (無視かブロックしていれば通る)。前に出して続ければ ioctl をやりなおす (tty_check_change と ERESTARTSYS)。test/ttou.c は手本の
 Linux (UNIX98_PTYS と /dev/pts を足した) と 12 行同じ。
 
+端末の設定は termios2 (速さを数でも) で持ち、TCGETS と TCSETS* は前の 36 バイト、TCGETS2 と TCSETS2* は 44 バイト。glibc は 2.42 から
+tcgetattr も isatty も TCGETS2 だけを使う。test/termios2.c。
+
 ### fcntl の持ち主と O_ASYNC (SIGIO、SIGURG)
 
 fasync.rs (core。Linux の fs/fcntl.c)。
