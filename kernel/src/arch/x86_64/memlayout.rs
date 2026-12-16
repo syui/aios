@@ -153,10 +153,10 @@ pub fn map_device(pa: usize, len: usize) -> Option<usize> {
 
 /// カーネルのスタックの写し (Linux の VMAP_STACK): VMAP_VA の 256 GiB 先の 1 GiB に、32 KiB ごとに 16 KiB のスタックを 4 KiB の
 /// ページで写し、あいだの 16 KiB は写さない (ガード)。あふれるとフォルトを積めずにダブルフォルトになり、別のスタック (IST) で
-/// 知らせる (trap.rs)
+/// 知らせる (trap.rs)。NVIDIA のドライバを入れたカーネルでは、どちらも 2 倍 (RM は深く、その途中で割り込みも受ける)
 const KSTACK_SLOT: usize = 256;
 pub const KSTACK_VA: usize = VMAP_VA + KSTACK_SLOT * GIB;
-pub const KSTACK_SIZE: usize = 16 * 1024;
+pub const KSTACK_SIZE: usize = if cfg!(aios_nvidia) { 32 } else { 16 } * 1024;
 pub const KSTACK_STRIDE: usize = 2 * KSTACK_SIZE;
 const KSTACK_SPAN: usize = crate::proc::NPROC * KSTACK_STRIDE;
 static KSTACK_PA: AtomicUsize = AtomicUsize::new(0);
@@ -178,6 +178,11 @@ pub fn is_guard(va: usize) -> bool {
     k < KSTACK_SPAN && k % KSTACK_STRIDE < KSTACK_SIZE
 }
 
+/// VMAP_VA の先の 1 GiB (slot 番目) に、PD のページ pd を置く。だれも使っていなかったところだけ
+pub fn set_vmap_slot(slot: usize, pd: usize) {
+    unsafe { (*(&raw mut boot_pdpt_vmap))[slot] = v2p(pd) as u64 | 3 };
+}
+
 /// stacks (KSTACK_SIZE のスタックが NPROC こ並んだもの) を KSTACK_VA から写す。i 番めのスタックは KSTACK_VA + i * KSTACK_STRIDE
 /// から。最初のプロセスの前に 1 度呼ぶ
 pub fn map_kstacks(stacks: usize) {
@@ -195,7 +200,7 @@ pub fn map_kstacks(stacks: usize) {
             }
         }
     }
-    unsafe { (*(&raw mut boot_pdpt_vmap))[KSTACK_SLOT] = v2p(pd.as_ptr() as usize) as u64 | 3 };
+    set_vmap_slot(KSTACK_SLOT, pd.as_ptr() as usize);
 }
 
 /// [va, va + len) がカーネルのスタックかもしれないところ (カーネルの中の起動のスタック、物理メモリの写し、写したスタック) か:

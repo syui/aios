@@ -124,6 +124,13 @@ pub fn wait_irq() {
 
 // ---- 割り込み ----
 
+/// たまっている割り込みを、ここで受ける (長く走るドライバが、大きなロックもスピンロックも持たないところで)。sti の次の
+/// 命令までは受けないので、1 つはさむ
+#[cfg(aios_nvidia)]
+pub fn intr_window() {
+    unsafe { asm!("sti", "nop", "cli") };
+}
+
 /// RFLAGS の IF (割り込みを受ける印)
 const IF: u64 = 1 << 9;
 

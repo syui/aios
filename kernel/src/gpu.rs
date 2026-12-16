@@ -516,7 +516,7 @@ impl crate::file::FileOps for FbFile {
             if off + len > crate::vm::pg_up(g.size()) {
                 return Err(crate::why::inval());
             }
-            Ok(crate::vm::Backing::Pages { pages: g.pages.clone(), off, hold: None })
+            Ok(crate::vm::Backing::Pages { pages: g.pages.clone(), off, ro: false, hold: None })
         })())
     }
 }

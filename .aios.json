@@ -35,7 +35,7 @@
               "x86-abi", "x86-sysno", "x86-legacy", "x86-regs", "x86-sigframe", "x86-cpufeat", "x86-cpuvuln", "x86-hwdebug", "x86-vdso", "x86-smpboot", "x86-power", "x86-mmio", "x86-serial", "x86-rtc"],
     "extra": ["aiproc", "apparmor", "bcm2835_rng", "cgroup", "cgroup1", "block", "efi", "efirt", "efivarfs", "epoll", "extfs", "gpu", "drm", "syncobj", "kms", "edid", "htree", "inet", "inotify", "fanotify", "fuse", "loopdev", "locks", "input", "usbhid", "usbfs",
               "usbstor", "jbd2", "landlock", "lsm_syscalls", "module", "pci", "nvme", "nvidia", "xhci", "net", "addrconf", "igmp", "mld", "netif", "netlink", "nftables", "nfhook", "conntrack", "ctnetlink", "audit", "auditfilter", "procfs", "lockstat", "prof", "fail",
-              "trace", "whylog", "sd", "seccomp", "securityfs", "socket", "sockfilter", "perf", "pmu", "x86-pmu", "ptrace", "kcmp", "splice", "sound", "swap", "sysctl", "sysfs", "sysusb", "sysscsi", "sysacpi", "systty", "sysmisc", "hwrng", "aml", "ged", "sysrq",
+              "trace", "whylog", "sd", "seccomp", "securityfs", "socket", "sockfilter", "perf", "pmu", "x86-vmap", "x86-pmu", "ptrace", "kcmp", "splice", "sound", "swap", "sysctl", "sysfs", "sysusb", "sysscsi", "sysacpi", "systty", "sysmisc", "hwrng", "aml", "ged", "sysrq",
               "posix_timers", "timerfd", "signalfd", "msg", "sem", "newmount", "shm", "unix", "vfat", "virtio", "virtio_blk", "virtio_net", "virtio_rng"],
     "quirk": ["tty-root-fdlink", "sound-min-period", "qemu-uart-burst"]
   },

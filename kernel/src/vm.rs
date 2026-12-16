@@ -1541,8 +1541,10 @@ pub enum Backing {
     Pages {
         pages: alloc::rc::Rc<Vec<*mut u8>>,
         off: usize,
+        /// 書ける写しにはしない (NVIDIA の RM が読むだけと決めたもの: Linux の VM_MAYWRITE を外したもの)
+        ro: bool,
         #[allow(dead_code)]
-        hold: Option<crate::file::FileRef>,
+        hold: Option<alloc::rc::Rc<dyn core::any::Any>>,
     },
 }
 
@@ -2578,9 +2580,11 @@ impl PageTable {
             return None;
         }
         self.unmap_inner(start, end);
+        let nowrite = matches!(back, Backing::Pages { ro: true, .. });
+        let prot = if nowrite { prot & !PROT_WRITE } else { prot };
         self.note(b'm', start, end, prot);
         self.last_end = end;
-        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0 });
+        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, ra: 0 });
         // 共有の無名メモリは、fork のあとも同じページを指すように今作る
         if shared && matches!(self.vmas[&start].back, Backing::Anon) {
             let mut va = start;

@@ -8660,7 +8660,7 @@ impl file::FileOps for InetFile {
         Some(if prot & (PROT_WRITE | PROT_EXEC) != 0 {
             Err(-EPERM)
         } else {
-            Ok(crate::vm::Backing::Pages { pages: Rc::new(Vec::new()), off, hold: Some(fr.clone()) })
+            Ok(crate::vm::Backing::Pages { pages: Rc::new(Vec::new()), off, ro: false, hold: Some(fr.clone()) })
         })
     }
 }

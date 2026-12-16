@@ -1172,7 +1172,7 @@ impl crate::file::FileOps for SndPcmFile {
     }
     /// リングバッファのページ
     fn mmap(&self, _fr: &crate::file::FileRef, off: usize, len: usize, _prot: u64) -> Option<Result<crate::vm::Backing, i64>> {
-        Some(mmap_pages(off, len).map(|pages| crate::vm::Backing::Pages { pages, off, hold: None }))
+        Some(mmap_pages(off, len).map(|pages| crate::vm::Backing::Pages { pages, off, ro: false, hold: None }))
     }
     fn release(&self) {
         close_pcm();

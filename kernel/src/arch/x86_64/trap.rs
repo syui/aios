@@ -574,7 +574,7 @@ extern "C" fn trap_fatal(tf: &TrapFrame) -> ! {
     regs(tf);
     let a = cr2() as usize;
     if tf.vec == 8 && is_guard(a) {
-        // ガード (下の 16 KiB) は、その上のスタックのもの
+        // ガード (下の同じ大きさ) は、その上のスタックのもの
         let lo = KSTACK_VA + (a - (KSTACK_VA - KSTACK_SIZE)) / KSTACK_STRIDE * KSTACK_STRIDE;
         println!("Task stack:     [{:#018x}..{:#018x}]", lo, lo + KSTACK_SIZE);
         match proc::try_current() {

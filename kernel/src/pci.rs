@@ -674,7 +674,10 @@ static ENABLED: [core::sync::atomic::AtomicBool; 255] = [const { core::sync::ato
 
 /// aios にある PCI のドライバ (Linux の pci_register_driver の名前: /sys/bus/pci/drivers/NAME。ドライバは装置が
 /// なくても置く)
+#[cfg(not(aios_nvidia))]
 pub const DRIVERS: [&str; 3] = ["nvme", "virtio-pci", "xhci_hcd"];
+#[cfg(aios_nvidia)]
+pub const DRIVERS: [&str; 4] = ["nvidia", "nvme", "virtio-pci", "xhci_hcd"];
 /// /sys/bus/pci/drivers/NAME のファイル (Linux の driver の bind、unbind、uevent と、PCI の new_id、remove_id。どれも
 /// 書くだけ 0200)
 pub const DRIVER_FILES: [&str; 5] = ["bind", "new_id", "remove_id", "uevent", "unbind"];
@@ -912,6 +915,15 @@ impl Dev {
         }
     }
 
+    /// DMA で CPU のキャッシュを見ないこと (No Snoop) をやめさせる (PCIe の Device Control のビット 11)。RAM はどこもふつうに
+    /// (WB で) 写しているので、装置にはいつもキャッシュを見てもらう
+    #[cfg(aios_nvidia)]
+    pub fn always_snoop(&self) {
+        if let Some(p) = self.pcie_cap() {
+            wr16(self.cfg, p + 8, rd16(self.cfg, p + 8) & !(1 << 11));
+        }
+    }
+
     #[cfg(aios_nvidia)]
     pub fn config_out(&self, off: usize, size: u32, v: u32) {
         match size {
@@ -954,6 +966,11 @@ pub struct Res {
 }
 
 impl Res {
+    #[cfg(aios_nvidia)]
+    pub fn is_mem(&self) -> bool {
+        self.flags & IORESOURCE_MEM != 0
+    }
+
     pub fn size(&self) -> u64 {
         if self.flags == 0 || self.end < self.start { 0 } else { self.end - self.start + 1 }
     }

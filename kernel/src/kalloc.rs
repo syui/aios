@@ -367,6 +367,21 @@ pub fn take_contiguous(bytes: usize) -> Option<*mut u8> {
     got
 }
 
+/// 続いた n ページ (装置が読み書きする: nvidia.rs)。0 にして、1 枚ずつ、使っている人 1 人で。返すのは put で 1 枚ずつ
+#[cfg(aios_nvidia)]
+pub fn alloc_run(n: usize) -> Option<*mut u8> {
+    if n == 1 {
+        return alloc();
+    }
+    let p = take_contiguous(n.checked_mul(PGSIZE)?)?;
+    for i in 0..n {
+        let page = unsafe { p.add(i * PGSIZE) };
+        zero_page(page);
+        ref_slot(page).store(1, Ordering::Relaxed);
+    }
+    Some(p)
+}
+
 /// page poison (調べもの用。/proc/ai/ctl に page poison on): 返したページを 0xa5 で埋め、頭に返した人の呼び出しとしるしを
 /// 書く。出すときにしるしのあるページが変わっていれば (返したあとに書いた人) 知らせ、put で数が 0 のページをさらに放そうと
 /// すれば、返さずに知らせる (最近返した 4096 のページの、返した人も)

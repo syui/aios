@@ -259,10 +259,12 @@ print("static mut %d (cell: %s)" % (len(static_mut), ", ".join("%s %d" % c for c
 # cell::PerCpu は割り込みを止めたまま触る (それを実行のたびには見ない: DAIF を読むのは QEMU で重い)。カーネルが割り込みを
 # 開けるのは、スケジューラが眠るところ (proc.rs が trap::intr_on を 1 度) と、開いていたものを戻す SpinLock (arch の cpu.rs の
 # intr_restore) だけであること。ほかで開けるなら、そこで触る PerCpu を考えなおして、ここを変える
-# x86_64 は割り込みを止めたままでは hlt から起きないので、cpu.rs の眠るところ (idle) も sti する (hlt のすぐあとに止める)
+# x86_64 は割り込みを止めたままでは hlt から起きないので、cpu.rs の眠るところ (idle) も sti する (hlt のすぐあとに止める)。
+# NVIDIA のドライバ (AIOS_NVIDIA のときだけ) が長く走るあいだに受けるところ (cpu.rs の intr_window。大きなロックもほかのロックも
+# 持たないところで、3 命令だけ) も
 opens = [s for s in sources for l in text[s].split("\n") if re.search(r'daifclr|asm!\("sti"', l.split("//")[0])]
-if sorted(opens) != ["src/arch/aarch64/cpu.rs", "src/arch/aarch64/trap.rs", "src/arch/x86_64/cpu.rs", "src/arch/x86_64/cpu.rs", "src/arch/x86_64/trap.rs"]:
-    err("IRQs should be opened (msr daifclr, sti) only by trap::intr_on, the SpinLock restore and the x86_64 idle, once each: %s (cell::PerCpu needs IRQs off)" % " ".join(opens))
+if sorted(opens) != ["src/arch/aarch64/cpu.rs", "src/arch/aarch64/trap.rs", "src/arch/x86_64/cpu.rs", "src/arch/x86_64/cpu.rs", "src/arch/x86_64/cpu.rs", "src/arch/x86_64/trap.rs"]:
+    err("IRQs should be opened (msr daifclr, sti) only by trap::intr_on, the SpinLock restore, the x86_64 idle and its intr_window, once each: %s (cell::PerCpu needs IRQs off)" % " ".join(opens))
 callers = ["%s:%d" % (s, i + 1) for s in sources for i, l in enumerate(text[s].split("\n")) if "intr_on()" in l.split("//")[0] and "fn intr_on" not in l]
 if callers != [c for c in callers if c.startswith("src/proc.rs:")] or len(callers) != 1:
     err("trap::intr_on() should be called once, by the scheduler in proc.rs (cell::PerCpu needs IRQs off): %s" % " ".join(callers))

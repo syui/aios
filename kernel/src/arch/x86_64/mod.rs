@@ -23,5 +23,7 @@ pub mod sysno;
 pub mod tables;
 pub mod trap;
 pub mod vdso;
+#[cfg(aios_nvidia)]
+pub mod vmap;
 
 pub use cpu::*;

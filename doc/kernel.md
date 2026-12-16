@@ -15,7 +15,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 93 ファイル、extra 90 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
+type ごとに並べたもの。いまは core 93 ファイル、extra 91 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
 
 ### test/kernel-json.py が見ること
 
@@ -71,8 +71,8 @@ x86_64 のきまり:
 ### NVIDIA の GPU のドライバ (kernel/nvidia、x86_64 だけ)
 
 NVIDIA のオープンなカーネルモジュール (620.85.02) の、OS によらない 2 つの部品 (GPU の本体の RM と、画面の NVKMS) を、
-カーネルにつなぐ。自分で書きなおさないのは、RM が GPU の中の GSP のファームウェアと 1 つの組だから。いまは GPU なしで始めて終える
-ところまで (のこりは doc/todo.json の `nvidia`)。
+カーネルにつなぐ。自分で書きなおさないのは、RM が GPU の中の GSP のファームウェアと 1 つの組だから。いまは GPU が動いて
+`nvidia-smi` が使えるところまで (Vulkan と画面はまだ: のこりは doc/todo.json の `nvidia`)。
 
 | もの | 中身 |
 |---|---|
@@ -80,16 +80,30 @@ NVIDIA のオープンなカーネルモジュール (620.85.02) の、OS によ
 | os.c、kms.c | RM と NVKMS が OS に求める関数。NVIDIA のヘッダーでコンパイルするので、型がちがえば建たない |
 | none.c | ない機能の関数 (仮想マシン、NVLink、Tegra など) の決まった答え |
 | fmt.c | printf の書式 (RM のログと名前)。test/nvidia-fmt.c が libc とくらべる |
-| aios.h と src/nvidia.rs | つなぎが aikernel に求める少しの口 (ロック、メモリ、時計、PCI の設定空間) |
+| aios.h と src/nvidia.rs | つなぎが aikernel に求める少しの口 (ロック、メモリと写し、仕事の列、タイマ、割り込み、ファイル、時計、PCI) と、/dev/nvidia* |
+| src/arch/x86_64/vmap.rs | あとから写して外せる番地の窓 (4 GiB)。WC の写しと、ばらばらのページをつづけて見せるのに |
 
 - 入れるのは頼んだときだけ: `kernel/nvidia/build.sh` のあと、`AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o` をつけてビルドする
   (cfg の `aios_nvidia`)。つけなければ、カーネルは何も変わらない
-- RM と NVKMS は大きなロックを放して走る (`smp::unlocked`)。眠るとき、起こすとき、メモリをとるときだけ、つなぎが持つ。RM の
-  スピンロックの中で起こすのは、放してから (大きなロックを待つ CPU と待ちあわないように)
-- まだないもの (DMA、写像、割り込み、仕事の列) を RM が呼ぶと、名前を 1 度だけログに出してしくじる (`ABSENT`)
-- 起動の引数 `aios.nvidia=test` は、4 つのスレッドでロックをたしかめ、RM と NVKMS を始めて終え、のこったメモリとスタックの深さを出す。
+- GPU があれば、起動のときに `nvidia` のスレッドが始める (1.6 秒。ほとんどは GSP の起動)。だれも開いていなくても止めない。
+  `aios.nvidia=off` なら触らない。ファームウェアは、ルートの `/lib/firmware/nvidia/620.85.02/` の `gsp_*.bin` と `ucodes_*.bin`
+  (RM と同じ版のもの。このリポジトリにはない)
+- RM と NVKMS は大きなロックを放して走る (`smp::unlocked`)。眠るとき、起こすとき、ユーザーのメモリにさわるときだけ、つなぎが持つ。
+  RM のスピンロックの中で起こすのは、放してから (大きなロックを待つ CPU と待ちあわないように)
+- 割り込みは、カーネルのほかのところと同じに止めたまま走る。RM は長く走るので、大きなロックもスピンロックも持たないところ
+  (スピンロックを放したとき、回って待つとき) でだけ、たまっているものを受ける (`window`)。GPU の割り込み (MSI) は大きなロックを
+  持って RM の上の半分 (`rm_isr`) を呼び、あとの半分は列のスレッドで
+- IOMMU は使わず、物理の番地がそのままバスの番地。RAM はどれもふつうに (WB で) 写し、PCIe の No Snoop を切って、GPU の DMA が
+  いつも CPU のキャッシュを見るようにする (RM が「キャッシュしない」と言うものも)
+- `/dev/nvidia*` の mmap は、すぐ前の ioctl が決めたもの。写しがあるあいだ、RM が返してもページは空かない。RM が読むだけと
+  決めたものは mprotect でも書けない。閉じたあとの片づけは `nvidia-close` のスレッドで、次に開く人はそれを待つ
+- まだないもの (GPU のメモリの mmap、ユーザーのページを GPU に見せるもの、dma-buf) を RM が呼ぶと、名前を 1 度だけログに出して
+  しくじる (`ABSENT`)
+- 起動の引数 `aios.nvidia=test` は、GPU なしで、4 つのスレッドでロックを、それから写し、列とタイマ、ファイルをたしかめ、RM と NVKMS を
+  始めて終え、のこったメモリとスタックの深さを出す。QEMU の `-device edu` があれば、割り込みと DMA も。
   `nvidia.NVreg_RmMsg=:` で RM のログがみな出る (NVreg_ の名前は Linux の nvidia.ko と同じ)
-- たしかめ: AIOS_NVIDIA をつけて test/x86-boot.py と test/x86-vm.py
+- たしかめ: AIOS_NVIDIA をつけて test/x86-boot.py と test/x86-vm.py。GPU は、IOMMU のある機械で test/nvidia-gpu.sh (GPU を VM に
+  渡して nvidia-smi を動かす)
 
 ### core と extra のつなぎかた
 
