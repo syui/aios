@@ -22,7 +22,7 @@ AI が読むので、どれも 1 行 1 つの JSON。読み書きできるのは
 | `/proc/ai/trace` | カーネルの中の出来事の記録 (aish の `trace`)。`ctl` に `trace on [NAME]` で始め (NAME があればその名前で始まるプロセスのシステムコールとフォルトだけ。切りかえ・眠り・起こし・割り込み・ディスクはみな)、`trace off` で止め、`trace clear` で空に。8192 こまでの輪。はじめの行が様子 (`dropped`、`names`: tid → 名前 など)、あとは 1 行 1 つ: `t` (起動からの ns)、`c` (CPU)、`p` (tid)、`k` (`sys` `ret` `switch` `sleep` `wake` `irq` `blk` `blkdone` `fault` `exec` `exit`)。名前の絞りに合うかはスレッドごとに覚え (Proc::trace_mark)、絞りを変えたときと名前が変わったとき (exec、PR_SET_NAME) に版を進める (大きなロックなしの道からプロセスの表をなめないように) |
 | `/proc/ai/why` | しくじったわけ (why.rs (core) が書き、whylog.rs (extra) がためる。aios だけのもの)。システムコールが errno を返したとき、errno もふるまいも変えずに、なぜかを残す: パスのどこで止まったか (`missing`、`not_dir`、`loop`、`name_too_long`、パスの覚えの「ない」は `missing_cached`)、足りなかった許し (`perm`: ほしかった r/w/x、mode と持ち主、呼んだ人の uid と gid、答えを決めた組)、seccomp、landlock (足りなかった権利)、`fail`、切ったところ、aios にないシステムコール、`not_link`、`bad_fd`、EINVAL は断ったソースの場所 (`where`)。パスを知らないところでは、プログラムがたのんだパス (`asked`)。1 行 1 つで新しい順 (`pid` `comm` `syscall` `errno` `path` `why` (人と AI が読む 1 文) など)。さがしもの (`probe`: stat のなかまの ENOENT と ENOTDIR、ioctl の ENOTTY、readlink の EINVAL、fcntl と close の EBADF、getxattr の ENODATA) は別の輪 (256 こずつ)。EAGAIN、EINTR、ETIMEDOUT は入れない。root と wheel でない人には自分のものだけ。aish は対話でコマンドが 0 でなく終わると (シグナルのぞく)、そのわけを 1 行出す。`why` でみな (`why -a` は残っているものみな) |
 | `/proc/ai/prof` | カーネルの中の区間ごとの回数と時間 (ctl の `prof on` から `prof off` まで。doc/perf.md の「/proc/ai/prof」) |
-| `/proc/ai/ctl` | 書くスイッチ (root:wheel の 0664): `kick PID` (futex で眠っているスレッドをみな起こす。起こしが消えたのか、だれも起こしていないのかを見分ける)、`raw TID` (レジスタとスタックを kmsg に)、`pcmiss on\|off`、`strace NAME`、`bkl reset`、`bkl selftest` (doc/kernel.md の「だれが守るか (kernel/src/cell.rs)」)、`heap trace on\|off`、`heap check` / `page check` (ヒープ・物理ページの空きの決まりを確かめて kmsg に)、`heap hog N`、`page cycle` (空きの物理ページをみな取って返す)、`heap poison on\|off`、`heap quarantine SIZE`、`page poison on\|off` (下の「メモリこわれを調べる道具」)、`prof on\|off`、`lockbench` (ロックなどの 1 回の時間を kmsg に)、`stack exhaust` (カーネルのスタックをわざとあふれさせて、ガードで止まって panic するかを見る。doc/kernel.md の「カーネルのスタック (ガードのページ)」)。`trace`、`part`、`fail` は上のそれぞれの行 |
+| `/proc/ai/ctl` | 書くスイッチ (root:wheel の 0664): `kick PID` (futex で眠っているスレッドをみな起こす。起こしが消えたのか、だれも起こしていないのかを見分ける)、`raw TID` (レジスタとスタックを kmsg に)、`pcmiss on\|off`、`strace NAME`、`bkl reset`、`bkl selftest` (doc/kernel.md の「だれが守るか (kernel/src/cell.rs)」)、`heap trace on\|off`、`heap check` / `page check` (ヒープ・物理ページの空きの決まりを確かめて kmsg に)、`heap hog N`、`page cycle` (空きの物理ページをみな取って返す)、`heap poison on\|off`、`heap quarantine SIZE`、`page poison on\|off` (下の「メモリこわれを調べる道具」)、`prof on\|off`、`lockbench` (ロックなどの 1 回の時間を kmsg に)、`lockup` (大きなロックを持ったまま回りつづける。下の「カーネルが落ちたとき」)、`panic TEXT` (わざと落とす)、`stack exhaust` (カーネルのスタックをわざとあふれさせて、ガードで止まって panic するかを見る。doc/kernel.md の「カーネルのスタック (ガードのページ)」)。`trace`、`part`、`fail` は上のそれぞれの行 |
 
 Claude は aish-sys の `threads` (絞りこみと fd の中身つき)、`hang` (なぜ止まっているかの見立て: 長く眠っているスレッド
 と待っているもの、残っているデータ、kick して眠りなおすか。pid がなければ、みなを起こさずに見てあやしいものだけ)、
@@ -52,6 +52,21 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 `/proc/ai` のない (古い) カーネルでは起こさない (`ConditionPathExists`。それでも動けば exit 2 で、起きなおさない)。
 `aiwatch --rescue` は、起こしそこねた futex のスレッドを知らせたあとで起こしなおす。`aiwatch --once` は 3 回見て結果を
 出して終わる (`test/watch.c` でわざと作れる)。
+
+## カーネルが落ちたとき・止まったとき (lastwords)
+
+落ちる (panic) と、ほかの CPU を止めて、わけと、すべての CPU がいたところを出す (kernel/src/lastwords.rs)。画面を GPU の
+ドライバが持っていてシリアルの口もない PC では、それがどこにも見えないので、Linux と同じ名前でコマンドラインに書く
+(x86_64 は ESP の `loader/entries/aios.conf` の options):
+
+| 書くもの | すること |
+|---|---|
+| `panic=N` | N 秒たったら起こしなおす (負なら、すぐ)。書かなければ止まったまま |
+| `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
+| `softlockup_panic=1` | 大きなロックの番が 20 秒進まなければ、持っている CPU に NMI を送り、落ちたことにする (x86_64)。書かなければ `watchdog: BUG: soft lockup` と記録に出すだけ |
+
+受ける側は `nc -u -l 6666`。ファイアウォールが閉じている機械なら、AF_PACKET のソケットで読む。出てくる番地は、同じときに建てた
+カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 2 つ (`/proc/ai/ctl` に `panic` と `lockup`)。
 
 ## メモリこわれを調べる道具 (heap / page poison、とりおき)
 

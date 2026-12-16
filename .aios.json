@@ -30,7 +30,7 @@
 
   "kernel": {
     "core":  ["boot", "main", "arch", "aarch64", "cpu", "abi", "sysno", "switch", "paging", "smpboot", "psci", "cpufeat", "regs", "sigframe", "efientry", "memlayout", "mmio", "fw", "serial", "rtc", "legacy", "spinlock", "cell", "kalloc", "heap", "oom", "memcg",
-              "blkcg", "tlsf", "mem", "vm", "trap", "entry", "irq", "irqact", "timer", "smp", "dtb", "acpi", "uart", "console", "fbcon", "kmsg", "tty", "proc", "signal", "pidfd", "syscall", "exec", "vdso", "cpuvuln", "hwdebug", "fasync", "file", "futex", "sysfile", "vfs",
+              "blkcg", "tlsf", "mem", "vm", "trap", "entry", "irq", "irqact", "timer", "smp", "dtb", "acpi", "uart", "console", "fbcon", "kmsg", "lastwords", "tty", "proc", "signal", "pidfd", "syscall", "exec", "vdso", "cpuvuln", "hwdebug", "fasync", "file", "futex", "sysfile", "vfs",
               "statc", "fastdir", "fs", "tmpfs", "initrd", "cred", "security", "ns", "crypto", "rand", "parts", "why", "debug", "x86_64", "x86-boot", "x86-efientry", "x86-memlayout", "x86-paging", "x86-trap", "x86-switch", "x86-irq", "x86-tables", "x86-cpu",
               "x86-abi", "x86-sysno", "x86-legacy", "x86-regs", "x86-sigframe", "x86-cpufeat", "x86-cpuvuln", "x86-microcode", "x86-hwdebug", "x86-vdso", "x86-smpboot", "x86-power", "x86-mmio", "x86-serial", "x86-rtc"],
     "extra": ["aiproc", "apparmor", "bcm2835_rng", "cgroup", "cgroup1", "block", "efi", "efirt", "efivarfs", "epoll", "extfs", "gpu", "drm", "virtgpu", "nvdrm", "syncobj", "kms", "edid", "htree", "inet", "inotify", "fanotify", "fuse", "loopdev", "locks", "input", "kbd", "usbhid", "usbfs",

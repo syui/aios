@@ -155,6 +155,14 @@ pub fn putc(c: u8) {
     hw::tx(c);
 }
 
+/// 落ちたときに (動いている CPU はもう 1 つだけ): 止めた CPU が持っていたかもしれない、字を出すためのロックを外す
+pub fn force_unlock() {
+    LOCK.force_unlock();
+    TX.force_unlock();
+    crate::kmsg::force_unlock();
+    crate::fbcon::force_unlock();
+}
+
 pub struct Uart;
 
 pub static LOCK: SpinLock<()> = SpinLock::new(());

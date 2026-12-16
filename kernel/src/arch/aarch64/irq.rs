@@ -185,6 +185,14 @@ pub fn enable_ipi() {
     }
 }
 
+/// 止めている割り込みにも届くもの (x86_64 の NMI) は、ここではない
+pub fn send_nmi(_cpu: usize) {}
+
+/// カーネルが落ちたときに、ほかの CPU を止める: ここではできない (止めていない)
+pub fn stop_others() -> bool {
+    false
+}
+
 /// CPU (GIC の CPU インターフェースの番号 / BCM2836 のコアの番号) に割り込みを送る
 pub fn send_ipi(target: usize) {
     unsafe { core::arch::asm!("dsb ishst") };

@@ -187,8 +187,13 @@ pub fn lock() -> u64 {
         let t0 = if timed { crate::timer::uptime_ns() } else { 0 };
         // 順番が来るまで wfe で休む (放す側が sev で起こす)。回りつづけると、QEMU (TCG) では待っている CPU が
         // 本当の CPU を取りあって、ロックを持っている CPU まで遅くなる
+        let (mut n, mut watch) = (0u32, crate::lastwords::Watch::new());
         while SERVING.load(Ordering::Acquire) != ticket {
             crate::arch::wait_event();
+            n = n.wrapping_add(1);
+            if n % (1 << 20) == 0 {
+                watch.look(SERVING.load(Ordering::Relaxed), BKL.load(Ordering::Relaxed));
+            }
         }
         Some(t0)
     };

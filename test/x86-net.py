@@ -25,7 +25,10 @@ INIT = r"""#!/bin/busybox sh
 /bin/busybox --install -s /bin
 export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys
+die=$(sed -n 's/.*aios-die=\([a-z]*\).*/\1/p' /proc/cmdline)
 i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.2; done
+[ "$die" = panic ] && echo "panic last words" > /proc/ai/ctl
+[ "$die" = lockup ] && echo lockup > /proc/ai/ctl
 dd if=/dev/urandom of=/www/big bs=1k count=1024 2>/dev/null
 httpd -p 80 -h /www
 for f in far lossy; do echo "$f: $(wget -q -O - http://10.0.9.1/$f | md5sum)"; done
@@ -52,7 +55,7 @@ class Peer:
         self.s.bind(("127.0.0.1", 0))
         self.to, self.gmac, self.got, self.cv = to, None, [], threading.Condition()
         self.port = self.s.getsockname()[1]
-        self.srv, self.took = {}, {}
+        self.srv, self.took, self.words = {}, {}, b""
         threading.Thread(target=self.run, daemon=True).start()
 
     def ip(self, proto, data, dst=GUEST, mac=None):
@@ -73,6 +76,9 @@ class Peer:
                 self.s.sendto(f[6:12] + PMAC + f[12:20] + b"\0\2" + PMAC + PEER + f[22:32], self.to)
             elif f[12:14] == b"\x08\x00" and f[23] == 17 and f[36:38] == b"\0\x43":
                 self.dhcp(f[42:], f[6:12])
+            elif f[12:14] == b"\x08\x00" and f[23] == 17 and f[30:34] == PEER and f[36:38] == b"\x1a\x0a":
+                if csum(f[14:34]) == 0:
+                    self.words += f[42:34 + struct.unpack("!H", f[38:40])[0]]
             elif f[12:14] == b"\x08\x00" and f[23] == 6 and f[30:34] == PEER:
                 t = f[34:14 + struct.unpack("!H", f[16:18])[0]]
                 sp, dp, seq, ack, off, fl = struct.unpack("!HHIIBB", t[:14])
@@ -89,7 +95,7 @@ class Peer:
             self.srv[sp] = []
             threading.Thread(target=self.send_far, args=(sp, seq, opt), daemon=True).start()
         elif sp in self.srv:
-            self.srv[sp].append((time.time() + RTT, ack, win, opt, data))
+            self.srv[sp].append((time.time() + RTT, seq, ack, win, opt, data))
 
     def send_far(self, sp, seq, opt):
         """RTT 秒はなれた相手: 来たものを RTT 秒あとに見る。箱 (窓) と、倍々に増える cwnd の分だけ送る。/lossy は
@@ -110,9 +116,10 @@ class Peer:
         lose, sacked, again, t0, moved = set(), set(), {}, time.time(), time.time()
         while time.time() - t0 < 100:
             while at < len(inbox) and inbox[at][0] <= time.time():
-                _, ack, win, o, data = inbox[at]
+                _, seq, ack, win, o, data = inbox[at]
                 at += 1
-                if data:
+                # 送りなおしてきた GET (往復がやりなおしの間と同じくらいなので、よくある) は、もう受けとっている
+                if data and seq == peer & 0xffffffff:
                     peer += len(data)
                     name = data.split()[1].decode()[1:]
                     body = b"HTTP/1.0 200 OK\r\n\r\n" + far_bytes()
@@ -279,13 +286,36 @@ def make(busybox):
     return img
 
 
+def die(elf, img, how, args):
+    """カーネルをわざと落として、LAN に来た最後の言葉と、起こしなおすまでの秒 (-no-reboot なので QEMU がおわる)"""
+    t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    t.bind(("127.0.0.1", 0))
+    to = t.getsockname()
+    t.close()
+    peer = Peer(to)
+    q = qemu(elf, img, to, peer, os.path.join(out, how + ".log"), "aios-die=%s panic=1 netconsole=@/eth0,@10.0.9.1/ %s" % (how, args), [])
+    t0 = time.time()
+    try:
+        q.wait(120)
+    except subprocess.TimeoutExpired:
+        q.kill()
+    return peer.words.decode(errors="replace"), time.time() - t0
+
+
+def qemu(elf, img, to, peer, log, args, more):
+    accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
+    return subprocess.Popen(["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "4", "-m", "1G", "-display", "none",
+                             "-serial", "file:" + log, "-no-reboot", "-kernel", elf, "-append", "console=ttyS0 root=/dev/vda rw " + args, "-drive", "if=none,id=d,format=raw,file=" + img, "-device", "virtio-blk-pci,drive=d",
+                             "-netdev", "dgram,id=n,local.type=inet,local.host=127.0.0.1,local.port=%d,remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (to[1], peer.port),
+                             "-device", "virtio-net-pci,netdev=n"] + more + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.DEVNULL)
+
+
 def main():
     if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
         print("usage: python3 test/x86-net.py BUSYBOX   (a static x86_64 busybox)", file=sys.stderr)
         return 2
     os.makedirs(out, exist_ok=True)
     elf, img = kernel(), make(sys.argv[1])
-    accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     t.bind(("127.0.0.1", 0))
     to = t.getsockname()
@@ -295,10 +325,7 @@ def main():
     # 前の回の「ready」を見ないように
     open(log, "w").close()
     mon = os.path.join(tempfile.mkdtemp(), "mon")
-    q = subprocess.Popen(["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "4", "-m", "1G", "-display", "none",
-                          "-serial", "file:" + log, "-monitor", "unix:%s,server,nowait" % mon, "-no-reboot", "-kernel", elf, "-append", "console=ttyS0 root=/dev/vda rw", "-drive", "if=none,id=d,format=raw,file=" + img, "-device", "virtio-blk-pci,drive=d",
-                          "-netdev", "dgram,id=n,local.type=inet,local.host=127.0.0.1,local.port=%d,remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (to[1], peer.port),
-                          "-device", "virtio-net-pci,netdev=n"] + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.DEVNULL)
+    q = qemu(elf, img, to, peer, log, "", ["-monitor", "unix:%s,server,nowait" % mon])
     text = lambda: open(log, errors="replace").read() if os.path.exists(log) else ""
     end, bad = time.time() + 120, 0
 
@@ -367,6 +394,11 @@ def main():
         check("no panic", "panic:" not in text())
     finally:
         q.kill()
+    # カーネルが落ちたら、記録の終わりを LAN に流して (netconsole=)、起こしなおす (panic=1)。止まった CPU も見つける
+    w, secs = die(elf, img, "panic", "")
+    check("a panic sends its last words and restarts", "panic: panicked at" in w and "last words" in w and "backtrace: 0x" in w and secs < 100, (w[-600:], secs))
+    w, secs = die(elf, img, "lockup", "softlockup_panic=1")
+    check("a CPU that never lets go of the lock is found", "soft lockup at rip=0x" in w and "Comm: " in w and w.count("backtrace: 0x") and secs < 100, (w[-900:], secs))
     if bad:
         print("\n".join("   | " + l for l in text().split("\n")[-30:]))
     print("x86-net: %d failed" % bad)

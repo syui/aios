@@ -41,6 +41,14 @@ impl<T> Bkl<T> {
     }
 }
 
+impl<T> Bkl<T> {
+    /// 中身を、ロックを見ないで。カーネルが落ちて、ほかの CPU がみな止まっているとき (lastwords.rs) だけ
+    #[allow(clippy::mut_from_ref)]
+    pub fn alone(&self) -> &mut T {
+        unsafe { &mut *self.0.get() }
+    }
+}
+
 /// 起動のとき (ほかの CPU を起こす前) にだけ書き、あとは読むだけのもの: DTB の写し、機器の番地、RAM の大きさなど。
 /// 読むのにロックはいらない (もう変わらないので)。ほかの CPU が動きだしてから書けば、Bkl と同じく呼んだ場所を知らせる
 pub struct Early<T>(UnsafeCell<T>);

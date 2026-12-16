@@ -45,6 +45,26 @@ pub fn push(s: &str) {
     }
 }
 
+/// いままでに書いたバイトの数
+pub fn len() -> usize {
+    RING.lock().head
+}
+
+/// at (書いたバイトの数え方) から out に写して、その長さを返す (落ちたときに LAN に流すもの: lastwords.rs)
+pub fn copy(at: usize, out: &mut [u8]) -> usize {
+    let r = RING.lock();
+    let n = r.head.saturating_sub(at).min(out.len());
+    for (k, b) in out[..n].iter_mut().enumerate() {
+        *b = r.buf[(at + k) % SIZE];
+    }
+    n
+}
+
+/// 落ちたときに: 止めた CPU が持っていたかもしれないロックを外す
+pub fn force_unlock() {
+    RING.force_unlock();
+}
+
 /// いままでのものを (消えていないぶん)、行の頭の時間なしで 1 バイトずつ f に (画面を出しはじめるとき: fbcon.rs)
 pub fn replay(mut f: impl FnMut(u8)) {
     let r = RING.lock();

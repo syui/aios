@@ -42,6 +42,7 @@
   {"name": "console", "type": "core", "src": "src/console.rs", "what": "コンソール (PL011) の入力。行編集は tty の行規律がする"},
   {"name": "fbcon", "type": "core", "src": "src/fbcon.rs", "what": "画面の字 (Linux の simpledrm と fbcon): UEFI のファームウェアが映している画面 (GOP。efi.rs の screen) に、println とコンソールへの write を 8x16 の字 (font.txt) で出す。ちがうますだけ描き、小さな VT100 (カーソル、消す、色、スクロール) が分かる。GPU のドライバが画面を持ったら off"},
   {"name": "kmsg", "type": "core", "src": "src/kmsg.rs", "what": "カーネルのメッセージを覚えておく (Linux の dmesg と同じ。/proc/kmsg)"},
+  {"name": "lastwords", "type": "core", "src": "src/lastwords.rs", "what": "カーネルが落ちたときの最後: ほかの CPU を止め、わけを出し、記録の終わりを LAN に流し (netconsole=)、起こしなおす (panic=)。大きなロックを放さない CPU の見張り (softlockup_panic=)"},
   {"name": "tty", "type": "core", "src": "src/tty.rs", "what": "端末 (tty) と行規律 (termios)。コンソールと疑似端末 (pty) で同じものを使う"},
   {"name": "proc", "type": "core", "src": "src/proc.rs", "what": "プロセス・スレッドとスケジューラ。wait (古い子から、ゾンビは WEXITED のときだけ待つ相手)、孤児のプロセスグループ、ゾンビは回収されるまでいる (kill は 0、/proc/PID は Z)"},
   {"name": "signal", "type": "core", "src": "src/signal.rs", "what": "シグナル: 送る、ためる、EL0 へ戻るときにハンドラを呼ぶ (Linux arm64 と同じ rt_sigframe)"},

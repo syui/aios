@@ -636,7 +636,23 @@ fn regs(tf: &TrapFrame) {
 #[unsafe(no_mangle)]
 extern "C" fn trap_fatal(tf: &TrapFrame) -> ! {
     use super::memlayout::{KSTACK_SIZE, KSTACK_STRIDE, KSTACK_VA, is_guard};
+    if tf.vec == 2 {
+        // ほかの CPU が落ちて、止まれと言っている (stop_others)
+        crate::lastwords::nmi(tf.rip as usize, tf.rbp as usize);
+    }
+    crate::lastwords::enter();
     regs(tf);
+    if tf.vec == 2 {
+        match proc::try_current() {
+            Some(p) => println!("CPU: {} PID: {} Comm: {}", crate::smp::id(), p.pid, p.comm()),
+            None => println!("CPU: {}", crate::smp::id()),
+        }
+        // NMI の来たところまでの道 (panic のものは、この別のスタックのものだけ)
+        crate::backtrace(tf.rbp as usize);
+        if crate::lastwords::asked() {
+            panic!("watchdog: BUG: soft lockup at rip={:#x}", tf.rip);
+        }
+    }
     let a = cr2() as usize;
     if tf.vec == 8 && is_guard(a) {
         // ガード (下の同じ大きさ) は、その上のスタックのもの

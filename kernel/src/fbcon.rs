@@ -257,6 +257,10 @@ pub fn off(why: &str) {
 }
 
 /// 出す。newline なら \n だけで行のはじめへ (カーネルの println)。端末の write は ONLCR がもう \r をつけている
+pub fn force_unlock() {
+    CON.force_unlock();
+}
+
 pub fn write(b: &[u8], newline: bool) {
     if !ON.load(Ordering::Acquire) {
         return;

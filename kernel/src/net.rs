@@ -1168,6 +1168,65 @@ fn dhcp_event(n: &mut Net) {
     }
 }
 
+/// netconsole= のあて先: (こちらのポート、こちらの番地、むこうのポート、むこうの番地、むこうの MAC)
+fn netconsole() -> Option<(u16, Option<Ipv4Address>, u16, Ipv4Address, [u8; 6])> {
+    let (me, to) = crate::dtb::arg("netconsole")?.split_once(',')?;
+    let port = |s: &str, or: u16| if s.is_empty() { Some(or) } else { s.parse().ok() };
+    let (sport, me) = me.trim_start_matches('+').split_once('@')?;
+    let me = me.split_once('/').map_or(me, |(a, _)| a);
+    let (dport, to) = to.split_once('@')?;
+    let (to, mac) = to.split_once('/').unwrap_or((to, ""));
+    let mut m = [0xff; 6];
+    if !mac.is_empty() {
+        let mut parts = mac.split(':');
+        for b in &mut m {
+            *b = u8::from_str_radix(parts.next()?, 16).ok()?;
+        }
+    }
+    let me = if me.is_empty() { None } else { Some(me.parse().ok()?) };
+    Some((port(sport, 6665)?, me, port(dport, 6666)?, to.parse().ok()?, m))
+}
+
+/// カーネルが落ちたときに: 記録の終わりを UDP で送る (Linux の netconsole。ほかの CPU は止まっているので、ロックを見ない)
+pub fn last_words() {
+    let Some((sport, me, dport, to, mac)) = netconsole() else { return };
+    let Some(n) = NET.alone().as_mut() else { return };
+    let me = me.or(n.lease.as_ref().map(|l| l.addr.address())).unwrap_or(Ipv4Address::UNSPECIFIED);
+    let mut f = [0u8; 1100];
+    crate::lastwords::tail(|b| {
+        f[..6].copy_from_slice(&mac);
+        f[6..12].copy_from_slice(&n.dev.mac);
+        f[12..14].copy_from_slice(&[8, 0]);
+        let ip = &mut f[14..34];
+        ip.fill(0);
+        (ip[0], ip[8], ip[9]) = (0x45, 64, 17);
+        ip[2..4].copy_from_slice(&(28 + b.len() as u16).to_be_bytes());
+        ip[12..16].copy_from_slice(&me.octets());
+        ip[16..20].copy_from_slice(&to.octets());
+        let mut sum: u32 = ip.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]]) as u32).sum();
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        f[34..36].copy_from_slice(&sport.to_be_bytes());
+        f[36..38].copy_from_slice(&dport.to_be_bytes());
+        f[38..40].copy_from_slice(&(8 + b.len() as u16).to_be_bytes());
+        // チェックサムなし (IPv4 の UDP は 0 でよい)
+        f[40..42].fill(0);
+        f[42..42 + b.len()].copy_from_slice(b);
+        for _ in 0..100 {
+            if n.dev.nic.can_send() {
+                n.dev.nic.send(&f[..42 + b.len()]);
+                break;
+            }
+            crate::lastwords::spin_ns(1_000_000);
+        }
+        crate::lastwords::spin_ns(1_000_000);
+    });
+    // 出ていくまで (このあと起こしなおす)
+    crate::lastwords::spin_ns(100_000_000);
+}
+
 #[track_caller]
 pub fn get() -> Option<&'static mut Net> {
     NET.get().as_mut()

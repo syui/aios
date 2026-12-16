@@ -28,6 +28,7 @@ mod aml;
 mod kms;
 mod kmsg;
 mod landlock;
+mod lastwords;
 mod timerfd;
 mod signalfd;
 mod shm;
@@ -242,6 +243,7 @@ pub extern "C" fn kmain() -> ! {
     // perf_event_open (ソフトウェアの数) と、fork / exit / exec / prctl で知らせてもらうもの
     syscall::register(perf::SYSCALLS, perf::sys);
     proc::register_perf(&perf::HOOKS);
+    lastwords::register(net::last_words);
     // ファイルの出来事の知らせ (Linux の fsnotify: vfs::notify) を inotify へ
     vfs::notify::register(&inotify::OPS);
     vfs::notify::register_fan(&fanotify::OPS);
@@ -370,17 +372,23 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    println!("panic: {}", info);
-    backtrace();
-    halt()
+    lastwords::run(|| {
+        println!("panic: {}", info);
+        backtrace(arch::frame_pointer());
+    })
 }
 
 /// フレームポインタ (x29) をたどって、呼んだところの番地を出す (.cargo/config.toml の force-frame-pointers)。
 /// addr2line -e カーネルの ELF -f -C 番地 ... で関数と行になる
-fn backtrace() {
-    let mut fp = arch::frame_pointer();
+fn backtrace(fp: usize) {
     // ヒープを使わない (ヒープが足りなくて panic したときにも出せるように)
     print!("backtrace:");
+    frames(fp, |lr| print!(" {:#x}", lr));
+    println!();
+}
+
+/// fp から先の、呼んだところの番地を f に
+fn frames(mut fp: usize, mut f: impl FnMut(usize)) {
     for _ in 0..32 {
         if fp % 16 != 0 || !memlayout::is_stack(fp, 16) {
             break;
@@ -389,11 +397,10 @@ fn backtrace() {
         if lr == 0 {
             break;
         }
-        print!(" {:#x}", lr);
+        f(lr);
         if next <= fp {
             break;
         }
         fp = next;
     }
-    println!();
 }

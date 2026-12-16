@@ -266,6 +266,15 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
             }
             panic!("/proc/ai/ctl: {}", if arg.is_empty() { "panic" } else { arg });
         }
+        "lockup" => {
+            const EPERM: i64 = 1;
+            if crate::proc::current().cred.euid != 0 {
+                return Err(-EPERM);
+            }
+            loop {
+                core::hint::spin_loop();
+            }
+        }
         "stack" if arg == "exhaust" => {
             const EPERM: i64 = 1;
             if crate::proc::current().cred.euid != 0 {

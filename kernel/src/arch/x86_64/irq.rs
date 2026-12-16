@@ -113,6 +113,21 @@ pub fn send_ipi(target: usize) {
     icr(target as u32, IPI);
 }
 
+/// CPU (smp の番号) に NMI を送る: 割り込みを止めていても届く。受けた CPU はもどらない (trap_fatal)
+pub fn send_nmi(cpu: usize) {
+    const NMI: u32 = 4 << 8 | 1 << 14;
+    icr(crate::smp::target(cpu) as u32, NMI);
+}
+
+/// ほかの CPU をみな止める (カーネルが落ちたとき。Linux の smp_send_stop)。止めたら true
+pub fn stop_others() -> bool {
+    for c in (0..crate::smp::online()).filter(|&c| c != crate::smp::id()) {
+        send_nmi(c);
+    }
+    crate::lastwords::spin_ns(10_000_000);
+    true
+}
+
 /// ICR に書く: target へ、下の 32 ビットが v
 // [lockless]
 pub fn icr(target: u32, v: u32) {
