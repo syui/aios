@@ -273,7 +273,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   4 バイトの点のもの。文字の画面のあるものを先に) を覚え、カーネルの println と panic、コンソールへの write を字で出す。
   シリアルの口がなくてもよい (そのときコンソールの端末の大きさは、画面の桁と行)。字は 8x16 (kernel/src/font.txt: `#` で描いた絵で、ビルドのときに点になる。書きまちがいは
   ビルドで止まる)、幅が 2560 より大きければ 2 倍。出した字を覚えていて、ちがうますだけ描く (画面のメモリは読まない)。
-  nvidia-drm か virtio_gpu が画面を持つと、そこまでで止まる。まだ: ASCII でない字 (? になる)、画面のキーボードからの入力。
+  nvidia-drm か virtio_gpu が画面を持つと、そこまでで止まる。まだ: けい線・ブロック・点字でない UTF-8 の字 (? になる)。
   たしかめは test/x86-boot.py (QEMU の画面を撮って、font.txt で字に読みもどす)
 - 書きこみのキャッシュ: virtio-blk は Linux と同じく FLUSH と CONFIG_WCE を話しあう (話しあわないと QEMU は書くたびに
   ホストのファイルを fdatasync する)。書いたものはキャッシュにたまり、block::flush (VIRTIO_BLK_T_FLUSH、NVMe は Flush)
