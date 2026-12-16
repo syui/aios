@@ -567,6 +567,13 @@ pub fn bar_va(i: usize, bar: usize, off: u64, len: usize) -> Option<usize> {
 /// pci_set_master、pci_intx)
 pub fn enable(i: usize) {
     let d = &devs()[i];
+    // 上のブリッジも、みな (Linux の pci_enable_bridge): bus master がないと、下の装置の DMA も MSI も上へ通さない。ファームウェアは、
+    // 起動に使わなかった装置の上のものは入れていないことがある
+    let mut up = d.up;
+    while let Some(b) = up.and_then(|u| devs().get(u)) {
+        wr16(b.cfg, 4, rd16(b.cfg, 4) | 0x6 | b.io_win as u16);
+        up = b.up;
+    }
     let cmd = rd16(d.cfg, 4);
     wr16(d.cfg, 4, (cmd | 0x6) & !(1 << 10));
     ENABLED[i.min(ENABLED.len() - 1)].store(true, core::sync::atomic::Ordering::Relaxed);
