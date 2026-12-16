@@ -10,7 +10,7 @@
 #       作ったときのものでなければ止まる
 #   動かす (中で): fetch http://10.0.2.2:8000/sysdiff-ci.sh > /tmp/sd.sh && sh /tmp/sd.sh run
 #       (test/ を http で見せている VM: test/vm.py start --www test)。出力は /tmp/sysdiff/FS-OPS.out
-#   くらべる (外で): test/sysdiff-ci.sh compare
+#   くらべる (外で): test/sysdiff-ci.sh compare [DIR]   (DIR に出力がもうあれば、それを: test/x86-vm.py)
 #       test/vm.py get で出力を取り、case ごとに最初にちがう行を出す。ちがうものか、ないものがあれば 1
 # aish の sysdiff (aish-vm) と同じく、aios の中は ai で、home はホーム (ext4)、tmp は /tmp (tmpfs)。Linux は nobody で
 # SETS は FS:OPS:CASES (aish の sysdiff でふだん確かめている大きさ)
@@ -82,9 +82,11 @@ run)
   [ "$fail" = 0 ]
   ;;
 compare)
-  out=$top/build/sysdiff-ci
+  out=${2:-$top/build/sysdiff-ci}
   mkdir -p "$out"
   for s in $SETS; do
+    # DIR をもらえば、もうそこにある
+    [ $# -gt 1 ] && break
     fs=${s%%:*} rest=${s#*:}
     ops=${rest%%:*}
     python3 "$top/test/vm.py" get "/tmp/sysdiff/$fs-$ops.out" "$out/$fs-$ops.out" >/dev/null || exit 2

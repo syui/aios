@@ -39,6 +39,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # x86_64 のカーネル (まだリリースには入らない): KVM の上で起こし、C のテストと sysdiff を動かす。
+  # x86_64 のパッケージはまだないので、ルートは busybox と test/*.c (test/x86-vm.py)
+  x86:
+    name: x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential busybox-static e2fsprogs mtools dosfstools qemu-system-x86 ovmf
+          # /dev/kvm をこのユーザーに
+          sudo chmod 666 /dev/kvm
+          grep -m1 'model name' /proc/cpuinfo
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi x86_64-unknown-linux-gnu
+
+      - name: Boot test
+        # PVH (QEMU の -kernel) と UEFI (aiboot) で、aish をシェルに
+        run: |
+          (cd user && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu --bin aish)
+          AIOS_ACCEL=kvm python3 test/x86-boot.py user/target/x86_64-unknown-linux-gnu/release/aish
+
+      - name: VM test
+        run: |
+          python3 test/x86-vm.py build /bin/busybox
+          AIOS_ACCEL=kvm python3 test/x86-vm.py run
+          # いまの AMD や Intel にあるものを使わない道: TSC deadline と x2APIC と FSGSBASE なし、CPU 1 つ
+          AIOS_ACCEL=kvm AIOS_CPU=host,-tsc-deadline,-x2apic,-fsgsbase python3 test/x86-vm.py run threadmap tlbrace fpregs forkcow hrtimers itimerq
+          AIOS_ACCEL=kvm AIOS_SMP=1 python3 test/x86-vm.py run tlbrace fpregs forkcow hrtimers itimerq
+
+      - name: Serial log
+        if: failure()
+        run: tail -c 20000 build/x86-vm/serial.log || true
+
   release:
     name: Release
     # arm64 の Linux: aarch64 のパッケージをそのままビルドできる

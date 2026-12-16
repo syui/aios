@@ -5,7 +5,8 @@
 #   pvh   QEMU の -kernel に ELF をわたす (32 ビットの入口)
 #   uefi  ESP に aiboot (BOOTX64.EFI) と /Image を置いて、EDK2 から (mtools が要る。ファームウェアは AIOS_EFI_CODE か下の CODES)
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
-#   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_CPU (既定 max)、AIOS_MEM (2G)。しくじった数を終了コードで
+#   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
+#   しくじった数を終了コードで
 import os
 import select
 import shutil
@@ -68,7 +69,9 @@ def esp(elf):
 
 
 def check(name, args):
-    qemu = ["qemu-system-x86_64", "-M", "q35", "-cpu", os.environ.get("AIOS_CPU", "max"), "-m", os.environ.get("AIOS_MEM", "2G"), "-nographic", "-no-reboot"]
+    accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
+    smp = os.environ.get("AIOS_SMP", "4")
+    qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", os.environ.get("AIOS_CPU", "host" if accel == "kvm" else "max"), "-smp", smp, "-m", os.environ.get("AIOS_MEM", "2G"), "-nographic", "-no-reboot"]
     p = subprocess.Popen(qemu + args + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = b""
 
@@ -97,6 +100,9 @@ def check(name, args):
             ok = until(b"\n" + want.encode() + b"\n", 15, at)
             print("%s %s: %s" % ("ok" if ok else "FAIL", name, cmd))
             bad += not ok
+        ok = smp == "1" or b"smp: %s cpus\n" % smp.encode() in buf
+        print("%s %s: %s cpus" % ("ok" if ok else "FAIL", name, smp))
+        bad += not ok
     p.kill()
     p.wait()
     log = os.path.join(out, name + ".log")

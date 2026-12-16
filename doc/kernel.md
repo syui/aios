@@ -35,7 +35,7 @@ type ごとに並べたもの。いまは core 93 ファイル、extra 89 ファ
 ### CPU の種類ごとのところ (kernel/src/arch)
 
 CPU の種類で変わるものは `kernel/src/arch/<種類>/` に置き、ほかのファイルは同じ名前で呼ぶ (Linux の arch/ と同じ考え)。
-aarch64 と、x86_64 (1 つの CPU で sh が動くところまで。のこりは doc/todo.json の `x86`)。どの CPU のものをビルドするかは
+aarch64 と、x86_64 (16 CPU、64 GiB まで。C のテストと sysdiff が通る。のこりは doc/todo.json の `x86`)。どの CPU のものをビルドするかは
 `cargo build --target` (既定は aarch64-unknown-none-softfloat、x86_64 は x86_64-unknown-none)。
 
 | ファイル | 中身 |
@@ -57,11 +57,16 @@ x86_64 のきまり:
 
 - 入口は 2 つ: QEMU の -kernel に ELF をわたす (PVH、32 ビット) と、UEFI (aiboot の x86_64 版 BOOTX64.EFI か、じかに)。どちらも
   2 MiB の境ならどこに置いてもよい (上の番地は 0xffffffff80000000 + 2 MiB にリンク)
-- 物理メモリの写しは 0xffff888000000000 から (16 GiB まで)。装置とカーネルのスタックは 0xffffc90000000000 から
+- 物理メモリの写しは 0xffff888000000000 から (64 GiB まで)。装置とカーネルのスタックは 0xffffc90000000000 から
 - 割り込みの番号はベクタ: IOAPIC の GSI n は 0x30 + n (`irq::from_gsi`)、MSI は 0x90 から。LAPIC は x2APIC か xAPIC
+- 2 つめからの CPU は、MADT の LAPIC に INIT と SIPI を送って起こす (smpboot.rs)。下の 1 MiB の使えるページに踏み台を写す
+- ほかの CPU の TLB を消す命令がないので、割り込みで頼む (`smpboot::shootdown`)。カーネルは割り込みを止めて走り、ユーザーのページは
+  物理メモリの写しのほうで触るので、カーネルの中にいる CPU は待たない: ユーザーへ戻る前に自分で消す (trap.rs の `trap_ret`)。
+  待つのはユーザーで走っている CPU だけ。外したページ表のページは、みなが消し終わるまで返さない (`retire_table`)
 - PCI の BAR はファームウェアのものを残す (`arch::PCI_KEEP`。Linux の x86 と同じ)
-- たしかめ: `python3 test/x86-boot.py SH` (PVH と UEFI の両方で sh を動かす)。test/*.c と test/sysdiff.c は x86_64 の gcc で作って動かせる
-  (sysdiff の答えは CPU の種類によらない)
+- たしかめ: `python3 test/x86-boot.py SH` (PVH と UEFI の両方で sh を動かす) と、
+  `python3 test/x86-vm.py build` (x86_64 の Linux で) と `run` (test/*.c と sysdiff。sysdiff の答えは CPU の種類によらない)。
+  /dev/kvm があれば KVM で。CI の unix.yml の x86_64 も同じものを動かす
 
 ### core と extra のつなぎかた
 
