@@ -125,7 +125,7 @@ aifont ca-certificates)。aarch64 とちがうところ:
 - **C のものは Arch Linux の glibc のパッケージ。** NVIDIA のライブラリとゲームが glibc なので、pkg/c の musl のものは使わない。
   置き場は日付で止めた Arch Linux Archive で、`/etc/aipkg.conf` (pkg/rust/base/aipkg-x86_64.conf) の [core] と [extra] に、db の
   sha256 (`DbSha256`) といっしょに書いてある。db の中にパッケージごとの sha256 があるので、入るものはぜんぶ決まり、ap は署名を
-  見なくてよい。新しくするときは、日付と 2 つの sha256 を書きかえた base を出す (nvidia-utils の版が変わるなら、下のものも)
+  見なくてよい (取るものの一覧と大きさは doc/arch-packages.md)。新しくするときは、日付と 2 つの sha256 を書きかえた base を出す (nvidia-utils の版が変わるなら、下のものも)
 - 同じ名前のものは先に書いた置き場が勝つので、coreutils、sudo-rs、ca-certificates は aios のもの。Arch の filesystem、sh、bash の
   かわりは base (provides)。Arch の util-linux、shadow、iproute2 は、base と同じ名前のファイルがあるので入らない
 - `NoExtract` (man、ヘッダー、翻訳、NVIDIA の Wine と Xorg のもの) は pacman.conf と同じ。広げないので場所をとらない
