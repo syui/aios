@@ -660,7 +660,8 @@ fn cpu() -> Option<String> {
         Some("0xd08") => "Cortex-A72",
         Some("0xd0b") => "Cortex-A76",
         Some("0xd0c") => "Neoverse-N1",
-        _ => "aarch64",
+        // x86_64 は名前がある
+        _ => c.lines().find_map(|l| l.strip_prefix("model name")?.split(':').nth(1)).map_or(std::env::consts::ARCH, str::trim),
     };
     Some(format!("{} x {}", n, model))
 }

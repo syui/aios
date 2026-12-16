@@ -3,7 +3,8 @@
 // 見えるように。字は font.txt (8x16。アイが描いたもの)、幅が 2560 より大きい画面では 2 倍。
 // 画面からは読まない (GPU のメモリを読むのは遅い): 出すべき字 (cells) と出した字 (shown) を持っていて、ちがうますだけ描く。
 // 端末としては小さな VT100: カーソルを動かす (A B C D G H d)、消す (J K X)、行と字を足す・消す (L M P @)、色 (m。16 色に
-// まるめる)、画面の一部だけのスクロール (r)、カーソルを隠す (?25)。ASCII でない字は 1 字ごとに ? に。
+// まるめる)、画面の一部だけのスクロール (r)、カーソルを隠す (?25)。ASCII でない字 (UTF-8) は、けい線とブロックと点字だけ描き、
+// ほかは 1 字ごとに ? に。
 // GPU のドライバが画面を持ったら off (Linux の aperture_remove_conflicting_devices)
 use crate::spinlock::SpinLock;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -61,15 +62,63 @@ const fn font() -> [[u8; H]; 128] {
 }
 static FONT: [[u8; H]; 128] = font();
 
+/// 字 c (BMP の番号) の、上から y 行めの点。けい線 (U+2500 から)、ブロック (U+2580 から)、点字 (U+2800 から) は式で
+fn glyph(c: u16, y: usize) -> u8 {
+    let all = |on: bool| if on { 0xff } else { 0 };
+    match c {
+        0..0x80 => FONT[c as usize][y],
+        0x2500..0x2580 => {
+            // のびる向き: 上 1、下 2、左 4、右 8
+            let to = match c {
+                0x2500 => 12,
+                0x2502 => 3,
+                0x250c | 0x256d => 10,
+                0x2510 | 0x256e => 6,
+                0x2514 | 0x2570 => 9,
+                0x2518 | 0x256f => 5,
+                0x251c => 11,
+                0x2524 => 7,
+                0x252c => 14,
+                0x2534 => 13,
+                0x253c => 15,
+                _ => return FONT[b'?' as usize][y],
+            };
+            let across = if y == 7 { (if to & 4 != 0 { 0xf8 } else { 0 }) | if to & 8 != 0 { 0x1f } else { 0 } } else { 0 };
+            across | if y <= 7 && to & 1 != 0 || y >= 7 && to & 2 != 0 { 0x18 } else { 0 }
+        }
+        0x2580 => all(y < 8),
+        // 下から、左から 8 分の n
+        0x2581..=0x2588 => all(y >= 16 - 2 * (c as usize - 0x2580)),
+        0x2589..=0x258f => 0xff << (c - 0x2588),
+        0x2590 => 0x0f,
+        0x2591 => [0x88, 0, 0x22, 0][y % 4],
+        0x2592 => [0xaa, 0x55][y % 2],
+        0x2593 => [0x77, 0xff, 0xdd, 0xff][y % 4],
+        0x2594 => all(y < 2),
+        0x2595 => 1,
+        0x2596..=0x259f => {
+            // 4 つに分けた: 左上 1、右上 2、左下 4、右下 8
+            let q = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14][c as usize - 0x2596] >> if y < 8 { 0 } else { 2 };
+            (if q & 1 != 0 { 0xf0 } else { 0 }) | if q & 2 != 0 { 0x0f } else { 0 }
+        }
+        0x2800..0x2900 => {
+            // 点は 3x3。番号のビットは左の列の上から 0 1 2 6、右が 3 4 5 7
+            let (l, r) = [(0, 3), (1, 4), (2, 5), (6, 7)][y / 4];
+            if y % 4 == 3 { 0 } else { (if c >> l & 1 != 0 { 0xe0 } else { 0 }) | if c >> r & 1 != 0 { 0x0e } else { 0 } }
+        }
+        _ => FONT[b'?' as usize][y],
+    }
+}
+
 /// 16 色 (xterm のものに近い。黒は少しだけ明るくしない: 消した画面と同じ)
 const COLORS: [u32; 16] = [
     0x000000, 0xcd3131, 0x3fb950, 0xd7ba7d, 0x569cd6, 0xbc6ec5, 0x4ec9b0, 0xcccccc, 0x767676, 0xf14c4c, 0x73e08a, 0xf5f543, 0x79b8ff, 0xd88ce0, 0x8be9dd, 0xffffff,
 ];
 const FG: u8 = 7;
 
-/// ます: 字 | 前の色 << 8 | 後ろの色 << 12
-type Cell = u16;
-const BLANK: Cell = b' ' as u16 | (FG as u16) << 8;
+/// ます: 字 (BMP の番号) | 前の色 << 16 | 後ろの色 << 20
+type Cell = u32;
+const BLANK: Cell = b' ' as u32 | (FG as u32) << 16;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -109,6 +158,8 @@ struct Con {
     cursor: bool,
     saved: (usize, usize),
     state: State,
+    /// 読みかけの UTF-8 の字と、のこりのバイトの数
+    utf: (u32, u8),
     private: bool,
     args: [u16; 8],
     nargs: usize,
@@ -137,6 +188,7 @@ static CON: SpinLock<Con> = SpinLock::new(Con {
     cursor: true,
     saved: (0, 0),
     state: State::Text,
+    utf: (0, 0),
     private: false,
     args: [0; 8],
     nargs: 0,
@@ -240,12 +292,12 @@ impl Con {
     fn attr(&self) -> Cell {
         let fg = if self.bold && self.fg < 8 { self.fg + 8 } else { self.fg };
         let (f, b) = if self.reverse { (self.bg, fg) } else { (fg, self.bg) };
-        (f as u16) << 8 | (b as u16) << 12
+        (f as u32) << 16 | (b as u32) << 20
     }
 
     /// 消したところ (後ろの色だけは、いまのもの)
     fn blank(&self) -> Cell {
-        b' ' as u16 | (FG as u16) << 8 | (self.bg as u16) << 12
+        b' ' as u32 | (FG as u32) << 16 | (self.bg as u32) << 20
     }
 
     /// [a, b) の行を n 行上へ (負なら下へ)
@@ -297,17 +349,32 @@ impl Con {
             8 => (self.x, self.wrap) = (self.x.saturating_sub(1), false),
             b'\t' => self.x = ((self.x / 8 + 1) * 8).min(self.cols - 1),
             0x1b => self.state = State::Esc,
-            // UTF-8 の続きのバイトは、はじめのバイトの ? に
-            0..0x20 | 0x7f | 0x80..0xc0 => {}
-            _ => {
-                if self.wrap {
-                    (self.x, self.wrap) = (0, false);
-                    self.line_feed();
+            0..0x20 | 0x7f => {}
+            0x20..0x7f => self.char(b as u32),
+            // UTF-8: はじめのバイトに続きの数がある。途中で切れたものは捨てる
+            0x80..0xc0 => {
+                if let (c, n @ 1..) = self.utf {
+                    let c = c << 6 | (b & 0x3f) as u32;
+                    self.utf = (c, n - 1);
+                    if n == 1 {
+                        self.char(c);
+                    }
                 }
-                self.cells[self.y][self.x] = if b < 0x80 { b } else { b'?' } as u16 | self.attr();
-                if self.x + 1 < self.cols { self.x += 1 } else { self.wrap = true }
+            }
+            _ => {
+                let n = (b.leading_ones() as u8).min(4) - 1;
+                self.utf = ((b & 0x3f >> n) as u32, n);
             }
         }
+    }
+
+    fn char(&mut self, c: u32) {
+        if self.wrap {
+            (self.x, self.wrap) = (0, false);
+            self.line_feed();
+        }
+        self.cells[self.y][self.x] = if c < 0x1_0000 { c } else { b'?' as u32 } | self.attr();
+        if self.x + 1 < self.cols { self.x += 1 } else { self.wrap = true }
     }
 
     fn escape(&mut self, b: u8) {
@@ -476,7 +543,7 @@ impl Con {
             let cell = |c: &Con, col: usize| {
                 let v = c.cells[row][col];
                 // カーソルは色を入れかえたます
-                if c.cursor && row == c.y && col == c.x { v & 0xff | v >> 12 << 8 | (v >> 8 & 0xf) << 12 } else { v }
+                if c.cursor && row == c.y && col == c.x { v & 0xffff | v >> 20 << 16 | (v >> 16 & 0xf) << 20 } else { v }
             };
             let Some(a) = (0..self.cols).find(|&k| cell(self, k) != self.shown[row][k]) else { continue };
             let z = (a..self.cols).rfind(|&k| cell(self, k) != self.shown[row][k]).map_or(a, |k| k + 1);
@@ -486,8 +553,8 @@ impl Con {
                 for col in a..z {
                     let v = cell(self, col);
                     if v != self.shown[row][col] {
-                        let bits = FONT[(v & 0x7f) as usize][line / s];
-                        let (f, b) = (self.pal[(v >> 8 & 0xf) as usize], self.pal[(v >> 12) as usize]);
+                        let bits = glyph(v as u16, line / s);
+                        let (f, b) = (self.pal[(v >> 16 & 0xf) as usize], self.pal[(v >> 20) as usize]);
                         let dot = |k: usize| (if bits & 0x80 >> k != 0 { f } else { b }) as u64;
                         if s == 1 && at % 8 == 0 {
                             for k in 0..W / 2 {
