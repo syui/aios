@@ -927,6 +927,10 @@ pub struct ExtFs {
     /// 眠って書く書き出し (flush_sleeping) のとちゅう (1)。そのあいだ、ほかの書き出しは、眠れないところならしない
     /// (あとの書き出しにまかせる)、眠れるところ (fsync など) なら終わるのを待ってから
     flushing: ACell,
+    /// 眠って書く書き出しの番号 (写しをとるときに 1 つ進む)
+    flush_seq: ACell,
+    /// さいごに終わった眠って書く書き出しの番号と、その答え (flush_inner の)
+    flush_done: Cell<(u64, Result<bool, i64>)>,
     /// 名前を消すたびに増える (探しているあいだにディスクを待って眠り、そのあいだに消されたら覚えない。増やすのと
     /// くらべるのは names を借りているあいだに)
     names_gen: ACell,
@@ -1440,6 +1444,8 @@ impl ExtFs {
             wgen: ACell::new(0),
             writing: ACell::new(0),
             flushing: ACell::new(0),
+            flush_seq: ACell::new(0),
+            flush_done: Cell::new((0, Ok(false))),
             names_gen: ACell::new(0),
             metas: Shared::with(BTreeMap::new(), &META_BOOK),
             meta_ver: ACell::new(0),
@@ -3058,30 +3064,38 @@ impl ExtFs {
         // (MAP_SHARED のページを書くときの maybe_flush など) は眠らせない
         let saved = crate::proc::flush_sleep_take();
         let sleep = saved > 0 && crate::smp::holding();
-        let commits = self.cache.borrow().commits;
-        let mut r = self.flush_inner(sleep);
+        let r = self.flush_inner(sleep);
         // fsync や sync は、ディスクの書きこみのキャッシュも (Linux の ext4_sync_file の blkdev_issue_flush: 中身だけの
         // もの、ジャーナルのないもの、ディスクに直に書いたもの)。コミットしたなら、そこまでのものはそこでディスクへ
         // 行っている (そのあとのジャーナルを空にする書きこみは、あとでよい: Linux も)
-        if saved > 0 && r.is_ok() && self.cache.borrow().commits == commits {
-            r = crate::block::flush(sleep);
-        }
+        let r = match r {
+            Ok(false) if saved > 0 => crate::block::flush(sleep),
+            r => r.map(|_| ()),
+        };
         crate::proc::flush_sleep_restore(saved);
         r
     }
 
-    fn flush_inner(&self, sleep: bool) -> Result<(), i64> {
+    /// 書き出し。答えは、ジャーナルにコミットしたか (そこまでの中身は、ディスクの書きこみのキャッシュからも出ている)
+    fn flush_inner(&self, sleep: bool) -> Result<bool, i64> {
         // 書きかえたものをまとめて書き出す (中の block:write と jbd2:commit は引かれる)
         let _p = crate::prof::span("extfs:flush");
         // ほかの書き出しが眠って書いているとちゅう: 眠れるなら終わるまで待ってから (そのあとに変わったものを書く)。
         // 眠れないところ (書く操作の中の maybe_flush、暇なときの書き出し) ではしない: 写しをとったあとに変わったものは、
-        // あとの書き出しが書く
+        // あとの書き出しが書く。待っているあいだに次の書き出しが始まって終わったら、ここまでに書いたものはみなそれに入って
+        // いるので、その答えですませる (Linux の jbd2 と同じく、いっしょに待つ fsync は 1 回のコミットで。前は 1 人ずつ
+        // 書いていたので、おそいディスクでは人数ぶん待った)
+        let next = self.flush_seq.get() + 1;
         while self.flushing.get() != 0 {
             if !sleep {
                 self.cache.borrow_mut().skipped_flushes += 1;
-                return Ok(());
+                return Ok(false);
             }
             crate::proc::sleep_nointr(self.flush_chan());
+            let (seq, r) = self.flush_done.get();
+            if seq >= next {
+                return r;
+            }
         }
         // 切りつめで放したブロックのキャッシュの片づけが残っていれば先に (コミットのあと、放したブロックはまた取れる)
         self.drain_forgets();
@@ -3155,9 +3169,9 @@ impl ExtFs {
             let mut c = self.cache.borrow_mut();
             c.untrim(false, self.first_data_block, self.bpg);
             c.freed.clear();
-            return Ok(());
+            return Ok(false);
         }
-        self.flush_meta(&meta)?;
+        let committed = self.flush_meta(&meta)?;
         let mut c = self.cache.borrow_mut();
         for b in &meta {
             c.dirty.remove(b);
@@ -3166,20 +3180,21 @@ impl ExtFs {
         // 放したことはディスクに行った: また取ってよい
         c.untrim(false, self.first_data_block, self.bpg);
         c.freed.clear();
-        Ok(())
+        Ok(committed)
     }
 
-    fn flush_meta(&self, meta: &[u64]) -> Result<(), i64> {
+    /// メタデータを書く。答えは、ジャーナルにコミットしたか
+    fn flush_meta(&self, meta: &[u64]) -> Result<bool, i64> {
         let mut j = self.journal.borrow_mut();
         if let Some(jr) = j.as_mut() {
             if self.journal_commit(jr, meta)? {
                 self.cache.borrow_mut().commits += 1;
                 self.write_blocks(meta)?;
-                return self.journal_done(jr, false);
+                return self.journal_done(jr, false).map(|_| true);
             }
         }
         // ジャーナルがない (ext2 など) か、1 つのトランザクションに入りきらない
-        self.write_blocks(meta)
+        self.write_blocks(meta).map(|_| false)
     }
 
     fn flush_chan(&self) -> usize {
@@ -3199,7 +3214,7 @@ impl ExtFs {
     /// 安定ページなしと同じ)。メタデータは写しから (ジャーナルにも本当の場所にも同じものを)。
     /// できない形 (ジャーナルがない、1 つのトランザクションに入りきらない、写しのメモリがない) なら None (呼ぶ側が
     /// いままでどおり回って書く)
-    fn flush_sleeping(&self) -> Option<Result<(), i64>> {
+    fn flush_sleeping(&self) -> Option<Result<bool, i64>> {
         let meta: Vec<u64> = self.cache.borrow().dirty.iter().copied().collect();
         if !self.journal.borrow().as_ref()?.fits(meta.len(), self.bsize) {
             return None;
@@ -3253,10 +3268,12 @@ impl ExtFs {
         // 写してある)。眠っているあいだに変わっても、ディスクへ直接書くのはこれ
         *self.sb_disk.borrow_mut() = Some(self.sb.borrow().clone());
         self.flushing.set(1);
-        let r = self.flush_sleeping_io(&mut jr, &pages, &snap);
+        self.flush_seq.inc();
+        let r = self.flush_sleeping_io(&mut jr, &pages, &snap).map(|_| !snap.is_empty());
         *self.journal.borrow_mut() = Some(jr);
         *self.sb_disk.borrow_mut() = None;
         self.flushing.set(0);
+        self.flush_done.set((self.flush_seq.get(), r));
         {
             let mut c = self.cache.borrow_mut();
             // writeback に入れるのは眠って書く書き出しだけで、1 度に 1 つ: みなこれのもの

@@ -25,6 +25,7 @@ aios でも Linux でも動く (同じ libc の静的なもの)。1 行 1 つの
   しごと」)、test/append.c と test/trunc.c (書き足し・上書き・切りつめ)
 - test/fsyncstall.c: `fsync` を回すあいだ (`-n` は fsync しない書き手のあいだ) に、別のプロセスの `uname` (大きなロッ
   クを取る) が何 ms 止まるか。おそいディスクのまねは `AIOS_DISK_OPTS=throttling.iops-write=N bin/run.sh`
+- test/fsyncmany.c: いっしょに fsync するスレッドが、人数ぶん待たされないか (1 人のときと 16 人のときの 1 回の ms)
 
 ### aish の bench
 
