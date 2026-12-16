@@ -15,7 +15,7 @@ pkgname=openssh
 pkgver=10.6p2
 pkgrel=2
 pkgdesc='SSH protocol implementation without OpenSSL (static, ed25519, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://www.openssh.com/portable.html'
 license=('SSH-OpenSSH')
 backup=(etc/ssh/ssh_config etc/ssh/sshd_config etc/ssh/sshd_config.d/mldsa44-ed25519.conf)
@@ -39,7 +39,7 @@ build() {
   . "$startdir/../zig.sh"
   zig_env
   cd "openssh-$pkgver"
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --sysconfdir=/etc/ssh \
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --sysconfdir=/etc/ssh \
     --without-openssl --without-zlib --without-pam --without-selinux --without-kerberos5 \
     --without-security-key-builtin --disable-strip --with-pid-dir=/run \
     --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx \

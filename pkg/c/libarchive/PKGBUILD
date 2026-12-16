@@ -6,7 +6,7 @@ pkgname=libarchive
 pkgver=3.8.11
 pkgrel=6
 pkgdesc='Multi-format archive and compression library, with bsdtar as tar (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://libarchive.org/'
 license=('BSD-2-Clause')
 provides=('tar')
@@ -25,7 +25,7 @@ build() {
   zig_env
   c_deps zlib xz bzip2 zstd
   cd "libarchive-$pkgver"
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --disable-shared --enable-static \
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --disable-shared --enable-static \
     --enable-bsdtar=static --enable-bsdcpio=static --enable-bsdcat=static --enable-bsdunzip=static \
     --with-zlib --with-lzma --with-bz2lib --with-zstd \
     --without-openssl --without-xml2 --without-expat --without-lz4 --without-lzo2 --without-nettle \

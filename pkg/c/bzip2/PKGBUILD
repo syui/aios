@@ -1,10 +1,12 @@
 # bzip2: bzip2 の圧縮 (bzip2、bunzip2、bzcat) と libbz2 (libarchive が使う)
-#   Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る。コマンドは静的に
+#   Zig でクロスビルドして /opt/c に入る。コマンドは静的に
 pkgname=bzip2
 pkgver=1.0.8
 pkgrel=5
 pkgdesc='A high-quality data compression program (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
+# x86_64 では、Arch の同じ名前のもの (glibc の共有ライブラリ) を隠さないように、名前を分ける
+[ "$CARCH" != x86_64 ] || pkgname=bzip2-static
 url='https://sourceware.org/bzip2/'
 license=('bzip2-1.0.6')
 source=("https://sourceware.org/pub/bzip2/bzip2-$pkgver.tar.gz")

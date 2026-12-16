@@ -7,7 +7,8 @@ if [ "$1" = -r ]; then
   remote=1
   shift
 fi
-server=${AIOS_SERVER:-https://git.syui.ai/ai/repo/raw/branch/main/aarch64/rust}
+export CARCH=${CARCH:-aarch64}
+server=${AIOS_SERVER:-https://git.syui.ai/ai/repo/raw/branch/main/$CARCH/rust}
 top=${server%/rust}
 
 sha256() {
@@ -22,7 +23,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 kind_of() {
   for k in rust c desktop; do
-    [ -f "pkg/$k/$1/PKGBUILD" ] && { echo "$k"; return 0; }
+    [ -f "pkg/$k/${1%-static}/PKGBUILD" ] && { echo "$k"; return 0; }
   done
   return 1
 }
@@ -43,7 +44,7 @@ fetch() {
   d=
   f=
   kind=$2
-  repo=repo/aarch64/$kind
+  repo=repo/$CARCH/$kind
   db "$kind"
   for x in "$tmp/db-$kind/$1"-[0-9]*; do
     [ -f "$x/desc" ] || continue
@@ -106,7 +107,7 @@ install() {
   case "$done" in *" $1 "*) return 0 ;; esac
   done="$done$1 "
   kind=$(kind_of "$1") || { echo "unknown pkg: $1" >&2; exit 1; }
-  repo=repo/aarch64/$kind
+  repo=repo/$CARCH/$kind
   f=
   if [ -n "$remote" ] && ! built "$1"; then
     fetch "$1" "$kind"
@@ -115,7 +116,7 @@ install() {
     f=$(ls "$repo/$1"-[0-9]*-[0-9]*-*.pkg.tar.zst 2>/dev/null | head -1)
   fi
   if [ -z "$f" ]; then
-    bin/mkpkg.sh "pkg/$kind/$1"
+    bin/mkpkg.sh "pkg/$kind/${1%-static}"
     f=$(ls "$repo/$1"-[0-9]*-[0-9]*-*.pkg.tar.zst | head -1)
   fi
   echo "rootfs: $(basename "$f")"

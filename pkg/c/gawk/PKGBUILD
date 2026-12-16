@@ -1,12 +1,12 @@
 # gawk: GNU awk。awk はこれ (Linux で書かれた awk、AI の書く awk がそのまま動く)
 #   uutils の awk はまだ正規表現の条件、split()、printf が動かないので、awk はこちらに入れかわる
 #   (provides / conflicts / replaces: ap -Syu で入れかわる。/opt/c/bin/awk は gawk へのリンク)
-#   Zig (aarch64-linux-musl) でクロスビルドして静的に /opt/c に入る (動的な拡張は使わない)
+#   Zig でクロスビルドして静的に /opt/c に入る (動的な拡張は使わない)
 pkgname=gawk
 pkgver=5.4.2
 pkgrel=1
 pkgdesc='GNU version of awk, as awk (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://www.gnu.org/software/gawk/'
 license=('GPL-3.0-or-later')
 provides=('awk')
@@ -24,7 +24,7 @@ build() {
   . "$startdir/../zig.sh"
   zig_env
   cd "gawk-$pkgver"
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --disable-nls --disable-extensions \
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --disable-nls --disable-extensions \
     --without-readline --without-mpfr --disable-pma
   make -C support
   make gawk

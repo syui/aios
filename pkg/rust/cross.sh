@@ -1,7 +1,7 @@
 # PKGBUILD の build() から . で読む: aios ($CARCH: aarch64 か x86_64) 向けに Rust のツールを
 # musl の静的バイナリとしてクロスビルドする設定
 #   必要なもの: rustup (target $CARCH-unknown-linux-musl), aarch64-linux-gnu-gcc (C の依存に。x86_64 は
-#   CC_x86_64_unknown_linux_musl か、なければ musl-gcc)
+#   CC_x86_64_unknown_linux_musl か musl-gcc。どちらもなければ Zig: musl_zig)
 
 TARGET=${CARCH:=aarch64}-unknown-linux-musl
 export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
@@ -9,7 +9,6 @@ export AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar
 # C の部分は glibc 用のクロスコンパイラで作るので、musl にない __*_chk を呼ばないよう FORTIFY を切る
 export CFLAGS_aarch64_unknown_linux_musl="-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
-export CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-musl-gcc}
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 # デバッグ情報は持たない (rootfs はカーネルに埋め込まれる)
 export CARGO_PROFILE_RELEASE_DEBUG=false
@@ -20,6 +19,9 @@ unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
 # musl_build [cargo の引数...]: 今のディレクトリの crate をビルドする
 # (rust-toolchain.toml で版が決まっていても、その版に target を入れる)
 musl_build() {
+  if [ "$CARCH" = x86_64 ] && [ -z "$CC_x86_64_unknown_linux_musl" ]; then
+    if command -v musl-gcc >/dev/null; then export CC_x86_64_unknown_linux_musl=musl-gcc; else musl_zig || return 1; fi
+  fi
   rustup target add "$TARGET" >/dev/null 2>&1 || true
   cargo build --release --target "$TARGET" "$@"
 }
@@ -54,7 +56,7 @@ musl_zig() {
   . "$startdir/../../c/zig.sh"
   zig_env || return 1
   unset CC CXX AR RANLIB CFLAGS CXXFLAGS LDFLAGS
-  # cc-rs が付ける --target=aarch64-unknown-linux-musl (Rust の名前) は Zig に通じないので外す。
+  # cc-rs が付ける --target=$CARCH-unknown-linux-musl (Rust の名前) は Zig に通じないので外す。
   # Zig は -O のないものに UBSan を入れる (__ubsan_handle_* は Rust のリンクにはない) ので切る。
   # -march=armv8-a (llama.cpp の ggml が付ける) は Zig に通じないので、同じ意味の -mcpu=generic に
   for t in cc c++; do
@@ -64,12 +66,14 @@ for a; do
   shift
   case \$a in --target=*) ;; -march=armv8-a) set -- "\$@" -mcpu=generic ;; *) set -- "\$@" "\$a" ;; esac
 done
-exec zig $t -target aarch64-linux-musl -fno-sanitize=undefined "\$@"
+exec zig $t -target $ZIG_TARGET -fno-sanitize=undefined "\$@"
 ZIG
     chmod +x "$srcdir/zig-$t"
   done
   printf '#!/bin/sh\nexec zig ar "$@"\n' > "$srcdir/zig-ar"
   chmod +x "$srcdir/zig-ar"
-  export CC_aarch64_unknown_linux_musl=$srcdir/zig-cc CXX_aarch64_unknown_linux_musl=$srcdir/zig-c++ AR_aarch64_unknown_linux_musl=$srcdir/zig-ar
-  unset CFLAGS_aarch64_unknown_linux_musl
+  export "CC_${CARCH}_unknown_linux_musl=$srcdir/zig-cc" "CXX_${CARCH}_unknown_linux_musl=$srcdir/zig-c++" "AR_${CARCH}_unknown_linux_musl=$srcdir/zig-ar"
+  unset "CFLAGS_${CARCH}_unknown_linux_musl"
+  # configure を動かすもの (jemalloc) は AR だけを見る。Mac の ar は ELF の名前の表を作らない
+  [ "$(uname -s)" != Darwin ] || export AR=$srcdir/zig-ar
 }

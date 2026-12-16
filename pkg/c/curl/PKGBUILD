@@ -4,7 +4,9 @@ pkgname=curl
 pkgver=8.24.0
 pkgrel=1
 pkgdesc='Command line tool and library for transferring data with URLs (mbedTLS, static)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
+# x86_64 では、Arch の curl (glibc の libcurl.so。mesa の libelf が使う) と両方入れられるように、名前を分ける
+[ "$CARCH" != x86_64 ] || pkgname=curl-static
 url='https://curl.se'
 license=('curl')
 depends=('ca-certificates')
@@ -22,7 +24,7 @@ build() {
   c_deps zlib mbedtls
   cd "curl-$pkgver"
   # 外のライブラリは zlib と mbedtls だけ。IPv6 はまだない (aios の方針)
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" \
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" \
     --disable-shared --enable-static \
     --with-mbedtls="$SYSROOT" --with-zlib="$SYSROOT" \
     --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt --without-ca-path \

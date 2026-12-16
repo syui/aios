@@ -20,11 +20,8 @@ depends=('coreutils' 'grep' 'ripgrep' 'sed' 'findutils' 'diffutils' 'libarchive'
 makedepends=('rustup')
 provides=('aish-powerline')
 if [ "$CARCH" = x86_64 ]; then
-  # x86_64 は、共有ライブラリのもの (NVIDIA のライブラリ、ゲーム) が glibc なので、C のものは glibc の Arch から
-  # (etc の aipkg.conf の [core] と [extra]。日付で止めた置き場を sha256 で決めてある)。filesystem (並びと /etc) と
-  # sh はここにあり、/etc/services などは iana-etc。attr は、Arch の sed が libattr.so.1 を使うのに depends に書いていないので
-  # (Arch では coreutils が連れてくる。aios の coreutils は自作)
-  depends=('glibc' 'iana-etc' 'attr' "${depends[@]}")
+  # x86_64 では、NVIDIA のライブラリとゲーム (glibc) だけを Arch から取る (etc の aipkg.conf の [core] と [extra]。日付で
+  # 止めた置き場を sha256 で決めてある)。Arch のものが使う filesystem (並びと /etc)、sh、bash のかわりはここ
   provides+=('filesystem' 'sh' 'bash')
   conflicts=('filesystem')
 fi
@@ -68,8 +65,6 @@ package() {
     ln -s lib "$pkgdir/usr/lib64"
   fi
   for p in init aish aipkg fetch systemctl journalctl login passwd su which mkswap swapon free resize aios aiosd aiwatch ip networkd chsh modprobe useradd sysctl aibox; do
-    # x86_64 の procps-ng (Arch の) にあるもの
-    case $CARCH:$p in x86_64:free | x86_64:sysctl) continue ;; esac
     install -m755 "$bin/$p" "$pkgdir/usr/bin/$p"
   done
   # カーネルは /init を動かす

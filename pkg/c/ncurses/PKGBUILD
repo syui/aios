@@ -1,5 +1,5 @@
 # ncurses: 端末を扱うライブラリ (zsh、vim、tmux が使う)。静的な libncursesw.a とヘッダー、tput / clear / reset など
-#   Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る。
+#   Zig でクロスビルドして /opt/c に入る。
 #   terminfo のデータベース (数千の端末) は入れず、使う端末だけをライブラリの中に入れる (--with-fallbacks)。
 #   aiterm は xterm-256color、tmux の中は tmux-256color、シリアルは linux / vt100。
 #   ほかの端末は /opt/c/share/terminfo か /usr/share/terminfo に置けば読む
@@ -7,9 +7,11 @@ pkgname=ncurses
 pkgver=6.6
 pkgrel=5
 pkgdesc='System V Release 4.0 curses emulation library (static, with built-in terminal entries, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://invisible-island.net/ncurses/'
 license=('MIT')
+# x86_64 では、Arch の ncurses (glibc の libncursesw.so。libedit と readline が使う) と両方入れられるように、名前を分ける
+[ "$CARCH" != x86_64 ] || pkgname=ncurses-static
 source=("https://ftp.gnu.org/gnu/ncurses/ncurses-$pkgver.tar.gz")
 sha256sums=('355b4cbbed880b0381a04c46617b7656e362585d52e9cf84a67e2009b749ff11')
 
@@ -27,7 +29,7 @@ build() {
   cd "ncurses-$pkgver"
   # 入れる端末の C は、このマシンの tic / infocmp で作る (BUILD_CC はこのマシンのコンパイラ)
   # -fPIC: 共有ライブラリの中にも入れられるように (VLC の ncurses のプラグイン。静的なプログラムにもそのまま使える)
-  CFLAGS="$CFLAGS -fPIC" BUILD_CC=cc ./configure --host=aarch64-linux-musl --prefix="$PREFIX" \
+  CFLAGS="$CFLAGS -fPIC" BUILD_CC=cc ./configure --host=$ZIG_TARGET --prefix="$PREFIX" \
     --with-build-cc=cc --without-cxx --without-cxx-binding --without-ada --without-manpages \
     --without-tests --without-debug --without-shared --with-normal --enable-widec --enable-overwrite \
     --enable-pc-files --with-pkg-config-libdir="$PREFIX/lib/pkgconfig" \

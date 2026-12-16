@@ -10,7 +10,8 @@ pkgdesc='NVIDIA GPUs (RTX 20 series and later) on aios: the Vulkan and EGL libra
 arch=('x86_64')
 url='https://github.com/NVIDIA/open-gpu-kernel-modules'
 license=('MIT')
-depends=("nvidia-rm=$pkgver" "nvidia-utils=$pkgver" 'vulkan-icd-loader')
+# glibc と iana-etc (/etc/services): aios の土台は静的な musl のものだけで、glibc を使うのは NVIDIA のライブラリとゲームから
+depends=("nvidia-rm=$pkgver" "nvidia-utils=$pkgver" 'vulkan-icd-loader' 'glibc' 'iana-etc')
 provides=('vulkan-driver' 'opengl-driver')
 install=nvidia.install
 

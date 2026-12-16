@@ -1,13 +1,14 @@
 # less: ページャ。静的なバイナリ 1 つ (git や man が使う。なければ /etc/gitconfig は cat にする)
-#   Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る
+#   Zig でクロスビルドして /opt/c に入る
 pkgname=less
 pkgver=710
 pkgrel=5
 pkgdesc='A terminal based program for viewing text files (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://www.greenwoodsoftware.com/less/'
 license=('GPL-3.0-or-later OR BSD-2-Clause')
 depends=('ncurses')
+[ "$CARCH" != x86_64 ] || depends=('ncurses-static')
 source=("https://www.greenwoodsoftware.com/less/less-$pkgver.tar.gz")
 sha256sums=('d1008fb78dcae1323ddab664bcb352a61f022b1b131bd8018548e021d975ec7a')
 _latest_url=https://www.greenwoodsoftware.com/less/download.html
@@ -23,7 +24,7 @@ build() {
   zig_env
   c_deps ncurses
   cd "less-$pkgver"
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --sysconfdir=/etc --with-regex=posix
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --sysconfdir=/etc --with-regex=posix
   make
 }
 

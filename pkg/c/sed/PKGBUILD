@@ -2,12 +2,12 @@
 #   前は uutils の sed (Rust) だったが、autoconf の config.status が使う書き方 (s&...&...& と & で区切る、
 #   [^...[ ...] のように [ の中の [) を読めず、configure を使う C のプログラム (jemalloc など) の make が
 #   みな止まったので GNU にかえた。名前は同じで版が上がるので ap -Syu で入れかわる
-#   Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る。/usr/bin/sed を書いたスクリプトのため /usr/bin にも置く
+#   Zig でクロスビルドして /opt/c に入る。/usr/bin/sed を書いたスクリプトのため /usr/bin にも置く
 pkgname=sed
 pkgver=4.10
 pkgrel=4
 pkgdesc='GNU stream editor (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://www.gnu.org/software/sed/'
 license=('GPL-3.0-or-later')
 source=("https://ftp.gnu.org/gnu/sed/sed-$pkgver.tar.xz")
@@ -22,7 +22,7 @@ build() {
   . "$startdir/../zig.sh"
   zig_env
   cd "sed-$pkgver"
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --disable-nls --disable-acl --without-selinux
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --disable-nls --disable-acl --without-selinux
   make
 }
 

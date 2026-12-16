@@ -6,7 +6,9 @@ pkgname=mbedtls
 pkgver=4.3.0
 pkgrel=1
 pkgdesc='Small TLS library (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
+# x86_64 では、Arch の同じ名前のもの (glibc の共有ライブラリ) を隠さないように、名前を分ける
+[ "$CARCH" != x86_64 ] || pkgname=mbedtls-static
 url='https://www.trustedfirmware.org/projects/mbed-tls/'
 makedepends=('cmake' 'ninja')
 license=('Apache-2.0 OR GPL-2.0-or-later')

@@ -1,8 +1,10 @@
 # C の拡張 (pkg/c/) を作るときの Zig。PKGBUILD の build() で読む:
 #   . "$startdir/../zig.sh"; zig_env
 # このマシン (Linux / Mac、aarch64 / x86_64) の公式の Zig を build/zig/ に取ってきて (sha256 を確かめる)、
-# aios 用 (aarch64-linux-musl、静的) の CC CXX AR RANLIB を用意する。aios の中の base-devel と同じ Zig
+# aios 用 ($CARCH-linux-musl、静的。CARCH は aarch64 か x86_64) の CC CXX AR RANLIB を用意する。aios の中の base-devel と同じ Zig
 # 入れる場所は /opt/c (PREFIX)
+: "${CARCH:=aarch64}"
+ZIG_TARGET=$CARCH-linux-musl
 ZIG_VERSION=0.17.1
 # aios の直し (zig_fix_libc) の回。作るときの Zig は zig=ZIG_VERSION-ZIG_REL として .PKGINFO の makedepend に残り
 # (zig_env が $srcdir/.toolchain に書き、mkpkg.sh が入れる)、aish の pkg_check は、いまのものとちがう Zig で
@@ -133,8 +135,8 @@ zig_env() {
   fi
   zig_fix_libc "$dir/lib"
   export PATH=$dir:$PATH
-  export CC="zig cc -target aarch64-linux-musl"
-  export CXX="zig c++ -target aarch64-linux-musl"
+  export CC="zig cc -target $ZIG_TARGET"
+  export CXX="zig c++ -target $ZIG_TARGET"
   export AR="zig ar" RANLIB="zig ranlib"
   # -s: デバッグ情報は入れない (Zig は入れるのが既定)
   export CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static -s"
@@ -146,13 +148,18 @@ zig_env() {
   fi
 }
 
-# c_deps NAME...: ほかの C のパッケージ (repo/aarch64/c/NAME-*.pkg.tar.zst、なければ作る) を
+# c_deps NAME...: ほかの C のパッケージ (repo/$CARCH/c/NAME-*.pkg.tar.zst、なければ作る。x86_64 の ncurses は
+# NAME-static) を
 # $srcdir/sysroot に広げ、そこの include と lib を CPPFLAGS / LDFLAGS / PKG_CONFIG に足す
 # (makepkg の makedepends の代わり。ビルドするマシンの /opt/c は触らない)
 # それぞれの依存 (.PKGINFO の depend) もたどって広げる (Alpine の -dev が依存の -dev を連れてくるのと同じ): .pc の
 # Requires.private にある依存の依存 (freetype2 の libbrotlidec など) がないと、pkg-config が --cflags でもことわるので
 # 広げた版は $srcdir/.c_deps に NAME=VER-REL で書きとめる (名前をあげたものだけ)。mkpkg.sh が .PKGINFO の makedepend にし、
 # aish の pkg_check がそれより新しいライブラリがあれば rebuild に出す (静的にリンクしたものは、作りなおすまで古いままなので)
+c_pkg() {
+  find "$top/repo/$CARCH/c" -maxdepth 1 \( -name "$1-[0-9]*-[0-9]*-*.pkg.tar.zst" -o -name "$1-static-[0-9]*-[0-9]*-*.pkg.tar.zst" \) 2>/dev/null | head -1
+}
+
 c_deps() {
   local top root n f d queue seen=" " named=" $* "
   top=$(cd "$startdir/../../.." && pwd)
@@ -166,12 +173,13 @@ c_deps() {
     [ "$n" = "$queue" ] && queue= || queue=${queue#* }
     case "$seen" in *" $n "*) continue ;; esac
     seen="$seen$n "
-    f=$(ls "$top/repo/aarch64/c/$n"-[0-9]*-[0-9]*-*.pkg.tar.zst 2>/dev/null | head -1)
+    f=$(c_pkg "$n")
     if [ -z "$f" ]; then
       # たどった依存で C のパッケージでないもの (ca-certificates など) はとばす。名前をあげたものはなければ作る
       case "$named" in *" $n "*) ;; *) [ -d "$top/pkg/c/$n" ] || continue ;; esac
       "$top/bin/mkpkg.sh" "$top/pkg/c/$n" >&2
-      f=$(ls "$top/repo/aarch64/c/$n"-[0-9]*-[0-9]*-*.pkg.tar.zst | head -1)
+      f=$(c_pkg "$n")
+      [ -n "$f" ] || { echo "zig.sh: no package of $n in repo/$CARCH/c" >&2; return 1; }
     fi
     zstd -dcq "$f" | tar -xf - -C "$root" --exclude=.PKGINFO
     for d in $(zstd -dcq "$f" | tar -xOf - .PKGINFO | sed -n 's/^depend = \([^<>=]*\).*/\1/p'); do
@@ -181,7 +189,8 @@ c_deps() {
     # NAME-VER-REL-ARCH.pkg.tar.zst → NAME=VER-REL
     f=${f##*/}
     f=${f%-*.pkg.tar.zst}
-    echo "$n=${f#"$n"-}" >> "$srcdir/.c_deps"
+    f=${f#"$n"-}
+    echo "$n=${f#static-}" >> "$srcdir/.c_deps"
   done
   SYSROOT=$root$PREFIX
   export CPPFLAGS="-I$SYSROOT/include" LDFLAGS="$LDFLAGS -L$SYSROOT/lib"
@@ -190,14 +199,14 @@ c_deps() {
 
 # meson_cross DEP...: meson で aios 用にクロスビルドする準備。c_deps DEP... (と、動かすための musl) を
 # sysroot に広げ、$srcdir/cross.ini を作る。ビルドの途中で aios 用のプログラムを動かすもの (glib など) は
-# qemu-aarch64 で動かす (exe_wrapper。Debian / Ubuntu なら qemu-user)。
+# qemu-$CARCH で動かす (exe_wrapper。Debian / Ubuntu なら qemu-user)。
 #   meson setup build --wrap-mode=nofallback --cross-file "$srcdir/cross.ini" --prefix="$PREFIX" --libdir=lib ...
 #   (--wrap-mode=nofallback: 足りないライブラリを subproject で自分の中にビルドさせない。pango 1.58 が
 #    glib を丸ごと抱えこんで、glib2 のパッケージとファイルがぶつかった)
 meson_cross() {
   c_deps musl "$@"
   local root=$srcdir/sysroot
-  # musl の動的リンカは /lib/ld-musl-aarch64.so.1 (qemu -L で sysroot をつける)
+  # musl の動的リンカは /lib/ld-musl-$CARCH.so.1 (qemu -L で sysroot をつける)
   [ -e "$root/lib" ] || ln -s usr/lib "$root/lib"
   # zig cc は -E と -c が両方あると -c (コンパイル) にしてしまう。meson の cc.preprocess は両方を渡すので、
   # -E のときは -c を外す小さな包みを通す。
@@ -224,13 +233,13 @@ while [ \$n -gt 0 ]; do
   esac
   set -- "\$@" "\$a"
 done
-exec zig $t -target aarch64-linux-musl "\$@"
+exec zig $t -target $ZIG_TARGET "\$@"
 SH
     chmod 755 "$zb/$t"
   done
   local wrap=
-  if command -v qemu-aarch64 >/dev/null; then
-    wrap="exe_wrapper = ['qemu-aarch64', '-L', '$root']"
+  if command -v qemu-$CARCH >/dev/null; then
+    wrap="exe_wrapper = ['qemu-$CARCH', '-L', '$root']"
   fi
   cat > "$srcdir/cross.ini" <<INI
 [binaries]
@@ -253,8 +262,8 @@ pkg_config_libdir = '$root$PREFIX/lib/pkgconfig:$root$PREFIX/share/pkgconfig'
 
 [host_machine]
 system = 'linux'
-cpu_family = 'aarch64'
-cpu = 'aarch64'
+cpu_family = '$CARCH'
+cpu = '$CARCH'
 endian = 'little'
 INI
   # c_deps の環境変数はこのマシン用のもの (wayland-scanner など) の検索まで変えるので、cross.ini にまかせる
@@ -271,7 +280,8 @@ shared_env() {
 # プログラムは動的にリンクする (共有ライブラリを使うので。zig の musl は静的が既定)
 #   cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$srcdir/toolchain.cmake" -DCMAKE_INSTALL_PREFIX="$PREFIX" ...
 cmake_cross() {
-  c_deps musl "$@"
+  # x86_64 の musl のパッケージはない (aios の x86_64 では、共有ライブラリのものは glibc)
+  if [ "$CARCH" = x86_64 ]; then c_deps "$@"; else c_deps musl "$@"; fi
   local root=$srcdir/sysroot tc=$srcdir/tc t
   [ -e "$root/lib" ] || ln -s usr/lib "$root/lib"
   mkdir -p "$tc"
@@ -297,11 +307,11 @@ if [ -n "\$only" ]; then
   done
 fi
 if [ -n "\$asm" ] && [ -n "\$mf" ]; then
-  zig $t -target aarch64-linux-musl "\$@" || exit
+  zig $t -target $ZIG_TARGET "\$@" || exit
   echo "\$mt:" > "\$mf"
   exit 0
 fi
-exec zig $t -target aarch64-linux-musl "\$@"
+exec zig $t -target $ZIG_TARGET "\$@"
 SH
   done
   printf '#!/bin/sh\nexec zig ar "$@"\n' > "$tc/ar"
@@ -309,7 +319,7 @@ SH
   chmod 755 "$tc"/*
   cat > "$srcdir/toolchain.cmake" <<CM
 set(CMAKE_SYSTEM_NAME Linux)
-set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_SYSTEM_PROCESSOR $CARCH)
 set(CMAKE_C_COMPILER $tc/cc)
 set(CMAKE_CXX_COMPILER $tc/c++)
 set(CMAKE_ASM_COMPILER $tc/cc)

@@ -1,4 +1,4 @@
-# aios (aarch64) 用。Arch なら: CARCH=aarch64 makepkg (ほかでは bin/mkpkg.sh pkg/rust/coreutils)
+# aios (aarch64、x86_64) 用。Arch なら: CARCH=aarch64 makepkg (ほかでは bin/mkpkg.sh pkg/rust/coreutils)
 pkgname=coreutils
 pkgver=0.13.0
 pkgrel=3
@@ -43,8 +43,6 @@ package() {
     n=${f##*/libuu_}
     n=${n%%-*}
     case "$n" in *_common) continue ;; esac
-    # x86_64 の procps-ng (Arch の) にあるもの
-    case $CARCH:$n in x86_64:uptime) continue ;; esac
     [ -e "$pkgdir/usr/bin/$n" ] || ln -s coreutils "$pkgdir/usr/bin/$n"
   done
   # test は [ という名前でも呼ばれる

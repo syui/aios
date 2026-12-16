@@ -1,11 +1,13 @@
 # zlib: deflate の圧縮ライブラリ (C の拡張の最初の一歩。curl や git が使う)
-# 静的なライブラリ (libz.a) とヘッダーを /opt/c に入れる。ビルドは pkg/c/zig.sh の Zig (aarch64-linux-musl)
+# 静的なライブラリ (libz.a) とヘッダーを /opt/c に入れる。ビルドは pkg/c/zig.sh の Zig
 # CVE-2026-85091 (ノンブロッキングの gzwrite があふれる) は 1.4 に入った (上流の df84af2) ので、もうパッチはあてない
 pkgname=zlib
 pkgver=1.4
 pkgrel=2
 pkgdesc='Compression library implementing the deflate method (static and shared, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
+# x86_64 では、Arch の同じ名前のもの (glibc の共有ライブラリ) を隠さないように、名前を分ける
+[ "$CARCH" != x86_64 ] || pkgname=zlib-static
 url='https://zlib.net'
 license=('Zlib')
 source=("https://zlib.net/zlib-$pkgver.tar.gz")
@@ -23,7 +25,7 @@ build() {
   # configure は CC と AR を見る (クロスなので CHOST も)。静的 (libz.a、curl や git が使う) と
   # 共有 (libz.so、libpng や glib などの共有ライブラリが使う) の両方
   # configure は Zig を共有ライブラリを作れるコンパイラと思わないので、-fPIC の libz.a から自分で作る
-  CFLAGS="-O2 -fPIC" CHOST=aarch64-linux-musl ./configure --prefix="$PREFIX" --static
+  CFLAGS="-O2 -fPIC" CHOST=$ZIG_TARGET ./configure --prefix="$PREFIX" --static
   make libz.a
   $CC -shared -Wl,-s -Wl,-soname,libz.so.1 -Wl,--version-script,zlib.map \
     -o libz.so.$pkgver -Wl,--whole-archive libz.a -Wl,--no-whole-archive

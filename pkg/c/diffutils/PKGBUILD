@@ -1,12 +1,12 @@
 # diffutils: GNU diffutils (diff, cmp, diff3, sdiff)。静的なバイナリ
 #   前は uutils の diffutils (Rust) だったが、diff -r (ディレクトリをまるごと) などがまだないので GNU にかえた
 #   (Linux で書かれた diff の使いかた、AI の書く diff -ru がそのまま動く)。名前は同じで版が上がるので ap -Syu で入れかわる
-#   Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る
+#   Zig でクロスビルドして /opt/c に入る
 pkgname=diffutils
 pkgver=3.12
 pkgrel=5
 pkgdesc='Utility programs used for creating patch files: diff, cmp, diff3, sdiff (GNU, static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://www.gnu.org/software/diffutils/'
 license=('GPL-3.0-or-later')
 source=("https://ftp.gnu.org/gnu/diffutils/diffutils-$pkgver.tar.xz")
@@ -22,7 +22,7 @@ build() {
   zig_env
   cd "diffutils-$pkgver"
   # クロスビルドでは動かして確かめられないもの (musl ではちゃんと動く)
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --disable-nls gl_cv_func_strcasecmp_works=yes
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --disable-nls gl_cv_func_strcasecmp_works=yes
   make
 }
 

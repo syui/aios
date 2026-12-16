@@ -1,10 +1,10 @@
 # gzip: GNU gzip (gzip、gunzip、zcat、zgrep など)。静的なバイナリ
-#   Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る
+#   Zig でクロスビルドして /opt/c に入る
 pkgname=gzip
 pkgver=1.15
 pkgrel=5
 pkgdesc='GNU compression utility (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://www.gnu.org/software/gzip/'
 license=('GPL-3.0-or-later')
 source=("https://ftp.gnu.org/gnu/gzip/gzip-$pkgver.tar.xz")
@@ -24,7 +24,7 @@ build() {
   cd "gzip-$pkgver"
   # zcat や zgrep などのスクリプトの #! は configure を動かしたシェル (CONFIG_SHELL。ないと見つけた bash) になる。
   # aios に bash はないので、Linux のディストリと同じく /bin/sh (aios では aish) に
-  CONFIG_SHELL=/bin/sh ./configure --host=aarch64-linux-musl --prefix="$PREFIX"
+  CONFIG_SHELL=/bin/sh ./configure --host=$ZIG_TARGET --prefix="$PREFIX"
   make
 }
 
