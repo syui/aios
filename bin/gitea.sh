@@ -65,11 +65,18 @@ case "$1" in
     git_push "$host/ai/os.git" "$ref:refs/heads/main"
     ;;
   repo)
-    [ -f repo/aarch64/rust/aios.db ] || { echo "repo/aarch64/rust/aios.db がありません (bin/mkrepo.sh で作る)" >&2; exit 1; }
+    arch=${CARCH:-aarch64}
+    [ -f "repo/$arch/rust/aios.db" ] || { echo "repo/$arch/rust/aios.db がありません (bin/mkrepo.sh で作る)" >&2; exit 1; }
     identity
     echo "commits by $name <$mail>, signed with $fpr" >&2
     dir=$PWD/build/airepo
-    if [ -d "$dir/.git" ]; then
+    if [ "$arch" != aarch64 ]; then
+      dir=$PWD/build/airepo-$arch
+      rm -rf "$dir"
+      mkdir -p build
+      git -c "$(auth)" clone -q --depth 1 --filter=blob:none --no-checkout -b main "$host/ai/repo.git" "$dir"
+      base=$(git -C "$dir" rev-parse HEAD)
+    elif [ -d "$dir/.git" ]; then
       git -C "$dir" -c "$(auth)" fetch -q --depth 1 "$host/ai/repo.git" main
       base=$(git -C "$dir" rev-parse FETCH_HEAD)
     else
@@ -80,10 +87,15 @@ case "$1" in
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     g() { GIT_DIR="$dir/.git" GIT_INDEX_FILE="$tmp/index" git "$@"; }
-    g read-tree "$(g ls-tree "$base" | awk -F '\t' '$2 != "aarch64" && $2 != "aarch64-c"' | g mktree)"
+    if [ "$arch" = aarch64 ]; then
+      g read-tree "$(g ls-tree "$base" | awk -F '\t' '$2 != "aarch64" && $2 != "aarch64-c"' | g mktree)"
+    else
+      g read-tree "$base"
+      g rm -r -q --cached --ignore-unmatch "$arch/rust" "$arch/c" "$arch/desktop"
+    fi
     for d in rust c desktop; do
-      [ -f "repo/aarch64/$d/aios.db" ] || continue
-      (cd repo && GIT_DIR="$dir/.git" GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE=. git add -f -- aarch64/$d/*.pkg.tar.zst "aarch64/$d/aios.db" "aarch64/$d/aios.db.tar.gz")
+      [ -f "repo/$arch/$d/aios.db" ] || continue
+      (cd repo && GIT_DIR="$dir/.git" GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE=. git add -f -- "$arch/$d"/*.pkg.tar.zst "$arch/$d/aios.db" "$arch/$d/aios.db.tar.gz")
     done
     tree=$(g write-tree)
     if [ "$tree" = "$(g rev-parse "$base^{tree}")" ] && ! g cat-file -p "$base" | grep -q '^parent '; then
@@ -105,7 +117,7 @@ case "$1" in
         for q in $batch; do
           gs update-index --add --cacheinfo "100644,$(g rev-parse ":$q"),$q"
         done
-        c=$(commit -m "aarch64: add new packages ($n)" "$(gs write-tree)")
+        c=$(commit -m "$arch: add new packages ($n)" "$(gs write-tree)")
         echo "ai/repo: sending new packages, part $n ($((size / 1048576)) MB)" >&2
         (cd "$dir" && git_push -q --force "$host/ai/repo.git" "$c:refs/heads/main")
         size=0
@@ -117,8 +129,13 @@ case "$1" in
       done
       [ "$size" -gt 0 ] && step
     fi
-    new=$(commit -m "aarch64: update packages" -m "$changes" "$tree")
+    new=$(commit -m "$arch: update packages" -m "$changes" "$tree")
     (cd "$dir" && git_push -q --force "$host/ai/repo.git" "$new:refs/heads/main")
+    if [ "$arch" != aarch64 ]; then
+      rm -rf "$dir"
+      echo "ai/repo: pushed $arch $new (history squashed)"
+      exit 0
+    fi
     git -C "$dir" reset -q --hard "$new"
     git -C "$dir" reflog expire --expire=now --all
     git -C "$dir" prune --expire=now
