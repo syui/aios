@@ -45,7 +45,8 @@ pub struct Unit {
     /// User= / Group=: このユーザー (とグループ) で動かす
     pub user: Option<String>,
     pub group: Option<String>,
-    /// ConditionPathExists=: なければ起動しないで飛ばす ("!" で始まれば、あれば飛ばす)
+    /// ConditionPathExists=: なければ起動しないで飛ばす ("!" で始まれば、あれば飛ばす。"|" で始まるものは、どれか 1 つで
+    /// よい)。見るのは unmet
     pub cond_paths: Vec<String>,
 }
 
@@ -217,6 +218,20 @@ pub fn enabled() -> Vec<String> {
     v
 }
 
+/// ConditionPathExists= の paths のうち、合わないもの (なければ None)。systemd と同じく、"|" で始まるものは、その中の
+/// どれか 1 つが合えばよく (合わなければ、はじめのものを返す)、ほかはみな合わなければならない。"!" は「なければ」("|!PATH" も)
+pub fn unmet(paths: &[String], exists: impl Fn(&str) -> bool) -> Option<&String> {
+    let met = |p: &str| match p.strip_prefix('!') {
+        Some(q) => !exists(q),
+        None => exists(p),
+    };
+    let (any, all): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| p.starts_with('|'));
+    if let Some(p) = all.into_iter().find(|p| !met(p)) {
+        return Some(p);
+    }
+    if any.iter().any(|p| met(&p[1..])) { None } else { any.into_iter().next() }
+}
+
 /// UNIX 秒を "2026-09-30 10:00:00" に (UTC)
 pub fn fmt_time(secs: u64) -> String {
     let days = (secs / 86400) as i64;
@@ -233,4 +248,22 @@ pub fn fmt_time(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC", y, m, d, rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditions() {
+        let at = |ps: &[&str]| unmet(&ps.iter().map(|p| p.to_string()).collect::<Vec<_>>(), |p| p == "/a" || p == "/b").cloned();
+        assert_eq!(at(&[]), None);
+        assert_eq!(at(&["/a", "/b", "!/x"]), None);
+        assert_eq!(at(&["/a", "/x"]).as_deref(), Some("/x"));
+        assert_eq!(at(&["!/a"]).as_deref(), Some("!/a"));
+        assert_eq!(at(&["|/x", "|/b"]), None);
+        assert_eq!(at(&["|/x", "|!/y"]), None);
+        assert_eq!(at(&["|/x", "|/y"]).as_deref(), Some("|/x"));
+        assert_eq!(at(&["|/a", "/x"]).as_deref(), Some("/x"));
+    }
 }

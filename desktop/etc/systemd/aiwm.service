@@ -7,7 +7,8 @@
 Description=aiwm (Wayland compositor on the screen)
 After=getty.service
 # 画面がない (QEMU を AIOS_DISPLAY なしで起動した) ときは動かさない
-ConditionPathExists=/dev/fb0
+ConditionPathExists=|/dev/dri/card0
+ConditionPathExists=|/dev/fb0
 
 [Service]
 User=ai
