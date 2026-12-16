@@ -99,7 +99,8 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
 - IOMMU は使わず、物理の番地がそのままバスの番地。RAM はどれもふつうに (WB で) 写し、PCIe の No Snoop を切って、GPU の DMA が
   いつも CPU のキャッシュを見るようにする (RM が「キャッシュしない」と言うものも)
 - `/dev/nvidia*` の mmap は、すぐ前の ioctl が決めたもの。写しがあるあいだ、RM が返してもページは空かない。RM が読むだけと
-  決めたものは mprotect でも書けない。閉じたあとの片づけは `nvidia-close` のスレッドで、次に開く人はそれを待つ
+  決めたものは mprotect でも書けない。閉じたあとの片づけは `nvidia-close` のスレッドで、次に開く人はそれを待つ。
+  片づけのあいだの tgid と euid は、開いた人のもの (RM は、client を作った人でなければ写しを外させない)
 - GPU のメモリとレジスタ (BAR) の mmap は、ページの表に「装置のメモリ」の印 (`PTE_DEVICE`) をつけて写す (Linux の VM_PFNMAP)。
   参照も RSS も数えず、キャッシュのしかた (WC、UC) は mprotect でも変わらない。はじめに触れたときに領域をみな写す。システム
   コールにわたすと EFAULT
@@ -138,6 +139,8 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
   nvidia-smi と、画面なしの Vulkan (test/nvidia-draw と vulkaninfo) を動かし、Linux の答えと比べ、200 回動かしてカーネルに何も残らないかを
   見る。モニタがつないであれば、test/nvidia-kms.c の絵と、aiwm の窓で回る vkcube の絵も、CRC で Linux と比べる)。
   test/nvidia-shot.py は、いま出ている plane を重ねて PNG にする
+- Unreal Engine のゲーム (Vulkan の SM6、1920x1080、CEF の画面つき) が aiwm の窓で動き、同じ箱を Linux で動かしたのと同じ
+  17.3 fps (どちらも GPU が 98 %)
 - NVIDIA の Vulkan は、画面を使わなくても EGL を始める。`libEGL.so.1` (libglvnd)、`libEGL_nvidia.so.0`、`libnvidia-eglcore` と
   `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` がないと、Linux でも `vkCreateInstance` が ERROR_INCOMPATIBLE_DRIVER (-9) になる
 - Vulkan の窓 (Wayland) には、`libwayland-client.so.0` と `libnvidia-allocator.so.1` もいる

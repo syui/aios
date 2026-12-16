@@ -14,6 +14,9 @@ pub const PTE_UXN: u64 = 1 << 54;
 pub const PTE_COW: u64 = 1 << 55;
 pub const PTE_PROTNONE: u64 = 1 << 56;
 pub const PTE_SWAP: u64 = 1 << 57;
+/// ページの種類の印 (vm.rs の PTE_KIND)
+pub const PTE_FILE: u64 = 1 << 58;
+pub const PTE_SHMEM: u64 = 1 << 59;
 /// 装置のメモリを写したもの (x86_64 の NVIDIA のドライバだけ)
 pub const PTE_DEVICE: u64 = 0;
 pub const PTE_DEVICE_BITS: u64 = 0;

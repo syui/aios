@@ -12,6 +12,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 const ENOENT: i64 = 2;
+const ENXIO: i64 = 6;
+const EACCES: i64 = 13;
 const EFAULT: i64 = 14;
 const EBUSY: i64 = 16;
 const EEXIST: i64 = 17;
@@ -1273,7 +1275,16 @@ fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
     };
     // O_CREAT と O_EXCL なら、最後のリンクはたどらない (リンクがあれば EEXIST。Linux と同じ)
     let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
-    if follow && let Some(f) = fd_link(&path) {
+    if follow && let Some(f) = fd_link(dirfd, &path) {
+        // ソケットは開けない (sock_no_open)。名前のない inode (eventfd、epoll、pidfd など) は root のもので、ほかの人には
+        // 許しがなく (EACCES)、root も開けない
+        if flags & O_PATH == 0 {
+            match f.borrow().stat().mode & S_IFMT {
+                vfs::S_IFSOCK => return Err(-ENXIO),
+                0 => return Err(if crate::cred::current().capable(crate::cred::CAP_DAC_OVERRIDE) { -ENXIO } else { -EACCES }),
+                _ => {}
+            }
+        }
         let fd = proc::current().files().add(f, flags & O_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
         return Ok(fd as i64);
     }
@@ -1752,12 +1763,29 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> R {
 
 /// /dev/stdin や /proc/self/fd/N で、開いているものが名前のないもの (パイプ、ソケット、端末): そのもの [quirk tty-root-fdlink]。
 /// 開くと stat はそれを分ける (Linux はパイプを開きなおし、端末はログインした人のもの。aios の端末は
-/// root のものなので、開きなおすと書けない)。ほかの場所では探さない (ふつうの open を遅くしない)
-fn fd_link(path: &str) -> Option<file::FileRef> {
-    if !(path.starts_with("/dev/") || path.starts_with("/proc/")) || crate::parts::off(crate::parts::Part::TtyRootFdlink) {
+/// root のものなので、開きなおすと書けない)。ほかの場所では探さない (ふつうの open を遅くしない)。相対の名前は、dirfd か
+/// いまのディレクトリがそこにあるとき (Chromium は /proc を開いておき、そこから self/fd を開いて、その中の番号を stat する)
+fn fd_link(dirfd: i64, path: &str) -> Option<file::FileRef> {
+    let near = |p: &str| matches!(p.trim_start_matches('/').split('/').next(), Some("dev" | "proc"));
+    if path.starts_with('/') {
+        return if near(path) { fd_link_at("", path) } else { None };
+    }
+    let files = proc::current().files();
+    if dirfd == AT_FDCWD {
+        return if near(&files.cwd) { fd_link_at(&files.cwd, path) } else { None };
+    }
+    let dir = match &files.get(dirfd as u64)?.borrow().kind {
+        Kind::Inode(_, p) if near(p) => p.clone(),
+        _ => return None,
+    };
+    fd_link_at(&dir, path)
+}
+
+fn fd_link_at(dir: &str, path: &str) -> Option<file::FileRef> {
+    if crate::parts::off(crate::parts::Part::TtyRootFdlink) {
         return None;
     }
-    FD_LINK.val().and_then(|f| f("", path))
+    FD_LINK.val().and_then(|f| f(dir, path))
 }
 
 /// /proc/PID/fd/N をたどって開いているものを返すもの (procfs.rs の fd_link_file: main.rs が register_fd_link で置く。Linux では
@@ -1782,7 +1810,7 @@ pub fn newfstatat(dirfd: i64, pathp: usize, st: usize, flags: u64) -> R {
     if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
         return fstat(dirfd as u64, st);
     }
-    if flags & AT_SYMLINK_NOFOLLOW == 0 && let Some(f) = fd_link(&path) {
+    if flags & AT_SYMLINK_NOFOLLOW == 0 && let Some(f) = fd_link(dirfd, &path) {
         out(st, &f.borrow().stat().to_bytes())?;
         return Ok(0);
     }
@@ -1853,7 +1881,7 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
             of_file(&file_of(dirfd as u64)?)?
         }
     } else if flags & AT_SYMLINK_NOFOLLOW == 0
-        && let Some(f) = fd_link(&path)
+        && let Some(f) = fd_link(dirfd, &path)
     {
         of_file(&f)?
     } else {
@@ -2374,8 +2402,10 @@ pub fn memfd_create(name: usize, flags: u64) -> R {
         F_SEAL_SEAL
     };
     let c = crate::cred::current();
-    let ino = crate::tmpfs::anon_file(c.fsuid, c.fsgid, seals);
-    let f = file::new(Kind::Inode(ino, alloc::format!("/memfd:{} (deleted)", name)), file::O_RDWR);
+    // だれでも読み書き実行できる名前のないファイル (Linux の __shmem_file_setup の 0777。MFD_NOEXEC_SEAL なら実行はなし)
+    let mode = if flags & MFD_NOEXEC_SEAL != 0 { 0o666 } else { 0o777 };
+    let ino = crate::tmpfs::anon_file(c.fsuid, c.fsgid, mode, seals);
+    let f = file::new(Kind::Inode(ino, alloc::format!("memfd:{} (deleted)", name)), file::O_RDWR);
     let fd = proc::current().files().add(f, flags & MFD_CLOEXEC != 0, 0).ok_or(-EMFILE)?;
     Ok(fd as i64)
 }

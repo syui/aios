@@ -695,12 +695,27 @@ fn node(minor: u32) -> String {
 struct NvFile {
     minor: u32,
     h: core::cell::Cell<*mut c_void>,
+    /// 片づけに渡すもの (drop でメモリをとらないように、開いたときに作っておく)
+    close: Option<Box<Closing>>,
 }
+
+/// 閉じるもの (h) と、開いたプロセスの tgid と euid
+struct Closing {
+    h: *mut c_void,
+    kms: bool,
+    who: (u32, u32),
+}
+
+/// 片づけのスレッドの tid と、いま片づけているものの tgid と euid。RM は、client を作った人 (tgid か euid が同じ) でなければ
+/// 写しを外させない (clientValidate)。Linux ではふつう、閉じた人がそのまま片づける
+static CLOSER: AtomicU32 = AtomicU32::new(0);
+static CLOSING: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
 
 /// Linux の register_chrdev の open
 fn open(minor: u32, _flags: u32) -> Option<Result<Kind, i64>> {
     // 閉じたものの片づけ (close_job) がみな終わってから: すぐ前に終わったプロセスの GPU のメモリが、もう空いているように
-    let f = Rc::new(NvFile { minor, h: core::cell::Cell::new(core::ptr::null_mut()) });
+    let close = Some(Box::new(Closing { h: core::ptr::null_mut(), kms: minor == KMS, who: (aios_nv_pid(), aios_nv_euid()) }));
+    let f = Rc::new(NvFile { minor, h: core::cell::Cell::new(core::ptr::null_mut()), close });
     f.h.set(unlocked(|| {
         aios_nv_flush(QUEUE_CLOSE);
         unsafe { if minor == KMS { aios_nv_kms_open() } else { aios_nv_open(minor, Rc::as_ptr(&f) as *const c_void) } }
@@ -708,21 +723,23 @@ fn open(minor: u32, _flags: u32) -> Option<Result<Kind, i64>> {
     (!f.h.get().is_null()).then(|| Ok(Kind::Ops(f as Rc<dyn FileOps>)))
 }
 
-extern "C" fn close_job(h: *mut c_void) {
-    // SAFETY: aios_nv_open の答えで、だれももう持っていない
-    unsafe { aios_nv_close(h) };
-}
-
-extern "C" fn close_kms(h: *mut c_void) {
-    // SAFETY: 同じく aios_nv_kms_open の
-    unsafe { aios_nv_kms_close(h) };
+extern "C" fn close_job(c: *mut c_void) {
+    // SAFETY: NvFile の drop が渡したもの
+    let c = unsafe { Box::from_raw(c as *mut Closing) };
+    CLOSING.0.store(c.who.0, Relaxed);
+    CLOSING.1.store(c.who.1, Relaxed);
+    CLOSER.store(me().map_or(0, |p| p.pid), Relaxed);
+    // SAFETY: aios_nv_open か aios_nv_kms_open の答えで、だれももう持っていない
+    unsafe { if c.kms { aios_nv_kms_close(c.h) } else { aios_nv_close(c.h) } };
+    CLOSER.store(0, Relaxed);
 }
 
 impl Drop for NvFile {
     /// 最後の fd か写しか、RM の持っていた参照がなくなった。片づけは長く眠るので、ここではしない
     fn drop(&mut self) {
-        if !self.h.get().is_null() {
-            aios_nv_queue(QUEUE_CLOSE, if self.minor == KMS { close_kms } else { close_job }, self.h.get());
+        if !self.h.get().is_null() && let Some(mut c) = self.close.take() {
+            c.h = self.h.get();
+            aios_nv_queue(QUEUE_CLOSE, close_job, Box::into_raw(c) as *mut c_void);
         }
     }
 }
@@ -983,6 +1000,11 @@ fn me() -> Option<&'static crate::proc::Proc> {
     crate::proc::cur_index().map(|_| &*crate::proc::current())
 }
 
+/// 開いた人のかわりに片づけているスレッドか
+fn closer(p: &crate::proc::Proc) -> bool {
+    p.kthread && CLOSER.load(Relaxed) == p.pid
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_tid() -> u32 {
     me().map_or(0, |p| p.pid)
@@ -990,12 +1012,12 @@ extern "C" fn aios_nv_tid() -> u32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_pid() -> u32 {
-    me().map_or(0, |p| p.tgid)
+    me().map_or(0, |p| if closer(p) { CLOSING.0.load(Relaxed) } else { p.tgid })
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_euid() -> u32 {
-    me().map_or(0, |p| p.cred.euid)
+    me().map_or(0, |p| if closer(p) { CLOSING.1.load(Relaxed) } else { p.cred.euid })
 }
 
 #[unsafe(no_mangle)]

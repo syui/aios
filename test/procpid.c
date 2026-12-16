@@ -3,8 +3,13 @@
 // children は 2026-11-23 から両方に)。stack は
 // aios にはあるが (0400)、手本は CONFIG_STACKTRACE がないのでないため見ない。中身は test/procfiles.c、procknobs.c、procmem.c、
 // rlimit.c、procio.c
+//
+// ディレクトリのリンクの数と fd の大きさも: task は 2 + スレッドの数 (Chromium はこれで、スレッドが 1 つかをたしかめる)、fd の
+// 大きさは開いている fd の数
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +46,32 @@ static void list(const char *dir, const char *tag) {
   printf("\n");
 }
 
+static void links(const char *tag) {
+  static const char *const dirs[] = {"", "/task", "/fd", "/fdinfo", "/ns", "/attr", "/map_files"};
+  printf("links %s:", tag);
+  for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+    char p[64];
+    snprintf(p, sizeof p, "/proc/self%s", dirs[i]);
+    struct stat st;
+    if (stat(p, &st) < 0)
+      printf(" %s=%s", p, strerror(errno));
+    else
+      printf(" %s=%lu,%ld", *dirs[i] ? dirs[i] + 1 : "self", (unsigned long)st.st_nlink, (long)st.st_size);
+  }
+  printf("\n");
+}
+
+static pthread_barrier_t bar;
+
+static void *wait_thread(void *arg) {
+  pthread_barrier_wait(&bar);
+  pthread_barrier_wait(&bar);
+  return arg;
+}
+
 int main(void) {
+  for (int fd = 3; fd < 64; fd++)
+    close(fd);
   setvbuf(stdout, NULL, _IONBF, 0);
   list("/proc/self", "self");
   char t[64];
@@ -49,6 +79,29 @@ int main(void) {
   list(t, "task");
   struct stat st;
   lstat("/proc/net", &st);
-  printf("/proc/net is a link %d\n", S_ISLNK(st.st_mode));
+  printf("/proc/net is a link %d, %ld long\n", S_ISLNK(st.st_mode), (long)st.st_size);
+  links("1 thread");
+  stat(t, &st);
+  printf("task/TID: %lu links\n", (unsigned long)st.st_nlink);
+  pthread_t th[3];
+  pthread_barrier_init(&bar, NULL, 4);
+  for (int i = 0; i < 3; i++)
+    pthread_create(&th[i], NULL, wait_thread, NULL);
+  pthread_barrier_wait(&bar);
+  int fd = open("/dev/null", O_RDONLY);
+  links("4 threads, 1 more fd");
+  close(fd);
+  pthread_barrier_wait(&bar);
+  for (int i = 0; i < 3; i++)
+    pthread_join(th[i], NULL);
+  static const char *const tops[] = {"/proc/sys", "/proc/sys/kernel", "/proc/sysvipc"};
+  for (int i = 0; i < 3; i++)
+    printf("%s: %s\n", tops[i], stat(tops[i], &st) < 0 ? strerror(errno) : st.st_nlink == (i < 2 ? 1 : 2) ? "as many links as Linux" : "other");
+  int np = 0;
+  DIR *d = opendir("/proc");
+  for (struct dirent *e; d && (e = readdir(d));)
+    np += e->d_name[0] >= '0' && e->d_name[0] <= '9';
+  stat("/proc", &st);
+  printf("/proc: more links than processes %d\n", (int)st.st_nlink >= np + 2);
   return 0;
 }

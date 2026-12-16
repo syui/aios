@@ -39,6 +39,14 @@ def linear(data, pitch, rows, mod):
     return bytes(out)
 
 
+def from10(row, alpha):
+    """10 ビットの色 (XR30、XB30 など: 下から 10、10、10、2) を、8 ビットの 4 つ組に (ならびは XR24、XB24 と同じに)"""
+    out = bytearray(len(row))
+    for x, (v,) in enumerate(struct.iter_unpack("<I", row)):
+        out[x * 4 : x * 4 + 4] = bytes((v >> 2 & 255, v >> 12 & 255, v >> 22 & 255, (v >> 30) * 85 if alpha else 255))
+    return bytes(out)
+
+
 def main():
     b = open(sys.argv[1], "rb").read()
     all_ = list(planes(b))
@@ -56,6 +64,8 @@ def main():
             if not 0 <= cy + y < h:
                 continue
             row = d[(sy + y) * pitch + sx * 4 : (sy + y) * pitch + (sx + cw) * 4]
+            if fmt[2:] == "30":
+                row = from10(row, alpha)
             o = px[cy + y]
             if not alpha and cx >= 0 and cx + cw <= w:
                 r, g, bl = row[2::4], row[1::4], row[0::4]

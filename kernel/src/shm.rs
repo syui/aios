@@ -233,7 +233,7 @@ fn shmget(key: i32, size: usize, flags: u64) -> Result<i64, i64> {
     }
     t.last_idx = idx as i64;
     let c = crate::cred::current();
-    let ino = crate::tmpfs::anon_file(c.euid, c.egid, 0);
+    let ino = crate::tmpfs::anon_file(c.euid, c.egid, 0o600, 0);
     ino.truncate(size).map_err(|_| -ENOMEM)?;
     let me = proc::current().tgid;
     t.segs.insert(idx, Seg {

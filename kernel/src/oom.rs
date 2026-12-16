@@ -99,7 +99,7 @@ fn badness(p: &crate::proc::Proc, total: i64) -> Option<(i64, usize)> {
     let mm = p.mm.as_ref()?;
     let pt = &mm.get().pt;
     let _h = pt.hold();
-    let rss = pt.resident();
+    let rss = pt.rss();
     Some((rss as i64 + adj as i64 * total / 1000, rss))
 }
 

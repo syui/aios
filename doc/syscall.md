@@ -199,14 +199,19 @@ brk はユーザーの外 (-1 など) をいまの brk のままに。restart_sy
 ## /proc/PID
 
 /proc/self は手本の Linux (test/linux.config に CGROUPS や TASKSTATS などを足したもの) と同じ 46 こ、task/TID は 40 こで、
-test/procpid.c がならびと種類と許可を Linux 7.4 とくらべる (stack は手本にないので見ない)。まだないもの: /proc/kallsyms。
+test/procpid.c がならびと種類と許可を Linux 7.4 とくらべる (stack は手本にないので見ない)。ディレクトリのリンクの数も Linux と
+同じ (task は 2 + スレッドの数: Chromium はこれでスレッドが 1 つかを見る)。fd の大きさは開いている fd の数。/proc/self/fd/N の
+行き先、stat、開きなおし (ソケットは ENXIO、eventfd などは EACCES) は、絶対の名前でも、/proc や fd の口からの相対の名前でも
+同じ (test/fdlink.c が 26 種類を Linux とくらべる)。まだないもの: /proc/kallsyms。
 cgroup は doc/kernel.md の「cgroup」。
 
 ### status、stat、statm
 
 status は Linux の proc_pid_status と同じ行と順 (NSpid ほか、VmPeak から VmSwap、Cap*、Cpus_allowed、切りかえの数 …)。
 Landlock (層の数) は aios が足したもの (aish が読む)。RssAnon、RssFile、RssShmem はページキャッシュのページを写しているかで
-分ける (vm::PageTable::status_mem)。VmHWM はページ表の hiwater (下の「getrusage と CPU の時間」)。aios はスタックの 8 MiB を
+分ける。表をたどらずに、数えておいたものを読む (Linux の rss_stat: PTE を置く・消すところが vm::PageTable::recount を通る。
+種類は PTE の空いたビット PTE_FILE と PTE_SHMEM で)。1 コマごとに自分の status を何度も読むゲーム (Unreal Engine) があり、
+3.7 GB を持つと、たどるのに 1 回 5 ms かかっていた。VmHWM はページ表の hiwater (下の「getrusage と CPU の時間」)。aios はスタックの 8 MiB を
 はじめから領域にするので VmStk は Linux より大きい。stat の 25〜52 番目も do_task_stat と同じく、場所はメモリを読んでよい人に
 だけ。test/procstatus.c は Linux と 57 行同じ。
 

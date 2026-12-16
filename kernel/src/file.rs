@@ -1725,7 +1725,7 @@ impl OpenFile {
             }
             // pidfd はプロセス (スレッド) ごとの inode (Linux の pidfs: 同じものを指す pidfd は同じ ino。aios の pid は
             // 使いまわさないので番号そのもの)
-            Kind::PidFd(pid) => Stat { dev: vfs::encode_dev(vfs::PIDFS_DEV), ino: *pid as u64, ..Stat::dev(0o600, 0) },
+            Kind::PidFd(pid) => Stat { dev: vfs::encode_dev(vfs::PIDFS_DEV), ino: *pid as u64, ..Stat::dev(0o700, 0) },
             // 名前のない inode (anon_inode)
             Kind::Landlock(_) | Kind::SeccompNotify(_) => Stat::dev(0o600, 0),
             Kind::Ops(o) => o.stat(),

@@ -37,7 +37,7 @@ use crate::memlayout::{p2v, v2p, PGSIZE};
 use crate::vfs::InodeRef;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
 use crate::arch::paging::*;
 pub use crate::arch::paging::MAXVA;
@@ -1506,8 +1506,8 @@ impl Gather {
         if self.np == GATHER || self.nv == GATHER {
             self.flush(pt);
         }
+        pt.recount(e, 0);
         if e & PTE_DEVICE == 0 {
-            pt.rss_sub(1);
             self.pages[self.np] = page_of(e);
             self.np += 1;
         }
@@ -1668,12 +1668,21 @@ pub struct PageTable {
     last_end: usize,
     /// とっておいたテーブルの 2 MiB のまど (つぎの unlink_tables で、もう last_end のものでなければ返す)
     kept: usize,
-    /// 持っているページの数 (PTE がページを指しているもの: resident と同じ。Linux の mm の rss の数) と、外す前に
+    /// 持っているページの数 (PTE がページを指しているもの。Linux の mm の rss の数) と、外す前に
     /// 合わせるいちばん多かったときの数 (Linux の hiwater_rss: munmap、MADV_DONTNEED、切りつめで外す前に
     /// update_hiwater_rss)。/proc の VmHWM と getrusage の ru_maxrss。ロックなしのフォルトと munmap も足し引きするので atomic
-    rss: AtomicUsize,
+    /// 種類ごと (RSS_ANON から: Linux の rss_stat)。フォルトが PTE を置いてから足すまでに、ほかの CPU が外して先に引くことが
+    /// あるので、とちゅうでは負にもなる
+    rss: [AtomicIsize; RSS_KINDS],
     hiwater: AtomicUsize,
 }
+
+/// rss の番号 (Linux の MM_ANONPAGES、MM_FILEPAGES、MM_SHMEMPAGES、MM_SWAPENTS)
+const RSS_ANON: usize = 0;
+const RSS_FILE: usize = 1;
+const RSS_SHMEM: usize = 2;
+const RSS_SWAP: usize = 3;
+const RSS_KINDS: usize = 4;
 
 /// hist に覚える数
 const HIST: usize = 512;
@@ -2001,6 +2010,27 @@ fn is_swap(e: u64) -> bool {
     e & PTE_VALID == 0 && e & PTE_SWAP != 0
 }
 
+/// PTE の種類の印 (CPU が見ないビット) だけ。0 は無名、PTE_FILE はページキャッシュのページ、PTE_SHMEM は共有の無名、両方は
+/// カーネルのページ (フレームバッファ、vDSO: 数えない)。作りなおすときに残す
+const PTE_KIND: u64 = PTE_FILE | PTE_SHMEM;
+
+/// e を rss のどれに数えるか。ページもスロットもないもの、カーネルのページ、装置のメモリは数えない
+// [lockless]
+fn rss_kind(e: u64) -> Option<usize> {
+    if is_swap(e) {
+        return Some(RSS_SWAP);
+    }
+    if !has_page(e) || e & PTE_DEVICE != 0 {
+        return None;
+    }
+    match e & PTE_KIND {
+        0 => Some(RSS_ANON),
+        PTE_FILE => Some(RSS_FILE),
+        PTE_SHMEM => Some(RSS_SHMEM),
+        _ => None,
+    }
+}
+
 fn swap_pte(slot: Slot) -> u64 {
     (slot << 12) & PTE_ADDR | PTE_SWAP
 }
@@ -2031,7 +2061,7 @@ fn remake_pte(e: u64, prot: u8, shared_vma: bool) -> u64 {
         return make_pte(pa, prot, false) | e & PTE_DEVICE_BITS;
     }
     let cow = !shared_vma && sharers(page_of(e)) > 1;
-    make_pte(pa, prot, cow)
+    make_pte(pa, prot, cow) | e & PTE_KIND
 }
 
 /// 装置に見せているページ (番号) と、見せている数 (Linux の FOLL_PIN)。参照もそれぞれ 1 つ持つ
@@ -2219,7 +2249,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: AtomicUsize::new(0), hiwater: AtomicUsize::new(0) })
+        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0) })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -2612,6 +2642,7 @@ impl PageTable {
             self.each_entry(lo, hi, |va, pte| unsafe {
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
+                    self.recount(*pte, 0);
                 } else {
                     g.add(self, *pte, va);
                 }
@@ -2694,6 +2725,7 @@ impl PageTable {
         self.each_entry(start, end, |va, pte| unsafe {
             if is_swap(*pte) {
                 swap::free(slot_of(*pte));
+                self.recount(*pte, 0);
             } else {
                 g.add(self, *pte, va);
             }
@@ -2719,6 +2751,7 @@ impl PageTable {
             if !shared.iter().any(|&(s, e)| s <= va && va < e) {
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
+                    self.recount(*pte, 0);
                 } else {
                     g.add(self, *pte, va);
                 }
@@ -2774,7 +2807,7 @@ impl PageTable {
                     let foff = off + (va - s);
                     if let Some(c) = shared_file().get_mut(&file_key(&ino, foff)) {
                         if c.hole {
-                            unsafe { *pte = make_pte(*pte & PTE_ADDR, ro(prot), false) };
+                            unsafe { *pte = make_pte(*pte & PTE_ADDR, ro(prot), false) | *pte & PTE_KIND };
                         } else if !c.dirty {
                             c.dirty = true;
                             c.dirtied = crate::timer::ticks();
@@ -3377,11 +3410,11 @@ impl PageTable {
                 continue;
             }
             let Some(page) = file_page_cached(ino, foff, prot & PROT_EXEC != 0) else { continue };
-            unsafe { *p = make_pte(v2p(page as usize) as u64, ro(prot), false) };
+            unsafe { *p = make_pte(v2p(page as usize) as u64, ro(prot), false) | PTE_FILE };
             n += 1;
         }
         if n > 0 {
-            self.rss_add(n as usize);
+            self.rss[RSS_FILE].fetch_add(n as isize, Ordering::Relaxed);
             FAULT_KIND[10].0.fetch_add(n, Ordering::Relaxed);
         }
     }
@@ -3426,11 +3459,11 @@ impl PageTable {
                 }
             };
             let dirty = shared_file().get(&key).is_some_and(|c| c.dirty);
-            unsafe { *p = make_pte(v2p(page as usize) as u64, if dirty { prot } else { ro(prot) }, false) };
+            unsafe { *p = make_pte(v2p(page as usize) as u64, if dirty { prot } else { ro(prot) }, false) | PTE_FILE };
             n += 1;
         }
         if n > 0 {
-            self.rss_add(n as usize);
+            self.rss[RSS_FILE].fetch_add(n as isize, Ordering::Relaxed);
             FAULT_KIND[10].0.fetch_add(n, Ordering::Relaxed);
         }
     }
@@ -3557,10 +3590,7 @@ impl PageTable {
                 }
             }
             let p = if c.dirty { prot } else { ro(prot) };
-            unsafe { *pte = make_pte(v2p(page as usize) as u64, p, false) };
-            if !has_page(e) {
-                self.rss_add(1);
-            }
+            self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, p, false) | PTE_FILE);
             flush_changed(self.root_pa(), page_va, e);
             if !wr && !has_page(e) {
                 self.map_around_shared(start, &back, prot, page_va, pte);
@@ -3600,8 +3630,7 @@ impl PageTable {
             // ページのないところ (TCP のソケットの写しなど) は SIGBUS
             let page = *pages.get((off + (page_va - start)) / PGSIZE).ok_or(FaultErr::Bus)?;
             kalloc::get(page);
-            unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
-            self.rss_add(1);
+            self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false) | PTE_KIND);
             flush_changed(self.root_pa(), page_va, e);
             return Ok(());
         }
@@ -3621,16 +3650,14 @@ impl PageTable {
             if prot & PROT_EXEC != 0 {
                 sync_icache(page as usize, PGSIZE);
             }
-            unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
-            self.rss_add(1);
+            self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false));
         } else if let (false, false, false, Backing::File { ino, off, fend, .. }) = (has_page(e), write, force, &back)
             && fend.saturating_sub(page_va) >= PGSIZE
             && let Some(page) = file_page(ino, off + (page_va - start), &fault_ra)
         {
             // 読むだけ: ページキャッシュの 1 枚を書きこみ禁止で (書いたらコピーオンライト)。まわりもキャッシュにあれば
             *kind = 5;
-            unsafe { *pte = make_pte(v2p(page as usize) as u64, ro(prot), false) };
-            self.rss_add(1);
+            self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, ro(prot), false) | PTE_FILE);
             self.map_around(start, &back, prot, page_va, pte);
         } else if !has_page(e) {
             *kind = 6;
@@ -3662,8 +3689,7 @@ impl PageTable {
                     sync_icache(page as usize, PGSIZE);
                 }
             }
-            unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
-            self.rss_add(1);
+            self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false) | if shared { PTE_SHMEM } else { 0 });
         } else if write || force {
             let old = page_of(e);
             if !shared && sharers(old) > 1 {
@@ -3674,13 +3700,15 @@ impl PageTable {
                 if prot & PROT_EXEC != 0 {
                     sync_icache(page as usize, PGSIZE);
                 }
-                unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
+                self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false));
                 flush_changed(self.root_pa(), page_va, e);
                 self.quiesce();
                 kalloc::put(old);
                 return Ok(());
             } else {
-                unsafe { *pte = make_pte(e & PTE_ADDR, prot, false) | e & PTE_DEVICE_BITS };
+                // 自分だけになった、ページキャッシュのだったページ (private) に書けば、もう無名のもの
+                let kind = if !shared && e & PTE_KIND == PTE_FILE { 0 } else { e & PTE_KIND };
+                self.set_pte(pte, e, make_pte(e & PTE_ADDR, prot, false) | e & PTE_DEVICE_BITS | kind);
             }
         } else {
             unsafe { *pte = remake_pte(e, prot, shared) };
@@ -3849,10 +3877,7 @@ impl PageTable {
         let _m = self.mutating();
         let pte = self.walk(va, true)?;
         kalloc::get(page);
-        if !has_page(unsafe { *pte }) {
-            self.rss_add(1);
-        }
-        unsafe { *pte = make_pte(v2p(page as usize) as u64, prot, false) };
+        self.set_pte(pte, unsafe { *pte }, make_pte(v2p(page as usize) as u64, prot, false) | PTE_KIND);
         Some(())
     }
 
@@ -3982,7 +4007,7 @@ impl PageTable {
                 (make_pte(v2p(mine as usize) as u64, prot, false), Some(mine), None)
             } else {
                 around_file = true;
-                (make_pte(v2p(page as usize) as u64, ro(prot), false), Some(page), None)
+                (make_pte(v2p(page as usize) as u64, ro(prot), false) | PTE_FILE, Some(page), None)
             }
         } else if !has_page(e) {
             let Some(page) = alloc_charged_fast() else { return (false, None) };
@@ -4014,9 +4039,7 @@ impl PageTable {
             }
             return (false, None);
         }
-        if !has_page(e) {
-            self.rss_add(1);
-        }
+        self.recount(e, new);
         // TLB に入っているかもしれない PTE を変えたときだけ消す (flush_changed。いつも …is で消していたころは、
         // ファイルを写したところのフォルトが 1 ページ 40 µs だった)
         if around_file {
@@ -4069,7 +4092,7 @@ impl PageTable {
                 p.synced = true;
             }
             kalloc::get(p.page);
-            if slot.compare_exchange(0, make_pte(v2p(p.page as usize) as u64, ro(v.prot), false), Ordering::AcqRel, Ordering::Acquire).is_err() {
+            if slot.compare_exchange(0, make_pte(v2p(p.page as usize) as u64, ro(v.prot), false) | PTE_FILE, Ordering::AcqRel, Ordering::Acquire).is_err() {
                 kalloc::put(p.page);
                 continue;
             }
@@ -4077,7 +4100,7 @@ impl PageTable {
         }
         drop(c);
         if n > 0 {
-            self.rss_add(n as usize);
+            self.rss[RSS_FILE].fetch_add(n as isize, Ordering::Relaxed);
             FAULT_KIND[10].0.fetch_add(n, Ordering::Relaxed);
         }
     }
@@ -4341,9 +4364,8 @@ impl PageTable {
                 if *pte & PTE_VALID != 0 {
                     vas.push(va);
                 }
-                *pte = 0;
+                self.set_pte(pte, *pte, 0);
             });
-            self.rss_sub(pages.len());
             // PTE を消してから、どの CPU が表を載せているかを見る (flush_va_unlocked と同じ)
             fence(Ordering::SeqCst);
             flush_pages_in(self.root_pa(), &vas);
@@ -4434,10 +4456,10 @@ impl PageTable {
     /// /proc/PID/status と statm の数 (Linux の task_mem。ページの数): [RssAnon, RssFile, RssShmem, VmData, VmStk, VmExe,
     /// VmLib, VmPTE, VmSwap, ファイルの写しの (はじめ, 終わり) は別に]。stack をふくむ領域が VmStk、私有で書けるほかの領域が
     /// VmData、実行できて書けない領域のうち exe (動かしているプログラムのパス) のものが VmExe、ほかが VmLib (vDSO も)。
-    /// RssFile はページキャッシュのページを写しているもの、RssShmem は MAP_SHARED の無名、ほかは RssAnon。装置のページは
-    /// 数えない (Linux の VM_PFNMAP)。VmPTE は根より下のテーブルのページ
+    /// RssFile はページキャッシュのページを写しているもの、RssShmem は MAP_SHARED の無名、ほかは RssAnon (数えておいたもの:
+    /// recount)。カーネルと装置のページは数えない (Linux の VM_PFNMAP)。VmPTE は根より下のテーブルのページ
     pub fn status_mem(&self, stack: usize, exe: &str) -> [usize; 9] {
-        let mut m = [0usize; 9];
+        let mut m = [self.rss_of(RSS_ANON), self.rss_of(RSS_FILE), self.rss_of(RSS_SHMEM), 0, 0, 0, 0, 0, self.rss_of(RSS_SWAP)];
         let exe = exe.trim_start_matches('/');
         for (&s, v) in &self.vmas {
             let pages = (v.end - s) / PGSIZE;
@@ -4455,31 +4477,6 @@ impl PageTable {
                     m[6] += pages;
                 }
             }
-            if matches!(v.back, Backing::Pages { .. }) {
-                continue;
-            }
-            self.each_entry(s, v.end, |va, pte| {
-                let e = unsafe { *pte };
-                if is_swap(e) {
-                    m[8] += 1;
-                    return;
-                }
-                let page = page_of(e);
-                let cached = match &v.back {
-                    Backing::File { ino, off, .. } => {
-                        let key = file_key(ino, off + (va - s));
-                        shared_file().get(&key).is_some_and(|c| c.page == page) || PRIV.lock().pages.get(&key).is_some_and(|c| c.page == page)
-                    }
-                    _ => false,
-                };
-                if v.shared && matches!(v.back, Backing::Anon) {
-                    m[2] += 1;
-                } else if cached {
-                    m[1] += 1;
-                } else {
-                    m[0] += 1;
-                }
-            });
         }
         fn tables(t: *mut u64, level: usize) -> usize {
             if level >= 3 {
@@ -4795,8 +4792,7 @@ impl PageTable {
                     if prot & PROT_EXEC != 0 {
                         sync_icache(mine as usize, PGSIZE);
                     }
-                    *np = make_pte(v2p(mine as usize) as u64, prot, false);
-                    new.rss_add(1);
+                    new.set_pte(np, 0, make_pte(v2p(mine as usize) as u64, prot, false));
                     return;
                 } else {
                     kalloc::get(page_of(*pte));
@@ -4807,10 +4803,7 @@ impl PageTable {
                 }
                 match new.walk(va, true) {
                     Some(np) => {
-                        *np = *pte;
-                        if !swapped && *pte & PTE_DEVICE == 0 {
-                            new.rss_add(1);
-                        }
+                        new.set_pte(np, 0, *pte);
                     }
                     None => {
                         if swapped {
@@ -4977,10 +4970,9 @@ impl PageTable {
         }
         // 一周したら針は先頭へ
         self.fclock = if victims.len() >= want || seen >= budget { next } else { 0 };
-        for &(pte, _, _) in &victims {
-            unsafe { *pte = 0 };
+        for &(pte, ent, _) in &victims {
+            self.set_pte(pte, ent, 0);
         }
-        self.rss_sub(victims.len());
         // PTE を外してから (ほかの CPU のスレッドがもう触れないようにして) 参照を返す
         if aged || !victims.is_empty() {
             flush_all(self.root_pa());
@@ -5055,7 +5047,7 @@ impl PageTable {
                 swap::free(slot);
                 continue;
             }
-            unsafe { *pte = swap_pte(slot) };
+            self.set_pte(pte, e, swap_pte(slot));
             out.push((pte, e, slot, owner));
         }
         if aged || !out.is_empty() {
@@ -5066,7 +5058,7 @@ impl PageTable {
         for (pte, e, slot, owner) in out {
             let page = page_of(e);
             if swap::write(slot, page).is_err() {
-                unsafe { *pte = e };
+                self.set_pte(pte, swap_pte(slot), e);
                 swap::free(slot);
                 continue;
             }
@@ -5076,7 +5068,6 @@ impl PageTable {
             }
             n += 1;
         }
-        self.rss_sub(n);
         n
     }
 
@@ -5101,8 +5092,7 @@ impl PageTable {
                     return;
                 }
                 swap::free(slot_of(e));
-                *pte = make_pte(v2p(page as usize) as u64, prot, false);
-                self.rss_add(1);
+                self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false));
             });
         }
         if ok { Ok(()) } else { Err(()) }
@@ -5113,19 +5103,15 @@ impl PageTable {
         self.root as usize
     }
 
-    /// 持っているページの数 (/proc の VmRSS)。表をたどって数える (rss の数のたしかめ)
-    pub fn resident(&self) -> usize {
-        let mut n = 0;
-        for (&s, v) in &self.vmas {
-            self.each_pte(s, v.end, |_, _| n += 1);
-        }
-        n
-    }
-
     /// 持っているページの数 (数えておいたもの: Linux の get_mm_rss)
     // [lockless]
     pub fn rss(&self) -> usize {
-        self.rss.load(Ordering::Relaxed)
+        self.rss_of(RSS_ANON) + self.rss_of(RSS_FILE) + self.rss_of(RSS_SHMEM)
+    }
+
+    // [lockless]
+    fn rss_of(&self, kind: usize) -> usize {
+        self.rss[kind].load(Ordering::Relaxed).max(0) as usize
     }
 
     /// いちばん多く持っていたときのページの数 (いまの数も入れて: Linux の get_mm_hiwater_rss)
@@ -5139,14 +5125,26 @@ impl PageTable {
         self.hiwater.fetch_max(self.rss(), Ordering::Relaxed);
     }
 
+    /// PTE が old から new に変わったぶんを、rss に足し引きする
     // [lockless]
-    fn rss_add(&self, n: usize) {
-        self.rss.fetch_add(n, Ordering::Relaxed);
+    fn recount(&self, old: u64, new: u64) {
+        let (o, n) = (rss_kind(old), rss_kind(new));
+        if o == n {
+            return;
+        }
+        if let Some(o) = o {
+            self.rss[o].fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(n) = n {
+            self.rss[n].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
+    /// PTE を old から new に書きかえて、rss もあわせる (TLB は呼ぶほうが)
     // [lockless]
-    fn rss_sub(&self, n: usize) {
-        let _ = self.rss.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(n)));
+    fn set_pte(&self, pte: *mut u64, old: u64, new: u64) {
+        unsafe { *pte = new };
+        self.recount(old, new);
     }
 }
 

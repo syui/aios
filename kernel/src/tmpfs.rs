@@ -422,18 +422,19 @@ impl TmpInode {
 
 /// どのディレクトリにも入っていないファイル (memfd_create)。みんな同じ見えない tmpfs のもの。
 /// 作ったプロセスのもので、封は seals から始まる
-pub fn anon_file(uid: u32, gid: u32, seals: u32) -> InodeRef {
+pub fn anon_file(uid: u32, gid: u32, mode: u32, seals: u32) -> InodeRef {
     static FS: Bkl<usize> = Bkl::new(0);
     let fs = FS.get();
     if *fs == 0 {
         *fs = new_fs_id();
     }
     let fs = *fs;
-    let t = TmpInode::new(fs, S_IFREG | 0o600, Node::File(Data::Owned(Pages::new())));
+    let t = TmpInode::new(fs, S_IFREG | mode, Node::File(Data::Owned(Pages::new())));
     {
         let mut a = t.attr.borrow_mut();
         a.uid = uid;
         a.gid = gid;
+        a.nlink = 0;
     }
     t.seals.set(Some(seals));
     t

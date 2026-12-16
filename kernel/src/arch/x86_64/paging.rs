@@ -17,6 +17,9 @@ const PTE_DIRTY: u64 = 1 << 6;
 const PTE_COW: u64 = 1 << 52;
 pub const PTE_PROTNONE: u64 = 1 << 53;
 pub const PTE_SWAP: u64 = 1 << 54;
+/// ページの種類の印 (vm.rs の PTE_KIND)
+pub const PTE_FILE: u64 = 1 << 56;
+pub const PTE_SHMEM: u64 = 1 << 57;
 /// 装置のメモリ (BAR) を写したもの: RAM のページではないので、参照の数も RSS もない (Linux の pte_special)。NVIDIA のドライバを
 /// 入れたときだけ
 pub const PTE_DEVICE: u64 = if cfg!(aios_nvidia) { 1 << 55 } else { 0 };

@@ -1026,6 +1026,26 @@ fn state_name(p: &Proc) -> &'static str {
     }
 }
 
+impl ProcInode {
+    /// ディレクトリのリンクの数: 2 と中のディレクトリの数 (Linux と同じ)。/proc はプロセスの数、task はスレッドの数も足す
+    /// (proc_root_getattr、proc_task_getattr。Chromium は task のリンクの数からスレッドの数を知る)。sys は 1 (proc_sys_make_inode)
+    fn dir_nlink(&self) -> u32 {
+        let sub = match self.node {
+            Node::SysDir(..) => return 1,
+            Node::Root => 4 + proc::all_leader_procs().len(),
+            Node::AiDir => 2,
+            Node::Driver(i, d) => driver_dir(i, d).iter().filter(|(_, n)| matches!(n, Node::Driver(j, e) if driver_is_dir(*j, *e))).count(),
+            // task、fd、fdinfo、map_files、ns、attr、net と、スレッドの fd、fdinfo、ns、attr、net
+            Node::Pid(_) => 7,
+            Node::Task(..) => 5,
+            Node::TaskDir(pid) => proc::threads_of(pid).len(),
+            // attr は中に LSM のディレクトリがあっても 2 (proc_pident_instantiate)
+            _ => 0,
+        };
+        2 + sub as u32
+    }
+}
+
 /// /proc/PID/stat (Linux の fs/proc/array.c と同じ 52 項目)
 /// /proc/PID/status (Linux の proc_pid_status と同じ行と順: task_state、task_mem、task_sig、task_cap、seccomp、
 /// 投機の手当て、CPU、切りかえの数)。Landlock (かかっている層の数) は aios が足したもの (aish が読む)。VmPeak と VmHWM は
@@ -1123,7 +1143,7 @@ fn mem_of(p: &Proc) -> (usize, usize) {
         Some(m) => {
             let m = m.get();
             let _h = m.pt.hold();
-            (m.pt.vsize(), m.pt.resident())
+            (m.pt.vsize(), m.pt.rss())
         }
         None => (0, 0),
     }
@@ -1442,8 +1462,14 @@ impl Inode for ProcInode {
         let now = crate::timer::epoch_ns();
         // /proc/PID/fd/N のリンクは大きさ 64 (Linux の proc_fd_instantiate。libapparmor の path_from_fd などは lstat の
         // 大きさから readlink を始めて、足りなければ倍にする: 0 だと 0 のまま回りつづける)
-        let size = if matches!(self.node, Node::Fd(..)) { 64 } else { 0 };
-        Meta { ino: self.ino(), mode, nlink: 1, uid, gid, size, rdev: 0, blocks: 0, mtime: now, ctime: now, atime: now }
+        // /proc/PID/fd は開いている fd の数 (proc_fd_getattr)、proc_symlink のリンクは行き先の長さ
+        let size = match self.node {
+            Node::Fd(..) => 64,
+            Node::FdDir(pid) => leader(pid).ok().and_then(|p| p.files.as_ref()).map_or(0, |f| f.get().fds.iter().filter(|f| f.is_some()).count()) as u64,
+            Node::NetLink => 8,
+            _ => 0,
+        };
+        Meta { ino: self.ino(), mode, nlink: if mode & S_IFMT == S_IFDIR { self.dir_nlink() } else { 1 }, uid, gid, size, rdev: 0, blocks: 0, mtime: now, ctime: now, atime: now }
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
