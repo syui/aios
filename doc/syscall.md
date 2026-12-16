@@ -278,6 +278,12 @@ MAP_POPULATE。Linux の mm/mlock.c と同じ順と答え (RLIMIT_MEMLOCK と CA
 (MCL_FUTURE)。mlock した領域はスワップへ出さず、ファイルのページも外さない。fork と exec では受けつがない。status の VmLck、
 smaps の Locked と VmFlags の lo・lf。test/mlock.c は Linux と 20 行同じ。
 
+### 書けるようにできない写し (Linux の VM_MAYWRITE)
+
+vm.rs の Vma::nowrite。読むだけで開いたファイルの MAP_SHARED、書くのを封じた memfd (F_SEAL_WRITE、F_SEAL_FUTURE_WRITE) の
+MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるようにするのも EACCES (fd を閉じたあとも、fork した子でも。前の
+領域までは変わる)。封じた memfd を書けるように写すのは EPERM。test/maywrite.c は Linux 7.3 と同じ
+
 ### mincore、mseal、process_madvise、remap_file_pages
 
 - mincore: PTE にページのあるものと、ファイルの写しでページキャッシュにあるもの (Inode::resident) が 1。書けないほかの人の

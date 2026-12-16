@@ -1573,6 +1573,8 @@ pub struct Vma {
     /// mseal で封じた (VM_SEALED: 外す、prot を変える、動かす、上に写す、読むだけの無名のものを捨てる madvise は EPERM。
     /// fork した子もそのまま。exec で消える)
     pub sealed: bool,
+    /// mprotect で書けるようにできない (VM_MAYWRITE のないもの: 読むだけで開いたファイル、封じた memfd、SHM_RDONLY の共有の写し)
+    pub nowrite: bool,
     /// 先読みの知らせ (MADV_RANDOM で RA_RANDOM: VM_RAND_READ、MADV_SEQUENTIAL で RA_SEQ: VM_SEQ_READ、MADV_NORMAL で 0)
     pub ra: u8,
 }
@@ -2578,7 +2580,7 @@ impl PageTable {
         self.unmap_inner(start, end);
         self.note(b'm', start, end, prot);
         self.last_end = end;
-        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, ra: 0 });
+        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0 });
         // 共有の無名メモリは、fork のあとも同じページを指すように今作る
         if shared && matches!(self.vmas[&start].back, Backing::Anon) {
             let mut va = start;
@@ -2744,7 +2746,7 @@ impl PageTable {
             match self.vmas.get_mut(&start) {
                 Some(v) if v.end == old_end => v.end = new_end,
                 _ => {
-                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, ra: 0 });
+                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0 });
                 }
             }
         } else if new_end < old_end {
@@ -4131,7 +4133,7 @@ impl PageTable {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
-                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, ra: 0 });
+                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0 });
                 Ok(va)
             }
             _ => Err((back, name)),
@@ -4441,6 +4443,21 @@ impl PageTable {
     /// [start, end) に封じた領域があるか (外す・変える前に: Linux の can_modify_mm)
     pub fn sealed_in(&self, start: usize, end: usize) -> bool {
         start < end && self.vmas_in(start, end).any(|(_, v)| v.sealed)
+    }
+
+    /// [start, end) の、書けるようにできない領域 (nowrite) のうち、いちばん前のもののはじまり
+    pub fn nowrite_in(&self, start: usize, end: usize) -> Option<usize> {
+        if start >= end {
+            return None;
+        }
+        self.vmas_in(start, end).find(|(_, v)| v.nowrite).map(|(s, _)| start.max(*s))
+    }
+
+    /// start から始まる領域を、あとからも書けるようにできないものに
+    pub fn set_nowrite(&mut self, start: usize) {
+        if let Some(v) = self.vmas.get_mut(&start) {
+            v.nowrite = true;
+        }
     }
 
     /// [start, end) に、封じた読むだけの私有の無名の領域があるか (捨てる madvise を断る: Linux の is_ro_anon)

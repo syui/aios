@@ -42,7 +42,7 @@ INIT = """#!/bin/sh
 export PATH=/bin HOME=/home/ai
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmpfs /tmp
 mkdir -p /dev/pts /dev/shm; mount -t devpts devpts /dev/pts
-chown -R 1000:1000 /home/ai; chmod 1777 /tmp; chown 0:0 /bin/sudo; chmod 4755 /bin/sudo
+chown -R 1000:1000 /home/ai; chmod 1777 /tmp; chown -R 0:0 /bin /etc /t; chmod 4755 /bin/sudo
 echo "x86-vm: up $(uname -rm), $(nproc) cpus, $(grep MemTotal /proc/meminfo | tr -s ' ')"
 su ai -s /bin/sh -c 'export HOME=/home/ai; cd; sh /t/todo.sh'
 sync

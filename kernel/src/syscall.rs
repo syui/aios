@@ -1829,6 +1829,11 @@ const MAP_STACK: u64 = 0x2_0000;
 const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
 const PROT_WRITE: u64 = 0x2;
 
+/// 書くのを封じた memfd か (F_SEAL_WRITE か F_SEAL_FUTURE_WRITE)
+fn write_sealed(ino: &crate::vfs::InodeRef) -> bool {
+    ino.seals().is_some_and(|s| s & (crate::tmpfs::F_SEAL_WRITE | crate::tmpfs::F_SEAL_FUTURE_WRITE) != 0)
+}
+
 /// mmap。無名のメモリとファイルの写し。ページは触れたときに作る (ファイルならそのときに読む)。
 /// MAP_SHARED のファイルは写している人どうしでページを共有し、書いたものは msync などで書き戻す (vm.rs)
 fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize) -> R {
@@ -1847,6 +1852,8 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     let kind = flags & 0xf;
     // 中身の前の許しを聞くファイル (写すところを決めたあと、開いたファイルを借りずに)。写しもこれを持つ (Vma::file)
     let mut pre: Option<crate::file::FileRef> = None;
+    // あとからも書けるようにできない写し (Vma::nowrite)
+    let mut nowrite = false;
     let back = if flags & MAP_ANONYMOUS == 0 {
         let fr = proc::current().files().get(fd as u64).cloned().ok_or(-EBADF)?;
         let f = fr.borrow();
@@ -1863,6 +1870,18 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         }
         if mode != crate::file::O_RDONLY && mode != crate::file::O_RDWR {
             return Err(-EACCES);
+        }
+        if flags & MAP_SHARED != 0 {
+            nowrite = mode == crate::file::O_RDONLY;
+            // 書くのを封じた memfd (Linux の seal_check_write): 書ける写しは EPERM
+            if let crate::file::Kind::Inode(ino, _) = &f.kind
+                && write_sealed(ino)
+            {
+                if prot & PROT_WRITE != 0 {
+                    return Err(-EPERM);
+                }
+                nowrite = true;
+            }
         }
         match &f.kind {
             // ふつうのファイルだけ (ディレクトリやパイプは ENODEV: Linux に mmap がない)。fend は MAX: ファイルの終わりは
@@ -1974,6 +1993,9 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     if kind == MAP_DROPPABLE {
         m.pt.set_wipe(va);
     }
+    if nowrite {
+        m.pt.set_nowrite(va);
+    }
     if lock != 0 || flags & (MAP_POPULATE | MAP_NONBLOCK) == MAP_POPULATE {
         lock_new(m, va, len, lock, flags & (MAP_POPULATE | MAP_NONBLOCK) == MAP_POPULATE);
     }
@@ -2044,14 +2066,15 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
     let p = proc::current();
     let m = p.mm();
     // 領域の印 (Linux の vm_flags: これがみな同じ領域だけをまたげる)
-    let key = |v: &crate::vm::Vma| (v.prot, v.shared, v.locked, v.onfault, v.wipe, v.droppable, v.dontcopy, v.sealed);
-    let (ino, name, file, vprot, locked, k0) = {
+    let key = |v: &crate::vm::Vma| (v.prot, v.shared, v.locked, v.onfault, v.wipe, v.droppable, v.dontcopy, v.sealed, v.nowrite);
+    let (ino, name, file, vprot, locked, nowrite, k0) = {
         let Some((_, v)) = m.pt.find(start) else { return Err(crate::why::inval()) };
         let Backing::File { ino, .. } = &v.back else { return Err(crate::why::inval()) };
-        if !v.shared {
+        // 読むだけで開いたものの共有の写しも断る (Linux は VM_MAYWRITE といっしょに VM_SHARED を外す)。封じた memfd はよい
+        if !v.shared || (v.nowrite && !write_sealed(ino)) {
             return Err(crate::why::inval());
         }
-        (ino.clone(), v.name.clone(), v.file.clone(), v.prot, v.locked, key(v))
+        (ino.clone(), v.name.clone(), v.file.clone(), v.prot, v.locked, v.nowrite, key(v))
     };
     if let Some(n) = &name {
         crate::security::mmap_file(n, vprot as u64, false, ino.meta().uid)?;
@@ -2069,6 +2092,9 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
     }
     let back = Backing::File { ino: ino.clone(), off: pgoff * 4096, fend: usize::MAX, ver: crate::vm::file_ver(&ino) };
     m.pt.map(start, end, vprot, true, back).ok_or(-ENOMEM)?;
+    if nowrite {
+        m.pt.set_nowrite(start);
+    }
     if let Some(n) = name {
         m.pt.set_name(start, &n);
     }
@@ -2210,7 +2236,16 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
             return Err(-ENOMEM);
         }
     }
-    proc::current().pt().protect(addr, addr + pg_up(len), prot_bits(prot)).map_err(|_| -ENOMEM)?;
+    // 書けるようにできない領域 (読むだけで開いたファイルの共有の写しなど) は EACCES。その前の領域は変わる (Linux の mprotect_fixup)
+    let nowrite = if prot & PROT_WRITE != 0 { proc::current().pt().nowrite_in(addr, addr.saturating_add(pg_up(len))) } else { None };
+    const EACCES: i64 = 13;
+    let end = nowrite.unwrap_or(addr + pg_up(len));
+    if end > addr {
+        proc::current().pt().protect(addr, end, prot_bits(prot)).map_err(|_| -ENOMEM)?;
+    }
+    if nowrite.is_some() {
+        return Err(-EACCES);
+    }
     if rec && let Some(h) = proc::perf() {
         let names = proc::map_names(proc::current());
         for r in proc::current().pt().map_recs(names, Some(addr)) {

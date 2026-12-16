@@ -302,6 +302,9 @@ fn shmat(id: i64, addr: usize, flags: u64) -> Result<i64, i64> {
     };
     let back = crate::vm::Backing::File { ver: crate::vm::file_ver(&ino), ino, off: 0, fend: usize::MAX };
     m.pt.map(va, va + len, prot, true, back).ok_or(-ENOMEM)?;
+    if flags & SHM_RDONLY != 0 {
+        m.pt.set_nowrite(va);
+    }
     m.pt.set_name(va, &name);
     s.atime = now();
     s.lpid = proc::current().tgid;
