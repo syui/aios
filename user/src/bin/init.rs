@@ -15,7 +15,7 @@ mod users;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unit::{Restart, Type, Unit};
 
@@ -438,6 +438,27 @@ fn reply_to(path: &str, out: &str, code: i32) {
     }
 }
 
+/// RTC がその土地の時刻なら (/etc/adjtime の 3 行めが LOCAL: Windows といっしょに使う PC)、カーネルの時計を UTC に直す。
+/// ちがえば 0 を渡して、あとのだれかの tz で時計がずれないようにする (systemd の initialize_clock と同じ)
+fn local_rtc() {
+    let local = fs::read_to_string("/etc/adjtime").is_ok_and(|s| s.lines().nth(2).is_some_and(|l| l.trim() == "LOCAL"));
+    let mut west = 0;
+    if local {
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&now, &mut tm);
+            west = -(tm.tm_gmtoff / 60) as i32;
+        }
+    }
+    let tz = [west, 0];
+    if unsafe { libc::syscall(libc::SYS_settimeofday, 0usize, tz.as_ptr()) } != 0 {
+        println!("init: the time zone: {}", io::Error::last_os_error());
+    } else if local {
+        println!("init: the RTC is in local time, {} minutes from UTC", -west);
+    }
+}
+
 fn main() {
     if std::process::id() != 1 {
         eprintln!("init: must be run as pid 1");
@@ -454,6 +475,7 @@ fn main() {
             unsafe { libc::sethostname(h.as_ptr() as *const libc::c_char, h.len()) };
         }
     }
+    local_rtc();
     // モジュール: /etc/modules-load.d/*.conf に書いてあるドライバを起こす (systemd-modules-load と同じ)
     for m in kmod::boot_list() {
         match kmod::load(&m) {

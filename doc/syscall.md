@@ -326,6 +326,8 @@ Linux と同じ順と許し (CAP_SYS_TIME。合わせられるのは CLOCK_REALT
 差、ns) で、set_realtime で変える。vDSO の vvar も差を 1 語で持ち、合わせればどのプロセスの vDSO もすぐ見る。adjtimex は
 Linux の ntp.c の値を覚えて答える (STA_UNSYNC、maxerror、TIME_ERROR / TIME_OK)。ADJ_SETOFFSET は時計を動かす。まだないもの:
 時計の進みを変えること (slew)、TAI の差を CLOCK_TAI に足すこと、壁の時計で決めたタイマーを合わせなおすこと (clock_was_set)。
+起動して 1 回めの tz だけの settimeofday は、RTC がその土地の時刻だったとみて時計をずらす (timekeeping_warp_clock)。init は systemd と
+同じく、/etc/adjtime の 3 行めが LOCAL なら (Windows といっしょに使う PC) それで UTC に直し、ちがえば 0 を渡しておく。
 test/settime.c は Linux と root でない形 9 行、root の形 15 行同じ。
 
 ### tick より細かい眠りとタイマ

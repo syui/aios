@@ -938,6 +938,11 @@ fn do_settime(ts: Option<(i64, i64)>, tz: Option<(i32, i32)>) -> R {
             return Err(crate::why::inval());
         }
         SYS_TZ.store(w as u32 as u64 | (d as u32 as u64) << 32, core::sync::atomic::Ordering::Relaxed);
+        // 起動して 1 回めの tz だけの呼びだしは、RTC がその土地の時刻だったとみて時計をずらす (Linux の timekeeping_warp_clock)
+        static FIRST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+        if FIRST.swap(false, core::sync::atomic::Ordering::Relaxed) && ts.is_none() && w != 0 {
+            timer::set_realtime(timer::epoch_ns().wrapping_add_signed(w as i64 * 60_000_000_000));
+        }
     }
     if let Some((s, ns)) = ts {
         timer::set_realtime(s as u64 * 1_000_000_000 + ns as u64);
