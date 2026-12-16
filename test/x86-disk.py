@@ -40,6 +40,8 @@ echo 3 > /proc/sys/vm/drop_caches
 md5sum -c /big.md5
 # tmpfs のファイルの fsync は、ディスクの書き残しを待たない (書かせもしない)。ディスクのファイルの fsync は書く
 dirty() { awk '/^Dirty:/ {print $2}' /proc/meminfo; }
+# fsync というコマンドは、Ubuntu の busybox にはない
+fsync() { dd if=/dev/null of=$1 conv=fsync,notrunc 2>/dev/null; }
 mkdir -p /t; mount -t tmpfs t /t; echo x > /t/x; i=0
 while [ $i -lt 8 ]; do
   dd if=/dev/zero of=/new bs=1M count=16 2>/dev/null; a=$(dirty); fsync /t/x; b=$(dirty); fsync /new; c=$(dirty)
