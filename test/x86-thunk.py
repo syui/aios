@@ -40,7 +40,7 @@ def main():
         n += 1
         i = re.sub(r"^(notrack|bnd|rep|repz)\s+", "", m.group(1).split("#")[0].strip())
         # じかの分岐は番地 (0x…か16進の数) へ。それ以外 (レジスタ、メモリ) は間接
-        if re.match(r"^l?ret[nfq]?\b", i) or re.match(r"^(jmp|call)q?\s+(?!(0x)?[0-9a-f]{6,}\b)", i):
+        if re.match(r"^l?ret[nfq]?\b", i) or re.match(r"^(jmp|call)q?\s+(?!\s|(0x)?[0-9a-f]{6,}\b)", i):
             found[fn].append(i)
     if p.wait() or n < 10000:
         sys.exit("x86-thunk: 逆アセンブルできない")
