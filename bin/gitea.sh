@@ -66,16 +66,19 @@ case "$1" in
     ;;
   repo)
     arch=${CARCH:-aarch64}
+    missing=
     [ -f "repo/$arch/rust/aios.db" ] || { echo "repo/$arch/rust/aios.db がありません (bin/mkrepo.sh で作る)" >&2; exit 1; }
     identity
     echo "commits by $name <$mail>, signed with $fpr" >&2
     dir=$PWD/build/airepo
     if [ "$arch" != aarch64 ]; then
       dir=$PWD/build/airepo-$arch
+      missing=--missing-ok
       rm -rf "$dir"
       mkdir -p build
       git -c "$(auth)" clone -q --depth 1 --filter=blob:none --no-checkout -b main "$host/ai/repo.git" "$dir"
       base=$(git -C "$dir" rev-parse HEAD)
+      export GIT_NO_LAZY_FETCH=1
     elif [ -d "$dir/.git" ]; then
       git -C "$dir" -c "$(auth)" fetch -q --depth 1 "$host/ai/repo.git" main
       base=$(git -C "$dir" rev-parse FETCH_HEAD)
@@ -97,13 +100,18 @@ case "$1" in
       [ -f "repo/$arch/$d/aios.db" ] || continue
       (cd repo && GIT_DIR="$dir/.git" GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE=. git add -f -- "$arch/$d"/*.pkg.tar.zst "$arch/$d/aios.db" "$arch/$d/aios.db.tar.gz")
     done
-    tree=$(g write-tree)
+    tree=$(g write-tree $missing)
     if [ "$tree" = "$(g rev-parse "$base^{tree}")" ] && ! g cat-file -p "$base" | grep -q '^parent '; then
       echo "ai/repo: no change"
       exit 0
     fi
     changes=$(g diff-index --cached --name-status "$base" | sed 's/^/  /')
     commit() { g -c gpg.format=openpgp -c user.name="$name" -c user.email="$mail" commit-tree -S"$fpr" "$@"; }
+    old=$base
+    push_repo() {
+      (cd "$dir" && git_push -q --force-with-lease="refs/heads/main:$old" "$host/ai/repo.git" "$1:refs/heads/main")
+      old=$1
+    }
     limit=$((80 * 1024 * 1024))
     batch= size=0 total=0 n=0
     for p in $(g diff-index --cached --diff-filter=AM --name-only "$base" -- '*.pkg.tar.zst'); do
@@ -117,9 +125,9 @@ case "$1" in
         for q in $batch; do
           gs update-index --add --cacheinfo "100644,$(g rev-parse ":$q"),$q"
         done
-        c=$(commit -m "$arch: add new packages ($n)" "$(gs write-tree)")
+        c=$(commit -m "$arch: add new packages ($n)" "$(gs write-tree $missing)")
         echo "ai/repo: sending new packages, part $n ($((size / 1048576)) MB)" >&2
-        (cd "$dir" && git_push -q --force "$host/ai/repo.git" "$c:refs/heads/main")
+        push_repo "$c"
         size=0
       }
       for p in $(g diff-index --cached --diff-filter=AM --name-only "$base" -- '*.pkg.tar.zst'); do
@@ -130,7 +138,7 @@ case "$1" in
       [ "$size" -gt 0 ] && step
     fi
     new=$(commit -m "$arch: update packages" -m "$changes" "$tree")
-    (cd "$dir" && git_push -q --force "$host/ai/repo.git" "$new:refs/heads/main")
+    push_repo "$new"
     if [ "$arch" != aarch64 ]; then
       rm -rf "$dir"
       echo "ai/repo: pushed $arch $new (history squashed)"
