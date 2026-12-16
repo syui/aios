@@ -105,6 +105,13 @@ impl Fb {
         }
     }
 
+    /// カーソルを消す (次の move_cursor でまた出る)
+    pub fn hide_cursor(&mut self) {
+        if let Some(d) = self.drm.as_mut() {
+            d.hide_cursor();
+        }
+    }
+
     /// めくる装置なら、その DRM (present のかわりに flip を使う)
     pub fn flips(&self) -> Option<&Drm> {
         self.drm.as_ref().filter(|d| d.flips())

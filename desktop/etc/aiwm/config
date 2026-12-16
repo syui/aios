@@ -68,6 +68,12 @@ floating_modifier $mod
 bindsym $mod+Shift+space floating toggle
 # for_window [app_id="aiterm"] floating enable
 
+# 壁紙の窓: 選んだ app_id の窓を、どのワークスペースでもいちばん下に画面いっぱいに出す。キーもマウスも渡さない
+#   Space を押したまま Enter を押しつづける (0.3 秒) と中に入り、その窓だけが映って、キーとマウスはみんなそちらへ。
+#   もう一度同じことをすると出る。窓の app_id は、窓が出たときに aiwm のログに出る (journalctl -u aiwm)
+# for_window [app_id="..."] wallpaper enable
+bindsym Space+Return wallpaper toggle
+
 # aiwm を終わる
 bindsym $mod+Shift+e exit
 

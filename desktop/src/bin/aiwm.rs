@@ -6,13 +6,16 @@
 // できる Wayland: wl_compositor, wl_subcompositor, wl_shm, wl_seat (キーボード、ポインタ), wl_output,
 //   xdg_wm_base (toplevel と popup: メニューや候補の一覧)、入力メソッド (日本語入力の aime-wayland など):
 //   zwp_text_input_manager_v3 (クライアントの入力欄)、zwp_input_method_manager_v2 (キーをつかんで、確定した字と
-//   下書きを入力欄へ。候補の窓は入力欄のカーソルの下)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)。
+//   下書きを入力欄へ。候補の窓は入力欄のカーソルの下)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)、
+//   zwp_relative_pointer_manager_v1 と zwp_pointer_constraints_v1 (ゲームなど: マウスの動きそのものと、ポインタを留める)。
 //   GPU のバッファを plane に出せる装置 (NVIDIA) では、ほかに zwp_linux_dmabuf_v1、wp_linux_drm_syncobj_manager_v1 (explicit sync)、
 //   wp_presentation: Vulkan や EGL の窓 (lib/dma.rs)
 // クライアントの絵が wl_shm のバッファなら、commit のときに写して、すぐ release する。
 // GPU のバッファ (dma-buf) なら写さない: 見えている中でいちばん大きい透けない窓を primary plane にそのまま出し、aiwm の絵 (枠、
 // バー、ほかの窓、メニュー) はその上の overlay plane で、窓のところを透明にあける。のこりの GPU の窓は CPU で写して重ねる。
 // commit は、GPU が描き終わる (acquire の点) のを待ってから中身になり、plane から外れたら release の点を進める
+// 壁紙の層 (for_window [app_id="..."] wallpaper enable): その窓を、どのワークスペースでもいちばん下に画面いっぱいに出し、キーも
+// ポインタも渡さない。wallpaper toggle で中に入る (その窓だけを映し、キーとポインタはみんなそちらへ)。出るのも同じ操作
 #[path = "../lib/fb.rs"]
 mod fb;
 #[path = "../lib/drm.rs"]
@@ -49,7 +52,7 @@ const BAR_FONT: f32 = 14.0;
 const TAB_H: i32 = 22;
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
-const GLOBALS: [(u32, &str, u32); 13] = [
+const GLOBALS: [(u32, &str, u32); 15] = [
     (1, "wl_compositor", 4),
     (2, "wl_shm", 1),
     (3, "wl_seat", 5),
@@ -67,12 +70,16 @@ const GLOBALS: [(u32, &str, u32); 13] = [
     (DMABUF, "zwp_linux_dmabuf_v1", 4),
     (SYNCOBJ, "wp_linux_drm_syncobj_manager_v1", 1),
     (PRESENTATION, "wp_presentation", 2),
+    (14, "zwp_relative_pointer_manager_v1", 1),
+    (15, "zwp_pointer_constraints_v1", 1),
 ];
 const DMABUF: u32 = 11;
 const SYNCOBJ: u32 = 12;
 const PRESENTATION: u32 = 13;
 /// サーバーがつくるオブジェクトの番号はここから
 const SERVER_IDS: u32 = 0xff00_0000;
+/// 2 つ以上のキーの bindsym は、そろえてからこれだけ (ミリ秒) 押しつづけたら動く (打っていて重なっただけのものと分ける)
+const HOLD_MS: u32 = 300;
 
 enum Obj {
     Display,
@@ -98,6 +105,12 @@ enum Obj {
     SyncSurface(u32),
     Presentation,
     PresentationFeedback,
+    RelativeManager,
+    /// zwp_relative_pointer_v1 の wl_pointer
+    Relative(u32),
+    ConstraintManager,
+    /// zwp_locked_pointer_v1 か zwp_confined_pointer_v1 (中身は Client::constraints)
+    Constraint,
     Seat,
     Keyboard,
     Pointer,
@@ -149,6 +162,10 @@ enum K {
     SyncSurface(u32),
     Presentation,
     PresentationFeedback,
+    RelativeManager,
+    Relative,
+    ConstraintManager,
+    Constraint,
     Seat,
     Keyboard,
     Pointer,
@@ -192,6 +209,10 @@ fn kind(o: &Obj) -> K {
         Obj::SyncSurface(s) => K::SyncSurface(*s),
         Obj::Presentation => K::Presentation,
         Obj::PresentationFeedback => K::PresentationFeedback,
+        Obj::RelativeManager => K::RelativeManager,
+        Obj::Relative(_) => K::Relative,
+        Obj::ConstraintManager => K::ConstraintManager,
+        Obj::Constraint => K::Constraint,
         Obj::Seat => K::Seat,
         Obj::Keyboard => K::Keyboard,
         Obj::Pointer => K::Pointer,
@@ -490,6 +511,17 @@ struct Im {
     delete: (u32, u32),
 }
 
+/// zwp_pointer_constraints_v1: その窓がキーとポインタの両方の作業中のあいだ、ポインタを留める (lock) か、窓の中から出さない
+struct Constraint {
+    surface: u32,
+    lock: bool,
+    /// lifetime が oneshot (1): 一度きいて外れたら、もうきかない
+    once: bool,
+    active: bool,
+    /// set_cursor_position_hint: 留めるのをやめたときのポインタの場所 (surface の中)
+    hint: Option<(f64, f64)>,
+}
+
 struct Client {
     conn: Conn,
     objs: HashMap<u32, Obj>,
@@ -500,6 +532,7 @@ struct Client {
     keyboards: Vec<u32>,
     pointers: Vec<u32>,
     text_inputs: BTreeMap<u32, TextInput>,
+    constraints: BTreeMap<u32, Constraint>,
     /// サーバーがつくったオブジェクトの数
     server_ids: u32,
     dead: bool,
@@ -581,12 +614,15 @@ enum Action {
     Fullscreen,
     /// floating toggle: 作業中の窓を浮かせる / タイルに戻す
     FloatToggle,
+    /// wallpaper toggle: 壁紙の窓の中に入る / 出る
+    Wallpaper,
     Exit,
 }
 
 struct Binding {
     mods: u32,
-    code: u16,
+    /// 押す順のキー。2 つ以上なら、そろえて押しつづけたとき (HOLD_MS)
+    keys: Vec<u16>,
     action: Action,
 }
 
@@ -601,6 +637,8 @@ struct Config {
     float_mod: u32,
     /// for_window [app_id="..."] floating enable の app_id
     float_apps: Vec<String>,
+    /// for_window [app_id="..."] wallpaper enable の app_id
+    wall_apps: Vec<String>,
 }
 
 struct Wm {
@@ -613,14 +651,24 @@ struct Wm {
     /// ワークスペース (番号 → 中身) と、見えているもの
     spaces: BTreeMap<u32, Ws>,
     cur: u32,
+    /// 壁紙の層の窓 (見せるのは最後のもの) と、その中に入っているか
+    walls: Vec<Win>,
+    inside: bool,
     focus: Option<Win>,
     serial: u32,
     mods: Mods,
+    /// 押されているキー (修飾キーのほか。押した順) と、押しつづけるのを待っている bindsym (動く時刻のミリ秒、何番目か)
+    down: Vec<u16>,
+    hold: Option<(u32, usize)>,
     /// bindsym で使ったキー (離したときもクライアントに送らない)
     eaten: Vec<u16>,
     ptr: (i32, i32),
     ptr_shown: bool,
     ptr_win: Option<Win>,
+    /// ポインタの下の窓が wl_pointer.set_cursor でカーソルを消している
+    ptr_hidden: bool,
+    /// タブレット (EV_ABS) の最後の場所
+    ptr_abs: (i32, i32),
     /// 出ている popup (下から)
     popups: Vec<Win>,
     /// 浮いている窓の「窓」(window geometry) の左上
@@ -705,13 +753,19 @@ fn main() {
         next_client: 1,
         spaces: BTreeMap::from([(1, Ws::new())]),
         cur: 1,
+        walls: vec![],
+        inside: false,
         focus: None,
         serial: 1,
         mods: Mods::default(),
+        down: vec![],
+        hold: None,
         eaten: vec![],
         ptr: (w / 2, h / 2),
         ptr_shown: false,
         ptr_win: None,
+        ptr_hidden: false,
+        ptr_abs: (w / 2, h / 2),
         popups: vec![],
         float_at: HashMap::new(),
         drag: None,
@@ -845,7 +899,7 @@ fn load_config() -> Config {
 
 fn parse_config(text: &str) -> Config {
     let mut vars: Vec<(String, String)> = vec![];
-    let mut c = Config { binds: vec![], layout: String::new(), autostart: vec![], bg: DESK, bar: None, float_mod: keys::MOD_ALT, float_apps: vec![] };
+    let mut c = Config { binds: vec![], layout: String::new(), autostart: vec![], bg: DESK, bar: None, float_mod: keys::MOD_ALT, float_apps: vec![], wall_apps: vec![] };
     let mut in_bar = false;
     for line in text.lines() {
         let line = line.trim();
@@ -880,7 +934,7 @@ fn parse_config(text: &str) -> Config {
         match words.as_slice() {
             ["set", k, v @ ..] => vars.push((k.to_string(), v.join(" "))),
             ["bindsym", combo, cmd @ ..] => {
-                let Some((mods, code)) = parse_combo(combo) else {
+                let Some((mods, keys)) = parse_combo(combo) else {
                     eprintln!("aiwm: config: unknown key {}", combo);
                     continue;
                 };
@@ -903,23 +957,25 @@ fn parse_config(text: &str) -> Config {
                     ["layout", "toggle", "split"] => Action::Layout(None),
                     ["fullscreen"] | ["fullscreen", "toggle"] => Action::Fullscreen,
                     ["floating", "toggle"] => Action::FloatToggle,
+                    ["wallpaper", "toggle"] => Action::Wallpaper,
                     ["exit"] => Action::Exit,
                     _ => {
                         eprintln!("aiwm: config: unknown command {}", cmd.join(" "));
                         continue;
                     }
                 };
-                c.binds.push(Binding { mods, code, action });
+                c.binds.push(Binding { mods, keys, action });
             }
             ["exec", rest @ ..] => c.autostart.push(rest.join(" ")),
             ["floating_modifier", m, ..] => match parse_combo(&format!("{}+a", m)) {
                 Some((mods, _)) => c.float_mod = mods,
                 None => eprintln!("aiwm: config: unknown modifier {}", m),
             },
-            ["for_window", crit, "floating", "enable"] => {
+            ["for_window", crit, what @ ("floating" | "wallpaper"), "enable"] => {
                 // [app_id="firefox"] だけ
+                let apps = if *what == "floating" { &mut c.float_apps } else { &mut c.wall_apps };
                 match crit.strip_prefix("[app_id=").and_then(|r| r.strip_suffix(']')) {
-                    Some(id) => c.float_apps.push(id.trim_matches('"').to_string()),
+                    Some(id) => apps.push(id.trim_matches('"').to_string()),
                     None => eprintln!("aiwm: config: for_window: only [app_id=\"...\"]: {}", crit),
                 }
             }
@@ -935,20 +991,22 @@ fn parse_config(text: &str) -> Config {
     c
 }
 
-fn parse_combo(s: &str) -> Option<(u32, u16)> {
-    let parts: Vec<&str> = s.split('+').collect();
-    let (key, mods) = parts.split_last()?;
-    let mut m = 0;
-    for p in mods {
+/// 修飾キーと、ほかのキー (1 つ以上、書いた順)
+fn parse_combo(s: &str) -> Option<(u32, Vec<u16>)> {
+    let (mut m, mut keys) = (0, vec![]);
+    for p in s.split('+') {
         m |= match p.to_ascii_lowercase().as_str() {
             "shift" => keys::MOD_SHIFT,
             "ctrl" | "control" => keys::MOD_CTRL,
             "mod1" | "alt" => keys::MOD_ALT,
             "mod4" | "super" | "logo" => keys::MOD_LOGO,
-            _ => return None,
+            _ => {
+                keys.push(keys::code_of_name(p)?);
+                0
+            }
         };
     }
-    Some((m, keys::code_of_name(key)?))
+    (!keys.is_empty()).then_some((m, keys))
 }
 
 // ---- 本体 ----
@@ -1045,6 +1103,11 @@ impl Wm {
             } else {
                 idle
             };
+            // 押しつづけるのを待っている bindsym があれば、その時刻まで
+            let timeout = match self.hold.map(|h| (h.0.wrapping_sub(wl::now_ms()) as i32).max(0)) {
+                Some(t) if timeout < 0 || t < timeout => t,
+                _ => timeout,
+            };
             let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout) };
             if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 eprintln!("aiwm: poll: {}", std::io::Error::last_os_error());
@@ -1079,6 +1142,7 @@ impl Wm {
                     self.drain(id, sid);
                 }
             }
+            self.held();
             self.tick();
             if flips && self.flip_at().is_some_and(|t| t <= now_us()) {
                 self.flip();
@@ -1121,7 +1185,7 @@ impl Wm {
             objs.insert(1, Obj::Display);
             let id = self.next_client;
             self.next_client += 1;
-            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), server_ids: 0, dead: false });
+            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), constraints: BTreeMap::new(), server_ids: 0, dead: false });
         }
     }
 
@@ -1172,7 +1236,7 @@ impl Wm {
             self.popups.retain(|p| p.client != id);
             self.mark_all();
         }
-        let gone: Vec<Win> = self.spaces.values().flat_map(|s| s.wins.iter().chain(s.floats.iter()).copied()).filter(|w| w.client == id).collect();
+        let gone: Vec<Win> = self.spaces.values().flat_map(|s| s.wins.iter().chain(s.floats.iter())).chain(&self.walls).copied().filter(|w| w.client == id).collect();
         for w in gone {
             self.unmap(w);
         }
@@ -1230,6 +1294,8 @@ impl Wm {
                     8 => Obj::TextInputManager,
                     9 => Obj::ImManager,
                     10 => Obj::VkManager,
+                    14 => Obj::RelativeManager,
+                    15 => Obj::ConstraintManager,
                     DMABUF if offers(name) => Obj::DmabufManager,
                     SYNCOBJ if offers(name) => Obj::SyncManager,
                     PRESENTATION if offers(name) => Obj::Presentation,
@@ -1589,7 +1655,48 @@ impl Wm {
                 c.pointers.retain(|&k| k != id);
                 self.destroy(cid, id);
             }
+            (K::Pointer, 0) => {
+                // set_cursor (serial, surface, hotspot): 消す (surface が 0) のだけをきく。形は aiwm のもののまま
+                let (_, sid) = (m.uint(), m.uint());
+                if self.ptr_win.is_some_and(|w| w.client == cid) {
+                    self.hide_cursor(sid == 0);
+                }
+            }
             (K::Pointer, _) | (K::Keyboard, _) => {}
+            // zwp_relative_pointer_manager_v1: destroy (0)、get_relative_pointer (1)。zwp_relative_pointer_v1: destroy (0)
+            (K::RelativeManager | K::Relative | K::ConstraintManager, 0) => self.destroy(cid, m.id),
+            (K::RelativeManager, 1) => {
+                let (nid, pid) = (m.uint(), m.uint());
+                c.objs.insert(nid, Obj::Relative(pid));
+            }
+            // zwp_pointer_constraints_v1: lock_pointer (1)、confine_pointer (2): (id, surface, pointer, region, lifetime)。
+            // region (窓の一部だけ) は見ない
+            (K::ConstraintManager, op @ (1 | 2)) => {
+                let (nid, sid) = (m.uint(), m.uint());
+                let (_, _, life) = (m.uint(), m.uint(), m.uint());
+                c.objs.insert(nid, Obj::Constraint);
+                c.constraints.insert(nid, Constraint { surface: sid, lock: op == 1, once: life == 1, active: false, hint: None });
+                self.constrain();
+            }
+            // zwp_locked_pointer_v1: destroy (0)、set_cursor_position_hint (1)、set_region (2)。zwp_confined_pointer_v1: destroy (0)、set_region (1)
+            (K::Constraint, 0) => {
+                let id = m.id;
+                let was = c.constraints.remove(&id);
+                self.destroy(cid, id);
+                if let Some((x, y)) = was.as_ref().filter(|l| l.active && l.lock).and_then(|l| l.hint)
+                    && let Some((ox, oy)) = self.surface_origin(self.root_of(cid, was.unwrap().surface))
+                {
+                    let old = self.ptr;
+                    self.ptr = ((ox + x as i32).clamp(0, self.width() - 1), (oy + y as i32).clamp(0, self.height() - 1));
+                    self.pointer_moved(old);
+                }
+            }
+            (K::Constraint, 1) => {
+                if let Some(l) = c.constraints.get_mut(&m.id).filter(|l| l.lock) {
+                    l.hint = Some((m.fixed(), m.fixed()));
+                }
+            }
+            (K::RelativeManager | K::Relative | K::ConstraintManager | K::Constraint, _) => {}
             (K::Output, 0) => self.destroy(cid, m.id),
             (K::Output, _) => {}
             (K::WmBase, 0) => self.destroy(cid, m.id),
@@ -1668,8 +1775,23 @@ impl Wm {
             }
             (K::Toplevel(sid), 3) => {
                 let t = m.string();
-                if let Some(s) = c.surfaces.get_mut(&sid) {
-                    s.app_id = t;
+                let Some(s) = c.surfaces.get_mut(&sid) else { return };
+                if s.app_id == t {
+                    return;
+                }
+                eprintln!("aiwm: client {}: app_id \"{}\"", cid, t);
+                s.app_id = t;
+                // 最初の commit のあとなら、ここで並べる。もう並べた窓で、for_window の決まりに合うようになったら、入れなおす
+                let w = Win { client: cid, surface: sid };
+                let (waiting, placed) = (s.sent.is_some(), self.ws_of(w).is_some());
+                if waiting && !placed && !self.walls.contains(&w) {
+                    self.place_new(w);
+                } else if placed && (self.wants_wall(w) || self.wants_float(w) && !self.is_float(w)) {
+                    self.unmap(w);
+                    self.place_new(w);
+                    if !self.walls.contains(&w) {
+                        self.place_float(w);
+                    }
                 }
             }
             (K::Toplevel(sid), op @ (7 | 8)) => {
@@ -2121,22 +2243,21 @@ impl Wm {
             }
             return;
         }
-        if is_top && self.ws_of(w).is_none() && self.wants_float(w) {
-            // ダイアログなど: 浮かせる。場所は絵が来てから (place_float)
-            let ws = self.cur_ws();
-            ws.floats.push(w);
-            ws.fullscreen = None;
-            self.set_focus(Some(w));
-            self.relayout();
-        } else if is_top && self.ws_of(w).is_none() {
-            // 新しい窓: 今のワークスペースの作業中の窓のうしろに入れて、作業中にする
-            let focus = self.focus;
-            let ws = self.cur_ws();
-            let at = focus.and_then(|f| ws.wins.iter().position(|x| *x == f)).map_or(ws.wins.len(), |i| i + 1);
-            ws.wins.insert(at, w);
-            ws.fullscreen = None;
-            self.set_focus(Some(w));
-            self.relayout();
+        // まだ app_id も絵もない窓は、大きさをまかせる (0x0) configure だけ返して、どこに入れるかは、どちらかが来てから決める。SDL は
+        // はじめの configure のあとで app_id を言うので、先に並べると、あとで for_window の決まりで大きさが変わってしまう
+        let blank = is_top && s.app_id.is_empty() && s.iw == 0;
+        let new = is_top && self.ws_of(w).is_none() && !self.walls.contains(&w);
+        if new && blank {
+            let serial = self.next_serial();
+            let c = self.clients.get_mut(&cid).unwrap();
+            let s = c.surfaces.get_mut(&sid).unwrap();
+            if let (Some(top), Some(xdg), None) = (s.toplevel, s.xdg, s.sent) {
+                s.sent = Some((0, 0, false, false, 0));
+                c.conn.send(top, 0, &[Arg::I(0), Arg::I(0), Arg::A(&[])]);
+                c.conn.send(xdg, 0, &[Arg::U(serial)]);
+            }
+        } else if new {
+            self.place_new(w);
         } else {
             if self.is_float(w) && !self.float_at.contains_key(&(cid, sid)) {
                 // 最初の絵: 大きすぎれば縮めてもらい (relayout)、真ん中に置く
@@ -2154,10 +2275,42 @@ impl Wm {
         }
     }
 
+    /// 新しい窓を、壁紙の層か、浮いた窓か、今のワークスペースの並びに入れる
+    fn place_new(&mut self, w: Win) {
+        if self.wants_wall(w) {
+            // 画面いっぱいで、いちばん下。作業中の窓は変えない (中に入っているときは、新しいほうへ)
+            self.walls.push(w);
+            if self.inside {
+                self.set_focus(Some(w));
+            }
+            self.relayout();
+            return;
+        }
+        let (float, focus) = (self.wants_float(w), self.focus);
+        let ws = self.cur_ws();
+        if float {
+            // ダイアログなど。場所は絵が来てから (place_float)
+            ws.floats.push(w);
+        } else {
+            // 作業中の窓のうしろに
+            let at = focus.and_then(|f| ws.wins.iter().position(|x| *x == f)).map_or(ws.wins.len(), |i| i + 1);
+            ws.wins.insert(at, w);
+        }
+        ws.fullscreen = None;
+        self.set_focus(Some(w));
+        self.relayout();
+    }
+
     /// 新しい窓を浮かせるか: 親がある (ダイアログ)、大きさが決まっている、for_window で決めた app_id
     fn wants_float(&self, w: Win) -> bool {
         let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
         s.parent_top.is_some() || (s.min_size.0 > 0 && s.min_size == s.max_size) || self.config.float_apps.iter().any(|a| *a == s.app_id)
+    }
+
+    /// 新しい窓を壁紙の層に置くか (for_window で決めた app_id。その窓のダイアログはふつうに浮かせる)
+    fn wants_wall(&self, w: Win) -> bool {
+        let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
+        s.parent_top.is_none() && self.config.wall_apps.iter().any(|a| *a == s.app_id)
     }
 
     fn is_float(&self, w: Win) -> bool {
@@ -2334,6 +2487,16 @@ impl Wm {
     }
 
     fn unmap(&mut self, w: Win) {
+        if let Some(i) = self.walls.iter().position(|x| *x == w) {
+            self.walls.remove(i);
+            self.focus = self.focus.filter(|f| *f != w);
+            self.ptr_win = self.ptr_win.filter(|p| *p != w);
+            if self.inside {
+                self.enter_wall(true);
+            }
+            self.relayout();
+            return;
+        }
         let Some(n) = self.ws_of(w) else { return };
         self.float_at.remove(&(w.client, w.surface));
         if self.drag.is_some_and(|d| d.0 == w) {
@@ -2411,6 +2574,13 @@ impl Wm {
 
     /// 今見えている窓の場所 (ほかのワークスペースや、タブ・全画面で隠れているものは None)
     fn rect_of(&self, w: Win) -> Option<Rect> {
+        if self.walls.contains(&w) {
+            return self.wall_shown(w).then(|| Rect { x: 0, y: 0, w: self.width(), h: self.height() });
+        }
+        // 壁紙の中にいるあいだは、ほかの窓は出さない
+        if self.inside {
+            return None;
+        }
         let ws = self.spaces.get(&self.cur)?;
         if ws.floats.contains(&w) {
             if ws.fullscreen.is_some() {
@@ -2432,9 +2602,34 @@ impl Wm {
         self.tile_rect(ws, w)
     }
 
+    /// 壁紙の層の窓 w が見えているか。全画面の窓のうしろでは見えないが、plane に出しておけるなら出したままにする
+    /// (写すものは増えず、frame コールバックが止まらないので、うしろでも動きつづける)
+    fn wall_shown(&self, w: Win) -> bool {
+        let gpu = |w: Win| self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)).is_some_and(|s| s.gpu.is_some());
+        let full = self.spaces.get(&self.cur).and_then(|ws| ws.fullscreen);
+        self.walls.last() == Some(&w) && (self.inside || full.is_none_or(|f| gpu(w) && !gpu(f)))
+    }
+
+    /// 壁紙の窓の中に入る (true) か出る
+    fn enter_wall(&mut self, on: bool) {
+        self.inside = on && !self.walls.is_empty();
+        self.drag = None;
+        self.dismiss_popups();
+        let f = self.cur_ws().focus;
+        self.set_focus(f);
+        self.relayout();
+        if self.ptr_shown {
+            self.pointer_moved(self.ptr);
+        }
+    }
+
     /// 大きさや状態が変わった窓に configure を送る
     fn relayout(&mut self) {
         let mut todo = vec![];
+        for &w in &self.walls {
+            let r = Rect { x: 0, y: 0, w: self.width(), h: self.height() };
+            todo.push((w, r, self.focus == Some(w), true, Layout::SplitH));
+        }
         for ws in self.spaces.values() {
             for &w in &ws.wins {
                 if let Some(r) = self.tile_rect(ws, w) {
@@ -2488,7 +2683,7 @@ impl Wm {
 
     /// キーボードの作業中の窓 (今のワークスペースの窓か None)
     fn set_focus(&mut self, w: Option<Win>) {
-        if let Some(n) = w {
+        if let Some(n) = w.filter(|n| !self.walls.contains(n)) {
             let ws = self.cur_ws();
             ws.focus = Some(n);
             // 浮いた窓はいちばん上へ
@@ -2497,6 +2692,8 @@ impl Wm {
                 ws.floats.push(f);
             }
         }
+        // 壁紙の中にいるあいだは、壁紙の窓 (ワークスペースの作業中の窓は、出たときのために覚えておくだけ)
+        let w = if self.inside { self.walls.last().copied() } else { w };
         if self.focus == w {
             return;
         }
@@ -2532,6 +2729,7 @@ impl Wm {
                 }
             }
         }
+        self.constrain();
         self.relayout();
     }
 
@@ -2597,13 +2795,13 @@ impl Wm {
             input::EV_KEY => self.key(e.code, e.value),
             EV_ABS => {
                 let (w, h) = (self.width(), self.height());
-                let old = self.ptr;
+                let was = self.ptr_abs;
                 match e.code {
-                    0 => self.ptr.0 = (e.value as i64 * (w - 1) as i64 / self.abs_max.0 as i64) as i32,
-                    1 => self.ptr.1 = (e.value as i64 * (h - 1) as i64 / self.abs_max.1 as i64) as i32,
+                    0 => self.ptr_abs.0 = (e.value as i64 * (w - 1) as i64 / self.abs_max.0 as i64) as i32,
+                    1 => self.ptr_abs.1 = (e.value as i64 * (h - 1) as i64 / self.abs_max.1 as i64) as i32,
                     _ => return,
                 }
-                self.pointer_moved(old);
+                self.motion(self.ptr_abs.0 - was.0, self.ptr_abs.1 - was.1, self.ptr_abs);
             }
             EV_REL => {
                 // ホイール (REL_WHEEL: 上が +1)
@@ -2611,16 +2809,84 @@ impl Wm {
                     self.wheel(-e.value);
                     return;
                 }
-                let old = self.ptr;
-                match e.code {
-                    0 => self.ptr.0 = (self.ptr.0 + e.value).clamp(0, self.width() - 1),
-                    1 => self.ptr.1 = (self.ptr.1 + e.value).clamp(0, self.height() - 1),
+                let (dx, dy) = match e.code {
+                    0 => (e.value, 0),
+                    1 => (0, e.value),
                     _ => return,
-                }
-                self.pointer_moved(old);
+                };
+                let to = ((self.ptr.0 + dx).clamp(0, self.width() - 1), (self.ptr.1 + dy).clamp(0, self.height() - 1));
+                self.motion(dx, dy, to);
             }
             EV_SYN => {}
             _ => {}
+        }
+    }
+
+    /// マウスが (dx, dy) 動いた。ポインタは to へ (留めているあいだは動かさず、窓の中に限るならその中へ)
+    fn motion(&mut self, dx: i32, dy: i32, to: (i32, i32)) {
+        let held = self.ptr_win.and_then(|w| {
+            let l = self.clients.get(&w.client)?.constraints.values().find(|l| l.active)?;
+            Some((l.lock, self.rect_of(self.root_of(w.client, l.surface))?))
+        });
+        if let Some(w) = self.ptr_win {
+            // relative_motion (0): 時刻 (μs) の上と下、動き、加速する前の動き
+            let t = now_us();
+            let v = [Arg::U((t >> 32) as u32), Arg::U(t as u32), Arg::F(dx as f64), Arg::F(dy as f64), Arg::F(dx as f64), Arg::F(dy as f64)];
+            if let Some(c) = self.clients.get_mut(&w.client) {
+                let rel = |(id, o): (&u32, &Obj)| if let Obj::Relative(p) = o { Some((*id, *p)) } else { None };
+                for (id, p) in c.objs.iter().filter_map(rel).filter(|r| c.pointers.contains(&r.1)).collect::<Vec<_>>() {
+                    c.conn.send(id, 0, &v);
+                    if held.is_some_and(|h| h.0) {
+                        c.frame(p);
+                    }
+                }
+            }
+        }
+        let old = self.ptr;
+        self.ptr = match held {
+            Some((true, _)) => return,
+            Some((false, r)) => (to.0.clamp(r.x, r.x + r.w - 1), to.1.clamp(r.y, r.y + r.h - 1)),
+            None => to,
+        };
+        self.pointer_moved(old);
+    }
+
+    /// ポインタを留めるもの (zwp_pointer_constraints_v1) を、キーとポインタの作業中の窓にあわせてきかせるか外す
+    fn constrain(&mut self) {
+        let on = self.ptr_win.filter(|w| self.focus == Some(*w));
+        let mut todo = vec![];
+        for (&cid, c) in &self.clients {
+            for (&id, l) in &c.constraints {
+                let want = on.is_some_and(|w| w.client == cid && self.root_of(cid, l.surface) == w);
+                if want != l.active {
+                    todo.push((cid, id, want));
+                }
+            }
+        }
+        for (cid, id, want) in todo {
+            let c = self.clients.get_mut(&cid).unwrap();
+            let l = c.constraints.get_mut(&id).unwrap();
+            l.active = want;
+            // locked / confined (0)、unlocked / unconfined (1)
+            c.conn.send(id, if want { 0 } else { 1 }, &[]);
+            if !want && l.once {
+                c.constraints.remove(&id);
+            }
+        }
+    }
+
+    fn hide_cursor(&mut self, hide: bool) {
+        if hide == self.ptr_hidden {
+            return;
+        }
+        self.ptr_hidden = hide;
+        let (x, y) = self.ptr;
+        if !self.fb.hw_cursor() {
+            self.mark_rect(Rect { x: x - 1, y: y - 1, w: CURSOR_W + 2, h: CURSOR_H + 2 });
+        } else if hide {
+            self.fb.hide_cursor();
+        } else if self.ptr_shown {
+            self.fb.move_cursor(x, y);
         }
     }
 
@@ -2630,6 +2896,9 @@ impl Wm {
             return;
         }
         let pressed = value == 1;
+        // どのキーでも、押すか離すかしたら、押しつづけるのを待つのはやりなおし
+        self.hold = None;
+        self.down.retain(|k| *k != code);
         if self.mods.update(code, pressed) {
             let (d, l) = self.mods.mask();
             if let Some((ic, g)) = self.im_grab() {
@@ -2648,15 +2917,38 @@ impl Wm {
             }
         } else if pressed {
             let (d, _) = self.mods.mask();
-            if let Some(i) = self.config.binds.iter().position(|b| b.code == code && b.mods == d) {
+            // 壁紙の中では、出る操作だけ (ほかのキーはみんな中の窓へ)。壁紙がなければ、入る操作はただのキー
+            let wall = |b: &Binding| matches!(b.action, Action::Wallpaper);
+            let mine = |b: &Binding| b.mods == d && if wall(b) { !self.walls.is_empty() } else { !self.inside };
+            if let Some(i) = self.config.binds.iter().position(|b| b.keys == [code] && mine(b)) {
                 self.eaten.push(code);
                 self.run_action(i);
                 return;
+            }
+            self.down.push(code);
+            if let Some(i) = self.config.binds.iter().position(|b| b.keys.len() > 1 && b.keys == self.down && mine(b)) {
+                self.hold = Some((wl::now_ms().wrapping_add(HOLD_MS), i));
             }
         } else if let Some(i) = self.eaten.iter().position(|&k| k == code) {
             self.eaten.remove(i);
             return;
         }
+        self.send_key(code, pressed);
+    }
+
+    /// 2 つ以上のキーの bindsym: そろえたまま押しつづけたら動く。そこまでのキーは窓に渡してあるので、離したことにする
+    fn held(&mut self) {
+        let Some((_, i)) = self.hold.filter(|h| wl::now_ms().wrapping_sub(h.0) as i32 >= 0) else { return };
+        self.hold = None;
+        for code in std::mem::take(&mut self.down) {
+            self.send_key(code, false);
+            self.eaten.push(code);
+        }
+        self.run_action(i);
+    }
+
+    /// キーを、入力メソッドがつかんでいればそちらへ、なければ作業中の窓へ
+    fn send_key(&mut self, code: u16, pressed: bool) {
         if let Some((ic, g)) = self.im_grab() {
             let serial = self.next_serial();
             if let Some(c) = self.clients.get_mut(&ic) {
@@ -2756,18 +3048,25 @@ impl Wm {
                 }
                 self.relayout();
             }
+            Action::Wallpaper => self.enter_wall(!self.inside),
             Action::Exit => self.quit = true,
         }
     }
 
     fn win_at(&self, x: i32, y: i32) -> Option<(Win, Rect)> {
+        // 壁紙の窓は、中に入っているときだけ
+        if let Some(&w) = self.walls.last().filter(|_| self.inside) {
+            return self.rect_of(w).filter(|r| r.contains(x, y)).map(|r| (w, r));
+        }
         let ws = self.spaces.get(&self.cur)?;
         ws.floats.iter().rev().chain(ws.wins.iter()).find_map(|w| self.rect_of(*w).filter(|r| r.contains(x, y)).map(|r| (*w, r)))
     }
 
     fn pointer_moved(&mut self, old: (i32, i32)) {
         self.ptr_shown = true;
-        if self.fb.hw_cursor() {
+        if self.ptr_hidden {
+            // 窓が消している: 出すのは hide_cursor(false) のとき
+        } else if self.fb.hw_cursor() {
             self.fb.move_cursor(self.ptr.0, self.ptr.1);
         } else {
             // カーソルの絵のまわりだけ (いちばん長い行は 10 画素)
@@ -2806,6 +3105,9 @@ impl Wm {
                 }
             }
             self.ptr_win = now;
+            // 前の窓が消していたら出す (新しい窓は、消したければ enter のあとで set_cursor をたのむ)
+            self.hide_cursor(false);
+            self.constrain();
         } else if let Some((n, o)) = hit {
             if let Some(c) = self.clients.get_mut(&n.client) {
                 for p in c.pointers.clone() {
@@ -3012,7 +3314,7 @@ impl Wm {
             }
         };
         let ws = self.spaces.get(&self.cur);
-        for w in ws.into_iter().flat_map(|ws| ws.wins.iter().chain(&ws.floats)).copied() {
+        for w in self.walls.iter().chain(ws.into_iter().flat_map(|ws| ws.wins.iter().chain(&ws.floats))).copied() {
             let Some(r) = self.rect_of(w) else { continue };
             let ((gx, gy), (gw, gh)) = (self.geom_off(w), self.float_size(w));
             tree(w, (r.x - gx, r.y - gy), screen.and(Rect { x: r.x, y: r.y, w: r.w.min(gw), h: r.h.min(gh) }));
@@ -3069,11 +3371,19 @@ impl Wm {
                 px[y as usize * stride + x0 as usize..y as usize * stride + x1 as usize].fill(bg | OPAQUE);
             }
         }
+        // 壁紙の層 (いちばん下)
+        let wall = self.walls.last().copied().filter(|w| self.wall_shown(*w));
+        if let Some((w, c)) = wall.and_then(|w| Some((w, self.clients.get(&w.client)?))) {
+            let (gx, gy) = self.geom_off(w);
+            let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+            let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
+            draw_tree(px, stride, c, w.surface, -gx, -gy, clip, hole(w.client), 0);
+        }
         let (wins, layout, full) = match self.spaces.get(&self.cur) {
-            Some(ws) => (ws.wins.clone(), ws.layout, ws.fullscreen),
-            None => (vec![], Layout::SplitH, None),
+            Some(ws) if !self.inside => (ws.wins.clone(), ws.layout, ws.fullscreen),
+            _ => (vec![], Layout::SplitH, None),
         };
-        if wins.is_empty() {
+        if wins.is_empty() && wall.is_none() {
             self.draw_hint(y0, y1);
         }
         if layout == Layout::Tabbed && full.is_none() && !wins.is_empty() {
@@ -3137,7 +3447,7 @@ impl Wm {
                 draw_tree(px, stride, c, sid, x, y, clip, hole(ic), 0);
             }
         }
-        if self.ptr_shown && !self.fb.hw_cursor() {
+        if self.ptr_shown && !self.ptr_hidden && !self.fb.hw_cursor() {
             self.draw_cursor(y0, y1);
         }
         self.fb.clip = (0, 0, self.width(), self.height());
@@ -3155,7 +3465,7 @@ impl Wm {
 
     /// バーの場所
     fn bar_rect(&self) -> Option<Rect> {
-        let (top, _) = self.config.bar.as_ref()?;
+        let (top, _) = self.config.bar.as_ref().filter(|_| !self.inside)?;
         let y = if *top { 0 } else { self.height() - BAR_H };
         Some(Rect { x: 0, y, w: self.width(), h: BAR_H })
     }
@@ -3217,7 +3527,7 @@ impl Wm {
 
     fn tab_hit(&self, x: i32, y: i32) -> Option<Win> {
         let ws = self.spaces.get(&self.cur)?;
-        if ws.layout != Layout::Tabbed || ws.fullscreen.is_some() {
+        if ws.layout != Layout::Tabbed || ws.fullscreen.is_some() || self.inside {
             return None;
         }
         self.tab_rects(&ws.wins).into_iter().find(|(_, r)| r.contains(x, y)).map(|(w, _)| w)
@@ -3308,7 +3618,7 @@ impl Wm {
             .binds
             .iter()
             .find(|b| matches!(&b.action, Action::Exec(c) if c.starts_with("aiterm")))
-            .map(|b| combo_name(b.mods, b.code))
+            .map(|b| combo_name(b.mods, b.keys[0]))
             .unwrap_or_default();
         let lines = [("aiwm".to_string(), 48.0, FOCUS), (if key.is_empty() { String::new() } else { format!("{}  terminal", key) }, 18.0, 0x8090b0)];
         let mut y = h / 2;

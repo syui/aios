@@ -1,0 +1,198 @@
+// wlprobe: aiwm (や、ほかの Wayland のコンポジタ) から来たものを、そのまま 1 行ずつ書くだけの窓 (test/aiwm-wall.py が使う)
+//   wlprobe APP_ID [COLOR] [lock] [oneshot] [nocursor] [still] [late]
+//   COLOR (16 進の RRGGBB) の絵を、frame コールバックのたびに出しなおす (still なら configure のたびに 1 回)。
+//   lock は、ポインタが入ったら zwp_pointer_constraints_v1 で留める。nocursor は、ポインタが入ったらカーソルを消す。
+//   late は、app_id を最初の configure のあとで言う (SDL と同じ)
+#[path = "../src/lib/wl.rs"]
+mod wl;
+
+use std::collections::HashMap;
+use std::io::Write;
+use wl::{Arg, Conn};
+
+struct Probe {
+    conn: Conn,
+    next: u32,
+    /// インターフェースの名前 → 番号 (bind したもの)
+    g: HashMap<String, u32>,
+}
+
+impl Probe {
+    fn id(&mut self) -> u32 {
+        self.next += 1;
+        self.next - 1
+    }
+
+    /// 来るまで待って、読む
+    fn wait(&mut self) {
+        let _ = self.conn.flush();
+        let mut p = libc::pollfd { fd: self.conn.fd, events: libc::POLLIN, revents: 0 };
+        unsafe { libc::poll(&mut p, 1, -1) };
+        if !self.conn.recv().unwrap_or(false) {
+            say("closed");
+            std::process::exit(0);
+        }
+    }
+}
+
+fn say(s: &str) {
+    println!("{} {}", wl::now_ms(), s);
+    let _ = std::io::stdout().flush();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let app = args.first().cloned().unwrap_or("wlprobe".into());
+    let color = args.get(1).and_then(|c| u32::from_str_radix(c, 16).ok()).unwrap_or(0x4060a0);
+    let has = |s: &str| args.iter().any(|a| a == s);
+    let conn = Conn::connect().unwrap_or_else(|e| {
+        eprintln!("wlprobe: {}", e);
+        std::process::exit(1)
+    });
+    let mut p = Probe { conn, next: 2, g: HashMap::new() };
+    let (reg, sync) = (p.id(), p.id());
+    p.conn.send(1, 1, &[Arg::O(reg)]);
+    p.conn.send(1, 0, &[Arg::O(sync)]);
+    'globals: loop {
+        p.wait();
+        while let Some(mut m) = p.conn.next() {
+            if m.id == sync {
+                break 'globals;
+            }
+            if m.id == reg && m.op == 0 {
+                let (name, iface, ver) = (m.uint(), m.string(), m.uint());
+                let want = match iface.as_str() {
+                    "wl_compositor" => 4,
+                    "wl_seat" => 5,
+                    "wl_shm" | "xdg_wm_base" | "zwp_relative_pointer_manager_v1" | "zwp_pointer_constraints_v1" => 1,
+                    _ => continue,
+                };
+                let id = p.id();
+                p.conn.send(reg, 0, &[Arg::U(name), Arg::S(&iface), Arg::U(ver.min(want)), Arg::O(id)]);
+                p.g.insert(iface, id);
+            }
+        }
+    }
+    let of = |p: &Probe, n: &str| p.g.get(n).copied().unwrap_or(0);
+    let (comp, shm, seat, wm) = (of(&p, "wl_compositor"), of(&p, "wl_shm"), of(&p, "wl_seat"), of(&p, "xdg_wm_base"));
+    let (surface, xdg, top, kbd, ptr) = (p.id(), p.id(), p.id(), p.id(), p.id());
+    p.conn.send(comp, 0, &[Arg::O(surface)]);
+    p.conn.send(wm, 2, &[Arg::O(xdg), Arg::O(surface)]);
+    p.conn.send(xdg, 1, &[Arg::O(top)]);
+    p.conn.send(top, 2, &[Arg::S(&app)]);
+    if !has("late") {
+        p.conn.send(top, 3, &[Arg::S(&app)]);
+    }
+    p.conn.send(seat, 1, &[Arg::O(kbd)]);
+    p.conn.send(seat, 0, &[Arg::O(ptr)]);
+    let (rm, pc) = (of(&p, "zwp_relative_pointer_manager_v1"), of(&p, "zwp_pointer_constraints_v1"));
+    let rel = p.id();
+    p.conn.send(rm, 1, &[Arg::O(rel), Arg::O(ptr)]);
+    p.conn.send(surface, 6, &[]);
+
+    let mut size = (0, 0);
+    let mut buf = None;
+    let (mut lock, mut frame, mut frames, mut last) = (0, 0, 0u32, wl::now_ms());
+    loop {
+        p.wait();
+        while let Some(mut m) = p.conn.next() {
+            match (m.id, m.op) {
+                (1, 0) => say(&format!("error {} {} {}", m.uint(), m.uint(), m.string())),
+                (id, 0) if id == wm => {
+                    let s = m.uint();
+                    p.conn.send(wm, 3, &[Arg::U(s)]);
+                }
+                (id, 0) if id == top => {
+                    let (w, h) = (m.int(), m.int());
+                    let st: Vec<u32> = m.array().chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+                    say(&format!("configure {}x{} {:?}", w, h, st));
+                    size = if w > 0 { (w, h) } else { (320, 200) };
+                }
+                (id, 1) if id == top => {
+                    say("close");
+                    return;
+                }
+                (id, 0) if id == xdg => {
+                    let s = m.uint();
+                    p.conn.send(xdg, 4, &[Arg::U(s)]);
+                    if has("late") {
+                        p.conn.send(top, 3, &[Arg::S(&app)]);
+                    }
+                    if buf.is_none_or(|b: (u32, i32, i32, *mut u8)| (b.1, b.2) != size) {
+                        let n = (size.0 * size.1 * 4) as usize;
+                        let (fd, mem) = wl::shm(n).expect("shm");
+                        let (pool, b) = (p.id(), p.id());
+                        p.conn.send(shm, 0, &[Arg::O(pool), Arg::Fd(fd), Arg::I(n as i32)]);
+                        p.conn.send(pool, 0, &[Arg::O(b), Arg::I(0), Arg::I(size.0), Arg::I(size.1), Arg::I(size.0 * 4), Arg::U(1)]);
+                        unsafe { std::slice::from_raw_parts_mut(mem as *mut u32, n / 4) }.fill(color);
+                        buf = Some((b, size.0, size.1, mem));
+                    }
+                    draw(&mut p, surface, buf, &mut frame, !has("still"));
+                }
+                (id, 0) if id == frame => {
+                    frames += 1;
+                    if wl::now_ms().wrapping_sub(last) >= 1000 {
+                        say(&format!("frames {}", frames));
+                        last = wl::now_ms();
+                    }
+                    draw(&mut p, surface, buf, &mut frame, true);
+                }
+                // wl_keyboard: keymap (0)、enter (1)、leave (2)、key (3)、modifiers (4)
+                (id, 0) if id == kbd => unsafe {
+                    p.conn.take_fd().map(|fd| libc::close(fd));
+                },
+                (id, 1) if id == kbd => say("kbd enter"),
+                (id, 2) if id == kbd => say("kbd leave"),
+                (id, 3) if id == kbd => {
+                    let (_, _, k, s) = (m.uint(), m.uint(), m.uint(), m.uint());
+                    say(&format!("key {} {}", k, s));
+                }
+                (id, 4) if id == kbd => {
+                    let (_, d) = (m.uint(), m.uint());
+                    say(&format!("mods {}", d));
+                }
+                // wl_pointer: enter (0)、leave (1)、motion (2)、button (3)、axis (4)
+                (id, 0) if id == ptr => {
+                    let (s, _, x, y) = (m.uint(), m.uint(), m.fixed(), m.fixed());
+                    say(&format!("ptr enter {} {}", x, y));
+                    if has("nocursor") {
+                        p.conn.send(ptr, 0, &[Arg::U(s), Arg::O(0), Arg::I(0), Arg::I(0)]);
+                    }
+                    if has("lock") && lock == 0 {
+                        lock = p.id();
+                        let life = if has("oneshot") { 1 } else { 2 };
+                        p.conn.send(pc, 1, &[Arg::O(lock), Arg::O(surface), Arg::O(ptr), Arg::O(0), Arg::U(life)]);
+                    }
+                }
+                (id, 1) if id == ptr => say("ptr leave"),
+                (id, 2) if id == ptr => {
+                    let (_, x, y) = (m.uint(), m.fixed(), m.fixed());
+                    say(&format!("motion {} {}", x, y));
+                }
+                (id, 3) if id == ptr => {
+                    let (_, _, b, s) = (m.uint(), m.uint(), m.uint(), m.uint());
+                    say(&format!("button {:#x} {}", b, s));
+                }
+                (id, 4) if id == ptr => say("axis"),
+                (id, 0) if id == rel => {
+                    let (_, _, x, y) = (m.uint(), m.uint(), m.fixed(), m.fixed());
+                    say(&format!("rel {} {}", x, y));
+                }
+                (id, op) if id == lock && lock != 0 => say(if op == 0 { "locked" } else { "unlocked" }),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 同じ絵をもう一度 commit する (frame コールバックもたのむ)
+fn draw(p: &mut Probe, surface: u32, buf: Option<(u32, i32, i32, *mut u8)>, frame: &mut u32, again: bool) {
+    let Some((b, w, h, _)) = buf else { return };
+    p.conn.send(surface, 1, &[Arg::O(b), Arg::I(0), Arg::I(0)]);
+    p.conn.send(surface, 9, &[Arg::I(0), Arg::I(0), Arg::I(w), Arg::I(h)]);
+    if again {
+        *frame = p.id();
+        p.conn.send(surface, 3, &[Arg::O(*frame)]);
+    }
+    p.conn.send(surface, 6, &[]);
+}

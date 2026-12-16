@@ -325,7 +325,7 @@ struct Cursor {
     w: usize,
     h: usize,
     hot: (i32, i32),
-    /// 出すところ (まだなら None) と、まだ画面に伝えていないか
+    /// 出すところ (まだか、消したなら None) と、まだ画面に伝えていないか
     at: Option<(i32, i32)>,
     moved: bool,
     shown: bool,
@@ -608,7 +608,7 @@ impl Drm {
         f.busy = true;
         if let Some(c) = self.cursor.as_mut().filter(|c| c.moved) {
             c.moved = false;
-            c.shown = true;
+            c.shown = c.at.is_some();
         }
         Ok(())
     }
@@ -660,9 +660,18 @@ impl Drm {
     }
 
     pub fn move_cursor(&mut self, x: i32, y: i32) {
+        self.put_cursor(Some((x, y)));
+    }
+
+    /// 消す (次の move_cursor でまた出る)
+    pub fn hide_cursor(&mut self) {
+        self.put_cursor(None);
+    }
+
+    fn put_cursor(&mut self, at: Option<(i32, i32)>) {
         let (fd, crtc, flips) = (self.fd(), self.crtc, self.flips());
         let Some(c) = self.cursor.as_mut() else { return };
-        (c.at, c.moved) = (Some((x, y)), true);
+        (c.at, c.moved) = (at, true);
         if flips {
             return;
         }
@@ -670,7 +679,7 @@ impl Drm {
         c.place(crtc, &mut set);
         c.moved = false;
         match commit(fd, 0, &set) {
-            Ok(()) => c.shown = true,
+            Ok(()) => c.shown = at.is_some(),
             Err(e) if std::env::var_os("AIWM_DEBUG").is_some() => eprintln!("aiwm: cursor plane: {}", e),
             Err(_) => {}
         }
@@ -678,9 +687,14 @@ impl Drm {
 }
 
 impl Cursor {
-    /// 置くところ (もう出ていれば場所だけ)
+    /// 置くところ (もう出ていれば場所だけ。消したのなら外す)
     fn place(&self, crtc: u32, set: &mut Set) {
-        let Some((x, y)) = self.at else { return };
+        let Some((x, y)) = self.at else {
+            if self.shown {
+                let _ = self.plane.hide(set);
+            }
+            return;
+        };
         let (at, p) = ((x - self.hot.0, y - self.hot.1), &self.plane);
         if self.shown {
             for (n, v) in [("CRTC_X", at.0), ("CRTC_Y", at.1)] {

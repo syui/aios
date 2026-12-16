@@ -393,6 +393,21 @@ NVIDIA の GPU (`aiwm: 1920x1080 (drm, flip, client buffers on a plane)`): CPU �
 - ほかの GPU の窓は CPU で写して重ねる (NVIDIA の block linear を、ふつうの行のならびにもどす)。GPU のメモリを CPU で読むのは
   遅く、1920x1080 で 15〜30 fps。`AIWM_COPY=1` なら plane を使わず、いつもこちら
 
+壁紙の層 (`for_window [app_id="..."] wallpaper enable`): その窓を、どのワークスペースでも、いちばん下に画面いっぱい
+(fullscreen の configure) で出す。キーもポインタも渡さない。`bindsym Space+Return wallpaper toggle` で中に入ると、その窓だけが
+映り、キー (ほかの bindsym も) とポインタはみんなそちらへ。同じ操作で出るので、中の窓が固まっていても出られる。
+
+- 2 つ以上のキーの bindsym は、その順に押して、そろえたまま 0.3 秒押しつづけたら動く。そこまでのキーは、ふつうに作業中の窓へ
+  行く (打っていて Space と Enter が少し重なっただけでは動かない)
+- NVIDIA の GPU では、ゲームのような壁紙は primary plane にそのまま出て、上の窓は overlay plane だけで重なる (写すものはない)。
+  全画面の窓のうしろでも、その窓が GPU で描くものでなければ、出したままにして止めない
+- ゲームがポインタを留めて動きだけを読むための `zwp_pointer_constraints_v1` と `zwp_relative_pointer_manager_v1`、カーソルを消す
+  `wl_pointer.set_cursor` (surface が null のときだけ) もある。留めるのは、その窓がキーとポインタの両方の作業中のあいだだけ
+- app_id も絵もまだない窓には、大きさをまかせる (0x0) configure だけを返し、どこに置くかは、どちらかが来てから決める。SDL は app_id を
+  最初の configure のあとで言うので、先に並べると、大きさがすぐ変わってしまう (Unreal Engine のゲームは、はじめの数フレームで
+  大きさが変わると GPU のエラーで止まる。Linux でも同じ)
+- たしかめ: `test/aiwm-wall.py --kernel .` (VM でキーボードとマウスを動かし、届いたものを desktop/examples/wlprobe が書く)
+
 ### 動かしかたとくらべかた
 
 ホストに画面 (X か Wayland。なければ Xvfb) を用意して、GL のある画面で起こす: `AIOS_DISPLAY=sdl,gl=on` (bin/run.sh は
