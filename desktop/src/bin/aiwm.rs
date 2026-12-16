@@ -1,5 +1,5 @@
 // aiwm: aios のタイル型 Wayland コンポジタ (sway の小さな親戚)
-//   画面 (/dev/dri/card0 の KMS、なければ /dev/fb0: lib/fb.rs) とキーボード・マウス (/dev/input/event*) を持ち、
+//   画面 (/dev/dri/card0 の KMS、なければ /dev/fb0: lib/fb.rs と lib/drm.rs) とキーボード・マウス (/dev/input/event*) を持ち、
 //   $XDG_RUNTIME_DIR/wayland-0 で Wayland のクライアント (aiterm など) を待つ。
 //   窓は横に並べる (sway の splith)。設定は ~/.config/aiwm/config か /etc/aiwm/config (sway と同じ書き方)
 //
@@ -7,9 +7,18 @@
 //   xdg_wm_base (toplevel と popup: メニューや候補の一覧)、入力メソッド (日本語入力の aime-wayland など):
 //   zwp_text_input_manager_v3 (クライアントの入力欄)、zwp_input_method_manager_v2 (キーをつかんで、確定した字と
 //   下書きを入力欄へ。候補の窓は入力欄のカーソルの下)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)。
-// クライアントの絵 (wl_shm のバッファ) は commit のときに写して、すぐ release する
+//   GPU のバッファを plane に出せる装置 (NVIDIA) では、ほかに zwp_linux_dmabuf_v1、wp_linux_drm_syncobj_manager_v1 (explicit sync)、
+//   wp_presentation: Vulkan や EGL の窓 (lib/dma.rs)
+// クライアントの絵が wl_shm のバッファなら、commit のときに写して、すぐ release する。
+// GPU のバッファ (dma-buf) なら写さない: 見えている中でいちばん大きい透けない窓を primary plane にそのまま出し、aiwm の絵 (枠、
+// バー、ほかの窓、メニュー) はその上の overlay plane で、窓のところを透明にあける。のこりの GPU の窓は CPU で写して重ねる。
+// commit は、GPU が描き終わる (acquire の点) のを待ってから中身になり、plane から外れたら release の点を進める
 #[path = "../lib/fb.rs"]
 mod fb;
+#[path = "../lib/drm.rs"]
+mod drm;
+#[path = "../lib/dma.rs"]
+mod dma;
 #[path = "../lib/input.rs"]
 mod input;
 #[path = "../lib/keys.rs"]
@@ -22,9 +31,11 @@ mod text;
 mod wl;
 
 use keys::Mods;
-use std::collections::{BTreeMap, HashMap};
-use std::os::fd::RawFd;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::exit;
+use std::rc::{Rc, Weak};
 use wl::{Arg, Conn, Msg};
 
 const BORDER: i32 = 2;
@@ -38,7 +49,7 @@ const BAR_FONT: f32 = 14.0;
 const TAB_H: i32 = 22;
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
-const GLOBALS: [(u32, &str, u32); 10] = [
+const GLOBALS: [(u32, &str, u32); 13] = [
     (1, "wl_compositor", 4),
     (2, "wl_shm", 1),
     (3, "wl_seat", 5),
@@ -52,7 +63,16 @@ const GLOBALS: [(u32, &str, u32); 10] = [
     (8, "zwp_text_input_manager_v3", 1),
     (9, "zwp_input_method_manager_v2", 1),
     (10, "zwp_virtual_keyboard_manager_v1", 1),
+    // GPU のバッファ (出せる装置でだけ見せる: Wm::offers)
+    (DMABUF, "zwp_linux_dmabuf_v1", 4),
+    (SYNCOBJ, "wp_linux_drm_syncobj_manager_v1", 1),
+    (PRESENTATION, "wp_presentation", 2),
 ];
+const DMABUF: u32 = 11;
+const SYNCOBJ: u32 = 12;
+const PRESENTATION: u32 = 13;
+/// サーバーがつくるオブジェクトの番号はここから
+const SERVER_IDS: u32 = 0xff00_0000;
 
 enum Obj {
     Display,
@@ -63,8 +83,21 @@ enum Obj {
     Region,
     Shm,
     /// バッファは作ったあとプールが消されても使える (Rc で分けあう)
-    Pool(std::rc::Rc<Pool>),
+    Pool(Rc<Pool>),
     Buffer(Buffer),
+    /// zwp_linux_dmabuf_v1
+    DmabufManager,
+    /// zwp_linux_buffer_params_v1
+    Params(Params),
+    DmabufFeedback,
+    /// GPU のバッファの wl_buffer
+    GpuBuffer(Rc<dma::Dma>),
+    SyncManager,
+    Timeline(Rc<dma::Timeline>),
+    /// wp_linux_drm_syncobj_surface_v1 の surface
+    SyncSurface(u32),
+    Presentation,
+    PresentationFeedback,
     Seat,
     Keyboard,
     Pointer,
@@ -108,6 +141,14 @@ enum K {
     Shm,
     Pool,
     Buffer,
+    DmabufManager,
+    Params,
+    DmabufFeedback,
+    SyncManager,
+    Timeline,
+    SyncSurface(u32),
+    Presentation,
+    PresentationFeedback,
     Seat,
     Keyboard,
     Pointer,
@@ -142,7 +183,15 @@ fn kind(o: &Obj) -> K {
         Obj::Region => K::Region,
         Obj::Shm => K::Shm,
         Obj::Pool(_) => K::Pool,
-        Obj::Buffer(_) => K::Buffer,
+        Obj::Buffer(_) | Obj::GpuBuffer(_) => K::Buffer,
+        Obj::DmabufManager => K::DmabufManager,
+        Obj::Params(_) => K::Params,
+        Obj::DmabufFeedback => K::DmabufFeedback,
+        Obj::SyncManager => K::SyncManager,
+        Obj::Timeline(_) => K::Timeline,
+        Obj::SyncSurface(s) => K::SyncSurface(*s),
+        Obj::Presentation => K::Presentation,
+        Obj::PresentationFeedback => K::PresentationFeedback,
         Obj::Seat => K::Seat,
         Obj::Keyboard => K::Keyboard,
         Obj::Pointer => K::Pointer,
@@ -195,13 +244,97 @@ impl Drop for Pool {
 
 #[derive(Clone)]
 struct Buffer {
-    pool: std::rc::Rc<Pool>,
+    pool: Rc<Pool>,
     offset: usize,
     w: usize,
     h: usize,
     stride: usize,
     /// wl_shm の形式: 0 = ARGB8888、1 = XRGB8888 (アルファは使わない)
     format: u32,
+}
+
+impl Buffer {
+    /// 絵を写す。プールに入りきらなければ false
+    fn copy(&self, out: &mut Vec<u32>) -> bool {
+        if self.offset + self.stride * (self.h - 1) + self.w * 4 > self.pool.size {
+            return false;
+        }
+        out.resize(self.w * self.h, 0);
+        for y in 0..self.h {
+            let src = unsafe { std::slice::from_raw_parts(self.pool.ptr.add(self.offset + y * self.stride) as *const u32, self.w) };
+            out[y * self.w..(y + 1) * self.w].copy_from_slice(src);
+        }
+        if self.format != 0 {
+            out.iter_mut().for_each(|p| *p |= OPAQUE);
+        }
+        true
+    }
+}
+
+/// 不透明 (画素の上の 8 ビット)
+const OPAQUE: u32 = 0xff00_0000;
+
+/// zwp_linux_buffer_params_v1 に add されたもの: (dma-buf, offset, stride, modifier)。1 枚のものだけ受ける
+#[derive(Default)]
+struct Params {
+    plane: Option<(OwnedFd, u32, u32, u64)>,
+    bad: bool,
+}
+
+/// syncobj の timeline と点
+type Point = (Rc<dma::Timeline>, u64);
+/// だれも使わなくなった GPU のバッファ (explicit sync でないもの): wl_buffer.release を送る先
+type Freed = Rc<RefCell<Vec<(usize, u32, Weak<dma::Dma>)>>>;
+
+/// commit された GPU のバッファ。だれも使わなくなったら (次の中身にかわって、plane からも外れたら) クライアントに返す
+struct Shown {
+    dma: Rc<dma::Dma>,
+    release: Option<Point>,
+    /// (クライアント, wl_buffer)
+    from: (usize, u32),
+    freed: Freed,
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        match &self.release {
+            Some((t, p)) => t.signal(*p),
+            None => self.freed.borrow_mut().push((self.from.0, self.from.1, Rc::downgrade(&self.dma))),
+        }
+    }
+}
+
+enum Content {
+    /// attach(null)
+    Empty,
+    /// wl_shm (wl_buffer の番号も)
+    Shm(u32, Buffer),
+    Gpu(Rc<Shown>),
+}
+
+/// wl_surface.commit の 1 回ぶん。GPU がまだ描いていれば、終わるまで待つ
+struct Commit {
+    /// 新しい中身 (None は前のまま)
+    content: Option<Content>,
+    frames: Vec<u32>,
+    feedback: Vec<u32>,
+    /// 読めるようになったら、GPU が描き終わっている
+    wait: Option<OwnedFd>,
+}
+
+/// primary plane に出している (出そうとしている) 窓のバッファ
+struct OnPlane {
+    client: usize,
+    surface: u32,
+    shown: Rc<Shown>,
+    at: drm::Layer,
+}
+
+impl OnPlane {
+    /// どの窓がどこに (中身の入れかわりは見ない)
+    fn place(&self) -> (usize, u32, (u32, u32), (i32, i32, u32, u32)) {
+        (self.client, self.surface, self.at.src, self.at.dst)
+    }
 }
 
 /// xdg_positioner: popup をどこに出すか (親の窓の中の四角 anchor_rect のどこに、どちら向きに)
@@ -276,10 +409,20 @@ struct Surface {
     /// attach されたバッファ (Some(0) は外す)
     pending: Option<u32>,
     pending_frames: Vec<u32>,
+    pending_feedback: Vec<u32>,
+    /// explicit sync (wp_linux_drm_syncobj_surface_v1) を使う。次の commit の acquire と release の点
+    sync: bool,
+    acquire: Option<Point>,
+    release: Option<Point>,
+    /// GPU が描き終わるのを待つ commit (前から)
+    queue: VecDeque<Commit>,
     /// 写した絵
     image: Vec<u32>,
     iw: usize,
     ih: usize,
+    /// GPU のバッファの中身。image は、CPU で写した (loaded) ときだけ
+    gpu: Option<Rc<Shown>>,
+    loaded: bool,
     xdg: Option<u32>,
     toplevel: Option<u32>,
     title: String,
@@ -357,6 +500,8 @@ struct Client {
     keyboards: Vec<u32>,
     pointers: Vec<u32>,
     text_inputs: BTreeMap<u32, TextInput>,
+    /// サーバーがつくったオブジェクトの数
+    server_ids: u32,
     dead: bool,
 }
 
@@ -391,6 +536,11 @@ struct Rect {
 impl Rect {
     fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+
+    fn and(&self, o: Rect) -> Rect {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        Rect { x, y, w: (self.x + self.w).min(o.x + o.w) - x, h: (self.y + self.h).min(o.y + o.h) - y }
     }
 }
 
@@ -482,8 +632,24 @@ struct Wm {
     /// 描きなおす行 [y0, y1)
     /// 描きなおすところ (x0, y0, x1, y1)
     dirty: Option<(i32, i32, i32, i32)>,
-    /// 次に画面を出したあと done を送る frame コールバック
+    /// 次に画面を出したあと done を送る frame コールバックと、時刻を送る wp_presentation_feedback (クライアント, surface, 番号)
     frames: Vec<(usize, u32)>,
+    feedback: Vec<(usize, u32, u32)>,
+    /// めくっているとちゅうのもの (めくり終わったら送る)
+    flying: (Vec<(usize, u32)>, Vec<(usize, u32, u32)>),
+    /// 受けられる GPU のバッファ (plane に出せる装置だけ)
+    gpu: Option<dma::Gpu>,
+    freed: Freed,
+    /// plane に出さずに、いつも CPU で写す (AIWM_COPY=1。ためすため)
+    copy: bool,
+    /// primary plane に出している窓のバッファと、次の vblank までは映っている前のもの
+    plane: Option<OnPlane>,
+    leaving: Option<Rc<Shown>>,
+    /// plane の窓に、新しい中身が来た (aiwm の絵は変わらない)
+    fresh: bool,
+    /// 前にめくり終わった時刻 (μs)。しくじったら、次にためす時刻
+    vblank: u64,
+    retry: u64,
     /// xkb のキーマップ (memfd、NUL まで) と大きさ
     keymap_fd: RawFd,
     keymap_size: u32,
@@ -528,6 +694,7 @@ fn main() {
         env.push(("XDG_DATA_DIRS".into(), "/opt/c/share:/usr/local/share:/usr/share".into()));
     }
     let (w, h) = (fb.width as i32, fb.height as i32);
+    let gpu = fb.flips().and_then(dma::Gpu::open);
     let mut wm = Wm {
         fb,
         text: text::Text::load(text::FONT).ok(),
@@ -551,6 +718,16 @@ fn main() {
         config,
         dirty: Some((0, 0, w, h)),
         frames: vec![],
+        feedback: vec![],
+        flying: Default::default(),
+        gpu,
+        freed: Default::default(),
+        copy: std::env::var_os("AIWM_COPY").is_some(),
+        plane: None,
+        leaving: None,
+        fresh: false,
+        vblank: 0,
+        retry: 0,
         keymap_fd,
         keymap_size,
         env,
@@ -574,8 +751,10 @@ fn main() {
         wm.spawn(&cmd);
     }
     wm.run();
-    wm.fb.fill(0);
-    wm.fb.present();
+    if wm.fb.flips().is_none() {
+        wm.fb.fill(0);
+        wm.fb.present();
+    }
     let _ = std::fs::remove_file(format!("{}/wayland-0", dir));
 }
 
@@ -840,9 +1019,32 @@ impl Wm {
             if let Some(fd) = self.status_fd {
                 pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
             }
+            // めくり終わったできごとと、GPU が描き終わるのを待っている commit
+            let flips = self.fb.flips().is_some();
+            let card_at = pfds.len();
+            if flips {
+                pfds.push(libc::pollfd { fd: self.fb.fd(), events: libc::POLLIN, revents: 0 });
+            }
+            let wait_at = pfds.len();
+            let mut waits = vec![];
+            for (id, c) in &self.clients {
+                for (sid, s) in &c.surfaces {
+                    if let Some(fd) = s.queue.front().and_then(|q| q.wait.as_ref()) {
+                        waits.push((*id, *sid));
+                        pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                    }
+                }
+            }
             // 描くものがあれば、前の画面から 16ms たったら描く。時計があれば 1 秒ごとに見る
             let idle = if self.config.bar.is_some() && self.status.is_empty() { 1000 } else { -1 };
-            let timeout = if self.dirty.is_some() { (16 - wl::now_ms().wrapping_sub(last_frame) as i32).clamp(0, 16) } else { idle };
+            let timeout = if flips {
+                // めくるものがあれば、その時刻まで (poll はミリ秒なので切り上げる)
+                self.flip_at().map_or(idle, |t| t.saturating_sub(now_us()).div_ceil(1000) as i32)
+            } else if self.dirty.is_some() {
+                (16 - wl::now_ms().wrapping_sub(last_frame) as i32).clamp(0, 16)
+            } else {
+                idle
+            };
             let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout) };
             if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 eprintln!("aiwm: poll: {}", std::io::Error::last_os_error());
@@ -864,11 +1066,24 @@ impl Wm {
                     }
                 }
             }
-            if pfds.get(status_at).is_some_and(|p| p.revents != 0) {
+            if self.status_fd.is_some() && pfds[status_at].revents != 0 {
                 self.read_status();
             }
+            if flips && pfds[card_at].revents & libc::POLLIN != 0 {
+                if let Some(f) = self.fb.flipped() {
+                    self.flipped(f);
+                }
+            }
+            for (i, (id, sid)) in waits.into_iter().enumerate() {
+                if pfds[wait_at + i].revents != 0 {
+                    self.drain(id, sid);
+                }
+            }
             self.tick();
-            if self.dirty.is_some() && wl::now_ms().wrapping_sub(last_frame) >= 16 {
+            if flips && self.flip_at().is_some_and(|t| t <= now_us()) {
+                self.flip();
+            }
+            if !flips && self.dirty.is_some() && wl::now_ms().wrapping_sub(last_frame) >= 16 {
                 self.render();
                 last_frame = wl::now_ms();
                 let frames = std::mem::take(&mut self.frames);
@@ -880,6 +1095,7 @@ impl Wm {
                     }
                 }
             }
+            self.release_freed();
             for (id, c) in self.clients.iter_mut() {
                 if let Err(e) = c.conn.flush() {
                     eprintln!("aiwm: client {}: write: {} (closing it)", id, e);
@@ -905,7 +1121,7 @@ impl Wm {
             objs.insert(1, Obj::Display);
             let id = self.next_client;
             self.next_client += 1;
-            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), dead: false });
+            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), server_ids: 0, dead: false });
         }
     }
 
@@ -949,6 +1165,9 @@ impl Wm {
             self.ptr_win = None;
         }
         self.frames.retain(|(c, _)| *c != id);
+        self.feedback.retain(|f| f.0 != id);
+        self.flying.0.retain(|f| f.0 != id);
+        self.flying.1.retain(|f| f.0 != id);
         if self.popups.iter().any(|p| p.client == id) {
             self.popups.retain(|p| p.client != id);
             self.mark_all();
@@ -965,6 +1184,12 @@ impl Wm {
         let serial_now = self.serial;
         // configure を送りかえす窓がある (xdg_toplevel の set_maximized など)
         let mut resend = false;
+        let offers = |name: u32| match name {
+            DMABUF => self.gpu.is_some(),
+            SYNCOBJ => self.gpu.as_ref().is_some_and(|g| g.sync),
+            PRESENTATION => self.fb.flips().is_some(),
+            _ => true,
+        };
         let c = self.clients.get_mut(&cid).unwrap();
         let Some(obj) = c.objs.get(&m.id).map(kind) else {
             // 消したばかりのものへの要求は捨てる
@@ -986,7 +1211,7 @@ impl Wm {
             }
             (K::Display, 1) => {
                 let reg = new_obj!(Obj::Registry);
-                for (name, iface, ver) in GLOBALS {
+                for (name, iface, ver) in GLOBALS.into_iter().filter(|g| offers(g.0)) {
                     c.conn.send(reg, 0, &[Arg::U(name), Arg::S(iface), Arg::U(ver)]);
                 }
             }
@@ -1005,6 +1230,9 @@ impl Wm {
                     8 => Obj::TextInputManager,
                     9 => Obj::ImManager,
                     10 => Obj::VkManager,
+                    DMABUF if offers(name) => Obj::DmabufManager,
+                    SYNCOBJ if offers(name) => Obj::SyncManager,
+                    PRESENTATION if offers(name) => Obj::Presentation,
                     _ => {
                         eprintln!("aiwm: client {}: bind of unknown global {} (closing it)", cid, name);
                         c.dead = true;
@@ -1028,16 +1256,137 @@ impl Wm {
                     4 => {
                         let (w, h) = (self.fb.width as i32, self.fb.height as i32);
                         c.conn.send(nid, 0, &[Arg::I(0), Arg::I(0), Arg::I(w * 254 / 960), Arg::I(h * 254 / 960), Arg::I(0), Arg::S("aios"), Arg::S("virtio-gpu"), Arg::I(0)]);
-                        c.conn.send(nid, 1, &[Arg::U(3), Arg::I(w), Arg::I(h), Arg::I(60000)]);
+                        c.conn.send(nid, 1, &[Arg::U(3), Arg::I(w), Arg::I(h), Arg::I(self.fb.refresh() as i32)]);
                         // scale と done は版 2 から
                         if ver >= 2 {
                             c.conn.send(nid, 3, &[Arg::I(1)]);
                             c.conn.send(nid, 2, &[]);
                         }
                     }
+                    // 版 4 からは feedback の表で、その前は modifier (版 3) か format のイベントで、受けられるものを言う
+                    DMABUF if ver < 4 => {
+                        let mut last = 0;
+                        for &(f, m) in self.gpu.iter().flat_map(|g| &g.formats) {
+                            if ver == 3 {
+                                c.conn.send(nid, 1, &[Arg::U(f), Arg::U((m >> 32) as u32), Arg::U(m as u32)]);
+                            } else if f != last {
+                                c.conn.send(nid, 0, &[Arg::U(f)]);
+                                last = f;
+                            }
+                        }
+                    }
+                    PRESENTATION => c.conn.send(nid, 0, &[Arg::U(libc::CLOCK_MONOTONIC as u32)]),
                     _ => {}
                 }
             }
+            // zwp_linux_dmabuf_v1: destroy (0)、create_params (1)、get_default_feedback (2)、get_surface_feedback (3)
+            (K::DmabufManager | K::SyncManager | K::Presentation | K::Timeline | K::DmabufFeedback | K::Params, 0) => self.destroy(cid, m.id),
+            (K::DmabufManager, 1) => {
+                new_obj!(Obj::Params(Params::default()));
+            }
+            (K::DmabufManager, 2 | 3) => {
+                let nid = new_obj!(Obj::DmabufFeedback);
+                let Some(g) = &self.gpu else { return };
+                let dev = g.dev.to_le_bytes();
+                let all: Vec<u8> = (0..g.formats.len() as u16).flat_map(|i| i.to_le_bytes()).collect();
+                // format_table (1)、main_device (2)。組は 1 つで、plane に出せるもの: tranche_target_device (4)、
+                // tranche_flags (6。1 = scanout)、tranche_formats (5)、tranche_done (3)。done (0)
+                c.conn.send(nid, 1, &[Arg::Fd(g.table.as_raw_fd()), Arg::U(g.table_len())]);
+                c.conn.send(nid, 2, &[Arg::A(&dev)]);
+                c.conn.send(nid, 4, &[Arg::A(&dev)]);
+                c.conn.send(nid, 6, &[Arg::U(1)]);
+                c.conn.send(nid, 5, &[Arg::A(&all)]);
+                c.conn.send(nid, 3, &[]);
+                c.conn.send(nid, 0, &[]);
+            }
+            // zwp_linux_buffer_params_v1: add (1)、create (2)、create_immed (3)
+            (K::Params, 1) => {
+                let fd = c.conn.take_fd();
+                let (idx, offset, stride, hi, lo) = (m.uint(), m.uint(), m.uint(), m.uint(), m.uint());
+                let Some(Obj::Params(p)) = c.objs.get_mut(&m.id) else { return };
+                let Some(fd) = fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }) else { return };
+                p.bad |= idx != 0 || p.plane.is_some();
+                p.plane = Some((fd, offset, stride, (hi as u64) << 32 | lo as u64));
+            }
+            (K::Params, op @ (2 | 3)) => {
+                let nid = if op == 3 { m.uint() } else { 0 };
+                let (w, h, format, flags) = (m.int(), m.int(), m.uint(), m.uint());
+                let Some(Obj::Params(p)) = c.objs.get_mut(&m.id) else { return };
+                let (bad, plane) = (p.bad || flags != 0 || w <= 0 || h <= 0, p.plane.take());
+                let made = match (plane, &self.gpu) {
+                    (Some((fd, offset, stride, modifier)), Some(g)) if !bad => {
+                        dma::Dma::new(g, dma::Desc { fd, w: w as u32, h: h as u32, format, modifier, offset, stride })
+                    }
+                    _ => Err(std::io::Error::other("bad params")),
+                };
+                match made {
+                    Ok(d) => {
+                        let nid = if op == 3 {
+                            nid
+                        } else {
+                            c.server_ids += 1;
+                            SERVER_IDS + c.server_ids - 1
+                        };
+                        c.objs.insert(nid, Obj::GpuBuffer(Rc::new(d)));
+                        // created (0)
+                        if op == 2 {
+                            c.conn.send(m.id, 0, &[Arg::U(nid)]);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("aiwm: client {}: cannot use the dma-buf {}x{}: {}", cid, w, h, e);
+                        // failed (1)。create_immed では、もうその wl_buffer を使うので、つづけられない
+                        c.conn.send(m.id, 1, &[]);
+                        c.dead |= op == 3;
+                    }
+                }
+            }
+            (K::DmabufManager | K::DmabufFeedback | K::Params, _) => {}
+            // wp_linux_drm_syncobj_manager_v1: destroy (0)、get_surface (1)、import_timeline (2)
+            (K::SyncManager, 1) => {
+                let (nid, sid) = (m.uint(), m.uint());
+                c.objs.insert(nid, Obj::SyncSurface(sid));
+                if let Some(s) = c.surfaces.get_mut(&sid) {
+                    s.sync = true;
+                }
+            }
+            (K::SyncManager, 2) => {
+                let nid = m.uint();
+                let fd = c.conn.take_fd().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+                match fd.zip(self.gpu.as_ref()).map(|(fd, g)| dma::Timeline::import(g, fd)) {
+                    Some(Ok(t)) => {
+                        c.objs.insert(nid, Obj::Timeline(Rc::new(t)));
+                    }
+                    e => {
+                        eprintln!("aiwm: client {}: cannot import the syncobj: {:?} (closing it)", cid, e.and_then(|e| e.err()));
+                        c.dead = true;
+                    }
+                }
+            }
+            // wp_linux_drm_syncobj_surface_v1: destroy (0)、set_acquire_point (1)、set_release_point (2)
+            (K::SyncSurface(sid), 0) => {
+                if let Some(s) = c.surfaces.get_mut(&sid) {
+                    (s.sync, s.acquire, s.release) = (false, None, None);
+                }
+                self.destroy(cid, m.id);
+            }
+            (K::SyncSurface(sid), op @ (1 | 2)) => {
+                let (tid, point) = (m.uint(), (m.uint() as u64) << 32 | m.uint() as u64);
+                let Some(Obj::Timeline(t)) = c.objs.get(&tid) else { return };
+                let point = Some((t.clone(), point));
+                if let Some(s) = c.surfaces.get_mut(&sid) {
+                    *if op == 1 { &mut s.acquire } else { &mut s.release } = point;
+                }
+            }
+            // wp_presentation: destroy (0)、feedback (1)
+            (K::Presentation, 1) => {
+                let (sid, nid) = (m.uint(), m.uint());
+                c.objs.insert(nid, Obj::PresentationFeedback);
+                if let Some(s) = c.surfaces.get_mut(&sid) {
+                    s.pending_feedback.push(nid);
+                }
+            }
+            (K::SyncManager | K::Timeline | K::SyncSurface(_) | K::Presentation | K::PresentationFeedback, _) => {}
             (K::Compositor, 0) => {
                 let sid = new_obj!(Obj::Surface);
                 c.surfaces.insert(sid, Surface::default());
@@ -1137,7 +1486,7 @@ impl Wm {
                 let size = m.int().max(0) as usize;
                 match fd.and_then(|fd| Pool::map(fd, size)) {
                     Some(p) => {
-                        c.objs.insert(nid, Obj::Pool(std::rc::Rc::new(p)));
+                        c.objs.insert(nid, Obj::Pool(Rc::new(p)));
                     }
                     None => {
                         eprintln!("aiwm: client {}: cannot map the shm pool ({} bytes) (closing it)", cid, size);
@@ -1163,7 +1512,7 @@ impl Wm {
                 let Some(Obj::Pool(p)) = c.objs.get(&m.id) else { return };
                 let fd = unsafe { libc::dup(p.fd) };
                 if let Some(np) = Pool::map(fd, size) {
-                    c.objs.insert(m.id, Obj::Pool(std::rc::Rc::new(np)));
+                    c.objs.insert(m.id, Obj::Pool(Rc::new(np)));
                 }
             }
             (K::Buffer, 0) => self.destroy(cid, m.id),
@@ -1669,7 +2018,7 @@ impl Wm {
         let c = self.clients.get_mut(&cid).unwrap();
         c.objs.remove(&id);
         c.vers.remove(&id);
-        if id < 0xff00_0000 {
+        if id < SERVER_IDS {
             c.conn.send(1, 1, &[Arg::U(id)]);
         }
     }
@@ -1677,32 +2026,78 @@ impl Wm {
     fn commit(&mut self, cid: usize, sid: u32) {
         let c = self.clients.get_mut(&cid).unwrap();
         let Some(s) = c.surfaces.get_mut(&sid) else { return };
-        for cb in s.pending_frames.drain(..) {
-            self.frames.push((cid, cb));
-        }
+        let (acquire, release) = (s.acquire.take(), s.release.take());
+        let mut q = Commit { content: None, frames: std::mem::take(&mut s.pending_frames), feedback: std::mem::take(&mut s.pending_feedback), wait: None };
         if let Some(bid) = s.pending.take() {
-            if bid == 0 {
-                s.image.clear();
-                s.iw = 0;
-                s.ih = 0;
-            } else if let Some(Obj::Buffer(b)) = c.objs.get(&bid) {
-                {
-                    let p = &b.pool;
-                    if b.offset + b.stride * (b.h - 1) + b.w * 4 <= p.size {
-                        s.image.resize(b.w * b.h, 0);
-                        for y in 0..b.h {
-                            let src = unsafe { std::slice::from_raw_parts(p.ptr.add(b.offset + y * b.stride) as *const u32, b.w) };
-                            s.image[y * b.w..(y + 1) * b.w].copy_from_slice(src);
-                        }
-                        s.opaque = b.format != 0;
-                        if s.opaque {
-                            s.image.iter_mut().for_each(|p| *p |= 0xff00_0000);
-                        }
-                        s.iw = b.w;
-                        s.ih = b.h;
+            q.content = match c.objs.get(&bid) {
+                Some(Obj::Buffer(b)) => Some(Content::Shm(bid, b.clone())),
+                Some(Obj::GpuBuffer(d)) => {
+                    if s.sync && (acquire.is_none() || release.is_none()) {
+                        eprintln!("aiwm: client {}: a buffer without its acquire or release point (closing it)", cid);
+                        c.dead = true;
+                        return;
                     }
+                    q.wait = match &acquire {
+                        Some((t, p)) => t.wait(*p),
+                        // implicit sync: dma-buf は、描き終わると読める
+                        None => Some(&d.d.fd).filter(|fd| !readable(fd.as_raw_fd())).and_then(|fd| fd.try_clone().ok()),
+                    };
+                    Some(Content::Gpu(Rc::new(Shown { dma: d.clone(), release, from: (cid, bid), freed: self.freed.clone() })))
                 }
-                c.conn.send(bid, 0, &[]);
+                _ => Some(Content::Empty),
+            };
+        }
+        s.queue.push_back(q);
+        self.drain(cid, sid);
+    }
+
+    /// GPU が描き終わった commit を、前から順に中身にする
+    fn drain(&mut self, cid: usize, sid: u32) {
+        loop {
+            let Some(s) = self.clients.get_mut(&cid).and_then(|c| c.surfaces.get_mut(&sid)) else { return };
+            if s.queue.front().is_none_or(|q| q.wait.as_ref().is_some_and(|fd| !readable(fd.as_raw_fd()))) {
+                return;
+            }
+            let q = s.queue.pop_front().unwrap();
+            self.apply(cid, sid, q);
+        }
+    }
+
+    fn apply(&mut self, cid: usize, sid: u32, q: Commit) {
+        let c = self.clients.get_mut(&cid).unwrap();
+        let Some(s) = c.surfaces.get_mut(&sid) else { return };
+        self.frames.extend(q.frames.into_iter().map(|cb| (cid, cb)));
+        // まだ出していない前の中身は、もう出ない: discarded (2)
+        if q.content.is_some() {
+            for f in self.feedback.extract_if(.., |f| f.0 == cid && f.1 == sid) {
+                c.conn.send(f.2, 2, &[]);
+                c.conn.send(1, 1, &[Arg::U(f.2)]);
+                c.objs.remove(&f.2);
+            }
+        }
+        self.feedback.extend(q.feedback.into_iter().map(|f| (cid, sid, f)));
+        // plane の窓の中身だけが変わるか (枠や、ほかの絵はそのまま)
+        let mut same = self.plane.as_ref().is_some_and(|p| (p.client, p.surface) == (cid, sid));
+        match q.content {
+            None => {}
+            Some(Content::Empty) => {
+                s.image.clear();
+                (s.iw, s.ih, s.gpu, same) = (0, 0, None, false);
+            }
+            Some(Content::Shm(bid, b)) => {
+                if b.copy(&mut s.image) {
+                    (s.iw, s.ih, s.opaque, s.gpu, same) = (b.w, b.h, b.format != 0, None, false);
+                }
+                // 待っているあいだに消されていなければ
+                if matches!(c.objs.get(&bid), Some(Obj::Buffer(_))) {
+                    c.conn.send(bid, 0, &[]);
+                }
+            }
+            Some(Content::Gpu(g)) => {
+                let (w, h) = (g.dma.d.w as usize, g.dma.d.h as usize);
+                same &= (s.iw, s.ih) == (w, h) && g.dma.opaque && s.gpu.is_some();
+                (s.iw, s.ih, s.opaque, s.loaded) = (w, h, g.dma.opaque, false);
+                s.gpu = Some(g);
             }
         }
         if s.im_popup {
@@ -1748,7 +2143,9 @@ impl Wm {
                 self.relayout();
                 self.place_float(w);
             }
-            if self.is_float(w) {
+            if same {
+                self.fresh = true;
+            } else if self.is_float(w) {
                 // 浮いた窓は大きさが変わるかもしれない (前の大きさのところも描きなおす)
                 self.mark_all();
             } else {
@@ -2503,7 +2900,160 @@ impl Wm {
     // ---- 描く ----
 
     fn render(&mut self) {
-        let Some((x0, y0, x1, y1)) = self.dirty.take() else { return };
+        if let Some((x0, y0, x1, y1)) = self.draw(None) {
+            self.fb.present_rect(x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        }
+    }
+
+    /// 次にめくる時刻 (μs。すぐなら 0)。めくるものがないか、まだめくっているとちゅうなら None
+    fn flip_at(&self) -> Option<u64> {
+        let d = self.fb.flips()?;
+        if d.busy() || !(self.dirty.is_some() || self.fresh || d.cursor_moved()) {
+            return None;
+        }
+        // plane の窓が動いているときに、aiwm の絵やカーソルだけ先にめくると、窓の次の絵がその次の vblank になってしまう。
+        // 窓の絵が来るのを、vblank のあいだの 3/5 まで待つ
+        let wait = if self.plane.is_some() && !self.fresh { self.vblank + 600_000_000 / self.fb.refresh().max(1) as u64 } else { 0 };
+        Some(wait.max(self.retry))
+    }
+
+    /// めくる (flips() の装置): 窓の GPU のバッファを 1 つ plane に決め、のこりを描いて、いっしょに次の vblank で出す
+    fn flip(&mut self) {
+        let next = self.pick();
+        let place = |p: &Option<OnPlane>| p.as_ref().map(|p| p.place());
+        if place(&next) != place(&self.plane) {
+            for (x, y, w, h) in [&next, &self.plane].into_iter().flatten().map(|p| p.at.dst).collect::<Vec<_>>() {
+                self.mark_rect(Rect { x, y, w: w as i32, h: h as i32 });
+            }
+        }
+        let hole = next.as_ref().map(|p| (p.client, p.surface));
+        let dirty = self.draw(hole);
+        match self.fb.flip(dirty, next.as_ref().map(|p| p.at)) {
+            Ok(()) => {
+                self.leaving = std::mem::replace(&mut self.plane, next).map(|p| p.shown);
+                self.fresh = false;
+                self.flying = (std::mem::take(&mut self.frames), std::mem::take(&mut self.feedback));
+            }
+            Err(e) => {
+                self.mark_all();
+                match next {
+                    // この形は plane に出せない: CPU で写す
+                    Some(p) => {
+                        eprintln!("aiwm: client {}: {}x{} on the plane: {} (copying it)", p.client, p.at.dst.2, p.at.dst.3, e);
+                        p.shown.dma.refused.set(true);
+                    }
+                    None => {
+                        eprintln!("aiwm: flip: {}", e);
+                        self.retry = now_us() + 100_000;
+                    }
+                }
+            }
+        }
+    }
+
+    /// めくり終わった: 前のバッファを返し、frame コールバックと wp_presentation_feedback に時刻を送る
+    fn flipped(&mut self, f: drm::Flipped) {
+        self.vblank = f.us;
+        self.leaving = None;
+        let (frames, feedback) = std::mem::take(&mut self.flying);
+        for (cid, cb) in frames {
+            let Some(c) = self.clients.get_mut(&cid) else { continue };
+            c.conn.send(cb, 0, &[Arg::U((f.us / 1000) as u32)]);
+            c.conn.send(1, 1, &[Arg::U(cb)]);
+            c.objs.remove(&cb);
+        }
+        for (cid, sid, id) in feedback {
+            let Some(c) = self.clients.get_mut(&cid) else { continue };
+            // sync_output (0)、presented (1: 秒、ナノ秒、次の vblank まで、vblank の番号、どう出したか)
+            let outs: Vec<u32> = c.objs.iter().filter(|o| matches!(o.1, Obj::Output)).map(|o| *o.0).collect();
+            for o in outs {
+                c.conn.send(id, 0, &[Arg::O(o)]);
+            }
+            let s = f.us / 1_000_000;
+            // vsync、hw_clock、hw_completion。写さずに出したら zero_copy も
+            let copied = self.plane.as_ref().is_none_or(|p| (p.client, p.surface) != (cid, sid));
+            let period = 1_000_000_000_000 / self.fb.refresh().max(1) as u64;
+            let v = [(s >> 32) as u32, s as u32, (f.us % 1_000_000 * 1000) as u32, period as u32, 0, f.seq, if copied { 7 } else { 15 }];
+            c.conn.send(id, 1, &v.map(Arg::U));
+            c.conn.send(1, 1, &[Arg::U(id)]);
+            c.objs.remove(&id);
+        }
+    }
+
+    /// だれも使わなくなった GPU のバッファ (explicit sync でないもの) に wl_buffer.release
+    fn release_freed(&mut self) {
+        for (cid, bid, d) in self.freed.take() {
+            if let Some(c) = self.clients.get_mut(&cid)
+                && matches!(c.objs.get(&bid), Some(Obj::GpuBuffer(b)) if std::ptr::eq(Rc::as_ptr(b), d.as_ptr()))
+            {
+                c.conn.send(bid, 0, &[]);
+            }
+        }
+    }
+
+    /// 見えている surface: (クライアント, surface, 見えているところ, surface の左上)
+    fn visible(&self) -> Vec<(usize, u32, Rect, (i32, i32))> {
+        let screen = Rect { x: 0, y: 0, w: self.width(), h: self.height() };
+        let mut out = vec![];
+        let mut tree = |w: Win, (ox, oy): (i32, i32), clip: Rect| {
+            let Some(c) = self.clients.get(&w.client) else { return };
+            let mut todo = vec![(w.surface, ox, oy, 0)];
+            while let Some((sid, x, y, depth)) = todo.pop() {
+                let Some(s) = c.surfaces.get(&sid) else { continue };
+                let r = clip.and(Rect { x, y, w: s.iw as i32, h: s.ih as i32 });
+                if r.w > 0 && r.h > 0 {
+                    out.push((w.client, sid, r, (x, y)));
+                }
+                for k in s.stack.iter().filter(|k| **k != sid && depth < 8) {
+                    if let Some(ks) = c.surfaces.get(k) {
+                        todo.push((*k, x + ks.pos.0, y + ks.pos.1, depth + 1));
+                    }
+                }
+            }
+        };
+        let ws = self.spaces.get(&self.cur);
+        for w in ws.into_iter().flat_map(|ws| ws.wins.iter().chain(&ws.floats)).copied() {
+            let Some(r) = self.rect_of(w) else { continue };
+            let ((gx, gy), (gw, gh)) = (self.geom_off(w), self.float_size(w));
+            tree(w, (r.x - gx, r.y - gy), screen.and(Rect { x: r.x, y: r.y, w: r.w.min(gw), h: r.h.min(gh) }));
+        }
+        for &w in &self.popups {
+            if let Some(o) = self.surface_origin(w) {
+                tree(w, o, screen);
+            }
+        }
+        out
+    }
+
+    /// plane に出す窓のバッファ: 見えている、透けない GPU のバッファのうち、いちばん大きいもの。のこりは CPU で写しておく
+    fn pick(&mut self) -> Option<OnPlane> {
+        self.gpu.as_ref()?;
+        let seen: Vec<_> = self.visible().into_iter().filter_map(|(c, sid, r, o)| Some((c, sid, r, o, self.clients[&c].surfaces[&sid].gpu.clone()?))).collect();
+        let best = seen.iter().filter(|v| v.4.dma.opaque && !v.4.dma.refused.get() && !self.copy).max_by_key(|v| v.2.w * v.2.h);
+        let next = best.map(|(c, sid, r, o, g)| OnPlane {
+            client: *c,
+            surface: *sid,
+            shown: g.clone(),
+            at: drm::Layer { fb: g.dma.fb, src: ((r.x - o.0) as u32, (r.y - o.1) as u32), dst: (r.x, r.y, r.w as u32, r.h as u32) },
+        });
+        for (cid, sid, _, _, g) in seen {
+            if next.as_ref().is_some_and(|n| (n.client, n.surface) == (cid, sid)) {
+                continue;
+            }
+            let s = self.clients.get_mut(&cid).unwrap().surfaces.get_mut(&sid).unwrap();
+            if !s.loaded && !g.dma.read(&mut s.image) {
+                eprintln!("aiwm: client {}: cannot read the dma-buf", cid);
+                s.image.clear();
+            }
+            s.loaded = true;
+        }
+        next
+    }
+
+    /// 変わったところを描く。hole は plane に出す surface (そこは透明にあける)。描いた四角を返す
+    fn draw(&mut self, hole: Option<(usize, u32)>) -> Option<drm::Area> {
+        let (x0, y0, x1, y1) = self.dirty.take()?;
+        let hole = |c: usize| hole.filter(|h| h.0 == c).map(|h| h.1);
         let stride = self.fb.stride;
         let bg = self.config.bg;
         // 変わった四角の外は描かない (文字やカーソルの blend も、fill_rect も、窓の絵も)
@@ -2516,7 +3066,7 @@ impl Wm {
         {
             let px = self.fb.pixels();
             for y in y0..y1 {
-                px[y as usize * stride + x0 as usize..y as usize * stride + x1 as usize].fill(bg);
+                px[y as usize * stride + x0 as usize..y as usize * stride + x1 as usize].fill(bg | OPAQUE);
             }
         }
         let (wins, layout, full) = match self.spaces.get(&self.cur) {
@@ -2548,7 +3098,7 @@ impl Wm {
             };
             let clip = cut(Rect { x: r.x, y: r.y.max(y0), w: r.w.min(gw), h: (r.y + r.h.min(gh)).min(y1) - r.y.max(y0) });
             let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
-            draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, 0);
+            draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, hole(w.client), 0);
         }
         // 浮いた窓 (下から)。枠をつけて、窓の形で切る
         let floats = self.spaces.get(&self.cur).map_or(vec![], |ws| ws.floats.clone());
@@ -2566,7 +3116,7 @@ impl Wm {
                 continue;
             }
             let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
-            draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, 0);
+            draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, hole(w.client), 0);
         }
         if full.is_none() {
             self.draw_bar(y0, y1);
@@ -2577,21 +3127,21 @@ impl Wm {
             let Some(c) = self.clients.get(&w.client) else { continue };
             let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
             let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
-            draw_tree(px, stride, c, w.surface, ox, oy, clip, 0);
+            draw_tree(px, stride, c, w.surface, ox, oy, clip, hole(w.client), 0);
         }
         // 入力メソッドの候補の窓は、そのまた上に
         if let Some((ic, sid, x, y, _)) = self.im_popup_place() {
             if let Some(c) = self.clients.get(&ic) {
                 let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
                 let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
-                draw_tree(px, stride, c, sid, x, y, clip, 0);
+                draw_tree(px, stride, c, sid, x, y, clip, hole(ic), 0);
             }
         }
         if self.ptr_shown && !self.fb.hw_cursor() {
             self.draw_cursor(y0, y1);
         }
-        self.fb.present_rect(x0 as usize, y0 as usize, x1 as usize, y1 as usize);
         self.fb.clip = (0, 0, self.width(), self.height());
+        Some((x0, y0, x1, y1))
     }
 
     /// 窓の絵の中で、窓が始まるところ (set_window_geometry の x, y)。ポインタの場所をずらすのに使う
@@ -2746,7 +3296,7 @@ impl Wm {
         }
         let px = self.fb.pixels();
         for y in r.y.max(y0).max(0)..(r.y + r.h).min(y1).min(sh) {
-            px[y as usize * stride + x0 as usize..y as usize * stride + x1 as usize].fill(rgb);
+            px[y as usize * stride + x0 as usize..y as usize * stride + x1 as usize].fill(rgb | OPAQUE);
         }
     }
 
@@ -2790,11 +3340,10 @@ impl Wm {
     }
 }
 
-/// 時計の文字 (年-月-日 時:分)
 /// surface とその子の窓を、下から順に (ox, oy) を左上にして描く。clip の外は描かない。
-/// 透明 (アルファ 0) のところは描かず、半透明は重ねる (premultiplied)
+/// 透明 (アルファ 0) のところは描かず、半透明は重ねる (premultiplied)。hole の surface のところは透明にあける (plane に出す)
 #[allow(clippy::too_many_arguments)]
-fn draw_tree(px: &mut [u32], stride: usize, c: &Client, sid: u32, ox: i32, oy: i32, clip: Rect, depth: u32) {
+fn draw_tree(px: &mut [u32], stride: usize, c: &Client, sid: u32, ox: i32, oy: i32, clip: Rect, hole: Option<u32>, depth: u32) {
     let Some(s) = c.surfaces.get(&sid) else { return };
     let own = [sid];
     let order: &[u32] = if s.stack.is_empty() { &own } else { &s.stack };
@@ -2802,7 +3351,7 @@ fn draw_tree(px: &mut [u32], stride: usize, c: &Client, sid: u32, ox: i32, oy: i
         if k != sid {
             if depth < 8 {
                 if let Some(ks) = c.surfaces.get(&k) {
-                    draw_tree(px, stride, c, k, ox + ks.pos.0, oy + ks.pos.1, clip, depth + 1);
+                    draw_tree(px, stride, c, k, ox + ks.pos.0, oy + ks.pos.1, clip, hole, depth + 1);
                 }
             }
             continue;
@@ -2812,10 +3361,15 @@ fn draw_tree(px: &mut [u32], stride: usize, c: &Client, sid: u32, ox: i32, oy: i
         let x1 = (ox + iw).min(clip.x + clip.w);
         let ya = oy.max(clip.y);
         let yb = (oy + ih).min(clip.y + clip.h);
-        if x0 >= x1 || ya >= yb {
+        let open = hole == Some(sid);
+        if x0 >= x1 || ya >= yb || (!open && s.image.len() < s.iw * s.ih) {
             continue;
         }
         for y in ya..yb {
+            if open {
+                px[y as usize * stride + x0 as usize..][..(x1 - x0) as usize].fill(0);
+                continue;
+            }
             let src = &s.image[((y - oy) as usize) * s.iw + (x0 - ox) as usize..][..(x1 - x0) as usize];
             let dst = &mut px[y as usize * stride + x0 as usize..][..(x1 - x0) as usize];
             if s.opaque {
@@ -2829,13 +3383,27 @@ fn draw_tree(px: &mut [u32], stride: usize, c: &Client, sid: u32, ox: i32, oy: i
                 } else if a != 0 {
                     let inv = 255 - a;
                     let ch = |sh: u32| (((p >> sh) & 255) + (((*d >> sh) & 255) * inv) / 255).min(255) << sh;
-                    *d = ch(16) | ch(8) | ch(0);
+                    *d = ch(24) | ch(16) | ch(8) | ch(0);
                 }
             }
         }
     }
 }
 
+/// いまの時刻 (CLOCK_MONOTONIC の μs)
+fn now_us() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+}
+
+/// fd が、もう読めるか
+fn readable(fd: RawFd) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    unsafe { libc::poll(&mut p, 1, 0) > 0 }
+}
+
+/// 時計の文字 (年-月-日 時:分)
 fn clock() -> String {
     let t = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

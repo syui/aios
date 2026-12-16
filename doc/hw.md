@@ -371,15 +371,27 @@ llvmpipe と lavapipe で CPU で描く。のこり (Vulkan の venus など) �
 - PRIME: BO と dma-buf の fd を行き来する (Mesa の GBM は PRIME がないと virgl でも dumb で作ってしまう)
 - syncobj (syncobj.rs: Linux の drm_syncobj.c): fence を入れる箱 (2 値と timeline) で、Vulkan と explicit sync の
   compositor が使う。CREATE、FD との出し入れ、WAIT と TIMELINE_WAIT、SIGNAL、QUERY、TRANSFER、EVENTFD、EXECBUFFER の in と
-  out。fence はみな終わっているので、待つのは fence が入るまでだけ。timeline の細かな答え (dma_fence_chain、stub、fence の
+  out。virtio-gpu の fence はみな終わっているので、待つのは fence が入るまでだけ (NVIDIA のはあとで終わる)。timeline の細かな答え (dma_fence_chain、stub、fence の
   名前) も Linux と同じになるようにした
 
 ### aiwm を DRM の上で
 
-aiwm (desktop/src/lib/fb.rs) は、/dev/dri/card0 が開けて master になれれば DRM の KMS で描く (`aiwm: 1280x800 (drm)`)。
-PREFERRED のモードの dumb の BO を primary plane に MODE_ATOMIC で映し、描いたところは DIRTYFB。カーソルは cursor plane に
+aiwm (desktop/src/lib/fb.rs、drm.rs、dma.rs) は、/dev/dri/card0 が開けて master になれれば DRM の KMS で描く。映しかたは、
+装置が言うこと (DUMB_PREFER_SHADOW) で 2 つ。
+
+virtio-gpu (`aiwm: 1280x800 (drm)`): PREFERRED のモードの dumb の BO を primary plane に MODE_ATOMIC で映し、描いたところは DIRTYFB。カーソルは cursor plane に
 置き、ポインタが動けば位置だけの atomic なので、下の窓を描きなおさない。card0 がない、atomic がない、master になれない
 ときは /dev/fb0 で描く (AIWM_FBDEV=1 でもそう)。QEMU の screendump には cursor plane は写らない (Linux でも同じ)。
+
+NVIDIA の GPU (`aiwm: 1920x1080 (drm, flip, client buffers on a plane)`): CPU のメモリの写しに描き、変わったところだけを
+2 まいの dumb に交互に写して、page flip で替える。Vulkan や EGL の窓は写さない:
+
+- `zwp_linux_dmabuf_v1` で受けたバッファを framebuffer にして、見えている中でいちばん大きい透けない窓を primary plane に
+  そのまま出す。aiwm の絵 (枠、バー、ほかの窓) は上の overlay plane で、その窓のところを透明にあける
+- 描き終わりは `wp_linux_drm_syncobj_manager_v1` (explicit sync) で: commit は acquire の点を eventfd で待ってから中身になり、
+  plane から外れたら release の点を進める。`wp_presentation` は flip のできごとの時刻を返す
+- ほかの GPU の窓は CPU で写して重ねる (NVIDIA の block linear を、ふつうの行のならびにもどす)。GPU のメモリを CPU で読むのは
+  遅く、1920x1080 で 15〜30 fps。`AIWM_COPY=1` なら plane を使わず、いつもこちら
 
 ### 動かしかたとくらべかた
 
