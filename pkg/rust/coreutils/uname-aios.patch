@@ -1,0 +1,17 @@
+diff --git a/src/uu/uname/src/uname.rs b/src/uu/uname/src/uname.rs
+index 9e5cc16..4ebf766 100644
+--- a/src/uu/uname/src/uname.rs
++++ b/src/uu/uname/src/uname.rs
+@@ -112,7 +112,11 @@ impl UNameOutput {
+         let machine =
+             (opts.machine || opts.all || opts.all_labeled).then(|| uname.machine().to_owned());
+ 
+-        let os = (opts.os || opts.all || opts.all_labeled).then(|| uname.osname().to_owned());
++        // platform-info knows the OS only at build time ("Linux" for musl). On aios the kernel says it is aios
++        let os = (opts.os || opts.all || opts.all_labeled).then(|| match uname.sysname() {
++            name if name == "aios" => name.to_owned(),
++            _ => uname.osname().to_owned(),
++        });
+ 
+         // This option is unsupported on modern Linux systems
+         // See: https://lists.gnu.org/archive/html/bug-coreutils/2005-09/msg00063.html

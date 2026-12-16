@@ -1,7 +1,7 @@
 // uname の形 (/proc/sys/kernel/uname: aios か linux) の切りかえ。aios の中で動かす (aarch64-linux-gnu-gcc -O2 -static
 // -o uname test/uname.c)。Linux にはこの値がないので、何もしないで通る
-//   はじめの形は aios (sysname aios)。子が UTS を分けて (root でなければユーザーの namespace も) linux にすると、子の
-//   uname は sysname Linux、release は 7.4.0-aios-...、/proc/sys/kernel/ostype と osrelease、/proc/version もそれ。
+//   はじめの形は aios (sysname aios、version にカーネルの名前の aikernel)。子が UTS を分けて (root でなければユーザーの
+//   namespace も) linux にすると、子の uname は sysname Linux、release は 7.4.0-aios-...、/proc/sys/kernel/ostype と osrelease、/proc/version もそれ。
 //   子の子 (fork と、UTS を分けたもの) は受けつぐ。知らない値は EINVAL。親は aios のまま
 // 1 行に ok NAME か FAIL NAME、おしまいに uname: N failed
 #define _GNU_SOURCE
@@ -75,6 +75,7 @@ int main(void) {
   struct utsname u;
   uname(&u);
   CHECK("default-aios", !strcmp(mode, "aios") && !strcmp(u.sysname, "aios"));
+  CHECK("version-aikernel", !strcmp(u.version, "#1 aikernel"));
   int p[2];
   if (pipe(p) < 0) return 1;
   pid_t pid = fork();

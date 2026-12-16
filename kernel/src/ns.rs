@@ -454,11 +454,11 @@ pub fn release() -> alloc::string::String {
     }
 }
 
-/// uname の version
+/// uname の version。ここにカーネルの名前を出す (sysname は OS の名前の aios)
 pub fn version() -> &'static str {
     match uname() {
-        Uname::Aios => "#1 aios",
-        Uname::Linux => "#1 SMP aios",
+        Uname::Aios => "#1 aikernel",
+        Uname::Linux => "#1 SMP aikernel",
     }
 }
 

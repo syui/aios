@@ -1,14 +1,23 @@
 # aios (aarch64) 用。Arch なら: CARCH=aarch64 makepkg (ほかでは bin/mkpkg.sh pkg/rust/coreutils)
 pkgname=coreutils
 pkgver=0.13.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Cross-platform Rust rewrite of the GNU coreutils (uutils)'
 arch=('aarch64')
 url='https://github.com/uutils/coreutils'
 license=('MIT')
 makedepends=('git' 'rustup' 'aarch64-linux-gnu-gcc')
-source=("git+https://github.com/uutils/coreutils#tag=$pkgver")
-sha256sums=('SKIP')
+# uname-aios.patch: uname -o (と -a のおしり) は、aios の上なら aios (元は作ったときの OS の名前だけを出し、musl なら Linux)
+source=("git+https://github.com/uutils/coreutils#tag=$pkgver"
+        uname-aios.patch)
+sha256sums=('SKIP'
+            '5560ee521dd86e215a2ef99403e0b6fe0d6244d298f299cac6ecd16fdb05b120')
+
+prepare() {
+  cd coreutils
+  git checkout -- .
+  patch -p1 < "$srcdir/uname-aios.patch"
+}
 
 build() {
   . "$startdir/../cross.sh"
