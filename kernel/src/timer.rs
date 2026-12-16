@@ -264,8 +264,13 @@ pub fn ticks_after(ns: u64) -> u64 {
     uptime_ns().saturating_add(ns).div_ceil(1_000_000_000 / HZ)
 }
 
+/// cpu0 を見張る間 (Linux の softlockup の sample_period: 2 * watchdog_thresh / 5)
+const WATCH_SECS: u64 = 4;
+
 /// 仕事がなくて眠る CPU (cpu0 以外) はタイマを止める (起こすのは IPI。時刻や期限は cpu0 が見る)。
-/// 眠っている CPU が 1 秒に 100 回起きると、QEMU (TCG / HVF) の中で取りあいになって遅くなる
+/// 眠っている CPU が 1 秒に 100 回起きると、QEMU (TCG / HVF) の中で取りあいになって遅くなる。
+/// cpu1 だけは WATCH_SECS おきに起きる: cpu0 が大きなロックをはなさないまま止まり、ほかがみな眠っていると、ロックを
+/// 待つものがなく、だれも気づかない (lastwords.rs の Watch は、ロックを待つものが見る)
 pub fn idle(on: bool) {
     if crate::smp::id() == 0 {
         return;
@@ -280,7 +285,11 @@ pub fn idle(on: bool) {
             timer_arm(h);
             return;
         }
-        timer_off();
+        if cpu == 1 {
+            timer_arm(counter() + WATCH_SECS * freq());
+        } else {
+            timer_off();
+        }
     } else {
         rearm();
     }

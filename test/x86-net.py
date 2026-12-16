@@ -28,7 +28,8 @@ mount -t proc proc /proc; mount -t sysfs sys /sys
 die=$(sed -n 's/.*aios-die=\([a-z]*\).*/\1/p' /proc/cmdline)
 i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.2; done
 [ "$die" = panic ] && echo "panic last words" > /proc/ai/ctl
-[ "$die" = lockup ] && echo lockup > /proc/ai/ctl
+# 時計を進める cpu0 で: ほかの CPU はみな休んでいて、ロックを待つものがいない
+[ "$die" = lockup ] && { taskset 1 sh -c 'echo lockup > /proc/ai/ctl' || echo lockup > /proc/ai/ctl; }
 dd if=/dev/urandom of=/www/big bs=1k count=1024 2>/dev/null
 httpd -p 80 -h /www
 for f in far lossy; do echo "$f: $(wget -q -O - http://10.0.9.1/$f | md5sum)"; done
@@ -400,7 +401,9 @@ def main():
     w, secs = die(elf, img, "lockup", "softlockup_panic=1")
     check("a CPU that never lets go of the lock is found", "soft lockup at rip=0x" in w and "Comm: " in w and w.count("backtrace: 0x") and secs < 100, (w[-900:], secs))
     if bad:
-        print("\n".join("   | " + l for l in text().split("\n")[-30:]))
+        for f in ("serial", "panic", "lockup"):
+            print("   %s.log:" % f)
+            print("\n".join("   | " + l for l in open(os.path.join(out, f + ".log"), errors="replace").read().split("\n")[-30:]))
     print("x86-net: %d failed" % bad)
     return min(bad, 125)
 
