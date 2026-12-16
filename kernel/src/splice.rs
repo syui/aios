@@ -778,7 +778,7 @@ fn fast_splice(me: &proc::Proc, fd_in: u64, off_in: usize, fd_out: u64, off_out:
                 }
             }
             let mut woke = false;
-            let n = crate::vm::with_cached(ino.id(), off, len, |parts| {
+            let n = crate::vm::with_cached(me.pt(), ino.id(), off, len, |parts, user| {
                 let total: usize = parts.iter().map(|x| x.len()).sum();
                 let mut pp = p.borrow_mut();
                 // ファイルのページのかけらごとに箱ひとつ (Linux の splice と同じ)。全部入るときだけ。箱にはそのときの
@@ -787,7 +787,7 @@ fn fast_splice(me: &proc::Proc, fd_in: u64, off_in: usize, fd_out: u64, off_out:
                 if pp.readers == 0 || pp.fasync || pp.splice_room(off as u64, total) < total {
                     return false;
                 }
-                if off_in != 0 && !me.pt().copy_out_nofault(off_in, &((off + total) as i64).to_le_bytes()) {
+                if off_in != 0 && !user.copy_out(off_in, &((off + total) as i64).to_le_bytes()) {
                     return false;
                 }
                 let mut pos = off;

@@ -439,6 +439,9 @@ e2fsck -fy: 12 回ともこわれない)。1 秒に 50 回書けるディスク�
   fwriter を見て、書き手が終わるのを待つ (vm::wait_writer。書き手は割り込みを止めて走り、眠らず、大きなロックを取らない)
 - ロックなしで読む人 (read_enter: fast_fault、copy_in / copy_out_nofault、fast_mremap_fail など) は、fwriter が立って
   いれば待つ。書き手は、もう入っている人が出るのを待つ
+- ページキャッシュの表のロック (PRIV) は、この門の内側で取る。PRIV を持って門に入ってはいけない: 門の中の fast_fault が PRIV を
+  待ち、書き手がその人の出るのを待ち、PRIV を持つ人がその書き手を待って、輪になる (read_fast と splice の with_cached が
+  そうなっていて、機械ぜんぶが止まった)。門に入りなおしもしない (vm::PageTable::reading が返すもので読み書きする)。test/mmrace.c
 
 これでこの表をたどる人はほかにいないので、PTE と TLB を消せばページもテーブルもすぐに返せる (unmap_fast_inner、
 map_free)。大きなロックの側が表を変えている (mutating) あいだは、fast_fault と write_enter は 1 度だけ待ってからやりな

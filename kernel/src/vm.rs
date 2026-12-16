@@ -1078,9 +1078,12 @@ pub fn cached_size(id: (usize, u64)) -> Option<u64> {
 
 /// 大きなロックなしで、ページキャッシュから読む (syscall::fast の read)。ファイル id の off から len バイトの
 /// ページが全部表にあり、ユーザーのページも写っているときだけ Some(読んだ数)。表にあるページはいまの中身で
-/// (書けばその場で書きかわる (file_written) か捨てる (file_changed))、記録した大きさもいまの大きさ
+/// (書けばその場で書きかわる (file_written) か捨てる (file_changed))、記録した大きさもいまの大きさ。
+/// ページ表の門 (reading) は、表のロックより先に入る: フォルト (fast_fault) は門の中で表のロックを取る。表のロックを持って
+/// 門で待つと、門の中の人が出るのを待つ書き手 (write_enter) と 3 人で輪になり、みな止まった
 // [lockless]
 pub fn read_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: usize) -> Option<usize> {
+    let r = pt.reading();
     let c = PRIV.lock();
     let size = c.vers.get(&id)?.1 as usize;
     if off >= size {
@@ -1094,7 +1097,7 @@ pub fn read_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: u
         let k = (PGSIZE - po).min(n - done);
         let p = c.pages.get(&(id.0, id.1, pos / PGSIZE))?;
         let src = unsafe { core::slice::from_raw_parts(p.page.add(po), k) };
-        if !pt.copy_out_nofault(va + done, src) {
+        if !r.copy_out(va + done, src) {
             return None;
         }
         done += k;
@@ -1104,9 +1107,11 @@ pub fn read_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: u
 
 /// 大きなロックなしで、ページキャッシュの off から len バイト (ファイルの終わりまで) を f に渡す
 /// (syscall::fast の splice: ファイル → パイプ)。ページが全部表にあるときだけ、表のロックを持ったまま
-/// f(ページの切れはしの並び) を呼ぶ。f が false なら None。ファイルの終わりより先なら Some(0)
+/// f(ページの切れはしの並び、ユーザーのメモリに書くもの) を呼ぶ。f が false なら None。ファイルの終わりより先なら Some(0)。
+/// f の中で、ページ表の門に入りなおしてはいけない (read_fast と同じ)
 // [lockless]
-pub fn with_cached(id: (usize, u64), off: usize, len: usize, f: impl FnOnce(&[&[u8]]) -> bool) -> Option<usize> {
+pub fn with_cached(pt: &PageTable, id: (usize, u64), off: usize, len: usize, f: impl FnOnce(&[&[u8]], &Reading) -> bool) -> Option<usize> {
+    let r = pt.reading();
     let c = PRIV.lock();
     let size = c.vers.get(&id)?.1 as usize;
     if off >= size {
@@ -1123,7 +1128,7 @@ pub fn with_cached(id: (usize, u64), off: usize, len: usize, f: impl FnOnce(&[&[
         parts.push(unsafe { core::slice::from_raw_parts(p.page.add(po), k) });
         done += k;
     }
-    if f(&parts) { Some(n) } else { None }
+    if f(&parts, &r) { Some(n) } else { None }
 }
 
 /// 表にある、版が ver のページ (参照をひとつ足して)。exec (実行できるように写す) なら命令キャッシュもあわせて。
@@ -1644,6 +1649,24 @@ fn alloc_charged_fast() -> Option<*mut u8> {
 pub struct Prefork {
     pt: PageTable,
     areas: Vec<(usize, usize, u8, bool)>,
+}
+
+/// ページ表を大きなロックなしで読んでいるしるし (PageTable::reading)
+pub struct Reading<'a>(&'a PageTable);
+
+impl Reading<'_> {
+    /// もう写っていて書けるページにだけ書く (PageTable::copy_out_nofault)
+    // [lockless]
+    pub fn copy_out(&self, dst: usize, src: &[u8]) -> bool {
+        self.0.copy_out_entered(dst, src)
+    }
+}
+
+impl Drop for Reading<'_> {
+    // [lockless]
+    fn drop(&mut self) {
+        self.0.fast_users.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// ルートは kalloc したページ (カーネル仮想アドレス)
@@ -3883,11 +3906,24 @@ impl PageTable {
         Some(())
     }
 
+    /// この表を読む門 (read_enter) に入る。落とすと出る。持ったまま、もう 1 度入ってはいけない (書き手が待っていれば、
+    /// 2 度目はその書き手を待ち、書き手は 1 度目が出るのを待つ)
+    // [lockless]
+    pub fn reading(&self) -> Reading<'_> {
+        self.read_enter();
+        Reading(self)
+    }
+
     /// 大きなロックなしで、もう写っていて書けるページにだけ書く (clock_gettime などの速い道)。
     /// ページが写っていない・書けないなら false (ロックを取ってふつうの道で)
     // [lockless]
     pub fn copy_out_nofault(&self, dst: usize, src: &[u8]) -> bool {
-        self.read_enter();
+        self.reading().copy_out(dst, src)
+    }
+
+    /// copy_out_nofault の、門に入っているもの (Reading::copy_out)
+    // [lockless]
+    fn copy_out_entered(&self, dst: usize, src: &[u8]) -> bool {
         let mut pas = [(0usize, 0usize); 2];
         let mut n = 0;
         let mut ok = true;
@@ -3911,7 +3947,6 @@ impl PageTable {
                 off += len;
             }
         }
-        self.fast_users.fetch_sub(1, Ordering::SeqCst);
         ok
     }
 
