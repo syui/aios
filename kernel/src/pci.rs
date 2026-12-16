@@ -900,6 +900,27 @@ impl Dev {
         }
         n
     }
+
+    /// ドライバ (nvidia.rs) が設定空間を 1、2、4 バイトで読み書きする (Linux の pci_read_config_dword など)。ないところは 1 ばかり
+    #[cfg(aios_nvidia)]
+    pub fn config_in(&self, off: usize, size: u32) -> u32 {
+        match size {
+            _ if off + size as usize > self.cfg_size => u32::MAX,
+            1 => rd8(self.cfg, off) as u32,
+            2 => rd16(self.cfg, off) as u32,
+            _ => rd32(self.cfg, off),
+        }
+    }
+
+    #[cfg(aios_nvidia)]
+    pub fn config_out(&self, off: usize, size: u32, v: u32) {
+        match size {
+            _ if off + size as usize > self.cfg_size => {}
+            1 => wr8(self.cfg, off, v as u8),
+            2 => wr16(self.cfg, off, v as u16),
+            _ => wr32(self.cfg, off, v),
+        }
+    }
 }
 
 // ---- BAR とブリッジの窓 (Linux の drivers/pci/probe.c の __pci_read_base、setup-bus.c、setup-res.c) ----

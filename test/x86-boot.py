@@ -6,6 +6,7 @@
 #   uefi  ESP に aiboot (BOOTX64.EFI) と /Image を置いて、EDK2 から (mtools が要る。ファームウェアは AIOS_EFI_CODE か下の CODES)
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
+#   AIOS_NVIDIA (kernel/nvidia/build.sh の nvidia.o) があれば、それを入れたカーネルで、RM の始めと終わりもたしかめる (GPU はなくてよい)。
 #   しくじった数を終了コードで
 import os
 import select
@@ -24,6 +25,10 @@ STEPS = [("echo hello from $0", "hello from /bin/sh"),
          ("for i in 1 2 3; do echo n=$((i*i)); done | while read l; do echo got $l; done", "got n=9"),
          ("(exit 7); echo status $?", "status 7"),
          ("echo kept > /tmp/f; read x < /tmp/f; echo $x", "kept")]
+
+
+NVIDIA = bool(os.environ.get("AIOS_NVIDIA"))
+ARGS = "console=ttyS0 init=/bin/sh" + (" aios.nvidia=test" if NVIDIA else "")
 
 
 def build(sh):
@@ -56,7 +61,7 @@ def esp(elf):
     subprocess.run(["cargo", "build", "--release", "--target", "x86_64-unknown-uefi"], cwd=boot, env=dict(os.environ, CARGO_TARGET_DIR=os.path.join(out, "target")), check=True)
     img, kernel, conf = (os.path.join(out, n) for n in ("esp.img", "Image", "aios.conf"))
     image(elf, kernel)
-    open(conf, "w").write("title aios\nlinux /Image\noptions console=ttyS0 init=/bin/sh\n")
+    open(conf, "w").write("title aios\nlinux /Image\noptions %s\n" % ARGS)
     with open(img, "wb") as f:
         f.truncate(96 << 20)
     run = lambda *a: subprocess.run([a[0], "-i", img, *a[1:]], check=True)
@@ -104,6 +109,14 @@ def check(name, args):
         ok = smp == "1" or b"smp: %s cpus\n" % smp.encode() in buf
         print("%s %s: %s cpus" % ("ok" if ok else "FAIL", name, smp))
         bad += not ok
+        if NVIDIA:
+            until(b"nvidia: test ", 120, 0)
+            until(b"\n", 5, max(buf.find(b"nvidia: test "), 0))
+            for l in (l for l in buf.decode(errors="replace").split("\n") if l.startswith(("nvidia", "NVRM"))):
+                print("   " + l)
+            ok = b"\nnvidia: test ok: " in buf
+            print("%s %s: nvidia" % ("ok" if ok else "FAIL", name))
+            bad += not ok
     p.kill()
     p.wait()
     log = os.path.join(out, name + ".log")
@@ -122,7 +135,7 @@ def main():
     elf = build(sys.argv[1])
     bad = 0
     if "pvh" in how:
-        bad += check("pvh", ["-kernel", elf, "-append", "console=ttyS0 init=/bin/sh"])
+        bad += check("pvh", ["-kernel", elf, "-append", ARGS])
     if "uefi" in how:
         code = next((c for c in CODES if c and os.path.isfile(c)), None)
         if not code:

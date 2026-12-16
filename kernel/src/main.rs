@@ -82,6 +82,8 @@ mod conntrack;
 mod ctnetlink;
 mod parts;
 mod nvme;
+#[cfg(aios_nvidia)]
+mod nvidia;
 mod pci;
 mod pidfd;
 mod posix_timers;
@@ -344,6 +346,9 @@ pub extern "C" fn kmain() -> ! {
     smp::lock();
     proc::user_init();
     vfs::start_flusher();
+    // NVIDIA の GPU (AIOS_NVIDIA をつけてビルドしたものだけ)
+    #[cfg(aios_nvidia)]
+    nvidia::init();
     smp::start();
     proc::scheduler()
 }

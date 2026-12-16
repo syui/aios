@@ -2,6 +2,7 @@
 //   AIOS_INITRD=none   initramfs を空にする (パッケージのカーネル。ルートはディスク)
 //   AIOS_INITRD=DIR    DIR を initramfs にする
 //   AIOS_RELEASE=VER   uname -r に出す版 (なければ Cargo の版)
+//   AIOS_NVIDIA=FILE   NVIDIA の GPU のドライバ (nvidia/build.sh が建てた nvidia.o) を入れる (x86_64 だけ。src/nvidia.rs)
 //   AIOS_TEST_HANG=1   起動のはじめで止まるカーネル (test/vm-boot.sh が、起動しない新しいカーネルとして使う)
 use std::fs;
 use std::io::Write;
@@ -23,6 +24,15 @@ fn main() {
         println!("cargo:rustc-cfg=aios_test_hang");
     }
     println!("cargo::rustc-check-cfg=cfg(aios_test_hang)");
+    println!("cargo:rerun-if-env-changed=AIOS_NVIDIA");
+    if let Some(o) = std::env::var("AIOS_NVIDIA").ok().filter(|v| !v.is_empty()) {
+        let o = fs::canonicalize(&o).unwrap_or_else(|e| panic!("AIOS_NVIDIA={o}: {e} (kernel/nvidia/build.sh で建てる)"));
+        assert_eq!(std::env::var("CARGO_CFG_TARGET_ARCH").unwrap(), "x86_64", "AIOS_NVIDIA は x86_64 のカーネルだけ");
+        println!("cargo:rustc-link-arg={}", o.display());
+        println!("cargo:rerun-if-changed={}", o.display());
+        println!("cargo:rustc-cfg=aios_nvidia");
+    }
+    println!("cargo::rustc-check-cfg=cfg(aios_nvidia)");
     // RTC のない機械 (ラズパイ) の時計の始まり
     let epoch = std::env::var("SOURCE_DATE_EPOCH").ok().unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string()

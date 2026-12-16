@@ -15,7 +15,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 93 ファイル、extra 89 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
+type ごとに並べたもの。いまは core 93 ファイル、extra 90 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
 
 ### test/kernel-json.py が見ること
 
@@ -67,6 +67,29 @@ x86_64 のきまり:
 - たしかめ: `python3 test/x86-boot.py SH` (PVH と UEFI の両方で sh を動かす) と、
   `python3 test/x86-vm.py build` (x86_64 の Linux で) と `run` (test/*.c と sysdiff。sysdiff の答えは CPU の種類によらない)。
   /dev/kvm があれば KVM で。CI の unix.yml の x86_64 も同じものを動かす
+
+### NVIDIA の GPU のドライバ (kernel/nvidia、x86_64 だけ)
+
+NVIDIA のオープンなカーネルモジュール (620.85.02) の、OS によらない 2 つの部品 (GPU の本体の RM と、画面の NVKMS) を、
+カーネルにつなぐ。自分で書きなおさないのは、RM が GPU の中の GSP のファームウェアと 1 つの組だから。いまは GPU なしで始めて終える
+ところまで (のこりは doc/todo.json の `nvidia`)。
+
+| もの | 中身 |
+|---|---|
+| build.sh | NVIDIA のソースをコミットで決めて取ってきて (このリポジトリには置かない)、clang で建て、つなぎとあわせて build/nvidia/nvidia.o に |
+| os.c、kms.c | RM と NVKMS が OS に求める関数。NVIDIA のヘッダーでコンパイルするので、型がちがえば建たない |
+| none.c | ない機能の関数 (仮想マシン、NVLink、Tegra など) の決まった答え |
+| fmt.c | printf の書式 (RM のログと名前)。test/nvidia-fmt.c が libc とくらべる |
+| aios.h と src/nvidia.rs | つなぎが aikernel に求める少しの口 (ロック、メモリ、時計、PCI の設定空間) |
+
+- 入れるのは頼んだときだけ: `kernel/nvidia/build.sh` のあと、`AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o` をつけてビルドする
+  (cfg の `aios_nvidia`)。つけなければ、カーネルは何も変わらない
+- RM と NVKMS は大きなロックを放して走る (`smp::unlocked`)。眠るとき、起こすとき、メモリをとるときだけ、つなぎが持つ。RM の
+  スピンロックの中で起こすのは、放してから (大きなロックを待つ CPU と待ちあわないように)
+- まだないもの (DMA、写像、割り込み、仕事の列) を RM が呼ぶと、名前を 1 度だけログに出してしくじる (`ABSENT`)
+- 起動の引数 `aios.nvidia=test` は、4 つのスレッドでロックをたしかめ、RM と NVKMS を始めて終え、のこったメモリとスタックの深さを出す。
+  `nvidia.NVreg_RmMsg=:` で RM のログがみな出る (NVreg_ の名前は Linux の nvidia.ko と同じ)
+- たしかめ: AIOS_NVIDIA をつけて test/x86-boot.py と test/x86-vm.py
 
 ### core と extra のつなぎかた
 
