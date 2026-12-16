@@ -249,8 +249,9 @@ impl Kmem {
     }
 }
 
-/// buddy に積まない物理メモリの範囲の数の上限 (UEFI のランタイムの領域: efi.rs の RT_MAX と同じ)
-const RESV_MAX: usize = 64;
+/// buddy に積まない物理メモリの範囲の数の上限 (UEFI のランタイムの領域と使えないところ: efi.rs の RT_MAX と MEM_MAX、
+/// ほかにカーネルなど)
+const RESV_MAX: usize = 272;
 /// buddy に積まない物理メモリ (物理アドレス, バイト数)。init の前に置く (Linux の memblock_reserve: efi.rs の reserve_runtime が
 /// UEFI のランタイムサービスの RAM を。kalloc はファームウェアを知らない)
 static RESV: crate::cell::Early<([(usize, usize); RESV_MAX], usize)> = crate::cell::Early::new(([(0, 0); RESV_MAX], 0));

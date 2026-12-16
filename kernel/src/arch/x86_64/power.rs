@@ -4,9 +4,31 @@ use super::cpu::{inb, inw, outb, outw};
 /// PM1a と PM1b に書く SLP_TYP (DSDT の _S5)
 static S5: crate::cell::Early<Option<(u8, u8)>> = crate::cell::Early::new(None);
 
-/// 起動のときに 1 度: _S5 を覚えておく (AML は extra なので、main.rs が動かして渡す。Linux の acpi_sleep_init)
+/// 起動のときに 1 度: 電源の口をファームウェアから預かり、_S5 を覚えておく (AML は extra なので、main.rs が動かして渡す。
+/// Linux の acpi_sleep_init)
 pub fn prepare(s5: impl FnOnce() -> Option<(u8, u8)>) {
+    take_over();
     S5.set(s5());
+}
+
+/// ACPI のものにする (Linux の acpi_hw_set_mode): PM1a_CNT の SCI_EN が 0 なら、電源の口はまだファームウェア (SMI) のもの
+fn take_over() {
+    const SCI_EN: u16 = 1;
+    let (Some((pm1a, _)), Some((port, v))) = (super::tables::pm1_cnt(), super::tables::acpi_enable()) else { return };
+    if inw(pm1a) & SCI_EN != 0 {
+        return;
+    }
+    outb(port, v);
+    // Linux は 3 秒まで待つ
+    let end = super::cpu::counter() + 3 * super::cpu::counter_freq();
+    while inw(pm1a) & SCI_EN == 0 {
+        if super::cpu::counter() > end {
+            crate::println!("acpi: the firmware did not switch to ACPI mode");
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    crate::println!("acpi: switched to ACPI mode");
 }
 
 /// S5 (電源を切る)。FADT の PM1a_CNT に SLP_TYP と SLP_EN を書く。できなければ戻る

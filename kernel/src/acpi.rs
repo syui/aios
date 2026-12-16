@@ -10,8 +10,8 @@
 use crate::memlayout::p2v;
 
 const MAX_CPUS: usize = 64;
-const MAX_DEVS: usize = 64;
-const MAX_TABLES: usize = 32;
+const MAX_DEVS: usize = 128;
+const MAX_TABLES: usize = 64;
 
 #[derive(Clone, Copy)]
 pub struct Dev {

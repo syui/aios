@@ -42,6 +42,13 @@ pub fn pm1_cnt() -> Option<(u16, u16)> {
     (a != 0).then_some((a, b))
 }
 
+/// ACPI のものにする口: SMI_CMD のポートと、書く ACPI_ENABLE (どちらも 0 でないときだけ)
+pub fn acpi_enable() -> Option<(u16, u8)> {
+    let f = table("FACP")?;
+    let (port, v) = (le(f, 48, 4) as u16, le(f, 52, 1) as u8);
+    (port != 0 && v != 0).then_some((port, v))
+}
+
 /// FADT のリセットの口 (I/O ポートのときだけ) と、書く値
 pub fn reset_port() -> Option<(u16, u8)> {
     let f = table("FACP")?;

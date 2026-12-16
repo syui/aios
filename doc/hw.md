@@ -261,7 +261,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
 - 画面の字 (kernel/src/fbcon.rs、Linux の simpledrm と fbcon): EFI スタブが ExitBootServices の前に GOP の画面 (じかに書ける、
   4 バイトの点のもの。文字の画面のあるものを先に) を覚え、カーネルの println と panic、コンソールへの write を字で出す。
-  シリアルの口がなくてもよい。字は 8x16 (kernel/src/font.txt: `#` で描いた絵で、ビルドのときに点になる。書きまちがいは
+  シリアルの口がなくてもよい (そのときコンソールの端末の大きさは、画面の桁と行)。字は 8x16 (kernel/src/font.txt: `#` で描いた絵で、ビルドのときに点になる。書きまちがいは
   ビルドで止まる)、幅が 2560 より大きければ 2 倍。出した字を覚えていて、ちがうますだけ描く (画面のメモリは読まない)。
   nvidia-drm か virtio_gpu が画面を持つと、そこまでで止まる。まだ: ASCII でない字 (? になる)、画面のキーボードからの入力。
   たしかめは test/x86-boot.py (QEMU の画面を撮って、font.txt で字に読みもどす)

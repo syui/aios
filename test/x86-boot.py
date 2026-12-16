@@ -23,9 +23,9 @@ top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 out = os.path.join(top, "build", "x86-boot")
 CODES = [os.environ.get("AIOS_EFI_CODE", ""), "/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd",
          "/usr/share/qemu/edk2-x86_64-code.fd", "/opt/homebrew/share/qemu/edk2-x86_64-code.fd", "/usr/local/share/qemu/edk2-x86_64-code.fd"]
-# 打つものと、出るはずの行
+# 打つものと、出るはずの行。プロンプトと合わせて 80 字より短く (シェルはシリアルの 80 桁で折りかえすが、画面はもっと広い)
 STEPS = [("echo hello from $0", "hello from /bin/sh"),
-         ("for i in 1 2 3; do echo n=$((i*i)); done | while read l; do echo got $l; done", "got n=9"),
+         ("for i in 1 3; do echo $((i*i)); done | while read l; do echo got $l; done", "got 9"),
          ("(exit 7); echo status $?", "status 7"),
          ("echo kept > /tmp/f; read x < /tmp/f; echo $x", "kept")]
 

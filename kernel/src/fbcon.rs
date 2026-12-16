@@ -188,6 +188,14 @@ pub fn init(s: &Screen) {
     println!("console: {}x{} at {:#x}, {}x{} characters", s.w, s.h, s.base, cols, rows);
 }
 
+/// 画面に出していれば、その桁と行の数
+pub fn size() -> Option<(u16, u16)> {
+    ON.load(Ordering::Acquire).then(|| {
+        let c = CON.lock();
+        (c.cols as u16, c.rows as u16)
+    })
+}
+
 /// 画面を GPU のドライバにわたす (もう描かない)。why は、画面に残す終わりの行
 pub fn off(why: &str) {
     if ON.load(Ordering::Acquire) {

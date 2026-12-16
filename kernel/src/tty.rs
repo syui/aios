@@ -448,7 +448,18 @@ static CONSOLE: Bkl<Option<TtyRef>> = Bkl::new(None);
 static PTYS: Bkl<Vec<Option<TtyRef>>> = Bkl::new(Vec::new());
 
 pub fn console() -> TtyRef {
-    CONSOLE.get().get_or_insert_with(|| Rc::new(RefCell::new(Tty::new(Dev::Console)))).clone()
+    CONSOLE
+        .get()
+        .get_or_insert_with(|| {
+            let mut t = Tty::new(Dev::Console);
+            // シリアルの口がなければ、見ているのは画面だけ: その大きさに (長い行を打つシェルが、折りかえすところを知る)
+            if let Some((cols, rows)) = crate::fbcon::size().filter(|_| !crate::arch::serial::present()) {
+                t.winsize[0..2].copy_from_slice(&rows.to_le_bytes());
+                t.winsize[2..4].copy_from_slice(&cols.to_le_bytes());
+            }
+            Rc::new(RefCell::new(t))
+        })
+        .clone()
 }
 
 /// コンソールがふつうの (行ごとの) モードか。1 文字ずつ読むプログラム (シェルの行の編集など) なら false

@@ -178,8 +178,8 @@ unsafe fn save_screen(bs: usize) {
     }
 }
 
-/// ランタイムの領域の数の上限 (QEMU の AAVMF で 20 ほど)
-pub const RT_MAX: usize = 64;
+/// ランタイムの領域の数の上限 (QEMU の AAVMF で 20 ほど。本物の PC はもっと細かいことがある)
+pub const RT_MAX: usize = 128;
 /// メモリマップの属性: キャッシュできる (WB)、書けない (RO)、実行しない (XP)、ランタイム
 pub const MEM_WB: u64 = 1 << 3;
 pub const MEM_XP: u64 = 1 << 14;
@@ -230,7 +230,7 @@ pub fn runtime() -> &'static Runtime {
 /// DTB なしで (ACPI で) 起こしたとき、RAM の大きさと使えないところは EFI のメモリマップから (Linux の
 /// efi_init と reserve_regions)。ExitBootServices のときのマップの RAM の範囲 [lo, hi) と、そのうちの使えないところ
 /// (すき間、Reserved、ACPI Reclaim と NVS、MMIO、ランタイム): kalloc がよける
-pub const MEM_MAX: usize = 48;
+pub const MEM_MAX: usize = 128;
 
 #[derive(Clone, Copy)]
 pub struct Mem {
