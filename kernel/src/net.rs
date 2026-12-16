@@ -903,6 +903,7 @@ pub fn init() {
     cfg.random_seed = crate::rand::u64();
     let mut iface = Interface::new(cfg, &mut dev, now());
     iface.set_host_groups(Some(host_groups));
+    iface.set_tcp_waits(Some(crate::inet::ext_waits));
     crate::addrconf::init(dev.mac);
     set_addrs(&mut iface, None);
     let mut sockets = SocketSet::new(Vec::new());

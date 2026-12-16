@@ -156,6 +156,8 @@ pub struct InterfaceInner {
     /// aios: more multicast groups the interface listens to (the groups the host's sockets joined), besides the
     /// all-systems / all-nodes and solicited-node groups.
     host_groups: Option<fn(IpAddress) -> bool>,
+    // aios: a local port with a listener whose queue is full: drop a SYN to it instead of sending a RST
+    tcp_waits: Option<fn(u16) -> bool>,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -268,6 +270,7 @@ impl Interface {
                 #[cfg(feature = "alloc")]
                 failed_neighbors: alloc::vec::Vec::new(),
                 host_groups: None,
+                tcp_waits: None,
                 #[cfg(feature = "medium-ieee802154")]
                 sequence_no,
                 #[cfg(feature = "medium-ieee802154")]
@@ -287,6 +290,12 @@ impl Interface {
     /// ipv6_chk_mcast_addr on the groups the sockets joined).
     pub fn set_host_groups(&mut self, f: Option<fn(IpAddress) -> bool>) {
         self.inner.host_groups = f;
+    }
+
+    /// aios: the function says whether a local TCP port has a listener. A SYN to it that no listening socket can take now
+    /// is dropped, not answered with a RST.
+    pub fn set_tcp_waits(&mut self, f: Option<fn(u16) -> bool>) {
+        self.inner.tcp_waits = f;
     }
 
     /// aios: take the IP packets (header first) that were dropped because neighbor discovery failed.

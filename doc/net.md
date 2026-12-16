@@ -3,9 +3,25 @@
 ファイアウォール (nftables と conntrack)、netlink の道・番地・近所の表 (ip route、ip addr、ip neigh)、IPv6 (::1 と eth0)、
 分けた NET の中から見えるもの。どれも Linux と同じ口と答えで、`test/ldiff.sh` で手本の Linux とくらべる。
 
+## 外からの TCP のつながり (inet.rs の ext_listen)
+
+外の相手とは smoltcp (kernel/vendor/smoltcp、変えたところはその AIOS.md) のソケットで話す。smoltcp の LISTEN のソケットは
+SYN を 1 つ受けるとふさがるので、listen ごとに口をいくつか空けておく (はじめは 1 つ、外から来たことがあれば 4 つ。accept、poll、
+tick ごとに足す)。つながりかけとつながったものは backlog + 1 まで、つながりかけは 64 まで。空きがなければ SYN は捨て (相手が
+1 秒あとにやりなおす)、だれも listen していないポートだけに RST を返す。accept に渡すのは 3 つ目の ACK が届いてから。SYN-ACK に
+答えのないものは 63 秒でやめる (Linux の tcp_synack_retries の 5 回)。
+
+たしかめ: `python3 test/x86-net.py BUSYBOX` は、QEMU の user のつなぎかた (SYN-ACK にすぐ答える) では見えないところを、
+イーサネットのフレームを自分で話す相手で見る: ACK の遅い相手、つながりかけのまま答えない相手、いちどにたくさんの SYN、ACK を
+ためる相手にむだに送りなおさないこと、落ちた 1 つだけを送りなおすこと。
+
+まだ: 外から断片で来た IPv4 と IPv6 (組み立てないので、MTU より大きい ping や UDP は届かない)、相手の MAC をまだ知らないときの RST と echo の答え
+(Linux は arp_queue で待たせる。aios は捨てて、次のものから)、SYN cookie、輻輳制御 (送りの行列が 32 KiB までなので、出して
+いるのもそこまで)。
+
 ## ファイアウォール (nftables)
 
-aios のネットワークの形: 外 (eth0 の向こう) は virtio-net のフレームを smoltcp にわたし、中どうし (127.0.0.0/8、::1、eth0 の
+aios のネットワークの形: 外 (eth0 の向こう) はイーサネットの口 (virtio-net か r8169: doc/hw.md) のフレームを smoltcp にわたし、中どうし (127.0.0.0/8、::1、eth0 の
 番地) はパケットを作らずに相手のソケットの行列へじかに入れる (inet.rs、unix.rs)。名前空間に口 (veth) はなく転送もしない
 ので、NAT もない。ファイアウォールが見るのは、eth0 から入るもの・出るものと、中どうし (lo) のもの。
 

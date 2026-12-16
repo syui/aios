@@ -18,15 +18,28 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
-        for tcp_socket in sockets
-            .items_mut()
-            .filter_map(|i| Socket::downcast_mut(&mut i.socket))
-        {
-            if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                return tcp_socket
-                    .process(self, &ip_repr, &tcp_repr)
-                    .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+        // aios: a socket that has this connection first, then a listening one (a retransmitted SYN belongs to the
+        // half-open connection, wherever it is in the set)
+        for listening in [false, true] {
+            for tcp_socket in sockets
+                .items_mut()
+                .filter_map(|i| Socket::downcast_mut(&mut i.socket))
+                .filter(|s| (s.state() == crate::socket::tcp::State::Listen) == listening)
+            {
+                if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
+                    return tcp_socket
+                        .process(self, &ip_repr, &tcp_repr)
+                        .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+                }
             }
+        }
+
+        // aios: no free listening socket now (Linux drops the SYN when the queue is full: the peer sends it again)
+        if tcp_repr.control == TcpControl::Syn
+            && tcp_repr.ack_number.is_none()
+            && self.tcp_waits.is_some_and(|f| f(tcp_repr.dst_port))
+        {
+            return None;
         }
 
         // aios: nor to a multicast destination (Linux's tcp_v4_rcv and tcp_v6_rcv drop what is not PACKET_HOST)

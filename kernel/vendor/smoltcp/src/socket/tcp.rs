@@ -141,16 +141,11 @@ impl fmt::Display for State {
     }
 }
 
-// Conservative initial RTT estimate.
-const RTTE_INITIAL_RTT: u32 = 300;
-const RTTE_INITIAL_DEV: u32 = 100;
-
-// Minimum "safety margin" for the RTO that kicks in when the
-// variance gets very low.
-const RTTE_MIN_MARGIN: u32 = 5;
-
-const RTTE_MIN_RTO: u32 = 10;
-const RTTE_MAX_RTO: u32 = 10000;
+// aios: Linux's values. The RTO before the first RTT sample (TCP_TIMEOUT_INIT), the least safety margin over the RTT
+// (TCP_RTO_MIN: a peer may delay its ACKs by that much) and the largest RTO (TCP_RTO_MAX).
+const RTTE_INITIAL_RTO: u32 = 1000;
+const RTTE_MIN_MARGIN: u32 = 200;
+const RTTE_MAX_RTO: u32 = 120_000;
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -160,16 +155,20 @@ struct RttEstimator {
     deviation: u32,
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
+    /// aios: rtt and deviation hold a measurement
+    sampled: bool,
+    /// How many times the RTO was doubled since the last sample (aios: RFC 6298 5.5)
     rto_count: u8,
 }
 
 impl Default for RttEstimator {
     fn default() -> Self {
         Self {
-            rtt: RTTE_INITIAL_RTT,
-            deviation: RTTE_INITIAL_DEV,
+            rtt: 0,
+            deviation: 0,
             timestamp: None,
             max_seq_sent: None,
+            sampled: false,
             rto_count: 0,
         }
     }
@@ -177,16 +176,27 @@ impl Default for RttEstimator {
 
 impl RttEstimator {
     fn retransmission_timeout(&self) -> Duration {
-        let margin = RTTE_MIN_MARGIN.max(self.deviation * 4);
-        let ms = (self.rtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO);
-        Duration::from_millis(ms as u64)
+        let base = if self.sampled {
+            self.rtt + RTTE_MIN_MARGIN.max(self.deviation * 4)
+        } else {
+            RTTE_INITIAL_RTO
+        };
+        let ms = ((base as u64) << self.rto_count.min(16)).min(RTTE_MAX_RTO as u64);
+        Duration::from_millis(ms)
     }
 
     fn sample(&mut self, new_rtt: u32) {
         // "Congestion Avoidance and Control", Van Jacobson, Michael J. Karels, 1988
-        self.rtt = (self.rtt * 7 + new_rtt + 7) / 8;
-        let diff = (self.rtt as i32 - new_rtt as i32).unsigned_abs();
-        self.deviation = (self.deviation * 3 + diff + 3) / 4;
+        if self.sampled {
+            self.rtt = (self.rtt * 7 + new_rtt + 7) / 8;
+            let diff = (self.rtt as i32 - new_rtt as i32).unsigned_abs();
+            self.deviation = (self.deviation * 3 + diff + 3) / 4;
+        } else {
+            // aios: RFC 6298 2.2
+            self.rtt = new_rtt;
+            self.deviation = new_rtt / 2;
+            self.sampled = true;
+        }
 
         self.rto_count = 0;
 
@@ -228,24 +238,13 @@ impl RttEstimator {
             tcp_trace!("rtte: abort sampling due to retransmit");
         }
         self.timestamp = None;
+    }
+
+    // aios: the retransmission timer expired: wait twice as long the next time, until there is a new sample (a
+    // sample can't be taken from what was sent again, so a longer RTT is found this way).
+    fn on_timeout(&mut self) {
+        self.on_retransmit();
         self.rto_count = self.rto_count.saturating_add(1);
-        if self.rto_count >= 3 {
-            // This happens in 2 scenarios:
-            // - The RTT is higher than the initial estimate
-            // - The network conditions change, suddenly making the RTT much higher
-            // In these cases, the estimator can get stuck, because it can't sample because
-            // all packets sent would incur a retransmit. To avoid this, force an estimate
-            // increase if we see 3 consecutive retransmissions without any successful sample.
-            self.rto_count = 0;
-            self.rtt = RTTE_MAX_RTO.min(self.rtt * 2);
-            let rto = self.retransmission_timeout().total_millis();
-            tcp_trace!(
-                "rtte: too many retransmissions, increasing: rtt={:?} dev={:?} rto={:?}",
-                self.rtt,
-                self.deviation,
-                rto
-            );
-        }
     }
 }
 
@@ -466,6 +465,13 @@ pub struct Socket<'a> {
     /// The number of packets received directly after
     /// each other which have the same ACK number.
     local_rx_dup_acks: u8,
+    /// aios: the highest sequence number sent when the last loss was found (RFC 6582's recover): duplicate ACKs up to
+    /// it are echoes of what was sent again, not another loss. None once something above it is acknowledged.
+    recover: Option<TcpSeqNumber>,
+    /// aios: in fast recovery: an ACK below recover means that the segment after it is lost as well
+    recovering: bool,
+    /// aios: dispatch sends the first unacknowledged segment once more, then goes on from here
+    resume: Option<TcpSeqNumber>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -543,6 +549,9 @@ impl<'a> Socket<'a> {
             local_rx_last_ack: None,
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
+            recover: None,
+            recovering: false,
+            resume: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -840,6 +849,9 @@ impl<'a> Socket<'a> {
         self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
+        self.recover = None;
+        self.recovering = false;
+        self.resume = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
 
@@ -1717,7 +1729,8 @@ impl<'a> Socket<'a> {
                         ack_of_fin = true;
                     }
 
-                    ack_all = self.remote_last_seq == ack_number
+                    // aios: or more, when what was lost arrived while it was being sent again
+                    ack_all = self.remote_last_seq <= ack_number
                 }
 
                 self.rtte.on_ack(cx.now(), ack_number);
@@ -2009,7 +2022,10 @@ impl<'a> Socket<'a> {
                         }
                     );
 
-                    if self.local_rx_dup_acks == 3 {
+                    // aios: RFC 6582 3.2: only for a loss after the last one
+                    if self.local_rx_dup_acks == 3 && self.recover.map_or(true, |r| ack_number > r) {
+                        self.recover = self.rtte.max_seq_sent;
+                        self.recovering = true;
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -2025,6 +2041,7 @@ impl<'a> Socket<'a> {
             };
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
+            let advanced = ack_number > self.local_seq_no;
             self.local_seq_no = ack_number;
             // During retransmission, if an earlier segment got lost but later was
             // successfully received, self.local_seq_no can move past self.remote_last_seq.
@@ -2034,6 +2051,7 @@ impl<'a> Socket<'a> {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
+            self.rearm_retransmit(cx.now(), ack_number, advanced);
         }
 
         // update last remote tsval
@@ -2125,6 +2143,48 @@ impl<'a> Socket<'a> {
         } else {
             None
         }
+    }
+
+    /// aios: after an ACK (Linux's tcp_rearm_rto and tcp_try_undo_partial, RFC 6298 5.2 and 5.3, RFC 6582 3.2): the
+    /// retransmission timer runs as long as anything is unacknowledged, in every state, and starts again whenever
+    /// something new is acknowledged.
+    fn rearm_retransmit(&mut self, now: Instant, ack_number: TcpSeqNumber, advanced: bool) {
+        if advanced {
+            let partial = self.recovering && self.recover.map_or(false, |r| ack_number < r);
+            self.recovering = partial;
+            if self.recover.map_or(false, |r| ack_number > r) {
+                self.recover = None;
+            }
+            if partial && self.remote_last_seq > self.local_seq_no {
+                self.timer.set_for_fast_retransmit();
+                return;
+            }
+        }
+        if self.state == State::Closed
+            || matches!(self.timer, Timer::Close { .. })
+            || (!advanced && self.timer == Timer::FastRetransmit)
+        {
+            return;
+        }
+        if self.remote_last_seq > self.local_seq_no {
+            if advanced {
+                self.timer.set_for_idle(now, None);
+            }
+            self.timer
+                .set_for_retransmit(now, self.rtte.retransmission_timeout());
+        } else if self.timer.is_retransmit() {
+            self.timer.set_for_idle(now, self.keep_alive);
+        }
+    }
+
+    /// aios: the peer's window is closed and there is data to send: ask now and then whether it has opened, as the
+    /// segment that said so may be lost (Linux's tcp_send_probe0). The probe is the same as a keep-alive.
+    fn window_probe(&self) -> Option<Duration> {
+        (self.remote_win_len == 0
+            && !self.tx_buffer.is_empty()
+            && self.remote_last_seq == self.local_seq_no
+            && !matches!(self.state, State::SynSent | State::SynReceived | State::Closed))
+        .then(|| self.rtte.retransmission_timeout())
     }
 
     fn timed_out(&self, timestamp: Instant) -> bool {
@@ -2263,6 +2323,26 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&mut Context, (IpRepr, TcpRepr)) -> Result<(), E>,
     {
+        let result = self.dispatch_one(cx, emit);
+        // aios: the lost segment is out: go on from where we were (or try again, if the device did not take it).
+        if let Some(seq) = self.resume.take() {
+            if self.remote_last_seq < seq {
+                self.remote_last_seq = seq;
+            }
+            if result.is_err() {
+                self.timer.set_for_fast_retransmit();
+            } else {
+                self.timer
+                    .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+            }
+        }
+        result
+    }
+
+    fn dispatch_one<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+    where
+        F: FnOnce(&mut Context, (IpRepr, TcpRepr)) -> Result<(), E>,
+    {
         if self.tuple.is_none() {
             return Ok(());
         }
@@ -2287,30 +2367,42 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
-        } else if !self.seq_to_transmit(cx) {
-            if let Some(retransmit_delta) = self.timer.should_retransmit(cx.now()) {
-                // If a retransmit timer expired, we should resend data starting at the last ACK.
-                net_debug!("retransmitting at t+{}", retransmit_delta);
-
-                // Rewind "last sequence number sent", as if we never
-                // had sent them. This will cause all data in the queue
-                // to be sent again.
-                self.remote_last_seq = self.local_seq_no;
-
-                // Clear the `should_retransmit` state. If we can't retransmit right
-                // now for whatever reason (like zero window), this avoids an
-                // infinite polling loop where `poll_at` returns `Now` but `dispatch`
-                // can't actually do anything.
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
-
-                // Inform RTTE, so that it can avoid bogus measurements.
+        } else if let Some(retransmit_delta) = self.timer.should_retransmit(cx.now()) {
+            // aios: before any new data, and after duplicate ACKs only the segment that is missing.
+            net_debug!("retransmitting at t+{}", retransmit_delta);
+            if self.timer == Timer::FastRetransmit {
+                if self.remote_last_seq > self.local_seq_no {
+                    self.resume = Some(self.remote_last_seq);
+                }
                 self.rtte.on_retransmit();
-
-                // Inform the congestion controller that we're retransmitting.
-                self.congestion_controller
-                    .inner_mut()
-                    .on_retransmit(cx.now());
+            } else {
+                // If a retransmit timer expired, we should resend data starting at the last ACK.
+                // The duplicate ACKs that this causes are no new loss.
+                self.recover = self.rtte.max_seq_sent;
+                self.recovering = false;
+                self.rtte.on_timeout();
             }
+
+            // Rewind "last sequence number sent", as if we never
+            // had sent them. This will cause all data in the queue
+            // to be sent again.
+            self.remote_last_seq = self.local_seq_no;
+
+            // Clear the `should_retransmit` state. If we can't retransmit right
+            // now for whatever reason (like zero window), this avoids an
+            // infinite polling loop where `poll_at` returns `Now` but `dispatch`
+            // can't actually do anything.
+            self.timer.set_for_idle(cx.now(), self.keep_alive);
+
+            // Inform the congestion controller that we're retransmitting.
+            self.congestion_controller
+                .inner_mut()
+                .on_retransmit(cx.now());
+        }
+
+        // aios: the window is closed: ask after a while
+        if let (Some(wait), Timer::Idle { keep_alive_at: None }) = (self.window_probe(), self.timer) {
+            self.timer.set_for_idle(cx.now(), Some(wait));
         }
 
         // Decide whether we're sending a packet.
@@ -2507,7 +2599,16 @@ impl<'a> Socket<'a> {
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
-        self.timer.rewind_keep_alive(cx.now(), self.keep_alive);
+        match self.window_probe() {
+            None => self.timer.rewind_keep_alive(cx.now(), self.keep_alive),
+            // aios: with the window closed, the next probe comes later each time.
+            Some(_) if is_keep_alive => {
+                self.rtte.on_timeout();
+                let wait = self.window_probe();
+                self.timer.rewind_keep_alive(cx.now(), wait);
+            }
+            Some(_) => {}
+        }
 
         // Reset delayed-ack timer
         match self.ack_delay_timer {
@@ -4857,6 +4958,9 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Closing);
+        // aios: our FIN is not acknowledged yet, so the retransmission timer goes on
+        assert!(s.timer.is_retransmit());
+        s.timer = Timer::new();
         sanity!(s, socket_closing());
     }
 
@@ -5740,7 +5844,7 @@ mod test {
             max_seg_size: Some(BASE_MSS),
             ..RECV_TEMPL
         }));
-        recv!(s, time 750, Ok(TcpRepr { // retransmit
+        recv!(s, time 1050, Ok(TcpRepr { // retransmit
             control:    TcpControl::Syn,
             seq_number: LOCAL_SEQ,
             ack_number: Some(REMOTE_SEQ + 1),
@@ -5861,18 +5965,18 @@ mod test {
             payload:    &b"ABCDEF"[..],
             ..RECV_TEMPL
         })); // also dropped
-        recv!(s, time 2000, Ok(TcpRepr {
+        recv!(s, time 2010, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 1,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"abcdef"[..],
             ..RECV_TEMPL
         })); // retransmission
-        send!(s, time 2005, TcpRepr {
+        send!(s, time 2015, TcpRepr {
             seq_number: REMOTE_SEQ + 1,
             ack_number: Some(LOCAL_SEQ + 1 + 6 + 6),
             ..SEND_TEMPL
         }); // acknowledgement of both segments
-        recv!(s, time 2010, Ok(TcpRepr {
+        recv!(s, time 2020, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 1 + 6 + 6,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"ABCDEF"[..],
@@ -6029,26 +6133,11 @@ mod test {
             ..RECV_TEMPL
         }));
 
-        recv!(s, time 1105, Ok(TcpRepr {
-            seq_number: LOCAL_SEQ + 1 + 6,
-            ack_number: Some(REMOTE_SEQ + 1),
-            payload:    &b"yyyyyy"[..],
-            ..RECV_TEMPL
-        }));
-        recv!(s, time 1110, Ok(TcpRepr {
-            seq_number: LOCAL_SEQ + 1 + (6 * 2),
-            ack_number: Some(REMOTE_SEQ + 1),
-            payload:    &b"wwwwww"[..],
-            ..RECV_TEMPL
-        }));
-        recv!(s, time 1115, Ok(TcpRepr {
-            seq_number: LOCAL_SEQ + 1 + (6 * 3),
-            ack_number: Some(REMOTE_SEQ + 1),
-            payload:    &b"zzzzzz"[..],
-            ..RECV_TEMPL
-        }));
+        // aios: only the missing one
+        recv_nothing!(s, time 1105);
+        recv_nothing!(s, time 1115);
 
-        // After all was send out, enter *normal* retransmission,
+        // After it was send out, enter *normal* retransmission,
         // don't stay in fast retransmission.
         assert!(match s.timer {
             Timer::Retransmit { expires_at, .. } => expires_at > Instant::from_millis(1115),
@@ -6061,6 +6150,354 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + (6 * 4)),
             ..SEND_TEMPL
         });
+    }
+
+    // aios: what the retransmission does (RFC 6298, RFC 6582)
+
+    #[test]
+    fn test_ack_restarts_retransmit_timer() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.rtte.sample(1);
+        s.send_slice(b"aaaaaabbbbbbccccccdddddd").unwrap();
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 0),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaaaaa"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1001, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 1),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"bbbbbb"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1002, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 2),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"cccccc"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1003, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 3),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"dddddd"[..],
+            ..RECV_TEMPL
+        }));
+        // Each ACK of something new comes late, but within the RTO (201 ms) after the one before
+        send!(s, time 1150, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 1)),
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 1250);
+        send!(s, time 1300, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 2)),
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 1450);
+        send!(s, time 1450, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 3)),
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 1600);
+        recv!(s, time 1700, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 3),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"dddddd"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 1710, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 4)),
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 5000);
+        assert!(!s.timer.is_retransmit());
+    }
+
+    #[test]
+    fn test_retransmit_echo_is_no_loss() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.rtte.sample(1);
+        s.send_slice(b"aaaaaabbbbbbccccccdddddd").unwrap();
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 0),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaaaaa"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1001, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 1),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"bbbbbb"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1002, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 2),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"cccccc"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1003, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 3),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"dddddd"[..],
+            ..RECV_TEMPL
+        }));
+        // The peer got all of it, but its ACKs were late: everything is sent again, once
+        recv!(s, time 1300, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 0),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaaaaa"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1301, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 1),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"bbbbbb"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1302, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 2),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"cccccc"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1303, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 3),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"dddddd"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 1310, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 2)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 1311, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 2)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 1312, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 2)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 1313, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 2)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 1314, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 2)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 1315, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 2)),
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 1320);
+        send!(s, time 1330, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 4)),
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 5000);
+
+        // A loss after that is found again
+        s.send_slice(b"eeeeeeffffffgggggghhhhhhiiiiii").unwrap();
+        recv!(s, time 6000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 4),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"eeeeee"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 6001, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 5)),
+            ..SEND_TEMPL
+        });
+        recv!(s, time 6002, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 5),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ffffff"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 6003, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 6),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"gggggg"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 6004, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 7),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"hhhhhh"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 6005, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 8),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"iiiiii"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 6006, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 5)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 6007, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 5)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 6008, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 5)),
+            ..SEND_TEMPL
+        });
+        recv!(s, time 6010, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 5),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ffffff"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 6011);
+    }
+
+    #[test]
+    fn test_fast_recovery_partial_ack() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.rtte.sample(1);
+        send!(s, time 999, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 0)),
+            ..SEND_TEMPL
+        });
+        s.send_slice(b"aaaaaabbbbbbccccccddddddeeeeeeffffff").unwrap();
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 0),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaaaaa"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1001, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 1),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"bbbbbb"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1002, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 2),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"cccccc"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1003, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 3),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"dddddd"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1004, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 4),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"eeeeee"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1005, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 5),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"ffffff"[..],
+            ..RECV_TEMPL
+        }));
+        // a and c are lost
+        send!(s, time 1010, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 0)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 1011, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 0)),
+            ..SEND_TEMPL
+        });
+        send!(s, time 1012, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 0)),
+            ..SEND_TEMPL
+        });
+        recv!(s, time 1020, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 0),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaaaaa"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 1021);
+        send!(s, time 1022, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 2)),
+            ..SEND_TEMPL
+        });
+        recv!(s, time 1023, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 2),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"cccccc"[..],
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 1024);
+        send!(s, time 1025, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 6)),
+            ..SEND_TEMPL
+        });
+        recv_nothing!(s, time 5000);
+        assert!(!s.recovering);
+    }
+
+    #[test]
+    fn test_zero_window_probe() {
+        let mut s = socket_established();
+        s.rtte.sample(1);
+        send!(s, time 1000, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 0)),
+            window_len: 0,
+            ..SEND_TEMPL
+        });
+        s.send_slice(b"aaaaaa").unwrap();
+        recv_nothing!(s, time 1000);
+        recv_nothing!(s, time 1100);
+        // The update of the window was lost: ask, later and later
+        for t in [1201, 1603, 2407] {
+            recv_nothing!(s, time t - 1);
+            recv!(s, time t, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload:    &b"\x00"[..],
+                ..RECV_TEMPL
+            }));
+        }
+        send!(s, time 2408, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + (6 * 0)),
+            window_len: 100,
+            ..SEND_TEMPL
+        });
+        recv!(s, time 2408, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + (6 * 0),
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"aaaaaa"[..],
+            ..RECV_TEMPL
+        }));
     }
 
     #[test]
@@ -6878,11 +7315,11 @@ mod test {
     #[test]
     fn test_established_timeout() {
         let mut s = socket_established();
-        s.set_timeout(Some(Duration::from_millis(1000)));
+        s.set_timeout(Some(Duration::from_millis(1500)));
         recv_nothing!(s, time 250);
         assert_eq!(
             s.socket.poll_at(&mut s.cx),
-            PollAt::Time(Instant::from_millis(1250))
+            PollAt::Time(Instant::from_millis(1750))
         );
         s.send_slice(b"abcdef").unwrap();
         assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
@@ -6894,9 +7331,9 @@ mod test {
         }));
         assert_eq!(
             s.socket.poll_at(&mut s.cx),
-            PollAt::Time(Instant::from_millis(955))
+            PollAt::Time(Instant::from_millis(1255))
         );
-        recv!(s, time 955, Ok(TcpRepr {
+        recv!(s, time 1255, Ok(TcpRepr {
             seq_number: LOCAL_SEQ + 1,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"abcdef"[..],
@@ -6904,9 +7341,9 @@ mod test {
         }));
         assert_eq!(
             s.socket.poll_at(&mut s.cx),
-            PollAt::Time(Instant::from_millis(1255))
+            PollAt::Time(Instant::from_millis(1755))
         );
-        recv!(s, time 1255, Ok(TcpRepr {
+        recv!(s, time 1755, Ok(TcpRepr {
             control:    TcpControl::Rst,
             seq_number: LOCAL_SEQ + 1 + 6,
             ack_number: Some(REMOTE_SEQ + 1),
@@ -7814,17 +8251,28 @@ mod test {
 
     #[test]
     fn test_rtt_estimator() {
+        // aios: RFC 6298 with Linux's limits
         let mut r = RttEstimator::default();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(1000));
+        r.on_timeout();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(2000));
+        r.on_timeout();
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(4000));
 
-        let rtos = &[
-            751, 766, 755, 731, 697, 656, 613, 567, 523, 484, 445, 411, 378, 350, 322, 299, 280,
-            261, 243, 229, 215, 206, 197, 188,
-        ];
-
-        for &rto in rtos {
-            r.sample(100);
-            assert_eq!(r.retransmission_timeout(), Duration::from_millis(rto));
+        // The first sample, then a smooth average
+        r.sample(100);
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(300));
+        r.sample(500);
+        assert_eq!(r.retransmission_timeout(), Duration::from_millis(150 + 4 * 125));
+        for _ in 0..50 {
+            r.sample(1);
         }
+        assert!(r.retransmission_timeout() >= Duration::from_millis(201));
+        assert!(r.retransmission_timeout() <= Duration::from_millis(210));
+        for _ in 0..200 {
+            r.on_timeout();
+        }
+        assert_eq!(r.retransmission_timeout(), Duration::from_secs(120));
     }
 
     #[test]

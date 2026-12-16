@@ -62,6 +62,17 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   もとは次の頭が hop-by-hop のままで、ICMPv6 の raw のソケットが受けなかった。test/rawgrp.c
 - 組あての TCP (`src/iface/interface/tcp.rs`): RST を返さない (Linux の tcp_v4_rcv と tcp_v6_rcv は PACKET_HOST でない
   ものを捨てる)。set_host_groups で組あてを受けるようになったので
+- 外からの TCP のつながり (`src/iface/interface/tcp.rs`): 届いたセグメントは、そのつながりを持つソケットを先に、待っている
+  (LISTEN の) ソケットはそのあとでさがす (待つソケットがいくつもあるとき、やりなおしの SYN を別の空いたソケットが受けないように)。
+  空いた LISTEN のソケットがなくても、aios の関数 (`set_tcp_waits`) がそのポートに listen があると言えば、SYN に RST を返さずに
+  捨てる (Linux の行列があふれたときと同じく、相手がやりなおす)
+- TCP の再送 (`src/socket/tcp.rs`): Linux の値と RFC 6298 / 6582 の形に。待ち (RTO) は、はじめ 1 秒、測ってからは RTT に 200 ms か
+  ゆれの 4 倍を足したもの、時間切れのたびに倍 (120 秒まで。もとは下限 10 ms で、3 度めまで同じ)。新しいところに ACK が来るたびに
+  数えなおす (もとは送ったもの全部に ACK が来たときだけだったので、送りつづけるといつも時間切れになり、そのたびに全部を
+  送りなおした) し、届いていないものがあるうちは、どの状態でも止めない。重複 ACK 3 つでは、落ちた 1 つだけを送る (もとは全部)。
+  途中までの ACK なら次の穴も送り (`recovering`)、送りなおしのこだまの重複 ACK は新しい落ちとは見ない (`recover`)。相手の窓が 0 の
+  ままなら、あいたかを聞く (`window_probe`: Linux の tcp_send_probe0。もとは窓があいた知らせが落ちると止まった)。この
+  ファイルのテスト (cargo test には dev-dependencies を足す) と test/x86-net.py
 - UDP のソケットの hop limit 0 (`src/socket/udp.rs` の `set_hop_limit`): panic しない。Linux は口が自分に折りかえさない
   組あてを TTL / hop limit 0 のまま外に出す (ip_mc_output と ip6_finish_output2)。aios の inet.rs は組あてにだけ使う。
   test/lomc.c

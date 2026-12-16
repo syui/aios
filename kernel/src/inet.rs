@@ -423,7 +423,9 @@ pub struct Inet {
     minttl: u8,
     /// 外 (eth0 の向こう) とのもの: smoltcp のソケット (TCP のつながり、UDP の口) と、外からつないでくるものを待つ口
     ext: Option<SocketHandle>,
-    ext_listen: Option<SocketHandle>,
+    ext_listen: Option<Vec<SocketHandle>>,
+    /// listen: 外からつないできたことがある (口を多めに空けておく)
+    ext_seen: bool,
     /// fstat に見せるもの (Linux の sockfs の inode)
     ino: u64,
     uid: u32,
@@ -751,6 +753,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         minttl: 0,
         ext: None,
         ext_listen: None,
+        ext_seen: false,
         ino: crate::unix::new_ino(),
         uid,
         gid,
@@ -3031,10 +3034,9 @@ fn listen_stop(u: &InetRef) {
         let _ = tcp_disconnect(&c);
         destroy(&c);
     }
-    if let Some(h) = u.borrow_mut().ext_listen.take() {
-        if let Some(n) = net::get() {
-            n.sockets.remove(h);
-        }
+    let l = u.borrow_mut().ext_listen.take();
+    if let Some(n) = net::get() {
+        l.into_iter().flatten().for_each(|h| drop(n.sockets.remove(h)));
     }
 }
 
@@ -7570,6 +7572,7 @@ fn tcp_close(u: &InetRef) {
 
 /// SYN のやりなおし (1、2、4 … 秒。TCP_SYNCNT 回やりなおしてだめなら ETIMEDOUT) と、FIN_WAIT2 / TIME_WAIT の終わり
 pub fn tick() {
+    ext_refill();
     let now = ticks();
     loop {
         let Some((&(at, k), _)) = timed().first_key_value() else { return };
@@ -8235,9 +8238,7 @@ fn ext_close(u: &InetRef) {
             n.sockets.remove(h);
         }
     }
-    if let Some(h) = l {
-        n.sockets.remove(h);
-    }
+    l.into_iter().flatten().for_each(|h| drop(n.sockets.remove(h)));
 }
 
 /// むすぶ口を変えた (Linux の sk_prot->rehash): 外から届くかが変われば、bind した UDP と listen しているものの
@@ -8256,10 +8257,10 @@ fn ext_rebind(u: &InetRef) {
     }
     let h = {
         let mut s = u.borrow_mut();
-        if tcp { s.ext_listen.take() } else { s.ext.take() }
+        if tcp { s.ext_listen.take().unwrap_or_default() } else { s.ext.take().into_iter().collect() }
     };
-    if let (Some(h), Some(n)) = (h, net::get()) {
-        n.sockets.remove(h);
+    if let Some(n) = net::get() {
+        h.into_iter().for_each(|h| drop(n.sockets.remove(h)));
     }
 }
 
@@ -8442,40 +8443,91 @@ pub fn icmp6_error(ip: &[u8]) {
     }
 }
 
-/// listen したものが外からも受けられるように、smoltcp の待つ口を
+/// 外から来ることのあった listen が、いつも空けておく smoltcp の待つ口の数 (来るまでは 1 つ)
+const EXT_SPARE: usize = 4;
+/// つながりかけの数の上限 (1 つ 96 KiB なので、SYN をたくさん送られてもメモリを使いつくさない)
+const EXT_HALF: usize = 64;
+/// SYN-ACK に答えがなければやめるまで (Linux の tcp_synack_retries の 5 回: 1 + 2 + … + 32 秒)
+const SYNACK_SECS: u64 = 63;
+
+/// listen したものが外からも受けられるように、smoltcp の待つ口を。口は SYN を 1 つ受けるとふさがるので、空いたものが
+/// 足りるように (listen のときと、accept で持っていったあと、tick ごと)。つながりかけとつながったものは backlog まで。
+/// 空きがないときに来た SYN は捨てる (ext_waits: 相手が 1 秒あとにやりなおす。Linux の行列があふれたときと同じ)
 fn ext_listen(u: &InetRef) {
-    let (ok, port) = {
-        let s = u.borrow();
-        (s.ext_listen.is_none() && reachable_from_outside(&s), s.num)
-    };
-    if !ok {
-        return;
-    }
     let Some(n) = net::get() else { return };
-    let sock = tcp::Socket::new(tcp::SocketBuffer::new(alloc::vec![0; EXT_RX]), tcp::SocketBuffer::new(alloc::vec![0; EXT_TX]));
-    let h = n.sockets.add(sock);
-    if n.sockets.get_mut::<tcp::Socket>(h).listen(IpListenEndpoint { addr: None, port }).is_err() {
-        n.sockets.remove(h);
+    let Ok(mut s) = u.try_borrow_mut() else { return };
+    if s.state != St::Listen || !reachable_from_outside(&s) {
         return;
     }
-    u.borrow_mut().ext_listen = Some(h);
+    let state = |n: &net::Net, h: SocketHandle| n.sockets.get::<tcp::Socket>(h).state();
+    let mut l = s.ext_listen.take().unwrap_or_default();
+    // 答えのないままやめたもの
+    l.retain(|&h| {
+        let dead = state(n, h) == tcp::State::Closed;
+        if dead {
+            n.sockets.remove(h);
+        }
+        !dead
+    });
+    let busy = l.iter().filter(|&&h| state(n, h) != tcp::State::Listen).count();
+    let room = (s.max_backlog as usize + 1).saturating_sub(busy + s.acceptq.len()).min(EXT_HALF.saturating_sub(busy));
+    let want = if s.ext_seen || busy > 0 { EXT_SPARE } else { 1 }.min(room);
+    s.ext_seen |= busy > 0;
+    for _ in l.len() - busy..want {
+        let mut sock = tcp::Socket::new(tcp::SocketBuffer::new(alloc::vec![0; EXT_RX]), tcp::SocketBuffer::new(alloc::vec![0; EXT_TX]));
+        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(SYNACK_SECS)));
+        if sock.listen(IpListenEndpoint { addr: None, port: s.num }).is_err() {
+            break;
+        }
+        l.push(n.sockets.add(sock));
+    }
+    s.ext_listen = Some(l);
 }
 
-/// 外からつながったものを accept の行列に (smoltcp の待つ口は 1 つずつなので、つながったら新しく作る)
+/// ポート port に外から受ける listen があるか (空いた口がなければ、net.rs が SYN に RST を返さずに捨てる)
+pub fn ext_waits(port: u16) -> bool {
+    listeners().get(&(0, port)).is_some_and(|m| m.values().filter_map(|w| w.upgrade()).any(|u| u.try_borrow().is_ok_and(|s| s.ext_listen.is_some())))
+}
+
+/// tick ごと: 外から受ける listen の口を足す (アプリが accept も poll もしていないあいだに来たものの分)
+fn ext_refill() {
+    let l: Vec<InetRef> = listeners().range((0, 0)..=(0, u16::MAX)).flat_map(|(_, m)| m.values()).filter_map(|w| w.upgrade()).collect();
+    for u in l.iter().filter(|u| u.try_borrow().is_ok_and(|s| s.ext_listen.is_some())) {
+        ext_listen(u);
+    }
+}
+
+/// 外からつながったものを accept の行列に。3 つ目の ACK が届いてから (Linux の tcp_v4_syn_recv_sock。SYN-RECEIVED の
+/// うちに渡すと、まだ読めないのを相手が閉じたと見る)。行列は backlog + 1 まで
 fn ext_accept(u: &InetRef) {
-    let h = {
+    {
         let s = u.borrow();
-        if s.state != St::Listen {
+        if s.state != St::Listen || s.ext_listen.is_none() {
             return;
         }
-        let Some(h) = s.ext_listen else { return };
-        h
-    };
-    net::poll();
-    let t = tcp_sock(h);
-    if !t.is_active() || t.state() == tcp::State::Listen {
-        return;
     }
+    net::poll();
+    while let Some(h) = ext_ready(u) {
+        ext_child(u, h);
+    }
+    ext_listen(u);
+}
+
+/// accept の行列に入れられる、つながったもの (待つ口から外して返す)
+fn ext_ready(u: &InetRef) -> Option<SocketHandle> {
+    let mut s = u.borrow_mut();
+    if s.acceptq.len() as u32 > s.max_backlog {
+        return None;
+    }
+    let l = s.ext_listen.as_mut()?;
+    let k = l.iter().position(|&h| !matches!(tcp_sock(h).state(), tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed))?;
+    Some(l.remove(k))
+}
+
+/// つながった smoltcp のソケット h を、u の子にして accept の行列に
+fn ext_child(u: &InetRef, h: SocketHandle) {
+    let t = tcp_sock(h);
+    t.set_timeout(None);
     let (local, remote) = (t.local_endpoint(), t.remote_endpoint());
     let c = {
         let l = u.borrow();
@@ -8522,9 +8574,11 @@ fn ext_accept(u: &InetRef) {
     };
     let port = u.borrow().num;
     hash_port(&c, port);
-    u.borrow_mut().ext_listen = None;
-    ext_listen(u);
-    u.borrow_mut().acceptq.push_back(c);
+    {
+        let mut s = u.borrow_mut();
+        s.ext_seen = true;
+        s.acceptq.push_back(c);
+    }
     notify(u);
 }
 
