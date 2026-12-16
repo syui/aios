@@ -17,6 +17,16 @@ const PTE_DIRTY: u64 = 1 << 6;
 const PTE_COW: u64 = 1 << 52;
 pub const PTE_PROTNONE: u64 = 1 << 53;
 pub const PTE_SWAP: u64 = 1 << 54;
+/// 装置のメモリ (BAR) を写したもの: RAM のページではないので、参照の数も RSS もない (Linux の pte_special)。NVIDIA のドライバを
+/// 入れたときだけ
+pub const PTE_DEVICE: u64 = if cfg!(aios_nvidia) { 1 << 55 } else { 0 };
+/// キャッシュのしかた (4 KiB の項目の PAT はビット 7。番号は cpu.rs が置いた並び): WC は 4 番、UC は 3 番、0 なら WB
+#[cfg(aios_nvidia)]
+pub const PTE_COMBINE: u64 = 1 << 7;
+#[cfg(aios_nvidia)]
+pub const PTE_UNCACHED: u64 = PTE_PWT | PTE_PCD;
+/// 作りなおすときに残すもの
+pub const PTE_DEVICE_BITS: u64 = if cfg!(aios_nvidia) { PTE_DEVICE | 1 << 7 | PTE_PWT | PTE_PCD } else { 0 };
 const PTE_NX: u64 = 1 << 63;
 pub const PTE_ADDR: u64 = 0x000f_ffff_ffff_f000;
 

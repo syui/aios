@@ -71,17 +71,18 @@ x86_64 のきまり:
 ### NVIDIA の GPU のドライバ (kernel/nvidia、x86_64 だけ)
 
 NVIDIA のオープンなカーネルモジュール (620.85.02) の、OS によらない 2 つの部品 (GPU の本体の RM と、画面の NVKMS) を、
-カーネルにつなぐ。自分で書きなおさないのは、RM が GPU の中の GSP のファームウェアと 1 つの組だから。いまは GPU が動いて
-`nvidia-smi` が使えるところまで (Vulkan と画面はまだ: のこりは doc/todo.json の `nvidia`)。
+カーネルにつなぐ。自分で書きなおさないのは、RM が GPU の中の GSP のファームウェアと 1 つの組だから。いまは `nvidia-smi` と、
+画面なしの Vulkan が Linux と同じに動くところまで (画面はまだ: のこりは doc/todo.json の `nvidia`)。
 
 | もの | 中身 |
 |---|---|
 | build.sh | NVIDIA のソースをコミットで決めて取ってきて (このリポジトリには置かない)、clang で建て、つなぎとあわせて build/nvidia/nvidia.o に |
+| bar1-reuse.patch | NVIDIA のソースで直すところ。BAR1 の写しをやめても、その種類の空の表が残る。鍵が番地なので、同じ番地をすぐ使いまわさないアロケータでは、Vulkan のプログラムを 1 回動かすごとに 1 KB ほどふえる |
 | os.c、kms.c | RM と NVKMS が OS に求める関数。NVIDIA のヘッダーでコンパイルするので、型がちがえば建たない |
 | none.c | ない機能の関数 (仮想マシン、NVLink、Tegra など) の決まった答え |
 | fmt.c | printf の書式 (RM のログと名前)。test/nvidia-fmt.c が libc とくらべる |
 | aios.h と src/nvidia.rs | つなぎが aikernel に求める少しの口 (ロック、メモリと写し、仕事の列、タイマ、割り込み、ファイル、時計、PCI) と、/dev/nvidia* |
-| src/arch/x86_64/vmap.rs | あとから写して外せる番地の窓 (4 GiB)。WC の写しと、ばらばらのページをつづけて見せるのに |
+| src/arch/x86_64/vmap.rs | あとから写して外せる番地の窓 (4 GiB)。WC の写しと、ばらばらのページをつづけて見せるのに。外したところは、64 MiB か 1024 か所たまるごとに、全部の CPU の TLB を消してまた使う |
 
 - 入れるのは頼んだときだけ: `kernel/nvidia/build.sh` のあと、`AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o` をつけてビルドする
   (cfg の `aios_nvidia`)。つけなければ、カーネルは何も変わらない
@@ -97,13 +98,27 @@ NVIDIA のオープンなカーネルモジュール (620.85.02) の、OS によ
   いつも CPU のキャッシュを見るようにする (RM が「キャッシュしない」と言うものも)
 - `/dev/nvidia*` の mmap は、すぐ前の ioctl が決めたもの。写しがあるあいだ、RM が返してもページは空かない。RM が読むだけと
   決めたものは mprotect でも書けない。閉じたあとの片づけは `nvidia-close` のスレッドで、次に開く人はそれを待つ
-- まだないもの (GPU のメモリの mmap、ユーザーのページを GPU に見せるもの、dma-buf) を RM が呼ぶと、名前を 1 度だけログに出して
+- GPU のメモリとレジスタ (BAR) の mmap は、ページの表に「装置のメモリ」の印 (`PTE_DEVICE`) をつけて写す (Linux の VM_PFNMAP)。
+  参照も RSS も数えず、キャッシュのしかた (WC、UC) は mprotect でも変わらない。はじめに触れたときに領域をみな写す。システム
+  コールにわたすと EFAULT
+- ユーザーのページを GPU に見せるとき (Linux の pin_user_pages) は、その数をページごとに覚える (vm.rs の `PINS`)。コピーオンライトは
+  見せている数を引いて数えるので、持ち主が 1 人なら写さずに同じページへ書く。fork は、見せているページだけ、その場で子のほうに
+  写す (親と GPU は同じページのまま)。書きもどす先のあるファイルの共有の写しに、GPU が書くのは断る
+- 画面の部品 (NVKMS) の `/dev/nvidia-modeset` は ioctl と poll。できごとの知らせとタイマは `nvidia-modeset` のスレッドから
+- ユーザーの側のライブラリが読むもの: `/proc/driver/nvidia` の params、version、gpus/*/information (Linux の nv-procfs.c と同じ形)、
+  `/sys/module/nvidia/initstate` と `nvidia_modeset`、`/dev/char/195:N` のリンク
+- まだないもの (dma-buf など) を RM が呼ぶと、名前を 1 度だけログに出して
   しくじる (`ABSENT`)
 - 起動の引数 `aios.nvidia=test` は、GPU なしで、4 つのスレッドでロックを、それから写し、列とタイマ、ファイルをたしかめ、RM と NVKMS を
   始めて終え、のこったメモリとスタックの深さを出す。QEMU の `-device edu` があれば、割り込みと DMA も。
   `nvidia.NVreg_RmMsg=:` で RM のログがみな出る (NVreg_ の名前は Linux の nvidia.ko と同じ)
-- たしかめ: AIOS_NVIDIA をつけて test/x86-boot.py と test/x86-vm.py。GPU は、IOMMU のある機械で test/nvidia-gpu.sh (GPU を VM に
-  渡して nvidia-smi を動かす)
+- たしかめ: AIOS_NVIDIA をつけて test/x86-boot.py と test/x86-vm.py (mmap とページを見せるところは test/nvidia-map.c が、
+  `aios.nvidia=test` の置く `/dev/nvidia-test` と edu の BAR で)。GPU は、IOMMU のある機械で test/nvidia-gpu.sh (GPU を VM に渡して
+  nvidia-smi と、画面なしの Vulkan (test/nvidia-draw と vulkaninfo) を動かし、Linux の答えと比べ、200 回動かしてカーネルに何も残らないかを見る)
+- NVIDIA の Vulkan は、画面を使わなくても EGL を始める。`libEGL.so.1` (libglvnd)、`libEGL_nvidia.so.0`、`libnvidia-eglcore` と
+  `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` がないと、Linux でも `vkCreateInstance` が ERROR_INCOMPATIBLE_DRIVER (-9) になる
+- Linux では、起動のときの画面 (UEFI の GOP) が GPU の上にあれば、NVKMS がそれを映しなおす (`nv_get_screen_info`)。aikernel は
+  まだ「ない」と答えるので、モニタは点かない。点いていないモニタには、眠って線を切る (見えなくなる) ものがある
 
 ### core と extra のつなぎかた
 

@@ -1,0 +1,42 @@
+diff --git a/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c b/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c
+index 14944a4..81d60ef 100644
+--- a/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c
++++ b/src/nvidia/src/kernel/gpu/bus/arch/maxwell/kern_bus_gm107.c
+@@ -2961,6 +2961,21 @@ _kbusDestroyMemdescBar1Cb
+     mapRemove(&(pBar1VaInfo->mappingFlagsMap), pSubmap);
+ }
+ 
++// reuseDb keeps one (by now empty) map per mapping type, keyed by its address. Drop it with the type.
++static void
++_kbusForgetMappingType
++(
++    Bar1VaInfo *pBar1VaInfo,
++    Bar1MappingType *pMappingType
++)
++{
++    ReuseMappingDbPhysicalMap *pPhysicalMap = mapFind(&pBar1VaInfo->reuseDb.allocCtxPhysicalMap, (NvU64) pMappingType);
++    if (pPhysicalMap != NULL && mapCount(pPhysicalMap) == 0)
++    {
++        mapRemove(&pBar1VaInfo->reuseDb.allocCtxPhysicalMap, pPhysicalMap);
++    }
++}
++
+ #define NV_BUS_MAPPING_TYPE_INTERNAL_FLAGS_BUS_FLAG 31:0
+ #define NV_BUS_MAPPING_TYPE_INTERNAL_FLAGS_SWIZZ_ID 63:32
+ 
+@@ -3175,6 +3190,7 @@ err_mapping:
+     // Cleanup newly created type
+     if (bNewType)
+     {
++        _kbusForgetMappingType(pBar1VaInfo, pMappingType);
+         mapRemove(&pSubmap->mappingSubmap, pMappingType);
+     }
+ err_submap:
+@@ -3270,6 +3286,7 @@ kbusUnmapFbAperture_GM107
+     pMappingType->refCount--;
+     if (pMappingType->refCount == 0)
+     {
++        _kbusForgetMappingType(pBar1VaInfo, pMappingType);
+         mapRemove(&pSubmap->mappingSubmap, pMappingType);
+     }
+ 

@@ -3,6 +3,7 @@
 // じかに呼ぶ
 #include "nvidia-modeset-os-interface.h"
 #include "nvkms.h"
+#include "nvkms-ioctl.h"
 #include "aios.h"
 
 struct nvidia_stack_s;
@@ -11,6 +12,8 @@ void rm_kernel_rmapi_op(struct nvidia_stack_s *sp, void *ops); // RM のもの (
 // NVKMS の中に入るときの 1 つのロック (nvkms_lock) と、スリープとの入れかわり (nvkms_pm_lock)
 static struct aios_sem lock = { 1 };
 static struct aios_rw pm;
+
+enum { PERM = 1, FAULT = 14, NOTTY = 25 };
 
 // ---- 設定の既定 ----
 
@@ -30,7 +33,7 @@ NvBool nvkms_opportunistic_flip_sync(void) { return NV_TRUE; }
 NvBool nvkms_debug_logging(void) { return NV_FALSE; }
 NvBool nvkms_kernel_supports_syncpts(void) { return NV_FALSE; }
 NvBool nvkms_syncpt_op(enum NvKmsSyncPtOp op, NvKmsSyncPtOpParams *p) { return NV_FALSE; }
-NvBool nvkms_allow_write_combining(void) { return NV_FALSE; } // PAT をつなぐとき (N2) に
+NvBool nvkms_allow_write_combining(void) { return NV_TRUE; }
 void nvkms_extcon_report_hdmi(NvBool on) {}
 void nvkms_extcon_report_hdmi_audio(NvBool on) {}
 
@@ -87,9 +90,8 @@ void nvkms_log(const int level, const char *gpu, const char *msg)
     aios_nv_log(b, n);
 }
 
-// ユーザーのメモリ: N3
-int nvkms_copyin(void *p, NvU64 ua, size_t n) { ABSENT(); return -14; }
-int nvkms_copyout(NvU64 ua, const void *p, size_t n) { ABSENT(); return -14; }
+int nvkms_copyin(void *p, NvU64 ua, size_t n) { return aios_nv_copy_in(p, ua, n) ? 0 : -FAULT; }
+int nvkms_copyout(NvU64 ua, const void *p, size_t n) { return aios_nv_copy_out(ua, p, n) ? 0 : -FAULT; }
 
 // ---- 時計、譲る、セマフォ ----
 
@@ -140,20 +142,80 @@ void nvkms_free_ref_ptr(struct nvkms_ref_ptr *r)
     }
 }
 
-// ---- タイマー: N2 ----
+// ---- タイマー: たったら、nvkms_lock を持って f(p, v) ----
 
-nvkms_timer_handle_t *nvkms_alloc_timer(nvkms_timer_proc_t *f, void *p, NvU32 v, NvU64 us) { ABSENT(); return NULL; }
-NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *f, struct nvkms_ref_ptr *r, NvU32 v, NvU64 us) { ABSENT(); return NV_FALSE; }
-void nvkms_free_timer(nvkms_timer_handle_t *t) { if (t) ABSENT(); }
+struct timer {
+    struct aios_timer t;
+    nvkms_timer_proc_t *f;
+    void *p;
+    NvU32 v;
+    NvBool ref, cancel, complete; // あとの 2 つは nvkms_lock の中で
+};
+
+static void fire(void *data)
+{
+    struct timer *t = data;
+    aios_nv_timer_cancel(&t->t); // タイマのスレッドが t を見終わるまで
+    aios_nv_read(&pm);
+    aios_nv_down(&lock);
+    void *p = t->ref ? nvkms_dec_ref(t->p) : t->p;
+    if (t->ref && p == NULL)
+        t->cancel = NV_TRUE; // 相手はもうない
+    if (!t->cancel) {
+        t->f(p, t->v);
+        t->complete = NV_TRUE;
+    }
+    if (t->ref || t->cancel)
+        aios_nv_free(t);
+    aios_nv_up(&lock);
+    aios_nv_unread(&pm);
+}
+
+static void expire(void *data) { aios_nv_queue(AIOS_NV_Q_KMS, fire, data); }
+
+static struct timer *set(nvkms_timer_proc_t *f, void *p, NvU32 v, NvU64 us, NvBool ref)
+{
+    struct timer *t = aios_nv_alloc(sizeof *t);
+    if (t == NULL)
+        return NULL;
+    *t = (struct timer){ .t = { expire, t }, .f = f, .p = p, .v = v, .ref = ref };
+    if (ref)
+        nvkms_inc_ref(p);
+    if (us)
+        aios_nv_timer_set(&t->t, us * 1000);
+    else
+        expire(t);
+    return t;
+}
+
+nvkms_timer_handle_t *nvkms_alloc_timer(nvkms_timer_proc_t *f, void *p, NvU32 v, NvU64 us)
+{
+    return (nvkms_timer_handle_t *)set(f, p, v, us, NV_FALSE);
+}
+
+// 割り込みのあとの仕事からも
+NvBool nvkms_alloc_timer_with_ref_ptr(nvkms_timer_proc_t *f, struct nvkms_ref_ptr *r, NvU32 v, NvU64 us)
+{
+    return set(f, r, v, us, NV_TRUE) != NULL;
+}
+
+// nvkms_lock の中で呼ばれる。まだなら、たったときに捨てる
+void nvkms_free_timer(nvkms_timer_handle_t *h)
+{
+    struct timer *t = (struct timer *)h;
+    if (t && t->complete)
+        aios_nv_free(t);
+    else if (t)
+        t->cancel = NV_TRUE;
+}
 
 // ---- RM と GPU ----
 
 void nvkms_call_rm(void *ops) { rm_kernel_rmapi_op(NULL, ops); }
 
-// GPU はまだ持たない: N2
-NvU32 nvkms_enumerate_gpus(nv_gpu_info_t *info) { return 0; }
-NvBool nvkms_open_gpu(NvU32 gpu, NvBool reset) { ABSENT(); return NV_FALSE; }
-void nvkms_close_gpu(NvU32 gpu, NvBool reset) { ABSENT(); }
+NvU32 nvkms_enumerate_gpus(nv_gpu_info_t *info) { return aios_nv_gpu_list(info); }
+NvBool nvkms_open_gpu(NvU32 gpu, NvBool reset) { return aios_nv_gpu_use(gpu, 1, reset); }
+void nvkms_close_gpu(NvU32 gpu, NvBool reset) { aios_nv_gpu_use(gpu, 0, reset); }
 
 struct nvkms_backlight_device *nvkms_register_backlight(NvU32 gpu, NvU32 display, void *priv, NvU32 now) { return NULL; }
 void nvkms_unregister_backlight(struct nvkms_backlight_device *b) {}
@@ -163,25 +225,40 @@ void nvkms_unregister_backlight(struct nvkms_backlight_device *b) {}
 struct nvkms_per_open {
     void *data;
     enum NvKmsClientType type;
-    struct NvKmsKapiDevice *device;
+    struct NvKmsKapiDevice *device; // カーネルの中の人のもの
+    int queued;    // 同じく、知らせる仕事が列に入っている
+    int available; // /dev/nvidia-modeset の poll: できごとがたまっている
 };
 
-// できごとがたまった: カーネルの中の人 (KAPI) には、nvkms_lock の外で別のスレッドから。N2 の仕事の列で
-void nvkms_event_queue_changed(nvkms_per_open_handle_t *o, NvBool any)
+static void tell_kapi(void *p)
 {
-    if (any) ABSENT();
+    struct nvkms_per_open *o = p;
+    __atomic_store_n(&o->queued, 0, __ATOMIC_SEQ_CST);
+    nvKmsKapiHandleEventQueueChange(o->device);
 }
 
-struct nvkms_per_open *nvkms_open_from_kapi(struct NvKmsKapiDevice *device)
+// できごとがたまったか、なくなった (nvkms_lock の中)。カーネルの中の人 (KAPI) には、ロックの外で別のスレッドから
+void nvkms_event_queue_changed(nvkms_per_open_handle_t *h, NvBool any)
+{
+    struct nvkms_per_open *o = h;
+    if (o->type == NVKMS_CLIENT_USER_SPACE) {
+        __atomic_store_n(&o->available, any, __ATOMIC_SEQ_CST);
+        aios_nv_poll_wake(o);
+    } else if (any && !__atomic_exchange_n(&o->queued, 1, __ATOMIC_SEQ_CST)) {
+        aios_nv_queue(AIOS_NV_Q_KMS, tell_kapi, o);
+    }
+}
+
+static struct nvkms_per_open *open(enum NvKmsClientType type, struct NvKmsKapiDevice *device)
 {
     struct nvkms_per_open *o = nvkms_alloc(sizeof *o, NV_TRUE);
     if (!o)
         return NULL;
-    o->type = NVKMS_CLIENT_KERNEL_SPACE;
+    o->type = type;
     o->device = device;
     aios_nv_read(&pm);
     aios_nv_down(&lock);
-    o->data = nvKmsOpen(aios_nv_pid(), o->type, o);
+    o->data = nvKmsOpen(aios_nv_pid(), type, o);
     aios_nv_up(&lock);
     aios_nv_unread(&pm);
     if (!o->data) {
@@ -191,21 +268,27 @@ struct nvkms_per_open *nvkms_open_from_kapi(struct NvKmsKapiDevice *device)
     return o;
 }
 
-void nvkms_close_from_kapi(struct nvkms_per_open *o)
+static void close(struct nvkms_per_open *o)
 {
     aios_nv_read(&pm);
     aios_nv_down(&lock);
     nvKmsClose(o->data);
     o->data = NULL;
     aios_nv_up(&lock);
-    aios_nv_unread(&pm);
+    if (o->type == NVKMS_CLIENT_KERNEL_SPACE)
+        aios_nv_flush(AIOS_NV_Q_KMS); // tell_kapi が o を見終わるまで
     aios_nv_free(o);
+    aios_nv_unread(&pm);
 }
 
-static NvBool ioctl(struct nvkms_per_open *o, NvU32 cmd, void *p, size_t n)
+struct nvkms_per_open *nvkms_open_from_kapi(struct NvKmsKapiDevice *device) { return open(NVKMS_CLIENT_KERNEL_SPACE, device); }
+void nvkms_close_from_kapi(struct nvkms_per_open *o) { close(o); }
+
+// pm を持って来る。返すのはここで
+static NvBool ioctl(struct nvkms_per_open *o, NvU32 cmd, NvU64 p, size_t n)
 {
     aios_nv_down(&lock);
-    NvBool ok = o->data && nvKmsIoctl(o->data, cmd, (NvU64)p, n);
+    NvBool ok = o->data && nvKmsIoctl(o->data, cmd, p, n);
     aios_nv_up(&lock);
     aios_nv_unread(&pm);
     return ok;
@@ -214,20 +297,42 @@ static NvBool ioctl(struct nvkms_per_open *o, NvU32 cmd, void *p, size_t n)
 NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *o, NvU32 cmd, void *p, const size_t n)
 {
     aios_nv_read(&pm);
-    return ioctl(o, cmd, p, n);
+    return ioctl(o, cmd, (NvU64)p, n);
 }
 
 NvBool nvkms_ioctl_from_kapi_try_pmlock(struct nvkms_per_open *o, NvU32 cmd, void *p, const size_t n)
 {
-    return aios_nv_try_read(&pm) ? ioctl(o, cmd, p, n) : NV_FALSE;
+    return aios_nv_try_read(&pm) ? ioctl(o, cmd, (NvU64)p, n) : NV_FALSE;
 }
 
 void nvkms_lock_pm_from_kapi(void) { aios_nv_read(&pm); }
 void nvkms_unlock_pm_from_kapi(void) { aios_nv_unread(&pm); }
 
-// /dev/nvidia-modeset の fd: N3
-void *nvkms_get_per_open_data(int fd) { ABSENT(); return NULL; }
-NvBool nvkms_fd_is_nvidia_chardev(int fd) { ABSENT(); return NV_FALSE; }
+// ---- /dev/nvidia-modeset ----
+
+void *aios_nv_kms_open(void) { return open(NVKMS_CLIENT_USER_SPACE, NULL); }
+void aios_nv_kms_close(void *o) { close(o); }
+aios_u32 aios_nv_kms_poll(void *o) { return __atomic_load_n(&((struct nvkms_per_open *)o)->available, __ATOMIC_SEQ_CST) ? 3 : 0; } // POLLIN と POLLPRI
+
+long aios_nv_kms_ioctl(void *o, aios_u32 cmd, aios_u64 arg)
+{
+    struct NvKmsIoctlParams p;
+    if ((cmd & 0xff) != NVKMS_IOCTL_CMD || (cmd >> 16 & 0x3fff) != sizeof p)
+        return -NOTTY;
+    if (!aios_nv_copy_in(&p, arg, sizeof p))
+        return -FAULT;
+    aios_nv_read(&pm);
+    return ioctl(o, p.cmd, p.address, p.size) ? 0 : -PERM;
+}
+
+// nvkms_lock の中で呼ばれるので、答えを使い終わるまで close は data を捨てられない
+void *nvkms_get_per_open_data(int fd)
+{
+    struct nvkms_per_open *o = aios_nv_kms_fd(fd);
+    return o ? o->data : NULL;
+}
+
+NvBool nvkms_fd_is_nvidia_chardev(int fd) { return aios_nv_is_fd(fd) != 0; }
 
 // ---- os.c が呼ぶもの ----
 

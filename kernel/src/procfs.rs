@@ -16,6 +16,7 @@
 //   /proc/net/tcp, udp  ソケットの一覧 (ss や netstat が読む)
 //   /proc/net/dev       インターフェースごとの送り受けの数 (psutil や ifconfig が読む)
 //   /proc/net/pnp       DHCP でもらった DNS (Linux の ip=dhcp と同じ形。/etc/resolv.conf はここへのリンク)
+//   /proc/driver/...    ドライバの置くもの (NVIDIA: nvidia.rs)
 //   /proc/sys/...       カーネルの値 (sysctl.rs の表。root は書ける)
 use crate::proc::{self, Proc, State};
 use crate::vfs::*;
@@ -31,9 +32,39 @@ const ERANGE: i64 = 34;
 const CAP_SYS_TIME: u32 = 25;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
 
+/// /proc/driver の下のファイル (Linux ではドライバが proc_create で置く): (driver からのパス, 中身)
+static DRIVER: crate::spinlock::SpinLock<Vec<(String, String)>> = crate::spinlock::SpinLock::new(Vec::new());
+
+#[cfg(aios_nvidia)]
+pub fn add_driver(path: &str, text: String) {
+    DRIVER.lock().push((path.into(), text));
+}
+
+/// DRIVER の i 番目のパスの、はじめの d 個 (d が 0 なら /proc/driver) の、すぐ下にあるもの: (名前, ノード)
+fn driver_dir(i: u16, d: u8) -> Vec<(String, Node)> {
+    let l = DRIVER.lock();
+    let mut v: Vec<(String, Node)> = Vec::new();
+    let of = l.get(i as usize).map_or("", |e| &e.0);
+    for (j, (path, _)) in l.iter().enumerate() {
+        if path.split('/').zip(of.split('/')).take(d as usize).all(|(a, b)| a == b)
+            && let Some(name) = path.split('/').nth(d as usize)
+            && v.iter().all(|e| e.0 != name)
+        {
+            v.push((name.into(), Node::Driver(j as u16, d + 1)));
+        }
+    }
+    v
+}
+
+fn driver_is_dir(i: u16, d: u8) -> bool {
+    d == 0 || DRIVER.lock().get(i as usize).is_some_and(|e| e.0.split('/').count() > d as usize)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     Root,
+    /// /proc/driver: DRIVER の番号と、そのパスのはじめのいくつか
+    Driver(u16, u8),
     /// /proc/cgroups (cgroup.rs: controller がないので見出しだけ) と /proc/filesystems (mount(2) で使える種類)
     Cgroups,
     Filesystems,
@@ -325,6 +356,7 @@ impl ProcInode {
             Node::NetStub(i) => 18 + i as u64,
             Node::SysDir(i, d) => 0x100 + i as u64 * 8 + d as u64,
             Node::Sys(i) => 0x1000 + i as u64,
+            Node::Driver(i, d) => 0x2000 + i as u64 * 8 + d as u64,
             Node::Pid(p) => (p as u64) << 16 | 1,
             Node::Stat(p) => (p as u64) << 16 | 2,
             Node::Status(p) => (p as u64) << 16 | 3,
@@ -610,6 +642,7 @@ impl ProcInode {
             Node::Diskstats => crate::block::proc_diskstats(),
             Node::Partitions => crate::block::proc_partitions(),
             Node::Buddyinfo => buddyinfo(),
+            Node::Driver(i, d) if !driver_is_dir(i, d) => DRIVER.lock()[i as usize].1.clone(),
             Node::SysvipcShm => crate::shm::proc_text(),
             Node::SysvipcMsg => crate::msg::proc_text(),
             Node::SysvipcSem => crate::sem::proc_text(),
@@ -1347,6 +1380,7 @@ impl Inode for ProcInode {
     fn meta(&self) -> Meta {
         let mode = match self.node {
             Node::Root | Node::Pid(_) | Node::NetDir | Node::SysvipcDir | Node::SysDir(..) | Node::AiDir | Node::AiFdDir | Node::AiStackDir => S_IFDIR | 0o555,
+            Node::Driver(i, d) if driver_is_dir(i, d) => S_IFDIR | 0o555,
             Node::AiCtl => S_IFREG | 0o664,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].any_write() => S_IFREG | 0o666,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].write_only() => S_IFREG | 0o200,
@@ -1780,6 +1814,8 @@ impl Inode for ProcInode {
             (Node::Root, "sysstat") => Node::Sysstat,
             (Node::Root, "modules") => Node::Modules,
             (Node::Root, "net") => Node::NetLink,
+            (Node::Root, "driver") => Node::Driver(0, 0),
+            (Node::Driver(i, d), _) if driver_is_dir(i, d) => driver_dir(i, d).into_iter().find(|e| e.0 == name).ok_or(-ENOENT)?.1,
             (Node::Root, "sysvipc") => Node::SysvipcDir,
             (Node::SysvipcDir, "shm") => Node::SysvipcShm,
             (Node::SysvipcDir, "msg") => Node::SysvipcMsg,
@@ -1943,6 +1979,7 @@ impl Inode for ProcInode {
                 add("sysstat".into(), Node::Sysstat);
                 add("modules".into(), Node::Modules);
                 add("net".into(), Node::NetLink);
+                add("driver".into(), Node::Driver(0, 0));
                 add("sysvipc".into(), Node::SysvipcDir);
                 if !crate::parts::off(crate::parts::Part::Aiproc) {
                     add("ai".into(), Node::AiDir);
@@ -1982,6 +2019,7 @@ impl Inode for ProcInode {
                     add(format!("{}", p.tgid), Node::AiFd(p.tgid));
                 }
             }
+            Node::Driver(i, d) if driver_is_dir(i, d) => driver_dir(i, d).into_iter().for_each(|(name, n)| add(name, n)),
             Node::SysvipcDir => {
                 add("msg".into(), Node::SysvipcMsg);
                 add("sem".into(), Node::SysvipcSem);

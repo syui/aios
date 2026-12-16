@@ -4230,6 +4230,7 @@ pub fn poll_until(fds: usize, nfds: usize, deadline: Option<u64>) -> R {
                             rev = (m & (events as u16 as u32 | 0x18)) as u16 as i16;
                             e[6..8].copy_from_slice(&rev.to_le_bytes());
                             if rev != 0 {
+                                f.borrow().poll_shown();
                                 count += 1;
                             }
                             continue;
@@ -4374,11 +4375,15 @@ pub fn select_until(nfds: usize, rd: usize, wr: usize, ex: usize, deadline: Opti
                 None => f.borrow().poll_mask(),
             };
             if let Some(m) = mask {
+                let before = count;
                 for (want, set, got) in [(r_, IN_SET, &mut got_r), (w_, OUT_SET, &mut got_w), (e_, EX_SET, &mut got_e)] {
                     if want && m & set != 0 {
                         got[i / 8] |= 1 << (i % 8);
                         count += 1;
                     }
+                }
+                if count > before {
+                    f.borrow().poll_shown();
                 }
                 continue;
             }

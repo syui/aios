@@ -36,8 +36,14 @@ unsafe extern "C" {
     fn aios_nv_close(f: *mut c_void);
     fn aios_nv_ioctl(f: *mut c_void, cmd: u32, arg: u64) -> i64;
     fn aios_nv_poll(f: *mut c_void) -> u32;
-    fn aios_nv_mmap(f: *mut c_void, n: u64, pa: *mut *const u64, hold: *mut *mut c_void) -> c_int;
+    fn aios_nv_poll_shown(f: *mut c_void);
+    fn aios_nv_mmap(f: *mut c_void, n: u64, ctx: *mut MapPages, hold: *mut *mut c_void) -> c_int;
     fn aios_nv_unhold(hold: *mut c_void);
+    fn aios_nv_proc(what: u32, minor: u32, p: *mut u8, n: u32) -> u32;
+    fn aios_nv_kms_open() -> *mut c_void;
+    fn aios_nv_kms_close(f: *mut c_void);
+    fn aios_nv_kms_ioctl(f: *mut c_void, cmd: u32, arg: u64) -> i64;
+    fn aios_nv_kms_poll(f: *mut c_void) -> u32;
 }
 
 // ---- 待つところとロック ----
@@ -273,7 +279,7 @@ struct Queue {
     waiters: AtomicU32,
 }
 
-const QUEUES: usize = 5;
+const QUEUES: usize = 6;
 static QUEUE: [Queue; QUEUES] = [const { Queue { list: SpinLock::new(VecDeque::new()), added: AtomicU64::new(0), done: AtomicU64::new(0), waiters: AtomicU32::new(0) } }; QUEUES];
 
 /// どこからでも (割り込みとスピンロックの中も)
@@ -417,6 +423,8 @@ const HEAD: usize = 16;
 static HELD: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
 /// 装置にわたしたページ (aios_nv_pages) の、まだ返っていない数
 static PAGES: AtomicUsize = AtomicUsize::new(0);
+/// 装置に見せているユーザーのページの数
+static PINNED: AtomicUsize = AtomicUsize::new(0);
 
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_alloc(size: u64) -> *mut u8 {
@@ -467,6 +475,58 @@ extern "C" fn aios_nv_put_pages(pa: u64, n: u64) {
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_get_page(pa: u64) {
+    PAGES.fetch_add(1, Relaxed);
+    crate::kalloc::get(aios_nv_ram(pa));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_page_refs(pa: u64) -> u32 {
+    crate::kalloc::refs(aios_nv_ram(pa)) as u32
+}
+
+/// いまのプロセスの、続いた n ページを装置に見せる (vm.rs の pin)
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_pin(va: u64, n: u64, write: c_int, p: *mut *mut u8) -> c_int {
+    // 大きなロックを長く持たないように、少しずつ
+    const STEP: u64 = 1024;
+    let mut done = 0;
+    while done < n {
+        let k = STEP.min(n - done);
+        let at = va.wrapping_add(done * PGSIZE as u64);
+        let Some(pages) = locked(|| crate::proc::current().pt().pin(at as usize, k as usize, write != 0)) else {
+            aios_nv_unpin(p, done);
+            return 0;
+        };
+        PINNED.fetch_add(pages.len(), Relaxed);
+        // SAFETY: p は n 個の入れもの
+        unsafe { core::ptr::copy_nonoverlapping(pages.as_ptr(), p.add(done as usize), pages.len()) };
+        done += k;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_unpin(p: *const *mut u8, n: u64) {
+    PINNED.fetch_sub(n as usize, Relaxed);
+    // SAFETY: pin の答え
+    unsafe { core::slice::from_raw_parts(p, n as usize) }.iter().for_each(|&p| crate::vm::unpin(p));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_page_pa(page: *mut u8) -> u64 {
+    v2p(page as usize) as u64
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_device_pages(va: u64, n: u64, pa: *mut u64) -> c_int {
+    let Some(v) = locked(|| crate::proc::current().pt().device_pages(va as usize, n as usize)) else { return 0 };
+    // SAFETY: pa は n 個の入れもの
+    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), pa, v.len()) };
+    1
+}
+
 /// RAM の番地の、カーネルのふつうの写し
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_ram(pa: u64) -> *mut u8 {
@@ -494,6 +554,9 @@ fn map(n: usize, mode: u32, pa: impl Fn(usize) -> usize) -> *mut u8 {
         1 => Cache::Combine,
         _ => Cache::Off,
     };
+    if vmap::full() && aios_nv_may_sleep() != 0 {
+        vmap::flush(each_cpu);
+    }
     let va = vmap::map(n, c, &pa).or_else(|| {
         // 窓を使いきった: 外したところを集めて、もう 1 度
         if aios_nv_may_sleep() == 0 {
@@ -608,9 +671,20 @@ extern "C" fn aios_nv_user_top() -> u64 {
 
 const MAJOR: u32 = 195;
 const CTL: u32 = 255;
+/// 画面の部品 (NVKMS) の /dev/nvidia-modeset。GPU ごとでなく 1 つ
+const KMS: u32 = 254;
 const QUEUE_CLOSE: u32 = 4;
 
-/// 開いたもの。中身はつなぎの struct file
+/// /dev の名前
+fn node(minor: u32) -> String {
+    match minor {
+        CTL => "nvidiactl".into(),
+        KMS => "nvidia-modeset".into(),
+        n => format!("nvidia{}", n),
+    }
+}
+
+/// 開いたもの。h はつなぎの struct file (KMS なら struct nvkms_per_open)
 struct NvFile {
     minor: u32,
     h: core::cell::Cell<*mut c_void>,
@@ -622,7 +696,7 @@ fn open(minor: u32, _flags: u32) -> Option<Result<Kind, i64>> {
     let f = Rc::new(NvFile { minor, h: core::cell::Cell::new(core::ptr::null_mut()) });
     f.h.set(unlocked(|| {
         aios_nv_flush(QUEUE_CLOSE);
-        unsafe { aios_nv_open(minor, Rc::as_ptr(&f) as *const c_void) }
+        unsafe { if minor == KMS { aios_nv_kms_open() } else { aios_nv_open(minor, Rc::as_ptr(&f) as *const c_void) } }
     }));
     (!f.h.get().is_null()).then(|| Ok(Kind::Ops(f as Rc<dyn FileOps>)))
 }
@@ -632,23 +706,55 @@ extern "C" fn close_job(h: *mut c_void) {
     unsafe { aios_nv_close(h) };
 }
 
+extern "C" fn close_kms(h: *mut c_void) {
+    // SAFETY: 同じく aios_nv_kms_open の
+    unsafe { aios_nv_kms_close(h) };
+}
+
 impl Drop for NvFile {
     /// 最後の fd か写しか、RM の持っていた参照がなくなった。片づけは長く眠るので、ここではしない
     fn drop(&mut self) {
         if !self.h.get().is_null() {
-            aios_nv_queue(QUEUE_CLOSE, close_job, self.h.get());
+            aios_nv_queue(QUEUE_CLOSE, if self.minor == KMS { close_kms } else { close_job }, self.h.get());
         }
     }
+}
+
+/// aios_nv_mmap が 1 枚ずつ答えるところ
+struct MapPages {
+    v: Vec<*mut u8>,
+    full: bool,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_map_page(p: *mut MapPages, pa: u64) {
+    // SAFETY: aios_nv_mmap に渡したもの
+    let p = unsafe { &mut *p };
+    if p.full || p.v.try_reserve(1).is_err() {
+        p.full = true;
+    } else {
+        p.v.push(aios_nv_ram(pa));
+    }
+}
+
+/// kind は aios.h の AIOS_NV_MAP_*
+fn backing(pages: Vec<*mut u8>, kind: c_int, hold: Rc<dyn core::any::Any>) -> crate::vm::Backing {
+    use crate::arch::paging::{PTE_COMBINE, PTE_DEVICE, PTE_UNCACHED};
+    let dev = [0, PTE_DEVICE, PTE_DEVICE | PTE_COMBINE, PTE_DEVICE | PTE_UNCACHED][(kind >> 1) as usize & 3];
+    crate::vm::Backing::Pages { pages: Rc::new(pages), off: 0, ro: kind & 1 == 0, dev, hold: Some(hold) }
 }
 
 /// mmap の写し。あるあいだ、RM が返してもページは空かない
 struct NvMap {
     _file: Rc<NvFile>,
     hold: *mut c_void,
+    /// RM が借りているページ (os_lock_user_pages) の写し: RM が返しても空かないように、1 枚ずつ持つ
+    pages: Vec<*mut u8>,
 }
 
 impl Drop for NvMap {
     fn drop(&mut self) {
+        self.pages.iter().for_each(|&p| crate::kalloc::put(p));
         // SAFETY: aios_nv_mmap の答え
         unsafe { aios_nv_unhold(self.hold) };
     }
@@ -656,7 +762,7 @@ impl Drop for NvMap {
 
 impl FileOps for NvFile {
     fn describe(&self) -> String {
-        if self.minor == CTL { "/dev/nvidiactl".into() } else { format!("/dev/nvidia{}", self.minor) }
+        format!("/dev/{}", node(self.minor))
     }
     fn opened(&self) -> bool {
         true
@@ -672,14 +778,20 @@ impl FileOps for NvFile {
     }
     fn poll_mask(&self) -> Option<u32> {
         // SAFETY: 開いているあいだは生きている (下の 2 つも)
-        Some(unsafe { aios_nv_poll(self.h.get()) })
+        Some(unsafe { if self.minor == KMS { aios_nv_kms_poll(self.h.get()) } else { aios_nv_poll(self.h.get()) } })
+    }
+    fn poll_shown(&self) {
+        if self.minor != KMS {
+            unsafe { aios_nv_poll_shown(self.h.get()) };
+        }
     }
     fn poll_keys(&self) -> Option<Vec<usize>> {
         Some(vec![self.h.get() as usize])
     }
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
-        let h = self.h.get() as usize;
-        let r = unlocked(|| unsafe { aios_nv_ioctl(h as *mut c_void, req as u32, arg as u64) });
+        let h = self.h.get();
+        let call = if self.minor == KMS { aios_nv_kms_ioctl } else { aios_nv_ioctl };
+        let r = unlocked(|| unsafe { call(h, req as u32, arg as u64) });
         Some(if r < 0 { Err(r) } else { Ok(r) })
     }
     fn mmap_shared_only(&self) -> bool {
@@ -688,34 +800,58 @@ impl FileOps for NvFile {
     /// すぐ前の ioctl (NV_ESC_RM_MAP_MEMORY など) が決めたものを写す
     fn mmap(&self, fr: &FileRef, off: usize, len: usize, _prot: u64) -> Option<Result<crate::vm::Backing, i64>> {
         const EINVAL: i64 = 22;
+        const ENOMEM: i64 = 12;
+        if self.minor == KMS {
+            return Some(Err(-1));
+        }
         if off != 0 {
             return Some(Err(-EINVAL));
         }
         let file = fr.borrow().kind.ops::<NvFile>()?;
-        let n = len.div_ceil(PGSIZE);
-        let (mut pa, mut hold) = (core::ptr::null(), core::ptr::null_mut());
+        let mut pages = MapPages { v: Vec::new(), full: false };
+        let mut hold = core::ptr::null_mut();
         // SAFETY: 眠らない
-        let r = unsafe { aios_nv_mmap(file.h.get(), n as u64, &mut pa, &mut hold) };
+        let r = unsafe { aios_nv_mmap(file.h.get(), len.div_ceil(PGSIZE) as u64, &mut pages, &mut hold) };
         if r < 0 {
             return Some(Err(r as i64));
         }
-        let map = NvMap { _file: file, hold };
-        // SAFETY: n 個あって、map があるあいだは変わらない
-        let pages = unsafe { core::slice::from_raw_parts(pa, n) }.iter().map(|&p| aios_nv_ram(p)).collect();
-        Some(Ok(crate::vm::Backing::Pages { pages: Rc::new(pages), off: 0, ro: r == 0, hold: Some(Rc::new(map)) }))
+        let mut map = NvMap { _file: file, hold, pages: Vec::new() };
+        if pages.full {
+            return Some(Err(-ENOMEM));
+        }
+        if r >> 1 == 0 && hold.is_null() {
+            map.pages = pages.v.clone();
+            map.pages.iter().for_each(|&p| crate::kalloc::get(p));
+        }
+        Some(Ok(backing(pages.v, r, Rc::new(map))))
     }
 }
 
-/// いまのプロセスの fd が /dev/nvidia* なら、つなぎの struct file (put_fd まで閉じられない)
+/// いまのプロセスの fd が NVIDIA の装置なら (大きなロックの中で)
+fn nv_file(fd: c_int) -> Option<Rc<NvFile>> {
+    let f = if fd < 0 { None } else { crate::proc::current().files().get(fd as u64).cloned() };
+    f.and_then(|f| f.borrow().kind.ops::<NvFile>())
+}
+
+/// いまのプロセスの fd が /dev/nvidiactl か GPU なら、つなぎの struct file (put_fd まで閉じられない)
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_get_fd(fd: c_int) -> *mut c_void {
     locked(|| {
-        let f = if fd < 0 { None } else { crate::proc::current().files().get(fd as u64).cloned() };
-        let Some(f) = f.and_then(|f| f.borrow().kind.ops::<NvFile>()) else { return core::ptr::null_mut() };
+        let Some(f) = nv_file(fd).filter(|f| f.minor != KMS) else { return core::ptr::null_mut() };
         let h = f.h.get();
         core::mem::forget(f);
         h
     })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_kms_fd(fd: c_int) -> *mut c_void {
+    locked(|| nv_file(fd).filter(|f| f.minor == KMS).map_or(core::ptr::null_mut(), |f| f.h.get()))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_is_fd(fd: c_int) -> c_int {
+    locked(|| nv_file(fd).is_some()) as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -987,6 +1123,7 @@ pub fn init() {
     run(b"nvidia-gpu", worker::<2>);
     run(b"nvidia-work", worker::<3>);
     run(b"nvidia-close", worker::<4>);
+    run(b"nvidia-modeset", worker::<5>);
     run(b"nvidia-timer", timer_thread);
     if test {
         for name in [&b"nvidia"[..], b"nvidia-1", b"nvidia-2", b"nvidia-3"] {
@@ -997,11 +1134,31 @@ pub fn init() {
     }
 }
 
-/// 動きだした GPU の /dev のノード (Linux では nvidia-modprobe か udev の決まりが作る)
-fn add_nodes(minor: u32) {
+/// /proc/driver/nvidia の中身 (what は aios.h の AIOS_NV_PARAMS など)
+fn proc_text(what: u32, minor: u32) -> String {
+    let mut b = vec![0u8; 4096];
+    // SAFETY: b の長さまでしか書かない
+    let n = unsafe { aios_nv_proc(what, minor, b.as_mut_ptr(), b.len() as u32) };
+    b.truncate(n as usize);
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+/// 動きだした GPU の、/dev のノードと /dev/char のリンク (Linux では nvidia-modprobe か udev の決まりが作る) と、
+/// /proc/driver/nvidia と /sys/module
+fn add_nodes(minor: u32, d: &crate::pci::Dev, texts: [String; 3]) {
     crate::file::register_chrdev(MAJOR, open);
-    crate::fs::add_dev("nvidiactl", 0o666, false, MAJOR, CTL);
-    crate::fs::add_dev(&format!("nvidia{}", minor), 0o666, false, MAJOR, minor);
+    for m in [CTL, KMS, minor] {
+        crate::fs::add_dev(&node(m), 0o666, false, MAJOR, m);
+        crate::fs::add_dev_link(&format!("char/{}:{}", MAJOR, m), &format!("../{}", node(m)));
+    }
+    let [params, version, info] = texts;
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if !ONCE.swap(true, Relaxed) {
+        crate::procfs::add_driver("nvidia/params", params);
+        crate::procfs::add_driver("nvidia/version", version);
+        ["nvidia", "nvidia_modeset"].into_iter().for_each(crate::sysfs::add_module);
+    }
+    crate::procfs::add_driver(&format!("nvidia/gpus/{}/information", d.name()), info);
 }
 
 extern "C" fn start_thread() -> ! {
@@ -1017,7 +1174,8 @@ extern "C" fn start_thread() -> ! {
             let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
             if bad.is_empty() {
                 crate::pci::bind(i, "nvidia");
-                locked(|| add_nodes(minor));
+                let texts = [0, 1, 2].map(|what| proc_text(what, minor));
+                locked(|| add_nodes(minor, d, texts));
                 println!("nvidia: {} {:04x}:{:04x} is running, RM {} ({} ms)", d.name(), d.vendor, d.device, text(unsafe { aios_nv_version() }), ms);
             } else {
                 println!("nvidia: {} {:04x}:{:04x} does not start: {} ({} ms)", d.name(), d.vendor, d.device, bad, ms);
@@ -1298,6 +1456,99 @@ fn test_edu() -> Option<bool> {
     Some(ok)
 }
 
+/// ユーザーの写しのたしかめ (test/nvidia-map.c): /dev/nvidia-test は、edu の BAR の mmap と、ユーザーのページを装置に見せる ioctl
+struct TestDev {
+    bar: u64,
+    size: u64,
+    pins: core::cell::RefCell<Vec<*mut u8>>,
+}
+
+const TEST: u32 = 253;
+
+fn open_test(_minor: u32, _flags: u32) -> Option<Result<Kind, i64>> {
+    let (bar, size) = crate::pci::devs().iter().position(|d| d.vendor == 0x1234 && d.device == 0x11e8).map_or((0, 0), |i| {
+        let mut p = PciInfo { vendor: 0, device: 0, subvendor: 0, subdevice: 0, class: 0, bus: 0, slot: 0, func: 0, bar: [0; 6], size: [0; 6] };
+        aios_nv_pci_info(i as u64 + 1, &mut p);
+        (p.bar[0], p.size[0])
+    });
+    Some(Ok(Kind::Ops(Rc::new(TestDev { bar, size, pins: core::cell::RefCell::new(Vec::new()) }) as Rc<dyn FileOps>)))
+}
+
+impl Drop for TestDev {
+    fn drop(&mut self) {
+        let p = self.pins.get_mut();
+        aios_nv_unpin(p.as_ptr(), p.len() as u64);
+    }
+}
+
+impl FileOps for TestDev {
+    fn describe(&self) -> String {
+        "/dev/nvidia-test".into()
+    }
+    fn opened(&self) -> bool {
+        true
+    }
+    fn stat(&self) -> crate::file::Stat {
+        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o666, (MAJOR as u64) << 8 | TEST as u64)
+    }
+    fn mount(&self) -> (u64, bool) {
+        crate::file::dev_mount(&self.describe())
+    }
+    fn can_rw(&self) -> (bool, bool) {
+        (false, false)
+    }
+    /// 1 [番地, 数, 書くか] を見せる。2 と 3 [何枚目, ページの中の場所, 8 バイト] を装置のかわりに書く・読む。4 みな返す。
+    /// 5 [番地, 数] が装置のメモリか (はじめの番地)。6 見せているページの数 (みなで)
+    fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
+        let mut a = [0u64; 3];
+        let size = size_of_val(&a) as u64;
+        if aios_nv_copy_in(a.as_mut_ptr().cast(), arg as u64, size) == 0 {
+            return Some(Err(-14));
+        }
+        let mut p = self.pins.borrow_mut();
+        let mut v = vec![core::ptr::null_mut(); a[1].min(1 << 16) as usize];
+        let word = |p: &Vec<*mut u8>| p.get(a[0] as usize).filter(|_| a[1] <= 4088 && a[1] % 8 == 0).map(|p| p.wrapping_add(a[1] as usize) as *mut u64);
+        Some(match req {
+            1 if aios_nv_pin(a[0], a[1], a[2] as c_int, v.as_mut_ptr()) != 0 => {
+                p.extend(v);
+                Ok(0)
+            }
+            // SAFETY: 見せているあいだは空かないページの中
+            2 if let Some(w) = word(&p) => {
+                unsafe { w.write_volatile(a[2]) };
+                Ok(0)
+            }
+            3 if let Some(w) = word(&p) => {
+                a[2] = unsafe { w.read_volatile() };
+                Ok(aios_nv_copy_out(arg as u64, a.as_ptr().cast(), size) as i64 - 1)
+            }
+            4 => {
+                aios_nv_unpin(p.as_ptr(), p.len() as u64);
+                p.clear();
+                Ok(0)
+            }
+            5 => {
+                let mut pa = vec![0u64; v.len()];
+                if aios_nv_device_pages(a[0], v.len() as u64, pa.as_mut_ptr()) != 0 { Ok(pa.first().map_or(0, |p| (p - self.bar) as i64)) } else { Err(-14) }
+            }
+            6 => Ok(PINNED.load(SeqCst) as i64),
+            _ => Err(-22),
+        })
+    }
+    fn mmap_shared_only(&self) -> bool {
+        true
+    }
+    /// off の上のほう (28 ビット目から) が写しかた (aios.h の AIOS_NV_MAP_*)、下が BAR の中
+    fn mmap(&self, _fr: &FileRef, off: usize, len: usize, _prot: u64) -> Option<Result<crate::vm::Backing, i64>> {
+        let (kind, at) = (off >> 28, (off & 0xfff_ffff) as u64);
+        if !(2..8).contains(&kind) || at + len as u64 > self.size {
+            return Some(Err(-22));
+        }
+        let pages = (0..len.div_ceil(PGSIZE) as u64).map(|i| aios_nv_ram(self.bar + at + i * PGSIZE as u64)).collect();
+        Some(Ok(backing(pages, kind as c_int, Rc::new(()))))
+    }
+}
+
 /// ファイルを読む: /bin/sh をまるごと
 fn test_file() -> bool {
     let (mut p, mut n) = (core::ptr::null(), 0);
@@ -1318,16 +1569,32 @@ fn test() {
     let word = |ok| if ok { "ok" } else { "FAILED" };
     println!("nvidia: locks {} (4 threads: {:?} of {:?}, {} torn)", word(ok), got, want, TORN.load(SeqCst));
     let (map, later, edu, file) = (test_map(), test_later(), test_edu(), test_file());
+    locked(|| {
+        crate::file::register_chrdev(MAJOR, open_test);
+        crate::fs::add_dev("nvidia-test", 0o666, false, MAJOR, TEST);
+    });
     println!("nvidia: map {}, queues and timers {}, device {}, file {}", word(map), word(later), edu.map_or("not there", word), word(file));
     let ok = ok && map && later && edu != Some(false) && file;
 
     let t0 = crate::timer::uptime_ns();
     let mut bad = "";
     let mut held = (0, 0);
+    let mut kms = false;
     let stack = stack_use(|| {
         bad = text(unsafe { aios_nv_start() });
         held = (HELD.0.load(Relaxed), HELD.1.load(Relaxed));
         if bad.is_empty() {
+            let f = unsafe { aios_nv_kms_open() };
+            kms = !f.is_null() && unsafe { aios_nv_kms_poll(f) } == 0;
+            if kms {
+                unsafe { aios_nv_kms_close(f) };
+            }
+            let (params, version) = (proc_text(0, 0), proc_text(1, 0));
+            locked(|| {
+                crate::procfs::add_driver("nvidia/params", params);
+                crate::procfs::add_driver("nvidia/version", version);
+                crate::fs::add_dev_link(&format!("char/{}:{}", MAJOR, TEST), "../nvidia-test");
+            });
             unsafe { aios_nv_stop() };
         }
     });
@@ -1337,6 +1604,7 @@ fn test() {
         return;
     }
     let left = (HELD.0.load(Relaxed), HELD.1.load(Relaxed));
+    let ok = ok && kms;
     println!(
         "nvidia: test {}: RM {} started and stopped in {} us, {} KiB in {} blocks, {} bytes in {} blocks and {} pages left, {} of {} bytes of stack",
         word(ok),

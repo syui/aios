@@ -44,6 +44,10 @@ if [ "$(git -C "$src" rev-parse HEAD 2>/dev/null || true)" != "$COMMIT" ]; then
   git -C "$src" checkout -q FETCH_HEAD
   [ "$(git -C "$src" rev-parse HEAD)" = "$COMMIT" ]
 fi
+# 直すところ (bar1-reuse.patch: BAR1 の写しをやめても残る表。番地が鍵なので、アロケータしだいでふえつづける)
+for p in "$here"/*.patch; do
+  git -C "$src" apply -R --check "$p" 2>/dev/null || git -C "$src" apply "$p"
+done
 
 # 2 つの部品。だれがいつ建てたかは入れない (入れるのは版だけ)
 for d in nvidia nvidia-modeset; do

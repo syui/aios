@@ -14,6 +14,9 @@ pub const PTE_UXN: u64 = 1 << 54;
 pub const PTE_COW: u64 = 1 << 55;
 pub const PTE_PROTNONE: u64 = 1 << 56;
 pub const PTE_SWAP: u64 = 1 << 57;
+/// 装置のメモリを写したもの (x86_64 の NVIDIA のドライバだけ)
+pub const PTE_DEVICE: u64 = 0;
+pub const PTE_DEVICE_BITS: u64 = 0;
 pub const PTE_ADDR: u64 = 0x0000_ffff_ffff_f000;
 
 pub const MAXVA: usize = 1 << 39;

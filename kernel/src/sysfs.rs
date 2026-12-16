@@ -233,6 +233,14 @@ static HOTPLUG_ON: [core::sync::atomic::AtomicBool; 3] =
 /// ネットワークのインターフェース: eth0 と lo (番号は netlink と ioctl の SIOCGIFINDEX と同じ: lo 1、eth0 2)
 const NETS: [&str; 2] = ["eth0", "lo"];
 
+/// モジュールとして見せるドライバ (NVIDIA: ユーザーの側のライブラリが、/sys/module/nvidia/initstate で動いているかを見る)
+static MODULES: crate::spinlock::SpinLock<Vec<&'static str>> = crate::spinlock::SpinLock::new(Vec::new());
+
+#[cfg(aios_nvidia)]
+pub fn add_module(name: &'static str) {
+    MODULES.lock().push(name);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
     Root,
@@ -334,6 +342,9 @@ enum Node {
     ModAa,
     ModAaParams,
     ModAaEnabled,
+    /// /sys/module/NAME (MODULES の番号) と、その initstate
+    Mod(u8),
+    ModInit(u8),
     Firmware,
     Efi,
     EfiFile(u8),
@@ -1083,6 +1094,8 @@ impl SysInode {
             Node::ModAa => 13,
             Node::ModAaParams => 14,
             Node::ModAaEnabled => 15,
+            Node::Mod(i) => 0xb_1000 + i as u64 * 2,
+            Node::ModInit(i) => 0xb_1001 + i as u64 * 2,
             Node::Firmware => 16,
             Node::Efi => 17,
             Node::EfiVars => 18,
@@ -1234,7 +1247,7 @@ impl SysInode {
     fn is_dir(&self) -> bool {
         matches!(
             self.node,
-            Node::Root | Node::Block | Node::Disk | Node::Queue | Node::Part(_) | Node::Class | Node::ClassNet | Node::Net(_) | Node::NetStats(_) | Node::Devices | Node::System | Node::Cpu | Node::Vulns | Node::CpuN(_) | Node::Kernel | Node::Security | Node::Fs | Node::FsCgroup | Node::FsFuse | Node::FsFuseConns | Node::KernelCgroup | Node::Module | Node::ModAa | Node::ModAaParams | Node::Firmware | Node::Efi | Node::EfiVars | Node::Acpi | Node::AcpiTables | Node::AcpiSub(_) | Node::AcpiHotplug | Node::AcpiHp(_)
+            Node::Root | Node::Block | Node::Disk | Node::Queue | Node::Part(_) | Node::Class | Node::ClassNet | Node::Net(_) | Node::NetStats(_) | Node::Devices | Node::System | Node::Cpu | Node::Vulns | Node::CpuN(_) | Node::Kernel | Node::Security | Node::Fs | Node::FsCgroup | Node::FsFuse | Node::FsFuseConns | Node::KernelCgroup | Node::Module | Node::ModAa | Node::ModAaParams | Node::Mod(_) | Node::Firmware | Node::Efi | Node::EfiVars | Node::Acpi | Node::AcpiTables | Node::AcpiSub(_) | Node::AcpiHotplug | Node::AcpiHp(_)
                 | Node::Dev | Node::DevChar | Node::Bus | Node::BusPlatform | Node::Platform | Node::VPlat(_) | Node::Virtio(_) | Node::PlatClass(_) | Node::Chr(_) | Node::ClassOf(_)
                 | Node::BusVirtio | Node::BusVirtioDevs | Node::BusVirtioDrivers | Node::VirtioDrv(_) | Node::BusPlatDevs | Node::BusPlatDrivers | Node::PlatDrv(_)
                 | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualNet | Node::VPlatInput(_)
@@ -1353,7 +1366,8 @@ impl SysInode {
             Node::CpuOnline(n) => Node::CpuN(n),
             Node::Vuln(_) => Node::Vulns,
             Node::Security => Node::Kernel,
-            Node::ModAa => Node::Module,
+            Node::ModAa | Node::Mod(_) => Node::Module,
+            Node::ModInit(i) => Node::Mod(i),
             Node::ModAaParams => Node::ModAa,
             Node::ModAaEnabled => Node::ModAaParams,
             Node::Efi | Node::Acpi => Node::Firmware,
@@ -1748,6 +1762,7 @@ impl SysInode {
             Node::Vuln(i) => crate::cpuvuln::show(VULN_FILES[i as usize]),
             Node::KernelCgroupFile(0) => crate::cgroup::delegate_text().into(),
             Node::KernelCgroupFile(_) => crate::cgroup::features_text().into(),
+            Node::ModInit(_) => "live\n".into(),
             Node::ModAaEnabled => if crate::parts::off(crate::parts::Part::Apparmor) { "N\n".into() } else { "Y\n".into() },
             Node::EfiFile(0) => "64\n".into(),
             // FADT の Preferred_PM_Profile (Linux の acpi_show_profile)
@@ -2288,6 +2303,8 @@ impl Inode for SysInode {
             Node::AcpiTables => Node::AcpiTable(crate::acpi::sysfs_tables().iter().position(|(n, _)| n == name).ok_or(-ENOENT)? as u8),
             Node::Kernel if name == "security" => Node::Security,
             Node::Module if name == "apparmor" => Node::ModAa,
+            Node::Module => Node::Mod(MODULES.lock().iter().position(|m| *m == name).ok_or(-ENOENT)? as u8),
+            Node::Mod(i) if name == "initstate" => Node::ModInit(i),
             Node::ModAa if name == "parameters" => Node::ModAaParams,
             Node::ModAaParams if name == "enabled" => Node::ModAaEnabled,
             Node::Block if let Some(c) = crate::sysscsi::blocks().into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
@@ -2469,7 +2486,13 @@ impl Inode for SysInode {
                 add("cgroup".into(), Node::KernelCgroup);
             }
             Node::Security => {}
-            Node::Module => add("apparmor".into(), Node::ModAa),
+            Node::Module => {
+                add("apparmor".into(), Node::ModAa);
+                for (i, m) in MODULES.lock().iter().enumerate() {
+                    add((*m).into(), Node::Mod(i as u8));
+                }
+            }
+            Node::Mod(i) => add("initstate".into(), Node::ModInit(i)),
             Node::ModAa => add("parameters".into(), Node::ModAaParams),
             Node::ModAaParams => add("enabled".into(), Node::ModAaEnabled),
             Node::Block => {

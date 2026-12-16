@@ -87,6 +87,25 @@ pub fn remove_dev(path: &str, blk: bool, ma: u32, mi: u32) {
     }
 }
 
+/// add_dev と同じく、/dev ができるまで覚えておくリンク (/dev の下のパス, 指す先)
+static DEV_LINKS: crate::spinlock::SpinLock<alloc::vec::Vec<(String, String)>> = crate::spinlock::SpinLock::new(alloc::vec::Vec::new());
+
+/// /dev/PATH に TO へのリンクを (同じ名前があればそのまま)
+#[cfg(aios_nvidia)]
+pub fn add_dev_link(path: &str, to: &str) {
+    if DEV_NODES.lock().is_some() {
+        return DEV_LINKS.lock().push((path.into(), to.into()));
+    }
+    make_dev_link(path, to);
+}
+
+fn make_dev_link(path: &str, to: &str) {
+    let (dir, name) = path.rsplit_once('/').map_or(("dev".into(), path), |(d, n)| (alloc::format!("dev/{}", d), n));
+    if let Ok(d) = vfs::mkdir_p(&dir, 0o755) {
+        let _ = d.create(name, 0o777, NewNode::Symlink(to.into()));
+    }
+}
+
 fn make_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
     let (dir, name) = path.rsplit_once('/').map_or(("dev".into(), path), |(d, n)| (alloc::format!("dev/{}", d), n));
     let Ok(d) = vfs::mkdir_p(&dir, 0o755) else { return };
@@ -127,6 +146,10 @@ fn setup_dirs() {
     let pending = DEV_NODES.lock().take().unwrap_or_default();
     for (path, mode, blk, ma, mi) in pending {
         make_dev(&path, mode, blk, ma, mi);
+    }
+    let links = core::mem::take(&mut *DEV_LINKS.lock());
+    for (path, to) in links {
+        make_dev_link(&path, &to);
     }
     // 疑似端末の子の口 (/dev/pts/N) は ptmx を開くたびにここへ作る
     let _ = vfs::mkdir_p("dev/pts", 0o755);

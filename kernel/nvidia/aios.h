@@ -37,7 +37,7 @@ void aios_nv_sleep_us(aios_u64 us); // 眠れないところなら回って待�
 void aios_nv_spin_us(aios_u64 us);  // 眠らない
 
 // あとでする仕事の列。どこからでも入れられ、列ごとに 1 つのスレッドが順にする
-enum { AIOS_NV_Q_IRQ, AIOS_NV_Q_FAULT, AIOS_NV_Q_GPU, AIOS_NV_Q_WORK, AIOS_NV_Q_CLOSE };
+enum { AIOS_NV_Q_IRQ, AIOS_NV_Q_FAULT, AIOS_NV_Q_GPU, AIOS_NV_Q_WORK, AIOS_NV_Q_CLOSE, AIOS_NV_Q_KMS };
 void aios_nv_queue(aios_u32 q, void (*f)(void *), void *data);
 void aios_nv_flush(aios_u32 q); // ここまでに入れたものが終わるまで待つ
 
@@ -52,6 +52,8 @@ void aios_nv_free(void *p);
 // 装置にわたす、続いた n ページ (0 にしてある)。番地は物理で、バスの番地も同じ。0 は取れなかった
 aios_u64 aios_nv_pages(aios_u64 n);
 void aios_nv_put_pages(aios_u64 pa, aios_u64 n);
+void aios_nv_get_page(aios_u64 pa); // 参照を 1 つ足す (返すのは put_pages)
+aios_u32 aios_nv_page_refs(aios_u64 pa);
 void *aios_nv_ram(aios_u64 pa); // RAM の番地の、カーネルのふつうの写し
 // n ページをつづいた番地に写す (map はばらばらの pa[i]、map_range はつづいた pa から)
 enum { AIOS_NV_CACHED, AIOS_NV_COMBINED, AIOS_NV_UNCACHED };
@@ -96,9 +98,18 @@ aios_u32 aios_nv_irq(aios_u64 dev, void (*f)(void *), void *data); // MSI が来
 // いまのプロセスのメモリとの写し (できれば 1)
 int aios_nv_copy_in(void *d, aios_u64 s, aios_u64 n);
 int aios_nv_copy_out(aios_u64 d, const void *s, aios_u64 n);
+// いまのプロセスの、続いた n ページを装置に見せる (できれば 1。p に 1 枚ずつ)。返すのは unpin
+int aios_nv_pin(aios_u64 va, aios_u64 n, int write, void **p);
+void aios_nv_unpin(void **p, aios_u64 n);
+aios_u64 aios_nv_page_pa(void *page);
+// いまのプロセスの n ページが装置のメモリの写しなら、その番地 (そうなら 1)
+int aios_nv_device_pages(aios_u64 va, aios_u64 n, aios_u64 *pa);
+void aios_nv_map_page(void *ctx, aios_u64 pa); // aios_nv_mmap から
 // いまのプロセスの fd が /dev/nvidia* なら、aios_nv_open の答え (閉じられないように持つ。返すのは put_fd に owner で)
 void *aios_nv_get_fd(int fd);
 void aios_nv_put_fd(void *owner);
+void *aios_nv_kms_fd(int fd);   // /dev/nvidia-modeset なら、aios_nv_kms_open の答え (持たない)
+int aios_nv_is_fd(int fd);      // NVIDIA の装置 (どれでも) か
 int aios_nv_has_fd(aios_u32 minor); // いまのプロセスが /dev/nvidiaMINOR を開いているか
 void aios_nv_poll_wake(void *file); // どこからでも
 
@@ -113,13 +124,28 @@ const char *aios_nv_version(void);
 const char *aios_nv_start(void);
 void aios_nv_stop(void);
 const char *aios_nv_probe(aios_u64 dev, aios_u32 *minor); // start のあとで、GPU を 1 つ始める
+// /proc/driver/nvidia の中身を p に (長さを返す): params と version と、gpus/*/information
+enum { AIOS_NV_PARAMS, AIOS_NV_VERSION, AIOS_NV_GPU };
+aios_u32 aios_nv_proc(aios_u32 what, aios_u32 minor, char *p, aios_u32 n);
 
 // /dev/nvidiactl (minor は 255) と /dev/nvidiaMINOR。負の答えは -errno
 void *aios_nv_open(aios_u32 minor, void *owner); // なければ NULL
 void aios_nv_close(void *file);
 long aios_nv_ioctl(void *file, aios_u32 cmd, aios_u64 arg);
 aios_u32 aios_nv_poll(void *file);
-// すぐ前の ioctl が決めた写し。pa は n ページの番地で、*hold を unhold に返すまで変わらない。答えは書けるか (1 か 0)
-int aios_nv_mmap(void *file, aios_u64 n, const aios_u64 **pa, void **hold);
+void aios_nv_poll_shown(void *file);
+// すぐ前の ioctl が決めた n ページの写し。中身は aios_nv_map_page(ctx, 番地) で 1 枚ずつ。*hold は、写しがなくなったら unhold に返す
+// (RAM で NULL なら、借りているページ: 呼んだほうが 1 枚ずつ持つ)。答えは AIOS_NV_MAP_* (RAM か、装置のメモリのキャッシュのしかたに、書けるなら WRITE を足す)
+int aios_nv_mmap(void *file, aios_u64 n, void *ctx, void **hold);
+enum { AIOS_NV_MAP_WRITE = 1, AIOS_NV_MAP_RAM = 0, AIOS_NV_MAP_CACHED = 2, AIOS_NV_MAP_COMBINED = 4, AIOS_NV_MAP_UNCACHED = 6 };
 void aios_nv_unhold(void *hold);
+
+// /dev/nvidia-modeset (kms.c)
+void *aios_nv_kms_open(void);
+void aios_nv_kms_close(void *file);
+long aios_nv_kms_ioctl(void *file, aios_u32 cmd, aios_u64 arg);
+aios_u32 aios_nv_kms_poll(void *file);
+// kms.c が os.c に頼むもの: 動いている GPU を info に並べて数を返す、使う・使い終わる (あれば 1)
+aios_u32 aios_nv_gpu_list(void *info);
+int aios_nv_gpu_use(aios_u32 id, int on, int reset_aware);
 #endif

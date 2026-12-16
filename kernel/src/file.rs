@@ -211,6 +211,8 @@ pub trait FileOps: core::any::Any {
     fn poll_mask(&self) -> Option<u32> {
         None
     }
+    /// poll_mask の答えを、poll、select か epoll_wait で人に渡した: 1 度だけ見せるものは、ここで消す
+    fn poll_shown(&self) {}
     /// poll で待つときの印 (None はわからない)
     fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         None
@@ -1877,6 +1879,12 @@ impl OpenFile {
             Kind::Ops(o) => o.readiness(),
             Kind::SeccompNotify(l) => l.readiness(),
             _ => (true, true, false),
+        }
+    }
+
+    pub fn poll_shown(&self) {
+        if let Kind::Ops(o) = &self.kind {
+            o.poll_shown();
         }
     }
 

@@ -9,6 +9,7 @@
 #include "nv-reg.h"
 #include "nv-ioctl.h"
 #include "nv-ioctl-numa.h"
+#include "nv-gpu-info.h"
 #include "os/nv_memory_type.h"
 #include "aios.h"
 
@@ -52,7 +53,7 @@ struct file {
     void *owner; // nvidia.rs の持ちもの
     struct aios_spin lock; // 下の 3 つの
     struct event *head, *tail;
-    NvBool pending; // 中身のないできごと
+    NvU32 pending, seen, shown; // 中身のないできごとの数と、そのうち poll が見たもの、人に渡したもの
     struct aios_spin va_lock;
     NvU64 va_flags;
     nv_alloc_mapping_list_node_t *va; // 次の mmap で写すもの
@@ -72,8 +73,16 @@ struct pages {
     NvU32 cache;
     NvU32 refs;
     NvBool owned; // ここで取ったもの (でなければ、番地を借りているだけ)
+    void **user;  // ユーザーのページ (os_lock_user_pages の答え) を借りている
+    void *import;
     NvU64 pa[];
 };
+
+// 参照を数えられる RAM のページか (でなければ、ほかの装置のメモリなどの番地)
+static NvBool is_ram(const struct pages *p)
+{
+    return p->owned || p->user;
+}
 
 // 起動の引数から上書きできるもの (ほかは nv-reg.h の既定のまま)
 NvU64 os_page_size = 4096;
@@ -724,9 +733,9 @@ void *NV_API_CALL nv_alloc_kernel_mapping(nv_state_t *nv, void *alloc, NvU64 pag
         return NULL;
     for (i = 1; i < n && p->pa[page + i] == p->pa[page] + i * PAGE; i++)
         ;
-    if (i == n && p->owned)
+    if (i == n && is_ram(p))
         return (char *)aios_nv_ram(p->pa[page]) + off;
-    char *va = aios_nv_map(p->pa + page, n, p->owned || p->cache == NV_MEMORY_CACHED ? AIOS_NV_CACHED : p->cache == NV_MEMORY_WRITECOMBINED ? AIOS_NV_COMBINED : AIOS_NV_UNCACHED);
+    char *va = aios_nv_map(p->pa + page, n, is_ram(p) || p->cache == NV_MEMORY_CACHED ? AIOS_NV_CACHED : p->cache == NV_MEMORY_WRITECOMBINED ? AIOS_NV_COMBINED : AIOS_NV_UNCACHED);
     if (va == NULL)
         return NULL;
     *priv = (void *)n;
@@ -750,10 +759,21 @@ void NV_API_CALL nv_free_user_mapping(nv_state_t *nv, void *alloc, NvU64 va, voi
 {
 }
 
-NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *va, NvU64 pages, NvU64 **pte)
+// va がほかの装置のメモリの写しなら、その番地
+NV_STATUS NV_API_CALL os_lookup_user_io_memory(void *va, NvU64 n, NvU64 **pte)
 {
-    ABSENT();
-    return NV_ERR_NOT_SUPPORTED;
+    NvU64 *p;
+    if (n > ~0ull / sizeof *p)
+        return NV_ERR_INVALID_ADDRESS;
+    NV_STATUS s = os_alloc_mem((void **)&p, n * sizeof *p);
+    if (s != NV_OK)
+        return s;
+    if (!aios_nv_device_pages((NvU64)va, n, p)) {
+        os_free_mem(p);
+        return NV_ERR_INVALID_ADDRESS;
+    }
+    *pte = p;
+    return NV_OK;
 }
 
 nv_alloc_mapping_list_node_t **NV_API_CALL nv_acquire_file_va(nv_file_private_t *f, NvBool write)
@@ -806,6 +826,8 @@ static struct pages *new_pages(NvU32 n, NvU32 chunk, NvU32 cache, NvBool owned)
         p->cache = cache;
         p->refs = 1;
         p->owned = owned;
+        p->user = NULL;
+        p->import = NULL;
     }
     return p;
 }
@@ -860,8 +882,8 @@ NV_STATUS NV_API_CALL os_alloc_pages_node(NvS32 node, NvU32 size, NvU32 flags, N
 
 NV_STATUS NV_API_CALL os_get_page(NvU64 pa)
 {
-    ABSENT();
-    return NV_ERR_NOT_SUPPORTED;
+    aios_nv_get_page(pa);
+    return NV_OK;
 }
 
 NV_STATUS NV_API_CALL os_put_page(NvU64 pa)
@@ -872,8 +894,7 @@ NV_STATUS NV_API_CALL os_put_page(NvU64 pa)
 
 NvU32 NV_API_CALL os_get_page_refcount(NvU64 pa)
 {
-    ABSENT();
-    return 0;
+    return aios_nv_page_refs(pa);
 }
 
 NvU32 NV_API_CALL os_count_tail_pages(NvU64 pa)
@@ -881,16 +902,30 @@ NvU32 NV_API_CALL os_count_tail_pages(NvU64 pa)
     return 1;
 }
 
+// ユーザーのページを GPU に見せる。答えの pages は RM が持って、os_unlock_user_pages に返す
 NV_STATUS NV_API_CALL os_lock_user_pages(void *va, NvU64 n, void **pages, NvU32 flags)
 {
-    ABSENT();
-    return NV_ERR_NOT_SUPPORTED;
+    if (!aios_nv_may_sleep())
+        return NV_ERR_NOT_SUPPORTED;
+    if (n > ~0ull / sizeof(void *))
+        return NV_ERR_INVALID_ADDRESS;
+    void **p;
+    NV_STATUS s = os_alloc_mem((void **)&p, n * sizeof *p);
+    if (s != NV_OK)
+        return s;
+    if (!aios_nv_pin((NvU64)va, n, DRF_VAL(_LOCK_USER_PAGES, _FLAGS, _WRITE, flags), p)) {
+        os_free_mem(p);
+        return NV_ERR_INVALID_ADDRESS;
+    }
+    *pages = p;
+    return NV_OK;
 }
 
 NV_STATUS NV_API_CALL os_unlock_user_pages(NvU64 n, void *pages, NvU32 flags)
 {
-    ABSENT();
-    return NV_ERR_NOT_SUPPORTED;
+    aios_nv_unpin(pages, n);
+    os_free_mem(pages);
+    return NV_OK;
 }
 
 NV_STATUS NV_API_CALL nv_dma_map_alloc(nv_dma_device_t *d, NvU64 n, NvU64 *pte, NvBool contig, NvBool encrypted, void **priv)
@@ -921,15 +956,27 @@ void NV_API_CALL nv_set_dma_address_size(nv_state_t *nv, NvU32 bits)
     nv->dma_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
 }
 
+// *priv は os_lock_user_pages の答えで来て、こちらの struct pages にして返す (nv_unregister_user_pages で戻す)
 NV_STATUS NV_API_CALL nv_register_user_pages(nv_state_t *nv, NvU64 n, NvU64 *pa, void *import, void **priv, NvBool unenc)
 {
-    ABSENT();
-    return NV_ERR_NOT_SUPPORTED;
+    struct pages *p = new_pages(n, 1, NV_MEMORY_UNCACHED, NV_FALSE);
+    if (p == NULL)
+        return NV_ERR_NO_MEMORY;
+    p->user = *priv;
+    p->import = import;
+    for (NvU64 i = 0; i < n; i++)
+        p->pa[i] = pa[i] = aios_nv_page_pa(p->user[i]);
+    *priv = p;
+    return NV_OK;
 }
 
 void NV_API_CALL nv_unregister_user_pages(nv_state_t *nv, NvU64 n, void **import, void **priv)
 {
-    ABSENT();
+    struct pages *p = *priv;
+    *priv = p->user;
+    if (import)
+        *import = p->import;
+    nv_free_pages(nv, 0, NV_FALSE, 0, p);
 }
 
 NV_STATUS NV_API_CALL nv_register_phys_pages(nv_state_t *nv, NvU64 *pa, NvU64 n, NvU32 cache, void **priv)
@@ -1176,7 +1223,7 @@ void NV_API_CALL nv_post_event(nv_event_t *ev, NvHandle h, NvU32 index, NvU32 in
             f->head = e;
         f->tail = e;
     } else {
-        f->pending = NV_TRUE;
+        f->pending++;
     }
     aios_nv_unspin(&f->lock, flags);
     aios_nv_poll_wake(f);
@@ -1323,9 +1370,48 @@ const char *aios_nv_probe(NvU64 dev, NvU32 *where)
     return NULL;
 }
 
+// Linux の nv-procfs.c と同じ形
+aios_u32 aios_nv_proc(NvU32 what, NvU32 minor, char *p, NvU32 n)
+{
+    static char dwords[512], msg[512];
+    NvU32 at = 0;
+#define PUT(...) do { if (at < n) at += os_snprintf(p + at, n - at, __VA_ARGS__); } while (0)
+    if (what == AIOS_NV_PARAMS) {
+        if (!aios_nv_arg("nvidia.NVreg_RegistryDwords", dwords, sizeof dwords))
+            dwords[0] = 0;
+        if (!aios_nv_arg("nvidia.NVreg_RmMsg", msg, sizeof msg))
+            msg[0] = 0;
+        for (nv_parm_t *e = nv_parms; e->name; e++)
+            PUT("%s: %u\n", e->name, *e->data);
+        PUT("CoherentGPUMemoryMode: \"driver\"\nRegistryDwords: \"%s\"\nRegistryDwordsPerDevice: \"\"\n", dwords);
+        PUT("RegistryBinaryFilePerDevice: \"\"\nRmMsg: \"%s\"\nGpuBlacklist: \"\"\nTemporaryFilePath: \"\"\nExcludedGpus: \"\"\n", msg);
+    } else if (what == AIOS_NV_VERSION) {
+        PUT("NVRM version: %s\nGCC version:  %s\n", pNVRM_ID, __VERSION__);
+    } else {
+        nv_state_t *nv = &gpus[minor]->nv;
+        char *uuid = nv->nv_uuid_cache.valid ? rm_get_gpu_uuid(NULL, nv) : NULL;
+        int bits = 0;
+        for (NvU64 m = nv->dma_mask; m; m >>= 1)
+            bits += m & 1;
+        PUT("Model: \t\t %s\n", rm_get_device_name(nv->pci_info.device_id, nv->subsystem_vendor, nv->subsystem_id));
+        PUT("IRQ:   \t\t %d\n", nv->interrupt_line);
+        if (uuid)
+            PUT("GPU UUID: \t %s\n", uuid);
+        os_free_mem(uuid);
+        PUT("Video BIOS: \t %s\nBus Type: \t PCIe\n", nv->cached_gpu_info.vbios_version);
+        PUT("DMA Size: \t %d bits\nDMA Mask: \t 0x%llx\n", bits, nv->dma_mask);
+        PUT("Bus Location: \t %04x:%02x:%02x.%x\n", nv->pci_info.domain, nv->pci_info.bus, nv->pci_info.slot, nv->pci_info.function);
+        PUT("Device Minor: \t %u\n", minor);
+        PUT("GPU Firmware: \t %s\n", nv->cached_gpu_info.firmware_version[0] ? nv->cached_gpu_info.firmware_version : "N/A");
+        PUT("GPU Excluded:\t No\n");
+    }
+#undef PUT
+    return at < n ? at : n - 1;
+}
+
 // ---- /dev/nvidia* (Linux の nvidia_open、nvidia_ioctl、nvidia_poll、nvidia_mmap、nvidia_close) ----
 
-enum { IO = 5, NOMEM = 12, ACCES = 13, FAULT = 14, NODEV = 19, INVAL = 22, RANGE = 34 };
+enum { IO = 5, NXIO = 6, AGAIN = 11, NOMEM = 12, ACCES = 13, FAULT = 14, NODEV = 19, INVAL = 22, RANGE = 34 };
 
 void *aios_nv_open(NvU32 minor, void *owner)
 {
@@ -1346,6 +1432,32 @@ static struct gpu *gpu_with_id(NvU32 id)
         if (gpus[i] && gpus[i]->nv.gpu_id == id && (gpus[i]->nv.flags & NV_FLAG_INITIALIZED))
             return gpus[i];
     return NULL;
+}
+
+aios_u32 aios_nv_gpu_list(void *info)
+{
+    nv_gpu_info_t *p = info;
+    NvU32 n = 0;
+    for (int i = 0; i < GPUS && n < NV_MAX_GPUS; i++) {
+        const nv_state_t *nv = gpus[i] ? &gpus[i]->nv : NULL;
+        if (nv == NULL || !(nv->flags & NV_FLAG_INITIALIZED))
+            continue;
+        p[n++] = (nv_gpu_info_t){
+            .gpu_id = nv->gpu_id,
+            .pci_info = { nv->pci_info.domain, nv->pci_info.bus, nv->pci_info.slot, nv->pci_info.function },
+            .os_device_ptr = gpus[i],
+        };
+    }
+    return n;
+}
+
+// GPU は始めたままなので、使う人を RM に数えさせるだけ (Linux の nvidia_dev_get と nvidia_dev_put)
+int aios_nv_gpu_use(NvU32 id, int on, int reset_aware)
+{
+    struct gpu *g = gpu_with_id(id);
+    if (g && !reset_aware)
+        rm_set_external_kernel_client_count(NULL, &g->nv, on != 0);
+    return g != NULL;
 }
 
 static void detach(struct file *f, NvU32 n)
@@ -1383,10 +1495,17 @@ NvU32 aios_nv_poll(void *p)
 {
     struct file *f = p;
     NvU64 flags = aios_nv_spin(&f->lock);
-    NvU32 mask = f->head || f->pending ? 3 : 0; // POLLIN と POLLPRI
-    f->pending = NV_FALSE;
+    NvU32 mask = f->head || f->pending != f->shown ? 3 : 0; // POLLIN と POLLPRI
+    f->seen = f->pending;
     aios_nv_unspin(&f->lock, flags);
     return mask;
+}
+
+// poll の答えを人に渡した: 中身のないできごとは 1 度だけ見せる
+void aios_nv_poll_shown(void *p)
+{
+    struct file *f = p;
+    f->shown = f->seen;
 }
 
 // 大きさが決まったとおりか: RM の知っているものは RM に、ほかはここで
@@ -1538,38 +1657,70 @@ long aios_nv_ioctl(void *p, NvU32 cmd, NvU64 arg)
     return r;
 }
 
-int aios_nv_mmap(void *p, NvU64 n, const NvU64 **pa, void **hold)
+static int cache_kind(NvU32 cache)
+{
+    if (cache == NV_MEMORY_WRITECOMBINED && !rm_disable_iomap_wc())
+        return AIOS_NV_MAP_COMBINED;
+    return cache == NV_MEMORY_CACHED ? AIOS_NV_MAP_CACHED : AIOS_NV_MAP_UNCACHED;
+}
+
+// GPU のメモリかレジスタ (BAR の中) を写す: 番地は、すぐ前の ioctl が決めた範囲のつづき
+static int mmap_gpu(struct file *f, const nv_alloc_mapping_context_t *c, NvU64 n, void *ctx)
+{
+    struct gpu *g = gpu_of(f->nv);
+    const MemoryArea *m = &c->memArea;
+    NvU64 size = 0, i;
+    if (f->nv->flags & NV_FLAG_IN_SURPRISE_REMOVAL)
+        return -INVAL;
+    for (i = 0; i < m->numRanges; i++)
+        size += m->pRanges[i].size;
+    if (n * PAGE != size)
+        return -NXIO;
+    // GPU を眠らせているあいだは写せない (起こして、触れたときに写す道は、まだない)
+    if (!g->safe_to_mmap) {
+        ABSENT();
+        return -AGAIN;
+    }
+    g->revoked = NV_FALSE;
+    for (i = 0; i < m->numRanges; i++)
+        for (NvU64 at = 0; at < m->pRanges[i].size; at += PAGE)
+            aios_nv_map_page(ctx, m->pRanges[i].start + at);
+    return cache_kind(c->caching);
+}
+
+// n ページの写しの中身を、aios_nv_map_page(ctx, 番地) で 1 枚ずつ答える。戻り値は負ならエラー、でなければ AIOS_NV_MAP_*
+int aios_nv_mmap(void *p, NvU64 n, void *ctx, void **hold)
 {
     struct file *f = p;
     if (f->f.handles)
         return -INVAL;
-    if (f->nv != &ctl) {
-        // GPU のメモリ (BAR1) の写し: N3
-        ABSENT();
-        return -NODEV;
-    }
     int r = -INVAL;
     nv_alloc_mapping_list_node_t *v = *nv_acquire_file_va(&f->f, NV_FALSE);
-    if (v) {
+    if (v && f->nv != &ctl) {
+        r = mmap_gpu(f, &v->context, n, ctx);
+    } else if (v) {
         struct pages *a = v->context.alloc;
         NvU64 at = v->context.page_index;
-        if (!a->owned) {
-            ABSENT(); // 借りている番地のもの: N3
-            r = -NODEV;
-        } else if (at > a->n || n > a->n - at) {
+        if (at > a->n || n > a->n - at) {
             r = -RANGE;
         } else {
-            nv_inc_alloc_refcount(a);
-            *pa = a->pa + at;
-            *hold = a;
-            r = (v->context.prot & NV_PROTECT_WRITEABLE) != 0;
+            for (NvU64 i = 0; i < n; i++)
+                aios_nv_map_page(ctx, a->pa[at + i]);
+            r = is_ram(a) ? AIOS_NV_MAP_RAM : cache_kind(a->cache);
+            if (a->owned) {
+                nv_inc_alloc_refcount(a);
+                *hold = a;
+            }
         }
     }
+    if (r >= 0 && (v->context.prot & NV_PROTECT_WRITEABLE))
+        r |= AIOS_NV_MAP_WRITE;
     nv_release_file_va(&f->f, NV_FALSE);
     return r;
 }
 
 void aios_nv_unhold(void *a)
 {
-    nv_dec_alloc_refcount(&ctl, a);
+    if (a)
+        nv_dec_alloc_refcount(&ctl, a);
 }

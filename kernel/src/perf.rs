@@ -820,7 +820,7 @@ impl PerfFile {
             if rb.nr != nr {
                 return Err(-EINVAL);
             }
-            return Ok(crate::vm::Backing::Pages { pages: rb.pages.clone(), off: 0, ro: false, hold: Some(fr.clone()) });
+            return Ok(crate::vm::Backing::Pages { pages: rb.pages.clone(), off: 0, ro: false, dev: 0, hold: Some(fr.clone()) });
         }
         let mut pages = Vec::with_capacity(n);
         for _ in 0..n {
@@ -871,7 +871,7 @@ impl PerfFile {
         if let Some(r) = HW_RUNS.get().get(&(ev.id, proc::current().pid)) {
             hw_userpage(ev, r);
         }
-        Ok(crate::vm::Backing::Pages { pages, off: 0, ro: false, hold: Some(fr.clone()) })
+        Ok(crate::vm::Backing::Pages { pages, off: 0, ro: false, dev: 0, hold: Some(fr.clone()) })
     }
 
     fn chan(&self) -> usize {

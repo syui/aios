@@ -1116,7 +1116,7 @@ impl FileOps for DrmFile {
             if len > bo.size() {
                 return Err(-EINVAL);
             }
-            Ok(crate::vm::Backing::Pages { pages: bo.pages.clone(), off: 0, ro: false, hold: Some(fr.clone()) })
+            Ok(crate::vm::Backing::Pages { pages: bo.pages.clone(), off: 0, ro: false, dev: 0, hold: Some(fr.clone()) })
         })())
     }
     fn release(&self) {
@@ -1189,7 +1189,7 @@ impl FileOps for DmaBuf {
             if off.checked_add(len).is_none_or(|e| e > crate::vm::pg_up(self.bo.size())) {
                 return Err(-EINVAL);
             }
-            Ok(crate::vm::Backing::Pages { pages: self.bo.pages.clone(), off, ro: false, hold: Some(fr.clone()) })
+            Ok(crate::vm::Backing::Pages { pages: self.bo.pages.clone(), off, ro: false, dev: 0, hold: Some(fr.clone()) })
         })())
     }
 }

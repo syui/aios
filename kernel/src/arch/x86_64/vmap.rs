@@ -2,8 +2,8 @@
 // ならんでいない RAM のページも、装置のメモリも、キャッシュのしかたを選んで写す。map_device (2 MiB ずつ、外さない、
 // キャッシュしない) とはべつの場所
 //
-// 外したところの TLB は、ほかの CPU に残っているかもしれない。番地は先へ先へと渡し、窓を使いきったときに、全部の CPU を
-// まわって消してから (flush)、外したところをまた使う
+// 外したところの TLB は、ほかの CPU に残っているかもしれない。番地は先へ先へと渡し、外したところがたまったとき (full) か窓を
+// 使いきったときに、全部の CPU をまわって消してから (flush)、外したところをまた使う
 use super::memlayout::{PGSIZE, VMAP_VA, p2v, v2p};
 use crate::spinlock::SpinLock;
 use alloc::vec::Vec;
@@ -14,6 +14,9 @@ const GIB: usize = 1 << 30;
 const FIRST: usize = 16;
 const BASE: usize = VMAP_VA + FIRST * GIB;
 const PAGES: usize = WINDOW * GIB / PGSIZE;
+/// 外したところが、これだけのページかこれだけの数になったら、まわって消す (窓の表と stale がふえつづけないように)
+const STALE_PAGES: usize = (64 << 20) / PGSIZE;
+const STALE_RANGES: usize = 1024;
 
 /// キャッシュのしかた (PAT の番号は cpu.rs が置いた並び)
 #[derive(Clone, Copy, PartialEq)]
@@ -29,8 +32,8 @@ fn attr(c: Cache) -> u64 {
         | 0x163
         | match c {
             Cache::Back => 0,
-            Cache::Combine => 1 << 7,
-            Cache::Off => 0x18,
+            Cache::Combine => super::paging::PTE_COMBINE,
+            Cache::Off => super::paging::PTE_UNCACHED,
         }
 }
 
@@ -43,11 +46,17 @@ struct Window {
     free: Vec<(usize, usize)>,
     /// 外したが、ほかの CPU の TLB にあるかもしれないところ
     stale: Vec<(usize, usize)>,
+    stale_pages: usize,
 }
 
-static WIN: SpinLock<Window> = SpinLock::new(Window { pds: [0; WINDOW], next: 0, free: Vec::new(), stale: Vec::new() });
+static WIN: SpinLock<Window> = SpinLock::new(Window { pds: [0; WINDOW], next: 0, free: Vec::new(), stale: Vec::new(), stale_pages: 0 });
 
 impl Window {
+    fn retire(&mut self, at: usize, n: usize) {
+        self.stale.push((at, n));
+        self.stale_pages += n;
+    }
+
     fn take(&mut self, n: usize) -> Option<usize> {
         if let Some(i) = self.free.iter().position(|r| r.1 >= n) {
             let (at, len) = self.free[i];
@@ -93,7 +102,7 @@ pub fn map(n: usize, c: Cache, pa: impl Fn(usize) -> usize) -> Option<usize> {
     for i in 0..n {
         let Some(e) = w.entry(at + i) else {
             clear(&mut w, at, i);
-            w.stale.push((at, n));
+            w.retire(at, n);
             return None;
         };
         // SAFETY: 窓の中の、だれも使っていない項目。なかったものを書くので TLB は消さなくてよい
@@ -116,12 +125,21 @@ pub fn unmap(va: usize, n: usize) {
     let at = (va - BASE) / PGSIZE;
     let mut w = WIN.lock();
     clear(&mut w, at, n);
-    w.stale.push((at, n));
+    w.retire(at, n);
+}
+
+/// 外したところが、まわって消すほどたまったか
+pub fn full() -> bool {
+    let w = WIN.lock();
+    w.stale_pages >= STALE_PAGES || w.stale.len() >= STALE_RANGES
 }
 
 /// 外したところを、また使えるようにする。each は、渡したものを CPU ごとに 1 度、その CPU の上で呼ぶ (眠ってよいところで)
 pub fn flush(each: impl FnOnce(fn())) {
-    let mut old = core::mem::take(&mut WIN.lock().stale);
+    let mut w = WIN.lock();
+    let mut old = core::mem::take(&mut w.stale);
+    w.stale_pages = 0;
+    drop(w);
     if old.is_empty() {
         return;
     }

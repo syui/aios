@@ -233,6 +233,9 @@ impl Epoll {
             }
             if ready != 0 {
                 out.push((ready, e.data));
+                if let Some(f) = e.file.upgrade() {
+                    f.borrow().poll_shown();
+                }
             }
             if ready == 0 || e.events & (EPOLLET | EPOLLONESHOT) != 0 {
                 e.rd = 0;

@@ -1502,14 +1502,16 @@ impl Gather {
     }
 
     /// PTE を 0 にする前に (持っているページの数から引く)。いっぱいなら先に返す
-    fn add(&mut self, pt: &PageTable, page: *mut u8, va: Option<usize>) {
-        if self.np == GATHER {
+    fn add(&mut self, pt: &PageTable, e: u64, va: usize) {
+        if self.np == GATHER || self.nv == GATHER {
             self.flush(pt);
         }
-        pt.rss_sub(1);
-        self.pages[self.np] = page;
-        self.np += 1;
-        if let Some(va) = va {
+        if e & PTE_DEVICE == 0 {
+            pt.rss_sub(1);
+            self.pages[self.np] = page_of(e);
+            self.np += 1;
+        }
+        if e & PTE_VALID != 0 {
             self.vas[self.nv] = va;
             self.nv += 1;
         }
@@ -1543,6 +1545,8 @@ pub enum Backing {
         off: usize,
         /// 書ける写しにはしない (NVIDIA の RM が読むだけと決めたもの: Linux の VM_MAYWRITE を外したもの)
         ro: bool,
+        /// 装置のメモリ (BAR) なら、PTE_DEVICE とキャッシュのしかた。RAM のページなら 0
+        dev: u64,
         #[allow(dead_code)]
         hold: Option<alloc::rc::Rc<dyn core::any::Any>>,
     },
@@ -2023,8 +2027,52 @@ fn ro(prot: u8) -> u8 {
 // [lockless]
 fn remake_pte(e: u64, prot: u8, shared_vma: bool) -> u64 {
     let pa = e & PTE_ADDR;
-    let cow = !shared_vma && kalloc::refs(page_of(e)) > 1;
+    if e & PTE_DEVICE != 0 {
+        return make_pte(pa, prot, false) | e & PTE_DEVICE_BITS;
+    }
+    let cow = !shared_vma && sharers(page_of(e)) > 1;
     make_pte(pa, prot, cow)
+}
+
+/// 装置に見せているページ (番号) と、見せている数 (Linux の FOLL_PIN)。参照もそれぞれ 1 つ持つ
+#[cfg(aios_nvidia)]
+static PINS: SpinLock<BTreeMap<usize, u32>> = SpinLock::new(BTreeMap::new());
+/// PINS にあるページの数 (0 ならロックを取らない)
+#[cfg(aios_nvidia)]
+static NPINS: AtomicUsize = AtomicUsize::new(0);
+
+/// 装置に見せている数
+// [lockless]
+fn pins(_page: *mut u8) -> u32 {
+    #[cfg(aios_nvidia)]
+    if NPINS.load(Ordering::Acquire) != 0 {
+        return PINS.lock().get(&kalloc::page_index(_page)).copied().unwrap_or(0);
+    }
+    0
+}
+
+/// 写している人の数 (コピーオンライトが見るもの)。装置は数えない: 見せているページを持つ人が 1 人なら、写さずにそこへ書く
+/// (写すと、装置が見ているページと分かれてしまう)
+// [lockless]
+fn sharers(page: *mut u8) -> u32 {
+    let n = kalloc::refs(page) as u32;
+    if n > 1 { n - pins(page).min(n - 1) } else { n }
+}
+
+/// pin の答えの 1 ページを返す
+#[cfg(aios_nvidia)]
+pub fn unpin(page: *mut u8) {
+    let mut p = PINS.lock();
+    let i = kalloc::page_index(page);
+    if let Some(n) = p.get_mut(&i) {
+        *n -= 1;
+        if *n == 0 {
+            p.remove(&i);
+            NPINS.fetch_sub(1, Ordering::Release);
+        }
+    }
+    drop(p);
+    kalloc::put(page);
 }
 
 /// 調べもの用: ページフォルトの種類ごとの (回数, ns。ns は SAMPLE 回に 1 回測った見つもり)。/proc/bkl に出す。
@@ -2565,7 +2613,7 @@ impl PageTable {
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
                 } else {
-                    g.add(self, page_of(*pte), (*pte & PTE_VALID != 0).then_some(va));
+                    g.add(self, *pte, va);
                 }
                 *pte = 0;
             });
@@ -2635,8 +2683,10 @@ impl PageTable {
         self.split(end);
         let files = self.shared_ranges(start, end);
         let keys: Vec<usize> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
+        // 装置のメモリの写しなどが持つもの (開いたファイル) は、TLB を消してから放す
+        let mut held = Vec::new();
         for k in keys {
-            self.vmas.remove(&k);
+            held.extend(self.vmas.remove(&k).filter(|v| matches!(v.back, Backing::Pages { .. })));
         }
         // PTE を消して TLB を消してから、ページを返す (ほかの CPU がまだ使っているかもしれない)。GATHER 枚ずつ
         self.update_hiwater();
@@ -2645,7 +2695,7 @@ impl PageTable {
             if is_swap(*pte) {
                 swap::free(slot_of(*pte));
             } else {
-                g.add(self, page_of(*pte), (*pte & PTE_VALID != 0).then_some(va));
+                g.add(self, *pte, va);
             }
             *pte = 0;
         });
@@ -2670,7 +2720,7 @@ impl PageTable {
                 if is_swap(*pte) {
                     swap::free(slot_of(*pte));
                 } else {
-                    g.add(self, page_of(*pte), (*pte & PTE_VALID != 0).then_some(va));
+                    g.add(self, *pte, va);
                 }
                 *pte = 0;
             }
@@ -3526,6 +3576,24 @@ impl PageTable {
             // mmap で写したファイル (MAP_PRIVATE) の、終わりより先のページ: SIGBUS
             return Err(FaultErr::Bus);
         }
+        if let (false, Backing::Pages { pages, off, dev, .. }) = (has_page(e), &back)
+            && *dev != 0
+        {
+            // 装置のメモリ: 領域ののこりも、みな写す (Linux の io_remap_pfn_range は mmap のときに)
+            *kind = 3;
+            let end = self.vmas[&start].end;
+            if (off + (page_va - start)) / PGSIZE >= pages.len() {
+                return Err(FaultErr::Bus);
+            }
+            for (va, page) in (start..end).step_by(PGSIZE).zip(&pages[off / PGSIZE..]) {
+                let pte = self.walk(va, true).ok_or(FaultErr::NoMem)?;
+                if unsafe { *pte } == 0 {
+                    unsafe { *pte = make_pte(v2p(*page as usize) as u64, prot, false) | dev };
+                }
+            }
+            flush_changed(self.root_pa(), page_va, e);
+            return Ok(());
+        }
         if let (false, Backing::Pages { pages, off, .. }) = (has_page(e), &back) {
             // カーネルのページ (フレームバッファ) をそのまま。共有で、外すときに参照を返す
             *kind = 3;
@@ -3598,7 +3666,7 @@ impl PageTable {
             self.rss_add(1);
         } else if write || force {
             let old = page_of(e);
-            if !shared && kalloc::refs(old) > 1 {
+            if !shared && sharers(old) > 1 {
                 // 共有しているので写す
                 *kind = 8;
                 let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
@@ -3612,7 +3680,7 @@ impl PageTable {
                 kalloc::put(old);
                 return Ok(());
             } else {
-                unsafe { *pte = make_pte(e & PTE_ADDR, prot, false) };
+                unsafe { *pte = make_pte(e & PTE_ADDR, prot, false) | e & PTE_DEVICE_BITS };
             }
         } else {
             unsafe { *pte = remake_pte(e, prot, shared) };
@@ -3625,7 +3693,7 @@ impl PageTable {
 
     /// ユーザーの va の物理アドレス。まだページがなければ作る (write なら書けるように)
     fn user_pa(&mut self, va: usize, write: bool, force: bool) -> Option<usize> {
-        let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e) || (force && kalloc::refs(page_of(e)) == 1));
+        let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e) || (force && sharers(page_of(e)) == 1));
         let e = self.walk(va, false).map(|p| unsafe { *p }).unwrap_or(0);
         if !ready(e) {
             if force {
@@ -3635,10 +3703,72 @@ impl PageTable {
             }
         }
         let e = unsafe { *self.walk(va, false)? };
-        if e & PTE_VALID == 0 {
+        // 装置のメモリは、カーネルの中の RAM の写しにはない (EFAULT に)
+        if e & PTE_VALID == 0 || e & PTE_DEVICE != 0 {
             return None;
         }
         Some((e & PTE_ADDR) as usize + (va & (PGSIZE - 1)))
+    }
+
+    /// [va, va + n ページ) を装置に見せる (Linux の pin_user_pages の FOLL_LONGTERM)。返すのは unpin で 1 枚ずつ。装置のメモリ、
+    /// 許しのないところ、書きもどす先のあるファイルに書くのは None (Linux と同じ: 装置が書いたことを、ファイルに知らせられない)。
+    /// 自分だけの領域は、ほかの人と分けてから (これより先は、そのページを写さない: sharers)
+    #[cfg(aios_nvidia)]
+    pub fn pin(&mut self, va: usize, n: usize, write: bool) -> Option<Vec<*mut u8>> {
+        let _m = self.mutating();
+        let mut out = Vec::new();
+        let end = n.checked_mul(PGSIZE).and_then(|l| va.checked_add(l)).filter(|&e| e <= MAXVA && va % PGSIZE == 0)?;
+        out.try_reserve(n).ok()?;
+        for va in (va..end).step_by(PGSIZE) {
+            let page = self.pin_one(va, write);
+            let Some(page) = page else {
+                out.into_iter().for_each(unpin);
+                return None;
+            };
+            kalloc::get(page);
+            let mut p = PINS.lock();
+            let k = p.entry(kalloc::page_index(page)).or_insert(0);
+            *k += 1;
+            if *k == 1 {
+                NPINS.fetch_add(1, Ordering::Release);
+            }
+            drop(p);
+            out.push(page);
+        }
+        Some(out)
+    }
+
+    #[cfg(aios_nvidia)]
+    fn pin_one(&mut self, va: usize, write: bool) -> Option<*mut u8> {
+        let (_, v) = self.find(va)?;
+        let (can, shared) = (v.prot, v.shared);
+        // 書きもどす先のあるファイル (tmpfs と memfd にはない)
+        let file = matches!(&v.back, Backing::File { ino, .. } if !ino.as_any().is::<crate::tmpfs::TmpInode>());
+        if can & (PROT_READ | PROT_WRITE) == 0 || (write && can & PROT_WRITE == 0) || (write && shared && file) {
+            return None;
+        }
+        let pa = if shared { self.user_pa(va, write, false) } else { self.user_pa(va, true, can & PROT_WRITE == 0) }?;
+        let page = p2v(pa) as *mut u8;
+        // 1 ページの数は 16 ビット
+        (kalloc::refs(page) < 60000).then_some(page)
+    }
+
+    /// [va, va + n ページ) が装置のメモリなら、その物理の番地 (Linux の follow_pfn)
+    #[cfg(aios_nvidia)]
+    pub fn device_pages(&mut self, va: usize, n: usize) -> Option<Vec<u64>> {
+        let _m = self.mutating();
+        let mut out = Vec::new();
+        out.try_reserve(n).ok()?;
+        for i in 0..n {
+            let va = va.checked_add(i.checked_mul(PGSIZE)?)?;
+            let (s, v) = self.find(va)?;
+            let Backing::Pages { pages, off, dev, .. } = &v.back else { return None };
+            if *dev == 0 {
+                return None;
+            }
+            out.push(v2p(*pages.get((off + va - s) / PGSIZE)? as usize) as u64);
+        }
+        Some(out)
     }
 
     /// 共有の領域 (MAP_SHARED) なら va の物理アドレス。プロセスをまたぐ futex は、同じページを
@@ -3738,7 +3868,7 @@ impl PageTable {
         while done < src.len() {
             let e = self.walk(va, false).map_or(0, |p| unsafe { core::ptr::read_volatile(p) });
             let len = (PGSIZE - (va & (PGSIZE - 1))).min(src.len() - done);
-            if e & PTE_VALID == 0 || e & PTE_USER == 0 || !writable(e) || n == pas.len() {
+            if e & PTE_VALID == 0 || e & PTE_USER == 0 || e & PTE_DEVICE != 0 || !writable(e) || n == pas.len() {
                 ok = false;
                 break;
             }
@@ -3864,7 +3994,7 @@ impl PageTable {
                 return (true, None);
             }
             let old = page_of(e);
-            if kalloc::refs(old) > 1 {
+            if sharers(old) > 1 {
                 // 共有しているので写す
                 let Some(page) = alloc_charged_fast() else { return (false, None) };
                 unsafe { core::ptr::copy_nonoverlapping(old, page, PGSIZE) };
@@ -3961,7 +4091,7 @@ impl PageTable {
         while done < dst.len() {
             let e = self.walk(va, false).map_or(0, |p| unsafe { core::ptr::read_volatile(p) });
             let len = (PGSIZE - (va & (PGSIZE - 1))).min(dst.len() - done);
-            if e & PTE_VALID == 0 || e & PTE_USER == 0 {
+            if e & PTE_VALID == 0 || e & PTE_USER == 0 || e & PTE_DEVICE != 0 {
                 ok = false;
                 break;
             }
@@ -4648,6 +4778,26 @@ impl PageTable {
                     // スワップのスロットも共有する (先に読み戻した方が自分のページを作る)
                     // lockless-ok: unlocked (prefork) ならスワップのものは上で fail。ここは大きなロックの中だけ
                     swap::dup(slot_of(*pte));
+                } else if *pte & PTE_DEVICE != 0 {
+                } else if !shared && pins(page_of(*pte)) != 0 {
+                    // 装置に見せているページは、子のほうを今写す (Linux の copy_present_page): COW にすると、親が書いたときに
+                    // 親のページが、装置の見ているものと分かれてしまう
+                    // lockless-ok: unlocked ならやめて、大きなロックの中の fork で
+                    let mine = if unlocked { None } else { self.alloc_page().and_then(|p| charged(p).ok()) };
+                    let (Some(mine), Some(np)) = (mine, new.walk(va, true)) else {
+                        if let Some(p) = mine {
+                            kalloc::put(p);
+                        }
+                        fail = true;
+                        return;
+                    };
+                    core::ptr::copy_nonoverlapping(page_of(*pte), mine, PGSIZE);
+                    if prot & PROT_EXEC != 0 {
+                        sync_icache(mine as usize, PGSIZE);
+                    }
+                    *np = make_pte(v2p(mine as usize) as u64, prot, false);
+                    new.rss_add(1);
+                    return;
                 } else {
                     kalloc::get(page_of(*pte));
                     // 共有の領域はそのまま (書いた印はページの表にある)。private は COW に
@@ -4658,7 +4808,7 @@ impl PageTable {
                 match new.walk(va, true) {
                     Some(np) => {
                         *np = *pte;
-                        if !swapped {
+                        if !swapped && *pte & PTE_DEVICE == 0 {
                             new.rss_add(1);
                         }
                     }
@@ -4666,7 +4816,7 @@ impl PageTable {
                         if swapped {
                             // lockless-ok: swapped は大きなロックの中だけ (上と同じ)
                             swap::free(slot_of(*pte));
-                        } else {
+                        } else if *pte & PTE_DEVICE == 0 {
                             kalloc::put(page_of(*pte));
                         }
                         fail = true;
@@ -5132,7 +5282,9 @@ fn free_level(table: *mut u64, level: usize, unlocked: bool) {
                 free_level(table_at(e), level + 1, unlocked);
             }
         } else if has_page(e) {
-            kalloc::put(page_of(e));
+            if e & PTE_DEVICE == 0 {
+                kalloc::put(page_of(e));
+            }
         } else if is_swap(e) {
             swapped = true;
         }
