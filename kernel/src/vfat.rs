@@ -5,9 +5,11 @@
 // NT の小文字の印 (Linux の vfat や Windows と同じ) で表す。
 // 持ち主やモードはないので、ディレクトリは 0755、ファイルは 0755 (実行もできるように) に見せる。
 // FAT (クラスタの表) とディレクトリのセクタはメモリに持つ。書きかえたものは、名前を変える操作 (作る、消す、rename、
-// 切りつめる) なら終わりに書き、write なら close か sync か 1 秒ごとの書き出しまで待つ (write のたびに FAT の写しと
-// FSInfo とディレクトリを書くと、USB のメモリでは 20 MB に数分かかる)。順は、伸ばすときは FAT → ディレクトリ、
-// 放すときはディレクトリ → FAT (途中で電源が切れても、名前が空いたクラスタを指さないように)。
+// 切りつめる) なら終わりに書き、write なら close か sync か、書いてから 5 秒 (AGE) の書き出しまで待つ。ファイルの中身も、
+// 続けて書かれた分は TAIL_MAX までためて 1 度に書く。USB のメモリは、小さい書きこみが大きさによらず 1 回に 0.1 秒
+// かかることがあり (write のたびに中身、FAT の写し、FSInfo、ディレクトリを書くと、20 MB に数分)、そのあいだ同じ
+// ディスクの読みも待つ。順は、伸ばすときは 中身 → FAT → ディレクトリ、放すときはディレクトリ → FAT (途中で電源が
+// 切れても、名前が空いたクラスタを指さないように)。
 // FAT32 の FSInfo (空きの数と次の空き) も FAT を書くときに書きなおす。
 //
 // USB のディスクは読み書きを待つあいだ眠る (ほかの CPU が大きなロックをとる) ので、操作はファイルシステムごとの眠る
@@ -56,6 +58,10 @@ pub struct FatFs {
     dirty: RefCell<BTreeSet<u64>>,
     /// ディレクトリのセクタの覚え (区画の中のセクタ → 中身と、まだディスクに書いていないか)
     dirs: RefCell<BTreeMap<u64, ([u8; SECTOR], bool)>>,
+    /// 続けて書かれた、まだディスクに書いていないファイルの中身 (はじめのセクタと中身)
+    tail: RefCell<(u64, Vec<u8>)>,
+    /// 書いていないものができた時刻 (ticks。0 はなし)
+    since: Cell<u64>,
     /// 眠るロック: 持っているプロセスの pid と、重ねてとった数
     owner: Cell<u32>,
     depth: Cell<u32>,
@@ -69,6 +75,10 @@ pub struct FatFs {
 
 /// 1 回に読み書きする大きさの上限
 const IO_MAX: usize = 64 * 1024;
+/// 続けて書かれた中身をどこまでためるか
+const TAIL_MAX: usize = 128 * 1024;
+/// 書き出しのスレッドが書くまで待つ時間 (ticks。Linux の dirty_writeback_centisecs と同じ 5 秒)
+const AGE: u64 = 5 * crate::timer::HZ;
 /// ディレクトリのセクタをいくつまで覚えるか (書いていないものは数によらず持つ)
 const DIRS_MAX: usize = 512;
 
@@ -207,6 +217,8 @@ impl FatFs {
             hint: RefCell::new(2),
             dirty: RefCell::new(BTreeSet::new()),
             dirs: RefCell::new(BTreeMap::new()),
+            tail: RefCell::new((0, Vec::new())),
+            since: Cell::new(0),
             owner: Cell::new(0),
             depth: Cell::new(0),
             chains: RefCell::new(BTreeMap::new()),
@@ -285,7 +297,56 @@ impl FatFs {
             }
         };
         self.dirty.borrow_mut().insert((off / SECTOR) as u64);
+        self.touched();
         Ok(())
+    }
+
+    /// 書いていないものができた
+    fn touched(&self) {
+        if self.since.get() == 0 {
+            self.since.set(crate::timer::ticks().max(1));
+        }
+    }
+
+    /// ためた中身を書く。しくじったら戻す (ロックを持っているので、そのあいだにほかのものは足されない)
+    fn put_tail(&self) -> Result<(), i64> {
+        let (s, v) = core::mem::take(&mut *self.tail.borrow_mut());
+        if v.is_empty() {
+            return Ok(());
+        }
+        let r = block::write_part(&self.part, s, &v);
+        if r.is_err() {
+            *self.tail.borrow_mut() = (s, v);
+        }
+        r
+    }
+
+    /// ファイルの中身のセクタを読む (ためた分にかかるなら、書いてから)
+    fn read_data(&self, s: u64, buf: &mut [u8]) -> Result<(), i64> {
+        let hit = {
+            let t = self.tail.borrow();
+            s < t.0 + (t.1.len() / SECTOR) as u64 && t.0 < s + (buf.len() / SECTOR) as u64
+        };
+        if hit {
+            self.put_tail()?;
+        }
+        block::read_part(&self.part, s, buf)
+    }
+
+    /// ファイルの中身のセクタを書く: ためた分に続くなら足し、続かなければ、ためた分を書いてからためる
+    fn write_data(&self, s: u64, data: Vec<u8>) -> Result<(), i64> {
+        let next = {
+            let t = self.tail.borrow();
+            !t.1.is_empty() && t.0 + (t.1.len() / SECTOR) as u64 == s && t.1.len() + data.len() <= TAIL_MAX
+        };
+        if next {
+            self.tail.borrow_mut().1.extend_from_slice(&data);
+        } else {
+            self.put_tail()?;
+            *self.tail.borrow_mut() = (s, data);
+        }
+        self.touched();
+        if self.tail.borrow().1.len() >= TAIL_MAX { self.put_tail() } else { Ok(()) }
     }
 
     /// 書きかえた FAT のセクタを、すべての写しに書く。しくじったら、書いていない印を戻す (次の書き出しでまた書く)
@@ -321,6 +382,8 @@ impl FatFs {
 
     /// 書きかえたディレクトリのセクタを書く
     fn put_dirs(&self) -> Result<(), i64> {
+        // ディレクトリに足したクラスタの 0 が、ためた分にあるかもしれない
+        self.put_tail()?;
         let dirty: Vec<u64> = self.dirs.borrow().iter().filter(|(_, d)| d.1).map(|(s, _)| *s).collect();
         for s in dirty {
             let Some(sec) = self.dirs.borrow().get(&s).map(|d| d.0) else { continue };
@@ -332,10 +395,13 @@ impl FatFs {
         Ok(())
     }
 
-    /// 書いていないものをみな書く (FAT が先)
+    /// 書いていないものをみな書く (中身、FAT、ディレクトリの順に)
     fn commit(&self) -> Result<(), i64> {
+        self.put_tail()?;
         self.put_fat()?;
-        self.put_dirs()
+        self.put_dirs()?;
+        self.since.set(0);
+        Ok(())
     }
 
     /// ディレクトリのセクタ s の中身に f を (覚えていなければ読む)。f が真を返せば、書いていない印をつける
@@ -344,7 +410,7 @@ impl FatFs {
         let _l = if known { None } else { Some(self.lock()) };
         if !self.dirs.borrow().contains_key(&s) {
             let mut sec = [0u8; SECTOR];
-            block::read_part(&self.part, s, &mut sec)?;
+            self.read_data(s, &mut sec)?;
             let mut m = self.dirs.borrow_mut();
             if m.len() >= DIRS_MAX {
                 m.retain(|_, d| d.1);
@@ -355,6 +421,9 @@ impl FatFs {
         let d = m.get_mut(&s).ok_or(-EIO)?;
         let (r, wrote) = f(&mut d.0);
         d.1 |= wrote;
+        if wrote {
+            self.touched();
+        }
         Ok(r)
     }
 
@@ -452,13 +521,10 @@ impl FatFs {
         let skip = off - first * SECTOR;
         let whole = write && skip == 0 && len == tmp.len();
         if !whole {
-            block::read_part(&self.part, base + first as u64, &mut tmp)?;
+            self.read_data(base + first as u64, &mut tmp)?;
         }
         f(&mut tmp, skip..skip + len);
-        if write {
-            block::write_part(&self.part, base + first as u64, &tmp)?;
-        }
-        Ok(())
+        if write { self.write_data(base + first as u64, tmp) } else { Ok(()) }
     }
 
     // ---- ディレクトリのエントリ ----
@@ -840,6 +906,11 @@ impl Inode for FatNode {
     }
 
     fn sync(&self) -> Result<(), i64> {
+        // 書き出しのスレッド (暇なら 1 秒ごと) からは、書いてから 5 秒たったものだけ
+        let since = self.fs.since.get();
+        if since == 0 || crate::vfs::in_flusher() && crate::timer::ticks() < since + AGE {
+            return Ok(());
+        }
         let _l = self.fs.lock();
         self.fs.commit()
     }

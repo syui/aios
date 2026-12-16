@@ -2180,6 +2180,12 @@ pub fn start_flusher() {
     }
 }
 
+/// いまのスレッドは書き出しのスレッドか (すぐでなくてよい書き出し)
+pub fn in_flusher() -> bool {
+    let f = FLUSHER.load(core::sync::atomic::Ordering::Relaxed);
+    f != 0 && crate::proc::try_current().is_some_and(|p| p.pid == f)
+}
+
 /// 書き出しのスレッドに頼む (大きなロックを持って)。いなければ false (呼ぶ側が自分で書く)。書き出しのスレッドの中
 /// (sync_shared がファイルに書くときの maybe_flush) からは、頼まずに true (このあとすぐ自分で書く)
 pub fn kick_flusher() -> bool {
