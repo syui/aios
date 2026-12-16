@@ -31,6 +31,7 @@
 // AF が落ちたページに触れるとアクセスフラグのフォールトになり、fault_page が立てなおす。
 use crate::cell::Bkl;
 use crate::kalloc;
+use crate::smp::MAXCPU;
 use crate::spinlock::SpinLock;
 use crate::memlayout::{p2v, v2p, PGSIZE};
 use crate::vfs::InodeRef;
@@ -1480,7 +1481,7 @@ pub fn drop_unmapped() {
 }
 
 /// 調べもの用: この CPU が大きなロックを持つあいだに drop_unmapped が捨てたファイルの領域の数 (heap::quar_check が見る)
-pub static DROPPED_UNMAPPED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+pub static DROPPED_UNMAPPED: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(0) }; MAXCPU];
 
 /// 外したページを少しずつまとめて返す (Linux の mmu_gather)。PTE を 0 にしたページを GATHER 枚ためたら、TLB を消して、
 /// ほかの CPU が使い終わるのを待ってから返す。ヒープを使わない (外すページの数だけの Vec は、何 GiB もの領域では
@@ -2065,14 +2066,14 @@ pub fn calibrate_tlbi() {
 /// 消した (無効にした) ページの TLB を消す: 少なければ 1 つずつ、多ければ全部。
 /// 全部消す (vmalle1is) はすべての CPU のすべてのプロセスの TLB を捨てるので、小さな munmap のたびにはしない
 // [lockless]
-fn flush_pages(vas: &[usize]) {
+fn flush_pages(root: usize, vas: &[usize]) {
     if vas.is_empty() {
         return;
     }
     if vas.len() <= TLBI_BATCH.load(Ordering::Relaxed) {
-        flush_list(vas);
+        flush_list(root, vas);
     } else {
-        flush_all();
+        flush_all(root);
     }
 }
 
@@ -2084,13 +2085,22 @@ fn flush_pages(vas: &[usize]) {
 // 大きなロックを持って PTE を変えるところ (local_ok) からはずれない (ロックなしの fast_fault は flush_va_unlocked)
 
 /// CPU ごとの、いま TTBR0 に載せているページ表 (物理アドレス。0 は何も)
-static ACTIVE_ROOT: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+static ACTIVE_ROOT: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(0) }; MAXCPU];
+/// ACTIVE_ROOT の、載せかえている途中の印: 前の表も、次の表も載っているかもしれない
+const SWITCHING: usize = usize::MAX;
+
+/// CPU c が root (0 なら「何も載せていない」) を載せているかもしれないか。PTE を書いてから見る (flush_va_unlocked)
+// [lockless]
+pub fn may_be_loaded(c: usize, root: usize) -> bool {
+    let r = ACTIVE_ROOT[c].load(Ordering::Relaxed);
+    r == root || r == SWITCHING && root != 0
+}
 
 /// root を載せているのがこの CPU だけ (かどこにもない) か。大きなロックを持って呼ぶこと (持たないなら flush_va_unlocked)
 // [lockless]
 fn local_ok(root: usize) -> bool {
     let me = crate::smp::id();
-    (0..crate::smp::online()).all(|c| c == me || ACTIVE_ROOT[c].load(Ordering::Relaxed) != root)
+    (0..crate::smp::online()).all(|c| c == me || !may_be_loaded(c, root))
 }
 
 // [lockless]
@@ -2098,7 +2108,7 @@ fn flush_va_in(root: usize, va: usize) {
     if local_ok(root) {
         flush_va_local(va);
     } else {
-        flush_va(va);
+        flush_va(root, va);
     }
 }
 
@@ -2115,7 +2125,7 @@ fn flush_changed(root: usize, va: usize, old: u64) {
 
 /// 大きなロックなしで PTE を変えたあと (fast_fault): local_ok を、PTE を書いてから見る。載せる CPU (activate) は
 /// ACTIVE_ROOT を書いてから TLB を消し (dsb) て表を読むので、ここで載せていないと見えた CPU は新しい PTE を読む。
-/// 外す CPU (deactivate) は、ACTIVE_ROOT を 0 にしてから TLB を消すまで、ユーザーのアドレスに触らない
+/// 外す CPU (deactivate) は、TLB を消してから ACTIVE_ROOT を 0 にする
 // [lockless]
 fn flush_va_unlocked(root: usize, va: usize) {
     fence(Ordering::SeqCst);
@@ -2128,7 +2138,7 @@ fn flush_pages_in(root: usize, vas: &[usize]) {
         return;
     }
     if !local_ok(root) {
-        return flush_pages(vas);
+        return flush_pages(root, vas);
     }
     if vas.len() <= 64 {
         flush_list_local(vas);
@@ -2142,14 +2152,14 @@ fn flush_all_in(root: usize) {
     if local_ok(root) {
         flush_all_local();
     } else {
-        flush_all();
+        flush_all(root);
     }
 }
 
 /// この CPU の TTBR0 からプロセスのページ表を外す
 pub fn deactivate() {
-    ACTIVE_ROOT[crate::smp::id()].store(0, Ordering::Relaxed);
     set_user_root(empty_root());
+    ACTIVE_ROOT[crate::smp::id()].store(0, Ordering::Release);
 }
 
 impl PageTable {
@@ -2597,7 +2607,7 @@ impl PageTable {
                 flush_all_in(self.root_pa());
                 self.quiesce();
                 for t in freed {
-                    kalloc::free(t);
+                    retire_table(t);
                     TABLES.fetch_sub(1, Ordering::Relaxed);
                 }
             }
@@ -4210,7 +4220,7 @@ impl PageTable {
                 fence(Ordering::SeqCst);
                 flush_all_in(self.root_pa());
                 for t in tables {
-                    kalloc::free(t);
+                    retire_table(t);
                     TABLES.fetch_sub(1, Ordering::Relaxed);
                 }
             }
@@ -4693,8 +4703,10 @@ impl PageTable {
     }
 
     pub fn activate(&self) {
-        ACTIVE_ROOT[crate::smp::id()].store(self.root_pa(), Ordering::Relaxed);
+        let a = &ACTIVE_ROOT[crate::smp::id()];
+        a.store(SWITCHING, Ordering::SeqCst);
         set_user_root(self.root_pa());
+        a.store(self.root_pa(), Ordering::Release);
         // ほかのアドレス空間へ: Spectre v2 のファームウェアの手当て (Linux の switch_mm の arm64_apply_bp_hardening)
         crate::cpuvuln::bp_harden();
     }
@@ -4800,7 +4812,7 @@ impl PageTable {
         self.rss_sub(victims.len());
         // PTE を外してから (ほかの CPU のスレッドがもう触れないようにして) 参照を返す
         if aged || !victims.is_empty() {
-            flush_all();
+            flush_all(self.root_pa());
             self.quiesce();
         }
         let mut keys = Vec::new();
@@ -4876,7 +4888,7 @@ impl PageTable {
             out.push((pte, e, slot, owner));
         }
         if aged || !out.is_empty() {
-            flush_all();
+            flush_all(self.root_pa());
             self.quiesce();
         }
         let mut n = 0;
@@ -5023,7 +5035,7 @@ fn unload(root: usize) {
 }
 
 /// CPU ごとの、exit で外してまだ返していないページ表の根 (PageTable::release_deferred。0 はなし)
-static DEFERRED: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+static DEFERRED: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(0) }; MAXCPU];
 
 /// exit で外して、ページをまだ返しきっていない表の数 (DEFERRED に置いたものと、free_deferred が返している途中のもの)
 static RELEASING: AtomicUsize = AtomicUsize::new(0);
@@ -5038,6 +5050,7 @@ pub fn releasing() -> bool {
 #[inline]
 // [lockless]
 pub fn free_deferred() {
+    free_retired();
     let a = &DEFERRED[crate::smp::id()];
     if a.load(Ordering::Relaxed) != 0 {
         let root = a.swap(0, Ordering::Relaxed);

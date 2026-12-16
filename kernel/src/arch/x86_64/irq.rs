@@ -1,7 +1,8 @@
 // 割り込み: CPU ごとの LAPIC (xAPIC か x2APIC) と、装置の線を受ける IOAPIC。古い 8259 は止める。
 //
 // 割り込みの番号はこのカーネルの中ではベクタに合わせる:
-//   IOAPIC の GSI n = 0x30 + n (n は 96 まで)、MSI = 0x90 から、タイマ = 0xec、CPU から CPU へ = 0xfd、空 = 0xff
+//   IOAPIC の GSI n = 0x30 + n (n は 96 まで)、MSI = 0x90 から、タイマ = 0xec、TLB を消す頼み = 0xfc、
+//   CPU から CPU へ = 0xfd、空 = 0xff
 // 機器の割り込みはすべて cpu0 に届ける。
 use super::cpu::{MSR_APIC_BASE, MSR_TSC_DEADLINE, counter, cpuid, outb, per_pit, rdmsr, wrmsr};
 use super::memlayout::{VMAP_VA, map_device};
@@ -12,6 +13,8 @@ pub const SPURIOUS: u32 = 255;
 pub const TIMER: u32 = 0xec;
 /// CPU から CPU への割り込み
 pub const IPI: u32 = 0xfd;
+/// ほかの CPU に TLB を消させる (smpboot.rs の shootdown)
+pub const TLB: u32 = 0xfc;
 /// GSI 0 のベクタと、GSI の数
 const GSI_BASE: u32 = 0x30;
 const NR_GSI: u32 = 0x60;
@@ -68,10 +71,12 @@ static X2APIC: AtomicBool = AtomicBool::new(false);
 static DEADLINE: AtomicBool = AtomicBool::new(false);
 static LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
 
+// [lockless]
 fn rd(off: usize) -> u32 {
     if X2APIC.load(Ordering::Relaxed) { rdmsr(0x800 + (off >> 4) as u32) as u32 } else { mmio::r32(LAPIC.load(Ordering::Relaxed) + off) }
 }
 
+// [lockless]
 fn wr(off: usize, v: u32) {
     if X2APIC.load(Ordering::Relaxed) {
         wrmsr(0x800 + (off >> 4) as u32, v as u64);
@@ -109,9 +114,12 @@ pub fn send_ipi(target: usize) {
 }
 
 /// ICR に書く: target へ、下の 32 ビットが v
+// [lockless]
 pub fn icr(target: u32, v: u32) {
     super::cpu::smp_mb();
     if X2APIC.load(Ordering::Relaxed) {
+        // x2APIC の MSR への書きこみは、前の書きこみが見えるのを待たない。mfence だけでもたりない (Linux の weak_wrmsr_fence)
+        unsafe { core::arch::asm!("lfence", options(nostack, preserves_flags)) };
         wrmsr(0x830, (target as u64) << 32 | v as u64);
     } else {
         let f = super::cpu::intr_save();

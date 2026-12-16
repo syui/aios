@@ -9,15 +9,16 @@
 // 領域のページフォルト (vm.rs fast_fault。表を変える側は mutating() でそれを止めて待つ)、コンソールの
 // 送信の割り込み (uart.rs intr_fast。輪から次の文字を出すだけ)。
 //
-// 2 つめからの CPU は DTB の cpu ノードの enable-method で起こす:
+// 2 つめからの CPU は、aarch64 では DTB の cpu ノードの enable-method で起こす:
 //   psci        PSCI の CPU_ON (QEMU virt、UEFI)
 //   spin-table  cpu-release-addr に入口を書いて sev (ラズパイのファームウェア)
+// x86_64 では ACPI の MADT にある LAPIC に、INIT と SIPI を送る。
 // 起きた CPU は boot.rs と同じページ表で MMU を入れ、自分のスタックでスケジューラに入る。
-// TPIDR_EL1 に CPU の番号を入れておく。
+// TPIDR_EL1 (x86_64 は GS の指すところ) に CPU の番号を入れておく。
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-pub const MAXCPU: usize = 8;
-const STACK_SIZE: usize = 16 * 1024;
+pub const MAXCPU: usize = crate::arch::MAXCPU;
+pub const STACK_SIZE: usize = 16 * 1024;
 
 #[repr(C, align(16))]
 struct Stacks([[u8; STACK_SIZE]; MAXCPU]);
@@ -27,8 +28,14 @@ static secondary_stacks: crate::cell::Raw<Stacks> = crate::cell::Raw::new(Stacks
 
 /// 動いている CPU の数
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
-/// CPU の番号ごとの MPIDR の Aff0 (CPU 間の割り込みの宛先)
+/// CPU の番号ごとの、CPU 間の割り込みの宛先 (arch の ipi_target)
 static TARGET: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(0) }; MAXCPU];
+
+/// cpu 番めの CPU への、CPU 間の割り込みの宛先
+// [lockless]
+pub fn target(cpu: usize) -> usize {
+    TARGET[cpu].load(Ordering::Relaxed)
+}
 
 /// 仕事がなくて眠っている CPU (ビット)
 static IDLE: AtomicUsize = AtomicUsize::new(0);
@@ -57,7 +64,7 @@ pub fn wake_idle_in(n: usize, mask: u64) -> bool {
             break;
         }
         if idle & (1 << cpu) != 0 {
-            crate::irq::send_ipi(TARGET[cpu].load(Ordering::Relaxed));
+            crate::irq::send_ipi(target(cpu));
             sent += 1;
         }
     }
@@ -67,7 +74,7 @@ pub fn wake_idle_in(n: usize, mask: u64) -> bool {
 /// ほかの CPU に、EL0 から戻ってくるように知らせる (殺された、シグナルが来た)
 pub fn kick(cpu: usize) {
     if cpu != id() && cpu < online() {
-        crate::irq::send_ipi(TARGET[cpu].load(Ordering::Relaxed));
+        crate::irq::send_ipi(target(cpu));
     }
 }
 
@@ -771,7 +778,7 @@ pub fn unlocked<R>(f: impl FnOnce() -> R) -> R {
 // ---- 2 つめからの CPU ----
 
 #[unsafe(no_mangle)]
-extern "C" fn secondary_main(cpu: usize) -> ! {
+pub extern "C" fn secondary_main(cpu: usize) -> ! {
     crate::trap::init();
     crate::irq::init_cpu();
     crate::timer::init_cpu();
@@ -789,7 +796,7 @@ pub fn start() {
         crate::dtb::arg("maxcpus").and_then(|n| n.parse().ok()).unwrap_or(MAXCPU).clamp(1, MAXCPU)
     };
     let me = crate::arch::hw_cpu_id();
-    TARGET[0].store((me & 0xff) as usize, Ordering::Relaxed);
+    TARGET[0].store(crate::arch::ipi_target(me), Ordering::Relaxed);
     let mut n = 1;
     let mut started = 0;
     crate::dtb::each_cpu(|mpidr, method, release| {
@@ -797,10 +804,12 @@ pub fn start() {
             return;
         }
         let cpu = n;
-        n += 1;
-        TARGET[cpu].store((mpidr & 0xff) as usize, Ordering::Relaxed);
+        TARGET[cpu].store(crate::arch::ipi_target(mpidr), Ordering::Relaxed);
         match crate::arch::smpboot::start(cpu, mpidr, method, release) {
-            Ok(()) => started += 1,
+            Ok(()) => {
+                n += 1;
+                started += 1;
+            }
             Err(r) => println!("smp: cannot start cpu {:#x} ({})", mpidr, r),
         }
     });

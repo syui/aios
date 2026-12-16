@@ -3,7 +3,7 @@
 //     hvm_start_info (コマンドライン、メモリマップ、RSDP)。QEMU は ELF の物理アドレス (2 MiB) に置く
 //   UEFI: PE/COFF の入口 efi_entry (efi.rs と efientry.rs) から、カーネルを置くところへ写したあとで
 // どちらも primary64 (64 ビット、1:1 の写し) に来て、ページ表を作り、上のアドレスの kmain へ跳ぶ (memlayout.rs):
-//   PML4[0]    いま走っているところの 1 GiB を 1:1 (2 つめからの CPU もここで起きる)
+//   PML4[0]    いま走っているところの 1 GiB を 1:1 (2 つめからの CPU を起こすときは、下の 1 GiB に写しなおす: smpboot.rs)
 //   PML4[273]  物理メモリの写し (KBASE): 0 から MAX_RAM まで 2 MiB ずつ。RAM の大きさがわかったら set_ram がなおす
 //   PML4[402]  装置 (map_device) と、カーネルのスタック (map_kstacks)
 //   PML4[511]  カーネル (KTEXT + 2 MiB から): 置かれたところを 2 MiB ずつ

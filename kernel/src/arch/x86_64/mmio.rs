@@ -17,6 +17,7 @@ pub fn r16(a: usize) -> u16 {
 }
 
 #[inline(always)]
+// [lockless]
 pub fn r32(a: usize) -> u32 {
     let v: u32;
     unsafe { asm!("mov {:e}, [{}]", out(reg) v, in(reg) a, options(nostack, preserves_flags)) };
@@ -41,6 +42,7 @@ pub fn w16(a: usize, v: u16) {
 }
 
 #[inline(always)]
+// [lockless]
 pub fn w32(a: usize, v: u32) {
     unsafe { asm!("mov [{}], {:e}", in(reg) a, in(reg) v, options(nostack, preserves_flags)) };
 }

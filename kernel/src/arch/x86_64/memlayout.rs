@@ -13,8 +13,8 @@ const GIB: usize = 0x4000_0000;
 const MIB2: usize = 2 << 20;
 
 pub const PGSIZE: usize = 4096;
-/// 使う RAM の上限 (kalloc のページごとの参照の数の表もこの大きさ)。番地の上限なので、4 GiB の下の穴の分だけ RAM は少ない
-pub const MAX_RAM: usize = 16 * GIB;
+/// 使う RAM の上限。番地の上限なので、4 GiB の下の穴の分だけ RAM は少ない
+pub const MAX_RAM: usize = 64 * GIB;
 /// 装置の窓の PD の数 (1 つで 1 GiB)
 pub const DEV_PDS: usize = 4;
 
@@ -79,10 +79,17 @@ pub fn phystop() -> usize {
     }
 }
 
-/// 使える RAM の大きさ (番地の上限)
+static RAM: crate::cell::Early<usize> = crate::cell::Early::new(0);
+/// RAM のはじめ
+static LOW: crate::cell::Early<usize> = crate::cell::Early::new(0);
+
+/// 使える RAM の大きさ (番地の上限から、穴と、ファームウェアが使うところをのぞいたもの)
 // [lockless]
 pub fn ram_size() -> usize {
-    phystop() - ram_base()
+    match RAM.val() {
+        0 => phystop(),
+        n => n,
+    }
 }
 
 /// RAM の範囲 [base, base + size) (メモリマップのいちばん上まで。使えないところは efi::reserve_firmware が kalloc に知らせる)。
@@ -95,7 +102,24 @@ pub fn set_ram(base: usize, size: usize) {
     }
     super::paging::flush_kernel();
     PHYSTOP.set(top);
+    RAM.set(top - base);
+    LOW.set(base);
     crate::kalloc::reserve(image_pa(), &raw const __kernel_end as usize - &raw const _start as usize);
+}
+
+/// RAM の範囲の中の、使えないところ [はじめ, 終わり) (set_ram のあとに 1 度)
+static HOLES: crate::cell::Early<&'static [[u64; 2]]> = crate::cell::Early::new(&[]);
+
+pub fn set_holes(holes: &'static [[u64; 2]]) {
+    let top = phystop() as u64;
+    let lost: u64 = holes.iter().map(|h| h[1].min(top).saturating_sub(h[0].min(top))).sum();
+    RAM.set(RAM.val().saturating_sub(lost as usize));
+    HOLES.set(holes);
+}
+
+/// 下の 1 MiB (kalloc は使わない) の中で、はじめの使えるページ (0x8000 から)
+pub fn low_page() -> Option<usize> {
+    (0x8000..0x9_f000).step_by(PGSIZE).find(|&p| p >= LOW.val() && HOLES.get().iter().all(|h| h[1] as usize <= p || h[0] as usize >= p + PGSIZE))
 }
 
 /// 装置の窓のうち、使った 2 MiB の数
@@ -178,7 +202,7 @@ pub fn map_kstacks(stacks: usize) {
 /// バックトレースが読む前に
 pub fn is_stack(va: usize, len: usize) -> bool {
     let (a, b) = (&raw const _start as usize, &raw const __kernel_end as usize);
-    va >= a && va + len <= b || va >= KBASE && va + len <= KBASE + ram_size() || is_kstack(va, len)
+    va >= a && va + len <= b || va >= KBASE && va + len <= KBASE + phystop() || is_kstack(va, len)
 }
 
 /// [pa, pa + len) が通常のメモリとして写像してある範囲か

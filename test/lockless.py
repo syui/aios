@@ -164,7 +164,7 @@ def functions(path):
                 continue
             break
         body = code[brace:k + 1]
-        out.append({"name": name, "file": os.path.basename(path), "line": start_line, "end": end_line, "marked": marked,
+        out.append({"name": name, "file": os.path.basename(path), "path": path, "line": start_line, "end": end_line, "marked": marked,
                     "body": body, "body_line": code.count("\n", 0, brace) + 1, "comments": comments, "src": lines})
     return out
 
@@ -245,13 +245,16 @@ def check(arch):
             if name in KEYWORDS or name in local:
                 continue
             stack += [d for d in by_name.get(name, []) if d["marked"]]
+    # どの CPU も使うファイルのものは、どれかの CPU で届けばよい (main)
+    lost = {}
     for f in marked:
         if (f["file"], f["line"]) not in reach:
-            errs.append("%s:%d: %s is marked [lockless] but no root reaches it (remove the mark)" % (f["file"], f["line"], f["name"]))
+            lost["%s:%d: %s is marked [lockless] but no root reaches it (remove the mark)" % (f["file"], f["line"], f["name"])] = f["path"]
+    errs += [e for e, p in lost.items() if "/arch/" in p]
     for e in errs:
         print("FAIL %s: %s" % (arch, e))
     print("lockless: %s: %d marked functions, %d failed" % (arch, len(marked), len(errs)))
-    return 1 if errs else 0
+    return len(errs), {e for e, p in lost.items() if "/arch/" not in p}
 
 
 def archs():
@@ -260,7 +263,11 @@ def archs():
 
 
 def main():
-    return max([check(a) for a in archs()] or [check("")])
+    got = [check(a) for a in archs() or [""]]
+    lost = set.intersection(*[l for _, l in got])
+    for e in sorted(lost):
+        print("FAIL %s" % e)
+    return 1 if lost or any(n for n, _ in got) else 0
 
 
 if __name__ == "__main__":

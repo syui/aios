@@ -173,6 +173,7 @@ pub extern "C" fn kmain() -> ! {
         // RAM は EFI のメモリマップから。使えないところ (ACPI の表、ランタイムサービス、すき間) はよける
         if let Some((base, size)) = efi::memory() {
             memlayout::set_ram(base as usize, size as usize);
+            memlayout::set_holes(efi::holes());
         }
         efi::reserve_firmware();
     } else {

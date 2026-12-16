@@ -178,14 +178,24 @@ pub struct Mem {
 #[unsafe(link_section = ".data")]
 static MEM: crate::cell::Early<Mem> = crate::cell::Early::new(Mem { lo: 0, hi: 0, n: 0, hole: [[0; 2]; MEM_MAX] });
 
+/// メモリマップから作った、RAM の範囲と穴 (なければ lo = hi = 0)
+fn mem() -> &'static Mem {
+    MEM.get()
+}
+
+/// その穴 (使えないところ [はじめ, 終わり)。重ならない)
+pub fn holes() -> &'static [[u64; 2]] {
+    &mem().hole[..mem().n]
+}
+
 pub fn memory() -> Option<(u64, u64)> {
-    let m = MEM.get();
+    let m = mem();
     (m.hi > m.lo).then_some((m.lo, m.hi - m.lo))
 }
 
 /// kalloc::init の前に (DTB なしのときだけ): 使えないところを kalloc によける
 pub fn reserve_firmware() {
-    let m = MEM.get();
+    let m = mem();
     for h in &m.hole[..m.n] {
         crate::kalloc::reserve(h[0] as usize, (h[1] - h[0]) as usize);
     }

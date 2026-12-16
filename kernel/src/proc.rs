@@ -9,6 +9,7 @@ pub use crate::arch::switch::FpState;
 use crate::cell::{Bkl, PerCpu, Raw};
 use crate::exec::{self, Image};
 use crate::file::{self, FileRef, Kind};
+use crate::smp::MAXCPU;
 use crate::trap::TrapFrame;
 use crate::vm::PageTable;
 use alloc::rc::Rc;
@@ -2084,8 +2085,6 @@ pub fn decay_recent() {
         calc_load();
     }
 }
-
-const MAXCPU: usize = 16;
 
 /// CPU ごとの、スレッドが走っていた時間と、そのうちカーネルにいた時間 (ns。/proc/stat の user と system: スレッドの
 /// cpu_ns と sys_ns を足すところで、その CPU にも。いま走っているものの分は cpu_times が足す)。前は tick で、タイマの

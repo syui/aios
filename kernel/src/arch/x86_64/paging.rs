@@ -3,6 +3,7 @@
 use super::memlayout::v2p;
 use crate::vm::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use core::arch::asm;
+use core::sync::atomic::Ordering;
 
 pub const PTE_VALID: u64 = 1 << 0;
 const PTE_WRITE: u64 = 1 << 1;
@@ -76,7 +77,7 @@ pub fn make_pte(pa: u64, prot: u8, cow: bool) -> u64 {
     b
 }
 
-// TLB: ほかの CPU に消させる命令はないので、割り込み (IPI) で頼む (smpboot.rs の shootdown)
+// TLB: ほかの CPU に消させる命令はないので、root (ページ表の物理アドレス) を載せている CPU に頼む (smpboot.rs の shootdown)
 
 // [lockless]
 fn invlpg(va: usize) {
@@ -84,31 +85,27 @@ fn invlpg(va: usize) {
 }
 
 // [lockless]
-pub fn flush_va(va: usize) {
+pub fn flush_va(root: usize, va: usize) {
     flush_va_local(va);
-    super::smpboot::shootdown(va);
+    super::smpboot::shootdown(root);
 }
 
 // [lockless]
-pub fn flush_all() {
+pub fn flush_all(root: usize) {
     flush_all_local();
-    super::smpboot::shootdown(usize::MAX);
+    super::smpboot::shootdown(root);
 }
 
 /// すべての CPU に 1 ページ (0 番地) を消させる: かかる時間を測るため
 pub fn tlb_probe() {
-    flush_va(0);
+    flush_va(empty_root(), 0);
 }
 
 /// すべての CPU から 1 ページずつ
 // [lockless]
-pub fn flush_list(vas: &[usize]) {
+pub fn flush_list(root: usize, vas: &[usize]) {
     flush_list_local(vas);
-    if let [va] = vas {
-        super::smpboot::shootdown(*va);
-    } else {
-        super::smpboot::shootdown(usize::MAX);
-    }
+    super::smpboot::shootdown(root);
 }
 
 /// この CPU からだけ: 1 ページ、1 ページずつ、全部
@@ -124,10 +121,13 @@ pub fn flush_list_local(vas: &[usize]) {
     }
 }
 
-/// ユーザーのものをみな (カーネルの写しは G なので残る)
+/// ユーザーのものをみな (カーネルの写しは G なので残る。ここまでに頼まれた分も)
 // [lockless]
 pub fn flush_all_local() {
+    let t = super::trap::tlb(super::cpu::cpu_id());
+    let need = t.need.load(Ordering::SeqCst);
     unsafe { asm!("mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack, preserves_flags)) };
+    t.done.store(need, Ordering::SeqCst);
 }
 
 /// カーネルの写し (G) も、みな
@@ -135,13 +135,19 @@ pub fn flush_kernel() {
     unsafe { asm!("mov {t}, cr4", "btr {t}, 7", "mov cr4, {t}", "bts {t}, 7", "mov cr4, {t}", "mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack)) };
 }
 
+/// 親から外し、TLB も消したページ表のページを返す
+pub use super::smpboot::{free_retired, retire_table};
+
 /// TLB に入っていなかった項目を書いたあと: x86 の CPU はないという答えを覚えないので、なにもしない
 // [lockless]
 pub fn pte_new() {}
 
-/// この CPU のページ表 (CR3) を pa に。PCID は使わないので、ユーザーの TLB はみな消える
+/// この CPU のページ表 (CR3) を pa に。PCID は使わないので、ユーザーの TLB はみな消える (ここまでに頼まれた分も)
 pub fn set_user_root(pa: usize) {
+    let t = super::trap::tlb(super::cpu::cpu_id());
+    let need = t.need.load(Ordering::SeqCst);
     unsafe { asm!("mov cr3, {}", in(reg) pa, options(nostack, preserves_flags)) };
+    t.done.store(need, Ordering::SeqCst);
 }
 
 /// いまのページ表 (CR3)

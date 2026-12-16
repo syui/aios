@@ -6,10 +6,10 @@
 // 返ってきたページから続いたページが作れる (カーネルのヒープを足す: heap.rs の grow)。前はフリーリスト 1 本で、
 // まだ一度も使っていない領域からしか続いたものを作れず、それを使いきるとヒープは足せなかった
 //
-// かたまりの印 (頭のしるし、リストの次と前、大きさ) はページの中ではなく、RAM のおしまいに置く表 (ページあたり 8 バイトと
-// 1 ビット。Linux の mem_map のようなもの) に書く。空いているページには触らないので、起動のときに触るのは表の少しだけ
+// かたまりの印 (頭のしるし、リストの次と前、大きさ) と参照の数はページの中ではなく、RAM のおしまいに置く表 (ページあたり
+// 10 バイトと 1 ビット。Linux の mem_map のようなもの) に書く。空いているページには触らないので、起動のときに触るのは表の少しだけ
 // (VM のホストは、触ったところにだけメモリを用意する。頭のページに書くと 4 MiB ごとに 1 ページ触ることになり、2 GiB の
-// VM の起動が 8 秒おそくなった: ホストが 2 MiB ずつ用意するので)。頭のしるしだけ 0 で埋め、ほかはしるしのあるところだけ
+// VM の起動が 8 秒おそくなった: ホストが 2 MiB ずつ用意するので)。頭のしるしと参照の数だけ 0 で埋め、ほかはしるしのあるところだけ
 // 読む。表の大きさは RAM に合わせる (bss に MAX_RAM の分を置くと、小さな機械でもむだになり、bss のならびも変わる)。
 // 起動のときのヒープの区画 (heap::boot_extra) は、buddy を作る前にカーネルのすぐうしろから切り出す (Linux の memblock)
 //
@@ -29,14 +29,15 @@ pub const MAX_ORDER: usize = 10;
 /// HOT に置いておく 1 枚ずつのページの上限 (1 MiB)
 const HOT_MAX: usize = 256;
 
-/// RAM のページごとの参照の数 (RAM は memlayout::MAX_RAM まで)
+/// 使う RAM のページの数の上限
 const MAX_PAGES: usize = crate::memlayout::MAX_RAM / PGSIZE;
-/// ページごとの、使っている人の数。大きなロックなしのページフォルト (vm.rs fast_fault) からも触るので atomic
-static REFS: [AtomicU16; MAX_PAGES] = [const { AtomicU16::new(0) }; MAX_PAGES];
+/// ページごとの、使っている人の数 (init が RAM のおしまいの表に置く)。大きなロックなしのページフォルト (vm.rs fast_fault)
+/// からも触るので atomic
+static REFS: crate::cell::Early<&'static [AtomicU16]> = crate::cell::Early::new(&[]);
 
 // [lockless]
 fn ref_slot(page: *mut u8) -> &'static AtomicU16 {
-    &REFS[(v2p(page as usize) - ram_base()) / PGSIZE]
+    &REFS.get()[(v2p(page as usize) - ram_base()) / PGSIZE]
 }
 
 /// ページの番号 (RAM の先頭から)
@@ -58,12 +59,12 @@ pub fn page_index(page: *mut u8) -> usize {
 
 /// RAM のページの数 (番号はこれより小さい)
 pub fn npages() -> usize {
-    crate::memlayout::ram_size() / PGSIZE
+    (phystop() - ram_base()) / PGSIZE
 }
 
 /// リストのおしまい (表の次と前で)
 const NONE: u32 = u32::MAX;
-/// 表の前は 24 ビット (ページの番号は MAX_PAGES = 2^22 まで)。みな 1 ならおしまい
+/// 表の前は 24 ビット (ページの番号は MAX_PAGES = 2^24 まで)。みな 1 ならおしまい
 const PREV_MASK: u32 = 0xff_ffff;
 
 struct Kmem {
@@ -286,10 +287,10 @@ pub fn init(early: usize) -> Option<*mut u8> {
         resv[j] = (a, b);
         nr += 1;
     }
-    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト)。
+    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数に 2 バイト)。
     // よける領域にかかれば、その下へ (上に残るすきまは使わない)
     let words = hi.div_ceil(64);
-    let tpages = (words * 8 + hi * 8).div_ceil(PGSIZE);
+    let tpages = (words * 8 + hi * 8 + hi * 2).div_ceil(PGSIZE);
     let mut top = hi - tpages;
     while let Some(r) = resv[..nr].iter().rev().find(|r| r.0 < top + tpages && r.1 > top) {
         if r.0 < tpages {
@@ -301,6 +302,11 @@ pub fn init(early: usize) -> Option<*mut u8> {
     k.heads = base as *mut u64;
     unsafe { ptr::write_bytes(k.heads, 0, words) };
     k.meta = unsafe { base.add(words * 8) } as *mut u64;
+    unsafe {
+        let refs = base.add(words * 8 + hi * 8);
+        ptr::write_bytes(refs, 0, hi * 2);
+        REFS.set(core::slice::from_raw_parts(refs as *const AtomicU16, hi));
+    }
     let n = pg_round_up(early) / PGSIZE;
     // early は、よける領域にかからないはじめのところに
     let mut at = lo;
@@ -659,7 +665,7 @@ fn check_locked(k: &Kmem) -> Result<usize, &'static str> {
             if o < MAX_ORDER && k.free_block(i ^ (1 << o), o) {
                 return Err("two free buddies are not merged");
             }
-            if (0..1 << o).any(|j| REFS[i + j].load(Ordering::Relaxed) != 0) {
+            if (0..1 << o).any(|j| REFS.get()[i + j].load(Ordering::Relaxed) != 0) {
                 return Err("a free page is still referenced");
             }
             n += 1;
@@ -684,7 +690,7 @@ fn check_locked(k: &Kmem) -> Result<usize, &'static str> {
     }
     for (h, &i) in k.hot[..k.nhot].iter().enumerate() {
         let i = i as usize;
-        if i < k.lo || i >= k.hi || k.is_head(i) || REFS[i].load(Ordering::Relaxed) != 0 {
+        if i < k.lo || i >= k.hi || k.is_head(i) || REFS.get()[i].load(Ordering::Relaxed) != 0 {
             return Err("a hot page is out of range, listed, or referenced");
         }
         if k.hot[..h].contains(&(i as u32)) {

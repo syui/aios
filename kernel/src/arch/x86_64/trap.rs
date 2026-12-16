@@ -5,7 +5,7 @@ use super::cpu::{MSR_CSTAR, MSR_FMASK, MSR_GS_BASE, MSR_KERNEL_GS_BASE, MSR_LSTA
 use crate::entry::Event;
 use crate::smp::MAXCPU;
 use crate::{proc, signal};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// セグメントのセレクタ (Linux と同じ番号: ユーザーの CS と SS は見える)
 const KERNEL_CS: u64 = 0x10;
@@ -229,6 +229,7 @@ trap_common:
     test    byte ptr [rsp + 24], 3
     jz      1f
     swapgs
+    mov     qword ptr gs:[{user}], 0
 1:  PUSH_REGS
     mov     rdi, rsp
     call    trap_handler
@@ -255,6 +256,7 @@ trap_ist:
 .balign 16
 syscall_entry:
     swapgs
+    mov     qword ptr gs:[{user}], 0
     mov     gs:[{scratch}], rsp
     mov     rsp, gs:[{kstack}]
     push    {user_ds}
@@ -277,7 +279,16 @@ trap_ret:
     lea     rax, [rsp + {frame}]
     mov     gs:[{kstack}], rax
     mov     gs:[{rsp0}], rax
-    // 48 ビットの決まりから外れた戻り先 (sigreturn や tracer が書ける) は、カーネルの中で落ちる (sysret も iretq も)。
+    // ここからユーザーにいることにして、TLB を消す頼みがたまっていれば、消してから (smpboot.rs の shootdown)
+    mov     ecx, 1
+    xchg    gs:[{user}], rcx
+    mov     rcx, gs:[{need}]
+    cmp     rcx, gs:[{done}]
+    je      4f
+    mov     rdx, cr3
+    mov     cr3, rdx
+    mov     gs:[{done}], rcx
+4:  // 48 ビットの決まりから外れた戻り先 (sigreturn や tracer が書ける) は、カーネルの中で落ちる (sysret も iretq も)。
     // ユーザーの番地の上限のページ (なにも写らない) にして、ユーザーのフォルトにする
     mov     rcx, [rsp + {rip}]
     mov     rdx, rcx
@@ -307,6 +318,9 @@ trap_ret:
     add     rsp, 16
     iretq
 "#,
+    user = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, user),
+    need = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, need),
+    done = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, done),
     ist_mask = const IST_SIZE - 1,
     gs_base = const MSR_GS_BASE,
     scratch = const core::mem::offset_of!(PerCpu, scratch),
@@ -336,9 +350,20 @@ struct PerCpu {
     scratch: usize,
     /// いま来ている割り込みのベクタ (irq.rs の claim)
     vec: usize,
+    tlb: Tlb,
     /// TSS (rsp0 は 4 バイトめ、ist1 は 36 バイトめから)
     tss: Tss,
     gdt: [u64; 10],
+}
+
+/// TLB を消す頼み (smpboot.rs の shootdown)
+#[repr(C)]
+pub struct Tlb {
+    /// ユーザーで走っているか (入口と出口で)
+    pub user: AtomicU64,
+    /// 頼まれた番号と、消し終わった番号。ちがえば、ユーザーへ戻る前にみな消す
+    pub need: AtomicU64,
+    pub done: AtomicU64,
 }
 
 #[repr(C, packed(4))]
@@ -353,7 +378,7 @@ struct Tss {
 }
 
 static PERCPU: crate::cell::Raw<[PerCpu; MAXCPU]> = crate::cell::Raw::new(
-    [const { PerCpu { id: 0, kstack: 0, scratch: 0, vec: 0, tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }, gdt: [0; 10] } }; MAXCPU],
+    [const { PerCpu { id: 0, kstack: 0, scratch: 0, vec: 0, tlb: Tlb { user: AtomicU64::new(0), need: AtomicU64::new(0), done: AtomicU64::new(0) }, tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }, gdt: [0; 10] } }; MAXCPU],
 );
 
 /// 別のスタック (IST): CPU ごとに、ダブルフォルト (カーネルのスタックのあふれ)、NMI、マシンチェック
@@ -373,6 +398,12 @@ unsafe extern "C" {
     static trap_stubs: u8;
     #[link_name = "syscall_entry"]
     fn entry_asm();
+}
+
+/// cpu 番めの CPU の、TLB を消す頼み
+// [lockless]
+pub fn tlb(cpu: usize) -> &'static Tlb {
+    unsafe { &(*PERCPU.ptr())[cpu].tlb }
 }
 
 /// cpu 番めの CPU (呼んだ CPU) の GDT、TSS、IDT、GS、SYSCALL
@@ -500,6 +531,11 @@ extern "C" fn trap_handler(tf: &mut TrapFrame) {
         PF if user => Event::Fault { addr: cr2(), write: tf.orig & PF_WRITE != 0, exec: tf.orig & PF_EXEC != 0 },
         0..32 if user => Event::Other,
         0..32 => return kernel_exception(tf),
+        // TLB を消してほしい: ユーザーへ戻るところで消す
+        v if v == super::irq::TLB as u64 => {
+            super::irq::count(v as u32);
+            return super::irq::complete(v as u32);
+        }
         v => {
             unsafe { core::arch::asm!("mov gs:[{}], {}", const core::mem::offset_of!(PerCpu, vec), in(reg) v, options(nostack, preserves_flags)) };
             Event::Irq { user }

@@ -82,6 +82,9 @@ pub fn ram_size() -> usize {
     phystop() - ram_base()
 }
 
+/// RAM の範囲の中の、使えないところ (efi.rs)。ここでは要らない
+pub fn set_holes(_holes: &'static [[u64; 2]]) {}
+
 pub fn set_ram(base: usize, size: usize) {
     if base != ram_base() || size < 64 * 1024 * 1024 {
         return;

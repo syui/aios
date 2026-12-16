@@ -70,16 +70,17 @@ pub fn make_pte(pa: u64, prot: u8, cow: bool) -> u64 {
     b
 }
 
-// TLB はすべての CPU に (inner shareable) 消す: 同じアドレス空間のスレッドがほかの CPU で動いているかも
+// TLB はすべての CPU に (inner shareable) 消す: 同じアドレス空間のスレッドがほかの CPU で動いているかも。
+// _root (消したいページ表) は、載せている CPU にだけ頼む種類 (x86_64) のため
 // [lockless]
-pub fn flush_va(va: usize) {
+pub fn flush_va(_root: usize, va: usize) {
     unsafe {
         core::arch::asm!("dsb ishst", "tlbi vaae1is, {}", "dsb ish", "isb", in(reg) (va >> 12) as u64);
     }
 }
 
 // [lockless]
-pub fn flush_all() {
+pub fn flush_all(_root: usize) {
     unsafe { core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb") };
 }
 
@@ -90,7 +91,7 @@ pub fn tlb_probe() {
 
 /// すべての CPU から 1 ページずつ
 // [lockless]
-pub fn flush_list(vas: &[usize]) {
+pub fn flush_list(_root: usize, vas: &[usize]) {
     unsafe { core::arch::asm!("dsb ishst") };
     for &va in vas {
         unsafe { core::arch::asm!("tlbi vaae1is, {}", in(reg) (va >> 12) as u64) };
@@ -117,6 +118,16 @@ pub fn flush_list_local(vas: &[usize]) {
 pub fn flush_all_local() {
     unsafe { core::arch::asm!("dsb nshst", "tlbi vmalle1", "dsb nsh", "isb") };
 }
+
+/// 親から外し、TLB も消したページ表のページを返す (tlbi は、たどっている途中のものも終わるまで待つので、すぐに)
+// [lockless]
+pub fn retire_table(page: *mut u8) {
+    crate::kalloc::free(page);
+}
+
+/// 返すのを待っているページ表はない
+// [lockless]
+pub fn free_retired() {}
 
 /// TLB に入っていなかった項目を書いたあと: 表をたどる CPU に見せるだけ (TLB は消さない)
 // [lockless]

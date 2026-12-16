@@ -243,6 +243,14 @@ pub fn clear_page(page: *mut u8, len: usize) {
     }
 }
 
+/// 使う CPU の数の上限 (GICv2 の宛先も spin-table の踏み台も 8 つまで)
+pub const MAXCPU: usize = 8;
+
+/// CPU 間の割り込みの宛先 (MPIDR の Aff0)
+pub fn ipi_target(hw: u64) -> usize {
+    (hw & 0xff) as usize
+}
+
 /// 起動した CPU のハードウェアの番号 (MPIDR_EL1 の Aff3〜Aff0: DTB の cpu ノードの reg と同じ形)
 pub fn hw_cpu_id() -> u64 {
     let v: u64;

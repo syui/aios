@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, compiler_fence};
 // ---- MSR、制御レジスタ、CPUID、I/O ポート ----
 
 pub const MSR_APIC_BASE: u32 = 0x1b;
+pub const MSR_TSC_ADJUST: u32 = 0x3b;
 pub const MSR_TSC_DEADLINE: u32 = 0x6e0;
 pub const MSR_PAT: u32 = 0x277;
 pub const MSR_STAR: u32 = 0xc000_0081;
@@ -16,12 +17,14 @@ pub const MSR_FS_BASE: u32 = 0xc000_0100;
 pub const MSR_GS_BASE: u32 = 0xc000_0101;
 pub const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
+// [lockless]
 pub fn rdmsr(n: u32) -> u64 {
     let (lo, hi): (u32, u32);
     unsafe { asm!("rdmsr", in("ecx") n, out("eax") lo, out("edx") hi, options(nostack, preserves_flags)) };
     (hi as u64) << 32 | lo as u64
 }
 
+// [lockless]
 pub fn wrmsr(n: u32, v: u64) {
     unsafe { asm!("wrmsr", in("ecx") n, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack, preserves_flags)) };
 }
@@ -78,6 +81,7 @@ pub fn dma_rmb() {
 
 /// ほかの CPU とのあいだで、前の読み書きを後ろのものより先に (Linux の smp_mb)
 #[inline(always)]
+// [lockless]
 pub fn smp_mb() {
     unsafe { asm!("mfence", options(nostack, preserves_flags)) };
 }
@@ -374,6 +378,14 @@ pub fn has_32bit_user() -> bool {
 // [lockless]
 pub fn clear_page(page: *mut u8, len: usize) {
     unsafe { asm!("rep stosq", inout("rcx") len / 8 => _, inout("rdi") page => _, in("rax") 0u64, options(nostack, preserves_flags)) };
+}
+
+/// 使う CPU の数の上限
+pub const MAXCPU: usize = 16;
+
+/// CPU 間の割り込みの宛先 (APIC ID)
+pub fn ipi_target(hw: u64) -> usize {
+    hw as usize
 }
 
 /// この CPU のハードウェアの番号 (APIC ID)
