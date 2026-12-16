@@ -285,6 +285,14 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   NO-CARRIER)。ANNOUNCE (仮想機械がうつったとき) は Linux の netdev_notify_peers と同じく、IPv4 のアドレスごとの
   gratuitous ARP と IPv6 のアドレスごとの unsolicited NA (ff02::1、override) を出して ANNOUNCE_ACK を返す。たしかめは
   test/vm.py の mon で `set_link n0 off` / `on` と `announce_self`。まだ: MAC を変える (CTRL_MAC_ADDR)、promisc の旗
+- PC の LAN (kernel/src/r8169.rs): virtio-net がなければ、PCI の Realtek 8168 のうち RTL8168h / 8111h (XID 541 と 6c0) が
+  eth0 になる (net.rs の口は `Nic`。/sys は devices/pci0000:00/…/net/eth0 で driver は r8169)。起こしかたは Linux の
+  drivers/net/ethernet/realtek と同じ順: 前の OS や Wake on LAN の残したものを止めてリセット、PHY の調整と自動
+  ネゴシエーション (10 / 100 / 1000 と PAUSE)、rtl_hw_start_8168h_1 の値。受けは 2 KiB が 256、送りは 64 で、
+  チェックサムは CPU。続けて送ると知らせ (TxPoll) を取りこぼすことがあるので、送り終わりの割り込みで残っていればもう
+  一度。5 秒なにも出ていかなければ起こしなおす。QEMU にはない装置なので、たしかめは本物を vfio で VM にわたして:
+  100 Mbit/s の線で送りも受けも 11 MB/s ほど、100 MB が両方向で一致。まだ: PHY のファームウェア、EEE と ASPM (使わない)、
+  ほかの版 (見つけても eth0 にしない)、/sys の speed と duplex
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
   `AIOS_DISK_BUS=nvme` (QEMU の -device nvme。bin/run.sh、test/vm.py、test/acpi-boot.sh) で、DTB と ACPI の両方で

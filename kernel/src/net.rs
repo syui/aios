@@ -1,4 +1,4 @@
-// ネットワーク: virtio-net を smoltcp (TCP/IP) につなぐ
+// ネットワーク: イーサネットの口 (Nic: virtio-net か、なければ PC の Realtek の r8169) を smoltcp (TCP/IP) につなぐ
 // アドレスは DHCP でもらう (Linux の ip=dhcp のように、カーネルの中で)。
 // もらった DNS は /proc/net/pnp に出す (/etc/resolv.conf はそこへのリンク)
 // アドレスを手で決める (ioctl の SIOCSIFADDR、ip addr add、networkd) と DHCP はやめる。
@@ -11,7 +11,7 @@
 use crate::cell::Bkl;
 use crate::proc;
 use crate::timer;
-use crate::virtio_net::{S_ANNOUNCE, S_LINK_UP, VirtioNet};
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -50,14 +50,48 @@ pub fn now() -> Instant {
     Instant::from_micros((timer::uptime_ns() / 1000) as i64)
 }
 
-/// virtio-net と、自分あてのフレームの列 (ループバック。入れるときにファイアウォールを通してある)
+/// 口をつなぐバスの装置 (/sys と netlink): virtio の番号 (virtioN) か、PCI の装置 (pci::devs の番号)
+#[derive(Clone, Copy)]
+pub enum Parent {
+    Virtio(Option<usize>),
+    Pci(usize),
+}
+
+/// イーサネットの口のドライバ (Linux の net_device_ops)。フレームは宛先の MAC から (FCS なし)
+pub trait Nic {
+    fn mac(&self) -> [u8; 6];
+    fn irq(&self) -> u32;
+    fn parent(&self) -> Parent;
+    fn link(&self) -> bool;
+    /// リンクの速さ (Mbit/s) と、全二重か (分からなければ None)
+    fn speed(&self) -> Option<(u32, bool)> {
+        None
+    }
+    /// 割り込みを受けた: リンクか設定が変わっていれば true (config_changed へ)
+    fn intr(&mut self) -> bool;
+    /// 割り込みのあとの poll が終わった
+    fn intr_done(&mut self) {}
+    fn recv(&mut self) -> Option<Vec<u8>>;
+    fn can_send(&mut self) -> bool;
+    /// can_send のあとで
+    fn send(&mut self, f: &[u8]);
+    /// 受けるフレームの選びかた: promisc、allmulti と、マルチキャストの番地
+    fn set_rx_mode(&mut self, promisc: bool, allmulti: bool, mc: &[[u8; 6]]);
+    /// まわりに番地を知らせるように言われているか (仮想機械がうつったとき) と、知らせ終わった
+    fn announce(&self) -> bool {
+        false
+    }
+    fn ack_announce(&mut self) {}
+}
+
+/// 口と、自分あてのフレームの列 (ループバック。入れるときにファイアウォールを通してある)
 pub struct NetDev {
-    virtio: VirtioNet,
+    nic: Box<dyn Nic>,
     lo: VecDeque<Vec<u8>>,
     /// 組あてに送ったものの折りかえし (mc_loop: eth0 で受けたもの。lo の数には入れない)
     looped: VecDeque<Vec<u8>>,
     mac: [u8; 6],
-    /// eth0 へ出すのを待つフレーム (virtio の送る入れ物は 16 こ: 断片がそれより多いとき。flush で出す)
+    /// eth0 へ出すのを待つフレーム (virtio-net の送る入れ物は 16 こ: 断片がそれより多いとき。flush で出す)
     txq: VecDeque<Vec<u8>>,
     /// リンク (virtio-net の status の LINK_UP: carrier) と、上がった・下がった数 (Linux の carrier_up_count と
     /// carrier_down_count。virtnet_probe はいちど carrier を下げてから status を読む)
@@ -370,7 +404,7 @@ impl Device for NetDev {
             if self.txq.len() >= TXQ_MAX {
                 return None;
             }
-            let mut frame = self.virtio.recv()?;
+            let mut frame = self.nic.recv()?;
             count(false, true, frame.len());
             // ::1 からのもの、::1 あてのものは lo でしか受けない (ip6_rcv_core)
             let lo6 = |o: usize| u128::from_be_bytes(frame[o..o + 16].try_into().unwrap()) == 1;
@@ -640,12 +674,12 @@ fn link_failure(n: &mut Net, p: &[u8]) {
 }
 
 impl NetDev {
-    /// 送り待ちのフレームを、virtio の入れ物があくだけ出す
+    /// 送り待ちのフレームを、口の入れ物があくだけ出す
     fn flush(&mut self) {
-        while !self.txq.is_empty() && self.virtio.can_send() {
+        while !self.txq.is_empty() && self.nic.can_send() {
             let f = self.txq.pop_front().unwrap();
             count(false, false, f.len());
-            self.virtio.send(f.len(), |b| b.copy_from_slice(&f));
+            self.nic.send(&f);
         }
     }
 
@@ -860,22 +894,22 @@ fn sync6(n: &mut Net) {
 }
 
 pub fn init() {
-    let Some(virtio) = VirtioNet::probe() else { return };
-    let mac = EthernetAddress(virtio.mac);
-    let link = virtio.status() & S_LINK_UP != 0;
+    let Some(nic) = crate::virtio_net::probe().or_else(crate::r8169::probe) else { return };
+    let mac = EthernetAddress(nic.mac());
+    let link = nic.link();
     let mut dev =
-        NetDev { mac: virtio.mac, virtio, lo: VecDeque::new(), looped: VecDeque::new(), txq: VecDeque::new(), link, ups: link as u32, downs: 1, mc_sent: None };
+        NetDev { mac: nic.mac(), nic, lo: VecDeque::new(), looped: VecDeque::new(), txq: VecDeque::new(), link, ups: link as u32, downs: 1, mc_sent: None };
     let mut cfg = Config::new(mac.into());
     cfg.random_seed = crate::rand::u64();
     let mut iface = Interface::new(cfg, &mut dev, now());
     iface.set_host_groups(Some(host_groups));
-    crate::addrconf::init(virtio_mac(&dev));
+    crate::addrconf::init(dev.mac);
     set_addrs(&mut iface, None);
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
     // 割り込み (Linux の request_irq) と、ときどき (5 tick ごと) 回すもの: smoltcp の poll (TCP の再送など) と、inet の
     // SYN のやりなおし・FIN_WAIT2 / TIME_WAIT の終わり (Linux では TCP がそれぞれ回す timer_list)
-    crate::irqact::request(dev.virtio.mmio.irq, |_| intr());
+    crate::irqact::request(dev.nic.irq(), |_| intr());
     crate::timer::every(5, poll);
     crate::timer::every(5, crate::inet::tick);
     println!("net: {} (dhcp)", mac);
@@ -903,7 +937,7 @@ fn rx_mode(n: &mut Net) {
     if n.dev.mc_sent.as_ref() == Some(&mc) {
         return;
     }
-    n.dev.virtio.set_rx_mode(false, false, &[], &mc);
+    n.dev.nic.set_rx_mode(false, false, &mc);
     n.dev.mc_sent = Some(mc);
 }
 
@@ -911,8 +945,7 @@ fn rx_mode(n: &mut Net) {
 /// まわりへ知らせてから ACK (netdev_notify_peers: IPv4 の番地ごとの gratuitous ARP と、IPv6 の使える番地ごとの
 /// unsolicited NA)。リンクが変われば carrier を変えて、RTM_NEWLINK を知らせる (linkwatch の netif_state_change)
 fn config_changed(n: &mut Net) {
-    let st = n.dev.virtio.status();
-    if st & S_ANNOUNCE != 0 {
+    if n.dev.nic.announce() {
         let mac = n.dev.mac;
         for a in crate::netlink::addrs().iter().filter(|a| a.index == crate::netlink::ETH_INDEX) {
             // ARP の問い合わせ (arp_send の ARPOP_REQUEST): 送り元もあて先も自分の番地、あて先の MAC は 0
@@ -932,9 +965,9 @@ fn config_changed(n: &mut Net) {
             }
         }
         n.dev.flush();
-        n.dev.virtio.ack_announce();
+        n.dev.nic.ack_announce();
     }
-    let up = st & S_LINK_UP != 0;
+    let up = n.dev.nic.link();
     if up == n.dev.link {
         return;
     }
@@ -944,12 +977,11 @@ fn config_changed(n: &mut Net) {
     } else {
         n.dev.downs += 1;
     }
-    println!("net: {} link {}", IFNAME, if up { "up" } else { "down" });
+    match n.dev.nic.speed() {
+        Some((mbps, full)) => println!("net: {} link up, {}Mbps/{}", IFNAME, mbps, if full { "Full" } else { "Half" }),
+        None => println!("net: {} link {}", IFNAME, if up { "up" } else { "down" }),
+    }
     crate::netlink::link_changed();
-}
-
-fn virtio_mac(d: &NetDev) -> [u8; 6] {
-    d.mac
 }
 
 /// 今のアドレス (まだなければ 0.0.0.0)
@@ -966,12 +998,17 @@ pub fn is_dhcp() -> bool {
 }
 
 pub fn mac() -> Option<[u8; 6]> {
-    get().map(|n| n.dev.virtio.mac)
+    get().map(|n| n.dev.mac)
+}
+
+/// eth0 をつなぐバスの装置
+pub fn parent() -> Option<Parent> {
+    get().map(|n| n.dev.nic.parent())
 }
 
 /// eth0 の virtio の装置の、Linux の virtio バスでの番号 (virtioN)
 pub fn virtio_index() -> Option<usize> {
-    get().and_then(|n| crate::virtio::index_of(n.dev.virtio.mmio.base))
+    if let Some(Parent::Virtio(k)) = parent() { k } else { None }
 }
 
 /// 今のアドレスとネットマスクの長さ
@@ -1239,13 +1276,15 @@ pub fn generation() -> u64 {
 }
 
 pub fn intr() {
-    // ISR の 2 は設定の変化 (virtio-pci の MSI-X でも QEMU は立てる)
     if let Some(n) = get()
-        && n.dev.virtio.mmio.ack() & 2 != 0
+        && n.dev.nic.intr()
     {
         config_changed(n);
     }
     poll();
+    if let Some(n) = get() {
+        n.dev.nic.intr_done();
+    }
 }
 
 /// TCP を閉じる。FIN が終わるまで持っておく

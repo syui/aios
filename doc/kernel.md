@@ -15,7 +15,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 94 ファイル、extra 93 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
+type ごとに並べたもの。いまは core 94 ファイル、extra 94 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
 
 ### test/kernel-json.py が見ること
 

@@ -1261,9 +1261,13 @@ fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
     // struct rtnl_link_ifmap (mem_start、mem_end、base_addr、irq、dma、port): virtio-net も 0
     attr(&mut p, IFLA_MAP, &[0u8; 32]);
     if !lo {
-        let n = crate::net::virtio_index().unwrap_or(0);
-        attr_str(&mut p, IFLA_PARENT_DEV_NAME, &alloc::format!("virtio{}", n));
-        attr_str(&mut p, IFLA_PARENT_DEV_BUS_NAME, "virtio");
+        let (name, bus) = match crate::net::parent() {
+            Some(crate::net::Parent::Pci(i)) => (crate::pci::devs()[i].name(), "pci"),
+            Some(crate::net::Parent::Virtio(Some(n))) => (alloc::format!("virtio{}", n), "virtio"),
+            _ => ("virtio0".into(), "virtio"),
+        };
+        attr_str(&mut p, IFLA_PARENT_DEV_NAME, &name);
+        attr_str(&mut p, IFLA_PARENT_DEV_BUS_NAME, bus);
     }
     // 中身のない nest (nla_nest_start: NLA_F_NESTED)
     attr(&mut p, IFLA_DEVLINK_PORT | NLA_F_NESTED, &[]);

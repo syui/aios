@@ -84,6 +84,7 @@ mod conntrack;
 mod ctnetlink;
 mod parts;
 mod nvme;
+mod r8169;
 #[cfg(aios_nvidia)]
 mod nvdrm;
 #[cfg(aios_nvidia)]

@@ -5,7 +5,9 @@
 // (フレームがいくつかの入れ物にまたがれば、頭の num_buffers がその数)
 use crate::kalloc;
 use crate::memlayout::{PGSIZE, v2p};
+use crate::net::{Nic, Parent};
 use crate::virtio::{self, DESC_NEXT, DESC_WRITE, Mmio, Queue};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 const DEVICE_NET: u32 = 1;
@@ -33,8 +35,8 @@ const BUF: usize = 2048;
 const HDR: usize = 12;
 /// 設定の status (mac の 6 バイトのうしろ)
 const CFG_STATUS: usize = 6;
-pub const S_LINK_UP: u16 = 1;
-pub const S_ANNOUNCE: u16 = 2;
+const S_LINK_UP: u16 = 1;
+const S_ANNOUNCE: u16 = 2;
 
 // 制御の命令 (class と command。答えは VIRTIO_NET_OK (0) か ERR (1))
 const CLASS_RX: u8 = 0;
@@ -45,9 +47,9 @@ const MAC_TABLE_SET: u8 = 0;
 const CLASS_ANNOUNCE: u8 = 3;
 const ANNOUNCE_ACK: u8 = 0;
 
-pub struct VirtioNet {
-    pub mmio: Mmio,
-    pub mac: [u8; 6],
+struct VirtioNet {
+    mmio: Mmio,
+    mac: [u8; 6],
     feats: u64,
     rx: Queue,
     tx: Queue,
@@ -73,8 +75,13 @@ fn bufs(n: usize) -> Option<Vec<*mut u8>> {
     Some(v)
 }
 
+/// 見つけて起こす
+pub fn probe() -> Option<Box<dyn Nic>> {
+    VirtioNet::probe().map(|n| Box::new(n) as Box<dyn Nic>)
+}
+
 impl VirtioNet {
-    pub fn probe() -> Option<VirtioNet> {
+    fn probe() -> Option<VirtioNet> {
         let (mut mmio, mut feats) = virtio::probe(DEVICE_NET, WANT)?;
         if feats & F_CTRL_VQ == 0 && feats & NEEDS_CTRL != 0 {
             (mmio, feats) = virtio::probe(DEVICE_NET, WANT & !NEEDS_CTRL)?;
@@ -100,7 +107,7 @@ impl VirtioNet {
     }
 
     /// 設定の status (STATUS がなければ、いつもリンクが上がっている: Linux の virtnet_probe)
-    pub fn status(&self) -> u16 {
+    fn status(&self) -> u16 {
         if self.feats & F_STATUS != 0 { self.mmio.config16(CFG_STATUS) } else { S_LINK_UP }
     }
 
@@ -120,42 +127,10 @@ impl VirtioNet {
         (data, n)
     }
 
-    /// 届いたフレームを 1 つ (MRG_RXBUF なら、はじめの入れ物の頭の num_buffers こをつなぐ: 2 つめからは頭がない)
-    pub fn recv(&mut self) -> Option<Vec<u8>> {
-        let (id, len) = self.rx.pop_used()?;
-        let (mut frame, n) = self.take_rx(id, len, HDR);
-        for _ in 1..n {
-            let Some((id, len)) = self.rx.pop_used() else { break };
-            frame.extend_from_slice(&self.take_rx(id, len, 0).0);
-        }
-        self.rx.notify(&self.mmio);
-        Some(frame)
-    }
-
     fn reclaim(&mut self) {
         while let Some((id, _)) = self.tx.pop_used() {
             self.tx_free.push(id);
         }
-    }
-
-    pub fn can_send(&mut self) -> bool {
-        self.reclaim();
-        !self.tx_free.is_empty()
-    }
-
-    /// len バイトのフレームを f で書いて送る
-    pub fn send<R>(&mut self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
-        self.reclaim();
-        let id = self.tx_free.pop().expect("virtio-net: no tx buffer");
-        let len = len.min(BUF - HDR);
-        let buf = unsafe { core::slice::from_raw_parts_mut(self.tx_bufs[id as usize], HDR + len) };
-        buf[..HDR].fill(0);
-        let r = f(&mut buf[HDR..]);
-        let addr = v2p(buf.as_ptr() as usize) as u64;
-        *self.tx.desc(id as usize) = virtio::Desc { addr, len: (HDR + len) as u32, flags: 0, next: 0 };
-        self.tx.push(id);
-        self.tx.notify(&self.mmio);
-        r
     }
 
     /// 制御の列で命令を 1 つ送り、答えを回って待つ (Linux の virtnet_send_command。命令は装置がすぐ答える)。
@@ -187,10 +162,63 @@ impl VirtioNet {
         }
         unsafe { core::ptr::read_volatile(self.ctrl_buf.add(ack)) == 0 }
     }
+}
+
+impl Nic for VirtioNet {
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    fn irq(&self) -> u32 {
+        self.mmio.irq
+    }
+
+    fn parent(&self) -> Parent {
+        Parent::Virtio(virtio::index_of(self.mmio.base))
+    }
+
+    fn link(&self) -> bool {
+        self.status() & S_LINK_UP != 0
+    }
+
+    /// ISR の 2 は設定の変化 (virtio-pci の MSI-X でも QEMU は立てる)
+    fn intr(&mut self) -> bool {
+        self.mmio.ack() & 2 != 0
+    }
+
+    /// 届いたフレームを 1 つ (MRG_RXBUF なら、はじめの入れ物の頭の num_buffers こをつなぐ: 2 つめからは頭がない)
+    fn recv(&mut self) -> Option<Vec<u8>> {
+        let (id, len) = self.rx.pop_used()?;
+        let (mut frame, n) = self.take_rx(id, len, HDR);
+        for _ in 1..n {
+            let Some((id, len)) = self.rx.pop_used() else { break };
+            frame.extend_from_slice(&self.take_rx(id, len, 0).0);
+        }
+        self.rx.notify(&self.mmio);
+        Some(frame)
+    }
+
+    fn can_send(&mut self) -> bool {
+        self.reclaim();
+        !self.tx_free.is_empty()
+    }
+
+    fn send(&mut self, f: &[u8]) {
+        self.reclaim();
+        let id = self.tx_free.pop().expect("virtio-net: no tx buffer");
+        let len = f.len().min(BUF - HDR);
+        let buf = unsafe { core::slice::from_raw_parts_mut(self.tx_bufs[id as usize], HDR + len) };
+        buf[..HDR].fill(0);
+        buf[HDR..].copy_from_slice(&f[..len]);
+        let addr = v2p(buf.as_ptr() as usize) as u64;
+        *self.tx.desc(id as usize) = virtio::Desc { addr, len: (HDR + len) as u32, flags: 0, next: 0 };
+        self.tx.push(id);
+        self.tx.notify(&self.mmio);
+    }
 
     /// 受けるフレームの選びかた (Linux の virtnet_rx_mode_work): promisc と allmulti、MAC の表 (ユニキャストの
-    /// ほかの番地と、マルチキャストの番地)。CTRL_RX がなければ何もしない (装置は promisc のまま)
-    pub fn set_rx_mode(&mut self, promisc: bool, allmulti: bool, uc: &[[u8; 6]], mc: &[[u8; 6]]) {
+    /// ほかの番地はなし、マルチキャストの番地)。CTRL_RX がなければ何もしない (装置は promisc のまま)
+    fn set_rx_mode(&mut self, promisc: bool, allmulti: bool, mc: &[[u8; 6]]) {
         if self.feats & F_CTRL_RX == 0 {
             return;
         }
@@ -201,8 +229,8 @@ impl VirtioNet {
             println!("virtio-net: failed to {} allmulti mode", if allmulti { "enable" } else { "disable" });
         }
         // struct virtio_net_ctrl_mac が 2 つ (entries と macs): ユニキャスト、マルチキャストの順
-        let mut d = Vec::with_capacity(8 + 6 * (uc.len() + mc.len()));
-        for t in [uc, mc] {
+        let mut d = Vec::with_capacity(8 + 6 * mc.len());
+        for t in [&[], mc] {
             d.extend_from_slice(&(t.len() as u32).to_le_bytes());
             t.iter().for_each(|m| d.extend_from_slice(m));
         }
@@ -211,8 +239,12 @@ impl VirtioNet {
         }
     }
 
+    fn announce(&self) -> bool {
+        self.status() & S_ANNOUNCE != 0
+    }
+
     /// まわりへ知らせ終わった (Linux の virtnet_ack_link_announce)
-    pub fn ack_announce(&mut self) {
+    fn ack_announce(&mut self) {
         if self.feats & F_GUEST_ANNOUNCE != 0 && !self.command(CLASS_ANNOUNCE, ANNOUNCE_ACK, &[]) {
             println!("virtio-net: failed to ack link announce");
         }
