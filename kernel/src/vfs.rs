@@ -3046,19 +3046,25 @@ fn walk(mut start: Option<(InodeRef, String)>, mut path: String, follow: bool, t
                 if target.is_empty() {
                     return Err(crate::why::at(-ENOENT, &walked, c));
                 }
-                // .. のあるリンクや、/ で終わるリンク: 文字の上で畳まず、いまのディレクトリから 1 つずつ (覚えない)
+                // 途中に .. のあるリンクや、/ で終わるリンク: 文字の上で畳まず、いまのディレクトリから 1 つずつ (覚えない)。
+                // .. で始まるもの (../lib/x) は、walked にもうリンクがないので、文字の上で上がってよい: 根で変わるとき
+                // (chroot の中) と、walked がルートからたどれるとはかぎらないとき (魔法のリンクのあと) のほかは
                 let mut rest = target.clone();
                 for c in &comps[i + 1..] {
                     rest.push('/');
                     rest.push_str(c);
                 }
-                if !simple(&rest) {
+                let up = !target.starts_with('/') && target.split('/').find(|c| !c.is_empty() && *c != ".") == Some("..");
+                if !simple(&rest) || up && (!t.ok || crate::proc::chrooted()) {
                     t.ok = false;
                     return found(lookup_resolve((cur.clone(), walked.clone()), &rest, follow, 0, false)?);
                 }
                 // 相対で .. のないリンク (bin/true -> coreutils など) は、いまのディレクトリから続ける
                 // (ルートからたどりなおさない)。絶対のリンクはルートから
-                let mut np = if !target.starts_with('/') {
+                let mut np = if up {
+                    t.abs = true;
+                    normalize(&walked, &target)
+                } else if !target.starts_with('/') {
                     start = Some((cur.clone(), walked.clone()));
                     target.split('/').filter(|c| !c.is_empty() && *c != ".").collect::<Vec<_>>().join("/")
                 } else {
