@@ -6,13 +6,13 @@
 #                              置くだけで、llama-server はそのまま (llama completion -m で使う)
 #   aimodel status [NAME]      置いてあるものと配っているもの (sha256)
 #   aimodel rm [NAME]          置いたモデルを消す (ai なら llama-server を止めて)
-# NAME は ai、origin (ai-origin)、ほかの ai-NAME。どこから取るかは /etc/aimodel.conf (URL と SUM)。ai でないものは、
-# URL と SUM と同じところの ai-NAME.gguf と ai-NAME.gguf.sha256。モデルはパッケージに入れない (大きいので、
-# git.syui.ai の ai/os のリリース model から。bin/gitea.sh model で置く)
+# NAME は ai、origin (ai-origin)、ほかの ai-NAME。どこから取るかは /etc/aimodel.conf (URL と SUM)。モデルはパッケージに
+# 入れない (大きいので、Hugging Face の syui/ai から)。ai でないものは、URL と SUM の名前を変えたところ (syui/ai-NAME の
+# ai-NAME.gguf)
 conf=/etc/aimodel.conf
 dir=/var/lib/ai/models
-URL=https://git.syui.ai/ai/os/releases/download/model/ai.gguf
-SUM=https://git.syui.ai/ai/os/releases/download/model/ai.gguf.sha256
+URL=https://huggingface.co/syui/ai/resolve/main/ai.gguf
+SUM=https://huggingface.co/syui/ai/raw/main/ai.gguf
 API=
 if [ -r "$conf" ]; then
   . "$conf"
@@ -40,18 +40,22 @@ pick() {
   model=$dir/$name.gguf
   url=$URL sum=$SUM api=$API
   if [ "$name" != ai ]; then
-    url=${URL%/*}/$name.gguf
-    [ -z "$SUM" ] || sum=${SUM%/*}/$name.gguf.sha256
-    api=$(printf '%s' "$API" | sed "s|/ai\.gguf|/$name.gguf|")
+    url=$(other "$URL") sum=$(other "$SUM") api=$(other "$API")
   fi
 }
 
-# 配っているものの印 (rsha) と大きさ (rsize。わかるときだけ)。sum があれば NAME.sha256 の sha256 (読めなければ 1:
+# ai の場所から、$name の場所 (Hugging Face はモデルごとにリポジトリを分けるので、その名前も)
+other() {
+  printf '%s' "$1" | sed "s|/ai/resolve/|/$name/resolve/|; s|/ai/raw/|/$name/raw/|; s|/ai\.gguf|/$name.gguf|"
+}
+
+# 配っているものの印 (rsha) と大きさ (rsize。わかるときだけ)。sum があればその sha256 (sha256sum の形か、git-lfs の
+# 指し先: Hugging Face の raw。モデルと別に置かないので、ずれない。読めなければ 1:
 # 確かめられないものは入れない)。なければ api (Gitea の contents API) の git の blob の sha1 と size (取れなければ空)
 remote() {
   rsha= rsize=
   if [ -n "$sum" ]; then
-    rsha=$(fetch "$sum" 2>/dev/null | sed -n '1s/^\([0-9a-f]\{64\}\).*/\1/p')
+    rsha=$(fetch "$sum" 2>/dev/null | sed -n 's/^\(oid sha256:\)\{0,1\}\([0-9a-f]\{64\}\).*/\2/p' | head -n 1)
     [ -n "$rsha" ]
     return
   fi

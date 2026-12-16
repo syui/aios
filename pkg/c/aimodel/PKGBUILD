@@ -1,16 +1,16 @@
 # aimodel: aios のローカルの AI (llama-server.service) のモデル (GGUF) を取ってきて使う。sudo ap -S aimodel で、
-# llama.cpp といっしょに入り、入れたときに git.syui.ai の ai/os のリリース model の ai.gguf を
-# /var/lib/ai/models/ai.gguf に取ってきて (ai.gguf.sha256 で確かめる)、llama-server がそれで起きる。
+# llama.cpp といっしょに入り、入れたときに Hugging Face の syui/ai の ai.gguf を
+# /var/lib/ai/models/ai.gguf に取ってきて (sha256 を確かめる)、llama-server がそれで起きる。
 # モデルはパッケージにも aios.img にも git (ai/repo) にも入れない (大きいので)。モデルを替えるときは
-# bin/gitea.sh model ai.gguf でリリースに置きなおす。aios では sudo aimodel pull (変わっていれば取る)。
+# syui/ai に push しなおす。aios では sudo aimodel pull (変わっていれば取る)。
 # ゼロから作った ai-origin.gguf は sudo aimodel pull origin で、となりに置くだけ (llama-server は ai.gguf のまま)。
 # どこから取るかは /etc/aimodel.conf (URL と SUM)
 pkgname=aimodel
 pkgver=0.0.1
-pkgrel=5
-pkgdesc='Fetches the model (GGUF) of the local AI on aios from the ai/os release model and serves it with llama-server.service'
+pkgrel=6
+pkgdesc='Fetches the model (GGUF) of the local AI on aios from Hugging Face (syui/ai) and serves it with llama-server.service'
 arch=('any')
-url='https://git.syui.ai/ai/os/releases/tag/model'
+url='https://huggingface.co/syui/ai'
 license=('MIT')
 depends=('llama.cpp' 'base')
 backup=('etc/aimodel.conf')

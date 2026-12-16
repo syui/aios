@@ -239,8 +239,9 @@ Claude を起こしたディレクトリの中にしか書けない。root の�
 ## ローカルの AI (llama.cpp)
 
 aios の中で LLM を動かす。推論エンジンは llama.cpp (pkg/c/llama.cpp。CPU だけ、静的)、モデルは GGUF、常駐するのは
-`llama-server.service`。どれも aios.img には入れない (大きいので)。aios のモデルは git.syui.ai の ai/os のリリース
-`model` (`ai.gguf`。ゼロから作る `ai-origin.gguf` も) にあり、`aimodel` パッケージ (pkg/c/aimodel) が取ってくる:
+`llama-server.service`。どれも aios.img には入れない (大きいので)。aios のモデルは Hugging Face の
+[syui/ai](https://huggingface.co/syui/ai) (`ai.gguf`。ゼロから作る `ai-origin.gguf` は
+[syui/ai-origin](https://huggingface.co/syui/ai-origin)) にあり、`aimodel` パッケージ (pkg/c/aimodel) が取ってくる:
 
 ```sh
 sudo ap -S aimodel curl                    # llama.cpp も入り、モデルを取ってくる (llama-server は動かさない)
@@ -304,8 +305,8 @@ llama bench                                # この機械での速さ (prompt �
 - パッケージはスクリプトと設定だけ。入れたときと上げたときは `aimodel pull` (取れなくてもしくじらない。有効かどうかは
   変えない)、消すときは `aimodel rm` (llama-server を止めて、取ってきたモデルとリンクを消す) と
   `systemctl disable llama-server`
-- モデルを替えるときは `bin/gitea.sh model ai.gguf` でリリース `model` に置きなおす (`ai.gguf.sha256` もいっしょに。
-  大きいものは Cloudflare で 502 になるので、サーバーの上で `GITEA_URL=http://127.0.0.1:3000` をつけて)。git には入れない
+- モデルを替えるときは、Hugging Face の syui/ai に `ai.gguf` を push する (git-lfs)。sha256 は git-lfs の指し先
+  (`/raw/main/ai.gguf`) から読むので、別に置くものはない。ai/os の git には入れない
 
 ## 日本語入力 (aime)
 

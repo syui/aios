@@ -6,7 +6,7 @@ host=https://git.syui.ai
 user=${GITEA_USER:-ai.syui.ai}
 
 usage() {
-  echo "usage: bin/gitea.sh id | os | repo | release | mirror | model FILE..." >&2
+  echo "usage: bin/gitea.sh id | os | repo | release | mirror" >&2
   echo "  env: GITEA_TOKEN GITEA_USER GITEA_URL GPG_SIGNER AIOS_RELEASE_REMOTE AIOS_RELEASE_SWAP AIOS_RELEASE_SIZE" >&2
   exit 1
 }
@@ -161,52 +161,6 @@ case "$1" in
     call -X POST -F "attachment=@$tmp/$img" "$api/releases/$id/assets?name=$img" > /dev/null
     echo "ai/os: released $tag ($ver, $(du -h "$tmp/$img" | cut -f1))"
     echo "  $host/ai/os/releases/download/$tag/$img"
-    ;;
-  model)
-    shift
-    [ $# -gt 0 ] || usage
-    for f in "$@"; do
-      case $f in /*) ;; *) f=$here/$f ;; esac
-      [ -f "$f" ] || { echo "ai/os: $f: no such file" >&2; exit 1; }
-    done
-    api=${GITEA_URL:-$host}/api/v1/repos/ai/os
-    tag=model
-    hdr=
-    [ -n "$GITEA_TOKEN" ] && hdr="Authorization: token $GITEA_TOKEN"
-    call() { curl -fsS ${hdr:+-H "$hdr"} "$@"; }
-    jid() { python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'; }
-    asset() {
-      call "$api/releases/$id/assets" | python3 -c 'import json,sys
-print(next((str(a["id"]) for a in json.load(sys.stdin) if a["name"] == sys.argv[1]), ""))' "$1"
-    }
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
-    id=$(call "$api/releases/tags/$tag" 2>/dev/null | jid 2>/dev/null) || id=
-    if [ -z "$id" ]; then
-      notes=$(printf '%s\n' 'aios のローカルの AI のモデル (GGUF)。aios では `sudo ap -S aimodel` で入り、`sudo aimodel pull` で新しくなる。' '' \
-        '- ai.gguf: llama-server と llama cli が使うもの' '- NAME.sha256: aimodel が確かめる sha256')
-      body=$(python3 -c 'import json,sys; print(json.dumps({"tag_name": sys.argv[1], "target_commitish": "main", "name": "model", "body": sys.argv[2], "prerelease": False}))' "$tag" "$notes")
-      id=$(call -X POST -H 'Content-Type: application/json' -d "$body" "$api/releases" | jid)
-      [ -n "$id" ] || { echo "ai/os: could not create the release $tag" >&2; exit 1; }
-    fi
-    for f in "$@"; do
-      case $f in /*) ;; *) f=$here/$f ;; esac
-      name=${f##*/}
-      sum=$( (sha256sum "$f" 2>/dev/null || shasum -a 256 "$f") | cut -d ' ' -f 1)
-      printf '%s  %s\n' "$sum" "$name" > "$tmp/$name.sha256"
-      echo "ai/os: $name ($(du -h "$f" | cut -f1), sha256 $sum)"
-      old=$(asset "new-$name")
-      [ -z "$old" ] || call -X DELETE "$api/releases/$id/assets/$old" > /dev/null
-      curl -fS --progress-bar ${hdr:+-H "$hdr"} -X POST -F "attachment=@$f" -o "$tmp/up.json" "$api/releases/$id/assets?name=new-$name"
-      new=$(jid < "$tmp/up.json")
-      for n in "$name.sha256" "$name"; do
-        old=$(asset "$n")
-        [ -z "$old" ] || call -X DELETE "$api/releases/$id/assets/$old" > /dev/null
-      done
-      call -X PATCH -H 'Content-Type: application/json' -d "{\"name\": \"$name\"}" "$api/releases/$id/assets/$new" > /dev/null
-      call -X POST -F "attachment=@$tmp/$name.sha256" "$api/releases/$id/assets?name=$name.sha256" > /dev/null
-      echo "  $host/ai/os/releases/download/$tag/$name"
-    done
     ;;
   *)
     usage
