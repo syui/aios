@@ -301,7 +301,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ネゴシエーション (10 / 100 / 1000 と PAUSE)、rtl_hw_start_8168h_1 の値。受けは 2 KiB が 256、送りは 64 で、
   チェックサムは CPU。続けて送ると知らせ (TxPoll) を取りこぼすことがあるので、送り終わりの割り込みで残っていればもう
   一度。5 秒なにも出ていかなければ起こしなおす。QEMU にはない装置なので、たしかめは本物を vfio で VM にわたして:
-  100 Mbit/s の線で送りも受けも 11 MB/s ほど、100 MB が両方向で一致。まだ: PHY のファームウェア、EEE と ASPM (使わない)、
+  100 Mbit/s の線で送りも受けも 11 MB/s ほど、100 MB が両方向で一致。VM にわたすとリセットされてきれいに見えるので、PC で
+  じかに、ほかの OS のあとに起こすのも見る: Windows のあとは、RxConfig (descriptor をまとめて読むか) を受けはじめる前に書かないと、
+  輪のとなりのメモリーまで書かれる。まだ: PHY のファームウェア、EEE と ASPM (使わない)、
   ほかの版 (見つけても eth0 にしない)、/sys の speed と duplex
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は

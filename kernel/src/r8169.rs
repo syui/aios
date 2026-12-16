@@ -419,6 +419,9 @@ impl R8169 {
             self.w32(o, pa as u32);
         }
         self.w8(CFG9346, 0);
+        // 受けはじめる前にも (Linux は rtl_init_one で): descriptor をまとめて読むかどうかが走っているあいだに変わると、まとめの 2 つめからの
+        // 番地と輪の終わりを読みちがえる。届いたフレームの中身は 0 で、輪のとなりのページにも受けた印を書いてしまう。Windows は切ったまま残す
+        self.w32(RX_CONFIG, RX_BASE);
         self.r8(CHIP_CMD);
         self.w8(CHIP_CMD, CMD_TX | CMD_RX);
         self.w32(RX_CONFIG, RX_BASE);
