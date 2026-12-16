@@ -1,0 +1,7 @@
+post_install() {
+  echo ':: nvidia: reboot to start the GPU (the driver is in the kernel)'
+}
+
+post_upgrade() {
+  post_install
+}

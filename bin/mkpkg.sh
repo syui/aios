@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
-CARCH=aarch64
+CARCH=${CARCH:-aarch64}
 PKGDEST=${PKGDEST:-}
 if [ -z "$PACKAGER" ]; then
   name=$(git -C "$root" config user.name 2>/dev/null)
@@ -55,6 +55,10 @@ make_one() (
   mkdir -p "$dest"
   cd "$startdir"
   source ./PKGBUILD
+  case " ${arch[*]} " in
+    *" any "* | *" $CARCH "*) ;;
+    *) echo "mkpkg: $pkgname is for ${arch[*]}, not $CARCH" >&2; exit 1 ;;
+  esac
   work=$root/build/makepkg/$pkgname
   srcdir=$work/src
   pkgdir=$work/pkg

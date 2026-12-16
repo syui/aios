@@ -11,7 +11,7 @@ pkgname=aiwm
 pkgver=0.0.1
 pkgrel=2
 pkgdesc='aios desktop: aiwm (tiling Wayland compositor, sway-like config), aiterm, aifont, and the screen, input and sound drivers'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 license=('MIT')
 depends=('base' 'aikernel' 'aifont' 'aiterm')
@@ -19,6 +19,11 @@ optdepends=('alsa-utils: 音を鳴らす (aplay、speaker-test)'
             'mesa: Vulkan / OpenGL を CPU で (lavapipe、llvmpipe)。vulkan-loader と'
             'xkeyboard-config: winit などの Wayland の窓のキーボード (libxkbcommon)'
             'aime: 日本語入力 (aime-wayland。/etc/aiwm/config の exec aime serve と exec aime-wayland)')
+if [ "$CARCH" = x86_64 ]; then
+  optdepends=('nvidia: NVIDIA の GPU で描く (RTX 20 番台から)'
+              'airse: 壁紙にもできるゲーム (nvidia といっしょに)'
+              'alsa-utils: 音を鳴らす (aplay、speaker-test)')
+fi
 makedepends=('rustup')
 provides=('desktop')
 conflicts=('desktop' 'aisplash')
@@ -33,11 +38,11 @@ pkgver() {
 build() {
   cd "$startdir/../../../desktop"
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
-  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --bin aiwm
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-linux-musl --bin aiwm
 }
 
 package() {
-  install -Dm755 "$srcdir/target/aarch64-unknown-linux-musl/release/aiwm" "$pkgdir/usr/bin/aiwm"
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aiwm" "$pkgdir/usr/bin/aiwm"
   install -Dm644 "$startdir/../../../desktop/etc/aiwm/config" "$pkgdir/etc/aiwm/config"
   install -Dm644 "$startdir/../../../desktop/etc/systemd/aiwm.service" "$pkgdir/usr/lib/systemd/system/aiwm.service"
   install -d "$pkgdir/etc/modules-load.d"

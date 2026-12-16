@@ -6,7 +6,7 @@ pkgname=aiboot
 pkgver=0.0.1
 pkgrel=1
 pkgdesc='A tiny UEFI boot loader that reads systemd-boot style loader entries'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 license=('MIT')
 makedepends=('rustup')
@@ -20,13 +20,15 @@ pkgver() {
 build() {
   cd "$startdir/../../../boot"
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
-  CARGO_TARGET_DIR="$srcdir/target" cargo build --release
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-uefi
 }
 
 package() {
-  local efi=$srcdir/target/aarch64-unknown-uefi/release/aiboot.efi
-  install -Dm644 "$efi" "$pkgdir/boot/EFI/BOOT/BOOTAA64.EFI"
-  install -Dm644 "$efi" "$pkgdir/boot/EFI/aiboot/aibootaa64.efi"
+  local efi=$srcdir/target/$CARCH-unknown-uefi/release/aiboot.efi
+  local a=aa64
+  [ "$CARCH" = x86_64 ] && a=x64
+  install -Dm644 "$efi" "$pkgdir/boot/EFI/BOOT/BOOT$(echo $a | tr a-z A-Z).EFI"
+  install -Dm644 "$efi" "$pkgdir/boot/EFI/aiboot/aiboot$a.efi"
   install -d "$pkgdir/boot/loader/entries"
   cat > "$pkgdir/boot/loader/loader.conf" <<'CONF'
 # aiboot (systemd-boot と同じ書き方)

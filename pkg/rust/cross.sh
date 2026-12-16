@@ -1,13 +1,16 @@
-# PKGBUILD の build() から . で読む: aios (aarch64) 向けに Rust のツールを
+# PKGBUILD の build() から . で読む: aios ($CARCH: aarch64 か x86_64) 向けに Rust のツールを
 # musl の静的バイナリとしてクロスビルドする設定
-#   必要なもの: rustup (target aarch64-unknown-linux-musl), aarch64-linux-gnu-gcc (C の依存に)
+#   必要なもの: rustup (target $CARCH-unknown-linux-musl), aarch64-linux-gnu-gcc (C の依存に。x86_64 は
+#   CC_x86_64_unknown_linux_musl か、なければ musl-gcc)
 
-TARGET=aarch64-unknown-linux-musl
+TARGET=${CARCH:=aarch64}-unknown-linux-musl
 export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
 export AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar
 # C の部分は glibc 用のクロスコンパイラで作るので、musl にない __*_chk を呼ばないよう FORTIFY を切る
 export CFLAGS_aarch64_unknown_linux_musl="-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+export CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-musl-gcc}
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
 # デバッグ情報は持たない (rootfs はカーネルに埋め込まれる)
 export CARGO_PROFILE_RELEASE_DEBUG=false
 export CARGO_PROFILE_RELEASE_STRIP=symbols

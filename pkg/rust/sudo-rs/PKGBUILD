@@ -4,7 +4,7 @@ pkgname=sudo-rs
 pkgver=0.2.16
 pkgrel=1
 pkgdesc='Memory safe implementation of sudo and su, with a built-in PAM for aios'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/trifectatechfoundation/sudo-rs'
 license=('Apache-2.0' 'MIT')
 makedepends=('git' 'rustup')
@@ -31,7 +31,7 @@ build() {
 
 package() {
   cd sudo-rs
-  local out=target/aarch64-unknown-linux-musl/release
+  local out=target/$CARCH-unknown-linux-musl/release
   install -Dm4755 "$out/sudo" "$pkgdir/usr/bin/sudo"
   install -Dm755 "$out/visudo" "$pkgdir/usr/bin/visudo"
 }

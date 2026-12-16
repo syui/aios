@@ -13,8 +13,10 @@
 //   aipkg image [--conf FILE] [-o OUT] DEF.json   パッケージから最小の container image (OCI) を作る (src/lib/oci.rs)
 //   aipkg image pull NAME... / ls / rm NAME...      registry の image を置き場 (~/.cache/aios/images) に (aibox --image が動かす)
 //
-// 設定は /etc/aipkg.conf (pacman.conf と同じ書き方で、[repo] と Server を読む)。
-// どのリポジトリも、Server のところの db は aios.db (aarch64/rust/aios.db, aarch64/c/aios.db)。
+// 設定は /etc/aipkg.conf (pacman.conf と同じ書き方で、[repo] の Server と、[options] の NoExtract を読む)。
+// Server のところの db は aios.db (aarch64/rust/aios.db, aarch64/c/aios.db)。aipkg だけの書き方で、ほかの名前なら
+// DbFile = core.db、中身を決めておくなら DbSha256 = HEX (日付で止まった Arch の置き場を x86_64 で使う。db の中に
+// パッケージごとの sha256 があるので、db のハッシュを決めれば、入るものはぜんぶ決まる)
 // パッケージはメモリにためずに /var/cache/aipkg へ書き (切れたら続きから)、そこから入れる
 #[path = "../lib/http.rs"]
 mod http;
@@ -36,15 +38,20 @@ use std::process::exit;
 const CONF: &str = "/etc/aipkg.conf";
 const DBPATH: &str = "/var/lib/aipkg";
 const CACHE: &str = "/var/cache/aipkg";
-/// Server のところにあるデータベースの名前 (リポジトリの名前によらない)
+/// Server のところにあるデータベースの名前 (リポジトリの名前によらない。DbFile で変えられる)
 const DB_FILE: &str = "aios.db";
 const ROOT: &str = "/";
-const ARCH: &str = "aarch64";
+const ARCH: &str = std::env::consts::ARCH;
+/// これより大きいパッケージは、入れたらキャッシュに残さない (airse のデータで、落としたものと広げたものの 2 つぶんの
+/// 場所をとりつづけないように)
+const CACHE_MAX: u64 = 512 << 20;
 
 type Desc = BTreeMap<String, Vec<String>>;
 
 /// 入れた・消したパッケージに systemd のユニットがあった (おしまいに init に読みなおさせる)
 static UNITS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 共有ライブラリを入れたか消したか (終わりに ldconfig)
+static LIBS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// init がユニットを読むところ (unit.rs の UNIT_DIRS。aiwm.service.d/ のような drop-in も) のファイルか
 fn is_unit(path: &str) -> bool {
@@ -218,9 +225,14 @@ fn vercmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 // ---- 設定とリポジトリ ----
 
+#[derive(Clone)]
 struct Repo {
     name: String,
     servers: Vec<String>,
+    /// Server のところの db の名前
+    db: String,
+    /// db の sha256 (決めてあれば)
+    sum: Option<String>,
 }
 
 fn read_conf() -> Vec<Repo> {
@@ -236,17 +248,49 @@ fn parse_conf(path: &str) -> Vec<Repo> {
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if name != "options" {
-                repos.push(Repo { name: name.to_string(), servers: vec![] });
+                repos.push(Repo { name: name.to_string(), servers: vec![], db: DB_FILE.to_string(), sum: None });
             }
             continue;
         }
         if let (Some((k, v)), Some(r)) = (line.split_once('='), repos.last_mut()) {
-            if k.trim() == "Server" {
-                r.servers.push(v.trim().replace("$repo", &r.name).replace("$arch", ARCH));
+            match k.trim() {
+                "Server" => r.servers.push(v.trim().replace("$repo", &r.name).replace("$arch", ARCH)),
+                "DbFile" => r.db = v.trim().to_string(),
+                "DbSha256" => r.sum = Some(v.trim().to_lowercase()),
+                _ => {}
             }
         }
     }
     repos
+}
+
+/// [options] の NoExtract: 広げないファイルの名前 (頭の / なし、* はなんでも。! をつけると、その前の行から外す。
+/// あとに書いたものが勝つ。pacman.conf と同じ)
+fn no_extract(text: &str) -> Vec<String> {
+    let lines = text.lines().map(str::trim).skip_while(|l| *l != "[options]").skip(1).take_while(|l| !l.starts_with('['));
+    lines
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim() == "NoExtract")
+        .flat_map(|(_, v)| v.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .collect()
+}
+
+/// * だけの glob (/ も * に入る。pacman の NoExtract の fnmatch と同じ)
+fn glob(pat: &str, s: &str) -> bool {
+    match pat.split_once('*') {
+        None => pat == s,
+        Some((head, rest)) => {
+            let Some(s) = s.strip_prefix(head) else { return false };
+            (0..=s.len()).filter(|i| s.is_char_boundary(*i)).any(|i| glob(rest, &s[i..]))
+        }
+    }
+}
+
+fn skipped(pats: &[String], file: &str) -> bool {
+    pats.iter().rev().find_map(|p| match p.strip_prefix('!') {
+        Some(p) => glob(p, file).then_some(false),
+        None => glob(p, file).then_some(true),
+    }) == Some(true)
 }
 
 fn fetch(url: &str) -> io::Result<Vec<u8>> {
@@ -428,6 +472,7 @@ fn install(path: &str, explicit: bool) {
         meter: meter::Meter,
     }
     let db = installed();
+    let skip = no_extract(&fs::read_to_string(CONF).unwrap_or_default());
     let mut ready: Option<Ready> = None;
     let mut files: Vec<String> = vec![];
     let mut created: Vec<String> = vec![];
@@ -463,18 +508,17 @@ fn install(path: &str, explicit: bool) {
                     die(format!("{}: package is for {}, not {}", name, arch, ARCH));
                 }
                 // replaces: -U でも、置きかえられる古いパッケージ (入っていれば) を先に外す (-S と同じ)
-                let dep_n = |d: &String| dep_name(d).to_string();
-                let replaced: Vec<String> = list(&info, "REPLACES").iter().map(dep_n).filter(|r| *r != name && db.contains_key(r)).collect();
+                let replaced: Vec<String> = db.iter().filter(|(o, (od, _))| **o != name && named_in(&info, "REPLACES", od)).map(|(o, _)| o.clone()).collect();
                 if !replaced.is_empty() {
                     println!(":: replacing {} with {}", replaced.join(", "), name);
                     remove_with(&replaced, false);
                     return install(path, explicit);
                 }
                 // conflicts: いっしょに入れられないもの (どちらに書いてあっても)。広げはじめる前に止める
-                if let Some(c) = list(&info, "CONFLICTS").iter().map(dep_n).find(|c| *c != name && db.contains_key(c)) {
+                if let Some((c, _)) = db.iter().find(|(o, (od, _))| **o != name && named_in(&info, "CONFLICTS", od)) {
                     die(format!("{}: conflicts with {} (installed). remove it first, or keep {}", name, c, c));
                 }
-                if let Some((c, _)) = db.iter().find(|(o, (od, _))| **o != name && list(od, "CONFLICTS").iter().any(|x| dep_name(x) == name)) {
+                if let Some((c, _)) = db.iter().find(|(o, (od, _))| **o != name && named_in(od, "CONFLICTS", &info)) {
                     die(format!("{}: {} (installed) conflicts with it", name, c));
                 }
                 let old = db.get(&name);
@@ -509,6 +553,9 @@ fn install(path: &str, explicit: bool) {
         if e.header().entry_type().is_dir() && !rel.ends_with('/') {
             rel.push('/');
         }
+        if skipped(&skip, rel.trim_end_matches('/')) {
+            continue;
+        }
         if let Some(other) = r.owners.get(rel.as_str()) {
             let msg = format!("{}: /{} exists in {}", r.name, rel, other);
             fail(&created, msg);
@@ -532,6 +579,15 @@ fn install(path: &str, explicit: bool) {
                     let _ = fs::remove_dir_all(&dest);
                 }
             }
+        }
+        // /etc のリンクを、前に入れてからだれかがファイルに替えた (/etc/resolv.conf: networkd.service が、書いてある DNS を
+        // 書く)。リンクにもどすと、次の起動まで名前が引けない。そのまま残す
+        let replaced = e.header().entry_type().is_symlink()
+            && epath.starts_with("etc/")
+            && r.old.is_some_and(|(_, of)| of.contains(&rel))
+            && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file());
+        if replaced {
+            continue;
         }
         if fs::symlink_metadata(&dest).is_err() {
             created.push(rel.clone());
@@ -567,10 +623,16 @@ fn install(path: &str, explicit: bool) {
         if e.header().entry_type().is_hard_link() && fs::symlink_metadata(&dest).is_ok_and(|m| !m.is_dir()) {
             let _ = fs::remove_file(&dest);
         }
-        // ふつうのファイルも先に外して新しい inode に: 上書きすると、動いているプログラム (のコードのページ: ファイルの
-        // ページは 1 枚) が変わる (カーネルは ETXTBSY にする)。外せば、動いているものは古い inode を使いつづける
-        if e.header().entry_type().is_file() && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
-            let _ = fs::remove_file(&dest);
+        // ふつうのファイルは、別名に広げてから置きかえる (新しい inode に)。上書きすると、動いているプログラム (のコードの
+        // ページ: ファイルのページは 1 枚) が変わる (カーネルは ETXTBSY にする)。先に外すと、その名前がないときがあり、
+        // libc.so.6 なら、そのあいだ何も起動できず、そこで電源が切れると起きられない
+        if e.header().entry_type().is_file() && !rel.split('/').any(|c| c == "..") && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
+            let tmp = format!("{}.aipkg-new", dest);
+            if let Err(err) = spread(&mut e, &tmp).and_then(|_| fs::rename(&tmp, &dest)) {
+                let _ = fs::remove_file(&tmp);
+                fail(&created, format!("{}: /{}: {}", r.name, epath, err));
+            }
+            continue;
         }
         if let Err(err) = e.unpack_in(ROOT) {
             let msg = format!("{}: /{}: {}", r.name, epath, err);
@@ -610,6 +672,9 @@ fn install(path: &str, explicit: bool) {
     if files.iter().any(|f| is_unit(f)) || old.is_some_and(|(_, of)| of.iter().any(|f| is_unit(f))) {
         UNITS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    if files.iter().any(|f| f.contains(".so")) {
+        LIBS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut fd = Desc::new();
     fd.insert("FILES".into(), files);
     fs::write(format!("{}/files", dir), write_desc(&fd)).unwrap_or_else(|e| die(e));
@@ -648,8 +713,8 @@ fn run_script(script: &str, func: &str, args: &[&str]) {
     println!(":: running {}", func);
     let run = format!(". \"$0\"; {} \"$@\"", func);
     let st = match zsh {
-        Some(z) => std::process::Command::new(z).arg("-c").arg(format!("emulate -R sh\n{}", run)).arg(script).args(args).status(),
-        None => std::process::Command::new("/bin/sh").arg("-c").arg(run).arg(script).args(args).status(),
+        Some(z) => std::process::Command::new(z).arg("-c").arg(format!("emulate -R sh\n{}", run)).arg(script).args(args).current_dir("/").status(),
+        None => std::process::Command::new("/bin/sh").arg("-c").arg(run).arg(script).args(args).current_dir("/").status(),
     };
     if !st.is_ok_and(|s| s.success()) {
         println!("warning: {} of {} failed", func, script);
@@ -658,6 +723,19 @@ fn run_script(script: &str, func: &str, args: &[&str]) {
 
 fn sha256_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+/// tar のふつうのファイル 1 つを to に (持ち主は自分のまま、モードと時刻は tar のもの)。1 MB ずつ書く: tar の unpack の
+/// 8 KB ずつだと、/boot のある USB のメモリで 20 MB に数分かかる
+fn spread<R: Read>(e: &mut tar::Entry<R>, to: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (mode, mtime) = (e.header().mode()?, e.header().mtime()?);
+    let _ = fs::remove_file(to);
+    let mut w = io::BufWriter::with_capacity(1 << 20, fs::File::create_new(to)?);
+    io::copy(e, &mut w)?;
+    let f = w.into_inner().map_err(|e| e.into_error())?;
+    f.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
+    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime))
 }
 
 /// 別名に書いてから置きかえる (途中で止まっても半端なファイルを残さない)
@@ -741,6 +819,9 @@ fn remove_with(names: &[String], check_deps: bool) {
         if files.iter().any(|f| is_unit(f)) {
             UNITS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if files.iter().any(|f| f.contains(".so")) {
+            LIBS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         remove_files(files.iter());
         let _ = fs::remove_dir_all(local_dir(name, ver));
         if let Some(text) = saved {
@@ -758,9 +839,18 @@ fn remove_with(names: &[String], check_deps: bool) {
 fn refresh(repos: &[Repo]) {
     fs::create_dir_all(format!("{}/sync", DBPATH)).unwrap_or_else(|e| die(e));
     for r in repos {
-        match fetch_any(&r.servers, DB_FILE) {
+        let at = format!("{}/sync/{}.db", DBPATH, r.name);
+        // 中身の決まった db は、もう同じものがあれば取ってこない
+        if r.sum.is_some() && sha256_file(&at).ok() == r.sum {
+            println!(":: {} is up to date", r.name);
+            continue;
+        }
+        match fetch_any(&r.servers, &r.db) {
+            Ok(b) if r.sum.as_ref().is_some_and(|want| *want != sha256_hex(&b)) => {
+                eprintln!("error: failed to update {} ({} does not match DbSha256 in {})", r.name, r.db, CONF);
+            }
             Ok(b) => {
-                fs::write(format!("{}/sync/{}.db", DBPATH, r.name), b).unwrap_or_else(|e| die(e));
+                fs::write(&at, b).unwrap_or_else(|e| die(e));
                 println!(":: {} is up to date", r.name);
             }
             Err(e) => eprintln!("error: failed to update {} ({})", r.name, e),
@@ -772,18 +862,20 @@ fn refresh(repos: &[Repo]) {
 /// 入っているパッケージの依存のうち、入っていないもの (名前か provides で)
 fn missing_deps() -> Vec<String> {
     let db = installed();
-    let mut have = BTreeSet::new();
-    for (n, (d, _)) in &db {
-        have.insert(n.clone());
-        have.extend(list(d, "PROVIDES").iter().map(|p| dep_name(p).to_string()));
+    missing(db.values().map(|(d, _)| d), db.values().map(|(d, _)| d))
+}
+
+/// which の依存のうち、have のどれも (名前で) 持たないもの
+fn missing<'a>(which: impl Iterator<Item = &'a Desc>, have: impl Iterator<Item = &'a Desc>) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for d in have {
+        names.insert(get(d, "NAME"));
+        names.extend(list(d, "PROVIDES").iter().map(|p| dep_name(p)));
     }
-    let mut out: Vec<String> = Vec::new();
-    for (d, _) in db.values() {
-        for dep in list(d, "DEPENDS") {
-            let n = dep_name(dep).to_string();
-            if !have.contains(&n) && !out.contains(&n) {
-                out.push(n);
-            }
+    let mut out: Vec<String> = vec![];
+    for dep in which.flat_map(|d| list(d, "DEPENDS")) {
+        if !names.contains(dep_name(dep)) && !out.contains(dep) {
+            out.push(dep.clone());
         }
     }
     out
@@ -792,46 +884,134 @@ fn missing_deps() -> Vec<String> {
 /// n という名前のパッケージがどのリポジトリにもなければ、n を provides で持つただ 1 つのパッケージ
 /// (desktop → aiwm のような名前の変更。pacman の -S と同じ)。ないか、2 つ以上あれば n のまま
 fn provider(sync: &BTreeMap<String, (usize, Desc)>, n: &str) -> String {
-    if sync.contains_key(n) {
-        return n.to_string();
+    let name = dep_name(n);
+    if sync.contains_key(name) {
+        return name.to_string();
     }
-    let mut found = sync.iter().filter(|(_, (_, d))| list(d, "PROVIDES").iter().any(|p| dep_name(p) == n)).map(|(name, _)| name);
+    let mut found = providers(sync, name).filter(|p| satisfies(&sync[*p].1, n));
     match (found.next(), found.next()) {
         (Some(p), None) => p.clone(),
         _ => n.to_string(),
     }
 }
 
-fn resolve(targets: &[String], sync: &BTreeMap<String, (usize, Desc)>) -> Vec<String> {
-    // 依存が入っていれば飛ばす。ただし上げるもの (targets) なら、依存しているものより先に上げる
-    // (前は base の依存として「入っている」と見て印をつけ、あとの sed や diffutils の更新を飛ばした: -Syu が 2 回いった)
-    fn visit(n: &str, sync: &BTreeMap<String, (usize, Desc)>, local: &BTreeSet<String>, targets: &BTreeSet<&str>, seen: &mut BTreeSet<String>, out: &mut Vec<String>) {
-        if !targets.contains(n) && local.contains(n) {
-            return;
-        }
-        let n = provider(sync, n);
-        if !seen.insert(n.clone()) {
-            return;
-        }
-        let Some((_, d)) = sync.get(&n) else { die(format!("target not found: {}", n)) };
-        for dep in list(d, "DEPENDS") {
-            visit(dep_name(dep), sync, local, targets, seen, out);
-        }
-        out.push(n);
-    }
-    // 入っているものと、それが provides で持つ名前 (unix を置きかえた aikernel など)
-    let mut local = BTreeSet::new();
-    for (n, (d, _)) in installed() {
-        local.extend(list(&d, "PROVIDES").iter().map(|p| dep_name(p).to_string()));
-        local.insert(n);
-    }
-    let mut seen = BTreeSet::new();
+/// 依存に版の決まり (nvidia-rm=620.85.02、glibc>=2.40) のあるもので、入れたあとの版が合わないもの
+fn version_gaps(order: &[String], sync: &BTreeMap<String, (usize, Desc)>, db: &BTreeMap<String, (Desc, Vec<String>)>) -> Vec<String> {
+    let after: Vec<&Desc> = order.iter().map(|n| &sync[n].1).chain(db.iter().filter(|(n, _)| !order.contains(n)).map(|(_, (d, _))| d)).collect();
     let mut out = vec![];
-    let tset: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
-    for t in targets {
-        visit(t, sync, &local, &tset, &mut seen, &mut out);
+    for n in order {
+        for dep in list(&sync[n].1, "DEPENDS").iter().filter(|d| dep_name(d) != d.as_str()) {
+            if !after.iter().any(|d| satisfies(d, dep)) {
+                if let Some(d) = after.iter().find(|d| satisfies(d, dep_name(dep))) {
+                    out.push(format!("{} needs {} ({} {} does not match)", n, dep, get(d, "NAME"), get(d, "VERSION")));
+                }
+            }
+        }
     }
     out
+}
+
+fn providers<'a>(sync: &'a BTreeMap<String, (usize, Desc)>, n: &'a str) -> impl Iterator<Item = &'a String> {
+    sync.iter().filter(move |(_, (_, d))| list(d, "PROVIDES").iter().any(|p| dep_name(p) == n)).map(|(name, _)| name)
+}
+
+/// 依存「名前[=<>版]」を、パッケージ d が (名前か provides で) 満たすか。版つきの依存は、版つきの provides でだけ満たす
+/// (libxml2.so=16-64 は、libxml2 の libxml2.so=16-64 が満たし、libxml2-legacy の libxml2.so=2-64 は満たさない)
+fn satisfies(d: &Desc, dep: &str) -> bool {
+    let (name, op, want) = split_dep(dep);
+    if get(d, "NAME") == name && (op.is_empty() || fits(get(d, "VERSION"), op, want)) {
+        return true;
+    }
+    list(d, "PROVIDES").iter().any(|p| {
+        let (n, _, v) = split_dep(p);
+        n == name && (op.is_empty() || (!v.is_empty() && fits(v, op, want)))
+    })
+}
+
+/// d の conflicts か replaces (key) に、パッケージ o の名前 (と、あれば版の決まり) があるか。libverto の
+/// krb5<1.19.3-2 は、古い krb5 とだけぶつかる
+fn named_in(d: &Desc, key: &str, o: &Desc) -> bool {
+    list(d, key).iter().any(|x| {
+        let (n, op, want) = split_dep(x);
+        n == get(o, "NAME") && (op.is_empty() || fits(get(o, "VERSION"), op, want))
+    })
+}
+
+/// 「nvidia-rm=620.85.02」→ (名前, 記号, 版)。決まりがなければ記号と版は空
+fn split_dep(dep: &str) -> (&str, &str, &str) {
+    let name = dep_name(dep);
+    let rest = &dep[name.len()..];
+    let want = rest.trim_start_matches(['<', '>', '=']);
+    (name, &rest[..rest.len() - want.len()], want)
+}
+
+fn fits(have: &str, op: &str, want: &str) -> bool {
+    let c = vercmp(have, want);
+    match op {
+        "=" => c.is_eq(),
+        ">=" => c.is_ge(),
+        "<=" => c.is_le(),
+        ">" => c.is_gt(),
+        "<" => c.is_lt(),
+        _ => true,
+    }
+}
+
+fn resolve(targets: &[String], sync: &BTreeMap<String, (usize, Desc)>) -> Vec<String> {
+    struct Walk<'a> {
+        sync: &'a BTreeMap<String, (usize, Desc)>,
+        local: Vec<Desc>,
+        targets: BTreeSet<&'a str>,
+        seen: BTreeSet<String>,
+        out: Vec<String>,
+    }
+    // 依存が入っていれば飛ばす。ただし上げるもの (targets) なら、依存しているものより先に上げる
+    // (前は base の依存として「入っている」と見て印をつけ、あとの sed や diffutils の更新を飛ばした: -Syu が 2 回いった)
+    fn visit(w: &mut Walk, dep: &str) {
+        let n = dep_name(dep);
+        let sync = w.sync;
+        if !w.targets.contains(n) && w.local.iter().any(|d| satisfies(d, dep)) {
+            return;
+        }
+        let has = |t: &&str| sync.get(*t).is_some_and(|(_, d)| satisfies(d, dep));
+        let some: Vec<&str> = providers(sync, n).map(String::as_str).filter(has).collect();
+        let n = if w.targets.contains(n) && sync.contains_key(n) {
+            n
+        } else if let Some(t) = some.iter().copied().find(|t| w.targets.contains(t) || w.seen.contains(*t)) {
+            // いっしょに入れるものが provides で持っていれば、それ (pacman と同じ。x86_64 の glibc は filesystem に依存し、
+            // base がそれを持つ。持つものが 2 つより多い vulkan-driver なども)
+            t
+        } else if sync.contains_key(n) {
+            n
+        } else if some.len() == 1 {
+            some[0]
+        } else if some.is_empty() && w.local.iter().any(|d| satisfies(d, n)) {
+            // 合う版はどこにもないが、名前では入っている (version_gaps が知らせる)
+            return;
+        } else if some.is_empty() {
+            die(format!("target not found: {}", dep))
+        } else {
+            die(format!("{} is provided by {}: choose one and name it too", dep, some.join(", ")))
+        };
+        if !w.seen.insert(n.to_string()) {
+            return;
+        }
+        for dep in list(&sync[n].1, "DEPENDS") {
+            visit(w, dep);
+        }
+        w.out.push(n.to_string());
+    }
+    let mut w = Walk {
+        sync,
+        local: installed().into_values().map(|(d, _)| d).collect(),
+        targets: targets.iter().map(String::as_str).collect(),
+        seen: BTreeSet::new(),
+        out: vec![],
+    };
+    for t in targets {
+        visit(&mut w, t);
+    }
+    w.out
 }
 
 fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
@@ -884,15 +1064,18 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
     let db = installed();
     for n in &order {
         let d = &sync[n].1;
-        let replaced = |c: &str| list(d, "REPLACES").iter().any(|r| dep_name(r) == c);
-        let stays = |c: &str| c != n && db.contains_key(c) && !replaced(c);
-        if let Some(c) = list(d, "CONFLICTS").iter().map(|c| dep_name(c)).find(|c| stays(c)) {
-            die(format!("{}: conflicts with {} (installed). remove it first, or keep {}", n, c, c));
+        for (c, (od, _)) in db.iter().filter(|(c, (od, _))| *c != n && !named_in(d, "REPLACES", od)) {
+            let od = if order.contains(c) { &sync[c].1 } else { od };
+            if named_in(d, "CONFLICTS", od) {
+                die(format!("{}: conflicts with {} (installed). remove it first, or keep {}", n, c, c));
+            }
+            if named_in(od, "CONFLICTS", d) {
+                die(format!("{}: {} (installed) conflicts with it", n, c));
+            }
         }
-        let conflicts = |o: &String, od: &Desc| list(if order.contains(o) { &sync[o].1 } else { od }, "CONFLICTS").iter().any(|x| dep_name(x) == n);
-        if let Some((c, _)) = db.iter().find(|(o, (od, _))| stays(o) && conflicts(o, od)) {
-            die(format!("{}: {} (installed) conflicts with it", n, c));
-        }
+    }
+    for w in version_gaps(&order, &sync, &db) {
+        println!("warning: {}", w);
     }
     let mut line = String::from("Packages:");
     for n in &order {
@@ -925,12 +1108,15 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
         }
         // replaces: 置きかえられる古いパッケージ (入っていれば) を外してから入れる (同じファイルを持っているので)
         let db = installed();
-        let old: Vec<String> = list(d, "REPLACES").iter().map(|r| dep_name(r).to_string()).filter(|r| r != n && db.contains_key(r)).collect();
+        let old: Vec<String> = db.iter().filter(|(o, (od, _))| *o != n && named_in(d, "REPLACES", od)).map(|(o, _)| o.clone()).collect();
         if !old.is_empty() {
             println!(":: replacing {} with {}", old.join(", "), n);
             remove_with(&old, false);
         }
         install(&path, explicit.contains(n) || old.iter().any(|o| db.get(o).is_some_and(|(od, _)| get(od, "REASON") != "1")));
+        if fs::metadata(&path).is_ok_and(|m| m.len() > CACHE_MAX) {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -948,13 +1134,14 @@ fn upgrade_all(repos: &[Repo], extra: &[String]) {
     // replaces: 入っているものを置きかえる新しいパッケージ (unix → aikernel のような名前の変更)
     let local = installed();
     for (name, (_, sd)) in &sync {
-        if !local.contains_key(name) && list(sd, "REPLACES").iter().any(|r| local.contains_key(dep_name(r))) && !targets.contains(name) {
+        if !local.contains_key(name) && local.values().any(|(d, _)| named_in(sd, "REPLACES", d)) && !targets.contains(name) {
             targets.push(name.clone());
         }
     }
     // 置きかえられるもの (libarchive が tar を、gawk が awk を replaces) は上げない。上げると、置きかえたあとに
     // 古い名前をまた入れようとして conflicts で止まる
-    let replaced: BTreeSet<String> = targets.iter().filter_map(|t| sync.get(t)).flat_map(|(_, sd)| list(sd, "REPLACES")).map(|r| dep_name(&r).to_string()).collect();
+    let replaced: BTreeSet<String> =
+        targets.iter().filter_map(|t| sync.get(t)).flat_map(|(_, sd)| local.iter().filter(|(_, (d, _))| named_in(sd, "REPLACES", d)).map(|(n, _)| n.clone())).collect();
     targets.retain(|t| !replaced.contains(t));
     // まだどのリポジトリにもない名前は、更新で増えるリポジトリにあるかもしれないので後で入れる
     let (now, later): (Vec<String>, Vec<String>) = extra.iter().cloned().partition(|t| sync.contains_key(t));
@@ -983,7 +1170,7 @@ fn refresh_new(old: &[Repo]) -> Vec<Repo> {
     let new: Vec<Repo> = repos
         .iter()
         .filter(|r| !old.iter().any(|o| o.name == r.name) || fs::metadata(format!("{}/sync/{}.db", DBPATH, r.name)).is_err())
-        .map(|r| Repo { name: r.name.clone(), servers: r.servers.clone() })
+        .cloned()
         .collect();
     if !new.is_empty() {
         let names: Vec<String> = new.iter().map(|r| format!("[{}]", r.name)).collect();
@@ -1102,22 +1289,8 @@ fn main() {
         // ように。前は入れたあとで足していたので、ai-model の post_install が、llama.cpp のないうちに llama-server を
         // 起こそうとして、Condition で起きなかった)。いっしょに -U するもの (と、その provides) は足りている
         let infos: Vec<Desc> = targets.iter().filter_map(|t| file_pkginfo(t)).collect();
-        let mut have: BTreeSet<String> = BTreeSet::new();
-        for (n, (d, _)) in installed().iter() {
-            have.insert(n.clone());
-            have.extend(list(d, "PROVIDES").iter().map(|p| dep_name(p).to_string()));
-        }
-        for d in &infos {
-            have.insert(get(d, "NAME").to_string());
-            have.extend(list(d, "PROVIDES").iter().map(|p| dep_name(p).to_string()));
-        }
-        let mut first: Vec<String> = Vec::new();
-        for dep in infos.iter().flat_map(|d| list(d, "DEPENDS")) {
-            let n = dep_name(dep).to_string();
-            if !have.contains(&n) && !first.contains(&n) {
-                first.push(n);
-            }
-        }
+        let db = installed();
+        let first = missing(infos.iter(), db.values().map(|(d, _)| d).chain(infos.iter()));
         if !first.is_empty() {
             println!(":: installing missing dependencies: {}", first.join(" "));
             sync_install(&repos, &first, &[]);
@@ -1208,6 +1381,14 @@ fn main() {
         die(format!("invalid option '{}'", op));
     }
     reload_units();
+    ldconfig();
+}
+
+/// glibc の共有ライブラリの索引 (/etc/ld.so.cache) を新しくする。glibc を入れてあるときだけ (pacman と同じ決まり)
+fn ldconfig() {
+    if LIBS_CHANGED.load(std::sync::atomic::Ordering::Relaxed) && fs::metadata("/etc/ld.so.conf").is_ok() {
+        let _ = std::process::Command::new("/usr/bin/ldconfig").status();
+    }
 }
 
 #[cfg(test)]
@@ -1234,6 +1415,81 @@ mod tests {
         assert!(!is_unit("usr/lib/systemd/system/"));
         assert!(!is_unit("usr/lib/systemd/user/foo.service"));
         assert!(!is_unit("usr/bin/aiwm"));
+    }
+
+    #[test]
+    fn no_extract_last_wins() {
+        let p = no_extract("[options]\n# c\nNoExtract = usr/include/* usr/lib/systemd/*\nNoExtract = !usr/lib/systemd/system/ai*\n\n[rust]\nNoExtract = x\n");
+        assert_eq!(p.len(), 3);
+        assert!(skipped(&p, "usr/include/a/b.h"));
+        assert!(skipped(&p, "usr/lib/systemd/system/nvidia.service"));
+        assert!(!skipped(&p, "usr/lib/systemd/system/aiwm.service"));
+        assert!(!skipped(&p, "usr/include"));
+        assert!(!skipped(&p, "x"));
+        assert!(glob("a*b*c", "a/x/b/c") && !glob("a*b", "a/b/c"));
+    }
+
+    #[test]
+    fn conflicts_with_versions() {
+        let krb5 = |v: &str| Desc::from([("NAME".to_string(), vec!["krb5".to_string()]), ("VERSION".to_string(), vec![v.to_string()])]);
+        let verto = Desc::from([("CONFLICTS".to_string(), vec!["krb5<1.19.3-2".to_string(), "old".to_string()])]);
+        assert!(!named_in(&verto, "CONFLICTS", &krb5("1.22.4-1")));
+        assert!(named_in(&verto, "CONFLICTS", &krb5("1.19.3-1")));
+        assert!(!named_in(&verto, "REPLACES", &krb5("1.19.3-1")));
+    }
+
+    #[test]
+    fn gaps_in_versions() {
+        let named = |n: &str, v: &str, provides: &[&str], deps: &[&str]| {
+            let mut p = pkg(provides);
+            p.1.insert("NAME".into(), vec![n.into()]);
+            p.1.insert("VERSION".into(), vec![v.into()]);
+            p.1.insert("DEPENDS".into(), deps.iter().map(|d| d.to_string()).collect());
+            p
+        };
+        let mut sync = BTreeMap::new();
+        sync.insert("nvidia".to_string(), named("nvidia", "2-1", &[], &["rm=2", "libc>=3", "lib=1-64", "any"]));
+        sync.insert("kernel".to_string(), named("kernel", "9-1", &["rm=2"], &[]));
+        sync.insert("libc".to_string(), named("libc", "3.1-1", &["lib=1-64"], &[]));
+        let order: Vec<String> = ["kernel", "libc", "nvidia"].map(String::from).to_vec();
+        assert!(version_gaps(&order, &sync, &BTreeMap::new()).is_empty());
+        sync.insert("kernel".to_string(), named("kernel", "9-1", &["rm=3"], &[]));
+        assert_eq!(version_gaps(&order, &sync, &BTreeMap::new()), ["nvidia needs rm=2 (kernel 9-1 does not match)"]);
+        // もう入っているもの (いっしょに上げないもの) の版でも
+        let db = BTreeMap::from([("kernel".to_string(), (named("kernel", "8-1", &["rm=1"], &[]).1, vec![]))]);
+        assert_eq!(version_gaps(&["nvidia".into()], &sync, &db), ["nvidia needs rm=2 (kernel 8-1 does not match)"]);
+    }
+
+    #[test]
+    fn several_providers() {
+        let mut sync = BTreeMap::new();
+        sync.insert("nvidia".to_string(), pkg(&["vulkan-driver"]));
+        sync.insert("other".to_string(), pkg(&["vulkan-driver"]));
+        let mut game = pkg(&[]);
+        game.1.insert("DEPENDS".into(), vec!["vulkan-driver".into()]);
+        sync.insert("game".to_string(), game);
+        // .so の名前は、版で 1 つに決まる
+        let mut a = pkg(&["libx.so=16-64"]);
+        a.1.insert("NAME".into(), vec!["x".into()]);
+        sync.insert("x".into(), a);
+        sync.insert("x-legacy".into(), pkg(&["libx.so=2-64"]));
+        let mut z = pkg(&[]);
+        z.1.insert("DEPENDS".into(), vec!["libx.so=16-64".into()]);
+        sync.insert("z".to_string(), z);
+        assert_eq!(resolve(&["z".into()], &sync), ["x", "z"]);
+        // 名前のパッケージがあっても、いっしょに入れるものが provides で持っていれば、そちら (入れるものどうしの輪でも)
+        let mut libc = pkg(&[]);
+        libc.1.insert("DEPENDS".into(), vec!["filesystem".into()]);
+        let mut base = pkg(&["filesystem"]);
+        base.1.insert("DEPENDS".into(), vec!["libc".into()]);
+        sync.insert("libc".into(), libc);
+        sync.insert("base".into(), base);
+        sync.insert("filesystem".into(), pkg(&[]));
+        assert_eq!(resolve(&["base".into()], &sync), ["libc", "base"]);
+        assert_eq!(resolve(&["libc".into()], &sync), ["filesystem", "libc"]);
+        // 持つものが 2 つでも、いっしょに入れるものにあれば、それ
+        assert_eq!(resolve(&["game".into(), "nvidia".into()], &sync), ["nvidia", "game"]);
+        assert_eq!(providers(&sync, "vulkan-driver").count(), 2);
     }
 
     #[test]

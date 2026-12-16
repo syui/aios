@@ -3,7 +3,7 @@ pkgname=aiterm
 pkgver=0.0.1
 pkgrel=1
 pkgdesc='Terminal emulator for aios (Wayland, aifont)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 license=('MIT')
 depends=('aifont')
@@ -17,9 +17,9 @@ pkgver() {
 build() {
   cd "$startdir/../../../desktop"
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
-  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --bin aiterm
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-linux-musl --bin aiterm
 }
 
 package() {
-  install -Dm755 "$srcdir/target/aarch64-unknown-linux-musl/release/aiterm" "$pkgdir/usr/bin/aiterm"
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aiterm" "$pkgdir/usr/bin/aiterm"
 }

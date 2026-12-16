@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const CARCH: &str = "aarch64";
+const CARCH: &str = std::env::consts::ARCH;
 
 /// PKGBUILD の変数 (配列も文字列の並び)
 type Vars = BTreeMap<String, Vec<String>>;

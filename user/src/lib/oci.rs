@@ -31,7 +31,7 @@
 // パッケージは /etc/aipkg.conf (--conf) の Server から取る。置き場は $XDG_CACHE_HOME/aipkg か ~/.cache/aipkg
 // (/var/cache/aipkg にチェックサムの合うものがあれば、それを使う)。root でなくてよい
 use crate::ocistore::{self, Ref};
-use crate::{dep_name, die, fetch_any, fetch_any_to, get, list, parse_conf, parse_desc, parse_pkginfo, provider, sha256_file, tar_reader, write_desc, Desc, CACHE, CONF, DB_FILE};
+use crate::{dep_name, die, fetch_any, fetch_any_to, get, list, parse_conf, parse_desc, parse_pkginfo, provider, sha256_file, sha256_hex, tar_reader, write_desc, Desc, CACHE, CONF};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -577,7 +577,8 @@ pub fn main(args: &[String]) {
     // (足りないパッケージは closure が言う)
     let mut sync: BTreeMap<String, (usize, Desc)> = BTreeMap::new();
     for (i, r) in repos.iter().enumerate() {
-        match fetch_any(&r.servers, DB_FILE) {
+        match fetch_any(&r.servers, &r.db) {
+            Ok(b) if r.sum.as_ref().is_some_and(|want| *want != sha256_hex(&b)) => die(format!("image: {}: {} does not match DbSha256", r.name, r.db)),
             Ok(b) => {
                 for (n, desc) in read_db(b) {
                     sync.entry(n).or_insert((i, desc));

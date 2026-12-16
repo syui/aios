@@ -1,0 +1,19 @@
+# nvidia: aios (x86_64) で NVIDIA の GPU (RTX 20 番台から) を使うためのもの
+# カーネル側 (RM) は aikernel の中にある。ライブラリ (Vulkan、EGL) と GPU のファームウェア (GSP) は、RM とまったく同じ版で
+# ないと動かない。Arch の nvidia-utils にどちらもあるので、ここは版をそろえるだけ (NVIDIA のファイルは配りなおさない)。
+# 版を上げるとき: kernel/nvidia/build.sh の VERSION、aikernel の provides、base の aipkg-x86_64.conf の日付、ここ、を
+# いっしょに。入れたら起こしなおす (GPU はカーネルが起動のときに起こす)
+pkgname=nvidia
+pkgver=620.85.02
+pkgrel=1
+pkgdesc='NVIDIA GPUs (RTX 20 series and later) on aios: the Vulkan and EGL libraries and the GPU firmware that match the driver in aikernel'
+arch=('x86_64')
+url='https://github.com/NVIDIA/open-gpu-kernel-modules'
+license=('MIT')
+depends=("nvidia-rm=$pkgver" "nvidia-utils=$pkgver" 'vulkan-icd-loader')
+provides=('vulkan-driver' 'opengl-driver')
+install=nvidia.install
+
+package() {
+  install -d "$pkgdir/usr/share"
+}

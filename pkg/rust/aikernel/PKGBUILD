@@ -8,12 +8,17 @@
 pkgname=aikernel
 pkgver=0.0.1
 pkgrel=1
-pkgdesc='The aios kernel (aarch64: QEMU virt, UEFI, Raspberry Pi 3)'
-arch=('aarch64')
+pkgdesc='The aios kernel (aarch64: QEMU virt, UEFI, Raspberry Pi 3; x86_64: UEFI, with the NVIDIA driver)'
+arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 license=('MIT')
 optdepends=('aiboot: UEFI で起動するとき (systemd-boot でもよい)')
 makedepends=('rustup' 'llvm')
+if [ "$CARCH" = x86_64 ]; then
+  # NVIDIA のドライバのカーネル側 (RM) が中にある。nvidia パッケージ (ライブラリとファームウェア) と同じ版で
+  provides=('nvidia-rm=620.85.02')
+  optdepends+=('nvidia: NVIDIA の GPU を使うとき (RTX 20 番台から)' 'amd-ucode: AMD の CPU のマイクロコード (entry に initrd /amd-ucode.img)')
+fi
 backup=(boot/loader/entries/aios.conf)
 
 pkgver() {
@@ -25,15 +30,27 @@ build() {
   cd "$startdir/../../.."
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
   # 作業中の開発用カーネル (target/.../debug) とは別の場所に作る
-  AIOS_INITRD=none AIOS_RELEASE="$pkgver-$pkgrel" CARGO_TARGET_DIR="$srcdir/target" \
+  export AIOS_INITRD=none AIOS_RELEASE="$pkgver-$pkgrel" CARGO_TARGET_DIR="$srcdir/target"
+  if [ "$CARCH" = x86_64 ]; then
+    kernel/nvidia/build.sh "$srcdir/nvidia"
+    grep -q "^VERSION=${provides[0]#*=}\$" kernel/nvidia/build.sh
+    AIOS_NVIDIA="$srcdir/nvidia/nvidia.o" bin/kernel-x86.sh
+  else
     cargo build --release -p aios
+  fi
 }
 
 package() {
   install -d "$pkgdir/boot"
   local objcopy
-  objcopy=$(command -v llvm-objcopy || command -v aarch64-linux-gnu-objcopy)
-  "$objcopy" -O binary "$srcdir/target/aarch64-unknown-none-softfloat/release/aios" "$pkgdir/boot/Image"
+  local target=aarch64-unknown-none-softfloat
+  objcopy=$(command -v llvm-objcopy || command -v aarch64-linux-gnu-objcopy || true)
+  if [ "$CARCH" = x86_64 ]; then
+    target=x86_64-unknown-none
+    objcopy=$srcdir/nvidia/bin/objcopy
+    install -Dm644 "$srcdir/nvidia/src/COPYING" "$pkgdir/usr/share/licenses/aikernel/COPYING.nvidia"
+  fi
+  "$objcopy" -O binary "$srcdir/target/$target/release/aios" "$pkgdir/boot/Image"
   chmod 644 "$pkgdir/boot/Image"
   install -d "$pkgdir/boot/loader/entries"
   cat > "$pkgdir/boot/loader/entries/aios.conf" <<'CONF'
@@ -46,7 +63,7 @@ CONF
   # 起動のときに起こすものは /etc/modules-load.d/*.conf に書く (desktop パッケージなど)
   install -d "$pkgdir/usr/lib/modules"
   local m
-  for m in virtio_gpu virtio_input virtio_snd usbhid; do
+  for m in virtio_gpu virtio_input virtio_snd usbhid $([ "$CARCH" = x86_64 ] && echo usb_storage); do
     printf 'aios-module %s\n' "$m" > "$pkgdir/usr/lib/modules/$m.ko"
     chmod 644 "$pkgdir/usr/lib/modules/$m.ko"
   done
