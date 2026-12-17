@@ -137,11 +137,15 @@ aarch64 とちがうところ:
 - 同じ名前のものは先に書いた置き場が勝つ。sed、gawk、openssh のようなコマンドは aios のものでよいが、Arch のものが共有
   ライブラリを使うもの (curl、ncurses、zlib、xz、bzip2、zstd) まで隠すと、NVIDIA のほうが動かない。なので、それと mbedtls は x86_64
   では `NAME-static` という名前にして、両方入れられるようにしてある (PKGBUILD の 1 行。c_deps と mkrootfs.sh は元の名前で探す)
+- 入れるものが、入っているものの名前を provides に持ち、conflicts にも書いていれば、`ap` は「かわりをするもの」と見て置きかえる
+  (mesa → nvidia。pacman なら、外すか聞くところ)。それに依存しているものが足りなくなるなら (版つきの依存や .so)、入れる前に
+  止めて言う。ほかの人も置きかえてしまう `replaces` とちがい、自分で入れる人だけ
 - Arch の filesystem、sh、bash のかわりは base (provides)。Arch の util-linux、shadow、iproute2 は、base と同じ名前のファイルが
   あるので入らない
 - `NoExtract` (man、ヘッダー、翻訳、NVIDIA の Wine と Xorg のもの) は pacman.conf と同じ。広げないので場所をとらない
 - `nvidia`: ライブラリと GPU のファームウェアは Arch の nvidia-utils にある。aikernel の中の RM とまったく同じ版でないと
   動かないので、aikernel が `nvidia-rm=版` を持ち、nvidia がそれと `nvidia-utils=版` に依存する (合わなければ ap が知らせる)。
+  Arch の mesa のかわりに、小さな libgbm.so.1 だけを持つ (doc/arch-packages.md)。
   版を上げるのは、kernel/nvidia/build.sh、aikernel、nvidia、aipkg-x86_64.conf の日付を、いっしょに
 
 ```sh
