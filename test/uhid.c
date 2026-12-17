@@ -166,8 +166,9 @@ static int sysdir(const char *fmt, ...) {
 }
 
 static void mouse(void) {
-    int ino = inotify_init1(IN_NONBLOCK);
-    inotify_add_watch(ino, "/dev/input", IN_CREATE | IN_DELETE);
+    // ほかに入力の装置のない機械では、/dev/input も作るときにできる
+    int ino = inotify_init1(IN_NONBLOCK), dir = inotify_add_watch(ino, "/dev/input", IN_CREATE) < 0;
+    OK(!dir || inotify_add_watch(ino, "/dev", IN_CREATE) >= 0, "watch /dev: %s", strerror(errno));
     int u = open("/dev/uhid", O_RDWR);
     OK(u >= 0, "/dev/uhid: %s", strerror(errno));
     struct uhid_event e = {.type = UHID_DESTROY};
@@ -185,10 +186,10 @@ static void mouse(void) {
     char b[4096];
     int n = read(ino, b, sizeof b), seen = 0;
     char want[32];
-    sprintf(want, "event%d", num);
+    sprintf(want, dir ? "input" : "event%d", num);
     for (int o = 0; o < n; o += sizeof(struct inotify_event) + ((struct inotify_event *)(b + o))->len) {
         struct inotify_event *i = (void *)(b + o);
-        seen |= i->mask == IN_CREATE && i->len && !strcmp(i->name, want);
+        seen |= i->mask == (IN_CREATE | (dir ? IN_ISDIR : 0)) && i->len && !strcmp(i->name, want);
     }
     OK(seen, "inotify: no IN_CREATE %s", want);
     struct input_id id;

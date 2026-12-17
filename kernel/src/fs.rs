@@ -100,16 +100,33 @@ pub fn add_dev_link(path: &str, to: &str) {
     make_dev_link(path, to);
 }
 
+/// 装置のノードを置くフォルダ (dev か、dev/input など)。なければ作って、見はっている人に知らせる (Linux の devtmpfs の
+/// create_path は vfs_mkdir。はじめての入力の装置を、/dev を見て待つ人がいる)
+fn dev_dir(path: &str) -> Result<InodeRef, i64> {
+    let mut cur = vfs::mkdir_p("dev", 0o755)?;
+    for (i, _) in path.match_indices('/').skip(1).chain([(path.len(), "")]) {
+        let dir = &path[..i];
+        let Some((_, name)) = dir.rsplit_once('/') else { break };
+        let new = cur.lookup(name).is_err();
+        let d = vfs::mkdir_p(dir, 0o755)?;
+        if new {
+            crate::vfs::notify::entry(&cur, name, &d, crate::vfs::notify::IN_CREATE | crate::vfs::notify::IN_ISDIR);
+        }
+        cur = d;
+    }
+    Ok(cur)
+}
+
 fn make_dev_link(path: &str, to: &str) {
     let (dir, name) = path.rsplit_once('/').map_or(("dev".into(), path), |(d, n)| (alloc::format!("dev/{}", d), n));
-    if let Ok(d) = vfs::mkdir_p(&dir, 0o755) {
+    if let Ok(d) = dev_dir(&dir) {
         let _ = d.create(name, 0o777, NewNode::Symlink(to.into()));
     }
 }
 
 fn make_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
     let (dir, name) = path.rsplit_once('/').map_or(("dev".into(), path), |(d, n)| (alloc::format!("dev/{}", d), n));
-    let Ok(d) = vfs::mkdir_p(&dir, 0o755) else { return };
+    let Ok(d) = dev_dir(&dir) else { return };
     let ty = if blk { vfs::S_IFBLK } else { vfs::S_IFCHR };
     if let Ok(old) = d.lookup(name) {
         if old.meta().rdev == ((ma as u64) << 8 | mi as u64) && old.meta().mode & S_IFMT == ty {
