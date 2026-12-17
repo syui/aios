@@ -266,6 +266,8 @@ pub fn reserve(pa: usize, len: usize) {
 
 /// 起動のとき (heap::init の前に)。early バイトをはじめの空きから (aarch64 ではカーネルのすぐうしろ) 先に切り出して返し (起動のときのヒープの区画:
 /// Linux の memblock のように buddy を作る前に。前のアロケータと同じ場所になる)、残りを buddy に積む
+// 大きな表をスタックで組みたてる: kmain に埋めこませない (net::init と同じ)
+#[inline(never)]
 pub fn init(early: usize) -> Option<*mut u8> {
     let mut k = KMEM.lock();
     let mut lo = (crate::memlayout::first_free() - ram_base()) / PGSIZE;
