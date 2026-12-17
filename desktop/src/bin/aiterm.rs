@@ -700,8 +700,11 @@ impl App {
     }
 
     fn glyph(&mut self, c: char, bold: bool) -> &Glyph {
-        let font = &self.font;
+        let (font, w, h, ascent) = (&self.font, self.cell_w, self.cell_h, self.ascent);
         self.glyphs.entry((c, bold)).or_insert_with(|| {
+            if let '\u{2800}'..='\u{28ff}' = c {
+                return Glyph { w, h, left: 0, top: ascent, alpha: braille(c as u32 as u8, w, h) };
+            }
             let (m, alpha) = font.rasterize(c, SIZE);
             let alpha = if bold {
                 // 太字: 横に 1 画素ずらして重ねる
@@ -880,9 +883,44 @@ fn mix(fg: u32, bg: u32, a: u32) -> u32 {
     ch(24) | ch(16) | ch(8) | ch(0)
 }
 
+/// 点字 (U+2800 から) の絵。フォントになくても出るように、升目を横 2 縦 4 に分けて丸い点を打つ (aios のロゴもこれ)
+fn braille(dots: u8, w: usize, h: usize) -> Vec<u8> {
+    // どのビットがどの点か: 左の列が 1 2 3 7、右の列が 4 5 6 8 の点
+    const BITS: [[u8; 4]; 2] = [[0, 1, 2, 6], [3, 4, 5, 7]];
+    let (sx, sy) = (w as f32 / 2.0, h as f32 / 4.0);
+    let r = sx.min(sy) * 0.38;
+    let mut alpha = vec![0; w * h];
+    for (i, a) in alpha.iter_mut().enumerate() {
+        // 1 画素を 4x4 に分けて、点に入った割合を濃さに
+        let inside = (0..16)
+            .filter(|k| {
+                let (x, y) = ((i % w) as f32 + (k % 4) as f32 / 4.0 + 0.125, (i / w) as f32 + (k / 4) as f32 / 4.0 + 0.125);
+                let (col, row) = (((x / sx) as usize).min(1), ((y / sy) as usize).min(3));
+                let (dx, dy) = (x - (col as f32 + 0.5) * sx, y - (row as f32 + 0.5) * sy);
+                dots >> BITS[col][row] & 1 == 1 && dx * dx + dy * dy <= r * r
+            })
+            .count();
+        *a = (inside * 255 / 16) as u8;
+    }
+    alpha
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn braille_dots() {
+        let (w, h) = (10, 20);
+        let at = |dots: char, col: usize, row: usize| braille(dots as u32 as u8, w, h)[(row * 5 + 2) * w + col * 5 + 2];
+        let seen = |dots: char| -> Vec<(usize, usize)> { (0..8).map(|i| (i / 4, i % 4)).filter(|&(c, r)| at(dots, c, r) > 200).collect() };
+        assert_eq!(seen('⠀'), []);
+        assert_eq!(seen('⠁'), [(0, 0)]);
+        assert_eq!(seen('⡀'), [(0, 3)]);
+        assert_eq!(seen('⢠'), [(1, 2), (1, 3)]);
+        assert_eq!(seen('⡄'), [(0, 2), (0, 3)]);
+        assert_eq!(seen('⣿').len(), 8);
+    }
 
     #[test]
     fn see_through() {
