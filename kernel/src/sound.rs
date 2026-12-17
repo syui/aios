@@ -2,6 +2,7 @@
 //   /dev/snd/controlC*  カードの情報と音量など (sndctl.rs)
 //   /dev/snd/pcmC*D*p   再生の口。ioctl で形 (hw_params) を決めて、WRITEI_FRAMES で書く
 //                       (mmap でリングバッファに直に書いて SYNC_PTR で知らせてもよい)
+//   /dev/snd/pcmC0D31c  いま鳴っている音を録る口 (sndmon.rs)。READI_FRAMES で読む (mmap でもよい)
 //   /dev/snd/timer      再生の口の周期ごとに知らせる時計 (sndtimer.rs。alsa-lib の dmix が待つ)
 //   /proc/asound        カードと口の様子
 // 鳴らす装置 (virtio_snd.rs、hda.rs) は add_card と add_pcm で置き、Output で答える: 形 (caps)、用意 (setup、prepare)、
@@ -11,7 +12,7 @@
 // (外に見せるときだけ boundary で回す)。hw_ptr は、割り込みと、人が聞くたびに装置から進める (Linux の
 // snd_pcm_update_hw_ptr)。形の決め方 (HW_REFINE / HW_PARAMS) は Linux のカーネルと同じく、範囲 (interval) を互いの関係で
 // 狭めていく。S16 / S32 / FLOAT のリトルエンディアン、1 か 2 チャンネルだけ (ほかの形やレートは alsa-lib の plug がかえる)。
-// 録音はまだ
+// 録音は sndmon.rs だけ (マイクや線からはまだ): 同じ口の形で、hw_ptr は録ったところ、appl_ptr は読んだところ
 use crate::cell::Bkl;
 use crate::kalloc;
 use crate::memlayout::PGSIZE;
@@ -145,7 +146,7 @@ pub trait Output {
     }
 }
 
-/// 再生の口 (Linux の snd_pcm とその substream 1 つ)
+/// 再生か録音の口 (Linux の snd_pcm とその substream 1 つ)
 struct Sub {
     card: usize,
     dev: u32,
@@ -200,6 +201,20 @@ impl Sub {
         proc::wakeup(self.chan());
         proc::poll_wake(self.chan());
     }
+
+    /// /dev の下の名前
+    fn node(&self) -> String {
+        format!("snd/pcmC{}D{}{}", self.card, self.dev, self.side())
+    }
+
+    /// 再生は p、録音は c
+    fn side(&self) -> char {
+        if self.pcm.capture { 'c' } else { 'p' }
+    }
+
+    fn word(&self) -> &'static str {
+        if self.pcm.capture { "capture" } else { "playback" }
+    }
 }
 
 /// カードを足す。番号を返す。id が同じものは _1、_2 をつける
@@ -216,19 +231,34 @@ pub fn add_card(id: &str, driver: &'static str, name: String, longname: String, 
         // 開くもの (Linux の register_chrdev: ALSA の major 116)
         crate::file::register_chrdev(MAJOR, open);
         crate::fs::add_dev("snd/timer", 0o666, false, MAJOR, MINOR_TIMER);
+        crate::timer::every(1, crate::sndmon::tick);
     }
     crate::fs::add_dev(&format!("snd/controlC{}", n), 0o666, false, MAJOR, n as u32 * 32);
+    if n == 0 {
+        add(0, crate::sndmon::DEV, "Monitor", "What is playing", Box::new(crate::sndmon::Monitor), true);
+    }
     n
 }
 
 /// カードに再生の口を足す
 pub fn add_pcm(card: usize, dev: u32, id: &str, name: &str, out: Box<dyn Output>) {
+    add(card, dev, id, name, out, false);
+}
+
+/// カードに口を足す (番号の順に)。dev は、再生と録音でも重ならないもの
+fn add(card: usize, dev: u32, id: &str, name: &str, out: Box<dyn Output>, capture: bool) {
     let Some(c) = cards().get_mut(card) else { return };
-    // 0〜7 は Linux の決まった番号 (16 + dev)、その上は録音の番号のあいているところ
+    // 再生の 0〜7 は Linux の決まった番号 (16 + dev)、その上は録音の番号のあいているところ。録音の口は、いちばん上
     let base = card as u32 * 32;
-    let minor = if dev < 8 { base + 16 + dev } else { (base + 24..base + 32).find(|m| c.subs.iter().all(|s| s.minor != *m)).unwrap_or(base + 31) };
-    c.subs.push(Box::new(Sub { card, dev, minor, id: id.into(), name: name.into(), out, pcm: idle(), opens: 0 }));
-    crate::fs::add_dev(&format!("snd/pcmC{}D{}p", card, dev), 0o666, false, MAJOR, minor);
+    let minor = match (capture, dev) {
+        (true, _) => base + 31,
+        (_, 0..8) => base + 16 + dev,
+        _ => (base + 24..base + 32).find(|m| c.subs.iter().all(|s| s.minor != *m)).unwrap_or(base + 31),
+    };
+    let at = c.subs.iter().position(|s| s.dev > dev).unwrap_or(c.subs.len());
+    let s = Sub { card, dev, minor, id: id.into(), name: name.into(), out, pcm: idle(capture), opens: 0 };
+    crate::fs::add_dev(&s.node(), 0o666, false, MAJOR, minor);
+    c.subs.insert(at, Box::new(s));
 }
 
 fn open(minor: u32, flags: u32) -> Option<Result<crate::file::Kind, i64>> {
@@ -431,6 +461,8 @@ impl Hw {
 
 /// 口の様子 (Linux の snd_pcm_runtime)
 struct Pcm {
+    /// 録音の口
+    capture: bool,
     state: i32,
     cfg: Config,
     /// リングバッファ (mmap でも見せる)
@@ -456,9 +488,14 @@ impl Pcm {
         self.cfg.buffer as usize * self.cfg.frame_bytes
     }
 
-    /// 書ける量 (足りなくなったまま回っていれば、バッファより大きい)
+    /// 書ける量 (録音では読める量)。足りなくなったまま回っていれば、バッファより大きい
     fn avail(&self) -> u64 {
-        (self.hw_ptr + self.cfg.buffer).saturating_sub(self.appl_ptr)
+        (self.hw_ptr + if self.capture { 0 } else { self.cfg.buffer }).saturating_sub(self.appl_ptr)
+    }
+
+    /// 鳴るまで (録音では、録ってから読むまで) のフレーム数
+    fn delay(&self) -> u64 {
+        if self.capture { self.avail() } else { self.appl_ptr.wrapping_sub(self.hw_ptr) }
     }
 
     /// 止まらずに回りつづける (Linux の free-running mode: dmix。appl_ptr は動かない)
@@ -501,8 +538,9 @@ impl Pcm {
 }
 
 /// 形を決める前 (OPEN) の口
-fn idle() -> Pcm {
+fn idle(capture: bool) -> Pcm {
     Pcm {
+        capture,
         state: ST_OPEN,
         cfg: Config { format: 0, msbits: 0, channels: 0, rate: 0, period: 1, buffer: 1, frame_bytes: 0 },
         pages: Rc::new(Vec::new()),
@@ -544,7 +582,15 @@ fn update(s: &mut Sub, irq: bool) {
     let from = p.hw_ptr;
     p.hw_ptr += n;
     let ticks = p.hw_ptr / p.cfg.period - from / p.cfg.period;
-    if n > 0 && p.silence_size > 0 {
+    if n > 0 && !p.capture && crate::sndmon::on() {
+        // いま鳴っている音を録る人に (下で無音にもどすまえに)
+        let last = n.min(p.cfg.buffer);
+        let _ = p.each(from + n - last, last, |b, _| {
+            crate::sndmon::tap(s.card, s.dev, &p.cfg, b);
+            Ok(())
+        });
+    }
+    if n > 0 && !p.capture && p.silence_size > 0 {
         if p.silence_size >= p.boundary {
             // 鳴ったところは、すぐ無音にもどす (dmix: そこに次の音を足していく)
             p.silence(from, n);
@@ -597,7 +643,9 @@ fn start(s: &mut Sub) -> Result<(), i64> {
     if p.state != ST_PREPARED {
         return Err(-EBADFD);
     }
-    if p.free_run() {
+    if p.capture {
+        // 録音は、書いたものがなくても始まる
+    } else if p.free_run() {
         let ahead = p.appl_ptr.saturating_sub(p.hw_ptr).min(p.cfg.buffer);
         if p.silence_size >= p.boundary {
             p.silence(p.hw_ptr + ahead, p.cfg.buffer - ahead);
@@ -637,7 +685,8 @@ fn release(s: &mut Sub) {
     halt(s, ST_SETUP);
     s.out.free();
     let (real, xruns) = (s.pcm.real, s.pcm.xruns);
-    let old = core::mem::replace(&mut s.pcm, idle());
+    let fresh = idle(s.pcm.capture);
+    let old = core::mem::replace(&mut s.pcm, fresh);
     (s.pcm.real, s.pcm.xruns) = (real, xruns);
     for &pg in old.pages.iter() {
         kalloc::put(pg);
@@ -785,7 +834,7 @@ fn hw_params(s: &mut Sub, c: &Caps, h: &Hw) -> Result<(), i64> {
     while boundary * 2 <= i64::MAX as u64 - cfg.buffer {
         boundary *= 2;
     }
-    s.pcm = Pcm { state: ST_SETUP, cfg, pages: Rc::new(pages), boundary, avail_min: cfg.period, stop_threshold: cfg.buffer, real: s.pcm.real, xruns: 0, ..idle() };
+    s.pcm = Pcm { state: ST_SETUP, cfg, pages: Rc::new(pages), boundary, avail_min: cfg.period, stop_threshold: cfg.buffer, real: s.pcm.real, xruns: 0, ..idle(s.pcm.capture) };
     Ok(())
 }
 
@@ -804,7 +853,7 @@ fn open_pcm(s: &mut Sub, append: bool) -> Result<SndPcmFile, i64> {
     match (append, s.opens) {
         (true, 0) => return Err(-EBADFD),
         (false, 1..) => return Err(-EBUSY),
-        (false, 0) => s.pcm = idle(),
+        (false, 0) => s.pcm = idle(s.pcm.capture),
         _ => {}
     }
     s.opens += 1;
@@ -816,8 +865,9 @@ pub fn pcm_info(card: usize, dev: u32) -> Option<[u8; 288]> {
     let s = sub(card, dev)?;
     let mut b = [0u8; 288];
     let mut put = |o: usize, v: &[u8], max: usize| b[o..o + v.len().min(max)].copy_from_slice(&v[..v.len().min(max)]);
-    // device, subdevice, stream (再生), card
+    // device, subdevice, stream (再生は 0、録音は 1), card
     put(0, &dev.to_le_bytes(), 4);
+    put(8, &(s.pcm.capture as u32).to_le_bytes(), 4);
     put(12, &(card as u32).to_le_bytes(), 4);
     put(16, s.id.as_bytes(), 63);
     put(80, s.name.as_bytes(), 79);
@@ -832,14 +882,19 @@ pub fn next_pcm(card: usize, dev: i32) -> i32 {
     cards().get(card).and_then(|c| c.subs.iter().map(|s| s.dev as i32).filter(|&d| d > dev).min()).unwrap_or(-1)
 }
 
-/// 口が (card, dev) の次のもの (時計の一覧: sndtimer.rs)
-pub fn next_sub(after: Option<(usize, u32)>) -> Option<(usize, u32)> {
-    cards().iter().flat_map(|c| c.subs.iter().map(|s| (s.card, s.dev))).filter(|&x| after.is_none_or(|a| x > a)).min()
+/// 口が鳴っているか
+pub fn playing(card: usize, dev: u32) -> bool {
+    sub(card, dev).is_some_and(|s| matches!(s.pcm.state, ST_RUNNING | ST_DRAINING))
 }
 
-/// 口の名前と周期の長さ (ns)。形が決まっていなければ 0
+/// 再生の口が (card, dev) の次のもの (時計の一覧: sndtimer.rs。録音の口の時計はない)
+pub fn next_sub(after: Option<(usize, u32)>) -> Option<(usize, u32)> {
+    cards().iter().flat_map(|c| c.subs.iter().filter(|s| !s.pcm.capture).map(|s| (s.card, s.dev))).filter(|&x| after.is_none_or(|a| x > a)).min()
+}
+
+/// 再生の口の名前と周期の長さ (ns)。形が決まっていなければ 0
 pub fn sub_info(card: usize, dev: u32) -> Option<(String, u64)> {
-    sub(card, dev).map(|s| (s.name.clone(), if s.pcm.state == ST_OPEN { 0 } else { s.pcm.resolution() }))
+    sub(card, dev).filter(|s| !s.pcm.capture).map(|s| (s.name.clone(), if s.pcm.state == ST_OPEN { 0 } else { s.pcm.resolution() }))
 }
 
 /// 状態がいまの位置を聞けるものか (Linux の do_pcm_hwsync)。聞いて進める
@@ -936,7 +991,7 @@ impl SndPcmFile {
                 b[24..40].copy_from_slice(&p.ts(p.tstamp_ns));
                 b[40..48].copy_from_slice(&(p.appl_ptr % p.boundary).to_le_bytes());
                 b[48..56].copy_from_slice(&(p.hw_ptr % p.boundary).to_le_bytes());
-                b[56..64].copy_from_slice(&(p.appl_ptr.wrapping_sub(p.hw_ptr)).to_le_bytes()); // delay
+                b[56..64].copy_from_slice(&p.delay().to_le_bytes());
                 b[64..72].copy_from_slice(&p.avail().to_le_bytes());
                 b[72..80].copy_from_slice(&p.avail().to_le_bytes()); // avail_max
                 let played = p.hw_ptr as u128 * 1_000_000_000 / p.cfg.rate.max(1) as u128;
@@ -948,7 +1003,7 @@ impl SndPcmFile {
             // DELAY
             0x21 => {
                 hwsync(s)?;
-                out(&(s.pcm.appl_ptr.wrapping_sub(s.pcm.hw_ptr)).to_le_bytes())
+                out(&s.pcm.delay().to_le_bytes())
             }
             // HWSYNC
             0x22 => hwsync(s).map(|_| 0),
@@ -1021,6 +1076,11 @@ impl SndPcmFile {
             }
             // DRAIN: 書いたものを鳴らし終わるまで待つ
             0x44 => {
+                if s.pcm.capture {
+                    // 録音では、止めるだけ
+                    halt(s, ST_SETUP);
+                    return Ok(0);
+                }
                 update(s, false);
                 match s.pcm.state {
                     ST_PREPARED if s.pcm.appl_ptr > s.pcm.hw_ptr => start(s)?,
@@ -1079,6 +1139,7 @@ impl SndPcmFile {
                 hwsync(s)?;
                 let p = &mut s.pcm;
                 let n = match nr {
+                    0x46 if p.capture => want.min(p.cfg.buffer.saturating_sub(p.avail())).min(p.appl_ptr),
                     0x46 if !s.out.rewinds() => 0,
                     0x46 => want.min(p.appl_ptr.saturating_sub(p.hw_ptr)),
                     _ => want.min(p.avail()),
@@ -1096,8 +1157,11 @@ impl SndPcmFile {
                 }
                 Ok(0)
             }
-            // WRITEI_FRAMES: { result (sframes), buf, frames }
-            0x50 => {
+            // WRITEI_FRAMES と READI_FRAMES: { result (sframes), buf, frames }
+            0x50 | 0x51 => {
+                if (nr == 0x51) != s.pcm.capture {
+                    return Err(crate::why::inval());
+                }
                 let mut b = inb(24)?;
                 let buf = usize::from_le_bytes(b[8..16].try_into().unwrap());
                 let frames = u64::from_le_bytes(b[16..24].try_into().unwrap());
@@ -1109,7 +1173,8 @@ impl SndPcmFile {
         }
     }
 
-    /// WRITEI_FRAMES: ユーザーの buf から frames フレームをリングバッファへ。空くまで待つ (Linux の __snd_pcm_lib_xfer)
+    /// WRITEI_FRAMES: ユーザーの buf から frames フレームをリングバッファへ。空くまで待つ (Linux の __snd_pcm_lib_xfer)。
+    /// 録音の口では READI_FRAMES: リングバッファから buf へ、録れるまで待つ
     fn writei(&self, buf: usize, frames: u64, nonblock: bool) -> Result<u64, i64> {
         let mut done = 0u64;
         // 待っているあいだは、これだけ空くまで (avail_min) 起きても書かない
@@ -1117,6 +1182,9 @@ impl SndPcmFile {
         let partial = |done: u64, e: i64| if done > 0 { Ok(done) } else { Err(e) };
         loop {
             let s = self.sub()?;
+            if s.pcm.capture && s.pcm.state == ST_PREPARED && frames >= s.pcm.start_threshold {
+                start(s)?;
+            }
             update(s, false);
             match s.pcm.state {
                 ST_XRUN => return partial(done, -EPIPE),
@@ -1141,14 +1209,17 @@ impl SndPcmFile {
             need = 1;
             let n = room.min(frames - done);
             let from = buf + done as usize * p.cfg.frame_bytes;
-            let copied = p.each(p.appl_ptr, n, |dst, k| proc::current().pt().copy_in(dst, from + k).ok_or(-EFAULT));
+            let copied = p.each(p.appl_ptr, n, |b, k| {
+                let pt = proc::current().pt();
+                if p.capture { pt.copy_out(from + k, b) } else { pt.copy_in(b, from + k) }.ok_or(-EFAULT)
+            });
             if let Err(e) = copied {
                 return partial(done, e);
             }
             let p = &mut s.pcm;
             p.appl_ptr += n;
             done += n;
-            if p.state == ST_PREPARED && p.appl_ptr - p.hw_ptr >= p.start_threshold.max(1) {
+            if p.state == ST_PREPARED && !p.capture && p.appl_ptr - p.hw_ptr >= p.start_threshold.max(1) {
                 start(s)?;
             } else {
                 feed(s);
@@ -1159,7 +1230,7 @@ impl SndPcmFile {
 
 impl crate::file::FileOps for SndPcmFile {
     fn describe(&self) -> String {
-        format!("/dev/snd/pcmC{}D{}p", self.card, self.dev)
+        format!("/dev/{}", self.sub().map_or(String::new(), |s| s.node()))
     }
     fn class(&self) -> usize {
         7
@@ -1181,6 +1252,8 @@ impl crate::file::FileOps for SndPcmFile {
         update(s, false);
         let p = &s.pcm;
         match p.state {
+            ST_PREPARED | ST_RUNNING | ST_PAUSED if p.capture => (p.avail() >= p.avail_min.max(1), false, false),
+            _ if p.capture => (true, false, true),
             ST_PREPARED | ST_RUNNING | ST_PAUSED => (false, p.avail() >= p.avail_min.max(1), false),
             ST_DRAINING => (false, false, false),
             // アンダーラン: 書けるとだけ答える。書くと EPIPE が返り、アプリが snd_pcm_recover (prepare) で立てなおす。
@@ -1211,7 +1284,7 @@ impl crate::file::FileOps for SndPcmFile {
         s.opens -= 1;
         if s.opens == 0 {
             release(s);
-            s.pcm = idle();
+            s.pcm = idle(s.pcm.capture);
         }
     }
 }
@@ -1254,7 +1327,7 @@ pub fn proc_list(k: u32) -> Vec<(String, u32)> {
             let Some(card) = cards().get(c as usize) else { return v };
             v.push(("id".into(), A_ID | c << 8));
             v.extend(card.codecs.iter().map(|(n, _)| (format!("codec#{}", n), A_CODEC | c << 8 | n << 16)));
-            v.extend(card.subs.iter().map(|s| (format!("pcm{}p", s.dev), A_PCMDIR | c << 8 | s.dev << 16)));
+            v.extend(card.subs.iter().map(|s| (format!("pcm{}{}", s.dev, s.side()), A_PCMDIR | c << 8 | s.dev << 16)));
         }
         A_PCMDIR => v.extend([("info".into(), A_INFO | c << 8 | d << 16), ("sub0".into(), A_SUBDIR | c << 8 | d << 16)]),
         A_SUBDIR => {
@@ -1285,14 +1358,14 @@ pub fn proc_text(k: u32) -> String {
             for (i, c) in cards().iter().enumerate() {
                 let _ = writeln!(o, "{:3}: [{:2}]   : control", i * 32, i);
                 for s in &c.subs {
-                    let _ = writeln!(o, "{:3}: [{:2}-{:2}]: digital audio playback", s.minor, i, s.dev);
+                    let _ = writeln!(o, "{:3}: [{:2}-{:2}]: digital audio {}", s.minor, i, s.dev, s.word());
                 }
             }
             let _ = writeln!(o, "{:3}:        : timer", MINOR_TIMER);
         }
         A_PCM => {
             for s in cards().iter().flat_map(|c| c.subs.iter()) {
-                let _ = writeln!(o, "{:02}-{:02}: {} : {} : playback 1", s.card, s.dev, s.id, s.name);
+                let _ = writeln!(o, "{:02}-{:02}: {} : {} : {} 1", s.card, s.dev, s.id, s.name, s.word());
             }
         }
         A_VERSION => o.push_str("Advanced Linux Sound Architecture Driver Version k2.0.15 (aios).\n"),
@@ -1306,7 +1379,7 @@ pub fn proc_text(k: u32) -> String {
         }
         A_INFO => {
             if let Some(s) = sub(c, d) {
-                let _ = write!(o, "card: {}\ndevice: {}\nsubdevice: 0\nstream: PLAYBACK\nid: {}\nname: {}\nsubname: subdevice #0\nclass: 0\nsubclass: 0\nsubdevices_count: 1\nsubdevices_avail: {}\n", c, d, s.id, s.name, (s.opens == 0) as u32);
+                let _ = write!(o, "card: {}\ndevice: {}\nsubdevice: 0\nstream: {}\nid: {}\nname: {}\nsubname: subdevice #0\nclass: 0\nsubclass: 0\nsubdevices_count: 1\nsubdevices_avail: {}\n", c, d, s.word().to_uppercase(), s.id, s.name, (s.opens == 0) as u32);
             }
         }
         A_HW | A_SW | A_STATUS => {
@@ -1330,7 +1403,7 @@ pub fn proc_text(k: u32) -> String {
                 }
                 _ => {
                     let t = |ns: u64| format!("{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000);
-                    let _ = write!(o, "state: {}\nopens: {}\ntrigger_time: {}\ntstamp      : {}\ndelay       : {}\navail       : {}\n-----\nhw_ptr      : {}\nappl_ptr    : {}\nxruns       : {}\n", STATES[p.state as usize], s.opens, t(p.trigger_ns), t(p.tstamp_ns), p.appl_ptr as i64 - p.hw_ptr as i64, p.avail(), p.hw_ptr, p.appl_ptr, p.xruns);
+                    let _ = write!(o, "state: {}\nopens: {}\ntrigger_time: {}\ntstamp      : {}\ndelay       : {}\navail       : {}\n-----\nhw_ptr      : {}\nappl_ptr    : {}\nxruns       : {}\n", STATES[p.state as usize], s.opens, t(p.trigger_ns), t(p.tstamp_ns), p.delay() as i64, p.avail(), p.hw_ptr, p.appl_ptr, p.xruns);
                     o.push_str(&s.out.debug());
                 }
             }

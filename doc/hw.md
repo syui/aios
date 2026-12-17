@@ -354,11 +354,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 
 ## 音 (ALSA の /dev/snd、virtio-sound、HD Audio)
 
-口は Linux と同じ ALSA で、Linux の alsa-lib や、それを使うプログラム (glibc のゲームも) がそのまま鳴らせる。録音はまだない。
+口は Linux と同じ ALSA で、Linux の alsa-lib や、それを使うプログラム (glibc のゲームも) がそのまま鳴らせる。録音は、いま鳴っている音だけ (マイクはまだ)。
 
 | ファイル | 中身 |
 |---|---|
 | `kernel/src/sound.rs` | カードと再生の口 (`/dev/snd/pcmCnDmp`)、`/proc/asound`。装置は `Output` を実装する |
+| `kernel/src/sndmon.rs` | いま鳴っている音を録る口 (カード 0 の `/dev/snd/pcmC0D31c`) |
 | `kernel/src/sndctl.rs` | 部品 (音量やミュート。`/dev/snd/controlCn`)。softvol のようにプログラムが足すものも |
 | `kernel/src/sndtimer.rs` | 周期ごとの時計 (`/dev/snd/timer`)。dmix が使う |
 | `kernel/src/virtio_snd.rs` | QEMU の virtio-sound (モジュール `virtio_snd`) |
@@ -377,9 +378,14 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - NVIDIA の HDMI / DP: 鳴らす前に、どの出口にも自分の変換器を選びなおす。使っていない出口が同じ変換器を選んだままだと、
   そちらが音を取ってしまう (Linux 7.4 の nvhdmi.c と同じ)
 - 装置の位置は、動いているときだけ読む。止めたストリームには、前の位置が残っていることがある
-- まだ: 録音、SPDIF、3 チャンネルから、つないだり抜いたりの知らせ (つながっているかは、聞かれたときに読む)
+- いま鳴っている音を録る口 `hw:0,31` (`arecord -l` の Monitor)。`ffmpeg -f alsa -i hw:0,31` や `arecord -D hw:0,31 -f S16_LE
+  -r 48000 -c 2` でそのまま読める。Linux には無い、aios のもの (Linux では PipeWire の monitor や snd-aloop がする)
+  - どのカードで鳴っていても、ここ 1 つ。鳴っていなければ無音が同じ速さで進むので、録るほうは途切れない
+  - ジャックの音量と消音 (`Master`) は、かける前の音。HDMI の音量は alsa-lib の softvol がかけるので、小さくすれば小さく録れる
+  - 形は S16、48 kHz、2 チャンネルだけ。開けるのはひとり。録っていないときは何もしない
+- まだ: マイクや線からの録音、SPDIF、3 チャンネルから、つないだり抜いたりの知らせ (つながっているかは、聞かれたときに読む)
 - たしかめ: `test/snd.py --kernel .` (aarch64) と `test/snd.py --x86`。QEMU の HD Audio で鳴らして、QEMU が書いた WAV の高さ、
-  大きさ、途切れを見る
+  大きさ、途切れを見る。録る口は test/sndmon.c で、鳴らしながら録って同じことを
 
 ## CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)
 

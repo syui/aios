@@ -136,6 +136,7 @@ mod hwrng;
 mod ged;
 mod hda;
 mod sndctl;
+mod sndmon;
 mod sndtimer;
 mod sound;
 mod virtio_snd;

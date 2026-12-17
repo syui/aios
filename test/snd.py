@@ -6,9 +6,11 @@
 #   - test/snd.c: 形の決めかた、書き込み、mmap、一時停止、鳴らしおわるまでの長さ、アンダーランなし (virtio-sound でも。x86_64 ではこれだけ)
 #   - 録れた音の高さと大きさ。途切れ (波のとび) がない
 #   - aplay の hw と、dmix (alsa-lib の既定) の 2 つ同時。音量 (amixer の Master) と消音。使用中は EBUSY。kill -9 のあとも鳴る
+#   - いま鳴っている音を録る口 (test/sndmon.c と arecord): 高さ、大きさ、途切れなし。どの形とレートで鳴らしても。dmix の 2 つも。
+#     鳴っていなければ無音が、同じ速さで。読むのがおそければ EPIPE で、立てなおせる
 #   - 割り込みが INTx でも (aarch64 の VM)、MSI でも (x86_64)
 # 終わりに FAIL の数を終了コードで。QEMU の codec は約 20 ms 先まで読んで、止めると捨てるので、録れた音はそれだけ短い
-import array, importlib.util, math, os, shutil, struct, subprocess, sys, time, wave
+import array, importlib.util, math, os, re, shutil, struct, subprocess, sys, time, wave
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = ROOT + '/build/snd'
@@ -27,7 +29,8 @@ def compile(arch):
     m = {'arm64': 'aarch64'}.get(os.uname().machine, os.uname().machine)
     host = m + ('-macos' if sys.platform == 'darwin' else '-linux')
     zig = next((ROOT + '/build/zig/' + d + '/zig' for d in os.listdir(ROOT + '/build/zig') if d.startswith('zig-' + host) and os.path.isdir(ROOT + '/build/zig/' + d)), 'zig')
-    subprocess.run([zig, 'cc', '-target', arch + '-linux-musl', '-static', '-O2', '-o', OUT + '/snd', ROOT + '/test/snd.c', '-lm'], check=True)
+    for n in ('snd', 'sndmon'):
+        subprocess.run([zig, 'cc', '-target', arch + '-linux-musl', '-static', '-O2', '-o', OUT + '/' + n, ROOT + '/test/%s.c' % n, '-lm'], check=True)
 
 
 def tone(name, hz, secs):
@@ -75,13 +78,42 @@ def up(devs, kernel):
     if '"ready": true' not in o:
         sys.exit('snd: the VM did not start\n' + o[-2000:])
     print(sh('''[ -e /usr/lib/modules/snd_hda_intel.ko ] || sudo sh -c 'echo aios-module snd_hda_intel > /usr/lib/modules/snd_hda_intel.ko'
-sudo modprobe snd_hda_intel; cd /tmp; fetch http://10.0.2.2:8000/snd > snd; chmod +x snd; cat /proc/asound/cards'''))
+sudo modprobe snd_hda_intel; cd /tmp; for x in snd sndmon; do fetch http://10.0.2.2:8000/$x > $x; chmod +x $x; done; cat /proc/asound/cards'''))
 
 
 def direct(card, names):
     for m in names:
         o = sh('/tmp/snd /dev/snd/pcmC%dD0p 500 1000 %s' % (card, m))
         check('card %d: %s' % (card, m), '\nok %s ' % m in '\n' + o, o)
+
+
+MON = '/tmp/sndmon rec /dev/snd/pcmC0D31c %d %d %d %s'
+
+
+def said(o):
+    m = re.search(r'ok \w+: (\d+) frames in (\d+) ms, sound at (\d+) ms, \d+ Hz ([\d.]+), \d+ Hz ([\d.]+), right ([\d.]+), (\d+) jumps, (\d+) overruns', o)
+    return [float(x) for x in m.groups()] if m else [0] * 8
+
+
+def monitor():
+    # カード 0 (virtio-sound) と 1 (HDA)
+    for dev, f, rate, ch, how in ((1, 's16', 48000, 2, 'rw'), (1, 's32', 48000, 2, 'mmap'), (1, 's16', 44100, 2, 'rw'), (0, 's16', 48000, 2, 'rw'), (0, 'float', 48000, 2, 'mmap'), (1, 's16', 48000, 1, 'rw')):
+        o = sh('(sleep 0.5; /tmp/sndmon play /dev/snd/pcmC%dD0p 500 2000 %s %d %d) & %s; wait' % (dev, f, rate, ch, MON % (2000, 500, 1500, how)))
+        n, ms, at, a, b, r, j, _ = said(o)
+        if 'hw_params' in o:
+            print('     (card %d does not play %s %d x%d)' % (dev, f, rate, ch))
+            continue
+        check('record what is playing: card %d %s %d x%d, %s' % (dev, f, rate, ch, how), n == 96000 and 1900 < ms < 2200 and 400 < at < 1000 and abs(a - 0.5) < 0.01 and abs(r - 0.5) < 0.01 and b < 0.01 and j == 0, o)
+    o = sh(MON % (1500, 500, 1500, 'rw'))
+    n, ms, at, a = said(o)[:4]
+    check('nothing is playing: silence at the same speed', n == 72000 and 1450 < ms < 1600 and at == 1500 and a == 0, o)
+    o = sh('(/tmp/sndmon play /dev/snd/pcmC1D0p 500 700 s16 48000 2; sleep 0.3; /tmp/sndmon play /dev/snd/pcmC1D0p 500 1500 s16 48000 2) & sleep 0.1; %s; wait' % (MON % (2500, 500, 1500, 'rw')))
+    n, ms, _, _, _, _, j, _ = said(o)
+    check('it stops and plays again: no time is lost', n == 120000 and 2400 < ms < 2650 and j <= 4, o)
+    o = sh('/tmp/sndmon play /dev/snd/pcmC1D0p 500 2500 s16 48000 2 & %s; wait' % (MON % (1000, 500, 1500, 'slow')))
+    check('a slow reader gets EPIPE, and can go on', said(o)[7] == 1 and said(o)[0] == 48000, o)
+    o = sh('cat /proc/asound/devices /proc/asound/pcm /proc/asound/card0/pcm31c/info; ls -l /dev/snd; %s & sleep 0.3; cat /proc/asound/card0/pcm31c/sub0/status; wait' % (MON % (800, 500, 1500, 'rw')))
+    check('/proc/asound', all(x in o for x in ('[ 0-31]: digital audio capture', '00-31: Monitor : What is playing : capture 1', 'stream: CAPTURE', 'pcmC0D31c', 'state: RUNNING')), o)
 
 
 def aarch64(kernel):
@@ -108,6 +140,11 @@ cd /tmp; for f in a b s; do fetch http://10.0.2.2:8000/$f.wav > $f.wav; done; ap
     both, one = [level(x, f, 1.4) for f in (300, 1000)], [level(x, f, 0.4) for f in (300, 1000)]
     check('dmix: two sounds at once', 'rc 0' in o and all(0.33 < v < 0.4 for v in both) and one[0] > 0.33 and one[1] < 0.01, (o, one, both))
 
+    monitor()
+    o = sh('cd /tmp; arecord -l | grep Monitor; aplay -q -D default:1 a.wav & sleep 0.3; aplay -q -D default:1 b.wav & %s; wait; arecord -q -D hw:0,31 -f S16_LE -r 48000 -c 2 -d 1 r.wav; echo rc $?; ls -l r.wav' % (MON % (1200, 300, 1000, 'rw')))
+    n, ms, at, a, b, r, j, _ = said(o)
+    check('record two sounds at once (dmix), and arecord', n == 57600 and all(0.48 < v < 0.52 for v in (a, b)) and 'rc 0' in o and '192044' in o and 'device 31' in o, o)
+
     n = len(heard())
     o = sh('''cd /tmp; for v in "74 unmute" 54 "54 mute"; do amixer -q -c1 sset Master $v; aplay -q -D hw:1 s.wav && echo "played $v"; done; amixer -q -c1 sset Master 54 unmute''')
     x = heard(n)
@@ -129,10 +166,12 @@ def x86():
     compile('x86_64')
     img = m.root(set(), [])
     shutil.copy(OUT + '/snd', m.out + '/root/t/snd-test')
+    shutil.copy(OUT + '/sndmon', m.out + '/root/t/sndmon')
     root = m.out + '/root'
     open(root + '/t/todo.sh', 'w').write('''sudo mkdir -p /usr/lib/modules; sudo sh -c "echo aios-module snd_hda_intel > /usr/lib/modules/snd_hda_intel.ko"
 sudo insmod /usr/lib/modules/snd_hda_intel.ko; cat /proc/asound/cards; sleep 1
 for i in rw mmap pause; do /t/snd-test /dev/snd/pcmC0D0p 500 1000 $i; done
+(sleep 0.5; /t/sndmon play /dev/snd/pcmC0D0p 500 2000 s16 48000 2) & /t/sndmon rec /dev/snd/pcmC0D31c 2000 500 1500 mmap; wait
 ''')
     subprocess.run([m.tool('mke2fs'), '-q', '-F', '-t', 'ext4', '-d', root, '-E', 'root_owner=0:0', img], check=True)
     if os.path.exists(REC):
@@ -145,6 +184,8 @@ for i in rw mmap pause; do /t/snd-test /dev/snd/pcmC0D0p 500 1000 $i; done
     open(OUT + '/x86.log', 'w').write(o)
     for i in ('rw', 'mmap', 'pause'):
         check('x86_64: ' + i, '\nok %s ' % i in o, o[-3000:] if i == 'rw' else 'see build/snd/x86.log')
+    n, _, at, a, b, r, j, _ = said(o)
+    check('x86_64: record what is playing', n == 96000 and at > 400 and abs(a - 0.5) < 0.01 and abs(r - 0.5) < 0.01 and b < 0.01 and j == 0, o[-2000:])
     x = heard()
     check('x86_64: the sound is whole', len(x) > 2.8 * 48000 and jumps(x[:45000], 500) == 0, (len(x), jumps(x, 500)))
 

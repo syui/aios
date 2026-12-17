@@ -541,12 +541,12 @@ impl SndCtlFile {
                 let d = u32_at(&inb(4)?, 0) as i32;
                 out(&sound::next_pcm(self.card, d).to_le_bytes())
             }
-            // PCM_INFO: 再生 (stream 0) だけ
+            // PCM_INFO: 口には、再生 (stream 0) か録音 (1) のどちらかだけ
             0x31 => {
                 let b = inb(12)?;
                 let (dev, sub, stream) = (u32_at(&b, 0), u32_at(&b, 4), u32_at(&b, 8));
                 let info = sound::pcm_info(self.card, dev).ok_or(-ENXIO)?;
-                if stream != 0 {
+                if stream != u32_at(&info, 8) {
                     return Err(-ENOENT);
                 }
                 if sub != 0 {
