@@ -53,13 +53,15 @@ pub enum Ask {
     Rumble(u16, u16),
 }
 
+/// 種類ごとのビット (EVIOCGBIT): 0 はどの種類があるか。装置は値で渡すので、ヒープに (カーネルのスタックは 16 KiB)
+pub type Bits = alloc::boxed::Box<[Vec<u8>; 0x20]>;
+
 /// virtio でない装置の能力 (Linux の input_dev の id と evbit、keybit などと absinfo)
 #[derive(Default)]
 pub struct Caps {
     /// bustype, vendor, product, version
     pub id: [u16; 4],
-    /// 種類ごとのビット (EVIOCGBIT): 0 はどの種類があるか
-    pub bits: [Vec<u8>; 0x20],
+    pub bits: Bits,
     /// 絶対の軸 (番号、min、max)
     pub abs: Vec<(u16, i32, i32)>,
     /// phys と uniq (バスの装置のないもの: uhid。ほかは sysfs.rs がバスの装置から)
@@ -101,7 +103,8 @@ const FF_GAIN: u16 = 0x60;
 
 /// 装置の震え (Linux の ff_device と ml_device)
 struct Ff {
-    fx: [Option<Fx>; FF_EFFECTS],
+    /// FF_EFFECTS こ
+    fx: Vec<Option<Fx>>,
     gain: u32,
     last: (u16, u16),
 }
@@ -691,7 +694,7 @@ fn new(src: Src, name: String) -> Input {
         }
     }
     if bit(&d.cbits[0], 0x15) {
-        d.ff = Some(Ff { fx: [None; FF_EFFECTS], gain: 0xffff, last: (0, 0) });
+        d.ff = Some(Ff { fx: alloc::vec![None; FF_EFFECTS], gain: 0xffff, last: (0, 0) });
     }
     d.hint = estimate(&d);
     // Linux の input_register_device: EV_REP があって REP_DELAY と REP_PERIOD がなければ、ソフトのくり返し

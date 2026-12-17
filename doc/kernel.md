@@ -283,6 +283,8 @@ alloc+free は 144 ns。TLSF を通ると 310 ns)。カーネルの中は IRQ �
 - わざと起こす: `/proc/ai/ctl` に `stack exhaust` (root だけ。Linux の lkdtm の EXHAUST_STACK: 1 KiB のフレームで 64 段)。
   VM が止まるので CI には入れず、手で `kpti=1` のときとそうでないときに確かめた (`Task stack` に、あふれたスタック)
 - 起動 (64 KiB) とスケジューラ (smp.rs、16 KiB) の CPU ごとのスタックにはまだガードがない
+- 1 つで 4 KiB をこえる関数は test/framesize.py (CI) が見つける (Linux の CONFIG_FRAME_WARN のかわり)。大きな配列を持つ
+  構造体を値で渡すと、写しが関数ごとにのる: 配列は Box か Vec に (入力の装置の input::Bits)
 
 ## cgroup v2
 

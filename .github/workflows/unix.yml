@@ -158,6 +158,10 @@ jobs:
           AIOS_BUILD="base aikernel aiboot" bin/mkrootfs.sh -r all
           SWAP=1G bin/mkdisk.sh 8G
 
+      - name: framesize
+        # スタック (16 KiB) を 1 つで使いすぎる関数がカーネルにないか
+        run: python3 test/framesize.py
+
       - name: aish tests
         # base を作ったときの aish とプラグイン (aarch64 の musl。この arm64 の Linux でそのまま動く)
         run: |

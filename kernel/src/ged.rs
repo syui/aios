@@ -71,7 +71,7 @@ fn sci_irq(_id: u32) {
 }
 
 fn button_add(n: usize) {
-    let mut bits: [Vec<u8>; 0x20] = core::array::from_fn(|_| Vec::new());
+    let mut bits = crate::input::Bits::default();
     // EV_SYN と EV_KEY、KEY_POWER と KEY_WAKEUP
     bits[0] = alloc::vec![0x03];
     bits[1] = alloc::vec![0; KEY_WAKEUP as usize / 8 + 1];

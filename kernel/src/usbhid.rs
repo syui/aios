@@ -116,7 +116,7 @@ pub struct Report {
     /// report の ID を使うか (使うなら report のはじめの 1 バイト)
     ids: bool,
     /// 種類ごとのビット (evdev の EVIOCGBIT): 種類 0 はどの種類があるか
-    pub bits: [Vec<u8>; 0x20],
+    pub bits: crate::input::Bits,
     /// 絶対の軸 (番号、min、max)
     pub abs: Vec<(u16, i32, i32)>,
     /// 縦と横のホイールの 120 にたりないぶん (Linux の wheel_accumulated)
