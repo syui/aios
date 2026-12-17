@@ -8,6 +8,8 @@
 #   - $mod を押しながら、左ボタンのドラッグで動き、右ボタンのドラッグで大きさが変わる (窓にはボタンが届かない)
 #   - 全画面にして、もどすと、もとの場所と大きさ。タイルに戻して、また浮かせられる
 #   - 題の帯をつかんで動かせる。右の端の赤いボタンを押して、その上で離すと閉じる (外で離せば閉じない)。窓の角は丸い
+#   - その左の緑のボタンで、並べるのと浮かせるのを切りかえる
+#   - 窓の中で押したまま外へ出ても、離すまで動きはその窓に届く
 import importlib.util, os, re, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -158,6 +160,34 @@ def steps(q):
     grab(e[0] + e[2] + 1 - 18, e[1] - 15, 0, 0)
     time.sleep(0.5)
     check('  a click closes the window', log('z')[-1] == 'close' and box(z) is None and box(A) == d, (e, box(A), log('z')[-3:]))
+
+    # 左の緑のボタン: 並べる、浮かせる
+    m = len(buttons('a'))
+    green = (d[0] + d[2] + 1 - 40, d[1] - 15)
+    check('  a green button beside it', shot()[2][(green[1] * w + green[0]) * 3:][:3] == bytes((0x28, 0xc8, 0x40)), green)
+    q.move(-2 * sw, -2 * sh)
+    q.move(*green)
+    time.sleep(0.3)
+    px = shot()[2]
+    dark = lambda x, y: sum(sum(px[((y + j) * w + x + i) * 3:][:3]) < 200 for i in range(-3, 4) for j in range(-3, 4))
+    check('  the pointer on it: a mark on both', dark(*green) > 5 and dark(*close) > 5, (dark(*green), dark(*close)))
+    grab(*green, 0, 100)
+    check('  let go elsewhere: nothing', box(A) == d, box(A))
+    grab(*green, 0, 0)
+    t = box(A)
+    check('  a click tiles the window', t and t[2] > sw * 0.95 and t[3] > sh * 0.9 and box(B) is not None, t)
+    vm('shot', wall.OUT + '/tiled.ppm')
+    grab(t[0] + t[2] + 1 - 40, t[1] - 15, 0, 0)
+    f = box(A)
+    check('  another floats it again', f and f[2:] == (t[2] * 3 // 4, t[3] * 3 // 4), (t, f))
+    check('  the window does not get these', buttons('a')[m:] == [], buttons('a')[m:])
+
+    # 窓の中で押したまま外へ出ても、離すまでその窓へ (離してから leave)
+    n = len(log('a'))
+    grab(f[0] + 20, f[1] + 20, -10, -(f[1] + 10) // 10 * 10)
+    g = log('a')[n:]
+    up = g.index('button 0x110 0') if 'button 0x110 0' in g else 0
+    check('a button held: the window hears of it until it is let go outside', up and 'ptr leave' not in g[:up] and 'ptr leave' in g[up:] and any(re.match(r'motion \d+(\.\d+)? -', l) for l in g[:up]), g[-8:])
 
     q.tap('alt', 'shift', 'spc')
     time.sleep(0.5)

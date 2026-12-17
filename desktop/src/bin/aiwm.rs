@@ -59,11 +59,12 @@ const TITLE_H: i32 = 30;
 const TITLE_FONT: f32 = 13.0;
 const TITLE_BG: (u32, u32) = (0x222838, 0x171b26);
 const TITLE_A: u32 = 244;
-/// 閉じるボタン: 半径、帯の右の端からまんなかまで、色 (作業中の窓、ほかの窓)、印の色
-const CLOSE_R: i32 = 7;
-const CLOSE_X: i32 = 18;
-const CLOSE: (u32, u32) = (0xff5f57, 0x4a5164);
-const CLOSE_MARK: u32 = 0x5c0d09;
+/// 題の帯のボタン: 半径、帯の右の端からいちばん右のまんなかまで、ボタンどうしの間、題の字を置かない幅、ほかの窓での色
+const KNOB_R: i32 = 7;
+const KNOB_X: i32 = 18;
+const KNOB_STEP: i32 = 22;
+const KNOB_ROOM: i32 = KNOB_X + KNOB_STEP + KNOB_R + 10;
+const KNOB_OFF: u32 = 0x4a5164;
 /// 浮いた窓の影: 届くところ、下へのずれ、濃さ (作業中の窓、ほかの窓)
 const SHADOW: i32 = 32;
 const SHADOW_Y: i32 = 10;
@@ -706,9 +707,44 @@ fn inner(o: Rect) -> Rect {
     Rect { x: o.x + BORDER, y: o.y + TITLE_H + BORDER, w: (o.w - 2 * BORDER).max(1), h: (o.h - TITLE_H - 2 * BORDER).max(1) }
 }
 
-/// 外側が o の窓の、閉じるボタンの押せるところ
-fn close_rect(o: Rect) -> Rect {
-    Rect { x: o.x + o.w - CLOSE_X - 12, y: o.y + BORDER + TITLE_H / 2 - 12, w: 24, h: 24 }
+/// 題の帯の右のボタン (右から): 閉じる (赤)、浮かせるか並べる (緑)
+#[derive(Clone, Copy, PartialEq)]
+enum Knob {
+    Close,
+    Float,
+}
+
+const KNOBS: [Knob; 2] = [Knob::Close, Knob::Float];
+
+impl Knob {
+    /// 外側が o の窓の、押せるところ
+    fn rect(self, o: Rect) -> Rect {
+        Rect { x: o.x + o.w - KNOB_X - self as i32 * KNOB_STEP - KNOB_STEP / 2, y: o.y + BORDER + TITLE_H / 2 - 12, w: KNOB_STEP, h: 24 }
+    }
+
+    /// 色と、ポインタを乗せたときに出す印の色
+    fn color(self) -> (u32, u32) {
+        match self {
+            Knob::Close => (0xff5f57, 0x5c0d09),
+            Knob::Float => (0x28c840, 0x0a4d16),
+        }
+    }
+
+    /// 印の、まんなかから (u, v) のところの濃さ (0 から 1)。float: いま浮いている窓か
+    fn mark(self, float: bool, u: f32, v: f32) -> f32 {
+        // 左上が (x0, y0)、右下が (x1, y1) の四角
+        let bx = |x0: f32, y0: f32, x1: f32, y1: f32| ((u - x0).min(x1 - u).min(v - y0).min(y1 - v) + 0.5).clamp(0.0, 1.0);
+        match self {
+            // × : 2 本のななめの線
+            Knob::Close => {
+                let near = (u - v).abs().min((u + v).abs()) * std::f32::consts::FRAC_1_SQRT_2;
+                (1.2 - near).clamp(0.0, 1.0) * (3.9 - u.abs().max(v.abs())).clamp(0.0, 1.0)
+            }
+            // 押すとなる形: 浮いていれば、並んだ 2 つの窓。並んでいれば、重なった 2 つの窓
+            Knob::Float if float => bx(-4.0, -3.5, -0.5, 3.5).max(bx(0.5, -3.5, 4.0, 3.5)),
+            Knob::Float => bx(-1.5, -1.5, 4.0, 4.0).max(bx(-4.0, -4.0, 1.5, 1.5) - bx(-2.5, -2.5, 5.0, 5.0)),
+        }
+    }
 }
 
 /// 窓の、ポインタのあるところ
@@ -716,7 +752,7 @@ fn close_rect(o: Rect) -> Rect {
 enum Part {
     Body,
     Title,
-    Close,
+    Knob(Knob),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -871,6 +907,8 @@ struct Wm {
     ptr: (i32, i32),
     ptr_shown: bool,
     ptr_win: Option<Win>,
+    /// 窓 (ptr_win) に押したと送ったボタン。みな離すまで、外へ出ても動きと離したのはその窓へ (端まで引いて字を選ぶなど)
+    held: Vec<u16>,
     /// ポインタの下の窓が wl_pointer.set_cursor でカーソルを消している
     ptr_hidden: bool,
     /// タブレット (EV_ABS) の最後の場所
@@ -886,8 +924,8 @@ struct Wm {
     /// 押しっぱなしでくり返す操作 (浮いた窓の move と resize) の、キーと何番目の bindsym か
     again: Option<(u16, usize)>,
     /// ポインタが閉じるボタンの上にある窓と、閉じるボタンを押している窓 (その上で離したら閉じる)
-    over: Option<Win>,
-    pressed: Option<Win>,
+    over: Option<(Win, Knob)>,
+    pressed: Option<(Win, Knob)>,
     /// app_id → 画面に出すプログラムの名前
     names: HashMap<String, String>,
     abs_max: (i32, i32),
@@ -1005,6 +1043,7 @@ fn main() {
         ptr: (w / 2, h / 2),
         ptr_shown: false,
         ptr_win: None,
+        held: vec![],
         ptr_hidden: false,
         ptr_abs: (w / 2, h / 2),
         popups: vec![],
@@ -2926,6 +2965,30 @@ impl Wm {
         self.spaces.values().any(|s| s.floats.contains(&w))
     }
 
+    /// 浮いた窓は並べ、並んだ窓は浮かせる
+    fn toggle_float(&mut self, w: Win) {
+        let r = self.rect_of(w);
+        let ws = self.cur_ws();
+        if let Some(i) = ws.floats.iter().position(|x| *x == w) {
+            ws.floats.remove(i);
+            ws.wins.push(w);
+            self.float_at.remove(&(w.client, w.surface));
+            self.float_to.remove(&(w.client, w.surface));
+        } else if let Some(i) = ws.wins.iter().position(|x| *x == w) {
+            ws.wins.remove(i);
+            ws.floats.push(w);
+            if ws.fullscreen == Some(w) {
+                ws.fullscreen = None;
+            }
+            // 今の場所の少し内側に、縦も横も 3/4 で
+            if let Some(r) = r {
+                self.float_at.insert((w.client, w.surface), (r.x + r.w / 8, r.y + r.h / 8));
+                self.float_resize(w, r.w * 3 / 4, r.h * 3 / 4);
+            }
+        }
+        self.relayout();
+    }
+
     /// 動かしたり大きさを変えたりできる窓 (浮いていて、どの窓も全画面でない)
     fn is_loose(&self, w: Win) -> bool {
         self.spaces.get(&self.cur).is_some_and(|s| s.floats.contains(&w) && s.fullscreen.is_none())
@@ -3099,6 +3162,17 @@ impl Wm {
         let (x, y) = self.geom_origin(w.client, w.surface)?;
         let (gx, gy) = self.geom_off(w);
         Some((x - gx, y - gy))
+    }
+
+    /// ポインタの動きを送る窓と、その surface の左上。ボタンを押しているあいだは、押した窓
+    /// (押したまま、そこから開いた popup に入ったときはのぞく: メニューは引いて離してもえらべる)
+    fn pointed(&self) -> Option<(Win, (i32, i32))> {
+        let hit = self.target_at(self.ptr.0, self.ptr.1);
+        let held = self.ptr_win.filter(|_| !self.held.is_empty());
+        match held.and_then(|w| Some((w, self.surface_origin(w)?))) {
+            Some(h) if !hit.is_some_and(|(w, _)| w.client == h.0.client && self.popups.contains(&w)) => Some(h),
+            _ => hit,
+        }
     }
 
     /// (x, y) にあるもの: popup (上から) か窓と、その surface の左上
@@ -3728,27 +3802,9 @@ impl Wm {
                 self.relayout();
             }
             Action::FloatToggle => {
-                let Some(w) = self.focus else { return };
-                let r = self.rect_of(w);
-                let ws = self.cur_ws();
-                if let Some(i) = ws.floats.iter().position(|x| *x == w) {
-                    ws.floats.remove(i);
-                    ws.wins.push(w);
-                    self.float_at.remove(&(w.client, w.surface));
-                    self.float_to.remove(&(w.client, w.surface));
-                } else if let Some(i) = ws.wins.iter().position(|x| *x == w) {
-                    ws.wins.remove(i);
-                    ws.floats.push(w);
-                    if ws.fullscreen == Some(w) {
-                        ws.fullscreen = None;
-                    }
-                    // 今の場所の少し内側に、縦も横も 3/4 で
-                    if let Some(r) = r {
-                        self.float_at.insert((w.client, w.surface), (r.x + r.w / 8, r.y + r.h / 8));
-                        self.float_resize(w, r.w * 3 / 4, r.h * 3 / 4);
-                    }
+                if let Some(w) = self.focus {
+                    self.toggle_float(w);
                 }
-                self.relayout();
             }
             Action::Wallpaper => self.enter_wall(!self.inside),
             Action::Exit => self.quit = true,
@@ -3793,8 +3849,8 @@ impl Wm {
             if !self.framed(w) || !o.contains(x, y) {
                 return None;
             }
-            if close_rect(o).contains(x, y) {
-                return Some((w, r, Part::Close));
+            if let Some(k) = KNOBS.into_iter().find(|k| k.rect(o).contains(x, y)) {
+                return Some((w, r, Part::Knob(k)));
             }
             let tab = self.tab_rects(w, o).into_iter().find(|(_, t)| t.contains(x, y)).map_or(w, |(t, _)| t);
             Some((tab, r, Part::Title))
@@ -3826,16 +3882,17 @@ impl Wm {
             }
             return;
         }
-        let over = self.part_at(self.ptr.0, self.ptr.1).filter(|p| p.2 == Part::Close).map(|p| p.0);
+        let over = self.part_at(self.ptr.0, self.ptr.1).and_then(|p| if let Part::Knob(k) = p.2 { Some((p.0, k)) } else { None });
         if over != self.over {
-            for w in [over, self.over].into_iter().flatten() {
+            // 印は、どのボタンにも出る
+            for (w, k) in [over, self.over].into_iter().flatten().flat_map(|(w, _)| KNOBS.map(|k| (w, k))) {
                 if let Some(r) = self.rect_of(w) {
-                    self.mark_rect(close_rect(outer(r)));
+                    self.mark_rect(k.rect(outer(r)));
                 }
             }
             self.over = over;
         }
-        let hit = self.target_at(self.ptr.0, self.ptr.1);
+        let hit = self.pointed();
         let now = hit.map(|(w, _)| w);
         let serial = self.next_serial();
         if now != self.ptr_win {
@@ -3859,6 +3916,7 @@ impl Wm {
                 }
             }
             self.ptr_win = now;
+            self.held.clear();
             // 前の窓が消していたら出す (新しい窓は、消したければ enter のあとで set_cursor をたのむ)
             self.hide_cursor(false);
             self.constrain();
@@ -3904,9 +3962,16 @@ impl Wm {
             return;
         }
         if value == 0 && code == keys::BTN_LEFT
-            && let Some(w) = self.pressed.take().filter(|w| self.over == Some(*w))
+            && let Some((w, k)) = self.pressed.take().filter(|w| self.over == Some(*w))
         {
-            self.ask_close(w);
+            match k {
+                Knob::Close => self.ask_close(w),
+                // 窓が動くので、ポインタの下のものを見なおす
+                Knob::Float => {
+                    self.toggle_float(w);
+                    self.pointer_moved(self.ptr);
+                }
+            }
         }
         let fm = self.config.float_mod;
         if value == 1 && matches!(code, keys::BTN_LEFT | keys::BTN_RIGHT) && fm != 0 && self.mods.mask().0 & fm == fm {
@@ -3928,7 +3993,11 @@ impl Wm {
             self.eaten.remove(i);
             return;
         }
+        self.held.retain(|&k| k != code);
         if let Some(w) = self.ptr_win {
+            if value == 1 {
+                self.held.push(code);
+            }
             let serial = self.next_serial();
             if std::env::var_os("AIWM_DEBUG").is_some() {
                 eprintln!("aiwm: button {} {} -> client {} surface {} at {:?}", code, value, w.client, w.surface, self.ptr);
@@ -3939,6 +4008,10 @@ impl Wm {
                     c.frame(p);
                 }
             }
+        }
+        // 窓の外で離した: いま指しているものへ
+        if value == 0 && self.held.is_empty() && self.pointed().map(|h| h.0) != self.ptr_win {
+            self.pointer_moved(self.ptr);
         }
     }
 
@@ -3972,8 +4045,8 @@ impl Wm {
         let Some((w, r, part)) = self.part_at(x, y) else { return false };
         match part {
             Part::Body => {}
-            Part::Close if code == keys::BTN_LEFT => {
-                self.pressed = Some(w);
+            Part::Knob(k) if code == keys::BTN_LEFT => {
+                self.pressed = Some((w, k));
                 return true;
             }
             // 浮いた窓は、帯をつかんで動かす
@@ -4315,7 +4388,7 @@ impl Wm {
         }
     }
 
-    /// 題の帯: 名前と、右に閉じるボタン。タブ (layout tabbed) なら、窓の数に分けて
+    /// 題の帯: 名前と、右にボタン (KNOBS)。タブ (layout tabbed) なら、窓の数に分けて
     fn draw_title(&mut self, w: Win, o: Rect, on: bool) {
         let band = Rect { x: o.x, y: o.y, w: o.w, h: BORDER + TITLE_H };
         let c = self.fb_clip().and(band);
@@ -4325,7 +4398,6 @@ impl Wm {
         let tabs = self.tab_rects(w, o);
         self.glass(band, if on && tabs.is_empty() { TITLE_BG.0 } else { TITLE_BG.1 }, TITLE_A);
         let Some(t) = self.text.take() else { return };
-        let room = CLOSE_X + CLOSE_R + 10;
         let base = o.y + BORDER + TITLE_H / 2 + 5;
         let many = tabs.len() > 1;
         for (w, r) in if many { tabs } else { vec![(w, band)] } {
@@ -4333,23 +4405,22 @@ impl Wm {
             if many && self.rect_of(w).is_some() {
                 self.glass(r, if here { TITLE_BG.0 + 0x0a0c10 } else { TITLE_BG.0 }, 255);
             }
-            let side = if many { 8 } else { room };
+            let side = if many { 8 } else { KNOB_ROOM };
             let title = t.fit(&self.title_of(w), r.w - 2 * side, TITLE_FONT);
             let x = r.x + (r.w - t.width(&title, TITLE_FONT)) / 2;
             t.draw(&mut self.fb, &title, x, base, TITLE_FONT, if here { FG } else { DIM });
         }
-        let (over, b) = (self.over == Some(w), close_rect(o));
-        let (cx, cy) = (b.x + b.w / 2, b.y + b.h / 2);
-        let d = 2 * CLOSE_R;
-        text::round(&mut self.fb, (cx - CLOSE_R, cy - CLOSE_R, d, d), CLOSE_R, if on || over { CLOSE.0 } else { CLOSE.1 }, 255);
-        if over {
-            // × の印: 2 本のななめの線
-            for y in -CLOSE_R..CLOSE_R {
-                for x in -CLOSE_R..CLOSE_R {
-                    let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
-                    let near = ((u - v).abs().min((u + v).abs())) * std::f32::consts::FRAC_1_SQRT_2;
-                    let a = (1.2 - near).clamp(0.0, 1.0) * (3.9 - u.abs().max(v.abs())).clamp(0.0, 1.0);
-                    self.fb.blend(cx + x, cy + y, CLOSE_MARK, (a * 255.0) as u32);
+        // どれかに乗せたら、みなに色と印を出す (Mac と同じ)
+        let over = self.over.is_some_and(|h| h.0 == w);
+        let float = self.is_float(w);
+        for k in KNOBS {
+            let (b, (color, mark)) = (k.rect(o), k.color());
+            let (cx, cy, d) = (b.x + b.w / 2, b.y + b.h / 2, 2 * KNOB_R);
+            text::round(&mut self.fb, (cx - KNOB_R, cy - KNOB_R, d, d), KNOB_R, if on || over { color } else { KNOB_OFF }, 255);
+            for y in -KNOB_R..KNOB_R {
+                for x in (-KNOB_R..KNOB_R).filter(|_| over) {
+                    let a = k.mark(float, x as f32 + 0.5, y as f32 + 0.5).clamp(0.0, 1.0);
+                    self.fb.blend(cx + x, cy + y, mark, (a * 255.0) as u32);
                 }
             }
         }
@@ -4481,10 +4552,10 @@ impl Wm {
         self.text = Some(t);
     }
 
-    /// タブ (layout tabbed で、窓が 2 つ以上のとき): 窓 w の題の帯 (外側が o) を、閉じるボタンの左で分けたもの
+    /// タブ (layout tabbed で、窓が 2 つ以上のとき): 窓 w の題の帯 (外側が o) を、ボタンの左で分けたもの
     fn tab_rects(&self, w: Win, o: Rect) -> Vec<(Win, Rect)> {
         let Some(ws) = self.spaces.get(&self.cur).filter(|ws| ws.layout == Layout::Tabbed && ws.wins.len() > 1 && ws.wins.contains(&w)) else { return vec![] };
-        let (n, wide) = (ws.wins.len() as i32, o.w - CLOSE_X - CLOSE_R - 10);
+        let (n, wide) = (ws.wins.len() as i32, o.w - KNOB_ROOM);
         let at = |i: i32| o.x + wide * i / n;
         ws.wins.iter().zip(0..).map(|(w, i)| (*w, Rect { x: at(i), y: o.y, w: at(i + 1) - at(i) - 1, h: BORDER + TITLE_H })).collect()
     }
