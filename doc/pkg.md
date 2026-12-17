@@ -147,6 +147,8 @@ aarch64 とちがうところ:
   動かないので、aikernel が `nvidia-rm=版` を持ち、nvidia がそれと `nvidia-utils=版` に依存する (合わなければ ap が知らせる)。
   Arch の mesa のかわりに、小さな libgbm.so.1 だけを持つ (doc/arch-packages.md)。
   版を上げるのは、kernel/nvidia/build.sh、aikernel、nvidia、aipkg-x86_64.conf の日付を、いっしょに
+- `cef-shim`: airse の web の画面 (CEF) がリンクするだけで使わない 18 のライブラリ (glib2、nss、dbus など) のかわり。CEF の版が
+  変わったら `test/cef-shim.py list` で一覧 (names) を作りなおす。知らない関数が呼ばれたら stderr に名前が出る
 
 ```sh
 sudo ap -Syu aiwm nvidia     # 入れたら起こしなおす (GPU はカーネルが起動のときに起こす)

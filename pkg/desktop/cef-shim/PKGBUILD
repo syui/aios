@@ -1,0 +1,35 @@
+# cef-shim: aios (x86_64) で airse の web の画面 (CEF) を、Arch の glib2、nss、dbus、pango、cairo、at-spi2 などを入れずに動かす
+# CEF の libcef.so は、画面を持たない形では使わないライブラリも名ざしでリンクしている。その名前と関数だけを持つ、1 つの
+# 小さなライブラリ (shim.c) と、18 の名前のリンク。airse のパッケージが、libcef.so のとなりにこのリンクを置く
+# (libcef.so は RUNPATH=$ORIGIN なので、そこがさきに見つかる。ほかのプログラムは本物を使う)
+# CEF の版が変わったら: python3 test/cef-shim.py list LIBCEF LIBDIR > names
+pkgname=cef-shim
+pkgver=147.0.14
+pkgrel=1
+pkgdesc='Small stand-ins for the libraries that CEF (Chromium Embedded Framework) links but does not use without a window system'
+arch=('x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('glibc')
+source=('shim.c' 'names')
+sha256sums=('SKIP' 'SKIP')
+
+build() {
+  . "$startdir/../../c/zig.sh"
+  zig_env
+  # shim.c が自分で答えるもののほかは、みんな STUB
+  sed -n 's/^API \([^(]*\)(.*/\1/p' shim.c | sed 's/.*[ *]//' > mine
+  cut -d' ' -f3 names | grep -vxFf mine | sed 's/.*/STUB(&)/' > stubs.h
+  # 版のついた名前 (libdbus、libnss3 など) は、同じ版で出す
+  awk '$2 != "-" { v[$2] = v[$2] " " $3 ";" } END { for (k in v) print k " { global:" v[k] " };" }' names | sort > versions
+  zig cc -target x86_64-linux-gnu.2.28 -std=gnu11 -O2 -fPIC -shared -s -fvisibility=hidden -fno-sanitize=all -Wno-deprecated-non-prototype \
+    -I. -Wl,-z,defs -Wl,-soname,libcef-shim.so -Wl,--version-script=versions -o libcef-shim.so shim.c
+}
+
+package() {
+  install -Dm755 libcef-shim.so "$pkgdir/usr/lib/cef-shim/libcef-shim.so"
+  local l
+  for l in $(cut -d' ' -f1 names | sort -u); do
+    ln -s libcef-shim.so "$pkgdir/usr/lib/cef-shim/$l"
+  done
+}
