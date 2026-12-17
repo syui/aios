@@ -486,6 +486,9 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
         look();
         if let Some(r) = unsafe { core::ptr::read_volatile(&out) } {
             crate::smp::dev_wait(0, t0);
+            if sleep && input {
+                crate::smp::DISK_SLEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
             return r;
         }
         // 数えている途中で外した

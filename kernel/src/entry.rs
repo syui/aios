@@ -192,6 +192,21 @@ fn system_call(tf: &mut TrapFrame) {
     signal::deliver(tf, intr);
 }
 
+/// フォルトがディスクから読むなら、先に、眠って待って読んでおく (大きなロックを放して。Linux の filemap_fault が mmap_lock を
+/// 放して待ち、やりなおすのと同じ)。フォルトの中はページ表を変えている途中なので眠れず、読みおわるまで大きなロックを持ったまま
+/// になる: USB メモリの 1 回の読みが 200 ms かかって、そのあいだどの CPU もカーネルに入れず、音が途切れた。
+/// 読めなくても、書かれてやりなおしになっても、あとはフォルトが自分で読む
+fn fault_wait(addr: usize) {
+    for _ in 0..4 {
+        let Some((ino, foff)) = proc::current().pt().fault_reads(addr) else { return };
+        match proc::io_sleepable(|| ino.page_frame(foff, false)) {
+            Ok(Some(p)) => return crate::kalloc::put(p),
+            Err(e) if e == -crate::vfs::ERETRY => {}
+            _ => return,
+        }
+    }
+}
+
 /// ページがまだない / 共有している (コピーオンライト): 用意して、同じ命令からやりなおす。だめならシグナル
 /// (番号、si_code、番地)
 fn fault(tf: &mut TrapFrame, addr: u64, write: bool, exec: bool) -> Option<(i32, i32, u64)> {
@@ -205,6 +220,7 @@ fn fault(tf: &mut TrapFrame, addr: u64, write: bool, exec: bool) -> Option<(i32,
     if sampling && let Some(h) = proc::perf() {
         h.sw_event(2, tf, addr);
     }
+    fault_wait(addr as usize);
     let mut r = proc::current().pt().fault(addr as usize, write, exec);
     // 足りなければ自分のページもスワップへ追い出して、もう一度
     if matches!(r, Err(FaultErr::NoMem)) && crate::vm::reclaim(crate::vm::RECLAIM_BATCH, 0) > 0 {

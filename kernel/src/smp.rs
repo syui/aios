@@ -750,7 +750,7 @@ pub fn account(cause: Cause, ns: u64, slept: bool, now: u64) {
 /// 2 はスケジューラが次を選んでページ表を載せるまで (ロックを持ったまま)。3 は起こされてから走りだすまで (待ち時間)。
 /// 大きなロックを持ったまま待つものがどれだけあるかを /proc/bkl で見るため
 pub static DEV_WAIT: [(AtomicU64, AtomicU64); 4] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 4];
-/// ディスク (virtio-blk) を眠って待った読みの数。数えるのは装置 (Linux の vm_event の数と同じく、数は core に置く)
+/// ディスクを眠って待った読みの数。数えるのは装置 (Linux の vm_event の数と同じく、数は core に置く)
 pub static DISK_SLEPT: AtomicU64 = AtomicU64::new(0);
 /// AF_UNIX の大きなロックなしの read / write (unix.rs の fast_rw) の数: 書いた、読んだ、ふつうの道へ
 pub static UNIX_FAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];

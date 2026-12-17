@@ -3398,6 +3398,28 @@ impl PageTable {
 
     // ---- ページフォールト ----
 
+    /// va が、まだ写していないファイルのページで、キャッシュにもない (フォルトがディスクから読む) なら、その inode と位置
+    pub fn fault_reads(&mut self, va: usize) -> Option<(InodeRef, usize)> {
+        let page_va = pg_down(va);
+        if self.walk(page_va, false).is_some_and(|p| unsafe { *p } != 0) {
+            return None;
+        }
+        let (start, v) = self.find(va)?;
+        let Backing::File { ino, off, .. } = &v.back else { return None };
+        let foff = off + (page_va - start);
+        if !ino.page_cacheable() || foff % PGSIZE != 0 || PRIV.lock().pages.contains_key(&file_key(ino, foff)) {
+            return None;
+        }
+        match crate::proc::noio(|| ino.page_frame(foff, false)) {
+            Ok(Some(p)) => {
+                kalloc::put(p);
+                None
+            }
+            Ok(None) => None,
+            Err(e) => (e != -crate::vfs::ENODEV).then(|| (ino.clone(), foff)),
+        }
+    }
+
     /// ユーザーが va で write / exec しようとして止まった
     pub fn fault(&mut self, va: usize, write: bool, exec: bool) -> Result<(), FaultErr> {
         crate::debug::trace_fault(va, write);
