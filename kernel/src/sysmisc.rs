@@ -1,5 +1,5 @@
 // misc の装置の /sys (Linux の drivers/char/misc.c の misc_register: major 10 の装置を class misc に): aios にある
-// misc の装置 (fuse、hw_random、loop-control) を /sys/devices/virtual/misc/NAME に置き、/sys/class/misc と
+// misc の装置 (fuse、hw_random、loop-control、uhid) を /sys/devices/virtual/misc/NAME に置き、/sys/class/misc と
 // /sys/dev/char の 10:N からリンクする。sysfs.rs は Node::Misc で入口と親だけをつなぎ、中はここが決める (systty.rs と
 // 同じ形)
 //
@@ -16,10 +16,11 @@ use alloc::vec::Vec;
 const EACCES: i64 = 13;
 
 /// misc の装置 (名前、minor、/dev の名前)
-const MISC: [(&str, u32, &str); 3] = [
+const MISC: [(&str, u32, &str); 4] = [
     ("fuse", 229, "fuse"),
     ("hw_random", crate::hwrng::MINOR, "hwrng"),
     ("loop-control", 237, "loop-control"),
+    ("uhid", crate::uhid::MINOR, "uhid"),
 ];
 const HWRNG: u8 = 1;
 /// 装置のファイル (名前、mode。rng_ は hw_random だけ)

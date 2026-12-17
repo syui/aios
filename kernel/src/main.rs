@@ -21,6 +21,7 @@ mod oom;
 mod bcm2835_rng;
 #[macro_use]
 mod uart;
+mod uhid;
 mod fbcon;
 mod arch;
 mod acpi;
@@ -93,6 +94,7 @@ mod nvdrm;
 mod nvidia;
 mod pci;
 mod pidfd;
+mod playstation;
 mod posix_timers;
 mod proc;
 mod sd;
@@ -327,6 +329,8 @@ pub extern "C" fn kmain() -> ! {
     loopdev::init();
     // /dev/hwrng (hw_random: 乱数の装置のドライバは、それより前に hwrng.rs に置いている)
     hwrng::init();
+    // /dev/uhid (Bluetooth の装置)
+    uhid::init();
     vm::register_sleepy_sync(fuse::sync_fs);
     syscall::register_cgroup_fd(cgroup::into_cgroup);
     // fork とスレッドを作る前に pids.max を (cgroup v2 の pids controller)

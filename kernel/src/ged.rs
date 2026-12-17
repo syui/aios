@@ -78,7 +78,7 @@ fn button_add(n: usize) {
     for k in [KEY_POWER, KEY_WAKEUP] {
         bits[1][k as usize / 8] |= 1 << (k % 8);
     }
-    let caps = crate::input::Caps { id: [BUS_HOST, 0, 1, 0], bits, abs: Vec::new() };
+    let caps = crate::input::Caps { id: [BUS_HOST, 0, 1, 0], bits, ..Default::default() };
     let Some(inp) = crate::input::add("Power Button".into(), caps) else { return };
     BUTTONS.get().push((n, inp));
     if n == FIXED {

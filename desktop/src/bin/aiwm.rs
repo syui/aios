@@ -1271,7 +1271,7 @@ impl Wm {
                 }
             }
             for (i, _) in in_fds.iter().enumerate() {
-                if pfds[1 + ids.len() + i].revents & libc::POLLIN != 0 {
+                if pfds[1 + ids.len() + i].revents != 0 {
                     for e in self.inputs.read(i) {
                         self.input(e);
                     }

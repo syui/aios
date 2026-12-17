@@ -987,7 +987,7 @@ fn enumerate(hc: &mut Hc, at: At) -> Result<(), &'static str> {
             continue;
         }
         let buf = crate::kalloc::alloc().ok_or("no memory")?;
-        let caps = crate::input::Caps { id: [3, vendor, product, bcd], bits: report.bits.clone(), abs: report.abs.clone() };
+        let caps = crate::input::Caps { id: [3, vendor, product, bcd], bits: report.bits.clone(), abs: report.abs.clone(), ..Default::default() };
         let Some(input) = crate::input::add(name.clone(), caps) else { break };
         hc.devs[d].hids.push(Hid { dci, ring, buf, mps, input, report });
         let num = HID_NUM.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1898,7 +1898,7 @@ impl Bus {
 }
 
 static BUSES: Bkl<Vec<Bus>> = Bkl::new(Vec::new());
-static HID_NUM: AtomicU32 = AtomicU32::new(0);
+pub static HID_NUM: AtomicU32 = AtomicU32::new(0);
 
 /// USB のバス (modprobe usbhid で起こしたあと。xHCI がなければ空)
 pub fn buses() -> &'static [Bus] {

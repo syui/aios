@@ -84,6 +84,7 @@ pub fn remove_dev(path: &str, blk: bool, ma: u32, mi: u32) {
         && old.meta().mode & S_IFMT == ty
     {
         let _ = d.unlink(name, false);
+        crate::vfs::notify::entry(&d, name, &old, crate::vfs::notify::IN_DELETE);
     }
 }
 
@@ -116,7 +117,10 @@ fn make_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
         }
         let _ = d.unlink(name, false);
     }
-    let _ = d.create(name, mode, if blk { NewNode::Blk(ma, mi) } else { NewNode::Dev(ma, mi) });
+    if let Ok(new) = d.create(name, mode, if blk { NewNode::Blk(ma, mi) } else { NewNode::Dev(ma, mi) }) {
+        // あとからつないだ装置を待つ人に (Linux の devtmpfs は vfs_mknod なので、inotify にも出る)
+        crate::vfs::notify::entry(&d, name, &new, crate::vfs::notify::IN_CREATE);
+    }
 }
 
 fn setup_dirs() {

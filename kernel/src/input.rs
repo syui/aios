@@ -2,7 +2,7 @@
 //   /dev/input/eventN (char 13, 64 + N)。読むと struct input_event (24 バイト) が並ぶ
 //   ioctl: EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGPHYS, EVIOCGUNIQ, EVIOCGPROP, EVIOCGBIT, EVIOCGKEY, EVIOCGLED,
 //   EVIOCGSND, EVIOCGSW, EVIOCGABS, EVIOCSABS, EVIOCGREP, EVIOCSREP, EVIOCGEFFECTS, EVIOCGMTSLOTS, EVIOCGRAB,
-//   EVIOCREVOKE, EVIOCGMASK, EVIOCSMASK, EVIOCSCLOCKID
+//   EVIOCREVOKE, EVIOCGMASK, EVIOCSMASK, EVIOCSCLOCKID, EVIOCSFF, EVIOCRMFF
 // virtio の装置は 8 バイトのイベント (type, code, value) を eventq に書いてくる。割り込みで受けて、Linux の
 // input_event と同じく、変わらないキーや 0 の REL を捨て (input_get_disposition)、SYN_REPORT までをまとめて開いた
 // fd ごとの輪に入れ (evdev_events: 輪は Linux の evdev_client。どの fd も同じものを読み、EVIOCGRAB した fd が
@@ -12,7 +12,9 @@
 // Linux の evdev_disconnect。開いている fd は ENODEV、poll は POLLHUP | POLLERR)。inputN の N は足した順の通し番号
 // (Linux の input_no)、eventN の N は空いているいちばん小さい番号 (Linux の input_get_new_minor)。EV_REP のある
 // 装置は、押したキーを REP_DELAY のあと REP_PERIOD ごとに value 2 でくり返す (Linux の input_enable_softrepeat と
-// input_repeat_key)
+// input_repeat_key)。EV_FF のある装置 (ゲームのコントローラー) の震え (ff.rs はなく、ここの Ff) は Linux の
+// ff-core.c と ff-memless.c: EVIOCSFF で 16 こまで置き、EV_FF を書くと鳴らし (長さと遅れとくり返しはタイマーで)、重なった
+// ものは足して、強さが変わったら装置の hook へ
 use crate::cell::Bkl;
 use crate::memlayout::{v2p, PGSIZE};
 use crate::proc;
@@ -43,7 +45,16 @@ enum Src {
     Usb(Caps),
 }
 
+/// 装置の持ち主に知らせること
+pub enum Ask {
+    /// はじめて開いた、みな閉じた (Linux の input_dev の open と close)
+    Open(bool),
+    /// 震えの強いほうと弱いほう (Linux の ff_rumble_effect の 2 つ)
+    Rumble(u16, u16),
+}
+
 /// virtio でない装置の能力 (Linux の input_dev の id と evbit、keybit などと absinfo)
+#[derive(Default)]
 pub struct Caps {
     /// bustype, vendor, product, version
     pub id: [u16; 4],
@@ -51,6 +62,48 @@ pub struct Caps {
     pub bits: [Vec<u8>; 0x20],
     /// 絶対の軸 (番号、min、max)
     pub abs: Vec<(u16, i32, i32)>,
+    /// phys と uniq (バスの装置のないもの: uhid。ほかは sysfs.rs がバスの装置から)
+    pub strs: Option<(String, String)>,
+    /// 軸のはじめの値 (スティックの真ん中)
+    pub rest: Vec<(u16, i32)>,
+    /// 持ち主に知らせる (印と、知らせること)
+    pub hook: Option<(fn(usize, Ask), usize)>,
+}
+
+/// 置いてある震え (Linux の ff_effect と ml_effect_state)
+#[derive(Clone, Copy)]
+struct Fx {
+    /// 置いた fd (Client の id)
+    owner: usize,
+    typ: u16,
+    strong: u32,
+    weak: u32,
+    /// 長さ (0 は止めるまで) と遅れ (ms)
+    length: u64,
+    delay: u64,
+    /// のこりの回数 (0 は鳴らしていない) と、鳴らす時刻と止める時刻 (起動からの ns)
+    count: i32,
+    play_at: u64,
+    stop_at: u64,
+}
+
+impl Fx {
+    fn start(&mut self, at: u64) {
+        self.play_at = at + self.delay * 1_000_000;
+        self.stop_at = self.play_at + self.length * 1_000_000;
+    }
+}
+
+const FF_EFFECTS: usize = 16;
+const FF_RUMBLE: u16 = 0x50;
+const FF_PERIODIC: u16 = 0x51;
+const FF_GAIN: u16 = 0x60;
+
+/// 装置の震え (Linux の ff_device と ml_device)
+struct Ff {
+    fx: [Option<Fx>; FF_EFFECTS],
+    gain: u32,
+    last: (u16, u16),
 }
 
 pub struct Input {
@@ -87,6 +140,7 @@ pub struct Input {
     ev: usize,
     /// 外した (USB の装置を抜いた)
     gone: bool,
+    ff: Option<Ff>,
 }
 
 /// 開いた fd ごとのイベントの輪 (Linux の evdev_client)。大きさは 2 の冪で、head == tail になったら (あふれ) 読まれて
@@ -311,6 +365,96 @@ fn dispose(d: &mut Input, t: u16, c: u16, v: i32) -> bool {
     true
 }
 
+/// 鳴っている震えを足しあわせて、変わったら装置へ (Linux の ml_play_effects)。つぎに見る時刻 (なければ u64::MAX)
+fn ff_play(d: &mut Input, now: u64) -> u64 {
+    let (Some(f), Src::Usb(c)) = (&mut d.ff, &d.src) else { return u64::MAX };
+    let (mut next, mut strong, mut weak) = (u64::MAX, 0, 0);
+    for x in f.fx.iter_mut().flatten().filter(|x| x.count > 0) {
+        if x.length != 0 && x.stop_at <= now {
+            x.count -= 1;
+            x.start(now);
+            if x.count <= 0 {
+                continue;
+            }
+        }
+        if x.play_at > now {
+            next = next.min(x.play_at);
+            continue;
+        }
+        if x.length != 0 {
+            next = next.min(x.stop_at);
+        }
+        strong += x.strong * f.gain / 0xffff;
+        weak += x.weak * f.gain / 0xffff;
+    }
+    let v = (strong.min(0xffff) as u16, weak.min(0xffff) as u16);
+    if v != f.last {
+        f.last = v;
+        if let Some((h, k)) = c.hook {
+            h(k, Ask::Rumble(v.0, v.1));
+        }
+    }
+    next
+}
+
+/// 震えを見なおして、つぎの時刻をタイマーに
+fn ff_update(d: &mut Input) {
+    let next = ff_play(d, crate::timer::uptime_ns());
+    if next != u64::MAX {
+        crate::timer::hr_at(repeat_tick, next, false);
+    }
+}
+
+/// EV_FF のイベント (Linux の input_ff_event: FF_GAIN は強さ、ほかは置いたものを value 回鳴らすか、0 で止める)
+fn ff_event(d: &mut Input, code: u16, v: i32) {
+    let Some(f) = &mut d.ff else { return };
+    if code == FF_GAIN {
+        if !(0..=0xffff).contains(&v) {
+            return;
+        }
+        f.gain = v as u32;
+    } else {
+        let Some(Some(x)) = f.fx.get_mut(code as usize) else { return };
+        x.count = v.max(0);
+        x.start(crate::timer::uptime_ns());
+    }
+    ff_update(d);
+}
+
+/// EVIOCSFF (Linux の input_ff_upload): struct ff_effect を置き、番号を返す
+fn ff_upload(d: &mut Input, id: usize, b: &[u8; 48]) -> Result<i16, i64> {
+    let has = |t: u16| bit(&d.cbits[0x15], t as usize);
+    let u = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let (typ, n) = (u(0), u(2) as i16);
+    if !(FF_RUMBLE..=0x57).contains(&typ) || !has(typ) || (typ == FF_PERIODIC && (!(0x58..=0x5d).contains(&u(16)) || !has(u(16)))) {
+        return Err(-22);
+    }
+    let (strong, weak) = match typ {
+        FF_RUMBLE => (u(16) as u32, u(18) as u32),
+        // 波は 2 つとも同じ強さで (Linux の ml_combine_effects: 0x7fff を 0xffff に。envelope はまだ)
+        _ => [(u(20) as i16).unsigned_abs() as u32 * 2; 2].into(),
+    };
+    let Some(f) = &mut d.ff else { return Err(-38) };
+    let n = match n {
+        -1 => f.fx.iter().position(|x| x.is_none()).ok_or(-ENOSPC)?,
+        n => {
+            let old = f.fx.get(n as usize).ok_or(-22i64)?.ok_or(-13i64)?;
+            if old.owner != id {
+                return Err(-13);
+            }
+            if old.typ != typ {
+                return Err(-22);
+            }
+            n as usize
+        }
+    };
+    let mut x = Fx { owner: id, typ, strong, weak, length: u(10) as u64, delay: u(12) as u64, count: f.fx[n].map_or(0, |o| o.count), play_at: 0, stop_at: 0 };
+    x.start(crate::timer::uptime_ns());
+    f.fx[n] = Some(x);
+    ff_update(d);
+    Ok(n as i16)
+}
+
 /// キーのくり返しの時刻が来た (timer の hr_hook: Linux の input_repeat_key。まだ押していれば value 2 と、value 1 の
 /// SYN_REPORT)。つぎの時刻 (なければ 0)
 fn repeat_tick() -> u64 {
@@ -318,6 +462,9 @@ fn repeat_tick() -> u64 {
     let mut next = u64::MAX;
     for n in 0..devs().len() {
         let d = &mut devs()[n];
+        if !d.gone {
+            next = next.min(ff_play(d, now));
+        }
         let Some((code, at)) = d.repeat else { continue };
         if at > now {
             next = next.min(at);
@@ -433,16 +580,44 @@ fn defuzz(v: i32, old: i32, fuzz: i32) -> i32 {
 /// 装置 n のイベントを 1 つ (Linux の input_handle_event: 渡すものなら列へ)。起こしたら true
 fn event(n: usize, t: u16, c: u16, v: i32) -> bool {
     let d = &mut devs()[n];
+    if t == 0x15 && d.ff.is_some() {
+        ff_event(d, c, v);
+        return false;
+    }
     disposition(d, t, c, v) && dispose(d, t, c, v)
+}
+
+/// 装置 n のイベントを、変わらないものは捨てて入れ、SYN_REPORT で閉じる (Linux の input_event と input_sync)
+pub fn inject(n: usize, evs: &[(u16, u16, i32)]) {
+    if !live(n).is_ok_and(|d| !d.inhibited) {
+        return;
+    }
+    let mut woke = false;
+    for &(t, c, v) in evs.iter().chain([(0, 0, 0)].iter()) {
+        woke |= event(n, t, c, v);
+    }
+    if woke {
+        wake(n);
+    }
+}
+
+/// 持ち主に、開いたか閉じたかを知らせる。画面のコンソール (kbd) も、キーのある装置をいつも開いている
+/// (Linux の kbd_match と input_open_device)
+fn ask_open(d: &Input, on: bool) {
+    let kbd = d.cbits[1].iter().take(0x100 / 8).any(|&b| b != 0);
+    if let Src::Usb(Caps { hook: Some((h, k)), .. }) = &d.src
+        && !kbd
+    {
+        h(*k, Ask::Open(on));
+    }
 }
 
 /// /dev/input/eventN を置く (Linux の evdev_connect: devtmpfs のノードと、それを開くもの)
 fn register(mut d: Input) -> Option<usize> {
+    // 番号がみな出ていたら、外してだれも開いていないものの番号を使いまわす
     let n = devs().len();
+    let n = if n < SLOTS { n } else { devs().iter().position(|o| o.gone && o.clients.is_empty())? };
     let ev = (0..MAX).find(|&m| !devs().iter().any(|o| !o.gone && o.ev == m))?;
-    if n >= SLOTS {
-        return None;
-    }
     d.ev = ev;
     if !REPEAT_HOOK.swap(true, Ordering::Relaxed) {
         crate::timer::hr_hook(repeat_tick);
@@ -455,7 +630,11 @@ fn register(mut d: Input) -> Option<usize> {
         let n = devs().iter().position(|d| !d.gone && d.ev == m)?;
         Some(Ok(crate::file::Kind::Ops(alloc::rc::Rc::new(InputFile { n, id: open(n) }))))
     });
-    devs().push(d);
+    if n < devs().len() {
+        devs()[n] = d;
+    } else {
+        devs().push(d);
+    }
     Some(n)
 }
 
@@ -463,6 +642,9 @@ fn register(mut d: Input) -> Option<usize> {
 /// 開いている fd はこのあと ENODEV)
 pub fn remove(n: usize) {
     let Ok(d) = live(n) else { return };
+    if !d.clients.is_empty() {
+        ask_open(d, false);
+    }
     d.gone = true;
     let ev = d.ev;
     crate::fs::remove_dev(&alloc::format!("input/event{}", ev), false, 13, 64 + ev as u32);
@@ -490,6 +672,7 @@ fn new(src: Src, name: String) -> Input {
         inhibited: false,
         ev: 0,
         gone: false,
+        ff: None,
     };
     d.cbits = (0..0x20).map(|t| probe_bits(&d, t)).collect();
     d.abs = match &d.src {
@@ -502,6 +685,14 @@ fn new(src: Src, name: String) -> Input {
             .collect(),
         Src::Usb(c) => c.abs.iter().map(|&(a, min, max)| (a, [min, max, 0, 0, 0])).collect(),
     };
+    if let Src::Usb(c) = &d.src {
+        for &(a, v) in &c.rest {
+            d.absv[a as usize & 63] = v;
+        }
+    }
+    if bit(&d.cbits[0], 0x15) {
+        d.ff = Some(Ff { fx: [None; FF_EFFECTS], gain: 0xffff, last: (0, 0) });
+    }
     d.hint = estimate(&d);
     // Linux の input_register_device: EV_REP があって REP_DELAY と REP_PERIOD がなければ、ソフトのくり返し
     // (250 ms、33 ms)
@@ -541,6 +732,9 @@ fn open(n: usize) -> usize {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let size = (d.hint * 8).max(64).next_power_of_two();
     d.clients.push(Client { id, buf: alloc::vec![[0; 24]; size], head: 0, tail: 0, packet: 0, clk: 0, revoked: false, masks: Default::default() });
+    if d.clients.len() == 1 {
+        ask_open(d, true);
+    }
     id
 }
 
@@ -661,9 +855,17 @@ pub fn sys(n: usize) -> Option<Sys> {
     let d = live(n).ok()?;
     let uniq = match &d.src {
         Src::Virtio { mmio, .. } => Some(String::from_utf8_lossy(&config(mmio, CFG_ID_SERIAL, 0)).trim_end_matches('\0').into()),
-        Src::Usb(_) => None,
+        Src::Usb(c) => c.strs.as_ref().map(|s| s.1.clone()),
     };
     Some(Sys { name: d.name.clone(), uniq, id: id_of(d), prop: props(d), bits: (0..0x20).map(|t| bits(d, t)).collect(), inhibited: d.inhibited })
+}
+
+/// バスの装置のないもの (uhid) の phys
+pub fn phys(n: usize) -> Option<&'static str> {
+    match &live(n).ok()?.src {
+        Src::Usb(Caps { strs: Some(s), .. }) => Some(&s.0),
+        _ => None,
+    }
 }
 
 /// 装置 n が virtio の装置なら、その virtioN の N
@@ -738,11 +940,7 @@ pub fn unbind(k: usize) -> Result<(), i64> {
     let n = (0..devs().len()).find(|&n| ev(n).is_some() && virtio_index(n) == Some(k)).ok_or(-ENODEV)?;
     remove(n);
     virtio::release(k);
-    let none = Src::Usb(Caps {
-        id: [0; 4],
-        bits: Default::default(),
-        abs: Vec::new(),
-    });
+    let none = Src::Usb(Caps::default());
     if let Src::Virtio { q, bufs, .. } = core::mem::replace(&mut devs()[n].src, none) {
         q.free();
         crate::kalloc::free(bufs);
@@ -846,6 +1044,19 @@ fn release(n: usize, id: usize) {
         if d.grab == Some(id) {
             d.grab = None;
         }
+        if d.gone {
+            return;
+        }
+        // 置いた震えを消す (Linux の input_ff_flush)
+        if let Some(f) = &mut d.ff {
+            for x in f.fx.iter_mut().filter(|x| x.is_some_and(|x| x.owner == id)) {
+                *x = None;
+            }
+            ff_update(d);
+        }
+        if d.clients.is_empty() {
+            ask_open(d, false);
+        }
     }
 }
 
@@ -869,6 +1080,8 @@ pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
     const GREP: u64 = 0x8008_4503;
     const SREP: u64 = 0x4008_4503;
     const GEFFECTS: u64 = 0x8004_4584;
+    const SFF: u64 = 0x4030_4580;
+    const RMFF: u64 = 0x4004_4581;
     const GMASK: u64 = 0x8010_4592;
     const SMASK: u64 = 0x4010_4593;
     let copy_in = |b: &mut [u8], at: usize| proc::current().pt().copy_in(b, at).ok_or(-EFAULT);
@@ -933,7 +1146,27 @@ pub fn ioctl(n: usize, id: usize, req: u64, arg: usize) -> Result<i64, i64> {
             }
             return Ok(0);
         }
-        GEFFECTS => return proc::current().pt().copy_out(arg, &0i32.to_le_bytes()).ok_or(-EFAULT).map(|_| 0),
+        // EVIOCSFF (struct ff_effect: 置いた番号を id に返す) と EVIOCRMFF (arg が番号。ひとの置いたものは EACCES)
+        SFF => {
+            if d.ff.is_none() {
+                return Err(-ENOSYS);
+            }
+            let mut b = [0u8; 48];
+            copy_in(&mut b, arg)?;
+            let k = ff_upload(d, id, &b)?;
+            return proc::current().pt().copy_out(arg + 2, &k.to_le_bytes()).ok_or(-EFAULT).map(|_| 0);
+        }
+        RMFF => {
+            let f = d.ff.as_mut().ok_or(-ENOSYS)?;
+            let x = f.fx.get_mut(arg as i32 as usize).ok_or(-EINVAL)?;
+            if x.is_none_or(|x| x.owner != id) {
+                return Err(-13);
+            }
+            *x = None;
+            ff_update(d);
+            return Ok(0);
+        }
+        GEFFECTS => return proc::current().pt().copy_out(arg, &if d.ff.is_some() { FF_EFFECTS as i32 } else { 0 }.to_le_bytes()).ok_or(-EFAULT).map(|_| 0),
         // struct input_mask: type, codes_size, codes_ptr。知らない種類は何もしない (codes_size が大きければ 0 で埋める)
         GMASK | SMASK => {
             let mut m = [0u8; 16];

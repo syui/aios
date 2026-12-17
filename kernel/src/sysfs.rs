@@ -294,6 +294,8 @@ enum Node {
     Tty(crate::systty::T),
     /// misc の装置 (/sys/class/misc、/sys/devices/virtual/misc、/sys/dev/char の 10:N: sysmisc.rs が中を決める)
     Misc(crate::sysmisc::T),
+    /// /sys/devices/virtual/input (uhid の入力の装置)
+    VirtualInput,
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
     Virtual,
     VirtualNet,
@@ -1008,7 +1010,12 @@ fn inp_plat(n: u8) -> Option<u8> {
 
 /// /sys に見せる入力の装置 (virtio-input と、USB の HID の装置の下のもの、ACPI の電源ボタン)
 fn inps() -> impl Iterator<Item = u8> {
-    (0..crate::input::count() as u8).filter(|&n| inp_virtio(n).is_some() || crate::sysusb::input_hid(n as usize).is_some() || inp_plat(n).is_some())
+    (0..crate::input::count() as u8).filter(|&n| inp_virtio(n).is_some() || crate::sysusb::input_hid(n as usize).is_some() || inp_plat(n).is_some() || inp_virt(n))
+}
+
+/// バスの装置のない入力の装置 (uhid.rs) か: /sys/devices/virtual/input の下
+fn inp_virt(n: u8) -> bool {
+    crate::input::phys(n as usize).is_some()
 }
 
 /// 入力の装置 n のディレクトリの道 (/sys から) と段の数: devices/.../virtioN/input/inputN か、USB の
@@ -1017,6 +1024,7 @@ fn inp_path(n: u8) -> Option<(String, usize)> {
     let (p, d) = match (crate::sysusb::input_hid(n as usize), inp_plat(n)) {
         (Some(h), _) => (h.path.clone(), h.path.split('/').count()),
         (None, Some(k)) => (format!("platform/{}", plat_dev(k)?.0), 2),
+        (None, None) if inp_virt(n) => ("virtual".into(), 1),
         (None, None) => virtio_path(inp_virtio(n)?)?,
     };
     Some((format!("devices/{}/input/input{}", p, n), d + 3))
@@ -1039,6 +1047,9 @@ pub fn input_strs(n: usize) -> (String, Option<String>) {
 /// 入力の装置の phys (virtio は virtioN/input0、USB の HID は HID の装置のもの: usb-PCI-PORT/inputI、電源ボタンは
 /// HID/button/input0: Linux の acpi_button_probe)
 fn inp_phys(n: u8) -> String {
+    if let Some(p) = crate::input::phys(n as usize) {
+        return p.into();
+    }
     if let Some(h) = crate::sysusb::input_hid(n as usize) {
         return h.phys;
     }
@@ -1160,6 +1171,7 @@ impl SysInode {
             Node::ClassBlock => 0x1a1,
             Node::DevBlock => 0x1a2,
             Node::Virtual => 0x1a3,
+            Node::VirtualInput => 0x1a9,
             Node::VirtualNet => 0x1a4,
             Node::VirtualBdi => 1 << 54,
             Node::ClassBdi => 1 << 54 | 1,
@@ -1295,7 +1307,7 @@ impl SysInode {
             Node::Root | Node::Block | Node::Disk | Node::Queue | Node::Part(_) | Node::Class | Node::ClassNet | Node::Net(_) | Node::NetStats(_) | Node::Devices | Node::System | Node::Cpu | Node::Vulns | Node::CpuN(_) | Node::Kernel | Node::Security | Node::Fs | Node::FsCgroup | Node::FsFuse | Node::FsFuseConns | Node::KernelCgroup | Node::Module | Node::ModAa | Node::ModAaParams | Node::Mod(_) | Node::Firmware | Node::Efi | Node::EfiVars | Node::Acpi | Node::AcpiTables | Node::AcpiSub(_) | Node::AcpiHotplug | Node::AcpiHp(_)
                 | Node::Dev | Node::DevChar | Node::Bus | Node::BusPlatform | Node::Platform | Node::VPlat(_) | Node::Virtio(_) | Node::PlatClass(_) | Node::Chr(_) | Node::ClassOf(_)
                 | Node::BusVirtio | Node::BusVirtioDevs | Node::BusVirtioDrivers | Node::VirtioDrv(_) | Node::BusPlatDevs | Node::BusPlatDrivers | Node::PlatDrv(_)
-                | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualNet | Node::VPlatInput(_)
+                | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualInput | Node::VirtualNet | Node::VPlatInput(_)
                 | Node::VirtualBdi | Node::Bdi(_) | Node::ClassBdi | Node::Iosched
                 | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput | Node::NvmeDir | Node::NvmeCtl | Node::NvmeDiag(_) | Node::ClassNvme | Node::PciNet
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciMsi(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
@@ -1332,6 +1344,7 @@ impl SysInode {
             Node::Inp(n) => match (crate::sysusb::input_dir(n as usize), inp_plat(n)) {
                 (Some(u), _) => Node::Usb(u),
                 (None, Some(k)) => Node::VPlatInput(k),
+                (None, None) if inp_virt(n) => Node::VirtualInput,
                 (None, None) => Node::VDir(inp_virtio(n).unwrap_or(0), 2),
             },
             Node::InpFile(n, _) | Node::InpLink(n, 0 | 1) | Node::InpSub(n, _) => Node::Inp(n),
@@ -1388,7 +1401,7 @@ impl SysInode {
                 crate::sysmisc::Up::DevChar => Node::DevChar,
             },
             Node::Virtual => Node::Devices,
-            Node::VirtualNet | Node::VirtualBdi => Node::Virtual,
+            Node::VirtualNet | Node::VirtualBdi | Node::VirtualInput => Node::Virtual,
             Node::Bdi(_) => Node::VirtualBdi,
             Node::BdiFile(d, _) | Node::BdiLink(d) => Node::Bdi(d),
             Node::ClassBdi => Node::Class,
@@ -1524,6 +1537,7 @@ impl SysInode {
             Node::InpLink(n, 0) => match (crate::sysusb::input_hid(n as usize), inp_plat(n)) {
                 (Some(h), _) => return Some(format!("../../../{}", h.name)),
                 (None, Some(k)) => return Some(format!("../../../{}", plat_dev(k)?.0)),
+                (None, None) if inp_virt(n) => return None,
                 (None, None) => return Some(format!("../../../virtio{}", inp_virtio(n)?)),
             },
             Node::InpLink(n, 1) => return Some(format!("{}class/input", up(inp_path(n)?.1))),
@@ -2378,7 +2392,7 @@ impl Inode for SysInode {
             Node::Inp(n) => match name {
                 "capabilities" => Node::InpSub(n, 0),
                 "id" => Node::InpSub(n, 1),
-                "device" => Node::InpLink(n, 0),
+                "device" if !inp_virt(n) => Node::InpLink(n, 0),
                 "subsystem" => Node::InpLink(n, 1),
                 _ if name == format!("event{}", inp_ev(n)) => Node::InpSub(n, 2),
                 _ => Node::InpFile(n, INP_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
@@ -2431,6 +2445,8 @@ impl Inode for SysInode {
             Node::Devices if name == "virtual" => Node::Virtual,
             Node::Virtual if name == "net" => Node::VirtualNet,
             Node::Virtual if name == "bdi" => Node::VirtualBdi,
+            Node::Virtual if name == "input" && inps().any(inp_virt) => Node::VirtualInput,
+            Node::VirtualInput => Node::Inp(inps().find(|&n| inp_virt(n) && name == format!("input{}", n)).ok_or(-ENOENT)?),
             Node::Virtual if name == "tty" => Node::Tty(crate::systty::T::Virt),
             Node::Virtual if name == "misc" => Node::Misc(crate::sysmisc::T::Virt),
             Node::Class if name == "bdi" => Node::ClassBdi,
@@ -2577,7 +2593,9 @@ impl Inode for SysInode {
                 add("capabilities".into(), Node::InpSub(n, 0));
                 add("id".into(), Node::InpSub(n, 1));
                 add(format!("event{}", inp_ev(n)), Node::InpSub(n, 2));
-                add("device".into(), Node::InpLink(n, 0));
+                if !inp_virt(n) {
+                    add("device".into(), Node::InpLink(n, 0));
+                }
                 add("subsystem".into(), Node::InpLink(n, 1));
             }
             Node::InpSub(n, 0) => {
@@ -2629,6 +2647,14 @@ impl Inode for SysInode {
                 add("net".into(), Node::VirtualNet);
                 add("tty".into(), Node::Tty(crate::systty::T::Virt));
                 add("misc".into(), Node::Misc(crate::sysmisc::T::Virt));
+                if inps().any(inp_virt) {
+                    add("input".into(), Node::VirtualInput);
+                }
+            }
+            Node::VirtualInput => {
+                for n in inps().filter(|&n| inp_virt(n)) {
+                    add(format!("input{}", n), Node::Inp(n));
+                }
             }
             Node::VirtualBdi => {
                 for (name, d) in bdis() {

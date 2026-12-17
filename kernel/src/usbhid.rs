@@ -3,10 +3,11 @@
 // (usage) を知り、Linux の hidinput_configure_usage と同じ決まりで evdev のできごと (キー、ボタン、相対と絶対の軸) に
 // あてる。report が来るたびに欄を切り出し、変わったものだけを input.rs へ (Linux の hidinput_hid_event と input の芯の
 // 決まり: キーは変わったときだけ、その前に MSC_SCAN、相対の軸は 0 でないときだけ、絶対の軸は変わったときだけ、ホイールは
-// 120 の細かさのものも)。あてるのは Keyboard (0x07)、Button (0x09)、Generic Desktop の X、Y、Z、Rx、Ry、Rz、Slider、
-// Dial、Wheel、出力の LED (0x08)
+// 120 の細かさのものも)。あてるのは Keyboard (0x07)、Button (0x09)、Consumer (0x0c: 音の大きさなどのキーと、AC Pan の
+// 横のホイール)、Generic Desktop の X、Y、Z、Rx、Ry、Rz、Slider、Dial、Wheel、出力の LED (0x08)。uhid.rs (Bluetooth の
+// 装置) もこれで読む
 //
-// まだ: Consumer (音の大きさなどのキー)、ジョイスティックとゲームパッドの決まり、デジタイザ (ペンとタッチ)、ハットスイッチ、
+// まだ: ジョイスティックとゲームパッドの決まり、デジタイザ (ペンとタッチ)、ハットスイッチ、
 // 出力の report (LED をつける)、キーのくり返し (EV_REP の soft repeat)
 use alloc::vec::Vec;
 
@@ -18,8 +19,10 @@ pub const EV_MSC: u16 = 0x04;
 pub const EV_LED: u16 = 0x11;
 pub const EV_REP: u16 = 0x14;
 const MSC_SCAN: u16 = 0x04;
+const REL_HWHEEL: u16 = 0x06;
 const REL_WHEEL: u16 = 0x08;
 const REL_WHEEL_HI_RES: u16 = 0x0b;
+const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const KEY_UNKNOWN: u16 = 240;
 const BTN_MISC: u16 = 0x100;
 const BTN_MOUSE: u16 = 0x110;
@@ -33,6 +36,7 @@ const PAGE_GD: u32 = 0x01;
 const PAGE_KEYBOARD: u32 = 0x07;
 const PAGE_LED: u32 = 0x08;
 const PAGE_BUTTON: u32 = 0x09;
+const PAGE_CONSUMER: u32 = 0x0c;
 const GD_POINTER: u32 = 0x0001_0001;
 const GD_MOUSE: u32 = 0x0001_0002;
 
@@ -40,6 +44,31 @@ const GD_MOUSE: u32 = 0x0001_0002;
 const MAIN_CONSTANT: u32 = 1 << 0;
 const MAIN_VARIABLE: u32 = 1 << 1;
 const MAIN_RELATIVE: u32 = 1 << 2;
+
+/// HID の usage (Consumer の page: 音の大きさ、再生 ...) から evdev のキーの番号 (Linux の hidinput_configure_usage の
+/// HID_UP_CONSUMER。番号の小さい順。ないものは KEY_UNKNOWN)
+#[rustfmt::skip]
+static HID_CONSUMER: [(u16, u16); 167] = [
+    (0x030, 116), (0x031, 408), (0x032, 142), (0x034, 142), (0x035, 228), (0x036, 256), (0x040, 139), (0x041, 353), (0x042, 103),
+    (0x043, 108), (0x044, 105), (0x045, 106), (0x046, 1), (0x047, 78), (0x048, 74), (0x060, 358), (0x061, 370), (0x063, 379),
+    (0x065, 212), (0x069, 398), (0x06a, 399), (0x06b, 401), (0x06c, 400), (0x06d, 375), (0x06f, 225), (0x070, 224), (0x072, 431),
+    (0x073, 592), (0x074, 593), (0x075, 244), (0x076, 587), (0x077, 588), (0x078, 589), (0x079, 230), (0x07a, 229), (0x07c, 228),
+    (0x082, 241), (0x083, 405), (0x084, 28), (0x088, 376), (0x089, 377), (0x08a, 150), (0x08b, 389), (0x08c, 169), (0x08d, 362),
+    (0x08e, 416), (0x08f, 417), (0x090, 396), (0x091, 383), (0x092, 379), (0x093, 386), (0x094, 174), (0x095, 138), (0x096, 384),
+    (0x097, 378), (0x098, 381), (0x09a, 366), (0x09c, 402), (0x09d, 403), (0x0a0, 380), (0x0b0, 207), (0x0b1, 119), (0x0b2, 167),
+    (0x0b3, 208), (0x0b4, 168), (0x0b5, 163), (0x0b6, 165), (0x0b7, 166), (0x0b8, 161), (0x0b9, 410), (0x0bc, 439), (0x0bf, 409),
+    (0x0cd, 164), (0x0cf, 582), (0x0d8, 586), (0x0d9, 585), (0x0e2, 113), (0x0e5, 209), (0x0e9, 115), (0x0ea, 114), (0x0f5, 409),
+    (0x181, 576), (0x182, 156), (0x183, 171), (0x184, 421), (0x185, 422), (0x186, 423), (0x187, 424), (0x188, 425), (0x189, 426),
+    (0x18a, 155), (0x18b, 427), (0x18c, 428), (0x18d, 429), (0x18e, 397), (0x18f, 577), (0x190, 578), (0x191, 219), (0x192, 140),
+    (0x193, 387), (0x194, 144), (0x196, 150), (0x199, 216), (0x19c, 433), (0x19e, 152), (0x19f, 579), (0x1a2, 580), (0x1a3, 407),
+    (0x1a4, 412), (0x1a6, 138), (0x1a7, 235), (0x1ab, 432), (0x1ae, 374), (0x1b1, 581), (0x1b4, 144), (0x1b6, 442), (0x1b7, 392),
+    (0x1b8, 393), (0x1bc, 430), (0x1bd, 358), (0x1cb, 583), (0x1cc, 596), (0x1cd, 597), (0x1ce, 598), (0x201, 181), (0x202, 134),
+    (0x203, 206), (0x204, 174), (0x207, 234), (0x208, 210), (0x209, 130), (0x21a, 131), (0x21b, 133), (0x21c, 137), (0x21d, 135),
+    (0x21f, 136), (0x221, 217), (0x222, 354), (0x223, 172), (0x224, 158), (0x225, 159), (0x226, 128), (0x227, 173), (0x22a, 156),
+    (0x22d, 418), (0x22e, 419), (0x22f, 420), (0x232, 372), (0x233, 177), (0x234, 178), (0x23d, 176), (0x25f, 223), (0x269, 110),
+    (0x26a, 111), (0x279, 182), (0x289, 232), (0x28b, 233), (0x28c, 231), (0x29d, 584), (0x29f, 120), (0x2a2, 204), (0x2c7, 608),
+    (0x2c8, 609), (0x2c9, 610), (0x2ca, 611), (0x2cb, 612), (0x2cc, 613),
+];
 
 /// HID の usage (Keyboard の page) から evdev のキーの番号 (Linux の hid-input.c の hid_keyboard。0 はなし)
 const UNK: u8 = KEY_UNKNOWN as u8;
@@ -90,8 +119,8 @@ pub struct Report {
     pub bits: [Vec<u8>; 0x20],
     /// 絶対の軸 (番号、min、max)
     pub abs: Vec<(u16, i32, i32)>,
-    /// ホイールの 120 にたりないぶん (Linux の wheel_accumulated)
-    wheel: i32,
+    /// 縦と横のホイールの 120 にたりないぶん (Linux の wheel_accumulated)
+    wheel: [i32; 2],
 }
 
 /// HID の short item の中身 (符号なし)
@@ -143,7 +172,7 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
     let mut colls: Vec<(u8, u32)> = Vec::new();
     // report の種類 (Input、Output) と ID ごとの次のビットの位置 (Linux の hid_report の size: 種類ごとに別)
     let mut next: Vec<(u8, u8, u32)> = Vec::new();
-    let mut r = Report { fields: Vec::new(), ids: false, bits: Default::default(), abs: Vec::new(), wheel: 0 };
+    let mut r = Report { fields: Vec::new(), ids: false, bits: Default::default(), abs: Vec::new(), wheel: [0; 2] };
     let mut leds: Vec<u32> = Vec::new();
     let mut i = 0;
     while i < desc.len() {
@@ -273,6 +302,35 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
     Some(r)
 }
 
+/// 番号 (Report ID) のある report の種類 (Linux の UHID_DEV_NUMBERED_*: FEATURE 1、OUTPUT 2、INPUT 4)
+pub fn numbered(desc: &[u8]) -> u8 {
+    let (mut i, mut id, mut flags) = (0, 0, 0);
+    let mut stack = Vec::new();
+    while i < desc.len() {
+        let b = desc[i];
+        let n = if b == 0xfe { 2 + *desc.get(i + 1).unwrap_or(&0) as usize } else { [0, 1, 2, 4][(b & 3) as usize] };
+        let d = desc.get(i + 1..i + 1 + n).unwrap_or(&[]);
+        match b & 0xfc {
+            0x84 => id = udata(d),
+            0xa4 => stack.push(id),
+            0xb4 => id = stack.pop().unwrap_or(id),
+            0xb0 if id != 0 => flags |= 1,
+            0x90 if id != 0 => flags |= 2,
+            0x80 if id != 0 => flags |= 4,
+            _ => {}
+        }
+        i += 1 + n;
+    }
+    flags
+}
+
+impl Report {
+    /// いちばん長い report のバイト数 (番号もふくむ)
+    pub fn bytes(&self) -> usize {
+        self.fields.iter().map(|f| (f.offset + f.size * f.count).div_ceil(8) as usize + 1).max().unwrap_or(0)
+    }
+}
+
 /// 1 つの usage を evdev のものにあてる (Linux の hidinput_configure_usage のうちのいくつか)。あてなければ (0, 0)
 fn configure(r: &mut Report, u: u32, flags: u32, app: u32, phys: u32, lmin: i32, lmax: i32) -> (u16, u16) {
     let id = u & 0xffff;
@@ -308,10 +366,20 @@ fn configure(r: &mut Report, u: u32, flags: u32, app: u32, phys: u32, lmin: i32,
             0x38 => (EV_ABS, 8, ABS_MAX),
             _ => return (0, 0),
         },
+        PAGE_CONSUMER => match id {
+            0 | 0xe0 => return (0, 0),
+            // AC Pan: 横のホイール
+            0x238 => {
+                set(&mut r.bits[EV_REL as usize], REL_HWHEEL);
+                (EV_REL, REL_HWHEEL_HI_RES, REL_MAX)
+            }
+            _ => (EV_KEY, HID_CONSUMER.binary_search_by_key(&id, |e| e.0 as u32).map_or(KEY_UNKNOWN, |i| HID_CONSUMER[i].1), KEY_MAX),
+        },
         _ => return (0, 0),
     };
-    if code > max || set(&mut r.bits[typ as usize], code) {
-        // 同じものが前にあった (Linux の HID_STAT_DUP_DETECTED)
+    // 同じものが前にあった (Linux の HID_STAT_DUP_DETECTED)。キーボードと Consumer のキーは、いくつあってもいい
+    // (map_key_clear)
+    if code > max || (set(&mut r.bits[typ as usize], code) && !matches!(u >> 16, PAGE_KEYBOARD | PAGE_CONSUMER)) {
         return (0, 0);
     }
     set(&mut r.bits[0], typ);
@@ -370,18 +438,19 @@ pub fn process(r: &mut Report, data: &[u8], keys: &mut Vec<u8>, absv: &mut [i32;
                 *b &= !(1 << (code % 8));
             }
         }
-        EV_REL if code == REL_WHEEL_HI_RES => {
+        EV_REL if matches!(code, REL_WHEEL_HI_RES | REL_HWHEEL_HI_RES) => {
             if v == 0 {
                 return;
             }
+            let (w, whole) = if code == REL_WHEEL_HI_RES { (&mut wheel[0], REL_WHEEL) } else { (&mut wheel[1], REL_HWHEEL) };
             let hi = v * 120;
-            wheel += hi;
-            let lo = wheel / 120;
-            wheel -= lo * 120;
+            *w += hi;
+            let lo = *w / 120;
+            *w -= lo * 120;
             if lo != 0 {
-                out.push((EV_REL, REL_WHEEL, lo));
+                out.push((EV_REL, whole, lo));
             }
-            out.push((EV_REL, REL_WHEEL_HI_RES, hi));
+            out.push((EV_REL, code, hi));
         }
         EV_REL => {
             if v != 0 {
