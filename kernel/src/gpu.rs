@@ -259,8 +259,14 @@ pub fn init() -> bool {
 
 fn probe_init() -> bool {
     let Some((mmio, feats)) = virtio::probe(DEVICE_GPU, F_VIRGL | F_EDID) else { return false };
-    let Some(q) = Queue::new(&mmio, 0, Queue::max(&mmio, 0).min(QUEUE_MAX)) else { return false };
-    let cq = Queue::new(&mmio, 1, Queue::max(&mmio, 1).min(16));
+    let Some(mut q) = Queue::new(&mmio, 0, Queue::max(&mmio, 0).min(QUEUE_MAX)) else { return false };
+    let mut cq = Queue::new(&mmio, 1, Queue::max(&mmio, 1).min(16));
+    // 答えは回って待つ (call、cursor)。割り込みを受けるものは置かないので、頼まない (x86_64 の MSI は止める口がなく、
+    // 「irq: unexpected」になる)
+    q.no_interrupt();
+    if let Some(c) = cq.as_mut() {
+        c.no_interrupt();
+    }
     virtio::ready(&mmio);
     let (Some(req), Some(resp), Some(creq)) = (kalloc::alloc(), kalloc::alloc(), kalloc::alloc()) else { return false };
     let vdev = virtio::index_of(mmio.base).unwrap_or(0);

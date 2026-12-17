@@ -893,6 +893,8 @@ fn sync6(n: &mut Net) {
     rx_mode(n);
 }
 
+// 大きな表をスタックで組みたてる: 呼ぶもの (kmain。スケジューラの下にずっと残る) に埋めこませない
+#[inline(never)]
 pub fn init() {
     let Some(nic) = crate::virtio_net::probe().or_else(crate::r8169::probe) else { return };
     let mac = EthernetAddress(nic.mac());

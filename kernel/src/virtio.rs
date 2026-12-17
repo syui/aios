@@ -423,6 +423,8 @@ pub struct Queue {
     event_idx: bool,
     /// 前に知らせたときの avail の番号 (EVENT_IDX)
     kicked: core::cell::Cell<u16>,
+    /// 割り込みを頼まない (no_interrupt)
+    polled: bool,
 }
 
 impl Queue {
@@ -468,7 +470,7 @@ impl Queue {
             }
         }
         let (desc, avail, used) = (d as *mut Desc, a as *mut u16, u as *mut u16);
-        Some(Queue { idx, notify_at, size, desc, avail, used, last_used: 0, event_idx: m.event_idx, kicked: core::cell::Cell::new(0) })
+        Some(Queue { idx, notify_at, size, desc, avail, used, last_used: 0, event_idx: m.event_idx, kicked: core::cell::Cell::new(0), polled: false })
     }
 
     /// 入れ物のページを返す (装置をリセットしたあとで: Linux の vring_del_virtqueue)
@@ -481,6 +483,17 @@ impl Queue {
     pub fn desc(&mut self, i: usize) -> &mut Desc {
         assert!(i < self.size);
         unsafe { &mut *self.desc.add(i) }
+    }
+
+    /// 使い終えても割り込まないように頼む (Linux の virtqueue_disable_cb): 答えを回って待つだけのキュー (gpu.rs)。
+    /// 目印なので、EVENT_IDX なら番号がひと回り (65536 回) するごとに 1 度は来る
+    pub fn no_interrupt(&mut self) {
+        self.polled = true;
+        unsafe {
+            write_volatile(self.avail, 1);
+            // used_event: いま使い終えた番号より 1 つうしろ (越えたものとみなされる)
+            write_volatile(self.avail.add(2 + self.size), self.last_used.wrapping_sub(1));
+        }
     }
 
     /// head の鎖をデバイスへ渡す (知らせるのは notify)
@@ -520,7 +533,7 @@ impl Queue {
         unsafe {
             let used_event = self.avail.add(2 + self.size);
             if read_volatile(self.used.add(1)) == self.last_used {
-                if !self.event_idx {
+                if !self.event_idx || self.polled {
                     return None;
                 }
                 write_volatile(used_event, self.last_used);
@@ -535,7 +548,7 @@ impl Queue {
             let id = read_volatile(elem);
             let len = read_volatile(elem.add(1));
             self.last_used = self.last_used.wrapping_add(1);
-            if self.event_idx {
+            if self.event_idx && !self.polled {
                 write_volatile(used_event, self.last_used);
             }
             Some((id as u16, len))
