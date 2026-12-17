@@ -495,6 +495,7 @@ NVIDIA の GPU (`aiwm: 1920x1080 (drm, flip, client buffers on a plane)`): CPU �
   plane から外れたら release の点を進める。`wp_presentation` は flip のできごとの時刻を返す
 - ほかの GPU の窓は CPU で写して重ねる (NVIDIA の block linear を、ふつうの行のならびにもどす)。GPU のメモリを CPU で読むのは
   遅く、1920x1080 で 15〜30 fps。`AIWM_COPY=1` なら plane を使わず、いつもこちら
+- `AIWM_SHADOW=1` なら、virtio-gpu でもこの映しかた (2 まいを flip) にする
 
 壁紙の層 (`for_window [app_id="..."] wallpaper enable`): その窓を、どのワークスペースでも、いちばん下に画面いっぱい
 (fullscreen の configure) で出す。キーもポインタも渡さない。`bindsym Space+Return wallpaper toggle` で中に入ると、その窓だけが
@@ -510,6 +511,29 @@ NVIDIA の GPU (`aiwm: 1920x1080 (drm, flip, client buffers on a plane)`): CPU �
   最初の configure のあとで言うので、先に並べると、大きさがすぐ変わってしまう (Unreal Engine のゲームは、はじめの数フレームで
   大きさが変わると GPU のエラーで止まる。Linux でも同じ)
 - たしかめ: `test/aiwm-wall.py --kernel .` (VM でキーボードとマウスを動かし、届いたものを desktop/examples/wlprobe が書く)
+
+### モニターが 2 枚以上のとき
+
+aiwm が起きたときにつながっているものは、全部映す (それぞれの PREFERRED のモードで、左から右へ。何枚あって、どう並べたかは
+`aiwm: output DP-1: 1920x1080 at 1920 0, 60 Hz` のように言う)。0 0 にあるものが主で、壁紙の窓はそこだけに出る。
+
+```
+output HDMI-A-1 position 1920 0         # 左の上のすみの場所。0 0 のものが主
+output DP-1 position 0 0 mode 1920x1080@144Hz
+output DP-2 disable
+```
+
+- ワークスペースはモニターごとに 1 つ見せる。はじめは 1 枚目が 1、2 枚目が 2。`workspace number 3` は、それがあるモニターに出て、
+  なければ作業中のモニターに新しくできる。バーの番号は、そのモニターのものだけ
+- 作業中のモニターは、最後に押したか、キーで移ったところ。新しい窓はそこに出る (ダイアログは親の窓のところ)。ほかのモニターのバーは、
+  名前と番号が暗い
+- `focus` と `move` の矢印は、端まで行くと、その向きのとなりのモニターへ。浮いた窓は、まんなかがこえたところで、そこの窓になる
+- 全画面も、壁紙の中に入るのも、そのモニターだけ。ゲームの中にいるまま、となりの窓を押して使えて、ゲームを押せば戻る
+- めくるのは crtc ごとにべつべつで、`wp_presentation` の時刻もそのモニターのもの。virtio-gpu では大きな 1 枚の絵を分けて映す
+- `wl_output` はモニターの数だけ (版 4 の名前つき)、窓にはどこにいるかの `wl_surface.enter` と `leave`
+- `output` の場所とモードがきくのは、aiwm が起きるとき (`reload` では変わらない)。あとからつないだモニターも、まだ見ない
+- たしかめ: `test/aiwm-outputs.py --kernel .` (`AIWM_SPLIT=1` は、virtio-gpu の 1 枚を左右に分けて、2 枚のようにあつかう) と、
+  config.rs の単体テスト。実機 (NVIDIA、HDMI と DisplayPort) では test/nvidia-kms.c の shot で 2 枚とも見た
 
 ### 見た目
 

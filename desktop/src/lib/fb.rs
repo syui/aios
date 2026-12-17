@@ -5,6 +5,7 @@
 //        そのとき窓の GPU のバッファを写さずに出せる (Layer)。描く絵の上の 8 ビットは不透明さで、0 のところに Layer が見える
 //        (ほかの装置は見ない)
 //   fbdev: FBIOPAN_DISPLAY と FBIO_DAMAGE。カーソルは使う人が絵に描く (hw_cursor() が false)
+use crate::config::Monitor;
 use crate::drm::{self, Area, Drm, Flipped, Layer};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -18,6 +19,15 @@ const FBIOPAN_DISPLAY: libc::c_int = 0x4606;
 /// 不透明 (上の 8 ビット)
 const OPAQUE: u32 = 0xff00_0000;
 
+/// モニター 1 枚: 名前 (sway の output と同じ) と、絵の中の左上と大きさ、1 秒にめくれる数の 1000 倍
+pub struct Screen {
+    pub name: String,
+    pub at: (i32, i32),
+    pub size: (i32, i32),
+    pub refresh: u32,
+}
+
+/// 描く絵。モニターが 2 枚以上なら、みんなが入る大きさ
 pub struct Fb {
     file: Rc<File>,
     mem: *mut u32,
@@ -28,14 +38,25 @@ pub struct Fb {
     pub stride: usize,
     /// blend が描くところ (x0, y0, x1, y1)。aiwm が変わったところだけ描くときに狭める
     pub clip: (i32, i32, i32, i32),
+    /// はじめのものが主
+    pub screens: Vec<Screen>,
     drm: Option<Drm>,
 }
 
 impl Fb {
-    pub fn open() -> io::Result<Fb> {
+    pub fn open(conf: &[Monitor]) -> io::Result<Fb> {
         if std::env::var_os("AIWM_FBDEV").is_none() {
-            match drm::open() {
-                Ok(fb) => return Ok(fb),
+            match drm::open(conf) {
+                Ok(mut fb) => {
+                    // AIWM_SPLIT=1: 1 枚を左右に分けて、モニター 2 枚のようにあつかう (ためすため。めくらない装置で)
+                    if std::env::var_os("AIWM_SPLIT").is_some() && fb.screens.len() == 1 && fb.flips().is_none() {
+                        let s = &mut fb.screens[0];
+                        s.size.0 /= 2;
+                        let right = Screen { name: "split".into(), at: (s.size.0, 0), ..*s };
+                        fb.screens.push(right);
+                    }
+                    return Ok(fb);
+                }
                 Err(e) if std::env::var_os("AIWM_DEBUG").is_some() => eprintln!("aiwm: /dev/dri/card0: {} (use /dev/fb0)", e),
                 Err(_) => {}
             }
@@ -63,12 +84,12 @@ impl Fb {
             return Err(io::Error::last_os_error());
         }
         let (width, height) = (var[0] as usize, var[1] as usize);
-        Ok(Fb { file: Rc::new(file), mem: mem as *mut u32, len, width, height, stride: line / 4, clip: (0, 0, width as i32, height as i32), drm: None })
+        Ok(Fb { file: Rc::new(file), mem: mem as *mut u32, len, width, height, stride: line / 4, clip: (0, 0, width as i32, height as i32), screens: vec![Screen { name: "fb0".into(), at: (0, 0), size: (width as i32, height as i32), refresh: 60_000 }], drm: None })
     }
 
     /// DRM で: mem (len バイト、1 行 stride 画素) に描く
-    pub fn with_drm(drm: Drm, mem: *mut u32, len: usize, (width, height): (usize, usize), stride: usize) -> Fb {
-        Fb { file: drm.file(), mem, len, width, height, stride, clip: (0, 0, width as i32, height as i32), drm: Some(drm) }
+    pub fn with_drm(drm: Drm, screens: Vec<Screen>, mem: *mut u32, len: usize, (width, height): (usize, usize), stride: usize) -> Fb {
+        Fb { file: drm.file(), mem, len, width, height, stride, clip: (0, 0, width as i32, height as i32), screens, drm: Some(drm) }
     }
 
     /// どの口で描いているか
@@ -79,11 +100,6 @@ impl Fb {
             Some(_) => "drm",
             None => "fbdev",
         }
-    }
-
-    /// 1 秒にめくれる数の 1000 倍
-    pub fn refresh(&self) -> u32 {
-        self.drm.as_ref().map_or(60_000, |d| d.refresh)
     }
 
     /// カーソルを画面の側 (DRM の cursor plane) で出せるか。false なら使う人が絵に描く
@@ -117,15 +133,15 @@ impl Fb {
         self.drm.as_ref().filter(|d| d.flips())
     }
 
-    /// めくる: 変わったところ dirty と、窓の GPU のバッファ layer と、カーソル
-    pub fn flip(&mut self, dirty: Option<Area>, layer: Option<Layer>) -> io::Result<()> {
+    /// モニター i をめくる: 変わったところ dirty と、窓の GPU のバッファ layer と、カーソル
+    pub fn flip(&mut self, i: usize, dirty: Option<Area>, layer: Option<Layer>) -> io::Result<()> {
         let px = unsafe { std::slice::from_raw_parts(self.mem, self.len / 4) };
-        self.drm.as_mut().map_or(Ok(()), |d| d.flip(px, dirty, layer))
+        self.drm.as_mut().map_or(Ok(()), |d| d.flip(i, px, dirty, layer))
     }
 
-    /// めくり終わったか (できごとの fd が読めるとき)
-    pub fn flipped(&mut self) -> Option<Flipped> {
-        self.drm.as_mut().and_then(|d| d.events())
+    /// めくり終わったモニター (できごとの fd が読めるとき)
+    pub fn flipped(&mut self) -> Vec<(usize, Flipped)> {
+        self.drm.as_mut().map(|d| d.events()).unwrap_or_default()
     }
 
     pub fn fd(&self) -> RawFd {

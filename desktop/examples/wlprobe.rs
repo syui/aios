@@ -54,6 +54,8 @@ fn main() {
     });
     let mut p = Probe { conn, next: 2, g: HashMap::new() };
     let (reg, sync) = (p.id(), p.id());
+    // モニター (wl_output) → 名前と場所
+    let mut outputs = HashMap::<u32, String>::new();
     p.conn.send(1, 1, &[Arg::O(reg)]);
     p.conn.send(1, 0, &[Arg::O(sync)]);
     'globals: loop {
@@ -64,10 +66,16 @@ fn main() {
             }
             if m.id == reg && m.op == 0 {
                 let (name, iface, ver) = (m.uint(), m.string(), m.uint());
+                if iface == "wl_output" {
+                    let id = p.id();
+                    p.conn.send(reg, 0, &[Arg::U(name), Arg::S(&iface), Arg::U(ver.min(4)), Arg::O(id)]);
+                    outputs.insert(id, String::new());
+                    continue;
+                }
                 let want = match iface.as_str() {
                     "wl_compositor" => 4,
                     "wl_seat" => 5,
-"wl_data_device_manager" => 3,
+                    "wl_data_device_manager" => 3,
                     "wl_shm" | "xdg_wm_base" | "zwp_input_method_manager_v2" | "zwp_virtual_keyboard_manager_v1" | "zwp_relative_pointer_manager_v1" | "zwp_pointer_constraints_v1" => 1,
                     _ => continue,
                 };
@@ -240,6 +248,20 @@ fn main() {
                 }
                 (id, 2) if id == source && source != 0 => say("cancelled"),
                 (id, 0) if offers.contains_key(&id) => offers.get_mut(&id).unwrap().push(m.string()),
+                // wl_output: geometry (0)、mode (1)、done (2)、scale (3)、name (4)。wl_surface: enter (0)、leave (1)
+                (id, 0) if outputs.contains_key(&id) => {
+                    let at = (m.int(), m.int());
+                    outputs.insert(id, format!("at {} {}", at.0, at.1));
+                }
+                (id, 1) if outputs.contains_key(&id) => {
+                    let (_, w, h) = (m.uint(), m.int(), m.int());
+                    outputs.get_mut(&id).unwrap().push_str(&format!(" {}x{}", w, h));
+                }
+                (id, 4) if outputs.contains_key(&id) => say(&format!("output {} {}", m.string(), outputs[&id])),
+                (id, op) if id == surface && op < 2 => {
+                    let o = outputs.get(&m.uint()).cloned().unwrap_or_default();
+                    say(&format!("{} {}", if op == 0 { "on" } else { "off" }, o));
+                }
                 (id, op) if id == lock && lock != 0 => say(if op == 0 { "locked" } else { "unlocked" }),
                 _ => {}
             }

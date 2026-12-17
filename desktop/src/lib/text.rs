@@ -85,10 +85,4 @@ impl Text {
         let Some(c) = s.chars().next() else { return };
         self.glyph(c, size, |m, bitmap| blit(fb, m, bitmap, cx - m.width as i32 / 2, cy - m.height as i32 / 2, rgb));
     }
-
-    /// 真ん中にそろえて描く
-    pub fn center(&self, fb: &mut impl Canvas, s: &str, y: i32, size: f32, rgb: u32) {
-        let x = (fb.width() - self.width(s, size)) / 2;
-        self.draw(fb, s, x, y, size, rgb);
-    }
 }

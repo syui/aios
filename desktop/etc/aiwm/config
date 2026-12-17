@@ -99,6 +99,11 @@ bindsym $mod+Shift+e exit
 # 背景の色
 # output * bg #0e1018 solid_color
 
+# モニターの場所 (左の上のすみ) とモード。名前は aiwm のログ (/var/log/aiwm.service.log) に出る。書かなければ左から右へ。
+# 0 0 のものが主で、壁紙の窓はそこに出る。aiwm が起きるときにきく
+# output HDMI-A-1 position 1920 0
+# output DP-1 position 0 0 mode 1920x1080@144Hz
+
 # 音量のキー (ap -S aivol)。壁紙の窓の中に入っているときも
 bindsym XF86AudioRaiseVolume exec aivol up
 bindsym XF86AudioLowerVolume exec aivol down

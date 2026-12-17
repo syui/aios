@@ -1,13 +1,16 @@
 // DRM の KMS で画面に出す (Linux の include/uapi/drm/drm.h と drm_mode.h の ioctl。libdrm は使わない)。使うのは lib/fb.rs
-//   card0 を開いて、はじめにつながっている connector を、いちばんよいモードで光らせる (MODE_ATOMIC、ALLOW_MODESET)。
+//   card0 を開いて、つながっている connector をみな、いちばんよいモード (か設定の output のもの) で光らせる (MODE_ATOMIC、
+//   ALLOW_MODESET)。モニターが 2 枚以上なら、みんなが入る大きな絵 1 枚に描き、それぞれ (Head) が自分のところを映す。
 //   出しかたは 2 つで、どちらかは装置が決める (DUMB_PREFER_SHADOW があるか):
 //     じか    (virtio_gpu) 画面ぜんぶの dumb の BO 1 枚に描いて primary plane に映し、変わったところは DIRTYFB
-//     めくる  (NVIDIA など、GPU のメモリから映すもの。CPU で読むとおそい) RAM の絵に描き、変わったところを 2 枚の BO の
-//             うら側に写して、めくる (NONBLOCK と PAGE_FLIP_EVENT)。次の vblank で、ぜんぶいっしょに変わる。
+//     めくる  (NVIDIA など、GPU のメモリから映すもの。CPU で読むとおそい) RAM の絵に描き、変わったところを、モニターごとに
+//             2 枚ある BO のうら側に写して、めくる (NONBLOCK と PAGE_FLIP_EVENT)。次の vblank で、そのモニターの
+//             ぜんぶがいっしょに変わる。モニターどうしは、べつべつにめくる。
 //             窓の GPU のバッファ (lib/dma.rs) は写さず、primary plane にそのまま出せる (Layer)。そのとき描いた絵のほうは
 //             上の overlay plane に移る (描く人は、窓のところを透明にあけておく)
 //   カーソルは cursor plane に置き、動かすのは plane の CRTC_X と CRTC_Y だけ (下の窓を描きなおさない)
-use crate::fb::Fb;
+use crate::config::Monitor;
+use crate::fb::{Fb, Screen};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -292,7 +295,7 @@ struct Flip {
     bufs: [Dumb; 2],
     /// それぞれの framebuffer: primary むけ (XRGB) と overlay むけ (ARGB)
     fbs: [(u32, u32); 2],
-    /// 映しているほうと、もういっぽうが遅れているところ
+    /// 映しているほうと、もういっぽうが遅れているところ (モニターの中の四角)
     front: usize,
     stale: Option<Area>,
     overlay: Option<Plane>,
@@ -301,31 +304,41 @@ struct Flip {
     busy: bool,
 }
 
-pub struct Drm {
-    file: Rc<File>,
+/// 映しているモニター 1 枚
+struct Head {
     crtc: u32,
     primary: Plane,
+    pointer: Option<Pointer>,
+    /// 絵の中の左上と、大きさ
+    at: (i32, i32),
     size: (u32, u32),
-    /// 1 秒にめくれる数の 1000 倍 (wl_output の refresh)
-    pub refresh: u32,
-    cursor: Option<Cursor>,
-    out: Out,
+    /// めくる出しかたのとき
+    flip: Option<Flip>,
 }
 
-enum Out {
+pub struct Drm {
+    file: Rc<File>,
+    heads: Vec<Head>,
+    /// 絵の 1 行の画素
+    stride: usize,
     /// じか: 映している framebuffer
-    Direct(u32),
-    Flip(Box<Flip>),
+    direct: u32,
+    cursor: Option<Cursor>,
 }
 
+/// カーソルの絵 (どのモニターにも同じもの)
 struct Cursor {
-    plane: Plane,
     fb: u32,
     mem: Dumb,
     w: usize,
     h: usize,
     hot: (i32, i32),
-    /// 出すところ (まだか、消したなら None) と、まだ画面に伝えていないか
+}
+
+/// モニターの cursor plane
+struct Pointer {
+    plane: Plane,
+    /// 出すところ (まだか、消したか、ほかのモニターにあるなら None) と、まだ画面に伝えていないか
     at: Option<(i32, i32)>,
     moved: bool,
     shown: bool,
@@ -337,8 +350,42 @@ impl Drop for Dumb {
     }
 }
 
-/// card0 を開いて、つながった connector のいちばんよいモードで画面ぜんぶの BO を映す
-pub fn open() -> io::Result<Fb> {
+/// つながっているモニター
+struct Found {
+    conn: u32,
+    name: String,
+    mode: Vec<u8>,
+    /// つなげる crtc (の何番目)。いまつながっているものが先
+    crtcs: Vec<usize>,
+    at: Option<(i32, i32)>,
+}
+
+impl Found {
+    fn num(&self, o: usize) -> u32 {
+        u16::from_le_bytes([self.mode[o], self.mode[o + 1]]) as u32
+    }
+
+    fn size(&self) -> (i32, i32) {
+        (self.num(4) as i32, self.num(14) as i32)
+    }
+}
+
+/// モードの、1 秒の数の 1000 倍 (clock は kHz)
+fn refresh(m: &[u8]) -> u32 {
+    let n = |o: usize| u16::from_le_bytes([m[o], m[o + 1]]) as u64;
+    let total = n(10) * n(20);
+    if total == 0 { 60_000 } else { (r32(m, 0) as u64 * 1_000_000 / total) as u32 }
+}
+
+/// connector の名前 (Linux の drm_connector の、sway の output と同じもの)
+fn conn_name(typ: u32, n: u32) -> String {
+    const NAMES: [&str; 21] =
+        ["Unknown", "VGA", "DVI-I", "DVI-D", "DVI-A", "Composite", "SVIDEO", "LVDS", "Component", "DIN", "DP", "HDMI-A", "HDMI-B", "TV", "eDP", "Virtual", "DSI", "DPI", "Writeback", "SPI", "USB"];
+    format!("{}-{}", NAMES.get(typ as usize).unwrap_or(&NAMES[0]), n)
+}
+
+/// card0 を開いて、つながっているモニターをみな映す
+pub fn open(conf: &[Monitor]) -> io::Result<Fb> {
     let file = Rc::new(OpenOptions::new().read(true).write(true).open("/dev/dri/card0")?);
     let fd = file.as_raw_fd();
     client_cap(fd, CAP_ATOMIC, 1)?;
@@ -353,98 +400,194 @@ pub fn open() -> io::Result<Fb> {
     w32(&mut res, 36, crtcs.len() as u32);
     w32(&mut res, 40, conns.len() as u32);
     ioctl(fd, GETRESOURCES, &mut res)?;
-    // つながった connector とそのモード (PREFERRED のもの、なければはじめのもの)
-    let mut found = None;
+    let mut found = vec![];
     for &c in &conns {
-        let mut a = [0u8; 80];
-        w32(&mut a, 48, c);
-        ioctl(fd, GETCONNECTOR, &mut a)?;
-        if r32(&a, 60) != 1 || r32(&a, 32) == 0 {
-            continue;
-        }
-        let (nm, ne) = (r32(&a, 32) as usize, r32(&a, 40) as usize);
-        let mut modes = vec![0u8; nm * 68];
-        let mut encs = vec![0u32; ne];
-        let mut b = [0u8; 80];
-        w64(&mut b, 0, addr(&mut encs));
-        w64(&mut b, 8, addr(&mut modes));
-        w32(&mut b, 32, nm as u32);
-        w32(&mut b, 40, ne as u32);
-        w32(&mut b, 48, c);
-        ioctl(fd, GETCONNECTOR, &mut b)?;
-        let nm = nm.min(r32(&b, 32) as usize);
-        if nm == 0 {
-            continue;
-        }
-        let pick = (0..nm).find(|&i| r32(&modes[i * 68..], 32) & MODE_PREFERRED != 0).unwrap_or(0);
-        let enc = if r32(&b, 44) != 0 { r32(&b, 44) } else { encs.first().copied().unwrap_or(0) };
-        found = Some((c, modes[pick * 68..pick * 68 + 68].to_vec(), enc));
-        break;
+        found.extend(monitor(fd, c, &crtcs, conf)?);
     }
-    let (conn, mut mode, enc) = found.ok_or_else(|| io::Error::other("no connected connector"))?;
-    // encoder がつながる crtc
-    let mut e = [0u8; 20];
-    w32(&mut e, 0, enc);
-    ioctl(fd, GETENCODER, &mut e)?;
-    let ci = match crtcs.iter().position(|&c| c == r32(&e, 8)) {
-        Some(i) => i,
-        None => (0..crtcs.len()).find(|&i| r32(&e, 12) & (1 << i) != 0).ok_or_else(|| io::Error::other("no crtc"))?,
+    // 設定でみな消していても、1 枚は映す
+    if found.is_empty() {
+        for &c in &conns {
+            found.extend(monitor(fd, c, &crtcs, &[])?);
+        }
+        found.truncate(1);
+    }
+    arrange(&mut found);
+    // いっしょに映せなければ (crtc や帯域が足りない)、うしろのものからあきらめる
+    loop {
+        match light(&file, &crtcs, &conns, &found) {
+            Err(e) if found.len() > 1 => eprintln!("aiwm: {}: {} (leaving it dark)", found.pop().unwrap().name, e),
+            r => return r,
+        }
+    }
+}
+
+/// connector c がつながっていれば、そのモード (設定の mode、なければ PREFERRED、なければはじめのもの) と、つなげる crtc
+fn monitor(fd: RawFd, c: u32, crtcs: &[u32], conf: &[Monitor]) -> io::Result<Option<Found>> {
+    let mut a = [0u8; 80];
+    w32(&mut a, 48, c);
+    ioctl(fd, GETCONNECTOR, &mut a)?;
+    if r32(&a, 60) != 1 || r32(&a, 32) == 0 {
+        return Ok(None);
+    }
+    let (nm, ne) = (r32(&a, 32) as usize, r32(&a, 40) as usize);
+    let mut modes = vec![0u8; nm * 68];
+    let mut encs = vec![0u32; ne];
+    let mut b = [0u8; 80];
+    w64(&mut b, 0, addr(&mut encs));
+    w64(&mut b, 8, addr(&mut modes));
+    w32(&mut b, 32, nm as u32);
+    w32(&mut b, 40, ne as u32);
+    w32(&mut b, 48, c);
+    ioctl(fd, GETCONNECTOR, &mut b)?;
+    let (name, nm) = (conn_name(r32(&b, 52), r32(&b, 56)), nm.min(r32(&b, 32) as usize));
+    let mine = conf.iter().find(|m| m.name == name);
+    if nm == 0 || mine.is_some_and(|m| m.off) {
+        return Ok(None);
+    }
+    let all: Vec<&[u8]> = modes.chunks(68).take(nm).collect();
+    let best = all.iter().copied().find(|m| r32(m, 32) & MODE_PREFERRED != 0).unwrap_or(all[0]);
+    let mode = match mine.and_then(|m| m.mode) {
+        Some((w, h, hz)) => {
+            let size = |m: &[u8]| (u16::from_le_bytes([m[4], m[5]]) as u32, u16::from_le_bytes([m[14], m[15]]) as u32);
+            // Hz を書いていなければ、いちばん速いもの
+            let far = |m: &[u8]| (refresh(m) as i64 - hz.map_or(i32::MAX as i64, |z| (z * 1000.0) as i64)).abs();
+            let m = all.iter().copied().filter(|m| size(m) == (w, h)).min_by_key(|m| far(m));
+            if m.is_none() {
+                eprintln!("aiwm: {}: no mode {}x{}", name, w, h);
+            }
+            m.unwrap_or(best)
+        }
+        None => best,
     };
-    let crtc = crtcs[ci];
-    let (primary, overlay, cursor) = planes(fd, ci)?;
-    let primary = primary.ok_or_else(|| io::Error::other("no primary plane"))?;
-    let m16 = |o: usize| u16::from_le_bytes([mode[o], mode[o + 1]]) as u32;
-    let (w, h, total) = (m16(4), m16(14), m16(10) as u64 * m16(20) as u64);
-    // clock は kHz: 1 秒の数の 1000 倍
-    let refresh = if total == 0 { 60_000 } else { (r32(&mode, 0) as u64 * 1_000_000 / total) as u32 };
-    let mut b = [0u8; 16];
-    w64(&mut b, 0, addr(&mut mode));
-    w32(&mut b, 8, 68);
-    ioctl(fd, CREATEPROPBLOB, &mut b)?;
-    let blob = r32(&b, 12);
-    let (cp, rp) = (Props::read(fd, conn, OBJ_CONNECTOR)?, Props::read(fd, crtc, OBJ_CRTC)?);
-    let mut set = vec![(conn, cp.id("CRTC_ID")?, crtc as u64), (crtc, rp.id("ACTIVE")?, 1), (crtc, rp.id("MODE_ID")?, blob as u64)];
-    // RAM の絵に描いて写すか (装置がそうしてほしいと言うとき)
-    let shadow = get_cap(fd, CAP_DUMB_PREFER_SHADOW) == Some(1);
-    let first = Dumb::new(fd, w, h)?;
-    let xrgb = first.fb(fd, w, h, XRGB8888)?;
-    primary.show(&mut set, crtc, xrgb, (0, 0, w, h), (0, 0, w, h))?;
-    // ほかの plane は、はじめは消しておく (前に使った人のものが残っていれば)
-    if let Some(o) = overlay.as_ref().filter(|_| shadow) {
-        o.hide(&mut set)?;
+    // いまの encoder の crtc を先に
+    let now = r32(&b, 44);
+    let mut can: Vec<usize> = vec![];
+    for e in std::iter::once(now).filter(|&e| e != 0).chain(encs) {
+        let mut a = [0u8; 20];
+        w32(&mut a, 0, e);
+        ioctl(fd, GETENCODER, &mut a)?;
+        let (cur, mask) = (r32(&a, 8), r32(&a, 12));
+        can.extend(crtcs.iter().position(|&c| c == cur));
+        can.extend((0..crtcs.len()).filter(|i| mask >> i & 1 != 0));
     }
-    let cursor = match cursor {
-        Some(p) if p.hide(&mut set).is_ok() => {
-            let cw = get_cap(fd, CAP_CURSOR_WIDTH).unwrap_or(64).clamp(1, 256) as u32;
-            let ch = get_cap(fd, CAP_CURSOR_HEIGHT).unwrap_or(64).clamp(1, 256) as u32;
-            let mem = Dumb::new(fd, cw, ch).and_then(|d| Ok((d.fb(fd, cw, ch, ARGB8888)?, d)));
-            mem.ok().map(|(fb, mem)| Cursor { plane: p, fb, mem, w: cw as usize, h: ch as usize, hot: (0, 0), at: None, moved: false, shown: false })
+    Ok(Some(Found { conn: c, name, mode: mode.to_vec(), crtcs: can, at: mine.and_then(|m| m.at) }))
+}
+
+/// モニターを置くところ: 設定の position か、なければ 0 0 (ふさがっていれば、ほかのものの右)。主 (0 0 のもの、なければ
+/// はじめのもの) を先頭にして、左上のはしを 0 0 にそろえる
+fn arrange(found: &mut [Found]) {
+    for i in 0..found.len() {
+        if found[i].at.is_none() {
+            let (w, h) = found[i].size();
+            let put: Vec<Area> = found.iter().filter_map(|f| f.at.map(|(x, y)| (x, y, x + f.size().0, y + f.size().1))).collect();
+            let free = !put.iter().any(|r| r.0 < w && r.1 < h && r.2 > 0 && r.3 > 0);
+            found[i].at = Some((if free { 0 } else { put.iter().map(|r| r.2).max().unwrap_or(0) }, 0));
         }
-        _ => None,
+    }
+    found.sort_by_key(|f| f.at != Some((0, 0)));
+    let at = |f: &Found| f.at.unwrap_or_default();
+    let (x, y) = (found.iter().map(|f| at(f).0).min().unwrap_or(0), found.iter().map(|f| at(f).1).min().unwrap_or(0));
+    for f in found.iter_mut() {
+        f.at = Some((at(f).0 - x, at(f).1 - y));
+    }
+}
+
+/// found をみな、いっしょに光らせる
+fn light(file: &Rc<File>, crtcs: &[u32], conns: &[u32], found: &[Found]) -> io::Result<Fb> {
+    let fd = file.as_raw_fd();
+    let (w, h) = found.iter().fold((0, 0), |m: (i32, i32), f| (m.0.max(f.at.unwrap().0 + f.size().0), m.1.max(f.at.unwrap().1 + f.size().1)));
+    let (w, h) = (w as u32, h as u32);
+    // RAM の絵に描いて写すか (装置がそうしてほしいと言うとき。AIWM_SHADOW=1 はためすため)
+    let shadow = get_cap(fd, CAP_DUMB_PREFER_SHADOW) == Some(1) || std::env::var_os("AIWM_SHADOW").is_some();
+    let one = if shadow { None } else { Some(Dumb::new(fd, w, h)?) };
+    let direct = one.as_ref().map_or(Ok(0), |d| d.fb(fd, w, h, XRGB8888))?;
+    let (mut set, mut heads, mut screens, mut used): (Set, Vec<Head>, Vec<Screen>, Vec<usize>) = (vec![], vec![], vec![], vec![]);
+    for f in found {
+        let ci = f.crtcs.iter().copied().find(|c| !used.contains(c)).ok_or_else(|| io::Error::other("no free crtc"))?;
+        used.push(ci);
+        let crtc = crtcs[ci];
+        let (primary, overlay, cursor) = planes(fd, ci)?;
+        let primary = primary.ok_or_else(|| io::Error::other("no primary plane"))?;
+        let (at, size) = (f.at.unwrap(), (f.size().0 as u32, f.size().1 as u32));
+        let mut mode = f.mode.clone();
+        let mut b = [0u8; 16];
+        w64(&mut b, 0, addr(&mut mode));
+        w32(&mut b, 8, 68);
+        ioctl(fd, CREATEPROPBLOB, &mut b)?;
+        let (cp, rp) = (Props::read(fd, f.conn, OBJ_CONNECTOR)?, Props::read(fd, crtc, OBJ_CRTC)?);
+        set.extend([(f.conn, cp.id("CRTC_ID")?, crtc as u64), (crtc, rp.id("ACTIVE")?, 1), (crtc, rp.id("MODE_ID")?, r32(&b, 12) as u64)]);
+        let flip = if shadow {
+            let bufs = [Dumb::new(fd, size.0, size.1)?, Dumb::new(fd, size.0, size.1)?];
+            let fbs = |d: &Dumb| Ok::<_, io::Error>((d.fb(fd, size.0, size.1, XRGB8888)?, if overlay.is_some() { d.fb(fd, size.0, size.1, ARGB8888)? } else { 0 }));
+            let fbs = [fbs(&bufs[0])?, fbs(&bufs[1])?];
+            // 窓のバッファを出すまで、overlay は消しておく (前に使った人のものが残っていれば)
+            if let Some(o) = &overlay {
+                o.hide(&mut set)?;
+            }
+            primary.show(&mut set, crtc, fbs[0].0, (0, 0, size.0, size.1), (0, 0, size.0, size.1))?;
+            Some(Flip { bufs, fbs, front: 0, stale: Some((0, 0, size.0 as i32, size.1 as i32)), overlay, layer: None, busy: false })
+        } else {
+            primary.show(&mut set, crtc, direct, (at.0 as u32, at.1 as u32, size.0, size.1), (0, 0, size.0, size.1))?;
+            None
+        };
+        let pointer = cursor.filter(|p| p.hide(&mut set).is_ok()).map(|plane| Pointer { plane, at: None, moved: false, shown: false });
+        heads.push(Head { crtc, primary, pointer, at, size, flip });
+        screens.push(Screen { name: f.name.clone(), at, size: f.size(), refresh: refresh(&f.mode) });
+    }
+    dark(fd, crtcs, conns, &heads, found, &mut set)?;
+    // カーソルを画面の側に出すのは、どのモニターにも出せるとき
+    let cursor = if heads.iter().all(|h| h.pointer.is_some()) {
+        let cw = get_cap(fd, CAP_CURSOR_WIDTH).unwrap_or(64).clamp(1, 256) as u32;
+        let ch = get_cap(fd, CAP_CURSOR_HEIGHT).unwrap_or(64).clamp(1, 256) as u32;
+        let mem = Dumb::new(fd, cw, ch).and_then(|d| Ok((d.fb(fd, cw, ch, ARGB8888)?, d)));
+        mem.ok().map(|(fb, mem)| Cursor { fb, mem, w: cw as usize, h: ch as usize, hot: (0, 0) })
+    } else {
+        None
     };
     commit(fd, ALLOW_MODESET, &set)?;
-    let (mem, len, stride, out);
-    if shadow {
-        let second = Dumb::new(fd, w, h)?;
-        let argb = |d: &Dumb| if overlay.is_some() { d.fb(fd, w, h, ARGB8888) } else { Ok(0) };
-        let fbs = [(xrgb, argb(&first)?), (second.fb(fd, w, h, XRGB8888)?, argb(&second)?)];
-        len = w as usize * h as usize * 4;
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-        if p == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
+    let (mem, len, stride) = match one {
+        Some(d) => {
+            let v = (d.mem, d.len, d.pitch as usize / 4);
+            // 画素は Fb が持つ
+            std::mem::forget(d);
+            v
         }
-        mem = p as *mut u32;
-        stride = w as usize;
-        let all = Some((0, 0, w as i32, h as i32));
-        out = Out::Flip(Box::new(Flip { bufs: [first, second], fbs, front: 0, stale: all, overlay, layer: None, busy: false }));
-    } else {
-        (mem, len, stride) = (first.mem, first.len, first.pitch as usize / 4);
-        // 画素は Fb が持つ
-        std::mem::forget(first);
-        out = Out::Direct(xrgb);
+        None => {
+            let len = w as usize * h as usize * 4;
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+            if p == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            (p as *mut u32, len, w as usize)
+        }
+    };
+    let drm = Drm { file: file.clone(), heads, stride, direct, cursor };
+    Ok(Fb::with_drm(drm, screens, mem, len, (w as usize, h as usize), stride))
+}
+
+/// 使わない crtc を、映していればとめる (設定で消したモニターや、前の人のもの)
+fn dark(fd: RawFd, crtcs: &[u32], conns: &[u32], heads: &[Head], found: &[Found], set: &mut Set) -> io::Result<()> {
+    let mut off = vec![];
+    for &c in crtcs.iter().filter(|c| !heads.iter().any(|h| h.crtc == **c)) {
+        let p = Props::read(fd, c, OBJ_CRTC)?;
+        if p.value("MODE_ID").is_some_and(|v| v != 0) {
+            set.extend([(c, p.id("ACTIVE")?, 0), (c, p.id("MODE_ID")?, 0)]);
+            off.push(c);
+        }
     }
-    let drm = Drm { file, crtc, primary, size: (w, h), refresh, cursor, out };
-    Ok(Fb::with_drm(drm, mem, len, (w as usize, h as usize), stride))
+    for &c in conns.iter().filter(|c| !off.is_empty() && !found.iter().any(|f| f.conn == **c)) {
+        let p = Props::read(fd, c, OBJ_CONNECTOR)?;
+        if p.value("CRTC_ID").is_some_and(|v| off.contains(&(v as u32))) {
+            set.push((c, p.id("CRTC_ID")?, 0));
+        }
+    }
+    for &c in &off {
+        let (a, b, d) = planes(fd, crtcs.iter().position(|x| *x == c).unwrap())?;
+        for p in [a, b, d].into_iter().flatten().filter(|p| p.props.value("CRTC_ID") == Some(c as u64)) {
+            p.hide(set)?;
+        }
+    }
+    Ok(())
 }
 
 /// crtc (の何番目) に使える primary、overlay、cursor の plane。overlay は、透ける絵を primary の上に出せるもの
@@ -498,22 +641,22 @@ impl Drm {
 
     /// めくる出しかたか
     pub fn flips(&self) -> bool {
-        matches!(self.out, Out::Flip(_))
+        self.direct == 0
     }
 
     /// 窓の GPU のバッファを、そのまま出せるか
     pub fn layers(&self) -> bool {
-        matches!(&self.out, Out::Flip(f) if f.overlay.is_some())
+        self.heads.iter().all(|h| h.flip.as_ref().is_some_and(|f| f.overlay.is_some()))
     }
 
-    /// めくっているとちゅうか
-    pub fn busy(&self) -> bool {
-        matches!(&self.out, Out::Flip(f) if f.busy)
+    /// モニター i が、めくっているとちゅうか
+    pub fn busy(&self, i: usize) -> bool {
+        self.heads[i].flip.as_ref().is_some_and(|f| f.busy)
     }
 
     /// primary plane が映せる形とならび (IN_FORMATS の blob: drm_format_modifier_blob)
     pub fn formats(&self) -> Vec<(u32, u64)> {
-        let Some(id) = self.primary.props.value("IN_FORMATS").filter(|&v| v != 0) else { return vec![] };
+        let Some(id) = self.heads[0].primary.props.value("IN_FORMATS").filter(|&v| v != 0) else { return vec![] };
         let mut a = [0u8; 16];
         w32(&mut a, 0, id as u32);
         if ioctl(self.fd(), GETPROPBLOB, &mut a).is_err() {
@@ -538,10 +681,12 @@ impl Drm {
 
     /// 変わった四角を画面へ (None なら画面ぜんぶ)。じか のときだけ
     pub fn dirty(&self, r: Option<(u16, u16, u16, u16)>) {
-        let Out::Direct(fb) = &self.out else { return };
+        if self.direct == 0 {
+            return;
+        }
         let mut clip = [0u8; 8];
         let mut a = [0u8; 24];
-        w32(&mut a, 0, *fb);
+        w32(&mut a, 0, self.direct);
         if let Some((x0, y0, x1, y1)) = r {
             for (i, v) in [x0, y0, x1, y1].into_iter().enumerate() {
                 clip[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
@@ -552,11 +697,16 @@ impl Drm {
         let _ = ioctl(self.fd(), DIRTYFB, &mut a);
     }
 
-    /// めくる: 描いた絵 px (1 行は画面の幅) の変わったところ dirty と、窓のバッファ layer と、カーソル。次の vblank で出て、
-    /// できごと (events) が来る。だめなら (layer を映せないなど) 何も変わらない
-    pub fn flip(&mut self, px: &[u32], dirty: Option<Area>, layer: Option<Layer>) -> io::Result<()> {
-        let (fd, crtc, (w, h)) = (self.fd(), self.crtc, self.size);
-        let Out::Flip(f) = &mut self.out else { return Ok(()) };
+    /// モニター i をめくる: 描いた絵 px の変わったところ dirty と、窓のバッファ layer (どちらも、絵ぜんぶの中の場所) と、
+    /// カーソル。次の vblank で出て、できごと (events) が来る。だめなら (layer を映せないなど) 何も変わらない
+    pub fn flip(&mut self, i: usize, px: &[u32], dirty: Option<Area>, layer: Option<Layer>) -> io::Result<()> {
+        let (fd, stride) = (self.fd(), self.stride);
+        let h = &mut self.heads[i];
+        let (crtc, (ox, oy), (w, hh)) = (h.crtc, h.at, h.size);
+        let Some(f) = h.flip.as_mut() else { return Ok(()) };
+        // ここからは、モニターの中の場所で
+        let dirty = dirty.map(|d| (d.0 - ox, d.1 - oy, d.2 - ox, d.3 - oy));
+        let layer = layer.map(|l| Layer { dst: (l.dst.0 - ox, l.dst.1 - oy, l.dst.2, l.dst.3), ..l });
         let mut set = vec![];
         // 絵が変わったか、出す plane が変わる (窓のバッファが出る、なくなる)
         let moved = layer.is_some() != f.layer.is_some();
@@ -568,15 +718,15 @@ impl Drm {
             let out = unsafe { std::slice::from_raw_parts_mut(b.mem, b.len / 4) };
             for y in y0 as usize..y1 as usize {
                 let (a, n) = (y * pitch + x0 as usize, (x1 - x0) as usize);
-                out[a..a + n].copy_from_slice(&px[y * w as usize + x0 as usize..][..n]);
+                out[a..a + n].copy_from_slice(&px[(y + oy as usize) * stride + (x0 + ox) as usize..][..n]);
             }
         }
         if dirty.is_some() || moved {
-            let (full, at) = ((0, 0, w, h), (0, 0, w, h));
+            let (full, at) = ((0, 0, w, hh), (0, 0, w, hh));
             match (&layer, &f.overlay) {
                 (Some(_), Some(o)) => o.show(&mut set, crtc, f.fbs[back].1, full, at)?,
                 _ => {
-                    self.primary.show(&mut set, crtc, f.fbs[back].0, full, at)?;
+                    h.primary.show(&mut set, crtc, f.fbs[back].0, full, at)?;
                     if let Some(o) = f.overlay.as_ref().filter(|_| moved) {
                         o.hide(&mut set)?;
                     }
@@ -584,15 +734,14 @@ impl Drm {
             }
         }
         if let Some(l) = layer {
-            self.primary.show(&mut set, crtc, l.fb, (l.src.0, l.src.1, l.dst.2, l.dst.3), l.dst)?;
+            h.primary.show(&mut set, crtc, l.fb, (l.src.0, l.src.1, l.dst.2, l.dst.3), l.dst)?;
         }
-        let cur = self.cursor.as_ref().filter(|c| c.moved);
-        if let Some(c) = cur {
-            c.place(crtc, &mut set);
+        if let (Some(p), Some(c)) = (h.pointer.as_ref().filter(|p| p.moved), &self.cursor) {
+            p.place(c, crtc, &mut set);
         }
         if set.is_empty() {
             // frame コールバックだけ: 次の vblank を待つのに、いまの plane をもう一度
-            let (p, fb) = (&self.primary, f.fbs[f.front].0);
+            let (p, fb) = (&h.primary, f.fbs[f.front].0);
             set.push((p.id, p.props.id("FB_ID")?, fb as u64));
         }
         if let Err(e) = commit(fd, NONBLOCK | FLIP_EVENT, &set) {
@@ -606,36 +755,36 @@ impl Drm {
         }
         f.layer = layer;
         f.busy = true;
-        if let Some(c) = self.cursor.as_mut().filter(|c| c.moved) {
-            c.moved = false;
-            c.shown = c.at.is_some();
+        if let Some(p) = h.pointer.as_mut().filter(|p| p.moved) {
+            p.moved = false;
+            p.shown = p.at.is_some();
         }
         Ok(())
     }
 
-    /// できごとを読む (poll で読めるとき): めくり終わっていれば、その時刻
-    pub fn events(&mut self) -> Option<Flipped> {
+    /// できごとを読む (poll で読めるとき): めくり終わったモニターと、その時刻
+    pub fn events(&mut self) -> Vec<(usize, Flipped)> {
         let mut b = [0u8; 1024];
         let n = unsafe { libc::read(self.fd(), b.as_mut_ptr() as *mut _, b.len()) };
-        let (mut at, mut out) = (0, None);
+        let (mut at, mut out) = (0, vec![]);
         while n > 0 && at + 32 <= n as usize {
             let len = r32(&b, at + 4) as usize;
-            if r32(&b, at) == EVENT_FLIP_COMPLETE {
-                out = Some(Flipped { us: r32(&b, at + 16) as u64 * 1_000_000 + r32(&b, at + 20) as u64, seq: r32(&b, at + 24) });
+            if r32(&b, at) == EVENT_FLIP_COMPLETE
+                && let Some(i) = self.heads.iter().position(|h| h.crtc == r32(&b, at + 28))
+            {
+                if let Some(f) = self.heads[i].flip.as_mut() {
+                    f.busy = false;
+                }
+                out.push((i, Flipped { us: r32(&b, at + 16) as u64 * 1_000_000 + r32(&b, at + 20) as u64, seq: r32(&b, at + 24) }));
             }
             at += len.max(8);
-        }
-        if out.is_some()
-            && let Out::Flip(f) = &mut self.out
-        {
-            f.busy = false;
         }
         out
     }
 
-    /// カーソルが動いて、まだ伝えていない (めくる ときは flip がいっしょに伝える)
-    pub fn cursor_moved(&self) -> bool {
-        self.cursor.as_ref().is_some_and(|c| c.moved)
+    /// モニター i のカーソルが動いて、まだ伝えていない (めくる ときは flip がいっしょに伝える)
+    pub fn cursor_moved(&self, i: usize) -> bool {
+        self.heads[i].pointer.as_ref().is_some_and(|p| p.moved)
     }
 
     pub fn set_cursor(&mut self, img: &[u32], w: usize, h: usize, hot: (i32, i32)) {
@@ -650,12 +799,12 @@ impl Drm {
         }
         c.hot = (hot.0.clamp(0, c.w as i32 - 1), hot.1.clamp(0, c.h as i32 - 1));
         // 同じ framebuffer のままでは絵を送りなおさない (virtio_gpu の cursor plane) ので、いったん外す
-        if c.shown {
+        for p in self.heads.iter_mut().filter_map(|h| h.pointer.as_mut()).filter(|p| p.shown) {
             let mut set = vec![];
-            if c.plane.hide(&mut set).is_ok() {
+            if p.plane.hide(&mut set).is_ok() {
                 let _ = commit(fd, 0, &set);
             }
-            c.shown = false;
+            p.shown = false;
         }
     }
 
@@ -669,43 +818,51 @@ impl Drm {
     }
 
     fn put_cursor(&mut self, at: Option<(i32, i32)>) {
-        let (fd, crtc, flips) = (self.fd(), self.crtc, self.flips());
-        let Some(c) = self.cursor.as_mut() else { return };
-        (c.at, c.moved) = (at, true);
-        if flips {
-            return;
-        }
-        let mut set = vec![];
-        c.place(crtc, &mut set);
-        c.moved = false;
-        match commit(fd, 0, &set) {
-            Ok(()) => c.shown = at.is_some(),
-            Err(e) if std::env::var_os("AIWM_DEBUG").is_some() => eprintln!("aiwm: cursor plane: {}", e),
-            Err(_) => {}
+        let fd = self.fd();
+        let Some(c) = &self.cursor else { return };
+        for h in &mut self.heads {
+            let Some(p) = h.pointer.as_mut() else { continue };
+            // 指しているところのあるモニターにだけ出す
+            let here = at.map(|(x, y)| (x - h.at.0, y - h.at.1)).filter(|&(x, y)| x >= 0 && y >= 0 && x < h.size.0 as i32 && y < h.size.1 as i32);
+            if here.is_none() && p.at.is_none() {
+                continue;
+            }
+            (p.at, p.moved) = (here, true);
+            if h.flip.is_some() {
+                continue;
+            }
+            let mut set = vec![];
+            p.place(c, h.crtc, &mut set);
+            p.moved = false;
+            match commit(fd, 0, &set) {
+                Ok(()) => p.shown = here.is_some(),
+                Err(e) if std::env::var_os("AIWM_DEBUG").is_some() => eprintln!("aiwm: cursor plane: {}", e),
+                Err(_) => {}
+            }
         }
     }
 }
 
-impl Cursor {
-    /// 置くところ (もう出ていれば場所だけ。消したのなら外す)
-    fn place(&self, crtc: u32, set: &mut Set) {
+impl Pointer {
+    /// 絵 c を置くところ (もう出ていれば場所だけ。消したのなら外す)
+    fn place(&self, c: &Cursor, crtc: u32, set: &mut Set) {
         let Some((x, y)) = self.at else {
             if self.shown {
                 let _ = self.plane.hide(set);
             }
             return;
         };
-        let (at, p) = ((x - self.hot.0, y - self.hot.1), &self.plane);
+        let (at, p) = ((x - c.hot.0, y - c.hot.1), &self.plane);
         if self.shown {
             for (n, v) in [("CRTC_X", at.0), ("CRTC_Y", at.1)] {
                 set.extend(p.props.id(n).ok().map(|i| (p.id, i, v as i64 as u64)));
             }
             return;
         }
-        let (w, h) = (self.w as u32, self.h as u32);
-        let _ = p.show(set, crtc, self.fb, (0, 0, w, h), (at.0, at.1, w, h));
+        let (w, h) = (c.w as u32, c.h as u32);
+        let _ = p.show(set, crtc, c.fb, (0, 0, w, h), (at.0, at.1, w, h));
         if p.props.has("HOTSPOT_X") && p.props.has("HOTSPOT_Y") {
-            for (n, v) in [("HOTSPOT_X", self.hot.0), ("HOTSPOT_Y", self.hot.1)] {
+            for (n, v) in [("HOTSPOT_X", c.hot.0), ("HOTSPOT_Y", c.hot.1)] {
                 set.extend(p.props.id(n).ok().map(|i| (p.id, i, v as u64)));
             }
         }

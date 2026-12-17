@@ -30,9 +30,9 @@ bindsym Mod1+1 workspace number 1
 for_window [app_id="wall"] wallpaper enable
 exec /tmp/wlprobe wall a04040 lock nocursor > /tmp/wall.log
 '''
-# ほかのテストが足すもの: 写すプログラム、QEMU の引数、aiwm を動かす前にすること
+# ほかのテストが足すもの: 写すプログラム、QEMU の引数、aiwm を動かす前にすること、aiwm の環境変数
 BINS = ['aiwm', 'aiterm', 'examples/wlprobe']
-ARGS = PREP = ''
+ARGS = PREP = ENV = ''
 bad = 0
 
 
@@ -147,7 +147,7 @@ def main():
                   'mkdir -p ~/.config/aiwm run; chmod 700 run; cp c ~/.config/aiwm/config')
         if PREP:
             print(vm('run', PREP, '-t', '200', t=300).strip())
-        vm('bg', 'XDG_RUNTIME_DIR=/tmp/run /tmp/aiwm > /tmp/aiwm.log 2>&1')
+        vm('bg', 'XDG_RUNTIME_DIR=/tmp/run %s /tmp/aiwm > /tmp/aiwm.log 2>&1' % ENV)
         time.sleep(3)
         steps(Qmp(QMP))
         print(vm('run', 'cat /tmp/aiwm.log').strip())
@@ -159,7 +159,7 @@ def main():
 
 def steps(q):
     w = log('wall')
-    size = re.match(r'configure (\d+)x(\d+) \[2\]', w[0]) if w else None
+    size = re.match(r'configure (\d+)x(\d+) \[2\]', next((l for l in w if l.startswith('configure')), ''))
     check('wallpaper: full screen, not activated', bool(size), w[:3])
     if not size:
         return
@@ -254,7 +254,7 @@ def steps(q):
     time.sleep(1)
     n, m = len(inputs(log('late'))), len(inputs(log('term')))
     q.tap('a')
-    check('a window that names itself after the first configure: straight to the wallpaper', log('late')[:2] == ['configure 0x0 []', 'configure %dx%d [2]' % (sw, sh)] and pixels(mid, edge) == [TERM, LATE], (log('late')[:6], pixels(mid, edge)))
+    check('a window that names itself after the first configure: straight to the wallpaper', [l for l in log('late') if l.startswith('configure')][:2] == ['configure 0x0 []', 'configure %dx%d [2]' % (sw, sh)] and pixels(mid, edge) == [TERM, LATE], (log('late')[:6], pixels(mid, edge)))
     check('  and the keys stay with the window', n == 0 and inputs(log('late')) == [] and 'key 30 1' in inputs(log('term'))[m:], (inputs(log('late')), inputs(log('term'))[m:]))
     q.tap('alt', 'n')
     time.sleep(1)

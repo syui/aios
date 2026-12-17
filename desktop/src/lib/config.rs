@@ -54,6 +54,18 @@ pub struct Binding {
     pub action: Action,
 }
 
+/// output NAME ...: モニター 1 枚の決まり (名前は DP-1、HDMI-A-1 など。起きたときに aiwm のログに出る)
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Monitor {
+    pub name: String,
+    /// position X Y: 0 0 のものが主 (壁紙の窓が出る)。なければ、ほかのものの右
+    pub at: Option<(i32, i32)>,
+    /// mode 幅x高さ@Hz。なければモニターのすすめるもの
+    pub mode: Option<(u32, u32, Option<f32>)>,
+    /// disable
+    pub off: bool,
+}
+
 pub struct Config {
     pub binds: Vec<Binding>,
     pub layout: String,
@@ -72,6 +84,7 @@ pub struct Config {
     pub float_apps: Vec<String>,
     /// for_window [app_id="..."] wallpaper enable の app_id
     pub wall_apps: Vec<String>,
+    pub monitors: Vec<Monitor>,
     /// 飛ばした行 (ファイル:行: わけ)
     pub errors: Vec<String>,
 }
@@ -121,6 +134,7 @@ impl Reader {
             float_mod: keys::MOD_ALT,
             float_apps: vec![],
             wall_apps: vec![],
+            monitors: vec![],
             errors: vec![],
         };
         Reader { home: home.into(), vars: vec![], seen: vec![], conf }
@@ -227,6 +241,7 @@ impl Reader {
             }
             ["input", _, "xkb_layout", l] => c.layout = l.to_string(),
             ["output", _, "bg", color, ..] => c.bg = u32::from_str_radix(color.trim_start_matches('#'), 16).map_err(|_| format!("unknown color {}", color))?,
+            ["output", name, rest @ ..] if !rest.is_empty() => c.monitor(name, rest)?,
             _ => return Err(format!("ignored: {}", line)),
         }
         Ok(())
@@ -251,6 +266,48 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+impl Config {
+    /// output NAME のあと: position X Y、mode 幅x高さ@Hz、disable、enable (いくつ並べてもよい)
+    fn monitor(&mut self, name: &str, mut rest: &[&str]) -> Result<(), String> {
+        let old = self.monitors.iter().position(|m| m.name == name);
+        let mut m = old.map_or(Monitor { name: name.into(), ..Monitor::default() }, |i| self.monitors[i].clone());
+        while !rest.is_empty() {
+            let bad = || format!("output: ignored: {}", rest.join(" "));
+            rest = match rest {
+                ["position" | "pos", x, y, more @ ..] => {
+                    m.at = Some((x.parse().map_err(|_| bad())?, y.parse().map_err(|_| bad())?));
+                    more
+                }
+                ["mode" | "resolution" | "res", v, more @ ..] => {
+                    m.mode = Some(parse_mode(v).ok_or_else(bad)?);
+                    more
+                }
+                [v @ ("disable" | "enable"), more @ ..] => {
+                    m.off = *v == "disable";
+                    more
+                }
+                _ => return Err(bad()),
+            };
+        }
+        match old {
+            Some(i) => self.monitors[i] = m,
+            None => self.monitors.push(m),
+        }
+        Ok(())
+    }
+}
+
+/// 1920x1080 か 1920x1080@165Hz
+fn parse_mode(s: &str) -> Option<(u32, u32, Option<f32>)> {
+    let (size, hz) = s.split_once('@').map_or((s, None), |(a, b)| (a, Some(b)));
+    let (w, h) = size.split_once('x')?;
+    let hz = match hz {
+        Some(v) => Some(v.trim_end_matches("Hz").parse().ok()?),
+        None => None,
+    };
+    Some((w.parse().ok()?, h.parse().ok()?, hz))
 }
 
 fn parse_action(cmd: &[&str]) -> Option<Action> {
@@ -376,6 +433,15 @@ mod tests {
         let c = read("many", &[("config", "include d-*\ninclude config\ninclude no\n"), ("d-2", "exec b\ninclude config\n"), ("d-1", "exec a\n"), (".d-3", "exec c\n")]);
         assert_eq!(c.autostart, ["a", "b"]);
         assert!(c.errors.len() == 1 && c.errors[0].contains("config:3: include: "), "{:?}", c.errors);
+    }
+
+    #[test]
+    fn monitors_by_name() {
+        let c = read("monitors", &[("config", "output * bg #102030 solid_color\noutput DP-1 position -1920 0 mode 1920x1080@165Hz\noutput HDMI-A-1 disable\noutput DP-1 res 1280x720\noutput DP-2 pos 0\noutput DP-2 mode big\n")]);
+        let dp = Monitor { name: "DP-1".into(), at: Some((-1920, 0)), mode: Some((1280, 720, None)), off: false };
+        assert_eq!((c.bg, &c.monitors), (0x102030, &vec![dp, Monitor { name: "HDMI-A-1".into(), off: true, ..Monitor::default() }]));
+        assert_eq!(c.errors.iter().map(|e| e.split("config:").last().unwrap()).collect::<Vec<_>>(), ["5: output: ignored: pos 0", "6: output: ignored: mode big"]);
+        assert_eq!(parse_mode("1920x1080@59.94Hz"), Some((1920, 1080, Some(59.94))));
     }
 
     #[test]
