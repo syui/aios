@@ -4,7 +4,7 @@
 //   lock は、ポインタが入ったら zwp_pointer_constraints_v1 で留める。nocursor は、ポインタが入ったらカーソルを消す。
 //   late は、app_id を最初の configure のあとで言う (SDL と同じ)。clip なら、c で「APP_ID のコピー」、x で「APP_ID の秘密」
 //   (パスワードの印つき) をクリップボードに入れ、v でクリップボードの字を読む (wl_data_device)
-//   wlprobe im は窓のかわりに入力メソッドになり、キーをつかんで、そのまま仮想キーボードで戻す (aime-wayland が使わないキーと同じ)
+//   wlprobe im は窓のかわりに入力メソッドになり、キーをつかんで、そのまま仮想キーボードで戻す (aime が使わないキーと同じ)
 #[path = "../src/lib/wl.rs"]
 mod wl;
 

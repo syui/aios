@@ -311,24 +311,24 @@ llama bench                                # この機械での速さ (prompt �
 ## 日本語入力 (aime)
 
 `ap -S aime` (git.syui.ai の ai/me)。mozc の辞書のラティスを下書きにして、zenz (かな漢字変換の言語モデル、
-llama.cpp) で文脈ごとたしかめて変換する。aime と aime-wayland は静的なバイナリ (llama.cpp の C++ は Zig の libc++)。
+llama.cpp) で文脈ごとたしかめて変換する。変換のサーバー、入力メソッドのフロント、バーのアイコンが 1 つの静的なバイナリ (llama.cpp の C++ は Zig の libc++)。
 
-- 入れると aiwm のバーに「A」が出る (aime-bar。desktop/src/bin/aime-bar.rs)。押すと小さな窓で、ひらがなか英数をえらぶ。
+- 入れると aiwm のバーに「A」が出る (`aime bar`。ai/me の wayland/src/bar.rs)。押すと小さな窓で、ひらがなか英数をえらぶ。
   はじめは「辞書を取ってくる」も出るので、押す (`aime setup` と同じ: 辞書 (122 万語の sysdict.bin) とモデル (zenz-v3.2-small、
   Q5_K_M) を `~/.cache/aime` に。130 MB ほど。出したものは `~/.cache/aime/setup.log`)
 - 半角/全角 か ctrl+space で あ / A、space で変換と候補 (数字でえらぶ)、enter で確定。
   切りかえのキーと `debug` は `~/.config/ai.syui.me/config.json`
-- aime-bar が、変換のサーバー (`aime serve`。`~/.cache/aime/aime.sock`) と `aime-wayland` を動かしておく (config の exec はいらない。
+- `aime bar` が、変換のサーバー (`aime serve`。`~/.cache/aime/aime.sock`) と入力メソッドのフロント (`aime wayland`) を動かしておく (config の exec はいらない。
   終われば動かしなおし、aiwm といっしょに終わる)。モードは `~/.cache/aime/mode` の「あ」か「A」で、ほかから書いても切りかわる
 - x86_64 では AVX2 と FMA のある CPU がいる (Haswell、Zen から)
-- aiwm は sway と同じ入力メソッドのしくみを持つ: クライアントの入力欄は text-input-v3、aime-wayland は input-method-v2 で
+- aiwm は sway と同じ入力メソッドのしくみを持つ: クライアントの入力欄は text-input-v3、aime は input-method-v2 で
   キーをつかむ (bindsym のあと)。下書きと確定した字は、作業中の窓の enable した入力欄へ。使わないキーは
   virtual-keyboard-v1 で作業中の窓へ戻る。候補の窓 (input popup surface) は入力欄のカーソルのすぐ下 (はみ出すなら上) に。
   作業中の窓を移ると、前の入力欄は leave で disable し、下書きは捨てる
 - aiterm は text-input-v3 の入力欄を持ち、下書きをカーソルのところに下線つきで描き、確定した字をシェルへ送る。GTK
   (firefox) も text-input-v3 を使う
 - 候補の窓のフォントは `fc-match 'sans-serif:lang=ja'` で探し (fontconfig の道具)、なければ aifont
-- たしかめ: `test/aime-bar.py --kernel .` (バーのアイコンと窓。aime はまね)
+- たしかめ: `test/aime.py --kernel .` (バーのアイコンと窓。変換のサーバーとフロントはまね)
 
 ## 改造 (aios src / build / install)
 

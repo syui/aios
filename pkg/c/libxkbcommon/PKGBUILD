@@ -1,6 +1,6 @@
 # libxkbcommon: キーボードのキーマップ (xkb) を読み、キーを文字や keysym にするライブラリ
 #   Wayland のアプリは、コンポジタ (aiwm) が渡すキーマップをこれで読む。共有ライブラリ (/opt/c/lib)。静的なもの (.a) も
-#   置く (Rust の静的なバイナリ (aime-wayland) が c_deps でつなぐ)
+#   置く (Rust の静的なバイナリ (aime) が c_deps でつなぐ)
 #   キーマップの名前から組み立てる (xkeyboard-config) ことはせず、渡された文字列から読むのに使う
 # ビルドには meson と ninja と bison が要る
 pkgname=libxkbcommon
@@ -11,7 +11,7 @@ arch=('aarch64' 'x86_64')
 url='https://xkbcommon.org/'
 license=('MIT')
 depends=('musl')
-# x86_64 では aime-wayland のための静的なものだけ (Arch の同じ名前のものを隠さないように、名前を分ける)
+# x86_64 では aime のための静的なものだけ (Arch の同じ名前のものを隠さないように、名前を分ける)
 _library=both
 [ "$CARCH" != x86_64 ] || { pkgname=libxkbcommon-static _library=static; depends=(); }
 optdepends=('xkeyboard-config: build keymaps from names (us, jp ...); GTK needs it')

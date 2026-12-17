@@ -4,7 +4,7 @@
 //   窓は横に並べる (sway の splith)。設定は ~/.config/aiwm/config か /etc/aiwm/config (sway と同じ書き方)
 //
 // できる Wayland: wl_compositor, wl_subcompositor, wl_shm, wl_seat (キーボード、ポインタ), wl_output,
-//   xdg_wm_base (toplevel と popup: メニューや候補の一覧)、入力メソッド (日本語入力の aime-wayland など):
+//   xdg_wm_base (toplevel と popup: メニューや候補の一覧)、入力メソッド (日本語入力の aime wayland など):
 //   zwp_text_input_manager_v3 (クライアントの入力欄)、zwp_input_method_manager_v2 (キーをつかんで、確定した字と
 //   下書きを入力欄へ。候補の窓は入力欄のカーソルの下)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)、
 //   zwp_relative_pointer_manager_v1 と zwp_pointer_constraints_v1 (ゲームなど: マウスの動きそのものと、ポインタを留める)、
@@ -84,7 +84,7 @@ const AI: &str = "\u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 6] = ["aifile", "aiclip", "aikey", "aibt", "aivol", "aime-bar"];
+const ITEMS: [&str; 6] = ["aifile", "aiclip", "aikey", "aibt", "aivol", "aime"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;

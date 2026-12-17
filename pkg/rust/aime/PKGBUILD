@@ -1,11 +1,11 @@
 # aios (aarch64 と x86_64) 用。bin/mkpkg.sh pkg/rust/aime。x86_64 は AVX2 と FMA のある CPU (Haswell、Zen から)
 # aime: 日本語の入力メソッド (git.syui.ai の ai/me)。mozc の辞書のラティスを下書きにし、zenz (かな漢字変換の言語
 #   モデル。llama.cpp で動かす) で文脈ごとたしかめて変換する
-#   aime: 変換のサーバー (aime serve) と CLI (aime setup で辞書とモデルを ~/.cache/aime に取ってくる、aime convert ...)
-#   aime-wayland: Wayland の input-method-unstable-v2 のフロント。キーを aime serve の
+#   aime serve: 変換のサーバー。ほかに CLI (aime setup で辞書とモデルを ~/.cache/aime に取ってくる、aime convert ...)
+#   aime wayland: Wayland の input-method-unstable-v2 のフロント。キーを aime serve の
 #     入力セッションに送り、候補を zwp_input_popup_surface_v2 に描く。扱わないキーは virtual-keyboard-v1 で素通し。
 #     切りかえは 半角/全角 か ctrl+space。モード (あ / A) は ~/.cache/aime/mode
-#   aime-bar (このリポジトリの desktop/): aiwm のバーのアイコン (あ / A)。上の 2 つを動かしておき、押すとモードをえらぶ窓
+#   aime bar: aiwm のバーのアイコン (あ / A)。上の 2 つを動かしておき、押すと (aime panel) モードをえらぶ窓
 #   llama.cpp (C++) は本家 (aime の submodule llama/llama.cpp) を aime-llama (llama/build.rs) が cmake と Zig の c++ で作る。Linux では -lstdc++ をつなぐので、同じ Zig で作った
 #   libc++ と libc++abi を指す libstdc++.a (リンカのスクリプト) を置いて、静的なバイナリにする。libxkbcommon も静的に
 #   上流は Cargo.lock を持たない (.gitignore) ので、作るときの最新の版になる
@@ -18,7 +18,7 @@ url='https://git.syui.ai/ai/me'
 license=('custom')
 # aime setup は curl で辞書 (mozc) とモデル (zenz) を取ってくる
 depends=('ca-certificates' 'curl' 'aifont')
-optdepends=('aiwm: バーのアイコンと、入力メソッドのしくみ'
+optdepends=('aiwm: バーのアイコンと、入力メソッドのしくみ (アイコンを aime で呼ぶ、この版からのもの)'
             'fontconfig: 候補の窓のフォントを fc-match でえらぶ (なければ aifont)')
 makedepends=('git' 'rustup' 'cmake')
 source=("git+https://git.syui.ai/ai/me")
@@ -60,17 +60,11 @@ build() {
   # クロスでは、ggml は x86_64 のいちばん下の命令 (SSE2) だけになる
   [ "$CARCH" != x86_64 ] || export GGML_SSE42=ON GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON GGML_BMI2=ON
   cd me
-  musl_build -p aime -p aime-wayland
-  cd "$startdir/../../../desktop"
-  CARGO_TARGET_DIR="$srcdir/desktop" cargo build --release --target $TARGET --bin aime-bar
+  musl_build -p aime
 }
 
 package() {
   cd me
-  local b
-  for b in aime aime-wayland; do
-    install -Dm755 "target/$CARCH-unknown-linux-musl/release/$b" "$pkgdir/usr/bin/$b"
-  done
-  install -Dm755 "$srcdir/desktop/$CARCH-unknown-linux-musl/release/aime-bar" "$pkgdir/usr/bin/aime-bar"
+  install -Dm755 "target/$CARCH-unknown-linux-musl/release/aime" "$pkgdir/usr/bin/aime"
   install -Dm644 app/icons/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/aime.svg"
 }
