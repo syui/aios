@@ -179,16 +179,18 @@ def check(name, args):
 
     def until(want, secs, at):
         nonlocal buf
+        # aish が行の編集の前とあとに出す、貼りつけの合図 (?2004) は、ないものとして
+        seen = lambda: want in re.sub(rb"\x1b\[\?2004[hl]", b"", buf[at:])
         end = time.time() + secs
         while time.time() < end:
-            if want in buf[at:]:
+            if seen():
                 return True
             if select.select([p.stdout], [], [], 0.2)[0]:
                 d = os.read(p.stdout.fileno(), 65536)
                 if not d:
                     break
                 buf += d.replace(b"\r", b"")
-        return want in buf[at:]
+        return seen()
 
     bad = 0
     if not until(b"init: /bin/sh\n", 90, 0):
