@@ -44,6 +44,7 @@ build() {
 package() {
   install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aiwm" "$pkgdir/usr/bin/aiwm"
   install -Dm644 "$startdir/../../../desktop/etc/aiwm/config" "$pkgdir/etc/aiwm/config"
+  if [ "$CARCH" = x86_64 ]; then sed -i.old 's/^set \$mod Mod1$/set $mod Mod4/' "$pkgdir/etc/aiwm/config" && rm "$pkgdir/etc/aiwm/config.old"; fi
   install -Dm644 "$startdir/../../../desktop/etc/systemd/aiwm.service" "$pkgdir/usr/lib/systemd/system/aiwm.service"
   install -d "$pkgdir/etc/modules-load.d"
   cat > "$pkgdir/etc/modules-load.d/aiwm.conf" <<'CONF'

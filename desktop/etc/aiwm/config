@@ -2,7 +2,7 @@
 #   cp /etc/aiwm/config ~/.config/aiwm/config して書きかえる。読みなおすには aiwm を起動しなおす
 
 # 修飾キー: Mod1 は Alt (Mac の Option)、Mod4 は Super (Windows キー、Mac の Command)
-#   Mac の QEMU の窓では Command が QEMU に取られることがあるので、既定は Mod1
+#   aarch64 の既定は Mod1 (Mac の QEMU の窓では Command が QEMU に取られることがある)、x86_64 (PC) の既定は Mod4
 set $mod Mod1
 
 # 端末。背景は少し透ける (--opacity 0 から 1。1 で透けない)
