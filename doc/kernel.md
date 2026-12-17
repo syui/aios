@@ -97,7 +97,9 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
 
 - 入れるのは頼んだときだけ: `kernel/nvidia/build.sh` のあと、`AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o` をつけて `bin/kernel-x86.sh`
   (cfg の `aios_nvidia`)。つけなければ、カーネルは何も変わらない
-- GPU があれば、起動のときに `nvidia` のスレッドが始める (1.6 秒。ほとんどは GSP の起動)。だれも開いていなくても止めない。
+- GPU があれば、起動のときに `nvidia` のスレッドが始める (2 から 3 秒。ほとんどは GSP の起動)。だれも開いていなくても止めない。
+  起こしはじめる前に `/sys/bus/pci/drivers/nvidia` に GPU のリンクを置き、起きなければ外す (Linux の really_probe と同じ)。
+  起動のときの aiwm は、このリンクがあって `/dev/dri/card0` がまだなら待つ (aiwm.service の `ConditionPathExistsGlob` も)
   `aios.nvidia=off` なら触らない。ファームウェアは、ルートの `/lib/firmware/nvidia/620.85.02/` の `gsp_*.bin` と `ucodes_*.bin`
   (RM と同じ版のもの。このリポジトリにはない)
 - RM と NVKMS は大きなロックを放して走る (`smp::unlocked`)。眠るとき、起こすとき、ユーザーのメモリにさわるときだけ、つなぎが持つ。

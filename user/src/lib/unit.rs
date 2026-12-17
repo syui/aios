@@ -46,8 +46,8 @@ pub struct Unit {
     pub user: Option<String>,
     pub group: Option<String>,
     /// ConditionPathExists=: なければ起動しないで飛ばす ("!" で始まれば、あれば飛ばす。"|" で始まるものは、どれか 1 つで
-    /// よい)。見るのは unmet
-    pub cond_paths: Vec<String>,
+    /// よい)。ConditionPathExistsGlob= (glob) は true。見るのは unmet
+    pub conds: Vec<(String, bool)>,
 }
 
 /// systemd と同じように空白で区切る (クォートは外す)
@@ -145,7 +145,11 @@ pub fn parse(name: &str, path: &str, text: &str) -> Unit {
         wanted_by: many("Install.WantedBy"),
         user: Some(one("Service.User")).filter(|v| !v.is_empty()),
         group: Some(one("Service.Group")).filter(|v| !v.is_empty()),
-        cond_paths: kv.get("Unit.ConditionPathExists").cloned().unwrap_or_default().into_iter().filter(|v| !v.is_empty()).collect(),
+        conds: [("Unit.ConditionPathExists", false), ("Unit.ConditionPathExistsGlob", true)]
+            .into_iter()
+            .flat_map(|(k, glob)| kv.get(k).cloned().unwrap_or_default().into_iter().map(move |v| (v, glob)))
+            .filter(|(v, _)| !v.is_empty())
+            .collect(),
     }
 }
 
@@ -218,18 +222,31 @@ pub fn enabled() -> Vec<String> {
     v
 }
 
-/// ConditionPathExists= の paths のうち、合わないもの (なければ None)。systemd と同じく、"|" で始まるものは、その中の
-/// どれか 1 つが合えばよく (合わなければ、はじめのものを返す)、ほかはみな合わなければならない。"!" は「なければ」("|!PATH" も)
-pub fn unmet(paths: &[String], exists: impl Fn(&str) -> bool) -> Option<&String> {
-    let met = |p: &str| match p.strip_prefix('!') {
-        Some(q) => !exists(q),
-        None => exists(p),
+/// 条件 (ConditionPathExists= と、true なら ConditionPathExistsGlob=) のうち、合わないもの (なければ None)。systemd と
+/// 同じく、"|" で始まるものは、その中のどれか 1 つが合えばよく (合わなければ、はじめのものを返す)、ほかはみな
+/// 合わなければならない。"!" は「なければ」("|!PATH" も)
+pub fn unmet(conds: &[(String, bool)], exists: impl Fn(&str, bool) -> bool) -> Option<&str> {
+    let met = |p: &str, glob: bool| match p.strip_prefix('!') {
+        Some(q) => !exists(q, glob),
+        None => exists(p, glob),
     };
-    let (any, all): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| p.starts_with('|'));
-    if let Some(p) = all.into_iter().find(|p| !met(p)) {
+    let (any, all): (Vec<_>, Vec<_>) = conds.iter().partition(|(p, _)| p.starts_with('|'));
+    if let Some((p, _)) = all.into_iter().find(|(p, g)| !met(p, *g)) {
         return Some(p);
     }
-    if any.iter().any(|p| met(&p[1..])) { None } else { any.into_iter().next() }
+    if any.iter().any(|(p, g)| met(&p[1..], *g)) { None } else { any.first().map(|(p, _)| p.as_str()) }
+}
+
+/// path があるか。glob なら、合うものが 1 つでもあるか
+pub fn exists(path: &str, glob: bool) -> bool {
+    if !glob {
+        return fs::metadata(path).is_ok();
+    }
+    let Ok(pat) = std::ffi::CString::new(path) else { return false };
+    let mut g: libc::glob_t = unsafe { std::mem::zeroed() };
+    let found = unsafe { libc::glob(pat.as_ptr(), 0, None, &mut g) } == 0 && g.gl_pathc > 0;
+    unsafe { libc::globfree(&mut g) };
+    found
 }
 
 /// UNIX 秒を "2026-09-30 10:00:00" に (UTC)
@@ -256,7 +273,10 @@ mod tests {
 
     #[test]
     fn conditions() {
-        let at = |ps: &[&str]| unmet(&ps.iter().map(|p| p.to_string()).collect::<Vec<_>>(), |p| p == "/a" || p == "/b").cloned();
+        let at = |ps: &[&str]| {
+            let v: Vec<_> = ps.iter().map(|p| (p.to_string(), p.ends_with('*'))).collect();
+            unmet(&v, |p, glob| if glob { p == "/g*" } else { p == "/a" || p == "/b" }).map(String::from)
+        };
         assert_eq!(at(&[]), None);
         assert_eq!(at(&["/a", "/b", "!/x"]), None);
         assert_eq!(at(&["/a", "/x"]).as_deref(), Some("/x"));
@@ -265,5 +285,16 @@ mod tests {
         assert_eq!(at(&["|/x", "|!/y"]), None);
         assert_eq!(at(&["|/x", "|/y"]).as_deref(), Some("|/x"));
         assert_eq!(at(&["|/a", "/x"]).as_deref(), Some("/x"));
+        assert_eq!(at(&["|/x", "|/g*"]), None);
+        assert_eq!(at(&["|/x", "|/h*"]).as_deref(), Some("|/x"));
+        assert_eq!(at(&["!/g*"]).as_deref(), Some("!/g*"));
+    }
+
+    #[test]
+    fn glob_conditions() {
+        let u = parse("a.service", "", "[Unit]\nConditionPathExists=|/nothing\nConditionPathExistsGlob=|/de[v]/nul*\n");
+        assert_eq!(u.conds.len(), 2);
+        assert_eq!(unmet(&u.conds, exists), None);
+        assert!(!exists("/dev/nothing*", true) && !exists("/de[v]/null", false));
     }
 }

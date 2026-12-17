@@ -206,8 +206,8 @@ impl Init {
         }
         let u = s.unit.clone();
         self.pending.remove(name);
-        // ConditionPathExists=: 合わなければ起動しないで飛ばす (失敗ではない)
-        if let Some(p) = unit::unmet(&u.cond_paths, |p| fs::metadata(p).is_ok()) {
+        // ConditionPathExists= と ConditionPathExistsGlob=: 合わなければ起動しないで飛ばす (失敗ではない)
+        if let Some(p) = unit::unmet(&u.conds, unit::exists) {
             println!("init: {}: skipped (ConditionPathExists={})", name, p);
             return Ok(());
         }

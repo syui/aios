@@ -1170,6 +1170,8 @@ pub fn init() {
             run(name, test_thread);
         }
     } else {
+        // 起こすのに 3 秒くらいかかるので、起こしているところだと /sys でわかるように (画面を待つもの: aiwm)
+        gpus().for_each(|(i, _)| crate::pci::bind(i, "nvidia"));
         run(b"nvidia", start_thread);
     }
 }
@@ -1205,6 +1207,7 @@ extern "C" fn start_thread() -> ! {
     unlocked(|| {
         let bad = text(unsafe { aios_nv_start() });
         if !bad.is_empty() {
+            gpus().for_each(|(i, _)| crate::pci::unbind(i));
             return println!("nvidia: RM does not start: {}", bad);
         }
         for (i, d) in gpus() {
@@ -1213,7 +1216,6 @@ extern "C" fn start_thread() -> ! {
             let bad = text(unsafe { aios_nv_probe(i as u64 + 1, &mut minor) });
             let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
             if bad.is_empty() {
-                crate::pci::bind(i, "nvidia");
                 if d.always_snoop() {
                     println!("nvidia: {} turned No Snoop back on", d.name());
                 }
@@ -1222,6 +1224,7 @@ extern "C" fn start_thread() -> ! {
                 crate::nvdrm::start(i, d);
                 println!("nvidia: {} {:04x}:{:04x} is running, RM {} ({} ms)", d.name(), d.vendor, d.device, text(unsafe { aios_nv_version() }), ms);
             } else {
+                crate::pci::unbind(i);
                 println!("nvidia: {} {:04x}:{:04x} does not start: {} ({} ms)", d.name(), d.vendor, d.device, bad, ms);
             }
         }

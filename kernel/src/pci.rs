@@ -691,10 +691,18 @@ pub const DRIVER_FILES: [&str; 5] = ["bind", "new_id", "remove_id", "uevent", "u
 /// 装置をつかんだドライバ (DRIVERS の番号 + 1。0 はなし: Linux の dev->driver)
 static BOUND: [core::sync::atomic::AtomicU8; 255] = [const { core::sync::atomic::AtomicU8::new(0) }; 255];
 
-/// ドライバ name が装置 i をつかんだ (Linux の really_probe が driver のリンクを置く)
+/// ドライバ name が装置 i をつかんだ (Linux の really_probe が driver のリンクを置く。起こしはじめる前に置き、
+/// 起きなければ外す: unbind)
 pub fn bind(i: usize, name: &str) {
     if let (Some(k), Some(b)) = (DRIVERS.iter().position(|d| *d == name), BOUND.get(i)) {
         b.store(k as u8 + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(aios_nvidia)]
+pub fn unbind(i: usize) {
+    if let Some(b) = BOUND.get(i) {
+        b.store(0, core::sync::atomic::Ordering::Relaxed);
     }
 }
 

@@ -713,13 +713,27 @@ struct Wm {
     ti_active: Option<(usize, u32)>,
 }
 
+/// 画面を開く。NVIDIA の GPU は起きるのに 3 秒ほどかかり、起動のときに始めると間に合わないので、ドライバがついていて
+/// /dev/dri/card0 がまだなら、できるまで待つ (30 秒まで。起きなければドライバが外れる)
+fn open_screen() -> std::io::Result<fb::Fb> {
+    let starting = || {
+        let drv = std::fs::read_dir("/sys/bus/pci/drivers/nvidia").into_iter().flatten().flatten();
+        !std::path::Path::new("/dev/dri/card0").exists() && drv.into_iter().any(|e| e.file_name().to_string_lossy().contains(':'))
+    };
+    let t0 = std::time::Instant::now();
+    while starting() && t0.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    fb::Fb::open()
+}
+
 fn main() {
     // 版だけ (画面や Wayland を開く前に。aish-pkg test が動くか確かめるのに使う)
     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("aiwm {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let fb = fb::Fb::open().unwrap_or_else(|e| {
+    let fb = open_screen().unwrap_or_else(|e| {
         eprintln!("aiwm: /dev/dri/card0, /dev/fb0: {} (sudo modprobe virtio_gpu、窓は AIOS_DISPLAY=1)", e);
         exit(1)
     });

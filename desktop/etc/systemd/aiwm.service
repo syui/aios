@@ -6,9 +6,11 @@
 [Unit]
 Description=aiwm (Wayland compositor on the screen)
 After=getty.service
-# 画面がない (QEMU を AIOS_DISPLAY なしで起動した) ときは動かさない
+# 画面がない (QEMU を AIOS_DISPLAY なしで起動した) ときは動かさない。NVIDIA の GPU は起きるのに 3 秒ほどかかるので、
+# 起こしているところなら (ドライバがついていれば) 動かす。画面ができるのは aiwm が待つ
 ConditionPathExists=|/dev/dri/card0
 ConditionPathExists=|/dev/fb0
+ConditionPathExistsGlob=|/sys/bus/pci/drivers/nvidia/*:*
 
 [Service]
 User=ai
