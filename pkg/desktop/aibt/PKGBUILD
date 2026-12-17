@@ -1,0 +1,29 @@
+# aibt: Bluetooth のマウス、キーボード、ゲームのコントローラーをつなぐもの。係 (aibt daemon) が USB の Bluetooth の部品と
+#   じかに話し、できた入力の装置を /dev/uhid でカーネルに渡す。aiwm のバーのアイコンと窓、コマンド (aibt scan、aibt connect)。
+#   BlueZ と D-Bus は要らない。このリポジトリの desktop/ から
+pkgname=aibt
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Bluetooth mice, keyboards and game controllers for aios (daemon, aiwm bar icon, command line)'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base' 'aifont' 'firmware-rtl8761bu')
+optdepends=('aiwm: バーのアイコンと、押すと出る窓')
+makedepends=('rustup')
+
+pkgver() {
+  cd "$startdir/../../.."
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD -- desktop)" "$(git log -1 --format=%h -- desktop)"
+}
+
+build() {
+  cd "$startdir/../../../desktop"
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-linux-musl --bin aibt
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aibt" "$pkgdir/usr/bin/aibt"
+  install -Dm644 "$startdir/../../../desktop/etc/systemd/aibt.service" "$pkgdir/usr/lib/systemd/system/aibt.service"
+}

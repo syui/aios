@@ -1,0 +1,13 @@
+# aibt: Bluetooth の係 (マウス、キーボード、ゲームのコントローラー)。最初は無効。有効にするのは sudo systemctl enable --now aibt
+#   部品 (USB の小さなもの) は、あとからさしてもよい。ログは journalctl -u aibt
+[Unit]
+Description=aibt (Bluetooth mice, keyboards and game controllers)
+ConditionPathExists=/dev/uhid
+
+[Service]
+ExecStart=/usr/bin/aibt daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

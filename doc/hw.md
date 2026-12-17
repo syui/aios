@@ -223,7 +223,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   装置 (UEFI の機械や UTM のキーボードとマウス)。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
   リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
   (/dev/input/eventN。名前は「メーカー 製品」、id は BUS_USB と bcdHID)。キー (MSC_SCAN をつけて)、ボタン、相対と絶対の軸、
-  ホイール (REL_WHEEL と REL_WHEEL_HI_RES)、LED。割り込みは MSI-X か INTx。/sys は上の virtio のバスのところ
+  ホイール (縦と横。REL_WHEEL と REL_WHEEL_HI_RES など)、音量や再生のキー (Consumer page)、LED。割り込みは MSI-X か
+  INTx。/sys は上の virtio のバスのところ
   (sysusb.rs)。
   /dev/bus/usb/BBB/DDD (usbfs.rs、Linux の drivers/usb/core/devio.c。189:N で 0600): 読むと descriptor のならび。
   ioctl は CONNECTINFO、CONNINFO_EX、GET_CAPABILITIES、GET_SPEED、GETDRIVER と、ドライバのない口をつかむ
@@ -239,10 +240,16 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (Linux の hub_wq: kthread の usb-hub が、ルートのポートの Port Status Change とハブの状態の変化の端点で知る): 外れた
   装置とその下を消し (evdev と /dev/bus/usb の開いている fd は ENODEV、poll は POLLHUP と POLLERR)、つながった装置を
   数える。devnum は Linux の choose_devnum、inputN は通し番号、eventN は空いているいちばん小さい番号。
-  まだ: USB 3 のハブの下の装置、Consumer のキー (音の大きさなど)、ジョイスティックとペン、LED をつける出力、
+  まだ: USB 3 のハブの下の装置、ジョイスティックとペン、LED をつける出力、
   キーのくり返し、HID とストレージのほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
   ClearPortFeature: STALL)
+- プログラムが作る入力の装置 /dev/uhid (kernel/src/uhid.rs、Linux の drivers/hid/uhid.c。10:239 で 0600): CREATE2 で
+  report descriptor と名前を渡すと、USB の HID と同じ読みかたで /dev/input/eventN になる。INPUT2 に書いた report がイベントに、
+  LED や震えは OUTPUT として読める。fd を閉じると消える。/dev/input の中は、足したときと消したときに inotify に知らせる
+  (aiwm はこれで、あとからつないだマウスに気づく)。DualSense (PS5 のコントローラー) は kernel/src/playstation.rs (Linux の
+  hid-playstation.c) がつき、ボタンとスティック、震え (EV_FF)、ライトバー。まだ: USB のケーブルでつないだ DualSense、動きの
+  センサー、タッチパッド、/sys の LED と電池、hidraw、CREATE (古い形)。test/uhid.c
 - USB のストレージ (kernel/src/usbstor.rs、Linux の drivers/usb/storage と drivers/scsi/sd.c): モジュール usb_storage
   (`sudo modprobe usb-storage`)。class 8、subclass 6、protocol 0x50 (SCSI と Bulk-Only) の口をつかみ、CBW、中身、CSW で
   SCSI のコマンドを送る (INQUIRY、TEST UNIT READY、READ CAPACITY、MODE SENSE、READ(10) と WRITE(10) を 1 回に 240
@@ -526,6 +533,23 @@ aiwm が決めているのは次の 3 つだけなので、ほかのプログラ
 
 窓の絵は desktop/src/lib/panel.rs (角の丸い、少し透ける四角と、字とスイッチ)。音量のキー (`XF86AudioRaiseVolume` など) は、
 壁紙の窓の中に入っているときも aiwm が使う。たしかめ: `test/aiwm-items.py --kernel .`
+
+### Bluetooth (aibt)
+
+マウス、キーボード、ゲームのコントローラー (PS5 の DualSense) をつなぐ。`sudo ap -S aibt` と `sudo systemctl enable --now aibt`。
+Linux はカーネルの Bluetooth の socket と BlueZ が話すが、aios は係 (`aibt daemon`、desktop/src/bt) が usbfs (/dev/bus/usb) で
+USB の部品とじかに話し、できた入力の装置だけを /dev/uhid でカーネルに渡す。カーネルに Bluetooth の話しかたは入れない。
+
+- バーの Bluetooth のアイコンを押し、「デバイスをさがす」。つなぎたいものをペアリングの状態にして、一覧に出たら押す
+  (DualSense は Create と PS を、ライトが速く点滅するまで長押し)。キーボードは、出た数字を打って Enter
+- コマンドなら `aibt scan`、`aibt connect dualsense`、`aibt disconnect ...`、`aibt forget ...`、`aibt off`。`aibt` だけなら一覧と電池
+- 一度つないだものは覚えていて (/var/lib/aibt。鍵があるので root だけが読める)、ボタンを押せばひとりでにつながる。
+  マウスとキーボードは、眠って切れてもカーネルの装置を残す (押したままのキーは離す)
+- 使える部品: 電気を入れるだけで動くもの (CSR など) と、Realtek の RTL8761BU (ファームウェアは firmware-rtl8761bu)
+- 同じ部品を Windows など、ほかの OS でも使うと、鍵は OS ごとなので、あとでペアリングしたほうだけが残る (装置は、部品 1 つに
+  鍵 1 つしか覚えない)
+- まだ: 音 (ヘッドホン)、番地の変わる LE の装置 (RPA)、ほかのファームウェアの要る部品、さがされる側
+- たしかめ: `test/aibt.py --kernel .` (部品と装置 3 つのまねは desktop/examples/btmock.rs)
 
 ### 動かしかたとくらべかた
 

@@ -1,5 +1,6 @@
 [
   {"name":"aiboot","skip":"aios"},
+  {"name":"aibt","skip":"aios"},
   {"name":"aifont","skip":"aios"},
   {"name":"aigpt","skip":"aios"},
   {"name":"aikernel","skip":"aios"},
@@ -35,6 +36,7 @@
   {"from":"arch:file","name":"file","nvchecker":{"from_pattern":"_","git":"https://github.com/file/file.git","prefix":"FILE","source":"git","to_pattern":"."}},
   {"from":"pkgbuild","git":"https://github.com/uutils/findutils","name":"findutils","tag":"^([0-9][0-9A-Za-z.]*)$"},
   {"from":"arch:firefox","name":"firefox","nvchecker":{"regex":"/releases/(\\d+(?:\\.\\d+)*)/","source":"regex","url":"https://archive.mozilla.org/pub/firefox/releases/"}},
+  {"from":"pkgbuild","git":"https://gitlab.com/kernel-firmware/linux-firmware.git","name":"firmware-rtl8761bu","tag":"^(20[0-9]{6})$"},
   {"from":"pkgbuild","git":"https://github.com/fmtlib/fmt.git","name":"fmt","tag":"^(12\\.1\\.[0-9]+)$"},
   {"from":"arch:fontconfig","name":"fontconfig","nvchecker":{"git":"https://gitlab.freedesktop.org/fontconfig/fontconfig.git","source":"git"}},
   {"from":"arch:freetype2","name":"freetype2","nvchecker":{"from_pattern":"VER-(\\d+)-(\\d+)-(\\d+)","git":"https://gitlab.freedesktop.org/freetype/freetype.git","source":"git","to_pattern":"\\1.\\2.\\3"}},
