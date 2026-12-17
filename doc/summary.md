@@ -196,7 +196,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 ### デスクトップ（`desktop/`）
 
-- **aiwm**: タイル型の Wayland コンポジタ（sway に近い設定）。**aiterm**: 端末。**aifont**: フォント
+- **aiwm**: タイル型の Wayland コンポジタ（sway に近い設定。`include` で既定に足すだけ、`aiwm reload` で窓を開いたまま読みなおす）。**aiterm**: 端末。**aifont**: フォント
 - 日本語入力は aime（mozc の辞書と zenz のモデル）
 - Firefox（Wayland だけ）、Blender、VLC がパッケージにある。絵は CPU で描く（llvmpipe / lavapipe）
 - クリップボードは窓から窓へ運ぶ。aiclip を入れると、履歴が残り、持っていた窓が終わっても消えない。aiterm は Ctrl+Shift+C と Ctrl+Shift+V (doc/hw.md)。窓から窓へのドラッグと primary selection はまだ

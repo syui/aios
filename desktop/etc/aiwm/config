@@ -1,5 +1,10 @@
 # aiwm の設定 (sway と同じ書き方)。~/.config/aiwm/config があれば、こちらの代わりにそれを読む
-#   cp /etc/aiwm/config ~/.config/aiwm/config して書きかえる。読みなおすには aiwm を起動しなおす
+#   自分の設定には、このファイルを読みこむ include と、足したいものだけを書けばよい。新しい版の既定は、そのまま入ってくる:
+#     include /etc/aiwm/config
+#     bindsym $mod+t exec aiterm --opacity 1
+#   同じキーの bindsym は、あとに書いたほうになる。外すなら unbindsym $mod+b。$mod や $term を変えるなら、include の前に set
+#   読みなおすのは $mod+Shift+c か、端末で aiwm reload (窓はそのまま)。書きまちがいをさがすのは aiwm -C
+#   exec は起きたときだけ、exec_always は読みなおしたときにも動く。for_window は、あとから開いた窓にきく
 
 # 修飾キー: Mod1 は Alt (Mac の Option)、Mod4 は Super (Windows キー、Mac の Command)
 #   aarch64 の既定は Mod1 (Mac の QEMU の窓では Command が QEMU に取られることがある)、x86_64 (PC) の既定は Mod4
@@ -84,7 +89,8 @@ bindsym $mod+Ctrl+Down resize grow height 20 px
 # for_window [app_id="..."] wallpaper enable
 bindsym Space+Return wallpaper toggle
 
-# aiwm を終わる
+# 設定を読みなおす / aiwm を終わる
+bindsym $mod+Shift+c reload
 bindsym $mod+Shift+e exit
 
 # キーボードの配列 (us か jp)。端末などには XKB_DEFAULT_LAYOUT で伝わる

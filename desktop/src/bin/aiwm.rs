@@ -1,7 +1,8 @@
 // aiwm: aios のタイル型 Wayland コンポジタ (sway の小さな親戚)
 //   画面 (/dev/dri/card0 の KMS、なければ /dev/fb0: lib/fb.rs と lib/drm.rs) とキーボード・マウス (/dev/input/event*) を持ち、
 //   $XDG_RUNTIME_DIR/wayland-0 で Wayland のクライアント (aiterm など) を待つ。
-//   窓は横に並べる (sway の splith)。設定は ~/.config/aiwm/config か /etc/aiwm/config (sway と同じ書き方)
+//   窓は横に並べる (sway の splith)。設定は ~/.config/aiwm/config か /etc/aiwm/config (sway と同じ書き方。lib/config.rs)。
+//   窓を開いたまま読みなおすのは bindsym の reload か `aiwm reload`、書きまちがいをさがすのは `aiwm -C`
 //
 // できる Wayland: wl_compositor, wl_subcompositor, wl_shm, wl_seat (キーボード、ポインタ), wl_output,
 //   xdg_wm_base (toplevel と popup: メニューや候補の一覧)、入力メソッド (日本語入力の aime wayland など):
@@ -30,6 +31,8 @@ mod dma;
 mod input;
 #[path = "../lib/keys.rs"]
 mod keys;
+#[path = "../lib/config.rs"]
+mod config;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/text.rs"]
@@ -41,12 +44,14 @@ mod about;
 #[path = "../lib/wl.rs"]
 mod wl;
 
+use config::{Action, Binding, Config, Layout};
 use keys::Mods;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::exit;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicI32, Ordering};
 use wl::{Arg, Conn, Msg};
 
 /// 窓のまわりの線の太さと色、窓どうしの余白、角の丸み
@@ -70,7 +75,6 @@ const SHADOW: i32 = 32;
 const SHADOW_Y: i32 = 10;
 const SHADOW_A: (f32, f32) = (120.0, 70.0);
 const FOCUS: u32 = 0xf5c518;
-const DESK: u32 = 0x0e1018;
 const BAR_H: i32 = 28;
 const BAR_BG: u32 = 0x0b0d14;
 /// バーの濃さ (うしろが透ける) と、押したところやいまのワークスペースの、白の濃さ
@@ -92,8 +96,7 @@ const ITEM_RETRY_MS: u32 = 5000;
 const PANEL_GAP: i32 = 6;
 /// 押してからパネルの窓が来るまで待つ時間 (そのあいだにまた押しても、2 つ目は動かさない)
 const PANEL_WAIT_MS: u32 = 3000;
-// 浮いた窓: move と resize の 1 回ぶん (書いていないとき)、重なったときにずらす幅、いちばん小さい大きさ
-const STEP: i32 = 10;
+// 浮いた窓: 重なったときにずらす幅、いちばん小さい大きさ
 const CASCADE: i32 = 32;
 const SMALLEST: (i32, i32) = (120, 64);
 /// 浮いた窓を端へ動かしても、これだけは画面に残す (帯をつかめるように)
@@ -755,16 +758,6 @@ enum Part {
     Knob(Knob),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Layout {
-    /// 横に並べる (sway の splith)
-    SplitH,
-    /// 縦に積む (splitv)
-    SplitV,
-    /// タブ (tabbed): 作業中の窓だけを大きく、上にタブ
-    Tabbed,
-}
-
 /// ワークスペース: 窓の並びと、その中の作業中の窓
 struct Ws {
     wins: Vec<Win>,
@@ -781,28 +774,6 @@ impl Ws {
     }
 }
 
-enum Action {
-    Exec(String),
-    Kill,
-    /// focus left など: 向き (横、縦)
-    Focus(i32, i32),
-    /// focus mode_toggle: 浮いた窓とタイルの窓のあいだを移る
-    FocusMode,
-    /// move left など: 向きと、浮いた窓を動かす大きさ
-    Move(i32, i32, i32),
-    /// resize grow width など: 浮いた窓の大きさを変える (横、縦)
-    Resize(i32, i32),
-    Workspace(u32),
-    MoveTo(u32),
-    Layout(Option<Layout>),
-    Fullscreen,
-    /// floating toggle: 作業中の窓を浮かせる / タイルに戻す
-    FloatToggle,
-    /// wallpaper toggle: 壁紙の窓の中に入る / 出る
-    Wallpaper,
-    Exit,
-}
-
 /// つかんでいる窓。ポインタからのずれ (左ボタン: 左上のかど。右ボタン: 右下のかどで、大きさを変える)
 #[derive(Clone, Copy)]
 struct Drag {
@@ -812,35 +783,13 @@ struct Drag {
     size: bool,
 }
 
-struct Binding {
-    mods: u32,
-    /// 押す順のキー。2 つ以上なら、そろえて押しつづけたとき (HOLD_MS)
-    keys: Vec<u16>,
-    action: Action,
-}
-
-struct Config {
-    binds: Vec<Binding>,
-    layout: String,
-    autostart: Vec<String>,
-    bg: u32,
-    /// バー: None なら出さない。(上か, status_command)
-    bar: Option<(bool, Option<String>)>,
-    /// バーの右のアイコン (item) のプログラム。None なら既定 (ITEMS)
-    items: Option<Vec<String>>,
-    /// floating_modifier: これを押しながらドラッグで浮いた窓を動かす
-    float_mod: u32,
-    /// for_window [app_id="..."] floating enable の app_id
-    float_apps: Vec<String>,
-    /// for_window [app_id="..."] wallpaper enable の app_id
-    wall_apps: Vec<String>,
-}
-
 /// 子の標準出力を 1 行ずつ読む口 (status_command と、バーのアイコン)
 #[derive(Default)]
 struct Feed {
     fd: Option<RawFd>,
     buf: Vec<u8>,
+    /// 書いている子 (片づけたら 0)
+    pid: i32,
 }
 
 impl Feed {
@@ -862,6 +811,17 @@ impl Feed {
         self.buf.drain(..=end);
         text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string())
     }
+
+    /// もう要らない: 子を終わらせて、口を閉じる
+    fn stop(&mut self) {
+        if self.pid > 0 {
+            unsafe { libc::kill(self.pid, libc::SIGTERM) };
+        }
+        if let Some(fd) = self.fd {
+            unsafe { libc::close(fd) };
+        }
+        *self = Feed::default();
+    }
 }
 
 /// バーのアイコン。はじめのものは左の端の ai のアイコン (押すと aiwm panel)。あとは右に並ぶもので、CMD bar が 1 行書くたびに、その字をアイコンにする。押すと CMD panel を動かし、app_id が
@@ -874,6 +834,13 @@ struct Item {
     feed: Feed,
     /// 次に動かしてみる時刻 (入っていないか、終わったとき)。None なら動かさない (ai のアイコン)
     next: Option<u32>,
+}
+
+impl Item {
+    fn new(cmd: String) -> Item {
+        let name = cmd.split_whitespace().next().and_then(|w| w.rsplit('/').next()).unwrap_or_default().to_string();
+        Item { cmd, name, icon: String::new(), feed: Feed::default(), next: Some(wl::now_ms()) }
+    }
 }
 
 /// 出ているパネルと、そのアイコン (何番目か)
@@ -956,9 +923,13 @@ struct Wm {
     keymap_size: u32,
     env: Vec<(String, String)>,
     quit: bool,
+    /// 設定を読みなおす (reload か SIGUSR1)
+    stale: bool,
     /// バーの右に出すもの (status_command の最後の行。なければ時計)
     status: String,
     status_feed: Feed,
+    /// 動かしている status_command
+    status_cmd: Option<String>,
     clock: String,
     /// バーの右のアイコンと、出ているパネル、パネルを待っているアイコン (何番目か、押した時刻)
     items: Vec<Item>,
@@ -998,6 +969,11 @@ fn main() {
         about::run();
         return;
     }
+    match std::env::args().nth(1).as_deref() {
+        Some("reload") => exit(tell_reload()),
+        Some("-C" | "--validate") => exit(complain(&config::load()) as i32),
+        _ => {}
+    }
     let fb = open_screen().unwrap_or_else(|e| {
         eprintln!("aiwm: /dev/dri/card0, /dev/fb0: {} (sudo modprobe virtio_gpu、窓は AIOS_DISPLAY=1)", e);
         exit(1)
@@ -1006,7 +982,9 @@ fn main() {
     if inputs.is_empty() {
         eprintln!("aiwm: no /dev/input/event* (sudo modprobe virtio_input, or usbhid for USB)");
     }
-    let config = load_config();
+    let config = config::load();
+    complain(&config);
+    let wake = wake_pipe();
     let (dir, listen) = open_socket().unwrap_or_else(|e| {
         eprintln!("aiwm: {}", e);
         exit(1)
@@ -1071,8 +1049,10 @@ fn main() {
         keymap_size,
         env,
         quit: false,
+        stale: false,
         status: String::new(),
         status_feed: Feed::default(),
+        status_cmd: None,
         clock: String::new(),
         items: vec![],
         panel: None,
@@ -1083,32 +1063,78 @@ fn main() {
         selection: None,
         turn: 0,
     };
-    if let Some((_, Some(cmd))) = wm.config.bar.clone() {
-        wm.status_feed.fd = wm.spawn_piped(&cmd);
-    }
-    if wm.config.bar.is_some() {
-        let me = std::env::current_exe().map_or("aiwm".into(), |p| p.to_string_lossy().into_owned());
-        wm.items = vec![Item { cmd: me, name: about::APP.into(), icon: AI.into(), feed: Feed::default(), next: None }];
-        let cmds = wm.config.items.clone().unwrap_or_else(|| ITEMS.map(String::from).to_vec());
-        wm.items.extend(cmds.into_iter().map(|cmd| {
-            let name = cmd.split_whitespace().next().and_then(|w| w.rsplit('/').next()).unwrap_or_default().to_string();
-            Item { cmd, name, icon: String::new(), feed: Feed::default(), next: Some(wl::now_ms()) }
-        }));
-    }
+    wm.start_bar();
     // カーソルを画面の側 (DRM の cursor plane) に出せれば、その絵を渡す (動かしても下の窓を描きなおさない)
     if wm.fb.hw_cursor() {
         wm.fb.set_cursor(&cursor_image(), CURSOR_W as usize, CURSOR_H as usize, (0, 0));
     }
     eprintln!("aiwm: {}x{} ({}), WAYLAND_DISPLAY={}/wayland-0", w, h, wm.fb.kind(), dir);
-    for cmd in wm.config.autostart.clone() {
-        wm.spawn(&cmd);
+    for cmd in wm.config.autostart.iter().chain(&wm.config.always) {
+        wm.spawn(cmd);
     }
-    wm.run();
+    wm.run(wake);
     if wm.fb.flips().is_none() {
         wm.fb.fill(0);
         wm.fb.present();
     }
     let _ = std::fs::remove_file(format!("{}/wayland-0", dir));
+}
+
+/// 設定の飛ばした行を言う。あれば true
+fn complain(c: &Config) -> bool {
+    for e in &c.errors {
+        eprintln!("aiwm: config: {}", e);
+    }
+    !c.errors.is_empty()
+}
+
+/// SIGUSR1 が来たら 1 バイト書く口
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+
+/// SIGUSR1 (aiwm reload が送る) で読めるようになる口。-1 なら作れなかった
+fn wake_pipe() -> RawFd {
+    extern "C" fn woken(_: i32) {
+        unsafe { libc::write(WAKE.load(Ordering::Relaxed), b"r".as_ptr() as *const _, 1) };
+    }
+    let mut p = [-1; 2];
+    if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        eprintln!("aiwm: pipe: {}", std::io::Error::last_os_error());
+        return -1;
+    }
+    WAKE.store(p[1], Ordering::Relaxed);
+    unsafe {
+        let mut a: libc::sigaction = std::mem::zeroed();
+        a.sa_sigaction = woken as *const () as usize;
+        a.sa_flags = libc::SA_RESTART;
+        libc::sigaction(libc::SIGUSR1, &a, std::ptr::null_mut());
+    }
+    p[0]
+}
+
+/// aiwm reload: 動いている aiwm に、設定を読みなおすようにいう。書きまちがいは、ここでも言う
+fn tell_reload() -> i32 {
+    complain(&config::load());
+    for dir in runtime_dirs() {
+        let Ok(mut lock) = std::fs::File::open(format!("{}/wayland-0.lock", dir)) else { continue };
+        // 握れたら、持ち主はもういない
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            continue;
+        }
+        let mut pid = String::new();
+        let _ = std::io::Read::read_to_string(&mut lock, &mut pid);
+        // 書いていない (読みなおせない前の版か、ほかのコンポジタ) なら送らない: SIGUSR1 で終わってしまう
+        let Some(pid) = pid.trim().parse::<i32>().ok().filter(|p| *p > 1) else {
+            eprintln!("aiwm: the running aiwm cannot reload (it is older): start it again");
+            return 1;
+        };
+        if unsafe { libc::kill(pid, libc::SIGUSR1) } != 0 {
+            eprintln!("aiwm: {}: {}", pid, std::io::Error::last_os_error());
+            return 1;
+        }
+        return 0;
+    }
+    eprintln!("aiwm: not running");
+    1
 }
 
 /// キーボードの配列 (xkb_layout) の xkb キーマップを memfd に書く: (fd, NUL までの大きさ)。
@@ -1134,15 +1160,19 @@ fn make_keymap(layout: &str) -> (RawFd, u32) {
     (fd, data.len() as u32)
 }
 
-/// $XDG_RUNTIME_DIR (なければ /run/user/UID、だめなら /tmp/runtime-UID) に wayland-0 を作って listen
-fn open_socket() -> Result<(String, RawFd), String> {
+/// ソケットを置くところ: $XDG_RUNTIME_DIR。なければ /run/user/UID、だめなら /tmp/runtime-UID
+fn runtime_dirs() -> Vec<String> {
     let uid = unsafe { libc::getuid() };
-    let dirs: Vec<String> = match std::env::var("XDG_RUNTIME_DIR") {
+    match std::env::var("XDG_RUNTIME_DIR") {
         Ok(d) if !d.is_empty() => vec![d],
         _ => vec![format!("/run/user/{}", uid), format!("/tmp/runtime-{}", uid)],
-    };
+    }
+}
+
+/// runtime_dirs に wayland-0 を作って listen
+fn open_socket() -> Result<(String, RawFd), String> {
     let mut last = String::new();
-    for dir in dirs {
+    for dir in runtime_dirs() {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             last = format!("{}: {}", dir, e);
             continue;
@@ -1159,6 +1189,10 @@ fn open_socket() -> Result<(String, RawFd), String> {
             }
             continue;
         }
+        // aiwm reload が見る番号
+        let pid = format!("{}\n", std::process::id());
+        unsafe { libc::ftruncate(lock, 0) };
+        unsafe { libc::write(lock, pid.as_ptr() as *const _, pid.len()) };
         let _ = std::fs::remove_file(&path);
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
         if fd < 0 {
@@ -1183,155 +1217,9 @@ fn input_abs_max(_inputs: &input::Inputs) -> (i32, i32) {
     (32767, 32767)
 }
 
-// ---- 設定 ----
-
-const DEFAULT_CONFIG: &str = include_str!("../../etc/aiwm/config");
-
-fn load_config() -> Config {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let text = [format!("{}/.config/aiwm/config", home), "/etc/aiwm/config".to_string()]
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
-    parse_config(&text)
-}
-
-fn parse_config(text: &str) -> Config {
-    let mut vars: Vec<(String, String)> = vec![];
-    let mut c = Config { binds: vec![], layout: String::new(), autostart: vec![], bg: DESK, bar: None, items: None, float_mod: keys::MOD_ALT, float_apps: vec![], wall_apps: vec![] };
-    let mut in_bar = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // bar { ... }
-        if in_bar {
-            let bar = c.bar.get_or_insert((true, None));
-            let ws: Vec<&str> = line.split_whitespace().collect();
-            match ws.as_slice() {
-                ["}"] => in_bar = false,
-                ["position", pos] => bar.0 = *pos != "bottom",
-                ["status_command", rest @ ..] => bar.1 = Some(rest.join(" ")),
-                ["item", "none"] => c.items = Some(vec![]),
-                ["item", rest @ ..] if !rest.is_empty() => c.items.get_or_insert_default().push(rest.join(" ")),
-                _ => eprintln!("aiwm: config: bar: ignored: {}", line),
-            }
-            continue;
-        }
-        if line == "bar {" || line == "bar{" {
-            in_bar = true;
-            c.bar.get_or_insert((true, None));
-            continue;
-        }
-        let mut line = line.to_string();
-        // 長い名前から置きかえる ($mod と $mod2 など)
-        let mut vs = vars.clone();
-        vs.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
-        for (k, v) in &vs {
-            line = line.replace(k.as_str(), v);
-        }
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.as_slice() {
-            ["set", k, v @ ..] => vars.push((k.to_string(), v.join(" "))),
-            ["bindsym", combo, cmd @ ..] => {
-                let Some((mods, keys)) = parse_combo(combo) else {
-                    eprintln!("aiwm: config: unknown key {}", combo);
-                    continue;
-                };
-                let action = match cmd {
-                    ["exec", rest @ ..] => Action::Exec(rest.join(" ")),
-                    ["kill"] => Action::Kill,
-                    ["focus", "mode_toggle"] => Action::FocusMode,
-                    ["focus", d] if direction(d).is_some() => {
-                        let (x, y) = direction(d).unwrap();
-                        Action::Focus(x, y)
-                    }
-                    ["move", d] | ["move", d, _] | ["move", d, _, "px"] if direction(d).is_some() => {
-                        let (x, y) = direction(d).unwrap();
-                        Action::Move(x, y, cmd.get(2).and_then(|n| n.parse().ok()).unwrap_or(STEP))
-                    }
-                    ["resize", how @ ("grow" | "shrink"), side @ ("width" | "height"), rest @ ..] => {
-                        let n = rest.first().and_then(|n| n.parse().ok()).unwrap_or(STEP) * if *how == "grow" { 1 } else { -1 };
-                        if *side == "width" { Action::Resize(n, 0) } else { Action::Resize(0, n) }
-                    }
-                    ["workspace", "number", n] | ["workspace", n] if n.parse::<u32>().is_ok() => Action::Workspace(n.parse().unwrap()),
-                    ["move", "container" | "window", "to", "workspace", "number", n] | ["move", "container" | "window", "to", "workspace", n]
-                        if n.parse::<u32>().is_ok() =>
-                    {
-                        Action::MoveTo(n.parse().unwrap())
-                    }
-                    ["layout", "splith"] => Action::Layout(Some(Layout::SplitH)),
-                    ["layout", "splitv"] => Action::Layout(Some(Layout::SplitV)),
-                    ["layout", "tabbed" | "stacking"] => Action::Layout(Some(Layout::Tabbed)),
-                    ["layout", "toggle", "split"] => Action::Layout(None),
-                    ["fullscreen"] | ["fullscreen", "toggle"] => Action::Fullscreen,
-                    ["floating", "toggle"] => Action::FloatToggle,
-                    ["wallpaper", "toggle"] => Action::Wallpaper,
-                    ["exit"] => Action::Exit,
-                    _ => {
-                        eprintln!("aiwm: config: unknown command {}", cmd.join(" "));
-                        continue;
-                    }
-                };
-                c.binds.push(Binding { mods, keys, action });
-            }
-            ["exec", rest @ ..] => c.autostart.push(rest.join(" ")),
-            ["floating_modifier", m, ..] => match parse_combo(&format!("{}+a", m)) {
-                Some((mods, _)) => c.float_mod = mods,
-                None => eprintln!("aiwm: config: unknown modifier {}", m),
-            },
-            ["for_window", crit, what @ ("floating" | "wallpaper"), "enable"] => {
-                // [app_id="firefox"] だけ
-                let apps = if *what == "floating" { &mut c.float_apps } else { &mut c.wall_apps };
-                match crit.strip_prefix("[app_id=").and_then(|r| r.strip_suffix(']')) {
-                    Some(id) => apps.push(id.trim_matches('"').to_string()),
-                    None => eprintln!("aiwm: config: for_window: only [app_id=\"...\"]: {}", crit),
-                }
-            }
-            ["input", _, "xkb_layout", l] => c.layout = l.to_string(),
-            ["output", _, "bg", color, ..] => {
-                if let Ok(v) = u32::from_str_radix(color.trim_start_matches('#'), 16) {
-                    c.bg = v;
-                }
-            }
-            _ => eprintln!("aiwm: config: ignored: {}", line),
-        }
-    }
-    c
-}
-
-fn direction(s: &str) -> Option<(i32, i32)> {
-    match s {
-        "left" | "prev" => Some((-1, 0)),
-        "right" | "next" => Some((1, 0)),
-        "up" => Some((0, -1)),
-        "down" => Some((0, 1)),
-        _ => None,
-    }
-}
-
 /// for_window の app_id。".*" はどの窓にも合う
 fn named(apps: &[String], id: &str) -> bool {
     apps.iter().any(|a| a == ".*" || a == id)
-}
-
-/// 修飾キーと、ほかのキー (1 つ以上、書いた順)
-fn parse_combo(s: &str) -> Option<(u32, Vec<u16>)> {
-    let (mut m, mut keys) = (0, vec![]);
-    for p in s.split('+') {
-        m |= match p.to_ascii_lowercase().as_str() {
-            "shift" => keys::MOD_SHIFT,
-            "ctrl" | "control" => keys::MOD_CTRL,
-            "mod1" | "alt" => keys::MOD_ALT,
-            "mod4" | "super" | "logo" => keys::MOD_LOGO,
-            _ => {
-                keys.push(keys::code_of_name(p)?);
-                0
-            }
-        };
-    }
-    (!keys.is_empty()).then_some((m, keys))
 }
 
 // ---- 本体 ----
@@ -1383,7 +1271,7 @@ impl Wm {
         self.mark(0, h);
     }
 
-    fn run(&mut self) {
+    fn run(&mut self, wake: RawFd) {
         let mut last_frame = 0u32;
         while !self.quit {
             // 待つもの: listen、クライアント、入力
@@ -1403,6 +1291,8 @@ impl Wm {
             for f in std::iter::once(&self.status_feed).chain(self.items.iter().map(|i| &i.feed)) {
                 pfds.push(libc::pollfd { fd: f.fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 });
             }
+            let wake_at = pfds.len();
+            pfds.push(libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 });
             // めくり終わったできごとと、GPU が描き終わるのを待っている commit
             let flips = self.fb.flips().is_some();
             let card_at = pfds.len();
@@ -1480,6 +1370,15 @@ impl Wm {
                 }
             }
             self.held();
+            if pfds[wake_at].revents & libc::POLLIN != 0 {
+                let mut b = [0u8; 64];
+                unsafe { libc::read(wake, b.as_mut_ptr() as *mut _, b.len()) };
+                self.stale = true;
+            }
+            // bindsym の番号を使い終わったここで
+            if std::mem::take(&mut self.stale) {
+                self.reload();
+            }
             self.tick();
             self.start_items();
             if flips && self.flip_at().is_some_and(|t| t <= now_us()) {
@@ -1510,7 +1409,94 @@ impl Wm {
                 self.drop_client(id);
             }
             // 終わった子を片づける
-            while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+            loop {
+                let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+                if pid <= 0 {
+                    break;
+                }
+                // その番号は、もうほかの子のものになりうる
+                for f in std::iter::once(&mut self.status_feed).chain(self.items.iter_mut().map(|i| &mut i.feed)).filter(|f| f.pid == pid) {
+                    f.pid = 0;
+                }
+            }
+        }
+    }
+
+    /// 設定を読みなおす。窓も、動いているプログラムもそのまま: exec は動かさない (exec_always は動かす)。
+    /// for_window と配列の環境変数は、これから出る窓に
+    fn reload(&mut self) {
+        let new = config::load();
+        complain(&new);
+        eprintln!("aiwm: reloaded the config");
+        // 覚えている bindsym の番号は、もうちがうもの
+        self.hold = None;
+        self.again = None;
+        let old = std::mem::replace(&mut self.config, new);
+        if old.layout != self.config.layout {
+            self.change_keymap();
+        }
+        // 壁紙の中にいて、出る操作がなくなったら、閉じこめない
+        if self.inside && !self.config.binds.iter().any(|b| b.action == Action::Wallpaper) {
+            self.enter_wall(false);
+        }
+        self.start_bar();
+        self.relayout();
+        self.mark_all();
+        for cmd in &self.config.always {
+            self.spawn(cmd);
+        }
+    }
+
+    /// 配列を変えて、つないでいるキーボードにも知らせる
+    fn change_keymap(&mut self) {
+        // 前の fd は、まだ送っていないメッセージにあるかもしれないので閉じない
+        (self.keymap_fd, self.keymap_size) = make_keymap(&self.config.layout);
+        self.env.retain(|(k, _)| k != "XKB_DEFAULT_LAYOUT");
+        if !self.config.layout.is_empty() {
+            self.env.push(("XKB_DEFAULT_LAYOUT".into(), self.config.layout.clone()));
+        }
+        let format = if self.keymap_size > 0 { 1 } else { 0 };
+        let grab = self.im_grab();
+        for (id, c) in self.clients.iter_mut() {
+            for k in c.keyboards.iter().copied().chain(grab.filter(|g| g.0 == *id).map(|g| g.1)) {
+                c.conn.send(k, 0, &[Arg::U(format), Arg::Fd(self.keymap_fd), Arg::U(self.keymap_size)]);
+            }
+        }
+    }
+
+    /// バーのプログラムを、設定のとおりに。前から動いているものは、そのまま使う
+    fn start_bar(&mut self) {
+        let status = self.config.bar.as_ref().and_then(|b| b.1.clone());
+        if status != self.status_cmd {
+            self.status_feed.stop();
+            self.status.clear();
+            self.clock.clear();
+            if let Some(cmd) = &status {
+                self.status_feed = self.spawn_piped(cmd);
+            }
+            self.status_cmd = status;
+        }
+        let cmds = match (&self.config.bar, &self.config.items) {
+            (None, _) => vec![],
+            (_, Some(items)) => items.clone(),
+            _ => ITEMS.map(String::from).to_vec(),
+        };
+        if self.config.bar.is_some() == !self.items.is_empty() && self.items.iter().skip(1).map(|i| &i.cmd).eq(&cmds) {
+            return;
+        }
+        self.close_panel();
+        self.opening = None;
+        let mut had = std::mem::take(&mut self.items);
+        if self.config.bar.is_some() {
+            let me = std::env::current_exe().map_or("aiwm".into(), |p| p.to_string_lossy().into_owned());
+            self.items.push(Item { cmd: me, name: about::APP.into(), icon: AI.into(), feed: Feed::default(), next: None });
+            for cmd in cmds {
+                let at = had.iter().position(|i| i.next.is_some() && i.cmd == cmd);
+                self.items.push(at.map(|i| had.remove(i)).unwrap_or_else(|| Item::new(cmd)));
+            }
+        }
+        for mut i in had {
+            i.feed.stop();
         }
     }
 
@@ -3807,6 +3793,7 @@ impl Wm {
                 }
             }
             Action::Wallpaper => self.enter_wall(!self.inside),
+            Action::Reload => self.stale = true,
             Action::Exit => self.quit = true,
         }
     }
@@ -4572,18 +4559,27 @@ impl Wm {
         }
     }
 
-    /// cmd を動かし、その標準出力を読む fd
-    fn spawn_piped(&self, cmd: &str) -> Option<RawFd> {
+    /// cmd を動かし、その標準出力を読む
+    fn spawn_piped(&self, cmd: &str) -> Feed {
         use std::os::fd::IntoRawFd;
         let mut c = std::process::Command::new("/bin/sh");
         c.arg("-c").arg(cmd).stdout(std::process::Stdio::piped());
         for (k, v) in &self.env {
             c.env(k, v);
         }
-        let child = c.spawn().map_err(|e| eprintln!("aiwm: {}: {}", cmd, e)).ok()?;
-        let fd = child.stdout?.into_raw_fd();
-        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
-        Some(fd)
+        let child = match c.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("aiwm: {}: {}", cmd, e);
+                return Feed::default();
+            }
+        };
+        let pid = child.id() as i32;
+        let fd = child.stdout.map(|o| o.into_raw_fd());
+        if let Some(fd) = fd {
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+        }
+        Feed { fd, buf: vec![], pid }
     }
 
     /// 題の帯とバーの名前を描きなおす
@@ -4620,10 +4616,10 @@ impl Wm {
             if it.feed.fd.is_some() || it.next.is_none_or(|t| (now.wrapping_sub(t) as i32) < 0) {
                 continue;
             }
-            let fd = if installed(&it.cmd) { self.spawn_piped(&format!("exec {} bar", it.cmd)) } else { None };
+            let feed = if installed(&it.cmd) { self.spawn_piped(&format!("exec {} bar", it.cmd)) } else { Feed::default() };
             let it = &mut self.items[i];
             it.next = Some(now.wrapping_add(ITEM_RETRY_MS));
-            it.feed.fd = fd;
+            it.feed = feed;
         }
     }
 

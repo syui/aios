@@ -537,6 +537,29 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
 - 大きなものも、読まない相手にも、止まらずに少しずつ送る (8 MB まで)
 - たしかめ: `test/aiterm.py --kernel .`
 
+### 設定 (include と reload)
+
+sway と同じ書き方 (desktop/src/lib/config.rs)。読むのは `~/.config/aiwm/config`、なければ `/etc/aiwm/config`。自分のファイルには、
+既定を読みこむ `include` と、足したいものだけを書く。写さないので、新しい版の既定のキーもそのまま入る:
+
+```
+set $mod Mod4                                   # 既定の $mod や $term を変えるなら、include の前に
+include /etc/aiwm/config
+for_window [app_id=".*"] floating enable
+bindsym $mod+t exec aiterm --opacity 1          # 同じキーは、あとに書いたほう。外すのは unbindsym $mod+b
+```
+
+- `include` は `~/` と、ファイルの名前の `*` を 1 つ使える。/ ではじまらなければ、書いてあるファイルのとなりから。同じファイルは 1 度だけ
+- sway とちがうのは 1 つ: include の前に set した変数は、読みこんだファイルの中の set では変わらない (sway では上書きされるので、
+  $mod を変えるには写すしかない)
+- 読みなおすのは `$mod+Shift+c` (`reload`) か、端末や ssh から `aiwm reload`。窓もプログラムもそのまま。`exec` は動きなおさず、
+  `exec_always` は動く。`for_window` は、あとから開いた窓に。バーのアイコンは、書いてあるものが同じなら動いたまま。配列は開いている
+  窓にも新しいキーマップを送る (aiterm だけは、開きなおしてから)
+- わからない行は飛ばして、`aiwm: config: ファイル:行: わけ` と言う (サービスなら /var/log/aiwm.service.log)。`aiwm -C` は、さがすだけで、
+  あれば 1 で終わる
+- `aiwm reload` は、wayland-0.lock に書いてある番号へ SIGUSR1 を送る。書いていなければ (読みなおせない前の版) 送らない
+- たしかめ: `test/aiwm-reload.py --kernel .` と、config.rs の単体テスト
+
 ### 浮いた窓 (自由ウィンドウ)
 
 `for_window [app_id=".*"] floating enable` と書けば、どの窓もはじめから浮く (ひとつだけなら `$mod+Shift+space`)。キーだけで、

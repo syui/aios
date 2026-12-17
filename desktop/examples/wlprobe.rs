@@ -106,6 +106,7 @@ fn main() {
     let mut size = (0, 0);
     let mut buf = None;
     let (mut lock, mut frame, mut frames, mut last) = (0, 0, 0u32, wl::now_ms());
+    let mut keymaps = 0;
     loop {
         p.wait();
         while let Some(mut m) = p.conn.next() {
@@ -151,9 +152,14 @@ fn main() {
                     draw(&mut p, surface, buf, &mut frame, true);
                 }
                 // wl_keyboard: keymap (0)、enter (1)、leave (2)、key (3)、modifiers (4)
-                (id, 0) if id == kbd => unsafe {
-                    p.conn.take_fd().map(|fd| libc::close(fd));
-                },
+                (id, 0) if id == kbd => {
+                    p.conn.take_fd().map(|fd| unsafe { libc::close(fd) });
+                    // はじめのもののあとに、また来たら
+                    if keymaps > 0 {
+                        say("keymap");
+                    }
+                    keymaps += 1;
+                }
                 (id, 1) if id == kbd => say("kbd enter"),
                 (id, 2) if id == kbd => say("kbd leave"),
                 (id, 3) if id == kbd => {
