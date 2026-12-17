@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
 /// 1 回に送る fd の数の上限 (libwayland と同じ)
 const MAX_FDS_OUT: usize = 28;
@@ -30,6 +30,8 @@ pub struct Conn {
     rfds: VecDeque<RawFd>,
     wbuf: Vec<u8>,
     wfds: Vec<RawFd>,
+    /// 送りおわったら閉じる fd
+    given: Vec<OwnedFd>,
 }
 
 pub struct Msg {
@@ -41,7 +43,7 @@ pub struct Msg {
 
 impl Conn {
     pub fn new(fd: RawFd) -> Conn {
-        Conn { fd, rbuf: Vec::new(), rfds: VecDeque::new(), wbuf: Vec::new(), wfds: Vec::new() }
+        Conn { fd, rbuf: Vec::new(), rfds: VecDeque::new(), wbuf: Vec::new(), wfds: Vec::new(), given: vec![] }
     }
 
     /// $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY (既定 wayland-0) につなぐ
@@ -153,6 +155,13 @@ impl Conn {
         self.wbuf[start + 4..start + 8].copy_from_slice(&(size << 16 | op as u32).to_le_bytes());
     }
 
+    /// 最後の引数に fd をつけて送る。fd は送りおわったら閉じる
+    pub fn send_fd(&mut self, id: u32, op: u16, args: &[Arg], fd: OwnedFd) {
+        self.send(id, op, args);
+        self.wfds.push(fd.as_raw_fd());
+        self.given.push(fd);
+    }
+
     /// たまったものを送る。送りきれなかった分は残す (相手が読まないときに止まらない)。相手が閉じたら Err
     pub fn flush(&mut self) -> io::Result<()> {
         while !self.wbuf.is_empty() || !self.wfds.is_empty() {
@@ -185,6 +194,7 @@ impl Conn {
             self.wfds.drain(..k);
             self.wbuf.drain(..n as usize);
         }
+        self.given.clear();
         Ok(())
     }
 

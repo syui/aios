@@ -1,0 +1,30 @@
+# aiclip: クリップボードの履歴 (git.syui.ai の ai/clip の wayland/)。コピーした字をためて (~/.cache/aiclip/history)、さがして、もどす。
+#   aiwm のバーにアイコンが出る。端末からは aiclip copy と aiclip paste。
+#   aiwm の ext_data_control_v1 を使うので、r46 からの aiwm が要る。静的なバイナリ
+pkgname=aiclip
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Clipboard history for aios (aiwm bar icon, command line)'
+arch=('aarch64' 'x86_64')
+url='https://git.syui.ai/ai/clip'
+license=('MIT')
+depends=('base' 'aifont')
+optdepends=('aiwm: クリップボードと、バーのアイコン')
+makedepends=('git' 'rustup')
+source=("git+https://git.syui.ai/ai/clip")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd clip
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd clip/wayland
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --target $CARCH-unknown-linux-musl --bin aiclip
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aiclip" "$pkgdir/usr/bin/aiclip"
+}

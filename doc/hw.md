@@ -538,7 +538,7 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
 ### バーのアイコンと、押すと出る窓 (item)
 
 Mac のメニューバーのように、時計の左にアイコンが並び、押すとその下に小さな窓が出る。もう一度押すか、外を押すか、Esc で消える。
-`bar { }` に何も書かなければ `aibt` (Bluetooth)、`aivol` (音量)、`aime-bar` (日本語入力。doc/tools.md) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
+`bar { }` に何も書かなければ `aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aibt` (Bluetooth)、`aivol` (音量)、`aime-bar` (日本語入力。doc/tools.md) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
 aiwm が決めているのは次の 3 つだけなので、ほかのプログラムも `item 名前` で足せる:
 
 - `名前 bar` を動かしておき、標準出力に 1 行書くたびに、その 1 字目 (aifont にある Nerd Fonts の字) をアイコンにする。終わったら 5 秒後に動かしなおす
@@ -547,6 +547,17 @@ aiwm が決めているのは次の 3 つだけなので、ほかのプログラ
 
 窓の絵は desktop/src/lib/panel.rs (角の丸い、少し透ける四角と、字とスイッチ)。音量のキー (`XF86AudioRaiseVolume` など) は、
 壁紙の窓の中に入っているときも aiwm が使う。たしかめ: `test/aiwm-items.py --kernel .`
+
+### クリップボード (aiclip) と、キーの入れかえ (aikey)
+
+どちらも、入れれば aiwm のバーに出る。ソースは git.syui.ai の ai/clip と ai/key の `wayland/` (Mac 用のものと同じリポジトリ)。
+
+- **aiclip**: コピーした字をためる (`~/.cache/aiclip/history`)。アイコンか Mod+Shift+v で窓が出て、打ってさがし、Enter でクリップボードに入る。
+  パスワードの印 (`x-kde-passwordManagerHint`) のあるものはためない。端末からは `aiclip copy` と `aiclip paste`。
+  aiwm の `ext_data_control_v1` を使う。たしかめ: `test/aiclip.py --kernel .`
+- **aikey**: キーボードをつかみ (EVIOCGRAB)、入れかえたキーを `zwp_virtual_keyboard_v1` で aiwm に渡す。そのキーにも bindsym と日本語入力がきく。
+  作業中の窓は `zwlr_foreign_toplevel_manager_v1` で知る。設定は `~/.config/ai.syui.key/config.json` (`aikey --check` で確かめ、`aikey reload`)。
+  終わっても (落ちても)、もとのキーボードにもどる。たしかめ: `test/aikey.py --kernel .`
 
 ### Bluetooth (aibt)
 

@@ -7,7 +7,9 @@
 //   xdg_wm_base (toplevel と popup: メニューや候補の一覧)、入力メソッド (日本語入力の aime-wayland など):
 //   zwp_text_input_manager_v3 (クライアントの入力欄)、zwp_input_method_manager_v2 (キーをつかんで、確定した字と
 //   下書きを入力欄へ。候補の窓は入力欄のカーソルの下)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)、
-//   zwp_relative_pointer_manager_v1 と zwp_pointer_constraints_v1 (ゲームなど: マウスの動きそのものと、ポインタを留める)。
+//   zwp_relative_pointer_manager_v1 と zwp_pointer_constraints_v1 (ゲームなど: マウスの動きそのものと、ポインタを留める)、
+//   クリップボード (wl_data_device と、作業中の窓でなくても読み書きできる ext_data_control_manager_v1: aiclip など。ドラッグはまだ)、
+//   zwlr_foreign_toplevel_manager_v1 (窓の一覧と、どれが作業中か: aikey など)。
 //   GPU のバッファを plane に出せる装置 (NVIDIA) では、ほかに zwp_linux_dmabuf_v1、wp_linux_drm_syncobj_manager_v1 (explicit sync)、
 //   wp_presentation: Vulkan や EGL の窓 (lib/dma.rs)
 // クライアントの絵が wl_shm のバッファなら、commit のときに写して、すぐ release する。
@@ -81,7 +83,7 @@ const AI: &str = "\u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 3] = ["aibt", "aivol", "aime-bar"];
+const ITEMS: [&str; 5] = ["aiclip", "aikey", "aibt", "aivol", "aime-bar"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;
@@ -97,13 +99,13 @@ const SMALLEST: (i32, i32) = (120, 64);
 const KEEP: i32 = 64;
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
-const GLOBALS: [(u32, &str, u32); 17] = [
+const GLOBALS: [(u32, &str, u32); 19] = [
     (1, "wl_compositor", 4),
     (2, "wl_shm", 1),
     (3, "wl_seat", 5),
     (4, "wl_output", 2),
     (5, "xdg_wm_base", 2),
-    // クリップボードとドラッグ (まだ中身は運ばない。GTK はこれがないと seat を作らない)
+    // クリップボード (ドラッグはまだ)
     (6, "wl_data_device_manager", 3),
     // 窓の中の子の窓 (Firefox はページの中身をこれに描く)
     (7, "wl_subcompositor", 1),
@@ -120,6 +122,9 @@ const GLOBALS: [(u32, &str, u32); 17] = [
     // 窓の飾りは aiwm が描く (クライアントは自分の題の帯を描かない)。2 つめは GTK 3 が見るもの
     (16, "zxdg_decoration_manager_v1", 1),
     (17, "org_kde_kwin_server_decoration_manager", 1),
+    // クリップボードの履歴など (sway と同じ)。作業中の窓でなくても、いつも知らせる
+    (18, "ext_data_control_manager_v1", 1),
+    (19, "zwlr_foreign_toplevel_manager_v1", 1),
 ];
 const DMABUF: u32 = 11;
 const SYNCOBJ: u32 = 12;
@@ -128,6 +133,8 @@ const PRESENTATION: u32 = 13;
 const SERVER_IDS: u32 = 0xff00_0000;
 /// 2 つ以上のキーの bindsym は、そろえてからこれだけ (ミリ秒) 押しつづけたら動く (打っていて重なっただけのものと分ける)
 const HOLD_MS: u32 = 300;
+/// クリップボードのもと 1 つが並べられる形 (MIME) の数
+const MIMES: usize = 256;
 
 enum Obj {
     Display,
@@ -175,8 +182,16 @@ enum Obj {
     /// xdg_popup の surface
     Popup(u32),
     DataManager,
-    DataSource,
     DataDevice,
+    ControlManager,
+    ControlDevice,
+    /// wl_data_source か ext_data_control_source_v1 (control): 出せる形 (MIME)
+    Source { control: bool, mimes: Vec<String> },
+    /// wl_data_offer か ext_data_control_offer_v1 (control): 何番目の Selection のものか
+    Offer { control: bool, turn: u32 },
+    WindowManager,
+    /// zwlr_foreign_toplevel_handle_v1 (中身は Client::windows)
+    Window,
     Subcompositor,
     /// wl_subsurface: 子の surface
     Subsurface(u32),
@@ -233,8 +248,13 @@ enum K {
     Positioner,
     Popup(u32),
     DataManager,
-    DataSource,
     DataDevice,
+    ControlManager,
+    ControlDevice,
+    Source,
+    Offer(bool, u32),
+    WindowManager,
+    Window,
     Subcompositor,
     Subsurface(u32),
     TextInputManager,
@@ -284,8 +304,13 @@ fn kind(o: &Obj) -> K {
         Obj::Positioner(_) => K::Positioner,
         Obj::Popup(s) => K::Popup(*s),
         Obj::DataManager => K::DataManager,
-        Obj::DataSource => K::DataSource,
         Obj::DataDevice => K::DataDevice,
+        Obj::ControlManager => K::ControlManager,
+        Obj::ControlDevice => K::ControlDevice,
+        Obj::Source { .. } => K::Source,
+        Obj::Offer { control, turn } => K::Offer(*control, *turn),
+        Obj::WindowManager => K::WindowManager,
+        Obj::Window => K::Window,
         Obj::Subcompositor => K::Subcompositor,
         Obj::Subsurface(s) => K::Subsurface(*s),
         Obj::TextInputManager => K::TextInputManager,
@@ -594,9 +619,34 @@ struct Client {
     pointers: Vec<u32>,
     text_inputs: BTreeMap<u32, TextInput>,
     constraints: BTreeMap<u32, Constraint>,
+    /// クリップボードを知らせる先: (wl_data_device か ext_data_control_device_v1 (true), 番号)
+    devices: Vec<(bool, u32)>,
+    /// zwlr_foreign_toplevel_manager_v1 と、見せた窓
+    watching: Option<u32>,
+    windows: Vec<Told>,
+    /// 仮想キーボード (入力メソッドのほか) で押しているキー
+    vk_down: Vec<u16>,
     /// サーバーがつくったオブジェクトの数
     server_ids: u32,
     dead: bool,
+}
+
+/// いまのクリップボード: 中身を持っているクライアントと、そのもと (Obj::Source)
+struct Selection {
+    client: usize,
+    source: u32,
+    mimes: Vec<String>,
+    /// 何番目か (前のものの offer に receive が来ても、渡さない)
+    turn: u32,
+}
+
+/// zwlr_foreign_toplevel_handle_v1 で見せた窓と、最後に伝えたこと
+struct Told {
+    id: u32,
+    win: Win,
+    title: String,
+    app_id: String,
+    active: bool,
 }
 
 impl Client {
@@ -610,6 +660,14 @@ impl Client {
         if self.ver(p) >= 5 {
             self.conn.send(p, 5, &[]);
         }
+    }
+
+    /// サーバーの側からオブジェクトを作る
+    fn make(&mut self, o: Obj) -> u32 {
+        self.server_ids += 1;
+        let id = SERVER_IDS + self.server_ids - 1;
+        self.objs.insert(id, o);
+        id
     }
 }
 
@@ -873,6 +931,9 @@ struct Wm {
     /// 入力メソッドと、それにつないでいる入力欄 (クライアント, zwp_text_input_v3)
     im: Option<Im>,
     ti_active: Option<(usize, u32)>,
+    /// クリップボードと、その番号
+    selection: Option<Selection>,
+    turn: u32,
 }
 
 /// 画面を開く。NVIDIA の GPU は起きるのに 3 秒ほどかかり、起動のときに始めると間に合わないので、ドライバがついていて
@@ -980,6 +1041,8 @@ fn main() {
         closing: vec![],
         im: None,
         ti_active: None,
+        selection: None,
+        turn: 0,
     };
     if let Some((_, Some(cmd))) = wm.config.bar.clone() {
         wm.status_feed.fd = wm.spawn_piped(&cmd);
@@ -1396,6 +1459,7 @@ impl Wm {
                 }
             }
             self.release_freed();
+            self.tell_windows();
             for (id, c) in self.clients.iter_mut() {
                 if let Err(e) = c.conn.flush() {
                     eprintln!("aiwm: client {}: write: {} (closing it)", id, e);
@@ -1421,7 +1485,7 @@ impl Wm {
             objs.insert(1, Obj::Display);
             let id = self.next_client;
             self.next_client += 1;
-            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), constraints: BTreeMap::new(), server_ids: 0, dead: false });
+            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), constraints: BTreeMap::new(), devices: vec![], watching: None, windows: vec![], vk_down: vec![], server_ids: 0, dead: false });
         }
     }
 
@@ -1449,7 +1513,7 @@ impl Wm {
     }
 
     fn drop_client(&mut self, id: usize) {
-        self.clients.remove(&id);
+        let held = self.clients.remove(&id).map(|c| c.vk_down).unwrap_or_default();
         self.closing.retain(|w| w.client != id);
         if self.im.as_ref().is_some_and(|im| im.client == id) {
             self.im = None;
@@ -1477,6 +1541,10 @@ impl Wm {
         for w in gone {
             self.unmap(w);
         }
+        if self.selection.as_ref().is_some_and(|s| s.client == id) {
+            self.select(None);
+        }
+        held.into_iter().for_each(|code| self.key(code, 0));
     }
 
     // ---- 要求 ----
@@ -1535,6 +1603,8 @@ impl Wm {
                     15 => Obj::ConstraintManager,
                     16 => Obj::DecorationManager,
                     17 => Obj::KdeDecorationManager,
+                    18 => Obj::ControlManager,
+                    19 => Obj::WindowManager,
                     DMABUF if offers(name) => Obj::DmabufManager,
                     SYNCOBJ if offers(name) => Obj::SyncManager,
                     PRESENTATION if offers(name) => Obj::Presentation,
@@ -1547,6 +1617,7 @@ impl Wm {
                 let nid = new_obj!(o);
                 c.vers.insert(nid, ver);
                 match name {
+                    19 => c.watching = Some(nid),
                     // default_mode: Server
                     17 => c.conn.send(nid, 0, &[Arg::U(2)]),
                     2 => {
@@ -1702,20 +1773,96 @@ impl Wm {
                 new_obj!(Obj::Region);
             }
             (K::Region, 0) | (K::Callback, _) | (K::Positioner, 0) => self.destroy(cid, m.id),
-            // wl_data_device_manager: create_data_source (0)、get_data_device (1)
-            (K::DataManager, 0) => {
-                new_obj!(Obj::DataSource);
+            // wl_data_device_manager と ext_data_control_manager_v1: create_data_source (0)、get_data_device (1)、destroy (2)
+            (k @ (K::DataManager | K::ControlManager), op @ (0 | 1)) => {
+                let control = matches!(k, K::ControlManager);
+                if op == 0 {
+                    new_obj!(Obj::Source { control, mimes: vec![] });
+                } else {
+                    let nid = new_obj!(if control { Obj::ControlDevice } else { Obj::DataDevice });
+                    c.devices.push((control, nid));
+                    if control || self.focus.is_some_and(|f| f.client == cid) {
+                        self.offer(cid, Some(nid));
+                    }
+                }
             }
-            (K::DataManager, 1) => {
-                new_obj!(Obj::DataDevice);
+            (K::DataManager | K::ControlManager, _) => self.destroy(cid, m.id),
+            // wl_data_source と ext_data_control_source_v1: offer (0)、destroy (1)、set_actions (2)
+            (K::Source, 0) => {
+                let mime = m.string();
+                if let Some(Obj::Source { mimes, .. }) = c.objs.get_mut(&m.id)
+                    && mimes.len() < MIMES
+                {
+                    mimes.push(mime);
+                }
             }
-            (K::DataManager, _) => {}
-            // wl_data_source: offer (0)、destroy (1)、set_actions (2)
-            (K::DataSource, 1) => self.destroy(cid, m.id),
-            (K::DataSource, _) => {}
-            // wl_data_device: start_drag (0)、set_selection (1)、release (2)
-            (K::DataDevice, 2) => self.destroy(cid, m.id),
-            (K::DataDevice, _) => {}
+            (K::Source, 1) => {
+                let id = m.id;
+                self.destroy(cid, id);
+                if self.selection.as_ref().is_some_and(|s| (s.client, s.source) == (cid, id)) {
+                    self.select(None);
+                }
+            }
+            (K::Source, _) => {}
+            // wl_data_device: start_drag (0)、set_selection (1: source, serial)、release (2)。作業中の窓のものだけが変えられる
+            (K::DataDevice, 1) => {
+                let source = m.uint();
+                if self.focus.is_some_and(|f| f.client == cid) {
+                    self.select(Some((cid, source)).filter(|_| source != 0));
+                } else {
+                    self.cancel(cid, source);
+                }
+            }
+            // ext_data_control_device_v1: set_selection (0)、destroy (1)、set_primary_selection (2。primary はない)
+            (K::ControlDevice, 0) => {
+                let source = m.uint();
+                self.select(Some((cid, source)).filter(|_| source != 0));
+            }
+            (K::ControlDevice, 2) => {
+                let source = m.uint();
+                self.cancel(cid, source);
+            }
+            (K::DataDevice, 2) | (K::ControlDevice, 1) => {
+                let id = m.id;
+                c.devices.retain(|d| d.1 != id);
+                self.destroy(cid, id);
+            }
+            (K::DataDevice | K::ControlDevice, _) => {}
+            // wl_data_offer: accept (0)、receive (1)、destroy (2)、finish (3)、set_actions (4)。
+            // ext_data_control_offer_v1: receive (0)、destroy (1)
+            (K::Offer(control, turn), op) if op == !control as u16 => {
+                let mime = m.string();
+                let fd = c.conn.take_fd().map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+                if let Some(fd) = fd {
+                    self.receive(turn, &mime, fd);
+                }
+            }
+            (K::Offer(control, _), op) if op == 1 + !control as u16 => self.destroy(cid, m.id),
+            (K::Offer(..), _) => {}
+            // zwlr_foreign_toplevel_manager_v1: stop (0)。finished (1) を返す
+            (K::WindowManager, _) => {
+                c.watching = None;
+                c.conn.send(m.id, 1, &[]);
+            }
+            // zwlr_foreign_toplevel_handle_v1: activate (4)、close (5)、destroy (7)。ほかは、並べかたは aiwm が決めるので聞かない
+            (K::Window, op) => {
+                let id = m.id;
+                let win = c.windows.iter().find(|t| t.id == id).map(|t| t.win);
+                match (op, win) {
+                    (4, Some(w)) => {
+                        if let Some(n) = self.ws_of(w) {
+                            self.switch_to(n);
+                            self.set_focus(Some(w));
+                        }
+                    }
+                    (5, Some(w)) => self.ask_close(w),
+                    (7, _) => {
+                        c.windows.retain(|t| t.id != id);
+                        self.destroy(cid, id);
+                    }
+                    _ => {}
+                }
+            }
             (K::Region, _) => {}
             // xdg_positioner: set_size (1)、set_anchor_rect (2)、set_anchor (3)、set_gravity (4)、
             // set_constraint_adjustment (5)、set_offset (6)
@@ -2234,7 +2381,9 @@ impl Wm {
                 let nid = m.uint();
                 c.objs.insert(nid, Obj::VirtualKeyboard);
             }
-            // zwp_virtual_keyboard_v1: keymap (0)、key (1)、modifiers (2)、destroy (3)。キーは作業中の窓へ。
+            // zwp_virtual_keyboard_v1: keymap (0)、key (1)、modifiers (2)、destroy (3)。入力メソッドのキーは、つかんだもののもどし
+            // なので作業中の窓へ。ほか (aikey など) のキーは、キーボードのものと同じにあつかう (bindsym も入力メソッドも。sway と同じ。
+            // 押しっぱなしのくり返しは state 2 で、修飾キーはキーからわかるので modifiers は見ない)。
             // 配列は aiwm のもの (入力メソッドはつかんだキーボードの配列をそのまま渡してくる) なので、送られたものは使わない
             (K::VirtualKeyboard, 0) => {
                 if let Some(fd) = c.conn.take_fd() {
@@ -2243,13 +2392,30 @@ impl Wm {
             }
             (K::VirtualKeyboard, 1) => {
                 let (time, key, state) = (m.uint(), m.uint(), m.uint());
-                self.focus_send(3, &[time, key, state]);
+                if self.im.as_ref().is_some_and(|im| im.client == cid) {
+                    self.focus_send(3, &[time, key, state]);
+                } else if key < 0x100 {
+                    let code = key as u16;
+                    if state < 2 {
+                        c.vk_down.retain(|k| *k != code);
+                    }
+                    if state == 1 {
+                        c.vk_down.push(code);
+                    }
+                    self.key(code, state as i32);
+                }
             }
             (K::VirtualKeyboard, 2) => {
                 let v = [m.uint(), m.uint(), m.uint(), m.uint()];
-                self.focus_send(4, &v);
+                if self.im.as_ref().is_some_and(|im| im.client == cid) {
+                    self.focus_send(4, &v);
+                }
             }
-            (K::VirtualKeyboard, _) => self.destroy(cid, m.id),
+            (K::VirtualKeyboard, _) => {
+                let held = std::mem::take(&mut c.vk_down);
+                self.destroy(cid, m.id);
+                held.into_iter().for_each(|code| self.key(code, 0));
+            }
             #[allow(unreachable_patterns)]
             _ => {
                 eprintln!("aiwm: client {}: unknown request {} on {}", cid, m.op, m.id);
@@ -2257,6 +2423,116 @@ impl Wm {
         }
         if resend {
             self.relayout();
+        }
+    }
+
+    // ---- クリップボード ----
+
+    /// クリップボードの中身を持つものを変える (None は空)。前のもとには cancelled、みなに新しいものを知らせる
+    fn select(&mut self, to: Option<(usize, u32)>) {
+        if to.is_some() && to == self.selection.as_ref().map(|s| (s.client, s.source)) {
+            return;
+        }
+        if let Some(old) = self.selection.take() {
+            self.cancel(old.client, old.source);
+        }
+        self.turn = self.turn.wrapping_add(1);
+        self.selection = to.and_then(|(client, source)| match self.clients.get(&client)?.objs.get(&source)? {
+            Obj::Source { mimes, .. } => Some(Selection { client, source, mimes: mimes.clone(), turn: self.turn }),
+            _ => None,
+        });
+        for id in self.clients.keys().copied().collect::<Vec<_>>() {
+            self.offer(id, None);
+        }
+    }
+
+    /// もとに、もう使わないと言う: wl_data_source の cancelled (2) か ext_data_control_source_v1 の cancelled (1)
+    fn cancel(&mut self, cid: usize, source: u32) {
+        let Some(c) = self.clients.get_mut(&cid) else { return };
+        if let Some(&Obj::Source { control, .. }) = c.objs.get(&source) {
+            c.conn.send(source, if control { 1 } else { 2 }, &[]);
+        }
+    }
+
+    /// いまのクリップボードを知らせる (only ならその device だけ)。wl_data_device には、作業中の窓のクライアントのときだけ
+    fn offer(&mut self, cid: usize, only: Option<u32>) {
+        let here = self.focus.is_some_and(|f| f.client == cid);
+        let Some(c) = self.clients.get_mut(&cid) else { return };
+        for (control, dev) in c.devices.clone() {
+            if only.is_some_and(|o| o != dev) || !(control || here) {
+                continue;
+            }
+            // data_offer (0) で作り、offer (0) で形を並べてから、selection (wl_data_device は 5、ext_data_control_device_v1 は 1)
+            let id = self.selection.as_ref().map_or(0, |s| {
+                let id = c.make(Obj::Offer { control, turn: s.turn });
+                c.conn.send(dev, 0, &[Arg::O(id)]);
+                s.mimes.iter().for_each(|m| c.conn.send(id, 0, &[Arg::S(m)]));
+                id
+            });
+            c.conn.send(dev, if control { 1 } else { 5 }, &[Arg::O(id)]);
+        }
+    }
+
+    /// 中身をくださいと言われた: 持っているクライアントに、書く口 (fd) を渡す。もう古いものなら閉じるだけ (相手には空に見える)
+    fn receive(&mut self, turn: u32, mime: &str, fd: OwnedFd) {
+        let Some(s) = self.selection.as_ref().filter(|s| s.turn == turn && s.mimes.iter().any(|m| m == mime)) else { return };
+        let Some(c) = self.clients.get_mut(&s.client) else { return };
+        let Some(&Obj::Source { control, .. }) = c.objs.get(&s.source) else { return };
+        // send: wl_data_source は 1、ext_data_control_source_v1 は 0
+        c.conn.send_fd(s.source, if control { 0 } else { 1 }, &[Arg::S(mime)], fd);
+    }
+
+    // ---- 窓の一覧 (zwlr_foreign_toplevel_manager_v1) ----
+
+    /// 見ているクライアントに、増えた窓、なくなった窓、変わったこと (名前、app_id、作業中か) を知らせる
+    fn tell_windows(&mut self) {
+        if self.clients.values().all(|c| c.watching.is_none()) {
+            return;
+        }
+        let wins = self.spaces.values().flat_map(|s| s.wins.iter().chain(&s.floats)).chain(&self.walls);
+        let now: Vec<(Win, String, String, bool)> = wins
+            .filter_map(|w| {
+                let s = self.clients.get(&w.client)?.surfaces.get(&w.surface)?;
+                Some((*w, s.title.clone(), s.app_id.clone(), self.focus == Some(*w)))
+            })
+            .collect();
+        for c in self.clients.values_mut() {
+            let Some(manager) = c.watching else { continue };
+            let gone = |t: &Told| !now.iter().any(|n| n.0 == t.win);
+            for t in c.windows.iter().filter(|t| gone(t)) {
+                c.conn.send(t.id, 6, &[]);
+            }
+            c.windows.retain(|t| !gone(t));
+            for (win, title, app_id, active) in &now {
+                let i = c.windows.iter().position(|t| t.win == *win).unwrap_or_else(|| {
+                    let id = c.make(Obj::Window);
+                    c.conn.send(manager, 0, &[Arg::O(id)]);
+                    // 名前はまだ伝えていない (かならず伝わるように、ありえない名前に)
+                    c.windows.push(Told { id, win: *win, title: "\0".into(), app_id: "\0".into(), active: !active });
+                    c.windows.len() - 1
+                });
+                let t = &mut c.windows[i];
+                // title (0)、app_id (1)、state (4: activated は 2)、done (5)
+                let mut news = false;
+                if t.title != *title {
+                    c.conn.send(t.id, 0, &[Arg::S(title)]);
+                    t.title = title.clone();
+                    news = true;
+                }
+                if t.app_id != *app_id {
+                    c.conn.send(t.id, 1, &[Arg::S(app_id)]);
+                    t.app_id = app_id.clone();
+                    news = true;
+                }
+                if t.active != *active {
+                    c.conn.send(t.id, 4, &[Arg::A(if *active { &[2, 0, 0, 0] } else { &[] })]);
+                    t.active = *active;
+                    news = true;
+                }
+                if news {
+                    c.conn.send(t.id, 5, &[]);
+                }
+            }
         }
     }
 
@@ -3104,8 +3380,12 @@ impl Wm {
                 self.im_deactivate();
             }
         }
-        self.focus = w;
+        let was = std::mem::replace(&mut self.focus, w);
         if let Some(new) = w {
+            // クリップボードは、キーボードの enter の前に
+            if was.is_none_or(|o| o.client != new.client) {
+                self.offer(new.client, None);
+            }
             let (d, l) = self.mods.mask();
             if let Some(c) = self.clients.get_mut(&new.client) {
                 for k in c.keyboards.clone() {

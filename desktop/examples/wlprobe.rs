@@ -2,12 +2,15 @@
 //   wlprobe APP_ID [COLOR] [lock] [oneshot] [nocursor] [still] [late]
 //   COLOR (16 進の RRGGBB) の絵を、frame コールバックのたびに出しなおす (still なら configure のたびに 1 回)。
 //   lock は、ポインタが入ったら zwp_pointer_constraints_v1 で留める。nocursor は、ポインタが入ったらカーソルを消す。
-//   late は、app_id を最初の configure のあとで言う (SDL と同じ)
+//   late は、app_id を最初の configure のあとで言う (SDL と同じ)。clip なら、c で「APP_ID のコピー」、x で「APP_ID の秘密」
+//   (パスワードの印つき) をクリップボードに入れ、v でクリップボードの字を読む (wl_data_device)
+//   wlprobe im は窓のかわりに入力メソッドになり、キーをつかんで、そのまま仮想キーボードで戻す (aime-wayland が使わないキーと同じ)
 #[path = "../src/lib/wl.rs"]
 mod wl;
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, OwnedFd};
 use wl::{Arg, Conn};
 
 struct Probe {
@@ -64,7 +67,8 @@ fn main() {
                 let want = match iface.as_str() {
                     "wl_compositor" => 4,
                     "wl_seat" => 5,
-                    "wl_shm" | "xdg_wm_base" | "zwp_relative_pointer_manager_v1" | "zwp_pointer_constraints_v1" => 1,
+"wl_data_device_manager" => 3,
+                    "wl_shm" | "xdg_wm_base" | "zwp_input_method_manager_v2" | "zwp_virtual_keyboard_manager_v1" | "zwp_relative_pointer_manager_v1" | "zwp_pointer_constraints_v1" => 1,
                     _ => continue,
                 };
                 let id = p.id();
@@ -75,6 +79,9 @@ fn main() {
     }
     let of = |p: &Probe, n: &str| p.g.get(n).copied().unwrap_or(0);
     let (comp, shm, seat, wm) = (of(&p, "wl_compositor"), of(&p, "wl_shm"), of(&p, "wl_seat"), of(&p, "xdg_wm_base"));
+    if app == "im" {
+        input_method(&mut p, seat);
+    }
     let (surface, xdg, top, kbd, ptr) = (p.id(), p.id(), p.id(), p.id(), p.id());
     p.conn.send(comp, 0, &[Arg::O(surface)]);
     p.conn.send(wm, 2, &[Arg::O(xdg), Arg::O(surface)]);
@@ -88,6 +95,12 @@ fn main() {
     let (rm, pc) = (of(&p, "zwp_relative_pointer_manager_v1"), of(&p, "zwp_pointer_constraints_v1"));
     let rel = p.id();
     p.conn.send(rm, 1, &[Arg::O(rel), Arg::O(ptr)]);
+    let (dm, dd) = (of(&p, "wl_data_device_manager"), p.id());
+    if has("clip") {
+        p.conn.send(dm, 1, &[Arg::O(dd), Arg::O(seat)]);
+    }
+    // いまのクリップボードの offer と、その形。自分が入れたもの
+    let (mut offers, mut current, mut source, mut text) = (HashMap::<u32, Vec<String>>::new(), 0, 0, "");
     p.conn.send(surface, 6, &[]);
 
     let mut size = (0, 0);
@@ -144,8 +157,31 @@ fn main() {
                 (id, 1) if id == kbd => say("kbd enter"),
                 (id, 2) if id == kbd => say("kbd leave"),
                 (id, 3) if id == kbd => {
-                    let (_, _, k, s) = (m.uint(), m.uint(), m.uint(), m.uint());
+                    let (serial, _, k, s) = (m.uint(), m.uint(), m.uint(), m.uint());
                     say(&format!("key {} {}", k, s));
+                    // evdev の番号: c 46、x 45、v 47
+                    if has("clip") && s == 1 && (k == 46 || k == 45) {
+                        source = p.id();
+                        text = if k == 45 { "の秘密" } else { "のコピー" };
+                        p.conn.send(dm, 0, &[Arg::O(source)]);
+                        let hint = ["x-kde-passwordManagerHint"];
+                        for t in ["text/plain;charset=utf-8"].iter().chain(hint.iter().filter(|_| k == 45)) {
+                            p.conn.send(source, 0, &[Arg::S(t)]);
+                        }
+                        p.conn.send(dd, 1, &[Arg::O(source), Arg::U(serial)]);
+                    }
+                    if has("clip") && s == 1 && k == 47 && current != 0 {
+                        let mut f = [0; 2];
+                        unsafe { libc::pipe2(f.as_mut_ptr(), libc::O_CLOEXEC) };
+                        let (r, w) = unsafe { (std::fs::File::from_raw_fd(f[0]), OwnedFd::from_raw_fd(f[1])) };
+                        p.conn.send_fd(current, 1, &[Arg::S("text/plain;charset=utf-8")], w);
+                        // 自分のものを読むこともあるので、べつのスレッドで
+                        std::thread::spawn(move || {
+                            let mut t = String::new();
+                            let _ = (&r).read_to_string(&mut t);
+                            say(&format!("paste {:?}", t));
+                        });
+                    }
                 }
                 (id, 4) if id == kbd => {
                     let (_, d) = (m.uint(), m.uint());
@@ -178,7 +214,54 @@ fn main() {
                     let (_, _, x, y) = (m.uint(), m.uint(), m.fixed(), m.fixed());
                     say(&format!("rel {} {}", x, y));
                 }
+                // wl_data_device: data_offer (0)、selection (5)。wl_data_source: send (1)、cancelled (2)。wl_data_offer: offer (0)
+                (id, 0) if id == dd => {
+                    offers.insert(m.uint(), vec![]);
+                }
+                (id, 5) if id == dd => {
+                    let new = m.uint();
+                    if offers.remove(&current).is_some() {
+                        p.conn.send(current, 2, &[]);
+                    }
+                    current = new;
+                    say(&format!("selection {}", offers.get(&new).map_or("none".into(), |l| l.join(" "))));
+                }
+                (id, 1) if id == source && source != 0 => {
+                    m.string();
+                    if let Some(fd) = p.conn.take_fd() {
+                        let _ = unsafe { std::fs::File::from_raw_fd(fd) }.write_all(format!("{} {}", app, text).as_bytes());
+                    }
+                }
+                (id, 2) if id == source && source != 0 => say("cancelled"),
+                (id, 0) if offers.contains_key(&id) => offers.get_mut(&id).unwrap().push(m.string()),
                 (id, op) if id == lock && lock != 0 => say(if op == 0 { "locked" } else { "unlocked" }),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 入力メソッドになる: つかんだキーと修飾キーを、そのまま戻す
+fn input_method(p: &mut Probe, seat: u32) -> ! {
+    let (im, grab, vk) = (p.id(), p.id(), p.id());
+    p.conn.send(p.g["zwp_input_method_manager_v2"], 0, &[Arg::O(seat), Arg::O(im)]);
+    p.conn.send(im, 5, &[Arg::O(grab)]);
+    p.conn.send(p.g["zwp_virtual_keyboard_manager_v1"], 0, &[Arg::O(seat), Arg::O(vk)]);
+    loop {
+        p.wait();
+        while let Some(mut m) = p.conn.next() {
+            // zwp_input_method_keyboard_grab_v2: keymap (0)、key (1)、modifiers (2)
+            match (m.id == grab, m.op) {
+                (true, 1) => {
+                    let (_, time, key, state) = (m.uint(), m.uint(), m.uint(), m.uint());
+                    say(&format!("key {} {}", key, state));
+                    p.conn.send(vk, 1, &[Arg::U(time), Arg::U(key), Arg::U(state)]);
+                }
+                (true, 2) => {
+                    m.uint();
+                    let v = [m.uint(), m.uint(), m.uint(), m.uint()].map(Arg::U);
+                    p.conn.send(vk, 2, &v);
+                }
                 _ => {}
             }
         }

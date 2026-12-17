@@ -1,0 +1,30 @@
+# aikey: キーの入れかえ (git.syui.ai の ai/key の wayland/)。Karabiner と同じ考えの設定 (~/.config/ai.syui.key/config.json)。
+#   aiwm のバーにアイコンが出て、入れるとすぐ動く。はじめの設定は Caps が Ctrl、右 Command が無変換、右 Option が変換など。
+#   だから、ほかのパッケージの depends には入れない。aiwm の仮想キーボードを使うので、r46 からの aiwm が要る。静的なバイナリ
+pkgname=aikey
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Key remapping for aios (aiwm bar icon, Karabiner-like rules)'
+arch=('aarch64' 'x86_64')
+url='https://git.syui.ai/ai/key'
+license=('MIT')
+depends=('base' 'aifont')
+optdepends=('aiwm: 入れかえたキーの渡し先と、バーのアイコン')
+makedepends=('git' 'rustup')
+source=("git+https://git.syui.ai/ai/key")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd key
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd key/wayland
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --target $CARCH-unknown-linux-musl --bin aikey
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aikey" "$pkgdir/usr/bin/aikey"
+}

@@ -1,6 +1,8 @@
 [
   {"name":"aiboot","skip":"aios"},
   {"name":"aibt","skip":"aios"},
+  {"name":"aiclip","skip":"aios"},
+  {"name":"aikey","skip":"aios"},
   {"name":"aifont","skip":"aios"},
   {"name":"aigpt","skip":"aios"},
   {"name":"aikernel","skip":"aios"},
