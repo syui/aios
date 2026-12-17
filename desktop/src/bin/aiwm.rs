@@ -83,7 +83,7 @@ const AI: &str = "\u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 5] = ["aiclip", "aikey", "aibt", "aivol", "aime-bar"];
+const ITEMS: [&str; 6] = ["aifile", "aiclip", "aikey", "aibt", "aivol", "aime-bar"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;

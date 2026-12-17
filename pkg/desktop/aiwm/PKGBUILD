@@ -15,7 +15,10 @@ arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 license=('MIT')
 depends=('base' 'aikernel' 'aifont' 'aiterm')
-optdepends=('aivol: 音量と音の出口 (バーのアイコン)'
+optdepends=('aifile: ファイルマネージャー (バーのアイコン)'
+            'aiclip: クリップボードの履歴 (バーのアイコン)'
+            'aikey: キーの入れかえ (バーのアイコン。入れるとすぐ動く)'
+            'aivol: 音量と音の出口 (バーのアイコン)'
             'alsa-utils: 音を鳴らす (aplay、speaker-test)'
             'mesa: Vulkan / OpenGL を CPU で (lavapipe、llvmpipe)。vulkan-loader と'
             'xkeyboard-config: winit などの Wayland の窓のキーボード (libxkbcommon)'
@@ -23,6 +26,9 @@ optdepends=('aivol: 音量と音の出口 (バーのアイコン)'
 if [ "$CARCH" = x86_64 ]; then
   optdepends=('nvidia: NVIDIA の GPU で描く (RTX 20 番台から)'
               'airse: 壁紙にもできるゲーム (nvidia といっしょに)'
+              'aifile: ファイルマネージャー (バーのアイコン)'
+              'aiclip: クリップボードの履歴 (バーのアイコン)'
+              'aikey: キーの入れかえ (バーのアイコン。入れるとすぐ動く)'
               'aivol: 音量と音の出口 (バーのアイコン)'
               'aime: 日本語入力 (バーのアイコン)'
               'alsa-utils: 音を鳴らす (aplay、speaker-test)')

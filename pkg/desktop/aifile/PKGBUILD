@@ -1,0 +1,34 @@
+# aifile: ファイルマネージャー (git.syui.ai の ai/file)。aiwm の窓に aifont で描く。手本は Mac の Finder
+#   aiwm のバーのアイコンにもなる (設定に item aifile)。依存は Rust のものだけの、静的なバイナリ
+#   開くプログラム (optdepends) がなければ、入っていないと知らせるだけ
+pkgname=aifile
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='File manager for aios (Wayland, aiwm bar icon), modeled on the Finder'
+arch=('aarch64' 'x86_64')
+url='https://git.syui.ai/ai/file'
+license=('MIT')
+depends=('base' 'aifont')
+optdepends=('aiwm: 窓と、バーのアイコン'
+            'aiterm: 文字のファイルを、$VISUAL か $EDITOR (なければ vi、vim) で開く'
+            'vim: 文字のファイル'
+            'firefox: 画像、PDF、HTML'
+            'vlc: 音と動画')
+makedepends=('git' 'rustup')
+source=("git+https://git.syui.ai/ai/file")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd file
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+  cd file
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --target $CARCH-unknown-linux-musl --bin aifile
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aifile" "$pkgdir/usr/bin/aifile"
+}
