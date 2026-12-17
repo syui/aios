@@ -7,6 +7,7 @@
 #   - exec は動きなおさず、exec_always は動く
 #   - バーのアイコンと status_command: 同じものは動いたまま、消したものは終わり、足したものが出る
 #   - 配列を変えると、開いている窓にも新しいキーマップ
+#   - 終わるとき (SIGTERM) は、起こしたものがいなくなるまで待つ
 #   - まちがいのある行は、ファイルの名前と行の番号を言って飛ばす (aiwm -C は 1)。SIGUSR1 で終わらない
 import importlib.util, os, re, time
 
@@ -131,6 +132,22 @@ def steps(q):
     check('  20 times more: still there, no open files left behind', len(sh('pidof wlprobe').split()) == n + 1 and int(sh('ls /proc/$(pidof aiwm)/fd | wc -l')) < 40, sh('ls -l /proc/$(pidof aiwm)/fd'))
     o = sh('XDG_RUNTIME_DIR=/tmp/none /tmp/aiwm reload; echo "is $?"; : > /tmp/run/wayland-0.lock; XDG_RUNTIME_DIR=/tmp/run /tmp/aiwm reload; echo "is $?"; pidof aiwm | wc -w')
     check('none running, or an older one: it says so, and sends nothing', [l for l in o.splitlines() if l[:4] not in ('aiwm', 'aish')] == ['is 1', 'is 1', '1'] and 'not running' in o and 'older' in o, o)
+
+    # 終わるのに 3 秒かかるものと、TERM を聞かないもの。起こしなおしたら、前のものがいなくなってから
+    put('config', 'exec /tmp/slow\n')
+    sh("""cat > /tmp/slow <<'EOF'
+#!/bin/sh
+trap 'sleep 3; echo end >> /tmp/slow.log; exit 0' TERM
+echo start >> /tmp/slow.log
+while :; do sleep 0.2; done
+EOF
+chmod 755 /tmp/slow""")
+    up = '(XDG_RUNTIME_DIR=/tmp/run /tmp/aiwm > /tmp/aiwm2.log 2>&1 &); sleep 2; '
+    t = sh('kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; pidof wlprobe | wc -w; ' + up + 'kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; ' + up + 'cat /tmp/slow.log', 60)
+    check('told to end: the windows go, and it waits for its programs', t.split() == ['0', 'start', 'end', 'start'], t)
+    sh("sed -i \"s/^trap.*/trap '' TERM/\" /tmp/slow")
+    t = sh('kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; ' + up + 'date +%s; kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; date +%s; pgrep -f /tmp/slow | wc -l; grep -c "did not end" /tmp/aiwm2.log', 60).split()
+    check('  one that does not listen is killed after 10 s', len(t) == 4 and 10 <= int(t[1]) - int(t[0]) <= 13 and t[2:] == ['0', '1'], t)
 
 
 def www():

@@ -1012,6 +1012,8 @@ struct Wm {
     keymap_size: u32,
     env: Vec<(String, String)>,
     quit: bool,
+    /// 起こしたプログラム (まだ終わっていないもの)
+    kids: RefCell<Vec<i32>>,
     /// 設定を読みなおす (reload か SIGUSR1)
     stale: bool,
     /// バーの右に出すもの (status_command の最後の行。なければ時計)
@@ -1136,6 +1138,7 @@ fn main() {
         keymap_size,
         env,
         quit: false,
+        kids: RefCell::default(),
         stale: false,
         status: String::new(),
         status_feed: Feed::default(),
@@ -1165,6 +1168,7 @@ fn main() {
         wm.spawn(cmd);
     }
     wm.run(wake);
+    wm.leave();
     if wm.fb.flips().is_none() {
         wm.fb.fill(0);
         wm.fb.present();
@@ -1180,13 +1184,14 @@ fn complain(c: &Config) -> bool {
     !c.errors.is_empty()
 }
 
-/// SIGUSR1 が来たら 1 バイト書く口
+/// シグナルが来たら 1 バイト書く口
 static WAKE: AtomicI32 = AtomicI32::new(-1);
 
-/// SIGUSR1 (aiwm reload が送る) で読めるようになる口。-1 なら作れなかった
+/// SIGUSR1 (aiwm reload が送る) なら r、SIGTERM と SIGINT (systemctl stop など) なら q が読める口。-1 なら作れなかった
 fn wake_pipe() -> RawFd {
-    extern "C" fn woken(_: i32) {
-        unsafe { libc::write(WAKE.load(Ordering::Relaxed), b"r".as_ptr() as *const _, 1) };
+    extern "C" fn woken(sig: i32) {
+        let c = if sig == libc::SIGUSR1 { b"r" } else { b"q" };
+        unsafe { libc::write(WAKE.load(Ordering::Relaxed), c.as_ptr() as *const _, 1) };
     }
     let mut p = [-1; 2];
     if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
@@ -1198,7 +1203,9 @@ fn wake_pipe() -> RawFd {
         let mut a: libc::sigaction = std::mem::zeroed();
         a.sa_sigaction = woken as *const () as usize;
         a.sa_flags = libc::SA_RESTART;
-        libc::sigaction(libc::SIGUSR1, &a, std::ptr::null_mut());
+        for sig in [libc::SIGUSR1, libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(sig, &a, std::ptr::null_mut());
+        }
     }
     p[0]
 }
@@ -1335,8 +1342,33 @@ impl Wm {
         for (k, v) in &self.env {
             c.env(k, v);
         }
-        if let Err(e) = c.spawn() {
-            eprintln!("aiwm: exec {}: {}", cmd, e);
+        match c.spawn() {
+            Ok(k) => self.kids.borrow_mut().push(k.id() as i32),
+            Err(e) => eprintln!("aiwm: exec {}: {}", cmd, e),
+        }
+    }
+
+    /// 終わるとき: 起こしたプログラムも終わらせて、いなくなるまで待つ (10 秒まで。それでもいれば KILL)。待たないと、aiwm を
+    /// 起こしなおしたとき、前のゲームが GPU のメモリを返すより先に次のゲームが始まり、足りなくて落ちる
+    fn leave(&mut self) {
+        self.clients.clear();
+        let mut kids = self.kids.take();
+        let send = |kids: &[i32], sig| {
+            for &k in kids {
+                unsafe { libc::kill(k, sig) };
+            }
+        };
+        send(&kids, libc::SIGTERM);
+        let t0 = std::time::Instant::now();
+        let mut killed = false;
+        while !kids.is_empty() && t0.elapsed().as_secs() < 12 {
+            kids.retain(|&k| unsafe { libc::waitpid(k, std::ptr::null_mut(), libc::WNOHANG) } == 0);
+            if !killed && t0.elapsed().as_secs() >= 10 {
+                killed = true;
+                eprintln!("aiwm: {} programs did not end in 10 s (killing them)", kids.len());
+                send(&kids, libc::SIGKILL);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 
@@ -1553,8 +1585,9 @@ impl Wm {
             self.held();
             if pfds[wake_at].revents & libc::POLLIN != 0 {
                 let mut b = [0u8; 64];
-                unsafe { libc::read(wake, b.as_mut_ptr() as *mut _, b.len()) };
-                self.stale = true;
+                let n = unsafe { libc::read(wake, b.as_mut_ptr() as *mut _, b.len()) }.max(0) as usize;
+                self.quit |= b[..n].contains(&b'q');
+                self.stale |= b[..n].contains(&b'r');
             }
             // bindsym の番号を使い終わったここで
             if std::mem::take(&mut self.stale) {
@@ -1597,6 +1630,7 @@ impl Wm {
                 if pid <= 0 {
                     break;
                 }
+                self.kids.borrow_mut().retain(|&k| k != pid);
                 // その番号は、もうほかの子のものになりうる
                 for f in std::iter::once(&mut self.status_feed).chain(self.items.iter_mut().map(|i| &mut i.feed)).filter(|f| f.pid == pid) {
                     f.pid = 0;
@@ -4891,6 +4925,7 @@ impl Wm {
             }
         };
         let pid = child.id() as i32;
+        self.kids.borrow_mut().push(pid);
         let fd = child.stdout.map(|o| o.into_raw_fd());
         if let Some(fd) = fd {
             unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
