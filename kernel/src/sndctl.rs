@@ -55,6 +55,7 @@ const USER_MAX: usize = 8 << 20;
 
 pub const IFACE_CARD: u32 = 0;
 pub const IFACE_MIXER: u32 = 2;
+pub const IFACE_PCM: u32 = 3;
 
 /// 装置の部品の読み書き: arg は置いたものの印。put は変わったら true
 pub type Get = fn(u64) -> [i64; 2];
@@ -62,6 +63,8 @@ pub type Put = fn(u64, [i64; 2]) -> bool;
 
 enum Src {
     Dev { get: Get, put: Option<Put>, arg: u64 },
+    /// 見るだけのバイトの並び。長さも、聞かれたときのもの
+    Bytes { get: fn(u64) -> Vec<u8>, arg: u64 },
     User(Vec<u8>),
 }
 
@@ -142,6 +145,7 @@ impl Elem {
     fn read(&self) -> Vec<u8> {
         match &self.src {
             Src::User(v) => v.clone(),
+            Src::Bytes { get, arg } => get(*arg),
             Src::Dev { get, arg, .. } => get(*arg).iter().take(self.count as usize).flat_map(|v| v.to_le_bytes()).collect(),
         }
     }
@@ -192,9 +196,7 @@ fn add(card: usize, iface: u32, device: u32, name: &str, typ: u32, count: u32, r
     r[0..8].copy_from_slice(&range.0.to_le_bytes());
     r[8..16].copy_from_slice(&range.1.to_le_bytes());
     let mut access = ACC_READ;
-    if let Src::Dev { put, .. } = &src {
-        access |= if put.is_some() { ACC_WRITE } else { ACC_VOLATILE };
-    }
+    access |= if matches!(src, Src::Dev { put: Some(_), .. }) { ACC_WRITE } else { ACC_VOLATILE };
     if !tlv.is_empty() {
         access |= ACC_TLV_READ;
     }
@@ -213,6 +215,11 @@ pub fn add_volume(card: usize, name: &str, count: u32, max: i64, min: i32, step:
 /// 入り切り (put がなければ見るだけ: ジャック)
 pub fn add_bool(card: usize, iface: u32, device: u32, name: &str, count: u32, get: Get, put: Option<Put>, arg: u64) {
     add(card, iface, device, name, T_BOOLEAN, count, (0, 1), &[], Src::Dev { get, put, arg });
+}
+
+/// 見るだけのバイトの並び (モニタの ELD。Linux の hdmi.c の eld_bytes_ctl)
+pub fn add_bytes(card: usize, iface: u32, device: u32, name: &str, get: fn(u64) -> Vec<u8>, arg: u64) {
+    add(card, iface, device, name, 4, 0, (0, 0), &[], Src::Bytes { get, arg });
 }
 
 /// 部品の知らせを、聞いている口に (Linux の snd_ctl_notify: 同じ部品のものはまとめる)
@@ -430,8 +437,9 @@ impl SndCtlFile {
                 let mut b = inb(INFO)?;
                 let e = &c.ctl.list[c.ctl.find(&b).ok_or(-ENOENT)?];
                 b[..ID].copy_from_slice(&e.id());
+                let count = if let Src::Bytes { .. } = e.src { e.read().len() as u32 } else { e.count };
                 let lock = if e.owner == 0 { 0 } else { ACC_LOCK | if e.owner == self.id { ACC_OWNER } else { 0 } };
-                for (o, v) in [(64, e.typ), (68, e.access | lock), (72, e.count), (76, if e.owner == 0 { !0 } else { e.owner_pid })] {
+                for (o, v) in [(64, e.typ), (68, e.access | lock), (72, count), (76, if e.owner == 0 { !0 } else { e.owner_pid })] {
                     put32(&mut b, o, v);
                 }
                 b[80..208].copy_from_slice(&e.range);
@@ -469,6 +477,7 @@ impl SndCtlFile {
                         v.copy_from_slice(new);
                         ch
                     }
+                    Src::Bytes { .. } => return Err(-EPERM),
                     Src::Dev { put, arg, .. } => {
                         let mut v = [0i64; 2];
                         for (k, x) in new.chunks(8).take(2).enumerate() {

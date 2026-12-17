@@ -1102,6 +1102,7 @@ fn register(k: usize) {
             hdmi += 1;
             sound::add_pcm(card, dev, &name, &name, out(Some(n), dev));
             crate::sndctl::add_bool(card, crate::sndctl::IFACE_CARD, 0, &format!("HDMI/DP,pcm={} Jack", dev), 1, jack_get, None, arg | pin as u64);
+            crate::sndctl::add_bytes(card, crate::sndctl::IFACE_PCM, dev, "ELD", eld_get, arg | pin as u64);
         }
     }
 }
@@ -1152,6 +1153,13 @@ fn jack_get(arg: u64) -> [i64; 2] {
     let (c, i) = at(arg);
     let cad = c.codecs[i].cad;
     [(c.sense(cad, arg as u8) >> 31) as i64, 0]
+}
+
+/// モニタの ELD (なければ空)
+fn eld_get(arg: u64) -> Vec<u8> {
+    let (c, i) = at(arg);
+    let cad = c.codecs[i].cad;
+    read_eld(c, cad, arg as u8).map_or(Vec::new(), |e| e.1)
 }
 
 /// モジュール snd_hda_intel: コントローラをみな起こす。鳴らせるものがひとつでもあれば true

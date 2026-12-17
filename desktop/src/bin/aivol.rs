@@ -459,11 +459,13 @@ fn bar() -> Result<(), String> {
         // aiwm が終わったら (標準出力の読み手がいなくなったら) 終わる
         let mut p: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
         p.push(libc::pollfd { fd: 1, events: 0, revents: 0 });
-        let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, if unsaved { 1000 } else { -1 }) };
+        // 選んだ出口に何もつながっていなければ、ときどき見なおす (モニタが眠っていた、など)
+        let idle = if s.output().ready { -1 } else { 5000 };
+        let n = unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, if unsaved { 1000 } else { idle }) };
         if p.last().unwrap().revents != 0 {
             return Ok(());
         }
-        if n == 0 {
+        if n == 0 && unsaved {
             // 動かしおわってから覚える
             s.state = State::load();
             s.read();
