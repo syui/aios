@@ -7,7 +7,8 @@
 #   - 打っていて Space と Enter が少し重なっただけでは入らない
 #   - 入ったら壁紙だけが映り、キーもポインタもみんなそちらへ。同じ操作で出る。入っているときに壁紙が終わっても出る
 #   - ポインタを留める (zwp_pointer_constraints_v1) と、動き (zwp_relative_pointer_v1) だけが届く
-import json, os, re, shutil, socket, subprocess, sys, time
+#   - aiterm の背景は透けて、うしろの壁紙とまざる (字とカーソルは透けない)。--opacity 1 なら透けない
+import glob, json, os, re, shutil, socket, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = ROOT + '/build/aiwm-wall'
@@ -19,6 +20,10 @@ bindsym Mod1+Return exec /tmp/wlprobe term 406040 > /tmp/term.log
 bindsym Mod1+w exec /tmp/wlprobe wall 4040a0 late > /tmp/late.log
 bindsym Mod1+n exec /tmp/wlprobe "" 404040 > /tmp/none.log
 bindsym Space+Return wallpaper toggle
+bindsym Mod1+t exec /tmp/aiterm -e /bin/sleep 60
+bindsym Mod1+y exec /tmp/aiterm --opacity 1 -e /bin/sleep 60
+bindsym Mod1+3 workspace number 3
+bindsym Mod1+4 workspace number 4
 bindsym Mod1+2 workspace number 2
 bindsym Mod1+1 workspace number 1
 for_window [app_id="wall"] wallpaper enable
@@ -113,8 +118,14 @@ def main():
     os.makedirs(OUT)
     tgt = os.environ.get('CARGO_TARGET_DIR', ROOT + '/desktop/target') + '/aarch64-unknown-linux-musl/release'
     subprocess.run(['cargo', 'build', '-q', '--release', '--bins', '--examples'], cwd=ROOT + '/desktop', check=True)
-    for f in ('aiwm', 'examples/wlprobe'):
+    for f in ('aiwm', 'aiterm', 'examples/wlprobe'):
         shutil.copy(tgt + '/' + f, OUT)
+    font = sorted(glob.glob(ROOT + '/repo/*/desktop/aifont-*.zst'))
+    if not font:
+        sys.exit('aiwm-wall: no aifont package in repo/ (bin/mkpkg.sh pkg/desktop/aifont)')
+    tar = subprocess.run(['zstd', '-dcq', font[-1]], capture_output=True, check=True).stdout
+    ttf = subprocess.run(['tar', '-xOf', '-', 'usr/share/fonts/aifont/aifont.ttf'], input=tar, capture_output=True, check=True).stdout
+    open(OUT + '/aifont.ttf', 'wb').write(ttf)
     open(OUT + '/config', 'w').write(CONF)
     os.environ['AIOS_DISPLAY'] = 'none'
     os.environ['AIOS_QEMU_ARGS'] = '-device virtio-mouse-pci -qmp unix:%s,server,nowait' % QMP
@@ -127,7 +138,8 @@ def main():
             if 'READY' in vm('run', 'cd /tmp && fetch http://10.0.2.2:8000/config > c 2>/dev/null && grep -q wallpaper c && echo READY'):
                 break
             time.sleep(1)
-        vm('run', 'cd /tmp; for x in aiwm wlprobe; do fetch http://10.0.2.2:8000/$x > $x; chmod 755 $x; done; '
+        vm('run', 'cd /tmp; for x in aiwm aiterm wlprobe aifont.ttf; do fetch http://10.0.2.2:8000/$x > $x; chmod 755 $x; done; '
+                  'sudo mkdir -p /usr/share/fonts/aifont; sudo cp aifont.ttf /usr/share/fonts/aifont/; '
                   'mkdir -p ~/.config/aiwm run; chmod 700 run; cp c ~/.config/aiwm/config')
         vm('bg', 'XDG_RUNTIME_DIR=/tmp/run /tmp/aiwm > /tmp/aiwm.log 2>&1')
         time.sleep(3)
@@ -230,6 +242,19 @@ def steps(q):
     time.sleep(1)
     c = [l for l in log('none') if l.startswith('configure')]
     check('a window without a name is tiled', len(c) == 2 and c[0] == 'configure 0x0 []' and c[1].endswith('x%d [5, 6, 7, 8, 4]' % (sh - 12)), c)
+
+    def near(a, b):
+        return all(abs(x - y) <= 2 for x, y in zip(a, b))  # aiwm は重ねるときに端数を切りすてる
+    back, low = (0x16, 0x18, 0x21), (sw // 2, sh - 60)
+    for ws, key, opacity in (('3', 't', 0.7), ('4', 'y', 1)):
+        q.tap('alt', ws)
+        q.tap('alt', key)
+        time.sleep(1.5)
+        want = tuple(b * opacity + l * (1 - opacity) for b, l in zip(back, LATE))
+        # 枠 (2) と余白 (4) の内側の、はじめの升目がカーソル
+        got = pixels(low, (12, 12))
+        check('aiterm: the background at %s over the wallpaper, the cursor solid' % opacity, near(got[0], want) and got[1] == (0xf5, 0xc5, 0x18), (got, want))
+        shutil.copy(OUT + '/shot.ppm', OUT + '/aiterm-%s.ppm' % opacity)
 
 
 main()

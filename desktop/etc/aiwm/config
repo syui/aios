@@ -5,7 +5,7 @@
 #   Mac の QEMU の窓では Command が QEMU に取られることがあるので、既定は Mod1
 set $mod Mod1
 
-# 端末
+# 端末。背景は少し透ける (--opacity 0 から 1。1 で透けない)
 set $term aiterm
 
 bindsym $mod+Return exec $term

@@ -3406,11 +3406,9 @@ impl Wm {
         for w in wins {
             let Some(r) = self.rect_of(w) else { continue };
             if full != Some(w) {
-                let color = if self.focus == Some(w) { FOCUS } else { UNFOCUS };
-                let outer = Rect { x: r.x - BORDER, y: r.y - BORDER, w: r.w + 2 * BORDER, h: r.h + 2 * BORDER };
-                self.fill_rect(outer, color, y0, y1);
+                self.draw_frame(w, r, y0, y1);
             }
-            self.fill_rect(r, term_bg(), y0, y1);
+            self.fill_back(w, r, y0, y1);
             let Some(c) = self.clients.get(&w.client) else { continue };
             let Some(s) = c.surfaces.get(&w.surface) else { continue };
             // 絵のうち窓として見せるところ (set_window_geometry があれば、影などを除いた部分)。
@@ -3428,10 +3426,8 @@ impl Wm {
         let floats = self.spaces.get(&self.cur).map_or(vec![], |ws| ws.floats.clone());
         for w in floats {
             let Some(r) = self.rect_of(w) else { continue };
-            let color = if self.focus == Some(w) { FOCUS } else { UNFOCUS };
-            let outer = Rect { x: r.x - BORDER, y: r.y - BORDER, w: r.w + 2 * BORDER, h: r.h + 2 * BORDER };
-            self.fill_rect(outer, color, y0, y1);
-            self.fill_rect(r, term_bg(), y0, y1);
+            self.draw_frame(w, r, y0, y1);
+            self.fill_back(w, r, y0, y1);
             let Some(c) = self.clients.get(&w.client) else { continue };
             let (gx, gy) = self.geom_off(w);
             let top = r.y.max(y0).max(0);
@@ -3466,6 +3462,29 @@ impl Wm {
         }
         self.fb.clip = (0, 0, self.width(), self.height());
         Some((x0, y0, x1, y1))
+    }
+
+    /// 窓 w (場所 r) のまわりの枠。中は塗らない (透ける窓のうしろが見えるように)
+    fn draw_frame(&mut self, w: Win, r: Rect, y0: i32, y1: i32) {
+        let color = if self.focus == Some(w) { FOCUS } else { UNFOCUS };
+        let (x, wide) = (r.x - BORDER, r.w + 2 * BORDER);
+        for side in [
+            Rect { x, y: r.y - BORDER, w: wide, h: BORDER },
+            Rect { x, y: r.y + r.h, w: wide, h: BORDER },
+            Rect { x, y: r.y, w: BORDER, h: r.h },
+            Rect { x: r.x + r.w, y: r.y, w: BORDER, h: r.h },
+        ] {
+            self.fill_rect(side, color, y0, y1);
+        }
+    }
+
+    /// 窓 w の場所 r を、絵を描く前に塗る (絵がまだないか、場所より小さいときに見えるところ)。透ける絵 (ARGB) の窓は
+    /// 塗らず、うしろの窓や壁紙を見せる
+    fn fill_back(&mut self, w: Win, r: Rect, y0: i32, y1: i32) {
+        let s = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface));
+        if s.is_none_or(|s| s.opaque || s.iw == 0) {
+            self.fill_rect(r, term_bg(), y0, y1);
+        }
     }
 
     /// 窓の絵の中で、窓が始まるところ (set_window_geometry の x, y)。ポインタの場所をずらすのに使う

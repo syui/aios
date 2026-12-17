@@ -439,6 +439,10 @@ llvmpipe と lavapipe で CPU で描く。のこり (Vulkan の venus など) �
 
 ### aiwm を DRM の上で
 
+透ける窓 (wl_shm の ARGB8888) は、うしろの窓や壁紙と混ぜる。NVIDIA で壁紙が plane に出ているときは、CPU で描く絵の上の 8 ビット
+(premultiplied) が不透明さなので、動く壁紙も GPU が混ぜる。aiterm の背景は既定で 0.7 (`aiterm --opacity 0..1`。字、カーソル、
+色のついた升目は透けない)。
+
 aiwm (desktop/src/lib/fb.rs、drm.rs、dma.rs) は、/dev/dri/card0 が開けて master になれれば DRM の KMS で描く。映しかたは、
 装置が言うこと (DUMB_PREFER_SHADOW) で 2 つ。
 

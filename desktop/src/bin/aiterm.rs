@@ -3,7 +3,8 @@
 //   その出力を aifont で窓に描く。キーは evdev の番号から文字にして送る (配列は XKB_DEFAULT_LAYOUT)。
 //   日本語は入力メソッド (aime-wayland など) から text-input-v3 で受けとる: 下書き (preedit) はカーソルのところに
 //   下線つきで描き、確定した字をシェルへ送る
-//   aiterm [-e コマンド...]
+//   背景は少し透けて、うしろの壁紙や窓が見える (字と、色のついた升目と、カーソルは透けない)。--opacity 1 で透けない
+//   aiterm [--opacity 0..1] [-e コマンド...]
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]
@@ -26,6 +27,10 @@ const FONT: &str = "/usr/share/fonts/aifont/aifont.ttf";
 const SIZE: f32 = 16.0;
 const PAD: usize = 4;
 const CURSOR: u32 = 0xf5c518;
+/// 背景の濃さ (--opacity がなければ)。うしろが白くても、ふつうの字は 4.5:1 より読みやすい
+const OPACITY: f32 = 0.7;
+/// 不透明 (画素の上の 8 ビット)
+const OPAQUE: u32 = 0xff00_0000;
 
 struct Glyph {
     w: usize,
@@ -81,6 +86,8 @@ struct App {
     cell_h: usize,
     ascent: i32,
     term: Term,
+    /// 背景 (term::BG) の画素: ARGB の premultiplied。上の 8 ビットが濃さ
+    back: u32,
     full_redraw: bool,
     /// 前に描いたカーソルの場所 (動いたら、前の行も描きなおす)
     last_cursor: (usize, usize),
@@ -96,21 +103,30 @@ struct App {
     held: bool,
 }
 
+fn usage(why: &str) -> ! {
+    eprintln!("usage: aiterm [--opacity 0..1] [-e command...] ({}?)", why);
+    exit(2)
+}
+
 fn main() {
     // 版だけ (画面や Wayland を開く前に。aish-pkg test が動くか確かめるのに使う)
     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("aiterm {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd: Vec<String> = match args.first().map(String::as_str) {
-        Some("-e") => args[1..].to_vec(),
-        Some(a) => {
-            eprintln!("usage: aiterm [-e command...] ({}?)", a);
-            exit(2)
+    let mut args = std::env::args().skip(1);
+    let mut opacity = OPACITY;
+    let mut cmd: Vec<String> = vec![];
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-e" => cmd = args.by_ref().collect(),
+            "--opacity" => match args.next().and_then(|v| v.parse().ok()).filter(|v| (0.0..=1.0).contains(v)) {
+                Some(v) => opacity = v,
+                None => usage("--opacity 0..1"),
+            },
+            a => usage(a),
         }
-        None => vec![],
-    };
+    }
     let conn = Conn::connect().unwrap_or_else(|e| {
         eprintln!("aiterm: cannot connect to the Wayland compositor: {} (aiwm の中で動かす)", e);
         exit(1)
@@ -157,6 +173,7 @@ fn main() {
         cell_h: cell_h.max(1),
         ascent,
         term: Term::new(80, 24),
+        back: glass(term::BG, opacity),
         full_redraw: true,
         last_cursor: (0, 0),
         pty: -1,
@@ -669,7 +686,7 @@ impl App {
         let pool = self.new_id();
         self.conn.send(self.shm_global, 0, &[Arg::O(pool), Arg::Fd(fd), Arg::I(size as i32)]);
         let buffer = self.new_id();
-        self.conn.send(pool, 0, &[Arg::O(buffer), Arg::I(0), Arg::I(w as i32), Arg::I(h as i32), Arg::I(w as i32 * 4), Arg::U(1)]);
+        self.conn.send(pool, 0, &[Arg::O(buffer), Arg::I(0), Arg::I(w as i32), Arg::I(h as i32), Arg::I(w as i32 * 4), Arg::U((self.back >= OPAQUE) as u32)]);
         self.shm = Some(Shm { pool, buffer, fd, ptr: ptr as *mut u32, size });
         self.width = w;
         self.height = h;
@@ -725,7 +742,7 @@ impl App {
             unsafe { std::slice::from_raw_parts_mut(s.ptr, w * h) }
         };
         if full {
-            px.fill(term::BG);
+            px.fill(self.back);
         }
         let (cw, ch) = (self.cell_w, self.cell_h);
         let mut y_min = usize::MAX;
@@ -754,17 +771,17 @@ impl App {
                     (fg, bg) = (term::BG, CURSOR);
                 }
                 for y in y0..y0 + ch {
-                    px[y * w + x0..y * w + x0 + cw].fill(bg);
+                    px[y * w + x0..y * w + x0 + cw].fill(if bg == term::BG { self.back } else { bg | OPAQUE });
                 }
                 if cursor && !self.focused {
                     // 作業中でなければ枠だけ
                     for x in x0..x0 + cw {
-                        px[y0 * w + x] = CURSOR;
-                        px[(y0 + ch - 1) * w + x] = CURSOR;
+                        px[y0 * w + x] = CURSOR | OPAQUE;
+                        px[(y0 + ch - 1) * w + x] = CURSOR | OPAQUE;
                     }
                     for y in y0..y0 + ch {
-                        px[y * w + x0] = CURSOR;
-                        px[y * w + x0 + cw - 1] = CURSOR;
+                        px[y * w + x0] = CURSOR | OPAQUE;
+                        px[y * w + x0 + cw - 1] = CURSOR | OPAQUE;
                     }
                 }
                 if cell.c != ' ' {
@@ -793,7 +810,7 @@ impl App {
                 }
                 if cell.ul {
                     let y = y0 + ch - 2;
-                    px[y * w + x0..y * w + x0 + cw].fill(fg);
+                    px[y * w + x0..y * w + x0 + cw].fill(fg | OPAQUE);
                 }
             }
             // 入力メソッドの下書き: カーソルのところから、下線をつけて重ねる (行の端で切る)
@@ -806,7 +823,7 @@ impl App {
                     }
                     let (x0, cw) = (PAD + col * self.cell_w, self.cell_w * n);
                     for y in y0..y0 + ch {
-                        px[y * w + x0..y * w + x0 + cw].fill(term::BG);
+                        px[y * w + x0..y * w + x0 + cw].fill(self.back);
                     }
                     let base = y0 as i32 + self.ascent;
                     let g = self.glyph(c, false);
@@ -827,7 +844,7 @@ impl App {
                         }
                     }
                     let y = y0 + ch - 2;
-                    px[y * w + x0..y * w + x0 + cw].fill(CURSOR);
+                    px[y * w + x0..y * w + x0 + cw].fill(CURSOR | OPAQUE);
                     col += n;
                 }
             }
@@ -849,7 +866,34 @@ impl App {
     }
 }
 
+/// 背景の色 rgb を、濃さ opacity の ARGB (premultiplied) に
+fn glass(rgb: u32, opacity: f32) -> u32 {
+    let a = (opacity * 255.0).round() as u32;
+    let m = |v: u32| (v * a + 127) / 255;
+    a << 24 | m(rgb >> 16 & 255) << 16 | m(rgb >> 8 & 255) << 8 | m(rgb & 255)
+}
+
+/// 透けない色 fg を、濃さ a で bg (ARGB の premultiplied) に重ねる
 fn mix(fg: u32, bg: u32, a: u32) -> u32 {
     let m = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
-    m(fg >> 16 & 255, bg >> 16 & 255) << 16 | m(fg >> 8 & 255, bg >> 8 & 255) << 8 | m(fg & 255, bg & 255)
+    let ch = |k: u32| m((fg | OPAQUE) >> k & 255, bg >> k & 255) << k;
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn see_through() {
+        assert_eq!(glass(term::BG, 1.0), term::BG | OPAQUE);
+        assert_eq!(glass(0xffffff, 0.0), 0);
+        let g = glass(term::BG, 0.5);
+        assert_eq!((g >> 24, g >> 16 & 255), (128, 11));
+        // 字は透けず、ふちだけ背景とまざる。premultiplied なので、色は濃さをこえない
+        assert_eq!(mix(0xd8dee9, g, 255), 0xffd8dee9);
+        assert_eq!(mix(0xd8dee9, g, 0), g);
+        let e = mix(0xffffff, 0, 100);
+        assert_eq!((e >> 24, e & 255), (100, 100));
+    }
 }
