@@ -325,6 +325,9 @@ llama.cpp) で文脈ごとたしかめて変換する。変換のサーバー、
   キーをつかむ (bindsym のあと)。下書きと確定した字は、作業中の窓の enable した入力欄へ。使わないキーは
   virtual-keyboard-v1 で作業中の窓へ戻る。候補の窓 (input popup surface) は入力欄のカーソルのすぐ下 (はみ出すなら上) に。
   作業中の窓を移ると、前の入力欄は leave で disable し、下書きは捨てる
+- 入力欄がカーソルの場所を言わないとき (set_cursor_rectangle がない)、下書きは aiwm がかわりに描く (候補の窓もそこに): さいごに押した
+  ところのすぐ上、まだ押していなければ窓の下のほう。Unreal Engine の Linux 版は、確定した字しか見ず、打っているとちゅうの字を
+  捨てるので、airse の中で打つと、これが出る (`test/aiwm-draft.py`)
 - aiterm は text-input-v3 の入力欄を持ち、下書きをカーソルのところに下線つきで描き、確定した字をシェルへ送る。GTK
   (firefox) も text-input-v3 を使う
 - 候補の窓のフォントは `fc-match 'sans-serif:lang=ja'` で探し (fontconfig の道具)、なければ aifont

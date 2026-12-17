@@ -7,7 +7,7 @@
 // できる Wayland: wl_compositor, wl_subcompositor, wl_shm, wl_seat (キーボード、ポインタ), wl_output,
 //   xdg_wm_base (toplevel と popup: メニューや候補の一覧)、入力メソッド (日本語入力の aime wayland など):
 //   zwp_text_input_manager_v3 (クライアントの入力欄)、zwp_input_method_manager_v2 (キーをつかんで、確定した字と
-//   下書きを入力欄へ。候補の窓は入力欄のカーソルの下)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)、
+//   下書きを入力欄へ。候補の窓は入力欄のカーソルの下。カーソルの場所を言わない入力欄の下書きは、かわりに描く)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)、
 //   zwp_relative_pointer_manager_v1 と zwp_pointer_constraints_v1 (ゲームなど: マウスの動きそのものと、ポインタを留める)、
 //   クリップボード (wl_data_device と、作業中の窓でなくても読み書きできる ext_data_control_manager_v1: aiclip など。ドラッグはまだ)、
 //   zwlr_foreign_toplevel_manager_v1 (窓の一覧と、どれが作業中か: aikey など)。
@@ -98,6 +98,12 @@ const PANEL_GAP: i32 = 6;
 const PANEL_WAIT_MS: u32 = 3000;
 // 浮いた窓: 重なったときにずらす幅、いちばん小さい大きさ
 const CASCADE: i32 = 32;
+/// かわりに描く下書き (カーソルの場所を言わない入力欄): 字の大きさ、四角の高さ、左右のあき、押したところからのすきま
+const DRAFT_SIZE: f32 = 20.0;
+const DRAFT_H: i32 = 38;
+const DRAFT_PAD: i32 = 12;
+const DRAFT_GAP: i32 = 18;
+const DRAFT_BG: u32 = 0x161a24;
 const SMALLEST: (i32, i32) = (120, 64);
 /// 浮いた窓を端へ動かしても、これだけは画面に残す (帯をつかめるように)
 const KEEP: i32 = 64;
@@ -605,6 +611,8 @@ struct Im {
     commit: Option<String>,
     preedit: Option<(String, i32, i32)>,
     delete: (u32, u32),
+    /// いま入力欄にある下書き: (字, 注目のところの始めと終わり (バイト。負ならなし))
+    draft: Option<(String, i32, i32)>,
 }
 
 /// zwp_pointer_constraints_v1: その窓がキーとポインタの両方の作業中のあいだ、ポインタを留める (lock) か、窓の中から出さない
@@ -1021,6 +1029,8 @@ struct Wm {
     /// 入力メソッドと、それにつないでいる入力欄 (クライアント, zwp_text_input_v3)
     im: Option<Im>,
     ti_active: Option<(usize, u32)>,
+    /// さいごに左ボタンで押したところ: (窓, surface の中の場所)。カーソルの場所を言わない入力欄の下書きは、ここに出す
+    clicked: Option<(Win, i32, i32)>,
     /// クリップボードと、その番号
     selection: Option<Selection>,
     turn: u32,
@@ -1137,6 +1147,7 @@ fn main() {
         closing: vec![],
         im: None,
         ti_active: None,
+        clicked: None,
         selection: None,
         turn: 0,
     };
@@ -2493,7 +2504,7 @@ impl Wm {
                     c.conn.send(nid, 6, &[]);
                     return;
                 }
-                self.im = Some(Im { client: cid, id: nid, grab: None, popups: vec![], active: false, commit: None, preedit: None, delete: (0, 0) });
+                self.im = Some(Im { client: cid, id: nid, grab: None, popups: vec![], active: false, commit: None, preedit: None, delete: (0, 0), draft: None });
                 // もう入力欄が enable されていれば、すぐつなぐ
                 if self.ti_active.is_some() {
                     self.im_send_state(true);
@@ -2800,6 +2811,7 @@ impl Wm {
         }
         im.commit = None;
         im.preedit = None;
+        im.draft = None;
         im.delete = (0, 0);
         if let Some(c) = self.clients.get_mut(&im.client) {
             c.conn.send(im.id, 1, &[]);
@@ -2810,12 +2822,21 @@ impl Wm {
 
     /// 入力メソッドの commit: ためたもの (下書き、確定した字、消すまわりの字) を入力欄へ送り、done (serial は入力欄の commit の数)
     fn im_commit(&mut self) {
+        let before = self.draft_rect();
         let Some(im) = self.im.as_mut() else { return };
         let commit = im.commit.take();
         let preedit = im.preedit.take();
         let delete = std::mem::take(&mut im.delete);
         if !im.active {
             return;
+        }
+        im.draft = preedit.clone().filter(|p| !p.0.is_empty());
+        let after = self.draft_rect();
+        for r in [before, after].into_iter().flatten() {
+            self.mark_rect(r);
+        }
+        if before.map(|r| (r.x, r.y)) != after.map(|r| (r.x, r.y)) {
+            self.im_popup_rect();
         }
         let Some((tc, tid)) = self.ti_active else { return };
         let Some(c) = self.clients.get_mut(&tc) else { return };
@@ -2832,25 +2853,85 @@ impl Wm {
         c.conn.send(tid, 5, &[Arg::U(serial)]);
     }
 
-    /// 候補の窓を出すところ: (入力メソッドのクライアント, surface, 画面の x, y) と、入力欄のカーソル (画面の四角)。
-    /// 入力欄のカーソルのすぐ下 (はみ出すなら上)
-    fn im_popup_place(&self) -> Option<(usize, u32, i32, i32, Rect)> {
-        let im = self.im.as_ref().filter(|im| im.active)?;
+    /// つないでいる入力欄の窓と、そのカーソル (surface の中)。場所を言わない (set_cursor_rectangle がない) なら None
+    fn ti_caret(&self) -> Option<(Win, Option<(i32, i32, i32, i32)>)> {
+        self.im.as_ref().filter(|im| im.active)?;
         let (tc, tid) = self.ti_active?;
         let f = self.focus.filter(|f| f.client == tc)?;
-        let t = self.clients.get(&tc)?.text_inputs.get(&tid)?;
-        let (rx, ry, rw, rh) = t.current.rect;
-        let (ox, oy) = self.surface_origin(f)?;
-        let cur = Rect { x: ox + rx, y: oy + ry, w: rw.max(1), h: rh.max(1) };
+        let r = self.clients.get(&tc)?.text_inputs.get(&tid)?.current.rect;
+        Some((f, Some(r).filter(|r| *r != (0, 0, 0, 0))))
+    }
+
+    /// 場所を言わない入力欄のかわりのカーソル: 下書きを描く四角と、押したところの上に出すか。Unreal Engine の Linux 版など、
+    /// 確定した字しか見ないもののため。押したところのすぐ上 (上になければ下) に、まだ押していなければ窓の下のほうに
+    fn draft_place(&self, f: Win) -> Option<(Rect, bool)> {
+        let s = self.im.as_ref()?.draft.as_ref().map_or("", |d| &d.0);
+        let full = self.text.as_ref()?.width(s, DRAFT_SIZE) + 2 * DRAFT_PAD + 2;
+        let (x, y, middle) = match self.clicked.filter(|c| c.0 == f) {
+            Some((_, x, y)) => {
+                let (ox, oy) = self.surface_origin(f)?;
+                (ox + x, oy + y, false)
+            }
+            None => {
+                let r = self.rect_of(f)?;
+                (r.x + r.w / 2, r.y + r.h * 3 / 4, true)
+            }
+        };
+        let o = self.outs[self.out_at(x, y)].rect;
+        let w = full.min(o.w - 2 * DRAFT_GAP);
+        let up = y - DRAFT_GAP - DRAFT_H >= o.y + BAR_H;
+        let top = if up { y - DRAFT_GAP - DRAFT_H } else { y + DRAFT_GAP };
+        Some((o.hold(Rect { x: if middle { x - w / 2 } else { x }, y: top, w, h: DRAFT_H }), up))
+    }
+
+    /// 下書きをかわりに描く四角 (場所を言わない入力欄に、下書きがあるとき)
+    fn draft_rect(&self) -> Option<Rect> {
+        let (f, _) = self.ti_caret().filter(|c| c.1.is_none())?;
+        self.im.as_ref()?.draft.as_ref()?;
+        Some(self.draft_place(f)?.0)
+    }
+
+    /// 下書きを描く: 下線と、注目のところ (変換している文節) の太い下線か、カーソル
+    fn draw_draft(&mut self) {
+        let Some(r) = self.draft_rect() else { return };
+        let Some((s, b, e)) = self.im.as_ref().and_then(|im| im.draft.clone()) else { return };
+        let Some(t) = self.text.take() else { return };
+        text::round(&mut self.fb, (r.x, r.y, r.w, r.h), RADIUS, LINE, 255);
+        text::round(&mut self.fb, (r.x + 1, r.y + 1, r.w - 2, r.h - 2), RADIUS - 1, DRAFT_BG, 255);
+        let (s, at) = fit_draft(&s, b, e, r.w - 2 * DRAFT_PAD, |s| t.width(s, DRAFT_SIZE));
+        let (x, base) = (r.x + 1 + DRAFT_PAD, r.y + 25);
+        t.draw(&mut self.fb, s, x, base, DRAFT_SIZE, FG);
+        text::round(&mut self.fb, (x, base + 5, t.width(s, DRAFT_SIZE), 1), 0, DIM, 255);
+        if let Some((b, e)) = at {
+            let (l, w) = (x + t.width(&s[..b], DRAFT_SIZE), t.width(&s[b..e], DRAFT_SIZE));
+            let mark = if w > 0 { (l, base + 4, w, 3) } else { (l, r.y + 9, 2, r.h - 18) };
+            text::round(&mut self.fb, mark, 0, FOCUS, 255);
+        }
+        self.text = Some(t);
+    }
+
+    /// 候補の窓を出すところ: (入力メソッドのクライアント, surface, 画面の x, y) と、入力欄のカーソル (画面の四角)。
+    /// 入力欄のカーソルのすぐ下 (はみ出すなら上)。下書きをかわりに描いていれば、押したところをかくさないほう
+    fn im_popup_place(&self) -> Option<(usize, u32, i32, i32, Rect)> {
+        let im = self.im.as_ref()?;
+        let (f, caret) = self.ti_caret()?;
+        let (cur, gap, up) = match caret {
+            Some((rx, ry, rw, rh)) => {
+                let (ox, oy) = self.surface_origin(f)?;
+                (Rect { x: ox + rx, y: oy + ry, w: rw.max(1), h: rh.max(1) }, 0, false)
+            }
+            None => {
+                let (r, up) = self.draft_place(f)?;
+                (r, PANEL_GAP, up)
+            }
+        };
         let ic = self.clients.get(&im.client)?;
         let &(_, sid) = im.popups.iter().find(|p| ic.surfaces.get(&p.1).is_some_and(|s| s.iw > 0))?;
         let s = &ic.surfaces[&sid];
         let (pw, ph) = (s.iw as i32, s.ih as i32);
         let o = self.outs[self.out_at(cur.x, cur.y)].rect;
-        let mut y = cur.y + cur.h;
-        if y + ph > o.y + o.h && cur.y - ph >= o.y {
-            y = cur.y - ph;
-        }
+        let (over, under) = (cur.y - gap - ph, cur.y + cur.h + gap);
+        let y = if over >= o.y && (up || under + ph > o.y + o.h) { over } else { under };
         let at = o.hold(Rect { x: cur.x, y, w: pw, h: ph });
         Some((im.client, sid, at.x, at.y, cur))
     }
@@ -3766,6 +3847,11 @@ impl Wm {
         self.pointer_moved(old);
     }
 
+    /// 窓 w が、ポインタを留めているか (ゲームの中。押したところに意味はない)
+    fn locked(&self, w: Win) -> bool {
+        self.clients.get(&w.client).is_some_and(|c| c.constraints.values().any(|l| l.active && l.lock))
+    }
+
     /// ポインタを留めるもの (zwp_pointer_constraints_v1) を、キーとポインタの作業中の窓にあわせてきかせるか外す
     fn constrain(&mut self) {
         let on = self.ptr_win.filter(|w| self.focus == Some(*w));
@@ -4197,6 +4283,14 @@ impl Wm {
             if value == 1 {
                 self.held.push(code);
             }
+            if value == 1 && code == keys::BTN_LEFT && !self.locked(w) && let Some((ox, oy)) = self.surface_origin(w) {
+                self.clicked = Some((w, self.ptr.0 - ox, self.ptr.1 - oy));
+                // 下書きのとちゅうで、ほかを押した: 下書きも候補もそこへ
+                if self.draft_rect().is_some() {
+                    self.mark_all();
+                    self.im_popup_rect();
+                }
+            }
             let serial = self.next_serial();
             if std::env::var_os("AIWM_DEBUG").is_some() {
                 eprintln!("aiwm: button {} {} -> client {} surface {} at {:?}", code, value, w.client, w.surface, self.ptr);
@@ -4467,6 +4561,7 @@ impl Wm {
             let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
             draw_tree(px, stride, c, w.surface, ox, oy, clip, hole(w.client), 0);
         }
+        self.draw_draft();
         // 入力メソッドの候補の窓は、そのまた上に
         if let Some((ic, sid, x, y, _)) = self.im_popup_place() {
             if let Some(c) = self.clients.get(&ic) {
@@ -4916,6 +5011,17 @@ impl Wm {
             }
         }
     }
+}
+
+/// 下書き s のうち、幅 w に入るところと、その中の注目のところ (b..e。負なら None)。注目のところの終わりが見えるように、前から落とす
+fn fit_draft(s: &str, b: i32, e: i32, w: i32, width: impl Fn(&str) -> i32) -> (&str, Option<(usize, usize)>) {
+    let cut = |v: i32| (0..=(v.max(0) as usize).min(s.len())).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    let at = if b < 0 || e < 0 { None } else { Some((cut(b.min(e)), cut(b.max(e)))) };
+    let edges: Vec<usize> = s.char_indices().map(|c| c.0).chain([s.len()]).collect();
+    let last = at.map_or(s.len(), |a| a.1);
+    let from = edges.iter().copied().find(|&i| i >= last || width(&s[i..last]) <= w).unwrap_or(0);
+    let to = edges.iter().rev().copied().find(|&i| i <= last || width(&s[from..i]) <= w).unwrap_or(s.len());
+    (&s[from..to], at.map(|(b, e)| (b.max(from) - from, e - from)))
 }
 
 /// surface とその子の窓を、下から順に (ox, oy) を左上にして描く。clip の外は描かない。

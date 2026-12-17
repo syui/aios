@@ -4,7 +4,10 @@
 //   lock は、ポインタが入ったら zwp_pointer_constraints_v1 で留める。nocursor は、ポインタが入ったらカーソルを消す。
 //   late は、app_id を最初の configure のあとで言う (SDL と同じ)。clip なら、c で「APP_ID のコピー」、x で「APP_ID の秘密」
 //   (パスワードの印つき) をクリップボードに入れ、v でクリップボードの字を読む (wl_data_device)
-//   wlprobe im は窓のかわりに入力メソッドになり、キーをつかんで、そのまま仮想キーボードで戻す (aime が使わないキーと同じ)
+//   text は入力欄 (zwp_text_input_v3) を持ち、来た下書きと確定した字を書く。カーソルの場所は言わない (Unreal Engine の
+//   Linux 版と同じ)。caret なら、場所 (40 30 から 2x20) を言う
+//   wlprobe im は窓のかわりに入力メソッドになり、キーをつかんで、そのまま仮想キーボードで戻す (aime が使わないキーと同じ)。
+//   wlprobe im draft なら、n で下書き、m で長い下書き、space で変換 (候補の窓は 120x60 の ff00ff)、enter で確定
 #[path = "../src/lib/wl.rs"]
 mod wl;
 
@@ -76,7 +79,7 @@ fn main() {
                     "wl_compositor" => 4,
                     "wl_seat" => 5,
                     "wl_data_device_manager" => 3,
-                    "wl_shm" | "xdg_wm_base" | "zwp_input_method_manager_v2" | "zwp_virtual_keyboard_manager_v1" | "zwp_relative_pointer_manager_v1" | "zwp_pointer_constraints_v1" => 1,
+                    "wl_shm" | "xdg_wm_base" | "zwp_text_input_manager_v3" | "zwp_input_method_manager_v2" | "zwp_virtual_keyboard_manager_v1" | "zwp_relative_pointer_manager_v1" | "zwp_pointer_constraints_v1" => 1,
                     _ => continue,
                 };
                 let id = p.id();
@@ -88,7 +91,7 @@ fn main() {
     let of = |p: &Probe, n: &str| p.g.get(n).copied().unwrap_or(0);
     let (comp, shm, seat, wm) = (of(&p, "wl_compositor"), of(&p, "wl_shm"), of(&p, "wl_seat"), of(&p, "xdg_wm_base"));
     if app == "im" {
-        input_method(&mut p, seat);
+        input_method(&mut p, seat, has("draft").then_some((comp, shm)));
     }
     let (surface, xdg, top, kbd, ptr) = (p.id(), p.id(), p.id(), p.id(), p.id());
     p.conn.send(comp, 0, &[Arg::O(surface)]);
@@ -106,6 +109,10 @@ fn main() {
     let (dm, dd) = (of(&p, "wl_data_device_manager"), p.id());
     if has("clip") {
         p.conn.send(dm, 1, &[Arg::O(dd), Arg::O(seat)]);
+    }
+    let ti = p.id();
+    if has("text") || has("caret") {
+        p.conn.send(of(&p, "zwp_text_input_manager_v3"), 1, &[Arg::O(ti), Arg::O(seat)]);
     }
     // いまのクリップボードの offer と、その形。自分が入れたもの
     let (mut offers, mut current, mut source, mut text) = (HashMap::<u32, Vec<String>>::new(), 0, 0, "");
@@ -224,6 +231,16 @@ fn main() {
                     say(&format!("button {:#x} {}", b, s));
                 }
                 (id, 4) if id == ptr => say("axis"),
+                // zwp_text_input_v3: enter (0)、leave (1)、preedit_string (2)、commit_string (3)、done (5)
+                (id, 0) if id == ti => {
+                    p.conn.send(ti, 1, &[]);
+                    if has("caret") {
+                        p.conn.send(ti, 6, &[Arg::I(40), Arg::I(30), Arg::I(2), Arg::I(20)]);
+                    }
+                    p.conn.send(ti, 7, &[]);
+                }
+                (id, 2) if id == ti => say(&format!("preedit {:?}", m.string())),
+                (id, 3) if id == ti => say(&format!("commit {:?}", m.string())),
                 (id, 0) if id == rel => {
                     let (_, _, x, y) = (m.uint(), m.uint(), m.fixed(), m.fixed());
                     say(&format!("rel {} {}", x, y));
@@ -269,12 +286,24 @@ fn main() {
     }
 }
 
-/// 入力メソッドになる: つかんだキーと修飾キーを、そのまま戻す
-fn input_method(p: &mut Probe, seat: u32) -> ! {
+/// 入力メソッドになる: つかんだキーと修飾キーを、そのまま戻す。draft (wl_compositor と wl_shm) なら、いくつかのキーで下書きを出す
+fn input_method(p: &mut Probe, seat: u32, draft: Option<(u32, u32)>) -> ! {
     let (im, grab, vk) = (p.id(), p.id(), p.id());
     p.conn.send(p.g["zwp_input_method_manager_v2"], 0, &[Arg::O(seat), Arg::O(im)]);
     p.conn.send(im, 5, &[Arg::O(grab)]);
     p.conn.send(p.g["zwp_virtual_keyboard_manager_v1"], 0, &[Arg::O(seat), Arg::O(vk)]);
+    let popup = draft.map(|(comp, shm)| {
+        let (w, h) = (120, 60);
+        let (surface, role, pool, b) = (p.id(), p.id(), p.id(), p.id());
+        let (fd, mem) = wl::shm((w * h * 4) as usize).expect("shm");
+        unsafe { std::slice::from_raw_parts_mut(mem as *mut u32, (w * h) as usize) }.fill(0xff00ff);
+        p.conn.send(comp, 0, &[Arg::O(surface)]);
+        p.conn.send(im, 4, &[Arg::O(role), Arg::O(surface)]);
+        p.conn.send(shm, 0, &[Arg::O(pool), Arg::Fd(fd), Arg::I(w * h * 4)]);
+        p.conn.send(pool, 0, &[Arg::O(b), Arg::I(0), Arg::I(w), Arg::I(h), Arg::I(w * 4), Arg::U(1)]);
+        (surface, b)
+    });
+    let long = "ながいしたがき".repeat(40);
     loop {
         p.wait();
         while let Some(mut m) = p.conn.next() {
@@ -283,7 +312,29 @@ fn input_method(p: &mut Probe, seat: u32) -> ! {
                 (true, 1) => {
                     let (_, time, key, state) = (m.uint(), m.uint(), m.uint(), m.uint());
                     say(&format!("key {} {}", key, state));
-                    p.conn.send(vk, 1, &[Arg::U(time), Arg::U(key), Arg::U(state)]);
+                    // evdev の番号: n 49、m 50、space 57、enter 28。(下書き, 注目のところ, 候補の窓)
+                    let step = match key {
+                        49 => Some(("にほんごを", 15, 15, false)),
+                        50 => Some((long.as_str(), long.len() as i32, long.len() as i32, false)),
+                        57 => Some(("日本語を", 0, 9, true)),
+                        28 => Some(("", 0, 0, false)),
+                        _ => None,
+                    };
+                    let (Some((text, b, e, list)), Some((surface, buf))) = (step, popup) else {
+                        p.conn.send(vk, 1, &[Arg::U(time), Arg::U(key), Arg::U(state)]);
+                        continue;
+                    };
+                    if state == 0 {
+                        continue;
+                    }
+                    if key == 28 {
+                        p.conn.send(im, 0, &[Arg::S("日本語を")]);
+                    }
+                    p.conn.send(im, 1, &[Arg::S(text), Arg::I(b), Arg::I(e)]);
+                    p.conn.send(im, 3, &[Arg::U(0)]);
+                    p.conn.send(surface, 1, &[Arg::O(if list { buf } else { 0 }), Arg::I(0), Arg::I(0)]);
+                    p.conn.send(surface, 9, &[Arg::I(0), Arg::I(0), Arg::I(120), Arg::I(60)]);
+                    p.conn.send(surface, 6, &[]);
                 }
                 (true, 2) => {
                     m.uint();
