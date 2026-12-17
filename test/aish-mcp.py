@@ -197,6 +197,22 @@ for t in every:
 check('tool schemas (%d tools from %d plugins)' % (len(every), len(names)), len(every) > 40 and not bad, '; '.join(bad))
 q.stdin.close()
 q.wait(timeout=10)
+
+# 遅いディスクから起きるプラグイン: hello の答えは、ふつうの答え (3 秒) より長く待つ
+open(work + '/plug/aish-slow', 'w').write('''#!/bin/sh
+read l
+sleep 4
+echo '{"name": "slow", "tools": [{"name": "slow_one", "description": "d", "inputSchema": {"type": "object", "properties": {}}}]}'
+while read l; do echo '{}'; done
+''')
+os.chmod(work + '/plug/aish-slow', 0o755)
+open(work + '/slow.rc', 'w').write('plugin aish-slow\n')
+q = subprocess.Popen([aish, '--mcp', work + '/slow.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+ask(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '0'}})
+got = [t['name'] for t in ask(2, 'tools/list', {})['result']['tools']]
+q.stdin.close()
+q.wait(timeout=10)
+check('a plugin that takes 4 s to start', 'slow_one' in got, str(got) + q.stderr.read())
 shutil.rmtree(work, ignore_errors=True)
 print('mcp: %d failed%s' % (len(fails), (' (' + ', '.join(fails) + ')') if fails else ''))
 sys.exit(1 if fails else 0)

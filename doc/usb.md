@@ -24,8 +24,10 @@ bin/mkusb.py -w -k ~/.ssh/KEY.pub /dev/disk9       # 「書けるもの」に出
 ## 起動する
 
 1. PC のファームウェアの設定で Secure Boot を切る (aiboot は署名していない)
-2. USB を挿して電源を入れ、起動するものを選ぶ画面 (F8、F11、F12 など、PC による) で USB を選ぶ。選ばなければ、いつもの OS
+2. USB を挿して電源を入れ、すぐにキーを何度か押して、起動するものを選ぶ画面を出す (ASRock と MSI は F11、ASUS は F8、ほかは F12 が
+   多い)。USB を選ぶ。選ばなければ、いつもの OS。**起こしなおす (reboot) たびに、もう一度選ぶ**
 3. ネットは有線で、DHCP (Wi-Fi はまだない)。ユーザーは ai で、パスワードなしでログインした形になる。root は `sudo`
+4. `-k` で鍵を入れたなら、`ip addr` で番号を見て、ほかのコンピュータから `ssh -i ~/.ssh/KEY ai@番号`
 
 画面は、はじめは文字だけ。デスクトップ (aiwm) が出るのは、NVIDIA の GPU (RTX 20 番台から) に `nvidia` を入れて起こしなおしてから:
 
@@ -41,6 +43,11 @@ include /etc/aiwm/config
 for_window [app_id="airse"] wallpaper enable
 exec airse
 ```
+
+`exec` が動くのは aiwm が起きるときなので、書いたら `sudo reboot`。
+
+USB メモリは、速いものを (古いものは、起動も `ap` も何倍もかかり、読めないところがあることも)。`sudo timeout 2 cat /proc/kmsg | grep
+usb-storage` に `read of sector ... failed` が出るなら、そのメモリは傷んでいるので使わない。
 
 ## しくみ
 

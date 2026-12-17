@@ -19,6 +19,8 @@ use std::os::unix::process::CommandExt;
 
 /// 答えを待つ長さ (ms)。key と not_found は端末で人と話すので待ちつづける
 const TIMEOUT_MS: i32 = 3000;
+/// hello の答えを待つ長さ (ms)。プログラムをディスクから読むところからなので、長く (遅い USB メモリで起きた直後は 4 秒かかった)
+const HELLO_MS: i32 = 30000;
 /// 打っているあいだのフック (1 文字ごと) と、知らせるだけのものを待つ長さ (ms)
 const TYPING_MS: i32 = 100;
 /// prompt を待つ長さ (ms)。まにあわなければ、ふつうのプロンプトで
@@ -33,6 +35,8 @@ enum Wait {
     Forever,
     /// TIMEOUT_MS。過ぎたら止める
     Normal,
+    /// HELLO_MS。過ぎたら止める
+    Hello,
     /// この ms だけ。過ぎたら、その答えはあとで読み捨てる。前の答えがまだなら、送らずに None
     Soft(i32),
     /// Soft と同じだが、前の答えがまだでも送る (知らせるだけのもの。落とさない)
@@ -119,6 +123,7 @@ impl Plugin {
             match self.read1(match wait {
                 Wait::Forever => -1,
                 Wait::Normal => TIMEOUT_MS,
+                Wait::Hello => HELLO_MS,
                 _ => 0,
             }) {
                 Read1::Line(_) => {
@@ -153,6 +158,7 @@ impl Plugin {
         let ms = match wait {
             Wait::Forever => -1,
             Wait::Normal => TIMEOUT_MS,
+            Wait::Hello => HELLO_MS,
             Wait::Soft(ms) | Wait::Tell(ms) => ms,
         };
         match self.read1(ms) {
@@ -163,7 +169,7 @@ impl Plugin {
                 None
             }
             Read1::Dead => None,
-            Read1::Late if wait == Wait::Normal => {
+            Read1::Late if matches!(wait, Wait::Normal | Wait::Hello) => {
                 self.die("did not answer in time");
                 None
             }
@@ -287,7 +293,7 @@ impl Plugins {
             h.extend(e.clone());
         }
         let mut p = Plugin { name: name.to_string(), prog, child, w, r, buf: Vec::new(), owed: 0, owed_since: None, hooks: Vec::new(), tools: Vec::new(), alive: true, why: None, file, args: args.to_vec(), hello: hello.clone() };
-        let Some(reply) = p.ask(&hello, Wait::Normal) else { return Err(format!("{}: no answer to hello", name)) };
+        let Some(reply) = p.ask(&hello, Wait::Hello) else { return Err(format!("{}: no answer to hello", name)) };
         if let Some(n) = reply["name"].as_str() {
             p.name = n.to_string();
         }
@@ -444,7 +450,7 @@ impl Plugins {
         let mut child = std::process::Command::new(&src.prog).args(&src.args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
         let (w, r) = (child.stdin.take()?, child.stdout.take()?);
         let mut p = Plugin { name: src.name.clone(), prog: src.prog.clone(), child, w, r, buf: Vec::new(), owed: 0, owed_since: None, hooks: Vec::new(), tools: Vec::new(), alive: true, why: None, file: None, args: Vec::new(), hello: Value::Null };
-        let r = p.ask(&src.hello, Wait::Normal).and_then(|_| p.ask(ev, Wait::Forever));
+        let r = p.ask(&src.hello, Wait::Hello).and_then(|_| p.ask(ev, Wait::Forever));
         drop(p.w);
         let _ = p.child.wait();
         r
