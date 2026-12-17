@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #define N 4
 static volatile int stop;
@@ -40,19 +41,26 @@ static int events(int in) {
       if (((struct inotify_event *)p)->mask & IN_DELETE_SELF) n++;
   return n;
 }
-// aios だけ (root で): 大きなロックの要るものに、ロックなしで触ったと、カーネルが言った行の数
-static int unlocked(void) {
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec / 1e9;
+}
+// aios だけ (root で): 大きなロックの要るものに、ロックなしで触ったと、カーネルが t0 から後に言った行の数 (前の行は、
+// 起動のときの bkl selftest がわざと触ったものなど)
+static int unlocked(double t0) {
   if (access("/proc/ai/ctl", F_OK)) return 0;
   FILE *k = fopen("/proc/kmsg", "r");
   if (!k) return perror("/proc/kmsg"), 1;
   char l[1024];
   int n = 0;
   while (fgets(l, sizeof l, k))
-    if (strstr(l, "touched without")) n++, fputs(l, stdout);
+    if (strstr(l, "touched without") && strchr(l, '[') && strtod(strchr(l, '[') + 1, 0) >= t0) n++, fputs(l, stdout);
   fclose(k);
   return n;
 }
 int main(int argc, char **argv) {
+  double t0 = now();
   snprintf(dir, sizeof dir, "%s/goneopen.%d", argc > 1 ? argv[1] : "/tmp", getpid());
   if (mkdir(dir, 0755)) return perror("mkdir"), 1;
   pthread_t t[N];
@@ -90,7 +98,7 @@ int main(int argc, char **argv) {
     if ((long)n <= 0) bad++, printf("thread %d: %ld opens\n", i, (long)n);
   }
   rmdir(dir);
-  bad += unlocked();
+  bad += unlocked(t0);
   printf("goneopen: %d failed\n", bad);
   return bad != 0;
 }
