@@ -5,6 +5,8 @@
 //              そのファイルの中身。そのあいだに、ほかのスレッドが dup2 と close、fstat、/proc/self/fd を読む、fork と _exit
 //   racing     1 つのスレッドが同じ fd を閉じては開きなおすあいだに、ほかのスレッドがその fd を read する: 答えは
 //              そのファイルの中身か EBADF (ほかのファイルの中身や、落ちることはない)
+//   wakers     2 つのスレッドが開いて閉じるあいだに、ほかの 2 組がパイプで待っている相手を起こしつづける (前はここで、
+//              close は表を見ている人が出るのを、起こす人は表の中で close が終わるのを待ち、カーネルごと止まった)
 //   unlink     閉じてから消したファイルの場所は返る (statvfs の空きがもどる)
 // aios なら、/proc/bkl のスレッドで分けた表のロックなしの close の数が増えること
 // 1 行に ok NAME か FAIL NAME、おしまいに closeshared: N failed
@@ -144,6 +146,45 @@ static void *racer(void *a) {
   return NULL;
 }
 
+static void *opener(void *a) {
+  char p[300];
+  path(p, sizeof p, (long)a);
+  while (!stop) {
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || close(fd))
+      note("wakers: open or close errno %ld", errno, 0);
+  }
+  return NULL;
+}
+
+struct pair {
+  int there[2], back[2];
+  long n;
+};
+
+// 1 バイトもらっては返す: 相手はいつも read で眠っている
+static void *echo(void *a) {
+  struct pair *q = a;
+  char c;
+  while (read(q->there[0], &c, 1) == 1)
+    if (write(q->back[1], &c, 1) != 1)
+      note("wakers: echo write errno %ld", errno, 0);
+  return NULL;
+}
+
+static void *caller(void *a) {
+  struct pair *q = a;
+  for (int i = 0; i < 20000; i++) {
+    char c = i, r = c + 1;
+    if (write(q->there[1], &c, 1) != 1 || read(q->back[0], &r, 1) != 1 || r != c)
+      note("wakers: sent %ld, got %ld", c, r);
+    else
+      q->n++;
+  }
+  close(q->there[1]);
+  return NULL;
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   snprintf(dir, sizeof dir, "%s/closeshared.%d", getenv("HOME") ? getenv("HOME") : "/tmp", getpid());
@@ -221,6 +262,35 @@ int main(void) {
     char name[400];
     snprintf(name, sizeof name, "racing (pread on an fd another thread closes and reopens)%s%s", bad ? ": " : "", bad ? why : "");
     check(name, bad == 0);
+  }
+
+  // wakers
+  {
+    pthread_t o[2], e[2], c[2];
+    static struct pair q[2];
+    bad = 0;
+    stop = 0;
+    for (long i = 0; i < 2; i++) {
+      if (pipe(q[i].there) || pipe(q[i].back))
+        note("wakers: pipe errno %ld", errno, 0);
+      pthread_create(&o[i], NULL, opener, (void *)(10 + i));
+      pthread_create(&e[i], NULL, echo, &q[i]);
+      pthread_create(&c[i], NULL, caller, &q[i]);
+    }
+    for (int i = 0; i < 2; i++) {
+      pthread_join(c[i], NULL);
+      pthread_join(e[i], NULL);
+    }
+    stop = 1;
+    for (int i = 0; i < 2; i++) {
+      pthread_join(o[i], NULL);
+      close(q[i].there[0]);
+      close(q[i].back[0]);
+      close(q[i].back[1]);
+    }
+    char name[400];
+    snprintf(name, sizeof name, "wakers (2 x 20000 round trips through pipes while others open and close)%s%s", bad ? ": " : "", bad ? why : "");
+    check(name, bad == 0 && q[0].n == 20000 && q[1].n == 20000);
   }
 
   // unlink: 8 MiB のファイルを読んで閉じ、消すと、空きがもどる

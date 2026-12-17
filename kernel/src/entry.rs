@@ -30,7 +30,10 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
     match ev {
         Event::Syscall => {
             let (nr, a0) = (tf.sysno(), tf.arg(0));
-            if syscall::fast(tf) {
+            let done = syscall::fast(tf);
+            // 速い道の中で頼んだ「起こす」(smp::defer_wake)。ふつうの道へ行くときも、並ぶまえに
+            crate::smp::wake_deferred();
+            if done {
                 crate::smp::fs_check_released();
                 events_due_fast(|| crate::smp::Cause::sys(nr, a0));
                 return;

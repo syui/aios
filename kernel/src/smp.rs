@@ -15,7 +15,8 @@
 // x86_64 では ACPI の MADT にある LAPIC に、INIT と SIPI を送る。
 // 起きた CPU は boot.rs と同じページ表で MMU を入れ、自分のスタックでスケジューラに入る。
 // TPIDR_EL1 (x86_64 は GS の指すところ) に CPU の番号を入れておく。
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 pub const MAXCPU: usize = crate::arch::MAXCPU;
 pub const STACK_SIZE: usize = 16 * 1024;
@@ -500,36 +501,63 @@ pub fn fs_owned_here() -> bool {
 
 // ---- 大きなロックなしの道からの「起こす」 ----
 // パイプの読み書きの速い道 (file::Pipe::fast_rw) は、眠っている人や待っている人がいても進めて、起こすのは
-// ここに頼む。大きなロックが空いていればその場で取って起こし、だれかが持っていれば、その CPU が放すときに起こす
+// ここに頼む。大きなロックが空いていればシステムコールの終わりに取って起こし、だれかが持っていれば、その CPU が放すときに起こす
 
 const NPENDING: usize = 64;
 static PENDING: crate::spinlock::SpinLock<([usize; NPENDING], usize)> = crate::spinlock::SpinLock::new(([0; NPENDING], 0));
 /// PENDING の数 (PENDING を持って書く)。放すたびに見るので、PENDING を取らずに読めるように
 static PENDING_N: AtomicUsize = AtomicUsize::new(0);
 
-/// key (パイプ) で待っているものを起こしてもらう。大きなロックを持たずに呼ぶ
+/// この CPU が頼んだものがある (wake_deferred で見る)
+static KICK: [AtomicBool; MAXCPU] = [const { AtomicBool::new(false) }; MAXCPU];
+/// PENDING がいっぱいで入らなかったもの (CPU ごと。wake_deferred で自分で起こす)
+static OVERFLOW: [crate::spinlock::SpinLock<Vec<usize>>; MAXCPU] = [const { crate::spinlock::SpinLock::new(Vec::new()) }; MAXCPU];
+
+/// key (パイプ) で待っているものを起こしてもらう。大きなロックを持たずに呼ぶ。ここでは頼むだけで、大きなロックは取らない:
+/// 呼ぶほうは fd の表の門 (proc::Gate) の中にいることがあり、大きなロックを取ると、同じ表のロックなしの close が終わるのを
+/// 待つ (own_user_files)。その close は門の中の人が出るのを待つので、どちらも進まなくなる。取るのは、門を出たあと、
+/// システムコールの終わりの wake_deferred で
 // [lockless]
 pub fn defer_wake(key: usize) {
-    let queued = {
+    {
         let mut p = PENDING.lock();
         let n = p.1;
-        if p.0[..n].contains(&key) {
-            true
-        } else if n < NPENDING {
-            p.0[n] = key;
-            p.1 = n + 1;
-            PENDING_N.store(n + 1, Ordering::Relaxed);
-            true
-        } else {
-            false
+        if !p.0[..n].contains(&key) {
+            if n < NPENDING {
+                p.0[n] = key;
+                p.1 = n + 1;
+                PENDING_N.store(n + 1, Ordering::Relaxed);
+            } else {
+                drop(p);
+                OVERFLOW[id()].lock().push(key);
+            }
         }
-    };
-    if !queued {
-        // いっぱい: 待って取って、自分で
+    }
+    KICK[id()].store(true, Ordering::Relaxed);
+}
+
+/// 大きなロックなしのシステムコールの終わり (entry.rs。何のロックも門も持たずに): defer_wake で頼んだものがあり、大きな
+/// ロックが空いていれば、取って起こす。だれかが持っていれば、その CPU が放すときに起こす
+#[inline]
+// [lockless]
+pub fn wake_deferred() {
+    if KICK[id()].load(Ordering::Relaxed) {
+        wake_deferred_slow();
+    }
+}
+
+#[cold]
+// [lockless]
+fn wake_deferred_slow() {
+    KICK[id()].store(false, Ordering::Relaxed);
+    let over = core::mem::take(&mut *OVERFLOW[id()].lock());
+    if !over.is_empty() {
         // lockless-ok: ここで大きなロックを取る (起こすのはその中で)
         lock();
-        // lockless-ok: 大きなロックの中
-        crate::file::wake_key(key);
+        for k in over {
+            // lockless-ok: 大きなロックの中
+            crate::file::wake_key(k);
+        }
         // lockless-ok: 取ったものを放す
         unlock();
         return;
