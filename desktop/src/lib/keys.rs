@@ -24,6 +24,9 @@ pub const KEY_DOWN: u16 = 108;
 pub const KEY_PAGEDOWN: u16 = 109;
 pub const KEY_INSERT: u16 = 110;
 pub const KEY_DELETE: u16 = 111;
+pub const KEY_MUTE: u16 = 113;
+pub const KEY_VOLUMEDOWN: u16 = 114;
+pub const KEY_VOLUMEUP: u16 = 115;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
 pub const BTN_LEFT: u16 = 0x110;
@@ -183,6 +186,11 @@ pub fn layout() -> String {
     std::env::var("XKB_DEFAULT_LAYOUT").ok().filter(|l| !l.is_empty()).unwrap_or_else(|| "us".into())
 }
 
+/// 音量のキー
+pub fn is_media(code: u16) -> bool {
+    matches!(code, KEY_MUTE | KEY_VOLUMEDOWN | KEY_VOLUMEUP)
+}
+
 /// bindsym で使うキーの名前 → 番号 (sway / xkb の keysym の名前)
 pub fn code_of_name(name: &str) -> Option<u16> {
     let n = name.to_ascii_lowercase();
@@ -199,6 +207,9 @@ pub fn code_of_name(name: &str) -> Option<u16> {
         "home" => Some(KEY_HOME),
         "end" => Some(KEY_END),
         "delete" => Some(KEY_DELETE),
+        "xf86audiomute" => Some(KEY_MUTE),
+        "xf86audiolowervolume" => Some(KEY_VOLUMEDOWN),
+        "xf86audioraisevolume" => Some(KEY_VOLUMEUP),
         "minus" => Some(12),
         "equal" => Some(13),
         _ => None,

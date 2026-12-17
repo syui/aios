@@ -30,6 +30,9 @@ bindsym Mod1+1 workspace number 1
 for_window [app_id="wall"] wallpaper enable
 exec /tmp/wlprobe wall a04040 lock nocursor > /tmp/wall.log
 '''
+# ほかのテストが足すもの: 写すプログラム、QEMU の引数、aiwm を動かす前にすること
+BINS = ['aiwm', 'aiterm', 'examples/wlprobe']
+ARGS = PREP = ''
 bad = 0
 
 
@@ -119,7 +122,7 @@ def main():
     os.makedirs(OUT)
     tgt = os.environ.get('CARGO_TARGET_DIR', ROOT + '/desktop/target') + '/aarch64-unknown-linux-musl/release'
     subprocess.run(['cargo', 'build', '-q', '--release', '--bins', '--examples'], cwd=ROOT + '/desktop', check=True)
-    for f in ('aiwm', 'aiterm', 'examples/wlprobe'):
+    for f in BINS:
         shutil.copy(tgt + '/' + f, OUT)
     font = sorted(glob.glob(ROOT + '/repo/*/desktop/aifont-*.zst'))
     if not font:
@@ -129,7 +132,7 @@ def main():
     open(OUT + '/aifont.ttf', 'wb').write(ttf)
     open(OUT + '/config', 'w').write(CONF)
     os.environ['AIOS_DISPLAY'] = 'none'
-    os.environ['AIOS_QEMU_ARGS'] = '-device virtio-mouse-pci -qmp unix:%s,server,nowait' % QMP
+    os.environ['AIOS_QEMU_ARGS'] = '-device virtio-mouse-pci -qmp unix:%s,server,nowait ' % QMP + ARGS
     r = vm('start', '--www', OUT, '--snapshot', '--kernel', kernel, t=1200)
     if '"ready": true' not in r:
         sys.exit('vm: ' + r)
@@ -139,9 +142,11 @@ def main():
             if 'READY' in vm('run', 'cd /tmp && fetch http://10.0.2.2:8000/config > c 2>/dev/null && grep -q wallpaper c && echo READY'):
                 break
             time.sleep(1)
-        vm('run', 'cd /tmp; for x in aiwm aiterm wlprobe aifont.ttf; do fetch http://10.0.2.2:8000/$x > $x; chmod 755 $x; done; '
+        vm('run', 'cd /tmp; for x in ' + ' '.join(map(os.path.basename, BINS)) + ' aifont.ttf; do fetch http://10.0.2.2:8000/$x > $x; chmod 755 $x; done; '
                   'sudo mkdir -p /usr/share/fonts/aifont; sudo cp aifont.ttf /usr/share/fonts/aifont/; '
                   'mkdir -p ~/.config/aiwm run; chmod 700 run; cp c ~/.config/aiwm/config')
+        if PREP:
+            print(vm('run', PREP, '-t', '200', t=300).strip())
         vm('bg', 'XDG_RUNTIME_DIR=/tmp/run /tmp/aiwm > /tmp/aiwm.log 2>&1')
         time.sleep(3)
         steps(Qmp(QMP))

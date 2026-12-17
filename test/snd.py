@@ -149,7 +149,8 @@ for i in rw mmap pause; do /t/snd-test /dev/snd/pcmC0D0p 500 1000 $i; done
     check('x86_64: the sound is whole', len(x) > 2.8 * 48000 and jumps(x[:45000], 500) == 0, (len(x), jumps(x, 500)))
 
 
-os.makedirs(OUT, exist_ok=True)
-x86() if '--x86' in sys.argv else aarch64([a for a in sys.argv[1:]])
-print('snd: %d failed' % fails)
-sys.exit(fails)
+if __name__ == '__main__':
+    os.makedirs(OUT, exist_ok=True)
+    x86() if '--x86' in sys.argv else aarch64([a for a in sys.argv[1:]])
+    print('snd: %d failed' % fails)
+    sys.exit(fails)

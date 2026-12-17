@@ -216,6 +216,15 @@ impl Fb {
     }
 }
 
+impl crate::text::Canvas for Fb {
+    fn width(&self) -> i32 {
+        self.width as i32
+    }
+    fn blend(&mut self, x: i32, y: i32, rgb: u32, a: u32) {
+        Fb::blend(self, x, y, rgb, a)
+    }
+}
+
 impl Drop for Fb {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.mem as *mut _, self.len) };

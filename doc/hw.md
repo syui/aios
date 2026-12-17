@@ -360,13 +360,17 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - 形の決めかた (`hw_params`) は、端を含まない範囲まで Linux と同じ計算。48 kHz の 1024 フレームは 21333.33… µs なので
   (21333, 21334) と答える。21333 ちょうどと答えると、alsa-lib の dmix がレートと合わないと言って開けない
 - HD Audio の既定は dmix なので、いくつものプログラムが同時に鳴らせる。alsa-lib は `/etc/group` の `audio` を探すので、ないと開けない
-- ジャックのあるカードがカード 0 (既定)。モニタから鳴らすなら `/etc/asound.conf` に `defaults.pcm.card 1` と
-  `defaults.pcm.device 3` (番号は `aplay -l`)。モニタが音を鳴らせるかは `/proc/asound/card1/codec#0` の ELD でわかる
-- 音量は、起こしたとき 0 dB より 20 dB 小さい。`amixer sset Master 80%` (カード n は `-c n`)
+- ジャックのあるカードがカード 0 (既定)。音量と出口 (モニタか、ジャックか) は `ap -S aivol`: バーのアイコンか、コマンドで
+  (`aivol output`、`aivol set 60`)。選ばなければ、何かささっているジャック、音の出るモニタ (ELD のあるもの) の順に選ぶ。
+  出口は `~/.config/alsa/asoundrc` に書くので、つぎに鳴りはじめる音から (鳴っているものは動かない)
+- HDMI には音量の部品がないので、aivol は alsa-lib の softvol と同じ control (`PCM Playback Volume`) を作り、softvol が音にかける。
+  ジャックのほうは `Master Playback Volume` (起こしたとき 0 dB より 20 dB 小さい)。音量は `~/.config/aivol/state` におぼえて、
+  aiwm が起きたときにもどす
+- GPU の音の割り込みは、PC の表に INTx のつなぎ先が書いてなければ MSI で
 - NVIDIA の HDMI / DP: 鳴らす前に、どの出口にも自分の変換器を選びなおす。使っていない出口が同じ変換器を選んだままだと、
   そちらが音を取ってしまう (Linux 7.4 の nvhdmi.c と同じ)
 - 装置の位置は、動いているときだけ読む。止めたストリームには、前の位置が残っていることがある
-- まだ: 録音、SPDIF、3 チャンネルから、つないだり抜いたりの知らせ (つながっているかは、聞かれたときに読む)、音量をしまっておくこと
+- まだ: 録音、SPDIF、3 チャンネルから、つないだり抜いたりの知らせ (つながっているかは、聞かれたときに読む)
 - たしかめ: `test/snd.py --kernel .` (aarch64) と `test/snd.py --x86`。QEMU の HD Audio で鳴らして、QEMU が書いた WAV の高さ、
   大きさ、途切れを見る
 
@@ -509,6 +513,19 @@ NVIDIA の GPU (`aiwm: 1920x1080 (drm, flip, client buffers on a plane)`): CPU �
 - 大きさは、人が決めるまで窓にまかせる (configure は 0x0)。決めたあとは、窓の min_size と max_size のあいだで、画面まで
 - 動かしても、つかめるところ (32 画素) は画面に残る。同じところに出る窓は、ずらして重ねる
 - たしかめ: `test/aiwm-float.py --kernel .`
+
+### バーのアイコンと、押すと出る窓 (item)
+
+Mac のメニューバーのように、時計の左にアイコンが並び、押すとその下に小さな窓が出る。もう一度押すか、外を押すか、Esc で消える。
+`bar { }` に何も書かなければ `aibt` (Bluetooth) と `aivol` (音量) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
+aiwm が決めているのは次の 3 つだけなので、ほかのプログラムも `item 名前` で足せる:
+
+- `名前 bar` を動かしておき、標準出力に 1 行書くたびに、その 1 字目 (aifont にある Nerd Fonts の字) をアイコンにする。終わったら 5 秒後に動かしなおす
+- アイコンを押すと `名前 panel` を動かし、app_id が `名前` の窓を、アイコンの下に、枠なしで、いちばん上に置く。キーボードもその窓へ
+- 消すときは xdg_toplevel.close を送り、終わるのを待たずに消す。押したのは下の窓に届かない
+
+窓の絵は desktop/src/lib/panel.rs (角の丸い、少し透ける四角と、字とスイッチ)。音量のキー (`XF86AudioRaiseVolume` など) は、
+壁紙の窓の中に入っているときも aiwm が使う。たしかめ: `test/aiwm-items.py --kernel .`
 
 ### 動かしかたとくらべかた
 

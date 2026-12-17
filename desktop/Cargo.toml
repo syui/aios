@@ -13,6 +13,10 @@ path = "src/bin/aiwm.rs"
 name = "aiterm"
 path = "src/bin/aiterm.rs"
 
+[[bin]]
+name = "aivol"
+path = "src/bin/aivol.rs"
+
 [dependencies]
 libc = "0.2"
 # フォント (aifont) を点にする (使う字だけそのときに読む)。Rust だけのもの

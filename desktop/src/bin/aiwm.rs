@@ -49,6 +49,15 @@ const DESK: u32 = 0x0e1018;
 const BAR_H: i32 = 24;
 const BAR_BG: u32 = 0x0b0d14;
 const BAR_FONT: f32 = 14.0;
+/// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
+const ITEMS: [&str; 2] = ["aibt", "aivol"];
+const ITEM_FONT: f32 = 16.0;
+const ITEM_W: i32 = 32;
+const ITEM_RETRY_MS: u32 = 5000;
+/// パネルとバーのあいだ、画面の端とのあいだ
+const PANEL_GAP: i32 = 6;
+/// 押してからパネルの窓が来るまで待つ時間 (そのあいだにまた押しても、2 つ目は動かさない)
+const PANEL_WAIT_MS: u32 = 3000;
 const TAB_H: i32 = 22;
 // 浮いた窓: move と resize の 1 回ぶん (書いていないとき)、重なったときにずらす幅、いちばん小さい大きさ
 const STEP: i32 = 10;
@@ -652,12 +661,61 @@ struct Config {
     bg: u32,
     /// バー: None なら出さない。(上か, status_command)
     bar: Option<(bool, Option<String>)>,
+    /// バーの右のアイコン (item) のプログラム。None なら既定 (ITEMS)
+    items: Option<Vec<String>>,
     /// floating_modifier: これを押しながらドラッグで浮いた窓を動かす
     float_mod: u32,
     /// for_window [app_id="..."] floating enable の app_id
     float_apps: Vec<String>,
     /// for_window [app_id="..."] wallpaper enable の app_id
     wall_apps: Vec<String>,
+}
+
+/// 子の標準出力を 1 行ずつ読む口 (status_command と、バーのアイコン)
+#[derive(Default)]
+struct Feed {
+    fd: Option<RawFd>,
+    buf: Vec<u8>,
+}
+
+impl Feed {
+    /// 来たものを読んで、空でない最後の行を返す。終わっていたら閉じる
+    fn read(&mut self) -> Option<String> {
+        let fd = self.fd?;
+        let mut buf = [0u8; 4096];
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
+        if n <= 0 {
+            if n == 0 {
+                unsafe { libc::close(fd) };
+                *self = Feed::default();
+            }
+            return None;
+        }
+        self.buf.extend_from_slice(&buf[..n as usize]);
+        let end = self.buf.iter().rposition(|&b| b == b'\n')?;
+        let text = String::from_utf8_lossy(&self.buf[..end]).to_string();
+        self.buf.drain(..=end);
+        text.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string())
+    }
+}
+
+/// バーの右のアイコン。CMD bar が 1 行書くたびに、その字をアイコンにする。押すと CMD panel を動かし、app_id が
+/// プログラムの名前の窓を、アイコンのすぐ下に出す (Mac のメニューバーのように)
+struct Item {
+    cmd: String,
+    /// プログラムの名前 = panel の窓の app_id
+    name: String,
+    icon: String,
+    feed: Feed,
+    /// 次に動かしてみる時刻 (入っていないか、終わったとき)
+    next: u32,
+}
+
+/// 出ているパネルと、そのアイコン (何番目か)
+#[derive(Clone, Copy)]
+struct Panel {
+    win: Win,
+    item: usize,
 }
 
 struct Wm {
@@ -728,9 +786,14 @@ struct Wm {
     quit: bool,
     /// バーの右に出すもの (status_command の最後の行。なければ時計)
     status: String,
-    status_fd: Option<RawFd>,
-    status_buf: Vec<u8>,
+    status_feed: Feed,
     clock: String,
+    /// バーの右のアイコンと、出ているパネル、パネルを待っているアイコン (何番目か、押した時刻)
+    items: Vec<Item>,
+    panel: Option<Panel>,
+    opening: Option<(usize, u32)>,
+    /// 閉じるようにいったパネルの窓 (終わるまで)
+    closing: Vec<Win>,
     /// 入力メソッドと、それにつないでいる入力欄 (クライアント, zwp_text_input_v3)
     im: Option<Im>,
     ti_active: Option<(usize, u32)>,
@@ -826,14 +889,27 @@ fn main() {
         env,
         quit: false,
         status: String::new(),
-        status_fd: None,
-        status_buf: vec![],
+        status_feed: Feed::default(),
         clock: String::new(),
+        items: vec![],
+        panel: None,
+        opening: None,
+        closing: vec![],
         im: None,
         ti_active: None,
     };
     if let Some((_, Some(cmd))) = wm.config.bar.clone() {
-        wm.status_fd = wm.spawn_status(&cmd);
+        wm.status_feed.fd = wm.spawn_piped(&cmd);
+    }
+    if wm.config.bar.is_some() {
+        let cmds = wm.config.items.clone().unwrap_or_else(|| ITEMS.map(String::from).to_vec());
+        wm.items = cmds
+            .into_iter()
+            .map(|cmd| {
+                let name = cmd.split_whitespace().next().and_then(|w| w.rsplit('/').next()).unwrap_or_default().to_string();
+                Item { cmd, name, icon: String::new(), feed: Feed::default(), next: wl::now_ms() }
+            })
+            .collect();
     }
     // カーソルを画面の側 (DRM の cursor plane) に出せれば、その絵を渡す (動かしても下の窓を描きなおさない)
     if wm.fb.hw_cursor() {
@@ -938,7 +1014,7 @@ fn load_config() -> Config {
 
 fn parse_config(text: &str) -> Config {
     let mut vars: Vec<(String, String)> = vec![];
-    let mut c = Config { binds: vec![], layout: String::new(), autostart: vec![], bg: DESK, bar: None, float_mod: keys::MOD_ALT, float_apps: vec![], wall_apps: vec![] };
+    let mut c = Config { binds: vec![], layout: String::new(), autostart: vec![], bg: DESK, bar: None, items: None, float_mod: keys::MOD_ALT, float_apps: vec![], wall_apps: vec![] };
     let mut in_bar = false;
     for line in text.lines() {
         let line = line.trim();
@@ -953,6 +1029,8 @@ fn parse_config(text: &str) -> Config {
                 ["}"] => in_bar = false,
                 ["position", pos] => bar.0 = *pos != "bottom",
                 ["status_command", rest @ ..] => bar.1 = Some(rest.join(" ")),
+                ["item", "none"] => c.items = Some(vec![]),
+                ["item", rest @ ..] if !rest.is_empty() => c.items.get_or_insert_default().push(rest.join(" ")),
                 _ => eprintln!("aiwm: config: bar: ignored: {}", line),
             }
             continue;
@@ -1137,8 +1215,9 @@ impl Wm {
                 pfds.push(libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 });
             }
             let status_at = pfds.len();
-            if let Some(fd) = self.status_fd {
-                pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+            // 負の fd は poll が飛ばす
+            for f in std::iter::once(&self.status_feed).chain(self.items.iter().map(|i| &i.feed)) {
+                pfds.push(libc::pollfd { fd: f.fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 });
             }
             // めくり終わったできごとと、GPU が描き終わるのを待っている commit
             let flips = self.fb.flips().is_some();
@@ -1157,7 +1236,13 @@ impl Wm {
                 }
             }
             // 描くものがあれば、前の画面から 16ms たったら描く。時計があれば 1 秒ごとに見る
-            let idle = if self.config.bar.is_some() && self.status.is_empty() { 1000 } else { -1 };
+            let idle = if self.config.bar.is_some() && self.status.is_empty() {
+                1000
+            } else if self.items.iter().any(|i| i.feed.fd.is_none()) {
+                ITEM_RETRY_MS as i32
+            } else {
+                -1
+            };
             let timeout = if flips {
                 // めくるものがあれば、その時刻まで (poll はミリ秒なので切り上げる)
                 self.flip_at().map_or(idle, |t| t.saturating_sub(now_us()).div_ceil(1000) as i32)
@@ -1192,8 +1277,13 @@ impl Wm {
                     }
                 }
             }
-            if self.status_fd.is_some() && pfds[status_at].revents != 0 {
+            if pfds[status_at].revents != 0 {
                 self.read_status();
+            }
+            for i in 0..self.items.len() {
+                if pfds[status_at + 1 + i].revents != 0 {
+                    self.read_item(i);
+                }
             }
             if flips && pfds[card_at].revents & libc::POLLIN != 0 {
                 if let Some(f) = self.fb.flipped() {
@@ -1207,6 +1297,7 @@ impl Wm {
             }
             self.held();
             self.tick();
+            self.start_items();
             if flips && self.flip_at().is_some_and(|t| t <= now_us()) {
                 self.flip();
             }
@@ -1277,6 +1368,7 @@ impl Wm {
 
     fn drop_client(&mut self, id: usize) {
         self.clients.remove(&id);
+        self.closing.retain(|w| w.client != id);
         if self.im.as_ref().is_some_and(|im| im.client == id) {
             self.im = None;
             self.mark_all();
@@ -1299,7 +1391,7 @@ impl Wm {
             self.popups.retain(|p| p.client != id);
             self.mark_all();
         }
-        let gone: Vec<Win> = self.spaces.values().flat_map(|s| s.wins.iter().chain(s.floats.iter())).chain(&self.walls).copied().filter(|w| w.client == id).collect();
+        let gone: Vec<Win> = self.spaces.values().flat_map(|s| s.wins.iter().chain(s.floats.iter())).chain(&self.walls).chain(self.panel.iter().map(|p| &p.win)).copied().filter(|w| w.client == id).collect();
         for w in gone {
             self.unmap(w);
         }
@@ -1847,7 +1939,7 @@ impl Wm {
                 // 最初の commit のあとなら、ここで並べる。もう並べた窓で、for_window の決まりに合うようになったら、入れなおす
                 let w = Win { client: cid, surface: sid };
                 let (waiting, placed) = (s.sent.is_some(), self.ws_of(w).is_some());
-                if waiting && !placed && !self.walls.contains(&w) {
+                if waiting && self.is_unplaced(w) {
                     self.place_new(w);
                 } else if placed && (self.wants_wall(w) || self.wants_float(w) && !self.is_float(w)) {
                     self.unmap(w);
@@ -2309,7 +2401,7 @@ impl Wm {
         // まだ app_id も絵もない窓は、大きさをまかせる (0x0) configure だけ返して、どこに入れるかは、どちらかが来てから決める。SDL は
         // はじめの configure のあとで app_id を言うので、先に並べると、あとで for_window の決まりで大きさが変わってしまう
         let blank = is_top && s.app_id.is_empty() && s.iw == 0;
-        let new = is_top && self.ws_of(w).is_none() && !self.walls.contains(&w);
+        let new = is_top && self.is_unplaced(w);
         if new && blank {
             let serial = self.next_serial();
             let c = self.clients.get_mut(&cid).unwrap();
@@ -2329,7 +2421,7 @@ impl Wm {
             }
             if same {
                 self.fresh = true;
-            } else if self.is_float(w) {
+            } else if self.is_float(w) || self.is_panel(w) {
                 // 浮いた窓は大きさが変わるかもしれない (前の大きさのところも描きなおす)
                 self.mark_all();
             } else {
@@ -2338,8 +2430,28 @@ impl Wm {
         }
     }
 
+    /// まだどこにも入れていない窓 (閉じてもらっているパネルは、もう入れない)
+    fn is_unplaced(&self, w: Win) -> bool {
+        self.ws_of(w).is_none() && !self.walls.contains(&w) && !self.is_panel(w) && !self.closing.contains(&w)
+    }
+
     /// 新しい窓を、壁紙の層か、浮いた窓か、今のワークスペースの並びに入れる
     fn place_new(&mut self, w: Win) {
+        if let Some(item) = self.item_of(w) {
+            // バーのアイコンのパネル: 前のものがあれば閉じて、キーボードもそちらへ
+            self.close_panel();
+            self.opening = None;
+            if self.bar_rect().is_some() {
+                self.panel = Some(Panel { win: w, item });
+                self.set_focus(Some(w));
+                self.relayout();
+            } else {
+                self.ask_close(w);
+                self.closing.push(w);
+            }
+            return;
+        }
+        self.close_panel();
         if self.wants_wall(w) {
             // 画面いっぱいで、いちばん下。作業中の窓は変えない (中に入っているときは、新しいほうへ)
             self.walls.push(w);
@@ -2374,6 +2486,57 @@ impl Wm {
     fn wants_wall(&self, w: Win) -> bool {
         let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
         s.parent_top.is_none() && named(&self.config.wall_apps, &s.app_id)
+    }
+
+    /// バーのアイコンのパネルなら、どのアイコンか (app_id で)
+    fn item_of(&self, w: Win) -> Option<usize> {
+        let s = self.clients.get(&w.client)?.surfaces.get(&w.surface)?;
+        self.items.iter().position(|i| i.name == s.app_id && s.parent_top.is_none())
+    }
+
+    fn is_panel(&self, w: Win) -> bool {
+        self.panel.is_some_and(|p| p.win == w)
+    }
+
+    /// パネルの場所: アイコンの真下 (バーが下なら真上) で、画面の中
+    fn panel_rect(&self, p: Panel) -> Option<Rect> {
+        let (b, i) = (self.bar_rect()?, self.item_rects().into_iter().find(|(n, _)| *n == p.item).map(|(_, r)| r));
+        let (w, h) = self.float_size(p.win);
+        let mid = i.map_or(b.w, |r| r.x + r.w / 2);
+        let x = (mid - w / 2).clamp(PANEL_GAP, (b.w - w - PANEL_GAP).max(PANEL_GAP));
+        Some(Rect { x, y: if b.y == 0 { b.h + PANEL_GAP } else { b.y - PANEL_GAP - h }, w, h })
+    }
+
+    /// 出ているパネルを片づける (閉じてもらい、待たずに消す)
+    fn close_panel(&mut self) {
+        let Some(p) = self.panel else { return };
+        self.ask_close(p.win);
+        self.closing.push(p.win);
+        self.drop_panel();
+    }
+
+    /// パネルがなくなった: キーボードは前の窓へ
+    fn drop_panel(&mut self) {
+        let Some(p) = self.panel.take() else { return };
+        self.ptr_win = self.ptr_win.filter(|w| *w != p.win);
+        // (つながりが切れたのなら、focus はもう None)
+        if self.focus.is_none_or(|f| f == p.win) {
+            let f = self.cur_ws().focus;
+            self.set_focus(f);
+        }
+        self.mark_all();
+        if self.ptr_shown {
+            self.pointer_moved(self.ptr);
+        }
+    }
+
+    /// 窓に、閉じてもらう (xdg_toplevel.close)
+    fn ask_close(&mut self, w: Win) {
+        if let Some(c) = self.clients.get_mut(&w.client)
+            && let Some(top) = c.surfaces.get(&w.surface).and_then(|s| s.toplevel)
+        {
+            c.conn.send(top, 1, &[]);
+        }
     }
 
     fn is_float(&self, w: Win) -> bool {
@@ -2592,6 +2755,10 @@ impl Wm {
             self.relayout();
             return;
         }
+        if self.is_panel(w) {
+            self.drop_panel();
+            return;
+        }
         let Some(n) = self.ws_of(w) else { return };
         self.float_at.remove(&(w.client, w.surface));
         self.float_to.remove(&(w.client, w.surface));
@@ -2677,6 +2844,9 @@ impl Wm {
         if self.inside {
             return None;
         }
+        if let Some(p) = self.panel.filter(|p| p.win == w) {
+            return self.panel_rect(p);
+        }
         let ws = self.spaces.get(&self.cur)?;
         if ws.floats.contains(&w) {
             if let Some(f) = ws.fullscreen {
@@ -2711,6 +2881,7 @@ impl Wm {
         self.inside = on && !self.walls.is_empty();
         self.drag = None;
         self.dismiss_popups();
+        self.close_panel();
         let f = self.cur_ws().focus;
         self.set_focus(f);
         self.relayout();
@@ -2732,6 +2903,9 @@ impl Wm {
                     todo.push((w, r, self.focus == Some(w), ws.fullscreen == Some(w), ws.layout));
                 }
             }
+        }
+        if let Some(p) = self.panel {
+            todo.push((p.win, Rect { x: 0, y: 0, w: 0, h: 0 }, self.focus == Some(p.win), false, Layout::SplitH));
         }
         // 浮いた窓: 大きさは窓にまかせる (0x0)。ただし窓を並べるところより大きければ、そこまでにしてもらう
         let a = self.area();
@@ -2764,7 +2938,7 @@ impl Wm {
             s.sent = Some(key);
             let (Some(top), Some(xdg)) = (s.toplevel, s.xdg) else { continue };
             // 状態: fullscreen (2)、activated (4)、tiled left/right/top/bottom (5..8)
-            let floating = self.spaces.values().any(|ws| ws.floats.contains(&w));
+            let floating = self.panel.is_some_and(|p| p.win == w) || self.spaces.values().any(|ws| ws.floats.contains(&w));
             let mut sts: Vec<u32> = if full {
                 vec![2]
             } else if floating {
@@ -2784,7 +2958,7 @@ impl Wm {
 
     /// キーボードの作業中の窓 (今のワークスペースの窓か None)
     fn set_focus(&mut self, w: Option<Win>) {
-        if let Some(n) = w.filter(|n| !self.walls.contains(n)) {
+        if let Some(n) = w.filter(|n| !self.walls.contains(n) && !self.is_panel(*n)) {
             let ws = self.cur_ws();
             ws.focus = Some(n);
             // 浮いた窓はいちばん上へ
@@ -2839,6 +3013,7 @@ impl Wm {
         if n == self.cur {
             return;
         }
+        self.close_panel();
         let old = self.cur;
         self.set_focus(None);
         self.cur = n;
@@ -3024,12 +3199,14 @@ impl Wm {
             let (d, _) = self.mods.mask();
             // 壁紙の中では、出る操作だけ (ほかのキーはみんな中の窓へ)。壁紙がなければ、入る操作はただのキー
             let wall = |b: &Binding| matches!(b.action, Action::Wallpaper);
-            let mine = |b: &Binding| b.mods == d && if wall(b) { !self.walls.is_empty() } else { !self.inside };
+            // 音量などのキー (XF86Audio…) は、中にいても aiwm が使う
+            let mine = |b: &Binding| b.mods == d && if wall(b) { !self.walls.is_empty() } else { !self.inside || b.keys.iter().all(|&k| keys::is_media(k)) };
             if let Some(i) = self.config.binds.iter().position(|b| b.keys == [code] && mine(b)) {
                 self.eaten.push(code);
                 let w = self.focus;
                 self.run_action(i);
-                if matches!(self.config.binds[i].action, Action::Move(..) | Action::Resize(..)) && w.is_some_and(|w| self.is_loose(w)) {
+                let moving = matches!(self.config.binds[i].action, Action::Move(..) | Action::Resize(..)) && w.is_some_and(|w| self.is_loose(w));
+                if moving || matches!(code, keys::KEY_VOLUMEDOWN | keys::KEY_VOLUMEUP) {
                     self.again = Some((code, i));
                 }
                 return;
@@ -3083,11 +3260,7 @@ impl Wm {
             }
             Action::Kill => {
                 if let Some(f) = self.focus {
-                    if let Some(c) = self.clients.get_mut(&f.client) {
-                        if let Some(top) = c.surfaces.get(&f.surface).and_then(|s| s.toplevel) {
-                            c.conn.send(top, 1, &[]);
-                        }
-                    }
+                    self.ask_close(f);
                 }
             }
             Action::Focus(x, y) => {
@@ -3207,6 +3380,9 @@ impl Wm {
         if let Some(&w) = self.walls.last().filter(|_| self.inside) {
             return self.rect_of(w).filter(|r| r.contains(x, y)).map(|r| (w, r));
         }
+        if let Some((w, r)) = self.panel.and_then(|p| Some((p.win, self.rect_of(p.win)?))).filter(|(_, r)| r.contains(x, y)) {
+            return Some((w, r));
+        }
         let ws = self.spaces.get(&self.cur)?;
         ws.floats.iter().rev().chain(ws.wins.iter()).find_map(|w| self.rect_of(*w).filter(|r| r.contains(x, y)).map(|r| (*w, r)))
     }
@@ -3308,34 +3484,14 @@ impl Wm {
                 return;
             }
         }
-        if value == 1 {
-            let (x, y) = self.ptr;
-            // popup の外を押した: popup を閉じてもらい、この押したのは使わない (メニューの外のクリック)
-            if !self.popups.is_empty() && !self.target_at(x, y).is_some_and(|(w, _)| self.popups.contains(&w)) {
-                self.dismiss_popups();
-                return;
-            }
-            if let Some(w) = self.ptr_win.filter(|w| self.popups.contains(w)) {
-                let serial = self.next_serial();
-                if let Some(c) = self.clients.get_mut(&w.client) {
-                    for p in c.pointers.clone() {
-                        c.conn.send(p, 3, &[Arg::U(serial), Arg::U(wl::now_ms()), Arg::U(code as u32), Arg::U(value as u32)]);
-                        c.frame(p);
-                    }
-                }
-                return;
-            }
-            if let Some(n) = self.bar_hit(x, y) {
-                self.switch_to(n);
-                return;
-            }
-            if let Some(w) = self.tab_hit(x, y) {
-                self.set_focus(Some(w));
-                return;
-            }
-            if let Some((w, _)) = self.win_at(x, y) {
-                self.set_focus(Some(w));
-            }
+        // aiwm が使った押しは、離したのも窓へは送らない
+        if value == 1 && self.press() {
+            self.eaten.push(code);
+            return;
+        }
+        if let Some(i) = self.eaten.iter().position(|&k| k == code).filter(|_| value == 0) {
+            self.eaten.remove(i);
+            return;
         }
         if let Some(w) = self.ptr_win {
             let serial = self.next_serial();
@@ -3349,6 +3505,43 @@ impl Wm {
                 }
             }
         }
+    }
+
+    /// ボタンを押した。aiwm が使ったら true (バー、タブ、開いているものを閉じる)。窓なら作業中にして false
+    fn press(&mut self) -> bool {
+        let (x, y) = self.ptr;
+        // popup の外を押した: popup を閉じてもらい、この押したのは使わない (メニューの外のクリック)
+        if !self.popups.is_empty() && !self.target_at(x, y).is_some_and(|(w, _)| self.popups.contains(&w)) {
+            self.dismiss_popups();
+            return true;
+        }
+        if self.ptr_win.is_some_and(|w| self.popups.contains(&w)) {
+            return false;
+        }
+        // パネルの外を押した: パネルを閉じる。押したのは、ほかのアイコンでなければ使わない
+        let item = self.item_rects().into_iter().find(|(_, r)| r.contains(x, y)).map(|(n, _)| n);
+        if let Some(p) = self.panel.filter(|p| !self.rect_of(p.win).is_some_and(|r| r.contains(x, y))) {
+            self.close_panel();
+            if item.is_none_or(|i| i == p.item) {
+                return true;
+            }
+        }
+        if let Some(i) = item {
+            self.open_item(i);
+            return true;
+        }
+        if let Some(n) = self.bar_hit(x, y) {
+            self.switch_to(n);
+            return true;
+        }
+        if let Some(w) = self.tab_hit(x, y) {
+            self.set_focus(Some(w));
+            return true;
+        }
+        if let Some((w, _)) = self.win_at(x, y) {
+            self.set_focus(Some(w));
+        }
+        false
     }
 
     // ---- 描く ----
@@ -3466,7 +3659,7 @@ impl Wm {
             }
         };
         let ws = self.spaces.get(&self.cur);
-        for w in self.walls.iter().chain(ws.into_iter().flat_map(|ws| ws.wins.iter().chain(&ws.floats))).copied() {
+        for w in self.walls.iter().chain(ws.into_iter().flat_map(|ws| ws.wins.iter().chain(&ws.floats))).chain(self.panel.iter().map(|p| &p.win)).copied() {
             let Some(r) = self.rect_of(w) else { continue };
             let ((gx, gy), (gw, gh)) = (self.geom_off(w), self.float_size(w));
             tree(w, (r.x - gx, r.y - gy), screen.and(Rect { x: r.x, y: r.y, w: r.w.min(gw), h: r.h.min(gh) }));
@@ -3579,6 +3772,15 @@ impl Wm {
         if full.is_none() {
             self.draw_bar(y0, y1);
         }
+        // バーのアイコンのパネル (枠は窓が自分で描く)
+        if let Some((w, r)) = self.panel.and_then(|p| Some((p.win, self.rect_of(p.win)?)))
+            && let Some(c) = self.clients.get(&w.client)
+        {
+            let (gx, gy) = self.geom_off(w);
+            let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+            let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
+            draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, hole(w.client), 0);
+        }
         // popup (メニューなど) はいちばん上に
         for w in self.popups.clone() {
             let Some((ox, oy)) = self.surface_origin(w) else { continue };
@@ -3654,7 +3856,29 @@ impl Wm {
         out
     }
 
+    /// バーの右の、時計 (か status_command の行) の字と、その左の端
+    fn bar_right(&self) -> (&str, i32) {
+        let right = if self.status.is_empty() { &self.clock } else { &self.status };
+        (right, self.width() - self.text.as_ref().map_or(0, |t| t.width(right, BAR_FONT)) - 10)
+    }
+
+    /// バーの右のアイコン: (何番目か, 場所)。時計の左に、書いた順で
+    fn item_rects(&self) -> Vec<(usize, Rect)> {
+        let Some(b) = self.bar_rect().filter(|_| !self.full()) else { return vec![] };
+        let shown: Vec<usize> = (0..self.items.len()).filter(|&i| !self.items[i].icon.is_empty()).collect();
+        let x0 = self.bar_right().1 - 6 - ITEM_W * shown.len() as i32;
+        shown.into_iter().enumerate().map(|(k, i)| (i, Rect { x: x0 + ITEM_W * k as i32, y: b.y, w: ITEM_W, h: b.h })).collect()
+    }
+
+    /// 全画面の窓があって、バーが隠れている
+    fn full(&self) -> bool {
+        self.spaces.get(&self.cur).is_some_and(|ws| ws.fullscreen.is_some())
+    }
+
     fn bar_hit(&self, x: i32, y: i32) -> Option<u32> {
+        if self.full() {
+            return None;
+        }
         self.bar_labels().into_iter().find(|(_, r)| r.contains(x, y)).map(|(n, _)| n)
     }
 
@@ -3665,6 +3889,9 @@ impl Wm {
         }
         self.fill_rect(b, BAR_BG, y0, y1);
         let labels = self.bar_labels();
+        let items = self.item_rects();
+        let (right, rx) = self.bar_right();
+        let right = right.to_string();
         let Some(t) = self.text.take() else { return };
         let base = b.y + BAR_H - 7;
         for (n, r) in &labels {
@@ -3674,14 +3901,20 @@ impl Wm {
         }
         let left = labels.last().map_or(0, |(_, r)| r.x + r.w) + 12;
         // 真ん中: 作業中の窓の名前
-        if let Some(f) = self.focus {
+        let front = self.focus.filter(|f| !self.is_panel(*f)).or_else(|| self.spaces.get(&self.cur).and_then(|ws| ws.focus));
+        if let Some(f) = front {
             let title = self.title_of(f);
             t.draw(&mut self.fb, &title, left, base, BAR_FONT, 0xc8d0e0);
         }
-        // 右: status_command の行か時計
-        let right = if self.status.is_empty() { self.clock.clone() } else { self.status.clone() };
-        let w = t.width(&right, BAR_FONT);
-        t.draw(&mut self.fb, &right, b.w - w - 10, base, BAR_FONT, 0xc8d0e0);
+        // 右: アイコン (パネルを出しているものは明るく) と、status_command の行か時計
+        for (i, r) in items {
+            let on = self.panel.is_some_and(|p| p.item == i);
+            if on {
+                self.fill_rect(r, 0x262a36, y0, y1);
+            }
+            t.icon(&mut self.fb, &self.items[i].icon, r.x + r.w / 2, r.y + r.h / 2, ITEM_FONT, if on { 0xffffff } else { 0xc8d0e0 });
+        }
+        t.draw(&mut self.fb, &right, rx, base, BAR_FONT, 0xc8d0e0);
         self.text = Some(t);
     }
 
@@ -3724,48 +3957,72 @@ impl Wm {
         let now = clock();
         if now != self.clock {
             self.clock = now;
-            if let Some(b) = self.bar_rect() {
-                self.mark(b.y, b.y + b.h);
-            }
+            self.mark_bar();
         }
     }
 
-    /// status_command を動かし、その標準出力を読む fd
-    fn spawn_status(&self, cmd: &str) -> Option<RawFd> {
+    /// cmd を動かし、その標準出力を読む fd
+    fn spawn_piped(&self, cmd: &str) -> Option<RawFd> {
         use std::os::fd::IntoRawFd;
         let mut c = std::process::Command::new("/bin/sh");
         c.arg("-c").arg(cmd).stdout(std::process::Stdio::piped());
         for (k, v) in &self.env {
             c.env(k, v);
         }
-        let child = c.spawn().map_err(|e| eprintln!("aiwm: status_command: {}", e)).ok()?;
+        let child = c.spawn().map_err(|e| eprintln!("aiwm: {}: {}", cmd, e)).ok()?;
         let fd = child.stdout?.into_raw_fd();
         unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
         Some(fd)
     }
 
+    fn mark_bar(&mut self) {
+        if let Some(b) = self.bar_rect() {
+            self.mark(b.y, b.y + b.h);
+        }
+    }
+
     fn read_status(&mut self) {
-        let Some(fd) = self.status_fd else { return };
-        let mut buf = [0u8; 4096];
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
-        if n <= 0 {
-            if n == 0 {
-                unsafe { libc::close(fd) };
-                self.status_fd = None;
+        if let Some(line) = self.status_feed.read() {
+            self.status = line;
+            self.mark_bar();
+        }
+    }
+
+    // ---- バーの右のアイコン ----
+
+    /// 動いていないアイコンのプログラムを、入っていれば動かす (あとで ap -S で入れても、数秒で出る)
+    fn start_items(&mut self) {
+        let now = wl::now_ms();
+        for i in 0..self.items.len() {
+            let it = &self.items[i];
+            if it.feed.fd.is_some() || (now.wrapping_sub(it.next) as i32) < 0 {
+                continue;
             }
+            let fd = if installed(&it.cmd) { self.spawn_piped(&format!("exec {} bar", it.cmd)) } else { None };
+            let it = &mut self.items[i];
+            it.next = now.wrapping_add(ITEM_RETRY_MS);
+            it.feed.fd = fd;
+        }
+    }
+
+    fn read_item(&mut self, i: usize) {
+        let it = &mut self.items[i];
+        match it.feed.read() {
+            Some(line) => it.icon = line,
+            None if it.feed.fd.is_none() => it.icon.clear(),
+            None => return,
+        }
+        self.mark_bar();
+    }
+
+    /// アイコンを押した: パネルのプログラムを動かす (窓が来たら place_new が置く)
+    fn open_item(&mut self, i: usize) {
+        let now = wl::now_ms();
+        if self.opening.is_some_and(|(n, t)| n == i && now.wrapping_sub(t) < PANEL_WAIT_MS) {
             return;
         }
-        self.status_buf.extend_from_slice(&buf[..n as usize]);
-        if let Some(end) = self.status_buf.iter().rposition(|&b| b == b'\n') {
-            let text = String::from_utf8_lossy(&self.status_buf[..end]).to_string();
-            self.status_buf.drain(..=end);
-            if let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
-                self.status = line.trim().to_string();
-                if let Some(b) = self.bar_rect() {
-                    self.mark(b.y, b.y + b.h);
-                }
-            }
-        }
+        self.opening = Some((i, now));
+        self.spawn(&format!("{} panel", self.items[i].cmd));
     }
 
     fn fill_rect(&mut self, r: Rect, rgb: u32, y0: i32, y1: i32) {
@@ -3882,6 +4139,17 @@ fn now_us() -> u64 {
 fn readable(fd: RawFd) -> bool {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     unsafe { libc::poll(&mut p, 1, 0) > 0 }
+}
+
+/// コマンドのプログラムが入っているか (PATH の中か、/ のある名前なら、それが動かせるファイルか)
+fn installed(cmd: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(prog) = cmd.split_whitespace().next() else { return false };
+    let runs = |p: &std::path::Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if prog.contains('/') {
+        return runs(std::path::Path::new(prog));
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())).any(|d| runs(&d.join(prog)))
 }
 
 /// 時計の文字 (年-月-日 時:分)

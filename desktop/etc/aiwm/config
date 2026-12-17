@@ -90,9 +90,19 @@ bindsym $mod+Shift+e exit
 # 背景の色
 # output * bg #0e1018 solid_color
 
-# バー: ワークスペース、作業中の窓の名前、右に時計 (status_command があれば、その最後の行)
+# 音量のキー (ap -S aivol)。壁紙の窓の中に入っているときも
+bindsym XF86AudioRaiseVolume exec aivol up
+bindsym XF86AudioLowerVolume exec aivol down
+bindsym XF86AudioMute exec aivol mute
+
+# バー: ワークスペース、作業中の窓の名前、右にアイコンと時計 (status_command があれば、その最後の行)
+#   item はアイコン。押すと、その下に小さな画面が出る (外を押すか Esc で消える)。書かなければ aibt (Bluetooth) と
+#   aivol (音量) で、どちらも入っているときだけ出る。item none で出さない。ほかのプログラムでもよい:
+#   「名前 bar」が標準出力に 1 行書くたびにその字をアイコンにし、押すと「名前 panel」を動かす (窓の app_id は名前)
 bar {
     position top
+    # item aibt
+    # item aivol
     # status_command while date +'%Y-%m-%d %H:%M:%S'; do sleep 1; done
 }
 

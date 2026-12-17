@@ -1,0 +1,27 @@
+# aivol: 音量と、音の出口 (モニタ、ヘッドホンなど) を選ぶもの。aiwm のバーにアイコンが出る。コマンド (aivol up など) だけでも使える。
+#   ALSA の control をじかに動かすので alsa-lib は要らない。このリポジトリの desktop/ から
+pkgname=aivol
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Volume and sound output for aios (aiwm bar icon, command line)'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base' 'aifont')
+optdepends=('aiwm: バーのアイコンと、押すと出る窓')
+makedepends=('rustup')
+
+pkgver() {
+  cd "$startdir/../../.."
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD -- desktop)" "$(git log -1 --format=%h -- desktop)"
+}
+
+build() {
+  cd "$startdir/../../../desktop"
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-linux-musl --bin aivol
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aivol" "$pkgdir/usr/bin/aivol"
+}
