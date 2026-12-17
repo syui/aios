@@ -345,6 +345,31 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   Linux の loop0-7 と sit0、区画 (手本のディスクには区画がない) と、上の「まだ」のほか。input は modprobe virtio_input の
   あと、/sys/dev/char の 13:N も)
 
+## 音 (ALSA の /dev/snd、virtio-sound、HD Audio)
+
+口は Linux と同じ ALSA で、Linux の alsa-lib や、それを使うプログラム (glibc のゲームも) がそのまま鳴らせる。録音はまだない。
+
+| ファイル | 中身 |
+|---|---|
+| `kernel/src/sound.rs` | カードと再生の口 (`/dev/snd/pcmCnDmp`)、`/proc/asound`。装置は `Output` を実装する |
+| `kernel/src/sndctl.rs` | 部品 (音量やミュート。`/dev/snd/controlCn`)。softvol のようにプログラムが足すものも |
+| `kernel/src/sndtimer.rs` | 周期ごとの時計 (`/dev/snd/timer`)。dmix が使う |
+| `kernel/src/virtio_snd.rs` | QEMU の virtio-sound (モジュール `virtio_snd`) |
+| `kernel/src/hda.rs` | PC の HD Audio (モジュール `snd_hda_intel`): マザーボードのジャックと、GPU の HDMI / DisplayPort |
+
+- 形の決めかた (`hw_params`) は、端を含まない範囲まで Linux と同じ計算。48 kHz の 1024 フレームは 21333.33… µs なので
+  (21333, 21334) と答える。21333 ちょうどと答えると、alsa-lib の dmix がレートと合わないと言って開けない
+- HD Audio の既定は dmix なので、いくつものプログラムが同時に鳴らせる。alsa-lib は `/etc/group` の `audio` を探すので、ないと開けない
+- ジャックのあるカードがカード 0 (既定)。モニタから鳴らすなら `/etc/asound.conf` に `defaults.pcm.card 1` と
+  `defaults.pcm.device 3` (番号は `aplay -l`)。モニタが音を鳴らせるかは `/proc/asound/card1/codec#0` の ELD でわかる
+- 音量は、起こしたとき 0 dB より 20 dB 小さい。`amixer sset Master 80%` (カード n は `-c n`)
+- NVIDIA の HDMI / DP: 鳴らす前に、どの出口にも自分の変換器を選びなおす。使っていない出口が同じ変換器を選んだままだと、
+  そちらが音を取ってしまう (Linux 7.4 の nvhdmi.c と同じ)
+- 装置の位置は、動いているときだけ読む。止めたストリームには、前の位置が残っていることがある
+- まだ: 録音、SPDIF、3 チャンネルから、つないだり抜いたりの知らせ (つながっているかは、聞かれたときに読む)、音量をしまっておくこと
+- たしかめ: `test/snd.py --kernel .` (aarch64) と `test/snd.py --x86`。QEMU の HD Audio で鳴らして、QEMU が書いた WAV の高さ、
+  大きさ、途切れを見る
+
 ## CPU のぜい弱性 (/sys/devices/system/cpu/vulnerabilities、SSBS、KPTI)
 
 `/sys/devices/system/cpu/vulnerabilities/` に Linux 7.3 と同じ 19 のファイルを出す (kernel/src/arch/aarch64/cpuvuln.rs)。「当たるか」は

@@ -25,6 +25,8 @@ pub fn load(name: &str) -> io::Result<()> {
         // QEMU に装置がない (画面とキーボード・マウスと音は bin/run.sh を AIOS_DISPLAY=1 で起動したときだけ)
         let hint = if name.starts_with("virtio_gpu") || name.starts_with("virtio_input") || name.starts_with("virtio_snd") {
             " (QEMU: AIOS_DISPLAY=1 bin/run.sh)"
+        } else if name.starts_with("snd_hda_intel") {
+            " (QEMU: AIOS_QEMU_ARGS='-device intel-hda -device hda-duplex')"
         } else if name.starts_with("usbhid") {
             // USB のキーボードやマウス (PCI の xHCI の下)
             " (QEMU: AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd -device usb-tablet')"

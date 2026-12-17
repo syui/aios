@@ -563,6 +563,21 @@ pub fn bar_va(i: usize, bar: usize, off: u64, len: usize) -> Option<usize> {
     crate::memlayout::map_device((r.start + off) as usize, len.max(1))
 }
 
+/// 眠っている装置を起こす (Linux の pci_set_power_state の D0): Power Management の PMCSR の下の 2 ビットを 0 に
+pub fn power_on(i: usize) {
+    let d = &devs()[i];
+    let Some(p) = find_cap(d.cfg, d.hdr, 0x01) else { return };
+    let v = rd16(d.cfg, p + 4);
+    if v & 3 != 0 {
+        wr16(d.cfg, p + 4, v & !3);
+        // D3 から起きて、はじめに触ってよいまで 10 ms
+        let end = crate::timer::uptime_ns() + 10_000_000;
+        while crate::timer::uptime_ns() < end {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// 装置を使えるようにする: MEM の読み書きと bus master を入れ、INTx を止めない (Linux の pci_enable_device と
 /// pci_set_master、pci_intx)
 pub fn enable(i: usize) {
@@ -682,9 +697,9 @@ static ENABLED: [core::sync::atomic::AtomicBool; 255] = [const { core::sync::ato
 /// aios にある PCI のドライバ (Linux の pci_register_driver の名前: /sys/bus/pci/drivers/NAME。ドライバは装置が
 /// なくても置く)
 #[cfg(not(aios_nvidia))]
-pub const DRIVERS: [&str; 4] = ["nvme", "r8169", "virtio-pci", "xhci_hcd"];
+pub const DRIVERS: [&str; 5] = ["nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
 #[cfg(aios_nvidia)]
-pub const DRIVERS: [&str; 5] = ["nvidia", "nvme", "r8169", "virtio-pci", "xhci_hcd"];
+pub const DRIVERS: [&str; 6] = ["nvidia", "nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
 /// /sys/bus/pci/drivers/NAME のファイル (Linux の driver の bind、unbind、uevent と、PCI の new_id、remove_id。どれも
 /// 書くだけ 0200)
 pub const DRIVER_FILES: [&str; 5] = ["bind", "new_id", "remove_id", "uevent", "unbind"];
@@ -919,8 +934,7 @@ impl Dev {
         n
     }
 
-    /// ドライバ (nvidia.rs) が設定空間を 1、2、4 バイトで読み書きする (Linux の pci_read_config_dword など)。ないところは 1 ばかり
-    #[cfg(aios_nvidia)]
+    /// ドライバ (hda.rs、nvidia.rs) が設定空間を 1、2、4 バイトで読み書きする (Linux の pci_read_config_dword など)。ないところは 1 ばかり
     pub fn config_in(&self, off: usize, size: u32) -> u32 {
         match size {
             _ if off + size as usize > self.cfg_size => u32::MAX,
@@ -940,7 +954,6 @@ impl Dev {
         v & 1 << 11 != 0
     }
 
-    #[cfg(aios_nvidia)]
     pub fn config_out(&self, off: usize, size: u32, v: u32) {
         match size {
             _ if off + size as usize > self.cfg_size => {}

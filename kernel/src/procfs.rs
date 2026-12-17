@@ -210,6 +210,8 @@ enum Node {
     SysvipcShm,
     SysvipcMsg,
     SysvipcSem,
+    /// /proc/asound と、その中 (sound.rs の proc_list の番号)
+    Asound(u32),
 }
 
 pub struct ProcInode {
@@ -431,6 +433,7 @@ impl ProcInode {
             Node::SysvipcShm => 57,
             Node::SysvipcMsg => 59,
             Node::SysvipcSem => 60,
+            Node::Asound(k) => (k as u64) << 16 | 32,
         }
     }
 
@@ -646,6 +649,7 @@ impl ProcInode {
             Node::SysvipcShm => crate::shm::proc_text(),
             Node::SysvipcMsg => crate::msg::proc_text(),
             Node::SysvipcSem => crate::sem::proc_text(),
+            Node::Asound(k) => crate::sound::proc_text(k),
             Node::Vmstat => {
                 use core::sync::atomic::Ordering::Relaxed;
                 // ページ (4 KiB) の数と、Linux の vmstat が読む数え (ないものは 0)
@@ -1401,6 +1405,7 @@ impl Inode for ProcInode {
         let mode = match self.node {
             Node::Root | Node::Pid(_) | Node::NetDir | Node::SysvipcDir | Node::SysDir(..) | Node::AiDir | Node::AiFdDir | Node::AiStackDir => S_IFDIR | 0o555,
             Node::Driver(i, d) if driver_is_dir(i, d) => S_IFDIR | 0o555,
+            Node::Asound(k) if crate::sound::proc_is_dir(k) => S_IFDIR | 0o555,
             Node::AiCtl => S_IFREG | 0o664,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].any_write() => S_IFREG | 0o666,
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].write_only() => S_IFREG | 0o200,
@@ -1843,6 +1848,8 @@ impl Inode for ProcInode {
             (Node::Root, "driver") => Node::Driver(0, 0),
             (Node::Driver(i, d), _) if driver_is_dir(i, d) => driver_dir(i, d).into_iter().find(|e| e.0 == name).ok_or(-ENOENT)?.1,
             (Node::Root, "sysvipc") => Node::SysvipcDir,
+            (Node::Root, "asound") if crate::sound::present() => Node::Asound(0),
+            (Node::Asound(k), _) => Node::Asound(crate::sound::proc_list(k).iter().find(|x| x.0 == name).ok_or(-ENOENT)?.1),
             (Node::SysvipcDir, "shm") => Node::SysvipcShm,
             (Node::SysvipcDir, "msg") => Node::SysvipcMsg,
             (Node::SysvipcDir, "sem") => Node::SysvipcSem,
@@ -2007,6 +2014,9 @@ impl Inode for ProcInode {
                 add("net".into(), Node::NetLink);
                 add("driver".into(), Node::Driver(0, 0));
                 add("sysvipc".into(), Node::SysvipcDir);
+                if crate::sound::present() {
+                    add("asound".into(), Node::Asound(0));
+                }
                 if !crate::parts::off(crate::parts::Part::Aiproc) {
                     add("ai".into(), Node::AiDir);
                 }
@@ -2046,6 +2056,7 @@ impl Inode for ProcInode {
                 }
             }
             Node::Driver(i, d) if driver_is_dir(i, d) => driver_dir(i, d).into_iter().for_each(|(name, n)| add(name, n)),
+            Node::Asound(k) => crate::sound::proc_list(k).into_iter().for_each(|(name, n)| add(name, Node::Asound(n))),
             Node::SysvipcDir => {
                 add("msg".into(), Node::SysvipcMsg);
                 add("sem".into(), Node::SysvipcSem);
