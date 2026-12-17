@@ -120,7 +120,7 @@ install() {
     f=$(ls "$repo/$1"-[0-9]*-[0-9]*-*.pkg.tar.zst | head -1)
   fi
   echo "rootfs: $(basename "$f")"
-  zstd -dcq "$f" | tar -xpf - -C rootfs --exclude=.PKGINFO
+  zstd -dcq "$f" | tar -xpf - -C rootfs --exclude=.PKGINFO --exclude=.INSTALL --exclude=.MTREE --exclude=.BUILDINFO
   register "$f"
   for p in $(zstd -dcq "$f" | tar -xOf - .PKGINFO | sed -n 's/^\(provides\|replaces\) = //p' | sed 's/[<>=].*//'); do
     case "$done" in *" $p "*) ;; *) done="$done$p " ;; esac
