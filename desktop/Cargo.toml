@@ -21,6 +21,10 @@ path = "src/bin/aivol.rs"
 name = "aibt"
 path = "src/bin/aibt.rs"
 
+[[bin]]
+name = "aime-bar"
+path = "src/bin/aime-bar.rs"
+
 [dependencies]
 libc = "0.2"
 # フォント (aifont) を点にする (使う字だけそのときに読む)。Rust だけのもの

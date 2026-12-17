@@ -81,7 +81,7 @@ const AI: &str = "\u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 2] = ["aibt", "aivol"];
+const ITEMS: [&str; 3] = ["aibt", "aivol", "aime-bar"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;
@@ -4431,19 +4431,12 @@ fn program_name(id: &str) -> String {
     name.unwrap_or_else(|| id.rsplit('.').find(|p| !p.is_empty()).unwrap_or(id).to_string())
 }
 
-/// 時計の文字 (Thu Dec 17 17:20、日本語なら 12月17日(木) 17:20)
+/// 時計の文字 (年-月-日 時:分)
 fn clock() -> String {
     let t = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
-    let (week, month) = (tm.tm_wday.clamp(0, 6) as usize, tm.tm_mon.clamp(0, 11) as usize);
-    if panel::japanese() {
-        let day = ["日", "月", "火", "水", "木", "金", "土"][week];
-        return format!("{}月{}日({}) {:02}:{:02}", month + 1, tm.tm_mday, day, tm.tm_hour, tm.tm_min);
-    }
-    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][week];
-    let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month];
-    format!("{} {} {} {:02}:{:02}", day, name, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    format!("{}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
 fn term_bg() -> u32 {

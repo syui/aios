@@ -1,23 +1,25 @@
-# aios (aarch64) 用。bin/mkpkg.sh pkg/rust/aime
+# aios (aarch64 と x86_64) 用。bin/mkpkg.sh pkg/rust/aime。x86_64 は AVX2 と FMA のある CPU (Haswell、Zen から)
 # aime: 日本語の入力メソッド (git.syui.ai の ai/me)。mozc の辞書のラティスを下書きにし、zenz (かな漢字変換の言語
 #   モデル。llama.cpp で動かす) で文脈ごとたしかめて変換する
 #   aime: 変換のサーバー (aime serve) と CLI (aime setup で辞書とモデルを ~/.cache/aime に取ってくる、aime convert ...)
-#   aime-wayland: Wayland の input-method-unstable-v2 のフロント (aiwm の config に exec aime-wayland)。キーを aime serve の
+#   aime-wayland: Wayland の input-method-unstable-v2 のフロント。キーを aime serve の
 #     入力セッションに送り、候補を zwp_input_popup_surface_v2 に描く。扱わないキーは virtual-keyboard-v1 で素通し。
 #     切りかえは 半角/全角 か ctrl+space。モード (あ / A) は ~/.cache/aime/mode
+#   aime-bar (このリポジトリの desktop/): aiwm のバーのアイコン (あ / A)。上の 2 つを動かしておき、押すとモードをえらぶ窓
 #   llama.cpp (C++) は本家 (aime の submodule llama/llama.cpp) を aime-llama (llama/build.rs) が cmake と Zig の c++ で作る。Linux では -lstdc++ をつなぐので、同じ Zig で作った
 #   libc++ と libc++abi を指す libstdc++.a (リンカのスクリプト) を置いて、静的なバイナリにする。libxkbcommon も静的に
 #   上流は Cargo.lock を持たない (.gitignore) ので、作るときの最新の版になる
 pkgname=aime
 pkgver=0.2.0
-pkgrel=2
+pkgrel=1
 pkgdesc='Japanese input method: mozc dictionary lattice checked by the zenz language model, with a Wayland front end'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/me'
 license=('custom')
-# aime setup は curl で辞書 (mozc) とモデル (zenz) を取ってくる。候補の窓の日本語のフォントは fc-match で探す
-depends=('ca-certificates' 'curl')
-optdepends=('fontconfig: 候補の窓のフォントを探す (aifont が入っていればそれ)')
+# aime setup は curl で辞書 (mozc) とモデル (zenz) を取ってくる
+depends=('ca-certificates' 'curl' 'aifont')
+optdepends=('aiwm: バーのアイコンと、入力メソッドのしくみ'
+            'fontconfig: 候補の窓のフォントを fc-match でえらぶ (なければ aifont)')
 makedepends=('git' 'rustup' 'cmake')
 source=("git+https://git.syui.ai/ai/me")
 sha256sums=('SKIP')
@@ -43,23 +45,32 @@ build() {
   rm -rf "$cxx"
   mkdir -p "$cxx"
   printf '#include <string>\nint main() { return std::string("a").size() - 1; }\n' > "$cxx/probe.cpp"
-  ZIG_GLOBAL_CACHE_DIR=$cxx/cache zig c++ -target aarch64-linux-musl -O2 -fPIC -static -o "$cxx/probe" "$cxx/probe.cpp"
+  ZIG_GLOBAL_CACHE_DIR=$cxx/cache zig c++ -target $ZIG_TARGET -O2 -fPIC -static -o "$cxx/probe" "$cxx/probe.cpp"
   printf 'INPUT(%s %s)\n' "$(find "$cxx/cache" -name 'libc++.a' | head -1)" "$(find "$cxx/cache" -name 'libc++abi.a' | head -1)" \
     > "$cxx/libstdc++.a"
-  export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-L native=$cxx -L native=$SYSROOT/lib"
+  export "CARGO_TARGET_$(echo $CARCH | tr a-z A-Z)_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-L native=$cxx -L native=$SYSROOT/lib"
   # cc (llama.cpp の C++ の包み) は clang (Zig) だと -lc++ をつなぐ。どちらも同じ libstdc++.a に
-  export CXXSTDLIB_aarch64_unknown_linux_musl=stdc++
+  export CXXSTDLIB_${CARCH}_unknown_linux_musl=stdc++
   # cmake にクロスだと知らせる (Zig の c++ の包みは musl_zig が作った)
-  export CMAKE_SYSTEM_NAME=Linux CMAKE_SYSTEM_PROCESSOR=aarch64
+  export CMAKE_SYSTEM_NAME=Linux CMAKE_SYSTEM_PROCESSOR=$CARCH
+  # Mac の ranlib は ELF の .a を空にしてしまう
+  printf '#!/bin/sh\nexec zig ranlib "$@"\n' > "$srcdir/zig-ranlib"
+  chmod +x "$srcdir/zig-ranlib"
+  export CMAKE_RANLIB=$srcdir/zig-ranlib
+  # クロスでは、ggml は x86_64 のいちばん下の命令 (SSE2) だけになる
+  [ "$CARCH" != x86_64 ] || export GGML_SSE42=ON GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON GGML_BMI2=ON
   cd me
   musl_build -p aime -p aime-wayland
+  cd "$startdir/../../../desktop"
+  CARGO_TARGET_DIR="$srcdir/desktop" cargo build --release --target $TARGET --bin aime-bar
 }
 
 package() {
   cd me
   local b
   for b in aime aime-wayland; do
-    install -Dm755 "target/aarch64-unknown-linux-musl/release/$b" "$pkgdir/usr/bin/$b"
+    install -Dm755 "target/$CARCH-unknown-linux-musl/release/$b" "$pkgdir/usr/bin/$b"
   done
+  install -Dm755 "$srcdir/desktop/$CARCH-unknown-linux-musl/release/aime-bar" "$pkgdir/usr/bin/aime-bar"
   install -Dm644 app/icons/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/aime.svg"
 }

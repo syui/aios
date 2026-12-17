@@ -97,20 +97,16 @@ bindsym XF86AudioMute exec aivol mute
 
 # バー: 左に ai のアイコン (押すと、このコンピュータについて) と作業中のプログラムの名前、右にアイコンと時計
 #   (status_command があれば、その最後の行)、右の端にワークスペースの番号 (押すとそこへ)
-#   item はアイコン。押すと、その下に小さな画面が出る (外を押すか Esc で消える)。書かなければ aibt (Bluetooth) と
-#   aivol (音量) で、どちらも入っているときだけ出る。item none で出さない。ほかのプログラムでもよい:
+#   item はアイコン。押すと、その下に小さな画面が出る (外を押すか Esc で消える)。書かなければ aibt (Bluetooth)、
+#   aivol (音量)、aime-bar (日本語入力。パッケージは aime) で、入っているものだけが出る。item none で出さない。ほかのプログラムでもよい:
 #   「名前 bar」が標準出力に 1 行書くたびにその字をアイコンにし、押すと「名前 panel」を動かす (窓の app_id は名前)
 bar {
     position top
     # item aibt
     # item aivol
+    # item aime-bar
     # status_command while date +'%Y-%m-%d %H:%M:%S'; do sleep 1; done
 }
 
 # 起動したときに動かすもの
 exec $term
-
-# 日本語入力 (ap -S aime fontconfig。はじめに一度 aime setup で辞書とモデルを ~/.cache/aime に取ってくる)。
-#   半角/全角 か ctrl+space で あ / A を切りかえ、space で変換、enter で確定 (aiterm や GTK の窓で)
-# exec aime serve
-# exec aime-wayland
