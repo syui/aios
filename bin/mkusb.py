@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""usage: bin/mkusb.py [-k KEY.pub] [-p "PACKAGE ..."] [-w] [-y] DISK
+"""usage: bin/mkusb.py [-k KEY.pub] [-p "PACKAGE ..."] [-w] DISK
        bin/mkusb.py [-k KEY.pub] [-p "PACKAGE ..."] [-w] -s SIZE FILE
        bin/mkusb.py -l
 
-x86_64 の aios を、USB のディスク (DISK。中身は全部消える) か、ファイル (FILE。SIZE は 8G など) に入れる。
+x86_64 の aios を、空の USB メモリ (DISK) か、新しいファイル (FILE。SIZE は 8G など) に入れる。
 
-  -l          書けるディスク (USB だけ) の一覧
+書くのは、空の USB メモリ (3〜65 GB) だけ。中のディスク、外付けの SSD と HDD、何か入っている USB メモリには書かない。
+
+  -l          ディスクの一覧: 書けるものと、書かないもの (そのわけ)
   -k KEY.pub  ssh で入る公開鍵 (ssh-mldsa44-ed25519)。付けると sshd が起動のたびに動く (ユーザーは ai)
   -p "..."    入れるパッケージ (依存も入る。既定: %s)
   -w          Windows も入っている PC で使う (PC の時計がローカル時刻)
-  -y          聞かずに書く
 
 時刻帯は、これを動かしたコンピュータと同じになる。
 
 要るもの: Mac は brew install e2fsprogs mtools zstd、Linux は e2fsprogs mtools zstd curl
 """
 import binascii
+import collections
 import glob
 import hashlib
 import json
@@ -37,7 +39,11 @@ MAC = sys.platform == "darwin"
 SECTOR, MIB = 512, 1 << 20
 ESP_AT, ESP_SIZE = MIB, 512 * MIB
 ESP, ROOT = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709"
-MIN_DISK = 3 << 30
+MIN_DISK, MAX_DISK, MAX_USED = 3 << 30, 65 * 10**9, 64 * MIB
+JUNK = {".Spotlight-V100", ".fseventsd", ".Trashes", ".TemporaryItems", ".DS_Store", ".metadata_never_index", "System Volume Information"}
+EMPTY = ("空の USB メモリにだけ書きます。中身が要らないものなら、先に自分で消してください: ディスクユーティリティで、その USB メモリを exFAT に「消去」"
+         if MAC else "空の USB メモリにだけ書きます。中身が要らないものなら、先に自分で消してください: sudo wipefs -a で、区画とディスクの両方")
+Disk = collections.namedtuple("Disk", "path size name parts id why full")
 
 
 def die(why):
@@ -56,36 +62,95 @@ def run(*a, **k):
     return r.stdout.decode(errors="replace")
 
 
+def plist(*a):
+    return plistlib.loads(subprocess.run(a, check=True, stdout=subprocess.PIPE).stdout)
+
+
 def mac_disks():
-    for d in plistlib.loads(subprocess.run(["diskutil", "list", "-plist", "external", "physical"], check=True, stdout=subprocess.PIPE).stdout)["WholeDisks"]:
-        i = plistlib.loads(subprocess.run(["diskutil", "info", "-plist", d], check=True, stdout=subprocess.PIPE).stdout)
-        if i.get("BusProtocol") == "USB" and not i.get("Internal") and i.get("WholeDisk") and i.get("WritableMedia"):
-            yield "/dev/" + d, i["TotalSize"], i.get("MediaName", ""), parts_mac(d)
+    ids = {m.get("BSD Name"): m.get("IORegistryEntryID") for m in plist("ioreg", "-a", "-r", "-c", "IOMedia", "-d", "1")}
+    for e in plist("diskutil", "list", "-plist", "physical")["AllDisksAndPartitions"]:
+        d, parts = e["DeviceIdentifier"], e.get("Partitions") or [e]
+        i = plist("diskutil", "info", "-plist", d)
+        usb = i.get("BusProtocol") == "USB" and i.get("Internal") is False and i.get("WholeDisk") is True
+        name, size = i.get("MediaName") or "", i["TotalSize"]
+        why = not_a_stick(usb, i.get("RemovableMedia") is True, i.get("WritableMedia") is True, size)
+        full = None if why else mac_full(parts)
+        yield Disk("/dev/" + d, size, name.strip(), [p.get("VolumeName") or p.get("Content") or "?" for p in parts], [ids.get(d), size, name], why or full, bool(full))
 
 
-def parts_mac(d):
-    r = plistlib.loads(subprocess.run(["diskutil", "list", "-plist", d], check=True, stdout=subprocess.PIPE).stdout)
-    return [p.get("VolumeName") or p.get("Content") or "?" for x in r["AllDisksAndPartitions"] for p in x.get("Partitions", [])]
+def mac_full(parts):
+    data = [p for p in parts if p.get("Content") != "EFI" or len(parts) == 1]
+    if len(data) != 1:
+        return "区画が %d つある" % len(parts)
+    i = plist("diskutil", "info", "-plist", data[0]["DeviceIdentifier"])
+    if i.get("FilesystemType") not in ("msdos", "exfat"):
+        return "FAT でも exFAT でもない中身がある (%s)" % (i.get("FilesystemType") or data[0].get("Content") or "わからない形")
+    return full_dir(i.get("MountPoint"))
+
+
+def full_dir(at):
+    if not at or not os.path.ismount(at):
+        return "マウントされていないので、空かどうか見えない"
+    try:
+        names = [n for n in os.listdir(at) if n not in JUNK and not n.startswith("._")]
+        v = os.statvfs(at)
+    except OSError as e:
+        return "空かどうか見えない (%s)" % e.strerror
+    if names:
+        return "ファイルがある (%s%s)" % (", ".join(sorted(names)[:3]), " など %d こ" % len(names) if len(names) > 3 else "")
+    if (v.f_blocks - v.f_bfree) * v.f_frsize > MAX_USED:
+        return "見えないファイルか、ゴミ箱の中身がある"
+    return None
 
 
 def linux_disks():
-    r = json.loads(run("lsblk", "-bJo", "PATH,TRAN,TYPE,SIZE,MODEL,RO,LABEL,FSTYPE,MOUNTPOINTS"))
+    return from_lsblk(json.loads(run("lsblk", "-bJT", "-o", "PATH,KNAME,TRAN,TYPE,SIZE,MODEL,SERIAL,RO,RM,LABEL,FSTYPE,PTTYPE,MOUNTPOINTS")))
+
+
+def from_lsblk(r):
     for d in r["blockdevices"]:
-        if d["type"] != "disk" or d["tran"] != "usb" or d["ro"] or not d["size"]:
+        if d["type"] != "disk" or not d["size"]:
             continue
-        kids = d.get("children", [])
-        if any(m for p in [d, *kids] for m in p.get("mountpoints") or []):
-            print("mkusb: %s is mounted; left out" % d["path"], file=sys.stderr)
-            continue
-        yield d["path"], int(d["size"]), d["model"] or "", [p["label"] or p["fstype"] or "?" for p in kids]
+        kids, size = d.get("children", []), int(d["size"])
+        why = not_a_stick(d["tran"] == "usb", d["rm"] is True, d["ro"] is False, size)
+        full = not why and bool(kids or d["fstype"] or d["pttype"] or any(d["mountpoints"] or []))
+        try:
+            with open("/sys/block/%s/diskseq" % d["kname"]) as f:
+                seq = f.read().strip()
+        except OSError:
+            seq = None
+        yield Disk(d["path"], size, (d["model"] or "").strip(), [p["label"] or p["fstype"] or "?" for p in kids or [d]], [seq, size, d["model"], d["serial"]], why or ("区画かファイルシステムがある" if full else None), full)
+
+
+def not_a_stick(usb, removable, writable, size):
+    if not usb:
+        return "USB につないだディスクではない"
+    if not removable:
+        return "USB メモリではない (外付けの SSD か HDD)"
+    if not writable:
+        return "書きこみ禁止になっている"
+    if size > MAX_DISK:
+        return "%d GB より大きい" % (MAX_DISK // 10**9)
+    if size < MIN_DISK:
+        return "小さすぎる (%d GB から)" % (MIN_DISK >> 30)
+    return None
 
 
 def disks():
     return list(mac_disks() if MAC else linux_disks())
 
 
+def usable(path):
+    d = next((d for d in disks() if d.path == path), None)
+    if not d:
+        die("%s: ディスクの名前ではない (bin/mkusb.py -l で見る)" % path)
+    if d.why:
+        die("%s には書かない: %s\n  %s\n%s" % (path, d.why, show(d), EMPTY if d.full else "空の USB メモリにだけ書きます。"))
+    return d
+
+
 def show(d):
-    return "%s  %.1f GB  %s  [%s]" % (d[0], d[1] / 1e9, d[2].strip(), ", ".join(d[3]))
+    return "%s  %.1f GB  %s  [%s]" % (d.path, d.size / 1e9, d.name, ", ".join(d.parts))
 
 
 def gpt(size, parts):
@@ -206,12 +271,28 @@ def tail(img):
     return at
 
 
-def write(disk, size, work):
+def write_disk(disk, ident, work):
+    if ident[0] is None:
+        die("%s: 抜き差しに気づくための番号が読めないので、書かない" % disk)
+    if usable(disk).id != ident:
+        die("%s: 確かめたあとに、ほかのディスクに替わった。何も書いていません" % disk)
+    if MAC:
+        run("diskutil", "unmountDisk", disk)
+    elif subprocess.run(["blkid", "-p", disk], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 2:
+        die("%s には書かない: 中身がある\n%s" % (disk, EMPTY))
+    raw = disk.replace("/dev/disk", "/dev/rdisk") if MAC else disk
+    fd = os.open(raw, os.O_RDWR | (0 if MAC else os.O_EXCL))
+    if [d.id for d in disks() if d.path == disk] != [ident]:
+        die("%s: 確かめたあとに、ほかのディスクに替わった。何も書いていません" % disk)
+    write(fd, raw, ident[1], work)
+
+
+def write(fd, disk, size, work):
     with open(work + "/plan.json") as f:
         plan = json.load(f)
+    if any(a < 0 or at + b > size for _, at, r in plan for a, b in r):
+        die("the plan does not fit on %s" % disk)
     total = sum(b - a for _, _, r in plan for a, b in r)
-    flags = os.O_RDWR | (0 if MAC else getattr(os, "O_EXCL", 0))
-    fd = os.open(disk, flags)
     done, sums = 0, []
     for name, at, ranges in plan:
         with open(os.path.join(work, name), "rb") as f:
@@ -248,18 +329,21 @@ def write(disk, size, work):
 def main():
     a, opt = sys.argv[1:], {}
     if a[:1] == ["--write"]:
-        return write(a[1], int(a[2]), a[3])
+        return write_disk(a[1], json.loads(a[2]), a[3])
     while a and a[0].startswith("-"):
         o = a.pop(0)
-        if o in ("-l", "-w", "-y"):
+        if o in ("-l", "-w"):
             opt[o] = True
         elif o in ("-k", "-p", "-s") and a:
             opt[o] = a.pop(0)
         else:
             sys.exit(__doc__ % PACKAGES)
     if "-l" in opt:
-        for d in disks():
-            print(show(d))
+        all_ = disks()
+        print("書けるもの (空の USB メモリ):")
+        print("\n".join("  " + show(d) for d in all_ if not d.why) or "  なし")
+        print("書かないもの:")
+        print("\n".join("  %s\n      %s" % (show(d), d.why) for d in all_ if d.why) or "  なし")
         return
     if len(a) != 1:
         sys.exit(__doc__ % PACKAGES)
@@ -270,18 +354,14 @@ def main():
         die("%s: aios takes ssh-mldsa44-ed25519 keys only (ssh-keygen -t mldsa44-ed25519)" % key)
     disk = a[0]
     if "-s" in opt:
-        if os.path.exists(disk) and not os.path.isfile(disk):
-            die("%s is not a file (-s is for a file)" % disk)
+        if os.path.lexists(disk):
+            die("%s はもうある。-s は、新しいファイルを作るだけ" % disk)
         m = re.fullmatch(r"(\d+)([MG])", opt["-s"]) or die("-s: 8G or 4096M")
         size = int(m[1]) << {"M": 20, "G": 30}[m[2]]
     else:
-        found = [d for d in disks() if d[0] == disk]
-        if not found:
-            die("%s is not a USB disk that can be written. These are:\n%s" % (disk, "\n".join("  " + show(d) for d in disks()) or "  (none)"))
-        size = found[0][1]
-        print("%s\nこのディスクの中身は全部消えます。" % show(found[0]))
-        if "-y" not in opt and input("続けるなら %s と打ってください: " % disk).strip() != disk:
-            die("stopped; nothing was written")
+        stick = usable(disk)
+        size = stick.size
+        print("%s\n空なのを確かめました。書く前に、もう一度聞きます。" % show(stick))
     size = size // MIB * MIB if "-s" in opt else size // SECTOR * SECTOR
     if size < MIN_DISK:
         die("%s is too small (%d GB or more)" % (disk, MIN_DISK >> 30))
@@ -302,15 +382,17 @@ def main():
         with open(work + "/plan.json", "w") as f:
             json.dump(plan, f)
         if "-s" in opt:
-            with open(disk, "wb") as f:
+            with open(disk, "xb") as f:
                 f.truncate(size)
-            write(disk, size, work)
+            write(os.open(disk, os.O_RDWR), disk, size, work)
         else:
-            if MAC:
-                run("diskutil", "unmountDisk", disk)
+            print("\n%s\nこの USB メモリに書きます。" % show(stick))
+            if input("よければ %s と打ってください: " % disk).strip() != disk:
+                die("やめました。何も書いていません")
             raw = disk.replace("/dev/disk", "/dev/rdisk") if MAC else disk
             sudo = [] if os.access(raw, os.W_OK) else ["sudo"]
-            subprocess.run([*sudo, sys.executable, os.path.abspath(__file__), "--write", raw, str(size), work], check=True)
+            if subprocess.run([*sudo, sys.executable, "-I", os.path.abspath(__file__), "--write", disk, json.dumps(stick.id), work]).returncode:
+                sys.exit(1)
             if MAC:
                 subprocess.run(["diskutil", "eject", disk])
     finally:

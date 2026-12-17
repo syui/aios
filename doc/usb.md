@@ -8,15 +8,18 @@ PC の中のディスクには触らない: カーネルは、root のあるデ�
 ```sh
 brew install e2fsprogs mtools zstd                 # Linux は e2fsprogs mtools zstd curl
 git clone https://git.syui.ai/ai/os aios && cd aios
-bin/mkusb.py -l                                    # 書ける USB のディスクの一覧
-bin/mkusb.py -w -k ~/.ssh/KEY.pub /dev/disk9       # 一覧で見た名前。中身は全部消える
+bin/mkusb.py -l                                    # 書けるものと、書かないもの (そのわけ)
+bin/mkusb.py -w -k ~/.ssh/KEY.pub /dev/disk9       # 「書けるもの」に出た名前
 ```
 
-- 名前と大きさと、入っているものを見せて、同じ名前を打つまで書かない。USB のほかのディスクは選べない
+- 書くのは、**空の USB メモリ** (3〜65 GB) だけ。中のディスク、外付けの SSD と HDD、何か入っている USB メモリは断る (外す方法はない)。
+  使っていた USB メモリなら、先に自分で消す。Mac はディスクユーティリティで、その USB メモリ (「表示 → すべてのデバイスを表示」で、
+  いちばん上の行) を exFAT、GUID パーティションマップに「消去」。Linux は `sudo wipefs -a` で、区画とディスクの両方
+- イメージができたら、もう一度見せて、同じ名前を打つまで書かない。確かめたあとに抜き差しすると、同じ名前でも気づいて止まる
 - `-w` は、Windows も入っている PC で使うとき (PC の時計がローカル時刻)。`-k` は ssh で入る公開鍵 (`ssh-keygen -t mldsa44-ed25519`)。
   どちらもなくてよい。`-p "..."` で入れるパッケージをえらぶ
 - 書くのは使うところだけ (およそ 490 MB) で、書いたものを読みなおしてくらべる。root はディスクの大きさいっぱい
-- `-s 8G FILE` なら、ディスクのかわりにファイルに作る (ほかの道具で書くときや、VM で)
+- `-s 8G FILE` なら、ディスクのかわりに新しいファイルに作る (65 GB より大きい USB メモリに、ほかの道具で書くときや、VM で)
 
 ## 起動する
 
@@ -45,4 +48,5 @@ GPT の 2 つの区画: ESP (512 MiB、FAT32。aiboot とカーネルの Image) 
 `root=PARTUUID=` は、作るたびに新しい GUID なので、ほかのディスクの Linux をまちがえて root にしない。持ち主と setuid は、パッケージの
 tar に書いてあるとおりに debugfs で直す (作る人は root でなくてよい。sudo はディスクに書くときだけ)。
 
-たしかめ: `test/mkusb.py` (QEMU の UEFI の PC に USB のストレージとしてつないで起こす)
+たしかめ: `test/mkusb.py` (QEMU の UEFI の PC に USB のストレージとしてつないで起こす)、`test/mkusb-disks.py` (空の USB メモリのほかは断るか。
+ディスクには触らない)
