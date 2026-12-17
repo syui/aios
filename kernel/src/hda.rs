@@ -76,6 +76,7 @@ const GET_STREAM: u32 = 0xf0600;
 const SET_PIN_CTL: u32 = 0x70700;
 const GET_PIN_CTL: u32 = 0xf0700;
 const GET_PIN_SENSE: u32 = 0xf0900;
+const SET_PIN_SENSE: u32 = 0x70900;
 const SET_EAPD: u32 = 0x70c00;
 const GET_EAPD: u32 = 0xf0c00;
 const SET_DIGI_1: u32 = 0x70d00;
@@ -129,6 +130,7 @@ const T_PIN: u32 = 4;
 const TYPES: [&str; 8] = ["Audio Output", "Audio Input", "Audio Mixer", "Audio Selector", "Pin Complex", "Power Widget", "Volume Knob Widget", "Beep Generator Widget"];
 
 // 出口の性質 (P_PINCAP)
+const PIN_TRIG: u32 = 1 << 1;
 const PIN_SENSE: u32 = 1 << 2;
 const PIN_HP: u32 = 1 << 3;
 const PIN_OUT: u32 = 1 << 4;
@@ -466,6 +468,14 @@ impl Ctl {
         self.apply_volume(i);
     }
 
+    /// ピンに何かささっているか (最上位のビット) を読む。調べてと言わないと、答えが古いままの codec がある (Linux の read_pin_sense)
+    fn sense(&mut self, cad: u8, pin: u8) -> u32 {
+        if self.param(cad, pin, P_PINCAP) & PIN_TRIG != 0 {
+            self.verb(cad, pin, SET_PIN_SENSE);
+        }
+        self.verb(cad, pin, GET_PIN_SENSE)
+    }
+
     /// HDMI/DP の出口 pin に変換器 cvt をつなぐ
     fn select(&mut self, cad: u8, i: usize, pin: u8, cvt: u8) {
         if let Some(k) = self.codecs[i].widget(pin).conns.iter().position(|&n| n == cvt) {
@@ -657,7 +667,7 @@ struct Eld {
 
 /// 出口 pin の ELD (何もつながっていないか、音を鳴らせないモニタなら None)
 fn read_eld(c: &mut Ctl, cad: u8, pin: u8) -> Option<(Eld, Vec<u8>)> {
-    let sense = c.verb(cad, pin, GET_PIN_SENSE);
+    let sense = c.sense(cad, pin);
     if sense >> 30 != 3 {
         return None;
     }
@@ -1140,7 +1150,7 @@ fn switch_put(arg: u64, v: [i64; 2]) -> bool {
 fn jack_get(arg: u64) -> [i64; 2] {
     let (c, i) = at(arg);
     let cad = c.codecs[i].cad;
-    [(c.verb(cad, arg as u8, GET_PIN_SENSE) >> 31) as i64, 0]
+    [(c.sense(cad, arg as u8) >> 31) as i64, 0]
 }
 
 /// モジュール snd_hda_intel: コントローラをみな起こす。鳴らせるものがひとつでもあれば true
@@ -1217,7 +1227,7 @@ fn codec_text(card: usize, cad: u32) -> String {
                 let _ = write!(o, ", EAPD 0x{:x}", c.verb(cad, nid, GET_EAPD));
             }
             if pincap & PIN_SENSE != 0 {
-                let _ = write!(o, ", Sense 0x{:08x}", c.verb(cad, nid, GET_PIN_SENSE));
+                let _ = write!(o, ", Sense 0x{:08x}", c.sense(cad, nid));
             }
             let _ = writeln!(o, "{}", if caps & W_UNSOL != 0 { ", unsol" } else { "" });
             if pincap & (PIN_HDMI | PIN_DP) != 0 {
