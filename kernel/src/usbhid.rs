@@ -326,7 +326,7 @@ pub fn numbered(desc: &[u8]) -> u8 {
 
 impl Report {
     /// いちばん長い report のバイト数 (番号もふくむ)
-    pub fn bytes(&self) -> usize {
+    pub fn max_bytes(&self) -> usize {
         self.fields.iter().map(|f| (f.offset + f.size * f.count).div_ceil(8) as usize + 1).max().unwrap_or(0)
     }
 }

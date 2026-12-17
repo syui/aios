@@ -452,7 +452,7 @@ struct Pcm {
 }
 
 impl Pcm {
-    fn bytes(&self) -> usize {
+    fn ring_bytes(&self) -> usize {
         self.cfg.buffer as usize * self.cfg.frame_bytes
     }
 
@@ -473,7 +473,7 @@ impl Pcm {
 
     /// はじめからのフレームの位置から n フレームを、リングバッファの切れ目なしのところずつ f に (写すもの、そのはじめからのバイト数)
     fn each(&self, at: u64, n: u64, mut f: impl FnMut(&mut [u8], usize) -> Result<(), i64>) -> Result<(), i64> {
-        let (total, left) = (self.bytes(), n as usize * self.cfg.frame_bytes);
+        let (total, left) = (self.ring_bytes(), n as usize * self.cfg.frame_bytes);
         let mut k = 0;
         while k < left {
             let pos = ((at % self.cfg.buffer) as usize * self.cfg.frame_bytes + k) % total;

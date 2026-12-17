@@ -216,7 +216,7 @@ impl Dev {
             Driver::Generic(r) => {
                 // 短い report は 0 で埋める (Linux の hid_report_raw_event)
                 let mut b = data.to_vec();
-                b.resize(data.len() + r.bytes(), 0);
+                b.resize(data.len() + r.max_bytes(), 0);
                 if let Some((keys, absv)) = input::state(*n) {
                     let mut out = Vec::new();
                     crate::usbhid::process(r, &b, keys, absv, &mut out);
