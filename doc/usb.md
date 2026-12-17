@@ -46,6 +46,19 @@ exec airse
 
 `exec` が動くのは aiwm が起きるときなので、書いたら `sudo reboot`。
 
+新しくするのは `sudo ap -Syu`。airse は 5 GB をみな取りなおし、動いているあいだは古いデータの場所も空かないので、先に止める:
+
+```
+sudo ap -Scc                                    # 取ってきたファイルの置き場を空に (/var/cache/aipkg。なくてもよい)
+df -h /                                         # 空きが 4 GB はいる
+sudo kill $(pidof airse-Linux-Shipping)
+sudo ap -Syu
+sudo reboot
+```
+
+空きが足りなければ、`sudo ap -R airse airse-data airse-data-s1 airse-data-s2` で外してから `sudo ap -Syu airse` (ログインと設定は `~/.config`
+にあるので、消えない)。
+
 USB メモリは、速いものを (古いものは、起動も `ap` も何倍もかかり、読めないところがあることも)。`sudo timeout 2 cat /proc/kmsg | grep
 usb-storage` に `read of sector ... failed` が出るなら、そのメモリは傷んでいるので使わない。
 

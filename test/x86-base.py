@@ -50,6 +50,7 @@ CHECKS = [
     ("curl http", "curl -fsS http://10.0.2.2:%(port)d/x86_64/rust/aios.db | gzip -dc | tar -tf - | grep -c desc", r"^[1-9]"),
     ("curl https", "curl -fsS -o /dev/null -w '%%{http_code}' https://git.syui.ai/", r"^200$"),
     ("ap -Sy and -S", "echo | sudo ap -Sy less 2>&1 | tail -1; ap -Q less", r"less 710"),
+    ("ap -Sc and -Scc", "cd /var/cache/aipkg; sudo touch old-1-1-any.pkg.tar.zst; sudo ap -Sc > /dev/null; ls | cut -d- -f1 | tr '\\n' ' '; sudo ap -Scc | cut -d'(' -f1; ls | wc -l", r"^(?!.*old).*less removed [1-9]\d* files \n0$"),
     ("nvidia brings no mesa", "timeout 20 sudo ap -S nvidia 2>&1 | grep '^Packages' | tr ' ' '\\n' | grep '^mesa\\|^llvm-libs\\|^curl\\|^nvidia' | cut -d- -f1,2 | tr '\\n' ' '", r"^nvidia-utils nvidia-620[0-9.]* $"),
     ("sudo", "sudo id -u", r"^0$"),
     ("locales in names", "touch '/tmp/あ'; ls /tmp | grep あ", r"^あ$"),

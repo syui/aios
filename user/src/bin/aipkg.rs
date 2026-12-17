@@ -4,6 +4,7 @@
 //   aipkg -Sy / -Syu [pkg...]   データベースの更新 / 全部を新しくする (pkg も一緒に入れる)
 //   aipkg -Ss [word]    リポジトリを探す
 //   aipkg -Si pkg       リポジトリのパッケージの情報
+//   aipkg -Sc / -Scc    取ってきたファイルの置き場 (/var/cache/aipkg) の、いま入っている版のほか / ぜんぶを消す
 //   aipkg -U file...    パッケージファイルを入れる
 //   aipkg -R pkg...     外す
 //   aipkg -Q / -Qi / -Ql [pkg]  入っているもの / 情報 / ファイル一覧
@@ -790,6 +791,25 @@ fn remove_files<'a>(files: impl Iterator<Item = &'a String>) {
     }
 }
 
+/// -Sc / -Scc: 取ってきたファイルを消す。all でなければ、いま入っている版のものは残す (入れなおすときに取りにいかないように)。
+/// pacman とちがって聞かない (-S も聞かない)。消しても、いるときにまた取ってくるだけ
+fn clean_cache(all: bool) {
+    let name = |d: &Desc| format!("{}-{}-", get(d, "NAME"), get(d, "VERSION"));
+    let keep: Vec<String> = if all { vec![] } else { installed().values().map(|(d, _)| name(d)).collect() };
+    let (mut n, mut size) = (0, 0);
+    for e in fs::read_dir(CACHE).into_iter().flatten().flatten() {
+        let Ok(m) = e.metadata() else { continue };
+        let file = e.file_name().to_string_lossy().into_owned();
+        if !m.is_file() || keep.iter().any(|k| file.starts_with(k.as_str())) {
+            continue;
+        }
+        fs::remove_file(e.path()).unwrap_or_else(|err| die(format!("{}: {}", e.path().display(), err)));
+        n += 1;
+        size += m.len();
+    }
+    println!("removed {} files ({:.1} MiB) from {}", n, size as f64 / 1048576.0, CACHE);
+}
+
 fn remove(names: &[String]) {
     remove_with(names, true);
 }
@@ -1269,7 +1289,7 @@ fn main() {
         return;
     }
     let Some(op) = args.first().filter(|a| a.starts_with('-') && !a.starts_with("--")) else {
-        eprintln!("usage: aipkg -S|-Sy|-Syu|-Ss|-Si|-U|-R|-Q|-Qi|-Ql|-Qo [targets] | image [--conf FILE] [-o OUT] DEF.json | image pull|ls|rm NAME");
+        eprintln!("usage: aipkg -S|-Sy|-Syu|-Ss|-Si|-Sc|-Scc|-U|-R|-Q|-Qi|-Ql|-Qo [targets] | image [--conf FILE] [-o OUT] DEF.json | image pull|ls|rm NAME");
         exit(1);
     };
     let flags: BTreeSet<char> = op[1..].chars().collect();
@@ -1285,7 +1305,9 @@ fn main() {
     }
     let repos = read_conf();
 
-    if flags.contains(&'S') {
+    if flags.contains(&'S') && flags.contains(&'c') {
+        clean_cache(op.matches('c').count() > 1);
+    } else if flags.contains(&'S') {
         if flags.contains(&'y') {
             refresh(&repos);
         }
