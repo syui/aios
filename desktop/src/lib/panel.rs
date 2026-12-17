@@ -1,7 +1,7 @@
 // バーのアイコンを押すと出る、小さな窓 (aivol と aibt)。Wayland のクライアントと、丸い四角や字を描くところ
 //   場所は aiwm が決める (app_id がアイコンのプログラムの名前の窓を、アイコンの下に)。枠と角の丸みは自分で描く
 #![allow(dead_code)]
-use crate::text::{Canvas, FONT, Text};
+use crate::text::{self, Canvas, FONT, Text};
 use crate::wl::{self, Arg, Conn, Msg};
 use std::os::fd::RawFd;
 
@@ -71,16 +71,7 @@ impl Canvas for Image {
 impl Image {
     /// 角の丸い四角。a は濃さ (0..=255)
     pub fn round(&mut self, r: Rect, radius: i32, rgb: u32, a: u32) {
-        let rad = radius.min(r.w / 2).min(r.h / 2) as f32;
-        for y in 0..r.h {
-            for x in 0..r.w {
-                // 角の円の中心からの遠さで、ふちをなめらかに
-                let edge = |v: i32, n: i32| (rad - (v as f32 + 0.5)).max(v as f32 + 0.5 - (n as f32 - rad)).max(0.0);
-                let d = edge(x, r.w).hypot(edge(y, r.h));
-                let cover = (rad + 0.5 - d).clamp(0.0, 1.0);
-                self.blend(r.x + x, r.y + y, rgb, if rad > 0.0 { (cover * a as f32).round() as u32 } else { a });
-            }
-        }
+        text::round(self, (r.x, r.y, r.w, r.h), radius, rgb, a);
     }
 
     pub fn fill(&mut self, r: Rect, rgb: u32) {
@@ -269,11 +260,7 @@ impl Panel {
 
     /// 幅 w に入るだけ描く (入らなければ終わりを … に)
     pub fn draw_in(&mut self, s: &str, x: i32, y: i32, w: i32, size: f32, rgb: u32) {
-        let mut t = s.to_string();
-        while self.text.width(&t, size) > w && t.chars().count() > 1 {
-            let keep = t.trim_end_matches('…').chars().count() - 1;
-            t = t.chars().take(keep).collect::<String>() + "…";
-        }
+        let t = self.text.fit(s, w, size);
         self.draw(&t, x, y, size, rgb);
     }
 

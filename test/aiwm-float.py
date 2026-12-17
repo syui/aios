@@ -7,6 +7,7 @@
 #   - $mod+Ctrl+矢印 で大きさが変わる。$mod+矢印 でほかの窓へ移って、いちばん上に出る
 #   - $mod を押しながら、左ボタンのドラッグで動き、右ボタンのドラッグで大きさが変わる (窓にはボタンが届かない)
 #   - 全画面にして、もどすと、もとの場所と大きさ。タイルに戻して、また浮かせられる
+#   - 題の帯をつかんで動かせる。右の端の赤いボタンを押して、その上で離すと閉じる (外で離せば閉じない)。窓の角は丸い
 import importlib.util, os, re, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,6 +22,7 @@ output * bg #203040 solid_color
 for_window [app_id=".*"] floating enable
 bindsym Mod1+a exec /tmp/wlprobe a a04040 > /tmp/a.log
 bindsym Mod1+s exec /tmp/wlprobe s 406040 > /tmp/s.log
+bindsym Mod1+z exec /tmp/wlprobe z 3060a0 > /tmp/z.log
 '''
 
 
@@ -91,7 +93,7 @@ def steps(q):
         q.key(k, False)
     time.sleep(0.3)
     c = box(B)
-    check('held, it keeps moving, and a part stays on the screen', c and c[0] == 0 and c[2] == 32, c)
+    check('held, it keeps moving, and a part stays on the screen', c and c[0] == 0 and c[2] == 64, c)
     n = len([l for l in log('s') if l.startswith('key 105')])
     check('  the window does not get those keys', n == 0, log('s')[-6:])
     for _ in range(16):
@@ -127,6 +129,35 @@ def steps(q):
     check('  the window does not get the buttons', buttons('a') == [], buttons('a'))
     q.click()
     check('  without $mod it does', buttons('a') == ['button 0x110 1', 'button 0x110 0'], buttons('a'))
+
+    def grab(x, y, dx, dy):
+        # (x, y) を押して、動かして、離す
+        q.move(-2 * sw, -2 * sh)
+        q.move(x, y)
+        q.ev(('btn', {'down': True, 'button': 'left'}))
+        for _ in range(10):
+            q.move(dx // 10, dy // 10)
+        q.ev(('btn', {'down': False, 'button': 'left'}))
+        time.sleep(0.5)
+
+    c, n = box(A), len(buttons('a'))
+    grab(c[0] + 100, c[1] - 15, -50, -30)
+    d = box(A)
+    check('the title bar drags it', d == (c[0] - 50, c[1] - 30, 400, 240), (c, d))
+    w, _, px = shot()
+    at = lambda x, y: tuple(px[(y * w + x) * 3:][:3])
+    check('the corners are round', at(d[0], d[1] + d[3] - 1) != A and at(d[0] + 12, d[1] + d[3] - 1) == A, at(d[0], d[1] + d[3] - 1))
+    close = (d[0] + d[2] + 1 - 18, d[1] - 15)
+    check('  a red button on the right', at(*close) == (0xff, 0x5f, 0x57), at(*close))
+    grab(*close, -100, 100)
+    check('  let go elsewhere: nothing', box(A) == d and buttons('a')[n:] == [], (box(A), buttons('a')[n:]))
+    q.tap('alt', 'z')
+    time.sleep(1)
+    z = (0x30, 0x60, 0xa0)
+    e = box(z)
+    grab(e[0] + e[2] + 1 - 18, e[1] - 15, 0, 0)
+    time.sleep(0.5)
+    check('  a click closes the window', log('z')[-1] == 'close' and box(z) is None and box(A) == d, (e, box(A), log('z')[-3:]))
 
     q.tap('alt', 'shift', 'spc')
     time.sleep(0.5)

@@ -193,7 +193,7 @@ def steps(q):
     lit = [x for x in range(w - 260, w) if any(sum(px(x, y)) > 360 for y in range(2, 22))]
     runs = []
     for x in lit:
-        if not runs or x - runs[-1][1] > 5:
+        if not runs or x - runs[-1][1] > 14:
             runs.append([x, x])
         runs[-1][1] = x
     check('the bar has the icon', len(runs) == 3 and runs[0][1] - runs[0][0] < 24, runs)
@@ -205,8 +205,8 @@ def steps(q):
     vm('shot', wall.OUT + '/panel.ppm')
     _, _, b = fl.shot()
     left = min(ix - 160, w - 326)
-    check('  a click opens the panel', all(abs(x - y) < 14 for x, y in zip(tuple(b[(34 * w + left + 160) * 3:][:3]), (0x16, 0x1a, 0x24))), tuple(b[(34 * w + left + 160) * 3:][:3]))
-    q.move(left + 320 - 16 - 20 - ix, 30 + 22 - 12)
+    check('  a click opens the panel', all(abs(x - y) < 14 for x, y in zip(tuple(b[(40 * w + left + 160) * 3:][:3]), (0x16, 0x1a, 0x24))), tuple(b[(40 * w + left + 160) * 3:][:3]))
+    q.move(left + 320 - 16 - 20 - ix, 34 + 22 - 12)
     q.click()
     check('  its switch turns Bluetooth off', until(lambda: state().startswith('off')), state())
     check('  everything is gone from the kernel', not re.search(r'Bus=0005', devices()), devices())

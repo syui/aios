@@ -16,6 +16,8 @@
 // commit は、GPU が描き終わる (acquire の点) のを待ってから中身になり、plane から外れたら release の点を進める
 // 壁紙の層 (for_window [app_id="..."] wallpaper enable): その窓を、どのワークスペースでもいちばん下に画面いっぱいに出し、キーも
 // ポインタも渡さない。wallpaper toggle で中に入る (その窓だけを映し、キーとポインタはみんなそちらへ)。出るのも同じ操作
+// 見た目は Mac にならう: 角の丸い窓に題の帯 (つかむと動き、右の赤いボタンで閉じる)、透けるバー (左に ai のアイコンと
+// 作業中のプログラムの名前、右にアイコン、時計、ワークスペースの番号)。ai のアイコンを押すと aiwm panel (lib/about.rs)
 #[path = "../lib/fb.rs"]
 mod fb;
 #[path = "../lib/drm.rs"]
@@ -30,6 +32,10 @@ mod keys;
 mod glyph;
 #[path = "../lib/text.rs"]
 mod text;
+#[path = "../lib/panel.rs"]
+mod panel;
+#[path = "../lib/about.rs"]
+mod about;
 #[path = "../lib/wl.rs"]
 mod wl;
 
@@ -41,14 +47,39 @@ use std::process::exit;
 use std::rc::{Rc, Weak};
 use wl::{Arg, Conn, Msg};
 
-const BORDER: i32 = 2;
-const GAP: i32 = 4;
+/// 窓のまわりの線の太さと色、窓どうしの余白、角の丸み
+const BORDER: i32 = 1;
+const LINE: u32 = 0x3a4152;
+const GAP: i32 = 8;
+const RADIUS: i32 = 10;
+/// 題の帯: 高さ、色 (作業中の窓、ほかの窓)、濃さ
+const TITLE_H: i32 = 30;
+const TITLE_FONT: f32 = 13.0;
+const TITLE_BG: (u32, u32) = (0x222838, 0x171b26);
+const TITLE_A: u32 = 244;
+/// 閉じるボタン: 半径、帯の右の端からまんなかまで、色 (作業中の窓、ほかの窓)、印の色
+const CLOSE_R: i32 = 7;
+const CLOSE_X: i32 = 18;
+const CLOSE: (u32, u32) = (0xff5f57, 0x4a5164);
+const CLOSE_MARK: u32 = 0x5c0d09;
+/// 浮いた窓の影: 届くところ、下へのずれ、濃さ (作業中の窓、ほかの窓)
+const SHADOW: i32 = 32;
+const SHADOW_Y: i32 = 10;
+const SHADOW_A: (f32, f32) = (120.0, 70.0);
 const FOCUS: u32 = 0xf5c518;
-const UNFOCUS: u32 = 0x3b3f4c;
 const DESK: u32 = 0x0e1018;
-const BAR_H: i32 = 24;
+const BAR_H: i32 = 28;
 const BAR_BG: u32 = 0x0b0d14;
+/// バーの濃さ (うしろが透ける) と、押したところやいまのワークスペースの、白の濃さ
+const BAR_A: u32 = 165;
+const PILL_A: u32 = 52;
 const BAR_FONT: f32 = 14.0;
+const FG: u32 = 0xf2f4fa;
+const DIM: u32 = 0x98a1b6;
+/// ai のアイコン (aifont) と、その押せる幅
+const AI: &str = "\u{e001}";
+const AI_W: i32 = 40;
+const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
 const ITEMS: [&str; 2] = ["aibt", "aivol"];
 const ITEM_FONT: f32 = 16.0;
@@ -58,14 +89,15 @@ const ITEM_RETRY_MS: u32 = 5000;
 const PANEL_GAP: i32 = 6;
 /// 押してからパネルの窓が来るまで待つ時間 (そのあいだにまた押しても、2 つ目は動かさない)
 const PANEL_WAIT_MS: u32 = 3000;
-const TAB_H: i32 = 22;
 // 浮いた窓: move と resize の 1 回ぶん (書いていないとき)、重なったときにずらす幅、いちばん小さい大きさ
 const STEP: i32 = 10;
 const CASCADE: i32 = 32;
 const SMALLEST: (i32, i32) = (120, 64);
+/// 浮いた窓を端へ動かしても、これだけは画面に残す (帯をつかめるように)
+const KEEP: i32 = 64;
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
-const GLOBALS: [(u32, &str, u32); 15] = [
+const GLOBALS: [(u32, &str, u32); 17] = [
     (1, "wl_compositor", 4),
     (2, "wl_shm", 1),
     (3, "wl_seat", 5),
@@ -85,6 +117,9 @@ const GLOBALS: [(u32, &str, u32); 15] = [
     (PRESENTATION, "wp_presentation", 2),
     (14, "zwp_relative_pointer_manager_v1", 1),
     (15, "zwp_pointer_constraints_v1", 1),
+    // 窓の飾りは aiwm が描く (クライアントは自分の題の帯を描かない)。2 つめは GTK 3 が見るもの
+    (16, "zxdg_decoration_manager_v1", 1),
+    (17, "org_kde_kwin_server_decoration_manager", 1),
 ];
 const DMABUF: u32 = 11;
 const SYNCOBJ: u32 = 12;
@@ -124,6 +159,11 @@ enum Obj {
     ConstraintManager,
     /// zwp_locked_pointer_v1 か zwp_confined_pointer_v1 (中身は Client::constraints)
     Constraint,
+    DecorationManager,
+    /// zxdg_toplevel_decoration_v1 の surface
+    Decoration(u32),
+    KdeDecorationManager,
+    KdeDecoration,
     Seat,
     Keyboard,
     Pointer,
@@ -179,6 +219,10 @@ enum K {
     Relative,
     ConstraintManager,
     Constraint,
+    DecorationManager,
+    Decoration(u32),
+    KdeDecorationManager,
+    KdeDecoration,
     Seat,
     Keyboard,
     Pointer,
@@ -226,6 +270,10 @@ fn kind(o: &Obj) -> K {
         Obj::Relative(_) => K::Relative,
         Obj::ConstraintManager => K::ConstraintManager,
         Obj::Constraint => K::Constraint,
+        Obj::DecorationManager => K::DecorationManager,
+        Obj::Decoration(s) => K::Decoration(*s),
+        Obj::KdeDecorationManager => K::KdeDecorationManager,
+        Obj::KdeDecoration => K::KdeDecoration,
         Obj::Seat => K::Seat,
         Obj::Keyboard => K::Keyboard,
         Obj::Pointer => K::Pointer,
@@ -590,6 +638,29 @@ impl Rect {
     }
 }
 
+/// 窓の場所 (中身) r の、題の帯と線までの外側
+fn outer(r: Rect) -> Rect {
+    Rect { x: r.x - BORDER, y: r.y - TITLE_H - BORDER, w: r.w + 2 * BORDER, h: r.h + TITLE_H + 2 * BORDER }
+}
+
+/// 外側が o の窓の中身の場所
+fn inner(o: Rect) -> Rect {
+    Rect { x: o.x + BORDER, y: o.y + TITLE_H + BORDER, w: (o.w - 2 * BORDER).max(1), h: (o.h - TITLE_H - 2 * BORDER).max(1) }
+}
+
+/// 外側が o の窓の、閉じるボタンの押せるところ
+fn close_rect(o: Rect) -> Rect {
+    Rect { x: o.x + o.w - CLOSE_X - 12, y: o.y + BORDER + TITLE_H / 2 - 12, w: 24, h: 24 }
+}
+
+/// 窓の、ポインタのあるところ
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Body,
+    Title,
+    Close,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Layout {
     /// 横に並べる (sway の splith)
@@ -699,7 +770,7 @@ impl Feed {
     }
 }
 
-/// バーの右のアイコン。CMD bar が 1 行書くたびに、その字をアイコンにする。押すと CMD panel を動かし、app_id が
+/// バーのアイコン。はじめのものは左の端の ai のアイコン (押すと aiwm panel)。あとは右に並ぶもので、CMD bar が 1 行書くたびに、その字をアイコンにする。押すと CMD panel を動かし、app_id が
 /// プログラムの名前の窓を、アイコンのすぐ下に出す (Mac のメニューバーのように)
 struct Item {
     cmd: String,
@@ -707,8 +778,8 @@ struct Item {
     name: String,
     icon: String,
     feed: Feed,
-    /// 次に動かしてみる時刻 (入っていないか、終わったとき)
-    next: u32,
+    /// 次に動かしてみる時刻 (入っていないか、終わったとき)。None なら動かさない (ai のアイコン)
+    next: Option<u32>,
 }
 
 /// 出ているパネルと、そのアイコン (何番目か)
@@ -756,6 +827,11 @@ struct Wm {
     drag: Option<Drag>,
     /// 押しっぱなしでくり返す操作 (浮いた窓の move と resize) の、キーと何番目の bindsym か
     again: Option<(u16, usize)>,
+    /// ポインタが閉じるボタンの上にある窓と、閉じるボタンを押している窓 (その上で離したら閉じる)
+    over: Option<Win>,
+    pressed: Option<Win>,
+    /// app_id → 画面に出すプログラムの名前
+    names: HashMap<String, String>,
     abs_max: (i32, i32),
     config: Config,
     /// 描きなおす行 [y0, y1)
@@ -819,6 +895,10 @@ fn main() {
         println!("aiwm {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if std::env::args().nth(1).is_some_and(|a| a == "panel") {
+        about::run();
+        return;
+    }
     let fb = open_screen().unwrap_or_else(|e| {
         eprintln!("aiwm: /dev/dri/card0, /dev/fb0: {} (sudo modprobe virtio_gpu、窓は AIOS_DISPLAY=1)", e);
         exit(1)
@@ -871,6 +951,9 @@ fn main() {
         float_to: HashMap::new(),
         drag: None,
         again: None,
+        over: None,
+        pressed: None,
+        names: HashMap::new(),
         config,
         dirty: Some((0, 0, w, h)),
         frames: vec![],
@@ -902,14 +985,13 @@ fn main() {
         wm.status_feed.fd = wm.spawn_piped(&cmd);
     }
     if wm.config.bar.is_some() {
+        let me = std::env::current_exe().map_or("aiwm".into(), |p| p.to_string_lossy().into_owned());
+        wm.items = vec![Item { cmd: me, name: about::APP.into(), icon: AI.into(), feed: Feed::default(), next: None }];
         let cmds = wm.config.items.clone().unwrap_or_else(|| ITEMS.map(String::from).to_vec());
-        wm.items = cmds
-            .into_iter()
-            .map(|cmd| {
-                let name = cmd.split_whitespace().next().and_then(|w| w.rsplit('/').next()).unwrap_or_default().to_string();
-                Item { cmd, name, icon: String::new(), feed: Feed::default(), next: wl::now_ms() }
-            })
-            .collect();
+        wm.items.extend(cmds.into_iter().map(|cmd| {
+            let name = cmd.split_whitespace().next().and_then(|w| w.rsplit('/').next()).unwrap_or_default().to_string();
+            Item { cmd, name, icon: String::new(), feed: Feed::default(), next: Some(wl::now_ms()) }
+        }));
     }
     // カーソルを画面の側 (DRM の cursor plane) に出せれば、その絵を渡す (動かしても下の窓を描きなおさない)
     if wm.fb.hw_cursor() {
@@ -1238,7 +1320,7 @@ impl Wm {
             // 描くものがあれば、前の画面から 16ms たったら描く。時計があれば 1 秒ごとに見る
             let idle = if self.config.bar.is_some() && self.status.is_empty() {
                 1000
-            } else if self.items.iter().any(|i| i.feed.fd.is_none()) {
+            } else if self.items.iter().any(|i| i.next.is_some() && i.feed.fd.is_none()) {
                 ITEM_RETRY_MS as i32
             } else {
                 -1
@@ -1451,6 +1533,8 @@ impl Wm {
                     10 => Obj::VkManager,
                     14 => Obj::RelativeManager,
                     15 => Obj::ConstraintManager,
+                    16 => Obj::DecorationManager,
+                    17 => Obj::KdeDecorationManager,
                     DMABUF if offers(name) => Obj::DmabufManager,
                     SYNCOBJ if offers(name) => Obj::SyncManager,
                     PRESENTATION if offers(name) => Obj::Presentation,
@@ -1463,6 +1547,8 @@ impl Wm {
                 let nid = new_obj!(o);
                 c.vers.insert(nid, ver);
                 match name {
+                    // default_mode: Server
+                    17 => c.conn.send(nid, 0, &[Arg::U(2)]),
                     2 => {
                         c.conn.send(nid, 0, &[Arg::U(0)]);
                         c.conn.send(nid, 0, &[Arg::U(1)]);
@@ -1852,6 +1938,26 @@ impl Wm {
                 }
             }
             (K::RelativeManager | K::Relative | K::ConstraintManager | K::Constraint, _) => {}
+            // 飾りは、何をたのまれても server_side (2)。xdg のほうは xdg_surface.configure といっしょに
+            (K::DecorationManager | K::Decoration(_), 0) | (K::KdeDecoration, 0) => self.destroy(cid, m.id),
+            (K::DecorationManager, _) => {
+                let (nid, top) = (m.uint(), m.uint());
+                let Some(Obj::Toplevel(sid)) = c.objs.get(&top) else { return };
+                c.objs.insert(nid, Obj::Decoration(*sid));
+                c.conn.send(nid, 0, &[Arg::U(2)]);
+            }
+            (K::Decoration(sid), _) => {
+                c.conn.send(m.id, 0, &[Arg::U(2)]);
+                if let Some(s) = c.surfaces.get_mut(&sid).filter(|s| s.sent.is_some()) {
+                    s.sent = None;
+                    resend = true;
+                }
+            }
+            (K::KdeDecorationManager, _) => {
+                let nid = new_obj!(Obj::KdeDecoration);
+                c.conn.send(nid, 0, &[Arg::U(2)]);
+            }
+            (K::KdeDecoration, _) => c.conn.send(m.id, 0, &[Arg::U(2)]),
             (K::Output, 0) => self.destroy(cid, m.id),
             (K::Output, _) => {}
             (K::WmBase, 0) => self.destroy(cid, m.id),
@@ -1924,8 +2030,9 @@ impl Wm {
             }
             (K::Toplevel(sid), 2) => {
                 let t = m.string();
-                if let Some(s) = c.surfaces.get_mut(&sid) {
+                if let Some(s) = c.surfaces.get_mut(&sid).filter(|s| s.title != t) {
                     s.title = t;
+                    self.mark_titles();
                 }
             }
             (K::Toplevel(sid), 3) => {
@@ -2564,8 +2671,9 @@ impl Wm {
         let parent = s.parent_top.and_then(|p| self.rect_of(Win { client: w.client, surface: p }));
         let a = parent.unwrap_or_else(|| self.area());
         let (fw, fh) = self.float_size(w);
+        let top = self.float_top();
         let mut x = (a.x + (a.w - fw) / 2).clamp(0, (self.width() - fw).max(0));
-        let mut y = (a.y + (a.h - fh) / 2).clamp(self.bar_h(), (self.height() - fh).max(self.bar_h()));
+        let mut y = (a.y + (a.h - fh + TITLE_H) / 2).clamp(top, (self.height() - fh).max(top));
         // 同じところにもう浮いた窓があれば、ずらして重ねる
         let others: Vec<(i32, i32)> = self.spaces.values().filter(|s| s.floats.contains(&w)).flat_map(|s| &s.floats).filter(|o| **o != w).filter_map(|o| self.float_at.get(&(o.client, o.surface)).copied()).collect();
         while others.contains(&(x, y)) && x + CASCADE < self.width() - SMALLEST.0 && y + CASCADE < self.height() - SMALLEST.1 {
@@ -2574,10 +2682,16 @@ impl Wm {
         self.float_at.insert((w.client, w.surface), (x, y));
     }
 
+    /// 浮いた窓の中身の、いちばん上 (題の帯がバーに隠れないところ)
+    fn float_top(&self) -> i32 {
+        let top = self.config.bar.as_ref().is_some_and(|b| b.0);
+        if top { self.bar_h() + TITLE_H + BORDER } else { TITLE_H + BORDER }
+    }
+
     /// 浮いた窓を (x, y) へ。つかめるところが画面に残るように
     fn float_move(&mut self, w: Win, x: i32, y: i32) {
         let (fw, _) = self.float_size(w);
-        let at = (x.clamp(32 - fw, self.width() - 32), y.clamp(self.bar_h(), self.height() - 32));
+        let at = (x.clamp(KEEP - fw, self.width() - KEEP), y.clamp(self.float_top(), self.height() - BORDER));
         self.float_at.insert((w.client, w.surface), at);
         self.mark_all();
     }
@@ -2585,7 +2699,7 @@ impl Wm {
     /// 浮いた窓の大きさを変えてもらう (窓の決めた最小と最大のあいだで、画面まで)
     fn float_resize(&mut self, w: Win, width: i32, height: i32) {
         let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return };
-        let a = self.area();
+        let a = inner(self.area());
         let fit = |n: i32, small: i32, min: i32, max: i32, all: i32| {
             let top = if max > 0 { max.min(all) } else { all };
             n.clamp(small.max(min).min(top), top)
@@ -2811,7 +2925,7 @@ impl Wm {
         Rect { x: GAP, y: if top { bh } else { 0 } + GAP, w: sw - 2 * GAP, h: sh - bh - 2 * GAP }
     }
 
-    /// ワークスペース ws の窓 w (枠の内側) の場所。タブで隠れている窓も大きさは返す
+    /// ワークスペース ws の窓 w (題の帯と線の内側) の場所。タブで隠れている窓も大きさは返す
     fn tile_rect(&self, ws: &Ws, w: Win) -> Option<Rect> {
         let i = ws.wins.iter().position(|x| *x == w)? as i32;
         if ws.fullscreen == Some(w) {
@@ -2830,9 +2944,9 @@ impl Wm {
                 let y1 = a.y + (a.h + GAP) * (i + 1) / n - GAP;
                 Rect { x: a.x, y: y0, w: a.w, h: y1 - y0 }
             }
-            Layout::Tabbed => Rect { x: a.x, y: a.y + TAB_H, w: a.w, h: a.h - TAB_H },
+            Layout::Tabbed => a,
         };
-        Some(Rect { x: outer.x + BORDER, y: outer.y + BORDER, w: (outer.w - 2 * BORDER).max(1), h: (outer.h - 2 * BORDER).max(1) })
+        Some(inner(outer))
     }
 
     /// 今見えている窓の場所 (ほかのワークスペースや、タブ・全画面で隠れているものは None)
@@ -2908,7 +3022,7 @@ impl Wm {
             todo.push((p.win, Rect { x: 0, y: 0, w: 0, h: 0 }, self.focus == Some(p.win), false, Layout::SplitH));
         }
         // 浮いた窓: 大きさは窓にまかせる (0x0)。ただし窓を並べるところより大きければ、そこまでにしてもらう
-        let a = self.area();
+        let a = inner(self.area());
         for ws in self.spaces.values() {
             for &w in &ws.floats {
                 if ws.fullscreen == Some(w) {
@@ -3375,16 +3489,41 @@ impl Wm {
             .or_else(|| others().next())
     }
 
+    /// (x, y) にある窓の中身と、その場所
     fn win_at(&self, x: i32, y: i32) -> Option<(Win, Rect)> {
+        self.part_at(x, y).filter(|p| p.2 == Part::Body).map(|(w, r, _)| (w, r))
+    }
+
+    /// (x, y) にある窓と、その中身の場所と、窓のどこか。タブの並んだ帯では、そのタブの窓
+    fn part_at(&self, x: i32, y: i32) -> Option<(Win, Rect, Part)> {
         // 壁紙の窓は、中に入っているときだけ
         if let Some(&w) = self.walls.last().filter(|_| self.inside) {
-            return self.rect_of(w).filter(|r| r.contains(x, y)).map(|r| (w, r));
+            return self.rect_of(w).filter(|r| r.contains(x, y)).map(|r| (w, r, Part::Body));
         }
         if let Some((w, r)) = self.panel.and_then(|p| Some((p.win, self.rect_of(p.win)?))).filter(|(_, r)| r.contains(x, y)) {
-            return Some((w, r));
+            return Some((w, r, Part::Body));
         }
         let ws = self.spaces.get(&self.cur)?;
-        ws.floats.iter().rev().chain(ws.wins.iter()).find_map(|w| self.rect_of(*w).filter(|r| r.contains(x, y)).map(|r| (*w, r)))
+        ws.floats.iter().rev().chain(ws.wins.iter()).find_map(|&w| {
+            let r = self.rect_of(w)?;
+            if r.contains(x, y) {
+                return Some((w, r, Part::Body));
+            }
+            let o = outer(r);
+            if !self.framed(w) || !o.contains(x, y) {
+                return None;
+            }
+            if close_rect(o).contains(x, y) {
+                return Some((w, r, Part::Close));
+            }
+            let tab = self.tab_rects(w, o).into_iter().find(|(_, t)| t.contains(x, y)).map_or(w, |(t, _)| t);
+            Some((tab, r, Part::Title))
+        })
+    }
+
+    /// 題の帯と枠のある窓か (並んでいるか浮いていて、全画面でないもの)
+    fn framed(&self, w: Win) -> bool {
+        self.spaces.get(&self.cur).is_some_and(|ws| ws.fullscreen != Some(w) && (ws.wins.contains(&w) || ws.floats.contains(&w)))
     }
 
     fn pointer_moved(&mut self, old: (i32, i32)) {
@@ -3406,6 +3545,15 @@ impl Wm {
                 _ => self.float_move(d.win, x, y),
             }
             return;
+        }
+        let over = self.part_at(self.ptr.0, self.ptr.1).filter(|p| p.2 == Part::Close).map(|p| p.0);
+        if over != self.over {
+            for w in [over, self.over].into_iter().flatten() {
+                if let Some(r) = self.rect_of(w) {
+                    self.mark_rect(close_rect(outer(r)));
+                }
+            }
+            self.over = over;
         }
         let hit = self.target_at(self.ptr.0, self.ptr.1);
         let now = hit.map(|(w, _)| w);
@@ -3470,8 +3618,15 @@ impl Wm {
         if self.drag.is_some() {
             if value == 0 {
                 self.drag = None;
+                self.eaten.retain(|&k| k != code);
+                self.pointer_moved(self.ptr);
             }
             return;
+        }
+        if value == 0 && code == keys::BTN_LEFT
+            && let Some(w) = self.pressed.take().filter(|w| self.over == Some(*w))
+        {
+            self.ask_close(w);
         }
         let fm = self.config.float_mod;
         if value == 1 && matches!(code, keys::BTN_LEFT | keys::BTN_RIGHT) && fm != 0 && self.mods.mask().0 & fm == fm {
@@ -3485,7 +3640,7 @@ impl Wm {
             }
         }
         // aiwm が使った押しは、離したのも窓へは送らない
-        if value == 1 && self.press() {
+        if value == 1 && self.press(code) {
             self.eaten.push(code);
             return;
         }
@@ -3507,8 +3662,8 @@ impl Wm {
         }
     }
 
-    /// ボタンを押した。aiwm が使ったら true (バー、タブ、開いているものを閉じる)。窓なら作業中にして false
-    fn press(&mut self) -> bool {
+    /// ボタンを押した。aiwm が使ったら true (バー、題の帯、開いているものを閉じる)。窓の中なら作業中にして false
+    fn press(&mut self, code: u16) -> bool {
         let (x, y) = self.ptr;
         // popup の外を押した: popup を閉じてもらい、この押したのは使わない (メニューの外のクリック)
         if !self.popups.is_empty() && !self.target_at(x, y).is_some_and(|(w, _)| self.popups.contains(&w)) {
@@ -3534,14 +3689,19 @@ impl Wm {
             self.switch_to(n);
             return true;
         }
-        if let Some(w) = self.tab_hit(x, y) {
-            self.set_focus(Some(w));
-            return true;
+        let Some((w, r, part)) = self.part_at(x, y) else { return false };
+        match part {
+            Part::Body => {}
+            Part::Close if code == keys::BTN_LEFT => {
+                self.pressed = Some(w);
+                return true;
+            }
+            // 浮いた窓は、帯をつかんで動かす
+            Part::Title if code == keys::BTN_LEFT && self.is_loose(w) => self.drag = Some(Drag { win: w, dx: r.x - x, dy: r.y - y, size: false }),
+            _ => {}
         }
-        if let Some((w, _)) = self.win_at(x, y) {
-            self.set_focus(Some(w));
-        }
-        false
+        self.set_focus(Some(w));
+        part != Part::Body
     }
 
     // ---- 描く ----
@@ -3705,11 +3865,6 @@ impl Wm {
         let bg = self.config.bg;
         // 変わった四角の外は描かない (文字やカーソルの blend も、fill_rect も、窓の絵も)
         self.fb.clip = (x0, y0, x1, y1);
-        // 窓の絵を切る四角を、変わった四角の横の範囲にも狭める
-        let cut = |c: Rect| {
-            let (a, b) = (c.x.max(x0), (c.x + c.w).min(x1));
-            Rect { x: a, y: c.y, w: b - a, h: c.h }
-        };
         {
             let px = self.fb.pixels();
             for y in y0..y1 {
@@ -3724,50 +3879,16 @@ impl Wm {
             let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
             draw_tree(px, stride, c, w.surface, -gx, -gy, clip, hole(w.client), 0);
         }
-        let (wins, layout, full) = match self.spaces.get(&self.cur) {
-            Some(ws) if !self.inside => (ws.wins.clone(), ws.layout, ws.fullscreen),
-            _ => (vec![], Layout::SplitH, None),
+        // 並んだ窓と、その上に浮いた窓 (下から)
+        let (wins, full) = match self.spaces.get(&self.cur) {
+            Some(ws) if !self.inside => (ws.wins.iter().chain(&ws.floats).copied().collect(), ws.fullscreen),
+            _ => (vec![], None),
         };
-        if wins.is_empty() && wall.is_none() && self.spaces.get(&self.cur).is_none_or(|ws| ws.floats.is_empty()) {
+        if wins.is_empty() && wall.is_none() {
             self.draw_hint(y0, y1);
         }
-        if layout == Layout::Tabbed && full.is_none() && !wins.is_empty() {
-            self.draw_tabs(&wins, y0, y1);
-        }
         for w in wins {
-            let Some(r) = self.rect_of(w) else { continue };
-            if full != Some(w) {
-                self.draw_frame(w, r, y0, y1);
-            }
-            self.fill_back(w, r, y0, y1);
-            let Some(c) = self.clients.get(&w.client) else { continue };
-            let Some(s) = c.surfaces.get(&w.surface) else { continue };
-            // 絵のうち窓として見せるところ (set_window_geometry があれば、影などを除いた部分)。
-            // 子の窓もまとめて、その外は切る
-            let (iw, ih) = (s.iw as i32, s.ih as i32);
-            let (gx, gy, gw, gh) = match s.geometry {
-                Some((x, y, w, h)) => (x, y, w, h),
-                None => (0, 0, iw, ih),
-            };
-            let clip = cut(Rect { x: r.x, y: r.y.max(y0), w: r.w.min(gw), h: (r.y + r.h.min(gh)).min(y1) - r.y.max(y0) });
-            let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
-            draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, hole(w.client), 0);
-        }
-        // 浮いた窓 (下から)。枠をつけて、窓の形で切る
-        let floats = self.spaces.get(&self.cur).map_or(vec![], |ws| ws.floats.clone());
-        for w in floats {
-            let Some(r) = self.rect_of(w) else { continue };
-            self.draw_frame(w, r, y0, y1);
-            self.fill_back(w, r, y0, y1);
-            let Some(c) = self.clients.get(&w.client) else { continue };
-            let (gx, gy) = self.geom_off(w);
-            let top = r.y.max(y0).max(0);
-            let clip = cut(Rect { x: r.x.max(0), y: top, w: (r.x + r.w).min(x1) - r.x.max(0), h: (r.y + r.h).min(y1) - top });
-            if clip.w <= 0 || clip.h <= 0 {
-                continue;
-            }
-            let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
-            draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, hole(w.client), 0);
+            self.draw_window(w, hole(w.client));
         }
         if full.is_none() {
             self.draw_bar(y0, y1);
@@ -3804,18 +3925,170 @@ impl Wm {
         Some((x0, y0, x1, y1))
     }
 
-    /// 窓 w (場所 r) のまわりの枠。中は塗らない (透ける窓のうしろが見えるように)
-    fn draw_frame(&mut self, w: Win, r: Rect, y0: i32, y1: i32) {
-        let color = if self.focus == Some(w) { FOCUS } else { UNFOCUS };
-        let (x, wide) = (r.x - BORDER, r.w + 2 * BORDER);
-        for side in [
-            Rect { x, y: r.y - BORDER, w: wide, h: BORDER },
-            Rect { x, y: r.y + r.h, w: wide, h: BORDER },
-            Rect { x, y: r.y, w: BORDER, h: r.h },
-            Rect { x: r.x + r.w, y: r.y, w: BORDER, h: r.h },
-        ] {
-            self.fill_rect(side, color, y0, y1);
+    /// 窓 w を描く: 影、題の帯、中身、まわりの線。四すみは、先にとっておいた下の絵とまぜて丸くする
+    fn draw_window(&mut self, w: Win, hole: Option<u32>) {
+        let Some(r) = self.rect_of(w) else { return };
+        let (framed, float) = (self.framed(w), self.is_float(w));
+        let (o, reach) = (if framed { outer(r) } else { r }, if framed && float { SHADOW + SHADOW_Y } else { 0 });
+        let dirty = self.fb_clip();
+        let all = dirty.and(Rect { x: o.x - reach, y: o.y - reach, w: o.w + 2 * reach, h: o.h + 2 * reach });
+        if all.w <= 0 || all.h <= 0 {
+            return;
         }
+        let on = self.front() == Some(w);
+        if framed && float {
+            self.draw_shadow(o, if on { SHADOW_A.0 } else { SHADOW_A.1 });
+        }
+        let under = framed.then(|| self.corners(o));
+        if framed {
+            self.draw_title(w, o, on);
+            for side in [
+                Rect { x: o.x, y: o.y, w: o.w, h: BORDER },
+                Rect { x: o.x, y: o.y + o.h - BORDER, w: o.w, h: BORDER },
+                Rect { x: o.x, y: o.y, w: BORDER, h: o.h },
+                Rect { x: o.x + o.w - BORDER, y: o.y, w: BORDER, h: o.h },
+            ] {
+                self.fill_rect(side, LINE, dirty.y, dirty.y + dirty.h);
+            }
+        }
+        self.fill_back(w, r, dirty.y, dirty.y + dirty.h);
+        if let Some(c) = self.clients.get(&w.client) {
+            // 窓として見せるところ (set_window_geometry があれば、影などを除いた部分) だけ。子の窓もまとめて、その外は切る
+            let ((gx, gy), (gw, gh)) = (self.geom_off(w), self.float_size(w));
+            let clip = dirty.and(Rect { x: r.x, y: r.y, w: r.w.min(gw), h: r.h.min(gh) });
+            let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
+            draw_tree(px, self.fb.stride, c, w.surface, r.x - gx, r.y - gy, clip, hole, 0);
+        }
+        if let Some(under) = under {
+            self.round_off(o, &under);
+        }
+    }
+
+    /// いま描いているところ (変わった四角)
+    fn fb_clip(&self) -> Rect {
+        let (x0, y0, x1, y1) = self.fb.clip;
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    }
+
+    /// 外側が o の窓の影。窓のうしろには描かない (透ける窓に見えてしまう)。四すみでは、円の外だけに
+    fn draw_shadow(&mut self, o: Rect, deep: f32) {
+        let c = self.fb_clip().and(Rect { x: o.x - SHADOW, y: o.y - SHADOW + SHADOW_Y, w: o.w + 2 * SHADOW, h: o.h + 2 * SHADOW });
+        // 窓の形 (角の円の中心でできた四角) までの遠さ
+        let far = |v: i32, at: i32, n: i32| (at + RADIUS - v).max(v + 1 - (at + n - RADIUS)).max(0) as f32;
+        for y in c.y..c.y + c.h {
+            let dy = far(y, o.y + SHADOW_Y, o.h);
+            let hidden = y >= o.y && y < o.y + o.h;
+            let edge = hidden && (y < o.y + RADIUS || y >= o.y + o.h - RADIUS);
+            let (a, b) = if edge { (o.x + RADIUS, o.x + o.w - RADIUS) } else { (o.x, o.x + o.w) };
+            let mut x = c.x;
+            while x < c.x + c.w {
+                if hidden && x >= a && x < b {
+                    x = b;
+                    continue;
+                }
+                let t = (1.0 - (far(x, o.x, o.w).hypot(dy) - RADIUS as f32).max(0.0) / SHADOW as f32).max(0.0);
+                let out = if edge { (far(x, o.x, o.w).hypot(far(y, o.y, o.h)) - RADIUS as f32 + 0.5).clamp(0.0, 1.0) } else { 1.0 };
+                self.fb.blend(x, y, 0, (deep * t * t * out) as u32);
+                x += 1;
+            }
+        }
+    }
+
+    /// 外側が o の窓の、四すみの升目 (RADIUS x RADIUS) の点を順に: (場所, かどからの横、縦)
+    fn corner_points(&self, o: Rect) -> Vec<((i32, i32), (i32, i32))> {
+        let mut out = Vec::with_capacity((4 * RADIUS * RADIUS) as usize);
+        for j in 0..RADIUS {
+            for i in 0..RADIUS {
+                for (x, y) in [(o.x + i, o.y + j), (o.x + o.w - 1 - i, o.y + j), (o.x + i, o.y + o.h - 1 - j), (o.x + o.w - 1 - i, o.y + o.h - 1 - j)] {
+                    out.push(((x, y), (i, j)));
+                }
+            }
+        }
+        out
+    }
+
+    /// 四すみの、いまの絵
+    fn corners(&mut self, o: Rect) -> Vec<u32> {
+        let (c, stride) = (self.fb_clip(), self.fb.stride);
+        let points = self.corner_points(o);
+        let px = self.fb.pixels();
+        points.into_iter().map(|((x, y), _)| if c.contains(x, y) { px[y as usize * stride + x as usize] } else { 0 }).collect()
+    }
+
+    /// 四すみを丸く: 円の外は、とっておいた絵 under にもどし、円のふちには線を
+    fn round_off(&mut self, o: Rect, under: &[u32]) {
+        let (c, stride) = (self.fb_clip(), self.fb.stride);
+        let points = self.corner_points(o);
+        let px = self.fb.pixels();
+        let mix = |a: u32, b: u32, t: f32| {
+            let ch = |sh: u32| (((a >> sh & 255) as f32 * (1.0 - t) + (b >> sh & 255) as f32 * t).round() as u32) << sh;
+            ch(24) | ch(16) | ch(8) | ch(0)
+        };
+        for (((x, y), (i, j)), &old) in points.into_iter().zip(under) {
+            let d = (RADIUS as f32 - i as f32 - 0.5).hypot(RADIUS as f32 - j as f32 - 0.5);
+            if d <= RADIUS as f32 - 1.5 || !c.contains(x, y) {
+                continue;
+            }
+            let p = &mut px[y as usize * stride + x as usize];
+            let line = mix(*p, LINE | OPAQUE, (d - (RADIUS as f32 - 1.5)).clamp(0.0, 1.0));
+            *p = mix(line, old, (d - (RADIUS as f32 - 0.5)).clamp(0.0, 1.0));
+        }
+    }
+
+    /// 題の帯: 名前と、右に閉じるボタン。タブ (layout tabbed) なら、窓の数に分けて
+    fn draw_title(&mut self, w: Win, o: Rect, on: bool) {
+        let band = Rect { x: o.x, y: o.y, w: o.w, h: BORDER + TITLE_H };
+        let c = self.fb_clip().and(band);
+        if c.w <= 0 || c.h <= 0 {
+            return;
+        }
+        let tabs = self.tab_rects(w, o);
+        self.glass(band, if on && tabs.is_empty() { TITLE_BG.0 } else { TITLE_BG.1 }, TITLE_A);
+        let Some(t) = self.text.take() else { return };
+        let room = CLOSE_X + CLOSE_R + 10;
+        let base = o.y + BORDER + TITLE_H / 2 + 5;
+        let many = tabs.len() > 1;
+        for (w, r) in if many { tabs } else { vec![(w, band)] } {
+            let here = on && self.front() == Some(w);
+            if many && self.rect_of(w).is_some() {
+                self.glass(r, if here { TITLE_BG.0 + 0x0a0c10 } else { TITLE_BG.0 }, 255);
+            }
+            let side = if many { 8 } else { room };
+            let title = t.fit(&self.title_of(w), r.w - 2 * side, TITLE_FONT);
+            let x = r.x + (r.w - t.width(&title, TITLE_FONT)) / 2;
+            t.draw(&mut self.fb, &title, x, base, TITLE_FONT, if here { FG } else { DIM });
+        }
+        let (over, b) = (self.over == Some(w), close_rect(o));
+        let (cx, cy) = (b.x + b.w / 2, b.y + b.h / 2);
+        let d = 2 * CLOSE_R;
+        text::round(&mut self.fb, (cx - CLOSE_R, cy - CLOSE_R, d, d), CLOSE_R, if on || over { CLOSE.0 } else { CLOSE.1 }, 255);
+        if over {
+            // × の印: 2 本のななめの線
+            for y in -CLOSE_R..CLOSE_R {
+                for x in -CLOSE_R..CLOSE_R {
+                    let (u, v) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let near = ((u - v).abs().min((u + v).abs())) * std::f32::consts::FRAC_1_SQRT_2;
+                    let a = (1.2 - near).clamp(0.0, 1.0) * (3.9 - u.abs().max(v.abs())).clamp(0.0, 1.0);
+                    self.fb.blend(cx + x, cy + y, CLOSE_MARK, (a * 255.0) as u32);
+                }
+            }
+        }
+        self.text = Some(t);
+    }
+
+    /// 四角を、うしろの透ける濃さ a で塗る
+    fn glass(&mut self, r: Rect, rgb: u32, a: u32) {
+        let c = self.fb_clip().and(r);
+        for y in c.y..c.y + c.h {
+            for x in c.x..c.x + c.w {
+                self.fb.blend(x, y, rgb, a);
+            }
+        }
+    }
+
+    /// 作業中の窓 (パネルを出しているあいだは、その前の窓)
+    fn front(&self) -> Option<Win> {
+        self.focus.filter(|f| !self.is_panel(*f)).or_else(|| self.spaces.get(&self.cur).and_then(|ws| ws.focus))
     }
 
     /// 窓 w の場所 r を、絵を描く前に塗る (絵がまだないか、場所より小さいときに見えるところ)。透ける絵 (ARGB) の窓は
@@ -3833,7 +4106,15 @@ impl Wm {
     }
 
     fn title_of(&self, w: Win) -> String {
-        self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)).map(|s| s.title.clone()).unwrap_or_default()
+        let s = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface));
+        s.map(|s| if s.title.is_empty() { s.app_id.clone() } else { s.title.clone() }).unwrap_or_default()
+    }
+
+    /// バーに出す名前: 作業中の窓のプログラムの名前 (なければ aios)
+    fn app_name(&mut self) -> String {
+        let id = self.front().and_then(|w| Some(self.clients.get(&w.client)?.surfaces.get(&w.surface)?.app_id.clone())).filter(|a| !a.is_empty());
+        let Some(id) = id else { return "aios".into() };
+        self.names.entry(id).or_insert_with_key(|id| program_name(id)).clone()
     }
 
     /// バーの場所
@@ -3843,31 +4124,34 @@ impl Wm {
         Some(Rect { x: 0, y, w: self.width(), h: BAR_H })
     }
 
-    /// バーのワークスペースの札: (番号, 場所)
+    /// バーのワークスペースの札: (番号, 場所)。右の端に、小さいものから
     fn bar_labels(&self) -> Vec<(u32, Rect)> {
         let (Some(b), Some(t)) = (self.bar_rect(), self.text.as_ref()) else { return vec![] };
-        let mut x = 0;
+        let mut x = b.w - 6;
         let mut out = vec![];
-        for &n in self.spaces.keys() {
+        for &n in self.spaces.keys().rev() {
             let w = t.width(&n.to_string(), BAR_FONT) + 16;
+            x -= w;
             out.push((n, Rect { x, y: b.y, w, h: b.h }));
-            x += w + 1;
         }
+        out.reverse();
         out
     }
 
-    /// バーの右の、時計 (か status_command の行) の字と、その左の端
+    /// バーの右の、時計 (か status_command の行) の字と、その左の端 (ワークスペースの札の左)
     fn bar_right(&self) -> (&str, i32) {
         let right = if self.status.is_empty() { &self.clock } else { &self.status };
-        (right, self.width() - self.text.as_ref().map_or(0, |t| t.width(right, BAR_FONT)) - 10)
+        let end = self.bar_labels().first().map_or(self.width(), |(_, r)| r.x);
+        (right, end - self.text.as_ref().map_or(0, |t| t.width(right, BAR_FONT)) - 10)
     }
 
-    /// バーの右のアイコン: (何番目か, 場所)。時計の左に、書いた順で
+    /// バーのアイコン: (何番目か, 場所)。ai のアイコンは左の端、ほかは時計の左に、書いた順で
     fn item_rects(&self) -> Vec<(usize, Rect)> {
         let Some(b) = self.bar_rect().filter(|_| !self.full()) else { return vec![] };
-        let shown: Vec<usize> = (0..self.items.len()).filter(|&i| !self.items[i].icon.is_empty()).collect();
+        let shown: Vec<usize> = (1..self.items.len()).filter(|&i| !self.items[i].icon.is_empty()).collect();
         let x0 = self.bar_right().1 - 6 - ITEM_W * shown.len() as i32;
-        shown.into_iter().enumerate().map(|(k, i)| (i, Rect { x: x0 + ITEM_W * k as i32, y: b.y, w: ITEM_W, h: b.h })).collect()
+        let right = shown.into_iter().enumerate().map(|(k, i)| (i, Rect { x: x0 + ITEM_W * k as i32, y: b.y, w: ITEM_W, h: b.h }));
+        std::iter::once((0, Rect { x: 0, y: b.y, w: AI_W, h: b.h })).chain(right).collect()
     }
 
     /// 全画面の窓があって、バーが隠れている
@@ -3887,66 +4171,42 @@ impl Wm {
         if b.y >= y1 || b.y + b.h <= y0 {
             return;
         }
-        self.fill_rect(b, BAR_BG, y0, y1);
+        self.glass(b, BAR_BG, BAR_A);
+        let name = self.app_name();
         let labels = self.bar_labels();
         let items = self.item_rects();
         let (right, rx) = self.bar_right();
         let right = right.to_string();
         let Some(t) = self.text.take() else { return };
-        let base = b.y + BAR_H - 7;
-        for (n, r) in &labels {
-            let cur = *n == self.cur;
-            self.fill_rect(*r, if cur { FOCUS } else { 0x262a36 }, y0, y1);
-            t.draw(&mut self.fb, &n.to_string(), r.x + 8, base, BAR_FONT, if cur { 0x101218 } else { 0xc8d0e0 });
-        }
-        let left = labels.last().map_or(0, |(_, r)| r.x + r.w) + 12;
-        // 真ん中: 作業中の窓の名前
-        let front = self.focus.filter(|f| !self.is_panel(*f)).or_else(|| self.spaces.get(&self.cur).and_then(|ws| ws.focus));
-        if let Some(f) = front {
-            let title = self.title_of(f);
-            t.draw(&mut self.fb, &title, left, base, BAR_FONT, 0xc8d0e0);
-        }
-        // 右: アイコン (パネルを出しているものは明るく) と、status_command の行か時計
+        let base = b.y + b.h / 2 + 5;
+        // 押しているアイコンと、いまのワークスペースの地
+        let pill = |fb: &mut fb::Fb, r: Rect| text::round(fb, (r.x + 1, r.y + 3, r.w - 2, r.h - 6), 6, 0xffffff, PILL_A);
         for (i, r) in items {
-            let on = self.panel.is_some_and(|p| p.item == i);
-            if on {
-                self.fill_rect(r, 0x262a36, y0, y1);
+            if self.panel.is_some_and(|p| p.item == i) {
+                pill(&mut self.fb, Rect { x: r.x + if i == 0 { 4 } else { 0 }, w: r.w - if i == 0 { 8 } else { 0 }, ..r });
             }
-            t.icon(&mut self.fb, &self.items[i].icon, r.x + r.w / 2, r.y + r.h / 2, ITEM_FONT, if on { 0xffffff } else { 0xc8d0e0 });
+            t.icon(&mut self.fb, &self.items[i].icon, r.x + r.w / 2, r.y + r.h / 2, if i == 0 { AI_FONT } else { ITEM_FONT }, FG);
         }
-        t.draw(&mut self.fb, &right, rx, base, BAR_FONT, 0xc8d0e0);
+        // プログラムの名前は太く (少しずらして 2 度)
+        t.draw(&mut self.fb, &name, AI_W, base, BAR_FONT, FG);
+        t.draw(&mut self.fb, &name, AI_W, base, BAR_FONT, FG);
+        for (n, r) in labels {
+            let cur = n == self.cur;
+            if cur {
+                pill(&mut self.fb, r);
+            }
+            t.draw(&mut self.fb, &n.to_string(), r.x + 8, base, BAR_FONT, if cur { FG } else { DIM });
+        }
+        t.draw(&mut self.fb, &right, rx, base, BAR_FONT, FG);
         self.text = Some(t);
     }
 
-    /// タブの並び (Tabbed のとき、窓の上)
-    fn tab_rects(&self, wins: &[Win]) -> Vec<(Win, Rect)> {
-        let a = self.area();
-        let n = wins.len().max(1) as i32;
-        wins.iter().enumerate().map(|(i, w)| {
-            let x0 = a.x + a.w * i as i32 / n;
-            let x1 = a.x + a.w * (i as i32 + 1) / n;
-            (*w, Rect { x: x0, y: a.y, w: x1 - x0 - 1, h: TAB_H - 1 })
-        }).collect()
-    }
-
-    fn tab_hit(&self, x: i32, y: i32) -> Option<Win> {
-        let ws = self.spaces.get(&self.cur)?;
-        if ws.layout != Layout::Tabbed || ws.fullscreen.is_some() || self.inside {
-            return None;
-        }
-        self.tab_rects(&ws.wins).into_iter().find(|(_, r)| r.contains(x, y)).map(|(w, _)| w)
-    }
-
-    fn draw_tabs(&mut self, wins: &[Win], y0: i32, y1: i32) {
-        let tabs = self.tab_rects(wins);
-        let Some(t) = self.text.take() else { return };
-        for (w, r) in tabs {
-            let on = self.focus == Some(w);
-            self.fill_rect(r, if on { FOCUS } else { 0x262a36 }, y0, y1);
-            let title = self.title_of(w);
-            t.draw(&mut self.fb, &title, r.x + 8, r.y + TAB_H - 7, BAR_FONT, if on { 0x101218 } else { 0xc8d0e0 });
-        }
-        self.text = Some(t);
+    /// タブ (layout tabbed で、窓が 2 つ以上のとき): 窓 w の題の帯 (外側が o) を、閉じるボタンの左で分けたもの
+    fn tab_rects(&self, w: Win, o: Rect) -> Vec<(Win, Rect)> {
+        let Some(ws) = self.spaces.get(&self.cur).filter(|ws| ws.layout == Layout::Tabbed && ws.wins.len() > 1 && ws.wins.contains(&w)) else { return vec![] };
+        let (n, wide) = (ws.wins.len() as i32, o.w - CLOSE_X - CLOSE_R - 10);
+        let at = |i: i32| o.x + wide * i / n;
+        ws.wins.iter().zip(0..).map(|(w, i)| (*w, Rect { x: at(i), y: o.y, w: at(i + 1) - at(i) - 1, h: BORDER + TITLE_H })).collect()
     }
 
     /// 時計をすすめる (変わったらバーを描きなおす)
@@ -3975,6 +4235,17 @@ impl Wm {
         Some(fd)
     }
 
+    /// 題の帯とバーの名前を描きなおす
+    fn mark_titles(&mut self) {
+        let ws = self.spaces.get(&self.cur);
+        for w in ws.into_iter().flat_map(|ws| ws.wins.iter().chain(&ws.floats)).copied().collect::<Vec<_>>() {
+            if let Some(o) = self.rect_of(w).map(outer) {
+                self.mark_rect(Rect { h: BORDER + TITLE_H, ..o });
+            }
+        }
+        self.mark_bar();
+    }
+
     fn mark_bar(&mut self) {
         if let Some(b) = self.bar_rect() {
             self.mark(b.y, b.y + b.h);
@@ -3995,12 +4266,12 @@ impl Wm {
         let now = wl::now_ms();
         for i in 0..self.items.len() {
             let it = &self.items[i];
-            if it.feed.fd.is_some() || (now.wrapping_sub(it.next) as i32) < 0 {
+            if it.feed.fd.is_some() || it.next.is_none_or(|t| (now.wrapping_sub(t) as i32) < 0) {
                 continue;
             }
             let fd = if installed(&it.cmd) { self.spawn_piped(&format!("exec {} bar", it.cmd)) } else { None };
             let it = &mut self.items[i];
-            it.next = now.wrapping_add(ITEM_RETRY_MS);
+            it.next = Some(now.wrapping_add(ITEM_RETRY_MS));
             it.feed.fd = fd;
         }
     }
@@ -4152,12 +4423,27 @@ fn installed(cmd: &str) -> bool {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into())).any(|d| runs(&d.join(prog)))
 }
 
-/// 時計の文字 (年-月-日 時:分)
+/// app_id のプログラムの名前: .desktop の Name か、app_id の最後のところ (org.mozilla.firefox なら firefox)
+fn program_name(id: &str) -> String {
+    let dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/opt/c/share:/usr/local/share:/usr/share".into());
+    let entry = dirs.split(':').find_map(|d| std::fs::read_to_string(format!("{}/applications/{}.desktop", d, id)).ok());
+    let name = entry.and_then(|t| t.lines().find_map(|l| l.strip_prefix("Name=").map(|n| n.trim().to_string()))).filter(|n| !n.is_empty());
+    name.unwrap_or_else(|| id.rsplit('.').find(|p| !p.is_empty()).unwrap_or(id).to_string())
+}
+
+/// 時計の文字 (Thu Dec 17 17:20、日本語なら 12月17日(木) 17:20)
 fn clock() -> String {
     let t = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
-    format!("{}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+    let (week, month) = (tm.tm_wday.clamp(0, 6) as usize, tm.tm_mon.clamp(0, 11) as usize);
+    if panel::japanese() {
+        let day = ["日", "月", "火", "水", "木", "金", "土"][week];
+        return format!("{}月{}日({}) {:02}:{:02}", month + 1, tm.tm_mday, day, tm.tm_hour, tm.tm_min);
+    }
+    let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][week];
+    let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month];
+    format!("{} {} {} {:02}:{:02}", day, name, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
 fn term_bg() -> u32 {

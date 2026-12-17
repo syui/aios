@@ -12,6 +12,19 @@ pub trait Canvas {
     fn blend(&mut self, x: i32, y: i32, rgb: u32, a: u32);
 }
 
+/// 角の丸い四角 (左、上、幅、高さ)。a は濃さ (0..=255)
+pub fn round(fb: &mut impl Canvas, (left, top, w, h): (i32, i32, i32, i32), radius: i32, rgb: u32, a: u32) {
+    let rad = radius.min(w / 2).min(h / 2) as f32;
+    // 角の円の中心からの遠さで、ふちをなめらかに
+    let edge = |v: i32, n: i32| (rad - (v as f32 + 0.5)).max(v as f32 + 0.5 - (n as f32 - rad)).max(0.0);
+    for y in 0..h {
+        for x in 0..w {
+            let cover = (rad + 0.5 - edge(x, w).hypot(edge(y, h))).clamp(0.0, 1.0);
+            fb.blend(left + x, top + y, rgb, if rad > 0.0 { (cover * a as f32).round() as u32 } else { a });
+        }
+    }
+}
+
 fn blit(fb: &mut impl Canvas, m: &glyph::Metrics, bitmap: &[u8], x: i32, y: i32, rgb: u32) {
     for row in 0..m.height {
         for col in 0..m.width {
@@ -36,6 +49,16 @@ impl Text {
     /// 幅 (画素)
     pub fn width(&self, s: &str, size: f32) -> i32 {
         s.chars().map(|c| self.font.metrics(c, size).advance_width).sum::<f32>().round() as i32
+    }
+
+    /// 幅 w に入るだけ (入らなければ終わりを … に)
+    pub fn fit(&self, s: &str, w: i32, size: f32) -> String {
+        let mut t = s.to_string();
+        while self.width(&t, size) > w && t.chars().count() > 1 {
+            let keep = t.trim_end_matches('…').chars().count() - 1;
+            t = t.chars().take(keep).collect::<String>() + "…";
+        }
+        t
     }
 
     /// 点にした字を f に渡す

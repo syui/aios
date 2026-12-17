@@ -511,14 +511,28 @@ NVIDIA の GPU (`aiwm: 1920x1080 (drm, flip, client buffers on a plane)`): CPU �
   大きさが変わると GPU のエラーで止まる。Linux でも同じ)
 - たしかめ: `test/aiwm-wall.py --kernel .` (VM でキーボードとマウスを動かし、届いたものを desktop/examples/wlprobe が書く)
 
+### 見た目
+
+Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定数):
+
+- 窓は角が丸く、上に題の帯、その右の端に赤い閉じるボタンが 1 つ (押して、その上で離したら閉じる)。浮いた窓は、帯をつかんで動かす。
+  影があるのは浮いた窓だけ。作業中でない窓は、ボタンが灰色で、名前も帯も暗い。全画面と壁紙の窓には何もつかない
+- タブ (`layout tabbed`) は、その帯を窓の数に分けたもの
+- 飾りはどの窓も aiwm が描く: `zxdg_decoration_manager_v1` と、GTK 3 の見る `org_kde_kwin_server_decoration_manager` に server side と答える
+- バーはうしろが透ける。左に ai のアイコン (aifont の U+E001) と作業中のプログラムの名前 (.desktop の Name か、app_id の最後のところ。
+  窓がなければ aios)、右に item のアイコン、時計、ワークスペースの番号
+- ai のアイコンを押すと `aiwm panel` (desktop/src/lib/about.rs): カーネルの版、チップ、GPU、メモリ、ディスク、起動からの時間
+- 角は、窓を描く前にとっておいた四すみの絵とまぜて丸くする。plane に出す GPU の窓でも、あけた穴の不透明さが同じようにまざる
+
 ### 浮いた窓 (自由ウィンドウ)
 
 `for_window [app_id=".*"] floating enable` と書けば、どの窓もはじめから浮く (ひとつだけなら `$mod+Shift+space`)。キーだけで、
 動かす (`move left 20 px`)、大きさを変える (`resize grow width 20 px`)、ほかの窓へ移る (`focus left`。移った窓がいちばん上) が
-でき、動かすのと大きさは、押しつづけると続く。マウスなら `floating_modifier` を押しながら、左ボタンで動かし、右ボタンで大きさを変える。
+でき、動かすのと大きさは、押しつづけると続く。マウスなら題の帯をつかんで動かす (`floating_modifier` を押しながらなら窓のどこでも。
+右ボタンで大きさを変える)。
 
 - 大きさは、人が決めるまで窓にまかせる (configure は 0x0)。決めたあとは、窓の min_size と max_size のあいだで、画面まで
-- 動かしても、つかめるところ (32 画素) は画面に残る。同じところに出る窓は、ずらして重ねる
+- 動かしても、つかめるところ (64 画素) は画面に残る。同じところに出る窓は、ずらして重ねる
 - たしかめ: `test/aiwm-float.py --kernel .`
 
 ### バーのアイコンと、押すと出る窓 (item)

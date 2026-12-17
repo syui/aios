@@ -2,6 +2,7 @@
 # aiwm のバーの右のアイコンと、押すと出る小さな窓を、aivol (音量) で確かめる (aarch64 の VM。画面は virtio-gpu)
 #   test/aiwm-items.py [--kernel .|FILE|COMMIT]      alsa-utils を ap で入れる (ネットが要る)
 # カード 0 は virtio-sound (音量の control がない。aivol が softvol のものを作る)、カード 1 は HD Audio (Master がある)。見ること:
+#   - バーの左の ai のアイコンを押すと、このコンピュータについての窓。右の端はワークスペースの番号
 #   - プログラムが入っていなければアイコンは出ず、入れると数秒で出る。/etc/aiwm/config に item と書かなくても
 #   - 押すとアイコンの下に窓。つまみで音量が変わり、外を押すか、アイコンをもう一度押すか、Esc で消える。キーボードは前の窓へもどる
 #   - 音量のキー、壁紙の窓の中でも。aivol の up、set、mute、output。ほかのプログラム (amixer) が変えたら、アイコンと覚えているものも
@@ -48,11 +49,11 @@ def shot():
 
 
 def icon(w, px):
-    # バーの、時計 (16 字) の左の、明るい点のある四角: (左, 右)
+    # バーの右の、明るい点のある四角: (左, 右)。時計 (字のあいだは詰める) と、ワークスペースの番号
     lit = [x for x in range(w - 260, w) if any(sum(px(x, y)) > 360 for y in range(2, 22))]
     runs, start = [], None
     for x in lit:
-        if start is None or x - last > 5:
+        if start is None or x - last > 14:
             start = x
             runs.append([x, x])
         last = runs[-1][1] = x
@@ -62,7 +63,7 @@ def icon(w, px):
 def steps(q):
     w, h, px = shot()
     before = icon(w, px)
-    check('no program, no icon', len(before) == 2, before)  # 日付と時刻
+    check('no program, no icon', len(before) == 2, before)  # 時計と番号
     sh('sudo cp /tmp/aivol /usr/bin/')
     time.sleep(7)
     w, h, px = shot()
@@ -81,9 +82,29 @@ def steps(q):
 
     # 窓は 300 の幅で、右の端から 6 の内側
     left = min(ix - 150, w - 306)
-    inside = (left + 150, 30 + 12)
+    inside = (left + 150, 34 + 12)
     card = lambda: all(abs(a - b) < 12 for a, b in zip(shot()[2](*inside), (0x16, 0x1a, 0x24)))
     check('nothing is open yet', not card(), shot()[2](*inside))
+    at(20, 14)
+    q.click()
+    time.sleep(1)
+    px = shot()[2]
+    gold = sum(px(x, y) == (0xf5, 0xc5, 0x18) for y in range(50, 120) for x in range(100, 240))
+    check('the ai icon on the left: about this computer', gold > 300 and all(abs(a - b) < 12 for a, b in zip(px(20, 60), (0x16, 0x1a, 0x24))), (gold, px(20, 60)))
+    vm('shot', wall.OUT + '/about.ppm')
+    q.tap('esc')
+    time.sleep(0.5)
+    check('  Esc closes it', shot()[2](20, 60) != px(20, 60), shot()[2](20, 60))
+    q.tap('alt', '2')
+    time.sleep(0.5)
+    px = shot()[2]
+    check('the workspace numbers are at the right end', sum(px(w - 24, 8)) > sum(px(w - 60, 8)) + 60, (px(w - 24, 8), px(w - 60, 8)))
+    n = len(log('a'))
+    at(w - 42, 14)
+    q.click()
+    time.sleep(0.5)
+    check('  a click goes there', 'kbd enter' in log('a')[n:], log('a')[n:])
+    n = len(log('a'))
     at(ix, 12)
     q.click()
     time.sleep(0.7)
@@ -94,7 +115,7 @@ def steps(q):
     v = sh('aivol')
     check('  the volume starts full', '100%' in v, v)
     track = (left + 16 + 36 + 9, 300 - 32 - 36 - 18)  # つまみが動くところの左と幅
-    y = 30 + 38 + 20
+    y = 34 + 38 + 20
     at(track[0] + track[1], y)
     q.ev(('btn', {'down': True, 'button': 'left'}))
     for _ in range(10):

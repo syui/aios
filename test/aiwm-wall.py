@@ -259,7 +259,7 @@ def steps(q):
     q.tap('alt', 'n')
     time.sleep(1)
     c = [l for l in log('none') if l.startswith('configure')]
-    check('a window without a name is tiled', len(c) == 2 and c[0] == 'configure 0x0 []' and c[1].endswith('x%d [5, 6, 7, 8, 4]' % (sh - 12)), c)
+    check('a window without a name is tiled', len(c) == 2 and c[0] == 'configure 0x0 []' and c[1].endswith('x%d [5, 6, 7, 8, 4]' % (sh - 2 * 8 - 32)), c)
 
     def near(a, b):
         return all(abs(x - y) <= 2 for x, y in zip(a, b))  # aiwm は重ねるときに端数を切りすてる
@@ -269,8 +269,8 @@ def steps(q):
         q.tap('alt', key)
         time.sleep(1.5)
         want = tuple(b * opacity + l * (1 - opacity) for b, l in zip(back, LATE))
-        # 枠 (2) と余白 (4) の内側の、はじめの升目がカーソル
-        got = pixels(low, (12, 12))
+        # 余白 (8) と線 (1) と題の帯 (30) の内側の、はじめの升目がカーソル
+        got = pixels(low, (15, 45))
         check('aiterm: the background at %s over the wallpaper, the cursor solid' % opacity, near(got[0], want) and got[1] == (0xf5, 0xc5, 0x18), (got, want))
         shutil.copy(OUT + '/shot.ppm', OUT + '/aiterm-%s.ppm' % opacity)
 

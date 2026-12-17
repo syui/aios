@@ -63,7 +63,7 @@ bindsym $mod+f fullscreen
 
 # 浮かせる窓: ダイアログ (親のある窓) と大きさの決まった窓は、タイルに入れずに浮かせる
 #   $mod+Shift+space で浮かせる / タイルに戻す。$mod+space で、浮いた窓とタイルの窓のあいだを移る
-#   大きさは $mod+Ctrl+矢印。マウスなら、$mod を押しながら左ボタンでドラッグして動かし、右ボタンで大きさを変える
+#   大きさは $mod+Ctrl+矢印。マウスなら、題の帯をドラッグして動かす ($mod を押しながらなら窓のどこでも、右ボタンで大きさ)
 #   ほかに浮かせたいものは for_window [app_id="..."] floating enable (app_id で。".*" なら、どの窓も浮かせる)
 floating_modifier $mod
 bindsym $mod+Shift+space floating toggle
@@ -95,7 +95,8 @@ bindsym XF86AudioRaiseVolume exec aivol up
 bindsym XF86AudioLowerVolume exec aivol down
 bindsym XF86AudioMute exec aivol mute
 
-# バー: ワークスペース、作業中の窓の名前、右にアイコンと時計 (status_command があれば、その最後の行)
+# バー: 左に ai のアイコン (押すと、このコンピュータについて) と作業中のプログラムの名前、右にアイコンと時計
+#   (status_command があれば、その最後の行)、右の端にワークスペースの番号 (押すとそこへ)
 #   item はアイコン。押すと、その下に小さな画面が出る (外を押すか Esc で消える)。書かなければ aibt (Bluetooth) と
 #   aivol (音量) で、どちらも入っているときだけ出る。item none で出さない。ほかのプログラムでもよい:
 #   「名前 bar」が標準出力に 1 行書くたびにその字をアイコンにし、押すと「名前 panel」を動かす (窓の app_id は名前)
