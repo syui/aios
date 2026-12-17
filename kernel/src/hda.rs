@@ -5,6 +5,9 @@
 //                 ふつうの出口 (ライン、ヘッドホン、スピーカー) はどれも同じ音を鳴らす装置 0 番に。音量とミュートは
 //                 Master Playback Volume と Switch (はじめは 0 dB より 20 dB 小さく)。HDMI と DisplayPort は、出口ごとに
 //                 装置 3、7、8、9 ... (Linux と同じ番号)。鳴らすたびに ELD (モニタが鳴らせる形) を読み、infoframe を送る
+//   カーネルの音量 音量の部品のないカード (HDMI だけのものなど) にも Master を置く (Linux には無いもの)。装置にはリングバッファ
+//                 でなく、音量をかけた写しを読ませる。リングバッファはもとの大きさのままなので、いま鳴っている音を録る口
+//                 (sndmon.rs) には、音量も消音も入らない (alsa-lib の softvol だと、カーネルに来るまえに小さくなっている)
 // 形は sound.rs のとおり 2 チャンネルまで。カードは、ふつうの出口のあるコントローラを先に置く (Linux は PCI の順。
 // いつもの音 (default) がマザーボードのジャックから出るように)。録音、SPDIF、3 チャンネルより多いもの、ジャックの抜きさしの
 // 知らせはまだ
@@ -243,6 +246,8 @@ struct Ctl {
     bad: u32,
     codecs: Vec<Codec>,
     card: usize,
+    /// 音量はカーネルでかける (音量の部品がひとつもない)。大きさは、はじめの codec の level と on
+    soft: bool,
 }
 
 static HDA: Bkl<Vec<Box<Ctl>>> = Bkl::new(Vec::new());
@@ -536,6 +541,12 @@ impl Ctl {
     fn sd(&self, k: usize) -> usize {
         self.base + 0x80 + 0x20 * (self.iss + k)
     }
+
+    /// カーネルでかける音量 (左右。UNITY で 1 倍)
+    fn gains(&self) -> [i64; 2] {
+        let c = &self.codecs[0];
+        [0, 1].map(|ch| if c.on[ch] { gain(c.level[ch]) } else { 0 })
+    }
 }
 
 // 出口の種類
@@ -694,6 +705,41 @@ fn read_eld(c: &mut Ctl, cad: u8, pin: u8) -> Option<(Eld, Vec<u8>)> {
     Some((e, b))
 }
 
+// ---- カーネルでかける音量 ----
+
+/// 目盛り: 0 から SOFT_MAX、1 つで 0.2 dB、SOFT_MAX が 0 dB (alsa-lib の softvol のはじめの形と同じ)。0 は無音
+const SOFT_MAX: i64 = 255;
+const SOFT_STEP: u32 = 20;
+const UNITY: i64 = 1 << 31;
+/// 装置の読むところより、これだけ先まで写しておく (ms)。tick (10 ms) ごとに写しなおすので、あとから足された音 (dmix) も入る。
+/// cpu0 がカーネルの中で長く働くと tick は遅れる (VM では 130 ms あいた) ので、それより長く
+const SOFT_AHEAD: u32 = 400;
+
+fn gain(level: i64) -> i64 {
+    if level <= 0 {
+        return 0;
+    }
+    // 10^(-0.2/20) の 2^32 倍を、1 つ下げるごとに
+    (level..SOFT_MAX).fold(UNITY, |g, _| (g * 4_197_201_904) >> 32)
+}
+
+/// from を、音量をかけて to に (S16 か S32。左のサンプルから。1 チャンネルなら左の音量)
+fn scale(from: *const u8, to: *mut u8, bytes: usize, wide: bool, channels: usize, g: [i64; 2]) {
+    let g = if channels == 1 { [g[0]; 2] } else { g };
+    let put = |x: i64, i: usize| (x * g[i & 1] + (1 << 30)) >> 31;
+    unsafe {
+        if g == [UNITY; 2] {
+            core::ptr::copy_nonoverlapping(from, to, bytes);
+        } else if wide {
+            let (from, to) = (from as *const i32, to as *mut i32);
+            (0..bytes / 4).for_each(|i| to.add(i).write(put(from.add(i).read() as i64, i) as i32));
+        } else {
+            let (from, to) = (from as *const i16, to as *mut i16);
+            (0..bytes / 2).for_each(|i| to.add(i).write(put(from.add(i).read() as i64, i) as i16));
+        }
+    }
+}
+
 // ---- 再生の口 (sound.rs の Output) ----
 
 struct Out {
@@ -711,9 +757,40 @@ struct Out {
     /// 前に見た位置と、装置が先に読んでいる分 (バイト)
     last: u32,
     ahead: u32,
+    /// カーネルで音量をかけるとき: リングバッファと、装置が読む写し
+    ring: Vec<*mut u8>,
+    copy: Vec<*mut u8>,
+    /// 前に写した時刻と、鳴っているあいだにいちばん長くあいた間 (ns)
+    copied: u64,
+    gap: u64,
 }
 
 impl Out {
+    /// 装置が読むところから先を、音量をかけて写す
+    fn refresh(&mut self) {
+        let (Some(cfg), false) = (self.cfg, self.copy.is_empty()) else { return };
+        let (g, frame) = (self.ctl().gains(), cfg.frame_bytes as u32);
+        let mut left = (cfg.rate * SOFT_AHEAD / 1000 * frame + self.ahead).min(self.bytes);
+        let mut at = self.last;
+        while left > 0 {
+            let (page, off) = (at as usize / PGSIZE, at as usize % PGSIZE);
+            let n = left.min((PGSIZE - off) as u32).min(self.bytes - at);
+            unsafe { scale(self.ring[page].add(off), self.copy[page].add(off), n as usize, cfg.format == sound::S32_LE, cfg.channels as usize, g) };
+            (at, left) = ((at + n) % self.bytes, left - n);
+        }
+        crate::arch::cpu::wmb();
+        let now = crate::timer::uptime_ns();
+        if self.copied != 0 {
+            self.gap = self.gap.max(now - self.copied);
+            self.copied = now;
+        }
+    }
+
+    fn drop_copy(&mut self) {
+        self.ring = Vec::new();
+        core::mem::take(&mut self.copy).into_iter().for_each(kalloc::put);
+    }
+
     fn ctl(&self) -> &'static mut Ctl {
         &mut ctls()[self.ctl]
     }
@@ -846,6 +923,17 @@ impl sound::Output for Out {
             self.bdl = kalloc::alloc().ok_or(-ENOMEM)?;
         }
         (self.bytes, self.period) = (cfg.buffer as u32 * cfg.frame_bytes as u32, cfg.period as u32 * cfg.frame_bytes as u32);
+        if c.soft {
+            for _ in pages {
+                let Some(pg) = kalloc::alloc() else {
+                    self.drop_copy();
+                    return Err(-ENOMEM);
+                };
+                self.copy.push(pg);
+            }
+            self.ring = pages.to_vec();
+        }
+        let pages = if c.soft { self.copy.clone() } else { pages.to_vec() };
         // BDL: ページごと、周期ごとに切って、周期の終わりに割り込みの印 (IOC)
         let mut n = 0;
         let mut at = 0u32;
@@ -853,6 +941,7 @@ impl sound::Output for Out {
             let (page, off) = (at as usize / PGSIZE, at as usize % PGSIZE);
             let len = (PGSIZE - off).min((self.period - at % self.period) as usize);
             if n == BDL_MAX {
+                self.drop_copy();
                 return Err(crate::why::inval());
             }
             let e = unsafe { (self.bdl as *mut [u32; 4]).add(n) };
@@ -887,6 +976,7 @@ impl sound::Output for Out {
             c.streams[k] = None;
         }
         (self.stream, self.cfg) = (None, None);
+        self.drop_copy();
     }
 
     /// ストリームをはじめから (Linux の snd_hdac_stream_reset と snd_hdac_stream_setup)
@@ -909,7 +999,7 @@ impl sound::Output for Out {
         wait(1, || r16(sd + SD_FIFOSIZE) != 0);
         // LPIB は線に出したところで、装置はその先 (FIFO) まで読んでいる。周期の割り込みは読み終わったときなので、そのぶん遅れて見える
         self.ahead = (r16(sd + SD_FIFOSIZE) as u32 + 64 * cfg.frame_bytes as u32).min(self.period / 2);
-        self.last = 0;
+        (self.last, self.copied, self.gap) = (0, 0, 0);
         self.connect(tag, format);
         if self.ctl().bad > 0 { Err(-EIO) } else { Ok(()) }
     }
@@ -920,11 +1010,13 @@ impl sound::Output for Out {
         crate::arch::cpu::wmb();
         w32(c.base + INTCTL, r32(c.base + INTCTL) | INT_GLOBAL | 1 << (c.iss + k));
         w8(sd + SD_CTL, (SD_RUN | SD_INTS) as u8);
+        self.copied = crate::timer::uptime_ns();
         Ok(())
     }
 
     fn stop(&mut self) {
         let (Some(sd), Some(k)) = (self.sd(), self.stream) else { return };
+        self.copied = 0;
         let c = self.ctl();
         w8(sd + SD_CTL, 0);
         wait(3, || r8(sd + SD_CTL) & SD_RUN as u8 == 0);
@@ -949,13 +1041,19 @@ impl sound::Output for Out {
         (n / frame) as u64
     }
 
+    /// 書かれたか、鳴ったところが進んだ
+    fn push(&mut self, _end: u64) {
+        self.refresh();
+    }
+
     fn rewinds(&self) -> bool {
         true
     }
 
     fn debug(&mut self) -> String {
         let Some(sd) = self.sd() else { return String::new() };
-        format!("stream      : {} (ctl {:#x} sts {:#x} lpib {} cbl {} fifo {} format {:#x})\n", self.stream.unwrap_or(0), r32(sd + SD_CTL) & 0xffffff, r8(sd + SD_STS), r32(sd + SD_LPIB), self.bytes, r16(sd + SD_FIFOSIZE), r16(sd + SD_FORMAT))
+        let soft = if self.copy.is_empty() { String::new() } else { format!("volume      : {:?} / {} (the longest wait {} us)\n", self.ctl().gains(), UNITY, self.gap / 1000) };
+        soft + &format!("stream      : {} (ctl {:#x} sts {:#x} lpib {} cbl {} fifo {} format {:#x})\n", self.stream.unwrap_or(0), r32(sd + SD_CTL) & 0xffffff, r8(sd + SD_STS), r32(sd + SD_LPIB), self.bytes, r16(sd + SD_FIFOSIZE), r16(sd + SD_FORMAT))
     }
 }
 
@@ -1028,7 +1126,7 @@ fn probe(i: usize) -> Option<Ctl> {
         kalloc::put(rings);
         return None;
     }
-    let mut c = Ctl { pci: i, base, irq: None, iss, streams: alloc::vec![None; oss], rings, size: 256, rp: 0, bad: 0, codecs: Vec::new(), card: 0 };
+    let mut c = Ctl { pci: i, base, irq: None, iss, streams: alloc::vec![None; oss], rings, size: 256, rp: 0, bad: 0, codecs: Vec::new(), card: 0, soft: false };
     let found = c.reset();
     for cad in (0..15).filter(|n| found.unwrap_or(0) >> n & 1 != 0) {
         c.bad = 0;
@@ -1069,13 +1167,20 @@ fn register(k: usize) {
     let parts = format!("HDA:{:08x},{:08x},{:08x}", codec.vendor, codec.subsystem, codec.rev);
     let card = sound::add_card(id, "HDA-Intel", short.into(), long, codec.name(), parts);
     c.card = card;
+    c.soft = c.codecs.iter().all(|x| x.volume.is_empty());
+    if c.soft {
+        c.codecs[0].level = [SOFT_MAX; 2];
+        let arg = (k as u64) << 16;
+        crate::sndctl::add_volume(card, "Master Playback Volume", 2, SOFT_MAX, -(SOFT_MAX as i32) * SOFT_STEP as i32, SOFT_STEP, level_get, level_put, arg);
+        crate::sndctl::add_bool(card, crate::sndctl::IFACE_MIXER, 0, "Master Playback Switch", 2, switch_get, Some(switch_put), arg);
+    }
     let (mut analog, mut hdmi) = (0, 0);
     for i in 0..c.codecs.len() {
         let x = &c.codecs[i];
         if let Some(card) = sound::card(card) {
             card.codecs.push((x.cad as u32, codec_text));
         }
-        let out = |hdmi, dev| Box::new(Out { ctl: k, codec: i, hdmi, dev, bdl: core::ptr::null_mut(), stream: None, cfg: None, entries: 0, bytes: 1, period: 1, last: 0, ahead: 0 });
+        let out = |hdmi, dev| Box::new(Out { ctl: k, codec: i, hdmi, dev, bdl: core::ptr::null_mut(), stream: None, cfg: None, entries: 0, bytes: 1, period: 1, last: 0, ahead: 0, ring: Vec::new(), copy: Vec::new(), copied: 0, gap: 0 });
         let arg = (k as u64) << 16 | (i as u64) << 8;
         if !x.paths.is_empty() {
             // 2 つめの codec のふつうの出口は 2 から (1 は Linux の SPDIF)
@@ -1085,7 +1190,7 @@ fn register(k: usize) {
             if let Some(a) = x.volume.first() {
                 crate::sndctl::add_volume(card, "Master Playback Volume", 2, a.steps() as i64, -a.zero() * a.size() * 25, a.size() as u32 * 25, level_get, level_put, arg);
             }
-            if !x.mutes.is_empty() {
+            if !x.mutes.is_empty() && !c.soft {
                 crate::sndctl::add_bool(card, crate::sndctl::IFACE_MIXER, 0, "Master Playback Switch", 2, switch_get, Some(switch_put), arg);
             }
             for p in &x.paths {

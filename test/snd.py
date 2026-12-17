@@ -8,6 +8,8 @@
 #   - aplay の hw と、dmix (alsa-lib の既定) の 2 つ同時。音量 (amixer の Master) と消音。使用中は EBUSY。kill -9 のあとも鳴る
 #   - いま鳴っている音を録る口 (test/sndmon.c と arecord): 高さ、大きさ、途切れなし。どの形とレートで鳴らしても。dmix の 2 つも。
 #     鳴っていなければ無音が、同じ速さで。読むのがおそければ EPIPE で、立てなおせる
+#   - 音量の部品のない codec (HDMI と同じ) では、カーネルがかける Master: 大きさ、消音、鳴っている途中で変える、dmix。録る口には
+#     いつももとの大きさで入る
 #   - 割り込みが INTx でも (aarch64 の VM)、MSI でも (x86_64)
 # 終わりに FAIL の数を終了コードで。QEMU の codec は約 20 ms 先まで読んで、止めると捨てるので、録れた音はそれだけ短い
 import array, importlib.util, math, os, re, shutil, struct, subprocess, sys, time, wave
@@ -116,9 +118,42 @@ def monitor():
     check('/proc/asound', all(x in o for x in ('[ 0-31]: digital audio capture', '00-31: Monitor : What is playing : capture 1', 'stream: CAPTURE', 'pcmC0D31c', 'state: RUNNING')), o)
 
 
+def soft(kernel):
+    # 音量の部品のない codec。録れたもののはじめの 40 ms は見ない (QEMU の codec には、前に鳴らした音の残りがある)
+    up('-device intel-hda,id=hda -device hda-output,bus=hda.0,audiodev=w,mixer=off', kernel)
+    direct(1, ['rw', 'mmap', 'pause'])
+    x = heard()
+    check('soft volume: 0 dB, the sound is whole', len(x) > 2.8 * 48000 and jumps(x[:45000], 500) == 0 and abs(level(x, 500, 0.4) - 16000 / 32768) < 0.001, (len(x), jumps(x[:45000], 500), level(x, 500, 0.4)))
+    o = sh("""sudo ap -Sy > /dev/null 2>&1; sudo ap -S alsa-utils 2>&1 | tail -1
+grep -q ^audio: /etc/group || sudo sh -c 'echo audio:x:996:ai >> /etc/group'
+cd /tmp; for f in a b s; do fetch http://10.0.2.2:8000/$f.wav > $f.wav; done; amixer -c1 sget Master | tail -1""", 200)
+    check('  Master is there', '255 [100%] [0.00dB] [on]' in o, o)
+    for name, set_, want in (('-20 dB', '155 unmute', 0.05), ('-25.6 dB', '127 unmute', 0.5 * 10 ** -1.28), ('muted', '255 mute', 0), ('the lowest is silence', '0 unmute', 0)):
+        n = len(heard())
+        o = sh('cd /tmp; amixer -q -c1 sset Master %s; (sleep 0.5; /tmp/sndmon play /dev/snd/pcmC1D0p 500 1500 s32 48000 2 || /tmp/sndmon play /dev/snd/pcmC1D0p 500 1500 s16 48000 2) & %s; wait' % (set_, MON % (1500, 500, 1500, 'rw')))
+        x, (_, _, _, a, _, r, j, _) = heard(n), said(o)
+        v = level(x, 500, 0.6)
+        check('  %s: it is heard so, and recorded whole' % name, abs(v - want) < 0.001 and abs(a - 0.5) < 0.01 and abs(r - 0.5) < 0.01 and j == 0, (v, want, o))
+    n = len(heard())
+    o = sh('cd /tmp; amixer -q -c1 sset Master 255 unmute; aplay -q -D hw:1 a.wav & sleep 1; amixer -q -c1 sset Master 195; wait; amixer -q -c1 sset Master 255')
+    x = heard(n)
+    v = [level(x, 300, t) for t in (0.3, 1.6)]
+    check('  changed while it plays', abs(v[0] - 0.5) < 0.005 and abs(v[1] - 0.5 * 10 ** -0.6) < 0.005 and jumps(x[1920:int(1.9 * 48000)], 300) <= 2, (v, jumps(x[1920:], 300), o))
+    n = len(heard())
+    o = sh('cd /tmp; amixer -q -c1 sset Master 215; aplay -q -D default:1 a.wav & sleep 1; aplay -q -D default:1 b.wav & %s; wait' % (MON % (1200, 300, 1000, 'rw')))
+    x = heard(n)
+    v = [level(x, f, 1.4) for f in (300, 1000)]
+    check('  dmix: two sounds', all(abs(k - 0.5 * 10 ** -0.4) < 0.01 for k in v) and abs(said(o)[3] - 0.5) < 0.02, (v, o))
+    n = len(heard())
+    o = sh('cd /tmp; amixer -q -c1 sset Master 235; aplay -v -D hw:1 --period-size=480 --buffer-size=960 a.wav 2>&1 | grep -iE "underrun|buffer_size"; echo rc $?')
+    x = heard(n)
+    check('  a small buffer (20 ms)', 'nderrun' in o or (jumps(x[1920:int(1.8 * 48000)], 300) == 0 and abs(level(x, 300, 1) - 0.5 * 10 ** -0.2) < 0.005), (jumps(x, 300), level(x, 300, 1), o))
+
+
 def aarch64(kernel):
     compile('aarch64')
     tone('a.wav', 300, 2), tone('b.wav', 1000, 2), tone('s.wav', 500, 0.5)
+    soft(kernel)
     up('-device ich9-intel-hda,id=hda -device hda-duplex,bus=hda.0,audiodev=w', kernel)
     direct(1, ['rw'])
     x = heard()

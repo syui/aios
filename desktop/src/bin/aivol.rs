@@ -5,7 +5,7 @@
 //   aivol mute [on|off]         消音 (なければ切りかえ)
 //   aivol output [auto|NAME]    音の出口を選ぶ (なければ一覧)。auto は、ささっているヘッドホン、音の出るモニタの順
 //   aivol bar / aivol panel     aiwm が動かす (/etc/aiwm/config の item aivol)
-// 音量は ALSA の control: カードに Master Playback Volume があればそれ、なければ (HDMI など) alsa-lib の softvol と同じ
+// 音量は ALSA の control: カードに Master Playback Volume があればそれ、なければ (virtio-sound など) alsa-lib の softvol と同じ
 //   PCM Playback Volume を作る。出口は ~/.config/alsa/asoundrc に書く (つぎに音を出しはじめたものから)。
 //   覚えておくもの (音量、消音、出口) は ~/.config/aivol/state に。aivol bar がはじめに戻す
 #[path = "../lib/ctl.rs"]
