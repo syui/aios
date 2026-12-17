@@ -21,8 +21,9 @@ makedepends=('rustup')
 provides=('aish-powerline')
 if [ "$CARCH" = x86_64 ]; then
   # x86_64 では、NVIDIA のライブラリとゲーム (glibc) だけを Arch から取る (etc の aipkg.conf の [core] と [extra]。日付で
-  # 止めた置き場を sha256 で決めてある)。Arch のものが使う filesystem (並びと /etc)、sh、bash のかわりはここ
-  provides+=('filesystem' 'sh' 'bash')
+  # 止めた置き場を sha256 で決めてある)。Arch のものが使う filesystem (並びと /etc)、sh、bash、kmod (modprobe など:
+  # alsa-utils が使う pciutils が要る) のかわりはここ
+  provides+=('filesystem' 'sh' 'bash' 'kmod')
   conflicts=('filesystem')
 fi
 replaces=('aish-powerline')
@@ -30,6 +31,7 @@ replaces=('aish-powerline')
 backup=(etc/passwd etc/group etc/shadow etc/sudoers etc/aipkg.conf
         etc/hostname etc/hosts etc/motd etc/profile etc/shells etc/fstab etc/aishrc
         etc/default/useradd etc/claude-code/managed-mcp.json)
+install=base.install
 
 pkgver() {
   cd "$startdir/../../.."

@@ -1,0 +1,7 @@
+# /etc/group は手で変えてあると上書きされない (.pacnew)。alsa-lib の dmix は audio のグループがないと開けないので、なければ
+# 足す (人は wheel と同じ)
+post_upgrade() {
+  if ! grep -q '^audio:' /etc/group && ! grep -q '^[^:]*:[^:]*:996:' /etc/group; then
+    echo "audio:x:996:$(sed -n 's/^wheel:[^:]*:[^:]*://p' /etc/group)" >> /etc/group
+  fi
+}
