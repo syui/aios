@@ -1,20 +1,64 @@
 # nvidia: aios (x86_64) で NVIDIA の GPU (RTX 20 番台から) を使うためのもの
 # カーネル側 (RM) は aikernel の中にある。ライブラリ (Vulkan、EGL) と GPU のファームウェア (GSP) は、RM とまったく同じ版で
 # ないと動かない。Arch の nvidia-utils にどちらもあるので、ここは版をそろえるだけ (NVIDIA のファイルは配りなおさない)。
+# libgbm.so.1 (GBM: NVIDIA の EGL とブラウザの部品が使う入り口) だけは、ここで Mesa のソースから作る。中身は
+# /usr/lib/gbm/NAME_gbm.so (nvidia-utils の nvidia-drm_gbm.so) を開くだけの 12 KB で、Arch ではこれのために mesa の全体と
+# llvm-libs や curl など、あわせて 40 を連れてくる。ほかの mesa の中身は、GPU が NVIDIA なら使わないので、mesa のかわりに
+# なる (provides と conflicts)
 # 版を上げるとき: kernel/nvidia/build.sh の VERSION、aikernel の provides、base の aipkg-x86_64.conf の日付、ここ、を
 # いっしょに。入れたら起こしなおす (GPU はカーネルが起動のときに起こす)
 pkgname=nvidia
 pkgver=620.85.02
-pkgrel=1
-pkgdesc='NVIDIA GPUs (RTX 20 series and later) on aios: the Vulkan and EGL libraries and the GPU firmware that match the driver in aikernel'
+pkgrel=2
+pkgdesc='NVIDIA GPUs (RTX 20 series and later) on aios: the Vulkan and EGL libraries and the GPU firmware that match the driver in aikernel, and a small libgbm instead of mesa'
 arch=('x86_64')
 url='https://github.com/NVIDIA/open-gpu-kernel-modules'
 license=('MIT')
 # glibc と iana-etc (/etc/services): aios の土台は静的な musl のものだけで、glibc を使うのは NVIDIA のライブラリとゲームから
-depends=("nvidia-rm=$pkgver" "nvidia-utils=$pkgver" 'vulkan-icd-loader' 'glibc' 'iana-etc')
-provides=('vulkan-driver' 'opengl-driver')
+depends=("nvidia-rm=$pkgver" "nvidia-utils=$pkgver" 'vulkan-icd-loader' 'glibc' 'iana-etc' 'libdrm')
+provides=('vulkan-driver' 'opengl-driver' 'mesa' 'libgbm.so=1-64')
+conflicts=('mesa')
 install=nvidia.install
+_mesa=26.3.2
+_drm=2.4.134
+source=("https://archive.mesa3d.org/mesa-$_mesa.tar.xz"
+        "https://dri.freedesktop.org/libdrm/libdrm-$_drm.tar.xz")
+sha256sums=('a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d'
+            'ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95')
+
+prepare() {
+  rm -rf "mesa-$_mesa" "libdrm-$_drm"
+  tar -xf "mesa-$_mesa.tar.xz" "mesa-$_mesa/include" "mesa-$_mesa/src/gbm" "mesa-$_mesa/src/loader" "mesa-$_mesa/src/util" \
+    "mesa-$_mesa/src/c11" "mesa-$_mesa/src/gallium/include"
+  tar -xf "libdrm-$_drm.tar.xz"
+}
+
+build() {
+  . "$startdir/../../c/zig.sh"
+  zig_env
+  local cc="zig cc -target x86_64-linux-gnu.2.28" t=$srcdir/gbm f
+  rm -rf "$t"
+  mkdir -p "$t"
+  # リンクする相手の形だけの libdrm (本物は Arch の libdrm)
+  printf 'void drmGetVersion(void) {}\nvoid drmFreeVersion(void) {}\n' > "$t/drm.c"
+  $cc -shared -Wl,-soname,libdrm.so.2 -o "$t/libdrm.so" "$t/drm.c"
+  echo '#define MESA_GIT_SHA1 ""' > "$t/git_sha1.h"
+  cd "mesa-$_mesa"
+  $cc -std=gnu11 -O2 -fPIC -shared -fvisibility=hidden -ffunction-sections -fdata-sections -s \
+    -Wl,--gc-sections -Wl,-z,defs -Wl,-soname,libgbm.so.1 \
+    -D_GNU_SOURCE -DDEFAULT_BACKENDS_PATH='"/usr/lib/gbm"' -DPACKAGE_VERSION="\"$_mesa\"" \
+    -DHAVE_LIBDRM -DMAJOR_IN_SYSMACROS -DHAVE_ENDIAN_H -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -DHAVE_SECURE_GETENV \
+    -DHAVE_SYSCONF -DHAVE_SC_PHYS_PAGES \
+    -I"$t" -Iinclude -Isrc -Isrc/gallium/include -Isrc/gbm/main -Isrc/loader -I"../libdrm-$_drm" -I"../libdrm-$_drm/include/drm" \
+    -o "$t/libgbm.so.1" src/gbm/main/gbm.c src/gbm/main/backend.c src/loader/loader.c src/util/os_misc.c -L"$t" -ldrm
+  # 関数は Mesa の libgbm と同じものがそろっているか
+  for f in $(cat src/gbm/gbm-symbols.txt); do
+    grep -aq "$f" "$t/libgbm.so.1" || { echo "libgbm.so.1: no $f" >&2; return 1; }
+  done
+}
 
 package() {
-  install -d "$pkgdir/usr/share"
+  install -Dm755 "$srcdir/gbm/libgbm.so.1" "$pkgdir/usr/lib/libgbm.so.1"
+  install -d "$pkgdir/usr/share/licenses/$pkgname"
+  sed -n '1,/\*\//p' "$srcdir/mesa-$_mesa/src/gbm/main/gbm.c" > "$pkgdir/usr/share/licenses/$pkgname/libgbm"
 }

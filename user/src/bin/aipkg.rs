@@ -508,8 +508,10 @@ fn install(path: &str, explicit: bool) {
                     die(format!("{}: package is for {}, not {}", name, arch, ARCH));
                 }
                 // replaces: -U でも、置きかえられる古いパッケージ (入っていれば) を先に外す (-S と同じ)
-                let replaced: Vec<String> = db.iter().filter(|(o, (od, _))| **o != name && named_in(&info, "REPLACES", od)).map(|(o, _)| o.clone()).collect();
+                let replaced: Vec<String> = db.iter().filter(|(o, (od, _))| **o != name && takes_over(&info, od)).map(|(o, _)| o.clone()).collect();
                 if !replaced.is_empty() {
+                    let after: Vec<&Desc> = db.iter().filter(|(o, _)| !replaced.contains(o) && **o != name).map(|(_, (d, _))| d).chain([&info]).collect();
+                    stop_if_broken(&info, &db, &after);
                     println!(":: replacing {} with {}", replaced.join(", "), name);
                     remove_with(&replaced, false);
                     return install(path, explicit);
@@ -937,6 +939,37 @@ fn named_in(d: &Desc, key: &str, o: &Desc) -> bool {
     })
 }
 
+/// d を入れるときに、入っている o を外してよいか: replaces に書いてあるか、d が provides で o の名前を持ち、conflicts にも
+/// 書いてあるもの (o のかわりをする: mesa のかわりをする nvidia など。pacman が「o を外しますか」と聞くところ)
+fn takes_over(d: &Desc, o: &Desc) -> bool {
+    named_in(d, "REPLACES", o) || stands_in(d, o)
+}
+
+fn stands_in(d: &Desc, o: &Desc) -> bool {
+    named_in(d, "CONFLICTS", o) && list(d, "PROVIDES").iter().any(|p| dep_name(p) == get(o, "NAME"))
+}
+
+/// d が外すもの (stands_in) に依存していて、入れたあと (after) のどれも、その依存を満たさないもの
+fn broken(d: &Desc, db: &BTreeMap<String, (Desc, Vec<String>)>, after: &[&Desc]) -> Vec<String> {
+    let gone: Vec<&Desc> = db.values().map(|(o, _)| o).filter(|o| get(o, "NAME") != get(d, "NAME") && stands_in(d, o)).collect();
+    let mut out = vec![];
+    for p in after {
+        for dep in list(p, "DEPENDS") {
+            if gone.iter().any(|o| satisfies(o, dep)) && !after.iter().any(|a| satisfies(a, dep)) {
+                out.push(format!("{} needs {}", get(p, "NAME"), dep));
+            }
+        }
+    }
+    out
+}
+
+fn stop_if_broken(d: &Desc, db: &BTreeMap<String, (Desc, Vec<String>)>, after: &[&Desc]) {
+    let bad = broken(d, db, after);
+    if !bad.is_empty() {
+        die(format!("{}: cannot stand in for what it conflicts with: {}", get(d, "NAME"), bad.join(", ")));
+    }
+}
+
 /// 「nvidia-rm=620.85.02」→ (名前, 記号, 版)。決まりがなければ記号と版は空
 fn split_dep(dep: &str) -> (&str, &str, &str) {
     let name = dep_name(dep);
@@ -1064,7 +1097,7 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
     let db = installed();
     for n in &order {
         let d = &sync[n].1;
-        for (c, (od, _)) in db.iter().filter(|(c, (od, _))| *c != n && !named_in(d, "REPLACES", od)) {
+        for (c, (od, _)) in db.iter().filter(|(c, (od, _))| *c != n && !takes_over(d, od)) {
             let od = if order.contains(c) { &sync[c].1 } else { od };
             if named_in(d, "CONFLICTS", od) {
                 die(format!("{}: conflicts with {} (installed). remove it first, or keep {}", n, c, c));
@@ -1073,6 +1106,12 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
                 die(format!("{}: {} (installed) conflicts with it", n, c));
             }
         }
+    }
+    let gone = |o: &Desc| order.iter().any(|n| get(o, "NAME") != n && takes_over(&sync[n].1, o));
+    let after: Vec<&Desc> =
+        order.iter().map(|n| &sync[n].1).chain(db.iter().filter(|(n, (o, _))| !order.contains(n) && !gone(o)).map(|(_, (d, _))| d)).collect();
+    for n in &order {
+        stop_if_broken(&sync[n].1, &db, &after);
     }
     for w in version_gaps(&order, &sync, &db) {
         println!("warning: {}", w);
@@ -1108,7 +1147,7 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
         }
         // replaces: 置きかえられる古いパッケージ (入っていれば) を外してから入れる (同じファイルを持っているので)
         let db = installed();
-        let old: Vec<String> = db.iter().filter(|(o, (od, _))| *o != n && named_in(d, "REPLACES", od)).map(|(o, _)| o.clone()).collect();
+        let old: Vec<String> = db.iter().filter(|(o, (od, _))| *o != n && takes_over(d, od)).map(|(o, _)| o.clone()).collect();
         if !old.is_empty() {
             println!(":: replacing {} with {}", old.join(", "), n);
             remove_with(&old, false);
@@ -1141,7 +1180,7 @@ fn upgrade_all(repos: &[Repo], extra: &[String]) {
     // 置きかえられるもの (libarchive が tar を、gawk が awk を replaces) は上げない。上げると、置きかえたあとに
     // 古い名前をまた入れようとして conflicts で止まる
     let replaced: BTreeSet<String> =
-        targets.iter().filter_map(|t| sync.get(t)).flat_map(|(_, sd)| local.iter().filter(|(_, (d, _))| named_in(sd, "REPLACES", d)).map(|(n, _)| n.clone())).collect();
+        targets.iter().filter_map(|t| sync.get(t).map(|s| (t, &s.1))).flat_map(|(t, sd)| local.iter().filter(move |(n, (d, _))| *n != t && takes_over(sd, d)).map(|(n, _)| n.clone())).collect();
     targets.retain(|t| !replaced.contains(t));
     // まだどのリポジトリにもない名前は、更新で増えるリポジトリにあるかもしれないので後で入れる
     let (now, later): (Vec<String>, Vec<String>) = extra.iter().cloned().partition(|t| sync.contains_key(t));
@@ -1436,6 +1475,27 @@ mod tests {
         assert!(!named_in(&verto, "CONFLICTS", &krb5("1.22.4-1")));
         assert!(named_in(&verto, "CONFLICTS", &krb5("1.19.3-1")));
         assert!(!named_in(&verto, "REPLACES", &krb5("1.19.3-1")));
+    }
+
+    #[test]
+    fn stands_in_for() {
+        let d = |n: &str, keys: &[(&str, &[&str])]| {
+            let mut d = Desc::from([("NAME".to_string(), vec![n.to_string()]), ("VERSION".to_string(), vec!["2-1".to_string()])]);
+            d.extend(keys.iter().map(|(k, v)| (k.to_string(), v.iter().map(|x| x.to_string()).collect())));
+            d
+        };
+        let mesa = d("mesa", &[("PROVIDES", &["opengl-driver", "libx.so=1-64"])]);
+        let nvidia = d("nvidia", &[("PROVIDES", &["mesa", "opengl-driver"]), ("CONFLICTS", &["mesa"])]);
+        // conflicts だけ、provides だけでは外さない
+        assert!(takes_over(&nvidia, &mesa) && !takes_over(&mesa, &nvidia));
+        assert!(!takes_over(&d("a", &[("CONFLICTS", &["mesa"])]), &mesa) && !takes_over(&d("a", &[("PROVIDES", &["mesa"])]), &mesa));
+        assert!(takes_over(&d("a", &[("REPLACES", &["mesa"])]), &mesa));
+        // mesa に依存するものは、nvidia の provides で足りる。mesa だけが持つもの (版つきの依存や .so) に依存していれば言う
+        let game = d("game", &[("DEPENDS", &["mesa", "opengl-driver", "never"])]);
+        let tool = d("tool", &[("DEPENDS", &["mesa>=2", "libx.so=1-64"])]);
+        let db: BTreeMap<String, (Desc, Vec<String>)> = [&mesa, &game, &tool].map(|d| (get(d, "NAME").to_string(), (d.clone(), vec![]))).into();
+        assert!(broken(&nvidia, &db, &[&nvidia, &game]).is_empty());
+        assert_eq!(broken(&nvidia, &db, &[&nvidia, &game, &tool]), ["tool needs mesa>=2", "tool needs libx.so=1-64"]);
     }
 
     #[test]
