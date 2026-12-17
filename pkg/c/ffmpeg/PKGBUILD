@@ -1,17 +1,28 @@
 # ffmpeg: 動画と音の形を読み書きするライブラリ (libavcodec ...) と ffmpeg / ffprobe (shared, for aios)
 #   Firefox は H.264 や AAC をこれで読む (dlopen)。外のライブラリは使わない (zlib と ALSA だけ)。LGPL のまま
 #   Zig (aarch64-linux-musl) と configure でクロスビルドする。/opt/c に入る
+# x86_64 では ffmpeg-static: 静的な ffmpeg と ffprobe だけ (Arch の ffmpeg は、使わないライブラリをたくさん連れてくる)。aivideo が、
+#   録ったものを mp4 にするのと、配信 (RTMPS) に使う。TLS は mbedtls (4.x で動くようにする直しは mbedtls4.patch)
+#   optfile.patch: 「-/名前 ファイル」で値をファイルから読むのを、プロトコルなどのオプションでも (配信の鍵 rtmp_playpath を、
+#   だれでも見えるプログラムの引数に書かないため)
+#   証明書は -tls_verify 1 -ca_file /etc/ssl/certs/ca-certificates.crt をつけたときだけ確かめる (ffmpeg の既定は確かめない)
 pkgname=ffmpeg
 pkgver=9.1
 pkgrel=1
 pkgdesc='Complete solution to record, convert and stream audio and video: libav* and ffmpeg, ffprobe (shared, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://ffmpeg.org/'
 license=('LGPL-2.1-or-later')
 depends=('musl' 'zlib' 'alsa-lib')
 makedepends=('clang' 'llvm')
-source=("https://ffmpeg.org/releases/ffmpeg-$pkgver.tar.xz")
-sha256sums=('1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433')
+source=("https://ffmpeg.org/releases/ffmpeg-$pkgver.tar.xz" 'mbedtls4.patch' 'optfile.patch')
+sha256sums=('1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433' 'SKIP' 'SKIP')
+if [ "$CARCH" = x86_64 ]; then
+  pkgname=ffmpeg-static
+  pkgdesc='Complete solution to record, convert and stream audio and video: ffmpeg, ffprobe (static, with TLS)'
+  license=('LGPL-3.0-or-later')
+  depends=('ca-certificates')
+fi
 
 # ビルドするマシンの clang と LLVM の道具
 _host_llvm=${HOST_LLVM:-20}
@@ -19,11 +30,27 @@ _host_llvm=${HOST_LLVM:-20}
 prepare() {
   rm -rf "ffmpeg-$pkgver"
   tar -xf "${source[0]##*/}"
+  patch -d "ffmpeg-$pkgver" -p1 < mbedtls4.patch
+  patch -d "ffmpeg-$pkgver" -p1 < optfile.patch
 }
 
 build() {
   . "$startdir/../zig.sh"
   zig_env
+  if [ "$CARCH" = x86_64 ]; then
+    c_deps zlib mbedtls
+    cd "ffmpeg-$pkgver"
+    # mbedtls は LGPL の 3 で (Apache-2.0)。アセンブラ (nasm) は使わない: ここでの仕事は、写すのと AAC だけ。
+    # 古い暗号の RTMPE (ffrtmpcrypt) は作らない (いまの mbedtls にない計算が要る。RTMPS は TLS なので別)
+    ./configure --prefix="$PREFIX" --enable-cross-compile --arch=x86_64 --target-os=linux \
+      --cc="$CC" --cxx="$CXX" --ar="zig ar" --ranlib="zig ranlib" --host-cc="zig cc" --disable-stripping \
+      --pkg-config=pkg-config --pkg-config-flags=--static \
+      --extra-cflags="$CPPFLAGS" --extra-ldflags="-static -s -L$SYSROOT/lib" \
+      --disable-shared --enable-static --disable-doc --disable-debug --disable-autodetect --disable-x86asm \
+      --enable-zlib --enable-version3 --enable-mbedtls --disable-protocol=ffrtmpcrypt --disable-ffplay
+    make
+    return
+  fi
   c_deps zlib alsa-lib
   shared_env
   cd "ffmpeg-$pkgver"
@@ -40,6 +67,11 @@ build() {
 
 package() {
   cd "ffmpeg-$pkgver"
+  if [ "$CARCH" = x86_64 ]; then
+    install -Dm755 -t "$pkgdir/opt/c/bin" ffmpeg ffprobe
+    install -Dm644 COPYING.LGPLv3 "$pkgdir/usr/share/licenses/$pkgname/COPYING.LGPLv3"
+    return
+  fi
   make DESTDIR="$pkgdir" install
   rm -rf "$pkgdir/opt/c/share/ffmpeg/examples"
   install -Dm644 COPYING.LGPLv2.1 "$pkgdir/usr/share/licenses/$pkgname/COPYING.LGPLv2.1"

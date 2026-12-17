@@ -1,0 +1,196 @@
+--- a/libavformat/tls_mbedtls.c
++++ b/libavformat/tls_mbedtls.c
+@@ -20,8 +20,10 @@
+  */
+ 
+ #include <mbedtls/version.h>
++#if MBEDTLS_VERSION_MAJOR < 4
+ #include <mbedtls/ctr_drbg.h>
+ #include <mbedtls/entropy.h>
++#endif
+ #include <mbedtls/net_sockets.h>
+ #include <mbedtls/platform.h>
+ #include <mbedtls/ssl.h>
+@@ -59,7 +61,11 @@
+         return AVERROR(EINVAL);
+     }
+ 
++#if MBEDTLS_VERSION_MAJOR >= 4
++    if ((ret = psa_hash_compute(PSA_ALG_SHA_256, crt.raw.p, crt.raw.len, md, sizeof(md), &n)) != 0) {
++#else
+     if ((ret = mbedtls_sha256(crt.raw.p, crt.raw.len, md, 0)) != 0) {
++#endif
+         mbedtls_x509_crt_free(&crt);
+         return AVERROR(EINVAL);
+     }
+@@ -110,8 +116,29 @@
+     return ret;
+ }
+ 
++#if MBEDTLS_VERSION_MAJOR >= 4
+ static int mbedtls_gen_pkey(mbedtls_pk_context *key)
+ {
++    int ret;
++    psa_key_id_t id = 0;
++    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
++
++    if ((ret = psa_crypto_init()) != PSA_SUCCESS)
++        return ret;
++    psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
++    psa_set_key_bits(&attr, 256);
++    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_HASH | PSA_KEY_USAGE_EXPORT);
++    psa_set_key_algorithm(&attr, PSA_ALG_ECDSA(PSA_ALG_ANY_HASH));
++    if ((ret = psa_generate_key(&attr, &id)) == PSA_SUCCESS)
++        ret = mbedtls_pk_copy_from_psa(id, key);
++    psa_destroy_key(id);
++    if (ret)
++        av_log(NULL, AV_LOG_ERROR, "generating a key returned %d\n", ret);
++    return ret;
++}
++#else
++static int mbedtls_gen_pkey(mbedtls_pk_context *key)
++{
+     int ret = 0;
+     mbedtls_entropy_context entropy;
+     mbedtls_ctr_drbg_context ctr_drbg;
+@@ -148,6 +175,8 @@
+     return ret;
+ }
+ 
++#endif
++
+ static int mbedtls_gen_x509_cert(mbedtls_pk_context *key, char *cert_buf, size_t cert_sz)
+ {
+     int ret = 0;
+@@ -156,18 +185,22 @@
+     struct tm tm;
+     char not_before[16], not_after[16];
+     unsigned char serial[20];
++#if MBEDTLS_VERSION_MAJOR < 4
+     mbedtls_entropy_context entropy;
+     mbedtls_ctr_drbg_context ctr_drbg;
++#endif
+     mbedtls_x509write_cert crt;
+ 
++    mbedtls_x509write_crt_init(&crt);
++#if MBEDTLS_VERSION_MAJOR < 4
+     mbedtls_entropy_init(&entropy);
+     mbedtls_ctr_drbg_init(&ctr_drbg);
+-    mbedtls_x509write_crt_init(&crt);
+ 
+     if ((ret = mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy, NULL, 0)) != 0) {
+         av_log(NULL, AV_LOG_ERROR, "mbedtls_ctr_drbg_seed returned %d\n", ret);
+         goto end;
+     }
++#endif
+ 
+     mbedtls_x509write_crt_set_subject_key(&crt, key);
+     mbedtls_x509write_crt_set_issuer_key(&crt, key);
+@@ -205,15 +238,20 @@
+         goto end;
+     }
+ 
+-    if ((ret = mbedtls_x509write_crt_pem(&crt, cert_buf, cert_sz,
+-                                        mbedtls_ctr_drbg_random, &ctr_drbg)) != 0) {
++    if ((ret = mbedtls_x509write_crt_pem(&crt, cert_buf, cert_sz
++#if MBEDTLS_VERSION_MAJOR < 4
++                                        , mbedtls_ctr_drbg_random, &ctr_drbg
++#endif
++                                        )) != 0) {
+         av_log(NULL, AV_LOG_ERROR, "mbedtls_x509write_crt_pem returned %d\n", ret);
+         goto end;
+     }
+ 
+ end:
++#if MBEDTLS_VERSION_MAJOR < 4
+     mbedtls_entropy_free(&entropy);
+     mbedtls_ctr_drbg_free(&ctr_drbg);
++#endif
+     mbedtls_x509write_crt_free(&crt);
+     return ret;
+ }
+@@ -253,8 +291,10 @@
+     TLSShared tls_shared;
+     mbedtls_ssl_context ssl_context;
+     mbedtls_ssl_config ssl_config;
++#if MBEDTLS_VERSION_MAJOR < 4
+     mbedtls_entropy_context entropy_context;
+     mbedtls_ctr_drbg_context ctr_drbg_context;
++#endif
+     mbedtls_timing_delay_context timer;
+     mbedtls_x509_crt ca_cert;
+     mbedtls_x509_crt own_cert;
+@@ -339,8 +379,10 @@
+     mbedtls_x509_crt_free(&tls_ctx->own_cert);
+     mbedtls_ssl_free(&tls_ctx->ssl_context);
+     mbedtls_ssl_config_free(&tls_ctx->ssl_config);
++#if MBEDTLS_VERSION_MAJOR < 4
+     mbedtls_ctr_drbg_free(&tls_ctx->ctr_drbg_context);
+     mbedtls_entropy_free(&tls_ctx->entropy_context);
++#endif
+     if (!shr->external_sock)
+         ffurl_closep(shr->is_dtls ? &shr->udp : &shr->tcp);
+     return 0;
+@@ -527,7 +569,7 @@
+             goto fail;
+     }
+ 
+-#ifdef MBEDTLS_PSA_CRYPTO_C
++#if defined(MBEDTLS_PSA_CRYPTO_C) || MBEDTLS_VERSION_MAJOR >= 4
+     if ((ret = psa_crypto_init()) != PSA_SUCCESS) {
+         av_log(h, AV_LOG_ERROR, "psa_crypto_init returned %d\n", ret);
+         goto fail;
+@@ -536,8 +578,10 @@
+ 
+     mbedtls_ssl_init(&tls_ctx->ssl_context);
+     mbedtls_ssl_config_init(&tls_ctx->ssl_config);
++#if MBEDTLS_VERSION_MAJOR < 4
+     mbedtls_entropy_init(&tls_ctx->entropy_context);
+     mbedtls_ctr_drbg_init(&tls_ctx->ctr_drbg_context);
++#endif
+     mbedtls_x509_crt_init(&tls_ctx->ca_cert);
+     mbedtls_pk_init(&tls_ctx->priv_key);
+ 
+@@ -570,6 +614,7 @@
+         }
+     }
+ 
++#if MBEDTLS_VERSION_MAJOR < 4
+     // seed the random number generator
+     if ((ret = mbedtls_ctr_drbg_seed(&tls_ctx->ctr_drbg_context,
+                                      mbedtls_entropy_func,
+@@ -578,13 +623,14 @@
+         av_log(h, AV_LOG_ERROR, "mbedtls_ctr_drbg_seed returned %d\n", ret);
+         goto fail;
+     }
++#endif
+ 
+     // load key file
+     if (shr->key_file) {
+         if ((ret = mbedtls_pk_parse_keyfile(&tls_ctx->priv_key,
+                                             shr->key_file,
+                                             tls_ctx->priv_key_pw
+-#if MBEDTLS_VERSION_MAJOR >= 3
++#if MBEDTLS_VERSION_MAJOR == 3
+                                             , mbedtls_ctr_drbg_random,
+                                             &tls_ctx->ctr_drbg_context
+ #endif
+@@ -598,7 +644,7 @@
+                                         strlen(shr->key_buf) + 1,
+                                         NULL,
+                                         0
+-#if MBEDTLS_VERSION_MAJOR >= 3
++#if MBEDTLS_VERSION_MAJOR == 3
+                                         , mbedtls_ctr_drbg_random,
+                                         &tls_ctx->ctr_drbg_context
+ #endif
+@@ -643,7 +689,9 @@
+     // not VERIFY_REQUIRED because we manually check after handshake
+     mbedtls_ssl_conf_authmode(&tls_ctx->ssl_config,
+                               shr->verify ? MBEDTLS_SSL_VERIFY_OPTIONAL : MBEDTLS_SSL_VERIFY_NONE);
++#if MBEDTLS_VERSION_MAJOR < 4
+     mbedtls_ssl_conf_rng(&tls_ctx->ssl_config, mbedtls_ctr_drbg_random, &tls_ctx->ctr_drbg_context);
++#endif
+     mbedtls_ssl_conf_ca_chain(&tls_ctx->ssl_config, &tls_ctx->ca_cert, NULL);
+ 
+     // set own certificate and private key

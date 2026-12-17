@@ -1,0 +1,21 @@
+--- a/fftools/cmdutils.c
++++ b/fftools/cmdutils.c
+@@ -869,7 +869,17 @@
+ 
+         /* AVOptions */
+         if (argv[optindex]) {
+-            ret = opt_default(NULL, opt, argv[optindex]);
++            if (*opt == '/') {
++                char *val = read_file_to_string(argv[optindex]);
++                if (!val) {
++                    av_log(NULL, AV_LOG_ERROR, "Error reading the value for option '%s' "
++                           "from file: %s\n", opt + 1, argv[optindex]);
++                    return AVERROR(EINVAL);
++                }
++                ret = opt_default(NULL, opt + 1, val);
++                av_freep(&val);
++            } else
++                ret = opt_default(NULL, opt, argv[optindex]);
+             if (ret >= 0) {
+                 av_log(NULL, AV_LOG_DEBUG, " matched as AVOption '%s' with "
+                        "argument '%s'.\n", opt, argv[optindex]);
