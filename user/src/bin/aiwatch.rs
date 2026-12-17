@@ -20,6 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const STATE: &str = "/run/aiwatch.json";
 const KEEP_DIR: &str = "/var/lib/aiwatch";
 const KEEP_MAX: usize = 64;
+/// 起こしすぎのスタックを、同じプロセスのものはこの秒数に 1 度だけ残す (ゲームのように、いつも何百回も起きるスレッドが
+/// たくさんあるものを、見えるたびに残さない)
+const STORM_KEEP_S: u64 = 3600;
 /// 長く眠っている、とみなす秒
 const LONG_S: f64 = 10.0;
 /// 起こしすぎ、とみなす 1 秒あたりの回数
@@ -196,6 +199,8 @@ fn main() {
     let mut active: BTreeMap<String, (u64, Value)> = BTreeMap::new();
     // 起こしすぎと混雑で、前の回に 1 度だけ見えたもの (もう 1 度見えたら知らせる)
     let mut pending: BTreeSet<String> = BTreeSet::new();
+    // 起こしすぎのスタックを残した時刻 (プロセスごと)
+    let mut kept: BTreeMap<u64, u64> = BTreeMap::new();
     let mut prev = sample();
     let mut last = std::time::Instant::now();
     let mut rounds = 0;
@@ -220,7 +225,14 @@ fn main() {
             }
             let mut v = f.v;
             v["t"] = json!(now());
+            let storm = v["kind"] == "wake_storm";
+            let pid = v["pid"].as_u64().unwrap_or(0);
+            let again = storm && kept.get(&pid).is_some_and(|t| now().saturating_sub(*t) < STORM_KEEP_S);
+            if storm && !again {
+                kept.insert(pid, now());
+            }
             if let Some(tid) = v["tid"].as_u64()
+                && !again
                 && let Some(p) = keep_stack(tid, v["kind"].as_str().unwrap_or("x"))
             {
                 v["stack_file"] = json!(p);

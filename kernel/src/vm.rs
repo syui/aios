@@ -2954,12 +2954,12 @@ impl PageTable {
         self.vmas.iter().map(|(&s, v)| (s, v))
     }
 
-    /// /proc/PID/maps (Linux と同じ形)。パスは / から (中では先頭の / なしで持っている。
-    /// VLC などは自分の行の最初の / から先を自分のディレクトリと見る)
-    pub fn maps_text(&self) -> alloc::string::String {
-        self.maps_text_named(MapNames::default())
+    /// /proc/PID/maps の行のうち、名前のある (ファイルを写した) 領域だけ
+    pub fn maps_text_files(&self) -> alloc::string::String {
+        self.vmas.iter().filter(|(_, v)| v.name.is_some()).map(|(&s, v)| self.map_line(s, v, MapNames::default()) + "\n").collect()
     }
 
+    /// パスは / から (中では先頭の / なしで持っている。VLC などは自分の行の最初の / から先を自分のディレクトリと見る)。
     /// /proc/PID/maps (Linux の show_map_vma と同じ形): ファイルを写した領域は major:minor と inode の番号、名前の前は
     /// 73 けた目までそろえる。名前のない領域は n の [heap] (brk の範囲にかかるもの)、[stack] (はじめのスタックの番地を
     /// ふくむもの)、[vdso]

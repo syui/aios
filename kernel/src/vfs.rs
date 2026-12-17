@@ -252,6 +252,11 @@ pub trait Inode {
     fn page_cacheable(&self) -> bool {
         false
     }
+    /// 読まれるときに文字で作る中身 (/proc) のみな。開いた口ごとに 1 度作って、つづきはそれを切って渡す (file::read_text。
+    /// Linux の seq_file)。None なら read_at で
+    fn text(&self) -> Option<Result<String, i64>> {
+        None
+    }
     /// 拡張属性 (Linux の xattr_handler)。name は名前空間つき ("user.a")。持たないファイルシステムは EOPNOTSUPP (Linux の
     /// IOP_XATTR のない inode: 手本の Linux の tmpfs も TMPFS_XATTR なし)。許しは呼ぶほう (sysfile の xattr_permission)
     fn getxattr(&self, _name: &str) -> Result<Vec<u8>, i64> {

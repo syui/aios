@@ -371,16 +371,17 @@ pub fn ai_stack(tid: u32) -> Option<alloc::string::String> {
             break;
         }
         for b in &page[..n] {
-            hex.push_str(&alloc::format!("{:02x}", b));
+            hex.push(char::from(b"0123456789abcdef"[(b >> 4) as usize]));
+            hex.push(char::from(b"0123456789abcdef"[(b & 15) as usize]));
         }
         va += n;
     }
     let n = p.comm.iter().position(|&c| c == 0).unwrap_or(16);
     let maps: alloc::vec::Vec<alloc::string::String> = pt
-        .maps_text()
+        .maps_text_files()
         .lines()
         .filter_map(|l| {
-            // 開始-終わり 権限 オフセット 00:00 0 パス (ファイルを写しているものだけ)
+            // 開始-終わり 権限 オフセット 00:00 0 パス
             let f: alloc::vec::Vec<&str> = l.split_whitespace().collect();
             let path = f.get(5)?;
             let (lo, hi) = f[0].split_once('-')?;

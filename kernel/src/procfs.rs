@@ -1477,6 +1477,14 @@ impl Inode for ProcInode {
         Meta { ino: self.ino(), mode, nlink: if mode & S_IFMT == S_IFDIR { self.dir_nlink() } else { 1 }, uid, gid, size, rdev: 0, blocks: 0, mtime: now, ctime: now, atime: now }
     }
 
+    /// 番地で読むもの (mem、pagemap)、文字でないもの (auxv)、自分で切って返すもの (trace、why) のほかはみな
+    fn text(&self) -> Option<Result<String, i64>> {
+        match self.node {
+            Node::Mem(_) | Node::Pagemap(_) | Node::Auxv(_) | Node::AiTrace | Node::AiWhy => None,
+            _ => Some(self.content()),
+        }
+    }
+
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
         // /proc/PID/mem (mem_rw): 位置は番地。読めたところまで。はじめから読めなければ EIO。カーネルのスレッドは 0
         if let Node::Mem(pid) = self.node {

@@ -565,6 +565,40 @@ pub struct OpenFile {
     /// 開いたときに、このファイルの中身の前の許し (FAN_PRE_ACCESS) を待つ印があった: 読む・書く・写す前に聞く (Linux の
     /// FMODE_FSNOTIFY_HSM。あとで置かれた印は、開きなおすまで聞かない)
     pub hsm: bool,
+    /// 読んでいる途中の、文字で作った中身 (Inode::text) と、次に読む位置
+    text: Text,
+}
+
+/// 文字で作った中身と、次に読む位置 (Linux の seq_file の buf と read_pos)
+type Text = Option<alloc::boxed::Box<(String, usize)>>;
+
+/// 文字で作るファイル (Inode::text) の off から読む。前の読みのつづきなら、そのとき作ったものを切って渡す: 読むたびに作ると、
+/// 大きいもの (たくさん写しているプロセスの maps や smaps) は、読む回数だけ時間がかかり、そのあいだ大きなロックを放さない。
+/// ほかの位置なら作りなおす。終わり (0) まで読んだら捨てる。文字で作るものでなければ None
+fn read_text(text: &mut Text, ino: &InodeRef, off: usize, dst: &mut [u8]) -> Option<Result<usize, i64>> {
+    if off == 0 || text.as_ref().is_none_or(|t| t.1 != off) {
+        *text = match ino.text()? {
+            Ok(s) => Some(alloc::boxed::Box::new((s, off))),
+            Err(e) => return Some(Err(e)),
+        };
+    }
+    let t = text.as_mut()?;
+    let rest = t.0.as_bytes().get(off..).unwrap_or(&[]);
+    let n = rest.len().min(dst.len());
+    dst[..n].copy_from_slice(&rest[..n]);
+    t.1 = off + n;
+    if n == 0 && !dst.is_empty() {
+        *text = None;
+    }
+    Some(Ok(n))
+}
+
+/// pread から: 開いた口の、文字で作った中身を使って読む (作るあいだは口を借りない: 中身が自分の口を見ることがある)
+pub fn pread_inode(f: &FileRef, ino: &InodeRef, off: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    let mut text = f.borrow_mut().text.take();
+    let r = read_text(&mut text, ino, off, dst);
+    f.borrow_mut().text = text;
+    r.unwrap_or_else(|| ino.read_at(off, dst))
 }
 
 pub type FileRef = Rc<RefCell<OpenFile>>;
@@ -611,6 +645,7 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
         nonotify: flags & O_PATH != 0,
         noperm: crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0,
         hsm,
+        text: None,
     }))
 }
 
@@ -1596,7 +1631,11 @@ impl OpenFile {
             Kind::Inode(ino, path) => {
                 // ext4 のふつうのファイルはページキャッシュを通す (次からロックなしで読めるように)
                 let off = self.offset;
-                let n = if ino.page_cacheable() { crate::vm::read_cached(ino, self.offset, dst)? } else { ino.read_at(self.offset, dst)? };
+                let n = if ino.page_cacheable() {
+                    crate::vm::read_cached(ino, self.offset, dst)?
+                } else {
+                    read_text(&mut self.text, ino, self.offset, dst).unwrap_or_else(|| ino.read_at(self.offset, dst))?
+                };
                 self.offset += n;
                 if !dst.is_empty()
                     && let Some((ev, _)) = ino.poll_event()
@@ -1662,6 +1701,7 @@ impl OpenFile {
                 if append == Some(false) && ino.append_only() {
                     return Err(-crate::cred::EPERM);
                 }
+                self.text = None;
                 let append = append.unwrap_or(self.flags & O_APPEND != 0);
                 if append {
                     self.offset = ino.meta().size as usize;
