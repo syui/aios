@@ -10,6 +10,8 @@
 //   Tab                 補完 (候補は complete のプラグイン)。決まらなければ候補を出し、
 //                       もう一度 Tab で選ぶ (Tab / S-Tab / 矢印、Enter で決める)
 //   C-c                 打ちかけの行を捨てる    Enter 決める
+// 貼りつけ: 端末に ?2004 を頼んでおき、囲まれて (ESC[200~ … ESC[201~) 届いたものは、改行があっても動かさずに行に入れる
+// (Enter を押すまで動かない。見てから決められる)。何行かの文は、画面に入らなければカーソルのまわりだけを描く
 // bindkey で結んだキーは、上のものより先にプラグインの機能を呼ぶ ("C-p C-p" のように 2 つ続けても)。
 // 打っている行に続くもの (suggest のプラグイン) は、グレーで出す。
 // 行の色 (highlight のプラグイン。zsh-syntax-highlighting のように) は、行が変わるたびに聞く。
@@ -126,9 +128,16 @@ fn clip(s: &str, w: usize) -> String {
     out
 }
 
-fn term_cols() -> usize {
+/// 端末の大きさ (桁、行)。わからなければ 80 x 24
+fn term_size() -> (usize, usize) {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 { ws.ws_col as usize } else { 80 }
+    unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) };
+    let or = |n: u16, d| if n > 0 { n as usize } else { d };
+    (or(ws.ws_col, 80), or(ws.ws_row, 24))
+}
+
+fn term_cols() -> usize {
+    term_size().0
 }
 
 /// 編集している (端末を raw にしている) あいだ
@@ -233,6 +242,29 @@ fn read_key_within(ms: i32) -> Option<Key> {
     read_key()
 }
 
+/// 囲まれた貼りつけ (ESC[200~ のあと) の中身。ESC[201~ までか、1 秒たっても続きが来なければそこまで。
+/// 改行は \n に、タブのほかの制御文字は落とす (端末に描くので)。終わりの改行も落とす
+fn read_paste() -> String {
+    const END: &[u8] = b"\x1b[201~";
+    let mut b = Vec::new();
+    while let Some(c) = read_byte_within(1000) {
+        b.push(c);
+        if b.ends_with(END) {
+            b.truncate(b.len() - END.len());
+            break;
+        }
+    }
+    let t = String::from_utf8_lossy(&b).replace("\r\n", "\n").replace('\r', "\n");
+    t.trim_end_matches('\n').chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()).collect()
+}
+
+/// 囲まれた貼りつけを端末に頼む / やめる
+fn bracketed_paste(on: bool) {
+    if std::env::var_os("TERM").is_some_and(|t| t != "dumb") {
+        print_flush(if on { "\x1b[?2004h" } else { "\x1b[?2004l" });
+    }
+}
+
 /// キーの名前 (bindkey の書き方): "C-r" "M-f" "Tab" "Enter" "Esc" "BS" ...。名前のないものは None
 fn key_name(k: &Key) -> Option<String> {
     Some(match k {
@@ -288,9 +320,9 @@ fn print_flush(s: &str) {
 struct Line {
     buf: Vec<char>,
     pos: usize,
-    /// 前に描いたときの、カーソルの行 (プロンプトの頭から)
+    /// 前に描いたときの、カーソルの行 (描いたものの頭から)
     row: usize,
-    /// 前に描いたときの、最後の行 (プロンプトの頭から。下に出したものはのぞく)
+    /// 前に描いたときの、最後の行 (描いたものの頭から。下に出したものはのぞく)
     end_row: usize,
     /// 色 (highlight のプラグイン): どの行に対するものかと、(始め, 終わり, SGR) の並び (文字の番号)
     hl_for: String,
@@ -308,10 +340,74 @@ impl Line {
     }
 
     fn insert(&mut self, s: &str) {
-        for c in s.chars() {
-            self.buf.insert(self.pos, c);
-            self.pos += 1;
+        let n = self.buf.len();
+        self.buf.splice(self.pos..self.pos, s.chars());
+        self.pos += self.buf.len() - n;
+    }
+}
+
+/// 行を端末の行に割りつけたもの
+#[derive(Default)]
+struct Rows {
+    cols: usize,
+    /// 描くものと、次の行へ改行して移るか (false は端末が折りかえす: 選んでコピーしても 1 行のまま)
+    rows: Vec<(String, bool)>,
+    /// いまの行の幅
+    col: usize,
+    /// いまの色 (SGR)
+    sgr: String,
+}
+
+impl Rows {
+    fn new(cols: usize, col: usize) -> Rows {
+        Rows { cols, rows: vec![(String::new(), false)], col, sgr: String::new() }
+    }
+
+    fn text(&mut self) -> &mut String {
+        &mut self.rows.last_mut().unwrap().0
+    }
+
+    /// 次の行へ (色は行ごとに閉じる。一部だけを描いてもくずれないように)
+    fn next(&mut self, hard: bool) {
+        let sgr = std::mem::take(&mut self.sgr);
+        self.color("");
+        self.rows.last_mut().unwrap().1 = hard;
+        self.rows.push((String::new(), false));
+        self.col = 0;
+        self.color(&sgr);
+    }
+
+    fn color(&mut self, sgr: &str) {
+        if sgr != self.sgr {
+            let s = if sgr.is_empty() { "\x1b[0m".into() } else { format!("\x1b[{}m", sgr) };
+            self.text().push_str(&s);
+            self.sgr = sgr.to_string();
         }
+    }
+
+    /// 1 文字を置き、置いた場所 (行、桁) を返す
+    fn put(&mut self, c: char) -> (usize, usize) {
+        if c == '\n' {
+            let at = (self.rows.len() - 1, self.col.min(self.cols - 1));
+            self.next(true);
+            return at;
+        }
+        let w = if c == '\t' { 1 } else { char_width(c) };
+        if self.col + w > self.cols {
+            self.next(false);
+        }
+        let at = (self.rows.len() - 1, self.col);
+        if c == '\t' {
+            // タブは 8 桁ごとまでの空白に (行の右端を越えない)
+            let to = (self.col / 8 * 8 + 8).min(self.cols);
+            let pad = " ".repeat(to - self.col);
+            self.text().push_str(&pad);
+            self.col = to;
+        } else {
+            self.text().push(c);
+            self.col += w;
+        }
+        at
     }
 }
 
@@ -355,17 +451,18 @@ impl Editor {
         self.file = file;
     }
 
-    /// 履歴に足す (空の行と、前と同じ行は足さない)
+    /// 履歴に足す (空の行と、前と同じ行は足さない。何行かの文は、ファイルが 1 行 1 つなので、ここにだけ)
     pub fn add(&mut self, line: &str) {
         let line = line.trim_end_matches('\n');
-        if line.trim().is_empty() || self.history.last().is_some_and(|l| l == line) || line.contains('\n') {
+        if line.trim().is_empty() || self.history.last().is_some_and(|l| l == line) {
             return;
         }
         self.history.push(line.to_string());
         if self.history.len() > self.size {
             self.history.remove(0);
         }
-        if let Some(f) = &self.file
+        if !line.contains('\n')
+            && let Some(f) = &self.file
             && let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f)
         {
             let _ = writeln!(fh, "{}", line);
@@ -383,7 +480,9 @@ impl Editor {
             };
         };
         EDITING.store(true, std::sync::atomic::Ordering::Relaxed);
+        bracketed_paste(true);
         let r = self.edit(prompt, ctx, pl);
+        bracketed_paste(false);
         EDITING.store(false, std::sync::atomic::Ordering::Relaxed);
         unsafe { libc::tcsetattr(0, libc::TCSADRAIN, &old) };
         r
@@ -413,7 +512,7 @@ impl Editor {
 
     /// 打っている行に続くもの (グレーで出す。suggest のプラグイン)
     fn suggestion(&self, l: &Line, pl: &mut Plugins) -> Option<String> {
-        if l.buf.is_empty() || l.pos != l.buf.len() || !pl.wants("suggest") {
+        if l.buf.is_empty() || l.pos != l.buf.len() || l.buf.contains(&'\n') || !pl.wants("suggest") {
             return None;
         }
         let r = pl.ask("suggest", json!({ "line": l.text() }))?;
@@ -439,7 +538,9 @@ impl Editor {
             "home": ctx.home,
             "histfile": self.file.clone().unwrap_or_default(),
         });
+        bracketed_paste(false);
         let r = pl.key(b, ev).unwrap_or(json!({}));
+        bracketed_paste(true);
         if let Some(t) = r["line"].as_str() {
             l.set(t);
             if let Some(p) = r["pos"].as_u64() {
@@ -652,6 +753,7 @@ impl Editor {
                             l.buf.remove(l.pos);
                         }
                     }
+                    b"200~" => l.insert(&read_paste()),
                     _ => continue,
                 },
                 Key::Alt(b'b') => l.pos = word_left(&l.buf, l.pos),
@@ -749,67 +851,78 @@ impl Editor {
 
     /// プロンプトと行 (とグレーの候補、下に出す行) を描きなおして、カーソルを pos へ
     fn draw(&self, prompt: &str, l: &mut Line, sug: Option<&str>, below: &[String]) {
-        let cols = term_cols();
+        let (cols, height) = term_size();
         let mut out = String::new();
         // 前に描いた頭へ
         if l.row > 0 {
             out.push_str(&format!("\x1b[{}A", l.row));
         }
         out.push_str("\r\x1b[J");
-        out.extend(prompt.chars().filter(|&c| c != '\x01' && c != '\x02'));
         // プロンプトが何行かあれば、最後の行の幅から
-        let pn = prompt.matches('\n').count();
         let pw = str_width(prompt.rsplit('\n').next().unwrap_or(prompt));
-        out.push_str(&colored(l));
-        let mut total = pw + l.buf.iter().map(|&c| char_width(c)).sum::<usize>();
+        let over = pw.saturating_sub(1) / cols;
+        let head = prompt.matches('\n').count() + over;
+        let mut v = Rows::new(cols, pw - over * cols);
+        // 色は、今の行のものなら
+        let hl: &[_] = if l.hl_for.chars().eq(l.buf.iter().copied()) { &l.hl } else { &[] };
+        let mut at = None;
+        for (i, &c) in l.buf.iter().enumerate() {
+            v.color(hl.iter().find(|(a, b, _)| (*a..*b).contains(&i)).map_or("", |h| &h.2));
+            let p = v.put(c);
+            if i == l.pos {
+                at = Some(p);
+            }
+        }
+        v.color("");
         if let Some(s) = sug {
-            out.push_str("\x1b[90m");
+            v.color("90");
+            for c in s.chars() {
+                let p = v.put(c);
+                at.get_or_insert(p);
+            }
+            v.color("");
+        }
+        // 行の終わりちょうどなら、カーソルを次の行の頭へ
+        if v.col >= cols {
+            v.next(true);
+        }
+        let (row, col) = at.unwrap_or((v.rows.len() - 1, v.col));
+        // 画面に入らなければ、カーソルのまわりだけ (入るだけの頭か、カーソルの行まで。プロンプトは頭を描くときだけ)
+        let room = height.saturating_sub(below.len()).max(1);
+        let (mut head, mut from, mut to) = (head, 0, v.rows.len());
+        if head + to > room {
+            if head + row < room {
+                to = room - head;
+            } else {
+                (head, from, to) = (0, row + 1 - room.min(row + 1), row + 1);
+            }
+        }
+        if from == 0 {
+            out.extend(prompt.chars().filter(|&c| c != '\x01' && c != '\x02'));
+        }
+        for (i, (s, hard)) in v.rows[from..to].iter().enumerate() {
             out.push_str(s);
-            out.push_str("\x1b[0m");
-            total += str_width(s);
+            if *hard && from + i + 1 < to {
+                out.push_str("\r\n");
+            }
         }
-        let at = pw + l.buf[..l.pos].iter().map(|&c| char_width(c)).sum::<usize>();
-        // 行の終わりちょうどで折り返したら、カーソルを次の行の頭へ
-        if total > 0 && total % cols == 0 {
-            out.push_str("\r\n");
-        }
-        let mut cur_row = total / cols;
-        l.end_row = pn + cur_row;
+        l.row = head + row - from;
+        l.end_row = head + to - from - 1;
         for b in below {
             out.push_str("\r\n");
             out.push_str(&clip(b, cols.saturating_sub(1)));
             out.push_str("\x1b[0m");
-            cur_row += 1;
         }
-        let (row, col) = (at / cols, at % cols);
-        if cur_row > row {
-            out.push_str(&format!("\x1b[{}A", cur_row - row));
+        let up = l.end_row + below.len() - l.row;
+        if up > 0 {
+            out.push_str(&format!("\x1b[{}A", up));
         }
         out.push('\r');
         if col > 0 {
             out.push_str(&format!("\x1b[{}C", col));
         }
-        l.row = pn + row;
         print_flush(&out);
     }
-}
-
-/// 行を色つきで (色が今の行のものなら)。色のないところはそのまま
-fn colored(l: &Line) -> String {
-    if l.hl.is_empty() || l.hl_for != l.text() {
-        return l.text();
-    }
-    let mut out = String::new();
-    for (i, &c) in l.buf.iter().enumerate() {
-        if let Some((_, _, sgr)) = l.hl.iter().find(|(a, _, _)| *a == i) {
-            out.push_str(&format!("\x1b[{}m", sgr));
-        }
-        out.push(c);
-        if l.hl.iter().any(|(_, b, _)| *b == i + 1) {
-            out.push_str("\x1b[0m");
-        }
-    }
-    out
 }
 
 /// 候補を語と置きかえる: before (置きかえる前の行) の start から語の終わりまでを c.text に
@@ -862,7 +975,7 @@ fn menu_lines(cands: &[Cand], sel: Option<usize>) -> Vec<String> {
 
 /// 語の区切り (空白、; | & < > ( )。\ で消したものはのぞく)
 fn is_break(b: &[char], i: usize) -> bool {
-    " \t;|&<>()".contains(b[i]) && !(i > 0 && b[i - 1] == '\\')
+    " \t\n;|&<>()".contains(b[i]) && !(i > 0 && b[i - 1] == '\\')
 }
 
 /// 補完: (置きかえる語の頭, 候補)。候補は complete のプラグインが出す
@@ -915,10 +1028,10 @@ fn word_right(b: &[char], mut p: usize) -> usize {
 /// C-w: 前の 1 語 (空白で区切る) を消す
 fn kill_word_back(l: &mut Line) {
     let mut p = l.pos;
-    while p > 0 && l.buf[p - 1] == ' ' {
+    while p > 0 && l.buf[p - 1].is_whitespace() {
         p -= 1;
     }
-    while p > 0 && l.buf[p - 1] != ' ' {
+    while p > 0 && !l.buf[p - 1].is_whitespace() {
         p -= 1;
     }
     l.buf.drain(p..l.pos);

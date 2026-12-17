@@ -2,9 +2,9 @@
 # 対話する aish のテスト (test/aish.sh から): python3 test/aish-tty.py AISH PLUGINS
 #   端末 (pty) につないでキーを打ち、出てくるもの (色のエスケープ) を見る: aish-highlight の色、Tab の補完
 #   (aish-complete)、履歴の続きのグレー (aish-suggest) と → で決める、aish-time の終了コード、履歴のファイル、
-#   うしろのジョブが端末の設定を変えたときに raw にもどすこと。
+#   うしろのジョブが端末の設定を変えたときに raw にもどすこと、貼りつけ (動かさずに行に入れる)。
 #   aish -c と MCP のテストではためせない、人が打つときの顔。tmux なしで CI でも動く
-import fcntl, os, pty, select, shutil, struct, sys, tempfile, termios, time
+import fcntl, os, pty, re, select, shutil, struct, sys, tempfile, termios, time
 
 aish, plugins = sys.argv[1], sys.argv[2]
 work = tempfile.mkdtemp()
@@ -33,7 +33,8 @@ def expect(want, timeout=5):
     # want が出るまで読む (プラグインの答えは打ったあとに少しおくれて来る)
     global buf
     end = time.time() + timeout
-    while want.encode() not in buf:
+    # 貼りつけの合図 (?2004) は、それを見るときのほかは、ないものとして
+    while want.encode() not in buf and want.encode() not in re.sub(rb'\x1b\[\?2004[hl]', b'', buf):
         left = end - time.time()
         if left <= 0 or not select.select([fd], [], [], left)[0]:
             return False
@@ -54,7 +55,12 @@ def key(s):
     os.write(fd, s.encode())
 
 
-check('prompt', expect('ready$ '))
+def prompt():
+    # 次のプロンプト (打てるようになると ?2004h が出る。Enter を押したときの描きなおしにも 'ready$ ' があるので)
+    return expect('\x1b[?2004h') and expect('ready$ ')
+
+
+check('prompt', prompt())
 # aish-highlight: ないコマンドは太い赤
 key('ech')
 check('highlight unknown command', expect('\x1b[1;31mech'))
@@ -62,25 +68,48 @@ check('highlight unknown command', expect('\x1b[1;31mech'))
 key('\t')
 check('tab completes', expect('\x1b[32mecho'))
 key('\x15echo hello-aish\r')
-check('run a line', expect('\r\nhello-aish\r\n') and expect('ready$ '))
+check('run a line', expect('\r\nhello-aish\r\n') and prompt())
 # aish-suggest: 打っている行に続く履歴をグレーで、→ で決める
 key('echo he')
 check('suggest from history', expect('\x1b[90mllo-aish'))
 key('\x1b[C\r')
-check('right arrow takes the suggestion', expect('\r\nhello-aish\r\n') and expect('ready$ '))
+check('right arrow takes the suggestion', expect('\r\nhello-aish\r\n') and prompt())
 # 人が打つときも配列は bash と同じ (0 から、$a は最初の要素)
 key('a=(x y z); echo "[$a ${a[1]}]"\r')
-check('arrays as bash', expect('\r\n[x y]\r\n') and expect('ready$ '))
+check('arrays as bash', expect('\r\n[x y]\r\n') and prompt())
 # うしろのジョブが端末の設定を変えても (SIGTTOU を無視して stty で、Enter が \n になり、行でまとめて読むように)、
 # aish はキーを待ちながら見なおして raw にもどす
 key('(trap "" TTOU; sleep 0.3; stty icrnl icanon echo </dev/tty) &\r')
-check('background stty', expect('ready$ '))
+check('background stty', prompt())
 time.sleep(1.5)
 key('echo after-stty\r')
-check('raw again after a background stty', expect('\r\nafter-stty\r\n') and expect('ready$ '))
+check('raw again after a background stty', expect('\r\nafter-stty\r\n') and prompt())
+# 貼りつけ (?2004): 端末に頼み、囲まれて届いたものは、改行があっても動かさずに行に入れる。Enter でまとめて
+paste = lambda s: key('\x1b[200~' + s + '\x1b[201~')
+key('\r')
+check('asks for bracketed paste', expect('\x1b[?2004l') and prompt())
+paste('echo one > p1\r\necho "t\tb"\recho 日本\x1b[31m\x07\r')
+check('a paste is shown, not run', expect('日本[31m') and not expect('\r\nt\tb', 0.7) and not os.path.exists(work + '/p1'))
+key('\x7f\x7f\x7f\x7f語\r')
+check('enter runs the pasted lines', expect('\r\nt\tb\r\n日本語\r\n') and prompt() and os.path.exists(work + '/p1'))
+key('\x10')
+check('pasted lines in the history', expect('\r\necho 日本語'))
+key('\x03')
+check('cleared', expect('^C') and prompt())
+# まんなかに貼る。終わりの改行は落とす
+key('echo []\x1b[D')
+paste('ab cd\n')
+check('paste in the middle', expect('[ab cd]'))
+key('\r')
+check('paste in the middle runs', expect('\r\n[ab cd]\r\n') and prompt())
+# 画面 (24 行) より長いもの: 入る分だけを描き、動かすのはみんな
+paste('\n'.join('echo n%d | tr n N' % i for i in range(60)))
+check('a long paste', expect('n59') and buf.count(b'\r\n') <= 24)
+key('\r')
+check('a long paste runs', expect('\r\nN0\r\n') and expect('\r\nN59\r\n') and prompt())
 # aish-time: しくじったときの終了コード
 key('false\r')
-check('time shows exit', expect('\x1b[31mexit 1') and expect('ready$ '))
+check('time shows exit', expect('\x1b[31mexit 1') and prompt())
 # exit だけなら前のコマンド (false) の 1 で終わる (bash と同じ)
 key('exit 0\r')
 # 終わらなければ (Enter が届かないなど) 5 秒で止めて FAIL に
