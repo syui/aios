@@ -27,6 +27,7 @@ pub const KEY_DELETE: u16 = 111;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
 pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
 
 /// xkb の修飾キーの印 (wl_keyboard.modifiers と同じ)
 pub const MOD_SHIFT: u32 = 1;

@@ -15,7 +15,7 @@ bindsym $mod+Shift+q kill
 set $browser firefox
 bindsym $mod+b exec $browser
 
-# 窓を移る / 窓を動かす
+# 窓を移る / 窓を動かす。浮いた窓は、その向きに 20 画素ずつ (押しつづけると動きつづける)
 bindsym $mod+h focus left
 bindsym $mod+j focus down
 bindsym $mod+k focus up
@@ -24,14 +24,14 @@ bindsym $mod+Left focus left
 bindsym $mod+Down focus down
 bindsym $mod+Up focus up
 bindsym $mod+Right focus right
-bindsym $mod+Shift+h move left
-bindsym $mod+Shift+j move down
-bindsym $mod+Shift+k move up
-bindsym $mod+Shift+l move right
-bindsym $mod+Shift+Left move left
-bindsym $mod+Shift+Down move down
-bindsym $mod+Shift+Up move up
-bindsym $mod+Shift+Right move right
+bindsym $mod+Shift+h move left 20 px
+bindsym $mod+Shift+j move down 20 px
+bindsym $mod+Shift+k move up 20 px
+bindsym $mod+Shift+l move right 20 px
+bindsym $mod+Shift+Left move left 20 px
+bindsym $mod+Shift+Down move down 20 px
+bindsym $mod+Shift+Up move up 20 px
+bindsym $mod+Shift+Right move right 20 px
 
 # ワークスペース
 bindsym $mod+1 workspace number 1
@@ -62,15 +62,22 @@ bindsym $mod+w layout tabbed
 bindsym $mod+f fullscreen
 
 # 浮かせる窓: ダイアログ (親のある窓) と大きさの決まった窓は、タイルに入れずに浮かせる
-#   $mod+Shift+space で浮かせる / タイルに戻す。$mod を押しながら左ボタンでドラッグして動かす
-#   ほかに浮かせたいものは for_window [app_id="..."] floating enable (app_id で)
+#   $mod+Shift+space で浮かせる / タイルに戻す。$mod+space で、浮いた窓とタイルの窓のあいだを移る
+#   大きさは $mod+Ctrl+矢印。マウスなら、$mod を押しながら左ボタンでドラッグして動かし、右ボタンで大きさを変える
+#   ほかに浮かせたいものは for_window [app_id="..."] floating enable (app_id で。".*" なら、どの窓も浮かせる)
 floating_modifier $mod
 bindsym $mod+Shift+space floating toggle
-# for_window [app_id="aiterm"] floating enable
+bindsym $mod+space focus mode_toggle
+bindsym $mod+Ctrl+Left resize shrink width 20 px
+bindsym $mod+Ctrl+Right resize grow width 20 px
+bindsym $mod+Ctrl+Up resize shrink height 20 px
+bindsym $mod+Ctrl+Down resize grow height 20 px
+# for_window [app_id=".*"] floating enable
 
 # 壁紙の窓: 選んだ app_id の窓を、どのワークスペースでもいちばん下に画面いっぱいに出す。キーもマウスも渡さない
-#   Space を押したまま Enter を押しつづける (0.3 秒) と中に入り、その窓だけが映って、キーとマウスはみんなそちらへ。
-#   もう一度同じことをすると出る。窓の app_id は、窓が出たときに aiwm のログに出る (journalctl -u aiwm)
+#   wallpaper toggle で中に入り、その窓だけが映って、キーとマウスはみんなそちらへ。もう一度押すと出る
+#   既定は、x86_64 (PC) は Alt+Enter、aarch64 は Alt が $mod なので Space を押したまま Enter を押しつづける (0.3 秒)
+#   窓の app_id は、窓が出たときに aiwm のログに出る (journalctl -u aiwm)
 # for_window [app_id="..."] wallpaper enable
 bindsym Space+Return wallpaper toggle
 

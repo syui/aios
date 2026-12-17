@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+# aiwm の浮いた窓 (自由ウィンドウ) を、キーボードとマウスで動かして確かめる (aarch64 の VM。画面は virtio-gpu)
+#   test/aiwm-float.py [--kernel .|FILE|COMMIT]
+# desktop/examples/wlprobe の 320x200 の窓を、/etc/aiwm/config の決まったキー (修飾キーは Mod1) で使う。見ること:
+#   - for_window [app_id=".*"] floating enable で、どの窓も浮く。同じところに出る窓は、ずらして重ねる
+#   - $mod+Shift+矢印 で動き、押しつづけると動きつづける。窓の外へは逃げない
+#   - $mod+Ctrl+矢印 で大きさが変わる。$mod+矢印 でほかの窓へ移って、いちばん上に出る
+#   - $mod を押しながら、左ボタンのドラッグで動き、右ボタンのドラッグで大きさが変わる (窓にはボタンが届かない)
+#   - 全画面にして、もどすと、もとの場所と大きさ。タイルに戻して、また浮かせられる
+import importlib.util, os, re, sys, time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+spec = importlib.util.spec_from_file_location('wall', ROOT + '/test/aiwm-wall.py')
+wall = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(wall)
+check, log, vm = wall.check, wall.log, wall.vm
+
+A, B, DESK = (0xa0, 0x40, 0x40), (0x40, 0x60, 0x40), (0x20, 0x30, 0x40)
+CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()) + '''
+output * bg #203040 solid_color
+for_window [app_id=".*"] floating enable
+bindsym Mod1+a exec /tmp/wlprobe a a04040 > /tmp/a.log
+bindsym Mod1+s exec /tmp/wlprobe s 406040 > /tmp/s.log
+'''
+
+
+def shot():
+    f = wall.OUT + '/shot.ppm'
+    vm('shot', f)
+    b = open(f, 'rb').read()
+    w, h = map(int, b.split(b'\n', 2)[1].split())
+    return w, h, b[-w * h * 3:]
+
+
+def box(color):
+    # その色の画素を囲む四角 (x, y, 幅, 高さ)
+    w, h, px = shot()
+    want = bytes(color)
+    xs, ys = [], []
+    for y in range(h):
+        row = px[y * w * 3:(y + 1) * w * 3]
+        i = row.find(want)
+        while i >= 0 and i % 3:
+            i = row.find(want, i + 1)
+        if i < 0:
+            continue
+        j = row.rfind(want)
+        while j % 3:
+            j = row.rfind(want, 0, j + 2)
+        xs += [i // 3, j // 3]
+        ys.append(y)
+    return (min(xs), ys[0], max(xs) - min(xs) + 1, ys[-1] - ys[0] + 1) if ys else None
+
+
+def buttons(name):
+    return [l for l in log(name) if l.startswith('button')]
+
+
+def steps(q):
+    sw, sh, _ = shot()
+
+    def drag(button, dx, dy):
+        q.key('alt', True)
+        q.ev(('btn', {'down': True, 'button': button}))
+        for _ in range(10):
+            q.move(dx // 10, dy // 10)
+        q.ev(('btn', {'down': False, 'button': button}))
+        q.key('alt', False)
+        time.sleep(0.5)
+
+    q.tap('alt', 'a')
+    time.sleep(1)
+    a = box(A)
+    check('a new window floats in the middle, at its own size', a and a[2:] == (320, 200) and abs(a[0] * 2 + 320 - sw) <= 1, a)
+    if not a:
+        return
+    q.tap('alt', 's')
+    time.sleep(1)
+    b = box(B)
+    check('the next one is put a little lower right, on top', b == (a[0] + 32, a[1] + 32, 320, 200), (a, b))
+
+    for _ in range(3):
+        q.tap('alt', 'shift', 'left')
+    q.tap('alt', 'shift', 'up')
+    time.sleep(0.3)
+    check('$mod+Shift+arrows move it 20 pixels at a time', box(B) == (b[0] - 60, b[1] - 20, 320, 200), (b, box(B)))
+    for k in ('alt', 'shift', 'left'):
+        q.key(k, True)
+    time.sleep(3)
+    for k in ('left', 'shift', 'alt'):
+        q.key(k, False)
+    time.sleep(0.3)
+    c = box(B)
+    check('held, it keeps moving, and a part stays on the screen', c and c[0] == 0 and c[2] == 32, c)
+    n = len([l for l in log('s') if l.startswith('key 105')])
+    check('  the window does not get those keys', n == 0, log('s')[-6:])
+    for _ in range(16):
+        q.tap('alt', 'shift', 'right')
+    time.sleep(0.3)
+    b = box(B)
+    check('  and it comes back', b and b[2:] == (320, 200), b)
+
+    for _ in range(2):
+        q.tap('alt', 'ctrl', 'right')
+    q.tap('alt', 'ctrl', 'up')
+    time.sleep(0.5)
+    check('$mod+Ctrl+arrows change its size, the corner stays', box(B) == (b[0], b[1], 360, 180), (b, box(B)))
+    check('  the window was told', 'configure 360x180 [4]' in log('s'), log('s')[-5:])
+
+    q.tap('alt', 'right')
+    time.sleep(0.4)
+    check('$mod+arrow goes to the other window, and puts it on top', box(A) == a and log('a')[-1] != 'kbd leave' and 'kbd leave' in log('s'), (a, box(A)))
+    q.tap('alt', 'f')
+    time.sleep(0.5)
+    check('full screen', box(A) == (0, 0, sw, sh), box(A))
+    q.tap('alt', 'shift', 'right')
+    q.tap('alt', 'f')
+    time.sleep(0.5)
+    check('  and back to the same place and size', box(A) == a, (a, box(A)))
+
+    q.move(-2 * sw, -2 * sh)
+    q.move(a[0] + 200, a[1] + 150)
+    drag('left', 100, 50)
+    check('$mod and the left button drag it', box(A) == (a[0] + 100, a[1] + 50, 320, 200), (a, box(A)))
+    drag('right', 80, 40)
+    check('$mod and the right button change its size', box(A) == (a[0] + 100, a[1] + 50, 400, 240), (a, box(A)))
+    check('  the window does not get the buttons', buttons('a') == [], buttons('a'))
+    q.click()
+    check('  without $mod it does', buttons('a') == ['button 0x110 1', 'button 0x110 0'], buttons('a'))
+
+    q.tap('alt', 'shift', 'spc')
+    time.sleep(0.5)
+    t = box(A)
+    check('$mod+Shift+space: tiled, under the floating one', t and t[2] > sw * 0.95 and t[3] > sh * 0.9 and box(B) is not None, t)
+    q.tap('alt', 'spc')
+    q.tap('a')
+    check('$mod+space goes to the floating one', 'key 30 1' in log('s'), log('s')[-5:])
+    q.tap('alt', 'spc')
+    q.tap('alt', 'shift', 'spc')
+    time.sleep(0.5)
+    f = box(A)
+    check('  and floats again, at three quarters', f and f[2:] == (t[2] * 3 // 4, t[3] * 3 // 4) and f[0] == t[0] + t[2] // 8, (t, f))
+
+
+wall.CONF, wall.steps = CONF, steps
+if __name__ == '__main__':
+    wall.main()

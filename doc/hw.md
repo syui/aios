@@ -475,6 +475,16 @@ NVIDIA の GPU (`aiwm: 1920x1080 (drm, flip, client buffers on a plane)`): CPU �
   大きさが変わると GPU のエラーで止まる。Linux でも同じ)
 - たしかめ: `test/aiwm-wall.py --kernel .` (VM でキーボードとマウスを動かし、届いたものを desktop/examples/wlprobe が書く)
 
+### 浮いた窓 (自由ウィンドウ)
+
+`for_window [app_id=".*"] floating enable` と書けば、どの窓もはじめから浮く (ひとつだけなら `$mod+Shift+space`)。キーだけで、
+動かす (`move left 20 px`)、大きさを変える (`resize grow width 20 px`)、ほかの窓へ移る (`focus left`。移った窓がいちばん上) が
+でき、動かすのと大きさは、押しつづけると続く。マウスなら `floating_modifier` を押しながら、左ボタンで動かし、右ボタンで大きさを変える。
+
+- 大きさは、人が決めるまで窓にまかせる (configure は 0x0)。決めたあとは、窓の min_size と max_size のあいだで、画面まで
+- 動かしても、つかめるところ (32 画素) は画面に残る。同じところに出る窓は、ずらして重ねる
+- たしかめ: `test/aiwm-float.py --kernel .`
+
 ### 動かしかたとくらべかた
 
 ホストに画面 (X か Wayland。なければ Xvfb) を用意して、GL のある画面で起こす: `AIOS_DISPLAY=sdl,gl=on` (bin/run.sh は

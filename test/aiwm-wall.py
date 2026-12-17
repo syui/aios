@@ -20,6 +20,7 @@ bindsym Mod1+Return exec /tmp/wlprobe term 406040 > /tmp/term.log
 bindsym Mod1+w exec /tmp/wlprobe wall 4040a0 late > /tmp/late.log
 bindsym Mod1+n exec /tmp/wlprobe "" 404040 > /tmp/none.log
 bindsym Space+Return wallpaper toggle
+bindsym Mod4+Return wallpaper toggle
 bindsym Mod1+t exec /tmp/aiterm -e /bin/sleep 60
 bindsym Mod1+y exec /tmp/aiterm --opacity 1 -e /bin/sleep 60
 bindsym Mod1+3 workspace number 3
@@ -147,7 +148,7 @@ def main():
         print(vm('run', 'cat /tmp/aiwm.log').strip())
     finally:
         vm('stop')
-    print('aiwm-wall: %d failed' % bad)
+    print('%s: %d failed' % (os.path.basename(sys.argv[0])[:-3], bad))
     sys.exit(1 if bad else 0)
 
 
@@ -214,6 +215,18 @@ def steps(q):
     q.click()
     check('  and gets the keys and the pointer', {'key 30 1', 'button 0x110 1'} <= set(inputs(log('term'))[m:]) and inputs(log('wall'))[n:] == [], (inputs(log('wall'))[n:], inputs(log('term'))[m:]))
 
+    n, m = len(inputs(log('wall'))), len(inputs(log('term')))
+    q.tap('meta_l', 'ret')
+    time.sleep(0.3)
+    w = inputs(log('wall'))[n:]
+    check('a modifier and Enter: inside at once', 'kbd enter' in w and 'kbd leave' not in w and pixels(mid, edge) == [WALL, WALL], (w, pixels(mid, edge)))
+    q.tap('w')
+    q.tap('meta_l', 'ret')
+    time.sleep(0.3)
+    w, t = inputs(log('wall'))[n:], inputs(log('term'))[m:]
+    check('  and out again', {'key 17 1', 'kbd leave'} <= set(w) and pixels(mid, edge) == [TERM, WALL], (w, pixels(mid, edge)))
+    check('  nobody sees that Enter', not any(l.startswith('key 28') for l in w + t), (w, t))
+
     def frames():
         return [int(l.split()[1]) for l in log('wall') if l.startswith('frames')][-1]
     a = frames()
@@ -257,4 +270,5 @@ def steps(q):
         shutil.copy(OUT + '/shot.ppm', OUT + '/aiterm-%s.ppm' % opacity)
 
 
-main()
+if __name__ == '__main__':
+    main()

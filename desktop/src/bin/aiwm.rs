@@ -50,6 +50,10 @@ const BAR_H: i32 = 24;
 const BAR_BG: u32 = 0x0b0d14;
 const BAR_FONT: f32 = 14.0;
 const TAB_H: i32 = 22;
+// 浮いた窓: move と resize の 1 回ぶん (書いていないとき)、重なったときにずらす幅、いちばん小さい大きさ
+const STEP: i32 = 10;
+const CASCADE: i32 = 32;
+const SMALLEST: (i32, i32) = (120, 64);
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
 const GLOBALS: [(u32, &str, u32); 15] = [
@@ -606,8 +610,14 @@ impl Ws {
 enum Action {
     Exec(String),
     Kill,
-    Focus(i32),
-    Move(i32),
+    /// focus left など: 向き (横、縦)
+    Focus(i32, i32),
+    /// focus mode_toggle: 浮いた窓とタイルの窓のあいだを移る
+    FocusMode,
+    /// move left など: 向きと、浮いた窓を動かす大きさ
+    Move(i32, i32, i32),
+    /// resize grow width など: 浮いた窓の大きさを変える (横、縦)
+    Resize(i32, i32),
     Workspace(u32),
     MoveTo(u32),
     Layout(Option<Layout>),
@@ -617,6 +627,15 @@ enum Action {
     /// wallpaper toggle: 壁紙の窓の中に入る / 出る
     Wallpaper,
     Exit,
+}
+
+/// つかんでいる窓。ポインタからのずれ (左ボタン: 左上のかど。右ボタン: 右下のかどで、大きさを変える)
+#[derive(Clone, Copy)]
+struct Drag {
+    win: Win,
+    dx: i32,
+    dy: i32,
+    size: bool,
 }
 
 struct Binding {
@@ -673,8 +692,12 @@ struct Wm {
     popups: Vec<Win>,
     /// 浮いている窓の「窓」(window geometry) の左上
     float_at: HashMap<(usize, u32), (i32, i32)>,
-    /// floating_modifier + ドラッグで動かしている窓と、押したところからのずれ
-    drag: Option<(Win, i32, i32)>,
+    /// 人が決めた、浮いた窓の大きさ (なければ窓にまかせる)
+    float_to: HashMap<(usize, u32), (i32, i32)>,
+    /// floating_modifier + ドラッグでつかんでいる、浮いた窓
+    drag: Option<Drag>,
+    /// 押しっぱなしでくり返す操作 (浮いた窓の move と resize) の、キーと何番目の bindsym か
+    again: Option<(u16, usize)>,
     abs_max: (i32, i32),
     config: Config,
     /// 描きなおす行 [y0, y1)
@@ -782,7 +805,9 @@ fn main() {
         ptr_abs: (w / 2, h / 2),
         popups: vec![],
         float_at: HashMap::new(),
+        float_to: HashMap::new(),
         drag: None,
+        again: None,
         config,
         dirty: Some((0, 0, w, h)),
         frames: vec![],
@@ -955,10 +980,19 @@ fn parse_config(text: &str) -> Config {
                 let action = match cmd {
                     ["exec", rest @ ..] => Action::Exec(rest.join(" ")),
                     ["kill"] => Action::Kill,
-                    ["focus", "left" | "up" | "prev"] => Action::Focus(-1),
-                    ["focus", "right" | "down" | "next"] => Action::Focus(1),
-                    ["move", "left" | "up"] => Action::Move(-1),
-                    ["move", "right" | "down"] => Action::Move(1),
+                    ["focus", "mode_toggle"] => Action::FocusMode,
+                    ["focus", d] if direction(d).is_some() => {
+                        let (x, y) = direction(d).unwrap();
+                        Action::Focus(x, y)
+                    }
+                    ["move", d] | ["move", d, _] | ["move", d, _, "px"] if direction(d).is_some() => {
+                        let (x, y) = direction(d).unwrap();
+                        Action::Move(x, y, cmd.get(2).and_then(|n| n.parse().ok()).unwrap_or(STEP))
+                    }
+                    ["resize", how @ ("grow" | "shrink"), side @ ("width" | "height"), rest @ ..] => {
+                        let n = rest.first().and_then(|n| n.parse().ok()).unwrap_or(STEP) * if *how == "grow" { 1 } else { -1 };
+                        if *side == "width" { Action::Resize(n, 0) } else { Action::Resize(0, n) }
+                    }
                     ["workspace", "number", n] | ["workspace", n] if n.parse::<u32>().is_ok() => Action::Workspace(n.parse().unwrap()),
                     ["move", "container" | "window", "to", "workspace", "number", n] | ["move", "container" | "window", "to", "workspace", n]
                         if n.parse::<u32>().is_ok() =>
@@ -1003,6 +1037,21 @@ fn parse_config(text: &str) -> Config {
         }
     }
     c
+}
+
+fn direction(s: &str) -> Option<(i32, i32)> {
+    match s {
+        "left" | "prev" => Some((-1, 0)),
+        "right" | "next" => Some((1, 0)),
+        "up" => Some((0, -1)),
+        "down" => Some((0, 1)),
+        _ => None,
+    }
+}
+
+/// for_window の app_id。".*" はどの窓にも合う
+fn named(apps: &[String], id: &str) -> bool {
+    apps.iter().any(|a| a == ".*" || a == id)
 }
 
 /// 修飾キーと、ほかのキー (1 つ以上、書いた順)
@@ -2318,17 +2367,22 @@ impl Wm {
     /// 新しい窓を浮かせるか: 親がある (ダイアログ)、大きさが決まっている、for_window で決めた app_id
     fn wants_float(&self, w: Win) -> bool {
         let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
-        s.parent_top.is_some() || (s.min_size.0 > 0 && s.min_size == s.max_size) || self.config.float_apps.iter().any(|a| *a == s.app_id)
+        s.parent_top.is_some() || (s.min_size.0 > 0 && s.min_size == s.max_size) || named(&self.config.float_apps, &s.app_id)
     }
 
     /// 新しい窓を壁紙の層に置くか (for_window で決めた app_id。その窓のダイアログはふつうに浮かせる)
     fn wants_wall(&self, w: Win) -> bool {
         let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
-        s.parent_top.is_none() && self.config.wall_apps.iter().any(|a| *a == s.app_id)
+        s.parent_top.is_none() && named(&self.config.wall_apps, &s.app_id)
     }
 
     fn is_float(&self, w: Win) -> bool {
         self.spaces.values().any(|s| s.floats.contains(&w))
+    }
+
+    /// 動かしたり大きさを変えたりできる窓 (浮いていて、どの窓も全画面でない)
+    fn is_loose(&self, w: Win) -> bool {
+        self.spaces.get(&self.cur).is_some_and(|s| s.floats.contains(&w) && s.fullscreen.is_none())
     }
 
     /// 浮いた窓の大きさ (window geometry か絵の大きさ)
@@ -2347,9 +2401,36 @@ impl Wm {
         let parent = s.parent_top.and_then(|p| self.rect_of(Win { client: w.client, surface: p }));
         let a = parent.unwrap_or_else(|| self.area());
         let (fw, fh) = self.float_size(w);
-        let x = (a.x + (a.w - fw) / 2).clamp(0, (self.width() - fw).max(0));
-        let y = (a.y + (a.h - fh) / 2).clamp(self.bar_h(), (self.height() - fh).max(self.bar_h()));
+        let mut x = (a.x + (a.w - fw) / 2).clamp(0, (self.width() - fw).max(0));
+        let mut y = (a.y + (a.h - fh) / 2).clamp(self.bar_h(), (self.height() - fh).max(self.bar_h()));
+        // 同じところにもう浮いた窓があれば、ずらして重ねる
+        let others: Vec<(i32, i32)> = self.spaces.values().filter(|s| s.floats.contains(&w)).flat_map(|s| &s.floats).filter(|o| **o != w).filter_map(|o| self.float_at.get(&(o.client, o.surface)).copied()).collect();
+        while others.contains(&(x, y)) && x + CASCADE < self.width() - SMALLEST.0 && y + CASCADE < self.height() - SMALLEST.1 {
+            (x, y) = (x + CASCADE, y + CASCADE);
+        }
         self.float_at.insert((w.client, w.surface), (x, y));
+    }
+
+    /// 浮いた窓を (x, y) へ。つかめるところが画面に残るように
+    fn float_move(&mut self, w: Win, x: i32, y: i32) {
+        let (fw, _) = self.float_size(w);
+        let at = (x.clamp(32 - fw, self.width() - 32), y.clamp(self.bar_h(), self.height() - 32));
+        self.float_at.insert((w.client, w.surface), at);
+        self.mark_all();
+    }
+
+    /// 浮いた窓の大きさを変えてもらう (窓の決めた最小と最大のあいだで、画面まで)
+    fn float_resize(&mut self, w: Win, width: i32, height: i32) {
+        let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return };
+        let a = self.area();
+        let fit = |n: i32, small: i32, min: i32, max: i32, all: i32| {
+            let top = if max > 0 { max.min(all) } else { all };
+            n.clamp(small.max(min).min(top), top)
+        };
+        let to = (fit(width, SMALLEST.0, s.min_size.0, s.max_size.0, a.w), fit(height, SMALLEST.1, s.min_size.1, s.max_size.1, a.h));
+        if self.float_to.insert((w.client, w.surface), to) != Some(to) {
+            self.relayout();
+        }
     }
 
     /// surface (子の窓でも) が属している窓 (いちばん上の親)
@@ -2513,7 +2594,8 @@ impl Wm {
         }
         let Some(n) = self.ws_of(w) else { return };
         self.float_at.remove(&(w.client, w.surface));
-        if self.drag.is_some_and(|d| d.0 == w) {
+        self.float_to.remove(&(w.client, w.surface));
+        if self.drag.is_some_and(|d| d.win == w) {
             self.drag = None;
         }
         let ws = self.spaces.get_mut(&n).unwrap();
@@ -2597,8 +2679,8 @@ impl Wm {
         }
         let ws = self.spaces.get(&self.cur)?;
         if ws.floats.contains(&w) {
-            if ws.fullscreen.is_some() {
-                return None;
+            if let Some(f) = ws.fullscreen {
+                return (f == w).then(|| Rect { x: 0, y: 0, w: self.width(), h: self.height() });
             }
             let (x, y) = *self.float_at.get(&(w.client, w.surface))?;
             let (fw, fh) = self.float_size(w);
@@ -2655,9 +2737,14 @@ impl Wm {
         let a = self.area();
         for ws in self.spaces.values() {
             for &w in &ws.floats {
+                if ws.fullscreen == Some(w) {
+                    todo.push((w, Rect { x: 0, y: 0, w: self.width(), h: self.height() }, self.focus == Some(w), true, ws.layout));
+                    continue;
+                }
                 let (fw, fh) = self.float_size(w);
                 // 一度縮めてもらった大きさは送りつづける (0x0 にもどすと、また大きくなる)
-                let prev = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)).and_then(|s| s.sent).filter(|k| k.0 > 0).map(|k| (k.0, k.1));
+                let sent = || self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)).and_then(|s| s.sent).filter(|k| k.0 > 0).map(|k| (k.0, k.1));
+                let prev = self.float_to.get(&(w.client, w.surface)).copied().or_else(sent);
                 let r = match prev {
                     Some((pw, ph)) => Rect { x: 0, y: 0, w: pw, h: ph },
                     None if fw > a.w || fh > a.h => Rect { x: 0, y: 0, w: fw.min(a.w), h: fh.min(a.h) },
@@ -2905,10 +2992,14 @@ impl Wm {
     }
 
     fn key(&mut self, code: u16, value: i32) {
-        // value: 1 押した、0 離した、2 押しっぱなし (クライアントが自分でくり返すので送らない)
+        // value: 1 押した、0 離した、2 押しっぱなし (クライアントが自分でくり返すので送らない。浮いた窓の move と resize はくり返す)
         if value == 2 {
+            if let Some((_, i)) = self.again.filter(|a| a.0 == code) {
+                self.run_action(i);
+            }
             return;
         }
+        self.again = None;
         let pressed = value == 1;
         // どのキーでも、押すか離すかしたら、押しつづけるのを待つのはやりなおし
         self.hold = None;
@@ -2936,7 +3027,11 @@ impl Wm {
             let mine = |b: &Binding| b.mods == d && if wall(b) { !self.walls.is_empty() } else { !self.inside };
             if let Some(i) = self.config.binds.iter().position(|b| b.keys == [code] && mine(b)) {
                 self.eaten.push(code);
+                let w = self.focus;
                 self.run_action(i);
+                if matches!(self.config.binds[i].action, Action::Move(..) | Action::Resize(..)) && w.is_some_and(|w| self.is_loose(w)) {
+                    self.again = Some((code, i));
+                }
                 return;
             }
             self.down.push(code);
@@ -2995,27 +3090,46 @@ impl Wm {
                     }
                 }
             }
-            Action::Focus(d) => {
-                let d = *d;
+            Action::Focus(x, y) => {
+                let (x, y) = (*x, *y);
                 let ws = self.cur_ws();
                 if let Some(i) = ws.focus.and_then(|f| ws.wins.iter().position(|x| *x == f)) {
                     let n = ws.wins.len() as i32;
-                    let w = ws.wins[(i as i32 + d).rem_euclid(n) as usize];
+                    let w = ws.wins[(i as i32 + x + y).rem_euclid(n) as usize];
                     if ws.fullscreen.is_some() {
                         ws.fullscreen = Some(w);
                     }
                     self.set_focus(Some(w));
+                } else if let Some(w) = self.focus.and_then(|f| self.float_beside(f, x, y)) {
+                    self.set_focus(Some(w));
                 }
             }
-            Action::Move(d) => {
-                let d = *d;
+            Action::FocusMode => {
+                let ws = self.cur_ws();
+                let float = ws.focus.is_some_and(|f| ws.floats.contains(&f));
+                if let Some(w) = if float { ws.wins.first() } else { ws.floats.last() }.copied() {
+                    self.set_focus(Some(w));
+                }
+            }
+            Action::Move(x, y, px) => {
+                let (x, y, px) = (*x, *y, *px);
                 let ws = self.cur_ws();
                 if let Some(i) = ws.focus.and_then(|f| ws.wins.iter().position(|x| *x == f)) {
-                    let j = i as i32 + d;
+                    let j = i as i32 + x + y;
                     if j >= 0 && (j as usize) < ws.wins.len() {
                         ws.wins.swap(i, j as usize);
                         self.relayout();
                     }
+                } else if let Some((w, r)) = self.focus.filter(|w| self.is_loose(*w)).and_then(|w| Some((w, self.rect_of(w)?))) {
+                    self.float_move(w, r.x + x * px, r.y + y * px);
+                }
+            }
+            Action::Resize(x, y) => {
+                let (x, y) = (*x, *y);
+                if let Some(w) = self.focus.filter(|w| self.is_loose(*w)) {
+                    // 続けて押したときは、窓が描きなおすのを待たずに、たのんだ大きさから
+                    let (fw, fh) = self.float_to.get(&(w.client, w.surface)).copied().unwrap_or_else(|| self.float_size(w));
+                    self.float_resize(w, fw + x, fh + y);
                 }
             }
             Action::Workspace(n) => {
@@ -3037,6 +3151,11 @@ impl Wm {
                 self.relayout();
             }
             Action::Fullscreen => {
+                // 浮いた窓は、もどるときの大きさを覚えておく
+                if let Some(w) = self.focus.filter(|w| self.is_loose(*w)) {
+                    let size = self.float_size(w);
+                    self.float_to.entry((w.client, w.surface)).or_insert(size);
+                }
                 let ws = self.cur_ws();
                 ws.fullscreen = if ws.fullscreen.is_some() { None } else { ws.focus };
                 self.relayout();
@@ -3049,15 +3168,17 @@ impl Wm {
                     ws.floats.remove(i);
                     ws.wins.push(w);
                     self.float_at.remove(&(w.client, w.surface));
+                    self.float_to.remove(&(w.client, w.surface));
                 } else if let Some(i) = ws.wins.iter().position(|x| *x == w) {
                     ws.wins.remove(i);
                     ws.floats.push(w);
                     if ws.fullscreen == Some(w) {
                         ws.fullscreen = None;
                     }
-                    // 今の場所から少し内側に (大きさは窓が決めなおす)
+                    // 今の場所の少し内側に、縦も横も 3/4 で
                     if let Some(r) = r {
                         self.float_at.insert((w.client, w.surface), (r.x + r.w / 8, r.y + r.h / 8));
+                        self.float_resize(w, r.w * 3 / 4, r.h * 3 / 4);
                     }
                 }
                 self.relayout();
@@ -3065,6 +3186,20 @@ impl Wm {
             Action::Wallpaper => self.enter_wall(!self.inside),
             Action::Exit => self.quit = true,
         }
+    }
+
+    /// 浮いた窓 w から見て、向き (x, y) でいちばん近い浮いた窓。なければ、いちばん下の窓 (くり返すと全部をまわる)
+    fn float_beside(&self, w: Win, x: i32, y: i32) -> Option<Win> {
+        let mid = |w: Win| self.rect_of(w).map(|r| (r.x + r.w / 2, r.y + r.h / 2));
+        let (cx, cy) = mid(w)?;
+        let ws = self.spaces.get(&self.cur)?;
+        let others = || ws.floats.iter().copied().filter(|o| *o != w);
+        others()
+            .filter_map(|o| mid(o).map(|(ox, oy)| (o, ox - cx, oy - cy)))
+            .filter(|(_, dx, dy)| dx * x + dy * y > 0)
+            .min_by_key(|(_, dx, dy)| dx * dx + dy * dy)
+            .map(|(o, _, _)| o)
+            .or_else(|| others().next())
     }
 
     fn win_at(&self, x: i32, y: i32) -> Option<(Win, Rect)> {
@@ -3087,12 +3222,13 @@ impl Wm {
             self.mark_rect(Rect { x: old.0 - 1, y: old.1 - 1, w: CURSOR_W + 2, h: CURSOR_H + 2 });
             self.mark_rect(Rect { x: self.ptr.0 - 1, y: self.ptr.1 - 1, w: CURSOR_W + 2, h: CURSOR_H + 2 });
         }
-        if let Some((w, dx, dy)) = self.drag {
-            let (fw, _) = self.float_size(w);
-            let x = (self.ptr.0 - dx).clamp(-fw + 32, self.width() - 32);
-            let y = (self.ptr.1 - dy).clamp(self.bar_h(), self.height() - 32);
-            self.float_at.insert((w.client, w.surface), (x, y));
-            self.mark_all();
+        if let Some(d) = self.drag {
+            let (x, y) = (self.ptr.0 + d.dx, self.ptr.1 + d.dy);
+            match self.float_at.get(&(d.win.client, d.win.surface)).copied() {
+                // 大きさは 8 画素ごと (窓に描きなおしてもらう回数を減らす)
+                Some((wx, wy)) if d.size => self.float_resize(d.win, (x - wx) & !7, (y - wy) & !7),
+                _ => self.float_move(d.win, x, y),
+            }
             return;
         }
         let hit = self.target_at(self.ptr.0, self.ptr.1);
@@ -3154,7 +3290,7 @@ impl Wm {
             }
             return;
         }
-        // floating_modifier + 左ボタン: 浮いた窓をつかんで動かす (クライアントには送らない)
+        // floating_modifier + 左ボタン: 浮いた窓をつかんで動かす。右ボタン: 大きさを変える (クライアントには送らない)
         if self.drag.is_some() {
             if value == 0 {
                 self.drag = None;
@@ -3162,10 +3298,12 @@ impl Wm {
             return;
         }
         let fm = self.config.float_mod;
-        if value == 1 && code == keys::BTN_LEFT && fm != 0 && self.mods.mask().0 & fm == fm {
+        if value == 1 && matches!(code, keys::BTN_LEFT | keys::BTN_RIGHT) && fm != 0 && self.mods.mask().0 & fm == fm {
             let (x, y) = self.ptr;
-            if let Some((w, r)) = self.win_at(x, y).filter(|(w, _)| self.is_float(*w)) {
-                self.drag = Some((w, x - r.x, y - r.y));
+            if let Some((w, r)) = self.win_at(x, y).filter(|(w, _)| self.is_loose(*w)) {
+                let size = code == keys::BTN_RIGHT;
+                let (cx, cy) = if size { (r.x + r.w, r.y + r.h) } else { (r.x, r.y) };
+                self.drag = Some(Drag { win: w, dx: cx - x, dy: cy - y, size });
                 self.set_focus(Some(w));
                 return;
             }
@@ -3397,7 +3535,7 @@ impl Wm {
             Some(ws) if !self.inside => (ws.wins.clone(), ws.layout, ws.fullscreen),
             _ => (vec![], Layout::SplitH, None),
         };
-        if wins.is_empty() && wall.is_none() {
+        if wins.is_empty() && wall.is_none() && self.spaces.get(&self.cur).is_none_or(|ws| ws.floats.is_empty()) {
             self.draw_hint(y0, y1);
         }
         if layout == Layout::Tabbed && full.is_none() && !wins.is_empty() {
