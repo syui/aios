@@ -109,7 +109,7 @@ case "$1" in
     commit() { g -c gpg.format=openpgp -c user.name="$name" -c user.email="$mail" commit-tree -S"$fpr" "$@"; }
     old=$base
     push_repo() {
-      (cd "$dir" && git_push -q --force-with-lease="refs/heads/main:$old" "$host/ai/repo.git" "$1:refs/heads/main")
+      (cd "$dir" && GIT_NO_LAZY_FETCH=0 git_push -q --force-with-lease="refs/heads/main:$old" "$host/ai/repo.git" "$1:refs/heads/main")
       old=$1
     }
     limit=$((80 * 1024 * 1024))
