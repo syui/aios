@@ -15,6 +15,9 @@ bindsym $mod+Shift+q kill
 set $browser firefox
 bindsym $mod+b exec $browser
 
+# ファイル (ap -S aifile)。バーのアイコンを押しても開く
+bindsym $mod+o exec aifile
+
 # 窓を移る / 窓を動かす。浮いた窓は、その向きに 20 画素ずつ (押しつづけると動きつづける)
 bindsym $mod+h focus left
 bindsym $mod+j focus down
