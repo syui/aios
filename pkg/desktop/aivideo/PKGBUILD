@@ -1,0 +1,37 @@
+# aivideo: 画面と音の録画と、配信 (RTMPS)。aiwm のバーにアイコンが出る。コマンド (aivideo start など) だけでも使える。
+#   2 つのプログラム: aivideo (アイコン、はじめる、とめる) と、/usr/lib/aivideo/aivideo-enc (aiwm からもらった絵を GPU で重ねて H.264 に)
+#   aivideo-enc は NVIDIA の Vulkan (glibc のもの) を使うので、これだけ glibc で、Zig をリンカにして作る
+#   音は、カーネルの「いま鳴っている音を録る口」(hw:0,31) から。入れもの (mp4) と AAC と配信は ffmpeg-static。このリポジトリの desktop/ から
+pkgname=aivideo
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Screen and sound recorder, and live streaming, for aios (aiwm bar icon, command line)'
+arch=('x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base' 'aifont' 'aiwm' 'ffmpeg-static' 'nvidia-utils' 'vulkan-icd-loader' 'glibc')
+makedepends=('rustup')
+
+pkgver() {
+  cd "$startdir/../../.."
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD -- desktop)" "$(git log -1 --format=%h -- desktop)"
+}
+
+build() {
+  . "$startdir/../../c/zig.sh"
+  zig_env
+  cd "$startdir/../../../desktop"
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS CC CXX AR RANLIB
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target x86_64-unknown-linux-musl --bin aivideo
+  # リンカの名前に ld が入っていると、rustc は cc でなく ld だと思う
+  printf '#!/bin/sh\nexec zig cc -target x86_64-linux-gnu.2.28 "$@"\n' > "$srcdir/zigcc"
+  chmod 755 "$srcdir/zigcc"
+  cd enc
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$srcdir/zigcc" CARGO_TARGET_DIR="$srcdir/target" \
+    cargo build --release --target x86_64-unknown-linux-gnu
+}
+
+package() {
+  install -Dm755 "$srcdir/target/x86_64-unknown-linux-musl/release/aivideo" "$pkgdir/usr/bin/aivideo"
+  install -Dm755 "$srcdir/target/x86_64-unknown-linux-gnu/release/aivideo-enc" "$pkgdir/usr/lib/aivideo/aivideo-enc"
+}

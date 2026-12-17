@@ -1,0 +1,61 @@
+// aivideo-enc: aiwm の絵 (ARGB、掛けたもの) を窓のバッファに重ね、カーソルをのせて、NV12 (BT.709、16〜235) にする
+// 直したら: glslc -O --target-env=vulkan1.3 mix.comp -o mix.spv
+// 1 回で横 4 画素 x 縦 2 行: 明るさ 2 語と、色 1 語 (2 組)
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Desk { uint desk[]; };
+layout(binding = 1) uniform texture2D below;
+layout(std430, binding = 2) writeonly buffer Out { uint nv12[]; };
+layout(push_constant) uniform Push {
+  ivec2 size;
+  ivec2 coded;
+  ivec4 dst;
+  ivec2 src;
+  ivec2 cursor;
+  ivec2 cursor_size;
+  uint cursor_at;
+  uint layered;
+};
+
+vec4 argb(uint v) { return unpackUnorm4x8(v).bgra; }
+
+vec3 pixel(ivec2 p) {
+  p = min(p, size - 1);
+  vec4 d = argb(desk[p.y * size.x + p.x]);
+  vec3 c = d.rgb;
+  if (layered != 0u) {
+    ivec2 q = p - dst.xy;
+    if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, dst.zw))) c += texelFetch(below, q + src, 0).rgb * (1.0 - d.a);
+  }
+  ivec2 k = p - cursor;
+  if (cursor.x >= 0 && all(greaterThanEqual(k, ivec2(0))) && all(lessThan(k, cursor_size))) {
+    vec4 u = argb(desk[cursor_at + uint(k.y * cursor_size.x + k.x)]);
+    c = u.rgb + c * (1.0 - u.a);
+  }
+  return clamp(c, 0.0, 1.0);
+}
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 2);
+  if (p.x >= coded.x || p.y >= coded.y) return;
+  vec3 sum[2] = vec3[2](vec3(0.0), vec3(0.0));
+  for (int y = 0; y < 2; y++) {
+    vec4 l;
+    for (int x = 0; x < 4; x++) {
+      vec3 c = pixel(p + ivec2(x, y));
+      l[x] = (16.0 + 219.0 * luma(c)) / 255.0;
+      sum[x >> 1] += c * 0.25;
+    }
+    nv12[((p.y + y) * coded.x + p.x) >> 2] = packUnorm4x8(l);
+  }
+  vec4 uv;
+  for (int i = 0; i < 2; i++) {
+    float l = luma(sum[i]);
+    uv[2 * i] = (128.0 + 224.0 * (sum[i].b - l) / 1.8556) / 255.0;
+    uv[2 * i + 1] = (128.0 + 224.0 * (sum[i].r - l) / 1.5748) / 255.0;
+  }
+  nv12[(coded.x * coded.y + (p.y >> 1) * coded.x + p.x) >> 2] = packUnorm4x8(uv);
+}

@@ -10,7 +10,8 @@
 //   下書きを入力欄へ。候補の窓は入力欄のカーソルの下。カーソルの場所を言わない入力欄の下書きは、かわりに描く)、zwp_virtual_keyboard_manager_v1 (つかんだけれど使わないキーを戻す)、
 //   zwp_relative_pointer_manager_v1 と zwp_pointer_constraints_v1 (ゲームなど: マウスの動きそのものと、ポインタを留める)、
 //   クリップボード (wl_data_device と、作業中の窓でなくても読み書きできる ext_data_control_manager_v1: aiclip など。ドラッグはまだ)、
-//   zwlr_foreign_toplevel_manager_v1 (窓の一覧と、どれが作業中か: aikey など)。
+//   zwlr_foreign_toplevel_manager_v1 (窓の一覧と、どれが作業中か: aikey など)、
+//   ai_capture_manager_v1 (画面を録る。aiwm のもの: lib/capture.rs。aivideo が使う)。
 //   GPU のバッファを plane に出せる装置 (NVIDIA) では、ほかに zwp_linux_dmabuf_v1、wp_linux_drm_syncobj_manager_v1 (explicit sync)、
 //   wp_presentation: Vulkan や EGL の窓 (lib/dma.rs)
 // クライアントの絵が wl_shm のバッファなら、commit のときに写して、すぐ release する。
@@ -43,7 +44,10 @@ mod panel;
 mod about;
 #[path = "../lib/wl.rs"]
 mod wl;
+#[path = "../lib/capture.rs"]
+mod capture;
 
+use capture::Capture;
 use config::{Action, Binding, Config, Layout};
 use keys::Mods;
 use std::cell::RefCell;
@@ -88,7 +92,7 @@ const AI: &str = "\u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 6] = ["aifile", "aiclip", "aikey", "aibt", "aivol", "aime"];
+const ITEMS: [&str; 7] = ["aifile", "aiclip", "aikey", "aivideo", "aibt", "aivol", "aime"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;
@@ -109,7 +113,7 @@ const SMALLEST: (i32, i32) = (120, 64);
 const KEEP: i32 = 64;
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
-const GLOBALS: [(u32, &str, u32); 19] = [
+const GLOBALS: [(u32, &str, u32); 20] = [
     (1, "wl_compositor", 4),
     (2, "wl_shm", 1),
     (3, "wl_seat", 5),
@@ -135,6 +139,8 @@ const GLOBALS: [(u32, &str, u32); 19] = [
     // クリップボードの履歴など (sway と同じ)。作業中の窓でなくても、いつも知らせる
     (18, "ext_data_control_manager_v1", 1),
     (19, "zwlr_foreign_toplevel_manager_v1", 1),
+    // 画面を録る (lib/capture.rs)
+    (20, capture::MANAGER, 1),
 ];
 const OUTPUT: u32 = 4;
 const DMABUF: u32 = 11;
@@ -222,6 +228,9 @@ enum Obj {
     VkManager,
     /// zwp_virtual_keyboard_v1
     VirtualKeyboard,
+    CaptureManager,
+    /// ai_capture_v1 (中身は Wm::captures)
+    Capture,
 }
 
 /// 要求を振り分けるための Obj の種類
@@ -279,6 +288,8 @@ enum K {
     ImGrab,
     VkManager,
     VirtualKeyboard,
+    CaptureManager,
+    Capture,
 }
 
 fn kind(o: &Obj) -> K {
@@ -335,6 +346,8 @@ fn kind(o: &Obj) -> K {
         Obj::ImGrab => K::ImGrab,
         Obj::VkManager => K::VkManager,
         Obj::VirtualKeyboard => K::VirtualKeyboard,
+        Obj::CaptureManager => K::CaptureManager,
+        Obj::Capture => K::Capture,
     }
 }
 
@@ -1012,6 +1025,8 @@ struct Wm {
     keymap_size: u32,
     env: Vec<(String, String)>,
     quit: bool,
+    /// 画面を録っているもの
+    captures: Vec<Capture<Rc<Shown>, dma::Dma>>,
     /// 起こしたプログラム (まだ終わっていないもの)
     kids: RefCell<Vec<i32>>,
     /// 設定を読みなおす (reload か SIGUSR1)
@@ -1138,6 +1153,7 @@ fn main() {
         keymap_size,
         env,
         quit: false,
+        captures: vec![],
         kids: RefCell::default(),
         stale: false,
         status: String::new(),
@@ -1759,6 +1775,7 @@ impl Wm {
 
     fn drop_client(&mut self, id: usize) {
         let held = self.clients.remove(&id).map(|c| c.vk_down).unwrap_or_default();
+        self.captures.retain(|k| k.client != id);
         self.closing.retain(|w| w.client != id);
         if self.im.as_ref().is_some_and(|im| im.client == id) {
             self.im = None;
@@ -1854,6 +1871,7 @@ impl Wm {
                     17 => Obj::KdeDecorationManager,
                     18 => Obj::ControlManager,
                     19 => Obj::WindowManager,
+                    20 => Obj::CaptureManager,
                     DMABUF if offers(name) => Obj::DmabufManager,
                     SYNCOBJ if offers(name) => Obj::SyncManager,
                     PRESENTATION if offers(name) => Obj::Presentation,
@@ -2020,6 +2038,36 @@ impl Wm {
                 }
             }
             (K::SyncManager | K::Timeline | K::SyncSurface(_) | K::Presentation | K::PresentationFeedback, _) => {}
+            // ai_capture_manager_v1: capture (1)。ai_capture_v1: destroy (0)、done (1)
+            (K::CaptureManager, 1) => {
+                let (nid, out) = (m.uint(), m.uint());
+                let Some(Obj::Output(i)) = c.objs.get(&out) else { return };
+                let (i, o) = (*i, &self.outs[*i]);
+                c.objs.insert(nid, Obj::Capture);
+                match Capture::new(cid, nid, i, (o.rect.w, o.rect.h), &cursor_image()) {
+                    Ok((cap, fd)) => {
+                        eprintln!("aiwm: client {}: recording {}", cid, o.name);
+                        c.conn.send_fd(nid, 0, &[Arg::I(o.rect.w), Arg::I(o.rect.h), Arg::U(o.refresh), Arg::U(capture::SLOTS as u32)], fd);
+                        self.captures.push(cap);
+                        self.shoot(i, now_us());
+                    }
+                    Err(e) => eprintln!("aiwm: client {}: capture: {}", cid, e),
+                }
+            }
+            (K::Capture, 0) => {
+                self.captures.retain(|k| (k.client, k.id) != (cid, m.id));
+                self.destroy(cid, m.id);
+            }
+            (K::Capture, 1) => {
+                let serial = m.uint();
+                if let Some(k) = self.captures.iter_mut().find(|k| (k.client, k.id) == (cid, m.id))
+                    && k.done(serial)
+                {
+                    let i = k.out;
+                    self.shoot(i, now_us());
+                }
+            }
+            (K::CaptureManager | K::Capture, _) => {}
             (K::Compositor, 0) => {
                 let sid = new_obj!(Obj::Surface);
                 c.surfaces.insert(sid, Surface::default());
@@ -4187,6 +4235,10 @@ impl Wm {
             // 窓が消している: 出すのは hide_cursor(false) のとき
         } else if self.fb.hw_cursor() {
             self.fb.move_cursor(self.ptr.0, self.ptr.1);
+            if self.fb.flips().is_none() {
+                // めくらない装置では、カーソルだけが先に動く
+                (0..self.outs.len()).for_each(|i| self.shoot(i, now_us()));
+            }
         } else {
             // カーソルの絵のまわりだけ (いちばん長い行は 10 画素)
             self.mark_rect(Rect { x: old.0 - 1, y: old.1 - 1, w: CURSOR_W + 2, h: CURSOR_H + 2 });
@@ -4392,6 +4444,8 @@ impl Wm {
         for i in 0..self.outs.len() {
             if let Some((x0, y0, x1, y1)) = self.draw(i, None) {
                 self.fb.present_rect(x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+                self.changed(i, Some((x0, y0, x1, y1)));
+                self.shoot(i, now_us());
             }
         }
     }
@@ -4420,6 +4474,7 @@ impl Wm {
         }
         let hole = next.as_ref().map(|p| (p.client, p.surface));
         let dirty = self.draw(i, hole);
+        self.changed(i, dirty);
         let r = self.fb.flip(i, dirty, next.as_ref().map(|p| p.at));
         let o = &mut self.outs[i];
         match r {
@@ -4472,6 +4527,45 @@ impl Wm {
             c.conn.send(id, 1, &v.map(Arg::U));
             c.conn.send(1, 1, &[Arg::U(id)]);
             c.objs.remove(&id);
+        }
+        self.shoot(i, f.us);
+    }
+
+    /// モニター i の絵の area が変わった: 録るものの写しが古くなる
+    fn changed(&mut self, i: usize, area: Option<drm::Area>) {
+        let r = self.outs[i].rect;
+        let area = area.map(|a| (a.0 - r.x, a.1 - r.y, a.2 - r.x, a.3 - r.y));
+        self.captures.iter_mut().filter(|k| k.out == i).for_each(|k| k.mark(area));
+    }
+
+    /// モニター i に出ているものを、録るものに渡す (lib/capture.rs)。us はそれが出た時刻
+    fn shoot(&mut self, i: usize, us: u64) {
+        let (r, stride) = (self.outs[i].rect, self.fb.stride);
+        let cursor = self.ptr_shown && !self.ptr_hidden && self.fb.hw_cursor();
+        let (cx, cy) = if cursor { (self.ptr.0 - r.x, self.ptr.1 - r.y) } else { (-1, -1) };
+        for k in self.captures.iter_mut().filter(|k| k.out == i) {
+            let Some(c) = self.clients.get_mut(&k.client) else { continue };
+            let plane = self.outs[i].plane.as_ref();
+            let Some((serial, slot, new)) = k.take(self.fb.pixels(), stride, (r.x, r.y), plane.map(|p| p.shown.clone())) else { continue };
+            for n in k.gone() {
+                c.conn.send(k.id, 3, &[Arg::U(n)]);
+            }
+            let (mut n, mut src, mut dst) = (0, (0, 0), (0, 0, 0, 0));
+            if let Some(p) = plane {
+                let (b, first) = (&p.shown.dma, k.number(&p.shown.dma));
+                (n, src, dst) = (first.0, p.at.src, (p.at.dst.0 - r.x, p.at.dst.1 - r.y, p.at.dst.2, p.at.dst.3));
+                if first.1 {
+                    let d = &b.d;
+                    let args = [n, d.w, d.h, d.format, (d.modifier >> 32) as u32, d.modifier as u32, d.offset, d.stride].map(Arg::U);
+                    match d.fd.try_clone() {
+                        Ok(fd) => c.conn.send_fd(k.id, 1, &args, fd),
+                        Err(_) => n = 0,
+                    }
+                }
+            }
+            let args = [serial, (us >> 32) as u32, us as u32, slot as u32, new as u32, n, src.0, src.1].map(Arg::U);
+            let place = [dst.0, dst.1, dst.2 as i32, dst.3 as i32, cx, cy].map(Arg::I);
+            c.conn.send(k.id, 2, &args.into_iter().chain(place).collect::<Vec<_>>());
         }
     }
 
@@ -4871,7 +4965,8 @@ impl Wm {
             if self.panel.is_some_and(|p| (p.item, p.out) == (i, out)) {
                 pill(&mut self.fb, Rect { x: r.x + if i == 0 { 4 } else { 0 }, w: r.w - if i == 0 { 8 } else { 0 }, ..r });
             }
-            t.icon(&mut self.fb, &self.items[i].icon, r.x + r.w / 2, r.y + r.h / 2, if i == 0 { AI_FONT } else { ITEM_FONT }, FG);
+            let (icon, rgb) = tinted(&self.items[i].icon);
+            t.icon(&mut self.fb, icon, r.x + r.w / 2, r.y + r.h / 2, if i == 0 { AI_FONT } else { ITEM_FONT }, rgb);
         }
         // プログラムの名前は太く (少しずらして 2 度)。作業していないモニターでは、うすく (Mac と同じ)
         let here = out == self.at;
@@ -5120,6 +5215,12 @@ fn now_us() -> u64 {
 fn readable(fd: RawFd) -> bool {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     unsafe { libc::poll(&mut p, 1, 0) > 0 }
+}
+
+/// アイコンの行「#rrggbb 字」を、字と色に (色がなければ、ふつうの色)
+fn tinted(line: &str) -> (&str, u32) {
+    let hex = |h: &str| u32::from_str_radix(h, 16).ok().filter(|_| h.len() == 6);
+    line.strip_prefix('#').and_then(|l| l.split_once(' ')).and_then(|(h, icon)| Some((icon, hex(h)?))).unwrap_or((line, FG))
 }
 
 /// コマンドのプログラムが入っているか (PATH の中か、/ のある名前なら、それが動かせるファイルか)

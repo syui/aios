@@ -8,6 +8,8 @@
 //   Linux 版と同じ)。caret なら、場所 (40 30 から 2x20) を言う
 //   wlprobe im は窓のかわりに入力メソッドになり、キーをつかんで、そのまま仮想キーボードで戻す (aime が使わないキーと同じ)。
 //   wlprobe im draft なら、n で下書き、m で長い下書き、space で変換 (候補の窓は 120x60 の ff00ff)、enter で確定
+//   wlprobe shot OUTPUT FILE [COUNT] は、画面を録る口 (ai_capture_manager_v1) から COUNT (既定 1) 枚受けとり、さいごのものを
+//   FILE に ARGB のまま書く (GPU のバッファは写さず、番号だけ言う)。hold なら、done を 1 秒送らない
 #[path = "../src/lib/wl.rs"]
 mod wl;
 
@@ -56,6 +58,9 @@ fn main() {
         std::process::exit(1)
     });
     let mut p = Probe { conn, next: 2, g: HashMap::new() };
+    if app == "shot" {
+        shot(&mut p, &args);
+    }
     let (reg, sync) = (p.id(), p.id());
     // モニター (wl_output) → 名前と場所
     let mut outputs = HashMap::<u32, String>::new();
@@ -357,4 +362,83 @@ fn draw(p: &mut Probe, surface: u32, buf: Option<(u32, i32, i32, *mut u8)>, fram
         p.conn.send(surface, 3, &[Arg::O(*frame)]);
     }
     p.conn.send(surface, 6, &[]);
+}
+
+/// 画面を録る口を使ってみる
+fn shot(p: &mut Probe, args: &[String]) -> ! {
+    let want = args.get(1).map_or("", |s| s.as_str());
+    let count: u32 = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(1);
+    let hold = args.iter().any(|a| a == "hold");
+    let (reg, sync) = (p.id(), p.id());
+    p.conn.send(1, 1, &[Arg::O(reg)]);
+    p.conn.send(1, 0, &[Arg::O(sync)]);
+    let (mut outs, mut manager, mut cap) = (HashMap::new(), 0, 0);
+    let (mut size, mut mem, mut seen) = ((0usize, 0usize), std::ptr::null::<u8>(), 0);
+    loop {
+        p.wait();
+        while let Some(mut m) = p.conn.next() {
+            match (m.id, m.op) {
+                (i, 0) if i == reg => {
+                    let (name, iface, _) = (m.uint(), m.string(), m.uint());
+                    if iface == "wl_output" || iface == "ai_capture_manager_v1" {
+                        let id = p.id();
+                        let ver = if iface == "wl_output" { 4 } else { 1 };
+                        p.conn.send(reg, 0, &[Arg::U(name), Arg::S(&iface), Arg::U(ver), Arg::O(id)]);
+                        if ver == 1 {
+                            manager = id;
+                        } else {
+                            outs.insert(id, String::new());
+                        }
+                    }
+                }
+                (i, 0) if i == sync => {
+                    // bind したものの答えまで
+                    let id = p.id();
+                    p.conn.send(1, 0, &[Arg::O(id)]);
+                    cap = id;
+                }
+                (i, 4) if outs.contains_key(&i) => drop(outs.insert(i, m.string())),
+                (i, 0) if i == cap && mem.is_null() && size.0 == 0 => {
+                    let Some(out) = outs.iter().find(|o| want == "-" || o.1 == want).map(|o| *o.0) else {
+                        say(&format!("no output {} in {:?}", want, outs.values()));
+                        std::process::exit(1)
+                    };
+                    cap = p.id();
+                    p.conn.send(manager, 1, &[Arg::O(cap), Arg::O(out)]);
+                    size = (1, 0);
+                }
+                (i, 0) if i == cap => {
+                    size = (m.uint() as usize, m.uint() as usize);
+                    let (hz, slots) = (m.uint(), m.uint() as usize);
+                    let len = (size.0 * size.1 * slots + 170) * 4;
+                    let fd = p.conn.take_fd().unwrap();
+                    mem = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd, 0) } as *const u8;
+                    say(&format!("start {}x{} {} mHz {} slots", size.0, size.1, hz, slots));
+                }
+                (i, 1) if i == cap => {
+                    let v: Vec<u32> = (0..8).map(|_| m.uint()).collect();
+                    say(&format!("buffer {} {}x{} {} modifier {:x}{:08x} fd {}", v[0], v[1], v[2], String::from_utf8_lossy(&v[3].to_le_bytes()), v[4], v[5], p.conn.take_fd().is_some()));
+                }
+                (i, 2) if i == cap => {
+                    let v: Vec<i32> = (0..14).map(|_| m.int()).collect();
+                    say(&format!("frame {} slot {} new {} buffer {} src {:?} dst {:?} cursor {:?}", v[0], v[3], v[4], v[5], &v[6..8], &v[8..12], &v[12..]));
+                    seen += 1;
+                    if seen == count {
+                        let n = size.0 * size.1 * 4;
+                        let px = unsafe { std::slice::from_raw_parts(mem.add(n * v[3] as usize), n) };
+                        std::fs::write(&args[2], px).unwrap();
+                        std::process::exit(0);
+                    }
+                    if hold {
+                        let _ = p.conn.flush();
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                    p.conn.send(cap, 1, &[Arg::U(v[0] as u32)]);
+                }
+                (i, 3) if i == cap => say(&format!("gone {}", m.uint())),
+                (1, 0) => say(&format!("error {} {} {}", m.uint(), m.uint(), m.string())),
+                _ => {}
+            }
+        }
+    }
 }

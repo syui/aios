@@ -1,0 +1,16 @@
+# aivideo-enc: aivideo の、GPU で重ねて H.264 にするところ。NVIDIA の Vulkan は glibc のものなので、これだけ別に glibc で作る
+[package]
+name = "aivideo-enc"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+ash = "0.38"
+
+[profile.release]
+panic = "abort"
+strip = true
+
+[workspace]

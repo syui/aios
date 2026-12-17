@@ -5,6 +5,7 @@
 /user/target
 /boot/target
 /desktop/target
+/desktop/enc/target
 /build
 /aios.img
 /aios.img.part
