@@ -1,8 +1,10 @@
 // aiterm: aios の端末 (Wayland のクライアント)
 //   疑似端末 (/dev/ptmx) でシェル ($SHELL、なければ /bin/aish) を動かし、
 //   その出力を aifont で窓に描く。キーは evdev の番号から文字にして送る (配列は XKB_DEFAULT_LAYOUT)。
-//   日本語は入力メソッド (aime-wayland など) から text-input-v3 で受けとる: 下書き (preedit) はカーソルのところに
+//   日本語は入力メソッド (aime など) から text-input-v3 で受けとる: 下書き (preedit) はカーソルのところに
 //   下線つきで描き、確定した字をシェルへ送る
+//   選ぶ: 左ボタンのドラッグ (ダブルクリックで語、トリプルクリックで行、Shift を押しながらで終わりを動かす。端まで
+//   引くとスクロールバックへ)。Ctrl+Shift+C でコピー、Ctrl+Shift+V か Shift+Insert で貼りつけ (wl_data_device)
 //   背景は少し透けて、うしろの壁紙や窓が見える (字と、色のついた升目と、カーソルは透けない)。--opacity 1 で透けない
 //   aiterm [--opacity 0..1] [-e コマンド...]
 #[path = "../lib/glyph.rs"]
@@ -17,9 +19,10 @@ mod wl;
 use keys::Mods;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::exit;
-use term::Term;
+use std::rc::Rc;
+use term::{Spot, Term, Unit};
 use wl::{Arg, Conn};
 
 /// aifont (英字・日本語・Nerd Fonts のアイコンが 1 つに入っている)
@@ -29,6 +32,16 @@ const PAD: usize = 4;
 const CURSOR: u32 = 0xf5c518;
 /// 背景の濃さ (--opacity がなければ)。うしろが白くても、ふつうの字は 4.5:1 より読みやすい
 const OPACITY: f32 = 0.7;
+/// 選んだところの背景 (字は、どんな色でも term::FG で)
+const SELECTED: u32 = 0x3d4b73;
+/// コピーした字の形 (はじめのものがいちばんよい。貼りつけるときも、この順にえらぶ)
+const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+/// 貼りつける大きさの上限
+const PASTE_MAX: usize = 8 << 20;
+/// ダブルクリックの間 (ms)
+const CLICK_MS: u32 = 400;
+/// 窓の端まで引いているとき、1 行ずつ流す間 (ms)
+const EDGE_MS: u32 = 40;
 /// 不透明 (画素の上の 8 ビット)
 const OPAQUE: u32 = 0xff00_0000;
 
@@ -91,8 +104,31 @@ struct App {
     full_redraw: bool,
     /// 前に描いたカーソルの場所 (動いたら、前の行も描きなおす)
     last_cursor: (usize, usize),
+    // マウスで選ぶ
+    /// ポインタの場所 (窓の中)
+    ptr: (f64, f64),
+    /// 左ボタンを押している (選んでいる途中)
+    dragging: bool,
+    /// 前に押した時刻と升目と、続けて押した数
+    click: (u32, Spot, u32),
+    /// 窓の端で流す: 向き (正で上) と、次の時刻
+    edge: Option<(isize, u32)>,
+    // クリップボード
+    data_manager: u32,
+    data_device: u32,
+    /// 届いている wl_data_offer と、その形。いまのクリップボードのもの (0 はなし)
+    offers: HashMap<u32, Vec<String>>,
+    offer: u32,
+    /// こちらがコピーしたもの (wl_data_source と中身)。前のものも、cancelled が来るまでは貼る人がいるかもしれない
+    sources: Vec<(u32, Rc<[u8]>)>,
+    /// 貼る人に書いている途中のもの (口、中身、書いた長さ)
+    sending: Vec<(OwnedFd, Rc<[u8]>, usize)>,
+    /// 貼りつけの、読んでいる途中のもの
+    pasting: Option<(OwnedFd, Vec<u8>)>,
     // シェル
     pty: RawFd,
+    /// シェルがまだ読んでいないもの (pty に入りきらなかった分)
+    input: Vec<u8>,
     child: i32,
     mods: Mods,
     layout: String,
@@ -176,7 +212,19 @@ fn main() {
         back: glass(term::BG, opacity),
         full_redraw: true,
         last_cursor: (0, 0),
+        ptr: (0.0, 0.0),
+        dragging: false,
+        click: (0, (0, 0), 0),
+        edge: None,
+        data_manager: 0,
+        data_device: 0,
+        offers: HashMap::new(),
+        offer: 0,
+        sources: vec![],
+        sending: vec![],
+        pasting: None,
         pty: -1,
+        input: vec![],
         child: 0,
         started: std::time::Instant::now(),
         held: false,
@@ -219,6 +267,7 @@ impl App {
                 "wl_seat" => 5,
                 "xdg_wm_base" => 2,
                 "zwp_text_input_manager_v3" => 1,
+                "wl_data_device_manager" => 3,
                 _ => continue,
             };
             let id = self.new_id();
@@ -228,6 +277,7 @@ impl App {
                 "wl_shm" => self.shm_global = id,
                 "wl_seat" => self.seat = id,
                 "zwp_text_input_manager_v3" => self.ti_manager = id,
+                "wl_data_device_manager" => self.data_manager = id,
                 _ => self.wm_base = id,
             }
         }
@@ -246,12 +296,16 @@ impl App {
         if self.seat != 0 {
             self.keyboard = self.new_id();
             self.conn.send(self.seat, 1, &[Arg::O(self.keyboard)]);
-            // マウスのホイールでスクロールバック
+            // マウスで選ぶのと、ホイールでスクロールバック
             self.pointer = self.new_id();
             self.conn.send(self.seat, 0, &[Arg::O(self.pointer)]);
             if self.ti_manager != 0 {
                 self.text_input = self.new_id();
                 self.conn.send(self.ti_manager, 1, &[Arg::O(self.text_input), Arg::O(self.seat)]);
+            }
+            if self.data_manager != 0 {
+                self.data_device = self.new_id();
+                self.conn.send(self.data_manager, 1, &[Arg::O(self.data_device), Arg::O(self.seat)]);
             }
         }
         self.conn.send(self.surface, 6, &[]);
@@ -335,37 +389,48 @@ impl App {
         unsafe { libc::ioctl(self.pty, libc::TIOCSWINSZ, &ws) };
     }
 
-    fn write_pty(&self, b: &[u8]) {
-        let mut done = 0;
-        while done < b.len() {
-            let n = unsafe { libc::write(self.pty, b[done..].as_ptr() as *const _, b.len() - done) };
-            if n <= 0 {
-                let e = std::io::Error::last_os_error().raw_os_error();
-                if e == Some(libc::EAGAIN) || e == Some(libc::EINTR) {
-                    let mut p = libc::pollfd { fd: self.pty, events: libc::POLLOUT, revents: 0 };
-                    unsafe { libc::poll(&mut p, 1, 100) };
-                    continue;
-                }
-                return;
-            }
-            done += n as usize;
-        }
+    /// シェルへ送る。入りきらない分はためておき、読んでもらえたら続きを (大きな貼りつけや、読まない相手でも止まらない)
+    fn write_pty(&mut self, b: &[u8]) {
+        self.input.extend_from_slice(b);
+        self.flush_pty();
+    }
+
+    fn flush_pty(&mut self) {
+        let n = put(self.pty, &self.input).unwrap_or(self.input.len());
+        self.input.drain(..n);
     }
 
     // ---- 回す ----
 
     fn run(&mut self) {
         while !self.closed {
-            let mut pfds = [
-                libc::pollfd { fd: self.conn.fd, events: libc::POLLIN, revents: 0 },
+            let more = |yes: bool| if yes { libc::POLLOUT } else { 0 };
+            let mut pfds = vec![
+                libc::pollfd { fd: self.conn.fd, events: libc::POLLIN | more(self.conn.pending_out()), revents: 0 },
                 // シェルが終わって待っているあいだは pty を見ない (負の fd は poll が飛ばす)
-                libc::pollfd { fd: if self.held { -1 } else { self.pty }, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: if self.held { -1 } else { self.pty }, events: libc::POLLIN | more(!self.input.is_empty()), revents: 0 },
+                libc::pollfd { fd: self.pasting.as_ref().map_or(-1, |p| p.0.as_raw_fd()), events: libc::POLLIN, revents: 0 },
             ];
-            let timeout = match self.repeat {
-                Some((_, at)) => (at.wrapping_sub(wl::now_ms()) as i32).clamp(0, 1000),
-                None => -1,
-            };
-            unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
+            pfds.extend(self.sending.iter().map(|s| libc::pollfd { fd: s.0.as_raw_fd(), events: libc::POLLOUT, revents: 0 }));
+            let wait = |at: u32| (at.wrapping_sub(wl::now_ms()) as i32).clamp(0, 1000);
+            let timeout = self.repeat.map(|r| wait(r.1)).into_iter().chain(self.edge.map(|e| wait(e.1))).min().unwrap_or(-1);
+            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout) };
+            // うしろのもの (貼りつけの口) から: 下で増えたり減ったりする前に
+            if pfds[3..].iter().any(|p| p.revents != 0) {
+                self.sending.retain_mut(|(fd, data, done)| match put(fd.as_raw_fd(), &data[*done..]) {
+                    Ok(n) => {
+                        *done += n;
+                        *done < data.len()
+                    }
+                    Err(()) => false,
+                });
+            }
+            if pfds[2].revents != 0 {
+                self.paste_read();
+            }
+            if pfds[1].revents & libc::POLLOUT != 0 {
+                self.flush_pty();
+            }
             if pfds[0].revents != 0 {
                 match self.conn.recv() {
                     Ok(true) => {}
@@ -382,7 +447,7 @@ impl App {
                     self.event(m);
                 }
             }
-            if pfds[1].revents != 0 {
+            if pfds[1].revents & !libc::POLLOUT != 0 {
                 let mut buf = [0u8; 16384];
                 let n = unsafe { libc::read(self.pty, buf.as_mut_ptr() as *mut _, buf.len()) };
                 if n > 0 {
@@ -421,6 +486,13 @@ impl App {
                 if wl::now_ms().wrapping_sub(at) as i32 >= 0 {
                     self.repeat = Some((code, wl::now_ms() + 40));
                     self.send_key(code);
+                }
+            }
+            if let Some((way, at)) = self.edge {
+                if wl::now_ms().wrapping_sub(at) as i32 >= 0 {
+                    self.edge = Some((way, wl::now_ms() + EDGE_MS));
+                    self.term.scroll_view(way);
+                    self.term.select_to(self.spot());
                 }
             }
             self.draw();
@@ -474,13 +546,158 @@ impl App {
             self.keyboard_event(m);
         } else if id == self.text_input && id != 0 {
             self.text_input_event(m);
-        } else if id == self.pointer && m.op == 4 {
-            // wl_pointer.axis (時刻, 軸, 値)。縦 (0) だけ。1 段 (10) で 3 行、負は上へ
-            let (_time, axis, v) = (m.uint(), m.uint(), m.fixed());
-            if axis == 0 && v != 0.0 {
-                let lines = ((v / 10.0 * 3.0).round() as isize).clamp(-30, 30);
-                self.term.scroll_view(if lines == 0 { -v.signum() as isize } else { -lines });
+        } else if id == self.pointer {
+            self.pointer_event(m);
+        } else if id == self.data_device && id != 0 {
+            // data_offer (0): 新しい offer の番号。selection (5): いまのクリップボード (0 なら空)。ほか (ドラッグ) は使わない
+            match m.op {
+                0 => {
+                    self.offers.insert(m.uint(), vec![]);
+                }
+                5 => {
+                    self.offer = m.uint();
+                    let now = self.offer;
+                    for (old, _) in self.offers.extract_if(|&o, _| o != now) {
+                        self.conn.send(old, 2, &[]);
+                    }
+                }
+                _ => {}
             }
+        } else if let Some(kinds) = self.offers.get_mut(&id) {
+            if m.op == 0 {
+                kinds.push(m.string());
+            }
+        } else if let Some(i) = self.sources.iter().position(|s| s.0 == id) {
+            match m.op {
+                // send (形、口): 貼る人に書く。すぐには読まないことがあるので、poll の中で少しずつ
+                1 => {
+                    if let Some(fd) = self.conn.take_fd() {
+                        unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+                        self.sending.push((unsafe { OwnedFd::from_raw_fd(fd) }, self.sources[i].1.clone(), 0));
+                    }
+                }
+                // cancelled: ほかのものがコピーされた
+                2 => {
+                    self.conn.send(id, 1, &[]);
+                    self.sources.remove(i);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- 選ぶ、コピー、貼りつけ ----
+
+    /// ポインタのところの升目の境 (行の通し番号と、左右の近いほうの境)
+    fn spot(&self) -> Spot {
+        let y = ((self.ptr.1 - PAD as f64) / self.cell_h as f64).clamp(0.0, self.term.rows as f64 - 1.0) as usize;
+        let x = ((self.ptr.0 - PAD as f64) / self.cell_w as f64).round().clamp(0.0, self.term.cols as f64) as usize;
+        (self.term.line_at(y), x)
+    }
+
+    /// wl_pointer: enter (0)、leave (1)、motion (2)、button (3)、axis (4)
+    fn pointer_event(&mut self, mut m: wl::Msg) {
+        match m.op {
+            0 => {
+                let (_serial, _surface) = (m.uint(), m.uint());
+                self.ptr = (m.fixed(), m.fixed());
+            }
+            1 => (self.dragging, self.edge) = (false, None),
+            2 => {
+                let _time = m.uint();
+                self.ptr = (m.fixed(), m.fixed());
+                if self.dragging {
+                    self.term.select_to(self.spot());
+                    // 端まで引いたら、離すか戻るまで流しつづける
+                    let way = (self.ptr.1 < PAD as f64) as isize - (self.ptr.1 >= (PAD + self.term.rows * self.cell_h) as f64) as isize;
+                    self.edge = (way != 0).then(|| (way, self.edge.map_or(wl::now_ms(), |e| e.1)));
+                }
+            }
+            3 => {
+                let (_serial, time, button, state) = (m.uint(), m.uint(), m.uint(), m.uint());
+                if button != keys::BTN_LEFT as u32 {
+                    return;
+                }
+                (self.dragging, self.edge) = (state == 1, None);
+                if state != 1 {
+                    return;
+                }
+                // 続けて押した数は、同じ升目で数える (境でなく: 升目のまんなかで変わらないように)
+                let cell = (self.spot().0, ((self.ptr.0 - PAD as f64).max(0.0) / self.cell_w as f64) as usize);
+                let n = if time.wrapping_sub(self.click.0) < CLICK_MS && cell == self.click.1 { self.click.2 % 3 + 1 } else { 1 };
+                self.click = (time, cell, n);
+                if self.mods.shift() && self.term.selected().is_some() {
+                    self.term.select_to(self.spot());
+                } else if n == 1 {
+                    self.term.select(self.spot(), Unit::Char);
+                } else {
+                    self.term.select(cell, if n == 2 { Unit::Word } else { Unit::Line });
+                }
+            }
+            4 => {
+                // 縦 (0) だけ。1 段 (10) で 3 行、負は上へ
+                let (_time, axis, v) = (m.uint(), m.uint(), m.fixed());
+                if axis == 0 && v != 0.0 {
+                    let lines = ((v / 10.0 * 3.0).round() as isize).clamp(-30, 30);
+                    self.term.scroll_view(if lines == 0 { -v.signum() as isize } else { -lines });
+                    if self.dragging {
+                        self.term.select_to(self.spot());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 選んだ字をクリップボードに (serial は押したキーのもの)。選んでいなければ何もしない
+    fn copy(&mut self, serial: u32) {
+        let text: Rc<[u8]> = self.term.selection().as_bytes().into();
+        if text.is_empty() || self.data_device == 0 {
+            return;
+        }
+        let id = self.new_id();
+        self.conn.send(self.data_manager, 0, &[Arg::O(id)]);
+        for t in TEXT {
+            self.conn.send(id, 0, &[Arg::S(t)]);
+        }
+        self.conn.send(self.data_device, 1, &[Arg::O(id), Arg::U(serial)]);
+        self.sources.push((id, text));
+    }
+
+    /// クリップボードの字を頼む。中身はパイプで届く (自分がコピーしたものかもしれないので、ここで待たずに poll で読む)
+    fn paste(&mut self) {
+        let Some(kinds) = self.offers.get(&self.offer) else { return };
+        let Some(kind) = TEXT.iter().find(|t| kinds.iter().any(|k| k == *t)) else { return };
+        let mut p = [0; 2];
+        if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return;
+        }
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
+        unsafe { libc::fcntl(p[0], libc::F_SETFL, libc::O_NONBLOCK) };
+        self.conn.send_fd(self.offer, 1, &[Arg::S(kind)], w);
+        self.pasting = Some((r, vec![]));
+    }
+
+    /// 貼りつけの続きを読む。終わりまで読んだらシェルへ
+    fn paste_read(&mut self) {
+        let Some((fd, data)) = &mut self.pasting else { return };
+        let mut buf = [0u8; 65536];
+        let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len()) };
+        if n > 0 {
+            data.extend_from_slice(&buf[..n as usize]);
+            if data.len() > PASTE_MAX {
+                eprintln!("aiterm: the clipboard has more than {} MiB of text: not pasted", PASTE_MAX >> 20);
+                self.pasting = None;
+            }
+            return;
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error().is_some_and(again) {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.pasting.take().unwrap().1).into_owned();
+        if n == 0 && !self.held {
+            self.term.scroll_view(-(self.term.view as isize));
+            self.write_pty(&term::paste_bytes(&text, self.term.bracketed));
         }
     }
 
@@ -500,10 +717,20 @@ impl App {
             }
             2 => self.repeat = None,
             3 => {
-                let (_serial, _time, key, state) = (m.uint(), m.uint(), m.uint() as u16, m.uint());
+                let (serial, _time, key, state) = (m.uint(), m.uint(), m.uint() as u16, m.uint());
                 let pressed = state == 1;
                 if self.mods.update(key, pressed) {
                     return;
+                }
+                // コピーと貼りつけ (押しつづけてもくり返さない。シェルには送らない)。シェルが終わって待っているあいだも、コピーはできる
+                if pressed && self.mods.shift() && !self.mods.alt() {
+                    let paste = key == if self.mods.ctrl() { keys::KEY_V } else { keys::KEY_INSERT };
+                    let copy = self.mods.ctrl() && key == keys::KEY_C;
+                    if copy || paste && !self.held {
+                        self.repeat = None;
+                        if copy { self.copy(serial) } else { self.paste() }
+                        return;
+                    }
                 }
                 if pressed {
                     self.send_key(key);
@@ -748,6 +975,7 @@ impl App {
             px.fill(self.back);
         }
         let (cw, ch) = (self.cell_w, self.cell_h);
+        let selected = self.term.selected();
         let mut y_min = usize::MAX;
         let mut y_max = 0;
         for row in 0..self.term.rows {
@@ -758,6 +986,7 @@ impl App {
             let y0 = PAD + row * ch;
             y_min = y_min.min(y0);
             y_max = y_max.max(y0 + ch);
+            let line = self.term.line_at(row);
             for col in 0..self.term.cols {
                 let cell = self.term.view_cell(col, row);
                 // 2 マスの字の右半分は、左半分といっしょに描いた
@@ -770,6 +999,9 @@ impl App {
                 // さかのぼって見ているあいだはカーソルを出さない
                 let cursor = self.term.cursor_visible && self.term.view == 0 && row == self.term.cy && col == self.term.cx;
                 let (mut fg, mut bg) = (cell.fg, cell.bg);
+                if selected.is_some_and(|(a, b)| a <= (line, col) && (line, col) < b) {
+                    (fg, bg) = (term::FG, SELECTED);
+                }
                 if cursor && self.focused {
                     (fg, bg) = (term::BG, CURSOR);
                 }
@@ -867,6 +1099,24 @@ impl App {
         self.waiting_frame = Some(cb);
         self.conn.send(surface, 6, &[]);
     }
+}
+
+/// いまは読めない・書けないだけ
+fn again(e: i32) -> bool {
+    e == libc::EAGAIN || e == libc::EINTR
+}
+
+/// 止まらない口 fd に書けるだけ書いて、書いた長さを返す。相手がいなければ Err
+fn put(fd: RawFd, b: &[u8]) -> Result<usize, ()> {
+    let mut done = 0;
+    while done < b.len() {
+        let n = unsafe { libc::write(fd, b[done..].as_ptr() as *const _, b.len() - done) };
+        if n < 0 {
+            return if std::io::Error::last_os_error().raw_os_error().is_some_and(again) { Ok(done) } else { Err(()) };
+        }
+        done += n as usize;
+    }
+    Ok(done)
 }
 
 /// 背景の色 rgb を、濃さ opacity の ARGB (premultiplied) に

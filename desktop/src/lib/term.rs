@@ -33,9 +33,19 @@ pub struct Cell {
     pub bg: u32,
     pub bold: bool,
     pub ul: bool,
+    /// 行の右端の升目に: 次の行は、この行の続き (折りかえした)
+    fold: Fold,
 }
 
-const BLANK: Cell = Cell { c: ' ', fg: FG, bg: BG, bold: false, ul: false };
+/// 折りかえし。Gap は、2 マスの字が入らずに空けた右端 (字ではない)
+#[derive(Clone, Copy, PartialEq)]
+enum Fold {
+    No,
+    Yes,
+    Gap,
+}
+
+const BLANK: Cell = Cell { c: ' ', fg: FG, bg: BG, bold: false, ul: false, fold: Fold::No };
 
 /// 2 マスの字 (日本語など) の右半分に置く印 (描かない)
 pub const WIDE_CONT: char = '\0';
@@ -110,6 +120,37 @@ pub struct Term {
     history: std::collections::VecDeque<Vec<Cell>>,
     /// いま見ているところ: 何行ぶん上を見ているか (0 なら今の画面)
     pub view: usize,
+    /// スクロールバックの古いほうから捨てた行の数 (行の通し番号が、流れても変わらないように)
+    dropped: usize,
+    /// 貼りつけを ESC[200~ と ESC[201~ で囲む (?2004h)
+    pub bracketed: bool,
+    sel: Option<Selection>,
+}
+
+/// 画面の中の場所: 行 (いちばん古いものからの通し番号) と、升目の境 (0 は左端、cols は右端)
+pub type Spot = (usize, usize);
+
+/// 選び方: 字、語、(折りかえしもつないだ) 行
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Unit {
+    Char,
+    Word,
+    Line,
+}
+
+/// 選んでいるところ
+struct Selection {
+    unit: Unit,
+    /// 押しはじめたところと、いまのところ
+    anchor: Spot,
+    head: Spot,
+    /// 選んだ字。画面が変わってこれとちがってきたら、選ぶのをやめる
+    text: String,
+}
+
+/// 語に入る字: 文字と数字と、パスや URL の記号
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || "_-./~:@%+=?&#".contains(c)
 }
 
 /// スクロールバックにためる行の数
@@ -141,6 +182,9 @@ impl Term {
             osc: String::new(),
             history: std::collections::VecDeque::new(),
             view: 0,
+            dropped: 0,
+            bracketed: false,
+            sel: None,
         }
     }
 
@@ -177,6 +221,145 @@ impl Term {
         self.history.len()
     }
 
+    // ---- 選ぶ ----
+
+    /// 見ている画面の行 y の通し番号
+    pub fn line_at(&self, y: usize) -> usize {
+        self.dropped + self.history.len() - self.view + y
+    }
+
+    /// いまある行の通し番号の終わり
+    fn lines_end(&self) -> usize {
+        self.dropped + self.history.len() + self.rows
+    }
+
+    /// 通し番号 n の行
+    fn line(&self, n: usize) -> &[Cell] {
+        let Some(i) = n.checked_sub(self.dropped) else { return &[] };
+        match i.checked_sub(self.history.len()) {
+            None => &self.history[i],
+            Some(y) if y < self.rows => &self.grid[y * self.cols..(y + 1) * self.cols],
+            Some(_) => &[],
+        }
+    }
+
+    fn fold(&self, n: usize) -> Fold {
+        self.line(n).last().map_or(Fold::No, |c| c.fold)
+    }
+
+    /// 選びはじめる (前のものはやめる)
+    pub fn select(&mut self, at: Spot, unit: Unit) {
+        self.sel = Some(Selection { unit, anchor: at, head: at, text: String::new() });
+        self.select_to(at);
+    }
+
+    /// 選んでいるところを at までのばす
+    pub fn select_to(&mut self, at: Spot) {
+        let Some(s) = &mut self.sel else { return };
+        s.head = at;
+        let text = self.selected_text();
+        self.sel.as_mut().unwrap().text = text;
+        self.dirty.fill(true);
+    }
+
+    pub fn unselect(&mut self) {
+        if self.sel.take().is_some() {
+            self.dirty.fill(true);
+        }
+    }
+
+    /// 選んでいる字 (なければ空)
+    pub fn selection(&self) -> &str {
+        self.sel.as_ref().map_or("", |s| &s.text)
+    }
+
+    /// 選んでいるところ (はじめの升目から、終わりの升目の次まで。選び方に合わせて広げたもの)
+    pub fn selected(&self) -> Option<(Spot, Spot)> {
+        let s = self.sel.as_ref()?;
+        let (mut a, mut b) = (s.anchor.min(s.head), s.anchor.max(s.head));
+        match s.unit {
+            Unit::Char => {
+                // 2 マスの字は、半分だけにならないように
+                let half = |p: Spot| self.line(p.0).get(p.1).is_some_and(|c| c.c == WIDE_CONT);
+                a.1 -= half(a) as usize;
+                b.1 += (half(b) && a != b) as usize;
+            }
+            Unit::Word => (a, b) = (self.word(a).0, self.word(b).1),
+            Unit::Line => {
+                while a.0 > self.dropped && self.fold(a.0 - 1) != Fold::No {
+                    a.0 -= 1;
+                }
+                while b.0 + 1 < self.lines_end() && self.fold(b.0) != Fold::No {
+                    b.0 += 1;
+                }
+                (a.1, b.1) = (0, self.line(b.0).len());
+            }
+        }
+        (a < b).then_some((a, b))
+    }
+
+    /// at の升目の語 (折りかえしもつなぐ)。語でない字なら、その字だけ
+    fn word(&self, at: Spot) -> (Spot, Spot) {
+        let at = (at.0, at.1.min(self.line(at.0).len().saturating_sub(1)));
+        let inside = |p: Spot| self.line(p.0).get(p.1).is_some_and(|c| c.c == WIDE_CONT || is_word(c.c) || c.fold == Fold::Gap);
+        // 1 升前と 1 升後 (折りかえしていれば、となりの行へ)
+        let prev = |p: Spot| match p.1 {
+            0 if p.0 > self.dropped && self.fold(p.0 - 1) != Fold::No => Some((p.0 - 1, self.line(p.0 - 1).len() - 1)),
+            0 => None,
+            x => Some((p.0, x - 1)),
+        };
+        let next = |p: Spot| match p.1 + 1 < self.line(p.0).len() {
+            true => Some((p.0, p.1 + 1)),
+            false if self.fold(p.0) != Fold::No => Some((p.0 + 1, 0)),
+            false => None,
+        };
+        let (mut a, mut b) = (at, at);
+        if inside(at) {
+            while let Some(p) = prev(a).filter(|&p| inside(p)) {
+                a = p;
+            }
+            while let Some(p) = next(b).filter(|&p| inside(p)) {
+                b = p;
+            }
+        }
+        (a, (b.0, b.1 + 1))
+    }
+
+    /// 選んだところの字。2 マスの字は 1 字、行末の空白は落とし、折りかえしただけの行は改行を入れずにつなぐ
+    fn selected_text(&self) -> String {
+        let Some((a, b)) = self.selected() else { return String::new() };
+        let mut out = String::new();
+        for n in a.0..=b.0 {
+            let line = self.line(n);
+            let from = if n == a.0 { a.1 } else { 0 };
+            let to = if n == b.0 { b.1 } else { line.len() }.min(line.len());
+            let Some(part) = line.get(from..to) else { continue };
+            let start = out.len();
+            out.extend(part.iter().filter(|c| c.c != WIDE_CONT && c.fold != Fold::Gap).map(|c| c.c));
+            let folded = to == line.len() && self.fold(n) != Fold::No;
+            if !folded && line[to..].iter().all(|c| c.c == ' ') {
+                out.truncate(start + out[start..].trim_end_matches(' ').len());
+            }
+            if n < b.0 && !folded {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// 選んだところの中身が変わった (上書きされた、古くて捨てた) なら、選ぶのをやめる
+    fn check_selection(&mut self) {
+        let Some(s) = &self.sel else { return };
+        let (first, last) = (s.anchor.min(s.head).0, s.anchor.max(s.head).0);
+        // スクロールバックに入った行はもう変わらない (語と行は、続きの行まで広がる)
+        if first >= self.dropped && s.unit == Unit::Char && last < self.dropped + self.history.len() {
+            return;
+        }
+        if first < self.dropped || self.selected_text() != s.text {
+            self.unselect();
+        }
+    }
+
     /// 大きさを変える (中身は左上にそろえて残す)
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.max(1), rows.max(1));
@@ -203,6 +386,7 @@ impl Term {
         self.wrap = false;
         self.dirty = vec![true; rows];
         self.view = 0;
+        self.sel = None;
     }
 
     fn blank(&self) -> Cell {
@@ -217,6 +401,7 @@ impl Term {
         }
         if self.wrap {
             self.wrap = false;
+            self.grid[(self.cy + 1) * self.cols - 1].fold = Fold::Yes;
             self.cx = 0;
             self.newline();
         }
@@ -224,7 +409,7 @@ impl Term {
         if width == 2 && self.cx + 1 >= self.cols {
             let blank = self.blank();
             let i = self.cy * self.cols + self.cx;
-            self.grid[i] = blank;
+            self.grid[i] = Cell { fold: Fold::Gap, ..blank };
             self.dirty[self.cy] = true;
             self.cx = 0;
             self.newline();
@@ -240,9 +425,9 @@ impl Term {
         if end < self.cols && self.grid[row + end].c == WIDE_CONT {
             self.grid[row + end] = Cell { c: ' ', ..self.grid[row + end] };
         }
-        self.grid[row + self.cx] = Cell { c, fg, bg, bold: p.bold, ul: p.ul };
+        self.grid[row + self.cx] = Cell { c, fg, bg, bold: p.bold, ul: p.ul, fold: Fold::No };
         if width == 2 {
-            self.grid[row + self.cx + 1] = Cell { c: WIDE_CONT, fg, bg, bold: p.bold, ul: p.ul };
+            self.grid[row + self.cx + 1] = Cell { c: WIDE_CONT, fg, bg, bold: p.bold, ul: p.ul, fold: Fold::No };
         }
         self.dirty[self.cy] = true;
         if self.cx + width >= self.cols {
@@ -271,6 +456,7 @@ impl Term {
                 self.history.push_back(self.grid[y * w..(y + 1) * w].to_vec());
                 if self.history.len() > HISTORY {
                     self.history.pop_front();
+                    self.dropped += 1;
                 } else if self.view > 0 {
                     // 見ているところが流れないように
                     self.view += 1;
@@ -313,6 +499,7 @@ impl Term {
         for &b in data {
             self.byte(b);
         }
+        self.check_selection();
     }
 
     fn byte(&mut self, b: u8) {
@@ -532,6 +719,7 @@ impl Term {
                         1 => self.app_cursor = on,
                         25 => self.cursor_visible = on,
                         1049 | 47 | 1047 => self.alt_screen(on),
+                        2004 => self.bracketed = on,
                         _ => {}
                     }
                 }
@@ -544,6 +732,7 @@ impl Term {
 
     fn alt_screen(&mut self, on: bool) {
         self.view = 0;
+        self.sel = None;
         if on && self.saved_grid.is_none() {
             self.saved = (self.cx, self.cy, self.pen);
             self.saved_grid = Some(std::mem::replace(&mut self.grid, vec![BLANK; self.cols * self.rows]));
@@ -599,5 +788,109 @@ impl Term {
             }
             i += 1;
         }
+    }
+}
+
+/// 貼りつけるもの text を、シェルに送るバイトに。よそから来た字なので、制御文字 (ESC や C1 の CSI) は落とす: 囲みの終わり
+/// (ESC[201~) をまねて抜けだせないし、端末やプログラムへの合図にもならない。タブは残し、改行は Enter (\r) に。
+/// 囲まない (bracketed でない) なら、1 行だけのものの終わりの改行は落とす (見る前に動かない)
+pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let t: String = text.replace("\r\n", "\n").replace('\r', "\n").chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()).collect();
+    let line = t.trim_end_matches('\n');
+    let t = if !bracketed && !line.contains('\n') { line } else { &t };
+    let t = t.replace('\n', "\r");
+    if bracketed && !t.is_empty() { format!("\x1b[200~{}\x1b[201~", t) } else { t }.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(cols: usize, rows: usize, s: &str) -> Term {
+        let mut t = Term::new(cols, rows);
+        t.feed(s.as_bytes());
+        t
+    }
+
+    fn pick(t: &mut Term, unit: Unit, from: Spot, to: Spot) -> String {
+        t.select(from, unit);
+        t.select_to(to);
+        t.selection().to_string()
+    }
+
+    #[test]
+    fn selecting() {
+        let mut t = term(10, 4, "hello you \r\n\r\nabcdefghijKLM\r\n");
+        assert_eq!(pick(&mut t, Unit::Char, (0, 1), (0, 4)), "ell");
+        assert_eq!(pick(&mut t, Unit::Char, (0, 4), (0, 1)), "ell");
+        assert_eq!(pick(&mut t, Unit::Char, (0, 3), (0, 3)), "");
+        // 画面は 1 行流れて、はじめの行はスクロールバックに。通し番号はそのまま
+        assert_eq!(t.history_len(), 1);
+        assert_eq!(t.line_at(0), 1);
+        // 行末の空白は落とし、空の行は残し、折りかえしはつなぐ
+        assert_eq!(pick(&mut t, Unit::Char, (0, 6), (3, 2)), "you\n\nabcdefghijKL");
+        assert_eq!(pick(&mut t, Unit::Word, (0, 7), (0, 7)), "you");
+        assert_eq!(pick(&mut t, Unit::Word, (0, 7), (0, 2)), "hello you");
+        assert_eq!(pick(&mut t, Unit::Word, (3, 1), (3, 1)), "abcdefghijKLM");
+        assert_eq!(pick(&mut t, Unit::Line, (2, 5), (2, 5)), "abcdefghijKLM");
+        assert_eq!(pick(&mut t, Unit::Line, (3, 5), (0, 5)), "hello you\n\nabcdefghijKLM");
+    }
+
+    #[test]
+    fn selecting_wide() {
+        // 7 升に 3 字と、空けた右端。半分を指しても 1 字
+        let mut t = term(7, 3, "日本語入力です");
+        assert_eq!(pick(&mut t, Unit::Char, (0, 1), (0, 3)), "日本");
+        assert_eq!(pick(&mut t, Unit::Char, (0, 2), (1, 2)), "本語入");
+        assert_eq!(pick(&mut t, Unit::Line, (1, 0), (1, 0)), "日本語入力です");
+        assert_eq!(pick(&mut t, Unit::Word, (0, 4), (0, 4)), "日本語入力です");
+        t.feed(b"\x1b[H\x1b[2Jls /usr/bin");
+        assert_eq!(t.selection(), "");
+        assert_eq!(pick(&mut t, Unit::Word, (0, 4), (0, 4)), "/usr/bin");
+    }
+
+    #[test]
+    fn selection_and_output() {
+        let mut t = term(10, 3, "one\r\ntwo\r\nthree");
+        assert_eq!(pick(&mut t, Unit::Char, (1, 0), (1, 3)), "two");
+        // 流れても、同じ字のまま
+        t.feed(b"\r\nfour\r\nfive");
+        assert_eq!((t.selection(), t.selected()), ("two", Some(((1, 0), (1, 3)))));
+        // ほかのところが変わるのはよく、選んだところが変わればやめる
+        assert_eq!(pick(&mut t, Unit::Char, (3, 0), (3, 4)), "four");
+        t.feed(b"!");
+        assert_eq!(t.selection(), "four");
+        t.feed(b"\x1b[2;2HX");
+        assert_eq!(t.selected(), None);
+        // 捨てた行
+        pick(&mut t, Unit::Char, (1, 0), (1, 3));
+        for _ in 0..HISTORY + 5 {
+            t.feed(b"\r\n");
+        }
+        assert_eq!(t.selected(), None);
+        assert!(t.line(0).is_empty());
+        // 代わりの画面、大きさ
+        let top = t.line_at(0);
+        pick(&mut t, Unit::Line, (top, 0), (top + 1, 0));
+        t.feed(b"\x1b[?1049h\x1b[Hfull");
+        assert_eq!(t.selected(), None);
+        let top = t.line_at(0);
+        assert_eq!(pick(&mut t, Unit::Line, (top, 0), (top, 0)), "full");
+        t.resize(20, 2);
+        assert_eq!(t.selected(), None);
+    }
+
+    #[test]
+    fn pasting() {
+        let p = |s: &str, b| String::from_utf8(paste_bytes(s, b)).unwrap();
+        assert_eq!(p("ls -l\n", false), "ls -l");
+        assert_eq!(p("a\r\n\tb\n", false), "a\r\tb\r");
+        assert_eq!(p("ls\n", true), "\x1b[200~ls\r\x1b[201~");
+        assert_eq!(p("日本\x1b[201~\rrm x\u{9b}201~\x03\x7f", true), "\x1b[200~日本[201~\rrm x201~\x1b[201~");
+        assert_eq!(p("", true), "");
+        let mut t = term(10, 2, "\x1b[?2004h");
+        assert!(t.bracketed);
+        t.feed(b"\x1b[?2004l");
+        assert!(!t.bracketed);
     }
 }
