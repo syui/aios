@@ -1,4 +1,5 @@
-// ネットワーク: イーサネットの口 (Nic: virtio-net か、なければ PC の Realtek の r8169) を smoltcp (TCP/IP) につなぐ
+// ネットワーク: イーサネットの口 (Nic: virtio-net か、なければ PC の Realtek の r8169、USB の ax88772) を smoltcp (TCP/IP)
+// につなぐ。口は起動のあとで現れてもよく (attach)、抜けてもよい (detach: USB)。ないあいだも lo と、ソケットはいる
 // アドレスは DHCP でもらう (Linux の ip=dhcp のように、カーネルの中で)。
 // もらった DNS は /proc/net/pnp に出す (/etc/resolv.conf はそこへのリンク)
 // アドレスを手で決める (ioctl の SIOCSIFADDR、ip addr add、networkd) と DHCP はやめる。
@@ -52,17 +53,22 @@ pub fn now() -> Instant {
     Instant::from_micros((timer::uptime_ns() / 1000) as i64)
 }
 
-/// 口をつなぐバスの装置 (/sys と netlink): virtio の番号 (virtioN) か、PCI の装置 (pci::devs の番号)
+/// 口をつなぐバスの装置 (/sys と netlink): virtio の番号 (virtioN) か、PCI の装置 (pci::devs の番号)、USB の口 (usb.rs の
+/// buses のバスと装置の番号、bInterfaceNumber)
 #[derive(Clone, Copy)]
 pub enum Parent {
     Virtio(Option<usize>),
     Pci(usize),
+    Usb(u8, u8, u8),
 }
 
 /// イーサネットの口のドライバ (Linux の net_device_ops)。フレームは宛先の MAC から (FCS なし)
 pub trait Nic {
     fn mac(&self) -> [u8; 6];
-    fn irq(&self) -> u32;
+    /// 自分の割り込み (なければ、ドライバが net::intr を呼ぶ: USB)
+    fn irq(&self) -> Option<u32> {
+        None
+    }
     fn parent(&self) -> Parent;
     fn link(&self) -> bool;
     /// リンクの速さ (Mbit/s) と、全二重か (分からなければ None)
@@ -88,7 +94,8 @@ pub trait Nic {
 
 /// 口と、自分あてのフレームの列 (ループバック。入れるときにファイアウォールを通してある)
 pub struct NetDev {
-    nic: Box<dyn Nic>,
+    /// eth0 の口 (なければ eth0 はない)
+    nic: Option<Box<dyn Nic>>,
     lo: VecDeque<Vec<u8>>,
     /// 組あてに送ったものの折りかえし (mc_loop: eth0 で受けたもの。lo の数には入れない)
     looped: VecDeque<Vec<u8>>,
@@ -298,6 +305,11 @@ pub fn src4(dst: u32) -> u32 {
     crate::netlink::src_for(dst).unwrap_or_else(eth_addr)
 }
 
+/// IPv4 の dst へ出せるか (127.0.0.0/8 か、送り元の番地がある。なければ道がない: ENETUNREACH)
+pub fn routed4(dst: u32) -> bool {
+    dst >> 24 == 127 || src4(dst) != 0
+}
+
 pub fn eth_prefix() -> u8 {
     ETH_PREFIX.load(Ordering::Relaxed) as u8
 }
@@ -406,7 +418,7 @@ impl Device for NetDev {
             if self.txq.len() >= TXQ_MAX {
                 return None;
             }
-            let mut frame = self.nic.recv()?;
+            let mut frame = self.nic.as_mut()?.recv()?;
             count(false, true, frame.len());
             // ::1 からのもの、::1 あてのものは lo でしか受けない (ip6_rcv_core)
             let lo6 = |o: usize| u128::from_be_bytes(frame[o..o + 16].try_into().unwrap()) == 1;
@@ -681,12 +693,20 @@ fn link_failure(n: &mut Net, p: &[u8]) {
 }
 
 impl NetDev {
-    /// 送り待ちのフレームを、口の入れ物があくだけ出す
+    /// 送り待ちのフレームを、口の入れ物があくだけ出す。口がないか、リンクが下がっていれば捨てる (Linux の
+    /// dev_deactivate のあとの noop_qdisc): ためておくと、列がいっぱいになって lo まで止まる
     fn flush(&mut self) {
-        while !self.txq.is_empty() && self.nic.can_send() {
+        if self.txq.is_empty() {
+            return;
+        }
+        let Some(nic) = self.nic.as_mut().filter(|n| self.link || n.link()) else {
+            self.txq.clear();
+            return;
+        };
+        while !self.txq.is_empty() && nic.can_send() {
             let f = self.txq.pop_front().unwrap();
             count(false, false, f.len());
-            self.nic.send(&f);
+            nic.send(&f);
         }
     }
 
@@ -955,37 +975,88 @@ fn sync6(n: &mut Net) {
     rx_mode(n);
 }
 
+/// 口のないときの番地 (smoltcp は 0 でない、ひとりあてのものがいる。自分あての ARP と NS の答えだけに使う)
+const NO_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+
 // 大きな表をスタックで組みたてる: 呼ぶもの (kmain。スケジューラの下にずっと残る) に埋めこませない
 #[inline(never)]
 pub fn init() {
-    let Some(nic) = crate::virtio_net::probe().or_else(crate::r8169::probe) else { return };
-    let mac = EthernetAddress(nic.mac());
-    let link = nic.link();
     let mut dev =
-        NetDev { mac: nic.mac(), nic, lo: VecDeque::new(), looped: VecDeque::new(), txq: VecDeque::new(), link, ups: link as u32, downs: 1, mc_sent: None };
-    let mut cfg = Config::new(mac.into());
+        NetDev { mac: NO_MAC, nic: None, lo: VecDeque::new(), looped: VecDeque::new(), txq: VecDeque::new(), link: false, ups: 0, downs: 1, mc_sent: None };
+    let mut cfg = Config::new(EthernetAddress(NO_MAC).into());
     cfg.random_seed = crate::rand::u64();
     let mut iface = Interface::new(cfg, &mut dev, now());
     iface.set_host_groups(Some(host_groups));
     iface.set_tcp_waits(Some(crate::inet::ext_waits));
-    crate::addrconf::init(dev.mac);
     set_addrs(&mut iface, None);
-    let mut sockets = SocketSet::new(Vec::new());
-    let dhcp = sockets.add(dhcpv4::Socket::new());
-    // 割り込み (Linux の request_irq) と、ときどき (5 tick ごと) 回すもの: smoltcp の poll (TCP の再送など) と、inet の
-    // SYN のやりなおし・FIN_WAIT2 / TIME_WAIT の終わり (Linux では TCP がそれぞれ回す timer_list)
-    crate::irqact::request(dev.nic.irq(), |_| intr());
+    let sockets = SocketSet::new(Vec::new());
+    *NET.get() = Some(Net { iface, sockets, dev, orphans: Vec::new(), dhcp: None, lease: None, v6gen: crate::addrconf::generation() });
+    // ときどき (5 tick ごと) 回すもの: smoltcp の poll (TCP の再送など) と、inet の SYN のやりなおし・FIN_WAIT2 /
+    // TIME_WAIT の終わり (Linux では TCP がそれぞれ回す timer_list)
     crate::timer::every(5, poll);
     crate::timer::every(5, crate::inet::tick);
-    println!("net: {} (dhcp)", mac);
-    *NET.get() = Some(Net { iface, sockets, dev, orphans: Vec::new(), dhcp: Some(dhcp), lease: None, v6gen: crate::addrconf::generation() });
+    if let Some(nic) = crate::virtio_net::probe().or_else(crate::r8169::probe) {
+        attach(nic);
+    }
+}
+
+/// eth0 があるか
+pub fn present() -> bool {
+    get().is_some_and(|n| n.dev.nic.is_some())
+}
+
+/// 口を eth0 に (Linux の register_netdev と dev_open): DHCP と、リンクが上がっていれば IPv6 の番地を始める。もう eth0 が
+/// あれば (口は 1 つだけ)、ネットワークを切ってあれば false
+pub fn attach(nic: Box<dyn Nic>) -> bool {
+    let Some(n) = get() else { return false };
+    if n.dev.nic.is_some() {
+        return false;
+    }
+    let (mac, link, irq) = (nic.mac(), nic.link(), nic.irq());
+    for c in &ETH_STATS {
+        c.store(0, Ordering::Relaxed);
+    }
+    n.dev.txq.clear();
+    (n.dev.mac, n.dev.link, n.dev.ups, n.dev.downs, n.dev.mc_sent) = (mac, link, link as u32, 1, None);
+    n.dev.nic = Some(nic);
+    n.iface.set_hardware_addr(EthernetAddress(mac).into());
+    n.dhcp = Some(n.sockets.add(dhcpv4::Socket::new()));
+    // 割り込み (Linux の request_irq)
+    if let Some(irq) = irq {
+        crate::irqact::request(irq, |_| intr());
+    }
+    if link {
+        crate::addrconf::init(mac);
+    }
+    println!("net: {} (dhcp)", EthernetAddress(mac));
+    crate::netlink::link_added();
     rx_mode_sync();
+    poll();
+    true
+}
+
+/// eth0 の口がなくなった (Linux の unregister_netdevice: USB の LAN を抜いた)。番地と道、近所の表を消す。ソケットは
+/// そのまま (0.0.0.0 で待っているものは、つぎの口でも待つ)
+pub fn detach() {
+    let Some(n) = get() else { return };
+    n.dev.link = false;
+    let Some(bye) = crate::netlink::link_down() else { return };
+    n.dev.nic = None;
+    n.dev.txq.clear();
+    clear_lease();
+    set_extra4(Vec::new());
+    crate::addrconf::down();
+    // IPv6 の番地のほうが先に消える (addrconf_notify は inetdev_event より前)
+    crate::netlink::changed6();
+    sync6(n);
+    crate::netlink::link_gone(bye);
+    println!("net: {} is gone", IFNAME);
     poll();
 }
 
-/// eth0 のリンク: (上がっているか、上がった数、下がった数)
+/// eth0 のリンク: (上がっているか、上がった数、下がった数)。eth0 がなければ None
 pub fn carrier() -> Option<(bool, u32, u32)> {
-    get().map(|n| (n.dev.link, n.dev.ups, n.dev.downs))
+    get().filter(|n| n.dev.nic.is_some()).map(|n| (n.dev.link, n.dev.ups, n.dev.downs))
 }
 
 /// 受けるフレームの選びかたを装置に (Linux の dev_set_rx_mode → virtnet_set_rx_mode): promisc と allmulti はなしで、
@@ -998,11 +1069,12 @@ pub fn rx_mode_sync() {
 }
 
 fn rx_mode(n: &mut Net) {
+    let Some(nic) = n.dev.nic.as_mut() else { return };
     let mc: Vec<[u8; 6]> = crate::netlink::eth_macs().into_iter().map(|x| x.0).collect();
     if n.dev.mc_sent.as_ref() == Some(&mc) {
         return;
     }
-    n.dev.nic.set_rx_mode(false, false, &mc);
+    nic.set_rx_mode(false, false, &mc);
     n.dev.mc_sent = Some(mc);
 }
 
@@ -1010,7 +1082,7 @@ fn rx_mode(n: &mut Net) {
 /// まわりへ知らせてから ACK (netdev_notify_peers: IPv4 の番地ごとの gratuitous ARP と、IPv6 の使える番地ごとの
 /// unsolicited NA)。リンクが変われば carrier を変えて、RTM_NEWLINK を知らせる (linkwatch の netif_state_change)
 fn config_changed(n: &mut Net) {
-    if n.dev.nic.announce() {
+    if n.dev.nic.as_ref().is_some_and(|x| x.announce()) {
         let mac = n.dev.mac;
         for a in crate::netlink::addrs().iter().filter(|a| a.index == crate::netlink::ETH_INDEX) {
             // ARP の問い合わせ (arp_send の ARPOP_REQUEST): 送り元もあて先も自分の番地、あて先の MAC は 0
@@ -1030,19 +1102,32 @@ fn config_changed(n: &mut Net) {
             }
         }
         n.dev.flush();
-        n.dev.nic.ack_announce();
+        if let Some(nic) = n.dev.nic.as_mut() {
+            nic.ack_announce();
+        }
     }
-    let up = n.dev.nic.link();
+    let Some((up, speed)) = n.dev.nic.as_ref().map(|x| (x.link(), x.speed())) else { return };
     if up == n.dev.link {
         return;
     }
     n.dev.link = up;
     if up {
         n.dev.ups += 1;
+        // はじめて上がった: IPv6 の番地はここから (addrconf_notify の NETDEV_CHANGE)。DHCP も、下がっているあいだに
+        // 出したものは捨てたので、はじめから
+        if crate::addrconf::is_down() {
+            crate::addrconf::init(n.dev.mac);
+        }
+        if let Some(h) = n.dhcp.filter(|_| n.lease.is_none()) {
+            n.sockets.get_mut::<dhcpv4::Socket>(h).reset();
+        }
     } else {
         n.dev.downs += 1;
+        // 相手の MAC は、つぎにつないだ先では変わっているかもしれない (smoltcp の表も: 番地を変えると空になる)
+        crate::netlink::neigh_flush();
+        n.iface.update_ip_addrs(|_| {});
     }
-    match n.dev.nic.speed() {
+    match speed {
         Some((mbps, full)) => println!("net: {} link up, {}Mbps/{}", IFNAME, mbps, if full { "Full" } else { "Half" }),
         None => println!("net: {} link {}", IFNAME, if up { "up" } else { "down" }),
     }
@@ -1062,13 +1147,14 @@ pub fn is_dhcp() -> bool {
     get().is_some_and(|n| n.dhcp.is_some())
 }
 
+/// eth0 の MAC の番地 (eth0 がなければ None)
 pub fn mac() -> Option<[u8; 6]> {
-    get().map(|n| n.dev.mac)
+    get().filter(|n| n.dev.nic.is_some()).map(|n| n.dev.mac)
 }
 
 /// eth0 をつなぐバスの装置
 pub fn parent() -> Option<Parent> {
-    get().map(|n| n.dev.nic.parent())
+    get()?.dev.nic.as_ref().map(|x| x.parent())
 }
 
 /// eth0 の virtio の装置の、Linux の virtio バスでの番号 (virtioN)
@@ -1255,6 +1341,8 @@ fn netconsole() -> Option<(u16, Option<Ipv4Address>, u16, Ipv4Address, [u8; 6])>
 pub fn last_words() {
     let Some((sport, me, dport, to, mac)) = netconsole() else { return };
     let Some(n) = NET.alone().as_mut() else { return };
+    // USB の口は、コントローラの割り込みとほかのロックがいるので使えない
+    let Some(nic) = n.dev.nic.as_mut().filter(|x| !matches!(x.parent(), Parent::Usb(..))) else { return };
     let me = me.or(n.lease.as_ref().map(|l| l.addr.address())).unwrap_or(Ipv4Address::UNSPECIFIED);
     let mut f = [0u8; 1100];
     crate::lastwords::tail(|b| {
@@ -1279,8 +1367,8 @@ pub fn last_words() {
         f[40..42].fill(0);
         f[42..42 + b.len()].copy_from_slice(b);
         for _ in 0..100 {
-            if n.dev.nic.can_send() {
-                n.dev.nic.send(&f[..42 + b.len()]);
+            if nic.can_send() {
+                nic.send(&f[..42 + b.len()]);
                 break;
             }
             crate::lastwords::spin_ns(1_000_000);
@@ -1405,13 +1493,13 @@ pub fn generation() -> u64 {
 
 pub fn intr() {
     if let Some(n) = get()
-        && n.dev.nic.intr()
+        && n.dev.nic.as_mut().is_some_and(|x| x.intr())
     {
         config_changed(n);
     }
     poll();
-    if let Some(n) = get() {
-        n.dev.nic.intr_done();
+    if let Some(nic) = get().and_then(|n| n.dev.nic.as_mut()) {
+        nic.intr_done();
     }
 }
 

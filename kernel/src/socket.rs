@@ -607,6 +607,9 @@ impl Socket {
             Proto::Raw => {
                 let to = to.or(self.peer).ok_or(-EDESTADDRREQ)?;
                 let IpAddress::Ipv4(dst) = to.addr else { return Err(-EAFNOSUPPORT) };
+                if !net::routed4(dst.to_bits()) {
+                    return Err(-ENETUNREACH);
+                }
                 let h = self.bind_raw()?;
                 // raw_sendmsg は 65535 バイトまで、IP の頭をつけたものは ip_append_data が
                 if buf.len() > 65535 {
@@ -753,6 +756,9 @@ impl Socket {
                     IpAddress::Ipv6(d) if v6 => d.to_bits(),
                     _ => return Err(-EAFNOSUPPORT),
                 };
+                if !if v6 { dst == 1 || crate::addrconf::is_mine(dst) || crate::addrconf::lookup(dst).is_some() } else { net::routed4(dst as u32) } {
+                    return Err(-ENETUNREACH);
+                }
                 if !v6 {
                     self.mtu_check4(buf.len(), dst as u32)?;
                 }

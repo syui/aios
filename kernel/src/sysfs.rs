@@ -264,6 +264,8 @@ enum Node {
     DevCharInput(u8),
     /// PCI の装置 (eth0 の r8169) の下の net
     PciNet,
+    /// USB の口の下の net (USB の LAN)
+    UsbNet,
     /// NVMe: PCI の装置の下の nvme、controller の nvme0、そのファイル (NVME_FILES)、リンク (0 device、1 subsystem)、diag
     /// (0 controller の、1 namespace の) とその中、nvme0n1 の NVMe のファイル (NS_FILES)、/sys/class/nvme とその中の nvme0
     NvmeDir,
@@ -970,11 +972,36 @@ fn net_pci(n: u8) -> Option<u8> {
     }
 }
 
+/// eth0 がのっている USB の口のディレクトリと、/sys/devices からの道 (USB の LAN のとき)
+fn net_usb(n: u8) -> Option<(crate::sysusb::U, String)> {
+    match crate::net::parent() {
+        Some(crate::net::Parent::Usb(b, d, i)) if NETS[n as usize] == "eth0" => crate::sysusb::intf_dir(b, d, i),
+        _ => None,
+    }
+}
+
+/// USB の口のディレクトリの下に net があるか
+fn net_under(u: crate::sysusb::U) -> bool {
+    crate::sysusb::intf_of(u).is_some_and(|(b, d, i)| matches!(crate::net::parent(), Some(crate::net::Parent::Usb(x, y, z)) if (x, y, z) == (b, d, i)))
+}
+
+/// いまあるインターフェース (NETS の番号)
+fn nets() -> impl Iterator<Item = u8> {
+    (0..NETS.len() as u8).filter(|&n| NETS[n as usize] != "eth0" || crate::net::present())
+}
+
+/// 装置のないインターフェースか (/sys/devices/virtual/net)
+fn net_virtual(n: u8) -> bool {
+    net_virtio(n).is_none() && net_pci(n).is_none() && net_usb(n).is_none()
+}
+
 /// インターフェース n のディレクトリの道 (/sys から) と段の数: virtio-net の eth0 は devices/.../virtioN/net/eth0、r8169 の
-/// eth0 は devices/pci0000:00/.../net/eth0、ほか (lo) は devices/virtual/net/NAME (Linux と同じ)
+/// eth0 は devices/pci0000:00/.../net/eth0、USB の LAN は devices/.../usbN/N-P/N-P:1.0/net/eth0、ほか (lo) は
+/// devices/virtual/net/NAME (Linux と同じ)
 fn net_path(n: u8) -> (String, usize) {
     let pci = || net_pci(n).map(|i| crate::pci::path(i as usize)).map(|p| (p.clone(), p.split('/').count()));
-    match net_virtio(n).and_then(virtio_path).or_else(pci) {
+    let usb = || net_usb(n).map(|(_, p)| (p.clone(), p.split('/').count()));
+    match net_virtio(n).and_then(virtio_path).or_else(pci).or_else(usb) {
         Some((p, d)) => (format!("devices/{}/net/{}", p, NETS[n as usize]), d + 3),
         None => (format!("devices/virtual/net/{}", NETS[n as usize]), 4),
     }
@@ -1186,6 +1213,7 @@ impl SysInode {
             Node::ClassNvme => 0x5_0002,
             Node::ClassNvmeLink => 0x5_0003,
             Node::PciNet => 0x5_0004,
+            Node::UsbNet => 0x5_0009,
             Node::NvmeFile(f) => 0x5_0100 + f as u64,
             Node::NvmeLink(l) => 0x5_0200 + l as u64,
             Node::NvmeDiag(w) => 0x5_0300 + w as u64,
@@ -1297,7 +1325,7 @@ impl SysInode {
                 | Node::BusVirtio | Node::BusVirtioDevs | Node::BusVirtioDrivers | Node::VirtioDrv(_) | Node::BusPlatDevs | Node::BusPlatDrivers | Node::PlatDrv(_)
                 | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualInput | Node::VirtualNet | Node::VPlatInput(_)
                 | Node::VirtualBdi | Node::Bdi(_) | Node::ClassBdi | Node::Iosched
-                | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput | Node::NvmeDir | Node::NvmeCtl | Node::NvmeDiag(_) | Node::ClassNvme | Node::PciNet
+                | Node::Inp(_) | Node::InpSub(..) | Node::ClassInput | Node::NvmeDir | Node::NvmeCtl | Node::NvmeDiag(_) | Node::ClassNvme | Node::PciNet | Node::UsbNet
                 | Node::BusPci | Node::BusPciDevs | Node::BusPciSub(_) | Node::BusPciDrv(_) | Node::PciHost | Node::PciRoot | Node::PciDev(_) | Node::PciLinkDir(_) | Node::PciMsi(_) | Node::PciBusDir(_) | Node::PciBus(_) | Node::ClassPciBus
                 | Node::EvBus | Node::EvBusDevs | Node::EvBusDrivers | Node::EvDev(_) | Node::EvPmuDir(_)
         ) || matches!(self.node, Node::Usb(u) if crate::sysusb::is_dir(u))
@@ -1343,6 +1371,7 @@ impl SysInode {
             Node::DevCharInput(_) => Node::DevChar,
             Node::NvmeDir => Node::PciDev(disk_nvme().map_or(0, |d| d.pci as u8)),
             Node::PciNet => Node::PciDev(net_pci(0).unwrap_or(0)),
+            Node::UsbNet => net_usb(0).map_or(Node::Devices, |x| Node::Usb(x.0)),
             Node::NvmeCtl => Node::NvmeDir,
             Node::NvmeFile(_) | Node::NvmeLink(_) | Node::NvmeDiag(0) => Node::NvmeCtl,
             Node::NvmeDiag(_) | Node::NsFile(_) => Node::Disk,
@@ -1403,6 +1432,7 @@ impl SysInode {
             Node::Net(n) => match net_virtio(n) {
                 Some(k) => Node::VDir(k, 1),
                 None if net_pci(n).is_some() => Node::PciNet,
+                None if net_usb(n).is_some() => Node::UsbNet,
                 None => Node::VirtualNet,
             },
             Node::NetFile(n, _) | Node::NetStats(n) => Node::Net(n),
@@ -1544,6 +1574,7 @@ impl SysInode {
             Node::DiskLink(_) => return Some(format!("{}class/block", up(disk_path().1))),
             Node::PartSubsys(_) => return Some(format!("{}class/block", up(disk_path().1 + 1))),
             Node::NetLink(n, 0) if let Some(i) = net_pci(n) => return Some(format!("../../../{}", crate::pci::devs()[i as usize].name())),
+            Node::NetLink(n, 0) if let Some((_, p)) = net_usb(n) => return Some(format!("../../../{}", p.rsplit('/').next()?)),
             Node::NetLink(n, 0) => return Some(format!("../../../virtio{}", net_virtio(n)?)),
             Node::NetLink(n, _) => return Some(format!("{}class/net", up(net_path(n).1))),
             Node::PlatDrvLink(_, k) => return Some(format!("../../../../devices/platform/{}", plat_dev(k)?.0)),
@@ -2176,6 +2207,7 @@ impl Inode for SysInode {
             Node::AcpiNs(a) => Node::AcpiNs(crate::sysacpi::lookup(a, name)?),
             // USB のストレージの口の下の SCSI のホスト (hostN)
             Node::Usb(u) if let Some(c) = scsi_under(u).into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
+            Node::Usb(u) if name == "net" && net_under(u) => Node::UsbNet,
             // HID の装置の input/ の中は入力の装置 (inputN)
             Node::Usb(u) if crate::sysusb::hid_input(u).is_some() => {
                 let n = crate::sysusb::hid_input(u).unwrap_or(0);
@@ -2380,7 +2412,7 @@ impl Inode for SysInode {
             Node::Block if name == disk_name() && has_disk() => Node::Disk,
             Node::VDir(k, 0) if disk_virtio() == Some(k) && name == disk_name() => Node::Disk,
             Node::VDir(k, 1) if net_virtio(0) == Some(k) && name == NETS[0] => Node::Net(0),
-            Node::PciNet if name == NETS[0] => Node::Net(0),
+            Node::PciNet | Node::UsbNet if name == NETS[0] => Node::Net(0),
             Node::VDir(k, 2) => Node::Inp(inps().find(|&n| inp_virtio(n) == Some(k) && name == format!("input{}", n)).ok_or(-ENOENT)?),
             Node::VPlatInput(k) => Node::Inp(inps().find(|&n| inp_plat(n) == Some(k) && name == format!("input{}", n)).ok_or(-ENOENT)?),
             Node::Inp(n) => match name {
@@ -2460,15 +2492,15 @@ impl Inode for SysInode {
             Node::ClassBdi => Node::ClassBdiLink(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
             Node::Bdi(d) if name == "subsystem" => Node::BdiLink(d),
             Node::Bdi(d) => Node::BdiFile(d, BDI_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
-            Node::VirtualNet => Node::Net((0..NETS.len() as u8).find(|&n| NETS[n as usize] == name && net_virtio(n).is_none() && net_pci(n).is_none()).ok_or(-ENOENT)?),
+            Node::VirtualNet => Node::Net(nets().find(|&n| NETS[n as usize] == name && net_virtual(n)).ok_or(-ENOENT)?),
             Node::Class => {
                 let l = chrdevs();
                 let i = (0..l.len()).find(|&i| first_class(&l, i) && l[i].class == name).ok_or(-ENOENT)?;
                 Node::ClassOf(i as u8)
             }
-            Node::ClassNet => Node::ClassNetLink(pos(&NETS)?),
+            Node::ClassNet => Node::ClassNetLink(nets().find(|&n| NETS[n as usize] == name).ok_or(-ENOENT)?),
             Node::Net(n) if name == "statistics" => Node::NetStats(n),
-            Node::Net(n) if name == "device" && (net_virtio(n).is_some() || net_pci(n).is_some()) => Node::NetLink(n, 0),
+            Node::Net(n) if name == "device" && !net_virtual(n) => Node::NetLink(n, 0),
             Node::Net(n) if name == "subsystem" => Node::NetLink(n, 1),
             Node::Net(n) => Node::NetFile(n, pos(&NET_FILES)?),
             Node::NetStats(n) => Node::NetStat(n, pos(&NET_STATS)?),
@@ -2677,13 +2709,13 @@ impl Inode for SysInode {
                 add("subsystem".into(), Node::BdiLink(d));
             }
             Node::VirtualNet => {
-                for n in (0..NETS.len() as u8).filter(|&n| net_virtio(n).is_none() && net_pci(n).is_none()) {
+                for n in nets().filter(|&n| net_virtual(n)) {
                     add(NETS[n as usize].into(), Node::Net(n));
                 }
             }
             Node::DiskSub(_) => {}
             Node::NvmeDir => add("nvme0".into(), Node::NvmeCtl),
-            Node::PciNet => add(NETS[0].into(), Node::Net(0)),
+            Node::PciNet | Node::UsbNet => add(NETS[0].into(), Node::Net(0)),
             Node::NvmeCtl => {
                 for (i, f) in NVME_FILES.iter().enumerate() {
                     add(f.0.into(), Node::NvmeFile(i as u8));
@@ -2844,6 +2876,9 @@ impl Inode for SysInode {
                 }
                 for (n, c) in scsi_under(u) {
                     add(n, Node::Scsi(c));
+                }
+                if net_under(u) {
+                    add("net".into(), Node::UsbNet);
                 }
                 if let Some(n) = crate::sysusb::hid_input(u) {
                     add(format!("input{}", n), Node::Inp(n as u8));
@@ -3153,15 +3188,15 @@ impl Inode for SysInode {
                 add("uevent".into(), Node::ChrUevent(i));
             }
             Node::ClassNet => {
-                for (i, n) in NETS.iter().enumerate() {
-                    add((*n).into(), Node::ClassNetLink(i as u8));
+                for n in nets() {
+                    add(NETS[n as usize].into(), Node::ClassNetLink(n));
                 }
             }
             Node::Net(n) => {
                 for (i, f) in NET_FILES.iter().enumerate() {
                     add((*f).into(), Node::NetFile(n, i as u8));
                 }
-                if net_virtio(n).is_some() || net_pci(n).is_some() {
+                if !net_virtual(n) {
                     add("device".into(), Node::NetLink(n, 0));
                 }
                 add("subsystem".into(), Node::NetLink(n, 1));

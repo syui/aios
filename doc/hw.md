@@ -187,8 +187,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (ルートハブのポート: peer と、つながった装置への device のリンク。ハブのポートは N-P-portQ) で、ファイル
   (descriptors、bos_descriptors、idVendor、speed、bMaxPower、bInterfaceClass、interval など) とその中身は Linux の
   drivers/usb/core/ と同じ (ルートハブの descriptor は Linux の hcd.c の表、manufacturer は uname の「sysname release
-  xhci-hcd」か「sysname release ehci_hcd」)。/sys/bus/usb/devices と /sys/dev/char/189:N はそこへのリンクで、drivers は hub、usb、usbfs、usbhid と
-  usb-storage。
+  xhci-hcd」か「sysname release ehci_hcd」)。/sys/bus/usb/devices と /sys/dev/char/189:N はそこへのリンクで、drivers は hub、usb、usbfs、usbhid、
+  usb-storage と asix。
   HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、
   report_descriptor、id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と
   /sys/class/input はそこへのリンク。/sys の書けるファイルは O_TRUNC でも開ける (echo 1 > FILE)。features
@@ -247,7 +247,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   装置とその下を消し (evdev と /dev/bus/usb の開いている fd は ENODEV、poll は POLLHUP と POLLERR)、つながった装置を
   数える。devnum は Linux の choose_devnum、inputN は通し番号、eventN は空いているいちばん小さい番号。
   まだ: USB 3 のハブの下の装置、ジョイスティックとペン、LED をつける出力、
-  キーのくり返し、HID とストレージのほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
+  キーのくり返し、HID とストレージと LAN のほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
   ClearPortFeature: STALL)
 - EHCI (kernel/src/drivers/usb/ehci.rs、Linux の drivers/usb/host/ehci-*.c): class 0c:03:20 の装置 (xHCI より前の PC の USB 2.0)。上の xHCI と
@@ -328,6 +328,15 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   NO-CARRIER)。ANNOUNCE (仮想機械がうつったとき) は Linux の netdev_notify_peers と同じく、IPv4 のアドレスごとの
   gratuitous ARP と IPv6 のアドレスごとの unsolicited NA (ff02::1、override) を出して ANNOUNCE_ACK を返す。たしかめは
   test/vm.py の mon で `set_link n0 off` / `on` と `announce_self`。まだ: MAC を変える (CTRL_MAC_ADDR)、promisc の旗
+- USB の LAN (kernel/src/drivers/net/ax88772.rs、Linux の drivers/net/usb/asix_*.c と usbnet.c): モジュール asix (`sudo modprobe asix`、
+  起動のときなら /etc/modules-load.d)。ASIX AX88772、AX88772A、AX88772B (USB 2.0 で 100 Mbps。番号は Linux の表のもの) を、ほかに口が
+  なければ eth0 に。/sys は …/usbN/N-P/N-P:1.0/net/eth0 で driver は asix。つないだり抜いたりは、いつでも: 抜くと eth0 と番地、道、近所の表が
+  消えて (RTM_DELLINK)、先に待っているサーバーはそのまま、つぎにつないだ口でも待つ。DHCP と IPv6 の番地はリンクが上がってから。PHY は
+  1 秒ごとに (Linux の phylib と同じ) 読み、切れたらリセットしてはじめから決めなおす。QEMU (線の
+  速さにはしばられない) での受けは EHCI で 30 MB/s、xHCI で 15 MB/s、送りは xHCI で 14 MB/s、EHCI で 2 MB/s (QEMU の EHCI は 1 ms
+  ごとに進み、aios の TCP はその 1 回に 1 つか 2 つずつ出すので)。本物ではまだ動かして
+  いない。まだ: 外の PHY を使うもの、AX88172 と AX88178、眠ること、ethtool、口を 2 つ。test/x86-usb-net.py (QEMU にはない装置なので
+  test/qemu-asix.patch を)
 - PC の LAN (kernel/src/drivers/net/r8169.rs): virtio-net がなければ、PCI の Realtek 8168 のうち RTL8168h / 8111h (XID 541 と 6c0) が
   eth0 になる (net.rs の口は `Nic`。/sys は devices/pci0000:00/…/net/eth0 で driver は r8169)。起こしかたは Linux の
   drivers/net/ethernet/realtek と同じ順: 前の OS や Wake on LAN の残したものを止めてリセット、PHY の調整と自動

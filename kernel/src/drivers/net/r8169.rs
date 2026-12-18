@@ -473,8 +473,8 @@ impl Nic for R8169 {
         self.mac
     }
 
-    fn irq(&self) -> u32 {
-        self.irq
+    fn irq(&self) -> Option<u32> {
+        Some(self.irq)
     }
 
     fn parent(&self) -> Parent {
