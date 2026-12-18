@@ -1,4 +1,4 @@
-// キーボードやマウス (virtio-input と、xhci.rs の USB の HID) を Linux の evdev と同じ形で見せる
+// キーボードやマウス (virtio-input と、usb.rs の USB の HID) を Linux の evdev と同じ形で見せる
 //   /dev/input/eventN (char 13, 64 + N)。読むと struct input_event (24 バイト) が並ぶ
 //   ioctl: EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGPHYS, EVIOCGUNIQ, EVIOCGPROP, EVIOCGBIT, EVIOCGKEY, EVIOCGLED,
 //   EVIOCGSND, EVIOCGSW, EVIOCGABS, EVIOCSABS, EVIOCGREP, EVIOCSREP, EVIOCGEFFECTS, EVIOCGMTSLOTS, EVIOCGRAB,
@@ -7,7 +7,7 @@
 // input_event と同じく、変わらないキーや 0 の REL を捨て (input_get_disposition)、SYN_REPORT までをまとめて開いた
 // fd ごとの輪に入れ (evdev_events: 輪は Linux の evdev_client。どの fd も同じものを読み、EVIOCGRAB した fd が
 // あればそれだけが読む)、読む人と poll している人を起こす。fd に書いたイベントも同じ道を通る (evdev_write と
-// input_inject_event)。USB の HID は xhci.rs が report を usbhid.rs でイベントにして report で渡す (usbhid.rs が
+// input_inject_event)。USB の HID は usb.rs が report を usbhid.rs でイベントにして report で渡す (usbhid.rs が
 // 変わったものだけにするので、ここでは捨てない)。USB の装置と、virtio_input の unbind ではなした装置は外す (remove:
 // Linux の evdev_disconnect。開いている fd は ENODEV、poll は POLLHUP | POLLERR)。inputN の N は足した順の通し番号
 // (Linux の input_no)、eventN の N は空いているいちばん小さい番号 (Linux の input_get_new_minor)。EV_REP のある
@@ -741,7 +741,7 @@ fn open(n: usize) -> usize {
     id
 }
 
-/// virtio でない装置を足す (xhci.rs の HID の口と、ged.rs の ACPI の電源ボタン)。番号 (/dev/input/eventN の N)
+/// virtio でない装置を足す (usb.rs の HID の口と、ged.rs の ACPI の電源ボタン)。番号 (/dev/input/eventN の N)
 pub fn add(name: String, caps: Caps) -> Option<usize> {
     register(new(Src::Usb(caps), name))
 }

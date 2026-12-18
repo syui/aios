@@ -18,7 +18,6 @@ mod efivarfs;
 mod trace;
 mod fail;
 mod oom;
-mod bcm2835_rng;
 #[macro_use]
 mod uart;
 mod uhid;
@@ -42,11 +41,12 @@ mod block;
 mod cred;
 mod security;
 mod debug;
+mod defrag;
 mod drm;
 mod syncobj;
-mod virtgpu;
 mod edid;
 mod crypto;
+mod drivers;
 mod dtb;
 mod efi;
 mod epoll;
@@ -86,18 +86,9 @@ mod nfhook;
 mod conntrack;
 mod ctnetlink;
 mod parts;
-mod nvme;
-mod r8169;
-#[cfg(aios_nvidia)]
-mod nvdrm;
-#[cfg(aios_nvidia)]
-mod nvidia;
-mod pci;
 mod pidfd;
-mod playstation;
 mod posix_timers;
 mod proc;
-mod sd;
 mod smp;
 mod procfs;
 mod ns;
@@ -122,35 +113,36 @@ mod tmpfs;
 mod unix;
 mod vfat;
 mod vfs;
-mod virtio;
-mod gpu;
 mod input;
-mod usbhid;
 mod usbfs;
-mod usbstor;
 mod sysscsi;
 mod sysacpi;
 mod systty;
 mod sysmisc;
 mod hwrng;
 mod ged;
-mod hda;
 mod sndctl;
 mod sndmon;
 mod sndtimer;
 mod sound;
-mod virtio_snd;
 mod module;
-mod virtio_blk;
-mod virtio_net;
-mod virtio_rng;
 mod vm;
 mod why;
-mod xhci;
+mod usb;
 mod whylog;
 
 // CPU の種類ごとの部品は、どこからも crate::NAME で
 use arch::{cpuvuln, hwdebug, irq, memlayout, mmio, pmu, trap, vdso};
+use drivers::bus::{pci, virtio};
+use drivers::disk::{nvme, sd, virtio_blk};
+use drivers::gpu::{gpu, virtgpu};
+#[cfg(aios_nvidia)]
+use drivers::gpu::{nvdrm, nvidia};
+use drivers::input::{playstation, usbhid};
+use drivers::net::{r8169, virtio_net};
+use drivers::rng::{bcm2835_rng, virtio_rng};
+use drivers::sound::{hda, virtio_snd};
+use drivers::usb::{ehci, usbstor, xhci};
 use core::panic::PanicInfo;
 
 #[unsafe(no_mangle)]
@@ -365,7 +357,7 @@ pub extern "C" fn kmain() -> ! {
     smp::lock();
     proc::user_init();
     vfs::start_flusher();
-    xhci::start_hub();
+    usb::start_hub();
     // NVIDIA の GPU (AIOS_NVIDIA をつけてビルドしたものだけ)
     #[cfg(aios_nvidia)]
     nvidia::init();

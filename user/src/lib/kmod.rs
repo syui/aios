@@ -28,7 +28,7 @@ pub fn load(name: &str) -> io::Result<()> {
         } else if name.starts_with("snd_hda_intel") {
             " (QEMU: AIOS_QEMU_ARGS='-device intel-hda -device hda-duplex')"
         } else if name.starts_with("usbhid") {
-            // USB のキーボードやマウス (PCI の xHCI の下)
+            // USB のキーボードやマウス (PCI の xHCI か EHCI の下)
             " (QEMU: AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd -device usb-tablet')"
         } else {
             ""

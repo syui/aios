@@ -277,6 +277,9 @@ pub unsafe fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+/// ACPI の _PIC に渡す、割り込みの受けかた (Linux の acpi_irq_model_id の GIC)
+pub const ACPI_IRQ_MODEL: u64 = 4;
+
 /// PCI: ファームウェアのつけた番地をいつも残すか (残さない: _DSM が「残す」と言ったときだけ。Linux の arm64 と同じ)
 pub const PCI_KEEP: bool = false;
 

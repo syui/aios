@@ -2,7 +2,7 @@
 //   AIOS_INITRD=none   initramfs を空にする (パッケージのカーネル。ルートはディスク)
 //   AIOS_INITRD=DIR    DIR を initramfs にする
 //   AIOS_RELEASE=VER   uname -r に出す版 (なければ Cargo の版)
-//   AIOS_NVIDIA=FILE   NVIDIA の GPU のドライバ (nvidia/build.sh が建てた nvidia.o) を入れる (x86_64 だけ。src/nvidia.rs)
+//   AIOS_NVIDIA=FILE   NVIDIA の GPU のドライバ (nvidia/build.sh が建てた nvidia.o) を入れる (x86_64 だけ。src/drivers/gpu/nvidia.rs)
 //   AIOS_TEST_HANG=1   起動のはじめで止まるカーネル (test/vm-boot.sh が、起動しない新しいカーネルとして使う)
 use std::fs;
 use std::io::Write;

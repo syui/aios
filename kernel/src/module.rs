@@ -20,7 +20,7 @@ static MODULES: Bkl<[Module; 6]> = Bkl::new([
     Module { name: "virtio_input", init: input_init, loaded: false },
     Module { name: "virtio_snd", init: crate::virtio_snd::init, loaded: false },
     Module { name: "snd_hda_intel", init: crate::hda::init, loaded: false },
-    Module { name: "usbhid", init: crate::xhci::init, loaded: false },
+    Module { name: "usbhid", init: crate::usb::init, loaded: false },
     Module { name: "usb_storage", init: crate::usbstor::init, loaded: false },
 ]);
 

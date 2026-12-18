@@ -121,7 +121,7 @@ acpi。
   x86_64 は `test/aml-ssdt.py OUT x86` を QEMU の `-acpitable file=OUT` で両方にわたして、Linux 7.3 と 89 行同じ。
   PC の固定の電源ボタンは test/x86-net.py の終わりで
 
-## PCI と PCIe (kernel/src/pci.rs)
+## PCI と PCIe (kernel/src/drivers/bus/pci.rs)
 
 extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acpi。
 
@@ -139,11 +139,16 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - /sys/bus/pci と装置のディレクトリは Linux 7.4 と同じ形 (ACPI は /sys/devices/pci0000:00、DTB はホストブリッジの platform
   の装置の下): vendor、device、class、config、resource、resourceN (IO の BAR は読み書きできる)、reset、ASPM、リンクの速さ
   と幅、ブリッジの下の装置など
-- virtio-pci (kernel/src/virtio.rs): virtio の装置を PCIe でつなぐ (UTM などの UEFI の仮想機械はこの形)。modern のつなぎかた
+- virtio-pci (kernel/src/drivers/bus/virtio.rs): virtio の装置を PCIe でつなぐ (UTM などの UEFI の仮想機械はこの形)。modern のつなぎかた
   (Linux の virtio_pci_modern.c) で、modern と transitional の装置のどちらも。割り込みは MSI-X があればそれで (下の
-  MSI-X)、なければ INTx で DTB の interrupt-map か ACPI の _PRT を引く。INTx の線は装置どうしで分けあう (irq.rs の
-  request は同じ番号にちがう handler を並べて置ける: IRQF_SHARED)。探すのは virtio-mmio の口が先、そのあと PCI
-- MSI-X (kernel/src/pci.rs の msix と irq.rs の msi_alloc): MSI の口から割り込みをとり、PCI の装置の MSI-X の表に
+  MSI-X)、なければ INTx。INTx の線は装置どうしで分けあう (irq.rs の request は同じ番号にちがう handler を並べて置ける:
+  IRQF_SHARED)。探すのは virtio-mmio の口が先、そのあと PCI
+- INTx のつなぎ先 (kernel/src/drivers/bus/pci.rs の intx): DTB は interrupt-map、ACPI は _PRT。_PRT は PC ではメソッドのことが多いので aml.rs で
+  動かし (Name でも同じ道)、その前に _PIC で、割り込みを IOAPIC か GIC で受けることを知らせる (PC の _PRT は、これで 8259 の
+  番号か GSI かをえらぶ)。根だけでなくブリッジ (_ADR の合う Device) の _PRT も読み、装置から上へ 1 つずつピンをまわしながら、
+  はじめに見つかった行を使う (Linux の acpi_pci_irq_lookup)。つなぎ先が割り込みの線の装置 (PNP0C0F) なら、その _CRS の番号と、
+  エッジか、下で来るか。まだ: 線の選びなおし (_SRS)
+- MSI-X (kernel/src/drivers/bus/pci.rs の msix と irq.rs の msi_alloc): MSI の口から割り込みをとり、PCI の装置の MSI-X の表に
   書いて、INTx を止める (Linux の msix_capability_init)。MSI の口は GICv2 なら GICv2m (DTB の arm,gic-v2m-frame か
   MADT の GIC MSI Frame。QEMU の virt は SPI 80〜143。Linux の irq-gic-v2m.c)、GICv3 なら ITS (DTB の
   arm,gic-v3-its か MADT の GIC ITS。Linux の irq-gic-v3-its.c): LPI の設定の表と来ている印の表を cpu0 の
@@ -177,12 +182,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   nvme0n1 (csi、metadata_bytes、nsid、nuse、wwid、passthru_err_log_enabled、diag/。uuid、nguid、eui は ID があるとき
   だけ: QEMU の 1b36:0010 は Linux と同じく bogus_nid で ID を読まないので、wwid は nvme.VVVV-serial-model-nsid)。
   /sys/class/nvme/nvme0 はそこへのリンク。diag の command_error_count はしくじったコマンドの数 (I/O と admin) で、
-  diag の数は書きかえられる (kstrtoul)。USB は xHCI の PCI の装置の下の usbN (ルートハブ。USB2 と USB3 で 1 つずつ。
+  diag の数は書きかえられる (kstrtoul)。USB は xHCI と EHCI の PCI の装置の下の usbN (ルートハブ。xHCI は USB2 と USB3 で 1 つずつ。
   番号は見つけた順) と、その下の N-P (装置。ハブの下は N-P.Q)、N-P:C.I (口)、ep_NN (端点)、usbN-portM
   (ルートハブのポート: peer と、つながった装置への device のリンク。ハブのポートは N-P-portQ) で、ファイル
   (descriptors、bos_descriptors、idVendor、speed、bMaxPower、bInterfaceClass、interval など) とその中身は Linux の
   drivers/usb/core/ と同じ (ルートハブの descriptor は Linux の hcd.c の表、manufacturer は uname の「sysname release
-  xhci-hcd」)。/sys/bus/usb/devices と /sys/dev/char/189:N はそこへのリンクで、drivers は hub、usb、usbfs、usbhid と
+  xhci-hcd」か「sysname release ehci_hcd」)。/sys/bus/usb/devices と /sys/dev/char/189:N はそこへのリンクで、drivers は hub、usb、usbfs、usbhid と
   usb-storage。
   HID の口の下は BBBB:VVVV:PPPP.NNNN (country、modalias、
   report_descriptor、id/、uevent) と、その下の input/inputN で、/sys/bus/hid (drivers は hid-generic) と
@@ -194,9 +199,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
   NVMe の admin_timeout、io_timeout、
   reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/: 文字デバイスがない)。NVMe の sqsize は aios の
-  キューの深さ - 1 で 63 (Linux は 1023)、nuse は起こしたときのもの。USB の urbnum は xhci.rs が送った転送の数
+  キューの深さ - 1 で 63 (Linux は 1023)、nuse は起こしたときのもの。USB の urbnum は usb.rs が送った転送の数
   (コントロールと割り込み。Linux はルートハブの割り込みも数える)
-- NVMe (kernel/src/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
+- NVMe (kernel/src/drivers/disk/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
   I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
   MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。書き込みの
@@ -219,8 +224,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   status は 0x1。bind でつかみなおすと新しい inputN (通し番号) と、空いているいちばん小さい eventN。test/vinput.c
   (ldiff --root。両方に -device virtio-keyboard-device、手本の Linux には -global virtio-mmio.force-legacy=false も:
   ないと virtinput_probe が VERSION_1 のない装置を黙って ENODEV にする) で同じ
-- xHCI と USB の HID (kernel/src/xhci.rs と usbhid.rs、Linux の drivers/usb/host/xhci*.c と drivers/hid/): class 0c:03:30 の
-  装置 (UEFI の機械や UTM のキーボードとマウス)。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
+- USB の core と xHCI と HID (kernel/src/usb.rs と xhci.rs と usbhid.rs、Linux の drivers/usb/core/ と host/xhci*.c と
+  drivers/hid/): class 0c:03:30 の装置 (UEFI の機械や UTM のキーボードとマウス)。コントローラによらないところ (数える、ハブ、抜き差し、
+  HID、転送の口) は usb.rs で、xhci.rs と ehci.rs はその trait Hcd。モジュール usbhid (`sudo modprobe usbhid`)。ファームウェアから預かって
   リセットし、ルートのポートの装置を数えて、HID の口の report descriptor を Linux と同じ決まりで evdev にあてる
   (/dev/input/eventN。名前は「メーカー 製品」、id は BUS_USB と bcdHID)。キー (MSC_SCAN をつけて)、ボタン、相対と絶対の軸、
   ホイール (縦と横。REL_WHEEL と REL_WHEEL_HI_RES など)、音量や再生のキー (Consumer page)、LED。割り込みは MSI-X か
@@ -244,13 +250,21 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   キーのくり返し、HID とストレージのほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
   ClearPortFeature: STALL)
+- EHCI (kernel/src/drivers/usb/ehci.rs、Linux の drivers/usb/host/ehci-*.c): class 0c:03:20 の装置 (xHCI より前の PC の USB 2.0)。上の xHCI と
+  同じもの (数える、ハブ、抜き差し、HID、usbfs、ストレージとその root) が、どれもここで動く。起こすのも同じ modprobe usbhid。使えるのは
+  HS の装置と、HS のハブの下の FS と LS の装置 (ハブの TT と split で話す。しくじった split は CLEAR_TT_BUFFER)。ルートのポートに
+  じかにさした FS と LS の装置は、companion のコントローラ (UHCI、OHCI) の受け持ちなので、まだ使えない (シリアルに「needs a UHCI or
+  OHCI driver」)。割り込みは INTx。装置の読み書きできる番地は 32 ビットなので、4 GiB より上のページは下のページに写して運ぶ。
+  ストレージは QEMU で 15 MB/s (QEMU の EHCI は 1 ms ごとに進む)。本物の機械ではまだ動かしていない。まだ: isochronous、フレームを
+  またぐ split (FSTN)、multi-TT、/sys の companion と uframe_periodic_max、GET_CAPABILITIES の BULK_CONTINUATION (短い転送で次を
+  止めないので、言わない)
 - プログラムが作る入力の装置 /dev/uhid (kernel/src/uhid.rs、Linux の drivers/hid/uhid.c。10:239 で 0600): CREATE2 で
   report descriptor と名前を渡すと、USB の HID と同じ読みかたで /dev/input/eventN になる。INPUT2 に書いた report がイベントに、
   LED や震えは OUTPUT として読める。fd を閉じると消える。/dev/input の中は、足したときと消したときに inotify に知らせる
-  (aiwm はこれで、あとからつないだマウスに気づく)。DualSense (PS5 のコントローラー) は kernel/src/playstation.rs (Linux の
+  (aiwm はこれで、あとからつないだマウスに気づく)。DualSense (PS5 のコントローラー) は kernel/src/drivers/input/playstation.rs (Linux の
   hid-playstation.c) がつき、ボタンとスティック、震え (EV_FF)、ライトバー。まだ: USB のケーブルでつないだ DualSense、動きの
   センサー、タッチパッド、/sys の LED と電池、hidraw、CREATE (古い形)。test/uhid.c
-- USB のストレージ (kernel/src/usbstor.rs、Linux の drivers/usb/storage と drivers/scsi/sd.c): モジュール usb_storage
+- USB のストレージ (kernel/src/drivers/usb/usbstor.rs、Linux の drivers/usb/storage と drivers/scsi/sd.c): モジュール usb_storage
   (`sudo modprobe usb-storage`)。class 8、subclass 6、protocol 0x50 (SCSI と Bulk-Only) の口をつかみ、CBW、中身、CSW で
   SCSI のコマンドを送る (INQUIRY、TEST UNIT READY、READ CAPACITY、MODE SENSE、READ(10) と WRITE(10) を 1 回に 240
   セクタ、SuperSpeed は 2048 まで。CHECK CONDITION は REQUEST SENSE を読み、UNIT ATTENTION は出しなおす。止まった端点は
@@ -295,7 +309,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   EBUSY (Linux はキャッシュのページを捨てられるかで決める: doc/better.json の blkdiscard-busy)。/sys/block/vda/queue/
   は Linux と同じファイルと iosched/ (書くのはまだ)。NVMe と SD の queue/ は 4 つだけ。ext4 の fstrim (FITRIM) も
   DISCARD で捨てる (doc/fs.md の「fstrim」)。たしかめは test/blkdev.c と test/fstrim.c (ldiff --root)
-- ネット: virtio-net (kernel/src/virtio_net.rs) は Linux と同じく MRG_RXBUF (受けたものが何個のバッファにまたがるか)、
+- ネット: virtio-net (kernel/src/drivers/net/virtio_net.rs) は Linux と同じく MRG_RXBUF (受けたものが何個のバッファにまたがるか)、
   STATUS、CTRL_VQ と CTRL_RX、CTRL_VLAN、CTRL_MAC_ADDR、CTRL_GUEST_OFFLOADS、GUEST_ANNOUNCE も話しあう。はじめに
   コントロールの輪 (3 つめ) で PROMISC と ALLMULTI を 0 にし、MAC_TABLE_SET で入れる multicast の MAC (IPv6 の
   グループ) を渡す (QEMU はそれ以外の宛先を落とす)。リンク (設定の status の LINK_UP) が変わると設定の割り込みで
@@ -304,7 +318,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   NO-CARRIER)。ANNOUNCE (仮想機械がうつったとき) は Linux の netdev_notify_peers と同じく、IPv4 のアドレスごとの
   gratuitous ARP と IPv6 のアドレスごとの unsolicited NA (ff02::1、override) を出して ANNOUNCE_ACK を返す。たしかめは
   test/vm.py の mon で `set_link n0 off` / `on` と `announce_self`。まだ: MAC を変える (CTRL_MAC_ADDR)、promisc の旗
-- PC の LAN (kernel/src/r8169.rs): virtio-net がなければ、PCI の Realtek 8168 のうち RTL8168h / 8111h (XID 541 と 6c0) が
+- PC の LAN (kernel/src/drivers/net/r8169.rs): virtio-net がなければ、PCI の Realtek 8168 のうち RTL8168h / 8111h (XID 541 と 6c0) が
   eth0 になる (net.rs の口は `Nic`。/sys は devices/pci0000:00/…/net/eth0 で driver は r8169)。起こしかたは Linux の
   drivers/net/ethernet/realtek と同じ順: 前の OS や Wake on LAN の残したものを止めてリセット、PHY の調整と自動
   ネゴシエーション (10 / 100 / 1000 と PAUSE)、rtl_hw_start_8168h_1 の値。受けは 2 KiB が 256、送りは 64 で、
@@ -342,6 +356,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   if=none,id=stick,format=raw,snapshot=on,file=build/usbstick.img` を stick、stick2、stick3 の 3 つ足し、test/usbplug.py
   で `device_add usb-storage,id=st,drive=stick,bus=xhci.0,port=4` と `device_del st` を 3 回 (外した /dev/sdX の fd
   を開いたままの 2 回目は host1 と sdb、閉じたあとの 3 回目は host0 と sda) で同じ。
+  EHCI は test/x86-usb.py (x86_64 の QEMU: companion つきの EHCI 2 つに、HS のキーボード、マウス、ストレージ。打った字、動き、
+  読み書き、読んでいる途中の抜き差し)。HS のハブの下 (split) は、ふつうの QEMU にないので、test/qemu-hs-hub.patch をあてた QEMU を
+  AIOS_QEMU に (QH の速さ、TT の番地とポート、S-mask と C-mask も見張る)。test/usb.c、usbxfer.c、usbplug.c、usbstor.c も EHCI の手本の
+  Linux と同じ (上の「まだ」と、xHCI でもちがうもののほか)。ディスクとコンソールは `AIOS_USB=usb-ehci` の test/x86-disk.py と
+  test/x86-boot.py。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node のリンクと、msi_irqs/ の中と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。
@@ -365,8 +384,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 | `kernel/src/sndmon.rs` | いま鳴っている音を録る口 (カード 0 の `/dev/snd/pcmC0D31c`) |
 | `kernel/src/sndctl.rs` | 部品 (音量やミュート。`/dev/snd/controlCn`)。softvol のようにプログラムが足すものも |
 | `kernel/src/sndtimer.rs` | 周期ごとの時計 (`/dev/snd/timer`)。dmix が使う |
-| `kernel/src/virtio_snd.rs` | QEMU の virtio-sound (モジュール `virtio_snd`) |
-| `kernel/src/hda.rs` | PC の HD Audio (モジュール `snd_hda_intel`): マザーボードのジャックと、GPU の HDMI / DisplayPort |
+| `kernel/src/drivers/sound/virtio_snd.rs` | QEMU の virtio-sound (モジュール `virtio_snd`) |
+| `kernel/src/drivers/sound/hda.rs` | PC の HD Audio (モジュール `snd_hda_intel`): マザーボードのジャックと、GPU の HDMI / DisplayPort |
 
 - 形の決めかた (`hw_params`) は、端を含まない範囲まで Linux と同じ計算。48 kHz の 1024 フレームは 21333.33… µs なので
   (21333, 21334) と答える。21333 ちょうどと答えると、alsa-lib の dmix がレートと合わないと言って開けない
@@ -377,7 +396,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - HDMI には音量の部品がないので、aivol は alsa-lib の softvol と同じ control (`PCM Playback Volume`) を作り、softvol が音にかける。
   ジャックのほうは `Master Playback Volume` (起こしたとき 0 dB より 20 dB 小さい)。音量は `~/.config/ai.syui.os/vol/state` におぼえて、
   aiwm が起きたときにもどす
-- GPU の音の割り込みは、PC の表に INTx のつなぎ先が書いてなければ MSI で
+- GPU の音の割り込みも MSI で (Linux は NVIDIA の音には使わず INTx。本物の GPU の音は MSI で鳴るので、そのまま)
 - NVIDIA の HDMI / DP: 鳴らす前に、どの出口にも自分の変換器を選びなおす。使っていない出口が同じ変換器を選んだままだと、
   そちらが音を取ってしまう (Linux 7.4 の nvhdmi.c と同じ)
 - 装置の位置は、動いているときだけ読む。止めたストリームには、前の位置が残っていることがある

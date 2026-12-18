@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# HD Audio (kernel/src/hda.rs) と ALSA の口 (kernel/src/sound.rs) を、QEMU の HD Audio の装置で鳴らし、QEMU が書いた WAV で確かめる
+# HD Audio (kernel/src/drivers/sound/hda.rs) と ALSA の口 (kernel/src/sound.rs) を、QEMU の HD Audio の装置で鳴らし、QEMU が書いた WAV で確かめる
 #   test/snd.py [--kernel .|FILE|COMMIT]      aarch64 の VM (test/vm.py)。alsa-utils を ap で入れる (ネットが要る)
 #   test/snd.py --x86                         x86_64 の VM (test/x86-vm.py の build でできたもの。TCG でよい)
 # 見ること:

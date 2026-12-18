@@ -1,4 +1,4 @@
-// aikernel (kernel/src/nvidia.rs) が、NVIDIA の部品とのつなぎ (os.c、kms.c) に出す口と、つなぎが aikernel に出す口。
+// aikernel (kernel/src/drivers/gpu/nvidia.rs) が、NVIDIA の部品とのつなぎ (os.c、kms.c) に出す口と、つなぎが aikernel に出す口。
 // 名前はみな aios_nv_ から。どちらの側も、ここと nvidia.rs の extern "C" を同じに
 #ifndef AIOS_NV_H
 #define AIOS_NV_H

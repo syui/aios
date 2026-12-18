@@ -22,7 +22,16 @@ tick ごとに足す)。つながりかけとつながったものは backlog + 
 ためる相手にむだに送りなおさないこと、落ちた 1 つだけを送りなおすこと、200 ms はなれた相手から (落ちるものがあっても) 速く
 落とせること (12 MiB が 2.7 秒。64 KiB の箱のままだと 50 秒)。
 
-まだ: 外から断片で来た IPv4 と IPv6 (組み立てないので、MTU より大きい ping や UDP は届かない)、相手の MAC をまだ知らないときの RST と echo の答え
+外から断片で来た IPv4 と IPv6 (MTU より大きい UDP や ping) は `kernel/src/defrag.rs` が組みたてる (Linux の ip_fragment.c、
+inet_fragment.c、reassembly.c)。30 秒 (IPv6 は 60 秒) でそろわなければ捨てて ICMP の時間切れを返し、少しでも重なるものが来た組は
+捨て、持つのは IPv4 と IPv6 のそれぞれで 4 MiB まで。数は /proc/net/snmp の Reasm* と、/proc/net/sockstat と sockstat6 の FRAG。
+ファイアウォールとの順番も Linux と同じ: つながりを見る決まり (ct) があれば組みたててから、なければ IPv4 は LOCAL_IN の前に、
+IPv6 は LOCAL_IN のあとに組みたてる (だから `ct` のない決まりで UDP のポートだけを通すと、IPv6 の断片は 2 つめから落ちる)。
+
+たしかめ: `python3 test/fragin.py BUSYBOX [--nft DIR]` は、断片を自分で作って送り、届いたものと返ってきた ICMP を、Linux 7.3.9
+の答え (テストの WANT) とくらべる (66 個)。`--linux VMLINUZ MODULES` で、本物の Linux に同じことをする。
+
+まだ: IPv6 の destination options のついたもの (smoltcp が読まない)、相手の MAC をまだ知らないときの RST と echo の答え
 (Linux は arp_queue で待たせる。aios は捨てて、次のものから)、SYN cookie、輻輳制御 (送りの行列が 32 KiB までなので、出して
 いるのもそこまで)。
 
@@ -130,7 +139,7 @@ kernel/src/ctnetlink.rs (Linux の nf_conntrack_netlink.c)。道具は pkg/c/con
 - eth0 (段階 2d): 受けたものは PRE_ROUTING と LOCAL_IN。RA、NS、NA も決まりを通るので、Linux と同じく近所さがしの ICMPv6 を
   通さない policy drop では IPv6 がつながらない。smoltcp が出すものは LOCAL_OUT と POST_ROUTING、UDP と raw の ICMPv6 は
   送るときに通して、落ちたら EPERM
-- conntrack (段階 2e): IPv6 の組 (断片はまとめないので見ない)。ICMPv6 は echo と node information の問いがつながり、エラーは
+- conntrack (段階 2e): IPv6 の組。ICMPv6 は echo と node information の問いがつながり、エラーは
   related、近所さがしと MLD は untracked。ct の式の ip6 saddr / daddr、/proc/net/nf_conntrack の ipv6 の行
 - 確かめかた: `test/nfteval6.c`。`LINUX_FILES="nft=build/nft-static" test/ldiff.sh --root nfteval6 /nft` で手本の
   Linux 7.4-rc1 と 210 行、`--root --net nfteval6 /nft net` (eth0 も) で 344 行同じ

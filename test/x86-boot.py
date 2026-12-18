@@ -9,6 +9,7 @@
 #         画面 (QEMU の VGA) にもシリアルと同じ字が出るか (kernel/src/fbcon.rs) も、画面を撮って font.txt で読みもどして見る。
 #         SH のとなりに modprobe (user/) があれば、USB のキーボードで打った字がコンソールに届くか (kernel/src/kbd.rs) も
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
+#   USB のコントローラは AIOS_USB (qemu-xhci。usb-ehci で EHCI)。
 #   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
 #   AIOS_NVIDIA (kernel/nvidia/build.sh の nvidia.o) があれば、それを入れたカーネルで、RM の始めと終わりもたしかめる (GPU はなくてよい。装置は QEMU の edu)。
 #   しくじった数を終了コードで
@@ -173,7 +174,7 @@ def check(name, args):
     mon = None
     if name == "uefi":
         mon = os.path.join(tempfile.mkdtemp(), "mon")
-        args = args + ["-vga", "std", "-monitor", "unix:%s,server,nowait" % mon, "-device", "qemu-xhci", "-device", "usb-kbd"]
+        args = args + ["-vga", "std", "-monitor", "unix:%s,server,nowait" % mon, "-device", os.environ.get("AIOS_USB", "qemu-xhci"), "-device", "usb-kbd"]
     p = subprocess.Popen(qemu + args + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf = b""
 

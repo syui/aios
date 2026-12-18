@@ -3,7 +3,7 @@
 #   BUSYBOX は静的な x86_64 のもの。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。/dev/kvm が使えれば KVM で
 #   ほかの OS のはいった NVMe (GPT に ESP と、読めない中身の区画と、ext4) と、USB のストレージ 2 つ (root の ext4 と ESP のある
 #   もの、ただの ext4 のもの) をつないで起こし、触ってはいけないディスクは、終わったあとに 1 バイトも変わっていないことを見る。
-#   AIOS_QEMU_ARGS は QEMU にそのまま足す。しくじった数を終了コードで
+#   USB のコントローラは AIOS_USB (qemu-xhci。usb-ehci で EHCI)。AIOS_QEMU_ARGS は QEMU にそのまま足す。しくじった数を終了コードで
 import binascii
 import hashlib
 import os
@@ -153,7 +153,7 @@ def boot(elf, name, args):
     qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "4", "-m", "2G", "-nographic", "-no-reboot",
             "-kernel", elf, "-append", "console=ttyS0 " + args,
             "-drive", "if=none,id=n,format=raw,cache=writeback,file=" + img("nvme"), "-device", "nvme,drive=n,serial=win",
-            "-device", "qemu-xhci",
+            "-device", os.environ.get("AIOS_USB", "qemu-xhci"),
             "-drive", "if=none,id=s,format=raw,file=" + img("stick"), "-device", "usb-storage,drive=s,port=1",
             "-drive", "if=none,id=o,format=raw,file=" + img("other"), "-device", "usb-storage,drive=o,port=2"]
     p = subprocess.Popen(qemu + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

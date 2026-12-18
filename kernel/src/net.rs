@@ -9,6 +9,8 @@
 // 自分の IPv6 の番地あてのフレーム (と、それを問う NS) も受け取りの列へ。NS / NA / RA は近くの番地の表に (netlink.rs)、
 // eth0 から来た ICMPv6 のエラーは poll のあとで inet.rs に
 use crate::cell::Bkl;
+use crate::defrag;
+use crate::nfhook::Stage;
 use crate::proc;
 use crate::timer;
 use alloc::boxed::Box;
@@ -415,8 +417,13 @@ impl Device for NetDev {
             if frame.len() >= 14 && frame[12..14] == [8, 6] {
                 crate::netlink::arp_in(&frame, frame[..6] == self.mac);
             }
-            // ファイアウォール (PRE_ROUTING と LOCAL_IN)。落とせば次のフレームを
-            if !self.filter_in(&mut frame) {
+            // ファイアウォール (PRE_ROUTING と LOCAL_IN)。落とせば次のフレームを。断片はそろうまで待つ (defrag.rs)
+            if self.is_frag(&frame) {
+                match self.defrag(frame) {
+                    Some(f) => frame = f,
+                    None => continue,
+                }
+            } else if !self.filter_in(&mut frame, Stage::Both) {
                 continue;
             }
             // 自分あての ICMP のエラー
@@ -580,7 +587,7 @@ pub fn mc_loop(ip: &[u8]) {
     f.extend_from_slice(&n.dev.mac);
     f.extend_from_slice(if v6 { &[0x86, 0xdd] } else { &[0x08, 0x00] });
     f.extend_from_slice(ip);
-    if n.dev.filter_in(&mut f) {
+    if n.dev.filter_in(&mut f, Stage::Both) {
         n.dev.looped.push_back(f);
     }
 }
@@ -683,14 +690,69 @@ impl NetDev {
         }
     }
 
+    /// この機械が受ける断片か (ほかの機械の MAC あてのものは、smoltcp が捨てる)
+    fn is_frag(&self, f: &[u8]) -> bool {
+        (f.len() >= 14 && (f[0] & 1 != 0 || f[..6] == self.mac)) && ((ipv4_ok(f) && defrag::is_frag4(f)) || (ipv6_ok(f) && defrag::frag6(f).is_some()))
+    }
+
+    /// 断片を決まりに通して組みたてる。そろって決まりも通れば、まるごとのフレームを。つながりを見ているなら、組みたてて
+    /// から決まりに (nf_defrag_ipv4 と nf_defrag_ipv6)。見ていなければ、IPv4 は断片のまま PRE_ROUTING に、組みたててから
+    /// LOCAL_IN に (ip_local_deliver)、IPv6 は断片のままどちらにも (ipv6_frag_rcv は LOCAL_IN のあと: つながりを見ずに
+    /// UDP のポートで通す決まりだと、2 つめからの断片はポートが見えずに落ちる)。aios あてでないものは組みたてない
+    fn defrag(&mut self, mut f: Vec<u8>) -> Option<Vec<u8>> {
+        let v6 = ipv6_ok(&f);
+        let (before, after) = match (crate::nftables::ct_on(), v6) {
+            (true, _) => (None, Some(Stage::Both)),
+            (false, false) => (Some(Stage::PreRouting), Some(Stage::LocalIn)),
+            (false, true) => (Some(Stage::Both), None),
+        };
+        if before.is_some_and(|s| !self.filter_in(&mut f, s)) {
+            return None;
+        }
+        let mut f = if v6 {
+            let dst = u128::from_be_bytes(f[38..54].try_into().unwrap());
+            if !(crate::addrconf::is_mine(dst) || (dst >> 120 == 0xff && mc_joined(dst))) {
+                return None;
+            }
+            let (nh_at, at) = defrag::frag6(&f)?;
+            match defrag::add6(f, nh_at, at) {
+                // 断片で来た近所さがしは受けない
+                defrag::Got6::Whole(f) if !defrag::is_nd(&f) => f,
+                defrag::Got6::Whole(_) | defrag::Got6::Wait => return None,
+                defrag::Got6::Problem(f, code, at) => {
+                    self.frag_error(&f, 4, code, at);
+                    return None;
+                }
+            }
+        } else {
+            let be32 = |o: usize| u32::from_be_bytes(f[o..o + 4].try_into().unwrap());
+            let (src, dst) = (be32(26), be32(30));
+            let group = crate::igmp::is_multicast(dst);
+            let local = if group { crate::igmp::has(crate::netlink::ETH_INDEX, dst) } else { is_eth_addr(dst) || crate::nfhook::is_bcast_or_mcast(dst) };
+            if !local || src >> 24 == 127 || crate::nfhook::is_bcast_or_mcast(src) {
+                return None;
+            }
+            defrag::add4(f)?
+        };
+        after.is_none_or(|s| self.filter_in(&mut f, s)).then_some(f)
+    }
+
+    /// 断片の送り主へ ICMP のエラーを
+    fn frag_error(&mut self, f: &[u8], typ: u8, code: u8, info: u32) {
+        if let Some(r) = crate::nfhook::frag_error(f, typ, code, info) {
+            self.txq.push_back(r);
+            self.flush();
+        }
+    }
+
     /// eth0 から来たフレームを決まりに通す (false なら捨てる)。DHCP の答え (UDP 67 → 68) は落とされても届ける
     /// (Linux の DHCP は AF_PACKET で受けるので、netfilter に関わらず届く)
-    fn filter_in(&mut self, f: &mut [u8]) -> bool {
+    fn filter_in(&mut self, f: &mut [u8], stage: Stage) -> bool {
         if !crate::nfhook::active() {
             return true;
         }
         if ipv6_ok(f) {
-            return self.filter_in6(f);
+            return self.filter_in6(f, stage);
         }
         if !ipv4_ok(f) {
             return true;
@@ -714,7 +776,7 @@ impl NetDev {
         let local = !martian && ((me != 0 && daddr == me) || crate::nfhook::is_bcast_or_mcast(daddr));
         let ihl = (ip[0] & 15) as usize * 4;
         let dhcp = ip[9] == 17 && ip.len() >= ihl + 4 && ip[ihl..ihl + 4] == [0, 67, 0, 68];
-        match crate::nfhook::in_eth(f, local, pkttype) {
+        match crate::nfhook::in_eth(f, local, pkttype, stage) {
             crate::nfhook::EthIn::Pass => true,
             crate::nfhook::EthIn::Drop(reply) => {
                 if let Some(r) = reply {
@@ -728,7 +790,7 @@ impl NetDev {
 
     /// eth0 から来た IPv6 のフレーム (ip6_rcv_finish と ip6_input): 自分の番地か、受けるマルチキャストあてなら LOCAL_IN
     /// も。ほかのあて先 (PACKET_OTHERHOST) は決まりの前に捨てる (smoltcp も)
-    fn filter_in6(&mut self, f: &mut [u8]) -> bool {
+    fn filter_in6(&mut self, f: &mut [u8], stage: Stage) -> bool {
         use crate::nfhook::{PACKET_HOST, PACKET_MULTICAST};
         let pkttype = if f[0] & 1 != 0 {
             PACKET_MULTICAST
@@ -740,7 +802,7 @@ impl NetDev {
         let dst = u128::from_be_bytes(f[38..54].try_into().unwrap());
         let local = crate::addrconf::is_mine(dst) || (dst >> 120 == 0xff && mc_joined(dst));
         let tot = 54 + u16::from_be_bytes([f[18], f[19]]) as usize;
-        match crate::nfhook::in_eth(&mut f[..tot], local, pkttype) {
+        match crate::nfhook::in_eth(&mut f[..tot], local, pkttype, stage) {
             crate::nfhook::EthIn::Pass => true,
             crate::nfhook::EthIn::Drop(reply) => {
                 if let Some(r) = reply {
@@ -1255,6 +1317,10 @@ pub fn poll() {
         if n.dev.filter_out(&mut f, true) {
             count(true, false, f.len());
         }
+    }
+    // そろわないまま時間の切れた断片の送り主へ、ICMP の時間切れ (ICMP_EXC_FRAGTIME と ICMPV6_EXC_FRAGTIME)
+    for f in defrag::tick() {
+        n.dev.frag_error(&f, if f[14] >> 4 == 6 { 3 } else { 11 }, 1, 0);
     }
     n.dev.flush();
     sync6(n);

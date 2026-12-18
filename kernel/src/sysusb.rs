@@ -1,9 +1,9 @@
-// /sys の USB (Linux の drivers/usb/core/sysfs.c、endpoint.c、port.c と driver.c の usb_bus_type): xhci.rs が数えた
+// /sys の USB (Linux の drivers/usb/core/sysfs.c、endpoint.c、port.c と driver.c の usb_bus_type): usb.rs が数えた
 // 装置 (buses) を sysfs.rs の木に見せる。sysfs.rs は Node::Usb で入口と親だけをつなぎ、中はここが決める
 //
 //   /sys/bus/usb/{devices/NAME,drivers/{hub,usb,usbfs,usbhid},drivers_autoprobe,drivers_probe,uevent}
 //   .../PCI の装置/usbN                 ルートハブ (コントローラごとに USB 2 と USB 3 のバス。descriptor は Linux の hcd.c と
-//                                       同じもの、メーカーの名前は「sysname release xhci-hcd」)
+//                                       同じもの、メーカーの名前は「sysname release コントローラのドライバの名前」)
 //   .../usbN/N-0:1.0                    ルートハブの口 (hub のドライバ) と、ポートの usbN-portM (state、peer、device など)
 //   .../usbN/N-P                        ルートハブのポート P の装置 (descriptor、文字列、speed など。ドライバは usb)
 //   .../N-P/N-P.Q                       ハブ N-P のポート Q の装置 (その下は N-P.Q.R)。ハブの口 N-P:1.0 の下はポートの
@@ -20,7 +20,7 @@
 // multitouch など)、書いて変えるもの (authorized、remove、bConfigurationValue、ポートの disable など: EOPNOTSUPP)、
 // ドライバの bind と unbind
 use crate::vfs::*;
-use crate::xhci::{Bus, UsbDev, buses};
+use crate::usb::{Bus, UsbDev, buses};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -233,21 +233,15 @@ fn intf(x: D) -> Option<Intf> {
     intfs(dev(x)?).into_iter().nth(x.i as usize)
 }
 
-/// Linux の devpath (ルートハブは 0、ハブの下は P.Q.R)
-fn devpath(u: &UsbDev) -> String {
-    let p = u.ports();
-    if p.is_empty() { "0".into() } else { p.iter().map(|q| format!("{}", q)).collect::<Vec<_>>().join(".") }
-}
-
 /// 名前 (usbN、N-P.Q、N-P.Q:C.I)
 fn name(x: D) -> Option<String> {
     let (bu, u) = (bus(x.b)?, dev(x)?);
     Some(if x.i != DEV {
-        format!("{}-{}:{}.{}", bu.num, devpath(u), u.cds[0][5], intf(x)?.desc[2])
+        format!("{}-{}:{}.{}", bu.num, u.devpath(), u.cds[0][5], intf(x)?.desc[2])
     } else if u.port == 0 {
         format!("usb{}", bu.num)
     } else {
-        format!("{}-{}", bu.num, devpath(u))
+        format!("{}-{}", bu.num, u.devpath())
     })
 }
 
@@ -399,7 +393,7 @@ fn ep_desc(x: D, e: u8) -> Option<[u8; 7]> {
         return (e == 0).then_some([7, 5, 0, 0, mps as u8, (mps >> 8) as u8, 0]);
     }
     let mut d = *intf(x)?.eps.get(e as usize)?;
-    // bInterval が範囲の外ならなおす (Linux の usb_parse_endpoint。xHCI の速さ 3 から上が high speed より速い)
+    // bInterval が範囲の外ならなおす (Linux の usb_parse_endpoint。usb.rs の速さ 3 から上が high speed より速い)
     let hs = u.speed >= 3;
     let fls = |v: u32| 32 - v.leading_zeros();
     let (lo, hi, n) = match d[3] & 3 {
@@ -442,7 +436,7 @@ fn ltm(u: &UsbDev) -> bool {
 }
 
 /// HID の装置 (口 x の装置の hids の番号 h)
-fn hid(x: D, h: u8) -> Option<&'static crate::xhci::UsbHid> {
+fn hid(x: D, h: u8) -> Option<&'static crate::usb::UsbHid> {
     dev(x)?.hids.get(h as usize)
 }
 
@@ -470,7 +464,7 @@ fn all_hids() -> impl Iterator<Item = (D, u8)> {
 /// HID の装置の phys (Linux の usbhid_probe: usb_make_path と /inputN)
 fn hid_phys(x: D, h: u8) -> Option<String> {
     let u = dev(x)?;
-    Some(format!("usb-{}-{}/input{}", crate::pci::devs()[bus(x.b)?.pci].name(), devpath(u), hid(x, h)?.iface))
+    Some(format!("usb-{}-{}/input{}", crate::pci::devs()[bus(x.b)?.pci].name(), u.devpath(), hid(x, h)?.iface))
 }
 
 /// HID の装置の名前 (Linux の usbhid_probe: メーカーと製品をつなぐ。入力の装置の name も同じ)
@@ -882,7 +876,7 @@ fn dev_file(x: D, f: &str) -> Result<Vec<u8>, i64> {
         }
         "dev" => format!("{}:{}\n", crate::usbfs::MAJOR, crate::usbfs::minor(bu, u)),
         "devnum" => format!("{}\n", u.devnum),
-        "devpath" => format!("{}\n", devpath(u)),
+        "devpath" => format!("{}\n", u.devpath()),
         "devspec" => "(null)\n".into(),
         "idProduct" => format!("{:04x}\n", u16at(dd, 10)),
         "idVendor" => format!("{:04x}\n", u16at(dd, 8)),

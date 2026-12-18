@@ -1,0 +1,206 @@
+QEMU (11.2.0) の usb-hub を、HS のポートでは HS のハブ (1 つの TT) にする (fs=on なら FS のまま) のと、EHCI の QH の速さ、TT の
+番地とポート、S-mask と C-mask がつないだ形と合うかを stderr に書く (ttcheck:)。test/x86-usb.py の tree で使う
+(元の hw/usb/dev-hub.c は MIT、hcd-ehci.c と hcd-ehci.h は LGPL 2.1 以降。ここの足しぶんも、それぞれと同じ)
+  cd qemu-11.2.0 && patch -p1 < qemu-hs-hub.patch && ./configure --target-list=x86_64-softmmu && ninja -C build qemu-system-x86_64
+
+--- a/hw/usb/dev-hub.c
++++ b/hw/usb/dev-hub.c
+@@ -47,6 +47,7 @@
+     USBEndpoint *intr;
+     uint32_t num_ports;
+     bool port_power;
++    bool fs;
+     QEMUTimer *port_timer;
+     USBHubPort ports[MAX_PORTS];
+ };
+@@ -140,7 +141,33 @@
+     },
+ };
+ 
++/* aios の試験: HS のハブ (1 つの TT。TT Think Time 16 FS bit)。FS と LS の装置は、ここの TT を通して話す */
++static const USBDescIface desc_iface_hub_hs = {
++    .bInterfaceNumber = 0, .bNumEndpoints = 1, .bInterfaceClass = USB_CLASS_HUB,
++    .eps = (USBDescEndpoint[]) { { .bEndpointAddress = USB_DIR_IN | 0x01, .bmAttributes = USB_ENDPOINT_XFER_INT,
++            .wMaxPacketSize = 1 + DIV_ROUND_UP(MAX_PORTS, 8), .bInterval = 12 } }
++};
++static const USBDescDevice desc_device_hub_hs = {
++    .bcdUSB = 0x0200, .bDeviceClass = USB_CLASS_HUB, .bDeviceProtocol = 1, .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
++    .confs = (USBDescConfig[]) { { .bNumInterfaces = 1, .bConfigurationValue = 1,
++            .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_SELFPOWER | USB_CFG_ATT_WAKEUP, .nif = 1, .ifs = &desc_iface_hub_hs } },
++};
++
+ static const USBDesc desc_hub = {
++    .id = {
++        .idVendor          = 0x0409,
++        .idProduct         = 0x55aa,
++        .bcdDevice         = 0x0101,
++        .iManufacturer     = STR_MANUFACTURER,
++        .iProduct          = STR_PRODUCT,
++        .iSerialNumber     = STR_SERIALNUMBER,
++    },
++    .full = &desc_device_hub,
++    .high = &desc_device_hub_hs,
++    .str  = desc_strings,
++};
++
++static const USBDesc desc_hub_fs = {
+     .id = {
+         .idVendor          = 0x0409,
+         .idProduct         = 0x55aa,
+@@ -205,6 +232,11 @@
+             usb_hub_port_set(port, PORT_STAT_LOW_SPEED);
+         } else {
+             usb_hub_port_clear(port, PORT_STAT_LOW_SPEED);
++        }
++        if (port->port.dev->speed == USB_SPEED_HIGH) {
++            port->wPortStatus |= PORT_STAT_HIGH_SPEED;
++        } else {
++            port->wPortStatus &= ~PORT_STAT_HIGH_SPEED;
+         }
+     }
+     return notify;
+@@ -485,6 +517,10 @@
+             }
+         }
+         break;
++    case 0x2300 | 8: /* CLEAR_TT_BUFFER */
++    case 0x2300 | 9: /* RESET_TT */
++        fprintf(stderr, "ttcheck: hub %d: %s value %04x port %d\n", s->dev.addr, (request & 0xff) == 8 ? "CLEAR_TT_BUFFER" : "RESET_TT", value, index);
++        break;
+     case GetHubDescriptor:
+         {
+             unsigned int n, limit, var_hub_size = 0;
+@@ -605,6 +641,9 @@
+         return;
+     }
+ 
++    if (s->fs) {
++        dev->usb_desc = &desc_hub_fs;
++    }
+     usb_desc_create_serial(dev);
+     usb_desc_init(dev);
+     s->port_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+@@ -614,7 +653,8 @@
+         port = &s->ports[i];
+         usb_register_port(usb_bus_from_device(dev),
+                           &port->port, s, i, &usb_hub_port_ops,
+-                          USB_SPEED_MASK_LOW | USB_SPEED_MASK_FULL);
++                          USB_SPEED_MASK_LOW | USB_SPEED_MASK_FULL |
++                          (dev->port->speedmask & USB_SPEED_MASK_HIGH));
+         usb_port_location(&port->port, dev->port, i+1);
+     }
+     usb_hub_handle_reset(dev);
+@@ -668,6 +708,7 @@
+ static const Property usb_hub_properties[] = {
+     DEFINE_PROP_UINT32("ports", USBHubState, num_ports, 8),
+     DEFINE_PROP_BOOL("port-power", USBHubState, port_power, false),
++    DEFINE_PROP_BOOL("fs", USBHubState, fs, false),
+ };
+ 
+ static void usb_hub_class_initfn(ObjectClass *klass, const void *data)
+@@ -679,6 +720,7 @@
+     uc->product_desc   = "QEMU USB Hub";
+     uc->usb_desc       = &desc_hub;
+     uc->find_device    = usb_hub_find_device;
++    uc->handle_attach  = usb_desc_attach;
+     uc->handle_reset   = usb_hub_handle_reset;
+     uc->handle_control = usb_hub_handle_control;
+     uc->handle_data    = usb_hub_handle_data;
+--- a/hw/usb/hcd-ehci.c
++++ b/hw/usb/hcd-ehci.c
+@@ -1392,8 +1392,75 @@
+         ehci_raise_irq(q->ehci, USBSTS_INT);
+         if (q->async) {
+             q->ehci->int_req_by_async = true;
++        }
++    }
++}
++
++/* aios の試験: QH の速さ、TT のハブの番地とポート、S-mask と C-mask、C、最大のパケットが、つないだ形と合うかを
++ * stderr に書く (合わなくても、転送はそのまま) */
++static void tt_check(EHCIQueue *q)
++{
++    USBDevice *d = q->dev;
++    USBPort *pt = d->port;
++    uint32_t c = q->qh.epchar, i = q->qh.epcap;
++    int eps = get_field(c, QH_EPCHAR_EPS), ep = get_field(c, QH_EPCHAR_EP), mps = get_field(c, QH_EPCHAR_MPLEN);
++    int sm = get_field(i, QH_EPCAP_SMASK), cm = get_field(i, QH_EPCAP_CMASK);
++    int hub = get_field(i, QH_EPCAP_HUBADDR), port = get_field(i, QH_EPCAP_PORTNUM), mult = get_field(i, QH_EPCAP_MULT);
++    int want = d->speed == USB_SPEED_HIGH ? EHCI_QH_EPS_HIGH : d->speed == USB_SPEED_LOW ? EHCI_QH_EPS_LOW : EHCI_QH_EPS_FULL;
++    const char *bad = NULL;
++    int whub = 0, wport = 0;
++
++    if (eps != want) {
++        bad = "speed";
++    } else if (mult < 1) {
++        bad = "mult";
++    } else if (want == EHCI_QH_EPS_HIGH) {
++        if (c & QH_EPCHAR_C) {
++            bad = "C on a high-speed endpoint";
++        } else if (cm) {
++            bad = "C-mask on a high-speed endpoint";
++        }
++    } else {
++        /* いちばん近い HS のハブ */
++        while (strchr(pt->path, '.')) {
++            USBDevice *h = USB_DEVICE(pt->opaque);
++            if (h->speed == USB_SPEED_HIGH) {
++                whub = h->addr;
++                wport = pt->index + 1;
++                break;
++            }
++            pt = h->port;
++        }
++        if (!whub) {
++            bad = "full speed on a root port";
++        } else if (hub != whub || port != wport) {
++            bad = "TT address";
++        } else if (!q->async && (!sm || !cm || (sm & cm) || (c >> 28))) {
++            bad = "masks";
++        } else if (!q->async && (sm & (sm - 1))) {
++            bad = "S-mask";
++        } else if (!q->async && cm != ((sm << 2 | sm << 3 | sm << 4) & 0xff)) {
++            bad = "C-mask";
++        } else if (q->async && (bool)(c & QH_EPCHAR_C) != (ep == 0)) {
++            bad = "C (control endpoint)";
++        } else if (mps > 64) {
++            bad = "packet size";
+         }
+     }
++    if (!bad && q->async && (sm || cm)) {
++        bad = "masks on the async schedule";
++    }
++    if (!bad && !q->async && !sm) {
++        bad = "no S-mask";
++    }
++    if (bad) {
++        fprintf(stderr, "ttcheck: BAD %s: device %d (path %s) ep %d speed %d %s: epchar %08x epcap %08x, wanted tt %d.%d\n", bad, d->addr, d->port->path, ep,
++                d->speed, q->async ? "async" : "periodic", c, i, whub, wport);
++    } else if (!q->tt_seen) {
++        q->tt_seen = true;
++        fprintf(stderr, "ttcheck: ok device %d (path %s) ep %d speed %d %s mps %d tt %d.%d s %02x c %02x\n", d->addr, d->port->path, ep, d->speed,
++                q->async ? "async" : "periodic", mps, hub, port, sm, cm);
++    }
+ }
+ 
+ /* 4.10.3 returns "again" */
+@@ -1417,6 +1484,9 @@
+         return -1;
+     }
+ 
++    if (p->async == EHCI_ASYNC_NONE) {
++        tt_check(p->queue);
++    }
+     if (!ehci_verify_pid(p->queue, &p->qtd)) {
+         ehci_queue_stopped(p->queue); /* Mark the ep in the prev dir stopped */
+     }
+--- a/hw/usb/hcd-ehci.h
++++ b/hw/usb/hcd-ehci.h
+@@ -223,6 +223,7 @@
+ };
+ 
+ struct EHCIQueue {
++    bool tt_seen;
+     EHCIState *ehci;
+     QTAILQ_ENTRY(EHCIQueue) next;
+     uint32_t seen;

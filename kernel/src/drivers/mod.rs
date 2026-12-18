@@ -1,0 +1,40 @@
+// 装置を動かすもの (kernel.json の type driver)。class ごとのディレクトリに 1 つずつ。ほかのファイルは crate::NAME で呼ぶ
+// (main.rs が出す)。装置によらない部分 (usb.rs、block.rs、net.rs、input.rs、drm.rs、sound.rs など) は src のほうに
+pub mod bus {
+    pub mod pci;
+    pub mod virtio;
+}
+pub mod disk {
+    pub mod nvme;
+    pub mod sd;
+    pub mod virtio_blk;
+}
+pub mod gpu {
+    pub mod gpu;
+    #[cfg(aios_nvidia)]
+    pub mod nvdrm;
+    #[cfg(aios_nvidia)]
+    pub mod nvidia;
+    pub mod virtgpu;
+}
+pub mod input {
+    pub mod playstation;
+    pub mod usbhid;
+}
+pub mod net {
+    pub mod r8169;
+    pub mod virtio_net;
+}
+pub mod rng {
+    pub mod bcm2835_rng;
+    pub mod virtio_rng;
+}
+pub mod sound {
+    pub mod hda;
+    pub mod virtio_snd;
+}
+pub mod usb {
+    pub mod ehci;
+    pub mod usbstor;
+    pub mod xhci;
+}

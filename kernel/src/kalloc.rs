@@ -203,6 +203,23 @@ impl Kmem {
         Some(i)
     }
 
+    /// 番号が top より下のページを 1 枚 (小さなかたまりから探す。のこりは返す)
+    fn take_below(&mut self, top: usize) -> Option<usize> {
+        for k in 0..=MAX_ORDER {
+            let mut f = self.lists[k];
+            while f != NONE {
+                let i = f as usize;
+                if i < top {
+                    self.unlink(i, k);
+                    self.give_range(i + 1, i + (1 << k));
+                    return Some(i);
+                }
+                f = self.next_of(i);
+            }
+        }
+        None
+    }
+
     /// HOT の古いものから n 枚をまとめにいく
     fn drain(&mut self, n: usize) {
         let n = n.min(self.nhot);
@@ -368,6 +385,30 @@ pub fn take_contiguous(bytes: usize) -> Option<*mut u8> {
         }
     }
     got
+}
+
+/// 物理番地が 4 GiB より下のページを 1 枚 (32 ビットの番地しか出せない装置のため: ehci.rs。Linux の GFP_DMA32)。0 にして、
+/// 使っている人 1 人で。返すのは free
+pub fn alloc_low() -> Option<*mut u8> {
+    const TOP: usize = 1 << 32;
+    if phystop() <= TOP {
+        return alloc();
+    }
+    let top = TOP.checked_sub(ram_base())? / PGSIZE;
+    drain_pcp();
+    let mut k = KMEM.lock();
+    let nhot = k.nhot;
+    k.drain(nhot);
+    let got = k.take_below(top).map(page_of);
+    NFREE.store(k.nbuddy + k.nhot, Ordering::Relaxed);
+    drop(k);
+    let page = got?;
+    if POISON.load(Ordering::Relaxed) {
+        poison_check(page, "alloc_low");
+    }
+    zero_page(page);
+    ref_slot(page).store(1, Ordering::Relaxed);
+    Some(page)
 }
 
 /// 続いた n ページ (装置が読み書きする: nvidia.rs)。0 にして、1 枚ずつ、使っている人 1 人で。返すのは put で 1 枚ずつ

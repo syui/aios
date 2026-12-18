@@ -120,12 +120,12 @@ case "${AIOS_NET:-}" in
     echo "net: restrict${AIOS_NET_ALLOW:+ (open: $AIOS_NET_ALLOW at 10.0.2.100)}" >&2 ;;
   *) echo "./bin/run.sh: AIOS_NET=$AIOS_NET は知りません (restrict だけ)" >&2; exit 1 ;;
 esac
-# AIOS_VIRTIO=pci: virtio の装置を virtio-mmio ではなく PCIe につなぐ (UTM などの UEFI の仮想機械と同じ。kernel/src/virtio.rs)
+# AIOS_VIRTIO=pci: virtio の装置を virtio-mmio ではなく PCIe につなぐ (UTM などの UEFI の仮想機械と同じ。kernel/src/drivers/bus/virtio.rs)
 vt=device
 [ "${AIOS_VIRTIO:-}" = pci ] && vt=pci
 set -- -netdev "user,id=n0$fwd$net" -device virtio-net-$vt,netdev=n0 -global virtio-mmio.force-legacy=false
-# AIOS_DISK_BUS=nvme: ディスクを virtio-blk ではなく NVMe (PCIe) に (ほんものの UEFI の機械のディスク。kernel/src/nvme.rs)
-# AIOS_DISK_BUS=usb: USB のストレージに (USB メモリで起こした機械のディスク。kernel/src/usbstor.rs)
+# AIOS_DISK_BUS=nvme: ディスクを virtio-blk ではなく NVMe (PCIe) に (ほんものの UEFI の機械のディスク。kernel/src/drivers/disk/nvme.rs)
+# AIOS_DISK_BUS=usb: USB のストレージに (USB メモリで起こした機械のディスク。kernel/src/drivers/usb/usbstor.rs)
 blk=virtio-blk-$vt
 [ "${AIOS_DISK_BUS:-}" = nvme ] && blk=nvme,serial=aios
 if [ "${AIOS_DISK_BUS:-}" = usb ]; then
