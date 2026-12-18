@@ -1,7 +1,7 @@
 {
   "branch": "main",
-  "arch": "aarch64",
-  "updated": "2026-12-11",
+  "arch": ["aarch64", "x86_64"],
+  "updated": "2026-12-18",
   "repo": {
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
@@ -12,15 +12,18 @@
   },
 
   "toolchain": {
+    "arch":  ["aarch64"],
     "rust":  { "via": "ap -S cargo base-devel", "target": "aarch64-unknown-linux-musl",
                "link": "dynamic with cc (zig), like Alpine. static: RUSTFLAGS=\"-C target-feature=+crt-static\"" },
     "c":     { "via": "ap -S base-devel", "cc": "zig cc (static by default, cc -dynamic for dynamic)" }
   },
 
   "graphics": {
-    "vulkan": "lavapipe (mesa, on the CPU)", "gl": "llvmpipe (mesa, EGL / GLES)", "wsi": "Wayland (aiwm)",
-    "pkg":    "ap -S aiwm mesa vulkan-loader xkeyboard-config alsa-lib libxkbcommon",
-    "tested": ["vkcube", "ai/engine (ash + winit + cpal)"]
+    "wsi":     "Wayland (aiwm)",
+    "aarch64": { "vulkan": "lavapipe (mesa, on the CPU)", "gl": "llvmpipe (mesa, EGL / GLES)",
+                 "pkg":    "ap -S aiwm mesa vulkan-loader xkeyboard-config alsa-lib libxkbcommon",
+                 "tested": ["vkcube", "ai/engine (ash + winit + cpal)"] },
+    "x86_64":  { "vulkan": "NVIDIA's driver (on the GPU)", "pkg": "ap -S aiwm nvidia", "tested": ["airse (Unreal Engine)"] }
   },
 
   "aish": {
@@ -35,7 +38,7 @@
               "x86-abi", "x86-sysno", "x86-legacy", "x86-regs", "x86-sigframe", "x86-cpufeat", "x86-cpuvuln", "x86-microcode", "x86-hwdebug", "x86-vdso", "x86-smpboot", "x86-power", "x86-mmio", "x86-serial", "x86-rtc"],
     "extra": ["aiproc", "apparmor", "bcm2835_rng", "cgroup", "cgroup1", "block", "efi", "efirt", "efivarfs", "epoll", "extfs", "gpu", "drm", "virtgpu", "nvdrm", "syncobj", "kms", "edid", "htree", "inet", "inotify", "fanotify", "fuse", "loopdev", "locks", "input", "kbd", "usbhid", "uhid", "playstation", "usbfs",
               "usbstor", "jbd2", "landlock", "lsm_syscalls", "module", "pci", "nvme", "nvidia", "xhci", "net", "addrconf", "igmp", "mld", "netif", "netlink", "nftables", "nfhook", "conntrack", "ctnetlink", "audit", "auditfilter", "procfs", "lockstat", "prof", "fail",
-              "trace", "whylog", "sd", "seccomp", "securityfs", "socket", "sockfilter", "perf", "pmu", "x86-vmap", "x86-pmu", "ptrace", "kcmp", "splice", "sound", "sndctl", "sndtimer", "virtio_snd", "hda", "swap", "sysctl", "sysfs", "sysusb", "sysscsi", "sysacpi", "systty", "sysmisc", "hwrng", "aml", "ged", "sysrq",
+              "trace", "whylog", "sd", "seccomp", "securityfs", "socket", "sockfilter", "perf", "pmu", "x86-vmap", "x86-pmu", "ptrace", "kcmp", "splice", "sound", "sndctl", "sndtimer", "sndmon", "virtio_snd", "hda", "swap", "sysctl", "sysfs", "sysusb", "sysscsi", "sysacpi", "systty", "sysmisc", "hwrng", "aml", "ged", "sysrq",
               "posix_timers", "timerfd", "signalfd", "msg", "sem", "newmount", "shm", "unix", "vfat", "virtio", "virtio_blk", "virtio_net", "r8169", "virtio_rng"],
     "quirk": ["tty-root-fdlink", "sound-min-period", "qemu-uart-burst"]
   },
@@ -44,7 +47,7 @@
     "aios": {
       "rust":    { "aiboot": "0.0.1", "aikernel": "0.0.1", "base": "0.0.1", "aigpt": "0.0.1", "ailog": "0.0.1", "aimg": "0.0.1", "aime": "0.2.0", "ailm": "0.0.1" },
       "c":       { "base-devel": "0.0.1", "aimodel": "0.0.1" },
-      "desktop": { "aibt": "0.0.1", "aiclip": "0.0.1", "aifile": "0.0.1", "aifont": "0.0.1", "aikey": "0.0.1", "aiterm": "0.0.1", "aivol": "0.0.1", "aiwm": "0.0.1", "cef-shim": "147.0.14", "nvidia": "620.85.02" }
+      "desktop": { "aibt": "0.0.1", "aiclip": "0.0.1", "aifile": "0.0.1", "aifont": "0.0.1", "aikey": "0.0.1", "aiterm": "0.0.1", "aivideo": "0.0.1", "aivol": "0.0.1", "aiwm": "0.0.1", "cef-shim": "147.0.14", "nvidia": "620.85.02" }
     },
 
     "linux": {

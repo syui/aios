@@ -35,6 +35,12 @@ for k in aios.get("kernel", {}):
 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(aios.get("updated", ""))):
     err("updated %r is not YYYY-MM-DD" % aios.get("updated"))
 
+# arch は、土台のパッケージ (base) の arch と同じ
+with open(os.path.join(top, "pkg", "rust", "base", "PKGBUILD"), encoding="utf-8") as f:
+    arches = re.findall(r"[\w]+", re.search(r"^arch=\(([^)]*)\)", f.read(), re.M).group(1))
+if aios.get("arch") != arches:
+    err("arch is %r, but pkg/rust/base has %r" % (aios.get("arch"), arches))
+
 KINDS = ["rust", "c", "desktop"]
 
 
