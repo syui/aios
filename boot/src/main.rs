@@ -87,6 +87,8 @@ const DEVICE_PATH_GUID: [u8; 16] = [0x91, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x
 const LOAD_FILE2_GUID: [u8; 16] = [0xc1, 0xc0, 0x06, 0x40, 0xb3, 0xfc, 0x3e, 0x40, 0x99, 0x6d, 0x4a, 0x6c, 0x87, 0x24, 0xe0, 0x6d];
 /// Linux の LINUX_EFI_INITRD_MEDIA_GUID (5568e427-68fc-4f3d-ac74-ca555231cc68) の装置のパスと、その終わり
 static INITRD_PATH: [u8; 24] = [4, 3, 20, 0, 0x27, 0xe4, 0x68, 0x55, 0xfc, 0x68, 0x3d, 0x4f, 0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68, 0x7f, 0xff, 4, 0];
+/// f42f7782-012e-4c12-9956-49f94304f721 (EFI_CONSOLE_CONTROL_PROTOCOL。UEFI になる前の Intel のもの)
+const CONSOLE_CONTROL_GUID: [u8; 16] = [0x82, 0x77, 0x2f, 0xf4, 0x2e, 0x01, 0x12, 0x4c, 0x99, 0x56, 0x49, 0xf9, 0x43, 0x04, 0xf7, 0x21];
 /// EfiACPIReclaimMemory
 const ACPI_RECLAIM: usize = 9;
 
@@ -167,6 +169,17 @@ fn say(s: &str) {
     }
     v.push(0);
     efi!(conout, 0x08, (usize, *const u16), conout, v.as_ptr());
+}
+
+/// 画面を字のモードに。Mac の古い EFI 1.1 は絵のモードで起こし、字を出しても見えない (systemd-boot の前の gummiboot や
+/// GRUB と同じ)。UEFI 2 のものにはこの口がなく、いつも字が出る
+fn text_mode() {
+    const SET_MODE: usize = 0x08;
+    const TEXT: usize = 0;
+    let mut p = 0usize;
+    if efi!(bs(), BS_LOCATE_PROTOCOL, (*const u8, usize, *mut usize), CONSOLE_CONTROL_GUID.as_ptr(), 0, &mut p) == SUCCESS && p != 0 {
+        efi!(p, SET_MODE, (usize, usize), p, TEXT);
+    }
 }
 
 /// キーが押されていれば、その文字 (特別なキーは 0)
@@ -684,6 +697,7 @@ extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
     unsafe { ST = st };
     // 一覧で待っている間に、ファームウェアの番犬 (5 分) にリセットされないように
     efi!(bs(), BS_SET_WATCHDOG, (usize, u64, usize, usize), 0, 0, 0, 0);
+    text_mode();
     let Some(root) = protocol(image, &LOADED_IMAGE_GUID)
         .map(|li| rd(li + LI_DEVICE))
         .and_then(|dev| protocol(dev, &SIMPLE_FS_GUID))

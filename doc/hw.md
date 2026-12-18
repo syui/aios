@@ -26,7 +26,8 @@ UEFI から起動したとき (aiboot、systemd-boot、ファームウェアか�
   設定テーブル (ACPI、SMBIOS) を覚える。kalloc はランタイムの RAM を使わない
 - kernel/src/efirt.rs が、ランタイムの領域を 1:1 に写した表を作り、呼ぶあいだだけ TTBR0 をそれにする
   (SetVirtualAddressMap は呼ばない。TTBR1 はそのままなので、引数のバッファはカーネルのもののまま)。ひとつのロックで、
-  割り込みも止めて呼ぶ。起動のときに Linux と同じく `efi: EFI v2.7 by EDK II` と出す
+  割り込みも止めて呼ぶ。起動のときに Linux と同じく `efi: EFI v2.7 by EDK II` と出す。コマンドラインの `efi=noruntime` で
+  ファームウェアを呼ばない (Linux と同じ。efivarfs はなくなる)
 - /sys/firmware/efi/ に `fw_platform_size`、`systab` (root だけ)、`efivars/`。efivarfs は起動のときに
   /sys/firmware/efi/efivars にかぶせる (Linux では systemd が。UEFI から起動していなければ ENODEV)
 - efivarfs (kernel/src/efivarfs.rs) は Linux 7.3 の fs/efivarfs と同じ: ファイルの名前は「名前-GUID」、読むと属性 (4 バイト)
@@ -47,7 +48,7 @@ acpi。
 - Image は RAM の先頭 + 0x80000 へ写す。そこがブートサービスに使われていて AllocatePages でとれないとき (QEMU の AAVMF)
   でも、ExitBootServices のあとに使ってよいもので Image と DTB に重ならなければ、そのまま上書きする (Linux の EFI スタブと
   同じみかた。`aios: RAM base + 0x80000 is boot services memory; taking it after ExitBootServices`)
-- 時刻: ACPI は RTC (PL031) を表に書かないので、EFI の GetTime から (Linux の rtc-efi)。QEMU の表 (OEM が BOCHS) なら virt の
+- 時刻: ACPI は RTC (PL031) を表に書かないので、EFI の GetTime から (Linux の rtc-efi。x86_64 は CMOS から読むので呼ばない)。QEMU の表 (OEM が BOCHS) なら virt の
   PL031 も読めるので、ちがいを出す
 - kernel/src/acpi.rs (core) が、UART より先に RSDP → XSDT → MADT (GIC と CPU)、SPCR (UART)、FADT (PSCI と hvc / smc)、DSDT と
   SSDT を読む。AML はインタプリタなしで Device の Name(_HID)、_UID、Name(_CRS) だけをたどる (静的な表ならこれで足りる。
@@ -99,6 +100,8 @@ acpi。
   GPE、PCI_Config と EC の OperationRegion
 - aiboot の entry の `initrd` (何行でも) は、systemd-boot と同じく Linux の EFI スタブのきまり (EFI_LOAD_FILE2_PROTOCOL) で
   カーネルにわたす。aios のカーネルは CPU のマイクロコードだけに使う (下の「CPU のぜい弱性」)
+- aiboot は、ファームウェアに EFI_CONSOLE_CONTROL_PROTOCOL があれば (Mac の EFI 1.1 など、UEFI 2 より前のもの)、字のモードに
+  してから一覧を出す (絵のモードのままでは字が見えない)
 - aiboot は ESP の /loader/acpi/*.aml を、ファームウェアの EFI_ACPI_TABLE_PROTOCOL でその ACPI の表に足す (名前の順。
   SSDT などを足してためす: Linux の ACPI_TABLE_UPGRADE の initrd の kernel/firmware/acpi/ にあたる)。DSDT は
   とりかえる (EDK2 は 2 つめの DSDT をことわるので、ACPI の Reclaim のメモリに写して FADT の DSDT と X_DSDT を向ける)
@@ -339,8 +342,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   test/vm.py の mon で `set_link n0 off` / `on` と `announce_self`。まだ: MAC を変える (CTRL_MAC_ADDR)、promisc の旗
 - USB の LAN (kernel/src/drivers/net/ax88772.rs、Linux の drivers/net/usb/asix_*.c と usbnet.c): モジュール asix (`sudo modprobe asix`、
   起動のときなら /etc/modules-load.d)。ASIX AX88772、AX88772A、AX88772B (USB 2.0 で 100 Mbps。番号は Linux の表のもの) を、ほかに口が
-  なければ eth0 に。/sys は …/usbN/N-P/N-P:1.0/net/eth0 で driver は asix。つないだり抜いたりは、いつでも: 抜くと eth0 と番地、道、近所の表が
-  消えて (RTM_DELLINK)、先に待っているサーバーはそのまま、つぎにつないだ口でも待つ。DHCP と IPv6 の番地はリンクが上がってから。PHY は
+  なければ eth0 に。/sys は …/usbN/N-P/N-P:1.0/net/eth0 で driver は asix。起動のときにさしてあっても、見つかるのはカーネルが起きた
+  あとなので、手で決めた番地 (.network のファイル) は networkd -w (networkd.service) が、出てくるのを待ってつける。つないだり
+  抜いたりは、いつでも: 抜くと eth0 と番地、道、近所の表が消えて (RTM_DELLINK)、先に待っているサーバーはそのまま、つぎに
+  つないだ口でも待つ。DHCP と IPv6 の番地はリンクが上がってから。PHY は
   1 秒ごとに (Linux の phylib と同じ) 読み、切れたらリセットしてはじめから決めなおす。QEMU (線の
   速さにはしばられない) での受けは EHCI で 30 MB/s、xHCI で 15 MB/s、送りは xHCI で 14 MB/s、EHCI で 2 MB/s (QEMU の EHCI は 1 ms
   ごとに進み、aios の TCP はその 1 回に 1 つか 2 つずつ出すので)。本物ではまだ動かして

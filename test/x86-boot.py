@@ -2,7 +2,7 @@
 # x86_64 のカーネルが QEMU で起きて sh が動くか: python3 test/x86-boot.py SH [pvh] [uefi]
 #   SH は静的な x86_64 のシェル (initramfs の /bin/sh にする)。aios のものなら、x86_64 の Linux で
 #     cd user && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu --bin aish
-#   pvh   QEMU の -kernel に ELF をわたす (32 ビットの入口)
+#   pvh   QEMU の -kernel に ELF をわたす (32 ビットの入口)。CPU は rdrand と rdseed なしで、乱数が時計のゆらぎからできるかも
 #   uefi  ESP に aiboot (BOOTX64.EFI) と /Image を置いて、EDK2 から (mtools が要る。ファームウェアは AIOS_EFI_CODE か下の CODES)。
 #         initrd には、AMD のどの CPU にも当たる、にせのマイクロコード (本物の CPU は署名のないものをことわるし、KVM は書きこみを
 #         すてる)。CPU は、TCG なら Zen 3 のふり、どちらもハイパーバイザーの印なし
@@ -169,6 +169,9 @@ def check(name, args):
     smp = os.environ.get("AIOS_SMP", "4")
     cpu = os.environ.get("AIOS_CPU") or ("host" if accel == "kvm" else "max") + ((",-hypervisor" if accel == "kvm" else ",-hypervisor,family=25,model=33,stepping=2") if name == "uefi" else "")
     qemu = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", cpu, "-smp", smp, "-m", os.environ.get("AIOS_MEM", "2G"), "-nographic", "-no-reboot"]
+    if name == "pvh" and not os.environ.get("AIOS_CPU"):
+        # 乱数の命令のない CPU のふり (Sandy Bridge まで): もとは時計のゆらぎ
+        qemu[qemu.index(cpu)] += ",-rdrand,-rdseed"
     if NVIDIA:
         args = args + ["-device", "edu"]
     mon = None
@@ -226,6 +229,10 @@ def check(name, args):
             ok = bool(line) and (not vuln or re.search(r"0x[0-9a-f]+fe\b", line.group()) is not None)
             print("%s %s: %s" % ("ok" if ok else "FAIL", name, line.group() if line else "no microcode line"))
             bad += not ok
+        line = re.search(r"^rand: .*$", buf.decode(errors="replace"), re.M)
+        ok = bool(line) and line.group().startswith("rand: ready (ChaCha20) from " + ("jitter" if "-rdrand" in " ".join(qemu) else ""))
+        print("%s %s: %s" % ("ok" if ok else "FAIL", name, line.group() if line else "no rand line"))
+        bad += not ok
         ok = smp == "1" or b"smp: %s cpus\n" % smp.encode() in buf
         print("%s %s: %s cpus" % ("ok" if ok else "FAIL", name, smp))
         bad += not ok

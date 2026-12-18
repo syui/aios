@@ -1,5 +1,8 @@
 // 時計 (RTC): PL031
 
+/// EFI の GetTime にも聞く (ACPI の機械: RTC が表にない)
+pub const EFI: bool = true;
+
 /// 1970 からの秒。なければ None。UEFI から起動すると DTB の PL031 は disabled (ファームウェアの時計) だが、読むだけなので
 /// それも使う。ACPI は PL031 を書かない (Linux は EFI の GetTime): QEMU の表 (OEM が BOCHS) なら virt の決まった場所
 pub fn read() -> Option<u64> {

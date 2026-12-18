@@ -277,8 +277,8 @@ pub extern "C" fn kmain() -> ! {
     timer::hr_hook(timerfd::hr);
     vdso::init();
     // ACPI の機械は RTC を表に書かない (PL031 は DTB だけ): 読めなければ、時刻は EFI の GetTime から (Linux の rtc-efi)。
-    // QEMU は PL031 も読めるので、ちがいを出す (test/acpi-boot.sh でたしかめる)
-    if has_acpi && let Some(t) = efirt::get_time() {
+    // QEMU は PL031 も読めるので、ちがいを出す (test/acpi-boot.sh でたしかめる)。PC では聞かない
+    if arch::rtc::EFI && has_acpi && let Some(t) = efirt::get_time() {
         if timer::has_rtc() {
             let rtc = timer::epoch_ns() / 1_000_000_000;
             println!("efi: GetTime {} (the RTC says {}, {}s apart)", t, rtc, t.abs_diff(rtc));
@@ -302,6 +302,7 @@ pub extern "C" fn kmain() -> ! {
             bcm2835_rng::init();
         }
     }
+    rand::jitter();
     rand::summary();
     // ACPI の電源ボタンと GED (QEMU の system_powerdown: GED の割り込みから AML の _EVT が Notify する。PC では PM1 のボタン)
     ged::init();
