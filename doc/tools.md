@@ -251,12 +251,12 @@ Claude を起こしたディレクトリの中にしか書けない。root の�
   せず、切れていれば (ENOTCONN) やりなおす。ログアウトしてもマウントは残る (ログは `~/.cache/mcpfs.log`)
 - ツールはコマンドになる: `~/mcp/tools/read_core`、`~/mcp/aish/tools/run --cmd 'ls'`、`~/mcp/search WORD`、`--help` で
   使い方。zsh やスクリプト、MCP を話せないローカルの AI からも、Claude と同じアイの記憶とシェルが使える
-- 外すのは `aios mcp -u`、ログインでしないのは `~/.config/aios/no-mcp` を作る。aish --mcp の中では呼ばない (aibox の
+- 外すのは `aios mcp -u`、ログインでしないのは `~/.config/ai.syui.os/no-mcp` を作る。aish --mcp の中では呼ばない (aibox の
   中はマウントできない)
 - aish はログインシェル (argv[0] が -aish、`-l`、`--login`) なら、`-c` やスクリプトのときも /etc/profile と ~/.profile
   を読む (bash と同じ。`su - USER -c CMD` でも /etc/profile.d のものが効く)
 
-外の MCP サーバーは `~/.config/aios/mcp.json` (Claude の .mcp.json と同じ形の mcpServers) に書くと、`~/mcp/NAME/tools/...`
+外の MCP サーバーは `~/.config/ai.syui.os/mcp.json` (Claude の .mcp.json と同じ形の mcpServers) に書くと、`~/mcp/NAME/tools/...`
 (コマンド) と `~/mcp/NAME/resources/...` (読むだけのファイル) になる。書きかえたら `aios mcp -r`。url は streamable HTTP
 (type が sse の古い形はつなげない)、`${VAR}` と `${VAR:-既定}` はいまの環境から。headers は `Authorization: Bearer ...`
 だけ (トークンは mcpfs-fusefs の環境でわたし、引数には出さない)。ほかの headers のもの、同じ名前のもの

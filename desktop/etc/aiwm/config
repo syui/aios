@@ -1,4 +1,4 @@
-# aiwm の設定 (sway と同じ書き方)。~/.config/aiwm/config があれば、こちらの代わりにそれを読む
+# aiwm の設定 (sway と同じ書き方)。~/.config/ai.syui.os/wm/config があれば、こちらの代わりにそれを読む
 #   自分の設定には、このファイルを読みこむ include と、足したいものだけを書けばよい。新しい版の既定は、そのまま入ってくる:
 #     include /etc/aiwm/config
 #     bindsym $mod+t exec aiterm --opacity 1

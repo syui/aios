@@ -61,7 +61,7 @@ def sh(cmd, secs=30):
 
 
 def put(name, text):
-    sh("cat > ~/.config/aiwm/%s <<'EOF'\n%sEOF" % (name, text))
+    sh("cat > ~/.config/ai.syui.os/wm/%s <<'EOF'\n%sEOF" % (name, text))
 
 
 def steps(q):
@@ -109,7 +109,7 @@ def steps(q):
 
     put('config', NEW.replace('Mod4', 'Mod1').replace('#402030', '#203040').replace('    item /tmp/one\n', '').replace('    status_command', '    colour red\n    status_command'))
     o = sh('export XDG_RUNTIME_DIR=/tmp/run; /tmp/aiwm -C; echo "is $?"; /tmp/aiwm reload; echo "is $?"')
-    line = 'aiwm: config: /home/ai/.config/aiwm/config:13: bar: ignored: colour red'
+    line = 'aiwm: config: /home/ai/.config/ai.syui.os/wm/config:13: bar: ignored: colour red'
     check('aiwm -C and aiwm reload say which line is wrong', o.splitlines() == [line, 'is 1', line, 'is 0'], o)
     time.sleep(1.5)
     check('  and the rest is read', corner()[0] == (0x20, 0x30, 0x40) and alive() == 'three:1', (corner(), alive()))
@@ -124,7 +124,7 @@ def steps(q):
     sh('XDG_RUNTIME_DIR=/tmp/run /tmp/aiwm reload; pkill -f "wlprobe w "')
     time.sleep(0.7)
     check('inside the wallpaper, and no key to leave it any more: outside', inside is None and fl.box(A) is not None, (inside, fl.box(A)))
-    sh('rm ~/.config/aiwm/config; kill -USR1 $(pidof aiwm)')
+    sh('rm ~/.config/ai.syui.os/wm/config; kill -USR1 $(pidof aiwm)')
     time.sleep(1)
     check('no own file: /etc/aiwm/config, the default icons', corner()[0] == (0x0e, 0x10, 0x18) and alive() == '' and feeds() == ['0', '0'], (corner(), alive(), feeds()))
     for _ in range(20):

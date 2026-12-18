@@ -1,7 +1,7 @@
 // aios mcp: MCP サーバーを mcpfs でファイルにする
 //
 //   aios mcp [-q] [DIR]   /etc/claude-code/managed-mcp.json の mcpServers (アイの記憶の aigpt、シェルの aish) と、自分で
-//                         足したもの (~/.config/aios/mcp.json。同じ形) を DIR (既定 ~/mcp) にまとめてマウントする。
+//                         足したもの (~/.config/ai.syui.os/mcp.json。同じ形) を DIR (既定 ~/mcp) にまとめてマウントする。
 //                         Claude と同じコマンド (aibox の中) で起こすので、ツールは Claude の使うものと同じ:
 //                         ~/mcp/tools/read_core、~/mcp/aish/tools/run、~/mcp/search。外の (HTTP の) サーバーなら
 //                         ~/mcp/NAME/tools/... と ~/mcp/NAME/resources/... (読むだけのファイル)。
@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 
 const CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 /// 自分で足すサーバー (HOME からの場所)
-const USER_CONFIG: &str = ".config/aios/mcp.json";
+const USER_CONFIG: &str = ".config/ai.syui.os/mcp.json";
+/// はじめの場所。残っていれば移す
+const OLD_CONFIG: &str = ".config/aios";
 /// サーバーの目録 (ツールの一覧など) を読みおわるまで待つ長さ。mcpfs はみなを読んでからマウントする (つなぐのを
 /// あきらめるのは 120 秒。それより少し長く)
 const WAIT: Duration = Duration::from_secs(130);
@@ -35,6 +37,19 @@ struct Server {
     args: Vec<String>,
     env: Vec<(String, String)>,
     local: bool,
+}
+
+/// ~/.config/aios の mcp.json と no-mcp を ~/.config/ai.syui.os に (同じ名前のものがあれば、そのまま)
+fn move_config(home: &str) {
+    let (old, new) = (std::path::Path::new(home).join(OLD_CONFIG), std::path::Path::new(home).join(USER_CONFIG));
+    let new = new.parent().unwrap();
+    for name in ["mcp.json", "no-mcp"] {
+        if old.join(name).exists() && !new.join(name).exists() {
+            let _ = std::fs::create_dir_all(new);
+            let _ = std::fs::rename(old.join(name), new.join(name));
+        }
+    }
+    let _ = std::fs::remove_dir(old);
 }
 
 pub fn main(args: &[String]) {
@@ -58,6 +73,7 @@ pub fn main(args: &[String]) {
     if let Ok(l) = &lock {
         unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(l), libc::LOCK_EX) };
     }
+    move_config(home);
     let alive = mounted(&dir).then(|| std::fs::read_dir(&dir).map(|_| ()));
     if unmount {
         match alive {

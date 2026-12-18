@@ -33,7 +33,7 @@ if [ "$1" = record ]; then
   if [ -e kms ]; then
     ./kms show > show.txt 2>&1 || true
     tail -1 show.txt
-    t=$(mktemp -d) && mkdir -p "$t/.config/aiwm" && echo "$cube" > "$t/.config/aiwm/config"
+    t=$(mktemp -d) && mkdir -p "$t/.config/ai.syui.os/wm" && echo "$cube" > "$t/.config/ai.syui.os/wm/config"
     sh -c "$vk HOME=$t XDG_RUNTIME_DIR=$t timeout 14 ./aiwm > aiwm.txt 2>&1" &
     sleep 0.5
     ./kms watch 12 > watch.txt 2>&1 || true

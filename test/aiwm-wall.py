@@ -144,7 +144,7 @@ def main():
             time.sleep(1)
         vm('run', 'cd /tmp; for x in ' + ' '.join(map(os.path.basename, BINS)) + ' aifont.ttf; do fetch http://10.0.2.2:8000/$x > $x; chmod 755 $x; done; '
                   'sudo mkdir -p /usr/share/fonts/aifont; sudo cp aifont.ttf /usr/share/fonts/aifont/; '
-                  'mkdir -p ~/.config/aiwm run; chmod 700 run; cp c ~/.config/aiwm/config')
+                  'mkdir -p ~/.config/ai.syui.os/wm run; chmod 700 run; cp c ~/.config/ai.syui.os/wm/config')
         if PREP:
             print(vm('run', PREP, '-t', '200', t=300).strip())
         vm('bg', 'XDG_RUNTIME_DIR=/tmp/run %s /tmp/aiwm > /tmp/aiwm.log 2>&1' % ENV)

@@ -1,7 +1,7 @@
 // aiwm: aios のタイル型 Wayland コンポジタ (sway の小さな親戚)
 //   画面 (/dev/dri/card0 の KMS、なければ /dev/fb0: lib/fb.rs と lib/drm.rs) とキーボード・マウス (/dev/input/event*) を持ち、
 //   $XDG_RUNTIME_DIR/wayland-0 で Wayland のクライアント (aiterm など) を待つ。
-//   窓は横に並べる (sway の splith)。設定は ~/.config/aiwm/config か /etc/aiwm/config (sway と同じ書き方。lib/config.rs)。
+//   窓は横に並べる (sway の splith)。設定は ~/.config/ai.syui.os/wm/config か /etc/aiwm/config (sway と同じ書き方。lib/config.rs)。
 //   窓を開いたまま読みなおすのは bindsym の reload か `aiwm reload`、書きまちがいをさがすのは `aiwm -C`
 //
 // できる Wayland: wl_compositor, wl_subcompositor, wl_shm, wl_seat (キーボード、ポインタ), wl_output,
@@ -34,6 +34,8 @@ mod input;
 mod keys;
 #[path = "../lib/config.rs"]
 mod config;
+#[path = "../lib/place.rs"]
+mod place;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/text.rs"]

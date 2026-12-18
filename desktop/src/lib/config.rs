@@ -1,10 +1,10 @@
 // aiwm の設定 (sway と同じ書き方): 読みこみと、その中身
-//   ~/.config/aiwm/config、なければ /etc/aiwm/config、それもなければ組みこみの既定 (desktop/etc/aiwm/config)。
+//   ~/.config/ai.syui.os/wm/config、なければ /etc/aiwm/config、それもなければ組みこみの既定 (desktop/etc/aiwm/config)。
 //   include でほかのファイルも読めるので、自分のファイルには `include /etc/aiwm/config` と、足したいものだけ書けばよい。
 //   同じキーの bindsym は、あとに書いたものが勝つ (sway と同じ)。set も。ただし include の前に set した変数は、読みこんだ
 //   ファイルの中の set では変わらない (既定の $mod や $term を、写さずに変えられる。sway では変わってしまう)
 //   わからない行は飛ばして、ファイルの名前と行の番号を errors に残す
-use crate::keys;
+use crate::{keys, place};
 use std::path::{Path, PathBuf};
 
 const DEFAULT: &str = include_str!("../../etc/aiwm/config");
@@ -92,14 +92,14 @@ pub struct Config {
 pub fn load() -> Config {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut r = Reader::new(&home);
-    for path in [format!("{}/.config/aiwm/config", home), "/etc/aiwm/config".into()] {
+    for path in [place::dir("wm", "aiwm").join("config"), "/etc/aiwm/config".into()] {
         match std::fs::read(&path) {
             Ok(b) => {
-                r.file(Path::new(&path), &String::from_utf8_lossy(&b), 0);
+                r.file(&path, &String::from_utf8_lossy(&b), 0);
                 return r.conf;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => r.conf.errors.push(format!("{}: {}", path, e)),
+            Err(e) => r.conf.errors.push(format!("{}: {}", path.display(), e)),
         }
     }
     r.file(Path::new("(default)"), DEFAULT, 0);

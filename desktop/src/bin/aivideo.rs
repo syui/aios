@@ -5,10 +5,10 @@
 //   aivideo stop                とめる (できたファイルの場所を書く)
 //   aivideo toggle              録画していなければはじめ、していればとめる
 //   aivideo bar / aivideo panel aiwm が動かす (/etc/aiwm/config の item aivideo)
-// 設定は ~/.config/aivideo/config (1 行に「名前 値」): output (モニター。なければ 1 枚目)、fps (60)、rate (録画の Mbps、24)、
+// 設定は ~/.config/ai.syui.os/video/config (1 行に「名前 値」): output (モニター。なければ 1 枚目)、fps (60)、rate (録画の Mbps、24)、
 //   live_rate (配信の Mbps、12)、dir (できたものの置き場。~/Videos)、tmp (録っているあいだの置き場。/tmp: メモリなので速い)、
 //   ca (配信先の証明書を確かめるもの。自分のサーバーに送るとき)
-// 配信先は ~/.config/aivideo/live: 1 行目に URL (rtmps://...)、2 行目に鍵。本人だけが読めるファイルにする (600)
+// 配信先は ~/.config/ai.syui.os/video/live: 1 行目に URL (rtmps://...)、2 行目に鍵。本人だけが読めるファイルにする (600)
 //   鍵は、ffmpeg にもファイルから読ませる。プログラムの引数 (だれでも見える) や記録には出さない
 // しくみ: aivideo run が、aivideo-enc (絵を重ねて H.264 に。glibc) と ffmpeg (入れものと AAC) をつないで、終わるまで見ている。
 //   いまのようすは $XDG_RUNTIME_DIR/aivideo.state に。ほかの aivideo はそれを読む
@@ -18,6 +18,8 @@ mod glyph;
 mod keys;
 #[path = "../lib/panel.rs"]
 mod panel;
+#[path = "../lib/place.rs"]
+mod place;
 #[path = "../lib/text.rs"]
 mod text;
 #[path = "../lib/wl.rs"]
@@ -55,7 +57,7 @@ fn home() -> PathBuf {
 }
 
 fn conf_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home().join(".config"), PathBuf::from).join("aivideo")
+    place::dir("video", "aivideo")
 }
 
 fn now() -> u64 {

@@ -7,7 +7,7 @@
 //   aivol bar / aivol panel     aiwm が動かす (/etc/aiwm/config の item aivol)
 // 音量は ALSA の control: カードに Master Playback Volume があればそれ、なければ (virtio-sound など) alsa-lib の softvol と同じ
 //   PCM Playback Volume を作る。出口は ~/.config/alsa/asoundrc に書く (つぎに音を出しはじめたものから)。
-//   覚えておくもの (音量、消音、出口) は ~/.config/aivol/state に。aivol bar がはじめに戻す
+//   覚えておくもの (音量、消音、出口) は ~/.config/ai.syui.os/vol/state に。aivol bar がはじめに戻す
 #[path = "../lib/ctl.rs"]
 mod ctl;
 #[path = "../lib/glyph.rs"]
@@ -16,6 +16,8 @@ mod glyph;
 mod keys;
 #[path = "../lib/panel.rs"]
 mod panel;
+#[path = "../lib/place.rs"]
+mod place;
 #[path = "../lib/text.rs"]
 mod text;
 #[path = "../lib/wl.rs"]
@@ -114,11 +116,6 @@ fn outputs(cards: &[Ctl]) -> Vec<Output> {
 
 // ---- 覚えておくもの ----
 
-fn config_dir() -> PathBuf {
-    let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into())).join(".config");
-    std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()).map_or_else(home, PathBuf::from)
-}
-
 /// 途中で止まっても半分のものが残らないように、書いてから置きかえる
 fn write_file(p: &PathBuf, text: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(p.parent().unwrap())?;
@@ -133,7 +130,7 @@ struct State(BTreeMap<String, String>);
 
 impl State {
     fn path() -> PathBuf {
-        config_dir().join("aivol/state")
+        place::dir("vol", "aivol").join("state")
     }
 
     fn load() -> State {
@@ -331,7 +328,7 @@ impl Sound {
 
     /// alsa-lib の default を、この出口に
     fn write_conf(&self) -> Result<(), String> {
-        let p = config_dir().join("alsa/asoundrc");
+        let p = place::config_home().join("alsa/asoundrc");
         let old = std::fs::read_to_string(&p).ok();
         if old.as_ref().is_some_and(|t| !t.starts_with(MARK)) {
             return Err(format!("{} は aivol の書いたものではないので、出口は変えない", p.display()));

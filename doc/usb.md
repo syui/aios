@@ -36,7 +36,7 @@ sudo ap -Syu nvidia
 sudo reboot
 ```
 
-ゲームの壁紙まで入れるなら、`sudo ap -Syu nvidia airse` (16 GB の USB で足りる) と、`~/.config/aiwm/config` に:
+ゲームの壁紙まで入れるなら、`sudo ap -Syu nvidia airse` (16 GB の USB で足りる) と、`~/.config/ai.syui.os/wm/config` に:
 
 ```
 include /etc/aiwm/config

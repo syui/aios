@@ -36,7 +36,7 @@ wall.ARGS = '-device intel-hda,id=hda -device hda-output,bus=hda.0,audiodev=w -a
 wall.PREP = '''[ -e /usr/lib/modules/snd_hda_intel.ko ] || sudo sh -c 'echo aios-module snd_hda_intel > /usr/lib/modules/snd_hda_intel.ko'
 sudo modprobe snd_hda_intel; sudo ap -Sy > /dev/null 2>&1; sudo ap -S alsa-utils 2>&1 | tail -1
 grep -q ^audio: /etc/group || sudo sh -c 'echo audio:x:996:ai >> /etc/group'
-rm -rf ~/.config/aivol ~/.config/alsa; cat /proc/asound/cards; which aplay aivol'''
+rm -rf ~/.config/ai.syui.os/vol ~/.config/alsa; cat /proc/asound/cards; which aplay aivol'''
 
 
 def sh(cmd, secs=30):
@@ -174,7 +174,7 @@ def steps(q):
 
     sh("amixer -q -c0 cset name='PCM Playback Volume' 255")
     time.sleep(1.6)
-    v = sh('aivol; cat ~/.config/aivol/state')
+    v = sh('aivol; cat ~/.config/ai.syui.os/vol/state')
     check('another program changes it: aivol remembers', '100%' in v and re.search(r'volume\.\S+ 100', v), v)
 
     o = sh('aivol output')

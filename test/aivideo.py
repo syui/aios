@@ -92,11 +92,13 @@ def steps(q):
     check('the recorder refuses: its reason, and nothing is left', 'aivideo: no GPU here\nrc 1' in o and 'No such file' in o and o.endswith('\n3'), o)
 
     o = sh('aivideo live; echo rc $?')
-    check('live: not without a place to send to', '.config/aivideo/live' in o and 'rc 1' in o, o)
+    check('live: not without a place to send to', '.config/ai.syui.os/video/live' in o and 'rc 1' in o, o)
+    # はじめの場所に書いたものは、新しい場所に移る
     sh('mkdir -p ~/.config/aivideo; printf "rtmps://example.invalid/live2/\\n%s\\n" > ~/.config/aivideo/live; chmod 644 ~/.config/aivideo/live' % KEY)
-    o = sh('aivideo live; sleep 0.5; stat -c %a ~/.config/aivideo/live; cat /tmp/ff.key; echo; cat /tmp/enc.args; cat /tmp/ff.args; '
+    o = sh('aivideo live; sleep 0.5; stat -c %a ~/.config/ai.syui.os/video/live; cat /tmp/ff.key; echo; cat /tmp/enc.args; cat /tmp/ff.args; '
            'cat /proc/[0-9]*/cmdline /proc/[0-9]*/environ 2>/dev/null | tr "\\0" "\\n" | grep -c "[s]ecret"; cat /tmp/run/aivideo.* | grep -c "[s]ecret"; aivideo stop')
     check('live: the key goes only to ffmpeg, by a file', re.search(r'^live 0:0\d: rtmps://example.invalid/live2\n600\n%s\n' % KEY, o) and KEY not in o.split(KEY, 1)[-1] and '-tls_verify 1' in o and '--max 12' in o, o)
+    check('  the old place is gone', sh('ls -d ~/.config/aivideo 2>/dev/null; echo end') == 'end')
     check('  no argument has it', '\n0\n0\nnot recording' in o, o)
 
     o = sh('aivideo start; pkill -9 -f "aivideo run"; sleep 3; aivideo; aivideo start && aivideo stop')

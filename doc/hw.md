@@ -375,7 +375,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (`aivol output`、`aivol set 60`)。選ばなければ、何かささっているジャック、音の出るモニタ (ELD のあるもの) の順に選ぶ。
   出口は `~/.config/alsa/asoundrc` に書くので、つぎに鳴りはじめる音から (鳴っているものは動かない)
 - HDMI には音量の部品がないので、aivol は alsa-lib の softvol と同じ control (`PCM Playback Volume`) を作り、softvol が音にかける。
-  ジャックのほうは `Master Playback Volume` (起こしたとき 0 dB より 20 dB 小さい)。音量は `~/.config/aivol/state` におぼえて、
+  ジャックのほうは `Master Playback Volume` (起こしたとき 0 dB より 20 dB 小さい)。音量は `~/.config/ai.syui.os/vol/state` におぼえて、
   aiwm が起きたときにもどす
 - GPU の音の割り込みは、PC の表に INTx のつなぎ先が書いてなければ MSI で
 - NVIDIA の HDMI / DP: 鳴らす前に、どの出口にも自分の変換器を選びなおす。使っていない出口が同じ変換器を選んだままだと、
@@ -572,7 +572,7 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
 
 ### 設定 (include と reload)
 
-sway と同じ書き方 (desktop/src/lib/config.rs)。読むのは `~/.config/aiwm/config`、なければ `/etc/aiwm/config`。自分のファイルには、
+sway と同じ書き方 (desktop/src/lib/config.rs)。読むのは `~/.config/ai.syui.os/wm/config`、なければ `/etc/aiwm/config`。自分のファイルには、
 既定を読みこむ `include` と、足したいものだけを書く。写さないので、新しい版の既定のキーもそのまま入る:
 
 ```
