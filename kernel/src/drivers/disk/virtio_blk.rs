@@ -241,11 +241,11 @@ pub fn set_writeback(on: bool) -> Result<(), i64> {
 
 /// 書きこみのキャッシュをディスクへ (Linux の REQ_PREFLUSH: VIRTIO_BLK_T_FLUSH)。キャッシュを使っていないか、前の flush
 /// から書いていなければ何もしない。sleep なら眠って待つ
-pub fn flush(sleep: bool) -> Result<(), i64> {
+pub fn flush(sleep: bool) -> Result<bool, i64> {
     if !DISK.get().as_ref().is_some_and(|d| d.flush && d.writeback && d.unflushed) {
-        return Ok(());
+        return Ok(false);
     }
-    submit(T_FLUSH, 0, &[], sleep).inspect_err(|_| disk().unflushed = true)
+    submit(T_FLUSH, 0, &[], sleep).map(|_| true).inspect_err(|_| disk().unflushed = true)
 }
 
 /// ディスクの形 (init で設定から読んだもの)。None はディスクがない
@@ -256,7 +256,7 @@ pub fn limits() -> Option<Limits> {
 /// sector から count セクタを捨てる (T_DISCARD: Linux の blkdev_issue_discard) か、0 にする (zero: T_WRITE_ZEROES。
 /// 捨ててよいの印 (unmap) はつけない: Linux の BLKZEROOUT の BLKDEV_ZERO_NOUNMAP)。1 つの要求に 1 つの範囲で、上限の
 /// セクタ数ずつ (分けるところは discard_granularity にそろえる)。話しあっていなければ EOPNOTSUPP。sleep なら眠って待つ
-pub fn discard(sector: u64, count: u64, zero: bool, sleep: bool) -> Result<(), i64> {
+pub fn discard(sector: u64, count: u64, zero: bool, sleep: bool) -> Result<u64, i64> {
     const EIO: i64 = 5;
     const EOPNOTSUPP: i64 = 95;
     let Some(d) = DISK.get().as_ref() else { return Err(-EIO) };
@@ -267,7 +267,7 @@ pub fn discard(sector: u64, count: u64, zero: bool, sleep: bool) -> Result<(), i
     if sector.checked_add(count).is_none_or(|e| e > cap) {
         return Err(-EIO);
     }
-    let (mut s, end) = (sector, sector + count);
+    let (mut s, end, mut reqs) = (sector, sector + count, 0);
     while s < end {
         let mut n = (end - s).min(max as u64);
         if !zero && s + n < end && n > (s + n) % gran {
@@ -276,8 +276,9 @@ pub fn discard(sector: u64, count: u64, zero: bool, sleep: bool) -> Result<(), i
         let mut r = Range { sector: s, num: n as u32, flags: 0 };
         submit(if zero { T_WRITE_ZEROES } else { T_DISCARD }, 0, &[(&mut r as *mut Range as *mut u8, size_of::<Range>())], sleep)?;
         s += n;
+        reqs += 1;
     }
-    Ok(())
+    Ok(reqs)
 }
 
 /// 1 つの要求に入れられる中身のかたまりの数 (頭と答えの記述子をのぞく)

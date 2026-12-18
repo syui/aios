@@ -897,6 +897,15 @@ fn sync_file(f: &FileRef, file: Option<bool>) -> Result<(), i64> {
     {
         return vfs::sync_one_wait(i);
     }
+    // ディスク (区画) の fsync と fdatasync は、ファイルシステムでなくディスクの書きこみのキャッシュを (Linux の
+    // blkdev_fsync。aios はディスクに書けばディスクへ出ている)
+    let bdev = match &f.borrow().kind {
+        Kind::Ops(o) if file.is_some() && o.bdev().is_some() => Some(o.clone()),
+        _ => None,
+    };
+    if let Some(o) = bdev {
+        return o.fsync();
+    }
     let errs = vfs::sync_all_wait();
     let Some(i) = ino else { return Ok(()) };
     vfs::sync_error(&i, &errs)?;

@@ -46,6 +46,8 @@ pub const RBYTES: usize = 0;
 pub const WBYTES: usize = 1;
 pub const RIOS: usize = 2;
 pub const WIOS: usize = 3;
+pub const DBYTES: usize = 4;
+pub const DIOS: usize = 5;
 /// io.max の順 (rbps wbps riops wiops)
 pub const RBPS: usize = 0;
 pub const WBPS: usize = 1;
@@ -60,7 +62,8 @@ pub struct Blkcg {
     seen: AtomicBool,
     /// v1 の木の入れもの (上限は自分のものだけ、数は local に)
     v1: AtomicBool,
-    stat: [AtomicU64; 4],
+    /// io.stat の数 (RBYTES WBYTES RIOS WIOS DBYTES DIOS)
+    stat: [AtomicU64; 6],
     /// v1 の自分の数 (Linux の blkg の stat_bytes と stat_ios: ACTIVE のあとだけ)
     local: [AtomicU64; 4],
     lim: [AtomicU64; 4],
@@ -79,7 +82,7 @@ impl Blkcg {
             parent: AtomicU16::new(0),
             seen: AtomicBool::new(false),
             v1: AtomicBool::new(false),
-            stat: [const { AtomicU64::new(0) }; 4],
+            stat: [const { AtomicU64::new(0) }; 6],
             local: [const { AtomicU64::new(0) }; 4],
             lim: [AtomicU64::new(BPS_MAX), AtomicU64::new(BPS_MAX), AtomicU64::new(IOPS_MAX), AtomicU64::new(IOPS_MAX)],
             next: [const { AtomicU64::new(0) }; 4],
@@ -115,8 +118,10 @@ pub fn create(parent: u16, v1: bool) -> Option<u16> {
     b.parent.store(parent, Relaxed);
     b.seen.store(false, Relaxed);
     b.v1.store(v1, Relaxed);
+    for v in &b.stat {
+        v.store(0, Relaxed);
+    }
     for i in 0..4 {
-        b.stat[i].store(0, Relaxed);
         b.local[i].store(0, Relaxed);
         b.next[i].store(0, Relaxed);
     }
@@ -138,7 +143,7 @@ pub fn release(s: u16) {
 }
 
 /// io.stat の数 (行を出さないなら None)
-pub fn stat(s: u16) -> Option<[u64; 4]> {
+pub fn stat(s: u16) -> Option<[u64; 6]> {
     let b = get(s).filter(|b| b.seen.load(Relaxed))?;
     Some(core::array::from_fn(|i| b.stat[i].load(Relaxed)))
 }
@@ -220,6 +225,21 @@ fn vcost(b: &Blkcg, write: bool, sector: u64, bytes: u64) -> u64 {
     let seek = if cur != 0 { sector.abs_diff(cur) >> 3 } else { 0 };
     let io = c[if seek > RANDIO_PAGES { 2 } else { 1 }].load(Relaxed);
     io + (sectors >> 3).max(1) * c[0].load(Relaxed)
+}
+
+/// bytes バイトを ios 回で捨てた (block.rs の count_hw: Linux の blk_cgroup_bio_start の BLKG_IOSTAT_DISCARD)。入れものと
+/// 祖先の io.stat の dbytes と dios に (v2 だけ。aios は捨てるのを io.max の上限にかけない)
+pub fn account_discard(bytes: u64, ios: u64) {
+    let Some(p) = crate::proc::try_current() else { return };
+    let s = p.iocg;
+    if s == 0 || p.kthread || get(s).is_some_and(|b| b.v1.load(Relaxed)) {
+        return;
+    }
+    for b in chain(s) {
+        b.seen.store(true, Relaxed);
+        b.stat[DBYTES].fetch_add(bytes, Relaxed);
+        b.stat[DIOS].fetch_add(ios, Relaxed);
+    }
 }
 
 /// ディスクの sector から bytes バイト、ios 回 読んだ・書いた (block.rs の count: 読み書きしたタスクの中で。大きなロック

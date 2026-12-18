@@ -339,6 +339,15 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ディスクを O_DIRECT で開いたときだけ (ほかは EOPNOTSUPP)。しくじりの順は blkdev_write_iter と同じで、1 つの Write の
   コマンドで書く (分けなければならないものは書かない)。ext4 のファイルは statx の印だけ (0: aios の ext4 はまだ
   うけつけない)。たしかめは test/atomicw.c (ldiff --root で 28 行同じ。NVMe は blkqueue と同じに Linux に足す)
+- ディスクの数 (/proc/diskstats の 20 列と /sys/block/*/stat の 17 列: Linux の diskstats_show と part_stat_show): 読み、
+  書き、捨てる (BLKDISCARD と fstrim) の回数・セクタ・ms と、flush の回数・ms。数えかたは Linux と同じで、0 にする
+  (Write Zeroes) は書いた数に、捨てるのと 0 にするのはドライバに出したコマンドごとに 1 回、flush はディスク全体にだけ
+  (コマンドを出したら 1 回)。書きこみのキャッシュがあれば、flush は中身のない書きこみとして区画の書いた回数にも 1 回
+  (REQ_PREFLUSH の要求)。ディスクの fsync と fdatasync は Linux の blkdev_fsync と同じく、ファイルシステムを書かずに
+  そのディスクを flush する。cgroup の io.stat の dbytes と dios も (根はディスク全体の数、子は捨てたタスクの入れもの
+  に)。aios は要求をまとめないので「まとめた数」はいつも 0、動いている ms と重みつき ms は 4 つの ms の和。たしかめは
+  test/diskstats.c (ldiff --root で NVMe も virtio-blk も 7 行同じ。Linux には GPT の区画を 1 つ作ったディスクを
+  LINUX_QEMU_ARGS で足し、aios は使っていない最後の区画 (nvme0n1p3、vda3) で)
 - ネット: virtio-net (kernel/src/drivers/net/virtio_net.rs) は Linux と同じく MRG_RXBUF (受けたものが何個のバッファにまたがるか)、
   STATUS、CTRL_VQ と CTRL_RX、CTRL_VLAN、CTRL_MAC_ADDR、CTRL_GUEST_OFFLOADS、GUEST_ANNOUNCE も話しあう。はじめに
   コントロールの輪 (3 つめ) で PROMISC と ALLMULTI を 0 にし、MAC_TABLE_SET で入れる multicast の MAC (IPv6 の

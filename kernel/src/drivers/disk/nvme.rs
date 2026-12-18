@@ -871,11 +871,11 @@ fn exec(d: &mut Nvme, c: Cmd, t0: u64, sleep: bool) -> Result<(), u16> {
 }
 
 /// 書き込みのキャッシュをディスクへ (Linux の REQ_PREFLUSH: nvme_setup_flush)。VWC がないか、前の flush から書いていな
-/// ければ何もしない。sleep なら眠って待つ
-pub fn flush(sleep: bool) -> Result<(), i64> {
-    let Some(d) = NVME.get().as_mut() else { return Ok(()) };
+/// ければ何もしない。sleep なら眠って待つ。flush のコマンドを出したら true
+pub fn flush(sleep: bool) -> Result<bool, i64> {
+    let Some(d) = NVME.get().as_mut() else { return Ok(false) };
     if !d.ident.vwc || !d.unflushed {
-        return Ok(());
+        return Ok(false);
     }
     let t0 = crate::timer::uptime_ns();
     while d.busy {
@@ -887,7 +887,7 @@ pub fn flush(sleep: bool) -> Result<(), i64> {
     }
     // 出してから書いたものは、次の flush で
     d.unflushed = false;
-    exec(d, Cmd { cdw0: IO_FLUSH as u32, nsid: d.nsid, ..Default::default() }, t0, sleep).map_err(|st| {
+    exec(d, Cmd { cdw0: IO_FLUSH as u32, nsid: d.nsid, ..Default::default() }, t0, sleep).map(|_| true).map_err(|st| {
         d.unflushed = true;
         println!("nvme: flush failed (status {:#x})", st);
         -EIO
@@ -900,7 +900,7 @@ pub fn flush(sleep: bool) -> Result<(), i64> {
 /// 上限) に分け、分けるところは gran セクタ (discard_granularity) にそろえる。範囲は LBA にそろって namespace の中で
 /// なければ EINVAL。できなければ EOPNOTSUPP、書いてよいディスクでなければ EROFS。sleep なら眠って待つ (ext4 の FITRIM は
 /// 眠らない: 眠るとそのあいだにほかが空きを使いはじめる)
-pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: bool) -> Result<(), i64> {
+pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: bool) -> Result<u64, i64> {
     let Some(d) = NVME.get().as_mut() else { return Err(-EIO) };
     let hw = if zero { d.zeroes_max } else { d.discard_max } as u64;
     if hw == 0 {
@@ -920,7 +920,7 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
         return Err(-EOPNOTSUPP);
     }
     let dsm = !zero || d.dealloc_zeroes;
-    let (mut s, end) = (sector, sector + count);
+    let (mut s, end, mut cmds) = (sector, sector + count, 0);
     while s < end {
         let mut n = (end - s).min(max);
         // 途中で切るなら、切れ目を捨てるかたまりの境に (切りさげて 0 にならなければ)
@@ -954,8 +954,9 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
             -EIO
         })?;
         s += n;
+        cmds += 1;
     }
-    Ok(())
+    Ok(cmds)
 }
 
 pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
