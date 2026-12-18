@@ -265,17 +265,42 @@ kernel/src/sockdiag.rs (Linux の sock_diag.c、inet_diag.c、tcp_diag.c、udp_d
   cookie (SO_COOKIE と同じもの) がちがえば TCP は ENOENT、UDP は ESTALE
 - 答え: struct inet_diag_msg (状態、タイマー: TIME_WAIT、SYN のやりなおし、おくらせた ACK、Recv-Q と Send-Q (TCP の listen は
   accept を待つ数と backlog)、uid、inode、cookie)、INET_DIAG_SHUTDOWN、SOCKOPT、AF_INET6 の listen と CLOSE の SKV6ONLY、
-  たのめば TOS、TCLASS と CLASS_ID (SO_PRIORITY)、MEMINFO と SKMEMINFO (SO_MEMINFO と同じもの)、CAP_NET_ADMIN なら MARK
-- まだないもの: INET_DIAG_INFO (struct tcp_info: ss -i) と INET_DIAG_CONG、ss -E の知らせ (組には入れるが、ソケットが
-  消えても知らせない)、keepalive と再送のタイマー (ss -o: /proc/net/tcp と同じく持たない)。doc/todo.json の sockdiag-rest
+  たのめば TOS、TCLASS と CLASS_ID (SO_PRIORITY)、MEMINFO と SKMEMINFO (SO_MEMINFO と同じもの)、CAP_NET_ADMIN なら MARK、
+  TCP には INET_DIAG_INFO (struct tcp_info: ss -i) と INET_DIAG_CONG (下の「tcp_info」)
+- まだないもの: ss -E の知らせ (組には入れるが、ソケットが消えても知らせない)、keepalive と再送のタイマー (ss -o:
+  /proc/net/tcp と同じく持たない)。doc/todo.json の sockdiag-rest
 
 これに合わせて Linux とそろえたもの: accept した子は SOCK_BINDPORT_LOCK を写さない (sk_clone_lock: 閉じればポートを手放し、
 ss の autobound に入る)、AF_INET6 のソケットの IP_MULTICAST_ALL ははじめ 0 (inet6_create)、/proc/net/tcp の tx_queue は
 write_seq - snd_una (cork でためているものも)。
 
+### tcp_info (ss -i)
+
+kernel/src/tcpinfo.rs: struct tcp_info (280 バイト、Linux の tcp.c の tcp_get_info) を、getsockopt の TCP_INFO と sock_diag の
+INET_DIAG_INFO で出す。TCP のソケットにはそのあと INET_DIAG_CONG (`cubic`) がつく (tw と UDP にはどちらもつかない)。
+中どうし (inet.rs) は本当のセグメントを流さないので、つながるとき、データ、FIN で Linux が送るはずのセグメントを数える:
+
+- RTT は tcp_rtt_estimator、RTO は (srtt + max(rttvar, 200 ms)) を jiffy (HZ 250) に上げたもの。はじめは rto 1 秒、
+  rttvar 250000、mss 536、最後に送った・受けた時は jiffies 0 から (まだない)
+- つながったら options 7 (SACK、TIMESTAMPS、WSCALE)、wscale 8,8、mss は相手の MSS から timestamp の 12 をひいたもの、
+  advmss は 65483 (IPv6 は 65464)、pmtu は lo の 65535 (IPv6 は 65536)
+- 窓は tcp_select_initial_window と tcp_init_buffer_space (rcv_ssthresh と window_clamp) と tcp_select_window (256 にそろえ、
+  ちぢめない)。rcv_mss は tcp_measure_rcv_mss、ato ははじめのデータから 40 ms
+- bytes_acked は SYN と FIN も、bytes_received は FIN も数える。delivered は SYN、データのセグメント、FIN。つないだ側は
+  segs_out 2 と segs_in 1、accept の子は segs_out 0 と segs_in 2
+- listen のソケットは状態と unacked (accept を待つ数) と sacked (backlog) だけ。pacing_rate は mss × cwnd / srtt の 2 倍
+- TCP_CONGESTION: 読むと 16 バイト (NUL でうめる)、書けるのは cubic と reno の名前だけ (ほかは ENOENT、長さ 0 は EINVAL)。
+  accept の子は listen のものを受けつぐ。混みのしくみそのものはなく、cwnd は 10 のまま。TCP_CC_INFO は長さ 0。
+  UDP の TCP_INFO は EOPNOTSUPP
+- eth0 の TCP は smoltcp の `aios_info` (送った・受けたセグメントとバイト、RTT、RTO、窓の倍率、SACK、時刻の使い方。
+  kernel/vendor/smoltcp/AIOS.md) から
+- まだないもの: データのあとで窓が広がること (Linux は受けた skb の truesize から scaling_ratio を出しなおして広げる。
+  test/tcpinfo.c はデータのあとの窓の数を出さない)、SACK と reordering、rcv_rtt、busy / rwnd_limited / sndbuf_limited の時間
+
 | ldiff | 見るもの | 手本の Linux 7.4-rc7 と |
 |---|---|---|
 | `test/ldiff.sh sockdiag` | 一覧 (状態、家族、ポート、tw、accept を待つ子、bind しただけ、昔の形)、属性、バイトコード 21、1 つ 18、エラー | 295 行同じ |
+| `test/ldiff.sh tcpinfo` | 作っただけ、listen、つながったあと、データ (100、1000、600 バイト、TCP_NODELAY の 3 つ)、FIN、sock_diag の INFO と CONG、getsockopt の長さ、TCP_CONGESTION、TCP_MAXSEG、IPv6、UDP | 165 行同じ |
 
 ## IPv6 (AF_INET6: ::1、写した v4 の番地、eth0)
 
