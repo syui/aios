@@ -533,6 +533,35 @@ fn kib(k: u64) -> String {
     if k >= 1 << 20 { format!("{:.1} GiB", k as f64 / (1u64 << 20) as f64) } else { format!("{} MiB", k >> 10) }
 }
 
+/// GPU がしくじったと、NVIDIA のドライバー (RM) がカーネルの記録に書いたか (いまは起動から now 秒)。止まっていれば、RM の見はり
+/// (RC watchdog) が 8 秒ごとに書きつづけるので、30 秒より新しければ、いまも止まっている
+fn gpu(kmsg: &str, now: f64) -> Option<(&'static str, String)> {
+    let hits = |what: &str| -> Vec<(f64, &str)> {
+        let at = |l: &str| l.strip_prefix('[')?.split(']').next()?.trim().parse().ok();
+        kmsg.lines().filter(|l| l.contains(what) && (l.contains("NVRM: ") || l.contains("] nvidia"))).map(|l| (at(l).unwrap_or(0.0), l.split_once("] ").map_or(l, |x| x.1))).collect()
+    };
+    let locked = hits("GPU is probably locked");
+    let xids = hits("NVRM: Xid (");
+    // 79: PCIe から消えた、119 と 120: GSP (GPU の中の管理のプロセッサ) が答えない。ほかの番号は、使っていたプログラムだけのもの
+    let dead = xids.iter().rfind(|x| x.1.split("): ").nth(1).and_then(|n| n.split(',').next()).is_some_and(|n| matches!(n, "79" | "119" | "120")));
+    if let (Some(first), Some(last)) = (locked.first(), locked.last()) {
+        let ago = now - last.0;
+        return Some(if ago < 30.0 {
+            ("crit", format!("the GPU has stopped responding (first seen {:.0} s after boot, last {:.0} s ago)", first.0, ago.max(0.0)))
+        } else {
+            ("warn", format!("the GPU stopped responding {:.0} s after boot; not reported again for {:.0} s", first.0, ago))
+        });
+    }
+    if let Some(d) = dead {
+        return Some(("crit", format!("the GPU is gone: {}", d.1)));
+    }
+    // 起動のとき: RM か画面のところが始まらなかった
+    if let Some(l) = hits(" does not start: ").last().or(hits("Failed to initialize DMA").last()) {
+        return Some(("crit", format!("the GPU did not start properly: {}", l.1)));
+    }
+    xids.last().map(|x| ("info", format!("{} GPU error(s) of programs, last: {}", xids.len(), x.1)))
+}
+
 fn health() -> Value {
     let mut cs: Vec<Value> = Vec::new();
 
@@ -596,6 +625,13 @@ fn health() -> Value {
         let kills: Vec<String> = read("/proc/kmsg").unwrap_or_default().lines().filter(|l| l.contains("oom: killed")).map(|l| l.trim().to_string()).collect();
         if let Some(last) = kills.last() {
             cs.push(check("oom", "warn", format!("{} oom kill(s) in the kernel log, last: {}", kills.len(), last), "dmesg | grep oom; aios get proc"));
+        }
+        // NVIDIA の GPU
+        let up: f64 = read("/proc/uptime").and_then(|t| t.split(' ').next()?.parse().ok()).unwrap_or(0.0);
+        if let Some((st, what)) = gpu(&read("/proc/kmsg").unwrap_or_default(), up) {
+            cs.push(check("gpu", st, what, "dmesg | grep -E 'NVRM|nvidia'; nvidia-smi; a reboot resets the GPU"));
+        } else if fs::metadata("/proc/driver/nvidia/version").is_ok() {
+            cs.push(check("gpu", "ok", "no GPU errors in the kernel log".into(), ""));
         }
         // 長く眠ったままのスレッド: ディスクを待つもの (ps の D) が 60 秒より長い (Linux の hung task は 120 秒)
         let d: Vec<u64> = procs().as_array().into_iter().flatten().filter(|p| p["state"] == "D").filter_map(|p| p["pid"].as_u64()).collect();
@@ -668,4 +704,51 @@ fn health() -> Value {
         "summary": if bad.is_empty() { "nothing needs attention".to_string() } else { bad.join("; ") },
         "checks": cs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gpu;
+
+    const LOCKED: &str = "\
+[   31.017501] nvidia-modeset: ERROR: GPU:0: Failed to initialize DMA.
+[   31.095739] nvidia: 0000:05:00.0 10de:2803 is running, RM 620.85.02 (2092 ms)
+[  102.677678] NVRM: nvAssertFailedNoLog: Assertion failed: GPPut < WATCHDOG_GPFIFO_ENTRIES @ kernel_watchdog.c:1716
+[  109.677834] NVRM: kwdtWatchdog_IMPL: RC watchdog: GPU is probably locked!  Notify Timeout Seconds: 7
+[  157.681504] NVRM: kwdtWatchdog_IMPL: RC watchdog: GPU is probably locked!  Notify Timeout Seconds: 7
+";
+
+    fn at(lines: usize, now: f64) -> Option<(&'static str, String)> {
+        gpu(&LOCKED.split_inclusive('\n').take(lines).collect::<String>(), now)
+    }
+
+    #[test]
+    fn stopped() {
+        let (st, what) = at(5, 160.0).unwrap();
+        assert_eq!(st, "crit");
+        assert!(what.contains("first seen 110 s after boot, last 2 s ago"), "{what}");
+        assert_eq!(at(5, 200.0).unwrap().0, "warn");
+    }
+
+    #[test]
+    fn did_not_start() {
+        let (st, what) = at(2, 60.0).unwrap();
+        assert!(st == "crit" && what.ends_with("Failed to initialize DMA."), "{what}");
+        assert_eq!(gpu("[   20.1] nvidia: RM does not start: 0x56\n", 60.0).unwrap().0, "crit");
+        assert_eq!(gpu("[   20.1] nvidia: 0000:05:00.0 10de:2803 does not start: RmInitAdapter (9 ms)\n", 60.0).unwrap().0, "crit");
+    }
+
+    #[test]
+    fn xid() {
+        let x = |n: &str| gpu(&format!("[   90.5] NVRM: Xid (PCI:0000:05:00): {n}, pid=40, name=x\n"), 99.0).unwrap().0;
+        assert_eq!((x("13"), x("79"), x("119")), ("info", "crit", "crit"));
+    }
+
+    #[test]
+    fn quiet() {
+        assert!(gpu("", 5.0).is_none());
+        assert!(gpu("[   31.095739] nvidia: 0000:05:00.0 10de:2803 is running, RM 620.85.02 (2092 ms)\n", 60.0).is_none());
+        // ほかのものの記録
+        assert!(gpu("[   31.0] eth0: does not start: no link\n", 60.0).is_none());
+    }
 }
