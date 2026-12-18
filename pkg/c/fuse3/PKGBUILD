@@ -4,16 +4,23 @@
 #   sshfs も、root でなければこれを呼ぶ。/dev/fuse はカーネルが 0666 で置く (Linux では udev の規則)
 #   外すときは /etc/mtab (aios でも /proc/self/mounts へのリンク) の user_id= で自分のものかを見る
 #   /etc/fuse.conf: user_allow_other (allow_other を root のほかにも) と mount_max
-#   pkg/c/zig.sh の meson_cross で、Zig (aarch64-linux-musl) と meson でクロスビルドする。/opt/c に入る
+#   pkg/c/zig.sh の meson_cross で、Zig と meson でクロスビルドする。/opt/c に入る
+#   x86_64 では fuse3-static: 静的な libfuse3.a と、静的な fusermount3 と mount.fuse3 (x86_64 には musl のパッケージがない。
+#   Arch の fuse3 (共有ライブラリの libfuse3.so。sshfs などが使う) と両方入れられるように、名前を分ける)
 #   fuse-over-io-uring は切る (liburing と libnuma がない)
 pkgname=fuse3
 pkgver=3.18.3
 pkgrel=1
 pkgdesc='FUSE library and the setuid fusermount3 helper for unprivileged mounts (shared, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/libfuse/libfuse'
 license=('GPL-2.0-only' 'LGPL-2.1-only')
 depends=('musl')
+if [ "$CARCH" = x86_64 ]; then
+  pkgname=fuse3-static
+  pkgdesc='FUSE library (static) and the setuid fusermount3 helper for unprivileged mounts (static, for aios)'
+  depends=()
+fi
 makedepends=('meson' 'ninja')
 backup=('etc/fuse.conf')
 source=("https://github.com/libfuse/libfuse/releases/download/fuse-$pkgver/fuse-$pkgver.tar.gz")
@@ -30,12 +37,14 @@ build() {
   . "$startdir/../zig.sh"
   zig_env
   meson_cross
+  local static=()
+  [ "$CARCH" != x86_64 ] || static=(-Ddefault_library=static)
   cd "fuse-$pkgver"
   # sysconfdir は /etc (fusermount3 は FUSE_CONF=/etc/fuse.conf を読む)。mount.fuse3 も bin に
   meson setup build --wrap-mode=nofallback --cross-file "$srcdir/cross.ini" --prefix="$PREFIX" --libdir=lib --buildtype=release \
     --sysconfdir=/etc --sbindir=bin \
     -Dutils=true -Dexamples=false -Dtests=false -Duseroot=false -Dinitscriptdir= -Dudevrulesdir= \
-    -Denable-io-uring=false
+    -Denable-io-uring=false "${static[@]}"
   ninja -C build
 }
 

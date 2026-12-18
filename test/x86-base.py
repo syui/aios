@@ -4,6 +4,7 @@
 #   CARCH=x86_64 bin/mkrootfs.sh aikernel aiboot aiwm openssh curl-static less && python3 test/x86-base.py
 # rootfs/ を QEMU で本物の init から起こし、ssh (mldsa44-ed25519 の鍵) で入って、道具を 1 つずつ動かす。ap は、ここで配る
 # repo/x86_64 から取る。カーネルは rootfs/boot/Image (AIOS_KERNEL に ELF があればそれを)。しくじった数を終了コードで
+# --tools: 土台のあとで、x86_64 でも作るようにした道具 (TOOLS_PKGS) を ap -S で入れて動かす (Arch のものをつれてこないことも)
 import functools
 import http.server
 import os
@@ -62,6 +63,32 @@ CHECKS = [
     ("git clone https", "cd /tmp; git clone -q --depth 1 https://git.syui.ai/ai/font font; git -C font log --oneline | wc -l; git -C font status -s | wc -l", r"^1\n0$"),
     ("sudo", "sudo id -u", r"^0$"),
     ("locales in names", "touch '/tmp/あ'; ls /tmp | grep あ", r"^あ$"),
+]
+# --tools で入れるもの (どれも静的。uv は CI が作るもの: CARCH=x86_64 bin/cipkg.sh uv)
+TOOLS_PKGS = ["bash", "vim", "tmux", "jq", "file", "make", "patch", "tree", "toybox", "iproute2", "nftables", "conntrack-tools", "apparmor",
+              "openssl-static", "redis", "gitea", "zig", "base-devel", "go", "protobuf", "aigpt", "ailog", "aimg", "ailm", "mcpfs", "uv"]
+TOOLS = [
+    ("ap -S tools (no Arch)", "echo | sudo ap -S %s > /tmp/ap2.log 2>&1; tail -1 /tmp/ap2.log | grep -c error; ap -Q | grep -c '^glibc \\|^shadow \\|^readline '" % " ".join(TOOLS_PKGS), r"^0\n0$", 1200),
+    ("bash (/bin/bash)", "/bin/bash -c 'a=(x y z); echo ${#a[@]} ${a[1]} ${BASH_VERSION%%.*}'", r"^3 y 5$"),
+    ("vim -es", "printf 'abc\\n' > /tmp/v; vim -Nu NONE -es -c '%%s/b/B/' -c 'wq' /tmp/v; cat /tmp/v", r"^aBc$"),
+    ("tmux", "tmux -S /tmp/tm new -d 'sleep 60'; tmux -S /tmp/tm ls | wc -l; tmux -S /tmp/tm kill-server", r"^ *1$"),
+    ("jq", "echo '{\"a\":[1,2]}' | jq -c '.a|map(.*2)'", r"^\[2,4\]$"),
+    ("file", "file -b /opt/c/bin/jq | cut -d, -f1,2", r"^ELF 64-bit LSB executable, x86-64$"),
+    ("make patch", "mkdir -p /tmp/m; cd /tmp/m; printf 'all:\\n\\t@echo made\\n' > Makefile; make; printf 'a\\n' > f; printf 'b\\n' > g; diff -u f g > p; patch -s f < p; cat f",
+     r"^made\nb$"),
+    ("tree", "mkdir -p /tmp/tr/a/b; tree /tmp/tr | tail -1", r"^2 directories, 0 files$"),
+    ("toybox bc rev", "echo 'scale=3; 1/8' | bc; echo abc | rev", r"^\.125\ncba$"),
+    ("ss", "ss -tln | grep -c ':22 '", r"^[1-9]"),
+    ("nft conntrack aa", "nft --version; conntrack --version 2>&1 | cut -d' ' -f1,2; apparmor_parser --version | head -1", r"^nftables v1\.\S+.*\nconntrack v1\.\S+\nAppArmor parser version \d"),
+    ("openssl", "printf abc | openssl dgst -sha256 | cut -d' ' -f2", r"^ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad$"),
+    ("redis", "redis-server --port 6390 --save '' --daemonize yes > /dev/null; sleep 2; redis-cli -p 6390 set k v; redis-cli -p 6390 get k; redis-cli -p 6390 shutdown nosave", r"^OK\nv"),
+    ("gitea", "gitea --version | cut -d' ' -f1-3", r"^Gitea version 28\."),
+    ("cc (base-devel, zig)", "printf '#include <stdio.h>\\nint main(void){puts(\"hi\");}\\n' > /tmp/h.c; cc -O2 -o /tmp/h /tmp/h.c && /tmp/h; file -b /tmp/h | cut -d, -f2", r"^hi\n x86-64$", 1200),
+    ("go gofmt", "go version | cut -d' ' -f3,4; echo 'package main;func main(){}' | gofmt | head -1", r"^go1\.\S+ linux/amd64\npackage main$"),
+    ("protoc (uname linux)", "echo linux | sudo tee /proc/sys/kernel/uname > /dev/null; protoc --version; echo aios | sudo tee /proc/sys/kernel/uname > /dev/null", r"^libprotoc \d"),
+    ("fusermount3 setuid", "ls -l /opt/c/bin/fusermount3 | cut -c1-10; fusermount3 -V", r"^-rwsr-xr-x\nfusermount3 version: 3\."),
+    ("ai tools", "aigpt --version 2>&1 | head -1; aimg --version; ailm 2>&1 | head -1 | grep -c .; ailog --help | grep -ci usage; mcpfs --help | grep -ci usage", r"^\S+\naimg \S+\n1\n[1-9]\n[1-9]$"),
+    ("uv", "uv --version | cut -d' ' -f1", r"^uv$"),
 ]
 
 
@@ -161,10 +188,10 @@ def main():
             print(open(os.path.join(out, "serial.log"), "rb").read().decode(errors="replace")[-3000:])
             return bad + 1
         print("ok ssh (%s, %d s)" % (up, time.time() - t0))
-        for name, cmd, want in CHECKS:
+        for name, cmd, want, *limit in CHECKS + (TOOLS if "--tools" in sys.argv else []):
             if "%(port)" in cmd or "%%" in cmd:
                 cmd = cmd % {"port": port}
-            rc, a = sh(cmd)
+            rc, a = sh(cmd, *limit)
             if re.search(want, a):
                 print("ok %s" % name)
             else:

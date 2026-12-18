@@ -10,7 +10,7 @@ _ct=1.1.1
 _nfnl=1.0.2
 _mnl=1.0.5
 pkgdesc='conntrack, the connection tracking tool, with libnetfilter_conntrack, libnfnetlink and libmnl inside (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://netfilter.org/projects/conntrack-tools/'
 license=('GPL-2.0-or-later' 'LGPL-2.1-or-later')
 source=("https://netfilter.org/pub/conntrack-tools/conntrack-tools-$pkgver.tar.xz"
@@ -36,7 +36,7 @@ build() {
   # 中で使うライブラリは $srcdir/deps に入れ、pkg-config でそこから見る
   local deps=$srcdir/deps
   export PKG_CONFIG_LIBDIR=$deps/lib/pkgconfig PKG_CONFIG_PATH=
-  local conf=(--host=aarch64-linux-musl --disable-shared --enable-static)
+  local conf=(--host=$ZIG_TARGET --disable-shared --enable-static)
   (cd "libmnl-$_mnl" && ./configure "${conf[@]}" --prefix="$deps" && make && make install)
   (cd "libnfnetlink-$_nfnl" && ./configure "${conf[@]}" --prefix="$deps" && make && make install)
   (cd "libnetfilter_conntrack-$_ct" && ./configure "${conf[@]}" --prefix="$deps" && make && make install)

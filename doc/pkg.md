@@ -23,7 +23,8 @@ pkg/ のパッケージを最新に保つ aish-pkg (shell/pkg のプラグイン
   ai/repo からそろえる)。前の版にあったライブラリ (SONAME と *.so*) がなくなれば、それを NEEDED に書いたものを `soname` に、
   これを中に入れているものを `rebuild` に出す。いくつもいっしょに作っても aios.db と .aios.json は錠で守る
 - `pkg_fetch`: 重いもの (`pkg/ci.json`: firefox、llvm、uv、ffmpeg、blender) は CI `.github/workflows/pkg.yml` が作って
-  リリース pkg-NAME に置く。それを取って SHA256SUMS を確かめ、build と同じく置き、PKGBUILD もリリースのものに
+  リリース pkg-NAME に置く。それを取って SHA256SUMS を確かめ、build と同じく置き、PKGBUILD もリリースのものに (x86_64 のものは
+  リリース pkg-NAME-x86_64 で、`CARCH=x86_64 bin/cipkg.sh NAME`。下の「x86_64」)
 - `pkg_test`: 作ったものを確かめる (通ったものだけ送れる)。版が PKGBUILD と同じか、ELF がみな aarch64 か、copies (PIC で
   ないプログラムが COPY で写したライブラリのデータを、別のものなのに 1 つの場所にまとめていないか。古い Zig の libc.so の
   見本でリンクしたものは stdin・stdout・stderr が 1 つになる)、needs (NEEDED がパッケージと depends と musl にあるか)。
@@ -133,7 +134,11 @@ pkg/c/zig.sh が zig に -ffile-prefix-map を渡して `/usr/src/...` に書き
 `CARCH=x86_64 bin/mkpkg.sh pkg/rust/base` で `repo/x86_64/KIND/` に作り、`CARCH=x86_64 bin/mkrepo.sh` で aios.db を作り、
 `CARCH=x86_64 bin/gitea.sh repo` で ai/repo の x86_64/ に送る (ほかのところは触らない)。x86_64 でも作れるのは、PKGBUILD の
 arch にあるもの。土台 (base aikernel aiboot aiwm と、openssh curl-static less) は、aarch64 と同じ静的な musl のもので、Arch Linux の
-ものは 1 つもない。たしかめは、rootfs を作って QEMU で起こし、ssh で入って道具を 1 つずつ動かす:
+ものは 1 つもない。gitea.sh repo は ai/repo の x86_64/rust、c、desktop を手元の repo/x86_64 のもので置きかえるので、送る前に
+`CARCH=x86_64 bin/fetchpkg.sh KIND --all` (KIND は rust c desktop) で、手元にないものを ai/repo からそろえる。
+重いもの (pkg/ci.json の arch に x86_64 があるもの: uv) は CI (.github/workflows/pkg.yml) が ubuntu-24.04 で作ってリリース
+pkg-NAME-x86_64 に置き、`CARCH=x86_64 bin/cipkg.sh NAME` で取ってくる (SHA256SUMS をたしかめて repo/x86_64/KIND に)。
+たしかめは、rootfs を作って QEMU で起こし、ssh で入って道具を 1 つずつ動かす:
 
 ```sh
 CARCH=x86_64 bin/mkrootfs.sh aikernel aiboot aiwm openssh curl-static less
@@ -147,15 +152,21 @@ aarch64 とちがうところ:
   sha256 (`DbSha256`) といっしょに書いてある。db の中にパッケージごとの sha256 があるので、入るものはぜんぶ決まり、ap は署名を
   見なくてよい (取るものの一覧と大きさは doc/arch-packages.md)。新しくするときは、日付と 2 つの sha256 を書きかえた base を出す (nvidia-utils の版が変わるなら、下のものも)
 - 同じ名前のものは先に書いた置き場が勝つ。sed、gawk、openssh のようなコマンドは aios のものでよいが、Arch のものが共有
-  ライブラリを使うもの (curl、ncurses、zlib、xz、bzip2、zstd) まで隠すと、NVIDIA のほうが動かない。なので、それと mbedtls は x86_64
-  では `NAME-static` という名前にして、両方入れられるようにしてある (PKGBUILD の 1 行。c_deps と mkrootfs.sh は元の名前で探す)
+  ライブラリを使うもの (curl、ncurses、zlib、xz、bzip2、zstd) まで隠すと、NVIDIA のほうが動かない。なので、それと mbedtls、
+  openssl、libevent、fuse3 は x86_64 では `NAME-static` という名前にして、両方入れられるようにしてある (PKGBUILD の 1 行。c_deps と
+  mkrootfs.sh と fetchpkg.sh は元の名前でも探す)。依存に書くときは `NAME-static` (Arch の共有ライブラリのほうが来ないように)
+- x86_64 には musl のパッケージがない (共有ライブラリのものは glibc)。なので作るのは静的なものだけ: meson_cross と cmake_cross も
+  musl を広げない (fuse3 は静的な libfuse3.a と fusermount3)。mesa、gtk3、firefox、blender のような共有ライブラリのものは作らない
+- 公式のバイナリを取ってくるもの (zig go protobuf gitea) は CPU で source がちがう。x86_64 の sha256 は `_sha256_x86_64`
+  (zig は pkg/c/zig.sh の zig_sha256) で、pkg_edit は aarch64 のものしか書きかえないので、版を上げたら書きかえる
 - 入れるものが、入っているものの名前を provides に持ち、conflicts にも書いていれば、`ap` は「かわりをするもの」と見て置きかえる
   (mesa → nvidia。pacman なら、外すか聞くところ)。それに依存しているものが足りなくなるなら (版つきの依存や .so)、入れる前に
   止めて言う。ほかの人も置きかえてしまう `replaces` とちがい、自分で入れる人だけ
 - git も aarch64 と同じ静的なもの (`ap -S git`)。Arch の git は shadow をつれてきて、base と同じ名前のファイルがあるので入らない。
   clone と push は https (curl と mbedTLS) と ssh で
-- Arch の filesystem、sh、bash のかわりは base (provides)。Arch の util-linux、shadow、iproute2 は、base と同じ名前のファイルが
-  あるので入らない
+- Arch の filesystem、sh、kmod のかわりは base (provides)。Arch の util-linux、shadow は、base と同じ名前のファイルがあるので
+  入らない。bash と iproute2 (ss) は aarch64 と同じ静的なもの (前は base が bash を provides していたので、bash に依存する mcpfs を
+  入れても /bin/bash がなかった)
 - `NoExtract` (man、ヘッダー、翻訳、NVIDIA の Wine と Xorg のもの) は pacman.conf と同じ。広げないので場所をとらない
 - `nvidia`: ライブラリと GPU のファームウェアは Arch の nvidia-utils にある。aikernel の中の RM とまったく同じ版でないと
   動かないので、aikernel が `nvidia-rm=版` を持ち、nvidia がそれと `nvidia-utils=版` に依存する (合わなければ ap が知らせる)。

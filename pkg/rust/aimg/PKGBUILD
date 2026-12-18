@@ -6,7 +6,7 @@ epoch=1
 pkgver=0.0.1
 pkgrel=2
 pkgdesc='Convert, resize, crop and rotate images, and render svg (Rust, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/mg'
 license=('MIT')
 makedepends=('git' 'rustup')
@@ -29,5 +29,5 @@ build() {
 
 package() {
   cd mg
-  install -Dm755 target/aarch64-unknown-linux-musl/release/aimg "$pkgdir/usr/bin/aimg"
+  install -Dm755 target/$CARCH-unknown-linux-musl/release/aimg "$pkgdir/usr/bin/aimg"
 }

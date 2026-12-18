@@ -10,7 +10,7 @@ pkgname=apparmor
 pkgver=5.0.2
 pkgrel=3
 pkgdesc='AppArmor userspace: apparmor_parser, aa-status, aa-exec and the base of /etc/apparmor.d (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://apparmor.net/'
 license=('GPL-2.0-only' 'LGPL-2.1-or-later')
 backup=('etc/apparmor/parser.conf')
@@ -40,7 +40,7 @@ build() {
   local top=$srcdir/apparmor-v$pkgver
   cd "$top/libraries/libapparmor"
   ./autogen.sh
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --disable-shared --enable-static --disable-man-pages \
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --disable-shared --enable-static --disable-man-pages \
     --without-python --without-perl --without-ruby
   # af_protos.h: Makefile.am は <netinet/in.h> を標準入力から $(CC) -E で見るが、Zig の cc は標準入力ではこのマシンの
   # /usr/include を読む (musl にない IPPROTO_L2TP などが入る)。ファイルにして先に作る (あれば make は作りなおさない)

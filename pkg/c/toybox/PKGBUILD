@@ -7,7 +7,7 @@ pkgname=toybox
 pkgver=0.8.15
 pkgrel=7
 pkgdesc='Small tools from toybox: nc, ping, host, traceroute, lsof, bc, rev, getconf, iconv, mount, umount (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://landley.net/toybox/'
 license=('0BSD')
 source=("https://landley.net/toybox/downloads/toybox-$pkgver.tar.gz")
@@ -33,7 +33,7 @@ build() {
     echo "CONFIG_$(echo "$c" | tr a-z A-Z)=y" >> mini.config
   done
   # toybox は CC を 1 つのコマンドとして探すので、zig cc を包む。作るときに動かす道具 (このマシン用) は HOSTCC
-  printf '#!/bin/sh\nexec zig cc -target aarch64-linux-musl "$@"\n' > "$srcdir/zcc"
+  printf '#!/bin/sh\nexec zig cc -target %s "$@"\n' "$ZIG_TARGET" > "$srcdir/zcc"
   chmod +x "$srcdir/zcc"
   make allnoconfig KCONFIG_ALLCONFIG=mini.config HOSTCC=cc CC="$srcdir/zcc"
   make toybox HOSTCC=cc CC="$srcdir/zcc" CFLAGS="$CFLAGS" LDFLAGS="$LDFLAGS"

@@ -1,26 +1,36 @@
 # protobuf: Protocol Buffers のコンパイラ (protoc) と、よく使う型の .proto (google/protobuf/*.proto)。自分でビルドしない:
-#   公式の linux-aarch_64 のもの (github の protocolbuffers/protobuf のリリース。protoc は静的なバイナリ) を /opt/c に
+#   公式の linux-aarch_64 のもの (x86_64 では linux-x86_64。github の protocolbuffers/protobuf のリリース。protoc は静的な
+#   バイナリ) を /opt/c に
 #   入れる (go と同じ考え。C++ のライブラリ (libprotobuf) は入れない)。Rust の prost-build (ai/courier の build.rs) が
 #   ビルドのときに呼ぶ。PROTOC がなくても PATH の protoc を探す。protoc は glibc を静的につないだものなので、uname が
 #   Linux の版でないと「FATAL: kernel too old」で止まる: aios では uname を linux の形にして動かす
 #   (/proc/sys/kernel/uname。aibox --image の中は既定で linux。pkg_test の VM も _uname=linux を見てそうする)
+#   x86_64 の sha256 (_sha256_x86_64) は、版を上げるときに書きかえる
 pkgname=protobuf
 pkgver=37.0
 pkgrel=1
 pkgdesc='Protocol Buffers compiler (protoc) and well-known type definitions (official static linux-aarch_64 build, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://protobuf.dev'
 license=('BSD-3-Clause')
 _uname=linux
+_parch=aarch_64
+_sha256_x86_64=afa8f4004b4c8f446c03359258f6819d57bf061e6a92d5d52b42949a28c6ba88
 source=("https://github.com/protocolbuffers/protobuf/releases/download/v$pkgver/protoc-$pkgver-linux-aarch_64.zip"
         "LICENSE-$pkgver::https://raw.githubusercontent.com/protocolbuffers/protobuf/v$pkgver/LICENSE")
 sha256sums=('65c266336ad9eaa4ba9eea385ba33f226286dedb04f299bc428f359bafa78460'
             '6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d')
+if [ "$CARCH" = x86_64 ]; then
+  pkgdesc='Protocol Buffers compiler (protoc) and well-known type definitions (official static linux-x86_64 build, for aios)'
+  _parch=x86_64
+  source[0]="https://github.com/protocolbuffers/protobuf/releases/download/v$pkgver/protoc-$pkgver-linux-x86_64.zip"
+  sha256sums[0]=$_sha256_x86_64
+fi
 
 package() {
   rm -rf protoc
   mkdir protoc
-  bsdtar -xf "protoc-$pkgver-linux-aarch_64.zip" -C protoc
+  bsdtar -xf "protoc-$pkgver-linux-$_parch.zip" -C protoc
   install -Dm755 protoc/bin/protoc "$pkgdir/opt/c/bin/protoc"
   install -d "$pkgdir/opt/c/include"
   cp -r protoc/include/google "$pkgdir/opt/c/include/"

@@ -1,11 +1,11 @@
 # iproute2: ss だけ (ソケットの一覧。ss -tlnp など)。ip は aios の base のものを使う
 #   aios には netlink の sock_diag がないので、ss は /proc/net/tcp と udp を読む (iproute2 の ss がそうする)
-#   Zig (aarch64-linux-musl) でクロスビルドして静的に /opt/c に入る
+#   Zig でクロスビルドして静的に /opt/c に入る
 pkgname=iproute2
 pkgver=7.3.0
 pkgrel=2
 pkgdesc='ss from iproute2, to list sockets (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://git.kernel.org/pub/scm/network/iproute2/iproute2.git'
 license=('GPL-2.0-or-later')
 source=("https://www.kernel.org/pub/linux/utils/net/iproute2/iproute2-$pkgver.tar.xz")

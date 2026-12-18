@@ -4,7 +4,7 @@ pkgname=jq
 pkgver=1.8.2
 pkgrel=4
 pkgdesc='Command-line JSON processor (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://jqlang.org/'
 license=('MIT')
 source=("https://github.com/jqlang/jq/releases/download/jq-$pkgver/jq-$pkgver.tar.gz")
@@ -19,7 +19,7 @@ build() {
   . "$startdir/../zig.sh"
   zig_env
   cd "jq-$pkgver"
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --with-oniguruma=builtin \
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --with-oniguruma=builtin \
     --disable-shared --enable-static --enable-all-static --disable-docs --disable-maintainer-mode
   make
 }

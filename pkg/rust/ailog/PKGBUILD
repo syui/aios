@@ -1,9 +1,9 @@
-# aios (aarch64) 用。bin/mkpkg.sh pkg/rust/ailog
+# aios (aarch64、x86_64) 用。bin/mkpkg.sh pkg/rust/ailog
 pkgname=ailog
 pkgver=0.0.1
 pkgrel=7
 pkgdesc='ATProto blog CLI'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/log'
 license=('MIT')
 makedepends=('git' 'rustup')
@@ -31,5 +31,5 @@ build() {
 
 package() {
   cd log
-  install -Dm755 target/aarch64-unknown-linux-musl/release/ailog "$pkgdir/usr/bin/ailog"
+  install -Dm755 target/$CARCH-unknown-linux-musl/release/ailog "$pkgdir/usr/bin/ailog"
 }

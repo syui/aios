@@ -5,7 +5,7 @@ pkgname=pkgconf
 pkgver=3.0.11
 pkgrel=1
 pkgdesc='pkg-config compatible tool to find C libraries (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='http://pkgconf.org/'
 license=('ISC')
 provides=('pkg-config')
@@ -21,7 +21,7 @@ build() {
   . "$startdir/../zig.sh"
   zig_env
   cd "pkgconf-$pkgver"
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --disable-shared --enable-static \
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --disable-shared --enable-static \
     --with-pkg-config-dir=/opt/c/lib/pkgconfig:/opt/c/share/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig \
     --with-system-libdir=/usr/lib --with-system-includedir=/usr/include
   make

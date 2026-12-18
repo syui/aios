@@ -1,4 +1,4 @@
-# aios (aarch64) 用。bin/mkpkg.sh pkg/rust/mcpfs
+# aios (aarch64、x86_64) 用。bin/mkpkg.sh pkg/rust/mcpfs
 # mcpfs: MCP のサーバー (HTTP か stdio) を読むだけのファイルシステムにする (OpenAI のデモ。上流は「まだ本番向けでは
 #   ない」と書いている)。リソースとスキルはファイルに、ツールはシェルのコマンドになる。
 #   mcpfs-fusefs (FUSE でマウント)、mcpfs-virtiofs (vhost-user の virtio-fs で VM の中へ)、mcpfs (中から使うコマンド)。
@@ -13,10 +13,12 @@ pkgname=mcpfs
 pkgver=0.1.0.20261201
 pkgrel=5
 pkgdesc='Expose MCP servers as a read-only filesystem (FUSE and virtio-fs)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/openai/mcpfs'
 license=('Apache-2.0')
 depends=('ca-certificates' 'bash' 'fuse3')
+# x86_64 の fuse3 は fuse3-static (Arch の共有ライブラリの fuse3 と分ける)
+[ "$CARCH" != x86_64 ] || depends=('ca-certificates' 'bash' 'fuse3-static')
 makedepends=('git' 'rustup')
 source=("git+https://github.com/openai/mcpfs#commit=$_commit")
 sha256sums=('SKIP')
@@ -43,7 +45,7 @@ package() {
   cd mcpfs
   local b
   for b in mcpfs mcpfs-fusefs mcpfs-virtiofs; do
-    install -Dm755 "target/aarch64-unknown-linux-musl/release/$b" "$pkgdir/usr/bin/$b"
+    install -Dm755 "target/$CARCH-unknown-linux-musl/release/$b" "$pkgdir/usr/bin/$b"
   done
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"

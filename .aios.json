@@ -12,10 +12,11 @@
   },
 
   "toolchain": {
-    "arch":  ["aarch64"],
-    "rust":  { "via": "ap -S cargo base-devel", "target": "aarch64-unknown-linux-musl",
+    "arch":  ["aarch64", "x86_64"],
+    "rust":  { "arch": ["aarch64"], "via": "ap -S cargo base-devel", "target": "aarch64-unknown-linux-musl",
                "link": "dynamic with cc (zig), like Alpine. static: RUSTFLAGS=\"-C target-feature=+crt-static\"" },
-    "c":     { "via": "ap -S base-devel", "cc": "zig cc (static by default, cc -dynamic for dynamic)" }
+    "c":     { "via": "ap -S base-devel", "cc": "zig cc (static by default, cc -dynamic for dynamic)",
+               "x86_64": "static only (no musl package; shared libraries come from Arch, glibc)" }
   },
 
   "graphics": {
@@ -84,7 +85,7 @@
         "mcpfs": "0.1.0.20261201",
         "ripgrep": "16.0.0",
         "sudo-rs": "0.2.16",
-        "uv": "0.13.14"
+        "uv": "0.14.0"
       },
       "c": {
         "alsa-lib": "1.2.16.1",
@@ -193,14 +194,12 @@
     },
     "only": {
       "aarch64": [
-        "aigpt", "ailm", "ailog", "aimg", "alsa-lib", "alsa-utils", "apparmor", "atk", "base-devel", "bash",
-        "blender", "brotli", "cairo", "cargo", "conntrack-tools", "expat", "file", "firefox", "fmt", "fontconfig",
-        "freetype2", "fribidi", "fuse3", "gcc-libs", "gdk-pixbuf2", "gitea", "glib2", "go", "gtk3", "harfbuzz",
-        "imath", "iproute2", "jq", "libdeflate", "libdrm", "libepoxy", "libevent", "libffi", "libjpeg-turbo",
-        "libpng", "libtiff", "libunwind", "llama.cpp", "llvm", "make", "mcpfs", "mesa", "minizip-ng", "musl",
-        "nftables", "nodejs", "onetbb", "opencolorio", "openexr", "openimageio", "openjph", "openssl", "opensubdiv",
-        "pango", "patch", "pcre2", "pixman", "pkgconf", "postgresql", "protobuf", "pystring", "python", "redis",
-        "tmux", "toybox", "tree", "uv", "vim", "vlc", "vulkan-loader", "vulkan-tools", "wayland", "yaml-cpp", "zig"
+        "alsa-lib", "alsa-utils", "atk", "blender", "brotli", "cairo", "cargo", "expat", "firefox", "fmt",
+        "fontconfig", "freetype2", "fribidi", "gcc-libs", "gdk-pixbuf2", "glib2", "gtk3", "harfbuzz", "imath",
+        "libdeflate", "libdrm", "libepoxy", "libffi", "libjpeg-turbo", "libpng", "libtiff", "libunwind", "llama.cpp",
+        "llvm", "mesa", "minizip-ng", "musl", "nodejs", "onetbb", "opencolorio", "openexr", "openimageio", "openjph",
+        "opensubdiv", "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader",
+        "vulkan-tools", "wayland", "yaml-cpp"
       ],
       "x86_64": ["aivideo", "cef-shim", "nvidia"]
     }

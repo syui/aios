@@ -1,13 +1,14 @@
 # tmux: 端末をいくつにも分けて、つなぎなおせるようにする。静的なバイナリ 1 つ
-#   Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る
+#   Zig でクロスビルドして /opt/c に入る
 pkgname=tmux
 pkgver=3.8a
 pkgrel=1
 pkgdesc='Terminal multiplexer (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/tmux/tmux'
 license=('ISC')
 depends=('ncurses')
+[ "$CARCH" != x86_64 ] || depends=('ncurses-static')
 source=("https://github.com/tmux/tmux/releases/download/$pkgver/tmux-$pkgver.tar.gz")
 sha256sums=('fabf29af2d69e2760f3d07aed912f281907290a25ec4459e31e4b8cff154d0c9')
 
@@ -21,7 +22,7 @@ build() {
   zig_env
   c_deps ncurses libevent
   cd "tmux-$pkgver"
-  ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --enable-static --disable-utf8proc
+  ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --enable-static --disable-utf8proc
   make
 }
 

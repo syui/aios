@@ -1,6 +1,6 @@
 # bash: GNU bash。静的なバイナリ (readline は中のもの、端末は ncurses)
 #   aios のシェルは aish (/bin/sh) だが、#!/bin/bash で始まるスクリプトのために置く (mcpfs のツールのファイル、
-#   configure のいくつか、ほかの人が書いたスクリプト)。Zig (aarch64-linux-musl) でクロスビルドして /opt/c に入る。
+#   configure のいくつか、ほかの人が書いたスクリプト)。Zig でクロスビルドして /opt/c に入る。
 #   /usr/bin/bash (/bin/bash) にも置く。上流のパッチ (bash53-NNN) をあてる (版の終わりがパッチの番号。tar とパッチは
 #   Chet Ramey の鍵 7C0135FB088AAF6C66C650B9BB5869F064EA74AB の署名をたしかめて sha256 を書いた)
 _basever=5.3
@@ -9,10 +9,11 @@ pkgname=bash
 pkgver=5.3.20
 pkgrel=1
 pkgdesc='The GNU Bourne Again shell (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://www.gnu.org/software/bash/'
 license=('GPL-3.0-or-later')
 depends=('ncurses')
+[ "$CARCH" != x86_64 ] || depends=('ncurses-static')
 source=("https://ftp.gnu.org/gnu/bash/bash-$_basever.tar.gz")
 for _p in $(seq -w 1 $((10#$_patchlevel))); do
   source+=("https://ftp.gnu.org/gnu/bash/bash-$_basever-patches/bash${_basever//./}-0$_p")
@@ -62,7 +63,7 @@ build() {
   bash_cv_getenv_redef=yes bash_cv_must_reinstall_sighandlers=no bash_cv_func_strcoll_broken=no \
   bash_cv_wexitstatus_offset=8 bash_cv_fnmatch_equiv_fallback=no \
   CPPFLAGS="$CPPFLAGS" LDFLAGS="$LDFLAGS" \
-    ./configure --host=aarch64-linux-musl --prefix="$PREFIX" --without-bash-malloc --disable-nls \
+    ./configure --host=$ZIG_TARGET --prefix="$PREFIX" --without-bash-malloc --disable-nls \
     --enable-static-link --with-curses --enable-readline --enable-history
   make
 }

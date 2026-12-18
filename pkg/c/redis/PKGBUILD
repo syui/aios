@@ -1,13 +1,13 @@
 # redis: キーと値のデータベース (redis-server、redis-cli、redis-benchmark と、redis-sentinel、redis-check-aof、
 #   redis-check-rdb のリンク)。ai/at の compose の redis (bsky の appview が使う) を aios の image で動かすため。
-#   Zig (aarch64-linux-musl) でクロスビルドした静的なバイナリ。malloc は libc (jemalloc はクロスの configure が重い。
+#   Zig でクロスビルドした静的なバイナリ。malloc は libc (jemalloc はクロスの configure が重い。
 #   Alpine の redis も MALLOC=libc)、TLS は OpenSSL (openssl のパッケージの静的なライブラリ: BUILD_TLS=yes)。
 #   モジュール (RedisJSON、RediSearch など: BUILD_WITH_MODULES) は入れない
 pkgname=redis
 pkgver=8.12.2
 pkgrel=1
 pkgdesc='An in-memory database that persists on disk (static, for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://redis.io'
 license=('AGPL-3.0-only OR SSPL-1.0 OR LicenseRef-RSALv2')
 _latest_url=https://download.redis.io/releases/
@@ -31,7 +31,7 @@ build() {
   # uname は作るマシンのもの (x86_64 なら deps の lua などに -m のフラグを足すので、aios のものに)。
   # zig cc は -O のないもの (deps の一部) に UBSan を入れる (__ubsan_handle_* がなくてつながらない): base-devel の cc と同じく切る
   # 本体だけ (all は試験のモジュール (module_tests) まで作り、それは作るマシンの gcc でつなごうとする)
-  make -C src redis-server redis-sentinel redis-cli redis-benchmark redis-check-rdb redis-check-aof uname_S=Linux uname_M=aarch64 CC="$CC -fno-sanitize=undefined" CXX="$CXX -fno-sanitize=undefined" AR="$AR" RANLIB="$RANLIB" \
+  make -C src redis-server redis-sentinel redis-cli redis-benchmark redis-check-rdb redis-check-aof uname_S=Linux uname_M=$CARCH CC="$CC -fno-sanitize=undefined" CXX="$CXX -fno-sanitize=undefined" AR="$AR" RANLIB="$RANLIB" \
     MALLOC=libc BUILD_TLS=yes USE_SYSTEMD=no OPTIMIZATION=-O2 DEBUG= \
     CFLAGS="$CPPFLAGS" LDFLAGS="$LDFLAGS" -j"$(nproc)"
 }

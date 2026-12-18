@@ -211,14 +211,15 @@ c_deps() {
   export PKG_CONFIG_LIBDIR=$SYSROOT/lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=$root
 }
 
-# meson_cross DEP...: meson で aios 用にクロスビルドする準備。c_deps DEP... (と、動かすための musl) を
+# meson_cross DEP...: meson で aios 用にクロスビルドする準備。c_deps DEP... (と、動かすための musl。aarch64 だけ) を
 # sysroot に広げ、$srcdir/cross.ini を作る。ビルドの途中で aios 用のプログラムを動かすもの (glib など) は
 # qemu-$CARCH で動かす (exe_wrapper。Debian / Ubuntu なら qemu-user)。
 #   meson setup build --wrap-mode=nofallback --cross-file "$srcdir/cross.ini" --prefix="$PREFIX" --libdir=lib ...
 #   (--wrap-mode=nofallback: 足りないライブラリを subproject で自分の中にビルドさせない。pango 1.58 が
 #    glib を丸ごと抱えこんで、glib2 のパッケージとファイルがぶつかった)
 meson_cross() {
-  c_deps musl "$@"
+  # x86_64 の musl のパッケージはない (cmake_cross と同じ。x86_64 では静的なものだけを作る)
+  if [ "$CARCH" = x86_64 ]; then c_deps "$@"; else c_deps musl "$@"; fi
   local root=$srcdir/sysroot
   # musl の動的リンカは /lib/ld-musl-$CARCH.so.1 (qemu -L で sysroot をつける)
   [ -e "$root/lib" ] || ln -s usr/lib "$root/lib"

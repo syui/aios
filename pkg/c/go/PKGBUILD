@@ -1,28 +1,42 @@
-# go: Go の道具 (go、gofmt と標準ライブラリ)。自分でビルドしない: 公式の linux-arm64 のもの (go.dev/dl、sha256 を
-#   確かめる。go と gofmt と pkg/tool の道具は静的なバイナリ) を /opt/c/go (GOROOT) に入れ、/opt/c/bin から指す。
+# go: Go の道具 (go、gofmt と標準ライブラリ)。自分でビルドしない: 公式の linux-arm64 のもの (x86_64 では linux-amd64。
+#   go.dev/dl、sha256 を確かめる。go と gofmt と pkg/tool の道具は静的なバイナリ) を /opt/c/go (GOROOT) に入れ、/opt/c/bin から指す。
 #   indigo の relay、jetstream、social-app の bskyweb を aios の builder で作るのに。CGO_ENABLED=0 なら静的な
 #   バイナリになる (aios-static で動く)。GOTOOLCHAIN=local (go.mod の toolchain で別の Go を取ってこない) は
-#   /opt/c/go/go.env に。テスト (test/ と testdata) と、arm64 でない .syso は入れない
+#   /opt/c/go/go.env に。テスト (test/ と testdata) と、ほかの CPU の .syso は入れない
+#   x86_64 の sha256 (_sha256_x86_64) は、版を上げるときに go.dev/dl/?mode=json の linux-amd64 のものに書きかえる
 pkgname=go
 pkgver=1.27.5
 pkgrel=1
 _latest_url='https://go.dev/dl/?mode=json'
 _latest_regex='"version": "go([0-9]+[.][0-9]+[.][0-9]+)"'
 pkgdesc='The Go programming language toolchain (official static linux-arm64 build, for aios)'
-arch=('aarch64')
+_goarch=arm64
+_sha256_x86_64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+arch=('aarch64' 'x86_64')
 url='https://go.dev'
 license=('BSD-3-Clause')
 source=("https://go.dev/dl/go$pkgver.linux-arm64.tar.gz")
 sha256sums=('6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb')
+if [ "$CARCH" = x86_64 ]; then
+  pkgdesc='The Go programming language toolchain (official static linux-amd64 build, for aios)'
+  _goarch=amd64
+  source=("https://go.dev/dl/go$pkgver.linux-amd64.tar.gz")
+  sha256sums=("$_sha256_x86_64")
+fi
 
 package() {
   install -d "$pkgdir/opt/c" "$pkgdir/opt/c/bin"
-  tar -xzf "go$pkgver.linux-arm64.tar.gz" -C "$pkgdir/opt/c" --exclude=go/test
-  # テストのデータ (ほかの CPU の ELF など) と、arm64 でない race と boringcrypto の .syso は入れない
+  tar -xzf "go$pkgver.linux-$_goarch.tar.gz" -C "$pkgdir/opt/c" --exclude=go/test
+  # テストのデータ (ほかの CPU の ELF など) と、ほかの CPU の race と boringcrypto の .syso は入れない
   find "$pkgdir/opt/c/go" -type d -name testdata -prune -exec rm -rf {} +
-  find "$pkgdir/opt/c/go/src/runtime/race" -name '*.syso' ! -name 'race_linux_arm64.syso' -delete
-  rm -rf "$pkgdir/opt/c/go/src/runtime/race/internal/amd64v1" "$pkgdir/opt/c/go/src/runtime/race/internal/amd64v3"
-  rm -f "$pkgdir/opt/c/go/src/crypto/internal/boring/syso/goboringcrypto_linux_amd64.syso"
+  if [ "$_goarch" = amd64 ]; then
+    find "$pkgdir/opt/c/go/src/runtime/race" -name '*.syso' ! -name 'race_linux.syso' ! -name 'race_linux_amd64.syso' -delete
+    rm -f "$pkgdir/opt/c/go/src/crypto/internal/boring/syso/goboringcrypto_linux_arm64.syso"
+  else
+    find "$pkgdir/opt/c/go/src/runtime/race" -name '*.syso' ! -name 'race_linux_arm64.syso' -delete
+    rm -rf "$pkgdir/opt/c/go/src/runtime/race/internal/amd64v1" "$pkgdir/opt/c/go/src/runtime/race/internal/amd64v3"
+    rm -f "$pkgdir/opt/c/go/src/crypto/internal/boring/syso/goboringcrypto_linux_amd64.syso"
+  fi
   sed -i 's/^GOTOOLCHAIN=auto$/GOTOOLCHAIN=local/' "$pkgdir/opt/c/go/go.env"
   grep -qx GOTOOLCHAIN=local "$pkgdir/opt/c/go/go.env"
   ln -s ../go/bin/go "$pkgdir/opt/c/bin/go"
