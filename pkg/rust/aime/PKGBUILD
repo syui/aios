@@ -11,13 +11,15 @@
 #   上流は Cargo.lock を持たない (.gitignore) ので、作るときの最新の版になる
 pkgname=aime
 pkgver=0.2.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Japanese input method: mozc dictionary lattice checked by the zenz language model, with a Wayland front end'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/me'
 license=('custom')
 # aime setup は curl で辞書 (mozc) とモデル (zenz) を取ってくる
 depends=('ca-certificates' 'curl' 'aifont')
+# x86_64 では curl-static (Arch の curl は glibc と共有ライブラリをつれてくる。doc/pkg.md の「x86_64」)
+[ "$CARCH" != x86_64 ] || depends=('ca-certificates' 'curl-static' 'aifont')
 optdepends=('aiwm: バーのアイコンと、入力メソッドのしくみ (アイコンを aime で呼ぶ、この版からのもの)'
             'fontconfig: 候補の窓のフォントを fc-match でえらぶ (なければ aifont)')
 makedepends=('git' 'rustup' 'cmake')
