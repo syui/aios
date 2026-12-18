@@ -120,4 +120,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 sha2 = { version = "0.10", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
+# aibox panel の字 (desktop/src/lib/glyph.rs)
+ab_glyph = "0.2"
 

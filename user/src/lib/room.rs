@@ -63,7 +63,7 @@ fn valid(name: &str) -> R<()> {
     Ok(())
 }
 
-fn unused(name: &str) -> R<()> {
+pub fn unused(name: &str) -> R<()> {
     valid(name)?;
     if fs::symlink_metadata(dir(name)).is_ok() { Err(format!("{name}: there is a room with this name already")) } else { Ok(()) }
 }
@@ -896,8 +896,8 @@ fn term() -> R<()> {
     let _ = io::stdout().flush();
     let r = if name.is_empty() { Err("cannot read which room is chosen".into()) } else { enter(&name, &[]) };
     if let Err(e) = &r {
-        eprintln!("aibox: {e}\n\nThis terminal was to open in a room, so it does not open outside.\nPress Enter to close it.");
-        let _ = io::stdin().read_line(&mut String::new());
+        // 端末 (aiterm) は、エラーで終わったものの窓を、キーが押されるまで残す
+        eprintln!("aibox: {e}\n\nThis terminal was to open in a room, so it does not open outside.");
         std::process::exit(1);
     }
     r
@@ -931,7 +931,7 @@ fn list() {
 
 // ---- コマンド ----
 
-pub const COMMANDS: [&str; 9] = ["new", "shell", "clone", "ls", "stop", "rm", "use", "toggle", "term"];
+pub const COMMANDS: [&str; 11] = ["new", "shell", "clone", "ls", "stop", "rm", "use", "toggle", "term", "bar", "panel"];
 
 const USAGE: &str = "usage: aibox new [-b HOST:PATH[:ro]]... [--no-net] [--image IMAGE] NAME
        aibox shell NAME [--] [CMD [ARG]...]
@@ -987,6 +987,9 @@ pub fn main(cmd: &str, args: &[String]) -> R<()> {
         "use" => choose(Some(one()?)),
         "toggle" if args.is_empty() => toggle(),
         "term" if args.is_empty() => term(),
+        // aiwm のバーのアイコンと、押すと出る窓
+        "bar" if args.is_empty() => crate::roomui::bar(),
+        "panel" if args.is_empty() => crate::roomui::panel(),
         _ => Err(USAGE.into()),
     }
 }

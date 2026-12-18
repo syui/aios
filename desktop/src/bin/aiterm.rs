@@ -6,6 +6,7 @@
 //   選ぶ: 左ボタンのドラッグ (ダブルクリックで語、トリプルクリックで行、Shift を押しながらで終わりを動かす。端まで
 //   引くとスクロールバックへ)。Ctrl+Shift+C でコピー、Ctrl+Shift+V か Shift+Insert で貼りつけ (wl_data_device)
 //   背景は少し透けて、うしろの壁紙や窓が見える (字と、色のついた升目と、カーソルは透けない)。--opacity 1 で透けない
+//   aibox の部屋を選んであれば、シェルはその部屋の中 (aibox term)。-e のコマンドは、いつも外
 //   aiterm [--opacity 0..1] [-e コマンド...]
 #[path = "../lib/glyph.rs"]
 mod glyph;
@@ -60,6 +61,12 @@ struct Shm {
     fd: RawFd,
     ptr: *mut u32,
     size: usize,
+}
+
+/// aibox の部屋が選んであるか (aibox use やバーの箱のアイコン)。読めないときも、選んであるとみる (外に開かないほうへ)
+fn in_room() -> bool {
+    let dir = std::env::var("XDG_RUNTIME_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }));
+    !std::fs::symlink_metadata(dir + "/aibox.use").is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 struct App {
@@ -345,7 +352,10 @@ impl App {
             libc::ioctl(m, libc::TIOCGPTN, &mut n);
             let slave = CString::new(format!("/dev/pts/{}", n)).unwrap();
             let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/aish".into());
-            let argv: Vec<CString> = if cmd.is_empty() {
+            let argv: Vec<CString> = if cmd.is_empty() && in_room() {
+                // 部屋に入れなければ、aibox がわけを言う。外のシェルは開かない
+                vec![CString::new("/usr/bin/aibox").unwrap(), CString::new("term").unwrap()]
+            } else if cmd.is_empty() {
                 vec![CString::new(shell.clone()).unwrap()]
             } else {
                 vec![CString::new("/bin/sh").unwrap(), CString::new("-c").unwrap(), CString::new(cmd.join(" ")).unwrap()]

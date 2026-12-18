@@ -227,9 +227,13 @@ aibox use work / aibox use --none       # 新しい端末を開くところ。ai
 - 端末は部屋のために新しく作る。外の端末の口は渡さない (残ったものが、あとから外の打鍵を読めないように)。/dev/pts はない
   (tmux と script は動かない)
 - 動いているかは、部屋の外にいる見はり役のロックをカーネルに聞く (書いた番号は信じない)。見はり役が死ねば、部屋も終わる
+- aiwm では、バーの箱のアイコンで選ぶ: ふちだけの白い箱は外、色のついた箱は部屋。押すと窓が出て、Outside と部屋の名前を選ぶのが切りかえ、
+  New room で作る (窓を閉じても続く。しくじったわけは、次に開いたときにも出る)。キーは `$mod+Shift+b` (`aibox toggle`)
+- aiterm は、部屋を選んであれば `aibox term` を動かし、窓の題が部屋の名前になる。`-e` のコマンドと、もう開いている端末は変わらない。
+  部屋に入れなければ (こわれた、消えた、aibox がない)、わけを出すだけで、外のシェルは開かない
 - 置き場は `~/.local/share/aibox/NAME`。部屋と同じ名前のコマンドを砂場で動かすなら `aibox -- ls`
 
-たしかめ: test/aibox-room.py (中から出ようとする test/room.c、端末の test/roomtty.c)。
+たしかめ: test/aibox-room.py (中から出ようとする test/room.c、端末の test/roomtty.c)、test/aibox-bar.py (アイコン、窓、aiterm)。
 
 Claude の MCP のサーバー (`/etc/claude-code/managed-mcp.json`) も砂場の中で起きる。aish は
 `aibox -W ~/.cache -W ~/.cargo -w /proc/ai/ctl -- aish --mcp` (`/proc/ai/ctl` は doc/debug.md の「カーネルの中を見る

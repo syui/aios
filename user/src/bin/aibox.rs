@@ -37,6 +37,19 @@ mod landlock;
 mod ocistore;
 #[path = "../lib/room.rs"]
 mod room;
+#[path = "../lib/roomui.rs"]
+mod roomui;
+// バーのアイコンと窓の部品 (aiwm のほかのアイコンと同じもの)
+#[path = "../../../desktop/src/lib/glyph.rs"]
+mod glyph;
+#[path = "../../../desktop/src/lib/keys.rs"]
+mod keys;
+#[path = "../../../desktop/src/lib/panel.rs"]
+mod panel;
+#[path = "../../../desktop/src/lib/text.rs"]
+mod text;
+#[path = "../../../desktop/src/lib/wl.rs"]
+mod wl;
 #[path = "../lib/seccomp.rs"]
 mod seccomp;
 
