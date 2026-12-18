@@ -269,7 +269,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   眠れるもの (大きなロックを放す) も眠れないものも、割り込みも、だれでも先へ進められる。中身は写さずに、ページの
   キャッシュのページをそのまま並べて出す (そろっていないメモリだけ、ディスクごとに持っている 64 KiB を通す: メモリが
   足りないときの書き出しにページを取らない)。SuperSpeed の端点は companion の bMaxBurst で開く。キャッシュは
-  SYNCHRONIZE CACHE で (MODE SENSE の WCE)
+  SYNCHRONIZE CACHE で (MODE SENSE の WCE)。コマンドは 1 つずつなので、読みを書き出しより先に出す (Linux の
+  mq-deadline と bfq): 眠って待つ書きは、読みが待っているあいだと、読みが終わってから 4 ms はゆずる (前の書きの 1 回の
+  2 倍、0.4 秒まで)。読みのあったばかりの 1 秒は、書きの 1 回を 50 ms ほどの大きさにする
 - 書いてよいディスク (block.rs の aios.disks=): `root` なら root のあるディスクだけで、ほかは読むだけにする (BLKROGET は 1、
   書けば EPERM、読み書きのマウントは EACCES: Linux の読むだけのディスクと同じ。BLKROSET で root が書けるようにできる)。
   NVMe は root=/dev/nvme0n1pN と言われたときだけ起こし、PARTUUID と UUID では探さない (コントローラに触らない)。`all` なら
@@ -315,7 +317,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - 確かめかた: `AIOS_VIRTIO=pci bin/run.sh` (test/vm.py も、test/acpi-boot.sh も) で、ディスク、ネット、乱数、画面、
   キーボード、タブレット、音を virtio-*-pci に。DTB と ACPI の両方で、ext4 のルートと DHCP、ctests まで。NVMe は
   `AIOS_DISK_BUS=nvme` (QEMU の -device nvme。bin/run.sh、test/vm.py、test/acpi-boot.sh) で、DTB と ACPI の両方で
-  ext4 のルートと ctests まで。USB は `AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet'`
+  ext4 のルートと ctests まで。USB のストレージのルートは `AIOS_DISK_BUS=usb AIOS_CMDLINE=root=/dev/sda2` (bin/run.sh と
+  test/vm.py)。USB は `AIOS_QEMU_ARGS='-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet'`
   と modprobe usbhid で、test/evdev.c (装置の一覧と、`evdev read SEC` で QEMU のモニタの sendkey や mouse_move のイベント) が
   手本の Linux (`test/linux-vm.sh rootexec` に同じ LINUX_QEMU_ARGS) と同じ。DTB と ACPI の両方で。`evdev clients` (fd を
   いくつも開いて、書いたイベントをどれも読むか、GRAB、REVOKE、時計、あふれ) も、virtio-keyboard と virtio-tablet

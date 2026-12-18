@@ -125,8 +125,13 @@ vt=device
 [ "${AIOS_VIRTIO:-}" = pci ] && vt=pci
 set -- -netdev "user,id=n0$fwd$net" -device virtio-net-$vt,netdev=n0 -global virtio-mmio.force-legacy=false
 # AIOS_DISK_BUS=nvme: ディスクを virtio-blk ではなく NVMe (PCIe) に (ほんものの UEFI の機械のディスク。kernel/src/nvme.rs)
+# AIOS_DISK_BUS=usb: USB のストレージに (USB メモリで起こした機械のディスク。kernel/src/usbstor.rs)
 blk=virtio-blk-$vt
 [ "${AIOS_DISK_BUS:-}" = nvme ] && blk=nvme,serial=aios
+if [ "${AIOS_DISK_BUS:-}" = usb ]; then
+  blk=usb-storage,bus=xd.0
+  set -- "$@" -device qemu-xhci,id=xd
+fi
 if [ -f "$disk" ]; then
   set -- "$@" \
     -drive file="$disk",if=none,format=raw,id=hd0${AIOS_DISK_OPTS:+,$AIOS_DISK_OPTS} \

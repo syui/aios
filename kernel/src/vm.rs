@@ -1933,8 +1933,10 @@ pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
     freed
 }
 
-/// /proc/sys/vm/drop_caches の 1: shrinker みなに、捨てられるだけ捨ててもらう
+/// /proc/sys/vm/drop_caches の 1: ページキャッシュの表を空けてから (表が持つあいだ、ext4 はそのブロックを捨てられない)、
+/// shrinker みなに、捨てられるだけ捨ててもらう
 pub fn drop_caches() {
+    shrink_cache(usize::MAX);
     shrink_all(usize::MAX);
     let mut c = PRIV.lock();
     let ids: alloc::collections::BTreeSet<(usize, u64)> = c.holes.iter().map(|k| (k.0, k.1)).collect();

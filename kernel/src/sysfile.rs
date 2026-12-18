@@ -208,6 +208,7 @@ fn new_name(p: &vfs::Parent) -> Result<(), i64> {
         return Err(-EEXIST);
     }
     p.name_ok()?;
+    p.dir.ready(vfs::Soon::Create(&p.name, false));
     let exists = p.dir.lookup(&p.name).is_ok();
     if exists {
         return Err(-EEXIST);
@@ -829,6 +830,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
         let r = match &ino {
             Some(i) => {
                 let pos = off as usize + done;
+                i.ready(vfs::Soon::Write(Some(pos), tmp.len()));
                 vfs::fsize_write(i, pos, tmp.len()).and_then(|n| vfs::write_sealed(i, pos, n).and_then(|_| i.write_at(pos, &tmp[..n])))
             }
             None => file::pwrite_dev(&f, off as usize + done, &tmp),
@@ -1356,6 +1358,7 @@ fn create_target(mut p: vfs::Parent, follow: bool, excl: bool) -> Result<Found, 
         }
         p.alive()?;
         p.name_ok()?;
+        p.dir.ready(vfs::Soon::Create(&p.name, false));
         // あるものは、かぶせてあればその上のもの (ファイルの bind マウント: /etc/hosts などを O_CREAT で開いても下に書かない)
         let link = match if excl { p.dir.lookup_fresh(&p.name) } else { p.dir.lookup(&p.name) }.map(vfs::cross) {
             Ok(c) if follow && c.meta().mode & S_IFMT == vfs::S_IFLNK => c.readlink()?,
@@ -1685,6 +1688,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             // O_TRUNC は O_RDONLY でも切りつめる (書く許可は上で確かめた。Linux の do_open と同じ)。大きさが 0 の
             // ままでも時刻はいまに (Linux の handle_truncate は ATTR_MTIME | ATTR_CTIME も渡す)
             if flags & O_TRUNC != 0 {
+                ino.ready(vfs::Soon::Truncate(0));
                 vfs::drop_privs(&ino)?;
                 let before = ino.meta().mtime;
                 ino.truncate(0)?;
@@ -1957,7 +1961,7 @@ pub fn readlinkat(dirfd: i64, pathp: usize, buf: usize, len: usize) -> R {
     } else {
         at_path(dirfd, &path, AT_SYMLINK_NOFOLLOW)?
     };
-    let t = ino.readlink().map_err(|e| if e == -EINVAL { crate::why::not_link(&path) } else { e })?;
+    let t = proc::io_restart(|| ino.readlink()).map_err(|e| if e == -EINVAL { crate::why::not_link(&path) } else { e })?;
     let n = t.len().min(len);
     out(buf, &t.as_bytes()[..n])?;
     Ok(n as i64)
@@ -1980,6 +1984,16 @@ pub fn dents(fd: u64, len: usize) -> Result<Vec<u8>, i64> {
         file::access_perm(&f)?;
     }
     let mut v = Vec::new();
+    // 一覧のブロックを、開いたファイルを借りる前に
+    let first = match &*f.borrow() {
+        o => match &o.kind {
+            Kind::Inode(i, _) if o.offset == 0 && i.page_cacheable() => Some(i.clone()),
+            _ => None,
+        },
+    };
+    if let Some(i) = first {
+        i.ready(vfs::Soon::List);
+    }
     // 答えを待って眠るもの (FUSE の READDIR): 開いたファイルを借りずに
     let own = match &f.borrow().kind {
         Kind::Inode(i, _) if i.sleeps() && i.meta().is_dir() => Some(i.clone()),
@@ -2022,6 +2036,7 @@ pub fn mkdirat(dirfd: i64, pathp: usize, mode: u64) -> R {
         return Err(-EEXIST);
     }
     p.name_ok()?;
+    p.dir.ready(vfs::Soon::Create(&p.name, true));
     if p.dir.lookup(&p.name).is_ok() {
         return Err(-EEXIST);
     }
@@ -2137,6 +2152,7 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
     }
     vfs::check_writable(&p.full)?;
     p.name_ok()?;
+    p.dir.ready(vfs::Soon::Remove(&p.name));
     // unlink の name/: なければ ENOENT、ディレクトリなら EISDIR、ほか (リンクも) は ENOTDIR (Linux の slashes)
     if p.slash && flags & AT_REMOVEDIR == 0 {
         return Err(match p.dir.lookup(&p.name) {
@@ -2276,6 +2292,8 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     vfs::check_writable(&n.full)?;
     o.alive()?;
     o.name_ok()?;
+    o.dir.ready(vfs::Soon::Look(&o.name));
+    n.dir.ready(vfs::Soon::Replace(&n.name));
     let moving = o.dir.lookup(&o.name)?;
     n.alive()?;
     n.name_ok()?;
@@ -2432,6 +2450,7 @@ pub fn ftruncate(fd: u64, len: i64) -> R {
     if !f.borrow().writable() {
         return Err(crate::why::inval());
     }
+    ino.ready(vfs::Soon::Truncate(len as usize));
     // 足すだけのもの (chattr +a) は切りつめられない (Linux の do_ftruncate)。変えられないもの (+i) は下で
     let guard = ino.guard_flags();
     if guard & 0x20 != 0 {
@@ -2548,6 +2567,7 @@ pub fn truncate(pathp: usize, len: i64) -> R {
         _ => return Err(crate::why::inval()),
     }
     vfs::check_writable(&full)?;
+    ino.ready(vfs::Soon::Truncate(len as usize));
     // 変えられないもの (chattr +i) は許可を見る前に、足すだけのもの (+a) は許可のあとで EPERM (Linux の vfs_truncate)
     let guard = ino.guard_flags();
     if guard & 0x10 != 0 {
@@ -2589,6 +2609,7 @@ fn break_deleg(ino: &InodeRef) -> Result<(), i64> {
 
 /// 持ち主か root だけ。グループに入っていなければ setgid は落とす
 fn chmod(ino: &InodeRef, mode: u64) -> R {
+    ino.ready(vfs::Soon::Attr);
     may_setattr(ino)?;
     let c = cred::current();
     let m = ino.meta();
@@ -2752,6 +2773,7 @@ fn chown_ids(uid: u64, gid: u64) -> Result<(Option<u32>, Option<u32>), i64> {
 /// 答えは、知らせる (IN_ATTRIB) ものがあるか: Linux の fsnotify_change は ATTR_UID か ATTR_GID (同じ id にしても) か
 /// ATTR_MODE (setuid と setgid を落とした) だけを知らせる (-1, -1 で何も落とさなければ、時刻 ctime だけで知らせない)
 fn chown(ino: &InodeRef, uid: u64, gid: u64) -> Result<bool, i64> {
+    ino.ready(vfs::Soon::Attr);
     may_setattr(ino)?;
     let c = cred::current();
     let m = ino.meta();
@@ -2965,6 +2987,7 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
         return Err(crate::why::inval());
     }
     vfs::check_writable(&full)?;
+    ino.ready(vfs::Soon::Attr);
     // 変えられないもの (chattr +i) は何も、足すだけのもの (+a) は時刻を決めて変えるのが EPERM (Linux の notify_change)
     let set = t.is_some_and(|t| t.iter().any(|x| x.1 != UTIME_NOW && x.1 != UTIME_OMIT));
     let guard = ino.guard_flags();

@@ -16,6 +16,11 @@
 //              回って待つもの (extfs の読み書きの一部と、起動のとき) が同じディスクを使う。回るものは、眠っている人の
 //              コマンドを終わりまで進めてから、自分のを出す (nvme.rs と同じ)。中身は写さずに (そろっていないメモリだけ、
 //              ディスクごとに持っているページを通して): メモリの足りないときの書き出しも、ページを取らずに進む
+//   順番       読みを書きより先に (Linux の mq-deadline と bfq)。書き出しはたくさんたまっていて待つ人がいないが、読みは
+//              1 つずつ、だれかが待っている: USB メモリへの書き (5 MB/s で、1 MiB に 200 ms) のあいだの読みが、来た順では
+//              いつまでも割りこめなかった。眠って待つ書きは、読みが待っているあいだと、読みが終わってすぐ (READ_IDLE_NS:
+//              同じ人が次の読みを出すまで。bfq の slice_idle) は待つ。ただし、書きの 1 回ぶんの 2 倍 (STARVED_NS まで) 待てば
+//              出す。読みのあったばかりのあいだは、書きの 1 回を WRITE_NS ほどに小さくする (それが読みの待つ長さになる)
 // 転送は xhci.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)、時間切れは Linux の SCSI の 30 秒。
 // モジュール usb_storage (modprobe usb-storage)。/sys の SCSI の木と sdX は
 // sysscsi.rs (slots と stor で読む)。あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
@@ -47,6 +52,14 @@ const TIMEOUT_MS: u64 = 30_000;
 const BOUNCE: usize = 64 << 10;
 /// 写さずに運べるそろい方 (SuperSpeed の bulk のパケット)
 const ALIGN: usize = 1024;
+/// 読みが終わってから、書きが次の読みを待つ長さ (ns。Linux の bfq の slice_idle は 8 ms)
+const READ_IDLE_NS: u64 = 4_000_000;
+/// 書きが読みにゆずって待つ長さの下限と上限 (ns。前の書きの 1 回の 2 倍を、このあいだに)
+const STARVED_NS: (u64, u64) = (10_000_000, 400_000_000);
+/// 読みがあったばかり (BUSY_NS のうち) のときの、書きの 1 回の長さ (ns) の目安と、その大きさの下限 (セクタ)
+const WRITE_NS: u64 = 50_000_000;
+const BUSY_NS: u64 = 1_000_000_000;
+const MIN_SECTORS: usize = 128;
 /// 端点をもどす制御転送の時間切れ (Linux の usb_stor_clear_halt の 3 秒)
 const CTRL_MS: u64 = 3_000;
 
@@ -90,6 +103,12 @@ pub struct Stor {
     bufs: Vec<*mut u8>,
     /// 前の flush のあとに書いたか
     unflushed: bool,
+    /// 順番を待っている読みの数と、終わりの読みが終わったとき (uptime_ns)
+    readers: u32,
+    read_at: u64,
+    /// 前の書きの 1 回の長さ (ns) と、書きの速さ (1 セクタの ns。大きな書きから。0 はまだ)
+    write_cost: u64,
+    sector_ns: u64,
 }
 
 /// コマンドのどこか (Linux の usb_stor_Bulk_transport の順)
@@ -457,15 +476,37 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     } else if data.len() != 1 || len > BOUNCE {
         return Err(-EIO);
     }
-    // ほかの人のコマンドが終わるまで
-    while let Some(end) = stor_mut(k)?.cmd.as_ref().map(|c| c.end) {
-        look();
-        if stor_mut(k)?.cmd.is_some() {
-            wait(end);
+    // ほかの人のコマンドが終わるまで。眠って待つ書きは、読みにもゆずる (頭の「順番」。回って待つものは大きなロックを
+    // 持ったままなので、ゆずっても読む人は来られない)
+    let queued = now_ns();
+    let reader = input && sleep;
+    if reader {
+        stor_mut(k)?.readers += 1;
+    }
+    loop {
+        let s = stor_mut(k)?;
+        if let Some(end) = s.cmd.as_ref().map(|c| c.end) {
+            look();
+            if stor_mut(k)?.cmd.is_some() {
+                wait(end);
+            }
+            continue;
         }
+        if input || !sleep {
+            break;
+        }
+        let (now, starved) = (now_ns(), queued + (2 * s.write_cost).clamp(STARVED_NS.0, STARVED_NS.1));
+        let until = if s.readers > 0 { starved } else { starved.min(s.read_at + READ_IDLE_NS) };
+        if now >= until {
+            break;
+        }
+        crate::proc::sleep_nointr_until_ns(chan(), until);
     }
     let mut out: Option<Result<Done, i64>> = None;
     let s = stor_mut(k)?;
+    if reader {
+        s.readers -= 1;
+    }
     let mut back = None;
     if !straight {
         segs.extend(xhci::segs(&s.bufs[2..], len));
@@ -475,7 +516,8 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
             copy(&s.bufs[2..], data[0].0, len, true);
         }
     }
-    let end = now_ns() + TIMEOUT_MS * 1_000_000;
+    let begun = now_ns();
+    let end = begun + TIMEOUT_MS * 1_000_000;
     s.cnt[0] = s.cnt[0].wrapping_add(1);
     s.cmd = Some(Cmd { phase: Phase::Cbw, id: 0, st: None, end, tag: 0, input, len, moved: 0, segs, back, sensing: false, out: &mut out });
     if let Err(e) = send_cbw(s, cdb) {
@@ -486,6 +528,18 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
         look();
         if let Some(r) = unsafe { core::ptr::read_volatile(&out) } {
             crate::smp::dev_wait(0, t0);
+            if let Ok(s) = stor_mut(k) {
+                let now = now_ns();
+                if input {
+                    s.read_at = now;
+                } else if len > 0 {
+                    s.write_cost = now - begun;
+                    if len >= MIN_SECTORS * SECTOR {
+                        let one = s.write_cost / (len / SECTOR) as u64;
+                        s.sector_ns = if s.sector_ns == 0 { one } else { (3 * s.sector_ns + one) / 4 };
+                    }
+                }
+            }
             if sleep && input {
                 crate::smp::DISK_SLEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             }
@@ -546,9 +600,15 @@ fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool
 
 /// つづいたメモリ (buf, len) を、1 回のコマンドで運べるぶんずつ
 fn rw_buf(k: usize, sector: u64, buf: *mut u8, len: usize, write: bool, sleep: bool) -> Result<(), i64> {
-    let max = if direct(&[(buf, len)]) { stor_mut(k)?.max_sectors * SECTOR } else { BOUNCE };
+    let straight = direct(&[(buf, len)]);
     let mut at = 0;
     while at < len {
+        let s = stor_mut(k)?;
+        let max = match (straight, write) {
+            (false, _) => BOUNCE,
+            (true, true) => write_sectors(s) * SECTOR,
+            (true, false) => s.max_sectors * SECTOR,
+        };
         let n = (len - at).min(max);
         rw(k, sector + (at / SECTOR) as u64, &[(unsafe { buf.add(at) }, n)], write, sleep)?;
         at += n;
@@ -566,13 +626,25 @@ fn write(key: usize, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
     rw_buf(key, sector, buf.as_ptr() as *mut u8, buf.len(), true, sleep)
 }
 
+/// 書きの 1 回のセクタの数: いつもは上限まで。読みがあったばかりなら、WRITE_NS ほどで終わるだけ
+fn write_sectors(s: &Stor) -> usize {
+    if s.sector_ns == 0 || s.readers == 0 && now_ns() > s.read_at + BUSY_NS {
+        return s.max_sectors;
+    }
+    // 64 KiB の倍数に
+    let n = (WRITE_NS / s.sector_ns.max(1)) as usize / MIN_SECTORS * MIN_SECTORS;
+    n.clamp(MIN_SECTORS, s.max_sectors)
+}
+
 /// pages (each バイトずつ) をつづけて書く (ページのキャッシュから、写さずに)
 fn write_pages(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep: bool) -> Result<(), i64> {
-    let s = stor_mut(key)?;
-    s.unflushed = true;
-    let (per, spp) = ((s.max_sectors * SECTOR / each).max(1), (each / SECTOR) as u64);
-    let mut at = sector;
-    for chunk in pages.chunks(per) {
+    stor_mut(key)?.unflushed = true;
+    let spp = (each / SECTOR) as u64;
+    let (mut at, mut rest) = (sector, pages);
+    while !rest.is_empty() {
+        let per = (write_sectors(stor_mut(key)?) * SECTOR / each).max(1);
+        let chunk;
+        (chunk, rest) = rest.split_at(per.min(rest.len()));
         let v: Vec<(*mut u8, usize)> = chunk.iter().map(|&p| (p as *mut u8, each)).collect();
         if direct(&v) {
             rw(key, at, &v, true, sleep)?;
@@ -679,6 +751,10 @@ fn attach(b: u8, d: u8) {
         cmd: None,
         bufs,
         unflushed: false,
+        readers: 0,
+        read_at: 0,
+        write_cost: 0,
+        sector_ns: 0,
     };
     let k = match STORS.get().iter().position(Option::is_none) {
         Some(k) => {

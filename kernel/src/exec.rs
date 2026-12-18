@@ -133,9 +133,9 @@ fn u64_at(b: &[u8], o: usize) -> usize {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) as usize
 }
 
-/// ファイルを読む (ext4 ならページキャッシュを通す: 何度も動かすプログラムのヘッダを読みなおさない)
+/// ファイルを読む (ext4 ならページキャッシュを通す: 何度も動かすプログラムのヘッダを読みなおさない)。ディスクは眠って待つ
 fn read_file(ino: &crate::vfs::InodeRef, off: usize, buf: &mut [u8]) -> Result<usize, i64> {
-    if ino.page_cacheable() { crate::vm::read_cached(ino, off, buf) } else { ino.read_at(off, buf) }
+    crate::file::read_sleepable(ino, off, buf)
 }
 
 /// exec するもの (Linux の linux_binprm の file と filename): 開いたプログラム (本当のパスと inode) と、見せる名前
@@ -260,6 +260,7 @@ fn exec_depth(
 ) -> Result<Image, i64> {
     let cwd = crate::proc::current_cwd();
     let (exe, ino) = (t.exe, t.ino);
+    ino.ready(crate::vfs::Soon::Attr);
     let m = ino.meta();
     let (mut bprm, file) = match bprm {
         Some(b) => {

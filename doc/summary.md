@@ -75,7 +75,7 @@
    - GPT で、ESP（128 MiB、FAT32、`/boot` になる）と root（ext4。`FS=ext2` も）。`SWAP=1G` で swap の区画も
 5. **`bin/run.sh`**: QEMU で起動
    - UEFI のファームウェアがあれば「UEFI → aiboot → カーネル」。なければ ESP から `Image` を取り出してじかに起動
-   - Mac では HVF を自動で使う。`AIOS_SMP`（既定 4）、`AIOS_MEM`（2G）、`AIOS_SSH`（2222）、`AIOS_DISPLAY`、`AIOS_DISK_BUS=nvme`、`AIOS_VIRTIO=pci`、`AIOS_ACPI=on`、`AIOS_MACHINE=raspi3b` など
+   - Mac では HVF を自動で使う。`AIOS_SMP`（既定 4）、`AIOS_MEM`（2G）、`AIOS_SSH`（2222）、`AIOS_DISPLAY`、`AIOS_DISK_BUS=nvme`（か `usb`）、`AIOS_VIRTIO=pci`、`AIOS_ACPI=on`、`AIOS_MACHINE=raspi3b` など
    - いちばん新しいコミットで入った `AIOS_NET=restrict`: 中から外へ出られない VM。開ける口は `AIOS_NET_ALLOW` だけ（モデルの API の口だけ開けて、手を動かす AI を VM の中で試すため、とコミットに書いてある）
 6. **`cargo run`**: カーネルだけ作りなおして `bin/run.sh` で起動（`.cargo/config.toml` の runner）。`kernel/build.rs` が `rootfs/` を initramfs にしてカーネルに埋めこむ
 7. **`bin/mksd.sh`**: Raspberry Pi 用の SD イメージ（`config.txt` と `cmdline.txt` つき）

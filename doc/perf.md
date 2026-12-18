@@ -25,6 +25,9 @@ aios でも Linux でも動く (同じ libc の静的なもの)。1 行 1 つの
   しごと」)、test/append.c と test/trunc.c (書き足し・上書き・切りつめ)
 - test/fsyncstall.c: `fsync` を回すあいだ (`-n` は fsync しない書き手のあいだ) に、別のプロセスの `uname` (大きなロッ
   クを取る) が何 ms 止まるか。おそいディスクのまねは `AIOS_DISK_OPTS=throttling.iops-write=N bin/run.sh`
+- test/readstall.c: キャッシュにない読みと、作る・消す・名前を変えるなどが、書き出しのあいだにどれだけ待つか。待つあ
+  いだの sys (回って待っていないか) も。おそい USB のディスクのまねは `AIOS_DISK_BUS=usb
+  AIOS_DISK_OPTS=throttling.bps-write=N AIOS_CMDLINE=root=/dev/sda2`
 - test/fsyncmany.c: いっしょに fsync するスレッドが、人数ぶん待たされないか (1 人のときと 16 人のときの 1 回の ms)
 
 ### aish の bench
@@ -518,10 +521,23 @@ Linux のように並びを持つ: chan のハッシュごとの眠っている�
 だけ。起こしたものにゆずらせる相手は CPU ごとのいま走らせているもの (ON_CPU) から。のこりの重さは、ほかの CPU を起こす
 IPI (TCG で重い)。
 
-ディスクを待つ眠り (ps の `D`): キャッシュにない ext4 のファイルを読むときは、大きなロックを放して virtio-blk の終わり
-を眠って待つ。その眠りはシグナルで起きない (proc::sleep_nointr。Linux の TASK_UNINTERRUPTIBLE): シグナルで起きると、大
+ディスクを待つ眠り (ps の `D`): キャッシュにない ext4 のファイルを読むときは、大きなロックを放してディスクの終わりを
+眠って待つ。その眠りはシグナルで起きない (proc::sleep_nointr。Linux の TASK_UNINTERRUPTIBLE): シグナルで起きると、大
 きなロックを持ったまま回りつづけ、終わりを受ける割り込みも大きなロックを待つので、機械ごと止まる。シグナルはシステム
 コールから戻るときに受ける。test/vm-check.sh の `disk-read-signal`。
+
+ext4 の操作の中は大きなロックでひとつづきにしてあるので、とちゅうで眠れるのは読むだけの道 (proc::io_sleepable) だけ。
+ほかは、ディスクを待つ前に全部ほどく:
+
+- **たどる・引く** (vfs の walk、resolve、readlink): proc::io_restart の中で動かす。キャッシュにないブロックは読まずに
+  書きとめて (io_want) しくじり、何も持たないところまでもどってから眠って読み、頭からやりなおす
+- **書きかえるもの** (作る、消す、名前を変える、chmod、書く、切りつめる): はじめに Inode::ready で、要るブロック (入る場
+  所、inode とビットマップ、書きかけのブロック) を同じやりかたで読んでおく。許しを見るより前 (見てから眠ると、そのあい
+  だに変わる)。それでもないもの (読んでから使うまでに捨てられた) は、前のように回って待つ
+- **眠って読んだものは捨てない**: 読むあいだにだれかが書いたら (wgen)、やりなおすが、読んだブロックはキャッシュに入れる
+  (Cache::reading: 読むあいだに表から外れたブロックだけ捨てる)。捨てると、書きつづける人がいるあいだ読みが進まない
+- inode 表は、となりの 32 ブロックまでいっしょに読む (Linux の inode_readahead_blks)。新しい inode の入るブロックが、ほか
+  にだれもいなければ、読まずに 0 から (Linux の __ext4_get_inode_loc)
 
 ### futex の待ちの行列
 

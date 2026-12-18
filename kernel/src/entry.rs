@@ -198,9 +198,10 @@ fn system_call(tf: &mut TrapFrame) {
 /// フォルトがディスクから読むなら、先に、眠って待って読んでおく (大きなロックを放して。Linux の filemap_fault が mmap_lock を
 /// 放して待ち、やりなおすのと同じ)。フォルトの中はページ表を変えている途中なので眠れず、読みおわるまで大きなロックを持ったまま
 /// になる: USB メモリの 1 回の読みが 200 ms かかって、そのあいだどの CPU もカーネルに入れず、音が途切れた。
-/// 読めなくても、書かれてやりなおしになっても、あとはフォルトが自分で読む
+/// 読めなくても、書かれてやりなおしになっても (読んだものはキャッシュに入っているので、たいてい次で終わる)、あとは
+/// フォルトが自分で読む
 fn fault_wait(addr: usize) {
-    for _ in 0..4 {
+    for _ in 0..16 {
         let Some((ino, foff)) = proc::current().pt().fault_reads(addr) else { return };
         match proc::io_sleepable(|| ino.page_frame(foff, false)) {
             Ok(Some(p)) => return crate::kalloc::put(p),

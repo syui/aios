@@ -333,7 +333,9 @@ const RUN_MAX: u64 = 2048;
 const RUN_GROUPS: u32 = 8;
 /// ファイルを読むとき、まとめて読むブロックの数 (128 KiB)
 const READ_AHEAD: usize = 32;
-/// noio (RWF_NOWAIT) でキャッシュになかったときの答え
+/// ready が、消す・切りつめるファイルのつづいたところを見る数
+const READY_RUNS: usize = 1024;
+/// noio (RWF_NOWAIT) と io_restart でキャッシュになかったときの答え
 const NOIO_EAGAIN: i64 = 11;
 
 // [lockless]
@@ -647,6 +649,27 @@ impl Cache {
         }
     }
 
+    /// [start, end) を眠って読みはじめる。番号を返す
+    fn read_begin(&mut self, start: u64, end: u64) -> u64 {
+        let id = self.reading.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        self.reading.push(InFlight { id, start, end, stale: false });
+        id
+    }
+
+    /// 読みおわった: 読んだものが、いまもディスクの中身か (表にあるブロックは、そちらのほうが新しい)
+    fn read_end(&mut self, id: u64) -> bool {
+        let Some(k) = self.reading.iter().position(|r| r.id == id) else { return false };
+        !self.reading.swap_remove(k).stale
+    }
+
+    /// [start, end) のブロックを表から外す (か、放した): 読んでいるとちゅうのものは使えない
+    // [lockless]
+    fn unread(&mut self, start: u64, end: u64) {
+        for r in self.reading.iter_mut() {
+            r.stale |= start < r.end && r.start < end;
+        }
+    }
+
     /// 書いていないもの (メタデータもファイルの中身も) でなく、だれも写していない (参照がこの表だけ: ページキャッシュや
     /// mmap の写しが見ているページは、捨てると別のページを読みこんで食いちがう) いちばん古いブロックを 1 つ捨てる。
     /// 捨てられないものは後ろへ回す (また古くなったら見る)。64 こ見て捨てられなければあきらめる (表は上限をこえて
@@ -666,11 +689,30 @@ impl Cache {
                 continue;
             }
             self.map.remove(&x);
+            self.unread(x, x + 1);
             kalloc::put(p);
             self.evictions += 1;
             return true;
         }
         false
+    }
+
+    /// 捨てられるものをみな捨てる (drop_caches: evict_one は、写されているものがつづくとあきらめる)。捨てた数
+    fn evict_all(&mut self) -> usize {
+        let (had, order) = (self.evictions, core::mem::take(&mut self.order));
+        // order には同じブロックが何度も入っていることがある (2 度目は map にもうない)
+        for x in order {
+            let Some(&p) = self.map.get(&x) else { continue };
+            if kalloc::refs(p) > 1 || self.busy(x) {
+                self.order.push_back(x);
+                continue;
+            }
+            self.map.remove(&x);
+            self.unread(x, x + 1);
+            kalloc::put(p);
+            self.evictions += 1;
+        }
+        (self.evictions - had) as usize
     }
 
     /// 入れもの s (memcg.rs の番号) と子孫が charge したブロックで、書いていなくて、だれも写していないものを、古いものから
@@ -691,6 +733,7 @@ impl Cache {
         let mut freed = 0;
         for x in victims {
             if let Some(p) = self.map.remove(&x) {
+                self.unread(x, x + 1);
                 kalloc::put(p);
                 self.evictions += 1;
                 freed += 1;
@@ -753,6 +796,7 @@ impl Cache {
     /// (16 MiB で 6700 万回)。残ったものが覚えている数の 4 倍をこえたら、まとめて作りなおす (ならして 1 つあたり O(1))
     // [lockless]
     fn forget(&mut self, b: u64) {
+        self.unread(b, b + 1);
         let Some(p) = self.map.remove(&b) else { return };
         self.release_page(b, p);
         self.tidy_order();
@@ -776,6 +820,7 @@ impl Cache {
     /// 大きなファイルを消すと、1 つずつでは何度も作りなおした)
     // [lockless]
     fn forget_range(&mut self, start: u64, end: u64) {
+        self.unread(start, end);
         // 範囲のものを木からまとめて抜く (1 つずつ remove して木をたどりなおさない)。いっしょに持っているときは map_edit の
         // 中で (表はロックなしで引かれる)
         let gone: Vec<(u64, *mut u8)> = if shared_here() {
@@ -803,11 +848,22 @@ impl Cache {
     }
 }
 
+/// 眠ってディスクから読んでいるところ: ブロック [start, end)。stale は、読んでいるあいだにその中のブロックが表から外れた
+/// (放した、書いてから捨てた): 読んだものは古いかもしれないので使わない
+struct InFlight {
+    id: u64,
+    start: u64,
+    end: u64,
+    stale: bool,
+}
+
 struct Cache {
     /// ブロックの大きさ (/proc/PID/io の write_bytes と cancelled_write_bytes に足す数)
     bsize: u64,
     map: BTreeMap<u64, *mut u8>,
     order: VecDeque<u64>,
+    /// 眠ってディスクから読んでいるところ (read_begin)
+    reading: Vec<InFlight>,
     /// まだディスクに書いていないメタデータのブロック (ジャーナルを通す)
     dirty: BTreeSet<u64>,
     /// まだディスクに書いていないファイルの中身のブロック (直接書く)
@@ -919,7 +975,7 @@ pub struct ExtFs {
     /// パスの覚えと statc の表: 作るたびに入れると、create が 1 割から 5 割重くなった)
     names: Shared<Names>,
     /// 書く操作 (write_op、消したファイルの片づけ) のたびに増える。ディスクを眠って待った読み (with_block) は、
-    /// 起きたときにこれが変わっていたら、読んだものを捨てて vfs::ERETRY (読みを頭からやりなおす)。
+    /// 起きたときにこれが変わっていたら、読んだものをキャッシュに入れて vfs::ERETRY (読みを頭からやりなおす)。
     /// 眠っているあいだに書かれたら、持っている inode やエクステントの写しはもう古いかもしれない
     wgen: ACell,
     /// いま書く操作の中 (その中の読みは眠らない)
@@ -1409,6 +1465,7 @@ impl ExtFs {
                 bsize: bsize as u64,
                 map: BTreeMap::new(),
                 order: VecDeque::new(),
+                reading: Vec::new(),
                 dirty: BTreeSet::new(),
                 data: BTreeSet::new(),
                 lazy_csum: BTreeMap::new(),
@@ -1493,6 +1550,12 @@ impl ExtFs {
         // 大きなロックなしの作る・消す (fastdir.rs) が使う ext4 (ルートのもの。いまマウントできる ext4 はこれだけ)
         if ROOT_FS.get().is_none() {
             ROOT_FS.set(self.clone());
+            // 読みたいブロックを眠って読む (proc::io_restart)
+            crate::proc::set_io_fetch(|b, n| {
+                let Some(fs) = ExtFs::root_fs() else { return false };
+                let _e = fs_lock();
+                crate::proc::io_sleepable(|| !matches!(fs.read_ahead(b, n as usize), Err(e) if e != -crate::vfs::ERETRY))
+            });
             // 大きなロックなしの作る・消す・開く・stat (fastdir.rs) の相手
             if let Some(fs) = ROOT_FS.get() {
                 crate::fastdir::register(fs);
@@ -1530,6 +1593,9 @@ impl ExtFs {
         }
         let _e = fs_lock();
         let Some(mut c) = self.cache.try_borrow_mut() else { return 0 };
+        if n == usize::MAX {
+            return c.evict_all();
+        }
         let mut freed = 0;
         while freed < n && c.evict_one() {
             freed += 1;
@@ -1613,6 +1679,31 @@ impl ExtFs {
 
     // [lockless]
     fn with_block<T>(&self, b: u64, f: impl FnOnce(&mut [u8]) -> T) -> Result<T, i64> {
+        self.with_block_near(b, 0, f)
+    }
+
+    /// 番号 ino の inode のある、inode 表のブロック b。キャッシュになければ、まわりの使っているところもいっしょに読む
+    /// (Linux の inode_readahead_blks: となりの inode もすぐに要る。ls -l、cp -a、プログラムの起動)
+    // [lockless]
+    fn with_inode_block<T>(&self, b: u64, ino: u32, f: impl FnOnce(&mut [u8]) -> T) -> Result<T, i64> {
+        self.with_block_near(b, ino, f)
+    }
+
+    /// inode 表のブロック b (ino の inode のある) を読むときに、いっしょに読むところ: (はじめ, 数)
+    // [lockless]
+    fn inode_ahead(&self, b: u64, ino: u32) -> (u64, usize) {
+        let g = self.group_of(ino);
+        let (t, per) = (self.inode_table(g), (self.bsize / self.inode_size) as u32);
+        // まだ使われていない残り (itable_unused) は、初期化していないかもしれない
+        let used = if self.csum { self.ipg - self.gd_cnt(g, 0x1c, 0x32).min(self.ipg) } else { self.ipg };
+        let start = t + (b - t) / READ_AHEAD as u64 * READ_AHEAD as u64;
+        let end = (t + used.div_ceil(per) as u64).min(start + READ_AHEAD as u64).max(b + 1);
+        (start, (end - start) as usize)
+    }
+
+    /// with_block の中身。ino が 0 でなければ、その inode のあるブロック (with_inode_block)
+    // [lockless]
+    fn with_block_near<T>(&self, b: u64, ino: u32, f: impl FnOnce(&mut [u8]) -> T) -> Result<T, i64> {
         if shared_here() {
             // いっしょに持っているあいだは表が変わらないので、帳簿のロックなしで引く (なければ読まない: 作る・消すは
             // 読むブロックがみなキャッシュにあることを確かめてから)。中身は、ディレクトリのロックと ALLOC が分ける
@@ -1628,6 +1719,25 @@ impl ExtFs {
             }
             // ディスクを読まない区間 (proc::noio: preadv2 の RWF_NOWAIT): キャッシュになければ EAGAIN
             None if crate::proc::noio_on() => return Err(-NOIO_EAGAIN),
+            // たどりなおせる道 (proc::io_restart): 読みたいところを書きとめて、ほどく
+            None if self.writing.get() == 0 && {
+                let (start, n) = if ino != 0 { self.inode_ahead(b, ino) } else { (b, 1) };
+                // lockless-ok: 大きなロックなしの道は shared_here でもどっている
+                crate::proc::io_want(start, n as u64)
+            } =>
+            {
+                return Err(-NOIO_EAGAIN);
+            }
+            None if ino != 0 => {
+                drop(c);
+                let (start, n) = self.inode_ahead(b, ino);
+                // lockless-ok: 上と同じく、大きなロックなしの道は shared_here でもどっている
+                match self.read_ahead(start, n) {
+                    Err(e) if e == -crate::vfs::ERETRY => return Err(e),
+                    // となりのブロックが読めなくても、b は読めるかもしれない
+                    _ => return self.with_block(b, f),
+                }
+            }
             // 読むだけの道 (proc::io_sleepable) で、書く操作の中でなければ、ディスクを眠って待つ
             None if self.writing.get() == 0 && crate::proc::io_sleep_ok() => {
                 drop(c);
@@ -1662,9 +1772,10 @@ impl ExtFs {
     }
 
     /// with_block の、ディスクを眠って待つ道 (キャッシュになかった)。眠るあいだはキャッシュを借りない。
-    /// 起きたら: 書く操作があった (wgen が変わった) なら捨てて ERETRY、ほかの人が先に入れていればそちらを使う
+    /// 起きたら: 読んだものはキャッシュに入れる (ほかの人が先に入れていれば、そちらを使う)。そのあいだに書く操作があった
+    /// (wgen が変わった) なら、b がまだ読みたかったブロックかわからないので ERETRY: やりなおせば、こんどはキャッシュにある
+    /// (前は捨てていた。だれかが書きつづけているあいだ、読みは何度やっても進まなかった)
     fn with_block_sleep<T>(&self, b: u64, f: impl FnOnce(&mut [u8]) -> T) -> Result<T, i64> {
-        self.cache.borrow_mut().misses += 1;
         let g0 = self.wgen.get();
         let p = match kalloc::alloc_dirty() {
             Some(p) => p,
@@ -1673,32 +1784,44 @@ impl ExtFs {
                 kalloc::alloc_dirty().ok_or(-ENOSPC)?
             }
         };
+        let id = {
+            let mut c = self.cache.borrow_mut();
+            c.misses += 1;
+            c.read_begin(b, b + 1)
+        };
         let buf = unsafe { core::slice::from_raw_parts_mut(p, self.bsize) };
-        if crate::block::read_wait(b * (self.bsize / crate::block::SECTOR) as u64, buf).is_err() {
+        let r = crate::block::read_wait(b * (self.bsize / crate::block::SECTOR) as u64, buf);
+        let mut c = self.cache.borrow_mut();
+        let fresh = c.read_end(id);
+        if r.is_err() {
+            drop(c);
             kalloc::free(p);
             return Err(-EIO);
         }
-        if self.wgen.get() != g0 {
-            kalloc::free(p);
-            return Err(-crate::vfs::ERETRY);
-        }
-        charge_file(p);
-        let mut c = self.cache.borrow_mut();
         let page = match c.map.get(&b) {
             Some(&q) => {
                 kalloc::free(p);
                 q
             }
+            None if !fresh => {
+                drop(c);
+                kalloc::free(p);
+                return Err(-crate::vfs::ERETRY);
+            }
             None => {
                 if cache_full(c.map.len(), self.bsize) {
                     c.evict_one();
                 }
+                charge_file(p);
                 c.map.insert(b, p);
                 c.order.push_back(b);
                 p
             }
         };
         drop(c);
+        if self.wgen.get() != g0 {
+            return Err(-crate::vfs::ERETRY);
+        }
         Ok(f(unsafe { core::slice::from_raw_parts_mut(page, self.bsize) }))
     }
 
@@ -1797,17 +1920,22 @@ impl ExtFs {
         // ディスクから全部読む (0 にしない)
         let mut buf: Vec<u8> = Vec::with_capacity(n * self.bsize);
         unsafe { buf.set_len(n * self.bsize) };
-        // 読むだけの道なら眠って待つ (with_block_sleep と同じ: そのあいだに書かれたら捨ててやりなおす)
-        if self.writing.get() == 0 && crate::proc::io_sleep_ok() {
-            let g0 = self.wgen.get();
-            crate::block::read_wait(b * spb, &mut buf)?;
-            if self.wgen.get() != g0 {
+        // 読むだけの道なら眠って待つ (with_block_sleep と同じ: そのあいだに書かれたら、キャッシュに入れてからやりなおす)
+        let g0 = self.wgen.get();
+        let mut c = if self.writing.get() == 0 && crate::proc::io_sleep_ok() {
+            let id = self.cache.borrow_mut().read_begin(b, b + n as u64);
+            let r = crate::block::read_wait(b * spb, &mut buf);
+            let mut c = self.cache.borrow_mut();
+            let fresh = c.read_end(id);
+            r?;
+            if !fresh {
                 return Err(-crate::vfs::ERETRY);
             }
+            c
         } else {
             crate::block::read(b * spb, &mut buf)?;
-        }
-        let mut c = self.cache.borrow_mut();
+            self.cache.borrow_mut()
+        };
         for k in 0..n {
             let blk = b + k as u64;
             if c.map.contains_key(&blk) {
@@ -1824,7 +1952,8 @@ impl ExtFs {
             c.order.push_back(blk);
             c.readahead += 1;
         }
-        Ok(())
+        drop(c);
+        if self.wgen.get() != g0 { Err(-crate::vfs::ERETRY) } else { Ok(()) }
     }
 
     /// 写したところのフォルトで、ファイルのブロック lb がキャッシュになかった: まわりの READ_AHEAD ブロック (128 KiB。
@@ -2646,6 +2775,7 @@ impl ExtFs {
             // 予約された inode (最初のグループの 1..first_ino) は飛ばす
             let from = if g == 0 { first_ino - 1 } else { 0 };
             let Some(bit) = self.take_in(self.inode_bitmap(g), from, self.ipg, &[])? else { continue };
+            self.fresh_inode_block(g, bit)?;
             return Ok(self.inode_taken(g, bit, dir));
         }
         Err(-ENOSPC)
@@ -2673,6 +2803,192 @@ impl ExtFs {
             }
         }
         None
+    }
+
+    /// グループ g の inode のビット bit のある inode 表のブロックの、ほかの inode がみな空いているか (ビットマップは
+    /// キャッシュにあること)
+    // [lockless]
+    fn lone_inode(&self, g: u32, bit: u32) -> bool {
+        let per = (self.bsize / self.inode_size) as u32;
+        let from = bit / per * per;
+        self.with_block(self.inode_bitmap(g), |d| (from..(from + per).min(self.ipg)).all(|i| i == bit || d[(i / 8) as usize] >> (i % 8) & 1 == 0)).unwrap_or(false)
+    }
+
+    /// 作る inode (グループ g のビット bit) の inode 表のブロックがキャッシュになくて、ほかの inode がみな空いていれば、
+    /// ディスクから読まずに 0 から (Linux の __ext4_get_inode_loc と同じ。たくさん作るとき、16 こに 1 度の読みがなくなる)
+    // [lockless]
+    fn fresh_inode_block(&self, g: u32, bit: u32) -> Result<(), i64> {
+        let b = self.inode_loc(g * self.ipg + bit + 1).0;
+        if !self.cached(b) && self.lone_inode(g, bit) {
+            self.with_block_new(b, |_| ())?;
+        }
+        Ok(())
+    }
+
+    /// alloc_inode が選ぶ (グループ, ビット) を、何も書きかえずに (ready から: ビットマップがなければ読む)。初期化して
+    /// いないグループなら None (読むものはない)
+    fn peek_inode(&self, goal_group: u32) -> Result<Option<(u32, u32)>, i64> {
+        let first_ino = u32_at(&self.sb.borrow(), 84).max(11);
+        for k in 0..self.groups {
+            let g = (goal_group + k) % self.groups;
+            if self.gd_cnt(g, 0xe, 0x2e) == 0 {
+                continue;
+            }
+            if self.gd_flags(g) & BG_INODE_UNINIT != 0 {
+                return Ok(None);
+            }
+            let from = if g == 0 { first_ino - 1 } else { 0 };
+            if let Some(bit) = self.with_block(self.inode_bitmap(g), |d| first_zero(d, from, self.ipg))? {
+                return Ok(Some((g, bit)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// ブロック goal のグループから、ブロックをとるときに見るビットマップを (ready から)
+    fn ready_bitmap(&self, goal: u64) -> Result<(), i64> {
+        let goal = goal.clamp(self.first_data_block, self.blocks_count() - 1);
+        let gg = ((goal - self.first_data_block) / self.bpg as u64) as u32;
+        match (0..self.groups).map(|k| (gg + k) % self.groups).find(|&g| self.gd_cnt(g, 0xc, 0x2c) > 0) {
+            Some(g) if self.gd_flags(g) & BG_BLOCK_UNINIT == 0 => self.with_block(self.block_bitmap(g), |_| ()),
+            _ => Ok(()),
+        }
+    }
+
+    /// ファイルの fb からあとのブロックを返すときに見るビットマップを (ready から)。大きくてばらばらのファイルでも、
+    /// 見るのは READY_RUNS こまで
+    fn ready_free(&self, ino: u32, r: &mut Raw, mut fb: u64) -> Result<(), i64> {
+        if is_fast_symlink(r) || !matches!(r.mode() & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) {
+            return Ok(());
+        }
+        let end = r.size().div_ceil(self.bsize as u64);
+        let mut last = u32::MAX;
+        for _ in 0..READY_RUNS {
+            if fb >= end {
+                break;
+            }
+            let (b, n) = if r.flags() & EXTENTS_FL != 0 { self.ext_run(r, fb)? } else { (self.map(ino, r, fb, false)?, 1) };
+            if b >= self.first_data_block && b < self.blocks_count() {
+                for x in [b, b + n - 1] {
+                    let g = ((x - self.first_data_block) / self.bpg as u64) as u32;
+                    if g != last && g < self.groups && self.gd_flags(g) & BG_BLOCK_UNINIT == 0 {
+                        last = g;
+                        self.with_block(self.block_bitmap(g), |_| ())?;
+                    }
+                }
+            }
+            fb += n.max(1);
+        }
+        Ok(())
+    }
+
+    /// Inode::ready: inode ino にこれから what をするのに読むものを、みな 1 度さわる (proc::io_restart の中で: キャッシュに
+    /// なければほどけて、読んでから頭から)。何も書きかえない。しくじってもよい (するものが、自分でたしかめる)
+    fn ready(&self, ino: u32, what: Soon) -> Result<(), i64> {
+        let mut r = self.read_inode(ino)?;
+        match what {
+            Soon::Attr => Ok(()),
+            Soon::List => {
+                let n = r.size().div_ceil(self.bsize as u64);
+                let mut fb = 0;
+                while fb < n {
+                    let b = self.map(ino, &mut r, fb, false)?;
+                    let mut k = 1;
+                    if b != 0 && !self.cached(b) {
+                        while k < READ_AHEAD as u64 && fb + k < n && self.map(ino, &mut r, fb + k, false) == Ok(b + k) && !self.cached(b + k) {
+                            k += 1;
+                        }
+                        if crate::proc::io_want(b, k) {
+                            return Err(-NOIO_EAGAIN);
+                        }
+                    }
+                    fb += k;
+                }
+                Ok(())
+            }
+            Soon::Look(name) => {
+                if let Some((child, _)) = self.entry_at(ino, &r, name)? {
+                    self.read_inode(child)?;
+                }
+                Ok(())
+            }
+            Soon::Remove(name) => {
+                let Some((child, _)) = self.entry_at(ino, &r, name)? else { return Ok(()) };
+                let mut c = self.read_inode(child)?;
+                let dir = c.mode() & S_IFMT == S_IFDIR;
+                if dir {
+                    self.is_empty_dir(child)?;
+                }
+                if dir || c.links() == 1 {
+                    let g = self.group_of(child);
+                    if self.gd_flags(g) & BG_INODE_UNINIT == 0 {
+                        self.with_block(self.inode_bitmap(g), |_| ())?;
+                    }
+                    let x = Self::xa_block_of(&c);
+                    if x != 0 {
+                        self.with_block(x, |_| ())?;
+                    }
+                    self.ready_free(child, &mut c, 0)?;
+                }
+                Ok(())
+            }
+            Soon::Replace(name) => match self.new_slot(ino, &r, name) {
+                Err(e) if e == -EEXIST => self.ready(ino, Soon::Remove(name)),
+                Ok(None) => self.ready_bitmap(self.file_goal(ino)),
+                s => s.map(|_| ()),
+            },
+            Soon::Create(name, block) => {
+                let slot = match self.new_slot(ino, &r, name) {
+                    Err(e) if e == -EEXIST => return Ok(()),
+                    s => s?,
+                };
+                let g = self.group_of(ino);
+                if let Some((g, bit)) = self.peek_inode(g)? {
+                    let new = g * self.ipg + bit + 1;
+                    let b = self.inode_loc(new).0;
+                    if !self.cached(b) && !self.lone_inode(g, bit) {
+                        self.with_inode_block(b, new, |_| ())?;
+                    }
+                    if block {
+                        self.ready_bitmap(self.file_goal(new))?;
+                    }
+                }
+                if slot.is_none() { self.ready_bitmap(self.file_goal(ino)) } else { Ok(()) }
+            }
+            Soon::Write(off, len) => {
+                let (bs, size) = (self.bsize as u64, r.size());
+                if len == 0 || r.mode() & S_IFMT != S_IFREG || r.flags() & INLINE_DATA_FL != 0 {
+                    return Ok(());
+                }
+                let off = off.map_or(size, |o| o as u64);
+                let end = off + len as u64;
+                // まるごとでなく書きかえるのは、はじめと終わりのブロック。あいだは、あるか (extent の木) だけ
+                for (fb, part) in [(off / bs, off % bs != 0 || end < (off / bs + 1) * bs), ((end - 1) / bs, end % bs != 0)] {
+                    let b = self.map(ino, &mut r, fb, false)?;
+                    if b != 0 && part {
+                        self.with_block(b, |_| ())?;
+                    }
+                    if b == 0 {
+                        let prev = if fb > 0 { self.map(ino, &mut r, fb - 1, false)? } else { 0 };
+                        self.ready_bitmap(if prev != 0 { prev + 1 } else { self.file_goal(ino) })?;
+                    }
+                }
+                Ok(())
+            }
+            Soon::Truncate(len) => {
+                if r.mode() & S_IFMT != S_IFREG || len as u64 >= r.size() {
+                    return Ok(());
+                }
+                let bs = self.bsize;
+                if len % bs != 0 {
+                    let b = self.map(ino, &mut r, (len / bs) as u64, false)?;
+                    if b != 0 {
+                        self.with_block(b, |_| ())?;
+                    }
+                }
+                self.ready_free(ino, &mut r, len.div_ceil(bs) as u64)
+            }
+        }
     }
 
     /// グループ g のビット bit の inode を取った (ビットマップはもう立てた): 数を直して番号を返す
@@ -3429,13 +3745,13 @@ impl ExtFs {
     fn read_inode(&self, ino: u32) -> Result<Raw, i64> {
         let (b, off) = self.inode_loc(ino);
         let isz = self.inode_size;
-        self.with_block(b, |d| Raw(d[off..off + isz].to_vec()))
+        self.with_inode_block(b, ino, |d| Raw(d[off..off + isz].to_vec()))
     }
 
     /// inode の印 (i_flags) だけ (chattr の印を見るたびに inode を写さない)
     fn inode_flags(&self, ino: u32) -> u32 {
         let (b, off) = self.inode_loc(ino);
-        self.with_block(b, |d| u32_at(d, off + 32)).unwrap_or(0)
+        self.with_inode_block(b, ino, |d| u32_at(d, off + 32)).unwrap_or(0)
     }
 
     // [lockless]
@@ -5078,11 +5394,12 @@ impl ExtFs {
                 let _a = ALLOC.take();
                 let (g, bit) = self.pick_inode(self.group_of(dir))?;
                 let ino = g * self.ipg + bit + 1;
-                if !self.cached(self.inode_loc(ino).0) {
+                if !self.cached(self.inode_loc(ino).0) && !self.lone_inode(g, bit) {
                     return None;
                 }
                 // ここから書きかえる (読むブロックはみなキャッシュにあるので、しくじらない)
                 self.fast_write(|| {
+                    self.fresh_inode_block(g, bit).ok()?;
                     self.modify_block(self.inode_bitmap(g), |d| d[(bit / 8) as usize] |= 1 << (bit % 8)).ok()?;
                     Some(self.inode_taken(g, bit, false))
                 })?
@@ -6058,6 +6375,13 @@ impl ExtInode {
 }
 
 impl Inode for ExtInode {
+    fn ready(&self, what: Soon) {
+        crate::proc::io_restart(|| {
+            let _e = fs_lock();
+            let _ = self.fs.ready(self.ino, what);
+        })
+    }
+
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
         let _e = fs_lock();
         let (index, n) = xa_name(name)?;
@@ -6252,6 +6576,7 @@ impl Inode for ExtInode {
         }
         let lb = (foff / PGSIZE) as u64;
         if !alloc {
+            let g0 = self.fs.wgen.get();
             let mut r = self.raw()?;
             if r.mode() & S_IFMT != S_IFREG || r.flags() & INLINE_DATA_FL != 0 {
                 return Err(-ENODEV);
@@ -6262,6 +6587,10 @@ impl Inode for ExtInode {
             }
             if !crate::proc::noio_on() && !self.fs.cached(b) {
                 self.fs.read_around(self.ino, &mut r, lb);
+            }
+            // まわりを読んで眠っているあいだに書かれていたら、b がまだこのファイルのものかわからない
+            if self.fs.wgen.get() != g0 {
+                return Err(-crate::vfs::ERETRY);
             }
             let p = self.fs.frame(b)?;
             let size = r.size() as usize;

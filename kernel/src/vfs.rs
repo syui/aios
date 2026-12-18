@@ -508,6 +508,8 @@ pub trait Inode {
         }
         Ok(())
     }
+    /// これからすること (Soon) が読むブロックを、先にキャッシュへ。眠る (proc::io_restart)。何も変えない
+    fn ready(&self, _what: Soon) {}
     // ---- 呼ぶと眠るもの (FUSE: 答えはサーバーから。fuse.rs) ----
     /// 読み書きで眠る (BKL を持ったまま RefCell を借りない道で: file::read_opt、sysfile::pread)
     fn sleeps(&self) -> bool {
@@ -593,6 +595,28 @@ pub trait Inode {
     fn unmounted(&self) {}
     /// umount2 の MNT_FORCE: 外せるかを見る前に (Linux の umount_begin: FUSE はつながりを切り、答えを待つ人を起こす)
     fn umount_begin(&self) {}
+}
+
+/// これからするもの (Inode::ready)。書きかえる操作の中はひとつづきで、途中では眠れないので、要るブロックは先に、許しを
+/// 見るより前に (見てから眠ると、そのあいだに変わる) 読んでおく
+#[derive(Clone, Copy)]
+pub enum Soon<'a> {
+    /// このディレクトリの中の name を引いて、その inode を書く
+    Look(&'a str),
+    /// name を作る (dir ならディレクトリか、ブロックのいるもの)
+    Create(&'a str, bool),
+    /// name を消す
+    Remove(&'a str),
+    /// name を、もうある inode の名前にする (あれば上書き: rename の行き先)
+    Replace(&'a str),
+    /// 一覧を読む
+    List,
+    /// inode を書く (chmod、chown、時刻)
+    Attr,
+    /// いまの位置 (None なら終わり) から len バイト書く
+    Write(Option<usize>, usize),
+    /// len バイトに切りつめるか、伸ばす
+    Truncate(usize),
 }
 
 /// カーネルの中だけの戻り値: ディスクを眠って待つあいだにファイルシステムが書きかえられたので、読みを
@@ -1437,6 +1461,7 @@ pub fn file_accessed(ino: &InodeRef, path: &str, flags: u32) {
         learn(u64::MAX);
         return;
     }
+    ino.ready(Soon::Attr);
     if ino.set_atime(now).is_ok()
         && cached
         && let Some(u) = relatime_until(&Meta { atime: now, ..m }, now)
@@ -2360,11 +2385,13 @@ fn lookup_by<T>(cwd: &str, path: &str, follow: bool, f: impl Fn(&str, &InodeRef)
 /// path (先頭 / なし、たどったあとのもの: cwd や開いているディレクトリのパス) の inode を、通れるかを見ずに (Linux の cwd
 /// と開いているディレクトリは、上のディレクトリを通れなくても使える)
 fn inode_noperm(path: &str) -> Result<InodeRef, i64> {
-    let mut cur = cross(root());
-    for c in path.split('/').filter(|c| !c.is_empty()) {
-        cur = cross(cur.lookup(c)?);
-    }
-    Ok(cur)
+    crate::proc::io_restart(|| {
+        let mut cur = cross(root());
+        for c in path.split('/').filter(|c| !c.is_empty()) {
+            cur = cross(cur.lookup(c)?);
+        }
+        Ok(cur)
+    })
 }
 
 /// 消したディレクトリの数 (1 から。rmdir と、rename で上書きしたディレクトリ)。getcwd が、cwd をたしかめてから
@@ -3021,9 +3048,22 @@ fn found(r: Resolved) -> Result<(String, InodeRef), i64> {
 
 /// path (start があればそこからの相対、なければルートから) をたどる
 /// t: 答えを覚えてよいか (だめなら ok を false に) と、通ったディレクトリ (lookup の PATHS)、そのうちだれでもは通れないもの
-fn walk(mut start: Option<(InodeRef, String)>, mut path: String, follow: bool, t: &mut Trace) -> Result<(String, InodeRef), i64> {
+/// ディスクは、たどるのをやめて何も持たずに待つ (proc::io_restart)
+fn walk(start: Option<(InodeRef, String)>, path: String, follow: bool, t: &mut Trace) -> Result<(String, InodeRef), i64> {
     // 覚え (PATHS) になかったもの。vfs:lookup との回数の差が、覚えから答えた数
     let _p = crate::debug::span("vfs:walk");
+    let (ok, abs) = (t.ok, t.abs);
+    let had = (t.dirs.len(), t.gates.len(), t.prefixes.len());
+    crate::proc::io_restart(|| {
+        (t.ok, t.abs) = (ok, abs);
+        t.dirs.truncate(had.0);
+        t.gates.truncate(had.1);
+        t.prefixes.truncate(had.2);
+        walk_once(start.clone(), path.clone(), follow, t)
+    })
+}
+
+fn walk_once(mut start: Option<(InodeRef, String)>, mut path: String, follow: bool, t: &mut Trace) -> Result<(String, InodeRef), i64> {
     let cred = crate::cred::current();
     // ルートからリンクをたどらずに来たあいだだけ、途中のディレクトリを t.prefixes に (覚えてよいもの)
     let mut direct = start.is_none();
@@ -3362,6 +3402,10 @@ pub fn lookup_resolve(start: (InodeRef, String), path: &str, follow: bool, resol
 /// lookup_resolve の、O_CREAT と O_EXCL の open (excl): 最後の名前は覚えていても聞きなおす (Inode::lookup_fresh)
 pub fn lookup_resolve_excl(start: (InodeRef, String), path: &str, follow: bool, resolve: u64, creat: bool, excl: bool) -> Result<Resolved, i64> {
     let _p = crate::debug::span("vfs:resolve");
+    crate::proc::io_restart(|| resolve_once(start.clone(), path, follow, resolve, creat, excl))
+}
+
+fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u64, creat: bool, excl: bool) -> Result<Resolved, i64> {
     let beneath = resolve & RESOLVE_BENEATH != 0;
     let in_root = resolve & RESOLVE_IN_ROOT != 0;
     let no_xdev = resolve & RESOLVE_NO_XDEV != 0;

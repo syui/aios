@@ -886,6 +886,8 @@ pub struct Proc {
     pub noio: u32,
     /// 新しく読んだものをキャッシュに残さない区間 (RWF_DONTCACHE)
     pub dontcache: u32,
+    /// io_restart の中か: 中なら、ディスクから読みたいところ (はじめのブロック, 数。まだなければ数が 0)
+    io_want: Option<(u64, u64)>,
     /// 起こされた時刻 (ns、走りだしたら 0)。起こされてから走るまで (/proc/bkl の「起こされてから走るまで」)
     woken_ns: u64,
     /// sched_yield で順番をゆずった (次の pick で後ろに回す。選ばれたら戻す)
@@ -1080,6 +1082,7 @@ impl Proc {
         killable: false,
         flush_sleep: 0,
         noio: 0,
+        io_want: None,
         dontcache: 0,
         woken_ns: 0,
         yielded: false,
@@ -2414,6 +2417,32 @@ pub fn sleep_nointr_until(chan: usize, deadline: u64) -> bool {
     let timed_out = p.wake_at != 0 && crate::timer::ticks() >= p.wake_at;
     p.wake_at = 0;
     !timed_out
+}
+
+/// sleep_nointr_until の、期限が起動からの ns で、tick の境めでなくても起きるもの (USB のストレージの書きが、次の読みを
+/// 何 ms か待つところ)
+pub fn sleep_nointr_until_ns(chan: usize, deadline: u64) {
+    let p = current();
+    p.chan = chan;
+    p.wake_at = deadline.div_ceil(crate::timer::TICK_NS).max(1);
+    p.wake_ns = deadline;
+    p.nointr = true;
+    p.state = State::Sleeping;
+    p.slept_at = crate::timer::ticks();
+    crate::debug::trace_sleep(chan);
+    wq_enter();
+    HR_SLEEPERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let now = crate::timer::uptime_ns();
+    if deadline > now {
+        crate::timer::hr_arm(deadline - now);
+    }
+    sched();
+    wq_exit();
+    HR_SLEEPERS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    let p = current();
+    p.chan = 0;
+    p.nointr = false;
+    (p.wake_at, p.wake_ns) = (0, 0);
 }
 
 /// chan で起こされるか deadline (tick, 0 なら無し) まで眠る。時間切れなら Ok(false)
@@ -4055,6 +4084,59 @@ pub fn flush_sleep_take() -> u32 {
 pub fn flush_sleep_restore(n: u32) {
     if let Some(i) = cur() {
         procs()[i].flush_sleep = n;
+    }
+}
+
+/// ルートのファイルシステムのブロック [b, b + n) をキャッシュに読む、眠る関数 (extfs が置く: fn(u64, u64) -> bool)
+static IO_FETCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_io_fetch(f: fn(u64, u64) -> bool) {
+    IO_FETCH.store(f as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// io_restart がやりなおす回数の上限 (1 回に少なくとも 1 ブロック進む)
+const IO_RESTARTS: usize = 4096;
+
+/// 読むだけの f を、ディスクを待つあいだは何も持たずに: f がキャッシュにないブロックを読もうとしたら、そこでしくじらせて
+/// (io_want。答えは捨てる) 全部ほどいてから、眠って読み、f を頭からやりなおす。f は途中で眠らないので、大きなロックの中で
+/// ひとつづきに動く (Linux はディレクトリのロックを持ったまま眠る)。前はパスをたどるあいだの読みが眠れず、USB メモリの
+/// 書きが終わるのを、大きなロックを持って回って待っていた。呼ぶのは、借りているもの (RefCell、開いたファイル) も、途中まで
+/// 書きかえたものもないところ。f は何度動いても同じもの
+pub fn io_restart<R>(mut f: impl FnMut() -> R) -> R {
+    let fetch = IO_FETCH.load(core::sync::atomic::Ordering::Acquire);
+    if fetch == 0 || cur().is_none_or(|i| procs()[i].io_want.is_some() || procs()[i].noio > 0) {
+        return f();
+    }
+    // SAFETY: set_io_fetch が fn(u64, u64) -> bool だけを置く
+    let fetch: fn(u64, u64) -> bool = unsafe { core::mem::transmute::<usize, fn(u64, u64) -> bool>(fetch) };
+    for _ in 0..IO_RESTARTS {
+        current().io_want = Some((0, 0));
+        let r = f();
+        match current().io_want.take() {
+            Some((b, n)) if n > 0 => {
+                // 読めないところ (EIO) は、f にたずねさせる
+                if !fetch(b, n) {
+                    break;
+                }
+            }
+            _ => return r,
+        }
+    }
+    f()
+}
+
+/// io_restart の中なら、ブロック [b, b + n) を読みたいと書きとめて true: 読まずに EAGAIN でもどること
+pub fn io_want(b: u64, n: u64) -> bool {
+    let Some(i) = cur() else { return false };
+    match &mut procs()[i].io_want {
+        Some(w) => {
+            // はじめの 1 つを (しくじったあとの読みは、やりなおしではたずねないかもしれない)
+            if w.1 == 0 {
+                *w = (b, n);
+            }
+            true
+        }
+        None => false,
     }
 }
 

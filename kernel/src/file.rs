@@ -1365,7 +1365,8 @@ fn read_inode_file(f: &FileRef, ino: &InodeRef, path: &str, dst: &mut [u8]) -> R
 }
 
 /// ページキャッシュを通して読む。キャッシュにないところはディスクを眠って待つ (proc::io_sleepable)。
-/// 眠っているあいだにファイルシステムが書きかえられたら (vfs::ERETRY) 頭から読みなおし、何度もなら眠らずに
+/// 眠っているあいだにファイルシステムが書きかえられたら (vfs::ERETRY) 頭から読みなおす (読んだものはキャッシュに入って
+/// いるので、やりなおすたびに先へ進む)。先読みの大きさの半分ずつしか進まないと見ても終わるはずの回数をこえたら眠らずに
 /// やりなおした数 (/proc/bkl)
 pub static IO_RETRIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1374,7 +1375,11 @@ pub fn read_sleepable(ino: &InodeRef, off: usize, dst: &mut [u8]) -> Result<usiz
     if !ino.page_cacheable() {
         return ino.read_at(off, dst);
     }
-    for _ in 0..8 {
+    // 起動のとき (init の exec) は、まだ眠れるプロセスがない
+    if proc::try_current().is_none() {
+        return crate::vm::read_cached(ino, off, dst);
+    }
+    for _ in 0..16 + (dst.len() >> 16) {
         match proc::io_sleepable(|| crate::vm::read_cached(ino, off, dst)) {
             Err(e) if e == -crate::vfs::ERETRY => {
                 IO_RETRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1413,10 +1418,20 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
                 Kind::Inode(ino, path) if ino.sleeps() => Some((ino.clone(), path.clone())),
                 _ => None,
             };
-            match sleepy {
-                Some((ino, path)) => write_sleepy(f, &ino, &path, src, append),
-                None => f.borrow_mut().write_append(src, append),
+            if let Some((ino, path)) = sleepy {
+                return write_sleepy(f, &ino, &path, src, append);
             }
+            // 書くのに要るブロックを、開いたファイルを借りる前に
+            let ahead = match &*f.borrow() {
+                o => match &o.kind {
+                    Kind::Inode(ino, _) if ino.page_cacheable() => Some((ino.clone(), (!append.unwrap_or(o.flags & O_APPEND != 0)).then_some(o.offset))),
+                    _ => None,
+                },
+            };
+            if let Some((ino, off)) = ahead {
+                ino.ready(vfs::Soon::Write(off, src.len()));
+            }
+            f.borrow_mut().write_append(src, append)
         }
     }
 }

@@ -275,6 +275,7 @@ fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len
             if pos >= max {
                 return Err(-EFBIG);
             }
+            io.ready(vfs::Soon::Write(Some(pos as usize), data.len()));
             let n = vfs::fsize_write(&io, pos as usize, data.len().min((max - pos) as usize))?;
             vfs::write_sealed(&io, pos as usize, n)?;
             vfs::drop_privs(&io)?;
@@ -410,6 +411,7 @@ fn copy_inode_range(src: &InodeRef, pos: i64, dst: &InodeRef, opos: i64, len: us
             break;
         }
         let at = opos as usize + done;
+        dst.ready(vfs::Soon::Write(Some(at), n));
         // 書くときに setuid / setgid を落とす (Linux の file_remove_privs)
         if done == 0 {
             vfs::drop_privs(dst)?;
