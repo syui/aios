@@ -1,5 +1,5 @@
 # main ブランチ (前の unix。unix ブランチはそのときのまま残してある): aios.img を作り、QEMU (UEFI → aiboot → カーネル) で起動を確かめて、
-# リリース latest (タイトル aios) に aios-aarch64.img.zst を置く (前の main の Linux のものはリリース linux)。
+# リリース latest (タイトル aios) に aios-aarch64.img.zst と aios-x86_64.img.zst を置く (前の main の Linux のものはリリース linux)。
 # ノートの 1 行目が版 ( - vVER)。使いかたは bin/run.sh
 #   base, aikernel, aiboot はこのコミットのソースから。ほかのパッケージは ai/repo から
 name: unix
@@ -39,7 +39,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # x86_64 のカーネル (まだリリースには入らない): KVM の上で起こし、C のテストと sysdiff を動かす。
+  # x86_64 のカーネル: KVM の上で起こし、C のテストと sysdiff を動かす。
   # x86_64 のパッケージはまだないので、ルートは busybox と test/*.c (test/x86-vm.py)
   x86:
     name: x86_64
@@ -258,22 +258,19 @@ jobs:
           zstd -q -19 -T0 aios.img -o release/aios-aarch64.img.zst
           ver=$(ls repo/aarch64/rust/aikernel-*.pkg.tar.zst | sed 's|.*/aikernel-||; s|-aarch64.pkg.tar.zst||')
           echo "VER=$ver" >> "$GITHUB_ENV"
+          # x86_64 (UEFI の PC) のイメージ: 同じ組 (base、aikernel、aiboot) を ai/repo のパッケージから (bin/mkusb.py -s)
+          python3 bin/mkusb.py -p "aikernel aiboot" -s 4G aios-x86_64.img > /dev/null
+          zstd -q -19 -T0 aios-x86_64.img -o release/aios-x86_64.img.zst
+          ver=$(ls repo/x86_64/rust/aikernel-*.pkg.tar.zst | sed 's|.*/aikernel-||; s|-x86_64.pkg.tar.zst||')
+          echo "VER_X86=$ver" >> "$GITHUB_ENV"
 
       - name: Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          printf ' - v%s\n\n' "$VER" > notes.md
-          cat >> notes.md <<'NOTES'
-          ```sh
-          # brew install qemu zstd
-          git clone https://git.syui.ai/ai/os aios && cd aios
-          curl -fLO https://github.com/syui/aios/releases/download/latest/aios-aarch64.img.zst
-          ./bin/run.sh
-          ```
-
-          exit: `sudo poweroff`
-          NOTES
+          # 説明は書かず、版だけ。x86_64 は ai/repo のものなので、版がちがえばそれも
+          printf ' - v%s\n' "$VER" > notes.md
+          [ "$VER_X86" = "$VER" ] || printf ' - v%s (x86_64)\n' "$VER_X86" >> notes.md
           # GITHUB_TOKEN は .github/workflows を書きかえられない。main がこのコミットより先にあって、ワークフローの
           # ファイルがちがうと、このコミットに latest の tag を作るのが 403 (Resource not accessible by integration) に
           # なる (古いコミットのやりなおし。2026-11-12 にこれでリリースが消えたままになった)。消す前に気づいて止まる

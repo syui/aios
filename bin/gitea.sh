@@ -151,25 +151,29 @@ case "$1" in
     ;;
   release | mirror)
     api=$host/api/v1/repos/ai/os
-    tag=latest img=aios-aarch64.img.zst
+    tag=latest imgs=aios-aarch64.img.zst
     hdr=
     [ -n "$GITEA_TOKEN" ] && hdr="Authorization: token $GITEA_TOKEN"
     call() { curl -fsS ${hdr:+-H "$hdr"} "$@"; }
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     if [ "$1" = mirror ]; then
-      gh=https://github.com/syui/aios/releases/download/$tag/$img
+      gh=https://github.com/syui/aios/releases/download/$tag
       info=$(curl -fsS https://api.github.com/repos/syui/aios/releases/tags/$tag)
-      ver=$(printf '%s' "$info" | python3 -c 'import json,re,sys; m=re.search(r"^\s*-\s*v(\S+)", json.load(sys.stdin)["body"], re.M); print(m.group(1) if m else "")')
-      [ -n "$ver" ] || { echo "ai/os: no version ( - vVER) in the notes of the GitHub release $tag" >&2; exit 1; }
+      notes=$(printf '%s' "$info" | python3 -c 'import json,re,sys; print("\n".join(re.findall(r"^\s*-\s*v\S.*$", json.load(sys.stdin)["body"].replace("\r", ""), re.M)))')
+      [ -n "$notes" ] || { echo "ai/os: no version ( - vVER) in the notes of the GitHub release $tag" >&2; exit 1; }
       sha=$(printf '%s' "$info" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_commitish"])')
-      curl -fsSL -o "$tmp/$img" "$gh"
-      zstd -t -q "$tmp/$img"
+      imgs=$(printf '%s' "$info" | python3 -c 'import json,re,sys; print(*[a["name"] for a in json.load(sys.stdin)["assets"] if re.fullmatch(r"aios-\w+\.img\.zst", a["name"])])')
+      [ -n "$imgs" ] || { echo "ai/os: no image in the GitHub release $tag" >&2; exit 1; }
+      for img in $imgs; do
+        curl -fsSL -o "$tmp/$img" "$gh/$img"
+        zstd -t -q "$tmp/$img"
+      done
     else
       bin/mkrootfs.sh ${AIOS_RELEASE_REMOTE:+-r} all > "$tmp/rootfs.log" 2>&1 || { tail "$tmp/rootfs.log" >&2; exit 1; }
       SWAP=${AIOS_RELEASE_SWAP:-1G} bin/mkdisk.sh "${AIOS_RELEASE_SIZE:-8G}"
-      zstd -q -19 -T0 -f aios.img -o "$tmp/$img"
-      ver=$(ls repo/aarch64/rust/aikernel-*.pkg.tar.zst | sed 's|.*/aikernel-||; s|-aarch64.pkg.tar.zst||')
+      zstd -q -19 -T0 -f aios.img -o "$tmp/$imgs"
+      notes=" - v$(ls repo/aarch64/rust/aikernel-*.pkg.tar.zst | sed 's|.*/aikernel-||; s|-aarch64.pkg.tar.zst||')"
       sha=$(git rev-parse HEAD)
     fi
     call "$api/git/commits/$sha" > /dev/null 2>&1 || { echo "ai/os: $sha is not in ai/os (push main first: bin/gitea.sh os); the release $tag is left as is" >&2; exit 1; }
@@ -178,14 +182,15 @@ case "$1" in
       [ -n "$old" ] && call -X DELETE "$api/releases/$old" > /dev/null
       call -X DELETE "$api/tags/$t" > /dev/null 2>&1 || true
     done
-    notes=$(printf '%s\n' " - v$ver" '' '```sh' '# brew install qemu zstd' 'git clone https://git.syui.ai/ai/os aios && cd aios' \
-      "curl -fLO $host/ai/os/releases/download/$tag/$img" './bin/run.sh' '```' '' 'exit: `sudo poweroff`')
     body=$(python3 -c 'import json,sys; print(json.dumps({"tag_name": sys.argv[1], "target_commitish": sys.argv[2], "name": "aios", "body": sys.argv[3], "prerelease": False}))' "$tag" "$sha" "$notes")
     id=$(call -X POST -H 'Content-Type: application/json' -d "$body" "$api/releases" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
     [ -n "$id" ] || { echo "ai/os: could not create the release" >&2; exit 1; }
-    call -X POST -F "attachment=@$tmp/$img" "$api/releases/$id/assets?name=$img" > /dev/null
-    echo "ai/os: released $tag ($ver, $(du -h "$tmp/$img" | cut -f1))"
-    echo "  $host/ai/os/releases/download/$tag/$img"
+    echo "ai/os: released $tag"
+    printf '%s\n' "$notes"
+    for img in $imgs; do
+      call -X POST -F "attachment=@$tmp/$img" "$api/releases/$id/assets?name=$img" > /dev/null
+      echo "  $host/ai/os/releases/download/$tag/$img ($(du -h "$tmp/$img" | cut -f1))"
+    done
     ;;
   *)
     usage

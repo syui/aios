@@ -22,7 +22,7 @@
 
 | ブランチ | なにか |
 |---|---|
-| `main` | いまの aios（aarch64、自作カーネル）。リリース `latest` に `aios-aarch64.img.zst` |
+| `main` | いまの aios（aarch64、自作カーネル）。リリース `latest` に `aios-aarch64.img.zst` と `aios-x86_64.img.zst`（UEFI の PC。base、aikernel、aiboot だけ） |
 | `unix` | main になる前の姿をそのまま残したもの（最後は 2026-10-27） |
 | `linux` | 前の main。Arch Linux ベース（x86_64）。`build.zsh` が pacstrap で作り、tarball かディスクイメージに。2024-02-08 から 184 コミット、最後は 2026-12-06 |
 | `claude/determined-carson-zp7sj0` | 作業用。main の 1 つ前のコミットと同じ |
@@ -89,7 +89,7 @@ main に push すると、arm64 の Ubuntu ランナーでこう動くよ。
 3. aish のテスト
 4. 起動のテストを 3 とおり（AAVMF、QEMU の edk2、ACPI だけ）
 5. VM の中で: 短いたしかめ、C のテスト 181 個、sysdiff 800 ケースを Linux の答えとくらべる、`/proc/bkl` に `unlocked` がないこと
-6. `aios-aarch64.img.zst` をリリース `latest` に置く
+6. `aios-aarch64.img.zst` と、`ai/repo` のパッケージから作った `aios-x86_64.img.zst` をリリース `latest` に置く（説明は版だけ）
 
 ### 配る（`bin/publish.sh`、`bin/gitea.sh`）
 
