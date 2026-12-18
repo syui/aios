@@ -281,6 +281,28 @@ static void files(void) {
   CHECK("the link", readlink("/dev/char/195:253", to, sizeof to - 1) == 14 && !strcmp(to, "../nvidia-test") && !stat("/dev/char/195:253", &a) && a.st_rdev == 0xc3fd);
 }
 
+// 仕事のないドライバーのスレッドは、ふつうに眠る (ps の S)。D (ディスク待ち) だと、aios health が 60 秒で「ディスクを長く待っている」と知らせる
+static void idle(void) {
+  int all = 0, d = 0;
+  for (int i = 0; i < 100; i++) {
+    if (i) usleep(100000);
+    all = d = 0;
+    DIR *p = opendir("/proc");
+    for (struct dirent *e; p && (e = readdir(p));) {
+      char path[300], st[512] = "", *end;
+      snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
+      int f = e->d_name[0] >= '0' && e->d_name[0] <= '9' ? open(path, O_RDONLY) : -1;
+      if (f < 0) continue;
+      if (read(f, st, sizeof st - 1) > 0 && strstr(st, "(nvidia") && (end = strrchr(st, ')')) && end[1]) all++, d += end[2] == 'D';
+      close(f);
+    }
+    if (p) closedir(p);
+    if (all && !d) break;
+  }
+  if (d) printf("  %d of %d threads in D\n", d, all);
+  CHECK("idle threads sleep", all >= 9 && !d);
+}
+
 int main(void) {
   setvbuf(stdout, 0, _IONBF, 0);
   // 起動のときのたしかめ (aios.nvidia=test) が進んでから現れる
@@ -307,6 +329,7 @@ int main(void) {
   pins();
   for (int i = 0; access("/dev/char/195:253", F_OK) && i < 1200; i++) usleep(100000);
   files();
+  idle();
   printf(bad ? "nvidia-map: %d FAILED\n" : "nvidia-map: ok\n", bad);
   return bad != 0;
 }

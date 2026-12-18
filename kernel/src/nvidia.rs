@@ -307,7 +307,8 @@ extern "C" fn worker<const Q: usize>() -> ! {
     let q = &QUEUE[Q];
     loop {
         unlocked(|| {
-            wait(&q.waiters, false, || q.added.load(SeqCst) != q.done.load(SeqCst));
+            // 仕事を待つだけなので、ふつうの眠り (ps の S)。D (sleep_nointr) はディスクなどを待つもので、長ければ aios health が知らせる
+            wait(&q.waiters, true, || q.added.load(SeqCst) != q.done.load(SeqCst));
             let job = q.list.lock().pop_front();
             if let Some((f, data)) = job {
                 f(data as *mut c_void);
@@ -1203,6 +1204,13 @@ fn add_nodes(minor: u32, d: &crate::pci::Dev, texts: [String; 3]) {
     crate::procfs::add_driver(&format!("nvidia/gpus/{}/information", d.name()), info);
 }
 
+/// 仕事の終わったスレッドは、ずっと眠る (スレッドを終わらせるものはない)。カーネルのスレッドにシグナルは来ないので、起きない
+fn park() -> ! {
+    loop {
+        let _ = crate::proc::sleep(&raw const GATE as usize);
+    }
+}
+
 extern "C" fn start_thread() -> ! {
     unlocked(|| {
         let bad = text(unsafe { aios_nv_start() });
@@ -1229,9 +1237,7 @@ extern "C" fn start_thread() -> ! {
             }
         }
     });
-    loop {
-        crate::proc::sleep_nointr(&raw const GATE as usize);
-    }
+    park()
 }
 
 // ---- たしかめ (aios.nvidia=test) ----
@@ -1327,9 +1333,7 @@ extern "C" fn test_thread() -> ! {
             test();
         }
     });
-    loop {
-        crate::proc::sleep_nointr(&raw const GATE as usize);
-    }
+    park()
 }
 
 /// 写し: ばらばらのページをつづけて写し、書いたものがふつうの写しでも見えるか。外して、窓を 1 まわりより多く使い、また写せるか
