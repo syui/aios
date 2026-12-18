@@ -1,6 +1,8 @@
 // aibox: コマンドを砂場 (landlock と seccomp) の中で動かす
 //   aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...] [-v] [--] CMD [ARG]...
 //   読む・動かすのはどこでも。書く (作る・消す・名前を変える) のは、いまのディレクトリ、/tmp、/dev と -w の下だけ。
+//   打鍵と音の装置 (/dev/input、/dev/snd)、画面 (/dev/dri/card*、/dev/fb0)、ほかのプログラムの口 (/run/user: aiwm、aiterm、
+//   vim など) は、中から見えない (hide)。-w /dev/snd のように名前を言えば見える
 //   --no-net でネットワークを分ける (NET の namespace: 中には lo だけ。aibox が UP にする。中どうしの 127.0.0.1 の
 //   ほかは、TCP も UDP もどこへもとどかない)。-n PORT でその口だけつなげる (TCP だけ。--no-net がなくても、-n があればそれだけ)。
 //   ホスト名も分ける (UTS の namespace。中で変えても外には見えない)。プロセスの番号も分ける (PID の namespace:
@@ -224,6 +226,10 @@ fn main() {
         eprintln!("aibox: unshare: {}", std::io::Error::last_os_error());
         std::process::exit(1);
     }
+    if let Err(e) = hide(&write) {
+        eprintln!("aibox: {}", e);
+        std::process::exit(1);
+    }
     if private_tmp {
         let r = unsafe { libc::mount(c"tmpfs".as_ptr(), c"/tmp".as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) };
         if r != 0 {
@@ -286,6 +292,22 @@ fn main() {
         std::process::exit(127);
     }
     wait_child(child)
+}
+
+/// 中から見えなくする (自分のマウントの表で、空の tmpfs をかぶせる。中からは seccomp で外せない)。外のキーボードのまねをしたり、
+/// aiwm (仮想キーボード) や vim に頼んだりすると、砂場の外でコマンドが動いてしまうので。あとからつないだキーボードも見えない。
+/// 画面は /dev/null に (/dev/dri の renderD* は、GPU で計算するのに使う)。書くところ (write) がその中にあれば、そのまま
+fn hide(write: &[String]) -> Result<(), String> {
+    let write: Vec<_> = write.iter().filter_map(|w| std::fs::canonicalize(w).ok()).collect();
+    let hidden = |p: &std::path::Path| p.exists() && !write.iter().any(|w| w.starts_with(p));
+    for p in ["/dev/input", "/dev/snd", "/run/user"].map(std::path::Path::new).into_iter().filter(|p| hidden(p)) {
+        mount(Some("tmpfs"), p, Some("tmpfs"), libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV).map_err(|e| format!("hide {}: {}", p.display(), e))?;
+    }
+    let dri = std::fs::read_dir("/dev/dri").into_iter().flatten().flatten().filter(|e| e.file_name().as_encoded_bytes().starts_with(b"card")).map(|e| e.path());
+    for p in dri.chain(["/dev/fb0".into()]).filter(|p| hidden(p)) {
+        mount(Some("/dev/null"), &p, None, libc::MS_BIND).map_err(|e| format!("hide {}: {}", p.display(), e))?;
+    }
+    Ok(())
 }
 
 static CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

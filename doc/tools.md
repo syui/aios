@@ -209,6 +209,10 @@ sudo aios tune kernel.sched_timeslice_ms=10,50 --apply -- 'cargo build --release
 
 - 読む・動かすのはどこでも。書く (作る・消す・名前を変える) のは、いまのディレクトリ、`/tmp`、`/dev` と `-w` の下だけ。
   `-W` は `-w` と同じだが、なければだまって飛ばす (`~/.cargo` のように、入れたら使うもの)
+- 見えないもの: 打鍵と音の装置 (`/dev/input`、`/dev/snd`)、画面 (`/dev/dri/card*`、`/dev/fb0`。GPU の計算に使う `renderD*` は
+  見える)、`/run/user` (aiwm、aiterm、vim などの口)。ここから外の窓に打てると、砂場の外でコマンドが動いてしまう (aiwm は、
+  つないだプログラムの仮想キーボードを本物と同じにあつかう)。要るときは名前を言う: `aibox -w /dev/snd -- aplay x.wav`、
+  窓を出すなら `-w /run/user/1000` (そうすると、外にも打てる)
 - `--no-net` で NET を分ける: 中には lo だけで、中どうしの 127.0.0.1 はつながり、外へは TCP も UDP もとどかない。
   `-n PORT` は NET を分けずに、landlock で TCP をその口だけに
 - UTS、PID、マウントの表はいつも分ける (CMD は中の 1 番で、外のプロセスは見えない)。`--tmp` で /tmp を空の tmpfs に。

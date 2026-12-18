@@ -60,6 +60,14 @@ t aibox-pid eq "$(aibox -- sh -c 'echo $$')" 1
 t aibox-tmp sh -c 'echo x > /tmp/vc-out && aibox --tmp -- sh -c "! test -e /tmp/vc-out"'
 t aibox-root eq "$(aibox --root -- id -u)" 0
 t aibox-quiet-W sh -c '[ -z "$(aibox -W /aibox-nonexistent -- true 2>&1)" ] && [ -n "$(aibox -w /aibox-nonexistent -- true 2>&1)" ]'
+# 打鍵、音、画面の装置と、ほかのプログラムの口 (/run/user) は見えない。-w で名前を言えば見える
+sudo mkdir -p /run/user/$(id -u) && sudo chown $(id -u) /run/user/$(id -u) && touch /run/user/$(id -u)/vc
+t aibox-hide-run sh -c '[ -e /run/user/$(id -u)/vc ] && aibox -- sh -c "! [ -e /run/user/$(id -u) ] && ! mkdir /run/user/x"'
+t aibox-hide-dev sh -c 'for d in /dev/input /dev/snd; do ! [ -d $d ] || [ -z "$(aibox -- find $d -mindepth 1)" ] || exit 1; done'
+t aibox-hide-card sh -c 'for d in /dev/dri/card* /dev/fb0; do ! [ -e $d ] || [ "$(aibox -- stat -c %t:%T $d)" = 1:3 ] || exit 1; done'
+t aibox-hide-named sh -c 'aibox -w /run/user/$(id -u) -- [ -e /run/user/$(id -u)/vc ] && cd /run/user/$(id -u) && aibox -- [ -e vc ]'
+t aibox-hide-outside sh -c 'aibox -- true; [ -e /run/user/$(id -u)/vc ] && [ "$(ls -d /dev/input/* /dev/snd/* /dev/dri/* 2>/dev/null | wc -l)" = "$(sudo ls -d /dev/input/* /dev/snd/* /dev/dri/* 2>/dev/null | wc -l)" ]'
+rm -f /run/user/$(id -u)/vc
 t aibox-no-net sh -c '[ "$(aibox --no-net -- readlink /proc/self/ns/net)" != "$(readlink /proc/self/ns/net)" ]'
 
 # パイプ (大きなロックなしの read/write と、いっぱいのパイプに 4 つで書くとき止まらないこと。くわしくは pipe-check.sh)

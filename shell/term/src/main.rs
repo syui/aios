@@ -145,7 +145,7 @@ fn term(a: &Value) -> Result<Value, String> {
             };
             match hit[..] {
                 [one] => one.to_string(),
-                [] if all.is_empty() => return Err("no aiterm window here: open one with open: NAME".into()),
+                [] if all.is_empty() => return Err("no aiterm window here: open one with open: NAME (in a sandbox, aibox, the windows outside cannot be seen)".into()),
                 // どれかを決めずに打ったら、しくじり。見るだけなら、一覧が答え
                 _ if want.is_empty() && keys.is_empty() && s(a, "wait").is_empty() => return Ok(json!({ "windows": all.iter().map(|w| w.1.json(&w.0)).collect::<Vec<_>>() })),
                 _ => return Err(format!("give window: {}", all.iter().map(|w| format!("{} ({})", w.0, w.1.title)).collect::<Vec<_>>().join(", "))),
