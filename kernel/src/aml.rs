@@ -62,7 +62,13 @@ pub enum Obj {
     },
     /// Buffer か文字の Index の参照 (そのバイトの値)。ACPICA と同じく数としては使えず、DerefOf で読む
     ByteRef(u8),
-    /// わからないもの (値にできない Package の中の名前、中を見ない Field など)
+    /// Package の中の名前 (表を読むときは、相手がまだないかもしれない): 使うときに target で
+    Named {
+        segs: Vec<[u8; 4]>,
+        abs: bool,
+        up: usize,
+    },
+    /// わからないもの (中を見ない Field など)
     Other,
 }
 
@@ -265,11 +271,17 @@ fn data(b: &[u8], i: usize) -> Option<(Obj, usize)> {
             v.resize(sz as usize, 0);
             (Obj::Buf(v), 1 + len)
         }
-        0x12 => {
+        // Package と、VarPackage のうち数が定数のもの (数が式のものは値にしない)
+        op @ (0x12 | 0x13) => {
             let (len, n) = pkglen(b, i + 1)?;
             let end = i + 1 + len;
-            let count = *b.get(i + 1 + n)? as usize;
-            let mut j = i + 2 + n;
+            let (count, m) = match if op == 0x12 { None } else { Some(data(b, i + 1 + n)) } {
+                None => (*b.get(i + 1 + n)? as usize, 1),
+                // 要素は 1 バイトより短くならないので、表の長さより多くはならない
+                Some(Some((Obj::Int(c), m))) => ((c as usize).min(len), m),
+                Some(_) => return Some((Obj::Other, 1 + len)),
+            };
+            let mut j = i + 1 + n + m;
             let mut v = Vec::new();
             while j < end && v.len() < count {
                 match data(b, j) {
@@ -278,9 +290,8 @@ fn data(b: &[u8], i: usize) -> Option<(Obj, usize)> {
                         j += l;
                     }
                     None => {
-                        // 名前への参照など
-                        let (_, _, _, l) = namestr(b, j)?;
-                        v.push(Obj::Other);
+                        let (segs, abs, up, l) = namestr(b, j)?;
+                        v.push(Obj::Named { segs, abs, up });
                         j += l;
                     }
                 }
@@ -289,7 +300,6 @@ fn data(b: &[u8], i: usize) -> Option<(Obj, usize)> {
             v.resize(count.max(v.len()), Obj::Int(0));
             (Obj::Pkg(v), 1 + len)
         }
-        0x13 => (Obj::Other, 1 + pkglen(b, i + 1)?.0),
         0x5b if b.get(i + 1) == Some(&0x30) => (Obj::Int(0), 2),
         _ => return None,
     })
@@ -644,6 +654,15 @@ fn field_of(op: u8, x: usize) -> Option<(usize, usize)> {
 /// 名前 n の下の seg (Linux の acpi_get_handle(n, "_HID"))
 pub fn child(n: usize, seg: &[u8; 4]) -> Option<usize> {
     child_in(&ns().nodes, n, seg)
+}
+
+/// Package の中の名前 o の相手を、名前 scope から探す
+pub fn target(scope: usize, o: &Obj) -> Option<usize> {
+    match o {
+        Obj::Named { segs, abs, up } => lookup(&ns().nodes, scope, segs, *abs, *up),
+        Obj::Ref(n) => Some(*n),
+        _ => None,
+    }
 }
 
 /// 名前 n の AML のパス (\_SB_.PCI0 など。根は \)

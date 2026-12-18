@@ -1,6 +1,6 @@
 // USB のストレージ (Linux の drivers/usb/storage の usb-storage と、drivers/scsi の sd): Bulk-Only Transport
 // (CBW を出し、中身を運び、CSW を受ける) で SCSI のコマンドを送るディスク。
-//   つかむ     xhci.rs が数えた装置の、class 8 (Mass Storage)、subclass 6 (SCSI transparent)、protocol 0x50
+//   つかむ     usb.rs が数えた装置の、class 8 (Mass Storage)、subclass 6 (SCSI transparent)、protocol 0x50
 //              (Bulk-Only) の口 (Linux の usb_stor_probe1: bulk の IN と OUT の端点)。Get Max LUN (しくじれば LUN
 //              は 0 だけ)
 //   数える     SCSI のホスト (hostN: Linux の scsi_host の番号。いちばん小さい空き) と LUN 0 の装置 (H:0:0:0)。
@@ -21,14 +21,14 @@
 //              いつまでも割りこめなかった。眠って待つ書きは、読みが待っているあいだと、読みが終わってすぐ (READ_IDLE_NS:
 //              同じ人が次の読みを出すまで。bfq の slice_idle) は待つ。ただし、書きの 1 回ぶんの 2 倍 (STARVED_NS まで) 待てば
 //              出す。読みのあったばかりのあいだは、書きの 1 回を WRITE_NS ほどに小さくする (それが読みの待つ長さになる)
-// 転送は xhci.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)、時間切れは Linux の SCSI の 30 秒。
+// 転送は usb.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)、時間切れは Linux の SCSI の 30 秒。
 // モジュール usb_storage (modprobe usb-storage)。/sys の SCSI の木と sdX は
 // sysscsi.rs (slots と stor で読む)。あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
 // (Linux の usb_stor_disconnect: ディスクを block.rs の del_disk で外す。開いているあいだはホストと sd の番号を
 // とっておき、みな閉じたら release で空ける)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS
 use crate::block::{self, Gendisk, SECTOR};
 use crate::cell::Bkl;
-use crate::xhci::{self, Seg, Urb};
+use crate::usb::{self, Seg, Urb};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -65,7 +65,7 @@ const CTRL_MS: u64 = 3_000;
 
 /// つかんだ口と、そのディスク
 pub struct Stor {
-    /// バスと装置 (xhci.rs の buses の番号)、口の番号
+    /// バスと装置 (usb.rs の buses の番号)、口の番号
     pub b: u8,
     pub d: u8,
     pub iface: u8,
@@ -160,7 +160,7 @@ fn chan() -> usize {
     &NEXT as *const _ as usize
 }
 
-/// 転送が終わった (xhci.rs から)
+/// 転送が終わった (usb.rs から)
 pub fn done(id: u64, status: i32, actual: usize) {
     match STORS.get().iter_mut().flatten().filter_map(|s| s.cmd.as_mut()).find(|c| c.id == id) {
         Some(c) => c.st = Some((status, actual)),
@@ -188,7 +188,7 @@ pub fn claimed(b: u8, d: u8, ifnum: u8) -> bool {
     slots().any(|(_, s)| (s.b, s.d, s.iface) == (b, d, ifnum))
 }
 
-/// 外した装置 (バス b の d 番目: xhci.rs の disconnect から。Linux の usb_stor_disconnect、scsi_remove_host と
+/// 外した装置 (バス b の d 番目: usb.rs の disconnect から。Linux の usb_stor_disconnect、scsi_remove_host と
 /// sd_remove): ディスクを外し (block.rs の del_disk)、だれも開いていなければ番号も放す
 pub fn remove(b: u8, d: u8) {
     let ks: Vec<usize> = slots().filter(|(_, s)| (s.b, s.d) == (b, d)).map(|(k, _)| k as usize).collect();
@@ -212,7 +212,7 @@ fn release(key: usize) {
 /// モジュール usb_storage を読みこんだか
 static ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// あとからつないだ装置 (xhci.rs の usb-hub が数えたあと。Linux の usb_stor_probe1): mass storage の口ならつかむ
+/// あとからつないだ装置 (usb.rs の usb-hub が数えたあと。Linux の usb_stor_probe1): mass storage の口ならつかむ
 pub fn added(b: u8, d: u8) {
     if ACTIVE.load(Ordering::Relaxed) {
         attach(b, d);
@@ -226,16 +226,16 @@ fn now_ns() -> u64 {
 /// 制御転送を出して、回って終わりを待つ (数えるときと、端点をもどすとき。時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ
 fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize) -> Result<(i32, usize), i64> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    xhci::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, &xhci::segs(pages, len))?;
+    usb::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, &usb::segs(pages, len))?;
     let end = now_ns() + CTRL_MS * 1_000_000;
     loop {
-        xhci::kick();
+        usb::kick();
         if let Some(k) = DONE.get().iter().position(|x| x.0 == id) {
             let (_, st, n) = DONE.get().remove(k);
             return Ok((st, n));
         }
         if now_ns() >= end {
-            xhci::cancel(id);
+            usb::cancel(id);
             DONE.get().retain(|x| x.0 != id);
             return Err(-ETIMEDOUT);
         }
@@ -267,7 +267,7 @@ fn free_pages(v: &[*mut u8]) {
 /// 止まった端点をもどす (Linux の usb_stor_clear_halt: CLEAR_FEATURE (ENDPOINT_HALT) と端点のリセット)
 fn clear_halt(b: u8, d: u8, ep: u8) {
     let _ = control(b, d, [0x02, 1, 0, 0, ep, 0, 0, 0], &[], 0);
-    xhci::reset_ep(b, d, ep);
+    usb::reset_ep(b, d, ep);
 }
 
 fn stor_mut(k: usize) -> Result<&'static mut Stor, i64> {
@@ -281,7 +281,7 @@ fn issue(s: &mut Stor, out: bool, segs: &[Seg], len: usize) -> Result<(), i64> {
     if let Some(c) = s.cmd.as_mut() {
         (c.id, c.st) = (id, None);
     }
-    xhci::submit(s.b, s.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len, zero: false }, segs)
+    usb::submit(s.b, s.d, &Urb { id, done, ep: ep.0, desc: ep.1, setup: None, len, zero: false }, segs)
 }
 
 /// CBW を出す: 'USBC'、tag、長さ、向き、LUN、コマンドの長さとコマンド
@@ -298,7 +298,7 @@ fn send_cbw(s: &mut Stor, cdb: &[u8]) -> Result<(), i64> {
     cbw[12] = if c.input && c.len > 0 { 0x80 } else { 0 };
     cbw[14] = cdb.len() as u8;
     cbw[15..15 + cdb.len()].copy_from_slice(cdb);
-    issue(s, true, &xhci::segs(&[page], 31), 31)
+    issue(s, true, &usb::segs(&[page], 31), 31)
 }
 
 /// CSW を受ける (CBW のページの後ろ半分でなく、はじめから: CBW はもう送った)
@@ -307,11 +307,11 @@ fn recv_csw(s: &mut Stor, again: bool) -> Result<(), i64> {
         c.phase = Phase::Csw(again);
     }
     let page = s.bufs[0];
-    issue(s, false, &xhci::segs(&[page], 13), 13)
+    issue(s, false, &usb::segs(&[page], 13), 13)
 }
 
 /// ディスク k の出ているコマンドを、来ている答えのぶんだけ進める (Linux の usb_stor_Bulk_transport と
-/// usb_stor_invoke_transport)。終わったら答えを出した人に渡し、ディスクを空ける。呼ぶ前に xhci の kick を
+/// usb_stor_invoke_transport)。終わったら答えを出した人に渡し、ディスクを空ける。呼ぶ前に usb.rs の kick を
 fn step(k: usize) {
     let Ok(s) = stor_mut(k) else { return };
     let Some(c) = s.cmd.as_mut() else { return };
@@ -321,7 +321,7 @@ fn step(k: usize) {
         None => {
             // 時間切れ: 転送をとりやめて、装置をもどす
             let id = c.id;
-            xhci::cancel(id);
+            usb::cancel(id);
             recover(b, d, s);
             Err(-ETIMEDOUT)
         }
@@ -337,7 +337,7 @@ fn step(k: usize) {
         && !c.sensing
     {
         (c.sensing, c.input, c.len, c.back) = (true, true, 18, None);
-        c.segs = xhci::segs(&s.bufs[1..2], 18);
+        c.segs = usb::segs(&s.bufs[1..2], 18);
         c.end = now_ns() + TIMEOUT_MS * 1_000_000;
         s.cnt[0] = s.cnt[0].wrapping_add(1);
         if send_cbw(s, &[0x03, 0, 0, 0, 18, 0]).is_ok() {
@@ -458,7 +458,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
         }
     };
     let look = || {
-        xhci::kick();
+        usb::kick();
         step(k);
     };
     let len: usize = data.iter().map(|x| x.1).sum();
@@ -509,7 +509,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     }
     let mut back = None;
     if !straight {
-        segs.extend(xhci::segs(&s.bufs[2..], len));
+        segs.extend(usb::segs(&s.bufs[2..], len));
         if input {
             back = Some(data[0].0);
         } else {
@@ -589,7 +589,8 @@ fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool
     let l = (sector as u32).to_be_bytes();
     let c = (n as u16).to_be_bytes();
     let cdb = [op, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0];
-    match retry(|| scsi_segs(k, &cdb, !write, data, sleep))? {
+    // 途中で外したときも EIO (Linux の filemap_read_folio)
+    match retry(|| scsi_segs(k, &cdb, !write, data, sleep)).map_err(|_| -EIO)? {
         Ok(m) if m == n * SECTOR => Ok(()),
         r => {
             println!("usb-storage: {} of sector {} + {} failed ({:?})", if write { "write" } else { "read" }, sector, n, r);
@@ -718,7 +719,7 @@ pub fn sd_name(mut i: u32) -> String {
 
 /// 口をつかんでディスクを数える (Linux の storage_probe、usb_stor_scan_dwork、scsi_scan_host と sd_probe)
 fn attach(b: u8, d: u8) {
-    let Some(bu) = xhci::buses().get(b as usize) else { return };
+    let Some(bu) = usb::buses().get(b as usize) else { return };
     let Some(u) = bu.devs.get(d as usize).and_then(|u| u.as_ref()) else { return };
     let Some((iface, ep_in, ep_out)) = u.cds.first().and_then(|cd| find_iface(cd)) else { return };
     if claimed(b, d, iface) || crate::usbfs::claimed(b, d, iface) {
@@ -766,7 +767,7 @@ fn attach(b: u8, d: u8) {
             STORS.get().len() - 1
         }
     };
-    println!("scsi host{}: usb-storage {}-{}:1.{}", host, bu.num, u.port, iface);
+    println!("scsi host{}: usb-storage {}-{}:1.{}", host, bu.num, u.devpath(), iface);
     // Get Max LUN (LUN 0 だけを見る。口は上でつかんだので、usb-hub と modprobe の両方からは来ない)
     if let Ok(page) = alloc_pages(PAGE) {
         let _ = control(b, d, [0xa1, 0xfe, 0, 0, iface, 0, 1, 0], &page, 1);
@@ -871,10 +872,10 @@ fn probe(k: usize) -> Result<(), i64> {
     Ok(())
 }
 
-/// モジュール usb_storage: xHCI を起こし (まだなら)、mass storage の口をつかむ。xHCI があれば true (装置がなくても
+/// モジュール usb_storage: USB を起こし (まだなら)、mass storage の口をつかむ。コントローラがあれば true (装置がなくても
 /// ドライバはいる: Linux の usb_register)
 pub fn init() -> bool {
-    if !xhci::init() {
+    if !usb::init() {
         return false;
     }
     crate::file::register_blkdev(SD_MAJOR, |mi, fl| {
@@ -882,7 +883,7 @@ pub fn init() -> bool {
     });
     ACTIVE.store(true, Ordering::Relaxed);
     let mut list = Vec::new();
-    for (b, bu) in xhci::buses().iter().enumerate() {
+    for (b, bu) in usb::buses().iter().enumerate() {
         for (d, u) in bu.devs.iter().enumerate() {
             if u.as_ref().is_some_and(|u| u.port != 0) {
                 list.push((b as u8, d as u8));

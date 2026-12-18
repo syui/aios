@@ -1153,7 +1153,7 @@ fn scan_first(d: Dev, want: Option<&Want>) -> Option<(Part, Option<Part>)> {
     root.map(|r| (r, boot))
 }
 
-/// 足したディスク (USB のストレージ) から root を探す: xHCI を起こし、つながるのを待つ
+/// 足したディスク (USB のストレージ) から root を探す: USB を起こし、つながるのを待つ
 fn added_root(want: &Want) -> Option<(Part, Option<Part>)> {
     const WAIT_MS: u64 = 10_000;
     if !crate::usbstor::init() {
@@ -1172,7 +1172,7 @@ fn added_root(want: &Want) -> Option<(Part, Option<Part>)> {
         if crate::timer::uptime_ns() > end {
             return None;
         }
-        crate::xhci::hub_work();
+        crate::usb::hub_work();
         core::hint::spin_loop();
     }
 }

@@ -47,6 +47,7 @@ mod drm;
 mod syncobj;
 mod virtgpu;
 mod edid;
+mod ehci;
 mod crypto;
 mod dtb;
 mod efi;
@@ -147,6 +148,7 @@ mod virtio_net;
 mod virtio_rng;
 mod vm;
 mod why;
+mod usb;
 mod xhci;
 mod whylog;
 
@@ -366,7 +368,7 @@ pub extern "C" fn kmain() -> ! {
     smp::lock();
     proc::user_init();
     vfs::start_flusher();
-    xhci::start_hub();
+    usb::start_hub();
     // NVIDIA の GPU (AIOS_NVIDIA をつけてビルドしたものだけ)
     #[cfg(aios_nvidia)]
     nvidia::init();

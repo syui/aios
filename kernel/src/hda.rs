@@ -1146,9 +1146,9 @@ fn probe(i: usize) -> Option<Ctl> {
         kalloc::put(rings);
         return None;
     }
-    // Linux は NVIDIA の音に MSI を使わない (AZX_DCAPS_NO_MSI: チップセットの音の古い不具合から)。aios は、INTx のつなぎ先が
-    // わからない機械では MSI で: どちらもないと 10 ms ごとの poll だけになり、ためるものの短いゲームの音が間に合わない
-    c.irq = if d.vendor == 0x10de { crate::pci::intx(i).or_else(|| crate::pci::msi(i)) } else { crate::pci::msi(i).or_else(|| crate::pci::intx(i)) };
+    // Linux は NVIDIA の音に MSI を使わない (AZX_DCAPS_NO_MSI: チップセットの音の古い不具合から)。aios は NVIDIA も MSI を先に
+    // (本物の GPU の音は、これで鳴る)。どちらもないと 10 ms ごとの poll だけになり、ためるものの短いゲームの音が間に合わない
+    c.irq = crate::pci::msi(i).or_else(|| crate::pci::intx(i));
     crate::pci::bind(i, "snd_hda_intel");
     Some(c)
 }

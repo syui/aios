@@ -1,4 +1,4 @@
-// usbfs (Linux の drivers/usb/core/devio.c): xhci.rs が数えた USB の装置ごとの /dev/bus/usb/BBB/DDD (文字デバイス
+// usbfs (Linux の drivers/usb/core/devio.c): usb.rs が数えた USB の装置ごとの /dev/bus/usb/BBB/DDD (文字デバイス
 // 189:N。N は (バス - 1) * 128 + (装置 - 1)、devtmpfs と同じ 0600)。
 // - 読むと装置の descriptor (18 バイト) と、設定の descriptor (wTotalLength まで) のならび (/sys の descriptors と同じ)。
 //   位置は pread でも。lseek は SEEK_SET と SEEK_CUR だけ (Linux の usbdev_lseek)。書くと EINVAL
@@ -9,20 +9,20 @@
 // - 転送 (libusb が装置と話すもの): CONTROL と BULK (割り込みの端点にも) は終わるまで待ち (timeout の ms で終わら
 //   なければ、とりやめて ETIMEDOUT)、SUBMITURB (制御、bulk、割り込み) は出すだけで、REAPURB と REAPURBNDELAY が終わった
 //   順に返す (poll は POLLOUT)。DISCARDURB でとりやめる (status は ENOENT)。口と端点あての要求は、その口をつかむ
-//   (Linux の check_ctrlrecip と checkintf: ドライバのある口は EBUSY)。中身はページに写して xhci.rs の submit へ (ルート
-//   ハブには xhci.rs の root_control がその場で答える)。閉じると出したままの転送をとりやめ、装置を外すと ESHUTDOWN で
+//   (Linux の check_ctrlrecip と checkintf: ドライバのある口は EBUSY)。中身はページに写して usb.rs の submit へ (ルート
+//   ハブには usb.rs の root_control がその場で答える)。閉じると出したままの転送をとりやめ、装置を外すと ESHUTDOWN で
 //   終わる (外したあとも REAPURB で受けとれる)
-// - 端点と口と設定: CLEAR_HALT (装置に CLEAR_FEATURE を送る) と RESETEP は xHCI の端点の data toggle をもどし、
+// - 端点と口と設定: CLEAR_HALT (装置に CLEAR_FEATURE を送る) と RESETEP はコントローラの端点の data toggle をもどし、
 //   SETINTERFACE (alternate 0) は SET_INTERFACE を送って口の端点をもどす。SETCONFIGURATION はどの口にもドライバが
 //   ないときだけ、同じ設定なら SET_CONFIGURATION を送って端点をもどす (Linux の usb_reset_configuration)
 // まだ (EOPNOTSUPP): isochronous の転送、終わりのシグナル (signr と DISCSIGNAL)、alternate 0 のほかの SETINTERFACE、
 // ほかの設定への SETCONFIGURATION、RESET、ドライバを外す IOCTL (DISCONNECT) と DISCONNECT_CLAIM、CLAIM_PORT、stream、
-// suspend のもの、mmap (ENODEV)。装置を外すと (xhci.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、ioctl)、
+// suspend のもの、mmap (ENODEV)。装置を外すと (usb.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、ioctl)、
 // poll は POLLHUP と POLLERR (Linux の usbdev_remove)。256 からの minor (3 つ目のバスから) は /dev のノード (tmpfs の
 // major << 8 | minor) に入らない
 use crate::cell::Bkl;
 use crate::file::{FileOps, Kind};
-use crate::xhci::{Bus, Urb, UsbDev, buses};
+use crate::usb::{Bus, Urb, UsbDev, buses};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -81,7 +81,7 @@ pub fn claimed(b: u8, d: u8, ifnum: u8) -> bool {
     CLAIMS.get().iter().any(|c| (c.0, c.1, c.2) == (b, d, ifnum))
 }
 
-/// /dev/bus/usb のノードと、それを開くもの (xhci.rs が装置を数えおえたら)
+/// /dev/bus/usb のノードと、それを開くもの (usb.rs が装置を数えおえたら)
 pub fn init() {
     for bu in buses() {
         for u in bu.devs.iter().flatten() {
@@ -144,7 +144,7 @@ fn free_pages(pages: &[*mut u8]) {
     }
 }
 
-/// 転送が終わった (xhci.rs から。Linux の usb_hcd_giveback_urb と async_completed: SHORT_NOT_OK なら短いものは
+/// 転送が終わった (usb.rs から。Linux の usb_hcd_giveback_urb と async_completed: SHORT_NOT_OK なら短いものは
 /// EREMOTEIO。poll と待っているものを起こす)
 pub fn done(id: u64, status: i32, actual: usize) {
     let Some(a) = ASYNCS.get().iter_mut().find(|a| a.id == id) else { return };
@@ -300,11 +300,11 @@ impl UsbFile {
                 Some(&p) => unsafe { core::slice::from_raw_parts_mut(p, PAGE) },
                 None => &mut [],
             };
-            match crate::xhci::root_control(self.b, setup, buf) {
+            match crate::usb::root_control(self.b, setup, buf) {
                 Ok(n) => done(u.id, 0, n),
                 Err(e) => done(u.id, e as i32, 0),
             }
-        } else if let Err(e) = crate::xhci::submit(self.b, self.d, &u, &crate::xhci::segs(&pages, len)) {
+        } else if let Err(e) = crate::usb::submit(self.b, self.d, &u, &crate::usb::segs(&pages, len)) {
             ASYNCS.get().retain(|a| a.id != u.id);
             free_pages(&pages);
             return Err(e);
@@ -317,7 +317,7 @@ impl UsbFile {
     fn wait(&self, id: u64, tmo: u32) -> Result<(i32, usize, Vec<*mut u8>), i64> {
         let deadline = if tmo == 0 { 0 } else { crate::timer::ticks() + (tmo as u64 * crate::timer::HZ).div_ceil(1000).max(1) };
         loop {
-            crate::xhci::kick();
+            crate::usb::kick();
             if let Some(k) = ASYNCS.get().iter().position(|a| a.id == id && a.done.is_some()) {
                 let a = ASYNCS.get().remove(k);
                 let (st, n, _) = a.done.unwrap_or_default();
@@ -325,7 +325,7 @@ impl UsbFile {
             }
             let late = deadline != 0 && crate::timer::ticks() >= deadline;
             if late || crate::proc::sleep_killable_until(xfer_chan(), deadline).is_err() {
-                crate::xhci::cancel(id);
+                crate::usb::cancel(id);
                 if let Some(k) = ASYNCS.get().iter().position(|a| a.id == id) {
                     free_pages(&ASYNCS.get().remove(k).pages);
                 }
@@ -359,7 +359,7 @@ impl UsbFile {
     /// actual_length、error_count を書いて、urb の番地を arg へ)。なければ待つ (nodelay なら EAGAIN)。外した装置は ENODEV
     fn reap(&self, arg: usize, nodelay: bool) -> Result<i64, i64> {
         loop {
-            crate::xhci::kick();
+            crate::usb::kick();
             let mine = ASYNCS.get().iter().enumerate().filter(|(_, a)| a.owner == self.id && !a.sync);
             if let Some(k) = mine.filter_map(|(k, a)| Some((a.done?.2, k))).min().map(|(_, k)| k) {
                 let a = ASYNCS.get().remove(k);
@@ -520,7 +520,7 @@ const NOT_YET: [u64; 11] = [
     ioc(0, 35, 0),
 ];
 
-/// Linux の enum usb_device_speed (xHCI の速さの番号から: 1 full、2 low、3 high、4 super、5 super+)
+/// Linux の enum usb_device_speed (usb.rs の速さの番号から: 1 full、2 low、3 high、4 super、5 super+)
 fn speed(u: &UsbDev) -> u32 {
     match u.speed {
         1 => 2,
@@ -585,7 +585,7 @@ impl FileOps for UsbFile {
         CLAIMS.get().retain(|c| c.3 != self.id);
         let ids: Vec<u64> = ASYNCS.get().iter().filter(|a| a.owner == self.id && a.done.is_none()).map(|a| a.id).collect();
         for id in ids {
-            crate::xhci::cancel(id);
+            crate::usb::cancel(id);
         }
         while let Some(k) = ASYNCS.get().iter().position(|a| a.owner == self.id) {
             free_pages(&ASYNCS.get().remove(k).pages);
@@ -638,19 +638,19 @@ impl UsbFile {
                 self.sync(Urb { id: 0, done, ep: ep as u8, desc, setup: None, len: len as usize, zero: false }, input, data, tmo)
             }
             SUBMITURB => self.submiturb(arg),
-            // Linux の proc_clearhalt: 装置に CLEAR_FEATURE (ENDPOINT_HALT) を送り (usb_clear_halt)、xHCI の端点ももどす
+            // Linux の proc_clearhalt: 装置に CLEAR_FEATURE (ENDPOINT_HALT) を送り (usb_clear_halt)、コントローラの端点ももどす
             CLEAR_HALT => {
                 let ep = get_u32(arg)?;
                 self.claim(self.findintfep(ep)?)?;
                 self.request([0x02, 1, 0, 0, ep as u8, 0, 0, 0])?;
-                crate::xhci::reset_ep(self.b, self.d, ep as u8);
+                crate::usb::reset_ep(self.b, self.d, ep as u8);
                 Ok(0)
             }
             // Linux の proc_resetep (usb_reset_endpoint: data toggle をもどす)
             RESETEP => {
                 let ep = get_u32(arg)?;
                 self.claim(self.findintfep(ep)?)?;
-                crate::xhci::reset_ep(self.b, self.d, ep as u8);
+                crate::usb::reset_ep(self.b, self.d, ep as u8);
                 Ok(0)
             }
             // Linux の proc_setintf と usb_set_interface: SET_INTERFACE を送り (alternate が 1 つの口は STALL してもよい)、
@@ -673,7 +673,7 @@ impl UsbFile {
                     _ => {}
                 }
                 let eps: Vec<u8> = walk(cd).filter(|(at, b)| at.0 as u32 == ifnum && b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
-                crate::xhci::close_eps(self.b, self.d, &eps);
+                crate::usb::close_eps(self.b, self.d, &eps);
                 Ok(0)
             }
             // Linux の proc_setconfig: どの口にもドライバがない (usbfs もつかんでいない) ときだけ。同じ設定なら
@@ -687,7 +687,7 @@ impl UsbFile {
                 if cd.len() > 5 && c == cd[5] as i32 {
                     self.request([0x00, 9, c as u8, 0, 0, 0, 0, 0])?;
                     let eps: Vec<u8> = walk(cd).filter(|(_, b)| b[1] == 5 && b.len() >= 7).map(|(_, b)| b[2]).collect();
-                    crate::xhci::close_eps(self.b, self.d, &eps);
+                    crate::usb::close_eps(self.b, self.d, &eps);
                     return Ok(0);
                 }
                 if c != 0 && c != -1 && !u.cds.iter().any(|x| x.len() > 5 && x[5] as i32 == c) {
@@ -698,7 +698,7 @@ impl UsbFile {
             // Linux の proc_unlinkurb: arg は SUBMITURB の urb。まだ終わっていなければとりやめる (status は ENOENT)
             DISCARDURB => {
                 let id = ASYNCS.get().iter().find(|a| a.owner == self.id && !a.sync && a.userurb == arg && a.done.is_none()).map(|a| a.id);
-                crate::xhci::cancel(id.ok_or(-EINVAL)?);
+                crate::usb::cancel(id.ok_or(-EINVAL)?);
                 Ok(0)
             }
             // Linux の proc_getdriver: struct usbdevfs_getdriver { unsigned int interface; char driver[256]; }

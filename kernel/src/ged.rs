@@ -90,9 +90,10 @@ fn button_add(n: usize) {
     println!("ACPI: button: Power Button [{}]", p.rsplit('.').next().unwrap_or(&p));
 }
 
-/// _CRS の Extended Interrupt の記述 (大きい項目 0x89: 長さ、flags (1 ビット目が edge)、数、番号) の割り込みを受ける
-fn ged_add(n: usize) {
-    let Some(Obj::Buf(crs)) = aml::eval_child(n, b"_CRS", &[]) else { return };
+/// _CRS の割り込みの (番号, flags (1 ビットめが edge、2 ビットめが下で来る)): Extended Interrupt の記述 (大きい項目 0x89:
+/// 長さ、flags、数、番号) と、IRQ の記述 (小さい項目 0x22 と 0x23: 番号のビット、flags。flags がなければ上、エッジ)
+pub fn irqs(crs: &[u8]) -> Vec<(u32, u8)> {
+    let mut v = Vec::new();
     let mut i = 0;
     while let Some(&t) = crs.get(i) {
         // 小さい項目 (End Tag で終わり)
@@ -100,22 +101,41 @@ fn ged_add(n: usize) {
             if t >> 3 == 0x0f {
                 break;
             }
-            i += 1 + (t & 7) as usize;
+            let len = (t & 7) as usize;
+            if t >> 3 == 4
+                && let Some(e) = crs.get(i + 1..i + 1 + len)
+                && len >= 2
+            {
+                // flags は 0 ビットめがエッジ、3 ビットめが下
+                let f = e.get(2).map_or(2, |f| (f & 1) << 1 | (f >> 3 & 1) << 2);
+                let m = u16::from_le_bytes([e[0], e[1]]);
+                v.extend((0..16).filter(|k| m & 1 << k != 0).map(|k| (k, f)));
+            }
+            i += 1 + len;
             continue;
         }
         let Some(len) = crs.get(i + 1..i + 3).map(|l| u16::from_le_bytes([l[0], l[1]]) as usize) else { break };
-        if t == 0x89 && len >= 2 {
-            let edge = crs[i + 3] & 2 != 0;
-            for k in 0..crs[i + 4] as usize {
-                let Some(g) = crs.get(i + 5 + 4 * k..i + 9 + 4 * k).map(|g| u32::from_le_bytes([g[0], g[1], g[2], g[3]])) else { break };
-                if edge {
-                    crate::irq::set_edge(crate::irq::from_gsi(g));
-                }
-                GEDS.get().push((g, edge, n));
-                crate::irqact::request(crate::irq::from_gsi(g), ged_irq);
-            }
+        if t == 0x89
+            && len >= 2
+            && let Some(e) = crs.get(i + 3..i + 3 + len)
+        {
+            v.extend(e[2..].chunks_exact(4).take(e[1] as usize).map(|g| (u32::from_le_bytes([g[0], g[1], g[2], g[3]]), e[0] & 6)));
         }
         i += 3 + len;
+    }
+    v
+}
+
+/// _CRS の割り込みを受ける
+fn ged_add(n: usize) {
+    let Some(Obj::Buf(crs)) = aml::eval_child(n, b"_CRS", &[]) else { return };
+    for (g, flags) in irqs(&crs) {
+        let edge = flags & 2 != 0;
+        if edge {
+            crate::irq::set_edge(crate::irq::from_gsi(g));
+        }
+        GEDS.get().push((g, edge, n));
+        crate::irqact::request(crate::irq::from_gsi(g), ged_irq);
     }
 }
 

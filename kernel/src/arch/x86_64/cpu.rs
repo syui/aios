@@ -440,6 +440,9 @@ pub unsafe fn crc32c(crc: u32, data: &[u8]) -> u32 {
     c as u32
 }
 
+/// ACPI の _PIC に渡す、割り込みの受けかた (Linux の acpi_irq_model_id の IOAPIC)
+pub const ACPI_IRQ_MODEL: u64 = 1;
+
 /// PCI: ファームウェアのつけた番地をいつも残すか (残す: Linux の pcibios_resource_survey。画面に使っている GPU の BAR も動かない)
 pub const PCI_KEEP: bool = true;
 

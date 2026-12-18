@@ -523,6 +523,9 @@ pub fn set_edge(id: u32) {
     }
 }
 
+/// 番号 id の線は上で来る (GIC の線はいつも上)
+pub fn set_high(_id: u32) {}
+
 pub fn enable(id: u32) {
     match ctrl() {
         Ctrl::Gic { d, .. } => {

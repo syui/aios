@@ -248,6 +248,13 @@ pub fn set_edge(id: u32) {
     }
 }
 
+/// 番号 id の線は上で来る。有効にする (request) 前に
+pub fn set_high(id: u32) {
+    if let Some(s) = id.checked_sub(GSI_BASE).and_then(|g| SHAPE.get(g as usize)) {
+        s.fetch_and(!LOW, Ordering::Relaxed);
+    }
+}
+
 /// この CPU の APIC ID
 fn apic_id() -> u32 {
     let v = rd(LAPIC_ID);

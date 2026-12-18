@@ -1,5 +1,5 @@
 // USB の HID (Linux の drivers/hid/hid-core.c の report descriptor を読むところと、hid-input.c の evdev へのつなぎかた):
-// xhci.rs が見つけた HID の口 (interface) の report descriptor を読んで、入力の report の中の欄 (field) とその使いかた
+// usb.rs が見つけた HID の口 (interface) の report descriptor を読んで、入力の report の中の欄 (field) とその使いかた
 // (usage) を知り、Linux の hidinput_configure_usage と同じ決まりで evdev のできごと (キー、ボタン、相対と絶対の軸) に
 // あてる。report が来るたびに欄を切り出し、変わったものだけを input.rs へ (Linux の hidinput_hid_event と input の芯の
 // 決まり: キーは変わったときだけ、その前に MSC_SCAN、相対の軸は 0 でないときだけ、絶対の軸は変わったときだけ、ホイールは

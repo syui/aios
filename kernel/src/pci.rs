@@ -4,7 +4,7 @@
 // BAR とブリッジの窓は、DTB なら Linux の pci_bus_size_bridges と pci_bus_assign_resources と同じ並べかたで割り当てて
 // 書き、ACPI はファームウェアのものをそのまま使う。PCIe のリンクの ASPM は、DTB なら両はしにあるもの (L0s、L1) を
 // 入れる (Linux 6.18 からの devicetree の既定)。見つけたものは /sys/bus/pci と /sys/devices/pci0000:00 (sysfs.rs) に。
-// ドライバ (virtio-pci: virtio.rs、NVMe: nvme.rs、xHCI: xhci.rs) がつかむと bind で覚える (/sys の driver のリンクと
+// ドライバ (virtio-pci: virtio.rs、NVMe: nvme.rs、xHCI: xhci.rs、EHCI: ehci.rs) がつかむと bind で覚える (/sys の driver のリンクと
 // /sys/bus/pci/drivers)
 use alloc::format;
 use alloc::string::String;
@@ -87,7 +87,7 @@ static IO_CPU: crate::cell::Once<u64> = crate::cell::Once::new();
 static HOST: crate::cell::Once<Host> = crate::cell::Once::new();
 /// DTB の interrupt-map のそのままのバイト (GIC のセルの数は phandle の先を見てから読む)
 static RAW_IMAP: crate::cell::Once<Vec<u8>> = crate::cell::Once::new();
-/// INTx のつなぎ先: DTB の interrupt-map を読んだもの (子の番地の上のセル、ピン、INTID) か ACPI の _PRT
+/// INTx のつなぎ先: DTB の interrupt-map を読んだもの (子の番地の上のセル、ピン、割り込みの番号) か、ACPI の _PRT (バスごと)
 static IMAP: crate::cell::Once<Vec<(u32, u32, u32)>> = crate::cell::Once::new();
 
 /// DTB で見つけたホストブリッジ (ACPI なら None: pci0000:00 は /sys/devices のすぐ下)
@@ -417,7 +417,11 @@ pub fn init() {
         }
     }
     aspm_init(&out, host().is_some());
-    IMAP.set(if host().is_some() { dt_imap() } else { crate::acpi::pci_prt().into_iter().map(|(slot, pin, gsi)| (slot << 11, pin as u32 + 1, crate::irq::from_gsi(gsi))).collect() });
+    IMAP.set(match root {
+        Some((n, ..)) => acpi_imap(&out, start, n),
+        None if host().is_some() => dt_imap(),
+        None => Vec::new(),
+    });
     ROOT.set(start);
     DEVS.set(out);
 }
@@ -490,8 +494,62 @@ fn dt_imap() -> Vec<(u32, u32, u32)> {
     v
 }
 
-/// i の装置の INTx の GIC の INTID (Linux の pci_assign_irq: ブリッジをこえるたびにピンをまわし (pci_swizzle_interrupt_pin)、
-/// ルートのバスの装置の番地で interrupt-map か _PRT を引く)。ピンがなければ None
+/// ACPI の _PRT をみな読む (Linux の acpi_pci_irq_find_prt_entry): 根のもの (名前 root) と、ブリッジのもの (上のバスの名前の下の、
+/// _ADR が合う Device)。_PRT はメソッドのことが多いので、aml.rs で動かす
+fn acpi_imap(out: &[Dev], bus: u8, root: usize) -> Vec<(u32, u32, u32)> {
+    use crate::aml::{Obj, child, eval_child, nodes};
+    // バスと、その名前 (上のバスのものは先に見つかる)
+    let mut buses: Vec<(u8, usize)> = alloc::vec![(bus, root)];
+    for d in out {
+        let Some((sec, _)) = d.below else { continue };
+        let Some(&(_, up)) = buses.iter().find(|b| b.0 == d.bus) else { continue };
+        let adr = (d.slot as u64) << 16 | d.func as u64;
+        let mut kids = nodes()[up].children.clone().into_iter();
+        if let Some(n) = kids.find(|&c| nodes()[c].dev && matches!(eval_child(c, b"_ADR", &[]), Some(Obj::Int(a)) if a == adr)) {
+            buses.push((sec, n));
+        }
+    }
+    let mut v = Vec::new();
+    for (bus, n) in buses {
+        if child(n, b"_PRT").is_none() {
+            continue;
+        }
+        let Some(Obj::Pkg(p)) = eval_child(n, b"_PRT", &[]) else {
+            println!("pci: cannot evaluate {}._PRT", crate::aml::path(n));
+            continue;
+        };
+        for e in p {
+            // (番地 (上の 16 ビットが装置の番号), ピン 0..3, つなぎ先, 番号)
+            let Obj::Pkg(e) = e else { continue };
+            let [Obj::Int(adr), Obj::Int(pin), src, Obj::Int(at)] = &e[..] else { continue };
+            if let Some(id) = prt_irq(n, src, *at as u32) {
+                v.push(((bus as u32) << 16 | (*adr >> 16 & 0x1f) as u32 * (1 << 11), *pin as u32 + 1, id));
+            }
+        }
+    }
+    v
+}
+
+/// _PRT (名前 n の下) の 1 行のつなぎ先の割り込みの番号: 名前なら割り込みの線の装置 (PNP0C0F) の _CRS の at 番目、0 なら at が
+/// そのまま GSI (Linux の acpi_pci_link_allocate_irq。線の選びなおし (_SRS) はしない)
+fn prt_irq(n: usize, src: &crate::aml::Obj, at: u32) -> Option<u32> {
+    use crate::aml::{Obj, eval_child, target};
+    let Some(link) = target(n, src) else { return matches!(src, Obj::Int(0)).then(|| crate::irq::from_gsi(at)) };
+    let Some(Obj::Buf(crs)) = eval_child(link, b"_CRS", &[]) else { return None };
+    let (gsi, flags) = *crate::ged::irqs(&crs).get(at as usize)?;
+    let id = crate::irq::from_gsi(gsi);
+    if flags & 2 != 0 {
+        crate::irq::set_edge(id);
+    }
+    if flags & 4 == 0 {
+        crate::irq::set_high(id);
+    }
+    Some(id)
+}
+
+/// i の装置の INTx の割り込みの番号 (Linux の pci_assign_irq と acpi_pci_irq_lookup): ブリッジをこえるたびにピンをまわして
+/// (pci_swizzle_interrupt_pin) 上へ。DTB は、ルートのバスの装置の番地で interrupt-map を引く。ACPI は、下のバスから順に _PRT を
+/// 見て、はじめに見つかった行。ピンがなければ None
 pub fn intx(i: usize) -> Option<u32> {
     let out = devs();
     let mut pin = rd8(out[i].cfg, 0x3d) as u32;
@@ -499,17 +557,20 @@ pub fn intx(i: usize) -> Option<u32> {
         return None;
     }
     let mut d = i;
-    while let Some(u) = out[d].up {
+    loop {
+        let up = out[d].up;
+        // _PRT はバスと装置の番号とピンだけを見る
+        let (mhi, mpin) = host().map_or((0xff << 16 | 0x1f << 11, 7), |h| h.imask);
+        if up.is_none() || host().is_none() {
+            let hi = (out[d].bus as u32) << 16 | (out[d].slot as u32) << 11 | (out[d].func as u32) << 8;
+            let e = IMAP.get()?.iter().find(|&&(chi, cpin, _)| chi & mhi == hi & mhi && cpin & mpin == pin & mpin);
+            if let Some(e) = e {
+                return Some(e.2);
+            }
+        }
         pin = (pin - 1 + out[d].slot as u32) % 4 + 1;
-        d = u;
+        d = up?;
     }
-    let hi = (out[d].bus as u32) << 16 | (out[d].slot as u32) << 11 | (out[d].func as u32) << 8;
-    let (mhi, mpin) = match host() {
-        Some(h) => h.imask,
-        // _PRT は装置の番号とピンだけを見る
-        None => (0x1f << 11, 7),
-    };
-    IMAP.get()?.iter().find(|&&(chi, cpin, _)| chi & mhi == hi & mhi && cpin & mpin == pin & mpin).map(|e| e.2)
 }
 
 /// virtio の装置 (Linux の virtio_pci の id の表: 1af4:1000..107f。modern は 0x1040 + 種類、transitional は
@@ -697,9 +758,9 @@ static ENABLED: [core::sync::atomic::AtomicBool; 255] = [const { core::sync::ato
 /// aios にある PCI のドライバ (Linux の pci_register_driver の名前: /sys/bus/pci/drivers/NAME。ドライバは装置が
 /// なくても置く)
 #[cfg(not(aios_nvidia))]
-pub const DRIVERS: [&str; 5] = ["nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
+pub const DRIVERS: [&str; 6] = ["ehci-pci", "nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
 #[cfg(aios_nvidia)]
-pub const DRIVERS: [&str; 6] = ["nvidia", "nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
+pub const DRIVERS: [&str; 7] = ["ehci-pci", "nvidia", "nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
 /// /sys/bus/pci/drivers/NAME のファイル (Linux の driver の bind、unbind、uevent と、PCI の new_id、remove_id。どれも
 /// 書くだけ 0200)
 pub const DRIVER_FILES: [&str; 5] = ["bind", "new_id", "remove_id", "uevent", "unbind"];
@@ -886,8 +947,8 @@ impl Dev {
             "local_cpus" => cpus(false),
             "local_cpulist" => cpus(true),
             // ドライバが決めるまでの既定 (Linux の pci_setup_device: 32 ビット)。aios のドライバ (virtio-pci、NVMe、
-            // xHCI) は Linux と同じく 64 ビットにする (dma_set_mask_and_coherent)
-            "dma_mask_bits" | "consistent_dma_mask_bits" => format!("{}\n", if self.driver().is_some() { 64 } else { 32 }),
+            // xHCI) は Linux と同じく 64 ビットにする (dma_set_mask_and_coherent)。EHCI は 32 ビットのまま (Linux の ehci_init)
+            "dma_mask_bits" | "consistent_dma_mask_bits" => format!("{}\n", if self.driver().is_some_and(|k| DRIVERS[k] != "ehci-pci") { 64 } else { 32 }),
             "driver_override" => "(null)\n".into(),
             "msi_bus" => "1\n".into(),
             "power_state" => "D0\n".into(),

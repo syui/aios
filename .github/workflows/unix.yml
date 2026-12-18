@@ -89,6 +89,10 @@ jobs:
         # root のあるディスクのほかに書かないこと、USB のストレージの root
         run: AIOS_ACCEL=kvm python3 test/x86-disk.py /bin/busybox
 
+      - name: EHCI test
+        # xHCI より前の PC の USB: キーボード、マウス、ストレージ、抜き差し
+        run: AIOS_ACCEL=kvm python3 test/x86-usb.py /bin/busybox
+
       - name: Network test
         # 外からの TCP のつながり: SYN-ACK への答えが遅れる相手、つながりかけのまま、いちどにたくさん
         run: AIOS_ACCEL=kvm python3 test/x86-net.py /bin/busybox

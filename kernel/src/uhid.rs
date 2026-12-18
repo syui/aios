@@ -148,7 +148,7 @@ impl Dev {
         let rd = &b[276..276 + n];
         let ids = [u16at(258), u16at(260), u16at(264), u16at(268)];
         let mut h = Hid { name: text(&b[..128]), phys: text(&b[128..192]), uniq: text(&b[192..256]), id: ids, driver: Driver::None, input: None, open: false };
-        crate::xhci::HID_NUM.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::usb::HID_NUM.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // UHID_START の dev_flags: 番号のある report (FEATURE、OUTPUT、INPUT)
         let flags = crate::usbhid::numbered(rd) as u64;
         if Ps::matches(ids) {

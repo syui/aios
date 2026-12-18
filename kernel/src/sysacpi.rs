@@ -120,6 +120,10 @@ fn int_of(o: Option<Obj>) -> Option<u64> {
 
 /// aml.rs の名前空間を前からたどった順の装置に (Linux の acpi_bus_scan)
 fn build() -> Vec<Dev> {
+    // 割り込みを何で受けるか (Linux の acpi_bus_init_irq): _PRT と、線の装置の答えがかわる
+    if let Some(m) = aml::child(0, b"_PIC") {
+        aml::eval(m, &[Obj::Int(crate::arch::ACPI_IRQ_MODEL)]);
+    }
     let mut out: Vec<Dev> = Vec::new();
     let mut count: Vec<(String, usize)> = Vec::new();
     // 名前空間を前から (子は作った順)。装置でない名前の下は、近い装置の下に
