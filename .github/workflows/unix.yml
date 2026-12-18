@@ -260,7 +260,7 @@ jobs:
           echo "VER=$ver" >> "$GITHUB_ENV"
           # x86_64 (UEFI の PC) のイメージ: 同じ組 (base、aikernel、aiboot) を ai/repo のパッケージから (bin/mkusb.py -s)
           python3 bin/mkusb.py -p "aikernel aiboot" -s 4G aios-x86_64.img > /dev/null
-          if grep -aqF /Users/ aios-x86_64.img; then
+          if LC_ALL=C grep -aqE "/Users/[A-Za-z0-9_-]+/" aios-x86_64.img; then
             # パッケージを作った機械のパスが入っている (2026-12-18 より前のもの)。新しくは出さず、いまのリリースのものを置きなおす
             curl -fsSL -o release/aios-x86_64.img.zst "https://github.com/$GITHUB_REPOSITORY/releases/download/latest/aios-x86_64.img.zst"
           else
