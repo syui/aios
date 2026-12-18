@@ -37,7 +37,7 @@
 //   /sys/devices/pci0000:00/0000:00:00.0/...         ACPI ならここ、DTB はホストブリッジの platform の装置の下
 //                                                    (/sys/devices/platform/4010000000.pcie/pci0000:00)。ブリッジの下は
 //                                                    その中に入れ子。pci_bus/0000:BB と /sys/class/pci_bus も
-// 大きさはセクタ (512 バイト)、stat は /proc/diskstats の 4 列目からの 11 列と同じ
+// 大きさはセクタ (512 バイト)、stat は /proc/diskstats の 4 列目からの 17 列と同じ
 use crate::vfs::*;
 use alloc::format;
 use alloc::rc::Rc;
@@ -144,7 +144,12 @@ fn queue_file(name: &str) -> String {
         return v;
     }
     let l = crate::block::limits(&crate::block::root_disk());
+    let a = crate::block::atomic(crate::block::root_disk().disk);
     match name {
+        "atomic_write_boundary_bytes" => format!("{}\n", a.map_or(0, |a| a.boundary)),
+        "atomic_write_max_bytes" => format!("{}\n", a.map_or(0, |a| a.max)),
+        "atomic_write_unit_max_bytes" => format!("{}\n", a.map_or(0, |a| a.unit_max)),
+        "atomic_write_unit_min_bytes" => format!("{}\n", a.map_or(0, |a| a.unit_min)),
         "dma_alignment" => format!("{}\n", l.dma_align),
         "hw_sector_size" | "logical_block_size" => format!("{}\n", l.logical),
         "max_discard_segments" => format!("{}\n", l.discard_segs.max(1)),
@@ -1130,10 +1135,9 @@ fn part_name(num: u16) -> String {
     crate::block::part_name(&crate::block::Part { start: 0, len: 0, num: num as usize, disk: 0 }).trim_start_matches("/dev/").to_string()
 }
 
-/// /sys/block/*/stat の 11 列 (読んだ回数 まとめた数 セクタ ms 書いた回数 まとめた数 セクタ ms 動いている数 ms 重みつき ms)
+/// /sys/block/*/stat の 17 列 (block.rs の stat_text)
 fn stat(num: usize) -> String {
-    let c = crate::block::io_stats(num);
-    format!("{:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8}\n", c[0], 0, c[1], c[2], c[3], 0, c[4], c[5], 0, c[2] + c[5], c[2] + c[5])
+    crate::block::stat_text(&crate::block::io_stats(num))
 }
 
 impl SysInode {

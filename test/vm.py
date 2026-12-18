@@ -402,6 +402,16 @@ class Serve:
         self.xfer.kill()
 
 
+def add_groups(vm):
+    # 装置のグループ (kernel/src/fs.rs の add_dev_group) のなかったころのイメージなら、/etc/group に足して、ログインしなおす
+    # (getty がまた入れる)。ないと、新しいカーネルでは画面、キーボード、音を開けない
+    for _ in range(4):
+        have = vm.run('id -G', 10).get('out', '').split()
+        if '1000' not in have or {'996', '994', '989', '985'} <= set(have):
+            return
+        vm.run("for g in audio:x:996 input:x:994 render:x:989 video:x:985; do grep -q ^${g%%:*}: /etc/group || echo $g:ai; done | sudo tee -a /etc/group > /dev/null", 20)
+        vm.run('kill -HUP $$', 3)
+
 def add_ca(vm):
     # クラウドのセッションでは、外への https を途中で開けて見るものがあり、aios の知らない CA で署名しなおす
     # (ap -Sy が invalid peer certificate: UnknownIssuer)。ホストの CA の束を中の ca-certificates.crt のうしろに足す
@@ -482,6 +492,7 @@ def serve(www):
     if ok is not None:
         # /etc/aishrc の「cd のあとの ls」(chpwd) は人のため。run の出力にまざらないように外す
         # (aish --mcp で外しているのと同じ)
+        add_groups(vm)
         vm.run('unset -f chpwd 2>/dev/null', 10)
         add_ca(vm)
     srv = socket.socket(socket.AF_UNIX)

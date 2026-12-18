@@ -230,10 +230,10 @@ pub fn add_card(id: &str, driver: &'static str, name: String, longname: String, 
     if n == 0 {
         // 開くもの (Linux の register_chrdev: ALSA の major 116)
         crate::file::register_chrdev(MAJOR, open);
-        crate::fs::add_dev("snd/timer", 0o666, false, MAJOR, MINOR_TIMER);
+        crate::fs::add_dev_group("snd/timer", 0o660, crate::fs::AUDIO, false, MAJOR, MINOR_TIMER);
         crate::timer::every(1, crate::sndmon::tick);
     }
-    crate::fs::add_dev(&format!("snd/controlC{}", n), 0o666, false, MAJOR, n as u32 * 32);
+    crate::fs::add_dev_group(&format!("snd/controlC{}", n), 0o660, crate::fs::AUDIO, false, MAJOR, n as u32 * 32);
     if n == 0 {
         add(0, crate::sndmon::DEV, "Monitor", "What is playing", Box::new(crate::sndmon::Monitor), true);
     }
@@ -257,7 +257,7 @@ fn add(card: usize, dev: u32, id: &str, name: &str, out: Box<dyn Output>, captur
     };
     let at = c.subs.iter().position(|s| s.dev > dev).unwrap_or(c.subs.len());
     let s = Sub { card, dev, minor, id: id.into(), name: name.into(), out, pcm: idle(capture), opens: 0 };
-    crate::fs::add_dev(&s.node(), 0o666, false, MAJOR, minor);
+    crate::fs::add_dev_group(&s.node(), 0o660, crate::fs::AUDIO, false, MAJOR, minor);
     c.subs.insert(at, Box::new(s));
 }
 
@@ -1242,7 +1242,7 @@ impl crate::file::FileOps for SndPcmFile {
         true
     }
     fn stat(&self) -> crate::file::Stat {
-        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o666, (MAJOR as u64) << 8 | self.minor as u64)
+        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o660, (MAJOR as u64) << 8 | self.minor as u64).group(crate::fs::AUDIO)
     }
     fn mount(&self) -> (u64, bool) {
         crate::file::dev_mount(&self.describe())

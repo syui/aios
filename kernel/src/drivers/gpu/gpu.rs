@@ -247,7 +247,7 @@ pub fn init() -> bool {
         return false;
     }
     // /dev/fb0 (Linux の devtmpfs: 装置を見つけたものがノードを置く) と、それを開くもの (Linux の register_chrdev)
-    crate::fs::add_dev("fb0", 0o666, false, 29, 0);
+    crate::fs::add_dev_group("fb0", 0o660, crate::fs::VIDEO, false, 29, 0);
     crate::file::register_chrdev(29, |mi, _| (mi == 0 && get().is_some()).then(|| Ok(crate::file::Kind::Ops(Rc::new(FbFile)))));
     // /dev/dri (virtgpu.rs)。Linux と同じく 3D (virgl) がなくても置く: KMS は同じ、render の口は 2D のきまり (Mesa は virgl を
     // あきらめて llvmpipe に)
@@ -504,7 +504,7 @@ impl crate::file::FileOps for FbFile {
         Some(get().map_or(0, |g| g.size()) as i64)
     }
     fn stat(&self) -> crate::file::Stat {
-        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o666, 29 << 8)
+        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o660, 29 << 8).group(crate::fs::VIDEO)
     }
     fn mount(&self) -> (u64, bool) {
         crate::file::dev_mount(&self.describe())

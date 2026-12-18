@@ -318,7 +318,7 @@ impl crate::file::FileOps for SndTimerFile {
         true
     }
     fn stat(&self) -> crate::file::Stat {
-        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o666, (sound::MAJOR as u64) << 8 | 33)
+        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o660, (sound::MAJOR as u64) << 8 | 33).group(crate::fs::AUDIO)
     }
     fn mount(&self) -> (u64, bool) {
         crate::file::dev_mount(&self.describe())

@@ -18,6 +18,8 @@
 //              Write Zeroes を言えば BLKZEROOUT で Write Zeroes (上限は WZSL、なければ MDTS。どちらも 65536 LBA まで)。
 //              捨てるかたまり (discard_granularity) は NPDG と NPDA (NVM の Identify の NPDGL と NPDAL)。Linux の
 //              nvme_id_table の quirk (DISABLE_WRITE_ZEROES と DEALLOCATE_ZEROES) も同じ表で
+//   atomic     ちぎれずに書ける大きさは NSFEAT の ATOMICS と NAWUPF (と NABSPF)、なければ 1 LBA。RWF_ATOMIC は 1 つの
+//              Write のコマンドで (write_atomic: 分けなければならないものは書かない)
 //
 // まだ: MSI (MSI-X でないもの)、いくつものキュー、FUA、2 つめの namespace と装置、/dev/nvme0 (管理の口)
 use crate::cell::Bkl;
@@ -69,6 +71,8 @@ const ONCS_DSM: u16 = 1 << 2;
 const ONCS_WRITE_ZEROES: u16 = 1 << 3;
 /// Linux の NVME_DSM_MAX_RANGES (DMRL のない装置の範囲の数の上限)
 const DSM_MAX_RANGES: u32 = 256;
+/// Identify Namespace の NSFEAT: NAWUN、NAWUPF、NACWU が namespace のもの
+const NS_FEAT_ATOMICS: u8 = 1 << 1;
 const EINVAL: i64 = 22;
 const EOPNOTSUPP: i64 = 95;
 
@@ -277,6 +281,12 @@ struct Nvme {
     zeroes_max: u32,
     dealloc_zeroes: bool,
     deac: bool,
+    /// 物理ブロック、io_min、io_opt (バイト: Linux の nvme_update_disk_info。物理ブロックは atomic write の大きさまで)
+    physical: u32,
+    io_min: u32,
+    io_opt: u32,
+    /// ちぎれずに書ける大きさ (Linux の nvme_configure_atomic_write の atomic_write_hw_*。NABO があれば None)
+    atomic: Option<crate::block::AtomicHw>,
     /// 前の flush のあとに書いたか (書いていなければ flush は何もしない)
     unflushed: bool,
     irq: Option<u32>,
@@ -503,6 +513,8 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
     let lba_shift = (lbaf >> 16) & 0xff;
     // 捨てるかたまりと、0 にしたところを放せるか (NSFEAT の OPTPERF、NPDG と NPDA (0 から数える)、DLFEAT)
     let (nsfeat, dlfeat, npdg, npda) = (page(24), page(33), le16(68) as u32 + 1, le16(70) as u32 + 1);
+    // ちぎれずに書ける大きさ (NAWUPF、NABO、NABSPF: 0 から数える) と、書くのによい大きさ (NPWG と NOWS)
+    let (nawupf, nabo, nabspf, npwg, nows) = (le16(36) as u32, le16(42), le16(44) as u32, le16(64) as u32, le16(72) as u32);
     // NVM のコマンドの namespace (CNS 5、CSI 0: 1.2 から): NPDGL と NPDAL (大きなかたまり)。しくじれば 0 のまま
     let (mut npdgl, mut npdal) = (0u32, 0u32);
     if vs >= 0x10200 && id(&mut aq, nsid, 5).is_some() {
@@ -551,6 +563,28 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         _ => npda,
     };
     let discard_gran = if discard_max == 0 { 0 } else { g.max(a).checked_mul(bs).unwrap_or(bs) };
+    // ちぎれずに書ける大きさ (Linux の nvme_configure_atomic_write): 境のずれ (NABO) は使わない。NSFEAT の ATOMICS と
+    // NAWUPF があれば (NAWUPF + 1) LBA と、NABSPF の境。なければ 1 LBA (controller の AWUPF は Linux も見ない)
+    let (atomic_bs, atomic) = if nabo != 0 {
+        (bs, None)
+    } else {
+        let (abs, boundary) = if nsfeat & NS_FEAT_ATOMICS != 0 && nawupf != 0 {
+            ((1 + nawupf) * bs, if nabspf != 0 { (nabspf + 1) * bs } else { 0 })
+        } else {
+            (bs, 0)
+        };
+        (abs, Some(crate::block::AtomicHw { max: abs, boundary, unit_min: bs, unit_max: 1 << abs.ilog2() }))
+    };
+    // 物理ブロックは NPWG (OPTPERF のとき)、ただし atomic write の大きさまで (Linux のファイルシステムは物理ブロックを
+    // ちぎれずに書けるものとみる)。io_min は NPWG、io_opt は NOWS。blk_validate_limits のように、2 のべきでない物理
+    // ブロックは使わず (Linux はディスクを使えなくする)、io_min は物理ブロックより小さくせず、io_opt はそれにそろえる
+    let phys_bs = if optperf != 0 { bs * (1 + npwg) } else { bs };
+    let physical = match phys_bs.min(atomic_bs) {
+        p if p.is_power_of_two() => p,
+        _ => bs,
+    };
+    let io_min = phys_bs.max(physical);
+    let io_opt = if optperf != 0 && nows != 0 { bs * (1 + nows) / physical * physical } else { 0 };
     // 0 にする上限 (Linux の nvme_init_non_mdts_limits と nvme_max_write_zeroes_sectors: ふだんは 1 つのコマンドの
     // 大きさ、WZSL があればそれ、LBA の数は 16 ビットまで。DEALLOCATE_ZEROES の装置は deallocate で、上限なし)
     let dealloc_zeroes = quirks & Q_DEALLOCATE_ZEROES != 0 && dsm_ok;
@@ -577,6 +611,10 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         zeroes_max,
         dealloc_zeroes,
         deac: dlfeat & 7 == 1 && dlfeat & 8 != 0,
+        physical,
+        io_min,
+        io_opt,
+        atomic,
         unflushed: false,
         irq,
         busy: false,
@@ -603,6 +641,8 @@ pub fn limits() -> Option<crate::block::Limits> {
     l.virt_boundary = if d.ident.sgl { 0 } else { PAGE as u32 - 1 };
     (l.discard_max, l.discard_gran, l.discard_segs, l.zeroes_max) = (d.discard_max, d.discard_gran, d.discard_segs, d.zeroes_max);
     l.zeroes_unmap = if d.deac { d.zeroes_max } else { 0 };
+    (l.physical, l.io_min, l.io_opt) = (d.physical, d.io_min, d.io_opt);
+    l.atomic = d.atomic;
     Some(l)
 }
 
@@ -831,11 +871,11 @@ fn exec(d: &mut Nvme, c: Cmd, t0: u64, sleep: bool) -> Result<(), u16> {
 }
 
 /// 書き込みのキャッシュをディスクへ (Linux の REQ_PREFLUSH: nvme_setup_flush)。VWC がないか、前の flush から書いていな
-/// ければ何もしない。sleep なら眠って待つ
-pub fn flush(sleep: bool) -> Result<(), i64> {
-    let Some(d) = NVME.get().as_mut() else { return Ok(()) };
+/// ければ何もしない。sleep なら眠って待つ。flush のコマンドを出したら true
+pub fn flush(sleep: bool) -> Result<bool, i64> {
+    let Some(d) = NVME.get().as_mut() else { return Ok(false) };
     if !d.ident.vwc || !d.unflushed {
-        return Ok(());
+        return Ok(false);
     }
     let t0 = crate::timer::uptime_ns();
     while d.busy {
@@ -847,7 +887,7 @@ pub fn flush(sleep: bool) -> Result<(), i64> {
     }
     // 出してから書いたものは、次の flush で
     d.unflushed = false;
-    exec(d, Cmd { cdw0: IO_FLUSH as u32, nsid: d.nsid, ..Default::default() }, t0, sleep).map_err(|st| {
+    exec(d, Cmd { cdw0: IO_FLUSH as u32, nsid: d.nsid, ..Default::default() }, t0, sleep).map(|_| true).map_err(|st| {
         d.unflushed = true;
         println!("nvme: flush failed (status {:#x})", st);
         -EIO
@@ -860,7 +900,7 @@ pub fn flush(sleep: bool) -> Result<(), i64> {
 /// 上限) に分け、分けるところは gran セクタ (discard_granularity) にそろえる。範囲は LBA にそろって namespace の中で
 /// なければ EINVAL。できなければ EOPNOTSUPP、書いてよいディスクでなければ EROFS。sleep なら眠って待つ (ext4 の FITRIM は
 /// 眠らない: 眠るとそのあいだにほかが空きを使いはじめる)
-pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: bool) -> Result<(), i64> {
+pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: bool) -> Result<u64, i64> {
     let Some(d) = NVME.get().as_mut() else { return Err(-EIO) };
     let hw = if zero { d.zeroes_max } else { d.discard_max } as u64;
     if hw == 0 {
@@ -880,7 +920,7 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
         return Err(-EOPNOTSUPP);
     }
     let dsm = !zero || d.dealloc_zeroes;
-    let (mut s, end) = (sector, sector + count);
+    let (mut s, end, mut cmds) = (sector, sector + count, 0);
     while s < end {
         let mut n = (end - s).min(max);
         // 途中で切るなら、切れ目を捨てるかたまりの境に (切りさげて 0 にならなければ)
@@ -914,8 +954,9 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
             -EIO
         })?;
         s += n;
+        cmds += 1;
     }
-    Ok(())
+    Ok(cmds)
 }
 
 pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
@@ -929,6 +970,18 @@ pub fn read_wait(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
 
 pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
     rw_segs(sector, &[(buf.as_ptr() as *mut u8, buf.len())], true, false)
+}
+
+/// ちぎれずに書く (RWF_ATOMIC: block::atomic_write がたしかめたもの)。1 つの Write のコマンドで出す: 2 つに分けなければ
+/// ならないもの (4 バイトにそろわないメモリか、1 つのコマンドのページより多い) は書かずに EINVAL。NVMe に atomic の
+/// コマンドはなく、NAWUPF の大きさまでの 1 つの Write が電源が落ちてもちぎれない (Linux の nvme_valid_atomic_write)
+pub fn write_atomic(sector: u64, buf: &[u8]) -> Result<(), i64> {
+    let max_pages = disk().max_pages;
+    let (va, n) = (buf.as_ptr() as usize, buf.len());
+    if n == 0 || va % 4 != 0 || (va % PAGE + n).div_ceil(PAGE) > max_pages {
+        return Err(-EINVAL);
+    }
+    rw_segs(sector, &[(buf.as_ptr() as *mut u8, n)], true, false)
 }
 
 /// 眠って待つ write

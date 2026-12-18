@@ -2,8 +2,10 @@
 Description=Network configuration from /etc/systemd/network (networkd)
 
 [Service]
-Type=oneshot
-ExecStart=/bin/networkd
+# -w: 決めたあとも待っていて、あとからさした USB の LAN も決める
+Type=simple
+ExecStart=/bin/networkd -w
+Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target

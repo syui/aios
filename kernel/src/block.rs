@@ -51,6 +51,30 @@ pub struct Limits {
     pub virt_boundary: u32,
     /// 0 にするときに放してよいセクタ数の上限 (max_hw_wzeroes_unmap_sectors: NVMe の DEAC)
     pub zeroes_unmap: u32,
+    /// ちぎれずに書ける大きさ (Linux の BLK_FEAT_ATOMIC_WRITES と atomic_write_hw_*。できなければ None)
+    pub atomic: Option<AtomicHw>,
+}
+
+/// ドライバの言う、ちぎれずに書ける大きさ (バイト: Linux の queue_limits の atomic_write_hw_max、_boundary、_unit_min、
+/// _unit_max。境は 0 ならなし)
+#[derive(Clone, Copy)]
+pub struct AtomicHw {
+    pub max: u32,
+    pub boundary: u32,
+    pub unit_min: u32,
+    pub unit_max: u32,
+}
+
+/// ブロックの層がたしかめた、ちぎれずに書ける大きさ (バイト: queue/atomic_write_max_bytes、_unit_min_bytes、
+/// _unit_max_bytes、_boundary_bytes。statx の STATX_WRITE_ATOMIC と RWF_ATOMIC の決まり)
+#[derive(Clone, Copy)]
+pub struct Atomic {
+    pub max: u32,
+    pub unit_min: u32,
+    pub unit_max: u32,
+    pub boundary: u32,
+    /// 区画がこれにそろって始まらなければ、その区画ではできない (Linux の blk_atomic_write_start_sect_aligned)
+    align: u32,
 }
 
 impl Limits {
@@ -72,6 +96,7 @@ impl Limits {
             integrity_segs: 0,
             virt_boundary: 0,
             zeroes_unmap: 0,
+            atomic: None,
         }
     }
 }
@@ -177,8 +202,9 @@ pub struct Gendisk {
     pub ro_set: u32,
     /// 書きこみのキャッシュがある
     pub wce: bool,
-    /// 区画ごとの読み書きの数 (IO と同じ形: [番号] = 読んだ回数、セクタ、ms、書いた回数、セクタ、ms)
-    pub io: alloc::vec::Vec<[u64; 6]>,
+    /// 区画ごとの読み書きの数 (IO と同じ形: [番号] = 読んだ回数、セクタ、ms、書いた回数、セクタ、ms、捨てた回数、セクタ、
+    /// ms、flush の回数、ms)
+    pub io: alloc::vec::Vec<[u64; NSTAT]>,
     /// queue/ に見せるドライバの決めるもの (blkqueue.rs: 先読み、要求の大きさ、タグの数など)
     pub hw: crate::blkqueue::Hw,
     /// ディスクの通し番号 (Linux の diskseq: 根のディスクが 1、足すたびに 1 つ進む) と、区画の PARTUUID (parts と
@@ -269,7 +295,7 @@ pub fn add_disk(mut g: Gendisk, sectors: u64) -> u8 {
         g.uuids.push(f.uuid);
         g.kinds.push(f.kind);
     }
-    g.io = alloc::vec![[0; 6]; g.parts.iter().map(|p| p.num).max().unwrap_or(0) + 1];
+    g.io = alloc::vec![[0; NSTAT]; g.parts.iter().map(|p| p.num).max().unwrap_or(0) + 1];
     DISKS.get()[k] = Some(g);
     for p in gendisk(disk).map(|g| g.parts.clone()).unwrap_or_default() {
         let (ma, mi) = dev_of_part(&p);
@@ -455,63 +481,106 @@ fn raw_write(d: Dev, sector: u64, buf: &[u8]) -> Result<(), i64> {
     }
 }
 
-/// 区画ごとの読み書きの数 (/proc/diskstats): [番号] = (読んだ回数, 読んだセクタ, 読んだ ms, 書いた回数, 書いたセクタ, 書いた ms)。
-/// 番号 0 はディスク全体 (どの区画のものも足す)
+/// 区画ごとの読み書きの数 (/proc/diskstats): [番号] = (読んだ回数, 読んだセクタ, 読んだ ms, 書いた回数, 書いたセクタ, 書いた ms,
+/// 捨てた回数, 捨てたセクタ, 捨てた ms, flush の回数, flush の ms) (Linux の part_stat の ios、sectors、nsecs の STAT_READ、
+/// STAT_WRITE、STAT_DISCARD、STAT_FLUSH)。番号 0 はディスク全体 (どの区画のものも足す。flush はディスク全体にだけ)
 pub const MAX_PARTS: usize = 16;
+pub const NSTAT: usize = 11;
+/// 数の種類 (IO の列のはじめ: 回数、セクタ、ms。flush はセクタがなく、回数と ms)
+const ST_READ: usize = 0;
+const ST_WRITE: usize = 3;
+const ST_DISCARD: usize = 6;
+const ST_FLUSH: usize = 9;
 // BKL を持たない読み書き (fsync を待つあいだなど) からも足すので atomic
-static IO: [[AtomicU64; 6]; MAX_PARTS] = [const { [const { AtomicU64::new(0) }; 6] }; MAX_PARTS];
+static IO: [[AtomicU64; NSTAT]; MAX_PARTS] = [const { [const { AtomicU64::new(0) }; NSTAT] }; MAX_PARTS];
 
 /// ディスクの sector (区画でなくディスクの番号) から sectors を読み書きした数
 fn count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64) {
     // cgroup の io.stat と io.max (読み書きしたタスクの入れものに。1 つの要求で 1 回)
     crate::blkcg::account(write, sector, sectors * SECTOR as u64, 1);
-    // queue/iostats が 0 なら数えない (Linux の blk_queue_io_stat)
-    if crate::blkqueue::no_stats(1) {
-        return;
-    }
-    let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
-    let o = if write { 3 } else { 0 };
-    for n in [0, p.num] {
-        if let Some(c) = IO.get(n) {
-            c[o].fetch_add(1, Ordering::Relaxed);
-            c[o + 1].fetch_add(sectors, Ordering::Relaxed);
-            c[o + 2].fetch_add(ms, Ordering::Relaxed);
-        }
-        if p.num == 0 {
-            break;
-        }
-    }
+    stat_add(p, if write { ST_WRITE } else { ST_READ }, 1, sectors, t0);
 }
 
 /// 足したディスクの区画 p の読み書きの数 (ディスク全体にも)
 fn gd_count(p: &Part, write: bool, sectors: u64, t0: u64) {
+    stat_add(p, if write { ST_WRITE } else { ST_READ }, 1, sectors, t0);
+}
+
+/// 区画 p (とディスク全体) に、種類 op (ST_*) を ios 回、sectors セクタ、t0 から今までの ms 足す (Linux の
+/// blk_account_io_done の part_stat_add。flush は blk_account_io_flush と同じくディスク全体にだけ、セクタなし)。
+/// queue/iostats が 0 なら数えない (Linux の blk_queue_io_stat)
+fn stat_add(p: &Part, op: usize, ios: u64, sectors: u64, t0: u64) {
     let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
-    let o = if write { 3 } else { 0 };
-    let Some(g) = gendisk(p.disk) else { return };
-    if crate::blkqueue::no_stats(g.seq) {
-        return;
+    let mut d = [0u64; NSTAT];
+    d[op] = ios;
+    if op == ST_FLUSH {
+        d[op + 1] = ms;
+    } else {
+        (d[op + 1], d[op + 2]) = (sectors, ms);
     }
     let nums = [0, p.num];
-    for &n in &nums[..if p.num == 0 { 1 } else { 2 }] {
-        if let Some(c) = g.io.get_mut(n) {
-            c[o] += 1;
-            c[o + 1] += sectors;
-            c[o + 2] += ms;
+    let nums = &nums[..if p.num == 0 || op == ST_FLUSH { 1 } else { 2 }];
+    if let Some(g) = gendisk(p.disk) {
+        if crate::blkqueue::no_stats(g.seq) {
+            return;
+        }
+        for &n in nums {
+            if let Some(c) = g.io.get_mut(n) {
+                c.iter_mut().zip(d).for_each(|(c, d)| *c += d);
+            }
+        }
+        return;
+    }
+    if crate::blkqueue::no_stats(1) {
+        return;
+    }
+    for &n in nums {
+        if let Some(c) = IO.get(n) {
+            for (c, d) in c.iter().zip(d).filter(|(_, d)| *d != 0) {
+                c.fetch_add(d, Ordering::Relaxed);
+            }
         }
     }
 }
 
+/// ドライバが ios こ のコマンドで、ディスクの sector から sectors を捨てた (zero なら 0 にした) 数: 0 にするのは書いた数に
+/// (Linux の op_stat_group: REQ_OP_WRITE_ZEROES は STAT_WRITE)。cgroup の io.stat にも (Linux の blk_cgroup_bio_start: 捨てる
+/// のは dbytes と dios、0 にするのは wbytes と wios)
+fn count_hw(p: &Part, zero: bool, sector: u64, sectors: u64, ios: u64, t0: u64) {
+    if ios == 0 {
+        return;
+    }
+    if zero {
+        crate::blkcg::account(true, sector, sectors * SECTOR as u64, ios);
+    } else {
+        crate::blkcg::account_discard(sectors * SECTOR as u64, ios);
+    }
+    stat_add(p, if zero { ST_WRITE } else { ST_DISCARD }, ios, sectors, t0);
+}
+
 /// 区画の読み書きの数 (足したディスクのものも)
-pub fn part_io(p: &Part) -> [u64; 6] {
+pub fn part_io(p: &Part) -> [u64; NSTAT] {
     match gendisk(p.disk) {
-        Some(g) => g.io.get(p.num).copied().unwrap_or([0; 6]),
+        Some(g) => g.io.get(p.num).copied().unwrap_or([0; NSTAT]),
         None => io_stats(p.num),
     }
 }
 
 /// 区画 (番号) の読み書きの数
-pub fn io_stats(num: usize) -> [u64; 6] {
-    IO.get(num).map(|c| core::array::from_fn(|i| c[i].load(Ordering::Relaxed))).unwrap_or([0; 6])
+pub fn io_stats(num: usize) -> [u64; NSTAT] {
+    IO.get(num).map(|c| core::array::from_fn(|i| c[i].load(Ordering::Relaxed))).unwrap_or([0; NSTAT])
+}
+
+/// /sys/block/*/stat と区画の stat の 17 列 (Linux の part_stat_show: 読んだ回数 まとめた数 セクタ ms、書いた回数 まとめた数
+/// セクタ ms、動いている数 ms 重みつき ms、捨てた回数 まとめた数 セクタ ms、flush の回数 ms)。aios はまとめず、動いている
+/// ms と重みつき ms は 4 つの ms の和 (/proc/diskstats と同じ)
+pub fn stat_text(c: &[u64; NSTAT]) -> String {
+    let busy = c[2] + c[5] + c[8] + c[10];
+    let v = [c[0], 0, c[1], c[2], c[3], 0, c[4], c[5], 0, busy, busy, c[6], 0, c[7], c[8], c[9], c[10]];
+    let mut s: String = v.iter().map(|x| format!("{:8} ", x)).collect();
+    s.pop();
+    s.push('\n');
+    s
 }
 
 /// 足したディスクの区画の読み書き (範囲は見てある)
@@ -629,16 +698,18 @@ pub fn proc_partitions() -> String {
     s
 }
 
-/// /proc/diskstats (Linux と同じ 14 列: major minor 名前 読んだ回数 まとめた数 セクタ ms 書いた回数 まとめた数 セクタ ms
-/// 動いている数 ms 重みつき ms)
+/// /proc/diskstats (Linux の diskstats_show と同じ 20 列: major minor 名前、読んだ回数 まとめた数 セクタ ms、書いた回数
+/// まとめた数 セクタ ms、動いている数 ms 重みつき ms、捨てた回数 まとめた数 セクタ ms、flush の回数 ms)。aios は
+/// まとめず、動いている ms と重みつき ms は 4 つの ms の和
 pub fn proc_diskstats() -> String {
     let mut s = String::new();
     let added = gendisks().flat_map(|(_, g)| g.parts.clone());
     for p in parts().into_iter().chain(added) {
         let (ma, mi) = dev_of_part(&p);
         let c = part_io(&p);
+        let busy = c[2] + c[5] + c[8] + c[10];
         s += &format!(
-            "{:4} {:7} {} {} 0 {} {} {} 0 {} {} 0 {} {}\n",
+            "{:4} {:7} {} {} 0 {} {} {} 0 {} {} 0 {} {} {} 0 {} {} {} {}\n",
             ma,
             mi,
             part_name(&p).trim_start_matches("/dev/"),
@@ -648,8 +719,13 @@ pub fn proc_diskstats() -> String {
             c[3],
             c[4],
             c[5],
-            c[2] + c[5],
-            c[2] + c[5]
+            busy,
+            busy,
+            c[6],
+            c[7],
+            c[8],
+            c[9],
+            c[10]
         );
     }
     s
@@ -712,13 +788,15 @@ pub fn disk_dev() -> Option<(u32, u32)> {
     Some((major(DEV.val()?), 0))
 }
 
-/// cgroup の根の io.stat (Linux の blkcg_print_stat: ディスクごとに "MAJ:MIN" と、読み書きがあれば数。ディスクは 1 つ)
+/// cgroup の根の io.stat (Linux の blkcg_print_stat と blkcg_fill_root_iostats: ディスクごとに "MAJ:MIN" と、読み書きが
+/// あればディスク全体の数。捨てたものも。ディスクは 1 つ)
 pub fn cgroup_io_stat() -> String {
     let Some((ma, mi)) = disk_dev() else { return String::new() };
     let c = part_io(&Part { num: 0, ..root() });
     let mut s = format!("{}:{} ", ma, mi);
     if c[0] + c[3] > 0 {
-        s += &format!("rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0", c[1] * SECTOR as u64, c[4] * SECTOR as u64, c[0], c[3]);
+        let b = SECTOR as u64;
+        s += &format!("rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}", c[1] * b, c[4] * b, c[0], c[3], c[7] * b, c[6]);
     }
     s.push('\n');
     s
@@ -851,21 +929,43 @@ pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
 /// 根のディスクの書きこみのキャッシュをディスクへ (Linux の blkdev_issue_flush)。キャッシュのないもの (SD) と、前の
 /// flush から書いていないものは何もしない。sleep なら眠って待つ
 pub fn flush(sleep: bool) -> Result<(), i64> {
+    flush_part(&root(), sleep)
+}
+
+/// 区画 p ののっているディスクの書きこみのキャッシュをディスクへ (flush と、ディスクの fsync: Linux の blkdev_fsync の
+/// blkdev_issue_flush)。数えかたも Linux と同じ: キャッシュがあれば区画とディスク全体の書いた回数に 1 (セクタのない
+/// REQ_PREFLUSH の書きこみ)、flush のコマンドを出したらディスク全体の flush に 1 (blk_account_io_flush)
+pub fn flush_part(p: &Part, sleep: bool) -> Result<(), i64> {
     // queue/write_cache を write through にしたら flush しない (Linux は REQ_PREFLUSH を落とす)
-    if crate::blkqueue::wc_off(crate::blkqueue::key(root().disk)) {
+    if crate::blkqueue::wc_off(crate::blkqueue::key(p.disk)) {
         return Ok(());
     }
-    if let Some(g) = gendisk(root().disk) {
+    let t0 = crate::timer::uptime_ns();
+    let issued = if let Some(g) = gendisk(p.disk) {
         let _p = crate::prof::span("block:flush");
-        return if g.dead { Err(-5) } else { (g.flush)(g.key, sleep) };
+        if g.dead {
+            return Err(-5);
+        }
+        (g.flush)(g.key, sleep)?;
+        g.wce
+    } else {
+        let Ok(d) = dev() else { return Ok(()) };
+        let _p = crate::prof::span("block:flush");
+        match d {
+            Dev::Virtio => virtio_blk::flush(sleep)?,
+            Dev::Nvme => nvme::flush(sleep)?,
+            Dev::Sd => false,
+        }
+    };
+    if disk_write_cache(p.disk) {
+        // cgroup の io.stat の wios にも (Linux の blk_cgroup_bio_start: 中身のない書きこみの bio)
+        crate::blkcg::account(true, 0, 0, 1);
+        stat_add(p, ST_WRITE, 1, 0, t0);
     }
-    let Ok(d) = dev() else { return Ok(()) };
-    let _p = crate::prof::span("block:flush");
-    match d {
-        Dev::Virtio => virtio_blk::flush(sleep),
-        Dev::Nvme => nvme::flush(sleep),
-        Dev::Sd => Ok(()),
+    if issued {
+        stat_add(p, ST_FLUSH, 1, 0, t0);
     }
+    Ok(())
 }
 
 /// 区画 p ののっているディスクの形 (足したディスク (sd、loop) は 512 バイトのブロックだけ)
@@ -877,6 +977,116 @@ pub fn limits(p: &Part) -> Limits {
         (l.discard_max, l.discard_gran) = (max, gran);
     }
     l
+}
+
+/// ディスクのちぎれずに書ける大きさ (Linux の blk_validate_atomic_write_limits と blk_atomic_writes_update_limits):
+/// ドライバの言う大きさが 2 のべきでないなどおかしければ、できない。1 つの要求に入ると約束できる大きさ
+/// (max_hw_sectors と、はじめとおわりのかたまりは論理ブロック、ほかはページのかたまり (256 まで) の 2 のべき) まで
+pub fn atomic(disk: u8) -> Option<Atomic> {
+    let l = hw_limits(&Part { start: 0, len: 0, num: 0, disk });
+    let a = l.atomic?;
+    let ok = a.max != 0
+        && a.unit_min.is_power_of_two()
+        && a.unit_max.is_power_of_two()
+        && a.unit_min <= a.unit_max
+        && a.unit_max <= a.max
+        && (a.boundary == 0 || (a.max <= a.boundary && (a.boundary / SECTOR as u32).is_power_of_two()));
+    if !ok {
+        return None;
+    }
+    let max_hw = queue_hw(disk).max_hw_sectors as u64 / (l.logical as u64 / SECTOR as u64).max(1) * (l.logical as u64 / SECTOR as u64).max(1);
+    // blk_queue_max_guaranteed_bio
+    let segs = l.segments.min(256) as u64;
+    let bio = segs.min(2) * l.logical as u64 + segs.saturating_sub(2) * crate::memlayout::PGSIZE as u64;
+    let limit = (max_hw * SECTOR as u64).min(bio);
+    if limit == 0 {
+        return None;
+    }
+    let limit = 1u64 << limit.ilog2();
+    Some(Atomic {
+        max: ((a.max as u64 / SECTOR as u64).min(max_hw) * SECTOR as u64) as u32,
+        unit_min: (a.unit_min as u64).min(limit) as u32,
+        unit_max: (a.unit_max as u64).min(limit) as u32,
+        boundary: a.boundary / SECTOR as u32 * SECTOR as u32,
+        align: a.unit_min.max(a.boundary),
+    })
+}
+
+/// 区画 p でちぎれずに書ける大きさ (Linux の bdev_can_atomic_write: ディスクにあって、区画はそろって始まるもの)
+pub fn part_atomic(p: &Part) -> Option<Atomic> {
+    let a = atomic(p.disk)?;
+    if a.unit_min == 0 || (p.num != 0 && p.start % (a.align as u64 / SECTOR as u64).max(1) != 0) {
+        return None;
+    }
+    Some(a)
+}
+
+/// ちぎれずに書く (Linux の blkdev_write_iter の RWF_ATOMIC: 書けるように開いた区画 p の pos へ src)。しくじりは
+/// Linux と同じ順: 読むだけ (EPERM)、終わりから先 (ENOSPC)、O_DIRECT でない RWF_NOWAIT (EOPNOTSUPP)、入れ物が
+/// 1 つでない・長さが 2 のべきでない・位置が長さにそろわない (EINVAL)、O_DIRECT でない (EOPNOTSUPP)、終わりを
+/// こえる (EINVAL)、論理ブロックにそろわない・メモリが dma_alignment にそろわない (EINVAL)、unit_max をこえる・
+/// unit_min の倍でない・境をまたぐ (EINVAL)。たしかめてから、中身を fill で (入れ物 addr から: さわれなければ
+/// EFAULT) 4 バイトにそろったバッファに写し、1 つのコマンドで書く
+#[allow(clippy::too_many_arguments)]
+fn atomic_write(
+    p: &Part,
+    pos: u64,
+    segs: usize,
+    addr: usize,
+    len: usize,
+    direct: bool,
+    nowait: bool,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>,
+) -> Result<usize, i64> {
+    const EPERM: i64 = 1;
+    const ENOSPC: i64 = 28;
+    const EOPNOTSUPP: i64 = 95;
+    let einval = crate::why::inval;
+    if read_only(p) {
+        return Err(-EPERM);
+    }
+    let size = p.len * SECTOR as u64;
+    let n = len;
+    let len = len as u64;
+    if pos >= size {
+        return Err(-ENOSPC);
+    }
+    if nowait && !direct {
+        return Err(-EOPNOTSUPP);
+    }
+    if segs != 1 || !len.is_power_of_two() || pos % len != 0 {
+        return Err(einval());
+    }
+    if !direct {
+        return Err(-EOPNOTSUPP);
+    }
+    let l = limits(p);
+    if len > size - pos || (pos | len) & (l.logical as u64 - 1) != 0 || addr as u64 & l.dma_align as u64 != 0 {
+        return Err(einval());
+    }
+    let Some(a) = part_atomic(p) else { return Err(-EOPNOTSUPP) };
+    let start = p.start * SECTOR as u64 + pos;
+    if len > a.unit_max as u64 || len % a.unit_min as u64 != 0 {
+        return Err(einval());
+    }
+    // nvme_valid_atomic_write: 境をまたげない
+    if a.boundary != 0 && (len > a.boundary as u64 || start / a.boundary as u64 != (start + len - 1) / a.boundary as u64) {
+        return Err(einval());
+    }
+    let mut words = crate::heap::try_vec_u64(n.div_ceil(8))?;
+    let buf = &mut unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, words.len() * 8) }[..n];
+    fill(buf)?;
+    let _p = crate::prof::span("block:write");
+    let sector = pos / SECTOR as u64;
+    let t0 = crate::timer::uptime_ns();
+    crate::trace::blk(true, p.start + sector, len / SECTOR as u64);
+    let r = match dev() {
+        Ok(Dev::Nvme) if p.disk == 0 => nvme::write_atomic(p.start + sector, buf),
+        _ => Err(-EOPNOTSUPP),
+    };
+    crate::trace::blk_done(t0);
+    count(p, true, p.start + sector, len / SECTOR as u64, t0);
+    r.map(|_| n)
 }
 
 /// ドライバの言うままのディスクの形
@@ -958,6 +1168,7 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
         return Err(-1);
     }
     let _p = crate::prof::span("block:discard");
+    let t0 = crate::timer::uptime_ns();
     let hw = match dev() {
         Ok(Dev::Virtio) if p.disk == 0 => virtio_blk::discard(s, count, zero, false),
         // NVMe の deallocate は大きなディスクでは長くかかることがあるので、眠って待つ (使っている区画にはかからない)
@@ -966,7 +1177,7 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
     };
     match hw {
         Err(e) if e == -EOPNOTSUPP && zero => {}
-        r => return r,
+        r => return r.map(|n| count_hw(p, zero, s, count, n, t0)),
     }
     let buf = alloc::vec![0u8; BLK_CHUNK];
     let mut done = 0;
@@ -978,8 +1189,9 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
     Ok(())
 }
 
-/// NVMe の捨てる・0 にする (nvme::discard) を、queue/ の discard_max_bytes と discard_granularity を入れた上限で
-fn nvme_discard(p: &Part, sector: u64, count: u64, zero: bool, sleep: bool) -> Result<(), i64> {
+/// NVMe の捨てる・0 にする (nvme::discard) を、queue/ の discard_max_bytes と discard_granularity を入れた上限で。
+/// 出したコマンドの数を返す
+fn nvme_discard(p: &Part, sector: u64, count: u64, zero: bool, sleep: bool) -> Result<u64, i64> {
     let l = limits(p);
     let max = if zero { l.zeroes_max } else { l.discard_max };
     if max == 0 {
@@ -997,19 +1209,27 @@ pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
         return Err(-5);
     }
     let _p = crate::prof::span("block:discard");
-    match dev() {
+    let t0 = crate::timer::uptime_ns();
+    let n = match dev() {
         Ok(Dev::Virtio) if p.disk == 0 && !read_only(&p) => virtio_blk::discard(p.start + sector, count, false, false),
         Ok(Dev::Nvme) if p.disk == 0 && !read_only(&p) => nvme_discard(&p, p.start + sector, count, false, false),
         _ => Err(-95),
-    }
+    }?;
+    count_hw(&p, false, p.start + sector, count, n, t0);
+    Ok(())
 }
 
 /// 根のディスクに書きこみのキャッシュがあるか (書いたものは flush までディスクにないかもしれない)
 pub fn write_cache() -> bool {
-    if crate::blkqueue::wc_off(crate::blkqueue::key(root().disk)) {
+    disk_write_cache(root().disk)
+}
+
+/// ディスク disk に書きこみのキャッシュがあるか (Linux の bdev_write_cache)
+fn disk_write_cache(disk: u8) -> bool {
+    if crate::blkqueue::wc_off(crate::blkqueue::key(disk)) {
         return false;
     }
-    if let Some(g) = gendisk(root().disk) {
+    if let Some(g) = gendisk(disk) {
         return g.wce;
     }
     match dev() {
@@ -1388,6 +1608,19 @@ impl crate::file::FileOps for BlockFile {
     }
     fn bdev(&self) -> Option<(bool, u32)> {
         Some((read_only(&self.0), SECTOR as u32))
+    }
+    fn atomic_unit(&self) -> Option<(u32, u32)> {
+        part_atomic(&self.0).map(|a| (a.unit_min, a.unit_max))
+    }
+    fn dio_align(&self) -> Option<(u32, u32)> {
+        let l = limits(&self.0);
+        Some((l.dma_align + 1, l.logical))
+    }
+    fn fsync(&self) -> Result<(), i64> {
+        flush_part(&self.0, true)
+    }
+    fn write_atomic(&self, pos: u64, segs: usize, addr: usize, len: usize, direct: bool, nowait: bool, fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
+        atomic_write(&self.0, pos, segs, addr, len, direct, nowait, fill)
     }
     fn stat(&self) -> crate::file::Stat {
         let (ma, mi) = dev_of_part(&self.0);

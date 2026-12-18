@@ -1,6 +1,9 @@
 // 時計 (RTC): PC の CMOS (MC146818)。ポート 0x70 と 0x71
 use super::cpu::{inb, outb};
 
+/// EFI の GetTime には聞かない: CMOS があるし、呼ぶと落ちるファームウェアがある (Linux の RTC_DRV_EFI も !X86)
+pub const EFI: bool = false;
+
 fn cmos(i: u8) -> u8 {
     // 最上位のビットは NMI を止める印: 立てない
     outb(0x70, i);

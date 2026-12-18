@@ -1332,12 +1332,12 @@ fn io_destroy(id: u64) {
 }
 
 /// 子の io.stat (Linux の blkcg_print_one_stat): 読み書きした (か io.max などを書いた) ディスクの "MAJ:MIN " と、数が
-/// あればその数 (子孫のものもふくむ。discard はないので 0)。iocost が enable なら cost.usage も (Linux の ioc_pd_stat)
+/// あればその数 (子孫のものもふくむ。捨てたものも)。iocost が enable なら cost.usage も (Linux の ioc_pd_stat)
 fn io_stat_text(s: u16) -> String {
     let (Some((ma, mi)), Some(c)) = (crate::block::disk_dev(), crate::blkcg::stat(s)) else { return String::new() };
     let mut t = format!("{}:{} ", ma, mi);
     if c.iter().any(|&v| v != 0) {
-        t += &format!("rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0", c[0], c[1], c[2], c[3]);
+        t += &format!("rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}", c[0], c[1], c[2], c[3], c[4], c[5]);
     }
     if IOC.get().is_some_and(|i| i.enabled) {
         t += &format!(" cost.usage={}", crate::blkcg::cost_us(s));

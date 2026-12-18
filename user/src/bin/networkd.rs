@@ -10,8 +10,10 @@
 //   [Address] Address=...   [Route] Gateway=... の書きかたも読む
 // ファイルは名前の順に見て、インターフェースに合った最初のものを使う。合うものがなければ何もしない
 // (カーネルが DHCP でもらう)。DNS= があれば /etc/resolv.conf に書き、DHCP なら /proc/net/pnp へのリンクにもどす
-//   networkd       決める (起動のときは networkd.service)
+//   networkd       決める
 //   networkd -n    何をするかだけ出す
+//   networkd -w    決めて、そのまま待ち、あとから出てきたもの (USB の LAN など) も決める (networkd.service。
+//                  systemd-networkd のように rtnetlink の RTNLGRP_LINK を聞く)
 #[path = "../lib/netif.rs"]
 #[allow(dead_code)]
 mod netif;
@@ -33,22 +35,117 @@ struct Conf {
 
 fn main() {
     let dry = std::env::args().any(|a| a == "-n");
+    // 一覧を見る前に聞きはじめる (あいだに出てきたものも知らせが来る)
+    let links = std::env::args().any(|a| a == "-w").then(Links::open);
     let ifs = netif::names().unwrap_or_default();
+    let ok = configure(&ifs, dry);
+    match links {
+        Some(Ok(l)) => l.watch(ifs),
+        Some(Err(e)) => {
+            eprintln!("networkd: netlink: {}", e);
+            std::process::exit(1);
+        }
+        None => std::process::exit(!ok as i32),
+    }
+}
+
+/// いまのファイルを読んで、ifs を決める。みなできれば true
+fn configure(ifs: &[String], dry: bool) -> bool {
     let mut files: Vec<_> = std::fs::read_dir(DIR).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "network")).collect()).unwrap_or_default();
     files.sort();
     let confs: Vec<Conf> = files.iter().filter_map(|p| parse(p)).collect();
-    let mut fail = false;
-    for name in &ifs {
+    let mut ok = true;
+    for name in ifs {
         let Some(c) = confs.iter().find(|c| c.names.is_empty() || c.names.iter().any(|n| glob(n, name))) else {
             println!("networkd: {}: no .network file (kernel DHCP)", name);
             continue;
         };
         if let Err(e) = apply(name, c, dry) {
             eprintln!("networkd: {}: {}", name, e);
-            fail = true;
+            ok = false;
         }
     }
-    std::process::exit(fail as i32);
+    ok
+}
+
+/// rtnetlink の、インターフェースが出てきた・なくなった知らせ
+struct Links(std::fs::File);
+
+impl Links {
+    fn open() -> std::io::Result<Links> {
+        const RTMGRP_LINK: u32 = 1;
+        let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let l = Links(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) });
+        let mut a: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        a.nl_family = libc::AF_NETLINK as u16;
+        a.nl_groups = RTMGRP_LINK;
+        match unsafe { libc::bind(fd, &a as *const _ as *const libc::sockaddr, size_of::<libc::sockaddr_nl>() as u32) } {
+            0 => Ok(l),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+
+    /// seen にないものが出てくるたびに決める。なくなったものは seen から外す (さしなおしたら、また決める)
+    fn watch(mut self, mut seen: Vec<String>) -> ! {
+        let mut buf = vec![0u8; 32768];
+        loop {
+            let now = match std::io::Read::read(&mut self.0, &mut buf) {
+                Ok(n) => events(&buf[..n]),
+                // 知らせがあふれた: 一覧を見なおす
+                Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                    let ifs = netif::names().unwrap_or_default();
+                    seen.retain(|n| ifs.contains(n));
+                    ifs.into_iter().map(|n| (n, true)).collect()
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("networkd: netlink: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            for (name, there) in now {
+                if !there {
+                    seen.retain(|n| *n != name);
+                } else if name != "lo" && !seen.contains(&name) {
+                    configure(std::slice::from_ref(&name), false);
+                    seen.push(name);
+                }
+            }
+        }
+    }
+}
+
+/// netlink のメッセージから (名前, 出てきたか)
+fn events(mut b: &[u8]) -> Vec<(String, bool)> {
+    const RTM_NEWLINK: u16 = 16;
+    const RTM_DELLINK: u16 = 17;
+    const IFLA_IFNAME: u16 = 3;
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+    let mut out = Vec::new();
+    while b.len() >= 16 {
+        let (len, typ) = (u32_at(b, 0), u16_at(b, 4));
+        if len < 16 || len > b.len() {
+            break;
+        }
+        // struct nlmsghdr (16) と struct ifinfomsg (16) のあとに、属性 (長さ、種類、中身) がならぶ
+        let mut a = if matches!(typ, RTM_NEWLINK | RTM_DELLINK) { b.get(32..len).unwrap_or(&[]) } else { &[] };
+        while a.len() >= 4 {
+            let n = u16_at(a, 0) as usize;
+            if n < 4 || n > a.len() {
+                break;
+            }
+            if u16_at(a, 2) == IFLA_IFNAME {
+                out.push((String::from_utf8_lossy(&a[4..n]).trim_end_matches('\0').to_string(), typ == RTM_NEWLINK));
+            }
+            a = &a[n.next_multiple_of(4).min(a.len())..];
+        }
+        b = &b[len.next_multiple_of(4).min(b.len())..];
+    }
+    out
 }
 
 fn apply(name: &str, c: &Conf, dry: bool) -> std::io::Result<()> {

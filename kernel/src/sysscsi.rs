@@ -806,29 +806,7 @@ fn disk_file(k: u8, n: u8, f: &str) -> Result<String, i64> {
         "ro" => format!("{}\n", crate::block::read_only(&p) as u8),
         "size" => format!("{}\n", p.len),
         "start" => format!("{}\n", p.start),
-        "stat" => {
-            let c = crate::block::part_io(&p);
-            format!(
-                "{:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8} {:8}\n",
-                c[0],
-                0,
-                c[1],
-                c[2],
-                c[3],
-                0,
-                c[4],
-                c[5],
-                0,
-                c[2] + c[5],
-                c[2] + c[5],
-                0,
-                0,
-                0,
-                0,
-                0,
-                0
-            )
-        }
+        "stat" => crate::block::stat_text(&crate::block::part_io(&p)),
         "uevent" if n == 0 => format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ={}\n", ma, mi, name, g.seq),
         "uevent" => {
             let uuid = g.uuids.get(i).filter(|u| !u.is_empty()).map_or(String::new(), |u| format!("PARTUUID={}\n", u));

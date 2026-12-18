@@ -253,6 +253,25 @@ pub trait FileOps: core::any::Any {
     fn bdev(&self) -> Option<(bool, u32)> {
         None
     }
+    /// ちぎれずに書ける口なら (unit_min, unit_max) (Linux の FMODE_CAN_ATOMIC_WRITE: ディスクが atomic write を
+    /// うけつけ、そろって始まる区画のブロック装置。pwritev2 の RWF_ATOMIC と statx の STATX_WRITE_ATOMIC)
+    fn atomic_unit(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// ブロック装置の O_DIRECT のそろえ (メモリ、位置: statx の STATX_DIOALIGN。Linux の bdev_statx)
+    fn dio_align(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// RWF_ATOMIC で pos に書く (atomic_unit のあるものだけ)。入れ物は segs 個で、はじめは addr、みなで len バイト。
+    /// たしかめてから fill で中身を写させる (さわれなければ EFAULT)
+    #[allow(clippy::too_many_arguments)]
+    /// ディスク (bdev が Some) の fsync と fdatasync (Linux の blkdev_fsync: 書きこみのキャッシュをディスクへ)
+    fn fsync(&self) -> Result<(), i64> {
+        Ok(())
+    }
+    fn write_atomic(&self, _pos: u64, _segs: usize, _addr: usize, _len: usize, _direct: bool, _nowait: bool, _fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
+        Err(-95)
+    }
     /// lseek は何もせずいまの位置を返す (Linux の noop_llseek: inotify、fanotify、eventfd、signalfd、timerfd、epoll)
     fn noop_seek(&self) -> bool {
         false
@@ -1553,6 +1572,11 @@ impl Stat {
     /// ファイルシステムのないもの (anon_inode の dev。ソケットとパイプは呼ぶほうが dev を)
     pub fn dev(mode: u32, rdev: u64) -> Stat {
         Stat { dev: vfs::encode_dev(vfs::ANON_DEV), ino: 0, mode, nlink: 1, uid: 0, gid: 0, rdev, size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0, blksize: 4096 }
+    }
+
+    /// 装置のグループ (fs::add_dev_group)
+    pub fn group(self, gid: u32) -> Stat {
+        Stat { gid, ..self }
     }
 
     /// st_dev をカーネルの形 (major << 20 | minor) に (fdinfo の sdev)

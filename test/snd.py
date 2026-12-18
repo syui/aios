@@ -125,7 +125,6 @@ def soft(kernel):
     x = heard()
     check('soft volume: 0 dB, the sound is whole', len(x) > 2.8 * 48000 and jumps(x[:45000], 500) == 0 and abs(level(x, 500, 0.4) - 16000 / 32768) < 0.001, (len(x), jumps(x[:45000], 500), level(x, 500, 0.4)))
     o = sh("""sudo ap -Sy > /dev/null 2>&1; sudo ap -S alsa-utils 2>&1 | tail -1
-grep -q ^audio: /etc/group || sudo sh -c 'echo audio:x:996:ai >> /etc/group'
 cd /tmp; for f in a b s; do fetch http://10.0.2.2:8000/$f.wav > $f.wav; done; amixer -c1 sget Master | tail -1""", 200)
     check('  Master is there', '255 [100%] [0.00dB] [on]' in o, o)
     for name, set_, want in (('-20 dB', '155 unmute', 0.05), ('-25.6 dB', '127 unmute', 0.5 * 10 ** -1.28), ('muted', '255 mute', 0), ('the lowest is silence', '0 unmute', 0)):
@@ -165,7 +164,6 @@ def aarch64(kernel):
     x = heard()
     check('the sound is whole', len(x) > 2.8 * 48000 and jumps(x[:45000], 500) == 0, (len(x), jumps(x, 500)))
     o = sh('''sudo ap -Sy > /dev/null 2>&1; sudo ap -S alsa-utils 2>&1 | tail -1
-grep -q ^audio: /etc/group || sudo sh -c 'echo audio:x:996:ai >> /etc/group'
 cd /tmp; for f in a b s; do fetch http://10.0.2.2:8000/$f.wav > $f.wav; done; aplay -l | grep 'card 1'; amixer -c1 sget Master | tail -1''', 200)
     check('aplay -l and amixer', 'card 1: Intel [HDA Intel], device 0' in o and '[-20.00dB] [on]' in o, o)
 

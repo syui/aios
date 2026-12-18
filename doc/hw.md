@@ -26,7 +26,8 @@ UEFI から起動したとき (aiboot、systemd-boot、ファームウェアか�
   設定テーブル (ACPI、SMBIOS) を覚える。kalloc はランタイムの RAM を使わない
 - kernel/src/efirt.rs が、ランタイムの領域を 1:1 に写した表を作り、呼ぶあいだだけ TTBR0 をそれにする
   (SetVirtualAddressMap は呼ばない。TTBR1 はそのままなので、引数のバッファはカーネルのもののまま)。ひとつのロックで、
-  割り込みも止めて呼ぶ。起動のときに Linux と同じく `efi: EFI v2.7 by EDK II` と出す
+  割り込みも止めて呼ぶ。起動のときに Linux と同じく `efi: EFI v2.7 by EDK II` と出す。コマンドラインの `efi=noruntime` で
+  ファームウェアを呼ばない (Linux と同じ。efivarfs はなくなる)
 - /sys/firmware/efi/ に `fw_platform_size`、`systab` (root だけ)、`efivars/`。efivarfs は起動のときに
   /sys/firmware/efi/efivars にかぶせる (Linux では systemd が。UEFI から起動していなければ ENODEV)
 - efivarfs (kernel/src/efivarfs.rs) は Linux 7.3 の fs/efivarfs と同じ: ファイルの名前は「名前-GUID」、読むと属性 (4 バイト)
@@ -47,7 +48,7 @@ acpi。
 - Image は RAM の先頭 + 0x80000 へ写す。そこがブートサービスに使われていて AllocatePages でとれないとき (QEMU の AAVMF)
   でも、ExitBootServices のあとに使ってよいもので Image と DTB に重ならなければ、そのまま上書きする (Linux の EFI スタブと
   同じみかた。`aios: RAM base + 0x80000 is boot services memory; taking it after ExitBootServices`)
-- 時刻: ACPI は RTC (PL031) を表に書かないので、EFI の GetTime から (Linux の rtc-efi)。QEMU の表 (OEM が BOCHS) なら virt の
+- 時刻: ACPI は RTC (PL031) を表に書かないので、EFI の GetTime から (Linux の rtc-efi。x86_64 は CMOS から読むので呼ばない)。QEMU の表 (OEM が BOCHS) なら virt の
   PL031 も読めるので、ちがいを出す
 - kernel/src/acpi.rs (core) が、UART より先に RSDP → XSDT → MADT (GIC と CPU)、SPCR (UART)、FADT (PSCI と hvc / smc)、DSDT と
   SSDT を読む。AML はインタプリタなしで Device の Name(_HID)、_UID、Name(_CRS) だけをたどる (静的な表ならこれで足りる。
@@ -99,6 +100,8 @@ acpi。
   GPE、PCI_Config と EC の OperationRegion
 - aiboot の entry の `initrd` (何行でも) は、systemd-boot と同じく Linux の EFI スタブのきまり (EFI_LOAD_FILE2_PROTOCOL) で
   カーネルにわたす。aios のカーネルは CPU のマイクロコードだけに使う (下の「CPU のぜい弱性」)
+- aiboot は、ファームウェアに EFI_CONSOLE_CONTROL_PROTOCOL があれば (Mac の EFI 1.1 など、UEFI 2 より前のもの)、字のモードに
+  してから一覧を出す (絵のモードのままでは字が見えない)
 - aiboot は ESP の /loader/acpi/*.aml を、ファームウェアの EFI_ACPI_TABLE_PROTOCOL でその ACPI の表に足す (名前の順。
   SSDT などを足してためす: Linux の ACPI_TABLE_UPGRADE の initrd の kernel/firmware/acpi/ にあたる)。DSDT は
   とりかえる (EDK2 は 2 つめの DSDT をことわるので、ACPI の Reclaim のメモリに写して FADT の DSDT と X_DSDT を向ける)
@@ -207,6 +210,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。書き込みの
   キャッシュ (VWC) があれば Flush のコマンドで書き出す (下の「書きこみのキャッシュ」)。まだ: いくつものキュー、FUA、
   /dev/nvme0
+- 装置のグループ (kernel/src/fs.rs の add_dev_group): /dev/input/eventN は 0660 root:input (994)、/dev/snd は 0660 root:audio
+  (996)、/dev/dri/cardN と /dev/fb0 は 0660 root:video (985)、描くだけの /dev/dri/renderDN は 0666 root:render (989)。Linux では
+  udev がそうするが、aios にはないので、カーネルがはじめからそう作る。だれでも開けると、人の打った字と音を、ほかのユーザーの
+  プログラムが読める。/etc/group は base が置き、なければ aikernel のパッケージが足す (ないと aiwm が画面もキーボードも開けない)。
+  aibox の中にはどれもない
 - evdev (kernel/src/input.rs、Linux の drivers/input/evdev.c と input.c): /dev/input/eventN は開いた fd ごとにイベントの
   輪を持ち (evdev_client)、どの fd も同じイベントを読む。輪の大きさは 1 つの SYN_REPORT までの数の見こみ
   (input_estimate_events_per_packet) の 8 つぶんで、64 より小さくない 2 の冪。あふれたら読まれていないものを捨てて
@@ -254,7 +262,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   同じもの (数える、ハブ、抜き差し、HID、usbfs、ストレージとその root) が、どれもここで動く。起こすのも同じ modprobe usbhid。使えるのは
   HS の装置と、HS のハブの下の FS と LS の装置 (ハブの TT と split で話す。しくじった split は CLEAR_TT_BUFFER)。ルートのポートに
   じかにさした FS と LS の装置は、companion のコントローラ (UHCI、OHCI) の受け持ちなので、まだ使えない (シリアルに「needs a UHCI or
-  OHCI driver」)。割り込みは INTx。装置の読み書きできる番地は 32 ビットなので、4 GiB より上のページは下のページに写して運ぶ。
+  OHCI driver」)。その companion は、ファームウェアが動かしたままでも aios のメモリをさわらないように、起動のとき bus master を切る
+  (pci.rs)。BAR は 1 KiB のもの (Intel の PCH) もある。割り込みは INTx。装置の読み書きできる番地は 32 ビットなので、4 GiB より上のページは下のページに写して運ぶ。
   ストレージは QEMU で 15 MB/s (QEMU の EHCI は 1 ms ごとに進む)。本物の機械ではまだ動かしていない。まだ: isochronous、フレームを
   またぐ split (FSTN)、multi-TT、/sys の companion と uframe_periodic_max、GET_CAPABILITIES の BULK_CONTINUATION (短い転送で次を
   止めないので、言わない)
@@ -320,9 +329,25 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   max3 に、scheduler をつけかえると要求の数とつまみが既定に)。aios で効くのは write_cache (write through なら flush
   しない)、iostats (0 なら /proc/diskstats を数えない)、discard_max_bytes (BLKDISCARD と fstrim の上限) と rotational。
   ほかは覚えて見せるだけ (要求はいちどに 1 つで、先読みとエレベーターはない)。nr_requests のもとのタグの数は Linux と
-  同じ数 (virtio-blk は輪の上限、NVMe は min(MQES + 1, 1024) - 1、SD は 64)。NVMe の atomic write (AWUPF と NAWUPF)
-  はまだないので、その上限は 0。たしかめは test/blkqueue.c (ldiff --root。
+  同じ数 (virtio-blk は輪の上限、NVMe は min(MQES + 1, 1024) - 1、SD は 64)。たしかめは test/blkqueue.c (ldiff --root。
   NVMe は AIOS_DISK_BUS=nvme と、Linux に LINUX_QEMU_ARGS で NVMe のディスクを足して blkqueue nvme0n1)
+- ちぎれずに書く (atomic write): NVMe は Linux の nvme_configure_atomic_write と同じく、Identify の NSFEAT の ATOMICS と
+  NAWUPF (と NABSPF の境) の大きさ、なければ 1 LBA (controller の AWUPF は見ない。NABO があればなし)。ブロックの層の
+  決まり (blk_validate_atomic_write_limits: 2 のべき、1 つの要求に入ると約束できる大きさまで) をとおして queue/ の
+  atomic_write_* と、statx の STATX_WRITE_ATOMIC (unit_min、unit_max、segments_max は 1) と STATX_DIOALIGN に。物理
+  ブロックはその大きさまで (NPWG と NOWS の io_min と io_opt も)。pwritev2 の RWF_ATOMIC は、そろって始まる区画と
+  ディスクを O_DIRECT で開いたときだけ (ほかは EOPNOTSUPP)。しくじりの順は blkdev_write_iter と同じで、1 つの Write の
+  コマンドで書く (分けなければならないものは書かない)。ext4 のファイルは statx の印だけ (0: aios の ext4 はまだ
+  うけつけない)。たしかめは test/atomicw.c (ldiff --root で 28 行同じ。NVMe は blkqueue と同じに Linux に足す)
+- ディスクの数 (/proc/diskstats の 20 列と /sys/block/*/stat の 17 列: Linux の diskstats_show と part_stat_show): 読み、
+  書き、捨てる (BLKDISCARD と fstrim) の回数・セクタ・ms と、flush の回数・ms。数えかたは Linux と同じで、0 にする
+  (Write Zeroes) は書いた数に、捨てるのと 0 にするのはドライバに出したコマンドごとに 1 回、flush はディスク全体にだけ
+  (コマンドを出したら 1 回)。書きこみのキャッシュがあれば、flush は中身のない書きこみとして区画の書いた回数にも 1 回
+  (REQ_PREFLUSH の要求)。ディスクの fsync と fdatasync は Linux の blkdev_fsync と同じく、ファイルシステムを書かずに
+  そのディスクを flush する。cgroup の io.stat の dbytes と dios も (根はディスク全体の数、子は捨てたタスクの入れもの
+  に)。aios は要求をまとめないので「まとめた数」はいつも 0、動いている ms と重みつき ms は 4 つの ms の和。たしかめは
+  test/diskstats.c (ldiff --root で NVMe も virtio-blk も 7 行同じ。Linux には GPT の区画を 1 つ作ったディスクを
+  LINUX_QEMU_ARGS で足し、aios は使っていない最後の区画 (nvme0n1p3、vda3) で)
 - ネット: virtio-net (kernel/src/drivers/net/virtio_net.rs) は Linux と同じく MRG_RXBUF (受けたものが何個のバッファにまたがるか)、
   STATUS、CTRL_VQ と CTRL_RX、CTRL_VLAN、CTRL_MAC_ADDR、CTRL_GUEST_OFFLOADS、GUEST_ANNOUNCE も話しあう。はじめに
   コントロールの輪 (3 つめ) で PROMISC と ALLMULTI を 0 にし、MAC_TABLE_SET で入れる multicast の MAC (IPv6 の
@@ -334,8 +359,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   test/vm.py の mon で `set_link n0 off` / `on` と `announce_self`。まだ: MAC を変える (CTRL_MAC_ADDR)、promisc の旗
 - USB の LAN (kernel/src/drivers/net/ax88772.rs、Linux の drivers/net/usb/asix_*.c と usbnet.c): モジュール asix (`sudo modprobe asix`、
   起動のときなら /etc/modules-load.d)。ASIX AX88772、AX88772A、AX88772B (USB 2.0 で 100 Mbps。番号は Linux の表のもの) を、ほかに口が
-  なければ eth0 に。/sys は …/usbN/N-P/N-P:1.0/net/eth0 で driver は asix。つないだり抜いたりは、いつでも: 抜くと eth0 と番地、道、近所の表が
-  消えて (RTM_DELLINK)、先に待っているサーバーはそのまま、つぎにつないだ口でも待つ。DHCP と IPv6 の番地はリンクが上がってから。PHY は
+  なければ eth0 に。/sys は …/usbN/N-P/N-P:1.0/net/eth0 で driver は asix。起動のときにさしてあっても、見つかるのはカーネルが起きた
+  あとなので、手で決めた番地 (.network のファイル) は networkd -w (networkd.service) が、出てくるのを待ってつける。つないだり
+  抜いたりは、いつでも: 抜くと eth0 と番地、道、近所の表が消えて (RTM_DELLINK)、先に待っているサーバーはそのまま、つぎに
+  つないだ口でも待つ。DHCP と IPv6 の番地はリンクが上がってから。PHY は
   1 秒ごとに (Linux の phylib と同じ) 読み、切れたらリセットしてはじめから決めなおす。QEMU (線の
   速さにはしばられない) での受けは EHCI で 30 MB/s、xHCI で 15 MB/s、送りは xHCI で 14 MB/s、EHCI で 2 MB/s (QEMU の EHCI は 1 ms
   ごとに進み、aios の TCP はその 1 回に 1 つか 2 つずつ出すので)。本物ではまだ動かして
@@ -717,6 +744,6 @@ OUT に集める。3D のないものは `LINUX_GPU=2d test/drm-linux.sh build/d
   たくさん出すものは遅い
 - IN_FENCE_FD は -1 と終わった sync_file だけ。FB_DAMAGE_CLIPS は受けとるが、いつも画面ぜんぶを写す。画面の大きさが
   変わったときのできごと (hotplug) はない
-- /dev/dri は 0666 (Linux は udev が video / render のグループに)。MAP_PRIVATE の mmap も断らない (Linux は EINVAL)
+- /dev/dri の MAP_PRIVATE の mmap を断らない (Linux は EINVAL)
 - 2 値の syncobj の HANDLE_TO_FD と FD_TO_HANDLE に点をわたすと、aios は本流の Linux 7.4 と同じく EINVAL (c2d3a7300695)。
   手本の Alpine の 6.18.64 は 0 (stable に入った 2e3649e23723 を、本流は ee8ade4d9678 でもどした)

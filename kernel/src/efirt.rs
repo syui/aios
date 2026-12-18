@@ -67,6 +67,11 @@ pub fn init() {
     if !tables.is_empty() {
         crate::println!("efi:{}", tables);
     }
+    // efi=noruntime: ファームウェアを呼ばない (Linux と同じ。efivarfs はなくなる)
+    if crate::dtb::arg("efi").is_some_and(|a| a.split(',').any(|o| o == "noruntime")) {
+        crate::println!("efi: runtime services disabled (efi=noruntime)");
+        return;
+    }
     let Some(root) = crate::kalloc::alloc() else { return };
     let root = root as *mut u64;
     paging::init_root(root);

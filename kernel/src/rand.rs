@@ -4,6 +4,7 @@
 //     UEFI の EFI_RNG_PROTOCOL (efi.rs が ExitBootServices の前にもらっておく)、CPU の RNDR (FEAT_RNG があれば)、
 //     乱数の装置 (QEMU の -device virtio-rng-device は virtio_rng.rs、ラズパイのものは bcm2835_rng.rs。
 //     起こしたときに入れ、set_source でつなぐ)。どれも数える (seed)。
+//     どれもなければ (RDRAND より前の CPU の PC など)、時計のゆらぎから (jitter)
 //     時計のカウンタや /dev/urandom に書かれたものもまぜるが、数えない (mix)
 //     数えたものが 256 ビットになれば ready (/proc/sys/kernel/random/entropy_avail が 256)。ready でないうちは
 //     getrandom の GRND_NONBLOCK は EAGAIN。待たせはしない (aios では、あとからもとが来ることがないので)
@@ -177,6 +178,65 @@ fn boot(s: &mut State) {
     reseed(s);
 }
 
+/// 数えたもとが足りないとき、時計のゆらぎから作る (Linux の try_to_generate_entropy)。メモリを読むのにかかる時間は、DRAM の
+/// リフレッシュやキャッシュのようすで読むたびに変わるので、読みながら見たカウンタをみなまぜ、1 ms ごとに 1 ビットと数える
+/// (RDRAND のない PC で測ると、1 ms に読める回数だけでも 6 ビットほどゆらぐ)。
+/// Linux はタイマの割り込み 1 つで 1 ビット。ここは割り込みを開ける前なので、カウンタが 1 ms 進むのを待つ。256 ms ほど
+/// かかる。カウンタが荒くて、つづけて読んでもあまり変わらなければ、そのぶん長く。変わらなすぎれば、あきらめる (どちらも Linux と同じ)
+pub fn jitter() {
+    const TRIAL: usize = 8192;
+    const MAX_PER_BIT: usize = 1000 / 15;
+    if ready() {
+        return;
+    }
+    let mut last = counter();
+    let mut different = 0;
+    for _ in 1..TRIAL {
+        let t = counter();
+        different += (t != last) as usize;
+        last = t;
+    }
+    let want = 256 * TRIAL.div_ceil(different + 1);
+    if want > 256 * MAX_PER_BIT {
+        return;
+    }
+    unsafe extern "C" {
+        static _start: u8;
+        static _sdata: u8;
+    }
+    let text = &raw const _start as usize;
+    let size = &raw const _sdata as usize - text;
+    let tick = arch::counter_freq() / 1000;
+    let mut pool = Blake2s::new(&last.to_le_bytes());
+    let (mut got, mut at, mut before) = (0, 0, (0, 0));
+    for _ in 0..want * 2 {
+        let end = counter() + tick;
+        let mut turns = 0u64;
+        let over = loop {
+            // ページと線をまたいで、まだキャッシュにないところへ
+            at = (at + 4096 + 64) % size;
+            let v = unsafe { core::ptr::read_volatile((text + (at & !7)) as *const u64) };
+            let t = counter();
+            pool.update(&(t ^ v.rotate_left(32)).to_le_bytes());
+            turns += 1;
+            if t >= end {
+                break t - end;
+            }
+        };
+        // 前の 1 ms とまったく同じなら、ゆらいでいないので数えない
+        if (turns, over) != before {
+            got += 1;
+            if got == want {
+                let mut b = pool.finish();
+                seed("jitter", &b);
+                crypto::wipe(&mut b);
+                return;
+            }
+        }
+        before = (turns, over);
+    }
+}
+
 /// 起動のときに、どこからもとをもらったかを出す
 pub fn summary() {
     let (bits, from) = {
@@ -190,7 +250,10 @@ pub fn summary() {
         }
         println!();
     } else {
-        println!("rand: NOT ready, {} bits: no rng-seed in the DTB, EFI_RNG_PROTOCOL, RNDR, virtio-rng or bcm2835-rng (QEMU: -device virtio-rng-device); random numbers can be guessed", bits);
+        println!(
+            "rand: NOT ready, {} bits: no rng-seed in the DTB, EFI_RNG_PROTOCOL, RNDR, virtio-rng or bcm2835-rng (QEMU: -device virtio-rng-device), and the clock is too coarse for jitter; random numbers can be guessed",
+            bits
+        );
     }
 }
 

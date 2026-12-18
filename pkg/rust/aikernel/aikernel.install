@@ -1,0 +1,16 @@
+# 装置のグループ (kernel/src/fs.rs の add_dev_group)。/etc/group は手で変えてあると上書きされず、グループがないまま起動すると
+# デスクトップが画面、キーボード、音を開けないので、なければここで足す (人は wheel と同じ)
+post_install() {
+  local g n
+  for g in audio:996 input:994 render:989 video:985; do
+    n=${g#*:} g=${g%:*}
+    if ! grep -q "^$g:" /etc/group && ! grep -q "^[^:]*:[^:]*:$n:" /etc/group; then
+      echo "$g:x:$n:$(sed -n 's/^wheel:[^:]*:[^:]*://p' /etc/group)" >> /etc/group
+    fi
+    grep -q "^$g:[^:]*:$n:" /etc/group || echo "aikernel: /etc/group: $g should be $n, or the desktop cannot open its devices" >&2
+  done
+}
+
+post_upgrade() {
+  post_install
+}
