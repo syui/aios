@@ -1,5 +1,5 @@
 // aibox の部屋: 自分の根と家を持つ、残る砂場 (machinectl と systemd-nspawn のようなもの。root も docker もいらない)
-//   置き場: $XDG_DATA_HOME/aibox/NAME (なければ ~/.local/share/aibox/NAME)
+//   置き場: $XDG_DATA_HOME/ai.syui.os/box/NAME (なければ ~/.local/share/ai.syui.os/box/NAME)
 //     root/      部屋の根 (aios の base か、--image のもの。持ち主は自分)
 //     room.json  もとの image、環境、シェル、-b のパスなど
 //     run        動いているあいだ、見はり役が fcntl でロックする。その持ち主が見はり役 (カーネルに聞く。書いた番号は信じない)
@@ -12,7 +12,7 @@
 //   (外の端末の口を渡すと、部屋に残ったものが、あとから外の打鍵を読める)。中では uid 0 に見える (本当は外の自分のまま。ap -S が使える)
 //   端末を開くところ (aibox use): $XDG_RUNTIME_DIR/aibox.use に名前。なければ外。起動しなおすと外にもどる。aiterm は、これが
 //   あれば「aibox term」を動かす。部屋に入れないときは、わけを言って終わる (だまって外で開かない)
-use crate::{cstr, end_as, find_image, lo_up, mount, ocistore, seccomp};
+use crate::{cstr, end_as, find_image, lo_up, mount, ocistore, place, seccomp};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -41,8 +41,7 @@ fn os(what: &str) -> String {
 // ---- 置き場 ----
 
 pub fn base() -> PathBuf {
-    let set = |k: &str| std::env::var(k).ok().filter(|v| v.starts_with('/'));
-    set("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(set("HOME").unwrap_or_else(|| "/".into())).join(".local/share")).join("aibox")
+    place::data("box", "aibox")
 }
 
 /// aiwm と同じ置き場 (ssh で入ったときは環境にないので、決まったところを)

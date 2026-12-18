@@ -32,7 +32,7 @@ def sh(cmd, secs=30):
 
 
 def history():
-    return sh("while read -r l; do echo \"$l\" | base64 -d; echo; done < ~/.cache/aiclip/history").splitlines()
+    return sh("while read -r l; do echo \"$l\" | base64 -d; echo; done < ~/.cache/ai.syui.clip/history").splitlines()
 
 
 def steps(q):
@@ -78,7 +78,7 @@ def steps(q):
     q.tap('alt', 'h')
     key('c', 'a')
     check('aiclip keeps both', history() == ['s のコピー', 'a のコピー'], history())
-    check('  in a file only for this user', sh('stat -c %a ~/.cache/aiclip ~/.cache/aiclip/history').split() == ['700', '600'], sh('ls -la ~/.cache/aiclip'))
+    check('  in a file only for this user', sh('stat -c %a ~/.cache/ai.syui.clip ~/.cache/ai.syui.clip/history').split() == ['700', '600'], sh('ls -la ~/.cache/ai.syui.clip'))
     key('x', 'a')
     check('a password is not kept', history() == ['s のコピー', 'a のコピー'], history())
     q.tap('alt', 'l')
@@ -99,7 +99,7 @@ def steps(q):
     check('  and can be pasted', 'paste "s のコピー"' in key('v', 'd'), log('d')[-3:])
     check('aiclip copy', sh('printf "1 行目\\n2 行目" | aiclip copy; aiclip paste') == '1 行目\n2 行目', sh('aiclip paste'))
     check('  in the window too', 'paste "1 行目\\n2 行目"' in key('v', 'd'), log('d')[-3:])
-    check('a big one goes through, but is not kept', sh('head -c 3000000 /dev/zero | tr "\\0" x | aiclip copy; aiclip paste | wc -c; wc -l < ~/.cache/aiclip/history').split() == ['3000000', '3'], sh('wc ~/.cache/aiclip/history'))
+    check('a big one goes through, but is not kept', sh('head -c 3000000 /dev/zero | tr "\\0" x | aiclip copy; aiclip paste | wc -c; wc -l < ~/.cache/ai.syui.clip/history').split() == ['3000000', '3'], sh('wc ~/.cache/ai.syui.clip/history'))
 
     # 履歴の窓: 520x432、右の端から 6 の内側か、アイコンの下
     sh('for i in $(seq 1 30); do echo "line $i of many" | aiclip copy; done; printf "git push origin main" | aiclip copy; printf "日本語の とても長い行 %s" "$(seq -s " " 1 200)" | aiclip copy')

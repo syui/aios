@@ -1,4 +1,4 @@
-# aiclip: クリップボードの履歴 (git.syui.ai の ai/clip の wayland/)。コピーした字をためて (~/.cache/aiclip/history)、さがして、もどす。
+# aiclip: クリップボードの履歴 (git.syui.ai の ai/clip の wayland/)。コピーした字をためて (~/.cache/ai.syui.clip/history)、さがして、もどす。
 #   aiwm のバーにアイコンが出る。端末からは aiclip copy と aiclip paste。
 #   aiwm の ext_data_control_v1 を使うので、r46 からの aiwm が要る。静的なバイナリ
 pkgname=aiclip

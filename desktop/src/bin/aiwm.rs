@@ -34,7 +34,7 @@ mod input;
 mod keys;
 #[path = "../lib/config.rs"]
 mod config;
-#[path = "../lib/place.rs"]
+#[path = "../../../user/src/lib/place.rs"]
 mod place;
 #[path = "../lib/glyph.rs"]
 mod glyph;

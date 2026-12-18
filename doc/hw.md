@@ -621,7 +621,7 @@ aiwm が決めているのは次の 3 つだけなので、ほかのプログラ
 
 どちらも、入れれば aiwm のバーに出る。ソースは git.syui.ai の ai/clip と ai/key の `wayland/` (Mac 用のものと同じリポジトリ)。
 
-- **aiclip**: コピーした字をためる (`~/.cache/aiclip/history`)。アイコンか Mod+Shift+v で窓が出て、打ってさがし、Enter でクリップボードに入る。
+- **aiclip**: コピーした字をためる (`~/.cache/ai.syui.clip/history`)。アイコンか Mod+Shift+v で窓が出て、打ってさがし、Enter でクリップボードに入る。
   パスワードの印 (`x-kde-passwordManagerHint`) のあるものはためない。端末からは `aiclip copy` と `aiclip paste`。
   aiwm の `ext_data_control_v1` を使う。たしかめ: `test/aiclip.py --kernel .`
 - **aikey**: キーボードをつかみ (EVIOCGRAB)、入れかえたキーを `zwp_virtual_keyboard_v1` で aiwm に渡す。そのキーにも bindsym と日本語入力がきく。

@@ -231,7 +231,7 @@ aibox use work / aibox use --none       # 新しい端末を開くところ。ai
   New room で作る (窓を閉じても続く。しくじったわけは、次に開いたときにも出る)。キーは `$mod+Shift+b` (`aibox toggle`)
 - aiterm は、部屋を選んであれば `aibox term` を動かし、窓の題が部屋の名前になる。`-e` のコマンドと、もう開いている端末は変わらない。
   部屋に入れなければ (こわれた、消えた、aibox がない)、わけを出すだけで、外のシェルは開かない
-- 置き場は `~/.local/share/aibox/NAME`。部屋と同じ名前のコマンドを砂場で動かすなら `aibox -- ls`
+- 置き場は `~/.local/share/ai.syui.os/box/NAME`。部屋と同じ名前のコマンドを砂場で動かすなら `aibox -- ls`
 
 たしかめ: test/aibox-room.py (中から出ようとする test/room.c、端末の test/roomtty.c)、test/aibox-bar.py (アイコン、窓、aiterm)。
 
@@ -248,7 +248,7 @@ Claude を起こしたディレクトリの中にしか書けない。root の�
 
 - mcpfs のパッケージ (`ap -S mcpfs`) があれば、ログインのときに /etc/profile.d/aios-mcp.sh がうしろで `aios mcp -q` を
   呼び、managed-mcp.json のサーバーを同じコマンド (aibox の中) で起こしてマウントする。もうマウントしていれば何も
-  せず、切れていれば (ENOTCONN) やりなおす。ログアウトしてもマウントは残る (ログは `~/.cache/mcpfs.log`)
+  せず、切れていれば (ENOTCONN) やりなおす。ログアウトしてもマウントは残る (ログは `~/.cache/ai.syui.os/mcpfs.log`)
 - ツールはコマンドになる: `~/mcp/tools/read_core`、`~/mcp/aish/tools/run --cmd 'ls'`、`~/mcp/search WORD`、`--help` で
   使い方。zsh やスクリプト、MCP を話せないローカルの AI からも、Claude と同じアイの記憶とシェルが使える
 - 外すのは `aios mcp -u`、ログインでしないのは `~/.config/ai.syui.os/no-mcp` を作る。aish --mcp の中では呼ばない (aibox の
@@ -318,7 +318,7 @@ llama bench                                # この機械での速さ (prompt �
 - 見つからなかったコマンドの行 (打ちまちがいや、言葉で書いたこと) は、claude があれば Claude に (aish-claude)、
   なければ llama-server に (aish-local) 渡し、答えを届いたところから出す。`AISH_AI=local` なら claude があっても
   こちら。答えるだけで、コマンドは動かさない
-- 15 分以内の 4 つまでのやりとりを `~/.cache/aish/local.json` (0600) に残して続けて話す。llama-server が止まって
+- 15 分以内の 4 つまでのやりとりを `~/.cache/ai.syui.os/sh/local.json` (0600) に残して続けて話す。llama-server が止まって
   いれば、ふつうの command not found (モデルを置いてあれば、起こし方を 1 度だけ出す)
 - `AISH_LOCAL_URL` (既定 `http://127.0.0.1:8080`。OpenAI と同じ API ならほかのものでも)、`AISH_LOCAL_SYSTEM` (モデルへの
   前置き。空ならなし)、`AISH_LOCAL=0` で止める
@@ -349,11 +349,11 @@ llama.cpp) で文脈ごとたしかめて変換する。変換のサーバー、
 
 - 入れると aiwm のバーに「A」が出る (`aime bar`。ai/me の wayland/src/bar.rs)。押すと小さな窓で、ひらがなか英数をえらぶ。
   はじめは「辞書を取ってくる」も出るので、押す (`aime setup` と同じ: 辞書 (122 万語の sysdict.bin) とモデル (zenz-v3.2-small、
-  Q5_K_M) を `~/.cache/aime` に。130 MB ほど。出したものは `~/.cache/aime/setup.log`)
+  Q5_K_M) を `~/.cache/ai.syui.me` に。130 MB ほど。出したものは `~/.cache/ai.syui.me/setup.log`)
 - 半角/全角 か ctrl+space で あ / A、space で変換と候補 (数字でえらぶ)、enter で確定。
   切りかえのキーと `debug` は `~/.config/ai.syui.me/config.json`
-- `aime bar` が、変換のサーバー (`aime serve`。`~/.cache/aime/aime.sock`) と入力メソッドのフロント (`aime wayland`) を動かしておく (config の exec はいらない。
-  終われば動かしなおし、aiwm といっしょに終わる)。モードは `~/.cache/aime/mode` の「あ」か「A」で、ほかから書いても切りかわる
+- `aime bar` が、変換のサーバー (`aime serve`。`~/.cache/ai.syui.me/aime.sock`) と入力メソッドのフロント (`aime wayland`) を動かしておく (config の exec はいらない。
+  終われば動かしなおし、aiwm といっしょに終わる)。モードは `~/.cache/ai.syui.me/mode` の「あ」か「A」で、ほかから書いても切りかわる
 - x86_64 では AVX2 と FMA のある CPU がいる (Haswell、Zen から)
 - aiwm は sway と同じ入力メソッドのしくみを持つ: クライアントの入力欄は text-input-v3、aime は input-method-v2 で
   キーをつかむ (bindsym のあと)。下書きと確定した字は、作業中の窓の enable した入力欄へ。使わないキーは
@@ -412,4 +412,4 @@ systemd-boot-efi 257) にする。
 build package) は zsh を sh のふり (`emulate -R sh`) で動かす (aios に bash は入れない。pkg/ の PKGBUILD みなと ap の
 .INSTALL を bash と同じに読めることはたしかめた)。ソース (git+、http(s) は fetch、横のファイル)、sha256、.PKGINFO、
 tar と zstd はこちらでする (zstd のコマンドがなければ ruzstd で。速いが -19 ほどは縮まない)。作業の場所は
-~/.cache/aios/build/NAME。root はいらない (ファイルの持ち主は tar の中で root にする)。
+~/.cache/ai.syui.os/build/NAME。root はいらない (ファイルの持ち主は tar の中で root にする)。

@@ -17,7 +17,7 @@ wall, check, vm = fl.wall, fl.check, fl.vm
 CYAN, WHITE = (0x5f, 0xd7, 0xff), (0xe6, 0xea, 0xf4)
 # 窓の 1 行目 (Outside) のまんなかの高さと、行の高さ
 TOP = 96
-ROOMS = '~/.local/share/aibox/'
+ROOMS = '~/.local/share/ai.syui.os/box/'
 ROW = 38
 
 

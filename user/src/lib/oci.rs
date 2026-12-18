@@ -28,9 +28,10 @@
 // 持ち主は 0 (nonroot の家だけ 65532)、
 // 名前の順、gzip に時刻を入れない: 同じパッケージからはいつも同じ digest。
 // OUT が .tar なら OCI archive (docker load、skopeo copy oci-archive:)、ほかは OCI layout のディレクトリ。既定は NAME.tar。
-// パッケージは /etc/aipkg.conf (--conf) の Server から取る。置き場は $XDG_CACHE_HOME/aipkg か ~/.cache/aipkg
+// パッケージは /etc/aipkg.conf (--conf) の Server から取る。置き場は $XDG_CACHE_HOME/ai.syui.os/pkg か ~/.cache/ai.syui.os/pkg
 // (/var/cache/aipkg にチェックサムの合うものがあれば、それを使う)。root でなくてよい
 use crate::ocistore::{self, Ref};
+use crate::place;
 use crate::{dep_name, die, fetch_any, fetch_any_to, get, list, parse_conf, parse_desc, parse_pkginfo, provider, sha256_file, sha256_hex, tar_reader, write_desc, Desc, CACHE, CONF};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -88,14 +89,6 @@ fn norm(p: &str) -> String {
 
 fn parent(p: &str) -> &str {
     p.rsplit_once('/').map_or("", |(d, _)| d)
-}
-
-/// 置き場 ($XDG_CACHE_HOME/aipkg か ~/.cache/aipkg)
-fn cache_dir() -> String {
-    match std::env::var("XDG_CACHE_HOME") {
-        Ok(d) if !d.is_empty() => format!("{}/aipkg", d),
-        _ => format!("{}/.cache/aipkg", std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())),
-    }
 }
 
 /// aios.db (tar) の中身: 名前 → desc
@@ -588,7 +581,7 @@ pub fn main(args: &[String]) {
         }
     }
     let order = closure(&pkgs, &sync);
-    let cache = cache_dir();
+    let cache = place::cache("pkg", "aipkg").to_string_lossy().into_owned();
     let work = format!("{}/image-{}", cache, std::process::id());
     let root = format!("{}/root", work);
     fs::create_dir_all(&root).unwrap_or_else(|e| die(format!("{}: {}", root, e)));
@@ -1070,7 +1063,7 @@ fn rm(names: &[String]) {
             let _ = fs::remove_file(e.path());
         }
     }
-    for e in fs::read_dir(ocistore::base().join("rootfs")).into_iter().flatten().flatten() {
+    for e in fs::read_dir(ocistore::roots()).into_iter().flatten().flatten() {
         let n = e.file_name().to_string_lossy().to_string();
         if !roots.contains(&n) {
             let _ = ocistore::remove_all(&e.path());

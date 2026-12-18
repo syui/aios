@@ -30,10 +30,10 @@ case $1 in
 bar|panel) exec /tmp/aime "$@" ;;
 wayland) exec sleep 1002 ;;
 serve) exec sleep 1001 ;;
-setup) cd ~/.cache/aime; mkdir -p mozc v2/models; head -c 3000000 /dev/zero > mozc/a; sleep 6; touch v2/sysdict.bin v2/models/zenz-v3.2-small.gguf ;;
+setup) cd ~/.cache/ai.syui.me; mkdir -p mozc v2/models; head -c 3000000 /dev/zero > mozc/a; sleep 6; touch v2/sysdict.bin v2/models/zenz-v3.2-small.gguf ;;
 esac
 X
-chmod 755 /tmp/aime.sh; rm -rf ~/.cache/aime /tmp/aime.log'''
+chmod 755 /tmp/aime.sh; rm -rf ~/.cache/ai.syui.me /tmp/aime.log'''
 
 
 def sh(cmd, secs=30):
@@ -72,7 +72,7 @@ def steps(q):
         return (a + b) // 2, frozenset((x - a, y) for x in range(a, b + 1) for y in range(4, 24) if sum(px(x, y)) > 400)
 
     started = lambda what: len(re.findall(r'(?m)^%s ' % what, sh('cat /tmp/aime.log 2>/dev/null')))
-    mode = lambda: sh('cat ~/.cache/aime/mode 2>/dev/null')
+    mode = lambda: sh('cat ~/.cache/ai.syui.me/mode 2>/dev/null')
     check('no program, no icon', icon() is None)
     sh('sudo cp /tmp/aime.sh /usr/bin/aime')
     check('installed: the icon is there in a few seconds', until(icon), icon())
@@ -110,7 +110,7 @@ def steps(q):
     click(ix, 12)
     check('  chosen next time', near(dot(0), GOLD) and not near(dot(1), GOLD), (dot(0), dot(1)))
     q.tap('esc')
-    sh('echo A > ~/.cache/aime/mode')
+    sh('echo A > ~/.cache/ai.syui.me/mode')
     time.sleep(0.5)
     now = icon()
     check('changed by another program: the icon follows', now and now[1] == latin, now)
@@ -120,7 +120,7 @@ def steps(q):
     check('get the dictionary: aime setup runs', started('setup') == 1, sh('cat /tmp/aime.log'))
     vm('shot', wall.OUT + '/aime-setup.ppm')
     q.tap('esc')
-    check('  it goes on without the panel, then aime serve runs', until(lambda: started('serve') == 1), sh('cat /tmp/aime.log; ls -R ~/.cache/aime'))
+    check('  it goes on without the panel, then aime serve runs', until(lambda: started('serve') == 1), sh('cat /tmp/aime.log; ls -R ~/.cache/ai.syui.me'))
     click(ix, 12)
     check('  nothing more to get', not near(shot()[2](left + W // 2, 34 + 38 + 2 * 34 + 30), BACK))
     q.tap('esc')

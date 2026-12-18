@@ -4,7 +4,7 @@
 // (aios には GNU tar や zstd のコマンドがない)。
 //   source: git+URL (#tag= #commit= #branch=)、http(s) (fetch で取る)、PKGBUILD の横のファイル。NAME::URL で名前
 //   sha256sums: SKIP 以外は確かめる。install=: パッケージの .INSTALL になる
-//   作業の場所は ~/.cache/aios/build/NAME (src/ と pkg/)
+//   作業の場所は ~/.cache/ai.syui.os/build/NAME (src/ と pkg/)
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -243,8 +243,7 @@ pub fn build(startdir: &Path, dest: &Path) -> Result<PathBuf, String> {
     if name.is_empty() {
         return Err("PKGBUILD: no pkgname".into());
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let work = PathBuf::from(home).join(".cache/aios/build").join(&name);
+    let work = crate::place::cache("build", "aios/build").join(&name);
     let (srcdir, pkgdir) = (work.join("src"), work.join("pkg"));
     std::fs::create_dir_all(&srcdir).map_err(|e| format!("{}: {}", srcdir.display(), e))?;
     sources(&v, &startdir, &srcdir)?;

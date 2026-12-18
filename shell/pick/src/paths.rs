@@ -1,7 +1,7 @@
 // 使ったパスの順位 (zoxide / fasd と同じ考え: 使った回数 × 新しさ)
 //   コマンドの行に出てきた、ほんとうにあるファイルとディレクトリを覚える (preexec の行を precmd で確かめる。
 //   動かしたあとにできたファイルも入る)。cd したディレクトリも
-//   ~/.cache/aish/paths に 1 行 1 つの JSON { path, rank, time }。.cache なのでイメージには入らない
+//   ~/.cache/ai.syui.os/sh/paths に 1 行 1 つの JSON { path, rank, time }。.cache なのでイメージには入らない
 use aish_plugin::{Value, json};
 use std::path::{Component, Path, PathBuf};
 
@@ -29,7 +29,7 @@ fn now() -> u64 {
 
 impl Db {
     pub fn open(home: &str, histfile: &str) -> Db {
-        let file = if home.is_empty() { String::new() } else { format!("{}/.cache/aish/paths", home) };
+        let file = if home.is_empty() { String::new() } else { aish_plugin::cache().join("paths").to_string_lossy().into_owned() };
         let mut db = Db { file, home: home.to_string(), list: Vec::new(), seen: None };
         if !db.load() {
             // はじめて: 履歴にある / か ~ で始まるパスから

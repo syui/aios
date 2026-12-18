@@ -25,6 +25,9 @@
 pub use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
+#[path = "../../../user/src/lib/place.rs"]
+mod place;
+
 /// プロトコルの版 (hello の version)。2 で tools が増えた
 pub const VERSION: u64 = 2;
 
@@ -536,7 +539,7 @@ pub fn rg_text(v: &Value) -> String {
     v["text"].as_str().map(String::from).unwrap_or_default()
 }
 
-/// 使ったパスの順位 (aish-pick が ~/.cache/aish/paths に書く) の点: 使った回数 × 新しさ
+/// 使ったパスの順位 (aish-pick が ~/.cache/ai.syui.os/sh/paths に書く) の点: 使った回数 × 新しさ
 /// (1 時間以内 4 倍、1 日 2 倍、1 週間 0.5 倍、それより前 0.25 倍。z と同じ)
 pub fn frecency(rank: f64, time: u64, now: u64) -> f64 {
     let age = now.saturating_sub(time);
@@ -557,10 +560,15 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// aish とプラグインのキャッシュ (~/.cache/ai.syui.os/sh)
+pub fn cache() -> std::path::PathBuf {
+    place::cache("sh", "aish")
+}
+
 /// パス → 点 (aish-pick の paths。ほかのプラグインが「よく使うものを先に」並べるのに使う)
-pub fn path_scores(home: &str) -> std::collections::HashMap<String, f64> {
+pub fn path_scores() -> std::collections::HashMap<String, f64> {
     let t = now();
-    let text = std::fs::read_to_string(format!("{}/.cache/aish/paths", home)).unwrap_or_default();
+    let text = std::fs::read_to_string(cache().join("paths")).unwrap_or_default();
     text.lines()
         .filter_map(parse)
         .filter_map(|v| Some((v["path"].as_str()?.to_string(), frecency(v["rank"].as_f64().unwrap_or(1.0), v["time"].as_u64().unwrap_or(0), t))))

@@ -139,12 +139,7 @@ fn main() {
     };
     let mut snaps: Vec<Snap> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
-    let mut home = String::new();
     aish_plugin::run(spec, |ev, v| match ev {
-        "hello" => {
-            home = s(v, "home").to_string();
-            json!({})
-        }
         "tool" => {
             GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let a = &v["args"];
@@ -153,7 +148,7 @@ fn main() {
                 "read" => read(s(v, "pwd"), &path, a),
                 "edit" => edit(s(v, "pwd"), &path, a, &mut snaps),
                 "write" => write(&path, s(a, "content").as_bytes(), &mut snaps),
-                "grep" => grep(s(v, "pwd"), a, &home, &mut hits),
+                "grep" => grep(s(v, "pwd"), a, &mut hits),
                 "hit" => hit(a, &hits),
                 "each" => each(a, &mut hits, &mut snaps),
                 "sed" => sed(&path, a, &mut snaps),
@@ -236,7 +231,7 @@ fn clip_line(l: &str) -> String {
     format!("{}…(+{} chars)", head, l.chars().count() - LINE_MAX)
 }
 
-fn grep(pwd: &str, a: &Value, home: &str, hits: &mut Vec<Hit>) -> Value {
+fn grep(pwd: &str, a: &Value, hits: &mut Vec<Hit>) -> Value {
     let mut r = grep_raw(pwd, a);
     // 文字として何もなく、pattern が正規表現の形なら、正規表現として探しなおす (regex: true を忘れたとき。
     // a|b や with_json\( を文字として探すと、何もないとしか答えなかった)
@@ -251,7 +246,7 @@ fn grep(pwd: &str, a: &Value, home: &str, hits: &mut Vec<Hit>) -> Value {
     }
     if r.get("error").is_none() {
         let ms = r["matches"].as_array().cloned().unwrap_or_default();
-        r["matches"] = json!(number(ms, pwd, home, hits));
+        r["matches"] = json!(number(ms, pwd, hits));
     }
     r
 }
@@ -264,8 +259,8 @@ fn looks_like_regex(p: &str) -> bool {
 
 /// 見つけたものを、よく使うファイルが先になるように並べ (ファイルの中の順はそのまま)、
 /// 見つけた行に番号 n をつけて hits に覚える。長い行はここで切る
-fn number(ms: Vec<Value>, pwd: &str, home: &str, hits: &mut Vec<Hit>) -> Vec<Value> {
-    let scores = aish_plugin::path_scores(home);
+fn number(ms: Vec<Value>, pwd: &str, hits: &mut Vec<Hit>) -> Vec<Value> {
+    let scores = aish_plugin::path_scores();
     // ファイルごとのかたまり (出てきた順)
     let mut blocks: Vec<(String, Vec<Value>)> = Vec::new();
     for m in ms {

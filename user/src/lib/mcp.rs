@@ -16,7 +16,8 @@
 // ログの「connecting to NAME」から見つけて外し、のこりでやりなおす (外のサーバーが落ちていても、アイの記憶とシェルは使える。
 // 手元のもの (stdio) は、起きるのが遅かっただけかもしれないので、1 度はそのままやりなおす)。
 // ログインのときに /etc/profile.d/aios-mcp.sh がうしろで aios mcp -q を呼ぶ (mcpfs のパッケージがあれば)。
-// mcpfs-fusefs はセッションを分けて (setsid) 動きつづけ、ログアウトしてもマウントは残る。ログは ~/.cache/mcpfs.log
+// mcpfs-fusefs はセッションを分けて (setsid) 動きつづけ、ログアウトしてもマウントは残る。ログは ~/.cache/ai.syui.os/mcpfs.log
+use crate::place;
 use std::io::ErrorKind;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -25,8 +26,6 @@ use std::time::{Duration, Instant};
 const CONFIG: &str = "/etc/claude-code/managed-mcp.json";
 /// 自分で足すサーバー (HOME からの場所)
 const USER_CONFIG: &str = ".config/ai.syui.os/mcp.json";
-/// はじめの場所。残っていれば移す
-const OLD_CONFIG: &str = ".config/aios";
 /// サーバーの目録 (ツールの一覧など) を読みおわるまで待つ長さ。mcpfs はみなを読んでからマウントする (つなぐのを
 /// あきらめるのは 120 秒。それより少し長く)
 const WAIT: Duration = Duration::from_secs(130);
@@ -37,19 +36,6 @@ struct Server {
     args: Vec<String>,
     env: Vec<(String, String)>,
     local: bool,
-}
-
-/// ~/.config/aios の mcp.json と no-mcp を ~/.config/ai.syui.os に (同じ名前のものがあれば、そのまま)
-fn move_config(home: &str) {
-    let (old, new) = (std::path::Path::new(home).join(OLD_CONFIG), std::path::Path::new(home).join(USER_CONFIG));
-    let new = new.parent().unwrap();
-    for name in ["mcp.json", "no-mcp"] {
-        if old.join(name).exists() && !new.join(name).exists() {
-            let _ = std::fs::create_dir_all(new);
-            let _ = std::fs::rename(old.join(name), new.join(name));
-        }
-    }
-    let _ = std::fs::remove_dir(old);
 }
 
 pub fn main(args: &[String]) {
@@ -65,15 +51,17 @@ pub fn main(args: &[String]) {
     let home = home.trim_end_matches('/');
     let dir = args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_else(|| format!("{}/mcp", home));
     let dir = absolute(&dir);
-    let cache = format!("{}/.cache", home);
-    let _ = std::fs::create_dir_all(&cache);
+    let (lock, log_path) = (place::cache("mcpfs.lock", "mcpfs.lock"), place::cache("mcpfs.log", "mcpfs.log"));
+    let log_path = log_path.to_string_lossy().into_owned();
+    let _ = std::fs::create_dir_all(lock.parent().unwrap());
     // 2 つのログインがいっしょに呼んでも 1 つだけマウントするように、終わるまで (マウントを見るまで) ロックを持つ
     // (Rust の開くファイルは O_CLOEXEC なので mcpfs-fusefs には渡らない)
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(format!("{}/mcpfs.lock", cache));
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock);
     if let Ok(l) = &lock {
         unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(l), libc::LOCK_EX) };
     }
-    move_config(home);
+    let config = place::config("mcp.json", "aios/mcp.json");
+    place::config("no-mcp", "aios/no-mcp");
     let alive = mounted(&dir).then(|| std::fs::read_dir(&dir).map(|_| ()));
     if unmount {
         match alive {
@@ -102,14 +90,13 @@ pub fn main(args: &[String]) {
     {
         std::process::exit(1);
     }
-    let mut servers = servers(&format!("{}/{}", home, USER_CONFIG));
+    let mut servers = servers(&config.to_string_lossy());
     if servers.is_empty() {
         fail(&format!("mcpServers がない ({} と ~/{})", CONFIG, USER_CONFIG));
     }
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fail(&format!("{}: {}", dir, e));
     }
-    let log_path = format!("{}/mcpfs.log", cache);
     let log = std::fs::File::create(&log_path).unwrap_or_else(|e| fail(&format!("{}: {}", log_path, e)));
     let mut again: Vec<String> = Vec::new();
     loop {

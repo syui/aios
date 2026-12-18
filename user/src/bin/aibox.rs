@@ -23,7 +23,7 @@
 //   container image (OCI) をそのまま動かす (docker run のかわり。root も docker もいらない)。IMAGE は
 //   ap image -o X.tar で作ったもの (OCI のアーカイブ。置き場に入れる)、OCI layout のディレクトリ (パスは / ./ ../ で
 //   始めるか .tar で終わる)、置き場の名前
-//   (ghcr.io/syui/aios-node:26.13.1、alpine:3.22。なければ ap image pull で取る)。層は ~/.cache/aios/rootfs に一度だけひろげる。
+//   (ghcr.io/syui/aios-node:26.13.1、alpine:3.22。なければ ap image pull で取る)。層は ~/.cache/ai.syui.os/rootfs に一度だけひろげる。
 //   ユーザーの namespace で自分を image の User (の uid と gid) に見せ、マウントの namespace で image の根を読むだけにして
 //   chroot する。/tmp と /dev は空の tmpfs (/dev は null zero full random urandom tty だけ)、/proc はこの中のもの、
 //   /etc/hosts と /etc/resolv.conf は外のもの、家 (/etc/passwd の) が空のディレクトリなら tmpfs。-b で外のパスを中へ
@@ -35,6 +35,8 @@
 mod landlock;
 #[path = "../lib/ocistore.rs"]
 mod ocistore;
+#[path = "../lib/place.rs"]
+mod place;
 #[path = "../lib/room.rs"]
 mod room;
 #[path = "../lib/roomui.rs"]

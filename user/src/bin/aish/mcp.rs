@@ -42,15 +42,15 @@ const MAX_RUN_MS: u64 = 50_000;
 static PROTO: [AtomicI32; 2] = [AtomicI32::new(-1), AtomicI32::new(-1)];
 static ERR_FD: AtomicI32 = AtomicI32::new(2);
 
-/// サーバーの知らせ: もとの標準エラー (loud なら) と ~/.cache/aish/mcp.log に 1 行
+/// サーバーの知らせ: もとの標準エラー (loud なら) と ~/.cache/ai.syui.os/sh/mcp.log に 1 行
 fn note(msg: &str, loud: bool) {
     let line = format!("aish --mcp (pid {}): {}\n", unsafe { libc::getpid() }, msg);
     if loud {
         let fd = ERR_FD.load(Ordering::Relaxed);
         unsafe { libc::write(fd, line.as_ptr() as *const _, line.len()) };
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let dir = std::path::Path::new(&home).join(".cache/aish");
+    if std::env::var_os("HOME").is_some() {
+        let dir = crate::place::cache("sh", "aish");
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("mcp.log")) {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());

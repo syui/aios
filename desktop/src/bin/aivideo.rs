@@ -18,7 +18,7 @@ mod glyph;
 mod keys;
 #[path = "../lib/panel.rs"]
 mod panel;
-#[path = "../lib/place.rs"]
+#[path = "../../../user/src/lib/place.rs"]
 mod place;
 #[path = "../lib/text.rs"]
 mod text;
@@ -57,7 +57,7 @@ fn home() -> PathBuf {
 }
 
 fn conf_dir() -> PathBuf {
-    place::dir("video", "aivideo")
+    place::config("video", "aivideo")
 }
 
 fn now() -> u64 {

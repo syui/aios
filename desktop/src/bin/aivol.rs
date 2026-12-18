@@ -16,7 +16,7 @@ mod glyph;
 mod keys;
 #[path = "../lib/panel.rs"]
 mod panel;
-#[path = "../lib/place.rs"]
+#[path = "../../../user/src/lib/place.rs"]
 mod place;
 #[path = "../lib/text.rs"]
 mod text;
@@ -130,7 +130,7 @@ struct State(BTreeMap<String, String>);
 
 impl State {
     fn path() -> PathBuf {
-        place::dir("vol", "aivol").join("state")
+        place::config("vol", "aivol").join("state")
     }
 
     fn load() -> State {

@@ -2,7 +2,7 @@
 // と、変えたままのファイル。push (origin のいまのブランチ、aish.ship.push の refspec)、aish.ship.after のコマンド
 // (ミラーなど)、それから publish が要るなら (最後に出したもの (GitHub の release の target_commitish) から
 // aish.ship.paths の下が変わっていれば) aish.ship.publish をうしろで動かし、要らなければ CI を待つ。
-// 1 回に 50 秒まで。まだなら running: true で、もう一度呼ぶと続きを見る (状態は ~/.cache/aish/ship/ に。aish や
+// 1 回に 50 秒まで。まだなら running: true で、もう一度呼ぶと続きを見る (状態は ~/.cache/ai.syui.os/sh/ship/ に。aish や
 // プラグインを作りなおしても続けられる)。設定はリポジトリの git config:
 //   aish.ship.push     origin に送るほかの refspec (いくつでも。例 HEAD:main)
 //   aish.ship.after    push のあとに動かすコマンド (いくつでも。例 sh bin/gitea.sh os)
@@ -46,11 +46,10 @@ fn cfg(top: &str) -> Cfg {
     }
 }
 
-/// うしろの publish の記録 (~/.cache/aish/ship/NAME.json と .log)
+/// うしろの publish の記録 (~/.cache/ai.syui.os/sh/ship/NAME.json と .log)
 fn state_path(top: &str) -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let name: String = top.trim_matches('/').replace('/', "_");
-    std::path::Path::new(&home).join(".cache/aish/ship").join(format!("{}.json", name))
+    aish_plugin::cache().join("ship").join(format!("{}.json", name))
 }
 
 fn under(paths: &[String], file: &str) -> bool {
@@ -353,6 +352,6 @@ mod tests {
     #[test]
     fn state_names() {
         let p = state_path("/home/user/aios");
-        assert!(p.ends_with(".cache/aish/ship/home_user_aios.json"));
+        assert!(p.ends_with("sh/ship/home_user_aios.json"));
     }
 }

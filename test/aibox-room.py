@@ -59,7 +59,7 @@ def main():
         o = sh("aibox new '%s'; echo rc $?" % bad)
         check('no room named %r' % bad, o.endswith('rc 1'), o)
     check('not twice', 'already' in sh('aibox new one'))
-    check('nothing half made', sh('ls -A ~/.local/share/aibox') == 'one', sh('ls -A ~/.local/share/aibox'))
+    check('nothing half made', sh('ls -A ~/.local/share/ai.syui.os/box') == 'one', sh('ls -A ~/.local/share/ai.syui.os/box'))
 
     # 入る
     o = sh("""aibox shell one -- sh -c 'id -u; hostname; pwd; echo $HOME $SHELL; uname -s'""")
@@ -72,7 +72,7 @@ def main():
     check('a package in the room only', 'tree v' in o and o.endswith('out 1'), o)
 
     # 外へ手がとどかない
-    sh('echo x > ~/secret; cp /usr/bin/room-test ~/.local/share/aibox/one/root/usr/bin/room-test')
+    sh('echo x > ~/secret; cp /usr/bin/room-test ~/.local/share/ai.syui.os/box/one/root/usr/bin/room-test')
     o = sh('sleep 100 & aibox shell one room-test $! $HOME/secret; kill $!')
     check('no way out (test/room.c)', 'room: 0 failed' in o, '\n'.join(l for l in o.split('\n') if not l.startswith('ok')))
     o = sh('timeout 100 roomtty one 2>&1 | grep -a "^ok\\|^FAIL\\|^roomtty"', 120)
@@ -92,14 +92,18 @@ def main():
 
     # 複製
     sh("aibox shell one -- sh -c 'cd /root; echo a > a; ln a b; ln -s a c; mkdir -m 700 d; echo x > d/x; chmod 0 d/x; touch -d 2001-02-03 a'")
-    o = sh('aibox clone one two; aibox clone one two; cd ~/.local/share/aibox; for r in one two; do (cd $r/root; find . -xdev \\( -type f -o -type l \\) ! -name hosts ! -name hostname | sort | xargs ls -ld --time-style=+%s 2>/dev/null | awk \'{ $2 = ""; print }\' | sha256sum); done | uniq | wc -l; stat -c "%h %Y" two/root/root/a; stat -c %a two/root/root/d/x', 120)
+    o = sh('aibox clone one two; aibox clone one two; cd ~/.local/share/ai.syui.os/box; for r in one two; do (cd $r/root; find . -xdev \\( -type f -o -type l \\) ! -name hosts ! -name hostname | sort | xargs ls -ld --time-style=+%s 2>/dev/null | awk \'{ $2 = ""; print }\' | sha256sum); done | uniq | wc -l; stat -c "%h %Y" two/root/root/a; stat -c %a two/root/root/d/x', 120)
     check('a copy', 'already' in o and o.split('\n')[-3:] == ['1', '2 981158400', '0'], o)
     o = sh("aibox shell two -- sh -c 'hostname; echo changed > /root/a; rm -rf /usr/share'; aibox shell one cat /root/a; aibox shell one ls -d /usr/share")
     check('a copy of its own', o == 'two\na\n/usr/share', o)
 
     # -b と --no-net
     sh('mkdir -p ~/shared ~/ro; echo r > ~/ro/r')
-    o = sh('aibox new -b ~/shared:/work -b ~/ro:/ro:ro --no-net --image nothere:1 three; echo "rc $?"; ls -A ~/.local/share/aibox | tr "\\n" " "')
+    # はじめの置き場 (share/aibox) にある部屋は、移って、そのまま入れる
+    o = sh('cd ~/.local/share; mv ai.syui.os/box aibox; rmdir ai.syui.os; aibox shell two pwd; echo "rc $?"; ls -A ai.syui.os/box | tr "\\n" " "; ls -d aibox')
+    check('rooms in the old place are moved', 'rc 0' in o and 'one two' in o and 'No such file' in o, o)
+
+    o = sh('aibox new -b ~/shared:/work -b ~/ro:/ro:ro --no-net --image nothere:1 three; echo "rc $?"; ls -A ~/.local/share/ai.syui.os/box | tr "\\n" " "')
     check('a missing image', 'rc ' in o and 'three' not in o.split('\n')[-1], o)
     o = sh('aibox new -b ~/shared:/work -b ~/ro:/ro:ro --no-net three > /dev/null; aibox shell three -- sh -c \'echo w > /work/w; cat /ro/r; echo x > /ro/x; ls /sys/class/net /proc/sys/net/ipv4/conf 2>/dev/null; readlink /proc/self/ns/net\'; cat ~/shared/w; test -e ~/ro/x || echo intact; readlink /proc/self/ns/net', 200)
     nets = re.findall(r'net:\[\d+\]', o)
@@ -112,7 +116,7 @@ def main():
     # 中にいたものが、マウントするところを外へのリンクにすりかえた
     sh('mkdir ~/victim')
     for d in ('run', 'proc', 'dev', 'tmp'):
-        o = sh('cd ~/.local/share/aibox/two/root; mv %s .kept; ln -s $HOME/victim %s; aibox shell two true; echo "rc $?"; ls -A ~/victim | wc -l; rm %s; mv .kept %s' % ((d,) * 4))
+        o = sh('cd ~/.local/share/ai.syui.os/box/two/root; mv %s .kept; ln -s $HOME/victim %s; aibox shell two true; echo "rc $?"; ls -A ~/victim | wc -l; rm %s; mv .kept %s' % ((d,) * 4))
         check('/%s is a link to outside' % d, 'is not a directory' in o and o.endswith('rc 1\n0'), o)
 
     # 端末を開くところ
@@ -120,15 +124,15 @@ def main():
     o = sh('aibox toggle; aibox use two; aibox use; aibox ls; aibox rm two; aibox toggle; aibox use; aibox toggle; aibox use; aibox use --none; aibox use; aibox use nothere')
     check('choose, and go out and back', 'which room?' in o and o.split('\n')[1] == 'two' and re.search(r'^\* two', o, re.M) and 'aibox use --none, first' in o and o.split('\n')[-4:] == ['outside', 'two', 'outside', 'aibox: nothere: no such room (aibox ls)'], o)
     check('aibox term opens the room', sh('aibox use two; echo hostname | aibox term').endswith('two'))
-    sh('mv ~/.local/share/aibox/two/root ~/.local/share/aibox/two/gone')
+    sh('mv ~/.local/share/ai.syui.os/box/two/root ~/.local/share/ai.syui.os/box/two/gone')
     o = sh('echo hostname | aibox term; echo "rc $?"')
     check('a broken room does not open outside', 'does not open outside' in o and 'aios\n' not in o and o.endswith('rc 1'), o)
-    sh('mv ~/.local/share/aibox/two ~/.local/share/aibox/away')
+    sh('mv ~/.local/share/ai.syui.os/box/two ~/.local/share/ai.syui.os/box/away')
     o = sh('echo hostname | aibox term; echo "rc $?"; aibox use --none')
     check('a missing room does not open outside', 'does not open outside' in o and o.endswith('rc 1'), o)
 
     # 消す
-    o = sh('rm -rf ~/.local/share/aibox/away; aibox rm one three; aibox ls; ls -A ~/.local/share/aibox; ps ax | grep -c "[r]oom-init"')
+    o = sh('rm -rf ~/.local/share/ai.syui.os/box/away; aibox rm one three; aibox ls; ls -A ~/.local/share/ai.syui.os/box; ps ax | grep -c "[r]oom-init"')
     check('remove', o == '.last\n0', o)
     # 砂場はこれまでどおり
     check('the sandbox as before', sh('aibox -- ls -d /usr; cd /usr/bin; aibox ls | head -1; aibox -- sh -c "echo \\$\\$"').split('\n')[0] == '/usr')

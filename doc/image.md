@@ -28,7 +28,7 @@ ap image [--conf FILE] [-o OUT] DEF.json   # OUT が .tar なら OCI のアー�
   (nonroot の家だけ 65532)、名前の順、gzip の時刻は 0。x86_64 の Linux で作っても aios の中で作っても 1 バイトもちがわない
 - 注: manifest に `ai.syui.aios.packages` (入れたパッケージと版)、層に `ai.syui.aios.package`、config に
   org.opencontainers.image.* (source は github.com/syui/aios)
-- パッケージは `$XDG_CACHE_HOME/aipkg` (なければ ~/.cache/aipkg) に取る (/var/cache/aipkg に同じ sha256 があればそれ)
+- パッケージは `$XDG_CACHE_HOME/ai.syui.os/pkg` (なければ ~/.cache/ai.syui.os/pkg) に取る (/var/cache/aipkg に同じ sha256 があればそれ)
 
 | image | 中身 | 大きさ (gzip) |
 |---|---|---|
@@ -156,14 +156,14 @@ aibox --image ghcr.io/syui/aios-node:26.15.0 -e 'console.log(process.version)'  
 aibox -b ~/app:/app:ro -e NODE_ENV=production --image ghcr.io/syui/aios-node:26.15.0 /app/main.js
 aibox --image public.ecr.aws/docker/library/alpine:3.22 sh                         # よその image も (この機械の CPU のもの)
 aibox --image ./node.tar                                                          # ap image -o で作ったもの
-ap image pull NAME... / ap image ls / ap image rm NAME...                         # 置き場 (~/.cache/aios/images)
+ap image pull NAME... / ap image ls / ap image rm NAME...                         # 置き場 (~/.cache/ai.syui.os/images)
 ```
 
 - 置き場は OCI の image layout。`ap image pull` は registry の API で名前のない人として (401 なら Bearer の token)。index
   なら linux/arm64 のもの。blob は sha256 をたしかめてから置き、ほかのホストへのリダイレクト (CDN) には Authorization を
   見せない (http.rs)。アーカイブ (パスが / ./ ../ で始まるか .tar で終わる) は `localhost/TITLE:VER` の名前に。`rm` は使わ
   なくなった blob とひろげた根も消す
-- 根: 層を `~/.cache/aios/rootfs/HEX` (manifest の sha256) に一度だけひろげる (whiteout も。setuid、デバイス、FIFO は入れ
+- 根: 層を `~/.cache/ai.syui.os/rootfs/HEX` (manifest の sha256) に一度だけひろげる (whiteout も。setuid、デバイス、FIFO は入れ
   ない)
 - uname は linux の形 (sysname Linux、release `7.4.0-aios-...`。glibc を静的につないだものは release の版を見る)。
   `--uname aios` で aios の形のまま

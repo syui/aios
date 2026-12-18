@@ -1,10 +1,10 @@
 # aios (aarch64 と x86_64) 用。bin/mkpkg.sh pkg/rust/aime。x86_64 は AVX2 と FMA のある CPU (Haswell、Zen から)
 # aime: 日本語の入力メソッド (git.syui.ai の ai/me)。mozc の辞書のラティスを下書きにし、zenz (かな漢字変換の言語
 #   モデル。llama.cpp で動かす) で文脈ごとたしかめて変換する
-#   aime serve: 変換のサーバー。ほかに CLI (aime setup で辞書とモデルを ~/.cache/aime に取ってくる、aime convert ...)
+#   aime serve: 変換のサーバー。ほかに CLI (aime setup で辞書とモデルを ~/.cache/ai.syui.me に取ってくる、aime convert ...)
 #   aime wayland: Wayland の input-method-unstable-v2 のフロント。キーを aime serve の
 #     入力セッションに送り、候補を zwp_input_popup_surface_v2 に描く。扱わないキーは virtual-keyboard-v1 で素通し。
-#     切りかえは 半角/全角 か ctrl+space。モード (あ / A) は ~/.cache/aime/mode
+#     切りかえは 半角/全角 か ctrl+space。モード (あ / A) は ~/.cache/ai.syui.me/mode
 #   aime bar: aiwm のバーのアイコン (あ / A)。上の 2 つを動かしておき、押すと (aime panel) モードをえらぶ窓
 #   llama.cpp (C++) は本家 (aime の submodule llama/llama.cpp) を aime-llama (llama/build.rs) が cmake と Zig の c++ で作る。Linux では -lstdc++ をつなぐので、同じ Zig で作った
 #   libc++ と libc++abi を指す libstdc++.a (リンカのスクリプト) を置いて、静的なバイナリにする。libxkbcommon も静的に

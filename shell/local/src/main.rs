@@ -4,7 +4,7 @@
 //   変える) に渡し、答えを届いたところから端末に出す。Ctrl-C で止まる (聞く子 (aish-local --ask) を自分の
 //   プロセスグループにして、そのあいだ端末の前に出す。aish-claude と同じ)。
 //   答えるだけで、コマンドは動かさない (小さいモデルなので。手を動かすのは Claude と aish --mcp)。
-//   少し前のやりとり (15 分以内の 4 つまで) を ~/.cache/aish/local.json に残し、続けて話せるようにする。
+//   少し前のやりとり (15 分以内の 4 つまで) を ~/.cache/ai.syui.os/sh/local.json に残し、続けて話せるようにする。
 //   llama-server が動いていなければ何もしない (aish がいつもどおり "command not found")。モデルを置いてあれば
 //   (/var/lib/ai/model.gguf)、起こし方を 1 度だけ出す。AISH_LOCAL=0 でも何もしない。
 //   モデルへの前置き (どこで、なぜ届いたか) は AISH_LOCAL_SYSTEM で変えられる (空なら前置きなし)
@@ -533,12 +533,8 @@ struct Turn {
 }
 
 fn history_path() -> Option<PathBuf> {
-    let cache = std::env::var("XDG_CACHE_HOME")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(cache.join("aish/local.json"))
+    std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(aish_plugin::cache().join("local.json"))
 }
 
 /// KEEP_S より新しいものを、新しいほうから KEEP まで (古い順)

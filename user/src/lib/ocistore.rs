@@ -1,12 +1,13 @@
 // container image の置き場と、image の根。ap image pull (registry から取る) と aibox --image (動かす) が使う
-//   置き場: $XDG_CACHE_HOME/aios/images (なければ ~/.cache/aios/images)。OCI の image layout (oci-layout、index.json、
+//   置き場: $XDG_CACHE_HOME/ai.syui.os/images (なければ ~/.cache/ai.syui.os/images)。OCI の image layout (oci-layout、index.json、
 //           blobs/sha256/HEX) で、index.json の manifests の org.opencontainers.image.ref.name が名前
 //           (ghcr.io/syui/aios-node:26.13.1、docker.io/library/alpine:3.22、ap image で作ったものは localhost/NAME:VER)
-//   根:     $XDG_CACHE_HOME/aios/rootfs/HEX (HEX は manifest の sha256)。層を順にひろげたもの。whiteout (.wh.NAME と
+//   根:     $XDG_CACHE_HOME/ai.syui.os/rootfs/HEX (HEX は manifest の sha256)。層を順にひろげたもの。whiteout (.wh.NAME と
 //           .wh..wh..opq) は下の層のものを消す。持ち主は自分 (root でなくてよい。aibox はユーザーの namespace で image の
 //           User に見せる)。setuid と setgid、デバイスと FIFO は入れない。層のパスがリンクを通るときは根の中でたどる
 //           (根の外に書かない)。終わりに、マウントするところ (proc、dev、tmp、etc/hosts、etc/resolv.conf、WorkingDir) を作る
 #![allow(dead_code)]
+use crate::place;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -24,19 +25,14 @@ fn err(s: impl Into<String>) -> io::Error {
     io::Error::other(s.into())
 }
 
-/// $XDG_CACHE_HOME/aios (なければ ~/.cache/aios)
-pub fn base() -> PathBuf {
-    let c = std::env::var("XDG_CACHE_HOME")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var("HOME").ok().map(|h| format!("{}/.cache", h)))
-        .unwrap_or_else(|| "/tmp".into());
-    PathBuf::from(c).join("aios")
+/// 根 (ひろげた image) の置き場
+pub fn roots() -> PathBuf {
+    place::cache("rootfs", "aios/rootfs")
 }
 
 /// image の置き場 (OCI layout)
 pub fn store() -> Layout {
-    Layout { dir: base().join("images") }
+    Layout { dir: place::cache("images", "aios/images") }
 }
 
 /// image の名前: registry、リポジトリ、タグ (か sha256:...)
@@ -398,7 +394,7 @@ fn apply_layer(root: &Path, blob: &Path, dirs: &mut BTreeMap<PathBuf, u32>) -> i
 /// manifest の image の根 (なければ層をひろげて作る)。config の WorkingDir も作る。根のパスを返す
 pub fn rootfs(l: &Layout, manifest: &Value, digest: &str, config: &Value, say: &mut dyn FnMut(&str)) -> io::Result<PathBuf> {
     let hex = hex_of(digest).ok_or_else(|| err("bad digest"))?;
-    let dir = base().join("rootfs");
+    let dir = roots();
     let root = dir.join(hex);
     if root.is_dir() {
         return Ok(root);

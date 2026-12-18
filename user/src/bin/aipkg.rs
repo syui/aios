@@ -12,7 +12,7 @@
 //   aipkg -Qu [NAME...]        入っているもののうち、同期データベース (ap -Sy) に新しい版があるもの (名前 版 -> 新しい版)
 //   -S --needed で、同じ版が入っているものは飛ばす
 //   aipkg image [--conf FILE] [-o OUT] DEF.json   パッケージから最小の container image (OCI) を作る (src/lib/oci.rs)
-//   aipkg image pull NAME... / ls / rm NAME...      registry の image を置き場 (~/.cache/aios/images) に (aibox --image が動かす)
+//   aipkg image pull NAME... / ls / rm NAME...      registry の image を置き場 (~/.cache/ai.syui.os/images) に (aibox --image が動かす)
 //
 // 設定は /etc/aipkg.conf (pacman.conf と同じ書き方で、[repo] の Server と、[options] の NoExtract を読む)。
 // Server のところの db は aios.db (aarch64/rust/aios.db, aarch64/c/aios.db)。aipkg だけの書き方で、ほかの名前なら
@@ -29,6 +29,8 @@ mod tls;
 mod oci;
 #[path = "../lib/ocistore.rs"]
 mod ocistore;
+#[path = "../lib/place.rs"]
+mod place;
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

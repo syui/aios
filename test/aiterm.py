@@ -137,7 +137,7 @@ def steps(q):
     check('Shift+Insert: nothing in the text gets out of the brackets. Ctrl+C is still Ctrl+C', t == b'\x1b[200~a[201~\rrm x\tb201~\x1b[201~\x03', t)
     q.tap('alt', 'shift', 'q')
     time.sleep(0.5)
-    check('the copy of a closed aiterm was kept', 'world  /usr/bin/env\n日本語' in [base64.b64decode(l).decode() for l in sh('cat ~/.cache/aiclip/history').split()], sh('cat ~/.cache/aiclip/history'))
+    check('the copy of a closed aiterm was kept', 'world  /usr/bin/env\n日本語' in [base64.b64decode(l).decode() for l in sh('cat ~/.cache/ai.syui.clip/history').split()], sh('cat ~/.cache/ai.syui.clip/history'))
 
     sh('touch /tmp/plain')
     q.tap('alt', 'a')

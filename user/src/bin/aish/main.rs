@@ -26,6 +26,8 @@ mod mcp;
 mod trap;
 mod parse;
 mod plugin;
+#[path = "../../lib/place.rs"]
+mod place;
 mod printf;
 mod why;
 

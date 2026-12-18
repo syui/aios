@@ -24,7 +24,7 @@
 //                              やめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
 //   aios build pkg NAME|DIR [-o DIR]
 //                              PKGBUILD からパッケージを作る (NAME は /usr/src/aios/pkg/*/NAME)。できたものは
-//                              いまのディレクトリ (-o で変える) に。作業は ~/.cache/aios/build/NAME
+//                              いまのディレクトリ (-o で変える) に。作業は ~/.cache/ai.syui.os/build/NAME
 //   aios install pkg FILE...   作ったパッケージを入れる (aiosd が aipkg -U で)
 //   aios tune NAME=V1,V2,... [-n N] [--apply] [--json] -- CMD...
 //                              カーネルの値 (sysctl) を順に変えて CMD を N 回 (既定 3) ずつ動かし、かかった時間の
@@ -47,6 +47,8 @@ mod mkpkg;
 mod netif;
 #[path = "../lib/sysctl.rs"]
 mod sysctl;
+#[path = "../lib/place.rs"]
+mod place;
 #[path = "../lib/state.rs"]
 mod state;
 #[path = "../lib/unit.rs"]

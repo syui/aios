@@ -94,19 +94,14 @@ fn main() {
             Tool { name: "outline", desc: "ファイルの中の定義の一覧 (行の番号、種類、名前、字下げ)。ファイルをぜんぶ読まずに形がわかる。{path, items: [{line, kind, name, indent}]}", args: OUTLINE },
         ],
     };
-    let mut home = String::new();
     aish_plugin::run(spec, |ev, v| match ev {
-        "hello" => {
-            home = s(v, "home").to_string();
-            json!({})
-        }
         "tool" => {
             let a = &v["args"];
             let pwd = s(v, "pwd");
             match s(v, "name") {
                 "where" => {
                     let root = if s(a, "path").is_empty() { git_root(pwd) } else { resolve(pwd, s(a, "path")) };
-                    match find(&root, pwd, s(a, "name"), s(a, "kind"), a["limit"].as_u64().unwrap_or(30) as usize, &home) {
+                    match find(&root, pwd, s(a, "name"), s(a, "kind"), a["limit"].as_u64().unwrap_or(30) as usize) {
                         Ok(mut items) => {
                             if a["body"].as_bool() == Some(true)
                                 && let Some(first) = items.first_mut()
@@ -132,7 +127,7 @@ fn main() {
                 if q.trim().is_empty() {
                     return vec![];
                 }
-                match find(&root, pwd, q.trim(), "", 200, &home) {
+                match find(&root, pwd, q.trim(), "", 200) {
                     Ok(items) => items.iter().map(|x| format!("{} {}  {}:{}", x["kind"].as_str().unwrap_or(""), x["name"].as_str().unwrap_or(""), x["path"].as_str().unwrap_or(""), x["line"])).collect(),
                     Err(e) => vec![format!("({})", e["error"].as_str().unwrap_or(""))],
                 }
@@ -173,7 +168,7 @@ fn show(abs: &Path, pwd: &str) -> String {
     }
 }
 
-fn find(root: &Path, pwd: &str, name: &str, kind: &str, limit: usize, home: &str) -> Result<Vec<Value>, Value> {
+fn find(root: &Path, pwd: &str, name: &str, kind: &str, limit: usize) -> Result<Vec<Value>, Value> {
     if name.is_empty() {
         return Err(error("name is empty"));
     }
@@ -201,7 +196,7 @@ fn find(root: &Path, pwd: &str, name: &str, kind: &str, limit: usize, home: &str
     if r.status == 2 && r.items.is_empty() {
         return Err(error(format!("rg: {}", r.err.trim())));
     }
-    let scores = aish_plugin::path_scores(home);
+    let scores = aish_plugin::path_scores();
     let res = compile(&word, "(?i)");
     let low = name.to_lowercase();
     let mut found: Vec<(u8, f64, Value)> = Vec::new();
