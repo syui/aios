@@ -745,27 +745,55 @@ fn known_latest(rule: Option<&Value>, prev: String, now: &str) -> String {
     if prev.is_empty() || vercmp(now, &prev).is_gt() { now.to_string() } else { prev }
 }
 
-/// .aios.json の pkg を pkg/*/NAME/PKGBUILD にそろえる (形はそのまま、文字を書きかえる):
-/// 新しいパッケージを足し (自作のもの = upstream.json の skip が aios なら "aios"、ほかは "linux" の下の種類に)、
-/// 組か種類がちがえば移し、版がちがえば直し、PKGBUILD がなくなったものは消す。npm と uv の下は人が書くので見ない。
-/// "only" (片方の CPU だけのもの) があれば、それも PKGBUILD の arch から作りなおす。
-/// 変えた名前を返す (そろっているかは test/aios-json.py が CI で見る)
+/// .aios.json の kernel と pkg を本物から作りなおす (ほかのキーは人が書くので、文字のまま残す):
+///   pkg     pkg/KIND/NAME/PKGBUILD の版を、組 (自作のもの = upstream.json の skip が aios なら "aios"、ほかは "linux") と
+///           種類ごとに、名前の順で 1 行に 1 つ。npm と uv は人が書いたものを残す。"only" は、片方の CPU だけのもの
+///   kernel  kernel/kernel.json の driver を種類 (class) ごとに、どこで確かめたか (tested) と。quirk は名前
+/// 変えた名前を返す (そろっているかは test/aios-json.py と test/kernel-json.py が CI で見る)
 pub fn aios_sync(root: &Path) -> Result<Vec<String>, String> {
     let path = root.join(".aios.json");
-    let Ok(mut text) = fs::read_to_string(&path) else { return Ok(vec![]) };
-    let json: Value = serde_json::from_str(&text).map_err(|e| format!(".aios.json: {}", e))?;
+    let Ok(old) = fs::read_to_string(&path) else { return Ok(vec![]) };
+    let json: Value = serde_json::from_str(&old).map_err(|e| format!(".aios.json: {}", e))?;
+    let mut text = old.clone();
+    let mut changed = std::collections::BTreeSet::new();
+    let mut put = |key: &str, new: Value| -> Result<(), String> {
+        text = json_put(&text, key, &new).ok_or_else(|| format!(".aios.json: no {} to rewrite", key))?;
+        changed.extend(differ(&json[key], &new));
+        Ok(())
+    };
+    if json["pkg"].is_object() {
+        put("pkg", pkg_map(root, &json))?;
+    }
+    if json["kernel"].is_object()
+        && let Ok(t) = fs::read_to_string(root.join(KERNEL))
+    {
+        let parts: Vec<Value> = serde_json::from_str(&t).map_err(|e| format!("{}: {}", KERNEL, e))?;
+        put("kernel", kernel_map(&parts))?;
+    }
+    if text == old {
+        return Ok(vec![]);
+    }
+    serde_json::from_str::<Value>(&text).map_err(|e| format!(".aios.json: would break: {}", e))?;
+    fs::write(&path, touch(&text)?).map_err(|e| e.to_string())?;
+    // 並びや形だけがちがった
+    if changed.is_empty() {
+        changed.insert("layout".into());
+    }
+    Ok(changed.into_iter().collect())
+}
+
+/// カーネルの部品の地図
+const KERNEL: &str = "kernel/kernel.json";
+
+/// .aios.json の pkg (いまの json の npm と uv は残す)
+fn pkg_map(root: &Path, json: &Value) -> Value {
     let pkg = root.join("pkg");
     let own: Vec<String> = fs::read_to_string(pkg.join(FILE)).ok().and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok()).unwrap_or_default().iter().filter(|r| r["skip"] == "aios").filter_map(|r| r["name"].as_str().map(String::from)).collect();
-    const KINDS: [&str; 3] = ["rust", "c", "desktop"];
-    let mut changed = vec![];
-    // いまあるもの: (グループ, 種類, 名前) → 版
-    let mut have: Vec<(String, String, String, String)> = vec![];
+    let mut out = json!({ "aios": {}, "linux": {} });
     for g in ["aios", "linux"] {
-        for k in KINDS {
-            if let Some(m) = json["pkg"][g][k].as_object() {
-                for (n, v) in m {
-                    have.push((g.into(), k.into(), n.clone(), v.as_str().unwrap_or("").into()));
-                }
+        for k in ["npm", "uv"] {
+            if json["pkg"][g][k].is_object() {
+                out[g][k] = json["pkg"][g][k].clone();
             }
         }
     }
@@ -773,62 +801,107 @@ pub fn aios_sync(root: &Path) -> Result<Vec<String>, String> {
     for (name, p) in &builds {
         let dir = p.parent().unwrap_or(Path::new("."));
         let kind = dir.parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-        if !KINDS.contains(&kind.as_str()) {
+        if !["rust", "c", "desktop"].contains(&kind.as_str()) {
             continue;
         }
         let t = fs::read_to_string(p).unwrap_or_default();
         let ver = scalar(&t, "pkgver").unwrap_or_default();
         let ver = if ver.contains('$') { expand_var(dir, &t, "pkgver") } else { ver };
-        let group = if own.contains(name) { "aios" } else { "linux" };
-        // どれも text の上で書きかえて、おしまいに 1 度だけ書く
-        let next = match have.iter().find(|h| h.2 == *name) {
-            // 組か種類が変わった (pkg/rust/sed から pkg/c/sed へ、自作になった、など): 前のところから消して、いまの
-            // 組と種類に入れる (入れられなければ、版だけ直す)
-            Some(h) if h.0 != group || h.1 != kind => json_remove(&text, &h.0, &h.1, name)
-                .and_then(|t| json_insert(&t, group, &kind, name, &ver))
-                .or_else(|| if h.3 != ver { json_set(&text, name, &ver) } else { None }),
-            Some(h) if h.3 == ver => None,
-            Some(_) => json_set(&text, name, &ver),
-            None => json_insert(&text, group, &kind, name, &ver),
-        };
-        if let Some(t) = next {
-            text = t;
-            changed.push(name.clone());
+        out[if own.contains(name) { "aios" } else { "linux" }][kind][name] = json!(ver);
+    }
+    let all = strings(&json["arch"]);
+    if !all.is_empty() {
+        out["only"] = json!(only(&all, &builds));
+    }
+    out
+}
+
+/// .aios.json の kernel
+fn kernel_map(parts: &[Value]) -> Value {
+    let mut out = json!({ "parts": KERNEL, "driver": {}, "quirk": [] });
+    for e in parts {
+        let name = e["name"].as_str().unwrap_or("");
+        match e["type"].as_str() {
+            Some("driver") => out["driver"][e["class"].as_str().unwrap_or("")][name] = e["tested"].clone(),
+            Some("quirk") => out["quirk"].as_array_mut().unwrap().push(json!(name)),
+            _ => {}
         }
     }
-    for (g, k, n, _) in &have {
-        if !builds.iter().any(|(b, _)| b == n)
-            && let Some(t) = json_remove(&text, g, k, n)
-        {
-            text = t;
-            changed.push(n.clone());
-        }
-    }
-    if let Some(old) = json["pkg"]["only"].as_object() {
-        let all = strings(&json["arch"]);
-        let old: Only = old.iter().map(|(a, l)| (a.clone(), strings(l))).collect();
-        let new = only(&all, &builds);
-        if old != new
-            && let Some(t) = json_only(&text, &new)
-        {
-            text = t;
-            let has = |o: &Only, a: &str, n: &String| o.get(a).is_some_and(|l| l.contains(n));
-            for (a, n) in old.iter().chain(&new).flat_map(|(a, l)| l.iter().map(move |n| (a, n))) {
-                if has(&old, a, n) != has(&new, a, n) && !changed.contains(n) {
-                    changed.push(n.clone());
+    out
+}
+
+/// a と b でちがう名前: いちばん下のもの (値や配列の中のもの) の名前を
+fn differ(a: &Value, b: &Value) -> Vec<String> {
+    fn leaves(v: &Value, at: &str, out: &mut std::collections::BTreeSet<(String, String, String)>) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    if v.is_object() || v.is_array() {
+                        leaves(v, &format!("{}/{}", at, k), out);
+                    } else {
+                        out.insert((at.into(), k.clone(), v.to_string()));
+                    }
                 }
             }
-            // 並びだけがちがった
-            if changed.is_empty() {
-                changed.push("only".into());
-            }
+            Value::Array(l) => out.extend(l.iter().map(|x| (at.into(), x.as_str().unwrap_or("").into(), String::new()))),
+            _ => {}
         }
     }
-    if !changed.is_empty() {
-        serde_json::from_str::<Value>(&text).map_err(|e| format!(".aios.json: would break: {}", e))?;
-        fs::write(&path, touch(&text)?).map_err(|e| e.to_string())?;
+    let (mut x, mut y) = Default::default();
+    leaves(a, "", &mut x);
+    leaves(b, "", &mut y);
+    x.symmetric_difference(&y).map(|d| d.1.clone()).collect()
+}
+
+/// いちばん上の段の "KEY": { ... } (2 つ下げて書いてあるもの) を v に
+fn json_put(text: &str, key: &str, v: &Value) -> Option<String> {
+    let m = regex::Regex::new(&format!(r#"(?ms)^  "{}": \{{$.*?^  \}}"#, regex::escape(key))).ok()?.find(text)?;
+    Some(format!("{}  \"{}\": {}{}", &text[..m.start()], key, layout(v, 2, &[key]), &text[m.end()..]))
+}
+
+/// v を .aios.json の形に: パッケージの版は 1 行に 1 つ (上げたときの差分が 1 行になる)、ドライバの種類は 1 行に 1 つ、
+/// 名前の並びは 120 字くらいで折る
+fn layout(v: &Value, indent: usize, path: &[&str]) -> String {
+    let pad = " ".repeat(indent);
+    match v {
+        Value::Object(m) if m.is_empty() => "{}".into(),
+        Value::Object(m) if path.starts_with(&["kernel", "driver"]) && path.len() == 3 => {
+            format!("{{ {} }}", m.iter().map(|(k, v)| format!("{}: {}", json!(k), v)).collect::<Vec<_>>().join(", "))
+        }
+        Value::Object(m) => {
+            // 決まった順 (ないものは名前の順であとに)
+            const ORDER: [&str; 12] = ["parts", "driver", "quirk", "aios", "linux", "only", "rust", "c", "desktop", "npm", "uv", ""];
+            let mut keys: Vec<&String> = m.keys().collect();
+            if path.len() < 3 {
+                keys.sort_by_key(|k| ORDER.iter().position(|o| o == k).unwrap_or(ORDER.len()));
+            }
+            let items: Vec<String> = keys.into_iter().map(|k| format!("{}  {}: {}", pad, json!(k), layout(&m[k], indent + 2, &[path, &[k]].concat()))).collect();
+            format!("{{\n{}\n{}}}", items.join(",\n"), pad)
+        }
+        Value::Array(l) => {
+            let items: Vec<String> = l.iter().map(Value::to_string).collect();
+            let one = items.join(", ");
+            if one.len() + indent < 110 {
+                return format!("[{}]", one);
+            }
+            let mut s = String::from("[");
+            let mut width = usize::MAX;
+            for (i, item) in items.iter().enumerate() {
+                let item = format!("{}{}", item, if i + 1 < items.len() { "," } else { "" });
+                if width == usize::MAX || width + 1 + item.len() > 110 {
+                    s += &format!("\n{}  ", pad);
+                    width = 0;
+                } else {
+                    s.push(' ');
+                    width += 1;
+                }
+                width += item.len();
+                s += &item;
+            }
+            format!("{}\n{}]", s, pad)
+        }
+        _ => v.to_string(),
     }
-    Ok(changed)
 }
 
 /// CPU の種類 → それだけのパッケージ (名前の順)
@@ -860,84 +933,6 @@ fn only(all: &[String], builds: &[(String, PathBuf)]) -> Only {
     }
     out.values_mut().for_each(|l| l.sort());
     out
-}
-
-/// "pkg" の中の "only": { ... } を o に (1 行は 120 字くらいまで)
-fn json_only(text: &str, o: &Only) -> Option<String> {
-    let start = text.find("\"pkg\"")?;
-    let m = regex::Regex::new(r#""only":\s*\{[^{}]*\}"#).ok()?.find_at(text, start)?;
-    let mut s = String::from("\"only\": {");
-    for (i, (a, l)) in o.iter().enumerate() {
-        s += &format!("{}\n      \"{}\": [", if i > 0 { "," } else { "" }, a);
-        let mut width = 0;
-        for (j, n) in l.iter().enumerate() {
-            let item = format!("\"{}\"{}", n, if j + 1 < l.len() { "," } else { "" });
-            let new_line = width == 0 || width + item.len() > 110;
-            s += if new_line { "\n        " } else { " " };
-            width = item.len() + 1 + if new_line { 0 } else { width };
-            s += &item;
-        }
-        s += if l.is_empty() { "]" } else { "\n      ]" };
-    }
-    s += "\n    }";
-    Some(format!("{}{}{}", &text[..m.start()], s, &text[m.end()..]))
-}
-
-/// "pkg" の中の "GROUP": { ... "KIND": { ... } } の { と } の位置
-fn json_object(text: &str, group: &str, kind: &str) -> Option<(usize, usize)> {
-    let pkg = text.find("\"pkg\"")?;
-    let g = pkg + text[pkg..].find(&format!("\"{}\"", group))?;
-    let k = g + text[g..].find(&format!("\"{}\"", kind))?;
-    let open = k + text[k..].find('{')?;
-    let mut depth = 0;
-    for (i, c) in text[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((open, open + i));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// KIND の { } の終わりに "NAME": "VER" を足す (いちばん後ろの値のすぐあと)
-fn json_insert(text: &str, group: &str, kind: &str, name: &str, ver: &str) -> Option<String> {
-    let (open, close) = json_object(text, group, kind)?;
-    let item = format!("\"{}\": \"{}\"", name, ver);
-    Some(match text[open..close].rfind('"') {
-        Some(q) => format!("{}, {}{}", &text[..open + q + 1], item, &text[open + q + 1..]),
-        None => format!("{} {} {}", &text[..open + 1], item, &text[close..]),
-    })
-}
-
-/// KIND の { } から "NAME": "..." を消す (前か後ろの , もいっしょに)
-fn json_remove(text: &str, group: &str, kind: &str, name: &str) -> Option<String> {
-    let (open, close) = json_object(text, group, kind)?;
-    let re = regex::Regex::new(&format!(r#""{}":\s*"[^"]*""#, regex::escape(name))).ok()?;
-    let m = re.find(&text[open..close])?;
-    let (mut a, mut b) = (open + m.start(), open + m.end());
-    let after = &text[b..close];
-    let comma_after = after.trim_start().starts_with(',');
-    if comma_after {
-        b += after.find(',').unwrap() + 1;
-        b += text[b..close].len() - text[b..close].trim_start_matches(' ').len();
-        // 行の終わりのものなら、前の空白も消す (行の終わりに空白を残さない)。1 行にそれだけなら、その行ごと
-        if text[b..close].starts_with('\n') {
-            let before = text[open..a].trim_end_matches(' ');
-            a = open + before.len();
-            if before.ends_with('\n') {
-                b += 1;
-            }
-        }
-    } else if let Some(c) = text[open..a].rfind(',') {
-        a = open + c;
-    }
-    Some(format!("{}{}", &text[..a], &text[b..]))
 }
 
 /// PKGBUILD の版 ([epoch:]pkgver-pkgrel)。pkgver() でビルドのときに決めるものは "" (くらべない)
@@ -1255,28 +1250,6 @@ mod tests {
     }
 
     #[test]
-    fn insert_and_remove() {
-        let t = json_insert(J, "linux", "rust", "new", "9").unwrap();
-        let v: Value = serde_json::from_str(&t).unwrap();
-        assert_eq!(v["pkg"]["linux"]["rust"]["new"], "9");
-        assert!(t.contains(r#""sed": "3", "new": "9""#));
-        let t = json_insert(&t, "linux", "c", "xz", "5").unwrap();
-        assert!(t.contains(r#"{ "zlib": "1.3", "xz": "5" }"#));
-        for n in ["awk", "fd", "sed", "new"] {
-            let r = json_remove(&t, "linux", "rust", n).unwrap();
-            let v: Value = serde_json::from_str(&r).unwrap();
-            assert!(v["pkg"]["linux"]["rust"][n].is_null(), "{}", n);
-            assert_eq!(v["pkg"]["linux"]["rust"].as_object().unwrap().len(), 3);
-        }
-        // aios の rust と linux の rust をまちがえない
-        let r = json_remove(J, "aios", "rust", "base").unwrap();
-        let v: Value = serde_json::from_str(&r).unwrap();
-        assert!(v["pkg"]["aios"]["rust"].as_object().unwrap().is_empty());
-        assert_eq!(v["pkg"]["linux"]["rust"]["awk"], "1");
-        assert!(json_remove(J, "linux", "rust", "nope").is_none());
-    }
-
-    #[test]
     fn sync_dir() {
         let root = std::env::temp_dir().join(format!("aios-sync-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -1441,12 +1414,62 @@ mod tests {
     }
 
     #[test]
-    fn remove_whole_line() {
-        // 1 行にそれだけのものは、その行ごと消える (空いた行を残さない)
-        let t = "{\n  \"pkg\": {\n    \"linux\": {\n      \"c\": {\n        \"a\": \"1\",\n        \"b\": \"2\",\n        \"c2\": \"3\"\n      }\n    }\n  }\n}\n";
-        let r = json_remove(t, "linux", "c", "b").unwrap();
-        assert_eq!(r, "{\n  \"pkg\": {\n    \"linux\": {\n      \"c\": {\n        \"a\": \"1\",\n        \"c2\": \"3\"\n      }\n    }\n  }\n}\n");
-        let r = json_remove(&r, "linux", "c", "c2").unwrap();
-        assert_eq!(r, "{\n  \"pkg\": {\n    \"linux\": {\n      \"c\": {\n        \"a\": \"1\"\n      }\n    }\n  }\n}\n");
+    fn sync_kernel() {
+        // core と extra の名前は写さない。driver は種類ごとに、quirk は名前だけ。人が書いたところはそのまま
+        const A: &str = r#"{
+  "updated": "2000-01-01",
+  "aish": { "plugins": ["git",   "pkg"] },
+  "graphics": { "pkg": "ap -S mesa" },
+  "kernel": {
+    "core": ["boot"],
+    "quirk": ["old"]
+  },
+
+  "pkg": {
+    "linux": {
+    }
+  }
+}
+"#;
+        const P: &str = r#"[
+  {"name": "boot", "type": "core", "src": "src/boot.rs", "what": "x"},
+  {"name": "xhci", "type": "driver", "class": "usb", "tested": "real", "src": "src/xhci.rs", "what": "x"},
+  {"name": "nvme", "type": "driver", "class": "disk", "tested": "qemu", "src": "src/nvme.rs", "what": "x"},
+  {"name": "q", "type": "quirk", "src": ["src/boot.rs"], "cause": "x", "what": "x", "until": "x"}
+]
+"#;
+        let root = std::env::temp_dir().join(format!("aios-kernel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("pkg/c/zlib")).unwrap();
+        fs::create_dir_all(root.join("kernel")).unwrap();
+        fs::write(root.join("pkg/c/zlib/PKGBUILD"), "pkgname=zlib\npkgver=1.4\npkgrel=1\narch=('any')\n").unwrap();
+        fs::write(root.join(KERNEL), P).unwrap();
+        fs::write(root.join(".aios.json"), A).unwrap();
+        assert_eq!(aios_sync(&root).unwrap(), ["boot", "nvme", "old", "parts", "q", "xhci", "zlib"]);
+        let t = fs::read_to_string(root.join(".aios.json")).unwrap();
+        let want = r#"  "aish": { "plugins": ["git",   "pkg"] },
+  "graphics": { "pkg": "ap -S mesa" },
+  "kernel": {
+    "parts": "kernel/kernel.json",
+    "driver": {
+      "disk": { "nvme": "qemu" },
+      "usb": { "xhci": "real" }
+    },
+    "quirk": ["q"]
+  },
+
+  "pkg": {
+    "aios": {},
+    "linux": {
+      "c": {
+        "zlib": "1.4"
+      }
+    }
+  }
+}
+"#;
+        assert!(t.ends_with(want), "{}", t);
+        assert!(aios_sync(&root).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }

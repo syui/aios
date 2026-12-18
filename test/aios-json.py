@@ -4,11 +4,12 @@
 #   pkg       パッケージの版は pkg/KIND/NAME/PKGBUILD の pkgver、種類は KIND (rust c desktop)、組は自作なら
 #             "aios" (pkg/upstream.json の skip が "aios")、ほかは "linux"。どの PKGBUILD もちょうど 1 度。npm と uv の
 #             下は人が書く (PKGBUILD のない、npm / uv で入れるもの)。only は、片方の CPU だけのもの (PKGBUILD の arch が
-#             any でも、上の段の arch のみなでもないもの) を、作れる CPU ごとに名前の順で
+#             any でも、上の段の arch のみなでもないもの) を、作れる CPU ごとに。どれも名前の順
 #   aish      plugins は base のパッケージが入れる aish-* (pkg/rust/base/PKGBUILD の install の並び)
-#   kernel    core / extra / quirk は kernel/kernel.json の名前 (test/kernel-json.py が見る)。ほかのキーは置かない
+#   kernel    parts は部品の地図の場所 (kernel/kernel.json)。driver (種類ごとに、どこで確かめたか) と quirk はそこから
+#             (test/kernel-json.py が見る)。ほかのキーは置かない
 #   ほか      上の段のキーは決まったものだけ (課題は doc/todo.json に、のぞむ設定は OS の中の /etc/aios.json に)
-# aish-pkg の pkg_edit / pkg_build (aios_sync) が pkg を書きかえる。終わりの番号はくいちがいの数
+# kernel と pkg は aish-pkg sync が本物から作る (pkg_check、pkg_edit、pkg_build のときにも)。終わりの番号はくいちがいの数
 import json
 import os
 import re
@@ -31,7 +32,7 @@ for k in aios:
     if k not in KEYS:
         err("unknown top-level key %r (put todos in doc/todo.json, settings in /etc/aios.json)" % k)
 for k in aios.get("kernel", {}):
-    if k not in ("core", "extra", "quirk"):
+    if k not in ("parts", "driver", "quirk"):
         err("unknown kernel key %r (kernel.json has the parts; todos go to doc/todo.json)" % k)
 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(aios.get("updated", ""))):
     err("updated %r is not YYYY-MM-DD" % aios.get("updated"))
@@ -87,6 +88,8 @@ for group in ("aios", "linux"):
         if kind not in KINDS:
             err("pkg.%s.%s: unknown kind" % (group, kind))
             continue
+        if list(items) != sorted(items):
+            err("pkg.%s.%s is not in the order of the names: run aish-pkg sync" % (group, kind))
         for name, ver in items.items():
             seen.setdefault(name, []).append((group, kind, ver))
 for name, (kind, ver) in builds.items():

@@ -32,53 +32,165 @@
   },
 
   "kernel": {
-    "core":  ["boot", "main", "arch", "aarch64", "cpu", "abi", "sysno", "switch", "paging", "smpboot", "psci", "cpufeat", "regs", "sigframe", "efientry", "memlayout", "mmio", "fw", "serial", "rtc", "legacy", "spinlock", "cell", "kalloc", "heap", "oom", "memcg",
-              "blkcg", "tlsf", "mem", "vm", "trap", "entry", "irq", "irqact", "timer", "smp", "dtb", "acpi", "uart", "console", "fbcon", "kmsg", "lastwords", "tty", "proc", "signal", "pidfd", "syscall", "exec", "vdso", "cpuvuln", "hwdebug", "fasync", "file", "futex", "sysfile", "vfs",
-              "statc", "fastdir", "fs", "tmpfs", "initrd", "cred", "security", "ns", "crypto", "rand", "parts", "why", "debug", "x86_64", "x86-boot", "x86-efientry", "x86-memlayout", "x86-paging", "x86-trap", "x86-switch", "x86-irq", "x86-tables", "x86-cpu",
-              "x86-abi", "x86-sysno", "x86-legacy", "x86-regs", "x86-sigframe", "x86-cpufeat", "x86-cpuvuln", "x86-microcode", "x86-hwdebug", "x86-vdso", "x86-smpboot", "x86-power", "x86-mmio", "x86-serial", "x86-rtc"],
-    "extra": ["aiproc", "apparmor", "bcm2835_rng", "cgroup", "cgroup1", "block", "efi", "efirt", "efivarfs", "epoll", "extfs", "gpu", "drm", "virtgpu", "nvdrm", "syncobj", "kms", "edid", "htree", "inet", "inotify", "fanotify", "fuse", "loopdev", "locks", "input", "kbd", "usbhid", "uhid", "playstation", "usbfs",
-              "usbstor", "jbd2", "landlock", "lsm_syscalls", "module", "pci", "nvme", "nvidia", "xhci", "net", "addrconf", "igmp", "mld", "netif", "netlink", "nftables", "nfhook", "conntrack", "ctnetlink", "audit", "auditfilter", "procfs", "lockstat", "prof", "fail",
-              "trace", "whylog", "sd", "seccomp", "securityfs", "socket", "sockfilter", "perf", "pmu", "x86-vmap", "x86-pmu", "ptrace", "kcmp", "splice", "sound", "sndctl", "sndtimer", "sndmon", "virtio_snd", "hda", "swap", "sysctl", "sysfs", "sysusb", "sysscsi", "sysacpi", "systty", "sysmisc", "hwrng", "aml", "ged", "sysrq",
-              "posix_timers", "timerfd", "signalfd", "msg", "sem", "newmount", "shm", "unix", "vfat", "virtio", "virtio_blk", "virtio_net", "r8169", "virtio_rng"],
+    "parts": "kernel/kernel.json",
+    "driver": {
+      "bus": { "pci": "real", "virtio": "qemu" },
+      "disk": { "nvme": "qemu", "sd": "qemu", "virtio_blk": "qemu" },
+      "gpu": { "gpu": "qemu", "nvdrm": "real", "nvidia": "real", "virtgpu": "qemu" },
+      "input": { "playstation": "real", "usbhid": "real" },
+      "net": { "r8169": "real", "virtio_net": "qemu" },
+      "rng": { "bcm2835_rng": "qemu", "virtio_rng": "qemu" },
+      "sound": { "hda": "real", "virtio_snd": "qemu" },
+      "usb": { "usbstor": "real", "xhci": "real" }
+    },
     "quirk": ["tty-root-fdlink", "sound-min-period", "qemu-uart-burst"]
   },
 
   "pkg": {
     "aios": {
-      "rust":    { "aiboot": "0.0.1", "aikernel": "0.0.1", "base": "0.0.1", "aigpt": "0.0.1", "ailog": "0.0.1", "aimg": "0.0.1", "aime": "0.2.0", "ailm": "0.0.1" },
-      "c":       { "base-devel": "0.0.1", "aimodel": "0.0.1" },
-      "desktop": { "aibt": "0.0.1", "aiclip": "0.0.1", "aifile": "0.0.1", "aifont": "0.0.1", "aikey": "0.0.1", "aiterm": "0.0.1", "aivideo": "0.0.1", "aivol": "0.0.1", "aiwm": "0.0.1", "cef-shim": "147.0.14", "nvidia": "620.85.02" }
+      "rust": {
+        "aiboot": "0.0.1",
+        "aigpt": "0.0.1",
+        "aikernel": "0.0.1",
+        "ailm": "0.0.1",
+        "ailog": "0.0.1",
+        "aime": "0.2.0",
+        "aimg": "0.0.1",
+        "base": "0.0.1"
+      },
+      "c": {
+        "aimodel": "0.0.1",
+        "base-devel": "0.0.1"
+      },
+      "desktop": {
+        "aibt": "0.0.1",
+        "aiclip": "0.0.1",
+        "aifile": "0.0.1",
+        "aifont": "0.0.1",
+        "aikey": "0.0.1",
+        "aiterm": "0.0.1",
+        "aivideo": "0.0.1",
+        "aivol": "0.0.1",
+        "aiwm": "0.0.1",
+        "cef-shim": "147.0.14",
+        "nvidia": "620.85.02"
+      }
     },
-
     "linux": {
       "rust": {
         "coreutils": "0.13.0",
-        "findutils": "0.11.0", "grep": "0.2.0", "sudo-rs": "0.2.16",
-        "ripgrep": "16.0.0", "uv": "0.13.14", "mcpfs": "0.1.0.20261201"
+        "findutils": "0.11.0",
+        "grep": "0.2.0",
+        "mcpfs": "0.1.0.20261201",
+        "ripgrep": "16.0.0",
+        "sudo-rs": "0.2.16",
+        "uv": "0.13.14"
       },
       "c": {
-        "alsa-lib": "1.2.16.1", "alsa-utils": "1.2.16", "atk": "2.38.0",
-        "ca-certificates": "20261203", "cairo": "1.18.6", "curl": "8.24.0", "egl-headers": "0.0.1.20261123",
-        "expat": "2.11.0", "ffmpeg": "9.1", "firefox": "162.0", "firmware-rtl8761bu": "20261124", "fontconfig": "2.18.4",
-        "freetype2": "2.15.0", "fribidi": "1.0.18", "gdk-pixbuf2": "2.44.8", "git": "2.56.1",
-        "glib2": "2.90.2", "gtk3": "3.24.52", "harfbuzz": "15.2.0", "libdrm": "2.4.134",
-        "libepoxy": "1.5.10", "libffi": "3.8.3", "libpng": "1.6.59", "libxkbcommon": "1.13.3",
-        "llvm": "23.1.7", "mbedtls": "4.3.0", "mesa": "26.3.2", "musl": "1.2.6",
-        "pango": "1.59.0", "pcre2": "10.49", "pixman": "0.46.4", "pkgconf": "3.0.11", "vulkan-headers": "1.4.370",
-        "vulkan-loader": "1.4.370", "vulkan-tools": "1.4.370", "wayland": "1.26.0", "wayland-protocols": "1.50",
-        "xkeyboard-config": "2.49", "zig": "0.17.1", "zlib": "1.4",
-
-        "ncurses": "6.6", "libevent": "2.1.13",
-        "zsh": "5.9.2", "vim": "9.2.1509", "tmux": "3.8a", "openssh": "10.6p2", "jq": "1.8.2",
-        "libunwind": "0.16.0", "nodejs": "26.15.0", "cargo": "1.100.1", "less": "710",
-
-        "procps-ng": "4.0.8", "gawk": "5.4.2", "libarchive": "3.8.11", "gzip": "1.15", "xz": "5.8.5",
-        "bzip2": "1.0.8", "zstd": "1.6.0", "patch": "2.8.1", "make": "4.4.1", "file": "5.48", "tree": "2.3.2",
-        "toybox": "0.8.15", "iproute2": "7.3.0", "diffutils": "3.12", "sed": "4.10", "vlc": "3.0.24", "llama.cpp": "1.1.1", "claude": "2.1.341", "apparmor": "5.0.2", "nftables": "1.1.7", "pnpm": "12.28.0", "conntrack-tools": "1.4.9", "python": "3.13.18", "libdeflate": "1.27", "libjpeg-turbo": "3.2.1", "libtiff": "4.7.2", "fmt": "12.1.0", "imath": "3.2.3", "minizip-ng": "4.2.2", "onetbb": "2022.3.0", "openjph": "0.25.3", "pystring": "1.1.5", "yaml-cpp": "0.8.0", "opencolorio": "2.5.2", "openexr": "3.4.19", "opensubdiv": "3.7.0", "openimageio": "3.1.20.0", "blender": "5.3.1", "brotli": "1.2.1", "gitea": "28.4.0", "gcc-libs": "16.2.0", "openssl": "4.1.1", "go": "1.27.5", "postgresql": "19.0", "protobuf": "37.0", "redis": "8.12.2", "bash": "5.3.20", "fuse3": "3.18.3"
+        "alsa-lib": "1.2.16.1",
+        "alsa-utils": "1.2.16",
+        "apparmor": "5.0.2",
+        "atk": "2.38.0",
+        "bash": "5.3.20",
+        "blender": "5.3.1",
+        "brotli": "1.2.1",
+        "bzip2": "1.0.8",
+        "ca-certificates": "20261203",
+        "cairo": "1.18.6",
+        "cargo": "1.100.1",
+        "claude": "2.1.341",
+        "conntrack-tools": "1.4.9",
+        "curl": "8.24.0",
+        "diffutils": "3.12",
+        "egl-headers": "0.0.1.20261123",
+        "expat": "2.11.0",
+        "ffmpeg": "9.1",
+        "file": "5.48",
+        "firefox": "162.0",
+        "firmware-rtl8761bu": "20261124",
+        "fmt": "12.1.0",
+        "fontconfig": "2.18.4",
+        "freetype2": "2.15.0",
+        "fribidi": "1.0.18",
+        "fuse3": "3.18.3",
+        "gawk": "5.4.2",
+        "gcc-libs": "16.2.0",
+        "gdk-pixbuf2": "2.44.8",
+        "git": "2.56.1",
+        "gitea": "28.4.0",
+        "glib2": "2.90.2",
+        "go": "1.27.5",
+        "gtk3": "3.24.52",
+        "gzip": "1.15",
+        "harfbuzz": "15.2.0",
+        "imath": "3.2.3",
+        "iproute2": "7.3.0",
+        "jq": "1.8.2",
+        "less": "710",
+        "libarchive": "3.8.11",
+        "libdeflate": "1.27",
+        "libdrm": "2.4.134",
+        "libepoxy": "1.5.10",
+        "libevent": "2.1.13",
+        "libffi": "3.8.3",
+        "libjpeg-turbo": "3.2.1",
+        "libpng": "1.6.59",
+        "libtiff": "4.7.2",
+        "libunwind": "0.16.0",
+        "libxkbcommon": "1.13.3",
+        "llama.cpp": "1.1.1",
+        "llvm": "23.1.7",
+        "make": "4.4.1",
+        "mbedtls": "4.3.0",
+        "mesa": "26.3.2",
+        "minizip-ng": "4.2.2",
+        "musl": "1.2.6",
+        "ncurses": "6.6",
+        "nftables": "1.1.7",
+        "nodejs": "26.15.0",
+        "onetbb": "2022.3.0",
+        "opencolorio": "2.5.2",
+        "openexr": "3.4.19",
+        "openimageio": "3.1.20.0",
+        "openjph": "0.25.3",
+        "openssh": "10.6p2",
+        "openssl": "4.1.1",
+        "opensubdiv": "3.7.0",
+        "pango": "1.59.0",
+        "patch": "2.8.1",
+        "pcre2": "10.49",
+        "pixman": "0.46.4",
+        "pkgconf": "3.0.11",
+        "pnpm": "12.28.0",
+        "postgresql": "19.0",
+        "procps-ng": "4.0.8",
+        "protobuf": "37.0",
+        "pystring": "1.1.5",
+        "python": "3.13.18",
+        "redis": "8.12.2",
+        "sed": "4.10",
+        "tmux": "3.8a",
+        "toybox": "0.8.15",
+        "tree": "2.3.2",
+        "vim": "9.2.1509",
+        "vlc": "3.0.24",
+        "vulkan-headers": "1.4.370",
+        "vulkan-loader": "1.4.370",
+        "vulkan-tools": "1.4.370",
+        "wayland": "1.26.0",
+        "wayland-protocols": "1.50",
+        "xkeyboard-config": "2.49",
+        "xz": "5.8.5",
+        "yaml-cpp": "0.8.0",
+        "zig": "0.17.1",
+        "zlib": "1.4",
+        "zsh": "5.9.2",
+        "zstd": "1.6.0"
       },
-      "uv":  { "python": "3.15.1" }
+      "uv": {
+        "python": "3.15.1"
+      }
     },
-
     "only": {
       "aarch64": [
         "aigpt", "ailm", "ailog", "aimg", "alsa-lib", "alsa-utils", "apparmor", "atk", "base-devel", "bash",
@@ -90,9 +202,7 @@
         "pango", "patch", "pcre2", "pixman", "pkgconf", "postgresql", "protobuf", "pystring", "python", "redis",
         "tmux", "toybox", "tree", "uv", "vim", "vlc", "vulkan-loader", "vulkan-tools", "wayland", "yaml-cpp", "zig"
       ],
-      "x86_64": [
-        "aivideo", "cef-shim", "nvidia"
-      ]
+      "x86_64": ["aivideo", "cef-shim", "nvidia"]
     }
   }
 }

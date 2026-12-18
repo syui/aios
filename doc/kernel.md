@@ -5,28 +5,31 @@
 
 ## カーネルの地図 (kernel/kernel.json)
 
-カーネルのファイルと手当てを、AI が先に読んで見通せるように 3 つに分けた一覧 (1 行に 1 つ)。
+カーネルのファイルと手当てを、AI が先に読んで見通せるように 4 つに分けた一覧 (1 行に 1 つ)。
 動いている aios では `/proc/ai/kernel` (だれでも読める)。
 
 | type | 中身 | 1 行 |
 |---|---|---|
 | `core` | 起動して /init が動き、シリアルに書けるのに要るもの。いつも小さくしていく | 1 つのファイル: name、src、what (測れるものは bench。切れるものは off: ns と vdso だけで、新しく作れなくする・写さないだけ) |
-| `extra` | Linux の口 (syscall、/proc、ioctl、ファイルシステム)、aios の機能、ドライバ。なくてもカーネルは動く | 1 つのファイル: name、src、what (切れるものは off、測れるものは bench) |
+| `extra` | Linux の口 (syscall、/proc、ioctl、ファイルシステム)、aios の機能。なくてもカーネルは動く | 1 つのファイル: name、src、what (切れるものは off、測れるものは bench) |
+| `driver` | extra のうち、装置を動かすもの。class は装置の種類 (bus disk gpu input net rng sound usb)、tested はどこで動かして確かめたか (`real` は本物の機械、`qemu` は QEMU などの仮想機械だけ) | 1 つのファイル: name、class、tested、src、what (切れるものは off) |
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
-quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、この一覧の名前を
-type ごとに並べたもの。いまは core 95 ファイル、extra 95 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。
+quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、ここから
+`aish-pkg sync` が作る (driver を class ごとに tested と、quirk の名前)。いまは core 96 ファイル、extra 83 ファイル、driver 19
+ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。まだないドライバは doc/todo.json に書く。QEMU だけだったドライバが
+本物の機械で動いたら、tested を `real` にする。シリアル、時計、割り込み、ファームウェアの画面は、起動に要るので core にある。
 
 ### test/kernel-json.py が見ること
 
 `python3 test/kernel-json.py` (CI でも) は、つぎがそろわなければ落ち、おしまいに数を出す:
 
-- kernel/src の .rs が、みなちょうど 1 度ずつ core か extra にある。ソースの札 `[quirk NAME]` と一覧の quirk の src がそろう
-- `.aios.json` の `kernel` の core / extra / quirk が、kernel.json の名前をその順に並べたもの
+- kernel/src の .rs が、みなちょうど 1 度ずつ core か extra か driver にある。driver には class と tested がある。ソースの札 `[quirk NAME]` と一覧の quirk の src がそろう
+- `.aios.json` の `kernel` が、この一覧から作ったものと同じ (ちがえば `aish-pkg sync`)
 - `off` のあるものが kernel/src/parts.rs の `NAMES` と同じで、`enum Part` がその順
 - `bench` (速さを測るもの) があるファイル。prof の区間の名前は `part:what` (core は `debug::span`、extra は `prof::span`
   でも) で、part は kernel.json の名前 (/proc/ai/prof が part ごとに足す: doc/perf.md)
-- core は extra を名前で呼ばない (`CORE_USES_EXTRA_MAX` は 0)。フックの向こうへ移したものは `BEHIND_HOOKS` に入り口と
+- core は extra と driver を名前で呼ばない (`CORE_USES_EXTRA_MAX` は 0)。フックの向こうへ移したものは `BEHIND_HOOKS` に入り口と
   いっしょに書き、core がまた名前で呼べば落ちる
 - CPU の命令 (`asm!`、`core::arch`) と、TrapFrame のレジスタの名前は kernel/src/arch の中だけ (下の「CPU の種類ごとのところ (kernel/src/arch)」)
 - `static mut` は `STATIC_MUT_MAX` (4: 起動のページ表) まで。PerCpu の割り込みのきまり (下の「だれが守るか (kernel/src/cell.rs)」)

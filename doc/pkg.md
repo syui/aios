@@ -90,7 +90,9 @@ shell/pkg/src/vuln.rs。くらべるものはどれも `build/aish-pkg/secdb/` �
 
 - 一覧は `build/aish-pkg/pkg.json` (リポジトリに入れない。1 行に 1 つ name type src now latest)。latest は見たときの最新か、
   PKGBUILD のほうが新しければその版
-- `.aios.json` の pkg は check・edit・build のたびに pkg/ の PKGBUILD にそろえる (足す、版を直す、消す。npm と uv は見ない)
+- `.aios.json` の pkg は、check・edit・build のたびに pkg/ の PKGBUILD から作りなおす (名前の順で 1 行に 1 つ。npm と uv は人が
+  書いたものを残す)。手で PKGBUILD や kernel/kernel.json を書きかえたら `aish-pkg sync` (kernel のところも作る)。リポジトリでは
+  shell/ で `cargo run -q -p aish-pkg -- sync` (Mac では `--target aarch64-apple-darwin` をつけて)
 - `.aios.json` の pkg.only は、片方の CPU だけのもの。PKGBUILD の arch から同じときに作る: `any` と、両方書いてあるものは出ない。
   PKGBUILD に x86_64 を足せば、`only.aarch64` から消える。x86_64 では、ここにあるものも Arch のパッケージで入ることがある
   (下の「x86_64」)。`any` は、中身がどの CPU でも同じものだけ (aarch64 のバイナリを取ってくるもの、aarch64 向けに

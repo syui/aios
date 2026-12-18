@@ -19,6 +19,7 @@
 // edit と build と push は長いので、うしろで動かす (自分を aish-pkg edit / build / push で起こす)。もういちど呼ぶと様子か結果
 // コマンドとしても動く (大きな tarball の edit は時間がかかるので、run の bg で):
 //   aish-pkg check [NAME...] [--all] [--refresh]   aish-pkg edit NAME [VER] [--rebuild]   aish-pkg build NAME   aish-pkg test NAME   aish-pkg push [--force]
+//   aish-pkg sync   .aios.json の pkg と kernel を、PKGBUILD と kernel/kernel.json から作りなおす
 //   aish-pkg scan [NAME...]   repo/aarch64 のパッケージみなを、動かさずに pkg_test の copies で (古い Zig で作ったものを探す)
 //   aish-pkg rebuild [NAME...] [--unrecorded] [--force] [--fail-fast] [--push] [--vm] [--dry]   aish-pkg test NAME [--vm]
 // リポジトリは dir か、いまのディレクトリから上にたどって pkg/ があるところ、なければ $AIOS_SRC か /usr/src/aios
@@ -115,7 +116,7 @@ const EDIT: &[Arg] = &[
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("check" | "edit" | "build" | "fetch" | "test" | "push" | "scan" | "rebuild" | "report" | "update")) {
+    if matches!(args.first().map(String::as_str), Some("check" | "edit" | "build" | "fetch" | "test" | "push" | "scan" | "rebuild" | "report" | "update" | "sync")) {
         std::process::exit(cli(&args));
     }
     let spec = Spec {
@@ -597,6 +598,15 @@ fn cli(args: &[String]) -> i32 {
             Some(n) => test::test(&root, n, args.iter().any(|a| a == "--vm")).unwrap_or_else(error),
             None => error("aish-pkg test NAME [--vm]"),
         },
+        "sync" => {
+            let r = up::aios_sync(&root);
+            match &r {
+                Ok(n) if n.is_empty() => println!(".aios.json is up to date"),
+                Ok(n) => println!(".aios.json: {}", n.join(" ")),
+                Err(e) => eprintln!("{}", e),
+            }
+            return r.is_err() as i32;
+        }
         "push" => repo::push(&root, args.iter().any(|a| a == "--force")).unwrap_or_else(error),
         "rebuild" => {
             let has = |f: &str| args.iter().any(|a| a == f);

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # kernel/kernel.json (カーネルの地図) とソースがそろっているか。CI と手元で: python3 test/kernel-json.py
 #   core   起動して /init が動き、シリアルに書けるのに要るファイル。いつも小さく
-#   extra  Linux の口 (syscall、/proc、ioctl、ファイルシステム)、aios の機能、ドライバ。なくてもカーネルは動く
+#   extra  Linux の口 (syscall、/proc、ioctl、ファイルシステム)、aios の機能。なくてもカーネルは動く
+#   driver extra のうち、装置を動かすもの。class (装置の種類) と tested (どこで動かして確かめたか: real は本物の機械、
+#          qemu は仮想機械だけ) がつく
 #   quirk  ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。原因 (cause) と、外せる条件 (until)
-# core と extra は 1 つのファイルに 1 行で、kernel/src の .rs がみなちょうど 1 度ずつ。quirk は 1 つの手当てに 1 行で、
-# src のファイルには札 [quirk NAME] があり、ソースの札はみな一覧の quirk の src のファイルにある。.aios.json の kernel の
-# core / extra / quirk は、kernel.json の名前をその順に並べたもの。off (起動の引数 aios.off= で切れるものと、切るとどうなるか) の
+# core と extra と driver は 1 つのファイルに 1 行で、kernel/src の .rs がみなちょうど 1 度ずつ。quirk は 1 つの手当てに 1 行で、
+# src のファイルには札 [quirk NAME] があり、ソースの札はみな一覧の quirk の src のファイルにある。.aios.json の kernel は、
+# ここから aish-pkg sync が作るもの (driver を種類ごとに、quirk の名前)。off (起動の引数 aios.off= で切れるものと、切るとどうなるか) の
 # あるものは src/parts.rs の NAMES (と enum Part の順) と同じ。bench (速さを測るもの) はあるファイルで、prof の区間の名前は
 # part:what (part は kernel.json の名前。/proc/ai/prof が part ごとに足す)
 # aios がえらんだちがい (Linux とちがうふるまいを、えらんでとったもの): test/sysdiff.c の chosen の名前は、doc/linux.md の
@@ -32,13 +34,15 @@ with open(os.path.join(root, "kernel.json"), encoding="utf-8") as f:
 
 sources = sorted(os.path.relpath(os.path.join(d, n), root) for d, _, ns in os.walk(os.path.join(root, "src")) for n in ns if n.endswith(".rs"))
 text = {s: open(os.path.join(root, s), encoding="utf-8").read() for s in sources}
+CLASSES = ("bus", "disk", "gpu", "input", "net", "rng", "sound", "usb")
+TESTED = ("real", "qemu")
 names, files, quirks = set(), {}, {}
 for e in entries:
     n, t = e.get("name", ""), e.get("type", "")
     if not n or n in names:
         err("name %r is empty or listed twice" % n)
     names.add(n)
-    if t in ("core", "extra"):
+    if t in ("core", "extra", "driver"):
         src = e.get("src")
         if not isinstance(src, str) or src not in text:
             err("%s: src %r is not a file in kernel/src" % (n, src))
@@ -48,6 +52,11 @@ for e in entries:
             files[src] = (n, t)
         if not e.get("what"):
             err("%s: no what" % n)
+        for k, want in (("class", CLASSES), ("tested", TESTED)):
+            if t == "driver" and e.get(k) not in want:
+                err("%s: %s %r (want one of %s)" % (n, k, e.get(k), " ".join(want)))
+            elif t != "driver" and k in e:
+                err("%s: %s is only for type driver" % (n, k))
     elif t == "quirk":
         src = e.get("src")
         if not isinstance(src, list) or not src:
@@ -63,11 +72,11 @@ for e in entries:
                 err("%s: no %s" % (n, k))
         quirks[n] = set(src)
     else:
-        err("%s: type %r (core, extra or quirk)" % (n, t))
+        err("%s: type %r (core, extra, driver or quirk)" % (n, t))
 
 for s in sources:
     if s not in files:
-        err("%s is not in kernel.json (core or extra)" % s)
+        err("%s is not in kernel.json (core, extra or driver)" % s)
     for m in re.finditer(r"\[quirk ([^\]\s]+)\]", text[s]):
         q = m.group(1)
         if q not in quirks:
@@ -122,16 +131,15 @@ for sp in sorted(spans):
     elif part not in names:
         err("prof span %r: %s is not a name in kernel.json" % (sp, part))
 
-# .aios.json の kernel (名前だけの一覧) が kernel.json とそろっているか
+# .aios.json の kernel が、ここから作ったもの (shell/pkg/src/up.rs の kernel_map) と同じか
 with open(os.path.join(root, "..", ".aios.json"), encoding="utf-8") as f:
-    summary = json.load(f).get("kernel", {})
-for t in ("core", "extra", "quirk"):
-    want = [e.get("name") for e in entries if e.get("type") == t]
-    got = summary.get(t)
-    if got != want:
-        got = got if isinstance(got, list) else []
-        lost, more = [n for n in want if n not in got], [n for n in got if n not in want]
-        err(".aios.json kernel.%s is not the %s names of kernel.json in order (missing %s, not in kernel.json %s)" % (t, t, lost, more))
+    summary = json.load(f).get("kernel")
+drivers = {}
+for e in entries:
+    if e.get("type") == "driver":
+        drivers.setdefault(e.get("class"), {})[e.get("name")] = e.get("tested")
+if summary != {"parts": "kernel/kernel.json", "driver": drivers, "quirk": [e.get("name") for e in entries if e.get("type") == "quirk"]}:
+    err(".aios.json kernel is not what kernel.json gives: run aish-pkg sync")
 
 # aios がえらんだちがい: ロボット (test/sysdiff.c の chosen)、doc/linux.md の表、カーネルのソースの印がそろっているか
 top = os.path.join(root, "..")
@@ -201,16 +209,17 @@ if not isinstance(better, list):
     err("doc/better.json: not a list")
 
 # 数と、core が extra を使っているところ (crate::NAME)
-lines = {t: sum(text[s].count("\n") for s, (_, k) in files.items() if k == t) for t in ("core", "extra")}
-count = {t: sum(1 for _, k in files.values() if k == t) for t in ("core", "extra")}
-extra = {n for n, k in files.values() if k == "extra"}
+lines = {t: sum(text[s].count("\n") for s, (_, k) in files.items() if k == t) for t in ("core", "extra", "driver")}
+count = {t: sum(1 for _, k in files.values() if k == t) for t in ("core", "extra", "driver")}
+extra = {n for n, k in files.values() if k != "core"}
 uses = {}
 for s, (n, k) in sorted(files.items()):
     if k == "core":
         used = sorted({u for u in re.findall(r"crate::(\w+)", text[s]) if u in extra})
         if used:
             uses[n] = used
-print("kernel.json: core %d files (%d lines), extra %d files (%d lines), quirk %d" % (count["core"], lines["core"], count["extra"], lines["extra"], len(quirks)))
+print("kernel.json: %s, quirk %d" % (", ".join("%s %d files (%d lines)" % (t, count[t], lines[t]) for t in count), len(quirks)))
+print("drivers: %s" % "; ".join("%s %s" % (c, " ".join(n + (" (qemu only)" if v == "qemu" else "") for n, v in sorted(m.items()))) for c, m in sorted(drivers.items())))
 print("core uses extra in %d files: %s" % (len(uses), "; ".join("%s → %s" % (n, " ".join(u)) for n, u in uses.items())))
 # core は extra を名前で呼ばない (core は、なくてもカーネルが動く extra に寄りかからない。2026-11-09 に 25 から 0 に)。
 # extra が要るときは core に入り口を作って main.rs でつなぐ (下の BEHIND_HOOKS のように)
