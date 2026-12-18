@@ -451,6 +451,8 @@ pub struct Inet {
     fw_fin: bool,
     /// TCP: tcp_info に見せる数えと窓、TCP_CONGESTION (tcpinfo.rs)
     ti: crate::tcpinfo::Stats,
+    /// 消えたことを sock_diag の組に知らせた (Linux の __sk_free で 1 度だけ。TIME_WAIT の写しは小さな tw なので知らせない)
+    gone: bool,
 }
 
 pub type InetRef = Rc<RefCell<Inet>>;
@@ -771,6 +773,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         fw_tries: 0,
         fw_fin: false,
         ti: crate::tcpinfo::Stats::default(),
+        gone: false,
     }))
 }
 
@@ -2575,6 +2578,9 @@ fn tcp_v4_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
         s.syn_tries = 0;
         s.syn_next = 0;
         s.err = 0;
+        // tcp_connect_init: snd_una と snd_nxt は write_seq から (tcp_disconnect が進めたもの)
+        s.una = s.wseq;
+        s.ti.gap = 0;
     }
     // ポート (Linux の inet_hash_connect: なければ空いているもの、あれば 4 つ組がほかと同じでないこと)。listen して
     // いたものはつながりの表に入れられない (Linux 7.4 の __inet_hash_connect: EINVAL)
@@ -2682,6 +2688,8 @@ fn tcp_v6_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
         s.syn_tries = 0;
         s.syn_next = 0;
         s.err = 0;
+        s.una = s.wseq;
+        s.ti.gap = 0;
     }
     let r = if u.borrow().unhashed == Some(St::Listen) {
         Err(crate::why::inval())
@@ -2860,6 +2868,8 @@ fn time_wait(u: &InetRef) {
     let dead = u.borrow().dead;
     let until = ticks() + FIN_TIMEOUT * HZ;
     if dead {
+        // Linux はここで小さな tw にかわり、ソケットは消える
+        gone(u);
         {
             let mut s = u.borrow_mut();
             s.state = St::TimeWait;
@@ -2891,6 +2901,7 @@ fn time_wait(u: &InetRef) {
             t.reuse = s.reuse;
             t.reuseport = s.reuseport;
             t.expires = until;
+            t.gone = true;
         }
         tw
     };
@@ -2934,6 +2945,7 @@ fn tcp_done(u: &InetRef) {
 
 /// 消す (表とのこりものから出す)
 fn destroy(u: &InetRef) {
+    gone(u);
     put_port(u);
     disarm(u);
     {
@@ -2950,6 +2962,16 @@ fn destroy(u: &InetRef) {
 /// TIME_WAIT のものなどを消す
 fn kill(u: &InetRef) {
     destroy(u);
+}
+
+/// ソケットが消えた (Linux の __sk_free の sock_diag_broadcast_destroy): ss -E の組に知らせる (sockdiag.rs)。1 度だけ。
+/// TCP は CLOSE になったとき (fd がないもの) か、TIME_WAIT と fd のない FIN_WAIT2 の小さな tw にかわるとき、UDP は
+/// 最後の fd が閉じたとき
+fn gone(u: &InetRef) {
+    if core::mem::replace(&mut u.borrow_mut().gone, true) {
+        return;
+    }
+    crate::sockdiag::destroyed(u);
 }
 
 /// RST が届いた (Linux の tcp_reset): SYN_SENT は ECONNREFUSED、CLOSE_WAIT は EPIPE、ほかは ECONNRESET
@@ -2977,6 +2999,8 @@ fn tcp_reset(u: &InetRef) {
 fn send_reset(u: &InetRef) {
     let peer = upgrade(&u.borrow().peer);
     if let Some(p) = peer {
+        // RST も tcp_transmit_skb を通る (segs_out と tcp_select_window)
+        ti_send(u);
         ct_seg(u, crate::nfhook::RST | crate::nfhook::ACK);
         if !Rc::ptr_eq(&p, u) {
             tcp_reset(&p);
@@ -3023,6 +3047,10 @@ fn send_fin(u: &InetRef) {
                 let mut s = u.borrow_mut();
                 s.state = St::FinWait2;
                 s.shutdown |= SEND;
+            }
+            // fd のないものは小さな tw (FIN_WAIT2) にかわる (Linux の tcp_rcv_state_process の tcp_time_wait)
+            if is_tw(&u.borrow()) {
+                gone(u);
             }
             notify(u);
         }
@@ -3073,6 +3101,21 @@ fn tcp_disconnect(u: &InetRef) -> Result<(), i64> {
         u.borrow_mut().err = -ECONNRESET;
     } else if old == St::SynSent {
         u.borrow_mut().err = -ECONNRESET;
+    }
+    // write_seq を相手の窓 (max_window) と 2 だけ進める (つなぎなおしの番号が前のものと重ならないように)。tcp_info の
+    // 数えとオプションははじめに
+    {
+        let mut s = u.borrow_mut();
+        let max_window = match s.ext {
+            Some(h) => tcp_sock(h).aios_info().snd_wnd as u32,
+            None => s.ti.snd_wnd,
+        };
+        let gap = max_window.wrapping_add(2);
+        s.wseq = s.wseq.wrapping_add(gap);
+        if s.wseq == 0 {
+            s.wseq = 1;
+        }
+        s.ti.disconnect(gap);
     }
     ext_close(u);
     {
@@ -3785,7 +3828,8 @@ fn ti_fin(u: &InetRef, p: &InetRef, t0: u64) {
     let rtt = ((crate::tcpinfo::now_ns().saturating_sub(t0)) / 1000) as u32;
     let mut s = u.borrow_mut();
     s.ti.snd_wnd = w;
-    s.ti.acked(1, 1, false, rtt);
+    // FIN の ACK も配った速さを測る (SYN のものは測らない: tcp_rate_gen の prior_mstamp がまだ 0)
+    s.ti.acked(1, 1, true, rtt);
 }
 
 /// TCP の sendmsg (Linux の tcp_sendmsg_locked): つながるのを待つ (つながっていなければ EPIPE)、付帯データの
@@ -4094,15 +4138,27 @@ fn rx_time(x: &Inet) -> u64 {
     if x.sk.want_rx_time() { crate::timer::epoch_ns() } else { 0 }
 }
 
-/// データグラムの数えかた (Linux 7.3 arm64 の skb の truesize): 頭 (中身 + UDP 8 + IP 20 + 16) が 16064 に入れば
-/// kmalloc の箱 (640 まではそれ用の箱、そのうえは 2 のべき) + struct sk_buff (256)、入らなければ小さな頭 (896) と
+/// データグラムの数えかた (Linux 7.4 arm64 の skb の truesize): 頭 (ip_append_data の alloclen + hh_len + 15: 中身 +
+/// UDP 8 + IP 20 + lo の 16 + 15) が 16064 より小さければ kmalloc の箱 (頭を 64 にそろえて skb_shared_info の 320 を
+/// 足したもの。704 までは小さな頭の箱、そのうえは 2 のべき) + struct sk_buff (256)、でなければ小さな頭 (960) と
 /// ページの分
 fn udp_truesize(len: usize) -> usize {
-    if len + 28 + 16 >= 16064 {
-        return 896 + len;
+    skb_truesize(len, 59)
+}
+
+/// IPv6 のもの (ip6_append_data は alloclen + hh_len: 中身 + UDP 8 + IPv6 40 + 16)
+fn udp_truesize6(len: usize) -> usize {
+    skb_truesize(len, 64)
+}
+
+/// 中身 len と頭 hdr の skb の truesize
+fn skb_truesize(len: usize, hdr: usize) -> usize {
+    let head = len + hdr;
+    if head >= 16064 {
+        return 960 + len;
     }
-    let sz = (len + 44).div_ceil(64) * 64 + 320;
-    let a = if sz <= 640 { 640 } else { sz.next_power_of_two() };
+    let sz = head.div_ceil(64) * 64 + 320;
+    let a = if sz <= 704 { 704 } else { sz.next_power_of_two() };
     a + 256
 }
 
@@ -4985,7 +5041,7 @@ fn udp6_mcast_deliver(netns: u64, src: u128, sport: u16, dst: u128, dport: u16, 
     let Some(v) = ports().get(&(netns, false, dport)) else { return };
     let socks: Vec<InetRef> = v.values().filter_map(|w| w.upgrade()).collect();
     for r in socks {
-        let ts = udp_truesize(data.len());
+        let ts = udp_truesize6(data.len());
         let ok = {
             let mut x = r.borrow_mut();
             let want = x.family == AF_INET6
@@ -5298,7 +5354,7 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     let found = udp_lookup6(netns, src6, sport, daddr, dport, Some(iif));
     match found.map(|r| reuse_pick(r, crate::nfhook::Ends::V6(src6, daddr), sport, dport, &data, tclass, hops, mp.0)) {
         Some(r) => {
-            let ts = udp_truesize(data.len());
+            let ts = udp_truesize6(data.len());
             let ok = {
                 let mut x = r.borrow_mut();
                 let keep = udp_filter(&x, crate::nfhook::Ends::V6(src6, daddr), sport, dport, &data, tclass, hops, Rx::Lo, mp.0);
@@ -7644,6 +7700,7 @@ pub fn release(u: &InetRef) {
     if u.borrow().tcp {
         tcp_close(u);
     } else {
+        gone(u);
         put_port(u);
         ext_close(u);
         let mut s = u.borrow_mut();
@@ -7728,6 +7785,9 @@ fn tcp_close(u: &InetRef) {
     u.borrow_mut().expires = ticks() + t * HZ;
     keep_orphan(u);
     arm(u);
+    if is_tw(&u.borrow()) {
+        gone(u);
+    }
 }
 
 // ---- 時刻 (timer.rs から 5 tick ごと) ----
@@ -8033,12 +8093,7 @@ pub fn diag_cookie(u: &InetRef) -> u64 {
 pub fn diag(u: &InetRef) -> Diag {
     let s = u.borrow();
     let tw = s.tcp && is_tw(&s);
-    let (src, dst) = if s.family == AF_INET6 {
-        let w = |a: u128| [(a >> 96) as u32, (a >> 64) as u32, (a >> 32) as u32, a as u32];
-        (w(local6(&s)), w(peer6(&s)))
-    } else {
-        ([if s.rcv_saddr != 0 { s.rcv_saddr } else { s.saddr }, 0, 0, 0], [s.daddr, 0, 0, 0])
-    };
+    let (src, dst) = diag_addrs(&s);
     let now = ticks();
     let ms = |t: u64| (t.saturating_sub(now) * 1000 / crate::timer::HZ).min(u32::MAX as u64) as u32;
     // タイマー: tw は TIME_WAIT のもの、listen の行列があふれてやりなおしているつなぎかけは再送、おくらせている ACK は
@@ -8093,19 +8148,74 @@ pub fn diag(u: &InetRef) -> Diag {
     }
 }
 
+/// 自分と相手の番地 (inet_diag_msg_common_fill: IPv4 は頭の 1 つだけ、AF_INET6 は IPv4 のものも写した番地)
+fn diag_addrs(s: &Inet) -> ([u32; 4], [u32; 4]) {
+    if s.family == AF_INET6 {
+        let w = |a: u128| [(a >> 96) as u32, (a >> 64) as u32, (a >> 32) as u32, a as u32];
+        (w(local6(s)), w(peer6(s)))
+    } else {
+        ([if s.rcv_saddr != 0 { s.rcv_saddr } else { s.saddr }, 0, 0, 0], [s.daddr, 0, 0, 0])
+    }
+}
+
+/// 消えるソケットの知らせのもと (Linux の inet_diag_handler_get_info と、tcp_diag_get_info か udp_diag_get_info)
+pub struct Gone {
+    pub family: u8,
+    pub tcp: bool,
+    /// sk_state (TCP はみな CLOSE で消える。UDP はつないだものなら ESTABLISHED のまま)
+    pub state: u8,
+    pub src: [u32; 4],
+    pub dst: [u32; 4],
+    /// 名前のポート (inet_sport: ポートを手放しても残る) と相手のポート
+    pub sport: u16,
+    pub dport: u16,
+    pub dev_if: u32,
+    pub rqueue: u32,
+    pub wqueue: u32,
+    /// struct tcp_info (TCP だけ)
+    pub info: Option<Vec<u8>>,
+}
+
+/// 消えたことを知らせる組 (sock_diag_destroy_group: SKNLGRP_INET_TCP_DESTROY から INET6_UDP_DESTROY) とネームスペース
+pub fn diag_group(u: &InetRef) -> (u32, u64) {
+    let s = u.borrow();
+    ((if s.family == AF_INET6 { 3 } else { 1 }) + !s.tcp as u32, s.net)
+}
+
+pub fn diag_gone(u: &InetRef) -> Gone {
+    let s = u.borrow();
+    let (src, dst) = diag_addrs(&s);
+    let (state, rqueue, wqueue, info) = if s.tcp {
+        // tcp_done で CLOSE。inet_csk_destroy_sock の tcp_write_queue_purge で packets_out と icsk_backoff は 0
+        let (r, w) = tcp_queues(&s);
+        let mut t = tcp_info_of(&s);
+        t.state = St::Close as u8;
+        t.unacked = 0;
+        t.backoff = 0;
+        (St::Close as u8, r, w, Some(t.wire()))
+    } else {
+        // sk_wmem_alloc_get は消えるとき (sk_wmem_alloc が 0) には -1
+        (s.state as u8, s.rmem as u32, u32::MAX, None)
+    };
+    Gone { family: s.family as u8, tcp: s.tcp, state, src, dst, sport: s.sport, dport: s.dport, dev_if: s.dev_if as u32, rqueue, wqueue, info }
+}
+
 /// struct tcp_info (getsockopt の TCP_INFO と NETLINK_SOCK_DIAG の INET_DIAG_INFO: tcpinfo.rs)。listen しているものは
 /// accept を待つ数と backlog だけ、外 (eth0) のものは smoltcp の数えから
 pub fn tcp_info(u: &InetRef) -> Vec<u8> {
-    let s = u.borrow();
+    tcp_info_of(&u.borrow()).wire()
+}
+
+fn tcp_info_of(s: &Inet) -> crate::tcpinfo::Info {
     if s.state == St::Listen {
-        return crate::tcpinfo::Info::listen(s.acceptq.len() as u32, s.max_backlog).wire();
+        return crate::tcpinfo::Info::listen(s.acceptq.len() as u32, s.max_backlog);
     }
     if let Some(h) = s.ext {
-        return ext_tcp_info(&s, h).wire();
+        return ext_tcp_info(s, h);
     }
     // lo の MTU (IPv4 は IP_MAX_MTU の 65535 まで)
     let pmtu = if s.v6 { 65536 } else { 65535 };
-    s.ti.info(s.state as u8, s.mss_cache.max(0) as u32, pmtu, s.fw_hold.len() as u32, s.fw_tries, s.cork_buf.len() as u32).wire()
+    s.ti.info(s.state as u8, s.mss_cache.max(0) as u32, pmtu, s.fw_hold.len() as u32, s.fw_tries, s.cork_buf.len() as u32)
 }
 
 /// TCP_CONGESTION の名前 (INET_DIAG_CONG)

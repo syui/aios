@@ -397,18 +397,28 @@ pub fn notify(group: u32, msg: Vec<u8>) {
 
 /// 組 group に入っているソケットがあるか (nfnetlink_has_listeners)
 pub fn has_listeners(protocol: u32, group: u32) -> bool {
+    has_listeners_in(protocol, group, 0)
+}
+
+/// has_listeners のネームスペース net のもの (sock_diag_has_destroy_listeners)
+pub fn has_listeners_in(protocol: u32, group: u32, net: u64) -> bool {
     let bit = 1u64 << (group - 1);
-    ports().iter().filter(|(k, _)| k.0 == protocol).filter_map(|(_, w)| w.upgrade()).any(|n| n.borrow().groups & bit != 0 && n.borrow().net == 0)
+    ports().iter().filter(|(k, _)| k.0 == protocol).filter_map(|(_, w)| w.upgrade()).any(|n| n.borrow().groups & bit != 0 && n.borrow().net == net)
 }
 
 /// notify のほかの protocol のもの (NETLINK_NETFILTER の ctnetlink の知らせ)
 pub fn notify_proto(protocol: u32, group: u32, msg: Vec<u8>) {
+    notify_in(protocol, group, 0, msg);
+}
+
+/// notify_proto のネームスペース net のもの (NETLINK_SOCK_DIAG のソケットが消えた知らせ: そのソケットのネームスペース)
+pub fn notify_in(protocol: u32, group: u32, net: u64, msg: Vec<u8>) {
     let bit = 1u64 << (group - 1);
     let members: Vec<NetlinkRef> = ports()
         .iter()
         .filter(|(k, _)| k.0 == protocol)
         .filter_map(|(_, w)| w.upgrade())
-        .filter(|n| n.borrow().groups & bit != 0 && n.borrow().net == 0)
+        .filter(|n| n.borrow().groups & bit != 0 && n.borrow().net == net)
         .collect();
     for n in members {
         deliver(&n, 0, if group <= 32 { bit as u32 } else { 0 }, msg.clone());
