@@ -23,8 +23,9 @@ pkg/ のパッケージを最新に保つ aish-pkg (shell/pkg のプラグイン
   ai/repo からそろえる)。前の版にあったライブラリ (SONAME と *.so*) がなくなれば、それを NEEDED に書いたものを `soname` に、
   これを中に入れているものを `rebuild` に出す。いくつもいっしょに作っても aios.db と .aios.json は錠で守る
 - `pkg_fetch`: 重いもの (`pkg/ci.json`: firefox、llvm、uv、ffmpeg、blender) は CI `.github/workflows/pkg.yml` が作って
-  リリース pkg-NAME に置く。それを取って SHA256SUMS を確かめ、build と同じく置き、PKGBUILD もリリースのものに (x86_64 のものは
-  リリース pkg-NAME-x86_64 で、`CARCH=x86_64 bin/cipkg.sh NAME`。下の「x86_64」)
+  リリース pkg-NAME に置く。それを取って SHA256SUMS を確かめ、build と同じく置き、CI が版を上げていれば PKGBUILD もリリースの
+  ものに (同じ版なら、あとで直した手元のものをのこす。x86_64 のものはリリース pkg-NAME-x86_64 で、`CARCH=x86_64 bin/cipkg.sh NAME`。
+  下の「x86_64」)
 - `pkg_test`: 作ったものを確かめる (通ったものだけ送れる)。版が PKGBUILD と同じか、ELF がみな aarch64 か、copies (PIC で
   ないプログラムが COPY で写したライブラリのデータを、別のものなのに 1 つの場所にまとめていないか。古い Zig の libc.so の
   見本でリンクしたものは stdin・stdout・stderr が 1 つになる)、needs (NEEDED がパッケージと depends と musl にあるか)。

@@ -190,7 +190,7 @@ fn newest_release<'a>(list: &'a [Value], name: &str) -> Option<&'a Value> {
 }
 
 /// fetch NAME: CI が作ったリリース pkg-NAME (新しい版で置きかえていく) を取ってきて (SHA256SUMS を
-/// 確かめる)、build と同じく repo/aarch64/KIND/ に置く。PKGBUILD もリリースのもの (CI が版を上げたもの) にする。
+/// 確かめる)、build と同じく repo/aarch64/KIND/ に置く。CI が版を上げていれば PKGBUILD もリリースのものにする (take_pkgbuild)。
 /// 前の形のリリース NAME-VER-REL (版ごと) がのこっていれば、それもくらべていちばん新しい版のもの
 pub fn fetch(root: &Path, name: &str) -> Result<Value, String> {
     use sha2::{Digest, Sha256};
@@ -224,7 +224,9 @@ pub fn fetch(root: &Path, name: &str) -> Result<Value, String> {
     let _ = fs::create_dir_all(&kdir);
     let before = crate::test::find(root, name).map(|f| crate::embed::provides(root, &f));
     fs::copy(tmp.join(&file), kdir.join(&file)).map_err(|e| e.to_string())?;
-    let changed = fs::read(&path).ok() != fs::read(tmp.join("PKGBUILD")).ok();
+    let have = crate::up::version(&path);
+    let ver = parse(&file).map(|(_, v)| v).unwrap_or_default();
+    let changed = take_pkgbuild(&have, &ver, fs::read(&path).ok() == fs::read(tmp.join("PKGBUILD")).ok());
     if changed {
         fs::copy(tmp.join("PKGBUILD"), &path).map_err(|e| e.to_string())?;
     }
@@ -234,8 +236,20 @@ pub fn fetch(root: &Path, name: &str) -> Result<Value, String> {
     r["pkgbuild"] = json!(if changed { path.strip_prefix(root).unwrap_or(&path).display().to_string() } else { String::new() });
     // settle の text (SONAME が変わったとき) はうしろに
     let more = r["text"].as_str().unwrap_or("").to_string();
-    r["text"] = json!(format!("{} → repo/aarch64/{}/{}{}\n{}", tag, kind, file, if changed { " (PKGBUILD updated)" } else { "" }, more));
+    let note = match (changed, have.is_empty()) {
+        (false, _) => String::new(),
+        (true, true) => " (PKGBUILD updated)".to_string(),
+        (true, false) => format!(" (PKGBUILD updated: {} → {})", have, ver),
+    };
+    r["text"] = json!(format!("{} → repo/aarch64/{}/{}{}\n{}", tag, kind, file, note, more));
     Ok(r)
+}
+
+/// fetch で、リリースの PKGBUILD で手元のものを置きかえるか。CI が版を上げたとき (パッケージの版 ver が手元の
+/// PKGBUILD の版 have とちがうとき) だけ。同じ版なら手元のものをのこす (リリースのあとで、aarch64 の中身を変えない
+/// 直し (x86_64 のことなど) をしていることがある)。have が "" (pkgver() で決めるもの) なら、ちがえば置きかえる。bin/cipkg.sh も同じ
+fn take_pkgbuild(have: &str, ver: &str, same: bool) -> bool {
+    !same && (have.is_empty() || have != ver)
 }
 
 /// push: ai/repo とくらべて、bin/gitea.sh repo で送る
@@ -298,6 +312,21 @@ mod tests {
 
     fn rel(tag: &str, files: &[&str]) -> Value {
         json!({ "tag_name": tag, "assets": files.iter().map(|f| json!({ "name": f })).collect::<Vec<_>>() })
+    }
+
+    #[test]
+    fn take_pkgbuild_only_when_ci_moved_the_version() {
+        // 同じ版: 手元の PKGBUILD (あとで x86_64 を足したものなど) をのこす
+        assert!(!take_pkgbuild("0.14.0-1", "0.14.0-1", false));
+        // CI が版を上げた (latest) か、手元が先に進んでいる: リリースのものに
+        assert!(take_pkgbuild("0.13.14-1", "0.14.0-1", false));
+        assert!(take_pkgbuild("0.14.0-2", "0.14.0-1", false));
+        // epoch も版のうち
+        assert!(!take_pkgbuild("1:0.0.1-2", "1:0.0.1-2", false));
+        // pkgver() で決めるもの (版がわからない): ちがえば置きかえる。同じなら何もしない
+        assert!(take_pkgbuild("", "0.0.1.r3.gabc-1", false));
+        assert!(!take_pkgbuild("", "0.0.1.r3.gabc-1", true));
+        assert!(!take_pkgbuild("0.13.14-1", "0.14.0-1", true));
     }
 
     #[test]
