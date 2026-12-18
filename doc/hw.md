@@ -207,9 +207,11 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。書き込みの
   キャッシュ (VWC) があれば Flush のコマンドで書き出す (下の「書きこみのキャッシュ」)。まだ: いくつものキュー、FUA、
   /dev/nvme0
-- evdev の許可: /dev/input/eventN は 0660 root:input (994)。読めれば人の打った字がみな見え、書ければかわりに打てるので、root と
-  input のグループの人だけ。Linux では udev がそうするが、aios にはないので、カーネルがはじめからそう作る。/etc/group の input は
-  base が置き、なければ aikernel のパッケージが足す (ないと aiwm がキーボードとマウスを開けない)。aibox の中には /dev/input がない
+- 装置のグループ (kernel/src/fs.rs の add_dev_group): /dev/input/eventN は 0660 root:input (994)、/dev/snd は 0660 root:audio
+  (996)、/dev/dri/cardN と /dev/fb0 は 0660 root:video (985)、描くだけの /dev/dri/renderDN は 0666 root:render (989)。Linux では
+  udev がそうするが、aios にはないので、カーネルがはじめからそう作る。だれでも開けると、人の打った字と音を、ほかのユーザーの
+  プログラムが読める。/etc/group は base が置き、なければ aikernel のパッケージが足す (ないと aiwm が画面もキーボードも開けない)。
+  aibox の中にはどれもない
 - evdev (kernel/src/input.rs、Linux の drivers/input/evdev.c と input.c): /dev/input/eventN は開いた fd ごとにイベントの
   輪を持ち (evdev_client)、どの fd も同じイベントを読む。輪の大きさは 1 つの SYN_REPORT までの数の見こみ
   (input_estimate_events_per_packet) の 8 つぶんで、64 より小さくない 2 の冪。あふれたら読まれていないものを捨てて
@@ -720,6 +722,6 @@ OUT に集める。3D のないものは `LINUX_GPU=2d test/drm-linux.sh build/d
   たくさん出すものは遅い
 - IN_FENCE_FD は -1 と終わった sync_file だけ。FB_DAMAGE_CLIPS は受けとるが、いつも画面ぜんぶを写す。画面の大きさが
   変わったときのできごと (hotplug) はない
-- /dev/dri は 0666 (Linux は udev が video / render のグループに)。MAP_PRIVATE の mmap も断らない (Linux は EINVAL)
+- /dev/dri の MAP_PRIVATE の mmap を断らない (Linux は EINVAL)
 - 2 値の syncobj の HANDLE_TO_FD と FD_TO_HANDLE に点をわたすと、aios は本流の Linux 7.4 と同じく EINVAL (c2d3a7300695)。
   手本の Alpine の 6.18.64 は 0 (stable に入った 2e3649e23723 を、本流は ee8ade4d9678 でもどした)

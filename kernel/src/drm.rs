@@ -168,6 +168,11 @@ pub fn id_free(used: &mut Vec<u32>, id: u32) {
     used.retain(|&x| x != id);
 }
 
+/// 許可とグループ: 画面の口 (cardN) は video の人だけ、描くだけの口 (renderDN) はだれでも (Linux の udev と同じ)
+fn node(render: bool) -> (u32, u32) {
+    if render { (0o666, crate::fs::RENDER) } else { (0o660, crate::fs::VIDEO) }
+}
+
 /// GPU を足す: /dev/dri/cardN と renderD(128+N) を置く (/sys では、その装置の下の drm/)。N を返す
 pub fn add(drv: Box<dyn Driver>, kms: impl FnOnce(&'static Device) -> crate::kms::Kms) -> &'static Device {
     let devs = DEVS.get();
@@ -178,9 +183,8 @@ pub fn add(drv: Box<dyn Driver>, kms: impl FnOnce(&'static Device) -> crate::kms
     dev.kms.set(kms(dev));
     devs.push(dev);
     for (name, minor) in [(format!("card{}", index), index), (format!("renderD{}", RENDER + index), RENDER + index)] {
-        // Linux の devtmpfs は 0600 で、udev が video / render のグループに 0660 にする。aios には udev がないので、
-        // /dev/fb0 と同じく、だれでも使える 0666
-        crate::fs::add_dev(&format!("dri/{}", name), 0o666, false, MAJOR, minor);
+        let (mode, gid) = node(minor >= RENDER);
+        crate::fs::add_dev_group(&format!("dri/{}", name), mode, gid, false, MAJOR, minor);
         let devname = format!("dri/{}", name);
         crate::sysfs::add_chrdev(crate::sysfs::ChrDev { major: MAJOR, minor, name, devname, devtype: "drm_minor", class: "drm", parent });
     }
@@ -690,7 +694,8 @@ impl FileOps for DrmFile {
         true
     }
     fn stat(&self) -> file::Stat {
-        file::Stat::dev(crate::vfs::S_IFCHR | 0o666, (MAJOR as u64) << 8 | (self.dev.index + if self.render { RENDER } else { 0 }) as u64)
+        let (mode, gid) = node(self.render);
+        file::Stat::dev(crate::vfs::S_IFCHR | mode, (MAJOR as u64) << 8 | (self.dev.index + if self.render { RENDER } else { 0 }) as u64).group(gid)
     }
     fn mount(&self) -> (u64, bool) {
         file::dev_mount(&self.describe())

@@ -35,7 +35,6 @@ wall.BINS.append('aivol')
 wall.ARGS = '-device intel-hda,id=hda -device hda-output,bus=hda.0,audiodev=w -audiodev wav,id=w,path=%s,out.frequency=48000,out.fixed-settings=on' % snd.REC
 wall.PREP = '''[ -e /usr/lib/modules/snd_hda_intel.ko ] || sudo sh -c 'echo aios-module snd_hda_intel > /usr/lib/modules/snd_hda_intel.ko'
 sudo modprobe snd_hda_intel; sudo ap -Sy > /dev/null 2>&1; sudo ap -S alsa-utils 2>&1 | tail -1
-grep -q ^audio: /etc/group || sudo sh -c 'echo audio:x:996:ai >> /etc/group'
 rm -rf ~/.config/ai.syui.os/vol ~/.config/alsa; cat /proc/asound/cards; which aplay aivol'''
 
 
@@ -61,6 +60,11 @@ def icon(w, px):
 
 
 def steps(q):
+    # 装置のグループ (Linux の udev と同じ)。ほかのユーザーは、描くだけの口のほかは開けない
+    o = sh("cd /dev; stat -c '%n %a %U:%G' dri/card0 dri/renderD128 fb0 input/event0 snd/controlC1 snd/pcmC0D31c snd/pcmC1D0p snd/timer; "
+           "for f in dri/card0 dri/renderD128 fb0 input/event0 snd/controlC1 snd/pcmC0D31c snd/timer; do for u in ai nobody; do sudo -u $u sh -c \": 2>/dev/null < /dev/$f\" 2>/dev/null && echo $u opens $f; done; done")
+    check('the devices are for their groups', 'dri/card0 660 root:video' in o and 'dri/renderD128 666 root:render' in o and 'fb0 660 root:video' in o and 'event0 660 root:input' in o
+          and o.count(' 660 root:audio') == 4 and o.count('ai opens') == 7 and re.findall('nobody opens (.*)', o) == ['dri/renderD128'], o)
     w, h, px = shot()
     before = icon(w, px)
     check('no program, no icon', len(before) == 2, before)  # 時計と番号

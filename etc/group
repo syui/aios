@@ -3,6 +3,8 @@ wheel:x:10:ai
 users:x:100:
 audio:x:996:ai
 input:x:994:ai
+render:x:989:ai
+video:x:985:ai
 ai:x:1000:
 nobody:x:65534:
 tty:x:5:

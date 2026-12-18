@@ -142,10 +142,6 @@ def main():
             if 'READY' in vm('run', 'cd /tmp && fetch http://10.0.2.2:8000/config > c 2>/dev/null && grep -q wallpaper c && echo READY'):
                 break
             time.sleep(1)
-        # /dev/input は root:input (994)。グループのなかったころのイメージなら、足して、ログインしなおす (getty がまた入れる)
-        if '994' not in vm('run', 'id -G').split():
-            vm('run', "grep -q ^input: /etc/group || sudo sh -c 'echo input:x:994:ai >> /etc/group'")
-            vm('run', 'kill -HUP $$', '-t', '8')
         vm('run', 'cd /tmp; for x in ' + ' '.join(map(os.path.basename, BINS)) + ' aifont.ttf; do fetch http://10.0.2.2:8000/$x > $x; chmod 755 $x; done; '
                   'sudo mkdir -p /usr/share/fonts/aifont; sudo cp aifont.ttf /usr/share/fonts/aifont/; '
                   'mkdir -p ~/.config/ai.syui.os/wm run; chmod 700 run; cp c ~/.config/ai.syui.os/wm/config')

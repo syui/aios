@@ -61,6 +61,13 @@ pub fn add_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
     add_dev_group(path, mode, 0, blk, ma, mi);
 }
 
+/// 装置のグループ。Linux のカーネルは 0600 root で作り、udev (50-udev-default.rules) がこのグループにして 0660 にする。aios に
+/// udev はないので、はじめからそうする。番号は /etc/group と同じ (base と aikernel のパッケージが置く)
+pub const AUDIO: u32 = 996;
+pub const INPUT: u32 = 994;
+pub const RENDER: u32 = 989;
+pub const VIDEO: u32 = 985;
+
 /// add_dev と同じで、root と gid のグループのものに (Linux の devtmpfs の devnode が返す gid)
 pub fn add_dev_group(path: &str, mode: u32, gid: u32, blk: bool, ma: u32, mi: u32) {
     {

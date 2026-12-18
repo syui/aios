@@ -1555,6 +1555,11 @@ impl Stat {
         Stat { dev: vfs::encode_dev(vfs::ANON_DEV), ino: 0, mode, nlink: 1, uid: 0, gid: 0, rdev, size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0, blksize: 4096 }
     }
 
+    /// 装置のグループ (fs::add_dev_group)
+    pub fn group(self, gid: u32) -> Stat {
+        Stat { gid, ..self }
+    }
+
     /// st_dev をカーネルの形 (major << 20 | minor) に (fdinfo の sdev)
     pub fn kdev(&self) -> u32 {
         let (ma, mi) = vfs::decode_dev(self.dev);

@@ -34,11 +34,6 @@ const CFG_PROP_BITS: u8 = 0x10;
 const CFG_EV_BITS: u8 = 0x11;
 const CFG_ABS_INFO: u8 = 0x12;
 
-/// /dev/input/eventN の許可と、そのグループ。読めれば人の打った字がみな見え、書ければかわりに打てるので、root と input の
-/// グループの人だけ。Linux のカーネルは 0600 root で作り、udev が 0660 root:input にする。aios に udev はないので、はじめから
-/// そうする (994 は /etc/group の input: base と aikernel のパッケージが置く)
-const MODE: u32 = 0o660;
-const GID: u32 = 994;
 /// /dev/input/eventN の数の上限 (Linux の EVDEV_MINORS)
 const MAX: usize = 32;
 /// 足せる装置の数 (外したものも数える。inputN の N: sysfs.rs は u8 で持つ)
@@ -631,7 +626,8 @@ fn register(mut d: Input) -> Option<usize> {
         crate::timer::hr_hook(repeat_tick);
     }
     println!("input: /dev/input/event{} {}", ev, d.name);
-    crate::fs::add_dev_group(&alloc::format!("input/event{}", ev), MODE, GID, false, 13, 64 + ev as u32);
+    // 読めれば人の打った字がみな見え、書ければかわりに打てるので、root と input のグループの人だけ
+    crate::fs::add_dev_group(&alloc::format!("input/event{}", ev), 0o660, crate::fs::INPUT, false, 13, 64 + ev as u32);
     // Linux の register_chrdev: evdev の major 13、minor 64 から
     crate::file::register_chrdev(13, |mi, _| {
         let m = mi.checked_sub(64)? as usize;
@@ -1336,7 +1332,7 @@ impl crate::file::FileOps for InputFile {
     }
     fn stat(&self) -> crate::file::Stat {
         let rdev = 13 << 8 | (64 + devs().get(self.n).map_or(0, |d| d.ev) as u64);
-        crate::file::Stat { gid: GID, ..crate::file::Stat::dev(crate::vfs::S_IFCHR | MODE, rdev) }
+        crate::file::Stat::dev(crate::vfs::S_IFCHR | 0o660, rdev).group(crate::fs::INPUT)
     }
     fn mount(&self) -> (u64, bool) {
         crate::file::dev_mount(&self.describe())
