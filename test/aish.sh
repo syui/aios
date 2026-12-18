@@ -45,5 +45,6 @@ done < test/aish-bash.txt
 echo "bash: $nb cases, $fb failed"
 fail=$((fail + fb))
 python3 test/aish-mcp.py "$aish" "$plugins" || fail=$((fail + 1))
+python3 test/aish-vim.py "$plugins" || fail=$((fail + 1))
 python3 test/aish-tty.py "$aish" "$plugins" || fail=$((fail + 1))
 [ "$fail" = 0 ]
