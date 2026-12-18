@@ -3013,30 +3013,33 @@ pub fn proc_raw(v6: bool) -> alloc::string::String {
 pub fn proc_sockstat() -> alloc::string::String {
     let c = crate::inet::counts();
     let smol = live().len();
+    let (frags, frag_mem) = crate::defrag::in_use(false);
     // sockets: used は Linux の sock_inuse_get: どの family のソケットも (AF_UNIX も。TIME_WAIT の tw はのぞく)
     alloc::format!(
-        "sockets: used {}\nTCP: inuse {} orphan {} tw {} alloc {} mem 0\nUDP: inuse {} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse 0 memory 0\n",
+        "sockets: used {}\nTCP: inuse {} orphan {} tw {} alloc {} mem 0\nUDP: inuse {} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse {} memory {}\n",
         c.alloc + c.udp_all + smol + crate::unix::live(),
         c.inuse,
         c.orphan,
         c.tw,
         c.alloc,
         c.udp,
-        raw_inuse(false)
+        raw_inuse(false),
+        frags,
+        frag_mem
     )
 }
 
-/// /proc/net/snmp (ss -s と netstat -s が読む): TCP のつながっている数のほかは 0
+/// /proc/net/snmp (ss -s と netstat -s が読む): TCP のつながっている数と、断片の組みたて (defrag.rs) のほかは 0
 pub fn proc_snmp() -> alloc::string::String {
     let estab = crate::inet::counts().estab;
+    let [timeout, reqds, oks, fails] = crate::defrag::stats();
     alloc::format!(
         "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates OutTransmits\n\
-Ip: 2 64 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n\
+Ip: 2 64 0 0 0 0 0 0 0 0 0 0 {timeout} {reqds} {oks} {fails} 0 0 0 0\n\
 Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors\n\
-Tcp: 1 200 120000 -1 0 0 0 0 {} 0 0 0 0 0 0\n\
+Tcp: 1 200 120000 -1 0 0 0 0 {estab} 0 0 0 0 0 0\n\
 Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti MemErrors\n\
-Udp: 0 0 0 0 0 0 0 0 0\n",
-        estab
+Udp: 0 0 0 0 0 0 0 0 0\n"
     )
 }
 

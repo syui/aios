@@ -123,6 +123,8 @@ pub struct Socket<'a> {
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    /// aios: accept only this IP version (an AF_INET socket, or an AF_INET6 one with IPV6_V6ONLY)
+    version: Option<crate::wire::IpVersion>,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -137,11 +139,17 @@ impl<'a> Socket<'a> {
             rx_buffer,
             tx_buffer,
             hop_limit: None,
+            version: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// aios: leave packets of the other IP version to the next socket on the same port
+    pub fn set_version(&mut self, version: Option<crate::wire::IpVersion>) {
+        self.version = version;
     }
 
     /// Register a waker for receive operations.
@@ -472,6 +480,9 @@ impl<'a> Socket<'a> {
 
     pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {
         if self.endpoint.port != repr.dst_port {
+            return false;
+        }
+        if self.version.is_some_and(|v| v != ip_repr.version()) {
             return false;
         }
         if self.endpoint.addr.is_some()

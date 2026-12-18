@@ -556,7 +556,8 @@ impl ProcInode {
                 "sockstat6" => {
                     let c = crate::inet::counts();
                     let raw6 = crate::socket::raw_inuse(true);
-                    alloc::format!("TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse {}\nFRAG6: inuse 0 memory 0\n", c.inuse6, c.udp6, raw6)
+                    let (frags, mem) = crate::defrag::in_use(true);
+                    alloc::format!("TCP6: inuse {}\nUDP6: inuse {}\nUDPLITE6: inuse 0\nRAW6: inuse {}\nFRAG6: inuse {} memory {}\n", c.inuse6, c.udp6, raw6, frags, mem)
                 }
                 _ => NET_STUBS[i as usize].1.into(),
             },

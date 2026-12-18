@@ -93,6 +93,10 @@ jobs:
         # 外からの TCP のつながり: SYN-ACK への答えが遅れる相手、つながりかけのまま、いちどにたくさん
         run: AIOS_ACCEL=kvm python3 test/x86-net.py /bin/busybox
 
+      - name: Fragment test
+        # 断片で来た IPv4 と IPv6: Linux と同じに組みたてるか
+        run: AIOS_ACCEL=kvm python3 test/fragin.py /bin/busybox
+
       - name: Serial log
         if: failure()
         run: tail -c 20000 build/x86-vm/serial.log || true

@@ -458,7 +458,7 @@ pub fn conntrack_in(ip: &[u8], hook: u32, ct: &mut Ct) -> i32 {
     }
     let v6 = ip.first().is_some_and(|b| b >> 4 == 6);
     let (ihl, proto) = if v6 {
-        // IPv6: 拡張ヘッダーをとばして。断片はまとめないので見ない (Linux は nf_defrag_ipv6 でまとめる)
+        // IPv6: 拡張ヘッダーをとばして (外から来た断片は、もう組みたててある: defrag.rs。nf_defrag_ipv6)
         let Some((thoff, proto, frag)) = crate::nfhook::v6_l4(ip) else { return 1 };
         if frag != 0 {
             return 1;

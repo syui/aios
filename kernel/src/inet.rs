@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::{tcp, udp};
-use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion, Ipv4Address, Ipv6Address};
 
 const EPERM: i64 = 1;
 const EAGAIN: i64 = 11;
@@ -8298,23 +8298,26 @@ fn ext_rebind(u: &InetRef) {
 
 /// UDP の外との口: bind したポートで smoltcp の UDP のソケットを
 fn ext_udp_bind(u: &InetRef) {
-    let (ok, port, ttl) = {
+    let (ok, port, ttl, version) = {
         let s = u.borrow();
-        (!s.tcp && s.ext.is_none() && s.num != 0 && reachable_from_outside(&s), s.num, s.uc_ttl)
+        let version = if s.family != AF_INET6 { Some(IpVersion::Ipv4) } else { s.v6only.then_some(IpVersion::Ipv6) };
+        (!s.tcp && s.ext.is_none() && s.num != 0 && reachable_from_outside(&s), s.num, s.uc_ttl, version)
     };
     if !ok {
         return;
     }
     let Some(n) = net::get() else { return };
-    let meta = || alloc::vec![udp::PacketMetadata::EMPTY; 16];
-    // 送るほうは IPv6 のいちばん大きいデータグラム (65527) が入るように
-    let sock = udp::Socket::new(udp::PacketBuffer::new(meta(), alloc::vec![0; 16 * 1024]), udp::PacketBuffer::new(meta(), alloc::vec![0; 64 * 1024]));
+    let boxed = |n, bytes| udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; n], alloc::vec![0; bytes]);
+    // どちらも IPv6 のいちばん大きいデータグラム (65527) が入るように。受けるほうは、読み手が起きるまでにつづけて来る分も
+    // (Linux の rcvbuf は 212992)
+    let sock = udp::Socket::new(boxed(128, 128 * 1024), boxed(16, 64 * 1024));
     let h = n.sockets.add(sock);
     if udp_sock(h).bind(IpListenEndpoint { addr: None, port }).is_err() {
         n.sockets.remove(h);
         return;
     }
     udp_sock(h).set_hop_limit(if ttl > 0 { Some(ttl as u8) } else { None });
+    udp_sock(h).set_version(version);
     u.borrow_mut().ext = Some(h);
 }
 
@@ -8341,7 +8344,7 @@ fn ext_udp_pull(u: &InetRef) {
         let ts = udp_truesize(k);
         let mut s = u.borrow_mut();
         let tstamp = rx_time(&s);
-        // IPv4 のものは v6only でないもの、IPv6 のものは AF_INET6 のものだけ (同じポートの smoltcp のソケットは両方を受ける)
+        // IPv4 のものは v6only でないもの、IPv6 のものは AF_INET6 のものだけ (smoltcp のソケットも set_version で分ける)
         let d = match meta.endpoint.addr {
             IpAddress::Ipv4(a) if !(s.family == AF_INET6 && s.v6only) => {
                 let to = meta.local_address.and_then(|l| if let IpAddress::Ipv4(x) = l { Some(u32::from_be_bytes(x.octets())) } else { None }).unwrap_or_else(eth);

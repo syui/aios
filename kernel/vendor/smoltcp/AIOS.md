@@ -76,6 +76,9 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
 - UDP のソケットの hop limit 0 (`src/socket/udp.rs` の `set_hop_limit`): panic しない。Linux は口が自分に折りかえさない
   組あてを TTL / hop limit 0 のまま外に出す (ip_mc_output と ip6_finish_output2)。aios の inet.rs は組あてにだけ使う。
   test/lomc.c
+- UDP のソケットの受ける IP の版 (`src/socket/udp.rs` の `set_version`): 足したもの。もとは同じポートのはじめのソケットが
+  IPv4 も IPv6 も受けるので、AF_INET と IPV6_V6ONLY の AF_INET6 が同じポートにいると、片方の版は届かなかった。
+  test/fragin.py
 - TCP のソケットの送りの行列のはじめの番号 (`src/socket/tcp.rs` の `local_seq_no`): 足したもの。aios の inet.rs が
   eth0 の TCP の送るときの時刻 (SO_TIMESTAMPING) で、書いたバイトの終わりの TCP の番号を出したフレームとくらべる
   (local_seq_no + send_queue)。test/tcptxtsnet.c

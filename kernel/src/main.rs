@@ -42,6 +42,7 @@ mod block;
 mod cred;
 mod security;
 mod debug;
+mod defrag;
 mod drm;
 mod syncobj;
 mod virtgpu;

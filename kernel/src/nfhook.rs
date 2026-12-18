@@ -263,7 +263,15 @@ pub enum EthIn {
     Drop(Option<Vec<u8>>),
 }
 
-pub fn in_eth(frame: &mut [u8], local: bool, pkttype: u8) -> EthIn {
+/// eth0 から来たものに通すフック (断片を組みたてる前とあとで分ける: net.rs の defrag)
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stage {
+    Both,
+    PreRouting,
+    LocalIn,
+}
+
+pub fn in_eth(frame: &mut [u8], local: bool, pkttype: u8, stage: Stage) -> EthIn {
     let (ll, ip) = frame.split_at_mut(14);
     let v6 = ip[0] >> 4 == 6;
     let tot = if v6 { 40 + u16::from_be_bytes([ip[4], ip[5]]) as usize } else { u16::from_be_bytes([ip[2], ip[3]]) as usize };
@@ -271,10 +279,11 @@ pub fn in_eth(frame: &mut [u8], local: bool, pkttype: u8) -> EthIn {
     let ll: &[u8] = ll;
     let r = {
         let mut p = Pkt { ip: &mut *ip, ll: Some(ll), iif: IF_ETH0, oif: 0, mark: 0, priority: 0, sk: None, pkttype, ct: Ct::None };
-        let mut d = hooks(&[PRE_ROUTING], &mut p);
-        if d.is_none() && local {
+        let mut d = if stage == Stage::LocalIn { None } else { hooks(&[PRE_ROUTING], &mut p) };
+        if d.is_none() && local && stage != Stage::PreRouting {
             // early demux (ip_rcv_finish_core: PRE_ROUTING のあと): LOCAL_IN ではつながったソケットの持ち主が見える
-            if pkttype == PACKET_HOST {
+            // (断片にはしない: ip_is_fragment)
+            if pkttype == PACKET_HOST && stage == Stage::Both {
                 p.sk = crate::inet::demux_owner(p.ip);
             }
             d = hooks(&[LOCAL_IN], &mut p);
@@ -283,19 +292,45 @@ pub fn in_eth(frame: &mut [u8], local: bool, pkttype: u8) -> EthIn {
     };
     let Some(((rj, _why, hook), mark, rct)) = r else { return EthIn::Pass };
     let Some(rj) = rj else { return EthIn::Drop(None) };
-    let Some(mut r) = reply(ip, rj, hook, IF_ETH0, pkttype, mark) else { return EthIn::Drop(None) };
+    let Some(r) = reply(ip, rj, hook, IF_ETH0, pkttype, mark) else { return EthIn::Drop(None) };
     if rj.rst {
         conntrack::set_closing(&rct);
     }
-    if let Path::Pass = out_reply(&mut r, rct) {
-        let mut f = Vec::with_capacity(14 + r.len());
-        f.extend_from_slice(&ll[6..12]);
-        f.extend_from_slice(&ll[0..6]);
-        f.extend_from_slice(if v6 { &[0x86, 0xdd] } else { &[8, 0] });
-        f.extend_from_slice(&r);
-        return EthIn::Drop(Some(f));
+    EthIn::Drop(back_to_eth(ll, r, rct))
+}
+
+/// 受けたフレーム (MAC の頭が ll) の送り主へ返すフレーム。出すフックをとおったものだけ
+fn back_to_eth(ll: &[u8], mut r: Vec<u8>, ct: Ct) -> Option<Vec<u8>> {
+    let Path::Pass = out_reply(&mut r, ct) else { return None };
+    let mut f = Vec::with_capacity(14 + r.len());
+    f.extend_from_slice(&ll[6..12]);
+    f.extend_from_slice(&ll[0..6]);
+    f.extend_from_slice(if r[0] >> 4 == 6 { &[0x86, 0xdd] } else { &[8, 0] });
+    f.extend_from_slice(&r);
+    Some(f)
+}
+
+/// eth0 から受けた断片 (frame は MAC の頭から) に返す ICMP のエラーのフレーム (icmp_send と icmpv6_send): 組みたての
+/// 時間切れと、IPv6 の頭のおかしいもの。info は ICMPv6 の parameter problem の場所
+pub fn frag_error(frame: &[u8], typ: u8, code: u8, info: u32) -> Option<Vec<u8>> {
+    let (ll, ip) = frame.split_at(14);
+    if ll[0] & 1 != 0 {
+        return None;
     }
-    EthIn::Drop(None)
+    let r = if ip[0] >> 4 == 6 {
+        let (thoff, proto, _) = v6_l4(ip)?;
+        if ip[24] == 0xff || (proto == 58 && ip.get(thoff).is_some_and(|&t| t < 128)) {
+            return None;
+        }
+        icmp6_send(ip, typ, code, info)?
+    } else {
+        let ip = &ip[..be16(&ip[2..4]) as usize];
+        if is_bcast_or_mcast(be32(&ip[16..20])) || !icmp_eligible(ip) {
+            return None;
+        }
+        icmp_send(ip, typ, code)?
+    };
+    back_to_eth(ll, r, Ct::None)
 }
 
 /// 外へ返すもの (reject の RST と ICMP): LOCAL_OUT と POST_ROUTING (返すもののために返すものは作らない)
@@ -711,6 +746,13 @@ fn reply6_at(ip: &[u8], rj: Reject, from_eth: bool, pkttype: u8) -> Option<Vec<u
     if pkttype != PACKET_HOST {
         return None;
     }
+    icmp6_send(ip, 1, rj.code, 0)
+}
+
+/// もとのパケット ip の送り主へ返す ICMPv6 のエラー (icmp6_send の作るところ)
+fn icmp6_send(ip: &[u8], typ: u8, code: u8, info: u32) -> Option<Vec<u8>> {
+    let src = u128::from_be_bytes(ip[8..24].try_into().unwrap());
+    let dst = u128::from_be_bytes(ip[24..40].try_into().unwrap());
     let local = |a: u128| a == 1 || crate::addrconf::is_mine(a);
     let from = if local(dst) { dst } else { src };
     if !local(src) && !ratelimit6(src) {
@@ -720,7 +762,8 @@ fn reply6_at(ip: &[u8], rj: Reject, from_eth: bool, pkttype: u8) -> Option<Vec<u
     let keep = ip.len().min(1280 - 48);
     let mut b = Vec::with_capacity(48 + keep);
     ip6hdr(&mut b, 0, 0, 8 + keep, 58, 64, from, src);
-    b.extend_from_slice(&[1, rj.code, 0, 0, 0, 0, 0, 0]);
+    b.extend_from_slice(&[typ, code, 0, 0]);
+    b.extend_from_slice(&info.to_be_bytes());
     b.extend_from_slice(&ip[..keep]);
     let c = l4sum6(from, src, 58, &b[40..]);
     b[42..44].copy_from_slice(&c.to_be_bytes());
@@ -828,15 +871,8 @@ fn reply(ip: &[u8], rj: Reject, hook: u32, iif: u32, pkttype: u8, mark: u32) -> 
         return Some(tcp(daddr, be16(&th[2..4]), saddr, be16(&th[0..2]), rseq, rack, flags, 0, &[], 0, 64, 0));
     }
     // __icmp_send
-    if pkttype != PACKET_HOST {
+    if pkttype != PACKET_HOST || !icmp_eligible(ip) {
         return None;
-    }
-    if proto == PROTO_ICMP {
-        // ICMP のエラーには返さない (知らない type もエラーとみなす)
-        let t = *ip.get(ihl)?;
-        if t > 18 || matches!(t, 3 | 4 | 5 | 11 | 12) {
-            return None;
-        }
     }
     // チェックサムを確かめる (nf_reject_verify_csum: UDP の 0 は確かめない。受けたものだけ)
     if incoming && iif == IF_ETH0 {
@@ -854,6 +890,18 @@ fn reply(ip: &[u8], rj: Reject, hook: u32, iif: u32, pkttype: u8, mark: u32) -> 
             return None;
         }
     }
+    icmp_send(ip, 3, rj.code)
+}
+
+/// ICMP のエラーを返してよいか: ICMP のエラーには返さない (知らない type もエラーとみなす)
+fn icmp_eligible(ip: &[u8]) -> bool {
+    let ihl = (ip[0] & 15) as usize * 4;
+    ip[9] != PROTO_ICMP || ip.get(ihl).is_some_and(|&t| t <= 18 && !matches!(t, 3 | 4 | 5 | 11 | 12))
+}
+
+/// もとのパケット ip の送り主へ返す ICMP のエラー (__icmp_send の作るところ)
+fn icmp_send(ip: &[u8], typ: u8, code: u8) -> Option<Vec<u8>> {
+    let (saddr, daddr) = (be32(&ip[12..16]), be32(&ip[16..20]));
     // 送り元: 自分あてに来たものならそのあて先、外へ出すものなら (自分へ返すので) 自分
     let src = if is_local(daddr) { daddr } else { saddr };
     // 外 (eth0 の向こう) へは相手ごとに数をしぼる
@@ -864,7 +912,7 @@ fn reply(ip: &[u8], rj: Reject, hook: u32, iif: u32, pkttype: u8, mark: u32) -> 
     let tos = (ip[1] & 0x1e) | 0xc0;
     let mut b = Vec::with_capacity(28 + keep);
     iphdr(&mut b, tos, 28 + keep, crate::rand::u32() as u16, false, 64, PROTO_ICMP, src, saddr);
-    b.extend_from_slice(&[3, rj.code, 0, 0, 0, 0, 0, 0]);
+    b.extend_from_slice(&[typ, code, 0, 0, 0, 0, 0, 0]);
     b.extend_from_slice(&ip[..keep]);
     let c = csum_fold(csum_add(0, &b[20..]));
     b[22..24].copy_from_slice(&c.to_be_bytes());
@@ -1253,7 +1301,7 @@ pub fn trace_cmd(arg: &str) -> Result<(), i64> {
                     f[..6].copy_from_slice(&m);
                 }
                 f.extend_from_slice(&pkt);
-                match in_eth(&mut f, local, PACKET_HOST) {
+                match in_eth(&mut f, local, PACKET_HOST, Stage::Both) {
                     EthIn::Pass if local => String::from("result: accept (delivered to aios)"),
                     EthIn::Pass => String::from("result: accept on prerouting (not addressed to aios: not delivered)"),
                     EthIn::Drop(r) => alloc::format!("result: drop{}", if r.is_some() { " (a reject reply would be sent back)" } else { "" }),
