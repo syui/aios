@@ -1,13 +1,14 @@
-# pkg: 手元で作るには重いパッケージ (一覧は pkg/ci.json) をここで作り、GitHub のリリース pkg-NAME (タグもタイトルも)
-# に置く。新しい版はそのリリースを置きかえる (前の版はのこさない)。ノートの 1 行目が版 (* vVER-REL)。
+# pkg: 手元で作るには重いパッケージ (一覧は pkg/ci.json) をここで作り、GitHub のリリース pkg-NAME (タグもタイトルも。
+# x86_64 のものは pkg-NAME-x86_64) に置く。新しい版はそのリリースを置きかえる (前の版はのこさない)。ノートの 1 行目が版 (* vVER-REL)。
 # ai/repo へ入れるのは手元で aish-pkg fetch NAME → test → push (ai/repo の署名の鍵を GitHub に置かないため)。
-#   動くとき: 1 日 1 回 (配布元に新しい版が出ていれば、その版で)、一覧のパッケージのディレクトリを変えた push、手で (name)
-#   どれも、リリースにその版がもうあれば作らない。作るもの: NAME-VER-REL-aarch64.pkg.tar.zst と、使った PKGBUILD
+# x86_64 は CARCH=x86_64 bin/cipkg.sh NAME → CARCH=x86_64 bin/mkrepo.sh → CARCH=x86_64 bin/gitea.sh repo (doc/pkg.md の「x86_64」)。
+#   動くとき: 1 日 1 回 (配布元に新しい版が出ていれば、その版で)、一覧のパッケージのディレクトリを変えた push、手で (name、arch)
+#   どれも、リリースにその版がもうあれば作らない。作るもの: NAME-VER-REL-ARCH.pkg.tar.zst と、使った PKGBUILD
 #   前の形のリリース (NAME-VER-REL、版ごと) は、手で migrate: いちばん新しいものを pkg-NAME に移して、ほかは消す
 #   report (毎日と手で): aish-pkg report が pkg_check をまるごと回して、まだ上げていないもの (updates.json) と、その
 #   Atom の feed (updates.atom。aigpt の feed の aios-pkg が読む) をリリース pkg-updates に置く (pkg_check の daily も読む)
 #   増やすときは pkg/ci.json に 1 行 (name, path, setup = bin/setup-build.sh の引数, free_disk, timeout = 分、
-#   runs_on = マシン (既定 ubuntu-24.04-arm))
+#   arch = 作る CPU (既定 ["aarch64"])、runs_on = マシン (既定 aarch64 は ubuntu-24.04-arm、x86_64 は ubuntu-24.04))
 name: pkg
 
 on:
@@ -26,6 +27,10 @@ on:
     inputs:
       name:
         description: 'パッケージ (空なら pkg/ci.json の全部)'
+        required: false
+        default: ''
+      arch:
+        description: 'CPU (aarch64 か x86_64。空なら pkg/ci.json の arch のみな)'
         required: false
         default: ''
       latest:
@@ -59,6 +64,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
           NAME: ${{ inputs.name }}
+          ARCH: ${{ inputs.arch }}
           LATEST: ${{ inputs.latest }}
         run: |
           # どれを作るか: push は変えたファイルのあるもの、schedule は全部 (最新の版で)、手では name (空なら全部)
@@ -107,36 +113,47 @@ jobs:
               ver=$new rel=1 edit=true
             fi
             tag=$n-$ver-$rel
-            # リリース pkg-NAME にその版のパッケージがあるか (前の形のリリース NAME-VER-REL がのこっていれば、それも)
-            if gh release view "pkg-$n" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep -qxF "$tag-aarch64.pkg.tar.zst" ||
-              gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              echo "$tag: already released"
-              continue
-            fi
-            echo "$tag: build"
-            m=$(echo "$m" | jq -c --argjson e "$e" --arg ver "$ver" --arg rel "$rel" --argjson edit $edit '. + [$e + {ver: $ver, rel: $rel, edit: $edit}]')
+            for a in $(echo "$e" | jq -r '(.arch // ["aarch64"])[]'); do
+              [ -z "$ARCH" ] || [ "$ARCH" = "$a" ] || continue
+              # リリース (aarch64 は pkg-NAME、x86_64 は pkg-NAME-x86_64) にその版のパッケージがあるか。x86_64 では
+              # パッケージの名前がちがうことがある (ffmpeg-static) ので、-VER-REL-ARCH で終わるもの。aarch64 は前の形の
+              # リリース NAME-VER-REL がのこっていれば、それも
+              release=pkg-$n
+              [ "$a" = aarch64 ] || release=pkg-$n-$a
+              if gh release view "$release" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep -q -- "-$ver-$rel-$a\.pkg\.tar\.zst$" ||
+                { [ "$a" = aarch64 ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; }; then
+                echo "$tag ($a): already released"
+                continue
+              fi
+              runs=ubuntu-24.04-arm
+              [ "$a" = aarch64 ] || runs=ubuntu-24.04
+              echo "$tag ($a): build"
+              m=$(echo "$m" | jq -c --argjson e "$e" --arg ver "$ver" --arg rel "$rel" --argjson edit $edit --arg arch "$a" --arg release "$release" --arg runs "$runs" \
+                '. + [$e + {ver: $ver, rel: $rel, edit: $edit, arch: $arch, release: $release, runs_on: ($e.runs_on // $runs)}]')
+            done
           done
           echo "matrix=$m" >> "$GITHUB_OUTPUT"
           echo "any=$([ "$m" = '[]' ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
 
   build:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.name }} (${{ matrix.arch }})
     needs: check
     if: needs.check.outputs.any == 'true'
-    runs-on: ${{ matrix.runs_on || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.check.outputs.matrix) }}
     concurrency:
-      group: pkg-${{ matrix.name }}
+      group: pkg-${{ matrix.name }}-${{ matrix.arch }}
       cancel-in-progress: false
     env:
       NAME: ${{ matrix.name }}
       DIR: ${{ matrix.path }}
       VER: ${{ matrix.ver }}
       REL: ${{ matrix.rel }}
+      CARCH: ${{ matrix.arch }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -171,9 +188,10 @@ jobs:
 
       - name: Dependencies
         run: |
-          # c_deps のパッケージは ai/repo から (ソースから作らない)。meson_cross と cmake_cross は
-          # c_deps musl DEP... を呼ぶ (pkg/c/zig.sh)
+          # c_deps のパッケージは ai/repo から (ソースから作らない。CARCH の置き場の、x86_64 では NAME-static も)。
+          # meson_cross と cmake_cross は c_deps musl DEP... を呼ぶ (pkg/c/zig.sh。x86_64 の cmake_cross は musl なし)
           deps=$(sed -n 's/^ *c_deps //p; s/^ *\(meson\|cmake\)_cross \(.*\)/musl \2/p' "$DIR/PKGBUILD" | tr ' ' '\n' | sort -u)
+          [ "$CARCH" = aarch64 ] || deps=$(printf '%s\n' $deps | grep -vx musl || true)
           [ -z "$deps" ] || bin/fetchpkg.sh c $deps
 
       - name: Build
@@ -181,7 +199,7 @@ jobs:
           git config user.name ai
           git config user.email ai@syui.ai
           bin/mkpkg.sh "$DIR"
-          ls -la repo/aarch64/*/"$NAME"-[0-9]*
+          ls -la repo/"$CARCH"/*/*-"$VER-$REL-$CARCH".pkg.tar.zst
 
       - name: Why
         if: failure()
@@ -201,7 +219,9 @@ jobs:
           # NAME-VER-REL-pkgbuild.tar.gz として一緒に置く
           tag=$NAME-$VER-$REL
           mkdir release
-          cp repo/aarch64/$(basename "$(dirname "$DIR")")/$tag-aarch64.pkg.tar.zst release/
+          # パッケージの名前は CARCH で変わることがある (x86_64 の ffmpeg-static)
+          pkg=$(cd "$DIR" && bash -c '. ./PKGBUILD >/dev/null 2>&1; printf %s "$pkgname"')
+          cp "repo/$CARCH/$(basename "$(dirname "$DIR")")/$pkg-$VER-$REL-$CARCH.pkg.tar.zst" release/
           cp "$DIR/PKGBUILD" release/PKGBUILD
           tar -czf "release/$tag-pkgbuild.tar.gz" -C "$(dirname "$DIR")" "$NAME"
           sha256sum release/* > release/SHA256SUMS
@@ -213,12 +233,12 @@ jobs:
       - name: Keep
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ matrix.name }}
+          name: ${{ matrix.name }}-${{ matrix.arch }}
           path: release/
           retention-days: 7
 
   release:
-    name: release ${{ matrix.name }}
+    name: release ${{ matrix.name }} (${{ matrix.arch }})
     needs: [check, build]
     if: ${{ !cancelled() && needs.check.outputs.any == 'true' }}
     runs-on: ubuntu-latest
@@ -232,7 +252,7 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v8.0.2
         with:
-          name: ${{ matrix.name }}
+          name: ${{ matrix.name }}-${{ matrix.arch }}
           path: release
 
       - name: Release
@@ -240,11 +260,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NAME: ${{ matrix.name }}
+          RELEASE: ${{ matrix.release }}
+          CARCH: ${{ matrix.arch }}
         run: |
-          # リリース pkg-NAME を置きかえる (前の版はのこさない)。前の形のリリース NAME-VER-REL も消す
+          # リリース pkg-NAME (x86_64 は pkg-NAME-x86_64) を置きかえる (前の版はのこさない)。前の形のリリース NAME-VER-REL も消す
           mv release/notes.md notes.md
-          gh release delete "pkg-$NAME" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "pkg-$NAME" release/* --repo "$GITHUB_REPOSITORY" --title "pkg-$NAME" --notes-file notes.md --target "$GITHUB_SHA" --prerelease
+          gh release delete "$RELEASE" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$RELEASE" release/* --repo "$GITHUB_REPOSITORY" --title "$RELEASE" --notes-file notes.md --target "$GITHUB_SHA" --prerelease
+          [ "$CARCH" = aarch64 ] || exit 0
           # (run は pipefail: 消すものがなくて grep が 1 を返しても止まらないように)
           gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName' | { grep -E "^$NAME-[0-9][^-]*-[0-9]+$" || true; } | while read -r t; do
             gh release delete "$t" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag && echo "$t: deleted"

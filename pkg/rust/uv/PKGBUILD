@@ -1,17 +1,19 @@
-# aios (aarch64) 用。Arch なら: CARCH=aarch64 makepkg (ほかでは bin/mkpkg.sh pkg/rust/uv)
+# aios (aarch64、x86_64) 用。Arch なら: CARCH=aarch64 makepkg (ほかでは bin/mkpkg.sh pkg/rust/uv)
 # uv: Python のパッケージと Python そのものを入れる (uv python install で 3.15 (0.13 からの既定) など
 # python-build-standalone の aarch64-musl の Python が来る。Python を C からビルドしなくてよい)
 pkgname=uv
-pkgver=0.13.14
+pkgver=0.14.0
 pkgrel=1
 pkgdesc='An extremely fast Python package and project manager, written in Rust'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/astral-sh/uv'
 license=('MIT' 'Apache-2.0')
 makedepends=('git' 'rustup')
 # uv は /lib/ld-musl-aarch64.so.1 を見て musl の Python を選ぶ (aios のコマンドは静的なので、ほかに手がかりがない)。
 # その Python も musl の共有ライブラリを使う
 optdepends=('musl: uv python install (the Python is linked to musl)')
+# x86_64 には musl のパッケージがない。glibc (Arch のもの。nvidia が連れてくる) があれば、uv は glibc の Python を選ぶ
+[ "$CARCH" != x86_64 ] || optdepends=('glibc: uv python install (the Python is linked to glibc)')
 # aios-platform.patch: uname の sysname が "aios" でも、sys.platform が linux の Python は Linux (musllinux) として
 # 扱う (でないと uv run が "Unknown operating system: aios" で止まり、wheel も選べない)
 source=("git+https://github.com/astral-sh/uv#tag=$pkgver"
@@ -49,7 +51,7 @@ build() {
 
 package() {
   cd uv
-  install -Dm755 target/aarch64-unknown-linux-musl/release/uv "$pkgdir/usr/bin/uv"
-  install -Dm755 target/aarch64-unknown-linux-musl/release/uvx "$pkgdir/usr/bin/uvx"
+  install -Dm755 target/$CARCH-unknown-linux-musl/release/uv "$pkgdir/usr/bin/uv"
+  install -Dm755 target/$CARCH-unknown-linux-musl/release/uvx "$pkgdir/usr/bin/uvx"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
 }
