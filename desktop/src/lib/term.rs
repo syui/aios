@@ -216,6 +216,18 @@ impl Term {
         true
     }
 
+    /// いまの画面の字と、その前の back 行 (見ているところによらない)。1 行ずつで、行末の空白は落とす
+    pub fn text(&self, back: usize) -> String {
+        let first = self.lines_end() - self.rows - back.min(self.history.len());
+        let row = |n: usize| self.line(n).iter().filter(|c| c.c != WIDE_CONT).map(|c| c.c).collect::<String>().trim_end_matches(' ').to_string();
+        (first..self.lines_end()).map(row).collect::<Vec<_>>().join("\n")
+    }
+
+    /// 画面をまるごと使うもの (vim など) が動いている
+    pub fn full_screen(&self) -> bool {
+        self.saved_grid.is_some()
+    }
+
     /// スクロールバックの行の数
     pub fn history_len(&self) -> usize {
         self.history.len()
@@ -831,6 +843,19 @@ mod tests {
         assert!(t.reply.is_empty());
         t.feed(b"\x1b[c");
         assert_eq!(t.reply, b"\x1b[?6c");
+    }
+
+    #[test]
+    fn text_of_the_screen() {
+        let mut t = term(6, 2, "one\r\n日本 \r\n  \"3\"");
+        assert_eq!(t.text(0), "日本\n  \"3\"");
+        assert_eq!(t.text(9), "one\n日本\n  \"3\"");
+        t.scroll_view(1);
+        assert_eq!(t.text(0), "日本\n  \"3\"");
+        t.feed(b"\x1b[?1049h\x1b[Hvi");
+        assert!(t.full_screen() && t.text(0) == "vi\n");
+        t.feed(b"\x1b[?1049l");
+        assert!(!t.full_screen() && t.text(0) == "日本\n  \"3\"");
     }
 
     #[test]

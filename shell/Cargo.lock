@@ -135,6 +135,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aish-term"
+version = "0.0.1"
+dependencies = [
+ "aish-plugin",
+]
+
+[[package]]
 name = "aish-time"
 version = "0.0.1"
 dependencies = [

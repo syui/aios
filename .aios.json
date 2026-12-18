@@ -28,7 +28,7 @@
   },
 
   "aish": {
-    "plugins": ["complete", "suggest", "highlight", "time", "pick", "edit", "wait", "fetch", "git", "vim", "map", "fix", "sys", "pkg", "claude", "local", "powerline"],
+    "plugins": ["complete", "suggest", "highlight", "time", "pick", "edit", "wait", "fetch", "git", "vim", "term", "map", "fix", "sys", "pkg", "claude", "local", "powerline"],
     "mcp":     "aish --mcp (run, job, and the plugins' tools)"
   },
 

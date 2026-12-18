@@ -639,6 +639,19 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
 - 大きなものも、読まない相手にも、止まらずに少しずつ送る (8 MB まで)
 - たしかめ: `test/aiterm.py --kernel .`
 
+### aiterm を外から使う (入口)
+
+同じユーザーのプログラムが、窓を選んで字を送り、見えている画面を字で読める (tmux の send-keys と capture-pane のようなもの)。
+`aish --mcp` のツール `term` (aish-term、shell/README.md) がこれを使う。
+
+- 窓の名前は `aiterm --name 名前`。なければ、あいている番号。`$XDG_RUNTIME_DIR/aiterm.名前` のソケット (0600) で待つ
+- つないで頼みを書き、書くほうを閉じると、答えが来て終わる。`see [N]` と改行で、いまの画面 (と、その前の N 行)。`send` と改行の
+  あとのバイトは、そのままシェルへ。答えの 1 行目は、桁 行 カーソルの桁 行 と `focused` `appcursor` `fullscreen` `ended`、
+  2 行目は窓の題、3 行目からは画面の字
+- 砂場 (aibox) の中のプログラムは断る (つないだ相手の no_new_privs を SO_PEERPIDFD で見る)。外の端末に打てたら、砂場の外で
+  コマンドが動いてしまうので。部屋の中からは、ソケットも見えない
+- たしかめ: `test/aish-term.py --kernel .`
+
 ### 設定 (include と reload)
 
 sway と同じ書き方 (desktop/src/lib/config.rs)。読むのは `~/.config/ai.syui.os/wm/config`、なければ `/etc/aiwm/config`。自分のファイルには、

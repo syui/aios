@@ -7,7 +7,10 @@
 //   引くとスクロールバックへ)。Ctrl+Shift+C でコピー、Ctrl+Shift+V か Shift+Insert で貼りつけ (wl_data_device)
 //   背景は少し透けて、うしろの壁紙や窓が見える (字と、色のついた升目と、カーソルは透けない)。--opacity 1 で透けない
 //   aibox の部屋を選んであれば、シェルはその部屋の中 (aibox term)。-e のコマンドは、いつも外
-//   aiterm [--opacity 0..1] [-e コマンド...]
+//   外から使う: 同じユーザーのプログラムが、窓の名前 (--name、なければ番号) を選んで、字を送り、画面を字で読む (door.rs)
+//   aiterm [--name 名前] [--opacity 0..1] [-e コマンド...]
+#[path = "../lib/door.rs"]
+mod door;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]
@@ -63,10 +66,13 @@ struct Shm {
     size: usize,
 }
 
+fn runtime_dir() -> String {
+    std::env::var("XDG_RUNTIME_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }))
+}
+
 /// aibox の部屋が選んであるか (aibox use やバーの箱のアイコン)。読めないときも、選んであるとみる (外に開かないほうへ)
 fn in_room() -> bool {
-    let dir = std::env::var("XDG_RUNTIME_DIR").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }));
-    !std::fs::symlink_metadata(dir + "/aibox.use").is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    !std::fs::symlink_metadata(runtime_dir() + "/aibox.use").is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 struct App {
@@ -141,13 +147,15 @@ struct App {
     layout: String,
     repeat: Option<(u16, u32)>,
     closed: bool,
+    title: String,
+    door: Option<door::Door>,
     /// シェルを始めた時刻と、シェルが終わったのを見せて待っているか (すぐ / エラーで終わったとき)
     started: std::time::Instant,
     held: bool,
 }
 
 fn usage(why: &str) -> ! {
-    eprintln!("usage: aiterm [--opacity 0..1] [-e command...] ({}?)", why);
+    eprintln!("usage: aiterm [--name name] [--opacity 0..1] [-e command...] ({}?)", why);
     exit(2)
 }
 
@@ -159,10 +167,15 @@ fn main() {
     }
     let mut args = std::env::args().skip(1);
     let mut opacity = OPACITY;
+    let mut name = None;
     let mut cmd: Vec<String> = vec![];
     while let Some(a) = args.next() {
         match a.as_str() {
             "-e" => cmd = args.by_ref().collect(),
+            "--name" => match args.next().filter(|n| door::is_name(n)) {
+                Some(n) => name = Some(n),
+                None => usage("--name a-z, 0-9, - and _"),
+            },
             "--opacity" => match args.next().and_then(|v| v.parse().ok()).filter(|v| (0.0..=1.0).contains(v)) {
                 Some(v) => opacity = v,
                 None => usage("--opacity 0..1"),
@@ -186,6 +199,18 @@ fn main() {
     let cell_w = font.metrics('M', SIZE).advance_width.ceil() as usize;
     let cell_h = (lm.ascent - lm.descent + lm.line_gap).ceil() as usize;
     let ascent = lm.ascent.ceil() as i32;
+    let door = match door::Door::open(runtime_dir().as_ref(), name.as_deref()) {
+        Ok(d) => Some(d),
+        Err(e) if name.is_some() => {
+            eprintln!("aiterm: {}: {}", name.unwrap(), e);
+            exit(1)
+        }
+        // 入口がなくても、端末としては使える
+        Err(e) => {
+            eprintln!("aiterm: {}: {} (other programs cannot use this window)", runtime_dir(), e);
+            None
+        }
+    };
     let mut app = App {
         conn,
         next_id: 2,
@@ -239,6 +264,8 @@ fn main() {
         layout: keys::layout(),
         repeat: None,
         closed: false,
+        title: "aiterm".into(),
+        door,
     };
     app.setup();
     app.spawn(&cmd);
@@ -298,7 +325,7 @@ impl App {
         self.conn.send(self.wm_base, 2, &[Arg::O(self.xdg), Arg::O(self.surface)]);
         self.toplevel = self.new_id();
         self.conn.send(self.xdg, 1, &[Arg::O(self.toplevel)]);
-        self.conn.send(self.toplevel, 2, &[Arg::S("aiterm")]);
+        self.conn.send(self.toplevel, 2, &[Arg::S(&self.title)]);
         self.conn.send(self.toplevel, 3, &[Arg::S("aiterm")]);
         if self.seat != 0 {
             self.keyboard = self.new_id();
@@ -421,12 +448,16 @@ impl App {
                 libc::pollfd { fd: if self.held { -1 } else { self.pty }, events: libc::POLLIN | more(!self.input.is_empty()), revents: 0 },
                 libc::pollfd { fd: self.pasting.as_ref().map_or(-1, |p| p.0.as_raw_fd()), events: libc::POLLIN, revents: 0 },
             ];
+            let doors = pfds.len() + self.sending.len();
             pfds.extend(self.sending.iter().map(|s| libc::pollfd { fd: s.0.as_raw_fd(), events: libc::POLLOUT, revents: 0 }));
+            if let Some(d) = &self.door {
+                d.poll(&mut pfds);
+            }
             let wait = |at: u32| (at.wrapping_sub(wl::now_ms()) as i32).clamp(0, 1000);
             let timeout = self.repeat.map(|r| wait(r.1)).into_iter().chain(self.edge.map(|e| wait(e.1))).min().unwrap_or(-1);
             unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout) };
             // うしろのもの (貼りつけの口) から: 下で増えたり減ったりする前に
-            if pfds[3..].iter().any(|p| p.revents != 0) {
+            if pfds[3..doors].iter().any(|p| p.revents != 0) {
                 self.sending.retain_mut(|(fd, data, done)| match put(fd.as_raw_fd(), &data[*done..]) {
                     Ok(n) => {
                         *done += n;
@@ -468,6 +499,7 @@ impl App {
                     }
                     if let Some(t) = self.term.title.take() {
                         self.conn.send(self.toplevel, 2, &[Arg::S(&t)]);
+                        self.title = t;
                     }
                 } else if n == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
                     // シェルが終わった。すぐ (3 秒たたずに) かエラーで終わったなら、わけを見せてキーを待つ
@@ -492,6 +524,10 @@ impl App {
                     self.full_redraw = true;
                 }
             }
+            if let Some(mut d) = self.door.take() {
+                d.serve(&pfds[doors..], |ask| self.asked(ask));
+                self.door = Some(d);
+            }
             if let Some((code, at)) = self.repeat {
                 if wl::now_ms().wrapping_sub(at) as i32 >= 0 {
                     self.repeat = Some((code, wl::now_ms() + 40));
@@ -514,6 +550,24 @@ impl App {
         if self.child > 0 {
             unsafe { libc::kill(self.child, libc::SIGHUP) };
         }
+    }
+
+    /// 入口からの頼み (door.rs)。答えの 1 行目は、桁 行 カーソルの桁 行 と、いまの様子。2 行目は窓の題、3 行目から画面
+    fn asked(&mut self, ask: door::Ask) -> String {
+        if !ask.send.is_empty() {
+            // シェルが終わって待っているなら、キーと同じく、窓を閉じる
+            self.closed |= self.held;
+            self.term.scroll_view(-(self.term.view as isize));
+            self.write_pty(&ask.send);
+        }
+        let t = &self.term;
+        let mut head = format!("{} {} {} {}", t.cols, t.rows, t.cx, t.cy);
+        for (yes, word) in [(self.focused, "focused"), (t.app_cursor, "appcursor"), (t.full_screen(), "fullscreen"), (self.held, "ended")] {
+            if yes {
+                head = head + " " + word;
+            }
+        }
+        format!("{}\n{}\n{}", head, self.title.replace('\n', " "), t.text(ask.back))
     }
 
     fn event(&mut self, mut m: wl::Msg) {
