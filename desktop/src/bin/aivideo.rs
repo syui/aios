@@ -34,10 +34,9 @@ use std::process::{Child, Command, Stdio, exit};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const CAMERA: &str = "\u{f0567}";
-/// 録っているあいだは赤く (aiwm は、はじめの #rrggbb を字の色にする)
-const REC: &str = "#ff5f57 \u{f0ec3}";
-const LIVE: &str = "#ff5f57 \u{f1720}";
+/// バーのアイコン: いつも丸で、録っているあいだと配信のあいだは赤 (aiwm は「#rrggbb 字」を、その色で出す)
+const CIRCLE: &str = "\u{f0ec3}";
+const ON: &str = "#ff5f57 \u{f0ec3}";
 const FOLDER: &str = "\u{f024b}";
 const RED: u32 = 0xff5f57;
 /// これより空きが少なくなったら、とめる
@@ -167,9 +166,8 @@ impl State {
 
     fn icon(&self) -> &'static str {
         match self.mode.as_str() {
-            "record" => REC,
-            "live" => LIVE,
-            _ => CAMERA,
+            "record" | "live" => ON,
+            _ => CIRCLE,
         }
     }
 
@@ -561,7 +559,7 @@ fn rows(s: &State) -> Vec<(Do, &'static str, String, bool)> {
     if s.busy() {
         v.push((Do::Stop, "\u{f04db}", say("Stop", "とめる").to_string(), s.on_air()));
     } else {
-        v.push((Do::Record, "\u{f0ec3}", say("Start recording", "録画をはじめる").to_string(), true));
+        v.push((Do::Record, CIRCLE, say("Start recording", "録画をはじめる").to_string(), true));
         v.push((Do::Live, "\u{f1720}", say("Go live", "配信をはじめる").to_string(), target().is_ok()));
     }
     let last = Path::new(&s.file);
