@@ -1,6 +1,6 @@
 #!/bin/sh
 # bin/cipkg.sh NAME...: CI (.github/workflows/pkg.yml) が作ったパッケージを GitHub のリリースから取ってきて (SHA256SUMS を
-# たしかめる)、repo/$CARCH/KIND/ に置き、PKGBUILD もリリースのもの (CI が版を上げたもの) にする。aish-pkg fetch (pkg_fetch) の
+# たしかめる)、repo/$CARCH/KIND/ に置き、CI が版を上げていれば PKGBUILD もリリースのものにする。aish-pkg fetch (pkg_fetch) の
 # x86_64 にも使える形: リリースは aarch64 が pkg-NAME、x86_64 (CARCH=x86_64) が pkg-NAME-x86_64。
 # あとは CARCH=x86_64 bin/mkrepo.sh と CARCH=x86_64 bin/gitea.sh repo (doc/pkg.md の「x86_64」)
 set -e
@@ -35,10 +35,15 @@ for name; do
   mkdir -p "repo/$arch/$kind"
   rm -f "repo/$arch/$kind/$pkg"-[0-9]*-[0-9]*-"$arch".pkg.tar.zst
   cp "$tmp/$file" "repo/$arch/$kind/$file"
+  # PKGBUILD は、CI が版を上げたとき (パッケージの版が手元の PKGBUILD の版とちがうとき) だけリリースのものに。同じ版なら
+  # 手元のものをのこす (リリースのあとで、その CPU の中身を変えない直し (ほかの CPU のことなど) をしていることがある)
+  ver=${file#"$pkg"-}
+  ver=${ver%-"$arch".pkg.tar.zst}
+  have=$(cd "$dir" && CARCH=$arch bash -c '. ./PKGBUILD > /dev/null 2>&1; printf %s "${epoch:+$epoch:}$pkgver-$pkgrel"')
   more=
-  if ! cmp -s "$tmp/PKGBUILD" "$dir/PKGBUILD"; then
+  if [ "$ver" != "$have" ] && ! cmp -s "$tmp/PKGBUILD" "$dir/PKGBUILD"; then
     cp "$tmp/PKGBUILD" "$dir/PKGBUILD"
-    more=" (PKGBUILD updated)"
+    more=" (PKGBUILD updated: $have → $ver)"
   fi
   echo "$tag → repo/$arch/$kind/$file$more"
 done
