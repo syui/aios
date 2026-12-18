@@ -52,6 +52,14 @@ CHECKS = [
     ("ap -Sy and -S", "echo | sudo ap -Sy less 2>&1 | tail -1; ap -Q less", r"less 710"),
     ("ap -Sc and -Scc", "cd /var/cache/aipkg; sudo touch old-1-1-any.pkg.tar.zst; sudo ap -Sc > /dev/null; ls | cut -d- -f1 | tr '\\n' ' '; sudo ap -Scc | cut -d'(' -f1; ls | wc -l", r"^(?!.*old).*less removed [1-9]\d* files \n0$"),
     ("nvidia brings no mesa", "timeout 20 sudo ap -S nvidia 2>&1 | grep '^Packages' | tr ' ' '\\n' | grep '^mesa\\|^llvm-libs\\|^curl\\|^nvidia' | cut -d- -f1,2 | tr '\\n' ' '", r"^nvidia-utils nvidia-620[0-9.]* $"),
+    ("ap -S git", "echo | sudo ap -S git > /tmp/ap.log 2>&1; ap -Q git; command -v git; ap -Q | grep -c '^shadow\\|^perl\\|^glibc'", r"^git [0-9.]+-\d+\n/opt/c/bin/git\n0$"),
+    ("git commit, log, diff, gc, fsck", "mkdir /tmp/g; cd /tmp/g; git init -q; git config user.name a; git config user.email a@b; seq 1 2000 > f; git add f; git commit -qm one; echo x >> f; "
+     "git commit -qam two; git log --oneline | wc -l; git diff --stat HEAD~1 | tail -1; git gc -q; git fsck 2>&1 | wc -l", r"^2\n 1 file changed, 1 insertion\(\+\)\n0$"),
+    ("git clone, push (file)", "cd /tmp; git clone -q --bare g g.git; git clone -q file:///tmp/g.git h; cd h; tail -1 f; git config user.name a; git config user.email a@b; git rm -q f; git commit -qm three; "
+     "git push -q; git -C /tmp/g.git log --oneline | wc -l", r"^x\n3$"),
+    ("git clone ssh", "cd /tmp; ssh-keygen -q -t mldsa44-ed25519 -N '' -f gk; cat gk.pub >> ~/.ssh/authorized_keys; "
+     "GIT_SSH_COMMAND='ssh -i /tmp/gk -o StrictHostKeyChecking=no -o LogLevel=ERROR' git clone -q ssh://ai@127.0.0.1/tmp/g s; tail -1 s/f", r"^x$"),
+    ("git clone https", "cd /tmp; git clone -q --depth 1 https://git.syui.ai/ai/font font; git -C font log --oneline | wc -l; git -C font status -s | wc -l", r"^1\n0$"),
     ("sudo", "sudo id -u", r"^0$"),
     ("locales in names", "touch '/tmp/あ'; ls /tmp | grep あ", r"^あ$"),
 ]

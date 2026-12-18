@@ -83,7 +83,7 @@
       "aarch64": [
         "aigpt", "ailm", "ailog", "aimg", "alsa-lib", "alsa-utils", "apparmor", "atk", "base-devel", "bash",
         "blender", "brotli", "cairo", "cargo", "conntrack-tools", "expat", "file", "firefox", "fmt", "fontconfig",
-        "freetype2", "fribidi", "fuse3", "gcc-libs", "gdk-pixbuf2", "git", "gitea", "glib2", "go", "gtk3", "harfbuzz",
+        "freetype2", "fribidi", "fuse3", "gcc-libs", "gdk-pixbuf2", "gitea", "glib2", "go", "gtk3", "harfbuzz",
         "imath", "iproute2", "jq", "libdeflate", "libdrm", "libepoxy", "libevent", "libffi", "libjpeg-turbo",
         "libpng", "libtiff", "libunwind", "llama.cpp", "llvm", "make", "mcpfs", "mesa", "minizip-ng", "musl",
         "nftables", "nodejs", "onetbb", "opencolorio", "openexr", "openimageio", "openjph", "openssl", "opensubdiv",

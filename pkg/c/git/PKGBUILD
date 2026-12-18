@@ -1,12 +1,12 @@
 # git: 分散型のバージョン管理 (C の拡張。https は curl、圧縮は zlib)
 # 静的なバイナリを /opt/c に入れる。perl / python / tcl / gettext には頼らない
-# git の Rust の部品 (libgitcore、Git 3.0 からは必須) は aarch64-unknown-linux-musl で作ってつなぐ
+# git の Rust の部品 (libgitcore、Git 3.0 からは必須) は $CARCH-unknown-linux-musl で作ってつなぐ
 # (Rust の std が使う _Unwind_* は Zig の libunwind)
 pkgname=git
 pkgver=2.56.1
 pkgrel=3
 pkgdesc='Distributed version control system (static, https via curl + mbedTLS)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://git-scm.com'
 license=('GPL-2.0-only')
 depends=('ca-certificates')
@@ -27,10 +27,10 @@ _make() {
   c_deps zlib mbedtls curl
   cd "$srcdir/git-$pkgver"
   # このリポジトリの .cargo/config (カーネルのターゲット) ではなく、aios のユーザーランドのターゲットで
-  export CARGO_BUILD_TARGET=aarch64-unknown-linux-musl CARGO_TARGET_DIR="$srcdir/git-$pkgver/target"
+  export CARGO_BUILD_TARGET=$CARCH-unknown-linux-musl CARGO_TARGET_DIR="$srcdir/git-$pkgver/target"
   make "$@" \
     CC="$CC" AR="$AR" CFLAGS="$CFLAGS $CPPFLAGS" LDFLAGS="$LDFLAGS -lunwind" \
-    uname_S=Linux uname_M=aarch64 uname_O=GNU/Linux uname_R=6 \
+    uname_S=Linux uname_M=$CARCH uname_O=GNU/Linux uname_R=6 \
     prefix="$PREFIX" gitexecdir="$PREFIX/libexec/git-core" sysconfdir=/etc \
     CURLDIR="$SYSROOT" CURL_LDFLAGS="-lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz" \
     ZLIB_PATH="$SYSROOT" \

@@ -150,6 +150,8 @@ aarch64 とちがうところ:
 - 入れるものが、入っているものの名前を provides に持ち、conflicts にも書いていれば、`ap` は「かわりをするもの」と見て置きかえる
   (mesa → nvidia。pacman なら、外すか聞くところ)。それに依存しているものが足りなくなるなら (版つきの依存や .so)、入れる前に
   止めて言う。ほかの人も置きかえてしまう `replaces` とちがい、自分で入れる人だけ
+- git も aarch64 と同じ静的なもの (`ap -S git`)。Arch の git は shadow をつれてきて、base と同じ名前のファイルがあるので入らない。
+  clone と push は https (curl と mbedTLS) と ssh で
 - Arch の filesystem、sh、bash のかわりは base (provides)。Arch の util-linux、shadow、iproute2 は、base と同じ名前のファイルが
   あるので入らない
 - `NoExtract` (man、ヘッダー、翻訳、NVIDIA の Wine と Xorg のもの) は pacman.conf と同じ。広げないので場所をとらない
