@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# EHCI (USB 2.0 のコントローラ: kernel/src/ehci.rs) が QEMU の x86_64 の PC で動くか: python3 test/x86-usb.py BUSYBOX [ehci] [tree]
+# EHCI (USB 2.0 のコントローラ: kernel/src/drivers/usb/ehci.rs) が QEMU の x86_64 の PC で動くか: python3 test/x86-usb.py BUSYBOX [ehci] [tree]
 #   BUSYBOX は静的な x86_64 のもの。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。/dev/kvm が使えれば KVM で
 #   ehci  companion (UHCI) のある EHCI 2 つに、HS のキーボード、マウスとストレージ: 打った字と動きが /dev/input に、ストレージの
 #         読み書き、抜き差し (読んでいる途中でも)、じかにさした FS の装置は companion へ

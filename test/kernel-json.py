@@ -52,6 +52,9 @@ for e in entries:
             files[src] = (n, t)
         if not e.get("what"):
             err("%s: no what" % n)
+        at = "src/drivers/%s/" % e.get("class") if t == "driver" else None
+        if isinstance(src, str) and src != "src/drivers/mod.rs" and (not src.startswith(at) if at else src.startswith("src/drivers/")):
+            err("%s: %s should be %s" % (n, src, "in " + at if at else "outside src/drivers (only type driver goes there)"))
         for k, want in (("class", CLASSES), ("tested", TESTED)):
             if t == "driver" and e.get(k) not in want:
                 err("%s: %s %r (want one of %s)" % (n, k, e.get(k), " ".join(want)))

@@ -1,5 +1,5 @@
 // 装置のメモリ (BAR) のユーザーの写しと、装置に見せているユーザーのページ (Linux の io_remap_pfn_range と pin_user_pages)。
-// AIOS_NVIDIA をつけたカーネルの aios.nvidia=test が置く /dev/nvidia-test と、QEMU の -device edu で (kernel/src/nvidia.rs の
+// AIOS_NVIDIA をつけたカーネルの aios.nvidia=test が置く /dev/nvidia-test と、QEMU の -device edu で (kernel/src/drivers/gpu/nvidia.rs の
 // TestDev)。どちらもなければ、ためすものはない (ok)
 #define _GNU_SOURCE
 #include <dirent.h>

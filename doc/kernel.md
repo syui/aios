@@ -18,13 +18,16 @@
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、ここから
 `aish-pkg sync` が作る (driver を class ごとに tested と、quirk の名前)。いまは core 96 ファイル、extra 83 ファイル、driver 19
 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。まだないドライバは doc/todo.json に書く。QEMU だけだったドライバが
-本物の機械で動いたら、tested を `real` にする。シリアル、時計、割り込み、ファームウェアの画面は、起動に要るので core にある。
+本物の機械で動いたら、tested を `real` にする。driver のファイルは `kernel/src/drivers/CLASS/` に置き、`drivers/mod.rs` に 1 行足す (呼ぶ名前は
+`crate::NAME` のまま: main.rs が出す)。装置によらない部分 (usb.rs、block.rs、net.rs、input.rs、drm.rs、sound.rs など) は kernel/src に。
+シリアル、時計、割り込み、ファームウェアの画面は、起動に要るので core にある。
 
 ### test/kernel-json.py が見ること
 
 `python3 test/kernel-json.py` (CI でも) は、つぎがそろわなければ落ち、おしまいに数を出す:
 
-- kernel/src の .rs が、みなちょうど 1 度ずつ core か extra か driver にある。driver には class と tested がある。ソースの札 `[quirk NAME]` と一覧の quirk の src がそろう
+- kernel/src の .rs が、みなちょうど 1 度ずつ core か extra か driver にある。driver には class と tested があり、
+  kernel/src/drivers/CLASS/ にある (ほかのものはそこにない)。ソースの札 `[quirk NAME]` と一覧の quirk の src がそろう
 - `.aios.json` の `kernel` が、この一覧から作ったものと同じ (ちがえば `aish-pkg sync`)
 - `off` のあるものが kernel/src/parts.rs の `NAMES` と同じで、`enum Part` がその順
 - `bench` (速さを測るもの) があるファイル。prof の区間の名前は `part:what` (core は `debug::span`、extra は `prof::span`
@@ -92,10 +95,10 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
 | semsurf-size.patch | NVIDIA のソースで直すところ。semaphore surface をどれだけ写したかを聞けるように (ioctl の `index` を、写した大きさとくらべる) |
 | no-snoop.patch | NVIDIA のソースで直すところ。RM は PCIe の No Snoop を自分で入れなおす (VM に渡された GPU のときだけは切る)。いつも切らせる |
 | os.c、kms.c | RM と NVKMS が OS に求める関数。NVIDIA のヘッダーでコンパイルするので、型がちがえば建たない |
-| drm.c と src/nvdrm.rs | /dev/dri (Linux の nvidia-drm)。NVKMS の、カーネルの中の人むけの口 (KAPI) を呼ぶ C のつなぎと、drm.rs と kms.rs (doc/hw.md) の NVIDIA のドライバ |
+| drm.c と src/drivers/gpu/nvdrm.rs | /dev/dri (Linux の nvidia-drm)。NVKMS の、カーネルの中の人むけの口 (KAPI) を呼ぶ C のつなぎと、drm.rs と kms.rs (doc/hw.md) の NVIDIA のドライバ |
 | none.c | ない機能の関数 (仮想マシン、NVLink、Tegra など) の決まった答え |
 | fmt.c | printf の書式 (RM のログと名前)。test/nvidia-fmt.c が libc とくらべる |
-| aios.h と src/nvidia.rs | つなぎが aikernel に求める少しの口 (ロック、メモリと写し、仕事の列、タイマ、割り込み、ファイル、時計、PCI) と、/dev/nvidia* |
+| aios.h と src/drivers/gpu/nvidia.rs | つなぎが aikernel に求める少しの口 (ロック、メモリと写し、仕事の列、タイマ、割り込み、ファイル、時計、PCI) と、/dev/nvidia* |
 | src/arch/x86_64/vmap.rs | あとから写して外せる番地の窓 (4 GiB)。WC の写しと、ばらばらのページをつづけて見せるのに。外したところは、64 MiB か 1024 か所たまるごとに、全部の CPU の TLB を消してまた使う |
 
 - 入れるのは頼んだときだけ: `kernel/nvidia/build.sh` のあと、`AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o` をつけて `bin/kernel-x86.sh`
