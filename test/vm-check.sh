@@ -25,7 +25,7 @@ eq() {
 for d in /sys/block/*; do disk=${d##*/}; break; done
 t sys-block-size test "$(cat /sys/block/$disk/size)" -gt 0
 t sys-block-part test -n "$(ls /sys/block/$disk | grep "^$disk")"
-t sys-block-stat test "$(wc -w < /sys/block/$disk/stat)" -eq 11
+t sys-block-stat test "$(wc -w < /sys/block/$disk/stat)" -eq 17
 t sys-net-mac grep -q ':' /sys/class/net/eth0/address
 t sys-net-rx test "$(cat /sys/class/net/eth0/statistics/rx_bytes)" -gt 0
 t sys-cpu-online grep -q '^0' /sys/devices/system/cpu/online
