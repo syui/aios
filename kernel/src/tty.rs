@@ -407,6 +407,12 @@ impl Tty {
         proc::poll_wake(self.chan(0));
     }
 
+    /// 入力がもう 1 文字入るか。カノニカルなら、読める行があるうちは、いっぱいになったら書く側を待たせる (改行がなく、読める
+    /// ものもなければ、待たせると進まなくなるので、受け取って捨てる: Linux の n_tty_receive_buf_common の overflow)
+    fn room(&self) -> bool {
+        if self.canon() { self.inq.len() + self.edit.len() + 1 < INQ || self.lines == 0 } else { self.inq.len() < INQ }
+    }
+
     fn chan(&self, what: usize) -> usize {
         self as *const Tty as usize + what
     }
@@ -519,9 +525,7 @@ pub fn console_input(c: u8) {
 /// QEMU (ハードウェアの FIFO) に残る。カノニカルで 1 行が入りきらないとき (改行がなく、読めるものもない) は、
 /// 止めると進まなくなるので受け取る (入りきらない分は捨てる)
 pub fn console_room() -> bool {
-    let c = console();
-    let t = c.borrow();
-    if t.canon() { t.inq.len() + t.edit.len() + 1 < INQ || t.lines == 0 } else { t.inq.len() < INQ }
+    console().borrow().room()
 }
 
 /// 子の口 (とコンソール) から読む
@@ -709,7 +713,7 @@ pub fn master_write(tty: &TtyRef, src: &[u8], nonblock: bool) -> Result<usize, i
             (t.lines, t.pty().map_or(0, |p| p.out.len()))
         };
         let start = done;
-        while done < src.len() {
+        while done < src.len() && tty.borrow().room() {
             let r = tty.borrow_mut().input(src[done]);
             match r {
                 Ok(sig) => {
@@ -761,8 +765,7 @@ pub fn readiness(tty: &TtyRef) -> (bool, bool, bool) {
 pub fn master_readiness(tty: &TtyRef) -> (bool, bool, bool) {
     let t = tty.borrow();
     let Dev::Pty(p) = &t.dev else { return (false, false, false) };
-    let room = t.canon() || t.inq.len() < INQ;
-    (!p.out.is_empty() || p.hung, room, p.hung && p.out.is_empty())
+    (!p.out.is_empty() || p.hung, t.room(), p.hung && p.out.is_empty())
 }
 
 // ---- 疑似端末を作る・閉じる ----
@@ -1043,13 +1046,16 @@ pub fn ioctl(tty: &TtyRef, master: bool, req: u64, arg: usize) -> Result<i64, i6
         TIOCGPGRP => {
             let pg = tty.borrow().pgrp;
             let pg = if pg == 0 { proc::current().pgid } else { pg };
-            out(arg, &(pg as i32).to_le_bytes())?;
+            // 番号は、いまのプロセスの PID の namespace のもの (Linux の pid_vnr と find_vpid)
+            out(arg, &(crate::ns::local_or_0(pg) as i32).to_le_bytes())?;
         }
         TIOCSPGRP => {
+            const ESRCH: i64 = 3;
             let pg = in_u32(arg)?;
-            if pg == 0 || proc::leaders_in_pgrp(pg).is_empty() {
-                return Err(-EPERM);
+            if (pg as i32) < 0 {
+                return Err(crate::why::inval());
             }
+            let pg = crate::ns::to_global(pg).filter(|&g| g != 0 && !proc::leaders_in_pgrp_any(g).is_empty()).ok_or(-ESRCH)?;
             tty.borrow_mut().pgrp = pg;
         }
         TIOCGSID => {
@@ -1057,7 +1063,7 @@ pub fn ioctl(tty: &TtyRef, master: bool, req: u64, arg: usize) -> Result<i64, i6
             if sid == 0 {
                 return Err(-ENOTTY);
             }
-            out(arg, &(sid as i32).to_le_bytes())?;
+            out(arg, &(crate::ns::local_or_0(sid) as i32).to_le_bytes())?;
         }
         TIOCGWINSZ => {
             let ws = tty.borrow().winsize;

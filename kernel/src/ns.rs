@@ -143,9 +143,16 @@ pub struct Pid {
     pub id: u64,
     pub owner: u64,
     next: core::cell::Cell<u32>,
+    /// 終わって回収されたが、そのグループかセッションにまだ人がいるもの (本当の番号, 中の番号)。Linux の struct pid は、
+    /// PGID や SID として使われているあいだ残るので (a | b の a が先に終わっても、fg や kill(-a) がその番号でできる)
+    gone: core::cell::RefCell<alloc::vec::Vec<(u32, u32)>>,
 }
 
 impl Pid {
+    fn gone(&self, f: impl Fn(&(u32, u32)) -> bool) -> Option<(u32, u32)> {
+        self.gone.borrow().iter().copied().find(f)
+    }
+
     /// さいごに渡した番号 (/proc/sys/kernel/ns_last_pid)
     pub fn last(&self) -> u32 {
         self.next.get()
@@ -285,7 +292,7 @@ pub fn renew(c: &mut crate::cred::Cred, flags: u64) -> Result<(), i64> {
         if c.ns.pid.is_some() || crate::proc::current().pid_ns.is_some() {
             return Err(crate::why::inval());
         }
-        c.ns.pid = Some(Rc::new(Pid { id: next_id(), owner, next: core::cell::Cell::new(0) }));
+        c.ns.pid = Some(Rc::new(Pid { id: next_id(), owner, next: core::cell::Cell::new(0), gone: Default::default() }));
     }
     // 根は、いま (作るとき) いる cgroup (clone なら親のもの: Linux の copy_cgroup_ns は current の css_set)
     if flags & CLONE_NEWCGROUP != 0 {
@@ -471,8 +478,10 @@ fn same(a: &Option<Rc<Pid>>, b: &Rc<Pid>) -> bool {
 /// 本当の番号 g のプロセス (スレッド) は、いまのプロセスから見ると何番か (見えなければ None)
 pub fn to_local(g: u32) -> Option<u32> {
     let Some(v) = crate::proc::current().pid_ns.clone() else { return Some(g) };
-    let t = crate::proc::find_any(g)?;
-    same(&t.pid_ns, &v).then_some(t.vpid)
+    match crate::proc::find_any(g) {
+        Some(t) => same(&t.pid_ns, &v).then_some(t.vpid),
+        None => v.gone(|x| x.0 == g).map(|x| x.1),
+    }
 }
 
 /// 親 (いまのプロセス) から見た、作ったばかりの子の番号 (まだ走らせていないので to_local では見つからない)
@@ -494,7 +503,21 @@ pub fn local_or_0(g: u32) -> u32 {
 /// ECHILD になった (aibox --image の gitea が git を待てなかった)。中の番号は使いまわさないので、同じ番号はひとつだけ
 pub fn to_global(l: u32) -> Option<u32> {
     let Some(v) = crate::proc::current().pid_ns.clone() else { return Some(l) };
-    crate::proc::live().find(|p| p.state != crate::proc::State::Unused && same(&p.pid_ns, &v) && p.vpid == l).map(|p| p.pid)
+    crate::proc::live().find(|p| p.state != crate::proc::State::Unused && same(&p.pid_ns, &v) && p.vpid == l).map(|p| p.pid).or_else(|| v.gone(|x| x.1 == l).map(|x| x.0))
+}
+
+/// p を回収する (proc.rs の free_slot): グループかセッションの先頭で、まだ人がいれば、番号を覚えておく
+pub fn reaped(p: &crate::proc::Proc) {
+    let Some(v) = &p.pid_ns else { return };
+    if !p.is_leader() || (p.pgid != p.pid && p.sid != p.pid) {
+        return;
+    }
+    let used = |g: u32| crate::proc::live().any(|q| q.state != crate::proc::State::Unused && q.is_leader() && q.pid != g && (q.pgid == g || q.sid == g));
+    let mut l = v.gone.borrow_mut();
+    l.retain(|x| used(x.0));
+    if used(p.pid) {
+        l.push((p.pid, p.vpid));
+    }
 }
 
 /// システムコールの引数の pid (0 と -1 はそのまま、負は pgid)。見えなければ ESRCH

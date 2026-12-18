@@ -1156,7 +1156,7 @@ fn mem_of(p: &Proc) -> (usize, usize) {
 /// /proc/PID/stat の 1 行 (whole ならスレッドグループの時間、でなければそのスレッドの: task/TID/stat)。utime と stime は
 /// ユーザーとカーネルで走った時間、cutime と cstime は回収した子の (tick = 1/100 秒)
 fn stat_line(p: &Proc, whole: bool) -> String {
-    let (tty_nr, tpgid) = crate::tty::of_session(p.sid).map_or((0, -1), |(rdev, pg)| (rdev, pg as i64));
+    let (tty_nr, tpgid) = crate::tty::of_session(p.sid).map_or((0, -1), |(rdev, pg)| (rdev, crate::ns::local_or_0(pg) as i64));
     let threads = proc::threads_of(p.tgid).len();
     let (u, sy) = proc::user_sys_ns(p, !whole);
     let (cu, cs) = crate::syscall::children_user_sys(p.tgid);

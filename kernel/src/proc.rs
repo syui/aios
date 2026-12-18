@@ -1446,6 +1446,7 @@ fn free_slot(p: &mut Proc) {
     crate::security::seccomp_filter_release(&p.cred);
     // pidfd があれば、終わったときの status といた cgroup を (PIDFD_GET_INFO の PIDFD_INFO_EXIT と CGROUPID)
     crate::pidfd::reaped(p.pid, p.xstatus, p.cgroup);
+    crate::ns::reaped(p);
     // 片づけたプロセスの走った時間は、いた cgroup のもの (cpu.stat。スレッドの分は代表の dead に入っている)
     if !p.thread && !p.kthread {
         cgroup_charge(p);

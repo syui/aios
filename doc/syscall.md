@@ -36,6 +36,13 @@ tty.rs の check_change: うしろのジョブが端末の設定を変える (TC
 (無視かブロックしていれば通る)。前に出して続ければ ioctl をやりなおす (tty_check_change と ERESTARTSYS)。test/ttou.c は手本の
 Linux (UNIX98_PTYS と /dev/pts を足した) と 12 行同じ。
 
+TIOCGPGRP、TIOCSPGRP、TIOCGSID と /proc/PID/stat の tpgid の番号は、いまのプロセスの PID の namespace のもの (find_vpid と
+pid_vnr)。グループの先頭が終わって回収されたあとも、グループに人がいれば、その番号で前に出し、シグナルを送れる
+(ns::Pid の gone。`a | b` の a が先に終わったとき)。test/ttyns.c。
+
+カノニカルの入力は 4096 文字まで。読める行があるうちにいっぱいになれば、書く側 (pty の親) を待たせる。改行がなく、読めるものも
+なければ、入りきらない分は捨てる (n_tty_receive_buf_common の overflow)。
+
 端末の設定は termios2 (速さを数でも) で持ち、TCGETS と TCSETS* は前の 36 バイト、TCGETS2 と TCSETS2* は 44 バイト。glibc は 2.42 から
 tcgetattr も isatty も TCGETS2 だけを使う。test/termios2.c。
 
