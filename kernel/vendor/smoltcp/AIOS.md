@@ -89,4 +89,11 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   `remote_last_win` には倍率で割ったものをおぼえ、`window_to_update` は SYN のあいだは言わない (SYN を送りなおしてしまう)。SACK は
   3 つまで (もとは 1 つ)。このファイルのテスト (`test_rx_tune_*`、`test_grow_rx_buffer_*`) と test/x86-net.py
 
+- TCP のソケットの数 (`src/socket/tcp.rs` の `AiosStats`、`AiosInfo`、`aios_info`、`RttEstimator` の `min`): 足したもの。送った・
+  受けたセグメントとデータのセグメント、送った・送りなおした・受けた・確かめられたバイト、送りなおしの数、受けたいちばん大きい
+  セグメント (rcv_mss)、送った MSS、最後にデータを送った・受けた時と最後に ACK を受けた時、いちばん短い RTT。aios の
+  tcpinfo.rs と inet.rs が struct tcp_info (getsockopt の TCP_INFO と ss -i) にする。数えるのは `process` (受けた
+  セグメント) と `dispatch_one` (送れたセグメント。送りなおしは送ったいちばん先の番号 `snd_max` とくらべる)。
+  test/tcpinfo.c (中どうし) と `ss -tin` (eth0)
+
 smoltcp を上げるときは、新しい版の写しにこれらをあてなおす。

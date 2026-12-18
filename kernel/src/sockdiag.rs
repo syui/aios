@@ -13,9 +13,9 @@
 // - SOCK_DESTROY は EOPNOTSUPP (手本と同じく INET_DIAG_DESTROY を入れない: ss -K はだまってとばす)
 // - 答えの属性: INET_DIAG_SHUTDOWN、たのめば TOS と TCLASS (と CLASS_ID: SO_PRIORITY)、AF_INET6 の listen と CLOSE は
 //   SKV6ONLY、CAP_NET_ADMIN なら MARK、INET_DIAG_SOCKOPT、たのめば MEMINFO と SKMEMINFO (SO_MEMINFO と同じもの)。
+//   TCP は、たのめば INET_DIAG_INFO (struct tcp_info: tcpinfo.rs、ss -i) と INET_DIAG_CONG (TCP_CONGESTION の名前)。
 //   tw (TIME_WAIT と fd のない FIN_WAIT2) は MARK だけ
-// - aios がまだ持たないもの: INET_DIAG_INFO (struct tcp_info: TCP_INFO の getsockopt もまだない) と INET_DIAG_CONG
-//   (輻輳の制御がない)、ss -E の知らせ (SKNLGRP_* の組: 入れるが、ソケットが消えても知らせない)
+// - aios がまだ持たないもの: ss -E の知らせ (SKNLGRP_* の組: 入れるが、ソケットが消えても知らせない)
 use crate::inet::{self, Diag, InetRef};
 use alloc::vec::Vec;
 
@@ -59,6 +59,8 @@ const NLA_TYPE_MASK: u16 = 0x3fff;
 
 // 答えの属性 (INET_DIAG_*)
 const INET_DIAG_MEMINFO: u16 = 1;
+const INET_DIAG_INFO: u16 = 2;
+const INET_DIAG_CONG: u16 = 4;
 const INET_DIAG_TOS: u16 = 5;
 const INET_DIAG_TCLASS: u16 = 6;
 const INET_DIAG_SKMEMINFO: u16 = 7;
@@ -462,6 +464,18 @@ fn fill(d: &mut Vec<u8>, u: &InetRef, x: &Diag, ext: u8, admin: bool, hd: Hd) {
     }
     if want(INET_DIAG_SKMEMINFO) {
         attr(&mut p, INET_DIAG_SKMEMINFO, &x.skmem);
+    }
+    // TCP (inet_connection_sock のあるもの: SOCKOPT の is_icsk) だけ: struct tcp_info (tcp_diag_get_info) と
+    // TCP_CONGESTION の名前 (NUL まで)。UDP は道具に info の大きさがなく、どちらもない
+    if x.sockopt[0] & 2 != 0 {
+        if want(INET_DIAG_INFO) {
+            attr(&mut p, INET_DIAG_INFO, &inet::tcp_info(u));
+        }
+        if want(INET_DIAG_CONG) {
+            let mut name = inet::tcp_cong(u).as_bytes().to_vec();
+            name.push(0);
+            attr(&mut p, INET_DIAG_CONG, &name);
+        }
     }
     put_msg(d, hd.typ, hd.flags, hd.seq, hd.me, &p);
 }

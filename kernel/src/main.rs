@@ -101,6 +101,7 @@ mod rand;
 mod signal;
 mod sockdiag;
 mod socket;
+mod tcpinfo;
 mod sockfilter;
 mod spinlock;
 mod splice;

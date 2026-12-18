@@ -159,6 +159,8 @@ struct RttEstimator {
     sampled: bool,
     /// How many times the RTO was doubled since the last sample (aios: RFC 6298 5.5)
     rto_count: u8,
+    /// aios: the least RTT sample (ms; u32::MAX before any)
+    min: u32,
 }
 
 impl Default for RttEstimator {
@@ -170,8 +172,67 @@ impl Default for RttEstimator {
             max_seq_sent: None,
             sampled: false,
             rto_count: 0,
+            min: u32::MAX,
         }
     }
+}
+
+/// aios: what the socket counted, for TCP_INFO (Linux's tcp_get_info)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AiosStats {
+    /// Segments sent and received (all of them, keep-alives too), and those with data
+    pub segs_out: u32,
+    pub segs_in: u32,
+    pub data_segs_out: u32,
+    pub data_segs_in: u32,
+    /// Data octets sent (again too), sent again, and taken in order (Linux's bytes_received, without the FIN)
+    pub bytes_sent: u64,
+    pub bytes_retrans: u64,
+    pub bytes_received: u64,
+    /// Octets acknowledged (the SYN and FIN too: Linux's bytes_acked)
+    pub bytes_acked: u64,
+    /// Segments sent again
+    pub total_retrans: u32,
+    /// The receiver's guess of the sender's MSS (Linux's icsk_ack.rcv_mss: the largest segment so far)
+    pub rcv_mss: u32,
+    /// The MSS sent in our SYN
+    pub advmss: u32,
+    /// When data was last sent and received, and an ACK received
+    pub last_data_out: Option<Instant>,
+    pub last_data_in: Option<Instant>,
+    pub last_ack_in: Option<Instant>,
+    /// The highest sequence number sent (what is sent below it is sent again)
+    snd_max: Option<TcpSeqNumber>,
+}
+
+/// aios: the state of a connection, for TCP_INFO
+#[derive(Debug, Clone, Copy)]
+pub struct AiosInfo {
+    pub stats: AiosStats,
+    /// Smoothed RTT and its deviation (ms; 0 before a sample), the least sample (ms; u32::MAX before any), the RTO (ms)
+    /// and how many times it was doubled
+    pub rtt: u32,
+    pub rttvar: u32,
+    pub min_rtt: u32,
+    pub rto: u64,
+    pub backoff: u8,
+    /// The peer's MSS and window (octets), the window scale both ways (None: not agreed), SACK and timestamps agreed
+    pub remote_mss: usize,
+    pub snd_wnd: usize,
+    pub snd_wscale: Option<u8>,
+    pub rcv_wscale: u8,
+    pub sack: bool,
+    pub timestamps: bool,
+    /// The window we last sent (octets)
+    pub rcv_wnd: usize,
+    /// Octets sent and not acknowledged, and not sent yet
+    pub in_flight: usize,
+    pub not_sent: usize,
+    /// In fast recovery, or sending again after the timer ran out
+    pub recovering: bool,
+    pub loss: bool,
+    /// The FIN arrived (it counts in Linux's bytes_received)
+    pub fin_received: bool,
 }
 
 impl RttEstimator {
@@ -186,6 +247,7 @@ impl RttEstimator {
     }
 
     fn sample(&mut self, new_rtt: u32) {
+        self.min = self.min.min(new_rtt);
         // "Congestion Avoidance and Control", Van Jacobson, Michael J. Karels, 1988
         if self.sampled {
             self.rtt = (self.rtt * 7 + new_rtt + 7) / 8;
@@ -498,6 +560,9 @@ pub struct Socket<'a> {
     rx_max: usize,
     rx_tune: RxTune,
 
+    /// aios: counts for TCP_INFO
+    aios: AiosStats,
+
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -596,6 +661,7 @@ impl<'a> Socket<'a> {
             last_remote_tsval: 0,
             rx_max: rx_capacity,
             rx_tune: RxTune::new(),
+            aios: AiosStats::default(),
             congestion_controller: congestion::AnyController::new(),
 
             #[cfg(feature = "async")]
@@ -880,6 +946,36 @@ impl<'a> Socket<'a> {
 
     /// aios: the size the receive buffer should have, if it is too small for how fast the application reads what
     /// the peer sends in one round trip. Hand the new storage to [grow_rx_buffer](#method.grow_rx_buffer).
+    /// aios: the state of the connection and what it counted, for TCP_INFO (Linux's tcp_get_info)
+    pub fn aios_info(&self) -> AiosInfo {
+        let sent = (self.remote_last_seq - self.local_seq_no) as usize;
+        let syn_fin = matches!(
+            self.state,
+            State::SynSent | State::SynReceived | State::FinWait1 | State::LastAck | State::Closing
+        ) as usize;
+        let in_flight = sent.min(self.tx_buffer.len() + syn_fin);
+        AiosInfo {
+            stats: self.aios,
+            rtt: if self.rtte.sampled { self.rtte.rtt } else { 0 },
+            rttvar: if self.rtte.sampled { self.rtte.deviation } else { 0 },
+            min_rtt: self.rtte.min,
+            rto: self.rtte.retransmission_timeout().total_millis(),
+            backoff: self.rtte.rto_count,
+            remote_mss: self.remote_mss,
+            snd_wnd: self.remote_win_len,
+            snd_wscale: self.remote_win_scale,
+            rcv_wscale: self.remote_win_shift,
+            sack: self.remote_has_sack,
+            timestamps: self.tsval_generator.is_some(),
+            rcv_wnd: (self.remote_last_win as usize) << self.remote_win_shift,
+            in_flight,
+            not_sent: self.tx_buffer.len().saturating_sub(in_flight.saturating_sub(syn_fin)),
+            recovering: self.recovering,
+            loss: self.rtte.rto_count > 0,
+            fin_received: self.rx_fin_received,
+        }
+    }
+
     pub fn rx_want(&self) -> Option<usize> {
         (self.rx_tune.want > self.rx_buffer.capacity()).then_some(self.rx_tune.want)
     }
@@ -950,6 +1046,7 @@ impl<'a> Socket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
+        self.aios = AiosStats::default();
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1634,6 +1731,10 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
+        self.aios.segs_in = self.aios.segs_in.wrapping_add(1);
+        if repr.ack_number.is_some() {
+            self.aios.last_ack_in = Some(cx.now());
+        }
 
         // Consider how much the sequence number space differs from the transmit buffer space.
         let (sent_syn, sent_fin) = match self.state {
@@ -2171,6 +2272,9 @@ impl<'a> Socket<'a> {
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
             let advanced = ack_number > self.local_seq_no;
+            if advanced {
+                self.aios.bytes_acked += (ack_number - self.local_seq_no) as u64;
+            }
             self.local_seq_no = ack_number;
             // During retransmission, if an earlier segment got lost but later was
             // successfully received, self.local_seq_no can move past self.remote_last_seq.
@@ -2191,6 +2295,12 @@ impl<'a> Socket<'a> {
         let payload_len = payload.len();
         if payload_len == 0 {
             return None;
+        }
+        // aios: Linux's data_segs_in and tcp_measure_rcv_mss
+        self.aios.data_segs_in = self.aios.data_segs_in.wrapping_add(1);
+        self.aios.last_data_in = Some(cx.now());
+        if payload_len as u32 >= self.aios.rcv_mss {
+            self.aios.rcv_mss = payload_len as u32;
         }
 
         let assembler_was_empty = self.assembler.is_empty();
@@ -2218,6 +2328,7 @@ impl<'a> Socket<'a> {
         debug_assert!(len_written == payload_len);
 
         if contig_len != 0 {
+            self.aios.bytes_received += contig_len as u64;
             // Enqueue the contiguous data octets in front of the buffer.
             tcp_trace!(
                 "rx buffer: enqueueing {} octets (now {})",
@@ -2724,7 +2835,31 @@ impl<'a> Socket<'a> {
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
+        let (seq, plen, max_seg) = (repr.seq_number, repr.payload.len(), repr.max_seg_size);
         emit(cx, (ip_repr, repr))?;
+
+        // aios: count what went out (Linux's segs_out, data_segs_out, bytes_sent, total_retrans)
+        self.aios.segs_out = self.aios.segs_out.wrapping_add(1);
+        if let Some(m) = max_seg {
+            self.aios.advmss = m as u32;
+        }
+        if plen > 0 && !is_keep_alive {
+            let a = &mut self.aios;
+            a.data_segs_out = a.data_segs_out.wrapping_add(1);
+            a.bytes_sent += plen as u64;
+            a.last_data_out = Some(cx.now());
+            let end = seq + plen;
+            match a.snd_max {
+                Some(max) if seq < max => {
+                    a.total_retrans = a.total_retrans.wrapping_add(1);
+                    a.bytes_retrans += ((max - seq) as usize).min(plen) as u64;
+                    if end > max {
+                        a.snd_max = Some(end);
+                    }
+                }
+                _ => a.snd_max = Some(end),
+            }
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.

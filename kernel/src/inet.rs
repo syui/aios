@@ -449,6 +449,8 @@ pub struct Inet {
     fw_next: u64,
     fw_tries: u32,
     fw_fin: bool,
+    /// TCP: tcp_info に見せる数えと窓、TCP_CONGESTION (tcpinfo.rs)
+    ti: crate::tcpinfo::Stats,
 }
 
 pub type InetRef = Rc<RefCell<Inet>>;
@@ -768,6 +770,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         fw_next: 0,
         fw_tries: 0,
         fw_fin: false,
+        ti: crate::tcpinfo::Stats::default(),
     }))
 }
 
@@ -1891,6 +1894,61 @@ fn established(s: &mut Inet, peer_mss: i32, half_wnd: i32) {
     }
 }
 
+/// tcp_info の受ける窓の大きさ (Linux の tcp_full_space: sk_rcvbuf の半分) と、決めた window_clamp (TCP_WINDOW_CLAMP、
+/// SO_RCVBUF を決めたものは tcp_full_space: tcp_connect_init と tcp_openreq_init_rwin)
+fn ti_space(s: &Inet) -> (u32, u32) {
+    let full = (s.rcvbuf / 2) as u32;
+    let clamp = if s.window_clamp > 0 { s.window_clamp as u32 } else if s.lock_rcvbuf { full } else { 0 };
+    (full, if s.lock_rcvbuf && (clamp == 0 || clamp > full) { full } else { clamp })
+}
+
+/// tcp_info の tcp_space (受ける行列の空き)。Linux は受けた skb の truesize から窓の倍率 (scaling_ratio) を決めなおし、
+/// lo の大きな segment では窓が広がる。aios は相手の行列の大きさ (TCP_QUEUE) で止めるので、窓はいつも sk_rcvbuf の半分
+fn ti_free(s: &Inet) -> u32 {
+    ti_space(s).0
+}
+
+/// 中どうしでつながった (SYN、SYN-ACK、ACK): tcp_info の数えと窓 (tcpinfo.rs)。s はつないだもの、x は受けた子、
+/// l_mss は listen しているものの TCP_MAXSEG、t0 は SYN を送りはじめた時刻 (RTT)
+fn ti_handshake(s: &mut Inet, x: &mut Inet, v6: bool, l_mss: i32, t0: u64) {
+    use crate::tcpinfo::TS_LEN;
+    let rtt = ((crate::tcpinfo::now_ns().saturating_sub(t0)) / 1000).min(u32::MAX as u64) as u32;
+    let adv = |m: i32| (if v6 { adv_mss6(m) } else { adv_mss(m) }) as u32;
+    // つないだほうは自分の MSS の倍数の窓 (SYN にはまだ timestamp を見ていない)、受けたほうは timestamp を引いた
+    // listen しているものの MSS の倍数 (tcp_select_initial_window)
+    let (sfull, sclamp) = ti_space(s);
+    let (sw, sws, sclamp) = crate::tcpinfo::initial_window(sfull, adv(s.user_mss), sclamp);
+    let (xfull, xclamp) = ti_space(x);
+    let (xw, xws, xclamp) = crate::tcpinfo::initial_window(xfull, adv(l_mss) - TS_LEN, xclamp);
+    let tries = s.syn_tries.max(0) as u32;
+    // SYN (やりなおしも) と SYN-ACK
+    s.ti.segs_out = 1 + tries;
+    s.ti.total_retrans = tries;
+    s.ti.established(sw, sws, sclamp, adv(s.user_mss) - TS_LEN, s.mss_cache as u32, sfull, s.rcv_nxt);
+    s.ti.snd_ws = xws;
+    s.ti.snd_wnd = xw;
+    s.ti.acked(1, 1, false, rtt);
+    x.ti.established(xw, xws, xclamp, adv(x.user_mss) - TS_LEN, x.mss_cache as u32, xfull, x.rcv_nxt);
+    x.ti.snd_ws = sws;
+    x.ti.segs_in = 1;
+    // 3 つ目の ACK (窓は倍率をかけて)
+    let free = ti_free(s);
+    let w = s.ti.send_seg(free, sfull, s.rcv_nxt);
+    x.ti.snd_wnd = w;
+    x.ti.segs_in += 1;
+    x.ti.delivered = 1;
+    x.ti.rtt_sample(rtt);
+}
+
+/// 中どうしの segment を送った (データ、ACK、FIN): 知らせる窓を相手へ (tcp_select_window)。答えはその窓
+fn ti_send(u: &InetRef) -> u32 {
+    let mut s = u.borrow_mut();
+    let free = ti_free(&s);
+    let full = ti_space(&s).0;
+    let nxt = s.rcv_nxt;
+    s.ti.send_seg(free, full, nxt)
+}
+
 /// 相手から SYN でない segment (データ、ACK、FIN) が来た: 窓の大きさが知らされる (Linux の tcp_ack_update_window:
 /// 窓が max_window をこえたら tcp_sync_mss)。ループバックの窓は 65483 を 128 にそろえた 65536 なので、半分は 32768
 /// (SYN-ACK の窓は 65483 で、つないだほうは 32741 から)
@@ -1916,6 +1974,7 @@ fn adv_mss6(user_mss: i32) -> i32 {
 /// 中か (ファイアウォールが落としたわけを、そのシステムコールに残す。tick のやりなおしでは残さない)
 fn syn(u: &InetRef, in_call: bool) {
     let _p = crate::prof::span("inet:syn");
+    let t0 = crate::tcpinfo::now_ns();
     let (netns, saddr, sport, daddr, dport, my_mss, my_ttl, v6, saddr6, daddr6, oif) = {
         let s = u.borrow();
         (s.net, s.saddr, s.num, s.daddr, s.dport, s.user_mss, if s.uc_ttl < 0 { 64 } else { s.uc_ttl }, s.v6, s.saddr6, s.daddr6, s.dev_if)
@@ -2058,6 +2117,7 @@ fn syn(u: &InetRef, in_call: bool) {
             x.linger2 = l.linger2;
             x.user_timeout = l.user_timeout;
             x.notsent_lowat = l.notsent_lowat;
+            x.ti.cong = l.ti.cong;
             x.tos = l.tos;
             x.uc_ttl = l.uc_ttl;
             // IP_MULTICAST_TTL は受けた ACK の TTL (Linux の tcp_v4_syn_recv_sock)
@@ -2103,11 +2163,13 @@ fn syn(u: &InetRef, in_call: bool) {
     };
     let lport = l.borrow().num;
     hash_port(&c, lport);
+    let l_mss = l.borrow().user_mss;
     {
-        let theirs = adv(l.borrow().user_mss);
+        let theirs = adv(l_mss);
         let mut s = u.borrow_mut();
         established(&mut s, theirs, half_client);
         s.peer = Some(Rc::downgrade(&c));
+        ti_handshake(&mut s, &mut c.borrow_mut(), v6, l_mss, t0);
         s.syn_tries = 0;
     }
     // 写った SEND の shutdown は、つながったところで FIN を送る (Linux の tcp_rcv_state_process の TCP_SYN_RECV)
@@ -2937,6 +2999,7 @@ fn send_fin(u: &InetRef) {
         return;
     }
     if let Some(p) = &peer {
+        let t0 = crate::tcpinfo::now_ns();
         // conntrack には FIN と、相手の ACK を (ESTABLISHED の相手はおくらせる: ack_due)
         ct_seg(u, crate::nfhook::FIN | crate::nfhook::ACK);
         if !Rc::ptr_eq(p, u) {
@@ -2948,6 +3011,7 @@ fn send_fin(u: &InetRef) {
             }
         }
         rx_fin(p);
+        ti_fin(u, p, t0);
         wnd_seen(p);
         wnd_seen(u);
     }
@@ -3517,6 +3581,9 @@ fn fw_hold(u: &InetRef, seq: u32, seg: Vec<u8>, urg: bool) {
             s.fw_tries = 0;
             s.fw_next = ticks() + HZ / 5;
         }
+        // tcp_info: 送ったが届かなかった segment
+        s.ti.sent(seg.len() as u32, 1);
+        s.ti.segs_out = s.ti.segs_out.wrapping_add(1);
         s.fw_hold.push_back((seq, seg, urg));
     }
     arm(u);
@@ -3531,6 +3598,16 @@ fn fw_retransmit(u: &InetRef) {
         let front = u.borrow().fw_hold.front().cloned();
         let Some((seq, seg, urg)) = front else { break };
         let k = seg_pass(u, peer.as_ref(), seq, &seg, urg);
+        // tcp_info: 送りなおし (届かなければ、また届かなかった segment)
+        {
+            let mut s = u.borrow_mut();
+            s.ti.total_retrans = s.ti.total_retrans.wrapping_add(1);
+            s.ti.bytes_retrans += seg.len() as u64;
+            if k == 0 {
+                s.ti.sent(seg.len() as u32, 1);
+                s.ti.segs_out = s.ti.segs_out.wrapping_add(1);
+            }
+        }
         if k > 0 && k < seg.len() {
             {
                 let mut s = u.borrow_mut();
@@ -3626,7 +3703,11 @@ fn deliver_now(u: &InetRef, data: Vec<u8>, urg: bool) {
     }
     let has = !data.is_empty();
     let n = data.len() as u32;
+    let t0 = crate::tcpinfo::now_ns();
     let (told, valid) = rx_data(&mut p.borrow_mut(), data, urg);
+    if has {
+        ti_data(u, &p, n, t0);
+    }
     // 相手が受けた (ACK): 送るときの時刻の SCM_TSTAMP_ACK
     let acked = {
         let mut s = u.borrow_mut();
@@ -3664,6 +3745,47 @@ fn deliver_now(u: &InetRef, data: Vec<u8>, urg: bool) {
             *PEER_PUSH.get() = false;
         }
     }
+}
+
+/// tcp_info の数え: u が n バイトを MSS ずつの segment で送り、相手 p が受けて ACK を返した (中どうしの ACK は
+/// すぐ返る: RTT は相手の行列に入れるまで。t0 はその前)
+fn ti_data(u: &InetRef, p: &InetRef, n: u32, t0: u64) {
+    let mss = (u.borrow().mss_cache.max(1) as u32).min(65483);
+    let k = n.div_ceil(mss);
+    {
+        let mut s = u.borrow_mut();
+        s.ti.sent(n, k);
+        s.ti.segs_out = s.ti.segs_out.wrapping_add(k - 1);
+    }
+    let w = ti_send(u);
+    {
+        let mut r = p.borrow_mut();
+        r.ti.snd_wnd = w;
+        for i in 0..k {
+            let len = if i + 1 < k { mss } else { n - mss * (k - 1) };
+            r.ti.rcv_seg(len, i + 1 == k);
+        }
+    }
+    let w = ti_send(p);
+    let rtt = ((crate::tcpinfo::now_ns().saturating_sub(t0)) / 1000) as u32;
+    let mut s = u.borrow_mut();
+    s.ti.snd_wnd = w;
+    s.ti.acked(n, k, true, rtt);
+}
+
+/// tcp_info の数え: u が FIN を送り、相手 p が受けて ACK を返した
+fn ti_fin(u: &InetRef, p: &InetRef, t0: u64) {
+    let w = ti_send(u);
+    {
+        let mut r = p.borrow_mut();
+        r.ti.snd_wnd = w;
+        r.ti.rcv_fin();
+    }
+    let w = ti_send(p);
+    let rtt = ((crate::tcpinfo::now_ns().saturating_sub(t0)) / 1000) as u32;
+    let mut s = u.borrow_mut();
+    s.ti.snd_wnd = w;
+    s.ti.acked(1, 1, false, rtt);
 }
 
 /// TCP の sendmsg (Linux の tcp_sendmsg_locked): つながるのを待つ (つながっていなければ EPIPE)、付帯データの
@@ -6649,6 +6771,24 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
             }
         }
         IPPROTO_TCP if tcp => {
+            match opt {
+                // TCP_INFO: 長さは struct tcp_info まで (短ければ切る)
+                11 => {
+                    let mut b = tcp_info(u);
+                    b.truncate(len as usize);
+                    return Ok(b);
+                }
+                // TCP_CONGESTION: TCP_CA_NAME_MAX (16) の入れ物
+                13 => {
+                    let mut b = tcp_cong(u).as_bytes().to_vec();
+                    b.resize(16, 0);
+                    b.truncate(len as usize);
+                    return Ok(b);
+                }
+                // TCP_CC_INFO: cubic と reno は見せるものを持たない (長さ 0)
+                26 => return Ok(Vec::new()),
+                _ => {}
+            }
             let s = u.borrow();
             let val = match opt {
                 // TCP_MAXSEG: CLOSE と LISTEN は決めたもの
@@ -6749,6 +6889,20 @@ pub fn setsockopt(u: &InetRef, level: i32, opt: i32, val: &[u8]) -> R {
     }
     match level {
         SOL_SOCKET => sol_socket_set(u, opt, val),
+        // TCP_CONGESTION: 名前 (TCP_CA_NAME_MAX - 1 の 15 バイトまで、NUL で終わる)。cubic と reno のほかは ENOENT
+        // (Linux の tcp_set_congestion_control: aios はほかのものを持たない)
+        IPPROTO_TCP if tcp && opt == 13 => {
+            if val.is_empty() {
+                return Err(crate::why::inval());
+            }
+            let name = &val[..val.len().min(15)];
+            let name = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
+            let Some(i) = crate::tcpinfo::CONG.iter().position(|c| c.as_bytes() == name) else {
+                return Err(-2); // ENOENT
+            };
+            u.borrow_mut().ti.cong = i as u8;
+            Ok(0)
+        }
         IPPROTO_TCP if tcp => {
             if val.len() < 4 {
                 return Err(crate::why::inval());
@@ -7937,6 +8091,87 @@ pub fn diag(u: &InetRef) -> Diag {
         skmem: crate::socket::meminfo(s.rmem, s.rcvbuf, 0, s.sndbuf, 36),
         lock_port: s.lock_port,
     }
+}
+
+/// struct tcp_info (getsockopt の TCP_INFO と NETLINK_SOCK_DIAG の INET_DIAG_INFO: tcpinfo.rs)。listen しているものは
+/// accept を待つ数と backlog だけ、外 (eth0) のものは smoltcp の数えから
+pub fn tcp_info(u: &InetRef) -> Vec<u8> {
+    let s = u.borrow();
+    if s.state == St::Listen {
+        return crate::tcpinfo::Info::listen(s.acceptq.len() as u32, s.max_backlog).wire();
+    }
+    if let Some(h) = s.ext {
+        return ext_tcp_info(&s, h).wire();
+    }
+    // lo の MTU (IPv4 は IP_MAX_MTU の 65535 まで)
+    let pmtu = if s.v6 { 65536 } else { 65535 };
+    s.ti.info(s.state as u8, s.mss_cache.max(0) as u32, pmtu, s.fw_hold.len() as u32, s.fw_tries, s.cork_buf.len() as u32).wire()
+}
+
+/// TCP_CONGESTION の名前 (INET_DIAG_CONG)
+pub fn tcp_cong(u: &InetRef) -> &'static str {
+    crate::tcpinfo::CONG[u.borrow().ti.cong as usize]
+}
+
+/// 外 (eth0) の TCP の tcp_info: smoltcp の数え (vendor/smoltcp の aios_info)。smoltcp は輻輳の制御を持たない
+/// (相手の窓まで送る) ので、cwnd は相手の窓の segment の数
+fn ext_tcp_info(s: &Inet, h: SocketHandle) -> crate::tcpinfo::Info {
+    use crate::tcpinfo::{Info, OPT_SACK, OPT_TS, OPT_WSCALE};
+    let i = tcp_sock(h).aios_info();
+    let a = i.stats;
+    let mut t = Info::new(s.state as u8);
+    t.app_limited = i.not_sent == 0;
+    let mss = s.mss_cache.max(1) as u32;
+    t.options = if i.timestamps { OPT_TS } else { 0 } | if i.sack { OPT_SACK } else { 0 } | if i.snd_wscale.is_some() { OPT_WSCALE } else { 0 };
+    if let Some(ws) = i.snd_wscale {
+        t.snd_ws = ws;
+        t.rcv_ws = i.rcv_wscale;
+    }
+    t.rto = (i.rto * 1000).min(u32::MAX as u64) as u32;
+    t.backoff = i.backoff;
+    t.retransmits = i.backoff;
+    t.ca_state = if i.loss { 4 } else if i.recovering { 3 } else { 0 };
+    t.ato = if a.data_segs_in > 0 { 40_000 } else { 0 };
+    t.snd_mss = mss;
+    t.rcv_mss = if a.rcv_mss != 0 { a.rcv_mss } else { mss.min(536) };
+    t.unacked = (i.in_flight as u32).div_ceil(mss);
+    t.lost = if i.loss { t.unacked } else { 0 };
+    let now = net::now();
+    let ack = a.last_ack_in;
+    let ago = |x: Option<smoltcp::time::Instant>| match x.or(ack) {
+        Some(x) => (now - x).total_millis().min(u32::MAX as u64) as u32,
+        None => crate::tcpinfo::jiffies().wrapping_mul(4),
+    };
+    t.last_data_sent = ago(a.last_data_out);
+    t.last_data_recv = ago(a.last_data_in);
+    t.last_ack_recv = ago(a.last_ack_in);
+    // eth0 の MTU
+    t.pmtu = 1500;
+    t.advmss = if a.advmss != 0 { a.advmss } else { mss };
+    t.rtt = i.rtt * 1000;
+    t.rttvar = i.rttvar * 1000;
+    t.min_rtt = if i.min_rtt == u32::MAX { u32::MAX } else { i.min_rtt * 1000 };
+    t.snd_wnd = i.snd_wnd as u32;
+    t.rcv_wnd = i.rcv_wnd as u32;
+    t.rcv_ssthresh = t.rcv_wnd;
+    t.rcv_space = t.rcv_wnd;
+    t.snd_cwnd = (i.snd_wnd as u32).div_ceil(mss).max(1);
+    t.total_retrans = a.total_retrans;
+    t.bytes_acked = a.bytes_acked;
+    t.bytes_received = a.bytes_received + i.fin_received as u64;
+    t.segs_out = a.segs_out;
+    t.segs_in = a.segs_in;
+    t.data_segs_out = a.data_segs_out;
+    t.data_segs_in = a.data_segs_in;
+    t.notsent_bytes = i.not_sent as u32 + s.cork_buf.len() as u32;
+    t.bytes_sent = a.bytes_sent;
+    t.bytes_retrans = a.bytes_retrans;
+    t.delivered = (a.data_segs_out.saturating_sub(a.total_retrans)).saturating_sub(t.unacked) + 1;
+    if t.rtt != 0 {
+        t.pacing_rate = crate::tcpinfo::pacing_rate(mss, t.snd_cwnd, t.unacked, t.rtt << 3);
+        t.delivery_rate = mss as u64 * 1_000_000 / t.rtt as u64;
+    }
+    t
 }
 
 /// むすんだ口が合うか (inet_sk_bound_dev_eq: むすんでいなければどれでも)
