@@ -325,11 +325,13 @@ pub fn init() -> bool {
     for (class, driver) in [(0x0c0320, "ehci-pci"), (0x0c0330, "xhci_hcd")] {
         let found: Vec<usize> = crate::pci::devs().iter().enumerate().filter(|(_, d)| d.class == class).map(|(i, _)| i).collect();
         for i in found {
+            // EHCI の BAR は 1 KiB のことも (Intel の PCH)。QEMU のは 4 KiB
             let size = crate::pci::devs()[i].res[0].size() as usize;
-            let Some(base) = crate::pci::bar_va(i, 0, 0, size.max(0x1000)) else {
+            let Some(base) = crate::pci::bar_va(i, 0, 0, size) else {
                 println!("{} {}: BAR 0 not assigned", driver, crate::pci::devs()[i].name());
                 continue;
             };
+            crate::pci::power_on(i);
             crate::pci::enable(i);
             let Some(hc) = (if class == 0x0c0320 { crate::ehci::probe(i, base) } else { crate::xhci::probe(i, base) }) else { continue };
             let mut host = Host { hc, devs: Vec::new(), found: Vec::new(), hubq: Vec::new(), busy: false, changed: Vec::new(), hubchg: Vec::new(), halted: Vec::new() };

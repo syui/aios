@@ -262,7 +262,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   同じもの (数える、ハブ、抜き差し、HID、usbfs、ストレージとその root) が、どれもここで動く。起こすのも同じ modprobe usbhid。使えるのは
   HS の装置と、HS のハブの下の FS と LS の装置 (ハブの TT と split で話す。しくじった split は CLEAR_TT_BUFFER)。ルートのポートに
   じかにさした FS と LS の装置は、companion のコントローラ (UHCI、OHCI) の受け持ちなので、まだ使えない (シリアルに「needs a UHCI or
-  OHCI driver」)。割り込みは INTx。装置の読み書きできる番地は 32 ビットなので、4 GiB より上のページは下のページに写して運ぶ。
+  OHCI driver」)。その companion は、ファームウェアが動かしたままでも aios のメモリをさわらないように、起動のとき bus master を切る
+  (pci.rs)。BAR は 1 KiB のもの (Intel の PCH) もある。割り込みは INTx。装置の読み書きできる番地は 32 ビットなので、4 GiB より上のページは下のページに写して運ぶ。
   ストレージは QEMU で 15 MB/s (QEMU の EHCI は 1 ms ごとに進む)。本物の機械ではまだ動かしていない。まだ: isochronous、フレームを
   またぐ split (FSTN)、multi-TT、/sys の companion と uframe_periodic_max、GET_CAPABILITIES の BULK_CONTINUATION (短い転送で次を
   止めないので、言わない)

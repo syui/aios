@@ -1,5 +1,6 @@
 QEMU (11.2.0) の usb-hub を、HS のポートでは HS のハブ (1 つの TT) にする (fs=on なら FS のまま) のと、EHCI の QH の速さ、TT の
-番地とポート、S-mask と C-mask がつないだ形と合うかを stderr に書く (ttcheck:)。test/x86-usb.py の tree で使う
+番地とポート、S-mask と C-mask がつないだ形と合うかを stderr に書く (ttcheck:)。EHCI の BAR は、本物の Intel の PCH と
+同じ 1 KiB に (元は 4 KiB)。test/x86-usb.py の tree で使う
 (元の hw/usb/dev-hub.c は MIT、hcd-ehci.c と hcd-ehci.h は LGPL 2.1 以降。ここの足しぶんも、それぞれと同じ)
   cd qemu-11.2.0 && patch -p1 < qemu-hs-hub.patch && ./configure --target-list=x86_64-softmmu && ninja -C build qemu-system-x86_64
 
@@ -196,7 +197,17 @@ QEMU (11.2.0) の usb-hub を、HS のポートでは HS のハブ (1 つの TT)
      }
 --- a/hw/usb/hcd-ehci.h
 +++ b/hw/usb/hcd-ehci.h
-@@ -223,6 +223,7 @@
+@@ -24,7 +24,8 @@
+ #include "hw/pci/pci_device.h"
+ #include "hw/core/sysbus.h"
+ 
+-#define MMIO_SIZE        0x1000
++/* aios の試験: Intel の PCH の EHCI と同じ 1 KiB */
++#define MMIO_SIZE        0x400
+ #define CAPA_SIZE        0x10
+ 
+ #define EHCI_PORTS       6        /* Max. Number of downstream ports */
+@@ -223,6 +224,7 @@
  };
  
  struct EHCIQueue {

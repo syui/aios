@@ -370,6 +370,11 @@ pub fn init() {
     let mut out = Vec::new();
     // DTB は Linux の pci-host-generic と同じく、ブリッジの番号をいつもつけなおす (ACPI はファームウェアのもの)
     scan_bus(&e, start, None, true, false, crate::dtb::present(), &mut out);
+    // USB 1.1 のコントローラ (UHCI と OHCI) のドライバはない。ファームウェアが動かしたままだと、もう aios のものになったメモリを
+    // フレームの表として読み書きしつづけるので、bus master を切って INTx も止める (Linux は quirk_usb_early_handoff で止める)
+    for d in out.iter().filter(|d| matches!(d.class, 0x0c0300 | 0x0c0310)) {
+        wr16(d.cfg, 4, rd16(d.cfg, 4) & !(1 << 2) | 1 << 10);
+    }
     match host() {
         // DTB: Linux の pci_host_probe と同じく、窓の大きさを決めて、みな割り当てなおす
         Some(h) if !h.wins.is_empty() => {
