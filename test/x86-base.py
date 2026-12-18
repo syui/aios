@@ -52,7 +52,6 @@ CHECKS = [
     ("curl https", "curl -fsS -o /dev/null -w '%%{http_code}' https://git.syui.ai/", r"^200$"),
     ("ap -Sy and -S", "echo | sudo ap -Sy less 2>&1 | tail -1; ap -Q less", r"less 710"),
     ("ap -Sc and -Scc", "cd /var/cache/aipkg; sudo touch old-1-1-any.pkg.tar.zst; sudo ap -Sc > /dev/null; ls | cut -d- -f1 | tr '\\n' ' '; sudo ap -Scc | cut -d'(' -f1; ls | wc -l", r"^(?!.*old).*less removed [1-9]\d* files \n0$"),
-    ("nvidia brings no mesa", "timeout 20 sudo ap -S nvidia 2>&1 | grep '^Packages' | tr ' ' '\\n' | grep '^mesa\\|^llvm-libs\\|^curl\\|^nvidia' | cut -d- -f1,2 | tr '\\n' ' '", r"^nvidia-utils nvidia-620[0-9.]* $"),
     ("ap -S git", "echo | sudo ap -S git > /tmp/ap.log 2>&1; ap -Q git; command -v git; ap -Q | grep -c '^shadow\\|^perl\\|^glibc'", r"^git [0-9.]+-\d+\n/opt/c/bin/git\n0$"),
     ("git commit, log, diff, gc, fsck", "mkdir /tmp/g; cd /tmp/g; git init -q; git config user.name a; git config user.email a@b; seq 1 2000 > f; git add f; git commit -qm one; echo x >> f; "
      "git commit -qam two; git log --oneline | wc -l; git diff --stat HEAD~1 | tail -1; git gc -q; git fsck 2>&1 | wc -l", r"^2\n 1 file changed, 1 insertion\(\+\)\n0$"),
@@ -92,6 +91,10 @@ TOOLS = [
     ("fusermount3 setuid", "ls -l /opt/c/bin/fusermount3 | cut -c1-10; fusermount3 -V", r"^-rwsr-xr-x\nfusermount3 version: 3\."),
     ("ai tools", "aigpt --version 2>&1 | head -1; aimg --version; ailm 2>&1 | head -1 | grep -c .; ailog --help | grep -ci usage; mcpfs --help 2>&1 | grep -c '^mcpfs invoke'", r"^\S+\naimg \S+\n1\n[1-9]\n[1-9]$"),
     ("uv", "uv --version | cut -d' ' -f1", r"^uv$"),
+]
+# おしまいに: 20 秒で止めるまでに、回線が速いと glibc などが本当に入る (ほかの項目は、それがないことを見る)
+LAST = [
+    ("nvidia brings no mesa", "timeout 20 sudo ap -S nvidia 2>&1 | grep '^Packages' | tr ' ' '\\n' | grep '^mesa\\|^llvm-libs\\|^curl\\|^nvidia' | cut -d- -f1,2 | tr '\\n' ' '", r"^nvidia-utils nvidia-620[0-9.]* $"),
 ]
 
 
@@ -191,7 +194,7 @@ def main():
             print(open(os.path.join(out, "serial.log"), "rb").read().decode(errors="replace")[-3000:])
             return bad + 1
         print("ok ssh (%s, %d s)" % (up, time.time() - t0))
-        for name, cmd, want, *limit in CHECKS + (TOOLS if "--tools" in sys.argv else []):
+        for name, cmd, want, *limit in CHECKS + (TOOLS if "--tools" in sys.argv else []) + LAST:
             if "%(port)" in cmd or "%%" in cmd:
                 cmd = cmd % {"port": port}
             rc, a = sh(cmd, *limit)
