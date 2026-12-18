@@ -188,10 +188,13 @@ impl Layout {
     }
 }
 
-/// index (OCI の index か docker の manifest list) から linux/arm64 のもの (platform のないものが 1 つだけならそれ)
+/// image の architecture の名前 (Go の GOARCH)
+pub const ARCH: &str = if cfg!(target_arch = "x86_64") { "amd64" } else { "arm64" };
+
+/// index (OCI の index か docker の manifest list) から linux のこの機械のもの (platform のないものが 1 つだけならそれ)
 pub fn pick(index: &Value) -> Option<Value> {
     let list = index["manifests"].as_array()?;
-    let ok = |m: &&Value| m["platform"]["os"].as_str() == Some("linux") && m["platform"]["architecture"].as_str() == Some("arm64");
+    let ok = |m: &&Value| m["platform"]["os"].as_str() == Some("linux") && m["platform"]["architecture"].as_str() == Some(ARCH);
     // 名前のある (attestation でない) もの
     list.iter().filter(ok).find(|m| m["platform"]["variant"].as_str().is_none_or(|v| v == "v8")).or_else(|| list.iter().find(ok)).or_else(|| (list.len() == 1).then(|| &list[0])).cloned()
 }
@@ -210,7 +213,7 @@ pub fn manifest(l: &Layout, desc: &Value) -> io::Result<(Value, String)> {
         if !is_index(&v, &media) {
             return Ok((v, d));
         }
-        let m = pick(&v).ok_or_else(|| err(format!("{}: no linux/arm64 image", d)))?;
+        let m = pick(&v).ok_or_else(|| err(format!("{}: no linux/{} image", d, ARCH)))?;
         d = m["digest"].as_str().ok_or_else(|| err("no digest"))?.to_string();
         media = m["mediaType"].as_str().unwrap_or("").to_string();
     }
@@ -403,21 +406,35 @@ pub fn rootfs(l: &Layout, manifest: &Value, digest: &str, config: &Value, say: &
     fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!("{}.tmp-{}", hex, std::process::id()));
     remove_all(&tmp)?;
-    fs::create_dir(&tmp)?;
+    unpack(l, manifest, config, &tmp, say)?;
+    match fs::rename(&tmp, &root) {
+        Ok(()) => Ok(root),
+        // ほかの aibox が先に作った
+        Err(_) if root.is_dir() => {
+            remove_all(&tmp)?;
+            Ok(root)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// manifest の層を、新しいディレクトリ tmp にひろげる (マウントするところと、config の WorkingDir も作る)
+pub fn unpack(l: &Layout, manifest: &Value, config: &Value, tmp: &Path, say: &mut dyn FnMut(&str)) -> io::Result<()> {
+    fs::create_dir(tmp)?;
     let mut dirs = BTreeMap::new();
     let layers = manifest["layers"].as_array().ok_or_else(|| err("manifest: no layers"))?;
     let mut skipped = 0;
     for (i, layer) in layers.iter().enumerate() {
         let d = layer["digest"].as_str().ok_or_else(|| err("layer: no digest"))?;
         say(&format!("layer {}/{} {} ({} KiB)", i + 1, layers.len(), &d[..19.min(d.len())], layer["size"].as_u64().unwrap_or(0) / 1024));
-        skipped += apply_layer(&tmp, &l.blob(d)?, &mut dirs).map_err(|e| err(format!("layer {}: {}", d, e)))?;
+        skipped += apply_layer(tmp, &l.blob(d)?, &mut dirs).map_err(|e| err(format!("layer {}: {}", d, e)))?;
     }
     if skipped > 0 {
         say(&format!("skipped {} entries (devices, fifos, broken links)", skipped));
     }
     // マウントするところ (Docker の init の層と同じ): proc、dev、tmp、etc/hosts と etc/resolv.conf (リンクならファイルに)、WorkingDir
     for d in ["proc", "dev", "tmp", "etc"] {
-        let p = inside(&tmp, d).ok_or_else(|| err(d))?;
+        let p = inside(tmp, d).ok_or_else(|| err(d))?;
         if !p.is_dir() {
             remove_all(&p)?;
             fs::create_dir_all(&p)?;
@@ -432,7 +449,7 @@ pub fn rootfs(l: &Layout, manifest: &Value, digest: &str, config: &Value, say: &
         }
     }
     if let Some(w) = config["config"]["WorkingDir"].as_str().filter(|w| !w.is_empty()) {
-        if let Some(p) = inside(&tmp, &format!("{}/x", w)).and_then(|p| p.parent().map(Path::to_path_buf)) {
+        if let Some(p) = inside(tmp, &format!("{}/x", w)).and_then(|p| p.parent().map(Path::to_path_buf)) {
             fs::create_dir_all(p)?;
         }
     }
@@ -440,15 +457,7 @@ pub fn rootfs(l: &Layout, manifest: &Value, digest: &str, config: &Value, say: &
     for (p, mode) in dirs.iter().rev() {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
     }
-    match fs::rename(&tmp, &root) {
-        Ok(()) => Ok(root),
-        // ほかの aibox が先に作った
-        Err(_) if root.is_dir() => {
-            remove_all(&tmp)?;
-            Ok(root)
-        }
-        Err(e) => Err(e),
-    }
+    Ok(())
 }
 
 /// /etc/passwd の形のファイルから、名前か番号で (uid, gid, home)

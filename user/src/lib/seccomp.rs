@@ -1,4 +1,4 @@
-// seccomp のフィルタを作ってかける (aibox など)。aarch64 のシステムコールの番号
+// seccomp のフィルタを作ってかける (aibox など)。システムコールの番号は libc の SYS_* (aarch64 と x86_64 でちがう)
 //   restrict(deny, kill): deny のものは EPERM で返し、kill のものは呼んだらプロセスを止める。ほかは許す。
 //   ほかの arch から呼ばれたら止める (番号がちがうので)
 //   先に prctl(PR_SET_NO_NEW_PRIVS) が要る (aibox は landlock のためにもうしている)
@@ -9,34 +9,52 @@
 pub const DEFAULT_DENY: &[&str] = &[
     "ptrace", "process_vm_readv", "process_vm_writev", "perf_event_open", "bpf", "userfaultfd", "kexec_load", "kexec_file_load", "init_module", "finit_module",
     "delete_module", "reboot", "mount", "umount2", "pivot_root", "swapon", "swapoff", "acct", "keyctl", "add_key", "request_key", "settimeofday", "clock_settime",
-    "adjtimex", "clock_adjtime", "open_by_handle_at", "name_to_handle_at", "quotactl",
+    "adjtimex", "clock_adjtime", "open_by_handle_at", "name_to_handle_at", "quotactl", "iopl", "ioperm", "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
+    "fspick", "mount_setattr", "open_tree_attr",
 ];
 
-/// 名前と番号 (aarch64 の asm-generic)
-const NAMES: &[(&str, u32)] = &[
-    ("ioctl", 29), ("mknodat", 33), ("mkdirat", 34), ("unlinkat", 35), ("symlinkat", 36), ("linkat", 37), ("renameat", 38), ("umount2", 39), ("mount", 40),
-    ("pivot_root", 41), ("chroot", 51), ("fchmod", 52), ("fchmodat", 53), ("fchownat", 54), ("fchown", 55), ("openat", 56), ("close", 57), ("pipe2", 59),
-    ("quotactl", 60), ("read", 63), ("write", 64), ("sendfile", 71), ("acct", 89), ("capset", 91), ("personality", 92), ("exit", 93), ("exit_group", 94),
-    ("unshare", 97), ("futex", 98), ("nanosleep", 101), ("kexec_load", 104), ("init_module", 105), ("delete_module", 106), ("clock_settime", 112),
-    ("syslog", 116), ("ptrace", 117), ("sched_setscheduler", 119), ("kill", 129), ("tkill", 130), ("tgkill", 131), ("rt_sigreturn", 139),
-    ("setpriority", 140), ("reboot", 142), ("setregid", 143), ("setgid", 144), ("setreuid", 145), ("setuid", 146), ("setresuid", 147), ("setresgid", 149),
-    ("setfsuid", 151), ("setfsgid", 152), ("setpgid", 154), ("setsid", 157), ("setgroups", 159), ("uname", 160), ("sethostname", 161),
-    ("setdomainname", 162), ("setrlimit", 164), ("umask", 166), ("prctl", 167), ("settimeofday", 170), ("adjtimex", 171), ("getpid", 172),
-    ("getppid", 173), ("getuid", 174), ("geteuid", 175), ("socket", 198), ("socketpair", 199), ("bind", 200), ("listen", 201), ("accept", 202),
-    ("connect", 203), ("sendto", 206), ("recvfrom", 207), ("add_key", 217), ("request_key", 218), ("keyctl", 219), ("clone", 220), ("execve", 221),
-    ("mmap", 222), ("swapon", 224), ("swapoff", 225), ("mprotect", 226), ("perf_event_open", 241), ("accept4", 242), ("wait4", 260),
-    ("prlimit64", 261), ("name_to_handle_at", 264), ("open_by_handle_at", 265), ("clock_adjtime", 266), ("setns", 268), ("process_vm_readv", 270),
-    ("process_vm_writev", 271), ("finit_module", 273), ("seccomp", 277), ("getrandom", 278), ("memfd_create", 279), ("bpf", 280), ("execveat", 281),
-    ("userfaultfd", 282), ("kexec_file_load", 294), ("io_uring_setup", 425), ("io_uring_enter", 426), ("io_uring_register", 427), ("clone3", 435),
-    ("landlock_create_ruleset", 444),
+macro_rules! calls {
+    ($($n:ident,)*) => { &[$((stringify!($n), libc::$n as u32),)*] };
+}
+/// SYS_名前 と番号
+const CALLS: &[(&str, u32)] = calls![
+    SYS_ioctl, SYS_mknodat, SYS_mkdirat, SYS_unlinkat, SYS_symlinkat, SYS_linkat, SYS_renameat, SYS_umount2, SYS_mount, SYS_pivot_root, SYS_chroot,
+    SYS_fchmod, SYS_fchmodat, SYS_fchownat, SYS_fchown, SYS_openat, SYS_close, SYS_pipe2, SYS_quotactl, SYS_read, SYS_write, SYS_sendfile, SYS_acct,
+    SYS_capset, SYS_personality, SYS_exit, SYS_exit_group, SYS_unshare, SYS_futex, SYS_nanosleep, SYS_kexec_load, SYS_init_module, SYS_delete_module,
+    SYS_clock_settime, SYS_syslog, SYS_ptrace, SYS_sched_setscheduler, SYS_kill, SYS_tkill, SYS_tgkill, SYS_rt_sigreturn, SYS_setpriority, SYS_reboot,
+    SYS_setregid, SYS_setgid, SYS_setreuid, SYS_setuid, SYS_setresuid, SYS_setresgid, SYS_setfsuid, SYS_setfsgid, SYS_setpgid, SYS_setsid,
+    SYS_setgroups, SYS_uname, SYS_sethostname, SYS_setdomainname, SYS_setrlimit, SYS_umask, SYS_prctl, SYS_settimeofday, SYS_adjtimex, SYS_getpid,
+    SYS_getppid, SYS_getuid, SYS_geteuid, SYS_socket, SYS_socketpair, SYS_bind, SYS_listen, SYS_accept, SYS_connect, SYS_sendto, SYS_recvfrom,
+    SYS_add_key, SYS_request_key, SYS_keyctl, SYS_clone, SYS_execve, SYS_mmap, SYS_swapon, SYS_swapoff, SYS_mprotect, SYS_perf_event_open,
+    SYS_accept4, SYS_wait4, SYS_prlimit64, SYS_name_to_handle_at, SYS_open_by_handle_at, SYS_clock_adjtime, SYS_setns, SYS_process_vm_readv,
+    SYS_process_vm_writev, SYS_finit_module, SYS_seccomp, SYS_getrandom, SYS_memfd_create, SYS_bpf, SYS_execveat, SYS_userfaultfd, SYS_io_uring_setup,
+    SYS_io_uring_enter, SYS_io_uring_register, SYS_clone3, SYS_landlock_create_ruleset,
+];
+/// libc の aarch64 の musl にないもの
+#[cfg(target_arch = "aarch64")]
+const MORE: &[(&str, u32)] = &[("SYS_kexec_file_load", 294)];
+/// x86_64 だけのもの
+#[cfg(target_arch = "x86_64")]
+const MORE: &[(&str, u32)] = calls![SYS_kexec_file_load, SYS_iopl, SYS_ioperm, SYS_modify_ldt, SYS_open, SYS_creat, SYS_unlink, SYS_rename, SYS_mkdir, SYS_chmod, SYS_chown, SYS_fork, SYS_vfork,];
+
+/// 新しいもの (424 からは、どの arch でも同じ番号)。libc にあるとはかぎらない
+const NEW: &[(&str, u32)] = &[
+    ("SYS_open_tree", 428), ("SYS_move_mount", 429), ("SYS_fsopen", 430), ("SYS_fsconfig", 431), ("SYS_fsmount", 432), ("SYS_fspick", 433), ("SYS_mount_setattr", 442),
+    ("SYS_open_tree_attr", 467),
 ];
 
 /// 名前 (か数) からシステムコールの番号
 pub fn number(name: &str) -> Option<u32> {
-    name.parse().ok().or_else(|| NAMES.iter().find(|(n, _)| *n == name).map(|(_, v)| *v))
+    name.parse().ok().or_else(|| CALLS.iter().chain(MORE).chain(NEW).find(|(n, _)| n.strip_prefix("SYS_") == Some(name)).map(|(_, v)| *v))
 }
 
-const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+/// AUDIT_ARCH_AARCH64 と AUDIT_ARCH_X86_64
+#[cfg(target_arch = "aarch64")]
+const ARCH: u32 = 0xc000_00b7;
+#[cfg(target_arch = "x86_64")]
+const ARCH: u32 = 0xc000_003e;
+/// x86_64 の x32 の番号の印 (同じ arch で、ほかの番号から同じものを呼べるので、みな止める。aarch64 にはない番号)
+const X32: u32 = 0x4000_0000;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_ERRNO: u32 = 0x0005_0000;
 const RET_ALLOW: u32 = 0x7fff_0000;
@@ -57,13 +75,16 @@ const fn ld_abs(k: u32) -> Insn {
 const fn jeq(k: u32, jt: u8, jf: u8) -> Insn {
     Insn { code: 0x15, jt, jf, k }
 }
+const fn jge(k: u32, jt: u8, jf: u8) -> Insn {
+    Insn { code: 0x35, jt, jf, k }
+}
 const fn ret(k: u32) -> Insn {
     Insn { code: 0x06, jt: 0, jf: 0, k }
 }
 
 /// フィルタ (BPF の命令の並び) を作る
 fn program(deny: &[u32], kill: &[u32]) -> Vec<Insn> {
-    let mut p = vec![ld_abs(4), jeq(AUDIT_ARCH_AARCH64, 1, 0), ret(RET_KILL_PROCESS), ld_abs(0)];
+    let mut p = vec![ld_abs(4), jeq(ARCH, 1, 0), ret(RET_KILL_PROCESS), ld_abs(0), jge(X32, 0, 1), ret(RET_KILL_PROCESS)];
     for &n in kill {
         p.push(jeq(n, 0, 1));
         p.push(ret(RET_KILL_PROCESS));

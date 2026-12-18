@@ -839,7 +839,7 @@ pub fn main(args: &[String]) {
         c.insert("Labels".into(), labels);
     }
     let config = json!({
-        "architecture": "arm64",
+        "architecture": ocistore::ARCH,
         "os": "linux",
         "created": created,
         "config": cfg,
@@ -871,7 +871,7 @@ pub fn main(args: &[String]) {
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
             "digest": format!("sha256:{}", md),
             "size": ms,
-            "platform": {"architecture": "arm64", "os": "linux"},
+            "platform": {"architecture": ocistore::ARCH, "os": "linux"},
             "annotations": {"org.opencontainers.image.ref.name": version},
         }],
     });
@@ -892,7 +892,7 @@ pub fn main(args: &[String]) {
 // ---- registry (ap image pull) ----
 // OCI の distribution の API (GET /v2/NAME/manifests/TAG と /v2/NAME/blobs/DIGEST) で、名前のない人として
 // (401 なら WWW-Authenticate の Bearer の realm から token を取る: ghcr.io も Docker Hub も)。index (いくつもの CPU の
-// もの) なら linux/arm64 のものを。blob は sha256 をたしかめてから置き場 (ocistore) へ
+// もの) なら linux のこの機械のものを。blob は sha256 をたしかめてから置き場 (ocistore) へ
 
 const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
 
@@ -991,7 +991,7 @@ fn pull(name: &str) -> io::Result<()> {
     let top_desc = json!({"mediaType": media, "digest": top, "size": body.len()});
     let v: Value = serde_json::from_slice(&body).map_err(|e| io::Error::other(e.to_string()))?;
     let (m, md) = if ocistore::is_index(&v, &media) {
-        let d = ocistore::pick(&v).ok_or_else(|| io::Error::other("no linux/arm64 image"))?;
+        let d = ocistore::pick(&v).ok_or_else(|| io::Error::other(format!("no linux/{} image", ocistore::ARCH)))?;
         let d = d["digest"].as_str().ok_or_else(|| io::Error::other("no digest"))?.to_string();
         let (b, _, got) = reg.manifest(&d)?;
         st.put(&b)?;
