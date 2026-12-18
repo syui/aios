@@ -38,6 +38,7 @@ mod sem;
 mod console;
 mod tty;
 mod block;
+mod blkqueue;
 mod cred;
 mod security;
 mod debug;

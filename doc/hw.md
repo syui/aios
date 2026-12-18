@@ -196,7 +196,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   bind と unbind (EOPNOTSUPP)、USB の authorized、remove、bConfigurationValue、ポートの disable などへの書きこみ
   (EOPNOTSUPP)、
   HID の group はいつも 0001、platform の装置の of_node (/sys/firmware/devicetree がない)、ディスクの mq/、
-  bdi への書きこみ (uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
+  bdi への書きこみ (read_ahead_kb と uevent のほか EOPNOTSUPP)、ネットのファイルのいくつか (broadcast、tx_queue_len、queues/ など)、
   NVMe の admin_timeout、io_timeout、
   reset_controller と /dev/nvme0 (dev、uevent の MAJOR と ng0n1/: 文字デバイスがない)。NVMe の sqsize は aios の
   キューの深さ - 1 で 63 (Linux は 1023)、nuse は起こしたときのもの。USB の urbnum は usb.rs が送った転送の数
@@ -306,9 +306,19 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   形を読む (block.rs の Limits)。ioctl の BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKIOOPT、BLKALIGNOFF、BLKBSZGET、
   BLKRAGET、HDIO_GETGEO (virtio-blk は GEOMETRY、NVMe は 64 と 32、SD は 4 と 16) と、捨てる BLKDISCARD (T_DISCARD)、
   0 にする BLKZEROOUT (T_WRITE_ZEROES、できなければ 0 を書く)。使っている区画 (マウント、根、スワップ) にかかれば
-  EBUSY (Linux はキャッシュのページを捨てられるかで決める: doc/better.json の blkdiscard-busy)。/sys/block/vda/queue/
-  は Linux と同じファイルと iosched/ (書くのはまだ)。NVMe と SD の queue/ は 4 つだけ。ext4 の fstrim (FITRIM) も
+  EBUSY (Linux はキャッシュのページを捨てられるかで決める: doc/better.json の blkdiscard-busy)。ext4 の fstrim (FITRIM) も
   DISCARD で捨てる (doc/fs.md の「fstrim」)。たしかめは test/blkdev.c と test/fstrim.c (ldiff --root)
+- queue/ のつまみ (kernel/src/blkqueue.rs): virtio-blk、NVMe、SD と USB のストレージ (sdX) の queue/ は Linux と同じ
+  ファイル (io_timeout は NVMe、SD と SCSI だけ) と iosched/ で、つまみに書ける。read_ahead_kb (bdi の read_ahead_kb と
+  BLKRAGET、BLKRASET と同じもの)、nomerges、rq_affinity、add_random、iostats、rotational、stable_writes、write_cache、
+  max_sectors_kb、discard_max_bytes、io_poll (いつも EINVAL)、io_timeout、scheduler (none、mq-deadline、kyber)、
+  nr_requests、async_depth と iosched/ のつまみは、Linux と同じ読みかた、同じエラー、同じ連なり (limits を書くと先読みを
+  max3 に、scheduler をつけかえると要求の数とつまみが既定に)。aios で効くのは write_cache (write through なら flush
+  しない)、iostats (0 なら /proc/diskstats を数えない)、discard_max_bytes (BLKDISCARD と fstrim の上限) と rotational。
+  ほかは覚えて見せるだけ (要求はいちどに 1 つで、先読みとエレベーターはない)。nr_requests のもとのタグの数は Linux と
+  同じ数 (virtio-blk は輪の上限、NVMe は min(MQES + 1, 1024) - 1、SD は 64)。NVMe の discard と write zeroes (DSM と
+  Write Zeroes のコマンド) と atomic write はまだないので、その上限は 0。たしかめは test/blkqueue.c (ldiff --root。
+  NVMe は AIOS_DISK_BUS=nvme と、Linux に LINUX_QEMU_ARGS で NVMe のディスクを足して blkqueue nvme0n1)
 - ネット: virtio-net (kernel/src/drivers/net/virtio_net.rs) は Linux と同じく MRG_RXBUF (受けたものが何個のバッファにまたがるか)、
   STATUS、CTRL_VQ と CTRL_RX、CTRL_VLAN、CTRL_MAC_ADDR、CTRL_GUEST_OFFLOADS、GUEST_ANNOUNCE も話しあう。はじめに
   コントロールの輪 (3 つめ) で PROMISC と ALLMULTI を 0 にし、MAC_TABLE_SET で入れる multicast の MAC (IPv6 の

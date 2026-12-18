@@ -76,10 +76,10 @@ const DISK_FILES: [(&str, u32); 20] = [
 ];
 /// ディスクの中の空のディレクトリ (Linux の holders と slaves: 上にのせたもの、下にあるもの)
 const DISK_DIRS: [&str; 2] = ["holders", "slaves"];
-/// 根のディスクの queue/ のファイルと mode (Linux の queue_attrs と blk_mq_queue_attrs で virtio-blk に見えるもの。
-/// io_timeout は timeout のある装置 (NVMe、SCSI) だけ。iosched は mq-deadline のつまみのディレクトリ)。中身は
-/// queue_file。NVMe と SD は QUEUE_BASIC だけ (Linux とまだくらべていない)。書けるものに書くのは、まだ (EOPNOTSUPP)
-const QUEUE_FILES: [(&str, u32); 49] = [
+/// 根のディスクの queue/ のファイルと mode (Linux の queue_attrs と blk_mq_queue_attrs: blk-mq のディスクはみな同じ。
+/// io_timeout は timeout のある装置 (NVMe と SD。virtio-blk にはない) だけ。iosched はエレベータのつまみの
+/// ディレクトリで、none のときはない)。中身は queue_file、書けるものは blkqueue.rs
+const QUEUE_FILES: [(&str, u32); 50] = [
     ("add_random", 0o644),
     ("async_depth", 0o644),
     ("atomic_write_boundary_bytes", 0o444),
@@ -97,6 +97,7 @@ const QUEUE_FILES: [(&str, u32); 49] = [
     ("hw_sector_size", 0o444),
     ("io_poll", 0o644),
     ("io_poll_delay", 0o644),
+    ("io_timeout", 0o644),
     ("iosched", 0),
     ("iostats", 0o644),
     ("iostats_passthrough", 0o644),
@@ -130,40 +131,30 @@ const QUEUE_FILES: [(&str, u32); 49] = [
     ("zone_write_granularity", 0o444),
     ("zoned", 0o444),
 ];
-const QUEUE_BASIC: [&str; 4] = ["hw_sector_size", "logical_block_size", "physical_block_size", "rotational"];
 
-/// queue/ にそのファイルがあるか (virtio-blk はみな、ほかは QUEUE_BASIC)
+/// queue/ にそのファイルがあるか (io_timeout は timeout のある装置だけ: Linux の queue_attr_visible)
 fn queue_has(name: &str) -> bool {
-    crate::block::virtio_index().is_some() || QUEUE_BASIC.contains(&name)
+    name != "io_timeout" || crate::block::queue_hw(0).timeout_ms.is_some()
 }
 
-/// 根のディスクの queue/ のファイルの中身 (Linux の queue_*_show。形は block::limits、要求の数は Linux の
-/// blk_mq_init_sched: 2 * min(タグの数, 128)。max_hw_sectors は virtio-blk の UINT_MAX、max_sectors は
-/// BLK_DEF_MAX_SECTORS_CAP (4 MiB) まで)
+/// 根のディスクの queue/ のファイルの中身 (Linux の queue_*_show)。書けるつまみと、それで変わるもの (要求の数、先読み、
+/// max_sectors_kb など) は blkqueue.rs、ほかの形は block::limits
 fn queue_file(name: &str) -> String {
+    if let Some(v) = crate::blkqueue::show(1, &crate::block::queue_hw(0), name) {
+        return v;
+    }
     let l = crate::block::limits(&crate::block::root_disk());
-    let nr = 2 * l.depth.min(128);
-    let max_hw_kb = u32::MAX / 2;
     match name {
-        "async_depth" | "nr_requests" => format!("{}\n", nr),
-        "discard_granularity" => format!("{}\n", l.discard_gran),
-        "discard_max_bytes" | "discard_max_hw_bytes" => format!("{}\n", l.discard_max as u64 * 512),
-        "dma_alignment" => format!("{}\n", l.logical - 1),
+        "dma_alignment" => format!("{}\n", l.dma_align),
         "hw_sector_size" | "logical_block_size" => format!("{}\n", l.logical),
-        "io_poll_delay" => "-1\n".into(),
-        "iostats" | "rq_affinity" => "1\n".into(),
         "max_discard_segments" => format!("{}\n", l.discard_segs.max(1)),
-        "max_hw_sectors_kb" => format!("{}\n", max_hw_kb),
-        "max_sectors_kb" => format!("{}\n", max_hw_kb.min(4096)),
+        "max_integrity_segments" => format!("{}\n", l.integrity_segs),
         "max_segment_size" => format!("{}\n", u32::MAX),
         "max_segments" => format!("{}\n", l.segments),
         "minimum_io_size" => format!("{}\n", l.io_min),
         "optimal_io_size" => format!("{}\n", l.io_opt),
         "physical_block_size" => format!("{}\n", l.physical),
-        "read_ahead_kb" => format!("{}\n", if crate::block::rotational() { 8192 } else { 128 }),
-        "rotational" => format!("{}\n", crate::block::rotational() as u8),
-        "scheduler" => "none [mq-deadline] kyber \n".into(),
-        "write_cache" => if crate::block::write_cache() { "write back\n" } else { "write through\n" }.into(),
+        "virt_boundary_mask" => format!("{}\n", l.virt_boundary),
         "write_zeroes_max_bytes" => format!("{}\n", l.zeroes_max as u64 * 512),
         "zoned" => "none\n".into(),
         _ => "0\n".into(),
@@ -312,7 +303,7 @@ enum Node {
     NetLink(u8, u8),
     Queue,
     QueueFile(u8),
-    /// queue/iosched (mq-deadline) とそのファイル (sysscsi::IOSCHED_FILES)
+    /// queue/iosched (いまのエレベーターのもの) とそのファイル (blkqueue::IOSCHED の番号)
     Iosched,
     IoschedFile(u8),
     /// 区画 (番号)
@@ -937,10 +928,7 @@ fn bdi_file(d: u8, f: u8) -> String {
         "max_bytes" => format!("{}\n", crate::kalloc::nfree() * 20 / 100 * crate::memlayout::PGSIZE),
         "max_ratio" => "100\n".into(),
         "max_ratio_fine" => "1000000\n".into(),
-        "read_ahead_kb" => match crate::block::gendisk(d) {
-            Some(g) if d != 0 => format!("{}\n", g.ra_kb),
-            _ => format!("{}\n", if crate::block::rotational() { 8192 } else { 128 }),
-        },
+        "read_ahead_kb" => crate::blkqueue::bdi_ra_show(crate::blkqueue::key(d), &crate::block::queue_hw(d)),
         "uevent" => String::new(),
         _ => "0\n".into(),
     }
@@ -1719,7 +1707,7 @@ impl SysInode {
             }
             Node::NvmeDiagFile(w, f) => format!("{}\n", nvme_diag(w, f).load(core::sync::atomic::Ordering::Relaxed)),
             Node::QueueFile(i) => queue_file(QUEUE_FILES[i as usize].0),
-            Node::IoschedFile(i) => format!("{}\n", crate::sysscsi::IOSCHED_FILES[i as usize].1),
+            Node::IoschedFile(f) => crate::blkqueue::iosched_show(1, &crate::block::queue_hw(0), f as usize)?,
             Node::PartFile(n, i) => {
                 let p = part(n).ok_or(-ENOENT)?;
                 match PART_FILES[i as usize] {
@@ -1995,8 +1983,11 @@ impl Inode for SysInode {
             // uevent に書くと Linux はその装置のできごとをもう一度出す (udev の trigger)。aios には udev がないので受けとるだけ
             Node::VPlatFile(_, 2) | Node::PlatUevent | Node::ChrUevent(_) | Node::VirtioFile(_, 4) => Ok(b.len()),
             Node::DiskFile(19) | Node::PartFile(_, 9) | Node::NetFile(_, 7) | Node::InpFile(_, 5) | Node::InpSubFile(_, 2, 1) => Ok(b.len()),
-            // bdi の uevent は受けとるだけ。上限と先読みを変えるのは、まだ
+            // bdi の uevent は受けとるだけ。先読みは queue/read_ahead_kb と同じもの (blkqueue.rs)。書き出しの上限を変えるのは、まだ
             Node::BdiFile(_, f) if BDI_FILES[f as usize].0 == "uevent" => Ok(b.len()),
+            Node::BdiFile(d, f) if BDI_FILES[f as usize].0 == "read_ahead_kb" => {
+                crate::blkqueue::bdi_ra_store(crate::blkqueue::key(d), &crate::block::queue_hw(d), b)
+            }
             Node::BdiFile(..) => Err(-EOPNOTSUPP),
             // Linux の inhibited_store: kstrtobool (はじめの文字で決まる)
             Node::InpFile(n, 0) => {
@@ -2021,9 +2012,11 @@ impl Inode for SysInode {
             Node::Misc(m) => crate::sysmisc::write(m, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
-            // queue/ のつまみと mq-deadline のつまみを変えるのは、まだ
-            Node::QueueFile(i) if QUEUE_FILES[i as usize].1 & 0o200 != 0 => Err(-EOPNOTSUPP),
-            Node::IoschedFile(_) => Err(-EOPNOTSUPP),
+            // queue/ のつまみと、エレベーターのつまみ (blkqueue.rs)
+            Node::QueueFile(i) if QUEUE_FILES[i as usize].1 & 0o200 != 0 => {
+                crate::blkqueue::store(1, &crate::block::queue_hw(0), QUEUE_FILES[i as usize].0, b).unwrap_or(Err(-EOPNOTSUPP))
+            }
+            Node::IoschedFile(f) => crate::blkqueue::iosched_store(1, &crate::block::queue_hw(0), f as usize, b),
             // virtio-blk の書きこみのキャッシュ (Linux の cache_type_store: sysfs_match_string。書けるのは
             // CONFIG_WCE のとき: mode が 0444 なら root でも EACCES)
             Node::DiskFile(1) => {
@@ -2031,6 +2024,7 @@ impl Inode for SysInode {
                 let s = s.strip_suffix('\n').unwrap_or(s);
                 let on = ["write through", "write back"].iter().position(|&t| t == s).ok_or(-EINVAL)?;
                 crate::virtio_blk::set_writeback(on == 1)?;
+                crate::blkqueue::commit(1, &crate::block::queue_hw(0));
                 Ok(b.len())
             }
             Node::PciRootFile(0) | Node::PciHostFile(2) | Node::PciBusFile(_, 3) => Ok(b.len()),
@@ -2432,9 +2426,19 @@ impl Inode for SysInode {
                     Node::Part(p.num as u16)
                 }
             },
-            Node::Queue if name == "iosched" && queue_has(name) => Node::Iosched,
+            Node::Queue if name == "iosched" => {
+                if crate::blkqueue::iosched_files(1, &crate::block::queue_hw(0)).is_empty() {
+                    return Err(-ENOENT);
+                }
+                Node::Iosched
+            }
             Node::Queue => Node::QueueFile(QUEUE_FILES.iter().position(|f| f.0 == name && f.1 != 0 && queue_has(name)).ok_or(-ENOENT)? as u8),
-            Node::Iosched => Node::IoschedFile(crate::sysscsi::IOSCHED_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
+            Node::Iosched => {
+                if !crate::blkqueue::iosched_files(1, &crate::block::queue_hw(0)).contains(&name) {
+                    return Err(-ENOENT);
+                }
+                Node::IoschedFile(crate::blkqueue::IOSCHED.iter().position(|&f| f == name).ok_or(-ENOENT)? as u8)
+            }
             Node::Part(n) if name == "subsystem" => Node::PartSubsys(n),
             Node::Part(n) => Node::PartFile(n, pos(&PART_FILES)?),
             Node::Class if name == "net" => Node::ClassNet,
@@ -2723,13 +2727,14 @@ impl Inode for SysInode {
                 }
             }
             Node::Queue => {
-                for (i, f) in QUEUE_FILES.iter().enumerate().filter(|(_, f)| queue_has(f.0)) {
+                let elv = !crate::blkqueue::iosched_files(1, &crate::block::queue_hw(0)).is_empty();
+                for (i, f) in QUEUE_FILES.iter().enumerate().filter(|(_, f)| queue_has(f.0) && (f.1 != 0 || elv)) {
                     add(f.0.into(), if f.1 == 0 { Node::Iosched } else { Node::QueueFile(i as u8) });
                 }
             }
             Node::Iosched => {
-                for (i, f) in crate::sysscsi::IOSCHED_FILES.iter().enumerate() {
-                    add(f.0.into(), Node::IoschedFile(i as u8));
+                for &f in crate::blkqueue::iosched_files(1, &crate::block::queue_hw(0)) {
+                    add(f.into(), Node::IoschedFile(crate::blkqueue::IOSCHED.iter().position(|&x| x == f).unwrap_or(0) as u8));
                 }
             }
             Node::Part(n) => {
