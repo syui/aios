@@ -127,7 +127,7 @@ test/fchroot.c は root で Linux と 8 行同じ。
 
 ext4 の FITRIM (Linux の ext4_trim_fs): ファイルシステムのどのファイルの口からでも、struct fstrim_range の
 start から len バイトのうち、空いていて minlen バイト以上つづくところをディスクで捨てる (block::discard_root。
-virtio-blk の DISCARD)。CAP_SYS_ADMIN がなければ EPERM、捨てられないディスクは EOPNOTSUPP、len がブロックより
+virtio-blk の DISCARD、NVMe の Dataset Management の deallocate)。CAP_SYS_ADMIN がなければ EPERM、捨てられないディスクは EOPNOTSUPP、len がブロックより
 小さい、start が終わりをこえる、minlen がグループより大きければ EINVAL (len は書き戻さない)。minlen は捨てる単位
 (discard_granularity) より小さくしない。len に捨てたバイト数を返す。放したことがまだコミットされていないブロックは
 使っているものとみる (Linux の buddy と同じ)。空きをみな見たグループは覚えておき、そこで放したことがコミットされる

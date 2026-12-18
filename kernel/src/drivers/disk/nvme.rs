@@ -14,6 +14,10 @@
 //
 //   キャッシュ 書き込みのキャッシュ (VWC) があれば、flush で Flush のコマンドを出す (Linux の REQ_PREFLUSH:
 //              ジャーナルの順 (jbd2.rs) と fsync のおわり (extfs.rs))
+//   捨てる     ONCS が Dataset Management を言えば deallocate (範囲は 1 つ。上限は DMRSL、なければ 32 ビットの LBA 数)、
+//              Write Zeroes を言えば BLKZEROOUT で Write Zeroes (上限は WZSL、なければ MDTS。どちらも 65536 LBA まで)。
+//              捨てるかたまり (discard_granularity) は NPDG と NPDA (NVM の Identify の NPDGL と NPDAL)。Linux の
+//              nvme_id_table の quirk (DISABLE_WRITE_ZEROES と DEALLOCATE_ZEROES) も同じ表で
 //
 // まだ: MSI (MSI-X でないもの)、いくつものキュー、FUA、2 つめの namespace と装置、/dev/nvme0 (管理の口)
 use crate::cell::Bkl;
@@ -56,6 +60,50 @@ const FEAT_NUM_QUEUES: u32 = 0x07;
 const IO_FLUSH: u8 = 0x00;
 const IO_WRITE: u8 = 0x01;
 const IO_READ: u8 = 0x02;
+const IO_WRITE_ZEROES: u8 = 0x08;
+const IO_DSM: u8 = 0x09;
+/// Dataset Management の deallocate (cdw11 の AD)
+const DSM_AD: u32 = 1 << 2;
+/// Identify の ONCS: Dataset Management と Write Zeroes がある
+const ONCS_DSM: u16 = 1 << 2;
+const ONCS_WRITE_ZEROES: u16 = 1 << 3;
+/// Linux の NVME_DSM_MAX_RANGES (DMRL のない装置の範囲の数の上限)
+const DSM_MAX_RANGES: u32 = 256;
+const EINVAL: i64 = 22;
+const EOPNOTSUPP: i64 = 95;
+
+// 装置ごとのくせ (Linux の nvme_id_table の NVME_QUIRK_*)
+/// 名前の ID がでたらめ (BOGUS_NID)
+const Q_BOGUS_NID: u8 = 1;
+/// 0 にするのは deallocate で (DEALLOCATE_ZEROES: deallocate したところは 0 と読める)
+const Q_DEALLOCATE_ZEROES: u8 = 2;
+/// Write Zeroes を使わない (DISABLE_WRITE_ZEROES: おそいか、こわれている)
+const Q_NO_WRITE_ZEROES: u8 = 4;
+/// (PCI の vendor, device, くせ): Linux 7.4-rc7 の nvme_id_table のうち、aios が見るくせのあるもの
+const QUIRKS: [(u16, u16, u8); 22] = [
+    (0x1b36, 0x0010, Q_BOGUS_NID), // QEMU
+    (0x8086, 0x0953, Q_DEALLOCATE_ZEROES), // Intel 750/P3500/P3600/P3700
+    (0x8086, 0x0a53, Q_DEALLOCATE_ZEROES), // Intel P3520
+    (0x8086, 0xf1a5, Q_NO_WRITE_ZEROES), // Intel 600P/P3100
+    (0x8086, 0x5845, Q_NO_WRITE_ZEROES), // QEMU (古い Intel の番号)
+    (0x144d, 0xa822, Q_NO_WRITE_ZEROES), // Samsung PM1725a
+    (0x1987, 0x5019, Q_NO_WRITE_ZEROES), // Phison E19
+    (0x1987, 0x5021, Q_NO_WRITE_ZEROES), // Phison E21
+    (0x1c5c, 0x1504, Q_NO_WRITE_ZEROES), // SK Hynix PC400
+    (0x1c5c, 0x1d59, Q_NO_WRITE_ZEROES), // SK Hynix BC901
+    (0x15b7, 0x2001, Q_NO_WRITE_ZEROES), // Sandisk Skyhawk
+    (0x1d97, 0x2263, Q_NO_WRITE_ZEROES), // SPCC / Lexar NM610
+    (0x144d, 0xa80b, Q_NO_WRITE_ZEROES), // Samsung PM9B1 256G と 512G
+    (0x144d, 0xa809, Q_NO_WRITE_ZEROES), // Samsung MZALQ256HBJD 256G
+    (0x1cc4, 0x6303, Q_NO_WRITE_ZEROES), // UMIS RPJTJ512MGE1QDY 512G
+    (0x1cc4, 0x6302, Q_NO_WRITE_ZEROES), // UMIS RPJTJ256MGE1QDY 256G
+    (0x2646, 0x5018, Q_NO_WRITE_ZEROES), // KINGSTON OM8SFP4xxxxP OS21012
+    (0x2646, 0x5016, Q_NO_WRITE_ZEROES), // KINGSTON OM3PGP4xxxxP OS21011
+    (0x2646, 0x501a, Q_NO_WRITE_ZEROES), // KINGSTON OM8PGP4xxxxP OS21005
+    (0x2646, 0x501b, Q_NO_WRITE_ZEROES), // KINGSTON OM8PGP4xxxxQ OS21005
+    (0x2646, 0x501e, Q_NO_WRITE_ZEROES), // KINGSTON OM3PGP4xxxxQ OS21011
+    (0x2646, 0x502f, Q_NO_WRITE_ZEROES), // KINGSTON OM3SGP4xxxxK
+];
 
 const ADMIN_DEPTH: u16 = 32;
 const IO_DEPTH: u16 = 64;
@@ -195,6 +243,8 @@ pub struct Ident {
     pub tags: u32,
     /// SGL で中身を渡せる (Identify の SGLS の 1:0。Linux の nvme_ctrl_sgl_supported: なければ virt_boundary はページ)
     pub sgl: bool,
+    /// Identify の ONCS (使えるコマンド: Dataset Management、Write Zeroes など)
+    pub oncs: u16,
 }
 
 /// コマンドのしくじりの数 (Linux の ns->errors と ctrl->errors: /sys の diag/command_error_count。書きかえられる)
@@ -213,6 +263,20 @@ struct Nvme {
     max_pages: usize,
     /// PRP の表のページ
     prp: *mut u64,
+    /// Dataset Management の範囲のページ (はじめの 16 バイトだけ使い、のこりはいつも 0: Linux も、範囲の数を見ずに
+    /// 256 こぶん読む装置のために 4 KiB をとる)
+    dsm: *mut u8,
+    /// 捨てる 1 つのコマンドの上限 (セクタ。0 は捨てられない: Linux の max_hw_discard_sectors)、捨てるかたまり (バイト:
+    /// discard_granularity)、範囲の数の上限 (max_discard_segments)
+    discard_max: u32,
+    discard_gran: u32,
+    discard_segs: u32,
+    /// 0 にする 1 つのコマンドの上限 (セクタ。0 はできない: Linux の max_write_zeroes_sectors)。dealloc_zeroes なら
+    /// Write Zeroes でなく deallocate で 0 にする。deac は Write Zeroes の DEAC で 0 にしたところを放してよい装置 (DLFEAT:
+    /// Linux の NVME_NS_DEAC。aios の BLKZEROOUT は放さない)
+    zeroes_max: u32,
+    dealloc_zeroes: bool,
+    deac: bool,
     /// 前の flush のあとに書いたか (書いていなければ flush は何もしない)
     unflushed: bool,
     irq: Option<u32>,
@@ -284,9 +348,9 @@ pub fn init() -> bool {
         Some(v) => (Some(v[1]), 1),
         None => (crate::pci::intx(i), 0),
     };
-    // QEMU の NVMe は名前の ID がでたらめ (Linux の nvme_id_table の NVME_QUIRK_BOGUS_NID)
-    let bogus_nid = crate::pci::devs().get(i).is_some_and(|d| (d.vendor, d.device) == (0x1b36, 0x0010));
-    match start(regs, irq, iv, i, bogus_nid) {
+    // 装置のくせ (Linux の nvme_id_table。QEMU の NVMe は名前の ID がでたらめ: NVME_QUIRK_BOGUS_NID)
+    let quirks = crate::pci::devs().get(i).map_or(0, |d| QUIRKS.iter().filter(|q| (q.0, q.1) == (d.vendor, d.device)).fold(0, |a, q| a | q.2));
+    match start(regs, irq, iv, i, quirks) {
         Some(n) => {
             println!(
                 "nvme: {} MiB, {}-byte blocks, {} KiB a command, version {:x}",
@@ -316,7 +380,8 @@ pub fn init() -> bool {
 
 /// 装置を起こし (Linux の nvme_pci_configure_admin_queue と nvme_init_ctrl_finish、nvme_create_io_queues)、namespace を見る
 /// irq があれば I/O の完了キューに割り込みを入れる (iv は MSI-X の口の番号)
-fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) -> Option<Nvme> {
+fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Option<Nvme> {
+    let bogus_nid = quirks & Q_BOGUS_NID != 0;
     let cap = r64(regs + CAP);
     let mqes = (cap & 0xffff) as u16;
     let to_ms = ((cap >> 24) & 0xff).max(1) * 500;
@@ -388,8 +453,15 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) ->
         vwc: page(525) & 1 != 0,
         tags: (mqes as u32 + 1).min(1024) - 1,
         sgl: le32(536) & 3 != 0,
+        oncs: le16(520),
     };
     let max_pages = if mdts == 0 || mdts >= 10 { PRP_PER_PAGE } else { (1usize << mdts).min(PRP_PER_PAGE) };
+    // NVM のコマンドの controller の上限 (CNS 6、CSI 0: 1.2 から。Linux の nvme_init_non_mdts_limits): DMRL (範囲の数)、
+    // DMRSL (1 つの範囲の LBA の数)、WZSL (Write Zeroes の大きさ: 2^n の最小のページ)。知らない装置はしくじるので 0 のまま
+    let (mut dmrl, mut dmrsl, mut wzsl) = (0u8, 0u32, 0u8);
+    if vs >= 0x10200 && id(&mut aq, 0, 6).is_some() {
+        (wzsl, dmrl, dmrsl) = (page(1), page(3), le32(4));
+    }
     // 使える namespace のはじめ (CNS 2: 番号の並び)
     id(&mut aq, 0, 2)?;
     let nsid = le32(0);
@@ -429,6 +501,13 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) ->
     let flbas = (page(26) & 0xf) as usize;
     let lbaf = le32(128 + 4 * flbas);
     let lba_shift = (lbaf >> 16) & 0xff;
+    // 捨てるかたまりと、0 にしたところを放せるか (NSFEAT の OPTPERF、NPDG と NPDA (0 から数える)、DLFEAT)
+    let (nsfeat, dlfeat, npdg, npda) = (page(24), page(33), le16(68) as u32 + 1, le16(70) as u32 + 1);
+    // NVM のコマンドの namespace (CNS 5、CSI 0: 1.2 から): NPDGL と NPDAL (大きなかたまり)。しくじれば 0 のまま
+    let (mut npdgl, mut npdal) = (0u32, 0u32);
+    if vs >= 0x10200 && id(&mut aq, nsid, 5).is_some() {
+        (npdgl, npdal) = (le32(268), le32(284));
+    }
     crate::kalloc::free(buf);
     if !(9..=12).contains(&lba_shift) || lbaf & 0xffff != 0 {
         println!("nvme: namespace {} has {}-byte blocks with {} bytes of metadata", nsid, 1u64 << lba_shift, lbaf & 0xffff);
@@ -450,6 +529,39 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) ->
         return None;
     }
     let prp = crate::kalloc::alloc()? as *mut u64;
+    let dsm = crate::kalloc::alloc()?;
+    unsafe { core::ptr::write_bytes(dsm, 0, PAGE) };
+    // 捨てる上限と、かたまり (Linux の nvme_update_disk_info)。LBA は 512 バイトの spl セクタ
+    let (bs, spl) = (1u32 << lba_shift, 1u64 << (lba_shift - 9));
+    let dsm_ok = ident.oncs & ONCS_DSM != 0;
+    let discard_max = match dmrsl as u64 {
+        n if n != 0 && n <= u32::MAX as u64 / spl => (n * spl) as u32,
+        _ if dsm_ok => u32::MAX,
+        _ => 0,
+    };
+    let optperf = (nsfeat >> 4) & if vs >= 0x20100 { 3 } else { 1 };
+    let g = match optperf {
+        _ if optperf & 2 != 0 && npdgl != 0 => npdgl,
+        _ if optperf & 1 != 0 => npdg,
+        _ => 1,
+    };
+    let a = match optperf {
+        _ if optperf & 2 != 0 && npdal != 0 => npdal,
+        0 => 1,
+        _ => npda,
+    };
+    let discard_gran = if discard_max == 0 { 0 } else { g.max(a).checked_mul(bs).unwrap_or(bs) };
+    // 0 にする上限 (Linux の nvme_init_non_mdts_limits と nvme_max_write_zeroes_sectors: ふだんは 1 つのコマンドの
+    // 大きさ、WZSL があればそれ、LBA の数は 16 ビットまで。DEALLOCATE_ZEROES の装置は deallocate で、上限なし)
+    let dealloc_zeroes = quirks & Q_DEALLOCATE_ZEROES != 0 && dsm_ok;
+    let zeroes_max = if dealloc_zeroes {
+        u32::MAX
+    } else if ident.oncs & ONCS_WRITE_ZEROES != 0 && quirks & Q_NO_WRITE_ZEROES == 0 {
+        let hw = if wzsl != 0 { 1u64 << (wzsl as u32 + 3).min(32) } else { (max_pages * PAGE / SECTOR) as u64 };
+        hw.min(65536 * spl).min(u32::MAX as u64) as u32
+    } else {
+        0
+    };
     Some(Nvme {
         ident,
         io,
@@ -458,6 +570,13 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) ->
         lba_shift,
         max_pages,
         prp,
+        dsm,
+        discard_max,
+        discard_gran,
+        discard_segs: if dmrl != 0 { dmrl as u32 } else { DSM_MAX_RANGES },
+        zeroes_max,
+        dealloc_zeroes,
+        deac: dlfeat & 7 == 1 && dlfeat & 8 != 0,
         unflushed: false,
         irq,
         busy: false,
@@ -472,8 +591,8 @@ pub fn ident() -> Option<&'static Ident> {
 }
 
 /// ディスクの形 (Linux の nvme_set_ctrl_limits と nvme_update_disk_info): LBA の大きさ、1 つのコマンドのかたまりの数
-/// (Linux の nvme_max_drv_segments: 1 つのコマンドのページ + 1、NVME_MAX_SEGS (256) まで) とタグの数。捨てる (DSM) と
-/// 0 にする (Write Zeroes) はまだ出さないので 0
+/// (Linux の nvme_max_drv_segments: 1 つのコマンドのページ + 1、NVME_MAX_SEGS (256) まで)、タグの数と、捨てる (DSM) と
+/// 0 にする (Write Zeroes) の上限 (start で Identify から)
 pub fn limits() -> Option<crate::block::Limits> {
     let d = NVME.get().as_ref()?;
     let mut l = crate::block::Limits::of(1 << d.lba_shift);
@@ -482,6 +601,8 @@ pub fn limits() -> Option<crate::block::Limits> {
     l.dma_align = 3;
     l.integrity_segs = 1;
     l.virt_boundary = if d.ident.sgl { 0 } else { PAGE as u32 - 1 };
+    (l.discard_max, l.discard_gran, l.discard_segs, l.zeroes_max) = (d.discard_max, d.discard_gran, d.discard_segs, d.zeroes_max);
+    l.zeroes_unmap = if d.deac { d.zeroes_max } else { 0 };
     Some(l)
 }
 
@@ -731,6 +852,70 @@ pub fn flush(sleep: bool) -> Result<(), i64> {
         println!("nvme: flush failed (status {:#x})", st);
         -EIO
     })
+}
+
+/// sector から count セクタを捨てる (Dataset Management の deallocate: Linux の nvme_setup_discard) か、0 にする (zero:
+/// Write Zeroes で、DEAC はつけない: Linux の BLKZEROOUT の REQ_NOUNMAP。DEALLOCATE_ZEROES の装置は deallocate で)。
+/// 1 つのコマンドに 1 つの範囲で、max セクタずつ (block.rs が queue/ の discard_max_bytes も入れて渡す。0 なら装置の
+/// 上限) に分け、分けるところは gran セクタ (discard_granularity) にそろえる。範囲は LBA にそろって namespace の中で
+/// なければ EINVAL。できなければ EOPNOTSUPP、書いてよいディスクでなければ EROFS。sleep なら眠って待つ (ext4 の FITRIM は
+/// 眠らない: 眠るとそのあいだにほかが空きを使いはじめる)
+pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: bool) -> Result<(), i64> {
+    let Some(d) = NVME.get().as_mut() else { return Err(-EIO) };
+    let hw = if zero { d.zeroes_max } else { d.discard_max } as u64;
+    if hw == 0 {
+        return Err(-EOPNOTSUPP);
+    }
+    if !WRITABLE.load(core::sync::atomic::Ordering::Relaxed) {
+        return Err(-EROFS);
+    }
+    let spl = 1u64 << (d.lba_shift - 9);
+    if sector % spl != 0 || count % spl != 0 || sector.checked_add(count).is_none_or(|e| e > d.sectors) {
+        return Err(-EINVAL);
+    }
+    // 1 つのコマンドのセクタ数 (LBA の倍数に切りさげる。DSM の範囲の LBA の数は 32 ビット)
+    let max = if max == 0 { hw } else { max.min(hw) } / spl * spl;
+    let gran = gran.max(spl) / spl * spl;
+    if max == 0 {
+        return Err(-EOPNOTSUPP);
+    }
+    let dsm = !zero || d.dealloc_zeroes;
+    let (mut s, end) = (sector, sector + count);
+    while s < end {
+        let mut n = (end - s).min(max);
+        // 途中で切るなら、切れ目を捨てるかたまりの境に (切りさげて 0 にならなければ)
+        if s + n < end && n > (s + n) % gran {
+            n -= (s + n) % gran;
+        }
+        let t0 = crate::timer::uptime_ns();
+        // ほかの人のコマンドが出ている: 空くまで待つ (範囲のページと PRP の表は、出しているあいだ使っている)
+        while d.busy {
+            if sleep {
+                crate::proc::sleep_nointr(chan());
+            } else if !complete(d) {
+                core::hint::spin_loop();
+            }
+        }
+        let (slba, nlb) = (s / spl, n / spl);
+        let c = if dsm {
+            // 範囲: cattr (0)、LBA の数 (1 から数える)、はじめの LBA (struct nvme_dsm_range)
+            unsafe {
+                write_volatile(d.dsm as *mut u32, 0);
+                write_volatile(d.dsm.add(4) as *mut u32, nlb as u32);
+                write_volatile(d.dsm.add(8) as *mut u64, slba);
+            }
+            Cmd { cdw0: IO_DSM as u32, nsid: d.nsid, prp1: v2p(d.dsm as usize) as u64, cdw10: 0, cdw11: DSM_AD, ..Default::default() }
+        } else {
+            Cmd { cdw0: IO_WRITE_ZEROES as u32, nsid: d.nsid, cdw10: slba as u32, cdw11: (slba >> 32) as u32, cdw12: (nlb - 1) as u32 & 0xffff, ..Default::default() }
+        };
+        d.unflushed = true;
+        exec(d, c, t0, sleep).map_err(|st| {
+            println!("nvme: {} of sector {} + {} failed (status {:#x})", if dsm { "deallocate" } else { "write zeroes" }, s, n, st);
+            -EIO
+        })?;
+        s += n;
+    }
+    Ok(())
 }
 
 pub fn read(sector: u64, buf: &mut [u8]) -> Result<(), i64> {

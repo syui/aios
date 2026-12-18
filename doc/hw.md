@@ -304,10 +304,14 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   write back で、root は write through を書いてキャッシュを止められる (Linux の cache_type_store)
 - ディスクの形: virtio-blk は Linux と同じく GEOMETRY、BLK_SIZE、TOPOLOGY、DISCARD、WRITE_ZEROES も話しあい、設定から
   形を読む (block.rs の Limits)。ioctl の BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKIOOPT、BLKALIGNOFF、BLKBSZGET、
-  BLKRAGET、HDIO_GETGEO (virtio-blk は GEOMETRY、NVMe は 64 と 32、SD は 4 と 16) と、捨てる BLKDISCARD (T_DISCARD)、
-  0 にする BLKZEROOUT (T_WRITE_ZEROES、できなければ 0 を書く)。使っている区画 (マウント、根、スワップ) にかかれば
-  EBUSY (Linux はキャッシュのページを捨てられるかで決める: doc/better.json の blkdiscard-busy)。ext4 の fstrim (FITRIM) も
-  DISCARD で捨てる (doc/fs.md の「fstrim」)。たしかめは test/blkdev.c と test/fstrim.c (ldiff --root)
+  BLKRAGET、HDIO_GETGEO (virtio-blk は GEOMETRY、NVMe は 64 と 32、SD は 4 と 16) と、捨てる BLKDISCARD (T_DISCARD、
+  NVMe は Dataset Management の deallocate)、0 にする BLKZEROOUT (T_WRITE_ZEROES、NVMe は Write Zeroes、できなければ
+  0 を書く)。使っている区画 (マウント、根、スワップ) にかかれば EBUSY (Linux はキャッシュのページを捨てられるかで
+  決める: doc/better.json の blkdiscard-busy)。ext4 の fstrim (FITRIM) も DISCARD と deallocate で捨てる (doc/fs.md の
+  「fstrim」)。NVMe の上限と捨てるかたまりは Linux の nvme_update_disk_info と同じ決めかた (ONCS、DMRL、DMRSL、WZSL、
+  NPDG と NPDA、DLFEAT と、quirk の表)。たしかめは test/blkdev.c、test/fstrim.c と test/blkzero.c (ldiff --root。
+  blkzero は模様を書いて 0 にし、捨てて、読みもどす。QEMU は既定で捨てるのを聞きながすので AIOS_DISK_OPTS=discard=unmap、
+  Linux の NVMe のディスクにも discard=unmap)
 - queue/ のつまみ (kernel/src/blkqueue.rs): virtio-blk、NVMe、SD と USB のストレージ (sdX) の queue/ は Linux と同じ
   ファイル (io_timeout は NVMe、SD と SCSI だけ) と iosched/ で、つまみに書ける。read_ahead_kb (bdi の read_ahead_kb と
   BLKRAGET、BLKRASET と同じもの)、nomerges、rq_affinity、add_random、iostats、rotational、stable_writes、write_cache、
@@ -316,8 +320,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   max3 に、scheduler をつけかえると要求の数とつまみが既定に)。aios で効くのは write_cache (write through なら flush
   しない)、iostats (0 なら /proc/diskstats を数えない)、discard_max_bytes (BLKDISCARD と fstrim の上限) と rotational。
   ほかは覚えて見せるだけ (要求はいちどに 1 つで、先読みとエレベーターはない)。nr_requests のもとのタグの数は Linux と
-  同じ数 (virtio-blk は輪の上限、NVMe は min(MQES + 1, 1024) - 1、SD は 64)。NVMe の discard と write zeroes (DSM と
-  Write Zeroes のコマンド) と atomic write はまだないので、その上限は 0。たしかめは test/blkqueue.c (ldiff --root。
+  同じ数 (virtio-blk は輪の上限、NVMe は min(MQES + 1, 1024) - 1、SD は 64)。NVMe の atomic write (AWUPF と NAWUPF)
+  はまだないので、その上限は 0。たしかめは test/blkqueue.c (ldiff --root。
   NVMe は AIOS_DISK_BUS=nvme と、Linux に LINUX_QEMU_ARGS で NVMe のディスクを足して blkqueue nvme0n1)
 - ネット: virtio-net (kernel/src/drivers/net/virtio_net.rs) は Linux と同じく MRG_RXBUF (受けたものが何個のバッファにまたがるか)、
   STATUS、CTRL_VQ と CTRL_RX、CTRL_VLAN、CTRL_MAC_ADDR、CTRL_GUEST_OFFLOADS、GUEST_ANNOUNCE も話しあう。はじめに

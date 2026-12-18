@@ -49,6 +49,8 @@ pub struct Limits {
     /// max_integrity_segments (NVMe の PCIe は 1) と virt_boundary_mask (SGL のない NVMe はページ - 1)
     pub integrity_segs: u32,
     pub virt_boundary: u32,
+    /// 0 にするときに放してよいセクタ数の上限 (max_hw_wzeroes_unmap_sectors: NVMe の DEAC)
+    pub zeroes_unmap: u32,
 }
 
 impl Limits {
@@ -69,6 +71,7 @@ impl Limits {
             dma_align: logical - 1,
             integrity_segs: 0,
             virt_boundary: 0,
+            zeroes_unmap: 0,
         }
     }
 }
@@ -690,7 +693,7 @@ pub fn queue_hw(disk: u8) -> crate::blkqueue::Hw {
         io_opt: l.io_opt,
         discard_gran: l.discard_gran,
         discard_max: l.discard_max,
-        wzeroes_unmap: 0,
+        wzeroes_unmap: l.zeroes_unmap,
         depth: l.depth,
         // Linux の NVME_IO_TIMEOUT と、mmc の blk_queue_rq_timeout (60 秒)
         timeout_ms: match d {
@@ -937,9 +940,9 @@ fn part_busy(p: &Part) -> bool {
 
 /// 区画 p の sector から count セクタを捨てるか (zero) 0 にする (BLKDISCARD と BLKZEROOUT のなかみ)。使っている区画
 /// (自分も、重なるほかの区画も) にかかれば EBUSY。aios はページのキャッシュでなく使っているかで決める (Linux の
-/// truncate_bdev_range は、つかめなければキャッシュのページを捨てられるときだけ進む)。捨てるのは virtio-blk だけ
-/// (ほかは EOPNOTSUPP)。0 にするのは WRITE_ZEROES か、なければ 0 を書く (Linux の blkdev_issue_zeroout の
-/// blkdev_issue_zero_pages)
+/// truncate_bdev_range は、つかめなければキャッシュのページを捨てられるときだけ進む)。捨てるのは virtio-blk と NVMe
+/// (ほかは EOPNOTSUPP)。0 にするのは WRITE_ZEROES (NVMe は Write Zeroes) か、なければ 0 を書く (Linux の
+/// blkdev_issue_zeroout の blkdev_issue_zero_pages)
 fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64> {
     const EBUSY: i64 = 16;
     const EOPNOTSUPP: i64 = 95;
@@ -955,7 +958,12 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
         return Err(-1);
     }
     let _p = crate::prof::span("block:discard");
-    let hw = if p.disk == 0 && dev() == Ok(Dev::Virtio) { virtio_blk::discard(s, count, zero, false) } else { Err(-EOPNOTSUPP) };
+    let hw = match dev() {
+        Ok(Dev::Virtio) if p.disk == 0 => virtio_blk::discard(s, count, zero, false),
+        // NVMe の deallocate は大きなディスクでは長くかかることがあるので、眠って待つ (使っている区画にはかからない)
+        Ok(Dev::Nvme) if p.disk == 0 => nvme_discard(p, s, count, zero, true),
+        _ => Err(-EOPNOTSUPP),
+    };
     match hw {
         Err(e) if e == -EOPNOTSUPP && zero => {}
         r => return r,
@@ -970,8 +978,19 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
     Ok(())
 }
 
+/// NVMe の捨てる・0 にする (nvme::discard) を、queue/ の discard_max_bytes と discard_granularity を入れた上限で
+fn nvme_discard(p: &Part, sector: u64, count: u64, zero: bool, sleep: bool) -> Result<(), i64> {
+    let l = limits(p);
+    let max = if zero { l.zeroes_max } else { l.discard_max };
+    if max == 0 {
+        return Err(-95);
+    }
+    nvme::discard(sector, count, zero, max as u64, l.discard_gran as u64 / SECTOR as u64, sleep)
+}
+
 /// root の区画の sector から count セクタを捨てる (ext4 の FITRIM。空きのブロックだけなので、使っているかは見ない)。
-/// 捨てられるのは virtio-blk だけ (ほかは EOPNOTSUPP)
+/// 捨てられるのは virtio-blk と NVMe (ほかは EOPNOTSUPP)。眠らない: 眠ると、そのあいだにほかが ext4 の空きを使い
+/// はじめ、まだ捨てていない空き (FITRIM の読んだビットマップ) に書いたものを捨ててしまう
 pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
     let p = root();
     if sector.saturating_add(count) > p.len {
@@ -980,6 +999,7 @@ pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
     let _p = crate::prof::span("block:discard");
     match dev() {
         Ok(Dev::Virtio) if p.disk == 0 && !read_only(&p) => virtio_blk::discard(p.start + sector, count, false, false),
+        Ok(Dev::Nvme) if p.disk == 0 && !read_only(&p) => nvme_discard(&p, p.start + sector, count, false, false),
         _ => Err(-95),
     }
 }

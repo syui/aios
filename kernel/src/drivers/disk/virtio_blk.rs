@@ -109,6 +109,7 @@ fn read_limits(mmio: &Mmio, feats: u64, segs: usize, max: usize) -> Limits {
         dma_align: logical - 1,
         integrity_segs: 0,
         virt_boundary: 0,
+        zeroes_unmap: 0,
     }
 }
 
