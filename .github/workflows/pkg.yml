@@ -189,10 +189,17 @@ jobs:
       - name: Dependencies
         run: |
           # c_deps のパッケージは ai/repo から (ソースから作らない。CARCH の置き場の、x86_64 では NAME-static も)。
-          # meson_cross と cmake_cross は c_deps musl DEP... を呼ぶ (pkg/c/zig.sh。x86_64 の cmake_cross は musl なし)
+          # meson_cross と cmake_cross は c_deps musl DEP... を呼ぶ (pkg/c/zig.sh。x86_64 ではどちらも musl なし)
           deps=$(sed -n 's/^ *c_deps //p; s/^ *\(meson\|cmake\)_cross \(.*\)/musl \2/p' "$DIR/PKGBUILD" | tr ' ' '\n' | sort -u)
-          [ "$CARCH" = aarch64 ] || deps=$(printf '%s\n' $deps | grep -vx musl || true)
-          [ -z "$deps" ] || bin/fetchpkg.sh c $deps
+          if [ "$CARCH" = aarch64 ]; then
+            [ -z "$deps" ] || bin/fetchpkg.sh c $deps
+          else
+            # x86_64 には musl がない。ここでは CPU ごとの c_deps の行がみなならぶ (ffmpeg の aarch64 の alsa-lib など) ので、
+            # ai/repo にないものはとばす (ほんとうに要るものなら Build の c_deps が止める)
+            for d in $(printf '%s\n' $deps | grep -vx musl || true); do
+              bin/fetchpkg.sh c "$d" || echo "::warning::$d is not in ai/repo ($CARCH/c)"
+            done
+          fi
 
       - name: Build
         run: |
