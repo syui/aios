@@ -3343,13 +3343,16 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         if let Some((ev, msg)) = current().pt_event.take() {
             crate::signal::ptrace_event(ev, msg);
         }
-        // シグナルではやめない (止められたときだけ)。届いているシグナルがあると眠れないので、そのあいだはゆずりながら
+        // SIGKILL でだけ起きる眠りで待つ (Linux の wait_for_vfork_done の TASK_KILLABLE。ps の D)。ほかのシグナルと
+        // PTRACE_INTERRUPT と cgroup.freeze は、子がアドレス空間を離れてから受ける。待つあいだは凍ったものと数える
+        // (cgroup_enter_frozen: 凍らせた cgroup で子が凍っても、親が待ちつづけて frozen が 1 にならないことがない)。
+        // 前はふつうの眠りで、届いたシグナルがあるとゆずりながら回りつづけ、子が凍ると大きなロックの番を進めずに機械ごと止まった
         let me = current().pid;
+        enter_frozen(current());
         while find(tid).is_some_and(|c| c.vfork_parent == me) && !current().killed {
-            if sleep(chan).is_err() {
-                yield_now();
-            }
+            let _ = sleep_killable(chan);
         }
+        leave_frozen(current(), false);
         // 子がアドレス空間を離れた: PTRACE_O_TRACEVFORKDONE なら PTRACE_EVENT_VFORK_DONE (GETEVENTMSG は子の番号)
         let p = current();
         if p.ptracer != 0 && p.pt_opts & crate::signal::PTRACE_O_TRACEVFORKDONE != 0 && !p.killed {
@@ -3822,6 +3825,30 @@ fn freeze_chan() -> usize {
     &raw const FREEZE_CHAN as usize
 }
 
+/// 凍ったものと数える (Linux の cgroup_enter_frozen): 凍らせるわなで眠るもの (freeze_while_frozen) と、グループの止まり
+/// (stop_while_stopped)、ptrace の止まり (ptrace_sleep)、vfork の子を待つ親 (clone)。cgroup.events の frozen は、凍らせて
+/// いる cgroup の中と子孫がみなこれなら 1 (cgroup.rs の frozen)
+fn enter_frozen(p: &mut Proc) {
+    if !p.frozen {
+        p.frozen = true;
+        cgroup_changed(p.cgroup);
+    }
+}
+
+/// 凍ったものと数えるのをやめる (Linux の cgroup_leave_frozen)。always でなければ、凍らせているあいだは数えたまま
+/// (このあとの freeze_while_frozen がそのまま眠る: frozen が 1 → 0 → 1 とゆれない)
+fn leave_frozen(p: &mut Proc, always: bool) {
+    if p.frozen && (always || !p.freezing) {
+        p.frozen = false;
+        cgroup_changed(p.cgroup);
+    }
+}
+
+/// 凍らせるわなで眠っている (/proc/PID/wchan の do_freezer_trap。止まりや vfork の待ちで凍ったと数えているものはちがう)
+pub fn in_freezer(t: &Proc) -> bool {
+    t.frozen && t.chan == freeze_chan()
+}
+
 /// cgroup.freeze で凍らされていれば、とけるか、終わらせるシグナル (SIGKILL と、ハンドラのない既定で終わるもの) まで
 /// 眠る (Linux の do_freezer_trap: ほかのシグナルは来ても受けとらずに眠りなおす)。シグナルを受けとる前に (signal.rs の
 /// deliver_now)
@@ -3865,20 +3892,25 @@ pub fn set_freezing(t: &mut Proc, on: bool) {
 }
 
 pub fn stop_while_stopped() {
+    let mut slept = false;
     loop {
         if !any_stopped() {
-            return;
+            break;
         }
         let p = current();
         // ptrace されているものは、グループの止まりも tracer に知らせて止まる (signal.rs の traced_stop)。tracer が続け
         // させたら、グループが止まっていても走る (Linux と同じ)
         if p.killed || p.ptracer != 0 {
-            return;
+            break;
         }
-        let Some(l) = find(p.tgid) else { return };
+        let Some(l) = find(p.tgid) else { break };
         if !l.stopped {
-            return;
+            break;
         }
+        // 止まっているあいだは凍ったものと数える (Linux の do_signal_stop の cgroup_enter_frozen)。凍らせているあいだに
+        // 続けさせられたら、数えたまま freeze_while_frozen へ (呼ぶ側の signal.rs が続けて呼ぶ)
+        enter_frozen(p);
+        slept = true;
         p.chan = stop_chan(l);
         p.state = State::Sleeping;
         wq_enter();
@@ -3886,22 +3918,32 @@ pub fn stop_while_stopped() {
         wq_exit();
         current().chan = 0;
     }
+    if slept {
+        leave_frozen(current(), false);
+    }
 }
 
 /// ptrace で止まっているあいだ眠る (Linux の TASK_TRACED): tracer が続けさせる (pt_resume)、離す (ptracer が 0)、
-/// SIGKILL まで (signal::ptrace_stop)
+/// SIGKILL まで (signal::ptrace_stop)。止まっているあいだは凍ったものと数える (Linux の ptrace_stop の
+/// cgroup_enter_frozen と cgroup_leave_frozen(true))
 pub fn ptrace_sleep() {
+    let mut slept = false;
     loop {
         let p = current();
         if p.killed || p.ptracer == 0 || p.pt_resume.is_some() || p.pt_retrap {
-            return;
+            break;
         }
+        enter_frozen(p);
+        slept = true;
         p.chan = pt_chan(p);
         p.state = State::Sleeping;
         wq_enter();
         sched();
         wq_exit();
         current().chan = 0;
+    }
+    if slept {
+        leave_frozen(current(), true);
     }
 }
 

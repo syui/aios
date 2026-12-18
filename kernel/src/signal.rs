@@ -908,6 +908,9 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                         continue;
                     }
                     proc::stop_while_stopped();
+                    // 止まっているあいだに凍らされていれば、続けさせられてもそのまま凍る (Linux の get_signal の
+                    // relock: do_signal_stop から戻ると do_freezer_trap)
+                    proc::freeze_while_frozen();
                     continue;
                 }
             },

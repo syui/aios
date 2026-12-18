@@ -865,8 +865,8 @@ fn wchan_text(pid: u32, t: &Proc) -> String {
     if ptrace_may(pid, true).is_err() || t.state != State::Sleeping {
         return "0".into();
     }
-    // cgroup.freeze で凍って眠っている (システムコールの外)
-    if t.frozen {
+    // cgroup.freeze で凍って眠っている (システムコールの外。止まりや vfork の待ちで凍ったと数えているものはちがう)
+    if proc::in_freezer(t) {
         return "do_freezer_trap".into();
     }
     let name = match t.sysno as u64 {
@@ -1007,12 +1007,18 @@ fn stat_all() -> String {
 }
 
 fn state_char(p: &Proc) -> char {
+    // ptrace で止まって tracer を待っている (proc::ptrace_sleep: Linux の TASK_TRACED。グループの止まりも、ptrace されて
+    // いれば tracer に知らせて止まるので t)
+    if p.state == State::Sleeping && p.chan == proc::pt_chan(p) {
+        return 't';
+    }
     if p.stopped && p.state != State::Zombie {
         return 'T';
     }
     match p.state {
         State::Running | State::Runnable => 'R',
-        State::Sleeping if p.nointr => 'D',
+        // SIGKILL でだけ起きる眠り (sleep_killable: Linux の TASK_KILLABLE は TASK_UNINTERRUPTIBLE をふくむ) も D
+        State::Sleeping if p.nointr || p.killable => 'D',
         State::Sleeping => 'S',
         State::Zombie => 'Z',
         State::Unused => 'X',
@@ -1026,6 +1032,7 @@ fn state_name(p: &Proc) -> &'static str {
         'D' => "D (disk sleep)",
         'Z' => "Z (zombie)",
         'T' => "T (stopped)",
+        't' => "t (tracing stop)",
         _ => "X (dead)",
     }
 }

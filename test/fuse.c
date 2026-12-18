@@ -1258,6 +1258,27 @@ static unsigned ctl_dev(const char *mp) {
     return dev;
 }
 
+// テストの前からあるつながり (aios ではマシンの mcpfs など)。マシンごとにちがうので、ls から外し、. の nlink からも引く
+static char ctl_pre[16][16];
+static int ctl_npre;
+
+static void ctl_note_pre(void) {
+    DIR *d = opendir(ctlmnt);
+    struct dirent *e;
+    while (d && (e = readdir(d)))
+        if (e->d_name[0] >= '0' && e->d_name[0] <= '9' && ctl_npre < 16)
+            snprintf(ctl_pre[ctl_npre++], sizeof ctl_pre[0], "%s", e->d_name);
+    if (d)
+        closedir(d);
+}
+
+static int ctl_is_pre(const char *n) {
+    for (int i = 0; i < ctl_npre; i++)
+        if (!strcmp(ctl_pre[i], n))
+            return 1;
+    return 0;
+}
+
 static const char *ctl_alias(const char *n) {
     char x[16];
     snprintf(x, sizeof x, "%u", ctl_a);
@@ -1288,7 +1309,8 @@ static void ctl_list(const char *what, const char *rel) {
     printf("%s:", what);
     struct dirent *e;
     while ((e = readdir(d)))
-        printf(" %s(%d)", ctl_alias(e->d_name), e->d_type);
+        if (!ctl_is_pre(e->d_name))
+            printf(" %s(%d)", ctl_alias(e->d_name), e->d_type);
     printf("\n");
     closedir(d);
 }
@@ -1296,6 +1318,8 @@ static void ctl_list(const char *what, const char *rel) {
 static void ctl_stat(const char *rel) {
     struct stat s;
     int r = lstat(ctl_path(rel), &s);
+    if (r == 0 && !strcmp(rel, "."))
+        s.st_nlink -= ctl_npre;
     if (r < 0)
         printf("stat %s: %s\n", rel, err(r));
     else
@@ -2737,6 +2761,7 @@ int main(int argc, char **argv) {
         struct statfs sf;
         r = statfs(ctlmnt, &sf);
         printf("statfs: %s magic %#lx\n", err(r), r == 0 ? (unsigned long)sf.f_type : 0);
+        ctl_note_pre();
         ctl_list("ls before", ".");
         ctl_stat(".");
 

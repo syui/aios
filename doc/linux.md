@@ -7,8 +7,8 @@ Linux よりよくする候補をまとめる。
 ## 手本の Linux
 
 手本は kernel.org の Linux を arm64 で小さな設定で作り、aios と同じ QEMU の virt で起こしたもの (test/linux-vm.sh)。
-いまの手本は 7.4-rc5 (`mainline`)。ldiff の既定は `mainline`、CI の sysdiff の答え (test/sysdiff/。版は linux.sum) も
-7.4-rc5 のもの。aish の sysdiff の既定は最新の安定版 (`latest`)。7.4 の安定版が出たら手本を latest にもどす
+いまの手本は 7.4-rc7 (`mainline`)。ldiff の既定は `mainline`、CI の sysdiff の答え (test/sysdiff/。版は linux.sum) も
+7.4-rc7 のもの。aish の sysdiff の既定は最新の安定版 (`latest`)。7.4 の安定版が出たら手本を latest にもどす
 (doc/todo.json の linux-7.4-final)。
 
 - `test/linux-vm.sh version|build|run|exec|rootexec [latest|mainline|X.Y.Z|X.Y-rcN] ...`: version は kernel.org の
@@ -174,6 +174,7 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 
 ### いまの答え
 
+- 7.4-rc7: CI の 800 case が 0 differ (rc5 からの答えは sys の行のほか同じ)
 - 7.4-rc5: CI の 800 case が 0 differ (ただしをしない答えも同じ: のこる 3 つの手本のまちがいはこの 800 case に出ない)
 - 7.4-rc6 (eventfd、timerfd、epoll の op を足してから): ext4 の種 1〜600 (op 80) と 1〜300 (op 30)、tmpfs の種 1〜300
   (op 30)

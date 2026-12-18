@@ -312,7 +312,10 @@ latency の効き目は、まだ書いた値を持つだけ (下の「memory と
   走った時間: proc.rs の CG_DEAD)、cgroup.kill (1 で中と子孫のプロセスみなに SIGKILL)
 - cgroup.freeze: 1 で中と子孫のスレッドを凍らせる (proc.rs の set_freezing と、シグナルの道の freeze_while_frozen: Linux の
   do_freezer_trap)。ふつうのシグナルは、とけるまで受けとらない。SIGKILL と、ハンドラのない既定で終わるシグナルは凍って
-  いても終わらせる。凍った cgroup で生まれた子と、そこへ移ったものも凍る
+  いても終わらせる。凍った cgroup で生まれた子と、そこへ移ったものも凍る。止まったもの (SIGSTOP)、ptrace で止まったもの、
+  vfork の子を待つ親 (SIGKILL でだけ起きる眠り: ps の D) も凍ったと数える (Linux の cgroup_enter_frozen)。止まったまま
+  SIGCONT が来ても、つづけずに凍る。cgroup が frozen になるのは、凍らせていて、子孫の cgroup がみな凍り、中のスレッドが
+  みな凍ったとき (Linux 7.4-rc7 の cgroup_frozen_state: 中が空の子を凍らせても、親は凍らせるまで frozen 0)
 - 見えかた: /proc/PID/cgroup ("0::パス"。cgroup2 をはじめてかぶせるまでは空)、/proc/cgroups (v1 にもあるものだけ: cpu、
   blkio、pids)、/proc/filesystems、/sys/fs/cgroup、/sys/kernel/cgroup/delegate と features
 - cgroup の namespace (ns.rs の CLONE_NEWCGROUP): 根は作ったときにいた cgroup。nsdelegate なら、namespace の根の任せて
@@ -496,6 +499,7 @@ cgroup。fork とスレッドで受けつぐ)。
 | cgroup (proc、mount、mkdir、procs、kill、freeze、clone3、ns、pidfd、perm) | 293 |
 | pids (root、files、fork、migrate、control、local) | 224 |
 | cgevents (populated、epoll と select、frozen、fork と exit、pids.events) | 140 |
+| cgfreeze (止まったもの、ptrace、vfork の親、凍らせていない親の cgroup と /proc の State。7.4-rc7 で) | 38 |
 | threaded | 197 |
 | cpucg (時間はおおまかな幅で。手本が 1 CPU でも LINUX_SMP=4 でも) | 228 |
 | memcg (root、files、parse、charge、tmpfs、oom、high、threaded。数はおおまかな幅で) | 368 |
