@@ -5,18 +5,20 @@
 #   録ったものを mp4 にするのと、配信 (RTMPS) に使う。TLS は mbedtls (4.x で動くようにする直しは mbedtls4.patch)
 #   optfile.patch: 「-/名前 ファイル」で値をファイルから読むのを、プロトコルなどのオプションでも (配信の鍵 rtmp_playpath を、
 #   だれでも見えるプログラムの引数に書かないため)
+#   rtmpwrite.patch: RTMP の 1 つの packet を、1 回で書く。もとは 128 バイトの中身と 1 バイトの見出しを別々に書いていて、TLS では
+#   その 1 つずつに包みがつき、送る量が 1.6 倍になる
 #   証明書は -tls_verify 1 -ca_file /etc/ssl/certs/ca-certificates.crt をつけたときだけ確かめる (ffmpeg の既定は確かめない)
 pkgname=ffmpeg
 pkgver=9.1
-pkgrel=1
+pkgrel=2
 pkgdesc='Complete solution to record, convert and stream audio and video: libav* and ffmpeg, ffprobe (shared, for aios)'
 arch=('aarch64' 'x86_64')
 url='https://ffmpeg.org/'
 license=('LGPL-2.1-or-later')
 depends=('musl' 'zlib' 'alsa-lib')
 makedepends=('clang' 'llvm')
-source=("https://ffmpeg.org/releases/ffmpeg-$pkgver.tar.xz" 'mbedtls4.patch' 'optfile.patch')
-sha256sums=('1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433' 'SKIP' 'SKIP')
+source=("https://ffmpeg.org/releases/ffmpeg-$pkgver.tar.xz" 'mbedtls4.patch' 'optfile.patch' 'rtmpwrite.patch')
+sha256sums=('1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433' 'SKIP' 'SKIP' 'SKIP')
 if [ "$CARCH" = x86_64 ]; then
   pkgname=ffmpeg-static
   pkgdesc='Complete solution to record, convert and stream audio and video: ffmpeg, ffprobe (static, with TLS)'
@@ -32,6 +34,7 @@ prepare() {
   tar -xf "${source[0]##*/}"
   patch -d "ffmpeg-$pkgver" -p1 < mbedtls4.patch
   patch -d "ffmpeg-$pkgver" -p1 < optfile.patch
+  patch -d "ffmpeg-$pkgver" -p1 < rtmpwrite.patch
 }
 
 build() {

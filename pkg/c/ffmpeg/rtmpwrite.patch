@@ -1,0 +1,85 @@
+--- a/libavformat/rtmppkt.c
++++ b/libavformat/rtmppkt.c
+@@ -21,6 +21,7 @@
+ 
+ #include "libavcodec/bytestream.h"
+ #include "libavutil/attributes.h"
++#include "libavutil/avassert.h"
+ #include "libavutil/intfloat.h"
+ #include "libavutil/mem.h"
+ 
+@@ -315,7 +316,8 @@
+                          int chunk_size, RTMPPacket **prev_pkt_ptr,
+                          int *nb_prev_pkt)
+ {
+-    uint8_t pkt_hdr[18], *p = pkt_hdr;
++    uint8_t pkt_hdr[18], *p = pkt_hdr, *buf, *q;
++    int ext; // bytes of the extended timestamp repeated in every chunk
+     int basic_hdr_size;
+     int mode = RTMP_PS_TWELVEBYTES;
+     int off = 0;
+@@ -324,6 +326,10 @@
+     RTMPPacket *prev_pkt;
+     int use_delta; // flag if using timestamp delta, not RTMP_PS_TWELVEBYTES
+     uint32_t timestamp; // full 32-bit timestamp or delta value
++
++    // the server may have said so (handle_chunk_size)
++    if (chunk_size <= 0)
++        return AVERROR_INVALIDDATA;
+ 
+     if ((ret = ff_rtmp_check_alloc_array(prev_pkt_ptr, nb_prev_pkt,
+                                          pkt->channel_id)) < 0)
+@@ -385,34 +391,33 @@
+     prev_pkt[pkt->channel_id].ts_field   = pkt->ts_field;
+     prev_pkt[pkt->channel_id].extra      = pkt->extra;
+ 
+-    // FIXME:
+-    // Writing packets is currently not optimized to minimize system calls.
+-    // Since system calls flush on exit which we cannot change in a system-independant way.
+-    // We should fix this behavior and by writing packets in a single or in as few as possible system calls.
+-    // Protocols like TCP and RTMP should benefit from this when enabling TCP_NODELAY.
+-
+-    if ((ret = ffurl_write(h, pkt_hdr, p - pkt_hdr)) < 0)
+-        return ret;
++    // The header and all the chunks in a single write: over TLS every write
++    // becomes a record of its own (22 bytes or more around 128 bytes of data,
++    // and again around every 1 byte chunk header).
++    ext = pkt->ts_field == 0xFFFFFF ? 4 : 0;
+     written = p - pkt_hdr + pkt->size;
++    if (pkt->size > 0)
++        written += (pkt->size - 1) / chunk_size * (basic_hdr_size + ext);
++    buf = q = av_malloc(written);
++    if (!buf)
++        return AVERROR(ENOMEM);
++    bytestream_put_buffer(&q, pkt_hdr, p - pkt_hdr);
+     pkt_hdr[0] |= RTMP_PS_ONEBYTE << 6;
+     while (off < pkt->size) {
+         int towrite = FFMIN(chunk_size, pkt->size - off);
+-        if ((ret = ffurl_write(h, pkt->data + off, towrite)) < 0)
+-            return ret;
++        bytestream_put_buffer(&q, pkt->data + off, towrite);
+         off += towrite;
+         if (off < pkt->size) {
+-            if ((ret = ffurl_write(h, pkt_hdr, basic_hdr_size)) < 0)
+-                return ret;
+-            written += basic_hdr_size;
+-            if (pkt->ts_field == 0xFFFFFF) {
+-                uint8_t ts_header[4];
+-                AV_WB32(ts_header, timestamp);
+-                if ((ret = ffurl_write(h, ts_header, 4)) < 0)
+-                    return ret;
+-                written += 4;
+-            }
++            bytestream_put_buffer(&q, pkt_hdr, basic_hdr_size);
++            if (ext)
++                bytestream_put_be32(&q, timestamp);
+         }
+     }
++    av_assert1(q - buf == written);
++    ret = ffurl_write(h, buf, written);
++    av_free(buf);
++    if (ret < 0)
++        return ret;
+     return written;
+ }
+ 
