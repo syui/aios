@@ -8,7 +8,7 @@
 #   libapparmor は静的に (apparmor_parser と aa-* の中に)。Python / Perl / Ruby の束ねと utils (aa-genprof などの Python) はなし
 pkgname=apparmor
 pkgver=5.0.2
-pkgrel=3
+pkgrel=4
 pkgdesc='AppArmor userspace: apparmor_parser, aa-status, aa-exec and the base of /etc/apparmor.d (static, for aios)'
 arch=('aarch64' 'x86_64')
 url='https://apparmor.net/'
@@ -16,14 +16,18 @@ license=('GPL-2.0-only' 'LGPL-2.1-or-later')
 backup=('etc/apparmor/parser.conf')
 source=("apparmor-v$pkgver.tar.gz::https://gitlab.com/apparmor/apparmor/-/archive/v$pkgver/apparmor-v$pkgver.tar.gz"
         ax_check_compile_flag.m4
-        apparmor.service)
+        apparmor.service
+        longopts.patch)
 sha256sums=('bef45f228c0bde2f80d9630084e56bd8020b3fc4dfa7ee48a6aca585bb5ea0ed'
+            'SKIP'
             'SKIP'
             'SKIP')
 
 prepare() {
   rm -rf "apparmor-v$pkgver"
   tar -xzf "apparmor-v$pkgver.tar.gz"
+  # longopts.patch: aa-exec と aa-features-abi の長いオプションの表に終わりの印を (aa-features-abi --version が落ちた)
+  patch -d "apparmor-v$pkgver" -p1 < longopts.patch
   # configure.ac が autoconf-archive から使うのはこれだけ (作るマシンに autoconf-archive がなくてもよいように。
   # autogen.sh の aclocal は -I m4 なしなので、いつも読む acinclude.m4 に)
   cp ax_check_compile_flag.m4 "apparmor-v$pkgver/libraries/libapparmor/acinclude.m4"

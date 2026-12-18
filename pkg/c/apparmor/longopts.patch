@@ -1,0 +1,33 @@
+aa-exec、aa-features-abi: getopt_long のオプションの表に終わりの印 ({NULL, 0, 0, 0}) がなく、知らない長いオプション
+(--version など) で表の外を読んで落ちる (aa-features-abi は SIGSEGV)。aa-features-abi は、引数がないときの usage に
+ずらしたあとの argv[0] (NULL) を渡していたので、名前が (null) になる
+
+--- a/binutils/aa_exec.c
++++ b/binutils/aa_exec.c
+@@ -121,6 +121,7 @@
+ 		{"namespace", required_argument, 0, 'n'},
+ 		{"immediate", no_argument, 0, 'i'},
+ 		{"verbose", no_argument, 0, 'v'},
++		{NULL, 0, 0, 0},
+ 	};
+ 
+ 	while ((opt = getopt_long(argc, argv, "+dhp:n:iv", long_opts, NULL)) != -1) {
+--- a/binutils/aa_features_abi.c
++++ b/binutils/aa_features_abi.c
+@@ -119,6 +119,7 @@
+ 		{"file", required_argument, 0, 'f'},
+ 		{"write", required_argument, 0, 'w'},
+ 		{"stdout", no_argument, 0, ARG_STDOUT},
++		{NULL, 0, 0, 0},
+ 	};
+ 
+ 	while ((opt = getopt_long(argc, argv, "+dvhxf:l:w:", long_opts, NULL)) != -1) {
+@@ -168,7 +169,7 @@
+ 	argv = parse_args(argc, argv);
+ 
+ 	if (!opt_extract && !opt_file)
+-		usage(argv[0], true);
++		usage(progname, true);
+ 	if (opt_extract && opt_file) {
+ 		error("options --extract and --file are mutually exclusive");
+ 	}
