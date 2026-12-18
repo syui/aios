@@ -62,6 +62,8 @@ CHECKS = [
      "GIT_SSH_COMMAND='ssh -i /tmp/gk -o StrictHostKeyChecking=no -o LogLevel=ERROR' git clone -q ssh://ai@127.0.0.1/tmp/g s; tail -1 s/f", r"^x$"),
     ("git clone https", "cd /tmp; git clone -q --depth 1 https://git.syui.ai/ai/font font; git -C font log --oneline | wc -l; git -C font status -s | wc -l", r"^1\n0$"),
     ("sudo", "sudo id -u", r"^0$"),
+    ("the keyboard is for root and input", "id -nG | grep -cw input; stat -c '%a %U:%G' /dev/input/event* | sort -u; head -c0 /dev/input/event0 && echo ai; sudo -u nobody head -c0 /dev/input/event0 2>&1 | grep -c denied",
+     r"^1\n660 root:input\nai\n1$"),
     ("locales in names", "touch '/tmp/あ'; ls /tmp | grep あ", r"^あ$"),
 ]
 # --tools で入れるもの (どれも静的。uv は CI が作るもの: CARCH=x86_64 bin/cipkg.sh uv)
