@@ -2,10 +2,11 @@
 // (Linux の net/netlink/af_netlink.c と同じ形と答え)。NETLINK_ROUTE の口とアドレスの一覧 (rtnetlink.c の
 // RTM_GETLINK と RTM_GETADDR: musl や glibc の getifaddrs と if_nameindex、node の os.networkInterfaces())、道の表
 // (RTM_GETROUTE: ip route get、Firefox の NetlinkService がつながっているかを見る。下の「道の表」) と、
-// NETLINK_NETFILTER の nftables (nftables.rs。doc/net.md の「ファイアウォール (nftables)」)、NETLINK_AUDIT (audit.rs)。
+// NETLINK_NETFILTER の nftables (nftables.rs。doc/net.md の「ファイアウォール (nftables)」)、NETLINK_AUDIT (audit.rs)、
+// NETLINK_SOCK_DIAG (sockdiag.rs: ss が読むソケットの一覧)。
 //
-// - socket(AF_NETLINK, SOCK_RAW か SOCK_DGRAM, NETLINK_ROUTE、NETLINK_AUDIT か NETLINK_NETFILTER)。ほかの型は ESOCKTNOSUPPORT、
-//   ほかの protocol は EPROTONOSUPPORT (Linux でその機能を入れずに作ったときと同じ)
+// - socket(AF_NETLINK, SOCK_RAW か SOCK_DGRAM, NETLINK_ROUTE、NETLINK_SOCK_DIAG、NETLINK_AUDIT か NETLINK_NETFILTER)。
+//   ほかの型は ESOCKTNOSUPPORT、ほかの protocol は EPROTONOSUPPORT (Linux でその機能を入れずに作ったときと同じ)
 // - ACK (netlink_ack): しくじりでなければいつも NLM_F_CAPPED。NETLINK_EXT_ACK なら、しくじりのわけと属性の場所
 //   (NLMSGERR_ATTR_MSG と NLMSGERR_ATTR_OFFS) を足して NLM_F_ACK_TLVS
 // - ポート (nl_pid): bind で決めるか、送るか bind(0) で自分で (はじめはプロセスの tgid、使われていれば -4097 から下へ)
@@ -184,7 +185,9 @@ pub fn create(typ: u64, protocol: u64) -> Result<NetlinkRef, i64> {
         return Err(-ESOCKTNOSUPPORT);
     }
     let protocol = protocol as u32;
-    if protocol >= MAX_LINKS || !matches!(protocol, NETLINK_ROUTE | crate::audit::NETLINK_AUDIT | crate::nftables::NETLINK_NETFILTER) {
+    if protocol >= MAX_LINKS
+        || !matches!(protocol, NETLINK_ROUTE | crate::sockdiag::NETLINK_SOCK_DIAG | crate::audit::NETLINK_AUDIT | crate::nftables::NETLINK_NETFILTER)
+    {
         return Err(-EPROTONOSUPPORT);
     }
     let n = Rc::new(RefCell::new(Netlink::default()));
@@ -707,6 +710,12 @@ fn rcv(n: &NetlinkRef, data: &[u8], me: u32) -> Vec<Vec<u8>> {
     if n.borrow().protocol == crate::audit::NETLINK_AUDIT {
         crate::audit::rcv(n, data, me, cap_ack);
         return Vec::new();
+    }
+    // ソケットの一覧 (sock_diag: 送ったソケットの NET のもの)
+    if n.borrow().protocol == crate::sockdiag::NETLINK_SOCK_DIAG {
+        let ext_ack = n.borrow().opts & (1 << NETLINK_EXT_ACK) != 0;
+        let net = n.borrow().net;
+        return crate::sockdiag::rcv(data, me, net, cap_ack, ext_ack);
     }
     // nftables (nfnetlink の nf_tables)
     if n.borrow().protocol == crate::nftables::NETLINK_NETFILTER {

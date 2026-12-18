@@ -98,6 +98,7 @@ mod sysusb;
 mod sysrq;
 mod rand;
 mod signal;
+mod sockdiag;
 mod socket;
 mod sockfilter;
 mod spinlock;

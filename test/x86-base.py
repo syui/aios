@@ -78,7 +78,8 @@ TOOLS = [
      r"^made\nb$"),
     ("tree", "mkdir -p /tmp/tr/a/b; tree /tmp/tr | tail -1", r"^3 directories, 0 files$"),
     ("toybox bc rev", "echo 'scale=3; 1/8' | bc; echo abc | rev", r"^\.125\ncba$"),
-    ("ss", "ss -tln 2>/dev/null | grep -c ':22 '", r"^[1-9]"),
+    # NETLINK_SOCK_DIAG (inet_diag) で読む: エラーなし (Cannot open netlink socket が出ない) で sshd の口が見える
+    ("ss", "ss -tln 2>&1 >/dev/null | wc -c; ss -tln | grep -c ':22 '", r"^0\n[1-9]"),
     ("nft conntrack aa", "nft --version; conntrack --version 2>&1 | cut -d' ' -f1,2; apparmor_parser --version | head -1", r"^nftables v1\.\S+.*\nconntrack v1\.\S+\nAppArmor parser version \d"),
     ("openssl", "printf abc | openssl dgst -sha256 | cut -d' ' -f2", r"^ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad$"),
     ("redis", "redis-server --port 6390 --save '' --daemonize yes > /dev/null; sleep 2; redis-cli -p 6390 set k v; redis-cli -p 6390 get k; redis-cli -p 6390 shutdown nosave", r"^OK\nv"),

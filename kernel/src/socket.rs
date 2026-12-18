@@ -1921,6 +1921,14 @@ impl SkOpts {
 
 static NEXT_COOKIE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
+/// ソケットの cookie (sock_gen_cookie: はじめて聞かれたときに決める。SO_COOKIE と sock_diag の idiag_cookie)
+pub fn gen_cookie(o: &mut SkOpts) -> u64 {
+    if o.cookie == 0 {
+        o.cookie = NEXT_COOKIE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    o.cookie
+}
+
 /// SOL_SOCKET の setsockopt のうち、どのソケットにもあるもの (val は 4 バイトから)。知らないものは None
 pub fn sk_set(o: &mut SkOpts, k: SkKind, opt: i32, val: &[u8]) -> Option<Result<(), i64>> {
     use crate::cred::{CAP_NET_ADMIN, CAP_NET_RAW};
@@ -2200,10 +2208,7 @@ pub fn sk_get(o: &mut SkOpts, k: SkKind, opt: i32, len: i32) -> Option<Result<Ve
             if len < 8 {
                 return Some(Err(crate::why::inval()));
             }
-            if o.cookie == 0 {
-                o.cookie = NEXT_COOKIE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            }
-            o.cookie.to_le_bytes().to_vec()
+            gen_cookie(o).to_le_bytes().to_vec()
         }
         // SO_NETNS_COOKIE: 長さはちょうど 8
         71 => {

@@ -790,10 +790,14 @@ pub fn create(typ: u64, protocol: u64) -> InetRef {
     new_sock_as(tcp, if protocol != 0 { protocol as u8 } else if tcp { 6 } else { 17 }, c.fsuid, c.fsgid, crate::ns::net().unwrap_or(0))
 }
 
-/// socket(AF_INET6, ...): IPV6_V6ONLY ははじめ 0 (net.ipv6.bindv6only)
+/// socket(AF_INET6, ...): IPV6_V6ONLY ははじめ 0 (net.ipv6.bindv6only)。IPv4 の IP_MULTICAST_ALL ははじめ 0 (Linux の
+/// inet6_create は inet_create とちがって MC_ALL を立てない: 入っていない IPv4 の組あてのものは受けない)
 pub fn create6(typ: u64, protocol: u64) -> InetRef {
     let u = create(typ, protocol);
-    u.borrow_mut().family = AF_INET6;
+    let mut s = u.borrow_mut();
+    s.family = AF_INET6;
+    s.mc_all = false;
+    drop(s);
     u
 }
 
@@ -2037,6 +2041,8 @@ fn syn(u: &InetRef, in_call: bool) {
             x.recvttl = l.recvttl;
             x.freebind = l.freebind;
             x.mc_loop = l.mc_loop;
+            x.mc_all = l.mc_all;
+            x.bind_no_port = l.bind_no_port;
             x.priority = l.priority;
             x.linger_secs = l.linger_secs;
             x.rcvlowat = l.rcvlowat;
@@ -2062,8 +2068,10 @@ fn syn(u: &InetRef, in_call: bool) {
             x.gid = l.gid;
             x.rcv_saddr = daddr;
             x.saddr = daddr;
+            // SOCK_BINDPORT_LOCK は写さない (sk_clone_lock: 子は bind でポートを決めたものではない。閉じればポートを
+            // 手放し、ss の autobound のフィルター (INET_DIAG_BC_AUTO) にも入る)
             x.lock_addr = l.lock_addr;
-            x.lock_port = l.lock_port;
+            x.lock_port = false;
             x.daddr = saddr;
             x.dport = sport;
             // AF_INET6 で待つものの子は AF_INET6 (IPv4 のつながりなら名前は写した番地)。IPv6 の設定も引きつぐ
@@ -7746,7 +7754,7 @@ fn proc_net_of(want_tcp: bool, v6: bool) -> String {
                 left
             )
         } else if want_tcp {
-            let rx = if s.state == St::Listen { s.acceptq.len() as u32 } else { s.rcv_nxt.wrapping_sub(s.copied_seq) };
+            let (rx, tx) = if s.state == St::Listen { (s.acceptq.len() as u32, 0) } else { tcp_queues(&s) };
             // get_tcp4_sock のおわりの欄: 数、番地 (0)、rto と ato (USER_HZ の tick)、quick と pingpong、cwnd、ssthresh。
             // listen とつなぎかけ (SYN) の rto ははじめの 1 秒 (TCP_TIMEOUT_INIT)、つながれば TCP_RTO_MIN の 200 ms
             // (aios がもう 1 度送るまでの時間も同じ)。ssthresh は listen なら Fast Open の待ち行列の長さ (0)、
@@ -7764,7 +7772,7 @@ fn proc_net_of(want_tcp: bool, v6: bool) -> String {
                 hex_r,
                 s.dport,
                 s.state as u8,
-                0,
+                tx,
                 rx,
                 uid,
                 inode,
@@ -7795,6 +7803,174 @@ fn proc_net_of(want_tcp: bool, v6: bool) -> String {
     // tcp6 と udp6 はそろえない
     let width = if want_tcp { 149 } else { 127 };
     out.lines().map(|l| alloc::format!("{:<width$}\n", l, width = width)).collect()
+}
+
+/// TCP の受ける行列と送る行列のバイト (Linux の get_tcp4_sock と tcp_diag_get_info: まだ読んでいないもの (rcv_nxt -
+/// copied_seq、負なら 0) と、相手がまだ受けていないもの (write_seq - snd_una: cork でためているものも))
+fn tcp_queues(s: &Inet) -> (u32, u32) {
+    ((s.rcv_nxt.wrapping_sub(s.copied_seq) as i32).max(0) as u32, s.wseq.wrapping_sub(ext_una(s)))
+}
+
+// ---- sock_diag (sockdiag.rs が ss に見せる inet_diag。Linux の tcp_diag.c と udp_diag.c のソケットの表を歩くところと、
+// inet_diag_msg_common_fill、inet_diag_msg_attrs_fill、idiag_get_info) ----
+
+/// sock_diag に見せる 1 つのソケット (inet_diag_msg と属性のもとになるもの)
+pub struct Diag {
+    pub family: u8,
+    /// sk_state (tw は tw_substate: TIME_WAIT か、fd のない FIN_WAIT2)
+    pub state: u8,
+    /// Linux なら小さな tw になっているもの (属性は INET_DIAG_MARK だけ。uid と inode は 0)
+    pub tw: bool,
+    /// 自分と相手の番地 (網の順の 4 つの be32。IPv4 は頭の 1 つだけ: sk_rcv_saddr と sk_daddr。AF_INET6 は
+    /// sk_v6_rcv_saddr と sk_v6_daddr: IPv4 のものは写した番地)
+    pub src: [u32; 4],
+    pub dst: [u32; 4],
+    /// 表のポート (sk_num) と相手のポート (ホストの順)
+    pub sport: u16,
+    pub dport: u16,
+    /// むすんだ口 (sk_bound_dev_if)
+    pub dev_if: u32,
+    /// IDIAG_TIMER_* と、やりなおした回数、のこりの ms
+    pub timer: u8,
+    pub retrans: u8,
+    pub expires: u32,
+    pub rqueue: u32,
+    pub wqueue: u32,
+    pub uid: u32,
+    pub inode: u32,
+    pub shutdown: u8,
+    pub tos: u8,
+    pub tclass: u8,
+    pub v6only: bool,
+    pub mark: u32,
+    pub priority: u32,
+    /// struct inet_diag_sockopt (2 バイトのビット)
+    pub sockopt: [u8; 2],
+    /// sk_get_meminfo の 9 つ (SO_MEMINFO と同じもの)
+    pub skmem: Vec<u8>,
+    /// SOCK_BINDPORT_LOCK (bind でポートを決めた: INET_DIAG_BC_AUTO の印)
+    pub lock_port: bool,
+}
+
+/// IDIAG_TIMER_* (inet_diag.h)
+const IDIAG_TIMER_ON: u8 = 1;
+const IDIAG_TIMER_TIMEWAIT: u8 = 3;
+const IDIAG_TIMER_DELACK: u8 = 5;
+
+/// NET の TCP か UDP のソケット (作った順)。表にいるものだけ (/proc/net/tcp と同じ。TCP の CLOSE は bind した
+/// ものだけ: Linux の bhash2 の bound-inactive)
+pub fn diag_socks(netns: u64, tcp: bool) -> Vec<InetRef> {
+    all()
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .filter(|u| {
+            let s = u.borrow();
+            s.tcp == tcp && s.net == netns && (s.hashed || s.num != 0) && !(tcp && s.state == St::Close && !s.hashed)
+        })
+        .collect()
+}
+
+/// ソケットの cookie (sock_gen_cookie: はじめて聞かれたときに決める。SO_COOKIE と同じもの)
+pub fn diag_cookie(u: &InetRef) -> u64 {
+    crate::socket::gen_cookie(&mut u.borrow_mut().sk)
+}
+
+/// sock_diag に見せるもの (common_fill、attrs_fill、tcp_diag_get_info と udp_diag_get_info、tcp_twsk_diag_fill)
+pub fn diag(u: &InetRef) -> Diag {
+    let s = u.borrow();
+    let tw = s.tcp && is_tw(&s);
+    let (src, dst) = if s.family == AF_INET6 {
+        let w = |a: u128| [(a >> 96) as u32, (a >> 64) as u32, (a >> 32) as u32, a as u32];
+        (w(local6(&s)), w(peer6(&s)))
+    } else {
+        ([if s.rcv_saddr != 0 { s.rcv_saddr } else { s.saddr }, 0, 0, 0], [s.daddr, 0, 0, 0])
+    };
+    let now = ticks();
+    let ms = |t: u64| (t.saturating_sub(now) * 1000 / crate::timer::HZ).min(u32::MAX as u64) as u32;
+    // タイマー: tw は TIME_WAIT のもの、listen の行列があふれてやりなおしているつなぎかけは再送、おくらせている ACK は
+    // delayed ACK (aios はほかのタイマー (keepalive、再送、probe0) を持たない: /proc/net/tcp と同じ)
+    let (timer, retrans, expires) = if tw {
+        (IDIAG_TIMER_TIMEWAIT, 0, ms(s.expires))
+    } else if s.tcp && s.state == St::SynSent && s.syn_next != 0 {
+        (IDIAG_TIMER_ON, s.syn_tries.clamp(0, 255) as u8, ms(s.syn_next))
+    } else if s.tcp && s.ack_due != 0 {
+        (IDIAG_TIMER_DELACK, 0, ms(s.ack_due))
+    } else {
+        (0, 0, 0)
+    };
+    let (rqueue, wqueue) = if tw {
+        (0, 0)
+    } else if !s.tcp {
+        (s.rmem as u32, 0)
+    } else if s.state == St::Listen {
+        (s.acceptq.len() as u32, s.max_backlog)
+    } else {
+        tcp_queues(&s)
+    };
+    // inet_diag_sockopt: recverr is_icsk freebind hdrincl mc_loop transparent mc_all nodefrag (下のビットから)、
+    // bind_address_no_port recverr_rfc4884 defer_connect
+    let b = |v: bool, i: u8| (v as u8) << i;
+    let sockopt = [b(s.recverr, 0) | b(s.tcp, 1) | b(s.freebind, 2) | b(s.mc_loop, 4) | b(s.mc_all, 6), b(s.bind_no_port, 0)];
+    Diag {
+        family: s.family as u8,
+        state: s.state as u8,
+        tw,
+        src,
+        dst,
+        sport: s.num,
+        dport: s.dport,
+        dev_if: s.dev_if as u32,
+        timer,
+        retrans,
+        expires,
+        rqueue,
+        wqueue,
+        uid: if tw { 0 } else { s.uid },
+        inode: if tw || !s.has_file { 0 } else { s.ino as u32 },
+        shutdown: s.shutdown,
+        tos: s.tos,
+        tclass: s.tclass as u8,
+        v6only: s.v6only,
+        mark: s.sk.mark,
+        priority: s.priority,
+        sockopt,
+        skmem: crate::socket::meminfo(s.rmem, s.rcvbuf, 0, s.sndbuf, 36),
+        lock_port: s.lock_port,
+    }
+}
+
+/// むすんだ口が合うか (inet_sk_bound_dev_eq: むすんでいなければどれでも)
+fn dev_ok(s: &Inet, dif: i32) -> bool {
+    s.dev_if == 0 || s.dev_if == dif
+}
+
+/// TCP の 1 つ (tcp_diag_find_one_icsk の inet_lookup と inet6_lookup): 自分が src:sport、相手が dst:dport のつながり
+/// (TIME_WAIT も) を先に、なければ src:sport で listen しているもの。AF_INET6 で両方が写した番地なら IPv4 のもの
+pub fn diag_find_tcp(netns: u64, v6: bool, src: u128, sport: u16, dst: u128, dport: u16, dif: i32) -> Option<InetRef> {
+    let four = !v6 || (is_mapped(src) && is_mapped(dst));
+    let conn = all().iter().filter_map(|w| w.upgrade()).find(|u| {
+        let s = u.borrow();
+        if !s.tcp || s.net != netns || matches!(s.state, St::Listen | St::Close) || s.num != sport || s.dport != dport || !dev_ok(&s, dif) {
+            return false;
+        }
+        if four {
+            let l = if s.rcv_saddr != 0 { s.rcv_saddr } else { s.saddr };
+            !s.v6 && l == src as u32 && s.daddr == dst as u32
+        } else {
+            s.family == AF_INET6 && s.v6 && local6(&s) == src && peer6(&s) == dst
+        }
+    });
+    conn.or_else(|| if four { lookup_listener(netns, src as u32, sport, dif) } else { lookup_listener6(netns, src, sport, dif) })
+}
+
+/// UDP の 1 つ (udp_diag_dump_one の __udp4_lib_lookup と __udp6_lib_lookup: 届いたものの送り元が src:sport、あて先が
+/// dst:dport として受けるもの。src と dst は TCP と逆: Linux の昔からのまま)
+pub fn diag_find_udp(netns: u64, v6: bool, src: u128, sport: u16, dst: u128, dport: u16, dif: i32) -> Option<InetRef> {
+    if v6 {
+        udp_lookup6(netns, src, sport, dst, dport, Some(dif))
+    } else {
+        udp_lookup(netns, src as u32, sport, dst as u32, dport, Some(dif))
+    }
 }
 
 /// /proc/net/sockstat と snmp の数 (Linux の数えかた)

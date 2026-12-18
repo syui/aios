@@ -50,7 +50,7 @@ Linux と同じ nftables で、本物の nft (パッケージ nftables: nft 1.1.
 ### 段階 0: netlink
 
 kernel/src/netlink.rs。AF_NETLINK の NETLINK_ROUTE (下の「道の表 (NETLINK_ROUTE)」)、NETLINK_NETFILTER (段階 1 と 3)、
-NETLINK_AUDIT (audit.rs)。ほかの protocol は EPROTONOSUPPORT。ソケットのきまり (ポート、dump と NLMSG_DONE、ACK と
+NETLINK_AUDIT (audit.rs)、NETLINK_SOCK_DIAG (下の「ソケットの一覧 (NETLINK_SOCK_DIAG)」)。ほかの protocol は EPROTONOSUPPORT。ソケットのきまり (ポート、dump と NLMSG_DONE、ACK と
 NETLINK_EXT_ACK、MSG_TRUNC、root でなければ変える type は EPERM) は Linux と同じ (test/netlink.c の 79 の答え)。口の番号は
 Linux と同じ lo 1、eth0 2。ioctl (kernel/src/netif.rs) の SIOCGIFCONF は、はじめの NET では eth0 だけ (aios の ip、
 networkd、aios は、はじめのものを eth0 とみなす。lo は名前で聞ける)。
@@ -246,6 +246,36 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
 | `test/ldiff.sh --root --net rawmc` | raw のソケットの組 (IPv4 と IPv6)、送り元、閉じると出る | 47 行同じ |
 
 rtnladdr と rtnllink は ctests にも。rtnl は、10.0.2.3 にもう問い合わせた VM では、はじめの知らせがちがって見える。
+
+## ソケットの一覧 (NETLINK_SOCK_DIAG)
+
+kernel/src/sockdiag.rs (Linux の sock_diag.c、inet_diag.c、tcp_diag.c、udp_diag.c) と、inet.rs の diag_* (ソケットの表を
+歩くところ)。ss (iproute2) は TCP と UDP の一覧をここから読む (前は netlink が開けずに `Cannot open netlink socket` を出して
+/proc/net/tcp を読んでいた)。手本の Linux の設定 (test/linux.config の INET_DIAG、INET_TCP_DIAG、INET_UDP_DIAG) と同じもの:
+
+- SOCK_DIAG_BY_FAMILY の AF_INET と AF_INET6 (struct inet_diag_req_v2) と、昔の TCPDIAG_GETSOCK (struct inet_diag_req)。
+  ほかの家族 (AF_UNIX、AF_NETLINK、AF_PACKET) は ENOENT で、ss はだまって /proc/net/unix などを読む。道具のない protocol
+  (raw、MPTCP、SCTP) も ENOENT (dump なら NLMSG_DONE の中)。SOCK_DESTROY は EOPNOTSUPP (INET_DIAG_DESTROY なし: ss -K は
+  だまってとばす)
+- dump: idiag_states (TCP は listen、bind しただけ (TCPF_BOUND_INACTIVE をたのんだときだけ)、そのほか (TIME_WAIT と fd の
+  ない FIN_WAIT2 は tw の形: 属性なし、uid と inode は 0) の順)、家族、id の sport と dport、INET_DIAG_REQ_PROTOCOL、
+  フィルターのバイトコード (inet_diag_bc_audit と bc_run: ポートの大小、番地と prefix、写した番地を IPv4 の条件で、AUTO、口、
+  MARK は CAP_NET_ADMIN、CGROUP_COND は手本と同じく EINVAL)
+- 1 つ: inet_lookup と inet6_lookup (つながりを先に、なければ listen)、UDP は __udp4_lib_lookup (src が相手のほう)。
+  cookie (SO_COOKIE と同じもの) がちがえば TCP は ENOENT、UDP は ESTALE
+- 答え: struct inet_diag_msg (状態、タイマー: TIME_WAIT、SYN のやりなおし、おくらせた ACK、Recv-Q と Send-Q (TCP の listen は
+  accept を待つ数と backlog)、uid、inode、cookie)、INET_DIAG_SHUTDOWN、SOCKOPT、AF_INET6 の listen と CLOSE の SKV6ONLY、
+  たのめば TOS、TCLASS と CLASS_ID (SO_PRIORITY)、MEMINFO と SKMEMINFO (SO_MEMINFO と同じもの)、CAP_NET_ADMIN なら MARK
+- まだないもの: INET_DIAG_INFO (struct tcp_info: ss -i) と INET_DIAG_CONG、ss -E の知らせ (組には入れるが、ソケットが
+  消えても知らせない)、keepalive と再送のタイマー (ss -o: /proc/net/tcp と同じく持たない)。doc/todo.json の sockdiag-rest
+
+これに合わせて Linux とそろえたもの: accept した子は SOCK_BINDPORT_LOCK を写さない (sk_clone_lock: 閉じればポートを手放し、
+ss の autobound に入る)、AF_INET6 のソケットの IP_MULTICAST_ALL ははじめ 0 (inet6_create)、/proc/net/tcp の tx_queue は
+write_seq - snd_una (cork でためているものも)。
+
+| ldiff | 見るもの | 手本の Linux 7.4-rc7 と |
+|---|---|---|
+| `test/ldiff.sh sockdiag` | 一覧 (状態、家族、ポート、tw、accept を待つ子、bind しただけ、昔の形)、属性、バイトコード 21、1 つ 18、エラー | 295 行同じ |
 
 ## IPv6 (AF_INET6: ::1、写した v4 の番地、eth0)
 
