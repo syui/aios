@@ -97,6 +97,12 @@ pub struct Stats {
     pub snd_wnd: u32,
     pub snd_ws: u8,
     pub rcv_ws: u8,
+    /// ペースの速さを決めた srtt (sk_pacing_rate は tcp_disconnect でも消えない)
+    pace8: u32,
+    /// tcp_disconnect で切った (rx_opt が 0 に: オプションと窓の倍率を見せない)
+    cut: bool,
+    /// tcp_disconnect が write_seq を進めたぶん (max_window + 2: まだ送っていないバイトに見える)
+    pub gap: u32,
 }
 
 impl Default for Stats {
@@ -136,6 +142,9 @@ impl Default for Stats {
             snd_wnd: 0,
             snd_ws: 0,
             rcv_ws: 0,
+            pace8: 0,
+            cut: false,
+            gap: 0,
         }
     }
 }
@@ -158,6 +167,7 @@ impl Stats {
     /// はじめの窓、advmss は timestamp を引いた自分の MSS、mss は送る MSS (mss_cache)、full は tcp_full_space
     pub fn established(&mut self, wnd: u32, ws: u8, clamp: u32, advmss: u32, mss: u32, full: u32, rcv_nxt: u32) {
         self.est = true;
+        self.cut = false;
         self.advmss = advmss;
         self.rcv_wnd = wnd;
         self.rcv_wup = rcv_nxt;
@@ -222,7 +232,34 @@ impl Stats {
             self.mdev_max = self.rttvar;
         }
         self.srtt = (srtt.max(1)).min(u32::MAX as i64) as u32;
+        self.pace8 = self.srtt;
         self.min_rtt = self.min_rtt.min(us.max(1));
+    }
+
+    /// つながりを切った (Linux の tcp_disconnect: RTT の見積もり、受ける MSS、ACK のおくれ、数え、オプションを
+    /// はじめに。窓、MSS、いちばん短い RTT、最後に送った・ACK を受けた時刻、ペースと配った速さはそのまま)。gap は
+    /// write_seq を進めたぶん (max_window + 2)
+    pub fn disconnect(&mut self, gap: u32) {
+        self.cut = true;
+        self.gap = gap;
+        self.srtt = 0;
+        self.mdev = TIMEOUT_INIT_US;
+        self.rcv_mss = MIN_MSS;
+        self.lss = 0;
+        self.ato = 0;
+        self.lrcv = 0;
+        self.bytes_sent = 0;
+        self.bytes_retrans = 0;
+        self.bytes_acked = 0;
+        self.bytes_received = 0;
+        self.segs_out = 0;
+        self.segs_in = 0;
+        self.data_segs_out = 0;
+        self.data_segs_in = 0;
+        self.delivered = 0;
+        self.total_retrans = 0;
+        self.snd_ws = 0;
+        self.rcv_ws = 0;
     }
 
     /// RTO (Linux の __tcp_set_rto: srtt + rttvar を jiffies に切り上げ、TCP_RTO_MAX まで)
@@ -367,14 +404,16 @@ impl Stats {
         t.bytes_received = self.bytes_received;
         t.segs_out = self.segs_out;
         t.segs_in = self.segs_in;
-        t.notsent_bytes = notsent;
+        t.notsent_bytes = notsent.wrapping_add(self.gap);
         t.data_segs_in = self.data_segs_in;
         t.data_segs_out = self.data_segs_out;
         t.delivered = self.delivered;
         t.bytes_sent = self.bytes_sent;
         t.bytes_retrans = self.bytes_retrans;
         if self.est {
-            t.options = OPT_TS | OPT_SACK | OPT_WSCALE;
+            if !self.cut {
+                t.options = OPT_TS | OPT_SACK | OPT_WSCALE;
+            }
             t.snd_ws = self.snd_ws;
             t.rcv_ws = self.rcv_ws;
             t.pmtu = pmtu;
@@ -383,7 +422,7 @@ impl Stats {
             t.rcv_space = self.rcv_space;
             t.snd_wnd = self.snd_wnd;
             t.rcv_wnd = self.rcv_wnd;
-            t.pacing_rate = pacing_rate(mss, t.snd_cwnd, unacked, self.srtt);
+            t.pacing_rate = pacing_rate(mss, t.snd_cwnd, unacked, self.pace8);
             if self.rate_segs != 0 && self.rate_us != 0 {
                 t.delivery_rate = self.rate_segs as u64 * mss as u64 * 1_000_000 / self.rate_us as u64;
             }

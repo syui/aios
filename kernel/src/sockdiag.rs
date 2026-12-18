@@ -15,7 +15,9 @@
 //   SKV6ONLY、CAP_NET_ADMIN なら MARK、INET_DIAG_SOCKOPT、たのめば MEMINFO と SKMEMINFO (SO_MEMINFO と同じもの)。
 //   TCP は、たのめば INET_DIAG_INFO (struct tcp_info: tcpinfo.rs、ss -i) と INET_DIAG_CONG (TCP_CONGESTION の名前)。
 //   tw (TIME_WAIT と fd のない FIN_WAIT2) は MARK だけ
-// - aios がまだ持たないもの: ss -E の知らせ (SKNLGRP_* の組: 入れるが、ソケットが消えても知らせない)
+// - 知らせ (ss -E): ソケットが消えたら、SKNLGRP_INET_TCP_DESTROY、INET_UDP、INET6_TCP、INET6_UDP の組に入っている
+//   ソケットに 1 つ (sock_diag_broadcast_destroy と inet_diag_handler_get_info: seq と pid は 0、inet_diag_msg の
+//   状態と番地とポートと口と cookie と行列だけ、INET_DIAG_PROTOCOL、TCP は INET_DIAG_INFO)。消えるところは inet.rs の gone
 use crate::inet::{self, Diag, InetRef};
 use alloc::vec::Vec;
 
@@ -65,6 +67,7 @@ const INET_DIAG_TOS: u16 = 5;
 const INET_DIAG_TCLASS: u16 = 6;
 const INET_DIAG_SKMEMINFO: u16 = 7;
 const INET_DIAG_SHUTDOWN: u16 = 8;
+const INET_DIAG_PROTOCOL: u16 = 10;
 const INET_DIAG_SKV6ONLY: u16 = 11;
 const INET_DIAG_MARK: u16 = 15;
 const INET_DIAG_CLASS_ID: u16 = 17;
@@ -478,6 +481,34 @@ fn fill(d: &mut Vec<u8>, u: &InetRef, x: &Diag, ext: u8, admin: bool, hd: Hd) {
         }
     }
     put_msg(d, hd.typ, hd.flags, hd.seq, hd.me, &p);
+}
+
+/// ソケットが消えた (Linux の sock_diag_broadcast_destroy: 組に入っているソケットがあるときだけ。答えは
+/// inet_diag_handler_get_info の形: nlmsghdr の flags、seq、pid は 0、inet_diag_msg のタイマー、uid、inode は 0)
+pub fn destroyed(u: &InetRef) {
+    let (group, net) = inet::diag_group(u);
+    if !crate::netlink::has_listeners_in(NETLINK_SOCK_DIAG, group, net) {
+        return;
+    }
+    let x = inet::diag_gone(u);
+    let cookie = inet::diag_cookie(u);
+    let mut p = Vec::with_capacity(368);
+    p.extend_from_slice(&[x.family, x.state, 0, 0]);
+    p.extend_from_slice(&x.sport.to_be_bytes());
+    p.extend_from_slice(&x.dport.to_be_bytes());
+    for w in x.src.iter().chain(x.dst.iter()) {
+        p.extend_from_slice(&w.to_be_bytes());
+    }
+    for v in [x.dev_if, cookie as u32, (cookie >> 32) as u32, 0, x.rqueue, x.wqueue, 0, 0] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+    attr(&mut p, INET_DIAG_PROTOCOL, &[(if x.tcp { IPPROTO_TCP } else { IPPROTO_UDP }) as u8]);
+    if let Some(info) = x.info {
+        attr(&mut p, INET_DIAG_INFO, &info);
+    }
+    let mut d = Vec::with_capacity(NLMSG_HDRLEN + p.len());
+    put_msg(&mut d, SOCK_DIAG_BY_FAMILY, 0, 0, 0, &p);
+    crate::netlink::notify_in(NETLINK_SOCK_DIAG, group, net, d);
 }
 
 // ---- フィルター (inet_diag_bc_audit と inet_diag_bc_run) ----

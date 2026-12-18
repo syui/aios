@@ -68,9 +68,23 @@ static const char *rto(uint32_t v) {
   return b;
 }
 
-// 最後に送った・受けた時刻 (ms 前): つないでいなければ起きてからの時間 (jiffies の 0 から)
+// 最後に送った・受けた時刻 (ms 前)
+// まだない時刻 (jiffies の 0 から: Linux も aios も起きてから 5 分で 1 まわりして小さくなる) は、つないでいない
+// ソケットの tcpi_last_data_sent といまくらべる (起きてからの長さによらない)
+static int never_fd = -1;
+
+static uint32_t never_now(void) {
+  if (never_fd < 0) never_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct ti t;
+  socklen_t len = sizeof t;
+  if (getsockopt(never_fd, IPPROTO_TCP, TCP_INFO, &t, &len) < 0) return 0;
+  return t.last_data_sent;
+}
+
 static const char *ago(uint32_t v) {
-  return v < 30000 ? "now" : v > 100000000u ? "never" : "?";
+  uint32_t n = never_now();
+  if (n - v <= 5000) return "never";
+  return v < 30000 ? "now" : "?";
 }
 
 static const char *rate(uint64_t v) {

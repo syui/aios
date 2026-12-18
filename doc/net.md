@@ -267,12 +267,39 @@ kernel/src/sockdiag.rs (Linux の sock_diag.c、inet_diag.c、tcp_diag.c、udp_d
   accept を待つ数と backlog)、uid、inode、cookie)、INET_DIAG_SHUTDOWN、SOCKOPT、AF_INET6 の listen と CLOSE の SKV6ONLY、
   たのめば TOS、TCLASS と CLASS_ID (SO_PRIORITY)、MEMINFO と SKMEMINFO (SO_MEMINFO と同じもの)、CAP_NET_ADMIN なら MARK、
   TCP には INET_DIAG_INFO (struct tcp_info: ss -i) と INET_DIAG_CONG (下の「tcp_info」)
-- まだないもの: ss -E の知らせ (組には入れるが、ソケットが消えても知らせない)、keepalive と再送のタイマー (ss -o:
-  /proc/net/tcp と同じく持たない)。doc/todo.json の sockdiag-rest
+- 知らせ (ss -E): 下の「消えたときの知らせ」
+- まだないもの: keepalive と再送のタイマー (ss -o: /proc/net/tcp と同じく持たない)。doc/todo.json の sockdiag-rest
 
 これに合わせて Linux とそろえたもの: accept した子は SOCK_BINDPORT_LOCK を写さない (sk_clone_lock: 閉じればポートを手放し、
 ss の autobound に入る)、AF_INET6 のソケットの IP_MULTICAST_ALL ははじめ 0 (inet6_create)、/proc/net/tcp の tx_queue は
 write_seq - snd_una (cork でためているものも)。
+
+### 消えたときの知らせ (ss -E)
+
+ソケットが消えたら (Linux の __sk_free の sock_diag_broadcast_destroy)、SKNLGRP_INET_TCP_DESTROY (1)、INET_UDP (2)、
+INET6_TCP (3)、INET6_UDP (4) のうち家族と protocol の組に入っているソケットに 1 つずつ送る (組に入るのは bind の nl_groups
+か NETLINK_ADD_MEMBERSHIP。root でなくてよい: NL_CFG_F_NONROOT_RECV)。だれも入っていなければ送らない (あとから入っても
+来ない)。形は inet_diag_handler_get_info: nlmsghdr は SOCK_DIAG_BY_FAMILY で flags、seq、pid は 0、recvfrom の nl_groups は
+組のビット。inet_diag_msg は家族、状態、名前のポート (inet_sport: ポートを手放しても残る)、番地、口、cookie、行列だけ
+(タイマー、uid、inode は 0)、そのあと INET_DIAG_PROTOCOL (10)、TCP は INET_DIAG_INFO (struct tcp_info: 状態は CLOSE、
+unacked と backoff は 0)。
+
+- 消えるとき (inet.rs の gone。1 つのソケットに 1 度): TCP は fd のないものが CLOSE になったとき (作っただけ、bind した
+  だけ、listen、LAST_ACK の終わり、RST、読んでいないものがあって閉じた、SO_LINGER 0) と、fd のないものが TIME_WAIT か
+  FIN_WAIT2 の小さな tw にかわるとき (FIN の ACK が来たとき。Linux はそこで小さな tw を作ってソケットを消す)。listen を
+  閉じたときは、accept されていない子 (切られたもの) が先、listen があと。UDP は最後の fd が閉じたとき (dup や fork の
+  子が持っていればそのあと)
+- 状態: TCP はみな CLOSE (7)、UDP はつないだものなら ESTABLISHED (1) のまま
+- 行列: TCP は rcv_nxt - copied_seq (読まなかった FIN の 1 も) と write_seq - snd_una、UDP は読んでいないものの truesize
+  と、送る行列は -1 (4294967295: sk_wmem_alloc_get は消えるときには 0 - 1)。ss は Send-Q に -1 と出す
+- 切った (tcp_disconnect: SO_LINGER 0、accept されていない子) もの: 相手のポートは 0、番地は bind で決めていなければ 0、
+  write_seq は max_window + 2 進む (Send-Q と notsent が 65538)。tcp_info の RTT、rcv_mss (88)、ato、数え、オプションと
+  窓の倍率ははじめにもどる (窓、MSS、いちばん短い RTT、ペースはそのまま)。connect(AF_UNSPEC) のあとの TCP_INFO も同じ。
+  RST も窓を選びなおす (tcp_transmit_skb の tcp_select_window)
+- eth0 の TCP は close のときに送る (Linux は FIN をやりとりしてから)。tcp_info はそのときのもの
+
+これに合わせて Linux 7.4 とそろえたもの: UDP のデータグラムの truesize (受ける行列と SO_MEMINFO の数え: 小さな頭の箱が
+640 から 704 に。頭は IPv4 が中身 + 59、IPv6 が中身 + 64)、FIN の ACK でも配った速さ (delivery_rate) を測る。
 
 ### tcp_info (ss -i)
 
@@ -301,6 +328,7 @@ INET_DIAG_INFO で出す。TCP のソケットにはそのあと INET_DIAG_CONG 
 |---|---|---|
 | `test/ldiff.sh sockdiag` | 一覧 (状態、家族、ポート、tw、accept を待つ子、bind しただけ、昔の形)、属性、バイトコード 21、1 つ 18、エラー | 295 行同じ |
 | `test/ldiff.sh tcpinfo` | 作っただけ、listen、つながったあと、データ (100、1000、600 バイト、TCP_NODELAY の 3 つ)、FIN、sock_diag の INFO と CONG、getsockopt の長さ、TCP_CONGESTION、TCP_MAXSEG、IPv6、UDP | 165 行同じ |
+| `test/ldiff.sh diagdestroy` | 消えたときの知らせ: 作っただけ、bind、listen と accept を待つ子、自分から・相手から閉じる、RST、SO_LINGER 0、IPv6、UDP (つないだもの、読んでいないもの)、組のえらびかた、dup、子のプロセスの終わり、だれも聞いていないとき | 180 行同じ |
 
 ## IPv6 (AF_INET6: ::1、写した v4 の番地、eth0)
 
