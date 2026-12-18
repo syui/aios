@@ -20,6 +20,7 @@ if [ "$CARCH" = x86_64 ]; then
   optdepends+=('nvidia: NVIDIA の GPU を使うとき (RTX 20 番台から)' 'amd-ucode: AMD の CPU のマイクロコード (entry に initrd /amd-ucode.img)')
 fi
 backup=(boot/loader/entries/aios.conf)
+install=aikernel.install
 
 pkgver() {
   cd "$startdir/../../.."

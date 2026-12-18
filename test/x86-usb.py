@@ -27,12 +27,14 @@ MIB = 1 << 20
 INIT = r"""#!/bin/busybox sh
 /bin/busybox --install -s /bin
 export PATH=/bin
-mount -t proc p /proc; mount -t sysfs s /sys; mount -t tmpfs t /tmp
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t tmpfs t /tmp; mkdir /etc
+printf 'root:x:0:0::/:/bin/sh\nai:x:1000:1000::/:/bin/sh\nnobody:x:65534:65534::/:/bin/sh\n' > /etc/passwd; printf 'input:x:994:ai\n' > /etc/group
 for m in usbhid usb_storage; do echo "aios-module $m" > /tmp/$m.ko; insmod /tmp/$m.ko; done
 devs() { for d in /sys/bus/usb/devices/*; do [ -e $d/idVendor ] && echo "$1: ${d##*/} $(cat $d/speed) $(cat $d/product)"; done; }
+who() { echo "who $1: $(stat -c '%a %u:%g' /dev/input/event* | sort -u) $(stat -Lc '%a %u:%g' /proc/self/fd/0 < $2) $(for u in ai nobody; do su $u -s /bin/sh -c ": <> $2" 2> /dev/null && echo $u; done)"; }
 ev() { od -An -v -w24 -t d2 $1 | awk '$9 && $9 != 4 {printf "%d/%d/%d ", $9, $10, $11}'; }
 named() { for e in /sys/class/input/event*; do [ "$(cat $e/device/name)" = "QEMU QEMU USB $1" ] && echo /dev/input/${e##*/}; done | head -1; }
-devs at
+devs at; who at $(named Keyboard)
 cat $(named Keyboard) > /tmp/k & cat $(named Mouse) > /tmp/m &
 sleep 0.5; echo "@MON sendkey a; sendkey shift-b; mouse_move 5 7; mouse_button 1; mouse_button 0"; sleep 3
 echo "keys: $(ev /tmp/k)"; echo "mouse: $(ev /tmp/m)"
@@ -41,13 +43,13 @@ dd if=/tmp/r of=/dev/sda bs=1M conv=fsync 2>/dev/null; echo 3 > /proc/sys/vm/dro
 [ "$(dd if=/dev/sda bs=64k count=256 2>/dev/null | md5sum)" = "$a" ] && echo "disk: same"
 echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/sda of=/dev/null bs=64k 2>/tmp/dd & sleep 0.2
 echo "@MON device_del st; device_del k"; wait $!; sleep 1.5; if grep -qE 'I/O error|Input/output error' /tmp/dd || [ "$(awk '/bytes/ {print $1}' /tmp/dd)" -lt 67108864 ]; then echo "pulled out: the read ended"; fi; devs gone; ls /dev/sda 2>/dev/null
-echo "@MON device_add usb-kbd,id=k2,bus=KBUS"; sleep 2.5; devs back
+echo "@MON device_add usb-kbd,id=k2,bus=KBUS"; sleep 2.5; devs back; who back $(named Keyboard)
 cat $(named Keyboard) > /tmp/k2 & sleep 0.5; echo "@MON sendkey c"; sleep 1; echo "keys again: $(ev /tmp/k2)"
 echo "x86-usb: done"; poweroff -f
 """
 EHCI = ["-device", "ich9-usb-ehci2,id=a,addr=0x1a.7,multifunction=on", "-device", "ich9-usb-uhci4,masterbus=a.0,firstport=0,addr=0x1a.0,multifunction=on",
         "-device", "ich9-usb-ehci1,id=h,addr=0x1d.7,multifunction=on", "-device", "ich9-usb-uhci1,masterbus=h.0,firstport=0,addr=0x1d.0,multifunction=on"]
-KEYS = ["keys: 1/30/1 1/30/0 1/42/1 1/48/1 1/48/0 1/42/0 \n", "mouse: 2/0/5 2/1/7 1/272/1 1/272/0 \n", "disk: same", "pulled out: the read ended", "keys again: 1/46/1 1/46/0 \n", "x86-usb: done"]
+KEYS = ["who at: 660 0:994 660 0:994 ai\n", "who back: 660 0:994 660 0:994 ai\n", "keys: 1/30/1 1/30/0 1/42/1 1/48/1 1/48/0 1/42/0 \n", "mouse: 2/0/5 2/1/7 1/272/1 1/272/0 \n", "disk: same", "pulled out: the read ended", "keys again: 1/46/1 1/46/0 \n", "x86-usb: done"]
 
 
 def tool(name):

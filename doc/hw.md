@@ -207,6 +207,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。書き込みの
   キャッシュ (VWC) があれば Flush のコマンドで書き出す (下の「書きこみのキャッシュ」)。まだ: いくつものキュー、FUA、
   /dev/nvme0
+- evdev の許可: /dev/input/eventN は 0660 root:input (994)。読めれば人の打った字がみな見え、書ければかわりに打てるので、root と
+  input のグループの人だけ。Linux では udev がそうするが、aios にはないので、カーネルがはじめからそう作る。/etc/group の input は
+  base が置き、なければ aikernel のパッケージが足す (ないと aiwm がキーボードとマウスを開けない)。aibox の中には /dev/input がない
 - evdev (kernel/src/input.rs、Linux の drivers/input/evdev.c と input.c): /dev/input/eventN は開いた fd ごとにイベントの
   輪を持ち (evdev_client)、どの fd も同じイベントを読む。輪の大きさは 1 つの SYN_REPORT までの数の見こみ
   (input_estimate_events_per_packet) の 8 つぶんで、64 より小さくない 2 の冪。あふれたら読まれていないものを捨てて

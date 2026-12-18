@@ -1,0 +1,12 @@
+# /dev/input/eventN は root と input (994) のグループの人だけが読み書きできる。/etc/group は手で変えてあると上書きされず、
+# グループがないまま起動するとデスクトップがキーボードとマウスを開けないので、なければここで足す (人は wheel と同じ)
+post_install() {
+  if ! grep -q '^input:' /etc/group && ! grep -q '^[^:]*:[^:]*:994:' /etc/group; then
+    echo "input:x:994:$(sed -n 's/^wheel:[^:]*:[^:]*://p' /etc/group)" >> /etc/group
+  fi
+  grep -q '^input:[^:]*:994:' /etc/group || echo "aikernel: /etc/group: input should be 994, or the desktop cannot open /dev/input" >&2
+}
+
+post_upgrade() {
+  post_install
+}

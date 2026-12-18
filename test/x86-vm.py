@@ -111,7 +111,7 @@ def root(what, names):
     put("bin/fetch", FETCH)
     put("init", INIT)
     put("etc/passwd", "root:x:0:0:root:/root:/bin/sh\nai:x:1000:1000:ai:/home/ai:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n", 0o644)
-    put("etc/group", "root:x:0:\nai:x:1000:\nnobody:x:65534:\n", 0o644)
+    put("etc/group", "root:x:0:\ninput:x:994:ai\nai:x:1000:\nnobody:x:65534:\n", 0o644)
     todo = ""
     if "ctests" in what:
         todo += "sh /t/vm-ctests.sh run %s\n" % " ".join(names)

@@ -52,19 +52,25 @@ pub fn init(disk: Option<DiskRoot>) {
 }
 
 /// 装置のノード (Linux の devtmpfs: 装置を見つけたもの (block、gpu、sound、input) が add_dev で置く)。/dev ができる前
-/// (起動のとき) なら覚えておいて setup_dirs で作り、あと (modprobe) ならすぐに作る。(/dev の下のパス, mode, ブロックか, major, minor)
-static DEV_NODES: crate::spinlock::SpinLock<Option<alloc::vec::Vec<(String, u32, bool, u32, u32)>>> = crate::spinlock::SpinLock::new(Some(alloc::vec::Vec::new()));
+/// (起動のとき) なら覚えておいて setup_dirs で作り、あと (modprobe) ならすぐに作る。(/dev の下のパス, mode, グループ,
+/// ブロックか, major, minor)
+static DEV_NODES: crate::spinlock::SpinLock<Option<alloc::vec::Vec<(String, u32, u32, bool, u32, u32)>>> = crate::spinlock::SpinLock::new(Some(alloc::vec::Vec::new()));
 
 /// /dev/PATH に装置のノードを (blk ならブロックデバイス)。同じ名前で番号か種類がちがうものがあれば作りなおす
 pub fn add_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
+    add_dev_group(path, mode, 0, blk, ma, mi);
+}
+
+/// add_dev と同じで、root と gid のグループのものに (Linux の devtmpfs の devnode が返す gid)
+pub fn add_dev_group(path: &str, mode: u32, gid: u32, blk: bool, ma: u32, mi: u32) {
     {
         let mut g = DEV_NODES.lock();
         if let Some(l) = g.as_mut() {
-            l.push((String::from(path), mode, blk, ma, mi));
+            l.push((String::from(path), mode, gid, blk, ma, mi));
             return;
         }
     }
-    make_dev(path, mode, blk, ma, mi);
+    make_dev(path, mode, gid, blk, ma, mi);
 }
 
 /// /dev/PATH の装置のノードを消す (Linux の devtmpfs の delete_path: 番号と種類が同じものだけ)
@@ -72,7 +78,7 @@ pub fn remove_dev(path: &str, blk: bool, ma: u32, mi: u32) {
     {
         let mut g = DEV_NODES.lock();
         if let Some(l) = g.as_mut() {
-            l.retain(|(p, _, b, a, i)| !(p == path && *b == blk && *a == ma && *i == mi));
+            l.retain(|(p, _, _, b, a, i)| !(p == path && *b == blk && *a == ma && *i == mi));
             return;
         }
     }
@@ -124,7 +130,7 @@ fn make_dev_link(path: &str, to: &str) {
     }
 }
 
-fn make_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
+fn make_dev(path: &str, mode: u32, gid: u32, blk: bool, ma: u32, mi: u32) {
     let (dir, name) = path.rsplit_once('/').map_or(("dev".into(), path), |(d, n)| (alloc::format!("dev/{}", d), n));
     let Ok(d) = dev_dir(&dir) else { return };
     let ty = if blk { vfs::S_IFBLK } else { vfs::S_IFCHR };
@@ -135,6 +141,9 @@ fn make_dev(path: &str, mode: u32, blk: bool, ma: u32, mi: u32) {
         let _ = d.unlink(name, false);
     }
     if let Ok(new) = d.create(name, mode, if blk { NewNode::Blk(ma, mi) } else { NewNode::Dev(ma, mi) }) {
+        if gid != 0 {
+            let _ = new.set_owner(None, Some(gid));
+        }
         // あとからつないだ装置を待つ人に (Linux の devtmpfs は vfs_mknod なので、inotify にも出る)
         crate::vfs::notify::entry(&d, name, &new, crate::vfs::notify::IN_CREATE);
     }
@@ -165,8 +174,8 @@ fn setup_dirs() {
 
     // 起動のときに見つけた装置 (ディスクと区画 /dev/vda、/dev/vda1 ...: add_dev)。ここからあとはすぐに作る
     let pending = DEV_NODES.lock().take().unwrap_or_default();
-    for (path, mode, blk, ma, mi) in pending {
-        make_dev(&path, mode, blk, ma, mi);
+    for (path, mode, gid, blk, ma, mi) in pending {
+        make_dev(&path, mode, gid, blk, ma, mi);
     }
     let links = core::mem::take(&mut *DEV_LINKS.lock());
     for (path, to) in links {
