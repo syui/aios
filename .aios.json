@@ -39,7 +39,7 @@
       "disk": { "nvme": "qemu", "sd": "qemu", "virtio_blk": "qemu" },
       "gpu": { "gpu": "qemu", "nvdrm": "real", "nvidia": "real", "virtgpu": "qemu" },
       "input": { "playstation": "real", "usbhid": "real" },
-      "net": { "r8169": "real", "virtio_net": "qemu" },
+      "net": { "ax88772": "qemu", "r8169": "real", "virtio_net": "qemu" },
       "rng": { "bcm2835_rng": "qemu", "virtio_rng": "qemu" },
       "sound": { "hda": "real", "virtio_snd": "qemu" },
       "usb": { "ehci": "qemu", "usbstor": "real", "xhci": "real" }

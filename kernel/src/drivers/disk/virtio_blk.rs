@@ -42,6 +42,8 @@ const F_TOPOLOGY: u64 = 1 << 10;
 /// T_DISCARD と T_WRITE_ZEROES (設定の 36 バイトめからそれぞれの上限)
 const F_DISCARD: u64 = 1 << 13;
 const F_WRITE_ZEROES: u64 = 1 << 14;
+/// 記述子の表を 1 つの記述子から指せる (virtio.rs の probe がいつも話しあう)
+const F_INDIRECT_DESC: u64 = 1 << 28;
 /// 設定の writeback のところ (struct virtio_blk_config の wce)
 const CFG_WCE: usize = 32;
 
@@ -64,9 +66,11 @@ struct Range {
 }
 
 /// 設定から形を読む (Linux の virtblk_read_limits と virtblk_getgeo。話しあわなかったものと 0 は Linux の
-/// blk_validate_limits の既定)。feats は話しあった機能、segs は 1 つの要求のかたまりの数、depth はキューの大きさ
-/// (Linux の virtblk_probe の queue_depth: INDIRECT_DESC があれば記述子の数のまま)
-fn read_limits(mmio: &Mmio, feats: u64, segs: usize, depth: usize) -> Limits {
+/// blk_validate_limits の既定)。feats は話しあった機能、segs は 1 つの要求のかたまりの数、max は装置の言うキューの上限。
+/// depth は Linux の virtblk_probe の queue_depth: Linux は輪を上限の大きさで作り、INDIRECT_DESC があれば記述子の数のまま、
+/// なければ半分。aios の輪は 1 ページ (256) までで要求もいちどに 1 つだが、/sys の nr_requests などは Linux と同じ数に
+fn read_limits(mmio: &Mmio, feats: u64, segs: usize, max: usize) -> Limits {
+    let depth = if feats & F_INDIRECT_DESC != 0 { max } else { max / 2 };
     let has = |f: u64| feats & f != 0;
     let logical = if has(F_BLK_SIZE) { mmio.config32(20) } else { SECTOR as u32 };
     let logical = if logical.is_power_of_two() && (SECTOR as u32..=4096).contains(&logical) { logical } else { SECTOR as u32 };
@@ -102,6 +106,9 @@ fn read_limits(mmio: &Mmio, feats: u64, segs: usize, depth: usize) -> Limits {
         discard_segs,
         zeroes_max,
         geometry,
+        dma_align: logical - 1,
+        integrity_segs: 0,
+        virt_boundary: 0,
     }
 }
 
@@ -145,7 +152,7 @@ pub fn init() -> bool {
     let segs = seg_max.clamp(1, size - 2);
     let (flush, wce) = (feats & F_FLUSH != 0, feats & F_CONFIG_WCE != 0);
     let writeback = if wce { mmio.config8(CFG_WCE) != 0 } else { flush };
-    let lim = read_limits(&mmio, feats, segs, size);
+    let lim = read_limits(&mmio, feats, segs, max);
     println!("virtio-blk: {} MiB, {} segments a request", capacity * SECTOR as u64 / (1024 * 1024), segs);
     crate::irqact::request(mmio.irq, |id| {
         intr(id);

@@ -38,6 +38,7 @@ mod sem;
 mod console;
 mod tty;
 mod block;
+mod blkqueue;
 mod cred;
 mod security;
 mod debug;
@@ -140,7 +141,7 @@ use drivers::gpu::{gpu, virtgpu};
 #[cfg(aios_nvidia)]
 use drivers::gpu::{nvdrm, nvidia};
 use drivers::input::{playstation, usbhid};
-use drivers::net::{r8169, virtio_net};
+use drivers::net::{ax88772, r8169, virtio_net};
 use drivers::rng::{bcm2835_rng, virtio_rng};
 use drivers::sound::{hda, virtio_snd};
 use drivers::usb::{ehci, usbstor, xhci};

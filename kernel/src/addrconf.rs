@@ -306,7 +306,7 @@ pub fn mld_src() -> Option<u128> {
     ST.get().as_ref().map(|s| s.addrs.iter().find(|a| is_link_local(a.addr) && a.usable()).map_or(0, |a| a.addr))
 }
 
-/// eth0 を起こした (net::init): link-local の番地を
+/// eth0 のリンクが上がった (net.rs の attach か config_changed): link-local の番地を
 pub fn init(mac: [u8; 6]) {
     let now = ms();
     let ll = 0xfe80u128 << 112 | eui64(mac);
@@ -316,6 +316,17 @@ pub fn init(mac: [u8; 6]) {
     // RS は link-local の DAD がおわってから (next_rs はそのときに)
     let next_rs = if dad.is_some() { u64::MAX } else { now };
     *ST.get() = Some(State { mac, addrs: alloc::vec![a], prefixes: Vec::new(), uprefixes: Vec::new(), uroutes: Vec::new(), router: None, ra_seen: false, next_rs, rs_gap: 4000, rs_sent: false, ra_rcvd: false, pmtu: Vec::new(), desync: u32::MAX });
+    changed();
+}
+
+/// eth0 の IPv6 が始まっていないか (リンクがまだ上がらないか、eth0 がない)
+pub fn is_down() -> bool {
+    ST.get().is_none()
+}
+
+/// eth0 がなくなった (addrconf_ifdown): 番地、prefix、道、ルーターをみな忘れる
+pub fn down() {
+    *ST.get() = None;
     changed();
 }
 

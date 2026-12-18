@@ -839,9 +839,25 @@ fn probe(k: usize) -> Result<(), i64> {
     let s = STORS.get()[k].as_mut().ok_or(-ENODEV)?;
     (s.blocks, s.bsize, s.ro, s.index, s.wce, s.fua) = (blocks, bsize, ro, index, wce, fua);
     let name = sd_name(index);
-    // 先読み (Linux の blk_apply_bdi_limits: 回るディスクで io_opt がなければ max_sectors の 2 倍、128 KiB より小さくは
-    // しない)
-    let ra_kb = (s.max_sectors as u32).max(128);
+    // queue/ に見せるもの (Linux の sd: 回るディスク、add_random、1 つの要求は max_sectors まで、タグは can_queue の 1、
+    // タイムアウトは SD_TIMEOUT の 30 秒)。先読みは blkqueue.rs が blk_apply_bdi_limits で (max_sectors の 2 倍、
+    // 128 KiB より小さくはしない)
+    let hw = crate::blkqueue::Hw {
+        rotational: true,
+        add_random: true,
+        wc: wce,
+        fua,
+        max_hw_sectors: s.max_sectors as u32,
+        logical: bsize,
+        physical: bsize,
+        io_min: bsize,
+        io_opt: 0,
+        discard_gran: 0,
+        discard_max: 0,
+        wzeroes_unmap: 0,
+        depth: 1,
+        timeout_ms: Some(30000),
+    };
     let g = Gendisk {
         name: name.clone(),
         major: SD_MAJOR,
@@ -857,7 +873,7 @@ fn probe(k: usize) -> Result<(), i64> {
         wce,
         kinds: Vec::new(),
         io: Vec::new(),
-        ra_kb,
+        hw,
         seq: 0,
         uuids: Vec::new(),
         dead: false,

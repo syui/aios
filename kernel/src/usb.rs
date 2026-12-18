@@ -8,14 +8,14 @@
 //              と同じ順)、つながったポートをリセットして数える (HS のハブの下の LS と FS の装置は、そのハブの TT を通る)
 //   つなぐ     つないだり外したりは kthread の usb-hub (Linux の hub_wq): ルートのポートはコントローラの知らせ
 //              (Event::Port)、ハブのポートはハブの状態の変化の割り込みの端点で知り、外れた装置 (とその下) を evdev、
-//              /dev/bus/usb、/sys から消し、つながった装置を数える (devnum は Linux の choose_devnum)。usbstor.rs にも
-//              知らせる (外したら remove、数えおわったら added)
+//              /dev/bus/usb、/sys から消し、つながった装置を数える (devnum は Linux の choose_devnum)。usbstor.rs と
+//              ax88772.rs にも知らせる (外したら remove、数えおわったら added)
 //   HID        HID の口 (class 3) の割り込みの IN の端点を開き、SET_IDLE (0)、report descriptor を usbhid.rs で読んで
 //              /dev/input/eventN に (名前は Linux と同じ「メーカー 製品」、id は BUS_USB と bcdHID)。report の届くたびに
 //              受けるところを出しなおす。しくじった転送は、間をあけて出しなおし (Linux の hid_io_error)、止まった端点
 //              (STALL) は CLEAR_FEATURE で起こす (できるコントローラだけ: Hcd の retry)
-//   usbfs      ドライバのない口の転送 (usbfs.rs の CONTROL、BULK、SUBMITURB) と usbstor.rs の Bulk-Only: submit で出し、
-//              終わると Urb の done (usbfs::done か usbstor::done)。とりやめは cancel。ルートハブへの制御転送は
+//   usbfs      ドライバのない口の転送 (usbfs.rs の CONTROL、BULK、SUBMITURB)、usbstor.rs の Bulk-Only と ax88772.rs の
+//              LAN: submit で出し、終わると Urb の done (それぞれの done。その中からは submit できない)。とりやめは cancel。ルートハブへの制御転送は
 //              root_control が答える (Linux の hcd.c の rh_call_control。ポートの状態とハブの descriptor は Hcd が)
 //   割り込み   コントローラの線 (xHCI は MSI-X、EHCI は INTx) と、来なかったときのためのタイマ
 //
@@ -135,7 +135,7 @@ pub trait Hcd {
         false
     }
 
-    /// usbfs と usbstor の転送 (終わると Urb の done)。cds は装置の設定の descriptor
+    /// ドライバと usbfs の転送 (終わると Urb の done)。cds は装置の設定の descriptor
     fn submit(&mut self, id: u32, u: &Urb, segs: &[Seg], cds: &[Vec<u8>]) -> Result<(), i64>;
     /// 転送 urb をとりやめて status で終える。知らない番号なら false
     fn cancel(&mut self, urb: u64, status: i64) -> bool;
@@ -760,6 +760,7 @@ pub fn hub_work() -> bool {
     while !ADDED.get().is_empty() {
         let (b, k) = ADDED.get().remove(0);
         crate::usbstor::added(b, k);
+        crate::ax88772::added();
     }
     work
 }
@@ -876,8 +877,11 @@ fn disconnect(h: usize, b: usize, i: usize) {
         .collect();
     under.sort_by(|a, b| b.cmp(a));
     for (_, k) in under {
-        let Some(u) = bu.devs[k].take() else { continue };
+        let Some(u) = bu.devs[k].as_ref() else { continue };
         println!("usb {}-{}: USB disconnect, device number {}", bu.num, u.devpath(), u.devnum);
+        // eth0 が消える知らせに、のっていた口の名前がいる
+        crate::ax88772::remove(b as u8, k as u8);
+        let Some(u) = bu.devs[k].take() else { continue };
         for x in &u.hids {
             crate::input::remove(x.input);
         }
@@ -894,7 +898,7 @@ fn disconnect(h: usize, b: usize, i: usize) {
 
 /// usbfs と usbstor が出す転送 (Linux の struct urb のうち、コントローラに渡すもの)
 pub struct Urb {
-    /// 番号 (終わると done に: usbfs::done か usbstor::done)
+    /// 番号 (終わると done に: usbfs.rs、usbstor.rs と ax88772.rs で分けてある)
     pub id: u64,
     pub done: fn(u64, i32, usize),
     /// 端点の番地 (0 は制御)
@@ -1056,6 +1060,7 @@ fn intr(irq: u32) {
             service(h);
         }
     }
+    crate::ax88772::bottom();
 }
 
 /// タイマから: 割り込みが来なかったときのためと、しくじった割り込みの転送を出しなおすため
@@ -1064,6 +1069,7 @@ fn poll() {
         service(h);
         retries(h);
     }
+    crate::ax88772::bottom();
 }
 
 // ---- /sys に見せるもの (sysusb.rs が木の形と中身を。Linux の drivers/usb/core/sysfs.c が読む struct usb_device) ----

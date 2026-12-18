@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 
 const EACCES: i64 = 13;
 const ENXIO: i64 = 6;
+const ENODEV: i64 = 19;
 const EOPNOTSUPP: i64 = 95;
 /// bsg の major (Linux は空いている文字デバイスの番号から。手本の Linux と同じ 252)
 pub const BSG_MAJOR: u32 = 252;
@@ -269,9 +270,6 @@ const QUEUE_FILES: [(&str, u32, &str); 50] = [
     ("zoned", 0o444, "none"),
     ("iosched", 0, ""),
 ];
-/// queue/iosched の mq-deadline のつまみ (Linux の deadline_attrs と既定の値: ms)
-pub const IOSCHED_FILES: [(&str, &str); 6] =
-    [("fifo_batch", "16"), ("front_merges", "1"), ("prio_aging_expire", "10000"), ("read_expire", "500"), ("write_expire", "5000"), ("writes_starved", "2")];
 /// 区画のファイル (Linux の part_attrs と uevent)
 const PART_FILES: [(&str, u32); 10] = [
     ("alignment_offset", 0o444),
@@ -288,6 +286,12 @@ const PART_FILES: [(&str, u32); 10] = [
 
 fn st(k: u8) -> Option<&'static Stor> {
     stor(k)
+}
+
+/// queue/ のつまみの鍵 (diskseq) と、ドライバの決めるもの
+fn qhw(k: u8) -> Option<(u64, crate::blkqueue::Hw)> {
+    let d = st(k).filter(|s| s.disk != 0)?.disk;
+    Some((crate::blkqueue::key(d), crate::block::queue_hw(d)))
 }
 
 /// ディスク (sd がついたもの)
@@ -604,7 +608,9 @@ pub fn children(n: S) -> Vec<(String, S)> {
         }
         S::DiskSub(k, 1) => v.push(("0".into(), S::Mq0(k))),
         S::DiskSub(k, 2) => {
-            for (f, x) in QUEUE_FILES.iter().enumerate() {
+            // iosched/ はエレベーターが none のときない
+            let elv = qhw(k).is_some_and(|(key, hw)| !crate::blkqueue::iosched_files(key, &hw).is_empty());
+            for (f, x) in QUEUE_FILES.iter().enumerate().filter(|(_, x)| x.1 != 0 || elv) {
                 v.push((x.0.into(), if x.1 == 0 { S::Iosched(k) } else { S::QueueFile(k, f as u8) }));
             }
         }
@@ -612,7 +618,14 @@ pub fn children(n: S) -> Vec<(String, S)> {
             v.extend(MQ_FILES.iter().enumerate().map(|(f, x)| ((*x).into(), S::Mq0File(k, f as u8))));
             v.extend((0..crate::smp::online().max(1).min(256)).map(|c| (format!("cpu{}", c), S::Mq0Cpu(k, c as u8))));
         }
-        S::Iosched(k) => v.extend(IOSCHED_FILES.iter().enumerate().map(|(f, x)| (x.0.into(), S::IoschedFile(k, f as u8)))),
+        S::Iosched(k) => {
+            if let Some((key, hw)) = qhw(k) {
+                for &f in crate::blkqueue::iosched_files(key, &hw) {
+                    let i = crate::blkqueue::IOSCHED.iter().position(|&x| x == f).unwrap_or(0);
+                    v.push((f.into(), S::IoschedFile(k, i as u8)));
+                }
+            }
+        }
         S::Part(k, n) => {
             v.extend(PART_FILES.iter().enumerate().map(|(f, x)| (x.0.into(), S::PartFile(k, n, f as u8))));
             v.push(("holders".into(), S::PartHolders(k, n)));
@@ -694,17 +707,16 @@ pub fn read(n: S) -> Result<Vec<u8>, i64> {
         S::Mq0File(_, 1) => "0\n".into(),
         // タグはホストの can_queue (1)
         S::Mq0File(..) => "1\n".into(),
+        // 書けるつまみと、それで変わるもの (fua、max_hw_sectors_kb、write_cache なども) は blkqueue.rs
         S::QueueFile(k, f) => {
-            let (s, g) = (st(k).ok_or(-ENOENT)?, gd(k).ok_or(-ENOENT)?);
-            match QUEUE_FILES[f as usize] {
-                ("fua", ..) => format!("{}\n", s.fua as u8),
-                ("max_hw_sectors_kb" | "max_sectors_kb", ..) => format!("{}\n", s.max_sectors / 2),
-                ("read_ahead_kb", ..) => format!("{}\n", g.ra_kb),
-                ("write_cache", ..) => if s.wce { "write back\n" } else { "write through\n" }.into(),
-                (_, _, v) => format!("{}\n", v),
-            }
+            let (key, hw) = qhw(k).ok_or(-ENOENT)?;
+            let (name, _, v) = QUEUE_FILES[f as usize];
+            crate::blkqueue::show(key, &hw, name).unwrap_or_else(|| format!("{}\n", v))
         }
-        S::IoschedFile(_, f) => format!("{}\n", IOSCHED_FILES[f as usize].1),
+        S::IoschedFile(k, f) => {
+            let (key, hw) = qhw(k).ok_or(-ENOENT)?;
+            crate::blkqueue::iosched_show(key, &hw, f as usize)?
+        }
         _ => return Err(-EINVAL),
     };
     Ok(s.into_bytes())
@@ -838,7 +850,16 @@ pub fn write(n: S, b: &[u8]) -> Result<usize, i64> {
         S::ClsFile(_, 3, f) if SDISK_FILES[f as usize].0 == "uevent" => Ok(b.len()),
         S::DiskFile(_, f) if matches!(DISK_FILES[f as usize].0, "uevent" | "events_poll_msecs") => Ok(b.len()),
         S::PartFile(_, _, 9) => Ok(b.len()),
-        // ほかの書けるもの (つまみ、装置を消す、探しなおすなど) は、まだできない
+        // queue/ のつまみと、エレベーターのつまみ (blkqueue.rs)
+        S::QueueFile(k, f) if writable => {
+            let (key, hw) = qhw(k).ok_or(-ENODEV)?;
+            crate::blkqueue::store(key, &hw, QUEUE_FILES[f as usize].0, b).unwrap_or(Err(-EOPNOTSUPP))
+        }
+        S::IoschedFile(k, f) => {
+            let (key, hw) = qhw(k).ok_or(-ENODEV)?;
+            crate::blkqueue::iosched_store(key, &hw, f as usize, b)
+        }
+        // ほかの書けるもの (装置を消す、探しなおすなど) は、まだできない
         _ if writable => Err(-EOPNOTSUPP),
         _ => Err(-EACCES),
     }

@@ -22,6 +22,7 @@ pub mod input {
     pub mod usbhid;
 }
 pub mod net {
+    pub mod ax88772;
     pub mod r8169;
     pub mod virtio_net;
 }

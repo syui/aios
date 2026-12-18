@@ -1,4 +1,5 @@
-// モジュール: カーネルに入っているが、起動しただけでは動かさないドライバ (画面、キーボードやマウス (virtio と USB)、音)
+// モジュール: カーネルに入っているが、起動しただけでは動かさないドライバ (画面、キーボードやマウス (virtio と USB)、音、USB の
+// ストレージと LAN)
 //
 // aios のカーネルはあとから中身を読み込めないので、ドライバはぜんぶ中に入っていて、
 // modprobe (finit_module) で起こす。/usr/lib/modules/NAME.ko (unix パッケージ) は
@@ -15,13 +16,14 @@ struct Module {
     loaded: bool,
 }
 
-static MODULES: Bkl<[Module; 6]> = Bkl::new([
+static MODULES: Bkl<[Module; 7]> = Bkl::new([
     Module { name: "virtio_gpu", init: crate::gpu::init, loaded: false },
     Module { name: "virtio_input", init: input_init, loaded: false },
     Module { name: "virtio_snd", init: crate::virtio_snd::init, loaded: false },
     Module { name: "snd_hda_intel", init: crate::hda::init, loaded: false },
     Module { name: "usbhid", init: crate::usb::init, loaded: false },
     Module { name: "usb_storage", init: crate::usbstor::init, loaded: false },
+    Module { name: "asix", init: crate::ax88772::init, loaded: false },
 ]);
 
 fn input_init() -> bool {
@@ -30,7 +32,7 @@ fn input_init() -> bool {
 }
 
 #[track_caller]
-fn modules() -> &'static mut [Module; 6] {
+fn modules() -> &'static mut [Module; 7] {
     MODULES.get()
 }
 

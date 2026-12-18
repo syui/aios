@@ -44,10 +44,15 @@ pub struct Limits {
     pub zeroes_max: u32,
     /// ディスクの言う (cylinders, heads, sectors) (virtio-blk の GEOMETRY)
     pub geometry: Option<(u16, u8, u8)>,
+    /// 中身のメモリのそろえ - 1 (dma_alignment: 既定は論理ブロック、NVMe は 4 バイト)
+    pub dma_align: u32,
+    /// max_integrity_segments (NVMe の PCIe は 1) と virt_boundary_mask (SGL のない NVMe はページ - 1)
+    pub integrity_segs: u32,
+    pub virt_boundary: u32,
 }
 
 impl Limits {
-    const fn of(logical: u32) -> Limits {
+    pub const fn of(logical: u32) -> Limits {
         Limits {
             logical,
             physical: logical,
@@ -61,6 +66,9 @@ impl Limits {
             discard_segs: 0,
             zeroes_max: 0,
             geometry: None,
+            dma_align: logical - 1,
+            integrity_segs: 0,
+            virt_boundary: 0,
         }
     }
 }
@@ -168,8 +176,8 @@ pub struct Gendisk {
     pub wce: bool,
     /// 区画ごとの読み書きの数 (IO と同じ形: [番号] = 読んだ回数、セクタ、ms、書いた回数、セクタ、ms)
     pub io: alloc::vec::Vec<[u64; 6]>,
-    /// 先読みの大きさ (KiB: BLKRAGET と queue/read_ahead_kb)
-    pub ra_kb: u32,
+    /// queue/ に見せるドライバの決めるもの (blkqueue.rs: 先読み、要求の大きさ、タグの数など)
+    pub hw: crate::blkqueue::Hw,
     /// ディスクの通し番号 (Linux の diskseq: 根のディスクが 1、足すたびに 1 つ進む) と、区画の PARTUUID (parts と
     /// 同じ並び。ディスク全体は空)
     pub seq: u64,
@@ -212,6 +220,7 @@ pub fn del_disk(disk: u8) {
 
 fn free_disk(disk: u8) {
     let Some(g) = DISKS.get().get_mut(disk as usize - 1).and_then(Option::take) else { return };
+    crate::blkqueue::forget(g.seq);
     (g.release)(g.key);
 }
 
@@ -453,6 +462,10 @@ static IO: [[AtomicU64; 6]; MAX_PARTS] = [const { [const { AtomicU64::new(0) }; 
 fn count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64) {
     // cgroup の io.stat と io.max (読み書きしたタスクの入れものに。1 つの要求で 1 回)
     crate::blkcg::account(write, sector, sectors * SECTOR as u64, 1);
+    // queue/iostats が 0 なら数えない (Linux の blk_queue_io_stat)
+    if crate::blkqueue::no_stats(1) {
+        return;
+    }
     let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
     let o = if write { 3 } else { 0 };
     for n in [0, p.num] {
@@ -472,6 +485,9 @@ fn gd_count(p: &Part, write: bool, sectors: u64, t0: u64) {
     let ms = (crate::timer::uptime_ns() - t0) / 1_000_000;
     let o = if write { 3 } else { 0 };
     let Some(g) = gendisk(p.disk) else { return };
+    if crate::blkqueue::no_stats(g.seq) {
+        return;
+    }
     let nums = [0, p.num];
     for &n in &nums[..if p.num == 0 { 1 } else { 2 }] {
         if let Some(c) = g.io.get_mut(n) {
@@ -640,7 +656,49 @@ pub fn proc_diskstats() -> String {
 /// (BLK_FEAT_ROTATIONAL)、USB の sd も回るもの (sd_read_block_characteristics で知らされなければ)、NVMe と SD (mmc) は
 /// 回らない)
 pub fn rotational() -> bool {
-    root().disk != 0 || DEV.val() == Some(Dev::Virtio)
+    crate::blkqueue::rotational(crate::blkqueue::key(root().disk)).unwrap_or_else(|| queue_hw(root().disk).rotational)
+}
+
+/// queue/ に見せるドライバの決めるもの (Linux の queue_limits のハードウェアのものと tag_set): virtio-blk は回るもので
+/// 1 つの要求の上限なし (UINT_MAX)、NVMe は MDTS と PRP の表 1 ページまで、SD は回らない。足したディスク (USB の sd) は
+/// そのドライバが Gendisk に
+pub fn queue_hw(disk: u8) -> crate::blkqueue::Hw {
+    if let Some(g) = gendisk(disk) {
+        return crate::blkqueue::Hw { wc: g.wce, ..g.hw };
+    }
+    let l = hw_limits(&root_disk());
+    let d = dev().ok();
+    let wc = match d {
+        Some(Dev::Virtio) => virtio_blk::writeback() == Some(true),
+        Some(Dev::Nvme) => nvme::ident().is_some_and(|i| i.vwc),
+        _ => false,
+    };
+    crate::blkqueue::Hw {
+        rotational: d == Some(Dev::Virtio),
+        add_random: false,
+        wc,
+        fua: d == Some(Dev::Nvme) && wc,
+        max_hw_sectors: match d {
+            Some(Dev::Nvme) => (nvme::max_pages() * crate::memlayout::PGSIZE / SECTOR) as u32,
+            // SDHCI の BLKSIZECNT のブロックの数 (16 ビット)
+            Some(Dev::Sd) => 0xffff,
+            _ => u32::MAX,
+        },
+        logical: l.logical,
+        physical: l.physical,
+        io_min: l.io_min,
+        io_opt: l.io_opt,
+        discard_gran: l.discard_gran,
+        discard_max: l.discard_max,
+        wzeroes_unmap: 0,
+        depth: l.depth,
+        // Linux の NVME_IO_TIMEOUT と、mmc の blk_queue_rq_timeout (60 秒)
+        timeout_ms: match d {
+            Some(Dev::Nvme) => Some(30000),
+            Some(Dev::Sd) => Some(60000),
+            _ => None,
+        },
+    }
 }
 
 /// ディスクの番号 (cgroup の io.stat と io.max の "MAJ:MIN"。区画でなくディスクそのもの)
@@ -790,6 +848,10 @@ pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
 /// 根のディスクの書きこみのキャッシュをディスクへ (Linux の blkdev_issue_flush)。キャッシュのないもの (SD) と、前の
 /// flush から書いていないものは何もしない。sleep なら眠って待つ
 pub fn flush(sleep: bool) -> Result<(), i64> {
+    // queue/write_cache を write through にしたら flush しない (Linux は REQ_PREFLUSH を落とす)
+    if crate::blkqueue::wc_off(crate::blkqueue::key(root().disk)) {
+        return Ok(());
+    }
     if let Some(g) = gendisk(root().disk) {
         let _p = crate::prof::span("block:flush");
         return if g.dead { Err(-5) } else { (g.flush)(g.key, sleep) };
@@ -805,10 +867,23 @@ pub fn flush(sleep: bool) -> Result<(), i64> {
 
 /// 区画 p ののっているディスクの形 (足したディスク (sd、loop) は 512 バイトのブロックだけ)
 pub fn limits(p: &Part) -> Limits {
+    let mut l = hw_limits(p);
+    // queue/discard_max_bytes で変えた捨てる上限 (と、0 にしたら捨てるかたまりも 0)
+    let key = crate::blkqueue::key(p.disk);
+    if let Some((max, gran)) = crate::blkqueue::discard(key, &queue_hw(p.disk)) {
+        (l.discard_max, l.discard_gran) = (max, gran);
+    }
+    l
+}
+
+/// ドライバの言うままのディスクの形
+fn hw_limits(p: &Part) -> Limits {
     match dev() {
         _ if p.disk != 0 => None,
         Ok(Dev::Virtio) => virtio_blk::limits(),
-        Ok(Dev::Nvme) => nvme::lba_size().map(Limits::of),
+        Ok(Dev::Nvme) => nvme::limits(),
+        // Linux の mmc の MMC_QUEUE_DEPTH
+        Ok(Dev::Sd) => Some(Limits { depth: 64, ..Limits::of(SECTOR as u32) }),
         _ => None,
     }
     .unwrap_or(Limits::of(SECTOR as u32))
@@ -911,6 +986,9 @@ pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
 
 /// 根のディスクに書きこみのキャッシュがあるか (書いたものは flush までディスクにないかもしれない)
 pub fn write_cache() -> bool {
+    if crate::blkqueue::wc_off(crate::blkqueue::key(root().disk)) {
+        return false;
+    }
     if let Some(g) = gendisk(root().disk) {
         return g.wce;
     }
@@ -1308,13 +1386,17 @@ impl crate::file::FileOps for BlockFile {
     /// BLKGETSIZE64 (バイト数)、BLKGETSIZE (セクタ数)、ディスクの形 (BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKIOOPT、
     /// BLKALIGNOFF、BLKDISCARDZEROES (いつも 0) と HDIO_GETGEO (getgeo と区画の始まり))、BLKBSZGET (Linux の
     /// set_init_blocksize: 論理ブロックから、大きさが割りきれるあいだ 2 倍に、ページまで)、BLKROGET と BLKROSET (書けないか)、
-    /// 捨てる (BLKDISCARD)、0 にする (BLKZEROOUT)、消す (BLKSECDISCARD: できない)、BLKRAGET (先読みのセクタ数: Linux の
-    /// bdi の ra_pages。根のディスクは bdi_file と同じ)
+    /// 捨てる (BLKDISCARD)、0 にする (BLKZEROOUT)、消す (BLKSECDISCARD: できない)、先読みのセクタ数 (BLKRAGET と
+    /// BLKFRAGET、BLKRASET と BLKFRASET は CAP_SYS_ADMIN で: Linux の bdi の ra_pages。queue/ と bdi の read_ahead_kb と
+    /// 同じもの: blkqueue.rs)
     fn ioctl(&self, req: u64, arg: usize, _nonblock: bool) -> Option<Result<i64, i64>> {
         const BLKROSET: u64 = 0x125d;
         const BLKROGET: u64 = 0x125e;
         const BLKGETSIZE: u64 = 0x1260;
+        const BLKRASET: u64 = 0x1262;
         const BLKRAGET: u64 = 0x1263;
+        const BLKFRASET: u64 = 0x1264;
+        const BLKFRAGET: u64 = 0x1265;
         const BLKSSZGET: u64 = 0x1268;
         const BLKDISCARD: u64 = 0x1277;
         const BLKIOMIN: u64 = 0x1278;
@@ -1340,7 +1422,6 @@ impl crate::file::FileOps for BlockFile {
             crate::proc::current().pt().copy_in(&mut b, arg).ok_or(-EFAULT)?;
             Ok::<_, i64>((u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..].try_into().unwrap())))
         };
-        let g = gendisk(self.0.disk);
         let lim = limits(&self.0);
         let size = blk_size(&self.0) as u64;
         let ro = read_only(&self.0);
@@ -1371,7 +1452,18 @@ impl crate::file::FileOps for BlockFile {
                 Ok(0)
             })(),
             BLKROGET => out(&(ro as i32).to_le_bytes()),
-            BLKRAGET => out(&(g.as_ref().map_or(if rotational() { 8192 } else { 128 }, |g| g.ra_kb) as u64 * 2).to_le_bytes()),
+            // 先読みのセクタ数 (Linux の bdi の ra_pages: queue/read_ahead_kb と同じもの。arg が 0 なら EINVAL)。
+            // BLKRASET は CAP_SYS_ADMIN でなければ EACCES (区画からでもディスクのもの)
+            BLKRAGET | BLKFRAGET if arg == 0 => Err(-EINVAL),
+            BLKRAGET | BLKFRAGET => out(&crate::blkqueue::ra_sectors(crate::blkqueue::key(self.0.disk), &queue_hw(self.0.disk)).to_le_bytes()),
+            BLKRASET | BLKFRASET => {
+                if !crate::proc::current().cred.has_cap(crate::cred::CAP_SYS_ADMIN) {
+                    Err(-13)
+                } else {
+                    crate::blkqueue::set_ra_sectors(crate::blkqueue::key(self.0.disk), &queue_hw(self.0.disk), arg as u64);
+                    Ok(0)
+                }
+            }
             // Linux の blk_ioctl_discard: 捨てられなければ EOPNOTSUPP、書けるように開いていなければ EBADF、書けない
             // ディスクは EPERM、範囲は論理ブロックにそろって 0 でなく、大きさの中 (blk_validate_byte_range)
             BLKDISCARD => (|| {

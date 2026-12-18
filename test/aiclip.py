@@ -6,6 +6,7 @@
 #   - aiclip が履歴にため (自分だけが読めるファイル)、パスワードの印があるものはためない
 #   - 持っていた窓が終わっても中身が残る。パスワードは残さない
 #   - aiclip copy / paste、大きいもの。履歴の窓で、打ってさがして Enter、行を押してえらぶ、Esc
+#   - 窓のごみ箱: 1 度目はきくだけ、2 度目で履歴がみな消える (ダブルクリックでは消えない)。クリップボードはそのまま
 import importlib.util, os, re, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -147,6 +148,52 @@ def steps(q):
     q.tap('esc')
     time.sleep(0.3)
     check('Esc closes it and changes nothing', sh('aiclip paste; pidof aiclip | wc -w').split('\n') == ['line 28 of many', '1'], sh('aiclip paste; pidof aiclip'))
+
+    # ごみ箱: 窓の中の (496, 22)
+    count = lambda: sh('wc -l < ~/.cache/ai.syui.clip/history')
+    procs = lambda: sh('pidof aiclip | wc -w')
+    n = count()
+    q.tap('alt', 'shift', 'v')
+    time.sleep(0.7)
+    q.move(-2 * w, -2 * h)
+    q.move(left + 496, 34 + 22)
+    q.click()
+    time.sleep(0.7)
+    vm('shot', wall.OUT + '/aiclip-trash.ppm')
+    check('the trash: the first click only asks', int(n) > 30 and (count(), procs()) == (n, '2'), (n, count(), procs()))
+    q.tap('p')
+    time.sleep(0.6)
+    q.click()
+    time.sleep(0.6)
+    check('  typing takes it back: a click asks again', (count(), procs()) == (n, '2'), (count(), procs()))
+    q.tap('backspace')
+    time.sleep(0.6)
+    q.click()
+    q.click()
+    time.sleep(0.6)
+    check('  a double click does not clear', (count(), procs()) == (n, '2'), (count(), procs()))
+    q.click()
+    time.sleep(0.5)
+    t = sh('stat -c "%s %a" ~/.cache/ai.syui.clip/history')
+    check('  the second click clears, and the window stays', (t, procs()) == ('0 600', '2'), (t, procs()))
+    check('  the clipboard is left alone', sh('aiclip paste') == 'line 28 of many', sh('aiclip paste'))
+    for _ in range(2):
+        q.click()
+        time.sleep(0.6)
+    check('  on an empty history it does nothing', procs() == '2', procs())
+    q.tap('esc')
+    time.sleep(0.4)
+    sh('printf after | aiclip copy')
+    check('  a new copy does not bring the old ones back', (procs(), history()) == ('1', ['after']), (procs(), history()))
+    # 口のない、前の aiclip bar が動いているとき。ポインタの下に出た窓には、動かすまで enter が来ない
+    sh('rm $XDG_RUNTIME_DIR/aiclip-clear.sock')
+    q.tap('alt', 'shift', 'v')
+    time.sleep(0.7)
+    q.move(1, 0)
+    for _ in range(2):
+        q.click()
+        time.sleep(0.7)
+    check('  the bar does not answer: the window closes and nothing is lost', (procs(), history()) == ('1', ['after']), (procs(), history()))
     sh('pkill -x aiwm; sleep 1')
     check('aiclip ends with aiwm', sh('pidof aiclip | wc -w') == '0', sh('ps aux | grep aiclip'))
 

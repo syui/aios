@@ -191,6 +191,10 @@ pub struct Ident {
     pub sqsize: u16,
     /// 書き込みのキャッシュがある (Identify の VWC)
     pub vwc: bool,
+    /// Linux のタグの数 (blk-mq の queue_depth: min(CAP.MQES + 1, io_queue_depth の 1024) - 1。aios のキューは IO_DEPTH)
+    pub tags: u32,
+    /// SGL で中身を渡せる (Identify の SGLS の 1:0。Linux の nvme_ctrl_sgl_supported: なければ virt_boundary はページ)
+    pub sgl: bool,
 }
 
 /// コマンドのしくじりの数 (Linux の ns->errors と ctrl->errors: /sys の diag/command_error_count。書きかえられる)
@@ -382,6 +386,8 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, bogus_nid: bool) ->
         eui64: [0; 8],
         sqsize: 0,
         vwc: page(525) & 1 != 0,
+        tags: (mqes as u32 + 1).min(1024) - 1,
+        sgl: le32(536) & 3 != 0,
     };
     let max_pages = if mdts == 0 || mdts >= 10 { PRP_PER_PAGE } else { (1usize << mdts).min(PRP_PER_PAGE) };
     // 使える namespace のはじめ (CNS 2: 番号の並び)
@@ -465,9 +471,18 @@ pub fn ident() -> Option<&'static Ident> {
     NVME.get().as_ref().map(|d| &d.ident)
 }
 
-/// LBA (論理ブロック) のバイト数
-pub fn lba_size() -> Option<u32> {
-    NVME.get().as_ref().map(|d| 1 << d.lba_shift)
+/// ディスクの形 (Linux の nvme_set_ctrl_limits と nvme_update_disk_info): LBA の大きさ、1 つのコマンドのかたまりの数
+/// (Linux の nvme_max_drv_segments: 1 つのコマンドのページ + 1、NVME_MAX_SEGS (256) まで) とタグの数。捨てる (DSM) と
+/// 0 にする (Write Zeroes) はまだ出さないので 0
+pub fn limits() -> Option<crate::block::Limits> {
+    let d = NVME.get().as_ref()?;
+    let mut l = crate::block::Limits::of(1 << d.lba_shift);
+    l.segments = (d.max_pages as u32 + 1).min(256);
+    l.depth = d.ident.tags;
+    l.dma_align = 3;
+    l.integrity_segs = 1;
+    l.virt_boundary = if d.ident.sgl { 0 } else { PAGE as u32 - 1 };
+    Some(l)
 }
 
 /// namespace の 512 バイトのセクタの数

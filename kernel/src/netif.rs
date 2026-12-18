@@ -33,6 +33,7 @@ const EPERM: i64 = 1;
 const EFAULT: i64 = 14;
 const ENODEV: i64 = 19;
 const ENOTTY: i64 = 25;
+const ENETUNREACH: i64 = 101;
 const EADDRNOTAVAIL: i64 = 99;
 const EOPNOTSUPP: i64 = 95;
 
@@ -125,9 +126,6 @@ pub fn ioctl(req: u64, arg: usize) -> R {
     if let Some(st) = crate::ns::net_lo() {
         return netns(req, arg, st);
     }
-    if net::get().is_none() {
-        return Err(-ENODEV);
-    }
     if req == SIOCGIFCONF {
         // struct ifconf { int ifc_len; char *ifc_buf; }
         let mut c = [0u8; 16];
@@ -135,7 +133,9 @@ pub fn ioctl(req: u64, arg: usize) -> R {
         let len = i32::from_le_bytes(c[0..4].try_into().unwrap()) as usize;
         let buf = u64::from_le_bytes(c[8..16].try_into().unwrap()) as usize;
         let mut n = 0;
-        if buf != 0 && len >= IFREQ {
+        if !net::present() {
+            // eth0 がない
+        } else if buf != 0 && len >= IFREQ {
             let mut r = [0u8; IFREQ];
             r[..net::IFNAME.len()].copy_from_slice(net::IFNAME.as_bytes());
             r[16..32].copy_from_slice(&sockaddr(net::addr()));
@@ -149,6 +149,9 @@ pub fn ioctl(req: u64, arg: usize) -> R {
     }
     if req == SIOCADDRT || req == SIOCDELRT {
         root()?;
+        if !net::present() {
+            return Err(-ENETUNREACH);
+        }
         // struct rtentry: rt_pad1 (8), rt_dst (16), rt_gateway (16), rt_genmask (16), rt_flags (2)
         let mut rt = [0u8; 58];
         copy_in(&mut rt, arg)?;
@@ -179,7 +182,7 @@ pub fn ioctl(req: u64, arg: usize) -> R {
     if &r[..name_len] == b"lo" {
         return lo(req, arg, r);
     }
-    if &r[..name_len] != net::IFNAME.as_bytes() {
+    if &r[..name_len] != net::IFNAME.as_bytes() || !net::present() {
         return Err(-ENODEV);
     }
     let cidr = net::cidr();

@@ -169,8 +169,8 @@ impl Nic for VirtioNet {
         self.mac
     }
 
-    fn irq(&self) -> u32 {
-        self.mmio.irq
+    fn irq(&self) -> Option<u32> {
+        Some(self.mmio.irq)
     }
 
     fn parent(&self) -> Parent {

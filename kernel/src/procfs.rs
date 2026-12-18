@@ -527,7 +527,7 @@ impl ProcInode {
                 // 分けた NET の中は lo だけ (数は 0 から: aios の lo の数は NET ごとにない)
                 let netns = crate::ns::net().is_some();
                 for (name, lo) in [("lo", true), ("eth0", false)] {
-                    if netns && !lo {
+                    if !lo && (netns || !crate::net::present()) {
                         continue;
                     }
                     let c = if netns { [0; 4] } else { crate::net::stats(lo) };

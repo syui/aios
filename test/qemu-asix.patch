@@ -1,0 +1,604 @@
+QEMU (11.2.0) に USB の有線 LAN の ASIX AX88772A (-device usb-asix) を足す。test/x86-usb-net.py で使う。ハブごしに見るには
+test/qemu-hs-hub.patch も (どちらが先でもよい)。レジスタと PHY の使いかたがまちがっていれば asixcheck: の行を stderr に書く。
+手本の Linux の asix のドライバが、そのままで動く。dev-asix.c は GPL 2.0 以降
+  cd qemu-11.2.0 && patch -p1 < qemu-asix.patch && ./configure --target-list=x86_64-softmmu && ninja -C build qemu-system-x86_64
+
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -44,7 +44,7 @@
+ system_ss.add(when: 'CONFIG_USB_STORAGE_UAS', if_true: files('dev-uas.c'))
+ system_ss.add(when: 'CONFIG_USB_AUDIO', if_true: files('dev-audio.c'))
+ system_ss.add(when: 'CONFIG_USB_SERIAL', if_true: files('dev-serial.c'))
+-system_ss.add(when: 'CONFIG_USB_NETWORK', if_true: files('dev-network.c'))
++system_ss.add(when: 'CONFIG_USB_NETWORK', if_true: files('dev-network.c', 'dev-asix.c'))
+ system_ss.add(when: 'CONFIG_PC87560', if_true: files('pc87560-ohci.c'))
+ if host_os != 'windows'
+   system_ss.add(when: 'CONFIG_USB_STORAGE_MTP', if_true: files('dev-mtp.c'))
+--- /dev/null
++++ b/hw/usb/dev-asix.c
+@@ -0,0 +1,585 @@
++/*
++ * ASIX AX88772A (USB 2.0 の 10/100 の LAN) のまね。aios の試験用 (test/x86-usb-net.py)。
++ * 記述子は本物のもの。レジスタの動きは Linux の drivers/net/usb/asix_*.c がすることと、本物で見たこと (割り込みの端点は、
++ * リンクが変わったときだけ話す) から。まちがった使いかたは stderr に asixcheck: で、制御転送は log=on で asix: に書く
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/usb/usb.h"
++#include "migration/vmstate.h"
++#include "desc.h"
++#include "net/net.h"
++#include "net/checksum.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_USB_ASIX "usb-asix"
++OBJECT_DECLARE_SIMPLE_TYPE(USBAsix, USB_ASIX)
++
++#define FIFO (20 * 1024)
++#define CHECK(...) do { fprintf(stderr, "asixcheck: " __VA_ARGS__); fputc('\n', stderr); } while (0)
++
++struct USBAsix {
++    USBDevice dev;
++    NICState *nic;
++    NICConf conf;
++    USBEndpoint *intr, *bulk_in;
++    uint8_t host_en, gpio, swreset, physel, monitor;
++    uint8_t node[6], mc[8], ipg[3];
++    uint16_t rx_ctl, medium;
++    uint16_t phy[32];
++    bool link, low, changed;
++    int64_t ready_at;
++    QEMUTimer *aneg;
++    uint8_t fifo[FIFO];
++    uint32_t head, len;
++    uint8_t tx[8192];
++    uint32_t tx_len, tx_xfer;
++    bool halt_in, halt_out;
++    uint32_t in_n, out_n;
++    /* 決めるもの: chip (STATMNGSTS の上の 4 ビット)、むこうの能力 (LPA)、何回めの転送で止まるか */
++    uint8_t chip;
++    uint16_t lpa;
++    uint32_t aneg_ms, stall_in, stall_out;
++    bool log;
++};
++
++enum { S_MANU = 1, S_PROD, S_SERIAL, S_IF = 7 };
++static const USBDescStrings strs = {
++    [S_MANU] = "ASIX Elec. Corp.", [S_PROD] = "AX88772 ", [S_SERIAL] = "000001", [S_IF] = "0",
++};
++#define IFACE(mps, ival) { .bInterfaceNumber = 0, .bNumEndpoints = 3, .bInterfaceClass = 0xff, .bInterfaceSubClass = 0xff, \
++    .bInterfaceProtocol = 0, .iInterface = S_IF, .eps = (USBDescEndpoint[]) { \
++        { .bEndpointAddress = USB_DIR_IN | 1, .bmAttributes = USB_ENDPOINT_XFER_INT, .wMaxPacketSize = 8, .bInterval = ival }, \
++        { .bEndpointAddress = USB_DIR_IN | 2, .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = mps }, \
++        { .bEndpointAddress = USB_DIR_OUT | 3, .bmAttributes = USB_ENDPOINT_XFER_BULK, .wMaxPacketSize = mps } } }
++static const USBDescIface if_hs = IFACE(512, 11), if_fs = IFACE(64, 0xa0);
++#define DEVD(ifd) { .bcdUSB = 0x0200, .bDeviceClass = 0xff, .bDeviceSubClass = 0xff, .bMaxPacketSize0 = 64, .bNumConfigurations = 1, \
++    .confs = (USBDescConfig[]) { { .bNumInterfaces = 1, .bConfigurationValue = 1, .iConfiguration = 4, .bmAttributes = 0xa0, \
++        .bMaxPower = 125, .nif = 1, .ifs = &ifd } } }
++static const USBDescDevice dev_hs = DEVD(if_hs), dev_fs = DEVD(if_fs);
++static const USBDesc desc = {
++    .id = { .idVendor = 0x0b95, .idProduct = 0x7720, .bcdDevice = 0x0001, .iManufacturer = S_MANU, .iProduct = S_PROD, .iSerialNumber = S_SERIAL },
++    .full = &dev_fs, .high = &dev_hs, .str = strs,
++};
++
++static int64_t ms(void)
++{
++    return qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++}
++
++/* 中の PHY が動いているか: 電源が入っていて (IPPD でない)、リセットでない (IPRL) */
++static bool phy_on(USBAsix *s)
++{
++    return (s->swreset & 0x60) == 0x20;
++}
++
++static bool phy_ready(USBAsix *s)
++{
++    return phy_on(s) && ms() >= s->ready_at;
++}
++
++static void set_link(USBAsix *s, bool up)
++{
++    if (up != s->link) {
++        s->link = up;
++        s->low |= !up;
++        s->changed = true;
++        usb_wakeup(s->intr, 0);
++        if (s->log) {
++            fprintf(stderr, "asix: link %s\n", up ? "up" : "down");
++        }
++    }
++}
++
++/* つなぎなおす (自動ネゴシエーション): aneg_ms のあとで終わる */
++static void renegotiate(USBAsix *s)
++{
++    s->phy[1] &= ~0x20;
++    set_link(s, false);
++    timer_del(s->aneg);
++    if (phy_on(s) && !(s->phy[0] & 0x800) && !qemu_get_queue(s->nic)->link_down) {
++        timer_mod(s->aneg, MAX(ms(), s->ready_at) + s->aneg_ms);
++    }
++}
++
++static void aneg_done(void *opaque)
++{
++    USBAsix *s = opaque;
++
++    if (s->phy[0] & 0x1000) {
++        /* むこうがネゴシエーションをしない (LPA が 0) なら、聞こえた速さ (100) の半二重。LPA はリセットしないかぎり前のまま
++         * (Linux の asix_ax88772a_link_change_notify が PHY をリセットするわけ) */
++        s->phy[1] |= 0x20;
++        if (s->phy[5] == 0) {
++            s->phy[5] = s->lpa;
++        }
++        uint16_t both = s->phy[4] & s->lpa;
++        s->phy[0] &= ~0x2100;
++        s->phy[0] |= both & 0x0180 ? 0x2000 : 0;
++        s->phy[0] |= both & 0x0100 || (!(both & 0x0180) && both & 0x0040) ? 0x0100 : 0;
++    }
++    set_link(s, true);
++}
++
++static void phy_reset(USBAsix *s)
++{
++    memset(s->phy, 0, sizeof(s->phy));
++    s->phy[0] = 0x3100;
++    s->phy[1] = 0x7809;
++    s->phy[2] = 0x003b;
++    s->phy[3] = s->chip == 0 ? 0x1821 : s->chip == 0x10 ? 0x1861 : 0x1881;
++    s->phy[4] = 0x01e1;
++    s->phy[0x14] = 0x442c;
++    s->phy[0x15] = 0x03c8;
++    s->phy[0x16] = 0x4044;
++    renegotiate(s);
++}
++
++static uint16_t mii_read(USBAsix *s, int id, int reg)
++{
++    if (!s->host_en) {
++        CHECK("MII read of %d without software access", reg);
++        return 0xffff;
++    }
++    if ((id & 0x1f) != 0x10) {
++        return 0xffff;
++    }
++    if (!phy_ready(s)) {
++        CHECK("MII read of %d before the PHY is ready", reg);
++        return 0;
++    }
++    uint16_t v = s->phy[reg & 31];
++    if (reg == 1) {
++        /* リンクのビットは、下がったら読むまで 0 */
++        v |= s->link && !s->low ? 4 : 0;
++        s->low = !s->link;
++    }
++    return v;
++}
++
++static void mii_write(USBAsix *s, int id, int reg, uint16_t v)
++{
++    if (!s->host_en) {
++        CHECK("MII write of %d without software access", reg);
++        return;
++    }
++    if ((id & 0x1f) != 0x10) {
++        return;
++    }
++    if (!phy_ready(s)) {
++        CHECK("MII write of %d before the PHY is ready", reg);
++        return;
++    }
++    if (reg == 0) {
++        if (v & 0x8000) {
++            phy_reset(s);
++            return;
++        }
++        bool again = (v & 0x200) || ((v ^ s->phy[0]) & 0x1800);
++        s->phy[0] = v & ~0x200;
++        if (again) {
++            renegotiate(s);
++        }
++    } else if (reg != 1 && reg != 2 && reg != 3 && reg != 5) {
++        s->phy[reg & 31] = v;
++    }
++}
++
++static void asix_reset(USBAsix *s)
++{
++    s->host_en = s->gpio = s->swreset = s->monitor = 0;
++    s->physel = 0;
++    s->rx_ctl = 0;
++    s->medium = 0x0336;
++    memcpy(s->node, s->conf.macaddr.a, 6);
++    memset(s->mc, 0, 8);
++    s->head = s->len = s->tx_len = s->tx_xfer = 0;
++    s->halt_in = s->halt_out = false;
++    /* 電源が入ったときは PHY が動いている */
++    s->swreset = 0x20;
++    s->ready_at = ms();
++    s->link = false;
++    phy_reset(s);
++    s->changed = false;
++}
++
++static void handle_reset(USBDevice *dev)
++{
++    asix_reset(USB_ASIX(dev));
++}
++
++static void handle_control(USBDevice *dev, USBPacket *p, int request, int value, int index, int length, uint8_t *data)
++{
++    USBAsix *s = USB_ASIX(dev);
++    int n = 0;
++
++    if (request == (EndpointOutRequest | USB_REQ_CLEAR_FEATURE)) {
++        if (value == 0 && index == 0x82) {
++            s->halt_in = false;
++        } else if (value == 0 && index == 0x03) {
++            s->halt_out = false;
++        }
++        if (s->log) {
++            fprintf(stderr, "asix: clear halt %02x\n", index);
++        }
++        return;
++    }
++    if (usb_desc_handle_control(dev, p, request, value, index, length, data) >= 0) {
++        return;
++    }
++    if (request == ((0x40 << 8) | 0x14) || request == ((0x40 << 8) | 0x16) || request == ((0x40 << 8) | 0x08)) {
++        /* 中身のある書きこみ */
++    } else if (request >> 8 == 0x40 && length != 0) {
++        CHECK("request %02x with %d bytes", request & 0xff, length);
++    }
++    switch (request) {
++    case 0x4006:
++        s->host_en = 1;
++        break;
++    case 0x400a:
++        s->host_en = 0;
++        break;
++    case 0xc007:
++        stw_le_p(data, mii_read(s, value, index));
++        n = 2;
++        break;
++    case 0x4008:
++        mii_write(s, value, index, lduw_le_p(data));
++        break;
++    case 0xc009:
++        data[0] = s->chip | s->host_en;
++        n = 1;
++        break;
++    case 0xc00b:
++        /* MAC の番地は 4 から 6 番めの word */
++        stw_le_p(data, value >= 4 && value < 7 ? lduw_le_p(s->conf.macaddr.a + (value - 4) * 2) : 0xffff);
++        n = 2;
++        break;
++    case 0xc00f:
++        stw_le_p(data, s->rx_ctl);
++        n = 2;
++        break;
++    case 0x4010:
++        s->rx_ctl = value;
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        break;
++    case 0x4012:
++        s->ipg[0] = value;
++        s->ipg[1] = value >> 8;
++        s->ipg[2] = index;
++        break;
++    case 0xc013:
++        memcpy(data, s->node, 6);
++        n = 6;
++        break;
++    case 0x4014:
++        if (length != 6) {
++            CHECK("node id of %d bytes", length);
++        }
++        memcpy(s->node, data, 6);
++        break;
++    case 0x4016:
++        if (length != 8) {
++            CHECK("multicast filter of %d bytes", length);
++        }
++        memcpy(s->mc, data, 8);
++        break;
++    case 0xc019:
++        data[0] = 0xe0;
++        data[1] = 0x10;
++        n = 2;
++        break;
++    case 0xc01a:
++        stw_le_p(data, s->medium);
++        n = 2;
++        break;
++    case 0x401b:
++        s->medium = value;
++        break;
++    case 0xc01c:
++        data[0] = s->monitor;
++        n = 1;
++        break;
++    case 0x401d:
++        s->monitor = value;
++        break;
++    case 0xc01e:
++        data[0] = s->gpio;
++        n = 1;
++        break;
++    case 0x401f:
++        s->gpio = value & ~0x80;
++        break;
++    case 0x4020: {
++        bool was = phy_on(s);
++        s->swreset = value;
++        if (phy_on(s) && !was) {
++            s->ready_at = ms() + 150;
++            phy_reset(s);
++        } else if (!phy_on(s)) {
++            timer_del(s->aneg);
++            set_link(s, false);
++        }
++        break;
++    }
++    case 0xc021:
++        data[0] = s->physel;
++        n = 1;
++        break;
++    case 0x4022:
++        s->physel = value;
++        break;
++    case 0x402a:
++        break;
++    default:
++        CHECK("unknown request %04x value %04x index %04x length %d", request, value, index, length);
++        p->status = USB_RET_STALL;
++        return;
++    }
++    if (n) {
++        p->actual_length = MIN(n, length);
++    }
++    if (s->log) {
++        int show = n ? MIN(n, length) : length;
++        fprintf(stderr, "asix: %02x %02x v=%04x i=%04x", request >> 8, request & 0xff, value, index);
++        for (int k = 0; k < show && k < 8; k++) {
++            fprintf(stderr, " %02x", data[k]);
++        }
++        fprintf(stderr, " @%" PRId64 "\n", ms());
++    }
++}
++
++/* MAC の設定が PHY の決めた速さと二重と合っているか */
++static void medium_check(USBAsix *s, const char *what)
++{
++    bool fast = s->phy[0] & 0x2000, full = s->phy[0] & 0x100;
++
++    if (!(s->medium & 4)) {
++        CHECK("%s with medium %04x: bit 2 is not set", what, s->medium);
++    }
++    if (!!(s->medium & 0x200) != fast || !!(s->medium & 2) != full) {
++        CHECK("%s with medium %04x, but the PHY runs at %s/%s", what, s->medium, fast ? "100" : "10", full ? "full" : "half");
++    }
++}
++
++static ssize_t asix_receive(NetClientState *nc, const uint8_t *buf, size_t size)
++{
++    USBAsix *s = qemu_get_nic_opaque(nc);
++    uint32_t n = MAX(size, 60);
++
++    if (!s->dev.config || !(s->rx_ctl & 0x80) || !(s->medium & 0x100) || !s->link || !(s->physel & 1) || n > 1518) {
++        return size;
++    }
++    if (!(s->rx_ctl & 1)) {
++        if (buf[0] & 1) {
++            bool bcast = !memcmp(buf, "\xff\xff\xff\xff\xff\xff", 6);
++            uint32_t h = net_crc32(buf, 6) >> 26;
++            if (bcast ? !(s->rx_ctl & 8) : !(s->rx_ctl & 2) && !(s->rx_ctl & 0x10 && s->mc[h >> 3] & 1 << (h & 7))) {
++                return size;
++            }
++        } else if (memcmp(buf, s->node, 6)) {
++            return size;
++        }
++    }
++    uint32_t all = 4 + ((n + 1) & ~1);
++    if (s->len + all > FIFO) {
++        return 0;
++    }
++    medium_check(s, "receive");
++    uint8_t h[4];
++    stl_le_p(h, n | (uint32_t)(~n & 0xffff) << 16);
++    for (uint32_t k = 0; k < all; k++) {
++        uint8_t b = k < 4 ? h[k] : k - 4 < size ? buf[k - 4] : 0;
++        s->fifo[(s->head + s->len + k) % FIFO] = b;
++    }
++    s->len += all;
++    usb_wakeup(s->bulk_in, 0);
++    return size;
++}
++
++static void data_in(USBAsix *s, USBPacket *p)
++{
++    uint8_t b[512];
++    uint32_t n = MIN(s->len, p->iov.size);
++
++    if (s->halt_in || (s->stall_in && ++s->in_n == s->stall_in)) {
++        s->halt_in = true;
++        p->status = USB_RET_STALL;
++        return;
++    }
++    if (n == 0) {
++        p->status = USB_RET_NAK;
++        return;
++    }
++    while (n) {
++        uint32_t k = MIN(n, sizeof(b));
++        for (uint32_t i = 0; i < k; i++) {
++            b[i] = s->fifo[(s->head + i) % FIFO];
++        }
++        usb_packet_copy(p, b, k);
++        s->head = (s->head + k) % FIFO;
++        s->len -= k;
++        n -= k;
++    }
++    qemu_flush_queued_packets(qemu_get_queue(s->nic));
++}
++
++static void data_out(USBAsix *s, USBPacket *p)
++{
++    uint32_t sz = p->iov.size, mps = s->dev.speed == USB_SPEED_HIGH ? 512 : 64;
++
++    if (s->halt_out || (s->stall_out && ++s->out_n == s->stall_out)) {
++        s->halt_out = true;
++        p->status = USB_RET_STALL;
++        return;
++    }
++    if (s->tx_len + sz > sizeof(s->tx)) {
++        CHECK("transmit stream is out of step (%u bytes waiting)", s->tx_len);
++        s->tx_len = 0;
++    }
++    usb_packet_copy(p, s->tx + s->tx_len, sz);
++    s->tx_len += sz;
++    if (sz && sz % mps == 0) {
++        CHECK("transmit transfer of %u bytes has no short packet", sz);
++    }
++    while (s->tx_len >= 4) {
++        uint32_t h = ldl_le_p(s->tx), n = h & 0x7ff, all = 4 + ((n + 1) & ~1);
++        if ((h & 0xffff) != (~h >> 16)) {
++            CHECK("bad transmit header %08x", h);
++            s->tx_len = 0;
++            return;
++        }
++        /* 奇数の長さのおしまいは、そろえるバイトがなくてもよい (転送が終わるので) */
++        if (s->tx_len < 4 + n) {
++            break;
++        }
++        if (n) {
++            if (n < 14 || n > 1518) {
++                CHECK("transmit frame of %u bytes", n);
++            }
++            if (s->link && s->physel & 1) {
++                medium_check(s, "transmit");
++                qemu_send_packet(qemu_get_queue(s->nic), s->tx + 4, n);
++            }
++        }
++        all = MIN(all, s->tx_len);
++        s->tx_len -= all;
++        memmove(s->tx, s->tx + all, s->tx_len);
++    }
++    if (s->tx_len) {
++        CHECK("transmit transfer ends in the middle of a frame (%u bytes left)", s->tx_len);
++        s->tx_len = 0;
++    }
++}
++
++static void handle_data(USBDevice *dev, USBPacket *p)
++{
++    USBAsix *s = USB_ASIX(dev);
++
++    if (p->pid == USB_TOKEN_IN && p->ep->nr == 1) {
++        if (!s->changed) {
++            p->status = USB_RET_NAK;
++            return;
++        }
++        uint8_t ev[8] = { 0xa1, 0, s->link, 0, 0, 0, 0, 0 };
++        s->changed = false;
++        usb_packet_copy(p, ev, MIN(sizeof(ev), p->iov.size));
++    } else if (p->pid == USB_TOKEN_IN && p->ep->nr == 2) {
++        data_in(s, p);
++    } else if (p->pid == USB_TOKEN_OUT && p->ep->nr == 3) {
++        data_out(s, p);
++    } else {
++        p->status = USB_RET_STALL;
++    }
++}
++
++static void link_status(NetClientState *nc)
++{
++    USBAsix *s = qemu_get_nic_opaque(nc);
++
++    if (nc->link_down) {
++        timer_del(s->aneg);
++        s->phy[1] &= ~0x20;
++        set_link(s, false);
++    } else {
++        renegotiate(s);
++    }
++}
++
++static NetClientInfo net_asix_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .receive = asix_receive,
++    .link_status_changed = link_status,
++};
++
++static void asix_realize(USBDevice *dev, Error **errp)
++{
++    USBAsix *s = USB_ASIX(dev);
++
++    usb_desc_init(dev);
++    s->intr = usb_ep_get(dev, USB_TOKEN_IN, 1);
++    s->bulk_in = usb_ep_get(dev, USB_TOKEN_IN, 2);
++    s->aneg = timer_new_ms(QEMU_CLOCK_VIRTUAL, aneg_done, s);
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    s->nic = qemu_new_nic(&net_asix_info, &s->conf, object_get_typename(OBJECT(s)), dev->qdev.id, &dev->qdev.mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++    asix_reset(s);
++}
++
++static void asix_unrealize(USBDevice *dev)
++{
++    USBAsix *s = USB_ASIX(dev);
++
++    timer_free(s->aneg);
++    qemu_del_nic(s->nic);
++}
++
++static const VMStateDescription vmstate_asix = { .name = TYPE_USB_ASIX, .unmigratable = 1 };
++
++static const Property asix_props[] = {
++    DEFINE_NIC_PROPERTIES(USBAsix, conf),
++    DEFINE_PROP_UINT8("chip", USBAsix, chip, 0x10),
++    DEFINE_PROP_UINT16("lpa", USBAsix, lpa, 0x45e1),
++    DEFINE_PROP_UINT32("aneg", USBAsix, aneg_ms, 1500),
++    DEFINE_PROP_UINT32("stall-in", USBAsix, stall_in, 0),
++    DEFINE_PROP_UINT32("stall-out", USBAsix, stall_out, 0),
++    DEFINE_PROP_BOOL("log", USBAsix, log, false),
++};
++
++static void asix_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++
++    uc->realize = asix_realize;
++    uc->unrealize = asix_unrealize;
++    uc->product_desc = "ASIX AX88772A";
++    uc->usb_desc = &desc;
++    uc->handle_reset = handle_reset;
++    uc->handle_control = handle_control;
++    uc->handle_data = handle_data;
++    uc->handle_attach = usb_desc_attach;
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++    dc->vmsd = &vmstate_asix;
++    device_class_set_props(dc, asix_props);
++}
++
++static const TypeInfo asix_info = {
++    .name = TYPE_USB_ASIX,
++    .parent = TYPE_USB_DEVICE,
++    .instance_size = sizeof(USBAsix),
++    .class_init = asix_class_init,
++};
++
++static void asix_register(void)
++{
++    type_register_static(&asix_info);
++}
++
++type_init(asix_register)

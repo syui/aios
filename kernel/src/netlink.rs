@@ -57,6 +57,7 @@ const NLMSG_HDRLEN: usize = 16;
 // rtnetlink (include/uapi/linux/rtnetlink.h)
 const RTM_BASE: u16 = 16;
 const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
@@ -65,6 +66,7 @@ const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWNEIGH: u16 = 28;
+const RTM_DELNEIGH: u16 = 29;
 const RTM_GETNEIGH: u16 = 30;
 const RTM_GETMULTICAST: u16 = 58;
 /// これより大きい type は EOPNOTSUPP (RTM_MAX: 7.3 は RTM_NEWTUNNEL の次の組のおわり)
@@ -790,7 +792,7 @@ fn route_msg(msg: &[u8], typ: u16, dump: bool, nlflags: u16, me: u32, strict: bo
             let mut d = Vec::new();
             if family != AF_BRIDGE {
                 for l in view_links() {
-                    put_link(&mut d, &l, NLM_F_MULTI, seq, me);
+                    put_link(&mut d, RTM_NEWLINK, &l, 0, NLM_F_MULTI, seq, me);
                 }
             }
             done(out, d, seq, me);
@@ -808,7 +810,7 @@ fn route_msg(msg: &[u8], typ: u16, dump: bool, nlflags: u16, me: u32, strict: bo
             }
             let Some(l) = view_links().into_iter().find(|l| if index > 0 { l.index == index } else { Some(l.name) == name.as_deref() }) else { return -ENODEV };
             let mut d = Vec::new();
-            put_link(&mut d, &l, 0, seq, me);
+            put_link(&mut d, RTM_NEWLINK, &l, 0, 0, seq, me);
             out.push(d);
             0
         }
@@ -1002,10 +1004,52 @@ pub fn bind_dev_get(netns: u64, cur: i32, opt: i32, len: i32) -> Result<Vec<u8>,
 
 /// eth0 のリンクが上がった・下がった (linkwatch の netif_state_change: RTNLGRP_LINK へ RTM_NEWLINK、ifi_change は 0)
 pub fn link_changed() {
+    link_notify(0);
+}
+
+/// eth0 ができた (register_netdevice の rtmsg_ifinfo: ifi_change は ~0)
+pub fn link_added() {
+    link_notify(u32::MAX);
+}
+
+fn link_notify(change: u32) {
     let Some(l) = links().into_iter().find(|l| l.index == ETH_INDEX) else { return };
     let mut d = Vec::new();
-    put_link(&mut d, &l, 0, 0, 0);
+    put_link(&mut d, RTM_NEWLINK, &l, change, 0, 0, 0);
     notify(RTNLGRP_LINK, d);
+}
+
+/// eth0 がなくなる (unregister_netdevice): DOWN になったこと (dev_close) をいま知らせ、近所の表を空にして (neigh_ifdown)、
+/// 番地と道が消えてから出す RTM_DELLINK (link_gone へ) を返す
+pub fn link_down() -> Option<Vec<u8>> {
+    let mut l = links().into_iter().find(|l| l.index == ETH_INDEX)?;
+    l.flags &= !(IFF_UP | IFF_RUNNING | IFF_LOWER_UP);
+    let mut d = Vec::new();
+    put_link(&mut d, RTM_NEWLINK, &l, IFF_UP | IFF_RUNNING, 0, 0, 0);
+    notify(RTNLGRP_LINK, d);
+    neigh_flush();
+    EXTRA.get().clear();
+    sync_extra();
+    // fib_disable_ip は、番地そのものの道 (local) のほかは黙って消す
+    if let Some((_, r)) = SNAP.get().as_mut() {
+        r.retain(|r| r.oif != ETH_INDEX || r.typ == RTN_LOCAL);
+    }
+    let mut d = Vec::new();
+    put_link(&mut d, RTM_DELLINK, &l, u32::MAX, 0, 0, 0);
+    Some(d)
+}
+
+/// 近所の表を空にする (neigh_ifdown と、リンクが切れたときの neigh_carrier_down)
+pub fn neigh_flush() {
+    for e in core::mem::take(NEIGH.get()) {
+        let mut d = Vec::new();
+        put_neigh(&mut d, RTM_DELNEIGH, &e, 0, 0, 0);
+        notify(RTNLGRP_NEIGH, d);
+    }
+}
+
+pub fn link_gone(msg: Vec<u8>) {
+    notify(RTNLGRP_LINK, msg);
 }
 
 /// いまのプロセスから見える口 (Linux の dev_net)。分けた NET の中は、その NET の lo だけ: はじめは DOWN
@@ -1202,16 +1246,19 @@ fn link_af(lo: bool) -> Vec<u8> {
     v
 }
 
-/// RTM_NEWLINK (Linux 7.4 の rtnl_fill_ifinfo の属性の順と、lo と virtio-net の値)
-fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
+/// RTM_NEWLINK と RTM_DELLINK (Linux 7.4 の rtnl_fill_ifinfo の属性の順と、lo と virtio-net の値。USB の LAN は usbnet と asix
+/// の値)。change は ifi_change
+fn put_link(out: &mut Vec<u8>, typ: u16, l: &Link, change: u32, flags: u16, seq: u32, me: u32) {
     let lo = l.index == LO_INDEX;
+    let parent = if lo { None } else { crate::net::parent() };
+    let usb = matches!(parent, Some(crate::net::Parent::Usb(..)));
     let mut p = Vec::new();
     // struct ifinfomsg: family、pad、type、index、flags、change
     p.extend_from_slice(&[AF_UNSPEC, 0]);
     p.extend_from_slice(&l.typ.to_le_bytes());
     p.extend_from_slice(&l.index.to_le_bytes());
     p.extend_from_slice(&l.flags.to_le_bytes());
-    p.extend_from_slice(&0u32.to_le_bytes());
+    p.extend_from_slice(&change.to_le_bytes());
     attr_str(&mut p, IFLA_IFNAME, l.name);
     attr_u32(&mut p, IFLA_TXQLEN, 1000);
     // IF_OPER_UNKNOWN (lo)、IF_OPER_DOWN (DOWN の lo: 分けた NET のはじめ) と IF_OPER_UP
@@ -1223,8 +1270,8 @@ fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
     // lo はほかの名前空間へ動かせない
     attr(&mut p, IFLA_NETNS_IMMUTABLE, &[lo as u8]);
     attr_u32(&mut p, IFLA_MTU, l.mtu);
-    attr_u32(&mut p, IFLA_MIN_MTU, if lo { 0 } else { 68 });
-    attr_u32(&mut p, IFLA_MAX_MTU, if lo { 0 } else { 65535 });
+    attr_u32(&mut p, IFLA_MIN_MTU, if lo || usb { 0 } else { 68 });
+    attr_u32(&mut p, IFLA_MAX_MTU, if lo { 0 } else if usb { 1500 } else { 65535 });
     attr_u32(&mut p, IFLA_GROUP, 0);
     attr_u32(&mut p, IFLA_PROMISCUITY, 0);
     attr_u32(&mut p, IFLA_ALLMULTI, 0);
@@ -1246,9 +1293,9 @@ fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
     attr_u32(&mut p, IFLA_CARRIER_CHANGES, ups + downs);
     attr_u32(&mut p, IFLA_CARRIER_UP_COUNT, ups);
     attr_u32(&mut p, IFLA_CARRIER_DOWN_COUNT, downs);
-    // virtio-net の hdr (12 バイト) の場所
-    attr(&mut p, IFLA_HEADROOM, &(if lo { 0u16 } else { 12 }).to_le_bytes());
-    attr(&mut p, IFLA_TAILROOM, &0u16.to_le_bytes());
+    // virtio-net の hdr (12 バイト) の場所。asix は長さの 4 バイトと、おしまいの 4 バイト
+    attr(&mut p, IFLA_HEADROOM, &(if lo { 0u16 } else if usb { 4 } else { 12 }).to_le_bytes());
+    attr(&mut p, IFLA_TAILROOM, &(if usb { 4u16 } else { 0 }).to_le_bytes());
     attr(&mut p, IFLA_PROTO_DOWN, &[0]);
     attr(&mut p, IFLA_ADDRESS, &l.addr);
     attr(&mut p, IFLA_BROADCAST, &l.brd);
@@ -1270,9 +1317,10 @@ fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
     // struct rtnl_link_ifmap (mem_start、mem_end、base_addr、irq、dma、port): virtio-net も 0
     attr(&mut p, IFLA_MAP, &[0u8; 32]);
     if !lo {
-        let (name, bus) = match crate::net::parent() {
+        let (name, bus) = match parent {
             Some(crate::net::Parent::Pci(i)) => (crate::pci::devs()[i].name(), "pci"),
             Some(crate::net::Parent::Virtio(Some(n))) => (alloc::format!("virtio{}", n), "virtio"),
+            Some(crate::net::Parent::Usb(b, d, i)) => (crate::sysusb::intf_dir(b, d, i).map_or(String::new(), |x| x.1.rsplit('/').next().unwrap_or("").into()), "usb"),
             _ => ("virtio0".into(), "virtio"),
         };
         attr_str(&mut p, IFLA_PARENT_DEV_NAME, &name);
@@ -1281,7 +1329,7 @@ fn put_link(out: &mut Vec<u8>, l: &Link, flags: u16, seq: u32, me: u32) {
     // 中身のない nest (nla_nest_start: NLA_F_NESTED)
     attr(&mut p, IFLA_DEVLINK_PORT | NLA_F_NESTED, &[]);
     attr(&mut p, IFLA_DPLL_PIN | NLA_F_NESTED, &[]);
-    put_msg(out, RTM_NEWLINK, flags, seq, me, &p);
+    put_msg(out, typ, flags, seq, me, &p);
 }
 
 // ---- マルチキャストの番地の一覧 (RTM_GETMULTICAST: ip maddr) ----
@@ -1513,7 +1561,7 @@ pub fn addrs() -> Vec<Addr> {
         cstamp: 0,
         tstamp: 0,
     }];
-    if crate::net::get().is_none() {
+    if !crate::net::present() {
         return v;
     }
     let mut eth: Vec<Addr> = Vec::new();
@@ -2620,7 +2668,7 @@ fn ms() -> u64 {
 
 fn neigh_notify(e: &Neigh) {
     let mut d = Vec::new();
-    put_neigh(&mut d, e, 0, 0, 0);
+    put_neigh(&mut d, RTM_NEWNEIGH, e, 0, 0, 0);
     notify(RTNLGRP_NEIGH, d);
 }
 
@@ -2850,8 +2898,8 @@ pub fn neigh_tick() {
     }
 }
 
-/// RTM_NEWNEIGH (__neigh_fill_info の属性の順: DST、LLADDR (VALID のとき)、PROBES、CACHEINFO)
-fn put_neigh(out: &mut Vec<u8>, e: &Neigh, flags: u16, seq: u32, me: u32) {
+/// RTM_NEWNEIGH と RTM_DELNEIGH (__neigh_fill_info の属性の順: DST、LLADDR (VALID のとき)、PROBES、CACHEINFO)
+fn put_neigh(out: &mut Vec<u8>, typ: u16, e: &Neigh, flags: u16, seq: u32, me: u32) {
     let now = ms();
     let mut p = Vec::new();
     // struct ndmsg: family、pad1、pad2、ifindex、state、flags、type (RTN_UNICAST)
@@ -2872,7 +2920,7 @@ fn put_neigh(out: &mut Vec<u8>, e: &Neigh, flags: u16, seq: u32, me: u32) {
     let ago = |t: u64| (now.saturating_sub(t) / 10) as u32;
     let ci = [ago(e.confirmed), ago(e.used), ago(e.updated), 0];
     attr(&mut p, NDA_CACHEINFO, &ci.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
-    put_msg(out, RTM_NEWNEIGH, flags, seq, me, &p);
+    put_msg(out, typ, flags, seq, me, &p);
 }
 
 /// neigh_dump_info: 家族が 0 なら ARP の表と IPv6 の表 (nd_tbl) の順、AF_INET か AF_INET6 ならその表 (ほかの家族の表はない)。strict なら neigh_valid_dump_req
@@ -2926,7 +2974,7 @@ fn dump_neigh(body: &[u8], family: u8, strict: bool, seq: u32, me: u32, out: &mu
                 continue;
             }
             for n in NEIGH.get().iter().filter(|n| n.v6 == v6) {
-                put_neigh(&mut d, n, NLM_F_MULTI | if filtered { NLM_F_DUMP_FILTERED } else { 0 }, seq, me);
+                put_neigh(&mut d, RTM_NEWNEIGH, n, NLM_F_MULTI | if filtered { NLM_F_DUMP_FILTERED } else { 0 }, seq, me);
             }
         }
     }
@@ -2970,7 +3018,7 @@ fn get_neigh(body: &[u8], seq: u32, me: u32, out: &mut Vec<Vec<u8>>) -> i64 {
     let ip = if v6 { u128::from_be_bytes(dst.try_into().unwrap()) } else { u32::from_be_bytes(dst.try_into().unwrap()) as u128 };
     let Some(e) = NEIGH.get().iter().find(|e| e.v6 == v6 && e.ip == ip && ifindex == ETH_INDEX).cloned() else { return -ENOENT };
     let mut d = Vec::new();
-    put_neigh(&mut d, &e, 0, seq, me);
+    put_neigh(&mut d, RTM_NEWNEIGH, &e, 0, seq, me);
     out.push(d);
     0
 }
