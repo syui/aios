@@ -4,7 +4,7 @@
 # 静的なライブラリ (libmbedtls.a, libmbedx509.a, libmbedcrypto.a) とヘッダーを /opt/c に入れる
 pkgname=mbedtls
 pkgver=4.3.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Small TLS library (static, for aios)'
 arch=('aarch64' 'x86_64')
 # x86_64 では、Arch の同じ名前のもの (glibc の共有ライブラリ) を隠さないように、名前を分ける

@@ -10,7 +10,7 @@
 #   証明書は -tls_verify 1 -ca_file /etc/ssl/certs/ca-certificates.crt をつけたときだけ確かめる (ffmpeg の既定は確かめない)
 pkgname=ffmpeg
 pkgver=9.1
-pkgrel=2
+pkgrel=3
 pkgdesc='Complete solution to record, convert and stream audio and video: libav* and ffmpeg, ffprobe (shared, for aios)'
 arch=('aarch64' 'x86_64')
 url='https://ffmpeg.org/'
@@ -51,6 +51,8 @@ build() {
       --extra-cflags="$CPPFLAGS" --extra-ldflags="-static -s -L$SYSROOT/lib" \
       --disable-shared --enable-static --disable-doc --disable-debug --disable-autodetect --disable-x86asm \
       --enable-zlib --enable-version3 --enable-mbedtls --disable-protocol=ffrtmpcrypt --disable-ffplay
+    # ffmpeg -version の出す configure の引数に、作ったときの sysroot の場所を残さない
+    sed -i "/^#define FFMPEG_CONFIGURATION/s|$srcdir/sysroot||g" config.h
     make
     return
   fi
@@ -65,6 +67,8 @@ build() {
     --extra-cflags="$CPPFLAGS" --extra-ldflags="-L$SYSROOT/lib" --extra-ldexeflags="-dynamic" \
     --enable-shared --disable-static --enable-pic --disable-doc --disable-debug --disable-autodetect \
     --enable-zlib --enable-alsa --disable-ffplay
+  # ffmpeg -version の出す configure の引数に、作ったときの sysroot の場所を残さない
+  sed -i "/^#define FFMPEG_CONFIGURATION/s|$srcdir/sysroot||g" config.h
   make
 }
 

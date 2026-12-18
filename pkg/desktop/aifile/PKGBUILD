@@ -3,7 +3,7 @@
 #   開くプログラム (optdepends) がなければ、入っていないと知らせるだけ
 pkgname=aifile
 pkgver=0.0.1
-pkgrel=1
+pkgrel=2
 pkgdesc='File manager for aios (Wayland, aiwm bar icon), modeled on the Finder'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/file'

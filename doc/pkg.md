@@ -116,6 +116,12 @@ aish-pkg update [NAME...] [--daily] [--fail-fast] [--push] [--vm] [--dry]
 aish-pkg report DIR [PREV]
 ```
 
+## 作った機械のパス
+
+パッケージに、作った機械のパス (ホーム、~/.cargo、リポジトリの場所) は残さない。bin/mkpkg.sh が rustc に --remap-path-prefix を、
+pkg/c/zig.sh が zig に -ffile-prefix-map を渡して `/usr/src/...` に書きかえ、package() のあとで探して、あれば止まる。PKGBUILD で
+`CARGO_TARGET_*_RUSTFLAGS` を決めるときは、前のものに足す (aime)。configure の答えを覚えるもの (ffmpeg、curl-config) は、そこも直す
+
 ## x86_64
 
 `CARCH=x86_64 bin/mkpkg.sh pkg/rust/base` で `repo/x86_64/KIND/` に作り、`CARCH=x86_64 bin/mkrepo.sh` で aios.db を作り、

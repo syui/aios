@@ -2,7 +2,7 @@
 # TLS は mbedtls、圧縮は zlib。静的な curl と libcurl.a を /opt/c に入れる
 pkgname=curl
 pkgver=8.24.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Command line tool and library for transferring data with URLs (mbedTLS, static)'
 arch=('aarch64' 'x86_64')
 # x86_64 では、Arch の curl (glibc の libcurl.so。mesa の libelf が使う) と両方入れられるように、名前を分ける
@@ -45,4 +45,6 @@ package() {
   rm -rf "$pkgdir/opt/c/share"
   # libtool の .la は要らない
   rm -f "$pkgdir"/opt/c/lib/*.la
+  # zlib と mbedtls の場所は、作ったときの sysroot でなく /opt/c
+  sed -i "s|$srcdir/sysroot||g" "$pkgdir/opt/c/bin/curl-config" "$pkgdir/opt/c/lib/pkgconfig/libcurl.pc"
 }

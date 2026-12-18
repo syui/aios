@@ -3,7 +3,7 @@
 # CVE-2026-85091 (ノンブロッキングの gzwrite があふれる) は 1.4 に入った (上流の df84af2) ので、もうパッチはあてない
 pkgname=zlib
 pkgver=1.4
-pkgrel=2
+pkgrel=3
 pkgdesc='Compression library implementing the deflate method (static and shared, for aios)'
 arch=('aarch64' 'x86_64')
 # x86_64 では、Arch の同じ名前のもの (glibc の共有ライブラリ) を隠さないように、名前を分ける

@@ -36,6 +36,31 @@ fetch_git() {
   git -C "$dir" checkout -q --force FETCH_HEAD
 }
 
+rust_paths() {
+  local home=${CARGO_HOME:-$HOME/.cargo} root_rs flags d t
+  command -v rustc >/dev/null || return 0
+  case $HOME$root$srcdir in *[[:space:]]*) return 0 ;; esac
+  root_rs=$(rustc --print sysroot)/lib/rustlib/src/rust
+  flags="--remap-path-prefix=$HOME=/home --remap-path-prefix=$root=/usr/src/aios --remap-path-prefix=$srcdir=/usr/src/$pkgname"
+  for d in "$home"/registry/src/*; do
+    [ -d "$d" ] && flags="$flags --remap-path-prefix=$d=/usr/src/cargo"
+  done
+  flags="$flags --remap-path-prefix=$root_rs=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
+  for t in LINUX_MUSL LINUX_GNU NONE NONE_SOFTFLOAT UEFI; do
+    export "CARGO_TARGET_AARCH64_UNKNOWN_${t}_RUSTFLAGS=$flags" "CARGO_TARGET_X86_64_UNKNOWN_${t}_RUSTFLAGS=$flags"
+  done
+}
+
+no_paths() {
+  local found
+  case $HOME in '' | / | /root | /home/ai | /home/runner) return 0 ;; esac
+  found=$(cd "$pkgdir" && LC_ALL=C grep -rlaF -e "$HOME/" . | sort -u)
+  [ -z "$found" ] && return 0
+  echo "mkpkg: $pkgname: the build machine's paths ($HOME) are in:" >&2
+  printf '%s\n' "$found" | sed 's/^/  /' >&2
+  return 1
+}
+
 pkginfo() {
   local k=$1 v
   shift
@@ -108,6 +133,7 @@ make_one() (
   if declare -F pkgver >/dev/null; then
     pkgver=$(cd "$srcdir" && pkgver)
   fi
+  rust_paths
   for f in prepare build; do
     if declare -F $f >/dev/null; then
       echo "==> $pkgname: $f()"
@@ -118,6 +144,7 @@ make_one() (
   rm -rf "$pkgdir"
   mkdir -p "$pkgdir"
   (cd "$srcdir" && umask 022 && package)
+  no_paths
   if [ -n "$install" ]; then
     cp "$startdir/$install" "$pkgdir/.INSTALL"
     chmod 644 "$pkgdir/.INSTALL"

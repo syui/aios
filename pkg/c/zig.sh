@@ -135,6 +135,20 @@ zig_env() {
   fi
   zig_fix_libc "$dir/lib"
   export PATH=$dir:$PATH
+  # できたもの (__FILE__、デバッグ情報) に、作ったマシンの場所を残さない。CFLAGS に書くと、それを覚えるもの
+  # (curl-config など) に残るので、zig を包む
+  if [ -n "$srcdir" ]; then
+    mkdir -p "$srcdir/.zig"
+    cat > "$srcdir/.zig/zig" <<ZIG
+#!/bin/sh
+case \$1 in
+  cc | c++) c=\$1; shift; exec "$dir/zig" "\$c" "-ffile-prefix-map=$top=/usr/src/aios" "-ffile-prefix-map=$srcdir=/usr/src/$pkgname" "\$@" ;;
+esac
+exec "$dir/zig" "\$@"
+ZIG
+    chmod +x "$srcdir/.zig/zig"
+    export PATH=$srcdir/.zig:$PATH
+  fi
   export CC="zig cc -target $ZIG_TARGET"
   export CXX="zig c++ -target $ZIG_TARGET"
   export AR="zig ar" RANLIB="zig ranlib"

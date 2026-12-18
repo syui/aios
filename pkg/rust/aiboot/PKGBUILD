@@ -4,7 +4,7 @@
 # すでに systemd-boot を使っている ESP なら、これは入れずに aikernel の entry だけでよい
 pkgname=aiboot
 pkgver=0.0.1
-pkgrel=1
+pkgrel=2
 pkgdesc='A tiny UEFI boot loader that reads systemd-boot style loader entries'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'

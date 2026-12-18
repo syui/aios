@@ -1,7 +1,7 @@
 # aios (aarch64、x86_64) 用。Arch なら: CARCH=aarch64 makepkg (ほかでは bin/mkpkg.sh pkg/rust/grep)
 pkgname=grep
 pkgver=0.2.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Rust implementation of GNU grep (uutils)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/uutils/grep'

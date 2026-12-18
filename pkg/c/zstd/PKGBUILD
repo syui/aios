@@ -2,7 +2,7 @@
 # ビルドは pkg/c/zig.sh の Zig。/opt/c に入れる
 pkgname=zstd
 pkgver=1.6.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Zstandard compression (zstd command and libzstd, for aios)'
 arch=('aarch64' 'x86_64')
 # x86_64 では、Arch の同じ名前のもの (glibc の共有ライブラリ) を隠さないように、名前を分ける

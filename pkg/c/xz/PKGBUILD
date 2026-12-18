@@ -2,7 +2,7 @@
 #   Zig でクロスビルドして /opt/c に入る。コマンドは静的に
 pkgname=xz
 pkgver=5.8.5
-pkgrel=1
+pkgrel=2
 pkgdesc='Library and command line tools for XZ and LZMA compressed files (static, for aios)'
 arch=('aarch64' 'x86_64')
 # x86_64 では、Arch の同じ名前のもの (glibc の共有ライブラリ) を隠さないように、名前を分ける

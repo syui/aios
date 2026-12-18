@@ -4,7 +4,7 @@
 # 終わるか殺されたものがあれば、走っているものを待ってから止める。テスト (tests/test_xargs.rs) も。配布元に出すまで
 pkgname=findutils
 pkgver=0.11.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Rust implementation of GNU findutils: find, xargs (uutils)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/uutils/findutils'

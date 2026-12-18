@@ -48,7 +48,8 @@ build() {
   ZIG_GLOBAL_CACHE_DIR=$cxx/cache zig c++ -target $ZIG_TARGET -O2 -fPIC -static -o "$cxx/probe" "$cxx/probe.cpp"
   printf 'INPUT(%s %s)\n' "$(find "$cxx/cache" -name 'libc++.a' | head -1)" "$(find "$cxx/cache" -name 'libc++abi.a' | head -1)" \
     > "$cxx/libstdc++.a"
-  export "CARGO_TARGET_$(echo $CARCH | tr a-z A-Z)_UNKNOWN_LINUX_MUSL_RUSTFLAGS=-L native=$cxx -L native=$SYSROOT/lib"
+  local flags=CARGO_TARGET_$(echo $CARCH | tr a-z A-Z)_UNKNOWN_LINUX_MUSL_RUSTFLAGS
+  export "$flags=$(printenv $flags) -L native=$cxx -L native=$SYSROOT/lib"
   # cc (llama.cpp の C++ の包み) は clang (Zig) だと -lc++ をつなぐ。どちらも同じ libstdc++.a に
   export CXXSTDLIB_${CARCH}_unknown_linux_musl=stdc++
   # cmake にクロスだと知らせる (Zig の c++ の包みは musl_zig が作った)
