@@ -622,8 +622,12 @@ impl Term {
     }
 
     fn csi(&mut self, p: &str, f: u8) {
+        // < = > で始まるものは xterm などの別の命令 (vim の ESC[>4;2m はキーの送り方で、下線ではない)。知っているものはない
+        if p.starts_with(['<', '=', '>']) {
+            return;
+        }
         let private = p.starts_with('?');
-        let body = p.trim_start_matches(['?', '>', '=', ' ']);
+        let body = p.trim_start_matches(['?', ' ']);
         let nums: Vec<u16> = body.split(';').map(|s| s.parse().unwrap_or(0)).collect();
         let arg = |i: usize, d: u16| nums.get(i).copied().filter(|&v| v != 0).unwrap_or(d) as usize;
         let (w, h) = (self.cols, self.rows);
@@ -706,12 +710,12 @@ impl Term {
             }
             b's' if !private => self.saved = (self.cx, self.cy, self.pen),
             b'u' if !private => (self.cx, self.cy, self.pen) = self.saved,
-            b'm' => self.sgr(&nums),
+            b'm' if !private => self.sgr(&nums),
             b'n' if !private && arg(0, 0) == 6 => {
                 self.reply.extend_from_slice(format!("\x1b[{};{}R", self.cy + 1, self.cx + 1).as_bytes());
             }
             b'n' if !private && arg(0, 0) == 5 => self.reply.extend_from_slice(b"\x1b[0n"),
-            b'c' if !p.starts_with('>') => self.reply.extend_from_slice(b"\x1b[?6c"),
+            b'c' => self.reply.extend_from_slice(b"\x1b[?6c"),
             b'h' | b'l' if private => {
                 let on = f == b'h';
                 for &n in &nums {
@@ -816,6 +820,17 @@ mod tests {
         t.select(from, unit);
         t.select_to(to);
         t.selection().to_string()
+    }
+
+    /// 頭に < = > ? のつくものを、つかないものと読みまちがえない (vim が送るもの)
+    #[test]
+    fn private_sequences() {
+        let mut t = term(10, 3, "\x1b[>4;2m\x1b[?4m\x1b[=1;1ua\x1b[2;3H\x1b[<u\x1b[>1u\x1b[>cb\x1b[4mc");
+        assert!(!t.grid[0].ul && !t.grid[12].ul && t.grid[13].ul);
+        assert_eq!((t.grid[0].c, t.grid[12].c, t.grid[13].c), ('a', 'b', 'c'));
+        assert!(t.reply.is_empty());
+        t.feed(b"\x1b[c");
+        assert_eq!(t.reply, b"\x1b[?6c");
     }
 
     #[test]
