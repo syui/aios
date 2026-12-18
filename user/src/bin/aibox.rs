@@ -17,6 +17,8 @@
 //   /etc/claude-code/managed-mcp.json は aish --mcp をこれで起こす (Claude が動かすものはみな砂場の中)。
 //   root のする操作は aios do (aiosd が wheel の人かを見てする) を通す
 //
+//   aibox new | shell | clone | ls | stop | rm NAME、aibox use NAME: 残る砂場 (部屋。machinectl のようなもの)。lib/room.rs
+//
 //   aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [--no-net] [-n PORT]... [-v] --image IMAGE [ARG]...
 //   container image (OCI) をそのまま動かす (docker run のかわり。root も docker もいらない)。IMAGE は
 //   ap image -o X.tar で作ったもの (OCI のアーカイブ。置き場に入れる)、OCI layout のディレクトリ (パスは / ./ ../ で
@@ -33,6 +35,8 @@
 mod landlock;
 #[path = "../lib/ocistore.rs"]
 mod ocistore;
+#[path = "../lib/room.rs"]
+mod room;
 #[path = "../lib/seccomp.rs"]
 mod seccomp;
 
@@ -72,12 +76,25 @@ fn lo_up() {
 
 fn usage() -> ! {
     eprintln!("usage: aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...] [-v] [--] CMD [ARG]...");
+    eprintln!("       aibox new | shell | clone | ls | stop | rm | use | toggle ...   (rooms; a command with such a name: aibox -- ls)");
     eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [--no-net] [-n PORT]... [-v] --image IMAGE [ARG]...");
     std::process::exit(2);
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 部屋 (lib/room.rs)。同じ名前のコマンドを砂場で動かすなら、aibox -- ls
+    match args.first().map(String::as_str) {
+        Some("--room-init") if args.len() == 2 => return room::init(&args[1]),
+        Some(c) if room::COMMANDS.contains(&c) => {
+            if let Err(e) = room::main(c, &args[1..]) {
+                eprintln!("{}{}", if e.starts_with("usage") { "" } else { "aibox: " }, e);
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
     let mut write = landlock::default_write();
     let mut ports: Option<Vec<u16>> = None;
     let mut verbose = false;
@@ -134,17 +151,10 @@ fn main() {
                         break;
                     }
                     "-b" => {
-                        let mut f = v.splitn(3, ':');
-                        let (h, c, m) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
-                        if h.is_empty() || !c.starts_with('/') || !matches!(m, "" | "ro" | "rw") {
-                            eprintln!("aibox: -b {}: HOST:PATH[:ro] (PATH is absolute)", v);
+                        img.binds.push(bind_of(&v).unwrap_or_else(|e| {
+                            eprintln!("aibox: {}", e);
                             std::process::exit(2);
-                        }
-                        let h = std::fs::canonicalize(h).unwrap_or_else(|e| {
-                            eprintln!("aibox: -b {}: {}", h, e);
-                            std::process::exit(2);
-                        });
-                        img.binds.push((h.display().to_string(), c.to_string(), m == "ro"));
+                        }));
                     }
                     "-e" => img.env.push(v),
                     "-u" => img.user = Some(v),
@@ -272,6 +282,17 @@ extern "C" fn forward(sig: libc::c_int) {
     }
 }
 
+/// -b HOST:PATH[:ro] を (外のパス, 中のパス, 読むだけ) に
+fn bind_of(v: &str) -> Result<(String, String, bool), String> {
+    let mut f = v.splitn(3, ':');
+    let (h, c, m) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+    if h.is_empty() || !c.starts_with('/') || !matches!(m, "" | "ro" | "rw") {
+        return Err(format!("-b {}: HOST:PATH[:ro] (PATH is absolute)", v));
+    }
+    let h = std::fs::canonicalize(h).map_err(|e| format!("-b {}: {}", h, e))?;
+    Ok((h.display().to_string(), c.to_string(), m == "ro"))
+}
+
 /// 子 (CMD) を待ち、同じ終わりかたで終わる。端末の Ctrl-C などは子にも届くのでここでは無視し、
 /// TERM と HUP (ここだけに来たもの) は子に渡す
 fn wait_child(child: libc::pid_t) -> ! {
@@ -291,19 +312,27 @@ fn wait_child(child: libc::pid_t) -> ! {
             }
             std::process::exit(1);
         }
-        if libc::WIFEXITED(st) {
-            std::process::exit(libc::WEXITSTATUS(st));
-        }
-        if libc::WIFSIGNALED(st) {
-            // 同じシグナルで終わる (呼んだシェルが「Killed」などと言えるように)
-            let sig = libc::WTERMSIG(st);
-            unsafe {
-                libc::signal(sig, libc::SIG_DFL);
-                libc::kill(libc::getpid(), sig);
-            }
-            std::process::exit(128 + sig);
+        if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+            end_as(st);
         }
     }
+}
+
+/// 子と同じ終わりかたで終わる (st は waitpid のもの)
+fn end_as(st: libc::c_int) -> ! {
+    if libc::WIFEXITED(st) {
+        std::process::exit(libc::WEXITSTATUS(st));
+    }
+    // 同じシグナルで終わる (呼んだシェルが「Killed」などと言えるように)
+    let sig = libc::WTERMSIG(st);
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+        libc::kill(libc::getpid(), sig);
+    }
+    std::process::exit(128 + sig);
 }
 
 // ---- --image: container image を動かす ----

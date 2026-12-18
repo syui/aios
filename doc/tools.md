@@ -200,6 +200,36 @@ sudo aios tune kernel.sched_timeslice_ms=10,50 --apply -- 'cargo build --release
 - 子にも引き継がれ、外せない。中で重ねると、もっと狭くなるだけ。`sudo` (setuid) は効かない。かかっているかは
   `/proc/self/status` の `NoNewPrivs` と `Landlock` (層の数)
 - container image を動かすのは `aibox --image` (doc/image.md の「aios の上で動かす (aibox --image)」)
+- システムコールの番号は arch ごと (libc の SYS_*)。x86_64 では、x32 の番号で呼んだら止める
+
+### 部屋 (aibox new)
+
+残る砂場。自分の根 (aios の base) と家 (/root) を持ち、`rm` まで残る。machinectl と systemd-nspawn のようなものだが、root も
+docker もいらない。user/src/lib/room.rs。
+
+```sh
+aibox new work                          # 作る (パッケージから。83 MiB くらい)
+aibox new -b ~/src:/src web             # 外のディレクトリを見せる (:ro なら読むだけ)。--no-net、--image IMAGE も
+aibox shell work                        # 入る。止まっていれば起きる。aibox shell work CMD ... でもよい
+aibox ls                                # 一覧 (* は、新しい端末を開く部屋)
+aibox clone work try                    # まるごと複製 (止めてから)
+aibox stop work / aibox rm try
+aibox use work / aibox use --none       # 新しい端末を開くところ。aibox toggle で、外と前の部屋を行き来
+```
+
+- 中では uid 0 に見えて (本当は外の自分)、`ap -S` でパッケージを足せる。外には入らない
+- 中から見えないもの: 外のファイル (`-b` のもののほか)、外のプロセス、/run/user、/dev の装置 (null、zero、full、random、urandom、
+  tty だけ)、カーネルの記録と /proc/ai。できないこと: 砂場のものに加えて、setns、syslog
+- 分かれないもの: ネットワーク (`--no-net` で分ける。なければ、外の 127.0.0.1 の口にもつながる)、CPU とメモリの量
+- いるあいだだけ動く。だれもいなくなれば止まる (10 秒おきに見る)。/tmp と /run は、止まると消える。うしろで動かしつづけるなら、
+  対話のシェルで `&`、`aibox shell work -- sh -c '...'` では `nohup` か `setsid` をつける (端末の持ち主が終わると、前にいる
+  ものに HUP が行く: ssh -t と同じ)
+- 端末は部屋のために新しく作る。外の端末の口は渡さない (残ったものが、あとから外の打鍵を読めないように)。/dev/pts はない
+  (tmux と script は動かない)
+- 動いているかは、部屋の外にいる見はり役のロックをカーネルに聞く (書いた番号は信じない)。見はり役が死ねば、部屋も終わる
+- 置き場は `~/.local/share/aibox/NAME`。部屋と同じ名前のコマンドを砂場で動かすなら `aibox -- ls`
+
+たしかめ: test/aibox-room.py (中から出ようとする test/room.c、端末の test/roomtty.c)。
 
 Claude の MCP のサーバー (`/etc/claude-code/managed-mcp.json`) も砂場の中で起きる。aish は
 `aibox -W ~/.cache -W ~/.cargo -w /proc/ai/ctl -- aish --mcp` (`/proc/ai/ctl` は doc/debug.md の「カーネルの中を見る
