@@ -51,6 +51,30 @@ pub struct Limits {
     pub virt_boundary: u32,
     /// 0 にするときに放してよいセクタ数の上限 (max_hw_wzeroes_unmap_sectors: NVMe の DEAC)
     pub zeroes_unmap: u32,
+    /// ちぎれずに書ける大きさ (Linux の BLK_FEAT_ATOMIC_WRITES と atomic_write_hw_*。できなければ None)
+    pub atomic: Option<AtomicHw>,
+}
+
+/// ドライバの言う、ちぎれずに書ける大きさ (バイト: Linux の queue_limits の atomic_write_hw_max、_boundary、_unit_min、
+/// _unit_max。境は 0 ならなし)
+#[derive(Clone, Copy)]
+pub struct AtomicHw {
+    pub max: u32,
+    pub boundary: u32,
+    pub unit_min: u32,
+    pub unit_max: u32,
+}
+
+/// ブロックの層がたしかめた、ちぎれずに書ける大きさ (バイト: queue/atomic_write_max_bytes、_unit_min_bytes、
+/// _unit_max_bytes、_boundary_bytes。statx の STATX_WRITE_ATOMIC と RWF_ATOMIC の決まり)
+#[derive(Clone, Copy)]
+pub struct Atomic {
+    pub max: u32,
+    pub unit_min: u32,
+    pub unit_max: u32,
+    pub boundary: u32,
+    /// 区画がこれにそろって始まらなければ、その区画ではできない (Linux の blk_atomic_write_start_sect_aligned)
+    align: u32,
 }
 
 impl Limits {
@@ -72,6 +96,7 @@ impl Limits {
             integrity_segs: 0,
             virt_boundary: 0,
             zeroes_unmap: 0,
+            atomic: None,
         }
     }
 }
@@ -879,6 +904,116 @@ pub fn limits(p: &Part) -> Limits {
     l
 }
 
+/// ディスクのちぎれずに書ける大きさ (Linux の blk_validate_atomic_write_limits と blk_atomic_writes_update_limits):
+/// ドライバの言う大きさが 2 のべきでないなどおかしければ、できない。1 つの要求に入ると約束できる大きさ
+/// (max_hw_sectors と、はじめとおわりのかたまりは論理ブロック、ほかはページのかたまり (256 まで) の 2 のべき) まで
+pub fn atomic(disk: u8) -> Option<Atomic> {
+    let l = hw_limits(&Part { start: 0, len: 0, num: 0, disk });
+    let a = l.atomic?;
+    let ok = a.max != 0
+        && a.unit_min.is_power_of_two()
+        && a.unit_max.is_power_of_two()
+        && a.unit_min <= a.unit_max
+        && a.unit_max <= a.max
+        && (a.boundary == 0 || (a.max <= a.boundary && (a.boundary / SECTOR as u32).is_power_of_two()));
+    if !ok {
+        return None;
+    }
+    let max_hw = queue_hw(disk).max_hw_sectors as u64 / (l.logical as u64 / SECTOR as u64).max(1) * (l.logical as u64 / SECTOR as u64).max(1);
+    // blk_queue_max_guaranteed_bio
+    let segs = l.segments.min(256) as u64;
+    let bio = segs.min(2) * l.logical as u64 + segs.saturating_sub(2) * crate::memlayout::PGSIZE as u64;
+    let limit = (max_hw * SECTOR as u64).min(bio);
+    if limit == 0 {
+        return None;
+    }
+    let limit = 1u64 << limit.ilog2();
+    Some(Atomic {
+        max: ((a.max as u64 / SECTOR as u64).min(max_hw) * SECTOR as u64) as u32,
+        unit_min: (a.unit_min as u64).min(limit) as u32,
+        unit_max: (a.unit_max as u64).min(limit) as u32,
+        boundary: a.boundary / SECTOR as u32 * SECTOR as u32,
+        align: a.unit_min.max(a.boundary),
+    })
+}
+
+/// 区画 p でちぎれずに書ける大きさ (Linux の bdev_can_atomic_write: ディスクにあって、区画はそろって始まるもの)
+pub fn part_atomic(p: &Part) -> Option<Atomic> {
+    let a = atomic(p.disk)?;
+    if a.unit_min == 0 || (p.num != 0 && p.start % (a.align as u64 / SECTOR as u64).max(1) != 0) {
+        return None;
+    }
+    Some(a)
+}
+
+/// ちぎれずに書く (Linux の blkdev_write_iter の RWF_ATOMIC: 書けるように開いた区画 p の pos へ src)。しくじりは
+/// Linux と同じ順: 読むだけ (EPERM)、終わりから先 (ENOSPC)、O_DIRECT でない RWF_NOWAIT (EOPNOTSUPP)、入れ物が
+/// 1 つでない・長さが 2 のべきでない・位置が長さにそろわない (EINVAL)、O_DIRECT でない (EOPNOTSUPP)、終わりを
+/// こえる (EINVAL)、論理ブロックにそろわない・メモリが dma_alignment にそろわない (EINVAL)、unit_max をこえる・
+/// unit_min の倍でない・境をまたぐ (EINVAL)。たしかめてから、中身を fill で (入れ物 addr から: さわれなければ
+/// EFAULT) 4 バイトにそろったバッファに写し、1 つのコマンドで書く
+#[allow(clippy::too_many_arguments)]
+fn atomic_write(
+    p: &Part,
+    pos: u64,
+    segs: usize,
+    addr: usize,
+    len: usize,
+    direct: bool,
+    nowait: bool,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>,
+) -> Result<usize, i64> {
+    const EPERM: i64 = 1;
+    const ENOSPC: i64 = 28;
+    const EOPNOTSUPP: i64 = 95;
+    let einval = crate::why::inval;
+    if read_only(p) {
+        return Err(-EPERM);
+    }
+    let size = p.len * SECTOR as u64;
+    let n = len;
+    let len = len as u64;
+    if pos >= size {
+        return Err(-ENOSPC);
+    }
+    if nowait && !direct {
+        return Err(-EOPNOTSUPP);
+    }
+    if segs != 1 || !len.is_power_of_two() || pos % len != 0 {
+        return Err(einval());
+    }
+    if !direct {
+        return Err(-EOPNOTSUPP);
+    }
+    let l = limits(p);
+    if len > size - pos || (pos | len) & (l.logical as u64 - 1) != 0 || addr as u64 & l.dma_align as u64 != 0 {
+        return Err(einval());
+    }
+    let Some(a) = part_atomic(p) else { return Err(-EOPNOTSUPP) };
+    let start = p.start * SECTOR as u64 + pos;
+    if len > a.unit_max as u64 || len % a.unit_min as u64 != 0 {
+        return Err(einval());
+    }
+    // nvme_valid_atomic_write: 境をまたげない
+    if a.boundary != 0 && (len > a.boundary as u64 || start / a.boundary as u64 != (start + len - 1) / a.boundary as u64) {
+        return Err(einval());
+    }
+    let mut words = crate::heap::try_vec_u64(n.div_ceil(8))?;
+    let buf = &mut unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, words.len() * 8) }[..n];
+    fill(buf)?;
+    let _p = crate::prof::span("block:write");
+    let sector = pos / SECTOR as u64;
+    let t0 = crate::timer::uptime_ns();
+    crate::trace::blk(true, p.start + sector, len / SECTOR as u64);
+    let r = match dev() {
+        Ok(Dev::Nvme) if p.disk == 0 => nvme::write_atomic(p.start + sector, buf),
+        _ => Err(-EOPNOTSUPP),
+    };
+    crate::trace::blk_done(t0);
+    count(p, true, p.start + sector, len / SECTOR as u64, t0);
+    r.map(|_| n)
+}
+
 /// ドライバの言うままのディスクの形
 fn hw_limits(p: &Part) -> Limits {
     match dev() {
@@ -1388,6 +1523,16 @@ impl crate::file::FileOps for BlockFile {
     }
     fn bdev(&self) -> Option<(bool, u32)> {
         Some((read_only(&self.0), SECTOR as u32))
+    }
+    fn atomic_unit(&self) -> Option<(u32, u32)> {
+        part_atomic(&self.0).map(|a| (a.unit_min, a.unit_max))
+    }
+    fn dio_align(&self) -> Option<(u32, u32)> {
+        let l = limits(&self.0);
+        Some((l.dma_align + 1, l.logical))
+    }
+    fn write_atomic(&self, pos: u64, segs: usize, addr: usize, len: usize, direct: bool, nowait: bool, fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
+        atomic_write(&self.0, pos, segs, addr, len, direct, nowait, fill)
     }
     fn stat(&self) -> crate::file::Stat {
         let (ma, mi) = dev_of_part(&self.0);

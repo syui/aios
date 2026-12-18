@@ -593,6 +593,18 @@ pub fn try_vec(n: usize, zero: bool) -> Result<alloc::vec::Vec<u8>, i64> {
     Ok(v)
 }
 
+/// try_vec の 8 バイトにそろったもの (0 で埋めて n 語。ドライバに渡すメモリ: NVMe の PRP は 4 バイトにそろえる)
+pub fn try_vec_u64(n: usize) -> Result<alloc::vec::Vec<u64>, i64> {
+    const ENOMEM: i64 = 12;
+    let mut v = alloc::vec::Vec::new();
+    {
+        let _f = fallible();
+        v.try_reserve_exact(n).map_err(|_| -ENOMEM)?;
+    }
+    v.resize(n, 0);
+    Ok(v)
+}
+
 struct Kernel;
 
 unsafe impl GlobalAlloc for Kernel {

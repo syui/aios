@@ -328,9 +328,16 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   max3 に、scheduler をつけかえると要求の数とつまみが既定に)。aios で効くのは write_cache (write through なら flush
   しない)、iostats (0 なら /proc/diskstats を数えない)、discard_max_bytes (BLKDISCARD と fstrim の上限) と rotational。
   ほかは覚えて見せるだけ (要求はいちどに 1 つで、先読みとエレベーターはない)。nr_requests のもとのタグの数は Linux と
-  同じ数 (virtio-blk は輪の上限、NVMe は min(MQES + 1, 1024) - 1、SD は 64)。NVMe の atomic write (AWUPF と NAWUPF)
-  はまだないので、その上限は 0。たしかめは test/blkqueue.c (ldiff --root。
+  同じ数 (virtio-blk は輪の上限、NVMe は min(MQES + 1, 1024) - 1、SD は 64)。たしかめは test/blkqueue.c (ldiff --root。
   NVMe は AIOS_DISK_BUS=nvme と、Linux に LINUX_QEMU_ARGS で NVMe のディスクを足して blkqueue nvme0n1)
+- ちぎれずに書く (atomic write): NVMe は Linux の nvme_configure_atomic_write と同じく、Identify の NSFEAT の ATOMICS と
+  NAWUPF (と NABSPF の境) の大きさ、なければ 1 LBA (controller の AWUPF は見ない。NABO があればなし)。ブロックの層の
+  決まり (blk_validate_atomic_write_limits: 2 のべき、1 つの要求に入ると約束できる大きさまで) をとおして queue/ の
+  atomic_write_* と、statx の STATX_WRITE_ATOMIC (unit_min、unit_max、segments_max は 1) と STATX_DIOALIGN に。物理
+  ブロックはその大きさまで (NPWG と NOWS の io_min と io_opt も)。pwritev2 の RWF_ATOMIC は、そろって始まる区画と
+  ディスクを O_DIRECT で開いたときだけ (ほかは EOPNOTSUPP)。しくじりの順は blkdev_write_iter と同じで、1 つの Write の
+  コマンドで書く (分けなければならないものは書かない)。ext4 のファイルは statx の印だけ (0: aios の ext4 はまだ
+  うけつけない)。たしかめは test/atomicw.c (ldiff --root で 28 行同じ。NVMe は blkqueue と同じに Linux に足す)
 - ネット: virtio-net (kernel/src/drivers/net/virtio_net.rs) は Linux と同じく MRG_RXBUF (受けたものが何個のバッファにまたがるか)、
   STATUS、CTRL_VQ と CTRL_RX、CTRL_VLAN、CTRL_MAC_ADDR、CTRL_GUEST_OFFLOADS、GUEST_ANNOUNCE も話しあう。はじめに
   コントロールの輪 (3 つめ) で PROMISC と ALLMULTI を 0 にし、MAC_TABLE_SET で入れる multicast の MAC (IPv6 の

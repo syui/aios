@@ -144,7 +144,12 @@ fn queue_file(name: &str) -> String {
         return v;
     }
     let l = crate::block::limits(&crate::block::root_disk());
+    let a = crate::block::atomic(crate::block::root_disk().disk);
     match name {
+        "atomic_write_boundary_bytes" => format!("{}\n", a.map_or(0, |a| a.boundary)),
+        "atomic_write_max_bytes" => format!("{}\n", a.map_or(0, |a| a.max)),
+        "atomic_write_unit_max_bytes" => format!("{}\n", a.map_or(0, |a| a.unit_max)),
+        "atomic_write_unit_min_bytes" => format!("{}\n", a.map_or(0, |a| a.unit_min)),
         "dma_alignment" => format!("{}\n", l.dma_align),
         "hw_sector_size" | "logical_block_size" => format!("{}\n", l.logical),
         "max_discard_segments" => format!("{}\n", l.discard_segs.max(1)),

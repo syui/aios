@@ -654,11 +654,12 @@ pub fn missing(p: &Proc, nr: u64, key: &[u8], looked: bool) -> i64 {
 }
 
 /// syscall::fast の statx。ふつうの道 (sysfile::statx) が EINVAL にするもの (mask の予約のビット、SYNC の 2 つとも、
-/// 知らないフラグ) と AT_EMPTY_PATH、NULL のパスは、ふつうの道へ
+/// 知らないフラグ) と AT_EMPTY_PATH、NULL のパス、STATX_DIOALIGN と STATX_WRITE_ATOMIC を聞くもの (ext4 の印と
+/// ブロック装置: sysfile::statx_more) は、ふつうの道へ
 // [lockless]
 pub fn lookup_statx(p: &Proc, dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> Option<i64> {
     const AT_STATX_SYNC_TYPE: u64 = 0x6000;
-    let r = if mask & 0x8000_0000 != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE || flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE) != 0 || pathp == 0 {
+    let r = if mask & (0x8000_0000 | 0x2000 | 0x10000) != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE || flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE) != 0 || pathp == 0 {
         None
     } else {
         let mut norm = [0u8; PATH];
