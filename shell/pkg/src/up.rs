@@ -748,6 +748,7 @@ fn known_latest(rule: Option<&Value>, prev: String, now: &str) -> String {
 /// .aios.json の pkg を pkg/*/NAME/PKGBUILD にそろえる (形はそのまま、文字を書きかえる):
 /// 新しいパッケージを足し (自作のもの = upstream.json の skip が aios なら "aios"、ほかは "linux" の下の種類に)、
 /// 組か種類がちがえば移し、版がちがえば直し、PKGBUILD がなくなったものは消す。npm と uv の下は人が書くので見ない。
+/// "only" (片方の CPU だけのもの) があれば、それも PKGBUILD の arch から作りなおす。
 /// 変えた名前を返す (そろっているかは test/aios-json.py が CI で見る)
 pub fn aios_sync(root: &Path) -> Result<Vec<String>, String> {
     let path = root.join(".aios.json");
@@ -803,11 +804,83 @@ pub fn aios_sync(root: &Path) -> Result<Vec<String>, String> {
             changed.push(n.clone());
         }
     }
+    if let Some(old) = json["pkg"]["only"].as_object() {
+        let all = strings(&json["arch"]);
+        let old: Only = old.iter().map(|(a, l)| (a.clone(), strings(l))).collect();
+        let new = only(&all, &builds);
+        if old != new
+            && let Some(t) = json_only(&text, &new)
+        {
+            text = t;
+            let has = |o: &Only, a: &str, n: &String| o.get(a).is_some_and(|l| l.contains(n));
+            for (a, n) in old.iter().chain(&new).flat_map(|(a, l)| l.iter().map(move |n| (a, n))) {
+                if has(&old, a, n) != has(&new, a, n) && !changed.contains(n) {
+                    changed.push(n.clone());
+                }
+            }
+            // 並びだけがちがった
+            if changed.is_empty() {
+                changed.push("only".into());
+            }
+        }
+    }
     if !changed.is_empty() {
         serde_json::from_str::<Value>(&text).map_err(|e| format!(".aios.json: would break: {}", e))?;
         fs::write(&path, touch(&text)?).map_err(|e| e.to_string())?;
     }
     Ok(changed)
+}
+
+/// CPU の種類 → それだけのパッケージ (名前の順)
+type Only = std::collections::BTreeMap<String, Vec<String>>;
+
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+}
+
+/// PKGBUILD の arch=('aarch64' 'x86_64') の中身
+fn arches(text: &str) -> Vec<String> {
+    let Some(m) = regex::Regex::new(r"(?m)^arch=\(([^)]*)\)").ok().and_then(|re| re.captures(text).map(|c| c[1].to_string())) else { return vec![] };
+    m.split_whitespace().map(|w| w.trim_matches(['\'', '"']).to_string()).collect()
+}
+
+/// all の CPU のうち、みなでは作れないもの (PKGBUILD の arch が any でも all でもない) を、作れる CPU ごとに
+fn only(all: &[String], builds: &[(String, PathBuf)]) -> Only {
+    let mut out: Only = all.iter().map(|a| (a.clone(), vec![])).collect();
+    for (name, p) in builds {
+        let has = arches(&fs::read_to_string(p).unwrap_or_default());
+        if has.iter().any(|a| a == "any") || all.iter().all(|a| has.contains(a)) {
+            continue;
+        }
+        for a in &has {
+            if let Some(l) = out.get_mut(a) {
+                l.push(name.clone());
+            }
+        }
+    }
+    out.values_mut().for_each(|l| l.sort());
+    out
+}
+
+/// "pkg" の中の "only": { ... } を o に (1 行は 120 字くらいまで)
+fn json_only(text: &str, o: &Only) -> Option<String> {
+    let start = text.find("\"pkg\"")?;
+    let m = regex::Regex::new(r#""only":\s*\{[^{}]*\}"#).ok()?.find_at(text, start)?;
+    let mut s = String::from("\"only\": {");
+    for (i, (a, l)) in o.iter().enumerate() {
+        s += &format!("{}\n      \"{}\": [", if i > 0 { "," } else { "" }, a);
+        let mut width = 0;
+        for (j, n) in l.iter().enumerate() {
+            let item = format!("\"{}\"{}", n, if j + 1 < l.len() { "," } else { "" });
+            let new_line = width == 0 || width + item.len() > 110;
+            s += if new_line { "\n        " } else { " " };
+            width = item.len() + 1 + if new_line { 0 } else { width };
+            s += &item;
+        }
+        s += if l.is_empty() { "]" } else { "\n      ]" };
+    }
+    s += "\n    }";
+    Some(format!("{}{}{}", &text[..m.start()], s, &text[m.end()..]))
 }
 
 /// "pkg" の中の "GROUP": { ... "KIND": { ... } } の { と } の位置
@@ -1299,6 +1372,55 @@ mod tests {
         assert_eq!(v["pkg"]["aios"]["c"], serde_json::json!({"base-devel": "0.0.1", "aimodel": "0.0.1"}));
         assert_eq!(v["pkg"]["linux"]["c"], serde_json::json!({"zlib": "1.3", "claude": "2.1"}));
         assert!(aios_sync(&root).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_only() {
+        // zlib はどちらの CPU でも、fonts は any、git は aarch64 だけ、gpu は x86_64 だけ。cargo は前は any だった
+        const O: &str = r#"{
+  "arch": ["aarch64", "x86_64"],
+  "updated": "2000-01-01",
+  "pkg": {
+    "aios": {
+      "c": { "gpu": "1" }
+    },
+    "linux": {
+      "c": { "cargo": "1", "fonts": "1", "git": "1", "zlib": "1" }
+    },
+    "only": {
+      "aarch64": ["git", "zlib"],
+      "x86_64": []
+    }
+  }
+}
+"#;
+        let root = std::env::temp_dir().join(format!("aios-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (n, a) in [("cargo", "'aarch64'"), ("fonts", "'any'"), ("git", "\"aarch64\""), ("gpu", "x86_64"), ("zlib", "'aarch64' 'x86_64'")] {
+            let d = root.join("pkg/c").join(n);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("PKGBUILD"), format!("pkgname={}\npkgver=1\npkgrel=1\narch=({})\n", n, a)).unwrap();
+        }
+        fs::write(root.join("pkg").join(FILE), "[\n  {\"name\":\"gpu\",\"skip\":\"aios\"}\n]\n").unwrap();
+        fs::write(root.join(".aios.json"), O).unwrap();
+        let mut ch = aios_sync(&root).unwrap();
+        ch.sort();
+        assert_eq!(ch, ["cargo", "gpu", "zlib"]);
+        let t = fs::read_to_string(root.join(".aios.json")).unwrap();
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["pkg"]["only"], serde_json::json!({"aarch64": ["cargo", "git"], "x86_64": ["gpu"]}));
+        assert_eq!(v["pkg"]["linux"]["c"]["zlib"], "1");
+        assert!(!t.contains(" \n"), "trailing space: {}", t);
+        assert!(aios_sync(&root).unwrap().is_empty());
+        // 新しいパッケージが only の中に入らず、版のほうにも足される
+        let d = root.join("pkg/c/new");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("PKGBUILD"), "pkgname=new\npkgver=2\npkgrel=1\narch=('aarch64')\n").unwrap();
+        assert_eq!(aios_sync(&root).unwrap(), ["new"]);
+        let v: Value = serde_json::from_str(&fs::read_to_string(root.join(".aios.json")).unwrap()).unwrap();
+        assert_eq!(v["pkg"]["linux"]["c"]["new"], "2");
+        assert_eq!(v["pkg"]["only"]["aarch64"], serde_json::json!(["cargo", "git", "new"]));
         let _ = fs::remove_dir_all(&root);
     }
 

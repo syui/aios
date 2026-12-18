@@ -47,7 +47,7 @@ AI (Claude の aish、アイ) が aios をつかみ、自分で次の仕事を�
   | ファイル | なにか | だれが書く | たしかめ |
   |---|---|---|---|
   | `kernel/kernel.json` | カーネルの部品の地図 (core / extra / quirk) | 人 | test/kernel-json.py |
-  | `.aios.json` | OS の見取り図 (パッケージの版と組、プラグイン、カーネルの名前など)。`aigpt import os` で PDS の ai.syui.gpt.os に。OS の中の `/etc/aios.json` (のぞむ設定) とは別のもの | 人と aish-pkg (pkg を PKGBUILD にそろえる) | test/aios-json.py |
+  | `.aios.json` | OS の見取り図 (パッケージの版と組、片方の CPU だけのもの、プラグイン、カーネルの名前など)。`aigpt import os` で PDS の ai.syui.gpt.os に。OS の中の `/etc/aios.json` (のぞむ設定) とは別のもの | 人と aish-pkg (pkg を PKGBUILD にそろえる) | test/aios-json.py |
   | `pkg/upstream.json` | 配布元のどこを見るか | pkg_check (PKGBUILD と Arch の .nvchecker.toml から) | |
   | `pkg/ci.json` | CI で作る重いパッケージ | 人 | pkg.yml |
   | `doc/todo.json` | のこりの課題 (open と doing だけ) | 人 | aish-pkg report |

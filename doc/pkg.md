@@ -91,6 +91,10 @@ shell/pkg/src/vuln.rs。くらべるものはどれも `build/aish-pkg/secdb/` �
 - 一覧は `build/aish-pkg/pkg.json` (リポジトリに入れない。1 行に 1 つ name type src now latest)。latest は見たときの最新か、
   PKGBUILD のほうが新しければその版
 - `.aios.json` の pkg は check・edit・build のたびに pkg/ の PKGBUILD にそろえる (足す、版を直す、消す。npm と uv は見ない)
+- `.aios.json` の pkg.only は、片方の CPU だけのもの。PKGBUILD の arch から同じときに作る: `any` と、両方書いてあるものは出ない。
+  PKGBUILD に x86_64 を足せば、`only.aarch64` から消える。x86_64 では、ここにあるものも Arch のパッケージで入ることがある
+  (下の「x86_64」)。`any` は、中身がどの CPU でも同じものだけ (aarch64 のバイナリを取ってくるもの、aarch64 向けに
+  コンパイルするものは `aarch64`)
 - aish では M-p で check
 
 ## 毎日の見はり

@@ -182,7 +182,7 @@ make_one() (
     pkginfo makedepend "${cdeps[@]}"
   } > "$pkgdir/.PKGINFO"
 
-  rm -f "$dest/$pkgname"-[0-9]*-[0-9]*-"$pkgarch".pkg.tar.zst
+  rm -f "$dest/$pkgname"-[0-9]*-[0-9]*-{any,"$CARCH"}.pkg.tar.zst
   out=$dest/$pkgname-$fullver-$pkgarch.pkg.tar.zst
   cd "$pkgdir"
   mapfile -t top < <(LC_ALL=C ls -A | grep -vx '.PKGINFO')

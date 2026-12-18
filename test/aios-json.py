@@ -3,7 +3,8 @@
 # CI と手元で: python3 test/aios-json.py。1 つのことは 1 か所 (本物) にあり、.aios.json はそれを写したもの:
 #   pkg       パッケージの版は pkg/KIND/NAME/PKGBUILD の pkgver、種類は KIND (rust c desktop)、組は自作なら
 #             "aios" (pkg/upstream.json の skip が "aios")、ほかは "linux"。どの PKGBUILD もちょうど 1 度。npm と uv の
-#             下は人が書く (PKGBUILD のない、npm / uv で入れるもの)
+#             下は人が書く (PKGBUILD のない、npm / uv で入れるもの)。only は、片方の CPU だけのもの (PKGBUILD の arch が
+#             any でも、上の段の arch のみなでもないもの) を、作れる CPU ごとに名前の順で
 #   aish      plugins は base のパッケージが入れる aish-* (pkg/rust/base/PKGBUILD の install の並び)
 #   kernel    core / extra / quirk は kernel/kernel.json の名前 (test/kernel-json.py が見る)。ほかのキーは置かない
 #   ほか      上の段のキーは決まったものだけ (課題は doc/todo.json に、のぞむ設定は OS の中の /etc/aios.json に)
@@ -61,19 +62,24 @@ def pkgver(path):
 with open(os.path.join(top, "pkg", "upstream.json"), encoding="utf-8") as f:
     own = {e["name"] for e in json.load(f) if e.get("skip") == "aios"}
 
-builds = {}
+builds, has_arch = {}, {}
 for kind in KINDS:
     d = os.path.join(top, "pkg", kind)
     for name in sorted(os.listdir(d)):
         p = os.path.join(d, name, "PKGBUILD")
         if os.path.isfile(p):
             builds[name] = (kind, pkgver(p))
+            m = re.search(r"^arch=\(([^)]*)\)", open(p, encoding="utf-8").read(), re.M)
+            has_arch[name] = re.findall(r"\w+", m.group(1)) if m else []
+            for a in has_arch[name] or ["(no arch)"]:
+                if a not in arches + ["any"]:
+                    err("%s: arch %s (want any, or some of %s)" % (name, a, " ".join(arches)))
 
 seen = {}
 pkg = aios.get("pkg", {})
 for group in pkg:
-    if group not in ("aios", "linux"):
-        err("unknown pkg group %r (aios or linux)" % group)
+    if group not in ("aios", "linux", "only"):
+        err("unknown pkg group %r (aios, linux or only)" % group)
 for group in ("aios", "linux"):
     for kind, items in pkg.get(group, {}).items():
         if kind in ("npm", "uv"):
@@ -100,6 +106,15 @@ for name in seen:
     if name not in builds:
         err("%s is in .aios.json pkg but has no pkg/*/%s/PKGBUILD" % (name, name))
 
+# only: 片方の CPU だけのもの
+only = {a: sorted(n for n, h in has_arch.items() if a in h and not set(arches) <= set(h)) for a in arches}
+got = pkg.get("only", {})
+for a in sorted(set(only) | set(got)):
+    w, g = only.get(a, []), got.get(a)
+    if g != w:
+        g = g or []
+        err("pkg.only.%s is not the sorted names of the PKGBUILDs (missing %s, extra %s)" % (a, [n for n in w if n not in g], [n for n in g if n not in w]))
+
 # aish のプラグイン: base が入れるもの (install の並び)
 base = open(os.path.join(top, "pkg", "rust", "base", "PKGBUILD"), encoding="utf-8").read()
 m = re.search(r"for p in ((?:aish-\S+ ?)+); do\n\s+install [^\n]*/usr/lib/aish/plugins/", base)
@@ -110,5 +125,5 @@ got = aios.get("aish", {}).get("plugins", [])
 if got != want:
     err("aish.plugins is %s; the packages install %s" % (got, want))
 
-print("aios-json: %d failed (%d packages, %d plugins)" % (len(errors), len(builds), len(want)))
+print("aios-json: %d failed (%d packages, %s, %d plugins)" % (len(errors), len(builds), ", ".join("%d only for %s" % (len(only[a]), a) for a in arches), len(want)))
 sys.exit(1 if errors else 0)
