@@ -1693,7 +1693,12 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
                 let before = ino.meta().mtime;
                 ino.truncate(0)?;
                 if ino.meta().mtime == before {
-                    ino.set_times(None, Some(crate::timer::stamp_ns()))?;
+                    // 時刻を持たないファイルシステム (fusectl、securityfs、nsfs など: set_mtime が EPERM) は切りつめだけで
+                    // 開く (Linux は setattr のないものを simple_setattr で 0 にする。シェルの > が EPERM にならない)
+                    match ino.set_times(None, Some(crate::timer::stamp_ns())) {
+                        Err(e) if e == -cred::EPERM => {}
+                        r => r?,
+                    }
                 }
             }
             None
