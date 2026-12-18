@@ -92,7 +92,7 @@ pub struct Config {
 pub fn load() -> Config {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut r = Reader::new(&home);
-    for path in [place::config("wm", "aiwm").join("config"), "/etc/aiwm/config".into()] {
+    for path in [place::config("wm").join("config"), "/etc/aiwm/config".into()] {
         match std::fs::read(&path) {
             Ok(b) => {
                 r.file(&path, &String::from_utf8_lossy(&b), 0);

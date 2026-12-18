@@ -27,12 +27,12 @@ fn err(s: impl Into<String>) -> io::Error {
 
 /// 根 (ひろげた image) の置き場
 pub fn roots() -> PathBuf {
-    place::cache("rootfs", "aios/rootfs")
+    place::cache("rootfs")
 }
 
 /// image の置き場 (OCI layout)
 pub fn store() -> Layout {
-    Layout { dir: place::cache("images", "aios/images") }
+    Layout { dir: place::cache("images") }
 }
 
 /// image の名前: registry、リポジトリ、タグ (か sha256:...)

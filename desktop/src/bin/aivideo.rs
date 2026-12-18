@@ -57,7 +57,7 @@ fn home() -> PathBuf {
 }
 
 fn conf_dir() -> PathBuf {
-    place::config("video", "aivideo")
+    place::config("video")
 }
 
 fn now() -> u64 {

@@ -41,7 +41,7 @@ fn os(what: &str) -> String {
 // ---- 置き場 ----
 
 pub fn base() -> PathBuf {
-    place::data("box", "aibox")
+    place::data("box")
 }
 
 /// aiwm と同じ置き場 (ssh で入ったときは環境にないので、決まったところを)

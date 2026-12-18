@@ -50,7 +50,7 @@ fn note(msg: &str, loud: bool) {
         unsafe { libc::write(fd, line.as_ptr() as *const _, line.len()) };
     }
     if std::env::var_os("HOME").is_some() {
-        let dir = crate::place::cache("sh", "aish");
+        let dir = crate::place::cache("sh");
         let _ = std::fs::create_dir_all(&dir);
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("mcp.log")) {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());

@@ -1,7 +1,7 @@
 # aios の道具 (aios コマンド、設定、aibox、ローカルの AI、日本語入力、改造)
 
 `aios` コマンド (状態を読む get と health、aiosd に頼む do、望む状態にそろえる apply、改造)、ssh の鍵、カーネルの値と
-aios tune、砂場 (aibox) と MCP のサーバー (`~/mcp`)、aios の中の LLM、日本語入力 (aime)。しくみのぜんたいは doc/aios.md の「段階」。
+aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバー (`~/mcp`)、aios の中の LLM、日本語入力 (aime)。しくみのぜんたいは doc/aios.md の「段階」。
 コードは user/src/bin/aios.rs、user/src/lib/state.rs (状態の木と見たて)、user/src/bin/aiosd.rs。Claude は aish-sys の
 ツール (`get`、`health`、`do`、`tune`) で同じことをする。
 
@@ -125,6 +125,23 @@ aios confirm                            # いまのファイアウォールで�
   }
 }
 ```
+
+## 自分のファイルの場所 (ai.syui.os/NAME)
+
+ディレクトリの名前は、公開しているリポジトリの ID (`ai.syui.NAME`)。プログラムの名前 (aiwm、aiclip) では作らない。1 つの
+リポジトリにいくつもあるもの (ai/os) は、その下に、ai を取った短い名前で。置き場は役目で分け、名前はどこでも同じにする。
+
+| 役目 | 場所 | ai/os のもの |
+|---|---|---|
+| 設定 | `~/.config/ai.syui.os` (`$XDG_CONFIG_HOME`) | `wm/config` (aiwm)、`video/config` `video/live` (aivideo)、`vol/state` (aivol)、`mcp.json` `no-mcp` (aios mcp) |
+| 消えると困るもの | `~/.local/share/ai.syui.os` (`$XDG_DATA_HOME`) | `box/NAME` (aibox の部屋) |
+| 作りなおせるもの | `~/.cache/ai.syui.os` (`$XDG_CACHE_HOME`) | `sh` (aish とプラグイン)、`pkg` (パッケージ)、`images` `rootfs` (container image)、`build` (aios build pkg)、`mcpfs.log` |
+
+- 自分のリポジトリがあるものは、その名前だけ: aiclip は `ai.syui.clip`、aime は `ai.syui.me`、aikey は `ai.syui.key`、aigpt と aishell と
+  ailog はみなで `ai.syui.log`、airse は `ai.syui.rse`
+- コマンドとパッケージ、`/etc` の既定の設定 (`/etc/aiwm/config`) は `aiNAME` のまま
+- 場所を決めるコードは user/src/lib/place.rs だけ。新しいプログラムもこれを使い、`~/.config/...` と自分で書かない
+- ほかのプログラムが決めているもの (`~/.config/alsa/asoundrc`) と、シェルの `~/.aishrc` `~/.aish_history` は、そのまま
 
 ## ssh (量子計算機に強い鍵: mldsa44-ed25519)
 

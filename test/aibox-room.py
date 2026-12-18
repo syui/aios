@@ -99,10 +99,6 @@ def main():
 
     # -b と --no-net
     sh('mkdir -p ~/shared ~/ro; echo r > ~/ro/r')
-    # はじめの置き場 (share/aibox) にある部屋は、移って、そのまま入れる
-    o = sh('cd ~/.local/share; mv ai.syui.os/box aibox; rmdir ai.syui.os; aibox shell two pwd; echo "rc $?"; ls -A ai.syui.os/box | tr "\\n" " "; ls -d aibox')
-    check('rooms in the old place are moved', 'rc 0' in o and 'one two' in o and 'No such file' in o, o)
-
     o = sh('aibox new -b ~/shared:/work -b ~/ro:/ro:ro --no-net --image nothere:1 three; echo "rc $?"; ls -A ~/.local/share/ai.syui.os/box | tr "\\n" " "')
     check('a missing image', 'rc ' in o and 'three' not in o.split('\n')[-1], o)
     o = sh('aibox new -b ~/shared:/work -b ~/ro:/ro:ro --no-net three > /dev/null; aibox shell three -- sh -c \'echo w > /work/w; cat /ro/r; echo x > /ro/x; ls /sys/class/net /proc/sys/net/ipv4/conf 2>/dev/null; readlink /proc/self/ns/net\'; cat ~/shared/w; test -e ~/ro/x || echo intact; readlink /proc/self/ns/net', 200)

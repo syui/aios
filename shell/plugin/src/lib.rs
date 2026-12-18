@@ -562,7 +562,7 @@ pub fn now() -> u64 {
 
 /// aish とプラグインのキャッシュ (~/.cache/ai.syui.os/sh)
 pub fn cache() -> std::path::PathBuf {
-    place::cache("sh", "aish")
+    place::cache("sh")
 }
 
 /// パス → 点 (aish-pick の paths。ほかのプラグインが「よく使うものを先に」並べるのに使う)

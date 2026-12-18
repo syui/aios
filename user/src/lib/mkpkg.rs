@@ -243,7 +243,7 @@ pub fn build(startdir: &Path, dest: &Path) -> Result<PathBuf, String> {
     if name.is_empty() {
         return Err("PKGBUILD: no pkgname".into());
     }
-    let work = crate::place::cache("build", "aios/build").join(&name);
+    let work = crate::place::cache("build").join(&name);
     let (srcdir, pkgdir) = (work.join("src"), work.join("pkg"));
     std::fs::create_dir_all(&srcdir).map_err(|e| format!("{}: {}", srcdir.display(), e))?;
     sources(&v, &startdir, &srcdir)?;

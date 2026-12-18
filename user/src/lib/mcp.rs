@@ -51,7 +51,7 @@ pub fn main(args: &[String]) {
     let home = home.trim_end_matches('/');
     let dir = args.iter().find(|a| !a.starts_with('-')).cloned().unwrap_or_else(|| format!("{}/mcp", home));
     let dir = absolute(&dir);
-    let (lock, log_path) = (place::cache("mcpfs.lock", "mcpfs.lock"), place::cache("mcpfs.log", "mcpfs.log"));
+    let (lock, log_path) = (place::cache("mcpfs.lock"), place::cache("mcpfs.log"));
     let log_path = log_path.to_string_lossy().into_owned();
     let _ = std::fs::create_dir_all(lock.parent().unwrap());
     // 2 つのログインがいっしょに呼んでも 1 つだけマウントするように、終わるまで (マウントを見るまで) ロックを持つ
@@ -60,8 +60,7 @@ pub fn main(args: &[String]) {
     if let Ok(l) = &lock {
         unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(l), libc::LOCK_EX) };
     }
-    let config = place::config("mcp.json", "aios/mcp.json");
-    place::config("no-mcp", "aios/no-mcp");
+    let config = place::config("mcp.json");
     let alive = mounted(&dir).then(|| std::fs::read_dir(&dir).map(|_| ()));
     if unmount {
         match alive {

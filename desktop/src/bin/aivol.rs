@@ -130,7 +130,7 @@ struct State(BTreeMap<String, String>);
 
 impl State {
     fn path() -> PathBuf {
-        place::config("vol", "aivol").join("state")
+        place::config("vol").join("state")
     }
 
     fn load() -> State {

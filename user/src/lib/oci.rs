@@ -581,7 +581,7 @@ pub fn main(args: &[String]) {
         }
     }
     let order = closure(&pkgs, &sync);
-    let cache = place::cache("pkg", "aipkg").to_string_lossy().into_owned();
+    let cache = place::cache("pkg").to_string_lossy().into_owned();
     let work = format!("{}/image-{}", cache, std::process::id());
     let root = format!("{}/root", work);
     fs::create_dir_all(&root).unwrap_or_else(|e| die(format!("{}: {}", root, e)));
