@@ -45,7 +45,7 @@
 | `test/` | テスト 321 ファイル（C が 284） |
 | `doc/` | いまの姿を書いた文書（合わせて約 50 万バイト）と、課題の一覧 |
 | `.github/workflows/` | CI（unix、pkg、image、bluesky、ai、verify-lockfile） |
-| `.aios.json` | OS の見取り図（パッケージの版、プラグイン、ドライバ、ailang） |
+| `.aios.json` | OS の見取り図（パッケージの版、プラグイン、ドライバ） |
 | `.mcp.json` `.claude/` | このリポジトリで Claude Code が使う MCP（aish、aigpt）と、はじめに走るフック |
 
 ### JSON の役目（`doc/aios.md`）
