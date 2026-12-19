@@ -61,7 +61,6 @@ pub fn table_pte(pa: usize) -> u64 {
 }
 
 /// 写していない項目に入れておく番地 a の形 (x86_64 は裏がえす)
-// [lockless]
 pub fn absent(a: u64) -> u64 {
     a & PTE_ADDR
 }
