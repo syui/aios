@@ -1040,7 +1040,8 @@ static ARGS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 static RELOADED: AtomicBool = AtomicBool::new(false);
 
 /// aiwatch がいま見つけているもの (/run/aiwatch.json の active) のうち、まだ知らせていないもの。
-/// 1 つに 1 行: "kind: msg (pid N, tid N) — aish-sys の watch ツールで"
+/// 1 つに 1 行: "kind: msg (pid N, tid N) — aish-sys の watch ツールで"。同じプロセスの同じことは、1 度だけ
+/// (ゲームのスレッドなど、出たり消えたりをくり返すものが、どの答えにも並ばないように)
 fn aiwatch_news() -> Option<Vec<String>> {
     static TOLD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let text = std::fs::read_to_string("/run/aiwatch.json").ok()?;
@@ -1048,7 +1049,10 @@ fn aiwatch_news() -> Option<Vec<String>> {
     let mut told = TOLD.lock().ok()?;
     let mut news = Vec::new();
     for v in state["active"].as_array()? {
-        let id = format!("{}:{}:{}:{}", v["kind"].as_str().unwrap_or(""), v["pid"], v["tid"], v["t"]);
+        let id = match v["pid"].as_u64() {
+            Some(p) => format!("{}:{}", v["kind"].as_str().unwrap_or(""), p),
+            None => format!("{}:{}:{}", v["kind"].as_str().unwrap_or(""), v["tid"], v["t"]),
+        };
         if told.contains(&id) {
             continue;
         }

@@ -1,31 +1,62 @@
 // aish-vim: 画面で動いている vim を、キーを 1 つずつ打たずに使う (端末なしの tools だけ。aish --mcp で AI が使う)
-//   vim  開く、ぴったり置きかえる、ex コマンド、キー。答えはいつも、いまのファイル、モード、カーソル、見えている行
+//   vim  開く、ぴったり置きかえる、ex コマンド、動かして結果とエラーを見る、キー
 // 人が見ている vim の中で直すので、u で戻せる。aish-edit はファイルを、これは vim が持っている中身を変える。
-// vim は `vim --servername 名前 FILE` で起こしておく (+socketserver。X はいらない)。話すのは vim の --remote-expr と
-// --remote-send で、中でする仕事は aish.vim の関数 (呼ぶたびに送るので、vim の設定はいらない)
+// 話すのは vim の --remote-expr と --remote-send (+socketserver。X はいらない) で、中でする仕事は aish.vim の関数
+// (はじめての vim に送るので、vim には何も入れなくてよい)。名前のない vim にも届くようにするのは、パッケージの
+// 入れる vim/plugin/aish.vim
 use aish_plugin::Ty::*;
 use aish_plugin::{Arg, Spec, Tool, Value, arg, error, json, s};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+const EDIT: &[Arg] = &[
+    arg("file", Str, "このファイルの (なければ、前のと同じファイル)"),
+    arg("old", Str, "置きかえるもの").req(),
+    arg("new", Str, "かわりに入れるもの").req(),
+];
+
 const VIM: &[Arg] = &[
-    arg("file", Str, "このファイルを開く (もう開いていれば、その窓に移る)"),
+    arg("file", Str, "このファイルを開く (もう開いていれば、その窓に移る)。life.go:20 なら 20 行目へ"),
     arg("old", Str, "置きかえるもの (vim の中身にぴったり 1 つあること。空なら、空のファイルに new を書く)"),
     arg("new", Str, "かわりに入れるもの (空なら消す)"),
+    arg("edits", Objs(EDIT), "いくつも置きかえる (上から順に。しくじったら、そこで止まる)"),
     arg("pace", Int, "new を打って見せる: 1 文字に何 ms か (10 くらい。人が画面を見ているとき)。なければ一度に"),
-    arg("ex", Str, "ex コマンド (w、%s/a/b/g、echo &ft など)。出たものは out に"),
-    arg("keys", Str, "打つキー (gg=G、ihello<Esc>、:!awk -f %<CR> など。< そのものは <lt>)。old や ex のあとに打つ"),
-    arg("lines", Str, "答えに入れる行 (10-40、100-、7)。なければ、窓に見えている行"),
-    arg("server", Str, "vim の名前 (--servername のもの)。なければ、動いている 1 つ"),
+    arg("ex", Str, "ex コマンド (w、%s/a/b/g、u、cd DIR など)。出たものは out に"),
+    arg("run", Str, "変えたものをみな保存して、このコマンドを vim のいまのディレクトリで動かし、終わるのを待つ (go test、make など。下の窓にも出る)。{status, ms, out, errors (path:行:桁: わけ)}。しくじれば、はじめのエラーの行に移って、まわりのソースも。!! なら前と同じコマンド"),
+    arg("wait_ms", Int, "run が終わるのを待つ長さ (既定 20000、50000 まで)。過ぎたら running: true。run なしでこれだけなら、つづきを待つ"),
+    arg("stop", Bool, "動いている run を止める"),
+    arg("keys", Str, "打つキー (gg=G、ihello<Esc> など。< そのものは <lt>)。さいごに打つ"),
+    arg("lines", Str, "答えに入れる行 (10-40、100-、7)。なければ、窓に見えている行か、変えたところ"),
+    arg("server", Str, "vim の名前 (いくつも動いているとき)。1 度言えば、つぎからはその vim"),
+    arg("room", Str, "この aibox の部屋の vim (aibox の外から)。なければ、選んである部屋 (aibox use。aiterm の窓が開くところ)、それもなければ外。outside なら外"),
 ];
 
 /// vim が答えないとき (:! のコマンドが動いているなど) に待つのはここまで
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(10);
 /// 打って見せるのに使うのはここまで (1 文字の ms を短くする)
 const SHOW: Duration = Duration::from_secs(8);
 /// 打ったキーが効きおわる (2 回つづけて同じ様子になる) まで見るのはここまで
 const SETTLE: Duration = Duration::from_secs(2);
+/// run の出力で答えに入れるのは、この長さまで (頭と終わり)
+const OUT: usize = 6000;
+/// vim がもういない (:q したなど)
+const GONE: &str = "gone";
+
+/// 呼ばれるあいだ覚えておくもの
+#[derive(Default)]
+struct Me {
+    /// 話している vim のいる部屋
+    room: Option<String>,
+    /// いま使っている vim と、そのとき動いていたほかの vim
+    server: String,
+    others: Vec<String>,
+    /// vim ごとの、さいごに答えた「見えている行」
+    seen: HashMap<String, String>,
+}
 
 fn main() {
     let spec = Spec {
@@ -34,105 +65,363 @@ fn main() {
         keys: &[],
         tools: &[Tool {
             name: "vim",
-            desc: "画面で動いている vim を使う (vim --servername 名前 FILE で起こしておく)。file を開く → old を new に置きかえる → ex → keys の順に、あるものだけ。何もなければ見るだけ。{server, file, mode, modified, line, col, lines, text (番号つきの行), changed?, out?}。書くのは ex: \"w\"。長い文は keys で打たずに old と new で",
+            desc: "画面で動いている vim を使う (端末で vim FILE と起こしておく)。file を開く → old を new に (か edits) → ex → run → keys の順に、あるものだけ。何もなければ見るだけ。{file, line, col, lines, modified?, mode? (ノーマルでなければ), changed?, text (番号つきの行。前の答えと同じなら same: true だけ)}。run は保存して動かし、結果とエラーの場所まで 1 回で。長い文は keys で打たずに old と new で",
             args: VIM,
         }],
     };
-    aish_plugin::run(spec, |ev, v| match ev {
-        "tool" if s(v, "name") == "vim" => vim(v).unwrap_or_else(error),
+    let mut me = Me::default();
+    aish_plugin::run(spec, move |ev, v| match ev {
+        "tool" if s(v, "name") == "vim" => vim(v, &mut me).unwrap_or_else(error),
         "tool" => error(format!("{}: no such tool", s(v, "name"))),
         _ => json!({}),
     });
 }
 
-fn vim(v: &Value) -> Result<Value, String> {
+/// vim のいる部屋。aibox の中からは、選んであるもの (aibox.use) は見えないので、いつも同じ部屋の中の vim
+fn room(name: &str) -> Result<Option<String>, String> {
+    match name {
+        "outside" => return Ok(None),
+        "" => {}
+        n => return Ok(Some(n.into())),
+    }
+    let dir = std::env::var("XDG_RUNTIME_DIR").ok().filter(|d| !d.is_empty());
+    // ssh から来たときは、変数がない
+    let dir = dir.unwrap_or_else(|| format!("/run/user/{}", std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap())));
+    match std::fs::read_to_string(format!("{}/aibox.use", dir)) {
+        Ok(n) if !n.trim().is_empty() => Ok(Some(n.trim().into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // 外だと思って、外のファイルを変えないように
+        _ => Err("cannot read which room is chosen (aibox use): give room (its name, or outside)".into()),
+    }
+}
+
+/// PATH か PATH:行 (その名前のファイルがあれば、行とは見ない)。pwd がなければ (部屋の vim)、vim のいまのディレクトリから
+fn place(pwd: &str, file: &str) -> (String, u64) {
+    let full = |f: &str| Path::new(pwd).join(f);
+    if let Some((f, n)) = file.rsplit_once(':')
+        && let Ok(n) = n.parse()
+        && !full(file).exists()
+    {
+        return (full(f).display().to_string(), n);
+    }
+    (full(file).display().to_string(), 0)
+}
+
+/// 置きかえるもの: old と new か、edits
+fn edits(a: &Value, pwd: &str) -> Result<Vec<Value>, String> {
+    let one = |e: &Value| match (e["old"].as_str(), e["new"].as_str()) {
+        (Some(old), Some(new)) => Ok(json!({ "old": old, "new": new })),
+        _ => Err("give both old and new".to_string()),
+    };
+    let mut all = vec![];
+    if a["old"].is_string() || a["new"].is_string() {
+        all.push(one(a)?);
+    }
+    if !a["edits"].is_null() && !a["edits"].is_array() {
+        return Err("edits: a list of {file?, old, new}".into());
+    }
+    for e in a["edits"].as_array().into_iter().flatten() {
+        let mut x = one(e)?;
+        if !s(e, "file").is_empty() {
+            x["file"] = json!(place(pwd, s(e, "file")).0);
+        }
+        all.push(x);
+    }
+    Ok(all)
+}
+
+fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     let a = &v["args"];
+    let room = room(s(a, "room"))?;
+    if room != me.room {
+        *me = Me { room: room.clone(), ..Me::default() };
+    }
+    let pwd = if room.is_some() { "" } else { s(v, "pwd") };
+    *ROOM.lock().unwrap() = room;
     let mut q = json!({});
     if !s(a, "file").is_empty() {
-        q["file"] = json!(Path::new(s(v, "pwd")).join(s(a, "file")));
+        let (file, at) = place(pwd, s(a, "file"));
+        (q["file"], q["at"]) = (json!(file), json!(at));
     }
-    if a["old"].is_string() || a["new"].is_string() {
-        let (Some(old), Some(new)) = (a["old"].as_str(), a["new"].as_str()) else { return Err("give both old and new".into()) };
-        q["old"] = json!(old);
-        q["new"] = json!(new);
+    let edits = edits(a, pwd)?;
+    if !edits.is_empty() {
         // 打って見せるのは、長くても SHOW まで (そのあいだ vim は答えない)
-        let n = new.chars().count().max(1) as u64;
+        let n = edits.iter().map(|e| s(e, "new").chars().count()).sum::<usize>().max(1) as u64;
         q["pace"] = json!(a["pace"].as_u64().unwrap_or(0).min(SHOW.as_millis() as u64 / n));
+        q["edits"] = json!(edits);
     }
     if !s(a, "ex").is_empty() {
         q["ex"] = json!(s(a, "ex"));
     }
+    let (mut run, wait) = (s(a, "run").to_string(), a["wait_ms"].as_u64());
     let mut see = json!({});
     if !s(a, "lines").is_empty() {
         let (from, to) = range(s(a, "lines")).ok_or("lines: 10-40, 100- or 7")?;
         see["from"] = json!(from);
         see["to"] = to.map_or(json!("$"), |t| json!(t));
     }
+    let look = q.as_object().unwrap().is_empty() && run.is_empty() && s(a, "keys").is_empty();
     for (k, x) in see.as_object().unwrap() {
         q[k] = x.clone();
     }
-    let server = server(s(a, "server"))?;
-    let mut r = ask(&server, &q)?;
-    // しくじったら、つづきのキーは打たない
-    if r["error"].is_null() && !s(a, "keys").is_empty() {
-        call(&["--servername", &server, "--remote-send", s(a, "keys")])?;
-        let t0 = Instant::now();
-        let mut was = Value::Null;
-        loop {
-            let now = ask(&server, &see)?;
-            if now == was || t0.elapsed() > SETTLE {
-                break;
-            }
-            was = now;
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        for (k, x) in was.as_object().unwrap() {
-            r[k] = x.clone();
+    let server = me.server(s(a, "server"))?;
+    let gone = || json!({ "closed": true, "server": server });
+    if a["stop"] == true {
+        ask(&server, "AishVimStop()")?;
+    }
+    if run == "!!" {
+        run = ask(&server, "{'cmd': get(get(g:, 'aish_vim_run', {}), 'cmd', '')}")?["cmd"].as_str().unwrap_or("").into();
+        if run.is_empty() {
+            return Err("run !!: nothing was run yet".into());
         }
     }
-    r["server"] = json!(server);
-    r["text"] = json!(numbered(&r));
-    r.as_object_mut().unwrap().remove("from");
+    if !run.is_empty() {
+        q["run"] = json!(run);
+    }
+    let mut r = match call(&server, &q) {
+        Err(e) if e == GONE => return Ok(gone()),
+        r => r?,
+    };
+    let failed = !r["error"].is_null();
+    // しくじったら、つづきのキーは打たない
+    if !failed && !s(a, "keys").is_empty() {
+        match keys(&server, s(a, "keys"), &see) {
+            Err(e) if e == GONE => return Ok(gone()),
+            now => r.as_object_mut().unwrap().extend(now?.as_object().unwrap().clone()),
+        }
+    }
+    let ran = !failed && (!run.is_empty() || a["stop"] == true || wait.is_some());
+    if ran {
+        let limit = Duration::from_millis(wait.unwrap_or(20_000).min(50_000));
+        match ran_answer(&server, limit) {
+            Err(e) if e == GONE => return Ok(gone()),
+            x => {
+                let o = r.as_object_mut().unwrap();
+                // run のほかに変えたところがなければ、ソースは、しくじった場所だけ
+                if edits.is_empty() && see.as_object().unwrap().is_empty() {
+                    o.remove("parts");
+                }
+                // ex の出したものは、動かしたものの出力と分けて
+                if let Some(x1) = o.remove("out").filter(|x| *x != json!("")) {
+                    o.insert("ex_out".into(), x1);
+                }
+                o.extend(x?.as_object().unwrap().clone());
+                // いま頼まれたものは、送りかえさない (!! なら、何だったかを)
+                if !matches!(s(a, "run"), "" | "!!") {
+                    o.remove("cmd");
+                }
+            }
+        }
+    }
+    // いくつも変えたら、書いたものを送りかえさずに、場所だけ
+    let text = if edits.len() > 1 && r["parts"].as_array().is_some_and(|p| p.iter().all(|x| x["at"].is_u64())) { spots(&r) } else { parts(&r) };
+    if edits.len() > 1 && failed {
+        // ここまでは変えた (保存はまだ)
+        let done = r["parts"].as_array().map_or(0, |p| p.iter().filter(|x| x["at"].is_u64()).count());
+        if done < edits.len() {
+            r["error"] = json!(format!("edit {} of {}: {}", done + 1, edits.len(), s(&r, "error")));
+        }
+        r["changed"] = json!(done);
+    }
+    let o = r.as_object_mut().unwrap();
+    o.remove("parts");
+    if !edits.is_empty() && !failed {
+        o.insert("changed".into(), json!(edits.len()));
+    }
+    // 言わなくてもわかるものは、はぶく
+    if o.get("mode").is_some_and(|m| m == "n") {
+        o.remove("mode");
+    }
+    if o.get("modified") == Some(&json!(false)) {
+        o.remove("modified");
+    }
+    if !me.others.is_empty() {
+        o.insert("server".into(), json!(server));
+    }
+    // 見えている行が前の答えと同じなら、送りなおさない (見るだけのときと、行を決めたときは、いつも)
+    if !text.is_empty() {
+        let same = me.seen.insert(server, text.clone()).is_some_and(|t| t == text);
+        if same && !look && s(a, "lines").is_empty() {
+            o.insert("same".into(), json!(true));
+        } else {
+            if let Some(Value::String(out)) = o.get_mut("out")
+                && !out.is_empty()
+            {
+                out.push('\n');
+            }
+            o.insert("text".into(), json!(text));
+        }
+    }
     Ok(r)
 }
 
-/// どの vim と話すか: 名前があればそれ、なければ動いている 1 つ
-fn server(name: &str) -> Result<String, String> {
-    let list = call(&["--serverlist"])?;
-    let all: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
-    let one = if name.is_empty() { (all.len() == 1).then(|| all[0]) } else { all.iter().copied().find(|x| x.eq_ignore_ascii_case(name)) };
-    match one {
-        Some(x) => Ok(x.to_string()),
-        None if all.is_empty() => Err("no vim to talk to: start one in a terminal with vim --servername NAME FILE".into()),
-        None => Err(format!("give server: {}", all.join(", "))),
+/// キーを打って、効きおわったときの様子
+fn keys(server: &str, keys: &str, see: &Value) -> Result<Value, String> {
+    vim_cmd(&["--servername", server, "--remote-send", keys])?;
+    let t0 = Instant::now();
+    let mut was = Value::Null;
+    loop {
+        let now = call(server, see)?;
+        if now == was || t0.elapsed() > SETTLE {
+            return Ok(now);
+        }
+        was = now;
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// vim の中で aish.vim の AishVim(q) を動かした答え。--remote-expr は 1 秒で待つのをやめるので (vim の socketserver.c)、
-/// 空なら、vim の中に残した答えを取りにいく
-fn ask(server: &str, q: &Value) -> Result<Value, String> {
-    let script: Vec<&str> = include_str!("aish.vim").lines().collect();
+/// 動かしたものが終わるのを limit まで待って、その答え
+fn ran_answer(server: &str, limit: Duration) -> Result<Value, String> {
+    let t0 = Instant::now();
+    loop {
+        let mut r = ask(server, "AishVimRan()")?;
+        if r["cmd"].is_null() {
+            return Err("nothing was run yet".into());
+        }
+        let running = r["running"] == true;
+        if running && t0.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(40));
+            continue;
+        }
+        let out: Vec<&str> = r["out"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).collect();
+        r["out"] = json!(cut(&out));
+        if !running {
+            r.as_object_mut().unwrap().remove("running");
+        }
+        return Ok(r);
+    }
+}
+
+/// 長い出力は頭と終わりだけ。まん中は vim の中に残っているので、その読み方を
+fn cut(lines: &[&str]) -> String {
+    let all: usize = lines.iter().map(|l| l.len() + 1).sum();
+    if all <= OUT {
+        return lines.join("\n");
+    }
+    let take = |it: &mut dyn Iterator<Item = &&str>, max: usize| {
+        let mut n = 0;
+        it.take_while(|l| {
+            n += l.len() + 1;
+            n <= max
+        })
+        .count()
+    };
+    let head = take(&mut lines.iter(), OUT / 3);
+    let tail = lines.len() - take(&mut lines[head..].iter().rev(), OUT * 2 / 3);
+    let gap = format!("... (lines {}-{} cut. ex: echo join(g:aish_vim_run.out[{}:{}], \"\\n\")) ...", head + 1, tail, head, tail.saturating_sub(1).min(head + 99));
+    [&lines[..head], &[&gap], &lines[tail..]].concat().join("\n")
+}
+
+impl Me {
+    /// どの vim と話すか: 名前があればそれ、前に使ったもの、なければ 1 つだけのもの。使っていた vim が終わって、
+    /// 前からいたほかの vim しかないときは、だまってそちらに書かないように聞きかえす
+    fn server(&mut self, name: &str) -> Result<String, String> {
+        let list = vim_cmd(&["--serverlist"])?;
+        let all: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
+        let mut one = choose(&all, name, &self.server, &self.others).map(String::from);
+        if one.is_none() && self.server.is_empty() && name.is_empty() {
+            one = last_used(&all);
+        }
+        match one {
+            Some(x) => {
+                self.others = all.iter().filter(|o| **o != x).map(|o| o.to_string()).collect();
+                self.server = x.clone();
+                Ok(x)
+            }
+            None if all.is_empty() => Err(format!("no vim to talk to{}: start one in a terminal (vim FILE, or vim --servername NAME FILE where the package aish-vim is not installed)", self.room.as_ref().map_or(String::new(), |r| format!(" in the room {}", r)))),
+            None => {
+                let file = |x: &&str| format!("{} ({})", x, vim_cmd(&["--servername", x, "--remote-expr", "expand('%:~')"]).unwrap_or_default().trim());
+                Err(format!("give server: {}", all.iter().map(file).collect::<Vec<_>>().join(", ")))
+            }
+        }
+    }
+}
+
+/// aish が入れかわって忘れたあと: さいごにこのツールで使った vim (1 時間のうちなら)
+fn last_used(all: &[&str]) -> Option<String> {
+    let at = |x: &str| vim_cmd(&["--servername", x, "--remote-expr", "localtime() - get(g:, 'aish_vim_used', 0)"]).ok()?.trim().parse::<u64>().ok();
+    all.iter().filter_map(|x| Some((at(x)?, x))).filter(|(ago, _)| *ago < 3600).min().map(|(_, x)| x.to_string())
+}
+
+fn choose<'a>(all: &[&'a str], name: &str, was: &str, others: &[String]) -> Option<&'a str> {
+    if !name.is_empty() {
+        return all.iter().copied().find(|x| x.eq_ignore_ascii_case(name));
+    }
+    if let Some(x) = all.iter().copied().find(|x| *x == was) {
+        return Some(x);
+    }
+    let new: Vec<&str> = all.iter().copied().filter(|x| !others.iter().any(|o| o == x)).collect();
+    if new.len() == 1 { Some(new[0]) } else { None }
+}
+
+/// aish.vim の AishVim(q) の答え
+fn call(server: &str, q: &Value) -> Result<Value, String> {
     let id = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default());
     let mut q = q.clone();
     q["id"] = json!(id);
-    let expr = |e: &str| call(&["--servername", server, "--remote-expr", e]);
-    // ほかの頼みの途中 (打って見せている) なら、終わるまで待つ
-    let run = format!("get(g:, 'aish_vim_busy') ? 'busy' : execute({}) . AishVim({})", literal(&json!(script)), literal(&q));
     let left = format!("get(get(filter(copy(get(g:, 'aish_vim_answers', [])), 'v:val[0] ==# \"{}\"'), 0, []), 1, '')", id);
+    talk(server, &format!("AishVim({})", literal(&q)), &left)
+}
+
+/// aish.vim の関数 (すぐ終わって、何度聞いてもよいもの) の答え
+fn ask(server: &str, expr: &str) -> Result<Value, String> {
+    talk(server, expr, expr)
+}
+
+/// vim の中で expr を動かした答え。関数を持っていない vim には、先に送る。--remote-expr は 1 秒で待つのをやめるので
+/// (vim の socketserver.c)、空なら left で、vim の中に残した答えを取りにいく
+fn talk(server: &str, expr: &str, left: &str) -> Result<Value, String> {
+    let script = include_str!("aish.vim");
+    let mut h = std::hash::DefaultHasher::new();
+    script.hash(&mut h);
+    let have = format!("{:x}", h.finish());
+    let to = |e: &str| match vim_cmd(&["--servername", server, "--remote-expr", e]) {
+        Ok(x) if !x.trim().is_empty() => Ok(x),
+        // いなくなったのか、いそがしいだけか
+        r => match vim_cmd(&["--serverlist"]) {
+            Ok(l) if !l.lines().any(|l| l == server) => Err(GONE.to_string()),
+            _ => r,
+        },
+    };
+    // ほかの頼みの途中 (打って見せている) なら、終わるまで待つ
+    let run = format!("get(g:, 'aish_vim_busy') ? 'busy' : get(g:, 'aish_vim_have', '') !=# '{}' ? 'new' : json_encode({})", have, expr);
     let t0 = Instant::now();
     let mut asked = false;
     loop {
-        let out = expr(if asked { &left } else { &run })?;
+        let out = to(if asked { left } else { &run })?;
         match out.trim() {
             "busy" => {}
+            "new" => {
+                to(&format!("execute({}) . execute(\"let g:aish_vim_have = '{}'\") . 'ok'", literal(&json!(joined(script))), have))?;
+                continue;
+            }
             "" => asked = true,
-            x => return aish_plugin::parse(x).ok_or_else(|| format!("vim answered: {}", x)),
+            x => {
+                // left は答えそのもの、ほかは json_encode で包んだもの (関数の答えも JSON の文字列なので、2 重のことがある)
+                let mut v = aish_plugin::parse(x);
+                while let Some(Value::String(t)) = &v {
+                    v = aish_plugin::parse(t);
+                }
+                return v.filter(|v| v.is_object()).ok_or_else(|| format!("vim answered: {}", x));
+            }
         }
         if t0.elapsed() > WAIT {
-            return Err("vim does not answer (is a :! command still running in it?). It may still do this later: look before asking again".into());
+            return Err("vim does not answer (is a :! command still running in it, or is it waiting for a key?). It may still do this later: look before asking again".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// execute() に渡す行の並び。execute() は \ ではじまる続きの行を知らないので、ここでつなぐ
+fn joined(script: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for l in script.lines() {
+        match (l.trim_start().strip_prefix('\\'), out.last_mut()) {
+            (Some(more), Some(last)) => last.push_str(more),
+            _ => out.push(l.into()),
+        }
+    }
+    out
 }
 
 /// 値を vim の式に ('...' の中で特別なのは ' だけで、'' と書く)
@@ -140,9 +429,23 @@ fn literal(v: &Value) -> String {
     format!("json_decode('{}')", v.to_string().replace('\'', "''"))
 }
 
+/// vim を呼ぶ部屋 (なければ、ここで)
+static ROOM: Mutex<Option<String>> = Mutex::new(None);
+
 /// vim を呼んで、出たもの
-fn call(args: &[&str]) -> Result<String, String> {
-    let o = Command::new("vim").args(args).stdin(Stdio::null()).output().map_err(|e| format!("vim: {}", e))?;
+fn vim_cmd(args: &[&str]) -> Result<String, String> {
+    let mut c = match ROOM.lock().unwrap().as_ref() {
+        Some(r) => {
+            let mut c = Command::new("aibox");
+            c.args(["shell", r, "--", "vim"]);
+            c
+        }
+        None => Command::new("vim"),
+    };
+    let o = c.args(args).stdin(Stdio::null()).output().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "vim is not installed (sudo ap -S vim)".to_string(),
+        _ => format!("vim: {}", e),
+    })?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(format!("vim: {}", String::from_utf8_lossy(&o.stderr).trim())) }
 }
 
@@ -156,11 +459,45 @@ fn range(t: &str) -> Option<(u64, Option<u64>)> {
     }
 }
 
-/// 行に番号をつけて 1 つの文字列に
-fn numbered(r: &Value) -> String {
-    let from = r["from"].as_u64().unwrap_or(1);
-    let lines = r["text"].as_array().map(|t| t.as_slice()).unwrap_or_default();
-    lines.iter().zip(from..).map(|(l, n)| format!("{}\t{}", n, l.as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n")
+/// 変わったところの行だけ: ファイルごとに 1 行 "PATH: 12-14, 40"
+fn spots(r: &Value) -> String {
+    let mut out: Vec<(String, Vec<String>)> = vec![];
+    for p in r["parts"].as_array().into_iter().flatten() {
+        let (at, n) = (p["at"].as_u64().unwrap_or(1), p["changed"].as_u64().unwrap_or(0));
+        let spot = if n > 1 { format!("{}-{}", at, at + n - 1) } else { at.to_string() };
+        match out.last_mut() {
+            Some((f, v)) if f == s(p, "file") => v.push(spot),
+            _ => out.push((s(p, "file").into(), vec![spot])),
+        }
+    }
+    out.iter().map(|(f, v)| format!("{}: {}", f, v.join(", "))).collect::<Vec<_>>().join("\n")
+}
+
+/// 行に番号をつけて 1 つの文字列に。とんでいるところは ...、ファイルがいくつもあれば、その名前を前に
+fn parts(r: &Value) -> String {
+    let all = r["parts"].as_array().map(|t| t.as_slice()).unwrap_or_default();
+    let many = all.iter().any(|p| p["file"] != all[0]["file"]);
+    let mut out: Vec<String> = vec![];
+    for (i, p) in all.iter().enumerate() {
+        if many && (i == 0 || p["file"] != all[i - 1]["file"]) {
+            out.push(s(p, "file").into());
+        } else if i > 0 {
+            out.push("...".into());
+        }
+        let mut put = |from: &Value, lines: &Value| {
+            if from.is_null() {
+                out.push("...".into());
+            }
+            let lines = lines.as_array().map(|t| t.as_slice()).unwrap_or_default();
+            out.extend(lines.iter().zip(from.as_u64().unwrap_or(1)..).map(|(l, n)| format!("{}\t{}", n, l.as_str().unwrap_or(""))));
+        };
+        put(&p["from"], &p["text"]);
+        if p["more"].is_u64() {
+            put(&Value::Null, &json!([]));
+            put(&p["more"], &p["tail"]);
+        }
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]
@@ -182,7 +519,51 @@ mod tests {
     }
 
     #[test]
+    fn continued_lines() {
+        assert_eq!(joined("let a = [1,\n      \\ 2]\necho a"), ["let a = [1, 2]", "echo a"]);
+        assert!(joined(include_str!("aish.vim")).iter().all(|l| !l.trim_start().starts_with('\\')));
+    }
+
+    #[test]
+    fn places() {
+        assert_eq!(place("/w", "a.go:12"), ("/w/a.go".into(), 12));
+        assert_eq!(place("/w", "/x/a.go"), ("/x/a.go".into(), 0));
+        assert_eq!(place("/w", "a:b"), ("/w/a:b".into(), 0));
+    }
+
+    #[test]
     fn numbers() {
-        assert_eq!(numbered(&json!({ "from": 9, "text": ["a", "\tb"] })), "9\ta\n10\t\tb");
+        let one = json!({ "parts": [{ "file": "/a", "from": 9, "text": ["a", "\tb"] }] });
+        assert_eq!(parts(&one), "9\ta\n10\t\tb");
+        let two = json!({ "parts": [{ "file": "/a", "from": 1, "text": ["x"], "more": 30, "tail": ["y"] }, { "file": "/b", "from": 2, "text": ["z"] }] });
+        assert_eq!(parts(&two), "/a\n1\tx\n...\n30\ty\n/b\n2\tz");
+    }
+
+    #[test]
+    fn many_changes() {
+        let p = |f: &str, at: u64, n: u64| json!({ "file": f, "at": at, "changed": n, "from": 1, "text": ["x"] });
+        assert_eq!(spots(&json!({ "parts": [p("/a", 3, 2), p("/a", 9, 0), p("/b", 1, 1)] })), "/a: 3-4, 9\n/b: 1");
+    }
+
+    #[test]
+    fn which_vim() {
+        let others = |o: &[&str]| o.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(choose(&["AI"], "", "", &[]), Some("AI"));
+        assert_eq!(choose(&["AI", "AI1"], "", "", &[]), None);
+        assert_eq!(choose(&["AI", "AI1"], "ai1", "", &[]), Some("AI1"));
+        assert_eq!(choose(&["AI", "AI1"], "", "AI1", &others(&["AI"])), Some("AI1"));
+        // 使っていた AI1 が終わって、前からいた AI だけ: だまって AI には書かない
+        assert_eq!(choose(&["AI"], "", "AI1", &others(&["AI"])), None);
+        // あとから起こした 1 つなら、それ
+        assert_eq!(choose(&["AI", "AI2"], "", "AI1", &others(&["AI"])), Some("AI2"));
+    }
+
+    #[test]
+    fn long_output() {
+        let lines: Vec<String> = (1..=2000).map(|n| format!("line {}", n)).collect();
+        let lines: Vec<&str> = lines.iter().map(|l| l.as_str()).collect();
+        let c = cut(&lines);
+        assert!(c.len() < OUT + 200 && c.starts_with("line 1\n") && c.ends_with("line 2000") && c.contains("cut"), "{}", c);
+        assert_eq!(cut(&["a", "b"]), "a\nb");
     }
 }
