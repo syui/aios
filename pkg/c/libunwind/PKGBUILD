@@ -14,7 +14,8 @@ arch=('aarch64' 'x86_64')
 url='https://github.com/llvm/llvm-project/tree/main/libunwind'
 license=('Apache-2.0 WITH LLVM-exception')
 provides=('libgcc')
-[ "$CARCH" != x86_64 ] || { depends=('musl'); provides=(); }
+# x86_64 では、Arch の libunwind (glibc の libunwind.so.8。libplacebo、gstreamer、strace が使う) と両方入れられるように、名前を分ける
+[ "$CARCH" != x86_64 ] || { pkgname=libunwind-musl; depends=('musl'); provides=(); }
 _llvm=20.1.8
 source=("https://github.com/llvm/llvm-project/releases/download/llvmorg-$_llvm/compiler-rt-$_llvm.src.tar.xz")
 sha256sums=('15277402f6fd63397c0917a5c7171cda82d16d226094b828c1ed0f58f73b9c69')
