@@ -254,6 +254,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (Linux の hub_wq: kthread の usb-hub が、ルートのポートの Port Status Change とハブの状態の変化の端点で知る): 外れた
   装置とその下を消し (evdev と /dev/bus/usb の開いている fd は ENODEV、poll は POLLHUP と POLLERR)、つながった装置を
   数える。devnum は Linux の choose_devnum、inputN は通し番号、eventN は空いているいちばん小さい番号。
+  コントローラを起こすのも、はじめからつながっているものを数えるのも usb-hub で、制御転送の答えは眠って待つ (大きなロックを
+  放すので、答えない装置があってもほかの仕事は止まらない)。modprobe は数えおわるまで待つ (長くても 3 秒。のこりはあとから)。
+  数えそこねたポートは閉じて (hub_port_disable)、つながりが変わるまで見ない。root を USB から探す起動のときだけ、その場で回って待つ。
   まだ: USB 3 のハブの下の装置、ジョイスティックとペン、LED をつける出力、
   キーのくり返し、HID とストレージと LAN のほかの USB の装置、usbfs の isochronous の転送とほかの alternate、
   ほかの設定、RESET、ドライバを外す DISCONNECT (EOPNOTSUPP)、ルートハブのポートを変える要求 (SetPortFeature、
@@ -439,7 +442,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   を開いたままの 2 回目は host1 と sdb、閉じたあとの 3 回目は host0 と sda) で同じ。
   EHCI は test/x86-usb.py (x86_64 の QEMU: companion つきの EHCI 2 つに、HS のキーボード、マウス、ストレージ。打った字、動き、
   読み書き、読んでいる途中の抜き差し)。HS のハブの下 (split) は、ふつうの QEMU にないので、test/qemu-hs-hub.patch をあてた QEMU を
-  AIOS_QEMU に (QH の速さ、TT の番地とポート、S-mask と C-mask も見張る)。test/usb.c、usbxfer.c、usbplug.c、usbstor.c も EHCI の手本の
+  AIOS_QEMU に (QH の速さ、TT の番地とポート、S-mask と C-mask も見張る)。何をきいても答えない装置 (EHCI と xHCI で: ほかの仕事が
+  止まらない、となりの装置が使える、3 回であきらめる) は、test/qemu-dead.patch もあてた QEMU で。test/usb.c、usbxfer.c、usbplug.c、usbstor.c も EHCI の手本の
   Linux と同じ (上の「まだ」と、xHCI でもちがうもののほか)。ディスクとコンソールは `AIOS_USB=usb-ehci` の test/x86-disk.py と
   test/x86-boot.py。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、

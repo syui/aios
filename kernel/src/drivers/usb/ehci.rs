@@ -27,7 +27,7 @@
 use crate::memlayout::{p2v, v2p};
 use crate::mmio::{r32, w32};
 use crate::usb::{
-    At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RootHub, SPEED_HIGH, SPEED_LOW, Seg, Urb, delay_ms, ep0_guess, wait_until,
+    At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RootHub, SPEED_HIGH, SPEED_LOW, Seg, Urb, delay_ms, ep0_guess, sleep_until, wait_until,
 };
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -352,7 +352,7 @@ fn handoff(i: usize, hcc: u32) {
         let v = d.config_in(x, 4);
         if v & 0xff == 1 {
             d.config_out(x + 3, 1, 1);
-            if !wait_until(1000, || d.config_in(x, 4) & 1 << 16 == 0) {
+            if !sleep_until(1000, || d.config_in(x, 4) & 1 << 16 == 0) {
                 // 返してくれない: Linux と同じく取りあげる
                 println!("ehci: the firmware did not let go");
                 d.config_out(x + 2, 1, 0);
@@ -373,12 +373,12 @@ impl Hc {
         handoff(i, hcc);
         w32(op + USBINTR, 0);
         w32(op + USBCMD, r32(op + USBCMD) & !(CMD_RS | CMD_PSE | CMD_ASE | CMD_IAAD));
-        if !wait_until(100, || r32(op + USBSTS) & STS_HALT != 0) {
+        if !sleep_until(100, || r32(op + USBSTS) & STS_HALT != 0) {
             println!("ehci: did not halt");
             return None;
         }
         w32(op + USBCMD, CMD_HCRESET);
-        if !wait_until(250, || r32(op + USBCMD) & CMD_HCRESET == 0) {
+        if !sleep_until(250, || r32(op + USBCMD) & CMD_HCRESET == 0) {
             println!("ehci: reset did not finish");
             return None;
         }
@@ -423,7 +423,7 @@ impl Hc {
         w32(op + PERIODICLISTBASE, v2p(frames as usize) as u32);
         w32(op + ASYNCLISTADDR, head.pa);
         w32(op + USBCMD, hc.cmd);
-        if !wait_until(100, || r32(op + USBSTS) & STS_HALT == 0) {
+        if !sleep_until(100, || r32(op + USBSTS) & STS_HALT == 0) {
             println!("ehci: did not start");
             return None;
         }
@@ -812,7 +812,10 @@ impl Hc {
         self.unbounce(td.bounce, td.input);
         match (td.done, from) {
             (Done::Urb(id, done), _) => done(id, status as i32, actual),
-            (Done::Sync, _) => self.sync = Some((status, actual)),
+            (Done::Sync, _) => {
+                self.sync = Some((status, actual));
+                crate::usb::answered();
+            }
             (Done::Tt(addr, ep), _) => {
                 let Some(d) = self.at(addr) else { return };
                 let Some(e) = self.devs[d].eps.iter().position(|q| q.ep == ep) else { return };
@@ -990,13 +993,13 @@ impl Hcd for Hc {
         w32(self.op + USBINTR, INTR);
     }
 
-    fn port_clear(&mut self, port: u32) -> (bool, bool) {
+    fn port_clear(&mut self, port: u32) -> (bool, bool, bool) {
         let sc = self.portsc(port);
         let v = r32(sc);
         if v & PORT_RWC != 0 {
             w32(sc, v);
         }
-        (v & PORT_CCS != 0, v & PORT_PE != 0)
+        (v & PORT_CCS != 0, v & PORT_PE != 0, v & PORT_CSC != 0)
     }
 
     /// Linux の ehci_hub_control の SetPortFeature PORT_RESET と check_reset_complete
@@ -1014,7 +1017,7 @@ impl Hcd for Hc {
         w32(sc, v & !(PORT_RWC | PORT_PE) | PORT_PR);
         delay_ms(50);
         w32(sc, r32(sc) & !(PORT_RWC | PORT_PR));
-        if !wait_until(10, || r32(sc) & PORT_PR == 0) {
+        if !sleep_until(10, || r32(sc) & PORT_PR == 0) {
             println!("ehci: port {} reset timed out", port);
             return None;
         }
@@ -1029,6 +1032,11 @@ impl Hcd for Hc {
         // 起きるまで (Linux の hub_port_reset: TRSTRCY の 10 ms に 40 ms)
         delay_ms(50);
         Some(SPEED_HIGH)
+    }
+
+    fn port_disable(&mut self, port: u32) {
+        let sc = self.portsc(port);
+        w32(sc, r32(sc) & !(PORT_RWC | PORT_PE));
     }
 
     fn add(&mut self, at: &At) -> Result<u32, &'static str> {
@@ -1079,11 +1087,15 @@ impl Hcd for Hc {
         let seg = [(v2p(self.buf as usize) as u64, len)];
         self.sync = None;
         self.push(d, 0, Done::Sync, Some(setup), setup[0] & 0x80 != 0 && len > 0, if len > 0 { &seg } else { &[] }, false)?;
-        let done = wait_until(CTRL_MS, || {
+        let end = crate::timer::uptime_ns() + CTRL_MS * 1_000_000;
+        loop {
             self.reap();
-            self.sync.is_some() || self.status() & STS_HALT != 0
-        });
-        if !done || self.sync.is_none() {
+            if self.sync.is_some() || self.status() & STS_HALT != 0 || crate::timer::uptime_ns() > end {
+                break;
+            }
+            crate::usb::rest(self, end);
+        }
+        if self.sync.is_none() {
             self.abort(d, 0, |x| matches!(x, Done::Sync), -ETIMEDOUT);
         }
         match self.sync.take() {

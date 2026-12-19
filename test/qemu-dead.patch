@@ -1,0 +1,83 @@
+QEMU (11.2.0) に、つながっているのに何をきいても答えない USB の装置 (-device usb-dead) を足す。test/x86-usb.py の dead で使う。
+ハブごしに見るので test/qemu-hs-hub.patch も (どちらが先でもよい)。dev-dead.c は GPL 2.0 以降
+  cd qemu-11.2.0 && patch -p1 < qemu-dead.patch && ./configure --target-list=x86_64-softmmu && ninja -C build qemu-system-x86_64
+
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -36,7 +36,7 @@
+ 
+ # emulated usb devices
+ system_ss.add(when: 'CONFIG_USB_HUB', if_true: files('dev-hub.c'))
+-system_ss.add(when: 'CONFIG_USB_HID', if_true: files('dev-hid.c'))
++system_ss.add(when: 'CONFIG_USB_HID', if_true: files('dev-hid.c', 'dev-dead.c'))
+ system_ss.add(when: 'CONFIG_USB_TABLET_WACOM', if_true: files('dev-wacom.c'))
+ system_ss.add(when: 'CONFIG_USB_STORAGE_CORE', if_true: files('dev-storage.c'))
+ system_ss.add(when: 'CONFIG_USB_STORAGE_BOT', if_true: files('dev-storage-bot.c'))
+--- /dev/null
++++ b/hw/usb/dev-dead.c
+@@ -0,0 +1,65 @@
++/*
++ * aios の試験: つながっているのに、何をきいても答えない装置 (どの転送も、いつまでも終わらない。NAK だと、QEMU は
++ * 制御転送の次の段を STALL にしてしまう)。address=on なら SET_ADDRESS にだけ答える (xHCI の Address Device は、QEMU では
++ * 答えない装置にできない)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/usb/usb.h"
++
++typedef struct DeadState {
++    USBDevice dev;
++    bool address;
++} DeadState;
++
++static void dead_control(USBDevice *dev, USBPacket *p, int request, int value, int index, int length, uint8_t *data)
++{
++    if (request == (DeviceOutRequest | USB_REQ_SET_ADDRESS) && container_of(dev, DeadState, dev)->address) {
++        dev->addr = value;
++        return;
++    }
++    p->status = USB_RET_ASYNC;
++}
++
++static void dead_data(USBDevice *dev, USBPacket *p)
++{
++    p->status = USB_RET_ASYNC;
++}
++
++static void dead_realize(USBDevice *dev, Error **errp)
++{
++    dev->speed = USB_SPEED_HIGH;
++    dev->speedmask = USB_SPEED_MASK_HIGH;
++}
++
++static const Property dead_properties[] = {
++    DEFINE_PROP_BOOL("address", DeadState, address, false),
++};
++
++static void dead_class_init(ObjectClass *klass, const void *data)
++{
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++
++    uc->product_desc = "aios dead device";
++    uc->realize = dead_realize;
++    uc->handle_control = dead_control;
++    uc->handle_data = dead_data;
++    device_class_set_props(DEVICE_CLASS(klass), dead_properties);
++}
++
++static const TypeInfo dead_info = {
++    .name = "usb-dead",
++    .parent = TYPE_USB_DEVICE,
++    .instance_size = sizeof(DeadState),
++    .class_init = dead_class_init,
++};
++
++static void dead_register(void)
++{
++    type_register_static(&dead_info);
++}
++
++type_init(dead_register)

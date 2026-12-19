@@ -17,7 +17,7 @@
 // まだ: 割り込みの端点が止まったとき (STALL) のなおし (端点 0 と、usbfs と usbstor の端点は Reset Endpoint でもどす)
 use crate::memlayout::v2p;
 use crate::mmio::{r32, w32};
-use crate::usb::{At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RootHub, SPEED_HIGH, Seg, Urb, delay_ms, ep0_guess, wait_until};
+use crate::usb::{At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RootHub, SPEED_HIGH, Seg, Urb, delay_ms, ep0_guess, sleep_until};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -63,6 +63,7 @@ const PORT_CCS: u32 = 1 << 0;
 const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
+const PORT_CSC: u32 = 1 << 17;
 const PORT_PRC: u32 = 1 << 21;
 /// Port Link State、Cold Attach Status、Device Removable
 const PORT_PLS: u32 = 0xf << 5;
@@ -333,37 +334,57 @@ impl Hc {
         w64(self.rt + ERDP, self.ev.pa + (self.ev.deq * 16) as u64 | ERDP_EHB);
     }
 
-    /// want に合うイベントが来るまで回って待つ (ほかのものは pending へ: HID の report やポートの変化は service が
-    /// あとで)
-    fn wait_event(&mut self, ms: u64, want: impl Fn(&[u32; 4]) -> bool) -> Option<[u32; 4]> {
-        if let Some(k) = self.pending.iter().position(&want) {
-            return self.pending.remove(k);
-        }
-        let mut got = None;
-        let (ev, pending) = (&mut self.ev, &mut self.pending);
-        wait_until(ms, || {
-            while let Some(e) = ev.pop() {
-                if want(&e) {
-                    got = Some(e);
-                    return true;
-                }
-                if pending.len() >= 256 {
-                    pending.pop_front();
-                }
-                pending.push_back(e);
+    /// 来ているイベントを、みな pending へ。あれば true
+    fn gather(&mut self) -> bool {
+        let mut any = false;
+        while let Some(e) = self.ev.pop() {
+            any = true;
+            if self.pending.len() >= 256 {
+                self.pending.pop_front();
             }
-            false
-        });
-        self.ack();
-        got
+            self.pending.push_back(e);
+        }
+        if any {
+            self.ack();
+        }
+        any
+    }
+
+    /// want に合うイベントが来るまで待つ (ほかのものは pending にのこす: HID の report やポートの変化は service があとで)。
+    /// rest なら、ハブの thread では眠って (そのあいだに service が pending へ移す)
+    fn wait_event(&mut self, ms: u64, rest: bool, want: impl Fn(&[u32; 4]) -> bool) -> Option<[u32; 4]> {
+        let end = crate::timer::uptime_ns() + ms * 1_000_000;
+        let mut fresh = true;
+        loop {
+            if (self.gather() || fresh)
+                && let Some(k) = self.pending.iter().position(&want)
+            {
+                return self.pending.remove(k);
+            }
+            if crate::timer::uptime_ns() > end {
+                return None;
+            }
+            fresh = rest;
+            if rest {
+                crate::usb::rest(self, end);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
     }
 
     /// コマンドを出して終わりを待つ: うまくいけば完了のイベント
     fn command(&mut self, t: [u32; 4]) -> Result<[u32; 4], u32> {
+        self.command_rest(t, false)
+    }
+
+    /// rest なら、ハブの thread では眠って待つ (Address Device は装置の答えを待つ。まだ: 終わらないコマンドの取りやめ (CRCR の
+    /// CA)。つぎのコマンドは、それが終わるまで動かない)
+    fn command_rest(&mut self, t: [u32; 4], rest: bool) -> Result<[u32; 4], u32> {
         let at = self.cmd.push(t);
         barrier();
         w32(self.db, 0);
-        let e = self.wait_event(1000, |e| typ(e) == EV_COMMAND && ptr(e) == at).ok_or(0u32)?;
+        let e = self.wait_event(1000, rest, |e| typ(e) == EV_COMMAND && ptr(e) == at).ok_or(0u32)?;
         if cc(&e) == CC_SUCCESS { Ok(e) } else { Err(cc(&e)) }
     }
     fn ctx(&self, d: usize, i: usize) -> *mut u32 {
@@ -466,16 +487,8 @@ impl Hc {
     /// ハブの thread が装置を数えているあいだ: 待っているところ (command と control) のイベントはとっておき、usbfs と
     /// usbstor の転送の終わりだけを渡す (root のディスクを待たせない)
     fn transfers(&mut self) {
-        let mut any = false;
-        while let Some(e) = self.ev.pop() {
-            any = true;
-            if self.pending.len() >= 256 {
-                self.pending.pop_front();
-            }
-            self.pending.push_back(e);
-        }
-        if any {
-            self.ack();
+        if self.gather() {
+            crate::usb::answered();
         }
         loop {
             let mine = |e: &[u32; 4]| typ(e) == EV_TRANSFER && self.xfers.iter().any(|x| x.slot == e[3] >> 24 && x.trbs.iter().any(|t| t.0 == ptr(e)));
@@ -540,13 +553,13 @@ impl Hcd for Hc {
         w32(self.op + USBCMD, r32(self.op + USBCMD) | CMD_INTE);
     }
 
-    fn port_clear(&mut self, port: u32) -> (bool, bool) {
+    fn port_clear(&mut self, port: u32) -> (bool, bool, bool) {
         let sc = self.portsc(port);
         let v = r32(sc);
         if v & PORT_CHANGES != 0 {
             w32(sc, v & PORT_KEEP | v & PORT_CHANGES);
         }
-        (v & PORT_CCS != 0, v & PORT_PED != 0)
+        (v & PORT_CCS != 0, v & PORT_PED != 0, v & PORT_CSC != 0)
     }
 
     fn port_reset(&mut self, port: u32, again: bool) -> Option<u32> {
@@ -563,7 +576,7 @@ impl Hcd for Hc {
         // USB 2 のポートはリセットで使えるように (USB 3 はつないだときに使えるようになっている)
         if v & PORT_PED == 0 || again {
             w32(sc, v & PORT_KEEP | PORT_PR);
-            if !wait_until(500, || r32(sc) & PORT_PRC != 0) {
+            if !sleep_until(500, || r32(sc) & PORT_PRC != 0) {
                 println!("xhci: port {} reset timed out", port);
                 return None;
             }
@@ -574,9 +587,17 @@ impl Hcd for Hc {
         (v & PORT_PED != 0).then_some((v >> 10) & 0xf)
     }
 
+    /// USB 2 のポートだけ (USB 3 はポートごとに線が分かれているので、じゃまをしない)
+    fn port_disable(&mut self, port: u32) {
+        if self.ports(false).contains(&port) {
+            let sc = self.portsc(port);
+            w32(sc, r32(sc) & PORT_KEEP | PORT_PED);
+        }
+    }
+
     /// Enable Slot と Address Device
     fn add(&mut self, at: &At) -> Result<u32, &'static str> {
-        let e = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10]).map_err(|_| "Enable Slot failed")?;
+        let e = self.command_rest([0, 0, 0, TRB_ENABLE_SLOT << 10], true).map_err(|_| "Enable Slot failed")?;
         let slot = e[3] >> 24;
         let pages = (crate::kalloc::alloc(), crate::kalloc::alloc(), Ring::new());
         let (Some(out), Some(in_ctx), Some(ep0)) = pages else {
@@ -604,7 +625,7 @@ impl Hcd for Hc {
         w(ep0, 4, 8);
         barrier();
         let in_pa = v2p(in_ctx as usize) as u64;
-        if self.command([lo(in_pa), hi(in_pa), 0, TRB_ADDRESS_DEVICE << 10 | slot << 24]).is_err() {
+        if self.command_rest([lo(in_pa), hi(in_pa), 0, TRB_ADDRESS_DEVICE << 10 | slot << 24], true).is_err() {
             self.remove(slot);
             return Err("Address Device failed");
         }
@@ -638,7 +659,7 @@ impl Hcd for Hc {
     /// slot を返し (Disable Slot)、リングと context のページを放す
     fn remove(&mut self, id: u32) {
         let Some(d) = self.at(id) else { return };
-        let _ = self.command([0, 0, 0, TRB_DISABLE_SLOT << 10 | id << 24]);
+        let _ = self.command_rest([0, 0, 0, TRB_DISABLE_SLOT << 10 | id << 24], true);
         unsafe { write_volatile(self.dcbaa.add(id as usize), 0) };
         // その slot の古いイベント (あとで同じ番号の slot が来ても取りちがえない)
         self.pending.retain(|e| !(typ(e) == EV_TRANSFER && e[3] >> 24 == id));
@@ -680,7 +701,7 @@ impl Hcd for Hc {
         w32(self.db + 4 * id as usize, 1);
         loop {
             // この TD のイベントだけ (usbfs の転送が同じ端点 0 にあっても)
-            let e = self.wait_event(1000, |e| typ(e) == EV_TRANSFER && e[3] >> 24 == id && [s, dt, st].contains(&ptr(e))).ok_or(-ETIMEDOUT)?;
+            let e = self.wait_event(1000, true, |e| typ(e) == EV_TRANSFER && e[3] >> 24 == id && [s, dt, st].contains(&ptr(e))).ok_or(-ETIMEDOUT)?;
             match cc(&e) {
                 CC_SUCCESS | CC_SHORT if ptr(&e) == st => return Ok(()),
                 CC_SUCCESS | CC_SHORT => continue,
@@ -1023,7 +1044,7 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
         let v = r32(base + x);
         if v & 0xff == 1 {
             w32(base + x, v | 1 << 24);
-            if !wait_until(1000, || r32(base + x) & (1 << 16) == 0) {
+            if !sleep_until(1000, || r32(base + x) & (1 << 16) == 0) {
                 // 返してくれない: Linux と同じく取りあげる
                 w32(base + x, r32(base + x) & !(1 << 16));
             }
@@ -1040,12 +1061,12 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
     }
     // 止めてリセット
     w32(op + USBCMD, r32(op + USBCMD) & !CMD_RS);
-    if !wait_until(100, || r32(op + USBSTS) & STS_HCH != 0) {
+    if !sleep_until(100, || r32(op + USBSTS) & STS_HCH != 0) {
         println!("xhci: did not halt");
         return None;
     }
     w32(op + USBCMD, CMD_HCRST);
-    if !wait_until(1000, || r32(op + USBCMD) & CMD_HCRST == 0 && r32(op + USBSTS) & STS_CNR == 0) {
+    if !sleep_until(1000, || r32(op + USBCMD) & CMD_HCRST == 0 && r32(op + USBSTS) & STS_CNR == 0) {
         println!("xhci: reset did not finish");
         return None;
     }
@@ -1080,7 +1101,7 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
     w32(rt + IMOD, 160);
     w32(rt + IMAN, IMAN_IP);
     w32(op + USBCMD, CMD_RS);
-    if !wait_until(100, || r32(op + USBSTS) & STS_HCH == 0) {
+    if !sleep_until(100, || r32(op + USBSTS) & STS_HCH == 0) {
         println!("xhci: did not start");
         return None;
     }

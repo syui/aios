@@ -162,7 +162,10 @@ fn chan() -> usize {
 pub fn done(id: u64, status: i32, actual: usize) {
     match STORS.get().iter_mut().flatten().filter_map(|s| s.cmd.as_mut()).find(|c| c.id == id) {
         Some(c) => c.st = Some((status, actual)),
-        None => DONE.get().push((id, status, actual)),
+        None => {
+            DONE.get().push((id, status, actual));
+            usb::answered();
+        }
     }
     crate::proc::wakeup(chan());
 }
@@ -221,8 +224,9 @@ fn now_ns() -> u64 {
     crate::timer::uptime_ns()
 }
 
-/// 制御転送を出して、回って終わりを待つ (数えるときと、端点をもどすとき。時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ
-fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize) -> Result<(i32, usize), i64> {
+/// 制御転送を出して、終わりを待つ (数えるときと、端点をもどすとき。時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ。rest なら、
+/// ハブの thread では眠って待つ
+fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize, rest: bool) -> Result<(i32, usize), i64> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     usb::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, &usb::segs(pages, len))?;
     let end = now_ns() + CTRL_MS * 1_000_000;
@@ -237,7 +241,11 @@ fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize) -> Resul
             DONE.get().retain(|x| x.0 != id);
             return Err(-ETIMEDOUT);
         }
-        core::hint::spin_loop();
+        if rest {
+            usb::rest(&mut (), end);
+        } else {
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -264,7 +272,7 @@ fn free_pages(v: &[*mut u8]) {
 
 /// 止まった端点をもどす (Linux の usb_stor_clear_halt: CLEAR_FEATURE (ENDPOINT_HALT) と端点のリセット)
 fn clear_halt(b: u8, d: u8, ep: u8) {
-    let _ = control(b, d, [0x02, 1, 0, 0, ep, 0, 0, 0], &[], 0);
+    let _ = control(b, d, [0x02, 1, 0, 0, ep, 0, 0, 0], &[], 0, false);
     usb::reset_ep(b, d, ep);
 }
 
@@ -368,7 +376,7 @@ fn step(k: usize) {
 /// おかしい CSW と phase error、時間切れ: Bulk-Only Mass Storage Reset と、両方の端点をもどす (Linux の
 /// usb_stor_Bulk_reset)
 fn recover(b: u8, d: u8, s: &Stor) {
-    let _ = control(b, d, [0x21, 0xff, 0, 0, s.iface, 0, 0, 0], &[], 0);
+    let _ = control(b, d, [0x21, 0xff, 0, 0, s.iface, 0, 0, 0], &[], 0, false);
     clear_halt(b, d, s.ep_in.0);
     clear_halt(b, d, s.ep_out.0);
 }
@@ -768,7 +776,7 @@ fn attach(b: u8, d: u8) {
     println!("scsi host{}: usb-storage {}-{}:1.{}", host, bu.num, u.devpath(), iface);
     // Get Max LUN (LUN 0 だけを見る。口は上でつかんだので、usb-hub と modprobe の両方からは来ない)
     if let Ok(page) = alloc_pages(PAGE) {
-        let _ = control(b, d, [0xa1, 0xfe, 0, 0, iface, 0, 1, 0], &page, 1);
+        let _ = control(b, d, [0xa1, 0xfe, 0, 0, iface, 0, 1, 0], &page, 1, true);
         free_pages(&page);
     }
     if let Err(e) = probe(k) {

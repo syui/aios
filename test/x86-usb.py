@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-# EHCI (USB 2.0 のコントローラ: kernel/src/drivers/usb/ehci.rs) が QEMU の x86_64 の PC で動くか: python3 test/x86-usb.py BUSYBOX [ehci] [tree]
+# EHCI (USB 2.0 のコントローラ: kernel/src/drivers/usb/ehci.rs) が QEMU の x86_64 の PC で動くか: python3 test/x86-usb.py BUSYBOX [ehci] [tree] [dead]
 #   BUSYBOX は静的な x86_64 のもの。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。/dev/kvm が使えれば KVM で
 #   ehci  companion (UHCI) のある EHCI 2 つに、HS のキーボード、マウスとストレージ: 打った字と動きが /dev/input に、ストレージの
 #         読み書き、抜き差し (読んでいる途中でも)、じかにさした FS の装置は companion へ
 #   tree  HS のハブの下の FS の装置 (split): FS のキーボード、FS のハブとその下のマウス、HS のストレージと、FS の bulk。ふつうの
 #         QEMU のハブは FS だけなので、test/qemu-hs-hub.patch をあてた QEMU を AIOS_QEMU に。その QEMU は、EHCI の QH の速さ、TT の
 #         番地、S-mask と C-mask がつないだ形と合うかを見張って ttcheck: の行に書く
-#   どちらも書かなければ、AIOS_QEMU がなければ ehci、あれば両方。しくじった数を終了コードで
+#   dead  つながっているのに何をきいても答えない装置が、ハブの下とルートのポートに: ほかの仕事 (test/usbgap.c) を止めない、
+#         modprobe が待ちすぎない、となりの装置は使える。EHCI と xHCI で。AIOS_QEMU に test/qemu-dead.patch も。zig (build/zig か ZIG) が要る
+#   書かなければ、AIOS_QEMU がなければ ehci、あれば ehci と tree (usb-dead があれば dead も)。しくじった数を終了コードで
+import glob
 import os
 import re
 import select
@@ -47,6 +50,19 @@ echo "@MON device_add usb-kbd,id=k2,bus=KBUS"; sleep 2.5; devs back; who back $(
 cat $(named Keyboard) > /tmp/k2 & sleep 0.5; echo "@MON sendkey c"; sleep 1; echo "keys again: $(ev /tmp/k2)"
 echo "x86-usb: done"; poweroff -f
 """
+DEAD = r"""#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t tmpfs t /tmp
+devs() { for d in /sys/bus/usb/devices/*; do [ -e $d/idVendor ] && echo "$1: ${d##*/} $(cat $d/speed) $(cat $d/product)"; done; }
+up() { awk '{printf "%d", $1 * 1000}' /proc/uptime; }
+usbgap 14 > /tmp/g & sleep 0.5
+echo "aios-module usbhid" > /tmp/usbhid.ko; a=$(up); insmod /tmp/usbhid.ko; echo "insmod: $(($(up) - a)) ms"; devs soon
+wait; echo "stopped: $(cat /tmp/g) ms"; devs at
+usbgap 10 > /tmp/g & sleep 0.5; echo "@MON device_add usb-dead,bus=h.0,port=4DEAD"; sleep 1; echo "@MON device_add usb-kbd,id=k2,bus=KBUS"
+wait; echo "stopped again: $(cat /tmp/g) ms"; devs back
+echo "x86-usb: done"; poweroff -f
+"""
 EHCI = ["-device", "ich9-usb-ehci2,id=a,addr=0x1a.7,multifunction=on", "-device", "ich9-usb-uhci4,masterbus=a.0,firstport=0,addr=0x1a.0,multifunction=on",
         "-device", "ich9-usb-ehci1,id=h,addr=0x1d.7,multifunction=on", "-device", "ich9-usb-uhci1,masterbus=h.0,firstport=0,addr=0x1d.0,multifunction=on"]
 KEYS = ["who at: 660 0:994 660 0:994 ai\n", "who back: 660 0:994 660 0:994 ai\n", "keys: 1/30/1 1/30/0 1/42/1 1/48/1 1/48/0 1/42/0 \n", "mouse: 2/0/5 2/1/7 1/272/1 1/272/0 \n", "disk: same", "pulled out: the read ended", "keys again: 1/46/1 1/46/0 \n", "x86-usb: done"]
@@ -68,13 +84,25 @@ def kernel():
     return os.path.join(target, "x86_64-unknown-none", "release", "aios")
 
 
-def run(elf, busybox, name, kbus, args):
+def gap():
+    """test/usbgap.c (静的な x86_64)"""
+    zig = os.environ.get("ZIG") or next(iter(glob.glob(os.path.join(top, "build", "zig", "*", "zig"))), None) or shutil.which("zig")
+    if not zig:
+        sys.exit("x86-usb: zig is needed (ZIG)")
+    exe = os.path.join(out, "usbgap")
+    subprocess.run([zig, "cc", "-target", "x86_64-linux-musl", "-O2", "-static", "-s", "-o", exe, os.path.join(top, "test", "usbgap.c")], check=True)
+    return exe
+
+
+def run(elf, busybox, name, kbus, args, init=INIT, tools=()):
     root, img, disk = (os.path.join(out, name + e) for e in (".root", ".ext4", ".disk"))
     shutil.rmtree(root, ignore_errors=True)
     for d in ("bin", "dev", "proc", "sys", "tmp"):
         os.makedirs(os.path.join(root, d))
     shutil.copy(busybox, os.path.join(root, "bin", "busybox"))
-    open(os.path.join(root, "init"), "w").write(INIT.replace("KBUS", kbus))
+    open(os.path.join(root, "init"), "w").write(init.replace("KBUS", kbus))
+    for t in tools:
+        shutil.copy(t, os.path.join(root, "bin"))
     for f in ("bin/busybox", "init"):
         os.chmod(os.path.join(root, f), 0o755)
     subprocess.run([tool("mke2fs"), "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", root, img, "32M"], check=True)
@@ -112,7 +140,10 @@ def main():
     if len(sys.argv) < 2 or not os.path.isfile(sys.argv[1]):
         print("usage: python3 test/x86-usb.py BUSYBOX [ehci] [tree]   (a static x86_64 busybox)", file=sys.stderr)
         return 2
-    how = sys.argv[2:] or ["ehci"] + (["tree"] if os.environ.get("AIOS_QEMU") else [])
+    how = sys.argv[2:]
+    if not how:
+        dead = "usb-dead" in subprocess.run([QEMU, "-device", "help"], capture_output=True, text=True).stdout
+        how = ["ehci"] + ["tree"] * bool(os.environ.get("AIOS_QEMU")) + ["dead"] * dead
     os.makedirs(out, exist_ok=True)
     elf, bad = kernel(), 0
 
@@ -148,6 +179,25 @@ def main():
         seen = [w for w in ("(path 1.1) ep 1 speed 1 periodic mps 8 tt 1.1", "(path 1.2.1) ep 1 speed 1 periodic mps 4 tt 1.2", "(path 1.2) ep 0 speed 1 async") if w not in log]
         print("%s the controller was told the right hub and port" % ("FAIL" if seen else "ok"))
         bad += bool(seen)
+    if "dead" in how:
+        # QEMU の xHCI の Address Device は、装置がすぐ答えるものと決めている (assert): そちらでは番地はもらって、そのあとだまる
+        hub = ["-device", "usb-hub,bus=h.0,port=1", "-device", "usb-kbd,bus=h.0,port=1.1", "-device", "usb-dead,bus=h.0,port=1.2", "-device", "usb-mouse,bus=h.0,port=1.3"]
+        ports = ["-device", "qemu-xhci,id=h,p2=8,p3=8", "-device", "usb-kbd,bus=h.0,port=1", "-device", "usb-dead,address=on,bus=h.0,port=2", "-device", "usb-mouse,bus=h.0,port=3"]
+        for hc, args, kbus, on, mouse, want in (
+                ("ehci", EHCI + hub, "a.0,port=3", "", "2-1.3", ["soon: 2-1.1 480", "hub port 1.2: SET_ADDRESS failed", "at: 2-1.1 480", "ehci: port 4: SET_ADDRESS failed", "back: 1-3 480"]),
+                ("xhci", ports, "h.0,port=5", ",address=on", "1-3", ["soon: 1-1 480", "xhci: port 10: ", "at: 1-1 480", "xhci: port 12: ", "back: 1-5 480"])):
+            log = run(elf, sys.argv[1], "dead-" + hc, kbus, args, DEAD.replace("DEAD", on), [gap()])
+            check("%s: a device which never answers: the others are found" % hc, log,
+                  [w + " QEMU USB Keyboard" * (w[-1] == "0") for w in want] + ["at: %s 480 QEMU USB Mouse" % mouse, "x86-usb: done"], ["panic:", "the controller is dead"])
+            for what, most in (("insmod", 4000), ("stopped", 200), ("stopped again", 200)):
+                ms = re.search(r"^%s: (\d+) ms" % what, log, re.M)
+                ok = bool(ms) and int(ms[1]) <= most
+                print("%s %s: %s: %s ms (at most %d)" % ("ok" if ok else "FAIL", hc, what, ms[1] if ms else "no answer,", most))
+                bad += not ok
+            # 装置 2 つに 3 回ずつ (Linux の PORT_INIT_TRIES)。つながったままの装置を、いつまでも数えなおさない
+            n = len(re.findall(r"port [\d.]+: (?:SET_ADDRESS failed|no device descriptor)", log))
+            print("%s %s: gave up after %d tries (6)" % ("ok" if n == 6 else "FAIL", hc, n))
+            bad += n != 6
     print("x86-usb: %d failed" % bad)
     return min(bad, 125)
 

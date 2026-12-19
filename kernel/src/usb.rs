@@ -52,6 +52,7 @@ const PS_ENABLE: u16 = 1 << 1;
 const PS_RESET: u16 = 1 << 4;
 const PS_LOW_SPEED: u16 = 1 << 9;
 const PS_HIGH_SPEED: u16 = 1 << 10;
+const HF_PORT_ENABLE: u16 = 1;
 const HF_PORT_RESET: u16 = 4;
 const HF_PORT_POWER: u16 = 8;
 const HF_C_PORT_CONNECTION: u16 = 16;
@@ -108,11 +109,13 @@ pub trait Hcd {
     /// 割り込みを入れる (数えおわって、service を呼べるようになったら)
     fn start(&mut self);
 
-    /// ポートの変わった印を消す。つながっているか、使えるか
-    fn port_clear(&mut self, port: u32) -> (bool, bool);
+    /// ポートの変わった印を消す。つながっているか、使えるか、つながりが変わっていたか
+    fn port_clear(&mut self, port: u32) -> (bool, bool, bool);
     /// ポートにつながっている装置を使えるようにする (again なら、使えていてもリセットする)。速さ。空いているか、使えなければ
     /// None
     fn port_reset(&mut self, port: u32, again: bool) -> Option<u32>;
+    /// 数えそこねた装置のポートを閉じる (番地 0 にいすわって、次に数えるもののじゃまをしないように: Linux の hub_port_disable)
+    fn port_disable(&mut self, port: u32);
 
     /// リセットしたばかりの装置に番地をわりあてる (端点 0 の最大のパケットは ep0_guess)
     fn add(&mut self, at: &At) -> Result<u32, &'static str>;
@@ -205,12 +208,14 @@ struct Host {
     devs: Vec<Dev>,
     /// 数えた装置 (ルートのポートの番号、devs の番号と /sys に見せるもの。Linux と同じく、上の段から順に)
     found: Vec<(u32, usize, UsbDev)>,
-    /// 下のポートをまだ見ていないハブ (devs の番号)
-    hubq: Vec<usize>,
+    /// 下のポートをまだ見ていないハブ (Dev の id)
+    hubq: Vec<u32>,
     /// ハブの thread が装置を数えたり外したりしている
     busy: bool,
     /// 状態の変わったルートのポート (ハブの thread が見る)
     changed: Vec<u32>,
+    /// まだ 1 度も見ていないルートのポート (Linux の hub_activate の change_bits: 変わった印がなくても見る)
+    first: Vec<u32>,
     /// ポートの状態が変わったハブ (Dev の id: 状態の変化の端点が知らせた)
     hubchg: Vec<u32>,
     /// 止まった (STALL) 割り込みの端点 (ハブの thread が起こす)
@@ -220,8 +225,13 @@ struct Host {
 static HOSTS: Bkl<Vec<Host>> = Bkl::new(Vec::new());
 /// 起こしたか (modprobe を何度しても、コントローラのリセットとタイマを重ねない)
 static STARTED: AtomicBool = AtomicBool::new(false);
-/// ハブの thread を起こしたか
-static HUB: AtomicBool = AtomicBool::new(false);
+/// コントローラを起こしおわった (bring_up) か、はじめからつながっていたものを数えおわったか
+static UP: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
+/// ハブの thread の pid (まだなら 0)
+static HUB: AtomicU32 = AtomicU32::new(0);
+/// 起こしたとき、はじめからつながっていたものを数えおわるのを、これだけは待つ (答えない装置があれば、のこりはあとから)
+const SETTLE_MS: u64 = 3000;
 
 fn hosts() -> &'static mut Vec<Host> {
     HOSTS.get()
@@ -239,9 +249,26 @@ pub fn wait_until(ms: u64, mut cond: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// 待つ。ハブの thread では眠る (大きなロックを放す)、起こすとき (modprobe と、root を探す起動のとき) は回って
+/// いま動いているのはハブの thread か (眠って待てる。大きなロックを放すので、答えない装置がほかのものを止めない)
+fn in_hub() -> bool {
+    crate::proc::try_current().is_some_and(|p| p.pid == HUB.load(Ordering::Relaxed))
+}
+
+/// wait_until と同じ。ハブの thread では、1 ms ずつ眠って見る (ポートのリセットと、コントローラを起こすとき)
+pub fn sleep_until(ms: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let end = crate::timer::uptime_ns() + ms * 1_000_000;
+    while in_hub() && crate::timer::uptime_ns() < end {
+        if cond() {
+            return true;
+        }
+        delay_ms(1);
+    }
+    wait_until(if in_hub() { 0 } else { ms }, cond)
+}
+
+/// 待つ。ハブの thread では眠る、ほか (root を探す起動のとき) は回って
 pub fn delay_ms(ms: u64) {
-    if !IN_HUB.load(Ordering::Relaxed) || crate::proc::try_current().is_none() {
+    if !in_hub() {
         wait_until(ms, || false);
         return;
     }
@@ -249,6 +276,24 @@ pub fn delay_ms(ms: u64) {
     while crate::timer::uptime_ns() < end {
         let _ = crate::proc::sleep_until_ns(&DELAY_CHAN as *const u8 as usize, end);
     }
+}
+
+/// 装置の答えを待つ輪の中でひと休みする: ハブの thread では、答えが来る (answered) か end (起動からの ns) まで眠る。長くても
+/// 10 ms (割り込みが来ないときのため)。眠っているあいだに、割り込みやほかのプロセスが on (コントローラ) を進める
+pub fn rest<T>(on: &mut T, end: u64) {
+    if in_hub() {
+        let at = crate::timer::uptime_ns() + 10_000_000;
+        let _ = crate::proc::sleep_until_ns(&ANSWER_CHAN as *const u8 as usize, end.min(at));
+    } else {
+        core::hint::spin_loop();
+    }
+    // on の中身は変わっているかもしれない (レジスタにとっておいたものを使わせない)
+    core::hint::black_box(on);
+}
+
+/// 待っていた答えが来たかもしれない: rest を起こす
+pub fn answered() {
+    crate::proc::wakeup(&ANSWER_CHAN as *const u8 as usize);
 }
 
 /// 端点 0 の最大のパケットの、はじめの見当 (Linux の usb_ep0_reinit と hub_port_init)
@@ -311,18 +356,44 @@ impl Host {
         let dev = self.devs.remove(d);
         self.halted.retain(|x| x.0 != dev.id);
         self.hubchg.retain(|&x| x != dev.id);
+        self.hubq.retain(|&x| x != dev.id);
         self.hc.remove(dev.id);
     }
 }
 
+/// PCI の USB のコントローラ (class と Linux のドライバの名前)。EHCI を先に (Linux の drivers/usb/host/Makefile の順: バスの
+/// 番号がこの順になる)
+const HCDS: [(u32, &str); 2] = [(0x0c0320, "ehci-pci"), (0x0c0330, "xhci_hcd")];
+
 /// PCI の USB のコントローラをみな起こし、HID の装置を /dev/input に。コントローラがひとつでもあれば true (module.rs の
-/// usbhid)。EHCI を先に (Linux の drivers/usb/host/Makefile の順: バスの番号がこの順になる)
+/// usbhid)。起こすのも数えるのもハブの thread で、ここは数えおわるまで (SETTLE_MS まで) 眠って待つ。root を探す起動のとき
+/// (block.rs) はまだプロセスがないので、ここで
 pub fn init() -> bool {
-    if STARTED.swap(true, Ordering::AcqRel) {
-        return !hosts().is_empty();
+    if !crate::pci::devs().iter().any(|d| HCDS.iter().any(|h| h.0 == d.class)) {
+        return false;
     }
+    if !STARTED.swap(true, Ordering::AcqRel) && (crate::proc::try_current().is_none() || !spawn()) {
+        bring_up();
+        while hub_work() {}
+        READY.store(true, Ordering::Release);
+    }
+    let end = crate::timer::uptime_ns() + SETTLE_MS * 1_000_000;
+    while !UP.load(Ordering::Acquire) || !READY.load(Ordering::Acquire) && crate::timer::uptime_ns() < end {
+        // シグナルが来ていれば眠れない: コントローラを起こすのだけ待つ
+        if crate::proc::sleep_until_ns(&READY_CHAN as *const u8 as usize, crate::timer::uptime_ns() + 10_000_000).is_err() {
+            if UP.load(Ordering::Acquire) {
+                break;
+            }
+            crate::proc::yield_now();
+        }
+    }
+    !hosts().is_empty()
+}
+
+/// コントローラをみな起こす。つながっているものは、ポートが変わったことにして hub_work が数える
+fn bring_up() {
     let mut buses = Vec::new();
-    for (class, driver) in [(0x0c0320, "ehci-pci"), (0x0c0330, "xhci_hcd")] {
+    for (class, driver) in HCDS {
         let found: Vec<usize> = crate::pci::devs().iter().enumerate().filter(|(_, d)| d.class == class).map(|(i, _)| i).collect();
         for i in found {
             // EHCI の BAR は 1 KiB のことも (Intel の PCH)。QEMU のは 4 KiB
@@ -334,22 +405,12 @@ pub fn init() -> bool {
             crate::pci::power_on(i);
             crate::pci::enable(i);
             let Some(hc) = (if class == 0x0c0320 { crate::ehci::probe(i, base) } else { crate::xhci::probe(i, base) }) else { continue };
-            let mut host = Host { hc, devs: Vec::new(), found: Vec::new(), hubq: Vec::new(), busy: false, changed: Vec::new(), hubchg: Vec::new(), halted: Vec::new() };
-            let mut ports: Vec<u32> = [host.hc.ports(false), host.hc.ports(true)].concat();
-            ports.sort();
-            for p in ports {
-                attach(&mut host, p);
-            }
-            hubs(&mut host);
-            add_buses(&mut buses, &mut host, i, hosts().len());
-            while let Some(d) = host.devs.iter().position(|x| x.sys.is_none()) {
-                host.teardown(d);
-            }
-            // 割り込みを入れて、HID の受けを出す (つながっていなくても動かしておく: あとでつないだものを数える)
+            let mut changed: Vec<u32> = [hc.ports(false), hc.ports(true)].concat();
+            changed.sort();
+            let mut host = Host { hc, devs: Vec::new(), found: Vec::new(), hubq: Vec::new(), busy: false, first: changed.clone(), changed, hubchg: Vec::new(), halted: Vec::new() };
+            add_buses(&mut buses, &host, i, hosts().len());
+            // 割り込みを入れる (つながっていなくても動かしておく: あとでつないだものを数える)
             host.hc.start();
-            for d in 0..host.devs.len() {
-                host.arm(d);
-            }
             let irq = host.hc.irq();
             hosts().push(host);
             crate::pci::bind(i, driver);
@@ -363,22 +424,26 @@ pub fn init() -> bool {
     crate::usbfs::init();
     if !hosts().is_empty() {
         crate::timer::every(1, poll);
-        if crate::proc::try_current().is_some() {
-            start_hub();
-        }
     }
-    !hosts().is_empty()
+    UP.store(true, Ordering::Release);
 }
 
-/// つないだり外したりを見る thread (Linux の hub_wq) を 1 度だけ起こす。起動のとき (block.rs が USB の root を探した)
-/// はまだプロセスがないので、main.rs が init のあとで呼ぶ (それまでは block.rs が hub_work を呼ぶ)
+/// 起動のときに起こしていれば (block.rs が USB の root を探した)、つないだり外したりを見る thread を。そのときはまだプロセスが
+/// ないので、main.rs が init のあとで呼ぶ (それまでは block.rs が hub_work を呼ぶ)
 pub fn start_hub() {
-    if hosts().is_empty() || HUB.swap(true, Ordering::AcqRel) {
-        return;
+    if !hosts().is_empty() && HUB.load(Ordering::Relaxed) == 0 {
+        spawn();
     }
-    if crate::proc::kthread(b"usb-hub", hub_thread).is_none() {
+}
+
+/// ハブの thread (Linux の hub_wq) を起こす。できたか
+fn spawn() -> bool {
+    let Some(pid) = crate::proc::kthread(b"usb-hub", hub_thread) else {
         println!("usb: no hub thread");
-    }
+        return false;
+    };
+    HUB.store(pid, Ordering::Release);
+    true
 }
 
 /// ルートのポート port (1 から) に装置があれば数える (Linux の hub_port_init と usb_new_device)
@@ -391,27 +456,30 @@ fn attach(host: &mut Host, port: u32) {
             Ok(()) => return,
             Err(e) => println!("{}: port {}: {}", host.hc.name(), port, e),
         }
+        host.hc.port_disable(port);
     }
 }
 
 /// ハブの下 (Linux の hub_wq: 上の段から順に。下のハブは hubq の後ろに足される)
-fn hubs(host: &mut Host) {
-    let mut k = 0;
-    while k < host.hubq.len() {
-        let d = host.hubq[k];
-        hub_ports(host, d);
-        k += 1;
+fn hubs(h: usize) {
+    while !hosts()[h].hubq.is_empty() {
+        let id = hosts()[h].hubq.remove(0);
+        if let Some(d) = hosts()[h].devs.iter().position(|x| x.id == id) {
+            hub_ports(h, d);
+        }
     }
-    host.hubq.clear();
 }
 
-/// ハブ d の下のポートの装置 (Linux の hub_event と hub_port_connect: つながっていればリセットして数える)
-fn hub_ports(host: &mut Host, d: usize) {
-    let Some(n) = host.devs[d].hub else { return };
+/// ハブ d の下のポートの装置 (Linux の hub_event と hub_port_connect: つながっていればリセットして数える)。数えたものから
+/// 使えるように (答えない装置があっても、先のものは待たない)
+fn hub_ports(h: usize, d: usize) {
+    let Some(n) = hosts()[h].devs[d].hub else { return };
     for q in 1..=n {
+        let host = &mut hosts()[h];
         let Some((st, _)) = host.port_status(d, q) else { continue };
         if st & PS_CONNECTION != 0 {
             hub_port(host, d, q);
+            settle(h);
         }
     }
 }
@@ -429,6 +497,7 @@ fn hub_port(host: &mut Host, d: usize, q: u8) {
             Ok(()) => return,
             Err(e) => println!("{}: hub port {}.{}: {}", host.hc.name(), root, q, e),
         }
+        let _ = host.control(d, 0x23, 1, HF_PORT_ENABLE, q as u16, 0);
     }
 }
 
@@ -488,7 +557,7 @@ fn hub_init(host: &mut Host, d: usize, cd: &[u8]) {
     }
     // 電源が落ち着くまで (bPwrOn2PwrGood、100 ms から: Linux の hub_power_on)
     delay_ms((hd[5] as u64 * 2).max(100));
-    host.hubq.push(d);
+    host.hubq.push(id);
 }
 
 /// リセットしたばかりの装置を数える。しくじれば、足しかけた装置は忘れる
@@ -716,14 +785,21 @@ static ADDED: Bkl<Vec<(u8, u8)>> = Bkl::new(Vec::new());
 /// ハブの thread が眠る印と、待つときの印 (だれも起こさない)
 static HUB_CHAN: u8 = 0;
 static DELAY_CHAN: u8 = 0;
-/// ハブの thread が装置を数えている (delay_ms は眠る)
-static IN_HUB: AtomicBool = AtomicBool::new(false);
+/// 制御転送の答えを待つ印 (rest) と、数えおわるのを待つ印 (init)
+static ANSWER_CHAN: u8 = 0;
+static READY_CHAN: u8 = 0;
 
 /// つないだり外したり (Linux の hub_wq の hub_event: ルートのポートの変化を見て、外れたものを消し、つながったものを
 /// 数える)
 extern "C" fn hub_thread() -> ! {
+    if !UP.load(Ordering::Acquire) {
+        bring_up();
+    }
     loop {
         if !hub_work() {
+            if !READY.swap(true, Ordering::AcqRel) {
+                crate::proc::wakeup(&READY_CHAN as *const u8 as usize);
+            }
             let _ = crate::proc::sleep(&HUB_CHAN as *const u8 as usize);
         }
     }
@@ -740,7 +816,6 @@ pub fn hub_work() -> bool {
         }
         work = true;
         hosts()[h].busy = true;
-        IN_HUB.store(true, Ordering::Relaxed);
         while !hosts()[h].halted.is_empty() {
             let (id, ep) = hosts()[h].halted.remove(0);
             unhalt(&mut hosts()[h], id, ep);
@@ -749,11 +824,11 @@ pub fn hub_work() -> bool {
             let p = hosts()[h].changed.remove(0);
             port_change(h, p);
         }
+        hubs(h);
         while !hosts()[h].hubchg.is_empty() {
             let id = hosts()[h].hubchg.remove(0);
             hub_change(h, id);
         }
-        IN_HUB.store(false, Ordering::Relaxed);
         hosts()[h].busy = false;
         // 待つあいだにためた知らせ (report と、ポートの変化)
         service(h);
@@ -780,9 +855,15 @@ fn unhalt(host: &mut Host, id: u32, ep: u8) {
     }
 }
 
-/// コントローラ h のルートのポート port の状態が変わった (Linux の port_event と hub_port_connect_change)
+/// コントローラ h のルートのポート port の状態が変わった (Linux の port_event と hub_port_connect_change)。つながったものが
+/// ハブなら、その下は hubs が見る
 fn port_change(h: usize, port: u32) {
-    let (connected, enabled) = hosts()[h].hc.port_clear(port);
+    let (connected, enabled, mut new) = hosts()[h].hc.port_clear(port);
+    let first = hosts()[h].first.iter().position(|&p| p == port);
+    if let Some(k) = first {
+        hosts()[h].first.remove(k);
+        new = true;
+    }
     let at = |bu: &Bus| bu.hports.iter().position(|&q| q == port).filter(|_| bu.hc == h);
     let Some((b, k)) = BUSES.get().iter().enumerate().find_map(|(b, bu)| Some((b, at(bu)? as u8 + 1))) else { return };
     if let Some(i) = BUSES.get()[b].devs.iter().position(|u| u.as_ref().is_some_and(|u| u.port == k && u.hub.is_empty())) {
@@ -791,15 +872,18 @@ fn port_change(h: usize, port: u32) {
             return;
         }
         disconnect(h, b, i);
+        new = true;
     }
-    if !connected {
+    // つながったままで、ほかの印だけ (リセットの終わりなど): 数えそこねた装置を、その知らせでまた数えない
+    if !connected || !new {
         return;
     }
-    // つながりが落ちつくまで (Linux の hub_port_debounce: 100 ms)
-    delay_ms(100);
-    let host = &mut hosts()[h];
-    attach(host, port);
-    hubs(host);
+    // つながりが落ちつくまで (Linux の hub_port_debounce: 100 ms)。はじめからつながっているものは、コントローラを起こしたときに
+    // 待っている
+    if first.is_none() {
+        delay_ms(100);
+    }
+    attach(&mut hosts()[h], port);
     settle(h);
 }
 
@@ -855,8 +939,8 @@ fn hub_change(h: usize, id: u32) {
             continue;
         }
         hub_port(host, d, q);
-        hubs(host);
         settle(h);
+        hubs(h);
     }
     if let Some(d) = at(id) {
         let host = &mut hosts()[h];
@@ -1170,9 +1254,9 @@ pub fn buses() -> &'static [Bus] {
     BUSES.get()
 }
 
-/// コントローラの数えた装置をバスに分ける (USB 2 と USB 3 のポートで。ルートハブのポートの番号は、その版のポートの
-/// 中の順: Linux の xhci_create_rhub_port_array)
-fn add_buses(buses: &mut Vec<Bus>, host: &mut Host, pci: usize, h: usize) {
+/// コントローラのバス (USB 2 と USB 3 のポートで分ける。ルートハブのポートの番号は、その版のポートの中の順: Linux の
+/// xhci_create_rhub_port_array)
+fn add_buses(buses: &mut Vec<Bus>, host: &Host, pci: usize, h: usize) {
     for ss in [false, true] {
         let hports = host.hc.ports(ss);
         if hports.is_empty() {
@@ -1182,7 +1266,6 @@ fn add_buses(buses: &mut Vec<Bus>, host: &mut Host, pci: usize, h: usize) {
         let devs = alloc::vec![Some(root_hub(ss, pci, host.hc.root_hub()))];
         buses.push(Bus { num, pci, ss, ports: hports.len() as u8, devs, hc: h, hports, devnum_next: 2 });
     }
-    place(buses, host, h);
 }
 
 /// 数えた装置 (host.found) をバスに置く: ルートハブのポートの番号と devnum を決める。置いたもの (バス、devs の番号、
