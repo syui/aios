@@ -37,6 +37,7 @@ mod newmount;
 mod sem;
 mod console;
 mod tty;
+mod devpts;
 mod block;
 mod blkqueue;
 mod cred;
@@ -311,6 +312,8 @@ pub extern "C" fn kmain() -> ! {
     // 装置のないファイルシステム (Linux の register_filesystem: mount(2) と、起動のときの /proc や /sys が引く)
     vfs::register_filesystem("proc", |_| Ok(procfs::new_root()));
     vfs::register_filesystem("sysfs", |_| Ok(sysfs::new_root()));
+    // 部屋やコンテナの /dev/pts (マウントごとに別の端末の組)
+    vfs::register_filesystem("devpts", devpts::mount);
     vfs::register_filesystem("securityfs", |_| Ok(securityfs::new_root()));
     vfs::register_filesystem("efivarfs", |_| efivarfs::new_root());
     // cgroup (v1 の名前つきの木: cgroup1.rs。controller は v2 にあるまま) と cgroup2 (分けあう 1 つの木。cgroup.rs)。

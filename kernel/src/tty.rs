@@ -2,13 +2,13 @@
 //
 // 疑似端末は /dev/ptmx を開くと 1 組でき、親 (master) の口がその fd、
 // 子 (slave) の口が /dev/pts/N になる。親に書いたものは子の入力として
-// 行規律を通り、子に書いたものは親から読める。
+// 行規律を通り、子に書いたものは親から読める。部屋やコンテナの /dev/pts は、マウントごとに別の組 (devpts.rs)。
 use crate::cell::Bkl;
 use crate::proc;
 use crate::signal::{self, SigInfo};
 use crate::uart;
 use alloc::collections::VecDeque;
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -140,6 +140,8 @@ impl Termios {
 /// 疑似端末の親子の状態
 pub struct Pty {
     pub index: usize,
+    /// 部屋やコンテナの組 (devpts のマウント) のもの。None は機械の /dev/pts
+    group: Option<Rc<dyn Group>>,
     /// 親の口が開いているか
     pub master: bool,
     /// 開いている子の口の数
@@ -152,6 +154,24 @@ pub struct Pty {
     pub locked: bool,
     /// 子が書いて、親が読むもの
     out: VecDeque<u8>,
+}
+
+/// 機械の /dev/pts のほかの、端末の組 (devpts.rs が add_group でつなぐ)
+pub trait Group {
+    /// 組の端末をみな
+    fn ttys(&self) -> Vec<TtyRef>;
+    /// 親の口が閉じた
+    fn remove(&self, index: usize);
+    /// 端末の口の inode (fstat)
+    fn inode(&self, index: usize, tty: &TtyRef, master: bool) -> crate::vfs::InodeRef;
+}
+
+static GROUPS: Bkl<Vec<Weak<dyn Group>>> = Bkl::new(Vec::new());
+
+pub fn add_group(g: Weak<dyn Group>) {
+    let v = GROUPS.get();
+    v.retain(|w| w.strong_count() != 0);
+    v.push(g);
 }
 
 pub enum Dev {
@@ -479,9 +499,12 @@ fn ptys() -> &'static mut Vec<Option<TtyRef>> {
 }
 
 /// 使える端末ぜんぶ
-fn all() -> Vec<TtyRef> {
+pub fn all() -> Vec<TtyRef> {
     let mut v = alloc::vec![console()];
     v.extend(ptys().iter().flatten().cloned());
+    for g in GROUPS.get().iter().filter_map(|w| w.upgrade()) {
+        v.extend(g.ttys());
+    }
     v
 }
 
@@ -770,7 +793,13 @@ pub fn master_readiness(tty: &TtyRef) -> (bool, bool, bool) {
 
 // ---- 疑似端末を作る・閉じる ----
 
-/// /dev/ptmx を開いた: 新しい組を作る
+/// 新しい端末 (親の口が開いたところ)
+pub fn new_pty(index: usize, group: Option<Rc<dyn Group>>) -> TtyRef {
+    let pty = Pty { index, group, master: true, slaves: 0, hung: false, locked: true, out: VecDeque::new() };
+    Rc::new(RefCell::new(Tty::new(Dev::Pty(pty))))
+}
+
+/// /dev/ptmx を開いた: 新しい端末を機械の /dev/pts に作る
 pub fn open_ptmx() -> Result<TtyRef, i64> {
     let list = ptys();
     let index = match list.iter().position(|p| p.is_none()) {
@@ -783,8 +812,7 @@ pub fn open_ptmx() -> Result<TtyRef, i64> {
             list.len() - 1
         }
     };
-    let pty = Pty { index, master: true, slaves: 0, hung: false, locked: true, out: VecDeque::new() };
-    let tty = Rc::new(RefCell::new(Tty::new(Dev::Pty(pty))));
+    let tty = new_pty(index, None);
     list[index] = Some(tty.clone());
     // /dev/pts/N を作り、開いた人のものにする
     let c = proc::current_cred();
@@ -797,19 +825,32 @@ pub fn open_ptmx() -> Result<TtyRef, i64> {
     Ok(tty)
 }
 
-/// /dev/pts/N を開いた
-pub fn open_slave(index: usize) -> Result<TtyRef, i64> {
+/// 機械の /dev/pts/N を開いた
+pub fn open_host_slave(index: usize) -> Result<TtyRef, i64> {
     let tty = ptys().get(index).cloned().flatten().ok_or(-EIO)?;
-    {
-        let mut t = tty.borrow_mut();
-        let p = t.pty().unwrap();
-        if p.locked || !p.master {
-            return Err(-EIO);
-        }
-        p.slaves += 1;
-        p.hung = false;
-    }
+    open_slave(&tty)?;
     Ok(tty)
+}
+
+/// 子の口を開いた
+pub fn open_slave(tty: &TtyRef) -> Result<(), i64> {
+    let mut t = tty.borrow_mut();
+    let p = t.pty().ok_or(-EIO)?;
+    if p.locked || !p.master {
+        return Err(-EIO);
+    }
+    p.slaves += 1;
+    p.hung = false;
+    Ok(())
+}
+
+/// 組の端末なら、その口の inode
+pub fn group_inode(tty: &TtyRef, master: bool) -> Option<crate::vfs::InodeRef> {
+    let (g, i) = match &tty.borrow().dev {
+        Dev::Pty(p) => (p.group.clone()?, p.index),
+        Dev::Console => return None,
+    };
+    Some(g.inode(i, tty, master))
 }
 
 /// /dev/tty から疑似端末の子を開いた: 開いている数に入れる (閉じるときに close_slave で減る)
@@ -835,23 +876,27 @@ pub fn close_slave(tty: &TtyRef) {
 
 /// 親の口を閉じた: 子の側はハングアップ
 pub fn close_master(tty: &TtyRef) {
-    let (index, pgrp, session) = {
+    let (index, group, pgrp, session) = {
         let mut t = tty.borrow_mut();
         let (pgrp, session) = (t.pgrp, t.session);
         t.session = 0;
         t.pgrp = 0;
         let p = t.pty().unwrap();
         p.master = false;
-        let index = p.index;
+        let (index, group) = (p.index, p.group.clone());
         t.wake();
         proc::wakeup(t.chan(SWRITE));
-        (index, pgrp, session)
+        (index, group, pgrp, session)
     };
-    if let Some(slot) = ptys().get_mut(index) {
-        *slot = None;
-    }
-    if let Ok(dir) = crate::vfs::resolve("", "dev/pts", true) {
-        let _ = dir.unlink(&alloc::format!("{}", index), false);
+    if let Some(g) = group {
+        g.remove(index);
+    } else {
+        if let Some(slot) = ptys().get_mut(index) {
+            *slot = None;
+        }
+        if let Ok(dir) = crate::vfs::resolve("", "dev/pts", true) {
+            let _ = dir.unlink(&alloc::format!("{}", index), false);
+        }
     }
     if session != 0 {
         send(pgrp, SIGHUP);

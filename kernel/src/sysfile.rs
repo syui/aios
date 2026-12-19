@@ -1724,7 +1724,7 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         _ if flags & O_DIRECTORY != 0 => return Err(-ENOTDIR),
         vfs::S_IFCHR => {
             let (ma, mi) = fs::dev_of(&ino).unwrap();
-            Some(Kind::of_dev(ma, mi, flags as u32)?)
+            Some(if ino.own_dev() { ino.open_dev(flags as u32)? } else { Kind::of_dev(ma, mi, flags as u32)? })
         }
         vfs::S_IFBLK => {
             let (ma, mi) = fs::dev_of(&ino).unwrap();

@@ -489,6 +489,13 @@ pub trait Inode {
     /// 開いた (open で OpenFile を作った) / 最後の口を閉じた (Linux の f_op->open と release)。数えるもの (efivarfs) だけ
     fn opened(&self) {}
     fn released(&self) {}
+    /// 装置のノードで、番号のものではなく自分のものを開く (devpts: 番号だけでは、どの組の端末かわからない)
+    fn own_dev(&self) -> bool {
+        false
+    }
+    fn open_dev(&self, _flags: u32) -> Result<crate::file::Kind, i64> {
+        Err(-ENODEV)
+    }
     /// 変えられない印 (Linux の S_IMMUTABLE、chattr +i): 書くために開く、書く、切りつめる、消す、名前を変える、リンク、
     /// 属性を変えるのは EPERM。ディレクトリなら中に作る・消すのも
     fn immutable(&self) -> bool {

@@ -403,6 +403,22 @@ fn mount(src: Option<&str>, target: &std::path::Path, fstype: Option<&str>, flag
     if r != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// dev/pts に、外と分かれた端末の組をつけて、dev/ptmx をそこへのリンクに (tmux、script、vim の :terminal が使う)。
+/// devpts のないカーネルでは、なにもしない
+fn add_pts(dev: &std::path::Path) {
+    let p = dev.join("pts");
+    if std::fs::create_dir(&p).is_err() {
+        return;
+    }
+    let t = cstr(&p.display().to_string());
+    let r = unsafe { libc::mount(c"devpts".as_ptr(), t.as_ptr(), c"devpts".as_ptr(), libc::MS_NOSUID | libc::MS_NOEXEC, c"newinstance,ptmxmode=0666,mode=0620".as_ptr().cast()) };
+    if r != 0 {
+        let _ = std::fs::remove_dir(&p);
+        return;
+    }
+    let _ = std::os::unix::fs::symlink("pts/ptmx", dev.join("ptmx"));
+}
+
 /// IMAGE を置き場 (かディレクトリ) の manifest の記述に: (どこにあるか, 記述, 名前)
 fn find_image(arg: &str) -> (ocistore::Layout, serde_json::Value, String) {
     let p = std::path::Path::new(arg);
@@ -555,6 +571,7 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
     if std::fs::create_dir(dev.join("shm")).is_ok() {
         let _ = std::fs::set_permissions(dev.join("shm"), std::fs::Permissions::from_mode(0o1777));
     }
+    add_pts(&dev);
     // /tmp
     let tmp = ocistore::path_in(&root, "tmp").unwrap_or_else(|| root.join("tmp"));
     need(mount(Some("tmpfs"), &tmp, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV), "/tmp");
