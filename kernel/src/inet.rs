@@ -122,6 +122,8 @@ const PRIV_PORT: u16 = 1024;
 pub const SOMAXCONN: u32 = 4096;
 /// SYN をやりなおす数 (net.ipv4.tcp_syn_retries)、FIN_WAIT2 と TIME_WAIT の長さ (tcp_fin_timeout、TCP_TIMEWAIT_LEN)
 const SYN_RETRIES: i32 = 6;
+/// つながったあとの再送をあきらめるまで (net.ipv4.tcp_retries2: 924.6 秒)
+const TCP_RETRIES2: u8 = 15;
 const FIN_TIMEOUT: u64 = 60;
 /// TCP_KEEPIDLE / TCP_KEEPINTVL / TCP_KEEPCNT の既定 (net.ipv4.tcp_keepalive_*)
 const KEEPIDLE: i32 = 7200;
@@ -551,8 +553,8 @@ fn upgrade(w: &Option<W>) -> Option<InetRef> {
 
 /// 眠る (SO_RCVTIMEO / SO_SNDTIMEO か、recvmmsg の締め切りがあればそこまで: 時間切れは EAGAIN)。until は時刻で
 /// やることの時刻 (0 は無し)
-fn wait(chan: usize, timeo: u64, until: u64) -> Result<(), i64> {
-    let deadline = proc::recv_deadline(if timeo == 0 { 0 } else { proc::timeout_ticks(timeo) });
+fn wait(chan: usize, timeo: u64, until: u64, end: &mut Option<u64>) -> Result<(), i64> {
+    let deadline = proc::wait_end(timeo, end);
     let d = match (deadline, until) {
         (0, x) | (x, 0) => x,
         (a, b) => a.min(b),
@@ -2484,7 +2486,7 @@ pub fn connect(f: &FileRef, u: &InetRef, a: &[u8]) -> R {
         return Ok(0);
     }
     let ss = u.borrow().ss;
-    let mut err = match ss {
+    let err = match ss {
         Ss::Connected => return Err(-EISCONN),
         Ss::Disconnecting => return Err(crate::why::inval()),
         Ss::Connecting => -EALREADY,
@@ -2504,6 +2506,7 @@ pub fn connect(f: &FileRef, u: &InetRef, a: &[u8]) -> R {
     if ss == Ss::Unconnected && nonblock {
         return Err(err);
     }
+    let mut end = None;
     loop {
         ext_sync(u);
         let (st, timeo, next) = {
@@ -2517,12 +2520,11 @@ pub fn connect(f: &FileRef, u: &InetRef, a: &[u8]) -> R {
             return Err(err);
         }
         let chan = if u.borrow().ext.is_some() { net::chan() } else { key(u) };
-        match wait(chan, timeo, next) {
+        match wait(chan, timeo, next, &mut end) {
             Ok(()) => {}
             Err(e) if e == -EAGAIN => return Err(err),
             Err(e) => return Err(e),
         }
-        err = -EALREADY;
     }
     if u.borrow().state == St::Close {
         let e = take_err(u);
@@ -2531,7 +2533,6 @@ pub fn connect(f: &FileRef, u: &InetRef, a: &[u8]) -> R {
         return Err(if e != 0 { e } else { -ECONNABORTED });
     }
     u.borrow_mut().ss = Ss::Connected;
-    let _ = err;
     Ok(0)
 }
 
@@ -2745,6 +2746,7 @@ pub fn accept(f: &FileRef, u: &InetRef) -> Result<InetRef, i64> {
     if !u.borrow().tcp {
         return Err(-EOPNOTSUPP);
     }
+    let mut end = None;
     loop {
         ext_accept(u);
         let (st, c, timeo) = {
@@ -2769,7 +2771,7 @@ pub fn accept(f: &FileRef, u: &InetRef) -> Result<InetRef, i64> {
             return Err(-EAGAIN);
         }
         let chan = if u.borrow().ext_listen.is_some() { net::chan() } else { key(u) };
-        wait(chan, timeo, 0)?;
+        wait(chan, timeo, 0, &mut end)?;
     }
 }
 
@@ -3261,6 +3263,7 @@ fn tcp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
     let mut consumed = false;
     // 読んだものの最後の時刻 (Linux の tcp_update_recv_tstamps)
     let mut tstamp = 0u64;
+    let mut end = None;
     loop {
         let mut s = u.borrow_mut();
         let seq = if peek { peek_seq } else { s.copied_seq };
@@ -3395,7 +3398,7 @@ fn tcp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             wake_peer(u);
         }
         consumed = false;
-        match wait(key(u), timeo, 0) {
+        match wait(key(u), timeo, 0, &mut end) {
             Ok(()) => {}
             Err(e) => {
                 if copied > 0 {
@@ -3841,6 +3844,7 @@ fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock
     let cm = sock_cmsg_check(ctl, false, &u.borrow().sk, true);
     let ctl_err = cm.as_ref().err().copied();
     let nb = nonblock || flags & MSG_DONTWAIT != 0;
+    let mut end = None;
     loop {
         ext_sync(u);
         let (st, timeo, next) = {
@@ -3866,7 +3870,7 @@ fn tcp_send(u: &InetRef, src: &Src, len: usize, ctl: &[u8], flags: u64, nonblock
             return Err(-EAGAIN);
         }
         let chan = if u.borrow().ext.is_some() { net::chan() } else { key(u) };
-        wait(chan, timeo, next)?;
+        wait(chan, timeo, next, &mut end)?;
     }
     if let Some(e) = ctl_err {
         return Err(e);
@@ -3937,6 +3941,7 @@ fn tcp_send_lo(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool) -> R {
     // ためる (Linux の TCP_NAGLE_CORK: MSS に満たない終わりは送らない。urgent のものはためない)
     let hold = (flags & MSG_MORE != 0 || u.borrow().cork) && !oob;
     let mut done = 0;
+    let mut end = None;
     while done < len {
         let Some(space) = room(u) else {
             // 相手がいない (切れた)
@@ -3966,7 +3971,7 @@ fn tcp_send_lo(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool) -> R {
                 return Err(-EAGAIN);
             }
             let timeo = u.borrow().sndtimeo;
-            if let Err(e) = wait(key(u), timeo, 0) {
+            if let Err(e) = wait(key(u), timeo, 0, &mut end) {
                 return if done > 0 { Ok(done as i64) } else { Err(e) };
             }
             let s = u.borrow();
@@ -6329,6 +6334,7 @@ fn udp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
         }
     }
     let peek = flags & MSG_PEEK != 0;
+    let mut end = None;
     loop {
         ext_udp_pull(u);
         let mut s = u.borrow_mut();
@@ -6419,7 +6425,7 @@ fn udp_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
         let timeo = s.rcvtimeo;
         let chan = if s.ext.is_some() { net::chan() } else { key(u) };
         drop(s);
-        wait(chan, timeo, 0)?;
+        wait(chan, timeo, 0, &mut end)?;
     }
 }
 
@@ -7009,6 +7015,7 @@ pub fn setsockopt(u: &InetRef, level: i32, opt: i32, val: &[u8]) -> R {
                         return Err(crate::why::inval());
                     }
                     s.syncnt = v;
+                    ext_give_up(&s);
                 }
                 8 => s.linger2 = if v < 0 { -1 } else { v.min(120) },
                 9 => {}
@@ -7028,6 +7035,7 @@ pub fn setsockopt(u: &InetRef, level: i32, opt: i32, val: &[u8]) -> R {
                         return Err(crate::why::inval());
                     }
                     s.user_timeout = v as u32;
+                    ext_give_up(&s);
                 }
                 25 => s.notsent_lowat = v as u32,
                 _ => return Err(-ENOPROTOOPT),
@@ -8464,6 +8472,7 @@ fn ext_connect(u: &InetRef) -> Result<(), i64> {
     {
         let mut s = u.borrow_mut();
         s.ext = Some(h);
+        ext_give_up(&s);
         if !s.v6 && (s.saddr == 0 || s.saddr >> 24 == 127) {
             let src = net::src4(daddr);
             s.saddr = src;
@@ -8472,6 +8481,15 @@ fn ext_connect(u: &InetRef) -> Result<(), i64> {
     }
     net::poll();
     Ok(())
+}
+
+/// 相手が答えないとき、いつあきらめるか (Linux の tcp_write_timeout) を smoltcp に: SYN は TCP_SYNCNT、つながったあとは
+/// tcp_retries2 (どちらも TCP_USER_TIMEOUT があればその時間)
+fn ext_give_up(s: &Inet) {
+    let Some(h) = s.ext.filter(|_| s.tcp) else { return };
+    let syn_retries = if s.syncnt != 0 { s.syncnt } else { SYN_RETRIES } as u8;
+    let user_timeout = (s.user_timeout != 0).then(|| smoltcp::time::Duration::from_millis(s.user_timeout as u64));
+    tcp_sock(h).set_give_up(Some(tcp::AiosGiveUp { syn_retries, retries: TCP_RETRIES2, user_timeout }));
 }
 
 /// smoltcp が決めたこちらのアドレスを (IPv4 なら v4 の欄、IPv6 なら v6 の欄)
@@ -8506,9 +8524,9 @@ fn ext_sync(u: &InetRef) {
         match (st, ts) {
             (St::SynSent, tcp::State::SynSent | tcp::State::SynReceived) => false,
             (St::SynSent, tcp::State::Closed) => {
-                // RST (ICMP のエラーで止めたものは、そのエラーのまま)
+                // RST か、答えのないもの (ICMP のエラーで止めたものは、そのエラーのまま)
                 if s.err == 0 {
-                    s.err = -ECONNREFUSED;
+                    s.err = if t.ended() == Some(tcp::AiosEnd::TimedOut) { -ETIMEDOUT } else { -ECONNREFUSED };
                 }
                 unhash(&mut s);
                 s.state = St::Close;
@@ -8525,6 +8543,20 @@ fn ext_sync(u: &InetRef) {
                 if let Some(ep) = t.local_endpoint() {
                     set_local(&mut s, ep.addr);
                 }
+                true
+            }
+            // 相手が答えなくなった (tcp_write_err) か、RST が届いた (tcp_reset)
+            (St::Established | St::FinWait1 | St::FinWait2 | St::CloseWait | St::Closing | St::LastAck, tcp::State::Closed) if t.ended().is_some() => {
+                // FIN のあと (CLOSE_WAIT) なら EPIPE で、読むほうは 0 のまま
+                s.done |= t.aios_info().fin_received;
+                s.err = match t.ended() {
+                    Some(tcp::AiosEnd::TimedOut) => -ETIMEDOUT,
+                    _ if s.done => -EPIPE,
+                    _ => -ECONNRESET,
+                };
+                unhash(&mut s);
+                s.state = St::Close;
+                s.shutdown = BOTH;
                 true
             }
             (St::Established | St::FinWait1 | St::FinWait2 | St::CloseWait, _) if !t.may_recv() && s.shutdown & RCV == 0 => {
@@ -8552,6 +8584,7 @@ fn ext_sync(u: &InetRef) {
 fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv, i64> {
     let nb = nonblock || flags & MSG_DONTWAIT != 0;
     let peek = flags & MSG_PEEK != 0;
+    let mut end = None;
     loop {
         ext_sync(u);
         let Some(h) = u.borrow().ext else { return Err(-ENOTCONN) };
@@ -8575,18 +8608,22 @@ fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
             drop(s);
             return Ok(r);
         }
-        if !t.may_recv() {
+        // Linux の tcp_recvmsg_locked の順: FIN が届いていれば 0、エラー、それから shutdown
+        if u.borrow().done && !t.may_recv() {
             return Ok(Recv::new());
         }
         let e = take_err(u);
         if e != 0 {
             return Err(e);
         }
+        if !t.may_recv() {
+            return Ok(Recv::new());
+        }
         if nb {
             return Err(-EAGAIN);
         }
         let timeo = u.borrow().rcvtimeo;
-        wait(net::chan(), timeo, 0)?;
+        wait(net::chan(), timeo, 0, &mut end)?;
     }
 }
 
@@ -8595,6 +8632,7 @@ fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv,
 fn ext_send(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool, txf: u32) -> R {
     let mut done = 0;
     let mut marked = false;
+    let mut end = None;
     let r = loop {
         if done >= len {
             break Ok(done as i64);
@@ -8627,7 +8665,7 @@ fn ext_send(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool, txf: u32) 
             break if done > 0 { Ok(done as i64) } else { Err(-EAGAIN) };
         }
         let timeo = u.borrow().sndtimeo;
-        if let Err(e) = wait(net::chan(), timeo, 0) {
+        if let Err(e) = wait(net::chan(), timeo, 0, &mut end) {
             break if done > 0 { Ok(done as i64) } else { Err(e) };
         }
     };
@@ -9100,6 +9138,8 @@ fn ext_child(u: &InetRef, h: SocketHandle) {
             x.sndbuf = 87040;
             x.nodelay = l.nodelay;
             x.keepalive = l.keepalive;
+            x.user_timeout = l.user_timeout;
+            ext_give_up(&x);
             x.family = l.family;
             x.v6only = l.v6only;
             if let Some(ep) = remote {

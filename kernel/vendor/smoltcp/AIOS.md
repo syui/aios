@@ -81,6 +81,13 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
   途中までの ACK なら次の穴も送り (`recovering`)、送りなおしのこだまの重複 ACK は新しい落ちとは見ない (`recover`)。相手の窓が 0 の
   ままなら、あいたかを聞く (`window_probe`: Linux の tcp_send_probe0。もとは窓があいた知らせが落ちると止まった)。この
   ファイルのテスト (cargo test には dev-dependencies を足す) と test/x86-net.py
+- TCP の再送をあきらめる (`src/socket/tcp.rs` の `AiosGiveUp`、`set_give_up`、`gives_up`、`answer_wait`、`AiosEnd`、`ended`、
+  `src/iface/interface/mod.rs` の `take_tcp_gave_up`): 足したもの。もとは相手が黙ると、いつまでも送りなおした (set_timeout は
+  最後に何か届いてからの時間で、終わるときに RST を送る)。Linux の tcp_write_timeout と同じ数えかた: 時間切れの数 (`timeouts`) は
+  新しいところに ACK が来ると 0 に。SYN は TCP_SYNCNT に 4 を足した回数か、それにかかるはずの時間で、はじめの 4 回は待ちを
+  倍にしない (tcp_syn_linear_timeouts: 1、2、3、4、5、7、11 … 秒に送る)。つながったあとは tcp_retries2 の回数ぶんの時間。
+  TCP_USER_TIMEOUT があればその時間で、待ちもそこで切る。あきらめたら何も送らずに CLOSED (tcp_write_err)。`ended` は、RST で
+  終わったか、あきらめたか。aios の inet.rs の `ext_give_up` と `ext_sync`、net.rs の `orphan`。test/tcpdead.py
 - UDP のソケットの hop limit 0 (`src/socket/udp.rs` の `set_hop_limit`): panic しない。Linux は口が自分に折りかえさない
   組あてを TTL / hop limit 0 のまま外に出す (ip_mc_output と ip6_finish_output2)。aios の inet.rs は組あてにだけ使う。
   test/lomc.c

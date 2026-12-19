@@ -231,6 +231,30 @@ static void rcvtimeo(void) {
     close(sv[1]);
 }
 
+// SO_RCVTIMEO は待ちぜんぶの長さ: MSG_WAITALL で 100 ms ごとに 1 バイトずつ届いても、0.5 秒で、届いたぶんだけを返す
+static void rcvtimeo_trickle(void) {
+    int sv[2];
+    check("tcp pair", tcppair(sv), 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(sv[0]);
+        for (int i = 0; i < 20; i++) {
+            usleep(100000);
+            if (send(sv[1], "x", 1, MSG_NOSIGNAL) != 1) _exit(0);
+        }
+        _exit(0);
+    }
+    close(sv[1]);
+    struct timeval tv = {0, 500000};
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    char b[20];
+    long t = now_ms(), n = recv(sv[0], b, sizeof b, MSG_WAITALL), dt = now_ms() - t;
+    check("trickle: some bytes", n >= 1 && n < 15, 1);
+    check("trickle: after about 500 ms", dt >= 490 && dt < 1500, 1);
+    close(sv[0]);
+    waitpid(pid, NULL, 0);
+}
+
 // listen(l, 0) の行列には 1 つ入る。2 つめの SYN は落とされ (Linux に syncookies がなければ)、1 秒後のやりなおしで、
 // accept で空いた行列に入る
 static void backlog_full(void) {
@@ -500,6 +524,7 @@ int main(void) {
     big_stream();
     wake_poll();
     rcvtimeo();
+    rcvtimeo_trickle();
     backlog_full();
     refused_and_reset();
     sigpipe();

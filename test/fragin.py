@@ -403,19 +403,29 @@ def pack(root, linux):
     return ["-drive", "if=none,id=d,format=raw,snapshot=on,file=" + img, "-device", "virtio-blk-pci,drive=d"], "root=/dev/vda rw"
 
 
-def run(elf, disk, args, log, rules):
-    """1 回動かして {場合: 答え} と、終わりの数"""
+def free():
     t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     t.bind(("127.0.0.1", 0))
     to = t.getsockname()
     t.close()
-    w = Wire(to)
+    return to
+
+
+def boot(elf, disk, args, log, to, port):
+    """QEMU: 中から出たフレームは port に、to に送ったものが中へ (test/tcpdead.py も)"""
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     open(log, "w").close()
-    q = subprocess.Popen(["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "2", "-m", "1G", "-display", "none", "-serial", "file:" + log, "-no-reboot",
-                          "-kernel", elf, "-append", "console=ttyS0 panic=1 %s%s" % (args, " fragin-nft=" + rules if rules else ""),
-                          "-netdev", "dgram,id=n,local.type=inet,local.host=127.0.0.1,local.port=%d,remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (to[1], w.port),
-                          "-device", "virtio-net-pci,netdev=n,mac=" + ":".join("%02x" % b for b in GMAC)] + disk, stdin=subprocess.DEVNULL)
+    return subprocess.Popen(["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "2", "-m", "1G", "-display", "none", "-serial", "file:" + log, "-no-reboot",
+                             "-kernel", elf, "-append", "console=ttyS0 panic=1 " + args,
+                             "-netdev", "dgram,id=n,local.type=inet,local.host=127.0.0.1,local.port=%d,remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (to[1], port),
+                             "-device", "virtio-net-pci,netdev=n,mac=" + ":".join("%02x" % b for b in GMAC)] + disk, stdin=subprocess.DEVNULL)
+
+
+def run(elf, disk, args, log, rules):
+    """1 回動かして {場合: 答え} と、終わりの数"""
+    to = free()
+    w = Wire(to)
+    q = boot(elf, disk, args + (" fragin-nft=" + rules if rules else ""), log, to, w.port)
     text = lambda: open(log, errors="replace").read()
     try:
         end = time.time() + 120

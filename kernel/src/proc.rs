@@ -2709,6 +2709,12 @@ pub fn recv_deadline(d: u64) -> u64 {
     }
 }
 
+/// 条件がそろうまで何度も眠るものの期限 (recv_deadline と同じ): timeo (ns。0 は無し) は、はじめに眠るときに 1 度だけ数えはじめ、
+/// end に覚える (Linux の timeo も、起こされるたびに残りがへる。起こされるたびに数えなおすと、にぎやかな口では終わらない)
+pub fn wait_end(timeo: u64, end: &mut Option<u64>) -> u64 {
+    recv_deadline(*end.get_or_insert_with(|| if timeo == 0 { 0 } else { timeout_ticks(timeo) }))
+}
+
 /// chan で眠っている Proc を起こし、起こした数を返す
 pub fn wakeup(chan: usize) -> usize {
     let _p = crate::debug::span("proc:wakeup");

@@ -22,6 +22,16 @@ tick ごとに足す)。つながりかけとつながったものは backlog + 
 ためる相手にむだに送りなおさないこと、落ちた 1 つだけを送りなおすこと、200 ms はなれた相手から (落ちるものがあっても) 速く
 落とせること (12 MiB が 2.7 秒。64 KiB の箱のままだと 50 秒)。
 
+外の相手が答えなくなったら、Linux と同じころにあきらめる: connect は SYN を 1、2、3、4、5、7、11、19、35、67 秒に送りなおして
+131 秒で ETIMEDOUT (TCP_SYNCNT、TCP_USER_TIMEOUT があればそのとおりに)、つながったあとは tcp_retries2 (924.6 秒)、close した
+あとの残りは 8 回ぶん (102 秒。TCP_USER_TIMEOUT があればその時間)。FIN_WAIT2 で相手の FIN を待つのは 60 秒。RST が届いたら ECONNRESET (FIN のあとなら EPIPE)。
+つなぐ途中で close したら、RST は送らない。SO_RCVTIMEO と SO_SNDTIMEO は、途中で何度起こされても、待ちぜんぶの長さ。
+
+たしかめ: `python3 test/tcpdead.py BUSYBOX` は、SYN を捨てる相手、途中で黙る相手、RST を返す相手になり、中で見える errno と poll、
+外に出たセグメントの時刻を Linux 7.3.9 の答えとくらべる (28 個、3 分。`--linux VMLINUZ MODULES` で本物の Linux に同じことをする)。
+
+まだ: keepalive の答えがないとき、窓が 0 のまま答えない相手は、いつまでも待つ。
+
 外から断片で来た IPv4 と IPv6 (MTU より大きい UDP や ping) は `kernel/src/defrag.rs` が組みたてる (Linux の ip_fragment.c、
 inet_fragment.c、reassembly.c)。30 秒 (IPv6 は 60 秒) でそろわなければ捨てて ICMP の時間切れを返し、少しでも重なるものが来た組は
 捨て、持つのは IPv4 と IPv6 のそれぞれで 4 MiB まで。数は /proc/net/snmp の Reasm* と、/proc/net/sockstat と sockstat6 の FRAG。

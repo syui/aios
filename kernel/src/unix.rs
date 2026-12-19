@@ -798,8 +798,8 @@ pub fn listen(u: &UnixRef, backlog: u32) -> R {
 }
 
 /// 眠る (SO_RCVTIMEO / SO_SNDTIMEO か、recvmmsg の締め切りがあればそこまで: 時間切れは EAGAIN)
-fn wait(chan: usize, timeo: u64) -> Result<(), i64> {
-    let deadline = proc::recv_deadline(if timeo == 0 { 0 } else { proc::timeout_ticks(timeo) });
+fn wait(chan: usize, timeo: u64, end: &mut Option<u64>) -> Result<(), i64> {
+    let deadline = proc::wait_end(timeo, end);
     if deadline == 0 {
         return proc::sleep(chan);
     }
@@ -817,6 +817,7 @@ pub fn connect(f: &FileRef, u: &UnixRef, a: &[u8]) -> R {
         autobind(u)?;
     }
     let net = u.borrow().net;
+    let mut end = None;
     loop {
         let other = find_other(a, typ, net)?;
         {
@@ -834,7 +835,7 @@ pub fn connect(f: &FileRef, u: &UnixRef, a: &[u8]) -> R {
                 return Err(-EAGAIN);
             }
             let timeo = u.borrow().sndtimeo;
-            wait(key(&other), timeo)?;
+            wait(key(&other), timeo, &mut end)?;
             continue;
         }
         match u.borrow().state {
@@ -952,6 +953,7 @@ fn disconnected(u: &UnixRef, old: &UnixRef) {
 /// 待たないなら EAGAIN、読むのをやめていれば EINVAL)
 pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
     let nonblock = f.borrow().flags & file::O_NONBLOCK != 0;
+    let mut end = None;
     loop {
         {
             let mut s = u.borrow_mut();
@@ -984,7 +986,7 @@ pub fn accept(f: &FileRef, u: &UnixRef) -> Result<UnixRef, i64> {
             }
         }
         let timeo = u.borrow().rcvtimeo;
-        wait(key(u), timeo)?;
+        wait(key(u), timeo, &mut end)?;
     }
 }
 
@@ -1128,6 +1130,7 @@ impl Iter<'_> {
 
 /// 送るのに、入れ物 (wmem < sndbuf) があくまで待つ (Linux の sock_alloc_send_pskb)。自分のエラー、SEND の shutdown が先
 fn wait_wmem(u: &UnixRef, nonblock: bool) -> Result<(), i64> {
+    let mut end = None;
     loop {
         let timeo = {
             let mut s = u.borrow_mut();
@@ -1151,7 +1154,7 @@ fn wait_wmem(u: &UnixRef, nonblock: bool) -> Result<(), i64> {
             s.sleepers += 1;
             s.sndtimeo
         };
-        let r = wait(key(u), timeo);
+        let r = wait(key(u), timeo, &mut end);
         u.borrow_mut().sleepers -= 1;
         r?;
     }
@@ -1330,6 +1333,7 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
         return Ok(len as i64);
     }
     let cred = add_creds(cred, u, &other);
+    let mut end = None;
     loop {
         // Linux の unix_may_send: 相手がほかにつないでいれば EPERM
         if other.borrow().peer.as_ref().is_some_and(|p| !Arc::ptr_eq(p, u)) {
@@ -1382,7 +1386,7 @@ fn dgram_send(u: &UnixRef, it: &mut Iter, len: usize, to: Option<&[u8]>, scm: Sc
                 return Err(-EAGAIN);
             }
             let timeo = u.borrow().sndtimeo;
-            wait(key(&other), timeo)?;
+            wait(key(&other), timeo, &mut end)?;
             continue;
         }
         break;
@@ -1525,6 +1529,7 @@ fn dgram_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Rec
         return Err(-EOPNOTSUPP);
     }
     let peek = flags & MSG_PEEK != 0;
+    let mut end = None;
     loop {
         let mut s = u.borrow_mut();
         if s.err != 0 {
@@ -1565,7 +1570,7 @@ fn dgram_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Rec
             }
             let timeo = s.rcvtimeo;
             drop(s);
-            wait(key(u), timeo)?;
+            wait(key(u), timeo, &mut end)?;
             continue;
         };
         let passcred = may_passcred(&s);
@@ -1709,6 +1714,7 @@ fn stream_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Re
     // SO_PASSCRED (か SO_PASSPIDFD) なら、はじめのメッセージの資格情報を見せ、ちがう人のものはつなげない
     let mut creds: Option<Option<Cred>> = None;
     let mut dropped = Freed::default();
+    let mut end = None;
     'redo: loop {
         let mut skip = if peek { u.borrow().peek_off.max(0) as usize } else { 0 };
         loop {
@@ -1743,7 +1749,7 @@ fn stream_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Re
                     s.sleepers += 1;
                     drop(s);
                     free(dropped.take());
-                    let r = wait(key(u), timeo);
+                    let r = wait(key(u), timeo, &mut end);
                     u.borrow_mut().sleepers -= 1;
                     if let Err(e) = r {
                         err = -e;
