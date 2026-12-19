@@ -51,7 +51,7 @@ cat >> $ROOTFS/etc/pacman.conf <<'EOF'
 
 [aios]
 SigLevel = Required DatabaseOptional
-Server = https://git.syui.ai/ai/repo/raw/branch/main/$arch
+Server = https://git.syui.ai/ai/repo/raw/branch/main/$arch/linux
 EOF
 
 cp cfg/aios.gpg $ROOTFS/aios.gpg

@@ -32,7 +32,7 @@ git clone --depth 1 -b linux https://git.syui.ai/ai/os.git
 typeset -A PKG_REPOS
 PKG_REPOS=(ailog log aigpt gpt aishell shell aifont font)
 
-mkdir -p "$REPO_DIR/x86_64"
+mkdir -p "$REPO_DIR/x86_64/linux"
 
 built_pkgs=()
 failed_pkgs=()
@@ -40,7 +40,7 @@ failed_pkgs=()
 for pkg in ailog aigpt aishell aifont; do
   repo_name="${PKG_REPOS[$pkg]}"
   remote_hash=$(git ls-remote --heads "https://git.syui.ai/ai/${repo_name}.git" main | cut -c1-7)
-  existing=$(ls "$REPO_DIR/x86_64/${pkg}"-*.pkg.tar.zst 2>/dev/null | head -1)
+  existing=$(ls "$REPO_DIR/x86_64/linux/${pkg}"-*.pkg.tar.zst 2>/dev/null | head -1)
 
   if [ -n "$existing" ] && echo "$existing" | grep -q "\.g${remote_hash}-"; then
     echo "=== $pkg unchanged (${remote_hash}), skipping ==="
@@ -55,12 +55,12 @@ for pkg in ailog aigpt aishell aifont; do
     continue
   fi
 
-  rm -f "$REPO_DIR/x86_64/${pkg}"-*.pkg.tar.zst
-  rm -f "$REPO_DIR/x86_64/${pkg}"-*.pkg.tar.zst.sig
-  rm -f "$REPO_DIR/x86_64/${pkg}-debug"-*.pkg.tar.zst
-  rm -f "$REPO_DIR/x86_64/${pkg}-debug"-*.pkg.tar.zst.sig
-  cp "$WORK"/"$pkg"/*.pkg.tar.zst "$REPO_DIR/x86_64/"
-  cp "$WORK"/"$pkg"/*.pkg.tar.zst.sig "$REPO_DIR/x86_64/" 2>/dev/null || true
+  rm -f "$REPO_DIR/x86_64/linux/${pkg}"-*.pkg.tar.zst
+  rm -f "$REPO_DIR/x86_64/linux/${pkg}"-*.pkg.tar.zst.sig
+  rm -f "$REPO_DIR/x86_64/linux/${pkg}-debug"-*.pkg.tar.zst
+  rm -f "$REPO_DIR/x86_64/linux/${pkg}-debug"-*.pkg.tar.zst.sig
+  cp "$WORK"/"$pkg"/*.pkg.tar.zst "$REPO_DIR/x86_64/linux/"
+  cp "$WORK"/"$pkg"/*.pkg.tar.zst.sig "$REPO_DIR/x86_64/linux/" 2>/dev/null || true
   built_pkgs+=("$pkg")
   rm -rf "$WORK/$pkg"
 done
@@ -171,9 +171,9 @@ function repo-kernel-transfer() {
   fi
 
   for f in "${new_files[@]}"; do
-    scp "$f" "$HOST":~/ai/repo/x86_64/$(basename "$f").new
+    scp "$f" "$HOST":~/ai/repo/x86_64/linux/$(basename "$f").new
   done
-  ssh "$HOST" "cd ~/ai/repo/x86_64 && setopt nonomatch 2>/dev/null; rm -f linux-aios-*.pkg.tar.zst linux-aios-*.pkg.tar.zst.sig; for f in *.new; do mv -- \"\$f\" \"\${f%.new}\"; done"
+  ssh "$HOST" "cd ~/ai/repo/x86_64/linux && setopt nonomatch 2>/dev/null; rm -f linux-aios-*.pkg.tar.zst linux-aios-*.pkg.tar.zst.sig; for f in *.new; do mv -- \"\$f\" \"\${f%.new}\"; done"
 
   rm -rf "$tmpdir"
   ssh "$HOST_KERNEL" "rm -rf ~/aios-kernel"
@@ -188,7 +188,7 @@ GPG_KEY="$1"
 REPO_NAME="aios"
 REPO_DIR="${HOME}/ai/repo"
 
-cd "$REPO_DIR/x86_64"
+cd "$REPO_DIR/x86_64/linux"
 
 for pkg in *.pkg.tar.zst; do
   [ -f "$pkg" ] || continue
