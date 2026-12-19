@@ -8,6 +8,8 @@
 #   aish      plugins はパッケージごとの、入れるプラグイン (base は PKGBUILD の install の並び、aish-* は _plugins)
 #   kernel    parts は部品の地図の場所 (kernel/kernel.json)。driver (種類ごとに、どこで確かめたか) と quirk はそこから
 #             (test/kernel-json.py が見る)。ほかのキーは置かない
+#   ailang    part は ai/lang の kernel/ で書いているカーネルの部品 (kernel.json の名前) と、どこまで来たか: draft (書いただけ)、
+#             built (動いて、Rust のものと答えが同じ)、proved (契約を証明した)、used (aikernel に入っている)
 #   ほか      上の段のキーは決まったものだけ (課題は doc/todo.json に、のぞむ設定は OS の中の /etc/aios.json に)
 # kernel と pkg は aish-pkg sync が本物から作る (pkg_check、pkg_edit、pkg_build のときにも)。終わりの番号はくいちがいの数
 import json
@@ -27,13 +29,20 @@ def err(msg):
 with open(os.path.join(top, ".aios.json"), encoding="utf-8") as f:
     aios = json.load(f)
 
-KEYS = ["branch", "arch", "updated", "repo", "toolchain", "graphics", "aish", "kernel", "pkg"]
+KEYS = ["branch", "arch", "updated", "repo", "toolchain", "graphics", "aish", "kernel", "ailang", "pkg"]
 for k in aios:
     if k not in KEYS:
         err("unknown top-level key %r (put todos in doc/todo.json, settings in /etc/aios.json)" % k)
 for k in aios.get("kernel", {}):
     if k not in ("parts", "driver", "quirk"):
         err("unknown kernel key %r (kernel.json has the parts; todos go to doc/todo.json)" % k)
+with open(os.path.join(top, "kernel", "kernel.json"), encoding="utf-8") as f:
+    parts = {e["name"] for e in json.load(f)}
+for k, v in aios.get("ailang", {}).get("part", {}).items():
+    if k not in parts:
+        err("ailang.part.%s is not a part in kernel/kernel.json" % k)
+    if v not in ("draft", "built", "proved", "used"):
+        err("ailang.part.%s is %r (want draft, built, proved or used)" % (k, v))
 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(aios.get("updated", ""))):
     err("updated %r is not YYYY-MM-DD" % aios.get("updated"))
 
@@ -42,6 +51,8 @@ with open(os.path.join(top, "pkg", "rust", "base", "PKGBUILD"), encoding="utf-8"
     arches = re.findall(r"[\w]+", re.search(r"^arch=\(([^)]*)\)", f.read(), re.M).group(1))
 if aios.get("arch") != arches:
     err("arch is %r, but pkg/rust/base has %r" % (aios.get("arch"), arches))
+if not set(aios.get("ailang", {}).get("arch", [])) <= set(arches):
+    err("ailang.arch %r is not in arch %r" % (aios["ailang"]["arch"], arches))
 
 KINDS = ["rust", "c", "desktop"]
 

@@ -6,13 +6,11 @@
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
     "desktop": { "lang": "Rust",  "prefix": "/usr" },
-
     "npm":     { "lang": "JS/TS",  "prefix": "/usr/local", "via": "npm install -g / pnpm add -g" },
     "uv":      { "lang": "Python", "prefix": "~/.local",   "via": "uv python install / uv tool install" }
   },
 
   "toolchain": {
-    "arch":  ["aarch64", "x86_64"],
     "rust":  { "via": "ap -S cargo base-devel", "target": "$arch-unknown-linux-musl",
                "aarch64": "dynamic with cc (zig), like Alpine. static: RUSTFLAGS=\"-C target-feature=+crt-static\"",
                "x86_64":  "static with cc (zig). in /opt/rust" },
@@ -53,6 +51,22 @@
       "usb": { "ehci": "real", "usbstor": "real", "xhci": "real" }
     },
     "quirk": ["tty-root-fdlink", "sound-min-period", "qemu-uart-burst"]
+  },
+
+  "ailang": {
+    "what":    "aios's own language: write a part of the OS, and prove that it does what it says",
+    "repo":    "ai/lang",
+    "fork":    "anthropics/rattle 3237c1496 (Apache-2.0)",
+    "code":    "Rattle (.rt): like Rust, with contracts",
+    "proof":   "AnTT (.antt): the proofs of the contracts",
+    "arch":    ["x86_64"],
+    "output":  "Linux programs only. not yet code that links into aikernel",
+    "part":    { "tlsf": "draft" },
+    "step": {
+      "now":   "one very small part of aikernel (tlsf: from a size to its class), to see if it fits",
+      "next":  "what Rattle lacks (FFI, low level), only when a part needs it",
+      "final": "aikernel, and AnTT itself, in ailang"
+    }
   },
 
   "pkg": {
