@@ -13,8 +13,9 @@
 
   "toolchain": {
     "arch":  ["aarch64", "x86_64"],
-    "rust":  { "arch": ["aarch64"], "via": "ap -S cargo base-devel", "target": "aarch64-unknown-linux-musl",
-               "link": "dynamic with cc (zig), like Alpine. static: RUSTFLAGS=\"-C target-feature=+crt-static\"" },
+    "rust":  { "via": "ap -S cargo base-devel", "target": "$arch-unknown-linux-musl",
+               "aarch64": "dynamic with cc (zig), like Alpine. static: RUSTFLAGS=\"-C target-feature=+crt-static\"",
+               "x86_64":  "static with cc (zig). in /opt/rust" },
     "c":     { "via": "ap -S base-devel", "cc": "zig cc (static by default, cc -dynamic for dynamic)",
                "x86_64": "static only (no musl package; shared libraries come from Arch, glibc)" }
   },
@@ -206,12 +207,12 @@
     },
     "only": {
       "aarch64": [
-        "alsa-lib", "alsa-utils", "atk", "blender", "brotli", "cairo", "cargo", "expat", "firefox", "fmt",
-        "fontconfig", "freetype2", "fribidi", "gcc-libs", "gdk-pixbuf2", "glib2", "gtk3", "harfbuzz", "imath",
-        "libdeflate", "libdrm", "libepoxy", "libffi", "libjpeg-turbo", "libpng", "libtiff", "libunwind", "llama.cpp",
-        "llvm", "mesa", "minizip-ng", "musl", "nodejs", "onetbb", "opencolorio", "openexr", "openimageio", "openjph",
-        "opensubdiv", "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader",
-        "vulkan-tools", "wayland", "yaml-cpp"
+        "alsa-lib", "alsa-utils", "atk", "blender", "brotli", "cairo", "expat", "firefox", "fmt", "fontconfig",
+        "freetype2", "fribidi", "gcc-libs", "gdk-pixbuf2", "glib2", "gtk3", "harfbuzz", "imath", "libdeflate",
+        "libdrm", "libepoxy", "libffi", "libjpeg-turbo", "libpng", "libtiff", "llama.cpp", "llvm", "mesa",
+        "minizip-ng", "musl", "nodejs", "onetbb", "opencolorio", "openexr", "openimageio", "openjph", "opensubdiv",
+        "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools",
+        "wayland", "yaml-cpp"
       ],
       "x86_64": ["aivideo", "cef-shim", "nvidia"]
     }

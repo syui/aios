@@ -4,14 +4,17 @@
 #   見ないので、版なしで足りる。__clear_cache (libgcc_s にあるもの。V8 が使う) と __gcc_personality_v0 も入れる。
 #   libgcc_s と同じく、コンパイラの助けの関数 (LLVM compiler-rt の builtins: 128 ビットの浮動小数点
 #   __divtf3 など。rust-lld が使う) と、crtbegin が呼ぶ __register_frame_info / __deregister_frame_info も入れる
+#   x86_64 では、/usr/lib の共有ライブラリは glibc のもの (Arch) なので、musl のローダーが探すところを
+#   /etc/ld-musl-x86_64.path で /opt/c/lib だけにする (musl のローダーは Arch の musl。rustc が使う)。libgcc は名のらない
 pkgname=libunwind
 pkgver=0.16.0
-pkgrel=5
+pkgrel=6
 pkgdesc='LLVM libunwind and compiler-rt builtins as libgcc_s.so.1, built with Zig (for aios)'
-arch=('aarch64')
+arch=('aarch64' 'x86_64')
 url='https://github.com/llvm/llvm-project/tree/main/libunwind'
 license=('Apache-2.0 WITH LLVM-exception')
 provides=('libgcc')
+[ "$CARCH" != x86_64 ] || { depends=('musl'); provides=(); }
 _llvm=20.1.8
 source=("https://github.com/llvm/llvm-project/releases/download/llvmorg-$_llvm/compiler-rt-$_llvm.src.tar.xz")
 sha256sums=('15277402f6fd63397c0917a5c7171cda82d16d226094b828c1ed0f58f73b9c69')
@@ -25,12 +28,18 @@ build() {
   . "$startdir/../zig.sh"
   zig_env
   local src
-  src=$(dirname "$(command -v zig)")/lib/libunwind
+  # Zig の lib (PATH の zig は zig.sh の包みなので、そのとなりにはない)
+  src=$(zig env | sed -n 's/^ *\.*"*lib_dir"* *[=:] *"\(.*\)".*/\1/p')/libunwind
+  [ -f "$src/src/libunwind.cpp" ] || { echo "libunwind: no source in $src" >&2; return 1; }
   mkdir -p "$srcdir/b"
   cd "$srcdir/b"
-  # __clear_cache: 書いた命令をデータのキャッシュから追い出し、命令のキャッシュを捨てる (compiler-rt の aarch64 と同じ)
+  # __clear_cache: 書いた命令をデータのキャッシュから追い出し、命令のキャッシュを捨てる (compiler-rt の aarch64 と同じ)。
+  # x86_64 では CPU がそろえるので、することがない
   cat > clear_cache.c <<'EOF'
 #include <stdint.h>
+#ifdef __x86_64__
+void __clear_cache(void *start, void *end) { (void)start; (void)end; }
+#else
 void __clear_cache(void *start, void *end) {
   uint64_t ctr;
   __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -43,6 +52,7 @@ void __clear_cache(void *start, void *end) {
     for (uintptr_t a = b & ~(iline - 1); a < e; a += iline) __asm__ volatile("ic ivau, %0" ::"r"(a) : "memory");
   __asm__ volatile("dsb ish\n\tisb" ::: "memory");
 }
+#endif
 /* gcc の crtbegin (frame_dummy) が呼ぶもの。glibc 用に作られたもの (rust-lld など) は libgcc_s に
    あるものとして呼ぶ。libunwind は .eh_frame_hdr から探すので、登録はしなくてよい */
 void __register_frame_info(const void *begin, void *ob) { (void)begin; (void)ob; }
@@ -59,7 +69,7 @@ EOF
     objs="$objs $o"
   done
   $CC -O2 -fPIC -c clear_cache.c -o clear_cache.o
-  # compiler-rt の builtins (aarch64 で使えるもの。ほかの OS や CPU のもの、ここで作っているものは外す)
+  # compiler-rt の builtins (この CPU で使えるもの。ほかの OS や CPU のもの、ここで作っているものは外す)
   local rt=$srcdir/compiler-rt-$_llvm.src/lib/builtins n=0
   mkdir -p rt
   for f in "$rt"/*.c; do
@@ -80,4 +90,9 @@ EOF
 package() {
   install -Dm755 "$srcdir/b/libgcc_s.so.1" "$pkgdir/opt/c/lib/libgcc_s.so.1"
   ln -s libgcc_s.so.1 "$pkgdir/opt/c/lib/libgcc_s.so"
+  if [ "$CARCH" = x86_64 ]; then
+    install -d "$pkgdir/etc"
+    echo /opt/c/lib > "$pkgdir/etc/ld-musl-x86_64.path"
+    chmod 644 "$pkgdir/etc/ld-musl-x86_64.path"
+  fi
 }

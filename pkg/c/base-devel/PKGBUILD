@@ -6,7 +6,7 @@
 # 作ったものは /opt/c に入れる (./configure --prefix=/opt/c)。/etc/profile が /opt/c/bin を PATH に足す
 pkgname=base-devel
 pkgver=0.0.1
-pkgrel=10
+pkgrel=11
 pkgdesc='Tools to build C on aios (zig as cc, c++, ar, ranlib; make, patch)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
@@ -30,9 +30,12 @@ rustc= static=
 # --target= は外す (cc crate などが Rust の名前 $CARCH-unknown-linux-musl で渡すが、zig は知らない。
 # 下で -target $CARCH-linux-musl を渡す)。rustc がリンカとして渡す --fix-cortex-a53-843419 も zig は知らない。
 # node-gyp が共有ライブラリ (.node) に渡す --exclude-libs (静的なアーカイブの記号を外に見せない印) も zig は知らない
+# rustc が静的につなぐときに渡す、自分の crt (rustlib/*/self-contained/*.o) も外す: zig はいつも自分の crt1.o を
+# 入れるので、_start が 2 つになる
 for a in "\$@"; do
   shift
   case "\$a" in
+    */self-contained/*crt*.o) continue ;;
     --target=*|-Wl,--fix-cortex-a53-843419|-Wl,--exclude-libs,*|-Wl,--exclude-libs=*) continue ;;
     -dynamic|-shared) link= ;;
     -nodefaultlibs) rustc=1 ;;

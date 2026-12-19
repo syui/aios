@@ -3,7 +3,10 @@
 # libwayland-client や libvulkan を dlopen で読む crate は、静的なバイナリでは動かない。
 # 静的にしたいときは RUSTFLAGS="-C target-feature=+crt-static" (cc がそのときは -static でリンクする)。
 # cc がなければ rustc に入っている rust-lld で静的リンク
-if [ -x /opt/c/bin/cc ]; then
+# x86_64 では静的リンクが既定 (共有ライブラリは glibc のもので、musl のプログラムからは読めない)。cc があれば、決めることはない
+if [ "$(uname -m)" = x86_64 ]; then
+  [ -x /opt/c/bin/cc ] || export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+elif [ -x /opt/c/bin/cc ]; then
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=/opt/c/bin/cc
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=-crt-static"
 else

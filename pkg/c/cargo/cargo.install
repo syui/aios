@@ -1,19 +1,41 @@
-# ap が動かす (pacman と同じ形)。Rust の公式のビルドを取ってきて /usr に入れる
-_v=1.99.1
-_t=aarch64-unknown-linux-musl
+# ap が動かす (pacman と同じ形)。Rust の公式のビルドを取ってきて $_p に入れる。
+# 版 (_v) と sha256 は update.sh が書きかえる (PKGBUILD の pkgver と同じ版でなければ、パッケージを作れない)。
+# x86_64 では /opt/rust に: /usr/lib には glibc の共有ライブラリ (Arch のもの) があり、rustc は自分のとなりの lib を探す
+_v=1.100.1
+_m=$(uname -m)
+_t=$_m-unknown-linux-musl
 # 名前:sha256 (static.rust-lang.org/dist/NAME.tar.gz.sha256 と同じ)
-_parts="rustc-$_v-$_t:2f2e614d586b711913a39e7423d1cc2b58ff136da5e5c2de5eeda1b14864eeca
-cargo-$_v-$_t:cd14d5ddfe977c769f0446efb825133e76b611f3af2d2f8ee084ebff5ad4f314
-rust-std-$_v-$_t:5202b22bf78e62f95304f6dfafd7e3e10ac839fb808e01cd12d66bbb99e7c1b8
-rust-std-$_v-aarch64-unknown-none-softfloat:dd08b0cb4a03f3a89b183c8210c524e61fa8d66eaecae0fe8188428dc622f731
-rust-std-$_v-aarch64-unknown-uefi:a4a8de018951569dcde8e59e19c056084c6b735ed733965ab49967ef02149668"
-_list=/usr/lib/rustlib/aios-cargo.files
+case $_m in
+x86_64)
+  _p=/opt/rust
+  _parts="rustc-$_v-$_t:ef9c300e966179fbac17b2c7abdf5c2be433644b2a497816000e75111fb2e23f
+cargo-$_v-$_t:0320e91af5fcbd5e91bdb0dbc9ae870ba51d06829ed38376667a69444f14443b
+rustfmt-$_v-$_t:b133ce00e76b71bc9d44327d1298f2d3f9d5466a0043d0bd1281829acdf85037
+clippy-$_v-$_t:fa588fefc8c0fa68ff8b102b574cdd86b32e33dad547beab7e0d88c823efa719
+rust-std-$_v-$_t:5cd530036c54266a16d25ced0bc4ee3e7ceb8fafddff22086b353f9542339673
+rust-std-$_v-x86_64-unknown-none:4b3cce02e5cf1b31bb20132abe4a64d85d5e539c5fd8227d7150daf93886c25d
+rust-std-$_v-x86_64-unknown-uefi:71ae423239b92937ccd1cb057985279eeb2082b23da6f62b50cd0196ce8a2385
+rust-src-$_v:6371047fbdd595fa0df700f45b829d2c26e69b35e8556f8fe43b0c5ac6656e92"
+  ;;
+*)
+  _p=/usr
+  _parts="rustc-$_v-$_t:b31a5c83f456ad8c91294654d483aa116273dc5c89e239e2eb8ee0c8d420ec1b
+cargo-$_v-$_t:5881b3395f2a439e25262f29445ad46cd1b587e2d80f1cedfff0b22a2d56a6f2
+rustfmt-$_v-$_t:1fea40ce79ddf993ccfb559579ece3c8f7666fb29687c88fa804c124102a1923
+clippy-$_v-$_t:88146287bc67ad64421234af549095e28c97ce246f339e1b35777d421a3cac8f
+rust-std-$_v-$_t:0ad9f0797298bf3d6fbaab5b09fcfd84416dc183465291b87ebfc9a9a69cfb09
+rust-std-$_v-aarch64-unknown-none-softfloat:7d5c6abfe3f0d25a453cac984c605bbb5b254258b7475ecbd98a17426a46916a
+rust-std-$_v-aarch64-unknown-uefi:c3f527237e907e771485d0b5b97e73c2c15ea20433c2388e5307dcc99c2d424a
+rust-src-$_v:6371047fbdd595fa0df700f45b829d2c26e69b35e8556f8fe43b0c5ac6656e92"
+  ;;
+esac
+_list=$_p/lib/rustlib/aios-cargo.files
 # 入れた部品 (_parts そのまま)。同じなら post_upgrade で取りなおさない
-_parts_file=/usr/lib/rustlib/aios-cargo.parts
+_parts_file=$_p/lib/rustlib/aios-cargo.parts
 _tmp=/var/cache/cargo
 
 _install() {
-  mkdir -p "$_tmp" /usr/lib/rustlib
+  mkdir -p "$_tmp" "$_p/lib/rustlib"
   : > "$_list.new"
   for p in $_parts; do
     n=${p%%:*}
@@ -22,7 +44,8 @@ _install() {
     curl -fL --progress-bar -o "$_tmp/$n.tar.gz" "https://static.rust-lang.org/dist/$n.tar.gz" || return 1
     echo "$sum  $_tmp/$n.tar.gz" | sha256sum -c --quiet - || return 1
     # aios の tar (uutils) は -C がないので、そこへ移ってからほどく
-    (cd "$_tmp" && tar -xzf "$n.tar.gz") || return 1
+    # -o: 持ち主は入れる人 (aibox の部屋には、アーカイブにある uid がない)
+    (cd "$_tmp" && tar -xozf "$n.tar.gz") || return 1
     rm -f "$_tmp/$n.tar.gz"
     # install.sh (bash) のかわりに manifest.in のとおり写す
     for c in $(cat "$_tmp/$n/components"); do
@@ -32,8 +55,12 @@ _install() {
           dir:*) f=${l#dir:} ;;
           *) continue ;;
         esac
-        mkdir -p "/usr/$(dirname "$f")"
-        cp -a "$_tmp/$n/$c/$f" "/usr/$(dirname "$f")/" || return 1
+        d=$_p/$(dirname "$f")
+        mkdir -p "$d"
+        # 同じディスクなら名前をかえるだけ (2 度書かない)。同じ名前のディレクトリがもうあれば、中に足す
+        if [ -e "$_p/$f" ] || ! mv "$_tmp/$n/$c/$f" "$d/" 2>/dev/null; then
+          cp -a "$_tmp/$n/$c/$f" "$d/" || return 1
+        fi
         echo "$f" >> "$_list.new"
       done < "$_tmp/$n/$c/manifest.in"
     done
@@ -42,13 +69,22 @@ _install() {
   mv "$_list.new" "$_list"
   echo "$_parts" > "$_parts_file"
   rm -rf "$_tmp"
+  if [ "$_p" != /usr ]; then
+    for f in "$_p"/bin/*; do
+      ln -sf "$f" /usr/bin/
+    done
+  fi
   echo "cargo: $(rustc -V) / $(cargo -V)"
 }
 
 _remove() {
   [ -f "$_list" ] || return 0
   while read -r f; do
-    [ -n "$f" ] && rm -rf "/usr/$f"
+    [ -n "$f" ] || continue
+    rm -rf "$_p/$f"
+    case $_p/$f in
+      /opt/rust/bin/*) rm -f "/usr/bin/${f##*/}" ;;
+    esac
   done < "$_list"
   rm -f "$_list" "$_parts_file"
 }
