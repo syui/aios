@@ -74,7 +74,7 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 - [x] `lib/hex` (aihex と aisum が使う)。`prove.sh` は、クレートの `uses` に 1 行 1 つ書いた `lib/` を読む
 - [ ] `lib/bytes` (書き足しの補題。chacha と aisum の同じもの)
 - [ ] パッケージ `aisum` 0.1.0 と `aihex` 0.1.0-3 を、verdict が作ったもので
-- [ ] aisum の速さ (下の「速さ」)
+- [x] aisum の速さ (下の「速さ」)。SHA-NI の `asm fn` と、その証明 (ai/lang の `sha-ni` ブランチ)
 
 ### 段 2
 
@@ -102,11 +102,13 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 |---|---|---|
 | chacha20 のブロック関数 | 1.15 倍の時間 | aikernel の Rust |
 | aihex (40 MB) | 0.11 秒 | `xxd -p` 0.53 秒 |
-| aisum (40 MB) | 0.13 秒 | `sha256sum` 0.03 秒 (SHA-NI を使う) |
+| aisum (40 MB) | 0.028 秒 (SHA-NI) | `sha256sum` 0.031 秒 (SHA-NI を使う) |
 
-aisum を近づけるには `asm fn` で SHA-NI を使う。いまの `asm fn` の機械に SHA の命令はない
-(`rattle/logic/assembly/README.md`。x86 のモデルにはある)。足すには、論理 (`logic/assembly`) と、それが x86 と同じに動く
-証明 (`compiler/backend/refinement/assembly`) を足し、コンパイラを作り直す。論理のハッシュはコンパイラに焼きこまれる。
+aisum の 64 バイトのブロックは、`asm fn absorb_with` の SHA-NI の機械語でまぜる (2026-12-19、ai/lang の `sha-ni`)。
+`asm fn` の機械に SHA の 3 つの命令を足し (`logic/assembly`)、それが x86 のモデルと同じに動く証明
+(`compiler/backend/refinement/assembly`) と、機械語が FIPS 180-4 のとおりに動く証明 (`tool/aisum/proofs/Ni.antt`、`Absorb.antt`) がある。
+機械語は `--processor x86-64-v4+vbmi2+vnni+vpopcntdq` (AVX-512 と SHA のある CPU) のときだけ動き、
+そのほかでは本体 (0.13 秒) が動く。たしかめ方: `PROCESSOR=x86-64-v4+vbmi2+vnni+vpopcntdq tool/prove.sh verdict aisum`。
 
 ## 決まり
 
