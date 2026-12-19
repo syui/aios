@@ -360,6 +360,12 @@ pub trait Inode {
     fn whole_write(&self) -> bool {
         false
     }
+
+    /// writev と pwritev の入れ物みなを 1 回の write_at で受けとる (Linux の write_iter のある /proc/sys と、kernfs の
+    /// sysfs と cgroup: 1 回が 1 つの値。write だけのもの (ほかの procfs) は入れ物ごと)
+    fn gathers(&self) -> bool {
+        false
+    }
     fn truncate(&self, len: usize) -> Result<(), i64>;
     fn readlink(&self) -> Result<String, i64>;
 

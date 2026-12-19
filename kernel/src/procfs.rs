@@ -1741,7 +1741,7 @@ impl Inode for ProcInode {
         if let Node::Sys(i) = self.node
             && crate::sysctl::TABLE[i as usize].may_write()
         {
-            crate::sysctl::TABLE[i as usize].write(b)?;
+            crate::sysctl::TABLE[i as usize].write(off, b)?;
             return Ok(b.len());
         }
         // /proc/strace: root が名前を書くと、その名前のプロセスの失敗したシステムコールを出す (空で止める)
@@ -1780,6 +1780,10 @@ impl Inode for ProcInode {
 
     fn writes_empty(&self) -> bool {
         true
+    }
+
+    fn gathers(&self) -> bool {
+        matches!(self.node, Node::Sys(_))
     }
 
     fn truncate(&self, _: usize) -> Result<(), i64> {

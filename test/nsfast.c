@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -537,9 +538,9 @@ static void seccomp_kill(void) {
 }
 
 int main(int argc, char **argv) {
-  char d[280];
+  char d[PATH_MAX];
   if (!realpath(argc > 1 ? argv[1] : ".", d)) return perror("dir"), 1;
-  snprintf(base, sizeof base, "%s/nsfast.XXXXXX", d);
+  snprintf(base, sizeof base, "%.280s/nsfast.XXXXXX", d);
   if (!mkdtemp(base)) return perror(base), 1;
   uid = getuid(), gid = getgid();
   test("ids in user and pid namespaces", ids);

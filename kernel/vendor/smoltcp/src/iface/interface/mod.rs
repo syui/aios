@@ -158,6 +158,8 @@ pub struct InterfaceInner {
     host_groups: Option<fn(IpAddress) -> bool>,
     // aios: a local port with a listener whose queue is full: drop a SYN to it instead of sending a RST
     tcp_waits: Option<fn(u16) -> bool>,
+    /// aios: a TCP socket gave up since the host last asked: nothing was sent, so `poll` does not tell
+    tcp_gave_up: bool,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -271,6 +273,7 @@ impl Interface {
                 failed_neighbors: alloc::vec::Vec::new(),
                 host_groups: None,
                 tcp_waits: None,
+                tcp_gave_up: false,
                 #[cfg(feature = "medium-ieee802154")]
                 sequence_no,
                 #[cfg(feature = "medium-ieee802154")]
@@ -296,6 +299,11 @@ impl Interface {
     /// is dropped, not answered with a RST.
     pub fn set_tcp_waits(&mut self, f: Option<fn(u16) -> bool>) {
         self.inner.tcp_waits = f;
+    }
+
+    /// aios: did a TCP socket give up (its state changed, without anything sent)?
+    pub fn take_tcp_gave_up(&mut self) -> bool {
+        core::mem::take(&mut self.inner.tcp_gave_up)
     }
 
     /// aios: take the IP packets (header first) that were dropped because neighbor discovery failed.
@@ -811,6 +819,11 @@ impl Interface {
 }
 
 impl InterfaceInner {
+    /// aios: see `Interface::take_tcp_gave_up`
+    pub(crate) fn tcp_gave_up(&mut self) {
+        self.tcp_gave_up = true;
+    }
+
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn now(&self) -> Instant {
         self.now

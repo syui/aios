@@ -6,13 +6,12 @@
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
     "desktop": { "lang": "Rust",  "prefix": "/usr" },
-
+    "lang":    { "lang": "ailang", "prefix": "/opt/lang", "arch": ["x86_64"], "src": "ai/lang" },
     "npm":     { "lang": "JS/TS",  "prefix": "/usr/local", "via": "npm install -g / pnpm add -g" },
     "uv":      { "lang": "Python", "prefix": "~/.local",   "via": "uv python install / uv tool install" }
   },
 
   "toolchain": {
-    "arch":  ["aarch64", "x86_64"],
     "rust":  { "via": "ap -S cargo base-devel", "target": "$arch-unknown-linux-musl",
                "aarch64": "dynamic with cc (zig), like Alpine. static: RUSTFLAGS=\"-C target-feature=+crt-static\"",
                "x86_64":  "static with cc (zig). in /opt/rust" },

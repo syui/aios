@@ -42,6 +42,10 @@ with open(os.path.join(top, "pkg", "rust", "base", "PKGBUILD"), encoding="utf-8"
     arches = re.findall(r"[\w]+", re.search(r"^arch=\(([^)]*)\)", f.read(), re.M).group(1))
 if aios.get("arch") != arches:
     err("arch is %r, but pkg/rust/base has %r" % (aios.get("arch"), arches))
+# repo の種類に arch があれば (片方の CPU だけのもの)、その中のもの
+for k, v in aios.get("repo", {}).items():
+    if not set(v.get("arch", arches)) <= set(arches):
+        err("repo.%s.arch %r is not in arch %r" % (k, v["arch"], arches))
 
 KINDS = ["rust", "c", "desktop"]
 

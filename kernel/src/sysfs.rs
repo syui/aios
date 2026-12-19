@@ -2014,6 +2014,10 @@ impl Inode for SysInode {
         Ok(n)
     }
 
+    fn gathers(&self) -> bool {
+        true
+    }
+
     fn write_at(&self, off: usize, b: &[u8]) -> Result<usize, i64> {
         match self.node {
             // uevent に書くと Linux はその装置のできごとをもう一度出す (udev の trigger)。aios には udev がないので受けとるだけ

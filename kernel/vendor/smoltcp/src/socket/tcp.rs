@@ -235,6 +235,34 @@ pub struct AiosInfo {
     pub fin_received: bool,
 }
 
+/// aios: when a connection gives up sending again (Linux's tcp_write_timeout)
+#[derive(Debug, Clone, Copy)]
+pub struct AiosGiveUp {
+    /// For a SYN (TCP_SYNCNT, tcp_syn_retries), and for the rest (tcp_retries2, tcp_orphan_retries)
+    pub syn_retries: u8,
+    pub retries: u8,
+    /// TCP_USER_TIMEOUT, in place of the time the retries take
+    pub user_timeout: Option<Duration>,
+}
+
+/// aios: how a connection ended, when nobody here closed it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiosEnd {
+    TimedOut,
+    Reset,
+}
+
+/// aios: the first SYNs are sent again without waiting longer each time (Linux's tcp_syn_linear_timeouts)
+const SYN_LINEAR: u8 = 4;
+
+/// aios: how long it takes until the timer has run out `retries` times, if it starts with `base` ms (Linux's
+/// tcp_model_timeout)
+fn model_timeout(retries: u8, base: u64) -> Duration {
+    let (retries, max) = (retries as u64, RTTE_MAX_RTO as u64);
+    let doubled = retries.min((max / base).ilog2() as u64);
+    Duration::from_millis(((2 << doubled) - 1) * base + (retries - doubled) * max)
+}
+
 impl RttEstimator {
     fn retransmission_timeout(&self) -> Duration {
         let base = if self.sampled {
@@ -563,6 +591,13 @@ pub struct Socket<'a> {
     /// aios: counts for TCP_INFO
     aios: AiosStats,
 
+    /// aios: when to give up (None: never), how many times the timer ran out since the peer last acknowledged
+    /// something new, and since when it did not (Linux's icsk_retransmits and retrans_stamp)
+    give_up: Option<AiosGiveUp>,
+    timeouts: u8,
+    unanswered: Instant,
+    ended: Option<AiosEnd>,
+
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -662,6 +697,10 @@ impl<'a> Socket<'a> {
             rx_max: rx_capacity,
             rx_tune: RxTune::new(),
             aios: AiosStats::default(),
+            give_up: None,
+            timeouts: 0,
+            unanswered: Instant::ZERO,
+            ended: None,
             congestion_controller: congestion::AnyController::new(),
 
             #[cfg(feature = "async")]
@@ -1047,6 +1086,8 @@ impl<'a> Socket<'a> {
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
         self.aios = AiosStats::default();
+        self.timeouts = 0;
+        self.ended = None;
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1262,6 +1303,46 @@ impl<'a> Socket<'a> {
     /// connection in SYN-SENT). `abort` and `close` leave the endpoint set, so the socket then sends an RST.
     pub fn forget(&mut self) {
         self.reset();
+    }
+
+    /// aios: give up after this many tries (None: never)
+    pub fn set_give_up(&mut self, give_up: Option<AiosGiveUp>) {
+        self.give_up = give_up;
+    }
+
+    /// aios: what `set_give_up` set
+    pub fn give_up(&self) -> Option<AiosGiveUp> {
+        self.give_up
+    }
+
+    /// aios: how the connection ended, if it was not closed here
+    pub fn ended(&self) -> Option<AiosEnd> {
+        self.ended
+    }
+
+    /// aios: the retransmission timer ran out, `since` after it was set: is it enough? (Linux's tcp_write_timeout and
+    /// retransmits_timed_out)
+    fn gives_up(&mut self, now: Instant, since: Duration) -> bool {
+        let Some(g) = self.give_up else { return false };
+        let syn = self.state == State::SynSent;
+        if self.timeouts == 0 {
+            self.unanswered = now - since;
+            return false;
+        }
+        let limit = g.user_timeout.unwrap_or_else(|| if syn { model_timeout(g.syn_retries, RTTE_INITIAL_RTO as u64) } else { model_timeout(g.retries, RTTE_MIN_MARGIN as u64) });
+        (syn && self.timeouts >= g.syn_retries.saturating_add(SYN_LINEAR)) || now >= self.unanswered + limit
+    }
+
+    /// aios: how long to wait for the peer's answer: not past TCP_USER_TIMEOUT (Linux's tcp_clamp_rto_to_user_timeout)
+    fn answer_wait(&self, now: Instant) -> Duration {
+        let rto = self.rtte.retransmission_timeout();
+        match self.give_up.and_then(|g| g.user_timeout) {
+            Some(t) if self.timeouts > 0 => {
+                let end = self.unanswered + t;
+                rto.min(if end > now { end - now } else { Duration::from_millis(1) })
+            }
+            _ => rto,
+        }
     }
 
     /// Return whether the socket is passively listening for incoming connections.
@@ -2002,6 +2083,7 @@ impl<'a> Socket<'a> {
                 tcp_trace!("received RST");
                 self.set_state(State::Closed);
                 self.tuple = None;
+                self.ended = Some(AiosEnd::Reset);
                 return None;
             }
 
@@ -2391,6 +2473,7 @@ impl<'a> Socket<'a> {
     /// something new is acknowledged.
     fn rearm_retransmit(&mut self, now: Instant, ack_number: TcpSeqNumber, advanced: bool) {
         if advanced {
+            self.timeouts = 0;
             let partial = self.recovering && self.recover.map_or(false, |r| ack_number < r);
             self.recovering = partial;
             if self.recover.map_or(false, |r| ack_number > r) {
@@ -2412,7 +2495,7 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_idle(now, None);
             }
             self.timer
-                .set_for_retransmit(now, self.rtte.retransmission_timeout());
+                .set_for_retransmit(now, self.answer_wait(now));
         } else if self.timer.is_retransmit() {
             self.timer.set_for_idle(now, self.keep_alive);
         }
@@ -2573,7 +2656,7 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_fast_retransmit();
             } else {
                 self.timer
-                    .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+                    .set_for_retransmit(cx.now(), self.answer_wait(cx.now()));
             }
         }
         result
@@ -2608,6 +2691,18 @@ impl<'a> Socket<'a> {
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
         } else if let Some(retransmit_delta) = self.timer.should_retransmit(cx.now()) {
+            // aios: the peer is gone: nothing more is sent, not even an RST (Linux's tcp_write_err and tcp_done). What
+            // arrived can still be read.
+            if self.timer != Timer::FastRetransmit && self.gives_up(cx.now(), retransmit_delta) {
+                net_debug!("gave up after {} tries", self.timeouts);
+                self.set_state(State::Closed);
+                self.timer = Timer::new();
+                self.tx_buffer.clear();
+                self.tuple = None;
+                self.ended = Some(AiosEnd::TimedOut);
+                cx.tcp_gave_up();
+                return Ok(());
+            }
             // aios: before any new data, and after duplicate ACKs only the segment that is missing.
             net_debug!("retransmitting at t+{}", retransmit_delta);
             if self.timer == Timer::FastRetransmit {
@@ -2620,7 +2715,12 @@ impl<'a> Socket<'a> {
                 // The duplicate ACKs that this causes are no new loss.
                 self.recover = self.rtte.max_seq_sent;
                 self.recovering = false;
-                self.rtte.on_timeout();
+                self.timeouts = self.timeouts.saturating_add(1);
+                if self.state == State::SynSent && self.timeouts <= SYN_LINEAR {
+                    self.rtte.on_retransmit();
+                } else {
+                    self.rtte.on_timeout();
+                }
             }
 
             // Rewind "last sequence number sent", as if we never
@@ -2913,7 +3013,7 @@ impl<'a> Socket<'a> {
             // If we've transmitted all data we could (and there was something at all,
             // data or flag, to transmit, not just an ACK), wind up the retransmit timer.
             self.timer
-                .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+                .set_for_retransmit(cx.now(), self.answer_wait(cx.now()));
         }
 
         if self.state == State::Closed {

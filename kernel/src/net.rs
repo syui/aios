@@ -30,8 +30,9 @@ pub struct Net {
     pub iface: Interface,
     pub sockets: SocketSet<'static>,
     dev: NetDev,
-    /// close されたが、まだ FIN のやりとりが残っている TCP
-    orphans: Vec<SocketHandle>,
+    /// close されたが、まだ FIN のやりとりが残っている TCP と、相手の FIN を待つのをやめる時刻 (uptime_ns。0 はまだ
+    /// FIN_WAIT2 でない)
+    orphans: Vec<(SocketHandle, u64)>,
     /// DHCP のソケット (アドレスを手で決めたら None)
     dhcp: Option<SocketHandle>,
     /// DHCP でもらったもの、または手で決めたもの (dns は DHCP でもらっていたもの)
@@ -1431,6 +1432,8 @@ pub fn poll() {
     }
     // 次にそのあて先へ送るものは、また問い合わせから (__neigh_event_send の NUD_FAILED)
     n.iface.forget_failed_neighbors();
+    // 相手の答えをあきらめた TCP (なにも送らないので、poll の答えには出ない)
+    changed |= n.iface.take_tcp_gave_up();
     dhcp_event(n);
     sync6(n);
     expire4(n);
@@ -1465,11 +1468,22 @@ pub fn poll() {
     crate::inet::ext_ts_poll();
     // 終わった孤児を片付ける
     let sockets = &mut n.sockets;
-    n.orphans.retain(|&h| {
-        let s = sockets.get::<smoltcp::socket::tcp::Socket>(h);
-        let done = matches!(s.state(), smoltcp::socket::tcp::State::Closed | smoltcp::socket::tcp::State::TimeWait);
+    n.orphans.retain_mut(|(h, until)| {
+        use smoltcp::socket::tcp::{Socket, State};
+        let done = match sockets.get::<Socket>(*h).state() {
+            State::Closed | State::TimeWait => true,
+            // 相手の FIN を待つのは 60 秒 (Linux の tcp_fin_timeout。そのあとに来たものには RST)
+            State::FinWait2 => {
+                let now = crate::timer::uptime_ns();
+                if *until == 0 {
+                    *until = now + 60_000_000_000;
+                }
+                now >= *until
+            }
+            _ => false,
+        };
         if done {
-            sockets.remove(h);
+            sockets.remove(*h);
         }
         !done
     });
@@ -1503,10 +1517,18 @@ pub fn intr() {
     }
 }
 
-/// TCP を閉じる。FIN が終わるまで持っておく
+/// TCP を閉じる。FIN が終わるまで持っておく (相手が答えなければ、Linux の tcp_orphan_retries の 8 回ぶんか、TCP_USER_TIMEOUT であきらめる)。
+/// つなぐ途中 (SYN_SENT) なら、なにも送らずにやめる (close のままだと、相手が決まっているので RST を送る)
 pub fn orphan(h: SocketHandle) {
     if let Some(n) = get() {
-        n.sockets.get_mut::<smoltcp::socket::tcp::Socket>(h).close();
-        n.orphans.push(h);
+        let t = n.sockets.get_mut::<smoltcp::socket::tcp::Socket>(h);
+        if t.state() == smoltcp::socket::tcp::State::SynSent {
+            n.sockets.remove(h);
+            return;
+        }
+        let user_timeout = t.give_up().and_then(|g| g.user_timeout);
+        t.set_give_up(Some(smoltcp::socket::tcp::AiosGiveUp { syn_retries: 0, retries: 8, user_timeout }));
+        t.close();
+        n.orphans.push((h, 0));
     }
 }
