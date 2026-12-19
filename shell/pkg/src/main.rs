@@ -15,11 +15,15 @@
 //   pkg_update  新しい版の出たものをまとめて edit → build → test (と push)。update.rs
 //   pkg_image  docker/ などの ghcr.io の image のタグと digest を、ghcr.io のいちばん新しいものとくらべて書きかえる (image.rs)
 //   pkg_push   ai/repo とくらべて、変わるものを bin/gitea.sh repo で送る (署名つきの 1 コミット)
+//   pkg_info   パッケージの身の上 (どこから取ってきて、どう作り、いまどこにあるか) を 1 つの JSON に (info.rs)。
+//              作ったものの記録は bin/mkpkg.sh が .PKGINFO の xdata に書く (aios の commit、PKGBUILD の blob、作った場所、
+//              使った source の sha256 か commit)
 //   M-p        pkg_check を画面に出す (キーを押すと消える)
 // edit と build と push は長いので、うしろで動かす (自分を aish-pkg edit / build / push で起こす)。もういちど呼ぶと様子か結果
 // コマンドとしても動く (大きな tarball の edit は時間がかかるので、run の bg で):
 //   aish-pkg check [NAME...] [--all] [--refresh]   aish-pkg edit NAME [VER] [--rebuild]   aish-pkg build NAME   aish-pkg test NAME   aish-pkg push [--force]
 //   aish-pkg sync   .aios.json の pkg と kernel を、PKGBUILD と kernel/kernel.json から作りなおす
+//   aish-pkg info [NAME...] [--all] [--json]   パッケージの身の上 (なければみなを build/aish-pkg/info.json に)
 //   aish-pkg scan [NAME...]   repo/aarch64 のパッケージみなを、動かさずに pkg_test の copies で (古い Zig で作ったものを探す)
 //   aish-pkg rebuild [NAME...] [--unrecorded] [--force] [--fail-fast] [--push] [--vm] [--dry]   aish-pkg test NAME [--vm]
 // リポジトリは dir か、いまのディレクトリから上にたどって pkg/ があるところ、なければ $AIOS_SRC か /usr/src/aios
@@ -27,6 +31,7 @@ mod batch;
 mod elf;
 mod embed;
 mod image;
+mod info;
 mod report;
 mod repo;
 mod test;
@@ -56,6 +61,11 @@ const CHECK: &[Arg] = &[
     arg("wait_ms", Int, "終わるまで待つ長さ (既定 30000、50000 まで。みなを見ると 1 分ほど)"),
     arg("stop", Bool, "動いているものを止める"),
     arg("dir", Str, "aios のリポジトリ (既定: いまのディレクトリから上へ探す)"),
+];
+const INFO: &[Arg] = &[
+    arg("names", Strs, "見るパッケージ (pkg/*/NAME の名前か、x86_64 の curl-static のような CPU ごとの名前)。なければみなを build/aish-pkg/info.json に書いて、まとめだけ"),
+    arg("all", Bool, "names がないとき、1 つ 1 行の一覧も"),
+    arg("dir", Str, ""),
 ];
 const BUILD: &[Arg] = &[
     arg("name", Str, "パッケージ").req(),
@@ -116,7 +126,7 @@ const EDIT: &[Arg] = &[
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("check" | "edit" | "build" | "fetch" | "test" | "push" | "scan" | "rebuild" | "report" | "update" | "sync")) {
+    if matches!(args.first().map(String::as_str), Some("check" | "edit" | "build" | "fetch" | "test" | "push" | "scan" | "rebuild" | "report" | "update" | "sync" | "info")) {
         std::process::exit(cli(&args));
     }
     let spec = Spec {
@@ -131,6 +141,7 @@ fn main() {
             Tool { name: "pkg_scan", desc: "repo/aarch64 のパッケージみな (names があればそれだけ) を、動かさずに pkg_test の copies と needs で確かめる: COPY で写したライブラリのデータが 1 つの場所に重なったプログラム (古い Zig の libc.so でリンクしたもの。affected を rebuild に) と、depends にない NEEDED (unresolved。それのあるパッケージも)。Zig を上げたときなどに。うしろで動く (みなで 1 分ほど)", args: SCAN },
             Tool { name: "pkg_rebuild", desc: "いくつものパッケージを順に作りなおす: pkgrel を上げ (pkg_edit rebuild)、pkg_build、pkg_test。names がなければ pkg_check の rebuild のもの (unrecorded なら Zig を書きとめる前に作ったものも)。c_deps で使うものを先に。pkgrel はいまの版がもう ai/repo にあるときだけ上げ、もう作りなおしたもの (pkg_test を通っているか送ってあり、古いライブラリもちがう Zig もない) は飛ばす (もういちど動かしても 2 つ上がらない。pkg_test でしくじったものは同じ版で作りなおす)。CI が作るもの (pkg/ci.json) は飛ばす。しくじったものは飛ばして続け (fail_fast で止める)、push ならみな通ったら pkg_push。dry で順だけ。うしろで動く (進みぐあいは log、くわしくは build-NAME.log / test-NAME.log)。あとで PKGBUILD をコミットして unix に", args: REBUILD },
             Tool { name: "pkg_update", desc: "新しい版の出たものをまとめて上げる: names がなければ pkg_check の new のもの (daily なら CI の毎日の報告の new を、いま見なおして)。タグだけで tarball がまだないものと、見られなかったものは飛ばす。npm で入れるもの (.aios.json の pkg.linux.npm) はその版を書きかえるだけ、CI が作るもの (pkg/ci.json) は PKGBUILD を上げるだけ (main に push すると pkg.yml が作る。そのあと pkg_fetch)。ほかは pkg_edit で上げ、それを中に入れているもの (静的なライブラリ) といっしょに pkg_rebuild と同じく作って確かめる (c_deps で使うものを先に)。push ならみな通ったら pkg_push。dry で何をどう上げるかだけ。うしろで動く。さいごに、コミットして main に push するファイル (files) と次にすること (next)", args: UPDATE },
+            Tool { name: "pkg_info", desc: "パッケージの身の上を 1 つの JSON に (ネットは見ないので、すぐ答える)。どこから取ってきたか (PKGBUILD の source と sha256、横の patch はいまの中身の sha256)、どう作るか (Zig、c_deps、静的か動的か、CI で作るもの (pkg/ci.json))、配布元 (pkg/upstream.json と pkg_check が見た最新)、いまの PKGBUILD を入れた commit、CPU ごと (aarch64 x86_64) の作ったもの (repo/ARCH の .PKGINFO: 版、作った日、中に入れた版 made、ai/repo に送った版)。bin/mkpkg.sh で作ったものには記録 (record): 作ったときの aios の commit (dirty なら commit 前の変更から)、PKGBUILD の blob とそれを入れた commit (current: いまの PKGBUILD と同じか)、作った場所 (local か GitHub Actions の run の URL)、使った source の sha256 か git の commit。notes に気になること: old (古い PKGBUILD で作った)、changed (作ったあとで patch が変わった)、dirty、missing (作るはずの CPU で作っていない)、unpushed (ai/repo とちがう)、rebuild (中のライブラリが古い)、norecord (記録を書く前に作った。作りなおせばつく)。names がなければ、みなを build/aish-pkg/info.json (1 行に 1 つ) に書いて、種類ごとの名前だけ (all で 1 つ 1 行も)。CVE と新しい版は pkg_check", args: INFO },
             Tool { name: "pkg_image", desc: "リポジトリの中の ghcr.io の image (docker/ の Dockerfile と compose.yml、image/、.github/workflows/。ghcr.io/OWNER/NAME:TAG@sha256:DIGEST) を、ghcr.io のいちばん新しいもの (latest と同じ digest のタグ) とくらべる: ok、old (タグが古い)、moved (同じタグで digest がちがう)、unpinned (digest がない)。update で old と moved を新しいタグと digest に書きかえる (pin で unpinned にも digest を)。image を出しなおしたあと (image.yml) に。書きかえたらコミットして push", args: IMAGE },
             Tool { name: "pkg_push", desc: "repo/aarch64 を ai/repo (git.syui.ai) に送る (bin/gitea.sh repo。署名つきの 1 コミット)。先に ai/repo とくらべて変わるもの (new / 上がる) を出す。pkg_test を通っていないものや、ai/repo のほうが新しいもの (消える・下がる) があれば止まる (force で送る)。うしろで動く", args: PUSH },
             Tool { name: "pkg_edit", desc: "PKGBUILD の pkgver を配布元の最新 (か ver) にし、pkgrel を 1 に、sha256sums を取ってきたもので書きかえ、.aios.json の版と updated も変える。rebuild なら pkgrel を 1 つ上げるだけ (pkg_check の rebuild)。うしろで動くので、終わっていなければ running (大きな tarball や遅い配布元でも。もういちど呼ぶと続きを待つ)", args: EDIT },
@@ -156,6 +167,10 @@ fn main() {
                     job(&mut jobs, &root, "check", &argv, a)
                 }
                 "pkg_image" => image::image(&root, a),
+                "pkg_info" => {
+                    let names: Vec<String> = a["names"].as_array().map(|x| x.iter().filter_map(|n| n.as_str()).filter(|n| !n.is_empty() && !n.contains('/') && !n.starts_with('-')).map(String::from).collect()).unwrap_or_default();
+                    info::answer(&root, &names, a["all"] == true)
+                }
                 "pkg_edit" => {
                     let n = s(a, "name");
                     // npm の @SCOPE/NAME (.aios.json の pkg.linux.npm) は / をゆるす (ログの名前では _ に)
@@ -608,6 +623,26 @@ fn cli(args: &[String]) -> i32 {
             return r.is_err() as i32;
         }
         "push" => repo::push(&root, args.iter().any(|a| a == "--force")).unwrap_or_else(error),
+        "info" => {
+            // 人には文を、--json なら JSON (names があれば packages の並び、なければ pkg_info と同じまとめ)
+            let r = if args.iter().any(|a| a == "--json") && !rest.is_empty() {
+                match info::info(&root, &rest) {
+                    Ok(p) => {
+                        println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default());
+                        return 0;
+                    }
+                    Err(e) => error(e),
+                }
+            } else {
+                info::answer(&root, &rest, args.iter().any(|a| a == "--all"))
+            };
+            if args.iter().any(|a| a == "--json") || r.get("error").is_some() {
+                println!("{}", r);
+            } else {
+                print!("{}", r["text"].as_str().unwrap_or(""));
+            }
+            return if r.get("error").is_some() { 1 } else { 0 };
+        }
         "rebuild" => {
             let has = |f: &str| args.iter().any(|a| a == f);
             let o = batch::Opts { names: rest.clone(), unrecorded: has("--unrecorded"), force: has("--force"), fail_fast: has("--fail-fast"), push: has("--push"), vm: has("--vm") };

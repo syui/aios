@@ -54,8 +54,9 @@ pkg/ のパッケージを最新に保つ aish-pkg (shell/pkg のプラグイン
   いちばん新しいもの (latest と同じ digest のタグ) とくらべる: ok、old (タグが古い)、moved (同じタグで digest がちがう)、
   unpinned (digest がない)。`update` で old と moved を書きかえ (`pin` で unpinned にも)、コミットして push。image を出し
   なおしたあとに (shell/pkg/src/image.rs。image は doc/image.md)
+- `pkg_info`: パッケージの身の上を 1 つの JSON に (下の「作った記録と身の上」)。ネットは見ないので、すぐ答える
 
-pkg_image と pkg_check の daily のほかはうしろで動く (配布元をみな見ると 1 分ほどで、ツールの 60 秒をこえる)。`wait_ms`
+pkg_image、pkg_info と pkg_check の daily のほかはうしろで動く (配布元をみな見ると 1 分ほどで、ツールの 60 秒をこえる)。`wait_ms`
 (既定 30000、50000 まで) だけ待ち、終わっていなければ running とログの終わり。もういちど呼ぶと様子か結果 (`stop: true` で
 孫の make や zig まで止める)。pid は `build/aish-pkg/KEY.pid` にも書くので、aish やプラグインが入れかわっても引きつぐ。
 
@@ -68,6 +69,31 @@ pkg_image と pkg_check の daily のほかはうしろで動く (配布元を�
 - 作った Zig も `makedepend = zig=ZIG_VERSION-ZIG_REL` に残し (zig.sh の `zig_env`。`ZIG_REL` は zig_fix_libc の直しの回)、
   いまの zig.sh とちがうもので作ったものも `rebuild` に。書きとめる前に作ったものは、作った日の zig.sh の版ごとの数を
   `unrecorded` に
+
+## 作った記録と身の上 (pkg_info)
+
+bin/mkpkg.sh は、作ったパッケージの `.PKGINFO` に作った記録を書く。pacman の `xdata = key=value` (知らないキーは pacman も
+ap も読みとばす):
+
+| xdata | 中身 |
+|---|---|
+| `aios=COMMIT` | 作ったときの aios の commit。パッケージのディレクトリ、`pkg/*/*.sh`、mkpkg.sh を書きかえたまま (commit 前) なら `COMMIT+dirty` |
+| `pkgbuild=BLOB` | PKGBUILD の git の blob。`git log --find-object=BLOB` で、それを入れた commit がわかる (dirty で作ったものも、あとで commit すれば) |
+| `built=WHERE` | `local` か、GitHub Actions の run の URL (pkg.yml で作ったもの。pkg_fetch で取ってきたもの) |
+| `source=SRC sha256=HEX` | 取ってきた tarball と、横のファイル (patch など) の中身。git のものは `source=git+URL#FRAG commit=HEX` |
+
+`pkg_info` (`aish-pkg info`) は、これと PKGBUILD (bash で CPU ごとに読む。x86_64 で名前が変わるもの (curl-static など) も)、
+`pkg/upstream.json`、`pkg/ci.json`、`build/aish-pkg/pkg.json` (pkg_check が見た最新)、`repo/ARCH` の `.PKGINFO`、
+`build/airepo/ARCH` (ai/repo に送ったものの写し)、git の PKGBUILD の履歴を 1 つの JSON にまとめる (shell/pkg/src/info.rs):
+
+- `source`、`make` (zig、c_deps、static か dynamic)、`upstream`、`ci`、`pkgbuild` (いまの PKGBUILD の blob とそれを入れた commit)
+- `built.aarch64` / `built.x86_64`: 版、作った日、中に入れた版 (`made`)、ai/repo の版 (`published`)、記録 (`record`。`current`
+  はいまの PKGBUILD と同じ blob で作ったか)
+- `notes`: `old` (古い PKGBUILD で作った。記録がなければ版でくらべる)、`changed` (作ったあとで patch が変わった)、`dirty`、
+  `missing` (arch に書いた CPU で作っていない。any は aarch64 だけ見る)、`unpushed` (ai/repo の版とちがう)、`rebuild`
+  (中のライブラリが新しい。embed.rs)、`norecord` (記録を書く前に作ったもの。作りなおせばつく)
+- names があればそれをくわしく。なければみなを `build/aish-pkg/info.json` (リポジトリに入れない。1 行に 1 つ) に書いて、
+  種類ごとの名前だけ (`all` で 1 つ 1 行も)。CVE と新しい版は pkg_check
 
 ## 直っていない CVE (vulns)
 
@@ -119,6 +145,7 @@ aish-pkg check [NAME...] [--all] [--refresh]   # --json は CI が読む 1 行�
 aish-pkg edit NAME [VER] [--rebuild]
 aish-pkg build NAME / fetch NAME / test NAME [--vm] / push [--force]
 aish-pkg scan [NAME...]
+aish-pkg info [NAME...] [--all] [--json]       # なければみなを build/aish-pkg/info.json に
 aish-pkg rebuild [NAME...] [--unrecorded] [--force] [--fail-fast] [--push] [--vm] [--dry]
 aish-pkg update [NAME...] [--daily] [--fail-fast] [--push] [--vm] [--dry]
 aish-pkg report DIR [PREV]

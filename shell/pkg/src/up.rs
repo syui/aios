@@ -1181,7 +1181,12 @@ fn touch(text: &str) -> Result<String, String> {
 
 /// きょうの日付 (UTC、YYYY-MM-DD)
 fn today() -> String {
-    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400) as i64;
+    date(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+}
+
+/// 1970-01-01 からの秒を YYYY-MM-DD (UTC) に
+pub(crate) fn date(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
     // 1970-01-01 からの日数を暦に (Howard Hinnant の civil_from_days)
     let z = days + 719468;
     let era = z.div_euclid(146097);

@@ -37,7 +37,7 @@ pub fn deps(text: &str) -> Vec<String> {
 }
 
 /// Zig で作るパッケージか (zig_env を呼ぶもの。rust の musl_zig も中で呼ぶ)
-fn uses_zig(text: &str) -> bool {
+pub(crate) fn uses_zig(text: &str) -> bool {
     text.lines().map(|l| l.split('#').next().unwrap_or("")).any(|l| l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == "zig_env" || w == "musl_zig"))
 }
 
@@ -63,14 +63,14 @@ fn zig_history(root: &Path) -> Vec<(u64, String)> {
 }
 
 /// 静的にリンクするか (zig_env の LDFLAGS の -static のままか)
-fn links_static(text: &str) -> bool {
+pub(crate) fn links_static(text: &str) -> bool {
     !text.lines().map(|l| l.split('#').next().unwrap_or("")).any(|l| {
         matches!(l.split_whitespace().next(), Some("shared_env" | "meson_cross" | "cmake_cross")) || l.contains("-dynamic")
     })
 }
 
 /// .PKGINFO (mkpkg.sh はいちばん前に置くので、そこまでしか展開しない。ちがえば全部から)
-fn pkginfo(file: &Path) -> String {
+pub(crate) fn pkginfo(file: &Path) -> String {
     if let Ok(mut c) = Command::new("zstd").arg("-dcq").arg(file).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
         let mut text = None;
         if let Some(mut o) = c.stdout.take() {
