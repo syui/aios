@@ -1855,6 +1855,21 @@ pub fn bar_rw(d: &Dev, k: usize, off: usize, buf: &mut [u8], write: bool) -> Res
         return Ok(0);
     }
     let n = buf.len().min(size - off);
+    if crate::arch::HAS_PORTS {
+        // x86 の IO は、物理の番地でなくポート
+        let port = u16::try_from(r.start as usize + off).map_err(|_| -EINVAL)?;
+        if !matches!(n, 1 | 2 | 4) {
+            return Err(-EINVAL);
+        }
+        if write {
+            let mut v = [0; 8];
+            v[..n].copy_from_slice(buf.get(..n).ok_or(-EINVAL)?);
+            crate::arch::port_out(port, n as u32, u64::from_le_bytes(v));
+        } else {
+            buf[..n].copy_from_slice(&crate::arch::port_in(port, n as u32).to_le_bytes()[..n]);
+        }
+        return Ok(n);
+    }
     let Some(&io) = IO_CPU.get() else { return Err(-ENXIO) };
     let va = crate::memlayout::map_device((io + r.start) as usize + off, n).ok_or(-ENXIO)?;
     match (n, write) {
