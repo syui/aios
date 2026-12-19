@@ -132,7 +132,7 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
             verify_pos(pos, len)?;
             // 読む許し (Linux の do_splice_read の rw_verify_area)
             file::rw_perm(&fi, false, pos as u64, len)?;
-            let n = if matches!(fi.borrow().kind, Kind::Inode(..)) {
+            let n = if matches!(fi.borrow().kind, Kind::Inode(..)) || disk_of(&fi).is_some() {
                 splice_file_to_pipe(&fi, &mut pos, &b, len, nb(&fo))?
             } else {
                 splice_stream_to_pipe(&fi, &b, len, nb(&fo))?
@@ -289,10 +289,14 @@ fn splice_pipe_to(a: &alloc::rc::Rc<file::PipeCell>, fo: &FileRef, pos: i64, len
             // ソケットへは SPLICE_F_MORE を MSG_MORE に (FileOps::splice_from_pipe)。待つかはソケットの O_NONBLOCK
             // (Linux の splice_to_socket の MSG_DONTWAIT。SPLICE_F_NONBLOCK はパイプを待つときだけ)
             let ops = ops_of(fo);
+            let disk = disk_of(fo);
             let onb = fo.borrow().flags & file::O_NONBLOCK != 0;
             let mut done = 0;
             while done < data.len() {
-                let r = ops.as_ref().and_then(|o| o.splice_from_pipe(&data[done..], onb, more));
+                let r = match &disk {
+                    Some(o) => Some(o.write_at(pos as usize + done, &data[done..])),
+                    None => ops.as_ref().and_then(|o| o.splice_from_pipe(&data[done..], onb, more)),
+                };
                 match r.unwrap_or_else(|| file::write(fo, &data[done..])) {
                     Ok(0) => break,
                     Ok(w) => done += w,
@@ -344,6 +348,13 @@ fn read_off(va: usize) -> Result<i64, i64> {
     Ok(i64::from_le_bytes(b))
 }
 
+/// ディスク (/dev/sda、/dev/loop0 など) なら、その口。位置は呼ぶ側がすすめる: file::read と file::write は、開いたファイルの
+/// 位置から読み書きして、それをすすめるので、ここでは使わない (前は splice が位置を元にもどしていて、cat /dev/sda | ... が
+/// 先頭をくりかえし、終わらなかった。off_out をわたしても、そこでなく、開いたファイルの位置に書いていた)
+fn disk_of(f: &FileRef) -> Option<alloc::rc::Rc<dyn file::FileOps>> {
+    ops_of(f).filter(|o| o.positional())
+}
+
 /// ふつうのファイルを、ページキャッシュ (ext4) か inode からそのまま読む (pread と同じ)
 fn read_inode_at(ino: &InodeRef, pos: usize, buf: &mut [u8]) -> Result<usize, i64> {
     if ino.page_cacheable() { file::read_sleepable(ino, pos, buf) } else { ino.read_at(pos, buf) }
@@ -373,6 +384,16 @@ fn splice_file_to_pipe(f: &FileRef, pos: &mut i64, p: &alloc::rc::Rc<file::PipeC
     // 待つか決め、TCP は来ているだけ、UDP はメッセージ 1 つ)
     if matches!(&f.borrow().kind, Kind::Ops(o) if o.splice_stream()) {
         return splice_stream_to_pipe(f, p, len, nonblock);
+    }
+    // ディスク (Linux の blkdev も filemap_splice_read): *pos から
+    if let Some(o) = disk_of(f) {
+        let room = p.borrow().splice_room(*pos as u64, len.min(MAX_RW_COUNT));
+        verify_pos(*pos, room)?;
+        let mut tmp = uninit(room)?;
+        let n = o.read_at(*pos as usize, &mut tmp)?;
+        let done = Pipe::splice_in(p, *pos as u64, &tmp[..n]);
+        *pos += done as i64;
+        return Ok(done);
     }
     // ファイルのほかは splice で読めない (ディレクトリ、パイプ: Linux も EINVAL)
     let Some((ino, path)) = inode_path(f).filter(|(i, _)| i.meta().mode & S_IFMT == vfs::S_IFREG) else { return Err(crate::why::inval()) };
@@ -609,11 +630,15 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
         if count == 0 {
             0
         } else {
-            // 読めるのはふつうのファイルだけ (ディレクトリは Linux でも splice_read がなく EINVAL)
-            let Some((ii, ipath)) = inode_path(&fi).filter(|(i, _)| i.meta().mode & S_IFMT == vfs::S_IFREG) else { return Err(crate::why::inval()) };
-            let n = match inode_path(&fo) {
-                Some((io, opath)) => {
-                    let n = copy_inode_range(&ii, pos, &io, out_pos, count)?;
+            // 読めるのはふつうのファイルとディスクだけ (ディレクトリは Linux でも splice_read がなく EINVAL)
+            let reg = inode_path(&fi).filter(|(i, _)| i.meta().mode & S_IFMT == vfs::S_IFREG);
+            let disk = disk_of(&fi);
+            if reg.is_none() && disk.is_none() {
+                return Err(crate::why::inval());
+            }
+            let n = match (&reg, inode_path(&fo)) {
+                (Some((ii, _)), Some((io, opath))) => {
+                    let n = copy_inode_range(ii, pos, &io, out_pos, count)?;
                     if n > 0 && !fo.borrow().nonotify {
                         inotify::file_event(&opath, &io, inotify::IN_MODIFY);
                     }
@@ -622,11 +647,15 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
                 // 端末、ソケット、/dev/null など: ふつうに書く。1 回に書くのは Linux の do_splice_direct の内側のパイプ
                 // (16 ページ) に読めるだけ: 読みはじめのページの中の位置から 16 ページめの終わりまで (SEQPACKET の
                 // ソケットでは 1 回が 1 つのメッセージなので、送れる数が同じになる)
-                None => {
+                _ => {
                     let mut done = 0;
                     while done < count {
                         let mut tmp = uninit((count - done).min(CHUNK - (pos as usize + done) % PGSIZE))?;
-                        let r = read_inode_at(&ii, pos as usize + done, &mut tmp);
+                        let r = match (&reg, &disk) {
+                            (Some((ii, _)), _) => read_inode_at(ii, pos as usize + done, &mut tmp),
+                            (_, Some(o)) => o.read_at(pos as usize + done, &mut tmp),
+                            _ => Err(-EBADF),
+                        };
                         let k = match r {
                             Ok(0) => break,
                             Ok(k) => k,
@@ -656,8 +685,10 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
                 }
             };
             if n > 0 {
-                if !fi.borrow().nonotify {
-                    inotify::file_event(&ipath, &ii, inotify::IN_ACCESS);
+                if let Some((ii, ipath)) = &reg
+                    && !fi.borrow().nonotify
+                {
+                    inotify::file_event(ipath, ii, inotify::IN_ACCESS);
                 }
                 fo.borrow_mut().offset = (out_pos + n as i64) as usize;
             }

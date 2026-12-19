@@ -4,7 +4,7 @@
 #   (provides / conflicts / replaces: ap -Syu で uutils の tar と入れかわる。tar と unzip は bsdtar と bsdunzip へのリンク)
 pkgname=libarchive
 pkgver=3.8.11
-pkgrel=7
+pkgrel=8
 pkgdesc='Multi-format archive and compression library, with bsdtar as tar (static, for aios)'
 arch=('aarch64' 'x86_64')
 url='https://libarchive.org/'
@@ -12,12 +12,17 @@ license=('BSD-2-Clause')
 provides=('tar')
 conflicts=('tar')
 replaces=('tar')
-source=("https://www.libarchive.org/downloads/libarchive-$pkgver.tar.xz")
-sha256sums=('a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2')
+source=("https://www.libarchive.org/downloads/libarchive-$pkgver.tar.xz"
+        one-uid.patch)
+sha256sums=('a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2'
+            'SKIP')
 
 prepare() {
   rm -rf "libarchive-$pkgver"
   tar -xJf "libarchive-$pkgver.tar.xz"
+  # one-uid.patch: aibox の部屋の root は、持ち主をもとのとおりにしない (使える uid が 1 つだけで、どのファイルも
+  # Can't set user=1000 になり、tar が失敗で終わっていた)。--same-owner と書けば、前のとおり
+  patch -d "libarchive-$pkgver" -p1 < one-uid.patch
 }
 
 build() {

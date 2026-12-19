@@ -13,7 +13,7 @@ license=('MIT')
 depends=('musl')
 # x86_64 では aime のための静的なものだけ (Arch の同じ名前のものを隠さないように、名前を分ける)
 _library=both
-[ "$CARCH" != x86_64 ] || { pkgname=libxkbcommon-static _library=static; depends=(); }
+[ "$CARCH" != x86_64 ] || { pkgname=libxkbcommon-static _library=static; pkgrel=3; depends=(); }
 optdepends=('xkeyboard-config: build keymaps from names (us, jp ...); GTK needs it')
 makedepends=('meson' 'ninja' 'bison')
 source=("git+https://github.com/xkbcommon/libxkbcommon#tag=xkbcommon-$pkgver")
@@ -57,5 +57,5 @@ INI
 package() {
   cd libxkbcommon
   DESTDIR="$pkgdir" ninja -C build install
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/libxkbcommon/LICENSE"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

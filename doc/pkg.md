@@ -193,6 +193,8 @@ aarch64 とちがうところ:
   musl 用の libgcc_s.so.1。Arch の `libunwind` は、gstreamer などが使う別のもの)。/usr/lib の libgcc_s.so.1 は glibc のものなので、`/etc/ld-musl-x86_64.path` で、musl のローダーは /opt/c/lib だけを
   探す。できるものは静的で、環境変数はいらない (`rustc a.rs`、`cargo build`)。版を上げたら `sh pkg/c/cargo/update.sh`
   (cargo.install の版と、両方の CPU の部品の sha256。前は PKGBUILD だけ上がって、入るのは古い Rust だった。いまは、ちがえば作れない)
+- **C のソース** (`ap -S base-devel`): zig の cc と ld に、Arch の binutils。`aibox new --uname linux NAME` の部屋なら、ふつうの
+  `./configure && make` がそのまま通る (hello、jq、xz で見た)。できるものは静的で、共有ライブラリにつなぐときだけ動的 (musl)
 - **Claude Code** (`ap -S claude`): Arch の nodejs と npm (glibc) で、glibc のものを /usr/local に入れる。公式の Node の musl のものは、
   x64 では libstdc++.so.6 (musl) も要るので使わない
 - 公式のバイナリを取ってくるもの (zig go protobuf gitea) は CPU で source がちがう。x86_64 の sha256 は `_sha256_x86_64`

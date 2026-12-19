@@ -1,19 +1,21 @@
 # base-devel: aios の中で C をビルドする道具 (Arch の base-devel のようなもの)
 #   aipkg -S base-devel
-# cc / c++ / ar / ranlib は Zig を呼ぶだけ。できるのは aios で動く静的なバイナリ ($CARCH-linux-musl)。
-#   cc -dynamic で動的リンク、cc -shared -fPIC で共有ライブラリ (動かすには musl)。
+# cc / c++ / ld / ar / ranlib は Zig を呼ぶだけ (ld は libtool の ./configure が探す。つなぐのは cc)。できるのは aios で動く静的なバイナリ ($CARCH-linux-musl)。
+#   cc -dynamic で動的リンク、cc -shared -fPIC で共有ライブラリ (動かすには musl)。共有ライブラリのファイル (libx.so) を
+#   名ざしで渡したときも動的リンク (libtool が、作ったばかりの .libs/libx.so につなぐ。静的のままだと zig が断る)。
 #   rustc がリンカとして使うときは、rustc の crt-static に合わせる (aios の cargo は動的リンクが既定。cargo.sh)
 # 作ったものは /opt/c に入れる (./configure --prefix=/opt/c)。/etc/profile が /opt/c/bin を PATH に足す
 pkgname=base-devel
 pkgver=0.0.1
-pkgrel=11
-pkgdesc='Tools to build C on aios (zig as cc, c++, ar, ranlib; make, patch)'
+pkgrel=12
+pkgdesc='Tools to build C on aios (zig as cc, c++, ld, ar, ranlib; make, patch)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 license=('MIT')
-depends=('zig' 'pkgconf' 'zstd' 'make' 'patch')
-# x86_64 では zstd は zstd-static (Arch の共有ライブラリの zstd と分ける。doc/pkg.md の「x86_64」)
-[ "$CARCH" != x86_64 ] || depends=('zig' 'pkgconf' 'zstd-static' 'make' 'patch')
+depends=('zig' 'musl' 'pkgconf' 'zstd' 'make' 'patch')
+# x86_64 では zstd は zstd-static (Arch の共有ライブラリの zstd と分ける。doc/pkg.md の「x86_64」)。nm strip objdump readelf は
+# Arch の binutils (libtool は、外に見せる記号を選ぶとき nm が要る。aarch64 には binutils のパッケージがない)
+[ "$CARCH" != x86_64 ] || depends=('zig' 'musl' 'binutils' 'pkgconf' 'zstd-static' 'make' 'patch')
 
 package() {
   local d=$pkgdir/opt/c/bin
@@ -37,7 +39,7 @@ for a in "\$@"; do
   case "\$a" in
     */self-contained/*crt*.o) continue ;;
     --target=*|-Wl,--fix-cortex-a53-843419|-Wl,--exclude-libs,*|-Wl,--exclude-libs=*) continue ;;
-    -dynamic|-shared) link= ;;
+    -dynamic|-shared|*.so|*.so.[0-9]*) link= ;;
     -nodefaultlibs) rustc=1 ;;
     -static|-static-pie) static=1 ;;
   esac
@@ -55,4 +57,5 @@ SH
   c g++ c++
   w ar ar
   w ranlib ranlib
+  w ld ld.lld
 }

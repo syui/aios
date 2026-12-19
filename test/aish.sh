@@ -1,5 +1,5 @@
 #!/bin/sh
-# aish のテスト: 書き方 (test/aish-syntax.txt)、sh の名前での bash の書き方 (test/aish-bash.txt)、MCP (test/aish-mcp.py) と
+# aish のテスト: 書き方 (test/aish-syntax.txt)、sh の名前での bash の書き方 (test/aish-bash.txt と test/aish-sh/)、MCP (test/aish-mcp.py) と
 #   対話するとき (test/aish-tty.py: 端末で打って、色・補完・履歴の候補を見る)
 #   test/aish.sh [AISH [PLUGINS]]   既定はこのマシン向けにビルドしたもの (bin/aish-mcp.sh --build)
 #   CI (arm64 の Linux) は aios 向けのもの (user/target/aarch64-unknown-linux-musl/release/aish) をそのまま動かす
@@ -44,6 +44,11 @@ while IFS= read -r line; do
 done < test/aish-bash.txt
 echo "bash: $nb cases, $fb failed"
 fail=$((fail + fb))
+# 何行もの台本: test/aish-sh/NAME.sh を sh という名前で動かして、bash 5.3 の答え (NAME.out) とくらべる
+for f in test/aish-sh/*.sh; do
+  "$tmp/sh" "$f" > "$tmp/out" 2>&1
+  diff -u "${f%.sh}.out" "$tmp/out" > "$tmp/diff" && echo "$f: ok" || { echo "FAIL $f"; cat "$tmp/diff"; fail=$((fail + 1)); }
+done
 python3 test/aish-mcp.py "$aish" "$plugins" || fail=$((fail + 1))
 python3 test/aish-vim.py "$plugins" || fail=$((fail + 1))
 python3 test/aish-tty.py "$aish" "$plugins" || fail=$((fail + 1))

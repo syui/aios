@@ -232,6 +232,7 @@ docker もいらない。user/src/lib/room.rs。
 ```sh
 aibox new work                          # 作る (パッケージから。83 MiB くらい)
 aibox new -b ~/src:/src web             # 外のディレクトリを見せる (:ro なら読むだけ)。--no-net、--image IMAGE も
+aibox new --uname linux src             # 中の uname を Linux の形に。./configure や cmake でソースから作るなら (aios を知らない)
 aibox shell work                        # 入る。止まっていれば起きる。aibox shell work CMD ... でもよい
 aibox ls                                # 一覧 (* は、新しい端末を開く部屋)
 aibox clone work try                    # まるごと複製 (止めてから)

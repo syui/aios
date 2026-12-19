@@ -634,7 +634,9 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
     if let Some(r) = ops_of(&f).and_then(|o| o.writev(&f, &[(buf, len)], flags & RWF_NOWAIT != 0, flags & RWF_NOSIGNAL != 0)) {
         return r;
     }
-    let whole = whole(&f);
+    // パイプと端末も、頼まれた分を終わりまで (Linux の pipe_write と iterate_tty_write は、短く返さない。待たないものは、
+    // 入らなくなったところまで)。前は 64 KiB で戻っていて、残りを書きなおさないプログラム (uutils の dd) のデータが欠けた
+    let whole = whole(&f) || matches!(&f.borrow().kind, Kind::PipeWrite(_) | Kind::PipeRw(_) | Kind::Tty(_) | Kind::PtyMaster(_));
     // 読み手のいないパイプは、入れ物を写す前に EPIPE (Linux の pipe_write: さわれない入れ物でも EPIPE が先。0 バイトは 0)
     let dead_pipe = len > 0
         && match &f.borrow().kind {
@@ -678,9 +680,16 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
                 chunk = CHUNK;
                 continue;
             }
+            // それまでに書けた分があれば、その数 (Linux と同じ)
+            Err(_) if done > 0 => break,
             r => r?,
         };
-        proc::current().pt().copy_in(&mut tmp, buf + done).ok_or(-EFAULT)?;
+        if proc::current().pt().copy_in(&mut tmp, buf + done).is_none() {
+            if done > 0 {
+                break;
+            }
+            return Err(-EFAULT);
+        }
         let r = file::write_opt2(&f, &tmp, flags & RWF_NOWAIT != 0, append);
         // AF_UNIX のソケットは unix.rs で (SOCK_STREAM だけ: Linux の unix_stream_sendmsg)
         if r == Err(-file::EPIPE) && flags & RWF_NOSIGNAL == 0 && !matches!(&f.borrow().kind, Kind::Ops(o) if o.own_sigpipe()) {

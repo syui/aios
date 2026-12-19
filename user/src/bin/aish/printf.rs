@@ -332,13 +332,16 @@ pub fn quote(s: &str) -> String {
         return o;
     }
     let mut o = String::new();
+    let mut before = '=';
     for (k, c) in s.chars().enumerate() {
-        let special = matches!(c, ' ' | '!' | '"' | '#' | '$' | '&' | '\'' | '(' | ')' | '*' | ',' | ';' | '<' | '>' | '?' | '[' | '\\' | ']' | '^' | '`' | '{' | '|' | '}')
-            || (c == '~' && k == 0);
+        let special = matches!(c, ' ' | '!' | '"' | '$' | '&' | '\'' | '(' | ')' | '*' | ',' | ';' | '<' | '>' | '?' | '[' | '\\' | ']' | '^' | '`' | '{' | '|' | '}')
+            || (c == '#' && k == 0)
+            || (c == '~' && matches!(before, '=' | ':'));
         if special {
             o.push('\\');
         }
         o.push(c);
+        before = c;
     }
     o
 }

@@ -1165,21 +1165,6 @@ impl Shell {
         Ok(out)
     }
 
-    /// heredoc の中: $ ` \ だけを扱う (" や ' はそのまま)
-    fn expand_heredoc(&mut self, s: &str) -> Result<String, String> {
-        let mut w = String::from("\"");
-        for c in s.chars() {
-            if c == '"' {
-                w.push_str("\\\"");
-            } else {
-                w.push(c);
-            }
-        }
-        w.push('"');
-        // \" を " に戻す以外は " の中と同じ
-        self.expand_one(&w)
-    }
-
     /// つけかえて f を動かし、もとに戻す (組み込みや { } で)
     fn with_redirs(&mut self, r: &[(i32, RT)], f: impl FnOnce(&mut Shell) -> i32) -> i32 {
         if r.is_empty() {
@@ -2622,14 +2607,7 @@ impl Shell {
             let ifs = self.get_var("IFS").unwrap_or_else(|| " \t\n".into());
             let body = text.trim_end_matches('\n');
             let body = if raw { body.to_string() } else { body.replace("\\\n", "").replace('\\', "") };
-            let ws: String = ifs.chars().filter(|c| c.is_whitespace()).collect();
-            let hard: Vec<char> = ifs.chars().filter(|c| !c.is_whitespace()).collect();
-            let items: Vec<String> = if hard.is_empty() {
-                body.split(|c: char| ws.contains(c)).filter(|x| !x.is_empty()).map(String::from).collect()
-            } else {
-                body.trim_matches(|c: char| ws.contains(c)).split(|c: char| hard.contains(&c)).map(|x| x.trim_matches(|c: char| ws.contains(c)).to_string()).collect()
-            };
-            self.set_array(&name, items);
+            self.set_array(&name, expand::split_ifs(&body, &ifs));
             return if got && (ended || !body.is_empty()) { 0 } else { 1 };
         }
         let mut cs = text.trim_end_matches('\n').chars().peekable();
