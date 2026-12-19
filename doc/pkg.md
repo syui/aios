@@ -48,8 +48,11 @@ pkg/ のパッケージを最新に保つ aish-pkg (shell/pkg のプラグイン
   入れているものといっしょに pkg_rebuild と同じく作って確かめる。`push`、`dry` も。さいごに、コミットして main に push する
   ファイル (`files`) と次にすること (`next`)
 - `pkg_push`: ai/repo (git.syui.ai) に bin/gitea.sh repo で送る (署名つきの 1 コミット)。写し `build/airepo` とくらべて
-  変わったもの (new / 上がる) だけ。pkg_test を通っていないものや、ai/repo のほうが新しいもの (消える・下がる) があれば
-  止まる (`force`)。同じ名前で作りなおしたものは pkg_test を通しなおすまで送らない。bin/publish.sh とも錠で 1 つずつ
+  変わったもの (new / 上がる) だけ。先に、ほかで送ったもの (ai/repo にあって手元にないものと、ai/repo のほうが新しいもの。
+  bin/publish.sh の aikernel や base、CI の firefox など) を repo/aarch64 に取りこみ、aios.db を作りなおす (`adopted`。
+  ここで作って確かめたものを置きかえたときはそう書く: 送れば下がるので、送りたければ pkg_edit rebuild で作りなおす)。
+  pkg_test を通っていないものがあれば止まる。`force` なら取りこまず、repo/aarch64 のまま送る (消す・下げるとき)。
+  同じ名前で作りなおしたものは pkg_test を通しなおすまで送らない。bin/publish.sh とも錠で 1 つずつ
 - `pkg_image`: リポジトリの中の `ghcr.io/OWNER/NAME:TAG@sha256:DIGEST` (docker/、image/、.github/workflows/) を ghcr.io の
   いちばん新しいもの (latest と同じ digest のタグ) とくらべる: ok、old (タグが古い)、moved (同じタグで digest がちがう)、
   unpinned (digest がない)。`update` で old と moved を書きかえ (`pin` で unpinned にも)、コミットして push。image を出し

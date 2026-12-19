@@ -14,7 +14,7 @@
 //   pkg_rebuild いくつものパッケージを順に edit rebuild → build → test (と push)。えらび方と順は batch.rs
 //   pkg_update  新しい版の出たものをまとめて edit → build → test (と push)。update.rs
 //   pkg_image  docker/ などの ghcr.io の image のタグと digest を、ghcr.io のいちばん新しいものとくらべて書きかえる (image.rs)
-//   pkg_push   ai/repo とくらべて、変わるものを bin/gitea.sh repo で送る (署名つきの 1 コミット)
+//   pkg_push   ほかで送ったものを取りこみ、ai/repo とくらべて変わるものを bin/gitea.sh repo で送る (署名つきの 1 コミット)
 //   pkg_info   パッケージの身の上 (どこから取ってきて、どう作り、いまどこにあるか) を 1 つの JSON に (info.rs)。
 //              作ったものの記録は bin/mkpkg.sh が .PKGINFO の xdata に書く (aios の commit、PKGBUILD の blob、作った場所、
 //              使った source の sha256 か commit)
@@ -143,7 +143,7 @@ fn main() {
             Tool { name: "pkg_update", desc: "新しい版の出たものをまとめて上げる: names がなければ pkg_check の new のもの (daily なら CI の毎日の報告の new を、いま見なおして)。タグだけで tarball がまだないものと、見られなかったものは飛ばす。npm で入れるもの (.aios.json の pkg.linux.npm) はその版を書きかえるだけ、CI が作るもの (pkg/ci.json) は PKGBUILD を上げるだけ (main に push すると pkg.yml が作る。そのあと pkg_fetch)。ほかは pkg_edit で上げ、それを中に入れているもの (静的なライブラリ) といっしょに pkg_rebuild と同じく作って確かめる (c_deps で使うものを先に)。push ならみな通ったら pkg_push。dry で何をどう上げるかだけ。うしろで動く。さいごに、コミットして main に push するファイル (files) と次にすること (next)", args: UPDATE },
             Tool { name: "pkg_info", desc: "パッケージの身の上を 1 つの JSON に (ネットは見ないので、すぐ答える)。どこから取ってきたか (PKGBUILD の source と sha256、横の patch はいまの中身の sha256)、どう作るか (Zig、c_deps、静的か動的か、CI で作るもの (pkg/ci.json))、配布元 (pkg/upstream.json と pkg_check が見た最新)、いまの PKGBUILD を入れた commit、CPU ごと (aarch64 x86_64) の作ったもの (repo/ARCH の .PKGINFO: 版、作った日、中に入れた版 made、ai/repo に送った版)。bin/mkpkg.sh で作ったものには記録 (record): 作ったときの aios の commit (dirty なら commit 前の変更から)、PKGBUILD の blob とそれを入れた commit (current: いまの PKGBUILD と同じか)、作った場所 (local か GitHub Actions の run の URL)、使った source の sha256 か git の commit。notes に気になること: old (古い PKGBUILD で作った)、changed (作ったあとで patch が変わった)、dirty、missing (作るはずの CPU で作っていない)、unpushed (ai/repo の版より新しいか、ai/repo にない)、behind (ai/repo のほうが新しい: ほかで作って送った)、rebuild (中のライブラリが古い)、norecord (記録を書く前に作った。作りなおせばつく)。names がなければ、みなを build/aish-pkg/info.json (1 行に 1 つ) に書いて、種類ごとの名前だけ (all で 1 つ 1 行も)。CVE と新しい版は pkg_check", args: INFO },
             Tool { name: "pkg_image", desc: "リポジトリの中の ghcr.io の image (docker/ の Dockerfile と compose.yml、image/、.github/workflows/。ghcr.io/OWNER/NAME:TAG@sha256:DIGEST) を、ghcr.io のいちばん新しいもの (latest と同じ digest のタグ) とくらべる: ok、old (タグが古い)、moved (同じタグで digest がちがう)、unpinned (digest がない)。update で old と moved を新しいタグと digest に書きかえる (pin で unpinned にも digest を)。image を出しなおしたあと (image.yml) に。書きかえたらコミットして push", args: IMAGE },
-            Tool { name: "pkg_push", desc: "repo/aarch64 を ai/repo (git.syui.ai) に送る (bin/gitea.sh repo。署名つきの 1 コミット)。先に ai/repo とくらべて変わるもの (new / 上がる) を出す。pkg_test を通っていないものや、ai/repo のほうが新しいもの (消える・下がる) があれば止まる (force で送る)。うしろで動く", args: PUSH },
+            Tool { name: "pkg_push", desc: "repo/aarch64 を ai/repo (git.syui.ai) に送る (bin/gitea.sh repo。署名つきの 1 コミット)。先に、ほかで送ったもの (ai/repo にあって手元にないものと、ai/repo のほうが新しいもの。publish.sh の aikernel や CI の firefox など) を repo/aarch64 に取りこむ (adopted。ここで確かめたものを置きかえたときはそう書く: 送りたければ pkg_edit rebuild)。そのうえで ai/repo とくらべて変わるもの (new / 上がる) を出す。pkg_test を通っていないものがあれば止まる。force なら取りこまず、repo/aarch64 のまま送る (消す・下げるとき)。うしろで動く", args: PUSH },
             Tool { name: "pkg_edit", desc: "PKGBUILD の pkgver を配布元の最新 (か ver) にし、pkgrel を 1 に、sha256sums を取ってきたもので書きかえ、.aios.json の版と updated も変える。rebuild なら pkgrel を 1 つ上げるだけ (pkg_check の rebuild)。うしろで動くので、終わっていなければ running (大きな tarball や遅い配布元でも。もういちど呼ぶと続きを待つ)", args: EDIT },
         ],
     };
