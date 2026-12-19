@@ -245,6 +245,10 @@ atomic な印: TSYNC がほかのスレッドの cred を書くのと競らな�
    いちばんメモリ (rss) を持っているプロセス (init のほか) を SIGKILL で終わらせる (alloc の中では、表を変えている途中かも
    しれないので殺せない)。空きが戻れば `heap: back to normal`。予備もなければ panic (使っている量と割れぐあいを出す)
 
+取れなくなる前にも足す (`heap::crowded`): ヒープの 3/4 をこえて使っていたら、ページキャッシュの表とパスの覚えは入れるのを
+やめるが、RAM の 1/8 より多く空いていれば、その前に大きさの 1/8 ずつ足す (上限は同じ)。前はいまの大きさとだけくらべたので、
+tmpfs に大きな木があると、RAM が空いていてもページキャッシュを捨てつづけた (vm-check の ai-heap-crowded)。
+
 OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 でないあいだ) は、次を選ばない (Linux の oom_evaluate_task の
 MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。tmpfs の inode は上限 (ヒープの大きさ / 1 KiB) で ENOSPC (Linux の
 `nr_inodes`)。

@@ -6,7 +6,7 @@ use crate::spinlock::SpinLock;
 use crate::tlsf::{self, Tlsf};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// 使っているバイト (ヘッダこみ)、いちばん多かったとき、取れなかった回数 (/proc/ai/heap)。USED と PEAK を変えるのは HEAP の
 /// ロックを持っているときだけなので、読んで書くだけ (fetch_add のような読み書きの命令は TCG で重い)
@@ -503,11 +503,11 @@ fn reclaim(need: usize) -> bool {
     RECLAIMS.fetch_add(1, Relaxed);
     // まず自分の CPU の置き場を返す (そろった空きになるかもしれない)
     pcpu_drain();
-    let ok = if grow(need) {
+    let ok = if grow(need, GROW_CHUNK) {
         true
     } else if crate::vm::shrink_cache_try(1024) > 0 {
         // 捨てたページがまとまって、続いた空きができたかもしれない (できなくても、表の分はヒープに戻った)
-        grow(need);
+        grow(need, GROW_CHUNK);
         true
     } else {
         false
@@ -516,8 +516,45 @@ fn reclaim(need: usize) -> bool {
     ok
 }
 
-/// 区画を足す: GROW_CHUNK (足りなければ need の分まで半分ずつ) の続いたページ。上限 max_total まで
-fn grow(need: usize) -> bool {
+/// ヒープの 3/4 をこえて使っている。ページキャッシュの表 (vm.rs) とパスの覚え (vfs.rs) は、このとき入れるのをやめる。
+/// RAM に余裕があれば、その前に足す (足りたら false)。前はいまの大きさとだけくらべたので、RAM が 15 GB 空いていても、
+/// tmpfs に大きな木があるとページキャッシュを捨てつづけ、プログラムを起こすたびにディスクから読みなおしていた
+// [lockless]
+pub fn crowded() -> bool {
+    while tight() {
+        if !grow_early() {
+            return true;
+        }
+    }
+    false
+}
+
+/// crowded の、見るだけのもの (ロックを持っているところ用)
+// [lockless]
+pub fn tight() -> bool {
+    used() > size() / 4 * 3
+}
+
+/// 足せなかったら、この時刻 (tick) までは試さない (足せないあいだ、呼ばれるたびに空きをまとめなおさないように)
+static NEXT_EARLY: AtomicU64 = AtomicU64::new(0);
+
+/// 取れなくなる前に足す: 大きさの 1/8 (続いた空きがなければ GROW_CHUNK まで半分ずつ)。空きが RAM の 1/8 より少なければ
+/// 足さない (ヒープにしたページは戻らない)
+fn grow_early() -> bool {
+    let now = crate::timer::ticks();
+    let free = crate::kalloc::nfree() * crate::memlayout::PGSIZE;
+    if now < NEXT_EARLY.load(Relaxed) {
+        return false;
+    }
+    let ok = free > crate::memlayout::ram_size() / 8 && grow(GROW_CHUNK - 4 * ALIGN, size() / 8);
+    if !ok {
+        NEXT_EARLY.store(now + 100, Relaxed);
+    }
+    ok
+}
+
+/// 区画を足す: chunk (足りなければ need の分まで半分ずつ) の続いたページ。上限 max_total まで
+fn grow(need: usize, chunk: usize) -> bool {
     let total = TOTAL.load(Relaxed);
     let cap = max_total();
     if total >= cap {
@@ -526,14 +563,14 @@ fn grow(need: usize) -> bool {
     let page = crate::memlayout::PGSIZE;
     // ブロックと、区画の番兵とヘッダの分
     let least = (need + 4 * ALIGN).div_ceil(page) * page;
-    let mut chunk = GROW_CHUNK.max(least).min(cap - total);
+    let mut chunk = (chunk & !(page - 1)).max(least).min(cap - total);
     if chunk < least {
         return false;
     }
     loop {
         if let Some(p) = crate::kalloc::take_contiguous(chunk) {
             unsafe { HEAP.lock().add_region(p, chunk) };
-            TOTAL.store(total + chunk, Relaxed);
+            let total = TOTAL.fetch_add(chunk, Relaxed);
             GROWN.fetch_add(chunk, Relaxed);
             crate::println!("heap: grew by {} KiB to {} MiB (for {} bytes; {} KiB in use)", chunk / 1024, (total + chunk) >> 20, need, USED.load(Relaxed) / 1024);
             return true;

@@ -2558,7 +2558,7 @@ fn lookup_by_root<T>(cwd: &str, path: &str, follow: bool, f: &impl Fn(&str, &Ino
         Ok(_) => true,
         Err(e) => *e == -ENOENT,
     };
-    if keep && t.ok && t.dirs.iter().all(Pass::valid) && !PATHS_ALL.load(core::sync::atomic::Ordering::Relaxed) && !heap_crowded() {
+    if keep && t.ok && t.dirs.iter().all(Pass::valid) && !PATHS_ALL.load(core::sync::atomic::Ordering::Relaxed) && !crate::heap::crowded() {
         let max = paths_max();
         if cache.len() >= max {
             // 古いものと、前にいっぱいになったときから引かれなかったものを捨てる (引かれたものは印を消して残す)。
@@ -2861,11 +2861,6 @@ fn paths_max() -> usize {
     (crate::heap::size() / 16384).clamp(2048, 16384)
 }
 
-/// ヒープがこれより混んでいたら覚えない (vm.rs のページの表と同じ)
-fn heap_crowded() -> bool {
-    crate::heap::used() > crate::heap::size() / 4 * 3
-}
-
 /// マウントやルートが変わった: パスの覚えを全部捨てる (次に引くときに)
 pub fn names_changed() {
     PATHS_ALL.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -2946,7 +2941,7 @@ pub fn forget_ino(id: (usize, u64)) {
 /// d_instantiate: 作ったあとの stat や open は、引かずに答える)。親を覚えているときだけ (通ったディレクトリと
 /// 通れるかは親の覚えから)。リンクは作らないもの (ふつうのファイルとディレクトリ) だけ。follow ありの答え (stat、open)
 pub fn remember_new(full: &str, parent: &InodeRef, name: &str, ino: &InodeRef) {
-    if !ino.path_cacheable() || heap_crowded() || PATHS_ALL.load(core::sync::atomic::Ordering::Relaxed) {
+    if !ino.path_cacheable() || crate::heap::crowded() || PATHS_ALL.load(core::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let cache = PATHS.get();

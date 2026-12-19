@@ -503,12 +503,6 @@ fn priv_max() -> usize {
 /// 表の 1 枚がヒープを使うおおよそのバイト (はかったもの)
 const PRIV_ENTRY_BYTES: usize = 96;
 
-/// ヒープがこれより混んでいたら、表に入れない (読んだページはそのまま使う)
-// [lockless]
-fn heap_crowded() -> bool {
-    crate::heap::used() > crate::heap::size() / 4 * 3
-}
-
 /// 次に捨てる (表をなめる) のは、表がこの数をこえたとき。捨てても減らなければ (みな写されている)、
 /// しばらく (priv_max / 8 枚ふえるまで) なめない: 読みこむたびに表をなめると、それだけで重い
 static NEXT_SHRINK: AtomicUsize = AtomicUsize::new(0);
@@ -939,7 +933,7 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
         }
         for (index, page) in pages {
             let key = (id.0, id.1, index);
-            if !room || c.pages.len() >= max || heap_crowded() {
+            if !room || c.pages.len() >= max || crate::heap::tight() {
                 if !c.pages.get(&key).is_some_and(|p| p.page == page) {
                     // 表に入れられない。前の版のページが残っていたら (ないはず) それも
                     if let Some(o) = c.pages.remove(&key) {
@@ -989,10 +983,10 @@ fn make_room() -> bool {
         NEXT_SHRINK.store(PRIV.lock().pages.len() + max / 8, Ordering::Relaxed);
     }
     // ヒープが混んでいたら、写されていないものを捨てる。それでも混んでいれば表に入れない
-    if heap_crowded() {
+    if crate::heap::crowded() {
         shrink_cache(max / 8);
     }
-    !heap_crowded()
+    !crate::heap::tight()
 }
 
 /// read が読んだ穴のページ foff を holes に (版は (mtime, size)。読んでいるあいだにどこかのファイルが変わった
