@@ -684,6 +684,10 @@ impl Term {
             self.title = Some(t.to_string());
         } else if let Some(m) = s.strip_prefix("133;") {
             self.shell_mark(m);
+        } else if let Some((n @ ("10" | "11"), "?")) = s.split_once(';') {
+            // 字と地の色は、と聞かれたら (vim は、これで background=dark か light かを決める)
+            let [_, r, g, b] = if n == "10" { FG } else { BG }.to_be_bytes();
+            self.reply.extend_from_slice(format!("\x1b]{n};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\").as_bytes());
         }
     }
 
@@ -921,6 +925,10 @@ mod tests {
         assert!(t.reply.is_empty());
         t.feed(b"\x1b[c");
         assert_eq!(t.reply, b"\x1b[?6c");
+        t.reply.clear();
+        t.feed(b"\x1b]11;?\x07\x1b]11;#ffffff\x07");
+        let [_, r, g, b] = BG.to_be_bytes();
+        assert_eq!(t.reply, format!("\x1b]11;rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\").as_bytes());
     }
 
     /// aish の印から、コマンドの出力と終わりの番号がわかる
