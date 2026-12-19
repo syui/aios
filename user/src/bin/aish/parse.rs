@@ -386,13 +386,21 @@ impl Parser {
             }
         };
         let start = self.pos;
+        if open == '(' {
+            let end = crate::expand::close_paren(&self.src, self.pos + 1);
+            if end >= self.src.len() {
+                return Err(Error::Incomplete);
+            }
+            self.pos = end + 1;
+            w.extend(&self.src[start..self.pos]);
+            return Ok(());
+        }
         self.pos += 2;
         let mut depth = 1;
         while depth > 0 {
             match self.at(0) {
                 None => return Err(Error::Incomplete),
                 Some('\\') => self.pos += 2,
-                Some('\'') if open == '(' => self.pos = self.find('\'', self.pos + 1)? + 1,
                 Some('"') => {
                     self.pos += 1;
                     let mut tmp = String::new();

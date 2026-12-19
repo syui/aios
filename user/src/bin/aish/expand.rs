@@ -66,28 +66,135 @@ impl Out {
     }
 }
 
+/// i の ( を閉じる ) の位置 (なければ cs の長さ)。クォート、\、$( )、${ }、` `、行の終わりまでの #、ヒアドキュメントの中身は
+/// 飛ばし、case の「パターン)」の ) は数えない
+pub fn close_paren(cs: &[char], i: usize) -> usize {
+    let quote = |mut j: usize, q: char, esc: bool| {
+        j += 1;
+        while j < cs.len() && cs[j] != q {
+            j += if esc && cs[j] == '\\' { 2 } else { 1 };
+        }
+        j
+    };
+    let arith = cs.get(i + 1) == Some(&'(');
+    let mut depth = 0;
+    let mut cases: Vec<usize> = vec![]; // 開いている case のある ( の深さ
+    let mut header = false; // case と in のあいだ
+    let mut command = true; // ここの語はコマンドの名前 (case と esac は、そこでだけ特別)
+    let mut docs: Vec<(String, bool)> = vec![]; // つぎの行から始まるヒアドキュメント (終わりの語、<<- か)
+    let mut j = i;
+    while j < cs.len() {
+        let c = cs[j];
+        let begin = j == i || cs[j - 1].is_whitespace() || matches!(cs[j - 1], ';' | '&' | '|' | '(' | ')');
+        match c {
+            '\\' => j += 1,
+            '\'' => {
+                j = quote(j, '\'', j > 0 && cs[j - 1] == '$');
+                command = false;
+            }
+            '"' => {
+                j = dquote_end(cs, j);
+                command = false;
+            }
+            '`' => {
+                j = quote(j, '`', true);
+                command = false;
+            }
+            '$' if cs.get(j + 1) == Some(&'(') => {
+                j = close_paren(cs, j + 1);
+                command = false;
+            }
+            '$' if cs.get(j + 1) == Some(&'{') => {
+                j = matching(cs, j + 1, '{', '}');
+                command = false;
+            }
+            '#' if begin && !arith => {
+                while j + 1 < cs.len() && cs[j + 1] != '\n' {
+                    j += 1;
+                }
+            }
+            '<' if !arith && cs[j..].starts_with(&['<', '<', '<']) => j += 2,
+            '<' if !arith && cs.get(j + 1) == Some(&'<') => {
+                let strip = cs.get(j + 2) == Some(&'-');
+                j += 2 + strip as usize;
+                while matches!(cs.get(j), Some(' ' | '\t')) {
+                    j += 1;
+                }
+                let mut word = String::new();
+                while let Some(&x) = cs.get(j).filter(|x| !x.is_whitespace() && !matches!(x, ';' | '&' | '|' | '<' | '>' | '(' | ')')) {
+                    if !matches!(x, '\'' | '"' | '\\') {
+                        word.push(x);
+                    }
+                    j += 1;
+                }
+                docs.push((word, strip));
+                continue;
+            }
+            '\n' => {
+                command = true;
+                for (word, strip) in docs.drain(..) {
+                    // 終わりの語の行まで。なければ、ヒアドキュメントではなかった ((( x << 2 )) など)
+                    let mut k = j + 1;
+                    while k < cs.len() {
+                        let end = cs[k..].iter().position(|&x| x == '\n').map_or(cs.len(), |p| k + p);
+                        let line: String = cs[k..end].iter().collect();
+                        if if strip { line.trim_start_matches('\t') } else { &line } == word {
+                            j = end - 1;
+                            break;
+                        }
+                        k = end + 1;
+                    }
+                }
+            }
+            ';' | '&' | '|' => command = true,
+            '(' => {
+                depth += 1;
+                command = true;
+            }
+            ')' if cases.last() == Some(&depth) && !header => command = true,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ if begin && !arith && !c.is_whitespace() => {
+                let n = cs[j..].iter().take_while(|x| !x.is_whitespace() && !matches!(x, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\'' | '"' | '`' | '$' | '\\')).count();
+                let w: String = cs[j..j + n].iter().collect();
+                match w.as_str() {
+                    "case" if command => {
+                        cases.push(depth);
+                        (header, command) = (true, false);
+                    }
+                    "in" if header => (header, command) = (false, true),
+                    "esac" if command && cases.last() == Some(&depth) => {
+                        cases.pop();
+                        command = false;
+                    }
+                    "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "{" | "!" | "time" if command => {}
+                    _ => command = false,
+                }
+                j += n.max(1) - 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    cs.len()
+}
+
 /// i から始まる open に対応する close の位置 (クォートと \ を飛ばす)
 fn matching(cs: &[char], i: usize, open: char, close: char) -> usize {
+    if open == '(' {
+        return close_paren(cs, i);
+    }
     let mut depth = 0;
     let mut j = i;
     while j < cs.len() {
         match cs[j] {
             '\\' => j += 1,
-            '\'' if open == '(' => {
-                j += 1;
-                while j < cs.len() && cs[j] != '\'' {
-                    j += 1;
-                }
-            }
-            '"' => {
-                j += 1;
-                while j < cs.len() && cs[j] != '"' {
-                    if cs[j] == '\\' {
-                        j += 1;
-                    }
-                    j += 1;
-                }
-            }
+            '"' => j = dquote_end(cs, j),
+            '$' if cs.get(j + 1) == Some(&'(') => j = close_paren(cs, j + 1),
             c if c == open => depth += 1,
             c if c == close => {
                 depth -= 1;
@@ -100,6 +207,20 @@ fn matching(cs: &[char], i: usize, open: char, close: char) -> usize {
         j += 1;
     }
     cs.len()
+}
+
+/// cs[i] の " を閉じる " の位置 (なければ終わり)。中の $(...) は、その中の " ごと飛ばす
+fn dquote_end(cs: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < cs.len() && cs[j] != '"' {
+        match cs[j] {
+            '\\' => j += 1,
+            '$' if cs.get(j + 1) == Some(&'(') => j = matching(cs, j + 1, '(', ')'),
+            _ => {}
+        }
+        j += 1;
+    }
+    j.min(cs.len())
 }
 
 /// ブレース展開 (bash と zsh): a{b,c}d → abd acd、{1..3} → 1 2 3、{a..c} → a b c。
@@ -117,16 +238,7 @@ pub fn braces(w: &str) -> Option<Vec<String>> {
                 }
                 i += 1;
             }
-            '"' => {
-                i += 1;
-                while i < cs.len() && cs[i] != '"' {
-                    if cs[i] == '\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i += 1;
-            }
+            '"' => i = dquote_end(&cs, i) + 1,
             '$' if matches!(cs.get(i + 1), Some('{' | '(')) => {
                 let (o, c) = if cs[i + 1] == '{' { ('{', '}') } else { ('(', ')') };
                 i = matching(&cs, i + 1, o, c) + 1;
@@ -140,13 +252,15 @@ pub fn braces(w: &str) -> Option<Vec<String>> {
                 while j < cs.len() {
                     match cs[j] {
                         '\\' => j += 1,
-                        '\'' | '"' => {
-                            let q = cs[j];
+                        '"' => j = dquote_end(&cs, j),
+                        q @ ('\'' | '`') => {
                             j += 1;
                             while j < cs.len() && cs[j] != q {
                                 j += 1;
                             }
                         }
+                        '$' if cs.get(j + 1) == Some(&'(') => j = matching(&cs, j + 1, '(', ')'),
+                        '$' if cs.get(j + 1) == Some(&'{') => j = matching(&cs, j + 1, '{', '}'),
                         '{' => depth += 1,
                         '}' => {
                             depth -= 1;

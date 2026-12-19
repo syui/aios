@@ -108,3 +108,17 @@ echo a; set -n; echo b; nope	a
 set -n && echo b; echo c	
 sh -c 'kill -KILL $$' | cat; echo $?	sh: Killed: sh -c 'kill -KILL $$' | cat|0
 set -f; for x in /et* 'a b'; do echo $x; done; set +f; echo /et*	/et*|a b|/etc
+# $( ) の中: 二重引用符の中の { } は広げない、case の「パターン)」は終わりでない (答えは bash 5.3。3.2 は広げてしまう)
+echo "$(echo "{a,b}")" {c,d}	{a,b} c d
+echo "a$(echo ")" "{p,q}")"{1,2}	a) {p,q}1 a) {p,q}2
+echo "$(echo "$(echo "{a,b}")")" {1,2}	{a,b} 1 2
+echo {a,"b\",c"}	a b",c
+echo {a,$(echo b,c)} {a,`echo b,c`}	a b,c a b,c
+echo $(case x in x) echo hi;; esac){1,2}	hi1 hi2
+echo "$(case x in x) echo "{a,b}";; esac)"{1,2}	{a,b}1 {a,b}2
+echo $(case $(echo x) in x) case y in y) echo in;; esac;; *) echo no;; esac) end	in end
+echo $(echo case in esac) ok	case in esac ok
+echo $(echo $((1<<3)) "a") b	8 a b
+echo $(cat <<< "here)") h	here) h
+eval 'echo $(echo a # it'"'"'s a ) comment'$'\n''echo b)'	a b
+eval 'echo "$(cat <<EOF'$'\n''it'"'"'s ) "open {a,b}'$'\n''EOF'$'\n'')" end'	it's ) "open {a,b} end
