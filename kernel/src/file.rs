@@ -262,13 +262,13 @@ pub trait FileOps: core::any::Any {
     fn dio_align(&self) -> Option<(u32, u32)> {
         None
     }
-    /// RWF_ATOMIC で pos に書く (atomic_unit のあるものだけ)。入れ物は segs 個で、はじめは addr、みなで len バイト。
-    /// たしかめてから fill で中身を写させる (さわれなければ EFAULT)
-    #[allow(clippy::too_many_arguments)]
     /// ディスク (bdev が Some) の fsync と fdatasync (Linux の blkdev_fsync: 書きこみのキャッシュをディスクへ)
     fn fsync(&self) -> Result<(), i64> {
         Ok(())
     }
+    /// RWF_ATOMIC で pos に書く (atomic_unit のあるものだけ)。入れ物は segs 個で、はじめは addr、みなで len バイト。
+    /// たしかめてから fill で中身を写させる (さわれなければ EFAULT)
+    #[allow(clippy::too_many_arguments)]
     fn write_atomic(&self, _pos: u64, _segs: usize, _addr: usize, _len: usize, _direct: bool, _nowait: bool, _fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
         Err(-95)
     }

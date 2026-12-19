@@ -337,8 +337,24 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   atomic_write_* と、statx の STATX_WRITE_ATOMIC (unit_min、unit_max、segments_max は 1) と STATX_DIOALIGN に。物理
   ブロックはその大きさまで (NPWG と NOWS の io_min と io_opt も)。pwritev2 の RWF_ATOMIC は、そろって始まる区画と
   ディスクを O_DIRECT で開いたときだけ (ほかは EOPNOTSUPP)。しくじりの順は blkdev_write_iter と同じで、1 つの Write の
-  コマンドで書く (分けなければならないものは書かない)。ext4 のファイルは statx の印だけ (0: aios の ext4 はまだ
-  うけつけない)。たしかめは test/atomicw.c (ldiff --root で 28 行同じ。NVMe は blkqueue と同じに Linux に足す)
+  コマンドで書く (分けなければならないものは書かない)。ext4 のファイルは、ディスクがブロックをちぎれずに書けるとき
+  (4 KiB の LBA の NVMe と 4 KiB のブロックの ext4: Linux の ext4_atomic_write_init の s_awu_min と s_awu_max。
+  1 LBA の 512 バイトしかちぎれずに書けないディスクではできない) の O_DIRECT の RWF_ATOMIC を、Linux の
+  ext4_file_write_iter と同じ順にたしかめ (長さ、O_DIRECT、変えられない、スワップ、RLIMIT_FSIZE と大きさの上限、
+  入れ物 1 つ・2 のべき・そろった位置、メモリのそろえ、さわれない)、ブロックのキャッシュに書いたそのブロックを、
+  すぐ 1 つの Write のコマンドでディスクへも書く (キャッシュは書き残しのまま: あとの書き出しは同じ中身を書くだけ。
+  放したブロックはコミットまで取らないので、中身を先に書いてよい)。statx も unit_min、unit_max、segments_max と
+  unit_max_opt。たしかめは test/atomicw.c (ldiff --root で 28 行同じ。NVMe は blkqueue と同じに Linux に足す) と
+  test/ext4atomic.c (4 KiB の LBA の NVMe から起こし、Linux はその NVMe の ext4 の区画をマウントして、ldiff --root
+  ext4atomic @home /dev/nvme0n1p1 で 51 行同じ。ちぎれずに書けないディスクでも 51 行同じ)
+- 4 KiB の LBA の NVMe (4Kn: nvme format で LBA を 4 KiB にしたもの): 区画表は LBA の大きさで読み (GPT の頭は
+  LBA 1、区画の場所は LBA で)、LBA にそろわない読み書き (ext4 のスーパーブロックの 1 KiB など) は、まわりの LBA を
+  読んで写す (書くなら書きもどす)。ext4 のブロックが LBA より小さければマウントしない (Linux の sb_set_blocksize の
+  bad block size)。QEMU では、イメージを test/gpt4k.py で 4 KiB のセクタの GPT にして、AIOS_DISK=IMG
+  AIOS_DISK_BUS=nvme AIOS_QEMU_ARGS="-global nvme.logical_block_size=4096 -global nvme.physical_block_size=4096"
+  で起こす。たしかめは test/blkqueue.c と test/blkdev.c (ldiff --root。Linux の -device nvme にも
+  logical_block_size=4096,physical_block_size=4096: blkqueue は 206 行同じ、blkdev はディスクの大きさ (と
+  HDIO_GETGEO の cylinders) と discard_granularity (QEMU のうしろの形のちがい) のほかは同じ)
 - ディスクの数 (/proc/diskstats の 20 列と /sys/block/*/stat の 17 列: Linux の diskstats_show と part_stat_show): 読み、
   書き、捨てる (BLKDISCARD と fstrim) の回数・セクタ・ms と、flush の回数・ms。数えかたは Linux と同じで、0 にする
   (Write Zeroes) は書いた数に、捨てるのと 0 にするのはドライバに出したコマンドごとに 1 回、flush はディスク全体にだけ

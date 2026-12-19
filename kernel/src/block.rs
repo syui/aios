@@ -290,7 +290,7 @@ pub fn add_disk(mut g: Gendisk, sectors: u64) -> u8 {
     g.ro_set = !write_all() as u32;
     g.seq = DISKSEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let (read, key) = (g.read, g.key);
-    for f in scan_parts(&|s, b| read(key, s, b, true), sectors) {
+    for f in scan_parts(&|s, b| read(key, s, b, true), sectors, 1) {
         g.parts.push(Part { start: f.start, len: f.len, num: f.num, disk });
         g.uuids.push(f.uuid);
         g.kinds.push(f.kind);
@@ -378,15 +378,22 @@ struct Found {
 }
 
 /// 区画表 (Linux の block/partitions の msdos と efi: MBR の 4 つと GPT。区画はディスクの終わりまでに切る)
-fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) -> alloc::vec::Vec<Found> {
+fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64, spl: u64) -> alloc::vec::Vec<Found> {
     let mut out = alloc::vec::Vec::new();
     let mut head = [0u8; SECTOR * 2];
-    if read(0, &mut head).is_err() || head[510] != 0x55 || head[511] != 0xaa {
+    if read(0, &mut head[..SECTOR]).is_err() || head[510] != 0x55 || head[511] != 0xaa {
         return out;
     }
-    let fit = |start: u64, len: u64| (start < sectors).then(|| (start, len.min(sectors - start)));
+    // 表の番号は LBA (4 KiB の LBA のディスクは 8 セクタ: Linux の msdos.c と efi.c も論理ブロックで数える)
+    let fit = |start: u64, len: u64| {
+        let (start, len) = (start.saturating_mul(spl), len.saturating_mul(spl));
+        (start < sectors).then(|| (start, len.min(sectors - start)))
+    };
     if head[446 + 4] == 0xee {
         // GPT (保護用の MBR の後ろ、LBA 1 にヘッダー)
+        if read(spl, &mut head[SECTOR..]).is_err() {
+            return out;
+        }
         let h = &head[SECTOR..SECTOR * 2];
         if &h[0..8] != b"EFI PART" {
             return out;
@@ -398,7 +405,7 @@ fn scan_parts(read: &dyn Fn(u64, &mut [u8]) -> Result<(), i64>, sectors: u64) ->
             return out;
         }
         let mut table = alloc::vec![0u8; (count * esize).div_ceil(SECTOR) * SECTOR];
-        if read(lba, &mut table).is_err() {
+        if read(lba.saturating_mul(spl), &mut table).is_err() {
             return out;
         }
         for i in 0..count {
@@ -1089,6 +1096,33 @@ fn atomic_write(
     r.map(|_| n)
 }
 
+/// root の区画の sector へ、buf (ext4 のブロック 1 つ: extfs がたしかめた大きさとそろえ) をちぎれずに 1 つのコマンドで
+/// 書く (Linux の ext4 の DIO の REQ_ATOMIC の bio)。ちぎれずに書けない区画は EOPNOTSUPP
+pub fn write_atomic_root(sector: u64, buf: &[u8]) -> Result<(), i64> {
+    let p = root();
+    let n = (buf.len() / SECTOR) as u64;
+    if sector + n > p.len || crate::debug::should_fail_io() {
+        return Err(-5);
+    }
+    if read_only(&p) {
+        return Err(-30);
+    }
+    if part_atomic(&p).is_none() {
+        return Err(-95);
+    }
+    // 書いた人の write_bytes は、extfs がブロックのキャッシュに入れたときに数えている
+    let _p = crate::prof::span("block:write");
+    let t0 = crate::timer::uptime_ns();
+    crate::trace::blk(true, p.start + sector, n);
+    let r = match dev() {
+        Ok(Dev::Nvme) if p.disk == 0 => nvme::write_atomic(p.start + sector, buf),
+        _ => Err(-95),
+    };
+    crate::trace::blk_done(t0);
+    count(&p, true, p.start + sector, n, t0);
+    r
+}
+
 /// ドライバの言うままのディスクの形
 fn hw_limits(p: &Part) -> Limits {
     match dev() {
@@ -1458,7 +1492,11 @@ fn scan_first(d: Dev, want: Option<&Want>) -> Option<(Part, Option<Part>)> {
         return Some((ROOT.val(), None));
     }
     let (mut root, mut boot) = (None, None);
-    for f in scan_parts(&|s, b| raw_read(d, s, b), whole.unwrap_or(u64::MAX)) {
+    let spl = match d {
+        Dev::Nvme => (nvme::lba_size() / SECTOR) as u64,
+        _ => 1,
+    };
+    for f in scan_parts(&|s, b| raw_read(d, s, b), whole.unwrap_or(u64::MAX), spl) {
         let p = Part { start: f.start, len: f.len, num: f.num, disk: 0 };
         PARTS.get_mut().push(p);
         if root.is_none() && want.map_or(f.kind == Kind::Root, |w| w.is(&p, &f.uuid)) {
