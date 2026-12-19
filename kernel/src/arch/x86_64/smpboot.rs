@@ -292,6 +292,24 @@ fn passed(cpu: usize, e: u64) -> bool {
     done >= e || tlb(cpu).need.load(Ordering::SeqCst) == done || crate::vm::may_be_loaded(cpu, 0)
 }
 
+/// カーネルのスタックを外した (項目を 0 にした) あと: どの CPU にも、ユーザーへ戻る前か、ほかの表を載せるときに消すように頼む
+/// (スタックの写しには G がないので、ユーザーの TLB といっしょに消える)。大きなロックを待つ CPU があるかもしれないので、
+/// 待たない。済んだかは kstacks_flushed に、この番号で
+pub fn flush_kstacks() -> u64 {
+    let e = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    for c in 0..crate::smp::online() {
+        tlb(c).need.fetch_max(e, Ordering::SeqCst);
+    }
+    super::paging::flush_all_local();
+    e
+}
+
+/// flush_kstacks のときに外したスタックの写しが、どの CPU にももうないか。大きなロックを持って (どの表も載せていない CPU は、
+/// 次にスレッドを走らせる前に CR3 を書くので、それまでスタックには触らない)
+pub fn kstacks_flushed(e: u64) -> bool {
+    (0..crate::smp::online()).all(|c| passed(c, e))
+}
+
 /// 外して shootdown したページ表のページを返す
 // [lockless]
 pub fn retire_table(page: *mut u8) {

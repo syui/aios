@@ -115,7 +115,7 @@ core::arch::global_asm!(
 .endm
 
 // EL1 (SP_EL1) から入るところ: カーネルのスタックのあふれ (Linux の VMAP_STACK の kernel_ventry): 置く前に、sp の
-// 14 ビットめを見る (memlayout::map_kstacks: 写したスタックの中なら 0、下のガードなら 1)。レジスタをこわさずに見る
+// 14 ビットめを見る (memlayout::KSTACK_VA: 写したスタックの中なら 0、下のガードなら 1)。レジスタをこわさずに見る
 // (sp に x0 を足しておき、x0 = sp をつくり、もどす)。1 なら x0 を sp_el0 に置いて (EL1 のあいだ sp_el0 は使っておらず、
 // trap_common が置いて trap_ret がもどす)、sp が写したスタックの L1 の中かを見る。CPU ごとのスタック (起動とスケジューラ)
 // はそこになく、14 ビットめが 1 でもあふれではない

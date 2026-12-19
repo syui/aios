@@ -52,7 +52,7 @@
 //               panic [TEXT]  カーネルを panic させる (root だけ。panic の出力とバックトレースを確かめる。Linux の
 //                             sysrq-trigger の c と同じ)
 //               stack exhaust  カーネルのスタックをわざとあふれさせる (root だけ。ガードのページで止まって panic するかを
-//                             確かめる: memlayout::map_kstacks。Linux の lkdtm の EXHAUST_STACK と同じ)
+//                             確かめる: kstack.rs。Linux の lkdtm の EXHAUST_STACK と同じ)
 use alloc::format;
 use alloc::string::String;
 use crate::debug::esc;
@@ -143,7 +143,7 @@ pub fn mem_json() -> String {
         hreserve,
         hemerg,
         crate::oom::kills(),
-        crate::proc::kstack_bytes(),
+        crate::kstack::mapped_bytes(),
         crate::vm::page_cache_json(),
         shp,
         shd,

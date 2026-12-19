@@ -6,9 +6,10 @@
 // スレッドは mm (アドレス空間) と files を共有する Proc。
 use crate::arch::switch::{forkret, fp_load, fp_save, swtch, Context};
 pub use crate::arch::switch::FpState;
-use crate::cell::{Bkl, PerCpu, Raw};
+use crate::cell::{Bkl, PerCpu};
 use crate::exec::{self, Image};
 use crate::file::{self, FileRef, Kind};
+use crate::kstack;
 use crate::smp::MAXCPU;
 use crate::trap::TrapFrame;
 use crate::vm::PageTable;
@@ -16,9 +17,11 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::sync::atomic::AtomicPtr;
 
-/// プロセスとスレッドの数の上限 (スレッドも 1 つずつ使う。Firefox のように数十のスレッドを持つものがある)
-pub const NPROC: usize = 512;
+/// プロセスとスレッドの数の上限 (スレッドも 1 つずつ使う)。Linux の pid_max の既定と同じ。メモリの少ない機械では、その前に
+/// max_threads (RAM の 1/8 がスタックになる数) で止まる。表の Proc もカーネルのスタックも、使う分だけ取る (slot_mem と kstack.rs)
+pub const NPROC: usize = 32768;
 /// 開けるファイルの数の上限 (RLIMIT_NOFILE のハードの上限)。fd の表は使う分だけ伸びる
 pub const NOFILE: usize = 65536;
 /// はじめのソフトの上限 (Linux と同じ 1024。setrlimit で NOFILE まで上げられる)
@@ -71,10 +74,6 @@ use crate::memlayout::KSTACK_SIZE;
 /// カーネルのスタックのページの数 (memory の入れものに数える: memcg::charge_stack)
 const KSTACK_PAGES: u64 = (KSTACK_SIZE / crate::memlayout::PGSIZE) as u64;
 
-/// カーネルのスタックの全部のバイト (/proc/ai/mem)
-pub fn kstack_bytes() -> usize {
-    NPROC * KSTACK_SIZE
-}
 pub const MMAP_BASE: usize = 0x10_0000_0000;
 
 pub const EINTR: i64 = 4;
@@ -620,6 +619,8 @@ pub fn io_counts(p: &Proc, thread: bool) -> [u64; 7] {
 }
 
 pub struct Proc {
+    /// 表の番号 (slot_mem が入れて、変わらない)
+    idx: u16,
     pub state: State,
     /// 走っている (最後に走った) CPU
     pub cpu: usize,
@@ -934,6 +935,8 @@ pub struct Proc {
     tm: Link,
     /// 走れるものの並びのつなぎ (RUNQ)
     rq: Link,
+    /// pid のハッシュごとの並びのつなぎ (PIDS)
+    ph: Link,
     /// 子 (fork したプロセス。スレッドは入らない) の並びの先頭と末尾のスロット。代表スレッドが持つ (Linux の
     /// children)。wait4 と、終わるときに子を init にわたすのは、これだけを見る (前は生きているものをみな見ていた)
     kids: (u16, u16),
@@ -948,6 +951,7 @@ pub struct Proc {
 
 impl Proc {
     const UNUSED: Self = Self {
+        idx: 0,
         state: State::Unused,
         cpu: 0,
         pid: 0,
@@ -1105,6 +1109,7 @@ impl Proc {
         wq: Link::NONE,
         tm: Link::NONE,
         rq: Link::NONE,
+        ph: Link::NONE,
         kids: (NONE, NONE),
         sib: Sib::NONE,
         poll_keys: None,
@@ -1145,11 +1150,12 @@ impl Proc {
         self.mm.as_ref().map_or(0, |m| m.id())
     }
 
-    fn slot(&self) -> usize {
-        (self as *const Proc as usize - PROCS.ptr() as usize) / size_of::<Proc>()
+    /// 表の番号 (0..NPROC)
+    pub fn slot(&self) -> usize {
+        self.idx as usize
     }
 
-    /// カーネルのスタックは KSTACKS を、ガードをはさんで写したところで使う (memlayout::map_kstacks)
+    /// カーネルのスタックの番地は、表の番号で決まる (kstack.rs)
     fn kstack_top(&self) -> usize {
         crate::memlayout::KSTACK_VA + self.slot() * crate::memlayout::KSTACK_STRIDE + KSTACK_SIZE
     }
@@ -1219,19 +1225,64 @@ impl Proc {
     }
 }
 
-#[repr(C, align(4096))]
-struct KStacks([[u8; KSTACK_SIZE]; NPROC]);
+/// プロセスとスレッドの表 (procs())。番号ごとの Proc は、はじめて使うときにヒープから取り (slot_mem)、返さない: スロットが空いて
+/// いても (Unused)、番号から引いたものを見てよい。前は Proc の配列を bss に置いていて、上限を大きくできなかった
+static PROCS: [AtomicPtr<Proc>; NPROC] = [const { AtomicPtr::new(core::ptr::null_mut()) }; NPROC];
 
-/// スレッドごとのカーネルのスタック (番地を切りかえと例外の入口に渡すだけ。中はそのスレッドが使う)。ここをじかには
-/// 使わず、ガードのページをはさんで写したところ (kstack_top) で使う
-static KSTACKS: Raw<KStacks> = Raw::new(KStacks([[0; KSTACK_SIZE]; NPROC]));
+/// 表の入口 (中身はない。procs()[i] が PROCS の i 番の Proc)
+pub struct Procs;
 
-/// カーネルのスタックを、ガードのページをはさんで写す (Linux の VMAP_STACK)。KPTI を決めたあと、最初の Proc の前に
-pub fn map_kstacks() {
-    crate::memlayout::map_kstacks(KSTACKS.ptr() as usize);
+impl Procs {
+    /// i 番の Proc。番号は、大きなロックを持って (か、自分の CPU がスケジューラで) 受けとったものなので、Relaxed でよい
+    #[inline]
+    // [lockless]
+    fn at(i: usize) -> *mut Proc {
+        let p = PROCS[i].load(core::sync::atomic::Ordering::Relaxed);
+        assert!(!p.is_null(), "proc: slot {} was never used", i);
+        p
+    }
 }
-/// プロセスとスレッドの表 (procs())
-static PROCS: Raw<[Proc; NPROC]> = Raw::new([const { Proc::UNUSED }; NPROC]);
+
+impl core::ops::Index<usize> for Procs {
+    type Output = Proc;
+    #[inline]
+    // [lockless]
+    fn index(&self, i: usize) -> &Proc {
+        unsafe { &*Procs::at(i) }
+    }
+}
+
+impl core::ops::IndexMut<usize> for Procs {
+    #[inline]
+    fn index_mut(&mut self, i: usize) -> &mut Proc {
+        unsafe { &mut *Procs::at(i) }
+    }
+}
+
+/// i 番の Proc のメモリを (まだなければ) 用意する。取れなければ false
+fn slot_mem(i: usize) -> bool {
+    if !PROCS[i].load(core::sync::atomic::Ordering::Relaxed).is_null() {
+        return true;
+    }
+    // ヒープは 16 バイトにしかそろわない (x86_64 の FpState は 64) ので、その分を足して取る
+    const A: usize = align_of::<Proc>();
+    let Ok(l) = core::alloc::Layout::from_size_align(size_of::<Proc>() + A, 16) else { return false };
+    let raw = {
+        let _f = crate::heap::fallible();
+        unsafe { alloc::alloc::alloc(l) }
+    };
+    if raw.is_null() {
+        return false;
+    }
+    let p = (raw as usize).next_multiple_of(A) as *mut Proc;
+    unsafe {
+        p.write(Proc::UNUSED);
+        (*p).idx = i as u16;
+    }
+    PROCS[i].store(p, core::sync::atomic::Ordering::Release);
+    true
+}
+
 /// CPU ごと: いま走らせている Proc の添字と、スケジューラの文脈
 static CURRENT: PerCpu<Option<usize>> = PerCpu::new([None; crate::smp::MAXCPU]);
 static SCHEDULER: PerCpu<Context> = PerCpu::new([Context::ZERO; crate::smp::MAXCPU]);
@@ -1404,17 +1455,24 @@ static NEXT_PID: Bkl<u32> = Bkl::new(1);
 /// ほかにはロックを持っても変えないところ (fd の表を持つ Rc、アドレス空間、資格情報を読むなど: syscall::fast)。
 /// Proc ごとに守り手がちがうので Bkl にはしない (Bkl にすると、速い道の current() がみな unlocked に出る)
 // [lockless]
-pub fn procs() -> &'static mut [Proc; NPROC] {
-    unsafe { &mut *PROCS.ptr() }
+pub fn procs() -> &'static mut Procs {
+    // SAFETY: Procs は大きさが 0 (読み書きするものはない)
+    unsafe { core::ptr::NonNull::dangling().as_mut() }
 }
 
 // 使っているかもしれないスロットの印 (1 ビットが 1 つ)。見て回るところ (起こす、選ぶ、探す) が NPROC ぜんぶを
 // 見ないように。alloc_proc でつけ、free_slot で消す (つけたまま Unused のものは、見るときに state でとばす)
-const WORDS: usize = NPROC / 64;
-static LIVE: Bkl<[u64; WORDS]> = Bkl::new([0; WORDS]);
+struct Live {
+    bits: [u64; kstack::WORDS],
+    /// 印の数
+    n: usize,
+    /// 印のある語は、みなこれより前 (NPROC を大きくしても、見て回る語は使っている分だけ)
+    top: usize,
+}
+static LIVE: Bkl<Live> = Bkl::new(Live { bits: [0; kstack::WORDS], n: 0, top: 0 });
 
 fn slot_of(p: &Proc) -> usize {
-    (p as *const Proc as usize - PROCS.ptr() as usize) / size_of::<Proc>()
+    p.slot()
 }
 
 /// fork の前半 (syscall::fast の prefork) を、その例外の中で clone が使わなかった (clone が早くにしくじった、わざと
@@ -1460,8 +1518,16 @@ fn free_slot(p: &mut Proc) {
     reparent_kids(i);
     wq_leave(i);
     unlink(i, |p| &mut p.rq);
-    LIVE.get()[i / 64] &= !(1u64 << (i % 64));
+    unlink(i, |p| &mut p.ph);
+    let l = LIVE.get();
+    l.bits[i / 64] &= !(1u64 << (i % 64));
+    l.n -= 1;
+    while l.top > 0 && l.bits[l.top - 1] == 0 {
+        l.top -= 1;
+    }
     *p = Proc::UNUSED;
+    p.idx = i as u16;
+    kstack::trim(&l.bits, l.n);
 }
 
 struct Bits {
@@ -1481,20 +1547,9 @@ impl Iterator for Bits {
     }
 }
 
-/// 印のついたスロットの番号を start から順に (おしまいまで行ったら 0 から start の手前まで)
-fn live_from(start: usize) -> impl Iterator<Item = usize> {
-    let start = start % NPROC;
-    (0..=WORDS).flat_map(move |k| {
-        let w = (start / 64 + k) % WORDS;
-        let mut bits = LIVE.get()[w];
-        let low = (1u64 << (start % 64)) - 1;
-        if k == 0 {
-            bits &= !low;
-        } else if k == WORDS {
-            bits &= low;
-        }
-        Bits { base: w * 64, bits }
-    })
+/// 印のついたスロットの番号を順に
+fn live_slots() -> impl Iterator<Item = usize> {
+    (0..LIVE.get().top).flat_map(|w| Bits { base: w * 64, bits: LIVE.get().bits[w] })
 }
 
 // ---- 眠りの待ち行列 ----
@@ -1519,11 +1574,14 @@ impl Link {
 
 /// chan のハッシュごとの、そこで眠っているものの並び (Proc::wq でつなぐ)。そのあとの TIMED は期限つきで眠っている
 /// ものの並び (Proc::tm でつなぐ。タイマの wake_expired が見る)、RUNQ は走れるもの (Runnable) の並び (Proc::rq で
-/// つなぐ。pick が見る: Linux の runqueue。前は pick も、生きている Proc をみな見ていた)
+/// つなぐ。pick が見る: Linux の runqueue。前は pick も、生きている Proc をみな見ていた)、PIDS から NPIDS こは pid の
+/// ハッシュごとの並び (Proc::ph でつなぐ。by_pid が見る: 前は、番号からさがすたびに、生きている Proc をみな見ていた)
 const NWQ: usize = 256;
 const TIMED: usize = NWQ;
 const RUNQ: usize = NWQ + 1;
-static HEADS: Bkl<[u16; NWQ + 2]> = Bkl::new([NONE; NWQ + 2]);
+const PIDS: usize = NWQ + 2;
+const NPIDS: usize = 1024;
+static HEADS: Bkl<[u16; PIDS + NPIDS]> = Bkl::new([NONE; PIDS + NPIDS]);
 
 fn wq_of(chan: usize) -> usize {
     ((chan as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
@@ -1553,6 +1611,19 @@ fn unlink(i: usize, l: fn(&mut Proc) -> &mut Link) {
         l(&mut procs()[me.next as usize]).prev = me.prev;
     }
     *l(&mut procs()[i]) = Link::NONE;
+}
+
+/// 番号 pid のスレッド (ゾンビも。番号は使いまわさないので 1 つだけ)
+fn by_pid(pid: u32) -> Option<&'static mut Proc> {
+    let mut i = HEADS.get()[PIDS + pid as usize % NPIDS];
+    while i != NONE {
+        let p = &mut procs()[i as usize];
+        if p.pid == pid && p.state != State::Unused {
+            return Some(p);
+        }
+        i = p.ph.next;
+    }
+    None
 }
 
 // ---- 子の並び ----
@@ -1768,7 +1839,7 @@ pub fn files_users(files: usize) -> usize {
 }
 
 pub fn live() -> impl Iterator<Item = &'static mut Proc> {
-    live_from(0).map(|i| &mut procs()[i]).filter(|p| p.state != State::Unused)
+    live_slots().map(|i| &mut procs()[i]).filter(|p| p.state != State::Unused)
 }
 
 /// いまのプロセスのユーザーのメモリへ写す・から写す (Linux の copy_to_user と copy_from_user)。写せなければ EFAULT
@@ -1943,36 +2014,38 @@ pub fn each_pagetable_of(keep: impl Fn(&Proc) -> bool, mut f: impl FnMut(&mut Pa
     }
 }
 
-/// 空きスロットを取り、forkret から EL0 へ戻れるようにする
-fn alloc_proc() -> Option<&'static mut Proc> {
-    // 空きは LIVE の 0 のビット (free_slot が Proc::UNUSED に戻してから消す。一度も使っていないものは、はじめから
-    // UNUSED で 0)。なので書きなおさない (前は NPROC の表を頭から見て、取ったものを UNUSED で書きなおしていた:
-    // Proc は数 KiB)。印がついたまま Unused のもの (取ってすぐしくじったもの) は、空きがないときに表を見て使う
-    let live = LIVE.get();
-    let free = (0..WORDS).find_map(|w| (!live[w] != 0).then(|| w * 64 + (!live[w]).trailing_zeros() as usize));
-    let p = match free.filter(|&i| i < NPROC && procs()[i].state == State::Unused) {
-        Some(i) => &mut procs()[i],
-        None => match procs().iter_mut().find(|p| p.state == State::Unused) {
-            Some(p) => {
-                *p = Proc::UNUSED;
-                p
-            }
-            None => {
-                println!("proc: no free slot (NPROC = {})", NPROC);
-                return None;
-            }
-        },
+/// 空きスロットを取り、forkret から EL0 へ戻れるようにする。しくじれば Linux の copy_process と同じ番号で: 数が上限
+/// (max_threads。NPROC まで) なら EAGAIN、スタックか Proc のメモリが取れなければ ENOMEM
+fn alloc_proc() -> Result<&'static mut Proc, i64> {
+    const EAGAIN: i64 = 11;
+    const ENOMEM: i64 = 12;
+    let l = LIVE.get();
+    let max = NPROC.min(max_threads() as usize);
+    // 空きは印のないもの (free_slot が Proc::UNUSED に戻してある) なので、書きなおさない (Proc は数 KiB)
+    let Some(i) = kstack::pick(&l.bits, l.n).filter(|_| l.n < max) else {
+        // 1 度だけ (上限のまま fork をくりかえすものがあると、シリアルがこれで埋まる)
+        static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            println!("proc: no free slot ({} tasks, at most {})", l.n, max);
+        }
+        return Err(-EAGAIN);
     };
-    let i = slot_of(p);
+    if !slot_mem(i) || !kstack::map(i) {
+        return Err(-ENOMEM);
+    }
+    let p = &mut procs()[i];
     crate::debug::prof_thread_start(i);
-    LIVE.get()[i / 64] |= 1u64 << (i % 64);
+    l.bits[i / 64] |= 1u64 << (i % 64);
+    l.n += 1;
+    l.top = l.top.max(i / 64 + 1);
     p.pid = *NEXT_PID.get();
     *NEXT_PID.get() += 1;
+    link(i, PIDS + p.pid as usize % NPIDS, |p| &mut p.ph);
     p.tgid = p.pid;
     p.start = crate::timer::ticks();
     let sp = p.kstack_top() - size_of::<TrapFrame>();
     p.context.start(forkret as *const () as usize, sp);
-    Some(p)
+    Ok(p)
 }
 
 pub fn user_init() {
@@ -2008,7 +2081,7 @@ pub fn user_init() {
 /// 何も起きない)。親はいない (ppid 0: init の wait には出てこない。Linux では kthreadd の子)
 pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
     let pt = PageTable::new()?;
-    let p = alloc_proc()?;
+    let p = alloc_proc().ok()?;
     p.kthread = true;
     p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, mmap_next: MMAP_BASE, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
     p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
@@ -2747,7 +2820,7 @@ fn kill_proc(p: &mut Proc) {
 }
 
 fn find(pid: u32) -> Option<&'static mut Proc> {
-    live().find(|p| p.state != State::Unused && p.pid == pid)
+    by_pid(pid)
 }
 
 /// clear_tid に 0 を書いて、それを待つ futex を起こす
@@ -3158,7 +3231,8 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     // RLIMIT_NPROC (Linux の copy_process): 同じ本当の uid のタスク (スレッドも、ゾンビも) が上限に来ていれば EAGAIN。
     // root と CAP_SYS_RESOURCE、CAP_SYS_ADMIN はこえてよい
     let nproc = rlimit(parent, RLIMIT_NPROC)[0];
-    if nproc != RLIM_INFINITY
+    // (タスクがぜんぶで上限より少なければ、数えるまでもない)
+    if LIVE.get().n as u64 >= nproc
         && parent.cred.uid != 0
         && !parent.cred.capable(crate::cred::CAP_SYS_RESOURCE)
         && !parent.cred.capable(crate::cred::CAP_SYS_ADMIN)
@@ -3194,7 +3268,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         Shared::new(parent.files().clone())
     };
     let _p = crate::debug::span("proc:fork_slot");
-    let child = alloc_proc().ok_or(-EAGAIN)?;
+    let child = alloc_proc()?;
     child.mm = Some(mm);
     child.files = Some(files);
     child.sigacts = if flags & CLONE_SIGHAND != 0 {
@@ -4014,11 +4088,11 @@ pub fn find_where(f: impl Fn(&Proc) -> bool) -> Option<&'static mut Proc> {
 }
 
 pub fn find_thread(tid: u32) -> Option<&'static mut Proc> {
-    live().find(|p| p.state != State::Unused && p.state != State::Zombie && p.pid == tid)
+    by_pid(tid).filter(|p| p.state != State::Zombie)
 }
 
 pub fn find_leader(tgid: u32) -> Option<&'static mut Proc> {
-    live().find(|p| p.state != State::Unused && p.state != State::Zombie && p.pid == tgid && !p.thread)
+    by_pid(tgid).filter(|p| p.state != State::Zombie && !p.thread)
 }
 
 pub fn all_leaders() -> Vec<u32> {
@@ -4032,7 +4106,7 @@ pub fn all_leader_procs() -> Vec<&'static mut Proc> {
 /// find_leader と同じだが、終わってまだ回収されていないもの (ゾンビ) も。Linux では回収されるまでいる (kill は 0、
 /// getpgid も答える、/proc/PID もある)
 pub fn find_leader_any(tgid: u32) -> Option<&'static mut Proc> {
-    live().find(|p| p.state != State::Unused && p.pid == tgid && !p.thread)
+    by_pid(tgid).filter(|p| !p.thread)
 }
 
 /// leaders_in_pgrp と同じだが、ゾンビも

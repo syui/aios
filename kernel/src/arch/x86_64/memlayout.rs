@@ -2,7 +2,7 @@
 //
 //   KBASE    0xffff_8880_0000_0000  物理メモリの写し: 仮想 KBASE + PA (Linux の page_offset_base と同じところ)。RAM は 0 から
 //                                   phystop まで (あいだの 4 GiB の下の穴には装置がある: そこは MTRR がキャッシュさせない)
-//   VMAP_VA  0xffff_c900_0000_0000  装置 (map_device: 2 MiB ずつ) と、その後ろにカーネルのスタック (map_kstacks)
+//   VMAP_VA  0xffff_c900_0000_0000  装置 (map_device: 2 MiB ずつ) と、その後ろにカーネルのスタック (kstack.rs)
 //   KTEXT    0xffff_ffff_8000_0000  カーネル (リンクした場所。-mcmodel=kernel)。置かれた物理の場所は boot.rs が決める
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -57,10 +57,10 @@ pub fn v2p(va: usize) -> usize {
     if va >= KTEXT {
         return va - (&raw const _start as usize) + image_pa();
     }
-    // カーネルのスタック (map_kstacks) は、写したもと (proc.rs の KSTACKS) の物理アドレスへ
+    // カーネルのスタックは、写したページの物理アドレスへ
     let k = va.wrapping_sub(KSTACK_VA);
-    if k < KSTACK_SPAN {
-        return KSTACK_PA.load(Ordering::Relaxed) + (k / KSTACK_STRIDE) * KSTACK_SIZE + k % KSTACK_STRIDE;
+    if k < crate::kstack::SPAN {
+        return crate::kstack::pa(k);
     }
     va.wrapping_sub(KBASE)
 }
@@ -162,31 +162,31 @@ fn map_as(pa: usize, len: usize, attr: u64) -> Option<usize> {
     Some(VMAP_VA + slot * MIB2 + (pa - first))
 }
 
-/// カーネルのスタックの写し (Linux の VMAP_STACK): VMAP_VA の 256 GiB 先の 1 GiB に、32 KiB ごとに 16 KiB のスタックを 4 KiB の
-/// ページで写し、あいだの 16 KiB は写さない (ガード)。あふれるとフォルトを積めずにダブルフォルトになり、別のスタック (IST) で
-/// 知らせる (trap.rs)。NVIDIA のドライバを入れたカーネルでは、どちらも 2 倍 (RM は深く、その途中で割り込みも受ける)
+/// カーネルのスタックの写し (Linux の VMAP_STACK。出し入れは kstack.rs): VMAP_VA の 256 GiB 先に、32 KiB ごとに 16 KiB のスタックを
+/// 4 KiB のページで写し、あいだの 16 KiB は写さない (ガード)。あふれるとフォルトを積めずにダブルフォルトになり、別のスタック (IST)
+/// で知らせる (trap.rs)。NVIDIA のドライバを入れたカーネルでは、どちらも 2 倍 (RM は深く、その途中で割り込みも受ける)
 const KSTACK_SLOT: usize = 256;
 pub const KSTACK_VA: usize = VMAP_VA + KSTACK_SLOT * GIB;
 pub const KSTACK_SIZE: usize = if cfg!(aios_nvidia) { 32 } else { 16 } * 1024;
 pub const KSTACK_STRIDE: usize = 2 * KSTACK_SIZE;
-const KSTACK_SPAN: usize = crate::proc::NPROC * KSTACK_STRIDE;
-static KSTACK_PA: AtomicUsize = AtomicUsize::new(0);
 
-/// map_kstacks の表: PD が 1 つと、PT が 2 MiB ごとに 1 つ
-#[repr(C, align(4096))]
-struct KstackTables([[u64; 512]; 1 + KSTACK_SPAN.div_ceil(2 << 20)]);
-static KSTACK_TABLES: crate::cell::Raw<KstackTables> = crate::cell::Raw::new(KstackTables([[0; 512]; 1 + KSTACK_SPAN.div_ceil(2 << 20)]));
+/// スタックの 4 KiB のページの属性: P | RW | A | D | NX。G はつけない: 外したとき、ほかの CPU が CR3 を書けば消えるように
+/// (smpboot.rs の flush_kstacks)
+pub fn kstack_attr() -> u64 {
+    1 << 63 | 0x63
+}
 
-/// [va, va + len) が写したカーネルのスタックの中 (ガードでない) か
-pub fn is_kstack(va: usize, len: usize) -> bool {
-    let k = va.wrapping_sub(KSTACK_VA);
-    k < KSTACK_SPAN && k % KSTACK_STRIDE + len <= KSTACK_SIZE
+/// スタックの番地のはばの表 (kstack.rs) を PDPT につなぐ。最初のプロセスの前に 1 度
+pub fn set_kstack_dirs(dirs: &[[u64; 512]; crate::kstack::DIRS]) {
+    for (k, pd) in dirs.iter().enumerate() {
+        set_vmap_slot(KSTACK_SLOT + k, pd.as_ptr() as usize);
+    }
 }
 
 /// va がスタックの下のガードの中か (trap.rs のダブルフォルト)
 pub fn is_guard(va: usize) -> bool {
     let k = va.wrapping_sub(KSTACK_VA - KSTACK_SIZE);
-    k < KSTACK_SPAN && k % KSTACK_STRIDE < KSTACK_SIZE
+    k < crate::kstack::SPAN && k % KSTACK_STRIDE < KSTACK_SIZE
 }
 
 /// VMAP_VA の先の 1 GiB (slot 番目) に、PD のページ pd を置く。だれも使っていなかったところだけ
@@ -194,31 +194,11 @@ pub fn set_vmap_slot(slot: usize, pd: usize) {
     unsafe { (*(&raw mut boot_pdpt_vmap))[slot] = v2p(pd) as u64 | 3 };
 }
 
-/// stacks (KSTACK_SIZE のスタックが NPROC こ並んだもの) を KSTACK_VA から写す。i 番めのスタックは KSTACK_VA + i * KSTACK_STRIDE
-/// から。最初のプロセスの前に 1 度呼ぶ
-pub fn map_kstacks(stacks: usize) {
-    /// P | RW | A | D | G | NX
-    const ATTR_STACK: u64 = 1 << 63 | 0x163;
-    let pa = v2p(stacks);
-    KSTACK_PA.store(pa, Ordering::Relaxed);
-    let [pd, pts @ ..] = unsafe { &mut (*KSTACK_TABLES.ptr()).0 };
-    for (j, pt) in pts.iter_mut().enumerate() {
-        pd[j] = v2p(pt.as_ptr() as usize) as u64 | 3;
-        for (k, e) in pt.iter_mut().enumerate() {
-            let off = j * MIB2 + k * PGSIZE;
-            if off < KSTACK_SPAN && off % KSTACK_STRIDE < KSTACK_SIZE {
-                *e = (pa + (off / KSTACK_STRIDE) * KSTACK_SIZE + off % KSTACK_STRIDE) as u64 | ATTR_STACK;
-            }
-        }
-    }
-    set_vmap_slot(KSTACK_SLOT, pd.as_ptr() as usize);
-}
-
 /// [va, va + len) がカーネルのスタックかもしれないところ (カーネルの中の起動のスタック、物理メモリの写し、写したスタック) か:
 /// バックトレースが読む前に
 pub fn is_stack(va: usize, len: usize) -> bool {
     let (a, b) = (&raw const _start as usize, &raw const __kernel_end as usize);
-    va >= a && va + len <= b || va >= KBASE && va + len <= KBASE + phystop() || is_kstack(va, len)
+    va >= a && va + len <= b || va >= KBASE && va + len <= KBASE + phystop() || crate::kstack::contains(va, len)
 }
 
 /// [pa, pa + len) が通常のメモリとして写像してある範囲か
