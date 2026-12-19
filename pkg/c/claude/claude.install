@@ -1,4 +1,6 @@
-# ap が動かす (pacman と同じ形)。npm は nodejs パッケージのもの (/usr/local に新しいのがあればそれ)
+# ap が動かす (pacman と同じ形)。npm は nodejs パッケージのもの (/usr/local に新しいのがあればそれ)。
+# x86_64 では Arch の npm (glibc)。入れ先は、どちらも /usr/local
+case $(uname -m) in x86_64) _libc=glibc ;; *) _libc=musl ;; esac
 _npm() {
   PATH=/usr/local/bin:/opt/c/bin:$PATH npm "$@"
 }
@@ -6,7 +8,7 @@ _npm() {
 # $1 はパッケージの版 (2.1.316-1)。パッケージの版は claude-code の版なので、その版を入れる (なければ latest)
 post_install() {
   _v=${1%-*}
-  _npm install -g --libc=musl --allow-scripts=@anthropic-ai/claude-code "@anthropic-ai/claude-code${_v:+@$_v}"
+  _npm install -g --prefix=/usr/local --libc=$_libc --allow-scripts=@anthropic-ai/claude-code "@anthropic-ai/claude-code${_v:+@$_v}"
   echo "claude: $(PATH=/usr/local/bin:$PATH claude --version 2>/dev/null)"
 }
 
@@ -15,5 +17,5 @@ post_upgrade() {
 }
 
 pre_remove() {
-  _npm uninstall -g @anthropic-ai/claude-code
+  _npm uninstall -g --prefix=/usr/local @anthropic-ai/claude-code
 }
