@@ -329,8 +329,8 @@ pub struct Kms {
     blobs: BTreeMap<u32, Blob>,
     /// いまの様子
     pub st: State,
-    /// framebuffer の大きさ (いちばん小さい、いちばん大きい)
-    pub size: (u32, u32),
+    /// framebuffer の横と縦の、いちばん小さいもの、いちばん大きいもの
+    pub size: ((u32, u32), (u32, u32)),
     /// /dev/fb0 の framebuffer (だれも開いていないあいだ映す: Linux の fbdev。0 はなし)
     fbdev: u32,
     /// framebuffer と blob の番号の始まり
@@ -339,8 +339,8 @@ pub struct Kms {
 }
 
 impl Kms {
-    /// ドライバが中身を足してから drm::add に渡す。size は framebuffer のいちばん小さい、いちばん大きい大きさ
-    pub fn new(dev: &'static Device, size: (u32, u32), props: &'static [Prop]) -> Kms {
+    /// ドライバが中身を足してから drm::add に渡す。size は framebuffer の横と縦の、いちばん小さいもの、いちばん大きいもの
+    pub fn new(dev: &'static Device, size: ((u32, u32), (u32, u32)), props: &'static [Prop]) -> Kms {
         Kms {
             dev,
             planes: Vec::new(),
@@ -1181,7 +1181,7 @@ fn getresources(k: &Kms, f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
         set32(a, 32 + i * 4, ids.len() as u32);
     }
     // min_width、max_width、min_height、max_height
-    for (i, v) in [k.size.0, k.size.1, k.size.0, k.size.1].into_iter().enumerate() {
+    for (i, v) in [k.size.0.0, k.size.1.0, k.size.0.1, k.size.1.1].into_iter().enumerate() {
         set32(a, 48 + i * 4, v);
     }
     Ok(())
@@ -1478,8 +1478,8 @@ fn new_fb(k: &mut Kms, f: &DrmFile, a: &[u8], owner: u32) -> Result<u32, i64> {
     let pitch = |i: usize| le32(a, 36 + i * 4);
     let offset = |i: usize| le32(a, 52 + i * 4);
     let modifier = |i: usize| le64(a, 72 + i * 8);
-    let range = k.size.0..=k.size.1;
-    if flags & !(FB_INTERLACED | FB_MODIFIERS) != 0 || !range.contains(&w) || !range.contains(&h) {
+    let (min, max) = k.size;
+    if flags & !(FB_INTERLACED | FB_MODIFIERS) != 0 || !(min.0..=max.0).contains(&w) || !(min.1..=max.1).contains(&h) {
         return Err(-EINVAL);
     }
     let explicit = flags & FB_MODIFIERS != 0;

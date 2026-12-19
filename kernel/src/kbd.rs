@@ -51,7 +51,7 @@ pub fn key(code: u16, v: i32) {
         if v != 0 { MODS.fetch_or(held, Relaxed) } else { MODS.fetch_and(!held, Relaxed) };
         return;
     }
-    if v == 0 || crate::fbcon::size().is_none() {
+    if v == 0 || !crate::fbcon::shown() {
         return;
     }
     if code == 58 {

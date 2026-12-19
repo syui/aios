@@ -141,7 +141,7 @@ mod whylog;
 use arch::{cpuvuln, hwdebug, irq, memlayout, mmio, pmu, trap, vdso};
 use drivers::bus::{pci, virtio};
 use drivers::disk::{ahci, nvme, sd, virtio_blk};
-use drivers::gpu::{gpu, virtgpu};
+use drivers::gpu::{gpu, simpledrm, virtgpu};
 #[cfg(aios_nvidia)]
 use drivers::gpu::{nvdrm, nvidia};
 use drivers::input::{playstation, usbhid};

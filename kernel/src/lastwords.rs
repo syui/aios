@@ -20,7 +20,7 @@ pub fn register(send: fn()) {
 }
 
 /// 落ちたところから、はじめに呼ぶ。ここから先は、この CPU だけが動く (ほかの CPU もあとから落ちたら、ここで止まる)。
-/// 止めた CPU が持っていた、字を出すためのロックは外す
+/// 止めた CPU が持っていた、字を出すためのロックは外し、画面は字にもどす
 pub fn enter() {
     let me = crate::smp::id() + 1;
     match BY.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst) {
@@ -28,6 +28,7 @@ pub fn enter() {
             if crate::irq::stop_others() {
                 crate::uart::force_unlock();
             }
+            crate::fbcon::panic();
         }
         Err(by) if by == me => {}
         Err(_) => crate::halt(),

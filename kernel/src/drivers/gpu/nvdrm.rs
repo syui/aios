@@ -322,7 +322,7 @@ impl Nv {
         let c = &self.caps;
         let formats = |mask: u64| (0..64).filter(|i| mask >> i & 1 != 0).map(|i| unsafe { aios_nv_drm_format(i) }).filter(|&f| f != 0).collect::<Vec<u32>>();
         let tiled: Vec<u64> = (0..6).map(|i| block_linear(c.kind, 5 - i)).chain([0]).collect();
-        let mut k = Kms::new(dev, (c.size[0], c.size[2]), Box::leak(props(c).into_boxed_slice()));
+        let mut k = Kms::new(dev, ((c.size[0], c.size[0]), (c.size[2], c.size[2])), Box::leak(props(c).into_boxed_slice()));
         let mut id = FIRST_ID;
         let mut next = || {
             id += 1;

@@ -45,7 +45,7 @@
     "driver": {
       "bus": { "pci": "real", "virtio": "qemu" },
       "disk": { "ahci": "real", "nvme": "qemu", "sd": "qemu", "virtio_blk": "qemu" },
-      "gpu": { "gpu": "qemu", "nvdrm": "real", "nvidia": "real", "virtgpu": "qemu" },
+      "gpu": { "gpu": "qemu", "nvdrm": "real", "nvidia": "real", "simpledrm": "real", "virtgpu": "qemu" },
       "input": { "playstation": "real", "usbhid": "real" },
       "net": { "ax88772": "real", "r8169": "real", "virtio_net": "qemu" },
       "rng": { "bcm2835_rng": "qemu", "virtio_rng": "qemu" },

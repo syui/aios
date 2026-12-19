@@ -39,7 +39,8 @@ NVIDIA = bool(os.environ.get("AIOS_NVIDIA"))
 ARGS = "console=ttyS0 init=/bin/sh" + (" aios.nvidia=test" if NVIDIA else "") + " " + os.environ.get("AIOS_ARGS", "")
 
 
-def build(sh):
+def build(sh, more=()):
+    """sh を /bin/sh にした initramfs のカーネル。more は、足すファイル (ここの道, 中の道)"""
     root = os.path.join(out, "root")
     shutil.rmtree(root, ignore_errors=True)
     for d in ("bin", "dev", "proc", "sys", "tmp"):
@@ -50,7 +51,10 @@ def build(sh):
     if os.path.exists(mod):
         shutil.copy(mod, os.path.join(root, "bin"))
         os.makedirs(os.path.join(root, "usr", "lib", "modules"))
-        open(os.path.join(root, "usr", "lib", "modules", "usbhid.ko"), "w").write("aios-module usbhid\n")
+        for m in ("usbhid", "simpledrm"):
+            open(os.path.join(root, "usr", "lib", "modules", m + ".ko"), "w").write("aios-module %s\n" % m)
+    for a, b in more:
+        shutil.copy(a, os.path.join(root, b))
     env = dict(os.environ, AIOS_INITRD=root, CARGO_TARGET_DIR=os.path.join(out, "target"))
     subprocess.run([os.path.join(top, "bin", "kernel-x86.sh")], env=env, check=True)
     return os.path.join(out, "target", "x86_64-unknown-none", "release", "aios")
@@ -128,8 +132,8 @@ def font():
     return {bytes(v): k for k, v in glyphs.items()} | {bytes(16): " "}
 
 
-def screen(mon):
-    """QEMU の画面を撮って、字に読みもどす"""
+def shot(mon):
+    """QEMU の画面を撮る: 横、縦、RGB の並び"""
     ppm = os.path.join(out, "screen.ppm")
     if os.path.exists(ppm):
         os.remove(ppm)
@@ -144,7 +148,12 @@ def screen(mon):
     d = open(ppm, "rb").read()
     _, w, h, _ = d.split(None, 4)[:4]
     w, h = int(w), int(h)
-    px = d[len(d) - w * h * 3:]
+    return w, h, d[len(d) - w * h * 3:]
+
+
+def screen(mon):
+    """画面を字に読みもどす"""
+    w, h, px = shot(mon)
     glyphs, lines = font(), []
     for y in range(0, h - 15, 16):
         l = ""

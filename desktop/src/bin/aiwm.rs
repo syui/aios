@@ -1086,7 +1086,7 @@ fn main() {
     }
     let config = config::load();
     let fb = open_screen(&config.monitors).unwrap_or_else(|e| {
-        eprintln!("aiwm: /dev/dri/card0, /dev/fb0: {} (sudo modprobe virtio_gpu、窓は AIOS_DISPLAY=1)", e);
+        eprintln!("aiwm: /dev/dri/card0, /dev/fb0: {} (sudo modprobe simpledrm、QEMU なら AIOS_DISPLAY=1 で virtio_gpu)", e);
         exit(1)
     });
     let inputs = input::Inputs::open();

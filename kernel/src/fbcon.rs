@@ -5,9 +5,10 @@
 // 端末としては小さな VT100: カーソルを動かす (A B C D G H d)、消す (J K X)、行と字を足す・消す (L M P @)、色 (m。16 色に
 // まるめる)、画面の一部だけのスクロール (r)、カーソルを隠す (?25)。ASCII でない字 (UTF-8) は、けい線とブロックと点字だけ描き、
 // ほかは 1 字ごとに ? に。
-// GPU のドライバが画面を持ったら off (Linux の aperture_remove_conflicting_devices)
+// GPU のドライバが画面を持ったら off (Linux の aperture_remove_conflicting_devices)。simpledrm (同じ画面の DRM) でだれかが映して
+// いるあいだは pause: 字は覚えるだけにして、もどったら (panic のときも) みな描きなおす
 use crate::spinlock::SpinLock;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 /// ファームウェアが映している画面: 物理アドレス (0 ならない)、大きさ、1 行の点の数 (1 点は 4 バイト)、赤、緑、青のビット
 #[derive(Clone, Copy)]
@@ -17,6 +18,18 @@ pub struct Screen {
     pub h: u32,
     pub stride: u32,
     pub mask: [u32; 3],
+}
+
+impl Screen {
+    /// 0xRRGGBB を、この画面の点に
+    pub fn pixel(&self, rgb: u32) -> u32 {
+        (0..3).fold(0, |v, k| {
+            let (mask, b) = (self.mask[k], rgb >> (16 - 8 * k) & 0xff);
+            // 8 ビットを、その色のビットの数に
+            let n = mask.count_ones();
+            v | if n == 0 { 0 } else { (if n >= 8 { b << (n - 8) } else { b >> (8 - n) }) << mask.trailing_zeros() }
+        })
+    }
 }
 
 const W: usize = 8;
@@ -163,6 +176,8 @@ struct Con {
     private: bool,
     args: [u16; 8],
     nargs: usize,
+    /// 同じ画面を使うもの (simpledrm) に、GPU のドライバが画面を持ったことを知らせる口
+    gone: Option<fn()>,
 }
 
 static CON: SpinLock<Con> = SpinLock::new(Con {
@@ -192,14 +207,18 @@ static CON: SpinLock<Con> = SpinLock::new(Con {
     private: false,
     args: [0; 8],
     nargs: 0,
+    gone: None,
 });
-/// 出しているか (出していなければ、ロックも取らない)
-static ON: AtomicBool = AtomicBool::new(false);
+/// 画面の字: ない (ロックも取らない)、出している、覚えるだけ (simpledrm でだれかが映している)
+static MODE: AtomicU8 = AtomicU8::new(OFF);
+const OFF: u8 = 0;
+const SHOWN: u8 = 1;
+const PAUSED: u8 = 2;
 
 /// 何よりも先に (uart::early_init のあと。aarch64 は RAM を決めるまで写せないので、決めたあとにもう一度)。画面があれば
 /// 消して、それまでのカーネルのメッセージを出す
 pub fn init(s: &Screen) {
-    if s.base == 0 || ON.load(Ordering::Relaxed) {
+    if s.base == 0 || MODE.load(Ordering::Relaxed) != OFF {
         return;
     }
     let Some(va) = crate::memlayout::map_screen(s.base as usize, (s.stride * s.h) as usize * 4) else { return };
@@ -214,23 +233,14 @@ pub fn init(s: &Screen) {
         }
         c.bottom = c.rows;
         for (p, &rgb) in c.pal.iter_mut().zip(&COLORS) {
-            *p = (0..3).fold(0, |v, k| {
-                let (mask, b) = (s.mask[k], rgb >> (16 - 8 * k) & 0xff);
-                // 8 ビットを、その色のビットの数に
-                let n = mask.count_ones();
-                v | if n == 0 { 0 } else { (if n >= 8 { b << (n - 8) } else { b >> (8 - n) }) << mask.trailing_zeros() }
-            });
+            *p = s.pixel(rgb);
         }
-        let black = c.pal[0] as u64 | (c.pal[0] as u64) << 32;
-        for y in 0..c.h {
-            fill(c.va + y * c.stride * 4, c.w, black);
-        }
+        c.clear();
         for y in 0..c.rows {
             c.cells[y] = [BLANK; COLS];
-            c.shown[y] = [BLANK; COLS];
         }
     }
-    ON.store(true, Ordering::Release);
+    MODE.store(SHOWN, Ordering::Release);
     crate::kmsg::replay(|b| CON.lock().put(b, true));
     let (cols, rows) = {
         let mut c = CON.lock();
@@ -240,9 +250,9 @@ pub fn init(s: &Screen) {
     println!("console: {}x{} at {:#x}, {}x{} characters", s.w, s.h, s.base, cols, rows);
 }
 
-/// 画面に出していれば、その桁と行の数
+/// 画面の字があれば (覚えるだけのときも)、その桁と行の数
 pub fn size() -> Option<(u16, u16)> {
-    ON.load(Ordering::Acquire).then(|| {
+    (MODE.load(Ordering::Acquire) != OFF).then(|| {
         let c = CON.lock();
         (c.cols as u16, c.rows as u16)
     })
@@ -250,9 +260,49 @@ pub fn size() -> Option<(u16, u16)> {
 
 /// 画面を GPU のドライバにわたす (もう描かない)。why は、画面に残す終わりの行
 pub fn off(why: &str) {
-    if ON.load(Ordering::Acquire) {
+    if MODE.load(Ordering::Acquire) != OFF {
         println!("console: the screen goes to {}", why);
-        ON.store(false, Ordering::Release);
+        MODE.store(OFF, Ordering::Release);
+        let gone = CON.lock().gone;
+        if let Some(f) = gone {
+            f();
+        }
+    }
+}
+
+/// 画面に字を出しているか (キーボードの字をコンソールに入れるか: kbd.rs)
+pub fn shown() -> bool {
+    MODE.load(Ordering::Acquire) == SHOWN
+}
+
+/// 画面をいっしょに使う (simpledrm.rs): 写した番地。字を出していなければ None。gone は、GPU のドライバが画面を持ったときに呼ぶ
+pub fn share(gone: fn()) -> Option<usize> {
+    let mut c = CON.lock();
+    shown().then(|| {
+        c.gone = Some(gone);
+        c.va
+    })
+}
+
+/// simpledrm でだれかが映しはじめた (on: 字は覚えるだけ)、やめた (みな描きなおす)
+pub fn pause(on: bool) {
+    let mut c = CON.lock();
+    match (MODE.load(Ordering::Acquire), on) {
+        (SHOWN, true) => MODE.store(PAUSED, Ordering::Release),
+        (PAUSED, false) => {
+            c.clear();
+            c.draw();
+            MODE.store(SHOWN, Ordering::Release);
+        }
+        _ => {}
+    }
+}
+
+/// カーネルが落ちた (lastwords.rs: 動いている CPU は 1 つだけ): simpledrm の映しているものの上に、字を
+pub fn panic() {
+    if MODE.load(Ordering::Acquire) == PAUSED {
+        CON.force_unlock();
+        pause(false);
     }
 }
 
@@ -262,7 +312,7 @@ pub fn force_unlock() {
 }
 
 pub fn write(b: &[u8], newline: bool) {
-    if !ON.load(Ordering::Acquire) {
+    if MODE.load(Ordering::Acquire) == OFF {
         return;
     }
     // 割り込みを止めて取るので、ふつうは待てば取れる。持ったまま panic したときだけあきらめる
@@ -271,7 +321,9 @@ pub fn write(b: &[u8], newline: bool) {
             for &ch in b {
                 c.put(ch, newline);
             }
-            c.draw();
+            if shown() {
+                c.draw();
+            }
             return;
         }
         core::hint::spin_loop();
@@ -293,6 +345,15 @@ fn fill(mut at: usize, mut n: usize, v: u64) {
 }
 
 impl Con {
+    /// 画面を黒に (出した字はない)
+    fn clear(&mut self) {
+        let black = self.pal[0] as u64 | (self.pal[0] as u64) << 32;
+        for y in 0..self.h {
+            fill(self.va + y * self.stride * 4, self.w, black);
+        }
+        self.shown.fill([BLANK; COLS]);
+    }
+
     fn attr(&self) -> Cell {
         let fg = if self.bold && self.fg < 8 { self.fg + 8 } else { self.fg };
         let (f, b) = if self.reverse { (self.bg, fg) } else { (fg, self.bg) };

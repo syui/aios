@@ -320,7 +320,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   4 バイトの点のもの。文字の画面のあるものを先に) を覚え、カーネルの println と panic、コンソールへの write を字で出す。
   シリアルの口がなくてもよい (そのときコンソールの端末の大きさは、画面の桁と行)。字は 8x16 (kernel/src/font.txt: `#` で描いた絵で、ビルドのときに点になる。書きまちがいは
   ビルドで止まる)、幅が 2560 より大きければ 2 倍。出した字を覚えていて、ちがうますだけ描く (画面のメモリは読まない)。
-  nvidia-drm か virtio_gpu が画面を持つと、そこまでで止まる。まだ: けい線・ブロック・点字でない UTF-8 の字 (? になる)。
+  nvidia-drm か virtio_gpu が画面を持つと、そこまでで止まる (simpledrm なら、映すものが終わるともどる)。まだ: けい線・ブロック・点字でない UTF-8 の字 (? になる)。
   たしかめは test/x86-boot.py (QEMU の画面を撮って、font.txt で字に読みもどす)
 - 書きこみのキャッシュ: virtio-blk は Linux と同じく FLUSH と CONFIG_WCE を話しあう (話しあわないと QEMU は書くたびに
   ホストのファイルを fdatasync する)。書いたものはキャッシュにたまり、block::flush (VIRTIO_BLK_T_FLUSH、NVMe は Flush)
@@ -626,6 +626,14 @@ llvmpipe と lavapipe で CPU で描く。のこり (Vulkan の venus など) �
   compositor が使う。CREATE、FD との出し入れ、WAIT と TIMELINE_WAIT、SIGNAL、QUERY、TRANSFER、EVENTFD、EXECBUFFER の in と
   out。virtio-gpu の fence はみな終わっているので、待つのは fence が入るまでだけ (NVIDIA のはあとで終わる)。timeline の細かな答え (dma_fence_chain、stub、fence の
   名前) も Linux と同じになるようにした
+- GPU のドライバのない PC (simpledrm.rs、Linux の simpledrm): `modprobe simpledrm` (aiwm のパッケージを入れると起動のときに) で、
+  UEFI のファームウェアの映している画面 (GOP) が /dev/dri/card0 になる。モードはファームウェアの決めた 1 つだけ (Unknown-1、60 Hz と
+  いうことにして)、plane は primary だけ (aiwm はカーソルも自分で描く)、render の口はない。framebuffer は RAM の dumb buffer で、
+  映すときと DIRTYFB で、変わった四角だけを画面のメモリ (WC) に写す (写すあいだ大きなロックは放す)。だれかが映すまでと、card0 の
+  最後のファイルを閉じたあとは、カーネルの字 (fbcon) とキーボードがもどる。panic の字も、映しているものの上に出る (Linux の
+  drm_panic)。画面のある GPU にドライバがついていれば (nvidia) 起きない。/sys では、その GPU の下の simple-framebuffer.0。まだ:
+  FB_DAMAGE_CLIPS (atomic ではいつも画面ぜんぶを写す)、/dev/fb0、EDID、4 バイトでない点。たしかめは test/x86-simpledrm.py
+  (UEFI の QEMU の画面を撮って)
 
 ### aiwm を DRM の上で
 

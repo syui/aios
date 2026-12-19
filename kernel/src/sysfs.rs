@@ -505,11 +505,13 @@ const VIRTIO_DRIVERS: [(&str, bool); 6] =
 /// ドライバのディレクトリのファイル (Linux の driver_attrs の bind、unbind と uevent: 書くだけ 0200)
 const DRV_FILES: [&str; 3] = ["bind", "uevent", "unbind"];
 /// /sys/bus/platform/drivers のドライバ (aios が /sys に置く platform の装置のもの: DTB の PCI のホストブリッジ、
-/// virtio-mmio、ACPI の UART (ARMH0011)、GED (ACPI0013) と電源ボタン (PNP0C0C): ged.rs)
-const PLAT_DRIVERS: [&str; 5] = ["pci-host-generic", "virtio-mmio", "sbsa-uart", "acpi-ged", "acpi-button"];
-/// platform の装置の番号のうち、PCI のホストブリッジと、ACPI の装置 (sysacpi::plat_dev の番号 + PLAT_ACPI。virtio の
+/// virtio-mmio、ACPI の UART (ARMH0011)、GED (ACPI0013) と電源ボタン (PNP0C0C): ged.rs。ファームウェアの画面: simpledrm.rs)
+const PLAT_DRIVERS: [&str; 6] = ["pci-host-generic", "virtio-mmio", "sbsa-uart", "acpi-ged", "acpi-button", "simple-framebuffer"];
+/// platform の装置の番号のうち、PCI のホストブリッジと、ファームウェアの画面 (simple-framebuffer.0。PCI の GPU の画面なら、Linux の
+/// sysfb_init と同じく、platform でなくその装置の下) と、ACPI の装置 (sysacpi::plat_dev の番号 + PLAT_ACPI。virtio の
 /// 装置のあるものは virtio の番号のほう)。ほかは virtio の番号
 const PLAT_HOST: u8 = 255;
+const PLAT_FB: u8 = 254;
 const PLAT_ACPI: u8 = 128;
 /// platform の装置のファイルのうち waiting_for_supplier (ドライバのない ACPI の装置だけ: Linux は fwnode のある装置に
 /// 置き、ドライバがつくと消す)
@@ -539,6 +541,9 @@ fn plat_dev(k: u8) -> Option<(String, Option<usize>)> {
     if k == PLAT_HOST {
         return crate::pci::host().map(|h| (h.dir.clone(), Some(0)));
     }
+    if k == PLAT_FB {
+        return crate::simpledrm::sysfs().map(|_| ("simple-framebuffer.0".into(), Some(5)));
+    }
     if k >= PLAT_ACPI {
         let (name, hid, node) = crate::sysacpi::plat_dev(k - PLAT_ACPI)?;
         if crate::virtio::devices().iter().any(|d| matches!(d.at, crate::virtio::At::Mmio(pa) if vplat_name(pa) == name)) {
@@ -553,12 +558,31 @@ fn plat_dev(k: u8) -> Option<(String, Option<usize>)> {
     }
 }
 
-/// /sys/devices/platform の装置 (virtio の番号、PLAT_ACPI からか PLAT_HOST)
+/// ファームウェアの画面のある PCI の装置
+fn fb_pci() -> Option<u8> {
+    crate::simpledrm::sysfs()?.map(|i| i as u8)
+}
+
+/// platform の装置 k の道 (/sys/devices から)
+fn plat_path(k: u8) -> Option<String> {
+    let name = plat_dev(k)?.0;
+    Some(match fb_pci().filter(|_| k == PLAT_FB) {
+        Some(i) => format!("{}/{}", crate::pci::path(i as usize), name),
+        None => format!("platform/{}", name),
+    })
+}
+
+/// platform の装置 k から /sys までの ../
+fn plat_up(k: u8) -> Option<String> {
+    Some("../".repeat(1 + plat_path(k)?.split('/').count()))
+}
+
+/// platform のバスの装置 (virtio の番号、PLAT_ACPI から、PLAT_FB か PLAT_HOST)
 fn plat_devs() -> impl Iterator<Item = u8> {
-    let acpi = crate::sysacpi::plat_count().min((PLAT_HOST - PLAT_ACPI) as usize) as u8;
+    let acpi = crate::sysacpi::plat_count().min((PLAT_FB - PLAT_ACPI) as usize) as u8;
     (0..(crate::virtio::devices().len() as u8).min(PLAT_ACPI))
         .chain(PLAT_ACPI..PLAT_ACPI + acpi)
-        .chain(core::iter::once(PLAT_HOST))
+        .chain([PLAT_FB, PLAT_HOST])
         .filter(|&k| plat_dev(k).is_some())
 }
 
@@ -657,12 +681,13 @@ fn of_modalias(h: &crate::pci::Host) -> String {
     s
 }
 
-/// 文字デバイスを下に置く装置: virtioN の N か、PCI の装置 (pci::devs の番号)
+/// 文字デバイスを下に置く装置: virtioN の N か、PCI の装置 (pci::devs の番号)、ファームウェアの画面 (PLAT_FB)
 #[derive(Clone, Copy, PartialEq)]
 pub enum Parent {
     Virtio(usize),
     #[cfg_attr(not(aios_nvidia), allow(dead_code))]
     Pci(usize),
+    Fb,
 }
 
 impl Parent {
@@ -675,6 +700,11 @@ impl Parent {
                 let n = p.split('/').count();
                 Some((p, n))
             }
+            Parent::Fb => {
+                let p = plat_path(PLAT_FB)?;
+                let n = p.split('/').count();
+                Some((p, n))
+            }
         }
     }
 
@@ -682,6 +712,7 @@ impl Parent {
         match self {
             Parent::Virtio(k) => Node::Virtio(k as u8),
             Parent::Pci(i) => Node::PciDev(i as u8),
+            Parent::Fb => Node::VPlat(PLAT_FB),
         }
     }
 
@@ -1028,7 +1059,7 @@ fn inp_virtio(n: u8) -> Option<u8> {
 /// 入力の装置 n が ACPI の電源ボタンなら、その platform の装置の番号 (PLAT_ACPI から)
 fn inp_plat(n: u8) -> Option<u8> {
     let node = crate::ged::button_of(n as usize)?;
-    plat_devs().find(|&k| (PLAT_ACPI..PLAT_HOST).contains(&k) && crate::sysacpi::plat_dev(k - PLAT_ACPI).is_some_and(|d| d.2 == node))
+    plat_devs().find(|&k| (PLAT_ACPI..PLAT_FB).contains(&k) && crate::sysacpi::plat_dev(k - PLAT_ACPI).is_some_and(|d| d.2 == node))
 }
 
 /// /sys に見せる入力の装置 (virtio-input と、USB の HID の装置の下のもの、ACPI の電源ボタン)
@@ -1479,6 +1510,7 @@ impl SysInode {
             // PMU は種類の一覧のはじめ (perf::sources)
             Node::EvPmuCpus | Node::EvPmuDir(_) => Node::EvDev(0),
             Node::EvPmuEnt(d, _) => Node::EvPmuDir(d),
+            Node::VPlat(PLAT_FB) => fb_pci().map_or(Node::Platform, Node::PciDev),
             Node::VPlat(_) => Node::Platform,
             Node::VPlatFile(k, _) | Node::VPlatSubsys(k) | Node::VPlatInput(k) => Node::VPlat(k),
             Node::PlatDriver(PLAT_HOST) => Node::PciHost,
@@ -1560,9 +1592,10 @@ impl SysInode {
             Node::BusPciLink(i) => return Some(format!("../../../devices/{}", crate::pci::path(i as usize))),
             Node::EvBusLink(k) => return Some(format!("../../../devices/{}", crate::perf::sources()[k as usize].0)),
             Node::EvDevFile(_, 1) => return Some("../../bus/event_source".into()),
-            Node::PciHostSubsys | Node::VPlatSubsys(_) => return Some("../../../bus/platform".into()),
+            Node::VPlatSubsys(k) => return Some(format!("{}bus/platform", plat_up(k)?)),
+            Node::PciHostSubsys => return Some("../../../bus/platform".into()),
             Node::BusVirtioLink(k) => return Some(format!("../../../devices/{}", virtio_path(k)?.0)),
-            Node::BusPlatLink(k) => return Some(format!("../../../devices/platform/{}", plat_dev(k)?.0)),
+            Node::BusPlatLink(k) => return Some(format!("../../../devices/{}", plat_path(k)?)),
             // /sys/block/NAME、/sys/class/block/NAME、/sys/dev/block/MA:MI、/sys/class/net/NAME
             Node::BlockLink => return Some(format!("../{}", disk_path().0)),
             Node::ClassBlockLink(n) | Node::DevBlockLink(n) => return Some(format!("../../{}", blk_path(n))),
@@ -1595,8 +1628,8 @@ impl SysInode {
             Node::NetLink(n, 0) if let Some((_, p)) = net_usb(n) => return Some(format!("../../../{}", p.rsplit('/').next()?)),
             Node::NetLink(n, 0) => return Some(format!("../../../virtio{}", net_virtio(n)?)),
             Node::NetLink(n, _) => return Some(format!("{}class/net", up(net_path(n).1))),
-            Node::PlatDrvLink(_, k) => return Some(format!("../../../../devices/platform/{}", plat_dev(k)?.0)),
-            Node::PlatDriver(k) => return Some(format!("../../../bus/platform/drivers/{}", PLAT_DRIVERS[plat_dev(k)?.1?])),
+            Node::PlatDrvLink(_, k) => return Some(format!("../../../../devices/{}", plat_path(k)?)),
+            Node::PlatDriver(k) => return Some(format!("{}bus/platform/drivers/{}", plat_up(k)?, PLAT_DRIVERS[plat_dev(k)?.1?])),
             Node::VirtioDrvLink(_, k) => return Some(format!("../../../../devices/{}", virtio_path(k)?.0)),
             // /sys/devices/道/virtioN/driver と subsystem
             Node::VirtioLink(k, 0) => return Some(format!("{}bus/virtio/drivers/{}", up(1 + virtio_path(k)?.1), vdev(k).ok()?.driver?)),
@@ -1646,6 +1679,8 @@ impl SysInode {
             Node::VPlatFile(_, 0) => "(null)\n".into(),
             Node::PlatUevent => String::new(),
             Node::VPlatFile(_, PLAT_WAIT) => "0\n".into(),
+            Node::VPlatFile(PLAT_FB, 1) => "platform:simple-framebuffer\n".into(),
+            Node::VPlatFile(PLAT_FB, _) => "DRIVER=simple-framebuffer\nMODALIAS=platform:simple-framebuffer\n".into(),
             Node::VPlatFile(k, f) if crate::acpi::present() => {
                 let (name, drv) = plat_dev(k).ok_or(-ENOENT)?;
                 let m = crate::sysacpi::modalias_of(&name).unwrap_or_default();
@@ -2304,6 +2339,7 @@ impl Inode for SysInode {
                         "driver" if crate::pci::driver(i as usize).is_some() => Node::PciDriver(i),
                         "nvme" if disk_nvme().is_some_and(|d| d.pci == i as usize) => Node::NvmeDir,
                         "net" if net_pci(0) == Some(i) => Node::PciNet,
+                        "simple-framebuffer.0" if fb_pci() == Some(i) => Node::VPlat(PLAT_FB),
                         _ if let Some(c) = crate::sysscsi::pci_children(i as usize).into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
                         _ if let l = chrdevs()
                             && let Some(j) = Parent::Pci(i as usize).classes(&l).find(|&j| l[j].class == name) =>
@@ -2347,7 +2383,7 @@ impl Inode for SysInode {
             }
             Node::Platform if name == "uevent" => Node::PlatUevent,
             Node::Platform if let Some(c) = crate::systty::platform().into_iter().find(|c| c.0 == name) => Node::Tty(c.1),
-            Node::Platform => Node::VPlat(plat_devs().find(|&k| k != PLAT_HOST && plat_dev(k).is_some_and(|d| d.0 == name)).ok_or(-ENOENT)?),
+            Node::Platform => Node::VPlat(plat_devs().find(|&k| k != PLAT_HOST && (k != PLAT_FB || fb_pci().is_none()) && plat_dev(k).is_some_and(|d| d.0 == name)).ok_or(-ENOENT)?),
             Node::VPlat(k) if let Some(c) = plat_dev(k).and_then(|d| crate::systty::under_plat(&d.0)).filter(|c| c.0 == name) => Node::Tty(c.1),
             Node::VPlat(k) => match name {
                 "driver" if plat_dev(k).is_some_and(|d| d.1.is_some()) => Node::PlatDriver(k),
@@ -2356,6 +2392,12 @@ impl Inode for SysInode {
                 "waiting_for_supplier" if k >= PLAT_ACPI && plat_dev(k).is_some_and(|d| d.1.is_none()) => Node::VPlatFile(k, PLAT_WAIT),
                 "input" if inps().any(|n| inp_plat(n) == Some(k)) => Node::VPlatInput(k),
                 _ if k < PLAT_ACPI && name == format!("virtio{}", k) => Node::Virtio(k),
+                _ if k == PLAT_FB
+                    && let l = chrdevs()
+                    && let Some(j) = Parent::Fb.classes(&l).find(|&j| l[j].class == name) =>
+                {
+                    Node::PlatClass(j as u8)
+                }
                 _ => Node::VPlatFile(k, HOST_FILES.iter().position(|f| f.0 == name).ok_or(-ENOENT)? as u8),
             },
             Node::Virtio(k) => match name {
@@ -3062,6 +3104,9 @@ impl Inode for SysInode {
                         if net_pci(0) == Some(i) {
                             add("net".into(), Node::PciNet);
                         }
+                        if fb_pci() == Some(i) {
+                            add("simple-framebuffer.0".into(), Node::VPlat(PLAT_FB));
+                        }
                         for (n, c) in crate::sysusb::pci_children(i as usize) {
                             add(n, Node::Usb(c));
                         }
@@ -3111,7 +3156,7 @@ impl Inode for SysInode {
             }
             Node::Platform => {
                 add("uevent".into(), Node::PlatUevent);
-                for k in plat_devs().filter(|&k| k != PLAT_HOST) {
+                for k in plat_devs().filter(|&k| k != PLAT_HOST && (k != PLAT_FB || fb_pci().is_none())) {
                     add(plat_dev(k).map_or(String::new(), |d| d.0), Node::VPlat(k));
                 }
                 if let Some(h) = crate::pci::host() {
@@ -3143,6 +3188,12 @@ impl Inode for SysInode {
                 }
                 if inps().any(|n| inp_plat(n) == Some(k)) {
                     add("input".into(), Node::VPlatInput(k));
+                }
+                if k == PLAT_FB {
+                    let l = chrdevs();
+                    for j in Parent::Fb.classes(&l) {
+                        add(l[j].class.into(), Node::PlatClass(j as u8));
+                    }
                 }
             }
             Node::VPlatInput(k) => {

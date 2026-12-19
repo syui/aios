@@ -588,7 +588,7 @@ static PROPS: [Prop; 2] = [
 
 /// 画面 1 つ分 (virtio_gpu_modeset_init): はじめは /dev/fb0 を映している
 fn modeset_init(dev: &'static Device, g: &gpu::Gpu) -> Kms {
-    let mut k = Kms::new(dev, (32, edid::MAX), &PROPS);
+    let mut k = Kms::new(dev, ((32, 32), (edid::MAX, edid::MAX)), &PROPS);
     for (id, kind, format, more) in [(PLANE_PRIMARY, kms::PRIMARY, XRGB8888, &[kms::FB_DAMAGE_CLIPS][..]), (PLANE_CURSOR, kms::CURSOR, ARGB8888, &[HOTSPOT_X, HOTSPOT_Y])] {
         let extra = more.iter().filter(|&&p| p >= HOTSPOT_X).map(|&p| (p, 0)).collect();
         let props = [&PLANE_PROPS[..], more].concat();

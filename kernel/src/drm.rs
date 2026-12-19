@@ -78,6 +78,10 @@ pub trait Driver {
     fn detach(&self, _f: &DrmFile, _g: &Gem) {}
     /// CREATE_DUMB: もの、1 行のバイト
     fn dumb(&self, f: &DrmFile, w: u32, h: u32, bpp: u32) -> Result<(Rc<Gem>, u32), i64>;
+    /// 描くだけの口 (renderDN) も置くか (Linux の DRIVER_RENDER)
+    fn render(&self) -> bool {
+        true
+    }
     /// 画面に出すほう
     fn kms(&self) -> &dyn crate::kms::Driver;
 }
@@ -173,7 +177,7 @@ fn node(render: bool) -> (u32, u32) {
     if render { (0o666, crate::fs::RENDER) } else { (0o660, crate::fs::VIDEO) }
 }
 
-/// GPU を足す: /dev/dri/cardN と renderD(128+N) を置く (/sys では、その装置の下の drm/)。N を返す
+/// GPU を足す: /dev/dri/cardN と (render なら) renderD(128+N) を置く (/sys では、その装置の下の drm/)。N を返す
 pub fn add(drv: Box<dyn Driver>, kms: impl FnOnce(&'static Device) -> crate::kms::Kms) -> &'static Device {
     let devs = DEVS.get();
     let index = devs.len() as u32;
@@ -182,7 +186,8 @@ pub fn add(drv: Box<dyn Driver>, kms: impl FnOnce(&'static Device) -> crate::kms
     let dev: &'static Device = Box::leak(Box::new(Device { index, drv, kms: crate::kms::Slot::new(), st: Bkl::new(st) }));
     dev.kms.set(kms(dev));
     devs.push(dev);
-    for (name, minor) in [(format!("card{}", index), index), (format!("renderD{}", RENDER + index), RENDER + index)] {
+    let names = [(format!("card{}", index), index), (format!("renderD{}", RENDER + index), RENDER + index)];
+    for (name, minor) in names.into_iter().take(if dev.drv.render() { 2 } else { 1 }) {
         let (mode, gid) = node(minor >= RENDER);
         crate::fs::add_dev_group(&format!("dri/{}", name), mode, gid, false, MAJOR, minor);
         let devname = format!("dri/{}", name);
@@ -190,7 +195,7 @@ pub fn add(drv: Box<dyn Driver>, kms: impl FnOnce(&'static Device) -> crate::kms
     }
     if index == 0 {
         file::register_chrdev(MAJOR, |mi, _| {
-            let dev = *DEVS.get().get((mi % RENDER) as usize).filter(|_| mi < 2 * RENDER)?;
+            let dev = *DEVS.get().get((mi % RENDER) as usize).filter(|d| mi < RENDER || mi < 2 * RENDER && d.drv.render())?;
             Some(Ok(Kind::Ops(Rc::new(DrmFile::new(dev, mi >= RENDER)))))
         });
     }

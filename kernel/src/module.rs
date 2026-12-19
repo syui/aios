@@ -16,8 +16,9 @@ struct Module {
     loaded: bool,
 }
 
-static MODULES: Bkl<[Module; 8]> = Bkl::new([
+static MODULES: Bkl<[Module; 9]> = Bkl::new([
     Module { name: "virtio_gpu", init: crate::gpu::init, loaded: false },
+    Module { name: "simpledrm", init: crate::simpledrm::init, loaded: false },
     Module { name: "virtio_input", init: input_init, loaded: false },
     Module { name: "virtio_snd", init: crate::virtio_snd::init, loaded: false },
     Module { name: "snd_hda_intel", init: crate::hda::init, loaded: false },
@@ -33,7 +34,7 @@ fn input_init() -> bool {
 }
 
 #[track_caller]
-fn modules() -> &'static mut [Module; 8] {
+fn modules() -> &'static mut [Module; 9] {
     MODULES.get()
 }
 

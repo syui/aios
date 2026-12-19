@@ -1048,7 +1048,7 @@ impl Dev {
 
 /// Linux の struct resource の flags のうち、PCI が使うもの
 const IORESOURCE_IO: u64 = 0x100;
-const IORESOURCE_MEM: u64 = 0x200;
+pub const IORESOURCE_MEM: u64 = 0x200;
 const IORESOURCE_TYPE_BITS: u64 = 0x1f00;
 const IORESOURCE_PREFETCH: u64 = 0x2000;
 const IORESOURCE_READONLY: u64 = 0x4000;

@@ -16,6 +16,7 @@ pub mod gpu {
     pub mod nvdrm;
     #[cfg(aios_nvidia)]
     pub mod nvidia;
+    pub mod simpledrm;
     pub mod virtgpu;
 }
 pub mod input {
