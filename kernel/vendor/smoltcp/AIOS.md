@@ -60,6 +60,14 @@ profile と、使わない defmt (組みこみ機器のログ。Cargo.lock に 4
 - hop-by-hop の頭のついた IPv6 を raw のソケットに (`src/iface/interface/ipv6.rs` の `process_ipv6`): 次の頭と長さを
   hop-by-hop のあとのものにして raw_socket_filter に渡す (Linux の raw6_local_deliver は ipv6_parse_hopopts のあと)。
   もとは次の頭が hop-by-hop のままで、ICMPv6 の raw のソケットが受けなかった。test/rawgrp.c
+- IPv6 の destination options の頭 (次の頭 60。`src/iface/interface/ipv6.rs` の `dst_opts` と `process_ipv6`): もとは知らない
+  頭として parameter problem を返し、UDP も TCP も届かなかった。Linux の ipv6_destopt_rcv と ip6_parse_tlv と同じに読んで
+  とばす: 自分あてと決まってから、hop-by-hop のあとにいくつでも (拡張ヘッダはあわせて 12 まで: IP6_MAX_EXT_HDRS_CNT)。
+  Pad1 と PadN は続けて 7 バイトまでで、PadN の中は 0 だけ。ほかのオプションは 8 つまで (max_dst_opts_number)。知らない
+  オプションは型の上 2 ビットで、とばす、捨てる、捨てて parameter problem (code 2、場所はそのオプション)、組あてでなければ
+  返す。Mobile IPv6 の家の番地 (201) は捨てる (CONFIG_IPV6_MIP6 の Linux は IPsec の状態がないと捨てる)。raw の
+  ソケットにはそのうしろの頭から。エラー (port unreachable と知らない次の頭) は拡張ヘッダもふくめて引用し、知らない次の頭の
+  場所はそれを名ざした欄 (IPv6 の頭なら 6、前の拡張ヘッダならそのはじめ: Linux の nhoff。もとはいつも 40)。test/fragin.py
 - 組あての TCP (`src/iface/interface/tcp.rs`): RST を返さない (Linux の tcp_v4_rcv と tcp_v6_rcv は PACKET_HOST でない
   ものを捨てる)。set_host_groups で組あてを受けるようになったので
 - 外からの TCP のつながり (`src/iface/interface/tcp.rs`): 届いたセグメントは、そのつながりを持つソケットを先に、待っている

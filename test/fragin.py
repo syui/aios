@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# 外 (eth0) から断片で来た IPv4 と IPv6 (kernel/src/defrag.rs): python3 test/fragin.py BUSYBOX [--nft DIR] [--linux VMLINUZ MODULES]
+# 外 (eth0) から断片で来た IPv4 と IPv6 (kernel/src/defrag.rs) と、IPv6 の destination options (写しの smoltcp):
+#   python3 test/fragin.py BUSYBOX [--nft DIR] [--linux VMLINUZ MODULES]
 #   BUSYBOX は静的な x86_64 のもの。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。受ける側は test/fragin.c
 #   (zig か gcc で静的に)。イーサネットのフレームを自分で作って送り (-netdev dgram)、届いた UDP と、返ってきた ICMP を
 #   見る。答え (WANT) は Linux のもの: --linux に x86_64 の Linux (Alpine の linux-virt の vmlinuz-virt と lib/modules/VER)
@@ -251,6 +252,56 @@ def cases(w):
     case("v4 all but the first", lambda p: w.ip4(17, w.udp4(p, body(3000, p))[1480:], 1480, False, w.new()))
     case("v6 the first only", lambda p: w.ip6(17, w.udp6(p, body(3000, p))[:1448], 0, True, w.new()))
     case("v6 all but the first", lambda p: w.ip6(17, w.udp6(p, body(3000, p))[1448:], 1448, False, w.new()))
+
+    # destination options (次の頭 60: ipv6_destopt_rcv)。ICMP を返すものは、あいだをあけて (Linux は相手ごとに 1 秒に 4 つ)
+    def opts(nh, o=b""):
+        """destination options の頭。o は TLV で、8 の倍数になるよう Pad1 か PadN で埋める"""
+        n = -(2 + len(o)) % 8
+        o += b"" if n == 0 else b"\0" if n == 1 else bytes([1, n - 2]) + b"\0" * (n - 2)
+        return bytes([nh, (2 + len(o)) // 8 - 1]) + o
+
+    def dst6(name, o=b"", head=None, dst=None, n=500):
+        case(name, lambda p: w.raw6(60, (head or opts(17, o)) + w.udp6(p, body(n, p)), dst))
+
+    def inside(p):
+        id = w.new()
+        for off, d, more in cut(opts(17) + w.udp6(p, body(3000, p)), 1448):
+            w.ip6(60, d, off, more, id)
+
+    def closed(p):
+        u = struct.pack("!HHHH", p, 7001, 508, 0) + body(500, p)
+        w.raw6(60, opts(17) + u[:6] + struct.pack("!H", w.sum6(17, u, w.g6)) + u[8:])
+
+    def syn(p):
+        t = struct.pack("!HHIIBBHHH", p, 7000, 1, 0, 5 << 4, 2, 64240, 0, 0)
+        w.raw6(60, opts(6) + t[:16] + struct.pack("!H", w.sum6(6, t, w.g6)) + t[18:])
+
+    def chain(n):
+        return b"".join(opts(60) for _ in range(n - 1)) + opts(17)
+
+    group = bytes.fromhex("ff02" + "00" * 13 + "01")
+    dst6("v6 after destination options")
+    case("v6 after hop-by-hop and destination options", lambda p: w.raw6(0, bytes([60, 0, 1, 4, 0, 0, 0, 0]) + opts(17) + w.udp6(p, body(500, p))))
+    v6("v6 fragments after destination options", 3000, first=60, before=opts(44))
+    case("v6 destination options inside the fragments", inside)
+    dst6("v6 an unknown option to skip", bytes([0x1e, 2, 9, 9]))
+    dst6("v6 an unknown option that drops", bytes([0x5e, 2, 9, 9]))
+    dst6("v6 an unknown option that answers", bytes([0x9e, 2, 9, 9]))
+    dst6("v6 padding that is not zero", head=bytes([17, 0, 1, 4, 0, 0, 1, 0]))
+    dst6("v6 an unknown option that answers unless to a group", bytes([0xde, 2, 9, 9]))
+    dst6("v6 eight bytes of padding", head=bytes([17, 1, 1, 6] + [0] * 6 + [1, 4, 0, 0, 0, 0]))
+    dst6("v6 an unknown option that answers, to everyone", bytes([0x9e, 2, 9, 9]), dst=group)
+    dst6("v6 an unknown option that answers unless to a group, to everyone", bytes([0xde, 2, 9, 9]), dst=group)
+    dst6("v6 eight options to skip", bytes([0x1e, 0] * 8))
+    case("v6 a closed port after destination options", closed)
+    dst6("v6 nine options to skip", bytes([0x1e, 0] * 9))
+    case("v6 an unknown header after destination options", lambda p: w.raw6(60, opts(253) + struct.pack("!H", p) + b"\0" * 14))
+    dst6("v6 an option past the end of its header", head=bytes([17, 0, 0x1e, 9, 0, 0, 0, 0]))
+    case("v6 an unknown header", lambda p: w.raw6(253, struct.pack("!H", p) + b"\0" * 14))
+    dst6("v6 twelve destination options headers", head=chain(12))
+    dst6("v6 thirteen destination options headers", head=chain(13))
+    dst6("v6 the home address option", bytes([201, 16]) + PEER6)
+    case("v6 a TCP SYN after destination options", syn)
     return c
 
 
@@ -273,13 +324,18 @@ def replies(got):
             if f[20] == 44:
                 parts.setdefault((6, p[4:8]), {})[struct.unpack("!H", p[2:4])[0] & ~7] = p[8:]
             elif p[0] < 128:
-                q, at = p[8:], 48
-                if q[6] == 60:
-                    at += 8
+                # 引用の上の層の頭 (hop-by-hop、routing、断片、destination options のうしろ) のはじめの 2 バイト
+                q, at = p[8:], 40
+                nh = q[6]
+                while nh in (0, 43, 44, 60) and at + 2 <= len(q):
+                    nh, at = q[at], at + (q[at + 1] + 1) * 8
                 key = struct.unpack("!H", q[at:at + 2])[0]
                 r.setdefault(key, []).append((t, "icmp6 %d/%d at %d quoting %d bytes" % (p[0], p[1], struct.unpack("!I", p[4:8])[0], len(q))))
             elif p[0] == 136 and f[38:54] == PEER6:
                 r.setdefault("na", []).append((t, "a neighbour advertisement"))
+        elif f[12:14] == b"\x86\xdd" and f[20] == 6:
+            p = f[54:54 + struct.unpack("!H", f[18:20])[0]]
+            r.setdefault(struct.unpack("!H", p[2:4])[0], []).append((t, "tcp flags %#x" % p[13]))
     for (v, _), x in parts.items():
         b = b"".join(x[k] for k in sorted(x))
         if b[0] in (0, 129):
@@ -482,6 +538,28 @@ WANT = {
     "v4 all but the first": "nothing",
     "v6 the first only": "icmp6 3/1 at 0 quoting 1232 bytes after 60 s",
     "v6 all but the first": "nothing",
+    "v6 after destination options": "500 bytes",
+    "v6 after hop-by-hop and destination options": "500 bytes",
+    "v6 fragments after destination options": "3000 bytes",
+    "v6 destination options inside the fragments": "3000 bytes",
+    "v6 an unknown option to skip": "500 bytes",
+    "v6 an unknown option that drops": "nothing",
+    "v6 an unknown option that answers": "icmp6 4/2 at 42 quoting 556 bytes",
+    "v6 padding that is not zero": "nothing",
+    "v6 an unknown option that answers unless to a group": "icmp6 4/2 at 42 quoting 556 bytes",
+    "v6 eight bytes of padding": "nothing",
+    "v6 an unknown option that answers, to everyone": "icmp6 4/2 at 42 quoting 556 bytes",
+    "v6 an unknown option that answers unless to a group, to everyone": "nothing",
+    "v6 eight options to skip": "500 bytes",
+    "v6 a closed port after destination options": "icmp6 1/4 at 0 quoting 556 bytes",
+    "v6 nine options to skip": "nothing",
+    "v6 an unknown header after destination options": "icmp6 4/1 at 40 quoting 64 bytes",
+    "v6 an option past the end of its header": "nothing",
+    "v6 an unknown header": "icmp6 4/1 at 6 quoting 56 bytes",
+    "v6 twelve destination options headers": "500 bytes",
+    "v6 thirteen destination options headers": "nothing",
+    "v6 the home address option": "nothing",
+    "v6 a TCP SYN after destination options": "tcp flags 0x14",
     "end": "snmp: timeout 138 reqds 416 oks 26 fails 146; left: FRAG: inuse 0; left: FRAG6: inuse 0",
     "v6 4968 bytes in order [plain]": "nothing",
     "v6 backwards [plain]": "nothing",
