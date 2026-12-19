@@ -179,6 +179,8 @@ struct New {
     image: Option<String>,
     binds: Vec<(String, String, bool)>,
     no_net: bool,
+    /// 中の uname の形 (aios か linux。既定は、--image なら linux、なければ aios)
+    uname: Option<String>,
 }
 
 fn new(name: &str, o: &New) -> R<()> {
@@ -219,7 +221,7 @@ fn new(name: &str, o: &New) -> R<()> {
         "made": unix_now(),
         "env": strs(&c["Env"]),
         "shell": shell,
-        "uname": if o.image.is_none() { "aios" } else { "linux" },
+        "uname": o.uname.as_deref().unwrap_or(if o.image.is_none() { "aios" } else { "linux" }),
         "net": !o.no_net,
         "binds": o.binds,
     });
@@ -940,7 +942,7 @@ fn list() {
 
 pub const COMMANDS: [&str; 11] = ["new", "shell", "clone", "ls", "stop", "rm", "use", "toggle", "term", "bar", "panel"];
 
-const USAGE: &str = "usage: aibox new [-b HOST:PATH[:ro]]... [--no-net] [--image IMAGE] NAME
+const USAGE: &str = "usage: aibox new [-b HOST:PATH[:ro]]... [--no-net] [--uname aios|linux] [--image IMAGE] NAME
        aibox shell NAME [--] [CMD [ARG]...]
        aibox clone NAME NEW
        aibox ls
@@ -965,6 +967,10 @@ pub fn main(cmd: &str, args: &[String]) -> R<()> {
                     "-b" => o.binds.push(crate::bind_of(it.next().ok_or(USAGE)?)?),
                     "--image" => o.image = Some(it.next().ok_or(USAGE)?.clone()),
                     "--no-net" => o.no_net = true,
+                    "--uname" => match it.next().map(String::as_str) {
+                        Some(u @ ("aios" | "linux")) => o.uname = Some(u.into()),
+                        _ => return Err("--uname: aios or linux".into()),
+                    },
                     n if !n.starts_with('-') && name.is_none() => name = Some(n),
                     _ => return Err(USAGE.into()),
                 }
