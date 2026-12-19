@@ -39,7 +39,9 @@ Linux (UNIX98_PTYS と /dev/pts を足した) と 12 行同じ。
 devpts.rs (extra): `mount -t devpts` は、いつも新しい端末の組 (Linux の fs/devpts。番号は組ごとに 0 から、オプションは uid、gid、
 mode、ptmxmode、max)。aibox の部屋と --image の /dev/pts に使う。番号 (136:N) だけではどの組のものかわからないので、開くのは
 装置の番号でなく inode から (Inode::own_dev)。閉じた端末の口を bind や O_PATH で取っておいても、あとで同じ番号になったものは
-開けない (EIO)。機械の /dev/pts は、これまでどおり /dev の tmpfs の中 (tty.rs)。組をあわせて 3072 まで。test/devpts.c。
+開けない (EIO)。機械の /dev/pts は、これまでどおり /dev の tmpfs の中 (tty.rs)。組をあわせて 3072 まで。
+/dev/ptmx は、となりの pts に devpts がマウントしてあればその組に作る (Linux の devpts_acquire。なければ機械の
+/dev/pts に: Linux は ENODEV)。test/devpts.c。
 
 TIOCGPGRP、TIOCSPGRP、TIOCGSID と /proc/PID/stat の tpgid の番号は、いまのプロセスの PID の namespace のもの (find_vpid と
 pid_vnr)。グループの先頭が終わって回収されたあとも、グループに人がいれば、その番号で前に出し、シグナルを送れる

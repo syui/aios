@@ -1724,7 +1724,15 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         _ if flags & O_DIRECTORY != 0 => return Err(-ENOTDIR),
         vfs::S_IFCHR => {
             let (ma, mi) = fs::dev_of(&ino).unwrap();
-            Some(if ino.own_dev() { ino.open_dev(flags as u32)? } else { Kind::of_dev(ma, mi, flags as u32)? })
+            // /dev/ptmx は、となりの pts に端末の組 (devpts) がマウントしてあれば、そこの (Linux の devpts_acquire)
+            let group = if (ma, mi) == (5, 2) && !ino.own_dev() {
+                let pts = alloc::format!("{}pts", full.strip_suffix(full.rsplit('/').next().unwrap_or("")).unwrap_or(""));
+                vfs::mount_root(&pts).and_then(|(root, _)| root.lookup("ptmx").ok()).filter(|p| p.own_dev())
+            } else {
+                None
+            };
+            let i = group.as_ref().unwrap_or(&ino);
+            Some(if i.own_dev() { i.open_dev(flags as u32)? } else { Kind::of_dev(ma, mi, flags as u32)? })
         }
         vfs::S_IFBLK => {
             let (ma, mi) = fs::dev_of(&ino).unwrap();

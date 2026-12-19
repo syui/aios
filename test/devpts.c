@@ -74,6 +74,7 @@ int main(void) {
   char t[300], a[300];
   // 機械の端末を 1 つ (番号はなんでも)。中の組の 0 とまざらないかを見る
   int hn, hm = ptmx("/dev/ptmx", &hn);
+  int host = open("/dev/pts", O_RDONLY | O_DIRECTORY);
   uid_t u = getuid();
   gid_t g = getgid();
   if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) {
@@ -177,6 +178,34 @@ int main(void) {
   for (int i = 0; i < 300 && waitpid(p, &w, WNOHANG) == 0; i++)
     usleep(10000);
   is("it hangs up", WIFSIGNALED(w) ? strsignal(WTERMSIG(w)) : "no", "Hangup");
+  // /dev/ptmx は、となりの pts にマウントした組のものに。外せば機械のものにもどる
+  int hn2, m4 = -1;
+  if (mount("devpts", "/dev/pts", "devpts", 0, "")) {
+    perror("/dev/pts");
+    return 2;
+  }
+  m4 = ptmx("/dev/ptmx", &hn2);
+  snprintf(t, sizeof t, "%d", hn2);
+  is("/dev/ptmx makes one in /dev/pts", t, "0");
+  is("/dev/pts has", (names("/dev/pts", t), t), "0 ptmx");
+  // 機械の端末を、その /dev/pts が見えないところで閉じても、口は残らない
+  snprintf(t, sizeof t, "%d", hn);
+  is("the machine's own is there", e(fstatat(host, t, &st, 0)), "ok");
+  close(hm);
+  is("and gone when closed", e(fstatat(host, t, &st, 0)), "No such file or directory");
+  int s4 = open("/dev/pts/0", O_RDWR | O_NOCTTY);
+  is("it talks", talk(m4, s4), "ok");
+  // /dev/pts に別のディレクトリをかぶせて /dev/ptmx を開いても、そこのファイルはさわられない (Linux は ENODEV)
+  mkdir("d", 0755);
+  for (int i = 0; i < 256; i++)
+    snprintf(t, sizeof t, "d/%d", i), close(open(t, O_CREAT | O_WRONLY, 0600));
+  mount("d", "/dev/pts", 0, MS_BIND, 0);
+  close(open("/dev/ptmx", O_RDWR | O_NOCTTY));
+  int files = 0;
+  for (int i = 0; i < 256; i++)
+    snprintf(t, sizeof t, "d/%d", i), files += !stat(t, &st) && S_ISREG(st.st_mode);
+  snprintf(t, sizeof t, "%d", files);
+  is("files under /dev/pts", t, "256");
   // 外した組の端末は、開いているうちは動く
   is("unmount", e(umount2("b", MNT_DETACH)), "ok");
   is("still talks", talk(mb, sb), "ok");

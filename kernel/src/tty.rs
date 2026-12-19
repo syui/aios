@@ -799,6 +799,14 @@ pub fn new_pty(index: usize, group: Option<Rc<dyn Group>>) -> TtyRef {
     Rc::new(RefCell::new(Tty::new(Dev::Pty(pty))))
 }
 
+/// 機械の /dev/pts (fs.rs が起動のときに作るもの)。パスで引くと、開いた人や閉じた人のマウントの表では、ほかのもののことがある:
+/// 部屋の中で閉じると口が残り、別のディレクトリをかぶせれば、そこの数字の名前のファイルが消えた
+static DIR: Bkl<Option<crate::vfs::InodeRef>> = Bkl::new(None);
+
+pub fn set_dir(d: crate::vfs::InodeRef) {
+    *DIR.get() = Some(d);
+}
+
 /// /dev/ptmx を開いた: 新しい端末を機械の /dev/pts に作る
 pub fn open_ptmx() -> Result<TtyRef, i64> {
     let list = ptys();
@@ -816,8 +824,7 @@ pub fn open_ptmx() -> Result<TtyRef, i64> {
     list[index] = Some(tty.clone());
     // /dev/pts/N を作り、開いた人のものにする
     let c = proc::current_cred();
-    if let Ok(dir) = crate::vfs::resolve("", "dev/pts", true) {
-        let _ = dir.unlink(&alloc::format!("{}", index), false);
+    if let Some(dir) = DIR.get() {
         if let Ok(node) = dir.create(&alloc::format!("{}", index), 0o620, crate::vfs::NewNode::Dev(136, index as u32)) {
             let _ = node.set_owner(Some(c.uid), Some(5)); // tty グループ
         }
@@ -894,7 +901,7 @@ pub fn close_master(tty: &TtyRef) {
         if let Some(slot) = ptys().get_mut(index) {
             *slot = None;
         }
-        if let Ok(dir) = crate::vfs::resolve("", "dev/pts", true) {
+        if let Some(dir) = DIR.get() {
             let _ = dir.unlink(&alloc::format!("{}", index), false);
         }
     }
