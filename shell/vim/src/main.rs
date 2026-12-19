@@ -320,7 +320,8 @@ impl Me {
         let all: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
         let mut one = choose(&all, name, &self.server, &self.others).map(String::from);
         if one.is_none() && self.server.is_empty() && name.is_empty() {
-            one = last_used(&all);
+            let seen: Vec<_> = all.iter().filter_map(|x| seen(x)).collect();
+            one = known(&seen, std::os::unix::process::parent_id(), age());
         }
         match one {
             Some(x) => {
@@ -330,17 +331,42 @@ impl Me {
             }
             None if all.is_empty() => Err(format!("no vim to talk to{}: start one in a terminal (vim FILE, or vim --servername NAME FILE where the package aish-vim is not installed)", self.room.as_ref().map_or(String::new(), |r| format!(" in the room {}", r)))),
             None => {
-                let file = |x: &&str| format!("{} ({})", x, vim_cmd(&["--servername", x, "--remote-expr", "expand('%:~')"]).unwrap_or_default().trim());
+                let file = |x: &&str| format!("{} ({})", x, Some(vim_cmd(&["--servername", x, "--remote-expr", "expand('%:~')"]).unwrap_or_default().trim()).filter(|f| !f.is_empty()).unwrap_or("no file"));
                 Err(format!("give server: {}", all.iter().map(file).collect::<Vec<_>>().join(", ")))
             }
         }
     }
 }
 
-/// aish が入れかわって忘れたあと: さいごにこのツールで使った vim (1 時間のうちなら)
-fn last_used(all: &[&str]) -> Option<String> {
-    let at = |x: &str| vim_cmd(&["--servername", x, "--remote-expr", "localtime() - get(g:, 'aish_vim_used', 0)"]).ok()?.trim().parse::<u64>().ok();
-    all.iter().filter_map(|x| Some((at(x)?, x))).filter(|(ago, _)| *ago < 3600).min().map(|(_, x)| x.to_string())
+/// vim が覚えていること: さいごに使った aish の pid、それから何秒、起きてから何秒 (plugin/aish.vim があれば)
+struct Seen {
+    name: String,
+    by: u64,
+    used: u64,
+    age: Option<u64>,
+}
+
+fn seen(x: &str) -> Option<Seen> {
+    let t = vim_cmd(&["--servername", x, "--remote-expr", "json_encode([get(g:, 'aish_vim_used', 0), get(g:, 'aish_vim_born', 0), localtime()])"]).ok()?;
+    let v: Value = t.trim().parse().ok()?;
+    let ago = |t: &Value| Some(v[2].as_u64()?.saturating_sub(t.as_u64().filter(|t| *t > 0)?));
+    Some(Seen { name: x.into(), by: v[0][0].as_u64().unwrap_or(0), used: ago(&v[0][1]).unwrap_or(0), age: ago(&v[1]) })
+}
+
+/// いくつもあって、まだどれも使っていないとき: この aish (pid は、自分を exec しなおしても同じ) がさいごに使ったもの。
+/// なければ、この aish よりあとに起きた、ただ 1 つのもの (いま窓で開いたもの)。ほかの人の vim は、だまって選ばない
+fn known(all: &[Seen], me: u32, age: Option<u64>) -> Option<String> {
+    let mine = all.iter().filter(|x| x.by == u64::from(me)).min_by_key(|x| x.used);
+    let mut young = all.iter().filter(|x| x.age.zip(age).is_some_and(|(x, a)| x <= a));
+    mine.or_else(|| young.next().filter(|_| young.next().is_none())).map(|x| x.name.clone())
+}
+
+/// この aish が起きてから何秒
+fn age() -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", std::os::unix::process::parent_id())).ok()?;
+    let start: u64 = stat.rsplit(')').next()?.split_whitespace().nth(19)?.parse().ok()?;
+    let up: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split(' ').next()?.parse().ok()?;
+    Some((up as u64).saturating_sub(start / 100))
 }
 
 fn choose<'a>(all: &[&'a str], name: &str, was: &str, others: &[String]) -> Option<&'a str> {
@@ -359,6 +385,7 @@ fn call(server: &str, q: &Value) -> Result<Value, String> {
     let id = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default());
     let mut q = q.clone();
     q["id"] = json!(id);
+    q["by"] = json!(std::os::unix::process::parent_id());
     let left = format!("get(get(filter(copy(get(g:, 'aish_vim_answers', [])), 'v:val[0] ==# \"{}\"'), 0, []), 1, '')", id);
     talk(server, &format!("AishVim({})", literal(&q)), &left)
 }
@@ -548,6 +575,14 @@ mod tests {
     #[test]
     fn which_vim() {
         let others = |o: &[&str]| o.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let seen = |name: &str, by, used, age| Seen { name: name.into(), by, used, age };
+        // 前からある人の vim (ほかの aish が使ったものも) と、いま開いたもの
+        let all = [seen("AI", 0, 0, Some(900)), seen("AI1", 7, 5, Some(800)), seen("VIM", 0, 0, Some(3))];
+        assert_eq!(known(&all, 9, Some(60)).as_deref(), Some("VIM"));
+        assert_eq!(known(&all, 7, Some(60)).as_deref(), Some("AI1"));
+        assert_eq!(known(&all, 9, Some(2)), None);
+        assert_eq!(known(&all, 9, Some(850)), None);
+        assert_eq!(known(&[seen("AI", 0, 0, None)], 9, Some(60)), None);
         assert_eq!(choose(&["AI"], "", "", &[]), Some("AI"));
         assert_eq!(choose(&["AI", "AI1"], "", "", &[]), None);
         assert_eq!(choose(&["AI", "AI1"], "ai1", "", &[]), Some("AI1"));

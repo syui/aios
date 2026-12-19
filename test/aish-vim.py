@@ -26,7 +26,7 @@ def start(name, *files):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(work)
-        os.execvpe('vim', ['vim', '-u', 'NONE', '-N', '--servername', name, *files], env)
+        os.execvpe('vim', ['vim', '-u', 'NONE', '-N', *(['--servername', name] if name else []), *files], env)
 
     def drain():
         try:
@@ -182,6 +182,19 @@ check('  and then', 'running' not in r and r.get('status') == 0 and r['out'].sta
 vim(run='sleep 30', wait_ms=100)
 r = vim(stop=True)
 check('stop', 'running' not in r and r.get('status') != 0 and time.time() - t0 < 15, r)
+
+# 名前をつけずに起きた vim (パッケージの plugin/aish.vim)。いくつもあるうちの、あとから起きたもの
+time.sleep(1.1)
+start(None, '-S', os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/shell/vim/plugin/aish.vim')
+ask = lambda x: subprocess.run(['vim', '--servername', 'VIM', '--remote-expr', x], env=env, capture_output=True, text=True).stdout.strip()
+t0 = time.time()
+while not ask('1') and time.time() - t0 < 5:
+    time.sleep(0.1)
+check('a vim without a name can be reached', ask('v:servername').endswith('VIM'), subprocess.run(['vim', '--serverlist'], env=env, capture_output=True, text=True).stdout)
+check('  and tells when it was started', abs(int(ask('g:aish_vim_born') or 0) - time.time()) < 10, ask('g:aish_vim_born'))
+check('  the one in use stays', vim().get('server') == 'TWO', vim())
+r = vim(server='vim', ex='qa!')
+check('    until it is named', r.get('closed') and 'error' not in vim(server='two'), r)
 
 # 外で変わったファイル: 聞いて止まらない
 r = vim(file='c.sh:2')

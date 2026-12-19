@@ -58,7 +58,7 @@ function! AishVim(a)
   endtry
   " 見るだけなら描きなおさない (:! で出たものを消してしまう)
   if has_key(a:a, 'edits') || has_key(a:a, 'ex') || has_key(a:a, 'file') || has_key(a:a, 'run') | redraw | endif
-  let g:aish_vim_used = localtime()
+  let g:aish_vim_used = [a:a.by, localtime()]
   let r.file = expand('%:p')
   let r.mode = mode(1)
   let r.modified = &modified ? v:true : v:false

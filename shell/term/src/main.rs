@@ -246,10 +246,11 @@ fn limit(a: &Value, default: u64) -> Duration {
 fn run(name: &str, cmd: &str, a: &Value) -> Result<Value, String> {
     let fail = |e: std::io::Error| format!("window {}: {}", name, e);
     let t0 = Instant::now();
-    // 開いたばかりなら、プロンプトが出るまで少し待つ
+    // 開いたばかりなら、プロンプトが出るまで少し待つ。前のものが終わるところ (:q のあとの vim など) なら、それも
     let now = loop {
         let now = ask(name, "see 0", b"").map_err(fail)?;
-        if ["prompt", "more", "fullscreen"].iter().any(|f| now.is(f)) || now.is("running") || t0.elapsed() > Duration::from_secs(3) {
+        let busy = now.is("fullscreen") || now.is("running");
+        if !busy && (now.is("prompt") || now.is("more")) || t0.elapsed() > Duration::from_millis(if busy { 1000 } else { 3000 }) {
             break now;
         }
         std::thread::sleep(Duration::from_millis(50));
