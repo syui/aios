@@ -880,7 +880,7 @@ fn scsi_under(u: crate::sysusb::U) -> Vec<(String, crate::sysscsi::S)> {
     crate::sysusb::intf_of(u).map_or(Vec::new(), |(b, d, i)| crate::sysscsi::usb_children(b, d, i))
 }
 
-/// /sys/class の SCSI のもの (モジュール usb_storage を読みこんでから)
+/// /sys/class の SCSI のもの (モジュール usb_storage か ahci を読みこんでから)
 fn scsi_classes() -> Vec<(String, crate::sysscsi::S)> {
     if !crate::sysscsi::present() {
         return Vec::new();
@@ -1391,6 +1391,7 @@ impl SysInode {
             Node::Scsi(n) => match crate::sysscsi::parent(n) {
                 crate::sysscsi::Up::S(p) => Node::Scsi(p),
                 crate::sysscsi::Up::Usb(u) => Node::Usb(u),
+                crate::sysscsi::Up::Pci(i) => Node::PciDev(i),
                 crate::sysscsi::Up::Bus => Node::Bus,
                 crate::sysscsi::Up::Class => Node::Class,
                 crate::sysscsi::Up::Block => Node::Block,
@@ -2278,6 +2279,7 @@ impl Inode for SysInode {
                         "driver" if crate::pci::driver(i as usize).is_some() => Node::PciDriver(i),
                         "nvme" if disk_nvme().is_some_and(|d| d.pci == i as usize) => Node::NvmeDir,
                         "net" if net_pci(0) == Some(i) => Node::PciNet,
+                        _ if let Some(c) = crate::sysscsi::pci_children(i as usize).into_iter().find(|c| c.0 == name) => Node::Scsi(c.1),
                         _ if let l = chrdevs()
                             && let Some(j) = Parent::Pci(i as usize).classes(&l).find(|&j| l[j].class == name) =>
                         {
@@ -3032,6 +3034,9 @@ impl Inode for SysInode {
                         }
                         for (n, c) in crate::sysusb::pci_children(i as usize) {
                             add(n, Node::Usb(c));
+                        }
+                        for (n, c) in crate::sysscsi::pci_children(i as usize) {
+                            add(n, Node::Scsi(c));
                         }
                         let l = chrdevs();
                         for j in Parent::Pci(i as usize).classes(&l) {

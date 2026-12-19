@@ -126,9 +126,13 @@ repo_ver() {
   curl -fsS "https://git.syui.ai/api/v1/repos/ai/repo/contents/aarch64/rust?ref=main" |
     json '" ".join(x["name"] for x in d)' | tr ' ' '\n' | sed -n "s/^$1-\(0\.0\.1\.r[0-9]*\.g[0-9a-f]*-[0-9]*\)-aarch64\.pkg\.tar\.zst$/\1/p"
 }
+plugins() {
+  bash -c 'startdir=$1; . "$1/PKGBUILD"; echo "${_plugins[@]}"' _ "$PWD/pkg/rust/$1"
+}
 paths() {
   case $1 in
-    base) echo "user shell etc pkg/rust/base" ;;
+    base) echo "user etc shell/Cargo.toml shell/Cargo.lock shell/plugin shell/complete shell/suggest shell/highlight shell/time shell/pick shell/powerline pkg/rust/base" ;;
+    aish-*) echo "shell/Cargo.toml shell/Cargo.lock shell/plugin pkg/rust/aish-plugin.sh pkg/rust/$1$(printf ' shell/%s' $(plugins "$1"))" ;;
     aikernel) echo "kernel Cargo.toml Cargo.lock pkg/rust/aikernel" ;;
     aiboot) echo "boot pkg/rust/aiboot" ;;
   esac
@@ -140,7 +144,7 @@ rev() {
   echo "$1" | sed -n 's/^0\.0\.1\.r\([0-9]*\)\.g.*/\1/p'
 }
 todo=
-for p in base aikernel aiboot; do
+for p in base aikernel aiboot aish-code aish-sys aish-ai aish-vim aish-term; do
   v=$(repo_ver "$p")
   old=$(echo "$v" | sed -n 's/.*\.g\([0-9a-f]*\)-[0-9]*$/\1/p')
   if [ -n "$old" ] && git cat-file -e "$old^{commit}" 2>/dev/null && git diff --quiet "$old" HEAD -- $(paths "$p"); then

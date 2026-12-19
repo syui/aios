@@ -23,7 +23,7 @@ pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
 /// 場所だけ指す fd (読み書きはできない。Linux の FMODE_PATH)
 pub const O_PATH: u32 = 0o10000000;
-const O_NOCTTY: u32 = 0o400;
+pub const O_NOCTTY: u32 = 0o400;
 
 const S_IFIFO: u32 = 0o010000;
 
@@ -262,13 +262,13 @@ pub trait FileOps: core::any::Any {
     fn dio_align(&self) -> Option<(u32, u32)> {
         None
     }
-    /// RWF_ATOMIC で pos に書く (atomic_unit のあるものだけ)。入れ物は segs 個で、はじめは addr、みなで len バイト。
-    /// たしかめてから fill で中身を写させる (さわれなければ EFAULT)
-    #[allow(clippy::too_many_arguments)]
     /// ディスク (bdev が Some) の fsync と fdatasync (Linux の blkdev_fsync: 書きこみのキャッシュをディスクへ)
     fn fsync(&self) -> Result<(), i64> {
         Ok(())
     }
+    /// RWF_ATOMIC で pos に書く (atomic_unit のあるものだけ)。入れ物は segs 個で、はじめは addr、みなで len バイト。
+    /// たしかめてから fill で中身を写させる (さわれなければ EFAULT)
+    #[allow(clippy::too_many_arguments)]
     fn write_atomic(&self, _pos: u64, _segs: usize, _addr: usize, _len: usize, _direct: bool, _nowait: bool, _fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>) -> Result<usize, i64> {
         Err(-95)
     }
@@ -516,7 +516,7 @@ impl Kind {
             // /dev/console と /dev/ttyAMA0 はどちらもコンソールの UART
             (5, 1) | (204, 64) => tty::console(),
             (5, 2) => return Ok(Kind::PtyMaster(tty::open_ptmx()?)),
-            (136, n) => tty::open_slave(n as usize)?,
+            (136, n) => tty::open_host_slave(n as usize)?,
             // 装置 (画面、キーボードやマウス、音 ...: register_chrdev で置いたもの)
             _ => {
                 if major == 10
@@ -1785,7 +1785,13 @@ impl OpenFile {
         }
         // デバイスは /dev のノードと同じ ino を見せる (musl の ttyname はそれを比べる)
         if matches!(self.kind, Kind::Tty(_) | Kind::PtyMaster(_) | Kind::Null | Kind::Zero | Kind::Random) || matches!(&self.kind, Kind::Ops(o) if o.opened()) {
-            if let Ok(i) = vfs::resolve("", &self.describe(), true) {
+            // 部屋の端末 (devpts) は、そこのもの。機械の端末を部屋の中から見たとき、同じ番号の部屋のものとまちがえない
+            if let Kind::Tty(t) | Kind::PtyMaster(t) = &self.kind
+                && let Some(i) = tty::group_inode(t, matches!(self.kind, Kind::PtyMaster(_)))
+            {
+                return Stat::of_inode(&i);
+            }
+            if let Ok(i) = vfs::resolve("", &self.describe(), true).map_err(|_| ()).and_then(|i| if i.own_dev() { Err(()) } else { Ok(i) }) {
                 return Stat::of_inode(&i);
             }
         }

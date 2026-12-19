@@ -162,6 +162,9 @@ pub fn foreground(idx: usize) -> i32 {
         let mut st = 0;
         let r = wait_child(pid, &mut st, libc::WUNTRACED);
         if r > 0 {
+            if libc::WIFSIGNALED(st) {
+                crate::why::killed(libc::WTERMSIG(st), &jobs()[idx].cmd);
+            }
             record(r, st);
         } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             // もう待てない子 (誰かが先に回収した)
@@ -220,6 +223,12 @@ pub fn state_text(s: JobState) -> String {
             libc::SIGINT => "Interrupt".into(),
             libc::SIGQUIT => "Quit".into(),
             libc::SIGKILL => "Killed".into(),
+            libc::SIGABRT => "Aborted".into(),
+            libc::SIGBUS => "Bus error".into(),
+            libc::SIGILL => "Illegal instruction".into(),
+            libc::SIGFPE => "Floating point exception".into(),
+            libc::SIGTRAP => "Trace/breakpoint trap".into(),
+            libc::SIGSYS => "Bad system call".into(),
             libc::SIGSEGV => "Segmentation fault".into(),
             libc::SIGPIPE => "Broken pipe".into(),
             libc::SIGTERM => "Terminated".into(),

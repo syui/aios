@@ -11,6 +11,7 @@ use crate::vm::{pg_up, Backing, PROT_READ};
 use crate::memlayout::PGSIZE;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
@@ -3036,6 +3037,15 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
     Ok(0)
 }
 
+/// 電源を切る前 (true) と起こしなおす前 (false) に呼ぶもの (Linux の device_shutdown)。書き出しの終わったあとで、大きなロックを
+/// 持ったまま。ドライバが起きるときに at_reboot で
+static AT_REBOOT: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+pub fn at_reboot(f: fn(bool)) {
+    let put = |h: &AtomicUsize| h.compare_exchange(0, f as usize, Ordering::Release, Ordering::Relaxed).is_ok();
+    assert!(AT_REBOOT.iter().any(put), "syscall: too many reboot hooks");
+}
+
 /// 電源を切る / 再起動する (PSCI)
 fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     if !proc::current().cred.capable(cred::CAP_SYS_BOOT) {
@@ -3060,6 +3070,14 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     let _ = crate::vfs::sync_all_wait();
     crate::vfs::sync_all();
     println!("aios: {}", if off { "power off" } else { "restart" });
+    for h in &AT_REBOOT {
+        let f = h.load(Ordering::Acquire);
+        if f != 0 {
+            // SAFETY: at_reboot が fn(bool) だけを置く
+            let f: fn(bool) = unsafe { core::mem::transmute::<usize, fn(bool)>(f) };
+            f(off);
+        }
+    }
     if off {
         crate::arch::power::power_off();
     } else {

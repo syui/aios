@@ -98,6 +98,8 @@ int main(int c, char **v) {
   usleep(200000);
   type("stty size; echo do''ne\r");
   check("the size after a change", expect("done", 3000) && memmem(buf, have, "41 123", 6));
+  type("tty; echo do''ne\r");
+  check("it has a name", expect("done", 3000) && memmem(buf, have, "/dev/pts/", 9));
   type("sleep 50; echo rc=$?\r");
   usleep(500000);
   type("\x03");

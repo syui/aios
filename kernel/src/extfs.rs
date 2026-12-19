@@ -948,6 +948,8 @@ pub struct ExtFs {
     max_bytes: u64,
     /// 書けない (未対応の機能、回復の要るジャーナル)
     ro: bool,
+    /// ちぎれずに書ける大きさ (Linux の s_awu_min と s_awu_max: ext4_atomic_write_init)。できなければ (0, 0)
+    awu: (u32, u32),
     sparse_super: bool,
     /// スーパーブロックとグループディスクリプタ (いっしょに持つときは ALLOC で: 場所の欄は gd_blk が帳簿なしで読む)
     sb: Shared<Vec<u8>>,
@@ -1402,6 +1404,18 @@ fn is_power_of(mut n: u32, b: u32) -> bool {
     n == 1
 }
 
+/// ちぎれずに書ける大きさ (Linux の ext4_atomic_write_init): 区画がちぎれずに書けて (bdev_can_atomic_write)、extents の
+/// あるもの。awu_min は ブロックとディスクの unit_min の大きいほう、awu_max はクラスタ (aios は bigalloc がないので
+/// ブロック) とディスクの unit_max の小さいほう。min が max をこえれば (0, 0)。いまは 1 つのブロックだけ
+fn atomic_units(bsize: usize, extents: bool) -> (u32, u32) {
+    let Some(a) = crate::block::part_atomic(&crate::block::root()).filter(|_| extents) else { return (0, 0) };
+    let (min, max) = ((bsize as u32).max(a.unit_min), (bsize as u32).min(a.unit_max));
+    if min == 0 || max == 0 || min > max {
+        return (0, 0);
+    }
+    (min, max)
+}
+
 impl ExtFs {
     /// ディスクの先頭にある ext2/ext4 を開く
     pub fn mount() -> Result<Rc<ExtFs>, &'static str> {
@@ -1418,6 +1432,11 @@ impl ExtFs {
         let bsize = 1024usize << u32_at(&sb, 24);
         if bsize > PGSIZE {
             return Err("block size too large");
+        }
+        // ディスクの論理ブロック (4 KiB の LBA の NVMe) より小さいブロックは読み書きできない (Linux の ext4_load_super の
+        // sb_set_blocksize: "bad block size")
+        if bsize < crate::block::limits(&crate::block::root()).logical as usize {
+            return Err("block size smaller than the disk's logical block");
         }
         let rev = u32_at(&sb, 76);
         let inode_size = if rev == 0 { 128 } else { u16_at(&sb, 88) as usize };
@@ -1457,6 +1476,7 @@ impl ExtFs {
                 if ro_compat & RO_HUGE_FILE != 0 { res } else { res.min(((u32::MAX as u64) >> (bits - 9)) << bits) }
             },
             ro,
+            awu: atomic_units(bsize, incompat & INCOMPAT_EXTENTS != 0),
             sparse_super: ro_compat & RO_SPARSE_SUPER != 0 && u32_at(&sb, 92) & COMPAT_SPARSE_SUPER2 == 0,
             sb: Shared::with(sb, &ALLOC),
             gdt: Shared::with(Vec::new(), &ALLOC),
@@ -1542,6 +1562,9 @@ impl ExtFs {
         }
         let kind = if fs.extents { "ext4" } else { "ext2" };
         println!("extfs: {} {} MiB, {} groups{}{}", kind, blocks * bsize as u64 / (1024 * 1024), groups, if csum { ", metadata_csum" } else { "" }, if fs.ro { ", read-only" } else { "" });
+        if fs.awu.0 != 0 {
+            println!("extfs: DIO atomic writes awu_min: {}, awu_max: {}", fs.awu.0, fs.awu.1);
+        }
         Ok(fs)
     }
 
@@ -6292,7 +6315,10 @@ impl ExtInode {
 
     /// write_at と write_append (off が None: 書きはじめは ext4 のロックの中で読んだ終わり。Linux の generic_write_checks が
     /// i_rwsem の中で O_APPEND の位置を決めるのと同じ)。答えは (書いた数, 書きはじめ)
-    fn write_impl(&self, off: Option<usize>, buf: &[u8]) -> Result<(usize, usize), i64> {
+    /// atomic なら (RWF_ATOMIC: write_atomic がたしかめた、ブロック 1 つにちょうど重なる書きこみ)、ブロックのキャッシュに
+    /// 書いたそのブロックを、すぐ 1 つのコマンドでディスクへも書く (Linux の ext4 の DIO の REQ_ATOMIC。キャッシュの
+    /// ブロックは書き残しのまま: あとの書き出しは同じ中身をまた書くだけ)
+    fn write_impl(&self, off: Option<usize>, buf: &[u8], atomic: bool) -> Result<(usize, usize), i64> {
         let _e = fs_lock();
         let _p = crate::prof::span("extfs:write");
         // 中身が変わる。ブロックが 1 ページなら、ページキャッシュ (vm.rs) のページはブロックのキャッシュのページそのもので、
@@ -6334,6 +6360,19 @@ impl ExtInode {
             if r.0 != before.0 {
                 self.fs.write_inode(self.ino, &r)?;
             }
+            // ちぎれずに書く: 書いたブロック (穴や未初期化なら、いまとったもの) へ。放したブロックはコミットまで取らない
+            // (Cache::freed) ので、中身をメタデータより先に書いてよい
+            let res = match res {
+                Ok(n) if atomic && n == buf.len() => {
+                    let b = self.fs.map(self.ino, &mut r, (at / self.fs.bsize) as u64, false)?;
+                    if b == 0 {
+                        return Err(-EIO);
+                    }
+                    crate::block::write_atomic_root(b * (self.fs.bsize / crate::block::SECTOR) as u64, buf).map(|_| n)
+                }
+                Ok(_) if atomic => Err(-EIO),
+                res => res,
+            };
             let (ctime, mtime) = (u32_at(&r.0, 12), u32_at(&r.0, 16));
             if res.is_ok() && r.mode() & 0o6000 == 0 && r.flags() & (IMMUTABLE_FL | APPEND_FL | INLINE_DATA_FL) == 0 && ctime == mtime {
                 quiet = Some(mtime as u64);
@@ -6708,11 +6747,78 @@ impl Inode for ExtInode {
     }
 
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
-        self.write_impl(Some(off), buf).map(|(n, _)| n)
+        self.write_impl(Some(off), buf, false).map(|(n, _)| n)
     }
 
     fn write_append(&self, buf: &[u8]) -> Result<(usize, usize), i64> {
-        self.write_impl(None, buf)
+        self.write_impl(None, buf, false)
+    }
+
+    fn atomic_unit(&self) -> Option<(u32, u32)> {
+        let (min, max) = self.fs.awu;
+        if min == 0 {
+            return None;
+        }
+        // ext4_inode_can_atomic_write: ふつうのファイルで extents のもの
+        let _e = fs_lock();
+        let r = self.raw().ok()?;
+        (r.mode() & S_IFMT == S_IFREG && r.flags() & EXTENTS_FL != 0).then_some((min, max))
+    }
+
+    /// Linux の ext4_file_write_iter の RWF_ATOMIC の順: 長さが awu_min から awu_max でない (EINVAL)、O_DIRECT でない
+    /// (バッファ書き: EOPNOTSUPP)、変えられないファイル (EPERM)、スワップファイル (ETXTBSY)、位置 (足すだけのファイルか
+    /// append なら終わり) が RLIMIT_FSIZE か大きさの上限から先 (EFBIG) かそれで短くなる (EINVAL)、入れ物が 1 つでない・
+    /// 長さが 2 のべきでない・位置が長さにそろわない (EINVAL: generic_atomic_write_valid)、file_modified (modified)、
+    /// メモリがディスクの dma_alignment にそろわない (EINVAL: iomap)、さわれない (EFAULT)。位置と長さはブロックに
+    /// ちょうど重なる (awu はブロック 1 つ) ので、そのブロックを write_impl が 1 つのコマンドで書く
+    fn write_atomic(
+        &self,
+        pos: u64,
+        segs: usize,
+        addr: usize,
+        len: usize,
+        direct: bool,
+        append: bool,
+        modified: &dyn Fn() -> Result<(), i64>,
+        fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>,
+    ) -> Result<(usize, u64), i64> {
+        const EFBIG: i64 = 27;
+        let einval = crate::why::inval;
+        let (min, max) = self.fs.awu;
+        if (len as u64) < min as u64 || len as u64 > max as u64 {
+            return Err(einval());
+        }
+        if !direct {
+            return Err(-EOPNOTSUPP);
+        }
+        // 中身は先に 4 バイトにそろったバッファへ写しておく (len はブロックまで。ユーザーのメモリにさわるのはロックの外で):
+        // さわれなかったことは、Linux がページをつかむところで言う
+        let mut words = crate::heap::try_vec_u64(len.div_ceil(8))?;
+        let buf = &mut unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, words.len() * 8) }[..len];
+        let copied = fill(buf);
+        let _e = fs_lock();
+        let r = self.raw()?;
+        if r.flags() & IMMUTABLE_FL != 0 {
+            return Err(-EPERM);
+        }
+        self.not_swapfile()?;
+        let pos = if append || r.flags() & APPEND_FL != 0 { r.size() } else { pos };
+        // generic_write_check_limits: RLIMIT_FSIZE、それから大きさの上限
+        let n = crate::vfs::fsize_limit(pos as usize, len)?;
+        if pos >= self.fs.max_bytes {
+            return Err(-EFBIG);
+        }
+        let n = n.min((self.fs.max_bytes - pos) as usize);
+        if n != len || segs != 1 || !len.is_power_of_two() || pos % len as u64 != 0 {
+            return Err(einval());
+        }
+        modified()?;
+        let l = crate::block::limits(&crate::block::root());
+        if (pos | len as u64) & (l.logical as u64 - 1) != 0 || addr as u64 & l.dma_align as u64 != 0 {
+            return Err(einval());
+        }
+        copied?;
+        self.write_impl(Some(pos as usize), buf, true).map(|(n, at)| (n, at as u64))
     }
 
     fn fallocate(&self, mode: u32, off: u64, len: u64, modified: &dyn Fn() -> Result<(), i64>) -> Result<(), i64> {

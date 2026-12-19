@@ -1,5 +1,5 @@
 // aish-term: 画面に開いている aiterm の窓を、外から使う (端末なしの tools だけ。aish --mcp で AI が使う)
-//   term  窓を開く、キーを送る、出るのを待つ。答えはいつも、いま見えている画面の字
+//   term  窓を開く、コマンドを打って終わるまで待つ、キーを送る、出るのを待つ。答えは、コマンドの出力か、見えている画面の字
 // aiterm の入口 ($XDG_RUNTIME_DIR/aiterm.NAME。desktop/src/lib/door.rs) と話すので、前に出ていない窓にも届き、
 // 画面を撮らなくてよい。中が aish でも vim でも同じ。部屋 (aibox) の中からは、外の窓は見えない
 use aish_plugin::Ty::*;
@@ -15,11 +15,13 @@ use std::time::{Duration, Instant};
 const TERM: &[Arg] = &[
     arg("window", Str, "窓の名前 (開いたときのもの。なければ番号) か、窓の題。1 つだけならいらない"),
     arg("open", Str, "この名前で新しい窓を開いてから (a-z 0-9 - _)。aibox の部屋が選んであれば、その部屋の中"),
+    arg("size", Str, "open の窓の桁と行 (既定 120x36)"),
+    arg("cmd", Str, "プロンプトで、このコマンドを打って動かし、終わるまで待つ。答えはその出力 (out) と status だけ。何行でもよい。vim など画面をまるごと使うものは、起きたところで画面を返す"),
     arg("keys", Str, "打つもの。そのままの字と、<CR> <Esc> <Tab> <BS> <C-c> <M-x> <Up> <PageDown> など (ls -la<CR>)。< そのものは <lt>"),
     arg("pace", Int, "1 文字に何 ms かけて打つか (30 くらい。人が画面を見ているとき)。なければ一度に"),
     arg("wait", Str, "この字が新しく出るまで待つ (打った行そのものには当たらない)。出なければ ok: false"),
     arg("back", Int, "画面の前の行も、いくつ"),
-    arg("timeout_ms", Int, "wait の長さ (既定 10000、50000 まで)"),
+    arg("timeout_ms", Int, "cmd と wait の長さ (既定 cmd は 30000、wait は 10000。50000 まで)。過ぎた cmd は running: true。これだけ渡すと、つづきを待つ"),
 ];
 
 /// 打って見せるのに使うのはここまで (1 文字の ms を短くする)
@@ -29,6 +31,8 @@ const STILL: Duration = Duration::from_millis(250);
 const SETTLE: Duration = Duration::from_secs(2);
 /// wait で、新しく出たかをくらべるときにさかのぼる行
 const BACK: usize = 500;
+/// 答えに入れる出力は、この長さまで (頭と終わり)
+const OUT: usize = 6000;
 
 fn main() {
     let spec = Spec {
@@ -37,7 +41,7 @@ fn main() {
         keys: &[],
         tools: &[Tool {
             name: "term",
-            desc: "画面に開いている aiterm の窓を使う: open で開く、keys を打つ、wait の字が出るまで待つ。何もなければ見るだけ。{window, title, cols, rows, line, col (カーソル), fullscreen? (vim など), text (見えている画面)}。窓がいくつもあって window がなければ、その一覧。長い文を vim に書くなら、ツール vim で",
+            desc: "画面に開いている aiterm の窓を使う: open で開く、cmd でコマンドを動かして終わるまで待つ ({status, ms, out})、keys を打つ、wait の字が出るまで待つ。何もなければ見るだけ。cmd のほかの答えは {line, col (カーソル), fullscreen? (vim など), shell? (prompt more running), text (見えている画面。同じ行の続きは 1 行に (xN) と)}。窓がいくつもあって window がなければ、その一覧。長い文を vim に書くなら、ツール vim で",
             args: TERM,
         }],
     };
@@ -54,7 +58,7 @@ struct Screen {
     cols: usize,
     rows: usize,
     cursor: (usize, usize),
-    /// focused appcursor fullscreen ended
+    /// focused appcursor fullscreen ended と、印を出すシェルなら prompt more running、ran=N status=N
     flags: Vec<String>,
     title: String,
     text: String,
@@ -63,6 +67,11 @@ struct Screen {
 impl Screen {
     fn is(&self, flag: &str) -> bool {
         self.flags.iter().any(|f| f == flag)
+    }
+
+    /// ran=N や status=N の N
+    fn number(&self, key: &str) -> Option<i64> {
+        self.flags.iter().find_map(|f| f.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
     }
 
     fn parse(t: &str) -> Option<Screen> {
@@ -80,11 +89,25 @@ impl Screen {
     }
 
     fn json(&self, name: &str) -> Value {
-        let mut r = json!({ "window": name, "title": self.title, "cols": self.cols, "rows": self.rows });
-        for f in ["focused", "fullscreen", "ended"] {
+        let mut r = json!({ "window": name });
+        for f in ["fullscreen", "ended"] {
             if self.is(f) {
                 r[f] = json!(true);
             }
+        }
+        // vim などの中では、シェルは待っているだけ
+        if let Some(f) = ["prompt", "more", "running"].into_iter().find(|f| self.is(f) && !self.is("fullscreen")) {
+            r["shell"] = json!(f);
+        }
+        r
+    }
+
+    /// 窓がいくつもあるときの、一覧の 1 つ
+    fn listed(&self, name: &str) -> Value {
+        let mut r = self.json(name);
+        (r["title"], r["cols"], r["rows"]) = (json!(self.title), json!(self.cols), json!(self.rows));
+        if self.is("focused") {
+            r["focused"] = json!(true);
         }
         r
     }
@@ -147,16 +170,22 @@ fn term(a: &Value) -> Result<Value, String> {
                 [one] => one.to_string(),
                 [] if all.is_empty() => return Err("no aiterm window here: open one with open: NAME (in a sandbox, aibox, the windows outside cannot be seen)".into()),
                 // どれかを決めずに打ったら、しくじり。見るだけなら、一覧が答え
-                _ if want.is_empty() && keys.is_empty() && s(a, "wait").is_empty() => return Ok(json!({ "windows": all.iter().map(|w| w.1.json(&w.0)).collect::<Vec<_>>() })),
+                _ if want.is_empty() && keys.is_empty() && s(a, "wait").is_empty() && s(a, "cmd").is_empty() => return Ok(json!({ "windows": all.iter().map(|w| w.1.listed(&w.0)).collect::<Vec<_>>() })),
                 _ => return Err(format!("give window: {}", all.iter().map(|w| format!("{} ({})", w.0, w.1.title)).collect::<Vec<_>>().join(", "))),
             }
         }
-        new => open(new)?,
+        new => open(new, s(a, "size"))?,
     };
     let fail = |e: std::io::Error| format!("window {}: {}", name, e);
     let see = |back: usize| ask(&name, &format!("see {}", back), b"").map_err(fail);
     let want = s(a, "wait");
+    if !s(a, "cmd").is_empty() {
+        return run(&name, s(a, "cmd"), a);
+    }
     let now = see(BACK)?;
+    if now.is("running") && !now.is("fullscreen") && keys.is_empty() && want.is_empty() && a["timeout_ms"].is_u64() {
+        return finish(&name, now.number("ran").unwrap_or(0), Instant::now(), limit(a, 30_000));
+    }
     // 打つ。wait があるときは、おわりの Enter のまえの画面を覚える (打った行を、出たものとまちがえない)
     let pace = Duration::from_millis(a["pace"].as_u64().unwrap_or(0).min(SHOW / keys.len().max(1) as u64));
     let send = |k: &[Key]| -> Result<(), String> {
@@ -180,7 +209,7 @@ fn term(a: &Value) -> Result<Value, String> {
         send(&keys[..enter])?;
         let was = if keys.is_empty() { None } else { Some(settle(&see)?) };
         send(&keys[enter..])?;
-        let limit = Duration::from_millis(a["timeout_ms"].as_u64().unwrap_or(10_000).min(50_000));
+        let limit = limit(a, 10_000);
         let t0 = Instant::now();
         loop {
             let now = see(BACK)?;
@@ -205,8 +234,119 @@ fn term(a: &Value) -> Result<Value, String> {
     (r["line"], r["col"]) = (json!(last.cursor.1 + 1), json!(last.cursor.0 + 1));
     let rows: Vec<&str> = last.text.split('\n').collect();
     let first = rows.len().saturating_sub(last.rows + a["back"].as_u64().unwrap_or(0) as usize);
-    r["text"] = json!(rows[first..].join("\n").trim_end_matches('\n'));
+    r["text"] = json!(squeeze(&rows[first..]));
     Ok(r)
+}
+
+fn limit(a: &Value, default: u64) -> Duration {
+    Duration::from_millis(a["timeout_ms"].as_u64().unwrap_or(default).min(50_000))
+}
+
+/// プロンプトでコマンドを打って、終わるまで待つ。終わりは、シェルの印 (OSC 133) で
+fn run(name: &str, cmd: &str, a: &Value) -> Result<Value, String> {
+    let fail = |e: std::io::Error| format!("window {}: {}", name, e);
+    let t0 = Instant::now();
+    // 開いたばかりなら、プロンプトが出るまで少し待つ。前のものが終わるところ (:q のあとの vim など) なら、それも
+    let now = loop {
+        let now = ask(name, "see 0", b"").map_err(fail)?;
+        let busy = now.is("fullscreen") || now.is("running");
+        if !busy && (now.is("prompt") || now.is("more")) || t0.elapsed() > Duration::from_millis(if busy { 1000 } else { 3000 }) {
+            break now;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if now.is("fullscreen") || now.is("running") {
+        return Err(format!("window {} is busy ({}): wait with timeout_ms alone, stop it with keys <C-c>, or open another window", name, if now.is("fullscreen") { now.title.as_str() } else { "a command is running" }));
+    }
+    let Some(ran) = now.number("ran").filter(|_| now.is("prompt") || now.is("more")) else {
+        return Err("the shell in this window does not tell when a command ends (only aish does): use keys and wait".into());
+    };
+    let cmd = cmd.trim_end_matches('\n');
+    if cmd.contains(|c: char| c.is_control() && !matches!(c, '\n' | '\t')) {
+        return Err("cmd: no control characters (use keys)".into());
+    }
+    // 打ちかけのものは捨てる。何行もあるものは、貼りつけとして送る (Enter まで動かない)
+    ask(name, "send", if now.is("more") { b"\x03" } else { b"\x05\x15" }).map_err(fail)?;
+    if cmd.contains('\n') {
+        ask(name, "send", format!("\x1b[200~{}\x1b[201~", cmd).as_bytes()).map_err(fail)?;
+    } else {
+        let pace = Duration::from_millis(a["pace"].as_u64().unwrap_or(0).min(SHOW / cmd.len().max(1) as u64));
+        if pace.is_zero() {
+            ask(name, "send", cmd.as_bytes()).map_err(fail)?;
+        } else {
+            for c in cmd.chars() {
+                ask(name, "send", c.to_string().as_bytes()).map_err(fail)?;
+                std::thread::sleep(pace);
+            }
+        }
+    }
+    ask(name, "send", b"\r").map_err(fail)?;
+    finish(name, ran, Instant::now(), limit(a, 30_000))
+}
+
+/// 終わったコマンドの数が ran をこえるまで待って、さいごのコマンドの答え
+fn finish(name: &str, ran: i64, t0: Instant, limit: Duration) -> Result<Value, String> {
+    let mut full = None;
+    loop {
+        // 打ったもの (exit など) で、窓が閉じた
+        let Ok(now) = ask(name, "last", b"") else { return Ok(json!({ "window": name, "closed": true })) };
+        let ms = t0.elapsed().as_millis() as u64;
+        let out = || cut(now.text.trim_end_matches('\n'));
+        if now.number("ran").is_some_and(|n| n > ran) && !now.is("fullscreen") {
+            return Ok(json!({ "window": name, "status": now.number("status"), "ms": ms, "out": out() }));
+        }
+        if now.is("ended") {
+            return Ok(json!({ "window": name, "ended": true, "ms": ms, "out": out() }));
+        }
+        if now.is("more") && ms > 200 {
+            let _ = ask(name, "send", b"\x03");
+            return Err("the command is not complete (an open quote, if without fi ...), and did not run".into());
+        }
+        // 画面をまるごと使うものが起きて、描きおわった
+        if now.is("fullscreen") {
+            let w = ask(name, "see 0", b"").map_err(|e| format!("window {}: {}", name, e))?;
+            if full.replace(w.clone()).is_some_and(|f| f == w) {
+                let mut r = w.json(name);
+                r["text"] = json!(squeeze(&w.text.split('\n').collect::<Vec<_>>()));
+                return Ok(r);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        if t0.elapsed() > limit {
+            return Ok(json!({ "window": name, "running": true, "ms": ms, "out": out() }));
+        }
+        std::thread::sleep(Duration::from_millis(if ms < 500 { 15 } else { 50 }));
+    }
+}
+
+/// 長い出力は、頭と終わりだけ
+fn cut(t: &str) -> String {
+    if t.len() <= OUT {
+        return t.into();
+    }
+    let head = t.char_indices().map(|(i, _)| i).take_while(|i| *i <= OUT / 3).last().unwrap_or(0);
+    let head = t[..head].rfind('\n').unwrap_or(head);
+    let tail = t.char_indices().map(|(i, _)| i).find(|i| *i >= t.len() - OUT * 2 / 3).unwrap_or(t.len());
+    let tail = t[tail..].find('\n').map_or(tail, |i| tail + i + 1);
+    format!("{}\n... ({} lines cut) ...\n{}", &t[..head], t[head..tail].matches('\n').count().saturating_sub(1), &t[tail..])
+}
+
+/// 画面の行を 1 つに。同じ行が 3 つ以上続けば (vim の ~ や空の行) 1 行に (xN) と。終わりの空の行は落とす
+fn squeeze(rows: &[&str]) -> String {
+    let end = rows.iter().rposition(|r| !r.is_empty()).map_or(0, |i| i + 1);
+    let mut out: Vec<String> = vec![];
+    let mut i = 0;
+    while i < end {
+        let n = rows[i..end].iter().take_while(|r| **r == rows[i]).count();
+        if n > 2 {
+            out.push(format!("{} (x{})", rows[i], n).trim_start().into());
+        } else {
+            out.extend(rows[i..i + n].iter().map(|r| r.to_string()));
+        }
+        i += n;
+    }
+    out.join("\n")
 }
 
 /// 画面が変わらなくなるまで見る (長くても SETTLE)
@@ -240,7 +380,12 @@ fn appeared(was: Option<&Screen>, now: &str, want: &str) -> bool {
 }
 
 /// 新しい窓。aiterm は aiwm の画面に出て、この aish が終わっても残る
-fn open(name: &str) -> Result<String, String> {
+fn open(name: &str, size: &str) -> Result<String, String> {
+    let size = if size.is_empty() { "120x36" } else { size };
+    let number = |n: &str| n.parse::<u16>().is_ok();
+    if !size.split_once('x').is_some_and(|(w, h)| number(w) && number(h)) {
+        return Err("size: 120x36".into());
+    }
     if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
         return Err("open: a name of a-z, 0-9, - and _".into());
     }
@@ -248,7 +393,7 @@ fn open(name: &str) -> Result<String, String> {
         return Err(format!("window {} is already open: give window, not open", name));
     }
     let mut c = Command::new("sh");
-    c.args(["-c", "exec aiterm --name \"$1\" < /dev/null > /dev/null 2>&1 &", "sh", name]).env("XDG_RUNTIME_DIR", dir()).stdin(Stdio::null()).stdout(Stdio::null());
+    c.args(["-c", "exec aiterm --name \"$1\" --size \"$2\" < /dev/null > /dev/null 2>&1 &", "sh", name, size]).env("XDG_RUNTIME_DIR", dir()).stdin(Stdio::null()).stdout(Stdio::null());
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         c.env("WAYLAND_DISPLAY", "wayland-0");
     }
@@ -367,6 +512,26 @@ mod tests {
         assert_eq!((w.cols, w.rows, w.cursor, w.title.as_str(), w.text.as_str()), (80, 24, (3, 1), "a b", "$ ls\n\nx"));
         assert!(w.is("focused") && w.is("fullscreen") && !w.is("ended"));
         assert!(Screen::parse("hello\n\n").is_none());
+    }
+
+    #[test]
+    fn marks() {
+        let w = Screen::parse("80 24 3 1 focused running ran=12 status=-1\n\nx").unwrap();
+        assert_eq!((w.number("ran"), w.number("status"), w.number("run")), (Some(12), Some(-1), None));
+        assert_eq!(w.json("a"), json!({ "window": "a", "shell": "running" }));
+        let vim = Screen::parse("80 24 3 1 fullscreen running ran=12 status=0\n\nx").unwrap();
+        assert_eq!(vim.json("a"), json!({ "window": "a", "fullscreen": true }));
+    }
+
+    #[test]
+    fn shorter() {
+        assert_eq!(squeeze(&["a", "", "", "b", "~", "~", "~", "~", "~", "c", "", ""]), "a\n\n\nb\n~ (x5)\nc");
+        assert_eq!(squeeze(&["a", "", "", "", "", "", "b"]), "a\n(x5)\nb");
+        assert_eq!(squeeze(&["", ""]), "");
+        let long = (1..=3000).map(|n| format!("行 {}", n)).collect::<Vec<_>>().join("\n");
+        let c = cut(&long);
+        assert!(c.len() < OUT + 100 && c.starts_with("行 1\n") && c.ends_with("行 3000") && c.contains("lines cut"), "{}", c);
+        assert_eq!(cut("x"), "x");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 #             "aios" (pkg/upstream.json の skip が "aios")、ほかは "linux"。どの PKGBUILD もちょうど 1 度。npm と uv の
 #             下は人が書く (PKGBUILD のない、npm / uv で入れるもの)。only は、片方の CPU だけのもの (PKGBUILD の arch が
 #             any でも、上の段の arch のみなでもないもの) を、作れる CPU ごとに。どれも名前の順
-#   aish      plugins は base のパッケージが入れる aish-* (pkg/rust/base/PKGBUILD の install の並び)
+#   aish      plugins はパッケージごとの、入れるプラグイン (base は PKGBUILD の install の並び、aish-* は _plugins)
 #   kernel    parts は部品の地図の場所 (kernel/kernel.json)。driver (種類ごとに、どこで確かめたか) と quirk はそこから
 #             (test/kernel-json.py が見る)。ほかのキーは置かない
 #   ほか      上の段のキーは決まったものだけ (課題は doc/todo.json に、のぞむ設定は OS の中の /etc/aios.json に)
@@ -118,15 +118,20 @@ for a in sorted(set(only) | set(got)):
         g = g or []
         err("pkg.only.%s is not the sorted names of the PKGBUILDs (missing %s, extra %s)" % (a, [n for n in w if n not in g], [n for n in g if n not in w]))
 
-# aish のプラグイン: base が入れるもの (install の並び)
+# aish のプラグイン: base が入れるもの (install の並び) と、aish-* が入れるもの (_plugins)
 base = open(os.path.join(top, "pkg", "rust", "base", "PKGBUILD"), encoding="utf-8").read()
 m = re.search(r"for p in ((?:aish-\S+ ?)+); do\n\s+install [^\n]*/usr/lib/aish/plugins/", base)
-want = [p[len("aish-"):] for p in m.group(1).split()] if m else []
+want = {"base": [p[len("aish-"):] for p in m.group(1).split()] if m else []}
+for d in sorted(os.listdir(os.path.join(top, "pkg", "rust"))):
+    f = os.path.join(top, "pkg", "rust", d, "PKGBUILD")
+    p = re.search(r"(?m)^_plugins=\(([^)]*)\)", open(f, encoding="utf-8").read()) if os.path.isfile(f) else None
+    if p:
+        want[d] = p.group(1).split()
 if not m:
     err("pkg/rust/base/PKGBUILD: cannot find the loop that installs aish-* into /usr/lib/aish/plugins")
-got = aios.get("aish", {}).get("plugins", [])
+got = aios.get("aish", {}).get("plugins", {})
 if got != want:
     err("aish.plugins is %s; the packages install %s" % (got, want))
 
-print("aios-json: %d failed (%d packages, %s, %d plugins)" % (len(errors), len(builds), ", ".join("%d only for %s" % (len(only[a]), a) for a in arches), len(want)))
+print("aios-json: %d failed (%d packages, %s, %d plugins)" % (len(errors), len(builds), ", ".join("%d only for %s" % (len(only[a]), a) for a in arches), sum(map(len, want.values()))))
 sys.exit(1 if errors else 0)

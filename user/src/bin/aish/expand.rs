@@ -344,7 +344,7 @@ impl Shell {
         Ok(match mode {
             Mode::Fields => {
                 let null = self.nullglob() || qual.contains('N');
-                let mut v: Vec<String> = fields.iter().flat_map(|f| if null { glob::glob_or_none(f) } else { glob::glob(f) }).collect();
+                let mut v: Vec<String> = fields.iter().flat_map(|f| if self.noglob { vec![glob::unmark(f)] } else if null { glob::glob_or_none(f) } else { glob::glob(f) }).collect();
                 // 修飾 (.) はふつうのファイル、(/) はディレクトリ、(@) はリンクだけ
                 if qual.contains(['.', '/', '@']) {
                     v.retain(|p| {

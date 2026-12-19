@@ -129,6 +129,23 @@ int main(int c, char **v) {
   CHECK("sysrq", open("/proc/sysrq-trigger", O_WRONLY) < 0);
   CHECK("host devices", access("/dev/input", F_OK) && access("/dev/dri", F_OK) && access("/dev/snd", F_OK) && access("/dev/vda", F_OK) && access("/dev/mem", F_OK));
 
+  // 部屋だけの端末の組 (devpts): 番号は 0 から。作れて、名前を変えたり、番号だけで外の端末を開いたりはできない
+  int m = open("/dev/ptmx", O_RDWR | O_NOCTTY), num = -1, zero = 0;
+  char b[8] = {0};
+  CHECK("a new terminal", m >= 0 && ioctl(m, TIOCGPTN, &num) == 0 && ioctl(m, TIOCSPTLCK, &zero) == 0 && num == (isatty(0) ? 1 : 0));
+  snprintf(p, sizeof p, "/dev/pts/%d", num);
+  int t = open(p, O_RDWR | O_NOCTTY);
+  CHECK("it works", write(m, "hi\n", 3) == 3 && read(t, b, sizeof b) == 3 && !strcmp(b, "hi\n"));
+  d = opendir("/dev/pts");
+  n = 0;
+  while (d && readdir(d))
+    n++;
+  CHECK("only the room's own in /dev/pts", n == 2 + 1 + num + 1);
+  NO("rename a terminal", rename(p, "/dev/pts/9"), EACCES);
+  NO("make a terminal by number", mknod("/tmp/pts", S_IFCHR | 0600, makedev(136, 0)), EPERM);
+  close(t), close(m);
+  NO("gone when closed", access(p, F_OK), ENOENT);
+
   // 端末: 外のものに字を入れる口は、どちらにしても通らない
   if (isatty(0)) {
     char x = 'x';

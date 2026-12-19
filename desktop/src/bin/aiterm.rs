@@ -112,6 +112,8 @@ struct App {
     cell_h: usize,
     ascent: i32,
     term: Term,
+    /// はじめの桁と行 (窓の大きさを aiwm が決めないとき)
+    size: (usize, usize),
     /// 背景 (term::BG) の画素: ARGB の premultiplied。上の 8 ビットが濃さ
     back: u32,
     full_redraw: bool,
@@ -155,7 +157,7 @@ struct App {
 }
 
 fn usage(why: &str) -> ! {
-    eprintln!("usage: aiterm [--name name] [--opacity 0..1] [-e command...] ({}?)", why);
+    eprintln!("usage: aiterm [--name name] [--size COLSxROWS] [--opacity 0..1] [-e command...] ({}?)", why);
     exit(2)
 }
 
@@ -168,6 +170,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut opacity = OPACITY;
     let mut name = None;
+    let mut size = (80, 24);
     let mut cmd: Vec<String> = vec![];
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -175,6 +178,10 @@ fn main() {
             "--name" => match args.next().filter(|n| door::is_name(n)) {
                 Some(n) => name = Some(n),
                 None => usage("--name a-z, 0-9, - and _"),
+            },
+            "--size" => match args.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
+                Some((w, h)) if (10..=1000).contains(&w) && (3..=1000).contains(&h) => size = (w, h),
+                _ => usage("--size 120x36"),
             },
             "--opacity" => match args.next().and_then(|v| v.parse().ok()).filter(|v| (0.0..=1.0).contains(v)) {
                 Some(v) => opacity = v,
@@ -240,7 +247,8 @@ fn main() {
         cell_w: cell_w.max(1),
         cell_h: cell_h.max(1),
         ascent,
-        term: Term::new(80, 24),
+        term: Term::new(size.0, size.1),
+        size,
         back: glass(term::BG, opacity),
         full_redraw: true,
         last_cursor: (0, 0),
@@ -567,7 +575,17 @@ impl App {
                 head = head + " " + word;
             }
         }
-        format!("{}\n{}\n{}", head, self.title.replace('\n', " "), t.text(ask.back))
+        // 印 (OSC 133) を出すシェルなら、その様子と、終わったコマンドの数と、さいごの終わりの番号
+        let shell = match t.shell {
+            term::Shell::Unknown => "",
+            term::Shell::Prompt => "prompt",
+            term::Shell::More => "more",
+            term::Shell::Running => "running",
+        };
+        if !shell.is_empty() {
+            head = format!("{} {} ran={} status={}", head, shell, t.ran, t.status);
+        }
+        format!("{}\n{}\n{}", head, self.title.replace('\n', " "), if ask.last { t.output() } else { t.text(ask.back) })
     }
 
     fn event(&mut self, mut m: wl::Msg) {
@@ -589,8 +607,8 @@ impl App {
                 self.width = w as usize;
                 self.height = h as usize;
             } else if self.width == 0 {
-                self.width = 80 * self.cell_w + 2 * PAD;
-                self.height = 24 * self.cell_h + 2 * PAD;
+                self.width = self.size.0 * self.cell_w + 2 * PAD;
+                self.height = self.size.1 * self.cell_h + 2 * PAD;
             }
             let states = m.array();
             self.focused = states.chunks(4).any(|c| u32::from_le_bytes(c.try_into().unwrap()) == 4);

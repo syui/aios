@@ -77,6 +77,9 @@ def main():
     check('no way out (test/room.c)', 'room: 0 failed' in o, '\n'.join(l for l in o.split('\n') if not l.startswith('ok')))
     o = sh('timeout 100 roomtty one 2>&1 | grep -a "^ok\\|^FAIL\\|^roomtty"', 120)
     check('the terminal (test/roomtty.c)', 'roomtty: 0 failed' in o, o)
+    # 部屋だけの端末の組: tmux が動いて、名前もある
+    o = sh('''aibox shell one -- sh -c 'ap -S tmux > /dev/null 2>&1; tmux new -d "tty > /root/t; tmux new-window -d \\"tty >> /root/t; sleep 1\\"; sleep 2"; sleep 1; cat /root/t; ls -l /dev/ptmx | grep -o "pts/ptmx"; grep devpts /proc/mounts' ''', 120)
+    check('tmux in the room', re.match(r'/dev/pts/\d\n/dev/pts/\d\npts/ptmx\ndevpts /dev/pts devpts ', o), o)
 
     # 動いているあいだ
     o = sh("aibox shell one -- sh -c 'nohup sleep 300 > /dev/null 2>&1 & sleep 0.2'; sleep 2; aibox ls; aibox shell one -- ps ax | grep -c '[s]leep 300'; aibox clone one two; aibox rm one; time aibox stop one; aibox ls; ps ax | grep -c '[r]oom-init'")

@@ -170,7 +170,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   LNRO0005:NN で、modalias と uevent も acpi:LNRO0005:) か PCI の装置の下で、device、vendor、
   status、features、modalias、uevent と driver・subsystem のリンク。/sys/bus/virtio/drivers はドライバがつかんだ装置への
   リンク (モジュールの virtio_gpu、virtio_input、virtio_snd は読みこんだときだけ)。つないでいるほうのドライバも Linux と
-  同じ名前で: /sys/bus/platform/drivers の virtio-mmio と pci-host-generic、/sys/bus/pci/drivers の virtio-pci、nvme、
+  同じ名前で: /sys/bus/platform/drivers の virtio-mmio と pci-host-generic、/sys/bus/pci/drivers の virtio-pci、nvme、ahci、
   xhci_hcd (xHCI は modprobe usbhid のあと)。画面の DRM の card0 は virtioN/drm の下。ディスクは virtioN/block/vda (区画は
   その中の vda1 など) で、/sys/block/vda、/sys/class/block/NAME、/sys/dev/block/MA:MI はそこへのリンク。ディスクの
   bdi は /sys/devices/virtual/bdi/MA:MI (max_bytes、max_ratio、read_ahead_kb など。中の bdi と /sys/class/bdi は
@@ -273,6 +273,19 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (aiwm はこれで、あとからつないだマウスに気づく)。DualSense (PS5 のコントローラー) は kernel/src/drivers/input/playstation.rs (Linux の
   hid-playstation.c) がつき、ボタンとスティック、震え (EV_FF)、ライトバー。まだ: USB のケーブルでつないだ DualSense、動きの
   センサー、タッチパッド、/sys の LED と電池、hidraw、CREATE (古い形)。test/uhid.c
+- SATA のディスク (kernel/src/drivers/disk/ahci.rs、Linux の drivers/ata の ahci.c、libahci.c と libata): モジュール ahci
+  (`sudo modprobe ahci`)。PCI の class 01:06:01 のコントローラをみな起こす: BIOS の書いた CAP と PI をとっておいてリセットし、
+  ポートをみな止めて COMRESET をいっしょに出し、signature がディスクのものだけ IDENTIFY DEVICE で数える。Linux と同じく SCSI の
+  ディスクとして /dev/sdX に (番号は USB のストレージと分けあう。ホストは空のポートにもある)。コマンドはポートに 1 度に 1 つで、
+  READ と WRITE DMA EXT を 1 MiB まで (中身はページのまま PRDT に並べる。奇数の番地だけ写す)、FLUSH CACHE EXT、TRIM。しくじりは
+  Linux の ata_eh_worth_retry と同じに、媒体のエラー (UNC) でなければ 3 回まで出しなおす: 装置が答えたエラーは ST を入れなおすだけ、
+  時間切れとリンクのエラーは COMRESET から (同じモデル、通し番号、大きさでなければ、もう使わない)。電源を切る前に、キャッシュを
+  書き出して STANDBY IMMEDIATE。/sys (kernel/src/sysscsi.rs) は PCI の装置の下の ataN/hostN から下で、USB のストレージと同じ木に、
+  ahci_host_caps、ahci_port_cmd、serial、wwid、vpd_pg80 など。起動のときに起こすのは、`aios.disks=all` か、起動の引数に
+  `rd.modules_load=ahci` (systemd の引数と同じ名前) があるときだけ: SATA のディスクから起きるには
+  `rd.modules_load=ahci root=PARTUUID=...`。まだ: NCQ、光学ドライブ、ポートマルチプライヤ、抜き差し、リンクの省電力、512 バイトで
+  ないセクタ、/sys の ata_port と ata_link と ata_device、em_*、link_power_management_*。たしかめは test/x86-ahci.py (起こすまで
+  触らず、起こしても読むだけ、SATA の root、2 つのディスクにいっしょに、捨てる、MSI と INTx、読めないセクタ)
 - USB のストレージ (kernel/src/drivers/usb/usbstor.rs、Linux の drivers/usb/storage と drivers/scsi/sd.c): モジュール usb_storage
   (`sudo modprobe usb-storage`)。class 8、subclass 6、protocol 0x50 (SCSI と Bulk-Only) の口をつかみ、CBW、中身、CSW で
   SCSI のコマンドを送る (INQUIRY、TEST UNIT READY、READ CAPACITY、MODE SENSE、READ(10) と WRITE(10) を 1 回に 240
@@ -297,7 +310,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   2 倍、0.4 秒まで)。読みのあったばかりの 1 秒は、書きの 1 回を 50 ms ほどの大きさにする
 - 書いてよいディスク (block.rs の aios.disks=): `root` なら root のあるディスクだけで、ほかは読むだけにする (BLKROGET は 1、
   書けば EPERM、読み書きのマウントは EACCES: Linux の読むだけのディスクと同じ。BLKROSET で root が書けるようにできる)。
-  NVMe は root=/dev/nvme0n1pN と言われたときだけ起こし、PARTUUID と UUID では探さない (コントローラに触らない)。`all` なら
+  NVMe は root=/dev/nvme0n1pN と言われたときだけ起こし、PARTUUID と UUID では探さない (コントローラに触らない)。SATA は
+  rd.modules_load=ahci と言われたときだけ (/dev/sdX では、USB のものと分けられない)。`all` なら
   Linux と同じくみな使う。x86_64 は `root` が既定 (ほかの OS のはいった PC で起こすので)、aarch64 は `all`。たしかめは
   test/x86-disk.py (ほかの OS のはいった NVMe と USB のストレージ 2 つで、触ってはいけないディスクが 1 バイトも変わらない)
 - いまの形: virtio-blk と NVMe は 1 台だけ見る (はじめのもの)
@@ -314,7 +328,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - ディスクの形: virtio-blk は Linux と同じく GEOMETRY、BLK_SIZE、TOPOLOGY、DISCARD、WRITE_ZEROES も話しあい、設定から
   形を読む (block.rs の Limits)。ioctl の BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKIOOPT、BLKALIGNOFF、BLKBSZGET、
   BLKRAGET、HDIO_GETGEO (virtio-blk は GEOMETRY、NVMe は 64 と 32、SD は 4 と 16) と、捨てる BLKDISCARD (T_DISCARD、
-  NVMe は Dataset Management の deallocate)、0 にする BLKZEROOUT (T_WRITE_ZEROES、NVMe は Write Zeroes、できなければ
+  NVMe は Dataset Management の deallocate、SATA は TRIM)、0 にする BLKZEROOUT (T_WRITE_ZEROES、NVMe は Write Zeroes、できなければ
   0 を書く)。使っている区画 (マウント、根、スワップ) にかかれば EBUSY (Linux はキャッシュのページを捨てられるかで
   決める: doc/better.json の blkdiscard-busy)。ext4 の fstrim (FITRIM) も DISCARD と deallocate で捨てる (doc/fs.md の
   「fstrim」)。NVMe の上限と捨てるかたまりは Linux の nvme_update_disk_info と同じ決めかた (ONCS、DMRL、DMRSL、WZSL、
@@ -337,8 +351,24 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   atomic_write_* と、statx の STATX_WRITE_ATOMIC (unit_min、unit_max、segments_max は 1) と STATX_DIOALIGN に。物理
   ブロックはその大きさまで (NPWG と NOWS の io_min と io_opt も)。pwritev2 の RWF_ATOMIC は、そろって始まる区画と
   ディスクを O_DIRECT で開いたときだけ (ほかは EOPNOTSUPP)。しくじりの順は blkdev_write_iter と同じで、1 つの Write の
-  コマンドで書く (分けなければならないものは書かない)。ext4 のファイルは statx の印だけ (0: aios の ext4 はまだ
-  うけつけない)。たしかめは test/atomicw.c (ldiff --root で 28 行同じ。NVMe は blkqueue と同じに Linux に足す)
+  コマンドで書く (分けなければならないものは書かない)。ext4 のファイルは、ディスクがブロックをちぎれずに書けるとき
+  (4 KiB の LBA の NVMe と 4 KiB のブロックの ext4: Linux の ext4_atomic_write_init の s_awu_min と s_awu_max。
+  1 LBA の 512 バイトしかちぎれずに書けないディスクではできない) の O_DIRECT の RWF_ATOMIC を、Linux の
+  ext4_file_write_iter と同じ順にたしかめ (長さ、O_DIRECT、変えられない、スワップ、RLIMIT_FSIZE と大きさの上限、
+  入れ物 1 つ・2 のべき・そろった位置、メモリのそろえ、さわれない)、ブロックのキャッシュに書いたそのブロックを、
+  すぐ 1 つの Write のコマンドでディスクへも書く (キャッシュは書き残しのまま: あとの書き出しは同じ中身を書くだけ。
+  放したブロックはコミットまで取らないので、中身を先に書いてよい)。statx も unit_min、unit_max、segments_max と
+  unit_max_opt。たしかめは test/atomicw.c (ldiff --root で 28 行同じ。NVMe は blkqueue と同じに Linux に足す) と
+  test/ext4atomic.c (4 KiB の LBA の NVMe から起こし、Linux はその NVMe の ext4 の区画をマウントして、ldiff --root
+  ext4atomic @home /dev/nvme0n1p1 で 51 行同じ。ちぎれずに書けないディスクでも 51 行同じ)
+- 4 KiB の LBA の NVMe (4Kn: nvme format で LBA を 4 KiB にしたもの): 区画表は LBA の大きさで読み (GPT の頭は
+  LBA 1、区画の場所は LBA で)、LBA にそろわない読み書き (ext4 のスーパーブロックの 1 KiB など) は、まわりの LBA を
+  読んで写す (書くなら書きもどす)。ext4 のブロックが LBA より小さければマウントしない (Linux の sb_set_blocksize の
+  bad block size)。QEMU では、イメージを test/gpt4k.py で 4 KiB のセクタの GPT にして、AIOS_DISK=IMG
+  AIOS_DISK_BUS=nvme AIOS_QEMU_ARGS="-global nvme.logical_block_size=4096 -global nvme.physical_block_size=4096"
+  で起こす。たしかめは test/blkqueue.c と test/blkdev.c (ldiff --root。Linux の -device nvme にも
+  logical_block_size=4096,physical_block_size=4096: blkqueue は 206 行同じ、blkdev はディスクの大きさ (と
+  HDIO_GETGEO の cylinders) と discard_granularity (QEMU のうしろの形のちがい) のほかは同じ)
 - ディスクの数 (/proc/diskstats の 20 列と /sys/block/*/stat の 17 列: Linux の diskstats_show と part_stat_show): 読み、
   書き、捨てる (BLKDISCARD と fstrim) の回数・セクタ・ms と、flush の回数・ms。数えかたは Linux と同じで、0 にする
   (Write Zeroes) は書いた数に、捨てるのと 0 にするのはドライバに出したコマンドごとに 1 回、flush はディスク全体にだけ
@@ -645,9 +675,14 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
 `aish --mcp` のツール `term` (aish-term、shell/README.md) がこれを使う。
 
 - 窓の名前は `aiterm --name 名前`。なければ、あいている番号。`$XDG_RUNTIME_DIR/aiterm.名前` のソケット (0600) で待つ
-- つないで頼みを書き、書くほうを閉じると、答えが来て終わる。`see [N]` と改行で、いまの画面 (と、その前の N 行)。`send` と改行の
-  あとのバイトは、そのままシェルへ。答えの 1 行目は、桁 行 カーソルの桁 行 と `focused` `appcursor` `fullscreen` `ended`、
-  2 行目は窓の題、3 行目からは画面の字
+- つないで頼みを書き、書くほうを閉じると、答えが来て終わる。`see [N]` と改行で、いまの画面 (と、その前の N 行)。`last` と改行で、
+  いちばん新しいコマンドの出力だけ。`send` と改行のあとのバイトは、そのままシェルへ。答えの 1 行目は、桁 行 カーソルの桁 行 と
+  `focused` `appcursor` `fullscreen` `ended`、シェルの様子 (下の印から) `prompt` `more` (続きの行を待つ) `running`
+  `ran=N` (動かしたコマンドの数) `status=N`、2 行目は窓の題、3 行目からは画面 (出力) の字
+- 印は OSC 133 (kitty や WezTerm のシェル連携と同じ): `A` プロンプト、`A;k=s` 続きの行のプロンプト、`C` 出力のはじめ、`D;N` 終わりと
+  終了コード。aish が出し、aiterm が覚える。AI はこれで、コマンドが終わったこと、出力、終了コードを、画面の字から当てずに知る。
+  改行で終わらない出力のあとは、プロンプトの前に行をかえる (出力の終わりが消えない)
+- 窓の大きさは `aiterm --size 桁x行` でも
 - 砂場 (aibox) の中のプログラムは断る (つないだ相手の no_new_privs を SO_PEERPIDFD で見る)。外の端末に打てたら、砂場の外で
   コマンドが動いてしまうので。部屋の中からは、ソケットも見えない
 - たしかめ: `test/aish-term.py --kernel .`

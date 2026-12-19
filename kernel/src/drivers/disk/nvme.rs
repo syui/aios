@@ -703,8 +703,12 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
         (1usize << d.lba_shift, d.sectors, d.max_pages)
     };
     let len: usize = segs.iter().map(|s| s.1).sum();
-    if len == 0 || len % lba != 0 || (sector as usize * SECTOR) % lba != 0 || sector + (len / SECTOR) as u64 > sectors {
+    if len == 0 || len % SECTOR != 0 || sector + (len / SECTOR) as u64 > sectors {
         return Err(-EIO);
+    }
+    // LBA (4 KiB) にそろわない: まわりの LBA まで広げた写しで
+    if len % lba != 0 || (sector as usize * SECTOR) % lba != 0 {
+        return unaligned(sector, segs, lba, write, sleep);
     }
     // 4 バイトにそろわないメモリ (PRP の下の 2 ビットは 0): 1 ページずつ写して
     if segs.iter().any(|s| s.0 as usize % 4 != 0) {
@@ -745,6 +749,40 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
         }
     }
     issue(&mut pages, &mut bytes)
+}
+
+/// LBA にそろわない読み書き (LBA が 4 KiB のディスクの、512 バイトのセクタで数える区画表とスーパーブロック、ディスクの口の
+/// はんぱな位置): まわりの LBA まで広げた写しに読み、書くならそこへ写して広げたまま書く (Linux もページキャッシュで、論理
+/// ブロックより小さい書きこみは読んでから書く)
+fn unaligned(sector: u64, segs: &[(*mut u8, usize)], lba: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    let spl = (lba / SECTOR) as u64;
+    let len: usize = segs.iter().map(|s| s.1).sum();
+    let (first, end) = (sector / spl * spl, (sector + (len / SECTOR) as u64).div_ceil(spl) * spl);
+    let total = (end - first) as usize * SECTOR;
+    let mut v = crate::heap::try_vec_u64(total / 8)?;
+    let buf = v.as_mut_ptr() as *mut u8;
+    let whole = [(buf, total)];
+    rw_segs(first, &whole, false, sleep)?;
+    let mut at = (sector - first) as usize * SECTOR;
+    for &(p, n) in segs {
+        unsafe {
+            if write {
+                core::ptr::copy_nonoverlapping(p, buf.add(at), n);
+            } else {
+                core::ptr::copy_nonoverlapping(buf.add(at), p, n);
+            }
+        }
+        at += n;
+    }
+    if write {
+        rw_segs(first, &whole, true, sleep)?;
+    }
+    Ok(())
+}
+
+/// LBA の大きさ (バイト: 512 か 4096。区画表の LBA)
+pub fn lba_size() -> usize {
+    NVME.get().as_ref().map_or(SECTOR, |d| 1 << d.lba_shift)
 }
 
 /// 写しのページを通して読み書きする (そろわないメモリ。ページはそのたびにとる: 眠っているあいだにほかの人も使うから)
@@ -978,7 +1016,9 @@ pub fn write(sector: u64, buf: &[u8]) -> Result<(), i64> {
 pub fn write_atomic(sector: u64, buf: &[u8]) -> Result<(), i64> {
     let max_pages = disk().max_pages;
     let (va, n) = (buf.as_ptr() as usize, buf.len());
-    if n == 0 || va % 4 != 0 || (va % PAGE + n).div_ceil(PAGE) > max_pages {
+    // LBA にそろわないもの (rw_segs が読んで書きもどす) は、1 つのコマンドにならない
+    let lba = lba_size() as u64;
+    if n == 0 || va % 4 != 0 || (va % PAGE + n).div_ceil(PAGE) > max_pages || (sector * SECTOR as u64 | n as u64) % lba != 0 {
         return Err(-EINVAL);
     }
     rw_segs(sector, &[(buf.as_ptr() as *mut u8, n)], true, false)

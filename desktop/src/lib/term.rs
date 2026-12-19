@@ -90,6 +90,17 @@ enum State {
     OscEsc,
 }
 
+/// シェルの様子 (OSC 133。aish が、プロンプトとコマンドの前後に出す)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shell {
+    /// 印を出さないシェル
+    Unknown,
+    Prompt,
+    /// 打ちかけの続き (閉じていない ' や if) を待っている
+    More,
+    Running,
+}
+
 pub struct Term {
     pub cols: usize,
     pub rows: usize,
@@ -125,6 +136,12 @@ pub struct Term {
     /// 貼りつけを ESC[200~ と ESC[201~ で囲む (?2004h)
     pub bracketed: bool,
     sel: Option<Selection>,
+    pub shell: Shell,
+    /// 終わったコマンドの数と、さいごの終わりの番号
+    pub ran: usize,
+    pub status: i32,
+    /// さいごのコマンドの出力の行 (通し番号。終わりは、動いているあいだは None)
+    out: (usize, Option<usize>),
 }
 
 /// 画面の中の場所: 行 (いちばん古いものからの通し番号) と、升目の境 (0 は左端、cols は右端)
@@ -185,6 +202,10 @@ impl Term {
             dropped: 0,
             bracketed: false,
             sel: None,
+            shell: Shell::Unknown,
+            ran: 0,
+            status: 0,
+            out: (0, Some(0)),
         }
     }
 
@@ -221,6 +242,61 @@ impl Term {
         let first = self.lines_end() - self.rows - back.min(self.history.len());
         let row = |n: usize| self.line(n).iter().filter(|c| c.c != WIDE_CONT).map(|c| c.c).collect::<String>().trim_end_matches(' ').to_string();
         (first..self.lines_end()).map(row).collect::<Vec<_>>().join("\n")
+    }
+
+    /// シェルの印 (OSC 133 の ; のあと)
+    fn shell_mark(&mut self, m: &str) {
+        let here = self.here();
+        let mut p = m.split(';');
+        match p.next() {
+            Some("A") => {
+                self.shell = if p.any(|o| o == "k=s") { Shell::More } else { Shell::Prompt };
+                // 改行のない出力のつづきなら、プロンプトは次の行から (上に書いて消してしまわないように。印の決まりのとおり)
+                if self.cx > 0 {
+                    self.cx = 0;
+                    self.newline();
+                }
+            }
+            Some("C") => {
+                self.shell = Shell::Running;
+                self.out = (here, None);
+            }
+            Some("D") => {
+                self.ran += 1;
+                self.status = p.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                // 中のシェルを抜けたときなど、C なしに来たら、出力はない
+                let from = if self.out.1.is_none() { self.out_from() } else { here };
+                // カーソルが行の頭なら、その行にはまだ何も出ていない
+                self.out = (from, Some(here + (self.cx > 0) as usize));
+            }
+            _ => {}
+        }
+    }
+
+    /// カーソルのある行の通し番号
+    fn here(&self) -> usize {
+        self.dropped + self.history.len() + self.cy
+    }
+
+    /// 出力のはじめの行。clear でカーソルが前に戻っていれば、いまの画面の頭から
+    fn out_from(&self) -> usize {
+        if self.out.0 > self.here() { self.here() - self.cy } else { self.out.0 }
+    }
+
+    /// さいごのコマンドの出力 (動いているものなら、いままでの)。端末が折りかえしただけの行はつなぐ
+    pub fn output(&self) -> String {
+        let to = self.out.1.unwrap_or(self.here() + 1);
+        let mut s = String::new();
+        for n in self.out_from().max(self.dropped).min(to)..to {
+            let line: String = self.line(n).iter().filter(|c| c.c != WIDE_CONT && c.fold != Fold::Gap).map(|c| c.c).collect();
+            if self.fold(n) != Fold::No {
+                s.push_str(&line);
+            } else {
+                s.push_str(line.trim_end_matches(' '));
+                s.push('\n');
+            }
+        }
+        s
     }
 
     /// 画面をまるごと使うもの (vim など) が動いている
@@ -606,6 +682,8 @@ impl Term {
         let s = std::mem::take(&mut self.osc);
         if let Some(t) = s.strip_prefix("0;").or_else(|| s.strip_prefix("2;")) {
             self.title = Some(t.to_string());
+        } else if let Some(m) = s.strip_prefix("133;") {
+            self.shell_mark(m);
         }
     }
 
@@ -843,6 +921,33 @@ mod tests {
         assert!(t.reply.is_empty());
         t.feed(b"\x1b[c");
         assert_eq!(t.reply, b"\x1b[?6c");
+    }
+
+    /// aish の印から、コマンドの出力と終わりの番号がわかる
+    #[test]
+    fn marks_of_the_shell() {
+        let mut t = term(10, 4, "\x1b]133;A\x07$ ls\r\n");
+        assert_eq!((t.shell, t.ran), (Shell::Prompt, 0));
+        // 折りかえした行はつなぎ、流れて消えた行も
+        t.feed(b"\x1b]133;C\x07one\r\n0123456789abc\r\n3\r\n4\r\n5");
+        assert_eq!((t.shell, t.output().as_str()), (Shell::Running, "one\n0123456789abc\n3\n4\n5\n"));
+        t.feed(b"\x1b]133;D;7\x07\r\n\x1b]133;A\x07$ ");
+        assert_eq!((t.shell, t.ran, t.status), (Shell::Prompt, 1, 7));
+        assert_eq!(t.output(), "one\n0123456789abc\n3\n4\n5\n");
+        // 改行のないまま終わった: プロンプトは次の行から
+        t.feed(b"\x1b[2K\r\x1b]133;C\x07abc\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!((t.output().as_str(), t.text(0).lines().last()), ("abc\n", Some("$")));
+        // 何も出さなかった
+        t.feed(b"true\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!((t.ran, t.status, t.output().as_str()), (3, 0, ""));
+        // clear のあとのもの
+        t.feed(b"clear\r\n\x1b]133;C\x07\x1b[H\x1b[2Jnew\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!(t.output(), "new\n");
+        t.feed(b"if\r\n\x1b]133;A;k=s\x07> ");
+        assert_eq!(t.shell, Shell::More);
+        // 中のシェルを ctrl-d で抜けた
+        t.feed(b"\x1b]133;A\x07$ \r\n\x1b]133;D;0\x07");
+        assert_eq!((t.ran, t.output().as_str()), (5, ""));
     }
 
     #[test]

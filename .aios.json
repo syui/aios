@@ -28,7 +28,14 @@
   },
 
   "aish": {
-    "plugins": ["complete", "suggest", "highlight", "time", "pick", "edit", "wait", "fetch", "git", "vim", "term", "map", "fix", "sys", "pkg", "claude", "local", "powerline"],
+    "plugins": {
+      "base":      ["complete", "suggest", "highlight", "time", "pick", "powerline"],
+      "aish-code": ["edit", "map", "fix", "git", "wait", "fetch"],
+      "aish-vim":  ["vim"],
+      "aish-term": ["term"],
+      "aish-sys":  ["sys", "pkg"],
+      "aish-ai":   ["claude", "local"]
+    },
     "mcp":     "aish --mcp (run, job, and the plugins' tools)"
   },
 
@@ -36,7 +43,7 @@
     "parts": "kernel/kernel.json",
     "driver": {
       "bus": { "pci": "real", "virtio": "qemu" },
-      "disk": { "nvme": "qemu", "sd": "qemu", "virtio_blk": "qemu" },
+      "disk": { "ahci": "qemu", "nvme": "qemu", "sd": "qemu", "virtio_blk": "qemu" },
       "gpu": { "gpu": "qemu", "nvdrm": "real", "nvidia": "real", "virtgpu": "qemu" },
       "input": { "playstation": "real", "usbhid": "real" },
       "net": { "ax88772": "qemu", "r8169": "real", "virtio_net": "qemu" },
@@ -57,6 +64,11 @@
         "ailog": "0.0.1",
         "aime": "0.2.0",
         "aimg": "0.0.1",
+        "aish-ai": "0.0.1",
+        "aish-code": "0.0.1",
+        "aish-sys": "0.0.1",
+        "aish-term": "0.0.1",
+        "aish-vim": "0.0.1",
         "base": "0.0.1"
       },
       "c": {

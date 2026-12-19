@@ -417,6 +417,10 @@ e2fsck -fy: 12 回ともこわれない)。1 秒に 50 回書けるディスク�
   も)。消すのは入っているかもしれない PTE を変えたときだけ (flush_changed) で、ほかの CPU がその表を載せていなければこ
   の CPU の分だけ (flush_va_unlocked: PTE を書いてから ACTIVE_ROOT を見る)。aios は ASID を使わない。ほかの CPU にも消
   させるときは、起動のあとに 1 ページの時間を測り (calibrate_tlbi)、5 µs をこえれば (TCG) 2 ページから全部消す
+- **ページの入れかえ** (コピーオンライト): 「入れかえ中」の印 (PTE_BUSY。無効) にする → みなの TLB を消す → 新しいページを置く、の
+  順 (Linux の wp_page_copy の ptep_clear_flush、aarch64 の break-before-make)。先に新しいページを置いていたころは、消しおわるまで
+  新しいページに書く CPU と古いページを読む CPU がいて、スレッドのあるプロセスが fork すると、書いたものが消えた (musl の malloc
+  がこわれ、cargo build が 3 回に 1 回落ちた)。印を見たスレッドは待つ。test/cowrace.c
 - **まわりも写す**: ファイルを読むフォルトでは、まわり (64 KiB: Linux の fault_around_bytes) のページも、キャッシュに
   あればいっしょに写す (ディスクは読まない。ファイルの終わりより先と .bss の始まりは写さない)。ページキャッシュの木は
   1 回の range で引く。読むブロックがなければ、まわりの 32 ブロックをつながっているぶんずつ 1 回で読む (Linux の

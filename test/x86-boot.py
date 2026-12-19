@@ -183,8 +183,8 @@ def check(name, args):
 
     def until(want, secs, at):
         nonlocal buf
-        # aish が行の編集の前とあとに出す、貼りつけの合図 (?2004) は、ないものとして
-        seen = lambda: want in re.sub(rb"\x1b\[\?2004[hl]", b"", buf[at:])
+        # aish が出す、貼りつけの合図 (?2004) と、プロンプトと出力の印 (OSC 133) は、ないものとして
+        seen = lambda: want in re.sub(rb"\x1b(\[\?2004[hl]|\]133;[^\a]*\a)", b"", buf[at:])
         end = time.time() + secs
         while time.time() < end:
             if seen():

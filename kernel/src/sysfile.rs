@@ -375,8 +375,8 @@ const RWF_SUPPORTED: u32 = 0x1ff;
 /// doc/linux.md の「aios がえらんだちがい」
 /// 知らないものは EOPNOTSUPP、APPEND と NOAPPEND はいっしょに使えない (EINVAL)、NOWAIT は待たないでできるもの
 /// (Linux の FMODE_NOWAIT: ext4 のファイル、パイプ、/dev/null /dev/zero /dev/random、ブロックデバイス、ソケット。
-/// tmpfs や端末はちがう) だけ、ATOMIC は書くだけで、ちぎれずに書けるブロック装置 (FMODE_CAN_ATOMIC_WRITE:
-/// FileOps::atomic_unit) だけ、DONTCACHE は ext4 だけ (FOP_DONTCACHE)。
+/// tmpfs や端末はちがう) だけ、ATOMIC は書くだけで、ちぎれずに書けるブロック装置とファイル (FMODE_CAN_ATOMIC_WRITE:
+/// FileOps::atomic_unit と Inode::atomic_unit) だけ、DONTCACHE は ext4 だけ (FOP_DONTCACHE)。
 /// ext4 のバッファ書きは NOWAIT ではできない (ext4_buffered_write_iter)
 fn rwf_check(f: &FileRef, flags: u32, write: bool) -> Result<(), i64> {
     const EOPNOTSUPP: i64 = 95;
@@ -412,7 +412,12 @@ fn rwf_check(f: &FileRef, flags: u32, write: bool) -> Result<(), i64> {
             return Err(-EOPNOTSUPP);
         }
     }
-    if flags & RWF_ATOMIC != 0 && !(write && matches!(&b.kind, Kind::Ops(o) if o.atomic_unit().is_some())) {
+    let can_atomic = || match &b.kind {
+        Kind::Ops(o) => o.atomic_unit().is_some(),
+        Kind::Inode(i, _) => reg && i.atomic_unit().is_some(),
+        _ => false,
+    };
+    if flags & RWF_ATOMIC != 0 && !(write && can_atomic()) {
         return Err(-EOPNOTSUPP);
     }
     if flags & RWF_DONTCACHE != 0 && !(reg && cached) {
@@ -1060,8 +1065,8 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     rwf_check(&f, flags, true)?;
     if flags & RWF_ATOMIC != 0 {
         let pos = f.borrow().offset;
-        let n = atomic_write(&f, &v, total, pos as u64, flags)?;
-        f.borrow_mut().offset = pos + n;
+        let (n, at) = atomic_write(&f, &v, total, pos as u64, flags, false)?;
+        f.borrow_mut().offset = at as usize + n;
         write_sync(&f, flags, n)?;
         return Ok(n as i64);
     }
@@ -1164,22 +1169,39 @@ fn preadv_in(f: &FileRef, fd: u64, iov: usize, cnt: usize, off: i64, flags: u32)
     Ok(done as i64)
 }
 
-/// RWF_ATOMIC の書きこみ (rwf_check がうけつけた、ちぎれずに書けるブロック装置だけ: FileOps::write_atomic が
-/// Linux の blkdev_write_iter の順にたしかめてから、入れ物を 1 つのバッファに写させて 1 つの要求で書く)。RWF_APPEND
-/// は見ない (Linux の blkdev_write_iter も generic_write_checks を通らない)
-fn atomic_write(f: &FileRef, v: &[(usize, usize)], total: usize, pos: u64, flags: u32) -> Result<usize, i64> {
+/// RWF_ATOMIC の書きこみ (rwf_check がうけつけた、ちぎれずに書けるものだけ)。答えは (書いた数, 書いた位置)。
+/// ブロック装置は FileOps::write_atomic が Linux の blkdev_write_iter の順にたしかめてから、入れ物を 1 つのバッファに
+/// 写させて 1 つの要求で書く (RWF_APPEND は見ない: blkdev_write_iter も generic_write_checks を通らない)。ふつうの
+/// ファイル (ext4) は Inode::write_atomic で、RWF_APPEND か、位置を持つ書きこみ (positional でない) の O_APPEND
+/// (RWF_NOAPPEND がなければ) なら終わりに (generic_write_checks_count の IOCB_APPEND。pwrite の O_APPEND は
+/// aios がえらんだちがい pwrite-append のとおり off に)。書けたら IN_MODIFY
+fn atomic_write(f: &FileRef, v: &[(usize, usize)], total: usize, pos: u64, flags: u32, positional: bool) -> Result<(usize, u64), i64> {
     const EOPNOTSUPP: i64 = 95;
-    let Some(o) = ops_of(f) else { return Err(-EOPNOTSUPP) };
-    let direct = f.borrow().flags & crate::arch::abi::O_DIRECT != 0;
+    let (direct, o_append) = {
+        let b = f.borrow();
+        (b.flags & crate::arch::abi::O_DIRECT != 0, b.flags & file::O_APPEND != 0)
+    };
     let addr = v.first().map_or(0, |s| s.0);
-    o.write_atomic(pos, v.len(), addr, total, direct, flags & RWF_NOWAIT != 0, &mut |buf| {
+    let mut fill = |buf: &mut [u8]| {
         let mut at = 0;
         for &(base, len) in v {
             proc::current().pt().copy_in(&mut buf[at..at + len], base).ok_or(-EFAULT)?;
             at += len;
         }
         Ok(())
-    })
+    };
+    if let Some((i, _)) = inode_path(f) {
+        let append = flags & RWF_APPEND != 0 || (!positional && o_append && flags & RWF_NOAPPEND == 0);
+        let r = i.write_atomic(pos, v.len(), addr, total, direct, append, &|| vfs::drop_privs(&i), &mut fill)?;
+        if !f.borrow().nonotify
+            && let Kind::Inode(_, path) = &f.borrow().kind
+        {
+            inotify::file_event(path, &i, inotify::IN_MODIFY);
+        }
+        return Ok(r);
+    }
+    let Some(o) = ops_of(f) else { return Err(-EOPNOTSUPP) };
+    o.write_atomic(pos, v.len(), addr, total, direct, flags & RWF_NOWAIT != 0, &mut fill).map(|n| (n, pos))
 }
 
 /// pwritev2: off が -1 なら、いまの位置で writev。ほかは pwritev と同じ
@@ -1204,7 +1226,7 @@ pub fn pwritev(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
     file::rw_perm(&f, true, off as u64, total)?;
     rwf_check(&f, flags, true)?;
     if flags & RWF_ATOMIC != 0 {
-        let n = atomic_write(&f, &v, total, off as u64, flags)?;
+        let (n, _) = atomic_write(&f, &v, total, off as u64, flags, true)?;
         write_sync(&f, flags, n)?;
         return Ok(n as i64);
     }
@@ -1702,7 +1724,15 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
         _ if flags & O_DIRECTORY != 0 => return Err(-ENOTDIR),
         vfs::S_IFCHR => {
             let (ma, mi) = fs::dev_of(&ino).unwrap();
-            Some(Kind::of_dev(ma, mi, flags as u32)?)
+            // /dev/ptmx は、となりの pts に端末の組 (devpts) がマウントしてあれば、そこの (Linux の devpts_acquire)
+            let group = if (ma, mi) == (5, 2) && !ino.own_dev() {
+                let pts = alloc::format!("{}pts", full.strip_suffix(full.rsplit('/').next().unwrap_or("")).unwrap_or(""));
+                vfs::mount_root(&pts).and_then(|(root, _)| root.lookup("ptmx").ok()).filter(|p| p.own_dev())
+            } else {
+                None
+            };
+            let i = group.as_ref().unwrap_or(&ino);
+            Some(if i.own_dev() { i.open_dev(flags as u32)? } else { Kind::of_dev(ma, mi, flags as u32)? })
         }
         vfs::S_IFBLK => {
             let (ma, mi) = fs::dev_of(&ino).unwrap();
@@ -1923,14 +1953,15 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
         refresh(f)?;
         let b = f.borrow();
         let mg = b.node().is_some_and(|(i, _)| mgtime(i));
-        let ext4 = b.node().is_some_and(|(i, _)| fs_magic(i) == EXT4_SUPER_MAGIC);
+        let ext4 = b.node().filter(|(i, _)| fs_magic(i) == EXT4_SUPER_MAGIC).map(|(i, _)| i.clone());
         Ok::<_, i64>((b.stat(), mg, b.mount(), ext4))
     };
     let (s, mg, mnt, ext4) = if path.is_empty() {
         if dirfd == AT_FDCWD {
             let (full, i) = vfs::lookup("", &proc::current().files().cwd.clone(), true)?;
             i.getattr()?;
-            (Stat::of_inode(&i), mgtime(&i), vfs::mount_of(&full), fs_magic(&i) == EXT4_SUPER_MAGIC)
+            let ext4 = (fs_magic(&i) == EXT4_SUPER_MAGIC).then(|| i.clone());
+            (Stat::of_inode(&i), mgtime(&i), vfs::mount_of(&full), ext4)
         } else {
             of_file(&file_of(dirfd as u64)?)?
         }
@@ -1952,7 +1983,7 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
         i.getattr()?;
         let (s, mg) = (Stat::of_inode(&i), mgtime(&i));
         let mut b = s.to_statx(mask, mg, vfs::mount_of(&full));
-        statx_more(&mut b, &s, mask, fs_magic(&i) == EXT4_SUPER_MAGIC);
+        statx_more(&mut b, &s, mask, (fs_magic(&i) == EXT4_SUPER_MAGIC).then_some(&i));
         out(buf, &b)?;
         if learn && i.fast_stat() {
             crate::statc::learn(&path, follow, &i, mg);
@@ -1960,7 +1991,7 @@ pub fn statx(dirfd: i64, pathp: usize, flags: u64, mask: u32, buf: usize) -> R {
         return Ok(0);
     };
     let mut b = s.to_statx(mask, mg, mnt);
-    statx_more(&mut b, &s, mask, ext4);
+    statx_more(&mut b, &s, mask, ext4.as_ref());
     out(buf, &b)?;
     Ok(0)
 }
@@ -1974,17 +2005,26 @@ fn fs_magic(ino: &InodeRef) -> u64 {
 
 /// statx のブロック装置と ext4 のふつうのファイルのもの: ブロック装置は Linux の bdev_statx (STATX_DIOALIGN の
 /// dma_alignment + 1 と論理ブロック、STATX_WRITE_ATOMIC はちぎれずに書ける区画だけ: unit_min、unit_max、segments_max
-/// は 1)。ext4 は ext4_getattr の STATX_WRITE_ATOMIC (aios の ext4 はうけつけないので、知っている印と 0)
-fn statx_more(b: &mut [u8; 256], s: &Stat, mask: u32, ext4: bool) {
+/// は 1、unit_max_opt は 0)。ext4 (ext4 は ext4 の inode) は ext4_getattr の STATX_WRITE_ATOMIC: 知っている印はいつも、
+/// ちぎれずに書けるファイル (Inode::atomic_unit) なら s_awu_min と s_awu_max、unit_max_opt も s_awu_max
+fn statx_more(b: &mut [u8; 256], s: &Stat, mask: u32, ext4: Option<&InodeRef>) {
     const STATX_DIOALIGN: u32 = 0x2000;
     const STATX_WRITE_ATOMIC: u32 = 0x10000;
     const STATX_ATTR_WRITE_ATOMIC: u64 = 0x40_0000;
     let mut got = u32::from_le_bytes(b[0..4].try_into().unwrap());
     let mut known = u64::from_le_bytes(b[56..64].try_into().unwrap());
     let mut attrs = u64::from_le_bytes(b[8..16].try_into().unwrap());
-    let atomic = |got: &mut u32, known: &mut u64| {
+    // generic_fill_statx_atomic_writes
+    let atomic = |b: &mut [u8; 256], got: &mut u32, known: &mut u64, attrs: &mut u64, unit: Option<(u32, u32)>, opt: bool| {
         *got |= STATX_WRITE_ATOMIC;
         *known |= STATX_ATTR_WRITE_ATOMIC;
+        if let Some((min, max)) = unit {
+            *attrs |= STATX_ATTR_WRITE_ATOMIC;
+            b[168..172].copy_from_slice(&min.to_le_bytes());
+            b[172..176].copy_from_slice(&max.to_le_bytes());
+            b[176..180].copy_from_slice(&1u32.to_le_bytes());
+            b[184..188].copy_from_slice(&if opt { max } else { 0 }.to_le_bytes());
+        }
     };
     match s.mode & S_IFMT {
         vfs::S_IFBLK if mask & (STATX_DIOALIGN | STATX_WRITE_ATOMIC) != 0 => {
@@ -2000,16 +2040,12 @@ fn statx_more(b: &mut [u8; 256], s: &Stat, mask: u32, ext4: bool) {
                 b[156..160].copy_from_slice(&off.to_le_bytes());
             }
             if mask & STATX_WRITE_ATOMIC != 0
-                && let Some((min, max)) = o.atomic_unit()
+                && let Some(unit) = o.atomic_unit()
             {
-                atomic(&mut got, &mut known);
-                attrs |= STATX_ATTR_WRITE_ATOMIC;
-                b[168..172].copy_from_slice(&min.to_le_bytes());
-                b[172..176].copy_from_slice(&max.to_le_bytes());
-                b[176..180].copy_from_slice(&1u32.to_le_bytes());
+                atomic(b, &mut got, &mut known, &mut attrs, Some(unit), false);
             }
         }
-        vfs::S_IFREG if ext4 && mask & STATX_WRITE_ATOMIC != 0 => atomic(&mut got, &mut known),
+        vfs::S_IFREG if mask & STATX_WRITE_ATOMIC != 0 && let Some(i) = ext4 => atomic(b, &mut got, &mut known, &mut attrs, i.atomic_unit(), true),
         _ => return,
     }
     b[0..4].copy_from_slice(&got.to_le_bytes());

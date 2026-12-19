@@ -120,7 +120,8 @@ int main(int argc, char **argv) {
   same &= pread(fd, back, umax, 2 << 20) == umax && !memcmp(back, buf + 2 * umin, umax);
   printf("read back %s\n", same ? "same" : "differs");
 
-  // ext4 のファイル: STATX_WRITE_ATOMIC の印は知っていて、できない (0)。RWF_ATOMIC は EOPNOTSUPP
+  // ext4 のファイル: STATX_WRITE_ATOMIC の印は知っていて、できない (0)。RWF_ATOMIC は EOPNOTSUPP (ブロックをちぎれずに
+  // 書けないディスクの ext4。4 KiB の LBA の NVMe でできるときは test/ext4atomic.c)
   char path[512];
   snprintf(path, sizeof path, "%s/atomicw.tmp", argv[1]);
   int ff = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0600);

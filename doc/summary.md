@@ -70,7 +70,7 @@
    - Rust のもの: `aarch64-unknown-linux-musl`
 3. **`bin/mkrootfs.sh [-r] 名前…`**: `rootfs/` にパッケージをひろげる。依存をたどって、入れた記録も作る
    - `-r` をつけると、できあがったパッケージを git.syui.ai の `ai/repo` から取ってくる（sha256 をくらべる）
-   - `AIOS_BUILD="base aikernel aiboot"` のように書いたものだけ、その場でソースから作る
+   - `AIOS_BUILD="base aikernel aiboot aish-code"` のように書いたものだけ、その場でソースから作る
 4. **`bin/mkdisk.sh 大きさ`**: ディスクイメージ `aios.img` を作る
    - GPT で、ESP（128 MiB、FAT32、`/boot` になる）と root（ext4。`FS=ext2` も）。`SWAP=1G` で swap の区画も
 5. **`bin/run.sh`**: QEMU で起動
@@ -152,7 +152,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 ### ハードウェア
 
-- PCI / PCIe、virtio（blk、net、rng、gpu、input、snd）、NVMe、xHCI と EHCI の USB（HID、ストレージ、USB2 ハブ）、SD
+- PCI / PCIe、virtio（blk、net、rng、gpu、input、snd）、NVMe、SATA（AHCI）、xHCI と EHCI の USB（HID、ストレージ、USB2 ハブ）、SD
 - 画面は DRM / KMS と virtio-gpu（virgl の 3D）。UEFI のランタイムサービス、ACPI と小さな AML の実行系
 - KPTI と Spectre の手当て（実機での確かめは課題に残っている）
 
@@ -180,7 +180,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 ### aish（シェル）と AI
 
 - **aish**: 自前の Rust のシェル（約 9,700 行）。POSIX sh に bash / zsh の書きかたを足したもの
-- **プラグイン**: 別のプロセスで、1 行 1 つの JSON でやりとり。補完もプロンプトも色もプラグイン
+- **プラグイン**: 別のプロセスで、1 行 1 つの JSON でやりとり。補完もプロンプトも色もプラグイン。base には打つための基本だけで、ほかは `aish-code`（コード）、`aish-vim`、`aish-term`、`aish-sys`、`aish-ai` を `ap -S` で入れるとすぐ使える
 - **`aish --mcp`**: MCP サーバーになる。AI は run、job などと、プラグインの道具を使える
   - `sys`: health、get、do、procs、kmsg、strace、fw など 22 個
   - `pkg`: パッケージの手入れ 10 個

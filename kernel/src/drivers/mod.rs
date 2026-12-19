@@ -5,6 +5,7 @@ pub mod bus {
     pub mod virtio;
 }
 pub mod disk {
+    pub mod ahci;
     pub mod nvme;
     pub mod sd;
     pub mod virtio_blk;

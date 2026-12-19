@@ -1,0 +1,19 @@
+# aish-code: コードを書くための aish のプラグイン。人には、定義の場所 (M-.) とビルドのエラーの一覧 (M-e)、AI (aish --mcp) には、
+# ファイルを確かに読み書きする edit、定義を探す map (rg が要る)、ビルドの fix、リポジトリと CI の git、待つ wait、HTTP の fetch
+pkgname=aish-code
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugins for code: exact edits, definitions, build errors, git and CI, waiting, HTTP'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base>=0.0.1.r1461' 'ripgrep' 'git' 'curl')
+# x86_64 の curl は curl-static (Arch の curl は glibc と共有ライブラリをつれてくる。doc/pkg.md の「x86_64」)
+[ "$CARCH" != x86_64 ] || depends=('base>=0.0.1.r1461' 'ripgrep' 'git' 'curl-static')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-code.rc)
+_plugins=(edit map fix git wait fetch)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() { . "$startdir/../aish-plugin.sh"; plugin_package; }

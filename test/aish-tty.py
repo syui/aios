@@ -33,8 +33,8 @@ def expect(want, timeout=5):
     # want が出るまで読む (プラグインの答えは打ったあとに少しおくれて来る)
     global buf
     end = time.time() + timeout
-    # 貼りつけの合図 (?2004) は、それを見るときのほかは、ないものとして
-    while want.encode() not in buf and want.encode() not in re.sub(rb'\x1b\[\?2004[hl]', b'', buf):
+    # 貼りつけの合図 (?2004) と、コマンドの前後の印 (OSC 133) は、それを見るときのほかは、ないものとして
+    while want.encode() not in buf and want.encode() not in re.sub(rb'\x1b\[\?2004[hl]|\x1b\]133;[^\x07]*\x07', b'', buf):
         left = end - time.time()
         if left <= 0 or not select.select([fd], [], [], left)[0]:
             return False
@@ -110,6 +110,15 @@ check('a long paste runs', expect('\r\nN0\r\n') and expect('\r\nN59\r\n') and pr
 # aish-time: しくじったときの終了コード
 key('false\r')
 check('time shows exit', expect('\x1b[31mexit 1') and prompt())
+# 端末への印: C 出力のはじめ、D;番号 終わり、A プロンプト。続きの行を待つときは A;k=s
+key('sh -c "echo m; exit 4"\r')
+check('marks around a command', expect('\x1b]133;C\x07m\r\n\x1b]133;D;4\x07') and expect('\x1b]133;A\x07') and prompt())
+key('echo "a\r')
+check('a mark for the second prompt', expect('\x1b]133;A;k=s\x07'))
+key('\x03')
+check('  and back', expect('\x1b]133;A\x07') and prompt())
+key('false\r')
+check('false again', prompt())
 # exit だけなら前のコマンド (false) の 1 で終わる (bash と同じ)
 key('exit 0\r')
 # 終わらなければ (Enter が届かないなど) 5 秒で止めて FAIL に

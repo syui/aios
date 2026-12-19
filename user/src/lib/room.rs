@@ -12,7 +12,7 @@
 //   (外の端末の口を渡すと、部屋に残ったものが、あとから外の打鍵を読める)。中では uid 0 に見える (本当は外の自分のまま。ap -S が使える)
 //   端末を開くところ (aibox use): $XDG_RUNTIME_DIR/aibox.use に名前。なければ外。起動しなおすと外にもどる。aiterm は、これが
 //   あれば「aibox term」を動かす。部屋に入れないときは、わけを言って終わる (だまって外で開かない)
-use crate::{cstr, end_as, find_image, lo_up, mount, ocistore, place, seccomp};
+use crate::{add_pts, cstr, end_as, find_image, lo_up, mount, ocistore, place, seccomp};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -397,6 +397,7 @@ fn boot(d: &Path, name: &str) -> R<()> {
     if fs::create_dir(dev.join("shm")).is_ok() {
         let _ = fs::set_permissions(dev.join("shm"), fs::Permissions::from_mode(0o1777));
     }
+    add_pts(&dev);
     for (p, mode) in [("tmp", 0o1777), ("run", 0o755)] {
         let t = root.join(p);
         put(mount(Some("tmpfs"), &t, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV), p)?;
@@ -625,7 +626,7 @@ fn enter(name: &str, cmd: &[String]) -> R<()> {
     if pid_of(&d) != Some(pid) {
         return Err(format!("{name} has just stopped: try again"));
     }
-    let (tty, inner) = pty()?.unzip();
+    let outside = pty()?;
     // 子が終わった知らせなどは、signalfd で受ける (fork の前から)
     let sigs = Signals::new()?;
     for (k, f, o) in &doors {
@@ -634,6 +635,8 @@ fn enter(name: &str, cmd: &[String]) -> R<()> {
         }
     }
     drop(doors);
+    // 部屋に端末の組があれば、そこに作る (中の tty や ps が、ある名前を言うように)。口は中のものの手にあるので、しくじれば外ので
+    let (tty, inner) = if outside.is_some() && Path::new("/dev/pts/ptmx").exists() { pty().ok().flatten().or(outside) } else { outside }.unzip();
 
     let shell = conf["shell"].as_str().unwrap_or("/bin/sh").to_string();
     let argv: Vec<String> = if cmd.is_empty() { vec![shell.clone()] } else { cmd.to_vec() };

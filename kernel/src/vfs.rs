@@ -403,6 +403,30 @@ pub trait Inode {
         Err(-EOPNOTSUPP)
     }
 
+    /// ちぎれずに書けるふつうのファイルなら (unit_min, unit_max) (Linux の FMODE_CAN_ATOMIC_WRITE と statx の
+    /// STATX_WRITE_ATOMIC: ext4 の ext4_inode_can_atomic_write)
+    fn atomic_unit(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// RWF_ATOMIC で書く (atomic_unit のあるものだけ): pos (append なら終わり) へ、入れ物 segs 個 (はじめは addr) の
+    /// len バイトを。Linux のそのファイルシステムの順にたしかめ、modified (setuid と setgid を落とす) を同じところで
+    /// 呼び、fill で中身を写させて (さわれなければ EFAULT) 1 つの要求で書く。答えは (書いた数, 書いた位置)
+    #[allow(clippy::too_many_arguments)]
+    fn write_atomic(
+        &self,
+        _pos: u64,
+        _segs: usize,
+        _addr: usize,
+        _len: usize,
+        _direct: bool,
+        _append: bool,
+        _modified: &dyn Fn() -> Result<(), i64>,
+        _fill: &mut dyn FnMut(&mut [u8]) -> Result<(), i64>,
+    ) -> Result<(usize, u64), i64> {
+        Err(-EOPNOTSUPP)
+    }
+
     fn set_mode(&self, mode: u32) -> Result<(), i64>;
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), i64>;
     /// 作ったばかりのものの持ち主 (sysfile::own_new)。chown とちがい時刻 (ctime) は変えない: 作った時刻のまま
@@ -465,6 +489,13 @@ pub trait Inode {
     /// 開いた (open で OpenFile を作った) / 最後の口を閉じた (Linux の f_op->open と release)。数えるもの (efivarfs) だけ
     fn opened(&self) {}
     fn released(&self) {}
+    /// 装置のノードで、番号のものではなく自分のものを開く (devpts: 番号だけでは、どの組の端末かわからない)
+    fn own_dev(&self) -> bool {
+        false
+    }
+    fn open_dev(&self, _flags: u32) -> Result<crate::file::Kind, i64> {
+        Err(-ENODEV)
+    }
     /// 変えられない印 (Linux の S_IMMUTABLE、chattr +i): 書くために開く、書く、切りつめる、消す、名前を変える、リンク、
     /// 属性を変えるのは EPERM。ディレクトリなら中に作る・消すのも
     fn immutable(&self) -> bool {
@@ -669,8 +700,16 @@ fn fsize_exceeded() -> i64 {
 /// RLIMIT_FSIZE (Linux の generic_write_check_limits): ふつうのファイルの off から len バイト書くとき、書ける長さ (上限
 /// まで)。上限から先なら SIGXFSZ を送って EFBIG
 pub fn fsize_write(ino: &InodeRef, off: usize, len: usize) -> Result<usize, i64> {
+    if len == 0 || ino.meta().mode & S_IFMT != S_IFREG {
+        return Ok(len);
+    }
+    fsize_limit(off, len)
+}
+
+/// fsize_write の上限のところ (ふつうのファイルへ、off から len バイト: ファイルシステムがロックの中で決めた位置で)
+pub fn fsize_limit(off: usize, len: usize) -> Result<usize, i64> {
     let lim = crate::proc::rlimit(crate::proc::current(), crate::proc::RLIMIT_FSIZE)[0];
-    if lim == crate::proc::RLIM_INFINITY || len == 0 || ino.meta().mode & S_IFMT != S_IFREG {
+    if lim == crate::proc::RLIM_INFINITY || len == 0 {
         return Ok(len);
     }
     if off as u64 >= lim {

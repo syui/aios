@@ -103,6 +103,10 @@ pub struct Shell {
     /// set -u: 決めていない変数を使ったらしくじる
     pub nounset: bool,
     pub xtrace: bool,
+    /// set -n (noexec): 読んで書き方だけ見て、動かさない (sh -n FILE)。対話するシェルでは効かない (bash と同じ)
+    pub noexec: bool,
+    /// set -f (noglob): * ? [ をファイルの名前に広げない
+    pub noglob: bool,
     flow: Flow,
     /// if / while の条件、! の中 (set -e で終わらない)
     cond: u32,
@@ -216,6 +220,8 @@ impl Shell {
             allexport: false,
             nounset: false,
             xtrace: false,
+            noexec: false,
+            noglob: false,
             flow: Flow::None,
             cond: 0,
             loops: 0,
@@ -518,7 +524,7 @@ impl Shell {
     fn run_list(&mut self, list: &List) -> i32 {
         self.run_traps();
         for item in list {
-            if self.flow != Flow::None || mcp::stopped() {
+            if self.flow != Flow::None || self.noexec || mcp::stopped() {
                 break;
             }
             self.text = item.text.clone();
@@ -544,7 +550,7 @@ impl Shell {
     fn run_andor(&mut self, ao: &AndOr) -> i32 {
         let mut st = self.run_pipeline(&ao.first, ao.rest.is_empty());
         for (k, (and, p)) in ao.rest.iter().enumerate() {
-            if self.flow != Flow::None || mcp::stopped() {
+            if self.flow != Flow::None || self.noexec || mcp::stopped() {
                 break;
             }
             if (*and && st != 0) || (!*and && st == 0) {
@@ -2116,7 +2122,19 @@ impl Shell {
                     return 2;
                 };
                 let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) - self.started.elapsed().as_secs() as i64;
+                // %(FMT)T の時刻は、シェルの TZ で (TZ=UTC printf ... も。localtime_r は、このプロセスの環境変数を見る)
+                let was = fmt.contains(")T").then(|| std::env::var_os("TZ"));
+                if was.is_some()
+                    && let Some(tz) = self.get_var("TZ")
+                {
+                    unsafe { std::env::set_var("TZ", tz) };
+                }
                 let (out, st) = printf::format(fmt, &a[1..], started);
+                match was {
+                    Some(Some(tz)) => unsafe { std::env::set_var("TZ", tz) },
+                    Some(None) => unsafe { std::env::remove_var("TZ") },
+                    None => {}
+                }
                 match var {
                     Some(v) => {
                         if let Err(e) = self.assign(&v, &out) {
@@ -2477,13 +2495,15 @@ impl Shell {
                             Some("errexit") => self.errexit = on,
                             Some("allexport") => self.allexport = on,
                             Some("xtrace") => self.xtrace = on,
+                            Some("noglob") => self.noglob = on,
+                            Some("noexec") => self.noexec = on && !unsafe { jobs::INTERACTIVE },
                             Some("nounset") => self.nounset = on,
                             Some("pipefail") => unsafe { jobs::PIPEFAIL = on },
                             Some(_) => {}
                             None => {
                                 // set -o だけ: 今の様子
                                 let p = unsafe { jobs::PIPEFAIL };
-                                for (n, v) in [("allexport", self.allexport), ("errexit", self.errexit), ("nounset", self.nounset), ("pipefail", p), ("xtrace", self.xtrace)] {
+                                for (n, v) in [("allexport", self.allexport), ("errexit", self.errexit), ("noexec", self.noexec), ("noglob", self.noglob), ("nounset", self.nounset), ("pipefail", p), ("xtrace", self.xtrace)] {
                                     println!("{:<15}{}", n, if v { "on" } else { "off" });
                                 }
                             }
@@ -2493,7 +2513,9 @@ impl Shell {
                     'a' => self.allexport = on,
                     'x' => self.xtrace = on,
                     'u' => self.nounset = on,
-                    'f' | 'h' | 'm' | 'b' | 'C' | 'v' | 'n' | 'B' | 'H' | 'T' | 'E' | 'P' | 'k' | 't' => {}
+                    'n' => self.noexec = on && !unsafe { jobs::INTERACTIVE },
+                    'f' => self.noglob = on,
+                    'h' | 'm' | 'b' | 'C' | 'v' | 'B' | 'H' | 'T' | 'E' | 'P' | 'k' | 't' => {}
                     _ => {
                         eprintln!("set: -{}: invalid option", c);
                         return 2;
@@ -3157,6 +3179,7 @@ impl Shell {
         // 対話するシェルは Ctrl-C で終わらず (打ちかけの行を捨てて新しいプロンプトへ)、
         // 自分のグループを端末の前に出す
         let tty = unsafe { libc::isatty(0) == 1 };
+        self.noexec &= !tty;
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = on_sigint as *const () as usize;
@@ -3192,6 +3215,7 @@ impl Shell {
                 }
                 let p = if buf.is_empty() { self.prompt() } else { self.get_var("PS2").unwrap_or_else(|| "> ".into()) };
                 let ctx = self.edit_ctx();
+                edit::mark(if buf.is_empty() { "A" } else { "A;k=s" });
                 match ed.read(&p, &ctx, &mut self.plugins) {
                     edit::Input::Line(l) => Ok(Some(l)),
                     edit::Input::Silent(l) => {
@@ -3239,16 +3263,27 @@ impl Shell {
                         ed.add(&buf);
                         let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
                         self.plugins.tell("preexec", serde_json::json!({ "line": buf.trim_end_matches('\n'), "pwd": pwd }));
+                        edit::mark("C");
                     }
                     buf.clear();
                     self.run_list(&list);
                     self.flow = Flow::None;
+                    if tty {
+                        flush();
+                        edit::mark(&format!("D;{}", self.status));
+                    }
                 }
                 Err(Error::Incomplete) => {}
                 Err(Error::Syntax(e)) => {
+                    if tty {
+                        edit::mark("C");
+                    }
                     eprintln!("{}: {}", shell_name(), e);
                     buf.clear();
                     self.status = 2;
+                    if tty {
+                        edit::mark("D;2");
+                    }
                 }
             }
         }

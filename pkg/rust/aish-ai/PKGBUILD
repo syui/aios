@@ -1,0 +1,19 @@
+# aish-ai: 見つからなかったコマンドの行を AI に渡す aish のプラグイン (人が打つときだけ)。先に Claude (claude があれば)、
+# 答えなければ、このマシンの AI (llama-server)
+pkgname=aish-ai
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugins that hand a line which is not a command to Claude or to the local AI'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base>=0.0.1.r1461')
+optdepends=('claude: 行を Claude に渡す'
+            'llama.cpp: 行をこのマシンの AI に渡す')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-ai.rc)
+_plugins=(claude local)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() { . "$startdir/../aish-plugin.sh"; plugin_package; }

@@ -1,0 +1,21 @@
+# aish-vim: 画面で動いている vim を、AI (aish --mcp) が使うプラグイン (ツール vim)。vim の側には、どの vim にも外から届くように
+# する aish.vim だけを、vim が起動のときに読むところ (pack/aish/start) に置く。~/.vimrc はいらない
+pkgname=aish-vim
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugin to drive the vim on the screen: open, exact edits, run and see the errors'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base>=0.0.1.r1461' 'vim')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-vim.rc)
+_plugins=(vim)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() {
+  . "$startdir/../aish-plugin.sh"
+  plugin_package
+  install -Dm644 "$startdir/../../../shell/vim/plugin/aish.vim" "$pkgdir/opt/c/share/vim/vimfiles/pack/aish/start/aish/plugin/aish.vim"
+}

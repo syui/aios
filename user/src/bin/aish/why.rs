@@ -112,6 +112,14 @@ pub fn after_job(pids: &[i32], start: Instant, status: i32, cmd: &str) {
     }
 }
 
+/// 前のジョブの子がシグナルで死んだ: 1 行で知らせる (bash と同じ。パイプラインのとちゅうのものも: cargo build | tail で
+/// cargo が落ちても、終わりの番号は 0 で、何も出なかった)。人か相手が止めたもの (INT、TERM) と PIPE はのぞく
+pub fn killed(sig: i32, cmd: &str) {
+    if !matches!(sig, libc::SIGINT | libc::SIGTERM | libc::SIGPIPE) {
+        eprintln!("{}: {}: {}", crate::shell_name(), crate::jobs::state_text(crate::jobs::JobState::Done(128 + sig)), cmd);
+    }
+}
+
 /// aish 自身がしくじった (リダイレクトのファイルが開けない ...。what はそのパス): 対話なら、aish のこの 2 秒のわけを
 /// 1 つ出す。fork した子の中なら出さない (そのジョブが終わったときに after_job が出す)
 pub fn after_self(what: &str) {

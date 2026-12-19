@@ -89,6 +89,10 @@ jobs:
         # root のあるディスクのほかに書かないこと、USB のストレージの root
         run: AIOS_ACCEL=kvm python3 test/x86-disk.py /bin/busybox
 
+      - name: SATA test
+        # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ
+        run: AIOS_ACCEL=kvm python3 test/x86-ahci.py /bin/busybox
+
       - name: EHCI test
         # xHCI より前の PC の USB: キーボード、マウス、ストレージ、抜き差し
         run: AIOS_ACCEL=kvm python3 test/x86-usb.py /bin/busybox
@@ -163,7 +167,7 @@ jobs:
         run: |
           git config user.name ai
           git config user.email ai@syui.ai
-          AIOS_BUILD="base aikernel aiboot" bin/mkrootfs.sh -r all
+          AIOS_BUILD="base aikernel aiboot aish-code aish-sys aish-ai" bin/mkrootfs.sh -r all
           SWAP=1G bin/mkdisk.sh 8G
 
       - name: framesize
@@ -171,8 +175,10 @@ jobs:
         run: python3 test/framesize.py
 
       - name: aish tests
-        # base を作ったときの aish とプラグイン (aarch64 の musl。この arm64 の Linux でそのまま動く)
+        # base と aish-* を作ったときの aish とプラグイン (aarch64 の musl。この arm64 の Linux でそのまま動く)
         run: |
+          # イメージに入れないもの (画面の vim と aiterm を使うプラグイン)
+          (cd shell && cargo build --release --target aarch64-unknown-linux-musl -p aish-vim -p aish-term)
           sh test/aish.sh user/target/aarch64-unknown-linux-musl/release/aish shell/target/aarch64-unknown-linux-musl/release
           # プラグインのユニットテスト (SDK のツールの引数の形、aish-fix のエラーの数えかた、aish-pkg の版くらべ、aish-vm の lockbench の読みかた、aish-sys のまとめかた、aish-local の答えのほどきかたなど)
           (cd shell && cargo test --release -p aish-plugin -p aish-edit -p aish-fetch -p aish-git -p aish-vim -p aish-term -p aish-fix -p aish-pkg -p aish-vm -p aish-sys -p aish-local)

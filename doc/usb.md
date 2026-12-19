@@ -1,7 +1,7 @@
 # aios を USB に入れる (x86_64 の PC)
 
 Mac か Linux で `bin/mkusb.py` を 1 回動かすと、公開しているパッケージ (ai/repo) だけから、UEFI の PC で起動する USB ができる。
-PC の中のディスクには触らない: カーネルは、root のあるディスクのほかは読むだけで、NVMe は起こしもしない (doc/hw.md)。
+PC の中のディスクには触らない: カーネルは、root のあるディスクのほかは読むだけで、NVMe と SATA は起こしもしない (doc/hw.md)。
 
 ## 作る
 

@@ -7,7 +7,7 @@
 # (claude-code は 1 日に 1 つほど出る。前は 0.0.1 のままで、入れたときの latest から上がらなかった)
 pkgname=claude
 pkgver=2.1.341
-pkgrel=1
+pkgrel=2
 _npm=@anthropic-ai/claude-code
 _latest_url=https://registry.npmjs.org/-/package/@anthropic-ai%2fclaude-code/dist-tags
 _latest_regex='latest":"([0-9]+[.][0-9]+[.][0-9]+)'
@@ -15,7 +15,8 @@ pkgdesc='Claude Code, installed from npm (@anthropic-ai/claude-code, musl)'
 arch=('any')
 url='https://code.claude.com'
 license=('custom')
-depends=('nodejs')
+# aish-code: Claude が使うツール (/etc/claude-code/managed-mcp.json の aish --mcp) の、ファイルを直す、探す、git など
+depends=('nodejs' 'aish-code')
 install=claude.install
 
 package() {
