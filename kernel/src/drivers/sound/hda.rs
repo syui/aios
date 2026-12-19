@@ -1,4 +1,4 @@
-// HD Audio: PC の音 (Linux の sound/hda の snd_hda_intel と、codecs の generic.c と hdmi.c)。PCI の class 04:03:00 の装置。
+// HD Audio: PC の音 (Linux の sound/hda の snd_hda_intel と、codecs の generic.c、hdmi.c、cs420x.c)。PCI の class 04:03:00 の装置。
 //   コントローラ   リセットし、CORB (頼み) と RIRB (答え) の輪で codec に聞く (verb)。再生は、出力のストリームに BDL (リング
 //                 バッファのページの表) を渡して回しっぱなしにし、周期の終わりごとに割り込む。どこまで鳴ったかは LPIB
 //   codec         部品 (widget) をみな数え、出口 (pin) から DAC までの道を探す (Linux の generic parser と同じ考え)。
@@ -83,6 +83,10 @@ const SET_PIN_SENSE: u32 = 0x70900;
 const SET_EAPD: u32 = 0x70c00;
 const GET_EAPD: u32 = 0xf0c00;
 const SET_DIGI_1: u32 = 0x70d00;
+const SET_PROC_STATE: u32 = 0x70300;
+const SET_GPIO_DATA: u32 = 0x71500;
+const SET_GPIO_MASK: u32 = 0x71600;
+const SET_GPIO_DIRECTION: u32 = 0x71700;
 const GET_CONFIG: u32 = 0xf1c00;
 const GET_SUBSYSTEM: u32 = 0xf2000;
 const SET_FORMAT: u32 = 0x20000;
@@ -512,6 +516,38 @@ impl Ctl {
         let v = self.verb(cad, 0x20, GET_COEF);
         self.verb(cad, 0x20, SET_COEF_INDEX | 7);
         self.verb(cad, 0x20, SET_COEF | v & 0xffff & !bit);
+    }
+
+    /// Cirrus CS4206 / CS4207 (2009 年から 2012 年ごろの Mac。Linux の cs420x.c の cs_init): 部品 0x11 の設定と、SPDIF の石の
+    /// まちがいの手当て (ER880)。Mac はヘッドホンとスピーカーのアンプの電源が codec の GPIO につないであって、入れないと鳴らない。
+    /// ジャックの抜きさしの知らせはまだないので、両方入れておく (Linux の Auto-Mute Mode を切ったときと同じ)。まだ: Linux が機種ごとに
+    /// 直すピンの設定 (mbp53_pincfgs など)、録音のための設定
+    fn open_cirrus(&mut self, i: usize) {
+        let c = &self.codecs[i];
+        let (cad, afg, subsystem) = (c.cad, c.afg, c.subsystem);
+        if !matches!(c.vendor, 0x10134206 | 0x10134207) {
+            return;
+        }
+        // つないでいないと書いてあるピンでなければ true (Linux の is_active_pin)
+        let active = |nid: u8| c.widgets.iter().find(|w| w.nid == nid).is_none_or(|w| w.config >> 30 != 1);
+        let (dmic1, dmic2, spdif2) = (active(0x0e), active(0x12), active(0x15));
+        // cs_errata_init_verbs: SPDIF の変換器を 1 度だけ動かして、止める (部品 7 と 8 の電源は read_codec が入れている)
+        let errata = [(0x08, 0x9999), (0x17, 0xa412), (0x01, 0x0009), (0x17, 0x2412), (0x08, 0x0000), (0x01, 0x0008)];
+        // cs_coef_init_verbs: DAC (音量をなめらかに、FIFO のあやまりで黙る、直流を切る)、ADC、ビープ。そのあと init_digital_coef
+        let coefs = [(3, 0x146a), (2, 0x000a), (4, 0x0007 | (dmic2 as u32) << 4 | (dmic1 as u32) << 3), (1, 0x000a | (spdif2 as u32) << 14)];
+        for (list, end) in [(&errata[..], 0), (&coefs[..], 1)] {
+            self.verb(cad, 0x11, SET_PROC_STATE | 1);
+            for &(idx, v) in list {
+                self.verb(cad, 0x11, SET_COEF_INDEX | idx);
+                self.verb(cad, 0x11, SET_COEF | v);
+            }
+            self.verb(cad, 0x11, SET_PROC_STATE | end);
+        }
+        if subsystem >> 16 == 0x106b {
+            // GPIO 3 がスピーカー、1 がヘッドホン (iMac 12,1、12,2、14,1 は 2)
+            let gpio = if matches!(subsystem & 0xffff, 0x0600 | 0x0900 | 0x2000) { 0x0c } else { 0x0a };
+            [SET_GPIO_MASK, SET_GPIO_DIRECTION, SET_GPIO_DATA].iter().for_each(|v| _ = self.verb(cad, afg, v | gpio));
+        }
     }
 
     /// Master の音量とミュートを、道ごとのところに書く
@@ -1135,6 +1171,7 @@ fn probe(i: usize) -> Option<Ctl> {
             c.codecs.push(codec);
             let k = c.codecs.len() - 1;
             c.open_realtek(k);
+            c.open_cirrus(k);
             c.open_paths(k);
             c.open_hdmi(k);
         }
