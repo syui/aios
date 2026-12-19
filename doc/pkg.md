@@ -90,7 +90,7 @@ ap も読みとばす):
 - `built.aarch64` / `built.x86_64`: 版、作った日、中に入れた版 (`made`)、ai/repo の版 (`published`)、記録 (`record`。`current`
   はいまの PKGBUILD と同じ blob で作ったか)
 - `notes`: `old` (古い PKGBUILD で作った。記録がなければ版でくらべる)、`changed` (作ったあとで patch が変わった)、`dirty`、
-  `missing` (arch に書いた CPU で作っていない。any は aarch64 だけ見る)、`unpushed` (ai/repo の版とちがう)、`rebuild`
+  `missing` (arch に書いた CPU で作っていない。any は aarch64 だけ見る)、`unpushed` (ai/repo の版より新しいか、ai/repo にない)、`behind` (ai/repo のほうが新しい: ほかで作って送った)、`rebuild`
   (中のライブラリが新しい。embed.rs)、`norecord` (記録を書く前に作ったもの。作りなおせばつく)
 - names があればそれをくわしく。なければみなを `build/aish-pkg/info.json` (リポジトリに入れない。1 行に 1 つ) に書いて、
   種類ごとの名前だけ (`all` で 1 つ 1 行も)。CVE と新しい版は pkg_check
