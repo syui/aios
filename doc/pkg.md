@@ -181,7 +181,8 @@ aarch64 とちがうところ:
 - **共有ライブラリのもの (NVIDIA のライブラリとゲーム) は、Arch Linux の glibc のパッケージ。** `nvidia` か `airse` を入れると来る。
   置き場は日付で止めた Arch Linux Archive で、`/etc/aipkg.conf` (pkg/rust/base/aipkg-x86_64.conf) の [core] と [extra] に、db の
   sha256 (`DbSha256`) といっしょに書いてある。db の中にパッケージごとの sha256 があるので、入るものはぜんぶ決まり、ap は署名を
-  見なくてよい (取るものの一覧と大きさは doc/arch-packages.md)。新しくするときは、日付と 2 つの sha256 を書きかえた base を出す (nvidia-utils の版が変わるなら、下のものも)
+  見なくてよい (取るものの一覧と大きさは doc/arch-packages.md)。パッケージは、近くて速い Arch のミラー (`PkgServer`) に先に聞いて、
+  もうなければ日付の置き場から取る (どちらから来ても、中身は sha256 で確かめる)。新しくするときは、日付と 2 つの sha256 を書きかえた base を出す (nvidia-utils の版が変わるなら、下のものも)
 - 同じ名前のものは先に書いた置き場が勝つ。sed、gawk、openssh のようなコマンドは aios のものでよいが、Arch のものが共有
   ライブラリを使うもの (curl、ncurses、zlib、xz、bzip2、zstd) まで隠すと、NVIDIA のほうが動かない。なので、それと mbedtls、
   openssl、libevent、fuse3 は x86_64 では `NAME-static` という名前にして、両方入れられるようにしてある (PKGBUILD の 1 行。c_deps と

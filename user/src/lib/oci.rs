@@ -32,7 +32,7 @@
 // (/var/cache/aipkg にチェックサムの合うものがあれば、それを使う)。root でなくてよい
 use crate::ocistore::{self, Ref};
 use crate::place;
-use crate::{dep_name, die, fetch_any, fetch_any_to, get, list, parse_conf, parse_desc, parse_pkginfo, provider, sha256_file, sha256_hex, tar_reader, write_desc, Desc, CACHE, CONF};
+use crate::{dep_name, die, fetch_any, fetch_pkg, get, list, parse_conf, parse_desc, parse_pkginfo, provider, sha256_file, sha256_hex, tar_reader, write_desc, Desc, CACHE, CONF};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -602,11 +602,7 @@ pub fn main(args: &[String]) {
         } else {
             if !ok(&mine) {
                 println!("fetch: {}", file);
-                fetch_any_to(&repos[*ri].servers, file, &mine, &mut |_, _| {}).unwrap_or_else(|e| die(format!("{}: {}", file, e)));
-                if !ok(&mine) {
-                    let _ = fs::remove_file(&mine);
-                    die(format!("{}: checksum mismatch", file));
-                }
+                fetch_pkg(&repos[*ri], file, want, &mine, &mut |_, _| {}).unwrap_or_else(|e| die(format!("{}: {}", file, e)));
             }
             mine
         };

@@ -6,9 +6,10 @@
 //   aipkg -Si pkg       リポジトリのパッケージの情報
 //   aipkg -Sc / -Scc    取ってきたファイルの置き場 (/var/cache/aipkg) の、いま入っている版のほか / ぜんぶを消す
 //   aipkg -U file...    パッケージファイルを入れる
-//   aipkg -R pkg...     外す
+//   aipkg -R pkg...     外す (-Rs で、ほかに使うもののない依存も)
 //   aipkg -Q / -Qi / -Ql [pkg]  入っているもの / 情報 / ファイル一覧
 //   aipkg -Qo FILE...          そのファイルのパッケージ (/ のない名前は PATH から)
+//   aipkg -Qe / -Qd / -Qdt     自分で入れたもの / 依存で入ったもの / そのうち、もうだれも使っていないもの
 //   aipkg -Qu [NAME...]        入っているもののうち、同期データベース (ap -Sy) に新しい版があるもの (名前 版 -> 新しい版)
 //   -S --needed で、同じ版が入っているものは飛ばす。-Qq -Qlq -Quq は名前だけ。--help で一覧
 //   知らないオプションは、なにもせずに断る (pacman と同じ)。入れはじめたら、出力の読み手がいなくなっても (ap -Syu | head)
@@ -19,7 +20,8 @@
 // 設定は /etc/aipkg.conf (pacman.conf と同じ書き方で、[repo] の Server と、[options] の NoExtract を読む)。
 // Server のところの db は aios.db (aarch64/rust/aios.db, aarch64/c/aios.db)。aipkg だけの書き方で、ほかの名前なら
 // DbFile = core.db、中身を決めておくなら DbSha256 = HEX (日付で止まった Arch の置き場を x86_64 で使う。db の中に
-// パッケージごとの sha256 があるので、db のハッシュを決めれば、入るものはぜんぶ決まる)
+// パッケージごとの sha256 があるので、db のハッシュを決めれば、入るものはぜんぶ決まる)。PkgServer は、パッケージだけを
+// 先に取りにいく近いミラー (db は取らない。中身は db の sha256 で確かめるので、なくても、ちがっても、Server へ行く)
 // パッケージはメモリにためずに /var/cache/aipkg へ書き (切れたら続きから)、そこから入れる
 /// 出力。読み手がいなくなっても panic しない (書きかえるときは SIGPIPE を無視しているので。main を見る)
 fn out(fd: i32, a: std::fmt::Arguments) {
@@ -277,6 +279,8 @@ fn vercmp(a: &str, b: &str) -> std::cmp::Ordering {
 struct Repo {
     name: String,
     servers: Vec<String>,
+    /// パッケージだけを先に取りにいくところ (PkgServer)
+    mirrors: Vec<String>,
     /// Server のところの db の名前
     db: String,
     /// db の sha256 (決めてあれば)
@@ -296,13 +300,14 @@ fn parse_conf(path: &str) -> Vec<Repo> {
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if name != "options" {
-                repos.push(Repo { name: name.to_string(), servers: vec![], db: DB_FILE.to_string(), sum: None });
+                repos.push(Repo { name: name.to_string(), servers: vec![], mirrors: vec![], db: DB_FILE.to_string(), sum: None });
             }
             continue;
         }
         if let (Some((k, v)), Some(r)) = (line.split_once('='), repos.last_mut()) {
             match k.trim() {
                 "Server" => r.servers.push(v.trim().replace("$repo", &r.name).replace("$arch", ARCH)),
+                "PkgServer" => r.mirrors.push(v.trim().replace("$repo", &r.name).replace("$arch", ARCH)),
                 "DbFile" => r.db = v.trim().to_string(),
                 "DbSha256" => r.sum = Some(v.trim().to_lowercase()),
                 _ => {}
@@ -356,13 +361,28 @@ fn fetch_to(url: &str, path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Re
     http::download_checked_later(url, Some(tls::connect), path, progress)
 }
 
-/// servers のどれかから file を path へ
-fn fetch_any_to(servers: &[String], file: &str, path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+/// リポジトリ r のパッケージ file を path へ取って、sha256 (want) を確かめる。ミラー (want のあるときだけ) が先で、
+/// ないか、中身がちがえば、つぎへ。つながらないミラーには、もう聞かない
+fn fetch_pkg(r: &Repo, file: &str, want: &str, path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+    static DEAD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
     let mut last = io::Error::other("no Server configured");
-    for s in servers {
+    let mirrors = r.mirrors.iter().filter(|_| !want.is_empty()).map(|s| (s, true));
+    for (s, mirror) in mirrors.chain(r.servers.iter().map(|s| (s, false))) {
+        if mirror && DEAD.lock().unwrap().contains(s) {
+            continue;
+        }
         match fetch_to(&format!("{}/{}", s.trim_end_matches('/'), file), path, &mut *progress) {
-            Ok(()) => return Ok(()),
-            Err(e) => last = e,
+            Ok(()) if want.is_empty() || sha256_file(path).is_ok_and(|h| h == want) => return Ok(()),
+            Ok(()) => {
+                let _ = fs::remove_file(path);
+                last = io::Error::other("checksum mismatch");
+            }
+            Err(e) => {
+                if mirror && !e.to_string().contains("HTTP 4") {
+                    DEAD.lock().unwrap().push(s.clone());
+                }
+                last = e;
+            }
         }
     }
     Err(last)
@@ -497,8 +517,9 @@ fn installed() -> BTreeMap<String, (Desc, Vec<String>)> {
 // ---- 入れる / 外す ----
 
 /// パッケージを入れる。中身は 1 回だけ読む (先頭の .PKGINFO を読んでから、ファイルを順に展開する)。
-/// ほかのパッケージのファイルとぶつかったら、ここで作ったファイルを消して止まる
-fn install(path: &str, explicit: bool) {
+/// ほかのパッケージのファイルとぶつかったら、ここで作ったファイルを消して止まる。later: このあと新しくするもの。
+/// その古い版のファイルとなら、ぶつかっても引きつぐ (新しい版にもまだあれば、それを入れるときに止まる)
+fn install(path: &str, explicit: bool, later: &[String]) {
     let _whole = Whole::new();
     let size = fs::metadata(path).map_or(0, |m| m.len());
     let read = std::cell::Cell::new(0u64);
@@ -528,6 +549,8 @@ fn install(path: &str, explicit: bool) {
     // 新しい版が置いたリンク (古い版だけのファイルを消すとき、この先はたどらない)
     let mut new_links: Vec<String> = vec![];
     let mut new_backup = vec![];
+    // 引きついだファイル (前の持ち主, ファイル)
+    let mut taken: Vec<(String, String)> = vec![];
     // .INSTALL (post_install などの関数)
     let mut script: Option<String> = None;
     let fail = |created: &[String], msg: String| -> ! {
@@ -563,7 +586,7 @@ fn install(path: &str, explicit: bool) {
                     stop_if_broken(&info, &db, &after);
                     println!(":: replacing {} with {}", replaced.join(", "), name);
                     remove_with(&replaced, false);
-                    return install(path, explicit);
+                    return install(path, explicit, later);
                 }
                 // conflicts: いっしょに入れられないもの (どちらに書いてあっても)。広げはじめる前に止める
                 if let Some((c, _)) = db.iter().find(|(o, (od, _))| **o != name && named_in(&info, "CONFLICTS", od)) {
@@ -608,8 +631,11 @@ fn install(path: &str, explicit: bool) {
             continue;
         }
         if let Some(other) = r.owners.get(rel.as_str()) {
-            let msg = format!("{}: /{} exists in {}", r.name, rel, other);
-            fail(&created, msg);
+            if !later.iter().any(|l| l == other) {
+                let msg = format!("{}: /{} exists in {}", r.name, rel, other);
+                fail(&created, msg);
+            }
+            taken.push((other.to_string(), rel.clone()));
         }
         files.push(rel.clone());
         let dest = format!("{}{}", ROOT, rel.trim_end_matches('/'));
@@ -693,6 +719,12 @@ fn install(path: &str, explicit: bool) {
     drop(ar);
     let Some(Ready { info, name, ver, old, mut meter, .. }) = ready else { die(format!("{}: no .PKGINFO in package", path)) };
     meter.finish(size);
+
+    for other in taken.iter().map(|(o, _)| o).collect::<BTreeSet<_>>() {
+        let (od, of) = &db[other];
+        let left: Vec<String> = of.iter().filter(|f| !taken.iter().any(|(o, t)| o == other && t == *f)).cloned().collect();
+        fs::write(format!("{}/files", local_dir(other, get(od, "VERSION"))), write_desc(&Desc::from([("FILES".into(), left)]))).unwrap_or_else(|e| die(e));
+    }
 
     let old_ver = old.map(|(od, _)| get(od, "VERSION").to_string());
     // 古い版にだけあったファイルを消す
@@ -858,8 +890,41 @@ fn clean_cache(all: bool) {
     println!("removed {} files ({:.1} MiB) from {}", n, size as f64 / 1048576.0, CACHE);
 }
 
-fn remove(names: &[String]) {
-    remove_with(names, true);
+fn remove(names: &[String], recursive: bool) {
+    let mut names = names.to_vec();
+    if recursive {
+        let db = installed();
+        let more = unneeded(&db, &names);
+        names.extend(more);
+        println!("Packages: {}", names.join(" "));
+    }
+    remove_with(&names, true);
+}
+
+type Local = BTreeMap<String, (Desc, Vec<String>)>;
+
+/// names を外すと、もうだれも使わない依存 (-Rs)。自分で入れたもの (REASON 0) は入らない
+fn unneeded(db: &Local, names: &[String]) -> Vec<String> {
+    let deps = |n: &String| db.get(n).map(|(d, _)| list(d, "DEPENDS").to_vec()).unwrap_or_default();
+    // 依存をたどって集めてから、ほかに使うもののあるものを、なくなるまで除く (たがいに依存していてもよいように)
+    let (mut out, mut todo): (BTreeSet<String>, Vec<String>) = (BTreeSet::new(), names.to_vec());
+    while let Some(n) = todo.pop() {
+        for dep in deps(&n) {
+            for (p, (d, _)) in db.iter().filter(|(p, (d, _))| get(d, "REASON") == "1" && satisfies(d, &dep) && !names.contains(p)) {
+                if get(d, "NAME") == p && out.insert(p.clone()) {
+                    todo.push(p.clone());
+                }
+            }
+        }
+    }
+    loop {
+        let used = |p: &String| db.iter().any(|(q, (d, _))| !names.contains(q) && !out.contains(q) && list(d, "DEPENDS").iter().any(|dep| satisfies(&db[p].0, dep)));
+        let keep: Vec<String> = out.iter().filter(|p| used(p)).cloned().collect();
+        if keep.is_empty() {
+            return out.into_iter().collect();
+        }
+        out.retain(|p| !keep.contains(p));
+    }
 }
 
 /// check_deps: ほかのパッケージが依存していれば止める (replaces で置きかえるときは見ない。
@@ -1199,7 +1264,7 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
     }
     println!("{}", line);
     fs::create_dir_all(CACHE).unwrap_or_else(|e| die(e));
-    for n in &order {
+    for (k, n) in order.iter().enumerate() {
         let (ri, d) = &sync[n];
         let file = get(d, "FILENAME");
         let want = get(d, "SHA256SUM");
@@ -1210,7 +1275,7 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
             let csize = get(d, "CSIZE").parse().unwrap_or(0);
             let mut m = meter::Meter::new(file, csize);
             let mut done = 0;
-            let r = fetch_any_to(&repos[*ri].servers, file, &path, &mut |n, total| {
+            let r = fetch_pkg(&repos[*ri], file, want, &path, &mut |n, total| {
                 m.set_total(total);
                 m.update(n);
                 done = n;
@@ -1221,10 +1286,6 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
                 let old = if e.to_string().ends_with("HTTP 404") { "\nthe database here may be older than the repository: run aipkg -Sy and try again" } else { "" };
                 die(format!("{}: {}{}", file, e, old))
             });
-            if !want.is_empty() && sha256_file(&path).ok().as_deref() != Some(want) {
-                let _ = fs::remove_file(&path);
-                die(format!("{}: checksum mismatch", file));
-            }
         }
         // replaces: 置きかえられる古いパッケージ (入っていれば) を外してから入れる (同じファイルを持っているので)
         let db = installed();
@@ -1233,11 +1294,18 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
             println!(":: replacing {} with {}", old.join(", "), n);
             remove_with(&old, false);
         }
-        install(&path, explicit.contains(n) || old.iter().any(|o| db.get(o).is_some_and(|(od, _)| get(od, "REASON") != "1")));
+        install(&path, explicit.contains(n) || old.iter().any(|o| db.get(o).is_some_and(|(od, _)| get(od, "REASON") != "1")), &order[k + 1..]);
         if fs::metadata(&path).is_ok_and(|m| m.len() > CACHE_MAX) {
             let _ = fs::remove_file(&path);
         }
     }
+}
+
+/// 新しい版を探すとき、new を、入っている old のかわりにしてよいか。old が、先に書いたリポジトリにその名前であるなら、
+/// あとのリポジトリの replaces は見ない (pacman と同じ。Arch の rust は cargo を replaces していて、aios の cargo が
+/// llvm や perl ごと入れかわっていた)
+fn may_replace(sync: &BTreeMap<String, (usize, Desc)>, new: &str, old: &str) -> bool {
+    sync.get(old).is_none_or(|(i, _)| sync[new].0 <= *i)
 }
 
 /// -Su: 新しい版のあるものを全部。名前を渡されたら、それも一緒に入れる (pacman -Syu pkg と同じ)
@@ -1254,7 +1322,7 @@ fn upgrade_all(repos: &[Repo], extra: &[String]) {
     // replaces: 入っているものを置きかえる新しいパッケージ (unix → aikernel のような名前の変更)
     let local = installed();
     for (name, (_, sd)) in &sync {
-        if !local.contains_key(name) && local.values().any(|(d, _)| named_in(sd, "REPLACES", d)) && !targets.contains(name) {
+        if !local.contains_key(name) && local.values().any(|(d, _)| named_in(sd, "REPLACES", d) && may_replace(&sync, name, get(d, "NAME"))) && !targets.contains(name) {
             targets.push(name.clone());
         }
     }
@@ -1346,9 +1414,10 @@ const USAGE: &str = "usage: ap OPERATION [--needed] [--noconfirm] [NAME...]
   -Ss [WORD]  -Si NAME   search / show a package in the repositories
   -Sc  -Scc         clean /var/cache/aipkg (old files / all)
   -U FILE...        install package files
-  -R NAME...        remove
+  -R NAME...        remove (-Rs: with the dependencies nothing else needs)
   -Q [NAME]  -Qi  -Ql    installed packages / information / files
   -Qo FILE  -Qu     which package owns a file / what can be upgraded
+  -Qe  -Qd  -Qdt    installed by name / as a dependency / and not needed any more
      q (-Qq -Ssq)   names only
   image [--conf FILE] [-o OUT] DEF.json | image pull|ls|rm NAME
 There is no question before installing (--noconfirm is accepted and changes nothing).";
@@ -1379,8 +1448,8 @@ fn parse_args(args: &[String]) -> Result<Parsed, Option<String>> {
     let allowed = match ops[..] {
         ['S'] => "yusicq",
         ['U'] => "",
-        ['R'] => "nsu",
-        ['Q'] => "iloqu",
+        ['R'] => "ns",
+        ['Q'] => "iloqudet",
         [] => return Err(Some("no operation specified".into())),
         [_] => return Err(Some(format!("unrecognized operation '-{}'", short))),
         _ => return Err(Some("only one operation may be used at a time".into())),
@@ -1481,7 +1550,7 @@ fn main() {
             sync_install(&repos, &first, &[]);
         }
         for t in &targets {
-            install(t, true);
+            install(t, true, &[]);
         }
         // 入れたもの (新しい base など) の依存の依存が、まだ足りなければ
         let missing = missing_deps();
@@ -1490,7 +1559,7 @@ fn main() {
             sync_install(&repos, &missing, &[]);
         }
     } else if flags.contains(&'R') {
-        remove(&targets);
+        remove(&targets, flags.contains(&'s'));
     } else if flags.contains(&'Q') && flags.contains(&'u') {
         // -Qu: 入っているもののうち、同期データベース (いちばん新しい ap -Sy のとき) により新しい版があるもの
         // (pacman と同じ「名前 いまの版 -> 新しい版」。なければ終わりの番号 1)
@@ -1555,6 +1624,14 @@ fn main() {
             targets.iter().map(find).collect()
         };
         for (name, (d, files)) in pick {
+            // -Qd 依存で入ったもの、-Qe 自分で入れたもの、-Qt だれも使っていないもの (-Qdt: もういらない依存)
+            let dep = get(d, "REASON") == "1";
+            if flags.contains(&'d') && !dep
+                || flags.contains(&'e') && dep
+                || flags.contains(&'t') && db.iter().any(|(q, (o, _))| q != name && list(o, "DEPENDS").iter().any(|x| satisfies(d, x)))
+            {
+                continue;
+            }
             if flags.contains(&'i') {
                 info(d, None);
             } else if flags.contains(&'l') {
@@ -1608,6 +1685,8 @@ mod tests {
         assert_eq!(ok("-Syyu --noconfirm"), ("Suy".into(), "".into(), false));
         assert_eq!(ok("-S -y a"), ("Sy".into(), "a".into(), false));
         assert_eq!(ok("-Rns a").0, "Rns");
+        assert_eq!(ok("-Qdt").0, "Qdt");
+        assert_eq!(no("-Rc a"), "unrecognized option '-c' for -R");
         assert_eq!(ok("-Scc").0, "Sc");
         assert_eq!(no("-Su --help"), "usage");
         assert_eq!(no("-Su --dry-run"), "unrecognized option '--dry-run'");
@@ -1616,6 +1695,43 @@ mod tests {
         assert_eq!(no("-S"), "no targets specified");
         assert_eq!(no("a"), "no operation specified");
         assert_eq!(no("-SR a"), "only one operation may be used at a time");
+    }
+
+    #[test]
+    fn unneeded_dependencies() {
+        let p = |name: &str, reason: &str, deps: &[&str], provides: &[&str]| {
+            let mut d = pkg(provides).1;
+            d.insert("NAME".into(), vec![name.into()]);
+            d.insert("VERSION".into(), vec!["1-1".into()]);
+            d.insert("REASON".into(), vec![reason.into()]);
+            d.insert("DEPENDS".into(), deps.iter().map(|s| s.to_string()).collect());
+            (name.to_string(), (d, vec![]))
+        };
+        // rust → llvm ⇄ lld、libz.so=1 (zlib)、perl (自分で入れた)、curl (git も使う)
+        let db: Local = [
+            p("rust", "0", &["llvm", "perl", "curl"], &[]),
+            p("llvm", "1", &["lld", "libz.so=1"], &[]),
+            p("lld", "1", &["llvm"], &[]),
+            p("zlib", "1", &[], &["libz.so=1"]),
+            p("perl", "0", &["db"], &[]),
+            p("db", "1", &[], &[]),
+            p("curl", "1", &[], &[]),
+            p("git", "0", &["curl"], &[]),
+        ]
+        .into();
+        assert_eq!(unneeded(&db, &["rust".into()]), ["lld", "llvm", "zlib"]);
+        assert_eq!(unneeded(&db, &["git".into()]), Vec::<String>::new());
+        assert_eq!(unneeded(&db, &["rust".into(), "git".into()]), ["curl", "lld", "llvm", "zlib"]);
+    }
+
+    #[test]
+    fn replaced_only_by_earlier_repositories() {
+        let mut sync: BTreeMap<String, (usize, Desc)> = BTreeMap::new();
+        for (n, i) in [("cargo", 1), ("rust", 4), ("aikernel", 0)] {
+            sync.insert(n.into(), (i, Desc::new()));
+        }
+        assert!(!may_replace(&sync, "rust", "cargo"));
+        assert!(may_replace(&sync, "aikernel", "cargo") && may_replace(&sync, "aikernel", "unix"));
     }
 
     #[test]
