@@ -4,7 +4,9 @@ if grep -qs '^ID=aios$' /etc/os-release; then
   exec aish --mcp
 fi
 if [ "$(uname -s)" != Linux ]; then
-  echo "aish-mcp.sh: aish は Linux (と aios) で動く (memfd などを使う)" >&2
+  host=${AISH_HOST:-$(sed -n 's/^AISH_HOST=//p' .env 2> /dev/null)}
+  [ -n "$host" ] && exec bin/aish-ssh.py "$host"
+  echo "aish-mcp.sh: aish は Linux (と aios) で動く。ほかでは、.env に AISH_HOST=HOST と書けば、その aios の aish に ssh でつなぐ" >&2
   exit 1
 fi
 host=$(rustc -vV | sed -n 's/^host: //p')
