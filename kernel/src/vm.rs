@@ -2041,6 +2041,14 @@ fn is_swap(e: u64) -> bool {
 /// カーネルのページ (フレームバッファ、vDSO: 数えない)。作りなおすときに残す
 const PTE_KIND: u64 = PTE_FILE | PTE_SHMEM;
 
+/// 写っているページを、別のページに入れかえている途中の PTE (コピーオンライト)。無効で、ページもスロットも持たない。
+/// 入れかえは「この印にする → みなの TLB を消す → 新しいページを置く」の順 (Linux の wp_page_copy の ptep_clear_flush、
+/// aarch64 の break-before-make)。新しいページを先に置くと、消しおわるまで、ある CPU は新しいページに書き、ほかの CPU (x86 は
+/// 同じ CPU も) は古いページを読む: スレッドのあるプロセスが fork すると、書いたものが消えた。
+/// ロックなしの道 (fast_fault) は、これを見たら待つ (門の中で置くので、すぐ終わる。待つ CPU はカーネルの中なので、TLB を
+/// 消す人 (shootdown) はそれを待たない)。大きなロックを持つ側は、mutating で門の中の人を待つか、entry で読む
+const PTE_BUSY: u64 = PTE_KIND;
+
 /// e を rss のどれに数えるか。ページもスロットもないもの、カーネルのページ、装置のメモリは数えない
 // [lockless]
 fn rss_kind(e: u64) -> Option<usize> {
@@ -3135,9 +3143,11 @@ impl PageTable {
             if !self.find(va).is_some_and(|(_, v)| v.prot & PROT_READ != 0) {
                 break;
             }
-            let Some(pa) = self.user_pa(va, false, false) else { break };
             let n = (PGSIZE - (va & (PGSIZE - 1))).min(buf.len() - done);
-            unsafe { core::ptr::copy_nonoverlapping(p2v(pa) as *const u8, buf[done..].as_mut_ptr(), n) };
+            let got = self.with_page(va, false, |pa| unsafe { core::ptr::copy_nonoverlapping(p2v(pa) as *const u8, buf[done..].as_mut_ptr(), n) });
+            if got.is_none() {
+                break;
+            }
             done += n;
             va += n;
         }
@@ -3150,11 +3160,13 @@ impl PageTable {
             if !self.find(va).is_some_and(|(_, v)| v.prot & PROT_WRITE != 0) {
                 break;
             }
-            let Some(pa) = self.user_pa(va, true, false) else { break };
             let n = (PGSIZE - (va & (PGSIZE - 1))).min(buf.len() - done);
-            unsafe {
+            let put = self.with_page(va, true, |pa| unsafe {
                 core::ptr::copy_nonoverlapping(buf[done..].as_ptr(), p2v(pa) as *mut u8, n);
                 sync_icache(p2v(pa), n);
+            });
+            if put.is_none() {
+                break;
             }
             done += n;
             va += n;
@@ -3749,8 +3761,11 @@ impl PageTable {
                 if prot & PROT_EXEC != 0 {
                     sync_icache(page as usize, PGSIZE);
                 }
-                self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false));
+                // 先に外して TLB を消してから、新しいページを (PTE_BUSY)
+                unsafe { *pte = PTE_BUSY };
                 flush_changed(self.root_pa(), page_va, e);
+                self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false));
+                pte_new();
                 self.quiesce();
                 kalloc::put(old);
                 return Ok(());
@@ -3768,18 +3783,46 @@ impl PageTable {
 
     // ---- カーネルからユーザー空間へ ----
 
+    /// va の PTE (なければ 0)。大きなロックを持っていて mutating や hold ではないところで: ほかのスレッドが、ロックなしの道で
+    /// ページを入れかえている途中 (PTE_BUSY) なら、終わるのを待つ
+    fn entry(&self, va: usize) -> u64 {
+        let Some(p) = self.walk(va, false) else { return 0 };
+        loop {
+            let e = unsafe { core::ptr::read_volatile(p) };
+            if e != PTE_BUSY {
+                return e;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// va のページ (なければ作る。write なら書けるように) の物理アドレスで f を。門の中で呼ぶので、そのあいだにほかの
+    /// スレッドがロックなしの道でページを入れかえたり外したりしても、ページは手放されない (手放す側が quiesce で待つ)
+    fn with_page(&mut self, va: usize, write: bool, f: impl FnOnce(usize)) -> Option<()> {
+        loop {
+            {
+                let _r = self.reading();
+                let e = self.walk(va, false).map_or(0, |p| unsafe { core::ptr::read_volatile(p) });
+                if e & PTE_VALID != 0 && e & PTE_USER != 0 && e & PTE_DEVICE == 0 && (!write || writable(e)) {
+                    f((e & PTE_ADDR) as usize + (va & (PGSIZE - 1)));
+                    return Some(());
+                }
+            }
+            self.user_pa(va, write, false)?;
+        }
+    }
+
     /// ユーザーの va の物理アドレス。まだページがなければ作る (write なら書けるように)
     fn user_pa(&mut self, va: usize, write: bool, force: bool) -> Option<usize> {
         let ready = |e: u64| e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e) || (force && sharers(page_of(e)) == 1));
-        let e = self.walk(va, false).map(|p| unsafe { *p }).unwrap_or(0);
-        if !ready(e) {
+        if !ready(self.entry(va)) {
             if force {
                 self.fault_page(va, true, true).ok()?;
             } else {
                 self.fault(va, write, false).ok()?;
             }
         }
-        let e = unsafe { *self.walk(va, false)? };
+        let e = self.entry(va);
         // 装置のメモリは、カーネルの中の RAM の写しにはない (EFAULT に)
         if e & PTE_VALID == 0 || e & PTE_DEVICE != 0 {
             return None;
@@ -3893,9 +3936,12 @@ impl PageTable {
     fn each_chunk(&mut self, mut va: usize, len: usize, write: bool, force: bool, mut f: impl FnMut(usize, usize, usize)) -> Option<()> {
         let mut done = 0;
         while done < len {
-            let pa = self.user_pa(va, write, force)?;
             let n = (PGSIZE - (va & (PGSIZE - 1))).min(len - done);
-            f(pa, done, n);
+            if force {
+                f(self.user_pa(va, write, force)?, done, n);
+            } else {
+                self.with_page(va, write, |pa| f(pa, done, n))?;
+            }
             done += n;
             va += n;
         }
@@ -3906,14 +3952,17 @@ impl PageTable {
     pub fn copy_in_str(&mut self, mut va: usize, max: usize) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         loop {
-            let pa = self.user_pa(va, false, false)?;
             let n = PGSIZE - (va & (PGSIZE - 1));
-            let page = unsafe { core::slice::from_raw_parts(p2v(pa) as *const u8, n) };
-            if let Some(i) = page.iter().position(|&c| c == 0) {
-                out.extend_from_slice(&page[..i]);
+            let mut end = false;
+            self.with_page(va, false, |pa| {
+                let page = unsafe { core::slice::from_raw_parts(p2v(pa) as *const u8, n) };
+                let nul = page.iter().position(|&c| c == 0);
+                end = nul.is_some();
+                out.extend_from_slice(&page[..nul.unwrap_or(n)]);
+            })?;
+            if end {
                 return (out.len() <= max).then_some(out);
             }
-            out.extend_from_slice(page);
             if out.len() > max {
                 return None;
             }
@@ -4042,7 +4091,11 @@ impl PageTable {
         // まだテーブルのないところ (mmap はいつも先へ写すので、2 MiB ごとに) も、ここで作る
         let Some(pte) = self.walk_fast(page_va) else { return (false, None) };
         let slot = unsafe { AtomicU64::from_ptr(pte) };
-        let e = slot.load(Ordering::Acquire);
+        let mut e = slot.load(Ordering::Acquire);
+        while e == PTE_BUSY {
+            core::hint::spin_loop();
+            e = slot.load(Ordering::Acquire);
+        }
         if is_swap(e) {
             return (false, None);
         }
@@ -4092,7 +4145,11 @@ impl PageTable {
             // 読む: アクセスフラグが落ちているだけ
             (remake_pte(e, prot, false), None, None)
         };
-        if slot.compare_exchange(e, new, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // TLB に入っているかもしれない (flush_changed)
+        let seen = e & PTE_VALID != 0 && e & PTE_AF != 0;
+        // ほかのページに入れかえるなら、外して TLB を消してから (PTE_BUSY)
+        let swap = seen && put.is_some();
+        if slot.compare_exchange(e, if swap { PTE_BUSY } else { new }, Ordering::AcqRel, Ordering::Acquire).is_err() {
             // ほかの CPU (同じ表のスレッド) が先に変えた。もらったページは返して、やりなおし
             if let Some(page) = fresh {
                 // ページキャッシュのページなら参照を返すだけ (新しいページはこれで 0 になって空く)
@@ -4106,10 +4163,14 @@ impl PageTable {
         if around_file {
             self.map_around_fast(start, v, page_va, pte);
         }
-        if e & PTE_VALID == 0 || e & PTE_AF == 0 {
-            pte_new();
-        } else {
+        if seen {
             flush_va_unlocked(self.root_pa(), page_va);
+        }
+        if swap {
+            slot.store(new, Ordering::Release);
+        }
+        if swap || !seen {
+            pte_new();
         }
         (true, put)
     }
@@ -4596,7 +4657,7 @@ impl PageTable {
                 _ => false,
             };
             while va < vend {
-                let e = self.walk(va, false).map(|p| unsafe { *p }).unwrap_or(0);
+                let e = self.entry(va);
                 let have = all
                     || match &v.back {
                         Backing::Pages { .. } => false,
@@ -4734,7 +4795,7 @@ impl PageTable {
             let none = v.prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
             while va < vend {
                 let ok = !none && {
-                    let e = self.walk(va, false).map(|p| unsafe { *p }).unwrap_or(0);
+                    let e = self.entry(va);
                     (e & PTE_VALID != 0 && e & PTE_USER != 0 && (!write || writable(e))) || self.fault(va, write, exec).is_ok()
                 };
                 if !ok {
