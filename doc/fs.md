@@ -427,8 +427,7 @@ vfs.rs。Linux の fs/proc_namespace.c (show_mountinfo) と fs/stat.c と同じ�
   写して、新しい番号で同じところの下へ
 - statx はいつも STATX_MNT_ID と stx_mnt_id (STATX_MNT_ID_UNIQUE を頼めば 2^31 + 番号)、マウントの根なら STATX_ATTR_MOUNT_ROOT。
   fdinfo の mnt_id もマウントの番号 (開いたときのパスで)
-- 大きなロックなしの stat の表 (statc) にも dev とマウントを持つ。bind で同じファイルシステムがいくつにも見えているときは、
-  statx はふつうの道へ
+- 大きなロックなしの stat の表 (statc) も、dev と、着いたところのマウントを持つ (doc/perf.md の「namespace と seccomp の中」)
 
 test/mountinfo.c (75 行: 行の形、親、st_dev、statx と fdinfo の番号、namespace の中の tmpfs・bind・ro・umount・空白の名前、
 ほかのプロセスの mountinfo) は Linux 7.4-rc1 と同じ (`test/ldiff.sh mountinfo @home /tmp`。番号はじかに出さず、そろい方を出す)。
@@ -500,4 +499,7 @@ tmpfs::Options。mount(2) の data も fsconfig と同じに読み (mode、uid�
 ものは EINVAL)、根の mode と持ち主にし、Linux の shmem_show_options と同じ文字 (",size=1024k,mode=755") を mountinfo の終わりの
 欄と /proc/mounts と statmount に出す。/proc/mounts の印も Linux の show_vfsmnt の形 (rw,nosuid,...,relatime とオプション)。
 MS_RDONLY の新しい tmpfs はファイルシステムも読むだけ (SB_RDONLY)、MS_REMOUNT は MS_BIND がなければファイルシステムも
-(do_remount)。remount するマウントもパスで決める。ちがい: size と nr_inodes の上限は見ない (どの tmpfs も RAM の半分まで)。
+(do_remount)。ファイルシステムを変えられるのは、それを作ったユーザーの namespace の CAP_SYS_ADMIN だけ (vfs::may_change_sb。
+Linux の s_user_ns。部屋の中の root が外の ext4 を読むだけにすると、外のみなが書けなくなる)。no_new_privs で作ったマウントの
+namespace からは、そこで作った tmpfs も。remount はマウントの印 (noexec、nosuid、nodev、atime) もわたされたものに置きかえ、atime の
+しかたを言わなければそれだけ前のまま (path_mount)。remount するマウントもパスで決める。ちがい: size と nr_inodes の上限は見ない (どの tmpfs も RAM の半分まで)。

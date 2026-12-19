@@ -69,6 +69,8 @@ pub struct Insn {
 pub struct State {
     pub strict: bool,
     pub filters: Vec<Rc<Filter>>,
+    /// 引数によらず、どのフィルタもいつも許す番号 (Linux の action_cache の allow_native)
+    allow: crate::security::SeccompAllow,
 }
 
 /// フィルタ 1 つ (Linux の seccomp_filter): プログラムと、NEW_LISTENER でかけたなら user notification の受け口
@@ -465,17 +467,32 @@ fn validate(p: &[Insn]) -> Result<(), i64> {
 
 /// プログラムを動かして答え (SECCOMP_RET_*) を出す
 fn run(p: &[Insn], data: &[u8; DATA_LEN as usize]) -> u32 {
+    eval(p, |k| Some(u32::from_le_bytes([data[k as usize], data[k as usize + 1], data[k as usize + 2], data[k as usize + 3]]))).unwrap_or(RET_KILL_THREAD)
+}
+
+/// システムコール nr を、引数と呼んだ場所によらずいつも許すか (Linux の seccomp_is_const_allow: 番号と arch だけを見て
+/// ALLOW に着くなら。ほかを読んだら、わからないので false)
+fn const_allow(p: &[Insn], nr: u32) -> bool {
+    let r = eval(p, |k| match k {
+        0 => Some(nr),
+        4 => Some(AUDIT_ARCH),
+        _ => None,
+    });
+    r.is_some_and(|r| r & RET_ACTION_FULL == RET_ALLOW)
+}
+
+/// プログラムを動かす。word は seccomp_data の k バイトめの語 (None なら、そこでやめて None)
+fn eval(p: &[Insn], word: impl Fn(u32) -> Option<u32>) -> Option<u32> {
     let (mut a, mut x): (u32, u32) = (0, 0);
     let mut m = [0u32; 16];
     let mut pc = 0usize;
-    let word = |k: u32| u32::from_le_bytes([data[k as usize], data[k as usize + 1], data[k as usize + 2], data[k as usize + 3]]);
     while pc < p.len() {
         let n = p[pc];
         pc += 1;
         match n.code & 0x07 {
             LD => {
                 a = match n.code & 0xe0 {
-                    ABS => word(n.k),
+                    ABS => word(n.k)?,
                     LEN => DATA_LEN,
                     MEM => m[n.k as usize],
                     _ => n.k,
@@ -520,7 +537,7 @@ fn run(p: &[Insn], data: &[u8; DATA_LEN as usize]) -> u32 {
                 };
                 pc += if t { n.jt } else { n.jf } as usize;
             }
-            RET => return if n.code & A != 0 { a } else { n.k },
+            RET => return Some(if n.code & A != 0 { a } else { n.k }),
             _ => {
                 if n.code & 0x80 != 0 {
                     a = x;
@@ -530,12 +547,23 @@ fn run(p: &[Insn], data: &[u8; DATA_LEN as usize]) -> u32 {
             }
         }
     }
-    RET_KILL_THREAD
+    None
 }
 
-/// strict: read 63、write 64、exit 93、rt_sigreturn 139 だけ
+/// strict: read、write、exit、rt_sigreturn だけ
 fn strict_allows(nr: u64) -> bool {
-    matches!(nr, 63 | 64 | 93 | 139)
+    use crate::syscall::nr;
+    matches!(nr, nr::READ | nr::WRITE | nr::EXIT | nr::RT_SIGRETURN)
+}
+
+/// 重ねた State の allow: 前のもの (None なら、まだなにもかかっていない) のうち、足したもの (strict か prog) も許す番号
+fn allow_with(old: Option<&State>, strict: bool, prog: Option<&Filter>) -> crate::security::SeccompAllow {
+    core::array::from_fn(|w| {
+        (0..64).filter(|b| old.is_none_or(|s| s.allow[w] >> b & 1 != 0)).map(|b| (b, (w * 64 + b) as u64)).fold(0, |m, (b, nr)| {
+            let ok = (!strict || strict_allows(nr)) && prog.is_none_or(|f| const_allow(&f.prog, nr as u32));
+            m | (ok as u64) << b
+        })
+    })
 }
 
 // ---- システムコールのたびに ----
@@ -549,8 +577,8 @@ pub enum Verdict {
     Errno(i64),
     /// SIGSYS を送る (付帯情報の errno)
     Trap(u16),
-    /// SIGSYS で終わる
-    Kill,
+    /// このシグナルで終わる (フィルタなら SIGSYS、strict なら SIGKILL: Linux の __secure_computing_strict)
+    Kill(i32),
     /// PTRACE_O_TRACESECCOMP の tracer に知らせる (PTRACE_EVENT_SECCOMP、値は GETEVENTMSG に)
     Trace(u16),
 }
@@ -558,7 +586,7 @@ pub enum Verdict {
 /// システムコール nr (引数 args、呼んだ場所 pc) をしてよいか
 pub fn check(s: &State, nr: u64, args: &[u64; 6], pc: u64) -> Verdict {
     if s.strict && !strict_allows(nr) {
-        return Verdict::Kill;
+        return Verdict::Kill(crate::signal::SIGKILL);
     }
     if s.filters.is_empty() {
         return Verdict::Allow;
@@ -595,7 +623,7 @@ pub fn check(s: &State, nr: u64, args: &[u64; 6], pc: u64) -> Verdict {
         },
         RET_TRACE => Verdict::Trace(data),
         // KILL_THREAD、KILL_PROCESS、知らない答え (Linux は KILL_PROCESS とみなす)
-        _ => Verdict::Kill,
+        _ => Verdict::Kill(crate::signal::SIGSYS),
     }
 }
 
@@ -630,6 +658,7 @@ fn read_prog(addr: usize) -> Result<Vec<Insn>, i64> {
 
 /// 今のもの (なければ空) に足した新しい State
 fn add(old: Option<&State>, strict: bool, prog: Option<Rc<Filter>>) -> Result<Seccomp, i64> {
+    let allow = allow_with(old, strict, prog.as_deref());
     let (s0, mut f) = match old {
         Some(s) => (s.strict, s.filters.clone()),
         None => (false, Vec::new()),
@@ -640,7 +669,7 @@ fn add(old: Option<&State>, strict: bool, prog: Option<Rc<Filter>>) -> Result<Se
         }
         f.push(p);
     }
-    Ok(Rc::new(State { strict: s0 || strict, filters: f }))
+    Ok(Rc::new(State { strict: s0 || strict, filters: f, allow }))
 }
 
 /// 自分 (TSYNC ならスレッドグループのみな) にかける。listener なら、その fd (close-on-exec) を返す
@@ -763,7 +792,7 @@ impl crate::security::Seccomp for Ops {
             Verdict::Allow => Permit::Allow,
             Verdict::Errno(e) => Permit::Errno(e),
             Verdict::Trap(errno) => Permit::Trap(errno),
-            Verdict::Kill => Permit::Kill,
+            Verdict::Kill(sig) => Permit::Kill(sig),
             Verdict::Trace(data) => Permit::Trace(data),
             Verdict::Notify(f, data) => match notify(&f, data) {
                 Notified::Continue => Permit::Allow,
@@ -773,6 +802,9 @@ impl crate::security::Seccomp for Ops {
         }
     }
 
+    fn allow(&self, s: &crate::security::Blob) -> crate::security::SeccompAllow {
+        s.downcast_ref::<State>().expect("seccomp: state").allow
+    }
     fn release(&self, c: &Cred) {
         released(c);
     }

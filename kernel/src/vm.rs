@@ -1172,6 +1172,10 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
     if of.hsm || of.locked || held(&crate::file::OPEN_WATCHED) || held(&crate::file::LEASES) {
         return None;
     }
+    // 実行できるように写すなら、noexec のマウントのものか (EPERM) はふつうの道で
+    if prot & PROT_EXEC as u64 != 0 && crate::vfs::NOEXEC_SEEN.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     // 写すと atime を変えるかもしれなければ、ふつうの道 (file_accessed) へ
     if !crate::vfs::atime_fresh(ino, of.flags) {
         return None;

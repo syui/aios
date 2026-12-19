@@ -152,6 +152,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
     }
     let fs = Rc::new_cyclic(|me| PtsFs { me: me.clone(), fs: new_fs_id(), opts: o, root: Cell::new(Attr::new(0o755, 0, 0)), ptmx: Cell::new(Attr::new(ptmxmode, c.fsuid, c.fsgid)), ptys: RefCell::new(Vec::new()) });
     set_fs_opts(fs.fs, show);
+    set_fs_owner(fs.fs);
     let w: Weak<PtsFs> = Rc::downgrade(&fs);
     tty::add_group(w);
     Ok(Rc::new(PtsInode { fs, node: Node::Root }))

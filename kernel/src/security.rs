@@ -467,8 +467,8 @@ pub enum Permit {
     Errno(i64),
     /// SIGSYS を送る (SECCOMP_RET_TRAP。値は si_errno)
     Trap(u16),
-    /// プロセスを止める (SECCOMP_RET_KILL_*)
-    Kill,
+    /// プロセスをこのシグナルで止める (SECCOMP_RET_KILL_* と strict)
+    Kill(i32),
     /// tracer に知らせる (SECCOMP_RET_TRACE。値は PTRACE_GETEVENTMSG に)
     Trace(u16),
     /// listener の答えの値で返す (システムコールはしない)
@@ -477,12 +477,19 @@ pub enum Permit {
     Interrupted { always: bool },
 }
 
+/// seccomp のフィルタが、引数によらずいつも許すシステムコールの番号 (1 つに 1 ビット。512 番より先は、いつもフィルタを通す)
+pub type SeccompAllow = [u64; 8];
+
 /// seccomp (Linux の CONFIG_SECCOMP)。既定は入れずに作った Linux と同じ
 pub trait Seccomp {
     /// s (Cred の seccomp) のフィルタで nr を見る (pc はシステムコールの場所)。user notification なら答えを待つ
     /// (眠る: s は呼ぶほうが写して持つ。ほかのスレッドの TSYNC で Cred の seccomp が入れかわっても消えないように)
     fn permit(&self, _s: &Blob, _nr: u64, _a: &[u64; 6], _pc: u64) -> Permit {
         Permit::Allow
+    }
+    /// s がいつも許す番号 (大きなロックの外で見るために、Proc が写しを持つ: Proc::sync_cred_work)
+    fn allow(&self, _s: &Blob) -> SeccompAllow {
+        [0; 8]
     }
     /// スレッドの Proc を片づける (listener を起こす: 使う人がいなくなれば POLLHUP)
     fn release(&self, _c: &Cred) {}
@@ -526,6 +533,11 @@ pub fn register_seccomp(s: &'static dyn Seccomp) {
 #[inline]
 pub fn seccomp_permit_syscall(s: &Blob, nr: u64, a: &[u64; 6], pc: u64) -> Permit {
     SECCOMP.val().permit(s, nr, a, pc)
+}
+
+/// s がいつも許す番号
+pub fn seccomp_allow(s: &Blob) -> SeccompAllow {
+    SECCOMP.val().allow(s)
 }
 
 /// seccomp_filter_release: スレッドの Proc を片づける

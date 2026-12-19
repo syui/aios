@@ -179,7 +179,7 @@ impl FsCtx {
         if self.phase.get() != Phase::Reconf {
             return Err(-EBUSY);
         }
-        if !crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN) {
+        if !self.root.borrow().as_ref().is_some_and(|r| vfs::may_change_sb(r.id().0)) {
             self.phase.set(Phase::Failed);
             return Err(-EPERM);
         }

@@ -182,6 +182,37 @@ F_GETFD・F_SETFD・F_GETFL、getcwd (chroot の中はふつうの道)、readlin
 ければ見るだけ (止まっているグループの数 STOPPED_GROUPS が 0 なら探さない)。1 つの CPU で getpgid 1.0 µs、close(-1)
 1.1、lseek 1.1、fstat 2.3 (Linux 7.3 は 1.6、1.6、1.7、2.4)。
 
+### namespace と seccomp の中 (aibox の部屋)
+
+部屋の中でも同じ道で答える。まちがえないために:
+
+- **seccomp**: フィルタをかけたとき、引数を見ずにいつも許すシステムコールの番号を調べておく (seccomp::const_allow: 番号と arch
+  だけを知っているものとして BPF を動かす。Linux の seccomp_cache_prepare と同じ)。その印 (Proc::seccomp_allow) のある番号は
+  フィルタを動かさない。引数で決めるもの、断るもの、記録するものは、ふつうの道で毎回聞く
+- **ユーザーの namespace**: 番号の写し (ns::Maps) は 1 度だけ書ける Once なので、ロックなしで読む。getuid などと stat の持ち主は
+  中の番号に読みかえて返す
+- **PID の namespace**: getpid と gettid は中の番号 (Proc::vpid)。getppid、getpgid、getsid はふつうの道へ
+- **マウントの namespace**: 下の statc の表は、パスに namespace の番号を足したものが鍵 (vfs::mnt_tag: 部屋の /etc と外の /etc は
+  べつのもの)。マウント先か (vfs::is_mount_at) は、namespace ごとの写し (vfs::View: seqlock、64 こまで。多ければふつうの道) を見る
+- **読むだけのマウント**: 表の答えは、着いたところのマウント (vfs::mount_word: 番号、書けないか、その根か) も持つ。作る・消す・
+  書く open はそれを見て、ext4 のロックの中で全体の版が引く前と同じかをもう一度見る (fastdir::still)。マウントの表を変える人は、
+  写しと版を変えてから ext4 のロックをひとりで 1 度取るので (vfs::mounts_changed)、「読むだけにした」が戻ったあとに書くものはない
+- chroot、landlock、AppArmor のプロファイル、ptrace はふつうの道のまま
+
+test/nsbench.c は部屋の外と中の速さをくらべる。M1 の Mac の VM で 4 つのプロセスが同時に呼ぶとき (1 回の ns。外は前と同じ):
+
+| | 外 | 部屋 (前) | 部屋 |
+|---|---|---|---|
+| getpid | 64 | 1083 | 64 |
+| futex wake | 66 | 1008 | 63 |
+| stat | 387 | 2563 | 301 |
+| open + close | 1906 | 7879 | 1790 |
+| read 4 KiB | 682 | 4145 | 695 |
+| mmap + munmap | 283 | 2896 | 283 |
+| create + unlink | 9035 | 22952 | 9081 |
+
+test/nsfast.c は、namespace と seccomp の中で速い道がまちがった答えを出さないか (root でない人で、ext4 の上で)。
+
 ## ファイル
 
 ### stat (statc の表)
@@ -207,9 +238,8 @@ Linux は RCU-walk で、ロックを取らずにパスをたどる。aios は�
 - 開いているディレクトリからのもの (fstatat と openat の dirfd) は、その OpenFile のパスがいまも表でそのディレクトリを
   さすときだけ、パスをつないで引く (statc::dir_base)。/ や . で終わるパスは、Linux の LOOKUP_DIRECTORY と同じく、た
   どったディレクトリの答えだけを返す (statc::Tail)。マウント先は、かぶせたものの根 (vfs::is_mount_at の表)
-- ふつうの道へ: ext4 でないファイル (「ない」はどのファイルシステムでも)、はじめのマウントの namespace でないもの、
-  chroot の中、ユーザーの namespace の中、/dev と /proc、..、リンクをたどるもの、呼んだ人が通れないディレクトリの下、
-  `fail` の決まり
+- ふつうの道へ: ext4 でないファイル (「ない」はどのファイルシステムでも)、chroot の中、/dev と /proc、..、リンクをたどる
+  もの、呼んだ人が通れないディレクトリの下、`fail` の決まり
 
 test/statc.c (変える人と見る人を別の CPU にして、古い答えが出ないか。stat と statx で)、test/pathcache.c、
 test/openfast.c、test/openrace.c (ほかのファイルの大きさを答えないか)。どれも Linux でも通る。
@@ -282,10 +312,10 @@ vfs::name_changed で知らせ、statc に書くふつうの道は、statc の�
 - 索引つき (htree) のディレクトリも、入る葉にすき間があれば葉を 1 つ書きかえるだけ (dx_new_slot。分けるのはふつうの
   道)。消すのも見つけた葉から (dx_entry_at)
 - いっしょに持って消すのは、リンクが 1 つで中身のブロックのないものだけ。ほかは ext4 のロックをひとりで持ちなおして消す
-- ふつうの道へ: 作る・消すのできごとを待つ inotify の見張りがいまある、砂場 (landlock)、はじめの namespace に読むだけ
-  の ext4 のマウントがある、.. のあるパスや /dev と /proc、開いたディレクトリからのもの、O_CREAT だけでもうあるもの、
-  ないものを消す、ディレクトリ、開いているもの。見張りと読むだけのマウントは、印を立ててから ext4 のロックを取りなお
-  し、いま書きかえているものが終わるのを待つ
+- ふつうの道へ: 作る・消すのできごとを待つ inotify の見張りがいまある、砂場 (landlock)、読むだけのマウント、.. のある
+  パスや /dev と /proc、開いたディレクトリからのもの、O_CREAT だけでもうあるもの、ないものを消す、ディレクトリ、開いて
+  いるもの。見張りとマウントの表を変える人は、印 (版) を立ててから ext4 のロックを取りなおし、いま書きかえているものが
+  終わるのを待つ
 
 ふつうの道も: ディレクトリのブロックと extent の葉のチェックサム (crc32c) は「まだ」の印 (Cache の lazy_csum) をつけ、
 ジャーナルやディスクへ写す直前に 1 回だけ計算する (写すところごとなので、眠ってほかが書きかえてもずれない)。unlinkat

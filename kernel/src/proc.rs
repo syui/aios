@@ -771,6 +771,9 @@ pub struct Proc {
     /// 書くことがある (TSYNC) ので、大きなロックなしの道 (syscall::fast、file::fast_open、fastdir) は cred を読まずにこれを
     /// 見る (Linux の TIF_SECCOMP と同じく atomic に立てる)。cred のそれを書いたら sync_cred_work で
     pub cred_work: core::sync::atomic::AtomicU8,
+    /// CRED_SECCOMP のとき: フィルタが引数によらずいつも許すシステムコールの番号 (seccomp_allows。cred_work と同じく、cred を
+    /// 読まずに。Linux の action_cache の allow_native)
+    seccomp_allow: [core::sync::atomic::AtomicU64; 8],
     /// プログラムの名前 (/proc/PID/stat や ps に出る。最大 15 バイト)
     pub comm: [u8; 16],
     /// 投機的なストアの追いこし (SSB) の印 (prctl の PR_SET_SPECULATION_CTRL: cpuvuln::SSB_*)。fork で受けつぐ
@@ -1029,6 +1032,7 @@ impl Proc {
         autoreap: false,
         cred: crate::cred::Cred::ROOT,
         cred_work: core::sync::atomic::AtomicU8::new(0),
+        seccomp_allow: [const { core::sync::atomic::AtomicU64::new(0) }; 8],
         comm: [0; 16],
         spec_ssb: 0,
         trace_mark: 0,
@@ -1208,6 +1212,12 @@ impl Proc {
     /// 同じスレッドグループの他の Proc (リーダーも)
     /// cred の seccomp と sandbox を書いたあと (大きなロックの中で): cred_work をそれに合わせる
     pub fn sync_cred_work(&self) {
+        // 表は印より先に (印を見た人は、新しい表を見る)
+        if let Some(s) = &self.cred.seccomp {
+            for (a, v) in self.seccomp_allow.iter().zip(crate::security::seccomp_allow(s)) {
+                a.store(v, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let w = if self.cred.seccomp.is_some() { CRED_SECCOMP } else { 0 } | if self.cred.sandbox.is_some() { CRED_SANDBOX } else { 0 } | if self.ptracer != 0 { CRED_PTRACE } else { 0 };
         self.cred_work.store(w, core::sync::atomic::Ordering::Release);
     }
@@ -1217,6 +1227,14 @@ impl Proc {
     // [lockless]
     pub fn has_cred_work(&self, bit: u8) -> bool {
         self.cred_work.load(core::sync::atomic::Ordering::Acquire) & bit != 0
+    }
+
+    /// システムコール nr (呼んだままの番号) は、seccomp のフィルタを動かさなくても通るか: フィルタがないか、引数によらず
+    /// いつも許すもの (大きなロックなしの道からも)
+    #[inline]
+    // [lockless]
+    pub fn seccomp_allows(&self, nr: u64) -> bool {
+        !self.has_cred_work(CRED_SECCOMP) || self.seccomp_allow.get(nr as usize / 64).is_some_and(|w| w.load(core::sync::atomic::Ordering::Relaxed) >> (nr % 64) & 1 != 0)
     }
 
     pub fn siblings(&self) -> impl Iterator<Item = &'static mut Proc> {

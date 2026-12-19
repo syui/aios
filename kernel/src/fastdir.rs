@@ -12,9 +12,12 @@
 //   - 名前が変わったことは、ふつうの道と同じく vfs::name_changed で、書きかえたあとに知らせる (パスの覚えの版、getdents の
 //     版、statc の版の順)。statc の表に書くふつうの道は、statc の版を読んでから、パスの覚えがいまも正しいかを確かめる
 //     (vfs::fast_stat_trail) ので、引いたあとにここで変えたものは、確かめで落ちるか、読んだ版が古いかのどちらか
+//   - 読むだけのマウントか (EROFS) は、statc の答えのマウントの語 (vfs::mount_word) で (わからないものも、ふつうの道へ)。
+//     引いたあとでマウントの表が変わったかは、ext4 のロックの中で全体の版をくらべる (still): 表を変えるほうは、版を進めて
+//     から ext4 のロックを取って、ここの書きかえが終わるのを待つ (vfs::mounts_changed)
 //   - fd は、大きなロックなしの open (file::fast_open) と同じく、表ごとのスピンロックの中で、いちばん小さい空いたところに
 // ふつうの道へ行くもの (答えはふつうの道が出す: しくじりのわけも /proc/ai/why に): 作るもの・消すもののできごとを待つ
-// inotify の見張りがいまある (inotify::count の数)、砂場 (landlock)、読むだけのマウントがある、fail の決まりがある、fd の表を
+// inotify の見張りがいまある (inotify::count の数)、砂場 (landlock)、読むだけのマウントの中、fail の決まりがある、fd の表を
 // ほかと分けている、ext4 でない、パスが statc の表で引けない (.. のあるもの、/dev や /proc、開いたディレクトリからのもの)、
 // 名前がもうある (O_CREAT だけなら開く)、ないものを消す、ディレクトリ、索引 (htree) のあるディレクトリ、いま使われている
 // もの (開いている、パスの覚えにある、棚にある)、読むブロックがキャッシュにない、そろそろ書き出すころ
@@ -107,12 +110,21 @@ fn usable_any(me: &Proc) -> Option<&'static dyn FastFs> {
     root_fs()
 }
 
-/// 作る・消すのできごとを待つ見張りも、読むだけのマウントも、こわすかもしれないリースや delegation もない
-/// (ext4 のロックの中でもう一度見る: inotify::add_watch と vfs::mount_ro は、印を立ててから ext4 のロックを取って、
-/// いま書きかえているものが終わるのを待つ)
+/// 作る・消すのできごとを待つ見張りも、こわすかもしれないリースや delegation もない (ext4 のロックの中でもう一度見る:
+/// inotify::add_watch は、印を立ててから ext4 のロックを取って、いま書きかえているものが終わるのを待つ)
 // [lockless]
 fn watch_free() -> bool {
-    crate::vfs::notify::NAME_WATCHED.load(Relaxed) == 0 && file::OPEN_WATCHED.load(Relaxed) == 0 && !crate::vfs::RO_MOUNTED.load(Relaxed) && file::LEASES.load(Relaxed) == 0
+    crate::vfs::notify::NAME_WATCHED.load(Relaxed) == 0 && file::OPEN_WATCHED.load(Relaxed) == 0 && file::LEASES.load(Relaxed) == 0
+}
+
+/// マウントの語 mnt のところに書いてよいか (わからなければ false)
+fn writable(mnt: u64) -> bool {
+    mnt != 0 && mnt & crate::vfs::WORD_RO == 0
+}
+
+/// 書きかえる前に、ext4 のロックの中で: 見張りがなく、マウントの表が、statc で引く前に読んだ全体の版 epoch のときのまま
+fn still(epoch: u64) -> bool {
+    watch_free() && crate::statc::epoch() == epoch
 }
 
 /// ユーザーのパスを buf に写して、(親のディレクトリの部分の長さ, 最後の名前) に分ける (/name の親は /、name の親は
@@ -169,16 +181,21 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
         return None;
     };
     let mut norm = [0u8; crate::statc::PATH];
-    let Some((dir, klen)) = crate::statc::dir_lookup(me, dirfd, &buf[..dlen], &mut norm) else {
+    let epoch = crate::statc::epoch();
+    let Some((dir, klen, mnt)) = crate::statc::dir_lookup(me, dirfd, &buf[..dlen], &mut norm) else {
         note(3);
         return None;
     };
+    if !writable(mnt) {
+        note(2);
+        return None;
+    }
     let mode = mode as u32 & 0o7777 & !t.umask;
     // 作る前の (親, 名前) の箱の版 (作ったあとに statc::learn_new で、新しい名前を表に書くかどうか)
     let before = crate::statc::box_ver(crate::statc::name_box((fs.fs_id(), dir), crate::vfs::name_hash(name)));
     let ino = {
         let _e = crate::smp::fs_lock_shared();
-        if !watch_free() { None } else { fs.fast_create(dir as u32, name, mode, &me.cred) }
+        if !still(epoch) { None } else { fs.fast_create(dir as u32, name, mode, &me.cred) }
     };
     let Some((ino, st, ver)) = ino else {
         note(4);
@@ -187,7 +204,7 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     // 書きかえたあとに (ext4 のロックの外でよい: 版を進めるのは、書きかえたあとならいつでも)
     crate::vfs::name_changed((fs.fs_id(), dir), name);
     // 作ったばかりのファイルの stat も、ロックなしで答えられるように (Linux の d_instantiate)
-    crate::statc::learn_new(&norm[..klen], name, (fs.fs_id(), dir), before, ino.id(), st, ver);
+    crate::statc::learn_new(me, &norm[..klen], name, (fs.fs_id(), dir), before, ino.id(), st, ver);
     // 開いたファイル (ふつうの道の open_found と同じ: パスは先頭 / なしの畳んだもの)
     let key = core::str::from_utf8(&norm[..klen]).unwrap_or("");
     let full = if key.is_empty() { alloc::string::String::from(name) } else { alloc::format!("{}/{}", key, name) };
@@ -202,8 +219,10 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
 /// の中で、名前がいまも ino をさして呼んだ人が読めれば (書く口なら書けて、動かしているプログラムでもなければ:
 /// ExtFs::fast_open)、ふつうの道の open_found と同じ OpenFile (パスは key。読むだけの口なら、閉じたら棚にしまってよい印
 /// つき) を fd に置く。Linux の open が dcache と inode だけで開くのと同じ。だめなら None (ふつうの道へ)。base は開いている
-/// ディレクトリから引いたときのそのディレクトリ (statc::parent_dir)
-pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, base: Option<(usize, u64)>) -> Option<i64> {
+/// ディレクトリから引いたときのそのディレクトリ (statc::parent_dir)、mnt は表の答えのマウントの語、epoch は表を引く前に
+/// 読んだ全体の版
+#[allow(clippy::too_many_arguments)]
+pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, base: Option<(usize, u64)>, mnt: u64, epoch: u64) -> Option<i64> {
     let fs = usable_any(me)?;
     let perm = match flags & O_ACCMODE {
         0 => crate::cred::R,
@@ -211,8 +230,8 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
         _ => crate::cred::R | crate::cred::W,
     };
     let write = perm & crate::cred::W != 0;
-    // 動かしているかもしれないプログラムは、ふつうの道が ETXTBSY を
-    if write && crate::proc::maybe_executing((fs.fs_id(), ino)) {
+    // 読むだけのマウントのものはふつうの道が EROFS を、動かしているかもしれないプログラムは ETXTBSY を
+    if write && (!writable(mnt) || crate::proc::maybe_executing((fs.fs_id(), ino))) {
         return None;
     }
     let (parent, name) = match key.iter().rposition(|&b| b == b'/') {
@@ -225,7 +244,7 @@ pub fn fast_open(me: &Proc, slot: file::Slot, key: &[u8], ino: u64, flags: u64, 
     // 開くのも fd に置くのも ext4 のロックの中で (ふつうの道の unlink は、ひとりで持つそのロックの中で、棚と表のものから
     // 印を落とす: file::shelf_forget)
     let _e = crate::smp::fs_lock_shared();
-    if !watch_free() {
+    if !still(epoch) {
         return None;
     }
     // O_DIRECTORY (opendir) はディレクトリを (呼ぶ側の file::fast_open が、表でディレクトリと確かめたもの)
@@ -303,18 +322,23 @@ pub fn fast_unlink(me: &Proc, dirfd: i64, pathp: usize, flags: u64) -> Option<i6
         return None;
     };
     let mut norm = [0u8; crate::statc::PATH];
-    let Some((dir, _)) = crate::statc::dir_lookup(me, dirfd, &buf[..dlen], &mut norm) else {
+    let epoch = crate::statc::epoch();
+    let Some((dir, _, mnt)) = crate::statc::dir_lookup(me, dirfd, &buf[..dlen], &mut norm) else {
         note(3);
         return None;
     };
+    if !writable(mnt) {
+        note(2);
+        return None;
+    }
     let mut done = {
         let _e = crate::smp::fs_lock_shared();
-        if watch_free() { fs.fast_unlink(dir as u32, name, &me.cred) } else { FastUnlink::No }
+        if still(epoch) { fs.fast_unlink(dir as u32, name, &me.cred) } else { FastUnlink::No }
     };
     // リンクがいくつもあるか、中身のブロックがあるもの: ext4 のロックをひとりで持って
     if done == FastUnlink::Alone {
         let _e = crate::smp::fs_lock();
-        done = if watch_free() { fs.fast_unlink(dir as u32, name, &me.cred) } else { FastUnlink::No };
+        done = if still(epoch) { fs.fast_unlink(dir as u32, name, &me.cred) } else { FastUnlink::No };
     }
     if done != FastUnlink::Done {
         note(4);

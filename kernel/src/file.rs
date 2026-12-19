@@ -907,11 +907,12 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     // fd の表はほかのスレッドと分けていてもよい: 表と cwd を見るところ (statc と、fd をとっておく・置くところ) は門の中で
     let files = me.files.as_ref()?;
     let mut norm = [0u8; crate::statc::PATH];
+    let epoch = crate::statc::epoch();
     let Some((ans, len)) = crate::statc::open_lookup(me, dirfd, pathp, !nofollow, &mut norm) else {
         note(3);
         return None;
     };
-    let (st, plain, fresh, base) = match ans {
+    let (st, plain, fresh, base, mnt) = match ans {
         crate::statc::Open::Missing(looked) => {
             note(1);
             return Some(crate::statc::missing(me, OPENAT, &norm[..len], looked));
@@ -921,7 +922,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
             note(5);
             return None;
         }
-        crate::statc::Open::Found(st, plain, fresh, base) => (st, plain, fresh, base),
+        crate::statc::Open::Found(st, plain, fresh, base, mnt) => (st, plain, fresh, base, mnt),
     };
     // 読むだけの口で表の stat が古い (inode を書いたあと) なら、stat と同じく、いまの inode のものに書きなおす
     // (statc::open_now)。書きなおさないと、新しく開く道がいつもうまくいって、だれも覚えなおさず、棚を見ない
@@ -958,7 +959,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     // 書く口は棚を見ない (棚は読むだけの口のもの)。stat が古いとき (inode を書いたあと) も: 棚から出すときの許しは、この
     // stat で確かめたもの。どちらもふつうの道は覚えなおしてよいので、seen_set はしない。ディレクトリも (棚はふつうのファイルのもの)
     if acc != O_RDONLY as u64 || !fresh || dir {
-        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, st.ino, flags, base) {
+        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, st.ino, flags, base, mnt, epoch) {
             note(7);
             return Some(fd);
         }
@@ -966,7 +967,6 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
         return None;
     }
     let want = (flags & O_LARGEFILE) as u32;
-    let epoch = crate::statc::epoch();
     // 表に置くのも棚のロックの中で (大きなロックの中の shelf_forget が、表と棚をいっしょに見る)。門は棚のロックの前に
     let gate = gate_wait(files);
     let t = files.get();
@@ -979,7 +979,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
         drop(shelf);
         drop(gate);
         // 棚になければ、ext4 の名前と inode から新しく (Linux の open と同じく。パスは表の鍵: リンクをたどらずに着いたもの)
-        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, st.ino, flags, base) {
+        if plain && let Some(fd) = crate::fastdir::fast_open(me, slot, key, st.ino, flags, base, mnt, epoch) {
             note(7);
             return Some(fd);
         }

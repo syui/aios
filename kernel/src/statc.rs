@@ -22,8 +22,9 @@
 // 表の 1 つは AtomicU64 の並び (seqlock: 書く側は seq を CAS で奇数にしてから書いて偶数に (取れなければ、ほかの人が書いている
 // ので書かない: 覚えなので、なくてもよい)。読む側は前後で
 // seq を見て、ちがえばふつうの道へ)。Rc にも RefCell にもヒープにもさわらない。
-// どのプロセスでも使えるわけではない: はじめのマウントの namespace で、chroot していないもの (fd の表 (cwd もそこ) を
-// ほかのスレッドと分けていれば、門を通って読む: ほかのスレッドの chdir は、読み終わるのを待つ)。ある答えは ext4 のファイルだけ (tmpfs や /proc
+// パスの答えはマウントの namespace ごと (鍵に vfs::mnt_tag: 部屋 (aibox) の中の /etc と外の /etc はべつのもの)。
+// chroot しているものは使わない (fd の表 (cwd もそこ) をほかのスレッドと分けていれば、門を通って読む: ほかのスレッドの
+// chdir は、読み終わるのを待つ)。ある答えは ext4 のファイルだけ (tmpfs や /proc
 // は、中身が変わっても印が変わらない)。「ない」はパスの覚えにあるもの (名前が変われば、どのファイルシステムでも vfs が
 // その名前の版を進める)。パスは 192 バイトまで、.. のあるものはふつうの道へ。/ で終わるもの (name/) と . で終わるもの
 // (. や name/.) は、最後の名前をたどったディレクトリの答えだけ (Tail)
@@ -60,7 +61,7 @@ const SEQ: usize = 0;
 /// パスそのもの。大きなロックなしの open が新しく開くときの、ファイルのパスにできる)
 const SHAPE: usize = 1;
 const EPOCH_W: usize = 2;
-/// inode の箱の番号と、その版
+/// inode の箱の番号 | マウントの namespace の番号 (vfs::mnt_tag) << 16 (「ない」にも) と、その版
 const INO_BOX: usize = 3;
 const INO_GEN: usize = 4;
 /// 通ったところ ((ディレクトリ, 名前) ごと): 箱の番号 (name_box) << 48 | 版 (48 ビット)
@@ -72,14 +73,10 @@ const PATH0: usize = GATE_MODES + 1;
 /// file::Stat: ino、mode | nlink << 32、uid | gid << 32、rdev << 32 | dev (どちらもカーネルの形の 32 ビット: major << 20 |
 /// minor)、size、blocks、mtime、ctime、atime
 const STAT0: usize = PATH0 + PATH / 8;
-/// stat の 9 つのあとに、マウント (番号 | その根なら 1 << 63。0 はわからない: statx はふつうの道へ)
+/// stat の 9 つのあとに、着いたところのマウント (vfs::mount_word: 番号、読むだけか、その根か。0 はわからない: statx と、
+/// 書く open、作る、消すはふつうの道へ)
 const MNT_W: usize = STAT0 + 9;
 const WORDS: usize = STAT0 + 10;
-
-/// マウントの語 (番号、その根か)。0 はわからない
-fn mnt_word(m: Option<(u64, bool)>) -> u64 {
-    m.map_or(0, |(id, root)| id | (root as u64) << 63)
-}
 
 /// st_dev の形 (encode_dev) とカーネルの形 (major << 20 | minor) を行き来する
 // [lockless]
@@ -291,30 +288,35 @@ fn normalize(cwd: &[u8], path: &[u8], out: &mut [u8; PATH]) -> Option<(usize, Ta
 }
 
 // [lockless]
-fn hash(p: &[u8], follow: bool) -> usize {
-    let h = p.iter().fold(0xcbf2_9ce4_8422_2325u64 ^ follow as u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+fn hash(tag: u64, p: &[u8], follow: bool) -> usize {
+    let h = p.iter().fold(0xcbf2_9ce4_8422_2325u64 ^ follow as u64 ^ tag << 1, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
     // 終わりでよく混ぜる (FNV-1a のままビットを取ると、最後の 1 文字だけちがうパス: w0 w1 w2、file1 file2 ... がみな同じ
     // 場所になり、たがいに追い出しあっていた)
     let h = (h ^ (h >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     (h ^ (h >> 29)) as usize % (table().len() / WAYS)
 }
 
-/// 組の中で key (と follow) のものが入っている場所 (seq で守らずに見るだけ: 答えるまえに check が確かめなおす)
-fn slot_of(set: usize, key: &[u8], follow: bool) -> Option<&'static [AtomicU64; 64]> {
-    let t = table();
-    (0..WAYS).map(|w| &t[set * WAYS + w].0).find(|s| {
-        let shape = s[SHAPE].load(Relaxed);
-        s[SEQ].load(Relaxed) != 0 && (shape & 0xffff) as usize == key.len() && (shape >> 16 & 1 != 0) == follow && words(key).enumerate().all(|(i, w)| s[PATH0 + i].load(Relaxed) == w)
-    })
+/// 場所 s に入っているのが、namespace tag の key (と follow) のものか (seq のあいだに読むこと。でなければ見るだけ)
+// [lockless]
+fn holds(s: &[AtomicU64; 64], tag: u64, key: &[u8], follow: bool) -> bool {
+    let shape = s[SHAPE].load(Relaxed);
+    s[INO_BOX].load(Relaxed) >> 16 == tag && (shape & 0xffff) as usize == key.len() && (shape >> 16 & 1 != 0) == follow && words(key).enumerate().all(|(i, w)| s[PATH0 + i].load(Relaxed) == w)
+}
+
+/// namespace tag の key (と follow) のものが入っている場所 (seq で守らずに見るだけ: 使う前に holds で確かめなおす)
+// [lockless]
+fn slot_of(tag: u64, key: &[u8], follow: bool) -> Option<&'static [AtomicU64; 64]> {
+    let (t, set) = (table(), hash(tag, key, follow));
+    (0..WAYS).map(|w| &t[set * WAYS + w].0).find(|s| s[SEQ].load(Relaxed) != 0 && holds(s, tag, key, follow))
 }
 
 /// 書く場所: 同じ key のものがあればそこ、なければ空きか古い (全体の版がちがう) もの、なければ組の中で順に追い出す
-fn slot_for(set: usize, key: &[u8], follow: bool) -> &'static [AtomicU64; 64] {
-    if let Some(s) = slot_of(set, key, follow) {
+fn slot_for(tag: u64, key: &[u8], follow: bool) -> &'static [AtomicU64; 64] {
+    if let Some(s) = slot_of(tag, key, follow) {
         return s;
     }
     let epoch = EPOCH.load(Relaxed);
-    let t = table();
+    let (t, set) = (table(), hash(tag, key, follow));
     if let Some(s) = (0..WAYS).map(|w| &t[set * WAYS + w].0).find(|s| s[SEQ].load(Relaxed) == 0 || s[EPOCH_W].load(Relaxed) != epoch) {
         return s;
     }
@@ -332,14 +334,11 @@ fn words(p: &[u8]) -> impl Iterator<Item = u64> + '_ {
     })
 }
 
-/// このプロセスで使えるか (はじめのマウントの namespace、chroot なし)。cwd を返す。fd の表 (cwd もそこにある) をほかの
+/// このプロセスで使えるか (chroot なし)。cwd を返す。fd の表 (cwd もそこにある) をほかの
 /// スレッドと分けていれば、門を通って (Cwd を落とすまで、ほかのスレッドは chdir や close で表を変えられない:
-/// proc::Files::set_cwd)。ユーザーの namespace の中も使わない (struct stat の uid と gid は、中の番号に読みかえて書くので)
+/// proc::Files::set_cwd)
 // [lockless]
 fn usable(p: &Proc) -> Option<Cwd<'_>> {
-    if p.cred.ns.mnt.is_some() || p.cred.ns.user.is_some() {
-        return None;
-    }
     let files = p.files.as_ref()?;
     let f = files.get();
     let gate = if files.private() { None } else { Some(f.gate.read()?) };
@@ -396,16 +395,17 @@ fn write(path: &str, follow: bool, found: Option<(&crate::vfs::InodeRef, bool)>)
         return;
     }
     // 通ったところと gates は、パスの覚え (vfs の PATHS) から。いま正しくて、同じ答え (同じ inode か、ない) のものだけ
-    let Some((dirs, gates, plain)) = crate::vfs::fast_stat_trail(core::str::from_utf8(key).ok().unwrap_or(""), follow, found.map(|f| f.0)) else { return };
+    // 全体の版は先に (あとでマウントの表が変われば、これは古い)
+    let epoch = EPOCH.load(Acquire);
+    let Some((dirs, gates, plain, mnt)) = crate::vfs::fast_stat_trail(core::str::from_utf8(key).ok().unwrap_or(""), follow, found.map(|f| f.0)) else { return };
     if dirs.len() > DIRS_MAX || gates.len() > GATES_MAX {
         return;
     }
     let mg = found.is_some_and(|f| f.1);
     // inode の版を読んでから中身を (大きなロックなしの作る・消すが、そのあいだに inode を書けば、版が古いので答えない)
-    let epoch = EPOCH.load(Acquire);
     let ino_ver = found.map(|(ino, _)| {
         let ib = box_of(ino.id());
-        (ib, INOS[ib].load(Acquire), Stat::of_inode(ino), mnt_word(crate::vfs::init_mount_of_fs(ino)))
+        (ib, INOS[ib].load(Acquire), Stat::of_inode(ino), mnt)
     });
     // ディレクトリの版は、パスの覚えを確かめる前に読んだもの (vfs::fast_stat_trail)
     let mut dw = [0u64; DIRS_MAX];
@@ -418,14 +418,14 @@ fn write(path: &str, follow: bool, found: Option<(&crate::vfs::InodeRef, bool)>)
         gw[i] = (*uid as u64) << 32 | *gid as u64;
         modes |= ((*mode & 0xffff) as u64) << (16 * i);
     }
-    put(key, follow, &dw[..dirs.len()], &gw[..gates.len()], modes, epoch, mg, plain, ino_ver.as_ref());
+    put(crate::vfs::mnt_tag(p), key, follow, &dw[..dirs.len()], &gw[..gates.len()], modes, epoch, mg, plain, ino_ver.as_ref());
 }
 
 /// 表に書く: dirs は (箱 << 48 | 版)、gates は (uid << 32 | gid) で、その mode は modes に 16 ビットずつ。
-/// found は (inode の箱, その版, 答え, マウントの語 (mnt_word))。None なら「ない」。plain はリンクをたどらずに着いたもの (SHAPE)
+/// tag は vfs::mnt_tag、found は (inode の箱, その版, 答え, マウントの語 (vfs::mount_word))。None なら「ない」。plain はリンクをたどらずに着いたもの (SHAPE)
 #[allow(clippy::too_many_arguments)]
-fn put(key: &[u8], follow: bool, dirs: &[u64], gates: &[u64], modes: u64, epoch: u64, mg: bool, plain: bool, found: Option<&(usize, u64, Stat, u64)>) {
-    let s = slot_for(hash(key, follow), key, follow);
+fn put(tag: u64, key: &[u8], follow: bool, dirs: &[u64], gates: &[u64], modes: u64, epoch: u64, mg: bool, plain: bool, found: Option<&(usize, u64, Stat, u64)>) {
+    let s = slot_for(tag, key, follow);
     // 書く人は 1 人ずつ (ほかの人が書いていれば書かない)
     let seq = s[SEQ].load(Relaxed);
     if seq & 1 != 0 || s[SEQ].compare_exchange(seq, seq | 1, Acquire, Relaxed).is_err() {
@@ -434,10 +434,8 @@ fn put(key: &[u8], follow: bool, dirs: &[u64], gates: &[u64], modes: u64, epoch:
     core::sync::atomic::fence(Release);
     s[SHAPE].store(key.len() as u64 | (follow as u64) << 16 | (dirs.len() as u64) << 24 | (gates.len() as u64) << 32 | (mg as u64) << 40 | (found.is_none() as u64) << 41 | (plain as u64) << 42, Relaxed);
     s[EPOCH_W].store(epoch, Relaxed);
-    if let Some((ib, v, _, _)) = found {
-        s[INO_BOX].store(*ib as u64, Relaxed);
-        s[INO_GEN].store(*v, Relaxed);
-    }
+    s[INO_BOX].store(found.map_or(0, |f| f.0 as u64) | tag << 16, Relaxed);
+    s[INO_GEN].store(found.map_or(0, |f| f.1), Relaxed);
     for (i, w) in dirs.iter().enumerate() {
         s[DIR0 + i].store(*w, Relaxed);
     }
@@ -464,16 +462,19 @@ fn put(key: &[u8], follow: bool, dirs: &[u64], gates: &[u64], modes: u64, epoch:
 /// ちょうど 1 つ進んでいれば (進めたのが自分の name_changed だけなら) 書く。ほかの人が同じ箱を進めていれば (そのファイルを
 /// 消したかもしれない) 書かない。id、st、ver は作ったファイルの inode と、その stat と inode の版 (ExtFs::fast_create が、
 /// まだだれも引けないあいだに取ったもの)
-pub fn learn_new(parent: &[u8], name: &str, dir: (usize, u64), before: u64, id: (usize, u64), st: Stat, ver: u64) {
-    learn_under(parent, name, true, dir, before.wrapping_add(1), EPOCH.load(Acquire), Some((id, st, ver)));
+#[allow(clippy::too_many_arguments)]
+pub fn learn_new(p: &Proc, parent: &[u8], name: &str, dir: (usize, u64), before: u64, id: (usize, u64), st: Stat, ver: u64) {
+    learn_under(crate::vfs::mnt_tag(p), parent, name, true, dir, before.wrapping_add(1), EPOCH.load(Acquire), Some((id, st, ver)));
 }
 
 /// 表にある親のディレクトリ parent (畳んだパス) の中の name の答えを書く: 親の答えの印に、親で name を引いたこと
 /// ((dir, name) の箱と、その版 want) を足したもの。箱がいまも want で、全体の版がいまも epoch (引く前に読んだもの) の
-/// ときだけ。found は (inode, stat, inode の版)、None なら「ない」。親の答えがいまも正しければ、親がリンクを
-/// たどらずに着いたものか (書けなくても)。でなければ None
+/// ときだけ。found は (inode, stat, inode の版)、None なら「ない」。name はマウント先でないもの (親と同じマウントの、根で
+/// ないもの)。親の答えがいまも正しければ、親がリンクをたどらずに着いたものかと、name のマウントの語 (書けなくても)。
+/// でなければ None
 // [lockless]
-fn learn_under(parent: &[u8], name: &str, follow: bool, dir: (usize, u64), want: u64, epoch: u64, found: Option<((usize, u64), Stat, u64)>) -> Option<bool> {
+#[allow(clippy::too_many_arguments)]
+fn learn_under(tag: u64, parent: &[u8], name: &str, follow: bool, dir: (usize, u64), want: u64, epoch: u64, found: Option<((usize, u64), Stat, u64)>) -> Option<(bool, u64)> {
     let len = parent.len() + (!parent.is_empty()) as usize + name.len();
     if len > PATH {
         return None;
@@ -485,15 +486,13 @@ fn learn_under(parent: &[u8], name: &str, follow: bool, dir: (usize, u64), want:
         n += part.len();
     }
     let key = &buf[..len];
-    // ルートの ext4 の名前 (マウント先でないもの): ルートのマウント
-    let ino_ver = found.map(|(id, st, ver)| (box_of(id), ver, st, crate::vfs::root_fs_mount()));
     let dbox = name_box(dir, crate::vfs::name_hash(name));
     // 親の答え (check と同じに、seq のあいだに読む)。いまも正しいディレクトリのものだけ
-    let s = slot_of(hash(parent, true), parent, true)?;
+    let s = slot_of(tag, parent, true)?;
     let seq = s[SEQ].load(Acquire);
     let shape = s[SHAPE].load(Relaxed);
     let (ndirs, ngates) = ((shape >> 24 & 0xff) as usize, (shape >> 32 & 0xff) as usize);
-    if seq & 1 != 0 || shape >> 41 & 1 != 0 || ndirs + 1 > DIRS_MAX || ngates > GATES_MAX || s[EPOCH_W].load(Relaxed) != epoch {
+    if seq & 1 != 0 || shape >> 41 & 1 != 0 || ndirs + 1 > DIRS_MAX || ngates > GATES_MAX || s[EPOCH_W].load(Relaxed) != epoch || !holds(s, tag, parent, true) {
         return None;
     }
     let mut dw = [0u64; DIRS_MAX];
@@ -509,6 +508,7 @@ fn learn_under(parent: &[u8], name: &str, follow: bool, dir: (usize, u64), want:
     }
     let mut modes = s[GATE_MODES].load(Relaxed);
     let (pmode, owner) = (s[STAT0 + 1].load(Relaxed) as u32, s[STAT0 + 2].load(Relaxed));
+    let mnt = s[MNT_W].load(Relaxed) & !crate::vfs::WORD_ROOT;
     core::sync::atomic::fence(Acquire);
     if s[SEQ].load(Relaxed) != seq || pmode & 0o170000 != 0o040000 {
         return None;
@@ -516,21 +516,22 @@ fn learn_under(parent: &[u8], name: &str, follow: bool, dir: (usize, u64), want:
     // 親がリンクをたどらずに着いたものなら、中の名前も (リンクをたどる答えは、書く前にふつうの道へ)
     let plain = shape >> 42 & 1 != 0;
     if NAMES[dbox].load(Acquire) != want || EPOCH.load(Acquire) != epoch {
-        return Some(plain);
+        return Some((plain, mnt));
     }
     // 親もだれでもは通れなければ gates に (vfs の walk と同じ)。owner は uid | gid << 32、gates は uid << 32 | gid
     let mut ngates = ngates;
     if pmode & 0o111 != 0o111 {
         if ngates == GATES_MAX {
-            return Some(plain);
+            return Some((plain, mnt));
         }
         gw[ngates] = (owner & 0xffff_ffff) << 32 | owner >> 32;
         modes |= ((pmode & 0xffff) as u64) << (16 * ngates);
         ngates += 1;
     }
     dw[ndirs] = (dbox as u64) << 48 | (want & 0xffff_ffff_ffff);
-    put(key, follow, &dw[..ndirs + 1], &gw[..ngates], modes, epoch, true, plain && ino_ver.is_some(), ino_ver.as_ref());
-    Some(plain)
+    let ino_ver = found.map(|(id, st, ver)| (box_of(id), ver, st, mnt));
+    put(tag, key, follow, &dw[..ndirs + 1], &gw[..ngates], modes, epoch, true, plain && ino_ver.is_some(), ino_ver.as_ref());
+    Some((plain, mnt))
 }
 
 /// 表にない (か古い) key の答えを、親のディレクトリが表にあれば、ext4 で名前を 1 つ引いて出し、表にも書く (Linux の
@@ -547,21 +548,20 @@ fn learn_lookup(p: &Proc, key: &[u8], follow: bool, base: Option<(usize, u64)>) 
     // 全体の版 (マウント) と (dir, name) の箱の版は、引く前に読む: 引いたあとに変わったものは、書くときに落とす
     let epoch = EPOCH.load(Acquire);
     let dir = parent_dir(p, parent, base)?;
-    let fs = crate::fastdir::root_fs_id()?;
+    let (fs, tag) = (crate::fastdir::root_fs_id()?, crate::vfs::mnt_tag(p));
     let did = (fs, dir);
     let before = NAMES[name_box(did, crate::vfs::name_hash(name))].load(Acquire);
     match crate::fastdir::lookup_name(p, dir, name)? {
         None => {
-            learn_under(parent, name, follow, did, before, epoch, None);
+            learn_under(tag, parent, name, follow, did, before, epoch, None);
             Some(Answer::Missing(true))
         }
         Some((ino, st, ver)) => {
-            if (follow && st.mode & 0o170000 == 0o120000) || crate::vfs::is_mount_at((fs, ino)) {
+            if (follow && st.mode & 0o170000 == 0o120000) || crate::vfs::is_mount_at(p, (fs, ino)) {
                 return None;
             }
-            let plain = learn_under(parent, name, follow, did, before, epoch, Some(((fs, ino), st, ver)));
-            // ルートの ext4 の名前 (マウント先でないもの): ルートのマウント
-            Some(Answer::Found(st, true, plain.unwrap_or(false) && st.mode & 0o170000 != 0o120000, true, crate::vfs::root_fs_mount()))
+            let (plain, mnt) = learn_under(tag, parent, name, follow, did, before, epoch, Some(((fs, ino), st, ver))).unwrap_or((false, 0));
+            Some(Answer::Found(st, true, plain && st.mode & 0o170000 != 0o120000, true, mnt))
         }
     }
 }
@@ -591,7 +591,7 @@ const AT_NO_AUTOMOUNT: u64 = 0x800;
 
 /// 表の答え: あるもの (と mg) か、ない
 enum Answer {
-    /// stat、mg、plain (SHAPE)、fresh (inode の中身の版がいまのもの: stat がいまの inode のもの)、マウントの語 (mnt_word)
+    /// stat、mg、plain (SHAPE)、fresh (inode の中身の版がいまのもの: stat がいまの inode のもの)、マウントの語 (vfs::mount_word)
     Found(Stat, bool, bool, bool, u64),
     /// 「ない」(いまディレクトリで引いたものなら true: /proc/ai/why のわけ)
     Missing(bool),
@@ -665,9 +665,9 @@ pub fn lookup_statx(p: &Proc, dirfd: i64, pathp: usize, flags: u64, mask: u32, b
         let mut norm = [0u8; PATH];
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
         find(p, dirfd, pathp, follow, false, &mut norm).and_then(|(a, len, base, follow)| match a {
-            // マウントがわからなければ (bind で同じファイルシステムがいくつにも見えているなど) ふつうの道へ
+            // マウントがわからなければ、ふつうの道へ
             Answer::Found(_, _, _, _, 0) => None,
-            Answer::Found(s, mg, _, fresh, mnt) => now_stat(p, &norm[..len], follow, s, fresh, base).and_then(|s| p.pt().copy_out_nofault(buf, &s.to_statx(mask, mg, (mnt & !(1 << 63), mnt >> 63 != 0))).then_some(0)),
+            Answer::Found(s, mg, _, fresh, mnt) => now_stat(p, &norm[..len], follow, s, fresh, base).and_then(|s| p.pt().copy_out_nofault(buf, &s.to_statx(mask, mg, (mnt & !(crate::vfs::WORD_ROOT | crate::vfs::WORD_RO), mnt & crate::vfs::WORD_ROOT != 0))).then_some(0)),
             Answer::Missing(looked) => Some(missing(p, STATX, &norm[..len], looked)),
         })
     };
@@ -692,9 +692,10 @@ fn now_stat(p: &Proc, key: &[u8], follow: bool, st: Stat, fresh: bool, base: Opt
     if fresh {
         return Some(st);
     }
-    let s = slot_of(hash(key, follow), key, follow)?;
+    let tag = crate::vfs::mnt_tag(p);
+    let s = slot_of(tag, key, follow)?;
     let seq = s[SEQ].load(Acquire);
-    if seq & 1 != 0 || s[STAT0].load(Relaxed) != st.ino {
+    if seq & 1 != 0 || !holds(s, tag, key, follow) || s[STAT0].load(Relaxed) != st.ino {
         return None;
     }
     let ib = s[INO_BOX].load(Relaxed) as usize % BOXES;
@@ -702,7 +703,7 @@ fn now_stat(p: &Proc, key: &[u8], follow: bool, st: Stat, fresh: bool, base: Opt
     if let Some(now) = crate::fastdir::cached_stat(st.ino)
         && trail_ok(s, seq)
     {
-        refresh(key, follow, ib, ver, &now);
+        refresh(tag, key, follow, ib, ver, &now);
         return Some(now);
     }
     let (parent, name) = match key.iter().rposition(|&b| b == b'/') {
@@ -711,7 +712,7 @@ fn now_stat(p: &Proc, key: &[u8], follow: bool, st: Stat, fresh: bool, base: Opt
     };
     let dir = parent_dir(p, parent, base)?;
     let now = crate::fastdir::fresh_stat(dir, core::str::from_utf8(name).ok().filter(|n| !n.is_empty())?, st.ino)?;
-    refresh(key, follow, ib, ver, &now);
+    refresh(tag, key, follow, ib, ver, &now);
     Some(now)
 }
 
@@ -732,15 +733,14 @@ fn trail_ok(s: &[AtomicU64; 64], seq: u64) -> bool {
 /// key の答えの stat を、いまの inode のもの (st と、読む前に取った inode の箱 ib の版 ver) に書きなおす (ほかの印は
 /// そのまま)。書いている人がいれば書かない。そのあいだに場所がほかの鍵に使われていれば何もしない
 // [lockless]
-fn refresh(key: &[u8], follow: bool, ib: usize, ver: u64, st: &Stat) {
-    let Some(s) = slot_of(hash(key, follow), key, follow) else { return };
+fn refresh(tag: u64, key: &[u8], follow: bool, ib: usize, ver: u64, st: &Stat) {
+    let Some(s) = slot_of(tag, key, follow) else { return };
     let seq = s[SEQ].load(Relaxed);
     if seq & 1 != 0 || s[SEQ].compare_exchange(seq, seq | 1, Acquire, Relaxed).is_err() {
         return;
     }
     core::sync::atomic::fence(Release);
-    let shape = s[SHAPE].load(Relaxed);
-    let same = (shape & 0xffff) as usize == key.len() && (shape >> 16 & 1 != 0) == follow && shape >> 41 & 1 == 0 && s[INO_BOX].load(Relaxed) as usize % BOXES == ib && s[STAT0].load(Relaxed) == st.ino && words(key).enumerate().all(|(i, w)| s[PATH0 + i].load(Relaxed) == w);
+    let same = holds(s, tag, key, follow) && s[SHAPE].load(Relaxed) >> 41 & 1 == 0 && s[INO_BOX].load(Relaxed) as usize % BOXES == ib && s[STAT0].load(Relaxed) == st.ino;
     if same {
         s[INO_GEN].store(ver, Relaxed);
         for (i, w) in stat_words(st).iter().enumerate() {
@@ -762,9 +762,9 @@ pub fn parent_dir(p: &Proc, parent: &[u8], base: Option<(usize, u64)>) -> Option
 
 /// 大きなロックなしの open (file::fast_open) が引く答え: リンクをたどった stat と、リンクをたどらずに着いたか、stat が
 /// いまの inode のものか (書いたあとは inode の版が進んで古い。名前と inode の番号は正しい)、開いているディレクトリから
-/// 引いたならそのディレクトリ (dir_base) か、ない
+/// 引いたならそのディレクトリ (dir_base)、マウントの語 (vfs::mount_word) か、ない
 pub enum Open {
-    Found(Stat, bool, bool, Option<(usize, u64)>),
+    Found(Stat, bool, bool, Option<(usize, u64)>, u64),
     /// 「ない」(いまディレクトリで引いたものなら true)
     Missing(bool),
 }
@@ -775,7 +775,7 @@ pub enum Open {
 pub fn open_lookup(p: &Proc, dirfd: i64, pathp: usize, follow: bool, norm: &mut [u8; PATH]) -> Option<(Open, usize)> {
     find(p, dirfd, pathp, follow, false, norm).map(|(a, len, base, _)| {
         let a = match a {
-            Answer::Found(s, _, plain, fresh, _) => Open::Found(s, plain, fresh, base),
+            Answer::Found(s, _, plain, fresh, mnt) => Open::Found(s, plain, fresh, base, mnt),
             Answer::Missing(looked) => Open::Missing(looked),
         };
         (a, len)
@@ -885,10 +885,10 @@ fn dir_base(p: &Proc, dirfd: i64, out: &mut [u8; PATH]) -> Option<(usize, u64)> 
 }
 
 /// 大きなロックなしの作る・消す (fastdir.rs): ディレクトリ dpath (dirfd からの、リンクをたどる。空なら cwd) が表にあって、
-/// 通ったところがいまも同じで、呼んだ人が途中を通れれば、その inode の番号と、norm に畳んだパスの長さ。ディレクトリの
+/// 通ったところがいまも同じで、呼んだ人が途中を通れれば、その inode の番号と、norm に畳んだパスの長さと、マウントの語。ディレクトリの
 /// inode の中身の版は見ない (そのディレクトリに作るたびに進む): 許しや、いまもディレクトリかは、呼ぶ側が ext4 のロックの
 /// 中で inode から読む
-pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> Option<(u64, usize)> {
+pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> Option<(u64, usize, u64)> {
     if crate::debug::FAIL_ON.load(Relaxed) || (dirfd != AT_FDCWD && dpath.first() != Some(&b'/')) {
         return None;
     }
@@ -899,7 +899,7 @@ pub fn dir_lookup(p: &Proc, dirfd: i64, dpath: &[u8], norm: &mut [u8; PATH]) -> 
     let (len, _) = normalize(cwd.as_bytes(), dpath, norm)?;
     drop(cwd);
     match check(p, &norm[..len], true, false)? {
-        Answer::Found(st, ..) if st.mode & 0o170000 == 0o040000 => Some((st.ino, len)),
+        Answer::Found(st, _, _, _, mnt) if st.mode & 0o170000 == 0o040000 => Some((st.ino, len, mnt)),
         _ => None,
     }
 }
@@ -919,15 +919,15 @@ pub fn dir_of(p: &Proc, key: &[u8]) -> Option<u64> {
 /// (でなければ、同じかを答えの fresh に)
 // [lockless]
 fn check(p: &Proc, key: &[u8], follow: bool, ino: bool) -> Option<Answer> {
-    let len = key.len();
-    let s = slot_of(hash(key, follow), key, follow)?;
+    let tag = crate::vfs::mnt_tag(p);
+    let s = slot_of(tag, key, follow)?;
     let seq = s[SEQ].load(Acquire);
     if seq & 1 != 0 || seq == 0 {
         return None;
     }
     let shape = s[SHAPE].load(Relaxed);
-    let (slen, sfollow, ndirs, ngates) = ((shape & 0xffff) as usize, shape >> 16 & 1 != 0, (shape >> 24 & 0xff) as usize, (shape >> 32 & 0xff) as usize);
-    if slen != len || sfollow != follow || ndirs > DIRS_MAX || ngates > GATES_MAX {
+    let (ndirs, ngates) = ((shape >> 24 & 0xff) as usize, (shape >> 32 & 0xff) as usize);
+    if !holds(s, tag, key, follow) || ndirs > DIRS_MAX || ngates > GATES_MAX {
         return None;
     }
     if s[EPOCH_W].load(Relaxed) != EPOCH.load(Acquire) {
@@ -944,9 +944,6 @@ fn check(p: &Proc, key: &[u8], follow: bool, ino: bool) -> Option<Answer> {
         if w & 0xffff_ffff_ffff != NAMES[(w >> 48) as usize].load(Acquire) & 0xffff_ffff_ffff {
             return None;
         }
-    }
-    if !words(key).enumerate().all(|(i, w)| s[PATH0 + i].load(Relaxed) == w) {
-        return None;
     }
     // だれでもは通れないディレクトリを、呼んだ人が通れるか (覚えたのはほかの人かもしれない)
     let modes = s[GATE_MODES].load(Relaxed);

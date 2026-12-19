@@ -558,6 +558,7 @@ impl Options {
         let owner = (self.uid.unwrap_or(c.fsuid), self.gid.unwrap_or(c.fsgid));
         r.set_owner(Some(owner.0), Some(owner.1))?;
         set_fs_opts(r.id().0, self.show(owner));
+        set_fs_owner(r.id().0);
         Ok(r)
     }
 }

@@ -99,7 +99,7 @@ int main(void) {
   st = child(t_trap); CHECK("trap-sigsys-info", WIFEXITED(st) && WEXITSTATUS(st) == 0);
   st = child(t_kill); CHECK("kill-process", WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS);
   st = child(t_stack); CHECK("stack-strictest", WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS);
-  st = child(t_strict); CHECK("strict", WIFSIGNALED(st) && (WTERMSIG(st) == SIGKILL || WTERMSIG(st) == SIGSYS));
+  st = child(t_strict); CHECK("strict", WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
   st = child(t_bad); CHECK("reject-bad-programs", WIFEXITED(st) && WEXITSTATUS(st) == 0);
   st = child(t_args); CHECK("filter-on-args", WIFEXITED(st) && WEXITSTATUS(st) == 0);
   printf("seccomp: %d failed\n", fails);

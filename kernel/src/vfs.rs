@@ -855,10 +855,9 @@ pub fn st_dev(fs: usize) -> u64 {
 }
 
 pub fn set_root(r: InodeRef, source: &str, fstype: &str) {
-    names_changed();
     *ROOT.get() = Some(r);
     *ROOT_INFO.get() = (source.into(), fstype.into());
-    mount_at_refresh();
+    mounts_changed(&init_mnt());
 }
 
 /// いまのプロセスの namespace の根 (pivot_root で入れかえたもの。なければはじめからのルート)
@@ -949,6 +948,27 @@ pub fn fs_opts(fs: usize) -> String {
     FS_OPTS.get().get(&fs).cloned().unwrap_or_default()
 }
 
+/// 自分のマウントの namespace の中で作ったファイルシステムの、(ユーザーの namespace の番号 (Linux の sb->s_user_ns)、マウント
+/// の namespace の番号)。マウントごとに新しくできる tmpfs と devpts が置く。ここにないものは、はじめのところのもの
+static FS_OWNER: Bkl<alloc::collections::BTreeMap<usize, (u64, u64)>> = Bkl::new(alloc::collections::BTreeMap::new());
+
+/// いまのプロセスが、新しいファイルシステム fs を作った
+pub fn set_fs_owner(fs: usize) {
+    let c = crate::cred::current();
+    if c.ns.mnt.is_some() {
+        FS_OWNER.get().insert(fs, (c.ns.user_id(), c.ns.mnt_id()));
+    }
+}
+
+/// いまのプロセスが、ファイルシステム fs をまるごと変えてよいか (Linux の ns_capable(sb->s_user_ns, CAP_SYS_ADMIN))。
+/// ユーザーの namespace の中からは、そこで作ったものだけ: 外のものを読むだけにすると、外のみなが書けなくなる。no_new_privs で
+/// 作ったマウントの namespace (may_mount) からも、そこで作ったものだけ
+pub fn may_change_sb(fs: usize) -> bool {
+    let c = crate::cred::current();
+    let (user, mnt) = FS_OWNER.get().get(&fs).copied().unwrap_or((crate::ns::INIT_USER, crate::ns::INIT_MNT));
+    (c.no_new_privs && mnt != crate::ns::INIT_MNT && mnt == c.ns.mnt_id()) || crate::ns::ns_capable(c, user, crate::cred::CAP_SYS_ADMIN)
+}
+
 /// ファイルシステムが読むだけか (Linux の sb_rdonly)
 pub fn sb_ro(fs: usize) -> bool {
     SB_RO.get().contains(&fs)
@@ -963,6 +983,15 @@ pub struct MountNs {
     /// pivot_root でルートにしたマウント (根、もと、種類。at と target は使わない)。None ははじめからのルート (ROOT)
     top: core::cell::RefCell<Option<Mount>>,
     list: core::cell::RefCell<Vec<Mount>>,
+    /// 大きなロックなしの道が見るもの (None は INIT_VIEW)。list を変えたら mounts_changed
+    view: Option<alloc::boxed::Box<View>>,
+}
+
+impl MountNs {
+    // [lockless]
+    fn view(&self) -> &View {
+        self.view.as_deref().unwrap_or(&INIT_VIEW)
+    }
 }
 
 /// マウントの番号 (Linux の mnt_id。中のもの (SOCK_MNT ...) のあと、21 から。aios は使いまわさない)
@@ -991,6 +1020,7 @@ fn init_mnt() -> Rc<MountNs> {
                 root_id: core::cell::Cell::new(new_mnt_id()),
                 top: core::cell::RefCell::new(None),
                 list: core::cell::RefCell::new(Vec::new()),
+                view: None,
             })
         })
         .clone()
@@ -1076,7 +1106,9 @@ pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
         m.id = root_id;
         m
     });
-    let n = Rc::new(MountNs { id, owner, root_id: core::cell::Cell::new(root_id), top: core::cell::RefCell::new(top), list: core::cell::RefCell::new(list) });
+    let view = alloc::boxed::Box::new(View::new());
+    view.refresh(&list);
+    let n = Rc::new(MountNs { id, owner, root_id: core::cell::Cell::new(root_id), top: core::cell::RefCell::new(top), list: core::cell::RefCell::new(list), view: Some(view) });
     let all = ALL_MNT.get();
     all.retain(|w| w.strong_count() > 0);
     all.push(Rc::downgrade(&n));
@@ -1148,36 +1180,18 @@ pub fn mount(path: &str, fsroot: InodeRef, source: &str, fstype: &str) -> Result
     mount_ro(path, fsroot, source, fstype, false, 0)
 }
 
-/// はじめのマウントの namespace の表に読むだけのマウントがある (大きなロックなしの開く・作る・消す (fastdir.rs) は、ある
-/// あいだはふつうの道で: EROFS を決める check_writable はマウントの表を見る)。速い道を使うのは、はじめの namespace で
-/// chroot していないプロセスだけ (statc::usable) なので、ほかの namespace (aibox --image の読むだけの根など) の ro は
-/// 見ない (前はどの表のものでも立ち、コンテナが動いているあいだは外のプロセスも速い道を使えなかった)。置くときは印を
-/// 立ててから ext4 のロックを取る。外したとき、remount で書けるようにしたときに数えなおす (前は一度立つと立ったままで、
-/// test/mountinfo.c のあとの test/createrace.c が速い道を使えなかった)。速い道がさわるのは ext4 (fast_stat のもの) だけなので、
-/// 根がほかのファイルシステム (FUSE、tmpfs、proc) の ro は見ない (前は ~/mcp の mcpfs (ro の FUSE) があるだけで、/home の
-/// 下の開く・作るがみなふつうの道へ行っていた)
-pub static RO_MOUNTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// RO_MOUNTED を数えなおす (はじめの namespace の表に、根が ext4 の ro のマウントがあるか)
-fn ro_refresh() {
-    let sb = SB_RO.get();
-    let root_ro = ROOT.get().as_ref().is_some_and(|r| sb.contains(&r.id().0));
-    let any = root_ro || init_mnt().list.try_borrow().map_or(true, |l| l.iter().any(|m| (m.ro || sb.contains(&m.root.id().0)) && m.root.fast_stat()));
-    RO_MOUNTED.store(any, core::sync::atomic::Ordering::SeqCst);
-}
-
 /// ns がはじめのマウントの namespace の表か
 fn is_init_mnt(ns: &Rc<MountNs>) -> bool {
     Rc::ptr_eq(ns, &init_mnt())
 }
 
-/// はじめの namespace の表に ro のマウントを置く前に: 印を立ててから ext4 のロックを取って、いま速い道で書きかえて
-/// いるものが終わるのを待つ
-fn ro_mark(ns: &Rc<MountNs>) {
-    if is_init_mnt(ns) {
-        RO_MOUNTED.store(true, core::sync::atomic::Ordering::SeqCst);
-        drop(crate::smp::fs_lock());
-    }
+/// ns のマウントの表 (かぶせたもの、読むだけなどの印) を変えたあと、表の借りを返してから: 大きなロックなしの道 (statc、
+/// fastdir) に見せる写しを作りなおし、パスの覚えを古くして、いま前の表で ext4 を書きかえているものが終わるのを待つ (そちらは
+/// ext4 のロックの中で、全体の版が引く前と同じかを見る: fastdir::still)。戻ったあとに、読むだけになったところへ書くものはない
+fn mounts_changed(ns: &MountNs) {
+    ns.view().refresh(&ns.list.borrow());
+    names_changed();
+    drop(crate::smp::fs_lock());
 }
 
 pub fn mount_ro(path: &str, fsroot: InodeRef, source: &str, fstype: &str, ro: bool, attrs: u32) -> Result<(), i64> {
@@ -1221,15 +1235,10 @@ pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32, r
     for mut m in subs {
         m.id = new_mnt_id();
         m.target = join_rel(&target, below(&m.target, src));
-        if m.ro {
-            ro_mark(&ns);
-        }
         ids.push(m.id);
         ns.list.borrow_mut().push(m);
     }
-    ro_refresh();
-    mount_at_refresh();
-    names_changed();
+    mounts_changed(&ns);
     for id in ids {
         mnt_note(&ns, id, notify::FS_MNT_ATTACH);
     }
@@ -1278,19 +1287,10 @@ fn containing(l: &[Mount], path: &str, before: usize) -> Option<usize> {
 fn mount_at(path: &str, fsroot: InodeRef, root_path: &str, source: &str, fstype: &str, ro: bool, attrs: u32) -> Result<(), i64> {
     let ns = current_mnt();
     let (target, dir) = lookup("", path, true)?;
-    // 置く前に印を立て、置いたあとで数えなおす (ext4 でなければ落とす。前は数えなおさず、ro の FUSE を置くと立ったままだった)
-    if ro {
-        ro_mark(&ns);
-    }
     note_attrs(attrs, &fsroot);
     let id = new_mnt_id();
     ns.list.borrow_mut().push(Mount { id, at: dir.id(), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs });
-    if ro {
-        ro_refresh();
-    }
-    // マウント先の表は、全体の版を進める前に (それを読んでから引くもの (statc) が、新しいマウント先を見落とさないように)
-    mount_at_refresh();
-    names_changed();
+    mounts_changed(&ns);
     mnt_note(&ns, id, notify::FS_MNT_ATTACH);
     Ok(())
 }
@@ -1301,50 +1301,77 @@ fn mnt_note(ns: &MountNs, id: u32, mask: u32) {
     notify::mnt(ns.id, unique_mnt_id(id as u64), mask);
 }
 
-/// はじめのマウントの namespace のマウント先 (かぶせてあるディレクトリ) の id (inode の番号 | fs << 48。0 は空き)。
-/// 大きなロックなしで名前を 1 つ引くもの (statc::learn_lookup) が、引いたものがマウント先なら、ふつうの道 (cross) に
-/// 任せる。入りきらなければ MOUNT_MANY (それからはみなマウント先かもしれない)
-static MOUNT_AT: [core::sync::atomic::AtomicU64; 32] = [const { core::sync::atomic::AtomicU64::new(0) }; 32];
-static MOUNT_MANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// マウントの表のうち、大きなロックなしで名前を 1 つ引くもの (statc::learn_lookup) が見るところ: マウント先 (かぶせてある
+/// ディレクトリやファイル) の id。引いたものがマウント先なら、ふつうの道 (cross) に任せる。namespace ごとに 1 つ
+struct View {
+    /// 書きなおしているあいだ奇数 (表がずれるので、途中を読むと、ずっとあるマウント先を見落とす)
+    seq: core::sync::atomic::AtomicU64,
+    /// inode の番号 | fs << 48。0 は空き
+    at: [core::sync::atomic::AtomicU64; 64],
+    /// at に入りきらない (みなマウント先かもしれない)
+    many: core::sync::atomic::AtomicBool,
+}
+
+/// はじめの namespace のもの (Rc にさわらずに引けるように、ここに)
+static INIT_VIEW: View = View::new();
 
 // [lockless]
 fn mount_key(id: (usize, u64)) -> u64 {
     id.1 | (id.0 as u64) << 48
 }
 
-/// はじめの namespace で、ルートのファイルシステムがルート (/) にだけ見えていれば、そのマウントの番号 (statx の stx_mnt_id。
-/// 大きなロックなしの stat (statc) が、覚えにない名前をルートの ext4 で引いたとき)。bind でほかにも見えていれば 0
-static ROOT_FS_MNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// ROOT_FS_MNT (0 はわからない: ふつうの道へ)
-// [lockless]
-pub fn root_fs_mount() -> u64 {
-    ROOT_FS_MNT.load(core::sync::atomic::Ordering::SeqCst)
-}
-
-/// マウントの表が変わった (大きなロックの中で): はじめの namespace のマウント先を MOUNT_AT に写しなおす
-fn mount_at_refresh() {
-    use core::sync::atomic::Ordering::SeqCst;
-    let ns = init_mnt();
-    let l = ns.list.borrow();
-    let rootfs = ROOT.get().as_ref().map(|r| r.id().0);
-    let alone = rootfs.is_some_and(|fs| !l.iter().any(|m| m.root.id().0 == fs));
-    ROOT_FS_MNT.store(if alone { ns.root_id.get() as u64 } else { 0 }, SeqCst);
-    if l.len() > MOUNT_AT.len() {
-        MOUNT_MANY.store(true, SeqCst);
+impl View {
+    const fn new() -> View {
+        use core::sync::atomic::{AtomicBool, AtomicU64};
+        View { seq: AtomicU64::new(0), at: [const { AtomicU64::new(0) }; 64], many: AtomicBool::new(false) }
     }
-    for (i, slot) in MOUNT_AT.iter().enumerate() {
-        slot.store(l.get(i).map_or(0, |m| mount_key(m.at)), SeqCst);
+
+    /// 表 l に合わせる (大きなロックの中で)
+    fn refresh(&self, l: &[Mount]) {
+        use core::sync::atomic::Ordering::SeqCst;
+        self.seq.fetch_add(1, SeqCst);
+        self.many.store(l.len() > self.at.len(), SeqCst);
+        for (i, slot) in self.at.iter().enumerate() {
+            slot.store(l.get(i).map_or(0, |m| mount_key(m.at)), SeqCst);
+        }
+        self.seq.fetch_add(1, SeqCst);
+    }
+
+    /// id のものがマウント先か (かもしれないなら true)
+    // [lockless]
+    fn has(&self, id: (usize, u64)) -> bool {
+        use core::sync::atomic::Ordering::SeqCst;
+        let (seq, k) = (self.seq.load(SeqCst), mount_key(id));
+        seq & 1 != 0 || self.many.load(SeqCst) || self.at.iter().any(|m| m.load(SeqCst) == k) || self.seq.load(SeqCst) != seq
     }
 }
 
-/// id のディレクトリが、はじめのマウントの namespace でマウント先か (大きなロックなしで。かもしれないなら true)
+/// id のものが、p のマウントの namespace でマウント先か (大きなロックなしで。かもしれないなら true)
 // [lockless]
-pub fn is_mount_at(id: (usize, u64)) -> bool {
-    use core::sync::atomic::Ordering::SeqCst;
-    let k = mount_key(id);
-    MOUNT_MANY.load(SeqCst) || MOUNT_AT.iter().any(|m| m.load(SeqCst) == k)
+pub fn is_mount_at(p: &crate::proc::Proc, id: (usize, u64)) -> bool {
+    p.cred.ns.mnt.as_ref().map_or(&INIT_VIEW, |n| n.view()).has(id)
 }
+
+/// p のマウントの namespace の番号 (statc が、パスの答えを namespace ごとに分ける)
+// [lockless]
+pub fn mnt_tag(p: &crate::proc::Proc) -> u64 {
+    p.cred.ns.mnt.as_ref().map_or(crate::ns::INIT_MNT, |n| n.id)
+}
+
+/// path (先頭 / なし、たどったあと) のあるマウントを 1 語に (statc の表): 番号と、WORD_RO、WORD_ROOT。わからなければ
+/// (はなれたマウントの中) 0
+pub fn mount_word(path: &str) -> u64 {
+    if path.starts_with('\0') {
+        return 0;
+    }
+    let (id, root) = mount_of(path);
+    id | if check_writable(path).is_err() { WORD_RO } else { 0 } | if root { WORD_ROOT } else { 0 }
+}
+
+/// 書けない (マウントかファイルシステムが読むだけ: check_writable が EROFS)
+pub const WORD_RO: u64 = 1 << 62;
+/// マウントの根
+pub const WORD_ROOT: u64 = 1 << 63;
 
 /// path がマウントの根か (umount できるか: Linux の can_umount の path_mounted)
 pub fn mounted(path: &str) -> bool {
@@ -1352,25 +1379,29 @@ pub fn mounted(path: &str) -> bool {
     current_mnt().list.borrow().iter().any(|m| m.root.id() == top.id())
 }
 
-/// path にかぶせてあるもの (いちばん上) を、読むだけに / 書けるように (mount -o remount,ro)
-pub fn remount(path: &str, ro: bool, sb: bool) -> Result<(), i64> {
+/// path にかぶせてあるもの (いちばん上) の印を attrs (ATTR_RDONLY も) に (mount -o remount,ro。Linux の do_reconfigure_mnt と
+/// do_remount の set_mount_attributes: 前の印は残らない)。keep_atime なら atime のしかたは前のまま。sb なら
+/// ファイルシステムも読むだけに / 書けるように
+pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool) -> Result<(), i64> {
     let ns = current_mnt();
-    let mut l = ns.list.borrow_mut();
-    // path のマウント (前は根の inode でさがしていたので、bind した (根が同じ) あとのほうを変えていた)
-    let i = containing(&l, path, l.len()).filter(|&i| l[i].target == path).ok_or_else(|| crate::why::inval())?;
+    let ro = attrs & ATTR_RDONLY != 0;
+    let fs = {
+        let mut l = ns.list.borrow_mut();
+        // path のマウント (前は根の inode でさがしていたので、bind した (根が同じ) あとのほうを変えていた)
+        let i = containing(&l, path, l.len()).filter(|&i| l[i].target == path).ok_or_else(|| crate::why::inval())?;
+        let m = &mut l[i];
+        if sb && !may_change_sb(m.root.id().0) {
+            return Err(-crate::cred::EPERM);
+        }
+        m.ro = ro;
+        m.attrs = attrs & !ATTR_RDONLY | if keep_atime { m.attrs & (ATTR_ATIME | ATTR_NODIRATIME) } else { 0 };
+        note_attrs(m.attrs, &m.root);
+        m.root.id().0
+    };
     if sb {
-        let fs = l[i].root.id().0;
-        drop(l);
         set_sb_ro(fs, ro);
-        l = ns.list.borrow_mut();
     }
-    let m = &mut l[i];
-    if ro {
-        ro_mark(&ns);
-    }
-    m.ro = ro;
-    drop(l);
-    ro_refresh();
+    mounts_changed(&ns);
     Ok(())
 }
 
@@ -1389,7 +1420,8 @@ pub fn check_writable(path: &str) -> Result<(), i64> {
     let deepest = l.iter().filter(|m| under(&m.target)).max_by_key(|m| m.target.len());
     let ro = match deepest {
         Some(m) => m.ro || sb_ro(m.root.id().0),
-        None => !SB_RO.get().is_empty() && sb_ro(root().id().0),
+        // 根: pivot_root したもの (か、印を変えたはじめの根) は、そのマウントの印も
+        None => ns.top.borrow().as_ref().is_some_and(|t| t.ro) || (!SB_RO.get().is_empty() && sb_ro(root().id().0)),
     };
     if ro { Err(-EROFS) } else { Ok(()) }
 }
@@ -1401,7 +1433,14 @@ pub static STRICT_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 /// マウントを見ずにすむ)
 static STRICT_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// ext4 のものを noexec でマウントしたことがあるか (あれば、実行できるように写すのは、マウントを見るふつうの道で:
+/// vm::fast_mmap_file)
+pub static NOEXEC_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn note_attrs(attrs: u32, root: &InodeRef) {
+    if attrs & ATTR_NOEXEC != 0 && root.fast_stat() {
+        NOEXEC_SEEN.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     if attrs & ATTR_ATIME == ATTR_STRICTATIME {
         STRICT_ANY.store(true, core::sync::atomic::Ordering::Relaxed);
         if root.page_cacheable() {
@@ -1593,7 +1632,6 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     }
     let gone = l.remove(i);
     EXPIRING.lock().retain(|&m| m != gone.id);
-    let mut was_ro = gone.ro;
     let mut roots = alloc::vec![gone.root.clone()];
     let mut ids = alloc::vec![gone.id];
     if detach {
@@ -1602,7 +1640,6 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
         while k < l.len() {
             if under(&l[k].target, &t) {
                 let m = l.remove(k);
-                was_ro |= m.ro;
                 roots.push(m.root.clone());
                 ids.push(m.id);
             } else {
@@ -1614,11 +1651,7 @@ pub fn umount(path: &str, flags: u64) -> Result<(), i64> {
     for id in ids {
         mnt_note(&ns, id, notify::FS_MNT_DETACH);
     }
-    if was_ro {
-        ro_refresh();
-    }
-    mount_at_refresh();
-    names_changed();
+    mounts_changed(&ns);
     // 閉じたファイルの棚 (file::Shelf) に、外したものの inode が残らないように
     crate::file::shelf_flush_all();
     // どこにもマウントしていないファイルシステムに知らせる (Linux の deactivate_super と kill_sb: FUSE は切る)
@@ -1733,8 +1766,7 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_id: (usize, u64)) -> Res
             f.set_root(r);
         }
     });
-    mount_at_refresh();
-    names_changed();
+    mounts_changed(&ns);
     crate::file::shelf_flush_all();
     for id in moved {
         mnt_note(&ns, id, notify::FS_MNT_ATTACH | notify::FS_MNT_DETACH);
@@ -1826,14 +1858,9 @@ pub fn detached_attach(id: u32, to: &str) -> Result<(), i64> {
         }
     }
     let ns = current_mnt();
-    if d.mounts.iter().any(|m| m.ro) {
-        ro_mark(&ns);
-    }
     let ids: Vec<u32> = d.mounts.iter().map(|m| m.id).collect();
     ns.list.borrow_mut().extend(d.mounts);
-    ro_refresh();
-    mount_at_refresh();
-    names_changed();
+    mounts_changed(&ns);
     for id in ids {
         mnt_note(&ns, id, notify::FS_MNT_ATTACH);
     }
@@ -1890,8 +1917,7 @@ pub fn move_mount(from: &str, to: &str) -> Result<(), i64> {
             }
         }
     });
-    mount_at_refresh();
-    names_changed();
+    mounts_changed(&ns);
     // 動かしたのは上のマウントだけ (下のものは親ごと)
     mnt_note(&ns, top, notify::FS_MNT_ATTACH | notify::FS_MNT_DETACH);
     Ok(())
@@ -1925,10 +1951,6 @@ pub fn set_mount_attrs(path: &str, set: u32, clr: u32, recursive: bool) -> Resul
         note_attrs(m.attrs, &m.root);
     };
     let ns = current_mnt();
-    if set & ATTR_RDONLY != 0 {
-        ro_mark(&ns);
-        RO_MOUNTED.store(true, core::sync::atomic::Ordering::SeqCst);
-    }
     if let Some(id) = detached_id(path) {
         if path != detached_path(id) {
             return Err(crate::why::inval());
@@ -1957,7 +1979,7 @@ pub fn set_mount_attrs(path: &str, set: u32, clr: u32, recursive: bool) -> Resul
             apply(m);
         }
     }
-    ro_refresh();
+    mounts_changed(&ns);
     Ok(())
 }
 
@@ -1965,13 +1987,12 @@ pub fn set_mount_attrs(path: &str, set: u32, clr: u32, recursive: bool) -> Resul
 /// どのマウントからも
 pub fn set_sb_ro(fs: usize, ro: bool) {
     if ro {
-        RO_MOUNTED.store(true, core::sync::atomic::Ordering::SeqCst);
-        drop(crate::smp::fs_lock());
         SB_RO.get().insert(fs);
     } else {
         SB_RO.get().remove(&fs);
     }
-    ro_refresh();
+    // どの namespace の表のものも、全体の版で古くなる
+    mounts_changed(&current_mnt());
 }
 
 /// 装置のないファイルシステム name があるか (fsopen: なければ ENODEV)
@@ -2002,27 +2023,6 @@ fn mount_of_in(ns: &MountNs, path: &str) -> (u64, bool) {
         Some(i) => (l[i].id as u64, path == l[i].target),
         None => (ns.root_id.get() as u64, path.is_empty()),
     }
-}
-
-/// はじめの namespace で、ファイルシステム fs のものがどのマウントにあるか (大きなロックなしの stat の表: statc。
-/// そこはパスのかわりに inode しか知らない)。fs をかぶせたマウントが 1 つだけなら (番号、ino がその根か)。bind で
-/// いくつにも見えているもの、どこにもないものは None (statc は覚えない)
-pub fn init_mount_of_fs(ino: &InodeRef) -> Option<(u64, bool)> {
-    let ns = init_mnt();
-    let l = ns.list.borrow();
-    let fs = ino.id().0;
-    let mut found = None;
-    let root = ROOT.get().clone();
-    if root.as_ref().is_some_and(|r| r.id().0 == fs) {
-        found = Some((ns.root_id.get() as u64, root.as_ref().is_some_and(|r| r.id() == ino.id())));
-    }
-    for m in l.iter().filter(|m| m.root.id().0 == fs) {
-        if found.is_some() {
-            return None;
-        }
-        found = Some((m.id as u64, m.root.id() == ino.id()));
-    }
-    found
 }
 
 /// mountinfo と /proc/mounts の名前の書き方 (Linux の mangle と seq_path: 空白、タブ、改行、\ を 8 進に。もとと種類は # も)
@@ -2328,12 +2328,14 @@ pub fn cross(mut i: InodeRef) -> InodeRef {
         return i;
     }
     // かぶせたものの根がまたマウント先なら、その上へ (重ねたマウント)。同じディレクトリに bind したときなどに
-    // 回りつづけないよう、1 つのマウントは 1 回だけ
-    // (表は小さいので、使った印は 64 個までビットで。それより多ければ、新しい 64 個だけを見る)
-    let base = l.len().saturating_sub(64);
-    let mut used = 0u64;
-    while let Some(k) = (base..l.len()).rev().find(|&k| used & (1 << (k - base)) == 0 && l[k].at == i.id()) {
-        used |= 1 << (k - base);
+    // 回りつづけないよう、1 つのマウントは 1 回だけ (使った印は、はじめの 64 個はビットで、先は Vec で)
+    let (mut used, mut more) = (0u64, Vec::new());
+    while let Some(k) = (0..l.len()).rev().find(|&k| l[k].at == i.id() && if k < 64 { used >> k & 1 == 0 } else { !more.contains(&k) }) {
+        if k < 64 {
+            used |= 1 << k;
+        } else {
+            more.push(k);
+        }
         i = l[k].root.clone();
     }
     i
@@ -2974,11 +2976,11 @@ pub fn dir_gen(dir: (usize, u64)) -> u64 {
 
 /// 大きなロックなしの stat (statc.rs) が覚えるもの: パスの覚えに norm (先頭 / なし、畳んだもの) があって、いまも正しく、
 /// 答えが ino (None なら「ない」) なら、通ったところ ((ディレクトリ, 名前) の statc の箱と、その版) と、だれでもは通れないディレクトリの
-/// (mode, uid, gid) と、リンクをたどらずに着いたか (たどったパスが norm のまま)。statc の版は、覚えがいまも正しいかを確かめる
+/// (mode, uid, gid) と、リンクをたどらずに着いたか (たどったパスが norm のまま) と、着いたところのマウント (mount_word)。statc の版は、覚えがいまも正しいかを確かめる
 /// 前に読む: 大きなロックなしの作る・消す (fastdir.rs) は、書きかえてから vfs の版を進め、それから statc の版を進めるので、
 /// 確かめたあとに変わったものは、読んだ版が古い
 #[allow(clippy::type_complexity)]
-pub fn fast_stat_trail(norm: &str, follow: bool, ino: Option<&InodeRef>) -> Option<(Vec<(usize, u64)>, Vec<(u32, u32, u32)>, bool)> {
+pub fn fast_stat_trail(norm: &str, follow: bool, ino: Option<&InodeRef>) -> Option<(Vec<(usize, u64)>, Vec<(u32, u32, u32)>, bool, u64)> {
     if PATHS_ALL.load(core::sync::atomic::Ordering::Relaxed) {
         return None;
     }
@@ -2996,8 +2998,8 @@ pub fn fast_stat_trail(norm: &str, follow: bool, ino: Option<&InodeRef>) -> Opti
     if !e.fresh() {
         return None;
     }
-    let plain = e.found.as_ref().is_some_and(|(walked, _)| walked == norm);
-    Some((dirs, e.gates.iter().map(|g| (g.mode, g.uid, g.gid)).collect(), plain))
+    let (plain, mnt) = e.found.as_ref().map_or((false, 0), |(walked, _)| (walked == norm, mount_word(walked)));
+    Some((dirs, e.gates.iter().map(|g| (g.mode, g.uid, g.gid)).collect(), plain, mnt))
 }
 
 /// いま覚えている数と、そのうちないもの (/proc/bkl)

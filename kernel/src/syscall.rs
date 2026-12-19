@@ -145,7 +145,10 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     // seccomp: かかっていれば、フィルタの答えにしたがう (security::seccomp_permit_syscall。s は写して持つ: user notification
     // で眠るあいだに、ほかのスレッドの TSYNC で入れかわっても消えないように)。tracer が PTRACE_O_SUSPEND_SECCOMP で止めて
     // いれば見ない (CRIU が restore するあいだ)
-    if let Some(s) = p.cred.seccomp.clone().filter(|_| !p.seccomp_suspended()) {
+    // 引数によらずいつも許す番号なら、フィルタは動かさない (Linux の seccomp_cache_check_allow)
+    if !p.seccomp_allows(nr)
+        && let Some(s) = p.cred.seccomp.clone().filter(|_| !p.seccomp_suspended())
+    {
         let args = [a[0], a[1], a[2], a[3], a[4], a[5]];
         let mut permit = crate::security::seccomp_permit_syscall(&s, nr, &args, tf.pc());
         // SECCOMP_RET_TRACE (Linux の __seccomp_filter): PTRACE_O_TRACESECCOMP の tracer がいなければ ENOSYS。いれば
@@ -190,9 +193,9 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
                 crate::debug::trace_sys_exit(nr, -ENOSYS);
                 return None;
             }
-            crate::security::Permit::Kill => {
+            crate::security::Permit::Kill(sig) => {
                 println!("seccomp: pid {} killed at syscall {}", proc::current().pid, nr);
-                proc::die(signal::SIGSYS);
+                proc::die(sig);
             }
             // user notification: listener が答えた値で返す (CONTINUE ならそのままシステムコールを: Allow)
             crate::security::Permit::Return(v) => {
@@ -629,15 +632,19 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
     // すべてのシステムコールがまずここを通るので、写すのは引数 (x0〜x5) と番号だけ
     let (nr, a) = crate::arch::legacy::canon(tf.sysno(), tf.args());
     let p = proc::current();
-    // seccomp がかかっていれば、フィルタを通すためにふつうの道へ。PID の namespace の中も (番号を読みかえる)
+    // seccomp のフィルタが引数によらずいつも許す番号でなければ、フィルタを通すためにふつうの道へ (番号は呼んだままのもの)。
     // LSM のラベルのついたもの (AppArmor のプロファイル) も (決まりを見るのはふつうの道だけ)
     // 監査のシステムコールのルールがあれば、入れもののあるスレッドも (入口と出口でルールを見る)
-    if p.has_cred_work(proc::CRED_SECCOMP | proc::CRED_PTRACE) || p.pid_ns.is_some() || p.cred.ns.user.is_some() || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
+    if p.has_cred_work(proc::CRED_PTRACE) || !p.seccomp_allows(tf.sysno()) || p.cred.label.is_some() || (p.audit.is_some() && crate::security::AUDIT_N_RULES.load(core::sync::atomic::Ordering::Relaxed) != 0) {
         return false;
     }
     let r = match nr {
-        GETPID => p.tgid as i64,
-        GETTID => p.pid as i64,
+        // PID の namespace の中では、そこの番号。ほかの人の番号 (親、グループ、代表でないスレッドの代表) は表から引くので、
+        // ふつうの道へ
+        GETPID if p.pid_ns.is_none() => p.tgid as i64,
+        GETPID if p.is_leader() => p.vpid as i64,
+        GETTID => if p.pid_ns.is_none() { p.pid as i64 } else { p.vpid as i64 },
+        GETPPID | GETPGID | GETSID if p.pid_ns.is_some() => return false,
         GETPPID => p.ppid as i64,
         // 自分 (代表) のグループとセッション。Linux も大きなロックなしに読む (rcu_read_lock だけ)。
         // スレッドは代表を表から探すので、ふつうの道へ
@@ -648,10 +655,10 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
             p.robust_list = a[0] as usize;
             0
         }
-        GETUID => p.cred.uid as i64,
-        GETEUID => p.cred.euid as i64,
-        GETGID => p.cred.gid as i64,
-        GETEGID => p.cred.egid as i64,
+        GETUID => crate::ns::show_uid(p.cred.uid) as i64,
+        GETEUID => crate::ns::show_uid(p.cred.euid) as i64,
+        GETGID => crate::ns::show_gid(p.cred.gid) as i64,
+        GETEGID => crate::ns::show_gid(p.cred.egid) as i64,
         // 自分のスレッドの CPU の時計 (3) まで。プロセスやほかのものの CPU の時計、知らない時計はふつうの道へ
         CLOCK_GETTIME if matches!(a[0], 0 | 1 | 3..=7 | 11) => {
             let ns = match a[0] {

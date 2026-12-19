@@ -15,7 +15,7 @@
 // 新しい UTS の中ではホスト名を変えられる (外には見えないので、root でなくても)
 // /proc/PID/ns/uts は「uts:[番号]」へのリンク (同じものか見分けるため)。開くと nsfs の口 (NsInode: その namespace を
 // 持っておく) になり、setns でそこへ入れる (下の「setns と nsfs」)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, Once};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -252,7 +252,7 @@ pub fn renew(c: &mut crate::cred::Cred, flags: u64) -> Result<(), i64> {
         }
         // LSM (landlock の NAMESPACE_USE: Linux の security_namespace_init)
         crate::security::namespace_init(c, CLONE_NEWUSER)?;
-        let u = Rc::new(User { id: next_id(), owner: c.euid, owner_gid: c.egid, maps: RefCell::new(Maps::default()) });
+        let u = Rc::new(User { id: next_id(), owner: c.euid, owner_gid: c.egid, maps: Maps::new() });
         USERS.get().insert(u.id, Rc::downgrade(&u));
         c.ns.user = Some(u);
         c.enter_user_ns();
@@ -560,7 +560,7 @@ pub struct User {
     /// 作った人 (外の euid / egid)
     pub owner: u32,
     pub owner_gid: u32,
-    pub maps: RefCell<Maps>,
+    pub maps: Maps,
 }
 
 /// ユーザーの namespace を番号から (ns_capable が、持ち主の namespace を作った人を見る)
@@ -572,31 +572,72 @@ impl Drop for User {
     }
 }
 
-/// (中の番号, 外の番号, いくつ) の並び。None はまだ書いていない
-#[derive(Default)]
+/// (中の番号, 外の番号, いくつ) の並び。どれも書けるのは 1 度だけなので、Once に (大きなロックなしの stat や許しも読む:
+/// syscall::fast)。入っていなければ、まだ書いていない
 pub struct Maps {
-    pub uid: Option<Vec<(u32, u32, u32)>>,
-    pub gid: Option<Vec<(u32, u32, u32)>>,
+    pub uid: Once<Map>,
+    pub gid: Once<Map>,
     /// projid_map (ディスクの割りあての project id: aios は使わない。覚えて見せるだけ)
-    pub projid: Option<Vec<(u32, u32, u32)>>,
-    pub setgroups_deny: bool,
+    pub projid: Once<Map>,
+    pub setgroups_deny: core::sync::atomic::AtomicBool,
+}
+
+impl Maps {
+    fn new() -> Maps {
+        Maps { uid: Once::new(), gid: Once::new(), projid: Once::new(), setgroups_deny: core::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn deny(&self) -> bool {
+        self.setgroups_deny.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// 地図 1 つ: はじめの n こ (Linux の UID_GID_MAP_MAX_BASE_EXTENTS と同じ 5 つまで。ヒープを使わないので、Once に入れたまま
+/// User といっしょに消える)
+#[derive(Clone, Copy)]
+pub struct Map {
+    n: usize,
+    e: [(u32, u32, u32); 5],
+}
+
+impl Map {
+    /// /proc/PID/uid_map などに書いたもの (1 行に 1 つ: 中、外、いくつ)
+    fn parse(text: &[u8]) -> Result<Map, i64> {
+        let text = core::str::from_utf8(text).map_err(|_| crate::why::inval())?;
+        let mut m = Map { n: 0, e: [(0, 0, 0); 5] };
+        for l in text.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<u32> = l.split_whitespace().map(|x| x.parse().map_err(|_| crate::why::inval())).collect::<Result<_, i64>>()?;
+            if f.len() != 3 || f[2] == 0 || f[0].checked_add(f[2]).is_none() || f[1].checked_add(f[2]).is_none() || m.n == m.e.len() {
+                return Err(crate::why::inval());
+            }
+            m.e[m.n] = (f[0], f[1], f[2]);
+            m.n += 1;
+        }
+        if m.n == 0 { Err(crate::why::inval()) } else { Ok(m) }
+    }
+}
+
+/// 地図の中身 (まだなら空)
+// [lockless]
+fn entries(m: &Once<Map>) -> &[(u32, u32, u32)] {
+    m.get().map_or(&[], |m| &m.e[..m.n])
 }
 
 // [lockless]
-fn inside(map: &Option<Vec<(u32, u32, u32)>>, out: u32) -> u32 {
-    map.iter().flatten().find(|&&(_, o, n)| out >= o && out - o < n).map_or(OVERFLOW, |&(i, o, _)| i + (out - o))
+fn inside(map: &Once<Map>, out: u32) -> u32 {
+    entries(map).iter().find(|&&(_, o, n)| out >= o && out - o < n).map_or(OVERFLOW, |&(i, o, _)| i + (out - o))
 }
 
 // [lockless]
-fn outside(map: &Option<Vec<(u32, u32, u32)>>, ins: u32) -> Option<u32> {
-    map.iter().flatten().find(|&&(i, _, n)| ins >= i && ins - i < n).map(|&(i, o, _)| o + (ins - i))
+fn outside(map: &Once<Map>, ins: u32) -> Option<u32> {
+    entries(map).iter().find(|&&(i, _, n)| ins >= i && ins - i < n).map(|&(i, o, _)| o + (ins - i))
 }
 
 /// いまのプロセスから見た uid (外の番号 u を中の番号に)
 // [lockless]
 pub fn show_uid(u: u32) -> u32 {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) => inside(&n.maps.borrow().uid, u),
+        Some(n) => inside(&n.maps.uid, u),
         None => u,
     }
 }
@@ -604,7 +645,7 @@ pub fn show_uid(u: u32) -> u32 {
 /// show_uid と同じだが、地図にないものは -1 (from_kuid: /proc/PID/loginuid)
 pub fn show_uid_raw(u: u32) -> u32 {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if u != u32::MAX => n.maps.borrow().uid.iter().flatten().find(|&&(_, o, c)| u >= o && u - o < c).map_or(u32::MAX, |&(i, o, _)| i + (u - o)),
+        Some(n) if u != u32::MAX => entries(&n.maps.uid).iter().find(|&&(_, o, c)| u >= o && u - o < c).map_or(u32::MAX, |&(i, o, _)| i + (u - o)),
         _ => u,
     }
 }
@@ -612,7 +653,7 @@ pub fn show_uid_raw(u: u32) -> u32 {
 /// show_uid_raw の gid
 pub fn show_gid_raw(g: u32) -> u32 {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if g != u32::MAX => n.maps.borrow().gid.iter().flatten().find(|&&(_, o, c)| g >= o && g - o < c).map_or(u32::MAX, |&(i, o, _)| i + (g - o)),
+        Some(n) if g != u32::MAX => entries(&n.maps.gid).iter().find(|&&(_, o, c)| g >= o && g - o < c).map_or(u32::MAX, |&(i, o, _)| i + (g - o)),
         _ => g,
     }
 }
@@ -620,7 +661,7 @@ pub fn show_gid_raw(g: u32) -> u32 {
 // [lockless]
 pub fn show_gid(g: u32) -> u32 {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) => inside(&n.maps.borrow().gid, g),
+        Some(n) => inside(&n.maps.gid, g),
         None => g,
     }
 }
@@ -630,7 +671,7 @@ pub fn show_gid(g: u32) -> u32 {
 // [lockless]
 pub fn is_root_kuid(c: &crate::cred::Cred, u: u32) -> bool {
     match &c.ns.user {
-        Some(n) => outside(&n.maps.borrow().uid, 0) == Some(u),
+        Some(n) => outside(&n.maps.uid, 0) == Some(u),
         None => u == 0,
     }
 }
@@ -640,8 +681,7 @@ pub fn is_root_kuid(c: &crate::cred::Cred, u: u32) -> bool {
 pub fn may_setgroups(c: &crate::cred::Cred) -> bool {
     match &c.ns.user {
         Some(n) => {
-            let m = n.maps.borrow();
-            m.gid.is_some() && !m.setgroups_deny
+            n.maps.gid.get().is_some() && !n.maps.deny()
         }
         None => true,
     }
@@ -659,8 +699,7 @@ pub fn rootid_owns(c: &crate::cred::Cred, u: u32) -> bool {
 pub fn inode_mapped(c: &crate::cred::Cred, uid: u32, gid: u32) -> bool {
     match &c.ns.user {
         Some(n) => {
-            let m = n.maps.borrow();
-            inside(&m.uid, uid) != OVERFLOW && inside(&m.gid, gid) != OVERFLOW
+            inside(&n.maps.uid, uid) != OVERFLOW && inside(&n.maps.gid, gid) != OVERFLOW
         }
         None => true,
     }
@@ -669,14 +708,14 @@ pub fn inode_mapped(c: &crate::cred::Cred, uid: u32, gid: u32) -> bool {
 /// システムコールの引数の uid (中の番号) を外の番号に。-1 (変えない) はそのまま、地図になければ EINVAL
 pub fn take_uid(u: u32) -> Result<u32, i64> {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if u != u32::MAX => outside(&n.maps.borrow().uid, u).ok_or_else(|| crate::why::inval()),
+        Some(n) if u != u32::MAX => outside(&n.maps.uid, u).ok_or_else(|| crate::why::inval()),
         _ => Ok(u),
     }
 }
 
 pub fn take_gid(g: u32) -> Result<u32, i64> {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if g != u32::MAX => outside(&n.maps.borrow().gid, g).ok_or_else(|| crate::why::inval()),
+        Some(n) if g != u32::MAX => outside(&n.maps.gid, g).ok_or_else(|| crate::why::inval()),
         _ => Ok(g),
     }
 }
@@ -684,9 +723,7 @@ pub fn take_gid(g: u32) -> Result<u32, i64> {
 /// /proc/PID/uid_map と gid_map の中身 (はじめの namespace は 0 0 4294967295)
 pub fn map_text(u: &Option<Rc<User>>, gid: bool) -> alloc::string::String {
     let Some(u) = u else { return "         0          0 4294967295\n".into() };
-    let m = u.maps.borrow();
-    let map = if gid { &m.gid } else { &m.uid };
-    map.iter().flatten().map(|(i, o, n)| alloc::format!("{:>10} {:>10} {:>10}\n", i, o, n)).collect()
+    entries(if gid { &u.maps.gid } else { &u.maps.uid }).iter().map(|(i, o, n)| alloc::format!("{:>10} {:>10} {:>10}\n", i, o, n)).collect()
 }
 
 /// /proc/PID/uid_map (gid_map) に書く。u は書かれるプロセスの namespace
@@ -699,37 +736,22 @@ pub fn write_map(u: &Option<Rc<User>>, gid: bool, text: &[u8]) -> Result<(), i64
     if !own && !root() {
         return Err(-EPERM);
     }
-    let text = core::str::from_utf8(text).map_err(|_| crate::why::inval())?;
-    let mut lines = Vec::new();
-    for l in text.lines().filter(|l| !l.trim().is_empty()) {
-        let f: Vec<u32> = l.split_whitespace().map(|x| x.parse().map_err(|_| crate::why::inval())).collect::<Result<_, i64>>()?;
-        if f.len() != 3 || f[2] == 0 || f[0].checked_add(f[2]).is_none() || f[1].checked_add(f[2]).is_none() {
-            return Err(crate::why::inval());
-        }
-        lines.push((f[0], f[1], f[2]));
-    }
-    if lines.is_empty() || lines.len() > 5 {
-        return Err(crate::why::inval());
-    }
-    let mut m = u.maps.borrow_mut();
+    let map = Map::parse(text)?;
+    let m = &u.maps;
     // 自分の番号 1 つだけなら、作った人はケーパビリティなしで (Linux の new_idmap_permitted)
     let id = if gid { u.owner_gid } else { u.owner };
-    let simple = own && lines.len() == 1 && lines[0].1 == id && lines[0].2 == 1 && (!gid || m.setgroups_deny);
+    let simple = own && map.n == 1 && map.e[0].1 == id && map.e[0].2 == 1 && (!gid || m.deny());
     if !simple && !root() {
         return Err(-EPERM);
     }
-    let slot = if gid { &mut m.gid } else { &mut m.uid };
-    if slot.is_some() {
-        return Err(-EPERM);
-    }
-    *slot = Some(lines);
-    Ok(())
+    // もう書いてあれば EPERM
+    if if gid { &m.gid } else { &m.uid }.set(map) { Ok(()) } else { Err(-EPERM) }
 }
 
 /// /proc/PID/projid_map: init のものは 0 0 4294967295、作った namespace のものは書くまで空
 pub fn projid_text(u: &Option<Rc<User>>) -> alloc::string::String {
     let Some(u) = u else { return "         0          0 4294967295\n".into() };
-    u.maps.borrow().projid.iter().flatten().map(|(i, o, n)| alloc::format!("{:>10} {:>10} {:>10}\n", i, o, n)).collect()
+    entries(&u.maps.projid).iter().map(|(i, o, n)| alloc::format!("{:>10} {:>10} {:>10}\n", i, o, n)).collect()
 }
 
 /// projid_map を書く (Linux の proc_projid_map_write と map_write: ケーパビリティは要らない。書く人はその namespace か
@@ -740,30 +762,15 @@ pub fn write_projid(u: &Option<Rc<User>>, text: &[u8]) -> Result<(), i64> {
     if !me.ns.user.as_ref().is_none_or(|n| Rc::ptr_eq(n, u)) {
         return Err(-EPERM);
     }
-    let text = core::str::from_utf8(text).map_err(|_| crate::why::inval())?;
-    let mut lines = Vec::new();
-    for l in text.lines().filter(|l| !l.trim().is_empty()) {
-        let f: Vec<u32> = l.split_whitespace().map(|x| x.parse().map_err(|_| crate::why::inval())).collect::<Result<_, i64>>()?;
-        if f.len() != 3 || f[2] == 0 || f[0].checked_add(f[2]).is_none() || f[1].checked_add(f[2]).is_none() {
-            return Err(crate::why::inval());
-        }
-        lines.push((f[0], f[1], f[2]));
-    }
-    if lines.is_empty() || lines.len() > 5 {
-        return Err(crate::why::inval());
-    }
-    let mut m = u.maps.borrow_mut();
-    if m.projid.is_some() {
-        return Err(-EPERM);
-    }
-    m.projid = Some(lines);
-    Ok(())
+    let map = Map::parse(text)?;
+    let m = &u.maps;
+    if m.projid.set(map) { Ok(()) } else { Err(-EPERM) }
 }
 
 /// /proc/PID/setgroups: "allow" か "deny" (gid_map を書く前だけ変えられる)
 pub fn setgroups_text(u: &Option<Rc<User>>) -> &'static str {
     match u {
-        Some(u) if u.maps.borrow().setgroups_deny => "deny\n",
+        Some(u) if u.maps.deny() => "deny\n",
         _ => "allow\n",
     }
 }
@@ -774,13 +781,13 @@ pub fn write_setgroups(u: &Option<Rc<User>>, text: &[u8]) -> Result<(), i64> {
     if me.euid != u.owner && !(me.ns.user.is_none() && me.capable(crate::cred::CAP_SYS_ADMIN)) {
         return Err(-EPERM);
     }
-    let mut m = u.maps.borrow_mut();
-    if m.gid.is_some() {
+    let m = &u.maps;
+    if m.gid.get().is_some() {
         return Err(-EPERM);
     }
     match core::str::from_utf8(text).map(|t| t.trim()) {
-        Ok("deny") => m.setgroups_deny = true,
-        Ok("allow") if !m.setgroups_deny => {}
+        Ok("deny") => m.setgroups_deny.store(true, core::sync::atomic::Ordering::Relaxed),
+        Ok("allow") if !m.deny() => {}
         _ => return Err(crate::why::inval()),
     }
     Ok(())

@@ -1391,9 +1391,16 @@ fn open_path(dirfd: i64, pathp: usize, flags: u64, mode: u64) -> R {
         }
         r => r?,
     };
-    // 大きなロックなしの open が、いまの答えを表で確かめてから来たもの (棚になかった) は、覚えなおさない
-    if learn && found.1.fast_stat() && !crate::statc::seen_take(proc::current().pid, pathp) {
-        crate::statc::learn(&path, true, &found.1, mgtime(&found.1));
+    // 大きなロックなしの open が、いまの答えを表で確かめてから来たもの (棚になかった) は、覚えなおさない。新しく開くには
+    // 親のディレクトリも表にいる (fastdir::fast_open) ので、なければそれを
+    if learn && found.1.fast_stat() {
+        if !crate::statc::seen_take(proc::current().pid, pathp) {
+            crate::statc::learn(&path, true, &found.1, mgtime(&found.1));
+        } else if crate::statc::dir_of(proc::current(), dir_of(&found.0).as_bytes()).is_none()
+            && let Ok((full, dir)) = vfs::lookup("", dir_of(&found.0), true)
+        {
+            crate::statc::learn_dir(&alloc::format!("/{}", full), &dir, mgtime(&dir));
+        }
     }
     open_found(Ok(found), flags, mode)
 }
@@ -3953,15 +3960,17 @@ pub fn path_fd(ino: InodeRef, path: String, cloexec: bool) -> Result<(i64, FileR
     Ok((fd as i64, f))
 }
 
+const MS_NOATIME: u64 = 1024;
+const MS_NODIRATIME: u64 = 2048;
+const MS_RELATIME: u64 = 1 << 21;
+const MS_STRICTATIME: u64 = 1 << 24;
+
 /// mount(2) の MS_* からマウントの印 (vfs::ATTR_*: Linux の path_mount の mnt_flags)
 fn ms_attrs(flags: u64) -> u32 {
     const MS_NOSUID: u64 = 2;
     const MS_NODEV: u64 = 4;
     const MS_NOEXEC: u64 = 8;
     const MS_NOSYMFOLLOW: u64 = 256;
-    const MS_NOATIME: u64 = 1024;
-    const MS_NODIRATIME: u64 = 2048;
-    const MS_STRICTATIME: u64 = 1 << 24;
     let mut a = 0;
     for (ms, at) in [(MS_NOSUID, vfs::ATTR_NOSUID), (MS_NODEV, vfs::ATTR_NODEV), (MS_NOEXEC, vfs::ATTR_NOEXEC), (MS_NODIRATIME, vfs::ATTR_NODIRATIME), (MS_NOSYMFOLLOW, vfs::ATTR_NOSYMFOLLOW)] {
         if flags & ms != 0 {
@@ -4013,7 +4022,10 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
     // (Linux の do_reconfigure_mnt)、なければファイルシステムも (do_remount: SB_RDONLY も)
     if flags & MS_REMOUNT != 0 {
         let (full, _) = vfs::lookup(&cwd, &target, true)?;
-        vfs::remount(&full, flags & MS_RDONLY != 0, flags & MS_BIND == 0)?;
+        let ro = if flags & MS_RDONLY != 0 { vfs::ATTR_RDONLY } else { 0 };
+        // atime のしかたを言わなければ、前のまま (Linux の path_mount)
+        let keep_atime = flags & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0;
+        vfs::remount(&full, ms_attrs(flags) | ro, keep_atime, flags & MS_BIND == 0)?;
         return Ok(0);
     }
     let (full, dir) = vfs::lookup(&cwd, &target, true)?;
