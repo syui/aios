@@ -285,13 +285,17 @@ pub fn idle(on: bool) {
             timer_arm(h);
             return;
         }
-        if cpu == 1 {
+        // 周波数の頼みが高いままなら、低くなるまで 2 tick おきに起きて見なおす (arch の pstate.rs)
+        if crate::arch::pstate::high() {
+            timer_arm(counter() + freq() * 2 / HZ);
+        } else if cpu == 1 {
             timer_arm(counter() + WATCH_SECS * freq());
         } else {
             timer_off();
         }
     } else {
         rearm();
+        crate::arch::pstate::update();
     }
 }
 
@@ -316,6 +320,7 @@ pub fn tick() -> bool {
         return false;
     }
     crate::proc::account_tick();
+    crate::arch::pstate::update();
     // 粗い時計 (どの CPU でも: cpu0 が長く割り込みを止めていても進む)
     COARSE.fetch_max(uptime_ns(), Ordering::Relaxed);
     if crate::smp::id() != 0 {

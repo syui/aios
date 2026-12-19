@@ -12,6 +12,7 @@
 //                                                    など: Linux の input_dev) と、その下の eventN へのリンク。
 //                                                    /sys/dev/char/13:N も eventN へのリンク
 //   /sys/devices/system/cpu/{online,possible,present} と cpuN/online
+//   /sys/devices/system/cpu/{cpufreq,intel_pstate}  周波数 (syscpufreq.rs。決めるもののある機械だけ)
 //   /sys/devices/system/cpu/vulnerabilities/*       Spectre / Meltdown などの様子 (cpuvuln.rs。Linux 7.3 と同じ 19 のファイル)
 //   /sys/kernel/security                             securityfs をかぶせるところ (securityfs.rs)
 //   /sys/kernel/cgroup/{delegate,features}           cgroup2 の任せてよいファイルとマウントのオプション (cgroup.rs)
@@ -292,6 +293,8 @@ enum Node {
     Tty(crate::systty::T),
     /// misc の装置 (/sys/class/misc、/sys/devices/virtual/misc、/sys/dev/char の 10:N: sysmisc.rs が中を決める)
     Misc(crate::sysmisc::T),
+    /// CPU の周波数 (/sys/devices/system/cpu の cpufreq と intel_pstate: syscpufreq.rs が中を決める)
+    Freq(crate::syscpufreq::T),
     /// /sys/devices/virtual/input (uhid の入力の装置)
     VirtualInput,
     /// /sys/devices/virtual と net (lo など、装置のないネットのインターフェース)
@@ -1228,6 +1231,7 @@ impl SysInode {
             Node::AcpiNs(a) => crate::sysacpi::ino(a),
             Node::Tty(t) => crate::systty::ino(t),
             Node::Misc(m) => crate::sysmisc::ino(m),
+            Node::Freq(t) => crate::syscpufreq::ino(t),
             Node::QueueFile(i) => 0x200 + i as u64,
             Node::Iosched => 0x240,
             Node::IoschedFile(i) => 0x241 + i as u64,
@@ -1337,6 +1341,7 @@ impl SysInode {
             || matches!(self.node, Node::AcpiNs(a) if crate::sysacpi::is_dir(a))
             || matches!(self.node, Node::Tty(t) if crate::systty::is_dir(t))
             || matches!(self.node, Node::Misc(m) if crate::sysmisc::is_dir(m))
+            || matches!(self.node, Node::Freq(t) if crate::syscpufreq::is_dir(t))
     }
 
     /// 親のディレクトリ (/sys は /sys)
@@ -1415,6 +1420,11 @@ impl SysInode {
                 crate::systty::Up::DevChar => Node::DevChar,
                 crate::systty::Up::Platform => Node::Platform,
                 crate::systty::Up::Plat => uart_plat().map_or(Node::Platform, Node::VPlat),
+            },
+            Node::Freq(t) => match crate::syscpufreq::parent(t) {
+                crate::syscpufreq::Up::T(p) => Node::Freq(p),
+                crate::syscpufreq::Up::Cpu => Node::Cpu,
+                crate::syscpufreq::Up::CpuN(n) => Node::CpuN(n),
             },
             Node::Misc(m) => match crate::sysmisc::parent(m) {
                 crate::sysmisc::Up::T(p) => Node::Misc(p),
@@ -1542,6 +1552,9 @@ impl SysInode {
         }
         if let Node::Misc(m) = self.node {
             return crate::sysmisc::link(m);
+        }
+        if let Node::Freq(t) = self.node {
+            return crate::syscpufreq::link(t);
         }
         match self.node {
             Node::BusPciLink(i) => return Some(format!("../../../devices/{}", crate::pci::path(i as usize))),
@@ -1914,6 +1927,7 @@ impl Inode for SysInode {
             Node::AcpiNs(a) => S_IFREG | crate::sysacpi::mode(a),
             Node::Tty(t) => S_IFREG | crate::systty::mode(t),
             Node::Misc(m) => S_IFREG | crate::sysmisc::mode(m),
+            Node::Freq(t) => S_IFREG | crate::syscpufreq::mode(t),
             Node::BusVirtioFile(k) | Node::BusPlatFile(k) => S_IFREG | EV_BUS_FILES[k as usize].1,
             Node::VirtioDrvFile(..) | Node::BusPciDrvFile(..) | Node::PlatDrvFile(..) => S_IFREG | 0o200,
             Node::BusPciFile(k) => S_IFREG | crate::pci::BUS_FILES[k as usize].1,
@@ -1997,6 +2011,9 @@ impl Inode for SysInode {
         } else if let Node::Misc(m) = self.node {
             v = crate::sysmisc::read(m)?;
             &v[..]
+        } else if let Node::Freq(t) = self.node {
+            v = crate::syscpufreq::read(t)?;
+            &v[..]
         } else if let Node::AcpiTable(i) = self.node {
             if !crate::cred::current().capable(crate::cred::CAP_DAC_READ_SEARCH) {
                 return Err(-EACCES);
@@ -2050,6 +2067,7 @@ impl Inode for SysInode {
             Node::AcpiNs(a) => crate::sysacpi::write(a, b),
             Node::Tty(t) => crate::systty::write(t, b),
             Node::Misc(m) => crate::sysmisc::write(m, b),
+            Node::Freq(t) => crate::syscpufreq::write(t, b),
             // ディスクの変わったかを見に行く間 (aios は見に行かない: 受けとるだけ)
             Node::DiskFile(8) => Ok(b.len()),
             // queue/ のつまみと、エレベーターのつまみ (blkqueue.rs)
@@ -2211,6 +2229,9 @@ impl Inode for SysInode {
             Node::Scsi(n) => Node::Scsi(crate::sysscsi::lookup(n, name)?),
             Node::Tty(t) => Node::Tty(crate::systty::lookup(t, name)?),
             Node::Misc(m) => Node::Misc(crate::sysmisc::lookup(m, name)?),
+            Node::Freq(t) => Node::Freq(crate::syscpufreq::lookup(t, name)?),
+            Node::Cpu if let Some(c) = crate::syscpufreq::under_cpu().into_iter().find(|c| c.0 == name) => Node::Freq(c.1),
+            Node::CpuN(n) if let Some(c) = crate::syscpufreq::under_cpun(n).filter(|c| c.0 == name) => Node::Freq(c.1),
             Node::Bus if let Some(c) = crate::systty::buses().into_iter().find(|c| c.0 == name) => Node::Tty(c.1),
             Node::Bus if name == "acpi" && crate::sysacpi::present() => Node::AcpiNs(crate::sysacpi::A::Bus),
             Node::AcpiNs(a) => Node::AcpiNs(crate::sysacpi::lookup(a, name)?),
@@ -2865,6 +2886,11 @@ impl Inode for SysInode {
                     add(name, Node::Tty(c));
                 }
             }
+            Node::Freq(t) => {
+                for (name, c) in crate::syscpufreq::children(t) {
+                    add(name, Node::Freq(c));
+                }
+            }
             Node::Misc(m) => {
                 for (name, c) in crate::sysmisc::children(m) {
                     add(name, Node::Misc(c));
@@ -3247,6 +3273,9 @@ impl Inode for SysInode {
                     add(format!("cpu{}", n), Node::CpuN(n as u16));
                 }
                 add("vulnerabilities".into(), Node::Vulns);
+                for (name, t) in crate::syscpufreq::under_cpu() {
+                    add(name, Node::Freq(t));
+                }
             }
             Node::Vulns => {
                 for (i, f) in VULN_FILES.iter().enumerate() {
@@ -3255,6 +3284,9 @@ impl Inode for SysInode {
             }
             Node::CpuN(n) => {
                 add("online".into(), Node::CpuOnline(n));
+                if let Some((name, t)) = crate::syscpufreq::under_cpun(n) {
+                    add(name, Node::Freq(t));
+                }
                 if crate::sysacpi::cpu_fw(n) {
                     add("firmware_node".into(), Node::AcpiNs(crate::sysacpi::A::FwCpu(n)));
                 }

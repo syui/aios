@@ -86,6 +86,7 @@ pub fn cpuinfo(i: usize) -> String {
     let family = (v >> 8 & 0xf) + if v >> 8 & 0xf == 0xf { v >> 20 & 0xff } else { 0 };
     let model = (v >> 4 & 0xf) | if matches!(v >> 8 & 0xf, 6 | 0xf) { (v >> 16 & 0xf) << 4 } else { 0 };
     let hz = super::cpu::counter_freq();
+    let khz = super::pstate::khz(i);
     let phys = if has_leaf(0x8000_0008) { cpuid(0x8000_0008, 0)[0] } else { 0x3024 };
     alloc::format!(
         "processor\t: {}\nvendor_id\t: {}\ncpu family\t: {}\nmodel\t\t: {}\nmodel name\t: {}\nstepping\t: {}\nmicrocode\t: {:#x}\ncpu MHz\t\t: {}.{:03}\nphysical id\t: 0\nsiblings\t: {}\ncore id\t\t: {}\ncpu cores\t: {}\napicid\t\t: {}\ninitial apicid\t: {}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {}\nwp\t\t: yes\nflags\t\t: {}\nbugs\t\t: {}\nbogomips\t: {}.{:02}\nclflush size\t: {}\ncache_alignment\t: 64\naddress sizes\t: {} bits physical, {} bits virtual\npower management:\n\n",
@@ -96,8 +97,8 @@ pub fn cpuinfo(i: usize) -> String {
         model_name(),
         v & 0xf,
         super::microcode::revision(),
-        hz / 1_000_000,
-        hz / 1000 % 1000,
+        khz / 1000,
+        khz % 1000,
         crate::smp::online(),
         i,
         crate::smp::online(),

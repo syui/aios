@@ -580,6 +580,24 @@ Linux の UNMAP_KERNEL_AT_EL0 (trap.rs と memlayout.rs)。Meltdown に当たる
 - KPTI: `kpti=1` の QEMU (cortex-a72) で ctests が 149 こ通る。Meltdown に当たる QEMU の a64fx で起きて自動で入る
 - ファームウェアの手当てと、当たる CPU のほんものの機械でのくらべは doc/todo.json の kpti-bhb
 
+## CPU の周波数 (x86_64 の Intel)
+
+Linux の intel_pstate の active mode と同じ (pstate.rs。つまみは syscpufreq.rs)。ファームウェアがいちばん低いところに置いたままの機械は、OS が
+頼まなければ、ずっとそのまま走る。
+
+- CPU ごとに 10 ms おき (tick と、眠りから戻ったとき) に忙しさを見て、忙しさ × いちばん高い P-state × 1.25 を頼む。tick を止めて眠る CPU は、
+  頼みが低くなるまで 20 ms おきに起きる
+- `/sys/devices/system/cpu/cpufreq/policyN` の `scaling_governor` (powersave と performance)、`scaling_max_freq`、`scaling_min_freq`、
+  `scaling_cur_freq` と、`/sys/devices/system/cpu/intel_pstate` の `no_turbo`、`max_perf_pct`、`min_perf_pct`。/proc/cpuinfo の cpu MHz は、
+  APERF と MPERF の比
+- 引数は Linux と同じ `intel_pstate=disable` と `cpufreq.default_governor=performance`
+- 頼んでも速くならないときは、カーネルの記録の `intel_pstate:` を見る。`PROCHOT# is asserted from outside` なら、CPU の外 (機械の番人) が
+  おさえている。バッテリーのない MacBook がそう (Linux でも 0.8 GHz のまま)
+- `aios.prochot=ignore` (Linux にはない): その信号を聞かない。かわりにターボを CPU のほうで切る。アダプタの電気が足りなければ電源が落ちる
+  かもしれないので、わかっている機械だけに。CPU が自分の熱を守るしくみは、のこる
+- 重さ (Sandy Bridge、じか。0.8 GHz / 1.8 GHz): システムコール 1502 / 648 ns、ページフォルト 4118 / 1893 ns、パイプの往復 26.2 / 11.7 us
+- まだ: HWP (ファームウェアが入れていれば、さわらない)、Atom、AMD、iowait_boost、C1 より深い眠り
+
 ## GPU (DRM と virtio-gpu の 3D)
 
 Linux と同じ DRM (/dev/dri/card0 と /dev/dri/renderD128、major 226) で、virtio-gpu の 2D と virgl の 3D、KMS、atomic、

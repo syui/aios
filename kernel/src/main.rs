@@ -122,6 +122,7 @@ mod input;
 mod usbfs;
 mod sysscsi;
 mod sysacpi;
+mod syscpufreq;
 mod systty;
 mod sysmisc;
 mod hwrng;
@@ -204,6 +205,7 @@ pub extern "C" fn kmain() -> ! {
     efirt::init();
     // CPU のぜい弱性 (Spectre / Meltdown) と、SSBS の手当て
     cpuvuln::init();
+    arch::pstate::init();
     // カーネルのスタックの番地を、カーネルの写像につなぐ (KPTI の nG を決めたあと、最初のプロセスの前に)
     kstack::init();
     println!("initrd: {} entries", initrd::count());

@@ -15,6 +15,7 @@ pub mod mmio;
 pub mod paging;
 pub mod pmu;
 pub mod power;
+pub mod pstate;
 pub mod pti;
 pub mod regs;
 pub mod rtc;
