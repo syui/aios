@@ -537,8 +537,16 @@ fn after(a: u32, b: u32) -> bool {
 /// 状態が変わった: epoll の数を進め、待っている人 (読む、書く、つなぐ、poll) を起こす
 fn notify(u: &InetRef) {
     let _p = crate::prof::span("inet:wake");
-    u.borrow_mut().generation += 1;
+    let outside = {
+        let mut s = u.borrow_mut();
+        s.generation += 1;
+        !s.tcp && s.ext.is_some()
+    };
     proc::wakeup(key(u));
+    // 外からも受ける UDP の recv は net::chan で眠っている (udp_recv)。中どうしで届いたものやエラーでも起こす
+    if outside {
+        proc::wakeup(net::chan());
+    }
     proc::poll_wake(key(u));
 }
 
