@@ -14,9 +14,12 @@ license=('MIT')
 # aios の Rust のものは持っているが、なければ C のものが https につなげない)
 # tar は libarchive (bsdtar)、awk は gawk、ps は procps-ng (uutils の tar / awk / ps はまだ足りないものが多いので入れない:
 # 同じ用途のものは 1 つ)
-# ripgrep (rg) は aish の where ツール (定義を探す) が使う。grep ツールと C-f / C-g も、あればそれを使う
-# (.gitignore を読む、速い)。grep は uutils の grep で、rg とは別のもの
-depends=('coreutils' 'grep' 'ripgrep' 'sed' 'findutils' 'diffutils' 'libarchive' 'gawk' 'procps-ng' 'gzip' 'sudo-rs' 'zsh' 'ca-certificates')
+depends=('coreutils' 'grep' 'sed' 'findutils' 'diffutils' 'libarchive' 'gawk' 'procps-ng' 'gzip' 'sudo-rs' 'zsh' 'ca-certificates')
+optdepends=('aish-code: コードを書くための aish のプラグイン (edit、where、build、git、fetch など)'
+            'aish-vim: 画面の vim を AI が使う (aish --mcp のツール vim)'
+            'aish-term: 画面の aiterm を AI が使う (aish --mcp のツール term)'
+            'aish-sys: aios の様子を見る aish のプラグイン (プロセス、カーネルのメッセージ、ログ)'
+            'aish-ai: コマンドでない行を AI に渡す aish のプラグイン')
 makedepends=('rustup')
 provides=('aish-powerline')
 if [ "$CARCH" = x86_64 ]; then
@@ -43,10 +46,10 @@ build() {
   cd "$startdir/../../../user"
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
   cargo build --release --target $CARCH-unknown-linux-musl
-  # aish のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
-  # (aish-powerline は ~/.aishrc で読む)
+  # aish の基本のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
+  # (aish-powerline は ~/.aishrc で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-sys、aish-ai
   cd ../shell
-  cargo build --release --target $CARCH-unknown-linux-musl -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-edit -p aish-wait -p aish-fetch -p aish-git -p aish-vim -p aish-term -p aish-map -p aish-fix -p aish-sys -p aish-pkg -p aish-claude -p aish-local -p aish-powerline
+  cargo build --release --target $CARCH-unknown-linux-musl -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-powerline
 }
 
 package() {
@@ -84,7 +87,7 @@ package() {
   for p in usermod userdel groupadd groupdel; do
     ln -s useradd "$pkgdir/usr/bin/$p"
   done
-  for p in aish-complete aish-suggest aish-highlight aish-time aish-pick aish-edit aish-wait aish-fetch aish-git aish-vim aish-term aish-map aish-fix aish-sys aish-pkg aish-claude aish-local aish-powerline; do
+  for p in aish-complete aish-suggest aish-highlight aish-time aish-pick aish-powerline; do
     install -Dm755 "$top/shell/target/$CARCH-unknown-linux-musl/release/$p" "$pkgdir/usr/lib/aish/plugins/$p"
   done
   # sh として呼ばれた aish は POSIX の sh として動く
@@ -100,6 +103,8 @@ package() {
     echo 'include /etc/ld.so.conf.d/*.conf' > "$pkgdir/etc/ld.so.conf"
     chmod 644 "$pkgdir/etc/ld.so.conf"
   fi
+  # ほかのパッケージが aish の設定 (プラグイン) を置くところ
+  install -d "$pkgdir/etc/aishrc.d"
   # 起動のときに起こすモジュール (desktop などのパッケージが置く)
   install -d "$pkgdir/etc/modules-load.d"
   # PC のコンソールは画面と USB のキーボード

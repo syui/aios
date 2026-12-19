@@ -111,6 +111,9 @@ static JOBS: std::sync::Mutex<Vec<BgJob>> = std::sync::Mutex::new(Vec::new());
 static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// サーバーが起きた時刻と、そのときの aish のファイル (check がビルドしなおしたかを見る)
+/// パッケージがプラグインと、その設定を置くところ。変わったら (ap で入れた、外した)、設定を読みなおす
+const DROPINS: [&str; 2] = ["/etc/aishrc.d", "/usr/lib/aish/plugins"];
+static DROPINS_WERE: std::sync::OnceLock<[Option<FileId>; 2]> = std::sync::OnceLock::new();
 static STARTED: std::sync::OnceLock<(std::time::Instant, String, Option<FileId>)> = std::sync::OnceLock::new();
 
 const INSTRUCTIONS: &str = "aish (aios のシェル) です。run はいつも同じシェルで動くので、cd や変数は次の run に残ります。\
@@ -128,6 +131,7 @@ impl Shell {
         PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
         let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
         let _ = STARTED.set((std::time::Instant::now(), exe.clone(), FileId::of(&exe)));
+        let _ = DROPINS_WERE.set(DROPINS.map(FileId::of));
         // aish --mcp [--json] [RC...]
         JSON.store(args.iter().any(|a| a == "--json"), Ordering::Relaxed);
         // RC は起きたときのディレクトリから見た絶対パスに (run で cd したあとに入れかわっても読めるように)
@@ -189,15 +193,28 @@ impl Shell {
             let was: Vec<Vec<String>> = std::env::var("AISH_MCP_PLUGS").ok().and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
             unsafe { std::env::remove_var("AISH_MCP_PLUGS") };
             let have: Vec<String> = self.plugins.loaded().into_iter().filter_map(|p| p.into_iter().next()).collect();
+            let name = |prog: &str| prog.rsplit('/').next().unwrap_or("").to_string();
+            let mut gone: Vec<String> = Vec::new();
             for p in was.into_iter().filter(|p| p.first().is_some_and(|prog| !have.contains(prog))) {
+                // プログラムがもうない (パッケージを外した、ほかのパッケージに移った): 止まったのではなく、なくなった
+                if p[0].starts_with('/') && !std::path::Path::new(&p[0]).exists() {
+                    gone.push(name(&p[0]));
+                    continue;
+                }
                 self.builtin(&std::iter::once("plugin".to_string()).chain(p).collect::<Vec<_>>());
             }
             // 前より少ないプラグインしか起きなければ、答えに書く (設定が読めなかったなど)
             let before: usize = std::env::var("AISH_MCP_NPLUG").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
             let now = self.plugins.check().len();
-            if now < before {
-                RELOAD_WARN.lock().map(|mut w| *w = format!("; only {} of {} plugins started again (check)", now, before)).ok();
+            let mut warn = String::new();
+            if now + gone.len() < before {
+                warn = format!("; only {} of {} plugins started again (check)", now, before - gone.len());
             }
+            gone.retain(|g| !have.iter().any(|h| name(h) == *g));
+            if !gone.is_empty() {
+                warn.push_str(&format!("; no longer installed: {}", gone.join(" ")));
+            }
+            RELOAD_WARN.lock().map(|mut w| *w = warn).ok();
             unsafe { std::env::remove_var("AISH_MCP_NPLUG") };
             // 前のプラグイン (標準入力が閉じて終わるところ) を待つ。その pid だけなので、ほかの子の終わりはとらない
             let old: Vec<i32> = std::env::var("AISH_MCP_REAP").unwrap_or_default().split_whitespace().filter_map(|p| p.parse().ok()).collect();
@@ -396,6 +413,7 @@ impl Shell {
         // 変わったバイナリ (aish と、ビルドしなおしたプラグイン)
         let mut changed: Vec<FileId> = FileId::of(&exe).filter(|d| Some(*d) != file).into_iter().collect();
         changed.extend(self.plugins.check().iter().filter(|p| p["rebuilt"] == true).filter_map(|p| p["prog"].as_str().and_then(FileId::of)));
+        changed.extend(DROPINS.iter().zip(DROPINS_WERE.get().into_iter().flatten()).filter_map(|(d, was)| FileId::of(d).filter(|now| Some(*now) != *was)));
         if changed.is_empty() {
             return false;
         }
@@ -558,13 +576,13 @@ impl Shell {
         let t0 = std::time::Instant::now();
         profile_new(true);
         let mut status = self.run_source(cmd, "run");
+        // set -n は、その run だけ (つぎからも動かなくなってしまう)
+        self.noexec = false;
         if self.flow != Flow::None {
             self.flow = Flow::None;
         }
         // この run で入ったパッケージの /etc/profile.d/*.sh (cargo のリンカなど) を読む。このシェルはログイン
         // しなおさないので、人がログインしなおしたときと同じになるように
-        // set -n は、その run だけ (つぎからも動かなくなってしまう)
-        self.noexec = false;
         let sourced = profile_new(false);
         for f in &sourced {
             let st = status;

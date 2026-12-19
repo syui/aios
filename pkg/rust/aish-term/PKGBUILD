@@ -1,0 +1,17 @@
+# aish-term: 画面に開いている aiterm の窓を、AI (aish --mcp) が使うプラグイン (ツール term)。aibox の外で動かす
+pkgname=aish-term
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugin to drive the aiterm windows on the screen: open, run a command and get its output'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+# 終わったコマンドの出力だけを渡せる aiterm (入口の last)
+depends=('base>=0.0.1.r1461' 'aiterm>=0.0.1.r65')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-term.rc)
+_plugins=(term)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() { . "$startdir/../aish-plugin.sh"; plugin_package; }

@@ -1,0 +1,8 @@
+plugin aish-map
+plugin aish-fix
+if [ -n "$AISH_MCP" ]; then
+  plugin aish-edit
+  plugin aish-wait
+  plugin aish-fetch
+  plugin aish-git
+fi

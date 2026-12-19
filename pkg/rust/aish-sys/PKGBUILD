@@ -1,0 +1,19 @@
+# aish-sys: aios そのものを見る aish のプラグイン。sys は、まとめ、プロセス、カーネルのメッセージ、ログ、strace (M-s)。
+# pkg は、パッケージの新しい版と作りなおし (M-p。ai/os のソースのあるところで)
+pkgname=aish-sys
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugins to look at aios itself: processes, kernel messages, logs, traces, package versions'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base>=0.0.1.r1461')
+optdepends=('git: パッケージの版をくらべて、作りなおす (aish-pkg)'
+            'curl: 配布元の新しい版を見る (aish-pkg。なければ fetch)')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-sys.rc)
+_plugins=(sys pkg)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() { . "$startdir/../aish-plugin.sh"; plugin_package; }

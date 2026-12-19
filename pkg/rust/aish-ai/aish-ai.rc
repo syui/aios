@@ -1,0 +1,4 @@
+if [ -z "$AISH_MCP" ]; then
+  plugin aish-claude
+  plugin aish-local
+fi
