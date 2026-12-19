@@ -3,9 +3,11 @@
 //   build: なければ ai/repo からそろえ、bin/mkpkg.sh で作って、同じパッケージの古い版を外し、aios.db を作りなおす
 //   fetch: 重いもの (pkg/ci.json) は GitHub の CI が作ってリリースに置くので、それを取ってきて build と同じく置く
 //   push:  ai/repo の最新とくらべて、変わるもの (足す・上げる) を見せてから bin/gitea.sh repo (署名つきの 1 コミット)。
-//          ai/repo のほうが新しいもの (ほかで送ったもの) を消したり下げたりするときは止まる (force で送る)
+//          先に、ほかで送ったもの (ai/repo にあって手元にないものと、ai/repo のほうが新しいもの。publish.sh の
+//          aikernel や base、CI の firefox など) を repo/aarch64 に取りこむ (adopted)。force なら取りこまず、
+//          repo/aarch64 のまま送る (消す・下げるとき)
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,8 +50,27 @@ pub fn published(root: &Path) -> BTreeMap<String, String> {
     packages(&root.join("build/airepo/aarch64")).into_iter().map(|((_, n), (v, _))| (n, v)).collect()
 }
 
-/// DIR の下の種類ごとのパッケージ: (種類, 名前) → (版, ファイル名)
-fn packages(dir: &Path) -> BTreeMap<(String, String), (String, String)> {
+/// 種類ごとのパッケージ: (種類, 名前) → (版, ファイル名)
+type Pkgs = BTreeMap<(String, String), (String, String)>;
+
+/// (種類, 名前)、手元のもの (版, ファイル)、ai/repo のもの (版, ファイル)
+type Adopt<'a> = (&'a (String, String), Option<&'a (String, String)>, &'a (String, String));
+
+/// push の前に ai/repo から取りこむもの: ai/repo にあって手元にないものと、ai/repo のほうが新しいもの。手元の古いものは
+/// ここで作って確かめたものでも送れない (下がる) ので、ai/repo のものにする (送りたければ pkgrel を上げて作りなおす)
+fn adopt_plan<'a>(theirs: &'a Pkgs, ours: &'a Pkgs) -> Vec<Adopt<'a>> {
+    theirs
+        .iter()
+        .filter_map(|(key, t)| match ours.get(key) {
+            None => Some((key, None, t)),
+            Some(o) if crate::up::vercmp(&t.0, &o.0).is_gt() => Some((key, Some(o), t)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// DIR の下の種類ごとのパッケージ
+fn packages(dir: &Path) -> Pkgs {
     let mut m = BTreeMap::new();
     for k in KINDS {
         for e in fs::read_dir(dir.join(k)).into_iter().flatten().flatten() {
@@ -262,8 +283,35 @@ pub fn push(root: &Path, force: bool) -> Result<Value, String> {
     // 送っているあいだは pkg_build の置くところも待たせる)
     let _lock = lock(root)?;
     let cache = sync_cache(root)?;
-    let (theirs, ours) = (packages(&cache.join("aarch64")), packages(&local));
+    let theirs = packages(&cache.join("aarch64"));
+    // ほかで送ったものを先に取りこむ (前は、ai/repo が進むたびに not tested や would be removed で止まり、手で
+    // fetchpkg.sh して古いものを消し、aios.db を作りなおしていた)。force なら repo/aarch64 のまま (消すときなど)
+    let mut adopted = Vec::new();
+    if !force {
+        let ours = packages(&local);
+        let mut kinds = BTreeSet::new();
+        for (key, mine, (tv, tf)) in adopt_plan(&theirs, &ours) {
+            let kdir = local.join(&key.0);
+            fs::create_dir_all(&kdir).map_err(|e| format!("{}: {}", kdir.display(), e))?;
+            fs::copy(cache.join("aarch64").join(&key.0).join(tf), kdir.join(tf)).map_err(|e| format!("{}: {}", tf, e))?;
+            // ここで確かめたものを置きかえたときは、そう言う (作りなおしたものが、ほかで送った版に負けた)
+            let mut note = "";
+            if let Some((_, f)) = mine {
+                if crate::test::stamp(root, f).exists() {
+                    note = "; the one tested here is older: pkg_edit rebuild to send it";
+                }
+                let _ = fs::remove_file(kdir.join(f));
+            }
+            kinds.insert(key.0.clone());
+            adopted.push(format!("{}/{} {} → {} (from ai/repo{})", key.0, key.1, mine.map_or("-", |m| m.0.as_str()), tv, note));
+        }
+        for k in &kinds {
+            sh(Command::new("bin/mkrepo.sh").arg(format!("repo/aarch64/{}", k)).current_dir(root))?;
+        }
+    }
+    let ours = packages(&local);
     let mut changes = Vec::new();
+    // 下がる・消えるもの。取りこんだあとはないので、force で送るときだけ
     let mut conflicts = Vec::new();
     for (key, (v, _)) in &ours {
         match theirs.get(key) {
@@ -285,16 +333,14 @@ pub fn push(root: &Path, force: bool) -> Result<Value, String> {
         .filter(|(_, (_, f))| !crate::test::stamp(root, f).exists())
         .map(|(key, (v, _))| format!("{}/{} {}", key.0, key.1, v))
         .collect();
-    let mut r = json!({ "changes": changes, "conflicts": conflicts, "untested": untested });
+    let mut r = json!({ "changes": changes, "conflicts": conflicts, "untested": untested, "adopted": adopted });
+    let took: String = adopted.iter().map(|a| format!("{}\n", a)).collect();
     if changes.is_empty() && conflicts.is_empty() {
-        r["text"] = json!("ai/repo is up to date\n");
+        r["text"] = json!(format!("{}ai/repo is up to date\n", took));
         return Ok(r);
     }
     if !untested.is_empty() && !force {
         return Err(format!("not tested: {} (pkg_test first, or force)", untested.join("; ")));
-    }
-    if !conflicts.is_empty() && !force {
-        return Err(format!("ai/repo is newer: {} (bring them into repo/aarch64, or force)", conflicts.join("; ")));
     }
     sh(Command::new("bin/gitea.sh").arg("repo").current_dir(root))?;
     // 写し (build/airepo) も送ったものに。送る前に取ってきたままだと、pkg_rebuild が送ったばかりの版をまだ ai/repo に
@@ -302,7 +348,7 @@ pub fn push(root: &Path, force: bool) -> Result<Value, String> {
     let _ = sync_cache(root);
     let head = String::from_utf8_lossy(&Command::new("git").args(["ls-remote", AIREPO, "refs/heads/main"]).output().map_err(|e| e.to_string())?.stdout).split_whitespace().next().unwrap_or("").to_string();
     r["head"] = json!(head);
-    r["text"] = json!(format!("{}\nai/repo: {}\n", changes.iter().chain(conflicts.iter()).cloned().collect::<Vec<_>>().join("\n"), &head[..head.len().min(7)]));
+    r["text"] = json!(format!("{}{}\nai/repo: {}\n", took, changes.iter().chain(conflicts.iter()).cloned().collect::<Vec<_>>().join("\n"), &head[..head.len().min(7)]));
     Ok(r)
 }
 
@@ -312,6 +358,31 @@ mod tests {
 
     fn rel(tag: &str, files: &[&str]) -> Value {
         json!({ "tag_name": tag, "assets": files.iter().map(|f| json!({ "name": f })).collect::<Vec<_>>() })
+    }
+
+    #[test]
+    fn adopt_what_others_pushed() {
+        let pk = |v: &[(&str, &str, &str)]| -> Pkgs { v.iter().map(|(n, ver, f)| (("rust".to_string(), n.to_string()), (ver.to_string(), f.to_string()))).collect() };
+        let theirs = pk(&[
+            ("aikernel", "0.0.1.r1479.g0b7d49e-1", "aikernel-new"),
+            ("aish-sys", "0.0.1.r97.gb86a2d7-1", "aish-sys-new"),
+            ("zlib", "1.4-3", "zlib-theirs"),
+            ("curl", "8.24.0-1", "curl-theirs"),
+            ("same", "1.0-1", "same"),
+        ]);
+        let ours = pk(&[
+            // ほかで送った新しいもの: 取りこむ
+            ("aikernel", "0.0.1.r1471.g6f0e1aa-1", "aikernel-old"),
+            // ここで作ったものより ai/repo が新しい: これも取りこむ (送れば下がる)
+            ("zlib", "1.4-2", "zlib-here"),
+            // ここで作った新しいもの: のこして送る
+            ("curl", "8.24.0-2", "curl-here"),
+            ("same", "1.0-1", "same"),
+            ("mine", "1.0-1", "mine"),
+        ]);
+        let plan: Vec<(&str, Option<&str>, &str)> = adopt_plan(&theirs, &ours).into_iter().map(|(k, o, t)| (k.1.as_str(), o.map(|o| o.1.as_str()), t.1.as_str())).collect();
+        // ai/repo にあって手元にないもの (aish-sys) も
+        assert_eq!(plan, [("aikernel", Some("aikernel-old"), "aikernel-new"), ("aish-sys", None, "aish-sys-new"), ("zlib", Some("zlib-here"), "zlib-theirs")]);
     }
 
     #[test]

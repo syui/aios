@@ -49,10 +49,10 @@ pub fn p2v(pa: usize) -> usize {
 
 // [lockless]
 pub fn v2p(va: usize) -> usize {
-    // カーネルのスタック (map_kstacks) は、写したもと (proc.rs の KSTACKS) の物理アドレスへ
+    // カーネルのスタックは、写したページの物理アドレスへ
     let k = va.wrapping_sub(KSTACK_VA);
-    if k < KSTACK_SPAN {
-        return KSTACK_PA.load(core::sync::atomic::Ordering::Relaxed) + (k / KSTACK_STRIDE) * KSTACK_SIZE + k % KSTACK_STRIDE;
+    if k < crate::kstack::SPAN {
+        return crate::kstack::pa(k);
     }
     va.wrapping_sub(KBASE + GIB).wrapping_add(ram_base())
 }
@@ -151,53 +151,27 @@ pub fn map_screen(pa: usize, len: usize) -> Option<usize> {
     map_device(pa, len)
 }
 
-/// カーネルのスタックの写し (Linux の VMAP_STACK): TTBR1 の L1 の KSTACK_L1 番め (1 GiB) に、32 KiB ごとに 16 KiB の
-/// スタックを 4 KiB のページで写し、あいだの 16 KiB は写さない (ガード)。スタックは 32 KiB にそろうので、中の sp は
-/// 14 ビットめが 0、下へあふれてガードに入ると 1 (trap.rs のベクタが見る)。0 番めのガードは 1 つ前の L1 (装置の置き場の
-/// 後ろのあき) で、写さない
+/// カーネルのスタックの写し (Linux の VMAP_STACK。出し入れは kstack.rs): TTBR1 の L1 の KSTACK_L1 番め (1 GiB) に、32 KiB
+/// ごとに 16 KiB のスタックを 4 KiB のページで写し、あいだの 16 KiB は写さない (ガード)。スタックは 32 KiB にそろうので、中の
+/// sp は 14 ビットめが 0、下へあふれてガードに入ると 1 (trap.rs のベクタが見る。ベクタは L1 を 1 つだけ見る)。0 番めの
+/// ガードは 1 つ前の L1 (装置の置き場の後ろのあき) で、写さない
 pub const KSTACK_L1: usize = DEV_SLOT + DEV_SLOTS + 1;
 pub const KSTACK_VA: usize = KBASE + KSTACK_L1 * GIB;
 pub const KSTACK_SIZE: usize = 16 * 1024;
 pub const KSTACK_STRIDE: usize = 2 * KSTACK_SIZE;
-const KSTACK_SPAN: usize = crate::proc::NPROC * KSTACK_STRIDE;
-/// 写したもとの物理アドレス (v2p が使う。写すまでは KSTACK_VA を使う人はいない)
-static KSTACK_PA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+const _: () = assert!(crate::kstack::DIRS == 1);
 
-/// map_kstacks の表: L2 が 1 つと、L3 が 2 MiB ごとに 1 つ
-#[repr(C, align(4096))]
-struct KstackTables([[u64; 512]; 1 + KSTACK_SPAN.div_ceil(2 << 20)]);
-static KSTACK_TABLES: crate::cell::Raw<KstackTables> = crate::cell::Raw::new(KstackTables([[0; 512]; 1 + KSTACK_SPAN.div_ceil(2 << 20)]));
-
-/// [va, va + len) が写したカーネルのスタックの中 (ガードでない) か
-pub fn is_kstack(va: usize, len: usize) -> bool {
-    let k = va.wrapping_sub(KSTACK_VA);
-    k < KSTACK_SPAN && k % KSTACK_STRIDE + len <= KSTACK_SIZE
+/// スタックの 4 KiB のページの属性: 通常のメモリ、EL1 だけが読み書きでき (AP 00)、実行しない (UXN と PXN)。KPTI なら nG
+pub fn kstack_attr() -> u64 {
+    (1 << 54) | (1 << 53) | (1 << 10) | (3 << 8) | (1 << 2) | 3 | ng()
 }
 
-/// stacks (KSTACK_SIZE のスタックが NPROC こ並んだもの。通常のメモリの写しの中) を KSTACK_VA から写す。i 番めの
-/// スタックは KSTACK_VA + i * KSTACK_STRIDE から。ユーザーとほかの CPU の前に、KPTI を決めたあとで 1 度呼ぶ (KPTI なら nG)
-pub fn map_kstacks(stacks: usize) {
-    /// 4 KiB のページ: 通常のメモリ、EL1 だけが読み書きでき (AP 00)、実行しない (UXN と PXN)
-    const ATTR_STACK: u64 = (1 << 54) | (1 << 53) | (1 << 10) | (3 << 8) | (1 << 2) | 3;
-    let pa = v2p(stacks);
-    KSTACK_PA.store(pa, core::sync::atomic::Ordering::Relaxed);
+/// スタックの番地のはばの表 (kstack.rs) を L1 につなぐ。ユーザーとほかの CPU の前に、KPTI を決めたあとで 1 度
+pub fn set_kstack_dirs(dirs: &[[u64; 512]; crate::kstack::DIRS]) {
     unsafe {
-        let t = &mut (*KSTACK_TABLES.ptr()).0;
-        let [l2, l3s @ ..] = t;
-        for (j, l3) in l3s.iter_mut().enumerate() {
-            l2[j] = v2p(l3.as_ptr() as usize) as u64 | 3;
-            for (k, e) in l3.iter_mut().enumerate() {
-                let off = j * (2 << 20) + k * PGSIZE;
-                *e = if off < KSTACK_SPAN && off % KSTACK_STRIDE < KSTACK_SIZE {
-                    (pa + (off / KSTACK_STRIDE) * KSTACK_SIZE + off % KSTACK_STRIDE) as u64 | ATTR_STACK | ng()
-                } else {
-                    0
-                };
-            }
-        }
         let l1 = &mut (*(&raw mut boot_l1_hi))[0];
         assert!(l1[KSTACK_L1] == 0 && l1[KSTACK_L1 - 1] == 0, "kstack: L1 slot in use");
-        l1[KSTACK_L1] = v2p(l2.as_ptr() as usize) as u64 | 3;
+        l1[KSTACK_L1] = v2p(dirs.as_ptr() as usize) as u64 | 3;
         core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb");
     }
 }
@@ -241,7 +215,7 @@ pub fn kpti_tables(va: usize, len: usize) {
 /// [va, va + len) がカーネルのスタックかもしれないところ (物理メモリの写しか、写したスタック) か: バックトレースが読む前に
 pub fn is_stack(va: usize, len: usize) -> bool {
     let lo = p2v(ram_base());
-    va >= lo && va + len <= lo + ram_size() || is_kstack(va, len)
+    va >= lo && va + len <= lo + ram_size() || crate::kstack::contains(va, len)
 }
 
 /// [pa, pa + len) が通常のメモリとして写像してある範囲か

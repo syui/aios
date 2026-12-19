@@ -72,6 +72,7 @@ mod fasync;
 mod tlsf;
 mod initrd;
 mod kalloc;
+mod kstack;
 mod kbd;
 mod blkcg;
 mod memcg;
@@ -203,8 +204,8 @@ pub extern "C" fn kmain() -> ! {
     efirt::init();
     // CPU のぜい弱性 (Spectre / Meltdown) と、SSBS の手当て
     cpuvuln::init();
-    // カーネルのスタックを、ガードのページをはさんで写す (KPTI の nG を決めたあと、最初のプロセスの前に)
-    proc::map_kstacks();
+    // カーネルのスタックの番地を、カーネルの写像につなぐ (KPTI の nG を決めたあと、最初のプロセスの前に)
+    kstack::init();
     println!("initrd: {} entries", initrd::count());
     dtb::summary();
     // 実験のために切ったところ (aios.off=)

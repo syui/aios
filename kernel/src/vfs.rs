@@ -341,6 +341,10 @@ pub trait Inode {
         None
     }
 
+    /// 書ける口を close した (Linux の ext4_release_file)。ext4 だけ: 書きたしの先取りを返す。大きなロックなしでも来る
+    // [lockless]
+    fn write_closed(&self) {}
+
     fn path_cacheable(&self) -> bool {
         false
     }

@@ -331,6 +331,11 @@ const CACHE_BLOCKS: usize = 16384;
 const RUN_MAX: u64 = 2048;
 /// alloc_block_run が、つづいた空きをさがして見るグループのビットマップの数
 const RUN_GROUPS: u32 = 8;
+/// 小さいファイル (はじめの write がこれより少ないブロックのもの。Linux の mballoc の mb_stream_req) は、inode の場所に
+/// よらず、SMALL_RUN つづいて空いたところに作った順に詰める (ExtFs::small)
+const SMALL: u32 = 16;
+/// およそ 2 MiB (Linux の mb_group_prealloc は 512)。2 のべきでないのは、alloc_block_run がべきならそろえたところだけを見るので
+const SMALL_RUN: u32 = 500;
 /// ファイルを読むとき、まとめて読むブロックの数 (128 KiB)
 const READ_AHEAD: usize = 32;
 /// ready が、消す・切りつめるファイルのつづいたところを見る数
@@ -930,6 +935,11 @@ pub struct ExtFs {
     /// ファイルの先取り (Resv)。inode の番号 % RESV_SLOTS の箱 (DIR_LOCKS と同じ分け方: いっしょに持つものは dir_lock(ino)
     /// の中で、ひとりで持つものはそのまま)
     resv: [Cell<Resv>; RESV_SLOTS],
+    /// 次の小さいファイルを置くブロック (0 ならまだない)。プロセスの番号で 16 に分ける (同時に作るものがまざらないように。
+    /// Linux の mballoc の locality group は CPU ごと)。前は 1 つずつ inode のグループのはじめからさがしたので、使いこんだ
+    /// ディスクでは 1 ブロックの穴に 1 つずつ入り、書き出しが飛び飛びの 4 KiB になった (おそい USB メモリで 30 KB/s)。
+    /// めやすだけなので、とるときに空いているかを見る
+    small: [AtomicU64; 16],
     fs: usize,
     bsize: usize,
     inode_size: usize,
@@ -1528,6 +1538,7 @@ impl ExtFs {
             meta_ver: ACell::new(0),
             shared_hits: AtomicU64::new(0),
             resv: [const { Cell::new(Resv { ino: 0, start: 0, end: 0 }) }; RESV_SLOTS],
+            small: [const { AtomicU64::new(0) }; 16],
         });
         let gdt_len = groups as usize * desc_size;
         let mut gdt = vec![0u8; gdt_len.div_ceil(bsize) * bsize];
@@ -2541,6 +2552,25 @@ impl ExtFs {
         Ok(())
     }
 
+    /// ino を書いていた口を閉じた: その先取りを返す (Linux の ext4_release_file の ext4_discard_preallocations。ほかにも
+    /// 書いている口があれば、次の書きたしでまた取る)。次の小さいファイルは、書いたもののすぐあとに置く (返さないと、書き
+    /// 出すまで、何回かに分けて書いたファイルのあとが 64 ブロックずつあいて、書き出しが細切れになった)
+    // [lockless]
+    fn resv_close(&self, ino: u32) {
+        let _i = dir_lock(ino);
+        let slot = self.resv_slot(ino);
+        let r = slot.get();
+        if r.ino != ino || r.start >= r.end {
+            return;
+        }
+        let _a = ALLOC.take();
+        // 返せなければそのまま (書き出しのはじめに、もう 1 度)
+        if crate::proc::noio(|| self.fast_write(|| self.resv_give_back(r.start, r.end))).is_ok() {
+            slot.set(Resv { ino: 0, start: 0, end: 0 });
+            let _ = self.small_at().compare_exchange(r.end, r.start, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
     /// 先取りをみな返す (ひとりで持って: 書き出しのはじめと、ENOSPC のとき)。返したものがあれば true
     fn unreserve_all(&self) -> bool {
         let mut any = false;
@@ -2973,7 +3003,7 @@ impl ExtFs {
                         self.with_inode_block(b, new, |_| ())?;
                     }
                     if block {
-                        self.ready_bitmap(self.file_goal(new))?;
+                        self.ready_bitmap(self.first_goal(new))?;
                     }
                 }
                 if slot.is_none() { self.ready_bitmap(self.file_goal(ino)) } else { Ok(()) }
@@ -2993,7 +3023,7 @@ impl ExtFs {
                     }
                     if b == 0 {
                         let prev = if fb > 0 { self.map(ino, &mut r, fb - 1, false)? } else { 0 };
-                        self.ready_bitmap(if prev != 0 { prev + 1 } else { self.file_goal(ino) })?;
+                        self.ready_bitmap(if prev != 0 { prev + 1 } else if fb == 0 { self.first_goal(ino) } else { self.file_goal(ino) })?;
                     }
                 }
                 Ok(())
@@ -3823,14 +3853,21 @@ impl ExtFs {
             // くらいつづいた空きをさがす (書き足していくファイルは、extent が 2 倍ずつ長いものになる)
             let goal = match lb.checked_sub(1).map(|l| self.ext_find(r, l)) {
                 Some(Ok(prev)) if prev != 0 => prev + 1,
+                None if r.mode() & S_IFMT == S_IFREG => self.first_goal(ino),
                 _ => self.file_goal(ino),
             };
+            let first = lb == 0 && r.mode() & S_IFMT == S_IFREG;
             // このファイルの先取り (fast_append がとっておいたもの) のはじめなら、それを
             // lockless-ok: resv_take はひとりで持っているとき (!shared_here) だけ
             let b = match (!shared_here()).then(|| self.resv_take(ino, goal)).flatten() {
                 Some(b) => b,
-                None => self.alloc_block_run(goal, (lb + 1).next_power_of_two().min(RUN_MAX) as u32)?,
+                None => self.alloc_block_run(goal, if first { SMALL_RUN } else { (lb + 1).next_power_of_two().min(RUN_MAX) as u32 })?,
             };
+            if first {
+                self.small_at().store(b + 1, Ordering::Relaxed);
+            } else {
+                self.small_passed(b, b + 1);
+            }
             let per = (self.bsize / 512) as i64;
             r.add_blocks512(per, self.bsize);
             if let Err(e) = self.ext_insert(ino, r, lb as u32, b) {
@@ -3854,6 +3891,47 @@ impl ExtFs {
         let last = self.blocks_count() - 1;
         let span = if start + self.bpg as u64 <= last { self.bpg as u64 } else { last - start };
         start + crate::proc::try_current().map_or(0, |p| p.pid as u64) % 16 * (span / 16)
+    }
+
+    /// このプロセスの、次の小さいファイルを置くところ
+    // [lockless]
+    fn small_at(&self) -> &AtomicU64 {
+        &self.small[crate::proc::try_current().map_or(0, |p| p.pid as usize) % 16]
+    }
+
+    /// ふつうのファイルのはじめのブロックをさがしはじめるところ
+    // [lockless]
+    fn first_goal(&self, ino: u32) -> u64 {
+        match self.small_at().load(Ordering::Relaxed) {
+            0 => self.file_goal(ino),
+            b => b,
+        }
+    }
+
+    /// [start, end) をとった: 次の小さいファイルを置くところがその中なら、すぐあとへ
+    // [lockless]
+    fn small_passed(&self, start: u64, end: u64) {
+        let at = self.small_at();
+        if (start..end).contains(&at.load(Ordering::Relaxed)) {
+            at.store(end, Ordering::Relaxed);
+        }
+    }
+
+    /// 大きなロックなしの、小さいファイルのはじめの k ブロック: 前の小さいファイルのすぐあと、そこが空いていなければ、
+    /// そのグループから SMALL_RUN つづいて空いたところ (キャッシュにあるビットマップで。ALLOC の中で。何も変えない)。
+    /// なければ None (ふつうの道 (map) が、ビットマップを読んで、いちばん長いところをさがす)
+    // [lockless]
+    fn small_free(&self, k: u32) -> Option<(u32, u32)> {
+        let at = self.small_at().load(Ordering::Relaxed);
+        if at < self.first_data_block || at >= self.blocks_count() {
+            return None;
+        }
+        let g = ((at - self.first_data_block) / self.bpg as u64) as u32;
+        let gbit = (at - self.group_start(g)) as u32;
+        if gbit + k <= self.blocks_in_group(g) && self.goal_free(g, gbit, k) {
+            return Some((g, gbit));
+        }
+        self.first_free(g, gbit, SMALL_RUN)
     }
 
     // ---- 直接/間接ブロック (ext2) ----
@@ -5176,9 +5254,11 @@ impl ExtFs {
                 k > 0 && !first && rv.ino == ino && rv.start == self.group_start(g) + gbit as u64 && rv.end - rv.start >= k as u64
             });
             let a = plan.filter(|f| f.2 > 0 && !mine).map(|_| ALLOC.take());
-            // 空のファイルのはじめのブロックは、goal からつづいて空いたところをさがす (first_free)。ほかは goal がみな空いていること
+            // 空のファイルのはじめのブロックは、小さければ前の小さいファイルのあとに (small_free)、でなければ goal からつづいて
+            // 空いたところをさがす (first_free)。ほかは goal がみな空いていること
             let plan = plan.and_then(|(g, gbit, k, first)| match () {
                 _ if k == 0 || mine => Some((g, gbit, k, false)),
+                _ if first && k < SMALL => self.small_free(k).map(|(g, b)| (g, b, k, true)),
                 _ if first => self.first_free(g, gbit, k).map(|(g, b)| (g, b, k, true)),
                 _ => self.goal_free(g, gbit, k).then_some((g, gbit, k, false)),
             });
@@ -5214,6 +5294,11 @@ impl ExtFs {
                     let extra = if first && k < RESV_BLOCKS { 0 } else { self.free_after(g, gbit + k, want_extra.min(self.gd_cnt(g, 0xc, 0x2c).saturating_sub(k))) };
                     let b = self.take_bits(g, gbit, k + extra);
                     if let Ok(b) = b {
+                        if first && k < SMALL {
+                            self.small_at().store(b + k as u64, Ordering::Relaxed);
+                        } else {
+                            self.small_passed(b, b + (k + extra) as u64);
+                        }
                         let old = slot.get();
                         if old.start < old.end && self.resv_give_back(old.start, old.end).is_err() {
                             println!("extfs: could not give back blocks {}..{} taken ahead", old.start, old.end);
@@ -6537,6 +6622,12 @@ impl Inode for ExtInode {
             return None;
         }
         self.fs.fast_append(self.ino, off, buf)
+    }
+
+    // [lockless]
+    fn write_closed(&self) {
+        let _e = fs_lock_shared();
+        self.fs.resv_close(self.ino);
     }
 
     fn path_cacheable(&self) -> bool {

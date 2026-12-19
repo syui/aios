@@ -5,7 +5,7 @@
 // どちらも primary64 (64 ビット、1:1 の写し) に来て、ページ表を作り、上のアドレスの kmain へ跳ぶ (memlayout.rs):
 //   PML4[0]    いま走っているところの 1 GiB を 1:1 (2 つめからの CPU を起こすときは、下の 1 GiB に写しなおす: smpboot.rs)
 //   PML4[273]  物理メモリの写し (KBASE): 0 から MAX_RAM まで 2 MiB ずつ。RAM の大きさがわかったら set_ram がなおす
-//   PML4[402]  装置 (map_device) と、カーネルのスタック (map_kstacks)
+//   PML4[402]  装置 (map_device) と、カーネルのスタック (kstack.rs)
 //   PML4[511]  カーネル (KTEXT + 2 MiB から): 置かれたところを 2 MiB ずつ
 use super::memlayout::{DEV_PDS, KBASE, KTEXT, MAX_RAM, VMAP_VA, p2v};
 
@@ -199,7 +199,7 @@ primary64:
     leaq    3(%rsi), %rdx
     movq    %rdx, {ram_slot}*8(%r11)
 
-    // 装置の窓 (空の PD) と、カーネルのスタック (map_kstacks が PDPT に足す)
+    // 装置の窓 (空の PD) と、カーネルのスタック (memlayout::set_kstack_dirs が PDPT に足す)
     leaq    boot_pd_dev(%rip), %rbx
     addq    %r14, %rbx
     leaq    boot_pdpt_vmap(%rip), %rsi

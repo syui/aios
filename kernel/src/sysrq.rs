@@ -14,10 +14,7 @@ pub fn handle(key: u8) {
 /// Ctrl-P: プロセスの一覧 (デバッグ用)
 fn dump() {
     crate::println!();
-    for (i, p) in proc::procs().iter().enumerate() {
-        if p.state == proc::State::Unused {
-            continue;
-        }
+    for p in proc::live() {
         let st = match p.state {
             proc::State::Runnable => "runnable",
             proc::State::Running => "running",
@@ -26,7 +23,7 @@ fn dump() {
             proc::State::Unused => "unused",
         };
         let tf = p.tf_ref();
-        crate::println!("[{}] pid {} tgid {} ppid {} {} chan {:#x} wake_at {} pc {:#x} x8 {} x0 {:#x}", i, p.pid, p.tgid, p.ppid, st, p.chan, p.wake_at, tf.pc(), tf.sysno(), tf.arg(0));
+        crate::println!("[{}] pid {} tgid {} ppid {} {} chan {:#x} wake_at {} pc {:#x} x8 {} x0 {:#x}", p.slot(), p.pid, p.tgid, p.ppid, st, p.chan, p.wake_at, tf.pc(), tf.sysno(), tf.arg(0));
     }
     crate::println!("ticks {} current {:?}", crate::timer::ticks(), proc::cur());
 }

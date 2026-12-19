@@ -18,7 +18,7 @@ arch=('aarch64' 'x86_64')
 url='https://www.rust-lang.org'
 license=('MIT' 'Apache-2.0')
 depends=('musl' 'libunwind' 'curl')
-[ "$CARCH" != x86_64 ] || { depends=('musl' 'libunwind' 'curl-static'); conflicts=('rust' 'rustup'); }
+[ "$CARCH" != x86_64 ] || { depends=('musl' 'libunwind-musl' 'curl-static'); conflicts=('rust' 'rustup'); }
 optdepends=('base-devel: cc and ar for crates with C code (ring and others), and dynamic linking'
             'vulkan-loader: Vulkan (ash など) のプログラム'
             'mesa: Vulkan と OpenGL を CPU で (lavapipe、llvmpipe)'

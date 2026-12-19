@@ -725,10 +725,10 @@ struct Frame {
 
 /// カーネルのスタックがまだあるか (式やメソッドの入れ子の深い表で、あふれさせない)
 fn room() -> bool {
-    use crate::memlayout::{KSTACK_STRIDE, KSTACK_VA, is_kstack};
+    use crate::memlayout::{KSTACK_STRIDE, KSTACK_VA};
     let mark = 0u8;
     let sp = &raw const mark as usize;
-    !is_kstack(sp, 1) || (sp - KSTACK_VA) % KSTACK_STRIDE > 5 << 10
+    !crate::kstack::contains(sp, 1) || (sp - KSTACK_VA) % KSTACK_STRIDE > 5 << 10
 }
 
 /// Frame の vars の中の Arg0

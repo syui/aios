@@ -1834,6 +1834,11 @@ pub fn close(fd: u64) -> R {
 /// fd の表から外したファイルを、落とす前に (Linux の filp_close の f_op->flush: FUSE の FLUSH。close、dup2 / dup3、
 /// close_range、exec の close-on-exec、exit で表を捨てるとき)
 pub fn flush_closed(f: Option<&FileRef>) -> Result<(), i64> {
+    if let Some(f) = f.filter(|f| alloc::rc::Rc::strong_count(f) == 1)
+        && let (Kind::Inode(ino, _), true) = (&f.borrow().kind, f.borrow().writable())
+    {
+        ino.write_closed();
+    }
     let ino = match f.map(|f| f.borrow().kind.clone()) {
         Some(Kind::Inode(i, _)) if i.sleeps() => Some(i),
         _ => None,

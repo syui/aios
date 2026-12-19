@@ -411,13 +411,28 @@ pub fn alloc_low() -> Option<*mut u8> {
     Some(page)
 }
 
-/// 続いた n ページ (装置が読み書きする: nvidia.rs)。0 にして、1 枚ずつ、使っている人 1 人で。返すのは put で 1 枚ずつ
-#[cfg(aios_nvidia)]
+/// 続いた n ページ (カーネルのスタック: kstack.rs、装置が読み書きする: nvidia.rs)。0 にして、1 枚ずつ、使っている人 1 人で。
+/// 返すのは put か free で 1 枚ずつ
 pub fn alloc_run(n: usize) -> Option<*mut u8> {
     if n == 1 {
         return alloc();
     }
-    let p = take_contiguous(n.checked_mul(PGSIZE)?)?;
+    // まずは buddy にあるものから (1 枚ずつの置き場 (PCP と HOT) をまとめにいくのは、なかったときだけ)
+    let got = {
+        let mut k = KMEM.lock();
+        let got = k.take_run(n).map(page_of);
+        NFREE.store(k.nbuddy + k.nhot, Ordering::Relaxed);
+        got
+    };
+    let p = match got {
+        Some(p) => {
+            if POISON.load(Ordering::Relaxed) {
+                (0..n).for_each(|i| poison_check(unsafe { p.add(i * PGSIZE) }, "run"));
+            }
+            p
+        }
+        None => take_contiguous(n.checked_mul(PGSIZE)?)?,
+    };
     for i in 0..n {
         let page = unsafe { p.add(i * PGSIZE) };
         zero_page(page);

@@ -85,7 +85,8 @@ INIT_RLIMITS、aios の init は NOFILE を systemd と同じ 1024:524288 に。
   ちがい rlimit-cpu-raise)
 - FSIZE (vfs::fsize_write と fsize_grow): write の仲間は上限までで短く、上限から先は SIGXFSZ と EFBIG。truncate と fallocate も
 - NPROC (proc::clone): 同じ本当の uid のタスク (スレッドもゾンビも) が上限なら EAGAIN (root、CAP_SYS_RESOURCE、CAP_SYS_ADMIN は
-  こえてよい)
+  こえてよい)。ぜんぶの数の上限は、Linux と同じ max_threads (RAM から。2 GiB で 16384) か NPROC (32768) の小さいほうで、root でも
+  EAGAIN。スタックや表のメモリが取れなければ ENOMEM。test/manytasks.c
 - AS と DATA (syscall.rs の may_expand): mmap、brk、mremap、書けるようにする mprotect で ENOMEM (DATA のソフトが 0 ならハード
   まで: Valgrind のため)
 - ほか (STACK、RTTIME、MSGQUEUE、LOCKS、CORE など) は覚えて見せるだけ

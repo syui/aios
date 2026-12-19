@@ -150,6 +150,8 @@ pub fn flush_kernel() {
 
 /// 親から外し、TLB も消したページ表のページを返す
 pub use super::smpboot::{free_retired, retire_table};
+/// カーネルのスタックを外したあとの TLB
+pub use super::smpboot::{flush_kstacks, kstacks_flushed};
 
 /// TLB に入っていなかった項目を書いたあと: x86 の CPU はないという答えを覚えないので、なにもしない
 // [lockless]

@@ -125,6 +125,18 @@ pub fn flush_all_local() {
     unsafe { core::arch::asm!("dsb nshst", "tlbi vmalle1", "dsb nsh", "isb") };
 }
 
+/// カーネルのスタックを外した (項目を 0 にした) あと: どの CPU の TLB からも消す。kstacks_flushed に渡す番号 (tlbi は終わるまで
+/// 待つので、要らない)
+pub fn flush_kstacks() -> u64 {
+    unsafe { core::arch::asm!("dsb ishst", "tlbi vmalle1is", "dsb ish", "isb") };
+    0
+}
+
+/// flush_kstacks のときに外したスタックの写しが、どの CPU にももうないか
+pub fn kstacks_flushed(_e: u64) -> bool {
+    true
+}
+
 /// 親から外し、TLB も消したページ表のページを返す (tlbi は、たどっている途中のものも終わるまで待つので、すぐに)
 // [lockless]
 pub fn retire_table(page: *mut u8) {
