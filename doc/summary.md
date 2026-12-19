@@ -104,7 +104,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 3. **`boot.rs` → `kmain`**（`main.rs`）: メモリ、割り込み、部品の登録、ファイルシステム、ネットワークの順に用意して、ほかの CPU を起こす
 4. **root**: ディスク（virtio-blk → NVMe → SD）の ext2 / ext4。使えなければ、埋めこんだ initramfs を tmpfs にひろげる
 5. **`/init`**（`user/src/bin/init.rs`）: 自前の init。systemd ではないけれど、systemd の形の `.service` を読む
-6. 起動時に動くサービス: aiosd、aiwatch、getty（`login -f ai` でそのままログイン）、motd、networkd、swap
+6. 起動時に動くサービス: aiosd、aiwatch、getty（`login -f ai` でそのままログイン）、motd、networkd、swap、timesyncd（NTP で時計を合わせる）
 
 カーネルのコマンドライン（コードで確認）: `aios.off=`、`root=`、`init=`、`kpti=`、`pci=nomsi`、`maxcpus=`、`nosmp`
 
@@ -163,7 +163,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 ### 土台（`user/`）
 
 - **init**: 自前。`systemctl` と `journalctl` も自前で、ログは `/var/log/UNIT.log`
-- **コマンド**: aios、aiosd、aiwatch、aish（`/bin/sh` でもある）、aipkg（`ap`）、aibox、fetch、login、passwd、su、useradd、ip、networkd、modprobe、sysctl、swapon など
+- **コマンド**: aios、aiosd、aiwatch、aish（`/bin/sh` でもある）、aipkg（`ap`）、aibox、fetch、login、passwd、su、useradd、ip、networkd、timesyncd、modprobe、sysctl、swapon など
 - **よそから**: uutils の coreutils / findutils / grep、ripgrep、sudo-rs、zsh、toybox（nc、ping、mount など一部だけ）。bash はわざと入れていない
 
 ### aios コマンドと aiosd（`doc/tools.md`）

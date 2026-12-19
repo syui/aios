@@ -26,6 +26,10 @@ name = "aiwatch"
 path = "src/bin/aiwatch.rs"
 
 [[bin]]
+name = "timesyncd"
+path = "src/bin/timesyncd.rs"
+
+[[bin]]
 name = "which"
 path = "src/bin/which.rs"
 

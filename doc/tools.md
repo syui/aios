@@ -191,6 +191,21 @@ sudo sysctl vm.min_free_kbytes=8192        # 書く (読むのは sysctl NAME)
 sudo sysctl --system                       # /etc/sysctl.conf と /etc/sysctl.d/*.conf を入れる (起動のときに init がする)
 ```
 
+### 時計をネットワークに合わせる (timesyncd)
+
+`timesyncd` (`timesyncd.service`。user/src/bin/timesyncd.rs) が、起動から NTP (SNTP) で時計を合わせつづける。systemd-timesyncd と
+同じ役で、設定も同じところ・同じ書きかた (`/etc/systemd/timesyncd.conf` の `[Time]` の `NTP=`。なければ Cloudflare と Google)。
+
+- 0.4 秒より大きいずれはすぐ直し、小さいものは adjtime で少しずつ (カーネルが 1 秒に 500 µs ずつ)。合っていれば、聞く間を 64 秒から
+  2048 秒までのばす
+- 電池のない PC の RTC は、起動のたびに何年も前に戻る。さいごの時刻を `/var/lib/systemd/timesync/clock` の mtime に残し (10 分ごとと
+  止まるとき)、起動したらまずそこまで進めるので、ネットワークがなくても前の起動より前にはならない
+- RTC には書かない (Windows といっしょに使う PC の時計をこわさない)
+- 時計を変える権限 (CAP_SYS_TIME) だけを持った nobody で動く。NTP の答えは暗号で確かめていない (送った乱数が返ることと、
+  2026 年 12 月より前でないことだけを見る)
+- `timesyncd -q [SERVER...]` は、ずれを出すだけで直さない。記録は `journalctl -u timesyncd`、合っているかは adjtimex の status
+- test/timesyncd.c (にせのサーバーで、root で)
+
 ### 値をくらべる (aios tune)
 
 `aios tune NAME=V1,V2,... [-n N] [--apply] [--json] -- CMD...` は値を順に変えて、同じ仕事の時間をくらべ、終わったら

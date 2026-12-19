@@ -1,7 +1,7 @@
 // 時計と tick。カウンタとタイマは arch の cpu.rs: aarch64 は generic timer の EL1 仮想タイマ (PPI 11 = INTID 27) とそのカウンタ
 // (CNTVCT。Mac の Hypervisor (HVF) では物理タイマは使えない。EL2 から来たときは CNTVOFF = 0)、x86_64 は TSC と LAPIC のタイマ
 use crate::arch::{counter, timer_arm, timer_off};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 pub const IRQ: u32 = crate::irq::TIMER;
 pub const HZ: u64 = 100;
@@ -156,13 +156,46 @@ pub fn epoch_of(y: i64, m: i64, d: i64, hh: u64, mm: u64, ss: u64) -> Option<u64
 
 /// 壁の時計を ns (UNIX) に合わせる (Linux の do_settimeofday64)。細かい時計でつけた時刻の床も同じだけ動かす (Linux の
 /// multigrain の床は起動からの時計で持つので、壁の時計を戻すといっしょに戻る)。vDSO の vvar にも。壁の時計で決めた
-/// タイマー (TIMER_ABSTIME の CLOCK_REALTIME の眠り、timerfd の CANCEL_ON_SET) はまだ合わせなおさない
+/// タイマー (TIMER_ABSTIME の CLOCK_REALTIME の眠り、timerfd の CANCEL_ON_SET) はまだ合わせなおさない。adjtime の残りは捨てる
 pub fn set_realtime(ns: u64) {
+    slew(0);
     let new = ns.wrapping_sub(uptime_ns());
     let old = REAL_OFF.swap(new, Ordering::SeqCst);
     let delta = new.wrapping_sub(old);
     let _ = FLOOR.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |f| Some(if f == 0 { 0 } else { f.wrapping_add(delta) }));
     crate::vdso::set_real_off(new);
+}
+
+/// 壁の時計を少しずつ動かす残り (ns。adjtime)。1 秒に 500 µs まで (Linux の MAX_TICKADJ) なので、1 回の tick で 5 µs
+static SLEW: AtomicI64 = AtomicI64::new(0);
+/// さいごに動かしたとき (起動からの ns)
+static SLEWED: AtomicU64 = AtomicU64::new(0);
+
+/// 残り (ns)
+pub fn slew_left() -> i64 {
+    SLEW.load(Ordering::Relaxed)
+}
+
+/// 残りを ns にする (前の残りは捨てる: Linux の ADJ_OFFSET_SINGLESHOT)
+pub fn slew(ns: i64) {
+    SLEWED.store(uptime_ns(), Ordering::Relaxed);
+    SLEW.store(ns, Ordering::Relaxed);
+}
+
+/// tick ごと (cpu0) に、たったぶんだけ (長く鳴らなかったあとでも、0.1 秒ぶんまで)
+fn slew_some() {
+    let left = SLEW.load(Ordering::Relaxed);
+    if left == 0 {
+        return;
+    }
+    let now = uptime_ns();
+    let most = (now.saturating_sub(SLEWED.swap(now, Ordering::Relaxed)).min(100_000_000) / 2000) as i64;
+    let d = left.clamp(-most, most);
+    // あいだに slew で決めなおされていたら、つぎの tick で
+    if SLEW.compare_exchange(left, left - d, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let new = REAL_OFF.fetch_add(d as u64, Ordering::SeqCst).wrapping_add(d as u64);
+        crate::vdso::set_real_off(new);
+    }
 }
 
 // ---- 時計 (clock_gettime / clock_getres / timer_create の clockid: Linux の posix_clocks と posix-cpu-timers) ----
@@ -330,6 +363,7 @@ pub fn tick() -> bool {
     // 前の割り込みから何 tick も進んでいることがある (期限は <= で比べるので、飛んでもよい)
     let now = ticks();
     let prev = TICKS.swap(now, Ordering::Relaxed);
+    slew_some();
     crate::proc::wake_expired(now);
     if now / HZ != prev / HZ {
         crate::proc::decay_recent();

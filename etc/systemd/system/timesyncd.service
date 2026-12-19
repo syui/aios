@@ -1,0 +1,12 @@
+[Unit]
+Description=Network time synchronization (timesyncd)
+After=networkd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/timesyncd
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

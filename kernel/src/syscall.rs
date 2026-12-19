@@ -965,7 +965,6 @@ fn ntp_clear() {
     n.status |= 0x40;
     n.maxerror = 16_000_000;
     n.esterror = 16_000_000;
-    n.adjust = 0;
     n.offset = 0;
 }
 
@@ -1009,7 +1008,8 @@ fn sys_clock_settime(clk: i32, tp: usize) -> R {
 }
 
 /// NTP の値 (Linux の ntp.c の time_status、time_maxerror、time_esterror、time_constant、time_freq、time_offset、
-/// tick_usec、time_tai)。aios は覚えて答えるだけで、時計の進みは変えない (ADJ_SETOFFSET だけは時計を動かす)。
+/// tick_usec、time_tai)。時計を動かすのは ADJ_SETOFFSET (すぐ) と ADJ_OFFSET_SINGLESHOT (adjtime: 少しずつ。timer::slew) だけで、
+/// ほかは覚えて答えるだけ。
 /// maxerror は Linux と同じく 1 秒ごとに 500 µs ずつ増え、16 秒で STA_UNSYNC にもどる
 struct Ntp {
     status: i32,
@@ -1021,11 +1021,10 @@ struct Ntp {
     offset: i64,
     tick: i64,
     tai: i32,
-    adjust: i64,
 }
 
 static NTP: crate::cell::Bkl<Ntp> =
-    crate::cell::Bkl::new(Ntp { status: 0x40, maxerror: 16_000_000, maxerror_at: 0, esterror: 16_000_000, constant: 2, freq: 0, offset: 0, tick: 10_000, tai: 0, adjust: 0 });
+    crate::cell::Bkl::new(Ntp { status: 0x40, maxerror: 16_000_000, maxerror_at: 0, esterror: 16_000_000, constant: 2, freq: 0, offset: 0, tick: 10_000, tai: 0 });
 
 /// adjtimex の中身 (Linux の do_adjtimex): b は struct __kernel_timex (208 バイト)。答えは時計の状態 (TIME_OK 0、
 /// TIME_ERROR 5: 合わせていない)
@@ -1107,9 +1106,9 @@ fn do_adjtimex(b: &mut [u8; 208]) -> R {
     }
     let offset_out;
     if modes & ADJ_ADJTIME != 0 {
-        offset_out = n.adjust;
+        offset_out = timer::slew_left() / 1000;
         if modes & ADJ_OFFSET_READONLY == 0 {
-            n.adjust = g64(b, 8);
+            timer::slew(g64(b, 8).saturating_mul(1000));
         }
     } else {
         if modes & ADJ_STATUS != 0 {

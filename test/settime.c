@@ -98,6 +98,25 @@ int main(void) {
   long so = sc(SYS_adjtimex, (long)&t, 0);
   clock_gettime(CLOCK_REALTIME, &vd);
   printf("ADJ_SETOFFSET +10s (%ld, moved %d)\n", so, vd.tv_sec - ts.tv_sec >= 10 && vd.tv_sec - ts.tv_sec <= 11);
+  // adjtime: 2 ms を少しずつ (1 秒に 500 µs)。起動からの時計とくらべる
+  struct timespec m0, m1, r0, r1;
+  memset(&t, 0, sizeof t);
+  t.modes = ADJ_OFFSET_SINGLESHOT;
+  t.offset = 2000;
+  clock_gettime(CLOCK_MONOTONIC_RAW, &m0);
+  clock_gettime(CLOCK_REALTIME, &r0);
+  long aj = sc(SYS_adjtimex, (long)&t, 0), was = t.offset;
+  usleep(2000000);
+  memset(&t, 0, sizeof t);
+  t.modes = ADJ_OFFSET_SS_READ;
+  sc(SYS_adjtimex, (long)&t, 0);
+  clock_gettime(CLOCK_MONOTONIC_RAW, &m1);
+  clock_gettime(CLOCK_REALTIME, &r1);
+  long moved = ((r1.tv_sec - r0.tv_sec) - (m1.tv_sec - m0.tv_sec)) * 1000000 + ((r1.tv_nsec - r0.tv_nsec) - (m1.tv_nsec - m0.tv_nsec)) / 1000;
+  printf("adjtime +2ms (%ld, was %ld, after 2 s about half is left %d, the clock moved as much %d)\n", aj < 0 ? aj : 0, was, t.offset >= 400 && t.offset <= 1600, moved >= 400 && moved <= 1600);
+  t.modes = ADJ_OFFSET_SINGLESHOT;
+  t.offset = 0;
+  sc(SYS_adjtimex, (long)&t, 0);
   memset(&t, 0, sizeof t);
   t.modes = ADJ_STATUS;
   t.status = STA_UNSYNC;

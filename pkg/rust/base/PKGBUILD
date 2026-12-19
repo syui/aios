@@ -70,7 +70,7 @@ package() {
     ln -s usr/lib "$pkgdir/lib64"
     ln -s lib "$pkgdir/usr/lib64"
   fi
-  for p in init aish aipkg fetch systemctl journalctl login passwd su which mkswap swapon free resize aios aiosd aiwatch ip networkd chsh modprobe useradd sysctl aibox; do
+  for p in init aish aipkg fetch systemctl journalctl login passwd su which mkswap swapon free resize aios aiosd aiwatch ip networkd timesyncd chsh modprobe useradd sysctl aibox; do
     install -m755 "$bin/$p" "$pkgdir/usr/bin/$p"
   done
   # カーネルは /init を動かす
