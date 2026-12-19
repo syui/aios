@@ -308,7 +308,7 @@ fn fetch_to(url: &str, path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Re
     if let Some(src) = url.strip_prefix("file://") {
         return fs::copy(src, path).map(|n| progress(n, n));
     }
-    http::download(url, Some(tls::connect), path, progress)
+    http::download_checked_later(url, Some(tls::connect), path, progress)
 }
 
 /// servers のどれかから file を path へ
@@ -1070,7 +1070,17 @@ fn resolve(targets: &[String], sync: &BTreeMap<String, (usize, Desc)>) -> Vec<St
 }
 
 fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
-    let sync = sync_all(repos);
+    let no_db = |r: &&Repo| fs::metadata(format!("{}/sync/{}.db", DBPATH, r.name)).is_err();
+    let mut sync = sync_all(repos);
+    // 1 度も取ってきていないデータベース (できたばかりの aibox の部屋など) は、名前が見つからないときに取ってくる。
+    // もうあるものは、-Sy と言われるまで新しくしない
+    if targets.iter().any(|t| !sync.contains_key(&provider(&sync, t))) {
+        let new: Vec<Repo> = repos.iter().filter(no_db).cloned().collect();
+        if !new.is_empty() {
+            refresh(&new);
+            sync = sync_all(repos);
+        }
+    }
     // 名前がなければ、それを provides で持つもの (ap -S desktop → aiwm)。知らせるのは targets のときだけ
     let named = |v: &[String], say: bool| -> Vec<String> {
         v.iter()
@@ -1085,12 +1095,10 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
     };
     let (targets, explicit) = (named(targets, true), named(explicit, false));
     let (targets, explicit) = (&targets[..], &explicit[..]);
-    // まだデータベースを取ってきていないリポジトリがあれば、-Sy をすすめる
     if let Some(t) = targets.iter().find(|t| !sync.contains_key(*t)) {
-        let missing: Vec<&str> =
-            repos.iter().filter(|r| fs::metadata(format!("{}/sync/{}.db", DBPATH, r.name)).is_err()).map(|r| r.name.as_str()).collect();
+        let missing: Vec<&str> = repos.iter().filter(no_db).map(|r| r.name.as_str()).collect();
         if !missing.is_empty() {
-            die(format!("target not found: {} (no database for {} yet; run aipkg -Sy)", t, missing.join(", ")));
+            die(format!("target not found: {} (no database for {}; run aipkg -Sy)", t, missing.join(", ")));
         }
         // 設定を書きかえていると、更新で増えたリポジトリは /etc/aipkg.conf.pacnew にだけある
         let new: Vec<String> = parse_conf(&format!("{}.pacnew", CONF))
@@ -1161,7 +1169,11 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
                 done = n;
             });
             m.finish(done);
-            r.unwrap_or_else(|e| die(format!("{}: {}", file, e)));
+            r.unwrap_or_else(|e| {
+                // リポジトリには新しい版だけがあるので、404 はたいてい、手元のデータベースが古い
+                let old = if e.to_string().ends_with("HTTP 404") { "\nthe database here may be older than the repository: run aipkg -Sy and try again" } else { "" };
+                die(format!("{}: {}{}", file, e, old))
+            });
             if !want.is_empty() && sha256_file(&path).ok().as_deref() != Some(want) {
                 let _ = fs::remove_file(&path);
                 die(format!("{}: checksum mismatch", file));

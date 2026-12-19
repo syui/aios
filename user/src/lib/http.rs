@@ -264,13 +264,25 @@ impl<W: Write> Write for Count<'_, W> {
 }
 
 /// url を path へ、メモリにためずに書く。途中は path.part に置き、切れたら続きから (Range) 取りなおす。
-/// 進むたびに progress(書けたバイト数, 全体のバイト数 (わからなければ 0)) を呼ぶ
+/// 進むたびに progress(書けたバイト数, 全体のバイト数 (わからなければ 0)) を呼ぶ。ディスクに届いてから path に置く
+#[allow(dead_code)]
 pub fn download(url: &str, tls: Option<Connector>, path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
     download_with(url, tls, &[], path, progress)
 }
 
+/// download と同じだが、ディスクに届くのを待たない。使う前にいつも sha256 をくらべるもの (aipkg のパッケージ) に:
+/// 途中で電源が切れて中身が欠けても、合わずに取りなおす。遅い USB のディスクでは、待つのが数分になることがあった
+#[allow(dead_code)]
+pub fn download_checked_later(url: &str, tls: Option<Connector>, path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+    get_to(url, tls, &[], path, false, progress)
+}
+
 /// download と同じだが、ヘッダーをつけて (registry の blob: Authorization)
 pub fn download_with(url: &str, tls: Option<Connector>, extra: &[(String, String)], path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+    get_to(url, tls, extra, path, true, progress)
+}
+
+fn get_to(url: &str, tls: Option<Connector>, extra: &[(String, String)], path: &str, sync: bool, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
     use std::fs::{self, OpenOptions};
     let part = format!("{}.part", path);
     let mut last = io::Error::other("download failed");
@@ -309,7 +321,9 @@ pub fn download_with(url: &str, tls: Option<Connector>, extra: &[(String, String
         drop(w);
         match res {
             Ok(()) => {
-                f.sync_all()?;
+                if sync {
+                    f.sync_all()?;
+                }
                 return fs::rename(&part, path);
             }
             // 切れた: 書けたところまで残して、続きから
