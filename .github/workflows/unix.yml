@@ -205,7 +205,7 @@ jobs:
             [ $fw = acpi ] && acpi=on
             # 変数はファームウェアごとに作りなおす
             rm -f build/efivars.fd
-            AIOS_GIC=3 AIOS_EFI_CODE=$code AIOS_ACPI=$acpi bin/run.sh < /dev/null > boot.log 2>&1 &
+            AIOS_GIC=3 AIOS_EFI_CODE=$code AIOS_ACPI=$acpi AIOS_QEMU_ARGS=-snapshot bin/run.sh < /dev/null > boot.log 2>&1 &
             ok=
             for i in $(seq 1 150); do
               if grep -q '^aios init:' boot.log && grep -q '^swap: /dev/vda3' boot.log; then
@@ -240,7 +240,7 @@ jobs:
         run: |
           # GICv2 で起こしてプロンプトまで待ち、中で短いたしかめ (test/vm-check.sh: /sys と /proc、
           # イメージのコマンド、sh の名前の aish、sudo)。シリアルの端末を test/vm.py が持つ
-          start=$(python3 test/vm.py start --www test)
+          start=$(python3 test/vm.py start --www test --snapshot)
           echo "$start"
           if ! echo "$start" | grep -q '"ready": true'; then
             python3 test/vm.py log 80
