@@ -552,6 +552,8 @@ KPTI (pti.rs、trap.rs):
   `mitigations=off`、`spectre_v2=off`、`spec_rstack_overflow=off`、`tsa=off`、`mds=off`、`spec_store_bypass_disable=off`
 - 重さ (Zen 3、KVM の上の aios。みなあり / `mitigations=off`): システムコール 251 / 39 ns、ページフォルト 644 / 437 ns、パイプの
   往復 4.2 / 1.9 us。同じ機械の Linux 7.3 (じか) はシステムコール 269 ns、フォルト 1219 ns、パイプ 5.3 us
+- 重さ (Sandy Bridge、じか。クロックで): システムコールは、みなあり 1180、`mds=off` 750、`pti=off` 700、両方なし 280。PCID を使わないと
+  (`nopcid`) 1510
 - マイクロコード (microcode.rs): aiboot の entry の `initrd /amd-ucode.img` か `initrd /intel-ucode.img` (Linux のディストリビューション
   のものがそのまま使える。systemd-boot からでも。1 つの entry に両方書いてもよい) の中の、この CPU のものを、どの CPU にも起動のたびに書く。版は dmesg の `microcode:` と /proc/cpuinfo
 - たしかめ: `python3 test/x86-thunk.py ELF` (裸の ret と間接の分岐が thunk の外にないか)、`test/cpuvuln.c` (Zen 3 で、Linux 7.3 と
