@@ -1031,6 +1031,11 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
         note(6);
         return None;
     }
+    if of.writable()
+        && let Kind::Inode(ino, _) = &of.kind
+    {
+        ino.write_closed();
+    }
     let mut shelf = t.shelf.0.lock();
     // reuse と、自分だけが持っていることは棚のロックの中でもう一度 (ファイルを消すとき、shelf_forget がこのロックの中で
     // 落とす。ほかのプロセスの表を読む procfs や pidfd_getfd は、このロックの中で写す: Files::get_other)

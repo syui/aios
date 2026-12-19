@@ -189,8 +189,8 @@ aarch64 とちがうところ:
 - x86_64 には musl のパッケージがない (共有ライブラリのものは glibc)。なので作るのは静的なものだけ: meson_cross と cmake_cross も
   musl を広げない (fuse3 は静的な libfuse3.a と fusermount3)。mesa、gtk3、firefox、blender のような共有ライブラリのものは作らない
 - **Rust** (`ap -S cargo base-devel`): aarch64 と同じ公式の musl のもの (rustc cargo rustfmt clippy、カーネルと UEFI の rust-std、
-  rust-src) を /opt/rust に入れ、/usr/bin にリンクする。動かすのは Arch の `musl` のローダーと、`libunwind` (zig で作った musl 用の
-  libgcc_s.so.1)。/usr/lib の libgcc_s.so.1 は glibc のものなので、`/etc/ld-musl-x86_64.path` で、musl のローダーは /opt/c/lib だけを
+  rust-src) を /opt/rust に入れ、/usr/bin にリンクする。動かすのは Arch の `musl` のローダーと、`libunwind-musl` (zig で作った
+  musl 用の libgcc_s.so.1。Arch の `libunwind` は、gstreamer などが使う別のもの)。/usr/lib の libgcc_s.so.1 は glibc のものなので、`/etc/ld-musl-x86_64.path` で、musl のローダーは /opt/c/lib だけを
   探す。できるものは静的で、環境変数はいらない (`rustc a.rs`、`cargo build`)。版を上げたら `sh pkg/c/cargo/update.sh`
   (cargo.install の版と、両方の CPU の部品の sha256。前は PKGBUILD だけ上がって、入るのは古い Rust だった。いまは、ちがえば作れない)
 - **Claude Code** (`ap -S claude`): Arch の nodejs と npm (glibc) で、glibc のものを /usr/local に入れる。公式の Node の musl のものは、
