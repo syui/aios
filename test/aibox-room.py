@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# aibox の部屋 (user/src/lib/room.rs) を aios の VM (aarch64) で: python3 test/aibox-room.py [--kernel .|FILE|COMMIT]
+# aibox の部屋 (user/src/lib/room.rs) を aios の VM (aarch64) で: python3 test/aibox-room.py [--kernel FILE|COMMIT] (なければ、いまのソースのカーネル)
 #   先に作っておく: user/ の aibox と aipkg (aarch64-unknown-linux-musl の release)。公開しているパッケージを取るので、ネットが要る
 # 見ること: 作る、入る、複製する、消す。だれもいなければ止まり、うしろで動くものがあれば残る。中から外へ手がとどかない (test/room.c)、
 # 端末 (test/roomtty.c)、-b と --no-net、端末を開くところ (use)、こわれた部屋では外のシェルを開かない
@@ -43,7 +43,7 @@ def cc(name):
 
 
 def main():
-    print(vm('start', '--snapshot', *sys.argv[1:]).strip().splitlines()[-1])
+    print(vm('start', '--snapshot', *(sys.argv[1:] or ['--kernel', '.'])).strip().splitlines()[-1])
     # aiwm のいる機械では、ログインのときにある
     sh('sudo mkdir -p /run/user/1000 && sudo chown ai /run/user/1000')
     for b in ('aibox', 'aipkg'):
@@ -83,6 +83,12 @@ def main():
     check('a program left behind keeps it running', re.search(r'one +running', o) and '\n1\n' in o, o)
     check('no copy and no removal while running', o.count('one is running: aibox stop one') == 2, o)
     check('stop', re.search(r'one +stopped', o) and o.endswith('\n0') and re.search(r'real\s+0m0\.', o), o)
+    # TERM を無視するもの (開いている zsh など) と、止まっているもの (ctrl-z) がいても
+    o = sh("""aibox shell one -- sh -c 'trap "" TERM; sleep 301 & kill -STOP $!; sleep 302' < /dev/null > /dev/null 2>&1 & sleep 2; aibox shell one -- ps ax -o stat,args | grep -c '^[ST] *sleep 30'; time aibox stop one; aibox ls""")
+    check('stop, with one that ignores TERM and a stopped one', '2\n' in o and re.search(r'one +stopped', o) and re.search(r'real\s+0m0\.', o), o)
+    # 端末のうしろで動かすと止められる。部屋の lock を持ったままにしない
+    o = sh("aibox shell one -- sleep 303 & sleep 1; timeout 5 aibox shell one hostname; aibox stop one; kill -9 $!", 20)
+    check('one stopped in the background does not shut the room', '\none' in o, o)
     o = sh("aibox shell one -- sh -c 'nohup sleep 3 > /dev/null 2>&1 & sleep 0.2'; sleep 14; aibox ls")
     check('it ends when the last program ends', 'stopped' in o, o)
     o = sh("aibox shell one -- sleep 50 & sleep 1; pkill -9 -f room-init; sleep 1; aibox ls; pgrep -xc sleep")

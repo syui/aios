@@ -539,7 +539,10 @@ fn first(mut tell: File) -> ! {
             _ => {}
         }
     }
-    unsafe { libc::kill(-1, libc::SIGTERM) };
+    // 開いている zsh や bash は TERM を無視し、ctrl-z で止めたものには届かないので、HUP と CONT も (systemd と同じ)
+    for s in [libc::SIGTERM, libc::SIGHUP, libc::SIGCONT] {
+        unsafe { libc::kill(-1, s) };
+    }
     for _ in 0..30 {
         if alone() {
             break;
@@ -672,6 +675,8 @@ fn enter(name: &str, cmd: &[String]) -> R<()> {
         eprintln!("aibox: {}: {e}", argv[0]);
         std::process::exit(127);
     }
+    // 閉じるだけでは、子の持つ写しが残る (端末のうしろで動かすと、子は exec の前に止められることがある) ので、ほどく
+    flock(&hold, libc::LOCK_UN);
     drop((hold, inner));
     let st = carry(child, &sigs, tty);
     // 見はり役に、まだだれかいるかを見てもらう
