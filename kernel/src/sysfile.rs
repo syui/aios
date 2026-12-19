@@ -909,7 +909,7 @@ fn sync_file(f: &FileRef, file: Option<bool>) -> Result<(), i64> {
     if let Some(i) = &ino
         && i.sync_alone()
     {
-        return vfs::sync_one_wait(i);
+        return vfs::sync_one_wait(i, file == Some(true));
     }
     // ディスク (区画) の fsync と fdatasync は、ファイルシステムでなくディスクの書きこみのキャッシュを (Linux の
     // blkdev_fsync。aios はディスクに書けばディスクへ出ている)

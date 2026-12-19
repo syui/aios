@@ -130,6 +130,8 @@ const SPIN_BEFORE_WFE: usize = 2000;
 enum Mark {
     /// modify_block: メタデータとして書く (data から外して dirty に。あとで計算するチェックサムも外す)
     Meta(u64),
+    /// put_inode: メタデータだが、変わったのは inode の時刻だけ (Cache の times)
+    Time(u64),
     /// modify_data_block: 中身として書く (dirty から外して data に)
     Data(u64),
     /// ext_extend_leaf: extent の葉 (ino, generation) のチェックサムは写すときに
@@ -488,7 +490,19 @@ fn put32(b: &mut [u8], o: usize, v: u32) {
 
 // [lockless]
 fn now_secs() -> u32 {
-    (crate::timer::coarse_epoch_ns() / 1_000_000_000) as u32
+    (now_ns() / SEC) as u32
+}
+
+const SEC: u64 = 1_000_000_000;
+// inode の時刻の場所 (Raw::time と set_time)
+const ATIME: usize = 8;
+const CTIME: usize = 12;
+const MTIME: usize = 16;
+
+/// inode につける、いまの時刻 (UNIX ns。粗い時計: tick ごとに進む)
+// [lockless]
+fn now_ns() -> u64 {
+    crate::timer::coarse_epoch_ns()
 }
 
 // ---- crc32c (Castagnoli)。Linux の crc32c と同じく、最後の反転はしない ----
@@ -777,10 +791,16 @@ impl Cache {
             Mark::Meta(b) => {
                 self.data.remove(&b);
                 self.dirty.insert(b);
+                self.times.remove(&b);
                 // ディレクトリのブロックでなくなった (htree の索引になったなど)、extent の木のノードを書きなおした
                 // (write_node が計算する): あとで計算しない
                 if !self.lazy_csum.is_empty() {
                     self.lazy_csum.remove(&b);
+                }
+            }
+            Mark::Time(b) => {
+                if self.dirty.insert(b) {
+                    self.times.insert(b);
                 }
             }
             Mark::Data(b) => {
@@ -871,6 +891,8 @@ struct Cache {
     reading: Vec<InFlight>,
     /// まだディスクに書いていないメタデータのブロック (ジャーナルを通す)
     dirty: BTreeSet<u64>,
+    /// dirty のうち、変わったのが inode の時刻だけのもの (fdatasync はこれだけならコミットしない)
+    times: BTreeSet<u64>,
     /// まだディスクに書いていないファイルの中身のブロック (直接書く)
     data: BTreeSet<u64>,
     /// チェックサムをまだ計算していないディレクトリと extent の木のブロック → (持ち主の inode, generation, どちらか)。
@@ -1038,9 +1060,9 @@ fn meta_of(ino: u32, r: &Raw, bsize: usize) -> Meta {
         size: r.size(),
         rdev,
         blocks: r.blocks512(bsize),
-        mtime: u32_at(b, 16) as u64 * 1_000_000_000,
-        ctime: u32_at(b, 12) as u64 * 1_000_000_000,
-        atime: u32_at(b, 8) as u64 * 1_000_000_000,
+        mtime: r.time(MTIME),
+        ctime: r.time(CTIME),
+        atime: r.time(ATIME),
     }
 }
 
@@ -1279,11 +1301,48 @@ impl Raw {
             put16(&mut self.0, 0, (mode | crate::cred::S_ISGID) as u16);
         }
     }
+    /// 時刻の秒より細かいところ (i_ctime_extra、i_mtime_extra、i_atime_extra) の場所。inode にあれば (大きな inode で、
+    /// i_extra_isize がそこまで: Linux の EXT4_FITS_IN_INODE)
+    // [lockless]
+    fn time_extra(&self, at: usize) -> Option<usize> {
+        let o = match at {
+            CTIME => 0x84,
+            MTIME => 0x88,
+            _ => 0x8c,
+        };
+        (self.0.len() > 128 && 128 + u16_at(&self.0, 0x80) as usize >= o + 4 && self.0.len() >= o + 4).then_some(o)
+    }
+    /// 時刻 (UNIX ns)。extra の下の 2 ビットは 2038 年より先の秒の上、のこりが ns (Linux の ext4_decode_extra_time)。
+    /// 1970 年より前は 0 に
+    // [lockless]
+    fn time(&self, at: usize) -> u64 {
+        let extra = self.time_extra(at).map_or(0, |o| u32_at(&self.0, o));
+        let sec = u32_at(&self.0, at) as i32 as i64 + (((extra & 3) as i64) << 32);
+        sec.max(0) as u64 * SEC + ((extra >> 2) as u64).min(SEC - 1)
+    }
+    /// 入るいちばん先の時刻まで (Linux の timestamp_truncate)
+    // [lockless]
+    fn set_time(&mut self, at: usize, ns: u64) {
+        let extra = self.time_extra(at);
+        let max = if extra.is_some() { 0x3_7fff_ffff } else { 0x7fff_ffff };
+        let (sec, ns) = if ns / SEC >= max { (max, 0) } else { (ns / SEC, ns % SEC) };
+        put32(&mut self.0, at, sec as u32);
+        if let Some(o) = extra {
+            let epoch = ((sec as i64 - sec as u32 as i32 as i64) >> 32) as u32;
+            put32(&mut self.0, o, (ns as u32) << 2 | epoch);
+        }
+    }
+    /// was とくらべて、時刻のほかは同じか
+    fn same_but_times(&self, was: &Raw) -> bool {
+        let (a, b) = (&self.0[..], &was.0[..]);
+        let same = |x: usize, y: usize| a[x..y] == b[x..y];
+        same(0, 8) && if self.time_extra(ATIME).is_some() { same(20, 0x84) && same(0x90, a.len()) } else { same(20, a.len()) }
+    }
     // [lockless]
     fn touch(&mut self) {
-        let t = now_secs();
-        put32(&mut self.0, 12, t); // ctime
-        put32(&mut self.0, 16, t); // mtime
+        let t = now_ns();
+        self.set_time(CTIME, t);
+        self.set_time(MTIME, t);
     }
 }
 
@@ -1497,6 +1556,7 @@ impl ExtFs {
                 order: VecDeque::new(),
                 reading: Vec::new(),
                 dirty: BTreeSet::new(),
+                times: BTreeSet::new(),
                 data: BTreeSet::new(),
                 lazy_csum: BTreeMap::new(),
                 hits: 0,
@@ -3277,7 +3337,7 @@ impl ExtFs {
                 }
             }
         }
-        put32(&mut r.0, 12, now_secs());
+        r.set_time(CTIME, now_ns());
         self.write_inode(ino, &r)
     }
 
@@ -3429,11 +3489,16 @@ impl ExtFs {
     }
 
     pub fn flush(&self) -> Result<(), i64> {
+        self.flush_for(false)
+    }
+
+    /// data なら fdatasync: inode の時刻だけのためにはコミットしない (Linux の i_datasync_tid)
+    fn flush_for(&self, data: bool) -> Result<(), i64> {
         // 眠って書いてよいところ (proc::flush_sleepable: fsync、sync) か。その印はここで取る: 中で呼ぶ書き出し
         // (MAP_SHARED のページを書くときの maybe_flush など) は眠らせない
         let saved = crate::proc::flush_sleep_take();
         let sleep = saved > 0 && crate::smp::holding();
-        let r = self.flush_inner(sleep);
+        let r = self.flush_inner(sleep, data);
         // fsync や sync は、ディスクの書きこみのキャッシュも (Linux の ext4_sync_file の blkdev_issue_flush: 中身だけの
         // もの、ジャーナルのないもの、ディスクに直に書いたもの)。コミットしたなら、そこまでのものはそこでディスクへ
         // 行っている (そのあとのジャーナルを空にする書きこみは、あとでよい: Linux も)
@@ -3446,7 +3511,7 @@ impl ExtFs {
     }
 
     /// 書き出し。答えは、ジャーナルにコミットしたか (そこまでの中身は、ディスクの書きこみのキャッシュからも出ている)
-    fn flush_inner(&self, sleep: bool) -> Result<bool, i64> {
+    fn flush_inner(&self, sleep: bool, data: bool) -> Result<bool, i64> {
         // 書きかえたものをまとめて書き出す (中の block:write と jbd2:commit は引かれる)
         let _p = crate::prof::span("extfs:flush");
         // ほかの書き出しが眠って書いているとちゅう: 眠れるなら終わるまで待ってから (そのあとに変わったものを書く)。
@@ -3462,7 +3527,7 @@ impl ExtFs {
             }
             crate::proc::sleep_nointr(self.flush_chan());
             let (seq, r) = self.flush_done.get();
-            if seq >= next {
+            if seq >= next && (data || self.cache.borrow().times.is_empty()) {
                 return r;
             }
         }
@@ -3518,7 +3583,8 @@ impl ExtFs {
             let (b, off) = self.sb_block();
             self.modify_block(b, |d| d[off..off + 1024].copy_from_slice(&data))?;
         }
-        if sleep && let Some(r) = self.flush_sleeping() {
+        let meta = self.meta_to_write(data);
+        if sleep && let Some(r) = self.flush_sleeping(&meta) {
             return r;
         }
         // ファイルの中身を先に (data=ordered)。印 (data / dirty) は書き終えてから外す: 書いているあいだに
@@ -3533,7 +3599,6 @@ impl ExtFs {
             }
             c.written_data += data.len() as u64;
         }
-        let meta: Vec<u64> = self.cache.borrow().dirty.iter().copied().collect();
         if meta.is_empty() {
             let mut c = self.cache.borrow_mut();
             c.untrim(false, self.first_data_block, self.bpg);
@@ -3544,12 +3609,22 @@ impl ExtFs {
         let mut c = self.cache.borrow_mut();
         for b in &meta {
             c.dirty.remove(b);
+            c.times.remove(b);
         }
         c.written_meta += meta.len() as u64;
         // 放したことはディスクに行った: また取ってよい
         c.untrim(false, self.first_data_block, self.bpg);
         c.freed.clear();
         Ok(committed)
+    }
+
+    /// いま書くメタデータのブロック
+    fn meta_to_write(&self, data: bool) -> Vec<u64> {
+        let c = self.cache.borrow();
+        if data && c.dirty.iter().all(|b| c.times.contains(b)) {
+            return Vec::new();
+        }
+        c.dirty.iter().copied().collect()
     }
 
     /// メタデータを書く。答えは、ジャーナルにコミットしたか
@@ -3583,8 +3658,7 @@ impl ExtFs {
     /// 安定ページなしと同じ)。メタデータは写しから (ジャーナルにも本当の場所にも同じものを)。
     /// できない形 (ジャーナルがない、1 つのトランザクションに入りきらない、写しのメモリがない) なら None (呼ぶ側が
     /// いままでどおり回って書く)
-    fn flush_sleeping(&self) -> Option<Result<bool, i64>> {
-        let meta: Vec<u64> = self.cache.borrow().dirty.iter().copied().collect();
+    fn flush_sleeping(&self, meta: &[u64]) -> Option<Result<bool, i64>> {
         if !self.journal.borrow().as_ref()?.fits(meta.len(), self.bsize) {
             return None;
         }
@@ -3593,7 +3667,7 @@ impl ExtFs {
         if snap.try_reserve_exact(meta.len()).is_err() {
             return None;
         }
-        for &b in &meta {
+        for &b in meta {
             if let Err(e) = self.settle_csum(b) {
                 return Some(Err(e));
             }
@@ -3605,8 +3679,9 @@ impl ExtFs {
         let (data, pages) = {
             let mut c = self.cache.borrow_mut();
             let data: Vec<u64> = core::mem::take(&mut c.data).into_iter().collect();
-            for b in &meta {
+            for b in meta {
                 c.dirty.remove(b);
+                c.times.remove(b);
             }
             // 中身のページ (writeback にあるあいだは返されない: release_page)。data も表も番号の順なので、ならべて歩く
             // (1 つずつ引くと、4096 ブロックで大きなロックを 1 ms こえて持った)
@@ -3621,7 +3696,7 @@ impl ExtFs {
                 }
             }
             let mut wb = Ranges::from_sorted(&data);
-            for &b in &meta {
+            for &b in meta {
                 wb.insert(b);
             }
             c.writeback.take_from(&mut wb);
@@ -3669,9 +3744,10 @@ impl ExtFs {
                         c.data.insert(b);
                     }
                 }
-                for &b in &meta {
+                for &b in meta {
                     if c.map.contains_key(&b) {
                         c.data.remove(&b);
+                        c.times.remove(&b);
                         c.dirty.insert(b);
                     }
                 }
@@ -3809,6 +3885,12 @@ impl ExtFs {
 
     // [lockless]
     fn write_inode(&self, ino: u32, r: &Raw) -> Result<(), i64> {
+        self.put_inode(ino, r, false)
+    }
+
+    /// times なら、変わったのは時刻だけ (fdatasync は、それを書くためにはコミットしない)
+    // [lockless]
+    fn put_inode(&self, ino: u32, r: &Raw, times: bool) -> Result<(), i64> {
         // meta() の覚えを、書いたものに入れかえる (Linux のメモリの inode と同じく、書いたあとに読みなおして解かない: 作った
         // ばかりのファイルの stat や fstat が、inode のブロックを引いて解いていた)。ExtInode の覚えと、大きなロックなしの
         // stat の覚え (statc.rs) は古くする
@@ -3825,7 +3907,9 @@ impl ExtFs {
         let mut r = r.clone();
         self.set_inode_csum(ino, &mut r);
         let (b, off) = self.inode_loc(ino);
-        self.modify_block(b, |d| d[off..off + r.0.len()].copy_from_slice(&r.0))
+        self.with_block(b, |d| d[off..off + r.0.len()].copy_from_slice(&r.0))?;
+        self.mark(if times { Mark::Time(b) } else { Mark::Meta(b) });
+        Ok(())
     }
 
     // [lockless]
@@ -5090,7 +5174,7 @@ impl ExtFs {
     fn add_links(&self, ino: u32, delta: i32) -> Result<Raw, i64> {
         let mut r = self.read_inode(ino)?;
         r.set_links((r.links() as i32 + delta).max(0) as u16);
-        put32(&mut r.0, 12, now_secs());
+        r.set_time(CTIME, now_ns());
         self.write_inode(ino, &r)?;
         Ok(r)
     }
@@ -5120,14 +5204,12 @@ impl ExtFs {
         r.init_owner(pr);
         // 親の印のうち受けつぐもの (Linux の __ext4_new_inode)
         r.set_flags(mask_flags(mode, pr.flags() & FL_INHERITED));
-        let t = now_secs();
-        for o in [8, 12, 16] {
-            put32(&mut r.0, o, t);
-        }
-        put32(&mut r.0, 0x64, crate::rand::u32()); // i_generation
         if self.inode_size > 128 {
             put16(&mut r.0, 0x80, 32); // i_extra_isize
         }
+        let t = now_ns();
+        [ATIME, CTIME, MTIME].iter().for_each(|&o| r.set_time(o, t));
+        put32(&mut r.0, 0x64, crate::rand::u32()); // i_generation
         r
     }
 
@@ -5593,7 +5675,7 @@ impl ExtFs {
                     return FastUnlink::No;
                 }
                 r.set_links(r.links() - 1);
-                put32(&mut r.0, 12, now_secs());
+                r.set_time(CTIME, now_ns());
                 let done = if r.links() == 0 {
                     // inode とブロックを返す (ビットマップと数は ALLOC の中で)
                     let _a = ALLOC.take();
@@ -6174,14 +6256,12 @@ impl ExtInode {
         put16(&mut r.0, 0, (S_IFREG | (mode & 0o7777)) as u16);
         r.init_owner(&pr);
         r.set_flags(mask_flags(S_IFREG, pr.flags() & FL_INHERITED));
-        let t = now_secs();
-        for o in [8, 12, 16] {
-            put32(&mut r.0, o, t);
-        }
-        put32(&mut r.0, 0x64, crate::rand::u32()); // i_generation
         if fs.inode_size > 128 {
             put16(&mut r.0, 0x80, 32); // i_extra_isize
         }
+        let t = now_ns();
+        [ATIME, CTIME, MTIME].iter().for_each(|&o| r.set_time(o, t));
+        put32(&mut r.0, 0x64, crate::rand::u32()); // i_generation
         r.set_links(0);
         if fs.extents {
             ExtFs::ext_init_root(&mut r);
@@ -6243,7 +6323,7 @@ impl ExtInode {
         } else {
             r.set_links(r.links().saturating_sub(1));
         }
-        put32(&mut r.0, 12, now_secs());
+        r.set_time(CTIME, now_ns());
         if r.links() == 0 {
             // 閉じたファイルの棚 (file::Shelf) に残っているものは、もう開きなおせない: 捨てる (ほかに開いている人が
             // いなければ、下で片づく)
@@ -6418,7 +6498,7 @@ impl ExtInode {
         }
         let mut pages = Vec::new();
         let mut size0 = 0;
-        // 書いたあとの inode が、この秒のうちの書きかえで変わらないもの (時刻は秒まで、setuid / setgid なし) なら、その秒
+        // 書いたあとの inode が、この tick のうちの書きかえで変わらないもの (setuid / setgid なし) なら、その時刻
         let mut quiet = None;
         // 書きはじめ (O_APPEND なら、ext4 のロックの中で読んだ終わり: 大きなロックなしの書きたしとかさならない)
         let mut at = off.unwrap_or(0);
@@ -6439,11 +6519,11 @@ impl ExtInode {
             at = if r.flags() & APPEND_FL != 0 { size0 } else { off.unwrap_or(size0) };
             let before = r.clone();
             let res = self.fs.write_data(self.ino, &mut r, at, buf, in_place.then_some(&mut pages));
-            // inode が 1 バイトも変わらなければ (同じ秒の中で、大きさもブロックの場所も変わらない書きかえ) 書かない:
+            // inode が 1 バイトも変わらなければ (同じ tick の中で、大きさもブロックの場所も変わらない書きかえ) 書かない:
             // 書くと inode のブロックをジャーナルに入れ、meta の覚え (と stat の覚え、statc.rs) を捨てて読みなおすことになる。
             // Linux も時刻が変わったときだけ inode を書く (file_update_time、inode_needs_update_time)
             if r.0 != before.0 {
-                self.fs.write_inode(self.ino, &r)?;
+                self.fs.put_inode(self.ino, &r, r.same_but_times(&before))?;
             }
             // ちぎれずに書く: 書いたブロック (穴や未初期化なら、いまとったもの) へ。放したブロックはコミットまで取らない
             // (Cache::freed) ので、中身をメタデータより先に書いてよい
@@ -6458,9 +6538,9 @@ impl ExtInode {
                 Ok(_) if atomic => Err(-EIO),
                 res => res,
             };
-            let (ctime, mtime) = (u32_at(&r.0, 12), u32_at(&r.0, 16));
+            let (ctime, mtime) = (r.time(CTIME), r.time(MTIME));
             if res.is_ok() && r.mode() & 0o6000 == 0 && r.flags() & (IMMUTABLE_FL | APPEND_FL | INLINE_DATA_FL) == 0 && ctime == mtime {
-                quiet = Some(mtime as u64);
+                quiet = Some(mtime);
             }
             res
         }));
@@ -6483,13 +6563,13 @@ impl ExtInode {
             // 書きかわったところ: 終わりの先から書いたなら、もとの終わりから (zero_gap が 0 にする)
             let (first, end) = (at.min(size0) / PGSIZE, (at + buf.len()).div_ceil(PGSIZE));
             crate::vm::file_written(id, crate::vm::meta_ver(&self.meta()), first, end.saturating_sub(1), pages);
-            // この秒のうちに、いまの大きさの中を書きかえるだけなら、大きなロックなしで書いてよい (vm::write_fast)。
+            // この tick のうちに、いまの大きさの中を書きかえるだけなら、大きなロックなしで書いてよい (vm::write_fast)。
             // IN_MODIFY を見張っているもの (ふつうの道ができごとを出す) や RWF_DONTCACHE があるときはしない
-            if let (Ok(_), Some(sec)) = (&r, quiet)
+            if let (Ok(_), Some(at)) = (&r, quiet)
                 && !crate::proc::dontcache_on()
                 && !crate::vfs::notify::modify_watched()
             {
-                crate::vm::write_permit(id, sec);
+                crate::vm::write_permit(id, at);
             }
         } else {
             crate::vm::file_changed(id);
@@ -6764,7 +6844,7 @@ impl Inode for ExtInode {
         }
         if touch {
             r.touch();
-            self.fs.write_inode(self.ino, &r)?;
+            self.fs.put_inode(self.ino, &r, true)?;
         }
         Ok(())
     }
@@ -7243,7 +7323,7 @@ impl Inode for ExtInode {
         self.write_op(|| {
             self.update(|r| {
                 r.set_flags((r.flags() & !set) | (flags & set));
-                put32(&mut r.0, 12, now_secs());
+                r.set_time(CTIME, now_ns());
             })
         })?;
         if fsx.is_some_and(|p| p != 0) {
@@ -7262,7 +7342,7 @@ impl Inode for ExtInode {
             self.update(|r| {
                 let m = (r.mode() & S_IFMT) | (mode & 0o7777);
                 put16(&mut r.0, 0, m as u16);
-                put32(&mut r.0, 12, now_secs());
+                r.set_time(CTIME, now_ns());
             })
         })
     }
@@ -7283,7 +7363,7 @@ impl Inode for ExtInode {
                     put16(&mut r.0, 24, g as u16);
                     put16(&mut r.0, 122, (g >> 16) as u16);
                 }
-                put32(&mut r.0, 12, now_secs());
+                r.set_time(CTIME, now_ns());
             })
         })
     }
@@ -7307,19 +7387,24 @@ impl Inode for ExtInode {
     fn set_mtime(&self, ns: u64) -> Result<(), i64> {
         let _e = fs_lock();
         let _p = crate::prof::span("extfs:setattr");
-        self.write_op(|| self.update(|r| put32(&mut r.0, 16, (ns / 1_000_000_000) as u32)))
+        self.write_op(|| self.update(|r| r.set_time(MTIME, ns)))
     }
 
-    /// i_atime (秒: ext4 の inode の 8。aios は ns の extra を使わない)
     fn set_atime(&self, ns: u64) -> Result<(), i64> {
         let _e = fs_lock();
         let _p = crate::prof::span("extfs:setattr");
-        self.write_op(|| self.update(|r| put32(&mut r.0, 8, (ns / 1_000_000_000) as u32)))
+        self.write_op(|| {
+            self.fs.check_rw()?;
+            let mut r = self.raw()?;
+            r.set_time(ATIME, ns);
+            self.fs.put_inode(self.ino, &r, true)
+        })
     }
 
+    /// 128 バイトの inode には、秒しか入らない
     // [lockless]
     fn atime_gran(&self) -> u64 {
-        1_000_000_000
+        if self.fs.inode_size > 128 { 1 } else { SEC }
     }
 
     /// utimensat: 1 度に書く (ctime はいまに)
@@ -7329,12 +7414,12 @@ impl Inode for ExtInode {
         self.write_op(|| {
             self.update(|r| {
                 if let Some(a) = atime {
-                    put32(&mut r.0, 8, (a / 1_000_000_000) as u32);
+                    r.set_time(ATIME, a);
                 }
                 if let Some(m) = mtime {
-                    put32(&mut r.0, 16, (m / 1_000_000_000) as u32);
+                    r.set_time(MTIME, m);
                 }
-                put32(&mut r.0, 12, now_secs());
+                r.set_time(CTIME, now_ns());
             })
         })
     }
@@ -7342,6 +7427,11 @@ impl Inode for ExtInode {
     fn sync(&self) -> Result<(), i64> {
         let _e = fs_lock();
         self.fs.flush()
+    }
+
+    fn sync_data(&self) -> Result<(), i64> {
+        let _e = fs_lock();
+        self.fs.flush_for(true)
     }
 
     fn sync_alone(&self) -> bool {

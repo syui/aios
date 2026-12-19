@@ -465,6 +465,10 @@ pub trait Inode {
     fn sync(&self) -> Result<(), i64> {
         Ok(())
     }
+    /// fdatasync (O_DSYNC も)。sync_alone のファイルシステムだけ
+    fn sync_data(&self) -> Result<(), i64> {
+        self.sync()
+    }
     /// このファイルの fsync は、このファイルシステムの sync だけで足りるか (ディスクの書きこみのキャッシュも出す ext4 と、
     /// 出すもののない tmpfs)。false なら、ほかのファイルシステムもみな書いて待つ
     fn sync_alone(&self) -> bool {
@@ -1460,7 +1464,7 @@ const SEC: u64 = 1_000_000_000;
 
 /// relatime の決まり (Linux の relatime_need_update と、いまと同じなら書かない atime_needs_update) で、いま (now: その
 /// ファイルシステムの細かさに切ったもの) 読んでも atime を変えなくてよいなら、変えなくてよいあいだ (この秒の前まで):
-/// atime が mtime と ctime より新しければ 1 日たつまで、いまと同じなら、いまの秒のうち
+/// atime が mtime と ctime より新しければ 1 日たつまで。いまと同じなら、いまだけ (覚えない)
 // [lockless]
 fn relatime_until(m: &Meta, now: u64) -> Option<u64> {
     const DAY: u64 = 86400;
@@ -1468,7 +1472,7 @@ fn relatime_until(m: &Meta, now: u64) -> Option<u64> {
     if m.mtime < a && m.ctime < a && now_s.saturating_sub(a / SEC) < DAY {
         Some(a / SEC + DAY)
     } else if a == now {
-        Some(now_s + 1)
+        Some(now_s)
     } else {
         None
     }
@@ -1514,8 +1518,8 @@ pub fn file_accessed(ino: &InodeRef, path: &str, flags: u32) {
     if flags & O_NOATIME != 0 || gran == 0 {
         return;
     }
-    // ext4 の秒は ext4 が書く時刻 (粗い時計) と同じもので
-    let now = if gran >= SEC { crate::timer::coarse_epoch_ns() } else { crate::timer::stamp_ns() };
+    // ext4 は、ext4 が書く時刻 (粗い時計) と同じもので
+    let now = if gran >= SEC || ino.page_cacheable() { crate::timer::coarse_epoch_ns() } else { crate::timer::stamp_ns() };
     let now = now - now % gran;
     let id = ino.id();
     let strict_seen = if ino.page_cacheable() { STRICT_SEEN.load(core::sync::atomic::Ordering::Relaxed) } else { STRICT_ANY.load(core::sync::atomic::Ordering::Relaxed) };
@@ -2176,13 +2180,10 @@ pub fn sync_all_wait() -> SyncErrors {
 
 /// ino のファイルシステムだけを書いて待つ (ino.sync_alone() のとき。待ちかたは sync_all_wait と同じ): tmpfs や速いディスクの
 /// ファイルの fsync が、遅いディスクの書き残しを待たないように
-pub fn sync_one_wait(ino: &InodeRef) -> Result<(), i64> {
+pub fn sync_one_wait(ino: &InodeRef, data: bool) -> Result<(), i64> {
     crate::vm::sync_shared();
-    if crate::proc::try_current().is_some() && crate::smp::holding() {
-        crate::proc::flush_sleepable(|| ino.sync())
-    } else {
-        ino.sync()
-    }
+    let sync = || if data { ino.sync_data() } else { ino.sync() };
+    if crate::proc::try_current().is_some() && crate::smp::holding() { crate::proc::flush_sleepable(sync) } else { sync() }
 }
 
 /// ino のファイルシステムの書き出しがしくじっていれば、その errno (sync_all_wait の答えから)。

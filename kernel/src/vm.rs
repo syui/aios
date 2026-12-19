@@ -398,13 +398,13 @@ struct PrivPage {
 }
 
 /// 大きなロックなしの pwrite (write_fast) を許すしるし。ファイルシステムが大きなロックの中で書いたあと (ext4 の write_at)、
-/// この秒 (sec) のうちに、いまの大きさの中の、表にあるファイルシステムのページそのもの (owned) を書きかえるだけなら、
-/// inode は 1 バイトも変わらない (ext4 の時刻は秒まで。setuid / setgid もない) と知らせたもの。inode が書きかわった
+/// 粗い時計が at のうちに、いまの大きさの中の、表にあるファイルシステムのページそのもの (owned) を書きかえるだけなら、
+/// inode は 1 バイトも変わらない (ext4 の時刻は粗い時計のもの。setuid / setgid もない) と知らせたもの。inode が書きかわった
 /// (statc の箱の版 ino)、IN_MODIFY の見張りが置かれた (WRITE_EPOCH)、ファイルシステムが書きはじめた (file_writing) か
 /// 変わった (file_changed) ら使わない
 #[derive(Clone, Copy)]
 struct WritePermit {
-    sec: u64,
+    at: u64,
     ino: u64,
     epoch: u64,
 }
@@ -718,9 +718,10 @@ fn write_lock(id: (usize, u64)) -> crate::spinlock::Guard<'static, ()> {
     WRITE_LOCKS[(id.0.wrapping_mul(31) ^ id.1 as usize) % WRITE_LOCKS.len()].lock()
 }
 
-/// ファイルシステムが id に書いた (大きなロックの中で): 秒 sec のうちは、write_fast で書いてよい (WritePermit)
-pub fn write_permit(id: (usize, u64), sec: u64) {
-    let p = WritePermit { sec, ino: crate::statc::ino_ver(id), epoch: WRITE_EPOCH.load(Ordering::SeqCst) };
+/// ファイルシステムが id に書いて、時刻を at にした (大きなロックの中で): 粗い時計が at のうちは、write_fast で書いてよい
+/// (WritePermit)
+pub fn write_permit(id: (usize, u64), at: u64) {
+    let p = WritePermit { at, ino: crate::statc::ino_ver(id), epoch: WRITE_EPOCH.load(Ordering::SeqCst) };
     let mut c = PRIV.lock();
     if c.vers.contains_key(&id) {
         c.permits.insert(id, p);
@@ -746,7 +747,7 @@ pub fn write_permits_revoke() {
 }
 
 /// 大きなロックなしの pwrite64 (file::fast_pwrite): ファイル id の off から len バイトを、ユーザーの va から、表にある
-/// ファイルシステムのページそのもの (ext4 のブロックのキャッシュのページ) へ写す。許し (WritePermit) がいまの秒で新しく、
+/// ファイルシステムのページそのもの (ext4 のブロックのキャッシュのページ) へ写す。許し (WritePermit) がいまの tick で新しく、
 /// 大きさの中で、ページがみな表にあるときだけ。書いたページは written の列に入れ、ファイルシステムが書き出す前に
 /// 受けとる (take_written)。Linux の generic_perform_write と同じく、ページキャッシュに書くだけ (書き出しはあとで)。
 /// ほかは None でふつうの道へ (書きかけでやめたら、そこまでのページも列に入れてから: ふつうの道がもう一度書く)
@@ -758,8 +759,8 @@ pub fn write_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: 
         WRITE_FAST[3].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    // 秒は粗い時計で (ext4 の時刻も粗い時計: 同じ秒なら、ふつうの道が書いても時刻は変わらない。時計は読まない)
-    let sec = crate::timer::coarse_epoch_ns() / 1_000_000_000;
+    // ext4 の時刻も粗い時計: 進んでいなければ、ふつうの道が書いても時刻は変わらない (時計は読まない)
+    let at = crate::timer::coarse_epoch_ns();
     let ino = crate::statc::ino_ver(id);
     let (first, last) = (off / PGSIZE, (end - 1) / PGSIZE);
     // 写すあいだは、このファイルのロックだけを持つ (表のロック PRIV は、確かめるあいだと印をつけるあいだだけ: ちがう
@@ -775,7 +776,7 @@ pub fn write_fast(pt: &PageTable, id: (usize, u64), off: usize, va: usize, len: 
     {
         let mut g = PRIV.lock();
         let c = &mut *g;
-        let ok = c.permits.get(&id).is_some_and(|w| w.sec == sec && w.ino == ino && w.epoch == WRITE_EPOCH.load(Ordering::SeqCst));
+        let ok = c.permits.get(&id).is_some_and(|w| w.at == at && w.ino == ino && w.epoch == WRITE_EPOCH.load(Ordering::SeqCst));
         if !ok {
             WRITE_FAST[1].fetch_add(1, Ordering::Relaxed);
             return None;

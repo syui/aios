@@ -49,9 +49,18 @@ FS_IOC_GETFLAGS / SETFLAGS、FS_IOC_FSGETXATTR / FSSETXATTR と file_getattr / f
 
 test/chattr.c は root で ext4 と tmpfs で Linux と 40 行同じ。
 
+### 時刻
+
+ext4 は inode の i_atime / i_ctime / i_mtime (秒) と、その extra (ns と、2038 年より先の秒の上 2 ビット: Linux の
+ext4_encode_extra_time) に持つ。128 バイトの inode には extra がないので秒まで。つける時刻は粗い時計 (tick ごとに進む。Linux の
+current_time): 同じ秒のうちに書いても mtime がちがうので、make と cargo が作りなおす。同じ tick のうちの、大きさの変わらない
+書きかえは inode を書かず、大きなロックなしの pwrite (vm::write_fast) も tick ごとに 1 度ふつうの道を通る。時刻だけが変わった inode は
+Cache の times に覚え、fdatasync (O_DSYNC も) は、それだけならコミットしない (Linux の i_datasync_tid)。fsync はする。
+test/fstime.c が ext4 と tmpfs で見る。
+
 ### atime
 
-ext4 は inode の i_atime (秒)、tmpfs は自分の属性に持ち、stat と statx に出す。utimensat は atime も決め、ctime をいまに。
+ext4 は inode に、tmpfs は自分の属性に持ち、stat と statx に出す。utimensat は atime も決め、ctime をいまに。
 
 - 読んだら (read、pread、readv、mmap、getdents、splice、exec のプログラムと ld.so) vfs::file_accessed (Linux の touch_atime) が
   relatime の決まりで変える: atime が mtime か ctime より前 (同じも) か、1 日より前のときだけ。いまと同じなら書かない
