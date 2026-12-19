@@ -55,6 +55,8 @@ class Peer:
 
     def __init__(self, to):
         self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # KVM の aios は窓 1 つ分をいちどに送るので、受け口を広げる (net.core.rmem_max まで)
+        self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
         self.s.bind(("127.0.0.1", 0))
         self.to, self.gmac, self.got, self.cv = to, None, [], threading.Condition()
         self.port = self.s.getsockname()[1]
@@ -219,17 +221,18 @@ class Peer:
     def far_get(self, sport, path, lose=()):
         """RTT 秒はなれた相手として aios の httpd から落とす (aios が送る側): 届いたものを RTT 秒あとに見て、2 つに 1 つ
         ACK を返す (穴があれば、すぐに SACK をつけて)。窓は 8 MiB (wscale 7)。lose 番目の新しいセグメントは、はじめの
-        1 度は落とす。(中身、かかった秒、もう見た番号でまた来たセグメントの数)"""
+        1 度は落とす。(中身、かかった秒、もう見た番号でまた来たセグメントの数、1 秒ごとに受けた KiB)"""
         self.tcp(sport, 80, 1000, 0, SYN, opt=b"\x02\x04\x05\xb4\x01\x03\x03\x07\x01\x01\x04\x02")
         a = self.wait(sport, lambda g: g[5] & SYN, 5)
         if not a:
-            return None, 0, 0
+            return None, 0, 0, []
         req, base = b"GET " + path + b" HTTP/1.0\r\n\r\n", a[3] + 1
         me = 1001 + len(req)
         self.tcp(sport, 80, 1001, base, ACK)
         t0 = time.time()
         self.tcp(sport, 80, 1001, base, ACK | PSH, req)
         data, rng, seen, pend, dup, fin, owed, owed_at, i, end = {}, [], set(), [], 0, None, 0, 0, 0, time.time() + 60
+        steps = []
 
         def ack(last=None):
             nxt = rng[0][1] if rng and rng[0][0] == 0 else 0
@@ -266,13 +269,15 @@ class Peer:
                         merged.append(r)
                 rng = merged
                 nxt = rng[0][1] if rng and rng[0][0] == 0 else 0
+                while len(steps) < now - t0:
+                    steps.append(nxt >> 10)
                 if fin is not None and nxt == fin + 1:
                     self.tcp(sport, 80, me, base + nxt, ACK | FIN)
                     took = time.time() - t0
                     body = bytearray(fin)
                     for at, d in data.items():
                         body[at:at + len(d)] = d
-                    return bytes(body).split(b"\r\n\r\n", 1)[-1], took, dup
+                    return bytes(body).split(b"\r\n\r\n", 1)[-1], took, dup, steps
                 # 穴があるか、穴がうまったら、すぐ。ほかは 2 つに 1 つ (Linux の __tcp_ack_snd_check)
                 owed += 1
                 if seq != old or len(rng) > 1 or nxt - old > len(g[6]) or owed >= 2:
@@ -283,7 +288,7 @@ class Peer:
             if owed and now - owed_at > 0.04:
                 ack()
                 owed = 0
-        return None, time.time() - t0, dup
+        return None, time.time() - t0, dup, steps
 
     def bulk(self, sport, late, lose=(), win=65535):
         """1 MiB を受けとる。ACK は late 秒おきにまとめて、lose 番目の (新しい) セグメントははじめの 1 度は落とす。
@@ -326,6 +331,15 @@ class Peer:
                 ack()
                 at = time.time()
         return False, dup, time.time() - t0
+
+
+def udp_drops():
+    """この機械の UDP の受け口があふれて捨てた数 (Linux の /proc/net/snmp の RcvbufErrors。ほかでは 0)"""
+    try:
+        rows = [l.split() for l in open("/proc/net/snmp") if l.startswith("Udp:")]
+        return int(rows[1][rows[0].index("RcvbufErrors")])
+    except (OSError, ValueError, IndexError):
+        return 0
 
 
 def far_bytes():
@@ -382,6 +396,8 @@ def qemu(elf, img, to, peer, log, args, more):
 
 
 def main():
+    # 受ける糸 (Peer.run) が長く待たされないように (既定は 5 ms ごとに GIL をわたす)
+    sys.setswitchinterval(0.0005)
     if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
         print("usage: python3 test/x86-net.py BUSYBOX   (a static x86_64 busybox)", file=sys.stderr)
         return 2
@@ -417,10 +433,12 @@ def main():
         # 32 KB の箱のままなら、1 往復 0.2 秒に 32 KB なので 77 秒かかる
         sum_out = next((l.split()[1] for l in text().split("\n") if l.startswith("out: ")), None)
         for name, sport, lose, most in (("", 6000, (), 12), (" that loses some", 6010, (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000), 20)):
-            body, took, dup = peer.far_get(sport, b"/out", lose)
+            drops = udp_drops()
+            body, took, dup, steps = peer.far_get(sport, b"/out", lose)
+            drops = udp_drops() - drops
             whole = body is not None and hashlib.md5(body).hexdigest() == sum_out
             check("12 MiB to a peer 200 ms away%s, in less than %d s" % (name, most), whole and took < most, (whole, took, dup))
-            print("   to%s: %s s, %d segments again" % (name and " lossy", round(took, 1), dup))
+            print("   to%s: %s s, %d segments again, %d frames dropped here; KiB by the second: %s" % (name and " lossy", round(took, 1), dup, drops, " ".join(map(str, steps))))
         for k, late in enumerate((0, 0.02, 0.3)):
             r = [peer.fetch(2000 + k * 10 + i, late) for i in range(3)]
             check("a connection whose ACK comes %d ms after the SYN-ACK" % (late * 1000), r == ["hello"] * 3, r)
