@@ -18,6 +18,75 @@ impl Default for HopByHopResponse<'_> {
     }
 }
 
+/// aios: the most extension headers before the upper layer (Linux's IP6_MAX_EXT_HDRS_CNT)
+const MAX_EXT_HDRS: usize = 12;
+/// aios: the most options other than padding in a destination options header (Linux's max_dst_opts_number)
+const MAX_DST_OPTS: usize = 8;
+
+/// aios: what to do with a destination options header (Linux's ipv6_destopt_rcv and ip6_parse_tlv)
+enum DstOpts {
+    /// Go on: the next header and the length of this one
+    Next(IpProtocol, usize),
+    /// Drop without a word
+    Drop,
+    /// Drop and send a parameter problem (unrecognized option) that points here (from the IPv6 header)
+    Problem(u32),
+}
+
+/// aios: check the destination options header at the start of `data`, `at` bytes after the start of the IPv6
+/// header. At most 7 bytes of padding in a row (Pad1 and PadN) and only zeros in PadN (RFC 4942), at most
+/// MAX_DST_OPTS other options, each inside the header. An unknown option says in its two high bits what to do: skip
+/// it, drop the packet, or drop it and answer (11: only if it was not sent to a group). The home address option of
+/// Mobile IPv6 (201) is dropped: Linux built with CONFIG_IPV6_MIP6 takes it only with an IPsec state for it
+fn dst_opts(data: &[u8], at: usize, multicast: bool) -> DstOpts {
+    if data.len() < 8 {
+        return DstOpts::Drop;
+    }
+    let len = (data[1] as usize + 1) * 8;
+    if data.len() < len {
+        return DstOpts::Drop;
+    }
+    let (mut off, mut pad, mut count) = (2, 0, 0);
+    while off < len {
+        let typ = data[off];
+        if typ == 0 {
+            pad += 1;
+            if pad > 7 {
+                return DstOpts::Drop;
+            }
+            off += 1;
+            continue;
+        }
+        if len - off < 2 {
+            return DstOpts::Drop;
+        }
+        let optlen = data[off + 1] as usize + 2;
+        if optlen > len - off {
+            return DstOpts::Drop;
+        }
+        if typ == 1 {
+            pad += optlen;
+            if pad > 7 || data[off + 2..off + optlen].iter().any(|&b| b != 0) {
+                return DstOpts::Drop;
+            }
+        } else {
+            count += 1;
+            if count > MAX_DST_OPTS || typ == 201 {
+                return DstOpts::Drop;
+            }
+            match typ >> 6 {
+                0 => {}
+                1 => return DstOpts::Drop,
+                3 if multicast => return DstOpts::Drop,
+                _ => return DstOpts::Problem((at + off) as u32),
+            }
+            pad = 0;
+        }
+        off += optlen;
+    }
+    DstOpts::Next(IpProtocol::from(data[0]), len)
+}
+
 impl InterfaceInner {
     /// Return the IPv6 address that is a candidate source address for the given destination
     /// address, based on RFC 6724.
@@ -205,14 +274,19 @@ impl InterfaceInner {
             return None;
         }
 
-        let (next_header, ip_payload) = if ipv6_repr.next_header == IpProtocol::HopByHop {
-            match self.process_hopbyhop(ipv6_repr, ipv6_packet.payload()) {
+        let full = ipv6_packet.payload();
+        let hbh = ipv6_repr.next_header == IpProtocol::HopByHop;
+        let (mut next_header, mut ip_payload) = if hbh {
+            match self.process_hopbyhop(ipv6_repr, full) {
                 HopByHopResponse::Discard(e) => return e,
                 HopByHopResponse::Continue(next) => next,
             }
         } else {
-            (ipv6_repr.next_header, ipv6_packet.payload())
+            (ipv6_repr.next_header, full)
         };
+        // aios: where the field that names next_header is, from the IPv6 header (Linux's nhoff: the IPv6 header's
+        // own, or the start of the extension header before), and how many extension headers came
+        let (mut nhoff, mut ext_hdrs) = if hbh { (IPV6_HEADER_LEN, 1) } else { (6, 0) };
 
         if !self.has_ip_addr(ipv6_repr.dst_addr)
             && !self.has_multicast_group(ipv6_repr.dst_addr)
@@ -242,8 +316,39 @@ impl InterfaceInner {
             }
         }
 
-        // aios: raw sockets see the header after a hop-by-hop header (Linux's raw6_local_deliver after
-        // ipv6_parse_hopopts)
+        // aios: destination options headers, once the packet is ours (Linux's ipv6_destopt_rcv from
+        // ip6_protocol_deliver_rcu). Before or after a routing header, and after the fragment header (aios's net.rs
+        // has put the fragments together and taken that header out)
+        while next_header == IpProtocol::Ipv6Opts {
+            let at = IPV6_HEADER_LEN + full.len() - ip_payload.len();
+            match dst_opts(ip_payload, at, ipv6_repr.dst_addr.is_multicast()) {
+                DstOpts::Next(next, len) => {
+                    if ext_hdrs >= MAX_EXT_HDRS {
+                        return None;
+                    }
+                    ext_hdrs += 1;
+                    nhoff = at;
+                    next_header = next;
+                    ip_payload = &ip_payload[len..];
+                }
+                DstOpts::Drop => return None,
+                DstOpts::Problem(pointer) => {
+                    let len = icmp_reply_payload_len(full.len(), IPV6_MIN_MTU, ipv6_repr.buffer_len());
+                    return self.icmpv6_reply(
+                        ipv6_repr,
+                        Icmpv6Repr::ParamProblem {
+                            reason: Icmpv6ParamProblem::UnrecognizedOption,
+                            pointer,
+                            header: ipv6_repr,
+                            data: &full[..len],
+                        },
+                    );
+                }
+            }
+        }
+
+        // aios: raw sockets see the header after hop-by-hop and destination options headers (Linux's
+        // raw6_local_deliver after ipv6_parse_hopopts and ipv6_destopt_rcv)
         #[cfg(feature = "socket-raw")]
         let raw_repr = Ipv6Repr {
             next_header,
@@ -271,6 +376,7 @@ impl InterfaceInner {
             next_header,
             handled_by_raw_socket,
             ip_payload,
+            (nhoff, full),
         )
     }
 
@@ -334,6 +440,10 @@ impl InterfaceInner {
 
     /// Given the next header value forward the payload onto the correct process
     /// function.
+    ///
+    /// aios: `nhoff` is where the field that names `nxt_hdr` is, and `full` the whole payload of the IPv6 packet
+    /// (with the extension headers): errors quote the packet from its IPv6 header (Linux's icmp6_send)
+    #[allow(clippy::too_many_arguments)]
     fn process_nxt_hdr<'frame>(
         &mut self,
         sockets: &mut SocketSet,
@@ -342,18 +452,25 @@ impl InterfaceInner {
         nxt_hdr: IpProtocol,
         handled_by_raw_socket: bool,
         ip_payload: &'frame [u8],
+        (nhoff, full): (usize, &'frame [u8]),
     ) -> Option<Packet<'frame>> {
         match nxt_hdr {
             IpProtocol::Icmpv6 => self.process_icmpv6(sockets, ipv6_repr, ip_payload),
 
             #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
-            IpProtocol::Udp => self.process_udp(
-                sockets,
-                meta,
-                handled_by_raw_socket,
-                ipv6_repr.into(),
-                ip_payload,
-            ),
+            IpProtocol::Udp => {
+                match self.process_udp(sockets, meta, handled_by_raw_socket, ipv6_repr.into(), ip_payload) {
+                    // aios: the port unreachable quotes the extension headers too
+                    Some(Packet::Ipv6(PacketV6 {
+                        payload: IpPayload::Icmpv6(Icmpv6Repr::DstUnreachable { reason, header, .. }),
+                        ..
+                    })) if full.len() != ip_payload.len() => {
+                        let len = icmp_reply_payload_len(full.len(), IPV6_MIN_MTU, header.buffer_len());
+                        self.icmpv6_reply(ipv6_repr, Icmpv6Repr::DstUnreachable { reason, header, data: &full[..len] })
+                    }
+                    reply => reply,
+                }
+            }
 
             #[cfg(feature = "socket-tcp")]
             IpProtocol::Tcp => self.process_tcp(sockets, ipv6_repr.into(), ip_payload),
@@ -363,14 +480,15 @@ impl InterfaceInner {
 
             _ => {
                 // Send back as much of the original payload as we can.
+                // aios: with the extension headers, pointing at the field that named the unknown header (Linux's
+                // icmpv6_send with ICMPV6_UNK_NEXTHDR and nhoff)
                 let payload_len =
-                    icmp_reply_payload_len(ip_payload.len(), IPV6_MIN_MTU, ipv6_repr.buffer_len());
+                    icmp_reply_payload_len(full.len(), IPV6_MIN_MTU, ipv6_repr.buffer_len());
                 let icmp_reply_repr = Icmpv6Repr::ParamProblem {
                     reason: Icmpv6ParamProblem::UnrecognizedNxtHdr,
-                    // The offending packet is after the IPv6 header.
-                    pointer: ipv6_repr.buffer_len() as u32,
+                    pointer: nhoff as u32,
                     header: ipv6_repr,
-                    data: &ip_payload[0..payload_len],
+                    data: &full[0..payload_len],
                 };
                 self.icmpv6_reply(ipv6_repr, icmp_reply_repr)
             }

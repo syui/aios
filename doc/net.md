@@ -28,10 +28,17 @@ inet_fragment.c、reassembly.c)。30 秒 (IPv6 は 60 秒) でそろわなけれ
 ファイアウォールとの順番も Linux と同じ: つながりを見る決まり (ct) があれば組みたててから、なければ IPv4 は LOCAL_IN の前に、
 IPv6 は LOCAL_IN のあとに組みたてる (だから `ct` のない決まりで UDP のポートだけを通すと、IPv6 の断片は 2 つめから落ちる)。
 
-たしかめ: `python3 test/fragin.py BUSYBOX [--nft DIR]` は、断片を自分で作って送り、届いたものと返ってきた ICMP を、Linux 7.3.9
-の答え (テストの WANT) とくらべる (66 個)。`--linux VMLINUZ MODULES` で、本物の Linux に同じことをする。
+IPv6 の destination options の頭 (次の頭 60) は、写しの smoltcp が Linux の ipv6_destopt_rcv と同じに読んでとばす
+(kernel/vendor/smoltcp/AIOS.md): hop-by-hop のあとでも、断片の前でも中でも、いくつ重なっても (拡張ヘッダはあわせて 12 まで)。
+padding (Pad1 と PadN) は続けて 7 バイトまでで中は 0、ほかのオプションは 8 つまで。知らないオプションは型の上 2 ビットのとおりに、
+とばすか、捨てるか、parameter problem を返す (組あてには返さないものも)。エラー (port unreachable など) は拡張ヘッダもふくめて
+引用する。
 
-まだ: IPv6 の destination options のついたもの (smoltcp が読まない)、相手の MAC をまだ知らないときの RST と echo の答え
+たしかめ: `python3 test/fragin.py BUSYBOX [--nft DIR]` は、断片と destination options のついたものを自分で作って送り、届いたものと
+返ってきた ICMP (と TCP の RST) を、Linux 7.3.9 の答え (テストの WANT) とくらべる (72 個)。`--linux VMLINUZ MODULES` で、本物の
+Linux に同じことをする。
+
+まだ: 相手の MAC をまだ知らないときの RST と echo の答え
 (Linux は arp_queue で待たせる。aios は捨てて、次のものから)、SYN cookie、輻輳制御 (送りの行列が 32 KiB までなので、出して
 いるのもそこまで)。
 
@@ -356,7 +363,8 @@ INET_DIAG_INFO で出す。TCP のソケットにはそのあと INET_DIAG_CONG 
   link-local から答え (icmpv6_echo_ignore_multicast 0)、IPv4 の組あての echo には答えない
   (icmp_echo_ignore_broadcasts)。自分の番地へは近所をさがさない (写しの smoltcp。Linux は lo で届ける)。ソケットが
   入った組あて (ff02::1 と solicited-node のほか) も eth0 で受ける (ip_check_mc_rcu と ipv6_chk_mcast_addr: 写しの
-  smoltcp の set_host_groups)。hop-by-hop の頭がついたものは raw のソケットにその次の頭から渡す (raw6_local_deliver)。
+  smoltcp の set_host_groups)。hop-by-hop と destination options の頭がついたものは raw のソケットにそのうしろの頭から渡す
+  (raw6_local_deliver)。
   TTL / hop limit 0 の組あては外に出さず、折りかえしだけ。組あての TCP には RST を返さない。::1 への raw の ICMPv6 は
   送り元を ::1 にして lo で折りかえし、echo にも答える (::1 は写しの smoltcp の番地で、送り元にえらぶのは ::1 あての
   ときだけ。eth0 から来た ::1 のものは捨てる: ip6_rcv_core)
