@@ -522,6 +522,7 @@ fn reclaim(need: usize) -> bool {
 // [lockless]
 pub fn crowded() -> bool {
     while tight() {
+        // lockless-ok: 足すのは取る遅い道 (reclaim) と同じ grow。ページの表 (kalloc) とヒープは自分のロックで守る
         if !grow_early() {
             return true;
         }
