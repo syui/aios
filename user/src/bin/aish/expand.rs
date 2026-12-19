@@ -13,6 +13,17 @@ pub enum Mode {
     Pattern,
 }
 
+/// クォートの中のように広げるところ
+#[derive(Clone, Copy, PartialEq)]
+enum Within {
+    /// "..." (閉じる " まで)
+    Quotes,
+    /// ヒアドキュメントの中身 (" はただの文字で、前の \ も残る)
+    Here,
+    /// "..." かヒアドキュメントの中の ${x-ここ} (" ははずす。' はただの文字)
+    Word,
+}
+
 /// 展開の途中: できた語と作りかけの語
 struct Out {
     mode: Mode,
@@ -21,6 +32,8 @@ struct Out {
     cur: String,
     /// 作りかけの語が (空でも) ある ("" や '' があった)
     has: bool,
+    /// いまの語の前を、IFS の空白で切った (つぎの空白でない区切りは、それと合わせて 1 つ)
+    spaced: bool,
 }
 
 impl Out {
@@ -51,11 +64,29 @@ impl Out {
         }
         for c in s.chars() {
             if self.ifs.contains(c) {
-                self.split();
+                self.separate(c);
             } else {
                 self.lit(c, false);
             }
         }
+    }
+
+    /// IFS の文字 c で切る。空白 (スペース、タブ、改行) はいくつ続いても 1 つで、語を作らない。ほかのもの (: など) は
+    /// 1 つごとに語を終わらせるので、続けば空の語ができる (終わりの 1 つのあとには、できない)
+    fn separate(&mut self, c: char) {
+        let making = self.has || !self.cur.is_empty();
+        if matches!(c, ' ' | '\t' | '\n') {
+            if making {
+                self.split();
+                self.spaced = true;
+            }
+            return;
+        }
+        if making || !self.spaced {
+            self.has = true;
+            self.split();
+        }
+        self.spaced = false;
     }
 
     fn split(&mut self) {
@@ -63,7 +94,18 @@ impl Out {
             self.fields.push(std::mem::take(&mut self.cur));
         }
         self.has = false;
+        self.spaced = false;
     }
+}
+
+/// 文字列を IFS で分ける (read -a)
+pub fn split_ifs(s: &str, ifs: &str) -> Vec<String> {
+    let mut o = Out { mode: Mode::Fields, ifs: String::new(), fields: vec![], cur: String::new(), has: false, spaced: false };
+    for c in s.chars() {
+        if ifs.contains(c) { o.separate(c) } else { o.cur.push(c) }
+    }
+    o.split();
+    o.fields
 }
 
 /// i の ( を閉じる ) の位置 (なければ cs の長さ)。クォート、\、$( )、${ }、` `、行の終わりまでの #、ヒアドキュメントの中身は
@@ -376,7 +418,32 @@ impl Shell {
             _ => (w, String::new()),
         };
         let ifs = self.get_var("IFS").unwrap_or_else(|| " \t\n".into());
-        let mut o = Out { mode, ifs, fields: vec![], cur: String::new(), has: false };
+        let mut o = Out { mode, ifs, fields: vec![], cur: String::new(), has: false, spaced: false };
+        self.walk(w, &mut o, false)?;
+        o.split();
+        let fields = o.fields;
+        Ok(match mode {
+            Mode::Fields => {
+                let null = self.nullglob() || qual.contains('N');
+                let mut v: Vec<String> = fields.iter().flat_map(|f| if self.noglob { vec![glob::unmark(f)] } else if null { glob::glob_or_none(f) } else { glob::glob(f) }).collect();
+                // 修飾 (.) はふつうのファイル、(/) はディレクトリ、(@) はリンクだけ
+                if qual.contains(['.', '/', '@']) {
+                    v.retain(|p| {
+                        let m = std::fs::symlink_metadata(p);
+                        (qual.contains('.') && m.as_ref().is_ok_and(|m| m.is_file()))
+                            || (qual.contains('/') && std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
+                            || (qual.contains('@') && m.as_ref().is_ok_and(|m| m.file_type().is_symlink()))
+                    });
+                }
+                v
+            }
+            Mode::Single => vec![fields.join(" ")],
+            Mode::Pattern => vec![fields.join(" ")],
+        })
+    }
+
+    /// 語を、クォートの外から読んで o に足す。alt: 語ではなく ${x-ここ} ${x+ここ} の中 (そのままの字も IFS で分ける)
+    fn walk(&mut self, w: &str, o: &mut Out, alt: bool) -> Result<(), String> {
         let cs: Vec<char> = w.chars().collect();
         let mut i = 0;
         // ~ と ~/...
@@ -405,43 +472,14 @@ impl Shell {
                     o.has = true;
                     let mut only_empty_at = false;
                     let before = (o.fields.len(), o.cur.len());
-                    while i < cs.len() && cs[i] != '"' {
-                        let c = cs[i];
-                        i += 1;
-                        match c {
-                            '\\' if matches!(cs.get(i), Some('$' | '`' | '"' | '\\' | '\n')) => {
-                                if cs[i] != '\n' {
-                                    o.lit(cs[i], true);
-                                }
-                                i += 1;
-                            }
-                            '$' if cs.get(i) == Some(&'@') => {
-                                // "$@" は引数ごとに別の語
-                                i += 1;
-                                let ps = self.params.get(1..).unwrap_or(&[]).to_vec();
-                                for (k, p) in ps.iter().enumerate() {
-                                    if k > 0 {
-                                        o.fields.push(std::mem::take(&mut o.cur));
-                                    }
-                                    o.cur.push_str(p);
-                                }
-                                if ps.is_empty() {
-                                    only_empty_at = true;
-                                }
-                            }
-                            '$' => i = self.dollar(&cs, i, &mut o, true)?,
-                            '`' => i = self.backquote(&cs, i, &mut o, true),
-                            c => o.lit(c, true),
-                        }
-                    }
-                    i += 1;
+                    i = self.dquoted(&cs, i, o, Within::Quotes, &mut only_empty_at)? + 1;
                     // "$@" だけで引数がなければ、語を作らない
                     if only_empty_at && before == (o.fields.len(), o.cur.len()) {
                         o.has = had;
                     }
                 }
-                '$' => i = self.dollar(&cs, i, &mut o, false)?,
-                '`' => i = self.backquote(&cs, i, &mut o, false),
+                '$' => i = self.dollar(&cs, i, o, false)?,
+                '`' => i = self.backquote(&cs, i, o, false, false),
                 // <(...) >(...): コマンドとパイプでつないで、その口の名前 (/dev/fd/N)
                 '<' | '>' if cs.get(i) == Some(&'(') => {
                     let end = matching(&cs, i, '(', ')');
@@ -450,29 +488,11 @@ impl Shell {
                     o.quoted(&v);
                     i = end + 1;
                 }
+                c if alt => o.unquoted(c.encode_utf8(&mut [0; 4])),
                 c => o.lit(c, false),
             }
         }
-        o.split();
-        let fields = o.fields;
-        Ok(match mode {
-            Mode::Fields => {
-                let null = self.nullglob() || qual.contains('N');
-                let mut v: Vec<String> = fields.iter().flat_map(|f| if self.noglob { vec![glob::unmark(f)] } else if null { glob::glob_or_none(f) } else { glob::glob(f) }).collect();
-                // 修飾 (.) はふつうのファイル、(/) はディレクトリ、(@) はリンクだけ
-                if qual.contains(['.', '/', '@']) {
-                    v.retain(|p| {
-                        let m = std::fs::symlink_metadata(p);
-                        (qual.contains('.') && m.as_ref().is_ok_and(|m| m.is_file()))
-                            || (qual.contains('/') && std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
-                            || (qual.contains('@') && m.as_ref().is_ok_and(|m| m.file_type().is_symlink()))
-                    });
-                }
-                v
-            }
-            Mode::Single => vec![fields.join(" ")],
-            Mode::Pattern => vec![fields.join(" ")],
-        })
+        Ok(())
     }
 
     /// 1 つの文字列に
@@ -480,11 +500,62 @@ impl Shell {
         Ok(self.expand(w, Mode::Single)?.pop().unwrap_or_default())
     }
 
-    /// `...` (i は ` の次)
-    fn backquote(&mut self, cs: &[char], mut i: usize, o: &mut Out, quoted: bool) -> usize {
+    /// クォートの中のように、$ ` \ だけを広げて、分けない (どこの中かは Within)。i から読んで、終わったところを返す
+    /// (Quotes なら閉じる " の位置)。empty_at: 引数のない "$@" があった
+    fn dquoted(&mut self, cs: &[char], mut i: usize, o: &mut Out, within: Within, empty_at: &mut bool) -> Result<usize, String> {
+        while i < cs.len() && !(within == Within::Quotes && cs[i] == '"') {
+            let c = cs[i];
+            i += 1;
+            match c {
+                '"' if within == Within::Word => {}
+                '\\' if match cs.get(i) {
+                    Some('$' | '`' | '\\' | '\n') => true,
+                    Some('"') => within != Within::Here,
+                    Some('}') => within == Within::Word,
+                    _ => false,
+                } =>
+                {
+                    if cs[i] != '\n' {
+                        o.lit(cs[i], true);
+                    }
+                    i += 1;
+                }
+                '$' if cs.get(i) == Some(&'@') => {
+                    // "$@" は引数ごとに別の語
+                    i += 1;
+                    let ps = self.params.get(1..).unwrap_or(&[]).to_vec();
+                    for (k, p) in ps.iter().enumerate() {
+                        if k > 0 {
+                            o.fields.push(std::mem::take(&mut o.cur));
+                        }
+                        o.cur.push_str(p);
+                    }
+                    if ps.is_empty() {
+                        *empty_at = true;
+                    }
+                }
+                '$' => i = self.dollar(cs, i, o, true)?,
+                '`' => i = self.backquote(cs, i, o, true, within != Within::Here),
+                c => o.lit(c, true),
+            }
+        }
+        Ok(i)
+    }
+
+    /// ヒアドキュメントの中身 (区切りにクォートがないもの)
+    pub fn expand_heredoc(&mut self, s: &str) -> Result<String, String> {
+        let cs: Vec<char> = s.chars().collect();
+        let mut o = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: true, spaced: false };
+        self.dquoted(&cs, 0, &mut o, Within::Here, &mut false)?;
+        o.split();
+        Ok(o.fields.join(" "))
+    }
+
+    /// `...` (i は ` の次)。dq: "..." の中 (\" は " になる。ヒアドキュメントの中では、ならない)
+    fn backquote(&mut self, cs: &[char], mut i: usize, o: &mut Out, quoted: bool, dq: bool) -> usize {
         let mut src = String::new();
         while i < cs.len() && cs[i] != '`' {
-            if cs[i] == '\\' && matches!(cs.get(i + 1), Some('$' | '`' | '\\')) {
+            if cs[i] == '\\' && (matches!(cs.get(i + 1), Some('$' | '`' | '\\')) || dq && cs.get(i + 1) == Some(&'"')) {
                 i += 1;
             }
             src.push(cs[i]);
@@ -765,7 +836,7 @@ impl Shell {
             let mut r = vec![];
             for x in a {
                 self.vars.insert(EL.into(), x);
-                let mut t = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: false };
+                let mut t = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: false, spaced: false };
                 let res = self.param_expr(&format!("{}{}", EL, rest), &mut t, true);
                 self.vars.remove(EL);
                 res?;
@@ -1023,8 +1094,7 @@ impl Shell {
             match op.trim_start_matches(':') {
                 "-" => {
                     if unset {
-                        let w = self.expand_one(word)?;
-                        put(o, &w);
+                        self.alternative(word, o, quoted)?;
                     } else {
                         put(o, &val.unwrap());
                     }
@@ -1040,8 +1110,7 @@ impl Shell {
                 }
                 "+" => {
                     if !unset {
-                        let w = self.expand_one(word)?;
-                        put(o, &w);
+                        self.alternative(word, o, quoted)?;
                     }
                 }
                 "?" => {
@@ -1070,6 +1139,16 @@ impl Shell {
             return Ok(());
         }
         Err(format!("${{{}}}: bad substitution", s))
+    }
+
+    /// ${x-word} ${x+word} の word。中のクォートは生きていて、${1+"$@"} は引数をそのまま渡す (autoconf の書き方)
+    fn alternative(&mut self, word: &str, o: &mut Out, quoted: bool) -> Result<(), String> {
+        if !quoted {
+            return self.walk(word, o, true);
+        }
+        let cs: Vec<char> = word.chars().collect();
+        self.dquoted(&cs, 0, o, Within::Word, &mut false)?;
+        Ok(())
     }
 
     // ---- $(( )) ----

@@ -1,0 +1,23 @@
+1 x='X b'
+2 x='X b'
+3 "a b" "a b"
+4 "q" a b $v
+5 `no` $v \ \" "
+6 q a b d e
+7 X b
+8 a b a b
+9 X b
+10 '"b
+11 p q r "p q r" p q r 2 p "q r" it's "x
+12 ab `x` \a \' 3 6 5
+13 in "a b" n a b
+14 Z b b 3 a "
+15 ) " c d
+TAB "A B"
+16 $v `x` \$ "
+17 x y "x" "y"
+18 $v $v \
+19 d  e
+20 [a b "a b"]
+20 [x y]
+20 [z]
