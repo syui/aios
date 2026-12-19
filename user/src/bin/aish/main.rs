@@ -3215,6 +3215,7 @@ impl Shell {
                 }
                 let p = if buf.is_empty() { self.prompt() } else { self.get_var("PS2").unwrap_or_else(|| "> ".into()) };
                 let ctx = self.edit_ctx();
+                edit::mark(if buf.is_empty() { "A" } else { "A;k=s" });
                 match ed.read(&p, &ctx, &mut self.plugins) {
                     edit::Input::Line(l) => Ok(Some(l)),
                     edit::Input::Silent(l) => {
@@ -3262,16 +3263,27 @@ impl Shell {
                         ed.add(&buf);
                         let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
                         self.plugins.tell("preexec", serde_json::json!({ "line": buf.trim_end_matches('\n'), "pwd": pwd }));
+                        edit::mark("C");
                     }
                     buf.clear();
                     self.run_list(&list);
                     self.flow = Flow::None;
+                    if tty {
+                        flush();
+                        edit::mark(&format!("D;{}", self.status));
+                    }
                 }
                 Err(Error::Incomplete) => {}
                 Err(Error::Syntax(e)) => {
+                    if tty {
+                        edit::mark("C");
+                    }
                     eprintln!("{}: {}", shell_name(), e);
                     buf.clear();
                     self.status = 2;
+                    if tty {
+                        edit::mark("D;2");
+                    }
                 }
             }
         }

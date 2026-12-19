@@ -3,6 +3,7 @@
 #   test/aish-term.py [--kernel .|FILE|COMMIT]
 # 見ること:
 #   - 窓を開く、打つ、出るのを待つ (打った行そのものには当たらない)、画面を字で読む。前に出ていない窓にも届く
+#   - cmd: コマンドの出力と終了コードだけ (シェルの印 OSC 133)。長くかかるもの、とちゅうの行、全画面のもの
 #   - 打ちおわるまで、ほかの窓には 1 字も行かない。たくさん打っても落ちない
 #   - 入口は自分だけ (0600)。ほかのユーザーと、aibox の中からは届かない。窓を閉じると、なくなる
 import base64, importlib.util, json, os, re, subprocess, time
@@ -15,6 +16,7 @@ check, vm = wall.check, wall.vm
 
 TGT = os.environ.get('CARGO_TARGET_DIR', ROOT + '/desktop/target') + '/aarch64-unknown-linux-musl/release'
 PLUGIN = os.path.join(os.environ.get('CARGO_TARGET_DIR', ROOT + '/shell/target'), 'aarch64-unknown-linux-musl/release/aish-term')
+AISH = os.path.join(os.environ.get('CARGO_TARGET_DIR', ROOT + '/user/target'), 'aarch64-unknown-linux-musl/release/aish')
 
 
 def sh(cmd, secs=30):
@@ -31,11 +33,11 @@ def term(before='', **a):
 
 
 def steps(q):
-    sh('sudo cp /tmp/aiterm /tmp/aish-term /usr/bin/')
+    sh('sudo cp /tmp/aiterm /tmp/aish-term /usr/bin/; sudo cp /tmp/aish /usr/bin/aish.new; sudo mv /usr/bin/aish.new /usr/bin/aish')
     r = term()
     check('no window yet', 'open one' in r.get('error', ''), r)
     r = term(open='ai')
-    check('open a window', r.get('window') == 'ai' and r['cols'] > 20 and r['text'].strip() and r.get('focused'), r)
+    check('open a window', r.get('window') == 'ai' and r['text'].strip() and r.get('shell') == 'prompt', r)
     r = term(open='ai')
     check('  not twice', 'already open' in r.get('error', ''), r)
     r = term(keys='echo $((6 * 7)) "日本" a\\<b<CR>', wait='42 日本 a<b')
@@ -52,9 +54,37 @@ def steps(q):
     r = term(keys='<C-c>echo stop$((1 + 1))ped<CR>', wait='stop2ped')
     check('Ctrl+C', r.get('ok') is True, r)
 
+    # cmd: 出力と終了コードだけ
+    r = term(cmd='echo out; echo err >&2; sh -c "exit 7"')
+    check('a command: its output and status', r.pop('ms') < 3000 and r == {'window': 'ai', 'status': 7, 'out': 'out\nerr'}, r)
+    r = term(cmd='printf abc')
+    check('  no newline at the end', r.get('out') == 'abc' and r['status'] == 0, r)
+    r = term(cmd='for i in 1 2; do\n  echo "n $i"\ndone')
+    check('  some lines at once', r.get('out') == 'n 1\nn 2', r)
+    r = term(cmd='clear; echo after')
+    check('  after clear', r.get('out') == 'after', r)
+    r = term(cmd='true')
+    check('  nothing', r.get('out') == '' and r['status'] == 0, r)
+    r = term(cmd='seq 1 3000')
+    check('  long: the head and the tail', r.get('out', '').startswith('1\n2\n') and r['out'].endswith('\n2999\n3000') and 'lines cut' in r['out'] and len(r['out']) < 7000, r)
+    r = term(cmd='echo "open')
+    check('  not complete: it did not run', 'not complete' in r.get('error', '') and term().get('shell') == 'prompt', r)
+    r = term(cmd='echo a; sleep 2; echo b; false', timeout_ms=500)
+    check('  still running', r.get('running') is True and r['out'] == 'a', r)
+    check('    and busy', 'busy' in term(cmd='echo x').get('error', ''), r)
+    r = term(timeout_ms=9000)
+    check('    and then', r.get('status') == 1 and r['out'] == 'a\nb', r)
+    sh(r"printf 'printf \"\\033[?1049h\\033[?1hwhole\"; trap \"printf \\\\\\\\033[?1049l\" INT; cat\n' > /tmp/whole.sh")
+    r = term(cmd='sh /tmp/whole.sh')
+    check('  a full-screen program: the screen', r.get('fullscreen') is True and r['text'].split('\n')[-1] == 'whole', (r, sh('cat /tmp/whole.sh')))
+    r = term(keys='<C-c>')
+    check('    and back', r.get('shell') == 'prompt', r)
+
     # ほかの窓が前に出ていても
-    r = term(open='two')
-    check('a second window is in front', r.get('focused') is True and not term(window='ai').get('focused'), r)
+    term(open='two', size='90x20')
+    r = {w['window']: w for w in term().get('windows', [])}
+    check('a second window is in front', r['two'].get('focused') is True and not r['ai'].get('focused'), r)
+    rows = r['two']['rows']
     r = term()
     check('look without a name: the list', [w['window'] for w in r.get('windows', [])] == ['ai', 'two'], r)
     r = term(keys='x')
@@ -70,12 +100,12 @@ def steps(q):
     check('typed at a pace', r.get('ok') is True and time.time() - t0 > 1.2, (time.time() - t0, r))
 
     r = term(window='two', keys='clear; seq 1 200<CR>', wait='200')
-    n = r['rows']
+    n = rows
     back = term(window='two', back=20)['text'].split('\n')
     check('lines above the screen', '1' not in r['text'].split('\n') and len(back) >= n + 15 and back[0] == str(200 - n + 2 - 20), (n, back[:3]))
     sh(r"printf 'printf \"\\033[?1049h\\033[?1hfull\"; cat -v\n' > /tmp/full.sh")
     r = term(window='two', keys='sh /tmp/full.sh<CR>', wait='full')
-    check('a full-screen program', r.get('fullscreen') is True and r['text'].strip() == 'full', r)
+    check('a full-screen program', r.get('fullscreen') is True and r['text'].split('\n')[-1] == 'full', r)
     r = term(window='two', keys='<Up><Home><CR>', wait='^[OA^[[H')
     check('  gets the arrow keys it asked for', r.get('ok') is True, r)
     term(window='two', keys='<C-c>')
@@ -106,7 +136,8 @@ def steps(q):
 
 if __name__ == '__main__':
     subprocess.run(['cargo', 'build', '-q', '--release', '--target', 'aarch64-unknown-linux-musl', '-p', 'aish-term'], cwd=ROOT + '/shell', check=True)
-    wall.BINS += [os.path.relpath(PLUGIN, TGT)]
+    subprocess.run(['cargo', 'build', '-q', '--release', '--target', 'aarch64-unknown-linux-musl', '--bin', 'aish'], cwd=ROOT + '/user', check=True)
+    wall.BINS += [os.path.relpath(PLUGIN, TGT), os.path.relpath(AISH, TGT)]
     wall.CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()) + 'output * bg #203040 solid_color\n'
     wall.steps = steps
     wall.main()

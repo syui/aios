@@ -258,10 +258,23 @@ fn read_paste() -> String {
     t.trim_end_matches('\n').chars().filter(|&c| c == '\n' || c == '\t' || !c.is_control()).collect()
 }
 
+/// 端末への頼み (エスケープ) がわかる端末か
+fn smart() -> bool {
+    std::env::var_os("TERM").is_some_and(|t| t != "dumb")
+}
+
 /// 囲まれた貼りつけを端末に頼む / やめる
 fn bracketed_paste(on: bool) {
-    if std::env::var_os("TERM").is_some_and(|t| t != "dumb") {
+    if smart() {
         print_flush(if on { "\x1b[?2004h" } else { "\x1b[?2004l" });
+    }
+}
+
+/// 端末への印 (OSC 133): A これからプロンプト、A;k=s 続きの行を待っている、C ここから出力、D;N 終わった (番号は N)。
+/// 端末は、どこまでがコマンドの出力で、いつ終わったかがわかる (aiterm の入口。知らない端末は読みとばす)
+pub fn mark(m: &str) {
+    if smart() {
+        print_flush(&format!("\x1b]133;{}\x07", m));
     }
 }
 

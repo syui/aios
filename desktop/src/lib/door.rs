@@ -1,6 +1,7 @@
 // aiterm の入口: 同じユーザーのプログラム (aish-term) が、窓を選んで字を送り、見えている画面を字で読む
 //   $XDG_RUNTIME_DIR/aiterm.NAME (0600)。つないで、頼みを書いて、書くほうを閉じると、答えが来て終わる
 //     see [N]\n           いまの画面 (と、その前の N 行)
+//     last\n             画面のかわりに、さいごのコマンドの出力 (動いているなら、いままでの)
 //     send\n バイト...    シェルに送る。答えは see と同じ (送ったものが効くまえの画面)
 //   NAME は --name か、あいている番号
 //   砂場 (aibox) の中のプログラムは断る: 外の端末に打てたら、砂場の外でコマンドが動いてしまう。部屋の中からは /run/user が
@@ -16,11 +17,12 @@ use std::path::{Path, PathBuf};
 const MAX: usize = 1 << 20;
 const GUESTS: usize = 16;
 
-/// 頼み: 送るバイト (なければ見るだけ) と、さかのぼる行の数
-#[derive(Debug, PartialEq)]
+/// 頼み: 送るバイト (なければ見るだけ) と、さかのぼる行の数。last は、画面のかわりにさいごのコマンドの出力
+#[derive(Debug, Default, PartialEq)]
 pub struct Ask {
     pub send: Vec<u8>,
     pub back: usize,
+    pub last: bool,
 }
 
 struct Guest {
@@ -155,8 +157,9 @@ fn ask(b: &[u8]) -> Option<Ask> {
     let end = b.iter().position(|&c| c == b'\n')?;
     let (head, body) = (std::str::from_utf8(&b[..end]).ok()?, &b[end + 1..]);
     match head.split_once(' ').unwrap_or((head, "0")) {
-        ("see", n) if body.is_empty() => Some(Ask { send: vec![], back: n.parse().ok()? }),
-        ("send", "0") => Some(Ask { send: body.to_vec(), back: 0 }),
+        ("see", n) if body.is_empty() => Some(Ask { back: n.parse().ok()?, ..Ask::default() }),
+        ("last", "0") if body.is_empty() => Some(Ask { last: true, ..Ask::default() }),
+        ("send", "0") => Some(Ask { send: body.to_vec(), ..Ask::default() }),
         _ => None,
     }
 }
@@ -167,9 +170,10 @@ mod tests {
 
     #[test]
     fn asks() {
-        assert_eq!(ask(b"see\n"), Some(Ask { send: vec![], back: 0 }));
-        assert_eq!(ask(b"see 20\n"), Some(Ask { send: vec![], back: 20 }));
-        assert_eq!(ask(b"send\nls\n\x1b"), Some(Ask { send: b"ls\n\x1b".to_vec(), back: 0 }));
+        assert_eq!(ask(b"see\n"), Some(Ask::default()));
+        assert_eq!(ask(b"see 20\n"), Some(Ask { back: 20, ..Ask::default() }));
+        assert_eq!(ask(b"last\n"), Some(Ask { last: true, ..Ask::default() }));
+        assert_eq!(ask(b"send\nls\n\x1b"), Some(Ask { send: b"ls\n\x1b".to_vec(), ..Ask::default() }));
         for bad in [&b""[..], b"see", b"see x\n", b"see\nls", b"rm\n", b"\xff\n"] {
             assert_eq!(ask(bad), None, "{:?}", bad);
         }
@@ -217,7 +221,7 @@ mod tests {
             });
         }
         assert_eq!(t.join().unwrap(), want);
-        assert_eq!(got, [Ask { send: b"abc".to_vec(), back: 0 }]);
+        assert_eq!(got, [Ask { send: b"abc".to_vec(), ..Ask::default() }]);
         let left = a.path.clone();
         drop(a);
         assert!(!left.exists());
