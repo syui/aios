@@ -1,7 +1,7 @@
 // 小さな HTTP/1.1 クライアント (GET だけ)。Content-Length / chunked / 切断まで、リダイレクト、プロキシ (CONNECT) に対応。
 // download はメモリにためずにファイルへ書き、切れたら Range で続きから取る
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 pub struct Url<'a> {
@@ -112,10 +112,23 @@ impl<T: Read + Write> ReadWrite for T {}
 pub fn tcp(url: &Url) -> io::Result<TcpStream> {
     let s = match proxy_for(url) {
         Some(p) => connect_via(&p, url)?,
-        None => TcpStream::connect((url.host, url.port))?,
+        None => connect(url.host, url.port)?,
     };
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     Ok(s)
+}
+
+/// 返事のないアドレスは 10 秒であきらめて、つぎへ。みなだめなら、もう 1 周 (待ちつづけると、ap がわけも言わずに止まる)
+fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    let mut last = io::Error::other("no address");
+    for a in addrs.iter().chain(&addrs) {
+        match TcpStream::connect_timeout(a, Duration::from_secs(10)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = io::Error::new(e.kind(), format!("{} ({}): {}", host, a, e)),
+        }
+    }
+    Err(last)
 }
 
 fn env_any(names: &[&str]) -> Option<String> {
@@ -150,7 +163,7 @@ fn connect_via(proxy: &str, url: &Url) -> io::Result<TcpStream> {
         Some((h, p)) => (h, p.parse().map_err(|_| io::Error::other(format!("bad proxy: {}", proxy)))?),
         None => (hostport, 80),
     };
-    let mut s = TcpStream::connect((ph, pp))?;
+    let mut s = connect(ph, pp)?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     let target = format!("{}:{}", url.host, url.port);
     let mut req = format!("CONNECT {t} HTTP/1.1\r\nHost: {t}\r\nUser-Agent: aipkg/0.1 (aios)\r\n", t = target);
