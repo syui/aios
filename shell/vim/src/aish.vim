@@ -9,6 +9,10 @@ augroup aish_vim
   autocmd FileChangedShell * call AishVimOutside(expand('<afile>:p'))
   autocmd BufWritePost * call AishVimWrote(expand('<afile>:p'))
   autocmd BufReadPost * call AishVimMark(expand('<afile>:p'))
+  if exists('##ModeChanged')
+    execute "autocmd ModeChanged *:[vV\<C-v>]* let b:aish_vim_tick = b:changedtick"
+    execute "autocmd ModeChanged [vV\<C-v>]*:* call AishVimSelected()"
+  endif
 augroup END
 function! AishVimOutside(file)
   let both = getbufvar(a:file, '&modified')
@@ -46,6 +50,7 @@ function! AishVim(a)
   let g:aish_vim_busy = 1
   let r = {}
   let seen = []
+  if get(a:a, 'pace', 0) > 0 | call AishVimSay('書いている', 'Busy', 0) | endif
   try
     call AishVimSync(get(a:a, 'ex', ''))
     if has_key(a:a, 'file')
@@ -54,7 +59,9 @@ function! AishVim(a)
     for e in get(a:a, 'edits', [])
       if has_key(e, 'file') | call AishVimOpen(e.file, 0) | endif
       call add(seen, AishVimEdit(e.old, e.new, a:a.pace))
+      call AishVimGlow(seen[-1].at, seen[-1].changed)
     endfor
+    if !empty(seen) | call AishVimSay('直した: ' . len(seen) . ' か所', 'New', 1500) | endif
     if has_key(a:a, 'ex')
       let out = trim(execute(a:a.ex), "\n")
       " 書いたことは、modified がないのでわかる
@@ -64,6 +71,7 @@ function! AishVim(a)
       call AishVimRun(a:a.run)
     endif
   catch
+    call AishVimSay('', '', 0)
     let r.error = substitute(v:exception, '^Vim\((\a\+)\)\?:', '', '')
   endtry
   " 見るだけなら描きなおさない (:! で出たものを消してしまう)
@@ -78,6 +86,8 @@ function! AishVim(a)
   let r.line = line('.')
   let r.col = col('.')
   let r.lines = line('$')
+  let chosen = AishVimChosen(has_key(a:a, 'keys'))
+  if !empty(chosen) | let r.selected = chosen | endif
   if !empty(seen)
     let r.parts = seen
   else
@@ -108,18 +118,18 @@ function! AishVimEdit(old, new, pace)
   let &g:undolevels = &g:undolevels
   let was = getline(1, '$')
   if a:old ==# ''
-    if was !=# [''] | throw 'old is empty, but ' . (expand('%') ==# '' ? 'the buffer' : expand('%:t')) . ' is not' | endif
+    if was !=# [''] | throw 'old is empty, but ' . (expand('%') ==# '' ? 'the buffer' : expand('%:.')) . ' is not' | endif
     let text = a:new
   else
     let text = join(was, "\n") . "\n"
     let i = stridx(text, a:old)
-    if i < 0 | throw 'old is not in ' . expand('%:t') . AishVimNear(was, a:old) | endif
+    if i < 0 | throw 'old is not in ' . expand('%:.') . AishVimNear(was, a:old) | endif
     let at = [i]
     while stridx(text, a:old, at[-1] + 1) >= 0 && len(at) < 10
       call add(at, stridx(text, a:old, at[-1] + 1))
     endwhile
     if len(at) > 1
-      throw 'old is in ' . expand('%:t') . ' more than once: lines ' . join(map(at, {_, x -> count(strpart(text, 0, x), "\n") + 1}), ', ')
+      throw 'old is in ' . expand('%:.') . ' more than once: lines ' . join(map(at, {_, x -> count(strpart(text, 0, x), "\n") + 1}), ', ')
     endif
     let text = strpart(text, 0, i) . a:new . strpart(text, i + strlen(a:old))
   endif
@@ -181,6 +191,53 @@ function! AishVimType(n, was, now, pace)
     redraw
     execute 'sleep' a:pace . 'm'
   endfor
+endfunction
+" ---- 見ている人のために ----
+" 変えた行を、少しのあいだ光らせる
+function! AishVimGlow(at, count)
+  if a:count < 1 | return | endif
+  call prop_add(a:at, 1, {'type': AishVimColor('New'), 'end_lnum': a:at + a:count - 1, 'end_col': strlen(getline(a:at + a:count - 1)) + 1})
+  if exists('g:aish_vim_glow') | call timer_stop(g:aish_vim_glow) | endif
+  let g:aish_vim_glow = timer_start(1500, {_ -> AishVimDim()})
+endfunction
+function! AishVimDim()
+  for b in getbufinfo({'bufloaded': 1}) | silent! call prop_remove({'type': 'AishVimNew', 'bufnr': b.bufnr, 'all': v:true}) | endfor
+endfunction
+" AishVimNew (直したところ、よし)、AishVimError、AishVimWarning、AishVimBusy の色と、text prop の種類
+" vim は、端末が暗いか明るいかを知らないことがあるので、字も地も決めておく
+function! AishVimColor(what)
+  let name = 'AishVim' . a:what
+  if !hlexists(name)
+    execute 'highlight default' name {'New': 'ctermfg=15 ctermbg=28 guifg=#ffffff guibg=#1e6b2e', 'Error': 'ctermfg=15 ctermbg=124 guifg=#ffffff guibg=#a01818',
+          \ 'Warning': 'ctermfg=16 ctermbg=178 guifg=#000000 guibg=#d0a020', 'Busy': 'ctermfg=15 ctermbg=240 guifg=#ffffff guibg=#585858'}[a:what]
+  endif
+  if empty(prop_type_get(name)) | call prop_type_add(name, {'highlight': name}) | endif
+  return name
+endfunction
+" 右上のすみに、いましていることを (ms のあいだ。0 なら、つぎに言うまで)
+function! AishVimSay(text, what, ms)
+  if exists('g:aish_vim_say') | call popup_close(g:aish_vim_say) | endif
+  if a:text ==# '' | return | endif
+  let g:aish_vim_say = popup_create(' ' . a:text . ' ', extend({'line': 1, 'col': &columns, 'pos': 'topright', 'wrap': 0, 'highlight': AishVimColor(a:what)}, a:ms > 0 ? {'time': a:ms} : {}))
+endfunction
+" 人が選んだところ: 選んでいるあいだは、いつも。やめたあとなら、そこを変えていなければ、1 度だけ
+function! AishVimSelected()
+  " 選びはじめたときの番号と (d などは、消してからここに来る)
+  let g:aish_vim_selected = {'buf': bufnr(), 'tick': get(b:, 'aish_vim_tick'), 'kind': visualmode()}
+endfunction
+function! AishVimChosen(mine)
+  if mode() =~# "^[vV\<C-v>]"
+    let [a, b, kind] = [getpos('v'), getpos('.'), mode()]
+  else
+    let was = get(g:, 'aish_vim_selected', {})
+    let g:aish_vim_selected = {}
+    if empty(was) || a:mine || was.buf != bufnr() || was.tick != b:changedtick | return {} | endif
+    let [a, b, kind] = [getpos("'<"), getpos("'>"), was.kind]
+  endif
+  if !exists('*getregion') || a[1] == 0 | return {} | endif
+  let text = getregion(a, b, {'type': kind})
+  let [a, b] = sort([a[1], b[1]], 'n')
+  return {'lines': a == b ? a : a . '-' . b, 'text': join(text[: 99], "\n") . (len(text) > 100 ? "\n..." : '')}
 endfunction
 " ---- run: コマンドを下の窓で動かす ----
 " g:aish_vim_run: cmd、out (行の並び)、running、status、ms、errors
@@ -308,10 +365,7 @@ endfunction
 function! AishVimMark(file)
   let b = bufnr(a:file)
   if a:file ==# '' || b < 0 || getbufvar(b, '&buftype') !=# '' | return | endif
-  for [name, color] in [['AishVimError', 'ErrorMsg'], ['AishVimWarning', 'WarningMsg']]
-    if empty(prop_type_get(name)) | call prop_type_add(name, {'highlight': color}) | endif
-    silent! call prop_remove({'type': name, 'bufnr': b, 'all': v:true})
-  endfor
+  for what in ['Error', 'Warning'] | silent! call prop_remove({'type': AishVimColor(what), 'bufnr': b, 'all': v:true}) | endfor
   let last = getbufinfo(b)[0].linecount
   let wide = get(get(getwininfo(bufwinid(b)), 0, {}), 'width', 80) - get(get(getwininfo(bufwinid(b)), 0, {}), 'textoff', 0)
   for e in filter(copy(g:aish_vim_errors), {_, e -> e.file ==# a:file && e.line <= last})[: 99]
@@ -344,6 +398,8 @@ endfunction
 function! AishVimWrote(file)
   let c = getbufvar(a:file, '&buftype') ==# '' ? AishVimChecker(a:file) : {}
   if empty(c) | return | endif
+  " 1 つのコマンドで、なにもかも確かめるなら、ほかのものの結果はもう古い
+  if type(get(g:, 'aish_vim_check', 1)) == v:t_string | call AishVimCheckStop() | endif
   if has_key(g:aish_vim_checks, c.key) | call AishVimCheckKill(g:aish_vim_checks[c.key]) | endif
   let g:aish_vim_checks[c.key] = extend(c, {'running': v:true, 'n': 0, 'out': [], 'err': [], 'closed': 0})
   " はじめるのは、vim の手があいてから (:wa でいくつも書いても 1 回)
@@ -355,6 +411,7 @@ endfunction
 function! AishVimCheckStop()
   for c in values(g:aish_vim_checks) | call AishVimCheckKill(c) | endfor
   let g:aish_vim_checks = {}
+  call AishVimSay('', '', 0)
 endfunction
 " なにで確かめるか。道具がなければ {} (なにもしない)
 function! AishVimChecker(file)
@@ -406,6 +463,8 @@ function! AishVimCheckStart(c)
   let c = a:c
   if c isnot get(g:aish_vim_checks, c.key, {}) | return | endif
   let c.at = reltime()
+  " すぐ終わるものは、言わない
+  call timer_start(300, {_ -> c.running && c is get(g:aish_vim_checks, c.key, {}) ? AishVimSay('確かめている', 'Busy', 0) : 0})
   let c.job = job_start(c.cmd, {'in_io': 'null', 'cwd': c.dir, 'env': {'NO_COLOR': '1', 'LC_ALL': 'C.UTF-8'},
         \ 'out_cb': {_, l -> add(c.out, l)}, 'err_cb': {_, l -> add(c.err, l)},
         \ 'close_cb': {_ -> AishVimEnd(c, 'closed', 1)}, 'exit_cb': {_, s -> AishVimEnd(c, 'status', s)}})
@@ -449,6 +508,11 @@ function! AishVimCheckEnd(c)
   let mine = getqflist({'title': 1}).title ==# title
   if mine || !empty(list) | call setqflist([], mine ? 'r' : ' ', {'items': list, 'title': title}) | endif
   let [c.out, c.err] = [[], []]
+  if empty(filter(values(g:aish_vim_checks), 'v:val.running'))
+    let bad = 0
+    for x in values(g:aish_vim_checks) | let bad += get(x, 'bad', 0) | endfor
+    if bad > 0 || !has_key(c, 'note') | call AishVimSay(bad > 0 ? 'まちがい: ' . bad : 'よし', bad > 0 ? 'Error' : 'New', bad > 0 ? 3000 : 1500) | else | call AishVimSay('', '', 0) | endif
+  endif
   redraw
 endfunction
 " rustc の診断の JSON (cargo なら message の中) から: file、line、col、text (1 行)、head (error[E0308]: ...)、more (rustc の見せる絵)、warning
