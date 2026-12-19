@@ -647,6 +647,10 @@ impl Inode for Cg1Inode {
         true
     }
 
+    fn gathers(&self) -> bool {
+        true
+    }
+
     fn truncate(&self, _: usize) -> Result<(), i64> {
         // O_TRUNC で開くのはかまわない (echo PID > tasks)
         Ok(())

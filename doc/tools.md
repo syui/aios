@@ -201,6 +201,10 @@ sudo aios tune kernel.sched_timeslice_ms=10,20,50,100 -n 3 -- 'make -j8'
 sudo aios tune kernel.sched_timeslice_ms=10,50 --apply -- 'cargo build --release'
 ```
 
+書きこみの形は Linux と同じ: writev は入れ物みなで 1 つの値 (sysfs と cgroup も)。同じ口への 2 つめの write は、数なら何も
+しないで受けとり、文字列 (hostname、domainname、uname) ならその位置のつづき。だから「値」と「改行」に分けて書いても決まる。
+test/kernwrite.c
+
 ## 砂場 (aibox)
 
 `aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...]

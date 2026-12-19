@@ -51,6 +51,9 @@ const ANY_WRITE: &[&str] = &["kernel/ns_last_pid"];
 /// 書くだけのもの (Linux の 0200: root も読めない。/proc/sys の許しは mode だけを見る)
 const WRITE_ONLY: &[&str] = &["vm/drop_caches"];
 
+/// 文字列のもの (Linux の proc_dostring)。ほかは数
+const STRINGS: &[&str] = &["kernel/hostname", "kernel/domainname", "kernel/uname"];
+
 impl Entry {
     pub fn writable(&self) -> bool {
         self.set.is_some()
@@ -80,9 +83,20 @@ impl Entry {
         s
     }
 
-    pub fn write(&self, b: &[u8]) -> Result<(), i64> {
+    /// off から書く (Linux の sysctl_writes_strict の 1): はじめからでなければ、数は何もしないで受けとり、文字列はいまの値の
+    /// off のつづきに (終わりより先なら何もしない)。「値」と「改行」の 2 回に分けて書くものも、値が決まる
+    pub fn write(&self, off: usize, b: &[u8]) -> Result<(), i64> {
         let set = self.set.ok_or_else(|| crate::why::inval())?;
-        let s = core::str::from_utf8(b).map_err(|_| crate::why::inval())?;
+        let mut whole = alloc::vec::Vec::new();
+        if off > 0 {
+            let old = (self.get)();
+            if !STRINGS.contains(&self.path) || off > old.len() {
+                return Ok(());
+            }
+            whole.extend_from_slice(&old.as_bytes()[..off]);
+            whole.extend_from_slice(b.split(|&c| c == b'\n' || c == 0).next().unwrap_or(&[]));
+        }
+        let s = core::str::from_utf8(if off > 0 { &whole } else { b }).map_err(|_| crate::why::inval())?;
         set(s.trim_end_matches(['\n', ' ', '\t']))
     }
 }

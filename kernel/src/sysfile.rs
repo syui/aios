@@ -1090,6 +1090,9 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     } else {
         None
     };
+    if gathers(&f) {
+        return Ok(file::write_opt2(&f, &gather(&v, total)?, flags & RWF_NOWAIT != 0, append)? as i64);
+    }
     let lp = loop_rw(&f, true);
     let done = write_wrapped(flags, || {
         let mut done: usize = 0;
@@ -1112,6 +1115,25 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     })?;
     write_sync(&f, flags, done)?;
     Ok(done as i64)
+}
+
+/// writev の入れ物みなで 1 回書くもの (Inode::gathers) か
+fn gathers(f: &FileRef) -> bool {
+    matches!(&f.borrow().kind, Kind::Inode(i, _) if i.gathers())
+}
+
+/// 入れ物みなを 1 つに写す (Linux の copy_from_iter_full: どれかにさわれなければ EFAULT で、何も書かない)
+fn gather(v: &[(usize, usize)], total: usize) -> Result<Vec<u8>, i64> {
+    if total > WHOLE_MAX {
+        return Err(-ENOMEM);
+    }
+    let mut tmp = uninit(total)?;
+    let mut at = 0;
+    for &(base, len) in v {
+        proc::current().pt().copy_in(&mut tmp[at..at + len], base).ok_or(-EFAULT)?;
+        at += len;
+    }
+    Ok(tmp)
 }
 
 /// read_iter のもの (FileOps::rw_iter) の readv: 入れ物みなの長さ (64 KiB まで) で 1 回読み、入れ物に分けて写す
@@ -1237,6 +1259,15 @@ pub fn pwritev(fd: u64, iov: usize, cnt: usize, off: i64, flags: u32) -> R {
     if flags & RWF_ATOMIC != 0 {
         let (n, _) = atomic_write(&f, &v, total, off as u64, flags, true)?;
         write_sync(&f, flags, n)?;
+        return Ok(n as i64);
+    }
+    if gathers(&f)
+        && let Some((i, path)) = inode_path(&f)
+    {
+        let n = i.write_at(off as usize, &gather(&v, total)?)?;
+        if !f.borrow().nonotify {
+            inotify::file_event(&path, &i, inotify::IN_MODIFY);
+        }
         return Ok(n as i64);
     }
     let off = match inode_path(&f) {

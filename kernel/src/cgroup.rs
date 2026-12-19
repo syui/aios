@@ -4271,6 +4271,10 @@ impl Inode for CgInode {
         true
     }
 
+    fn gathers(&self) -> bool {
+        true
+    }
+
     /// cgroup のファイルはどれも poll できる (Linux の kernfs_generic_poll): 数は知らせのあるものだけ増え、ほかは 1 の
     /// まま (開いたばかりの口は 0 なので、読むまで PRI)。消えたもの (rmdir した、-pids した) はいつも PRI と ERR
     fn poll_event(&self) -> Option<(u64, usize)> {
