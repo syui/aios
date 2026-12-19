@@ -135,6 +135,11 @@ fn scan_intel(mut b: &[u8], me: u32, pf: u32) -> Option<&[u8]> {
     best
 }
 
+/// initrd にあった、この CPU のものの版 (なければ 0)
+pub fn newest() -> u32 {
+    id()
+}
+
 /// いまの版。Intel は、0 を書いて CPUID 1 をすると、上の 32 ビットに
 pub fn revision() -> u32 {
     if !is_intel() {

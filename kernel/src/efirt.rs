@@ -74,7 +74,7 @@ pub fn init() {
     }
     let Some(root) = crate::kalloc::alloc() else { return };
     let root = root as *mut u64;
-    paging::init_root(root);
+    paging::kernel_half(root);
     for d in &rt.map[..rt.n] {
         let (pa, pages, attr) = (d[1] as usize, d[2] as usize, d[3]);
         if pa + pages * 4096 > paging::MAXVA {
@@ -127,10 +127,7 @@ fn call(off: usize, a: [usize; 5]) -> Status {
     }
     let _g = LOCK.lock();
     let fp = crate::proc::fp_snapshot();
-    let old = paging::user_root();
-    paging::set_user_root(root);
-    let r = unsafe { efi_rt_call(f, a[0], a[1], a[2], a[3], a[4]) };
-    paging::set_user_root(old);
+    let r = paging::with_low(root, || unsafe { efi_rt_call(f, a[0], a[1], a[2], a[3], a[4]) });
     crate::proc::fp_restore(&fp);
     r
 }

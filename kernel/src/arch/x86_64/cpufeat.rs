@@ -40,6 +40,7 @@ const FLAGS: &[(u32, u32, usize, &[(u8, &str)])] = &[
             (24, "clwb"), (29, "sha_ni"),
         ],
     ),
+    (7, 0, 3, &[(10, "md_clear"), (26, "ibrs"), (26, "ibpb"), (27, "stibp"), (28, "flush_l1d"), (29, "arch_capabilities"), (31, "ssbd")]),
     (7, 0, 2, &[(2, "umip"), (3, "pku"), (9, "vaes"), (10, "vpclmulqdq"), (22, "rdpid")]),
 ];
 
@@ -56,6 +57,9 @@ fn flags() -> String {
                 s.push(' ');
             }
         }
+    }
+    if super::pti::on() {
+        s.push_str("pti ");
     }
     s.pop();
     s

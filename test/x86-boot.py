@@ -10,7 +10,7 @@
 #         SH のとなりに modprobe (user/) があれば、USB のキーボードで打った字がコンソールに届くか (kernel/src/kbd.rs) も
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
 #   USB のコントローラは AIOS_USB (qemu-xhci。usb-ehci で EHCI)。
-#   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
+#   AIOS_QEMU_ARGS は QEMU にそのまま足す。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_CPU、AIOS_ARGS (コマンドラインに足す)。/dev/kvm が使えれば KVM で (AIOS_ACCEL で決められる)。
 #   AIOS_NVIDIA (kernel/nvidia/build.sh の nvidia.o) があれば、それを入れたカーネルで、RM の始めと終わりもたしかめる (GPU はなくてよい。装置は QEMU の edu)。
 #   しくじった数を終了コードで
 import os
@@ -36,7 +36,7 @@ STEPS = [("echo hello from $0", "hello from /bin/sh"),
 
 
 NVIDIA = bool(os.environ.get("AIOS_NVIDIA"))
-ARGS = "console=ttyS0 init=/bin/sh" + (" aios.nvidia=test" if NVIDIA else "")
+ARGS = "console=ttyS0 init=/bin/sh" + (" aios.nvidia=test" if NVIDIA else "") + " " + os.environ.get("AIOS_ARGS", "")
 
 
 def build(sh):

@@ -507,10 +507,11 @@ SSBS: prctl の PR_GET/SET_SPECULATION_CTRL (PR_SPEC_STORE_BYPASS) と /proc/PID
 と同じ。印はスレッドごとで fork で受けつぎ、DISABLE_NOEXEC は exec で外れ、PSTATE.SSBS はスケジューラが切りかえのたびに印
 から決めなおす (Linux の __switch_to と同じ)。
 
-### x86_64 (AMD の Zen から)
+### x86_64 (AMD の Zen からと、Intel)
 
-kernel/src/arch/x86_64/cpuvuln.rs。Linux 7.3 の bugs.c と同じ決め方と字で、手当てするのは AMD だけ。ほかの会社の CPU は
-`Unknown: No mitigations` と書く (調べていない。入口の lfence とユーザーのレジスタを 0 にすることは、どれでもする)。
+kernel/src/arch/x86_64/cpuvuln.rs (Intel のどれに当たるかは intelvuln.rs)。Linux の bugs.c と同じ決め方と字で、手当てするのは AMD と
+Intel だけ。ほかの会社の CPU は `Unknown: No mitigations` と書く (調べていない。入口の lfence とユーザーのレジスタを 0 にすること、
+KPTI は、どれでもする)。AMD のもの:
 
 | ファイル | aios (Linux と同じ) |
 |---|---|
@@ -521,17 +522,41 @@ kernel/src/arch/x86_64/cpuvuln.rs。Linux 7.3 の bugs.c と同じ決め方と�
 | spec_store_bypass | prctl で止めたスレッドだけ SSBD |
 | vmscape | aios は VM を動かさない (KVM がない) ので Not affected。ここだけ Linux とちがう |
 
+Intel のもの (spectre_v1、spec_store_bypass、vmscape は上と同じ):
+
+| ファイル | aios (Linux と同じ) |
+|---|---|
+| meltdown | KPTI (下) |
+| l1tf | 写していないページ表の項目 (PROT_NONE とスワップ) の番地を、ビットをみな裏がえして入れる。当たらない CPU でも、いつも |
+| mds、tsx_async_abort、mmio_stale_data、reg_file_data_sampling | ユーザーへ戻る前と眠る前に VERW。マイクロコードが古ければ `Vulnerable: Clear CPU buffers attempted, no microcode` |
+| spectre_v2 | retpoline と RSB。STIBP と IBPB は、prctl で頼んだスレッドだけ (conditional)。IBRS をいつも入れておける CPU (eIBRS) ではそれも |
+| srbds、gather_data_sampling | マイクロコードがする |
+| itlb_multihit | VM を動かさないので、当たる道がない (Linux の KVM が使われていないときと同じ字) |
+| retbleed (Skylake から Comet Lake)、indirect_target_selection (Cascade Lake から Rocket Lake) | まだ。`Vulnerable` と書く |
+
+KPTI (pti.rs、trap.rs):
+
+- カーネルの表はみなに 1 つ (上の半分だけ)。カーネルはユーザーのページをいつも物理メモリの写しのほうで触るので、ユーザーの半分は要らない。
+  SMEP と SMAP のない CPU でも、カーネルがユーザーのページを走らせたり触ったりしない
+- プロセスの表の上の半分は、入口と出口のコード (リンクの `.entry.text`)、IDT、CPU ごとのもの (GDT、TSS、入口のスタック)、IST のスタックだけ
+- PCID があれば、カーネルは 0 番、ユーザーは 1 番で、入るたびに TLB を消さない。ユーザーの TLB を消すのは、つぎにユーザーへ戻るとき
+  (INVPCID があれば、1 ページずつその場で)。G は使わない
+- 引数は Linux と同じ `pti=on` (当たらない CPU でも)、`pti=off`、`nopti`、`nopcid`
+
+両方のこと:
+
 - retpoline と thunk はコンパイラがつける (`bin/kernel-x86.sh`: rustc の `-Zretpoline-external-thunk` と
   `-Zfunction-return=thunk-extern` で、core もいっしょに)。ふつうの `cargo build` のカーネルは、当たることをそのまま書く。
   NVIDIA のコード (clang) も同じ thunk を通る
 - 要らない手当ては nop のままで、要るところだけ起動のときに書きかえる (リンクの `.patch` の表)。切る引数は Linux と同じ
-  `mitigations=off`、`spectre_v2=off`、`spec_rstack_overflow=off`、`tsa=off`、`spec_store_bypass_disable=off`
+  `mitigations=off`、`spectre_v2=off`、`spec_rstack_overflow=off`、`tsa=off`、`mds=off`、`spec_store_bypass_disable=off`
 - 重さ (Zen 3、KVM の上の aios。みなあり / `mitigations=off`): システムコール 251 / 39 ns、ページフォルト 644 / 437 ns、パイプの
   往復 4.2 / 1.9 us。同じ機械の Linux 7.3 (じか) はシステムコール 269 ns、フォルト 1219 ns、パイプ 5.3 us
 - マイクロコード (microcode.rs): aiboot の entry の `initrd /amd-ucode.img` か `initrd /intel-ucode.img` (Linux のディストリビューション
   のものがそのまま使える。systemd-boot からでも。1 つの entry に両方書いてもよい) の中の、この CPU のものを、どの CPU にも起動のたびに書く。版は dmesg の `microcode:` と /proc/cpuinfo
 - たしかめ: `python3 test/x86-thunk.py ELF` (裸の ret と間接の分岐が thunk の外にないか)、`test/cpuvuln.c` (Zen 3 で、Linux 7.3 と
-  99 行のうち vmscape のほか同じ)、`test/x86-boot.py` の uefi (にせのマイクロコードを initrd で)
+  99 行のうち vmscape のほか同じ)、`test/x86-boot.py` の uefi (にせのマイクロコードを initrd で)。KPTI は `test/x86-vm.py run ctests` を
+  `AIOS_CPU=SandyBridge,-hypervisor` で (QEMU の TCG には PCID がないので、PCID のほうは本物の CPU で)
 
 ### KPTI (Meltdown)
 

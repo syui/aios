@@ -1,6 +1,7 @@
 // ユーザーのページ表 (4 KiB のページ、48 ビット、4 段。ユーザーは下の 47 ビット) の項目の形と、TLB の掃除。上の半分
-// (PML4 の 256 番から) はカーネルで、どのプロセスの表も boot.rs のものと同じ
-use super::memlayout::v2p;
+// (PML4 の 256 番から) はカーネルで、どのプロセスの表も boot.rs のものと同じ (KPTI のときは、入口と出口だけ: pti.rs)
+use super::memlayout::{p2v, v2p};
+use super::pti;
 use crate::vm::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use core::arch::asm;
 use core::sync::atomic::Ordering;
@@ -55,16 +56,28 @@ pub fn read_only(e: u64) -> u64 {
     e & !PTE_WRITE
 }
 
-/// 新しいプロセスの表の根 (0 にしたページ) に、カーネルの半分を写す
+/// 新しいプロセスの表の根 (0 にしたページ) に、カーネルの半分を写す。KPTI のときは、入口と出口だけのものを
 pub fn init_root(root: *mut u64) {
+    if !pti::on() {
+        return kernel_half(root);
+    }
+    let from = p2v(pti::empty()) as *const u64;
+    for i in ROOT_ENTRIES..512 {
+        unsafe { *root.add(i) = *from.add(i) };
+    }
+}
+
+/// カーネルの中で載せる表の根 (0 にしたページ) に、カーネルの半分を写す
+pub fn kernel_half(root: *mut u64) {
     for i in ROOT_ENTRIES..512 {
         unsafe { *root.add(i) = boot_pml4[i] };
     }
 }
 
-/// ユーザーに何も写していない表の根 (物理): 起動のときのもの。PML4[0] の 1:1 はユーザーからは見えない (スケジューラの中だけ)
+/// ユーザーに何も写していない表の根 (物理)。KPTI でなければ、起動のときのもの: PML4[0] の 1:1 はユーザーからは見えない
+/// (スケジューラの中だけ)
 pub fn empty_root() -> usize {
-    v2p(&raw const boot_pml4 as usize)
+    if pti::on() { pti::empty() } else { v2p(&raw const boot_pml4 as usize) }
 }
 
 /// 下の段の表を指す項目 (pa は 0 で初期化したページ)
@@ -73,12 +86,26 @@ pub fn table_pte(pa: usize) -> u64 {
     pa as u64 | PTE_VALID | PTE_WRITE | PTE_USER | PTE_AF
 }
 
+/// 写していない (P のない) 項目に入れておく番地 a (ページのところか、スワップの場所) の形: ビットをみな裏がえす。L1TF に当たる CPU は、
+/// P のない項目の番地でも、L1 キャッシュにあるものを投機で読む。裏がえせば、あるはずのない高い番地になる (Linux の
+/// pgtable-invert.h。当たらない CPU でも、いつも)
+// [lockless]
+pub fn absent(a: u64) -> u64 {
+    !a & PTE_ADDR
+}
+
+/// 項目の番地 (写していないものは、absent をもどして)
+// [lockless]
+pub fn pte_pa(e: u64) -> u64 {
+    (if e & PTE_VALID == 0 { !e } else { e }) & PTE_ADDR
+}
+
 /// pa のページを prot で。cow なら書けるはずでも読み取り専用にして印をつける。x86 は読めないページを作れない (実行だけ、
 /// 書くだけでも読める)
 // [lockless]
 pub fn make_pte(pa: u64, prot: u8, cow: bool) -> u64 {
     if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
-        return pa | PTE_PROTNONE | PTE_WRITE;
+        return absent(pa) | PTE_PROTNONE | PTE_WRITE;
     }
     let mut b = pa | PTE_VALID | PTE_USER | PTE_AF | PTE_DIRTY;
     if prot & PROT_WRITE != 0 {
@@ -121,30 +148,38 @@ pub fn flush_list(root: usize, vas: &[usize]) {
     super::smpboot::shootdown(root);
 }
 
-/// この CPU からだけ: 1 ページ、1 ページずつ、全部
+/// この CPU からだけ: 1 ページ (カーネルのものも)、ユーザーのものを 1 ページずつ、全部
 // [lockless]
 pub fn flush_va_local(va: usize) {
-    invlpg(va);
+    if pti::on() && va <= MAXVA { pti::flush_user_va(va) } else { invlpg(va) }
 }
 
 // [lockless]
 pub fn flush_list_local(vas: &[usize]) {
     for &va in vas {
-        invlpg(va);
+        flush_va_local(va);
     }
 }
 
-/// ユーザーのものをみな (カーネルの写しは G なので残る。ここまでに頼まれた分も)
+/// ユーザーのものをみな (カーネルの写しは G なので残る。ここまでに頼まれた分も)。カーネルのスタックの写し (G なし) も
 // [lockless]
 pub fn flush_all_local() {
     let t = super::trap::tlb(super::cpu::cpu_id());
     let need = t.need.load(Ordering::SeqCst);
-    unsafe { asm!("mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack, preserves_flags)) };
+    if pti::on() {
+        pti::flush_kernel();
+        pti::flush_user();
+    } else {
+        unsafe { asm!("mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack, preserves_flags)) };
+    }
     t.done.store(need, Ordering::SeqCst);
 }
 
 /// カーネルの写し (G) も、みな
 pub fn flush_kernel() {
+    if pti::on() {
+        return pti::flush_kernel();
+    }
     unsafe { asm!("mov {t}, cr4", "btr {t}, 7", "mov cr4, {t}", "bts {t}, 7", "mov cr4, {t}", "mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack)) };
 }
 
@@ -157,19 +192,29 @@ pub use super::smpboot::{flush_kstacks, kstacks_flushed};
 // [lockless]
 pub fn pte_new() {}
 
-/// この CPU のページ表 (CR3) を pa に。PCID は使わないので、ユーザーの TLB はみな消える (ここまでに頼まれた分も)
+/// この CPU のユーザーのページ表を pa に (KPTI のときは、つぎにユーザーへ戻るとき)。ユーザーの TLB はみな消える (ここまでに
+/// 頼まれた分も)
 pub fn set_user_root(pa: usize) {
     let t = super::trap::tlb(super::cpu::cpu_id());
     let need = t.need.load(Ordering::SeqCst);
-    unsafe { asm!("mov cr3, {}", in(reg) pa, options(nostack, preserves_flags)) };
+    if pti::on() {
+        pti::set_user(pa);
+        if need != t.done.load(Ordering::Relaxed) {
+            pti::flush_kernel();
+        }
+    } else {
+        unsafe { asm!("mov cr3, {}", in(reg) pa, options(nostack, preserves_flags)) };
+    }
     t.done.store(need, Ordering::SeqCst);
 }
 
-/// いまのページ表 (CR3)
-pub fn user_root() -> usize {
-    let v: usize;
-    unsafe { asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
+/// 下の半分に root (kernel_half を写したもの) を載せて f を (efirt.rs。割り込みは止めてある)
+pub fn with_low<R>(root: usize, f: impl FnOnce() -> R) -> R {
+    let old: usize;
+    unsafe { asm!("mov {}, cr3", "mov cr3, {}", out(reg) old, in(reg) root, options(nostack, preserves_flags)) };
+    let r = f();
+    unsafe { asm!("mov cr3, {}", in(reg) old, options(nostack, preserves_flags)) };
+    r
 }
 
 /// UEFI のランタイムサービスのための 1:1 の表の 1 ページ (カーネルだけが使う)。ram は通常のメモリで実行してよい (exec でなければ

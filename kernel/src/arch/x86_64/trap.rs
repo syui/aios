@@ -189,8 +189,29 @@ core::arch::global_asm!(
 772:.byte   0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00
     PATCH_AT {p_verw}
 .endm
+// KPTI (pti.rs) のときだけのところと、そうでないときだけのところ。要らないほうは、起動のときに跳びこす形に書きかえる
+.macro PTI_ONLY
+776:
+.endm
+.macro PTI_END kind={p_pti}
+777:.pushsection .patch, "a"
+    .balign 8
+    .quad   776b
+    .long   \kind
+    .long   777b - 776b
+    .popsection
+.endm
+// この先、ユーザーの表で走る。rsp を使う (頼みがあれば、ユーザーの TLB を消して。つぎは消さない)
+.macro USER_CR3
+    mov     rsp, gs:[{next}]
+    mov     cr3, rsp
+    mov     rsp, gs:[{ucr3}]
+    mov     gs:[{next}], rsp
+.endm
 
-.section .text
+// KPTI のときは、ここだけがユーザーの表にも写っている (kernel.ld が、ページにそろえて 1 つに置く): カーネルの表にするまでと、ユーザーの
+// 表にしてからは、この中と PerCpu と IST のスタックだけを使う
+.section .entry.text, "ax"
 // 例外と割り込み: ベクタごとの 16 バイト。CPU がエラーコードを積まないものは 0 を積んで形をそろえる
 .balign 16
 .global trap_stubs
@@ -273,6 +294,22 @@ trap_common:
     swapgs
     FENCE_SWAPGS
     mov     qword ptr gs:[{user}], 0
+    PTI_ONLY
+    // 積まれたのは PerCpu の中の入口のスタック。カーネルの表にして、プロセスのスタックへ写す
+    mov     gs:[{scratch}], rdi
+    mov     rdi, gs:[{kcr3}]
+    mov     cr3, rdi
+    mov     rdi, rsp
+    mov     rsp, gs:[{kstack}]
+    push    [rdi + 48]
+    push    [rdi + 40]
+    push    [rdi + 32]
+    push    [rdi + 24]
+    push    [rdi + 16]
+    push    [rdi + 8]
+    push    [rdi]
+    mov     rdi, gs:[{scratch}]
+    PTI_END
     PUSH_REGS
     CLEAR_REGS
     xor     ebp, ebp
@@ -297,6 +334,10 @@ trap_ist:
     shr     rdx, 32
     mov     ecx, {gs_base}
     wrmsr
+    PTI_ONLY
+    mov     rax, gs:[{kcr3}]
+    mov     cr3, rax
+    PTI_END
     mov     rdi, rsp
     call    trap_fatal
 2:  hlt
@@ -308,6 +349,10 @@ syscall_entry:
     swapgs
     mov     qword ptr gs:[{user}], 0
     mov     gs:[{scratch}], rsp
+    PTI_ONLY
+    mov     rsp, gs:[{kcr3}]
+    mov     cr3, rsp
+    PTI_END
     mov     rsp, gs:[{kstack}]
     push    {user_ds}
     push    gs:[{scratch}]
@@ -331,7 +376,9 @@ trap_ret:
     jz      3f
     lea     rax, [rsp + {frame}]
     mov     gs:[{kstack}], rax
+    PTI_ONLY
     mov     gs:[{rsp0}], rax
+    PTI_END {p_nopti}
     // ここからユーザーにいることにして、TLB を消す頼みがたまっていれば、消してから (smpboot.rs の shootdown)
     mov     ecx, 1
     xchg    gs:[{user}], rcx
@@ -340,6 +387,11 @@ trap_ret:
     je      4f
     mov     rdx, cr3
     mov     cr3, rdx
+    PTI_ONLY
+    mov     rdx, gs:[{ucr3}]
+    btr     rdx, 63
+    mov     gs:[{next}], rdx
+    PTI_END
     mov     gs:[{done}], rcx
 4:  // 48 ビットの決まりから外れた戻り先 (sigreturn や tracer が書ける) は、カーネルの中で落ちる (sysret も iretq も)。
     // ユーザーの番地の上限のページ (なにも写らない) にして、ユーザーのフォルトにする
@@ -361,18 +413,56 @@ trap_ret:
     jne     2f
     POP_REGS
     mov     rsp, [rsp + 40]
+    PTI_ONLY
+    mov     gs:[{scratch}], rsp
+    USER_CR3
+    mov     rsp, gs:[{scratch}]
+    PTI_END
     swapgs
     CLEAR_CPU_BUFFERS
     sysretq
-2:  POP_REGS
+2:  PTI_ONLY
+    // iretq の読む 5 つを、入口のスタックへ
+    mov     rdx, gs:[{estack}]
+    mov     rax, [rsp + {rip}]
+    mov     [rdx - 40], rax
+    mov     rax, [rsp + {cs}]
+    mov     [rdx - 32], rax
+    mov     rax, [rsp + {rflags}]
+    mov     [rdx - 24], rax
+    mov     rax, [rsp + {rsp}]
+    mov     [rdx - 16], rax
+    mov     rax, [rsp + {ss}]
+    mov     [rdx - 8], rax
+    PTI_END
+    POP_REGS
     add     rsp, 16
+    PTI_ONLY
+    USER_CR3
+    mov     rsp, gs:[{estack}]
+    sub     rsp, 40
+    PTI_END
     swapgs
     CLEAR_CPU_BUFFERS
     iretq
 3:  POP_REGS
     add     rsp, 16
     iretq
+
+// VERW の読むセレクタ (ユーザーの表にしてからも読む)
+.balign 8
+.global verw_sel
+verw_sel:
+    .short  0x18
 "#,
+    kcr3 = const core::mem::offset_of!(PerCpu, kcr3),
+    ucr3 = const core::mem::offset_of!(PerCpu, ucr3),
+    next = const core::mem::offset_of!(PerCpu, next),
+    estack = const core::mem::offset_of!(PerCpu, estack),
+    rsp = const core::mem::offset_of!(TrapFrame, rsp),
+    ss = const core::mem::offset_of!(TrapFrame, ss),
+    p_pti = const Site::Pti as u32,
+    p_nopti = const Site::NoPti as u32,
     user = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, user),
     need = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, need),
     done = const core::mem::offset_of!(PerCpu, tlb) + core::mem::offset_of!(Tlb, done),
@@ -397,8 +487,9 @@ trap_ret:
     p_verw = const Site::Verw as u64,
 );
 
-/// CPU ごとのもの。カーネルのあいだの GS が指す (asm が offset_of! で読む)
-#[repr(C, align(64))]
+/// CPU ごとのもの。カーネルのあいだの GS が指す (asm が offset_of! で読む)。KPTI のときはユーザーの表にも写すので、ページを分ける
+/// (秘密は置かない)
+#[repr(C, align(4096))]
 struct PerCpu {
     /// CPU の番号 (cpu.rs の cpu_id が gs:[0] で読む)
     id: usize,
@@ -412,7 +503,18 @@ struct PerCpu {
     /// TSS (rsp0 は 4 バイトめ、ist1 は 36 バイトめから)
     tss: Tss,
     gdt: [u64; 10],
+    /// KPTI (pti.rs): カーネルの表の CR3、ユーザーの表の CR3 (TLB を消さない形)、つぎにユーザーへ戻るときの CR3 (消すなら、その形)
+    kcr3: AtomicU64,
+    ucr3: AtomicU64,
+    next: AtomicU64,
+    /// 入口のスタックと、その天辺の番地
+    estack: usize,
+    stack: EntryStack,
 }
+
+/// KPTI のとき、ユーザーから来た例外と割り込みを CPU が積むところ (7 語) と、iretq の読むところ (5 語)
+#[repr(C, align(16))]
+struct EntryStack([u64; 16]);
 
 /// TLB を消す頼み (smpboot.rs の shootdown)
 #[repr(C)]
@@ -436,7 +538,7 @@ struct Tss {
 }
 
 static PERCPU: crate::cell::Raw<[PerCpu; MAXCPU]> = crate::cell::Raw::new(
-    [const { PerCpu { id: 0, kstack: 0, scratch: 0, vec: 0, tlb: Tlb { user: AtomicU64::new(0), need: AtomicU64::new(0), done: AtomicU64::new(0) }, tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }, gdt: [0; 10] } }; MAXCPU],
+    [const { PerCpu { id: 0, kstack: 0, scratch: 0, vec: 0, tlb: Tlb { user: AtomicU64::new(0), need: AtomicU64::new(0), done: AtomicU64::new(0) }, tss: Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 }, gdt: [0; 10], kcr3: AtomicU64::new(0), ucr3: AtomicU64::new(0), next: AtomicU64::new(0), estack: 0, stack: EntryStack([0; 16]) } }; MAXCPU],
 );
 
 /// 別のスタック (IST): CPU ごとに、ダブルフォルト (カーネルのスタックのあふれ)、NMI、マシンチェック
@@ -445,7 +547,7 @@ const IST_SIZE: usize = 8 * 1024;
 struct IstStacks([[[u8; IST_SIZE]; 3]; MAXCPU]);
 static IST_STACKS: crate::cell::Raw<IstStacks> = crate::cell::Raw::new(IstStacks([[[0; IST_SIZE]; 3]; MAXCPU]));
 
-#[repr(C, align(16))]
+#[repr(C, align(4096))]
 struct Idt([[u64; 2]; 256]);
 static IDT: crate::cell::Raw<Idt> = crate::cell::Raw::new(Idt([[0; 2]; 256]));
 
@@ -464,11 +566,44 @@ pub fn tlb(cpu: usize) -> &'static Tlb {
     unsafe { &(*PERCPU.ptr())[cpu].tlb }
 }
 
+/// cpu 番めの CPU の、KPTI の CR3 (カーネル、ユーザー、つぎにユーザーへ戻るとき)
+// [lockless]
+pub fn cr3s(cpu: usize) -> (&'static AtomicU64, &'static AtomicU64, &'static AtomicU64) {
+    let p = unsafe { &(*PERCPU.ptr())[cpu] };
+    (&p.kcr3, &p.ucr3, &p.next)
+}
+
+/// KPTI: ユーザーから来た例外と割り込みを、入口のスタックに積ませる (呼んだ CPU に)
+pub fn use_entry_stack(cpu: usize) {
+    let p = unsafe { &mut (*PERCPU.ptr())[cpu] };
+    p.estack = &raw const p.stack as usize + core::mem::size_of::<EntryStack>();
+    p.tss.rsp[0] = p.estack as u64;
+}
+
+/// KPTI のとき、ユーザーの表にも写すところ: (はじめ、長さ、書けるか。書けないものは、コードの 1 つめのほかは実行しない)
+pub fn shared() -> [(usize, usize, bool); 4] {
+    unsafe extern "C" {
+        static _entry_start: u8;
+        static _entry_end: u8;
+    }
+    let text = &raw const _entry_start as usize;
+    [
+        (text, &raw const _entry_end as usize - text, false),
+        (IDT.ptr() as usize, core::mem::size_of::<Idt>(), false),
+        (PERCPU.ptr() as usize, core::mem::size_of::<[PerCpu; MAXCPU]>(), true),
+        (IST_STACKS.ptr() as usize, core::mem::size_of::<IstStacks>(), true),
+    ]
+}
+
 /// cpu 番めの CPU (呼んだ CPU) の GDT、TSS、IDT、GS、SYSCALL
 pub fn init_cpu(cpu: usize) {
     let p = unsafe { &mut (*PERCPU.ptr())[cpu] };
     let at = p as *mut PerCpu as u64;
     p.id = cpu;
+    // pti.rs が決めるまでに trap_ist が来ても、字を出せるように
+    let cr3: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    p.kcr3.store(cr3, Ordering::Relaxed);
     let stacks = IST_STACKS.ptr() as u64 + (cpu * 3 * IST_SIZE) as u64;
     for k in 0..3 {
         let top = stacks + ((k + 1) * IST_SIZE) as u64;

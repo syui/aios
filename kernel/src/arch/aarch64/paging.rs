@@ -41,6 +41,9 @@ pub fn read_only(e: u64) -> u64 {
 /// 新しいプロセスの表の根 (0 にしたページ) に要るもの (カーネルは TTBR1 なので、なにもない)
 pub fn init_root(_root: *mut u64) {}
 
+/// カーネルの中で TTBR0 に載せる表の根 (efirt.rs) にも、なにもない
+pub fn kernel_half(_root: *mut u64) {}
+
 /// 何も写していない L1 (スケジューラの中で TTBR0 に載せる)
 #[repr(C, align(4096))]
 struct Empty([u64; 512]);
@@ -55,6 +58,18 @@ pub fn empty_root() -> usize {
 // [lockless]
 pub fn table_pte(pa: usize) -> u64 {
     pa as u64 | PTE_VALID | PTE_TABLE
+}
+
+/// 写していない項目に入れておく番地 a の形 (x86_64 は裏がえす)
+// [lockless]
+pub fn absent(a: u64) -> u64 {
+    a & PTE_ADDR
+}
+
+/// 項目の番地 (写していないものは、absent をもどして)
+// [lockless]
+pub fn pte_pa(e: u64) -> u64 {
+    e & PTE_ADDR
 }
 
 /// pa のページを prot で。cow なら書けるはずでも読み取り専用にして印をつける
@@ -167,11 +182,14 @@ pub fn set_user_root(pa: usize) {
     }
 }
 
-/// いまのユーザーのページ表 (TTBR0)
-pub fn user_root() -> usize {
-    let v;
-    unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) v) };
-    v
+/// 下の半分に root を載せて f を (efirt.rs)
+pub fn with_low<R>(root: usize, f: impl FnOnce() -> R) -> R {
+    let old;
+    unsafe { core::arch::asm!("mrs {}, ttbr0_el1", out(reg) old) };
+    set_user_root(root);
+    let r = f();
+    set_user_root(old);
+    r
 }
 
 /// UEFI のランタイムサービスのための 1:1 の表の 1 ページ。ram は通常のメモリで実行してよい (exec でなければ実行しない、

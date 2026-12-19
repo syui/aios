@@ -38,6 +38,12 @@ SECTIONS
         . = srso_alias_untrain_ret | 0x104104;
         KEEP(*(.rethunk.safe))
         *(.text .text.*)
+        /* 例外とシステムコールの入口と出口 (trap.rs)。KPTI のとき、ユーザーの表にも写す (pti.rs) ので、ページを分ける */
+        . = ALIGN(4096);
+        _entry_start = .;
+        KEEP(*(.entry.text))
+        . = ALIGN(4096);
+        _entry_end = .;
     } :text
     .note.pvh : AT(ADDR(.note.pvh) - KTEXT) { KEEP(*(.note.pvh)) } :text :note
     .rodata : AT(ADDR(.rodata) - KTEXT) ALIGN(4096) {

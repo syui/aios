@@ -2071,17 +2071,17 @@ fn rss_kind(e: u64) -> Option<usize> {
 }
 
 fn swap_pte(slot: Slot) -> u64 {
-    (slot << 12) & PTE_ADDR | PTE_SWAP
+    absent(slot << 12) | PTE_SWAP
 }
 
 // [lockless]
 fn slot_of(e: u64) -> Slot {
-    (e & PTE_ADDR) >> 12
+    pte_pa(e) >> 12
 }
 
 // [lockless]
 fn page_of(e: u64) -> *mut u8 {
-    table_at(e) as *mut u8
+    p2v(pte_pa(e) as usize) as *mut u8
 }
 
 /// prot の、書けないほう (まだ書いていない共有のファイルのページ、ページキャッシュのページ、COW の前)。
@@ -2095,7 +2095,7 @@ fn ro(prot: u8) -> u8 {
 /// 共有のぐあいを見て PTE を作りなおす (private で他と共有していれば COW)
 // [lockless]
 fn remake_pte(e: u64, prot: u8, shared_vma: bool) -> u64 {
-    let pa = e & PTE_ADDR;
+    let pa = pte_pa(e);
     if e & PTE_DEVICE != 0 {
         return make_pte(pa, prot, false) | e & PTE_DEVICE_BITS;
     }
@@ -2846,7 +2846,7 @@ impl PageTable {
                     let foff = off + (va - s);
                     if let Some(c) = shared_file().get_mut(&file_key(&ino, foff)) {
                         if c.hole {
-                            unsafe { *pte = make_pte(*pte & PTE_ADDR, ro(prot), false) | *pte & PTE_KIND };
+                            unsafe { *pte = make_pte(pte_pa(*pte), ro(prot), false) | *pte & PTE_KIND };
                         } else if !c.dirty {
                             c.dirty = true;
                             c.dirtied = crate::timer::ticks();
@@ -3231,7 +3231,7 @@ impl PageTable {
                 out |= 1 << 56;
             }
             if show_pfn {
-                out |= ((e & PTE_ADDR) >> 12) & ((1 << 55) - 1);
+                out |= (pte_pa(e) >> 12) & ((1 << 55) - 1);
             }
         });
         out
@@ -3776,7 +3776,7 @@ impl PageTable {
             } else {
                 // 自分だけになった、ページキャッシュのだったページ (private) に書けば、もう無名のもの
                 let kind = if !shared && e & PTE_KIND == PTE_FILE { 0 } else { e & PTE_KIND };
-                self.set_pte(pte, e, make_pte(e & PTE_ADDR, prot, false) | e & PTE_DEVICE_BITS | kind);
+                self.set_pte(pte, e, make_pte(pte_pa(e), prot, false) | e & PTE_DEVICE_BITS | kind);
             }
         } else {
             unsafe { *pte = remake_pte(e, prot, shared) };
@@ -4143,7 +4143,7 @@ impl PageTable {
                 unsafe { core::ptr::copy_nonoverlapping(old, page, PGSIZE) };
                 (make_pte(v2p(page as usize) as u64, prot, false), Some(page), Some(old))
             } else {
-                (make_pte(e & PTE_ADDR, prot, false), None, None)
+                (make_pte(pte_pa(e), prot, false), None, None)
             }
         } else {
             // 読む: アクセスフラグが落ちているだけ

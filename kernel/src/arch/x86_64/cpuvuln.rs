@@ -1,11 +1,14 @@
 // CPU のぜい弱性と手当て (Linux の arch/x86/kernel/cpu/bugs.c、arch/x86/lib/retpoline.S、entry_64.S)。調べて手当てするのは AMD
-// (Zen から) だけ。ほかの会社のものは、調べていないことを /sys/devices/system/cpu/vulnerabilities にそのまま書く
+// (Zen から) と Intel (当たるものの決めかたは intelvuln.rs)。ほかの会社のものは、調べていないことを
+// /sys/devices/system/cpu/vulnerabilities にそのまま書く
 //
 //   spectre_v1         ユーザーの番地は、表を引いてから物理メモリの写しのほうで触る (vm.rs の copy_in / copy_out)。入口の swapgs の
 //                      うしろの lfence (AMD には要らない)、入ったときのユーザーのレジスタは 0 に (trap.rs)
 //   spectre_v2         間接の呼び出しと跳びを retpoline に (bin/kernel-x86.sh で建てたもの: -Zretpoline-external-thunk)。RSB を
 //                      切りかえのたびに埋める (switch.rs)。ユーザーどうしは、STIBP をいつも (使える CPU なら) と、prctl
-//                      (PR_SPEC_INDIRECT_BRANCH) で頼んだものとの切りかえに IBPB。ファームウェアを呼ぶあいだは IBRS
+//                      (PR_SPEC_INDIRECT_BRANCH) で頼んだものとの切りかえに IBPB。ファームウェアを呼ぶあいだは IBRS。Intel の
+//                      STIBP は、prctl で頼んだスレッドだけ
+//   meltdown           ユーザーで走っているあいだ、カーネルを写さない (pti.rs)
 //   spec_rstack_overflow  (SRSO) Zen 3 と 4 の Safe RET: 関数から戻るところはみな __x86_return_thunk を通し
 //                      (-Zfunction-return=thunk-extern)、ユーザーから入るたびに、同じ予測の場所に当たる命令でその予測を消す
 //   tsa                ユーザーへ戻る前と眠る前に VERW (マイクロコードが新しければ、CPU の中のバッファを消す)
@@ -14,9 +17,9 @@
 //
 // 使わないところは、起動のときまで何もしない命令 (nop) のままにして、要るところだけ書きかえる (Linux の alternatives)。重いので
 // (Zen 3 でシステムコール 1 回が 40 ns から 250 ns に。Linux も同じ)、Linux と同じ起動の引数で切れる: mitigations=off、
-// spectre_v2=off、spec_rstack_overflow=off、tsa=off、spec_store_bypass_disable=off
+// spectre_v2=off、spec_rstack_overflow=off、tsa=off、spec_store_bypass_disable=off、mds=off、pti=off (nopti。pti=on なら、当たらない CPU でも)、nopcid
 use super::cpu::{cpu_id, cpuid, has_leaf, rdmsr, wrmsr};
-use super::microcode;
+use super::{intelvuln, microcode, pti};
 use crate::cell::Early;
 use crate::smp::MAXCPU;
 use alloc::string::String;
@@ -26,7 +29,7 @@ const MSR_SPEC_CTRL: u32 = 0x48;
 const MSR_PRED_CMD: u32 = 0x49;
 const MSR_AMD64_DE_CFG: u32 = 0xc001_1029;
 
-const CTRL_IBRS: u64 = 1;
+pub const CTRL_IBRS: u64 = 1;
 const CTRL_STIBP: u64 = 1 << 1;
 const CTRL_SSBD: u64 = 1 << 2;
 const CMD_IBPB: u64 = 1;
@@ -60,11 +63,6 @@ __x86_return_thunk:
     .quad   __x86_return_thunk
     .quad   {p_ret}
 .popsection
-
-.balign 8
-.global verw_sel
-verw_sel:
-    .short  0x18
 
 // wrmsr_try(n, v): 書けたら 0、#GP なら 1 (wrmsr_fixup)
 .global wrmsr_try
@@ -132,11 +130,20 @@ pub enum Site {
     Ret,
     /// __x86_indirect_thunk_r11: retpoline を切ったら、ただの jmp r11
     Jump,
+    /// KPTI のときだけのところと、でないときだけのところ: 要らなければ、跳びこす (うしろの半分が長さ)
+    Pti,
+    NoPti,
 }
 
 /// 調べたことと、動いている手当て
 struct Vuln {
+    /// 調べた会社か
+    known: bool,
     amd: bool,
+    intel: Option<intelvuln::Intel>,
+    /// 投機をしない CPU (古い Atom)
+    none: bool,
+    meltdown: bool,
     /// 間接の分岐の手当て (retpoline、IBPB、STIBP)
     v2: bool,
     /// BTC (retbleed) に当たる: Zen 1 と 2 まで
@@ -151,18 +158,27 @@ struct Vuln {
     ibpb_no_ret: bool,
     /// ファームウェアを呼ぶあいだの IBRS
     ibrs: bool,
-    stibp: bool,
+    stibp: &'static str,
+    /// IBRS をいつも (eIBRS)
+    eibrs: bool,
 }
 
-static VULN: Early<Vuln> = Early::new(Vuln { amd: false, v2: RETPOLINE, btc: false, srso: UNKNOWN, tsa: UNKNOWN, ssbd: false, ssb_no: false, ibpb: false, ibpb_no_ret: false, ibrs: false, stibp: false });
+impl Vuln {
+    const UNKNOWN: Vuln =
+        Vuln { known: false, amd: false, intel: None, none: false, meltdown: true, v2: RETPOLINE, btc: false, srso: UNKNOWN, tsa: UNKNOWN, ssbd: false, ssb_no: false, ibpb: false, ibpb_no_ret: false, ibrs: false, stibp: "", eibrs: false };
+}
+
+static VULN: Early<Vuln> = Early::new(Vuln::UNKNOWN);
 const UNKNOWN: &str = "Unknown: No mitigations";
-const NOT_AFFECTED: &str = "Not affected";
+pub const NOT_AFFECTED: &str = "Not affected";
 
 /// ユーザーへ戻る前の VERW を入れたか (眠る前にも)
 static VERW: AtomicBool = AtomicBool::new(false);
 /// SPEC_CTRL を書けるか (0 なら書かない) と、いつも立てておくもの
 static CTRL_MASK: AtomicU64 = AtomicU64::new(0);
 static CTRL_BASE: AtomicU64 = AtomicU64::new(0);
+/// prctl で間接の分岐の予測を止めたスレッドに、STIBP も (Intel)
+static STIBP_COND: AtomicBool = AtomicBool::new(false);
 /// CPU ごとの、いまの SPEC_CTRL
 static CTRL: [AtomicU64; MAXCPU] = [const { AtomicU64::new(0) }; MAXCPU];
 /// CPU ごとの、アドレス空間をかえたか (bit 0) と、前にいたユーザーのスレッドが IBPB を頼んでいたか (bit 1)
@@ -226,8 +242,26 @@ pub fn init() {
     let all = crate::dtb::arg("mitigations") != Some("off");
     let on = |name: &str| all && crate::dtb::arg(name) != Some("off");
     let v2 = on("spectre_v2");
+    // KPTI: 当たる CPU と、調べていない会社のもの。pti=on なら、当たらなくても
+    let isolate = |hit: bool| {
+        let want = match crate::dtb::arg("pti") {
+            Some("on") => true,
+            Some("off") => false,
+            _ if word("nopti") => false,
+            _ => all && hit,
+        };
+        if want {
+            pti::init();
+        }
+        want
+    };
+    if vendor.as_flattened() == b"GenuineIntel" {
+        return init_intel((family, model, step), v2, all, on, isolate);
+    }
     if !amd {
-        return patch(Want { fence: all, jump: !v2, ..Want::default() });
+        patch(Want { fence: all, jump: !v2, pti: isolate(true), ..Want::default() });
+        pti::init_cpu();
+        return;
     }
     // CPUID の 0x8000_0008 の EBX (IBPB 12、IBRS 14、STIBP 15、STIBP はいつも 17、SSBD 24、SSB_NO 26)
     let b8 = if has_leaf(0x8000_0008) { cpuid(0x8000_0008, 0)[1] } else { 0 };
@@ -266,21 +300,55 @@ pub fn init() {
     let (ibrs, stibp, ssbd) = (has(b8, 14) && v2, has(b8, 15) && has(b8, 17) && v2, has(b8, 24) && on("spec_store_bypass_disable"));
     CTRL_MASK.store([(ibrs, CTRL_IBRS), (stibp, CTRL_STIBP), (ssbd, CTRL_SSBD)].iter().filter(|x| x.0).map(|x| x.1).sum(), Relaxed);
     CTRL_BASE.store(if stibp { CTRL_STIBP } else { 0 }, Relaxed);
-    VULN.set(Vuln { amd, v2: v2 && RETPOLINE, btc: matches!(family, 0x15..=0x18), srso, tsa, ssbd, ssb_no: has(b8, 26) || family <= 0x12, ibpb, ibpb_no_ret: has(b8, 12) && !has(b8, 30), ibrs, stibp });
-    patch(Want { fence: false, safe_ret, verw, jump: !v2 });
+    let stibp = if stibp { "; STIBP: always-on" } else { "; STIBP: disabled" };
+    VULN.set(Vuln { known: true, amd, meltdown: false, v2: v2 && RETPOLINE, btc: matches!(family, 0x15..=0x18), srso, tsa, ssbd, ssb_no: has(b8, 26) || family <= 0x12, ibpb, ibpb_no_ret: has(b8, 12) && !has(b8, 30), ibrs, stibp, ..Vuln::UNKNOWN });
+    patch(Want { fence: false, safe_ret, verw, jump: !v2, pti: isolate(false) });
     init_cpu();
-    for n in ["spectre_v2", "spec_rstack_overflow", "tsa", "spec_store_bypass"] {
+    report(&["spectre_v2", "spec_rstack_overflow", "tsa", "spec_store_bypass"]);
+}
+
+/// コマンドラインに、値のない word があるか
+pub fn word(word: &str) -> bool {
+    crate::dtb::bootargs().is_some_and(|b| b.split_whitespace().any(|w| w == word))
+}
+
+fn report(names: &[&str]) {
+    for n in names {
         crate::print!("cpu: {}: {}", n, show(n));
     }
 }
 
+/// Intel: 当たるものと手当ては intelvuln.rs が決める
+fn init_intel((family, model, step): (u32, u32, u32), v2: bool, all: bool, on: impl Fn(&str) -> bool, isolate: impl Fn(bool) -> bool) {
+    let p = intelvuln::plan(family, model, step, microcode::revision(), v2, on);
+    VERW.store(p.verw, Relaxed);
+    let eibrs = p.base & CTRL_IBRS != 0;
+    // eIBRS はとなりのスレッドからも守る。となりのスレッドがなければ、STIBP は要らない (Linux の spectre_v2_user_update_mitigation)
+    let cond = p.stibp && !eibrs && smt();
+    CTRL_MASK.store(p.base | [(p.ibrs, CTRL_IBRS), (cond, CTRL_STIBP), (p.ssbd, CTRL_SSBD)].iter().filter(|x| x.0).map(|x| x.1).sum::<u64>(), Relaxed);
+    CTRL_BASE.store(p.base, Relaxed);
+    STIBP_COND.store(cond, Relaxed);
+    let stibp = match () {
+        _ if eibrs => "",
+        _ if cond => "; STIBP: conditional",
+        _ => "; STIBP: disabled",
+    };
+    VULN.set(Vuln { known: true, intel: Some(p.show), none: p.none, meltdown: p.meltdown, v2: v2 && RETPOLINE, srso: NOT_AFFECTED, tsa: NOT_AFFECTED, ssbd: p.ssbd, ssb_no: p.ssb_no, ibpb: p.ibrs, ibrs: p.ibrs && !eibrs, stibp, eibrs, ..Vuln::UNKNOWN });
+    patch(Want { fence: all, verw: p.verw, jump: !v2, pti: isolate(p.meltdown), ..Want::default() });
+    init_cpu();
+    report(&["meltdown", "l1tf", "mds", "spectre_v2", "spec_store_bypass"]);
+}
+
+/// 1 つのコアに 2 つのスレッドがあるか (CPUID の葉 0xb の 0 番がスレッドの段)
+fn smt() -> bool {
+    has_leaf(0xb) && cpuid(0xb, 0)[1] & 0xffff > 1
+}
+
 /// CPU ごとの MSR (2 つめからの CPU も)
 pub fn init_cpu() {
-    if !VULN.get().amd {
-        return;
-    }
+    pti::init_cpu();
     // LFENCE がいつも前の命令を待つように (DE_CFG の 1 ビットめ)。0x8000_0021 の EAX の 2 ビットめがあれば、もとから
-    if !guest() && !(has_leaf(0x8000_0021) && cpuid(0x8000_0021, 0)[0] & 1 << 2 != 0) {
+    if VULN.get().amd && !guest() && !(has_leaf(0x8000_0021) && cpuid(0x8000_0021, 0)[0] & 1 << 2 != 0) {
         let v = rdmsr(MSR_AMD64_DE_CFG);
         if v & 1 << 1 == 0 {
             wrmsr_safe(MSR_AMD64_DE_CFG, v | 1 << 1);
@@ -300,6 +368,7 @@ struct Want {
     safe_ret: bool,
     verw: bool,
     jump: bool,
+    pti: bool,
 }
 
 /// 要るところを書きかえる (.patch)。カーネルのコードは、まだ書ける
@@ -309,8 +378,10 @@ fn patch(w: Want) {
     let rel = |at: u64, n: u64, to: u64| (to.wrapping_sub(at + n) as u32).to_le_bytes();
     while at < end {
         let [a, kind] = unsafe { *at };
+        let (kind, len) = (kind & 0xffff_ffff, kind >> 32);
         at = unsafe { at.add(1) };
         match kind {
+            k if k == Site::Pti as u64 && !w.pti || k == Site::NoPti as u64 && w.pti => poke(a, &[0xeb, (len - 2) as u8]),
             k if k == Site::Fence as u64 && w.fence => poke(a, &[0x0f, 0xae, 0xe8]),
             k if k == Site::Untrain as u64 && w.safe_ret => {
                 let r = rel(a, 5, &raw const srso_alias_untrain_ret as u64);
@@ -398,8 +469,9 @@ pub fn task_spsr(_tf: &mut crate::trap::TrapFrame, spec: u8) {
     if last != (ib as u32) << 1 {
         LAST[cpu].store((ib as u32) << 1, Relaxed);
     }
-    if CTRL_MASK.load(Relaxed) & CTRL_SSBD != 0 {
-        let want = CTRL_BASE.load(Relaxed) | if spec & SSB_DISABLE != 0 { CTRL_SSBD } else { 0 };
+    let mask = CTRL_MASK.load(Relaxed);
+    if mask & (CTRL_SSBD | CTRL_STIBP) != 0 {
+        let want = CTRL_BASE.load(Relaxed) | if spec & SSB_DISABLE != 0 { mask & CTRL_SSBD } else { 0 } | if ib && STIBP_COND.load(Relaxed) { CTRL_STIBP } else { 0 };
         if CTRL[cpu].load(Relaxed) != want {
             CTRL[cpu].store(want, Relaxed);
             wrmsr(MSR_SPEC_CTRL, want);
@@ -410,17 +482,34 @@ pub fn task_spsr(_tf: &mut crate::trap::TrapFrame, spec: u8) {
 /// /sys/devices/system/cpu/vulnerabilities/NAME の中身 (Linux の cpu_show_* と同じ書き方)
 pub fn show(name: &str) -> String {
     let v = VULN.get();
+    // となりのスレッドのことを、うしろに書くもの (Linux の mds_show_state ほか)
+    let smt = |s: &'static str, only: bool| match s {
+        NOT_AFFECTED => alloc::format!("{}\n", s),
+        _ if guest() => alloc::format!("{}; SMT Host state unknown\n", s),
+        _ => alloc::format!("{}; SMT {}\n", s, if !smt() || crate::smp::online() == 1 { "disabled" } else if only { "mitigated" } else { "vulnerable" }),
+    };
     let s = match name {
+        _ if v.none => NOT_AFFECTED,
         "spectre_v1" => "Mitigation: usercopy/swapgs barriers and __user pointer sanitization",
-        _ if !v.amd => UNKNOWN,
+        "meltdown" if !v.meltdown => NOT_AFFECTED,
+        "meltdown" => if pti::on() { "Mitigation: PTI" } else { "Vulnerable" },
+        _ if !v.known => UNKNOWN,
         "spectre_v2" => {
             let on = |have: bool, s: &'static str| if have { s } else { "" };
             return alloc::format!(
-                "{}{}{}{}; RSB filling; PBRSB-eIBRS: Not affected; BHI: Not affected\n",
-                if v.v2 { "Mitigation: Retpolines" } else { "Vulnerable" },
+                "{}{}{}{}; RSB filling; PBRSB-eIBRS: {}; BHI: {}\n",
+                match (v.v2, v.eibrs) {
+                    (true, true) => "Mitigation: Enhanced / Automatic IBRS + Retpolines",
+                    (true, false) => "Mitigation: Retpolines",
+                    (false, true) => "Mitigation: Enhanced / Automatic IBRS",
+                    (false, false) => "Vulnerable",
+                },
                 on(v.ibpb, "; IBPB: conditional"),
                 on(v.ibrs, "; IBRS_FW"),
-                on(v.stibp, "; STIBP: always-on"),
+                v.stibp,
+                // VM を動かさないので、VM から出たところの手当ては要らない
+                if v.intel.is_some_and(|i| i.pbrsb) { "SW sequence" } else { NOT_AFFECTED },
+                v.intel.map_or(NOT_AFFECTED, |i| i.bhi),
             );
         }
         "retbleed" if v.btc => "Vulnerable",
@@ -429,7 +518,27 @@ pub fn show(name: &str) -> String {
         "spec_store_bypass" if v.ssb_no => NOT_AFFECTED,
         "spec_store_bypass" if v.ssbd => "Mitigation: Speculative Store Bypass disabled via prctl",
         "spec_store_bypass" => "Vulnerable",
-        _ => NOT_AFFECTED,
+        _ => match (v.intel, name) {
+            (Some(i), "l1tf") => i.l1tf,
+            (Some(i), "mds") => return smt(i.mds, i.msbds_only && i.mds != "Vulnerable"),
+            (Some(i), "tsx_async_abort") if !matches!(i.taa, "Vulnerable" | "Mitigation: TSX disabled") => return smt(i.taa, false),
+            (Some(i), "tsx_async_abort") => i.taa,
+            (Some(i), "mmio_stale_data") if i.mmio != "Vulnerable" => return smt(i.mmio, false),
+            (Some(i), "mmio_stale_data") => i.mmio,
+            (Some(i), "reg_file_data_sampling") => i.rfds,
+            (Some(i), "srbds") => i.srbds,
+            (Some(i), "gather_data_sampling") => i.gds,
+            (Some(i), "itlb_multihit") => i.itlb,
+            (Some(i), "retbleed") => i.retbleed,
+            (Some(i), "indirect_target_selection") => i.its,
+            // Linux は型ごとの版の表を持つ。aios は、initrd にあったものとくらべるだけ
+            (Some(_), "old_microcode") => match microcode::newest() {
+                0 => UNKNOWN,
+                n if microcode::revision() < n && !guest() => "Vulnerable",
+                _ => NOT_AFFECTED,
+            },
+            _ => NOT_AFFECTED,
+        },
     };
     alloc::format!("{}\n", s)
 }
@@ -437,8 +546,35 @@ pub fn show(name: &str) -> String {
 /// /proc/cpuinfo の bugs (調べたものだけ。Linux と同じ名前と順)
 pub fn bugs() -> String {
     let v = VULN.get();
+    if let Some(i) = v.intel {
+        let hit = |s: &str| s != NOT_AFFECTED;
+        let list = [
+            (v.meltdown, "cpu_meltdown"),
+            (!v.none, "spectre_v1"),
+            (!v.none, "spectre_v2"),
+            (!v.ssb_no, "spec_store_bypass"),
+            (hit(i.l1tf), "l1tf"),
+            (hit(i.mds), "mds"),
+            (hit(i.mds) && i.msbds_only, "msbds_only"),
+            (i.swapgs, "swapgs"),
+            (hit(i.taa), "taa"),
+            (hit(i.itlb), "itlb_multihit"),
+            (hit(i.srbds), "srbds"),
+            (hit(i.mmio), "mmio_stale_data"),
+            (hit(i.retbleed), "retbleed"),
+            (i.pbrsb, "eibrs_pbrsb"),
+            (hit(i.gds), "gds"),
+            (hit(i.rfds), "rfds"),
+            (hit(i.bhi), "bhi"),
+            (!v.none, "spectre_v2_user"),
+            (hit(i.its), "its"),
+            (hit(i.its) && i.its_native, "its_native_only"),
+        ];
+        return list.iter().filter(|x| x.0).map(|x| x.1).collect::<alloc::vec::Vec<_>>().join(" ");
+    }
     let list = [
         (v.amd, "sysret_ss_attrs"),
+        (v.meltdown, "cpu_meltdown"),
         (true, "spectre_v1"),
         (true, "spectre_v2"),
         (v.amd && !v.ssb_no, "spec_store_bypass"),
