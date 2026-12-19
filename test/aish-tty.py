@@ -126,6 +126,22 @@ if st is None:
 check('exit', st is not None and os.waitstatus_to_exitcode(st) == 0)
 hist = open(home + '/.aish_history').read() if os.path.exists(home + '/.aish_history') else ''
 check('history file', 'echo hello-aish' in hist and 'false' in hist)
+# 端末を閉じたあとも、うしろに残ったものは最後まで動く: 書けないエラーや出力で終わらず、書けなかった x があとのファイルにまざらない
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(work)
+    os.execve(aish, [aish], env)
+buf = b''
+ok = prompt()
+key('(trap "" HUP; sleep 1; cd /nosuch; pwd; printf x; echo went on > after) &\r')
+ok = ok and prompt()
+os.close(fd)
+os.waitpid(pid, 0)
+end = time.time() + 5
+while not os.path.exists(work + '/after') and time.time() < end:
+    time.sleep(0.1)
+time.sleep(0.1)
+check('a job outlives the terminal', ok and os.path.exists(work + '/after') and open(work + '/after').read() == 'went on\n')
 shutil.rmtree(work, ignore_errors=True)
 print('tty: %d failed%s' % (len(fails), (' (' + ', '.join(fails) + ')') if fails else ''))
 sys.exit(1 if fails else 0)

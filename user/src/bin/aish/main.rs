@@ -18,6 +18,14 @@
 //   対話するときは行の編集と履歴 (edit.rs)、alias
 //   読むファイル: ログインのとき /etc/profile, ~/.profile。対話するとき aish は /etc/aishrc, ~/.aishrc、
 //   sh は $ENV
+
+// std のものは、書けないと panic する (release では abort)。閉じた端末のうしろに残ったものが、エラーを 1 つ出しただけで
+// 消えないように、書けなくても続ける
+macro_rules! eprint { ($($a:tt)*) => { { use std::io::Write as _; let _ = write!(std::io::stderr(), $($a)*); } } }
+macro_rules! eprintln { ($($a:tt)*) => { { use std::io::Write as _; let _ = writeln!(std::io::stderr(), $($a)*); } } }
+macro_rules! print { ($($a:tt)*) => { { crate::put(&format!($($a)*)); } } }
+macro_rules! println { () => { print!("\n") }; ($($a:tt)*) => { print!("{}\n", format_args!($($a)*)) } }
+
 mod edit;
 mod expand;
 mod glob;
@@ -45,6 +53,7 @@ fn shell_name() -> &'static str {
 }
 use std::ffi::CString;
 use std::io::{self, Write};
+use std::os::fd::FromRawFd;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -148,6 +157,13 @@ const BUILTINS: &[&str] = &[
 fn is_builtin(args: &[String]) -> bool {
     BUILTINS.contains(&args[0].as_str())
         || (args[0] == "kill" && args.iter().any(|a| a.starts_with('%')))
+}
+
+/// 標準出力へ、ためずに書く (ためると、書けなかったものが、あとで別のところへ出る)
+fn put(s: &str) -> bool {
+    io::stdout().flush().ok();
+    let out = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
+    (&*out).write_all(s.as_bytes()).is_ok()
 }
 
 fn flush() {
@@ -2109,8 +2125,7 @@ impl Shell {
                         }
                     }
                     None => {
-                        let mut so = io::stdout().lock();
-                        if so.write_all(out.as_bytes()).and_then(|_| so.flush()).is_err() {
+                        if !put(&out) {
                             return 1;
                         }
                     }
@@ -2813,11 +2828,7 @@ fn echo(a: &[String]) -> i32 {
     if newline {
         out.push('\n');
     }
-    let mut so = io::stdout().lock();
-    if so.write_all(out.as_bytes()).and_then(|_| so.flush()).is_err() {
-        return 1;
-    }
-    0
+    !put(&out) as i32
 }
 
 // ---- test / [ ----
