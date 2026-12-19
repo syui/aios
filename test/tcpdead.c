@@ -1,4 +1,5 @@
 // 答えない相手と、RST を返す相手への TCP (test/tcpdead.py が外の相手をする)。場合ごとの子がいっしょに動き、1 行ずつ出す
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
