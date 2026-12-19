@@ -105,7 +105,10 @@ make_one() (
     *" any "* | *" $CARCH "*) ;;
     *) echo "mkpkg: $pkgname is for ${arch[*]}, not $CARCH" >&2; exit 1 ;;
   esac
+  # 作る場所は CPU ごとに (aarch64 はいままでどおり build/makepkg/NAME、ほかは build/makepkg/CARCH/NAME)。
+  # 同じ場所だと、前に別の CPU で作ったものが残る (vim の configure は config.cache の CC がちがうと止まる)
   work=$root/build/makepkg/$pkgname
+  [ "$CARCH" = aarch64 ] || work=$root/build/makepkg/$CARCH/$pkgname
   srcdir=$work/src
   pkgdir=$work/pkg
   export startdir srcdir pkgdir
