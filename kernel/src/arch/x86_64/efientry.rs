@@ -78,11 +78,9 @@ rt_call:
 "#
 );
 
-/// ブートローダーの initrd を読むか: CPU のマイクロコードに (microcode.rs)
+/// ブートローダーの initrd を読むか: CPU のマイクロコードに (microcode.rs)。残すところを返し、残した物理の番地を kept で聞く
 pub const INITRD: bool = true;
-pub fn initrd(b: &[u8]) {
-    super::microcode::from_initrd(b);
-}
+pub use super::microcode::{from_initrd as initrd, keep as kept};
 
 /// カーネルを置くところ: 4 GiB より下の空き (EfiConventionalMemory) の、2 MiB にそろえたいちばん低いところ。下の 1 MiB は
 /// よける。読み込まれたところは 4 KiB にしかそろっていないので、いつも写す

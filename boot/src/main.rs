@@ -17,7 +17,7 @@
 // カーネルは LoadImage でメモリから読み込み、options を LoadOptions (UTF-16) に入れて StartImage する。
 // aios のカーネルはここからコマンドラインを受けとる (kernel/src/efi.rs)。Linux の EFI スタブも同じ。
 // initrd はつないで、Linux の EFI スタブのきまり (LINUX_EFI_INITRD_MEDIA_GUID の EFI_LOAD_FILE2_PROTOCOL) でわたす。aios の
-// カーネルは、x86_64 の CPU のマイクロコード (Arch の amd-ucode.img) だけに使う
+// カーネルは、x86_64 の CPU のマイクロコード (Arch の amd-ucode.img と intel-ucode.img) だけに使う
 #![no_std]
 #![no_main]
 

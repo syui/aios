@@ -4,8 +4,8 @@
 #     cd user && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu --bin aish
 #   pvh   QEMU の -kernel に ELF をわたす (32 ビットの入口)。CPU は rdrand と rdseed なしで、乱数が時計のゆらぎからできるかも
 #   uefi  ESP に aiboot (BOOTX64.EFI) と /Image を置いて、EDK2 から (mtools が要る。ファームウェアは AIOS_EFI_CODE か下の CODES)。
-#         initrd には、AMD のどの CPU にも当たる、にせのマイクロコード (本物の CPU は署名のないものをことわるし、KVM は書きこみを
-#         すてる)。CPU は、TCG なら Zen 3 のふり、どちらもハイパーバイザーの印なし
+#         initrd には、AMD と Intel のどの CPU にも当たる、にせのマイクロコード (本物の CPU は署名のないものをことわるし、KVM は
+#         書きこみをすてる)。CPU は、TCG なら Zen 3 のふり、どちらもハイパーバイザーの印なし (Intel は AIOS_CPU=SandyBridge,-hypervisor)
 #         画面 (QEMU の VGA) にもシリアルと同じ字が出るか (kernel/src/fbcon.rs) も、画面を撮って font.txt で読みもどして見る。
 #         SH のとなりに modprobe (user/) があれば、USB のキーボードで打った字がコンソールに届くか (kernel/src/kbd.rs) も
 #   どちらも書かなければ両方。カーネルと aiboot はここでビルドし (build/x86-boot/)、起きたらシェルに打って答えを見る。
@@ -70,13 +70,24 @@ def image(elf, to):
 
 
 def microcode(to):
-    """にせの amd-ucode.img: cpio の中の AuthenticAMD.bin に、family 0x17、0x19、0x1a のどの model と stepping の版も 1 つずつ"""
+    """にせの amd-ucode.img と intel-ucode.img: cpio の中の AuthenticAMD.bin に、family 0x17、0x19、0x1a のどの model と stepping の版も
+    1 つずつ。GenuineIntel.bin に、当たる CPU のないものと、うしろの表で family 6 のどれにも当たるもの"""
     d = b"DMA\0" + struct.pack("<II", 0, 16) + bytes(16)
     for i in range(3 << 12):
         rev = (8, 10, 11)[i >> 12] << 24 | (i >> 8 & 15) << 20 | (i >> 4 & 15) << 12 | (i & 15) << 8 | 0xfe
         d += struct.pack("<II", 1, 64) + struct.pack("<II", 0x20261216, rev) + bytes(56)
+    neg = lambda b: -sum(struct.unpack("<%dI" % (len(b) // 4), b)) & 0xffffffff
+
+    def intel(rev, sigs):
+        head = lambda cks: struct.pack("<9I12x", 1, rev, 0x12162026, 0, cks, 1, 0x80, 2000, 2048 + (20 + 12 * len(sigs) if sigs else 0))
+        cks = neg(head(0) + b"\x5a" * 2000)
+        # 表の 1 つずつの合計は、頭のものと入れかえても合うように
+        t = b"".join(struct.pack("<3I", s, 0xff, 0x80 + cks - s - 0xff & 0xffffffff) for s in sigs)
+        return head(cks) + b"\x5a" * 2000 + (struct.pack("<2I12x", len(sigs), neg(struct.pack("<I", len(sigs)) + t)) + t if sigs else b"")
+
+    i = intel(0x7f000001, []) + intel(0x7e0000fe, [(m >> 4) << 16 | 6 << 8 | (m & 15) << 4 | s for m in range(256) for s in range(16)]) + intel(0x7f000002, [])
     f = b""
-    for name, data in (("kernel", b""), ("kernel/x86/microcode/AuthenticAMD.bin", d), ("TRAILER!!!", b"")):
+    for name, data in (("kernel", b""), ("kernel/x86/microcode/AuthenticAMD.bin", d), ("kernel/x86/microcode/GenuineIntel.bin", i), ("TRAILER!!!", b"")):
         n = name.encode() + b"\0"
         f += b"070701" + b"".join(b"%08x" % v for v in (0, 0o100644, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(n), 0)) + n
         f += bytes(-len(f) % 4) + data
@@ -223,10 +234,8 @@ def check(name, args):
                 until(b"\nloaded\n", 10, 0)
                 bad += keyboard(mon, until, lambda: len(buf))
         if name == "uefi":
-            # Intel には、渡すものがない
             line = re.search(r"^microcode: .*$", buf.decode(errors="replace"), re.M)
-            vuln = re.search(r"^cpu: spectre_v2: .*$", buf.decode(errors="replace"), re.M)
-            ok = bool(line) and (not vuln or re.search(r"0x[0-9a-f]+fe\b", line.group()) is not None)
+            ok = bool(line) and re.search(r"0x[0-9a-f]+fe\b", line.group()) is not None
             print("%s %s: %s" % ("ok" if ok else "FAIL", name, line.group() if line else "no microcode line"))
             bad += not ok
         line = re.search(r"^rand: .*$", buf.decode(errors="replace"), re.M)

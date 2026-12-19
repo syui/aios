@@ -100,7 +100,10 @@ efi_rt_call:
 
 /// ブートローダーの initrd は読まない
 pub const INITRD: bool = false;
-pub fn initrd(_: &[u8]) {}
+pub fn initrd(_: &[u8]) -> Option<&[u8]> {
+    None
+}
+pub fn kept(_pa: usize, _len: usize) {}
 
 /// カーネルを置くところ: RAM の先頭 + 0x80000 (RAM の先頭は、いちばん低い RAM の 1 GiB の頭)
 pub fn place(_base: usize, ram: usize, _size: usize, _n: usize, _desc: impl Fn(usize) -> (u32, u64, u64)) -> Option<usize> {

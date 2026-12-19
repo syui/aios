@@ -537,12 +537,12 @@ fn kernel(action: &str, path: &str) -> Result<String, String> {
     }
 }
 
-/// entry の options の行 (root= など)
+/// entry の options の行 (root= など) と initrd の行 (CPU のマイクロコード)
 fn options(entry: &str) -> String {
     std::fs::read_to_string(format!("{}/{}", ENTRIES, entry))
         .unwrap_or_default()
         .lines()
-        .filter(|l| l.split_whitespace().next() == Some("options"))
+        .filter(|l| matches!(l.split_whitespace().next(), Some("options" | "initrd")))
         .map(|l| format!("{}\n", l))
         .collect()
 }

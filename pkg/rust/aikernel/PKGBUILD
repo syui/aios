@@ -17,7 +17,7 @@ makedepends=('rustup' 'llvm')
 if [ "$CARCH" = x86_64 ]; then
   # NVIDIA のドライバのカーネル側 (RM) が中にある。nvidia パッケージ (ライブラリとファームウェア) と同じ版で
   provides=('nvidia-rm=620.85.02')
-  optdepends+=('nvidia: NVIDIA の GPU を使うとき (RTX 20 番台から)' 'amd-ucode: AMD の CPU のマイクロコード (entry に initrd /amd-ucode.img)')
+  optdepends+=('nvidia: NVIDIA の GPU を使うとき (RTX 20 番台から)' 'amd-ucode: AMD の CPU のマイクロコード (entry に initrd /amd-ucode.img)' 'intel-ucode: Intel の CPU のマイクロコード (entry に initrd /intel-ucode.img)')
 fi
 backup=(boot/loader/entries/aios.conf)
 install=aikernel.install

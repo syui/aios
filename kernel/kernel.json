@@ -88,7 +88,7 @@
   {"name": "x86-sigframe", "type": "core", "src": "src/arch/x86_64/sigframe.rs", "what": "シグナルのハンドラのための rt_sigframe を組む・戻す (x86_64: ucontext、siginfo、XSAVE の形の FP のレジスタ)"},
   {"name": "x86-cpufeat", "type": "core", "src": "src/arch/x86_64/cpufeat.rs", "what": "CPU の機能の印 (x86_64): AT_HWCAP、AT_HWCAP2、/proc/cpuinfo"},
   {"name": "x86-cpuvuln", "type": "core", "src": "src/arch/x86_64/cpuvuln.rs", "what": "CPU のぜい弱性 (x86_64。AMD の Zen から): retpoline と return thunk (Zen 3 と 4 の Safe RET)、VERW、IBPB、STIBP、SSBD のどれが要るかを決めて、起動のときに命令を書きかえる。prctl の PR_SPEC_* と /sys/devices/system/cpu/vulnerabilities/*。ほかの会社の CPU は、調べていないと書く"},
-  {"name": "x86-microcode", "type": "core", "src": "src/arch/x86_64/microcode.rs", "what": "CPU のマイクロコード (AMD の Zen から): UEFI のブートローダーの initrd の AuthenticAMD.bin から、この CPU のものを選んで、どの CPU にも書きこむ"},
+  {"name": "x86-microcode", "type": "core", "src": "src/arch/x86_64/microcode.rs", "what": "CPU のマイクロコード (AMD の Zen からと Intel): UEFI のブートローダーの initrd の AuthenticAMD.bin か GenuineIntel.bin から、この CPU のものを選んで、どの CPU にも書きこむ"},
   {"name": "x86-hwdebug", "type": "core", "src": "src/arch/x86_64/hwdebug.rs", "what": "1 命令ずつ進める (RFLAGS の TF と #DB。x86_64)。ハードウェアのブレークポイントはまだ 0 こ"},
   {"name": "x86-vdso", "type": "core", "src": "src/arch/x86_64/vdso.rs", "what": "vDSO (x86_64)。まだなく、auxv にも書かない"},
   {"name": "x86-smpboot", "type": "core", "src": "src/arch/x86_64/smpboot.rs", "what": "2 つめからの CPU を起こすところ (x86_64): INIT と SIPI で、低いページに置いたコードから。ほかの CPU の TLB を割り込みで消すところも"},

@@ -37,6 +37,7 @@ const BS_LOCATE_HANDLE_BUFFER: usize = 0x138;
 const BS_LOCATE_PROTOCOL: usize = 0x140;
 const ALLOCATE_ADDRESS: usize = 2;
 const LOADER_DATA: usize = 2;
+const ACPI_RECLAIM: usize = 9;
 
 /// DTB の設定テーブルの GUID (b1b621d5-f19c-41a5-830b-d9152c69aae0)
 /// EFI_LOADED_IMAGE_PROTOCOL (5b1b31a1-9562-11d2-8e3f-00a0c969723b) と、その中の LoadOptionsSize / LoadOptions
@@ -95,7 +96,7 @@ const LOAD_FILE2_GUID: [u8; 16] = [0xc1, 0xc0, 0x06, 0x40, 0xb3, 0xfc, 0x3e, 0x4
 /// initrd をくれる装置のパス (Linux の LINUX_EFI_INITRD_MEDIA_GUID、5568e427-68fc-4f3d-ac74-ca555231cc68) と、その終わり
 const INITRD_PATH: [u8; 24] = [4, 3, 20, 0, 0x27, 0xe4, 0x68, 0x55, 0xfc, 0x68, 0x3d, 0x4f, 0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68, 0x7f, 0xff, 4, 0];
 
-/// ブートローダーの initrd を読んで、arch にわたす (Linux の efi_load_initrd_dev_path)。読むあいだだけのもの
+/// ブートローダーの initrd を読んで、arch にわたす (Linux の efi_load_initrd_dev_path)。arch が選んだところだけを残す
 unsafe fn read_initrd(bs: usize) {
     unsafe {
         let (mut path, mut handle, mut lf, mut size, mut buf) = (INITRD_PATH.as_ptr() as usize, 0usize, 0usize, 0usize, 0usize);
@@ -115,8 +116,14 @@ unsafe fn read_initrd(bs: usize) {
         if size == 0 || pool(LOADER_DATA, size, &mut buf as *mut usize as usize) != EFI_SUCCESS {
             return;
         }
-        if load(lf, path, 0, &mut size as *mut usize as usize, buf) == EFI_SUCCESS {
-            efientry::initrd(core::slice::from_raw_parts(buf as *const u8, size));
+        if load(lf, path, 0, &mut size as *mut usize as usize, buf) == EFI_SUCCESS && let Some(part) = efientry::initrd(core::slice::from_raw_parts(buf as *const u8, size)) {
+            // カーネルがつぶさない種類 (save_memory の穴になる) のページに、4 GiB より下で (AllocateMaxAddress)
+            let alloc: Fn4 = core::mem::transmute(rd64(bs + BS_ALLOCATE_PAGES));
+            let mut at = 0xffff_ffffusize;
+            if alloc(1, ACPI_RECLAIM, part.len().div_ceil(4096), &mut at as *mut usize as usize) == EFI_SUCCESS {
+                core::ptr::copy_nonoverlapping(part.as_ptr(), at as *mut u8, part.len());
+                efientry::kept(at, part.len());
+            }
         }
         let free: extern "efiapi" fn(usize) -> Status = core::mem::transmute(rd64(bs + BS_FREE_POOL));
         free(buf);
