@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""usage: bin/mkusb.py [-k KEY.pub] [-p "PACKAGE ..."] [-w] DISK
-       bin/mkusb.py [-k KEY.pub] [-p "PACKAGE ..."] [-w] -s SIZE FILE
+"""usage: bin/mkusb.py [-k KEY.pub] [-p "PACKAGE ..."] [-m "MODULE ..."] [-o "OPTION ..."] [-w] DISK
+       bin/mkusb.py [-k KEY.pub] [-p "PACKAGE ..."] [-m "MODULE ..."] [-o "OPTION ..."] [-w] -s SIZE FILE
        bin/mkusb.py -l
 
 x86_64 の aios を、空の USB メモリ (DISK) か、新しいファイル (FILE。SIZE は 8G など) に入れる。
 
-書くのは、空の USB メモリ (3〜65 GB) だけ。中のディスク、外付けの SSD と HDD、何か入っている USB メモリには書かない。
+書くのは、空の USB メモリ (2〜65 GB。既定の組は 4 GB から) だけ。中のディスク、外付けの SSD と HDD、何か入っている USB メモリには書かない。
 
   -l          ディスクの一覧: 書けるものと、書かないもの (そのわけ)
   -k KEY.pub  ssh で入る公開鍵 (ssh-mldsa44-ed25519)。付けると sshd が起動のたびに動く (ユーザーは ai)
   -p "..."    入れるパッケージ (依存も入る。既定: %s)
+  -m "..."    起動のときに起こすモジュール (asix: USB の LAN の AX88772、ahci: SATA のディスク)
+  -o "..."    カーネルの引数に足すもの (efi=noruntime: 古い EFI の PC)
   -w          Windows も入っている PC で使う (PC の時計がローカル時刻)
 
 時刻帯は、これを動かしたコンピュータと同じになる。
@@ -39,7 +41,7 @@ MAC = sys.platform == "darwin"
 SECTOR, MIB = 512, 1 << 20
 ESP_AT, ESP_SIZE = MIB, 512 * MIB
 ESP, ROOT = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709"
-MIN_DISK, MAX_DISK, MAX_USED = 3 << 30, 65 * 10**9, 64 * MIB
+MIN_DISK, MAX_DISK, MAX_USED = 1800 * MIB, 65 * 10**9, 64 * MIB
 JUNK = {".Spotlight-V100", ".fseventsd", ".Trashes", ".TemporaryItems", ".DS_Store", ".metadata_never_index", "System Volume Information"}
 EMPTY = ("空の USB メモリにだけ書きます。中身が要らないものなら、先に自分で消してください: ディスクユーティリティで、その USB メモリを exFAT に「消去」"
          if MAC else "空の USB メモリにだけ書きます。中身が要らないものなら、先に自分で消してください: sudo wipefs -a で、区画とディスクの両方")
@@ -132,7 +134,7 @@ def not_a_stick(usb, removable, writable, size):
     if size > MAX_DISK:
         return "%d GB より大きい" % (MAX_DISK // 10**9)
     if size < MIN_DISK:
-        return "小さすぎる (%d GB から)" % (MIN_DISK >> 30)
+        return "小さすぎる (%.1f GB から)" % (MIN_DISK / 1e9)
     return None
 
 
@@ -190,7 +192,7 @@ def enable(name):
         os.symlink(unit, TOP + "/rootfs/etc/systemd/system/multi-user.target.wants/%s.service" % name)
 
 
-def make_root(img, size, key, local):
+def make_root(img, size, key, local, modules):
     root, own = TOP + "/rootfs", modes()
     if os.path.exists("/etc/localtime"):
         shutil.copyfile("/etc/localtime", root + "/etc/localtime")
@@ -199,6 +201,10 @@ def make_root(img, size, key, local):
         with open(root + "/etc/adjtime", "w") as f:
             f.write("0.0 0 0.0\n0\nLOCAL\n")
         own["etc/adjtime"] = (0o644, 0, 0)
+    if modules:
+        with open(root + "/etc/modules-load.d/mkusb.conf", "w") as f:
+            f.write("\n".join(modules) + "\n")
+        own["etc/modules-load.d/mkusb.conf"] = (0o644, 0, 0)
     for s in SERVICES:
         enable(s)
     if key:
@@ -233,12 +239,12 @@ def make_root(img, size, key, local):
     return esp
 
 
-def make_esp(img, tree, partuuid):
+def make_esp(img, tree, partuuid, options):
     entry = tree + "/loader/entries/aios.conf"
     with open(entry, encoding="utf-8") as f:
         text = "".join(l for l in f if not l.startswith("#"))
     with open(entry, "w", encoding="utf-8") as f:
-        f.write(text + "options root=PARTUUID=%s\n" % partuuid)
+        f.write(text + "options %s\n" % " ".join(["root=PARTUUID=" + partuuid, *options]))
     if not os.path.exists(tree + "/EFI/BOOT/BOOTX64.EFI"):
         die("no EFI/BOOT/BOOTX64.EFI (aiboot)")
     with open(img, "wb") as f:
@@ -334,7 +340,7 @@ def main():
         o = a.pop(0)
         if o in ("-l", "-w"):
             opt[o] = True
-        elif o in ("-k", "-p", "-s") and a:
+        elif o in ("-k", "-p", "-s", "-m", "-o") and a:
             opt[o] = a.pop(0)
         else:
             sys.exit(__doc__ % PACKAGES)
@@ -364,7 +370,7 @@ def main():
         print("%s\n空なのを確かめました。書く前に、もう一度聞きます。" % show(stick))
     size = size // MIB * MIB if "-s" in opt else size // SECTOR * SECTOR
     if size < MIN_DISK:
-        die("%s is too small (%d GB or more)" % (disk, MIN_DISK >> 30))
+        die("%s is too small (%.1f GB or more)" % (disk, MIN_DISK / 1e9))
     env = dict(os.environ, CARCH="x86_64")
     subprocess.run(["sh", TOP + "/bin/mkrootfs.sh", "-r", *opt.get("-p", PACKAGES).split()], check=True, env=env)
     work = tempfile.mkdtemp(prefix="mkusb-", dir=os.environ.get("TMPDIR"))
@@ -372,7 +378,7 @@ def main():
         at = ESP_AT + ESP_SIZE
         length = (size - 33 * SECTOR - at) // MIB * MIB
         ids = [str(uuid.uuid4()) for _ in range(2)]
-        make_esp(work + "/esp.img", make_root(work + "/root.img", length, key, "-w" in opt), ids[1])
+        make_esp(work + "/esp.img", make_root(work + "/root.img", length, key, "-w" in opt, opt.get("-m", "").split()), ids[1], opt.get("-o", "").split())
         first, last = gpt(size, [(ESP, ids[0], ESP_AT, ESP_SIZE, "ESP"), (ROOT, ids[1], at, length, "aios")])
         for name, data in (("first", first), ("last", last)):
             with open(os.path.join(work, name), "wb") as f:
