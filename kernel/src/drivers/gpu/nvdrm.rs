@@ -1192,7 +1192,7 @@ impl kms::Driver for Nv {
         let c = &mut k.conns[conn];
         c.enc = enc.unwrap_or(c.enc);
         c.connected = enc.is_some();
-        c.modes = edid::settle(modes, k.size.1, |_| true);
+        c.modes = edid::settle(modes, k.size.1.0, |_| true);
         c.mm = edid::size_mm(&edid);
     }
 
