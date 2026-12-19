@@ -264,7 +264,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   じかにさした FS と LS の装置は、companion のコントローラ (UHCI、OHCI) の受け持ちなので、まだ使えない (シリアルに「needs a UHCI or
   OHCI driver」)。その companion は、ファームウェアが動かしたままでも aios のメモリをさわらないように、起動のとき bus master を切る
   (pci.rs)。BAR は 1 KiB のもの (Intel の PCH) もある。割り込みは INTx。装置の読み書きできる番地は 32 ビットなので、4 GiB より上のページは下のページに写して運ぶ。
-  ストレージは QEMU で 15 MB/s (QEMU の EHCI は 1 ms ごとに進む)。本物の機械ではまだ動かしていない。まだ: isochronous、フレームを
+  ストレージは QEMU で 15 MB/s (QEMU の EHCI は 1 ms ごとに進む)。本物の Intel の PCH でも、ハブの下の HID とストレージ (root) と LAN が動く。まだ: isochronous、フレームを
   またぐ split (FSTN)、multi-TT、/sys の companion と uframe_periodic_max、GET_CAPABILITIES の BULK_CONTINUATION (短い転送で次を
   止めないので、言わない)
 - プログラムが作る入力の装置 /dev/uhid (kernel/src/uhid.rs、Linux の drivers/hid/uhid.c。10:239 で 0600): CREATE2 で
@@ -285,7 +285,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   `rd.modules_load=ahci` (systemd の引数と同じ名前) があるときだけ: SATA のディスクから起きるには
   `rd.modules_load=ahci root=PARTUUID=...`。まだ: NCQ、光学ドライブ、ポートマルチプライヤ、抜き差し、リンクの省電力、512 バイトで
   ないセクタ、/sys の ata_port と ata_link と ata_device、em_*、link_power_management_*。たしかめは test/x86-ahci.py (起こすまで
-  触らず、起こしても読むだけ、SATA の root、2 つのディスクにいっしょに、捨てる、MSI と INTx、読めないセクタ)
+  触らず、起こしても読むだけ、SATA の root、2 つのディスクにいっしょに、捨てる、MSI と INTx、読めないセクタ)。本物 (Intel の 6 シリーズの PCH と、NCQ のない SSD) では、
+  SATA の root で起きて、Linux の書いた 16 GiB が同じに読め、4 GiB と 5000 個のファイルが再起動のあとも同じ
 - USB のストレージ (kernel/src/drivers/usb/usbstor.rs、Linux の drivers/usb/storage と drivers/scsi/sd.c): モジュール usb_storage
   (`sudo modprobe usb-storage`)。class 8、subclass 6、protocol 0x50 (SCSI と Bulk-Only) の口をつかみ、CBW、中身、CSW で
   SCSI のコマンドを送る (INQUIRY、TEST UNIT READY、READ CAPACITY、MODE SENSE、READ(10) と WRITE(10) を 1 回に 240
@@ -395,8 +396,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   つないだ口でも待つ。DHCP と IPv6 の番地はリンクが上がってから。PHY は
   1 秒ごとに (Linux の phylib と同じ) 読み、切れたらリセットしてはじめから決めなおす。QEMU (線の
   速さにはしばられない) での受けは EHCI で 30 MB/s、xHCI で 15 MB/s、送りは xHCI で 14 MB/s、EHCI で 2 MB/s (QEMU の EHCI は 1 ms
-  ごとに進み、aios の TCP はその 1 回に 1 つか 2 つずつ出すので)。本物ではまだ動かして
-  いない。まだ: 外の PHY を使うもの、AX88172 と AX88178、眠ること、ethtool、口を 2 つ。test/x86-usb-net.py (QEMU にはない装置なので
+  ごとに進み、aios の TCP はその 1 回に 1 つか 2 つずつ出すので)。本物 (AX88772A、
+  EHCI) では、ssh で送り 10.9 MB/s、受け 11.6 MB/s (100 Mbps の線いっぱい)。まだ: 外の PHY を使うもの、AX88172 と AX88178、眠ること、ethtool、口を 2 つ。test/x86-usb-net.py (QEMU にはない装置なので
   test/qemu-asix.patch を)
 - PC の LAN (kernel/src/drivers/net/r8169.rs): virtio-net がなければ、PCI の Realtek 8168 のうち RTL8168h / 8111h (XID 541 と 6c0) が
   eth0 になる (net.rs の口は `Nic`。/sys は devices/pci0000:00/…/net/eth0 で driver は r8169)。起こしかたは Linux の
