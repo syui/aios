@@ -18,12 +18,13 @@ pub const ARCHES: [&str; 2] = ["aarch64", "x86_64"];
 pub const FILE: &str = "build/aish-pkg/info.json";
 
 /// 知らせの種類 (この順に出す)。norecord は数だけ (記録を書く前に作ったものは、作りなおせば記録がつく)
-const NOTES: [(&str, &str); 7] = [
+const NOTES: [(&str, &str); 8] = [
     ("old", "built from an older PKGBUILD"),
     ("changed", "a local source (patch) changed since built"),
     ("dirty", "built from uncommitted changes"),
     ("missing", "not built"),
     ("unpushed", "not in ai/repo as built"),
+    ("behind", "ai/repo has a newer one (built elsewhere)"),
     ("rebuild", "an embedded library is newer"),
     ("norecord", "built before mkpkg.sh wrote the record"),
 ];
@@ -405,8 +406,11 @@ fn one(cx: &Ctx, name: &str, path: &Path, blob: &str) -> Value {
         match (&sent, published) {
             (Some(v), _) => {
                 e["published"] = json!(v);
-                if v != ver {
-                    note(a, "unpushed", format!("{}: built {}, ai/repo has {}", a, ver, v));
+                // ai/repo のほうが新しければ、ほかで作って送ったもの (手元のものが古い)
+                match crate::up::vercmp(v, ver) {
+                    std::cmp::Ordering::Greater => note(a, "behind", format!("{}: built {} here, ai/repo has {}", a, ver, v)),
+                    std::cmp::Ordering::Less => note(a, "unpushed", format!("{}: built {}, ai/repo has {}", a, ver, v)),
+                    std::cmp::Ordering::Equal => {}
                 }
             }
             (None, Some(_)) => note(a, "unpushed", format!("{}: {} is not in ai/repo", a, ver)),
@@ -491,6 +495,11 @@ fn by_kind(pkgs: &[Value]) -> BTreeMap<&'static str, Vec<String>> {
         }
     }
     m
+}
+
+/// CPU ごとの、記録のないパッケージの数
+fn norecord(pkgs: &[Value], arch: &str) -> usize {
+    pkgs.iter().filter(|p| p["notes"].as_array().into_iter().flatten().any(|n| n["kind"] == "norecord" && n["arch"] == arch)).count()
 }
 
 /// 1 つのパッケージをくわしく (人と AI が読む文)
@@ -597,7 +606,8 @@ pub fn summary(pkgs: &[Value], file: &Path, all: bool) -> String {
     for (k, what) in NOTES {
         let Some(v) = m.get(k) else { continue };
         if k == "norecord" {
-            t.push_str(&format!("{}: {} (they get one when rebuilt)\n", what, v.len()));
+            let per: Vec<String> = ARCHES.iter().map(|a| (a, norecord(pkgs, a))).filter(|(_, n)| *n > 0).map(|(a, n)| format!("{} {}", a, n)).collect();
+            t.push_str(&format!("{}: {} (they get one when rebuilt)\n", what, per.join(", ")));
         } else {
             t.push_str(&format!("{} ({}): {}\n", what, k, v.join(" ")));
         }
@@ -621,7 +631,7 @@ pub fn answer(root: &Path, names: &[String], all: bool) -> Value {
     };
     let rel = file.strip_prefix(root).unwrap_or(&file).to_path_buf();
     let m = by_kind(&pkgs);
-    let notes: serde_json::Map<String, Value> = m.iter().map(|(k, v)| (k.to_string(), if *k == "norecord" { json!(v.len()) } else { json!(v) })).collect();
+    let notes: serde_json::Map<String, Value> = m.iter().map(|(k, v)| (k.to_string(), if *k == "norecord" { json!(ARCHES.iter().map(|a| (a.to_string(), json!(norecord(&pkgs, a)))).collect::<serde_json::Map<_, _>>()) } else { json!(v) })).collect();
     json!({ "text": summary(&pkgs, &rel, all), "file": rel.display().to_string(), "count": pkgs.len(), "notes": notes })
 }
 

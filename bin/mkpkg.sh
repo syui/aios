@@ -63,14 +63,15 @@ no_paths() {
 
 # 作った記録 (.PKGINFO の xdata。pacman の key=value の書き足し。aish-pkg info が読む):
 #   aios=COMMIT      作ったときの aios の commit。パッケージのディレクトリか、作るのに使う pkg/*/*.sh と mkpkg.sh を
-#                    書きかえたまま (commit 前) なら COMMIT+dirty
+#                    書きかえたまま (commit 前) なら COMMIT+dirty。PKGBUILD はのぞく (中身は次の blob で決まる。pkg_rebuild や
+#                    pkg_update は PKGBUILD を書きかえてから作り、あとで commit するので、みな dirty になってしまう)
 #   pkgbuild=BLOB    PKGBUILD の git の blob (git log --find-object=BLOB で、それを入れた commit がわかる。dirty でも)
 #   built=WHERE      local か、GitHub Actions の run の URL
 #   source=SRC sha256=HEX / source=git+URL#FRAG commit=HEX   使った source (patch など横のファイルも) の中身
 made_by() {
   local c
   if c=$(git -C "$root" rev-parse HEAD 2>/dev/null); then
-    [ -n "$(git -C "$root" status --porcelain -- "$startdir" "$root"/pkg/*/*.sh "$root/bin/mkpkg.sh" 2>/dev/null)" ] && c=$c+dirty
+    [ -n "$(git -C "$root" status --porcelain -- "$startdir" ":(exclude)$startdir/PKGBUILD" "$root"/pkg/*/*.sh "$root/bin/mkpkg.sh" 2>/dev/null)" ] && c=$c+dirty
     xdata+=("aios=$c")
     c=$(git -C "$root" hash-object "$startdir/PKGBUILD" 2>/dev/null) && xdata+=("pkgbuild=$c")
   fi
@@ -105,7 +106,10 @@ make_one() (
     *" any "* | *" $CARCH "*) ;;
     *) echo "mkpkg: $pkgname is for ${arch[*]}, not $CARCH" >&2; exit 1 ;;
   esac
+  # 作る場所は CPU ごとに (aarch64 はいままでどおり build/makepkg/NAME、ほかは build/makepkg/CARCH/NAME)。
+  # 同じ場所だと、前に別の CPU で作ったものが残る (vim の configure は config.cache の CC がちがうと止まる)
   work=$root/build/makepkg/$pkgname
+  [ "$CARCH" = aarch64 ] || work=$root/build/makepkg/$CARCH/$pkgname
   srcdir=$work/src
   pkgdir=$work/pkg
   export startdir srcdir pkgdir

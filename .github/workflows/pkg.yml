@@ -216,6 +216,7 @@ jobs:
           sudo dmesg | tail -20 || true
           coredumpctl info --no-pager 2>/dev/null | head -80 || true
           b=build/makepkg/$NAME/src/build
+          [ "$CARCH" = aarch64 ] || b=build/makepkg/$CARCH/$NAME/src/build
           if [ -f "$b/build.ninja" ]; then
             ninja -C "$b" -j1 -v 2>&1 | head -40
           fi
