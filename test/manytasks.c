@@ -20,6 +20,9 @@
 #include <time.h>
 #include <unistd.h>
 
+// スレッドのユーザーのスタック。aarch64 の glibc は、これより小さいと EINVAL で、既定の 8 MiB のままになる
+#define STACK (128 << 10)
+
 static int bad;
 static atomic_int up, wrong;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -64,7 +67,7 @@ static void threads(int n, const char *name) {
     tids = calloc(n, sizeof *tids);
     pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 65536);
+    pthread_attr_setstacksize(&at, STACK);
     go = 0, up = 0, wrong = 0;
     double t0 = now();
     int made = 0, err = 0;
@@ -144,7 +147,7 @@ static void churn(void) {
     static pthread_t t[N];
     pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 65536);
+    pthread_attr_setstacksize(&at, STACK);
     wrong = 0;
     int fail = 0;
     for (int r = 0; r < R; r++) {
