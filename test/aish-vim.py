@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # aish-vim のテスト: python3 test/aish-vim.py PLUGINS (vim は PATH の、+socketserver のもの。なければとばす)
 #   端末 (pty) の中の vim を、プラグインの JSON だけで使う: 見る、置きかえる、打って見せる、ex、キー、しくじり、
-#   動かして結果とエラーを見る、外で変わったファイル
+#   動かして結果とエラーを見る、外で変わったファイル、保存したあとの確かめ (cargo と cc は台本)
 import json, os, pty, shutil, subprocess, sys, tempfile, threading, time
 
 plug = os.path.join(sys.argv[1], 'aish-vim')
@@ -9,7 +9,7 @@ if not shutil.which('vim') or '+socketserver' not in subprocess.run(['vim', '--v
     print('aish-vim: skipped (no vim with +socketserver)')
     sys.exit(0)
 work = tempfile.mkdtemp(dir='/tmp')
-env = dict(os.environ, HOME=work, XDG_RUNTIME_DIR=work, TERM='xterm', LC_ALL='C.UTF-8')
+env = dict(os.environ, HOME=work, XDG_RUNTIME_DIR=work, TERM='xterm', LC_ALL='C.UTF-8', PATH=work + '/bin:' + os.environ['PATH'])
 fails, count = [], 0
 drawn = [0]
 
@@ -67,8 +67,41 @@ def put(name, text):
 put.t = time.time()
 
 
+# にせの cargo: ワークスペースの根を言って、$work/diag の行 (rustc の JSON) をそのまま出し、$work/log に何で呼ばれたか
+os.mkdir(work + '/bin')
+for name, text in {
+    'cargo': '''#!/bin/sh
+case $1 in
+locate-project) echo "$HOME/ws/Cargo.toml"; exit ;;
+esac
+echo "$(pwd) $*" >> "$HOME/log"
+sleep "$(cat "$HOME/slow" 2>/dev/null || echo 0)"
+cat "$HOME/diag"
+[ ! -s "$HOME/broken" ] || { cat "$HOME/broken" >&2; exit 101; }
+! grep -q '"level":"error"' "$HOME/diag" || { echo "error: could not compile" >&2; exit 101; }
+''',
+    'cc': '''#!/bin/sh
+echo "$(pwd) $*" >> "$HOME/log"
+for f; do :; done
+grep -n 'bad' "$f" | sed "s,^\\([0-9]*\\):.*,$f:\\1:5: error: 'bad' undeclared," >&2
+grep -n 'include "no' "$f" | sed "s,^\\([0-9]*\\):.*,$f:\\1:10: fatal error: no.h: No such file or directory," >&2
+! grep -q 'bad\\|include "no' "$f"
+'''}.items():
+    open(work + '/bin/' + name, 'w').write(text)
+    os.chmod(work + '/bin/' + name, 0o755)
+os.symlink('cc', work + '/bin/musl-gcc')
+
+
+def diag(level, code, message, label, file, line, col, text, **more):
+    at = {'file_name': file, 'line_start': line, 'line_end': line, 'column_start': col, 'column_end': col + 1, 'is_primary': True, 'label': label, 'expansion': None, **more}
+    draw = '%s%s: %s\n  --> %s:%d:%d\n   |\n%d  | %s\n   |\n\n' % (level, '[%s]' % code if code else '', message, file, line, col, line, text)
+    m = {'level': level, 'code': {'code': code} if code else None, 'message': message, 'spans': [at] if file else [], 'children': [], 'rendered': draw}
+    return json.dumps({'reason': 'compiler-message', 'message': m}, separators=(',', ':')) + '\n'
+
+
 say({'ev': 'hello', 'version': 2})
-check('no vim yet', 'give file' in vim().get('error', ''), vim())
+r = vim()
+check('no vim yet', 'give file' in r.get('error', ''), r)
 r = vim(file='a.awk')
 check('  and no window where it could start', 'no window for one' in r.get('error', ''), r)
 one, fd = start('ONE', 'a.awk')
@@ -77,6 +110,7 @@ for _ in range(50):
     if 'error' not in r:
         break
     time.sleep(0.1)
+check('nothing to wait for', 'error' not in vim(wait_ms=100), vim(wait_ms=100))
 check('look', 'server' not in r and r['mode'] == 'n' and r['lines'] == 1 and r['file'].endswith('/a.awk'), r)
 
 src = 'BEGIN {\n\tprintf "it\'s %d\\n", 6 * 7 # \\ < > 月\n}\n'
@@ -216,6 +250,82 @@ put('c.sh', 'echo theirs 2\n')
 vim(ex='w')
 r = vim(ex='e!')
 check('  theirs, when told', r['lines'] == 1 and vim(lines='1')['text'] == '1\techo theirs 2' and not r['modified'], r)
+
+# 保存したら、うしろで確かめる (ws がワークスペース、ws/x がクレート)
+log = lambda: open(work + '/log').read().splitlines() if os.path.exists(work + '/log') else []
+put('ws/Cargo.toml', '[workspace]\n')
+put('ws/x/Cargo.toml', '[package]\n')
+put('ws/x/src/lib.rs', 'fn a() {}\nfn b() { a(1) }\n')
+put('ws/x/src/m.rs', 'fn m() {}\n')
+bad = diag('error', 'E0061', 'takes 0 arguments', 'unexpected argument', 'x/src/lib.rs', 2, 13, 'fn b() { a(1) }')
+put('diag', json.dumps({'reason': 'compiler-artifact'}) + '\n' + bad + bad + diag('warning', 'dead_code', 'never used', None, 'x/src/m.rs', 1, 4, 'fn m() {}') + diag('error', None, 'aborting due to 1 previous error', None, None, 0, 0, ''))
+r = vim(file='ws/x/src/lib.rs', ex='w')
+check('saved: checked, and the error is told', r.get('check') == '1 error' and r.get('errors') == ['ws/x/src/lib.rs:2:13: error[E0061]: takes 0 arguments\n2  | fn b() { a(1) }'], r)
+check('  in the crate, once', log() == [os.path.realpath(work) + '/ws/x check --message-format=json'] and 'out' not in r, (log(), r))
+check('  and the cursor stays', r['line'] == 1, r)
+seen = lambda: json.loads(vim(ex='echo json_encode(map(prop_list(1, {"end_lnum": -1}), {_, p -> [p.lnum, p.type, p.text]}))')['out'])
+check('  shown at its line', seen() == [[2, 'AishVimError', ' takes 0 arguments: unexpected argument ']], seen())
+check('  and in quickfix', vim(ex='echo map(getqflist(), "v:val.lnum .. v:val.type")')['out'] == "['2E', '1W']", vim(ex='clist'))
+r = vim()
+check('  told once', 'check' not in r and 'errors' not in r, r)
+r = vim(file='ws/x/src/m.rs', ex='w')
+check('a warning of an open file', r.get('check') == '1 error' and len(r['errors']) == 2 and r['errors'][1].startswith('ws/x/src/m.rs:1:4: warning: never used'), r)
+check('  is told once', len(vim(ex='w').get('errors', [])) == 1, r)
+check('  with its mark, in a file opened later', seen() == [[1, 'AishVimWarning', ' never used ']], seen())
+put('log', '')
+put('diag', '')
+put('ws/x/src/t.rs', '#[cfg(test)]\nmod t {}\n')
+r = vim(edits=[{'file': 'ws/x/src/lib.rs', 'old': 'a(1)', 'new': 'a()'}, {'file': 'ws/x/src/m.rs', 'old': 'm()', 'new': 'n()'}], ex='wa')
+check('two files of a crate: one check, with its tests', r.get('check') == 'ok' and 'errors' not in r and log() == [os.path.realpath(work) + '/ws/x check --message-format=json --tests'], (r, log()))
+check('  the marks are gone', seen() == [], seen())
+put('slow', '1')
+t0 = time.time()
+r = vim(ex='w', wait_ms=100)
+check('a slow one', r.get('check') == 'running' and time.time() - t0 < 0.9, r)
+r = vim()
+check('  looking does not wait', r.get('check') == 'running' and time.time() - t0 < 1, r)
+put('diag', bad)
+r = vim(wait_ms=5000)
+check('  and then', r.get('check') == '1 error' and 'status' not in r, r)
+vim(ex='w', wait_ms=0)
+r = vim(ex='w')
+check('saved again while it runs: the new one', r.get('check') == '1 error' and len(r['errors']) == 1, r)
+t0 = time.time()
+r = vim(old='{ a()', new='{ a(2)', file='ws/x/src/lib.rs', run='cargo check; false')
+check('a run that builds takes its place', 'check' not in r and r.get('status') == 1 and time.time() - t0 < 1.9, (time.time() - t0, r))
+r = vim(old='{ a(2)', new='{ a(3)', run='echo hi')
+check('  another does not', r.get('check') == 'running' and r['out'].startswith('hi'), r)
+vim(wait_ms=5000)
+put('slow', '0')
+put('diag', '')
+put('broken', 'error: failed to parse manifest\n\nCaused by:\n  a key is missing\n')
+r = vim(file='ws/x/Cargo.toml', ex='w')
+check('Cargo.toml is broken', r.get('check') == 'failed: error: failed to parse manifest\nCaused by:\n  a key is missing', r)
+put('broken', '')
+put('log', '')
+put('c/a.c', 'int main() {\n  bad;\n}\n')
+r = vim(file='c/a.c', ex='w')
+check('C', r.get('check') == '1 error' and r.get('errors') == ["c/a.c:2:5: error: 'bad' undeclared\n2 |   bad;"], r)
+put('c/compile_flags.txt', '-I\ninc\n\n-DX=1\n')
+r = vim(old='bad;', new='good;', ex='w')
+check('  with its flags', r.get('check') == 'ok' and log()[-1].endswith('/c -fsyntax-only -Wall -I inc -DX=1 %s/c/a.c' % os.path.realpath(work)), (r, log()))
+r = vim(old='int main', new='#include "no.h"\nint main', ex='w')
+check('  a header is missing: not an error', r.get('check', '').startswith('not checked: ') and 'compile_flags.txt' in r['check'] and 'errors' not in r and seen() == [], r)
+put('s.sh', 'if true; then\n')
+r = vim(file='s.sh', ex='w')
+check('sh', r.get('check', 'ok') != 'ok', r)
+put('p.py', 'x = 1\ndef f(:\n  pass\n')
+r = vim(file='p.py', ex='w')
+check('python', r.get('check') == '1 error' and r['errors'][0].startswith('p.py:2:') and r['errors'][0].endswith('\n2 | def f(:'), r)
+vim(ex="let g:aish_vim_check = 'echo p.py:1:2: warning: mine; echo c/a.c:1:2: warning: not open; echo p.py:3:1: error: yours; exit 1'")
+r = vim(ex='w')
+check('my own command', r.get('check') == '1 error' and [e.split('\n')[0] for e in r['errors']] == ['p.py:3:1: error: yours', 'p.py:1:2: warning: mine'], r)
+vim(ex='let g:aish_vim_check = 0')
+check('or none', 'check' not in vim(ex='w'), vim())
+put('long.txt', '  ' + 'word ' * 20 + '\n')
+vim(ex='let g:aish_vim_errors = [{"file": expand("%:p:h") .. "/long.txt", "line": 1, "text": "why", "warning": v:false}]')
+vim(file='long.txt')
+check('a long line: below it', json.loads(vim(ex='echo json_encode(map(prop_list(1), "v:val.text_align"))')['out']) == ['below'], vim(ex='echo prop_list(1)'))
 vim(ex='qa!')
 for q in (one, two):
     try:

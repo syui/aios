@@ -1,5 +1,5 @@
 // aish-vim: 画面で動いている vim を、キーを 1 つずつ打たずに使う (端末なしの tools だけ。aish --mcp で AI が使う)
-//   vim  開く、ぴったり置きかえる、ex コマンド、動かして結果とエラーを見る、キー
+//   vim  開く、ぴったり置きかえる、ex コマンド、動かして結果とエラーを見る、キー。保存すれば、うしろで確かめたまちがいも
 // 人が見ている vim の中で直すので、u で戻せる。aish-edit はファイルを、これは vim が持っている中身を変える。
 // 話すのは vim の --remote-expr と --remote-send (+socketserver。X はいらない) で、中でする仕事は aish.vim の関数
 // (はじめての vim に送るので、vim には何も入れなくてよい)。名前のない vim にも届くようにするのは、パッケージの
@@ -25,9 +25,9 @@ const VIM: &[Arg] = &[
     arg("new", Str, "かわりに入れるもの (空なら消す)"),
     arg("edits", Objs(EDIT), "いくつも置きかえる (上から順に。しくじったら、そこで止まる)"),
     arg("pace", Int, "new を打って見せる: 1 文字に何 ms か (10 くらい。人が画面を見ているとき)。なければ一度に"),
-    arg("ex", Str, "ex コマンド (w、%s/a/b/g、u、cd DIR など)。出たものは out に"),
+    arg("ex", Str, "ex コマンド (w、wa、%s/a/b/g、u、cd DIR など)。出たものは out に"),
     arg("run", Str, "変えたものをみな保存して、このコマンドを vim のいまのディレクトリで動かし、終わるのを待つ (go test、make など。下の窓にも出る)。{status, ms, out, errors (path:行:桁: わけ)}。しくじれば、はじめのエラーの行に移って、まわりのソースも。!! なら前と同じコマンド"),
-    arg("wait_ms", Int, "run が終わるのを待つ長さ (既定 20000、50000 まで)。過ぎたら running: true。run なしでこれだけなら、つづきを待つ"),
+    arg("wait_ms", Int, "run が終わるのを待つ長さ (既定 20000、50000 まで)。過ぎたら running: true。保存したあとの check なら既定 5000)。run なしでこれだけなら、つづきを待つ"),
     arg("stop", Bool, "動いている run を止める"),
     arg("keys", Str, "打つキー (gg=G、ihello<Esc> など。< そのものは <lt>)。さいごに打つ"),
     arg("lines", Str, "答えに入れる行 (10-40、100-、7)。なければ、窓に見えている行か、変えたところ"),
@@ -56,6 +56,8 @@ struct Me {
     others: Vec<String>,
     /// vim ごとの、さいごに答えた「見えている行」
     seen: HashMap<String, String>,
+    /// vim ごとの、もう答えた確かめの番号
+    checked: HashMap<String, u64>,
 }
 
 fn main() {
@@ -65,7 +67,7 @@ fn main() {
         keys: &[],
         tools: &[Tool {
             name: "vim",
-            desc: "画面で動いている vim を使う (なければ、file を言うと窓を開いて起こす: opened はその窓の名前)。file を開く → old を new に (か edits) → ex → run → keys の順に、あるものだけ。何もなければ見るだけ。{file, line, col, lines, modified?, mode? (ノーマルでなければ), changed?, text (番号つきの行。前の答えと同じなら same: true だけ)}。run は保存して動かし、結果とエラーの場所まで 1 回で。長い文は keys で打たずに old と new で",
+            desc: "画面で動いている vim を使う (なければ、file を言うと窓を開いて起こす: opened はその窓の名前)。file を開く → old を new に (か edits) → ex → run → keys の順に、あるものだけ。何もなければ見るだけ。{file, line, col, lines, modified?, mode? (ノーマルでなければ), changed?, text (番号つきの行。前の答えと同じなら same: true だけ)}。run は保存して動かし、結果とエラーの場所まで 1 回で。保存すると (ex: w か wa。人の :w でも)、うしろで確かめて check: ok か 2 errors、errors に場所とわけ (Rust は cargo check、C は cc -fsyntax-only で -I などは compile_flags.txt に、ほかに go sh py。ex: let g:aish_vim_check = 'make check' なら、それで。0 ならしない)。長い文は keys で打たずに old と new で",
             args: VIM,
         }],
     };
@@ -175,7 +177,10 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
             now => r.as_object_mut().unwrap().extend(now?.as_object().unwrap().clone()),
         }
     }
-    let ran = !failed && (!run.is_empty() || a["stop"] == true || wait.is_some());
+    let checking = r["check"][1] == true;
+    // wait_ms だけなら、動いている run の、なければ確かめの、つづき。どちらもなければ、さいごの run
+    let had = r["check"][2].as_u64().unwrap_or(0);
+    let ran = !failed && (!run.is_empty() || a["stop"] == true || (wait.is_some() && (had == 2 || (had == 1 && !checking))));
     if ran {
         let limit = Duration::from_millis(wait.unwrap_or(20_000).min(50_000));
         match ran_answer(&server, limit) {
@@ -197,6 +202,16 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
                 }
             }
         }
+    }
+    // 保存したものの確かめ: ここで保存したか、待てと言われたら待つ。終わっていて、まだ言っていないものは、いつでも
+    let n = r.as_object_mut().unwrap().remove("check").map_or(0, |c| c[0].as_u64().unwrap_or(0));
+    let told = me.checked.get(&server).copied().filter(|t| *t <= n).unwrap_or(0);
+    if checking || n > told {
+        let limit = wait.unwrap_or(if look || ran { 0 } else { 5_000 }).min(50_000);
+        match checked(&server, told, Duration::from_millis(limit), &mut r) {
+            Err(e) if e == GONE => return Ok(gone()),
+            x => me.checked.insert(server.clone(), x?.unwrap_or(told)),
+        };
     }
     // いくつも変えたら、書いたものを送りかえさずに、場所だけ
     let text = if edits.len() > 1 && r["parts"].as_array().is_some_and(|p| p.iter().all(|x| x["at"].is_u64())) { spots(&r) } else { parts(&r) };
@@ -277,6 +292,41 @@ fn ran_answer(server: &str, limit: Duration) -> Result<Value, String> {
             r.as_object_mut().unwrap().remove("running");
         }
         return Ok(r);
+    }
+}
+
+/// 保存したものの確かめの、told 番よりあとのものを r に: check と errors。limit まで待つ。言いおえた番号 (動いていれば None)
+fn checked(server: &str, told: u64, limit: Duration, r: &mut Value) -> Result<Option<u64>, String> {
+    let t0 = Instant::now();
+    let c = loop {
+        let c = ask(server, &format!("AishVimChecked({})", told))?;
+        if c["running"] != true {
+            break c;
+        }
+        if t0.elapsed() >= limit {
+            r["check"] = json!("running");
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    if c["some"] != 0 {
+        r["check"] = json!(summary(&c));
+    }
+    if let Some(e) = c["errors"].as_array().filter(|e| !e.is_empty()) {
+        let mut all = r["errors"].as_array().cloned().unwrap_or_default();
+        all.extend(e.iter().cloned());
+        r["errors"] = json!(all);
+    }
+    Ok(c["n"].as_u64())
+}
+
+/// ok、2 errors、確かめられなかったわけ
+fn summary(c: &Value) -> String {
+    let notes: Vec<&str> = c["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect();
+    match c["bad"].as_u64().unwrap_or(0) {
+        0 if notes.is_empty() => "ok".into(),
+        0 => notes.join("\n"),
+        n => [vec![format!("{} error{}", n, if n == 1 { "" } else { "s" })], notes.iter().map(|n| n.to_string()).collect()].concat().join("\n"),
     }
 }
 

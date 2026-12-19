@@ -7,6 +7,8 @@ if exists('+messagesopt') | set messagesopt=wait:0,history:500 | endif
 augroup aish_vim
   autocmd!
   autocmd FileChangedShell * call AishVimOutside(expand('<afile>:p'))
+  autocmd BufWritePost * call AishVimWrote(expand('<afile>:p'))
+  autocmd BufReadPost * call AishVimMark(expand('<afile>:p'))
 augroup END
 function! AishVimOutside(file)
   let both = getbufvar(a:file, '&modified')
@@ -14,12 +16,15 @@ function! AishVimOutside(file)
   let v:fcs_choice = both ? '' : v:fcs_reason ==# 'deleted' ? '' : 'reload'
 endfunction
 let g:aish_vim_both = []
+let g:aish_vim_errors = get(g:, 'aish_vim_errors', [])
+let g:aish_vim_checks = get(g:, 'aish_vim_checks', {})
+let g:aish_vim_check_n = get(g:, 'aish_vim_check_n', 0)
 " 外で変わったファイルを読みなおす。書く前 (a:ex が w など) に、外でもここでも変えたものがあれば、書かない (vim は聞いて止まる)
 function! AishVimSync(ex)
   silent! checktime
   let both = filter(uniq(sort(g:aish_vim_both)), {_, f -> getbufvar(f, '&modified')})
   let g:aish_vim_both = both
-  if empty(both) || a:ex !~# '^\s*\(w\|wa\|wall\|wq\|wqa\|x\|xa\|up\|update\)!\?\s*$' | return | endif
+  if empty(both) || !AishVimWrites(a:ex) | return | endif
   if a:ex =~# '!'
     " w! でも聞くので、外のものを読んでから、ここのものに戻しておく
     for f in both
@@ -33,6 +38,9 @@ function! AishVimSync(ex)
   else
     throw both[0] . ' was changed outside too: ex "e!" takes that one (your changes here are lost), "w!" keeps yours'
   endif
+endfunction
+function! AishVimWrites(ex)
+  return a:ex =~# '^\s*\(w\|wa\|wall\|wq\|wqa\|x\|xa\|up\|update\)!\?\s*$'
 endfunction
 function! AishVim(a)
   let g:aish_vim_busy = 1
@@ -48,7 +56,9 @@ function! AishVim(a)
       call add(seen, AishVimEdit(e.old, e.new, a:a.pace))
     endfor
     if has_key(a:a, 'ex')
-      let r.out = trim(execute(a:a.ex), "\n")
+      let out = trim(execute(a:a.ex), "\n")
+      " 書いたことは、modified がないのでわかる
+      if !AishVimWrites(a:a.ex) | let r.out = out | endif
     endif
     if has_key(a:a, 'run')
       call AishVimRun(a:a.run)
@@ -59,6 +69,9 @@ function! AishVim(a)
   " 見るだけなら描きなおさない (:! で出たものを消してしまう)
   if has_key(a:a, 'edits') || has_key(a:a, 'ex') || has_key(a:a, 'file') || has_key(a:a, 'run') | redraw | endif
   let g:aish_vim_used = [a:a.by, localtime()]
+  " さいごに終わった確かめの番号、動いている確かめがあるか、run (0 まだ、1 終わった、2 動いている)
+  let r.check = [g:aish_vim_check_n, empty(filter(values(g:aish_vim_checks), 'v:val.running')) ? v:false : v:true,
+        \ !exists('g:aish_vim_run') ? 0 : g:aish_vim_run.running ? 2 : 1]
   let r.file = expand('%:p')
   let r.mode = mode(1)
   let r.modified = &modified ? v:true : v:false
@@ -179,7 +192,10 @@ function! AishVimRun(cmd)
   for b in getbufinfo({'bufmodified': 1})
     if b.name !=# '' && getbufvar(b.bufnr, '&buftype') ==# '' | throw 'could not write ' . b.name | endif
   endfor
-  call AishVimUnmark()
+  " ビルドするものなら、うしろの確かめはやめる (同じことをするので。cargo は、終わるのを待ってしまう)
+  if a:cmd =~# '\<\(cargo\|rustc\|make\|ninja\|cc\|gcc\|clang\|go\)\>' | call AishVimCheckStop() | endif
+  let g:aish_vim_errors = []
+  call AishVimMarks()
   let r = {'cmd': a:cmd, 'at': reltime(), 'out': [], 'shown': 0, 'tick': 0, 'running': v:true, 'closed': 0, 'errors': []}
   let g:aish_vim_run = r
   call AishVimRunWindow()
@@ -229,10 +245,11 @@ function! AishVimEnd(r, what, value)
   endif
   let a:r.running = v:false
   let a:r.ms = float2nr(reltimefloat(reltime(a:r.at)) * 1000)
+  if has_key(a:r, 'key') | return AishVimCheckEnd(a:r) | endif
   if a:r isnot get(g:, 'aish_vim_run', {}) | return | endif
   if a:r.tick | call timer_stop(a:r.tick) | endif
   call AishVimShow(a:r)
-  call AishVimMark(a:r)
+  call AishVimRunErrors(a:r)
   redrawstatus!
   redraw
 endfunction
@@ -256,29 +273,57 @@ function! AishVimCds(cmd)
   return to
 endfunction
 " 出たものから場所のある行を拾って、quickfix とソースの行の終わりに。しくじっていれば、はじめのところへ移る
-function! AishVimMark(r)
-  let items = getqflist({'lines': AishVimCds(a:r.cmd) + a:r.out, 'efm': AishVimForm()}).items
-  call filter(items, {_, i -> i.valid && i.lnum > 0 && i.bufnr > 0 && filereadable(bufname(i.bufnr)) && (a:r.status != 0 || i.type =~? '[ew]')})
+function! AishVimRunErrors(r)
+  let items = AishVimItems(AishVimCds(a:r.cmd) + a:r.out)
+  call filter(items, {_, i -> a:r.status != 0 || i.type =~? '[ew]'})
   call setqflist([], ' ', {'items': items, 'title': a:r.cmd})
-  if empty(prop_type_get('AishVimError')) | call prop_type_add('AishVimError', {'highlight': 'ErrorMsg'}) | endif
+  let g:aish_vim_errors = map(copy(items), {_, i -> {'file': AishVimPath(i.bufnr), 'line': i.lnum, 'text': AishVimFirst(i.text), 'warning': i.type ==? 'w'}})
+  call AishVimMarks()
   for i in items[: 99]
-    let text = trim(split(i.text . ' ', "\n")[0])
-    call add(a:r.errors, fnamemodify(bufname(i.bufnr), ':.') . ':' . i.lnum . (i.col > 0 ? ':' . i.col : '') . ': ' . (i.type ==? 'w' ? 'warning: ' : '') . text)
-    if bufloaded(i.bufnr) && i.lnum <= getbufinfo(i.bufnr)[0].linecount
-      call prop_add(i.lnum, 0, {'bufnr': i.bufnr, 'type': 'AishVimError', 'text': ' ' . text . ' ', 'text_align': 'after', 'text_padding_left': 2})
-    endif
+    call add(a:r.errors, AishVimPlace(AishVimPath(i.bufnr), i.lnum, i.col) . (i.type ==? 'w' ? 'warning: ' : '') . AishVimFirst(i.text))
   endfor
   if a:r.status != 0 && !empty(items)
     let bad = get(filter(copy(items), {_, i -> i.type !=? 'w'}), 0, items[0])
-    call AishVimOpen(fnamemodify(bufname(bad.bufnr), ':p'), bad.lnum)
+    call AishVimOpen(AishVimPath(bad.bufnr), bad.lnum)
     if bad.col > 0 | call cursor(bad.lnum, bad.col) | endif
     let a:r.at_error = 1
   endif
 endfunction
-function! AishVimUnmark()
-  if empty(prop_type_get('AishVimError')) | return | endif
-  for b in getbufinfo({'bufloaded': 1})
-    silent! call prop_remove({'type': 'AishVimError', 'bufnr': b.bufnr, 'all': v:true})
+function! AishVimItems(lines)
+  return filter(getqflist({'lines': a:lines, 'efm': AishVimForm()}).items, {_, i -> i.valid && i.lnum > 0 && i.bufnr > 0 && filereadable(bufname(i.bufnr))})
+endfunction
+function! AishVimPath(buf)
+  return fnamemodify(bufname(a:buf), ':p')
+endfunction
+function! AishVimFirst(text)
+  return trim(split(a:text . ' ', "\n")[0])
+endfunction
+function! AishVimPlace(file, line, col)
+  return fnamemodify(a:file, ':.') . ':' . a:line . (a:col > 0 ? ':' . a:col : '') . ': '
+endfunction
+" 行の終わりに見せるもの: g:aish_vim_errors (file、line、text、warning) を、開いているファイルに (あとから開けば、そのとき)
+function! AishVimMarks()
+  for b in getbufinfo({'bufloaded': 1}) | call AishVimMark(b.name) | endfor
+endfunction
+function! AishVimMark(file)
+  let b = bufnr(a:file)
+  if a:file ==# '' || b < 0 || getbufvar(b, '&buftype') !=# '' | return | endif
+  for [name, color] in [['AishVimError', 'ErrorMsg'], ['AishVimWarning', 'WarningMsg']]
+    if empty(prop_type_get(name)) | call prop_type_add(name, {'highlight': color}) | endif
+    silent! call prop_remove({'type': name, 'bufnr': b, 'all': v:true})
+  endfor
+  let last = getbufinfo(b)[0].linecount
+  let wide = get(get(getwininfo(bufwinid(b)), 0, {}), 'width', 80) - get(get(getwininfo(bufwinid(b)), 0, {}), 'textoff', 0)
+  for e in filter(copy(g:aish_vim_errors), {_, e -> e.file ==# a:file && e.line <= last})[: 99]
+    let line = getbufline(b, e.line)[0]
+    let p = {'bufnr': b, 'type': e.warning ? 'AishVimWarning' : 'AishVimError', 'text': ' ' . e.text . ' '}
+    " 行の終わりに入らなければ、すぐ下に (字下げをそろえて、折りかえして)
+    if strdisplaywidth(line) + strdisplaywidth(p.text) + 2 <= wide
+      call extend(p, {'text_align': 'after', 'text_padding_left': 2})
+    else
+      call extend(p, {'text_align': 'below', 'text_wrap': 'wrap', 'text_padding_left': strdisplaywidth(matchstr(line, '^\s*'))})
+    endif
+    call prop_add(e.line, 0, p)
   endfor
 endfunction
 function! AishVimStop()
@@ -291,4 +336,169 @@ function! AishVimRan()
   let more = has_key(r, 'at_error') ? {'file': expand('%:p'), 'line': line('.'), 'col': col('.'),
         \ 'parts': [{'file': expand('%:p'), 'from': max([1, line('.') - 4]), 'text': getline(max([1, line('.') - 4]), line('.') + 4)}]} : {}
   return json_encode(extend(filter(r, {k, _ -> index(['cmd', 'out', 'running', 'status', 'ms', 'errors'], k) >= 0}), more))
+endfunction
+" ---- 保存したら、うしろで確かめる ----
+" g:aish_vim_check: 0 なら、しない。文字なら、そのコマンドを、vim のいまのディレクトリで (エラーの行の形は run と同じ)
+" g:aish_vim_checks: 確かめるもの (クレートか、ファイル) ごとに、いちばん新しい 1 つ: dir、cmd、running、status、ms、errors、bad、note、
+" n (終わった順の番号 g:aish_vim_check_n)
+function! AishVimWrote(file)
+  let c = getbufvar(a:file, '&buftype') ==# '' ? AishVimChecker(a:file) : {}
+  if empty(c) | return | endif
+  if has_key(g:aish_vim_checks, c.key) | call AishVimCheckKill(g:aish_vim_checks[c.key]) | endif
+  let g:aish_vim_checks[c.key] = extend(c, {'running': v:true, 'n': 0, 'out': [], 'err': [], 'closed': 0})
+  " はじめるのは、vim の手があいてから (:wa でいくつも書いても 1 回)
+  call timer_start(0, {_ -> AishVimCheckStart(c)})
+endfunction
+function! AishVimCheckKill(c)
+  if a:c.running && has_key(a:c, 'job') | call job_stop(a:c.job, 'kill') | endif
+endfunction
+function! AishVimCheckStop()
+  for c in values(g:aish_vim_checks) | call AishVimCheckKill(c) | endfor
+  let g:aish_vim_checks = {}
+endfunction
+" なにで確かめるか。道具がなければ {} (なにもしない)
+function! AishVimChecker(file)
+  let my = get(g:, 'aish_vim_check', 1)
+  if type(my) == v:t_string | return {'key': my, 'dir': getcwd(), 'cmd': ['/bin/sh', '-c', my]} | endif
+  if empty(my) | return {} | endif
+  let dir = fnamemodify(a:file, ':h')
+  let ext = fnamemodify(a:file, ':e')
+  if ext ==# 'rs' || fnamemodify(a:file, ':t') ==# 'Cargo.toml'
+    let crate = AishVimAbove(dir, 'Cargo.toml')
+    if crate !=# ''
+      " JSON の中のパスはワークスペースの根から見たものなので、その場所を先に 1 行。テストがあれば、テストも
+      let cmd = 'cargo locate-project --workspace --message-format plain && { grep -rqsE "^ *#\[(cfg\(test\)|test)\]" src tests && t=--tests || t=; exec cargo check --message-format=json $t; }'
+      return !executable('cargo') ? {} : {'key': crate, 'dir': crate, 'rustc': 1, 'cmd': ['/bin/sh', '-c', cmd]}
+    endif
+    let kind = match(getbufline(a:file, 1, '$'), '^\s*\(pub \)\?\(async \)\?fn main\>') < 0 ? ['--crate-type=lib'] : []
+    return !executable('rustc') ? {} : {'key': a:file, 'dir': dir, 'rustc': 1,
+          \ 'cmd': ['rustc', '--edition=2024', '--error-format=json', '--emit=metadata', '--out-dir=' . fnamemodify(tempname(), ':h')] + kind + [a:file]}
+  elseif ext =~# '^\(c\|cc\|cpp\|cxx\)$'
+    " aios の /usr/include はからなので (doc/pkg.md の NoExtract)、musl のヘッダーで
+    let cc = (filereadable('/usr/include/stdio.h') ? [] : ['musl-gcc']) + ['cc', 'gcc', 'clang', 'zig']
+    let cc = filter(ext ==# 'c' ? cc : ['c++', 'g++', 'clang++', 'zig'], {_, x -> executable(x)})[: 0]
+    if cc ==# ['zig'] | let cc += [ext ==# 'c' ? 'cc' : 'c++'] | endif
+    " -I や -D は、上のディレクトリの compile_flags.txt に 1 行 1 つ (clangd と同じ)
+    let top = AishVimAbove(dir, 'compile_flags.txt')
+    let flags = top ==# '' ? [] : filter(readfile(top . '/compile_flags.txt'), {_, l -> l =~# '\S'})
+    return empty(cc) ? {} : {'key': a:file, 'dir': top ==# '' ? dir : top, 'cmd': cc + ['-fsyntax-only', '-Wall'] + flags + [a:file]}
+  elseif ext ==# 'go'
+    return !executable('go') ? {} : {'key': dir, 'dir': dir, 'cmd': ['go', 'vet', '.']}
+  elseif ext ==# 'py'
+    let py = "import sys\nf = sys.argv[1]\ntry: compile(open(f, 'rb').read(), f, 'exec')\nexcept SyntaxError as e: sys.exit('%s:%s:%s: error: %s' % (f, e.lineno, e.offset, e.msg))"
+    return !executable('python3') ? {} : {'key': a:file, 'dir': dir, 'cmd': ['python3', '-c', py, a:file]}
+  elseif ext ==# 'sh'
+    let sh = matchstr(get(getbufline(a:file, 1), 0, ''), '^#!.*\<\zs\(ba\|da\|z\|k\)sh\>')
+    return {'key': a:file, 'dir': dir, 'cmd': [executable(sh) ? sh : '/bin/sh', '-n', a:file]}
+  endif
+  return {}
+endfunction
+" dir から上に、name のあるディレクトリ
+function! AishVimAbove(dir, name)
+  let d = a:dir
+  while !filereadable(d . '/' . a:name)
+    if d ==# fnamemodify(d, ':h') | return '' | endif
+    let d = fnamemodify(d, ':h')
+  endwhile
+  return d
+endfunction
+function! AishVimCheckStart(c)
+  let c = a:c
+  if c isnot get(g:aish_vim_checks, c.key, {}) | return | endif
+  let c.at = reltime()
+  let c.job = job_start(c.cmd, {'in_io': 'null', 'cwd': c.dir, 'env': {'NO_COLOR': '1', 'LC_ALL': 'C.UTF-8'},
+        \ 'out_cb': {_, l -> add(c.out, l)}, 'err_cb': {_, l -> add(c.err, l)},
+        \ 'close_cb': {_ -> AishVimEnd(c, 'closed', 1)}, 'exit_cb': {_, s -> AishVimEnd(c, 'status', s)}})
+endfunction
+" 終わったら、見つかったものを行の終わりと quickfix に (カーソルは動かさない)。errors は AI むけ: エラーと、まだ言っていない
+" 開いているファイルの warning
+function! AishVimCheckEnd(c)
+  let c = a:c
+  if c isnot get(g:aish_vim_checks, c.key, {}) | return | endif
+  let c.items = has_key(c, 'rustc') ? AishVimRustc(c) : AishVimPlain(c)
+  let g:aish_vim_check_n += 1
+  let c.n = g:aish_vim_check_n
+  " ヘッダーが見つからないのは、コードのまちがいでなく、-I を知らないだけ
+  let lost = filter(copy(c.items), {_, i -> !has_key(c, 'rustc') && i.text =~# 'No such file or directory\|file not found'})
+  if !empty(lost)
+    let c.note = 'not checked: ' . AishVimFirst(lost[0].text) . ' (-I and -D go in compile_flags.txt, one a line)'
+    let c.items = []
+  endif
+  let told = get(g:, 'aish_vim_told', {})
+  let g:aish_vim_told = told
+  let [c.errors, c.bad, room] = [[], 0, 3000]
+  for i in filter(copy(c.items), '!v:val.warning') + filter(copy(c.items), 'v:val.warning')
+    let c.bad += !i.warning
+    let line = AishVimPlace(i.file, i.line, i.col) . i.head
+    if i.warning
+      if has_key(told, i.file . i.text) || !bufloaded(i.file) | continue | endif
+      let told[i.file . i.text] = 1
+    endif
+    let room -= strlen(line . i.more)
+    if len(c.errors) < 20 | call add(c.errors, line . (room > 0 ? i.more : '')) | endif
+  endfor
+  " 場所の言えないもの (Cargo.toml が読めない、など) は、標準エラーをそのまま
+  if c.status != 0 && c.bad == 0 && !has_key(c, 'note')
+    let c.note = 'failed: ' . strpart(join(filter(c.err + (has_key(c, 'rustc') ? [] : c.out), {_, l -> l =~# '\S'}), "\n"), 0, 1500)
+  endif
+  let g:aish_vim_errors = []
+  for x in values(g:aish_vim_checks) | let g:aish_vim_errors += get(x, 'items', []) | endfor
+  call AishVimMarks()
+  let title = 'check'
+  let list = map(copy(g:aish_vim_errors), {_, i -> {'filename': i.file, 'lnum': i.line, 'col': i.col, 'text': i.text, 'type': i.warning ? 'W' : 'E'}})
+  let mine = getqflist({'title': 1}).title ==# title
+  if mine || !empty(list) | call setqflist([], mine ? 'r' : ' ', {'items': list, 'title': title}) | endif
+  let [c.out, c.err] = [[], []]
+  redraw
+endfunction
+" rustc の診断の JSON (cargo なら message の中) から: file、line、col、text (1 行)、head (error[E0308]: ...)、more (rustc の見せる絵)、warning
+function! AishVimRustc(c)
+  let [root, items, seen] = [a:c.dir, [], {}]
+  for l in a:c.out + a:c.err
+    if l[0] !=# '{'
+      if l =~# '^/.*/Cargo\.toml$' | let root = fnamemodify(l, ':h') | endif
+      continue
+    endif
+    try
+      let m = json_decode(l)
+    catch
+      continue
+    endtry
+    if type(get(m, 'message')) == v:t_dict | let m = m.message | endif
+    let at = get(filter(copy(get(m, 'spans', [])), {_, s -> s.is_primary}), 0, {})
+    if empty(at) || m.level !~# '^\(error\|warning\)' | continue | endif
+    let label = type(at.label) == v:t_string ? ': ' . at.label : ''
+    let Full = {f -> f[0] ==# '/' ? f : root . '/' . f}
+    " ほかのマクロの中なら、それを呼んだところ
+    while !filereadable(Full(at.file_name)) && type(at.expansion) == v:t_dict | let at = at.expansion.span | endwhile
+    let code = type(m.code) == v:t_dict && m.code.code =~# '^E\d' ? '[' . m.code.code . ']' : ''
+    let i = {'file': resolve(Full(at.file_name)), 'line': at.line_start, 'col': at.column_start, 'text': AishVimFirst(m.message . label),
+          \ 'head': m.level . code . ': ' . m.message, 'warning': m.level ==# 'warning',
+          \ 'more': "\n" . join(filter(split(get(m, 'rendered', ''), "\n")[1 :], {_, l -> l !~# '^ *\(|\|--> .*\)\?\s*$'}), "\n")}
+    " クレートとそのテストで、同じものが 2 度出る
+    let key = i.file . i.line . ':' . i.col . i.text
+    if !has_key(seen, key) | call add(items, i) | endif
+    let seen[key] = 1
+  endfor
+  return items
+endfunction
+" run と同じ形の行から。more は、その行のソース
+function! AishVimPlain(c)
+  let out = map(a:c.out + a:c.err, {_, l -> substitute(l, '^vet: ', '', '')})
+  return map(AishVimItems(['aish: cd ' . a:c.dir] + out), {_, i -> {'file': AishVimPath(i.bufnr), 'line': i.lnum, 'col': i.col, 'text': AishVimFirst(i.text),
+        \ 'head': (i.type ==? 'w' ? 'warning: ' : 'error: ') . AishVimFirst(i.text), 'warning': i.type ==? 'w',
+        \ 'more': "\n" . i.lnum . ' | ' . get(readfile(AishVimPath(i.bufnr), '', i.lnum), i.lnum - 1, '')}})
+endfunction
+" n 番よりあとに終わったもの (まだ動いていれば、それだけ)
+function! AishVimChecked(n)
+  let new = sort(filter(values(g:aish_vim_checks), {_, c -> c.running || c.n > a:n}), {a, b -> a.n - b.n})
+  if !empty(filter(copy(new), 'v:val.running')) | return json_encode({'running': v:true}) | endif
+  let r = {'n': g:aish_vim_check_n, 'some': len(new), 'bad': 0, 'errors': [], 'notes': [], 'ms': 0}
+  for c in new
+    let r.bad += c.bad
+    let r.errors += c.errors
+    let r.ms += c.ms
+    if has_key(c, 'note') | call add(r.notes, c.note) | endif
+  endfor
+  return json_encode(r)
 endfunction
