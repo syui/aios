@@ -1,0 +1,32 @@
+# ailang: 自分の言語のコンパイラ。標準ライブラリのソースは /opt/lang/lib
+#   コンパイラは ai/lang の rattle/bootstrap.sh で作ったもの (段 4 と 5 が同じになったもの。はじめからだと 4〜6 時間) を
+#   AILANG で渡す。横の notices/ は rattle/bootstrap/notices.sh が作る。ここでは _ailang と同じものかを見て、入れるだけ
+#   動く CPU (AVX2 のあるもの) は ../build.sh
+pkgname=ailang
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='The compiler of ailang, a Rust-like language with proofs (needs AVX2)'
+arch=('x86_64')
+url='https://git.syui.ai/ai/lang'
+license=('Apache-2.0')
+_commit=3c1a41d2e92152384206c584f6065778705dd553
+_ailang=b91ec6c1ab4ce18494710861045c5f5d3eaa23d92eb71c1cb8761e59849ed347
+source=("git+https://git.syui.ai/ai/lang#commit=$_commit")
+sha256sums=('SKIP')
+
+build() {
+  echo "$_ailang  ${AILANG:?}" | sha256sum -c
+}
+
+package() {
+  local c
+  install -Dm755 "$AILANG" "$pkgdir/opt/lang/bin/ailang"
+  install -d "$pkgdir/usr/bin" "$pkgdir/usr/share/licenses/ailang"
+  ln -s ../../opt/lang/bin/ailang "$pkgdir/usr/bin/ailang"
+  for c in core os access heap global alloc std; do
+    install -d "$pkgdir/opt/lang/lib/$c"
+    cp -RL "lang/rattle/library/$c/src" "$pkgdir/opt/lang/lib/$c/"
+  done
+  install -m644 lang/NOTICE "$pkgdir/usr/share/licenses/ailang/NOTICE"
+  cp -R "$(dirname "$AILANG")/notices" "$pkgdir/usr/share/licenses/ailang/"
+}

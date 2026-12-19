@@ -17,7 +17,7 @@
                "x86_64":  "static with cc (zig). in /opt/rust" },
     "c":     { "via": "ap -S base-devel", "cc": "zig cc (static by default, cc -dynamic for dynamic)",
                "x86_64": "static only (no musl package; shared libraries come from Arch, glibc)" },
-    "lang":  { "via": "ai/lang (rattle/bootstrap.sh, no package yet)", "x86_64": "rattle: static, no libc. runs only here" }
+    "lang":  { "via": "ap -S ailang", "x86_64": "static, no libc, needs AVX2. runs only here" }
   },
 
   "graphics": {
@@ -90,7 +90,8 @@
         "nvidia": "620.85.02"
       },
       "lang": {
-        "aihex": "0.1.0"
+        "aihex": "0.1.0",
+        "ailang": "0.1.0"
       }
     },
     "linux": {
@@ -217,7 +218,7 @@
         "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools",
         "wayland", "yaml-cpp"
       ],
-      "x86_64": ["aihex", "aivideo", "cef-shim", "nvidia"]
+      "x86_64": ["aihex", "ailang", "aivideo", "cef-shim", "nvidia"]
     }
   }
 }

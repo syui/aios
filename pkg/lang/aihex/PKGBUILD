@@ -2,11 +2,11 @@
 #   作り方と、動く CPU (AVX2 のあるもの) は ../build.sh
 pkgname=aihex
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Turn bytes into hexadecimal and back (ailang, for aios)'
 arch=('x86_64')
 url='https://git.syui.ai/ai/lang'
-license=('Apache-2.0')
+license=('custom' 'Apache-2.0')
 source=("git+https://git.syui.ai/ai/lang")
 sha256sums=('SKIP')
 
@@ -19,5 +19,6 @@ package() {
   install -Dm755 aihex "$pkgdir/opt/lang/bin/aihex"
   install -d "$pkgdir/usr/bin"
   ln -s ../../opt/lang/bin/aihex "$pkgdir/usr/bin/aihex"
-  install -Dm644 lang/LICENSE "$pkgdir/usr/share/licenses/aihex/LICENSE"
+  . "$startdir/../build.sh"
+  lang_notices aihex
 }
