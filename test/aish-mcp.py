@@ -15,6 +15,12 @@ def check(name, ok, detail=''):
         print('FAIL', name, detail[:400])
 
 
+def alive(t, n):
+    """プラグインが n 個、みな生きている (/etc/aishrc の aish-pick は数えない)"""
+    n += '\n  pick ' in t
+    return 'plugins %d/%d alive' % (n, n) in t
+
+
 # 入れかわりをためすので、aish とプラグインはコピーを使う
 os.makedirs(work + '/plug')
 shutil.copy(aish, work + '/aish')
@@ -22,7 +28,10 @@ for p in ['aish-edit', 'aish-map', 'aish-wait', 'aish-fetch', 'aish-git']:
     shutil.copy(os.path.join(plugins, p), work + '/plug/' + p)
 open(work + '/my.rc', 'w').write('plugin aish-edit\nplugin aish-map\nplugin aish-wait\n')
 os.makedirs(work + '/home')
-env = {'PATH': '/usr/bin:/bin', 'HOME': work + '/home', 'AISH_PLUGIN_PATH': work + '/plug'}
+# /etc/aishrc のあるところ (aios) では、そこに書いてある aish-pick も。git は aios (x86_64) では /opt/c/bin
+if os.path.exists(os.path.join(plugins, 'aish-pick')):
+    shutil.copy(os.path.join(plugins, 'aish-pick'), work + '/plug/aish-pick')
+env = {'PATH': '/usr/bin:/bin:/opt/c/bin', 'HOME': work + '/home', 'AISH_PLUGIN_PATH': work + '/plug'}
 p = subprocess.Popen([work + '/aish', '--mcp', 'my.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
 notes = []
 
@@ -62,6 +71,9 @@ check('check ok', '"ok":true' in t, t)
 
 t = tool('run', {'cmd': 'echo hi; a=(x y z); echo ${a[0]}'})
 check('run', t.startswith('hi\nx\n'), t)
+
+t = tool('run', {'cmd': 'echo ran > %s/ran' % work, 'timeout': 5})
+check('unknown argument', 'unknown argument timeout' in t and 'timeout_ms' in t and not os.path.exists(work + '/ran'), t)
 
 t = tool('run', {'cmd': 'seq 1 30000'})
 check('long output is cut', 'lines,' in t and 'out_id' in t and len(t) < 14000, t[:300])
@@ -147,7 +159,7 @@ check('reload', 'reloaded' in t and 'only' not in t, t)
 check('reload notifies', 'notifications/tools/list_changed' in notes, str(notes))
 t = tool('check', {})
 # 設定の 3 つと、run の中の plugin で読んだ aish-fetch と aish-git も
-check('reload keeps plugins', 'plugins 5/5 alive' in t and 'fetch' in t and 'git' in t, t)
+check('reload keeps plugins', alive(t, 5) and 'fetch' in t and 'git' in t, t)
 t = tool('run', {'cmd': 'pwd; a=(x y); echo ${a[0]}'})
 check('reload keeps dir and rc', t.startswith('/tmp\nx\n'), t)
 # パッケージを外した: 止まったとは言わず、なくなったと 1 度だけ
@@ -158,7 +170,7 @@ time.sleep(2.5)
 t = tool('read', {'path': f, 'limit': 1})
 check('a plugin was uninstalled', 'no longer installed: aish-fetch' in t and 'only' not in t, t)
 t = tool('check', {})
-check('  and is forgotten', 'plugins 4/4 alive' in t and 'stopped' not in t, t)
+check('  and is forgotten', alive(t, 4) and 'stopped' not in t, t)
 
 p.stdin.close()
 p.wait(timeout=10)

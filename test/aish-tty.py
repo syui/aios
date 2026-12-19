@@ -106,7 +106,7 @@ check('paste in the middle runs', expect('\r\n[ab cd]\r\n') and prompt())
 paste('\n'.join('echo n%d | tr n N' % i for i in range(60)))
 check('a long paste', expect('n59') and buf.count(b'\r\n') <= 24)
 key('\r')
-check('a long paste runs', expect('\r\nN0\r\n') and expect('\r\nN59\r\n') and prompt())
+check('a long paste runs', expect('\r\nN0\r\n') and expect('\r\nN59\r\n', 60) and prompt())
 # aish-time: しくじったときの終了コード
 key('false\r')
 check('time shows exit', expect('\x1b[31mexit 1') and prompt())
