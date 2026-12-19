@@ -11,8 +11,8 @@
 // - 時刻と RTO は Linux の jiffies (手本と同じ HZ 250、起きたときに 300 秒前から数える INITIAL_JIFFIES) で
 // - まだ見ないもの: 窓が広がること (tcp_grow_window と tcp_rcv_space_adjust: Linux は受けた skb の truesize で決める)、
 //   SACK と reordering の数え、受ける側の RTT (tcpi_rcv_rtt)、送りが詰まっていた時間 (busy、rwnd_limited、
-//   sndbuf_limited)。輻輳の制御は持たない (cwnd は Linux のはじめの 10 のまま、外のものは相手の窓の segment の数):
-//   名前は TCP_CONGESTION で決めたもの (cubic か reno) を見せるだけ
+//   sndbuf_limited)。中どうしのものは輻輳の制御を持たない (cwnd は Linux のはじめの 10 のまま): 名前は TCP_CONGESTION で
+//   決めたもの (cubic か reno) を見せるだけ。外のものは smoltcp の輻輳制御 (Linux と同じ CUBIC か Reno) の cwnd と ssthresh
 
 use alloc::vec::Vec;
 

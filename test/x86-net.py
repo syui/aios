@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# x86_64 のカーネルの TCP の受ける側を、本物の LAN のように遅れのある相手で見る: python3 test/x86-net.py BUSYBOX
+# x86_64 のカーネルの TCP の受ける側と送る側を、本物の LAN のように遅れのある相手で見る: python3 test/x86-net.py BUSYBOX
 #   BUSYBOX は静的な x86_64 のもの (httpd か nc -l)。カーネルはここでビルドする (AIOS_KERNEL に ELF があればそれを)。
 #   QEMU のつなぎかた (user) は SYN-ACK にすぐ答えるので、ここではイーサネットのフレームを自分でやりとりする (-netdev dgram。
 #   QEMU 7.2 から)。DHCP も ARP も TCP の 3 つの手もこの中の小さな相手が話す。終わりに電源ボタンを押して、止まるかも見る
@@ -31,6 +31,8 @@ i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -g
 # 時計を進める cpu0 で: ほかの CPU はみな休んでいて、ロックを待つものがいない
 [ "$die" = lockup ] && { taskset 1 sh -c 'echo lockup > /proc/ai/ctl' || echo lockup > /proc/ai/ctl; }
 dd if=/dev/urandom of=/www/big bs=1k count=1024 2>/dev/null
+dd if=/dev/urandom of=/www/out bs=1k count=12288 2>/dev/null
+echo "out: $(md5sum /www/out | cut -d' ' -f1)"
 httpd -p 80 -h /www
 for f in far lossy; do echo "$f: $(wget -q -O - http://10.0.9.1/$f | md5sum)"; done
 for e in /sys/class/input/input*; do echo "input: $(cat $e/name) $(readlink -f $e | sed 's,.*/devices/,,; s,input/input.*,input,')"; done
@@ -214,6 +216,74 @@ class Peer:
                 return body.split(b"\r\n\r\n", 1)[-1].decode(errors="replace")
         return "broken off after %d bytes: %s" % (len(body), [g[3:6] for g in self.got if g[2] == sport][:6])
 
+    def far_get(self, sport, path, lose=()):
+        """RTT 秒はなれた相手として aios の httpd から落とす (aios が送る側): 届いたものを RTT 秒あとに見て、2 つに 1 つ
+        ACK を返す (穴があれば、すぐに SACK をつけて)。窓は 8 MiB (wscale 7)。lose 番目の新しいセグメントは、はじめの
+        1 度は落とす。(中身、かかった秒、もう見た番号でまた来たセグメントの数)"""
+        self.tcp(sport, 80, 1000, 0, SYN, opt=b"\x02\x04\x05\xb4\x01\x03\x03\x07\x01\x01\x04\x02")
+        a = self.wait(sport, lambda g: g[5] & SYN, 5)
+        if not a:
+            return None, 0, 0
+        req, base = b"GET " + path + b" HTTP/1.0\r\n\r\n", a[3] + 1
+        me = 1001 + len(req)
+        self.tcp(sport, 80, 1001, base, ACK)
+        t0 = time.time()
+        self.tcp(sport, 80, 1001, base, ACK | PSH, req)
+        data, rng, seen, pend, dup, fin, owed, owed_at, i, end = {}, [], set(), [], 0, None, 0, 0, 0, time.time() + 60
+
+        def ack(last=None):
+            nxt = rng[0][1] if rng and rng[0][0] == 0 else 0
+            blocks = sorted((r for r in rng if r[0] > 0), key=lambda r: not (last is not None and r[0] <= last < r[1]))[:3]
+            opt = b"\x01\x01\x05" + bytes([2 + 8 * len(blocks)]) + b"".join(struct.pack("!II", (base + x) & 0xffffffff, (base + y) & 0xffffffff) for x, y in blocks) if blocks else b""
+            self.tcp(sport, 80, me, base + nxt, ACK, opt=opt)
+
+        while time.time() < end:
+            with self.cv:
+                if i >= len(self.got):
+                    self.cv.wait(0.002)
+                new, i = self.got[i:], len(self.got)
+            pend += [(g[0] + RTT, g) for g in new if g[2] == sport and not g[5] & SYN and (g[6] or g[5] & FIN)]
+            now = time.time()
+            k = next((k for k, p in enumerate(pend) if p[0] > now), len(pend))
+            due, pend = pend[:k], pend[k:]
+            for _, g in due:
+                seq = (g[3] - base) & 0xffffffff
+                if seq not in seen and len(seen) in lose:
+                    seen.add(seq)
+                    continue
+                dup += seq in seen
+                seen.add(seq)
+                old = rng[0][1] if rng and rng[0][0] == 0 else 0
+                data[seq] = g[6]
+                if g[5] & FIN:
+                    fin = seq + len(g[6])
+                rng = sorted(rng + [[seq, seq + len(g[6]) + (g[5] & FIN)]])
+                merged = []
+                for r in rng:
+                    if merged and r[0] <= merged[-1][1]:
+                        merged[-1][1] = max(merged[-1][1], r[1])
+                    else:
+                        merged.append(r)
+                rng = merged
+                nxt = rng[0][1] if rng and rng[0][0] == 0 else 0
+                if fin is not None and nxt == fin + 1:
+                    self.tcp(sport, 80, me, base + nxt, ACK | FIN)
+                    took = time.time() - t0
+                    body = bytearray(fin)
+                    for at, d in data.items():
+                        body[at:at + len(d)] = d
+                    return bytes(body).split(b"\r\n\r\n", 1)[-1], took, dup
+                # 穴があるか、穴がうまったら、すぐ。ほかは 2 つに 1 つ (Linux の __tcp_ack_snd_check)
+                owed += 1
+                if seq != old or len(rng) > 1 or nxt - old > len(g[6]) or owed >= 2:
+                    ack(seq)
+                    owed = 0
+                elif owed == 1:
+                    owed_at = now
+            if owed and now - owed_at > 0.04:
+                ack()
+                owed = 0
+        return None, time.time() - t0, dup
 
     def bulk(self, sport, late, lose=(), win=65535):
         """1 MiB を受けとる。ACK は late 秒おきにまとめて、lose 番目の (新しい) セグメントははじめの 1 度は落とす。
@@ -344,6 +414,13 @@ def main():
             took, whole = peer.took.get(name), "%s: %s" % (name, hashlib.md5(far_bytes()).hexdigest()) in text()
             check("12 MiB from a peer 200 ms away%s, in less than %d s" % (" that loses some" if name == "lossy" else "", most), whole and took and took < most, (whole, took))
             print("   %s: %s s" % (name, took and round(took, 1)))
+        # 32 KB の箱のままなら、1 往復 0.2 秒に 32 KB なので 77 秒かかる
+        sum_out = next((l.split()[1] for l in text().split("\n") if l.startswith("out: ")), None)
+        for name, sport, lose, most in (("", 6000, (), 12), (" that loses some", 6010, (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000), 20)):
+            body, took, dup = peer.far_get(sport, b"/out", lose)
+            whole = body is not None and hashlib.md5(body).hexdigest() == sum_out
+            check("12 MiB to a peer 200 ms away%s, in less than %d s" % (name, most), whole and took < most, (whole, took, dup))
+            print("   to%s: %s s, %d segments again" % (name and " lossy", round(took, 1), dup))
         for k, late in enumerate((0, 0.02, 0.3)):
             r = [peer.fetch(2000 + k * 10 + i, late) for i in range(3)]
             check("a connection whose ACK comes %d ms after the SYN-ACK" % (late * 1000), r == ["hello"] * 3, r)
