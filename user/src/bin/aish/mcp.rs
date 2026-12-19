@@ -343,10 +343,25 @@ impl Shell {
         tools
     }
 
+    /// ツールの知らない引数。黙って捨てると、頼んだことがされていないのに気づけない (timeout と書いて、timeout_ms の
+    /// 既定の 10 秒だけ待った)
+    fn unknown_argument(&self, name: &str, args: &Value) -> Option<String> {
+        let tool = self.mcp_tools().into_iter().find(|t| t["name"] == name)?;
+        let known = tool["inputSchema"]["properties"].as_object()?;
+        let bad: Vec<&str> = args.as_object()?.keys().filter(|k| !known.contains_key(*k)).map(|k| k.as_str()).collect();
+        if bad.is_empty() {
+            return None;
+        }
+        let takes: Vec<&str> = known.keys().map(|k| k.as_str()).collect();
+        Some(format!("{}: unknown argument {} (it takes: {})", name, bad.join(", "), takes.join(", ")))
+    }
+
     fn mcp_call(&mut self, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or("");
         let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
-        let r = if name == "run" {
+        let r = if let Some(e) = self.unknown_argument(name, &args) {
+            json!({ "error": e })
+        } else if name == "run" {
             if args["bg"].as_bool().unwrap_or(false) { self.mcp_bg(&args) } else { quiet(self.mcp_run(&args)) }
         } else if name == "job" {
             mcp_job(&args)

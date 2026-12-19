@@ -32,8 +32,17 @@ def term(before='', **a):
         return {'error': 'no answer: ' + out}
 
 
+def terms(*calls):
+    """1 つのつながりで、つづけて"""
+    ask = '{"ev":"hello","version":2}\n' + ''.join(json.dumps({'ev': 'tool', 'name': 'term', 'args': a, 'pwd': '/tmp'}) + '\n' for a in calls)
+    out = sh('echo %s | base64 -d | aish-term | tail -%d | base64' % (base64.b64encode(ask.encode()).decode(), len(calls)), 60)
+    return [json.loads(l) for l in base64.b64decode(re.sub(r'\s', '', out)).splitlines()]
+
+
 def steps(q):
-    sh('sudo cp /tmp/aiterm /tmp/aish-term /usr/bin/; sudo cp /tmp/aish /usr/bin/aish.new; sudo mv /usr/bin/aish.new /usr/bin/aish')
+    # 動いているもの (aish、aiwm のバーの aibox) は、名前をかえて入れかえる
+    r = sh('for x in aiterm aish-term aish aibox; do sudo cp /tmp/$x /usr/bin/$x.new && sudo mv /usr/bin/$x.new /usr/bin/$x || echo FAILED $x; done')
+    check('the new programs are in place', 'FAILED' not in r, r)
     r = term()
     check('no window yet', 'open one' in r.get('error', ''), r)
     r = term(open='ai')
@@ -43,6 +52,9 @@ def steps(q):
     r = term(keys='echo $((6 * 7)) "日本" a\\<b<CR>', wait='42 日本 a<b')
     check('type and read what came out', r.get('ok') is True and '42 日本 a<b' in r['text'].split('\n'), r)
     check('  the cursor is on the last line', r.get('line') == len(r['text'].split('\n')), r)
+    t0 = time.time()
+    r = term(keys='no-such-command<CR>', wait='never')
+    check('waiting ends when the command failed', r.get('ok') is False and r.get('status') == 127 and time.time() - t0 < 5, (time.time() - t0, r))
     t0 = time.time()
     r = term(keys='sleep 2; echo DONE<CR>', wait='DONE')
     check('waiting is not fooled by the typed line', r.get('ok') is True and 'DONE' in r['text'].split('\n') and time.time() - t0 > 2, (time.time() - t0, r))
@@ -69,7 +81,7 @@ def steps(q):
     check('  long: the head and the tail', r.get('out', '').startswith('1\n2\n') and r['out'].endswith('\n2999\n3000') and 'lines cut' in r['out'] and len(r['out']) < 7000, r)
     r = term(cmd='echo "open')
     check('  not complete: it did not run', 'not complete' in r.get('error', '') and term().get('shell') == 'prompt', r)
-    r = term(cmd='echo a; sleep 2; echo b; false', timeout_ms=500)
+    r = term(cmd='echo a; sleep 6; echo b; false', timeout_ms=500)
     check('  still running', r.get('running') is True and r['out'] == 'a', r)
     check('    and busy', 'busy' in term(cmd='echo x').get('error', ''), r)
     r = term(timeout_ms=9000)
@@ -89,6 +101,8 @@ def steps(q):
     check('look without a name: the list', [w['window'] for w in r.get('windows', [])] == ['ai', 'two'], r)
     r = term(keys='x')
     check('  typing needs a name', 'give window' in r.get('error', ''), r)
+    r = terms(dict(window='ai', cmd='x=here'), {}, dict(cmd='echo $x'))
+    check('  but not after it was given once', r[2].get('window') == 'ai' and r[2].get('out') == 'here' and len(r[1].get('windows', [])) == 2, r)
     was = term(window='two')['text']
     long = ''.join(chr(97 + i % 26) for i in range(1500))
     r = term(window='ai', keys='clear; echo %s | md5sum<CR>' % long, wait='  -')
@@ -132,12 +146,14 @@ def steps(q):
     check('a killed one leaves a file, not a window', 'aiterm.ai' in r[0] and 'no aiterm window' in r[1].get('error', ''), r)
     r = term(open='ai')
     check('  and its name can be used again', r.get('window') == 'ai', r)
+    r = terms(dict(open='none', room='nothere'), dict(keys='<CR>'))
+    check('no such room: the window tells', r[0].get('ended') is True and 'no such room' in r[0]['text'] and r[1] == {'window': 'none', 'closed': True}, r)
 
 
 if __name__ == '__main__':
     subprocess.run(['cargo', 'build', '-q', '--release', '--target', 'aarch64-unknown-linux-musl', '-p', 'aish-term'], cwd=ROOT + '/shell', check=True)
-    subprocess.run(['cargo', 'build', '-q', '--release', '--target', 'aarch64-unknown-linux-musl', '--bin', 'aish'], cwd=ROOT + '/user', check=True)
-    wall.BINS += [os.path.relpath(PLUGIN, TGT), os.path.relpath(AISH, TGT)]
+    subprocess.run(['cargo', 'build', '-q', '--release', '--target', 'aarch64-unknown-linux-musl', '--bin', 'aish', '--bin', 'aibox'], cwd=ROOT + '/user', check=True)
+    wall.BINS += [os.path.relpath(PLUGIN, TGT), os.path.relpath(AISH, TGT), os.path.relpath(os.path.dirname(AISH) + '/aibox', TGT)]
     wall.CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()) + 'output * bg #203040 solid_color\n'
     wall.steps = steps
     wall.main()
