@@ -1,130 +1,40 @@
-use crate::{socket::tcp::RttEstimator, time::Instant};
+//! aios: Linux's reno (net/ipv4/tcp_cong.c: tcp_reno_ssthresh and tcp_reno_cong_avoid, the defaults of [Controller]):
+//! one segment more for each one ACKed up to ssthresh, then one more for a window ACKed; half the window after a loss.
 
 use super::Controller;
 
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct Reno {
-    cwnd: usize,
-    min_cwnd: usize,
-    ssthresh: usize,
-    rwnd: usize,
-}
+pub struct Reno;
 
 impl Reno {
     pub fn new() -> Self {
-        Reno {
-            cwnd: 1024 * 2,
-            min_cwnd: 1024 * 2,
-            ssthresh: usize::MAX,
-            rwnd: 64 * 1024,
-        }
+        Reno
     }
 }
 
-impl Controller for Reno {
-    fn window(&self) -> usize {
-        self.cwnd
-    }
-
-    fn on_ack(&mut self, _now: Instant, len: usize, _rtt: &RttEstimator) {
-        let len = if self.cwnd < self.ssthresh {
-            // Slow start.
-            len
-        } else {
-            self.ssthresh = self.cwnd;
-            self.min_cwnd
-        };
-
-        self.cwnd = self
-            .cwnd
-            .saturating_add(len)
-            .min(self.rwnd)
-            .max(self.min_cwnd);
-    }
-
-    fn on_duplicate_ack(&mut self, _now: Instant) {
-        self.ssthresh = (self.cwnd >> 1).max(self.min_cwnd);
-    }
-
-    fn on_retransmit(&mut self, _now: Instant) {
-        self.cwnd = (self.cwnd >> 1).max(self.min_cwnd);
-    }
-
-    fn set_mss(&mut self, mss: usize) {
-        self.min_cwnd = mss;
-    }
-
-    fn set_remote_window(&mut self, remote_window: usize) {
-        if self.rwnd < remote_window {
-            self.rwnd = remote_window;
-        }
-    }
-}
+impl Controller for Reno {}
 
 #[cfg(test)]
 mod test {
-    use crate::time::Instant;
-
+    use super::super::Window;
     use super::*;
 
     #[test]
     fn test_reno() {
-        let remote_window = 64 * 1024;
-        let now = Instant::from_millis(0);
-
-        for i in 0..10 {
-            for j in 0..9 {
-                let mut reno = Reno::new();
-                reno.set_mss(1480);
-
-                // Set remote window.
-                reno.set_remote_window(remote_window);
-
-                reno.on_ack(now, 4096, &RttEstimator::default());
-
-                let mut n = i;
-                for _ in 0..j {
-                    n *= i;
-                }
-
-                if i & 1 == 0 {
-                    reno.on_retransmit(now);
-                } else {
-                    reno.on_duplicate_ack(now);
-                }
-
-                let elapsed = Instant::from_millis(1000);
-                reno.on_ack(elapsed, n, &RttEstimator::default());
-
-                let cwnd = reno.window();
-                println!("Reno: elapsed = {}, cwnd = {}", elapsed, cwnd);
-
-                assert!(cwnd >= reno.min_cwnd);
-                assert!(reno.window() <= remote_window);
-            }
-        }
-    }
-
-    #[test]
-    fn reno_min_cwnd() {
-        let remote_window = 64 * 1024;
-        let now = Instant::from_millis(0);
-
-        let mut reno = Reno::new();
-        reno.set_remote_window(remote_window);
-
-        for _ in 0..100 {
-            reno.on_retransmit(now);
-            assert!(reno.window() >= reno.min_cwnd);
-        }
-    }
-
-    #[test]
-    fn reno_set_rwnd() {
-        let mut reno = Reno::new();
-        reno.set_remote_window(64 * 1024 * 1024);
-
-        println!("{reno:?}");
+        let mut r = Reno::new();
+        let mut w = Window::new();
+        // Slow start: twice as much each round trip
+        r.cong_avoid(&mut w, 1, 10);
+        assert_eq!(w.cwnd, 20);
+        // A loss: half
+        w.ssthresh = r.ssthresh(&w);
+        w.cwnd = w.ssthresh;
+        assert_eq!(w.cwnd, 10);
+        // One more for a window ACKed
+        r.cong_avoid(&mut w, 2, 10);
+        assert_eq!(w.cwnd, 11);
+        w.cwnd = 3;
+        assert_eq!(r.ssthresh(&w), 2);
     }
 }

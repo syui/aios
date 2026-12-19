@@ -17,10 +17,19 @@ tick ごとに足す)。つながりかけとつながったものは backlog + 
 8 MiB まで (SO_RCVBUF を決めたものはその半分)、みなの箱をあわせて RAM の 16 分の 1 まで。はじめの窓の倍率 (window scale) は上限から。
 穴は 32 まで覚え、SACK は 3 つまで返す。
 
+送る箱は 32 KiB で始めて、いっぱいになったら輻輳の窓 (cwnd) に合わせて広げる (inet.rs の `ext_grow_tx`。Linux の
+tcp_sndbuf_expand と同じ 2 × max(10, cwnd) セグメントで、tcp_wmem[2] の 4 MiB まで。SO_SNDBUF を決めたものはその半分まで、みなの
+箱をあわせて RAM の 16 分の 1 まで)。32 KiB のままだと、往復 0.2 秒の相手へは 1 本 0.16 MB/s で頭打ちだった。出すのは、相手の
+窓と輻輳の窓の小さいほう。輻輳制御は写しの smoltcp で Linux と同じに書きなおした CUBIC (TCP_CONGESTION で reno も。
+kernel/vendor/smoltcp/AIOS.md): 窓はセグメントで数えて、はじめは 10。slow start は ACK されただけ増やし、重複 ACK 3 つで 70%
+(reno は半分)、時間切れで 1 にして slow start から。そのあとの増やしかたは tcp_cubic.c と同じ整数の計算。窓を使いきっていない
+あいだは増やさず、RTO より長くデータを送らなかったら小さくする。tcp_info の snd_cwnd と snd_ssthresh はこの窓。
+
 たしかめ: `python3 test/x86-net.py BUSYBOX` は、QEMU の user のつなぎかた (SYN-ACK にすぐ答える) では見えないところを、
 イーサネットのフレームを自分で話す相手で見る: ACK の遅い相手、つながりかけのまま答えない相手、いちどにたくさんの SYN、ACK を
 ためる相手にむだに送りなおさないこと、落ちた 1 つだけを送りなおすこと、200 ms はなれた相手から (落ちるものがあっても) 速く
-落とせること (12 MiB が 2.7 秒。64 KiB の箱のままだと 50 秒)。
+落とせること (12 MiB が 2.7 秒。64 KiB の箱のままだと 50 秒)、200 ms はなれた相手へ (落ちるものがあっても) 速く送れること
+(12 MiB が 3.2 秒、落ちるものがあれば 14 秒。同じ相手へ Linux 7.3.9 は 2.4 秒と 12 秒。32 KiB の箱のままだと 77 秒)。
 
 外の相手が答えなくなったら、Linux と同じころにあきらめる: connect は SYN を 1、2、3、4、5、7、11、19、35、67 秒に送りなおして
 131 秒で ETIMEDOUT (TCP_SYNCNT、TCP_USER_TIMEOUT があればそのとおりに)、つながったあとは tcp_retries2 (924.6 秒)、close した
@@ -49,8 +58,9 @@ padding (Pad1 と PadN) は続けて 7 バイトまでで中は 0、ほかのオ
 Linux に同じことをする。
 
 まだ: 相手の MAC をまだ知らないときの RST と echo の答え
-(Linux は arp_queue で待たせる。aios は捨てて、次のものから)、SYN cookie、輻輳制御 (送りの行列が 32 KiB までなので、出して
-いるのもそこまで)。
+(Linux は arp_queue で待たせる。aios は捨てて、次のものから)、SYN cookie。輻輳制御の HyStart (smoltcp は RTT を 1 往復に 1 度、
+ms でしか測らないので、slow start は落ちるまで)、PRR (fast recovery では窓を一度に下げる)、SACK を見て穴をまとめて送りなおすこと
+(SACK のない Reno のように、穴は 1 往復に 1 つ)、送らないあいだに窓をちぢめること (tcp_cwnd_application_limited)。
 
 ## ファイアウォール (nftables)
 
@@ -334,9 +344,10 @@ INET_DIAG_INFO で出す。TCP のソケットにはそのあと INET_DIAG_CONG 
   segs_out 2 と segs_in 1、accept の子は segs_out 0 と segs_in 2
 - listen のソケットは状態と unacked (accept を待つ数) と sacked (backlog) だけ。pacing_rate は mss × cwnd / srtt の 2 倍
 - TCP_CONGESTION: 読むと 16 バイト (NUL でうめる)、書けるのは cubic と reno の名前だけ (ほかは ENOENT、長さ 0 は EINVAL)。
-  accept の子は listen のものを受けつぐ。混みのしくみそのものはなく、cwnd は 10 のまま。TCP_CC_INFO は長さ 0。
+  accept の子は listen のものを受けつぐ。中どうしのものに混みのしくみはなく、cwnd は 10 のまま (eth0 のものは smoltcp の
+  CUBIC か Reno で、TCP_CONGESTION はつながったあとでも変えられる)。TCP_CC_INFO は長さ 0。
   UDP の TCP_INFO は EOPNOTSUPP
-- eth0 の TCP は smoltcp の `aios_info` (送った・受けたセグメントとバイト、RTT、RTO、窓の倍率、SACK、時刻の使い方。
+- eth0 の TCP は smoltcp の `aios_info` (送った・受けたセグメントとバイト、RTT、RTO、窓の倍率、SACK、時刻の使い方、cwnd と ssthresh。
   kernel/vendor/smoltcp/AIOS.md) から
 - まだないもの: データのあとで窓が広がること (Linux は受けた skb の truesize から scaling_ratio を出しなおして広げる。
   test/tcpinfo.c はデータのあとの窓の数を出さない)、SACK と reordering、rcv_rtt、busy / rwnd_limited / sndbuf_limited の時間

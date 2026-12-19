@@ -1,312 +1,265 @@
-use crate::time::Instant;
+//! aios: Linux's CUBIC (net/ipv4/tcp_cubic.c, RFC 9438), in integers as Linux computes it, with HZ 1000. After a loss
+//! the window grows back along a cubic curve: slowly near the window where the loss was (`last_max_cwnd`), fast away
+//! from it; never slower than Reno would (TCP friendliness). HyStart is not done (smoltcp measures the RTT once a round
+//! trip, in ms): slow start ends at the first loss.
 
-use super::Controller;
+use super::{Controller, Window};
 
-// Constants for the Cubic congestion control algorithm.
-// See RFC 8312.
-const BETA_CUBIC: f64 = 0.7;
-const C: f64 = 0.4;
+const BICTCP_BETA_SCALE: u32 = 1024;
+/// BIC HZ: time is counted in 1/1024 s
+const BICTCP_HZ: u32 = 10;
+const HZ: u64 = 1000;
+/// Linux's module parameters (the defaults): beta = 717/1024, C = 41/1024 * 10
+const BETA: u32 = 717;
+const BIC_SCALE: u64 = 41;
+/// Linux's cubictcp_register
+const BETA_SCALE: u32 = 8 * (BICTCP_BETA_SCALE + BETA) / 3 / (BICTCP_BETA_SCALE - BETA);
+const CUBE_RTT_SCALE: u64 = BIC_SCALE * 10;
+const CUBE_FACTOR: u64 = (1u64 << (10 + 3 * BICTCP_HZ)) / CUBE_RTT_SCALE;
 
-#[derive(Debug)]
+/// Linux's struct bictcp
+#[derive(Debug, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Cubic {
-    cwnd: usize,     // Congestion window
-    min_cwnd: usize, // The minimum size of congestion window
-    w_max: usize,    // Window size just before congestion
-    recovery_start: Option<Instant>,
-    rwnd: usize, // Remote window
-    last_update: Instant,
-    ssthresh: usize,
+    /// Increase cwnd by 1 after this many ACKed segments
+    cnt: u32,
+    /// The window before the last loss
+    last_max_cwnd: u32,
+    /// The window and the time (ms) when cnt was last computed
+    last_cwnd: u32,
+    last_time: u64,
+    /// The top of the curve, and the time to reach it (1/1024 s)
+    bic_origin_point: u32,
+    bic_k: u32,
+    /// The least RTT (ms; Linux: µs)
+    delay_min: u32,
+    /// When this curve began (ms; 0: not yet)
+    epoch_start: u64,
+    /// ACKed segments, and the window Reno would have
+    ack_cnt: u32,
+    tcp_cwnd: u32,
 }
 
 impl Cubic {
     pub fn new() -> Cubic {
-        Cubic {
-            cwnd: 1024 * 2,
-            min_cwnd: 1024 * 2,
-            w_max: 1024 * 2,
-            recovery_start: None,
-            rwnd: 64 * 1024,
-            last_update: Instant::from_millis(0),
-            ssthresh: usize::MAX,
-        }
+        Cubic::default()
     }
+
+    /// Linux's bictcp_update
+    fn update(&mut self, cwnd: u32, acked: u32, now: u64) {
+        self.ack_cnt = self.ack_cnt.wrapping_add(acked);
+
+        if self.last_cwnd == cwnd && now.wrapping_sub(self.last_time) <= HZ / 32 {
+            return;
+        }
+
+        // The cubic function can update cnt at most once a jiffy; a cut sets epoch_start to 0, which computes it again.
+        if !(self.epoch_start != 0 && now == self.last_time) {
+            self.last_cwnd = cwnd;
+            self.last_time = now;
+
+            if self.epoch_start == 0 {
+                self.epoch_start = now;
+                self.ack_cnt = acked;
+                self.tcp_cwnd = cwnd;
+
+                if self.last_max_cwnd <= cwnd {
+                    self.bic_k = 0;
+                    self.bic_origin_point = cwnd;
+                } else {
+                    // (wmax - cwnd) * (srtt>>3 / HZ) / c * 2^(3*bictcp_HZ)
+                    self.bic_k = cubic_root(CUBE_FACTOR * (self.last_max_cwnd - cwnd) as u64);
+                    self.bic_origin_point = self.last_max_cwnd;
+                }
+            }
+
+            // c/rtt * (t - K)^3, t in 1/1024 s
+            let mut t = now.wrapping_sub(self.epoch_start) as u32 as u64;
+            t += self.delay_min as u64;
+            t <<= BICTCP_HZ;
+            t /= HZ;
+
+            let k = self.bic_k as u64;
+            let offs = if t < k { k - t } else { t - k };
+            let delta = (CUBE_RTT_SCALE.wrapping_mul(offs).wrapping_mul(offs).wrapping_mul(offs) >> (10 + 3 * BICTCP_HZ)) as u32;
+            let bic_target = if t < k {
+                self.bic_origin_point.wrapping_sub(delta)
+            } else {
+                self.bic_origin_point.wrapping_add(delta)
+            };
+
+            self.cnt = if bic_target > cwnd {
+                cwnd / (bic_target - cwnd)
+            } else {
+                // a very small increment
+                100u32.wrapping_mul(cwnd)
+            };
+
+            // The first curve may be too slow while the bandwidth is not known: 5% each RTT.
+            if self.last_max_cwnd == 0 && self.cnt > 20 {
+                self.cnt = 20;
+            }
+        }
+
+        // TCP friendliness: not slower than Reno
+        let delta = cwnd.wrapping_mul(BETA_SCALE) >> 3;
+        if delta > 0 {
+            while self.ack_cnt > delta {
+                self.ack_cnt -= delta;
+                self.tcp_cwnd = self.tcp_cwnd.wrapping_add(1);
+            }
+        }
+        if self.tcp_cwnd > cwnd {
+            let max_cnt = cwnd / (self.tcp_cwnd - cwnd);
+            if self.cnt > max_cnt {
+                self.cnt = max_cnt;
+            }
+        }
+
+        // At most 1 segment for 2 ACKed: 1.5 times each RTT
+        self.cnt = self.cnt.max(2);
+    }
+}
+
+/// Linux's cubic_root: a table, then one Newton-Raphson step
+fn cubic_root(a: u64) -> u32 {
+    // cbrt(x) MSB values for x MSB values in [0..63]: v = cbrt(x << 18) - 1, cbrt(x) = (v[x] + 10) >> 6
+    const V: [u8; 64] = [
+        0, 54, 54, 54, 118, 118, 118, 118, 123, 129, 134, 138, 143, 147, 151, 156, 157, 161, 164, 168, 170, 173, 176,
+        179, 181, 185, 187, 190, 192, 194, 197, 199, 200, 202, 204, 206, 209, 211, 213, 215, 217, 219, 221, 222, 224,
+        225, 227, 229, 231, 232, 234, 236, 237, 239, 240, 242, 244, 245, 246, 248, 250, 251, 252, 254,
+    ];
+    let b = 64 - a.leading_zeros();
+    if b < 7 {
+        return (V[a as usize] as u32 + 35) >> 6;
+    }
+    let b = ((b * 84) >> 8) - 1;
+    let shift = (a >> (b * 3)) as usize;
+    let mut x = ((V[shift] as u32 + 10) << b) >> 6;
+    // x = (2x + a/x^2) / 3
+    x = 2 * x + (a / (x as u64 * (x as u64 - 1))) as u32;
+    ((x as u64 * 341) >> 10) as u32
 }
 
 impl Controller for Cubic {
-    fn window(&self) -> usize {
-        self.cwnd
-    }
-
-    fn on_retransmit(&mut self, now: Instant) {
-        self.w_max = self.cwnd;
-        self.ssthresh = self.cwnd >> 1;
-        self.recovery_start = Some(now);
-    }
-
-    fn on_duplicate_ack(&mut self, now: Instant) {
-        self.w_max = self.cwnd;
-        self.ssthresh = self.cwnd >> 1;
-        self.recovery_start = Some(now);
-    }
-
-    fn set_remote_window(&mut self, remote_window: usize) {
-        if self.rwnd < remote_window {
-            self.rwnd = remote_window;
-        }
-    }
-
-    fn on_ack(&mut self, _now: Instant, len: usize, _rtt: &crate::socket::tcp::RttEstimator) {
-        // Slow start.
-        if self.cwnd < self.ssthresh {
-            self.cwnd = self
-                .cwnd
-                .saturating_add(len)
-                .min(self.rwnd)
-                .max(self.min_cwnd);
-        }
-    }
-
-    fn pre_transmit(&mut self, now: Instant) {
-        let Some(recovery_start) = self.recovery_start else {
-            self.recovery_start = Some(now);
-            return;
-        };
-
-        let now_millis = now.total_millis();
-
-        // If the last update was less than 100ms ago, don't update the congestion window.
-        if self.last_update > recovery_start && now_millis - self.last_update.total_millis() < 100 {
-            return;
-        }
-
-        // Elapsed time since the start of the recovery phase.
-        let t = now_millis - recovery_start.total_millis();
-        if t < 0 {
-            return;
-        }
-
-        // K = (w_max * (1 - beta) / C)^(1/3)
-        let k3 = ((self.w_max as f64) * (1.0 - BETA_CUBIC)) / C;
-        let k = if let Some(k) = cube_root(k3) {
-            k
+    /// Linux's cubictcp_recalc_ssthresh, with fast convergence
+    fn ssthresh(&mut self, w: &Window) -> u32 {
+        self.epoch_start = 0;
+        self.last_max_cwnd = if w.cwnd < self.last_max_cwnd {
+            ((w.cwnd as u64 * (BICTCP_BETA_SCALE + BETA) as u64) / (2 * BICTCP_BETA_SCALE) as u64) as u32
         } else {
-            return;
+            w.cwnd
         };
-
-        // cwnd = C(T - K)^3 + w_max
-        let s = t as f64 / 1000.0 - k;
-        let s = s * s * s;
-        let cwnd = C * s + self.w_max as f64;
-
-        self.last_update = now;
-
-        self.cwnd = (cwnd as usize).max(self.min_cwnd).min(self.rwnd);
+        ((w.cwnd as u64 * BETA as u64 / BICTCP_BETA_SCALE as u64) as u32).max(2)
     }
 
-    fn set_mss(&mut self, mss: usize) {
-        self.min_cwnd = mss;
-    }
-}
-
-#[inline]
-fn abs(a: f64) -> f64 {
-    if a < 0.0 {
-        -a
-    } else {
-        a
-    }
-}
-
-/// Calculate cube root by using the Newton-Raphson method.
-fn cube_root(a: f64) -> Option<f64> {
-    if a <= 0.0 {
-        return None;
-    }
-
-    let (tolerance, init) = if a < 1_000.0 {
-        (1.0, 8.879040017426005) // cube_root(700.0)
-    } else if a < 1_000_000.0 {
-        (5.0, 88.79040017426004) // cube_root(700_000.0)
-    } else if a < 1_000_000_000.0 {
-        (50.0, 887.9040017426004) // cube_root(700_000_000.0)
-    } else if a < 1_000_000_000_000.0 {
-        (500.0, 8879.040017426003) // cube_root(700_000_000_000.0)
-    } else if a < 1_000_000_000_000_000.0 {
-        (5000.0, 88790.40017426001) // cube_root(700_000_000_000.0)
-    } else {
-        (50000.0, 887904.0017426) // cube_root(700_000_000_000_000.0)
-    };
-
-    let mut x = init; // initial value
-    let mut n = 20; // The maximum iteration
-    loop {
-        let next_x = (2.0 * x + a / (x * x)) / 3.0;
-        if abs(next_x - x) < tolerance {
-            return Some(next_x);
+    /// Linux's cubictcp_cong_avoid
+    fn cong_avoid(&mut self, w: &mut Window, now: u64, acked: u32) {
+        let mut acked = acked;
+        if w.in_slow_start() {
+            acked = w.slow_start(acked);
+            if acked == 0 {
+                return;
+            }
         }
-        x = next_x;
+        self.update(w.cwnd, acked, now);
+        let cnt = self.cnt;
+        w.cong_avoid_ai(cnt, acked);
+    }
 
-        if n == 0 {
-            return Some(next_x);
+    /// Linux's cubictcp_acked (without HyStart)
+    fn acked(&mut self, _w: &Window, now: u64, rtt: u32) {
+        // Not right after a cut
+        if self.epoch_start != 0 && now.wrapping_sub(self.epoch_start) < HZ {
+            return;
         }
+        let delay = rtt.max(1);
+        if self.delay_min == 0 || self.delay_min > delay {
+            self.delay_min = delay;
+        }
+    }
 
-        n -= 1;
+    /// Linux's cubictcp_cwnd_event_tx_start: idle for a while: move the curve on, so that the window does not jump
+    fn tx_start(&mut self, now: u64, idle: u64) {
+        if self.epoch_start != 0 && idle > 0 {
+            self.epoch_start += idle;
+            if self.epoch_start > now {
+                self.epoch_start = now;
+            }
+        }
+    }
+
+    /// Linux's bictcp_reset (cubictcp_init and TCP_CA_Loss)
+    fn reset(&mut self) {
+        *self = Cubic::default();
     }
 }
 
 #[cfg(test)]
 mod test {
-    use crate::{socket::tcp::RttEstimator, time::Instant};
-
+    use super::super::INFINITE_SSTHRESH;
     use super::*;
 
     #[test]
-    fn test_cubic() {
-        let remote_window = 64 * 1024 * 1024;
-        let now = Instant::from_millis(0);
+    fn constants() {
+        assert_eq!(BETA_SCALE, 15);
+        assert_eq!(CUBE_RTT_SCALE, 410);
+        assert_eq!(CUBE_FACTOR, 2681735677);
+    }
 
-        for i in 0..10 {
-            for j in 0..9 {
-                let mut cubic = Cubic::new();
-                // Set remote window.
-                cubic.set_remote_window(remote_window);
+    #[test]
+    fn test_cubic_root() {
+        for a in [0u64, 1, 7, 8, 63, 64, 1000, 27_000_000, 1 << 40, 123_456_789_012] {
+            let x = cubic_root(a) as f64;
+            let want = (a as f64).cbrt();
+            assert!((x - want).abs() <= want * 0.02 + 1.0, "cbrt({a}) = {x}, not {want}");
+        }
+    }
 
-                cubic.set_mss(1480);
+    #[test]
+    fn slow_start_then_cut() {
+        let mut c = Cubic::new();
+        let mut w = Window::new();
+        c.acked(&w, 1, 100);
+        c.cong_avoid(&mut w, 100, 10);
+        assert_eq!(w.cwnd, 20);
+        // A loss at 100 segments: 70, and the curve aims back at 100
+        w.cwnd = 100;
+        w.ssthresh = c.ssthresh(&w);
+        assert_eq!(w.ssthresh, 70);
+        assert_eq!(c.last_max_cwnd, 100);
+        // A second loss below the first: fast convergence
+        w.cwnd = 80;
+        c.ssthresh(&w);
+        assert_eq!(c.last_max_cwnd, 80 * 1741 / 2048);
+    }
 
-                if i & 1 == 0 {
-                    cubic.on_retransmit(now);
-                } else {
-                    cubic.on_duplicate_ack(now);
-                }
-
-                cubic.pre_transmit(now);
-
-                let mut n = i;
-                for _ in 0..j {
-                    n *= i;
-                }
-
-                let elapsed = Instant::from_millis(n);
-                cubic.pre_transmit(elapsed);
-
-                let cwnd = cubic.window();
-                println!("Cubic: elapsed = {}, cwnd = {}", elapsed, cwnd);
-
-                assert!(cwnd >= cubic.min_cwnd);
-                assert!(cubic.window() <= remote_window);
+    #[test]
+    fn grows_back_along_the_curve() {
+        let mut c = Cubic::new();
+        let mut w = Window::new();
+        c.acked(&w, 1, 100);
+        w.cwnd = 100;
+        w.ssthresh = c.ssthresh(&w);
+        w.cwnd = w.ssthresh;
+        // A window of ACKs every 100 ms
+        let mut now = 1000;
+        let mut at = Vec::new();
+        for _ in 0..100 {
+            let n = w.cwnd;
+            for _ in 0..n {
+                c.cong_avoid(&mut w, now, 1);
             }
+            at.push(w.cwnd);
+            now += 100;
         }
-    }
-
-    #[test]
-    fn cubic_time_inversion() {
-        let mut cubic = Cubic::new();
-
-        let t1 = Instant::from_micros(0);
-        let t2 = Instant::from_micros(i64::MAX);
-
-        cubic.on_retransmit(t2);
-        cubic.pre_transmit(t1);
-
-        let cwnd = cubic.window();
-        println!("Cubic:time_inversion: cwnd: {}, cubic: {cubic:?}", cwnd);
-
-        assert!(cwnd >= cubic.min_cwnd);
-        assert!(cwnd <= cubic.rwnd);
-    }
-
-    #[test]
-    fn cubic_long_elapsed_time() {
-        let mut cubic = Cubic::new();
-
-        let t1 = Instant::from_millis(0);
-        let t2 = Instant::from_micros(i64::MAX);
-
-        cubic.on_retransmit(t1);
-        cubic.pre_transmit(t2);
-
-        let cwnd = cubic.window();
-        println!("Cubic:long_elapsed_time: cwnd: {}", cwnd);
-
-        assert!(cwnd >= cubic.min_cwnd);
-        assert!(cwnd <= cubic.rwnd);
-    }
-
-    #[test]
-    fn cubic_last_update() {
-        let mut cubic = Cubic::new();
-
-        let t1 = Instant::from_millis(0);
-        let t2 = Instant::from_millis(100);
-        let t3 = Instant::from_millis(199);
-        let t4 = Instant::from_millis(20000);
-
-        cubic.on_retransmit(t1);
-
-        cubic.pre_transmit(t2);
-        let cwnd2 = cubic.window();
-
-        cubic.pre_transmit(t3);
-        let cwnd3 = cubic.window();
-
-        cubic.pre_transmit(t4);
-        let cwnd4 = cubic.window();
-
-        println!(
-            "Cubic:last_update: cwnd2: {}, cwnd3: {}, cwnd4: {}",
-            cwnd2, cwnd3, cwnd4
-        );
-
-        assert_eq!(cwnd2, cwnd3);
-        assert_ne!(cwnd2, cwnd4);
-    }
-
-    #[test]
-    fn cubic_slow_start() {
-        let mut cubic = Cubic::new();
-
-        let t1 = Instant::from_micros(0);
-
-        let cwnd = cubic.window();
-        let ack_len = 1024;
-
-        cubic.on_ack(t1, ack_len, &RttEstimator::default());
-
-        assert!(cubic.window() > cwnd);
-
-        for i in 1..1000 {
-            let t2 = Instant::from_micros(i);
-            cubic.on_ack(t2, ack_len * 100, &RttEstimator::default());
-            assert!(cubic.window() <= cubic.rwnd);
-        }
-
-        let t3 = Instant::from_micros(2000);
-
-        let cwnd = cubic.window();
-        cubic.on_retransmit(t3);
-        assert_eq!(cwnd >> 1, cubic.ssthresh);
-    }
-
-    #[test]
-    fn cubic_pre_transmit() {
-        let mut cubic = Cubic::new();
-        cubic.pre_transmit(Instant::from_micros(2000));
-    }
-
-    #[test]
-    fn test_cube_root() {
-        for n in (1..1000000).step_by(99) {
-            let a = n as f64;
-            let a = a * a * a;
-            let result = cube_root(a);
-            println!("cube_root({a}) = {}", result.unwrap());
-        }
-    }
-
-    #[test]
-    #[should_panic]
-    fn cube_root_zero() {
-        cube_root(0.0).unwrap();
+        // Fast at first, then flat around 100 (K = cbrt(30 / 0.4) = 4.2 s: the curve is within 2 segments of it from
+        // 2.6 s to 5.8 s), then faster again
+        assert!(at[4] >= 80, "{:?}", at);
+        let near = at.iter().position(|&x| x >= 99).unwrap();
+        assert!((20..=35).contains(&near), "{:?}", at);
+        assert!(at[near + 20] <= 102, "{:?}", at);
+        assert!(*at.last().unwrap() > 150, "{:?}", at);
+        assert!(w.ssthresh < INFINITE_SSTHRESH);
     }
 }

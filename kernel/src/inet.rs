@@ -6963,6 +6963,10 @@ pub fn setsockopt(u: &InetRef, level: i32, opt: i32, val: &[u8]) -> R {
                 return Err(-2); // ENOENT
             };
             u.borrow_mut().ti.cong = i as u8;
+            // 外のつながりは、その輻輳制御を変える (窓はそのまま: Linux の tcp_reinit_congestion_control)
+            if let Some(h) = u.borrow().ext.filter(|_| net::get().is_some()) {
+                tcp_sock(h).set_congestion_control(ext_cong(i as u8));
+            }
             Ok(0)
         }
         IPPROTO_TCP if tcp => {
@@ -8273,7 +8277,8 @@ fn ext_tcp_info(s: &Inet, h: SocketHandle) -> crate::tcpinfo::Info {
     t.rcv_wnd = i.rcv_wnd as u32;
     t.rcv_ssthresh = t.rcv_wnd;
     t.rcv_space = t.rcv_wnd;
-    t.snd_cwnd = (i.snd_wnd as u32).div_ceil(mss).max(1);
+    t.snd_cwnd = i.cwnd;
+    t.snd_ssthresh = i.ssthresh;
     t.total_retrans = a.total_retrans;
     t.bytes_acked = a.bytes_acked;
     t.bytes_received = a.bytes_received + i.fin_received as u64;
@@ -8398,7 +8403,11 @@ pub fn counts() -> Counts {
 /// 外の TCP の受ける箱のはじめの大きさ。相手は 1 往復に箱 1 つ分しか送れないので、遠い相手から速く来るものは広げる
 /// (smoltcp の rx_want: Linux の tcp_rcv_space_adjust)
 const EXT_RX: usize = 64 * 1024;
+/// 送る箱のはじめの大きさ。こちらも 1 往復に箱 1 つ分しか送れないので、いっぱいになったら輻輳の窓に合わせて広げる
+/// (ext_grow_tx)
 const EXT_TX: usize = 32 * 1024;
+/// 送る箱をどこまで広げるか (Linux の tcp_wmem[2])
+const EXT_TX_MAX: usize = 4 << 20;
 /// 受ける箱をどこまで広げるか (Linux の tcp_rmem[2] の半分が窓になるのと同じくらい: RAM の 256 分の 1 で、8 MiB まで)
 const EXT_RX_MAX: usize = 8 << 20;
 
@@ -8410,10 +8419,54 @@ fn ext_rx_max(s: &Inet) -> usize {
 }
 
 /// 外の TCP のソケット (smoltcp の)
-fn ext_socket(rx_max: usize) -> tcp::Socket<'static> {
+fn ext_socket(s: &Inet) -> tcp::Socket<'static> {
     let mut sock = tcp::Socket::new(tcp::SocketBuffer::new(alloc::vec![0; EXT_RX]), tcp::SocketBuffer::new(alloc::vec![0; EXT_TX]));
-    sock.set_rx_max(rx_max);
+    sock.set_rx_max(ext_rx_max(s));
+    sock.set_congestion_control(ext_cong(s.ti.cong));
     sock
+}
+
+/// TCP_CONGESTION (tcpinfo::CONG の番号) の smoltcp の輻輳制御 (どちらも Linux と同じ、segment で数えるもの)
+fn ext_cong(i: u8) -> tcp::CongestionControl {
+    if crate::tcpinfo::CONG[i as usize] == "reno" {
+        tcp::CongestionControl::Reno
+    } else {
+        tcp::CongestionControl::Cubic
+    }
+}
+
+/// 送る箱がいっぱい: 広げる (Linux の tcp_sndbuf_expand: 2 × max(10, cwnd) の segment の大きさで、tcp_wmem[2] の
+/// 4 MiB まで。SO_SNDBUF を決めたものは、その半分 (Linux の sk_sndbuf は 2 倍で、半分は sk_buff の分) まで)。みなの
+/// 箱をあわせて RAM の 16 分の 1 まで (ext_grow と同じ)。メモリがなければ、そのまま。広げたら true
+fn ext_grow_tx(u: &InetRef, h: SocketHandle) -> bool {
+    let t = tcp_sock(h);
+    let i = t.aios_info();
+    let cap = t.send_capacity();
+    let seg = i.remote_mss.clamp(1, 1460);
+    let nr = (i.cwnd.min(1 << 20) as usize).max(crate::tcpinfo::INIT_CWND as usize);
+    let want = {
+        let mut s = u.borrow_mut();
+        if s.lock_sndbuf {
+            (s.sndbuf / 2).min(EXT_TX_MAX)
+        } else {
+            // Linux の per_mss: 1 segment の skb の大きさ (established と同じ)
+            let per = (seg + 576).next_power_of_two() + 256;
+            s.sndbuf = s.sndbuf.max((2 * nr * per).min(EXT_TX_MAX));
+            (2 * nr * seg).min(EXT_TX_MAX)
+        }
+    };
+    // 少しずつ何度も移さないように、4 分の 1 より多く広がるときだけ
+    if want < cap + cap / 4 {
+        return false;
+    }
+    let Some(n) = net::get() else { return false };
+    let all: usize = n.sockets.iter().map(|(_, s)| if let smoltcp::socket::Socket::Tcp(t) = s { t.recv_capacity() + t.send_capacity() } else { 0 }).sum();
+    if all + want - cap > crate::kalloc::npages() * crate::memlayout::PGSIZE / 16 {
+        return false;
+    }
+    let Ok(v) = crate::heap::try_vec(want, false) else { return false };
+    tcp_sock(h).grow_tx_buffer(tcp::SocketBuffer::new(v));
+    true
 }
 
 /// 受ける箱を、足りなければ広げる (読んだすぐあと。メモリがなければ、広げずにそのまま)。みなの箱をあわせて RAM の
@@ -8457,7 +8510,7 @@ fn ip6(a: u128) -> IpAddress {
 
 fn ext_connect(u: &InetRef) -> Result<(), i64> {
     let n = net::get().ok_or(-ENETUNREACH)?;
-    let h = n.sockets.add(ext_socket(ext_rx_max(&u.borrow())));
+    let h = n.sockets.add(ext_socket(&u.borrow()));
     let (daddr, dport, sport, v6, saddr6, daddr6) = {
         let s = u.borrow();
         (s.daddr, s.dport, s.num, s.v6, s.saddr6, s.daddr6)
@@ -8643,7 +8696,8 @@ fn ext_send(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool, txf: u32) 
             break if done > 0 { Ok(done as i64) } else { Err(stream_error(u, flags, -EPIPE)) };
         }
         if t.can_send() {
-            let n = (len - done).min(EXT_TX);
+            // 箱の空いているところまで (いちどに写すのは 256 KiB まで)
+            let n = (len - done).min((t.send_capacity() - t.send_queue()).clamp(1, 256 << 10));
             let data = match take(src, done, n) {
                 Ok(d) => d,
                 Err(e) => break Err(e),
@@ -8659,6 +8713,9 @@ fn ext_send(u: &InetRef, src: &Src, len: usize, flags: u64, nb: bool, txf: u32) 
                 marked = true;
             }
             net::poll();
+            continue;
+        }
+        if ext_grow_tx(u, h) {
             continue;
         }
         if nb {
@@ -9068,7 +9125,7 @@ fn ext_listen(u: &InetRef) {
     let want = if s.ext_seen || busy > 0 { EXT_SPARE } else { 1 }.min(room);
     s.ext_seen |= busy > 0;
     for _ in l.len() - busy..want {
-        let mut sock = ext_socket(ext_rx_max(&s));
+        let mut sock = ext_socket(&s);
         sock.set_timeout(Some(smoltcp::time::Duration::from_secs(SYNACK_SECS)));
         if sock.listen(IpListenEndpoint { addr: None, port: s.num }).is_err() {
             break;

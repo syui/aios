@@ -231,6 +231,9 @@ pub struct AiosInfo {
     /// In fast recovery, or sending again after the timer ran out
     pub recovering: bool,
     pub loss: bool,
+    /// The congestion window and the slow start threshold (segments; Linux's snd_cwnd and snd_ssthresh)
+    pub cwnd: u32,
+    pub ssthresh: u32,
     /// The FIN arrived (it counts in Linux's bytes_received)
     pub fin_received: bool,
 }
@@ -314,13 +317,17 @@ impl RttEstimator {
         }
     }
 
-    fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) {
+    /// aios: returns the sample (ms), for the congestion control
+    fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) -> Option<u32> {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp {
             if seq >= sent_seq {
-                self.sample((timestamp - sent_timestamp).total_millis() as u32);
+                let rtt = (timestamp - sent_timestamp).total_millis() as u32;
+                self.sample(rtt);
                 self.timestamp = None;
+                return Some(rtt);
             }
         }
+        None
     }
 
     fn on_retransmit(&mut self) {
@@ -577,6 +584,8 @@ pub struct Socket<'a> {
 
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
+    /// aios: the congestion window (in segments: Linux's snd_cwnd and the rest)
+    cwnd: congestion::Window,
 
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
@@ -702,6 +711,7 @@ impl<'a> Socket<'a> {
             unanswered: Instant::ZERO,
             ended: None,
             congestion_controller: congestion::AnyController::new(),
+            cwnd: congestion::Window::new(),
 
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -734,12 +744,9 @@ impl<'a> Socket<'a> {
     /// `CongestionControl::Cubic` represents a modern congestion control algorithm designed to
     /// be more efficient and fair compared to `CongestionControl::Reno`.
     /// It is the default choice for Linux, Windows, and macOS.
-    /// `CongestionControl::Cubic` relies on double precision (`f64`) floating point operations, which may cause issues in some contexts:
-    /// * Small embedded processors (such as Cortex-M0, Cortex-M1, and Cortex-M3) do not have an FPU, and floating point operations consume significant amounts of CPU time and Flash space.
-    /// * Interrupt handlers should almost always avoid floating-point operations.
-    /// * Kernel-mode code on desktop processors usually avoids FPU operations to reduce the penalty of saving and restoring FPU registers.
     ///
-    /// In all these cases, `CongestionControl::Reno` is a better choice of congestion control algorithm.
+    /// aios: both count the window in segments, in integers, as Linux does. Changing the algorithm keeps the window
+    /// (Linux's tcp_reinit_congestion_control).
     pub fn set_congestion_control(&mut self, congestion_control: CongestionControl) {
         use congestion::*;
 
@@ -1011,6 +1018,8 @@ impl<'a> Socket<'a> {
             not_sent: self.tx_buffer.len().saturating_sub(in_flight.saturating_sub(syn_fin)),
             recovering: self.recovering,
             loss: self.rtte.rto_count > 0,
+            cwnd: if self.congestion_controller.unlimited() { u32::MAX } else { self.cwnd.cwnd },
+            ssthresh: self.cwnd.ssthresh,
             fin_received: self.rx_fin_received,
         }
     }
@@ -1033,6 +1042,77 @@ impl<'a> Socket<'a> {
         self.rx_buffer.copy_to(&mut new, held);
         new.enqueue_unallocated(len);
         self.rx_buffer = new;
+    }
+
+    /// aios: go on with a larger send buffer (Linux's tcp_sndbuf_expand: the application wants to send more than one
+    /// round trip takes). What is queued, sent or not, is moved.
+    pub fn grow_tx_buffer<T>(&mut self, storage: T)
+    where
+        T: Into<SocketBuffer<'a>>,
+    {
+        let mut new: SocketBuffer<'a> = storage.into();
+        if new.capacity() <= self.tx_buffer.capacity() {
+            return;
+        }
+        let len = self.tx_buffer.len();
+        self.tx_buffer.copy_to(&mut new, len);
+        new.enqueue_unallocated(len);
+        self.tx_buffer = new;
+    }
+
+    /// aios: the segment size the congestion window is counted in: the peer's MSS, and what fits in the MTU
+    fn effective_mss(&self, cx: &Context) -> usize {
+        let ip_header_len = match self.tuple.map(|t| t.local.addr) {
+            #[cfg(feature = "proto-ipv4")]
+            Some(IpAddress::Ipv4(_)) => crate::wire::IPV4_HEADER_LEN,
+            #[cfg(feature = "proto-ipv6")]
+            Some(IpAddress::Ipv6(_)) => crate::wire::IPV6_HEADER_LEN,
+            None => return self.remote_mss.max(1),
+        };
+        (cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN).min(self.remote_mss).max(1)
+    }
+
+    /// aios: segments sent and not acknowledged (Linux's packets_out: what was sent again too)
+    fn packets_out(&self, mss: usize) -> u32 {
+        match self.aios.snd_max {
+            Some(max) if max > self.local_seq_no => (max - self.local_seq_no).div_ceil(mss) as u32,
+            _ => 0,
+        }
+    }
+
+    /// aios: segments in the network (Linux's tcp_packets_in_flight): sent and not acknowledged, less those that the
+    /// duplicate ACKs say have arrived. After the timer ran out, what was sent before counts as lost.
+    fn packets_in_flight(&self, mss: usize) -> u32 {
+        let out = if self.remote_last_seq > self.local_seq_no {
+            self.remote_last_seq - self.local_seq_no
+        } else {
+            0
+        };
+        (out.div_ceil(mss) as u32).saturating_sub(self.cwnd.sacked_out)
+    }
+
+    /// aios: how many octets the congestion window lets out now (Linux's tcp_cwnd_test, in whole segments)
+    fn cwnd_quota(&self, mss: usize) -> usize {
+        if self.congestion_controller.unlimited() {
+            return usize::MAX;
+        }
+        (self.cwnd.cwnd.saturating_sub(self.packets_in_flight(mss)) as usize).saturating_mul(mss)
+    }
+
+    /// aios: data went out (Linux's tcp_cwnd_validate): remember whether the window was all used in this round trip,
+    /// else the most that was out, so that it grows only while it is used
+    fn cwnd_validate(&mut self, mss: usize) {
+        let packets_out = self.packets_out(mss);
+        let limited = self.packets_in_flight(mss) >= self.cwnd.cwnd;
+        let w = &mut self.cwnd;
+        if w.usage_seq.map_or(true, |seq| self.local_seq_no >= seq)
+            || limited
+            || (!w.is_cwnd_limited && packets_out > w.max_packets_out)
+        {
+            w.is_cwnd_limited = limited;
+            w.max_packets_out = packets_out;
+            w.usage_seq = self.aios.snd_max;
+        }
     }
 
     /// aios: measure the round trip and how much the application reads in one (called when data has arrived).
@@ -1108,6 +1188,8 @@ impl<'a> Socket<'a> {
         self.recover = None;
         self.recovering = false;
         self.resume = None;
+        self.cwnd = congestion::Window::new();
+        self.congestion_controller.inner_mut().reset();
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
 
@@ -2044,10 +2126,11 @@ impl<'a> Socket<'a> {
                     ack_all = self.remote_last_seq <= ack_number
                 }
 
-                self.rtte.on_ack(cx.now(), ack_number);
-                self.congestion_controller
-                    .inner_mut()
-                    .on_ack(cx.now(), ack_len, &self.rtte);
+                if let Some(rtt) = self.rtte.on_ack(cx.now(), ack_number) {
+                    self.congestion_controller
+                        .inner_mut()
+                        .acked(&self.cwnd, congestion::ms(cx.now()), rtt);
+                }
             }
         }
 
@@ -2095,9 +2178,6 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.congestion_controller
-                        .inner_mut()
-                        .set_mss(max_seg_size as usize);
                     self.remote_mss = max_seg_size as usize
                 }
 
@@ -2152,9 +2232,6 @@ impl<'a> Socket<'a> {
                         return None;
                     }
                     self.remote_mss = max_seg_size as usize;
-                    self.congestion_controller
-                        .inner_mut()
-                        .set_mss(self.remote_mss);
                 }
 
                 self.remote_seq_no = repr.seq_number + 1;
@@ -2278,10 +2355,6 @@ impl<'a> Socket<'a> {
         let is_window_update = new_remote_win_len != self.remote_win_len;
         self.remote_win_len = new_remote_win_len;
 
-        self.congestion_controller
-            .inner_mut()
-            .set_remote_window(new_remote_win_len);
-
         if ack_len > 0 {
             // Dequeue acknowledged octets.
             debug_assert!(self.tx_buffer.len() >= ack_len);
@@ -2298,6 +2371,11 @@ impl<'a> Socket<'a> {
         }
 
         if let Some(ack_number) = repr.ack_number {
+            // aios: for the congestion window
+            let mss = self.effective_mss(cx);
+            let prior_sacked = self.cwnd.sacked_out;
+            let was_recovering = self.recovering;
+
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
 
@@ -2318,10 +2396,9 @@ impl<'a> Socket<'a> {
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
 
-                    // Inform congestion controller of duplicate ACK
-                    self.congestion_controller
-                        .inner_mut()
-                        .on_duplicate_ack(cx.now());
+                    // aios: a segment has arrived (Linux's tcp_add_reno_sack), but not more than are out, less the
+                    // one that is lost
+                    self.cwnd.sacked_out = (self.cwnd.sacked_out + 1).min(self.packets_out(mss).saturating_sub(1));
 
                     net_debug!(
                         "received duplicate ACK for seq {} (duplicate nr {}{})",
@@ -2340,6 +2417,13 @@ impl<'a> Socket<'a> {
                         self.recovering = true;
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
+                        // aios: Linux's tcp_init_cwnd_reduction: the algorithm cuts the window (here at once, to
+                        // ssthresh; Linux gets there by PRR), and it does not grow until the recovery ends
+                        let w = &mut self.cwnd;
+                        w.ssthresh = self.congestion_controller.inner_mut().ssthresh(w);
+                        w.cwnd = w.ssthresh;
+                        w.cnt = 0;
+                        w.loss = false;
                     }
                 }
                 // No duplicate ACK -> Reset state and update last received ACK
@@ -2367,6 +2451,9 @@ impl<'a> Socket<'a> {
                 self.remote_last_seq = self.local_seq_no
             }
             self.rearm_retransmit(cx.now(), ack_number, advanced);
+            if advanced {
+                self.on_ack_cwnd(cx.now(), ack_len, mss, prior_sacked, was_recovering);
+            }
         }
 
         // update last remote tsval
@@ -2468,6 +2555,28 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// aios: something new was acknowledged (`acked` data octets): take back the duplicate ACKs it covers (Linux's
+    /// tcp_remove_reno_sacks: one ACK fills the hole, the rest were counted already), and grow the window if it was
+    /// used, not in fast recovery (Linux's tcp_cong_control and tcp_may_raise_cwnd)
+    fn on_ack_cwnd(&mut self, now: Instant, acked: usize, mss: usize, prior_sacked: u32, was_recovering: bool) {
+        let segs = acked.div_ceil(mss) as u32;
+        let w = &mut self.cwnd;
+        w.sacked_out = w.sacked_out.saturating_sub(segs.saturating_sub(1));
+        if was_recovering && !self.recovering {
+            w.sacked_out = 0;
+        }
+        // Out of TCP_CA_Loss once all that was out when the timer ran out is acknowledged
+        if self.recover.is_none() {
+            w.loss = false;
+        }
+        let delivered = segs.saturating_sub(prior_sacked).max(1);
+        if acked > 0 && !self.recovering && w.is_limited() {
+            self.congestion_controller
+                .inner_mut()
+                .cong_avoid(w, congestion::ms(now), delivered);
+        }
+    }
+
     /// aios: after an ACK (Linux's tcp_rearm_rto and tcp_try_undo_partial, RFC 6298 5.2 and 5.3, RFC 6582 3.2): the
     /// retransmission timer runs as long as anything is unacknowledged, in every state, and starts again whenever
     /// something new is acknowledged.
@@ -2552,7 +2661,7 @@ impl<'a> Socket<'a> {
         };
 
         // Compare max_send with the congestion window.
-        let max_send = max_send.min(self.congestion_controller.inner().window());
+        let max_send = max_send.min(self.cwnd_quota(effective_mss));
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
@@ -2681,10 +2790,6 @@ impl<'a> Socket<'a> {
             self.remote_last_ts = Some(cx.now());
         }
 
-        self.congestion_controller
-            .inner_mut()
-            .pre_transmit(cx.now());
-
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
@@ -2711,6 +2816,22 @@ impl<'a> Socket<'a> {
                 }
                 self.rtte.on_retransmit();
             } else {
+                // aios: Linux's tcp_enter_loss: the algorithm cuts the window once for a loss (not again while the
+                // same one is being sent again), then one segment goes out and slow start begins again
+                if !matches!(self.state, State::SynSent | State::SynReceived) {
+                    let first = (!self.recovering && !self.cwnd.loss)
+                        || self.recover.map_or(true, |r| self.local_seq_no >= r)
+                        || (self.cwnd.loss && self.timeouts == 0);
+                    let w = &mut self.cwnd;
+                    if first {
+                        w.ssthresh = self.congestion_controller.inner_mut().ssthresh(w);
+                    }
+                    w.cwnd = 1;
+                    w.cnt = 0;
+                    w.sacked_out = 0;
+                    w.loss = true;
+                    self.congestion_controller.inner_mut().reset();
+                }
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
                 // The duplicate ACKs that this causes are no new loss.
                 self.recover = self.rtte.max_seq_sent;
@@ -2733,11 +2854,6 @@ impl<'a> Socket<'a> {
             // infinite polling loop where `poll_at` returns `Now` but `dispatch`
             // can't actually do anything.
             self.timer.set_for_idle(cx.now(), self.keep_alive);
-
-            // Inform the congestion controller that we're retransmitting.
-            self.congestion_controller
-                .inner_mut()
-                .on_retransmit(cx.now());
         }
 
         // aios: the window is closed: ask after a while
@@ -2859,9 +2975,11 @@ impl<'a> Socket<'a> {
                 // 1. remote window
                 // 2. MSS the remote is willing to accept, probably determined by their MTU
                 // 3. MSS we can send, determined by our MTU.
-                let size = win_limit
-                    .min(self.remote_mss)
+                let mss = self
+                    .remote_mss
                     .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
+                // aios: and the congestion window
+                let size = win_limit.min(mss).min(self.cwnd_quota(mss.max(1)));
 
                 let offset = self.remote_last_seq - self.local_seq_no;
                 repr.payload = self.tx_buffer.get_allocated(offset, size);
@@ -2936,7 +3054,23 @@ impl<'a> Socket<'a> {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
         let (seq, plen, max_seg) = (repr.seq_number, repr.payload.len(), repr.max_seg_size);
+        let mss = self.effective_mss(cx);
         emit(cx, (ip_repr, repr))?;
+
+        // aios: data goes out with nothing out: after a long while, from a smaller window (Linux's
+        // tcp_slow_start_after_idle_check), and the algorithm moves on its clock (CA_EVENT_TX_START)
+        if plen > 0 && !is_keep_alive && self.packets_out(mss) == 0 {
+            if let Some(last) = self.aios.last_data_out {
+                let idle = (cx.now() - last).total_millis();
+                let rto = self.rtte.retransmission_timeout().total_millis();
+                if idle > rto {
+                    self.cwnd.restart(idle, rto);
+                }
+                self.congestion_controller
+                    .inner_mut()
+                    .tx_start(congestion::ms(cx.now()), idle);
+            }
+        }
 
         // aios: count what went out (Linux's segs_out, data_segs_out, bytes_sent, total_retrans)
         self.aios.segs_out = self.aios.segs_out.wrapping_add(1);
@@ -3001,15 +3135,16 @@ impl<'a> Socket<'a> {
             _ => repr.window_len,
         };
 
-        if repr.segment_len() > 0 {
+        let segment_len = repr.segment_len();
+        if segment_len > 0 {
             self.rtte
-                .on_send(cx.now(), repr.seq_number + repr.segment_len());
-            self.congestion_controller
-                .inner_mut()
-                .post_transmit(cx.now(), repr.segment_len());
+                .on_send(cx.now(), repr.seq_number + segment_len);
+        }
+        if plen > 0 {
+            self.cwnd_validate(mss);
         }
 
-        if !self.seq_to_transmit(cx) && repr.segment_len() > 0 {
+        if !self.seq_to_transmit(cx) && segment_len > 0 {
             // If we've transmitted all data we could (and there was something at all,
             // data or flag, to transmit, not just an ACK), wind up the retransmit timer.
             self.timer
@@ -6085,6 +6220,8 @@ mod test {
     #[test]
     fn test_data_retransmit_bursts() {
         let mut s = socket_established();
+        // aios: without a congestion window (after the timer, CUBIC and Reno send one segment)
+        s.set_congestion_control(CongestionControl::None);
         s.remote_mss = 6;
         s.send_slice(b"abcdef012345").unwrap();
 
@@ -6589,6 +6726,8 @@ mod test {
     #[test]
     fn test_retransmit_echo_is_no_loss() {
         let mut s = socket_established();
+        // aios: without a congestion window (after the timer, CUBIC and Reno send one segment)
+        s.set_congestion_control(CongestionControl::None);
         s.remote_mss = 6;
         s.rtte.sample(1);
         s.send_slice(b"aaaaaabbbbbbccccccdddddd").unwrap();
@@ -8661,6 +8800,116 @@ mod test {
 
         s.set_congestion_control(CongestionControl::None);
         assert_eq!(s.congestion_control(), CongestionControl::None);
+    }
+
+    // aios: the congestion window, in segments as Linux counts it
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn seg(i: usize) -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6 * i,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"xxxxxx"[..],
+            ..RECV_TEMPL
+        }
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn ack(n: usize) -> TcpRepr<'static> {
+        TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6 * n),
+            ..SEND_TEMPL
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_cwnd_slow_start_and_timeout() {
+        let mut s = socket_established_with_buffer_sizes(256, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_mss = 6;
+        s.send_slice(&[b'x'; 96]).unwrap();
+        // Ten segments at first (RFC 6928), though the peer's window takes more
+        for i in 0..10 {
+            recv!(s, time 0, Ok(seg(i)));
+        }
+        recv_nothing!(s, time 0);
+        // Two ACKed: two more for them, and two for the window that grew
+        send!(s, time 100, ack(2));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh), (12, congestion::INFINITE_SSTHRESH));
+        for i in 10..14 {
+            recv!(s, time 100, Ok(seg(i)));
+        }
+        recv_nothing!(s, time 100);
+        // The timer runs out: one segment, and slow start up to 70% of the window
+        recv!(s, time 5000, Ok(seg(2)));
+        recv_nothing!(s, time 5000);
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh, s.cwnd.loss), (1, 8, true));
+        // Not cut again for the same loss
+        recv!(s, time 20000, Ok(seg(2)));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh), (1, 8));
+        send!(s, time 20100, ack(3));
+        assert_eq!(s.cwnd.cwnd, 2);
+        recv!(s, time 20100, Ok(seg(3)));
+        recv!(s, time 20100, Ok(seg(4)));
+        recv_nothing!(s, time 20100);
+        // The peer had the rest: slow start up to ssthresh. In loss until something above what was out is
+        // acknowledged (Linux's tcp_try_undo_recovery for a peer without SACK).
+        send!(s, time 20200, ack(14));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.loss), (8, true));
+        recv!(s, time 20200, Ok(seg(14)));
+        recv!(s, time 20200, Ok(seg(15)));
+        send!(s, time 20300, ack(16));
+        assert!(!s.cwnd.loss);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_cwnd_fast_recovery() {
+        let mut s = socket_established_with_buffer_sizes(256, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_mss = 6;
+        send!(s, time 0, ack(0));
+        s.send_slice(&[b'x'; 96]).unwrap();
+        for i in 0..10 {
+            recv!(s, time 0, Ok(seg(i)));
+        }
+        // The first is lost: three duplicate ACKs cut the window to 70%
+        for t in [50, 51, 52] {
+            send!(s, time t, ack(0));
+        }
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh, s.cwnd.sacked_out), (7, 7, 3));
+        recv!(s, time 60, Ok(seg(0)));
+        // 10 out, 3 arrived: 7 in flight, the window is full
+        recv_nothing!(s, time 60);
+        // Each one more that arrives lets one new one out
+        send!(s, time 61, ack(0));
+        recv!(s, time 61, Ok(seg(10)));
+        recv_nothing!(s, time 61);
+        send!(s, time 62, ack(0));
+        recv!(s, time 62, Ok(seg(11)));
+        recv_nothing!(s, time 62);
+        // The hole is filled
+        send!(s, time 100, ack(10));
+        assert!(!s.recovering);
+        assert_eq!((s.cwnd.ssthresh, s.cwnd.sacked_out), (7, 0));
+        assert!((7..=8).contains(&s.cwnd.cwnd));
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_cwnd_grow_tx_buffer() {
+        let mut s = socket_established_with_buffer_sizes(12, 64);
+        s.remote_mss = 6;
+        s.send_slice(b"aaaaaabbbbbb").unwrap();
+        recv!(s, time 0, Ok(TcpRepr { payload: &b"aaaaaa"[..], ..seg(0) }));
+        s.grow_tx_buffer(SocketBuffer::new(vec![0; 24]));
+        assert_eq!(s.send_capacity(), 24);
+        s.send_slice(b"cccccc").unwrap();
+        recv!(s, time 0, Ok(TcpRepr { payload: &b"bbbbbb"[..], ..seg(1) }));
+        recv!(s, time 0, Ok(TcpRepr { payload: &b"cccccc"[..], ..seg(2) }));
+        send!(s, time 10, ack(3));
+        assert_eq!(s.send_queue(), 0);
     }
 
     // =========================================================================================//
