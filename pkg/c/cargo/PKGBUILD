@@ -12,7 +12,7 @@ pkgname=cargo
 pkgver=1.100.1
 # 配布元の最新を見るときの Arch の名前 (aish-pkg)
 _arch=rust
-pkgrel=2
+pkgrel=3
 pkgdesc='Rust compiler and cargo, installed from static.rust-lang.org (linux-musl)'
 arch=('aarch64' 'x86_64')
 url='https://www.rust-lang.org'

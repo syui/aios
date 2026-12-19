@@ -33,6 +33,8 @@ _list=$_p/lib/rustlib/aios-cargo.files
 # 入れた部品 (_parts そのまま)。同じなら post_upgrade で取りなおさない
 _parts_file=$_p/lib/rustlib/aios-cargo.parts
 _tmp=/var/cache/cargo
+# 進み具合の棒は、端末のときだけ
+if [ -t 2 ]; then _bar=--progress-bar; else _bar=-sS; fi
 
 _install() {
   mkdir -p "$_tmp" "$_p/lib/rustlib"
@@ -41,7 +43,7 @@ _install() {
     n=${p%%:*}
     sum=${p#*:}
     echo "cargo: $n"
-    curl -fL --progress-bar -o "$_tmp/$n.tar.gz" "https://static.rust-lang.org/dist/$n.tar.gz" || return 1
+    curl -fL $_bar -o "$_tmp/$n.tar.gz" "https://static.rust-lang.org/dist/$n.tar.gz" || return 1
     echo "$sum  $_tmp/$n.tar.gz" | sha256sum -c --quiet - || return 1
     # aios の tar (uutils) は -C がないので、そこへ移ってからほどく
     # -o: 持ち主は入れる人 (aibox の部屋には、アーカイブにある uid がない)
