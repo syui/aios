@@ -876,10 +876,31 @@ pub fn main(args: &[String]) {
         archive(&layout, &out, built).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
     } else {
         let _ = fs::remove_dir_all(&out);
-        fs::rename(&layout, &out).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
+        move_dir(layout.as_ref(), out.as_ref()).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
     }
     let _ = fs::remove_dir_all(&work);
     println!("image: {}:{} sha256:{} ({})", name, version, md, out);
+}
+
+/// 名前をかえて置く。ちがうディスクへ (EXDEV) なら写す (中はディレクトリとふつうのファイルだけ)
+fn move_dir(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+    fn copy(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+        fs::create_dir(to)?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            let to = to.join(e.file_name());
+            if e.file_type()?.is_dir() {
+                copy(&e.path(), &to)?;
+            } else {
+                fs::copy(e.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+    match fs::rename(from, to) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => copy(from, to),
+        r => r,
+    }
 }
 
 // ---- registry (ap image pull) ----
