@@ -77,7 +77,7 @@ ap も読みとばす):
 
 | xdata | 中身 |
 |---|---|
-| `aios=COMMIT` | 作ったときの aios の commit。パッケージのディレクトリ、`pkg/*/*.sh`、mkpkg.sh を書きかえたまま (commit 前) なら `COMMIT+dirty` |
+| `aios=COMMIT` | 作ったときの aios の commit。パッケージのディレクトリ (PKGBUILD はのぞく: 中身は `pkgbuild=` で決まる)、`pkg/*/*.sh`、mkpkg.sh を書きかえたまま (commit 前) なら `COMMIT+dirty` |
 | `pkgbuild=BLOB` | PKGBUILD の git の blob。`git log --find-object=BLOB` で、それを入れた commit がわかる (dirty で作ったものも、あとで commit すれば) |
 | `built=WHERE` | `local` か、GitHub Actions の run の URL (pkg.yml で作ったもの。pkg_fetch で取ってきたもの) |
 | `source=SRC sha256=HEX` | 取ってきた tarball と、横のファイル (patch など) の中身。git のものは `source=git+URL#FRAG commit=HEX` |
