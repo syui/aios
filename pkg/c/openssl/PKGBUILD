@@ -9,7 +9,6 @@
 #   作るのに perl が要る (Configure と、アセンブリを書き出す perlasm)
 pkgname=openssl
 # x86_64 では openssl-static (Arch の openssl は共有ライブラリで、Arch のものの多くが使う。両方入れられるように。doc/pkg.md の「x86_64」)
-[ "$CARCH" != x86_64 ] || pkgname=openssl-static
 pkgver=4.1.1
 pkgrel=2
 _latest_url=https://openssl-library.org/source/
@@ -20,6 +19,8 @@ url='https://openssl-library.org'
 license=('Apache-2.0')
 depends=('ca-certificates')
 backup=(etc/ssl/openssl.cnf)
+# /etc/ssl/openssl.cnf は、どちらも同じところを読むので、Arch のもの (openssl) にまかせる
+[ "$CARCH" != x86_64 ] || { pkgname=openssl-static; pkgrel=3; backup=(); optdepends=('openssl: /etc/ssl/openssl.cnf'); }
 source=("https://github.com/openssl/openssl/releases/download/openssl-$pkgver/openssl-$pkgver.tar.gz")
 sha256sums=('cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62')
 
@@ -56,7 +57,7 @@ package() {
   rm -f "$pkgdir/opt/c/bin/c_rehash"
   # no-module なので provider の置き場は空
   rmdir "$pkgdir/opt/c/lib/ossl-modules"
-  install -Dm644 apps/openssl.cnf "$pkgdir/etc/ssl/openssl.cnf"
+  [ "$CARCH" = x86_64 ] || install -Dm644 apps/openssl.cnf "$pkgdir/etc/ssl/openssl.cnf"
   find "$pkgdir/opt/c/include" -type f -exec chmod 644 {} +
   install -Dm644 LICENSE.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

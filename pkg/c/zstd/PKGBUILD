@@ -6,7 +6,7 @@ pkgrel=2
 pkgdesc='Zstandard compression (zstd command and libzstd, for aios)'
 arch=('aarch64' 'x86_64')
 # x86_64 では、Arch の同じ名前のもの (glibc の共有ライブラリ) を隠さないように、名前を分ける
-[ "$CARCH" != x86_64 ] || pkgname=zstd-static
+[ "$CARCH" != x86_64 ] || { pkgname=zstd-static; pkgrel=3; }
 url='https://facebook.github.io/zstd/'
 license=('BSD-3-Clause' 'GPL-2.0-only')
 source=("https://github.com/facebook/zstd/releases/download/v$pkgver/zstd-$pkgver.tar.gz")
@@ -34,6 +34,6 @@ package() {
   install -Dm755 programs/zstd "$pkgdir$PREFIX/bin/zstd"
   ln -s zstd "$pkgdir$PREFIX/bin/unzstd"
   ln -s zstd "$pkgdir$PREFIX/bin/zstdcat"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/zstd/LICENSE"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   rm -rf "$pkgdir$PREFIX/share"
 }

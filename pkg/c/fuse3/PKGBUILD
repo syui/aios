@@ -19,7 +19,11 @@ depends=('musl')
 if [ "$CARCH" = x86_64 ]; then
   pkgname=fuse3-static
   pkgdesc='FUSE library (static) and the setuid fusermount3 helper for unprivileged mounts (static, for aios)'
+  pkgrel=2
   depends=()
+  # /etc/fuse.conf は、Arch では fuse-common のもの (Arch の fuse3 が使う)。そのかわりをする
+  provides=("fuse-common=$pkgver")
+  conflicts=('fuse-common')
 fi
 makedepends=('meson' 'ninja')
 backup=('etc/fuse.conf')
