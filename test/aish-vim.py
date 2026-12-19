@@ -68,7 +68,9 @@ put.t = time.time()
 
 
 say({'ev': 'hello', 'version': 2})
-check('no vim yet', 'start one' in vim().get('error', ''), vim())
+check('no vim yet', 'give file' in vim().get('error', ''), vim())
+r = vim(file='a.awk')
+check('  and no window where it could start', 'no window for one' in r.get('error', ''), r)
 one, fd = start('ONE', 'a.awk')
 for _ in range(50):
     r = vim()

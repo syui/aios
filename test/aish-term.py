@@ -122,6 +122,10 @@ def steps(q):
     check('a full-screen program', r.get('fullscreen') is True and r['text'].split('\n')[-1] == 'full', r)
     r = term(window='two', keys='<Up><Home><CR>', wait='^[OA^[[H')
     check('  gets the arrow keys it asked for', r.get('ok') is True, r)
+    r = terms(dict(window='two'), dict(cmd='echo here'), dict(cmd='echo again'), dict(keys='exit<CR>'))[1:]
+    check('  a command without a window does not go there: the window run', r[0].get('window') == 'run' and r[0].get('out') == 'here', r[0])
+    check('    and again, the same one', r[1].get('window') == 'run' and r[1].get('out') == 'again', r[1])
+    check('    closed at once, however short it was', r[2] == {'window': 'run', 'closed': True}, r[2])
     term(window='two', keys='<C-c>')
 
     r = sh('ls -l /tmp/run/ | grep aiterm; chmod 711 /tmp/run')

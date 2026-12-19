@@ -25,6 +25,7 @@
 pub use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
+pub mod aiterm;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
 

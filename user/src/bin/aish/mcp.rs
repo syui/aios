@@ -6,7 +6,7 @@
 // run の出力は memfd (メモリーの上のファイル) に受けて、そのまま答えに入れる。
 // ディスクには何も残さないので、リポジトリやイメージに入ることはない
 use super::plugin::FileId;
-use super::{Flow, Shell, cstr, flush};
+use super::{Flow, Shell, cstr, flush, room};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::os::fd::FromRawFd;
@@ -124,7 +124,8 @@ const INSTRUCTIONS: &str = "aish (aios のシェル) です。run はいつも�
 出力が長いと頭と終わりだけになり、まん中は答えの out_id を out に渡して探したり読んだりできます。\
 aish やプラグインをビルドしなおすと、次のツールで aish が自分で新しいものに入れかわります (変数は空に戻ります)。\
 入れかわったあと、ツールの新しい引数がまだ見えないときは run で tool NAME KEY=VALUE... (または JSON) と呼べます。\
-つながりやビルドが古くないかは check で見られます。";
+つながりやビルドが古くないかは check で見られます。\
+aibox の部屋で仕事をするなら、はじめに room で部屋の名前を 1 度言うと、これらのツールがみな、その部屋の中で動きます。";
 
 impl Shell {
     pub fn mcp(&mut self, args: &[String]) -> ! {
@@ -189,6 +190,8 @@ impl Shell {
         }
         if resumed {
             RELOADED.store(true, Ordering::Relaxed);
+            room::restore(&std::env::var("AISH_MCP_ROOM").unwrap_or_default());
+            unsafe { std::env::remove_var("AISH_MCP_ROOM") };
             // 設定になく、run の中の plugin NAME で読んだものも起こしなおす (入れかわってもツールが消えないように)
             let was: Vec<Vec<String>> = std::env::var("AISH_MCP_PLUGS").ok().and_then(|p| serde_json::from_str(&p).ok()).unwrap_or_default();
             unsafe { std::env::remove_var("AISH_MCP_PLUGS") };
@@ -274,13 +277,17 @@ impl Shell {
                 }
                 // 古いプラグインは閉じた標準入力で終わる。親 (exec したあとの自分) が待たないとゾンビで残るので、
                 // pid をわたして新しいほうが待つ
-                let pids: Vec<String> = self.plugins.pids().iter().map(|p| p.to_string()).collect();
-                unsafe { std::env::set_var("AISH_MCP_REAP", pids.join(" ")) };
+                let pids: Vec<String> = self.plugins.pids().iter().chain(&room::pid()).map(|p| p.to_string()).collect();
+                unsafe {
+                    std::env::set_var("AISH_MCP_REAP", pids.join(" "));
+                    std::env::set_var("AISH_MCP_ROOM", room::save());
+                }
                 reload(&rest, &mut reader, &out);
                 unsafe {
                     std::env::remove_var("AISH_MCP_NPLUG");
                     std::env::remove_var("AISH_MCP_PLUGS");
                     std::env::remove_var("AISH_MCP_REAP");
+                    std::env::remove_var("AISH_MCP_ROOM");
                 }
             }
             // run の中の plugin NAME (や、止まったプラグイン) でツールが変わったら、答えのあとで知らせる
@@ -330,6 +337,13 @@ impl Shell {
             "description": "aish のつながりの様子: 版、起きてからの時間、プラグインが生きているか、ツールの引数の形がこわれていないか、ソースがバイナリより新しいもの (ビルドが要る)。ビルドしなおしたものには次のツールで自分で入れかわる。problems が空なら ok",
             "inputSchema": { "type": "object", "properties": {} },
         })];
+        if have_aibox() {
+            tools.push(json!({
+                "name": "room",
+                "description": "これからのツール (run read edit grep build vim term など) を、みなこの aibox の部屋の中で動かす。1 度言えばよく、cd も部屋の中に残る。vim と term の room に書いても同じ。{room, pwd, not_there (この部屋にないツール)}",
+                "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "部屋の名前。outside なら、外に戻る。なければ、いまの部屋と、ある部屋の一覧" } } },
+            }));
+        }
         for (plugin, t) in self.plugins.tools() {
             if tools.iter().any(|x| x["name"] == t["name"]) {
                 continue;
@@ -359,8 +373,15 @@ impl Shell {
     fn mcp_call(&mut self, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or("");
         let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
-        let r = if let Some(e) = self.unknown_argument(name, &args) {
+        // room という引数を持つツールは、自分で部屋のことをする (窓は、部屋の外にしかない)
+        let goes = self.mcp_tools().iter().any(|t| t["name"] == name && !t["inputSchema"]["properties"]["room"].is_null());
+        let mut r = if room::inside() && !goes && name != "room" {
+            quiet(room::call(name, &args))
+        } else if let Some(e) = self.unknown_argument(name, &args) {
             json!({ "error": e })
+        } else if name == "room" {
+            let here = self.mcp_tools().into_iter().filter(|t| t["inputSchema"]["properties"]["room"].is_null()).filter_map(|t| t["name"].as_str().map(String::from)).filter(|n| n != "room");
+            room::tool(args["name"].as_str().unwrap_or(""), &here.collect::<Vec<_>>())
         } else if name == "run" {
             if args["bg"].as_bool().unwrap_or(false) { self.mcp_bg(&args) } else { quiet(self.mcp_run(&args)) }
         } else if name == "job" {
@@ -371,8 +392,9 @@ impl Shell {
             self.mcp_check()
         } else {
             let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
-            let ev = json!({ "args": args, "pwd": pwd, "home": self.get_var("HOME").unwrap_or_default(), "histfile": self.histfile.clone().unwrap_or_default() });
-            let r = match self.plugins.tool(name, ev) {
+            let (place, there) = room::now();
+            let ev = json!({ "args": args, "room": place, "pwd": if room::inside() { &there } else { &pwd }, "home": self.get_var("HOME").unwrap_or_default(), "histfile": self.histfile.clone().unwrap_or_default() });
+            let mut r = match self.plugins.tool(name, ev) {
                 Some(r) => r,
                 None => json!({ "error": format!("{}: no such tool (or the plugin stopped)", name) }),
             };
@@ -383,9 +405,21 @@ impl Shell {
                 self.plugins.tell("preexec", json!({ "line": format!(": {}", super::quote(p)), "pwd": pwd }));
                 self.plugins.tell("precmd", json!({ "status": 0 }));
             }
+            // vim や term で言った部屋にも、ほかのツールがついていく
+            if goes
+                && r.get("error").is_none()
+                && let Some(to) = args["room"].as_str().filter(|t| !t.is_empty() && *t != place)
+                && let Some(e) = room::tool(to, &[]).get("error")
+            {
+                r["room_error"] = e.clone();
+            }
             r
         };
-        let mut r = r;
+        if room::inside()
+            && let Some(o) = r.as_object_mut()
+        {
+            o.insert("room".into(), json!(room::now().0));
+        }
         if RELOADED.swap(false, Ordering::Relaxed)
             && let Some(o) = r.as_object_mut()
         {
@@ -433,7 +467,7 @@ impl Shell {
             return false;
         }
         // うしろのジョブが動いているか、終わってもまだ job で読んでいない (入れかわるとその出力がなくなる)
-        if JOBS.lock().is_ok_and(|j| !j.is_empty()) {
+        if JOBS.lock().is_ok_and(|j| !j.is_empty()) || room::busy() {
             return false;
         }
         let src = self.get_var("AISH_SRC").filter(|s| !s.is_empty());
@@ -567,6 +601,7 @@ impl Shell {
         let fired = Arc::new(AtomicBool::new(false));
         // うしろのジョブも残す (止めるのは job の kill で)
         let mut keep = self.plugins.pids();
+        keep.extend(room::pid());
         keep.extend(JOBS.lock().map(|j| j.iter().filter(|x| x.done.is_none()).map(|x| x.pid).collect::<Vec<_>>()).unwrap_or_default());
         let watch = {
             let fired = fired.clone();
@@ -675,6 +710,7 @@ impl Shell {
             }
             // プラグインとの口も (子が持っていると、サーバーが終わってもプラグインが終わらずに残った)
             self.plugins.forget();
+            room::forget();
             let st = self.run_source(cmd, "run");
             super::exit_shell(st);
         }
@@ -1190,6 +1226,15 @@ fn send(out: &mut std::fs::File, v: &Value) {
     let mut s = v.to_string();
     s.push('\n');
     let _ = out.write_all(s.as_bytes());
+}
+
+/// memfd を File で (部屋の aish の標準エラー)
+pub fn memfile(name: &str) -> std::fs::File {
+    unsafe { std::fs::File::from_raw_fd(memfd(name)) }
+}
+
+fn have_aibox() -> bool {
+    std::env::var("PATH").unwrap_or_default().split(':').any(|d| std::path::Path::new(d).join("aibox").is_file())
 }
 
 fn memfd(name: &str) -> i32 {

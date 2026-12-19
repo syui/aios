@@ -5,7 +5,7 @@
 // (はじめての vim に送るので、vim には何も入れなくてよい)。名前のない vim にも届くようにするのは、パッケージの
 // 入れる vim/plugin/aish.vim
 use aish_plugin::Ty::*;
-use aish_plugin::{Arg, Spec, Tool, Value, arg, error, json, s};
+use aish_plugin::{Arg, Spec, Tool, Value, aiterm, arg, error, json, s};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -20,7 +20,7 @@ const EDIT: &[Arg] = &[
 ];
 
 const VIM: &[Arg] = &[
-    arg("file", Str, "このファイルを開く (もう開いていれば、その窓に移る)。life.go:20 なら 20 行目へ"),
+    arg("file", Str, "このファイルを開く (もう開いていれば、その窓に移る)。life.go:20 なら 20 行目へ。vim が動いていなければ、画面に新しい窓で起こす"),
     arg("old", Str, "置きかえるもの (vim の中身にぴったり 1 つあること。空なら、空のファイルに new を書く)"),
     arg("new", Str, "かわりに入れるもの (空なら消す)"),
     arg("edits", Objs(EDIT), "いくつも置きかえる (上から順に。しくじったら、そこで止まる)"),
@@ -32,7 +32,7 @@ const VIM: &[Arg] = &[
     arg("keys", Str, "打つキー (gg=G、ihello<Esc> など。< そのものは <lt>)。さいごに打つ"),
     arg("lines", Str, "答えに入れる行 (10-40、100-、7)。なければ、窓に見えている行か、変えたところ"),
     arg("server", Str, "vim の名前 (いくつも動いているとき)。1 度言えば、つぎからはその vim"),
-    arg("room", Str, "この aibox の部屋の vim (aibox の外から)。なければ、選んである部屋 (aibox use。aiterm の窓が開くところ)、それもなければ外。outside なら外"),
+    arg("room", Str, "この aibox の部屋の vim (outside なら外)。つぎからのツールも、その部屋に。なければ、ツール room で言った部屋か、aibox use で選んである部屋"),
 ];
 
 /// vim が答えないとき (:! のコマンドが動いているなど) に待つのはここまで
@@ -50,7 +50,7 @@ const GONE: &str = "gone";
 #[derive(Default)]
 struct Me {
     /// 話している vim のいる部屋
-    room: Option<String>,
+    room: String,
     /// いま使っている vim と、そのとき動いていたほかの vim
     server: String,
     others: Vec<String>,
@@ -65,7 +65,7 @@ fn main() {
         keys: &[],
         tools: &[Tool {
             name: "vim",
-            desc: "画面で動いている vim を使う (端末で vim FILE と起こしておく)。file を開く → old を new に (か edits) → ex → run → keys の順に、あるものだけ。何もなければ見るだけ。{file, line, col, lines, modified?, mode? (ノーマルでなければ), changed?, text (番号つきの行。前の答えと同じなら same: true だけ)}。run は保存して動かし、結果とエラーの場所まで 1 回で。長い文は keys で打たずに old と new で",
+            desc: "画面で動いている vim を使う (なければ、file を言うと窓を開いて起こす: opened はその窓の名前)。file を開く → old を new に (か edits) → ex → run → keys の順に、あるものだけ。何もなければ見るだけ。{file, line, col, lines, modified?, mode? (ノーマルでなければ), changed?, text (番号つきの行。前の答えと同じなら same: true だけ)}。run は保存して動かし、結果とエラーの場所まで 1 回で。長い文は keys で打たずに old と new で",
             args: VIM,
         }],
     };
@@ -75,24 +75,6 @@ fn main() {
         "tool" => error(format!("{}: no such tool", s(v, "name"))),
         _ => json!({}),
     });
-}
-
-/// vim のいる部屋。aibox の中からは、選んであるもの (aibox.use) は見えないので、いつも同じ部屋の中の vim
-fn room(name: &str) -> Result<Option<String>, String> {
-    match name {
-        "outside" => return Ok(None),
-        "" => {}
-        n => return Ok(Some(n.into())),
-    }
-    let dir = std::env::var("XDG_RUNTIME_DIR").ok().filter(|d| !d.is_empty());
-    // ssh から来たときは、変数がない
-    let dir = dir.unwrap_or_else(|| format!("/run/user/{}", std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap())));
-    match std::fs::read_to_string(format!("{}/aibox.use", dir)) {
-        Ok(n) if !n.trim().is_empty() => Ok(Some(n.trim().into())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        // 外だと思って、外のファイルを変えないように
-        _ => Err("cannot read which room is chosen (aibox use): give room (its name, or outside)".into()),
-    }
 }
 
 /// PATH か PATH:行 (その名前のファイルがあれば、行とは見ない)。pwd がなければ (部屋の vim)、vim のいまのディレクトリから
@@ -132,12 +114,15 @@ fn edits(a: &Value, pwd: &str) -> Result<Vec<Value>, String> {
 
 fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     let a = &v["args"];
-    let room = room(s(a, "room"))?;
+    // aibox の中からは、選んであるもの (aibox.use) は見えないので、いつも同じ部屋の中の vim
+    let room = aiterm::room(s(a, "room"), s(v, "room"))?;
     if room != me.room {
         *me = Me { room: room.clone(), ..Me::default() };
     }
-    let pwd = if room.is_some() { "" } else { s(v, "pwd") };
-    *ROOM.lock().unwrap() = room;
+    // ツールのいまの場所が、ほかの部屋のものなら、パスは vim のいまのディレクトリから
+    let here = Some(s(v, "room")).filter(|r| *r != "outside").unwrap_or("");
+    let pwd = if here == room { s(v, "pwd") } else { "" };
+    room.clone_into(&mut ROOM.lock().unwrap());
     let mut q = json!({});
     if !s(a, "file").is_empty() {
         let (file, at) = place(pwd, s(a, "file"));
@@ -164,7 +149,7 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     for (k, x) in see.as_object().unwrap() {
         q[k] = x.clone();
     }
-    let server = me.server(s(a, "server"))?;
+    let (server, opened) = me.server(s(a, "server"), (!s(a, "file").is_empty()).then_some(pwd))?;
     let gone = || json!({ "closed": true, "server": server });
     if a["stop"] == true {
         ask(&server, "AishVimStop()")?;
@@ -237,6 +222,9 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     }
     if !me.others.is_empty() {
         o.insert("server".into(), json!(server));
+    }
+    if let Some(w) = opened {
+        o.insert("opened".into(), json!(w));
     }
     // 見えている行が前の答えと同じなら、送りなおさない (見るだけのときと、行を決めたときは、いつも)
     if !text.is_empty() {
@@ -313,9 +301,34 @@ fn cut(lines: &[&str]) -> String {
 }
 
 impl Me {
+    fn place(&self) -> String {
+        if self.room.is_empty() { String::new() } else { format!(" in the room {}", self.room) }
+    }
+
+    /// 画面に新しい窓を開いて、その中で vim を起こす: (vim の名前, 窓の名前)。ファイルは、あとから開く
+    /// (スワップがあるときなどに、聞いて止まらないように)
+    fn start(&self, all: &[&str], at: &str) -> Result<(String, String), String> {
+        let name = |n: usize| if n == 1 { "AI".to_string() } else { format!("AI-{}", n) };
+        let server = (1..).map(name).find(|n| !all.iter().any(|x| x.eq_ignore_ascii_case(n))).unwrap();
+        let window = aiterm::free("vim");
+        let fail = |e: String| format!("no vim to talk to{}, and no window for one: {}", self.place(), e);
+        aiterm::open(&window, "120x36", &self.room, at, &format!("vim --servername {}", server)).map_err(|e| fail(e.to_string()))?;
+        let t0 = Instant::now();
+        while t0.elapsed() < WAIT {
+            // 名前は、vim がかえることがある (パッケージの plugin/aish.vim の、古いもの)
+            if let Some(x) = vim_cmd(&["--serverlist"])?.lines().find(|l| !l.is_empty() && !all.contains(l)) {
+                return Ok((x.into(), window));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // わけは、窓に出ている
+        Err(fail(format!("vim did not start (see the window {} with term)", window)))
+    }
+
     /// どの vim と話すか: 名前があればそれ、前に使ったもの、なければ 1 つだけのもの。使っていた vim が終わって、
-    /// 前からいたほかの vim しかないときは、だまってそちらに書かないように聞きかえす
-    fn server(&mut self, name: &str) -> Result<String, String> {
+    /// 前からいたほかの vim しかないときは、だまってそちらに書かないように聞きかえす。start (開くファイルがあるとき、
+    /// いまのディレクトリ) なら、聞かずに新しい窓で起こす (その窓の名前も返す)
+    fn server(&mut self, name: &str, start: Option<&str>) -> Result<(String, Option<String>), String> {
         let list = vim_cmd(&["--serverlist"])?;
         let all: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
         let mut one = choose(&all, name, &self.server, &self.others).map(String::from);
@@ -327,9 +340,15 @@ impl Me {
             Some(x) => {
                 self.others = all.iter().filter(|o| **o != x).map(|o| o.to_string()).collect();
                 self.server = x.clone();
-                Ok(x)
+                Ok((x, None))
             }
-            None if all.is_empty() => Err(format!("no vim to talk to{}: start one in a terminal (vim FILE, or vim --servername NAME FILE where the package aish-vim is not installed)", self.room.as_ref().map_or(String::new(), |r| format!(" in the room {}", r)))),
+            None if name.is_empty() && start.is_some() => {
+                let (x, window) = self.start(&all, start.unwrap_or(""))?;
+                self.others = all.iter().map(|o| o.to_string()).collect();
+                self.server = x.clone();
+                Ok((x, Some(window)))
+            }
+            None if all.is_empty() => Err(format!("no vim to talk to{}: give file, and it opens in a new window", self.place())),
             None => {
                 let file = |x: &&str| format!("{} ({})", x, Some(vim_cmd(&["--servername", x, "--remote-expr", "expand('%:~')"]).unwrap_or_default().trim()).filter(|f| !f.is_empty()).unwrap_or("no file"));
                 Err(format!("give server: {}", all.iter().map(file).collect::<Vec<_>>().join(", ")))
@@ -456,18 +475,18 @@ fn literal(v: &Value) -> String {
     format!("json_decode('{}')", v.to_string().replace('\'', "''"))
 }
 
-/// vim を呼ぶ部屋 (なければ、ここで)
-static ROOM: Mutex<Option<String>> = Mutex::new(None);
+/// vim を呼ぶ部屋 ("" なら、ここで)
+static ROOM: Mutex<String> = Mutex::new(String::new());
 
 /// vim を呼んで、出たもの
 fn vim_cmd(args: &[&str]) -> Result<String, String> {
-    let mut c = match ROOM.lock().unwrap().as_ref() {
-        Some(r) => {
+    let mut c = match ROOM.lock().unwrap().as_str() {
+        "" => Command::new("vim"),
+        r => {
             let mut c = Command::new("aibox");
             c.args(["shell", r, "--", "vim"]);
             c
         }
-        None => Command::new("vim"),
     };
     let o = c.args(args).stdin(Stdio::null()).output().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "vim is not installed (sudo ap -S vim)".to_string(),

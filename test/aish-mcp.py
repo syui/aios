@@ -234,6 +234,48 @@ got = [t['name'] for t in ask(2, 'tools/list', {})['result']['tools']]
 q.stdin.close()
 q.wait(timeout=10)
 check('a plugin that takes 4 s to start', 'slow_one' in got, str(got) + q.stderr.read())
+# 部屋 (ツール room): aibox のかわりに、rooms/NAME をホームにして aish を起こすもの。ツールが部屋の中で動き、cd が残る
+os.makedirs(work + '/bin')
+os.makedirs(work + '/rooms/den/sub')
+os.symlink(work + '/aish', work + '/bin/aish')
+open(work + '/bin/aibox', 'w').write('''#!/bin/sh
+[ "$1" = ls ] && { echo "  den  running"; exit; }
+cd "%s/rooms/$2" 2> /dev/null || { echo "aibox: no such room: $2" >&2; exit 1; }
+shift 3
+HOME=$PWD exec "$@"
+''' % work)
+os.chmod(work + '/bin/aibox', 0o755)
+open(work + '/rooms/den/in', 'w').write('here\n')
+q = subprocess.Popen([work + '/aish', '--mcp', '--json', work + '/my.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(env, PATH=work + '/bin:' + env['PATH']))
+n = iter(range(2, 1000))
+do = lambda tool, /, **a: ask(next(n), 'tools/call', {'name': tool, 'arguments': a})['result']['structuredContent']
+ask(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '0'}})
+den = os.path.realpath(work) + '/rooms/den'
+r = do('room')
+check('no room yet', r.get('room') == 'outside' and 'den' in r.get('text', ''), str(r))
+r = do('room', name='nosuch')
+check('  no such room', 'no such room' in r.get('error', '') and do('room').get('room') == 'outside', str(r))
+do('run', cmd='cd /')
+r = do('room', name='den')
+check('go into a room', r.get('room') == 'den' and os.path.realpath(r.get('pwd', '')) == den, str(r))
+r = do('run', cmd='cat in; cd sub; X=1')
+check('  run there', r.get('out') == 'here\n' and r.get('room') == 'den' and r.get('pwd', '').endswith('/den/sub'), str(r))
+r = do('run', cmd='echo $X; pwd')
+check('  in the same shell', r.get('out', '').startswith('1\n') and r['out'].rstrip().endswith('/den/sub'), str(r))
+os.utime(work + '/aish', (time.time() + 5, time.time() + 5))
+r = do('run', cmd='pwd')
+r = do('run', cmd='pwd')
+check('  still there after a new build', r.get('out', '').rstrip().endswith('/den/sub') and r.get('room') == 'den', str(r))
+r = do('run', cmd='kill -9 $PPID; kill -9 $$')
+check('  the room stopped', 'half done' in r.get('error', ''), str(r))
+r = do('run', cmd='pwd')
+check('    and the next call starts it again, in the same place', r.get('out', '').rstrip().endswith('/den/sub'), str(r))
+r = do('room', name='outside')
+check('outside again', r.get('room') == 'outside' and do('run', cmd='pwd').get('out') == '/\n', str(r))
+r = do('room', name='den')
+check('  and back, where it was', r.get('pwd', '').endswith('/den/sub'), str(r))
+q.stdin.close()
+q.wait(timeout=10)
 shutil.rmtree(work, ignore_errors=True)
 print('mcp: %d failed%s' % (len(fails), (' (' + ', '.join(fails) + ')') if fails else ''))
 sys.exit(1 if fails else 0)

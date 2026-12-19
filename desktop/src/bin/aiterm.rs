@@ -153,6 +153,8 @@ struct App {
     door: Option<door::Door>,
     /// シェルを始めた時刻と、シェルが終わったのを見せて待っているか (すぐ / エラーで終わったとき)
     started: std::time::Instant,
+    /// 人か AI が何か打ったか
+    typed: bool,
     held: bool,
 }
 
@@ -267,6 +269,7 @@ fn main() {
         input: vec![],
         child: 0,
         started: std::time::Instant::now(),
+        typed: false,
         held: false,
         mods: Mods::default(),
         layout: keys::layout(),
@@ -510,7 +513,7 @@ impl App {
                         self.title = t;
                     }
                 } else if n == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) {
-                    // シェルが終わった。すぐ (3 秒たたずに) かエラーで終わったなら、わけを見せてキーを待つ
+                    // シェルが終わった。何も打たないのにすぐ (3 秒たたずに) か、エラーで終わったなら、わけを見せてキーを待つ
                     // (何も言わずに窓が消えると、なぜ動かないのかわからない)
                     let mut st = 0;
                     if self.child > 0 {
@@ -523,7 +526,7 @@ impl App {
                         format!("exit status {}", libc::WEXITSTATUS(st))
                     };
                     let ok = libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
-                    if ok && self.started.elapsed() >= std::time::Duration::from_secs(3) {
+                    if ok && (self.typed || self.started.elapsed() >= std::time::Duration::from_secs(3)) {
                         break;
                     }
                     eprintln!("aiterm: the shell ended ({})", why);
@@ -566,6 +569,7 @@ impl App {
             // シェルが終わって待っているなら、キーと同じく、窓を閉じる
             self.closed |= self.held;
             self.term.scroll_view(-(self.term.view as isize));
+            self.typed = true;
             self.write_pty(&ask.send);
         }
         let t = &self.term;
@@ -968,6 +972,7 @@ impl App {
         } else {
             return;
         }
+        self.typed = true;
         self.write_pty(&out);
     }
 

@@ -3,21 +3,18 @@
 // aiterm の入口 ($XDG_RUNTIME_DIR/aiterm.NAME。desktop/src/lib/door.rs) と話すので、前に出ていない窓にも届き、
 // 画面を撮らなくてよい。中が aish でも vim でも同じ。部屋 (aibox) の中からは、外の窓は見えない
 use aish_plugin::Ty::*;
-use aish_plugin::{Arg, Spec, Tool, Value, arg, error, json, s};
-use std::io::{Read, Write};
-use std::net::Shutdown;
+use aish_plugin::{Arg, Spec, Tool, Value, aiterm, arg, error, json, s};
+use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const TERM: &[Arg] = &[
-    arg("window", Str, "窓の名前 (開いたときのもの。なければ番号) か、窓の題。1 つだけか、前に使った窓でよければ、いらない"),
-    arg("open", Str, "この名前で新しい窓を開いてから (a-z 0-9 - _)。aibox の部屋が選んであれば、その部屋の中"),
-    arg("room", Str, "open の窓を、この aibox の部屋の中に (どの部屋が選んであっても)"),
+    arg("window", Str, "窓の名前 (開いたときのもの。なければ番号) か、窓の題。1 つだけか、前に使った窓でよければ、いらない (cmd は、なければ run という窓を開いて、そこで)"),
+    arg("open", Str, "この名前で新しい窓を開いてから (a-z 0-9 - _)。ツール room で言った部屋 (なければ、aibox use で選んである部屋) の、いまのディレクトリで"),
+    arg("room", Str, "open の窓を、この aibox の部屋の中に (outside なら外)。つぎからのツールも、その部屋に"),
     arg("size", Str, "open の窓の桁と行 (既定 120x36)"),
-    arg("cmd", Str, "プロンプトで、このコマンドを打って動かし、終わるまで待つ。答えはその出力 (out) と status だけ。何行でもよい。vim など画面をまるごと使うものは、起きたところで画面を返す"),
+    arg("cmd", Str, "プロンプトで、このコマンドを打って動かし、終わるまで待つ。答えはその出力 (out) と status だけ。何行でもよい。vim など画面をまるごと使うものは、起きたところで画面を返す。窓が vim などでふさがっていたら、run という窓で"),
     arg("keys", Str, "打つもの。そのままの字と、<CR> <Esc> <Tab> <BS> <C-c> <M-x> <Up> <PageDown> など (ls -la<CR>)。< そのものは <lt>"),
     arg("pace", Int, "1 文字に何 ms かけて打つか (30 くらい。人が画面を見ているとき)。なければ一度に"),
     arg("wait", Str, "この字が新しく出るまで待つ (打った行そのものには当たらない)。出なければ ok: false (打ったコマンドがしくじって終われば、待たずに。status も)"),
@@ -33,7 +30,9 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// wait で、新しく出たかをくらべるときにさかのぼる行
 const BACK: usize = 500;
 /// さいごに打つか開くかした窓。窓がいくつもあって window がないときに使う
-static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static LAST: Mutex<String> = Mutex::new(String::new());
+/// 開いた窓の部屋
+static ROOMS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
 /// 答えに入れる出力は、この長さまで (頭と終わり)
 const OUT: usize = 6000;
 
@@ -49,7 +48,7 @@ fn main() {
         }],
     };
     aish_plugin::run(spec, |ev, v| match ev {
-        "tool" if s(v, "name") == "term" => term(&v["args"]).unwrap_or_else(error),
+        "tool" if s(v, "name") == "term" => term(v).unwrap_or_else(error),
         "tool" => error(format!("{}: no such tool", s(v, "name"))),
         _ => json!({}),
     });
@@ -116,32 +115,15 @@ impl Screen {
     }
 }
 
-fn dir() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        Some(d) => d.into(),
-        // ssh から来たときは、変数がない
-        None => format!("/run/user/{}", std::fs::metadata("/proc/self").map_or(0, |m| m.uid())).into(),
-    }
-}
-
 /// 窓に 1 つ頼む
 fn ask(name: &str, head: &str, body: &[u8]) -> std::io::Result<Screen> {
-    let mut c = UnixStream::connect(dir().join(format!("aiterm.{}", name)))?;
-    c.set_read_timeout(Some(Duration::from_secs(5)))?;
-    c.write_all(&[head.as_bytes(), b"\n", body].concat())?;
-    c.shutdown(Shutdown::Write)?;
-    let mut t = String::new();
-    c.read_to_string(&mut t)?;
-    if t.starts_with("refused") {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    Screen::parse(&t).ok_or_else(|| std::io::Error::other("not an answer of aiterm"))
+    Screen::parse(&aiterm::ask(name, head, body)?).ok_or_else(|| std::io::Error::other("not an answer of aiterm"))
 }
 
 /// 開いている窓 (名前の順)。閉じた窓が残したファイルは、答えないので入らない
 fn windows() -> Result<Vec<(String, Screen)>, String> {
     let mut all = vec![];
-    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+    for e in std::fs::read_dir(aiterm::dir()).into_iter().flatten().flatten() {
         let Some(name) = e.file_name().to_str().and_then(|n| n.strip_prefix("aiterm.")).map(String::from) else { continue };
         match ask(&name, "see", b"") {
             Ok(w) => all.push((name, w)),
@@ -155,11 +137,12 @@ fn windows() -> Result<Vec<(String, Screen)>, String> {
 
 /// 自分の窓か (ほかのユーザーのものは、つなげないのがあたりまえ)
 fn is_mine(name: &str) -> bool {
-    let uid = |p: PathBuf| std::fs::metadata(p).ok().map(|m| m.uid());
-    uid(dir().join(format!("aiterm.{}", name))) == uid("/proc/self".into())
+    let uid = |p: std::path::PathBuf| std::fs::metadata(p).ok().map(|m| m.uid());
+    uid(aiterm::dir().join(format!("aiterm.{}", name))) == uid("/proc/self".into())
 }
 
-fn term(a: &Value) -> Result<Value, String> {
+fn term(v: &Value) -> Result<Value, String> {
+    let a = &v["args"];
     let keys = keys(s(a, "keys"))?;
     // 見るだけか (timeout_ms だけなら、つづきを待つ)
     let idle = keys.is_empty() && ["wait", "cmd"].iter().all(|k| s(a, k).is_empty()) && !a["timeout_ms"].is_u64();
@@ -173,7 +156,15 @@ fn term(a: &Value) -> Result<Value, String> {
                 None => all.iter().filter(|w| want.is_empty() || w.1.title == want).map(|w| w.0.as_str()).collect(),
             };
             let last = LAST.lock().unwrap().clone();
+            let room = aiterm::room("", s(v, "room"))?;
+            // ツール room で部屋が言ってあれば、その部屋の窓だけ
+            let fits = |n: &str| s(v, "room").is_empty() || ROOMS.lock().unwrap().get(n) == Some(&room);
             match hit[..] {
+                // コマンドを、どこでとも言わずに: 前の窓か、ただ 1 つの窓か、なければ run
+                _ if want.is_empty() && !s(a, "cmd").is_empty() => match hit.iter().find(|n| **n == last || hit.len() == 1).filter(|n| fits(n)) {
+                    Some(n) => n.to_string(),
+                    None => spare(&room, v)?,
+                },
                 [one] => one.to_string(),
                 _ if want.is_empty() && !idle && hit.contains(&last.as_str()) => last,
                 [] if all.is_empty() => return Err("no aiterm window here: open one with open: NAME (in a sandbox, aibox, the windows outside cannot be seen)".into()),
@@ -182,7 +173,10 @@ fn term(a: &Value) -> Result<Value, String> {
                 _ => return Err(format!("give window: {}", all.iter().map(|w| format!("{} ({})", w.0, w.1.title)).collect::<Vec<_>>().join(", "))),
             }
         }
-        new => open(new, s(a, "size"), s(a, "room"))?,
+        new => {
+            let room = aiterm::room(s(a, "room"), s(v, "room"))?;
+            open(new, s(a, "size"), &room, at(v, &room))?
+        }
     };
     // 見ただけの窓は覚えない (一覧を見たあとに、知らない窓へ打たない)
     if !idle || !s(a, "open").is_empty() {
@@ -192,7 +186,7 @@ fn term(a: &Value) -> Result<Value, String> {
     let see = |back: usize| ask(&name, &format!("see {}", back), b"").map_err(fail);
     let want = s(a, "wait");
     if !s(a, "cmd").is_empty() {
-        return run(&name, s(a, "cmd"), a);
+        return run(&name, s(a, "cmd"), v);
     }
     let now = see(BACK)?;
     if now.is("running") && !now.is("fullscreen") && keys.is_empty() && want.is_empty() && a["timeout_ms"].is_u64() {
@@ -264,12 +258,31 @@ fn term(a: &Value) -> Result<Value, String> {
     Ok(r)
 }
 
+/// room の窓を、どこで開くか: ツールのいまの場所 (ev の pwd) が、その部屋のものなら、そこ
+fn at<'a>(v: &'a Value, room: &str) -> &'a str {
+    let here = Some(s(v, "room")).filter(|r| *r != "outside").unwrap_or("");
+    if here == room { s(v, "pwd") } else { "" }
+}
+
+/// コマンドを打てる、この部屋の窓: run、run-2、... の、空いているもの。なければ開く
+fn spare(room: &str, v: &Value) -> Result<String, String> {
+    let ours = |n: &str| ROOMS.lock().unwrap().get(n).is_some_and(|r| r == room);
+    let free = windows()?.into_iter().find(|(n, w)| (n == "run" || n.starts_with("run-")) && w.is("prompt") && ours(n));
+    let to = match free {
+        Some((n, _)) => n,
+        None => open(&aiterm::free("run"), "", room, at(v, room))?,
+    };
+    to.clone_into(&mut LAST.lock().unwrap());
+    Ok(to)
+}
+
 fn limit(a: &Value, default: u64) -> Duration {
     Duration::from_millis(a["timeout_ms"].as_u64().unwrap_or(default).min(50_000))
 }
 
 /// プロンプトでコマンドを打って、終わるまで待つ。終わりは、シェルの印 (OSC 133) で
-fn run(name: &str, cmd: &str, a: &Value) -> Result<Value, String> {
+fn run(name: &str, cmd: &str, v: &Value) -> Result<Value, String> {
+    let a = &v["args"];
     let fail = |e: std::io::Error| format!("window {}: {}", name, e);
     let t0 = Instant::now();
     // 開いたばかりなら、プロンプトが出るまで少し待つ。前のものが終わるところ (:q のあとの vim など) なら、それも
@@ -281,8 +294,14 @@ fn run(name: &str, cmd: &str, a: &Value) -> Result<Value, String> {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    if now.is("fullscreen") || now.is("running") {
-        return Err(format!("window {} is busy ({}): wait with timeout_ms alone, stop it with keys <C-c>, or open another window", name, if now.is("fullscreen") { now.title.as_str() } else { "a command is running" }));
+    if now.is("fullscreen") {
+        // となりの窓で
+        let room = ROOMS.lock().unwrap().get(name).cloned();
+        let room = room.map_or_else(|| aiterm::room("", s(v, "room")), Ok)?;
+        return run(&spare(&room, v)?, cmd, v);
+    }
+    if now.is("running") {
+        return Err(format!("window {} is busy (a command is running): wait with timeout_ms alone, stop it with keys <C-c>, or open another window", name));
     }
     let Some(ran) = now.number("ran").filter(|_| now.is("prompt") || now.is("more")) else {
         return Err("the shell in this window does not tell when a command ends (only aish does): use keys and wait".into());
@@ -405,8 +424,8 @@ fn appeared(was: Option<&Screen>, now: &str, want: &str) -> bool {
     })
 }
 
-/// 新しい窓。aiterm は aiwm の画面に出て、この aish が終わっても残る
-fn open(name: &str, size: &str, room: &str) -> Result<String, String> {
+/// 新しい窓を開いて、シェルが何か出すまで待つ
+fn open(name: &str, size: &str, room: &str, at: &str) -> Result<String, String> {
     let size = if size.is_empty() { "120x36" } else { size };
     let number = |n: &str| n.parse::<u16>().is_ok();
     if !size.split_once('x').is_some_and(|(w, h)| number(w) && number(h)) {
@@ -419,26 +438,10 @@ fn open(name: &str, size: &str, room: &str) -> Result<String, String> {
         return Err(format!("window {} is already open: give window, not open", name));
     }
     // ない部屋なら、aibox がわけを言って終わり、aiterm がその窓を残す (ended: true と、その字が答えになる)
-    if room.starts_with('-') || !room.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
-        return Err("room: the name of an aibox room (aibox ls)".into());
-    }
-    let mut c = Command::new("sh");
-    c.args(["-c", "exec aiterm \"$@\" < /dev/null > /dev/null 2>&1 &", "sh", "--name", name, "--size", size]);
-    if !room.is_empty() {
-        // 題に、部屋の名前を (部屋が選んであるときの aibox term と同じ)。-e は sh の 1 行になる
-        c.args(["-e", &format!("printf '\\033]0;{room}\\007'; exec aibox shell {room}")]);
-    }
-    c.env("XDG_RUNTIME_DIR", dir()).stdin(Stdio::null()).stdout(Stdio::null());
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        c.env("WAYLAND_DISPLAY", "wayland-0");
-    }
-    // 端末のシェルに、aish --mcp のしるしを渡さない
-    c.env_remove("AISH_MCP");
-    std::os::unix::process::CommandExt::process_group(&mut c, 0);
-    c.status().map_err(|e| format!("sh: {}", e))?;
+    aiterm::open(name, size, room, at, "").map_err(|e| e.to_string())?;
+    ROOMS.lock().unwrap().insert(name.into(), room.into());
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(8) {
-        // 窓の大きさが決まって、シェルが何か出すまで
         if ask(name, "see", b"").is_ok_and(|w| !w.text.trim().is_empty()) {
             return Ok(name.to_string());
         }

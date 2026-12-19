@@ -37,6 +37,7 @@ mod plugin;
 #[path = "../../lib/place.rs"]
 mod place;
 mod printf;
+mod room;
 mod why;
 
 use expand::Mode;
@@ -1118,12 +1119,13 @@ impl Shell {
         st
     }
 
-    /// VAR=x cmd: cmd の間だけ変数を変える
+    /// VAR=x cmd (関数か組み込み): cmd の間だけ変数を変える。その中で動かすもの (exec も) の環境にも
     fn with_temp_vars(&mut self, assigns: &[(String, String)], f: impl FnOnce(&mut Shell) -> i32) -> i32 {
         let saved: Vec<(String, Option<String>, Option<String>)> =
             assigns.iter().map(|(k, _)| (k.clone(), self.vars.get(k).cloned(), std::env::var(k).ok())).collect();
         for (k, v) in assigns {
             self.set_var(k, v);
+            unsafe { std::env::set_var(k, v) };
         }
         let st = f(self);
         for (k, var, env) in saved {
@@ -1303,6 +1305,9 @@ impl Shell {
                     }
                     if args.is_empty() {
                         return 0;
+                    }
+                    for (k, v) in &assigns {
+                        unsafe { std::env::set_var(k, v) };
                     }
                     match self.funcs.get(&args[0]).cloned() {
                         Some(body) => self.call(&body, &args),
