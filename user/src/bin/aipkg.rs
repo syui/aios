@@ -10,7 +10,9 @@
 //   aipkg -Q / -Qi / -Ql [pkg]  入っているもの / 情報 / ファイル一覧
 //   aipkg -Qo FILE...          そのファイルのパッケージ (/ のない名前は PATH から)
 //   aipkg -Qu [NAME...]        入っているもののうち、同期データベース (ap -Sy) に新しい版があるもの (名前 版 -> 新しい版)
-//   -S --needed で、同じ版が入っているものは飛ばす
+//   -S --needed で、同じ版が入っているものは飛ばす。-Qq -Qlq -Quq は名前だけ。--help で一覧
+//   知らないオプションは、なにもせずに断る (pacman と同じ)。入れはじめたら、出力の読み手がいなくなっても (ap -Syu | head)
+//   続けて、Ctrl-C や切れた端末では、いま入れているパッケージを入れおわってから止まる
 //   aipkg image [--conf FILE] [-o OUT] DEF.json   パッケージから最小の container image (OCI) を作る (src/lib/oci.rs)
 //   aipkg image pull NAME... / ls / rm NAME...      registry の image を置き場 (~/.cache/ai.syui.os/images) に (aibox --image が動かす)
 //
@@ -19,6 +21,25 @@
 // DbFile = core.db、中身を決めておくなら DbSha256 = HEX (日付で止まった Arch の置き場を x86_64 で使う。db の中に
 // パッケージごとの sha256 があるので、db のハッシュを決めれば、入るものはぜんぶ決まる)
 // パッケージはメモリにためずに /var/cache/aipkg へ書き (切れたら続きから)、そこから入れる
+/// 出力。読み手がいなくなっても panic しない (書きかえるときは SIGPIPE を無視しているので。main を見る)
+fn out(fd: i32, a: std::fmt::Arguments) {
+    use std::io::Write;
+    let r = if fd == 1 { io::stdout().write_fmt(a) } else { io::stderr().write_fmt(a) };
+    if r.is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+        && let Ok(null) = fs::OpenOptions::new().write(true).open("/dev/null")
+    {
+        // このあと動かす post_install なども、そのパイプで死なないように
+        unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&null), fd) };
+    }
+}
+macro_rules! println {
+    () => { crate::out(1, format_args!("\n")) };
+    ($($a:tt)*) => { crate::out(1, format_args!("{}\n", format_args!($($a)*))) };
+}
+macro_rules! eprintln {
+    ($($a:tt)*) => { crate::out(2, format_args!("{}\n", format_args!($($a)*))) };
+}
+
 #[path = "../lib/http.rs"]
 mod http;
 #[path = "../lib/meter.rs"]
@@ -79,6 +100,30 @@ fn reload_units() {
         .is_ok_and(|s| s.success());
     if !ok {
         println!(" init is not running here; the units are read at the next boot");
+    }
+}
+
+/// あるあいだ、Ctrl-C と、切れた端末と、止める合図を待たせる (パッケージを入れかけのまま終わらないように。
+/// 子のプロセスでは std がもとにもどす)
+struct Whole(libc::sigset_t);
+
+impl Whole {
+    fn new() -> Whole {
+        unsafe {
+            let (mut set, mut old) = (std::mem::zeroed(), std::mem::zeroed());
+            libc::sigemptyset(&mut set);
+            for s in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+                libc::sigaddset(&mut set, s);
+            }
+            libc::sigprocmask(libc::SIG_BLOCK, &set, &mut old);
+            Whole(old)
+        }
+    }
+}
+
+impl Drop for Whole {
+    fn drop(&mut self) {
+        unsafe { libc::sigprocmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
     }
 }
 
@@ -454,6 +499,7 @@ fn installed() -> BTreeMap<String, (Desc, Vec<String>)> {
 /// パッケージを入れる。中身は 1 回だけ読む (先頭の .PKGINFO を読んでから、ファイルを順に展開する)。
 /// ほかのパッケージのファイルとぶつかったら、ここで作ったファイルを消して止まる
 fn install(path: &str, explicit: bool) {
+    let _whole = Whole::new();
     let size = fs::metadata(path).map_or(0, |m| m.len());
     let read = std::cell::Cell::new(0u64);
     let mut progress = |n: u64| read.set(n);
@@ -819,6 +865,7 @@ fn remove(names: &[String]) {
 /// check_deps: ほかのパッケージが依存していれば止める (replaces で置きかえるときは見ない。
 /// 新しいパッケージが provides で同じ名前を持つ)
 fn remove_with(names: &[String], check_deps: bool) {
+    let _whole = Whole::new();
     let db = installed();
     for name in names {
         let Some((d, files)) = db.get(name) else { die(format!("target not found: {}", name)) };
@@ -1293,34 +1340,95 @@ fn optdeps(d: &Desc, have: &BTreeMap<String, (Desc, Vec<String>)>) -> Vec<String
         .collect()
 }
 
+const USAGE: &str = "usage: ap OPERATION [--needed] [--noconfirm] [NAME...]
+  -S NAME...        install from the repositories (with dependencies)
+  -Sy  -Syu [NAME]  refresh the databases / and upgrade everything
+  -Ss [WORD]  -Si NAME   search / show a package in the repositories
+  -Sc  -Scc         clean /var/cache/aipkg (old files / all)
+  -U FILE...        install package files
+  -R NAME...        remove
+  -Q [NAME]  -Qi  -Ql    installed packages / information / files
+  -Qo FILE  -Qu     which package owns a file / what can be upgraded
+     q (-Qq -Ssq)   names only
+  image [--conf FILE] [-o OUT] DEF.json | image pull|ls|rm NAME
+There is no question before installing (--noconfirm is accepted and changes nothing).";
+
+struct Parsed {
+    flags: BTreeSet<char>,
+    targets: Vec<String>,
+    needed: bool,
+}
+
+/// 引数を読む。Err(None) は使い方を出すだけ、Err(Some) は断る。知らないものは黙って捨てない
+/// (ap -Su --help が、説明を出さずに全部を新しくしはじめた)
+fn parse_args(args: &[String]) -> Result<Parsed, Option<String>> {
+    let (mut short, mut targets, mut needed) = (String::new(), vec![], false);
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => return Err(None),
+            "--needed" => needed = true,
+            "--noconfirm" => {}
+            _ if a.starts_with("--") => return Err(Some(format!("unrecognized option '{}'", a))),
+            _ => match a.strip_prefix('-').filter(|s| !s.is_empty()) {
+                Some(s) => short.push_str(s),
+                None => targets.push(a.clone()),
+            },
+        }
+    }
+    let ops: Vec<char> = short.chars().filter(|c| c.is_ascii_uppercase()).collect();
+    let allowed = match ops[..] {
+        ['S'] => "yusicq",
+        ['U'] => "",
+        ['R'] => "nsu",
+        ['Q'] => "iloqu",
+        [] => return Err(Some("no operation specified".into())),
+        [_] => return Err(Some(format!("unrecognized operation '-{}'", short))),
+        _ => return Err(Some("only one operation may be used at a time".into())),
+    };
+    if let Some(c) = short.chars().find(|c| !c.is_ascii_uppercase() && !allowed.contains(*c)) {
+        return Err(Some(format!("unrecognized option '-{}' for -{}", c, ops[0])));
+    }
+    let flags: BTreeSet<char> = short.chars().collect();
+    let needs = matches!(ops[0], 'U' | 'R') || flags.contains(&'o') || ops[0] == 'S' && !"yusc".chars().any(|c| flags.contains(&c));
+    if needs && targets.is_empty() {
+        return Err(Some("no targets specified".into()));
+    }
+    Ok(Parsed { flags, targets, needed })
+}
+
 fn main() {
-    // 読み手のいないパイプに書いたら、ほかのコマンドと同じように静かに終わる
-    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     let args: Vec<String> = std::env::args().skip(1).collect();
     // image: パッケージから container image を (root でなくてよい)
     if args.first().map(String::as_str) == Some("image") {
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
         oci::main(&args[1..]);
         return;
     }
-    let Some(op) = args.first().filter(|a| a.starts_with('-') && !a.starts_with("--")) else {
-        eprintln!("usage: aipkg -S|-Sy|-Syu|-Ss|-Si|-Sc|-Scc|-U|-R|-Q|-Qi|-Ql|-Qo [targets] | image [--conf FILE] [-o OUT] DEF.json | image pull|ls|rm NAME");
-        exit(1);
+    let Parsed { flags, targets, needed } = match parse_args(&args) {
+        Ok(p) => p,
+        Err(None) => {
+            println!("{}", USAGE);
+            return;
+        }
+        Err(Some(e)) => die(format!("{} (ap --help)", e)),
     };
-    let flags: BTreeSet<char> = op[1..].chars().collect();
-    let targets: Vec<String> = args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect();
+    let quiet = flags.contains(&'q');
     // 書きかえるもの (-Sy、-Su、-S で入れる、-U、-R) は root だけ。pacman と同じく、なにかする前に止める
     // (前は sudo を忘れると、途中で /var/lib/aipkg/sync/rust.db の Permission denied で落ちた)
     let writes = flags.contains(&'U')
         || flags.contains(&'R')
-        || (flags.contains(&'S') && (flags.contains(&'y') || flags.contains(&'u') || (!flags.contains(&'s') && !flags.contains(&'i'))));
+        || (flags.contains(&'S') && (flags.contains(&'y') || flags.contains(&'u') || (!flags.contains(&'s') && !flags.contains(&'i') && !targets.is_empty())));
     if writes && unsafe { libc::geteuid() } != 0 {
         eprintln!("error: you cannot perform this operation unless you are root.");
         exit(1);
     }
+    // 読み手のいないパイプに書いたら、ほかのコマンドと同じように静かに終わる。書きかえるときは、終わらずに続ける
+    // (ap -Syu | head で、入れかけのまま終わっていた)
+    unsafe { libc::signal(libc::SIGPIPE, if writes { libc::SIG_IGN } else { libc::SIG_DFL }) };
     let repos = read_conf();
 
     if flags.contains(&'S') && flags.contains(&'c') {
-        clean_cache(op.matches('c').count() > 1);
+        clean_cache(args.iter().filter(|a| a.starts_with('-') && !a.starts_with("--")).map(|a| a.matches('c').count()).sum::<usize>() > 1);
     } else if flags.contains(&'S') {
         if flags.contains(&'y') {
             refresh(&repos);
@@ -1328,7 +1436,9 @@ fn main() {
         if flags.contains(&'s') {
             let word = targets.first().map_or("", |s| s.as_str());
             for (name, (ri, d)) in sync_all(&repos) {
-                if name.contains(word) || get(&d, "DESC").contains(word) {
+                if quiet && (name.contains(word) || get(&d, "DESC").contains(word)) {
+                    println!("{}", name);
+                } else if name.contains(word) || get(&d, "DESC").contains(word) {
                     println!("{}/{} {}\n    {}", repos[ri].name, name, get(&d, "VERSION"), get(&d, "DESC"));
                 }
             }
@@ -1342,7 +1452,7 @@ fn main() {
             upgrade_all(&repos, &targets);
         } else if !targets.is_empty() {
             // --needed: もう同じ版が入っているものは入れなおさない (pacman と同じ。名前は provides でも)
-            let targets: Vec<String> = if args.iter().any(|a| a == "--needed") {
+            let targets: Vec<String> = if needed {
                 let (sync, db) = (sync_all(&repos), installed());
                 let targets: Vec<String> = targets.iter().map(|t| provider(&sync, t)).collect();
                 let (skip, keep): (Vec<String>, Vec<String>) = targets.iter().cloned().partition(|t| {
@@ -1395,7 +1505,10 @@ fn main() {
             if let Some((_, nd)) = sync.get(&name) {
                 let want = get(nd, "VERSION");
                 if vercmp(want, &have) == std::cmp::Ordering::Greater {
-                    println!("{} {} -> {}", name, have, want);
+                    match quiet {
+                        true => println!("{}", name),
+                        false => println!("{} {} -> {}", name, have, want),
+                    }
                     n += 1;
                 }
             }
@@ -1446,14 +1559,17 @@ fn main() {
                 info(d, None);
             } else if flags.contains(&'l') {
                 for f in files {
-                    println!("{} /{}", name, f);
+                    match quiet {
+                        true => println!("/{}", f),
+                        false => println!("{} /{}", name, f),
+                    }
                 }
+            } else if quiet {
+                println!("{}", name);
             } else {
                 println!("{} {}", name, get(d, "VERSION"));
             }
         }
-    } else {
-        die(format!("invalid option '{}'", op));
     }
     reload_units();
     ldconfig();
@@ -1481,6 +1597,25 @@ mod tests {
         let d = parse_pkginfo("pkgname = firefox\ndepend = gtk3\noptdepend = ffmpeg: H.264、AAC\noptdepend = mesa: WebGL\n");
         assert_eq!(list(&d, "DEPENDS"), ["gtk3"]);
         assert_eq!(list(&d, "OPTDEPENDS"), ["ffmpeg: H.264、AAC", "mesa: WebGL"]);
+    }
+
+    #[test]
+    fn arguments() {
+        let p = |s: &str| parse_args(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
+        let ok = |s: &str| p(s).map(|p| (p.flags.into_iter().collect::<String>(), p.targets.join(" "), p.needed)).unwrap();
+        let no = |s: &str| p(s).err().unwrap().unwrap_or("usage".into());
+        assert_eq!(ok("-S a b --needed"), ("S".into(), "a b".into(), true));
+        assert_eq!(ok("-Syyu --noconfirm"), ("Suy".into(), "".into(), false));
+        assert_eq!(ok("-S -y a"), ("Sy".into(), "a".into(), false));
+        assert_eq!(ok("-Rns a").0, "Rns");
+        assert_eq!(ok("-Scc").0, "Sc");
+        assert_eq!(no("-Su --help"), "usage");
+        assert_eq!(no("-Su --dry-run"), "unrecognized option '--dry-run'");
+        assert_eq!(no("-Sw a"), "unrecognized option '-w' for -S");
+        assert_eq!(no("-Sup"), "unrecognized option '-p' for -S");
+        assert_eq!(no("-S"), "no targets specified");
+        assert_eq!(no("a"), "no operation specified");
+        assert_eq!(no("-SR a"), "only one operation may be used at a time");
     }
 
     #[test]
