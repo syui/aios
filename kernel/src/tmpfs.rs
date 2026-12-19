@@ -42,6 +42,11 @@ pub fn stats() -> (usize, usize) {
     (USED.load(Ordering::Relaxed), limit())
 }
 
+/// tmpfs、memfd、共有の無名の写しのページの数 (Linux の NR_SHMEM: /proc/meminfo の Shmem、sysinfo の sharedram)
+pub fn shmem_pages() -> usize {
+    USED.load(Ordering::Relaxed)
+}
+
 /// ファイルの中身をページ (4KiB) で持つ。書いたページだけを番号で引く表に入れ、ないところ (穴) は 0 として読む
 /// (Linux の tmpfs の xarray と同じく、1 TiB 先に 1 バイト書いても表は 1 つ。前は番号の並び (Vec) を
 /// そこまで伸ばしたので、ヒープを使いきって止まった)

@@ -1363,12 +1363,18 @@ fn sys_uname(buf: usize) -> R {
     Ok(0)
 }
 
+/// Linux の do_sysinfo: 秒は切りあげ、負荷の平均は 16 ビットの固定小数点 (musl の getloadavg はこれを読む)。
+/// bufferram は 0 (/proc/meminfo の Buffers と同じ)
 fn sys_sysinfo(buf: usize) -> R {
     use crate::memlayout::{ram_size, PGSIZE};
     let mut b = [0u8; 112];
-    b[0..8].copy_from_slice(&(timer::uptime_ns() / 1_000_000_000).to_le_bytes());
+    b[0..8].copy_from_slice(&timer::uptime_ns().div_ceil(1_000_000_000).to_le_bytes());
+    for (i, l) in proc::LOAD.iter().enumerate() {
+        b[8 + i * 8..16 + i * 8].copy_from_slice(&(l.load(core::sync::atomic::Ordering::Relaxed) << (16 - 11)).to_le_bytes());
+    }
     b[32..40].copy_from_slice(&(ram_size() as u64).to_le_bytes());
     b[40..48].copy_from_slice(&((crate::kalloc::nfree() * PGSIZE) as u64).to_le_bytes());
+    b[48..56].copy_from_slice(&((crate::tmpfs::shmem_pages() * PGSIZE) as u64).to_le_bytes());
     let (st, sf) = crate::vm::swap_totals();
     b[56..64].copy_from_slice(&((st * PGSIZE) as u64).to_le_bytes());
     b[64..72].copy_from_slice(&((sf * PGSIZE) as u64).to_le_bytes());

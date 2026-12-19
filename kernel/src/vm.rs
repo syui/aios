@@ -1382,11 +1382,6 @@ fn shared_page(ino: &InodeRef, key: &FileKey, foff: usize, ra: &crate::vfs::Faul
     Ok(page)
 }
 
-/// MAP_SHARED で写しているファイルのページの数 (/proc/meminfo の Shmem)
-pub fn shared_pages() -> usize {
-    shared_file().len()
-}
-
 /// (MAP_SHARED のページの数, そのうち書いてまだファイルに書き戻していないもの)。/proc/ai/mem
 pub fn shared_stats() -> (usize, usize) {
     let m = shared_file();

@@ -484,11 +484,12 @@ impl ProcInode {
                     free,
                     free + crate::vm::cached_pages() * PGSIZE / 1024,
                     0,
-                    crate::vm::cached_pages() * PGSIZE / 1024,
+                    // Cached は Shmem も入れて数える (Linux の NR_FILE_PAGES。捨てられないので MemAvailable には入れない)
+                    (crate::vm::cached_pages() + crate::tmpfs::shmem_pages()) * PGSIZE / 1024,
                     0,
                     total - free,
                     0,
-                    crate::vm::shared_pages() * PGSIZE / 1024,
+                    crate::tmpfs::shmem_pages() * PGSIZE / 1024,
                     0,
                     0,
                     st * PGSIZE / 1024,
@@ -664,7 +665,7 @@ impl ProcInode {
                 format!(
                     "nr_free_pages {}\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\nnr_dirty 0\nnr_writeback 0\nnr_shmem {}\npgpgin {}\npgpgout {}\npswpin {}\npswpout {}\npgfault {}\npgmajfault {}\npgfree 0\n",
                     free,
-                    crate::vm::shared_pages(),
+                    crate::tmpfs::shmem_pages(),
                     rd / 2,
                     wr / 2,
                     crate::swap::PSWPIN.load(Relaxed),
@@ -676,7 +677,8 @@ impl ProcInode {
             Node::Loadavg => {
                 use core::sync::atomic::Ordering::Relaxed;
                 let f = |i: usize| {
-                    let v = proc::LOAD[i].load(Relaxed);
+                    // 2 けたに丸める (Linux の get_avenrun の FIXED_1 / 200)
+                    let v = proc::LOAD[i].load(Relaxed) + 2048 / 200;
                     format!("{}.{:02}", v >> 11, ((v & 2047) * 100) >> 11)
                 };
                 let total = proc::nr_threads();

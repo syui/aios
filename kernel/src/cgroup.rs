@@ -2324,10 +2324,10 @@ struct RootPages {
 
 fn root_pages() -> RootPages {
     let total = crate::memlayout::ram_size() / crate::memlayout::PGSIZE;
-    let (free, cached, tables, shm) = (crate::kalloc::nfree(), crate::vm::cached_pages(), crate::vm::table_pages(), crate::vm::shared_pages());
+    let (free, cached, tables, shm) = (crate::kalloc::nfree(), crate::vm::cached_pages(), crate::vm::table_pages(), crate::tmpfs::shmem_pages());
     let stack = (proc::kstack_used() / crate::memlayout::PGSIZE) as u64;
     RootPages {
-        anon: total.saturating_sub(free + cached + tables) as u64,
+        anon: total.saturating_sub(free + cached + shm + tables) as u64,
         file: (cached + shm) as u64,
         kernel: tables as u64 + stack,
         stack,
