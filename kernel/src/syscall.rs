@@ -2189,21 +2189,32 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
         m.mmap_next = va + new_size;
         va
     };
-    m.pt.map(dst, dst + new_size, v.prot, false, Backing::Anon).ok_or(-ENOMEM)?;
+    // 読めない領域 (PROT_NONE など) も、持っているページは動かす。写すあいだだけ、どちらも読めるように
+    let hidden = v.prot & PROT_READ == 0;
+    m.pt.map(dst, dst + new_size, if hidden { PROT_READ } else { v.prot }, false, Backing::Anon).ok_or(-ENOMEM)?;
     if v.locked {
         let _ = m.pt.set_locked(dst, dst + new_size, true, v.onfault);
     }
-    if v.prot & PROT_READ != 0 {
-        let mut buf = alloc::vec![0u8; PGSIZE];
-        for off in (0..old_size.min(new_size)).step_by(PGSIZE) {
-            if m.pt.copy_in(&mut buf, old + off).is_none() {
-                break;
-            }
-            m.pt.copy_out_force(dst + off, &buf).ok_or(-ENOMEM)?;
+    if hidden {
+        m.pt.protect(old, old_end, PROT_READ).map_err(|_| -ENOMEM)?;
+    }
+    let mut buf = alloc::vec![0u8; PGSIZE];
+    for off in (0..old_size.min(new_size)).step_by(PGSIZE) {
+        if hidden && !m.pt.holds(old + off) {
+            continue;
         }
+        if m.pt.copy_in(&mut buf, old + off).is_none() {
+            break;
+        }
+        m.pt.copy_out_force(dst + off, &buf).ok_or(-ENOMEM)?;
+    }
+    if hidden {
+        m.pt.protect(dst, dst + new_size, v.prot).map_err(|_| -ENOMEM)?;
     }
     if flags & MREMAP_DONTUNMAP == 0 {
         m.pt.unmap(old, old_end);
+    } else if hidden {
+        m.pt.protect(old, old_end, v.prot).map_err(|_| -ENOMEM)?;
     }
     Ok(dst as i64)
 }
@@ -2229,6 +2240,10 @@ fn sys_msync(addr: usize, len: usize, flags: u64) -> R {
 fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
     if addr & 0xfff != 0 {
         return Err(crate::why::inval());
+    }
+    // 番地のおしまいをこえる長さ (Linux の do_mprotect_pkey の end <= start)
+    if len != 0 && addr.checked_add(len).and_then(|e| e.checked_next_multiple_of(PGSIZE)).is_none() {
+        return Err(-ENOMEM);
     }
     if proc::current().pt().sealed_in(addr, addr.saturating_add(pg_up(len))) {
         return Err(-EPERM);

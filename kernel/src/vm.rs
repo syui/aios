@@ -3800,6 +3800,12 @@ impl PageTable {
         }
     }
 
+    /// va に中身があるか (スワップに出したものも)
+    pub fn holds(&self, va: usize) -> bool {
+        let e = self.entry(va);
+        has_page(e) || is_swap(e)
+    }
+
     /// va のページ (なければ作る。write なら書けるように) の物理アドレスで f を。門の中で呼ぶので、そのあいだにほかの
     /// スレッドがロックなしの道でページを入れかえたり外したりしても、ページは手放されない (手放す側が quiesce で待つ)
     fn with_page(&mut self, va: usize, write: bool, f: impl FnOnce(usize)) -> Option<()> {

@@ -2,7 +2,8 @@
 // 動かさずに伸ばす (flags 0): 領域の終わりで、その先が空いていれば伸びる。先に領域があるか、領域のまん中なら ENOMEM、
 // 古い場所に領域がなければ EFAULT。縮める、同じ大きさ、MREMAP_MAYMOVE で動かす、EINVAL も。おしまいに、いくつもの
 // スレッドが伸ばせないかをたずねつづけるあいだに、ほかのスレッドがとなりを mmap / munmap する (答えはいつも
-// ENOMEM か、伸びたなら縮めなおす)。Linux (このマシン) でも aios でも同じに通る
+// ENOMEM か、伸びたなら縮めなおす)。読めない領域 (PROT_NONE) も中身ごと動く。
+// Linux (このマシン) でも aios でも同じに通る
 // cc -O2 -pthread -o mremap test/mremap.c
 #define _GNU_SOURCE
 #include <errno.h>
@@ -98,6 +99,23 @@ int main(void) {
     printf("FAIL maymove: %p\n", moved);
   }
   munmap(moved, 8 * P);
+  // 読めない領域 (PROT_NONE) も、中身ごと動く
+  char *h = mmap(0, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  h[P] = 43;
+  h[3 * P] = 44;
+  mprotect(h, 4 * P, PROT_NONE);
+  moved = mremap(h, 4 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_FIXED, mmap(0, 4 * P, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  n++;
+  if (moved == MAP_FAILED || mprotect(moved, 4 * P, PROT_READ) || moved[0] != 0 || moved[P] != 43 || moved[3 * P] != 44) {
+    fail++;
+    printf("FAIL maymove of PROT_NONE: %p\n", moved);
+  }
+  munmap(moved, 4 * P);
+  n++;
+  if (mprotect((void *)-P, 2 * P, PROT_READ) != -1 || errno != ENOMEM) {
+    fail++;
+    printf("FAIL mprotect past the end of the addresses\n");
+  }
   // [b][c] が残っている: こえて縮めると、こえたところ (見張り) まで外れる
   check("shrink past the area", mremap(a + P, 3 * P, P, 0), a + P, 0);
   n++;
