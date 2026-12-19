@@ -75,7 +75,7 @@ x86_64 のきまり:
   PAT で WC に写す)。字は ASCII と、けい線・ブロック・点字 (UTF-8)。GPU のドライバ (nvidia-drm、virtio_gpu) が画面を持つまで。そのあいだ、USB などのキーボードで打った字は
   コンソールに入る (kbd.rs。US の並び。usbhid は modprobe か /etc/modules-load.d で)
 - PCI の BAR はファームウェアのものを残す (`arch::PCI_KEEP`。Linux の x86 と同じ)
-- 書くのは root のあるディスクだけ、NVMe は言われなければ起こさない (aios.disks=。doc/hw.md)
+- 書くのは root のあるディスクだけ、NVMe と SATA は言われなければ起こさない (aios.disks=。doc/hw.md)
 - アセンブリにも裸の `ret` と、レジスタやメモリからの `jmp`、`call` を書かない: `jmp __x86_return_thunk` と、r11 に入れて
   `__x86_indirect_thunk_r11` (ぜい弱性の手当て: doc/hw.md)。`python3 test/x86-thunk.py ELF` がカーネルぜんぶを見る
 - たしかめ: `python3 test/x86-boot.py SH` (PVH と UEFI の両方で sh を動かす) と、

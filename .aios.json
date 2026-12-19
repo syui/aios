@@ -43,7 +43,7 @@
     "parts": "kernel/kernel.json",
     "driver": {
       "bus": { "pci": "real", "virtio": "qemu" },
-      "disk": { "nvme": "qemu", "sd": "qemu", "virtio_blk": "qemu" },
+      "disk": { "ahci": "qemu", "nvme": "qemu", "sd": "qemu", "virtio_blk": "qemu" },
       "gpu": { "gpu": "qemu", "nvdrm": "real", "nvidia": "real", "virtgpu": "qemu" },
       "input": { "playstation": "real", "usbhid": "real" },
       "net": { "ax88772": "qemu", "r8169": "real", "virtio_net": "qemu" },

@@ -183,6 +183,18 @@ pub fn part_of_dev(ma: u32, mi: u32) -> Option<Part> {
 
 // ---- あとから足すディスク (USB のストレージ: usbstor.rs。Linux の add_disk と del_gendisk) ----
 
+/// 足したディスクの捨てる関数 (Gendisk の discard)
+pub type Discard = fn(usize, u64, u64, u64, u64, bool) -> Result<u64, i64>;
+
+/// sd の major (Linux の SCSI_DISK0_MAJOR)。ディスクごとに 16 の minor (区画は 15 まで)
+pub const SD_MAJOR: u32 = 8;
+
+/// 次の sdX の番号 (いちばん小さい空き。USB のストレージと SATA で分けあう)
+pub fn next_sd() -> u32 {
+    let used = |i: u32| DISKS.get().iter().flatten().any(|g| g.major == SD_MAJOR && g.first_minor == i * 16);
+    (0..).find(|&i| !used(i)).unwrap_or(0)
+}
+
 /// 足したディスク: 名前 (sda)、番号、区画 (parts[0] はディスク全体) と、ドライバの読み書き (key はドライバのディスク)
 pub struct Gendisk {
     pub name: String,
@@ -198,6 +210,8 @@ pub struct Gendisk {
     pub write_pages: fn(usize, u64, &[*const u8], usize, bool) -> Result<(), i64>,
     /// 書きこみのキャッシュをディスクへ
     pub flush: fn(usize, bool) -> Result<(), i64>,
+    /// 捨てる (始まり、セクタ数、1 つのコマンドの上限 (0 は装置のもの)、かたまりのセクタ数、眠ってよいか)。出したコマンドの数を
+    pub discard: Option<Discard>,
     /// 書けなくした区画 (番号のビット。0 はディスク全体: BLKROSET と、aios.disks=root の守り)
     pub ro_set: u32,
     /// 書きこみのキャッシュがある
@@ -229,9 +243,9 @@ pub fn gendisk(disk: u8) -> Option<&'static mut Gendisk> {
     DISKS.get().get_mut((disk as usize).checked_sub(1)?)?.as_mut()
 }
 
-/// 足したディスク (番号と中身。外したものはのぞく)
+/// 足したディスク (番号と中身。外したものと、区画表を読んでいる途中のものはのぞく)
 pub fn gendisks() -> impl Iterator<Item = (u8, &'static Gendisk)> {
-    DISKS.get().iter().enumerate().filter_map(|(i, g)| Some((i as u8 + 1, g.as_ref().filter(|g| !g.dead)?)))
+    DISKS.get().iter().enumerate().filter_map(|(i, g)| Some((i as u8 + 1, g.as_ref().filter(|g| !g.dead && !g.parts.is_empty())?)))
 }
 
 /// ディスクを外す (Linux の del_gendisk): /dev のノードを消し、だれも開いていなければ放す
@@ -283,20 +297,23 @@ pub fn add_disk(mut g: Gendisk, sectors: u64) -> u8 {
         DISKS.get().len() - 1
     });
     let disk = k as u8 + 1;
-    g.parts = alloc::vec![Part { start: 0, len: sectors, num: 0, disk }];
-    g.uuids = alloc::vec![String::new()];
-    g.kinds = alloc::vec![Kind::Other];
     // 根のディスクと決まるまでは書かせない (init が root の区画を見つけたら外す)
     g.ro_set = !write_all() as u32;
     g.seq = DISKSEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let (read, key) = (g.read, g.key);
-    for f in scan_parts(&|s, b| read(key, s, b, true), sectors, 1) {
+    let (read, key, seq) = (g.read, g.key, g.seq);
+    // 区画表を読むあいだに眠ることがあるので、場所と番号を先にとる (読みおわるまで、区画はなし)
+    DISKS.get()[k] = Some(g);
+    let found = scan_parts(&|s, b| read(key, s, b, true), sectors, 1);
+    let Some(g) = gendisk(disk).filter(|g| g.seq == seq) else { return disk };
+    g.parts = alloc::vec![Part { start: 0, len: sectors, num: 0, disk }];
+    g.uuids = alloc::vec![String::new()];
+    g.kinds = alloc::vec![Kind::Other];
+    for f in found {
         g.parts.push(Part { start: f.start, len: f.len, num: f.num, disk });
         g.uuids.push(f.uuid);
         g.kinds.push(f.kind);
     }
     g.io = alloc::vec![[0; NSTAT]; g.parts.iter().map(|p| p.num).max().unwrap_or(0) + 1];
-    DISKS.get()[k] = Some(g);
     for p in gendisk(disk).map(|g| g.parts.clone()).unwrap_or_default() {
         let (ma, mi) = dev_of_part(&p);
         crate::fs::add_dev(part_name(&p).trim_start_matches("/dev/"), 0o600, true, ma, mi);
@@ -1126,7 +1143,16 @@ pub fn write_atomic_root(sector: u64, buf: &[u8]) -> Result<(), i64> {
 /// ドライバの言うままのディスクの形
 fn hw_limits(p: &Part) -> Limits {
     match dev() {
-        _ if p.disk != 0 => None,
+        _ if p.disk != 0 => gendisk(p.disk).map(|g| Limits {
+            physical: g.hw.physical,
+            io_min: g.hw.io_min,
+            io_opt: g.hw.io_opt,
+            depth: g.hw.depth,
+            discard_gran: g.hw.discard_gran,
+            discard_max: g.hw.discard_max,
+            discard_segs: (g.hw.discard_max != 0) as u32,
+            ..Limits::of(SECTOR as u32)
+        }),
         Ok(Dev::Virtio) => virtio_blk::limits(),
         Ok(Dev::Nvme) => nvme::limits(),
         // Linux の mmc の MMC_QUEUE_DEPTH
@@ -1207,6 +1233,7 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
         Ok(Dev::Virtio) if p.disk == 0 => virtio_blk::discard(s, count, zero, false),
         // NVMe の deallocate は大きなディスクでは長くかかることがあるので、眠って待つ (使っている区画にはかからない)
         Ok(Dev::Nvme) if p.disk == 0 => nvme_discard(p, s, count, zero, true),
+        _ if p.disk != 0 && !zero => gd_discard(p, s, count, true),
         _ => Err(-EOPNOTSUPP),
     };
     match hw {
@@ -1234,8 +1261,18 @@ fn nvme_discard(p: &Part, sector: u64, count: u64, zero: bool, sleep: bool) -> R
     nvme::discard(sector, count, zero, max as u64, l.discard_gran as u64 / SECTOR as u64, sleep)
 }
 
+/// 足したディスクの捨てる (SATA の TRIM)。上限は nvme_discard と同じに
+fn gd_discard(p: &Part, sector: u64, count: u64, sleep: bool) -> Result<u64, i64> {
+    let g = gendisk(p.disk).filter(|g| !g.dead).ok_or(-5)?;
+    let (l, f) = (limits(p), g.discard.ok_or(-95)?);
+    if l.discard_max == 0 {
+        return Err(-95);
+    }
+    f(g.key, sector, count, l.discard_max as u64, l.discard_gran as u64 / SECTOR as u64, sleep)
+}
+
 /// root の区画の sector から count セクタを捨てる (ext4 の FITRIM。空きのブロックだけなので、使っているかは見ない)。
-/// 捨てられるのは virtio-blk と NVMe (ほかは EOPNOTSUPP)。眠らない: 眠ると、そのあいだにほかが ext4 の空きを使い
+/// 捨てられるのは virtio-blk と NVMe、SATA (ほかは EOPNOTSUPP)。眠らない: 眠ると、そのあいだにほかが ext4 の空きを使い
 /// はじめ、まだ捨てていない空き (FITRIM の読んだビットマップ) に書いたものを捨ててしまう
 pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
     let p = root();
@@ -1247,6 +1284,7 @@ pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
     let n = match dev() {
         Ok(Dev::Virtio) if p.disk == 0 && !read_only(&p) => virtio_blk::discard(p.start + sector, count, false, false),
         Ok(Dev::Nvme) if p.disk == 0 && !read_only(&p) => nvme_discard(&p, p.start + sector, count, false, false),
+        _ if p.disk != 0 && !read_only(&p) => gd_discard(&p, p.start + sector, count, false),
         _ => Err(-95),
     }?;
     count_hw(&p, false, p.start + sector, count, n, t0);
@@ -1449,6 +1487,16 @@ fn init() -> bool {
     if !named && !all && crate::pci::devs().iter().any(|d| d.class == 0x010802) {
         println!("block: leaving the NVMe disk alone (aios.disks=all or root=/dev/nvme0n1pN to use it)");
     }
+    // SATA も、起動のときに起こすのは、みなに書いてよいときか、起動の引数 (systemd の rd.modules_load と同じ) で言われたときだけ。ほかは
+    // modprobe ahci で
+    let early = crate::dtb::arg("rd.modules_load").is_some_and(|a| a.split(',').any(|m| m == "ahci"));
+    if crate::pci::devs().iter().any(|d| d.class == 0x010601) {
+        if all || early {
+            crate::ahci::init();
+        } else if want.as_ref().is_some_and(Want::added) {
+            println!("block: leaving the SATA disks alone (rd.modules_load=ahci or aios.disks=all to use them)");
+        }
+    }
     let mut root = None;
     if let Some(d) = dev {
         DEV.set(Some(d));
@@ -1509,21 +1557,31 @@ fn scan_first(d: Dev, want: Option<&Want>) -> Option<(Part, Option<Part>)> {
     root.map(|r| (r, boot))
 }
 
-/// 足したディスク (USB のストレージ) から root を探す: USB を起こし、つながるのを待つ
+/// 足したディスク (SATA と USB のストレージ) から root を探す: なければ USB を起こし、つながるのを待つ
 fn added_root(want: &Want) -> Option<(Part, Option<Part>)> {
     const WAIT_MS: u64 = 10_000;
-    if !crate::usbstor::init() {
-        return None;
-    }
-    let end = crate::timer::uptime_ns() + WAIT_MS * 1_000_000;
     let mut seen = 0;
-    loop {
+    let mut look = || {
         for (_, g) in gendisks().skip(seen) {
             seen += 1;
             if let Some(i) = g.parts.iter().zip(&g.uuids).position(|(p, u)| want.is(p, u)) {
                 let boot = g.parts.iter().zip(&g.kinds).find(|(_, k)| **k == Kind::Boot).map(|(p, _)| *p);
                 return Some((g.parts[i], boot));
             }
+        }
+        None
+    };
+    // もう見えているもの (SATA) にあれば、USB は待たない
+    if let Some(r) = look() {
+        return Some(r);
+    }
+    if !crate::usbstor::init() {
+        return None;
+    }
+    let end = crate::timer::uptime_ns() + WAIT_MS * 1_000_000;
+    loop {
+        if let Some(r) = look() {
+            return Some(r);
         }
         if crate::timer::uptime_ns() > end {
             return None;

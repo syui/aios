@@ -26,7 +26,7 @@
 // sysscsi.rs (slots と stor で読む)。あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
 // (Linux の usb_stor_disconnect: ディスクを block.rs の del_disk で外す。開いているあいだはホストと sd の番号を
 // とっておき、みな閉じたら release で空ける)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS
-use crate::block::{self, Gendisk, SECTOR};
+use crate::block::{self, Gendisk, SD_MAJOR, SECTOR};
 use crate::cell::Bkl;
 use crate::usb::{self, Seg, Urb};
 use alloc::string::String;
@@ -39,8 +39,6 @@ const ENODEV: i64 = 19;
 const EPIPE: i64 = 32;
 const ETIMEDOUT: i64 = 110;
 
-/// sd の major (Linux の SCSI_DISK0_MAJOR)。ディスクごとに 16 の minor (区画は 15 まで)
-pub const SD_MAJOR: u32 = 8;
 const PAGE: usize = crate::memlayout::PGSIZE;
 /// 1 回のコマンドで運ぶセクタの上限 (Linux の usb_stor_host_template の max_sectors。SuperSpeed からは 2048:
 /// usb-storage の device_configure)
@@ -726,7 +724,7 @@ fn attach(b: u8, d: u8) {
         return;
     }
     let Ok(bufs) = alloc_pages(2 * PAGE + BOUNCE) else { return };
-    let used = |h: u32| stors().any(|s| s.host == h);
+    let used = |h: u32| stors().any(|s| s.host == h) || crate::ahci::ports().any(|(_, p)| p.host == h);
     let host = (0..).find(|&h| !used(h)).unwrap_or(0);
     let max_sectors = if u.speed >= 4 { MAX_SECTORS_SS } else { MAX_SECTORS };
     let st = Stor {
@@ -834,8 +832,7 @@ fn probe(k: usize) -> Result<(), i64> {
         println!("usb-storage: host{}: {} byte sectors (not yet)", STORS.get()[k].as_ref().map_or(0, |s| s.host), bsize);
         return Err(-EIO);
     }
-    let used = |i: u32| stors().any(|s| s.disk != 0 && s.index == i);
-    let index = (0..).find(|&i| !used(i)).unwrap_or(0);
+    let index = block::next_sd();
     let s = STORS.get()[k].as_mut().ok_or(-ENODEV)?;
     (s.blocks, s.bsize, s.ro, s.index, s.wce, s.fua) = (blocks, bsize, ro, index, wce, fua);
     let name = sd_name(index);
@@ -869,6 +866,7 @@ fn probe(k: usize) -> Result<(), i64> {
         write,
         write_pages,
         flush,
+        discard: None,
         ro_set: 0,
         wce,
         kinds: Vec::new(),

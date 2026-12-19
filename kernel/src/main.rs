@@ -138,7 +138,7 @@ mod whylog;
 // CPU の種類ごとの部品は、どこからも crate::NAME で
 use arch::{cpuvuln, hwdebug, irq, memlayout, mmio, pmu, trap, vdso};
 use drivers::bus::{pci, virtio};
-use drivers::disk::{nvme, sd, virtio_blk};
+use drivers::disk::{ahci, nvme, sd, virtio_blk};
 use drivers::gpu::{gpu, virtgpu};
 #[cfg(aios_nvidia)]
 use drivers::gpu::{nvdrm, nvidia};

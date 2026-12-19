@@ -152,7 +152,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 ### ハードウェア
 
-- PCI / PCIe、virtio（blk、net、rng、gpu、input、snd）、NVMe、xHCI と EHCI の USB（HID、ストレージ、USB2 ハブ）、SD
+- PCI / PCIe、virtio（blk、net、rng、gpu、input、snd）、NVMe、SATA（AHCI）、xHCI と EHCI の USB（HID、ストレージ、USB2 ハブ）、SD
 - 画面は DRM / KMS と virtio-gpu（virgl の 3D）。UEFI のランタイムサービス、ACPI と小さな AML の実行系
 - KPTI と Spectre の手当て（実機での確かめは課題に残っている）
 

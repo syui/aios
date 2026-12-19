@@ -89,6 +89,10 @@ jobs:
         # root のあるディスクのほかに書かないこと、USB のストレージの root
         run: AIOS_ACCEL=kvm python3 test/x86-disk.py /bin/busybox
 
+      - name: SATA test
+        # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ
+        run: AIOS_ACCEL=kvm python3 test/x86-ahci.py /bin/busybox
+
       - name: EHCI test
         # xHCI より前の PC の USB: キーボード、マウス、ストレージ、抜き差し
         run: AIOS_ACCEL=kvm python3 test/x86-usb.py /bin/busybox

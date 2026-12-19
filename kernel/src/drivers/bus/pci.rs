@@ -4,7 +4,7 @@
 // BAR とブリッジの窓は、DTB なら Linux の pci_bus_size_bridges と pci_bus_assign_resources と同じ並べかたで割り当てて
 // 書き、ACPI はファームウェアのものをそのまま使う。PCIe のリンクの ASPM は、DTB なら両はしにあるもの (L0s、L1) を
 // 入れる (Linux 6.18 からの devicetree の既定)。見つけたものは /sys/bus/pci と /sys/devices/pci0000:00 (sysfs.rs) に。
-// ドライバ (virtio-pci: virtio.rs、NVMe: nvme.rs、xHCI: xhci.rs、EHCI: ehci.rs) がつかむと bind で覚える (/sys の driver のリンクと
+// ドライバ (virtio-pci: virtio.rs、NVMe: nvme.rs、SATA: ahci.rs、xHCI: xhci.rs、EHCI: ehci.rs) がつかむと bind で覚える (/sys の driver のリンクと
 // /sys/bus/pci/drivers)
 use alloc::format;
 use alloc::string::String;
@@ -660,6 +660,20 @@ pub fn enable(i: usize) {
     ENABLED[i.min(ENABLED.len() - 1)].store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Intel の ICH と PCH の SATA のポートを使えるようにする (設定空間の PCS の Port Enable: Linux の ahci_intel_pcs_quirk。HBA の
+/// リセットで消えるものがある)
+pub fn intel_pcs(i: usize, map: u32) {
+    const IDS: [u16; 12] = [0x2922, 0x2929, 0x3a22, 0x3b22, 0x3b29, 0x3b2f, 0x1c02, 0x1c03, 0x1e02, 0x1e03, 0x8c02, 0x8c03];
+    const PCS: usize = 0x92;
+    let d = &devs()[i];
+    if d.vendor == 0x8086 && IDS.contains(&d.device) {
+        let v = rd16(d.cfg, PCS);
+        if v & map as u16 != map as u16 {
+            wr16(d.cfg, PCS, v | map as u16);
+        }
+    }
+}
+
 /// MSI-X の口 (Linux の pci_alloc_irq_vectors と msix_capability_init): 装置 i の MSI-X の表のはじめの n 個を MSI
 /// の割り込み (irq.rs の msi_alloc: GICv2m の SPI か ITS の LPI) に向けて MSI-X を入れ、INTx を止める
 /// (pci_intx_for_msi)。k 番目の口の INTID を返す。MSI-X のない装置、口が n 個ない装置、MSI の割り込みがない
@@ -763,9 +777,9 @@ static ENABLED: [core::sync::atomic::AtomicBool; 255] = [const { core::sync::ato
 /// aios にある PCI のドライバ (Linux の pci_register_driver の名前: /sys/bus/pci/drivers/NAME。ドライバは装置が
 /// なくても置く)
 #[cfg(not(aios_nvidia))]
-pub const DRIVERS: [&str; 6] = ["ehci-pci", "nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
+pub const DRIVERS: [&str; 7] = ["ahci", "ehci-pci", "nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
 #[cfg(aios_nvidia)]
-pub const DRIVERS: [&str; 7] = ["ehci-pci", "nvidia", "nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
+pub const DRIVERS: [&str; 8] = ["ahci", "ehci-pci", "nvidia", "nvme", "r8169", "snd_hda_intel", "virtio-pci", "xhci_hcd"];
 /// /sys/bus/pci/drivers/NAME のファイル (Linux の driver の bind、unbind、uevent と、PCI の new_id、remove_id。どれも
 /// 書くだけ 0200)
 pub const DRIVER_FILES: [&str; 5] = ["bind", "new_id", "remove_id", "uevent", "unbind"];
