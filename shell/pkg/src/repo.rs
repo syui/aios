@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const AIREPO: &str = "https://git.syui.ai/ai/repo.git";
-const KINDS: [&str; 3] = ["rust", "c", "desktop"];
+const KINDS: [&str; 4] = ["rust", "c", "desktop", "lang"];
 
 fn sh(cmd: &mut Command) -> Result<(), String> {
     let st = cmd.status().map_err(|e| e.to_string())?;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # .aios.json (リポジトリの見取り図: aigpt import os で PDS の ai.syui.gpt.os にも) が、本物とそろっているか。
 # CI と手元で: python3 test/aios-json.py。1 つのことは 1 か所 (本物) にあり、.aios.json はそれを写したもの:
-#   pkg       パッケージの版は pkg/KIND/NAME/PKGBUILD の pkgver、種類は KIND (rust c desktop)、組は自作なら
+#   pkg       パッケージの版は pkg/KIND/NAME/PKGBUILD の pkgver、種類は KIND (rust c desktop lang)、組は自作なら
 #             "aios" (pkg/upstream.json の skip が "aios")、ほかは "linux"。どの PKGBUILD もちょうど 1 度。npm と uv の
 #             下は人が書く (PKGBUILD のない、npm / uv で入れるもの)。only は、片方の CPU だけのもの (PKGBUILD の arch が
 #             any でも、上の段の arch のみなでもないもの) を、作れる CPU ごとに。どれも名前の順
@@ -47,7 +47,7 @@ for k, v in aios.get("repo", {}).items():
     if not set(v.get("arch", arches)) <= set(arches):
         err("repo.%s.arch %r is not in arch %r" % (k, v["arch"], arches))
 
-KINDS = ["rust", "c", "desktop"]
+KINDS = ["rust", "c", "desktop", "lang"]
 
 
 def pkgver(path):

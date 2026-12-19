@@ -801,7 +801,7 @@ fn pkg_map(root: &Path, json: &Value) -> Value {
     for (name, p) in &builds {
         let dir = p.parent().unwrap_or(Path::new("."));
         let kind = dir.parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-        if !["rust", "c", "desktop"].contains(&kind.as_str()) {
+        if !["rust", "c", "desktop", "lang"].contains(&kind.as_str()) {
             continue;
         }
         let t = fs::read_to_string(p).unwrap_or_default();
@@ -870,7 +870,7 @@ fn layout(v: &Value, indent: usize, path: &[&str]) -> String {
         }
         Value::Object(m) => {
             // 決まった順 (ないものは名前の順であとに)
-            const ORDER: [&str; 12] = ["parts", "driver", "quirk", "aios", "linux", "only", "rust", "c", "desktop", "npm", "uv", ""];
+            const ORDER: [&str; 13] = ["parts", "driver", "quirk", "aios", "linux", "only", "rust", "c", "desktop", "lang", "npm", "uv", ""];
             let mut keys: Vec<&String> = m.keys().collect();
             if path.len() < 3 {
                 keys.sort_by_key(|k| ORDER.iter().position(|o| o == k).unwrap_or(ORDER.len()));

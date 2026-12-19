@@ -165,8 +165,10 @@ pkg/c/zig.sh が zig に -ffile-prefix-map を渡して `/usr/src/...` に書き
 `CARCH=x86_64 bin/mkpkg.sh pkg/rust/base` で `repo/x86_64/KIND/` に作り、`CARCH=x86_64 bin/mkrepo.sh` で aios.db を作り、
 `CARCH=x86_64 bin/gitea.sh repo` で ai/repo の x86_64/ に送る (ほかのところは触らない)。x86_64 でも作れるのは、PKGBUILD の
 arch にあるもの。土台 (base aikernel aiboot aiwm と、openssh curl-static less) は、aarch64 と同じ静的な musl のもので、Arch Linux の
-ものは 1 つもない。gitea.sh repo は ai/repo の x86_64/rust、c、desktop を手元の repo/x86_64 のもので置きかえるので、送る前に
-`CARCH=x86_64 bin/fetchpkg.sh KIND --all` (KIND は rust c desktop) で、手元にないものを ai/repo からそろえる。
+ものは 1 つもない。gitea.sh repo は ai/repo の x86_64/rust、c、desktop、lang を手元の repo/x86_64 のもので置きかえるので、送る前に
+`CARCH=x86_64 bin/fetchpkg.sh KIND --all` (KIND は rust c desktop lang) で、手元にないものを ai/repo からそろえる。
+lang は ailang (ai/lang) で書いたもので、/opt/lang/bin に置いて /usr/bin からリンクする (PATH には足さない)。x86_64 の Linux か aios で、
+`RATTLE=コンパイラ` を渡して作る (pkg/lang/build.sh)。AVX2 のある CPU (x86-64-v3) が要り、ないと Illegal instruction で止まる。
 重いもの (pkg/ci.json の arch に x86_64 があるもの: uv、ffmpeg) は CI (.github/workflows/pkg.yml) が ubuntu-24.04 で作ってリリース
 pkg-NAME-x86_64 に置き、`CARCH=x86_64 bin/cipkg.sh NAME` で取ってくる (SHA256SUMS をたしかめて repo/x86_64/KIND に)。
 たしかめは、rootfs を作って QEMU で起こし、ssh で入って道具を 1 つずつ動かす:

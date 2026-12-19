@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
-[ $# -gt 0 ] || set -- "$root/repo/${CARCH:-aarch64}"/{rust,c,desktop}
+[ $# -gt 0 ] || set -- "$root/repo/${CARCH:-aarch64}"/{rust,c,desktop,lang}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -50,5 +50,7 @@ mkdb() {
 }
 
 for d in "$@"; do
+  # ない種類もある (lang は x86_64 だけ)
+  [ -d "$d" ] || continue
   mkdb "$d"
 done

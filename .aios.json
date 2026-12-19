@@ -16,7 +16,8 @@
                "aarch64": "dynamic with cc (zig), like Alpine. static: RUSTFLAGS=\"-C target-feature=+crt-static\"",
                "x86_64":  "static with cc (zig). in /opt/rust" },
     "c":     { "via": "ap -S base-devel", "cc": "zig cc (static by default, cc -dynamic for dynamic)",
-               "x86_64": "static only (no musl package; shared libraries come from Arch, glibc)" }
+               "x86_64": "static only (no musl package; shared libraries come from Arch, glibc)" },
+    "lang":  { "via": "ai/lang (rattle/bootstrap.sh, no package yet)", "x86_64": "rattle: static, no libc. runs only here" }
   },
 
   "graphics": {
@@ -87,6 +88,9 @@
         "aiwm": "0.0.1",
         "cef-shim": "147.0.14",
         "nvidia": "620.85.02"
+      },
+      "lang": {
+        "aihex": "0.1.0"
       }
     },
     "linux": {
@@ -213,7 +217,7 @@
         "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools",
         "wayland", "yaml-cpp"
       ],
-      "x86_64": ["aivideo", "cef-shim", "nvidia"]
+      "x86_64": ["aihex", "aivideo", "cef-shim", "nvidia"]
     }
   }
 }

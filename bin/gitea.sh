@@ -94,9 +94,9 @@ case "$1" in
       g read-tree "$(g ls-tree "$base" | awk -F '\t' '$2 != "aarch64" && $2 != "aarch64-c"' | g mktree)"
     else
       g read-tree "$base"
-      g rm -r -q --cached --ignore-unmatch "$arch/rust" "$arch/c" "$arch/desktop"
+      g rm -r -q --cached --ignore-unmatch "$arch/rust" "$arch/c" "$arch/desktop" "$arch/lang"
     fi
-    for d in rust c desktop; do
+    for d in rust c desktop lang; do
       [ -f "repo/$arch/$d/aios.db" ] || continue
       (cd repo && GIT_DIR="$dir/.git" GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE=. git add -f -- "$arch/$d"/*.pkg.tar.zst "$arch/$d/aios.db" "$arch/$d/aios.db.tar.gz")
     done

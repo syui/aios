@@ -3,6 +3,7 @@
   {"name":"aibt","skip":"aios"},
   {"name":"aiclip","skip":"aios"},
   {"name":"aifile","skip":"aios"},
+  {"name":"aihex","skip":"aios"},
   {"name":"aikey","skip":"aios"},
   {"name":"aifont","skip":"aios"},
   {"name":"aigpt","skip":"aios"},
