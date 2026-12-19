@@ -13,13 +13,14 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const TERM: &[Arg] = &[
-    arg("window", Str, "窓の名前 (開いたときのもの。なければ番号) か、窓の題。1 つだけならいらない"),
+    arg("window", Str, "窓の名前 (開いたときのもの。なければ番号) か、窓の題。1 つだけか、前に使った窓でよければ、いらない"),
     arg("open", Str, "この名前で新しい窓を開いてから (a-z 0-9 - _)。aibox の部屋が選んであれば、その部屋の中"),
+    arg("room", Str, "open の窓を、この aibox の部屋の中に (どの部屋が選んであっても)"),
     arg("size", Str, "open の窓の桁と行 (既定 120x36)"),
     arg("cmd", Str, "プロンプトで、このコマンドを打って動かし、終わるまで待つ。答えはその出力 (out) と status だけ。何行でもよい。vim など画面をまるごと使うものは、起きたところで画面を返す"),
     arg("keys", Str, "打つもの。そのままの字と、<CR> <Esc> <Tab> <BS> <C-c> <M-x> <Up> <PageDown> など (ls -la<CR>)。< そのものは <lt>"),
     arg("pace", Int, "1 文字に何 ms かけて打つか (30 くらい。人が画面を見ているとき)。なければ一度に"),
-    arg("wait", Str, "この字が新しく出るまで待つ (打った行そのものには当たらない)。出なければ ok: false"),
+    arg("wait", Str, "この字が新しく出るまで待つ (打った行そのものには当たらない)。出なければ ok: false (打ったコマンドがしくじって終われば、待たずに。status も)"),
     arg("back", Int, "画面の前の行も、いくつ"),
     arg("timeout_ms", Int, "cmd と wait の長さ (既定 cmd は 30000、wait は 10000。50000 まで)。過ぎた cmd は running: true。これだけ渡すと、つづきを待つ"),
 ];
@@ -31,6 +32,8 @@ const STILL: Duration = Duration::from_millis(250);
 const SETTLE: Duration = Duration::from_secs(2);
 /// wait で、新しく出たかをくらべるときにさかのぼる行
 const BACK: usize = 500;
+/// さいごに打つか開くかした窓。窓がいくつもあって window がないときに使う
+static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// 答えに入れる出力は、この長さまで (頭と終わり)
 const OUT: usize = 6000;
 
@@ -158,7 +161,10 @@ fn is_mine(name: &str) -> bool {
 
 fn term(a: &Value) -> Result<Value, String> {
     let keys = keys(s(a, "keys"))?;
+    // 見るだけか (timeout_ms だけなら、つづきを待つ)
+    let idle = keys.is_empty() && ["wait", "cmd"].iter().all(|k| s(a, k).is_empty()) && !a["timeout_ms"].is_u64();
     let name = match s(a, "open") {
+        "" if !s(a, "room").is_empty() => return Err("room goes with open".into()),
         "" => {
             let all = windows()?;
             let want = s(a, "window");
@@ -166,16 +172,22 @@ fn term(a: &Value) -> Result<Value, String> {
                 Some(w) => vec![&w.0],
                 None => all.iter().filter(|w| want.is_empty() || w.1.title == want).map(|w| w.0.as_str()).collect(),
             };
+            let last = LAST.lock().unwrap().clone();
             match hit[..] {
                 [one] => one.to_string(),
+                _ if want.is_empty() && !idle && hit.contains(&last.as_str()) => last,
                 [] if all.is_empty() => return Err("no aiterm window here: open one with open: NAME (in a sandbox, aibox, the windows outside cannot be seen)".into()),
                 // どれかを決めずに打ったら、しくじり。見るだけなら、一覧が答え
-                _ if want.is_empty() && keys.is_empty() && s(a, "wait").is_empty() && s(a, "cmd").is_empty() => return Ok(json!({ "windows": all.iter().map(|w| w.1.listed(&w.0)).collect::<Vec<_>>() })),
+                _ if want.is_empty() && idle => return Ok(json!({ "windows": all.iter().map(|w| w.1.listed(&w.0)).collect::<Vec<_>>() })),
                 _ => return Err(format!("give window: {}", all.iter().map(|w| format!("{} ({})", w.0, w.1.title)).collect::<Vec<_>>().join(", "))),
             }
         }
-        new => open(new, s(a, "size"))?,
+        new => open(new, s(a, "size"), s(a, "room"))?,
     };
+    // 見ただけの窓は覚えない (一覧を見たあとに、知らない窓へ打たない)
+    if !idle || !s(a, "open").is_empty() {
+        name.clone_into(&mut LAST.lock().unwrap());
+    }
     let fail = |e: std::io::Error| format!("window {}: {}", name, e);
     let see = |back: usize| ask(&name, &format!("see {}", back), b"").map_err(fail);
     let want = s(a, "wait");
@@ -186,6 +198,7 @@ fn term(a: &Value) -> Result<Value, String> {
     if now.is("running") && !now.is("fullscreen") && keys.is_empty() && want.is_empty() && a["timeout_ms"].is_u64() {
         return finish(&name, now.number("ran").unwrap_or(0), Instant::now(), limit(a, 30_000));
     }
+    let before = now.number("ran").filter(|_| !keys.is_empty()).or(Some(i64::MAX));
     // 打つ。wait があるときは、おわりの Enter のまえの画面を覚える (打った行を、出たものとまちがえない)
     let pace = Duration::from_millis(a["pace"].as_u64().unwrap_or(0).min(SHOW / keys.len().max(1) as u64));
     let send = |k: &[Key]| -> Result<(), String> {
@@ -199,7 +212,7 @@ fn term(a: &Value) -> Result<Value, String> {
         }
         Ok(())
     };
-    let mut ok = None;
+    let (mut ok, mut status) = (None, None);
     let mut work = || {
         if want.is_empty() {
             send(&keys)?;
@@ -214,6 +227,16 @@ fn term(a: &Value) -> Result<Value, String> {
         loop {
             let now = see(BACK)?;
             let yes = appeared(was.as_ref(), &now.text, want);
+            // 打ったコマンドが、しくじって終わった
+            let failed = |w: &Screen| w.is("prompt") && w.number("ran") > before && w.number("status").is_some_and(|n| n != 0);
+            if !yes && failed(&now) {
+                let now = settle(&see)?;
+                let yes = appeared(was.as_ref(), &now.text, want);
+                if yes || failed(&now) {
+                    (ok, status) = (Some(yes), now.number("status").filter(|_| !yes));
+                    return Ok(now);
+                }
+            }
             if yes || now.is("ended") || t0.elapsed() > limit {
                 ok = Some(yes);
                 return if yes { settle(&see) } else { Ok(now) };
@@ -230,6 +253,9 @@ fn term(a: &Value) -> Result<Value, String> {
     let mut r = last.json(&name);
     if let Some(ok) = ok {
         r["ok"] = json!(ok);
+    }
+    if let Some(n) = status {
+        r["status"] = json!(n);
     }
     (r["line"], r["col"]) = (json!(last.cursor.1 + 1), json!(last.cursor.0 + 1));
     let rows: Vec<&str> = last.text.split('\n').collect();
@@ -380,7 +406,7 @@ fn appeared(was: Option<&Screen>, now: &str, want: &str) -> bool {
 }
 
 /// 新しい窓。aiterm は aiwm の画面に出て、この aish が終わっても残る
-fn open(name: &str, size: &str) -> Result<String, String> {
+fn open(name: &str, size: &str, room: &str) -> Result<String, String> {
     let size = if size.is_empty() { "120x36" } else { size };
     let number = |n: &str| n.parse::<u16>().is_ok();
     if !size.split_once('x').is_some_and(|(w, h)| number(w) && number(h)) {
@@ -392,8 +418,17 @@ fn open(name: &str, size: &str) -> Result<String, String> {
     if ask(name, "see", b"").is_ok() {
         return Err(format!("window {} is already open: give window, not open", name));
     }
+    // ない部屋なら、aibox がわけを言って終わり、aiterm がその窓を残す (ended: true と、その字が答えになる)
+    if room.starts_with('-') || !room.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+        return Err("room: the name of an aibox room (aibox ls)".into());
+    }
     let mut c = Command::new("sh");
-    c.args(["-c", "exec aiterm --name \"$1\" --size \"$2\" < /dev/null > /dev/null 2>&1 &", "sh", name, size]).env("XDG_RUNTIME_DIR", dir()).stdin(Stdio::null()).stdout(Stdio::null());
+    c.args(["-c", "exec aiterm \"$@\" < /dev/null > /dev/null 2>&1 &", "sh", "--name", name, "--size", size]);
+    if !room.is_empty() {
+        // 題に、部屋の名前を (部屋が選んであるときの aibox term と同じ)。-e は sh の 1 行になる
+        c.args(["-e", &format!("printf '\\033]0;{room}\\007'; exec aibox shell {room}")]);
+    }
+    c.env("XDG_RUNTIME_DIR", dir()).stdin(Stdio::null()).stdout(Stdio::null());
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
         c.env("WAYLAND_DISPLAY", "wayland-0");
     }
