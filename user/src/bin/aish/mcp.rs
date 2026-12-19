@@ -563,6 +563,8 @@ impl Shell {
         }
         // この run で入ったパッケージの /etc/profile.d/*.sh (cargo のリンカなど) を読む。このシェルはログイン
         // しなおさないので、人がログインしなおしたときと同じになるように
+        // set -n は、その run だけ (つぎからも動かなくなってしまう)
+        self.noexec = false;
         let sourced = profile_new(false);
         for f in &sourced {
             let st = status;
