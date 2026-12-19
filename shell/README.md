@@ -119,7 +119,8 @@ claude mcp add aish -- aish --mcp     # Claude Code から
 
 よその aios の aish につなぐこともできる (Mac から、画面のある aios を使うときなど)。`.env` に `AISH_HOST=HOST` (ssh の名前) と
 書けば、Linux でないマシンの `bin/aish-mcp.sh` は `bin/aish-ssh.py HOST` を起こし、`ssh HOST aish --mcp` をそのまま通す。切れたら、
-待っていた呼びだしにそう答えて、次の呼びだしでつなぎなおす (やりなおしはしない)。
+待っていた呼びだしにそう答えて、次の呼びだしでつなぎなおす (やりなおしはしない)。`AISH_HOST="HOST1 HOST2"` なら、答えた
+ほうに。前とちがうマシンになったら、つぎの呼びだしは動かさずに、どこになったかを答える。
 
 - `room {name}` (aibox があるとき): これからのツールを、みなこの aibox の部屋の中で動かす。はじめに 1 度言えばよい (`outside` で外に
   戻る。名前がなければ、いまの部屋と部屋の一覧)。部屋の中にも aish を 1 つ起こして渡すので (`aibox shell NAME -- aish --mcp --json`)、

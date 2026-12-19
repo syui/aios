@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""よその aios の aish --mcp に ssh でつなぐ: bin/aish-ssh.py HOST (bin/aish-mcp.sh が呼ぶ)。
+"""よその aios の aish --mcp に ssh でつなぐ: bin/aish-ssh.py HOST... (bin/aish-mcp.sh が呼ぶ)。
 
 1 行に 1 つの JSON-RPC をそのまま通す。切れたら、待っていた呼びだしにそう答えて、次の呼びだしでつなぎなおす (やりなおしは
-しない: 終わっていたかもしれない)。つながらないあいだも、道具の一覧は覚えから出す (~/.cache/ai.syui.os/sh)。"""
+しない: 終わっていたかもしれない)。つながらないあいだも、道具の一覧は覚えから出す (~/.cache/ai.syui.os/sh)。
+HOST がいくつもあれば、前から順に、答えたものに。前とちがうマシンになったら、つぎの呼びだしは動かさずに、そう言う。"""
 import json, os, select, subprocess, sys, time
 
-HOST = sys.argv[1]
+HOSTS = sys.argv[1:]
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
-       '-o', 'ServerAliveCountMax=3', HOST, 'aish', '--mcp']
-MEMO = os.path.expanduser('~/.cache/ai.syui.os/sh/mcp-%s.json' % HOST.replace('/', '_'))
+       '-o', 'ServerAliveCountMax=3']
+MEMO = os.path.expanduser('~/.cache/ai.syui.os/sh/mcp-%s.json' % '_'.join(HOSTS).replace('/', '_'))
 MINE = 'aish-ssh'
 
 
@@ -32,6 +33,8 @@ class Proxy:
         self.params = {}   # クライアントの initialize の params (つなぎなおすときに)
         self.wait = {}     # 待っている呼びだし: id → method
         self.lost = False  # 切れたことを、まだ言っていない
+        self.host = None   # いまつないでいるマシン
+        self.told = HOSTS[0]   # クライアントが、そこだと思っているマシン
         try:
             self.memo = json.load(open(MEMO))
         except (OSError, ValueError):
@@ -55,8 +58,18 @@ class Proxy:
         os.replace(MEMO + '.new', MEMO)
 
     def connect(self):
-        """つないで initialize まで。答えは、しくじったわけ (つながったら None)"""
-        self.child = subprocess.Popen(SSH, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        """答えたマシンに (いたところが先)。答えは、しくじったわけ (つながったら None)"""
+        why = []
+        for self.host in sorted(HOSTS, key=lambda h: h != self.told):
+            w = self.open()
+            if w is None:
+                return None
+            why.append('%s: %s' % (self.host, w))
+        return ', '.join(why)
+
+    def open(self):
+        """self.host につないで initialize まで"""
+        self.child = subprocess.Popen(SSH + [self.host, 'aish', '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.out = Lines(self.child.stdout.fileno())
         try:
             self.send({'jsonrpc': '2.0', 'id': MINE, 'method': 'initialize', 'params': self.params})
@@ -113,12 +126,13 @@ class Proxy:
             if why and method == 'tools/list' and 'tools' in self.memo:
                 return self.say({'jsonrpc': '2.0', 'id': i, 'result': self.memo['tools']})
             if why:
-                return self.fail(i, method, 'cannot connect to the machine: %s' % why)
+                return self.fail(i, method, 'cannot connect: %s' % why)
             self.say({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})
-            if self.lost and method == 'tools/call':
-                self.lost = False
-                return self.fail(i, method, 'not run: the connection had broken since the last call, and this is a new aish '
-                                 '(outside any room, in the home directory). Go where you were, then call again')
+        if method == 'tools/call' and (self.lost or self.host != self.told):
+            moved = self.host != self.told and '%s does not answer, so this is %s now' % (self.told, self.host)
+            self.lost, self.told = False, self.host
+            return self.fail(i, method, 'not run: %s, with a new aish (outside any room, in the home directory). Go where you '
+                             'want to be, then call again' % (moved or 'the connection had broken since the last call'))
         if i is not None:
             self.wait[i] = method
         try:
