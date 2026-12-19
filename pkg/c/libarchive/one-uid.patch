@@ -1,0 +1,37 @@
+--- a/tar/bsdtar.c
++++ b/tar/bsdtar.c
+@@ -135,6 +135,22 @@
+   NULL
+ };
+ 
++/* The root of a user namespace with one uid (an aibox room, a container
++ * without subuids): chown() to any other owner is EINVAL. */
++static int
++only_one_uid(void)
++{
++	unsigned long inside, outside, count = 0;
++	FILE *f = fopen("/proc/self/uid_map", "r");
++
++	if (f == NULL)
++		return (0);
++	if (fscanf(f, "%lu %lu %lu", &inside, &outside, &count) != 3)
++		count = 0;
++	fclose(f);
++	return (count == 1);
++}
++
+ int
+ main(int argc, char **argv)
+ {
+@@ -240,8 +256,9 @@
+ 	/* On POSIX systems, assume --same-owner and -p when run by
+ 	 * the root user.  This doesn't make any sense on Windows. */
+ 	if (bsdtar->user_uid == 0) {
+-		/* --same-owner */
+-		bsdtar->extract_flags |= ARCHIVE_EXTRACT_OWNER;
++		/* --same-owner, unless no other owner exists here */
++		if (!only_one_uid())
++			bsdtar->extract_flags |= ARCHIVE_EXTRACT_OWNER;
+ 		/* -p */
+ 		bsdtar->extract_flags |= ARCHIVE_EXTRACT_PERM;
+ 		bsdtar->extract_flags |= ARCHIVE_EXTRACT_ACL;
