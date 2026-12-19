@@ -30,7 +30,7 @@
 # 起こしたものは、うしろの小さなサーバー (serve) が持つ。シリアルはいつも読みつづけるので、カーネルの
 # 出力でつまらない。--www DIR で DIR を http://10.0.2.2:8000/ に出す (aios の中から fetch で取れる)。
 # AIOS_NET=restrict (bin/run.sh) で中から外へ出られなくしたときは、ホストは 10.0.2.100 になり、--www (8000) と
-# put (8001) の口だけを開ける (ほかに開けるものは AIOS_NET_ALLOW=PORT=HOST:HPORT)。
+# put (8001。ほかの VM が使っていれば空いているもの) の口だけを開ける (ほかに開けるものは AIOS_NET_ALLOW=PORT=HOST:HPORT)。
 # 置き場は $AIOS_VM_DIR (既定 /tmp/aios-vm-UID): ctl (サーバーの口)、mon (QEMU のモニタ)、serial.log、fwd (外を一回りす
 # る口のホストのポート P1,P2: bin/run.sh の AIOS_FWD。なければあいているものを。test/ldiff.sh の @fwd)
 import json, os, pty, re, select, shutil, signal, socket, subprocess, sys, threading, time
@@ -41,10 +41,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESTRICT = os.environ.get('AIOS_NET') == 'restrict'
 HOST = '10.0.2.100' if RESTRICT else '10.0.2.2'
 
-def free_port(kind):
-    # ホストの 127.0.0.1 であいているポート (QEMU の hostfwd に)
+def free_port(kind, want=0):
+    # ホストの 127.0.0.1 であいているポート (QEMU の hostfwd に)。want があいていれば、それ
     s = socket.socket(socket.AF_INET, kind)
-    s.bind(('127.0.0.1', 0))
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(('127.0.0.1', want))
+    except OSError:
+        s.bind(('127.0.0.1', 0))
     p = s.getsockname()[1]
     s.close()
     return p
@@ -99,9 +103,11 @@ class Serve:
         self.cv = threading.Condition()
         self.log = open(LOG, 'wb')
         self.http = subprocess.Popen([sys.executable, '-m', 'http.server', '8000', '-d', www], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if www else None
-        # put の大きなファイル: DIR/xfer を http://10.0.2.2:8001/ に出して、中の fetch で取る (シリアルより速い)
+        # put の大きなファイル: DIR/xfer を http://10.0.2.2:PORT/ に出して、中の fetch で取る (シリアルより速い)。PORT は
+        # 8001 か、ほかの VM (別の AIOS_VM_DIR) が使っていれば空いているもの
         os.makedirs(DIR + '/xfer', exist_ok=True)
-        self.xfer = subprocess.Popen([sys.executable, '-m', 'http.server', '8001', '--bind', '127.0.0.1', '-d', DIR + '/xfer'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.xport = free_port(socket.SOCK_STREAM, 8001)
+        self.xfer = subprocess.Popen([sys.executable, '-m', 'http.server', str(self.xport), '--bind', '127.0.0.1', '-d', DIR + '/xfer'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         m, s = pty.openpty()
         env = dict(os.environ)
         env.setdefault('AIOS_SSH', '0')
@@ -113,8 +119,8 @@ class Serve:
         with open(DIR + '/fwd', 'w') as f:
             f.write(env['AIOS_FWD'] + '\n')
         if RESTRICT:
-            # 外へは出さないが、put (8001) と --www (8000) の口だけは開ける
-            ports = ['8001'] + (['8000'] if www else [])
+            # 外へは出さないが、put (xport) と --www (8000) の口だけは開ける
+            ports = [str(self.xport)] + (['8000'] if www else [])
             env['AIOS_NET_ALLOW'] = ','.join([p + '=127.0.0.1:' + p for p in ports] + ([env['AIOS_NET_ALLOW']] if env.get('AIOS_NET_ALLOW') else []))
         env['AIOS_QEMU_ARGS'] = env.get('AIOS_QEMU_ARGS', '') + ' -monitor unix:%s,server,nowait' % MON
         self.q = subprocess.Popen([ROOT + '/bin/run.sh'] + ([os.environ['AIOS_KERNEL']] if os.environ.get('AIOS_KERNEL') else []), cwd=ROOT, stdin=s, stdout=s, stderr=s, env=env, close_fds=True, start_new_session=True)
@@ -421,7 +427,7 @@ def add_ca(vm):
         return
     shutil.copy(ca, DIR + '/xfer/host-ca.crt')
     dst = '/etc/ssl/certs/ca-certificates.crt'
-    vm.run("fetch http://%s:8001/host-ca.crt" % HOST + " -o /tmp/.host-ca.crt >/dev/null && "
+    vm.run("fetch http://%s:%d/host-ca.crt" % (HOST, vm.xport) + " -o /tmp/.host-ca.crt >/dev/null && "
            "sudo -n sh -c 'grep -q \"aios-vm: host CA\" %s || { echo \"# aios-vm: host CA\"; cat /tmp/.host-ca.crt; } >> %s'" % (dst, dst), 30)
 
 
@@ -526,7 +532,7 @@ def serve(www):
                 # DIR/xfer/NAME (put が置いた大きなファイル) を中の fetch で取る
                 import shlex
                 q = shlex.quote(req['path'])
-                r = vm.run('mkdir -p "$(dirname %s)" && fetch http://%s:8001/%s -o %s >/dev/null' % (q, HOST, req['name'], q), 300)
+                r = vm.run('mkdir -p "$(dirname %s)" && fetch http://%s:%d/%s -o %s >/dev/null' % (q, HOST, vm.xport, req['name'], q), 300)
             elif op == 'keys':
                 vm.keys(req.get('keys', []))
                 r = {'ok': True}
