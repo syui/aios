@@ -34,6 +34,8 @@ struct Out {
     has: bool,
     /// いまの語の前を、IFS の空白で切った (つぎの空白でない区切りは、それと合わせて 1 つ)
     spaced: bool,
+    /// 要素のない "$@" か "${a[@]}" があった ("..." がそれだけなら、語を作らない)
+    empty_at: bool,
 }
 
 impl Out {
@@ -100,7 +102,7 @@ impl Out {
 
 /// 文字列を IFS で分ける (read -a)
 pub fn split_ifs(s: &str, ifs: &str) -> Vec<String> {
-    let mut o = Out { mode: Mode::Fields, ifs: String::new(), fields: vec![], cur: String::new(), has: false, spaced: false };
+    let mut o = Out { mode: Mode::Fields, ifs: String::new(), fields: vec![], cur: String::new(), has: false, spaced: false, empty_at: false };
     for c in s.chars() {
         if ifs.contains(c) { o.separate(c) } else { o.cur.push(c) }
     }
@@ -418,7 +420,7 @@ impl Shell {
             _ => (w, String::new()),
         };
         let ifs = self.get_var("IFS").unwrap_or_else(|| " \t\n".into());
-        let mut o = Out { mode, ifs, fields: vec![], cur: String::new(), has: false, spaced: false };
+        let mut o = Out { mode, ifs, fields: vec![], cur: String::new(), has: false, spaced: false, empty_at: false };
         self.walk(w, &mut o, false)?;
         o.split();
         let fields = o.fields;
@@ -470,11 +472,11 @@ impl Shell {
                 '"' => {
                     let had = o.has;
                     o.has = true;
-                    let mut only_empty_at = false;
+                    o.empty_at = false;
                     let before = (o.fields.len(), o.cur.len());
-                    i = self.dquoted(&cs, i, o, Within::Quotes, &mut only_empty_at)? + 1;
+                    i = self.dquoted(&cs, i, o, Within::Quotes)? + 1;
                     // "$@" だけで引数がなければ、語を作らない
-                    if only_empty_at && before == (o.fields.len(), o.cur.len()) {
+                    if o.empty_at && before == (o.fields.len(), o.cur.len()) {
                         o.has = had;
                     }
                 }
@@ -501,8 +503,8 @@ impl Shell {
     }
 
     /// クォートの中のように、$ ` \ だけを広げて、分けない (どこの中かは Within)。i から読んで、終わったところを返す
-    /// (Quotes なら閉じる " の位置)。empty_at: 引数のない "$@" があった
-    fn dquoted(&mut self, cs: &[char], mut i: usize, o: &mut Out, within: Within, empty_at: &mut bool) -> Result<usize, String> {
+    /// (Quotes なら閉じる " の位置)
+    fn dquoted(&mut self, cs: &[char], mut i: usize, o: &mut Out, within: Within) -> Result<usize, String> {
         while i < cs.len() && !(within == Within::Quotes && cs[i] == '"') {
             let c = cs[i];
             i += 1;
@@ -524,15 +526,7 @@ impl Shell {
                     // "$@" は引数ごとに別の語
                     i += 1;
                     let ps = self.params.get(1..).unwrap_or(&[]).to_vec();
-                    for (k, p) in ps.iter().enumerate() {
-                        if k > 0 {
-                            o.fields.push(std::mem::take(&mut o.cur));
-                        }
-                        o.cur.push_str(p);
-                    }
-                    if ps.is_empty() {
-                        *empty_at = true;
-                    }
+                    self.put_array(o, &ps, true, true);
                 }
                 '$' => i = self.dollar(cs, i, o, true)?,
                 '`' => i = self.backquote(cs, i, o, true, within != Within::Here),
@@ -545,8 +539,8 @@ impl Shell {
     /// ヒアドキュメントの中身 (区切りにクォートがないもの)
     pub fn expand_heredoc(&mut self, s: &str) -> Result<String, String> {
         let cs: Vec<char> = s.chars().collect();
-        let mut o = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: true, spaced: false };
-        self.dquoted(&cs, 0, &mut o, Within::Here, &mut false)?;
+        let mut o = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: true, spaced: false, empty_at: false };
+        self.dquoted(&cs, 0, &mut o, Within::Here)?;
         o.split();
         Ok(o.fields.join(" "))
     }
@@ -635,10 +629,7 @@ impl Shell {
             }
             Some('@' | '*') if !quoted => {
                 let ps = self.params.get(1..).unwrap_or(&[]).to_vec();
-                for p in ps {
-                    o.unquoted(&p);
-                    o.split();
-                }
+                self.put_array(o, &ps, false, cs[i] == '@');
                 Ok(i + 1)
             }
             Some(&c) if matches!(c, '?' | '$' | '#' | '!' | '*' | '-') || c.is_ascii_digit() => {
@@ -728,6 +719,7 @@ impl Shell {
             return o.quoted(&a.join(&self.ifs_sep()));
         }
         if quoted {
+            o.empty_at |= a.is_empty();
             for (k, x) in a.iter().enumerate() {
                 if k > 0 {
                     o.fields.push(std::mem::take(&mut o.cur));
@@ -736,14 +728,103 @@ impl Shell {
             }
             return;
         }
+        // 代入や case の語のように、分けないところ: a=$@ は空白で、a=$* は IFS のはじめの字でつなぐ
+        if o.mode != Mode::Fields {
+            return o.unquoted(&a.join(&if at { " ".into() } else { self.ifs_sep() }));
+        }
         // クォートの外: bash と同じく、要素ごとに分けたうえで、それぞれをまた IFS で分け、ワイルドカードも広げる。
-        // 空の要素は消える
+        // 空の要素は消える。分けるのは要素のあいだだけで、x$@y の y は終わりの要素につづく
         for (k, x) in a.iter().enumerate() {
             if k > 0 {
                 o.split();
             }
             o.unquoted(x);
         }
+    }
+
+    /// ${...} の中が、引数か配列のぜんぶ (@ * a[@] a[*]) ではじまるなら、その要素と、@ のほうか、残り
+    fn list<'a>(&self, s: &'a str) -> Option<(Vec<String>, bool, &'a str)> {
+        if let Some(rest) = s.strip_prefix(['@', '*']) {
+            return Some((self.params.get(1..).unwrap_or(&[]).to_vec(), s.starts_with('@'), rest));
+        }
+        let (name, rest) = s.split_once('[')?;
+        let rest = rest.strip_prefix(['@', '*'])?.strip_prefix(']')?;
+        if !parse::valid_name(name) {
+            return None;
+        }
+        let a = match self.assoc.get(name) {
+            Some(m) => m.iter().map(|(_, v)| v.clone()).collect(),
+            None => self.array(name).unwrap_or_else(|| self.get_var(name).map(|v| vec![v]).unwrap_or_default()),
+        };
+        Some((a, s[name.len() + 1..].starts_with('@'), rest))
+    }
+
+    /// ${@...} ${a[@]...}: rest は list の残り
+    fn list_expr(&mut self, a: &[String], at: bool, rest: &str, s: &str, o: &mut Out, quoted: bool) -> Result<(), String> {
+        let params = s.starts_with(['@', '*']);
+        let word = rest.strip_prefix(':').unwrap_or(rest);
+        // ないときのかわり: ${a[@]-x} ${@:-x} ${a[@]+"${a[@]}"}
+        if let Some(op) = word.chars().next().filter(|c| "-+?=".contains(*c)) {
+            let unset = a.is_empty() || rest.starts_with(':') && a.len() == 1 && a[0].is_empty();
+            match (op, unset) {
+                ('-', true) | ('+', false) => return self.alternative(&word[1..], o, quoted),
+                // "${a[@]+x}" も、要素がなければ語を作らない
+                ('+', true) => o.empty_at |= at && a.is_empty(),
+                ('?', true) => {
+                    let w = self.expand_one(&word[1..])?;
+                    return Err(format!("{}: {}", &s[..s.len() - rest.len()], if w.is_empty() { "parameter null or not set" } else { &w }));
+                }
+                ('=', true) => return Err(format!("{}: cannot assign in this way", &s[..s.len() - rest.len()])),
+                _ => self.put_array(o, a, quoted, at),
+            }
+            return Ok(());
+        }
+        // 要素ごとに: ${a[@]/p/r} ${a[@]^} ${a[@],,} ${a[@]#p} ${a[@]%p} ${a[@]@Q} (bash)、${@:t} (zsh の修飾)
+        let each = rest.starts_with(['/', '^', ',', '#', '%', '@']) || params && rest.len() == 2 && ":h:t:r:e:l:u".contains(rest);
+        if each {
+            const EL: &str = "_AISH_EL";
+            let mut r = vec![];
+            for x in a {
+                self.vars.insert(EL.into(), x.clone());
+                let mut t = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: false, spaced: false, empty_at: false };
+                let res = self.param_expr(&format!("{}{}", EL, rest), &mut t, true);
+                self.vars.remove(EL);
+                res?;
+                r.push(t.cur);
+            }
+            self.put_array(o, &r, quoted, at);
+            return Ok(());
+        }
+        // 一部: ${a[@]:OFF} ${a[@]:OFF:LEN} (番号は 0 から) ${@:2} (引数は 1 から。0 は $0)
+        if let Some(m) = rest.strip_prefix(':') {
+            let a = if params { self.params.clone() } else { a.to_vec() };
+            let (off, len) = match m.split_once(':') {
+                Some((x, y)) => (x, Some(y)),
+                None => (m, None),
+            };
+            let mut num = |x: &str| -> Result<i64, String> {
+                let x = self.expand_one(x)?;
+                if x.trim().is_empty() { Ok(0) } else { self.arith(&x) }
+            };
+            let l = a.len() as i64;
+            let off = num(off)?;
+            let start = if off < 0 { l + off } else { off };
+            let end = match len {
+                Some(x) => match num(x)? {
+                    n if n < 0 => return Err(format!("{}: substring expression < 0", x.trim())),
+                    n => start.saturating_add(n).min(l),
+                },
+                None => l,
+            };
+            let part = if start < 0 || start >= end { &[][..] } else { &a[start as usize..end as usize] };
+            self.put_array(o, part, quoted, at);
+            return Ok(());
+        }
+        if !rest.is_empty() {
+            return Err(format!("${{{}}}: bad substitution", s));
+        }
+        self.put_array(o, a, quoted, at);
+        Ok(())
     }
 
     fn param_expr(&mut self, s: &str, o: &mut Out, quoted: bool) -> Result<(), String> {
@@ -823,52 +904,9 @@ impl Shell {
                 return Ok(());
             }
         }
-        // 配列の要素ごとに: ${a[@]/p/r} ${a[@]^} ${a[@],,} ${a[@]#p} ${a[@]%p} ${a[@]@Q} (bash)
-        if let Some((n, rest)) = s.split_once("[@]").or_else(|| s.split_once("[*]"))
-            && parse::valid_name(n)
-            && rest.starts_with(['/', '^', ',', '#', '%', '@'])
-        {
-            const EL: &str = "_AISH_EL";
-            let a = match self.assoc.get(n) {
-                Some(m) => m.iter().map(|(_, v)| v.clone()).collect(),
-                None => self.array(n).unwrap_or_else(|| self.get_var(n).map(|v| vec![v]).unwrap_or_default()),
-            };
-            let mut r = vec![];
-            for x in a {
-                self.vars.insert(EL.into(), x);
-                let mut t = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: false, spaced: false };
-                let res = self.param_expr(&format!("{}{}", EL, rest), &mut t, true);
-                self.vars.remove(EL);
-                res?;
-                r.push(t.cur);
-            }
-            self.put_array(o, &r, quoted, s.contains("[@]"));
-            return Ok(());
-        }
-        // 配列の一部: ${a[@]:OFF} ${a[@]:OFF:LEN} (bash。番号は 0 から)
-        if let Some((n, rest)) = s.split_once("[@]:").or_else(|| s.split_once("[*]:"))
-            && parse::valid_name(n)
-        {
-            let a = self.array(n).unwrap_or_default();
-            let (off, len) = match rest.split_once(':') {
-                Some((x, y)) => (x, Some(y)),
-                None => (rest, None),
-            };
-            let off = self.expand_one(off)?;
-            let off = self.arith(&off)?;
-            let l = a.len() as i64;
-            let start = if off < 0 { (l + off).max(0) } else { off.min(l) } as usize;
-            let end = match len {
-                Some(x) => {
-                    let x = self.expand_one(x)?;
-                    let x = self.arith(&x)?;
-                    if x < 0 { (l + x).max(start as i64) as usize } else { (start + x as usize).min(a.len()) }
-                }
-                None => a.len(),
-            };
-            let part = a[start..end.max(start)].to_vec();
-            self.put_array(o, &part, quoted, s.contains("[@]"));
-            return Ok(());
+        // 引数か配列のぜんぶ: ${@...} ${*...} ${a[@]...} ${a[*]...}
+        if let Some((a, at, rest)) = self.list(s) {
+            return self.list_expr(&a, at, rest, s, o, quoted);
         }
         // 配列: ${a[@]} ${a[*]} ${a[N]} ${#a[@]} ${#a}
         {
@@ -887,8 +925,6 @@ impl Shell {
                     (true, None) => put(o, &a.first().map_or(0, |s| s.chars().count()).to_string()),
                     (false, None) => put(o, a.first().map_or("", |s| s.as_str())),
                     (true, Some("@" | "*")) => put(o, &a.len().to_string()),
-                    (false, Some("@")) => self.put_array(o, &a, quoted, true),
-                    (false, Some("*")) => self.put_array(o, &a, quoted, false),
                     (c, Some(ix)) => {
                         let ix = self.expand_one(ix)?;
                         let n: i64 = self.arith(&ix)?;
@@ -927,18 +963,7 @@ impl Shell {
         let rest: String = cs[j..].iter().collect();
         let val = self.special(&name);
         if rest.is_empty() {
-            if quoted && name == "@" {
-                // "${@}" も "$@" と同じ
-                let ps = self.params.get(1..).unwrap_or(&[]).to_vec();
-                for (k, p) in ps.iter().enumerate() {
-                    if k > 0 {
-                        o.fields.push(std::mem::take(&mut o.cur));
-                    }
-                    o.cur.push_str(p);
-                }
-                return Ok(());
-            }
-            if val.is_none() && self.nounset && !matches!(name.as_str(), "@" | "*" | "!" | "#" | "?" | "$" | "-") {
+            if val.is_none() && self.nounset && !matches!(name.as_str(), "!" | "#" | "?" | "$" | "-") {
                 return Err(format!("{}: unbound variable", name));
             }
             put(o, &val.unwrap_or_default());
@@ -1147,7 +1172,7 @@ impl Shell {
             return self.walk(word, o, true);
         }
         let cs: Vec<char> = word.chars().collect();
-        self.dquoted(&cs, 0, o, Within::Word, &mut false)?;
+        self.dquoted(&cs, 0, o, Within::Word)?;
         Ok(())
     }
 
