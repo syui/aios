@@ -114,9 +114,9 @@ int main(int argc, char **argv) {
     if (o == 'j') jobs = atoi(optarg);
     else if (o == 'n') ops = atoi(optarg);
     else if (o == 'k') only = atoi(optarg);
-  char base[300], dir[320], p[400];
+  char base[4096], dir[320], p[400];
   if (!realpath(argv[optind] ? argv[optind] : ".", base)) return perror("dir"), 1;
-  snprintf(dir, sizeof dir, "%s/nsbench.XXXXXX", base);
+  snprintf(dir, sizeof dir, "%.300s/nsbench.XXXXXX", base);
   if (!mkdtemp(dir) || chdir(dir)) return perror(dir), 1;
   mkdir("w", 0755), mkdir("w/d", 0755), mkdir("old", 0755), mkdir("ro", 0755);
   for (int i = 0; i < 64; i++) {
