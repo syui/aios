@@ -602,7 +602,7 @@ fn load_elf(
             phdr_va = va + (phoff - off);
         }
         end = end.max(seg_end);
-        loads.push(crate::reloc::Load { vaddr: va - bias, off, filesz, memsz, write: flags & PF_W != 0 });
+        loads.push(crate::reloc::Load { vaddr: va - bias, off, filesz, write: flags & PF_W != 0 });
     }
     // static-PIE の再配置は、ふれたページだけ、フォルトのときに (reloc.rs)
     if let (Some(d), None, true, true, ET_DYN) = (dynamic, &interp, head.is_some(), whole, etype) {

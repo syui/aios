@@ -9,7 +9,7 @@
 //     でなく置くので、答えは同じ
 // 番地 (bias) は exec ごとに領域が持つので、置くところが毎回ちがっても (ASLR) よい。
 // しないもの (いままでどおり自分で書きかえる): ld.so を使うもの、RELATIVE でない再配置 (glibc の IRELATIVE、ld.so をじかに
-// 動かすとき) や RELR や REL のあるもの、書けないところの再配置、8 バイトにそろっていないもの
+// 動かすとき) や RELR や REL のあるもの、書けないところや .bss の再配置、8 バイトにそろっていないもの
 use crate::cell::Bkl;
 use crate::memlayout::PGSIZE;
 use crate::vfs::InodeRef;
@@ -18,8 +18,10 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-/// 覚えておく再配置の数 (1 つ 8 バイト。みなで、1 つのファイルでも) と、ファイルの数
+/// 1 つのファイルの再配置とページの数、使っていないものも覚えておく大きさ (Table::len)
 const MAX: usize = 1 << 20;
+/// みなの大きさ (32 MiB) とファイルの数。動いているものだけでこれをこえれば、覚えない (始まりのコードが自分で書きかえる)
+const TOTAL: usize = 1 << 22;
 const MAX_FILES: usize = 1024;
 /// 項目の下の 9 ビットはページの中の何番めの 8 バイトか、この印は 0 を書くもの (DT_RELASZ)、16 ビットめから上は足す数
 const ZERO: u64 = 1 << 9;
@@ -31,7 +33,6 @@ pub struct Load {
     pub vaddr: usize,
     pub off: usize,
     pub filesz: usize,
-    pub memsz: usize,
     pub write: bool,
 }
 
@@ -85,8 +86,9 @@ struct Table {
 }
 
 impl Table {
+    /// 大きさ (8 バイトがいくつ分か)。穴のあいたファイルでは、再配置が少なくても first が大きい
     fn len(&self) -> usize {
-        self.segs.iter().flatten().map(|(_, s)| s.ents.len()).sum()
+        self.segs.iter().flatten().map(|(_, s)| s.ents.len() + s.first.len() / 2).sum()
     }
 }
 
@@ -114,10 +116,13 @@ pub fn attach(pt: &mut PageTable, ino: &InodeRef, ver: (u64, u64), loads: &[Load
 fn keep(id: (usize, u64), t: Table) {
     let all = TABLES.get();
     all.remove(&id);
-    if all.len() >= MAX_FILES || all.values().map(Table::len).sum::<usize>() + t.len() > MAX {
+    let len = |all: &BTreeMap<_, Table>| all.values().map(Table::len).sum::<usize>() + t.len();
+    if all.len() >= MAX_FILES || len(all) > MAX {
         all.retain(|_, t| t.segs.iter().flatten().any(|(_, s)| Rc::strong_count(s) > 1));
     }
-    all.insert(id, t);
+    if all.len() < MAX_FILES && len(all) <= TOTAL {
+        all.insert(id, t);
+    }
 }
 
 fn u64_at(b: &[u8], o: usize) -> u64 {
@@ -161,9 +166,9 @@ fn build(ino: &InodeRef, loads: &[Load], (dyn_va, dyn_off, dyn_len): (usize, usi
     let Some(at) = loads.iter().find(|l| rela >= l.vaddr && rela - l.vaddr <= l.filesz && size <= l.filesz - (rela - l.vaddr)).map(|l| l.off + (rela - l.vaddr)) else {
         return Some(None);
     };
-    // 書けるところにある、そろった 8 バイトだけ: (PT_LOAD の番号, 領域のはじめからのバイト)
+    // 書けるところの、ファイルにある (.bss でない)、そろった 8 バイトだけ: (PT_LOAD の番号, 領域のはじめからのバイト)
     let place = |va: usize| {
-        let i = loads.iter().position(|l| l.write && va >= l.vaddr && va - l.vaddr < l.memsz && l.memsz - (va - l.vaddr) >= 8)?;
+        let i = loads.iter().position(|l| l.write && va >= l.vaddr && va - l.vaddr < l.filesz && l.filesz - (va - l.vaddr) >= 8)?;
         (va % 8 == 0).then(|| (i, va - pg_down(loads[i].vaddr)))
     };
     let n = size / RELA_SIZE;
@@ -194,6 +199,9 @@ fn build(ino: &InodeRef, loads: &[Load], (dyn_va, dyn_off, dyn_len): (usize, usi
     for part in all.chunk_by(|a, b| a.0.0 == b.0.0) {
         let i = part[0].0.0;
         let pages = part[part.len() - 1].0.1 / PGSIZE + 1;
+        if pages > MAX {
+            return Some(None);
+        }
         let (mut first, mut ents) = (Vec::new(), Vec::new());
         {
             let _f = crate::heap::fallible();

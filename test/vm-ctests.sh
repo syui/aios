@@ -16,10 +16,13 @@ build)
   for t in $TESTS; do
     # .c より新しいものは作りなおさない (CI は作りたてのリポジトリなので、みな作る)
     [ "bin/$t" -nt "$t.c" ] && continue
-    f="-static -pthread"
-    # staticpie (static-PIE の再配置) は libc なしで、始まりのコードも自分で
-    [ "$t" = staticpie ] && f="-static-pie -fPIE -nostdlib -ffreestanding -fno-stack-protector -fno-builtin"
-    $cc -O2 $f -o "bin/$t" "$t.c" || { echo "vm-ctests: cannot build $t" >&2; exit 2; }
+    f="-static -pthread" l=-lm
+    # staticpie (static-PIE の再配置) は libc なしで、始まりのコードも自分で。aarch64 の atomic は libgcc の関数にしない
+    if [ "$t" = staticpie ]; then
+      f="-static-pie -fPIE -nostdlib -ffreestanding -fno-stack-protector -fno-builtin" l=
+      case $($cc -dumpmachine) in aarch64*) f="$f -mno-outline-atomics" ;; esac
+    fi
+    $cc -O2 $f -o "bin/$t" "$t.c" $l || { echo "vm-ctests: cannot build $t" >&2; exit 2; }
   done
   ;;
 run)
@@ -170,6 +173,8 @@ run)
       echo "ok $t"
     else
       echo "FAIL $t (status $?):"
+      # 終わりの 15 行と、それより前の FAIL の行
+      head -n -15 "$t.out" | grep FAIL | head -20 | sed 's/^/  /'
       tail -15 "$t.out" | sed 's/^/  /'
       [ -s "$t.hang" ] && head -40 "$t.hang" | sed 's/^/  hang: /'
       fail=$((fail + 1))

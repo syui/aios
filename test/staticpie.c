@@ -59,6 +59,8 @@ static struct {
 // 書きかえたファイルを動かすための: patch は足す数を、spare は書くところを変える
 static u8 *volatile patch[1] = {target};
 static u8 *volatile spare[2] = {target, 0};
+// ファイルにない .bss のページ (終わりのもの)
+static u8 *volatile bss_[2048];
 static int failed, by_kernel, must;
 
 // 表への番地。コンパイラに、中身を先に知らせない
@@ -233,13 +235,15 @@ static void tests(void) {
   if (must) check("MADV_DONTNEED", !S(MADVISE, rw() + 20 * 512, PG, 4, 0) && rw_ok(20) && !S(MADVISE, rw() + 20 * 512, PG, 4, 0) && rw_ok(20));
   check("threads touch the same pages", threads());
 
-  // 同じファイルをもう一度、書きかえたファイル、しないもの (そろっていないところ)
+  // 同じファイルをもう一度、書きかえたファイル、しないもの (そろっていないところ、ファイルにないところ)
   check("exec again", run("/proc/self/exe", "plain"));
   const char *t = "staticpie.tmp";
   ok = copy_self(t) && run(t, "plain");
   check("exec a copy", ok);
   check("exec after the file changed", ok && edit(t, patch, 0, 8) && run(t, "patch"));
   check("a relocation at an odd address", ok && edit(t, spare, 4, 0) && run(t, "spare"));
+  S(UNLINKAT, -100, t, 0, 0);
+  check("a relocation in .bss", copy_self(t) && edit(t, spare, (u8 *)&bss_[2047] - (u8 *)spare, 0) && run(t, "bss"));
   S(UNLINKAT, -100, t, 0, 0);
   for (u64 i = 21; i < 32; i++) ok &= ro_ok(i) && rw_ok(i);
   check("the rest of the tables", ok && ro_ok(0) && ro_ok(PAGES - 1) && rw_ok(PAGES - 1));
@@ -278,6 +282,7 @@ __attribute__((visibility("hidden"), used)) void start_c(u64 *sp, u64 *dyn) {
     memcpy(&v, (u8 *)spare + 4, 8);
     quit(!(ro_ok(1) && rw_ok(2) && patch[0] == target + 8 && (u8 *)v == target && size));
   }
+  if (arg[0] == 'b') quit(!(ro_ok(1) && rw_ok(2) && patch[0] == target && bss_[2047] == target && size));
   // 表の数: 見えている大きさは aios では 0 なので、ファイルの .dynamic から
   i64 fd = S(OPENAT, -100, "/proc/self/exe", 0, 0);
   for (u64 i = 0; i < 64; i++)
