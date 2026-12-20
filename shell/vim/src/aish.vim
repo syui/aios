@@ -441,14 +441,19 @@ function! AishVimChecker(file)
     return !executable('rustc') ? {} : {'key': a:file, 'dir': dir, 'rustc': 1,
           \ 'cmd': ['rustc', '--edition=2024', '--error-format=json', '--emit=metadata', '--out-dir=' . fnamemodify(tempname(), ':h')] + kind + [a:file]}
   elseif ext =~# '^\(c\|cc\|cpp\|cxx\)$'
-    " aios の /usr/include はからなので (doc/pkg.md の NoExtract)、musl のヘッダーで
-    let cc = (filereadable('/usr/include/stdio.h') ? [] : ['musl-gcc']) + ['cc', 'gcc', 'clang', 'zig']
-    let cc = filter(ext ==# 'c' ? cc : ['c++', 'g++', 'clang++', 'zig'], {_, x -> executable(x)})[: 0]
-    if cc ==# ['zig'] | let cc += [ext ==# 'c' ? 'cc' : 'c++'] | endif
+    let cc = get(filter(ext ==# 'c' ? ['cc', 'gcc', 'clang', 'zig'] : ['c++', 'g++', 'clang++', 'zig'], {_, x -> executable(x)}), 0, '')
+    if cc ==# '' | return {} | endif
+    if AishVimZig(cc)
+      " zig は、-fsyntax-only だけだと、作っていないものを片づけようとして転ぶ
+      let cmd = (cc ==# 'zig' ? ['zig', ext ==# 'c' ? 'cc' : 'c++'] : [cc]) + ['-c', '-o', fnamemodify(tempname(), ':h') . '/check.o']
+    else
+      " aios の /usr/include はからなので (doc/pkg.md の NoExtract)、musl のヘッダーで
+      let cmd = [ext ==# 'c' && !filereadable('/usr/include/stdio.h') && executable('musl-gcc') ? 'musl-gcc' : cc, '-fsyntax-only']
+    endif
     " -I や -D は、上のディレクトリの compile_flags.txt に 1 行 1 つ (clangd と同じ)
     let top = AishVimAbove(dir, 'compile_flags.txt')
     let flags = top ==# '' ? [] : filter(readfile(top . '/compile_flags.txt'), {_, l -> l =~# '\S'})
-    return empty(cc) ? {} : {'key': a:file, 'dir': top ==# '' ? dir : top, 'cmd': cc + ['-fsyntax-only', '-Wall'] + flags + [a:file]}
+    return {'key': a:file, 'dir': top ==# '' ? dir : top, 'cmd': cmd + ['-Wall'] + flags + [a:file]}
   elseif ext ==# 'go'
     return !executable('go') ? {} : {'key': dir, 'dir': dir, 'cmd': ['go', 'vet', '.']}
   elseif ext ==# 'py'
@@ -459,6 +464,11 @@ function! AishVimChecker(file)
     return {'key': a:file, 'dir': dir, 'cmd': [executable(sh) ? sh : '/bin/sh', '-n', a:file]}
   endif
   return {}
+endfunction
+" zig か、zig を呼ぶだけの台本か (aios の base-devel の cc は、そう)
+function! AishVimZig(cc)
+  let p = exepath(a:cc)
+  return p =~# '/zig$' || (getfsize(p) < 10000 && join(readfile(p, '', 60)) =~# '/zig ')
 endfunction
 " dir から上に、name のあるディレクトリ
 function! AishVimAbove(dir, name)
