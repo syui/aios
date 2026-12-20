@@ -4,13 +4,13 @@
 #   動く CPU (AVX2 のあるもの) は ../build.sh
 pkgname=ailang
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='The compiler of ailang, a Rust-like language with proofs (needs AVX2)'
 arch=('x86_64')
 url='https://git.syui.ai/ai/lang'
 license=('Apache-2.0')
-_commit=3c1a41d2e92152384206c584f6065778705dd553
-_ailang=b91ec6c1ab4ce18494710861045c5f5d3eaa23d92eb71c1cb8761e59849ed347
+_commit=5333927fa25af8f5562e7597b2be7c2813223a2a
+_ailang=d65066a74976338f16ebe8b73913cb18ebc705e5f2fe84489351659da34370b5
 source=("git+https://git.syui.ai/ai/lang#commit=$_commit")
 sha256sums=('SKIP')
 
