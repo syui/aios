@@ -14,7 +14,7 @@
 // カードは 3 つまでで、新しいものが上。窓の app_id は ainotify.card で、aiwm はそれを右上 (バーの下) のいちばん上に置き、
 // キーもポインタも渡さない (押したものは下の窓に届く)。aiwm の絵なので、録画や配信 (aivideo) にも入る。
 // 録画中と配信中は、--live のついた知らせだけをカードに出す (ほかは一覧にだけ。見せるつもりのないものが映らないように)
-// --by が atproto の handle (syui.ai など) なら、その人のアバターを丸くカードと一覧に出す (handle → DID → PDS の
+// --by が atproto の handle (syui.ai や @syui.ai) なら @syui.ai と出し、その人のアバターを丸くカードと一覧に出す (handle → DID → PDS の
 // app.bsky.actor.profile の avatar。JPEG か PNG)。うしろで取り、~/.cache/ai.syui.os/notify/avatar/HANDLE.ppm に 64x64 で覚えて、
 // 1 日たつまで使う (取れなければ 1 時間ごとに試す。そのあいだはベル)。砂場の中から知らせたものは、取りに行かない
 // 受け口は $XDG_RUNTIME_DIR/ainotify/door (自分だけ)。砂場 (aibox) の中のプログラムは send だけ
@@ -160,13 +160,13 @@ struct Note {
     at: u64,
     keep: bool,
     live: bool,
-    /// by が atproto の handle で、その人のアバターを出す
-    face: bool,
+    /// by が atproto の handle (砂場の外から): @ をつけて出し、アバターも
+    handle: bool,
 }
 
 impl Note {
     fn json(&self) -> Value {
-        json!({ "seq": self.seq, "id": self.id, "by": self.by, "text": self.text, "at": self.at, "keep": self.keep, "live": self.live, "avatar": self.face })
+        json!({ "seq": self.seq, "id": self.id, "by": self.by, "text": self.text, "at": self.at, "keep": self.keep, "live": self.live, "handle": self.handle })
     }
 }
 
@@ -269,7 +269,7 @@ impl Hub {
 
     /// 知らせを出した人の顔 (まだないか、ないなら None)
     fn face_of(&self, n: &Note) -> Option<Arc<Vec<u8>>> {
-        n.face.then(|| self.faces.get(&n.by.to_ascii_lowercase())).flatten().and_then(|f| f.px.clone())
+        n.handle.then(|| self.faces.get(&n.by.to_ascii_lowercase())).flatten().and_then(|f| f.px.clone())
     }
 
     fn status(&self, air: bool) -> Value {
@@ -303,9 +303,12 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
         if text.is_empty() {
             return Err("nothing to send".into());
         }
-        let by = clean(v["by"].as_str().unwrap_or(""), NAME_MAX, false);
-        // 砂場の中からのものは、取りに行かない (外へ知らせる道にならないように)
-        let face = outside && is_handle(&by) && lock(hub).avatar;
+        let mut by = clean(v["by"].as_str().unwrap_or(""), NAME_MAX, false);
+        if let Some(h) = by.strip_prefix('@').filter(|h| is_handle(h)) {
+            by = h.to_string();
+        }
+        // 砂場の中からのものは、handle としては出さず、アバターも取りに行かない (外へ知らせる道にならないように)
+        let handle = outside && is_handle(&by);
         let n = Note {
             seq: 0,
             id: clean(v["id"].as_str().unwrap_or(""), NAME_MAX, false),
@@ -314,10 +317,10 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
             at: unix_now(),
             keep: v["keep"].as_bool().unwrap_or(false),
             live: v["live"].as_bool().unwrap_or(false),
-            face,
+            handle,
         };
         let seq = lock(hub).add(n);
-        if face {
+        if handle && lock(hub).avatar {
             want_face(hub, wake, &by);
         }
         json!({ "seq": seq })
@@ -407,6 +410,15 @@ fn wrap(t: &text::Text, s: &str, w: i32, size: f32, max: usize) -> Vec<String> {
     out
 }
 
+/// 出す名前: handle なら @ をつける
+fn name(by: &str, handle: bool) -> String {
+    match by {
+        "" => say("Notice", "知らせ").to_string(),
+        _ if handle => format!("@{}", by),
+        _ => by.to_string(),
+    }
+}
+
 /// カードの窓を描く: 知らせ 1 つが、角の丸い板 1 枚。顔があれば左に丸く (なければベル)
 fn draw_card(p: &mut Panel, notes: &[Note], faces: &[Option<Arc<Vec<u8>>>]) -> Result<(), String> {
     let faces: Vec<Option<Vec<u8>>> = faces.iter().map(|f| f.as_ref().map(|px| panel::shrink(px, FACE, FACE, AV as usize))).collect();
@@ -431,10 +443,10 @@ fn draw_card(p: &mut Panel, notes: &[Note], faces: &[Option<Arc<Vec<u8>>>]) -> R
                 r.x + CPAD + 20
             }
         };
-        let who = if n.by.is_empty() { say("Notice", "知らせ") } else { &n.by };
+        let who = name(&n.by, n.handle);
         let t = clock(n.at);
         let tw = p.text.width(&t, panel::SMALL);
-        p.draw_in(who, name_x, top + 13, r.x + CW - CPAD - 8 - tw - name_x, panel::SMALL, panel::DIM);
+        p.draw_in(&who, name_x, top + 13, r.x + CW - CPAD - 8 - tw - name_x, panel::SMALL, panel::DIM);
         p.draw(&t, r.x + CW - CPAD - tw, top + 13, panel::SMALL, panel::DIM);
         for (i, l) in ls.iter().enumerate() {
             p.draw(l, x, top + HEAD_H + 6 + LINE_H * i as i32 + 15, BIG, panel::FG);
@@ -904,9 +916,10 @@ fn run_panel() -> Result<(), String> {
         }
         for (i, n) in notes.iter().enumerate() {
             let y = HEAD + ROW * i as i32;
-            let by = n["by"].as_str().filter(|b| !b.is_empty()).unwrap_or(say("Notice", "知らせ"));
+            let by = n["by"].as_str().unwrap_or("");
+            let handle = n["handle"] == true;
             // 顔は、受け口が覚えたものを読むだけ
-            let face = (n["avatar"] == true).then(|| read_face(&face_path(by))).flatten();
+            let face = handle.then(|| read_face(&face_path(by))).flatten();
             let x = match face {
                 Some((px, _)) => {
                     p.image.face(PAD, y + 10, ROW_AV, &panel::shrink(&px, FACE, FACE, ROW_AV as usize));
@@ -916,7 +929,7 @@ fn run_panel() -> Result<(), String> {
             };
             let t = clock(n["at"].as_u64().unwrap_or(0));
             let tw = p.text.width(&t, panel::SMALL);
-            p.draw_in(by, x, y + 16, W - PAD - x - tw - 8, panel::SMALL, panel::DIM);
+            p.draw_in(&name(by, handle), x, y + 16, W - PAD - x - tw - 8, panel::SMALL, panel::DIM);
             p.draw(&t, W - PAD - tw, y + 16, panel::SMALL, panel::DIM);
             let one = n["text"].as_str().unwrap_or("").replace('\n', " ");
             p.draw_in(&one, x, y + 37, W - PAD - x, panel::FONT_SIZE, panel::FG);
@@ -1032,7 +1045,7 @@ mod tests {
     }
 
     fn note(id: &str, text: &str) -> Note {
-        Note { seq: 0, id: id.into(), by: String::new(), text: text.into(), at: 0, keep: true, live: false, face: false }
+        Note { seq: 0, id: id.into(), by: String::new(), text: text.into(), at: 0, keep: true, live: false, handle: false }
     }
 
     #[test]
@@ -1105,6 +1118,13 @@ mod tests {
 
     fn unhex(h: &str) -> Vec<u8> {
         (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_handle_is_shown_with_an_at() {
+        assert_eq!(name("ai.syui.ai", true), "@ai.syui.ai");
+        assert_eq!(name("ai.syui.ai", false), "ai.syui.ai");
+        assert_eq!(name("テスト", false), "テスト");
     }
 
     #[test]

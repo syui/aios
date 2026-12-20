@@ -837,7 +837,7 @@ aiwm が決めているのは次の 4 つだけなので、ほかのプログラ
 
 ```sh
 ainotify send --by syui こんにちは           # 知らせる (8 秒でカードから消える。一覧には残る)
-ainotify send --by syui.ai こんにちは        # atproto の handle なら、その人のアバターを左に丸く
+ainotify send --by syui.ai こんにちは        # atproto の handle なら @syui.ai と出し、その人のアバターを左に丸く
 ainotify send --keep --id comment --by syui …  # 消えない。同じ ID は、カードの同じ場所に上書き
 ainotify send --live …                        # 録画中・配信中にも出してよいもの
 ainotify clear [ID]                           # カードから消す
@@ -851,14 +851,14 @@ ainotify follow syui.ai ai.syui.ue.chat       # その人の新しい記録を�
   (見せるつもりのないものが映らないように)。始まったときに出ていたものも隠す
 - 受け口は `ainotify bar` (aiwm が動かす)。`$XDG_RUNTIME_DIR/ainotify/door` は自分だけのもの (0600)。砂場 (aibox) の中のものは、
   `aibox -w $XDG_RUNTIME_DIR` で見せたときだけ届き、できるのは send だけ (一覧も、出ているものも読めない)
-- `--by` が atproto の handle の形 (点で分けた名前。`syui.ai`、`ai.syui.ai` など) なら、その人のアバターをカードの左に丸く、
-  一覧にも小さく出す。取るのは受け口で、うしろで handle → DID → PDS の `app.bsky.actor.profile` (rkey `self`) の `avatar` の blob
+- `--by` が atproto の handle の形 (点で分けた名前。`syui.ai`、`ai.syui.ai` など。頭の `@` はあってもなくてもよい) なら、
+  名前を `@ai.syui.ai` のように出し、その人のアバターをカードの左に丸く、一覧にも小さく出す (知らせの JSON は `"handle": true`)。取るのは受け口で、うしろで handle → DID → PDS の `app.bsky.actor.profile` (rkey `self`) の `avatar` の blob
   (`com.atproto.sync.getBlob`。JPEG か PNG、4 MB まで)。まん中の正方形を 64x64 にして `~/.cache/ai.syui.os/notify/avatar/HANDLE.ppm`
   に覚え、1 日たつまで使う (古ければ、それを出しながら取りなおす。取れなければ 1 時間あけて試し、そのあいだはベル。アバターを
-  消した人のものは消す)。取りに行くのは、その人の知らせが来たときだけ。砂場の中から送られたものは、handle でも取りに行かない
-  (handle に字を入れて外へ知らせる道にならないように)。`follow` で出すものは、みな handle なのでアバターがつく
+  消した人のものは消す)。取りに行くのは、その人の知らせが来たときだけ。砂場の中から送られたものは、handle の形でも handle としては出さず
+  (@ もアバターもない)、取りに行かない (handle に字を入れて外へ知らせる道にならないように)。`follow` で出すものは、みな handle なのでアバターがつく
 - 設定は `~/.config/ai.syui.os/notify/config`: `quiet` (on / off)、`show` (カードに出しておく秒、8)、`avatar` (on / off。off なら
-  アバターを取りに行かない)
+  アバターを取りに行かない。@ はつく)
 - `follow HANDLE[,HANDLE...] [COLLECTION] [--every 秒]` は atproto のアカウントの公開の記録を見張る (既定は `app.bsky.feed.post` を
   3 秒おき)。handle → DID は public.api.bsky.app の resolveHandle、DID → PDS は plc.directory (did:web はそのホスト)、記録は PDS の
   listRecords で、どれも鍵は要らない (取るのは aios の `fetch`)。はじめにあるものは出さず、増えたものだけを古い順に。字は記録の text、
