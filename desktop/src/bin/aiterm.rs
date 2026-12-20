@@ -1019,6 +1019,9 @@ impl App {
             if let '\u{2800}'..='\u{28ff}' = c {
                 return Glyph { w, h, left: 0, top: ascent, alpha: braille(c as u32 as u8, w, h) };
             }
+            if let Some(alpha) = block(c, w, h) {
+                return Glyph { w, h, left: 0, top: ascent, alpha };
+            }
             let (m, alpha) = font.rasterize(c, SIZE);
             let alpha = if bold {
                 // 太字: 横に 1 画素ずらして重ねる
@@ -1242,9 +1245,57 @@ fn braille(dots: u8, w: usize, h: usize) -> Vec<u8> {
     alpha
 }
 
+/// 塗りの字 (U+2580 から 259f) の絵。フォントの字は升目より少し細く、ならべると間に線が見えるので、升目いっぱいに塗る。
+/// 境は画素にそろえる: 上半分と下半分のように、あわせて 1 升になる 2 つは、重なりもすきまもない
+fn block(c: char, w: usize, h: usize) -> Option<Vec<u8>> {
+    let (x, y) = (|k: usize| (w * k + 4) / 8, |k: usize| (h * k + 4) / 8);
+    let n = match c {
+        '\u{2580}'..='\u{259f}' => c as usize - 0x2580,
+        _ => return None,
+    };
+    let mut alpha = vec![0; w * h];
+    let mut fill = |x0, x1, y0, y1, a| (y0..y1).for_each(|y: usize| alpha[y * w + x0..y * w + x1].fill(a));
+    match n {
+        0x00 => fill(0, w, 0, y(4), 255),
+        0x01..=0x08 => fill(0, w, y(8 - n), h, 255),
+        0x09..=0x0f => fill(0, x(16 - n), 0, h, 255),
+        0x10 => fill(x(4), w, 0, h, 255),
+        0x11..=0x13 => fill(0, w, 0, h, [64, 128, 191][n - 0x11]),
+        0x14 => fill(0, w, 0, y(1), 255),
+        0x15 => fill(x(7), w, 0, h, 255),
+        // 4 つに分けたうちの、左上 1、右上 2、左下 4、右下 8
+        _ => {
+            let parts = [4, 8, 1, 13, 9, 7, 11, 2, 6, 14][n - 0x16];
+            for i in (0..4).filter(|i| parts >> i & 1 == 1) {
+                let (right, low) = (i & 1, i >> 1);
+                fill(right * x(4), if right == 1 { w } else { x(4) }, low * y(4), if low == 1 { h } else { y(4) }, 255);
+            }
+        }
+    }
+    Some(alpha)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_fills_the_cell() {
+        for (w, h) in [(10, 19), (9, 20), (7, 13)] {
+            let sum = |cs: &str| -> Vec<u32> {
+                let mut v = vec![0; w * h];
+                cs.chars().for_each(|c| v.iter_mut().zip(block(c, w, h).unwrap()).for_each(|(s, a)| *s += a as u32));
+                v
+            };
+            let full = vec![255; w * h];
+            for pair in ["█", "▀▄", "▌▐", "▔▇", "▉▕", "▖▝▘▗", "▞▚", "▙▝", "▛▗", "▜▖", "▟▘"] {
+                assert_eq!(sum(pair), full, "{} {}x{}", pair, w, h);
+            }
+            assert!(sum("░").iter().all(|&a| a == 64) && sum("▓").iter().all(|&a| a == 191));
+            assert!(block('▁', w, h).unwrap()[(h - 1) * w] == 255 && block('▁', w, h).unwrap()[(h / 2) * w] == 0);
+        }
+        assert!(block('─', 10, 19).is_none() && block('■', 10, 19).is_none());
+    }
 
     #[test]
     fn braille_dots() {
