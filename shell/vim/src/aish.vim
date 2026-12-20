@@ -58,6 +58,11 @@ function! AishVim(a)
     endif
     for e in get(a:a, 'edits', [])
       if has_key(e, 'file') | call AishVimOpen(e.file, 0) | endif
+      if !AishVimHas(e.old)
+        " ぴったりのところがなければ、中身ごと返す (main.rs が、字下げのちがいや ... で探して、のこりをもう 1 度)
+        let r.lost = {'n': len(seen), 'text': line2byte(line('$')) < 4000000 ? getline(1, '$') : []}
+        throw 'old is not in ' . expand('%:.')
+      endif
       call add(seen, AishVimEdit(e.old, e.new, a:a.pace))
       call AishVimGlow(seen[-1].at, seen[-1].changed)
     endfor
@@ -111,6 +116,9 @@ function! AishVimOpen(file, at)
     normal! ^zz
   endif
 endfunction
+function! AishVimHas(old)
+  return a:old ==# '' || stridx(join(getline(1, '$'), "\n") . "\n", a:old) >= 0
+endfunction
 " old (ぴったり 1 つあること) を new に。変わった行だけを書くので、u 1 回で戻り、ほかの行のしるしも残る
 " 答えは、変わったところとまわり 2 行 (長ければ、頭と終わりだけ)
 function! AishVimEdit(old, new, pace)
@@ -123,7 +131,6 @@ function! AishVimEdit(old, new, pace)
   else
     let text = join(was, "\n") . "\n"
     let i = stridx(text, a:old)
-    if i < 0 | throw 'old is not in ' . expand('%:.') . AishVimNear(was, a:old) | endif
     let at = [i]
     while stridx(text, a:old, at[-1] + 1) >= 0 && len(at) < 10
       call add(at, stridx(text, a:old, at[-1] + 1))
@@ -162,14 +169,6 @@ function! AishVimEdit(old, new, pace)
     let r.tail = getline(b - 4, b)
   endif
   return r
-endfunction
-" old がなかったとき: いちばん長い行に似た行があれば、そこの番号と中身 (字下げや空白だけのちがいに気づくように)
-function! AishVimNear(was, old)
-  let Flat = {_, l -> substitute(l, '\s\+', '', 'g')}
-  let want = sort(map(split(a:old, "\n"), Flat), {a, b -> strlen(b) - strlen(a)})
-  if empty(want) || want[0] ==# '' | return '' | endif
-  let i = index(map(copy(a:was), Flat), want[0])
-  return i < 0 ? '' : '. Nearest, line ' . (i + 1) . ': ' . a:was[i]
 endfunction
 " n 行目の was を now に: ちがうところだけ消して、1 文字ずつ打って見せる
 function! AishVimType(n, was, now, pace)

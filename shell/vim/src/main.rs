@@ -5,7 +5,7 @@
 // (はじめての vim に送るので、vim には何も入れなくてよい)。名前のない vim にも届くようにするのは、パッケージの
 // 入れる vim/plugin/aish.vim
 use aish_plugin::Ty::*;
-use aish_plugin::{Arg, Spec, Tool, Value, aiterm, arg, error, json, s};
+use aish_plugin::{Arg, Spec, Tool, Value, aiterm, arg, error, fit::fit, json, s};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 
 const EDIT: &[Arg] = &[
     arg("file", Str, "このファイルの (なければ、前のと同じファイル)"),
-    arg("old", Str, "置きかえるもの").req(),
+    arg("old", Str, "置きかえるもの (... の行も使える)").req(),
     arg("new", Str, "かわりに入れるもの").req(),
 ];
 
 const VIM: &[Arg] = &[
     arg("file", Str, "このファイルを開く (もう開いていれば、その窓に移る)。life.go:20 なら 20 行目へ。vim が動いていなければ、画面に新しい窓で起こす"),
-    arg("old", Str, "置きかえるもの (vim の中身にぴったり 1 つあること。空なら、空のファイルに new を書く)"),
+    arg("old", Str, "置きかえるもの (vim の中身にぴったり 1 つあること。長ければ、頭と終わりの行だけ書いて、あいだは ... だけの行に。字下げだけのちがいは、ファイルに合わせる。空なら、空のファイルに new を書く)"),
     arg("new", Str, "かわりに入れるもの (空なら消す)"),
     arg("edits", Objs(EDIT), "いくつも置きかえる (上から順に。しくじったら、そこで止まる)"),
     arg("pace", Int, "new を打って見せる: 1 文字に何 ms か (10 くらい。人が画面を見ているとき)。なければ一度に"),
@@ -168,10 +168,15 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     if !run.is_empty() {
         q["run"] = json!(run);
     }
-    let mut r = match call(&server, &q) {
+    let mut notes = vec![];
+    let mut r = match edited(&server, &mut q, &mut notes) {
         Err(e) if e == GONE => return Ok(gone()),
         r => r?,
     };
+    // 見てと頼まれていない行は、送らない: 待つだけのとき、ex の出したものを見るとき
+    if edits.is_empty() && s(a, "file").is_empty() && s(a, "keys").is_empty() && see == json!({}) && ((look && wait.is_some()) || !matches!(s(&r, "out"), "")) {
+        r.as_object_mut().unwrap().remove("parts");
+    }
     let failed = !r["error"].is_null();
     // しくじったら、つづきのキーは打たない
     if !failed && !s(a, "keys").is_empty() {
@@ -228,6 +233,9 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     }
     let o = r.as_object_mut().unwrap();
     o.remove("parts");
+    if !notes.is_empty() {
+        o.insert("note".into(), json!(notes.join("; ")));
+    }
     if !edits.is_empty() && !failed {
         o.insert("changed".into(), json!(edits.len()));
     }
@@ -259,6 +267,48 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
         }
     }
     Ok(r)
+}
+
+/// AishVim(q)。old がぴったりなければ、合うところを探して (fit)、そこからあとをもう 1 度
+fn edited(server: &str, q: &mut Value, notes: &mut Vec<String>) -> Result<Value, String> {
+    let mut done: Vec<Value> = vec![];
+    let mut again = false;
+    loop {
+        let mut r = call(server, q)?;
+        let mut parts = r["parts"].as_array().cloned().unwrap_or_default();
+        let lost = r.as_object_mut().unwrap().remove("lost").unwrap_or_default();
+        let n = lost["n"].as_u64().unwrap_or(0) as usize;
+        if !lost.is_null() && !(again && n == 0) {
+            let lines: Vec<&str> = lost["text"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).collect();
+            let text = lines.join("\n") + "\n";
+            let mut left = q["edits"].as_array().unwrap()[n..].to_vec();
+            match fit(&text, s(&left[0], "old"), s(&left[0], "new")) {
+                Ok(f) => {
+                    left[0]["old"] = json!(&text[f.at]);
+                    left[0]["new"] = json!(f.new);
+                    notes.push(f.note);
+                    q["edits"] = json!(left);
+                    q.as_object_mut().unwrap().remove("file");
+                    // n が 0 なら、parts は見えている行
+                    done.extend(parts.into_iter().take(n));
+                    again = true;
+                    continue;
+                }
+                Err(e) if e.is_empty() => {}
+                // わけに中身が入っているので、見えている行はいらない
+                Err(e) => {
+                    r["error"] = json!(format!("{}: {}", s(&r, "error"), e));
+                    parts.truncate(n);
+                    r["parts"] = json!(parts);
+                }
+            }
+        }
+        if !done.is_empty() {
+            done.append(&mut parts);
+            r["parts"] = json!(done);
+        }
+        return Ok(r);
+    }
 }
 
 /// キーを打って、効きおわったときの様子

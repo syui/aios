@@ -118,7 +118,8 @@ r = vim(old='', new=src)
 check('write into an empty buffer', r.get('text') == '1\tBEGIN {\n2\t\tprintf "it\'s %d\\n", 6 * 7 # \\ < > 月\n3\t}' and r['modified'], r)
 check('old must be there', vim(old='nosuch', new='x').get('error') == 'old is not in a.awk', r)
 check('old must be one', 'more than once: lines 2, 2' in vim(old='n', new='m').get('error', ''), r)
-check('the nearest line, when only the spaces differ', 'Nearest, line 2: ' in vim(old='  printf "it\'s %d\\n", 6*7 # \\ < > 月', new='m').get('error', ''), vim(old='  printf "it\'s %d\\n", 6*7 # \\ < > 月', new='m'))
+r = vim(old='  printf "it\'s %d\\n", 6*7 # \\ < > 月', new='m')
+check('the nearest lines, instead of what is in the window', r.get('error', '').endswith(': nearest, line 2:\n2\t\tprintf "it\'s %d\\n", 6 * 7 # \\ < > 月') and 'text' not in r, r)
 check('old is empty, buffer is not', 'not' in vim(old='', new='x').get('error', ''), r)
 r = vim(old='6 * 7', new='6 * 8', ex='w')
 check('edit and write', r.get('changed') == 1 and r['line'] == 2 and not r['modified'] and open(work + '/a.awk').read() == src.replace('6 * 7', '6 * 8'), r)
@@ -243,6 +244,21 @@ check('  and then', 'running' not in r and r.get('status') == 0 and r['out'].sta
 vim(run='sleep 30', wait_ms=100)
 r = vim(stop=True)
 check('stop', 'running' not in r and r.get('status') != 0 and time.time() - t0 < 15, r)
+
+# ぴったりでない old: 字下げのちがい、... のあいだ
+code = 'def a():\n    if x:\n        one()\n        two()\n    return 1\n\ndef b():\n    return 2\n'
+put('fit.txt', code)
+r = vim(file='fit.txt', ex='w', edits=[{'old': 'if x:\n    one()\n', 'new': 'if y:\n    zero()\n    one()\n'}, {'old': 'return 2', 'new': 'return 3'},
+                                        {'old': 'def a():\n...\n    return 1\n', 'new': 'def c():\n...\n    return 4\n'}])
+check('old with another indentation, and with a gap', r.get('changed') == 3 and 'error' not in r and r.get('note') == 'indented by +4, as in the file; ... was lines 2-5 (4)'
+      and open(work + '/fit.txt').read() == 'def c():\n    if y:\n        zero()\n        one()\n        two()\n    return 4\n\ndef b():\n    return 3\n', r)
+r = vim(old='def c():\n...\n    return 4\n\n', new='', ex='w')
+check('  a whole function goes', r.get('note') == '... was lines 2-5 (4)' and open(work + '/fit.txt').read() == 'def b():\n    return 3\n', r)
+check('  and comes back with one u', vim(keys='u')['lines'] == 9, vim())
+r = vim(edits=[{'old': 'return 3', 'new': 'return 5'}, {'old': '    zero()\n...\n  nosuch()', 'new': ''}], ex='w')
+check('  one that does not fit: what was done, and where it might be', r.get('error', '').startswith('edit 2 of 2: old is not in fit.txt: nearest, line 3:\n') and r.get('changed') == 1 and r['modified'], r)
+check('only waiting, or what ex prints: no lines', 'text' not in vim(wait_ms=100) and 'text' not in vim(ex='echo 7') and vim(ex='echo 7', lines='2')['text'] == '2\t    if y:', vim(ex='echo 7', lines='2'))
+vim(ex='e!')
 
 # 名前をつけずに起きた vim (パッケージの plugin/aish.vim)。いくつもあるうちの、あとから起きたもの
 time.sleep(1.1)

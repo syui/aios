@@ -12,7 +12,7 @@
 // aish --mcp で Claude が使う。取り消すための写しはこのプログラムのメモリーにだけ持つ
 // (ディスクに書かないので、リポジトリやイメージに入ることはない。aish が終わると消える)
 use aish_plugin::Ty::*;
-use aish_plugin::{Arg, Spec, Tool, Value, arg, error, json, s};
+use aish_plugin::{Arg, Spec, Tool, Value, arg, error, fit::fit, json, s};
 use std::path::{Path, PathBuf};
 
 const READ: &[Arg] = &[
@@ -23,7 +23,7 @@ const READ: &[Arg] = &[
 ];
 /// edits の 1 つ
 const EDIT_ONE: &[Arg] = &[
-    arg("old", Str, "置きかえるもの (ファイルにぴったり 1 つあること)").req(),
+    arg("old", Str, "置きかえるもの (ファイルにぴったり 1 つあること。長ければ、頭と終わりの行だけ書いて、あいだは ... だけの行に)").req(),
     arg("new", Str, "かわりに入れるもの (空なら消す)").req(),
     arg("all", Bool, "いくつもあれば全部 (既定 false)"),
     arg("path", Str, "このファイルに (既定: 外の path)"),
@@ -37,7 +37,7 @@ const SUB: &[Arg] = &[
 ];
 const EDIT: &[Arg] = &[
     arg("path", Str, "書きかえるファイル (edits の中の path で、いくつものファイルを 1 回で)"),
-    arg("old", Str, "置きかえるもの (ファイルにぴったり 1 つあること)"),
+    arg("old", Str, "置きかえるもの (ファイルにぴったり 1 つあること。長ければ、頭と終わりの行だけ書いて、あいだは ... だけの行に)"),
     arg("new", Str, "かわりに入れるもの (空なら消す)"),
     arg("all", Bool, "いくつもあれば全部 (既定 false)"),
     arg("edits", Objs(EDIT_ONE), "いくつも置きかえるとき (old new のかわりに)。順にあて、どれかがしくじれば何も書かない。path でいくつものファイルをいっしょに (これもぜんぶか、なにもしないか)"),
@@ -127,7 +127,7 @@ fn main() {
         keys: &[],
         tools: &[
             Tool { name: "read", desc: "ファイルを行の番号つきで読む。{path, lines (全部の行数), text}。paths でいくつもまとめて ({files: [...]}、\"a.rs:10-40\" で行の範囲)。ディレクトリなら {dir: true, entries}", args: READ },
-            Tool { name: "edit", desc: "ファイルの old をぴったり new に置きかえる。old が見つからないか、いくつもある (all でない) ならしくじる。edits に path をつけるといくつものファイルを 1 回で ({files: [...]})。undo で戻せる (1 回でみな)", args: EDIT },
+            Tool { name: "edit", desc: "ファイルの old をぴったり new に置きかえる (字下げだけのちがいは、ファイルに合わせる: note)。old が見つからないか、いくつもある (all でない) ならしくじる。edits に path をつけるといくつものファイルを 1 回で ({files: [...]})。undo で戻せる (1 回でみな)", args: EDIT },
             Tool { name: "write", desc: "ファイルをまるごと書く (なければディレクトリごと作る)。undo で戻せる", args: WRITE },
             Tool { name: "grep", desc: "ファイルかディレクトリの下から行の番号つきで探す (ripgrep があればそれで)。{matches: [{path, line, text, ctx?}], count, truncated, engine}。見つけた行には番号 n (行の前の 1 2 3。- は ctx の前後の行) がつき、hit でそのまわりを読める", args: GREP },
             Tool { name: "sed", desc: "文字か正規表現で置きかえる (lines で行の範囲、count で数を確かめる)。{path, replaced, lines}。undo で戻せる", args: SED },
@@ -598,26 +598,31 @@ fn edit(pwd: &str, path: &Path, a: &Value, snaps: &mut Vec<Snap>) -> Value {
         }
     }
     let mut out = Vec::new();
-    for (p, (text, replaced, spans)) in done {
+    for (p, (text, replaced, spans, notes)) in done {
         if let r = write(p, text.as_bytes(), snaps)
             && r.get("error").is_some()
         {
             return r;
         }
         let (lines, shown) = around(&text, &spans);
-        out.push(json!({ "path": p.display().to_string(), "replaced": replaced, "lines": lines, "text": shown }));
+        let mut r = json!({ "path": p.display().to_string(), "replaced": replaced, "lines": lines, "text": shown });
+        if !notes.is_empty() {
+            r["note"] = json!(notes.join("; "));
+        }
+        out.push(r);
     }
     if out.len() == 1 { out.remove(0) } else { json!({ "files": out }) }
 }
 
-/// edits をあてた中身と、置きかえた数と、変えたところ (バイトの場所と長さ)
-type Edited = (String, usize, Vec<(usize, usize)>);
+/// edits をあてた中身と、置きかえた数と、変えたところ (バイトの場所と長さ) と、old がぴったりでなかったところ
+type Edited = (String, usize, Vec<(usize, usize)>, Vec<String>);
 
 /// 1 つのファイルに edits ([(edits の番号, edit)]) をあてる
 fn edit_text(path: &Path, list: &[(usize, &Value)], many: bool) -> Result<Edited, Value> {
     let mut text = std::fs::read_to_string(path).map_err(|e| error(format!("{}: {}", path.display(), e)))?;
     let mut replaced = 0;
     let mut spans: Vec<(usize, usize)> = vec![];
+    let mut notes = vec![];
     for &(i, e) in list {
         // いくつもあるときは、どれでしくじったか (edits の何番目か) を言う
         let at = if many { format!(" (edits[{}])", i) } else { String::new() };
@@ -627,27 +632,31 @@ fn edit_text(path: &Path, list: &[(usize, &Value)], many: bool) -> Result<Edited
         }
         let n = text.matches(old).count();
         let all = e["all"].as_bool().unwrap_or(false);
-        if n == 0 {
-            return Err(error(format!("{}: old not found{}", path.display(), at)));
-        }
-        if n > 1 && !all {
-            return Err(error(format!("{}: old found {} times (make it longer, or all: true){}", path.display(), n, at)));
-        }
+        // 置きかえるところ (バイト) と、入れるもの
+        let (at, new) = if n == 0 {
+            let f = fit(&text, old, new).map_err(|e| error(format!("{}: old not found{}{}{}", path.display(), at, if e.is_empty() { "" } else { ": " }, e)))?;
+            notes.push(f.note);
+            (vec![f.at], f.new)
+        } else if n > 1 && !all {
+            let lines: Vec<String> = text.match_indices(old).take(10).map(|(i, _)| (text[..i].matches('\n').count() + 1).to_string()).collect();
+            return Err(error(format!("{}: old found {} times, lines {} (make it longer, or all: true){}", path.display(), n, lines.join(", "), at)));
+        } else {
+            (text.match_indices(old).map(|(i, _)| i..i + old.len()).collect(), new.to_string())
+        };
         // うしろから置きかえ、変えたところ (バイトの場所と長さ) を覚えておく。前のものの場所はずらす
-        let idxs: Vec<usize> = if all { text.match_indices(old).map(|(i, _)| i).collect() } else { text.find(old).into_iter().collect() };
-        for &p in idxs.iter().rev() {
-            text.replace_range(p..p + old.len(), new);
-            let d = new.len() as isize - old.len() as isize;
+        replaced += at.len();
+        for p in at.into_iter().rev() {
+            let d = new.len() as isize - p.len() as isize;
             for sp in spans.iter_mut() {
-                if sp.0 > p {
+                if sp.0 > p.start {
                     sp.0 = (sp.0 as isize + d) as usize;
                 }
             }
-            spans.push((p, new.len()));
+            spans.push((p.start, new.len()));
+            text.replace_range(p, &new);
         }
-        replaced += idxs.len();
     }
-    Ok((text, replaced, spans))
+    Ok((text, replaced, spans, notes))
 }
 
 /// 変えたところ (spans) の行と、前後 2 行を read と同じ形で (40 行まで)。答えの lines は変えた行の番号

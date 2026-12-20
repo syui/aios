@@ -119,6 +119,13 @@ f = work + '/a.txt'
 open(f, 'w').write('one\ntwo\nthree\nfour\n')
 t = tool('edit', {'path': f, 'old': 'two', 'new': 'TWO'})
 check('edit shows lines', '2\tTWO' in t and '"lines":[2]' in t, t)
+# ぴったりでない old: 字下げのちがい、... のあいだ。1 つに決まらなければ、どこが似ているか
+g = work + '/g.rs'
+open(g, 'w').write('fn a() {\n    if x {\n        one();\n    }\n}\n\nfn b() {\n    one();\n}\n')
+t = tool('edit', {'path': g, 'edits': [{'old': 'if x {\n    one();\n}', 'new': 'if y {\n    two();\n}'}, {'old': 'fn b() {\n...\n}\n', 'new': 'fn c() {}\n'}]})
+check('edit: another indentation, and a gap', 'indented by +4, as in the file; ... was line 8' in t and open(g).read() == 'fn a() {\n    if y {\n        two();\n    }\n}\n\nfn c() {}\n', t)
+t = tool('edit', {'path': g, 'old': 'if yy {\n', 'new': 'x'})
+check('edit: the nearest lines', 'old not found: nearest, line 2:\\n2\\t    if y {' in t, t)
 t = tool('sed', {'path': f, 'pattern': 'four', 'replace': 'FOUR', 'count': 1})
 check('sed shows lines', '4\tFOUR' in t, t)
 # read の paths: ファイルごとに path と残り (lines や error) の 1 行、そのあと中身 (JSON の文字列の \n \t にしない)
