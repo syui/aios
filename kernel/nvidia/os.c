@@ -1397,6 +1397,34 @@ const char *aios_nv_probe(NvU64 dev, NvU32 *where)
     return NULL;
 }
 
+// 始めた GPU をみな止める (Linux の nv_pci_remove_helper と nv_stop_device と nv_shutdown_adapter の順に)
+aios_u32 aios_nv_shutdown(void)
+{
+    aios_u32 n = 0;
+    for (int i = 0; i < GPUS && gpus[i]; i++) {
+        struct gpu *g = gpus[i];
+        nv_state_t *nv = &g->nv;
+        if (!(nv->flags & NV_FLAG_INITIALIZED))
+            continue;
+        rm_notify_gpu_removal(NULL, nv);
+        rm_check_for_gpu_surprise_removal(NULL, nv);
+        rm_ref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_FINE);
+        rm_disable_adapter(NULL, nv);
+        // 割り込みのあとの仕事が終わってから、割り込みを外す
+        aios_nv_flush(AIOS_NV_Q_IRQ);
+        aios_nv_flush(AIOS_NV_Q_FAULT);
+        nv->queue = NULL;
+        aios_nv_flush(AIOS_NV_Q_GPU);
+        aios_nv_irq_free(g->dev, nv->interrupt_line);
+        rm_shutdown_adapter(NULL, nv);
+        nv->flags &= ~NV_FLAG_INITIALIZED;
+        rm_unref_dynamic_power(NULL, nv, NV_DYNAMIC_PM_COARSE);
+        aios_nv_pci_clear_master(g->dev);
+        n++;
+    }
+    return n;
+}
+
 // Linux の nv-procfs.c と同じ形
 aios_u32 aios_nv_proc(NvU32 what, NvU32 minor, char *p, NvU32 n)
 {

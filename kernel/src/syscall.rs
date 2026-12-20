@@ -3073,6 +3073,14 @@ pub fn at_reboot(f: fn(bool)) {
     assert!(AT_REBOOT.iter().any(put), "syscall: too many reboot hooks");
 }
 
+/// 同じく、書き出しの前に呼ぶもの (止めるのに長く眠るもの: GPU)。1 つだけ
+static BEFORE_REBOOT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg_attr(not(aios_nvidia), allow(dead_code))]
+pub fn before_reboot(f: fn()) {
+    BEFORE_REBOOT.store(f as usize, Ordering::Release);
+}
+
 /// 電源を切る / 再起動する (PSCI)
 fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     if !proc::current().cred.capable(cred::CAP_SYS_BOOT) {
@@ -3091,6 +3099,12 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
         CMD_RESTART => false,
         _ => return Err(crate::why::inval()),
     };
+    let f = BEFORE_REBOOT.load(Ordering::Acquire);
+    if f != 0 {
+        // SAFETY: before_reboot が fn() だけを置く
+        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(f) };
+        f();
+    }
     // 眠って書くあいだは、ほかの CPU が動く (終わりかけのプロセスが、閉じたファイルや消したが使っていたもの (orphan) を
     // 片づける)。その変わったものも書くように、さいごにもう一度、大きなロックを持ったまま (そのあいだはほかは動かない)。
     // 変わったものがなければすぐ終わる

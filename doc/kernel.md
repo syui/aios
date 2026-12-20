@@ -103,11 +103,21 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
 
 - 入れるのは頼んだときだけ: `kernel/nvidia/build.sh` のあと、`AIOS_NVIDIA=$PWD/build/nvidia/nvidia.o` をつけて `bin/kernel-x86.sh`
   (cfg の `aios_nvidia`)。つけなければ、カーネルは何も変わらない
-- GPU があれば、起動のときに `nvidia` のスレッドが始める (2 から 3 秒。ほとんどは GSP の起動)。だれも開いていなくても止めない。
+- GPU があれば、起動のときに `nvidia` のスレッドが始める (2 から 3 秒。ほとんどは GSP の起動)。だれも開いていなくても、電源を切るか
+  起こしなおすまで止めない。
   起こしはじめる前に `/sys/bus/pci/drivers/nvidia` に GPU のリンクを置き、起きなければ外す (Linux の really_probe と同じ)。
   起動のときの aiwm は、このリンクがあって `/dev/dri/card0` がまだなら待つ (aiwm.service の `ConditionPathExistsGlob` も)
   `aios.nvidia=off` なら触らない。ファームウェアは、ルートの `/lib/firmware/nvidia/620.85.02/` の `gsp_*.bin` と `ucodes_*.bin`
   (RM と同じ版のもの。このリポジトリにはない)
+- **起こすあいだと止めるあいだ、カーネルの字は画面のメモリにさわらない** (`os_disable_console_access`。Linux は console_lock、
+  aikernel は fbcon.rs の `hold`: 字は覚えておいて、終わったら描く)。起動のときの画面は BAR1 にあり、GSP が BAR1 を用意する途中にそこを
+  通して書くと、BAR1 がこわれたままになる。しるしは `GPPut < WATCHDOG_GPFIFO_ENTRIES`、`Failed to initialize DMA`、`RC watchdog: GPU is
+  probably locked` で、nvidia-smi は動くのに、描くものは何も動かない。字が重ならなければ起きないので、ときどきだけに見える (起こすあいだ
+  字を書きつづけると、`hold` なしでは 2 回中 2 回、ありでは 4 回中 0 回)
+- 電源を切る前と起こしなおす前に、GPU を止める (nvidia.rs の `stop`。Linux の nv_pci_shutdown の順: 画面の装置を返し、RM に止めさせ、
+  割り込みと bus master を切る。0.2 から 0.8 秒、10 秒で止まらなければあきらめる)。止められるのは、だれも開いていないときだけなので、
+  init は先にプロセスをみな終わらせる (systemd-shutdown と同じ: SIGTERM、端末のあるものには SIGHUP も、5 秒で SIGKILL)。
+  ほかから reboot(2) を呼んだときは、3 秒待ってもだれかが開いていれば、止めずに進む
 - RM と NVKMS は大きなロックを放して走る (`smp::unlocked`)。眠るとき、起こすとき、ユーザーのメモリにさわるときだけ、つなぎが持つ。
   RM のスピンロックの中で起こすのは、放してから (大きなロックを待つ CPU と待ちあわないように)
 - 割り込みは、カーネルのほかのところと同じに止めたまま走る。RM は長く走るので、大きなロックもスピンロックも持たないところ
@@ -150,7 +160,8 @@ Vulkan が Linux と同じに動き、GPU につないだモニタに aiwm と G
 - まだないものを RM が呼ぶと、名前を 1 度だけログに出して
   しくじる (`ABSENT`)
 - 起動の引数 `aios.nvidia=test` は、GPU なしで、4 つのスレッドでロックを、それから写し、列とタイマ、ファイルをたしかめ、RM と NVKMS を
-  始めて終え、のこったメモリとスタックの深さを出す。QEMU の `-device edu` があれば、割り込みと DMA も。
+  始めて終え、のこったメモリとスタックの深さを出す。QEMU の `-device edu` があれば、割り込みと DMA (切ったあとに来ないことも)、
+  ファームウェアの画面があれば (uefi)、`hold` のあいだ画面のメモリが変わらないことも。
   `nvidia.NVreg_RmMsg=:` で RM のログがみな出る (NVreg_ の名前は Linux の nvidia.ko と同じ)
 - たしかめ: AIOS_NVIDIA をつけて test/x86-boot.py と test/x86-vm.py (mmap とページを見せるところは test/nvidia-map.c が、
   `aios.nvidia=test` の置く `/dev/nvidia-test` と edu の BAR で)。GPU は、IOMMU のある機械で test/nvidia-gpu.sh (GPU を VM に渡して

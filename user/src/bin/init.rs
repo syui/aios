@@ -404,12 +404,9 @@ impl Init {
         reply_to(reply, &out, code);
     }
 
-    fn shutdown(&mut self, reboot: bool) -> ! {
+    fn shutdown(&self, reboot: bool) -> ! {
         println!("aios: stopping services");
-        let names: Vec<String> = self.svcs.iter().filter(|(_, s)| s.pid.is_some()).map(|(n, _)| n.clone()).collect();
-        for n in names {
-            let _ = self.stop(&n);
-        }
+        end_all();
         unsafe {
             libc::sync();
             libc::reboot(if reboot { libc::RB_AUTOBOOT } else { libc::RB_POWER_OFF });
@@ -418,6 +415,40 @@ impl Init {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+}
+
+/// プロセスをみな終わらせる (systemd-shutdown の broadcast_signal と同じに): SIGTERM と、端末のあるものには SIGHUP も (シェルは
+/// SIGTERM では終わらない)。待っても終わらないものは SIGKILL で。ファイルを書き終えて閉じ、装置 (GPU) も放してから電源を切れる
+fn end_all() {
+    const WAIT: Duration = Duration::from_secs(5);
+    for sig in [libc::SIGTERM, libc::SIGKILL] {
+        unsafe { libc::kill(-1, sig) };
+        if sig == libc::SIGTERM {
+            for pid in with_tty() {
+                unsafe { libc::kill(pid, libc::SIGHUP) };
+            }
+        }
+        // 親をなくしたものは init の子になるので、子がいなくなれば (ECHILD)、もうだれもいない
+        let end = Instant::now() + WAIT;
+        while Instant::now() < end {
+            match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+                0 => std::thread::sleep(Duration::from_millis(10)),
+                p if p < 0 => return,
+                _ => {}
+            }
+        }
+    }
+    println!("aios: some processes do not end");
+}
+
+/// 端末のあるプロセス (/proc/PID/stat の 7 番目 tty_nr が 0 でないもの)。init は入れない
+fn with_tty() -> Vec<i32> {
+    let tty = |pid: &i32| {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).unwrap_or_default();
+        stat.rsplit_once(')').and_then(|(_, s)| s.split_whitespace().nth(4)).is_some_and(|t| t != "0")
+    };
+    let pids = fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
+    pids.filter(|&p| p != 1).filter(tty).collect()
 }
 
 fn res(r: Result<(), String>) -> (String, i32) {

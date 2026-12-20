@@ -96,7 +96,9 @@ void aios_nv_pci_write(aios_u64 dev, aios_u32 off, aios_u32 size, aios_u32 v);
 struct aios_pci { aios_u32 vendor, device, subvendor, subdevice, class, bus, slot, func; aios_u64 bar[6], size[6]; };
 void aios_nv_pci_info(aios_u64 dev, struct aios_pci *p); // bar と size はメモリのものだけ (ほかは 0)
 void aios_nv_pci_enable(aios_u64 dev);
+void aios_nv_pci_clear_master(aios_u64 dev);
 aios_u32 aios_nv_irq(aios_u64 dev, void (*f)(void *), void *data); // MSI が来たら f(data)。番号 (0 はない)
+void aios_nv_irq_free(aios_u64 dev, aios_u32 irq); // 戻ったら、f はもう動いていない
 
 // いまのプロセスのメモリとの写し (できれば 1)
 int aios_nv_copy_in(void *d, aios_u64 s, aios_u64 n);
@@ -127,6 +129,7 @@ const char *aios_nv_version(void);
 const char *aios_nv_start(void);
 void aios_nv_stop(void);
 const char *aios_nv_probe(aios_u64 dev, aios_u32 *minor); // start のあとで、GPU を 1 つ始める
+aios_u32 aios_nv_shutdown(void); // 始めた GPU をみな止める (使う人はもういない)。止めた数
 // /proc/driver/nvidia の中身を p に (長さを返す): params と version と、gpus/*/information
 enum { AIOS_NV_PARAMS, AIOS_NV_VERSION, AIOS_NV_GPU };
 aios_u32 aios_nv_proc(aios_u32 what, aios_u32 minor, char *p, aios_u32 n);
@@ -181,6 +184,7 @@ enum { AIOS_DRM_FLIP, AIOS_DRM_DISPLAY };
 void aios_nv_drm_event(void *data, aios_u32 what, aios_u32 v); // aikernel のもの: crtc v が映しかわった、出口 v が変わった
 void *aios_nv_drm_start(aios_u32 bdf, void *data, struct aios_drm_caps *c);
 int aios_nv_drm_listen(void *d);
+void aios_nv_drm_stop(void *d);
 int aios_nv_drm_own(void *d, int on);
 int aios_nv_drm_crc(void *d, aios_u32 head, aios_u32 *v); // 3 組の (値, あるか)
 aios_u32 aios_nv_drm_format(aios_u32 i);

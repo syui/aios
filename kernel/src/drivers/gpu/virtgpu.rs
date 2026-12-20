@@ -312,8 +312,8 @@ impl crate::drm::Driver for Virtio {
             id_free(&mut d.res, res);
         }
     }
-    fn open(&self) -> Box<dyn Any> {
-        Box::new(Ctx { id: id_alloc(&mut DEV.get().ctx, 1), made: Cell::new(false) })
+    fn open(&self) -> Option<Box<dyn Any>> {
+        Some(Box::new(Ctx { id: id_alloc(&mut DEV.get().ctx, 1), made: Cell::new(false) }))
     }
     fn close(&self, f: &DrmFile) {
         let c = f.data::<Ctx>();

@@ -751,6 +751,24 @@ pub fn msi(i: usize) -> Option<u32> {
     Some(first)
 }
 
+/// 装置 i の MSI と MSI-X を止める (Linux の pci_disable_msi。INTx は止めたまま)
+#[cfg(aios_nvidia)]
+pub fn msi_off(i: usize) {
+    let d = &devs()[i];
+    for (id, on) in [(CAP_MSI, MSI_ENABLE), (CAP_MSIX, MSIX_ENABLE)] {
+        if let Some(cap) = find_cap(d.cfg, d.hdr, id) {
+            wr16(d.cfg, cap + 2, rd16(d.cfg, cap + 2) & !on);
+        }
+    }
+}
+
+/// 装置 i が自分からメモリを読み書きできないようにする (Linux の pci_clear_master)
+#[cfg(aios_nvidia)]
+pub fn clear_master(i: usize) {
+    let d = &devs()[i];
+    wr16(d.cfg, 4, rd16(d.cfg, 4) & !(1 << 2));
+}
+
 /// 装置 i の MSI か MSI-X の割り込み (はじめの INTID、数、MSI-X なら true: /sys の msi_irqs)
 pub fn msi_irqs(i: usize) -> Option<(u32, u32, bool)> {
     let v = MSIX.get(i)?.load(core::sync::atomic::Ordering::Relaxed);

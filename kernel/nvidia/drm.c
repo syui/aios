@@ -122,6 +122,13 @@ int aios_nv_drm_listen(void *d)
     return kapi.declareEventInterest(d, 1 << NVKMS_EVENT_TYPE_DPY_CHANGED | 1 << NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED | 1 << NVKMS_EVENT_TYPE_FLIP_OCCURRED);
 }
 
+// 装置を返す (nv_drm_dev_unload)。返すと、NVKMS は起動のときの画面を映しなおして、GPU を放す
+void aios_nv_drm_stop(void *d)
+{
+    kapi.declareEventInterest(d, 0);
+    kapi.freeDevice(d);
+}
+
 int aios_nv_drm_own(void *d, int on)
 {
     if (on)

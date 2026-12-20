@@ -176,8 +176,8 @@ impl crate::drm::Driver for Simple {
             }
         }
     }
-    fn open(&self) -> Box<dyn Any> {
-        Box::new(())
+    fn open(&self) -> Option<Box<dyn Any>> {
+        Some(Box::new(()))
     }
     /// 0 で埋めた RAM のページ (drm_gem_shmem_dumb_create)
     fn dumb(&self, f: &DrmFile, w: u32, h: u32, bpp: u32) -> Result<(Rc<Gem>, u32), i64> {

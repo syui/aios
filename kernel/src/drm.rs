@@ -70,8 +70,8 @@ pub trait Driver {
     fn ioctl(&self, f: &DrmFile, nr: u32, a: &mut [u8]) -> Result<(), i64>;
     /// どの ioctl の前にも (落ちたものを片づける)
     fn idle(&self) {}
-    /// ファイルを開いた (答えは DrmFile の data)。閉じたときは、ハンドルをみな外したあとに close
-    fn open(&self) -> Box<dyn Any>;
+    /// ファイルを開いた (答えは DrmFile の data。None なら、もう開けない: ENXIO)。閉じたときは、ハンドルをみな外したあとに close
+    fn open(&self) -> Option<Box<dyn Any>>;
     fn close(&self, _f: &DrmFile) {}
     /// ハンドルをつけた、外した
     fn attach(&self, _f: &DrmFile, _g: &Gem) {}
@@ -142,6 +142,14 @@ struct DevSt {
 
 static DEVS: Bkl<Vec<&'static Device>> = Bkl::new(Vec::new());
 
+#[cfg(aios_nvidia)]
+impl Device {
+    /// 開いているファイルの数
+    pub fn opens(&self) -> u32 {
+        self.st.get().open
+    }
+}
+
 pub fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
@@ -196,7 +204,7 @@ pub fn add(drv: Box<dyn Driver>, kms: impl FnOnce(&'static Device) -> crate::kms
     if index == 0 {
         file::register_chrdev(MAJOR, |mi, _| {
             let dev = *DEVS.get().get((mi % RENDER) as usize).filter(|d| mi < RENDER || mi < 2 * RENDER && d.drv.render())?;
-            Some(Ok(Kind::Ops(Rc::new(DrmFile::new(dev, mi >= RENDER)))))
+            Some(Ok(Kind::Ops(Rc::new(DrmFile::new(dev, mi >= RENDER)?))))
         });
     }
     dev
@@ -306,8 +314,8 @@ struct State {
 }
 
 impl DrmFile {
-    fn new(dev: &'static Device, render: bool) -> DrmFile {
-        let data = dev.drv.open();
+    fn new(dev: &'static Device, render: bool) -> Option<DrmFile> {
+        let data = dev.drv.open()?;
         let d = dev.st.get();
         let id = d.next_id;
         d.next_id += 1;
@@ -320,7 +328,7 @@ impl DrmFile {
         }
         let authed = was_master || crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN);
         let st = State { was_master, authed, ..State::default() };
-        DrmFile { dev, render, id, tgid: crate::proc::current().tgid, st: Bkl::new(st), events: Events::new(), syncobjs: Bkl::new(BTreeMap::new()), data }
+        Some(DrmFile { dev, render, id, tgid: crate::proc::current().tgid, st: Bkl::new(st), events: Events::new(), syncobjs: Bkl::new(BTreeMap::new()), data })
     }
 
     pub fn id(&self) -> u32 {

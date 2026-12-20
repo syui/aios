@@ -150,6 +150,7 @@ type Job = extern "C" fn(*mut c_void);
 unsafe extern "C" {
     fn aios_nv_drm_start(bdf: u32, data: *const c_void, c: *mut GpuCaps) -> *mut c_void;
     fn aios_nv_drm_listen(d: *mut c_void) -> c_int;
+    fn aios_nv_drm_stop(d: *mut c_void);
     fn aios_nv_drm_own(d: *mut c_void, on: c_int) -> c_int;
     fn aios_nv_drm_crc(d: *mut c_void, head: u32, v: *mut [u32; 6]) -> c_int;
     fn aios_nv_drm_format(i: u32) -> u32;
@@ -215,9 +216,14 @@ struct Nv {
     opens: Cell<u64>,
     /// モニターを見なおす仕事が、もう列にある
     seen: AtomicBool,
+    /// GPU を止めるところ: もう開けないし、できごとも見ない
+    gone: Cell<bool>,
 }
 
 struct Driver(&'static Nv);
+
+/// 動いている画面の装置
+static ALL: Bkl<Vec<&'static Nv>> = Bkl::new(Vec::new());
 
 const COLOR_ENCODING: u32 = 40;
 const COLOR_RANGE: u32 = 41;
@@ -262,12 +268,14 @@ pub fn start(i: usize, p: &crate::pci::Dev) {
         sem: Cell::new(0),
         opens: Cell::new(0),
         seen: AtomicBool::new(false),
+        gone: Cell::new(false),
     }));
     let dev = locked(|| {
         crate::fbcon::off("nvidia-drm");
         let dev = crate::drm::add(Box::new(Driver(nv)), |dev| nv.modeset_init(dev, &shown));
         nv.dev.set(Some(dev));
         home.set(Some(nv));
+        ALL.get().push(nv);
         dev
     });
     if unsafe { aios_nv_drm_listen(d) } == 0 {
@@ -277,12 +285,31 @@ pub fn start(i: usize, p: &crate::pci::Dev) {
     println!("drm: /dev/dri/card{} and renderD{} (nvidia-drm: {} heads, {} connectors)", dev.index, 128 + dev.index, nv.caps.heads, shown.len());
 }
 
+/// 電源を切る前と起こしなおす前に: これからはだれも開けなくして、開いているファイルの数を返す
+pub fn shut() -> u32 {
+    locked(|| {
+        let opens = |nv: &&'static Nv| {
+            nv.gone.set(true);
+            nv.dev.get().map_or(0, |dev| dev.opens())
+        };
+        ALL.get().iter().map(opens).sum()
+    })
+}
+
+/// 画面の装置を返す (nv_drm_dev_unload)。shut が 0 で、列の仕事もみな終わってから、大きなロックなしで
+pub fn stop() {
+    for nv in locked(|| core::mem::take(ALL.get())) {
+        // SAFETY: start の d で、使う人はもういない
+        unsafe { aios_nv_drm_stop(nv.d) };
+    }
+}
+
 /// NVKMS の知らせ (KMS の列のスレッドから、大きなロックなしで。ここから KAPI は呼べない)
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_drm_event(home: *const Cell<Option<&'static Nv>>, what: u32, v: u32) {
     locked(|| {
         // SAFETY: start の home で、ずっとある
-        let Some((nv, dev)) = unsafe { &*home }.get().and_then(|nv| Some((nv, nv.dev.get()?))) else { return };
+        let Some((nv, dev)) = unsafe { &*home }.get().filter(|nv| !nv.gone.get()).and_then(|nv| Some((nv, nv.dev.get()?))) else { return };
         if what == 0 {
             dev.kms.flip_done(v as usize);
         } else if !nv.seen.swap(true, AcqRel) {
@@ -1075,10 +1102,13 @@ impl crate::drm::Driver for Driver {
     }
 
     /// 片づけをみな終えてから (すぐ前に終わったプロセスの GPU のメモリが、もう空いているように)
-    fn open(&self) -> Box<dyn Any> {
+    fn open(&self) -> Option<Box<dyn Any>> {
         unlocked(|| aios_nv_flush(Q_DRM));
+        if self.0.gone.get() {
+            return None;
+        }
         self.0.opens.set(self.0.opens.get() + 1);
-        Box::new(self.0.opens.get())
+        Some(Box::new(self.0.opens.get()))
     }
 
     fn dumb(&self, f: &DrmFile, w: u32, h: u32, bpp: u32) -> Result<(Rc<Gem>, u32), i64> {

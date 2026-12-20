@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn aios_nv_start() -> *const c_char;
     fn aios_nv_stop();
     fn aios_nv_probe(dev: u64, minor: *mut u32) -> *const c_char;
+    fn aios_nv_shutdown() -> u32;
     fn aios_nv_open(minor: u32, owner: *const c_void) -> *mut c_void;
     fn aios_nv_close(f: *mut c_void);
     fn aios_nv_ioctl(f: *mut c_void, cmd: u32, arg: u64) -> i64;
@@ -416,6 +417,14 @@ extern "C" fn aios_nv_irq(dev: u64, f: Job, data: *mut c_void) -> u32 {
     })
 }
 
+/// 外す (Linux の free_irq と pci_disable_msi)。戻ったら、f はもう動いていない
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_irq_free(dev: u64, irq: u32) {
+    ISRS.lock().retain(|e| e.0 != irq);
+    crate::pci::msi_off(dev as usize - 1);
+    each_cpu(|| {});
+}
+
 fn isr(irq: u32) {
     let Some((_, f, data)) = ISRS.lock().iter().find(|e| e.0 == irq).copied() else { return };
     ISR[id()].store(true, Relaxed);
@@ -616,6 +625,11 @@ extern "C" fn aios_nv_file(path: *const c_char, p: &mut *const u8, len: &mut u32
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_screen_hold(on: c_int) {
+    crate::fbcon::hold(on != 0);
+}
+
 /// ファームウェアの画面 (fbcon.rs が字を出しているもの): 物理の番地 (0 ならない) と、幅、高さ、1 行のバイト
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_screen(base: &mut u64, whp: &mut [u32; 3]) {
@@ -625,11 +639,6 @@ extern "C" fn aios_nv_screen(base: &mut u64, whp: &mut [u32; 3]) {
 
 fn read_file(path: &str) -> Result<(Blob, usize), i64> {
     let (_, ino) = crate::vfs::lookup("", path, true)?;
-#[unsafe(no_mangle)]
-extern "C" fn aios_nv_screen_hold(on: c_int) {
-    crate::fbcon::hold(on != 0);
-}
-
     let len = ino.meta().size as usize;
     let mut b = Blob { va: 0, pages: Vec::with_capacity(len.div_ceil(PGSIZE)) };
     let mut at = 0;
@@ -723,9 +732,19 @@ struct Closing {
 /// 写しを外させない (clientValidate)。Linux ではふつう、閉じた人がそのまま片づける
 static CLOSER: AtomicU32 = AtomicU32::new(0);
 static CLOSING: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
+/// 開いているもの (片づけの終わっていないものも) の数
+static OPENS: AtomicU32 = AtomicU32::new(0);
+/// GPU を止めるところ: もう開けない
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// Linux の register_chrdev の open
 fn open(minor: u32, _flags: u32) -> Option<Result<Kind, i64>> {
+    // 数えてから見る (stop_thread は、決めてから数を見る)
+    OPENS.fetch_add(1, SeqCst);
+    if STOPPING.load(SeqCst) {
+        OPENS.fetch_sub(1, SeqCst);
+        return None;
+    }
     // 閉じたものの片づけ (close_job) がみな終わってから: すぐ前に終わったプロセスの GPU のメモリが、もう空いているように
     let close = Some(Box::new(Closing { h: core::ptr::null_mut(), kms: minor == KMS, who: (aios_nv_pid(), aios_nv_euid()) }));
     let f = Rc::new(NvFile { minor, h: core::cell::Cell::new(core::ptr::null_mut()), close });
@@ -733,7 +752,11 @@ fn open(minor: u32, _flags: u32) -> Option<Result<Kind, i64>> {
         aios_nv_flush(QUEUE_CLOSE);
         unsafe { if minor == KMS { aios_nv_kms_open() } else { aios_nv_open(minor, Rc::as_ptr(&f) as *const c_void) } }
     }));
-    (!f.h.get().is_null()).then(|| Ok(Kind::Ops(f as Rc<dyn FileOps>)))
+    if f.h.get().is_null() {
+        OPENS.fetch_sub(1, SeqCst);
+        return None;
+    }
+    Some(Ok(Kind::Ops(f as Rc<dyn FileOps>)))
 }
 
 extern "C" fn close_job(c: *mut c_void) {
@@ -745,6 +768,7 @@ extern "C" fn close_job(c: *mut c_void) {
     // SAFETY: aios_nv_open か aios_nv_kms_open の答えで、だれももう持っていない
     unsafe { if c.kms { aios_nv_kms_close(c.h) } else { aios_nv_close(c.h) } };
     CLOSER.store(0, Relaxed);
+    OPENS.fetch_sub(1, SeqCst);
 }
 
 impl Drop for NvFile {
@@ -1144,6 +1168,11 @@ extern "C" fn aios_nv_pci_enable(dev: u64) {
     crate::pci::devs()[i].always_snoop();
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_pci_clear_master(dev: u64) {
+    crate::pci::clear_master(dev as usize - 1);
+}
+
 // ---- 起動 ----
 
 /// NVIDIA の画面の装置 (PCI の class 03)
@@ -1235,12 +1264,69 @@ extern "C" fn start_thread() -> ! {
                 let texts = [0, 1, 2].map(|what| proc_text(what, minor));
                 locked(|| add_nodes(minor, d, texts));
                 crate::nvdrm::start(i, d);
+                crate::syscall::before_reboot(stop);
                 println!("nvidia: {} {:04x}:{:04x} is running, RM {} ({} ms)", d.name(), d.vendor, d.device, text(unsafe { aios_nv_version() }), ms);
             } else {
                 crate::pci::unbind(i);
                 println!("nvidia: {} {:04x}:{:04x} does not start: {} ({} ms)", d.name(), d.vendor, d.device, bad, ms);
             }
         }
+    });
+    park()
+}
+
+// ---- 止める ----
+
+static STOPPED: Done = Done { done: AtomicU32::new(0), waiters: AtomicU32::new(0) };
+/// 使っていた人の片づけを待つのは、ここまで
+const IN_USE_NS: u64 = 3_000_000_000;
+/// 止まるのを待つのは、ここまで (止まらない GPU のために、電源を切れないことのないように)
+const STOP_NS: u64 = 10_000_000_000;
+
+/// 電源を切る前と起こしなおす前に (syscall.rs の before_reboot: 大きなロックを持って。長く眠る)
+fn stop() {
+    if STOPPING.swap(true, SeqCst) || crate::proc::kthread(b"nvidia-stop", stop_thread).is_none() {
+        return;
+    }
+    let end = crate::timer::uptime_ns() + STOP_NS;
+    STOPPED.waiters.fetch_add(1, SeqCst);
+    while STOPPED.done.load(SeqCst) == 0 && crate::timer::uptime_ns() < end {
+        crate::proc::sleep_nointr_until_ns(chan(), end);
+    }
+    STOPPED.waiters.fetch_sub(1, SeqCst);
+    if STOPPED.done.load(SeqCst) == 0 {
+        println!("nvidia: the GPU does not stop");
+    }
+}
+
+/// 列の仕事がみな終わるまで (仕事は、ほかの列にも仕事を入れる)
+fn drain() {
+    while QUEUE.iter().any(|q| q.added.load(SeqCst) != q.done.load(SeqCst)) {
+        (0..QUEUES as u32).for_each(|q| aios_nv_flush(q));
+    }
+}
+
+/// Linux の nv_pci_shutdown の順に: 使っている人がいなければ、画面の装置 (nvidia-drm) を返して、GPU を止める。いれば止めない
+extern "C" fn stop_thread() -> ! {
+    unlocked(|| {
+        let t0 = crate::timer::uptime_ns();
+        let ms = || (crate::timer::uptime_ns() - t0) / 1_000_000;
+        let opens = || crate::nvdrm::shut() + OPENS.load(SeqCst);
+        while opens() != 0 && crate::timer::uptime_ns() - t0 < IN_USE_NS {
+            aios_nv_sleep_us(2000);
+        }
+        let n = opens();
+        if n == 0 {
+            drain();
+            crate::nvdrm::stop();
+            drain();
+            // SAFETY: 使う人はもういない
+            let gpus = unsafe { aios_nv_shutdown() };
+            println!("nvidia: {} GPU stopped ({} ms)", gpus, ms());
+        } else {
+            println!("nvidia: {} files are still open: the GPU is left running", n);
+        }
+        aios_nv_complete(&STOPPED);
     });
     park()
 }
@@ -1464,7 +1550,8 @@ fn test_edu() -> Option<bool> {
     // 書いた値を裏返して返すレジスタ
     crate::mmio::w32(r + 4, 0x1234_5678);
     let mut ok = crate::mmio::r32(r + 4) == !0x1234_5678;
-    ok &= aios_nv_irq(dev, on_irq, core::ptr::null_mut()) != 0;
+    let irq = aios_nv_irq(dev, on_irq, core::ptr::null_mut());
+    ok &= irq != 0;
     COUNT.store(0, SeqCst);
     for i in 1..=20 {
         crate::mmio::w32(r + 0x60, 1);
@@ -1492,7 +1579,7 @@ fn test_edu() -> Option<bool> {
     if q < 1 << 28 {
         let b = unsafe { core::slice::from_raw_parts_mut(aios_nv_ram(q) as *mut u32, 1024) };
         (0..512).for_each(|i| b[i] = i as u32 * 0x0101_0101 + 7);
-        for (src, dst, cmd) in [(q, 0x40000, 1), (0x40000, q + 2048, 3)] {
+        let dma = |src: u64, dst: u64, cmd: u64| {
             crate::mmio::w64(r + 0x80, src);
             crate::mmio::w64(r + 0x88, dst);
             crate::mmio::w64(r + 0x90, 2048);
@@ -1500,8 +1587,21 @@ fn test_edu() -> Option<bool> {
             while crate::mmio::r32(r + 0x98) & 1 != 0 {
                 aios_nv_spin_us(10);
             }
-        }
-        ok &= (0..512).all(|i| unsafe { (b.as_ptr().add(512 + i)).read_volatile() } == i as u32 * 0x0101_0101 + 7);
+        };
+        let back = |i: usize| unsafe { (aios_nv_ram(q) as *const u32).add(512 + i).read_volatile() };
+        dma(q, 0x40000, 1);
+        dma(0x40000, q + 2048, 3);
+        ok &= (0..512).all(|i| back(i) == i as u32 * 0x0101_0101 + 7);
+        // 止めたあと (Linux の free_irq と pci_clear_master): 割り込みは来ないし、RAM も書けない
+        aios_nv_irq_free(dev, irq);
+        crate::mmio::w32(r + 0x60, 1);
+        aios_nv_sleep_us(5000);
+        ok &= SEEN.load(SeqCst) == 20;
+        (0..512).for_each(|i| b[512 + i] = 0);
+        aios_nv_pci_clear_master(dev);
+        dma(0x40000, q + 2048, 3);
+        ok &= (0..512).all(|i| back(i) == 0);
+        aios_nv_pci_enable(dev);
     } else {
         ok = false;
     }
