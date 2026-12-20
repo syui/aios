@@ -2,9 +2,11 @@
 #   コンパイラは ai/lang の rattle/bootstrap.sh で作ったもの (段 4 と 5 が同じになったもの。はじめからだと 4〜6 時間) を
 #   AILANG で渡す。横の notices/ は rattle/bootstrap/notices.sh が作る。ここでは _ailang と同じものかを見て、入れるだけ
 #   動く CPU (AVX2 のあるもの) は ../build.sh
+# epoch=1: はじめ 0.1.0 で出していたものを、ほかの ai のものにそろえて 0.0.1 にしたので
 pkgname=ailang
-pkgver=0.1.0
-pkgrel=2
+epoch=1
+pkgver=0.0.1
+pkgrel=1
 pkgdesc='The compiler of ailang, a Rust-like language with proofs (needs AVX2)'
 arch=('x86_64')
 url='https://git.syui.ai/ai/lang'
