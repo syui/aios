@@ -27,8 +27,12 @@ fn program(cpu: usize) {
 }
 
 fn rearm() {
+    rearm_from(counter());
+}
+
+fn rearm_from(now: u64) {
     let cpu = crate::smp::id();
-    NEXT_TICK[cpu].store(counter() + freq() / HZ, Ordering::Relaxed);
+    NEXT_TICK[cpu].store(now + freq() / HZ, Ordering::Relaxed);
     program(cpu);
 }
 
@@ -86,7 +90,7 @@ pub fn uptime_ns() -> u64 {
 // 細かい時計でつけた時刻 (utimensat の NOW、tmpfs) は床 (FLOOR) に覚え、粗い時刻はそれより前にならない (Linux の
 // multigrain の floor と同じ: ちがうファイル、ちがう道でつけた時刻が逆になってはいけない)
 
-/// いちばん新しい tick の時刻 (起動からの ns。どの CPU の tick でも、大きいほうに)
+/// いちばん新しい tick か、CPU が眠りから起きた時刻 (起動からの ns。どの CPU のものでも、大きいほうに)
 static COARSE: AtomicU64 = AtomicU64::new(0);
 /// 細かい時計で inode につけた、いちばん新しい時刻 (UNIX ns)
 static FLOOR: AtomicU64 = AtomicU64::new(0);
@@ -313,7 +317,12 @@ pub fn idle(on: bool) {
             timer_off();
         }
     } else {
-        rearm();
+        // 粗い時計も、起きたところで (Linux の tick_irq_enter と tick_nohz_update_jiffies: 眠っていた CPU は、どれでも
+        // 進める)。眠っては少しだけ動く CPU には tick が来ないので、cpu0 が割り込みを止めたまま長くいると (端末に字を
+        // 出すなど)、動いているのに時計が止まり、30 ms ずつあけて書いたファイルの mtime が同じになった
+        let now = counter();
+        COARSE.fetch_max(crate::arch::counter_ns(now), Ordering::Relaxed);
+        rearm_from(now);
         crate::arch::pstate::update();
     }
 }
