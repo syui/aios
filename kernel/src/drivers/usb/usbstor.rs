@@ -280,6 +280,11 @@ fn stor_mut(k: usize) -> Result<&'static mut Stor, i64> {
     STORS.get().get_mut(k).and_then(|s| s.as_mut()).ok_or(-ENODEV)
 }
 
+/// block.rs へ答えるもの: 抜いたあとの読み書きは EIO (Linux の、外したディスクへの bio)
+fn disk_mut(k: usize) -> Result<&'static mut Stor, i64> {
+    stor_mut(k).map_err(|_| -EIO)
+}
+
 /// 出ているコマンドの bulk の転送を 1 つ出す (out なら OUT の端点へ)
 fn issue(s: &mut Stor, out: bool, segs: &[Seg], len: usize) -> Result<(), i64> {
     let ep = if out { s.ep_out } else { s.ep_in };
@@ -610,7 +615,7 @@ fn rw_buf(k: usize, sector: u64, buf: *mut u8, len: usize, write: bool, sleep: b
     let straight = direct(&[(buf, len)]);
     let mut at = 0;
     while at < len {
-        let s = stor_mut(k)?;
+        let s = disk_mut(k)?;
         let max = match (straight, write) {
             (false, _) => BOUNCE,
             (true, true) => write_sectors(s) * SECTOR,
@@ -630,7 +635,7 @@ fn read(key: usize, sector: u64, buf: &mut [u8], sleep: bool) -> Result<(), i64>
 
 fn write(key: usize, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
     let r = rw_buf(key, sector, buf.as_ptr() as *mut u8, buf.len(), true, sleep);
-    stor_mut(key)?.unflushed.wrote();
+    disk_mut(key)?.unflushed.wrote();
     r
 }
 
@@ -648,7 +653,7 @@ fn write_sectors(s: &Stor) -> usize {
 fn write_pages(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep: bool) -> Result<(), i64> {
     let r = write_pieces(key, sector, pages, each, sleep);
     // 分けて書いたものが、みな終わってから (途中で出た flush には、のこりが入らない)
-    stor_mut(key)?.unflushed.wrote();
+    disk_mut(key)?.unflushed.wrote();
     r
 }
 
@@ -656,7 +661,7 @@ fn write_pieces(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep
     let spp = (each / SECTOR) as u64;
     let (mut at, mut rest) = (sector, pages);
     while !rest.is_empty() {
-        let per = (write_sectors(stor_mut(key)?) * SECTOR / each).max(1);
+        let per = (write_sectors(disk_mut(key)?) * SECTOR / each).max(1);
         let chunk;
         (chunk, rest) = rest.split_at(per.min(rest.len()));
         let v: Vec<(*mut u8, usize)> = chunk.iter().map(|&p| (p as *mut u8, each)).collect();
@@ -674,7 +679,7 @@ fn write_pieces(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep
 
 /// 書き出しのキャッシュをディスクへ (Linux の sd_sync_cache)。キャッシュがないか、前の flush から書いていなければ何もしない
 fn flush(key: usize, sleep: bool) -> Result<(), i64> {
-    if !stor_mut(key)?.wce {
+    if !disk_mut(key)?.wce {
         return Ok(());
     }
     let issue = || match scsi_retry(key, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], sleep) {
@@ -682,7 +687,7 @@ fn flush(key: usize, sleep: bool) -> Result<(), i64> {
         Ok(Ok(_)) | Ok(Err((5, 0x20, _))) => Ok(()),
         r => Err(r.err().unwrap_or(-EIO)),
     };
-    crate::block::flush_cache(|| Ok(&mut stor_mut(key)?.unflushed), sleep, issue).map(|_| ())
+    crate::block::flush_cache(|| Ok(&mut disk_mut(key)?.unflushed), sleep, issue).map(|_| ())
 }
 
 /// mass storage の Bulk-Only の口: (口の番号, bulk IN, bulk OUT)
