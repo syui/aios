@@ -56,6 +56,11 @@ ext4_encode_extra_time) に持つ。128 バイトの inode には extra がな�
 current_time): 同じ秒のうちに書いても mtime がちがうので、make と cargo が作りなおす。同じ tick のうちの、大きさの変わらない
 書きかえは inode を書かず、大きなロックなしの pwrite (vm::write_fast) も tick ごとに 1 度ふつうの道を通る。時刻だけが変わった inode は
 Cache の times に覚え、fdatasync (O_DSYNC も) は、それだけならコミットしない (Linux の i_datasync_tid)。fsync はする。
+粗い時計は、tick のほかに、CPU が眠りから起きたときにも進める (timer::idle。Linux の tick_irq_enter): 眠っては少しだけ動く CPU には
+tick が来ないので、cpu0 が割り込みを止めて長くいるあいだ (シリアルの端末に字を出すなど)、時計が 0.2 秒ほど止まり、30 ms ずつあけて
+書いたファイルの mtime が同じになっていた。
+作った時刻 (i_crtime と、その extra) は inode を作るときにほかの時刻と同じものを書き、statx の STATX_BTIME で頼まれたときだけ答える
+(ext4、tmpfs、vfat。Linux と同じ)。大きなロックなしの statx の覚え (statc) も持つ。ほかのファイルシステム (/proc、FUSE など) にはない。
 test/fstime.c が ext4 と tmpfs で見る。
 
 ### atime

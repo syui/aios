@@ -50,8 +50,8 @@ const NAME_BOXES: usize = 65536;
 pub const PATH: usize = 192;
 /// 覚える、通ったディレクトリと gates の数の上限。ディレクトリは 1 つの 64 語に入るだけ (12 のときは、/home/USER の下の
 /// 10 段のパス (fsbench の deep-stat) がいつも入らず、そのたびに表を引いて外れ、ふつうの道で覚えようとして断っていた)。
-/// 22 から 21 に: マウントの語 (MNT_W) のため。21 から 20 に: atime の語のため
-const DIRS_MAX: usize = 20;
+/// 22 から 21 に: マウントの語 (MNT_W) のため。21 から 20 に: atime の語のため。20 から 19 に: btime の語のため
+const DIRS_MAX: usize = 19;
 const GATES_MAX: usize = 4;
 
 // 1 つの並び (AtomicU64 の番号)
@@ -71,12 +71,12 @@ const GATE0: usize = DIR0 + DIRS_MAX;
 const GATE_MODES: usize = GATE0 + GATES_MAX;
 const PATH0: usize = GATE_MODES + 1;
 /// file::Stat: ino、mode | nlink << 32、uid | gid << 32、rdev << 32 | dev (どちらもカーネルの形の 32 ビット: major << 20 |
-/// minor)、size、blocks、mtime、ctime、atime
+/// minor)、size、blocks、mtime、ctime、atime、btime (ns + 1。0 はなし)
 const STAT0: usize = PATH0 + PATH / 8;
-/// stat の 9 つのあとに、着いたところのマウント (vfs::mount_word: 番号、読むだけか、その根か。0 はわからない: statx と、
+/// stat の 10 のあとに、着いたところのマウント (vfs::mount_word: 番号、読むだけか、その根か。0 はわからない: statx と、
 /// 書く open、作る、消すはふつうの道へ)
-const MNT_W: usize = STAT0 + 9;
-const WORDS: usize = STAT0 + 10;
+const MNT_W: usize = STAT0 + 10;
+const WORDS: usize = STAT0 + 11;
 
 /// st_dev の形 (encode_dev) とカーネルの形 (major << 20 | minor) を行き来する
 // [lockless]
@@ -90,15 +90,15 @@ fn udev(k: u64) -> u64 {
     crate::vfs::encode_dev(((k >> 20) as u32, (k & 0xfffff) as u32))
 }
 
-/// Stat を表の 9 語に
+/// Stat を表の 10 語に
 // [lockless]
-fn stat_words(st: &Stat) -> [u64; 9] {
-    [st.ino, st.mode as u64 | (st.nlink as u64) << 32, st.uid as u64 | (st.gid as u64) << 32, kdev(st.rdev) << 32 | kdev(st.dev), st.size, st.blocks, st.mtime, st.ctime, st.atime]
+fn stat_words(st: &Stat) -> [u64; 10] {
+    [st.ino, st.mode as u64 | (st.nlink as u64) << 32, st.uid as u64 | (st.gid as u64) << 32, kdev(st.rdev) << 32 | kdev(st.dev), st.size, st.blocks, st.mtime, st.ctime, st.atime, st.btime.map_or(0, |t| t + 1)]
 }
 
 // [lockless]
 fn words_stat(w: &[u64]) -> Stat {
-    Stat { dev: udev(w[3] & 0xffff_ffff), ino: w[0], mode: w[1] as u32, nlink: (w[1] >> 32) as u32, uid: w[2] as u32, gid: (w[2] >> 32) as u32, rdev: udev(w[3] >> 32), size: w[4], blocks: w[5], mtime: w[6], ctime: w[7], atime: w[8], blksize: 4096 }
+    Stat { dev: udev(w[3] & 0xffff_ffff), ino: w[0], mode: w[1] as u32, nlink: (w[1] >> 32) as u32, uid: w[2] as u32, gid: (w[2] >> 32) as u32, rdev: udev(w[3] >> 32), size: w[4], blocks: w[5], mtime: w[6], ctime: w[7], atime: w[8], btime: w[9].checked_sub(1), blksize: 4096 }
 }
 
 #[repr(align(64))]
@@ -954,7 +954,7 @@ fn check(p: &Proc, key: &[u8], follow: bool, ino: bool) -> Option<Answer> {
             return None;
         }
     }
-    let mut w = [0u64; 10];
+    let mut w = [0u64; WORDS - STAT0];
     for (i, w) in w.iter_mut().enumerate() {
         *w = s[STAT0 + i].load(Relaxed);
     }
@@ -967,5 +967,5 @@ fn check(p: &Proc, key: &[u8], follow: bool, ino: bool) -> Option<Answer> {
         return Some(Answer::Missing(false));
     }
     let st = words_stat(&w);
-    Some(Answer::Found(st, shape >> 40 & 1 != 0, shape >> 42 & 1 != 0, fresh, w[9]))
+    Some(Answer::Found(st, shape >> 40 & 1 != 0, shape >> 42 & 1 != 0, fresh, w[MNT_W - STAT0]))
 }

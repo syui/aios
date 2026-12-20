@@ -250,7 +250,7 @@ Linux は RCU-walk で、ロックを取らずにパスをたどる。aios は�
   `missing_cached`)
 - 版は (ディレクトリ, 名前) ごと (65536 の箱。Linux の dentry ごとの d_seq)。inode の版は ext4 が inode を書くたびに進
   み、ディレクトリの chmod と chown、マウントは全体の版を進める。表は 4-way で、大きさは RAM から (statc::init: 64 KiB
-  に 1 つ、8192 (4 MiB) から 65536 (32 MiB) まで)。通ったディレクトリは 20 段まで。書く人は場所ごとの seq を CAS で取
+  に 1 つ、8192 (4 MiB) から 65536 (32 MiB) まで)。通ったディレクトリは 19 段まで。書く人は場所ごとの seq を CAS で取
   り、取れなければ書かない (覚えなので)
 - はじめて引く名前 (statc::learn_lookup。Linux の lookup_slow): 親が表にあれば、ext4 のロック (いっしょに) とそのディ
   レクトリのロックの中で名前を 1 つ引き (ExtFs::fast_lookup)、答えて表にも書く。大きなロックなしで作ったファイルは、

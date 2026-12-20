@@ -26,6 +26,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -40,6 +41,7 @@
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails;
@@ -317,6 +319,48 @@ static void race(void) {
   munmap(res, 4096);
 }
 
+// 空きの数はファイルシステムのぜんぶのもの: 合わなければ、そのあいだにほかのプロセスが作ったか、のばしたファイル (aish の
+// 覚え、サービスのログなど) を探し、それで説明できれば、ここのせいではない。できなければ、少し待ってまた見る (あとから
+// 返ったのか、返らないままか)。見つけたものは名前を出す (FAIL? の行: test/vm-ctests.sh は FAIL のある行をみな残す)
+static struct timespec mark;
+static long made_inodes, made_512, grown_512;
+static int say;
+
+static int newer(const char *path, const struct stat *st, int kind, struct FTW *f) {
+  (void)st, (void)kind, (void)f;
+  struct statx x;
+  if (strncmp(path, base, strlen(base)) == 0 || statx(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, &x) != 0) return 0;
+  struct timespec b = {x.stx_btime.tv_sec, x.stx_btime.tv_nsec}, c = {x.stx_ctime.tv_sec, x.stx_ctime.tv_nsec};
+  if (c.tv_sec < mark.tv_sec || (c.tv_sec == mark.tv_sec && c.tv_nsec < mark.tv_nsec)) return 0;
+  int made = b.tv_sec > mark.tv_sec || (b.tv_sec == mark.tv_sec && b.tv_nsec >= mark.tv_nsec);
+  if (made) made_inodes++, made_512 += x.stx_blocks;
+  else grown_512 += x.stx_blocks;
+  if (say) printf("  FAIL? %s beside it: %s, %llu blocks of 512\n", made ? "made" : "changed", path, (unsigned long long)x.stx_blocks);
+  return 0;
+}
+
+static int others(const struct statfs *s0, struct statfs *s1, struct timespec since) {
+  // base のファイルシステムのいちばん上
+  char top[512];
+  struct stat here, up;
+  snprintf(top, sizeof top, "%s", base);
+  for (char *e; stat(top, &here) == 0 && (e = strrchr(top, '/')) && e != top;) {
+    *e = 0;
+    if (stat(top, &up) != 0 || up.st_dev != here.st_dev) { *e = '/'; break; }
+  }
+  if (stat("/", &up) == 0 && up.st_dev == here.st_dev) strcpy(top, "/");
+  for (int k = 0; k < 4; k++) {
+    if (k) sleep(1), statfs(base, s1);
+    long di = (long)(s1->f_ffree - s0->f_ffree), db = (long)(s1->f_bfree - s0->f_bfree);
+    printf("  FAIL? after %d s: free inodes %+ld, free blocks %+ld\n", k, di, db);
+    mark = since, made_inodes = made_512 = grown_512 = 0, say = k == 0 || k == 3;
+    nftw(top, newer, 32, FTW_PHYS | FTW_MOUNT);
+    long used = -db * ((long)s0->f_bsize / 512);
+    if (-di == made_inodes && used >= made_512 && used <= made_512 + grown_512) return 1;
+  }
+  return 0;
+}
+
 // 4 つのプロセスが同時に、自分のディレクトリと同じディレクトリで、中身のあるファイル (消すとブロックを返す) と、
 // ハードリンクのあるファイル (リンクが 2 つ) を作って消す。終わったら空で、空いている inode とブロックの数 (statfs) が
 // はじめと同じ (取る・返すの数を取りあうと、ここがずれる)
@@ -325,6 +369,8 @@ static void mixrace(void) {
   mkdir(at(0, "mix"), 0755);
   for (int i = 0; i < W; i++) mkdir(at(1, "mix%d", i), 0755);
   struct statfs s0 = {0}, s1 = {0};
+  struct timespec since;
+  clock_gettime(CLOCK_REALTIME_COARSE, &since);
   int have0 = statfs(base, &s0) == 0;
   int *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   memset(res, 0, 4096);
@@ -368,7 +414,7 @@ static void mixrace(void) {
   for (int i = 0; i < W; i++) e += count_entries(at(1, "mix%d", i), NULL);
   CHECK("mix-empty", e == 0);
   int same = have0 && statfs(base, &s1) == 0 && s1.f_ffree == s0.f_ffree && s1.f_bfree == s0.f_bfree;
-  if (!same) printf("  FAIL free inodes %+ld, free blocks %+ld\n", (long)(s1.f_ffree - s0.f_ffree), (long)(s1.f_bfree - s0.f_bfree));
+  if (!same) same = others(&s0, &s1, since);
   CHECK("mix-counts", same);
   for (int i = 0; i < W; i++) rmdir(at(1, "mix%d", i));
   rmdir(at(0, "mix"));

@@ -297,6 +297,7 @@ struct Attr {
     mtime: u64,
     ctime: u64,
     atime: u64,
+    btime: u64,
 }
 
 pub struct TmpInode {
@@ -357,7 +358,7 @@ impl TmpInode {
         };
         let nlink = if matches!(node, Node::Dir(_)) { 2 } else { 1 };
         let t = now();
-        Rc::new(TmpInode { fs, ino, attr: RefCell::new(Attr { mode, uid: 0, gid: 0, nlink, mtime: t, ctime: t, atime: t }), node: RefCell::new(node), seals: core::cell::Cell::new(None), linkable: core::cell::Cell::new(false), pos: RefCell::new(DirPos::default()) })
+        Rc::new(TmpInode { fs, ino, attr: RefCell::new(Attr { mode, uid: 0, gid: 0, nlink, mtime: t, ctime: t, atime: t, btime: t }), node: RefCell::new(node), seals: core::cell::Cell::new(None), linkable: core::cell::Cell::new(false), pos: RefCell::new(DirPos::default()) })
     }
 
     fn touch(&self) {
@@ -621,7 +622,7 @@ impl Inode for TmpInode {
             Node::Dev(ma, mi) => (0, ((*ma as u64) << 8) | *mi as u64),
             Node::Fifo => (0, 0),
         };
-        Meta { ino: self.ino, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, size, rdev, blocks: pages * 8, mtime: a.mtime, ctime: a.ctime, atime: a.atime }
+        Meta { ino: self.ino, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, size, rdev, blocks: pages * 8, mtime: a.mtime, ctime: a.ctime, atime: a.atime, btime: Some(a.btime) }
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {

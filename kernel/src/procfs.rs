@@ -1483,7 +1483,7 @@ impl Inode for ProcInode {
             Node::NetLink => 8,
             _ => 0,
         };
-        Meta { ino: self.ino(), mode, nlink: if mode & S_IFMT == S_IFDIR { self.dir_nlink() } else { 1 }, uid, gid, size, rdev: 0, blocks: 0, mtime: now, ctime: now, atime: now }
+        Meta { ino: self.ino(), mode, nlink: if mode & S_IFMT == S_IFDIR { self.dir_nlink() } else { 1 }, uid, gid, size, rdev: 0, blocks: 0, mtime: now, ctime: now, atime: now, btime: None }
     }
 
     /// 番地で読むもの (mem、pagemap)、文字でないもの (auxv)、自分で切って返すもの (trace、why) のほかはみな

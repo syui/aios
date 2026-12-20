@@ -622,7 +622,7 @@ impl Inode for Cg1Inode {
             Node::File(id, f) => (get(id).map(|g| g.files[f as usize]), 1),
         };
         let a = a.unwrap_or(Attr { mode: S_IFREG, uid: 0, gid: 0, mtime: 0, ctime: 0 });
-        Meta { ino: self.ino(), mode: a.mode, nlink, uid: a.uid, gid: a.gid, size: 0, rdev: 0, blocks: 0, mtime: a.mtime, ctime: a.ctime, atime: a.mtime }
+        Meta { ino: self.ino(), mode: a.mode, nlink, uid: a.uid, gid: a.gid, size: 0, rdev: 0, blocks: 0, mtime: a.mtime, ctime: a.ctime, atime: a.mtime, btime: None }
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {

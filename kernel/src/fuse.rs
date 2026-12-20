@@ -298,6 +298,7 @@ fn attr_meta(a: &[u8], ty: u32) -> Meta {
         uid: u32_at(a, 68),
         gid: u32_at(a, 72),
         rdev: u32_at(a, 76) as u64,
+        btime: None,
     }
 }
 
@@ -4060,7 +4061,7 @@ impl Inode for CtlInode {
             Ctl::File(_, i) => (S_IFREG | CTL_FILES[*i as usize].1, 1),
         };
         let t = self.born;
-        Meta { ino: self.ino, mode, nlink, uid: self.uid, gid: self.gid, size: 0, rdev: 0, blocks: 0, mtime: t, ctime: t, atime: t }
+        Meta { ino: self.ino, mode, nlink, uid: self.uid, gid: self.gid, size: 0, rdev: 0, blocks: 0, mtime: t, ctime: t, atime: t, btime: None }
     }
     /// 読む (abort は読めない: EINVAL)。消えたつながりは 0 バイト
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {

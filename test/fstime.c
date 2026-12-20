@@ -6,15 +6,20 @@
 //   fast      同じところを 300 ms 書きつづける (aios は大きなロックなしの pwrite): 終わりの mtime が 50 ms とおくれない
 //   keep      utimensat の ns が、そのまま残る (2038 年と 2106 年より先も)。キャッシュを捨てて (root なら) 読みなおしても
 //   atime     書いてから 30 ms あけて読むと、atime が mtime より新しい (relatime)。読むだけなら mtime は変わらない
+//   born      statx の STATX_BTIME (作った時刻): 頼めば答え、頼まなければ答えない。作ったときの mtime と同じで、書く・
+//             chmod・名前を変える・utimensat では変わらず、キャッシュを捨てて読みなおしても同じ。O_TMPFILE、mkdir、
+//             シンボリックリンクにも。/proc にはない
 //   data      その場で書いて fdatasync しても、mtime は進んでいて、あとの fsync と sync も通る
 // 1 行に ok NAME か FAIL NAME、おしまいに fstime: N failed
 // (zig cc -target aarch64-linux-musl -O2 -static -o fstime test/fstime.c)
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -34,6 +39,16 @@ static struct stat st(const char *p) {
     if (stat(p, &s) < 0)
         perror(p);
     return s;
+}
+// 作った時刻 (ns)。答えになければ -1。*m に mtime
+static long long born(int fd, const char *p, unsigned mask, long long *m) {
+    struct statx x;
+    memset(&x, 0xff, sizeof x);
+    if (statx(fd, p, AT_SYMLINK_NOFOLLOW | (*p ? 0 : AT_EMPTY_PATH), mask, &x) < 0)
+        return -errno * 1000LL;
+    if (m)
+        *m = x.stx_mtime.tv_sec * 1000000000LL + x.stx_mtime.tv_nsec;
+    return x.stx_mask & STATX_BTIME ? x.stx_btime.tv_sec * 1000000000LL + x.stx_btime.tv_nsec : -1;
 }
 static void drop(void) {
     sync();
@@ -116,6 +131,42 @@ int main(int argc, char **argv) {
         close(rd);
         struct stat s1 = st(a);
         CHECK("atime", ns(s1.st_atim) > ns(s0.st_mtim) && ns(s1.st_mtim) == ns(s0.st_mtim) && ns(s1.st_ctim) == ns(s0.st_ctim));
+
+        {
+            const unsigned all = STATX_BASIC_STATS | STATX_BTIME;
+            char c[600], e[600], l[600], s[600];
+            snprintf(c, sizeof c, "%s-c", a);
+            snprintf(e, sizeof e, "%s/e", d);
+            snprintf(l, sizeof l, "%s-l", a);
+            snprintf(s, sizeof s, "%s/s", d);
+            long long m0, m1, t0 = now(), b0;
+            int cf = open(c, O_RDWR | O_CREAT | O_EXCL, 0644), bad = 0;
+            b0 = born(AT_FDCWD, c, all, &m0);
+            // 粗い時計は 1 tick (10 ms まで) 前を言う
+            bad |= (b0 != m0 || b0 < t0 - 20000000 || b0 > now()) << 0;
+            usleep(30000);
+            bad |= (write(cf, buf, 5000 > sizeof buf ? sizeof buf : 5000) < 0 || fchmod(cf, 0600) || link(c, l) || rename(c, e)) << 1;
+            struct timespec old[2] = {{1000, 1}, {1000, 1}};
+            bad |= (born(cf, "", all, &m1) != b0 || m1 <= m0) << 2;
+            bad |= (utimensat(AT_FDCWD, e, old, 0) || born(AT_FDCWD, e, all, &m1) != b0 || m1 != 1000000000001LL) << 3;
+            // 同じパスをくりかえし (aios は大きなロックなしの覚えから)、時刻のほかだけ、作った時刻だけ
+            for (int i = 0; i < 5; i++)
+                bad |= (born(AT_FDCWD, e, all, 0) != b0 || born(AT_FDCWD, e, STATX_BTIME, 0) != b0 || born(AT_FDCWD, l, STATX_SIZE | STATX_BTIME, 0) != b0) << 4;
+            bad |= (born(AT_FDCWD, e, STATX_BASIC_STATS, 0) != -1 || born(AT_FDCWD, e, 0, 0) != -1) << 5;
+            fsync(cf);
+            drop();
+            bad |= (born(AT_FDCWD, e, all, 0) != b0) << 6;
+            int tf = open(dir, O_TMPFILE | O_RDWR, 0600);
+            bad |= (tf < 0 || born(tf, "", all, &m1) != m1 || m1 <= b0) << 7;
+            bad |= (symlink("x", s) || born(AT_FDCWD, s, all, &m1) != m1 || m1 <= b0) << 8;
+            bad |= (born(AT_FDCWD, d, all, &m1) >= b0 || m1 < b0) << 9;
+            bad |= (born(AT_FDCWD, "/proc/self/stat", all, 0) != -1) << 10;
+            if (bad)
+                printf("  born: 0x%x (%lld, mtime %lld, asked at %lld)\n", bad, b0, m0, t0);
+            CHECK("born", bad == 0);
+            close(cf), close(tf);
+            unlink(e), unlink(l), unlink(s), unlink(c);
+        }
 
         usleep(30000);
         int r = pwrite(fd, buf, 100, 50) != 100 || fdatasync(fd);

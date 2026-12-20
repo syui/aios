@@ -1545,6 +1545,8 @@ pub struct Stat {
     pub atime: u64,
     pub mtime: u64,
     pub ctime: u64,
+    /// 作った時刻 (statx だけ。ないファイルシステムは None)
+    pub btime: Option<u64>,
     /// st_blksize (ほとんど 4096。FUSE はサーバーの答え)
     pub blksize: u32,
 }
@@ -1570,13 +1572,14 @@ impl Stat {
             atime: m.atime,
             mtime: m.mtime,
             ctime: m.ctime,
+            btime: m.btime,
             blksize: 4096,
         }
     }
 
     /// ファイルシステムのないもの (anon_inode の dev。ソケットとパイプは呼ぶほうが dev を)
     pub fn dev(mode: u32, rdev: u64) -> Stat {
-        Stat { dev: vfs::encode_dev(vfs::ANON_DEV), ino: 0, mode, nlink: 1, uid: 0, gid: 0, rdev, size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0, blksize: 4096 }
+        Stat { dev: vfs::encode_dev(vfs::ANON_DEV), ino: 0, mode, nlink: 1, uid: 0, gid: 0, rdev, size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0, btime: None, blksize: 4096 }
     }
 
     /// 装置のグループ (fs::add_dev_group)
@@ -1605,6 +1608,7 @@ impl Stat {
     pub fn to_statx(&self, mask: u32, mg: bool, mnt: (u64, bool)) -> [u8; 256] {
         const MTIME: u32 = 0x40;
         const CTIME: u32 = 0x80;
+        const BTIME: u32 = 0x800;
         const MNT_ID: u32 = 0x1000;
         const MNT_ID_UNIQUE: u32 = 0x4000;
         const ATTR_MOUNT_ROOT: u64 = 0x2000;
@@ -1625,11 +1629,18 @@ impl Stat {
         b[32..40].copy_from_slice(&self.ino.to_le_bytes());
         b[40..48].copy_from_slice(&self.size.to_le_bytes());
         b[48..56].copy_from_slice(&self.blocks.to_le_bytes());
-        // atime, (btime なし), ctime, mtime
-        let times: &[(usize, u64)] = if cm { &[(64, self.atime), (96, self.ctime), (112, self.mtime)] } else { &[(64, self.atime)] };
-        for &(off, ns) in times {
+        // atime, ctime, mtime と、頼まれて、あれば btime (Linux の ext4_getattr と shmem_getattr)
+        let put = |b: &mut [u8; 256], off: usize, ns: u64| {
             b[off..off + 8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
             b[off + 8..off + 12].copy_from_slice(&((ns % 1_000_000_000) as u32).to_le_bytes());
+        };
+        let times: &[(usize, u64)] = if cm { &[(64, self.atime), (96, self.ctime), (112, self.mtime)] } else { &[(64, self.atime)] };
+        times.iter().for_each(|&(off, ns)| put(&mut b, off, ns));
+        if mask & BTIME != 0
+            && let Some(ns) = self.btime
+        {
+            put(&mut b, 80, ns);
+            b[0..4].copy_from_slice(&(got | BTIME).to_le_bytes());
         }
         // st_rdev と同じ番号 (makedev の形) を major / minor に
         let d = self.rdev;

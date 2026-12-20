@@ -3691,7 +3691,7 @@ pub fn mount(data: &str) -> Result<InodeRef, i64> {
 fn may_attach(src: u64, dst: u64, threadgroup: bool) -> Result<(), i64> {
     let com = common(src, dst);
     let a = get(com).ok_or(-ENOENT)?.files[F_PROCS as usize];
-    crate::cred::current().check(&Meta { ino: 0, mode: a.mode, nlink: 1, uid: a.uid, gid: a.gid, size: 0, rdev: 0, blocks: 0, mtime: 0, ctime: 0, atime: 0 }, crate::cred::W)?;
+    crate::cred::current().check(&Meta { ino: 0, mode: a.mode, nlink: 1, uid: a.uid, gid: a.gid, size: 0, rdev: 0, blocks: 0, mtime: 0, ctime: 0, atime: 0, btime: None }, crate::cred::W)?;
     if NS_DELEGATE.load(Ordering::Relaxed) {
         let r = proc::current().cred.ns.cgroup_root();
         if !descends(src, r) || !descends(dst, r) {
@@ -4241,7 +4241,7 @@ impl Inode for CgInode {
             Node::Dir(id) => 2 + get(id).map_or(0, |g| g.kids.len() as u32),
             Node::File(..) => 1,
         };
-        Meta { ino: self.ino(), mode: a.mode, nlink, uid: a.uid, gid: a.gid, size: 0, rdev: 0, blocks: 0, mtime: a.mtime, ctime: a.ctime, atime: a.mtime }
+        Meta { ino: self.ino(), mode: a.mode, nlink, uid: a.uid, gid: a.gid, size: 0, rdev: 0, blocks: 0, mtime: a.mtime, ctime: a.ctime, atime: a.mtime, btime: None }
     }
 
     fn read_at(&self, off: usize, buf: &mut [u8]) -> Result<usize, i64> {

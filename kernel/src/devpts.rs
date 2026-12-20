@@ -205,7 +205,7 @@ impl Inode for PtsInode {
             Node::Ptmx => (S_IFCHR, (5 << 8) | 2, 1),
             Node::Slave(s) => (S_IFCHR, (136 << 8) | s.index as u64, !s.gone.get() as u32),
         };
-        Meta { ino: self.ino(), mode: kind | a.mode, nlink, uid: a.uid, gid: a.gid, size: 0, rdev, blocks: 0, mtime: a.mtime, ctime: a.ctime, atime: a.mtime }
+        Meta { ino: self.ino(), mode: kind | a.mode, nlink, uid: a.uid, gid: a.gid, size: 0, rdev, blocks: 0, mtime: a.mtime, ctime: a.ctime, atime: a.mtime, btime: None }
     }
 
     fn own_dev(&self) -> bool {

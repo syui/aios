@@ -500,6 +500,8 @@ const SEC: u64 = 1_000_000_000;
 const ATIME: usize = 8;
 const CTIME: usize = 12;
 const MTIME: usize = 16;
+/// i_crtime (作った時刻。大きな inode だけ: 128 + i_extra_isize の中にあれば)
+const CRTIME: usize = 0x90;
 
 /// inode につける、いまの時刻 (UNIX ns。粗い時計: tick ごとに進む)
 // [lockless]
@@ -1104,6 +1106,7 @@ fn meta_of(ino: u32, r: &Raw, bsize: usize) -> Meta {
         mtime: r.time(MTIME),
         ctime: r.time(CTIME),
         atime: r.time(ATIME),
+        btime: r.born(),
     }
 }
 
@@ -1342,13 +1345,14 @@ impl Raw {
             put16(&mut self.0, 0, (mode | crate::cred::S_ISGID) as u16);
         }
     }
-    /// 時刻の秒より細かいところ (i_ctime_extra、i_mtime_extra、i_atime_extra) の場所。inode にあれば (大きな inode で、
+    /// 時刻の秒より細かいところ (i_ctime_extra、i_mtime_extra、i_atime_extra、i_crtime_extra) の場所。inode にあれば (大きな inode で、
     /// i_extra_isize がそこまで: Linux の EXT4_FITS_IN_INODE)
     // [lockless]
     fn time_extra(&self, at: usize) -> Option<usize> {
         let o = match at {
             CTIME => 0x84,
             MTIME => 0x88,
+            CRTIME => 0x94,
             _ => 0x8c,
         };
         (self.0.len() > 128 && 128 + u16_at(&self.0, 0x80) as usize >= o + 4 && self.0.len() >= o + 4).then_some(o)
@@ -1360,6 +1364,19 @@ impl Raw {
         let extra = self.time_extra(at).map_or(0, |o| u32_at(&self.0, o));
         let sec = u32_at(&self.0, at) as i32 as i64 + (((extra & 3) as i64) << 32);
         sec.max(0) as u64 * SEC + ((extra >> 2) as u64).min(SEC - 1)
+    }
+    /// 作った時刻 (i_crtime)。inode にその場所がなければ None (Linux の ext4_getattr の EXT4_FITS_IN_INODE)
+    // [lockless]
+    fn born(&self) -> Option<u64> {
+        (self.0.len() > 128 && 128 + u16_at(&self.0, 0x80) as usize >= CRTIME + 4).then(|| self.time(CRTIME))
+    }
+    /// 新しい inode の時刻はみな同じ (Linux の __ext4_new_inode: i_crtime も)
+    // [lockless]
+    fn set_born(&mut self, ns: u64) {
+        [ATIME, CTIME, MTIME].iter().for_each(|&o| self.set_time(o, ns));
+        if self.born().is_some() {
+            self.set_time(CRTIME, ns);
+        }
     }
     /// 入るいちばん先の時刻まで (Linux の timestamp_truncate)
     // [lockless]
@@ -5338,8 +5355,7 @@ impl ExtFs {
         if self.inode_size > 128 {
             put16(&mut r.0, 0x80, 32); // i_extra_isize
         }
-        let t = now_ns();
-        [ATIME, CTIME, MTIME].iter().for_each(|&o| r.set_time(o, t));
+        r.set_born(now_ns());
         put32(&mut r.0, 0x64, crate::rand::u32()); // i_generation
         r
     }
@@ -5750,7 +5766,7 @@ impl ExtFs {
             })
         })?;
         let (ino, m, v) = ino;
-        let st = crate::file::Stat { dev: crate::vfs::st_dev(self.fs), ino: m.ino, mode: m.mode, nlink: m.nlink, uid: m.uid, gid: m.gid, rdev: m.rdev, size: m.size, blocks: m.blocks, atime: m.atime, mtime: m.mtime, ctime: m.ctime, blksize: 4096 };
+        let st = crate::file::Stat { dev: crate::vfs::st_dev(self.fs), ino: m.ino, mode: m.mode, nlink: m.nlink, uid: m.uid, gid: m.gid, rdev: m.rdev, size: m.size, blocks: m.blocks, atime: m.atime, mtime: m.mtime, ctime: m.ctime, btime: m.btime, blksize: 4096 };
         Some((ExtInode::make(self, ino), st, v))
     }
 
@@ -6390,8 +6406,7 @@ impl ExtInode {
         if fs.inode_size > 128 {
             put16(&mut r.0, 0x80, 32); // i_extra_isize
         }
-        let t = now_ns();
-        [ATIME, CTIME, MTIME].iter().for_each(|&o| r.set_time(o, t));
+        r.set_born(now_ns());
         put32(&mut r.0, 0x64, crate::rand::u32()); // i_generation
         r.set_links(0);
         if fs.extents {
@@ -6787,7 +6802,7 @@ impl Inode for ExtInode {
         // 覚え (metas) になかったものだけ (あれば BTreeMap を 1 度引くだけ)
         let _p = crate::prof::span("extfs:meta");
         let Ok(r) = self.raw() else {
-            return Meta { ino: self.ino as u64, mode: 0, nlink: 0, uid: 0, gid: 0, size: 0, rdev: 0, blocks: 0, mtime: 0, ctime: 0, atime: 0 };
+            return Meta { ino: self.ino as u64, mode: 0, nlink: 0, uid: 0, gid: 0, size: 0, rdev: 0, blocks: 0, mtime: 0, ctime: 0, atime: 0, btime: None };
         };
         let m = meta_of(self.ino, &r, self.fs.bsize);
         let mut c = self.fs.metas.borrow_mut();

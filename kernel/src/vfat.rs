@@ -882,6 +882,8 @@ impl Inode for FatNode {
             mtime,
             ctime: mtime,
             atime: mtime,
+            // 作った日時と、その 10 ミリ秒の数 (Linux の vfat_getattr と fat_time_fat2unix)。根は 0
+            btime: Some(e.as_ref().map_or(0, |e| fat_to_epoch(u16_at(e, 16), u16_at(e, 14)) * 1_000_000_000 + e[13] as u64 * 10_000_000)),
         }
     }
 

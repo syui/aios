@@ -51,6 +51,8 @@ pub struct Meta {
     pub ctime: u64,
     /// 読んだ時刻 (ns。持たないファイルシステムは mtime と同じ)
     pub atime: u64,
+    /// 作った時刻 (ns。statx の STATX_BTIME。持たないファイルシステムは None)
+    pub btime: Option<u64>,
 }
 
 impl Meta {
