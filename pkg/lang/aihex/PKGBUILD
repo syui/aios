@@ -1,8 +1,10 @@
 # aihex: バイトを 16 進の字に、また元に (xxd -p と同じ形。-d で戻す)。ailang で書いたはじめのツール
 #   作り方と、動く CPU (AVX2 のあるもの) は ../build.sh
+# epoch=1: はじめ 0.1.0 で出していたものを、ほかの ai のものにそろえて 0.0.1 にしたので
 pkgname=aihex
-pkgver=0.1.0
-pkgrel=2
+epoch=1
+pkgver=0.0.1
+pkgrel=1
 pkgdesc='Turn bytes into hexadecimal and back (ailang, for aios)'
 arch=('x86_64')
 url='https://git.syui.ai/ai/lang'
