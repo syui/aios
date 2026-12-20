@@ -9,9 +9,11 @@
 #   llama.cpp (C++) は本家 (aime の submodule llama/llama.cpp) を aime-llama (llama/build.rs) が cmake と Zig の c++ で作る。Linux では -lstdc++ をつなぐので、同じ Zig で作った
 #   libc++ と libc++abi を指す libstdc++.a (リンカのスクリプト) を置いて、静的なバイナリにする。libxkbcommon も静的に
 #   上流は Cargo.lock を持たない (.gitignore) ので、作るときの最新の版になる
+# epoch=1: ai/me の版を 0.2.0 から 0.0.1 に下げたので (前に入れたものからも上がるように)
 pkgname=aime
-pkgver=0.2.0
-pkgrel=2
+epoch=1
+pkgver=0.0.1
+pkgrel=1
 pkgdesc='Japanese input method: mozc dictionary lattice checked by the zenz language model, with a Wayland front end'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/me'
@@ -33,7 +35,7 @@ prepare() {
 
 pkgver() {
   cd me
-  printf '0.2.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
 build() {
