@@ -1,5 +1,5 @@
 // 切れるところ (カーネルの実験のため): 起動の引数 aios.off=NAME,NAME (kernel.json の off のあるもの: extra と quirk と、
-// core の ns と vdso (新しく作れなくする・写さないだけ)) で、
+// core の ns と reloc と vdso (新しく作れなくする・しない・写さないだけ)) で、
 // それがないカーネルのように起こす。システムコールは ENOSYS (Linux でそれを入れずに作ったときと同じ)、装置は起こさない、
 // quirk は手当てをしない。どれを切れて、切るとどうなるかは kernel.json の off (test/kernel-json.py が NAMES とくらべる)。
 // 起動のときに「parts: off NAME ...」と出す。aish の box (aish-vm) が、切って起こしてテストを動かし、切らないときとくらべる。
@@ -20,6 +20,7 @@ pub enum Part {
     Net,
     Ns,
     Pci,
+    Reloc,
     Seccomp,
     Swap,
     Timerfd,
@@ -31,7 +32,7 @@ pub enum Part {
 }
 
 /// Part と同じ順の名前 (kernel.json の name)
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 19] = [
     "aiproc",
     "apparmor",
     "bcm2835_rng",
@@ -42,6 +43,7 @@ const NAMES: [&str; 18] = [
     "net",
     "ns",
     "pci",
+    "reloc",
     "seccomp",
     "swap",
     "timerfd",
@@ -63,6 +65,7 @@ const RUNTIME: u64 = bit(Part::Apparmor)
     | bit(Part::Landlock)
     | bit(Part::Module)
     | bit(Part::Ns)
+    | bit(Part::Reloc)
     | bit(Part::Seccomp)
     | bit(Part::Swap)
     | bit(Part::Timerfd)

@@ -1584,6 +1584,8 @@ pub struct Vma {
     pub nowrite: bool,
     /// 先読みの知らせ (MADV_RANDOM で RA_RANDOM: VM_RAND_READ、MADV_SEQUENTIAL で RA_SEQ: VM_SEQ_READ、MADV_NORMAL で 0)
     pub ra: u8,
+    /// static-PIE の再配置 (reloc.rs): これのあるページは、ファイルから写すときに書きかえて、自分のものにする
+    pub fix: Option<crate::reloc::Fix>,
 }
 
 pub const RA_RANDOM: u8 = 1;
@@ -2138,8 +2140,9 @@ pub fn unpin(page: *mut u8) {
 /// 1 その他 (権限だけ) 2 共有ファイル 3 カーネルのページ 4 スワップ 5 ページキャッシュ 6 無名の新しいページ
 /// 7 ファイルから読む新しいページ 8 コピーオンライトで写す 9 (5 のうち) ページキャッシュになくて読んだもの
 /// 10 fault-around でいっしょに写したページ (フォルトではない。ns は 0)
-pub static FAULT_KIND: [(core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64); 11] =
-    [const { (core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)) }; 11];
+/// 11 static-PIE の再配置をしたページ (reloc.rs。大きなロックなしのフォルトのものも。ns は 0)
+pub static FAULT_KIND: [(core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64); 12] =
+    [const { (core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)) }; 12];
 
 /// Linux の fault_around_bytes (64 KiB) のページの数: ファイルを読むフォルトで、まわりのページもキャッシュにあれば
 /// いっしょに写す (ディスクは読まない)。プログラムの起動は写したファイルをつぎつぎにさわるので、フォルトが 1/16 に
@@ -2692,7 +2695,7 @@ impl PageTable {
         let prot = if nowrite { prot & !PROT_WRITE } else { prot };
         self.note(b'm', start, end, prot);
         self.last_end = end;
-        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, ra: 0 });
+        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, ra: 0, fix: None });
         // 共有の無名メモリは、fork のあとも同じページを指すように今作る
         if shared && matches!(self.vmas[&start].back, Backing::Anon) {
             let mut va = start;
@@ -2862,7 +2865,7 @@ impl PageTable {
             match self.vmas.get_mut(&start) {
                 Some(v) if v.end == old_end => v.end = new_end,
                 _ => {
-                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0 });
+                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0, fix: None });
                 }
             }
         } else if new_end < old_end {
@@ -2876,6 +2879,14 @@ impl PageTable {
         let _m = self.mutating();
         if let Some(v) = self.vmas.get_mut(&start) {
             v.name = Some(alloc::rc::Rc::from(name));
+        }
+    }
+
+    /// start から始まる、まだふれていないファイルの領域に、再配置 (Vma::fix) をつける
+    pub fn set_fix(&mut self, start: usize, fix: crate::reloc::Fix) {
+        let _m = self.mutating();
+        if let Some(v) = self.vmas.get_mut(&start) {
+            v.fix = Some(fix);
         }
     }
 
@@ -3450,8 +3461,8 @@ impl PageTable {
     fn map_around(&mut self, start: usize, back: &Backing, prot: u8, page_va: usize, pte: *mut u64) {
         let _p = crate::debug::span("vm:around");
         let Backing::File { ino, off, fend, .. } = back else { return };
-        let end = self.find(page_va).map_or(page_va + PGSIZE, |(_, v)| v.end);
-        let (lo, hi) = around(start, end, *fend, page_va);
+        let Some((_, v)) = self.find(page_va) else { return };
+        let (lo, hi) = around(start, v.end, *fend, page_va);
         let size = pg_up(ino.meta().size as usize);
         let mut n = 0;
         for va in (lo..hi).step_by(PGSIZE) {
@@ -3461,7 +3472,8 @@ impl PageTable {
             }
             // 同じ PTE の表の中 (まどは表をまたがない)
             let p = unsafe { pte.offset((va as isize - page_va as isize) / PGSIZE as isize) };
-            if va == page_va || unsafe { *p } != 0 {
+            // 再配置のあるページ (Vma::fix) は、キャッシュの 1 枚をそのまま見せない
+            if va == page_va || unsafe { *p } != 0 || v.fix.as_ref().is_some_and(|f| f.has(foff)) {
                 continue;
             }
             let Some(page) = file_page_cached(ino, foff, prot & PROT_EXEC != 0) else { continue };
@@ -3594,6 +3606,11 @@ impl PageTable {
             _ => crate::vfs::FaultRa::default(),
         };
         let page_va = pg_down(va);
+        // 再配置のあるページ (reloc.rs) なら、それ
+        let fix = match (&v.fix, &back) {
+            (Some(f), Backing::File { off, .. }) if f.has(off + (page_va - start)) => Some(f.clone()),
+            _ => None,
+        };
         let pte = self.walk(page_va, true).ok_or(FaultErr::NoMem)?;
         let e = unsafe { *pte };
         if let (true, Backing::File { ino, off, fend, .. }) = (shared, &back) {
@@ -3707,6 +3724,7 @@ impl PageTable {
             }
             self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, prot, false));
         } else if let (false, false, false, Backing::File { ino, off, fend, .. }) = (has_page(e), write, force, &back)
+            && fix.is_none()
             && fend.saturating_sub(page_va) >= PGSIZE
             && let Some(page) = file_page(ino, off + (page_va - start), &fault_ra)
         {
@@ -3739,6 +3757,10 @@ impl PageTable {
                         }
                     }
                     None => {}
+                }
+                if let Some(f) = &fix {
+                    f.apply(foff, page);
+                    FAULT_KIND[11].0.fetch_add(1, Ordering::Relaxed);
                 }
                 if prot & PROT_EXEC != 0 {
                     sync_icache(page as usize, PGSIZE);
@@ -4107,14 +4129,19 @@ impl PageTable {
                 return (false, None);
             }
             let Some(page) = cached_page(&file_key(ino, foff), *ver, !write && prot & PROT_EXEC != 0) else { return (false, None) };
-            if write {
-                // 書く (.data など): はじめから自分のものに写す
+            let fix = v.fix.as_ref().filter(|f| f.has(foff));
+            if write || fix.is_some() {
+                // 書く (.data など) か、再配置のあるページ (reloc.rs): はじめから自分のものに写す
                 let Some(mine) = alloc_charged_fast() else {
                     kalloc::put(page);
                     return (false, None);
                 };
                 unsafe { core::ptr::copy_nonoverlapping(page, mine, PGSIZE) };
                 kalloc::put(page);
+                if let Some(f) = fix {
+                    f.apply(foff, mine);
+                    FAULT_KIND[11].0.fetch_add(1, Ordering::Relaxed);
+                }
                 if prot & PROT_EXEC != 0 {
                     sync_icache(mine as usize, PGSIZE);
                 }
@@ -4206,7 +4233,8 @@ impl PageTable {
             }
             // 同じ PTE の表の中 (まどは表をまたがない)
             let slot = unsafe { AtomicU64::from_ptr(pte.offset((va as isize - page_va as isize) / PGSIZE as isize)) };
-            if slot.load(Ordering::Acquire) != 0 {
+            // 再配置のあるページ (Vma::fix) は、キャッシュの 1 枚をそのまま見せない
+            if slot.load(Ordering::Acquire) != 0 || v.fix.as_ref().is_some_and(|f| f.has(k.2 * PGSIZE)) {
                 continue;
             }
             if exec && !p.synced {
@@ -4412,7 +4440,7 @@ impl PageTable {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
-                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0 });
+                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0, fix: None });
                 Ok(va)
             }
             _ => Err((back, name)),

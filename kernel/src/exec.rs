@@ -26,6 +26,7 @@ const ENOMEM: i64 = 12;
 const E2BIG: i64 = 7;
 
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
 const PT_GNU_PROPERTY: u32 = 0x6474_e553;
@@ -525,9 +526,17 @@ fn load_elf(
     let mut phdr_va = 0;
     let mut interp = None;
     let mut prop = None;
+    let mut dynamic = None;
+    let mut loads = Vec::new();
+    let mut whole = true;
+    let ver = crate::vm::file_ver(ino);
     for i in 0..phnum {
         let ph = ph(i);
         match u32_at(ph, 0) {
+            PT_DYNAMIC => {
+                dynamic = Some((u64_at(ph, 16), u64_at(ph, 8), u64_at(ph, 32)));
+                continue;
+            }
             PT_GNU_PROPERTY => {
                 prop = Some((u64_at(ph, 8), u64_at(ph, 32)));
                 continue;
@@ -565,11 +574,12 @@ fn load_elf(
         }
         if pt.find(start).is_none() && pt.find(seg_end - 1).is_none() {
             // ふつう: ページはファイルから、触れたときに読む (filesz の先は 0)
-            let back = Backing::File { ino: ino.clone(), off: off - (va - start), fend: va + filesz, ver: crate::vm::file_ver(ino) };
+            let back = Backing::File { ino: ino.clone(), off: off - (va - start), fend: va + filesz, ver };
             pt.map(start, seg_end, prot, false, back).ok_or(-ENOMEM)?;
             pt.set_name(start, path);
         } else {
             // 前のセグメントとページを分けあう: 残りを無名にして、中身を今読む
+            whole = false;
             let mut s = start;
             while pt.find(s).is_some() {
                 s += PGSIZE;
@@ -592,6 +602,11 @@ fn load_elf(
             phdr_va = va + (phoff - off);
         }
         end = end.max(seg_end);
+        loads.push(crate::reloc::Load { vaddr: va - bias, off, filesz, memsz, write: flags & PF_W != 0 });
+    }
+    // static-PIE の再配置は、ふれたページだけ、フォルトのときに (reloc.rs)
+    if let (Some(d), None, true, true, ET_DYN) = (dynamic, &interp, head.is_some(), whole, etype) {
+        crate::reloc::attach(pt, ino, ver, &loads, d, bias);
     }
     Ok(Loaded { entry: u64_at(elf, 24) + bias, phdr_va, phentsize, phnum, end, interp, prop })
 }
