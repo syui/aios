@@ -625,6 +625,11 @@ extern "C" fn aios_nv_screen(base: &mut u64, whp: &mut [u32; 3]) {
 
 fn read_file(path: &str) -> Result<(Blob, usize), i64> {
     let (_, ino) = crate::vfs::lookup("", path, true)?;
+#[unsafe(no_mangle)]
+extern "C" fn aios_nv_screen_hold(on: c_int) {
+    crate::fbcon::hold(on != 0);
+}
+
     let len = ino.meta().size as usize;
     let mut b = Blob { va: 0, pages: Vec::with_capacity(len.div_ceil(PGSIZE)) };
     let mut at = 0;
@@ -1622,8 +1627,9 @@ fn test() {
         crate::file::register_chrdev(MAJOR, open_test);
         crate::fs::add_dev("nvidia-test", 0o666, false, MAJOR, TEST);
     });
-    println!("nvidia: map {}, queues and timers {}, device {}, file {}", word(map), word(later), edu.map_or("not there", word), word(file));
-    let ok = ok && map && later && edu != Some(false) && file;
+    let screen = crate::fbcon::test_hold();
+    println!("nvidia: map {}, queues and timers {}, device {}, file {}, screen {}", word(map), word(later), edu.map_or("not there", word), word(file), screen.map_or("not there", word));
+    let ok = ok && map && later && edu != Some(false) && file && screen != Some(false);
 
     let t0 = crate::timer::uptime_ns();
     let mut bad = "";

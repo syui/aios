@@ -50,7 +50,7 @@ LOUD(os_pci_remove)
 // ---- 調べもの、ノート PC の画面の切りかえ、I2C ----
 
 NO(nv_i2c_add_adapter) NO(nv_i2c_del_adapter) NO(os_add_record_for_crashLog) NO(os_dbg_breakpoint)
-NO(os_delete_record_for_crashLog) NO(os_disable_console_access) NO(os_enable_console_access)
+NO(os_delete_record_for_crashLog)
 NOSUP(nv_acpi_ddc_method) NOSUP(nv_acpi_dod_method) NOSUP(nv_acpi_mux_method) NOSUP(nv_acpi_rom_method)
 NOSUP(nv_emit_tracepoint_gpu_op_event) NOSUP(nv_pci_read_gpu_pdi_from_dvsec) NOSUP(os_allocate_temporary_file)
 NOSUP(os_write_file)

@@ -704,6 +704,18 @@ void NV_API_CALL nv_get_screen_info(nv_state_t *nv, NvU64 *pa, NvU32 *w, NvU32 *
     *size = (NvU64)g[1] * g[2];
 }
 
+// RM は、画面を映している GPU を起こすあいだと止めるあいだに頼む (Linux の console_lock)。GSP が BAR1 を用意する途中に、そこを
+// 通して字を書くと、BAR1 がこわれたままになる
+void NV_API_CALL os_disable_console_access(void)
+{
+    aios_nv_screen_hold(1);
+}
+
+void NV_API_CALL os_enable_console_access(void)
+{
+    aios_nv_screen_hold(0);
+}
+
 void NV_API_CALL nv_get_updated_emu_seg(NvU32 *start, NvU32 *end)
 {
 }

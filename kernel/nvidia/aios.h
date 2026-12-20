@@ -64,6 +64,7 @@ void aios_nv_unmap(void *va, aios_u64 n);
 // ファイルをまるごと読む。答えは put_file に返すもの (読めなければ NULL)
 void *aios_nv_file(const char *path, const void **p, aios_u32 *len);
 // ファームウェアの画面: 物理の番地 (0 ならない) と、幅、高さ、1 行のバイト
+void aios_nv_screen_hold(int on); // カーネルの字が画面のメモリにさわらないように
 void aios_nv_screen(aios_u64 *base, aios_u32 *whp);
 void aios_nv_put_file(void *h);
 

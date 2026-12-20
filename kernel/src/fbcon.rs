@@ -176,6 +176,8 @@ struct Con {
     private: bool,
     args: [u16; 8],
     nargs: usize,
+    /// 画面のメモリにさわらない (hold)
+    held: bool,
     /// 同じ画面を使うもの (simpledrm) に、GPU のドライバが画面を持ったことを知らせる口
     gone: Option<fn()>,
 }
@@ -207,6 +209,7 @@ static CON: SpinLock<Con> = SpinLock::new(Con {
     private: false,
     args: [0; 8],
     nargs: 0,
+    held: false,
     gone: None,
 });
 /// 画面の字: ない (ロックも取らない)、出している、覚えるだけ (simpledrm でだれかが映している)
@@ -298,8 +301,43 @@ pub fn pause(on: bool) {
     }
 }
 
+/// 画面のメモリにさわらないようにする (Linux の console_lock: GPU のドライバが、GPU を起こすあいだ頼む)。戻ったら、書いている
+/// 途中の CPU もない。字は覚えておいて、やめたら描く
+#[cfg(aios_nvidia)]
+pub fn hold(on: bool) {
+    let mut c = CON.lock();
+    c.held = on;
+    if shown() {
+        c.draw();
+    }
+}
+
+/// hold のたしかめ (aios.nvidia=test): そのあいだは字を出しても画面のメモリは変わらず、やめたら変わる。画面がなければ None
+#[cfg(aios_nvidia)]
+pub fn test_hold() -> Option<bool> {
+    let sum = || {
+        let c = CON.lock();
+        // SAFETY: init の写した画面の中
+        (0..c.h * c.stride).fold(0u64, |a, k| a.rotate_left(5) ^ unsafe { (c.va as *const u32).add(k).read_volatile() } as u64)
+    };
+    if !shown() {
+        return None;
+    }
+    hold(true);
+    let before = sum();
+    println!("console: held");
+    let kept = sum() == before;
+    hold(false);
+    Some(kept && sum() != before)
+}
+
 /// カーネルが落ちた (lastwords.rs: 動いている CPU は 1 つだけ): simpledrm の映しているものの上に、字を
 pub fn panic() {
+    #[cfg(aios_nvidia)]
+    if shown() {
+        CON.force_unlock();
+        hold(false);
+    }
     if MODE.load(Ordering::Acquire) == PAUSED {
         CON.force_unlock();
         pause(false);
@@ -603,6 +641,9 @@ impl Con {
 
     /// cells と shown のちがうますを描く
     fn draw(&mut self) {
+        if self.held {
+            return;
+        }
         let s = self.scale;
         for row in 0..self.rows {
             let cell = |c: &Con, col: usize| {
