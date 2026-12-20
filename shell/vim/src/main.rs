@@ -23,7 +23,7 @@ const VIM: &[Arg] = &[
     arg("file", Str, "このファイルを開く (もう開いていれば、その窓に移る)。life.go:20 なら 20 行目へ。vim が動いていなければ、画面に新しい窓で起こす"),
     arg("old", Str, "置きかえるもの (vim の中身にぴったり 1 つあること。長ければ、頭と終わりの行だけ書いて、あいだは ... だけの行に。字下げだけのちがいは、ファイルに合わせる。空なら、空のファイルに new を書く)"),
     arg("new", Str, "かわりに入れるもの (空なら消す)"),
-    arg("edits", Objs(EDIT), "いくつも置きかえる (上から順に。しくじったら、そこで止まる)"),
+    arg("edits", Objs(EDIT), "いくつも置きかえる (上から順に。ぜんぶか、なにもしないか)"),
     arg("pace", Int, "new を打って見せる: 1 文字に何 ms か (10 くらい。人が画面を見ているとき)。なければ一度に"),
     arg("ex", Str, "ex コマンド (w、wa、%s/a/b/g、u、cd DIR など)。出たものは out に"),
     arg("run", Str, "変えたものをみな保存して、このコマンドを vim のいまのディレクトリで動かし、終わるのを待つ (go test、make など。下の窓にも出る)。{status, ms, out, errors (path:行:桁: わけ)}。しくじれば、はじめのエラーの行に移って、まわりのソースも。!! なら前と同じコマンド"),
@@ -223,17 +223,16 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     }
     // いくつも変えたら、書いたものを送りかえさずに、場所だけ
     let text = if edits.len() > 1 && r["parts"].as_array().is_some_and(|p| p.iter().all(|x| x["at"].is_u64())) { spots(&r) } else { parts(&r) };
-    if edits.len() > 1 && failed {
-        // ここまでは変えた (保存はまだ)
-        let done = r["parts"].as_array().map_or(0, |p| p.iter().filter(|x| x["at"].is_u64()).count());
-        if done < edits.len() {
-            r["error"] = json!(format!("edit {} of {}: {}", done + 1, edits.len(), s(&r, "error")));
-        }
-        r["changed"] = json!(done);
+    let bad = r.as_object_mut().unwrap().remove("bad").and_then(|n| n.as_u64());
+    if let Some(n) = bad.filter(|_| edits.len() > 1) {
+        r["error"] = json!(format!("nothing was changed. edit {} of {}: {}", n + 1, edits.len(), s(&r, "error")));
+    } else if failed && bad.is_none() && !edits.is_empty() {
+        // 変えたあと (ex など) でしくじった。保存はまだ
+        r["changed"] = json!(r["parts"].as_array().map_or(0, |p| p.iter().filter(|x| x["at"].is_u64()).count()));
     }
     let o = r.as_object_mut().unwrap();
     o.remove("parts");
-    if !notes.is_empty() {
+    if !notes.is_empty() && bad.is_none() {
         o.insert("note".into(), json!(notes.join("; ")));
     }
     if !edits.is_empty() && !failed {
@@ -269,45 +268,29 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     Ok(r)
 }
 
-/// AishVim(q)。old がぴったりなければ、合うところを探して (fit)、そこからあとをもう 1 度
+/// AishVim(q)。old がぴったりなければ、合うところを探して (fit)、もう 1 度 (どれかがだめなら、vim はまだ何も変えていない)
 fn edited(server: &str, q: &mut Value, notes: &mut Vec<String>) -> Result<Value, String> {
-    let mut done: Vec<Value> = vec![];
-    let mut again = false;
+    let mut fitted = vec![];
     loop {
         let mut r = call(server, q)?;
-        let mut parts = r["parts"].as_array().cloned().unwrap_or_default();
-        let lost = r.as_object_mut().unwrap().remove("lost").unwrap_or_default();
-        let n = lost["n"].as_u64().unwrap_or(0) as usize;
-        if !lost.is_null() && !(again && n == 0) {
-            let lines: Vec<&str> = lost["text"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).collect();
-            let text = lines.join("\n") + "\n";
-            let mut left = q["edits"].as_array().unwrap()[n..].to_vec();
-            match fit(&text, s(&left[0], "old"), s(&left[0], "new")) {
-                Ok(f) => {
-                    left[0]["old"] = json!(&text[f.at]);
-                    left[0]["new"] = json!(f.new);
-                    notes.push(f.note);
-                    q["edits"] = json!(left);
-                    q.as_object_mut().unwrap().remove("file");
-                    // n が 0 なら、parts は見えている行
-                    done.extend(parts.into_iter().take(n));
-                    again = true;
-                    continue;
+        let (n, lost) = (r["bad"].as_u64().unwrap_or(0) as usize, r.as_object_mut().unwrap().remove("lost"));
+        let Some(Value::String(text)) = lost.filter(|_| !fitted.contains(&n)) else { return Ok(r) };
+        let e = &mut q["edits"][n];
+        match fit(&text, s(e, "old"), s(e, "new")) {
+            Ok(f) => {
+                (e["old"], e["new"]) = (json!(&text[f.at]), json!(f.new));
+                notes.push(f.note);
+                fitted.push(n);
+            }
+            Err(why) => {
+                // わけに中身が入っていれば、見えている行はいらない
+                if !why.is_empty() {
+                    r["error"] = json!(format!("{}: {}", s(&r, "error"), why));
+                    r.as_object_mut().unwrap().remove("parts");
                 }
-                Err(e) if e.is_empty() => {}
-                // わけに中身が入っているので、見えている行はいらない
-                Err(e) => {
-                    r["error"] = json!(format!("{}: {}", s(&r, "error"), e));
-                    parts.truncate(n);
-                    r["parts"] = json!(parts);
-                }
+                return Ok(r);
             }
         }
-        if !done.is_empty() {
-            done.append(&mut parts);
-            r["parts"] = json!(done);
-        }
-        return Ok(r);
     }
 }
 

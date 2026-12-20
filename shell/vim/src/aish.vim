@@ -56,13 +56,9 @@ function! AishVim(a)
     if has_key(a:a, 'file')
       call AishVimOpen(a:a.file, get(a:a, 'at', 0))
     endif
+    call AishVimTry(get(a:a, 'edits', []), r)
     for e in get(a:a, 'edits', [])
       if has_key(e, 'file') | call AishVimOpen(e.file, 0) | endif
-      if !AishVimHas(e.old)
-        " ぴったりのところがなければ、中身ごと返す (main.rs が、字下げのちがいや ... で探して、のこりをもう 1 度)
-        let r.lost = {'n': len(seen), 'text': line2byte(line('$')) < 4000000 ? getline(1, '$') : []}
-        throw 'old is not in ' . expand('%:.')
-      endif
       call add(seen, AishVimEdit(e.old, e.new, a:a.pace))
       call AishVimGlow(seen[-1].at, seen[-1].changed)
     endfor
@@ -116,30 +112,45 @@ function! AishVimOpen(file, at)
     normal! ^zz
   endif
 endfunction
-function! AishVimHas(old)
-  return a:old ==# '' || stridx(join(getline(1, '$'), "\n") . "\n", a:old) >= 0
+" edits を、先に写しの上でためす (ぜんぶか、なにもしないか)。だめなら r.bad に何番目か。ぴったりのところがないときは、そのときの
+" 中身を r.lost に (main.rs が、字下げのちがいや ... で探して、もう 1 度)
+function! AishVimTry(edits, r)
+  let [b, text] = [bufnr(), {}]
+  for n in range(len(a:edits))
+    let [e, a:r.bad] = [a:edits[n], n]
+    if has_key(e, 'file')
+      let b = bufadd(e.file)
+      call bufload(b)
+    endif
+    let name = bufname(b) ==# '' ? 'the buffer' : fnamemodify(bufname(b), ':.')
+    let t = has_key(text, b) ? text[b] : join(getbufline(b, 1, '$'), "\n") . "\n"
+    let i = e.old ==# '' ? 0 : stridx(t, e.old)
+    if e.old ==# ''
+      if t !=# "\n" | throw 'old is empty, but ' . name . ' is not' | endif
+      let t = ''
+    elseif i < 0
+      let a:r.lost = strlen(t) < 4000000 ? t : ''
+      throw 'old is not in ' . name
+    endif
+    let at = [i]
+    while e.old !=# '' && stridx(t, e.old, at[-1] + 1) >= 0 && len(at) < 10
+      call add(at, stridx(t, e.old, at[-1] + 1))
+    endwhile
+    if len(at) > 1 | throw 'old is in ' . name . ' more than once: lines ' . join(map(at, {_, x -> count(strpart(t, 0, x), "\n") + 1}), ', ') | endif
+    let t = strpart(t, 0, i) . e.new . strpart(t, i + strlen(e.old))
+    let text[b] = t =~# '\n$' ? t : t . "\n"
+  endfor
+  if has_key(a:r, 'bad') | unlet a:r.bad | endif
 endfunction
-" old (ぴったり 1 つあること) を new に。変わった行だけを書くので、u 1 回で戻り、ほかの行のしるしも残る
+" old (ぴったり 1 つあることは AishVimTry が見た) を new に。変わった行だけを書くので、u 1 回で戻り、ほかの行のしるしも残る
 " 答えは、変わったところとまわり 2 行 (長ければ、頭と終わりだけ)
 function! AishVimEdit(old, new, pace)
   " ここで undo を区切る (:help undo-break)。まえに変えたものは、つぎの u で
   let &g:undolevels = &g:undolevels
   let was = getline(1, '$')
-  if a:old ==# ''
-    if was !=# [''] | throw 'old is empty, but ' . (expand('%') ==# '' ? 'the buffer' : expand('%:.')) . ' is not' | endif
-    let text = a:new
-  else
-    let text = join(was, "\n") . "\n"
-    let i = stridx(text, a:old)
-    let at = [i]
-    while stridx(text, a:old, at[-1] + 1) >= 0 && len(at) < 10
-      call add(at, stridx(text, a:old, at[-1] + 1))
-    endwhile
-    if len(at) > 1
-      throw 'old is in ' . expand('%:.') . ' more than once: lines ' . join(map(at, {_, x -> count(strpart(text, 0, x), "\n") + 1}), ', ')
-    endif
-    let text = strpart(text, 0, i) . a:new . strpart(text, i + strlen(a:old))
-  endif
+  let text = a:old ==# '' ? '' : join(was, "\n") . "\n"
+  let i = a:old ==# '' ? 0 : stridx(text, a:old)
+  let text = strpart(text, 0, i) . a:new . strpart(text, i + strlen(a:old))
   let now = split(text, "\n", 1)
   if len(now) > 1 && now[-1] ==# '' | call remove(now, -1) | endif
   let most = min([len(was), len(now)])
