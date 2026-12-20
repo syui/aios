@@ -400,7 +400,7 @@ impl Me {
         let server = (1..).map(name).find(|n| !all.iter().any(|x| x.eq_ignore_ascii_case(n))).unwrap();
         let window = aiterm::free("vim");
         let fail = |e: String| format!("no vim to talk to{}, and no window for one: {}", self.place(), e);
-        aiterm::open(&window, "120x36", &self.room, at, &format!("vim --servername {}", server)).map_err(|e| fail(e.to_string()))?;
+        aiterm::open(&window, "120x36", "", &self.room, at, &format!("vim --servername {}", server)).map_err(|e| fail(e.to_string()))?;
         let t0 = Instant::now();
         while t0.elapsed() < WAIT {
             // 名前は、vim がかえることがある (パッケージの plugin/aish.vim の、古いもの)

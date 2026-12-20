@@ -8,7 +8,8 @@
 //   背景は少し透けて、うしろの壁紙や窓が見える (字と、色のついた升目と、カーソルは透けない)。--opacity 1 で透けない
 //   aibox の部屋を選んであれば、シェルはその部屋の中 (aibox term)。-e のコマンドは、いつも外
 //   外から使う: 同じユーザーのプログラムが、窓の名前 (--name、なければ番号) を選んで、字を送り、画面を字で読む (door.rs)
-//   aiterm [--name 名前] [--opacity 0..1] [-e コマンド...]
+//   aiterm [--name 名前] [--size 桁x行] [--at 場所] [--opacity 0..1] [-e コマンド...]
+//   --at: aiwm の画面のどこに、浮かせて出すか。left right top bottom center と、2 つを - でつないだもの (top-right)
 #[path = "../lib/door.rs"]
 mod door;
 #[path = "../lib/glyph.rs"]
@@ -159,7 +160,7 @@ struct App {
 }
 
 fn usage(why: &str) -> ! {
-    eprintln!("usage: aiterm [--name name] [--size COLSxROWS] [--opacity 0..1] [-e command...] ({}?)", why);
+    eprintln!("usage: aiterm [--name name] [--size COLSxROWS] [--at PLACE] [--opacity 0..1] [-e command...] ({}?)", why);
     exit(2)
 }
 
@@ -173,6 +174,7 @@ fn main() {
     let mut opacity = OPACITY;
     let mut name = None;
     let mut size = (80, 24);
+    let mut at = None;
     let mut cmd: Vec<String> = vec![];
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -184,6 +186,10 @@ fn main() {
             "--size" => match args.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
                 Some((w, h)) if (10..=1000).contains(&w) && (3..=1000).contains(&h) => size = (w, h),
                 _ => usage("--size 120x36"),
+            },
+            "--at" => match args.next().and_then(|v| place_of(&v)) {
+                Some(p) => at = Some(p),
+                None => usage("--at left, right, top, bottom, center or two of them: top-right"),
             },
             "--opacity" => match args.next().and_then(|v| v.parse().ok()).filter(|v| (0.0..=1.0).contains(v)) {
                 Some(v) => opacity = v,
@@ -278,7 +284,7 @@ fn main() {
         title: "aiterm".into(),
         door,
     };
-    app.setup();
+    app.setup(at);
     app.spawn(&cmd);
     app.run();
 }
@@ -290,8 +296,8 @@ impl App {
         id
     }
 
-    /// グローバルを集めて、窓を作る
-    fn setup(&mut self) {
+    /// グローバルを集めて、窓を作る。at は、窓を出す場所 (aiwm でなければ、きかない)
+    fn setup(&mut self, at: Option<(i32, i32)>) {
         let reg = self.new_id();
         self.conn.send(1, 1, &[Arg::O(reg)]);
         let sync = self.new_id();
@@ -305,6 +311,7 @@ impl App {
                 globals.push((name, iface, ver));
             }
         });
+        let mut placer = 0;
         for (name, iface, ver) in globals {
             let want = match iface.as_str() {
                 "wl_compositor" => 4,
@@ -313,6 +320,7 @@ impl App {
                 "xdg_wm_base" => 2,
                 "zwp_text_input_manager_v3" => 1,
                 "wl_data_device_manager" => 3,
+                "ai_place_manager_v1" if at.is_some() => 1,
                 _ => continue,
             };
             let id = self.new_id();
@@ -323,6 +331,7 @@ impl App {
                 "wl_seat" => self.seat = id,
                 "zwp_text_input_manager_v3" => self.ti_manager = id,
                 "wl_data_device_manager" => self.data_manager = id,
+                "ai_place_manager_v1" => placer = id,
                 _ => self.wm_base = id,
             }
         }
@@ -338,6 +347,9 @@ impl App {
         self.conn.send(self.xdg, 1, &[Arg::O(self.toplevel)]);
         self.conn.send(self.toplevel, 2, &[Arg::S(&self.title)]);
         self.conn.send(self.toplevel, 3, &[Arg::S("aiterm")]);
+        if let Some((x, y)) = at.filter(|_| placer != 0) {
+            self.conn.send(placer, 0, &[Arg::O(self.surface), Arg::I(x), Arg::I(y)]);
+        }
         if self.seat != 0 {
             self.keyboard = self.new_id();
             self.conn.send(self.seat, 1, &[Arg::O(self.keyboard)]);
@@ -1209,6 +1221,25 @@ fn put(fd: RawFd, b: &[u8]) -> Result<usize, ()> {
     Ok(done)
 }
 
+/// 場所の名前を、あいているところの左から・上から何千分の 1 か、に
+fn place_of(s: &str) -> Option<(i32, i32)> {
+    let (mut x, mut y) = (None, None);
+    for word in s.split('-') {
+        let (which, v) = match word {
+            "left" => (&mut x, 0),
+            "right" => (&mut x, 1000),
+            "top" => (&mut y, 0),
+            "bottom" => (&mut y, 1000),
+            "center" if s == word => return Some((500, 500)),
+            _ => return None,
+        };
+        if which.replace(v).is_some() {
+            return None;
+        }
+    }
+    Some((x.unwrap_or(500), y.unwrap_or(500)))
+}
+
 /// 背景の色 rgb を、濃さ opacity の ARGB (premultiplied) に
 fn glass(rgb: u32, opacity: f32) -> u32 {
     let a = (opacity * 255.0).round() as u32;
@@ -1308,6 +1339,16 @@ mod tests {
         assert_eq!(seen('⢠'), [(1, 2), (1, 3)]);
         assert_eq!(seen('⡄'), [(0, 2), (0, 3)]);
         assert_eq!(seen('⣿').len(), 8);
+    }
+
+    #[test]
+    fn places() {
+        for (name, at) in [("right", (1000, 500)), ("top", (500, 0)), ("top-right", (1000, 0)), ("left-bottom", (0, 1000)), ("center", (500, 500))] {
+            assert_eq!(place_of(name), Some(at), "{}", name);
+        }
+        for bad in ["", "up", "left-right", "top-top", "center-left", "left-center", "top-left-right"] {
+            assert_eq!(place_of(bad), None, "{}", bad);
+        }
     }
 
     #[test]

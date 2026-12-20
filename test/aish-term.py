@@ -13,6 +13,9 @@ spec = importlib.util.spec_from_file_location('wall', ROOT + '/test/aiwm-wall.py
 wall = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wall)
 check, vm = wall.check, wall.vm
+spec = importlib.util.spec_from_file_location('float', ROOT + '/test/aiwm-float.py')
+fl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fl)
 
 TGT = os.environ.get('CARGO_TARGET_DIR', ROOT + '/desktop/target') + '/aarch64-unknown-linux-musl/release'
 PLUGIN = os.path.join(os.environ.get('CARGO_TARGET_DIR', ROOT + '/shell/target'), 'aarch64-unknown-linux-musl/release/aish-term')
@@ -150,6 +153,18 @@ def steps(q):
     check('a killed one leaves a file, not a window', 'aiterm.ai' in r[0] and 'no aiterm window' in r[1].get('error', ''), r)
     r = term(open='ai')
     check('  and its name can be used again', r.get('window') == 'ai', r)
+    # 窓を出す場所: 題の帯と線 (30 と 1) の内側に、升目のまわり 4 画素。画面の端からは 8 画素
+    bar = int(re.search(r'const BAR_H: i32 = (\d+)', open(ROOT + '/desktop/src/bin/aiwm.rs').read())[1])
+    paint = "clear; printf '\\033[48;2;255;0;255m          \\033[0m'; sleep 1000<CR>"
+    for place, wide, tall in (('top-right', 1, 0), ('left-bottom', 0, 1), ('center', 0.5, 0.5)):
+        term(open='put', size='40x10', place=place)
+        term(window='put', keys=paint)
+        (x, y, w, h), (sw, sh_, _) = fl.box((0xff, 0, 0xff)), fl.shot()
+        free = (sw - 18 - 4 * w - 8, sh_ - bar - 16 - 32 - 10 * h - 8)
+        got = (x - 4 - 9, y - 4 - bar - 8 - 31)
+        check('a window at the %s' % place, all(abs(g - f * k) <= 1 for g, f, k in zip(got, free, (wide, tall))), (got, free))
+        term(window='put', keys='<C-c>exit 0<CR>')
+    check('  a place that is not one', 'place' in term(open='put', place='up').get('error', ''), '')
     r = terms(dict(open='none', room='nothere'), dict(keys='<CR>'))
     check('no such room: the window tells', r[0].get('ended') is True and 'no such room' in r[0]['text'] and r[1] == {'window': 'none', 'closed': True}, r)
 

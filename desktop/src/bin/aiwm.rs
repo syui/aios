@@ -11,7 +11,8 @@
 //   zwp_relative_pointer_manager_v1 と zwp_pointer_constraints_v1 (ゲームなど: マウスの動きそのものと、ポインタを留める)、
 //   クリップボード (wl_data_device と、作業中の窓でなくても読み書きできる ext_data_control_manager_v1: aiclip など。ドラッグはまだ)、
 //   zwlr_foreign_toplevel_manager_v1 (窓の一覧と、どれが作業中か: aikey など)、
-//   ai_capture_manager_v1 (画面を録る。aiwm のもの: lib/capture.rs。aivideo が使う)。
+//   ai_capture_manager_v1 (画面を録る。aiwm のもの: lib/capture.rs。aivideo が使う)、
+//   ai_place_manager_v1 (自分の窓を、浮かせて画面のどこに出すか。aiwm のもの: aiterm --at)。
 //   GPU のバッファを plane に出せる装置 (NVIDIA) では、ほかに zwp_linux_dmabuf_v1、wp_linux_drm_syncobj_manager_v1 (explicit sync)、
 //   wp_presentation: Vulkan や EGL の窓 (lib/dma.rs)
 // クライアントの絵が wl_shm のバッファなら、commit のときに写して、すぐ release する。
@@ -115,7 +116,7 @@ const SMALLEST: (i32, i32) = (120, 64);
 const KEEP: i32 = 64;
 
 // グローバル (wl_registry で見せるもの): (名前, インターフェース, 版)
-const GLOBALS: [(u32, &str, u32); 20] = [
+const GLOBALS: [(u32, &str, u32); 21] = [
     (1, "wl_compositor", 4),
     (2, "wl_shm", 1),
     (3, "wl_seat", 5),
@@ -143,6 +144,8 @@ const GLOBALS: [(u32, &str, u32); 20] = [
     (19, "zwlr_foreign_toplevel_manager_v1", 1),
     // 画面を録る (lib/capture.rs)
     (20, capture::MANAGER, 1),
+    // 窓の場所
+    (21, "ai_place_manager_v1", 1),
 ];
 const OUTPUT: u32 = 4;
 const DMABUF: u32 = 11;
@@ -231,6 +234,7 @@ enum Obj {
     /// zwp_virtual_keyboard_v1
     VirtualKeyboard,
     CaptureManager,
+    PlaceManager,
     /// ai_capture_v1 (中身は Wm::captures)
     Capture,
 }
@@ -291,6 +295,7 @@ enum K {
     VkManager,
     VirtualKeyboard,
     CaptureManager,
+    PlaceManager,
     Capture,
 }
 
@@ -349,6 +354,7 @@ fn kind(o: &Obj) -> K {
         Obj::VkManager => K::VkManager,
         Obj::VirtualKeyboard => K::VirtualKeyboard,
         Obj::CaptureManager => K::CaptureManager,
+        Obj::PlaceManager => K::PlaceManager,
         Obj::Capture => K::Capture,
     }
 }
@@ -575,6 +581,8 @@ struct Surface {
     /// xdg_toplevel.set_parent の親 (ダイアログ)、set_app_id、set_min_size / set_max_size
     parent_top: Option<u32>,
     app_id: String,
+    /// ai_place_manager_v1 の place: 浮かせて、ここに出す (あいているところの千分率)
+    place: Option<(i32, i32)>,
     min_size: (i32, i32),
     max_size: (i32, i32),
     /// 透けない絵 (XRGB): 重ねるときに 1 画素ずつ混ぜず、そのまま写す
@@ -1874,6 +1882,7 @@ impl Wm {
                     18 => Obj::ControlManager,
                     19 => Obj::WindowManager,
                     20 => Obj::CaptureManager,
+                    21 => Obj::PlaceManager,
                     DMABUF if offers(name) => Obj::DmabufManager,
                     SYNCOBJ if offers(name) => Obj::SyncManager,
                     PRESENTATION if offers(name) => Obj::Presentation,
@@ -2070,6 +2079,14 @@ impl Wm {
                 }
             }
             (K::CaptureManager | K::Capture, _) => {}
+            // ai_place_manager_v1: place (0) surface と、あいているところの左から・上から何千分の 1 か (窓を出す前に)
+            (K::PlaceManager, 0) => {
+                let (sid, x, y) = (m.uint(), m.int(), m.int());
+                if let Some(s) = c.surfaces.get_mut(&sid) {
+                    s.place = Some((x.clamp(0, 1000), y.clamp(0, 1000)));
+                }
+            }
+            (K::PlaceManager, _) => {}
             (K::Compositor, 0) => {
                 let sid = new_obj!(Obj::Surface);
                 c.surfaces.insert(sid, Surface::default());
@@ -3249,10 +3266,10 @@ impl Wm {
         self.relayout();
     }
 
-    /// 新しい窓を浮かせるか: 親がある (ダイアログ)、大きさが決まっている、for_window で決めた app_id
+    /// 新しい窓を浮かせるか: 親がある (ダイアログ)、大きさが決まっている、場所を言った、for_window で決めた app_id
     fn wants_float(&self, w: Win) -> bool {
         let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
-        s.parent_top.is_some() || (s.min_size.0 > 0 && s.min_size == s.max_size) || named(&self.config.float_apps, &s.app_id)
+        s.parent_top.is_some() || (s.min_size.0 > 0 && s.min_size == s.max_size) || s.place.is_some() || named(&self.config.float_apps, &s.app_id)
     }
 
     /// 新しい窓を壁紙の層に置くか (for_window で決めた app_id。その窓のダイアログはふつうに浮かせる)
@@ -3353,7 +3370,7 @@ impl Wm {
         (gw.max(1), gh.max(1))
     }
 
-    /// 浮いた窓を、親の窓 (なければ窓を並べるところ) の真ん中に置く。絵がまだなければ置かない
+    /// 浮いた窓を、言われた場所か、親の窓 (なければ窓を並べるところ) の真ん中に置く。絵がまだなければ置かない
     fn place_float(&mut self, w: Win) {
         let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return };
         if s.iw == 0 {
@@ -3363,6 +3380,12 @@ impl Wm {
         let out = self.out_of(w.client, w.surface);
         let a = parent.unwrap_or_else(|| self.area(out));
         let (fw, fh) = self.float_size(w);
+        if let Some((x, y)) = s.place {
+            let a = inner(self.area(out));
+            let at = (a.x + (a.w - fw).max(0) * x / 1000, a.y + (a.h - fh).max(0) * y / 1000);
+            self.float_at.insert((w.client, w.surface), at);
+            return;
+        }
         let (o, top) = (self.outs[out].rect, self.float_top(out));
         let room = Rect { x: o.x, y: top, w: o.w, h: o.y + o.h - top };
         let Rect { mut x, mut y, .. } = room.hold(Rect { x: a.x + (a.w - fw) / 2, y: a.y + (a.h - fh + TITLE_H) / 2, w: fw, h: fh });

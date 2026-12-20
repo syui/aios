@@ -14,6 +14,7 @@ const TERM: &[Arg] = &[
     arg("open", Str, "この名前で新しい窓を開いてから (a-z 0-9 - _)。ツール room で言った部屋 (なければ、aibox use で選んである部屋) の、いまのディレクトリで"),
     arg("room", Str, "open の窓を、この aibox の部屋の中に (outside なら外)。つぎからのツールも、その部屋に"),
     arg("size", Str, "open の窓の桁と行 (既定 120x36)"),
+    arg("place", Str, "open の窓を浮かせて、画面のどこに: left right top bottom center か、2 つをつないで top-right など。なければ、ほかの窓とならべる"),
     arg("cmd", Str, "プロンプトで、このコマンドを打って動かし、終わるまで待つ。答えはその出力 (out) と status だけ。何行でもよい。vim など画面をまるごと使うものは、起きたところで画面を返す。窓が vim などでふさがっていたら、run という窓で"),
     arg("keys", Str, "打つもの。そのままの字と、<CR> <Esc> <Tab> <BS> <C-c> <M-x> <Up> <PageDown> など (ls -la<CR>)。< そのものは <lt>"),
     arg("pace", Int, "1 文字に何 ms かけて打つか (30 くらい。人が画面を見ているとき)。なければ一度に"),
@@ -175,7 +176,7 @@ fn term(v: &Value) -> Result<Value, String> {
         }
         new => {
             let room = aiterm::room(s(a, "room"), s(v, "room"))?;
-            open(new, s(a, "size"), &room, at(v, &room))?
+            open(new, s(a, "size"), s(a, "place"), &room, at(v, &room))?
         }
     };
     // 見ただけの窓は覚えない (一覧を見たあとに、知らない窓へ打たない)
@@ -270,7 +271,7 @@ fn spare(room: &str, v: &Value) -> Result<String, String> {
     let free = windows()?.into_iter().find(|(n, w)| (n == "run" || n.starts_with("run-")) && w.is("prompt") && ours(n));
     let to = match free {
         Some((n, _)) => n,
-        None => open(&aiterm::free("run"), "", room, at(v, room))?,
+        None => open(&aiterm::free("run"), "", "", room, at(v, room))?,
     };
     to.clone_into(&mut LAST.lock().unwrap());
     Ok(to)
@@ -425,11 +426,14 @@ fn appeared(was: Option<&Screen>, now: &str, want: &str) -> bool {
 }
 
 /// 新しい窓を開いて、シェルが何か出すまで待つ
-fn open(name: &str, size: &str, room: &str, at: &str) -> Result<String, String> {
+fn open(name: &str, size: &str, place: &str, room: &str, at: &str) -> Result<String, String> {
     let size = if size.is_empty() { "120x36" } else { size };
     let number = |n: &str| n.parse::<u16>().is_ok();
     if !size.split_once('x').is_some_and(|(w, h)| number(w) && number(h)) {
         return Err("size: 120x36".into());
+    }
+    if !place.split('-').all(|w| ["", "left", "right", "top", "bottom", "center"].contains(&w)) {
+        return Err("place: left, right, top, bottom, center or two of them (top-right)".into());
     }
     if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
         return Err("open: a name of a-z, 0-9, - and _".into());
@@ -438,7 +442,7 @@ fn open(name: &str, size: &str, room: &str, at: &str) -> Result<String, String> 
         return Err(format!("window {} is already open: give window, not open", name));
     }
     // ない部屋なら、aibox がわけを言って終わり、aiterm がその窓を残す (ended: true と、その字が答えになる)
-    aiterm::open(name, size, room, at, "").map_err(|e| e.to_string())?;
+    aiterm::open(name, size, place, room, at, "").map_err(|e| e.to_string())?;
     ROOMS.lock().unwrap().insert(name.into(), room.into());
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(8) {

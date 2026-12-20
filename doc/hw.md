@@ -745,6 +745,8 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
   改行で終わらない出力のあとは、プロンプトの前に行をかえる (出力の終わりが消えない)
 - 字と地の色を聞かれたら (OSC 10 と 11 の `?`) 答える。vim は、これで暗い画面の色 (`background=dark`) を選ぶ
 - 窓の大きさは `aiterm --size 桁x行` でも
+- 窓の場所は `aiterm --at right` (left right top bottom center と、2 つを - でつないだ top-right など)。浮かせて、そこに出す。
+  ツール term では open と place。しくみは aiwm だけの `ai_place_manager_v1` で、自分の窓を出すときの場所しか言えない
 - 砂場 (aibox) の中のプログラムは断る (つないだ相手の no_new_privs を SO_PEERPIDFD で見る)。外の端末に打てたら、砂場の外で
   コマンドが動いてしまうので。部屋の中からは、ソケットも見えない
 - たしかめ: `test/aish-term.py --kernel .`

@@ -40,8 +40,8 @@ pub fn is_room(name: &str) -> bool {
 }
 
 /// 新しい窓を、aiwm の画面に (呼んだものが終わっても残る)。room が "" なら外、run は中で動かす sh の行 ("" ならシェル)、
-/// at は、はじめのディレクトリ ("" ならホーム)。開いたかは、呼んだほうが見る
-pub fn open(name: &str, size: &str, room: &str, at: &str, run: &str) -> Result<()> {
+/// at は、はじめのディレクトリ ("" ならホーム)、place は画面のどこに浮かせるか ("" なら aiwm が並べる)。開いたかは、呼んだほうが見る
+pub fn open(name: &str, size: &str, place: &str, room: &str, at: &str, run: &str) -> Result<()> {
     let path = std::env::var("PATH").unwrap_or_default();
     if !path.split(':').any(|d| std::path::Path::new(d).join("aiterm").is_file()) {
         return Err(Error::other("no aiterm here (a sandbox, or a machine without a screen)"));
@@ -49,6 +49,9 @@ pub fn open(name: &str, size: &str, room: &str, at: &str, run: &str) -> Result<(
     let cd = if at.is_empty() { String::new() } else { format!("cd {}; ", quote(at)) };
     let mut c = Command::new("sh");
     c.args(["-c", "exec aiterm \"$@\" < /dev/null > /dev/null 2>&1 &", "sh", "--name", name, "--size", size]);
+    if !place.is_empty() {
+        c.args(["--at", place]);
+    }
     let line = match (room, run) {
         ("", "") => format!("{}exec \"${{SHELL:-/bin/aish}}\"", cd),
         ("", run) => format!("exec sh -lc {}", quote(&format!("{}exec {}", cd, run))),
