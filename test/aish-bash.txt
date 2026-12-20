@@ -122,3 +122,5 @@ echo $(echo $((1<<3)) "a") b	8 a b
 echo $(cat <<< "here)") h	here) h
 eval 'echo $(echo a # it'"'"'s a ) comment'$'\n''echo b)'	a b
 eval 'echo "$(cat <<EOF'$'\n''it'"'"'s ) "open {a,b}'$'\n''EOF'$'\n'')" end'	it's ) "open {a,b} end
+printf '\360\237\x98\200\377' | od -An -tx1 | tr -d ' '; echo -e '\xe3\0201\x82 \101'; echo $'\343\201\x84'; printf -v v '\xe3\x81\x86'; echo "$v"; printf '%b\n' '\0343\0201\0210' 'あ\u3044'	f09f9880ff|あ \101|い|う|え|あい
+printf '%3b|%-3b|%.1b|%.2s|\n' '\xe3\x81\x82' い うえ おかき	  あ|い  |う|おか|

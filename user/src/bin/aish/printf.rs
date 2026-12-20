@@ -6,9 +6,10 @@
 use std::ffi::CString;
 
 /// FORMAT と引数から出力を作る。(出力, ステータス)。started はシェルが起きた時刻 (秒)
-pub fn format(fmt: &str, args: &[String], started: i64) -> (String, i32) {
+/// 出力はバイト: \360 や \xf0 は、UTF-8 の字でなく、その 1 バイト
+pub fn format(fmt: &str, args: &[String], started: i64) -> (Vec<u8>, i32) {
     let f: Vec<char> = fmt.chars().collect();
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut st = 0;
     let mut ai = 0;
     loop {
@@ -18,14 +19,14 @@ pub fn format(fmt: &str, args: &[String], started: i64) -> (String, i32) {
             match f[i] {
                 '\\' => {
                     let (s, n, stop) = escape(&f[i + 1..], false);
-                    out.push_str(&s);
+                    out.extend(s);
                     i += 1 + n;
                     if stop {
                         return (out, st);
                     }
                 }
                 '%' if f.get(i + 1) == Some(&'%') => {
-                    out.push('%');
+                    out.push(b'%');
                     i += 2;
                 }
                 '%' => {
@@ -48,7 +49,7 @@ pub fn format(fmt: &str, args: &[String], started: i64) -> (String, i32) {
                     }
                 }
                 c => {
-                    out.push(c);
+                    put(&mut out, c);
                     i += 1;
                 }
             }
@@ -62,7 +63,7 @@ pub fn format(fmt: &str, args: &[String], started: i64) -> (String, i32) {
 }
 
 /// % のあと (from から): 1 つの変換をして、(次の位置, \c で止まるか)。分からない字なら None
-fn spec(f: &[char], from: usize, next: &mut dyn FnMut() -> Option<String>, out: &mut String, st: &mut i32, started: i64) -> Option<(usize, bool)> {
+fn spec(f: &[char], from: usize, next: &mut dyn FnMut() -> Option<String>, out: &mut Vec<u8>, st: &mut i32, started: i64) -> Option<(usize, bool)> {
     let mut i = from;
     let mut flags = String::new();
     while i < f.len() && "-+ #0".contains(f[i]) {
@@ -82,7 +83,7 @@ fn spec(f: &[char], from: usize, next: &mut dyn FnMut() -> Option<String>, out: 
             "-2" => started,
             s => num(s, st),
         };
-        out.push_str(&strftime(&tf, t));
+        out.extend(strftime(&tf, t).bytes());
         return Some((end + 2, false));
     }
     let mut width = String::new();
@@ -120,58 +121,41 @@ fn spec(f: &[char], from: usize, next: &mut dyn FnMut() -> Option<String>, out: 
     }
     let conv = *f.get(i)?;
     let left = flags.contains('-');
-    let pad = |s: String| -> String {
+    // 幅と精度は、字で数える (字のはじめのバイトを数える)
+    let head = |b: &u8| b & 0xc0 != 0x80;
+    let mut pad = |mut s: Vec<u8>| {
         let w: usize = width.parse().unwrap_or(0);
-        let n = s.chars().count();
-        if n >= w {
-            s
-        } else if left {
-            s + &" ".repeat(w - n)
-        } else {
-            " ".repeat(w - n) + &s
-        }
+        let space = vec![b' '; w.saturating_sub(s.iter().filter(|b| head(b)).count())];
+        s.splice(if left { s.len()..s.len() } else { 0..0 }, space);
+        out.extend(s);
     };
-    let cut = |s: String| match &prec {
-        Some(p) => s.chars().take(p.parse().unwrap_or(0)).collect(),
-        None => s,
+    let cut = |mut s: Vec<u8>| {
+        if let Some(p) = &prec {
+            let end = s.iter().enumerate().filter(|(_, b)| head(b)).nth(p.parse().unwrap_or(0)).map_or(s.len(), |(k, _)| k);
+            s.truncate(end);
+        }
+        s
     };
     match conv {
-        's' => out.push_str(&pad(cut(next().unwrap_or_default()))),
-        'q' => out.push_str(&pad(quote(&next().unwrap_or_default()))),
+        's' => pad(cut(next().unwrap_or_default().into_bytes())),
+        'q' => pad(quote(&next().unwrap_or_default()).into_bytes()),
         'b' => {
-            let a: Vec<char> = next().unwrap_or_default().chars().collect();
-            let mut s = String::new();
-            let mut k = 0;
-            let mut stop = false;
-            while k < a.len() {
-                if a[k] == '\\' {
-                    let (e, n, c) = escape(&a[k + 1..], true);
-                    s.push_str(&e);
-                    k += 1 + n;
-                    if c {
-                        stop = true;
-                        break;
-                    }
-                } else {
-                    s.push(a[k]);
-                    k += 1;
-                }
-            }
-            out.push_str(&pad(cut(s)));
+            let (s, stop) = unescape(&next().unwrap_or_default(), true);
+            pad(cut(s));
             if stop {
                 return Some((i + 1, true));
             }
         }
-        'c' => out.push_str(&pad(next().unwrap_or_default().chars().next().map(String::from).unwrap_or_default())),
+        'c' => pad(next().unwrap_or_default().chars().next().map(String::from).unwrap_or_default().into_bytes()),
         'd' | 'i' | 'o' | 'u' | 'x' | 'X' => {
             let n = num(&next().unwrap_or_default(), st);
             let p = prec.as_ref().map_or(String::new(), |p| format!(".{}", p));
-            out.push_str(&c_format(&format!("%{}{}{}ll{}", flags, width, p, conv), Arg::Int(n)));
+            out.extend(c_format(&format!("%{}{}{}ll{}", flags, width, p, conv), Arg::Int(n)).bytes());
         }
         'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'a' | 'A' => {
             let n = float(&next().unwrap_or_default(), st);
             let p = prec.as_ref().map_or(String::new(), |p| format!(".{}", p));
-            out.push_str(&c_format(&format!("%{}{}{}{}", flags, width, p, conv), Arg::Float(n)));
+            out.extend(c_format(&format!("%{}{}{}{}", flags, width, p, conv), Arg::Float(n)).bytes());
         }
         _ => return None,
     }
@@ -260,47 +244,66 @@ fn float(s: &str, st: &mut i32) -> f64 {
     }
 }
 
-/// \ のあと (s): (ほどいた字, 使った字の数, \c か)。in_b は %b の中 (8 進は \0NNN、\c が効く)
-fn escape(s: &[char], in_b: bool) -> (String, usize, bool) {
-    let Some(&c) = s.first() else { return ("\\".into(), 0, false) };
-    let hex = |s: &[char], max: usize| -> (Option<char>, usize) {
-        let n = s.iter().take(max).take_while(|c| c.is_ascii_hexdigit()).count();
-        if n == 0 {
-            return (None, 0);
+fn put(out: &mut Vec<u8>, c: char) {
+    out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+}
+
+/// \ をほどく (%b と echo -e)。octal は \NNN も読むか (echo -e は \0NNN だけ)。(バイト, \c で止まったか)
+pub fn unescape(s: &str, octal: bool) -> (Vec<u8>, bool) {
+    let a: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < a.len() {
+        if a[k] != '\\' || (!octal && matches!(a.get(k + 1), Some('1'..='7'))) {
+            put(&mut out, a[k]);
+            k += 1;
+            continue;
         }
-        let v = u32::from_str_radix(&s[..n].iter().collect::<String>(), 16).unwrap_or(0);
-        (char::from_u32(v), n)
+        let (e, n, stop) = escape(&a[k + 1..], true);
+        out.extend(e);
+        k += 1 + n;
+        if stop {
+            return (out, true);
+        }
+    }
+    (out, false)
+}
+
+/// \ のあと (s): (ほどいたバイト, 使った字の数, \c か)。in_b は %b の中 (8 進は \0NNN、\c が効く)
+fn escape(s: &[char], in_b: bool) -> (Vec<u8>, usize, bool) {
+    let Some(&c) = s.first() else { return (b"\\".into(), 0, false) };
+    let hex = |max: usize| -> Option<(u32, usize)> {
+        let h: String = s[1..].iter().take(max).take_while(|c| c.is_ascii_hexdigit()).collect();
+        Some((u32::from_str_radix(&h, 16).ok()?, 1 + h.len()))
     };
-    let one = |ch: char| (ch.to_string(), 1, false);
+    let one = |b: u8| (vec![b], 1, false);
+    let mut same = vec![b'\\'];
+    put(&mut same, c);
     match c {
-        'n' => one('\n'),
-        't' => one('\t'),
-        'r' => one('\r'),
-        'a' => one('\x07'),
-        'b' => one('\x08'),
-        'f' => one('\x0c'),
-        'v' => one('\x0b'),
-        'e' | 'E' => one('\x1b'),
-        '\\' => one('\\'),
-        '"' if !in_b => one('"'),
-        '\'' if !in_b => one('\''),
-        'c' if in_b => (String::new(), 1, true),
-        'x' => match hex(&s[1..], 2) {
-            (Some(ch), n) => (ch.to_string(), 1 + n, false),
-            _ => ("\\x".into(), 1, false),
-        },
-        'u' | 'U' => match hex(&s[1..], if c == 'u' { 4 } else { 8 }) {
-            (Some(ch), n) => (ch.to_string(), 1 + n, false),
-            _ => (format!("\\{}", c), 1, false),
+        'n' => one(b'\n'),
+        't' => one(b'\t'),
+        'r' => one(b'\r'),
+        'a' => one(7),
+        'b' => one(8),
+        'f' => one(12),
+        'v' => one(11),
+        'e' | 'E' => one(27),
+        '\\' => one(b'\\'),
+        '"' if !in_b => one(b'"'),
+        '\'' if !in_b => one(b'\''),
+        'c' if in_b => (vec![], 1, true),
+        'x' => hex(2).map_or((same, 1, false), |(v, n)| (vec![v as u8], n, false)),
+        'u' | 'U' => match hex(if c == 'u' { 4 } else { 8 }).and_then(|(v, n)| Some((char::from_u32(v)?, n))) {
+            Some((ch, n)) => (ch.to_string().into(), n, false),
+            None => (same, 1, false),
         },
         '0'..='7' => {
             // FORMAT では \NNN、%b では \0NNN (と \NNN)
-            let (skip, max) = if in_b && c == '0' { (1, 3) } else { (0, 3) };
-            let digits: String = s[skip..].iter().take(max).take_while(|c| ('0'..='7').contains(c)).collect();
-            let v = u32::from_str_radix(&digits, 8).unwrap_or(0);
-            ((v as u8 as char).to_string(), skip + digits.len(), false)
+            let skip = (in_b && c == '0') as usize;
+            let digits: String = s[skip..].iter().take(3).take_while(|c| ('0'..='7').contains(c)).collect();
+            (vec![u32::from_str_radix(&digits, 8).unwrap_or(0) as u8], skip + digits.len(), false)
         }
-        _ => (format!("\\{}", c), 1, false),
+        _ => (same, 1, false),
     }
 }
 

@@ -165,10 +165,10 @@ fn is_builtin(args: &[String]) -> bool {
 }
 
 /// 標準出力へ、ためずに書く (ためると、書けなかったものが、あとで別のところへ出る)
-fn put(s: &str) -> bool {
+fn put(s: impl AsRef<[u8]>) -> bool {
     io::stdout().flush().ok();
     let out = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
-    (&*out).write_all(s.as_bytes()).is_ok()
+    (&*out).write_all(s.as_ref()).is_ok()
 }
 
 fn flush() {
@@ -2127,7 +2127,7 @@ impl Shell {
                 }
                 match var {
                     Some(v) => {
-                        if let Err(e) = self.assign(&v, &out) {
+                        if let Err(e) = self.assign(&v, &String::from_utf8_lossy(&out)) {
                             eprintln!("printf: {}", e);
                             return 1;
                         }
@@ -2771,67 +2771,14 @@ fn echo(a: &[String]) -> i32 {
         }
         i += 1;
     }
-    let mut out = a[i..].join(" ");
+    let mut out = a[i..].join(" ").into_bytes();
     if escapes {
-        let mut s = String::new();
-        let mut cs = out.chars().peekable();
-        while let Some(c) = cs.next() {
-            if c != '\\' {
-                s.push(c);
-                continue;
-            }
-            match cs.next() {
-                Some('n') => s.push('\n'),
-                Some('t') => s.push('\t'),
-                Some('r') => s.push('\r'),
-                Some('a') => s.push('\x07'),
-                Some('b') => s.push('\x08'),
-                Some('e') => s.push('\x1b'),
-                Some('v') => s.push('\x0b'),
-                Some('f') => s.push('\x0c'),
-                Some('\\') => s.push('\\'),
-                Some('c') => {
-                    newline = false;
-                    break;
-                }
-                Some('x') if cs.peek().is_some_and(|d| d.is_ascii_hexdigit()) => {
-                    // \xHH (1 か 2 けた)
-                    let mut v = 0u32;
-                    for _ in 0..2 {
-                        match cs.peek() {
-                            Some(d) if d.is_ascii_hexdigit() => {
-                                v = v * 16 + d.to_digit(16).unwrap();
-                                cs.next();
-                            }
-                            _ => break,
-                        }
-                    }
-                    s.push(char::from_u32(v).unwrap_or('?'));
-                }
-                Some('0') => {
-                    let mut v = 0u32;
-                    for _ in 0..3 {
-                        match cs.peek() {
-                            Some(d) if d.is_digit(8) => {
-                                v = v * 8 + d.to_digit(8).unwrap();
-                                cs.next();
-                            }
-                            _ => break,
-                        }
-                    }
-                    s.push(char::from_u32(v).unwrap_or('?'));
-                }
-                Some(o) => {
-                    s.push('\\');
-                    s.push(o);
-                }
-                None => s.push('\\'),
-            }
-        }
-        out = s;
+        let stop;
+        (out, stop) = printf::unescape(&String::from_utf8_lossy(&out), false);
+        newline &= !stop;
     }
     if newline {
-        out.push('\n');
+        out.push(b'\n');
     }
     !put(&out) as i32
 }

@@ -1020,10 +1020,11 @@ pub fn is_reserved(w: &str) -> bool {
 }
 
 /// 変数名として使えるか
-/// $'...' の中のエスケープ
+/// $'...' の中のエスケープ (\xHH と \NNN は 1 バイト。つないで UTF-8 の字になる)
 pub fn ansi_c(s: &str) -> String {
     let cs: Vec<char> = s.chars().collect();
-    let mut out = String::new();
+    let mut out = Vec::new();
+    let put = |out: &mut Vec<u8>, c: char| out.extend(c.encode_utf8(&mut [0; 4]).bytes());
     let mut i = 0;
     let hex = |cs: &[char], i: usize, max: usize| -> (u32, usize) {
         let mut v = 0;
@@ -1036,7 +1037,7 @@ pub fn ansi_c(s: &str) -> String {
     };
     while i < cs.len() {
         if cs[i] != '\\' || i + 1 >= cs.len() {
-            out.push(cs[i]);
+            put(&mut out, cs[i]);
             i += 1;
             continue;
         }
@@ -1044,24 +1045,24 @@ pub fn ansi_c(s: &str) -> String {
         let c = cs[i];
         i += 1;
         match c {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            'a' => out.push('\x07'),
-            'b' => out.push('\x08'),
-            'e' | 'E' => out.push('\x1b'),
-            'f' => out.push('\x0c'),
-            'v' => out.push('\x0b'),
-            '\\' | '\'' | '"' | '?' => out.push(c),
+            'n' => out.push(b'\n'),
+            't' => out.push(b'\t'),
+            'r' => out.push(b'\r'),
+            'a' => out.push(b'\x07'),
+            'b' => out.push(b'\x08'),
+            'e' | 'E' => out.push(b'\x1b'),
+            'f' => out.push(b'\x0c'),
+            'v' => out.push(b'\x0b'),
+            '\\' | '\'' | '"' | '?' => put(&mut out, c),
             'x' => {
                 let (v, n) = hex(&cs, i, 2);
                 i += n;
-                out.push(char::from_u32(v).unwrap_or('?'));
+                out.push(v as u8);
             }
             'u' | 'U' => {
                 let (v, n) = hex(&cs, i, if c == 'u' { 4 } else { 8 });
                 i += n;
-                out.push(char::from_u32(v).unwrap_or('?'));
+                put(&mut out, char::from_u32(v).unwrap_or('?'));
             }
             '0'..='7' => {
                 let mut v = c.to_digit(8).unwrap();
@@ -1071,19 +1072,19 @@ pub fn ansi_c(s: &str) -> String {
                     i += 1;
                     n += 1;
                 }
-                out.push(char::from_u32(v).unwrap_or('?'));
+                out.push(v as u8);
             }
             'c' if i < cs.len() => {
-                out.push(char::from_u32((cs[i] as u32) & 0x1f).unwrap_or('?'));
+                put(&mut out, char::from_u32((cs[i] as u32) & 0x1f).unwrap_or('?'));
                 i += 1;
             }
             _ => {
-                out.push('\\');
-                out.push(c);
+                out.push(b'\\');
+                put(&mut out, c);
             }
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 代入の左: NAME、NAME+、NAME[...]、NAME[...]+
