@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """よその aios の aish --mcp に ssh でつなぐ: bin/aish-ssh.py HOST... (bin/aish-mcp.sh が呼ぶ)。
 
-1 行に 1 つの JSON-RPC をそのまま通す。切れたら、待っていた呼びだしにそう答えて、次の呼びだしでつなぎなおす (やりなおしは
-しない: 終わっていたかもしれない)。つながらないあいだも、道具の一覧は覚えから出す (~/.cache/ai.syui.os/sh)。
+1 行に 1 つの JSON-RPC をそのまま通す。切れたら、待っていた呼びだしにそう答えて (やりなおしはしない: 終わっていたかもしれない)、
+次の呼びだしでつなぎなおし、前にいた部屋とディレクトリに戻ってから動かす。戻れないか、消えた変数を使いそうなら、動かさずに
+そう言う。つながらないあいだも、道具の一覧は覚えから出す (~/.cache/ai.syui.os/sh)。
 HOST がいくつもあれば、前から順に、答えたものに。前とちがうマシンになったら、つぎの呼びだしは動かさずに、そう言う。"""
-import json, os, select, subprocess, sys, time
+import json, os, re, select, shlex, subprocess, sys, time
 
 HOSTS = sys.argv[1:]
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=5',
@@ -33,6 +34,10 @@ class Proxy:
         self.params = {}   # クライアントの initialize の params (つなぎなおすときに)
         self.wait = {}     # 待っている呼びだし: id → method
         self.lost = False  # 切れたことを、まだ言っていない
+        self.room = ''     # いまいる部屋 (外なら '')
+        self.pwd = ''      # いまのディレクトリ (まだ言われていなければ '')
+        self.note = {}     # この呼びだしの答えに添えること: id → 文
+        self.fresh = False  # つなぎなおしてから、まだ前の場所に戻っていない
         self.host = None   # いまつないでいるマシン
         self.told = HOSTS[0]   # クライアントが、そこだと思っているマシン
         try:
@@ -67,22 +72,59 @@ class Proxy:
             why.append('%s: %s' % (self.host, w))
         return ', '.join(why)
 
+    def call(self, method, params, sec):
+        """自分から 1 つ聞いて、その答え (result)。来なければ None"""
+        self.send({'jsonrpc': '2.0', 'id': MINE, 'method': method, 'params': params})
+        end = time.time() + sec
+        while select.select([self.out.fd], [], [], max(0, end - time.time()))[0]:
+            lines = self.out.read()
+            if lines is None:
+                break
+            # ほかの答えは、クライアントのもの (待っているあいだに来たもの)
+            mine = None
+            for m in map(json.loads, filter(None, lines)):
+                if m.get('id') == MINE:
+                    mine = m.get('result') or {}
+                else:
+                    self.answer(m)
+            if mine is not None:
+                return mine
+        return None
+
+    def back(self):
+        """新しい aish で、前にいた部屋とディレクトリに戻る。戻れなかったわけ (戻れたら None)"""
+        room, pwd = self.room, self.pwd
+        self.room, self.pwd = '', ''
+        for name, args, why in [('room', {'name': room}, 'the room %s' % room)] * bool(room) + [('run', {'cmd': 'cd ' + shlex.quote(pwd)}, pwd)] * bool(pwd):
+            r = self.call('tools/call', {'name': name, 'arguments': args}, 40)
+            if r is None or r.get('isError') or self.here(r).get('status', 0) != 0:
+                return 'cannot go back to ' + why
+        return None
+
+    def here(self, result):
+        """答えの終わりの行 {"pwd": ..., "room": ...} から、いまの場所を覚える。その行を返す"""
+        try:
+            o = json.loads(result['content'][0]['text'].rstrip('\n').split('\n')[-1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            return {}
+        if not isinstance(o, dict):
+            return {}
+        if isinstance(o.get('room'), str):
+            self.room = '' if o['room'] == 'outside' else o['room']
+        if isinstance(o.get('pwd'), str):
+            self.pwd = o['pwd']
+        return o
+
     def open(self):
         """self.host につないで initialize まで"""
         self.child = subprocess.Popen(SSH + [self.host, 'aish', '--mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.out = Lines(self.child.stdout.fileno())
         try:
-            self.send({'jsonrpc': '2.0', 'id': MINE, 'method': 'initialize', 'params': self.params})
-            end = time.time() + 15
-            while select.select([self.out.fd], [], [], max(0, end - time.time()))[0]:
-                lines = self.out.read()
-                if lines is None:
-                    break
-                for m in map(json.loads, filter(None, lines)):
-                    if m.get('id') == MINE:
-                        self.keep('init', m['result'])
-                        self.send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
-                        return None
+            r = self.call('initialize', self.params, 15)
+            if r is not None:
+                self.keep('init', r)
+                self.send({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+                return None
         except (OSError, ValueError, KeyError):
             pass
         self.child.kill()
@@ -103,12 +145,13 @@ class Proxy:
         self.child.kill()
         self.child.wait()
         self.child = None
-        self.lost = True
+        self.lost = self.fresh = True
         for i, method in self.wait.items():
             self.fail(i, method, 'the connection broke while this was running: it may or may not have finished. The next call '
-                      'connects again, with a new aish (outside any room, in the home directory)')
+                      'connects again and goes back to where you were, but variables and jobs are gone')
         self.lost = self.lost and not self.wait
         self.wait = {}
+        self.note = {}
 
     def ask(self, m):
         """クライアントから 1 つ"""
@@ -128,11 +171,28 @@ class Proxy:
             if why:
                 return self.fail(i, method, 'cannot connect: %s' % why)
             self.say({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})
-        if method == 'tools/call' and (self.lost or self.host != self.told):
-            moved = self.host != self.told and '%s does not answer, so this is %s now' % (self.told, self.host)
-            self.lost, self.told = False, self.host
-            return self.fail(i, method, 'not run: %s, with a new aish (outside any room, in the home directory). Go where you '
-                             'want to be, then call again' % (moved or 'the connection had broken since the last call'))
+        if method == 'tools/call' and self.host != self.told:
+            moved, self.told, self.lost, self.room, self.pwd = self.told, self.host, False, '', ''
+            return self.fail(i, method, 'not run: %s does not answer, so this is %s now, with a new aish (outside any room, in '
+                             'the home directory). Go where you want to be, then call again' % (moved, self.host))
+        if method == 'tools/call' and self.fresh:
+            self.fresh = False
+            lost, self.lost = self.lost, False
+            place = ' in the room %s' % self.room * bool(self.room) + ' in %s' % self.pwd * bool(self.pwd)
+            try:
+                why = self.back()
+            except OSError:
+                self.cut()
+                return self.fail(i, method, 'not run: the connection broke again')
+            if why:
+                return self.fail(i, method, 'not run: the connection had broken since the last call, and the new aish %s. Go '
+                                 'where you want to be, then call again' % why)
+            if lost and place:
+                new = 'the connection had broken since the last call: this is a new aish, again%s. Variables and jobs are gone' % place
+                # 消えた変数を使うもの (rm -r "$d"/x) は、そのまま動かさない
+                if re.search(r'\$[A-Za-z_{]', json.dumps(m.get('params', {}).get('arguments', {}))):
+                    return self.fail(i, method, 'not run, because it has a $ in it: %s. Call again if it does not need them' % new)
+                self.note[i] = new
         if i is not None:
             self.wait[i] = method
         try:
@@ -140,10 +200,15 @@ class Proxy:
         except OSError:
             self.cut()
 
-    def answer(self, line):
-        m = json.loads(line)
-        if 'method' not in m and self.wait.pop(m.get('id'), None) == 'tools/list' and 'result' in m:
+    def answer(self, m):
+        was = None if 'method' in m else self.wait.pop(m.get('id'), None)
+        if was == 'tools/list' and 'result' in m:
             self.keep('tools', m['result'])
+        if was == 'tools/call' and isinstance(m.get('result'), dict):
+            self.here(m['result'])
+            note = self.note.pop(m['id'], None)
+            if note and isinstance(m['result'].get('content'), list):
+                m['result']['content'].append({'type': 'text', 'text': json.dumps({'note': note})})
         self.say(m)
 
     def run(self):
@@ -154,7 +219,7 @@ class Proxy:
             if self.child and self.out.fd in ready:
                 lines = self.out.read()
                 for l in filter(None, lines or []):
-                    self.answer(l)
+                    self.answer(json.loads(l))
                 if lines is None:
                     self.cut()
             elif 0 in ready:

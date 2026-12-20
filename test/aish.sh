@@ -51,5 +51,6 @@ for f in test/aish-sh/*.sh; do
 done
 python3 test/aish-mcp.py "$aish" "$plugins" || fail=$((fail + 1))
 python3 test/aish-vim.py "$plugins" || fail=$((fail + 1))
+python3 test/aish-ssh.py || fail=$((fail + 1))
 python3 test/aish-tty.py "$aish" "$plugins" || fail=$((fail + 1))
 [ "$fail" = 0 ]
