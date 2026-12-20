@@ -324,7 +324,7 @@ static void mixrace(void) {
   enum { W = 4, N = 400 };
   mkdir(at(0, "mix"), 0755);
   for (int i = 0; i < W; i++) mkdir(at(1, "mix%d", i), 0755);
-  struct statfs s0, s1;
+  struct statfs s0 = {0}, s1 = {0};
   int have0 = statfs(base, &s0) == 0;
   int *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   memset(res, 0, 4096);
@@ -367,7 +367,9 @@ static void mixrace(void) {
   int e = count_entries(at(0, "mix"), NULL);
   for (int i = 0; i < W; i++) e += count_entries(at(1, "mix%d", i), NULL);
   CHECK("mix-empty", e == 0);
-  CHECK("mix-counts", have0 && statfs(base, &s1) == 0 && s1.f_ffree == s0.f_ffree && s1.f_bfree == s0.f_bfree);
+  int same = have0 && statfs(base, &s1) == 0 && s1.f_ffree == s0.f_ffree && s1.f_bfree == s0.f_bfree;
+  if (!same) printf("  FAIL free inodes %+ld, free blocks %+ld\n", (long)(s1.f_ffree - s0.f_ffree), (long)(s1.f_bfree - s0.f_bfree));
+  CHECK("mix-counts", same);
   for (int i = 0; i < W; i++) rmdir(at(1, "mix%d", i));
   rmdir(at(0, "mix"));
   munmap(res, 4096);
