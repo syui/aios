@@ -16,6 +16,8 @@ pub const MSR_FMASK: u32 = 0xc000_0084;
 pub const MSR_FS_BASE: u32 = 0xc000_0100;
 pub const MSR_GS_BASE: u32 = 0xc000_0101;
 pub const MSR_KERNEL_GS_BASE: u32 = 0xc000_0102;
+const MSR_TSC_AUX: u32 = 0xc000_0103;
+const MSR_AMD_DE_CFG: u32 = 0xc001_1029;
 
 // [lockless]
 pub fn rdmsr(n: u32) -> u64 {
@@ -212,12 +214,26 @@ pub fn counter_sync() -> u64 {
 }
 
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+/// カウンタの 1 刻みの ns の 2^60 倍 (切り上げ)
+static NS_MULT: AtomicU64 = AtomicU64::new(0);
 
 /// カウンタの周波数 (Hz)
 #[inline(always)]
-// [lockless]
 pub fn counter_freq() -> u64 {
     TSC_HZ.load(Ordering::Relaxed)
+}
+
+/// カウンタの値を ns に: 割り算のかわりの掛け算 1 つ (古い CPU の 64 ビットの割り算は、2 つで 90 サイクルかかる)。倍率は
+/// 切り上げなので、割り算より早い時刻にはならない (timer::hr_arm)。vDSO も同じ計算 (vdso.rs の VDSO_NOW)
+#[inline(always)]
+// [lockless]
+pub fn counter_ns(cnt: u64) -> u64 {
+    (cnt as u128 * NS_MULT.load(Ordering::Relaxed) as u128 >> 60) as u64
+}
+
+/// counter_ns の倍率 (vDSO の vvar に)
+pub fn ns_mult() -> u64 {
+    NS_MULT.load(Ordering::Relaxed)
 }
 
 /// ms ミリ秒を PIT の 2 番 (1.193182 MHz。スピーカーの口 0x61 で動かす) で測り、そのあいだの f の差
@@ -293,7 +309,14 @@ pub fn cpu_id() -> usize {
 pub fn set_boot_cpu_id() {
     super::trap::init_cpu(0);
     init();
-    TSC_HZ.store(tsc_hz(), Ordering::Relaxed);
+    let hz = tsc_hz();
+    TSC_HZ.store(hz, Ordering::Relaxed);
+    NS_MULT.store((1_000_000_000u128 << 60).div_ceil(hz as u128).min(u64::MAX as u128) as u64, Ordering::Relaxed);
+}
+
+/// RDTSCP (TSC といっしょに TSC_AUX を読む) があるか
+pub fn has_rdtscp() -> bool {
+    has_leaf(0x8000_0001) && cpuid(0x8000_0001, 0)[3] & 1 << 27 != 0
 }
 
 /// XSAVE の大きさと、残すもの (x87、SSE、AVX)。0 なら FXSAVE
@@ -302,7 +325,7 @@ static FSGSBASE: AtomicU32 = AtomicU32::new(0);
 
 /// この CPU の制御レジスタ (2 つめからの CPU も)
 pub fn init() {
-    let [_, _, c1, _] = cpuid(1, 0);
+    let [sig, _, c1, _] = cpuid(1, 0);
     let b7 = if has_leaf(7) { cpuid(7, 0) } else { [0; 4] };
     let (mut cr0, mut cr4): (u64, u64);
     unsafe { asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4, options(nomem, nostack)) };
@@ -339,6 +362,18 @@ pub fn init() {
     }
     // PAT: いつもの並び (0 WB、1 WT、2 UC-、3 UC) で、4 番を WC に (フレームバッファと GPU)
     wrmsr(MSR_PAT, 0x0007_0401_0007_0406);
+    // TSC_AUX: ユーザーが RDTSCP と RDPID で読む CPU の番号 (Linux と同じく、12 ビットから上は node: いつも 0)
+    if has_rdtscp() {
+        wrmsr(MSR_TSC_AUX, cpu_id() as u64);
+    }
+    // LFENCE が前の命令を待つように (Linux の init_amd の DE_CFG の LFENCE_SERIALIZE)。はじめからそうなら要らない
+    // Zen (family 0x17) からだけ、仮想マシンの中では触らない
+    let amd = matches!(&cpuid(0, 0)[1].to_le_bytes(), b"Auth" | b"Hygo");
+    let zen = amd && sig >> 8 & 0xf == 0xf && (sig >> 20 & 0xff) >= 8;
+    let always = has_leaf(0x8000_0021) && cpuid(0x8000_0021, 0)[0] & 1 << 2 != 0;
+    if zen && !always && c1 >> 31 == 0 {
+        wrmsr(MSR_AMD_DE_CFG, rdmsr(MSR_AMD_DE_CFG) | 1 << 1);
+    }
 }
 
 /// ユーザーの TLS (FS の土台)

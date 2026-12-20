@@ -182,6 +182,28 @@ F_GETFD・F_SETFD・F_GETFL、getcwd (chroot の中はふつうの道)、readlin
 ければ見るだけ (止まっているグループの数 STOPPED_GROUPS が 0 なら探さない)。1 つの CPU で getpgid 1.0 µs、close(-1)
 1.1、lseek 1.1、fstat 2.3 (Linux 7.3 は 1.6、1.6、1.7、2.4)。
 
+### x86_64 の入って戻る重さと vDSO
+
+getppid 1 回の中身 (サイクル。入口と出口のアセンブリに時計を読む印を入れてはかった。印のぶんも入っている):
+
+| | 3.4 GHz の Zen 3 | 1.8 GHz の Sandy Bridge (KPTI) |
+|---|---|---|
+| syscall、swapgs、レジスタを積む (KPTI は CR3 も) | 102 | 372 |
+| srso_alias_untrain_ret | 68 | - |
+| 中の Rust | 170 | 148 |
+| TLB の頼みと sysret の決まりを見る | 68 | 96 |
+| レジスタをおろす、swapgs、verw、sysret | 544 | 720 |
+| みんなで | 1020 (265 ns) | 1380 (650 ns) |
+
+出口の重さは、ほとんどが `verw` (CPU のバッファを消す手当て: TSA と MDS)。Zen 3 では 588 サイクル (173 ns) で、ユーザーの
+プログラムが呼ぶ verw (46 サイクル) では、この重さは見えない (カーネルで呼んだときだけ消す)。セレクタや、読むところの置き場所を
+変えても同じ。Linux も同じところで同じものを呼ぶので、削らずに、入る回数のほうをへらす。`tsa=off` や `mitigations=off` で外せる。
+
+- vDSO (doc/syscall.md): 時計の読みが、Zen 3 で 334 → 19 ns (同じころの Linux の PC で 19 ns)、Sandy Bridge で 830 → 33 ns。
+  プロセスを起こすのは、写すぶん 1 µs おそくなる (空のプログラムが 91 → 92 µs)
+- カーネルの uptime_ns は割り算 2 つから掛け算 1 つに: 64 ビットの割り算 2 つは Sandy Bridge で 91 サイクル、Zen 3 で 26、
+  掛け算はどちらも 11
+
 ### namespace と seccomp の中 (aibox の部屋)
 
 部屋の中でも同じ道で答える。まちがえないために:

@@ -386,7 +386,9 @@ test/rusage.c は Linux 7.4-rc5 と 16 行同じ。
 
 ### vDSO
 
-vdso.rs。Linux の arm64 のものと同じ形: soname `linux-vdso.so.1`、DT_HASH と DT_GNU_HASH、版の表 (名前はみな `LINUX_2.6.39`。
+形 (名前、hash、版の表、注釈) を組み立てて写すのは kernel/src/vdsoelf.rs、コードと名前は CPU の種類ごとの vdso.rs。
+
+arm64 は Linux の arm64 のものと同じ形: soname `linux-vdso.so.1`、DT_HASH と DT_GNU_HASH、版の表 (名前はみな `LINUX_2.6.39`。
 Go の runtime は版の表があるつもりで読む)、`__kernel_clock_getres` (いつもシステムコール)、`__kernel_rt_sigreturn`、
 `__kernel_gettimeofday`、`__kernel_clock_gettime` (時計は 0、1、4〜7)、`__kernel_getrandom`。PT_NOTE の「Linux」の注釈に
 手本の Linux の版 (7.4.0: ns::LINUX_VERSION。glibc は起きるときにここからカーネルの版を読む)。値は、すぐ前の読むだけの
@@ -396,6 +398,16 @@ Go の runtime は版の表があるつもりで読む)、`__kernel_clock_getres
 返すが、乱数はいつも getrandom のシステムコールで作る (Linux は vDSO の中の ChaCha20)。mmap の MAP_DROPPABLE は無名だけ、fork
 した子では 0 から (aios はメモリが足りなくても捨てない)。mmap の型 (MAP_SHARED、MAP_PRIVATE、MAP_SHARED_VALIDATE、
 MAP_DROPPABLE) のほかは EINVAL。test/vdso.c (Go と同じ読み方) は Linux 7.4 と 36 行、test/vgetrandom.c は 8 行同じ。
+
+x86_64 は版が `LINUX_2.6` で、`__vdso_clock_gettime` (時計は 0、1、4〜7、11)、`__vdso_gettimeofday`、`__vdso_time`、
+`__vdso_getcpu`、`__vdso_clock_getres` (いつもシステムコール) と、`__vdso_` のつかない WEAK の別名。`__vdso_getrandom` と
+`__vdso_sgx_enter_enclave` はない (libc は getrandom のシステムコールにする)。
+
+- 時刻は `lfence; rdtsc` と掛け算: ns = TSC * mult >> 60。カーネルの uptime_ns (arch の counter_ns) も同じ式と同じ mult なので、
+  システムコールの答えとまぜて使っても時計は戻らない (test/vdso.c が、4 つのスレッドでまぜて読んで見る)。mult は切り上げ: 期限より
+  早い時刻を答えて、タイマーが 1 回鳴りそこねないように
+- CPU の番号は RDTSCP の TSC_AUX (Linux と同じ形: 下の 12 ビットが CPU、上が node)。RDTSCP のない CPU ではシステムコール
+- 置く番地はスタックの 32 MiB 下: スタックと同じ 1 GiB の中なので、プロセスごとのページ表は 1 枚だけふえる
 
 ## IPC
 

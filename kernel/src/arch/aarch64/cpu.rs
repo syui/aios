@@ -1,5 +1,6 @@
 // CPU の短い命令: 順番を守らせるもの、待つ・起こす、割り込みを止める、時計、CPU の番号、スレッドの TLS、あるかを聞くもの
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 // ---- 順番 ----
 
@@ -117,6 +118,23 @@ pub fn counter_freq() -> u64 {
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) f) };
     // ファームウェアが設定していなければ、ラズパイの水晶 (19.2 MHz)
     if f == 0 { 19_200_000 } else { f }
+}
+
+/// カウンタの値を ns に。割りきれる周波数 (QEMU の virt は 62.5 MHz で 16 ns) なら掛け算 1 つ (答えは割り算と同じ): 大きな
+/// ロックの数えで、システムコールのたびに 2 度読む (TCG では cntfrq の読みと 3 つの割り算が重い)
+// [lockless]
+pub fn counter_ns(cnt: u64) -> u64 {
+    // 1 刻みの ns。0 はまだ、MAX は割りきれない
+    static NS_PER_TICK: AtomicU64 = AtomicU64::new(0);
+    let k = NS_PER_TICK.load(Ordering::Relaxed);
+    if k != 0 && k != u64::MAX {
+        return cnt * k;
+    }
+    let f = counter_freq();
+    if k == 0 {
+        NS_PER_TICK.store(if 1_000_000_000 % f == 0 { 1_000_000_000 / f } else { u64::MAX }, Ordering::Relaxed);
+    }
+    (cnt / f) * 1_000_000_000 + (cnt % f) * 1_000_000_000 / f
 }
 
 /// カウンタが at になったら、この CPU のタイマを鳴らす

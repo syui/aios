@@ -23,7 +23,7 @@ out = os.path.join(top, "build", "x86-vm")
 SKIP = {
     "apparmor", "cpuid", "cpuvuln", "deleg", "fasync", "perf3", "ptrace4", "rdpmc", "signalfd", "landlock-eexist",
     "pagecache", "procfiles", "ptrace3", "sigtramp", "seccomp", "vmsplice", "perf2",
-    "procknobs", "vdso",
+    "procknobs",
     "timesyncd",
 }
 # KVM でなければ動かさないもの: 100 ms に 100 回をこえるシグナルは、QEMU の TCG では Linux でも 60 回ほど

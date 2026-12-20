@@ -133,6 +133,7 @@ mod sndmon;
 mod sndtimer;
 mod sound;
 mod module;
+mod vdsoelf;
 mod vm;
 mod why;
 mod usb;

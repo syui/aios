@@ -1,21 +1,176 @@
-// vDSO (時計を読むシステムコールを、カーネルに入らずに)。x86_64 のものはまだなく、auxv にも書かない: libc はシステムコールで読む
-use super::memlayout::PGSIZE;
+// vDSO (x86_64): 時計と CPU の番号を、カーネルに入らずに読む。ELF の形と写すところは vdsoelf.rs
+//
+// 名前は Linux の x86_64 の vDSO と同じ (LINUX_2.6。__vdso_ のつかないものは WEAK)。libc が自分で見つけて呼ぶので、
+// プログラムは何も変えなくてよい。時刻は TSC と、すぐ前のページ (VVAR_VA) の、1 刻みの ns (2^60 倍) と壁の時計との差から。
+// 計算は cpu.rs の counter_ns と同じにする: システムコールの答えとまぜて使っても、時計が戻らないように。
+// rdtsc の前の lfence は、前の命令が終わるのを待つもの (Linux の rdtsc_ordered。AMD でも待つように cpu.rs の init が決める)。
+// 知らない時計は syscall でふつうのシステムコールに。__vdso_getrandom と __vdso_sgx_enter_enclave はない (glibc は getrandom の
+// システムコールにする)
+use crate::memlayout::PGSIZE;
+use crate::vdsoelf::{self, Sym};
 
-/// 置くところ (/proc/PID/maps の [vdso])
-pub const VDSO_VA: usize = 0x7fff_f000_0000;
+/// 置くところ (/proc/PID/maps の [vdso]): スタックの下の、同じ 1 GiB の中 (ページ表が 1 枚ふえるだけ)
+pub const VDSO_VA: usize = crate::exec::USER_STACK_TOP - (32 << 20);
 pub const VVAR_VA: usize = VDSO_VA - PGSIZE;
 
-/// あるか
-pub fn present() -> bool {
-    false
+core::arch::global_asm!(
+    r#"
+// r8 = vvar、rax = 起動からの ns。rdx をこわす
+.macro VDSO_NOW
+    lea     r8, [rip + vdso_code_start - {vvar}]
+    lfence
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mul     qword ptr [r8]
+    shrd    rax, rdx, 60
+.endm
+// rax の ns を、rdx = 秒 と r9 = のこりの ns に (1e9 = 2^9 * 5^9 で割るかわりの掛け算。どの 64 ビットの数でも正しい)
+.macro VDSO_SPLIT
+    mov     r9, rax
+    shr     rax, 9
+    movabs  rdx, 0x44b82fa09b5a53
+    mul     rdx
+    shr     rdx, 11
+    imul    rax, rdx, 1000000000
+    sub     r9, rax
+.endm
+.section .rodata
+.balign 64
+.global vdso_code_start
+vdso_code_start:
+// int __vdso_clock_gettime(clockid_t clk, struct timespec *ts)
+.global vdso_clock_gettime
+vdso_clock_gettime:
+    cmp     edi, 11
+    ja      9f
+    // 0 REALTIME、1 MONOTONIC、4 MONOTONIC_RAW、5 REALTIME_COARSE、6 MONOTONIC_COARSE、7 BOOTTIME、11 TAI
+    mov     eax, 0x8f3
+    bt      eax, edi
+    jnc     9f
+    VDSO_NOW
+    // 壁の時計 (0、5、11)
+    mov     ecx, 0x821
+    bt      ecx, edi
+    jnc     1f
+    add     rax, [r8 + 8]
+1:  VDSO_SPLIT
+    mov     [rsi], rdx
+    mov     [rsi + 8], r9
+    xor     eax, eax
+    ret
+9:  mov     eax, 228            // clock_gettime
+    syscall
+    ret
+// int __vdso_gettimeofday(struct timeval *tv, struct timezone *tz): tz があればシステムコール
+.balign 16
+.global vdso_gettimeofday
+vdso_gettimeofday:
+    test    rsi, rsi
+    jnz     9f
+    test    rdi, rdi
+    jz      1f
+    VDSO_NOW
+    add     rax, [r8 + 8]
+    VDSO_SPLIT
+    mov     [rdi], rdx
+    imul    r9, r9, 274877907   // µs = ns / 1000 (1e9 より小さい数なら正しい)
+    shr     r9, 38
+    mov     [rdi + 8], r9
+1:  xor     eax, eax
+    ret
+9:  mov     eax, 96             // gettimeofday
+    syscall
+    ret
+// time_t __vdso_time(time_t *t)
+.balign 16
+.global vdso_time
+vdso_time:
+    VDSO_NOW
+    add     rax, [r8 + 8]
+    VDSO_SPLIT
+    mov     rax, rdx
+    test    rdi, rdi
+    jz      1f
+    mov     [rdi], rax
+1:  ret
+// int __vdso_clock_getres(clockid_t clk, struct timespec *res): いつもシステムコール (答えはカーネルのものと同じ)
+.balign 16
+.global vdso_getres
+vdso_getres:
+    mov     eax, 229            // clock_getres
+    syscall
+    ret
+// int __vdso_getcpu(unsigned *cpu, unsigned *node, void *unused): TSC_AUX (cpu.rs の init) の下の 12 ビットが CPU、上が node
+.balign 16
+.global vdso_getcpu
+vdso_getcpu:
+    cmp     byte ptr [rip + vdso_code_start - {vvar} + 16], 0
+    je      9f
+    rdtscp
+    mov     eax, ecx
+    test    rdi, rdi
+    jz      1f
+    and     eax, 0xfff
+    mov     [rdi], eax
+1:  test    rsi, rsi
+    jz      2f
+    shr     ecx, 12
+    mov     [rsi], ecx
+2:  xor     eax, eax
+    ret
+9:  mov     eax, 309            // getcpu
+    syscall
+    ret
+.global vdso_code_end
+vdso_code_end:
+"#,
+    vvar = const TEXT + PGSIZE,
+);
+
+unsafe extern "C" {
+    static vdso_code_start: u8;
+    static vdso_code_end: u8;
+    static vdso_clock_gettime: u8;
+    static vdso_gettimeofday: u8;
+    static vdso_time: u8;
+    static vdso_getres: u8;
+    static vdso_getcpu: u8;
 }
 
-pub fn set_real_off(_off: u64) {}
+/// コードの場所 (ページの中)
+const TEXT: usize = 0x600;
+/// 名前の版 (Linux の x86_64 の vDSO のもの)
+const VERSION: &[u8] = b"LINUX_2.6";
 
-pub fn init() {}
+/// 壁の時計を合わせたとき (timer::set_realtime): vvar の差を書きかえる。1970 年より前なら、カーネルと同じ数になる
+pub fn set_real_off(off: u64) {
+    vdsoelf::set_word(1, off);
+}
 
-pub fn map(_pt: &mut crate::vm::PageTable) -> Option<()> {
-    None
+/// 起動のときに 1 回 (timer::init のあと)
+pub fn init() {
+    let (start, end) = (&raw const vdso_code_start as usize, &raw const vdso_code_end as usize);
+    let code = unsafe { core::slice::from_raw_parts(start as *const u8, end - start) };
+    let at = [&raw const vdso_clock_gettime, &raw const vdso_gettimeofday, &raw const vdso_time, &raw const vdso_getres, &raw const vdso_getcpu, &raw const vdso_code_end].map(|p| p as usize - start);
+    const FUNC: u8 = 0x12;
+    const WEAK: u8 = 0x22;
+    // (名前、at の何番め、種類)
+    let names: [(&[u8], usize, u8); 10] = [
+        (b"clock_gettime", 0, WEAK),
+        (b"__vdso_gettimeofday", 1, FUNC),
+        (b"clock_getres", 3, WEAK),
+        (b"__vdso_clock_getres", 3, FUNC),
+        (b"gettimeofday", 1, WEAK),
+        (b"__vdso_time", 2, FUNC),
+        (b"time", 2, WEAK),
+        (b"__vdso_clock_gettime", 0, FUNC),
+        (b"__vdso_getcpu", 4, FUNC),
+        (b"getcpu", 4, WEAK),
+    ];
+    let syms = names.map(|(name, i, info)| Sym { name, off: at[i], size: at[i + 1] - at[i], info });
+    let page = vdsoelf::build(62, VERSION, TEXT, code, &syms);
+    vdsoelf::start(page, &[super::cpu::ns_mult(), crate::timer::real_off(), super::cpu::has_rdtscp() as u64]);
 }
 
 /// ユーザーにカウンタを読ませる (rdtsc は、はじめから読める)

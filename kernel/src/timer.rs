@@ -9,7 +9,6 @@ pub const HZ: u64 = 100;
 /// 前の割り込みのときの tick (cpu0 だけが使う)
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
-// [lockless]
 pub fn freq() -> u64 {
     crate::arch::counter_freq()
 }
@@ -73,23 +72,10 @@ pub fn init() {
     rearm();
 }
 
-/// カウンタの 1 刻みの ns (周波数が 1 秒を割りきるとき: QEMU の virt は 62.5 MHz で 16)。0 はまだ、MAX は割りきれない
-static NS_PER_TICK: AtomicU64 = AtomicU64::new(0);
-
-/// 起動してからの時間 (ns)。割りきれる周波数なら掛け算 1 つ (答えは割り算と同じ): 大きなロックの数えで、システムコールの
-/// たびに 2 度読む (TCG では cntfrq の読みと 3 つの割り算が重い)
+/// 起動してからの時間 (ns)
 // [lockless]
 pub fn uptime_ns() -> u64 {
-    let cnt = counter();
-    let k = NS_PER_TICK.load(Ordering::Relaxed);
-    if k != 0 && k != u64::MAX {
-        return cnt * k;
-    }
-    let f = freq();
-    if k == 0 {
-        NS_PER_TICK.store(if 1_000_000_000 % f == 0 { 1_000_000_000 / f } else { u64::MAX }, Ordering::Relaxed);
-    }
-    (cnt / f) * 1_000_000_000 + (cnt % f) * 1_000_000_000 / f
+    crate::arch::counter_ns(counter())
 }
 
 // ---- 粗い時計 (Linux の ktime_get_coarse と current_time) ----
