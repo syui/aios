@@ -324,6 +324,8 @@ static ROOT_FS: crate::cell::Once<Rc<ExtFs>> = crate::cell::Once::new();
 mod htree;
 #[path = "jbd2.rs"]
 mod jbd2;
+#[path = "extlate.rs"]
+mod late;
 
 const MAGIC: u16 = 0xef53;
 const ROOT_INO: u32 = 2;
@@ -604,6 +606,28 @@ impl Ranges {
         self.0.insert(s, e);
     }
 
+    /// [s, e) を外す。あったところを had に
+    // [lockless]
+    fn remove_range(&mut self, s: u64, e: u64, mut had: impl FnMut(u64, u64)) {
+        if let Some((&ps, &pe)) = self.0.range(..s).next_back()
+            && pe > s
+        {
+            self.0.insert(ps, s);
+            had(s, pe.min(e));
+            if pe > e {
+                self.0.insert(e, pe);
+                return;
+            }
+        }
+        while let Some((&ns, &ne)) = self.0.range(s..e).next() {
+            self.0.remove(&ns);
+            had(ns, ne.min(e));
+            if ne > e {
+                self.0.insert(e, ne);
+            }
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -622,9 +646,9 @@ impl Ranges {
     }
 
     /// 番号の順に並んだ (同じものはない) ブロックから (つづいたところを 1 つにして、木はいっぺんに作る)
-    fn from_sorted(bs: &[u64]) -> Ranges {
+    fn from_sorted(bs: impl Iterator<Item = u64>) -> Ranges {
         let mut runs: Vec<(u64, u64)> = Vec::new();
-        for &b in bs {
+        for b in bs {
             match runs.last_mut() {
                 Some(r) if r.1 == b => r.1 = b + 1,
                 _ => runs.push((b, b + 1)),
@@ -838,6 +862,7 @@ impl Cache {
             crate::proc::io_add(crate::proc::IO_CANCELLED, n * self.bsize);
         }
         self.lazy_csum.extract_if(start..end, |_, _| true).for_each(drop);
+        self.nodes.extract_if(start..end, |_, _| true).for_each(drop);
         self.forget_range(start, end);
     }
 
@@ -940,6 +965,20 @@ struct Cache {
     /// 前の FITRIM の minlen (ブロック。Linux の s_last_trim_minblks): これより小さい minlen なら、捨てたグループも
     /// また見る
     last_trim_min: u64,
+    /// とってから (か、未初期化から初期化ずみにしてから) まだ中身をディスクに書いていないブロック: コミットに入れる写しの
+    /// 中では、未初期化の extent にする (extlate.rs)。メタデータに使うブロックは、ジャーナルに入れたら外れる
+    fresh: Ranges,
+    /// 次のコミットより先に中身を書くブロック: fsync を頼まれたファイルの書き残し、extent でないファイル、シンボリックリンク、
+    /// 0 にしたはしのブロック
+    must: Ranges,
+    /// ジャーナルに入れる extent の葉 → (持ち主の inode, generation)。コミットに入れたら外す
+    nodes: BTreeMap<u64, (u32, u32)>,
+    /// 眠って書いたもののうち、コミットをしない、中身だけの回の数と、ほかの人のコミットに道をゆずった数、中身を待たずに
+    /// コミットした回の数と、そのとき未初期化にしたブロックの数 (/proc/ai/fs)
+    data_rounds: u64,
+    yields: u64,
+    late_commits: u64,
+    late_blocks: u64,
 }
 
 /// inode とブロックを取る・返すときに書きかえたもの (書き出しで、チェックサムを直して書く)。ALLOC で守る
@@ -1031,6 +1070,8 @@ pub struct ExtFs {
     meta_ver: ACell,
     /// いっしょに持っているあいだに引いて、キャッシュにあった数 (Cache の hits に足して出す)
     shared_hits: AtomicU64,
+    /// 中身を待たないコミット (extlate.rs) が覚えておくこと
+    late: late::State,
 }
 
 /// meta() の答えの覚えの大きさ (こえたら全部捨てる)
@@ -1578,7 +1619,15 @@ impl ExtFs {
                 freed_wb: Ranges::default(),
                 trimmed: BTreeSet::new(),
                 last_trim_min: 0,
+                fresh: Ranges::default(),
+                must: Ranges::default(),
+                nodes: BTreeMap::new(),
+                data_rounds: 0,
+                yields: 0,
+                late_commits: 0,
+                late_blocks: 0,
             }),
+            late: late::State::new(),
             journal: Shared::new(None),
             sb_disk: Shared::new(None),
             last_flush: ACell::new(0),
@@ -1618,6 +1667,7 @@ impl ExtFs {
                     }
                     if has {
                         println!("extfs: journal on");
+                        fs.late.on.set(1);
                     }
                     if let Err(e) = fs.process_orphans() {
                         println!("extfs: orphan list: error {}", e);
@@ -1728,7 +1778,7 @@ impl ExtFs {
         let sb = self.sb.borrow();
         let since = crate::timer::coarse_ticks().saturating_sub(self.last_flush.get()) / crate::timer::HZ;
         alloc::format!(
-            "{{\"block_size\":{},\"ro\":{},\"cache\":{{\"blocks\":{},\"limit\":{},\"dirty_meta\":{},\"dirty_data\":{},\"hits\":{},\"misses\":{},\"readahead\":{},\"evictions\":{},\"flushes\":{},\"written_meta\":{},\"written_data\":{},\"commits\":{},\"slept_flushes\":{},\"skipped_flushes\":{},\"writeback\":{},\"last_flush_s\":{}}},\"journal\":{},\"metas\":{{\"entries\":{},\"max\":{}}},\"names\":{{\"entries\":{},\"max\":{}}},\"inodes_in_use\":{},\"orphans\":{},\"blocks\":{{\"total\":{},\"free\":{}}},\"inodes\":{{\"total\":{},\"free\":{}}}}}",
+            "{{\"block_size\":{},\"ro\":{},\"cache\":{{\"blocks\":{},\"limit\":{},\"dirty_meta\":{},\"dirty_data\":{},\"hits\":{},\"misses\":{},\"readahead\":{},\"evictions\":{},\"flushes\":{},\"written_meta\":{},\"written_data\":{},\"commits\":{},\"slept_flushes\":{},\"skipped_flushes\":{},\"data_rounds\":{},\"yields\":{},\"late_commits\":{},\"late_blocks\":{},\"writeback\":{},\"last_flush_s\":{}}},\"journal\":{},\"metas\":{{\"entries\":{},\"max\":{}}},\"names\":{{\"entries\":{},\"max\":{}}},\"inodes_in_use\":{},\"orphans\":{},\"blocks\":{{\"total\":{},\"free\":{}}},\"inodes\":{{\"total\":{},\"free\":{}}}}}",
             self.bsize,
             self.ro,
             c.map.len(),
@@ -1745,6 +1795,10 @@ impl ExtFs {
             c.commits,
             c.slept_flushes,
             c.skipped_flushes,
+            c.data_rounds,
+            c.yields,
+            c.late_commits,
+            c.late_blocks,
             c.writeback.blocks(),
             since,
             journal,
@@ -2606,6 +2660,7 @@ impl ExtFs {
         let (g, bit) = ((rel / self.bpg as u64) as u32, (rel % self.bpg as u64) as usize);
         let n = (e - s) as usize;
         self.modify_block(self.block_bitmap(g), |d| clear_bits(d, bit, n))?;
+        self.cache.borrow_mut().fresh.remove_range(s, e, |_, _| ());
         self.gd_add_cnt(g, 0xc, 0x2c, n as i32);
         self.sb_add_free_blocks(n as i64);
         self.adirty.borrow_mut().bb.insert(g);
@@ -2680,7 +2735,9 @@ impl ExtFs {
         self.gd_add_cnt(g, 0xc, 0x2c, -(k as i32));
         self.sb_add_free_blocks(-(k as i64));
         self.adirty.borrow_mut().bb.insert(g);
-        Ok(self.group_start(g) + bit as u64)
+        let b = self.group_start(g) + bit as u64;
+        self.cache.borrow_mut().fresh.insert_range(b, b + k as u64);
+        Ok(b)
     }
 
     /// take_bits でとった [b, b + pages.len()) のブロックのキャッシュのページを、0 のページ (kalloc::alloc) にする (took の
@@ -2739,6 +2796,7 @@ impl ExtFs {
         let mut c = self.cache.borrow_mut();
         c.data.remove(&b);
         c.dirty.insert(b);
+        c.fresh.insert(b);
         Ok(b)
     }
 
@@ -2763,6 +2821,8 @@ impl ExtFs {
         let mut c = self.cache.borrow_mut();
         // 放したことがコミットされるまで、また取らない (alloc_block)
         c.freed.insert_range(start, end);
+        c.fresh.remove_range(start, end, |_, _| ());
+        c.must.remove_range(start, end, |_, _| ());
         // 切りつめのあいだ: キャッシュの片づけは、ext4 のロックを放してから (drain_forgets)
         if c.defer_forget {
             c.forget_later.push((start, end));
@@ -2786,6 +2846,9 @@ impl ExtFs {
         c.dirty.remove(&b);
         c.data.remove(&b);
         c.lazy_csum.remove(&b);
+        c.nodes.remove(&b);
+        c.fresh.remove_range(b, b + 1, |_, _| ());
+        c.must.remove_range(b, b + 1, |_, _| ());
         c.forget(b);
         // 放したことがコミットされるまで、また取らない (alloc_block)
         c.freed.insert(b);
@@ -3130,6 +3193,7 @@ impl ExtFs {
         if dir {
             self.forget_names(ino);
         }
+        self.late_gone(ino);
         // ページキャッシュの中身も (番号はまた使われる)
         crate::vm::file_changed((self.fs, ino as u64));
         let (g, bit) = ((ino - 1) / self.ipg, ((ino - 1) % self.ipg) as usize);
@@ -3489,16 +3553,21 @@ impl ExtFs {
     }
 
     pub fn flush(&self) -> Result<(), i64> {
-        self.flush_for(false)
+        self.flush_for(false, None)
     }
 
-    /// data なら fdatasync: inode の時刻だけのためにはコミットしない (Linux の i_datasync_tid)
-    fn flush_for(&self, data: bool) -> Result<(), i64> {
+    /// data なら fdatasync: inode の時刻だけのためにはコミットしない (Linux の i_datasync_tid)。who があれば、そのファイルの
+    /// fsync: ほかのファイルの中身は待たない (extlate.rs)
+    fn flush_for(&self, data: bool, who: Option<u32>) -> Result<(), i64> {
         // 眠って書いてよいところ (proc::flush_sleepable: fsync、sync) か。その印はここで取る: 中で呼ぶ書き出し
         // (MAP_SHARED のページを書くときの maybe_flush など) は眠らせない
         let saved = crate::proc::flush_sleep_take();
         let sleep = saved > 0 && crate::smp::holding();
-        let r = self.flush_inner(sleep, data);
+        let r = if sleep { self.write_ahead(who).and_then(|_| self.flush_inner(true, data)) } else { self.flush_inner(false, data) };
+        if sleep {
+            // コミットを待つ人に番をゆずっていた人 (extlate.rs の data_round) へ: 書かずに終わることもある
+            crate::proc::wakeup(self.flush_chan());
+        }
         // fsync や sync は、ディスクの書きこみのキャッシュも (Linux の ext4_sync_file の blkdev_issue_flush: 中身だけの
         // もの、ジャーナルのないもの、ディスクに直に書いたもの)。コミットしたなら、そこまでのものはそこでディスクへ
         // 行っている (そのあとのジャーナルを空にする書きこみは、あとでよい: Linux も)
@@ -3519,17 +3588,12 @@ impl ExtFs {
         // あとの書き出しが書く。待っているあいだに次の書き出しが始まって終わったら、ここまでに書いたものはみなそれに入って
         // いるので、その答えですませる (Linux の jbd2 と同じく、いっしょに待つ fsync は 1 回のコミットで。前は 1 人ずつ
         // 書いていたので、おそいディスクでは人数ぶん待った)
-        let next = self.flush_seq.get() + 1;
-        while self.flushing.get() != 0 {
-            if !sleep {
-                self.cache.borrow_mut().skipped_flushes += 1;
-                return Ok(false);
-            }
-            crate::proc::sleep_nointr(self.flush_chan());
-            let (seq, r) = self.flush_done.get();
-            if seq >= next && (data || self.cache.borrow().times.is_empty()) {
-                return r;
-            }
+        if !sleep && self.flushing.get() != 0 {
+            self.cache.borrow_mut().skipped_flushes += 1;
+            return Ok(false);
+        }
+        if sleep && let Some(r) = self.flush_turn(data) {
+            return r;
         }
         // 切りつめで放したブロックのキャッシュの片づけが残っていれば先に (コミットのあと、放したブロックはまた取れる)
         self.drain_forgets();
@@ -3537,6 +3601,9 @@ impl ExtFs {
         self.unreserve_all();
         self.flush_kicked.store(false, Ordering::Relaxed);
         self.take_fast_writes();
+        if sleep {
+            self.late_deepen();
+        }
         self.last_flush.set(crate::timer::coarse_ticks());
         self.cache.borrow_mut().flushes += 1;
         // 写し (MAP_SHARED) で書いているページに、書き出す印をつけなおす (写しは書けるままなので、前に書き出したあとも書かれる)
@@ -3599,6 +3666,7 @@ impl ExtFs {
             }
             c.written_data += data.len() as u64;
         }
+        self.late_all_written(&data);
         if meta.is_empty() {
             let mut c = self.cache.borrow_mut();
             c.untrim(false, self.first_data_block, self.bpg);
@@ -3606,6 +3674,7 @@ impl ExtFs {
             return Ok(false);
         }
         let committed = self.flush_meta(&meta)?;
+        self.late_all_written(&meta);
         let mut c = self.cache.borrow_mut();
         for b in &meta {
             c.dirty.remove(b);
@@ -3668,6 +3737,12 @@ impl ExtFs {
             return None;
         }
         for &b in meta {
+            {
+                let mut c = self.cache.borrow_mut();
+                if let Some(&(ino, generation, Later::Extent)) = c.lazy_csum.get(&b) {
+                    c.nodes.insert(b, (ino, generation));
+                }
+            }
             if let Err(e) = self.settle_csum(b) {
                 return Some(Err(e));
             }
@@ -3676,13 +3751,41 @@ impl ExtFs {
                 Err(e) => return Some(Err(e)),
             }
         }
+        // 先に書く中身。みなでなければ、のこすもののブロックが見えないように、写しを直す (extlate.rs)
+        let pick = self.late_pick();
+        let mut gone = Ranges::default();
+        let mut data: Vec<u64> = {
+            let mut c = self.cache.borrow_mut();
+            let c = &mut *c;
+            let data: Vec<u64> = match &pick {
+                None => core::mem::take(&mut c.data).into_iter().collect(),
+                Some(p) => p.0.iter().flat_map(|(&s, &e)| c.data.extract_if(s..e, |_| true).collect::<Vec<u64>>()).collect(),
+            };
+            for (s, e) in Ranges::from_sorted(data.iter().copied()).0.into_iter().chain(meta.iter().map(|&b| (b, b + 1))) {
+                c.fresh.remove_range(s, e, |s, e| gone.insert_range(s, e));
+            }
+            data
+        };
+        let fixed = self.late_fix(&mut snap, pick.is_none());
         let (data, pages) = {
             let mut c = self.cache.borrow_mut();
-            let data: Vec<u64> = core::mem::take(&mut c.data).into_iter().collect();
+            if !fixed.extra.is_empty() || !fixed.tail.is_empty() {
+                data.extend(fixed.tail.iter().filter(|b| c.data.remove(b)));
+                for (&s, &e) in &fixed.extra.0 {
+                    data.extend(c.data.extract_if(s..e, |_| true));
+                    gone.insert_range(s, e);
+                }
+                data.sort_unstable();
+            }
             for b in meta {
-                c.dirty.remove(b);
+                // 直したものは、次のコミットでもまた書く
+                if !fixed.blocks.contains(b) {
+                    c.dirty.remove(b);
+                }
                 c.times.remove(b);
             }
+            c.late_commits += (!fixed.blocks.is_empty()) as u64;
+            c.late_blocks += fixed.late;
             // 中身のページ (writeback にあるあいだは返されない: release_page)。data も表も番号の順なので、ならべて歩く
             // (1 つずつ引くと、4096 ブロックで大きなロックを 1 ms こえて持った)
             let mut pages: Vec<(u64, *mut u8)> = Vec::with_capacity(data.len());
@@ -3695,7 +3798,7 @@ impl ExtFs {
                     }
                 }
             }
-            let mut wb = Ranges::from_sorted(&data);
+            let mut wb = Ranges::from_sorted(data.iter().copied());
             for &b in meta {
                 wb.insert(b);
             }
@@ -3713,19 +3816,23 @@ impl ExtFs {
         *self.sb_disk.borrow_mut() = Some(self.sb.borrow().clone());
         self.flushing.set(1);
         self.flush_seq.inc();
+        let t0 = crate::timer::uptime_ns();
         let r = self.flush_sleeping_io(&mut jr, &pages, &snap).map(|_| !snap.is_empty());
         *self.journal.borrow_mut() = Some(jr);
         *self.sb_disk.borrow_mut() = None;
         self.flushing.set(0);
+        self.commit_done(t0);
         self.flush_done.set((self.flush_seq.get(), r));
         {
             let mut c = self.cache.borrow_mut();
-            // writeback に入れるのは眠って書く書き出しだけで、1 度に 1 つ: みなこれのもの
-            c.writeback.clear();
-            for p in core::mem::take(&mut c.wb_held) {
-                kalloc::put(p);
-            }
+            c.writeback_done();
             if r.is_ok() {
+                // 葉の持ち主の覚えは、そのあと書きかえられず、直してもいないものから消す
+                for b in meta {
+                    if !c.dirty.contains(b) {
+                        c.nodes.remove(b);
+                    }
+                }
                 c.written_data += data.len() as u64;
                 c.written_meta += meta.len() as u64;
                 if !meta.is_empty() {
@@ -3737,15 +3844,20 @@ impl ExtFs {
                 // コミットできなかった: 放したものは次の書き出しまで取らない
                 let mut wb = core::mem::take(&mut c.freed_wb);
                 c.freed.take_from(&mut wb);
-                // 書けなかった: 印を戻す (中身はキャッシュにある。そのあと書きかえられたものには、もう印がついている。
-                // 捨てたブロックは戻さない)。次の書き出しでまた書き、書けるまで fsync はエラー (fsync-error-sticky)
+                // 書けなかった: 印を戻す。次の書き出しでまた書き、書けるまで fsync はエラー (fsync-error-sticky)。先に書く
+                // ものだったことも
                 for &b in &data {
-                    if c.map.contains_key(&b) && !c.dirty.contains(&b) {
-                        c.data.insert(b);
+                    c.data_back(b, &gone);
+                    if c.data.contains(&b) {
+                        c.must.insert(b);
                     }
                 }
+                self.late_undo(fixed);
                 for &b in meta {
                     if c.map.contains_key(&b) {
+                        if gone.contains(b) {
+                            c.fresh.insert(b);
+                        }
                         c.data.remove(&b);
                         c.times.remove(&b);
                         c.dirty.insert(b);
@@ -3959,9 +4071,16 @@ impl ExtFs {
                 r.add_blocks512(-per, self.bsize);
                 return Err(e);
             }
+            if r.mode() & S_IFMT == S_IFLNK {
+                self.cache.borrow_mut().must.insert(b);
+            }
             return Ok(b);
         }
-        self.bmap(ino, r, lb, alloc)
+        let b = self.bmap(ino, r, lb, alloc)?;
+        if alloc && r.mode() & S_IFMT != S_IFDIR {
+            self.cache.borrow_mut().must.insert(b);
+        }
+        Ok(b)
     }
 
     /// ファイルのはじめのブロックの goal: inode のグループの中を 16 に分けた、プロセスごとのところ (Linux の
@@ -4314,7 +4433,9 @@ impl ExtFs {
         self.modify_block(b, |d| {
             d[..node.len()].copy_from_slice(node);
             self.set_extent_csum(ino, generation, d);
-        })
+        })?;
+        self.cache.borrow_mut().nodes.insert(b, (ino, generation));
+        Ok(())
     }
 
     /// node に ent を入れる。あふれたら半分を新しいブロックへ分けて (キー, ブロック) を返す
@@ -4390,18 +4511,26 @@ impl ExtFs {
             if depth >= 4 {
                 return Err(-EFBIG);
             }
-            let (cb, mut child) = self.new_node(ino, r, depth)?;
-            let n = u16_at(&root, 2) as usize;
-            child[12..12 + n * 12].copy_from_slice(&root[12..12 + n * 12]);
-            put16(&mut child, 2, n as u16);
-            self.write_node(ino, r.gen_no(), cb, &child)?;
-            root[12..].fill(0);
-            put16(&mut root, 2, 0);
-            put16(&mut root, 6, depth + 1);
-            ExtFs::node_put(&mut root, &ExtFs::index_ent(u32_at(&child, 12), cb));
+            self.ext_deepen(ino, r, &mut root)?;
             ExtFs::node_put(&mut root, &ExtFs::index_ent(key, b));
         }
         r.0[40..100].copy_from_slice(&root);
+        Ok(())
+    }
+
+    /// 根の中身を新しいブロックへ下ろして、1 段深くする
+    // [lockless]
+    fn ext_deepen(&self, ino: u32, r: &mut Raw, root: &mut [u8]) -> Result<(), i64> {
+        let depth = u16_at(root, 6);
+        let (cb, mut child) = self.new_node(ino, r, depth)?;
+        let n = u16_at(root, 2) as usize;
+        child[12..12 + n * 12].copy_from_slice(&root[12..12 + n * 12]);
+        put16(&mut child, 2, n as u16);
+        self.write_node(ino, r.gen_no(), cb, &child)?;
+        root[12..].fill(0);
+        put16(root, 2, 0);
+        put16(root, 6, depth + 1);
+        ExtFs::node_put(root, &ExtFs::index_ent(u32_at(&child, 12), cb));
         Ok(())
     }
 
@@ -4433,9 +4562,8 @@ impl ExtFs {
             return Ok(false);
         }
         self.modify_block(b, |_| ())?;
-        if self.csum {
-            self.mark(Mark::Lazy(b, ino, r.gen_no()));
-        }
+        // チェックサムのない ext4 でも (set_extent_csum は何もしない): だれの葉かを書き出しが見る (Cache::nodes)
+        self.mark(Mark::Lazy(b, ino, r.gen_no()));
         Ok(true)
     }
 
@@ -4589,6 +4717,7 @@ impl ExtFs {
             r.add_blocks512(-((self.bsize / 512) as i64), self.bsize);
             return Err(e);
         }
+        self.cache.borrow_mut().fresh.insert(pb);
         // ディスクの上の中身は古いもの: 0 にしてから書く (写しの穴のページがあればそれをこのブロックのページに)
         self.modify_data_block_adopt(pb, true, Some((ino, lb)), |d| d.fill(0))
     }
@@ -4653,6 +4782,7 @@ impl ExtFs {
             let p = self.map(ino, r, lb, false)?;
             if p != 0 {
                 self.modify_data_block(p, |d| d[a as usize..b as usize].fill(0))?;
+                self.cache.borrow_mut().must.insert(p);
             }
             Ok(())
         };
@@ -4797,6 +4927,7 @@ impl ExtFs {
             done += n;
         }
         if (off + done) as u64 > r.size() {
+            self.late_grow(ino, r.size());
             r.set_size((off + done) as u64);
         }
         r.touch();
@@ -6385,7 +6516,10 @@ impl ExtInode {
             fs.add_links(nd, 1)?;
         }
         match replaced {
-            Some((target, existing, vr)) => target.drop_victim(existing, vr),
+            Some((target, existing, vr)) => {
+                fs.late_replaced(child);
+                target.drop_victim(existing, vr)
+            }
             None => Ok(()),
         }
     }
@@ -6460,11 +6594,14 @@ impl ExtInode {
                     let b = self.fs.map(self.ino, &mut r, (len / bs) as u64, false)?;
                     if b != 0 {
                         self.fs.modify_data_block(b, |d| d[len % bs..].fill(0))?;
+                        self.fs.cache.borrow_mut().must.insert(b);
                     }
                 }
+                self.fs.late_cut(self.ino, len as u64);
             } else if len > size {
                 // 伸ばす: 終わりのブロックの、終わりの先を 0 に (写しで書いたものがあれば消える)
                 self.fs.zero_gap(self.ino, &mut r, size, len);
+                self.fs.late_grow(self.ino, size as u64);
             }
             r.set_size(len as u64);
             r.touch();
@@ -6533,7 +6670,11 @@ impl ExtInode {
                     if b == 0 {
                         return Err(-EIO);
                     }
-                    crate::block::write_atomic_root(b * (self.fs.bsize / crate::block::SECTOR) as u64, buf).map(|_| n)
+                    let w = crate::block::write_atomic_root(b * (self.fs.bsize / crate::block::SECTOR) as u64, buf);
+                    if w.is_ok() {
+                        self.fs.cache.borrow_mut().fresh.remove_range(b, b + 1, |_, _| ());
+                    }
+                    w.map(|_| n)
                 }
                 Ok(_) if atomic => Err(-EIO),
                 res => res,
@@ -6708,6 +6849,7 @@ impl Inode for ExtInode {
     fn write_closed(&self) {
         let _e = fs_lock_shared();
         self.fs.resv_close(self.ino);
+        self.fs.late_closed(self.ino);
     }
 
     fn path_cacheable(&self) -> bool {
@@ -7047,6 +7189,7 @@ impl Inode for ExtInode {
             if res.is_ok() && mode & (KEEP_SIZE | PUNCH_HOLE) == 0 && end > size {
                 // 伸ばす: 終わりのブロックの、終わりの先を 0 に (写しで書いたものがあれば消える)
                 self.fs.zero_gap(self.ino, &mut r, size as usize, end as usize);
+                self.fs.late_grow(self.ino, size);
                 r.set_size(end);
             }
             self.fs.write_inode(self.ino, &r)?;
@@ -7429,9 +7572,9 @@ impl Inode for ExtInode {
         self.fs.flush()
     }
 
-    fn sync_data(&self) -> Result<(), i64> {
+    fn sync_this(&self, data: bool) -> Result<(), i64> {
         let _e = fs_lock();
-        self.fs.flush_for(true)
+        self.fs.flush_for(data, Some(self.ino))
     }
 
     fn sync_alone(&self) -> bool {

@@ -461,12 +461,12 @@ pub trait Inode {
     fn max_bytes(&self) -> u64 {
         i64::MAX as u64
     }
-    /// まだディスクに書いていないものを書く (sync、fsync)
+    /// まだディスクに書いていないものを、このファイルシステムのものみな書く (sync、syncfs)
     fn sync(&self) -> Result<(), i64> {
         Ok(())
     }
-    /// fdatasync (O_DSYNC も)。sync_alone のファイルシステムだけ
-    fn sync_data(&self) -> Result<(), i64> {
+    /// このファイルの fsync (data なら fdatasync と O_DSYNC)。sync_alone のファイルシステムだけ。既定は、みな書く
+    fn sync_this(&self, _data: bool) -> Result<(), i64> {
         self.sync()
     }
     /// このファイルの fsync は、このファイルシステムの sync だけで足りるか (ディスクの書きこみのキャッシュも出す ext4 と、
@@ -2179,10 +2179,14 @@ pub fn sync_all_wait() -> SyncErrors {
 }
 
 /// ino のファイルシステムだけを書いて待つ (ino.sync_alone() のとき。待ちかたは sync_all_wait と同じ): tmpfs や速いディスクの
-/// ファイルの fsync が、遅いディスクの書き残しを待たないように
-pub fn sync_one_wait(ino: &InodeRef, data: bool) -> Result<(), i64> {
+/// ファイルの fsync が、遅いディスクの書き残しを待たないように。file が Some(datasync) なら、そのファイルの fsync か fdatasync
+/// (ほかのファイルの中身は待たない)
+pub fn sync_one_wait(ino: &InodeRef, file: Option<bool>) -> Result<(), i64> {
     crate::vm::sync_shared();
-    let sync = || if data { ino.sync_data() } else { ino.sync() };
+    let sync = || match file {
+        Some(data) => ino.sync_this(data),
+        None => ino.sync(),
+    };
     if crate::proc::try_current().is_some() && crate::smp::holding() { crate::proc::flush_sleepable(sync) } else { sync() }
 }
 

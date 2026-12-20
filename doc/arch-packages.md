@@ -142,7 +142,7 @@ Arch から取るものを、NVIDIA とゲームに本当に要るものだけ�
 2. **fsync が、ほかのファイルの書き残しもみな待つ** (doc/fs.md の「fsync、sync_file_range と vmsplice」)。ap はパッケージごとに
    fsync するので、nvidia-utils を広げたあとの 0.2 MB の vulkan-icd-loader が、USB に 1 GB 書きおわるまで 4 分止まった。ap の
    ファイルが tmpfs にあっても同じだった。直した: 待つのは、そのファイルのファイルシステムだけ (doc/fs.md)。同じディスクの
-   書き残しは、いまも待つ (doc/todo.json の `fsync-file`)
+   ext4 の書き残しも、2026-12-20 から待たない (doc/fs.md の「中身を待たないコミット」)
 
 2026-12-19: 日付の置き場は、小さいものを 1 つずつ取ると、とてもおそいことがある (80 KB/s)。同じものが Arch のミラー (CDN) なら
 4.8 MB/s だった。なので `/etc/aipkg.conf` に `PkgServer` を足して、パッケージだけはミラーに先に聞く。ミラーにはいまの版しかない

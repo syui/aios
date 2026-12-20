@@ -28,6 +28,7 @@ aios でも Linux でも動く (同じ libc の静的なもの)。1 行 1 つの
 - test/readstall.c: キャッシュにない読みと、作る・消す・名前を変えるなどが、書き出しのあいだにどれだけ待つか。待つあ
   いだの sys (回って待っていないか) も。おそい USB のディスクのまねは `AIOS_DISK_BUS=usb
   AIOS_DISK_OPTS=throttling.bps-write=N AIOS_CMDLINE=root=/dev/sda2`
+- test/fsyncsmall.c: 大きいファイルを書いたすぐあとに、同じディスクの小さいファイルを fsync して、待つ時間
 - test/fsyncmany.c: いっしょに fsync するスレッドが、人数ぶん待たされないか (1 人のときと 16 人のときの 1 回の ms)
 
 ### aish の bench
@@ -441,6 +442,27 @@ ext4 の書き出し (ジャーナルへのコミットと、もとの場所へ�
   QEMU では要求ひとつに 0.25 ms かかり、4 KiB の O_DSYNC の書きこみは 1 回 2.6 ms から 3.6 ms に (要求 10 が 14 に:
   flush 3 つとコミット)。そのかわりホストの fdatasync は 10 回から 3 回に (ほんもののディスクでは、そちらが重い)
 
+**fsync はほかのファイルの中身を待たない** (extlate.rs。しくみは doc/fs.md の「中身を待たないコミット」)。たくさん書くとき (sync、
+書き出しのスレッド、大きいファイルの fsync) は、中身だけを 8 MiB までずつ書き (data_round)、コミットと交代する (State::turn):
+
+- 中身の番は、前のコミットにかかった時間だけ (20〜200 ms)。書いたすぐあとのコミットは、ディスクの中のキャッシュを出しきるのを
+  待つ (SATA の SSD で 8 MB のあと 130 ms): 短く切ってゆずると、400 MB の後ろで O_DSYNC の 4 KiB を 300 回するのが 12 秒、
+  いまは 6.3 秒 (みなを先に書いていた前は 4.6 秒。そのかわり、はじめの 1 回が 1.8 秒)
+- 測るのは test/fsyncsmall.c (大きいファイルを書いたすぐあとの、小さいファイルの fsync)。SATA の SSD の x86_64 で、
+  平均とかっこの中がいちばん長いもの (ms):
+
+  | 大きいファイル | 前 | いま |
+  |---|---|---|
+  | なし | 7.1 | 7.1 |
+  | 新しく 64 MB | | 7.5 (7.6) |
+  | 新しく 256 MB | 1701 | 22 (170) |
+  | 新しく 400 MB | | 179 (205) |
+  | 上書き 256 MB | 1647 | 39 (174) |
+  | 上書き 400 MB | | 192 (225) |
+
+  大きくなると待つのは、書き出しのスレッドがもう書いているから。書き足し、上書き、小さいファイル 3000、sync の速さは、前と
+  同じ (ばらつきの中)
+
 **書き出しのスレッド** (vfs::flusher): カーネルのスレッド (proc::kthread) で、スケジューラから受けとった大きなロックを
 持って走り、眠るあいだは放す。init のすぐあとの pid 2 (Linux の kthreadd のところ)、ppid 0、アドレス空間も fd もない。
 ps は `[flush]` (PF_KTHREAD)、/proc/PID/exe は ENOENT、シグナルは効かず、OOM に選ばれない。
@@ -460,7 +482,8 @@ Linux の generic_write_sync)。/proc/meminfo の Dirty と Writeback は vfs::d
 
 確かめるのは test/flushrace.c (書くものと sync / fsync を回すものを同時に動かし、中身を確かめる。`-v` で起こしなおした
 あと)、`test/powercut.sh [KERNEL] [N]` (おそくしたディスクで flushrace を回すとちゅうに QEMU を SIGKILL して、外から
-e2fsck -fy: 12 回ともこわれない)。1 秒に 50 回書けるディスクで、fsync を回すあいだも uname はいちばん長くて 8 ms
+e2fsck -fy: 12 回ともこわれない)、`python3 test/latecut.py [N]` (x86_64。空きをごみで埋めたディスクで、いろいろな書き方の
+とちゅうに切り、fsync できたものがみなあるか、ごみや 0 が見えないかも、起こしなおして見る)。1 秒に 50 回書けるディスクで、fsync を回すあいだも uname はいちばん長くて 8 ms
 (fsyncstall)、fsync しない書き手のあいだは 25〜61 ms。test/append.c の上書きでいちばん長く止まる 1 回は、CPU 1 つで
 2〜3.5 ms (Linux 7.3 は 0.3〜1 ms)。
 

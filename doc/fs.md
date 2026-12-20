@@ -115,15 +115,27 @@ test/fchroot.c は root で Linux と 8 行同じ。
 
 ### fsync、sync_file_range と vmsplice
 
-- fsync、fdatasync、syncfs: aios はファイルごとに分けず、そのファイルのファイルシステムをまるごと書いて待つ
-  (vfs::sync_one_wait)。ext4 と tmpfs (書くものがない) のほか (vfat、ディスクそのもの、FUSE など) は、みなを書いて待つ
-  (vfs::sync_all_wait。Inode::sync_alone)。
+- fsync、fdatasync: ext4 は、そのファイルの中身とコミットだけを待つ (下の「中身を待たないコミット」。Inode::sync_this)。
+  syncfs は、そのファイルシステムをまるごと (vfs::sync_one_wait)。ext4 と tmpfs (書くものがない) のほか (vfat、ディスク
+  そのもの、FUSE など) は、どれもみなを書いて待つ (vfs::sync_all_wait。Inode::sync_alone)。
   ディスクへ書けなければ、そのファイルのファイルシステムのものならエラー。書けなかったページはのこって次の書き出しでまた書くので、
   書けるまで毎回エラー、書けたら 0 (aios がえらんだちがい fsync-error-sticky。doc/linux.md の「aios がえらんだちがい」)。
   sync_file_range (WRITE)、msync (MS_SYNC)、O_SYNC / O_DSYNC と RWF_SYNC / RWF_DSYNC の write も同じ (write は書いた数でなく
   エラー)。sync(2) は何も返さない。たしかめは /proc/ai/ctl の fail io (doc/debug.md) と test/chosen.c。
   ほかの書き出しのとちゅうに来た fsync は、それが終わったあとに始まる 1 回でみなすむ (extfs の flush_seq と flush_done。
   Linux の jbd2 の group commit)。test/fsyncmany.c
+- **中身を待たないコミット** (kernel/src/extlate.rs): data=ordered では、コミットに入る extent の指すブロックの中身を、先に
+  書いておかないといけない (書かないと、落ちたあとに、前の持ち主の中身がファイルに見える)。Linux は、ブロックを取るのを書き
+  出しのときまで遅らせて (delalloc)、ほかのファイルの書き残しがコミットに入らないようにする。aios は write のときに取るので、
+  かわりに、**コミットに入れる写しのほう**を直す: 中身がまだのブロックは、写しの中では未初期化の extent (0 として読む) に、
+  ファイルの大きさは中身のあるところまでに。メモリの中の木はそのままで、中身を書いたあとのコミットが、ほんとうのものを書く
+  - 落ちたあとに見えるのは、Linux と同じ、短いファイル。終わりに足していくファイルは、書いた順に見える (もう見せた大きさを
+    inode ごとに覚え (State::shown)、ディスクの並びの都合で後ろが先に書かれていたら、あいだも書いてからコミットする)
+  - 先に中身を書くもの: fsync を頼まれたファイル、先にあった名前に rename で置いたファイルと、0 に切りつめて書きなおして
+    閉じたファイル (Linux の auto_da_alloc)、extent でないファイル、シンボリックリンク、切りつめと穴あけのはし
+  - 書き残しが 1 MiB までなら、みな先に書く (1 回ですむ)。ジャーナルのない ext4 も、みな
+  - 分けた extent が入りきらないときは、根なら 1 段深くし、葉なら、その extent ののこりを先に書く
+  - たしかめは test/latecut.py (書いているとちゅうで電源を切り、e2fsck と、起こしなおして中身を見る)
 - sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じ (PostgreSQL の initdb と checkpointer が使う)。
   test/syncrange.c は Linux と 20 行同じ
 - vmsplice (splice.rs、extra): Linux の fs/splice.c と同じ順で flags、fd (O_PATH や読めも書けもしない口は EBADF)、iovec (1024
