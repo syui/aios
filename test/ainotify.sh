@@ -5,8 +5,9 @@
 #   - カードは 3 つまで、新しいものが上。同じ ID は同じ場所に上書き (一覧には両方)。--keep でなければ設定の show 秒で消える
 #   - 録画中と配信中 (aivideo のようす) は、--live のものだけ。出さない (quiet) はカードを空にして、設定に残る
 #   - listen に知らせと消えたものが来る。描けない字は空白に、長いものは切る。入口は自分だけ。砂場の中からは send だけ
+#   - --by が atproto の handle ならアバターを出す (覚えたものを置いておき、ネットには行かない)。名前と、砂場の中からのものは出さない
 N=${1:-ainotify}
-D=$(mktemp -d); export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config
+D=$(mktemp -d); export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config XDG_CACHE_HOME=$D/cache
 C=$XDG_CONFIG_HOME/ai.syui.os/notify/config
 mkdir -p "$XDG_RUNTIME_DIR" "${C%/*}"
 unset WAYLAND_DISPLAY
@@ -85,11 +86,21 @@ ok "listen: notes and clears" "$(grep -c '"event":"note"' "$D/ev") $(grep -c '"e
 has "  with who and what" "$(grep "\"event\":\"note\"" "$D/ev" | grep "\"id\":\"c\"" | tail -1)" '"by":"syui"'
 ok "the door is only mine" "$(stat -c %a "$XDG_RUNTIME_DIR/ainotify" "$XDG_RUNTIME_DIR/ainotify/door" | tr '\n' ' ')" "700 600 "
 has "a second one does not start" "$("$N" bar 2>&1)" "already running"
+
+F=$XDG_CACHE_HOME/ai.syui.os/notify/avatar
+mkdir -p "$F"
+{ printf 'P6\n64 64\n255\n'; head -c 12288 /dev/zero; } > "$F/ai.test.ppm"
+"$N" send --keep --by ai.test ハンドル
+"$N" send --keep --by テスト 名前
+has "a handle: with its avatar" "$("$N")" '"avatar":true,"by":"ai.test"'
+has "  a name: without" "$("$N")" '"avatar":false,"by":"テスト"'
+ok "  from what it remembered" "$(wc -c < "$F/ai.test.ppm" | tr -d ' ')" 12301
 "$N" clear
 
 if command -v aibox > /dev/null; then
   box() { aibox -w "$XDG_RUNTIME_DIR" -- "$N" "$@" 2>&1; }
-  ok "from a sandbox: send" "$(box send --keep 箱から; card)" "箱から "
+  ok "from a sandbox: send" "$(box send --keep --by ai.test 箱から; card)" "箱から "
+  has "  without an avatar" "$("$N")" '"avatar":false,"by":"ai.test"'
   has "  not the state" "$(box)" "refused"
   has "  not the list" "$(box list)" "refused"
   has "  not listen" "$(box listen)" "refused"

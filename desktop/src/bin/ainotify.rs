@@ -14,8 +14,11 @@
 // カードは 3 つまでで、新しいものが上。窓の app_id は ainotify.card で、aiwm はそれを右上 (バーの下) のいちばん上に置き、
 // キーもポインタも渡さない (押したものは下の窓に届く)。aiwm の絵なので、録画や配信 (aivideo) にも入る。
 // 録画中と配信中は、--live のついた知らせだけをカードに出す (ほかは一覧にだけ。見せるつもりのないものが映らないように)
+// --by が atproto の handle (syui.ai など) なら、その人のアバターを丸くカードと一覧に出す (handle → DID → PDS の
+// app.bsky.actor.profile の avatar。JPEG か PNG)。うしろで取り、~/.cache/ai.syui.os/notify/avatar/HANDLE.ppm に 64x64 で覚えて、
+// 1 日たつまで使う (取れなければ 1 時間ごとに試す。そのあいだはベル)。砂場の中から知らせたものは、取りに行かない
 // 受け口は $XDG_RUNTIME_DIR/ainotify/door (自分だけ)。砂場 (aibox) の中のプログラムは send だけ
-// 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)
+// 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、avatar (on か off。off なら取りに行かない)
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]
@@ -33,16 +36,19 @@ mod wl;
 
 use panel::{Event, Panel, Rect};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, exit};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use zune_core::bytestream::ZCursor;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::DecoderOptions;
 
 /// 一覧に残す数、カードの数、字の数
 const HISTORY: usize = 100;
@@ -99,6 +105,7 @@ fn clean(s: &str, max: usize, lines: bool) -> String {
 struct Config {
     quiet: bool,
     show: u64,
+    avatar: bool,
 }
 
 fn config_path() -> PathBuf {
@@ -107,13 +114,14 @@ fn config_path() -> PathBuf {
 
 impl Config {
     fn load() -> Config {
-        let mut c = Config { quiet: false, show: 8 };
+        let mut c = Config { quiet: false, show: 8, avatar: true };
         for l in std::fs::read_to_string(config_path()).unwrap_or_default().lines() {
             let l = l.trim();
             let Some((k, v)) = l.split_once(char::is_whitespace).filter(|_| !l.starts_with('#')) else { continue };
             match (k, v.trim()) {
                 ("quiet", v) => c.quiet = v == "on",
                 ("show", v) => c.show = v.parse().map_or(c.show, |v: u64| v.clamp(1, 3600)),
+                ("avatar", v) => c.avatar = v != "off",
                 _ => eprintln!("ainotify: unknown setting {}", k),
             }
         }
@@ -152,11 +160,13 @@ struct Note {
     at: u64,
     keep: bool,
     live: bool,
+    /// by が atproto の handle で、その人のアバターを出す
+    face: bool,
 }
 
 impl Note {
     fn json(&self) -> Value {
-        json!({ "seq": self.seq, "id": self.id, "by": self.by, "text": self.text, "at": self.at, "keep": self.keep, "live": self.live })
+        json!({ "seq": self.seq, "id": self.id, "by": self.by, "text": self.text, "at": self.at, "keep": self.keep, "live": self.live, "avatar": self.face })
     }
 }
 
@@ -177,6 +187,10 @@ struct Hub {
     quiet: bool,
     show: u64,
     listeners: Vec<SyncSender<String>>,
+    /// アバターを取りに行くか、覚えている顔 (handle の小文字で)、顔が変わるたびに増える数
+    avatar: bool,
+    faces: HashMap<String, Face>,
+    face_gen: u64,
 }
 
 impl Hub {
@@ -253,13 +267,18 @@ impl Hub {
         }
     }
 
+    /// 知らせを出した人の顔 (まだないか、ないなら None)
+    fn face_of(&self, n: &Note) -> Option<Arc<Vec<u8>>> {
+        n.face.then(|| self.faces.get(&n.by.to_ascii_lowercase())).flatten().and_then(|f| f.px.clone())
+    }
+
     fn status(&self, air: bool) -> Value {
         json!({ "card": self.card(air).iter().map(Note::json).collect::<Vec<_>>(), "quiet": self.quiet, "unread": self.unread, "on_air": air, "listeners": self.listeners.len() })
     }
 }
 
 /// 頼みが 1 つ来た (1 行の JSON)
-fn guest(hub: &Mutex<Hub>, wake: RawFd, c: UnixStream) -> Result<(), String> {
+fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let outside = peer::outside(&c);
     let mut to = c.try_clone().map_err(io)?;
@@ -271,9 +290,6 @@ fn guest(hub: &Mutex<Hub>, wake: RawFd, c: UnixStream) -> Result<(), String> {
     if !outside && !is("send") {
         return Err("refused: a program in a sandbox (aibox) can only send".into());
     }
-    let poke = || unsafe {
-        libc::write(wake, b"!".as_ptr() as *const _, 1);
-    };
     if is("listen") {
         let (tx, rx) = sync_channel(BEHIND);
         lock(hub).listeners.push(tx);
@@ -287,16 +303,23 @@ fn guest(hub: &Mutex<Hub>, wake: RawFd, c: UnixStream) -> Result<(), String> {
         if text.is_empty() {
             return Err("nothing to send".into());
         }
+        let by = clean(v["by"].as_str().unwrap_or(""), NAME_MAX, false);
+        // 砂場の中からのものは、取りに行かない (外へ知らせる道にならないように)
+        let face = outside && is_handle(&by) && lock(hub).avatar;
         let n = Note {
             seq: 0,
             id: clean(v["id"].as_str().unwrap_or(""), NAME_MAX, false),
-            by: clean(v["by"].as_str().unwrap_or(""), NAME_MAX, false),
+            by: by.clone(),
             text,
             at: unix_now(),
             keep: v["keep"].as_bool().unwrap_or(false),
             live: v["live"].as_bool().unwrap_or(false),
+            face,
         };
         let seq = lock(hub).add(n);
+        if face {
+            want_face(hub, wake, &by);
+        }
         json!({ "seq": seq })
     } else if is("clear") {
         json!({ "cleared": lock(hub).clear(v["clear"].as_str()) })
@@ -324,8 +347,13 @@ fn guest(hub: &Mutex<Hub>, wake: RawFd, c: UnixStream) -> Result<(), String> {
     } else {
         return Err("send, clear, quiet, seen, list, listen or status".into());
     };
-    poke();
+    poke(wake);
     to.write_all(format!("{}\n", a).as_bytes()).map_err(io)
+}
+
+/// 受け口の輪を起こす
+fn poke(wake: RawFd) {
+    unsafe { libc::write(wake, b"!".as_ptr() as *const _, 1) };
 }
 
 /// 聞いているものに、行を流しつづける (いなくなるまで)
@@ -347,6 +375,8 @@ const BIG: f32 = 15.0;
 const LINE_H: i32 = 21;
 const HEAD_H: i32 = 18;
 const MAX_LINES: usize = 4;
+/// カードの顔の大きさ (字はその右から)
+const AV: i32 = 36;
 
 /// 幅 w に折りかえす (英字の語は、なるべく空白で)。max 行をこえたら、さいごの行の終わりを … に
 fn wrap(t: &text::Text, s: &str, w: i32, size: f32, max: usize) -> Vec<String> {
@@ -377,25 +407,37 @@ fn wrap(t: &text::Text, s: &str, w: i32, size: f32, max: usize) -> Vec<String> {
     out
 }
 
-/// カードの窓を描く: 知らせ 1 つが、角の丸い板 1 枚
-fn draw_card(p: &mut Panel, notes: &[Note]) -> Result<(), String> {
-    let lines: Vec<Vec<String>> = notes.iter().map(|n| wrap(&p.text, &n.text, CW - 2 * CPAD, BIG, MAX_LINES)).collect();
-    let hs: Vec<i32> = lines.iter().map(|l| CPAD + HEAD_H + 6 + LINE_H * l.len() as i32 + CPAD - 4).collect();
+/// カードの窓を描く: 知らせ 1 つが、角の丸い板 1 枚。顔があれば左に丸く (なければベル)
+fn draw_card(p: &mut Panel, notes: &[Note], faces: &[Option<Arc<Vec<u8>>>]) -> Result<(), String> {
+    let faces: Vec<Option<Vec<u8>>> = faces.iter().map(|f| f.as_ref().map(|px| panel::shrink(px, FACE, FACE, AV as usize))).collect();
+    let left = |i: usize| if faces[i].is_some() { AV + 10 } else { 0 };
+    let lines: Vec<Vec<String>> = notes.iter().enumerate().map(|(i, n)| wrap(&p.text, &n.text, CW - 2 * CPAD - left(i), BIG, MAX_LINES)).collect();
+    let hs: Vec<i32> = lines.iter().enumerate().map(|(i, l)| (CPAD + HEAD_H + 6 + LINE_H * l.len() as i32 + CPAD - 4).max(if faces[i].is_some() { 2 * CPAD + AV } else { 0 })).collect();
     let total = hs.iter().sum::<i32>() + CGAP * (hs.len() as i32 - 1).max(0);
     p.resize(CW, total.max(1))?;
     let mut y = 0;
     let rs: Vec<Rect> = hs.iter().map(|&h| (Rect { x: 0, y, w: CW, h }, y += h + CGAP).0).collect();
     p.plates(&rs);
-    for ((n, ls), r) in notes.iter().zip(&lines).zip(&rs) {
+    for (k, ((n, ls), r)) in notes.iter().zip(&lines).zip(&rs).enumerate() {
         let top = r.y + CPAD;
-        p.icon(BELL_RING, r.x + CPAD + 7, top + 8, 13.0, panel::ACCENT);
+        let x = r.x + CPAD + left(k);
+        let name_x = match &faces[k] {
+            Some(px) => {
+                p.image.face(r.x + CPAD, top, AV, px);
+                x
+            }
+            None => {
+                p.icon(BELL_RING, r.x + CPAD + 7, top + 8, 13.0, panel::ACCENT);
+                r.x + CPAD + 20
+            }
+        };
         let who = if n.by.is_empty() { say("Notice", "知らせ") } else { &n.by };
         let t = clock(n.at);
         let tw = p.text.width(&t, panel::SMALL);
-        p.draw_in(who, r.x + CPAD + 20, top + 13, CW - 2 * CPAD - 28 - tw, panel::SMALL, panel::DIM);
+        p.draw_in(who, name_x, top + 13, r.x + CW - CPAD - 8 - tw - name_x, panel::SMALL, panel::DIM);
         p.draw(&t, r.x + CW - CPAD - tw, top + 13, panel::SMALL, panel::DIM);
         for (i, l) in ls.iter().enumerate() {
-            p.draw(l, r.x + CPAD, top + HEAD_H + 6 + LINE_H * i as i32 + 15, BIG, panel::FG);
+            p.draw(l, x, top + HEAD_H + 6 + LINE_H * i as i32 + 15, BIG, panel::FG);
         }
     }
     p.show();
@@ -420,7 +462,7 @@ fn serve(icons: bool) -> ! {
     }
     let (wake_r, wake) = (fds[0], fds[1]);
     let c = Config::load();
-    let hub = Arc::new(Mutex::new(Hub { quiet: c.quiet, show: c.show, ..Default::default() }));
+    let hub = Arc::new(Mutex::new(Hub { quiet: c.quiet, show: c.show, avatar: c.avatar, ..Default::default() }));
     let h = hub.clone();
     std::thread::spawn(move || {
         for c in listen.incoming().flatten() {
@@ -435,13 +477,15 @@ fn serve(icons: bool) -> ! {
             });
         }
     });
-    let (mut card, mut shown, mut last) = (None::<Panel>, Vec::<Note>::new(), "");
+    let (mut card, mut shown, mut last) = (None::<Panel>, (Vec::<Note>::new(), 0), "");
     loop {
         let air = on_air();
-        let (view, icon, next, busy) = {
+        let (view, faces, icon, next, busy) = {
             let mut h = lock(&hub);
             let next = h.expire();
-            (h.card(air), h.icon(), next, !h.slots.is_empty())
+            let view = h.card(air);
+            let faces: Vec<_> = view.iter().map(|n| h.face_of(n)).collect();
+            ((view, h.face_gen), faces, h.icon(), next, !h.slots.is_empty())
         };
         if icons && icon != last {
             last = icon;
@@ -451,14 +495,14 @@ fn serve(icons: bool) -> ! {
             }
         }
         if view != shown {
-            if view.is_empty() {
+            if view.0.is_empty() {
                 card = None;
             } else {
                 if card.is_none() {
                     card = Panel::open("ainotify.card", "ainotify", CW, 1).map_err(|e| eprintln!("ainotify: {}", e)).ok();
                 }
                 if let Some(p) = card.as_mut()
-                    && let Err(e) = draw_card(p, &view)
+                    && let Err(e) = draw_card(p, &view.0, &faces)
                 {
                     eprintln!("ainotify: {}", e);
                     card = None;
@@ -515,25 +559,41 @@ const PLC: &str = "https://plc.directory";
 const SHOWN: usize = 160;
 const SEEN: usize = 200;
 
-/// URL の JSON (aios の fetch で取る。20 秒まで)
-fn get(url: &str) -> Result<Value, String> {
-    let c = Command::new("fetch").arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("fetch: {}", e))?;
+/// URL の中身 (aios の fetch で取る。20 秒まで、max バイトまで)
+fn fetch(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    let mut c = Command::new("fetch").arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("fetch: {}", e))?;
     let pid = c.id() as i32;
+    let (mut out, mut err) = (c.stdout.take().unwrap(), c.stderr.take().unwrap());
+    let said = std::thread::spawn(move || {
+        let mut e = vec![];
+        let _ = err.read_to_end(&mut e);
+        e
+    });
     let (tx, rx) = sync_channel(1);
     std::thread::spawn(move || {
-        let _ = tx.send(c.wait_with_output());
+        let mut b = vec![];
+        let _ = (&mut out).take(max as u64 + 1).read_to_end(&mut b);
+        let _ = tx.send(b);
     });
-    let o = match rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(o) => o.map_err(|e| e.to_string())?,
-        Err(_) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            return Err(format!("{}: no answer in 20 s", url));
-        }
-    };
-    if !o.status.success() {
-        return Err(format!("{}: {}", url, String::from_utf8_lossy(&o.stderr).trim()));
+    let got = rx.recv_timeout(Duration::from_secs(20));
+    if got.as_ref().is_ok_and(|b| b.len() > max) || got.is_err() {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
-    serde_json::from_slice(&o.stdout).map_err(|e| format!("{}: {}", url, e))
+    let st = c.wait().map_err(|e| e.to_string())?;
+    let said = said.join().unwrap_or_default();
+    let b = got.map_err(|_| format!("{}: no answer in 20 s", url))?;
+    if b.len() > max {
+        return Err(format!("{}: more than {} bytes", url, max));
+    }
+    if !st.success() {
+        return Err(format!("{}: {}", url, String::from_utf8_lossy(&said).trim()));
+    }
+    Ok(b)
+}
+
+/// URL の JSON
+fn get(url: &str) -> Result<Value, String> {
+    serde_json::from_slice(&fetch(url, 4 << 20)?).map_err(|e| format!("{}: {}", url, e))
 }
 
 /// 見張る人: handle と、記録のある PDS
@@ -557,6 +617,170 @@ fn resolve(handle: &str) -> Result<Who, String> {
     let pds = doc["service"].as_array().into_iter().flatten().find(|s| s["id"].as_str().is_some_and(|i| i.ends_with("#atproto_pds")));
     let pds = pds.and_then(|s| s["serviceEndpoint"].as_str()).ok_or(format!("{}: no PDS in the DID document", did))?;
     Ok(Who { handle: handle.to_string(), did, pds: pds.trim_end_matches('/').to_string() })
+}
+
+// ---- 顔: 知らせた人が atproto の handle なら、そのアバター ----
+
+/// 覚える顔の大きさ (正方形)、取りなおすまで、取れなかったときに次に試すまで、覚えておく人の数、アバターの絵の大きさの上限
+const FACE: usize = 64;
+const FACE_FRESH: Duration = Duration::from_secs(24 * 3600);
+const FACE_RETRY: Duration = Duration::from_secs(3600);
+const FACES: usize = 64;
+const BLOB_MAX: usize = 4 << 20;
+
+#[derive(Default)]
+struct Face {
+    /// FACE×FACE の RGB (まだないか、アバターのない人なら None)
+    px: Option<Arc<Vec<u8>>>,
+    /// 次に取りに行ってよい時刻 (None ならまだ一度も見ていない)
+    next: Option<Instant>,
+    busy: bool,
+}
+
+/// atproto の handle の形か (点で分けた 2 つ以上の名前、英数字と - だけ、終わりは英字から。使えない TLD はのぞく)
+fn is_handle(s: &str) -> bool {
+    let labels: Vec<&str> = s.split('.').collect();
+    let ok = |l: &&str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let tld = labels.last().map(|t| t.to_ascii_lowercase()).unwrap_or_default();
+    s.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(ok)
+        && tld.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !["alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion"].contains(&tld.as_str())
+}
+
+fn face_path(handle: &str) -> PathBuf {
+    place::cache("notify").join("avatar").join(format!("{}.ppm", handle.to_ascii_lowercase()))
+}
+
+/// 覚えた顔 (P6 の PPM、FACE×FACE) と、覚えてからの長さ
+fn read_face(path: &Path) -> Option<(Vec<u8>, Duration)> {
+    let b = std::fs::read(path).ok()?;
+    let px = b.strip_prefix(format!("P6\n{} {}\n255\n", FACE, FACE).as_bytes())?;
+    let age = std::fs::metadata(path).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    (px.len() == FACE * FACE * 3).then(|| (px.to_vec(), age))
+}
+
+fn write_face(path: &Path, px: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let part = path.with_extension("part");
+    let mut b = format!("P6\n{} {}\n255\n", FACE, FACE).into_bytes();
+    b.extend_from_slice(px);
+    std::fs::write(&part, b)?;
+    std::fs::rename(part, path)
+}
+
+/// JPEG か PNG を RGB (1 画素 3 バイト) と幅と高さに。透けるところは、カードの地の色に重ねる
+fn decode(b: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+    let o = DecoderOptions::default().set_max_width(8192).set_max_height(8192);
+    if b.starts_with(&[0xff, 0xd8]) {
+        let mut d = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(b), o.jpeg_set_out_colorspace(ColorSpace::RGB));
+        let px = d.decode().ok()?;
+        let i = d.info()?;
+        let (w, h) = (i.width as usize, i.height as usize);
+        return (w > 0 && h > 0 && px.len() == w * h * 3).then_some((px, w, h));
+    }
+    if !b.starts_with(b"\x89PNG") {
+        return None;
+    }
+    let mut d = zune_png::PngDecoder::new_with_options(ZCursor::new(b), o.png_set_strip_to_8bit(true));
+    let raw = d.decode_raw().ok()?;
+    let (w, h) = d.dimensions()?;
+    let n = d.colorspace()?.num_components();
+    if w == 0 || h == 0 || !(1..=4).contains(&n) || raw.len() != w * h * n {
+        return None;
+    }
+    let back = [panel::BACK >> 16 & 255, panel::BACK >> 8 & 255, panel::BACK & 255];
+    let mut px = Vec::with_capacity(w * h * 3);
+    for p in raw.chunks_exact(n) {
+        let (rgb, a) = match n {
+            1 => ([p[0]; 3], 255),
+            2 => ([p[0]; 3], p[1]),
+            3 => ([p[0], p[1], p[2]], 255),
+            _ => ([p[0], p[1], p[2]], p[3]),
+        };
+        let a = a as u32;
+        px.extend((0..3).map(|c| ((rgb[c] as u32 * a + back[c] * (255 - a) + 127) / 255) as u8));
+    }
+    Some((px, w, h))
+}
+
+/// その人の顔を atproto から取る (アバターがなければ None)
+fn fetch_face(handle: &str) -> Result<Option<Vec<u8>>, String> {
+    let who = resolve(handle)?;
+    let v = get(&format!("{}/xrpc/com.atproto.repo.getRecord?repo={}&collection=app.bsky.actor.profile&rkey=self", who.pds, who.did))?;
+    let a = &v["value"]["avatar"];
+    let Some(cid) = a["ref"]["$link"].as_str().or(a["cid"].as_str()) else { return Ok(None) };
+    if cid.is_empty() || !cid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!("{}: not a CID: {}", handle, cid));
+    }
+    let blob = fetch(&format!("{}/xrpc/com.atproto.sync.getBlob?did={}&cid={}", who.pds, who.did, cid), BLOB_MAX)?;
+    let (px, w, h) = decode(&blob).ok_or(format!("{}: the avatar is not a JPEG or PNG", handle))?;
+    Ok(Some(panel::shrink(&px, w, h, FACE)))
+}
+
+/// その人の顔を、まだないか古ければ、うしろで取りに行く (覚えたものがあれば、まずそれを出す)。取れたら受け口の輪を起こす
+fn want_face(hub: &Arc<Mutex<Hub>>, wake: RawFd, handle: &str) {
+    let key = handle.to_ascii_lowercase();
+    {
+        let mut h = lock(hub);
+        let now = Instant::now();
+        if h.faces.get(&key).is_some_and(|f| f.busy || f.next.is_some_and(|n| n > now)) {
+            return;
+        }
+        if !h.faces.contains_key(&key) && h.faces.len() >= FACES {
+            let old = h.faces.iter().filter(|(_, f)| !f.busy).min_by_key(|(_, f)| f.next).map(|(k, _)| k.clone());
+            if let Some(old) = old {
+                h.faces.remove(&old);
+            }
+        }
+        h.faces.entry(key.clone()).or_default().busy = true;
+    }
+    let hub = hub.clone();
+    std::thread::spawn(move || {
+        let path = face_path(&key);
+        let first = lock(&hub).faces.get(&key).is_none_or(|f| f.next.is_none());
+        if first && let Some((px, age)) = read_face(&path) {
+            let fresh = age < FACE_FRESH;
+            let mut h = lock(&hub);
+            let f = h.faces.entry(key.clone()).or_default();
+            f.px = Some(Arc::new(px));
+            f.next = Some(Instant::now() + FACE_FRESH.saturating_sub(age));
+            f.busy = !fresh;
+            h.face_gen += 1;
+            drop(h);
+            poke(wake);
+            if fresh {
+                return;
+            }
+        }
+        let got = fetch_face(&key);
+        match &got {
+            Ok(Some(px)) => {
+                let _ = write_face(&path, px);
+            }
+            // アバターを消した人
+            Ok(None) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(e) => eprintln!("ainotify: avatar: {}", e),
+        }
+        let mut h = lock(&hub);
+        let f = h.faces.entry(key).or_default();
+        f.busy = false;
+        match got {
+            Ok(px) => {
+                f.px = px.map(Arc::new);
+                f.next = Some(Instant::now() + FACE_FRESH);
+            }
+            Err(_) => f.next = Some(Instant::now() + FACE_RETRY),
+        }
+        h.face_gen += 1;
+        drop(h);
+        poke(wake);
+    });
 }
 
 /// 記録の字: text、textContent、title、description のはじめのもの (SHOWN 字まで)
@@ -648,6 +872,7 @@ const HEAD: i32 = 44;
 const ROW: i32 = 48;
 const FOOT: i32 = 40;
 const ROWS: usize = 8;
+const ROW_AV: i32 = 28;
 
 fn run_panel() -> Result<(), String> {
     let mut ears = BufReader::new(connect()?);
@@ -680,12 +905,21 @@ fn run_panel() -> Result<(), String> {
         for (i, n) in notes.iter().enumerate() {
             let y = HEAD + ROW * i as i32;
             let by = n["by"].as_str().filter(|b| !b.is_empty()).unwrap_or(say("Notice", "知らせ"));
+            // 顔は、受け口が覚えたものを読むだけ
+            let face = (n["avatar"] == true).then(|| read_face(&face_path(by))).flatten();
+            let x = match face {
+                Some((px, _)) => {
+                    p.image.face(PAD, y + 10, ROW_AV, &panel::shrink(&px, FACE, FACE, ROW_AV as usize));
+                    PAD + ROW_AV + 10
+                }
+                None => PAD,
+            };
             let t = clock(n["at"].as_u64().unwrap_or(0));
             let tw = p.text.width(&t, panel::SMALL);
-            p.draw_in(by, PAD, y + 16, W - 2 * PAD - tw - 8, panel::SMALL, panel::DIM);
+            p.draw_in(by, x, y + 16, W - PAD - x - tw - 8, panel::SMALL, panel::DIM);
             p.draw(&t, W - PAD - tw, y + 16, panel::SMALL, panel::DIM);
             let one = n["text"].as_str().unwrap_or("").replace('\n', " ");
-            p.draw_in(&one, PAD, y + 37, W - 2 * PAD, panel::FONT_SIZE, panel::FG);
+            p.draw_in(&one, x, y + 37, W - PAD - x, panel::FONT_SIZE, panel::FG);
         }
         let clear = Rect { x: 8, y: h - FOOT, w: W - 16, h: FOOT - 6 };
         if carded {
@@ -798,7 +1032,7 @@ mod tests {
     }
 
     fn note(id: &str, text: &str) -> Note {
-        Note { seq: 0, id: id.into(), by: String::new(), text: text.into(), at: 0, keep: true, live: false }
+        Note { seq: 0, id: id.into(), by: String::new(), text: text.into(), at: 0, keep: true, live: false, face: false }
     }
 
     #[test]
@@ -867,5 +1101,64 @@ mod tests {
         assert_eq!(clean("a\u{1b}[31mb\nc", 100, true), "a [31mb\nc");
         assert_eq!(clean("a\nb", 100, false), "a b");
         assert_eq!(clean("あいう", 2, false), "あい");
+    }
+
+    fn unhex(h: &str) -> Vec<u8> {
+        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn handles_get_a_face_names_do_not() {
+        for h in ["syui.ai", "ai.syui.ai", "a-b.c0.dev", "Syui.AI"] {
+            assert!(is_handle(h), "{}", h);
+        }
+        for n in ["syui", "テスト", "aivideo", "-a.com", "a-.com", "a..com", ".a.com", "a.com.", "a b.com", "a.1com", "x.onion", "x.local", "a_b.com", "did:plc:abc"] {
+            assert!(!is_handle(n), "{}", n);
+        }
+        assert!(!is_handle(&format!("{}.com", "a".repeat(64))));
+    }
+
+    #[test]
+    fn a_jpeg_and_a_png_with_transparency() {
+        // ffmpeg で作った 16x16 の赤
+        let (px, w, h) = decode(&unhex("ffd8ffe000104a46494600010200000100010000fffe00104c61766336332e32342e31303000ffdb0043000804040404040505050505050606060606060606060606060607070708080807070706060707080808080909090808080809090a0a0a0c0c0b0b0e0e0e111114ffc4004c0001010000000000000000000000000000000601010100000000000000000000000000000607100100000000000000000000000000000000110100000000000000000000000000000000ffc00011080010001003012200021100031100ffda000c03010002110311003f008b004d7f7fffd9")).unwrap();
+        assert_eq!((w, h, px.len()), (16, 16, 16 * 16 * 3));
+        assert!(px[0] > 240 && px[1] < 16 && px[2] < 16, "{:?}", &px[..3]);
+        // 2x2 の RGBA: 左上は緑、ほかは透明 (カードの地の色になる)
+        let png = unhex("89504e470d0a1a0a0000000d494844520000000200000002080600000072b60d240000000e4944415478da6360f80f84c800001df401ff1abf21c00000000049454e44ae426082");
+        let (px, w, h) = decode(&png).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&px[..6], &[0, 255, 0, 0x16, 0x1a, 0x24]);
+        assert!(decode(b"GIF89a").is_none());
+        assert!(decode(&[0xff, 0xd8, 0xff]).is_none());
+    }
+
+    #[test]
+    fn shrink_takes_the_middle_square_and_averages() {
+        // 4x2: まん中の 2x2 (x = 1, 2) だけ
+        let mut src = vec![0u8; 4 * 2 * 3];
+        for y in 0..2 {
+            for (x, v) in [(1, 100u8), (2, 200)] {
+                src[(y * 4 + x) * 3..][..3].copy_from_slice(&[v; 3]);
+            }
+        }
+        assert_eq!(panel::shrink(&src, 4, 2, 1), vec![150; 3]);
+        assert_eq!(panel::shrink(&src, 4, 2, 2), vec![100, 100, 100, 200, 200, 200, 100, 100, 100, 200, 200, 200]);
+        // 小さければ、のばす
+        assert_eq!(panel::shrink(&[7, 8, 9], 1, 1, 3), [7, 8, 9].repeat(9));
+    }
+
+    #[test]
+    fn a_face_is_remembered_as_a_ppm() {
+        let d = std::env::temp_dir().join(format!("ainotify-test-{}", std::process::id()));
+        let p = d.join("avatar").join("syui.ai.ppm");
+        let px: Vec<u8> = (0..FACE * FACE * 3).map(|i| i as u8).collect();
+        write_face(&p, &px).unwrap();
+        let (back, age) = read_face(&p).unwrap();
+        assert_eq!(back, px);
+        assert!(age < Duration::from_secs(60));
+        std::fs::write(&p, b"P6\n2 2\n255\n123456789012").unwrap();
+        assert!(read_face(&p).is_none());
+        let _ = std::fs::remove_dir_all(d);
     }
 }

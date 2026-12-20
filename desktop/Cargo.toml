@@ -39,6 +39,10 @@ libc = "0.2"
 ab_glyph = "0.2"
 # aivoice の頼みと答え
 serde_json = "1"
+# ainotify のアバター (JPEG と PNG を読む)。Rust だけのもの
+zune-core = "0.5"
+zune-jpeg = "0.5"
+zune-png = "0.5"
 
 [profile.release]
 panic = "abort"

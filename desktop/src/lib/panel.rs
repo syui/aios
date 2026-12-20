@@ -77,6 +77,51 @@ impl Image {
     pub fn fill(&mut self, r: Rect, rgb: u32) {
         self.round(r, 0, rgb, 255);
     }
+
+    /// 丸く切った絵 (人の顔など): px は d×d の RGB (1 画素 3 バイト) で、左上を (x, y) に
+    pub fn face(&mut self, x: i32, y: i32, d: i32, px: &[u8]) {
+        if d <= 0 || px.len() != (d * d * 3) as usize {
+            return;
+        }
+        let r = d as f32 / 2.0;
+        for j in 0..d {
+            for i in 0..d {
+                let (dx, dy) = (i as f32 + 0.5 - r, j as f32 + 0.5 - r);
+                let a = ((r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0) * 255.0) as u32;
+                let p = ((j * d + i) * 3) as usize;
+                self.blend(x + i, y + j, (px[p] as u32) << 16 | (px[p + 1] as u32) << 8 | px[p + 2] as u32, a);
+            }
+        }
+    }
+}
+
+/// 絵 (w×h の RGB) のまん中の正方形を n×n に (まとまる画素の平均で。小さければ、のばす)
+pub fn shrink(src: &[u8], w: usize, h: usize, n: usize) -> Vec<u8> {
+    let s = w.min(h);
+    if s == 0 || n == 0 || src.len() < w * h * 3 {
+        return vec![];
+    }
+    let (x0, y0) = ((w - s) / 2, (h - s) / 2);
+    let span = |k: usize| (k * s / n, ((k + 1) * s / n).max(k * s / n + 1));
+    let mut out = Vec::with_capacity(n * n * 3);
+    for j in 0..n {
+        let (ya, yb) = span(j);
+        for i in 0..n {
+            let (xa, xb) = span(i);
+            let mut sum = [0u32; 3];
+            for y in y0 + ya..y0 + yb {
+                for x in x0 + xa..x0 + xb {
+                    let p = (y * w + x) * 3;
+                    for c in 0..3 {
+                        sum[c] += src[p + c] as u32;
+                    }
+                }
+            }
+            let k = ((yb - ya) * (xb - xa)) as u32;
+            out.extend(sum.iter().map(|v| ((v + k / 2) / k) as u8));
+        }
+    }
+    out
 }
 
 struct Buffer {

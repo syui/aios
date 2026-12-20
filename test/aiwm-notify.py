@@ -6,6 +6,7 @@
 #   - カードはキーボードをとらず、押したものは下の窓に届く。録る口 (aivideo が使うもの) の絵にも入っている
 #   - --keep でなければ、設定の show 秒で消える。録画中・配信中は --live のものだけ。clear で消える
 #   - ベルを押すと、その下に一覧の窓。開くと金色でなくなり、スイッチで「今は出さない」
+#   - --by が atproto の handle なら、カードの左に丸くその人のアバター
 import importlib.util, hashlib, os, re, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -126,6 +127,20 @@ def steps(q):
     sh(N + 'clear')
     time.sleep(0.8)
     check('clear: the cards go', shot()[2](*inside(50)) == A, shot()[2](*inside(50)))
+
+    # atproto の handle なら、左に丸くアバター (覚えたものを置いておく。VM はネットに行かない)
+    ppm = wall.OUT + '/ai.test.ppm'
+    open(ppm, 'wb').write(b'P6\n64 64\n255\n' + bytes([0xe0, 0x20, 0x20]) * 4096)
+    vm('put', ppm, '/tmp/ai.test.ppm')
+    sh('mkdir -p ~/.cache/ai.syui.os/notify/avatar; cp /tmp/ai.test.ppm ~/.cache/ai.syui.os/notify/avatar/')
+    sh(N + 'send --keep --by ai.test アバターのある人')
+    time.sleep(1.2)
+    w, h, px = shot()
+    face, corner = px(left + 14 + 18, top + 14 + 18), px(left + 16, top + 16)
+    check('a handle: its avatar, round, at the left of the card', face == (0xe0, 0x20, 0x20) and not near(corner, face, 60), (face, corner))
+    vm('shot', wall.OUT + '/face.ppm')
+    sh(N + 'clear')
+    time.sleep(0.8)
 
     q.move(-2 * w, -2 * h)
     q.move(ix, 12)
