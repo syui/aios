@@ -10,6 +10,8 @@ const VOICE: &[Arg] = &[
     arg("wait", Bool, "鳴り終わるまで待つ (50 秒まで。過ぎたら speaking: true)。なければ、頼んですぐ戻る"),
     arg("stop", Bool, "鳴っているものも、待っているものも、とめる (text もあれば、とめてから話す)"),
     arg("volume", Int, "声の大きさ (0 から 100)"),
+    arg("face", Str, "話すあいだの表情 (joy など。体を動かすものに伝わる。知らない名前なら、なにもおきない)"),
+    arg("act", Str, "話しはじめの動き (wave など。同じく)"),
     arg("by", Str, "だれの声か (字幕や体を動かすものに伝わる名前)"),
 ];
 
@@ -51,13 +53,17 @@ fn voice(a: &Value) -> Result<Value, String> {
         let l = aivoice(&[])?;
         return l.trim().parse().map_err(|_| format!("not an answer of aivoice: {}", l));
     }
-    let by = s(a, "by");
+    let mut with = json!({});
+    for k in ["face", "act"].into_iter().filter(|k| !s(a, k).is_empty()) {
+        with[k] = json!(s(a, k));
+    }
+    let (with, by) = (with.to_string(), s(a, "by"));
     if a["wait"] != true {
-        aivoice(&["say", "--by", by, "--", text])?;
+        aivoice(&["say", "--by", by, "--with", &with, "--", text])?;
         return Ok(json!({ "ok": true }));
     }
     let t0 = Instant::now();
-    let mut p = Command::new("aivoice").args(["say", "-w", "--by", by, "--", text]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("aivoice: {} (ap -S aivoice)", e))?;
+    let mut p = Command::new("aivoice").args(["say", "-w", "--by", by, "--with", &with, "--", text]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("aivoice: {} (ap -S aivoice)", e))?;
     while t0.elapsed() < LONGEST {
         if let Some(st) = p.try_wait().map_err(|e| e.to_string())? {
             let ms = t0.elapsed().as_millis() as u64;

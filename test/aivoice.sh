@@ -38,6 +38,14 @@ ok "a loudness 60 times a second" "$(grep '"id":'"$(grep '"a.jsonl\|音 a.jsonl'
 printf 'RIFF\0\0\0\0WAVEfmt \020\0\0\0\001\0\002\0\200\273\0\0\0\167\001\0\002\0\020\0data\0\0\0\0' | "$V" play > "$D/says" 2>&1
 has "a wav of another shape is refused" "$(cat "$D/says")" "only 16 bit"
 
+"$V" play --with '{"act":"wave"}' < "$D/a" > /dev/null 2>&1
+has "what goes with it" "$(grep '"start"' "$D/ev" | tail -1)" '"with":{"act":"wave"}'
+"$V" listen --ahead 130 > "$D/ev3" & early=$!
+till '"$V" | grep -q "\"listeners\":2"'
+"$V" play < "$D/a" > /dev/null 2>&1
+has "a listener that wants to know earlier" "$(grep '"start"' "$D/ev")" '"in_ms":130'
+ok "  makes the voice wait" "$(head -c 9600 "$D/out" | tr -d '\0' | wc -c | tr -d ' ') $(tail -c +9601 "$D/out" | md5sum | cut -d' ' -f1)" "0 $(sum "$D/a")"
+kill $early
 "$V" volume 50; ok "volume" "$("$V" volume)" 50
 printf '\020\0\360\377' | "$V" play > /dev/null 2>&1
 ok "  half" "$(od -An -td2 "$D/out" | tr -s ' ')" " 8 -8"
@@ -69,6 +77,8 @@ has "no source: no sound, but events" "$("$V" say -w あ 2>&1)" "silent: no voic
 has "  for the subtitles" "$(tail -2 "$D/ev" | head -1)" '"silent":true'
 printf 'player cat > %s/out\nsource cat > %s/said; cat %s/a.jsonl\n' "$D" "$D" "$D" > "$C"
 "$V" say -w こんにちは; ok "a command as the source" "$? $(cat "$D/said") $(sum "$D/out")" "0 こんにちは $(sum "$D/a")"
+printf '%s\n' 'あ' '{"text":"い \"う\"","by":"me","with":{"act":"hop"}}' | "$V" say -w; ok "  lines from the input" "$? $(cat "$D/said")" '0 い "う"'
+has "    with who and what" "$(grep '"start"' "$D/ev" | tail -1)" '"by":"me"'
 printf 'player cat > %s/out\nsource echo no key here >&2; exit 4\n' "$D" > "$C"
 has "  that fails" "$("$V" say -w あ 2>&1)" "the source failed: no key here"
 mkfifo "$D/jobs" "$D/made"

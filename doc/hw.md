@@ -511,7 +511,10 @@ aivoice listen                     # できごと (1 行に 1 つの JSON)
     `{"id","text"}` の行で出てくるので、声を番号をつけて返す。鍵は、この機械に来ない
 - できごと: `queued` (頼まれた)、`start` (`at` は聞こえはじめる時刻、CLOCK_MONOTONIC の ns。`in_ms` はいまからの長さ)、`sound`
   (`chars` は字と、はじまりとおわりの ms。`levels` は音の大きさで 1 秒に 60、`from` 番目から)、`end` (`how`: done stopped silent failed)。
-  字と大きさは、鳴るより先に届く。口は `at` からの時間で、どの字かを引けばよい
+  字と大きさは、鳴るより先に届く。口は `at` からの時間で、どの字かを引けばよい。頼むときの `--with '{"face":"joy","act":"wave"}'` は、
+  `queued` と `start` の `with` にそのまま入る (中身は aivoice は見ない)
+- 合図から絵になるまでに時間のかかるもの (ゲームは描くまでに 0.25 秒ほど) は、`listen --ahead 280` のように、声の鳴る何 ms 前に
+  `start` がほしいかを言う。そのぶん声を待たせるので、口と声が合う
 - 文を渡してから鳴りはじめまで、ElevenLabs の `eleven_v4_turbo` で 0.35 秒 (声の元が別の機械でも)。
   aplay に渡してから聞こえるまでは 30 ms (RTX の HDMI で、鳴っている音を録る口で測った。設定の `lead`)
 - 自分だけのもの (`$XDG_RUNTIME_DIR/aivoice/door` は 0600)。砂場 (aibox) の中のものは、`aibox -w $XDG_RUNTIME_DIR/aivoice` で

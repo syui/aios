@@ -1,10 +1,13 @@
 // aivoice: 声を出すところ。口は 1 つで、頼まれた順に鳴らす。体や字幕を出すものには、いつ、どの字を言っているかを伝える
 //   aivoice                        いまのようす
-//   aivoice say [-w] [--by NAME] TEXT...   文を声にする (-w は、鳴り終わるまで待つ)
-//   aivoice play [--by NAME] [--text T]    標準入力の音を鳴らす: 下の「声の形」のどれか
+//   aivoice say [-w] [--by NAME] [--with JSON] TEXT...   文を声にする (-w は、鳴り終わるまで待つ)
+//       TEXT がなければ、標準入力の 1 行ずつ: 文か、{"text","by","with"} の JSON (ssh でつなぎっぱなしにして使える)
+//   aivoice play [--by NAME] [--with JSON] [--text T]    標準入力の音を鳴らす: 下の「声の形」のどれか
+//       --with: できごとの with にそのまま入れて、体を動かすものに伝える (表情や動き: {"face":"joy","act":"wave"})
 //   aivoice stop                   鳴っているものも、待っているものも、とめる
 //   aivoice volume [0-100]         声の大きさ
-//   aivoice listen                 できごとを 1 行に 1 つの JSON で (queued start sound end)
+//   aivoice listen [--ahead MS]    できごとを 1 行に 1 つの JSON で (queued start sound end)。--ahead は、声の鳴る何 ms 前に start が
+//                                  ほしいか (合図から絵になるまでに時間のかかるゲームなど。そのぶん、声を待たせる)
 //   aivoice source                 声の元になる: 頼まれた文が標準出力に 1 行ずつ出るので、できた声を標準入力に書く。
 //                                  鍵を持つ機械から ssh HOST aivoice source とつなげば、鍵をこの機械に置かなくてよい
 // 声の形: S16LE・48 kHz・1 チャンネルの音をそのまま、同じ形の wav、ElevenLabs の stream/with-timestamps の答え
@@ -228,6 +231,7 @@ struct Job {
     id: u64,
     by: String,
     text: String,
+    with: Value,
     sound: Mutex<Sound>,
     came: Condvar,
     stop: AtomicBool,
@@ -273,7 +277,8 @@ struct Hub {
     asked: Condvar,
     /// いま鳴らしている声と、鳴らすプログラム
     now: Mutex<Option<(Arc<Job>, Option<Child>)>>,
-    listeners: Mutex<Vec<SyncSender<String>>>,
+    /// 聞いている人 (番号) と、声の鳴る何 ms 前に知りたいか
+    listeners: Mutex<Vec<(u64, u64, SyncSender<String>)>>,
     /// 声の元としてつないでいるもの (あとから来たものを使う) と、頼んであるもの
     sources: Mutex<Vec<(u64, SyncSender<String>)>>,
     asked_of: Mutex<HashMap<u64, (u64, Arc<Job>)>>,
@@ -289,22 +294,26 @@ impl Hub {
 
     fn tell(&self, job: &Job, v: Value) {
         let l = v.to_string() + "\n";
-        lock(&self.listeners).retain(|s| s.try_send(l.clone()).is_ok());
+        lock(&self.listeners).retain(|s| s.2.try_send(l.clone()).is_ok());
         if let Some(t) = &*lock(&job.tell) {
             let _ = t.try_send(l);
         }
     }
 
-    fn job(&self, text: &str, by: &str, tell: Option<SyncSender<String>>) -> Result<Arc<Job>, String> {
+    fn job(&self, text: &str, v: &Value, tell: Option<SyncSender<String>>) -> Result<Arc<Job>, String> {
+        let (by, with) = (v["by"].as_str().unwrap_or(""), v["with"].clone());
+        if with.to_string().len() > TEXT {
+            return Err(format!("with is longer than {} bytes", TEXT));
+        }
         if text.chars().count() > TEXT {
             return Err(format!("the text is longer than {} characters", TEXT));
         }
-        let job = Arc::new(Job { id: self.id(), by: by.chars().take(64).collect(), text: text.into(), sound: Mutex::default(), came: Condvar::new(), stop: AtomicBool::new(false), tell: Mutex::new(tell) });
+        let job = Arc::new(Job { id: self.id(), by: by.chars().take(64).collect(), text: text.into(), with, sound: Mutex::default(), came: Condvar::new(), stop: AtomicBool::new(false), tell: Mutex::new(tell) });
         let mut q = lock(&self.queue);
         if q.len() >= QUEUE {
             return Err("too many are waiting".into());
         }
-        self.tell(&job, json!({ "event": "queued", "id": job.id, "by": job.by, "text": job.text }));
+        self.tell(&job, json!({ "event": "queued", "id": job.id, "by": job.by, "text": job.text, "with": job.with }));
         q.push_back(job.clone());
         self.asked.notify_all();
         Ok(job)
@@ -413,7 +422,9 @@ impl Hub {
                 now.1 = Some(p);
             }
         }
-        let none = self.wait(job, AHEAD).pcm.is_empty();
+        // 早く知りたい人がいれば、はじめに無音を鳴らして、声を待たせる。そのあいだに音もたまる
+        let pad = lock(&self.listeners).iter().map(|l| l.1).max().unwrap_or(0).saturating_sub(c.lead);
+        let none = self.wait(job, AHEAD.saturating_sub(pad as usize * RATE / 1000).max(1)).pcm.is_empty();
         if job.stopped() {
             self.close(to, true)?;
             return Ok(false);
@@ -421,12 +432,13 @@ impl Hub {
         if none {
             self.close(to, true)?;
             let ms = 800 + job.text.chars().count() as u64 * 150;
-            self.tell(job, json!({ "event": "start", "id": job.id, "by": job.by, "text": job.text, "at": now_ns(), "in_ms": 0, "silent": true, "ms": ms }));
+            self.tell(job, json!({ "event": "start", "id": job.id, "by": job.by, "text": job.text, "with": job.with, "at": now_ns(), "in_ms": 0, "silent": true, "ms": ms }));
             drop(job.came.wait_timeout_while(lock(&job.sound), Duration::from_millis(ms), |_| !job.stopped()));
             return Ok(false);
         }
         let mut to = to.ok_or("the player has no input")?;
-        self.tell(job, json!({ "event": "start", "id": job.id, "by": job.by, "text": job.text, "at": now_ns() + c.lead * 1_000_000, "in_ms": c.lead }));
+        self.tell(job, json!({ "event": "start", "id": job.id, "by": job.by, "text": job.text, "with": job.with, "at": now_ns() + (pad + c.lead) * 1_000_000, "in_ms": pad + c.lead }));
+        let _ = to.write_all(&vec![0; pad as usize * RATE / 1000 * 2]);
         let (mut at, mut chars, mut levels) = (0, 0, 0);
         loop {
             let (b, news) = {
@@ -533,18 +545,17 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
     let mut l = String::new();
     (&mut from).take(1 << 16).read_line(&mut l).map_err(io)?;
     let v: Value = serde_json::from_str(&l).map_err(|e| format!("not a line of JSON: {}", e))?;
-    let by = v["by"].as_str().unwrap_or("");
     let is = |k: &str| v.get(k).is_some();
     if !outside && !is("say") && !is("status") {
         return Err("refused: a program in a sandbox (aibox) can only say".into());
     }
     let (tx, rx) = sync_channel(BEHIND);
     if let Some(text) = v["say"].as_str() {
-        let job = hub.job(text, by, Some(tx))?;
+        let job = hub.job(text, &v, Some(tx))?;
         hub.make(&job);
         pour(rx, to);
     } else if is("play") {
-        let job = hub.job(v["text"].as_str().unwrap_or(""), by, Some(tx))?;
+        let job = hub.job(v["text"].as_str().unwrap_or(""), &v, Some(tx))?;
         let j = job.clone();
         std::thread::spawn(move || {
             // ここで受けるのは JSON の行だけ (形は、頼む側の aivoice play がそろえる)
@@ -552,10 +563,12 @@ fn guest(hub: &Arc<Hub>, c: UnixStream) -> Result<(), String> {
         });
         pour(rx, to);
     } else if is("listen") {
-        lock(&hub.listeners).push(tx);
-        // 聞く人がいなくなったら、次のできごとを待たずにやめる
+        let me = hub.id();
+        lock(&hub.listeners).push((me, v["ahead"].as_u64().unwrap_or(0).min(1000), tx));
         std::thread::spawn(move || pour(rx, to));
+        // いなくなるまで待つ
         let _ = std::io::copy(&mut from, &mut std::io::sink());
+        lock(&hub.listeners).retain(|l| l.0 != me);
     } else if is("source") {
         let me = hub.id();
         lock(&hub.sources).push((me, tx));
@@ -731,12 +744,14 @@ fn until_end(l: &str) -> bool {
 fn main() {
     let mut a = std::env::args().skip(1);
     let op = a.next().unwrap_or_default();
-    let (mut by, mut text, mut wait, mut words) = (String::new(), String::new(), false, Vec::new());
+    let (mut by, mut text, mut with, mut ahead, mut wait, mut words) = (String::new(), String::new(), Value::Null, 0, false, Vec::new());
     while let Some(x) = a.next() {
         let mut val = || a.next().unwrap_or_else(|| die(format!("{}: a value is missing", x)));
         match x.as_str() {
             "--by" => by = val(),
             "--text" => text = val(),
+            "--ahead" => ahead = val().parse().unwrap_or_else(|_| die("--ahead: ms")),
+            "--with" => with = serde_json::from_str(&val()).unwrap_or_else(|e| die(format!("--with: {}", e))),
             "-w" if op == "say" => wait = true,
             "--" => words.extend(a.by_ref()),
             _ => words.push(x),
@@ -746,11 +761,18 @@ fn main() {
     match op.as_str() {
         "run" => run(),
         "" => ask(&connect(), json!({ "status": true }), show),
-        "say" if !words.trim().is_empty() => ask(&connect(), json!({ "say": words, "by": by }), |l| wait && until_end(l)),
+        "say" if !words.trim().is_empty() => ask(&connect(), json!({ "say": words, "by": by, "with": with }), |l| wait && until_end(l)),
+        "say" => {
+            for l in std::io::stdin().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
+                let v: Value = serde_json::from_str(&l).ok().filter(Value::is_object).unwrap_or_else(|| json!({ "text": l }));
+                let by = if v["by"].is_string() { &v["by"] } else { &json!(by) };
+                ask(&connect(), json!({ "say": v["text"].as_str().unwrap_or(""), "by": by, "with": v["with"] }), |l| wait && until_end(l));
+            }
+        }
         "play" => {
             let c = connect();
             let mut to = &c;
-            to.write_all(format!("{}\n", json!({ "play": true, "text": text, "by": by })).as_bytes()).unwrap_or_else(|e| die(e));
+            to.write_all(format!("{}\n", json!({ "play": true, "text": text, "by": by, "with": with })).as_bytes()).unwrap_or_else(|e| die(e));
             stdin_to(&c, |i, to| pieces(i, |v| to.write_all(format!("{}\n", v).as_bytes()).map_err(|_| String::new())));
             for l in BufReader::new(&c).lines().map_while(Result::ok) {
                 if !until_end(&l) {
@@ -762,7 +784,7 @@ fn main() {
         "stop" => ask(&connect(), json!({ "stop": true }), show),
         "volume" if words.is_empty() => ask(&connect(), json!({ "status": true }), |l| show(&serde_json::from_str::<Value>(l).unwrap_or_default()["volume"].to_string())),
         "volume" => ask(&connect(), json!({ "volume": words.parse::<u64>().unwrap_or_else(|_| die("volume: 0 to 100")) }), |_| true),
-        "listen" => ask(&connect(), json!({ "listen": true }), show),
+        "listen" => ask(&connect(), json!({ "listen": true, "ahead": ahead }), show),
         "source" => {
             let c = connect();
             let mut to = &c;
@@ -774,7 +796,7 @@ fn main() {
                 }
             }
         }
-        _ => die("usage: aivoice [say [-w] [--by NAME] TEXT | play [--by NAME] [--text T] | stop | volume [0-100] | listen | source]"),
+        _ => die("usage: aivoice [say [-w] [--by NAME] [--with JSON] TEXT | play [--by NAME] [--with JSON] [--text T] | stop | volume [0-100] | listen [--ahead MS] | source]"),
     }
 }
 
@@ -814,7 +836,7 @@ mod tests {
     #[test]
     fn half_samples_join() {
         let hub = Hub::default();
-        let j = hub.job("", "", None).unwrap();
+        let j = hub.job("", &Value::Null, None).unwrap();
         for b in [&[1u8, 2, 3][..], &[4, 5], &[6]] {
             j.add(&json!({ "audio_base64": to_base64(b) })).unwrap();
         }
