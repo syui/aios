@@ -7,6 +7,8 @@ pub const MACHINE: &[u8] = b"aarch64";
 pub const PLATFORM: &[u8] = b"aarch64";
 /// ELF の e_machine (EM_AARCH64)
 pub const EM: u16 = 183;
+/// 置いた番地を足すだけの再配置 (R_AARCH64_RELATIVE) の r_info
+pub const R_RELATIVE: u64 = 1027;
 /// AUDIT_ARCH_AARCH64 (EM_AARCH64 と、64 ビットと little endian の印)
 pub const AUDIT_ARCH: u32 = 0xc000_00b7;
 

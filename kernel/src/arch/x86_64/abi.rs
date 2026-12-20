@@ -7,6 +7,8 @@ pub const MACHINE: &[u8] = b"x86_64";
 pub const PLATFORM: &[u8] = b"x86_64";
 /// ELF の e_machine (EM_X86_64)
 pub const EM: u16 = 62;
+/// 置いた番地を足すだけの再配置 (R_X86_64_RELATIVE) の r_info
+pub const R_RELATIVE: u64 = 8;
 /// AUDIT_ARCH_X86_64 (EM_X86_64 と、64 ビットと little endian の印)
 pub const AUDIT_ARCH: u32 = 0xc000_003e;
 

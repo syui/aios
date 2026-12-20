@@ -100,6 +100,7 @@ mod sysfs;
 mod sysusb;
 mod sysrq;
 mod rand;
+mod reloc;
 mod signal;
 mod sockdiag;
 mod socket;
