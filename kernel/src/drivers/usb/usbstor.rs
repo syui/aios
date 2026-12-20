@@ -26,7 +26,7 @@
 // sysscsi.rs (slots と stor で読む)。あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
 // (Linux の usb_stor_disconnect: ディスクを block.rs の del_disk で外す。開いているあいだはホストと sd の番号を
 // とっておき、みな閉じたら release で空ける)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS
-use crate::block::{self, Gendisk, SD_MAJOR, SECTOR};
+use crate::block::{self, Gendisk, SD_MAJOR, SECTOR, Unflushed};
 use crate::cell::Bkl;
 use crate::usb::{self, Seg, Urb};
 use alloc::string::String;
@@ -99,8 +99,8 @@ pub struct Stor {
     cmd: Option<Cmd>,
     /// CBW と CSW のページ、REQUEST SENSE の答えのページ、写して運ぶページ (BOUNCE)
     bufs: Vec<*mut u8>,
-    /// 前の flush のあとに書いたか
-    unflushed: bool,
+    /// まだキャッシュから出していない書きがあるか
+    unflushed: Unflushed,
     /// 順番を待っている読みの数と、終わりの読みが終わったとき (uptime_ns)
     readers: u32,
     read_at: u64,
@@ -629,8 +629,9 @@ fn read(key: usize, sector: u64, buf: &mut [u8], sleep: bool) -> Result<(), i64>
 }
 
 fn write(key: usize, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
-    stor_mut(key)?.unflushed = true;
-    rw_buf(key, sector, buf.as_ptr() as *mut u8, buf.len(), true, sleep)
+    let r = rw_buf(key, sector, buf.as_ptr() as *mut u8, buf.len(), true, sleep);
+    stor_mut(key)?.unflushed.wrote();
+    r
 }
 
 /// 書きの 1 回のセクタの数: いつもは上限まで。読みがあったばかりなら、WRITE_NS ほどで終わるだけ
@@ -645,7 +646,13 @@ fn write_sectors(s: &Stor) -> usize {
 
 /// pages (each バイトずつ) をつづけて書く (ページのキャッシュから、写さずに)
 fn write_pages(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep: bool) -> Result<(), i64> {
-    stor_mut(key)?.unflushed = true;
+    let r = write_pieces(key, sector, pages, each, sleep);
+    // 分けて書いたものが、みな終わってから (途中で出た flush には、のこりが入らない)
+    stor_mut(key)?.unflushed.wrote();
+    r
+}
+
+fn write_pieces(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep: bool) -> Result<(), i64> {
     let spp = (each / SECTOR) as u64;
     let (mut at, mut rest) = (sector, pages);
     while !rest.is_empty() {
@@ -667,22 +674,15 @@ fn write_pages(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep:
 
 /// 書き出しのキャッシュをディスクへ (Linux の sd_sync_cache)。キャッシュがないか、前の flush から書いていなければ何もしない
 fn flush(key: usize, sleep: bool) -> Result<(), i64> {
-    let s = stor_mut(key)?;
-    if !s.wce || !s.unflushed {
+    if !stor_mut(key)?.wce {
         return Ok(());
     }
-    s.unflushed = false;
-    match scsi_retry(key, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], sleep) {
-        Ok(Ok(_)) => Ok(()),
+    let issue = || match scsi_retry(key, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], sleep) {
         // ILLEGAL REQUEST: このコマンドを知らない装置 (Linux も、しくじりにしない)
-        Ok(Err((5, 0x20, _))) => Ok(()),
-        r => {
-            if let Ok(s) = stor_mut(key) {
-                s.unflushed = true;
-            }
-            Err(r.err().unwrap_or(-EIO))
-        }
-    }
+        Ok(Ok(_)) | Ok(Err((5, 0x20, _))) => Ok(()),
+        r => Err(r.err().unwrap_or(-EIO)),
+    };
+    crate::block::flush_cache(|| Ok(&mut stor_mut(key)?.unflushed), sleep, issue).map(|_| ())
 }
 
 /// mass storage の Bulk-Only の口: (口の番号, bulk IN, bulk OUT)
@@ -757,7 +757,7 @@ fn attach(b: u8, d: u8) {
         gone: false,
         cmd: None,
         bufs,
-        unflushed: false,
+        unflushed: Unflushed::new(),
         readers: 0,
         read_at: 0,
         write_cost: 0,

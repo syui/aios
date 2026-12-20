@@ -21,7 +21,7 @@
 // レジスタの大きさは BAR のまま使う (Intel の PCH は 2 KiB、QEMU は 4 KiB)。
 // まだ: NCQ、光学ドライブ (ATAPI)、ポートマルチプライヤ、抜き差し、リンクの省電力、512 バイトでない論理セクタ、64 ビットの番地を
 // 出せない HBA (S64A なし) で 4 GiB より上のメモリ
-use crate::block::{self, Gendisk, SECTOR};
+use crate::block::{self, Gendisk, SECTOR, Unflushed};
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::mmio::{r32, w32};
@@ -175,9 +175,8 @@ pub struct Port {
     broken: bool,
     /// もう使えない (起こしなおせなかったか、ちがうディスクになった)
     dead: bool,
-    /// 終わった書きの数と、そのうちキャッシュから書き出したとわかっているもの
-    written: u64,
-    flushed: u64,
+    /// まだキャッシュから出していない書きがあるか
+    unflushed: Unflushed,
     /// 出したコマンド、終わったコマンド、しくじったコマンドの数 (Linux の iorequest_cnt、iodone_cnt、ioerr_cnt)
     pub cnt: [u32; 3],
 }
@@ -689,7 +688,7 @@ fn command(k: usize, t: &Task, segs: &[(u64, u32)], ms: u64, sleep: bool) -> Res
     for n in 1..=TRIES {
         let r = exec(k, t, segs, ms, sleep);
         if t.write {
-            port(k).written += 1;
+            port(k).unflushed.wrote();
         }
         let Err(e) = r else { return Ok(()) };
         println!("ata{}.00: command {:02x} at {} failed ({})", port(k).ata, t.cmd, t.lba, why(e));
@@ -819,14 +818,9 @@ fn write_pages(key: usize, sector: u64, pages: &[*const u8], each: usize, sleep:
 
 /// 書きこみのキャッシュをディスクへ。キャッシュがないか、前の flush から書いていなければ何もしない
 fn flush(key: usize, sleep: bool) -> Result<(), i64> {
-    let p = port(key);
-    let Some(i) = p.ident.as_ref().filter(|i| i.wcache && p.written != p.flushed) else { return Ok(()) };
-    // ここまでに終わった書きが入る。ほかの人の flush が出ているあいだに来たら、自分のものも出す (終わるまで書き出したとは言えない)
-    let upto = p.written;
-    command(key, &Task { cmd: i.flush, device: 0x40, ..Default::default() }, &[], FLUSH_MS, sleep)?;
-    let p = port(key);
-    p.flushed = p.flushed.max(upto);
-    Ok(())
+    let Some(cmd) = port(key).ident.as_ref().filter(|i| i.wcache).map(|i| i.flush) else { return Ok(()) };
+    let issue = || command(key, &Task { cmd, device: 0x40, ..Default::default() }, &[], FLUSH_MS, sleep);
+    crate::block::flush_cache(|| Ok(&mut port(key).unflushed), sleep, issue).map(|_| ())
 }
 
 /// sector から count セクタを捨てる (TRIM: Linux の ata_scsi_write_same_xlat)。1 つのコマンドは max セクタまでで、切れ目は gran
@@ -975,8 +969,7 @@ fn start(i: usize) -> Result<(), &'static str> {
             halted: false,
             broken: false,
             dead: false,
-            written: 0,
-            flushed: 0,
+            unflushed: Unflushed::new(),
             cnt: [0; 3],
         }));
     }

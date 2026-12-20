@@ -16,7 +16,7 @@
 // ディスクの形 (Limits: Linux の virtblk_read_limits と同じく GEOMETRY、BLK_SIZE、TOPOLOGY、DISCARD、WRITE_ZEROES を
 // 話しあって設定から読む) は ioctl (block.rs) と /sys の queue/ に。DISCARD と WRITE_ZEROES は 1 つの範囲の要求で
 // (discard: BLKDISCARD、BLKZEROOUT と ext4 の FITRIM)
-use crate::block::Limits;
+use crate::block::{Limits, Unflushed};
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::virtio::{self, Mmio, Queue, DESC_NEXT, DESC_WRITE};
@@ -126,8 +126,7 @@ struct Disk {
     /// 書きこみのキャッシュを使っているか (Linux の virtblk_get_cache_mode)
     writeback: bool,
     lim: Limits,
-    /// 前の flush のあとに書いたか (書いていなければ flush は何もしない)
-    unflushed: bool,
+    unflushed: Unflushed,
     /// 出したまま終わっていない要求があるか
     busy: bool,
     /// その要求の「終わった」印 (出した人のスタックの上。終わったら true にして起こす)
@@ -161,7 +160,7 @@ pub fn init() -> bool {
     });
     // ディスクの要求が終わっているのに割り込みが来ていなければ (眠って待つ人を起こす): tick ごとに見とどける
     crate::timer::every(1, poll);
-    *DISK.get() = Some(Disk { mmio, q, capacity, segs, flush, wce, writeback, lim, unflushed: false, busy: false, done: core::ptr::null_mut() });
+    *DISK.get() = Some(Disk { mmio, q, capacity, segs, flush, wce, writeback, lim, unflushed: Unflushed::new(), busy: false, done: core::ptr::null_mut() });
     true
 }
 
@@ -242,10 +241,10 @@ pub fn set_writeback(on: bool) -> Result<(), i64> {
 /// 書きこみのキャッシュをディスクへ (Linux の REQ_PREFLUSH: VIRTIO_BLK_T_FLUSH)。キャッシュを使っていないか、前の flush
 /// から書いていなければ何もしない。sleep なら眠って待つ
 pub fn flush(sleep: bool) -> Result<bool, i64> {
-    if !DISK.get().as_ref().is_some_and(|d| d.flush && d.writeback && d.unflushed) {
+    if !DISK.get().as_ref().is_some_and(|d| d.flush && d.writeback) {
         return Ok(false);
     }
-    submit(T_FLUSH, 0, &[], sleep).map(|_| true).inspect_err(|_| disk().unflushed = true)
+    crate::block::flush_cache(|| Ok(&mut disk().unflushed), sleep, || submit(T_FLUSH, 0, &[], sleep))
 }
 
 /// ディスクの形 (init で設定から読んだもの)。None はディスクがない
@@ -320,12 +319,6 @@ fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], sleep: bool) -> Resu
             core::hint::spin_loop();
         }
     }
-    // 書いたら flush の要る印、flush を出したら外す (出してから書いたものは、次の flush で)
-    match typ {
-        T_OUT | T_DISCARD | T_WRITE_ZEROES => d.unflushed = true,
-        T_FLUSH => d.unflushed = false,
-        _ => {}
-    }
     let hdr = ReqHeader { typ, reserved: 0, sector };
     let mut status: u8 = 0xff;
     let mut done = false;
@@ -351,6 +344,9 @@ fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], sleep: bool) -> Resu
         } else if !complete(d) {
             core::hint::spin_loop();
         }
+    }
+    if write {
+        d.unflushed.wrote();
     }
     crate::smp::dev_wait(0, t0);
     if sleep {

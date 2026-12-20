@@ -287,8 +287,8 @@ struct Nvme {
     io_opt: u32,
     /// ちぎれずに書ける大きさ (Linux の nvme_configure_atomic_write の atomic_write_hw_*。NABO があれば None)
     atomic: Option<crate::block::AtomicHw>,
-    /// 前の flush のあとに書いたか (書いていなければ flush は何もしない)
-    unflushed: bool,
+    /// まだキャッシュから出していない書きがあるか
+    unflushed: crate::block::Unflushed,
     irq: Option<u32>,
     busy: bool,
     /// 出したコマンドの番号と、その「終わった」印 (出した人のスタックの上: 状態を入れる)
@@ -615,7 +615,7 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         io_min,
         io_opt,
         atomic,
-        unflushed: false,
+        unflushed: crate::block::Unflushed::new(),
         irq,
         busy: false,
         cid: 0,
@@ -865,7 +865,6 @@ fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, 
     };
     let slba = (sector * SECTOR as u64) >> d.lba_shift;
     let nlb = (bytes >> d.lba_shift) as u32 - 1;
-    d.unflushed |= write;
     let c = Cmd {
         cdw0: if write { IO_WRITE } else { IO_READ } as u32,
         nsid: d.nsid,
@@ -876,7 +875,11 @@ fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, 
         cdw12: nlb,
         ..Default::default()
     };
-    exec(d, c, t0, sleep).map_err(|st| {
+    let r = exec(d, c, t0, sleep);
+    if write {
+        d.unflushed.wrote();
+    }
+    r.map_err(|st| {
         println!("nvme: {} of sector {} failed (status {:#x})", if write { "write" } else { "read" }, sector, st);
         -EIO
     })
@@ -911,24 +914,23 @@ fn exec(d: &mut Nvme, c: Cmd, t0: u64, sleep: bool) -> Result<(), u16> {
 /// 書き込みのキャッシュをディスクへ (Linux の REQ_PREFLUSH: nvme_setup_flush)。VWC がないか、前の flush から書いていな
 /// ければ何もしない。sleep なら眠って待つ。flush のコマンドを出したら true
 pub fn flush(sleep: bool) -> Result<bool, i64> {
-    let Some(d) = NVME.get().as_mut() else { return Ok(false) };
-    if !d.ident.vwc || !d.unflushed {
+    if !NVME.get().as_ref().is_some_and(|d| d.ident.vwc) {
         return Ok(false);
     }
-    let t0 = crate::timer::uptime_ns();
-    while d.busy {
-        if sleep {
-            crate::proc::sleep_nointr(chan());
-        } else if !complete(d) {
-            core::hint::spin_loop();
+    crate::block::flush_cache(|| NVME.get().as_mut().map(|d| &mut d.unflushed).ok_or(-EIO), sleep, || {
+        let d = NVME.get().as_mut().ok_or(-EIO)?;
+        let t0 = crate::timer::uptime_ns();
+        while d.busy {
+            if sleep {
+                crate::proc::sleep_nointr(chan());
+            } else if !complete(d) {
+                core::hint::spin_loop();
+            }
         }
-    }
-    // 出してから書いたものは、次の flush で
-    d.unflushed = false;
-    exec(d, Cmd { cdw0: IO_FLUSH as u32, nsid: d.nsid, ..Default::default() }, t0, sleep).map(|_| true).map_err(|st| {
-        d.unflushed = true;
-        println!("nvme: flush failed (status {:#x})", st);
-        -EIO
+        exec(d, Cmd { cdw0: IO_FLUSH as u32, nsid: d.nsid, ..Default::default() }, t0, sleep).map_err(|st| {
+            println!("nvme: flush failed (status {:#x})", st);
+            -EIO
+        })
     })
 }
 
@@ -986,8 +988,9 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
         } else {
             Cmd { cdw0: IO_WRITE_ZEROES as u32, nsid: d.nsid, cdw10: slba as u32, cdw11: (slba >> 32) as u32, cdw12: (nlb - 1) as u32 & 0xffff, ..Default::default() }
         };
-        d.unflushed = true;
-        exec(d, c, t0, sleep).map_err(|st| {
+        let r = exec(d, c, t0, sleep);
+        d.unflushed.wrote();
+        r.map_err(|st| {
             println!("nvme: {} of sector {} + {} failed (status {:#x})", if dsm { "deallocate" } else { "write zeroes" }, s, n, st);
             -EIO
         })?;

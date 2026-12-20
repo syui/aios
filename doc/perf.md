@@ -438,6 +438,10 @@ ext4 の書き出し (ジャーナルへのコミットと、もとの場所へ�
   の中身を書いて flush してからコミットのブロック、回復の印と頭を書いて flush してからもとの場所へ、ジャーナルを空にする
   前にも flush (Linux のコミットの REQ_PREFLUSH と REQ_FUA、jbd2_cleanup_journal_tail)。fsync はコミットがなければ
   (中身だけ、ジャーナルのないもの、ディスクに直に書いたもの) 最後に flush (ext4_sync_file の blkdev_issue_flush)。
+  ほかの人の flush が出ているあいだに来た flush は、終わるのを待ち、自分の書きが入っていなければ次を出す。待っていた人たち
+  の分は 1 つですむ (block::flush_cache。どのドライバも同じ数えかた)。前は virtio-blk、NVMe、USB のストレージが、出たところで
+  「済んだ」と返していて、8 人がいっしょに fdatasync すると、半分ほどがディスクに着く前に返った (test/flushwait.py)。SATA は
+  1 人 1 つずつ出していたので、待つ時間が 834 → 350 ms (100 ms の flush で)。
   キャッシュのないディスク (cache_type が write through、SD) は前と同じく、コミットも中身といっしょに書く。TCG の
   QEMU では要求ひとつに 0.25 ms かかり、4 KiB の O_DSYNC の書きこみは 1 回 2.6 ms から 3.6 ms に (要求 10 が 14 に:
   flush 3 つとコミット)。そのかわりホストの fdatasync は 10 回から 3 回に (ほんもののディスクでは、そちらが重い)

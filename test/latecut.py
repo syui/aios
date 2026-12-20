@@ -41,11 +41,12 @@ poweroff -f
 FINE = r"^$|^e2fsck |^Pass |could be narrower|Optimize|FILE SYSTEM WAS MODIFIED|non-contiguous|recovering journal|[Cc]learing orphaned inode|[Tt]runcating orphaned inode|^Clear\? yes|Inode \d+ extent tree.*(shorter|narrower)"
 
 
-def build():
-    prog = os.path.join(out, "latecut")
+def build(name="latecut", junk=1700):
+    """test/NAME.c と busybox の入った ext4 の像 (junk MiB のごみ /junk も)"""
+    prog = os.path.join(out, name)
     zig = glob.glob(os.path.join(vm.top, "build", "zig", "*", "zig"))
     cc = [zig[0], "cc", "-target", "x86_64-linux-musl"] if zig else ["gcc"]
-    subprocess.run(cc + ["-O2", "-static", "-Wall", "-o", prog, os.path.join(here, "latecut.c")], check=True)
+    subprocess.run(cc + ["-O2", "-static", "-Wall", "-o", prog, os.path.join(here, name + ".c")], check=True)
     r = os.path.join(out, "root")
     shutil.rmtree(r, ignore_errors=True)
     for d in ("bin", "dev", "etc", "proc", "sys", "t", "tmp"):
@@ -61,7 +62,7 @@ def build():
         f.write(INIT)
     os.chmod(os.path.join(r, "init"), 0o755)
     with open(os.path.join(r, "junk"), "wb") as f:
-        for _ in range(1700):
+        for _ in range(junk):
             f.write(b"\xee" * (1 << 20))
     img = os.path.join(out, "base.img")
     with open(img, "wb") as f:
@@ -75,11 +76,11 @@ def copy(a, b):
     subprocess.run(["cp", *(["-c"] if sys.platform == "darwin" else ["--reflink=auto", "--sparse=always"]), a, b], check=True)
 
 
-def boot(kernel, img, extra, stop, limit, how="run"):
+def boot(kernel, img, extra, stop, limit, how="run", root="/dev/vda"):
     """起こして、stop(出力) が True か、終わりか、limit 秒まで。出力を答える"""
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     q = ["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "4", "-m", "2G", "-nographic", "-no-reboot",
-         "-kernel", kernel, "-append", "console=ttyS0 init=/init root=/dev/vda late=" + how, *extra(img)]
+         "-kernel", kernel, "-append", "console=ttyS0 init=/init root=%s late=%s" % (root, how), *extra(img)]
     p = subprocess.Popen(q, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     buf, end = b"", time.time() + limit
     while time.time() < end and not stop(buf):

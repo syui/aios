@@ -95,7 +95,10 @@ jobs:
 
       - name: Power cut test
         # 書いているとちゅうに電源が切れても、fsync できたものはみなあり、ほかのファイルの古い中身は見えないか
-        run: AIOS_ACCEL=kvm python3 test/latecut.py 8
+        run: |
+          AIOS_ACCEL=kvm python3 test/latecut.py 8
+          # ほかの人の FLUSH が出ているあいだの fsync も、自分の分が着くのを待つか
+          AIOS_ACCEL=kvm python3 test/flushwait.py
 
       - name: SATA test
         # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ

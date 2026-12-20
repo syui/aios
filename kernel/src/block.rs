@@ -23,6 +23,55 @@ enum Dev {
     Sd,
 }
 
+/// ディスクの中の書きこみのキャッシュに、まだ出していない書きがあるか (ドライバが 1 つずつ持つ)
+pub struct Unflushed {
+    /// 終わった書きの数と、そのうち、終わった flush に入っているもの
+    written: u64,
+    flushed: u64,
+    /// flush が出ているか
+    out: bool,
+}
+
+impl Unflushed {
+    pub const fn new() -> Unflushed {
+        Unflushed { written: 0, flushed: 0, out: false }
+    }
+
+    /// 書きが 1 つ終わった (しくじっても)。終わる前に出た flush には入らない
+    pub fn wrote(&mut self) {
+        self.written += 1;
+    }
+}
+
+/// ここまでに終わった書きを、ディスクのキャッシュから出す。state はドライバの Unflushed (待つあいだに外れれば Err)、issue は flush
+/// のコマンドを 1 つ出して終わるまで待つもの。出すものがなければ何もしない。ほかの人の flush が出ているあいだに来たら、終わるのを
+/// 待つ (それは自分の書きより前に出たかもしれないので、すぐ済んだとは言えない)。待っているあいだに次の人の flush に自分の分も入って
+/// 終われば、自分は出さない (Linux の blk-flush.c が、いっしょに来た flush を 1 つにするのと同じ)。出したら true
+pub fn flush_cache<'a>(state: impl Fn() -> Result<&'a mut Unflushed, i64>, sleep: bool, issue: impl FnOnce() -> Result<(), i64>) -> Result<bool, i64> {
+    let s = state()?;
+    let (upto, chan) = (s.written, s as *const Unflushed as usize);
+    while sleep && state()?.out && state()?.flushed < upto {
+        crate::proc::sleep_nointr(chan);
+    }
+    let s = state()?;
+    if s.flushed >= upto {
+        return Ok(false);
+    }
+    let (at, first) = (s.written, !s.out);
+    s.out = true;
+    let r = issue();
+    if let Ok(s) = state() {
+        if r.is_ok() {
+            s.flushed = s.flushed.max(at);
+        }
+        if first {
+            s.out = false;
+        }
+    }
+    crate::proc::wakeup(chan);
+    r.map(|_| true)
+}
+
 /// ディスクの形 (Linux の queue_limits のうち ioctl と /sys の queue/ に見えるもの)。大きさはバイト、数はセクタ
 /// (512 バイト)。virtio-blk は設定から (virtio_blk::read_limits)、ほかは論理ブロックの大きさだけ
 #[derive(Clone, Copy)]
