@@ -490,6 +490,33 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   - どのカードで鳴っていても、ここ 1 つ。鳴っていなければ無音が同じ速さで進むので、録るほうは途切れない
   - ジャックの音量と消音 (`Master`) は、かける前の音。HDMI の音量は alsa-lib の softvol がかけるので、小さくすれば小さく録れる
   - 形は S16、48 kHz、2 チャンネルだけ。開けるのはひとり。録っていないときは何もしない
+
+### 声 (aivoice)
+
+`ap -S aivoice`。文や音を頼むと、順番に 1 つずつ鳴らす (desktop/src/bin/aivoice.rs)。頼むのは人でも AI でもよく
+(aish のツール `voice`)、ゲームの体や字幕は、できごとを聞いて動く。音は aios が鳴らすので、ゲームの中に鳴らすしくみはいらない。
+
+```sh
+aivoice say -w こんにちは          # 声の元に作らせて鳴らす
+aivoice play --text 星 < a.wav     # できている音を鳴らす (S16LE 48 kHz 1ch の生か wav、ElevenLabs の stream/with-timestamps)
+aivoice stop                       # 鳴っているものも、待っているものも
+aivoice listen                     # できごと (1 行に 1 つの JSON)
+```
+
+- **声の元**は、文を声にするもの。つないでいるもの、設定の `source` のコマンド、の順に使い、どちらもなければ音は出さずに、
+  できごとだけ出す (字幕は出せる)
+  - この機械で作る: `~/.config/ai.syui.os/voice/config` に `source exec sh /usr/share/aivoice/elevenlabs.sh` と書き、鍵を
+    `voice/elevenlabs` (自分だけが読めるファイル) に。コマンドは、標準入力の文を、標準出力に上の 3 つの形のどれかで返せば、なんでもよい
+  - ほかの機械で作る: 鍵のある機械で `bin/aivoice-serve.py HOST`。中は `ssh HOST aivoice source` で、頼まれた文が
+    `{"id","text"}` の行で出てくるので、声を番号をつけて返す。鍵は、この機械に来ない
+- できごと: `queued` (頼まれた)、`start` (`at` は聞こえはじめる時刻、CLOCK_MONOTONIC の ns。`in_ms` はいまからの長さ)、`sound`
+  (`chars` は字と、はじまりとおわりの ms。`levels` は音の大きさで 1 秒に 60、`from` 番目から)、`end` (`how`: done stopped silent failed)。
+  字と大きさは、鳴るより先に届く。口は `at` からの時間で、どの字かを引けばよい
+- 文を渡してから鳴りはじめまで、ElevenLabs の `eleven_v4_turbo` で 0.35 秒 (声の元が別の機械でも)。
+  aplay に渡してから聞こえるまでは 30 ms (RTX の HDMI で、鳴っている音を録る口で測った。設定の `lead`)
+- 自分だけのもの (`$XDG_RUNTIME_DIR/aivoice/door` は 0600)。砂場 (aibox) の中のものは、`aibox -w $XDG_RUNTIME_DIR/aivoice` で
+  見せたときだけ届き、できるのは say とようすを見ることだけ
+- たしかめ: `sh test/aivoice.sh` (aios の中で。音は出さない)
 - Cirrus CS4206 / CS4207 (2009 年から 2012 年ごろの Mac。Linux の cs420x.c): スピーカーとヘッドホンのアンプの電源が codec の GPIO に
   つないであって、入れないと音が出ない。GPIO 1 (iMac の一部は 2) と 3 を、いつも両方入れる。本物の Mac のスピーカーで mp3
   (`ap -S mpg123`、`mpg123 -o alsa FILE`) が鳴った。まだ: 機種ごとのピンの直し (mbp53_pincfgs など)

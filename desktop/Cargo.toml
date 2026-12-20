@@ -25,10 +25,16 @@ path = "src/bin/aibt.rs"
 name = "aivideo"
 path = "src/bin/aivideo.rs"
 
+[[bin]]
+name = "aivoice"
+path = "src/bin/aivoice.rs"
+
 [dependencies]
 libc = "0.2"
 # フォント (aifont) を点にする (使う字だけそのときに読む)。Rust だけのもの
 ab_glyph = "0.2"
+# aivoice の頼みと答え
+serde_json = "1"
 
 [profile.release]
 panic = "abort"

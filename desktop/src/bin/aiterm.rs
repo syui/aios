@@ -16,6 +16,8 @@ mod door;
 mod glyph;
 #[path = "../lib/keys.rs"]
 mod keys;
+#[path = "../lib/peer.rs"]
+mod peer;
 #[path = "../lib/term.rs"]
 mod term;
 #[path = "../lib/wl.rs"]

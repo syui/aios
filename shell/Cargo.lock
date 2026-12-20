@@ -164,6 +164,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aish-voice"
+version = "0.0.1"
+dependencies = [
+ "aish-plugin",
+]
+
+[[package]]
 name = "aish-wait"
 version = "0.0.1"
 dependencies = [

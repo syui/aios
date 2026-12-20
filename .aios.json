@@ -34,6 +34,7 @@
       "aish-code": ["edit", "map", "fix", "git", "wait", "fetch"],
       "aish-vim":  ["vim"],
       "aish-term": ["term"],
+      "aish-voice": ["voice"],
       "aish-sys":  ["sys", "pkg"],
       "aish-ai":   ["claude", "local"]
     },
@@ -70,6 +71,7 @@
         "aish-sys": "0.0.1",
         "aish-term": "0.0.1",
         "aish-vim": "0.0.1",
+        "aish-voice": "0.0.1",
         "base": "0.0.1"
       },
       "c": {
@@ -84,6 +86,7 @@
         "aikey": "0.0.1",
         "aiterm": "0.0.1",
         "aivideo": "0.0.1",
+        "aivoice": "0.0.1",
         "aivol": "0.0.1",
         "aiwm": "0.0.1",
         "cef-shim": "147.0.14",

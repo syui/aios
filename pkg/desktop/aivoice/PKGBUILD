@@ -1,0 +1,28 @@
+# aivoice: 声を出すところ。文や音を頼むと、順番に 1 つずつ鳴らし、いつ、どの字を言っているかを、体や字幕を出すものに伝える。
+#   声の元 (文を声にするもの) は選べる: 設定の source に書いたコマンドか、ほかの機械からつないだもの。鍵は入っていない
+pkgname=aivoice
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Voice for aios: speak text or sound in turn, with events for mouths and subtitles'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base' 'alsa-utils')
+optdepends=('curl: 声の元 /usr/share/aivoice/elevenlabs.sh')
+makedepends=('rustup')
+
+pkgver() {
+  cd "$startdir/../../.."
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD -- desktop)" "$(git log -1 --format=%h -- desktop)"
+}
+
+build() {
+  cd "$startdir/../../../desktop"
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-linux-musl --bin aivoice
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/aivoice" "$pkgdir/usr/bin/aivoice"
+  install -Dm644 "$startdir/../../../desktop/share/elevenlabs.sh" "$pkgdir/usr/share/aivoice/elevenlabs.sh"
+}

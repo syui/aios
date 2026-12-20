@@ -1,0 +1,16 @@
+# aish-voice: 声で話す、とめる、を AI (aish --mcp) が使うプラグイン (ツール voice)。鳴らすのは aivoice
+pkgname=aish-voice
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugin to speak with aivoice'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base>=0.0.1.r1461' 'aivoice')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-voice.rc)
+_plugins=(voice)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() { . "$startdir/../aish-plugin.sh"; plugin_package; }
