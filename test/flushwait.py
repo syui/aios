@@ -96,12 +96,15 @@ def serve(path, f, wrote, flushes):
                     flushes.append((t, time.time()))
                 elif typ == 2:
                     return
-                try:
-                    c.sendall(struct.pack(">IIQ", 0x67446698, 0, handle) + data)
-                except BrokenPipeError:  # QEMU が終わった
-                    return
+                c.sendall(struct.pack(">IIQ", 0x67446698, 0, handle) + data)
 
-    threading.Thread(target=run, daemon=True).start()
+    def until_gone():
+        try:
+            run()
+        except (BrokenPipeError, ConnectionResetError):  # QEMU が終わった
+            pass
+
+    threading.Thread(target=until_gone, daemon=True).start()
     return s
 
 
