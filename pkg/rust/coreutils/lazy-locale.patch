@@ -1,0 +1,240 @@
+diff --git a/src/uucore/src/lib/mods/locale.rs b/src/uucore/src/lib/mods/locale.rs
+index 90b13d5..90747ee 100644
+--- a/src/uucore/src/lib/mods/locale.rs
++++ b/src/uucore/src/lib/mods/locale.rs
+@@ -190,6 +190,8 @@ static CHECKSUM_FLUENT: OnceLock<FluentResource> = OnceLock::new();
+ static RESOURCES: Mutex<BTreeMap<String, &'static FluentResource>> = Mutex::new(BTreeMap::new());
+ thread_local! {
+     static LOCALIZER: RefCell<Option<Localizer>> = const { RefCell::new(None) };
++    /// Set instead of `LOCALIZER` until a message needs Fluent.
++    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+     /// Built on the first lookup that misses every ordinary bundle; `None`
+     /// when there are no error strings to be found at all.
+     static ERRORS_BUNDLE: OnceLock<Option<FluentBundle<FluentResource>>> =
+@@ -468,10 +470,125 @@ fn create_wasi_bundle_from_embedded(
+ }
+ 
+ fn set_localizer(localizer: Localizer) {
++    PENDING.with_borrow_mut(Option::take);
+     LOCALIZER.with_borrow_mut(|slot| *slot = Some(localizer));
+ }
+ 
++/// The embedded English strings of a utility, not parsed yet. Parsing them and
++/// building the bundle costs every run more than most utilities do in total,
++/// while a run usually needs a few plain sentences or none at all.
++struct Pending {
++    util: String,
++    /// Every message of the embedded files: id and where its value starts,
++    /// sorted by id, and the overriding one last.
++    index: Option<Vec<(&'static str, &'static str)>>,
++}
++
++impl Pending {
++    /// The files, the overriding one last (as in [`create_english_bundle_from_embedded`]).
++    fn sources(&self) -> impl Iterator<Item = &'static str> {
++        let sum = self.util.ends_with("sum");
++        [
++            get_embedded_locale("uucore/en-US.ftl"),
++            sum.then(|| get_embedded_locale("checksum_common/en-US.ftl"))
++                .flatten(),
++            get_embedded_locale(&format!("{}/en-US.ftl", self.util)),
++        ]
++        .into_iter()
++        .flatten()
++    }
++
++    /// The text of `id`, or `None` when only Fluent can tell.
++    fn plain(&mut self, id: &str) -> Option<String> {
++        if self.index.is_none() {
++            let mut index: Vec<_> = self.sources().flat_map(entries).collect();
++            index.sort_by_key(|&(id, _)| id);
++            self.index = Some(index);
++        }
++        let index = self.index.as_ref()?;
++        let end = index.partition_point(|&(k, _)| k <= id);
++        let &(found, value) = index.get(end.checked_sub(1)?)?;
++        if found == id {
++            plain_value(value)
++        } else {
++            None
++        }
++    }
++}
++
++/// Every `id = value` of a Fluent file, with the rest of the file from the value on.
++fn entries(source: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
++    let mut at = 0;
++    source.split_inclusive('\n').filter_map(move |line| {
++        let start = at;
++        at += line.len();
++        if !line.as_bytes()[0].is_ascii_alphabetic() {
++            return None;
++        }
++        let eq = line.find('=')?;
++        Some((line[..eq].trim_end_matches(' '), &source[start + eq + 1..]))
++    })
++}
++
++/// The value at the start of `rest` as Fluent formats it, when it is nothing
++/// but text: no placeable, no attribute, nothing Fluent would not read as text.
++fn plain_value(rest: &str) -> Option<String> {
++    let mut lines = rest.split('\n');
++    let first = lines.next()?.trim_start_matches(' ');
++    let mut block: Vec<&str> = Vec::new();
++    for line in lines {
++        if line.starts_with(' ') || line.is_empty() {
++            block.push(line);
++        } else {
++            break;
++        }
++    }
++    while block.last().is_some_and(|l| l.trim_matches(' ').is_empty()) {
++        block.pop();
++    }
++    let odd = |c: char| matches!(c, '{' | '}' | '\r' | '\t');
++    if first.contains(odd)
++        || block
++            .iter()
++            .any(|l| l.contains(odd) || l.trim_start_matches(' ').starts_with(['.', '[', '*']))
++    {
++        return None;
++    }
++    let text = |l: &&&str| !l.trim_matches(' ').is_empty();
++    let indent = block
++        .iter()
++        .filter(text)
++        .map(|l| l.len() - l.trim_start_matches(' ').len())
++        .min()
++        .unwrap_or(0);
++    let mut out = first.to_string();
++    for line in block {
++        if !out.is_empty() {
++            out.push('\n');
++        }
++        out.push_str(line.get(indent..).unwrap_or(""));
++    }
++    out.truncate(out.trim_end_matches([' ', '\n']).len());
++    if out.is_empty() { None } else { Some(out) }
++}
++
+ fn get_message_internal(id: &str, args: Option<FluentArgs>) -> String {
++    let plain = PENDING.with_borrow_mut(|slot| {
++        let pending = slot.as_mut()?;
++        pending.plain(id).ok_or_else(|| pending.util.clone()).into()
++    });
++    match plain {
++        Some(Ok(text)) => return text,
++        // Only Fluent can tell: parse the files after all, for the rest of the run
++        Some(Err(util)) => {
++            if let Ok(locale) = LanguageIdentifier::from_str(DEFAULT_LOCALE)
++                && let Ok(bundle) = create_english_bundle_from_embedded(&locale, &util)
++            {
++                set_localizer(Localizer::new(bundle));
++            }
++        }
++        None => {}
++    }
+     LOCALIZER.with_borrow(|slot| {
+         slot.as_ref()
+             .map_or_else(|| id.to_string(), |loc| loc.format(id, args.as_ref())) // Return the key ID if localizer not initialized
+@@ -654,13 +771,22 @@ pub fn setup_localization(p: &str) -> Result<(), LocalizationError> {
+             }
+         };
+ 
+-        #[cfg(not(target_os = "wasi"))]
+-        let localizer = {
+-            let english_bundle = create_english_bundle_from_embedded(&default_locale, p)?;
+-            Localizer::new(english_bundle)
+-        };
+-
++        #[cfg(target_os = "wasi")]
+         set_localizer(localizer);
++
++        // Only English is embedded, whatever the locale asks for
++        #[cfg(not(target_os = "wasi"))]
++        {
++            let pending = Pending {
++                util: p.to_string(),
++                index: None,
++            };
++            if pending.sources().next().is_none() {
++                create_english_bundle_from_embedded(&default_locale, p)?;
++            }
++            LOCALIZER.with_borrow_mut(Option::take);
++            PENDING.with_borrow_mut(|slot| *slot = Some(pending));
++        }
+     }
+     LOCALIZED_UTIL.with_borrow_mut(|util| *util = Some(p.to_string()));
+     Ok(())
+@@ -865,6 +991,71 @@ pub use translate_text;
+ mod tests {
+     use super::*;
+ 
++    /// The plain text of every message in the tree is what Fluent makes of it.
++    #[test]
++    fn test_plain_value_is_what_fluent_says() {
++        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
++        let mut files = vec![
++            manifest.join("locales"),
++            manifest.join("../checksum_common/locales"),
++        ];
++        for util in fs::read_dir(manifest.join("../uu")).unwrap() {
++            files.push(util.unwrap().path().join("locales"));
++        }
++        let (mut plain, mut other) = (0, 0);
++        for file in files
++            .iter()
++            .flat_map(|d| ["en-US.ftl", "fr-FR.ftl"].map(|f| d.join(f)))
++        {
++            let Ok(text) = fs::read_to_string(&file) else {
++                continue;
++            };
++            let text: &'static str = Box::leak(text.into_boxed_str());
++            let (Ok(res) | Err((res, _))) = FluentResource::try_new(text.to_string());
++            let mut bundle =
++                FluentBundle::new(vec![LanguageIdentifier::from_str(DEFAULT_LOCALE).unwrap()]);
++            bundle.set_use_isolating(false);
++            bundle.add_resource_overriding(res);
++            let mut index: Vec<_> = entries(text).collect();
++            index.sort_by_key(|&(id, _)| id);
++            for (i, (id, value)) in index.iter().enumerate() {
++                if index.get(i + 1).is_some_and(|next| next.0 == *id) {
++                    continue;
++                }
++                let Some(got) = plain_value(value) else {
++                    other += 1;
++                    continue;
++                };
++                let want = bundle
++                    .get_message(id)
++                    .and_then(|m| m.value())
++                    .map(|v| bundle.format_pattern(v, None, &mut vec![]).to_string());
++                assert_eq!(Some(got), want, "{id} in {}", file.display());
++                plain += 1;
++            }
++        }
++        eprintln!("{plain} plain, {other} left to Fluent");
++        assert!(plain > 1000 && other < plain);
++    }
++
++    #[test]
++    fn test_plain_value_shapes() {
++        for (ftl, want) in [
++            ("a = one\nb = two\n", Some("one")),
++            ("a = one\n    two\n      three\n", Some("one\ntwo\n  three")),
++            ("a =\n    one\n\n    two\n\n\nb = x\n", Some("one\n\ntwo")),
++            ("a =   one  \n", Some("one")),
++            ("a = one { $x }\n", None),
++            ("a = one\n    .attr = two\n", None),
++            ("a = one\n    [two]\n", None),
++            ("a = one", Some("one")),
++        ] {
++            let text: &'static str = Box::leak(ftl.to_string().into_boxed_str());
++            let (id, value) = entries(text).next().unwrap();
++            assert_eq!((id, plain_value(value).as_deref()), ("a", want), "{ftl:?}");
++        }
++    }
++
+     #[test]
+     fn embedded_locales_are_escaped_not_raw() {
+         // `.ftl` content is untrusted: translations sync into the tree from a

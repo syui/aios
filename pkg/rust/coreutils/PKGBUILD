@@ -1,22 +1,27 @@
 # aios (aarch64、x86_64) 用。Arch なら: CARCH=aarch64 makepkg (ほかでは bin/mkpkg.sh pkg/rust/coreutils)
 pkgname=coreutils
 pkgver=0.13.0
-pkgrel=4
+pkgrel=5
 pkgdesc='Cross-platform Rust rewrite of the GNU coreutils (uutils)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/uutils/coreutils'
 license=('MIT')
 makedepends=('git' 'rustup' 'aarch64-linux-gnu-gcc')
 # uname-aios.patch: uname -o (と -a のおしり) は、aios の上なら aios (元は作ったときの OS の名前だけを出し、musl なら Linux)
+# lazy-locale.patch: 埋めこんだ英語の文章を、使うときに読む (元は起きるたびに Fluent でみな読み、true の時間の 3 分の 1 がそれ)。
+# 変数のない文章は Fluent を通さずに、そのまま返す。同じ答えになるかは、パッチの中のテストがぜんぶの文章で見る
 source=("git+https://github.com/uutils/coreutils#tag=$pkgver"
-        uname-aios.patch)
+        uname-aios.patch
+        lazy-locale.patch)
 sha256sums=('SKIP'
-            '5560ee521dd86e215a2ef99403e0b6fe0d6244d298f299cac6ecd16fdb05b120')
+            '5560ee521dd86e215a2ef99403e0b6fe0d6244d298f299cac6ecd16fdb05b120'
+            'b8653a9ee97694b96aa99a182aa47c42d28f6b727e77450c3feb00a5bf525118')
 
 prepare() {
   cd coreutils
   git checkout -- .
   patch -p1 < "$srcdir/uname-aios.patch"
+  patch -p1 < "$srcdir/lazy-locale.patch"
 }
 
 build() {
