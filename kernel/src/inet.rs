@@ -1490,14 +1490,16 @@ fn conflicts(me: &Me, u: &InetRef, port: u16) -> bool {
 
 /// ポートを取る (Linux の get_port: 0 なら空いているものを。ぶつかれば EADDRINUSE)。bind と listen から
 fn get_port(u: &InetRef, snum: u16) -> Result<(), i64> {
-    get_port_for(u, snum, false)
+    get_port_for(u, snum, None)
 }
 
 /// 空いているポートを選ぶ。Linux と同じく TCP は bind (と listen) が奇数を先に (inet_csk_find_open_port)、connect が
 /// 偶数を先に (__inet_hash_connect: ip_local_port_range の下の端 32768 と同じ偶奇) 見る。でないと、bind(0) で取って閉じた
 /// ばかりのポートへの connect が、たまたま同じポートを自分に選んで自分につながる (self-connect: CI の test/inetsock.c の
-/// 「connect to a closed port」が 28232 回に 1 回ほど通らなかった)。UDP は偶奇を見ない (udp_lib_get_port)
-fn get_port_for(u: &InetRef, snum: u16, connect: bool) -> Result<(), i64> {
+/// 「connect to a closed port」が 28232 回に 1 回ほど通らなかった)。UDP は偶奇を見ない (udp_lib_get_port)。
+/// connect はつなぐ先のポート: それは選ばない。connect で取って空いたばかりのポートへの connect も同じ偶数から選ぶので、
+/// 14116 回に 1 回ほど自分につながる (Linux でも起きる。どれを選ぶかは乱数なので、避けても Linux の答えの中)
+fn get_port_for(u: &InetRef, snum: u16, connect: Option<u16>) -> Result<(), i64> {
     let me = me_of(&u.borrow());
     if snum != 0 {
         if conflicts(&me, u, snum) {
@@ -1515,9 +1517,9 @@ fn get_port_for(u: &InetRef, snum: u16, connect: bool) -> Result<(), i64> {
     let found = if me.tcp {
         // PORT_LO は偶数、range も偶数: 半分ずつ。はじめの偶奇 (connect は偶数、bind は奇数)、それからもう一方
         let half = range / 2;
-        let first = if connect { 0 } else { 1 };
+        let first = if connect.is_some() { 0 } else { 1 };
         [first, first ^ 1].into_iter().find_map(|par| {
-            (0..half).map(|i| PORT_LO + (((start / 2 + i) % half) * 2 + par) as u16).find(|&p| port_free(me.net, true, p))
+            (0..half).map(|i| PORT_LO + (((start / 2 + i) % half) * 2 + par) as u16).find(|&p| Some(p) != connect && port_free(me.net, true, p))
         })
     } else {
         (0..range).map(|i| PORT_LO + ((start + i) % range) as u16).find(|&p| port_free(me.net, false, p))
@@ -2596,7 +2598,7 @@ fn tcp_v4_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     let r = if u.borrow().unhashed == Some(St::Listen) {
         Err(crate::why::inval())
     } else if u.borrow().num == 0 {
-        get_port_for(u, 0, true).map_err(|_| -EADDRNOTAVAIL)
+        get_port_for(u, 0, Some(dport)).map_err(|_| -EADDRNOTAVAIL)
     } else {
         let (s1, p1) = {
             let s = u.borrow();
@@ -2703,7 +2705,7 @@ fn tcp_v6_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     let r = if u.borrow().unhashed == Some(St::Listen) {
         Err(crate::why::inval())
     } else if u.borrow().num == 0 {
-        get_port_for(u, 0, true).map_err(|_| -EADDRNOTAVAIL)
+        get_port_for(u, 0, Some(dport)).map_err(|_| -EADDRNOTAVAIL)
     } else {
         let p1 = u.borrow().num;
         if tuple_used(u, LOOPBACK4_IPV6, p1, LOOPBACK4_IPV6, dport) { Err(-EADDRNOTAVAIL) } else { Ok(()) }
