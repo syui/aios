@@ -2,15 +2,10 @@
 //
 // musl は静的リンクでもこれを見つけて __kernel_clock_gettime (LINUX_2.6.39) を呼ぶ (Rust の Instant::now も)。
 // 中身はタイマのカウンタ (CNTVCT_EL0、CNTKCTL_EL1 で EL0 から読めるようにする) と、
-// すぐ前のページ (VVAR_VA: Linux と同じく読むだけの [vvar]) の周波数と起動したときの UNIX 秒から時刻を計算する。
+// すぐ前のページ (Linux と同じく読むだけの [vvar]) の周波数と起動したときの UNIX 秒から時刻を計算する。
 // 知らない時計は svc でふつうのシステムコールにする。計算は cpu.rs の counter_ns と同じ。
 use crate::memlayout::PGSIZE;
 use crate::vdsoelf::{self, Sym};
-
-/// ユーザー空間での場所 (スタックの領域の下)
-pub const VDSO_VA: usize = 0x3f_0000_0000;
-/// vvar (vDSO が読む値) のページ: vDSO のすぐ前 (Linux の [vvar] と同じく読むだけ。/proc/PID/maps の名前)
-pub const VVAR_VA: usize = VDSO_VA - PGSIZE;
 
 core::arch::global_asm!(
     r#"
@@ -166,7 +161,8 @@ fn code_off(sym: *const u8) -> usize {
 
 /// シグナルのハンドラの戻り先 (SA_RESTORER がないとき): vDSO の __kernel_rt_sigreturn (vDSO がなければ None)
 pub fn sigtramp() -> Option<u64> {
-    vdsoelf::ready().then(|| (VDSO_VA + TEXT + code_off(&raw const vdso_sigtramp)) as u64)
+    let vdso = crate::proc::current().mm().vdso;
+    (vdso != 0).then(|| (vdso + TEXT + code_off(&raw const vdso_sigtramp)) as u64)
 }
 
 /// コードの場所 (ページの中)

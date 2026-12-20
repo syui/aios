@@ -1830,7 +1830,7 @@ fn may_map(va: usize, len: usize, data: bool) -> bool {
     if proc::rlimit(p, proc::RLIMIT_AS)[0] == proc::RLIM_INFINITY && (!data || proc::rlimit(p, proc::RLIMIT_DATA)[0] == proc::RLIM_INFINITY) {
         return true;
     }
-    let u = p.mm().pt.rlimit_usage(va, va.saturating_add(len), crate::exec::USER_STACK_TOP - 1);
+    let u = p.mm().pt.rlimit_usage(va, va.saturating_add(len), p.mm().start_stack);
     may_expand(p, &u, len - u[2], data)
 }
 
@@ -2260,7 +2260,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
     // 書けないプライベートのところを書けるようにすると data (RLIMIT_DATA) がふえる (Linux の mprotect_fixup の may_expand_vm)
     if prot & PROT_WRITE != 0 && proc::rlimit(proc::current(), proc::RLIMIT_DATA)[0] != proc::RLIM_INFINITY {
         let end = addr.saturating_add(pg_up(len));
-        let u = proc::current().pt().rlimit_usage(addr, end, crate::exec::USER_STACK_TOP - 1);
+        let u = proc::current().pt().rlimit_usage(addr, end, proc::current().mm().start_stack);
         if u[4] != 0 && !data_ok(proc::current(), u[1] + u[4]) {
             return Err(-ENOMEM);
         }

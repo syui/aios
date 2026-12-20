@@ -389,6 +389,8 @@ pub struct ExecCaps {
     pub amb: u64,
     /// 権利の上がる exec (AT_SECURE)
     pub secure: bool,
+    /// permitted がふえる (Linux の __cap_gained。ambient と downgrade の前)
+    pub gained: bool,
     /// 権利の上がる exec を、あやうい形 (no_new_privs や、CAP_SYS_PTRACE のない tracer) でしたので permitted を前の中に
     /// しぼった (euid / egid も、CAP_SETUID がなければ実の id に)
     pub downgrade: bool,
@@ -423,7 +425,8 @@ pub fn exec_caps(c: &Cred, euid: u32, egid: u32, file: Option<(u64, u64, bool)>,
     }
     // 人が変わる (exec の前の実の id とちがう) か permitted がふえるのに、あやうい形なら、前のものの中だけ
     let setid = euid != c.uid || egid != c.gid;
-    let downgrade = (setid || prm & !c.cap_prm != 0) && unsafe_;
+    let gained = prm & !c.cap_prm != 0;
+    let downgrade = (setid || gained) && unsafe_;
     if downgrade {
         prm &= c.cap_prm;
     }
@@ -432,7 +435,7 @@ pub fn exec_caps(c: &Cred, euid: u32, egid: u32, file: Option<(u64, u64, bool)>,
     let prm = prm | amb;
     let eff = if effective { prm } else { amb };
     let secure = setid || (!root(c.uid) && (effective || prm & !amb != 0));
-    Ok(ExecCaps { prm, eff, amb, secure, downgrade })
+    Ok(ExecCaps { prm, eff, amb, secure, gained, downgrade })
 }
 
 /// SO_PRIORITY を 7 より上に、SO_MARK をつける: CAP_NET_RAW か CAP_NET_ADMIN (Linux の sk_set_prio_allowed)

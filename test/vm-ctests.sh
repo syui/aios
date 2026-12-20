@@ -6,7 +6,7 @@
 #   NAME をあげれば、それだけを (TESTS にないテストも。aish-vm の ctests が使う)
 # どれもしくじった数を終了コードで返す。1 行に ok NAME か FAIL NAME。おしまいに ctests: N failed
 # hang.c と watch.c はテストではなく、わざと止まる道具なので入れない
-TESTS="apparmor appendrace atime audit auditdir auditexec auditpath auditrules bigunmap blksplice caps capsmap capsns chattr chosen chrootlink clone3 closerange closeshared cpuclock cpuid cputime cpuvuln cowrace createrace ctev ctnl cwdperm cwdrace dad6 deleg dentsfast dev devpts dirents dnotify drmatomic drmkms drmrender drmsyncobj dumpable efivarfs epoll exec-thread fastmap fasync fasync2 fchroot fhandle flushrace forkcow fpregs frag6 fsrace fstime fsuid fsbugs fsx futex futex2 hrsleep hrtimers kernwrite timerovr itimerq kcmp futexrace goneopen inet6 inet6net inetsock tcpunhash inotify ipcns landlock-eexist landlockabi lease listns loginuid madvfree madvise manytasks maywrite mincore mld6 mldrep6 mlock mmapcoh mmrace mnt mountinfo mremap mseal ndsilence netlink newmount nftables nfteval nfteval6 nftsk nice ns nsfast nvidia-map onlink6 opentreeattr openat2 opencache openfast openrace orphan pagecache pagetables pathcache pciio peerpidfd perf perf2 perf3 perf4 perf5 perf6 perf7 perf8 perf9 perfmux pidfdinfo pidnswait pipefull pipeslots pivotns pivotroot pmtu6 pmu pmucpu rdpmc portparity posrace prctl procfiles procio procknobs procmadv procmaps procmem procpid procstatus procwait ptrace ptrace2 ptrace3 ptrace4 pwfast random rcrace readshort remapfp rdnss6 recverr6 rlimit rlock robust route rtnl6 rtnladdr rtnllink seccomp seccompnotify shm settime setns signalfd sigstatus sigtramp sleeps smallfiles splice statc statmount statcache staticpie syncrange sysctl6 sysinfo syslog sysmisc sysvipc temp6 termios2 threadmap timesyncd tlbrace ttou ttyns udpwake uhid umountbusy uname unixrace unixsock uplink userns vdso vgetrandom vmsplice xattr"
+TESTS="apparmor appendrace aslr atime audit auditdir auditexec auditpath auditrules bigunmap blksplice caps capsmap capsns chattr chosen chrootlink clone3 closerange closeshared cpuclock cpuid cputime cpuvuln cowrace createrace ctev ctnl cwdperm cwdrace dad6 deleg dentsfast dev devpts dirents dnotify drmatomic drmkms drmrender drmsyncobj dumpable efivarfs epoll exec-thread fastmap fasync fasync2 fchroot fhandle flushrace forkcow fpregs frag6 fsrace fstime fsuid fsbugs fsx futex futex2 hrsleep hrtimers kernwrite timerovr itimerq kcmp futexrace goneopen inet6 inet6net inetsock tcpunhash inotify ipcns landlock-eexist landlockabi lease listns loginuid madvfree madvise manytasks maywrite mincore mld6 mldrep6 mlock mmapcoh mmrace mnt mountinfo mremap mseal ndsilence netlink newmount nftables nfteval nfteval6 nftsk nice ns nsfast nvidia-map onlink6 opentreeattr openat2 opencache openfast openrace orphan pagecache pagetables pathcache pciio peerpidfd perf perf2 perf3 perf4 perf5 perf6 perf7 perf8 perf9 perfmux pidfdinfo pidnswait pipefull pipeslots pivotns pivotroot pmtu6 pmu pmucpu rdpmc portparity posrace prctl procfiles procio procknobs procmadv procmaps procmem procpid procstatus procwait ptrace ptrace2 ptrace3 ptrace4 pwfast random rcrace readshort remapfp rdnss6 recverr6 rlimit rlock robust route rtnl6 rtnladdr rtnllink seccomp seccompnotify shm settime setns signalfd sigstatus sigtramp sleeps smallfiles splice statc statmount statcache staticpie syncrange sysctl6 sysinfo syslog sysmisc sysvipc temp6 termios2 threadmap timesyncd tlbrace ttou ttyns udpwake uhid umountbusy uname unixrace unixsock uplink userns vdso vgetrandom vmsplice xattr"
 
 case $1 in
 build)
@@ -22,6 +22,8 @@ build)
       f="-static-pie -fPIE -nostdlib -ffreestanding -fno-stack-protector -fno-builtin" l=
       case $($cc -dumpmachine) in aarch64*) f="$f -mno-outline-atomics" ;; esac
     fi
+    # aslr は PIE も見る
+    [ "$t" = aslr ] && f="-static-pie -fPIE -pthread"
     $cc -O2 $f -o "bin/$t" "$t.c" $l || { echo "vm-ctests: cannot build $t" >&2; exit 2; }
   done
   ;;
@@ -51,6 +53,8 @@ run)
     fsx) cmd="./$t --suite $HOME /tmp" ;;
     # chosen (aios がえらんだちがい) は ext4 と tmpfs で、root で (memcg-exact-charge が cgroup2 をマウントする)
     chosen) cmd="sudo -n ./$t $HOME /tmp" ;;
+    # aslr は root で (sysctl と、setuid やファイルの capability のプログラム。ext4 で)
+    aslr) cmd="sudo -n ./$t $HOME" ;;
     # timesyncd は時計を変えて、もどす
     timesyncd) cmd="sudo -n ./$t" ;;
     # fstime (ファイルの時刻の細かさ) も ext4 と tmpfs で、root で (キャッシュを捨てて読みなおす)

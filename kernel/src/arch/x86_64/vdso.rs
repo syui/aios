@@ -1,17 +1,13 @@
 // vDSO (x86_64): 時計と CPU の番号を、カーネルに入らずに読む。ELF の形と写すところは vdsoelf.rs
 //
 // 名前は Linux の x86_64 の vDSO と同じ (LINUX_2.6。__vdso_ のつかないものは WEAK)。libc が自分で見つけて呼ぶので、
-// プログラムは何も変えなくてよい。時刻は TSC と、すぐ前のページ (VVAR_VA) の、1 刻みの ns (2^60 倍) と壁の時計との差から。
+// プログラムは何も変えなくてよい。時刻は TSC と、すぐ前のページ ([vvar]) の、1 刻みの ns (2^60 倍) と壁の時計との差から。
 // 計算は cpu.rs の counter_ns と同じにする: システムコールの答えとまぜて使っても、時計が戻らないように。
 // rdtsc の前の lfence は、前の命令が終わるのを待つもの (Linux の rdtsc_ordered。AMD でも待つように cpu.rs の init が決める)。
 // 知らない時計は syscall でふつうのシステムコールに。__vdso_getrandom と __vdso_sgx_enter_enclave はない (glibc は getrandom の
 // システムコールにする)
 use crate::memlayout::PGSIZE;
 use crate::vdsoelf::{self, Sym};
-
-/// 置くところ (/proc/PID/maps の [vdso]): スタックの下の、同じ 1 GiB の中 (ページ表が 1 枚ふえるだけ)
-pub const VDSO_VA: usize = crate::exec::USER_STACK_TOP - (32 << 20);
-pub const VVAR_VA: usize = VDSO_VA - PGSIZE;
 
 core::arch::global_asm!(
     r#"

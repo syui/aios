@@ -74,8 +74,6 @@ use crate::memlayout::KSTACK_SIZE;
 /// カーネルのスタックのページの数 (memory の入れものに数える: memcg::charge_stack)
 const KSTACK_PAGES: u64 = (KSTACK_SIZE / crate::memlayout::PGSIZE) as u64;
 
-pub const MMAP_BASE: usize = 0x10_0000_0000;
-
 pub const EINTR: i64 = 4;
 pub use crate::signal::{NSIG, SIGKILL};
 use crate::signal::{AltStack, PosixTimer, SigInfo, SigTable};
@@ -128,6 +126,9 @@ pub struct Mm {
     /// brk の下限 (ELF の末尾) と現在値
     pub heap_start: usize,
     pub brk: usize,
+    /// exec したときの sp (maps の [stack]: Linux の mm->start_stack) と、vDSO の番地 (写していなければ 0)
+    pub start_stack: usize,
+    pub vdso: usize,
     /// 次に mmap で渡す場所
     pub mmap_next: usize,
     /// /proc/PID/exe
@@ -682,7 +683,7 @@ pub struct Proc {
     /// signal->oom_score_adj と oom_score_adj_min: 代表スレッドに置く。fork で受けつぐ。oom.rs と /proc/PID/oom_score_adj)
     pub oom_score_adj: i16,
     pub oom_score_adj_min: i16,
-    /// personality (Linux の task->personality: スレッドごと。fork で受けつぐ。aios は覚えて返すだけ: personality と
+    /// personality (Linux の task->personality: スレッドごと。fork で受けつぐ。aios が見るのは ADDR_NO_RANDOMIZE だけ (aslr.rs): personality と
     /// /proc/PID/personality)
     pub personality: u32,
     /// タイマーのゆとり (ns: prctl の PR_SET_TIMERSLACK と /proc/PID/timerslack_ns) と、0 にしたときにもどす値 (fork した
@@ -1187,19 +1188,20 @@ impl Proc {
         unsafe { &mut *((self.kstack_top() - size_of::<TrapFrame>()) as *mut TrapFrame) }
     }
 
-    fn load_image(&mut self, img: Image) {
-        self.execed = true;
-        // personality: arm64 の SET_PERSONALITY は READ_IMPLIES_EXEC を外す。setuid / setgid で人が変わるときは
-        // PER_CLEAR_ON_SETID も (Linux の bprm->per_clear)
+    /// exec のあとの personality: arm64 の SET_PERSONALITY は READ_IMPLIES_EXEC を外す。権利の上がる exec (clear。Linux の
+    /// bprm->per_clear) なら PER_CLEAR_ON_SETID も
+    pub fn exec_personality(&self, clear: bool) -> u32 {
         const READ_IMPLIES_EXEC: u32 = 0x040_0000;
         const PER_CLEAR_ON_SETID: u32 = READ_IMPLIES_EXEC | 0x004_0000 | 0x020_0000 | 0x010_0000;
-        self.personality &= !READ_IMPLIES_EXEC;
-        if (img.setuid.is_some() || img.setgid.is_some()) && !self.cred.no_new_privs && self.cred.ns.user.is_none() {
-            self.personality &= !PER_CLEAR_ON_SETID;
-        }
+        self.personality & !if clear { PER_CLEAR_ON_SETID } else { READ_IMPLIES_EXEC }
+    }
+
+    fn load_image(&mut self, img: Image) {
+        self.execed = true;
+        self.personality = self.exec_personality(img.per_clear);
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, mmap_next: MMAP_BASE, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
+        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
         let tf = self.tf();
         *tf = TrapFrame::zeroed();
         tf.start_user(img.entry as u64, img.sp as u64);
@@ -2101,7 +2103,7 @@ pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
     let pt = PageTable::new()?;
     let p = alloc_proc().ok()?;
     p.kthread = true;
-    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, mmap_next: MMAP_BASE, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
+    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
     p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(name);
@@ -2910,9 +2912,7 @@ pub fn map_names(p: &mut Proc) -> crate::vm::MapNames {
         return crate::vm::MapNames::default();
     }
     let m = p.mm();
-    let on = !crate::parts::off(crate::parts::Part::Vdso);
-    let (vdso, vvar) = if on { (crate::vdso::VDSO_VA, crate::vdso::VVAR_VA) } else { (0, 0) };
-    crate::vm::MapNames { start_brk: m.heap_start, brk: m.brk, start_stack: crate::exec::USER_STACK_TOP - 1, vdso, vvar }
+    crate::vm::MapNames { start_brk: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, vvar: m.vdso.saturating_sub(crate::memlayout::PGSIZE) }
 }
 /// サンプリングの perf のイベントの数 (0 ならフォルトと tick で perf を呼ばない。ページフォルトはロックなしの道を通らない)
 pub static PERF_SAMPLING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -3283,7 +3283,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
+        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()

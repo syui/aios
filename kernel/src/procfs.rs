@@ -637,7 +637,7 @@ impl ProcInode {
                     Some(m) => {
                         let mm = m.get();
                         let _h = mm.pt.hold();
-                        let sm = mm.pt.status_mem(crate::exec::USER_STACK_TOP - 1, &mm.exe);
+                        let sm = mm.pt.status_mem(mm.start_stack, &mm.exe);
                         format!("{} {} {} {} 0 {} 0\n", mm.pt.vsize() / crate::memlayout::PGSIZE, sm[0] + sm[1] + sm[2], sm[1] + sm[2], sm[5], sm[3] + sm[4])
                     }
                     None => "0 0 0 0 0 0 0\n".to_string(),
@@ -1087,8 +1087,7 @@ fn status_text(p: &Proc, threads: usize, sig: &str) -> String {
         Some(m) => {
             let mm = m.get();
             let _h = mm.pt.hold();
-            let stack = crate::exec::USER_STACK_TOP - 1;
-            let sm = mm.pt.status_mem(stack, &mm.exe);
+            let sm = mm.pt.status_mem(mm.start_stack, &mm.exe);
             let vsize = mm.pt.vsize();
             let rss = sm[0] + sm[1] + sm[2];
             mm.peak_vm = mm.peak_vm.max(vsize);
@@ -1213,7 +1212,7 @@ fn stat_line(p: &Proc, whole: bool) -> String {
     };
     let (ign, cgt) = crate::signal::ign_cgt(p);
     let wchan = permitted && threads < 2 && !matches!(state_char(p), 'R');
-    let sstack = if permitted && p.mm.is_some() { crate::exec::USER_STACK_TOP - 1 } else { 0 };
+    let sstack = p.mm.as_ref().filter(|_| permitted).map_or(0, |m| m.get().start_stack);
     for i in 25..=52 {
         let v: alloc::string::String = match i {
             25 => format!("{}", proc::rlimit(p, 5)[0]),

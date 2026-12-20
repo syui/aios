@@ -1,4 +1,4 @@
-# 守り (AppArmor、監査、capability、seccomp、Landlock)
+# 守り (AppArmor、監査、capability、seccomp、Landlock、ASLR)
 
 Linux と同じ書きかたの決まりで守るしくみ: AppArmor のプロファイル、監査 (NETLINK_AUDIT と auditctl のルール)、
 capability の 5 つの組、seccomp の user notification、Landlock。LSM のつなぎかたとフックの順 (landlock が先) は
@@ -257,3 +257,27 @@ Linux 7.4 の security/landlock/ と同じ ABI 12 (kernel/src/landlock.rs)。`LA
 aibox (doc/tools.md) が使うのは、ファイルの権利の TRUNCATE までと、TCP の connect と bind。`test/landlockabi.c` (127 行:
 入口のたしかめ 78 と、止めかたを子のプロセスで 49。nobody で) は Linux 7.4-rc1 と 1 バイトもちがわない (手本の
 test/linux.config に landlock (CONFIG_LSM は landlock,apparmor) と、ユーザーと UTS の namespace)。
+
+## 番地をずらす (ASLR)
+
+exec ごとに、プログラムの番地を乱数でずらす (kernel/src/aslr.rs)。メモリのこわれをつく攻撃は、どこに何があるかを知って
+いることが要るので。fork した子は親と同じ (Linux と同じ)。
+
+| 下から | 基準 | ずらす幅 |
+|---|---|---|
+| プログラム (PIE) | 1.3 GiB | 22 ビット (4 KiB きざみで 16 GiB) |
+| brk | プログラムの終わり | 18 ビット (1 GiB) |
+| mmap | 64 GiB から上へ | 22 ビット |
+| ld.so | 224 GiB | 22 ビット |
+| vDSO | スタックの 32 MiB 下 | 16 ビット |
+| スタック | 256 GiB から下へ | 22 ビット。引数の下でも 16 バイトきざみに 8 KiB まで |
+
+- Linux の既定は、mmap が arm64 で 18、x86_64 で 28 ビット。どれも別の乱数なので、スタックの番地がもれても mmap は分からない
+- 止める: /proc/sys/kernel/randomize_va_space (0 なし、1 brk のほか、2 みな。既定 2)、起動の引数 norandmaps、personality の
+  ADDR_NO_RANDOMIZE (setarch -R、gdb)。権利の上がる exec では ADDR_NO_RANDOMIZE が消えるので、ふつうの人が root の
+  プログラムの番地を決めることはできない
+- 位置の決まったプログラム (ET_EXEC) そのものは動かない (Linux と同じ)。x86_64 のプログラムは static-PIE、aarch64 のものは
+  まだ ET_EXEC (doc/todo.json の arm-pie)
+
+`test/aslr.c` (Linux でも 0 failed): 64 回起こしてどの番地もみなちがうこと、fork、ADDR_NO_RANDOMIZE、randomize_va_space の
+0 と 1 と 2、setuid とファイルの capability。

@@ -101,6 +101,7 @@ mod sysusb;
 mod sysrq;
 mod rand;
 mod reloc;
+mod aslr;
 mod signal;
 mod sockdiag;
 mod socket;
@@ -214,6 +215,7 @@ pub extern "C" fn kmain() -> ! {
     dtb::summary();
     // 実験のために切ったところ (aios.off=)
     parts::init();
+    aslr::init();
     // LSM をつなぐ (Linux の security_init と CONFIG_LSM="landlock,apparmor": capability は cred.rs の has_cap でいつも先)。
     // 切ったもの (aios.off=) もつなぐ: 動かしたまま入れなおせるように、切ったかはそれぞれがフックの中で見る
     security::register(&landlock::LSM);

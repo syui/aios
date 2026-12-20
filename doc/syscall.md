@@ -106,8 +106,9 @@ prctl の知らないもの (手本の設定にないものも) は EINVAL。
 - KEEPCAPS、SECUREBITS、CAPBSET_*、CAP_AMBIENT は doc/security.md の「capability」、DUMPABLE は「dumpable と /proc/PID の
   持ち主」、TASK_PERF_EVENTS_* は「perf_event_open」
 
-personality はスレッドごと、fork で受けつぎ、exec で READ_IMPLIES_EXEC を、setuid の exec で PER_CLEAR_ON_SETID を外す。
-PER_LINUX32 は CPU に 32 ビットの EL0 があれば受ける。覚えて返すだけ (ADDR_NO_RANDOMIZE などの効きめはない)。
+personality はスレッドごと、fork で受けつぎ、exec で READ_IMPLIES_EXEC を、権利の上がる exec (setuid / setgid のビット、
+permitted がふえる capability) で PER_CLEAR_ON_SETID を外す。PER_LINUX32 は CPU に 32 ビットの EL0 があれば受ける。
+効きめがあるのは ADDR_NO_RANDOMIZE だけ (doc/security.md の「番地をずらす」)。ほかは覚えて返すだけ。
 test/prctl.c は Linux 7.4 と 13 行同じ。
 
 ### nice とスケジューラの決まり

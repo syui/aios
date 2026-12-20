@@ -1,11 +1,10 @@
 // vDSO のうち、CPU の種類によらないところ: コードのまわりに ELF の共有ライブラリの形を組み立て、プロセスに写す
 //
-// 起動のときに 1 ページの小さな ELF を作り、すべてのプロセスの VDSO_VA に読み取り専用で写す (場所は auxv の AT_SYSINFO_EHDR で
-// 渡す)。形は Linux の vDSO と同じ: soname、DT_HASH と DT_GNU_HASH、版の表、Linux の版の注釈。すぐ前のページ (VVAR_VA:
+// 起動のときに 1 ページの小さな ELF を作り、すべてのプロセスに読み取り専用で写す (場所は auxv の AT_SYSINFO_EHDR で
+// 渡す)。形は Linux の vDSO と同じ: soname、DT_HASH と DT_GNU_HASH、版の表、Linux の版の注釈。すぐ前のページ ([vvar]:
 // Linux の [vvar]) は、コードが読む値。コードと名前と版は、arch の vdso.rs
 use crate::kalloc;
 use crate::memlayout::PGSIZE;
-use crate::vdso::{VDSO_VA, VVAR_VA};
 
 /// 見せる名前: コードの中の場所 (頭から) と大きさ、info (上の 4 ビットは GLOBAL 1 か WEAK 2、下は FUNC 2 か NOTYPE 0)
 pub struct Sym {
@@ -213,14 +212,12 @@ pub fn set_word(i: usize, v: u64) {
     }
 }
 
-/// プロセスのアドレス空間に写す
-pub fn map(pt: &mut crate::vm::PageTable) -> Option<()> {
+/// プロセスのアドレス空間の va に写す (vvar はその前のページ。vDSO のコードは vvar を、自分の場所から引く)
+pub fn map(pt: &mut crate::vm::PageTable, va: usize) -> Option<()> {
     use crate::vm::{Backing, PROT_EXEC, PROT_READ};
-    if !ready() {
-        return Some(());
-    }
-    pt.map(VVAR_VA, VDSO_VA, PROT_READ, false, Backing::Anon)?;
-    pt.install(VVAR_VA, VVAR.val(), PROT_READ)?;
-    pt.map(VDSO_VA, VDSO_VA + PGSIZE, PROT_READ | PROT_EXEC, false, Backing::Anon)?;
-    pt.install(VDSO_VA, PAGE.val(), PROT_READ | PROT_EXEC)
+    let vvar = va - PGSIZE;
+    pt.map(vvar, va, PROT_READ, false, Backing::Anon)?;
+    pt.install(vvar, VVAR.val(), PROT_READ)?;
+    pt.map(va, va + PGSIZE, PROT_READ | PROT_EXEC, false, Backing::Anon)?;
+    pt.install(va, PAGE.val(), PROT_READ | PROT_EXEC)
 }

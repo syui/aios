@@ -13,6 +13,7 @@
 //   /proc/sys/fs/fanotify/max_user_marks     1 人が置ける fanotify の印の数
 //   /proc/sys/fs/nr_open                     読むだけ (開けるファイルの数の上限)
 //   /proc/sys/fs/suid_dumpable               uid や gid を変えたプロセスの dumpable (0、1、2: Linux と同じ)
+//   /proc/sys/kernel/randomize_va_space      番地をずらす ASLR (0 なし、1 brk のほか、2 みな: aslr.rs)
 //   /proc/sys/vm/min_free_kbytes             空きがこれを割ったら swap へ回収する (その 4 倍まで)
 //   /proc/sys/vm/dirty_expire_centisecs      書きはじめてからこれをすぎた FUSE の写しのページを書く (vm::DIRTY_EXPIRE)
 //   /proc/sys/vm/dirty_writeback_centisecs   その書き出しの間 (0 なら書かない。fuse の writeback)
@@ -28,6 +29,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::spinlock::SpinLock;
 
 // 値そのものは持ち主のところに (Linux の sysctl の表と同じく、ここは名前とその値の置き場を結ぶだけ)
+use crate::aslr::RANDOMIZE;
 use crate::exec::SUID_DUMPABLE;
 use crate::inotify::{INOTIFY_MAX_QUEUED, INOTIFY_MAX_WATCHES};
 use crate::kalloc::MIN_FREE_PAGES;
@@ -264,6 +266,8 @@ pub static TABLE: &[Entry] = &[
         }),
     },
     Entry { path: "kernel/sched_wakeup_preempt", get: || format!("{}", SCHED_WAKEUP_PREEMPT.load(Ordering::Relaxed)), set: Some(|s| Ok(SCHED_WAKEUP_PREEMPT.store(num(s, 0, 1)?, Ordering::Relaxed))) },
+    // 0 から 2 (2 より大きい数も Linux は受けて、2 と同じにする)
+    Entry { path: "kernel/randomize_va_space", get: || format!("{}", RANDOMIZE.load(Ordering::Relaxed)), set: Some(|s| Ok(RANDOMIZE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "kernel/random/entropy_avail", get: || format!("{}", crate::rand::entropy()), set: None },
     Entry { path: "kernel/random/poolsize", get: || "256".to_string(), set: None },
     Entry { path: "kernel/random/boot_id", get: boot_id, set: None },

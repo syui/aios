@@ -1,6 +1,6 @@
 // ELF を新しいアドレス空間に読み込み、Linux と同じ形 (argc, argv, envp, auxv) のスタックを作る。
-//   静的リンク (ET_EXEC) はそのまま、位置によらないもの (ET_DYN、PIE) は PIE_BASE に置く。
-//   PT_INTERP (動的リンク) があれば、そのインタプリタ (ld.so) も INTERP_BASE に置いて、そちらから始める
+//   静的リンク (ET_EXEC) はそのまま、位置によらないもの (ET_DYN、PIE) は aslr.rs の決めたところに置く。
+//   PT_INTERP (動的リンク) があれば、そのインタプリタ (ld.so) も置いて、そちらから始める
 //   (AT_BASE にその場所、AT_ENTRY にプログラムの入口を渡す。あとは ld.so が共有ライブラリを読む)
 use crate::arch::abi::PLATFORM;
 use crate::memlayout::PGSIZE;
@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 /// 2 root の権利で。Linux の fs.suid_dumpable: 既定 0。/proc/sys は sysctl.rs)
 pub static SUID_DUMPABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-pub const USER_STACK_TOP: usize = 0x40_0000_0000;
 /// スタックの領域 (RLIMIT_STACK と同じ 8 MiB。触れたところだけページを作る)
 const USER_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// 引数と環境の合計の上限 (Linux の既定と同じく、スタックの上限 8 MiB の 1/4)。
@@ -33,10 +32,6 @@ const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 const EIO: i64 = 5;
 const ET_EXEC: usize = 2;
 const ET_DYN: usize = 3;
-/// PIE を置くところ (brk はそのうしろから)
-const PIE_BASE: usize = 0x5555_0000;
-/// ld.so を置くところ (vDSO の下)
-const INTERP_BASE: usize = 0x3e_0000_0000;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
@@ -65,9 +60,6 @@ const AT_EXECFN: u64 = 31;
 const AT_SYSINFO_EHDR: u64 = 33;
 
 pub struct Image {
-    /// setuid / setgid のビットで変わる euid / egid
-    pub setuid: Option<u32>,
-    pub setgid: Option<u32>,
     /// exec のあとの euid / egid (setuid / setgid のビットを効かせたあと) と capability
     pub euid: u32,
     pub egid: u32,
@@ -76,6 +68,11 @@ pub struct Image {
     pub entry: usize,
     pub sp: usize,
     pub brk: usize,
+    /// vDSO の番地 (写していなければ 0) と、mmap で渡しはじめるところ
+    pub vdso: usize,
+    pub mmap: usize,
+    /// personality の PER_CLEAR_ON_SETID を消す (Linux の bprm->per_clear)
+    pub per_clear: bool,
     /// 動かしているプログラムの絶対パス (/proc/PID/exe。先頭 / なし)
     pub exe: String,
     /// 動かしているプログラム (ELF) の inode。書くために開くと ETXTBSY (proc::executing: ファイルのページは 1 枚なので、
@@ -311,85 +308,6 @@ fn exec_depth(
     let setgid = (m.mode & crate::cred::S_ISGID != 0 && m.mode & 0o010 != 0 && setid_ok).then_some(m.gid);
     let size = m.size as usize;
     let mut nondump = !crate::cred::current().may(&m, crate::cred::R, false);
-    let mut pt = PageTable::new().ok_or(-ENOMEM)?;
-    let main = load_elf(&mut pt, &file, &ino, size, PIE_BASE, &exe, Some(&head[..n]))?;
-    let brk = main.end;
-    let mut held = alloc::vec![file];
-    // 動的リンク: インタプリタ (ld.so) も読み、そちらから始める
-    let (entry, interp_base) = match &main.interp {
-        Some(ip) => {
-            let (ipath, iino) = open_interp(&cwd, ip)?;
-            open_exec(&ipath)?;
-            let ifile = exec_open(&ipath, &iino)?;
-            bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &ipath, iino.meta().uid);
-            let im = iino.meta();
-            nondump |= !crate::cred::current().may(&im, crate::cred::R, false);
-            let isize = im.size as usize;
-            let i = load_elf(&mut pt, &ifile, &iino, isize, INTERP_BASE, &ipath, None)?;
-            crate::vfs::file_accessed(&iino, &ipath, 0);
-            if i.interp.is_some() {
-                return Err(-ENOEXEC);
-            }
-            read_prop(&ifile, &iino, &ipath, i.prop)?;
-            held.push(ifile);
-            (i.entry, INTERP_BASE)
-        }
-        None => {
-            read_prop(&held[0], &ino, &exe, main.prop)?;
-            (main.entry, 0)
-        }
-    };
-    let (phdr_va, phentsize, phnum) = (main.phdr_va, main.phentsize, main.phnum);
-
-    // 引数と環境の文字列、ポインタの並び (argc, argv, envp, auxv) の分を足す
-    let strs: usize = argv.iter().chain(envp.iter()).map(|s| s.len() + 1).sum::<usize>() + execfn.len() + 1 + 16 + PLATFORM.len() + 1;
-    let ptrs_size = (argv.len() + envp.len() + 3 + 2 * 32) * 8;
-    if strs > ARG_MAX {
-        return Err(-E2BIG);
-    }
-    let args_area = pg_up(strs + ptrs_size + 64);
-    // vDSO を切っていれば (aios.off=vdso) 写さず、auxv にも書かない (libc はシステムコールで clock_gettime する)
-    let vdso = !crate::parts::off(crate::parts::Part::Vdso);
-    if vdso {
-        crate::vdsoelf::map(&mut pt).ok_or(-ENOMEM)?;
-    }
-    pt.map(USER_STACK_TOP - USER_STACK_SIZE - args_area, USER_STACK_TOP, PROT_RW, false, Backing::Anon).ok_or(-ENOMEM)?;
-
-    // 文字列は Linux と同じ並び: 天辺の 8 バイトは 0 のまま空け、その下に argv[0] argv[1] ... envp ... execfn を
-    // 低いほうから続けて置く (setproctitle などは argv と envp の文字列が続いて並ぶものとして、その終わりを数える)。
-    // その下に AT_RANDOM の 16 バイト、さらに下に (argc, argv, envp, auxv) の並び。
-    // 全部をカーネルの中で組んでから、1 回で写す (8 バイトずつ写すと、そのたびにページ表を引くので)
-    let total: usize = argv.iter().chain(envp.iter()).map(|s| s.len() + 1).sum::<usize>() + execfn.len() + 1;
-    if total + 8 > ARG_MAX {
-        return Err(-E2BIG);
-    }
-    let base = USER_STACK_TOP - 8 - total;
-    let (argc, envc) = (argv.len(), envp.len());
-    let random = base - 16;
-    // auxv の数 (下の並びの型もこれで、ずれないように。前は AT_HWCAP2 を足して 18 になったのにここが 17 のままで、
-    // おしまいの AT_NULL が AT_RANDOM の 16 バイトに重なり、そのほとんどを 0 にしていた: glibc のスタックの番人も)
-    const NAUXV: usize = 22;
-    let words = 1 + argc + 1 + envc + 1 + NAUXV * 2;
-    let sp = (random - words * 8) & !15;
-    if sp < USER_STACK_TOP - ARG_MAX {
-        return Err(-E2BIG);
-    }
-    // img[i] は va = sp + i
-    let mut img = crate::heap::try_vec(USER_STACK_TOP - sp, true)?;
-    let mut at = base;
-    let mut ptrs = Vec::with_capacity(argc + envc + 1);
-    for s in argv.iter().chain(envp.iter()).chain(core::iter::once(&execfn.as_bytes().to_vec())).chain(core::iter::once(&PLATFORM.to_vec())) {
-        ptrs.push(at);
-        img[at - sp..at - sp + s.len()].copy_from_slice(s);
-        at += s.len() + 1;
-    }
-    let execfn = ptrs[argc + envc];
-    let platform = ptrs[argc + envc + 1];
-    let env_start = base + argv.iter().map(|s| s.len() + 1).sum::<usize>();
-    let args = (base, env_start, env_start + envp.iter().map(|s| s.len() + 1).sum::<usize>());
-    crate::rand::fill(&mut img[random - sp..random - sp + 16]);
-
-    let hw = crate::arch::cpufeat::hwcaps();
     // exec のあとの id (proc::finish_exec と同じ: setuid / setgid は no_new_privs でないとき)。
     // 見せるのはその人のユーザーの namespace の番号 (Linux の from_kuid_munged)
     let c = crate::cred::current();
@@ -412,9 +330,92 @@ fn exec_depth(
     };
     let caps = crate::cred::exec_caps(c, euid, egid, fcaps, c.no_new_privs || traced)?;
     let (euid, egid) = if caps.downgrade && (c.no_new_privs || !c.capable(crate::cred::CAP_SETUID)) { (c.uid, c.gid) } else { (euid, egid) };
+    // 権利の上がる exec は、personality の、守りを弱める印を受けつがない (Linux の bprm->per_clear: setuid / setgid のビットと、
+    // ファイルの capability などで permitted がふえるとき)。番地の配りかたも、そのあとの印で
+    let per_clear = ((setuid.is_some() || setgid.is_some()) && !keep) || caps.gained;
+    let lay = crate::aslr::layout(crate::proc::try_current().map_or(0, |p| p.exec_personality(per_clear)));
+    let mut pt = PageTable::new().ok_or(-ENOMEM)?;
+    let main = load_elf(&mut pt, &file, &ino, size, lay.pie, &exe, Some(&head[..n]))?;
+    let brk = main.end + lay.brk_gap;
+    let mut held = alloc::vec![file];
+    // 動的リンク: インタプリタ (ld.so) も読み、そちらから始める
+    let (entry, interp_base) = match &main.interp {
+        Some(ip) => {
+            let (ipath, iino) = open_interp(&cwd, ip)?;
+            open_exec(&ipath)?;
+            let ifile = exec_open(&ipath, &iino)?;
+            bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &ipath, iino.meta().uid);
+            let im = iino.meta();
+            nondump |= !crate::cred::current().may(&im, crate::cred::R, false);
+            let isize = im.size as usize;
+            let i = load_elf(&mut pt, &ifile, &iino, isize, lay.interp, &ipath, None)?;
+            crate::vfs::file_accessed(&iino, &ipath, 0);
+            if i.interp.is_some() {
+                return Err(-ENOEXEC);
+            }
+            read_prop(&ifile, &iino, &ipath, i.prop)?;
+            held.push(ifile);
+            (i.entry, lay.interp)
+        }
+        None => {
+            read_prop(&held[0], &ino, &exe, main.prop)?;
+            (main.entry, 0)
+        }
+    };
+    let (phdr_va, phentsize, phnum) = (main.phdr_va, main.phentsize, main.phnum);
+
+    // 引数と環境の文字列、ポインタの並び (argc, argv, envp, auxv) の分を足す
+    let strs: usize = argv.iter().chain(envp.iter()).map(|s| s.len() + 1).sum::<usize>() + execfn.len() + 1 + 16 + PLATFORM.len() + 1;
+    let ptrs_size = (argv.len() + envp.len() + 3 + 2 * 32) * 8;
+    if strs > ARG_MAX {
+        return Err(-E2BIG);
+    }
+    let args_area = pg_up(strs + ptrs_size + 64 + lay.sp_gap);
+    // vDSO を切っていれば (aios.off=vdso) 写さず、auxv にも書かない (libc はシステムコールで clock_gettime する)
+    let vdso = if !crate::parts::off(crate::parts::Part::Vdso) && crate::vdsoelf::ready() { lay.vdso } else { 0 };
+    if vdso != 0 {
+        crate::vdsoelf::map(&mut pt, vdso).ok_or(-ENOMEM)?;
+    }
+    pt.map(lay.stack_top - USER_STACK_SIZE - args_area, lay.stack_top, PROT_RW, false, Backing::Anon).ok_or(-ENOMEM)?;
+
+    // 文字列は Linux と同じ並び: 天辺の 8 バイトは 0 のまま空け、その下に argv[0] argv[1] ... envp ... execfn を
+    // 低いほうから続けて置く (setproctitle などは argv と envp の文字列が続いて並ぶものとして、その終わりを数える)。
+    // その下に AT_RANDOM の 16 バイト、さらに下に (argc, argv, envp, auxv) の並び。
+    // 全部をカーネルの中で組んでから、1 回で写す (8 バイトずつ写すと、そのたびにページ表を引くので)
+    let total: usize = argv.iter().chain(envp.iter()).map(|s| s.len() + 1).sum::<usize>() + execfn.len() + 1;
+    if total + 8 > ARG_MAX {
+        return Err(-E2BIG);
+    }
+    let base = lay.stack_top - 8 - total;
+    let (argc, envc) = (argv.len(), envp.len());
+    let random = base - lay.sp_gap - 16;
+    // auxv の数 (下の並びの型もこれで、ずれないように。前は AT_HWCAP2 を足して 18 になったのにここが 17 のままで、
+    // おしまいの AT_NULL が AT_RANDOM の 16 バイトに重なり、そのほとんどを 0 にしていた: glibc のスタックの番人も)
+    const NAUXV: usize = 22;
+    let words = 1 + argc + 1 + envc + 1 + NAUXV * 2;
+    let sp = (random - words * 8) & !15;
+    if sp < lay.stack_top - ARG_MAX {
+        return Err(-E2BIG);
+    }
+    // img[i] は va = sp + i
+    let mut img = crate::heap::try_vec(lay.stack_top - sp, true)?;
+    let mut at = base;
+    let mut ptrs = Vec::with_capacity(argc + envc + 1);
+    for s in argv.iter().chain(envp.iter()).chain(core::iter::once(&execfn.as_bytes().to_vec())).chain(core::iter::once(&PLATFORM.to_vec())) {
+        ptrs.push(at);
+        img[at - sp..at - sp + s.len()].copy_from_slice(s);
+        at += s.len() + 1;
+    }
+    let execfn = ptrs[argc + envc];
+    let platform = ptrs[argc + envc + 1];
+    let env_start = base + argv.iter().map(|s| s.len() + 1).sum::<usize>();
+    let args = (base, env_start, env_start + envp.iter().map(|s| s.len() + 1).sum::<usize>());
+    crate::rand::fill(&mut img[random - sp..random - sp + 16]);
+
+    let hw = crate::arch::cpufeat::hwcaps();
     // Linux の create_elf_tables と同じ順 (arm64 の ARCH_DLINFO が先: AT_SYSINFO_EHDR と AT_MINSIGSTKSZ)
     let auxv: [(u64, u64); NAUXV] = [
-        if vdso { (AT_SYSINFO_EHDR, crate::vdso::VDSO_VA as u64) } else { (AT_IGNORE, 0) },
+        if vdso != 0 { (AT_SYSINFO_EHDR, vdso as u64) } else { (AT_IGNORE, 0) },
         (AT_MINSIGSTKSZ, crate::arch::sigframe::MINSIGSTKSZ as u64),
         (AT_HWCAP, hw.0),
         (AT_PAGESZ, PGSIZE as u64),
@@ -457,9 +458,10 @@ fn exec_depth(
         put(k);
         put(v);
     }
-    pt.copy_out(sp, &img).ok_or(-ENOMEM)?;
+    // あけたところ (sp_gap) は書かない (0 のまま。ページにふれない)
+    pt.copy_out(sp, &img[..random + 16 - sp]).and_then(|_| pt.copy_out(base, &img[base - sp..])).ok_or(-ENOMEM)?;
 
-    Ok(Image { setuid, setgid, euid, egid, caps, pagetable: pt, entry, sp, brk, exe, exe_id: ino.id(), args, bprm, nondump, auxv: saved, held, scripts })
+    Ok(Image { euid, egid, caps, pagetable: pt, entry, sp, brk, vdso, mmap: lay.mmap, per_clear, exe, exe_id: ino.id(), args, bprm, nondump, auxv: saved, held, scripts })
 }
 
 
@@ -515,10 +517,12 @@ fn load_elf(
     let mut phdrs = alloc::vec![0u8; phentsize * phnum];
     kread(f, ino, path, phoff, &mut phdrs)?;
     let ph = |i: usize| &phdrs[i * phentsize..(i + 1) * phentsize];
-    // ずらす量: ET_DYN なら、いちばん低い PT_LOAD を base に
+    // ずらす量: ET_DYN なら、いちばん低い PT_LOAD を base に。セグメントのそろえ (p_align) はくずさない (Linux の
+    // maximum_alignment: ページより大きくそろえたものを持つプログラムがある)
     let bias = if etype == ET_DYN {
+        let align = (0..phnum).filter(|&i| u32_at(ph(i), 0) == PT_LOAD).map(|i| u64_at(ph(i), 48)).filter(|a| a.is_power_of_two()).max().unwrap_or(1).clamp(PGSIZE, 1 << 30);
         let low = (0..phnum).filter(|&i| u32_at(ph(i), 0) == PT_LOAD).map(|i| pg_down(u64_at(ph(i), 16))).min().ok_or(-ENOEXEC)?;
-        base.checked_sub(low).ok_or(-ENOEXEC)?
+        base.checked_sub(low).ok_or(-ENOEXEC)? & !(align - 1)
     } else {
         0
     };
@@ -564,7 +568,7 @@ fn load_elf(
         let va = u64_at(ph, 16).checked_add(bias).ok_or(-ENOEXEC)?;
         let filesz = u64_at(ph, 32);
         let memsz = u64_at(ph, 40);
-        if filesz > memsz || off + filesz > size || va.checked_add(memsz).is_none_or(|e| e > USER_STACK_TOP) {
+        if filesz > memsz || off + filesz > size || va.checked_add(memsz).is_none_or(|e| e > crate::aslr::STACK_TOP) {
             return Err(-ENOEXEC);
         }
         let prot = PROT_READ | if flags & PF_W != 0 { PROT_WRITE } else { 0 } | if flags & PF_X != 0 { PROT_EXEC } else { 0 };
