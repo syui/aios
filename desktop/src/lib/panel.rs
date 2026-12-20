@@ -238,16 +238,32 @@ impl Panel {
     /// 描きはじめる: 角の丸い地だけにする
     pub fn clear(&mut self) {
         let (w, h) = (self.image.w, self.image.h);
+        self.plates(&[Rect { x: 0, y: 0, w, h }]);
+    }
+
+    /// 描きはじめる: 角の丸い地を、rs のそれぞれに (あいだは透明)
+    pub fn plates(&mut self, rs: &[Rect]) {
         self.image.px.fill(0);
-        self.image.round(Rect { x: 0, y: 0, w, h }, RADIUS, LINE, 255);
+        for &r in rs {
+            self.plate(r);
+        }
+    }
+
+    fn plate(&mut self, r: Rect) {
+        let (iw, ih) = (self.image.w, self.image.h);
+        if r.w < 3 || r.h < 3 || r.x < 0 || r.y < 0 || r.x + r.w > iw || r.y + r.h > ih {
+            return;
+        }
+        self.image.round(r, RADIUS, LINE, 255);
         // 中は、ふちをくりぬいてから、少し透ける地を
-        let mut inner = Image { w: w - 2, h: h - 2, px: vec![0; ((w - 2) * (h - 2)) as usize] };
-        inner.round(Rect { x: 0, y: 0, w: w - 2, h: h - 2 }, RADIUS - 1, BACK, 255);
-        for y in 0..h - 2 {
-            for x in 0..w - 2 {
-                let s = inner.px[(y * (w - 2) + x) as usize];
+        let (w, h) = (r.w - 2, r.h - 2);
+        let mut inner = Image { w, h, px: vec![0; (w * h) as usize] };
+        inner.round(Rect { x: 0, y: 0, w, h }, RADIUS - 1, BACK, 255);
+        for y in 0..h {
+            for x in 0..w {
+                let s = inner.px[(y * w + x) as usize];
                 let a = s >> 24;
-                let d = &mut self.image.px[((y + 1) * w + x + 1) as usize];
+                let d = &mut self.image.px[((r.y + 1 + y) * iw + r.x + 1 + x) as usize];
                 let ch = |sh: u32| ((s >> sh & 255) * SOLID / 255 + (*d >> sh & 255) * (255 - a) / 255).min(255) << sh;
                 *d = ch(24) | ch(16) | ch(8) | ch(0);
             }
@@ -377,6 +393,13 @@ impl Panel {
         {
             b.busy = false;
         }
+    }
+}
+
+impl Drop for Panel {
+    /// 窓を閉じる (つながりは Conn が切る。共有メモリはここで返す)
+    fn drop(&mut self) {
+        self.unmap();
     }
 }
 

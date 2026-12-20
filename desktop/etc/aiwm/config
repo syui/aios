@@ -121,7 +121,7 @@ bindsym $mod+Shift+b exec aibox toggle
 # バー: 左に ai のアイコン (押すと、このコンピュータについて) と作業中のプログラムの名前、右にアイコンと時計
 #   (status_command があれば、その最後の行)、右の端にワークスペースの番号 (押すとそこへ)
 #   item はアイコン。押すと、その下に小さな画面が出る (外を押すか Esc で消える)。書かなければ aifile (ファイル)、
-#   aiclip (クリップボードの履歴)、aikey (キーの入れかえ)、aivideo (録画と配信)、aibox (部屋)、aibt (Bluetooth)、aivol (音量)、aime (日本語入力) で、
+#   aiclip (クリップボードの履歴)、aikey (キーの入れかえ)、aivideo (録画と配信)、aibox (部屋)、aibt (Bluetooth)、aivol (音量)、aime (日本語入力)、ainotify (知らせ) で、
 #   入っているものだけが出る。1 つでも書けば、書いたものだけ。item none で出さない。ほかのプログラムでもよい:
 #   「名前 bar」が標準出力に 1 行書くたびにその字をアイコンにし (「#ff5f57 字」なら、その色で)、押すと「名前 panel」を動かす (窓の app_id は名前)
 bar {
@@ -134,6 +134,7 @@ bar {
     # item aibt
     # item aivol
     # item aime
+    # item ainotify
     # status_command while date +'%Y-%m-%d %H:%M:%S'; do sleep 1; done
 }
 

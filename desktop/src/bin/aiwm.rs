@@ -95,7 +95,7 @@ const AI: &str = "\u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 8] = ["aifile", "aiclip", "aikey", "aivideo", "aibox", "aibt", "aivol", "aime"];
+const ITEMS: [&str; 9] = ["aifile", "aiclip", "aikey", "aivideo", "aibox", "aibt", "aivol", "aime", "ainotify"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;
@@ -1050,6 +1050,8 @@ struct Wm {
     /// バーの右のアイコンと、出ているパネル、パネルを待っているアイコン (何番目か、どのモニターか、押した時刻)
     items: Vec<Item>,
     panel: Option<Panel>,
+    /// バーのアイコンのプログラムの知らせの窓 (app_id が「名前.card」): 右上に、上から
+    cards: Vec<Win>,
     opening: Option<(usize, usize, u32)>,
     /// 閉じるようにいったパネルの窓 (終わるまで)
     closing: Vec<Win>,
@@ -1172,6 +1174,7 @@ fn main() {
         clock: String::new(),
         items: vec![],
         panel: None,
+        cards: vec![],
         opening: None,
         closing: vec![],
         im: None,
@@ -1483,7 +1486,7 @@ impl Wm {
                 None => break,
             }
         }
-        if self.walls.contains(&w) {
+        if self.walls.contains(&w) || self.cards.contains(&w) {
             return 0;
         }
         if let Some(p) = self.panel.filter(|p| p.win == w) {
@@ -1494,7 +1497,7 @@ impl Wm {
 
     /// 窓に、どのモニターにいるかを知らせる (wl_surface.enter と leave)
     fn tell_outputs(&mut self) {
-        let wins = self.spaces.values().flat_map(|s| s.wins.iter().chain(&s.floats)).chain(&self.walls).chain(self.panel.iter().map(|p| &p.win));
+        let wins = self.spaces.values().flat_map(|s| s.wins.iter().chain(&s.floats)).chain(&self.walls).chain(self.panel.iter().map(|p| &p.win)).chain(&self.cards);
         let news: Vec<(Win, usize)> = wins.map(|w| (*w, self.out_of(w.client, w.surface))).collect();
         for (w, i) in news {
             let Some(c) = self.clients.get_mut(&w.client) else { continue };
@@ -1811,7 +1814,7 @@ impl Wm {
             self.popups.retain(|p| p.client != id);
             self.mark_all();
         }
-        let gone: Vec<Win> = self.spaces.values().flat_map(|s| s.wins.iter().chain(s.floats.iter())).chain(&self.walls).chain(self.panel.iter().map(|p| &p.win)).copied().filter(|w| w.client == id).collect();
+        let gone: Vec<Win> = self.spaces.values().flat_map(|s| s.wins.iter().chain(s.floats.iter())).chain(&self.walls).chain(self.panel.iter().map(|p| &p.win)).chain(&self.cards).copied().filter(|w| w.client == id).collect();
         for w in gone {
             self.unmap(w);
         }
@@ -3206,7 +3209,7 @@ impl Wm {
                         o.mark(r);
                     }
                 }
-            } else if self.is_float(w) || self.is_panel(w) {
+            } else if self.is_float(w) || self.is_panel(w) || self.cards.contains(&w) {
                 // 浮いた窓は大きさが変わるかもしれない (前の大きさのところも描きなおす)
                 self.mark_all();
             } else {
@@ -3217,11 +3220,17 @@ impl Wm {
 
     /// まだどこにも入れていない窓 (閉じてもらっているパネルは、もう入れない)
     fn is_unplaced(&self, w: Win) -> bool {
-        self.ws_of(w).is_none() && !self.walls.contains(&w) && !self.is_panel(w) && !self.closing.contains(&w)
+        self.ws_of(w).is_none() && !self.walls.contains(&w) && !self.is_panel(w) && !self.cards.contains(&w) && !self.closing.contains(&w)
     }
 
     /// 新しい窓を、壁紙の層か、浮いた窓か、今のワークスペースの並びに入れる
     fn place_new(&mut self, w: Win) {
+        if self.wants_card(w) {
+            // 知らせ: 右上に置くだけ。キーボードも、出ているパネルも、そのまま
+            self.cards.push(w);
+            self.relayout();
+            return;
+        }
         if let Some(item) = self.item_of(w) {
             // バーのアイコンのパネル: 前のものがあれば閉じて、キーボードもそちらへ
             self.close_panel();
@@ -3286,6 +3295,29 @@ impl Wm {
 
     fn is_panel(&self, w: Win) -> bool {
         self.panel.is_some_and(|p| p.win == w)
+    }
+
+    /// バーのアイコンのプログラムの知らせの窓か (app_id が「名前.card」)
+    fn wants_card(&self, w: Win) -> bool {
+        let Some(s) = self.clients.get(&w.client).and_then(|c| c.surfaces.get(&w.surface)) else { return false };
+        s.parent_top.is_none() && s.app_id.strip_suffix(".card").is_some_and(|n| self.items.iter().any(|i| i.name == n))
+    }
+
+    /// 知らせの窓の場所: 1 つ目のモニターの右上 (バーが上なら、その下)。いくつもあれば、下へ並べる
+    fn card_rect(&self, w: Win) -> Option<Rect> {
+        let o = self.outs.first()?.rect;
+        let mut y = match self.bar_rect(0) {
+            Some(b) if b.y == o.y && !self.full(0) => b.y + b.h + PANEL_GAP,
+            _ => o.y + PANEL_GAP,
+        };
+        for &c in &self.cards {
+            let (cw, ch) = self.float_size(c);
+            if c == w {
+                return Some(Rect { x: o.x + o.w - cw - PANEL_GAP, y, w: cw, h: ch });
+            }
+            y += ch + PANEL_GAP;
+        }
+        None
     }
 
     /// パネルの場所: アイコンの真下 (バーが下なら真上) で、画面の中
@@ -3620,6 +3652,11 @@ impl Wm {
             self.drop_panel();
             return;
         }
+        if let Some(i) = self.cards.iter().position(|c| *c == w) {
+            self.cards.remove(i);
+            self.mark_all();
+            return;
+        }
         let Some(n) = self.ws_of(w) else { return };
         self.float_at.remove(&(w.client, w.surface));
         self.float_to.remove(&(w.client, w.surface));
@@ -3688,6 +3725,9 @@ impl Wm {
         if let Some(p) = self.panel.filter(|p| p.win == w) {
             return self.panel_rect(p);
         }
+        if self.cards.contains(&w) {
+            return self.card_rect(w);
+        }
         // 壁紙の中にいるあいだは、そのモニターにはほかの窓は出さない
         let (i, ws) = self.seen(w).filter(|(i, _)| *i != 0 || !self.inside)?;
         if ws.floats.contains(&w) {
@@ -3745,6 +3785,9 @@ impl Wm {
         if let Some(p) = self.panel {
             todo.push((p.win, Rect { x: 0, y: 0, w: 0, h: 0 }, self.focus == Some(p.win), false, Layout::SplitH));
         }
+        for &w in &self.cards {
+            todo.push((w, Rect { x: 0, y: 0, w: 0, h: 0 }, false, false, Layout::SplitH));
+        }
         // 浮いた窓: 大きさは窓にまかせる (0x0)。ただし窓を並べるところより大きければ、そこまでにしてもらう
         for ws in self.spaces.values() {
             let a = inner(self.area(ws.out));
@@ -3776,7 +3819,7 @@ impl Wm {
             s.sent = Some(key);
             let (Some(top), Some(xdg)) = (s.toplevel, s.xdg) else { continue };
             // 状態: fullscreen (2)、activated (4)、tiled left/right/top/bottom (5..8)
-            let floating = self.panel.is_some_and(|p| p.win == w) || self.spaces.values().any(|ws| ws.floats.contains(&w));
+            let floating = self.panel.is_some_and(|p| p.win == w) || self.cards.contains(&w) || self.spaces.values().any(|ws| ws.floats.contains(&w));
             let mut sts: Vec<u32> = if full {
                 vec![2]
             } else if floating {
@@ -4625,7 +4668,8 @@ impl Wm {
                 }
             }
         };
-        for w in self.walls.iter().copied().chain(self.wins_on(i)).chain(self.panel.map(|p| p.win)) {
+        let cards = if i == 0 { self.cards.clone() } else { vec![] };
+        for w in self.walls.iter().copied().chain(self.wins_on(i)).chain(cards).chain(self.panel.map(|p| p.win)) {
             let Some(r) = self.rect_of(w) else { continue };
             let ((gx, gy), (gw, gh)) = (self.geom_off(w), self.float_size(w));
             tree(w, (r.x - gx, r.y - gy), screen.and(Rect { x: r.x, y: r.y, w: r.w.min(gw), h: r.h.min(gh) }));
@@ -4696,6 +4740,14 @@ impl Wm {
         }
         if !self.full(i) {
             self.draw_bar(i, y0, y1);
+        }
+        // 知らせ (1 つ目のモニターだけ。壁紙の中にいるときも、全画面の窓の上にも。枠は窓が自分で描く)
+        for w in if i == 0 { self.cards.clone() } else { vec![] } {
+            let (Some(r), Some(c)) = (self.rect_of(w), self.clients.get(&w.client)) else { continue };
+            let (gx, gy) = self.geom_off(w);
+            let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+            let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
+            draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, hole(w.client), 0);
         }
         // バーのアイコンのパネル (枠は窓が自分で描く)
         if let Some((w, r)) = self.panel.and_then(|p| Some((p.win, self.rect_of(p.win)?)))

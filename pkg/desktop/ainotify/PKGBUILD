@@ -1,0 +1,27 @@
+# ainotify: デスクトップの知らせ。aiwm のバーのベルと、画面の右上に出るカード。人のプログラムも AI も、ainotify send で知らせる。
+#   録画中と配信中 (aivideo) は、配信に出すと言ったものだけをカードに出す
+pkgname=ainotify
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Notifications for aios: a bell on the aiwm bar and cards at the top right'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base' 'aifont')
+optdepends=('aiwm: バーのベルと、カードを出すところ')
+makedepends=('rustup')
+
+pkgver() {
+  cd "$startdir/../../.."
+  printf '0.0.1.r%s.g%s' "$(git rev-list --count HEAD -- desktop)" "$(git log -1 --format=%h -- desktop)"
+}
+
+build() {
+  cd "$startdir/../../../desktop"
+  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-linux-musl --bin ainotify
+}
+
+package() {
+  install -Dm755 "$srcdir/target/$CARCH-unknown-linux-musl/release/ainotify" "$pkgdir/usr/bin/ainotify"
+}

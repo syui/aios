@@ -29,6 +29,10 @@ path = "src/bin/aivideo.rs"
 name = "aivoice"
 path = "src/bin/aivoice.rs"
 
+[[bin]]
+name = "ainotify"
+path = "src/bin/ainotify.rs"
+
 [dependencies]
 libc = "0.2"
 # フォント (aifont) を点にする (使う字だけそのときに読む)。Rust だけのもの

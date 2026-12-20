@@ -818,15 +818,47 @@ bindsym $mod+t exec aiterm --opacity 1          # 同じキーは、あとに書
 ### バーのアイコンと、押すと出る窓 (item)
 
 Mac のメニューバーのように、時計の左にアイコンが並び、押すとその下に小さな窓が出る。もう一度押すか、外を押すか、Esc で消える。
-`bar { }` に何も書かなければ `aifile` (ファイル。押すと、ふつうの窓が開く。Mod+o でも)、`aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aivideo` (録画と配信)、`aibox` (部屋: 新しい端末の開くところ。doc/tools.md)、`aibt` (Bluetooth)、`aivol` (音量)、`aime` (日本語入力。doc/tools.md) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
-aiwm が決めているのは次の 3 つだけなので、ほかのプログラムも `item 名前` で足せる:
+`bar { }` に何も書かなければ `aifile` (ファイル。押すと、ふつうの窓が開く。Mod+o でも)、`aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aivideo` (録画と配信)、`aibox` (部屋: 新しい端末の開くところ。doc/tools.md)、`aibt` (Bluetooth)、`aivol` (音量)、`aime` (日本語入力。doc/tools.md)、`ainotify` (知らせ) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
+aiwm が決めているのは次の 4 つだけなので、ほかのプログラムも `item 名前` で足せる:
 
 - `名前 bar` を動かしておき、標準出力に 1 行書くたびに、その 1 字目 (aifont にある Nerd Fonts の字) をアイコンにする (「#5fd7ff 字」なら、その色で)。終わったら 5 秒後に動かしなおす
 - アイコンを押すと `名前 panel` を動かし、app_id が `名前` の窓を、アイコンの下に、枠なしで、いちばん上に置く。キーボードもその窓へ
 - 消すときは xdg_toplevel.close を送り、終わるのを待たずに消す。押したのは下の窓に届かない
+- app_id が `名前.card` の窓は知らせ: 1 つ目のモニターの右上 (バーが上なら、その下) に、いちばん上に置く。キーもポインタも渡さない
+  (押したものは下の窓に届く)。壁紙の中にいるときも、全画面の窓の上にも出る。aiwm の絵なので、録画にも入る
 
 窓の絵は desktop/src/lib/panel.rs (角の丸い、少し透ける四角と、字とスイッチ)。音量のキー (`XF86AudioRaiseVolume` など) は、
 壁紙の窓の中に入っているときも aiwm が使う。たしかめ: `test/aiwm-items.py --kernel .`
+
+### 知らせ (ainotify)
+
+`ap -S ainotify`。バーにベルが出て、知らせが来ると、画面の右上にカードが出る (desktop/src/bin/ainotify.rs)。知らせるのは人の
+プログラムでも AI でもよい。配信のときの、見ている人のコメントを出すのにも使う。
+
+```sh
+ainotify send --by syui こんにちは           # 知らせる (8 秒でカードから消える。一覧には残る)
+ainotify send --keep --id comment --by syui …  # 消えない。同じ ID は、カードの同じ場所に上書き
+ainotify send --live …                        # 録画中・配信中にも出してよいもの
+ainotify clear [ID]                           # カードから消す
+ainotify list / listen / quiet on|off         # 一覧、来たものを JSON の行で、今は出さない
+ainotify follow syui.ai ai.syui.ue.chat       # その人の新しい記録を出しつづける (配信のコメント)
+```
+
+- カードは 3 つまでで、新しいものが上。字は 4 行まで (あとは …)。ベルは、まだ見ていない知らせがあると金色に、出さないときは灰色の
+  消したベルに。押すと一覧 (さいごの 8 つ) と「今は出さない」のスイッチと「カードを消す」
+- 録画中と配信中 (`$XDG_RUNTIME_DIR/aivideo.state`) は、`--live` のついた知らせだけをカードに出す。ほかのものは一覧にだけ入る
+  (見せるつもりのないものが映らないように)。始まったときに出ていたものも隠す
+- 受け口は `ainotify bar` (aiwm が動かす)。`$XDG_RUNTIME_DIR/ainotify/door` は自分だけのもの (0600)。砂場 (aibox) の中のものは、
+  `aibox -w $XDG_RUNTIME_DIR` で見せたときだけ届き、できるのは send だけ (一覧も、出ているものも読めない)
+- 設定は `~/.config/ai.syui.os/notify/config`: `quiet` (on / off)、`show` (カードに出しておく秒、8)
+- `follow HANDLE[,HANDLE...] [COLLECTION] [--every 秒]` は atproto のアカウントの公開の記録を見張る (既定は `app.bsky.feed.post` を
+  3 秒おき)。handle → DID は public.api.bsky.app の resolveHandle、DID → PDS は plc.directory (did:web はそのホスト)、記録は PDS の
+  listRecords で、どれも鍵は要らない (取るのは aios の `fetch`)。はじめにあるものは出さず、増えたものだけを古い順に。字は記録の text、
+  textContent、title、description のはじめのもので、160 字まで。人ごとにカード 1 枚 (ID `follow:HANDLE`) で、新しいものはその場所に
+  上書きし、消えない。もう公開されているものなので、配信中も出す (`--live`)。ゲームの `/atproto live notify` と同じ決まり
+- 知らせは覚えておくだけで、ファイルには書かない (さいごの 100 個。aiwm を起こしなおすと消える)
+- たしかめ: `sh test/ainotify.sh` (aios の中で。画面なし) と `test/aiwm-notify.py --kernel .` (カードの場所、押したものが
+  下の窓に届くか、録る口の絵、録画中のふるまい、ベルの窓)
 
 ### クリップボード (aiclip) と、キーの入れかえ (aikey)
 
