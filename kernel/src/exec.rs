@@ -355,7 +355,9 @@ fn exec_depth(
             }
             read_prop(&ifile, &iino, &ipath, i.prop)?;
             held.push(ifile);
-            (i.entry, lay.interp)
+            // AT_BASE は、置いたところ。ずらす量はセグメントのそろえで lay.interp より下がることがあり、ld.so はこれで自分を
+            // 再配置する (musl の _dlstart_c。aarch64 の libc.so は 64 KiB でそろえる)
+            (i.entry, i.bias)
         }
         None => {
             read_prop(&held[0], &ino, &exe, main.prop)?;
@@ -469,6 +471,8 @@ fn exec_depth(
 /// 読み込んだ ELF: 入口、プログラムヘッダの場所、終わり (brk の始まり)、PT_INTERP のパス
 struct Loaded {
     entry: usize,
+    /// ずらした量 (ファイルの番地 0 が来るところ。ET_EXEC なら 0)。インタプリタのものが AT_BASE (Linux の interp_load_addr)
+    bias: usize,
     phdr_va: usize,
     phentsize: usize,
     phnum: usize,
@@ -612,5 +616,5 @@ fn load_elf(
     if let (Some(d), None, true, true, ET_DYN) = (dynamic, &interp, head.is_some(), whole, etype) {
         crate::reloc::attach(pt, ino, ver, &loads, d, bias);
     }
-    Ok(Loaded { entry: u64_at(elf, 24) + bias, phdr_va, phentsize, phnum, end, interp, prop })
+    Ok(Loaded { entry: u64_at(elf, 24) + bias, bias, phdr_va, phentsize, phnum, end, interp, prop })
 }

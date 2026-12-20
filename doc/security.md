@@ -276,6 +276,9 @@ exec ごとに、プログラムの番地を乱数でずらす (kernel/src/aslr.
 - 止める: /proc/sys/kernel/randomize_va_space (0 なし、1 brk のほか、2 みな。既定 2)、起動の引数 norandmaps、personality の
   ADDR_NO_RANDOMIZE (setarch -R、gdb)。権利の上がる exec では ADDR_NO_RANDOMIZE が消えるので、ふつうの人が root の
   プログラムの番地を決めることはできない
+- ずらす量は、セグメントのそろえ (いちばん大きい p_align。aarch64 の musl の libc.so は 64 KiB) に下げる。ld.so に渡す AT_BASE は、
+  その下げたあとの、ファイルの番地 0 が来るところ (Linux の interp_load_addr)。ld.so はこれで自分を再配置するので、下げる前の
+  番地を渡すと、動的リンクのプログラム (aarch64 の amixer など) が始まってすぐ落ちる (2026-12-21 に直した。`test/interpbase.c`)
 - 位置の決まったプログラム (ET_EXEC) そのものは動かない (Linux と同じ)。x86_64 のプログラムは static-PIE、aarch64 のものは
   まだ ET_EXEC (doc/todo.json の arm-pie)
 
