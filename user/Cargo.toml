@@ -126,4 +126,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 # aibox panel の字 (desktop/src/lib/glyph.rs)
 ab_glyph = "0.2"
+# aibox panel の絵文字 (desktop/src/lib/emoji.rs: Noto Color Emoji の PNG)
+owned_ttf_parser = "0.25"
+zune-core = "0.5"
+zune-png = "0.5"
 

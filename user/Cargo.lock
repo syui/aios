@@ -40,6 +40,7 @@ dependencies = [
  "ab_glyph",
  "flate2",
  "libc",
+ "owned_ttf_parser",
  "regex",
  "rustls",
  "ruzstd",
@@ -47,6 +48,8 @@ dependencies = [
  "sha2",
  "tar",
  "webpki-roots",
+ "zune-core",
+ "zune-png",
 ]
 
 [[package]]
@@ -540,3 +543,28 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zune-core"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
+
+[[package]]
+name = "zune-inflate"
+version = "0.2.55"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "486bacec05a987e052652dcf937e695b83e3920e19c02e01836b2d2dc561eac9"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
+name = "zune-png"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cc0598326592f6349f172a1c7a2acc04add286c12dc671dae1a01cab782ab8d"
+dependencies = [
+ "zune-core",
+ "zune-inflate",
+]

@@ -44,6 +44,8 @@ mod room;
 #[path = "../lib/roomui.rs"]
 mod roomui;
 // バーのアイコンと窓の部品 (aiwm のほかのアイコンと同じもの)
+#[path = "../../../desktop/src/lib/emoji.rs"]
+mod emoji;
 #[path = "../../../desktop/src/lib/glyph.rs"]
 mod glyph;
 #[path = "../../../desktop/src/lib/keys.rs"]
