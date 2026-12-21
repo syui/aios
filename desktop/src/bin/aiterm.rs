@@ -12,6 +12,8 @@
 //   --at: aiwm の画面のどこに、浮かせて出すか。left right top bottom center と、2 つを - でつないだもの (top-right)
 #[path = "../lib/door.rs"]
 mod door;
+#[path = "../lib/emoji.rs"]
+mod emoji;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]
@@ -59,6 +61,16 @@ struct Glyph {
     /// ベースラインから上の端まで
     top: i32,
     alpha: Vec<u8>,
+    /// 絵文字なら、1 画素ずつの色 (なければ字の色)
+    color: Vec<u32>,
+}
+
+impl Glyph {
+    /// (xx, yy) の色と濃さ
+    fn at(&self, xx: usize, yy: usize, fg: u32) -> (u32, u32) {
+        let i = yy * self.w + xx;
+        (self.color.get(i).copied().unwrap_or(fg), self.alpha[i] as u32)
+    }
 }
 
 struct Shm {
@@ -111,6 +123,8 @@ struct App {
     // 文字
     font: glyph::Font,
     glyphs: HashMap<(char, bool), Glyph>,
+    /// aifont にない絵文字を描くフォント (なければ □)
+    emoji: Option<emoji::Emoji>,
     cell_w: usize,
     cell_h: usize,
     ascent: i32,
@@ -254,6 +268,7 @@ fn main() {
         focused: false,
         font,
         glyphs: HashMap::new(),
+        emoji: emoji::Emoji::load(emoji::FONT).ok(),
         cell_w: cell_w.max(1),
         cell_h: cell_h.max(1),
         ascent,
@@ -1029,12 +1044,18 @@ impl App {
 
     fn glyph(&mut self, c: char, bold: bool) -> &Glyph {
         let (font, w, h, ascent) = (&self.font, self.cell_w, self.cell_h, self.ascent);
+        let emoji = self.emoji.as_ref();
         self.glyphs.entry((c, bold)).or_insert_with(|| {
             if let '\u{2800}'..='\u{28ff}' = c {
-                return Glyph { w, h, left: 0, top: ascent, alpha: braille(c as u32 as u8, w, h) };
+                return Glyph { w, h, left: 0, top: ascent, alpha: braille(c as u32 as u8, w, h), color: Vec::new() };
             }
             if let Some(alpha) = block(c, w, h) {
-                return Glyph { w, h, left: 0, top: ascent, alpha };
+                return Glyph { w, h, left: 0, top: ascent, alpha, color: Vec::new() };
+            }
+            if !font.has(c)
+                && let Some(g) = emoji.and_then(|e| emoji_glyph(e, c, w * term::char_width(c).max(1), h, ascent))
+            {
+                return g;
             }
             let (m, alpha) = font.rasterize(c, SIZE);
             let alpha = if bold {
@@ -1050,7 +1071,7 @@ impl App {
             } else {
                 alpha
             };
-            Glyph { w: m.width, h: m.height, left: m.xmin, top: m.height as i32 + m.ymin, alpha }
+            Glyph { w: m.width, h: m.height, left: m.xmin, top: m.height as i32 + m.ymin, alpha, color: Vec::new() }
         })
     }
 
@@ -1138,12 +1159,12 @@ impl App {
                             if x < 0 || x as usize >= w {
                                 continue;
                             }
-                            let a = g.alpha[yy * g.w + xx] as u32;
+                            let (rgb, a) = g.at(xx, yy, fg);
                             if a == 0 {
                                 continue;
                             }
                             let p = &mut px[y as usize * w + x as usize];
-                            *p = mix(fg, *p, a);
+                            *p = mix(rgb, *p, a);
                         }
                     }
                 }
@@ -1174,12 +1195,15 @@ impl App {
                         }
                         for xx in 0..g.w {
                             let x = gx + xx as i32;
-                            let a = g.alpha[yy * g.w + xx] as u32;
-                            if x < 0 || x as usize >= w || a == 0 {
+                            if x < 0 || x as usize >= w {
+                                continue;
+                            }
+                            let (rgb, a) = g.at(xx, yy, term::FG);
+                            if a == 0 {
                                 continue;
                             }
                             let p = &mut px[y as usize * w + x as usize];
-                            *p = mix(term::FG, *p, a);
+                            *p = mix(rgb, *p, a);
                         }
                     }
                     let y = y0 + ch - 2;
@@ -1250,6 +1274,25 @@ fn glass(rgb: u32, opacity: f32) -> u32 {
 }
 
 /// 透けない色 fg を、濃さ a で bg (ARGB の premultiplied) に重ねる
+/// 絵文字を、cw×ch のマス (2 マスの字なら 2 つぶん) に入る大きさで、まん中に
+fn emoji_glyph(e: &emoji::Emoji, c: char, cw: usize, ch: usize, ascent: i32) -> Option<Glyph> {
+    let (n, g) = e.cluster(&[c])?;
+    if n != 1 {
+        return None;
+    }
+    // 字の大きさで作ってみて、マスからはみ出すなら、そのぶん小さく
+    let first = e.image(g, SIZE)?;
+    let fit = (cw as f32 / first.m.width as f32).min(ch as f32 / first.m.height as f32).min(1.0);
+    let img = if fit < 1.0 { e.image(g, SIZE * fit)? } else { first };
+    let (w, h) = (img.m.width, img.m.height);
+    let alpha = img.px.iter().map(|p| p[3]).collect();
+    let color = img.px.iter().map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+    // 横はマスのまん中、縦はベースラインに置いて、下にはみ出すなら上げる
+    let left = (cw as i32 - w as i32) / 2;
+    let top = (h as i32 + img.m.ymin).min(ascent).max(h as i32 - (ch as i32 - ascent));
+    Some(Glyph { w, h, left, top, alpha, color })
+}
+
 fn mix(fg: u32, bg: u32, a: u32) -> u32 {
     let m = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
     let ch = |k: u32| m((fg | OPAQUE) >> k & 255, bg >> k & 255) << k;

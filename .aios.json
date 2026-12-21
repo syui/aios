@@ -211,6 +211,9 @@
         "zsh": "5.9.3",
         "zstd": "1.6.0"
       },
+      "desktop": {
+        "noto-fonts-emoji": "2.057"
+      },
       "uv": {
         "python": "3.15.1"
       }

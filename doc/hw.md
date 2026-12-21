@@ -747,6 +747,10 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
   窓がなければ aios)、右に item のアイコン、時計、ワークスペースの番号
 - ai のアイコンを押すと `aiwm panel` (desktop/src/lib/about.rs): カーネルの版、チップ、GPU、メモリ、ディスク、起動からの時間
 - 角は、窓を描く前にとっておいた四すみの絵とまぜて丸くする。plane に出す GPU の窓でも、あけた穴の不透明さが同じようにまざる
+- 絵文字は色つき (Mac と同じ)。aifont にない字と、うしろに VS16 (U+FE0F) のある字は、Noto Color Emoji (`noto-fonts-emoji`、
+  `/usr/share/fonts/noto/NotoColorEmoji.ttf`) の絵を、字の大きさに縮めて描く (desktop/src/lib/emoji.rs)。👨‍👩‍👧 🇯🇵 👍🏽 1️⃣ のように
+  何字かで 1 つになるものは、フォントの GSUB の合字を引いて 1 つに。aiwm、ainotify、パネル、aiterm (マス 1 つか 2 つに入る大きさで。
+  aiterm は 1 字ずつなので、つながった絵文字は 1 つずつ出る)。フォントがなければ □ のまま
 
 ### aiterm で選ぶ、コピー、貼りつけ
 

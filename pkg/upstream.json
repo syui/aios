@@ -94,6 +94,7 @@
   {"from":"arch:ncurses","name":"ncurses","nvchecker":{"regex":"ncurses-([\\d.]+)\\.tar\\.gz?","source":"regex","url":"https://invisible-mirror.net/archives/ncurses/"}},
   {"from":"arch:nftables","name":"nftables","nvchecker":{"regex":"nftables-([\\d.]+)\\.tar\\.xz","source":"regex","url":"https://netfilter.org/pub/nftables/"}},
   {"from":"arch:nodejs","name":"nodejs","nvchecker":{"regex":">node\\-v(.*)\\.tar\\.xz","source":"regex","url":"https://nodejs.org/dist/latest/"}},
+  {"from":"pkgbuild","name":"noto-fonts-emoji","nvchecker":{"join":true,"regex":"2D - v([0-9]+\\.[0-9]+)","source":"regex","url":"https://github.com/googlefonts/noto-emoji/releases/latest"}},
   {"name":"nvidia","skip":"aios"},
   {"name":"cef-shim","skip":"aios"},
   {"from":"pkgbuild","git":"https://github.com/uxlfoundation/oneTBB.git","name":"onetbb","tag":"^v(2022\\.[0-9]+\\.[0-9]+)$"},

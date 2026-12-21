@@ -14,7 +14,7 @@ pkgdesc='aios desktop: aiwm (tiling Wayland compositor, sway-like config), aiter
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 license=('MIT')
-depends=('base' 'aikernel' 'aifont' 'aiterm')
+depends=('base' 'aikernel' 'aifont' 'noto-fonts-emoji' 'aiterm')
 optdepends=('aifile: ファイルマネージャー (バーのアイコン)'
             'aiclip: クリップボードの履歴 (バーのアイコン)'
             'aikey: キーの入れかえ (バーのアイコン。入れるとすぐ動く)'

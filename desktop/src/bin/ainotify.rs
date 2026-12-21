@@ -25,6 +25,8 @@
 // 受け口は $XDG_RUNTIME_DIR/ainotify/door (自分だけ)。砂場 (aibox) の中のプログラムは send だけ
 // 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、avatar (on か off。off なら取りに行かない)、
 // atproto (on か off。既定は on)、reasons (知らせにする通知の種類。既定は mention reply quote。ほかに like repost follow)
+#[path = "../lib/emoji.rs"]
+mod emoji;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]

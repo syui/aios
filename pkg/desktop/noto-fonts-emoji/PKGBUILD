@@ -1,0 +1,24 @@
+# noto-fonts-emoji: 絵文字のフォント (Google の Noto Color Emoji。絵文字ごとにカラーの PNG の絵)。aifont にない絵文字を、aiwm、
+#   ainotify、aiterm などが、これで色つきで描く (desktop/src/lib/emoji.rs)。名前と置き場は Arch と同じ:
+#   /usr/share/fonts/noto/NotoColorEmoji.ttf
+pkgname=noto-fonts-emoji
+# 2D の版 (リリースの「2D - v2.057」)
+pkgver=2.057
+pkgrel=1
+pkgdesc='Google Noto Color Emoji font'
+arch=('any')
+url='https://github.com/googlefonts/noto-emoji'
+license=('OFL-1.1')
+# その版のリリースのタグ。新しい版にするときは、ここと pkgver と sha256sums を
+_tag=v2026-09-24-unicode18_0
+_latest_url=https://github.com/googlefonts/noto-emoji/releases/latest
+_latest_regex='2D - v([0-9]+\.[0-9]+)'
+source=("NotoColorEmoji-$pkgver.ttf::https://raw.githubusercontent.com/googlefonts/noto-emoji/$_tag/2D/fonts/NotoColorEmoji.ttf"
+        "LICENSE-$pkgver::https://raw.githubusercontent.com/googlefonts/noto-emoji/$_tag/2D/fonts/LICENSE")
+sha256sums=('15671215ab769fdc7162a045d56fd7d7e477c51b04e6b3c761d914d8fdd6cc44'
+            '6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2')
+
+package() {
+  install -Dm644 "NotoColorEmoji-$pkgver.ttf" "$pkgdir/usr/share/fonts/noto/NotoColorEmoji.ttf"
+  install -Dm644 "LICENSE-$pkgver" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

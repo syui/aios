@@ -37,6 +37,8 @@ mod keys;
 mod config;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
+#[path = "../lib/emoji.rs"]
+mod emoji;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/text.rs"]

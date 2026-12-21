@@ -9,6 +9,8 @@
 //   aibt bar / aibt panel    aiwm が動かす (/etc/aiwm/config の item aibt)
 #[path = "../bt/mod.rs"]
 mod bt;
+#[path = "../lib/emoji.rs"]
+mod emoji;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]

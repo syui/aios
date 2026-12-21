@@ -37,6 +37,8 @@ path = "src/bin/ainotify.rs"
 libc = "0.2"
 # フォント (aifont) を点にする (使う字だけそのときに読む)。Rust だけのもの
 ab_glyph = "0.2"
+# 絵文字 (Noto Color Emoji の CBDT の絵と、GSUB の合字)。ab_glyph の中で使っているものと同じ
+owned_ttf_parser = "0.25"
 # aivoice の頼みと答え
 serde_json = "1"
 # ainotify のアバター (JPEG と PNG を読む)。Rust だけのもの

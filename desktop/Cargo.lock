@@ -24,6 +24,7 @@ version = "0.0.1"
 dependencies = [
  "ab_glyph",
  "libc",
+ "owned_ttf_parser",
  "serde_json",
  "zune-core",
  "zune-jpeg",

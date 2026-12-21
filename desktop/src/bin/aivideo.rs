@@ -12,6 +12,8 @@
 //   鍵は、ffmpeg にもファイルから読ませる。プログラムの引数 (だれでも見える) や記録には出さない
 // しくみ: aivideo run が、aivideo-enc (絵を重ねて H.264 に。glibc) と ffmpeg (入れものと AAC) をつないで、終わるまで見ている。
 //   いまのようすは $XDG_RUNTIME_DIR/aivideo.state に。ほかの aivideo はそれを読む
+#[path = "../lib/emoji.rs"]
+mod emoji;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]

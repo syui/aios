@@ -10,6 +10,8 @@
 //   覚えておくもの (音量、消音、出口) は ~/.config/ai.syui.os/vol/state に。aivol bar がはじめに戻す
 #[path = "../lib/ctl.rs"]
 mod ctl;
+#[path = "../lib/emoji.rs"]
+mod emoji;
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]
