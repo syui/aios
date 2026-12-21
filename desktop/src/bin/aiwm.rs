@@ -105,6 +105,8 @@ const LABEL_PAD: i32 = 10;
 const LABEL_MAX: i32 = 200;
 /// パネルとバーのあいだ、画面の端とのあいだ
 const PANEL_GAP: i32 = 6;
+/// 知らせの窓の列 (1 つ目のモニターの右上) の幅。窓がそれより大きくても、列の中だけを出す
+const CARD_W: i32 = 400;
 /// 押してからパネルの窓が来るまで待つ時間 (そのあいだにまた押しても、2 つ目は動かさない)
 const PANEL_WAIT_MS: u32 = 3000;
 // 浮いた窓: 重なったときにずらす幅、いちばん小さい大きさ
@@ -3307,15 +3309,25 @@ impl Wm {
         s.parent_top.is_none() && s.app_id.strip_suffix(".card").is_some_and(|n| self.items.iter().any(|i| i.name == n))
     }
 
-    /// 知らせの窓の場所: 1 つ目のモニターの右上 (バーが上なら、その下)。いくつもあれば、下へ並べる
+    /// 知らせの窓の場所: 1 つ目のモニターの右の列 (幅は CARD_W まで。上はバーが上ならその下、下は画面の下かバーの上まで)。
+    /// いくつもあれば、下へ並べる。列からはみ出すところは出さず、入らない窓は出さない
     fn card_rect(&self, w: Win) -> Option<Rect> {
         let o = self.outs.first()?.rect;
-        let mut y = match self.bar_rect(0) {
-            Some(b) if b.y == o.y && !self.full(0) => b.y + b.h + PANEL_GAP,
+        let bar = self.bar_rect(0).filter(|_| !self.full(0));
+        let mut y = match bar {
+            Some(b) if b.y == o.y => b.y + b.h + PANEL_GAP,
             _ => o.y + PANEL_GAP,
+        };
+        let bottom = match bar {
+            Some(b) if b.y > o.y => b.y - PANEL_GAP,
+            _ => o.y + o.h - PANEL_GAP,
         };
         for &c in &self.cards {
             let (cw, ch) = self.float_size(c);
+            let (cw, ch) = (cw.min(CARD_W).min(o.w - 2 * PANEL_GAP), ch.min(bottom - y));
+            if cw <= 0 || ch <= 0 {
+                return None;
+            }
             if c == w {
                 return Some(Rect { x: o.x + o.w - cw - PANEL_GAP, y, w: cw, h: ch });
             }
@@ -4749,7 +4761,11 @@ impl Wm {
         for w in if i == 0 { self.cards.clone() } else { vec![] } {
             let (Some(r), Some(c)) = (self.rect_of(w), self.clients.get(&w.client)) else { continue };
             let (gx, gy) = self.geom_off(w);
-            let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+            // 列の中の、自分の場所の外は描かない
+            let clip = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }.and(r);
+            if clip.w <= 0 || clip.h <= 0 {
+                continue;
+            }
             let px = unsafe { std::slice::from_raw_parts_mut(self.fb.pixels().as_mut_ptr(), self.fb.pixels().len()) };
             draw_tree(px, stride, c, w.surface, r.x - gx, r.y - gy, clip, hole(w.client), 0);
         }

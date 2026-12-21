@@ -7,6 +7,7 @@
 #   - --keep でなければ、設定の show 秒で消える。録画中・配信中は --live のものだけ。clear で消える
 #   - ベルを押すと、その下に一覧の窓。開くと金色でなくなり、スイッチで「今は出さない」
 #   - --by が atproto の handle なら、カードの左に丸くその人のアバター (ailog avatar の答えた絵。VM の ailog は試しのもの)
+#   - カードの窓は、大きくても右の列 (幅 400、バーの下から画面の下まで) からはみ出さない
 import importlib.util, hashlib, os, re, struct, time, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,6 +25,7 @@ N = 'XDG_RUNTIME_DIR=/tmp/run ainotify '
 CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()) + '''
 output * bg #203040 solid_color
 bindsym Mod1+a exec /tmp/wlprobe a a04040 > /tmp/a.log
+bindsym Mod1+b exec /tmp/wlprobe ainotify.card ff00ff 1200x2000 > /tmp/big.log
 '''
 wall.BINS.append('ainotify')
 wall.PREP = r'''sudo cp /tmp/ainotify /usr/bin/; mkdir -p ~/.config/ai.syui.os/notify; echo "show 2" > ~/.config/ai.syui.os/notify/config
@@ -154,6 +156,19 @@ def steps(q):
     vm('shot', wall.OUT + '/face.ppm')
     sh(N + 'clear')
     time.sleep(0.8)
+
+    # 大きすぎるカードの窓 (1200x2000): 右の列 (幅 400、右の端から 6、バーの下から画面の下の 6 まで) だけに出る
+    q.tap('alt', 'b')
+    time.sleep(1.5)
+    w, h, px = shot()
+    M = (0xff, 0, 0xff)
+    col = w - 6 - 400
+    check('a card window too big: only in the right column', px(col + 4, top + 50) == M and px(w - 8, h - 8) == M and px(col - 4, top + 50) == A and px(w - 3, top + 50) != M and px(col + 4, h - 3) != M and px(col + 4, top - 4) != M,
+          (px(col + 4, top + 50), px(w - 8, h - 8), px(col - 4, top + 50), px(w - 3, top + 50), px(col + 4, h - 3), px(col + 4, top - 4)))
+    vm('shot', wall.OUT + '/big.ppm')
+    sh('kill $(pidof wlprobe | tr " " "\\n" | sort -n | tail -1)')
+    time.sleep(0.8)
+    check('  gone with it', shot()[2](col + 4, top + 50) == A, shot()[2](col + 4, top + 50))
 
     q.move(-2 * w, -2 * h)
     q.move(ix, 12)

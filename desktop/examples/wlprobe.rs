@@ -1,6 +1,7 @@
 // wlprobe: aiwm (や、ほかの Wayland のコンポジタ) から来たものを、そのまま 1 行ずつ書くだけの窓 (test/aiwm-wall.py が使う)
-//   wlprobe APP_ID [COLOR] [lock] [oneshot] [nocursor] [still] [late]
-//   COLOR (16 進の RRGGBB) の絵を、frame コールバックのたびに出しなおす (still なら configure のたびに 1 回)。
+//   wlprobe APP_ID [COLOR] [WxH] [lock] [oneshot] [nocursor] [still] [late]
+//   COLOR (16 進の RRGGBB) の絵を、frame コールバックのたびに出しなおす (still なら configure のたびに 1 回)。大きさは
+//   configure のものか、それが 0 なら WxH (既定 320x200)。
 //   lock は、ポインタが入ったら zwp_pointer_constraints_v1 で留める。nocursor は、ポインタが入ったらカーソルを消す。
 //   late は、app_id を最初の configure のあとで言う (SDL と同じ)。clip なら、c で「APP_ID のコピー」、x で「APP_ID の秘密」
 //   (パスワードの印つき) をクリップボードに入れ、v でクリップボードの字を読む (wl_data_device)
@@ -53,6 +54,8 @@ fn main() {
     let app = args.first().cloned().unwrap_or("wlprobe".into());
     let color = args.get(1).and_then(|c| u32::from_str_radix(c, 16).ok()).unwrap_or(0x4060a0);
     let has = |s: &str| args.iter().any(|a| a == s);
+    // configure が 0x0 のときの大きさ
+    let free = args.iter().find_map(|a| a.split_once('x').and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))).unwrap_or((320, 200));
     let conn = Conn::connect().unwrap_or_else(|e| {
         eprintln!("wlprobe: {}", e);
         std::process::exit(1)
@@ -140,7 +143,7 @@ fn main() {
                     let (w, h) = (m.int(), m.int());
                     let st: Vec<u32> = m.array().chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
                     say(&format!("configure {}x{} {:?}", w, h, st));
-                    size = if w > 0 { (w, h) } else { (320, 200) };
+                    size = if w > 0 { (w, h) } else { free };
                 }
                 (id, 1) if id == top => {
                     say("close");

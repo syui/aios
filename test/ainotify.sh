@@ -3,12 +3,13 @@
 # 見ること:
 #   - 動いていなければ、そう言う。バーのアイコンは、ベル、まだ見ていないものがあれば金色の鳴るベル、出さないときは灰色の消したベル
 #   - カードは 3 つまで、新しいものが上。同じ ID は同じ場所に上書き (一覧には両方)。--keep でなければ設定の show 秒で消える
-#   - 録画中と配信中 (aivideo のようす) は、--live のものだけ。出さない (quiet) はカードを空にして、設定に残る
+#   - 録画中と配信中 (aivideo のようす) は、--live のものだけ。そのあいだ時間では消えず、3 つをこえたら古いものから押し出される。
+#     終わったら show 秒で消える。出さない (quiet) はカードを空にして、設定に残る
 #   - listen に知らせと消えたものが来る。描けない字は空白に、長いものは切る。入口は自分だけ。砂場の中からは send だけ
 #   - --by が atproto の handle (頭の @ はあってもよい) なら handle として、アバターも出す (ailog avatar に聞く)。名前と、砂場の中からの
-#     ものは、handle としては出さない
+#     ものは、handle としては出さない。初めての人のカードは、ailog が答えるまで (4 秒まで) 出さない
 #   - 自分は ailog でログインしているアカウント。atproto の通知 (ailog notify listen) が知らせになり、atproto off で止まる
-#   - follow は ailog watch の行を、人ごとのカードにする
+#   - follow は ailog watch の行を、人ごとのカードにする。follow を止めれば ailog watch も止まる
 # atproto のことは、みな試しの ailog ($D/bin/ailog) が答える (ネットにも、ほんとうのログインにも行かない)
 N=${1:-ainotify}
 D=$(mktemp -d); export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config XDG_CACHE_HOME=$D/cache
@@ -23,7 +24,10 @@ echo "\$*" >> '$D/ailog.args'
 case "\$1 \$2" in
   'pds session') [ -f '$D/me' ] || { echo 'not logged in' >&2; exit 1; }; printf '{\\n  "did": "did:plc:me",\\n  "handle": "%s"\\n}\\n' "\$(cat '$D/me')" ;;
   'notify listen') echo \$\$ > '$D/listen.pid'; cat '$D/notes'; exec sleep 600 ;;
+  'avatar slow.test') sleep 1; printf '{"cid":"c","did":"did:plc:x","handle":"%s","mime":"image/png","path":"$D/face.png"}\\n' "\$2" ;;
+  'avatar never.test') exec sleep 30 ;;
   avatar*) printf '{"cid":"c","did":"did:plc:x","handle":"%s","mime":"image/png","path":"$D/face.png"}\\n' "\$2" ;;
+  'watch stay.test') echo \$\$ > '$D/watch.pid'; printf '{"handle":"stay.test","text":"見ている"}\\n'; exec sleep 600 ;;
   watch*) printf '{"handle":"%s","text":"見ている人の %s"}\\n' "\$2" 1 "\$2" 2 ;;
   *) exit 1 ;;
 esac
@@ -83,6 +87,20 @@ printf 'mode idle\npid 0\n' > "$XDG_RUNTIME_DIR/aivideo.state"
 ok "off air: both" "$(card)" "配信の 見せない "
 "$N" clear
 
+printf 'mode live\npid %s\nsince 0\nfile \nnote \n' $$ > "$XDG_RUNTIME_DIR/aivideo.state"
+"$N" send --live 配信1
+"$N" send --live 配信2
+sleep 1.3
+ok "on air: --live cards stay past show seconds" "$(card)" "配信2 配信1 "
+"$N" send 見せない
+"$N" send --live 配信3
+ok "  one not for the stream pushes none out" "$(card)" "配信3 配信2 配信1 "
+"$N" send --live 配信4
+ok "  over three, the oldest is pushed out" "$(card)" "配信4 配信3 配信2 "
+printf 'mode idle\npid 0\n' > "$XDG_RUNTIME_DIR/aivideo.state"
+till '[ -z "$(card)" ]'
+ok "  after it, gone in show seconds" "$(card)" ""
+
 "$N" quiet on
 ok "quiet: on" "$("$N" quiet) $(cat "$C" | grep quiet)" "on quiet on"
 "$N" send --keep 静か
@@ -101,7 +119,7 @@ ok "long text is cut" "$("$N" list 1 | grep -o 'x\{2,\}' | wc -c | tr -d ' ')" 5
 has "nothing to send" "$(printf ' \n' | "$N" send 2>&1)" "nothing to send"
 
 sleep 0.2
-ok "listen: notes and clears" "$(grep -c '"event":"note"' "$D/ev") $(grep -c '"event":"clear"' "$D/ev")" "12 8"
+ok "listen: notes and clears" "$(grep -c '"event":"note"' "$D/ev") $(grep -c '"event":"clear"' "$D/ev")" "17 14"
 has "  with who and what" "$(grep "\"event\":\"note\"" "$D/ev" | grep "\"id\":\"c\"" | tail -1)" '"by":"syui"'
 ok "the door is only mine" "$(stat -c %a "$XDG_RUNTIME_DIR/ainotify" "$XDG_RUNTIME_DIR/ainotify/door" | tr '\n' ' ')" "700 600 "
 has "a second one does not start" "$("$N" bar 2>&1)" "already running"
@@ -109,12 +127,23 @@ has "a second one does not start" "$("$N" bar 2>&1)" "already running"
 "$N" send --keep --id h1 --by ai.test ハンドル
 "$N" send --keep --id h2 --by テスト 名前
 "$N" send --keep --id h3 --by @ai.test アットつき
+till '"$N" | grep -q "\"id\":\"h3\""'
 has "a handle: a handle, with its avatar" "$("$N")" '"by":"ai.test","handle":true,"id":"h1"'
 has "  a name: not" "$("$N")" '"by":"テスト","handle":false,"id":"h2"'
 has "  @ in front: the same handle" "$("$N")" '"by":"ai.test","handle":true,"id":"h3"'
 till '"$N" list 1 | grep -q "\"face\""'
 has "  the avatar is the file ailog answered" "$("$N" list 1)" "\"face\":\"$D/face.png\""
 ok "  asked once" "$(grep -c '^avatar ai.test$' "$D/ailog.args")" 1
+"$N" clear
+"$N" send --keep --by slow.test 初めての人
+ok "someone new: no card until ailog answers" "$(card)" ""
+till '[ "$(card)" = "初めての人 " ]'
+has "  then the card, with the avatar" "$("$N" list 1)" "\"face\":\"$D/face.png\""
+"$N" send --keep --by never.test 答えのない人
+sleep 3
+ok "  no answer: not yet after 3 s" "$(card)" "初めての人 "
+till '[ "$(card)" = "答えのない人 初めての人 " ]'
+ok "  shown without it by 4 s" "$(card)" "答えのない人 初めての人 "
 "$N" clear
 
 has "not logged in: no me" "$("$N")" '"me":null'
@@ -145,6 +174,13 @@ has "follow: from ailog watch" "$("$N" follow syui.test ai.test.chat 2>&1)" "ail
 has "  watch, with the collection" "$(grep '^watch' "$D/ailog.args")" "watch syui.test -c ai.test.chat -i 3"
 ok "  one card per person, the newest" "$(card)" "見ている人の 2 "
 has "  as the handle" "$("$N")" '"by":"syui.test","handle":true,"id":"follow:syui.test","keep":true,"live":true'
+"$N" clear
+"$N" follow stay.test > /dev/null 2>&1 &
+fp=$!
+till '[ -s "$D/watch.pid" ] && "$N" | grep -q 見ている'
+kill $fp
+till '! kill -0 "$(cat "$D/watch.pid")" 2> /dev/null'
+ok "  follow stopped: ailog watch stops too" "$(kill -0 "$(cat "$D/watch.pid")" 2> /dev/null && echo running)" ""
 "$N" clear
 
 if command -v aibox > /dev/null; then

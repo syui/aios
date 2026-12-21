@@ -12,13 +12,16 @@
 //   ainotify                     いまのようす (カードに出ているもの、出さないか、まだ見ていない数)
 //   ainotify bar / panel         aiwm が動かす。bar が受け口になり、カードの窓も出す。panel はベルを押すと出る窓 (一覧とスイッチ)
 // 同じ ID の知らせは、カードの同じ場所に上書きする。--keep でなければ、カードからは数秒で消える (設定の show、8 秒)。
-// カードは 3 つまでで、新しいものが上。窓の app_id は ainotify.card で、aiwm はそれを右上 (バーの下) のいちばん上に置き、
-// キーもポインタも渡さない (押したものは下の窓に届く)。aiwm の絵なので、録画や配信 (aivideo) にも入る。
-// 録画中と配信中は、--live のついた知らせだけをカードに出す (ほかは一覧にだけ。見せるつもりのないものが映らないように)
+// カードは 3 つまでで、新しいものが上。窓の app_id は ainotify.card で、aiwm はそれを右の列 (バーの下、幅 400 まで) の
+// いちばん上に置き、列からはみ出すところは出さない。キーもポインタも渡さない (押したものは下の窓に届く)。
+// aiwm の絵なので、録画や配信 (aivideo) にも入る。
+// 録画中と配信中は、--live のついた知らせだけをカードに出す (ほかは一覧にだけ。見せるつもりのないものが映らないように)。
+// そのあいだ --live のカードは時間では消えず、3 つをこえたら古いものから押し出される。終わったら、そこから show 秒で消える
 // atproto のことは、みな ailog に頼む (ainotify は atproto と話さず、鍵も持たない)。自分は `ailog pds session` の handle (ailog で
 // ログインしているアカウント)。--by が atproto の handle (syui.ai や @syui.ai) なら @syui.ai と出し、その人のアバターを丸くカードと
-// 一覧に出す。絵は `ailog avatar` が ailog の置き場 (at-uri の形、DID/blob/CID) に置いたもの (JPEG か PNG)。うしろで聞き、1 日たつまで
-// 使う (取れなければ 1 時間ごとに試す。そのあいだはベル)。砂場の中から知らせたものは、聞きに行かない
+// 一覧に出す。handle から見るのはアバターだけ。絵は `ailog avatar` が ailog の置き場 (at-uri の形、DID/blob/CID) に置いたもの
+// (JPEG か PNG)。うしろで聞き、1 日たつまで使う (取れなければ 1 時間ごとに試す。そのあいだはベル)。初めての人のカードは、
+// アバターがわかるまで (4 秒まで) 出さずに待つ。砂場の中から知らせたものは、聞きに行かない。ainotify が終われば、動かした ailog も終わる
 // 受け口は $XDG_RUNTIME_DIR/ainotify/door (自分だけ)。砂場 (aibox) の中のプログラムは send だけ
 // 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、avatar (on か off。off なら取りに行かない)、
 // atproto (on か off。既定は on)、reasons (知らせにする通知の種類。既定は mention reply quote。ほかに like repost follow)
@@ -44,6 +47,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio, exit};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -181,11 +185,13 @@ impl Note {
     }
 }
 
-/// カードの場所 1 つ: どの ID のものか、いま出している知らせ、消す時刻
+/// カードの場所 1 つ: どの ID のものか、いま出している知らせ (0 ならまだない)、消す時刻、顔を待っている知らせ
 struct Slot {
     id: String,
     seq: u64,
     until: Option<Instant>,
+    /// 初めての人の顔がわかるまで、出さずに待つ知らせ: (seq、待つのをやめる時刻、keep)
+    wait: Option<(u64, Instant, bool)>,
 }
 
 #[derive(Default)]
@@ -208,6 +214,8 @@ struct Hub {
     me: Option<String>,
     /// 自分をすぐ見なおす (atproto の通知を入れたとき。ログインしたあとなど)
     look: bool,
+    /// さいごに見たとき、録画中か配信中だったか
+    air: bool,
 }
 
 impl Hub {
@@ -216,23 +224,27 @@ impl Hub {
         self.listeners.retain(|tx| !matches!(tx.try_send(l.clone()), Err(TrySendError::Disconnected(_))));
     }
 
-    fn add(&mut self, mut n: Note) -> u64 {
+    /// 知らせを 1 つ入れる。air は録画中か配信中か
+    fn add(&mut self, mut n: Note, air: bool) -> u64 {
         self.seq += 1;
         n.seq = self.seq;
         if n.id.is_empty() {
             n.id = format!("n{}", n.seq);
         }
-        let until = (!n.keep).then(|| Instant::now() + Duration::from_secs(self.show));
         if !self.quiet {
+            let now = Instant::now();
+            let until = (!n.keep).then(|| now + Duration::from_secs(self.show));
+            // 初めての人は、顔がわかるまで出さずに待つ (出てからベルが顔に変わらないように)
+            let wait = (!self.face_ready(&n)).then_some((n.seq, now + FACE_WAIT, n.keep));
             match self.slots.iter_mut().find(|s| s.id == n.id) {
+                Some(s) if wait.is_some() => s.wait = wait,
                 Some(s) => {
                     s.seq = n.seq;
                     s.until = until;
+                    s.wait = None;
                 }
-                None => {
-                    self.slots.insert(0, Slot { id: n.id.clone(), seq: n.seq, until });
-                    self.slots.truncate(CARDS);
-                }
+                None if wait.is_some() => self.slots.insert(0, Slot { id: n.id.clone(), seq: 0, until: None, wait }),
+                None => self.slots.insert(0, Slot { id: n.id.clone(), seq: n.seq, until, wait: None }),
             }
         }
         self.unread += 1;
@@ -243,7 +255,37 @@ impl Hub {
         if self.notes.len() > HISTORY {
             self.notes.pop_front();
         }
+        self.trim(air);
         self.seq
+    }
+
+    fn note(&self, seq: u64) -> Option<&Note> {
+        self.notes.iter().rev().find(|n| n.seq == seq)
+    }
+
+    /// その場所のカードが、いま見えるか (出している知らせがあり、録画中と配信中なら --live のもの)
+    fn visible(&self, s: &Slot, air: bool) -> bool {
+        self.note(s.seq).is_some_and(|n| !air || n.live)
+    }
+
+    /// 見えるカードが CARDS をこえたら、古いもの (下) から押し出す。見えないもの (録画中の --live でないもの、顔を待つもの) は数えない
+    fn trim(&mut self, air: bool) {
+        let mut seen = 0;
+        let out: Vec<String> = (self.slots.iter().enumerate())
+            .filter(|(i, s)| {
+                seen += self.visible(s, air) as usize;
+                (self.visible(s, air) && seen > CARDS) || *i >= 4 * CARDS
+            })
+            .map(|(_, s)| s.id.clone())
+            .collect();
+        for g in out {
+            self.clear(Some(&g));
+        }
+    }
+
+    /// 知らせの顔の用意ができたか: handle でないか、アバターを取りに行かないか、顔があるか、一度聞きおえたか
+    fn face_ready(&self, n: &Note) -> bool {
+        !n.handle || !self.avatar || self.faces.get(&n.by.to_ascii_lowercase()).is_some_and(|f| f.px.is_some() || (f.next.is_some() && !f.busy))
     }
 
     /// カードから消す: ID のもの (None なら、みな)
@@ -256,14 +298,39 @@ impl Hub {
         gone.len()
     }
 
-    /// 時間の来たものをカードから消す。次に消えるまでの長さ
-    fn expire(&mut self) -> Option<Duration> {
+    /// 時間をすすめる: 顔がわかったか待ちきれなくなったものを出し、時間の来たものをカードから消す。録画中と配信中は、
+    /// --live のカードを時間では消さない (終わったら、そこから show 秒)。次に見るまでの長さ
+    fn expire(&mut self, air: bool) -> Option<Duration> {
         let now = Instant::now();
-        let gone: Vec<String> = self.slots.iter().filter(|s| s.until.is_some_and(|u| u <= now)).map(|s| s.id.clone()).collect();
+        let show = Duration::from_secs(self.show);
+        let ready: Vec<bool> = (self.slots.iter())
+            .map(|s| s.wait.is_some_and(|(seq, until, _)| until <= now || self.note(seq).is_none_or(|n| self.face_ready(n))))
+            .collect();
+        for (s, r) in self.slots.iter_mut().zip(ready) {
+            if let Some((seq, _, keep)) = s.wait.filter(|_| r) {
+                (s.seq, s.until, s.wait) = (seq, (!keep).then_some(now + show), None);
+            }
+        }
+        let ended = std::mem::replace(&mut self.air, air) && !air;
+        let live: Vec<bool> = self.slots.iter().map(|s| self.note(s.seq).is_some_and(|n| n.live)).collect();
+        if ended {
+            for (s, _) in self.slots.iter_mut().zip(&live).filter(|(_, l)| **l) {
+                s.until = s.until.map(|_| now + show);
+            }
+        }
+        let runs = |s: &Slot, live: bool| s.wait.is_none() && !(air && live);
+        let gone: Vec<String> = (self.slots.iter().zip(&live))
+            .filter(|(s, l)| runs(s, **l) && s.until.is_some_and(|u| u <= now))
+            .map(|(s, _)| s.id.clone())
+            .collect();
         for g in gone {
             self.clear(Some(&g));
         }
-        self.slots.iter().filter_map(|s| s.until).min().map(|u| u - now)
+        self.trim(air);
+        let live: Vec<bool> = self.slots.iter().map(|s| self.note(s.seq).is_some_and(|n| n.live)).collect();
+        let waits = self.slots.iter().filter_map(|s| s.wait.map(|w| w.1));
+        let untils = self.slots.iter().zip(&live).filter(|(s, l)| runs(s, **l)).filter_map(|(s, _)| s.until);
+        waits.chain(untils).min().map(|u| u.saturating_duration_since(now))
     }
 
     /// カードに出すもの (上から)
@@ -271,7 +338,7 @@ impl Hub {
         if self.quiet {
             return vec![];
         }
-        self.slots.iter().filter_map(|s| self.notes.iter().rev().find(|n| n.seq == s.seq)).filter(|n| !air || n.live).cloned().collect()
+        self.slots.iter().filter(|s| self.visible(s, air)).filter_map(|s| self.note(s.seq)).take(CARDS).cloned().collect()
     }
 
     fn icon(&self) -> &'static str {
@@ -351,7 +418,8 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
             live: v["live"].as_bool().unwrap_or(false),
             handle,
         };
-        let seq = lock(hub).add(n);
+        let air = on_air();
+        let seq = lock(hub).add(n, air);
         if handle && lock(hub).avatar {
             want_face(hub, wake, &by);
         }
@@ -535,7 +603,7 @@ fn serve(icons: bool) -> ! {
         let air = on_air();
         let (view, faces, icon, next, busy) = {
             let mut h = lock(&hub);
-            let next = h.expire();
+            let next = h.expire(air);
             let view = h.card(air);
             let faces: Vec<_> = view.iter().map(|n| h.face_of(n)).collect();
             ((view, h.face_gen), faces, h.icon(), next, !h.slots.is_empty())
@@ -608,10 +676,30 @@ fn ask(v: Value) -> Result<Value, String> {
 /// 記録から出す字の数
 const SHOWN: usize = 160;
 
+/// ailog を動かす用意。ainotify が終われば (kill されても)、ailog も終わる (PR_SET_PDEATHSIG)
+fn ailog_cmd<S: AsRef<std::ffi::OsStr>>(args: impl IntoIterator<Item = S>) -> Command {
+    let mut c = Command::new("ailog");
+    c.args(args).stdin(Stdio::null());
+    let parent = std::process::id() as i32;
+    unsafe {
+        c.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // 親が先に終わっていたら、動かさない
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        })
+    };
+    c
+}
+
 /// ailog を動かして、標準出力の JSON (さいごの値) を返す。secs 秒まで、出力は 64 KiB まで
 fn ailog(args: &[&str], secs: u64) -> Result<Value, String> {
     let max = 1 << 16;
-    let mut c = Command::new("ailog").args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("ailog: {}", e))?;
+    let mut c = ailog_cmd(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("ailog: {}", e))?;
     let pid = c.id() as i32;
     let (mut out, mut err) = (c.stdout.take().unwrap(), c.stderr.take().unwrap());
     let said = std::thread::spawn(move || {
@@ -657,6 +745,8 @@ const FACE_FRESH: Duration = Duration::from_secs(24 * 3600);
 const FACE_RETRY: Duration = Duration::from_secs(3600);
 const FACES: usize = 64;
 const BLOB_MAX: usize = 4 << 20;
+/// 初めての人のカードを、顔がわかるまで出さずに待つ長さの上限 (ailog が初めて取りに行くと 1〜4 秒)
+const FACE_WAIT: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 struct Face {
@@ -835,7 +925,7 @@ fn atproto(hub: Arc<Mutex<Hub>>, wake: RawFd) {
         for r in &reasons {
             args.extend(["-r".to_string(), r.clone()]);
         }
-        let mut c = match Command::new("ailog").args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        let mut c = match ailog_cmd(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("ainotify: ailog: {}", e);
@@ -859,9 +949,10 @@ fn atproto(hub: Arc<Mutex<Hub>>, wake: RawFd) {
                 Ok(l) => {
                     let Some((by, text)) = serde_json::from_str(&l).ok().as_ref().and_then(atproto_note) else { continue };
                     let n = Note { seq: 0, id: String::new(), by: by.clone(), text, at: unix_now(), keep: false, live: false, handle: true };
+                    let air = on_air();
                     let avatar = {
                         let mut h = lock(&hub);
-                        h.add(n);
+                        h.add(n, air);
                         h.avatar
                     };
                     if avatar {
@@ -905,12 +996,7 @@ fn follow(names: &str, collection: &str, every: u64) -> Result<(), String> {
     }
     connect()?;
     let every = every.to_string();
-    let mut c = Command::new("ailog")
-        .args(["watch", names, "-c", collection, "-i", &every])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("ailog: {}", e))?;
+    let mut c = ailog_cmd(&["watch", names, "-c", collection, "-i", &every]).stdout(Stdio::piped()).spawn().map_err(|e| format!("ailog: {}", e))?;
     let mut last_err = String::new();
     for l in BufReader::new(c.stdout.take().unwrap()).lines().map_while(Result::ok) {
         let Some((by, t)) = serde_json::from_str(&l).ok().as_ref().and_then(watched) else { continue };
@@ -1142,9 +1228,9 @@ mod tests {
     #[test]
     fn same_id_overwrites_in_place() {
         let mut h = hub();
-        h.add(note("a", "1"));
-        h.add(note("b", "2"));
-        h.add(note("a", "3"));
+        h.add(note("a", "1"), false);
+        h.add(note("b", "2"), false);
+        h.add(note("a", "3"), false);
         let c: Vec<String> = h.card(false).iter().map(|n| n.text.clone()).collect();
         assert_eq!(c, vec!["2", "3"]);
         assert_eq!(h.notes.len(), 3);
@@ -1155,7 +1241,7 @@ mod tests {
     fn three_cards_at_most_newest_on_top() {
         let mut h = hub();
         for i in 0..5 {
-            h.add(note("", &i.to_string()));
+            h.add(note("", &i.to_string()), false);
         }
         let c: Vec<String> = h.card(false).iter().map(|n| n.text.clone()).collect();
         assert_eq!(c, vec!["4", "3", "2"]);
@@ -1164,8 +1250,8 @@ mod tests {
     #[test]
     fn on_air_shows_only_live() {
         let mut h = hub();
-        h.add(note("a", "private"));
-        h.add(Note { live: true, ..note("b", "for the stream") });
+        h.add(note("a", "private"), false);
+        h.add(Note { live: true, ..note("b", "for the stream") }, false);
         assert_eq!(h.card(true).len(), 1);
         assert_eq!(h.card(true)[0].text, "for the stream");
         assert_eq!(h.card(false).len(), 2);
@@ -1175,7 +1261,7 @@ mod tests {
     fn quiet_keeps_the_list_only() {
         let mut h = hub();
         h.quiet = true;
-        h.add(note("a", "x"));
+        h.add(note("a", "x"), false);
         assert!(h.card(false).is_empty() && h.slots.is_empty() && h.notes.len() == 1);
     }
 
@@ -1183,9 +1269,61 @@ mod tests {
     fn not_kept_goes_away() {
         let mut h = hub();
         h.show = 0;
-        h.add(Note { keep: false, ..note("a", "x") });
-        h.expire();
+        h.add(Note { keep: false, ..note("a", "x") }, false);
+        h.expire(false);
         assert!(h.card(false).is_empty());
+    }
+
+    fn texts(h: &Hub, air: bool) -> Vec<String> {
+        h.card(air).iter().map(|n| n.text.clone()).collect()
+    }
+
+    #[test]
+    fn on_air_live_cards_stay_until_pushed_out() {
+        let mut h = hub();
+        h.show = 0;
+        let live = |t: &str| Note { keep: false, live: true, ..note("", t) };
+        h.add(Note { keep: false, ..note("", "before") }, false);
+        h.add(Note { keep: true, ..note("k", "kept, not for the stream") }, false);
+        h.add(live("1"), true);
+        h.add(live("2"), true);
+        h.expire(true);
+        assert_eq!(texts(&h, true), vec!["2", "1"], "not gone by time on air");
+        h.add(Note { keep: false, ..note("", "private") }, true);
+        h.add(live("3"), true);
+        assert_eq!(texts(&h, true), vec!["3", "2", "1"], "one not for the stream does not push one out");
+        h.add(live("4"), true);
+        h.expire(true);
+        assert_eq!(texts(&h, true), vec!["4", "3", "2"], "the oldest is pushed out");
+        // 終わったら、そこから show 秒 (ここでは 0) で消える。--keep のものは残る
+        h.expire(false);
+        assert_eq!(texts(&h, false), vec!["kept, not for the stream"]);
+    }
+
+    #[test]
+    fn a_new_face_is_waited_for() {
+        let mut h = Hub { avatar: true, ..hub() };
+        let by = |b: &str, t: &str| Note { by: b.into(), handle: true, ..note("", t) };
+        h.add(note("", "first"), false);
+        h.add(by("new.test", "from someone new"), false);
+        assert_eq!(texts(&h, false), vec!["first"], "not yet: no face known");
+        h.expire(false);
+        assert_eq!(texts(&h, false), vec!["first"]);
+        // ailog が答えた (アバターがなくても、聞きおえたら出す)
+        h.faces.insert("new.test".into(), Face { next: Some(Instant::now() + FACE_FRESH), ..Default::default() });
+        h.expire(false);
+        assert_eq!(texts(&h, false), vec!["from someone new", "first"]);
+        // 知っている人は待たない
+        h.add(by("New.Test", "again"), false);
+        assert_eq!(texts(&h, false)[0], "again");
+        // 答えがなくても、FACE_WAIT がたてば出す
+        h.add(by("slow.test", "slow"), false);
+        h.faces.insert("slow.test".into(), Face { busy: true, ..Default::default() });
+        h.expire(false);
+        assert_eq!(texts(&h, false)[0], "again");
+        h.slots[0].wait.as_mut().unwrap().1 = Instant::now();
+        h.expire(false);
+        assert_eq!(texts(&h, false), vec!["slow", "again", "from someone new"]);
     }
 
     #[test]
