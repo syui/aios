@@ -50,10 +50,11 @@ const BLANK: Cell = Cell { c: ' ', fg: FG, bg: BG, bold: false, ul: false, fold:
 /// 2 マスの字 (日本語など) の右半分に置く印 (描かない)
 pub const WIDE_CONT: char = '\0';
 
-/// 端末で何マス使うか (East Asian Wide / Fullwidth と絵文字は 2、結合文字は 0)
+/// 端末で何マス使うか (East Asian Wide / Fullwidth と絵文字は 2、結合文字は 0)。絵文字の肌の色 (U+1F3FB から) と
+/// タグの旗のタグは、前の絵文字を変えるだけなので 0 (升目は 1 字 1 マスなので捨てる。👍🏽 は 👍 の 2 マスで、ほかのプログラムが数える幅と同じ)
 pub fn char_width(c: char) -> usize {
     let u = c as u32;
-    if matches!(u, 0x0300..=0x036f | 0x200b..=0x200f | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xe0100..=0xe01ef) {
+    if matches!(u, 0x0300..=0x036f | 0x200b..=0x200f | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xe0100..=0xe01ef | 0x1f3fb..=0x1f3ff | 0xe0020..=0xe007f) {
         return 0;
     }
     let wide = matches!(u,
@@ -917,6 +918,12 @@ mod tests {
     }
 
     /// 頭に < = > ? のつくものを、つかないものと読みまちがえない (vim が送るもの)
+    #[test]
+    fn emoji_widths() {
+        assert_eq!(["🎉", "👍", "🍣", "あ"].map(|s| char_width(s.chars().next().unwrap())), [2; 4]);
+        assert_eq!(['\u{1F3FD}', '\u{200D}', '\u{FE0F}', '\u{20E3}', '\u{E0067}'].map(char_width), [0; 5], "前の絵文字を変える字");
+    }
+
     #[test]
     fn private_sequences() {
         let mut t = term(10, 3, "\x1b[>4;2m\x1b[?4m\x1b[=1;1ua\x1b[2;3H\x1b[<u\x1b[>1u\x1b[>cb\x1b[4mc");
