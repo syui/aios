@@ -222,6 +222,12 @@ pub trait Inode {
     fn page_written(&self, _foff: usize, _touch: bool) -> Result<(), i64> {
         Ok(())
     }
+    /// 写し (MAP_SHARED) で書いたページを書き戻すと、どこかへ書くか (ディスク、読んだ写しの持ち主)。false (tmpfs: ページが
+    /// そのままファイルの中身) なら、vm::sync_shared は書き戻さず、書いた印も消さない (消すと、画面のバッファのような
+    /// memfd に書くたびに、書き出しのあとごとにフォルトになる)
+    fn mapped_writeback(&self) -> bool {
+        true
+    }
     /// mmap で写す前に (Linux の f_op->mmap でファイルシステムが断るところ: FUSE の FOPEN_DIRECT_IO の口の MAP_SHARED は
     /// ENODEV)。shared は MAP_SHARED
     fn mmap_check(&self, _shared: bool) -> Result<(), i64> {

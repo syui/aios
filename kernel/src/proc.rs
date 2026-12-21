@@ -3087,6 +3087,12 @@ fn exit_status(status: i32) -> ! {
         p.state = State::Zombie;
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
         cgroup_changed(p.cgroup);
+        // 代表が先に終わっていて、これが最後のスレッドなら、代表の終わりをいま親に (threads_alive)
+        if let Some(l) = find_leader_any(p.tgid).filter(|l| l.state == State::Zombie)
+            && !threads_alive(p.tgid)
+        {
+            notify_exit(l);
+        }
         sched();
         unreachable!("zombie thread ran");
     }
@@ -3130,6 +3136,28 @@ fn exit_status(status: i32) -> ! {
     uncharge_kstack(p);
     p.state = State::Zombie;
     cgroup_changed(p.cgroup);
+    // 親に知らせるのは、ほかのスレッドがみな終わってから (Linux の exit_notify の thread_group_empty)。残っていれば、
+    // 最後に終わるスレッドが知らせる
+    if !threads_alive(p.tgid) {
+        notify_exit(p);
+    }
+    drop(_p);
+    sched();
+    unreachable!("zombie ran");
+}
+
+/// tgid のプロセスに、まだ終わっていない (ゾンビでない) スレッドが代表のほかにいるか (Linux の !thread_group_empty)。
+/// ディスクを待っているスレッドは、SIGKILL のあとも待ち終わるまで終われず、ファイルとアドレス空間 (GPU のメモリも) を
+/// 持っている。代表が先に終わっても、それがいなくなるまでは、親に終わったと知らせず、wait でも片づけさせない (Linux の
+/// delay_group_leader)。前はすぐ知らせていたので、aiwm を起こしなおしたとき、前のゲームが GPU のメモリを持ったまま
+/// 次のゲームが始まって、足りずに落ちた
+fn threads_alive(tgid: u32) -> bool {
+    live().any(|q| q.thread && q.tgid == tgid && !matches!(q.state, State::Unused | State::Zombie))
+}
+
+/// 終わった代表 p (ゾンビ) を、親 (と tracer、pidfd を見張るもの) に知らせる。代表の終わりか、代表が先に終わっていた
+/// ときは最後のスレッドの終わりから (Linux の release_task の do_notify_parent)
+fn notify_exit(p: &mut Proc) {
     // 親は子の並びのつなぎから (表を探さない)。init を起こすのは、ゾンビの子をわたしたときだけ (reparent_kids)
     let parent = match p.sib.parent {
         NONE => find(p.ppid),
@@ -3152,9 +3180,6 @@ fn exit_status(status: i32) -> ! {
     }
     // pidfd を poll / epoll しているもの (印は pidfd_key。印なしで眠っているものも起きる)
     poll_wake(pidfd_key());
-    drop(_p);
-    sched();
-    unreachable!("zombie ran");
 }
 
 /// スレッドグループ全体を終える
@@ -3662,6 +3687,11 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                 continue;
             }
             have = true;
+            // 代表は終わったが、ほかのスレッドがまだ (ディスクを待っているものなど): まだ終わっていない子として
+            // (Linux の delay_group_leader。最後のスレッドが終わると notify_exit が起こす)
+            if c.state == State::Zombie && threads_alive(c.tgid) {
+                continue;
+            }
             // ほかの人が ptrace している子の終わりは、tracer が受けとってから (Linux の wait_consider_task)
             if c.state == State::Zombie && c.ptracer != 0 && c.ptracer != my_tgid {
                 continue;
@@ -3887,7 +3917,8 @@ pub fn pidfd_state(pid: u32, thread: bool) -> (bool, bool) {
     let p = live().find(|p| p.pid == pid && p.state != State::Unused && (thread || !p.thread));
     match p {
         None => (true, true),
-        Some(p) => (p.state == State::Zombie, false),
+        // プロセスの pidfd は、スレッドがみな終わってから読める (Linux の pidfd_poll の thread_group_exited)
+        Some(p) => (p.state == State::Zombie && (thread || !threads_alive(p.tgid)), false),
     }
 }
 

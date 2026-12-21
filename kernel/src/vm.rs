@@ -1389,14 +1389,25 @@ pub fn shared_stats() -> (usize, usize) {
     (m.len(), m.values().filter(|c| c.dirty).count())
 }
 
-/// 書いたページをファイルに書き戻す (sync)。印はそのまま (まだ書けるように写っているかもしれない)。書くのに眠るもの
-/// (FUSE) はしない (ここは眠れないところからも呼ばれる。msync、fsync、close、munmap、sync(2)、syncfs、ときどきの
-/// 書き出しで write_back_sleepy が書く)
+/// 書いたページをファイルに書き戻す (sync)。書き戻すページは、先に書いていないことにして、どの写しも書きこみ禁止に
+/// もどす (take_dirty: 次に書けばフォルトでまた印がつき、更新時刻も進む。Linux の clear_page_dirty_for_io と
+/// page_mkclean)。前は印をそのままにしていたので、一度書いたページを、写しているあいだずっと、ときどきの書き出しと
+/// だれかの fsync のたびにディスクへ書きなおしていた (ゲームの中の Chromium が写す 4 MB で、USB のスティックが
+/// いつも埋まり、ほかの fsync が何十秒も待った)。書き戻すところのないもの (tmpfs: mapped_writeback) と、書くのに
+/// 眠るもの (FUSE) はしない (ここは眠れないところからも呼ばれる。msync、fsync、close、munmap、sync(2)、syncfs、
+/// ときどきの書き出しで write_back_sleepy が書く)
 pub fn sync_shared() {
-    let jobs: Vec<WriteJob> = shared_file().iter().filter(|(_, c)| c.dirty && !(c.own && c.ino.sleeps())).filter_map(|(k, c)| WriteJob::of(k, c)).collect();
-    for j in jobs {
-        let _ = j.run();
+    let mut ids = alloc::collections::BTreeSet::new();
+    for (k, c) in shared_file().iter() {
+        if c.dirty && !c.hole && !(c.own && c.ino.sleeps()) && c.ino.mapped_writeback() {
+            ids.insert((k.0, k.1));
+        }
     }
+    let mut jobs = Vec::new();
+    for id in ids {
+        jobs.extend(take_dirty(id, 0, usize::MAX));
+    }
+    let _ = run_jobs(jobs);
 }
 
 /// keys のページを書き戻し、もうだれも写していないものは捨てる

@@ -279,6 +279,11 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   ファイルのページ。Inode::page_frame) を、read() / write()、MAP_SHARED と MAP_PRIVATE の読むだけの写し、ページキャッシュが
   みなそのまま見る (Linux のページキャッシュと同じ作り)。写しに書いたページは書き出す印をつけなおす (page_mkwrite と同じく
   はじめは更新時刻も)。write() はそのページをその場で書きかえる (vm::file_writing と file_written)
+- 写しで書いたページを書き出したら (ときどきの書き出し、fsync、msync、sync)、書いていないことにもどして、どの写しも書き
+  こみ禁止にする (vm::sync_shared と take_dirty: Linux の clear_page_dirty_for_io と page_mkclean)。また書けばフォルトで
+  印がつき、更新時刻も進む。前は印をそのままにして、写しているあいだずっと、書き出しと fsync のたびに同じページを
+  ディスクへ書きなおしていた。tmpfs (memfd、System V の共有メモリ) は書き戻すところがないので、しない
+  (Inode::mapped_writeback)。test/mapclean.c (`test/ldiff.sh --root mapclean @home`) がたしかめる
 - 穴の写しは vm.rs が 0 のページを持ち、ブロックをとるときファイルシステムがそれを使う (adopt_hole)。切りつめたところと穴を
   あけたところは写しから外す (drop_file_pages)。終わりの先に写しで書いたものは、伸ばすときに 0 にする (tmpfs でも)
 - MAP_PRIVATE に書く (コピーオンライト) ときも、ファイルのページをとってから写す (Linux の do_cow_fault)。tmpfs は
@@ -293,6 +298,11 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 ### プロセスとシグナル
 
 - ゾンビは回収されるまで /proc/PID (stat は Z) にいて、kill は 0、getpgid / getsid / setpgid も見つける
+- 代表スレッドが終わっても、ほかのスレッドがまだ終わっていなければ (SIGKILL のあともディスクを待っているものなど)、
+  親には知らせず、wait4 / waitid でも片づけず、プロセスの pidfd も読めない (Linux の delay_group_leader と
+  thread_group_exited)。最後のスレッドが終わったときに知らせる (proc::threads_alive と notify_exit)。待っているスレッドは
+  ファイルとアドレス空間 (GPU のメモリも) をまだ持っているので、親が終わったと思って次を始めないように。
+  test/flushwait.py の reap がたしかめる
 - setpgid: 負の pgid は先に EINVAL、ちがうセッションの子は EPERM、exec したあとの子は EACCES、ほかのセッションの
   グループへは EPERM
 - wait4 / waitid の知らない options は EINVAL (waitid の負の P_PGID も)。WSTOPPED / WCONTINUED だけで待つときはゾンビを相手

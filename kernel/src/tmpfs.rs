@@ -724,6 +724,11 @@ impl Inode for TmpInode {
         Ok(())
     }
 
+    /// 写しで書いたページは、もうファイルの中身 (書き戻すところがない)
+    fn mapped_writeback(&self) -> bool {
+        false
+    }
+
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を捨てる
         crate::vm::file_changed(self.id());

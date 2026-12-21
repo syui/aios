@@ -3,7 +3,8 @@
 # (この中の小さな NBD のサーバー) につないで: virtio-blk、NVMe、SATA、USB のストレージ
 #   python3 test/flushwait.py [virtio] [nvme] [sata] [usb]     先に python3 test/x86-vm.py build (busybox)
 #     AIOS_KERNEL に ELF があればそれを。しくじった数を終了コードで
-# 「SYNC 人 回」と言われたときに、その中身 (FLUSHWAIT 人 回) を書き終えたあとに始まった FLUSH が、もう終わっているか
+# 「SYNC 人 回」と言われたときに、その中身 (FLUSHWAIT 人 回) を書き終えたあとに始まった FLUSH が、もう終わっているか。
+# 「REAP ms」(fdatasync を待つスレッドのいるプロセスが終わってから、親の waitpid が返るまで) が FLUSH の半分より長いか
 import glob
 import importlib.util
 import os
@@ -29,6 +30,7 @@ export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t tmpfs tmpfs /tmp
 mkdir -p /w; sync
 /t/flushwait /w %d
+/t/flushwait /w reap
 echo "latecut: done"
 poweroff -f
 """ % TIMES
@@ -136,9 +138,11 @@ def main():
         s.close()
         os.unlink(sock)
         open(os.path.join(out, n + ".log"), "w").write(text)
-        ok = "flushwait: 0 writers failed" in text and len(waits) == 8 * TIMES and not early
-        print("%s %s: %d of %d fdatasync came back before the flush (%d flushes of %d ms, a wait of %.0f ms)%s" % (
-            "ok" if ok else "FAIL", n, len(early), len(waits), len(flushes), MS, sum(waits) / max(1, len(waits)), "" if waits else ": " + " / ".join(text.strip().split("\n")[-3:])), flush=True)
+        reap = re.search(r"REAP (\d+)", text)
+        reaped = int(reap.group(1)) if reap else -1
+        ok = "flushwait: 0 writers failed" in text and len(waits) == 8 * TIMES and not early and reaped >= MS // 2
+        print("%s %s: %d of %d fdatasync came back before the flush (%d flushes of %d ms, a wait of %.0f ms), waitpid waited %d ms for the thread in fdatasync%s" % (
+            "ok" if ok else "FAIL", n, len(early), len(waits), len(flushes), MS, sum(waits) / max(1, len(waits)), reaped, "" if waits else ": " + " / ".join(text.strip().split("\n")[-3:])), flush=True)
         bad += not ok
     print("flushwait: %d failed" % bad)
     return min(bad, 125)
