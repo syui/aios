@@ -21,7 +21,7 @@ cat > "$D/bin/ailog" << FAKE
 #!/bin/sh
 echo "\$*" >> '$D/ailog.args'
 case "\$1 \$2" in
-  'pds session') [ -f '$D/me' ] || { echo 'not logged in' >&2; exit 1; }; printf '{"did":"did:plc:me","handle":"%s"}\\n' "\$(cat '$D/me')" ;;
+  'pds session') [ -f '$D/me' ] || { echo 'not logged in' >&2; exit 1; }; printf '{\\n  "did": "did:plc:me",\\n  "handle": "%s"\\n}\\n' "\$(cat '$D/me')" ;;
   'notify listen') echo \$\$ > '$D/listen.pid'; cat '$D/notes'; exec sleep 600 ;;
   avatar*) printf '{"cid":"c","did":"did:plc:x","handle":"%s","mime":"image/png","path":"$D/face.png"}\\n' "\$2" ;;
   watch*) printf '{"handle":"%s","text":"見ている人の %s"}\\n' "\$2" 1 "\$2" 2 ;;

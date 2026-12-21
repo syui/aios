@@ -608,7 +608,7 @@ fn ask(v: Value) -> Result<Value, String> {
 /// 記録から出す字の数
 const SHOWN: usize = 160;
 
-/// ailog を動かして、標準出力の JSON (さいごの行) を返す。secs 秒まで、出力は 64 KiB まで
+/// ailog を動かして、標準出力の JSON (さいごの値) を返す。secs 秒まで、出力は 64 KiB まで
 fn ailog(args: &[&str], secs: u64) -> Result<Value, String> {
     let max = 1 << 16;
     let mut c = Command::new("ailog").args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("ailog: {}", e))?;
@@ -637,8 +637,16 @@ fn ailog(args: &[&str], secs: u64) -> Result<Value, String> {
         let e = String::from_utf8_lossy(&said);
         return Err(format!("{}: {}", what, e.trim().lines().last().unwrap_or("failed")));
     }
-    let b = String::from_utf8_lossy(&b);
-    serde_json::from_str(b.trim().lines().last().unwrap_or("")).map_err(|e| format!("{}: {}", what, e))
+    last_json(&String::from_utf8_lossy(&b)).map_err(|e| format!("{}: {}", what, e))
+}
+
+/// 出力の JSON のさいごの値。ailog は 1 行のものも、何行にも分けたもの (pds session など) も出す
+fn last_json(s: &str) -> Result<Value, String> {
+    let mut last = None;
+    for v in serde_json::Deserializer::from_str(s).into_iter::<Value>() {
+        last = Some(v.map_err(|e| e.to_string())?);
+    }
+    last.ok_or_else(|| "no JSON".to_string())
 }
 
 // ---- 顔: 知らせた人が atproto の handle なら、そのアバター ----
@@ -1193,6 +1201,16 @@ mod tests {
         let mut bad = n("mention", "x");
         bad["author"]["handle"] = "not a handle".into();
         assert!(atproto_note(&bad).is_none());
+    }
+
+    #[test]
+    fn ailog_json_on_one_line_or_many() {
+        let me = |s: &str| last_json(s).map(|v| v["handle"].as_str().unwrap_or("").to_string());
+        assert_eq!(me("{\"handle\":\"a.test\"}\n"), Ok("a.test".into()));
+        assert_eq!(me("{\n  \"did\": \"did:plc:x\",\n  \"handle\": \"a.test\"\n}\n"), Ok("a.test".into()));
+        assert_eq!(me("{\"handle\":\"a\"}\n{\"handle\":\"b\"}\n"), Ok("b".into()));
+        assert!(last_json("").is_err());
+        assert!(last_json("{\"handle\":").is_err());
     }
 
     #[test]
