@@ -48,8 +48,9 @@ fn say(en: &'static str, ja: &'static str) -> &'static str {
     if panel::japanese() { ja } else { en }
 }
 
+/// $XDG_RUNTIME_DIR (ssh から来たものなど、なければ /run/user/UID。aivoice と同じ)
 fn runtime() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from(format!("/tmp/aivideo-{}", unsafe { libc::getuid() })), PathBuf::from)
+    std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })), PathBuf::from)
 }
 
 fn home() -> PathBuf {

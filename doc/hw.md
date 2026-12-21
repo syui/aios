@@ -870,7 +870,7 @@ AI は aish のツール `notify` (`ap -S aish-notify`) で同じことをする
 - 録画中と配信中 (`$XDG_RUNTIME_DIR/aivideo.state`) は、`--live` のついた知らせだけをカードに出す。ほかのものは一覧にだけ入る
   (見せるつもりのないものが映らないように)。始まったときに出ていたものも隠す。そのあいだ `--live` のカードは時間では消えず、
   見えるものが 3 つをこえたら古いものから押し出される (隠しているものは数えない)。終わったら、そこから `show` 秒で消える
-- 受け口は `ainotify bar` (aiwm が動かす)。`$XDG_RUNTIME_DIR/ainotify/door` は自分だけのもの (0600)。砂場 (aibox) の中のものは、
+- 受け口は `ainotify bar` (aiwm が動かす)。`$XDG_RUNTIME_DIR/ainotify/door` は自分だけのもの (0600。`XDG_RUNTIME_DIR` のない ssh からは、aivoice と同じく `/run/user/UID`。aivideo も)。砂場 (aibox) の中のものは、
   `aibox -w $XDG_RUNTIME_DIR` で見せたときだけ届き、できるのは send だけ (一覧も、出ているものも読めない)
 - atproto のことは、みな ailog に頼む (ainotify は atproto と話さず、鍵もファイルも持たない。ailog が AT Protocol の口)。
   自分は `ailog pds session` の handle で、aios ではアイ (`ailog oauth ai.syui.ai -s syu.is`、`--bot` なし)。ログインしていなければ
