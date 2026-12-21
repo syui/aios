@@ -818,10 +818,11 @@ bindsym $mod+t exec aiterm --opacity 1          # 同じキーは、あとに書
 ### バーのアイコンと、押すと出る窓 (item)
 
 Mac のメニューバーのように、時計の左にアイコンが並び、押すとその下に小さな窓が出る。もう一度押すか、外を押すか、Esc で消える。
-`bar { }` に何も書かなければ `aifile` (ファイル。押すと、ふつうの窓が開く。Mod+o でも)、`aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aivideo` (録画と配信)、`aibox` (部屋: 新しい端末の開くところ。doc/tools.md)、`aibt` (Bluetooth)、`aivol` (音量)、`aime` (日本語入力。doc/tools.md)、`ainotify` (知らせ) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
+`bar { }` に何も書かなければ `aifile` (ファイル。押すと、ふつうの窓が開く。Mod+o でも)、`aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aivideo` (録画と配信)、`aibox` (部屋: 新しい端末の開くところ。doc/tools.md)、`aibt` (Bluetooth)、`aivol` (音量)、`aime` (日本語入力。doc/tools.md)、`ainotify` (知らせ)、`ailog` (atproto のアカウント。いちばん右) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
 aiwm が決めているのは次の 4 つだけなので、ほかのプログラムも `item 名前` で足せる:
 
-- `名前 bar` を動かしておき、標準出力に 1 行書くたびに、その 1 字目 (aifont にある Nerd Fonts の字) をアイコンにする (「#5fd7ff 字」なら、その色で)。終わったら 5 秒後に動かしなおす
+- `名前 bar` を動かしておき、標準出力に 1 行書くたびに、その 1 字目 (aifont にある Nerd Fonts の字) をアイコンにする (「#5fd7ff 字」なら、その色で)。
+  そのあとにことばがあれば (「#1185fe 字 @ai.syui.ai」)、アイコンの右にふつうの色で書き、押せる幅もそのぶん広くなる (200 より長ければ … に)。終わったら 5 秒後に動かしなおす
 - アイコンを押すと `名前 panel` を動かし、app_id が `名前` の窓を、アイコンの下に、枠なしで、いちばん上に置く。キーボードもその窓へ
 - 消すときは xdg_toplevel.close を送り、終わるのを待たずに消す。押したのは下の窓に届かない
 - app_id が `名前.card` の窓は知らせ: 1 つ目のモニターの右上 (バーが上なら、その下) に、いちばん上に置く。キーもポインタも渡さない
@@ -829,6 +830,18 @@ aiwm が決めているのは次の 4 つだけなので、ほかのプログラ
 
 窓の絵は desktop/src/lib/panel.rs (角の丸い、少し透ける四角と、字とスイッチ)。音量のキー (`XF86AudioRaiseVolume` など) は、
 壁紙の窓の中に入っているときも aiwm が使う。たしかめ: `test/aiwm-items.py --kernel .`
+
+### atproto のアカウント (ailog)
+
+ailog (ai/log。`--features wayland` で作ったもの) の `ailog bar` と `ailog panel`。aios はアイのコンピュータなので、ログインするのは
+bot ではなく、ふつうのアカウント (`ailog login` / `ailog oauth` と同じところに残る)。
+
+- アイコンは Bluesky の蝶 (aifont の U+E003)。ログインしていなければ灰色、していれば青で、右に `@handle`
+- 押すと、ログインしていなければ handle、password、pds の欄 (名前は、空の欄の中にうすく)。pds は handle から決まる
+  (handleDomains。手で書きかえたらそのまま)。PDS がメールのコードを求めたら、code の欄が出る。Tab と ↑ ↓ で欄を動き、Enter で次の欄へ、
+  さいごの欄ならログイン。Ctrl+U で欄を消し、Ctrl+V で aiclip のクリップボードを貼る。パスワードは残さない (トークンだけ)
+- ログインしていれば (OAuth でも)、プロフィール: アバター、名前、@handle、自己紹介、フォロワーなどの数、PDS。
+  中身は `ailog profile` と同じ (名前とアバターは自分の記録から、数はその network の AppView から)
 
 ### 知らせ (ainotify)
 

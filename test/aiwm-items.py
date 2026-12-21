@@ -7,6 +7,7 @@
 #   - 押すとアイコンの下に窓。つまみで音量が変わり、外を押すか、アイコンをもう一度押すか、Esc で消える。キーボードは前の窓へもどる
 #   - 音量のキー、壁紙の窓の中でも。aivol の up、set、mute、output。ほかのプログラム (amixer) が変えたら、アイコンと覚えているものも
 #   - aplay の音が、出口と音量のとおり (asoundrc)。aiwm を起こしなおすと、もとの音量
+#   - 「#1185fe 字 @ai.syui.ai」のように字のあとにことばがあれば (ailog)、アイコンの右にことば。いちばん右で、ことばのところを押しても窓のプログラムが動く
 import importlib.util, os, re, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,6 +58,17 @@ def icon(w, px):
             runs.append([x, x])
         last = runs[-1][1] = x
     return runs
+
+
+def runs(w, px):
+    # バーの右の、明るい点のつらなり (icon より広く見る。ことばのあるアイコンは長い)
+    lit = [x for x in range(w - 480, w) if any(sum(px(x, y)) > 360 for y in range(2, 22))]
+    out, last = [], -99
+    for x in lit:
+        if x - last > 14:
+            out.append([x, x])
+        last = out[-1][1] = x
+    return out
 
 
 def steps(q):
@@ -206,6 +218,32 @@ def steps(q):
     time.sleep(3)
     v = sh('aivol; pidof aivol | wc -w')
     check('aiwm starts again: the old volume, one aivol', re.search(r'\b3[678]%\n1$', v), v)
+
+    # ことばのあるアイコン (試しの ailog は、bar で 1 行書いて待ち、panel で押されたことを書く)
+    w, h, px = shot()
+    before = runs(w, px)
+    sh('''cat > /tmp/ailog <<'X'
+#!/bin/sh
+case "$1" in
+  bar) printf '%s\\n' '#1185fe \ue003 @ai.syui.ai'; exec sleep 1000 ;;
+  panel) echo panel >> /tmp/ailog.ran ;;
+esac
+X
+sudo install -m 755 /tmp/ailog /usr/bin/ailog''')
+    time.sleep(7)
+    w, h, px = shot()
+    now = runs(w, px)
+    # 前は aivol、時計、番号。あとは aivol (左へずれる)、新しいもの、時計、番号
+    ok = len(before) == 3 and len(now) == 4 and now[-1] == before[-1] and now[0][1] < now[1][0]
+    blue = lambda r: sum(all(abs(a - b) < 40 for a, b in zip(px(x, y), (0x11, 0x85, 0xfe))) for x in range(r[0], r[1] + 1) for y in range(2, 26))
+    check('a line with words: the icon and the words, at the right end, left of the clock',
+          ok and now[1][1] - now[1][0] > 60 and blue([now[1][0], now[1][0] + 20]) > 10 and blue([now[1][0] + 30, now[1][1]]) == 0, (before, now))
+    vm('shot', wall.OUT + '/label.ppm')
+    if ok:
+        at(now[1][1] - 10, 12)
+        q.click()
+        time.sleep(1)
+        check('  a click on the words runs the panel', 'panel' in sh('cat /tmp/ailog.ran'), sh('cat /tmp/ailog.ran; tail -3 /tmp/aiwm.log'))
 
 
 wall.CONF, wall.steps = CONF, steps

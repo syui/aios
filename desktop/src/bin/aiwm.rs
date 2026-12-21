@@ -95,10 +95,14 @@ const AI: &str = "\u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 9] = ["aifile", "aiclip", "aikey", "aivideo", "aibox", "aibt", "aivol", "aime", "ainotify"];
+const ITEMS: [&str; 10] = ["aifile", "aiclip", "aikey", "aivideo", "aibox", "aibt", "aivol", "aime", "ainotify", "ailog"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;
+/// アイコンのあとのことば: アイコンの押せる幅の右の端から、どれだけ左で書きはじめるか、右の余白、いちばん長い幅
+const LABEL_IN: i32 = 4;
+const LABEL_PAD: i32 = 10;
+const LABEL_MAX: i32 = 200;
 /// パネルとバーのあいだ、画面の端とのあいだ
 const PANEL_GAP: i32 = 6;
 /// 押してからパネルの窓が来るまで待つ時間 (そのあいだにまた押しても、2 つ目は動かさない)
@@ -5004,10 +5008,31 @@ impl Wm {
     /// モニター i のバーのアイコン: (何番目か, 場所)。ai のアイコンは左の端、ほかは時計の左に、書いた順で
     fn item_rects(&self, i: usize) -> Vec<(usize, Rect)> {
         let Some(b) = self.bar_rect(i).filter(|_| !self.full(i)) else { return vec![] };
-        let shown: Vec<usize> = (1..self.items.len()).filter(|&i| !self.items[i].icon.is_empty()).collect();
-        let x0 = self.bar_right(i).1 - 6 - ITEM_W * shown.len() as i32;
-        let right = shown.into_iter().enumerate().map(|(k, i)| (i, Rect { x: x0 + ITEM_W * k as i32, y: b.y, w: ITEM_W, h: b.h }));
-        std::iter::once((0, Rect { x: b.x, y: b.y, w: AI_W, h: b.h })).chain(right).collect()
+        let shown: Vec<(usize, i32)> = (1..self.items.len()).filter(|&i| !self.items[i].icon.is_empty()).map(|i| (i, self.item_w(i))).collect();
+        let mut x = self.bar_right(i).1 - 6 - shown.iter().map(|&(_, w)| w).sum::<i32>();
+        let right = shown.into_iter().map(|(i, w)| {
+            x += w;
+            (i, Rect { x: x - w, y: b.y, w, h: b.h })
+        });
+        std::iter::once((0, Rect { x: b.x, y: b.y, w: AI_W, h: b.h })).chain(right).collect::<Vec<_>>()
+    }
+
+    /// アイコンのあとのことば (長ければ … に)
+    fn item_label(&self, i: usize) -> String {
+        let (_, label, _) = tinted(&self.items[i].icon);
+        match self.text.as_ref() {
+            Some(t) if !label.is_empty() => t.fit(label, LABEL_MAX, BAR_FONT),
+            _ => String::new(),
+        }
+    }
+
+    /// アイコンの押せる幅 (ことばがあれば、それもこみで)
+    fn item_w(&self, i: usize) -> i32 {
+        let label = self.item_label(i);
+        match self.text.as_ref() {
+            Some(t) if !label.is_empty() => ITEM_W - LABEL_IN + t.width(&label, BAR_FONT) + LABEL_PAD,
+            _ => ITEM_W,
+        }
     }
 
     /// モニター i に全画面の窓があって、バーが隠れている
@@ -5031,19 +5056,23 @@ impl Wm {
         self.glass(b, BAR_BG, BAR_A);
         let name = self.app_name(out);
         let labels = self.bar_labels(out);
-        let items = self.item_rects(out);
+        let items: Vec<(usize, Rect, String)> = self.item_rects(out).into_iter().map(|(i, r)| (i, r, if i == 0 { String::new() } else { self.item_label(i) })).collect();
         let (right, rx) = self.bar_right(out);
         let right = right.to_string();
         let Some(t) = self.text.take() else { return };
         let base = b.y + b.h / 2 + 5;
         // 押しているアイコンと、いまのワークスペースの地
         let pill = |fb: &mut fb::Fb, r: Rect| text::round(fb, (r.x + 1, r.y + 3, r.w - 2, r.h - 6), 6, 0xffffff, PILL_A);
-        for (i, r) in items {
+        for (i, r, label) in items {
             if self.panel.is_some_and(|p| (p.item, p.out) == (i, out)) {
                 pill(&mut self.fb, Rect { x: r.x + if i == 0 { 4 } else { 0 }, w: r.w - if i == 0 { 8 } else { 0 }, ..r });
             }
-            let (icon, rgb) = tinted(&self.items[i].icon);
-            t.icon(&mut self.fb, icon, r.x + r.w / 2, r.y + r.h / 2, if i == 0 { AI_FONT } else { ITEM_FONT }, rgb);
+            let (icon, _, rgb) = tinted(&self.items[i].icon);
+            let cx = if i == 0 { r.x + r.w / 2 } else { r.x + ITEM_W / 2 };
+            t.icon(&mut self.fb, icon, cx, r.y + r.h / 2, if i == 0 { AI_FONT } else { ITEM_FONT }, rgb);
+            if !label.is_empty() {
+                t.draw(&mut self.fb, &label, r.x + ITEM_W - LABEL_IN, base, BAR_FONT, FG);
+            }
         }
         // プログラムの名前は太く (少しずらして 2 度)。作業していないモニターでは、うすく (Mac と同じ)
         let here = out == self.at;
@@ -5294,10 +5323,12 @@ fn readable(fd: RawFd) -> bool {
     unsafe { libc::poll(&mut p, 1, 0) > 0 }
 }
 
-/// アイコンの行「#rrggbb 字」を、字と色に (色がなければ、ふつうの色)
-fn tinted(line: &str) -> (&str, u32) {
+/// アイコンの行「#rrggbb 字 ことば」を、字 (1 字目)、そのあとのことば、色に (色がなければ、ふつうの色)
+fn tinted(line: &str) -> (&str, &str, u32) {
     let hex = |h: &str| u32::from_str_radix(h, 16).ok().filter(|_| h.len() == 6);
-    line.strip_prefix('#').and_then(|l| l.split_once(' ')).and_then(|(h, icon)| Some((icon, hex(h)?))).unwrap_or((line, FG))
+    let (rest, rgb) = line.strip_prefix('#').and_then(|l| l.split_once(' ')).and_then(|(h, icon)| Some((icon, hex(h)?))).unwrap_or((line, FG));
+    let n = rest.chars().next().map_or(0, char::len_utf8);
+    (&rest[..n], rest[n..].trim(), rgb)
 }
 
 /// コマンドのプログラムが入っているか (PATH の中か、/ のある名前なら、それが動かせるファイルか)
