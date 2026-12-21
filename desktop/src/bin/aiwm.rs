@@ -90,12 +90,12 @@ const PILL_A: u32 = 52;
 const BAR_FONT: f32 = 14.0;
 const FG: u32 = 0xf2f4fa;
 const DIM: u32 = 0x98a1b6;
-/// ai のアイコン (aifont) と、その押せる幅
-const AI: &str = "\u{e001}";
+/// ai のアイコン (aifont。色は、もとの絵 ai.svg の黄色) と、その押せる幅
+const AI: &str = "#f6e717 \u{e001}";
 const AI_W: i32 = 40;
 const AI_FONT: f32 = 20.0;
 /// バーの右のアイコン: 既定のプログラム (入っているものだけ出る)、字の大きさ、押せる幅、動かしなおすまでの時間
-const ITEMS: [&str; 10] = ["aifile", "aiclip", "aikey", "aivideo", "aibox", "aibt", "aivol", "aime", "ainotify", "ailog"];
+const ITEMS: [&str; 10] = ["ailog", "aifile", "aiclip", "aikey", "aivideo", "aibox", "aibt", "aivol", "aime", "ainotify"];
 const ITEM_FONT: f32 = 16.0;
 const ITEM_W: i32 = 32;
 const ITEM_RETRY_MS: u32 = 5000;

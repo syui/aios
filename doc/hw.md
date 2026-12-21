@@ -743,7 +743,7 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
   影があるのは浮いた窓だけ。作業中でない窓は、ボタンが灰色で、名前も帯も暗い。全画面と壁紙の窓には何もつかない
 - タブ (`layout tabbed`) は、その帯を窓の数に分けたもの
 - 飾りはどの窓も aiwm が描く: `zxdg_decoration_manager_v1` と、GTK 3 の見る `org_kde_kwin_server_decoration_manager` に server side と答える
-- バーはうしろが透ける。左に ai のアイコン (aifont の U+E001) と作業中のプログラムの名前 (.desktop の Name か、app_id の最後のところ。
+- バーはうしろが透ける。左に ai のアイコン (aifont の U+E001。色はもとの絵の黄色 #f6e717) と作業中のプログラムの名前 (.desktop の Name か、app_id の最後のところ。
   窓がなければ aios)、右に item のアイコン、時計、ワークスペースの番号
 - ai のアイコンを押すと `aiwm panel` (desktop/src/lib/about.rs): カーネルの版、チップ、GPU、メモリ、ディスク、起動からの時間
 - 角は、窓を描く前にとっておいた四すみの絵とまぜて丸くする。plane に出す GPU の窓でも、あけた穴の不透明さが同じようにまざる
@@ -818,7 +818,7 @@ bindsym $mod+t exec aiterm --opacity 1          # 同じキーは、あとに書
 ### バーのアイコンと、押すと出る窓 (item)
 
 Mac のメニューバーのように、時計の左にアイコンが並び、押すとその下に小さな窓が出る。もう一度押すか、外を押すか、Esc で消える。
-`bar { }` に何も書かなければ `aifile` (ファイル。押すと、ふつうの窓が開く。Mod+o でも)、`aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aivideo` (録画と配信)、`aibox` (部屋: 新しい端末の開くところ。doc/tools.md)、`aibt` (Bluetooth)、`aivol` (音量)、`aime` (日本語入力。doc/tools.md)、`ainotify` (知らせ)、`ailog` (atproto のアカウント。いちばん右) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
+`bar { }` に何も書かなければ `ailog` (atproto のアカウント)、`aifile` (ファイル。押すと、ふつうの窓が開く。Mod+o でも)、`aiclip` (クリップボードの履歴)、`aikey` (キーの入れかえ)、`aivideo` (録画と配信)、`aibox` (部屋: 新しい端末の開くところ。doc/tools.md)、`aibt` (Bluetooth)、`aivol` (音量)、`aime` (日本語入力。doc/tools.md)、`ainotify` (知らせ) で、入っているものだけが出る (あとで入れても 5 秒ほどで出る)。
 aiwm が決めているのは次の 4 つだけなので、ほかのプログラムも `item 名前` で足せる:
 
 - `名前 bar` を動かしておき、標準出力に 1 行書くたびに、その 1 字目 (aifont にある Nerd Fonts の字) をアイコンにする (「#5fd7ff 字」なら、その色で)。
@@ -836,7 +836,7 @@ aiwm が決めているのは次の 4 つだけなので、ほかのプログラ
 ailog (ai/log。`--features wayland` で作ったもの) の `ailog bar` と `ailog panel`。aios はアイのコンピュータなので、ログインするのは
 bot ではなく、ふつうのアカウント (`ailog login` / `ailog oauth` と同じところに残る)。
 
-- アイコンは Bluesky の蝶 (aifont の U+E003)。ログインしていなければ灰色、していれば青で、右に `@handle`
+- 右のアイコンのいちばん左。Bluesky の蝶 (aifont の U+E003) で、ログインしていなければ白 (ほかのアイコンと同じ)、していれば青で、右に `@handle`
 - 押すと、ログインしていなければ handle、password、pds の欄 (名前は、空の欄の中にうすく)。pds は handle から決まる
   (handleDomains。手で書きかえたらそのまま)。PDS がメールのコードを求めたら、code の欄が出る。Tab と ↑ ↓ で欄を動き、Enter で次の欄へ、
   さいごの欄ならログイン。Ctrl+U で欄を消し、Ctrl+V で aiclip のクリップボードを貼る。パスワードは残さない (トークンだけ)
