@@ -1,0 +1,16 @@
+# aish-notify: 画面の右上に知らせのカードを出すのを AI (aish --mcp) が使うプラグイン (ツール notify)。出すのは ainotify
+pkgname=aish-notify
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugin to show notices with ainotify'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+license=('MIT')
+depends=('base>=0.0.1.r1605' 'ainotify')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-notify.rc)
+_plugins=(notify)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() { . "$startdir/../aish-plugin.sh"; plugin_package; }

@@ -1,5 +1,6 @@
 #!/bin/sh
-# ainotify を確かめる: aios の中で sh test/ainotify.sh [AINOTIFY]。自分だけの置き場で動かし、画面はなくてよい (カードの窓は出せない)
+# ainotify を確かめる: aios の中で sh test/ainotify.sh [AINOTIFY [PLUGINS]]。自分だけの置き場で動かし、画面はなくてよい (カードの窓は出せない)
+#   PLUGINS (aish-notify のあるディレクトリ) があれば、aish --mcp のツール notify も ($AISH、なければ aish で)
 # 見ること:
 #   - 動いていなければ、そう言う。バーのアイコンは、ベル、まだ見ていないものがあれば金色の鳴るベル、出さないときは灰色の消したベル
 #   - カードは 3 つまで、新しいものが上。同じ ID は同じ場所に上書き (一覧には両方)。--keep でなければ設定の show 秒で消える
@@ -10,8 +11,10 @@
 #     ものは、handle としては出さない。初めての人のカードは、ailog が答えるまで (4 秒まで) 出さない
 #   - 自分は ailog でログインしているアカウント。atproto の通知 (ailog notify listen) が知らせになり、atproto off で止まる
 #   - follow は ailog watch の行を、人ごとのカードにする。follow を止めれば ailog watch も止まる
+#   - aish のツール notify: 出す (by、id、keep、live)、ようす、list、clear
 # atproto のことは、みな試しの ailog ($D/bin/ailog) が答える (ネットにも、ほんとうのログインにも行かない)
 N=${1:-ainotify}
+P=${2:-}
 D=$(mktemp -d); export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config XDG_CACHE_HOME=$D/cache
 C=$XDG_CONFIG_HOME/ai.syui.os/notify/config
 mkdir -p "$XDG_RUNTIME_DIR" "${C%/*}" "$D/bin"
@@ -33,6 +36,7 @@ case "\$1 \$2" in
 esac
 FAKE
 chmod 755 "$D/bin/ailog"
+case $N in */*) ln -s "$(cd "${N%/*}" && pwd)/${N##*/}" "$D/bin/ainotify" ;; esac
 export PATH="$D/bin:$PATH"
 BELL=$(printf '\363\260\202\232') RING=$(printf '\363\260\202\236') OFF=$(printf '\363\260\202\233')
 bad=0
@@ -182,6 +186,28 @@ kill $fp
 till '! kill -0 "$(cat "$D/watch.pid")" 2> /dev/null'
 ok "  follow stopped: ailog watch stops too" "$(kill -0 "$(cat "$D/watch.pid")" 2> /dev/null && echo running)" ""
 "$N" clear
+
+if [ -n "$P" ] && [ -x "$P/aish-notify" ]; then
+  mkdir -p "$D/plug" && cp "$P/aish-notify" "$D/plug/" && echo 'plugin aish-notify' > "$D/n.rc"
+  # aish --mcp に JSON-RPC の行を渡して、答えの行 (1 行に 1 つ)
+  mcp() {
+    { printf '%s\n' '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}'
+      i=1; for a; do printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"notify","arguments":%s}}\n' $i "$a"; i=$((i + 1)); done
+    } | AISH_PLUGIN_PATH="$D/plug" HOME="$D" "${AISH:-aish}" --mcp "$D/n.rc" 2> "$D/mcp.err"
+  }
+  out=$(mcp '{"text":"ツールから","by":"ai.test","id":"t1","keep":true}' '{"text":"-n も字","keep":true,"live":true}' '{}' '{"list":2}')
+  till '[ "$(card)" = "-n も字 ツールから " ]'
+  ok "aish notify: send, the text as it is" "$(card)" "-n も字 ツールから "
+  has "  by a handle" "$("$N")" '"by":"ai.test","handle":true,"id":"t1","keep":true'
+  has "  live" "$("$N")" '"keep":true,"live":true'
+  has "  with nothing: the state" "$(echo "$out" | grep '"id":3,')" '\"on_air\":false'
+  has "  list" "$(echo "$out" | grep '"id":4,')" '\"notes\":[{'
+  mcp '{"clear":"t1"}' > /dev/null
+  ok "  clear ID" "$(card)" "-n も字 "
+  mcp '{"clear":"all"}' > /dev/null
+  ok "  clear all" "$(card)" ""
+  ok "  no errors" "$(echo "$out" | grep -c '"isError":true')" 0
+fi
 
 if command -v aibox > /dev/null; then
   box() { aibox -w "$XDG_RUNTIME_DIR" -- "$N" "$@" 2>&1; }

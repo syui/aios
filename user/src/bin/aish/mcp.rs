@@ -30,6 +30,11 @@ pub fn stopped() -> bool {
 /// 既定の時間切れ (ms)
 /// (Claude Code は MCP のツールの答えを 60 秒しか待たない。それより前に止めて、bg を使うように言う)
 const TIMEOUT_MS: u64 = 50_000;
+
+/// この機械のスピーカーと画面に出すツール (aish-voice、aish-notify)。部屋を選んでいても、外のプラグインで動かす
+/// (部屋の中からは、声と知らせの口が見えない。出る先は、いつも外の机)
+const DESK: [&str; 2] = ["voice", "notify"];
+
 /// timeout_ms はこれまで (AISH_MCP_MAX_MS で変えられる)。Claude Code が 60 秒であきらめたあとも run が続くと、
 /// あとから来た要求もみな待たされて時間切れになる (120000 を渡した find / で、3 つ続けて答えられなかった)。
 /// 止めてから答えるまでにも数秒かかることがある (ディスクを読んでいる find は SIGKILL ですぐには終わらない) ので、
@@ -373,14 +378,14 @@ impl Shell {
     fn mcp_call(&mut self, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or("");
         let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
-        // room という引数を持つツールは、自分で部屋のことをする (窓は、部屋の外にしかない)
-        let goes = self.mcp_tools().iter().any(|t| t["name"] == name && !t["inputSchema"]["properties"]["room"].is_null());
+        // room という引数を持つツールは、自分で部屋のことをする (窓は、部屋の外にしかない)。声と知らせも、外で
+        let goes = DESK.contains(&name) || self.mcp_tools().iter().any(|t| t["name"] == name && !t["inputSchema"]["properties"]["room"].is_null());
         let mut r = if room::inside() && !goes && name != "room" {
             quiet(room::call(name, &args))
         } else if let Some(e) = self.unknown_argument(name, &args) {
             json!({ "error": e })
         } else if name == "room" {
-            let here = self.mcp_tools().into_iter().filter(|t| t["inputSchema"]["properties"]["room"].is_null()).filter_map(|t| t["name"].as_str().map(String::from)).filter(|n| n != "room");
+            let here = self.mcp_tools().into_iter().filter(|t| t["inputSchema"]["properties"]["room"].is_null()).filter_map(|t| t["name"].as_str().map(String::from)).filter(|n| n != "room" && !DESK.contains(&n.as_str()));
             room::tool(args["name"].as_str().unwrap_or(""), &here.collect::<Vec<_>>())
         } else if name == "run" {
             if args["bg"].as_bool().unwrap_or(false) { self.mcp_bg(&args) } else { quiet(self.mcp_run(&args)) }

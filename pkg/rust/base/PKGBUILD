@@ -19,6 +19,7 @@ optdepends=('aish-code: コードを書くための aish のプラグイン (edi
             'aish-vim: 画面の vim を AI が使う (aish --mcp のツール vim)'
             'aish-term: 画面の aiterm を AI が使う (aish --mcp のツール term)'
             'aish-voice: 声で話す (aish --mcp のツール voice)'
+            'aish-notify: 画面の右上に知らせを出す (aish --mcp のツール notify)'
             'aish-sys: aios の様子を見る aish のプラグイン (プロセス、カーネルのメッセージ、ログ)'
             'aish-ai: コマンドでない行を AI に渡す aish のプラグイン')
 makedepends=('rustup')
@@ -48,7 +49,7 @@ build() {
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
   cargo build --release --target $CARCH-unknown-linux-musl
   # aish の基本のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
-  # (aish-powerline は ~/.aishrc で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-voice、aish-sys、aish-ai
+  # (aish-powerline は ~/.aishrc で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
   cd ../shell
   cargo build --release --target $CARCH-unknown-linux-musl -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-powerline
 }

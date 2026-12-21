@@ -1,5 +1,5 @@
 # aish のプラグイン (aish とは別のプログラム。1 行 1 つの JSON で話す。README.md)。パッケージは base (complete suggest highlight
-# time pick powerline) と、pkg/rust の aish-code、aish-vim、aish-term、aish-voice、aish-sys、aish-ai
+# time pick powerline) と、pkg/rust の aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
 #   plugin:   SDK (aish-plugin クレート)。プラグインはこれを使って書く
 #   complete: Tab の補完              suggest: グレーの候補 (履歴から)
 #   highlight: 打っている行の色 (zsh-syntax-highlighting)   time: 長くかかったものの時間としくじった終了コード
@@ -11,6 +11,7 @@
 #   vim:      画面で動いている vim を使う: 開く、置きかえる、ex コマンド、キー (tools だけ。AI が使う)
 #   term:     aiterm の窓を外から使う: 開く、打つ、出るのを待つ、画面を字で読む (tools だけ。AI が使う)
 #   voice:    声で話す、とめる (tools だけ。鳴らすのは aivoice)
+#   notify:   画面の右上に知らせのカードを出す、消す (tools だけ。出すのは ainotify)
 #   fix:      ビルドのエラーを番号つきの一覧に (vim の quickfix)。うしろでビルドして待てる
 #   sys:      aios の様子 (まとめ、プロセス、カーネルのメッセージ、ログ、BKL、strace)
 #   claude:   見つからなかったコマンドの行を Claude に   local: claude が答えなかったら、このマシンの AI (llama-server) に
@@ -18,7 +19,7 @@
 #   powerline: powerline のプロンプト (~/.aishrc の plugin aish-powerline で読む)
 [workspace]
 resolver = "2"
-members = ["plugin", "complete", "suggest", "highlight", "time", "pick", "edit", "wait", "fetch", "git", "vim", "term", "voice", "map", "fix", "sys", "pkg", "claude", "local", "vm", "powerline"]
+members = ["plugin", "complete", "suggest", "highlight", "time", "pick", "edit", "wait", "fetch", "git", "vim", "term", "voice", "notify", "map", "fix", "sys", "pkg", "claude", "local", "vm", "powerline"]
 
 [workspace.package]
 version = "0.0.1"

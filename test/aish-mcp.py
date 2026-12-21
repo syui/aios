@@ -253,7 +253,15 @@ HOME=$PWD exec "$@"
 ''' % work)
 os.chmod(work + '/bin/aibox', 0o755)
 open(work + '/rooms/den/in', 'w').write('here\n')
-q = subprocess.Popen([work + '/aish', '--mcp', '--json', work + '/my.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(env, PATH=work + '/bin:' + env['PATH']))
+# 声と知らせのツール (ここでは試しの notify) は、部屋を選んでいても外のプラグインで動く
+open(work + '/plug/aish-desk', 'w').write('''#!/bin/sh
+read l
+echo '{"name": "desk", "tools": [{"name": "notify", "description": "d", "inputSchema": {"type": "object", "properties": {}}}]}'
+while read l; do echo "{\\"at\\": \\"$(pwd)\\"}"; done
+''')
+os.chmod(work + '/plug/aish-desk', 0o755)
+open(work + '/room.rc', 'w').write('plugin aish-edit\nplugin aish-map\nplugin aish-wait\nplugin aish-desk\n')
+q = subprocess.Popen([work + '/aish', '--mcp', '--json', work + '/room.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(env, PATH=work + '/bin:' + env['PATH']))
 n = iter(range(2, 1000))
 do = lambda tool, /, **a: ask(next(n), 'tools/call', {'name': tool, 'arguments': a})['result']['structuredContent']
 ask(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '0'}})
@@ -265,6 +273,9 @@ check('  no such room', 'no such room' in r.get('error', '') and do('room').get(
 do('run', cmd='cd /')
 r = do('room', name='den')
 check('go into a room', r.get('room') == 'den' and os.path.realpath(r.get('pwd', '')) == den, str(r))
+check('  notify is not said to be missing there', 'notify' not in r.get('not_there', []), str(r))
+r = do('notify')
+check('  notify runs outside', os.path.realpath(r.get('at', '')) == os.path.realpath(work), str(r))
 r = do('run', cmd='cat in; cd sub; X=1')
 check('  run there', r.get('out') == 'here\n' and r.get('room') == 'den' and r.get('pwd', '').endswith('/den/sub'), str(r))
 r = do('run', cmd='echo $X; pwd')

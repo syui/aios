@@ -17,6 +17,7 @@
   {"name":"ainotify","skip":"aios"},
   {"name":"aish-ai","skip":"aios"},
   {"name":"aish-code","skip":"aios"},
+  {"name":"aish-notify","skip":"aios"},
   {"name":"aish-sys","skip":"aios"},
   {"name":"aish-term","skip":"aios"},
   {"name":"aish-vim","skip":"aios"},

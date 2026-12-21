@@ -82,6 +82,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aish-notify"
+version = "0.0.1"
+dependencies = [
+ "aish-plugin",
+]
+
+[[package]]
 name = "aish-pick"
 version = "0.0.1"
 dependencies = [

@@ -494,7 +494,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 ### 声 (aivoice)
 
 `ap -S aivoice`。文や音を頼むと、順番に 1 つずつ鳴らす (desktop/src/bin/aivoice.rs)。頼むのは人でも AI でもよく
-(aish のツール `voice`)、ゲームの体や字幕は、できごとを聞いて動く。音は aios が鳴らすので、ゲームの中に鳴らすしくみはいらない。
+(aish のツール `voice`。部屋を選んでいても外で動く)、ゲームの体や字幕は、できごとを聞いて動く。音は aios が鳴らすので、ゲームの中に鳴らすしくみはいらない。
 
 ```sh
 aivoice say -w こんにちは          # 声の元に作らせて鳴らす
@@ -858,6 +858,10 @@ ainotify list / listen / quiet on|off         # 一覧、来たものを JSON �
 ainotify atproto on|off                       # 自分 (ailog でログインしているアカウント) あての atproto の通知を知らせにするか
 ainotify follow syui.ai ai.syui.ue.chat       # その人の新しい記録を出しつづける (配信のコメント)
 ```
+
+AI は aish のツール `notify` (`ap -S aish-notify`) で同じことをする: `text`、`by`、`id`、`keep`、`live` で出し、`clear` (ID か `all`) で
+消し、`list` でさいごの知らせ、何も渡さなければ、いまのようす。aish は `notify` と `voice` を、部屋 (aibox) を選んでいても外の
+プラグインで動かす (カードと声は外の画面とスピーカーに出る。部屋の中からは、その口が見えない)
 
 - カードは 3 つまでで、新しいものが上。字は 4 行まで (あとは …)。カードの窓 (app_id が `名前.card`) は、aiwm が 1 つ目のモニターの
   右の列 (幅 400、バーの下から画面の下まで) にだけ出す。窓が大きくても、列からはみ出すところは出さず、入らない窓は出さない。ベルは、まだ見ていない知らせがあると金色に、出さないときは灰色の
