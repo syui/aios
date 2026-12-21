@@ -842,31 +842,39 @@ ainotify send --keep --id comment --by syui …  # 消えない。同じ ID は�
 ainotify send --live …                        # 録画中・配信中にも出してよいもの
 ainotify clear [ID]                           # カードから消す
 ainotify list / listen / quiet on|off         # 一覧、来たものを JSON の行で、今は出さない
+ainotify atproto on|off                       # 自分 (ailog でログインしているアカウント) あての atproto の通知を知らせにするか
 ainotify follow syui.ai ai.syui.ue.chat       # その人の新しい記録を出しつづける (配信のコメント)
 ```
 
 - カードは 3 つまでで、新しいものが上。字は 4 行まで (あとは …)。ベルは、まだ見ていない知らせがあると金色に、出さないときは灰色の
-  消したベルに。押すと一覧 (さいごの 8 つ) と「今は出さない」のスイッチと「カードを消す」
+  消したベルに。押すと一覧 (さいごの 8 つ)、「今は出さない」のスイッチ、自分 (@handle とアバター) と「atproto の通知」のスイッチ、
+  「カードを消す」
 - 録画中と配信中 (`$XDG_RUNTIME_DIR/aivideo.state`) は、`--live` のついた知らせだけをカードに出す。ほかのものは一覧にだけ入る
   (見せるつもりのないものが映らないように)。始まったときに出ていたものも隠す
 - 受け口は `ainotify bar` (aiwm が動かす)。`$XDG_RUNTIME_DIR/ainotify/door` は自分だけのもの (0600)。砂場 (aibox) の中のものは、
   `aibox -w $XDG_RUNTIME_DIR` で見せたときだけ届き、できるのは send だけ (一覧も、出ているものも読めない)
+- atproto のことは、みな ailog に頼む (ainotify は atproto と話さず、鍵もファイルも持たない。ailog が AT Protocol の口)。
+  自分は `ailog pds session` の handle で、aios ではアイ (`ailog oauth ai.syui.ai -s syu.is`、`--bot` なし)。ログインしていなければ
+  自分はなく、1 分ごとと「atproto の通知」を入れたときに見なおす
 - `--by` が atproto の handle の形 (点で分けた名前。`syui.ai`、`ai.syui.ai` など。頭の `@` はあってもなくてもよい) なら、
-  名前を `@ai.syui.ai` のように出し、その人のアバターをカードの左に丸く、一覧にも小さく出す (知らせの JSON は `"handle": true`)。取るのは受け口で、うしろで handle → DID → PDS の `app.bsky.actor.profile` (rkey `self`) の `avatar` の blob
-  (`com.atproto.sync.getBlob`。JPEG か PNG、4 MB まで)。まん中の正方形を 64x64 にして `~/.cache/ai.syui.os/notify/avatar/HANDLE.ppm`
-  に覚え、1 日たつまで使う (古ければ、それを出しながら取りなおす。取れなければ 1 時間あけて試し、そのあいだはベル。アバターを
-  消した人のものは消す)。取りに行くのは、その人の知らせが来たときだけ。砂場の中から送られたものは、handle の形でも handle としては出さず
-  (@ もアバターもない)、取りに行かない (handle に字を入れて外へ知らせる道にならないように)。`follow` で出すものは、みな handle なのでアバターがつく
+  名前を `@ai.syui.ai` のように出し、その人のアバターをカードの左に丸く、一覧にも小さく出す (知らせの JSON は `"handle": true`)。
+  絵は受け口がうしろで `ailog avatar HANDLE` に聞いたもの (ailog が at-uri の形で置いた `~/.config/ai.syui.log/at/DID/blob/CID`。
+  JPEG か PNG、4 MB まで)。まん中の正方形を 64x64 にしてカードに出し、1 日たつまで聞きなおさない (聞けなければ 1 時間あけて試し、
+  そのあいだはベル)。聞きに行くのは、その人の知らせが来たときだけ。砂場の中から送られたものは、handle の形でも handle としては
+  出さず (@ もアバターもない)、聞きに行かない (handle に字を入れて外へ知らせる道にならないように)
+- atproto の通知: 自分がいて `atproto on` (既定) のあいだ、`ailog notify listen -r mention -r reply -r quote` を動かし、来たものを
+  その人の handle とアバターで知らせにする (見たことにするのは ailog。`--live` はつけない)。種類は設定の `reasons` で変えられる
+  (like、repost、follow は「いいね」などの字に)。`atproto off` でとめる
 - 設定は `~/.config/ai.syui.os/notify/config`: `quiet` (on / off)、`show` (カードに出しておく秒、8)、`avatar` (on / off。off なら
-  アバターを取りに行かない。@ はつく)
+  アバターを聞きに行かない。@ はつく)、`atproto` (on / off、on)、`reasons` (mention reply quote)
 - `follow HANDLE[,HANDLE...] [COLLECTION] [--every 秒]` は atproto のアカウントの公開の記録を見張る (既定は `app.bsky.feed.post` を
-  3 秒おき)。handle → DID は public.api.bsky.app の resolveHandle、DID → PDS は plc.directory (did:web はそのホスト)、記録は PDS の
-  listRecords で、どれも鍵は要らない (取るのは aios の `fetch`)。はじめにあるものは出さず、増えたものだけを古い順に。字は記録の text、
+  3 秒おき)。見張るのは `ailog watch` で、ログインは要らない。はじめにあるものは出さず、増えたものだけを古い順に。字は記録の text、
   textContent、title、description のはじめのもので、160 字まで。人ごとにカード 1 枚 (ID `follow:HANDLE`) で、新しいものはその場所に
   上書きし、消えない。もう公開されているものなので、配信中も出す (`--live`)。ゲームの `/atproto live notify` と同じ決まり
 - 知らせは覚えておくだけで、ファイルには書かない (さいごの 100 個。aiwm を起こしなおすと消える)
 - たしかめ: `sh test/ainotify.sh` (aios の中で。画面なし) と `test/aiwm-notify.py --kernel .` (カードの場所、押したものが
-  下の窓に届くか、録る口の絵、録画中のふるまい、アバター、ベルの窓)。どちらも覚えた顔を置いておき、ネットには行かない
+  下の窓に届くか、録る口の絵、録画中のふるまい、アバター、ベルの窓とスイッチ)。どちらも試しの ailog を置き、ネットにも、
+  ほんとうのログインにも行かない
 
 ### クリップボード (aiclip) と、キーの入れかえ (aikey)
 

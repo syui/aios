@@ -6,8 +6,8 @@
 #   - カードはキーボードをとらず、押したものは下の窓に届く。録る口 (aivideo が使うもの) の絵にも入っている
 #   - --keep でなければ、設定の show 秒で消える。録画中・配信中は --live のものだけ。clear で消える
 #   - ベルを押すと、その下に一覧の窓。開くと金色でなくなり、スイッチで「今は出さない」
-#   - --by が atproto の handle なら、カードの左に丸くその人のアバター
-import importlib.util, hashlib, os, re, time
+#   - --by が atproto の handle なら、カードの左に丸くその人のアバター (ailog avatar の答えた絵。VM の ailog は試しのもの)
+import importlib.util, hashlib, os, re, struct, time, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location('fl', ROOT + '/test/aiwm-float.py')
@@ -26,7 +26,21 @@ output * bg #203040 solid_color
 bindsym Mod1+a exec /tmp/wlprobe a a04040 > /tmp/a.log
 '''
 wall.BINS.append('ainotify')
-wall.PREP = 'sudo cp /tmp/ainotify /usr/bin/; mkdir -p ~/.config/ai.syui.os/notify; echo "show 2" > ~/.config/ai.syui.os/notify/config'
+wall.PREP = r'''sudo cp /tmp/ainotify /usr/bin/; mkdir -p ~/.config/ai.syui.os/notify; echo "show 2" > ~/.config/ai.syui.os/notify/config
+cat > /tmp/ailog <<'X'
+#!/bin/sh
+case "$1" in
+  avatar) printf '{"handle":"%s","path":"/tmp/ai.test.png"}\n' "$2" ;;
+  *) echo 'not logged in' >&2; exit 1 ;;
+esac
+X
+sudo install -m 755 /tmp/ailog /usr/bin/ailog'''
+
+
+def png(w, h, rgb):
+    raw = b''.join(b'\0' + bytes(rgb) * w for _ in range(h))
+    chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
 
 
 def sh(cmd, secs=30):
@@ -128,11 +142,10 @@ def steps(q):
     time.sleep(0.8)
     check('clear: the cards go', shot()[2](*inside(50)) == A, shot()[2](*inside(50)))
 
-    # atproto の handle なら、左に丸くアバター (覚えたものを置いておく。VM はネットに行かない)
-    ppm = wall.OUT + '/ai.test.ppm'
-    open(ppm, 'wb').write(b'P6\n64 64\n255\n' + bytes([0xe0, 0x20, 0x20]) * 4096)
-    vm('put', ppm, '/tmp/ai.test.ppm')
-    sh('mkdir -p ~/.cache/ai.syui.os/notify/avatar; cp /tmp/ai.test.ppm ~/.cache/ai.syui.os/notify/avatar/')
+    # atproto の handle なら、左に丸くアバター (試しの ailog が /tmp/ai.test.png と答える。VM はネットに行かない)
+    face_png = wall.OUT + '/ai.test.png'
+    open(face_png, 'wb').write(png(64, 64, (0xe0, 0x20, 0x20)))
+    vm('put', face_png, '/tmp/ai.test.png')
     sh(N + 'send --keep --by ai.test アバターのある人')
     time.sleep(1.2)
     w, h, px = shot()
@@ -155,6 +168,10 @@ def steps(q):
     q.click()
     time.sleep(0.5)
     check('  the switch: do not disturb', sh(N + 'quiet') == 'on', sh(N + 'quiet'))
+    q.move(0, 64 - 23)
+    q.click()
+    time.sleep(0.5)
+    check('  the switch under it: atproto notifications', sh(N + 'atproto') == 'off', sh(N + 'atproto'))
     sh(N + 'send --keep 静か')
     time.sleep(0.8)
     q.tap('esc')

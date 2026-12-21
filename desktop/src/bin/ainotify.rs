@@ -4,21 +4,24 @@
 //   ainotify list [N]            さいきんの知らせ (1 行に 1 つの JSON、古いものから)
 //   ainotify listen              来た知らせと、カードから消えたもの (1 行に 1 つの JSON)
 //   ainotify quiet [on|off]      今は出さない (知らせは一覧にだけ入る)
+//   ainotify atproto [on|off]    atproto の通知 (ailog でログインしている自分あての mention、reply、quote) を知らせにするか
 //   ainotify follow HANDLE[,HANDLE...] [COLLECTION] [--every SEC]
 //                                その人 (atproto のアカウント) の新しい記録を、カードに出しつづける (既定は app.bsky.feed.post を 3 秒おき)。
-//                                公開の listRecords を読むだけで、鍵は要らない。はじめにあるものは出さず、増えたものだけを古い順に。
-//                                人ごとにカード 1 枚で、新しいものはその場所に上書き、消えない。公開されたものなので、配信中も出す
+//                                `ailog watch` の公開の記録を読むだけで、ログインは要らない。はじめにあるものは出さず、増えたものだけを
+//                                古い順に。人ごとにカード 1 枚で、新しいものはその場所に上書き、消えない。公開されたものなので、配信中も出す
 //   ainotify                     いまのようす (カードに出ているもの、出さないか、まだ見ていない数)
 //   ainotify bar / panel         aiwm が動かす。bar が受け口になり、カードの窓も出す。panel はベルを押すと出る窓 (一覧とスイッチ)
 // 同じ ID の知らせは、カードの同じ場所に上書きする。--keep でなければ、カードからは数秒で消える (設定の show、8 秒)。
 // カードは 3 つまでで、新しいものが上。窓の app_id は ainotify.card で、aiwm はそれを右上 (バーの下) のいちばん上に置き、
 // キーもポインタも渡さない (押したものは下の窓に届く)。aiwm の絵なので、録画や配信 (aivideo) にも入る。
 // 録画中と配信中は、--live のついた知らせだけをカードに出す (ほかは一覧にだけ。見せるつもりのないものが映らないように)
-// --by が atproto の handle (syui.ai や @syui.ai) なら @syui.ai と出し、その人のアバターを丸くカードと一覧に出す (handle → DID → PDS の
-// app.bsky.actor.profile の avatar。JPEG か PNG)。うしろで取り、~/.cache/ai.syui.os/notify/avatar/HANDLE.ppm に 64x64 で覚えて、
-// 1 日たつまで使う (取れなければ 1 時間ごとに試す。そのあいだはベル)。砂場の中から知らせたものは、取りに行かない
+// atproto のことは、みな ailog に頼む (ainotify は atproto と話さず、鍵も持たない)。自分は `ailog pds session` の handle (ailog で
+// ログインしているアカウント)。--by が atproto の handle (syui.ai や @syui.ai) なら @syui.ai と出し、その人のアバターを丸くカードと
+// 一覧に出す。絵は `ailog avatar` が ailog の置き場 (at-uri の形、DID/blob/CID) に置いたもの (JPEG か PNG)。うしろで聞き、1 日たつまで
+// 使う (取れなければ 1 時間ごとに試す。そのあいだはベル)。砂場の中から知らせたものは、聞きに行かない
 // 受け口は $XDG_RUNTIME_DIR/ainotify/door (自分だけ)。砂場 (aibox) の中のプログラムは send だけ
-// 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、avatar (on か off。off なら取りに行かない)
+// 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、avatar (on か off。off なら取りに行かない)、
+// atproto (on か off。既定は on)、reasons (知らせにする通知の種類。既定は mention reply quote。ほかに like repost follow)
 #[path = "../lib/glyph.rs"]
 mod glyph;
 #[path = "../lib/keys.rs"]
@@ -41,7 +44,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio, exit};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -106,7 +109,13 @@ struct Config {
     quiet: bool,
     show: u64,
     avatar: bool,
+    atproto: bool,
+    reasons: Vec<String>,
 }
+
+/// atproto の通知のうち、知らせにするもの (設定の reasons がなければ)
+const REASONS: [&str; 3] = ["mention", "reply", "quote"];
+const ALL_REASONS: [&str; 6] = ["mention", "reply", "quote", "like", "repost", "follow"];
 
 fn config_path() -> PathBuf {
     place::config("notify").join("config")
@@ -114,7 +123,7 @@ fn config_path() -> PathBuf {
 
 impl Config {
     fn load() -> Config {
-        let mut c = Config { quiet: false, show: 8, avatar: true };
+        let mut c = Config { quiet: false, show: 8, avatar: true, atproto: true, reasons: REASONS.map(String::from).to_vec() };
         for l in std::fs::read_to_string(config_path()).unwrap_or_default().lines() {
             let l = l.trim();
             let Some((k, v)) = l.split_once(char::is_whitespace).filter(|_| !l.starts_with('#')) else { continue };
@@ -122,6 +131,8 @@ impl Config {
                 ("quiet", v) => c.quiet = v == "on",
                 ("show", v) => c.show = v.parse().map_or(c.show, |v: u64| v.clamp(1, 3600)),
                 ("avatar", v) => c.avatar = v != "off",
+                ("atproto", v) => c.atproto = v != "off",
+                ("reasons", v) => c.reasons = v.split([' ', ',']).filter(|r| ALL_REASONS.contains(r)).map(String::from).collect(),
                 _ => eprintln!("ainotify: unknown setting {}", k),
             }
         }
@@ -191,6 +202,12 @@ struct Hub {
     avatar: bool,
     faces: HashMap<String, Face>,
     face_gen: u64,
+    /// atproto の通知を知らせにするか、その種類、自分 (ailog でログインしている handle。していなければ None)
+    atproto: bool,
+    reasons: Vec<String>,
+    me: Option<String>,
+    /// 自分をすぐ見なおす (atproto の通知を入れたとき。ログインしたあとなど)
+    look: bool,
 }
 
 impl Hub {
@@ -272,8 +289,23 @@ impl Hub {
         n.handle.then(|| self.faces.get(&n.by.to_ascii_lowercase())).flatten().and_then(|f| f.px.clone())
     }
 
+    /// その handle の顔の絵のファイル (ailog の置き場。一覧の窓が読む)
+    fn face_file(&self, handle: &str) -> Option<String> {
+        self.faces.get(&handle.to_ascii_lowercase()).and_then(|f| f.file.clone())
+    }
+
+    /// 一覧に出す知らせ: handle なら、その人の顔の絵のファイルも
+    fn note_json(&self, n: &Note) -> Value {
+        let mut v = n.json();
+        if let Some(f) = n.handle.then(|| self.face_file(&n.by)).flatten() {
+            v["face"] = f.into();
+        }
+        v
+    }
+
     fn status(&self, air: bool) -> Value {
-        json!({ "card": self.card(air).iter().map(Note::json).collect::<Vec<_>>(), "quiet": self.quiet, "unread": self.unread, "on_air": air, "listeners": self.listeners.len() })
+        let me = self.me.as_ref().map(|h| json!({ "handle": h, "face": self.face_file(h) }));
+        json!({ "card": self.card(air).iter().map(Note::json).collect::<Vec<_>>(), "quiet": self.quiet, "unread": self.unread, "on_air": air, "listeners": self.listeners.len(), "atproto": self.atproto, "me": me })
     }
 }
 
@@ -335,20 +367,27 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
         }
         h.tell(json!({ "event": "quiet", "on": on }));
         json!({ "quiet": on })
+    } else if let Some(on) = v["atproto"].as_bool() {
+        set_config("atproto", if on { "on" } else { "off" }).map_err(io)?;
+        let mut h = lock(hub);
+        h.atproto = on;
+        h.look = true;
+        h.tell(json!({ "event": "atproto", "on": on }));
+        json!({ "atproto": on })
     } else if is("seen") {
         lock(hub).unread = 0;
         json!({ "unread": 0 })
     } else if is("list") {
         let n = v["list"].as_u64().unwrap_or(20).min(HISTORY as u64) as usize;
         let h = lock(hub);
-        let notes: Vec<Value> = h.notes.iter().skip(h.notes.len().saturating_sub(n)).map(Note::json).collect();
+        let notes: Vec<Value> = h.notes.iter().skip(h.notes.len().saturating_sub(n)).map(|n| h.note_json(n)).collect();
         let mut s = h.status(on_air());
         s["notes"] = notes.into();
         s
     } else if is("status") {
         lock(hub).status(on_air())
     } else {
-        return Err("send, clear, quiet, seen, list, listen or status".into());
+        return Err("send, clear, quiet, atproto, seen, list, listen or status".into());
     };
     poke(wake);
     to.write_all(format!("{}\n", a).as_bytes()).map_err(io)
@@ -474,7 +513,9 @@ fn serve(icons: bool) -> ! {
     }
     let (wake_r, wake) = (fds[0], fds[1]);
     let c = Config::load();
-    let hub = Arc::new(Mutex::new(Hub { quiet: c.quiet, show: c.show, avatar: c.avatar, ..Default::default() }));
+    let hub = Arc::new(Mutex::new(Hub { quiet: c.quiet, show: c.show, avatar: c.avatar, atproto: c.atproto, reasons: c.reasons, ..Default::default() }));
+    let h = hub.clone();
+    std::thread::spawn(move || atproto(h, wake));
     let h = hub.clone();
     std::thread::spawn(move || {
         for c in listen.incoming().flatten() {
@@ -562,23 +603,20 @@ fn ask(v: Value) -> Result<Value, String> {
     }
 }
 
-// ---- follow: atproto の記録を見張る ----
+// ---- atproto: みな ailog に頼む ----
 
-/// handle から DID を引くところ (どのネットワークの handle も引ける) と、did:plc の DID の文書のあるところ
-const APPVIEW: &str = "https://public.api.bsky.app";
-const PLC: &str = "https://plc.directory";
-/// 記録から出す字の数と、覚えておく記録の数
+/// 記録から出す字の数
 const SHOWN: usize = 160;
-const SEEN: usize = 200;
 
-/// URL の中身 (aios の fetch で取る。20 秒まで、max バイトまで)
-fn fetch(url: &str, max: usize) -> Result<Vec<u8>, String> {
-    let mut c = Command::new("fetch").arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("fetch: {}", e))?;
+/// ailog を動かして、標準出力の JSON (さいごの行) を返す。secs 秒まで、出力は 64 KiB まで
+fn ailog(args: &[&str], secs: u64) -> Result<Value, String> {
+    let max = 1 << 16;
+    let mut c = Command::new("ailog").args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("ailog: {}", e))?;
     let pid = c.id() as i32;
     let (mut out, mut err) = (c.stdout.take().unwrap(), c.stderr.take().unwrap());
     let said = std::thread::spawn(move || {
         let mut e = vec![];
-        let _ = err.read_to_end(&mut e);
+        let _ = (&mut err).take(max as u64).read_to_end(&mut e);
         e
     });
     let (tx, rx) = sync_channel(1);
@@ -587,53 +625,25 @@ fn fetch(url: &str, max: usize) -> Result<Vec<u8>, String> {
         let _ = (&mut out).take(max as u64 + 1).read_to_end(&mut b);
         let _ = tx.send(b);
     });
-    let got = rx.recv_timeout(Duration::from_secs(20));
+    let got = rx.recv_timeout(Duration::from_secs(secs));
     if got.as_ref().is_ok_and(|b| b.len() > max) || got.is_err() {
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
     let st = c.wait().map_err(|e| e.to_string())?;
     let said = said.join().unwrap_or_default();
-    let b = got.map_err(|_| format!("{}: no answer in 20 s", url))?;
-    if b.len() > max {
-        return Err(format!("{}: more than {} bytes", url, max));
-    }
+    let what = format!("ailog {}", args.join(" "));
+    let b = got.map_err(|_| format!("{}: no answer in {} s", what, secs))?;
     if !st.success() {
-        return Err(format!("{}: {}", url, String::from_utf8_lossy(&said).trim()));
+        let e = String::from_utf8_lossy(&said);
+        return Err(format!("{}: {}", what, e.trim().lines().last().unwrap_or("failed")));
     }
-    Ok(b)
-}
-
-/// URL の JSON
-fn get(url: &str) -> Result<Value, String> {
-    serde_json::from_slice(&fetch(url, 4 << 20)?).map_err(|e| format!("{}: {}", url, e))
-}
-
-/// 見張る人: handle と、記録のある PDS
-struct Who {
-    handle: String,
-    did: String,
-    pds: String,
-}
-
-fn resolve(handle: &str) -> Result<Who, String> {
-    let did = if handle.starts_with("did:") {
-        handle.to_string()
-    } else {
-        let v = get(&format!("{}/xrpc/com.atproto.identity.resolveHandle?handle={}", APPVIEW, handle))?;
-        v["did"].as_str().filter(|d| d.starts_with("did:")).ok_or(format!("{}: no DID", handle))?.to_string()
-    };
-    let doc = match did.strip_prefix("did:web:") {
-        Some(host) => get(&format!("https://{}/.well-known/did.json", host))?,
-        None => get(&format!("{}/{}", PLC, did))?,
-    };
-    let pds = doc["service"].as_array().into_iter().flatten().find(|s| s["id"].as_str().is_some_and(|i| i.ends_with("#atproto_pds")));
-    let pds = pds.and_then(|s| s["serviceEndpoint"].as_str()).ok_or(format!("{}: no PDS in the DID document", did))?;
-    Ok(Who { handle: handle.to_string(), did, pds: pds.trim_end_matches('/').to_string() })
+    let b = String::from_utf8_lossy(&b);
+    serde_json::from_str(b.trim().lines().last().unwrap_or("")).map_err(|e| format!("{}: {}", what, e))
 }
 
 // ---- 顔: 知らせた人が atproto の handle なら、そのアバター ----
 
-/// 覚える顔の大きさ (正方形)、取りなおすまで、取れなかったときに次に試すまで、覚えておく人の数、アバターの絵の大きさの上限
+/// 覚える顔の大きさ (正方形)、聞きなおすまで、聞けなかったときに次に試すまで、覚えておく人の数、アバターの絵の大きさの上限
 const FACE: usize = 64;
 const FACE_FRESH: Duration = Duration::from_secs(24 * 3600);
 const FACE_RETRY: Duration = Duration::from_secs(3600);
@@ -644,7 +654,9 @@ const BLOB_MAX: usize = 4 << 20;
 struct Face {
     /// FACE×FACE の RGB (まだないか、アバターのない人なら None)
     px: Option<Arc<Vec<u8>>>,
-    /// 次に取りに行ってよい時刻 (None ならまだ一度も見ていない)
+    /// 絵のファイル (ailog の置き場)
+    file: Option<String>,
+    /// 次に聞きに行ってよい時刻 (None ならまだ一度も聞いていない)
     next: Option<Instant>,
     busy: bool,
 }
@@ -659,29 +671,6 @@ fn is_handle(s: &str) -> bool {
         && labels.iter().all(ok)
         && tld.starts_with(|c: char| c.is_ascii_alphabetic())
         && !["alt", "arpa", "example", "internal", "invalid", "local", "localhost", "onion"].contains(&tld.as_str())
-}
-
-fn face_path(handle: &str) -> PathBuf {
-    place::cache("notify").join("avatar").join(format!("{}.ppm", handle.to_ascii_lowercase()))
-}
-
-/// 覚えた顔 (P6 の PPM、FACE×FACE) と、覚えてからの長さ
-fn read_face(path: &Path) -> Option<(Vec<u8>, Duration)> {
-    let b = std::fs::read(path).ok()?;
-    let px = b.strip_prefix(format!("P6\n{} {}\n255\n", FACE, FACE).as_bytes())?;
-    let age = std::fs::metadata(path).ok()?.modified().ok()?.elapsed().unwrap_or_default();
-    (px.len() == FACE * FACE * 3).then(|| (px.to_vec(), age))
-}
-
-fn write_face(path: &Path, px: &[u8]) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let part = path.with_extension("part");
-    let mut b = format!("P6\n{} {}\n255\n", FACE, FACE).into_bytes();
-    b.extend_from_slice(px);
-    std::fs::write(&part, b)?;
-    std::fs::rename(part, path)
 }
 
 /// JPEG か PNG を RGB (1 画素 3 バイト) と幅と高さに。透けるところは、カードの地の色に重ねる
@@ -719,21 +708,29 @@ fn decode(b: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
     Some((px, w, h))
 }
 
-/// その人の顔を atproto から取る (アバターがなければ None)
-fn fetch_face(handle: &str) -> Result<Option<Vec<u8>>, String> {
-    let who = resolve(handle)?;
-    let v = get(&format!("{}/xrpc/com.atproto.repo.getRecord?repo={}&collection=app.bsky.actor.profile&rkey=self", who.pds, who.did))?;
-    let a = &v["value"]["avatar"];
-    let Some(cid) = a["ref"]["$link"].as_str().or(a["cid"].as_str()) else { return Ok(None) };
-    if cid.is_empty() || !cid.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(format!("{}: not a CID: {}", handle, cid));
+/// 絵のファイルを読んで FACE×FACE に (JPEG か PNG、BLOB_MAX まで)
+fn read_face(file: &str, size: usize) -> Result<Vec<u8>, String> {
+    let mut b = vec![];
+    std::fs::File::open(file).and_then(|f| f.take(BLOB_MAX as u64 + 1).read_to_end(&mut b)).map_err(|e| format!("{}: {}", file, e))?;
+    if b.len() > BLOB_MAX {
+        return Err(format!("{}: more than {} bytes", file, BLOB_MAX));
     }
-    let blob = fetch(&format!("{}/xrpc/com.atproto.sync.getBlob?did={}&cid={}", who.pds, who.did, cid), BLOB_MAX)?;
-    let (px, w, h) = decode(&blob).ok_or(format!("{}: the avatar is not a JPEG or PNG", handle))?;
-    Ok(Some(panel::shrink(&px, w, h, FACE)))
+    let (px, w, h) = decode(&b).ok_or(format!("{}: not a JPEG or PNG", file))?;
+    Ok(panel::shrink(&px, w, h, size))
 }
 
-/// その人の顔を、まだないか古ければ、うしろで取りに行く (覚えたものがあれば、まずそれを出す)。取れたら受け口の輪を起こす
+/// ailog に聞いた顔: (FACE×FACE の RGB と絵のファイル。アバターがなければ None、古いものしかないか)
+type Got = (Option<(Vec<u8>, String)>, bool);
+
+/// その人の顔を ailog に聞く。古いものしかなければ (stale)、早めに聞きなおす
+fn fetch_face(handle: &str) -> Result<Got, String> {
+    let a = ailog(&["avatar", handle], 90)?;
+    let stale = a["stale"] == true;
+    let Some(file) = a["path"].as_str() else { return Ok((None, stale)) };
+    Ok((Some((read_face(file, FACE)?, file.to_string())), stale))
+}
+
+/// その人の顔を、まだないか古ければ、うしろで ailog に聞く。わかったら受け口の輪を起こす
 fn want_face(hub: &Arc<Mutex<Hub>>, wake: RawFd, handle: &str) {
     let key = handle.to_ascii_lowercase();
     {
@@ -752,40 +749,19 @@ fn want_face(hub: &Arc<Mutex<Hub>>, wake: RawFd, handle: &str) {
     }
     let hub = hub.clone();
     std::thread::spawn(move || {
-        let path = face_path(&key);
-        let first = lock(&hub).faces.get(&key).is_none_or(|f| f.next.is_none());
-        if first && let Some((px, age)) = read_face(&path) {
-            let fresh = age < FACE_FRESH;
-            let mut h = lock(&hub);
-            let f = h.faces.entry(key.clone()).or_default();
-            f.px = Some(Arc::new(px));
-            f.next = Some(Instant::now() + FACE_FRESH.saturating_sub(age));
-            f.busy = !fresh;
-            h.face_gen += 1;
-            drop(h);
-            poke(wake);
-            if fresh {
-                return;
-            }
-        }
         let got = fetch_face(&key);
-        match &got {
-            Ok(Some(px)) => {
-                let _ = write_face(&path, px);
-            }
-            // アバターを消した人
-            Ok(None) => {
-                let _ = std::fs::remove_file(&path);
-            }
-            Err(e) => eprintln!("ainotify: avatar: {}", e),
+        if let Err(e) = &got {
+            eprintln!("ainotify: avatar: {}", e);
         }
         let mut h = lock(&hub);
         let f = h.faces.entry(key).or_default();
         f.busy = false;
         match got {
-            Ok(px) => {
-                f.px = px.map(Arc::new);
-                f.next = Some(Instant::now() + FACE_FRESH);
+            Ok((face, stale)) => {
+                let (px, file) = face.map_or((None, None), |(px, file)| (Some(Arc::new(px)), Some(file)));
+                f.px = px;
+                f.file = file;
+                f.next = Some(Instant::now() + if stale { FACE_RETRY } else { FACE_FRESH });
             }
             Err(_) => f.next = Some(Instant::now() + FACE_RETRY),
         }
@@ -795,85 +771,153 @@ fn want_face(hub: &Arc<Mutex<Hub>>, wake: RawFd, handle: &str) {
     });
 }
 
-/// 記録の字: text、textContent、title、description のはじめのもの (SHOWN 字まで)
-fn record_text(v: &Value) -> Option<String> {
-    let t = ["text", "textContent", "title", "description"].iter().find_map(|k| v[*k].as_str().filter(|t| !t.trim().is_empty()))?;
-    Some(t.chars().take(SHOWN).collect())
+// ---- atproto の通知: ailog notify listen ----
+
+/// 自分 (ailog でログインしているか) を見なおす間と、通知が途切れたときに待つ長さ
+const AT_AGAIN: Duration = Duration::from_secs(60);
+
+/// `ailog notify listen` の 1 行 → (だれ、字)
+fn atproto_note(v: &Value) -> Option<(String, String)> {
+    let by = v["author"]["handle"].as_str().filter(|h| is_handle(h))?.to_ascii_lowercase();
+    let text = match v["reason"].as_str()? {
+        "like" => say("liked your post", "いいね").to_string(),
+        "repost" => say("reposted your post", "リポスト").to_string(),
+        "follow" => say("followed you", "フォロー").to_string(),
+        _ => v["text"].as_str().filter(|t| !t.trim().is_empty())?.chars().take(SHOWN).collect(),
+    };
+    Some((by, clean(&text, TEXT_MAX, true)))
 }
 
-/// 1 人ぶんの見張り: 新しい記録 (古い順) を返す。はじめの 1 回は覚えるだけ
-struct Watch {
-    who: Option<Who>,
-    name: String,
-    seen: VecDeque<String>,
-    first: bool,
+/// 自分の handle (ailog でログインしていなければ None)。ファイルを読むだけで、ネットには行かない
+fn whoami() -> Option<String> {
+    ailog(&["pds", "session"], 20).ok()?["handle"].as_str().filter(|h| is_handle(h)).map(str::to_ascii_lowercase)
 }
 
-impl Watch {
-    fn news(&mut self, records: &[Value]) -> Vec<String> {
-        let mut out = vec![];
-        for r in records.iter().rev() {
-            let Some(uri) = r["uri"].as_str() else { continue };
-            if self.seen.iter().any(|s| s == uri) {
-                continue;
-            }
-            self.seen.push_back(uri.to_string());
-            if self.seen.len() > SEEN {
-                self.seen.pop_front();
-            }
-            if !self.first && let Some(t) = record_text(&r["value"]) {
-                out.push(t);
+/// 受け口のうしろで: 自分を知り、atproto の通知を on のあいだ `ailog notify listen` で受けて、知らせにする
+fn atproto(hub: Arc<Mutex<Hub>>, wake: RawFd) {
+    let mut looked: Option<Instant> = None;
+    loop {
+        if std::mem::take(&mut lock(&hub).look) {
+            looked = None;
+        }
+        if looked.is_none_or(|t| t.elapsed() >= AT_AGAIN) {
+            looked = Some(Instant::now());
+            let me = whoami();
+            let mut h = lock(&hub);
+            if h.me != me {
+                h.me = me.clone();
+                h.tell(json!({ "event": "me", "handle": me }));
+                let avatar = h.avatar;
+                drop(h);
+                if let Some(me) = me.as_deref().filter(|_| avatar) {
+                    want_face(&hub, wake, me);
+                }
+                poke(wake);
             }
         }
-        self.first = false;
-        out
+        let (on, me, reasons) = {
+            let h = lock(&hub);
+            (h.atproto, h.me.clone(), h.reasons.clone())
+        };
+        if !on || me.is_none() || reasons.is_empty() {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        let mut args = vec!["notify".to_string(), "listen".into()];
+        for r in &reasons {
+            args.extend(["-r".to_string(), r.clone()]);
+        }
+        let mut c = match Command::new("ailog").args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("ainotify: ailog: {}", e);
+                std::thread::sleep(AT_AGAIN);
+                continue;
+            }
+        };
+        let (tx, rx) = sync_channel::<String>(BEHIND);
+        let out = c.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
+        let err = c.stderr.take().unwrap();
+        let said = std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).last());
+        let off = loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(l) => {
+                    let Some((by, text)) = serde_json::from_str(&l).ok().as_ref().and_then(atproto_note) else { continue };
+                    let n = Note { seq: 0, id: String::new(), by: by.clone(), text, at: unix_now(), keep: false, live: false, handle: true };
+                    let avatar = {
+                        let mut h = lock(&hub);
+                        h.add(n);
+                        h.avatar
+                    };
+                    if avatar {
+                        want_face(&hub, wake, &by);
+                    }
+                    poke(wake);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let h = lock(&hub);
+                    if !h.atproto || h.reasons != reasons {
+                        break true;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
+            }
+        };
+        unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+        let _ = c.wait();
+        let said = said.join().ok().flatten().unwrap_or_default();
+        if !off {
+            // ログインが切れたなどで終わった: 自分を見なおして、しばらくしてからもう一度
+            eprintln!("ainotify: ailog notify listen ended: {}", said.trim());
+            looked = None;
+            std::thread::sleep(AT_AGAIN);
+        }
     }
+}
+
+// ---- follow: その人の公開の記録を見張る (ailog watch) ----
+
+/// `ailog watch` の 1 行 → (だれ、字)
+fn watched(v: &Value) -> Option<(String, String)> {
+    let by = v["handle"].as_str().map(|h| h.trim_start_matches('@').to_ascii_lowercase())?;
+    let text: String = v["text"].as_str().filter(|t| !t.trim().is_empty())?.chars().take(SHOWN).collect();
+    Some((by, text))
 }
 
 fn follow(names: &str, collection: &str, every: u64) -> Result<(), String> {
-    let mut ws: Vec<Watch> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).map(|n| Watch { who: None, name: n.to_string(), seen: VecDeque::new(), first: true }).collect();
-    if ws.is_empty() {
+    if names.split(',').all(|n| n.trim().is_empty()) {
         return Err("follow HANDLE[,HANDLE...] [COLLECTION] [--every SEC]".into());
     }
     connect()?;
+    let every = every.to_string();
+    let mut c = Command::new("ailog")
+        .args(["watch", names, "-c", collection, "-i", &every])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ailog: {}", e))?;
     let mut last_err = String::new();
-    let mut say_err = |e: String| {
-        if e != last_err {
-            eprintln!("ainotify: {}", e);
-            last_err = e;
-        }
-    };
-    loop {
-        for w in ws.iter_mut() {
-            if w.who.is_none() {
-                match resolve(&w.name) {
-                    Ok(who) => w.who = Some(who),
-                    Err(e) => {
-                        say_err(e);
-                        continue;
-                    }
-                }
+    for l in BufReader::new(c.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        let Some((by, t)) = serde_json::from_str(&l).ok().as_ref().and_then(watched) else { continue };
+        // aiwm を起こしなおしているあいだなどは、出せない (見張りはつづける)
+        match ask(json!({ "send": t, "by": by, "id": format!("follow:{}", by), "keep": true, "live": true })) {
+            Ok(a) => println!("{}", json!({ "by": by, "text": t, "seq": a["seq"] })),
+            Err(e) if e != last_err => {
+                eprintln!("ainotify: {}", e);
+                last_err = e;
             }
-            let who = w.who.as_ref().unwrap();
-            let url = format!("{}/xrpc/com.atproto.repo.listRecords?repo={}&collection={}&limit=20", who.pds, who.did, collection);
-            let records = match get(&url) {
-                Ok(v) => v["records"].as_array().cloned().unwrap_or_default(),
-                Err(e) => {
-                    say_err(e);
-                    continue;
-                }
-            };
-            let by = who.handle.trim_start_matches('@').to_string();
-            for t in w.news(&records) {
-                // aiwm を起こしなおしているあいだなどは、出せない (見張りはつづける)
-                match ask(json!({ "send": t, "by": by, "id": format!("follow:{}", by), "keep": true, "live": true })) {
-                    Ok(a) => println!("{}", json!({ "by": by, "text": t, "seq": a["seq"] })),
-                    Err(e) => say_err(e),
-                }
-            }
+            Err(_) => {}
         }
-        std::thread::sleep(Duration::from_secs(every));
     }
+    let st = c.wait().map_err(|e| e.to_string())?;
+    Err(format!("ailog watch ended ({})", st))
 }
 
 // ---- panel: ベルを押すと出る窓 ----
@@ -885,6 +929,9 @@ const ROW: i32 = 48;
 const FOOT: i32 = 40;
 const ROWS: usize = 8;
 const ROW_AV: i32 = 28;
+/// 自分と atproto の通知のスイッチの段
+const AT: i32 = 40;
+const ME_AV: i32 = 24;
 
 fn run_panel() -> Result<(), String> {
     let mut ears = BufReader::new(connect()?);
@@ -893,12 +940,20 @@ fn run_panel() -> Result<(), String> {
     ask(json!({ "seen": true }))?;
     let mut over = None;
     let mut p: Option<Panel> = None;
+    // 顔の絵 (ailog の置き場のファイル → 縮めたもの)。窓が開いているあいだだけ覚える
+    let mut faces: HashMap<(String, usize), Option<Vec<u8>>> = HashMap::new();
+    let mut face = |file: Option<&str>, size: i32| -> Option<Vec<u8>> {
+        let f = file?.to_string();
+        faces.entry((f.clone(), size as usize)).or_insert_with(|| read_face(&f, size as usize).ok()).clone()
+    };
     loop {
         let quiet = s["quiet"].as_bool().unwrap_or(false);
+        let at_on = s["atproto"].as_bool().unwrap_or(false);
+        let me = s["me"]["handle"].as_str().map(str::to_string);
         let notes: Vec<Value> = s["notes"].as_array().cloned().unwrap_or_default().into_iter().rev().collect();
         let carded = !s["card"].as_array().is_none_or(|c| c.is_empty());
         let rows = notes.len().max(1) as i32;
-        let h = HEAD + ROW * rows + if carded { FOOT } else { 8 };
+        let h = HEAD + AT + ROW * rows + if carded { FOOT } else { 8 };
         if p.is_none() {
             p = Some(Panel::open("ainotify", "ainotify", W, h)?);
         }
@@ -911,18 +966,37 @@ fn run_panel() -> Result<(), String> {
         let lw = p.text.width(label, panel::SMALL);
         p.draw(label, sw.x - 8 - lw, 28, panel::SMALL, panel::DIM);
         p.switch(sw.x, sw.y, quiet);
+        // 自分 (ailog でログインしているアカウント) と、atproto の通知のスイッチ
+        let at = Rect { x: W - PAD - 40, y: HEAD + 9, w: 40, h: 22 };
+        let at_label = say("atproto", "atproto の通知");
+        let aw = p.text.width(at_label, panel::SMALL);
+        p.draw(at_label, at.x - 8 - aw, HEAD + 25, panel::SMALL, panel::DIM);
+        p.switch(at.x, at.y, at_on);
+        match &me {
+            Some(m) => {
+                let x = match face(s["me"]["face"].as_str(), ME_AV) {
+                    Some(px) => {
+                        p.image.face(PAD, HEAD + 8, ME_AV, &px);
+                        PAD + ME_AV + 8
+                    }
+                    None => PAD,
+                };
+                p.draw_in(&name(m, true), x, HEAD + 25, at.x - 8 - aw - 8 - x, panel::SMALL, panel::FG);
+            }
+            None => p.draw_in(say("not logged in (ailog)", "ailog でログインしていない"), PAD, HEAD + 25, at.x - 8 - aw - 8 - PAD, panel::SMALL, panel::DIM),
+        }
+        let top = HEAD + AT;
         if notes.is_empty() {
-            p.draw(say("Nothing yet", "まだ何もない"), PAD, HEAD + 28, panel::FONT_SIZE, panel::DIM);
+            p.draw(say("Nothing yet", "まだ何もない"), PAD, top + 28, panel::FONT_SIZE, panel::DIM);
         }
         for (i, n) in notes.iter().enumerate() {
-            let y = HEAD + ROW * i as i32;
+            let y = top + ROW * i as i32;
             let by = n["by"].as_str().unwrap_or("");
             let handle = n["handle"] == true;
-            // 顔は、受け口が覚えたものを読むだけ
-            let face = handle.then(|| read_face(&face_path(by))).flatten();
-            let x = match face {
-                Some((px, _)) => {
-                    p.image.face(PAD, y + 10, ROW_AV, &panel::shrink(&px, FACE, FACE, ROW_AV as usize));
+            // 顔は、受け口が ailog から聞いた絵のファイルを読むだけ
+            let x = match face(n["face"].as_str().filter(|_| handle), ROW_AV) {
+                Some(px) => {
+                    p.image.face(PAD, y + 10, ROW_AV, &px);
                     PAD + ROW_AV + 10
                 }
                 None => PAD,
@@ -954,6 +1028,10 @@ fn run_panel() -> Result<(), String> {
                 Event::Leave => over = None,
                 Event::Down(x, y) if Rect { x: sw.x - 8 - lw, y: 0, w: W - sw.x + 8 + lw, h: HEAD }.has(x, y) => {
                     ask(json!({ "quiet": !quiet }))?;
+                    again = true;
+                }
+                Event::Down(x, y) if Rect { x: at.x - 8 - aw, y: HEAD, w: W - at.x + 8 + aw, h: AT }.has(x, y) => {
+                    ask(json!({ "atproto": !at_on }))?;
                     again = true;
                 }
                 Event::Down(x, y) if carded && clear.has(x, y) => {
@@ -1011,6 +1089,11 @@ fn main() {
             "on" | "off" => ask(json!({ "quiet": words == "on" })).map(|_| ()),
             _ => Err("quiet [on|off]".into()),
         },
+        "atproto" => match words.as_str() {
+            "" => ask(json!({ "status": true })).map(|v| println!("{}", if v["atproto"] == true { "on" } else { "off" })),
+            "on" | "off" => ask(json!({ "atproto": words == "on" })).map(|_| ()),
+            _ => Err("atproto [on|off]".into()),
+        },
         "list" => ask(json!({ "list": words.parse::<u64>().unwrap_or(20) })).map(|v| {
             for n in v["notes"].as_array().into_iter().flatten() {
                 print(n.clone());
@@ -1029,7 +1112,7 @@ fn main() {
             follow(&names, w.next().unwrap_or("app.bsky.feed.post"), every)
         }
         "" => ask(json!({ "status": true })).map(print),
-        _ => Err("send, clear, list, listen, quiet, bar or panel (see the top of desktop/src/bin/ainotify.rs)".into()),
+        _ => Err("send, clear, list, listen, quiet, atproto, follow, bar or panel (see the top of desktop/src/bin/ainotify.rs)".into()),
     };
     if let Err(e) = r {
         die(e)
@@ -1098,15 +1181,30 @@ mod tests {
     }
 
     #[test]
-    fn follow_shows_only_new_records_oldest_first() {
-        let rec = |u: &str, t: &str| json!({ "uri": u, "value": { "text": t } });
-        let mut w = Watch { who: None, name: String::new(), seen: VecDeque::new(), first: true };
-        assert!(w.news(&[rec("b", "2"), rec("a", "1")]).is_empty());
-        assert_eq!(w.news(&[rec("d", "4"), rec("c", "3"), rec("b", "2")]), vec!["3", "4"]);
-        assert!(w.news(&[rec("d", "4")]).is_empty());
-        assert_eq!(record_text(&json!({ "title": "t", "description": "d" })), Some("t".into()));
-        assert_eq!(record_text(&json!({ "text": " ", "textContent": "c" })), Some("c".into()));
-        assert_eq!(record_text(&json!({ "text": "あ".repeat(200) })).map(|t| t.chars().count()), Some(SHOWN));
+    fn follow_and_atproto_lines_become_notes() {
+        let w = json!({ "handle": "Syui.ai", "did": "did:plc:x", "text": "あ".repeat(200) });
+        let (by, t) = watched(&w).unwrap();
+        assert_eq!((by.as_str(), t.chars().count()), ("syui.ai", SHOWN));
+        assert!(watched(&json!({ "handle": "syui.ai", "text": " " })).is_none());
+        let n = |reason: &str, text: &str| json!({ "reason": reason, "author": { "did": "did:plc:x", "handle": "Syui.ai" }, "text": text });
+        assert_eq!(atproto_note(&n("mention", "やあ\u{1b}")), Some(("syui.ai".into(), "やあ".into())));
+        assert_eq!(atproto_note(&n("like", "")).map(|x| x.0), Some("syui.ai".into()));
+        assert!(atproto_note(&n("reply", "")).is_none());
+        let mut bad = n("mention", "x");
+        bad["author"]["handle"] = "not a handle".into();
+        assert!(atproto_note(&bad).is_none());
+    }
+
+    #[test]
+    fn the_list_carries_the_face_file_from_ailog() {
+        let mut h = hub();
+        h.faces.insert("syui.ai".into(), Face { file: Some("/x/did:plc:x/blob/c".into()), ..Default::default() });
+        let n = Note { by: "syui.ai".into(), handle: true, ..note("a", "x") };
+        assert_eq!(h.note_json(&n)["face"], "/x/did:plc:x/blob/c");
+        let n = Note { by: "syui.ai".into(), handle: false, ..note("a", "x") };
+        assert!(h.note_json(&n).get("face").is_none());
+        h.me = Some("syui.ai".into());
+        assert_eq!(h.status(false)["me"], json!({ "handle": "syui.ai", "face": "/x/did:plc:x/blob/c" }));
     }
 
     #[test]
@@ -1166,19 +1264,5 @@ mod tests {
         assert_eq!(panel::shrink(&src, 4, 2, 2), vec![100, 100, 100, 200, 200, 200, 100, 100, 100, 200, 200, 200]);
         // 小さければ、のばす
         assert_eq!(panel::shrink(&[7, 8, 9], 1, 1, 3), [7, 8, 9].repeat(9));
-    }
-
-    #[test]
-    fn a_face_is_remembered_as_a_ppm() {
-        let d = std::env::temp_dir().join(format!("ainotify-test-{}", std::process::id()));
-        let p = d.join("avatar").join("syui.ai.ppm");
-        let px: Vec<u8> = (0..FACE * FACE * 3).map(|i| i as u8).collect();
-        write_face(&p, &px).unwrap();
-        let (back, age) = read_face(&p).unwrap();
-        assert_eq!(back, px);
-        assert!(age < Duration::from_secs(60));
-        std::fs::write(&p, b"P6\n2 2\n255\n123456789012").unwrap();
-        assert!(read_face(&p).is_none());
-        let _ = std::fs::remove_dir_all(d);
     }
 }

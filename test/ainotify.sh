@@ -5,13 +5,31 @@
 #   - カードは 3 つまで、新しいものが上。同じ ID は同じ場所に上書き (一覧には両方)。--keep でなければ設定の show 秒で消える
 #   - 録画中と配信中 (aivideo のようす) は、--live のものだけ。出さない (quiet) はカードを空にして、設定に残る
 #   - listen に知らせと消えたものが来る。描けない字は空白に、長いものは切る。入口は自分だけ。砂場の中からは send だけ
-#   - --by が atproto の handle (頭の @ はあってもよい) なら handle として、アバターも出す (覚えたものを置いておき、ネットには
-#     行かない)。名前と、砂場の中からのものは、handle としては出さない
+#   - --by が atproto の handle (頭の @ はあってもよい) なら handle として、アバターも出す (ailog avatar に聞く)。名前と、砂場の中からの
+#     ものは、handle としては出さない
+#   - 自分は ailog でログインしているアカウント。atproto の通知 (ailog notify listen) が知らせになり、atproto off で止まる
+#   - follow は ailog watch の行を、人ごとのカードにする
+# atproto のことは、みな試しの ailog ($D/bin/ailog) が答える (ネットにも、ほんとうのログインにも行かない)
 N=${1:-ainotify}
 D=$(mktemp -d); export XDG_RUNTIME_DIR=$D/run XDG_CONFIG_HOME=$D/config XDG_CACHE_HOME=$D/cache
 C=$XDG_CONFIG_HOME/ai.syui.os/notify/config
-mkdir -p "$XDG_RUNTIME_DIR" "${C%/*}"
+mkdir -p "$XDG_RUNTIME_DIR" "${C%/*}" "$D/bin"
 unset WAYLAND_DISPLAY
+# 4x4 の赤い PNG (アバター)
+printf '\211\120\116\107\015\012\032\012\000\000\000\015\111\110\104\122\000\000\000\004\000\000\000\004\010\002\000\000\000\046\223\011\051\000\000\000\020\111\104\101\124\170\332\143\170\240\240\000\107\014\304\161\000\340\103\022\001\046\265\110\171\000\000\000\000\111\105\116\104\256\102\140\202' > "$D/face.png"
+cat > "$D/bin/ailog" << FAKE
+#!/bin/sh
+echo "\$*" >> '$D/ailog.args'
+case "\$1 \$2" in
+  'pds session') [ -f '$D/me' ] || { echo 'not logged in' >&2; exit 1; }; printf '{"did":"did:plc:me","handle":"%s"}\\n' "\$(cat '$D/me')" ;;
+  'notify listen') echo \$\$ > '$D/listen.pid'; cat '$D/notes'; exec sleep 600 ;;
+  avatar*) printf '{"cid":"c","did":"did:plc:x","handle":"%s","mime":"image/png","path":"$D/face.png"}\\n' "\$2" ;;
+  watch*) printf '{"handle":"%s","text":"見ている人の %s"}\\n' "\$2" 1 "\$2" 2 ;;
+  *) exit 1 ;;
+esac
+FAKE
+chmod 755 "$D/bin/ailog"
+export PATH="$D/bin:$PATH"
 BELL=$(printf '\363\260\202\232') RING=$(printf '\363\260\202\236') OFF=$(printf '\363\260\202\233')
 bad=0
 ok() { if [ "$2" = "$3" ]; then echo "ok $1"; else echo "FAIL $1: '$2', not '$3'"; bad=$((bad + 1)); fi; }
@@ -88,16 +106,45 @@ has "  with who and what" "$(grep "\"event\":\"note\"" "$D/ev" | grep "\"id\":\"
 ok "the door is only mine" "$(stat -c %a "$XDG_RUNTIME_DIR/ainotify" "$XDG_RUNTIME_DIR/ainotify/door" | tr '\n' ' ')" "700 600 "
 has "a second one does not start" "$("$N" bar 2>&1)" "already running"
 
-F=$XDG_CACHE_HOME/ai.syui.os/notify/avatar
-mkdir -p "$F"
-{ printf 'P6\n64 64\n255\n'; head -c 12288 /dev/zero; } > "$F/ai.test.ppm"
 "$N" send --keep --id h1 --by ai.test ハンドル
 "$N" send --keep --id h2 --by テスト 名前
 "$N" send --keep --id h3 --by @ai.test アットつき
 has "a handle: a handle, with its avatar" "$("$N")" '"by":"ai.test","handle":true,"id":"h1"'
 has "  a name: not" "$("$N")" '"by":"テスト","handle":false,"id":"h2"'
 has "  @ in front: the same handle" "$("$N")" '"by":"ai.test","handle":true,"id":"h3"'
-ok "  from what it remembered" "$(wc -c < "$F/ai.test.ppm" | tr -d ' ')" 12301
+till '"$N" list 1 | grep -q "\"face\""'
+has "  the avatar is the file ailog answered" "$("$N" list 1)" "\"face\":\"$D/face.png\""
+ok "  asked once" "$(grep -c '^avatar ai.test$' "$D/ailog.args")" 1
+"$N" clear
+
+has "not logged in: no me" "$("$N")" '"me":null'
+ok "atproto: on by default" "$("$N" atproto)" on
+hasnt "  but not listening without a login" "$(cat "$D/ailog.args")" "notify listen"
+printf '%s\n' '{"reason":"mention","author":{"did":"did:plc:a","handle":"ai.test"},"text":"メンション"}' \
+  '{"reason":"like","author":{"did":"did:plc:a","handle":"ai.test"},"text":""}' \
+  '{"reason":"mention","author":{"did":"did:plc:b","handle":"not a handle"},"text":"x"}' > "$D/notes"
+echo me.test > "$D/me"
+n0=$("$N" list 100 | wc -l)
+"$N" atproto off
+ok "atproto off: in the settings" "$("$N" atproto) $(grep atproto "$C")" "off atproto off"
+"$N" atproto on
+till '"$N" | grep -q "\"handle\":\"me.test\""'
+till '"$N" | grep -q "\"face\":\"$D/face.png\",\"handle\":\"me.test\""'
+has "on again: logged in, me with my avatar" "$("$N")" "\"me\":{\"face\":\"$D/face.png\",\"handle\":\"me.test\"}"
+till '[ "$("$N" list 100 | wc -l)" -ge $((n0 + 2)) ]'
+has "  notifications become notes" "$("$N" list 2 | head -1)" '"text":"メンション"'
+has "  with the avatar" "$("$N" list 2 | head -1)" '"by":"ai.test","face"'
+ok "  only handles" "$("$N" list | grep -c 'not a handle')" 0
+has "  only mention, reply and quote" "$(grep 'notify listen' "$D/ailog.args")" "notify listen -r mention -r reply -r quote"
+"$N" atproto off
+till '! kill -0 "$(cat "$D/listen.pid")" 2> /dev/null'
+ok "  off: ailog notify listen stops" "$(kill -0 "$(cat "$D/listen.pid")" 2> /dev/null && echo running)" ""
+"$N" clear
+
+has "follow: from ailog watch" "$("$N" follow syui.test ai.test.chat 2>&1)" "ailog watch ended"
+has "  watch, with the collection" "$(grep '^watch' "$D/ailog.args")" "watch syui.test -c ai.test.chat -i 3"
+ok "  one card per person, the newest" "$(card)" "見ている人の 2 "
+has "  as the handle" "$("$N")" '"by":"syui.test","handle":true,"id":"follow:syui.test","keep":true,"live":true'
 "$N" clear
 
 if command -v aibox > /dev/null; then
@@ -109,6 +156,7 @@ if command -v aibox > /dev/null; then
   has "  not listen" "$(box listen)" "refused"
   has "  not clear" "$(box clear)" "refused"
   has "  not quiet" "$(box quiet on)" "refused"
+  has "  not atproto" "$(box atproto on)" "refused"
 fi
 kill %2 %1 2> /dev/null
 sleep 0.2
