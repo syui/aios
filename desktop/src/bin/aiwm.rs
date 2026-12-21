@@ -1385,8 +1385,11 @@ impl Wm {
         }
     }
 
-    /// 終わるとき: 起こしたプログラムも終わらせて、いなくなるまで待つ (10 秒まで。それでもいれば KILL)。待たないと、aiwm を
-    /// 起こしなおしたとき、前のゲームが GPU のメモリを返すより先に次のゲームが始まり、足りなくて落ちる
+    /// 終わるとき: 起こしたプログラムも終わらせて、いなくなるまで待つ (10 秒たってもいれば KILL して、それでもいなくなるまで)。
+    /// 待たないと、aiwm を起こしなおしたとき、前のゲームが GPU のメモリを返すより先に次のゲームが始まり、足りなくて落ちる。
+    /// KILL のあとも待つのは、ディスクを待っているスレッド (ゲームの中の Chromium の fdatasync) が待ち終わるまで終われず、
+    /// そのあいだ GPU のメモリを持っているから (カーネルは、スレッドがみな終わるまで waitpid に返さない)。遅い USB の
+    /// スティックでは何十秒にもなった。KILL から 60 秒たってもいれば、あきらめて終わる (init は待ちつづけるので)
     fn leave(&mut self) {
         self.clients.clear();
         let mut kids = self.kids.take();
@@ -1397,13 +1400,26 @@ impl Wm {
         };
         send(&kids, libc::SIGTERM);
         let t0 = std::time::Instant::now();
-        let mut killed = false;
-        while !kids.is_empty() && t0.elapsed().as_secs() < 12 {
+        let mut killed: Option<std::time::Instant> = None;
+        loop {
             kids.retain(|&k| unsafe { libc::waitpid(k, std::ptr::null_mut(), libc::WNOHANG) } == 0);
-            if !killed && t0.elapsed().as_secs() >= 10 {
-                killed = true;
-                eprintln!("aiwm: {} programs did not end in 10 s (killing them)", kids.len());
-                send(&kids, libc::SIGKILL);
+            if kids.is_empty() {
+                if let Some(k) = killed {
+                    eprintln!("aiwm: they ended {:.1} s after the kill", k.elapsed().as_secs_f64());
+                }
+                break;
+            }
+            match killed {
+                None if t0.elapsed().as_secs() >= 10 => {
+                    eprintln!("aiwm: {} programs did not end in 10 s (killing them)", kids.len());
+                    send(&kids, libc::SIGKILL);
+                    killed = Some(std::time::Instant::now());
+                }
+                Some(k) if k.elapsed().as_secs() >= 60 => {
+                    eprintln!("aiwm: {} programs are still there 60 s after the kill (leaving them)", kids.len());
+                    break;
+                }
+                _ => {}
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
