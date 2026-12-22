@@ -4,7 +4,8 @@
 1 行に 1 つの JSON-RPC をそのまま通す。切れたら、待っていた呼びだしにそう答えて (やりなおしはしない: 終わっていたかもしれない)、
 次の呼びだしでつなぎなおし、前にいた部屋とディレクトリに戻ってから動かす。戻れないか、消えた変数を使いそうなら、動かさずに
 そう言う。つながらないあいだも、道具の一覧は覚えから出す (~/.cache/ai.syui.os/sh)。
-HOST がいくつもあれば、前から順に、答えたものに。前とちがうマシンになったら、つぎの呼びだしは動かさずに、そう言う。"""
+HOST がいくつもあれば、前から順に、答えたものに。はじめのが答えなかったら、はじめて使うときに、もう 1 度だけためす。
+前とちがうマシンになったら、つぎの呼びだしは動かさずに、そう言う。"""
 import json, os, re, select, shlex, subprocess, sys, time
 
 HOSTS = sys.argv[1:]
@@ -32,7 +33,7 @@ class Proxy:
         self.child = None
         self.out = None
         self.params = {}   # クライアントの initialize の params (つなぎなおすときに)
-        self.wait = {}     # 待っている呼びだし: id → method
+        self.wait = {}     # 待っている呼びだし: id → そのまま
         self.lost = False  # 切れたことを、まだ言っていない
         self.room = ''     # いまいる部屋 (外なら '')
         self.pwd = ''      # いまのディレクトリ (まだ言われていなければ '')
@@ -71,6 +72,21 @@ class Proxy:
                 return None
             why.append('%s: %s' % (self.host, w))
         return ', '.join(why)
+
+    def again(self):
+        """クライアントがいると思っているマシンが、いまは答えるなら、そちらに移る。移ったか。
+        ほかのマシンでは、まだ何も動かしていないので、待っているもの (一覧など) は送りなおせる"""
+        old = self.host, self.child, self.out
+        self.host = self.told
+        if self.open() is not None:
+            self.host, self.child, self.out = old
+            return False
+        old[1].kill()
+        old[1].wait()
+        for m in self.wait.values():
+            self.send(m)
+        self.say({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})
+        return True
 
     def call(self, method, params, sec):
         """自分から 1 つ聞いて、その答え (result)。来なければ None"""
@@ -146,8 +162,8 @@ class Proxy:
         self.child.wait()
         self.child = None
         self.lost = self.fresh = True
-        for i, method in self.wait.items():
-            self.fail(i, method, 'the connection broke while this was running: it may or may not have finished. The next call '
+        for i, m in self.wait.items():
+            self.fail(i, m['method'], 'the connection broke while this was running: it may or may not have finished. The next call '
                       'connects again and goes back to where you were, but variables and jobs are gone')
         self.lost = self.lost and not self.wait
         self.wait = {}
@@ -164,14 +180,15 @@ class Proxy:
             return self.say({'jsonrpc': '2.0', 'id': i, 'result': self.memo['init']})
         if method == 'notifications/initialized' or (i is None and self.child is None):
             return
-        if self.child is None:
+        now = self.child is None
+        if now:
             why = self.connect()
             if why and method == 'tools/list' and 'tools' in self.memo:
                 return self.say({'jsonrpc': '2.0', 'id': i, 'result': self.memo['tools']})
             if why:
                 return self.fail(i, method, 'cannot connect: %s' % why)
             self.say({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})
-        if method == 'tools/call' and self.host != self.told:
+        if method == 'tools/call' and self.host != self.told and (now or not self.again()):
             moved, self.told, self.lost, self.room, self.pwd = self.told, self.host, False, '', ''
             return self.fail(i, method, 'not run: %s does not answer, so this is %s now, with a new aish (outside any room, in '
                              'the home directory). Go where you want to be, then call again' % (moved, self.host))
@@ -194,14 +211,14 @@ class Proxy:
                     return self.fail(i, method, 'not run, because it has a $ in it: %s. Call again if it does not need them' % new)
                 self.note[i] = new
         if i is not None:
-            self.wait[i] = method
+            self.wait[i] = m
         try:
             self.send(m)
         except OSError:
             self.cut()
 
     def answer(self, m):
-        was = None if 'method' in m else self.wait.pop(m.get('id'), None)
+        was = None if 'method' in m else self.wait.pop(m.get('id'), {}).get('method')
         if was == 'tools/list' and 'result' in m:
             self.keep('tools', m['result'])
         if was == 'tools/call' and isinstance(m.get('result'), dict):

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # bin/aish-ssh.py のテスト: python3 test/aish-ssh.py (どこでも。ssh と、つなぐ先の aish は、にせもの)
-#   切れたあとに前の部屋とディレクトリに戻ること、戻れないときと、消えた変数を使いそうなときは動かさないこと
+#   切れたあとに前の部屋とディレクトリに戻ること、戻れないときと、消えた変数を使いそうなときは動かさないこと、
+#   はじめに落ちていたマシンが、使うまでに起きたら、そちらで動かすこと
 import json, os, shutil, subprocess, sys, tempfile, time
 
 work = tempfile.mkdtemp()
@@ -61,6 +62,7 @@ class Client:
     def __init__(self, *hosts):
         self.p = subprocess.Popen([sys.executable, root + '/bin/aish-ssh.py', *hosts], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
         self.n = 0
+        self.got = {}   # 先に来た、ほかの答え
         self.ask('initialize', {})
 
     def send(self, method, params):
@@ -70,10 +72,10 @@ class Client:
         return self.n
 
     def get(self, i):
-        while True:
+        while i not in self.got:
             m = json.loads(self.p.stdout.readline())
-            if m.get('id') == i:
-                return m
+            self.got[m.get('id')] = m
+        return self.got.pop(i)
 
     def ask(self, method, params):
         return self.get(self.send(method, params))
@@ -152,6 +154,33 @@ t = c.tool('run', cmd='next')
 check('another machine: not run', 'not run: one does not answer, so this is two now' in t and log() == [], t)
 t = c.tool('run', cmd='next')
 check('  then from its home', t == 'hello\n{"status": 0, "pwd": "/home/ai"}' and log() == ['two outside /home/ai {"cmd": "next"}'], t)
+c.p.stdin.close()
+
+# はじめのマシンが、つなぐときは落ちていて、使うまでに起きた
+c = Client('one', 'two')
+put('down', '')
+log()
+t = c.tool('run', cmd='next')
+check('it woke up before the first call: runs there', t == 'hello\n{"status": 0, "pwd": "/home/ai"}' and log() == ['one outside /home/ai {"cmd": "next"}'], t)
+c.tool('run', cmd='bye')
+log()
+t = c.tool('run', cmd='next')
+check('  and comes back there', 'hello' in t and log()[-1] == 'one outside /home/ai {"cmd": "next"}', t)
+c.p.stdin.close()
+put('down', 'one')
+c = Client('one', 'two')
+put('down', '')
+a, b = c.send('tools/list', {}), c.send('tools/call', {'name': 'run', 'arguments': {'cmd': 'true'}})
+check('  what was waiting is answered too', 'tools' in c.get(a)['result'] and 'hello' in c.get(b)['result']['content'][0]['text'])
+c.p.stdin.close()
+put('down', 'one')
+c = Client('one', 'two')
+log()
+t = c.tool('run', cmd='next')
+check('still down at the first call: not run', 'not run: one does not answer, so this is two now' in t and log() == [], t)
+put('down', '')
+t = c.tool('run', cmd='next')
+check('  and does not move in the middle of the work', 'hello' in t and log() == ['two outside /home/ai {"cmd": "next"}'], t)
 c.p.stdin.close()
 shutil.rmtree(work, ignore_errors=True)
 print('aish-ssh: %d ok, %d failed' % (count - len(fails), len(fails)))
