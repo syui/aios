@@ -113,8 +113,10 @@ impl ExtFs {
 
     fn jread(&self, j: &Journal, lb: u32) -> Result<Vec<u8>, i64> {
         let spb = (self.bsize / crate::block::SECTOR) as u64;
+        // こわれたジャーナルの、外を指す番号
+        let at = *j.blocks.get(lb as usize).ok_or(-super::EIO)?;
         let mut b = vec![0u8; self.bsize];
-        crate::block::read(j.blocks[lb as usize] * spb, &mut b)?;
+        crate::block::read(at * spb, &mut b)?;
         Ok(b)
     }
 
@@ -142,6 +144,9 @@ impl ExtFs {
         }
         let mut raw = self.read_inode(inum).map_err(|_| "journal inode")?;
         let nblocks = (raw.size() / self.bsize as u64) as u32;
+        if nblocks == 0 {
+            return Err("journal is too short");
+        }
         let mut blocks = Vec::with_capacity(nblocks as usize);
         for lb in 0..nblocks {
             let b = self.map(inum, &mut raw, lb as u64, false).map_err(|_| "journal map")?;
@@ -177,6 +182,10 @@ impl ExtFs {
             blocks,
             sb,
         };
+        // Linux の journal_check_superblock と同じ (first は 1 から maxlen の前まで)
+        if j.first == 0 || j.first >= j.maxlen {
+            return Err("invalid start block of journal");
+        }
         if be32(&j.sb, 0x1c) != 0 {
             self.journal_replay(&mut j).map_err(|_| "journal replay failed")?;
         }

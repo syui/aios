@@ -63,6 +63,8 @@ const CTRL_MS: u64 = 3_000;
 
 /// つかんだ口と、そのディスク
 pub struct Stor {
+    /// つかむたびに新しい番号 (眠っているあいだに外れて、同じところに別の装置が来たのを見わける)
+    serial: u64,
     /// バスと装置 (usb.rs の buses の番号)、口の番号
     pub b: u8,
     pub d: u8,
@@ -116,7 +118,21 @@ enum Phase {
     Data,
     /// CSW (止まっていたので、もどして読みなおした)
     Csw(bool),
+    /// 端点か装置をもどしている (mend): Cmd の fix の何番目か
+    Fix(u8),
 }
+
+/// もどしたあと (mend)
+#[derive(Clone, Copy)]
+enum Then {
+    /// CSW を読む (Phase::Csw)
+    Csw(bool),
+    /// コマンドを、このエラーで終える
+    Fail(i64),
+}
+
+/// もどすもの: 端点の番地。RESET は Bulk-Only Mass Storage Reset (端点 0 への class の要求)
+const RESET: u8 = 0;
 
 /// 出ているコマンド (Bulk-Only の 1 つ)
 struct Cmd {
@@ -124,8 +140,12 @@ struct Cmd {
     /// 待っている転送の番号と、終わっていれば状態と運んだ長さ
     id: u64,
     st: Option<(i32, usize)>,
-    /// いつまで待つか (uptime_ns)
+    /// いつまで待つか (uptime_ns)。もどしているあいだ (Phase::Fix) は、その制御転送の時間切れで、limit がコマンドのもの
     end: u64,
+    limit: u64,
+    /// もどすもの (とその数) と、そのあと
+    fix: ([u8; 3], u8),
+    then: Then,
     tag: u32,
     input: bool,
     len: usize,
@@ -196,6 +216,11 @@ pub fn remove(b: u8, d: u8) {
     for k in ks {
         let Some(s) = STORS.get()[k].as_mut() else { continue };
         s.gone = true;
+        // 出ている転送をとりやめてから、ページを放す (コントローラがまだ読み書きしているかもしれない)
+        if let Some(id) = s.cmd.as_ref().filter(|c| c.st.is_none()).map(|c| c.id) {
+            usb::cancel(id);
+        }
+        let Some(s) = STORS.get()[k].as_mut() else { continue };
         match s.disk {
             0 => release(k),
             disk => block::del_disk(disk),
@@ -224,9 +249,8 @@ fn now_ns() -> u64 {
     crate::timer::uptime_ns()
 }
 
-/// 制御転送を出して、終わりを待つ (数えるときと、端点をもどすとき。時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ。rest なら、
-/// ハブの thread では眠って待つ
-fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize, rest: bool) -> Result<(i32, usize), i64> {
+/// 制御転送を出して、終わりを待つ (数えるとき。時間切れはとりやめて ETIMEDOUT)。状態と運んだ長さ。プロセスの中なら眠って待つ
+fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize) -> Result<(i32, usize), i64> {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     usb::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len, zero: false }, &usb::segs(pages, len))?;
     let end = now_ns() + CTRL_MS * 1_000_000;
@@ -241,8 +265,8 @@ fn control(b: u8, d: u8, setup: [u8; 8], pages: &[*mut u8], len: usize, rest: bo
             DONE.get().retain(|x| x.0 != id);
             return Err(-ETIMEDOUT);
         }
-        if rest {
-            usb::rest(&mut (), end);
+        if crate::proc::try_current().is_some() {
+            crate::proc::sleep_nointr_until_ns(chan(), end.min(now_ns() + 10_000_000));
         } else {
             core::hint::spin_loop();
         }
@@ -270,10 +294,43 @@ fn free_pages(v: &[*mut u8]) {
     }
 }
 
-/// 止まった端点をもどす (Linux の usb_stor_clear_halt: CLEAR_FEATURE (ENDPOINT_HALT) と端点のリセット)
-fn clear_halt(b: u8, d: u8, ep: u8) {
-    let _ = control(b, d, [0x02, 1, 0, 0, ep, 0, 0, 0], &[], 0, false);
-    usb::reset_ep(b, d, ep);
+/// 端点か装置をもどして (eps を順に)、then へ。制御転送は出すだけで、ここでは待たない (答えない装置だと 1 つ 3 秒かかる):
+/// 終わりは、コマンドの転送と同じように step が見る。止まった端点は CLEAR_FEATURE (ENDPOINT_HALT) と端点のリセット (Linux の
+/// usb_stor_clear_halt)
+fn fix(s: &mut Stor, eps: &[u8], then: Then) -> Result<Option<Done>, i64> {
+    let Some(c) = s.cmd.as_mut() else { return Err(-ENODEV) };
+    c.fix.0[..eps.len()].copy_from_slice(eps);
+    (c.fix.1, c.then) = (eps.len() as u8, then);
+    mend(s, 0)
+}
+
+/// fix の i 番目から: 出せたら None (次は step から)、みなすんだら then
+fn mend(s: &mut Stor, mut i: u8) -> Result<Option<Done>, i64> {
+    let (b, d, iface) = (s.b, s.d, s.iface);
+    let Some(c) = s.cmd.as_mut() else { return Err(-ENODEV) };
+    while i < c.fix.1 {
+        let ep = c.fix.0[i as usize];
+        let setup = if ep == RESET { [0x21, 0xff, 0, 0, iface, 0, 0, 0] } else { [0x02, 1, 0, 0, ep, 0, 0, 0] };
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        (c.phase, c.id, c.st, c.end) = (Phase::Fix(i), id, None, now_ns() + CTRL_MS * 1_000_000);
+        if usb::submit(b, d, &Urb { id, done, ep: 0, desc: (0, 64, 0), setup: Some(setup), len: 0, zero: false }, &[]).is_ok() {
+            return Ok(None);
+        }
+        mended(b, d, ep);
+        i += 1;
+    }
+    c.end = c.limit;
+    match c.then {
+        Then::Csw(again) => recv_csw(s, again).map(|_| None),
+        Then::Fail(e) => Err(e),
+    }
+}
+
+/// もどす制御転送が終わった (しくじっても、Linux と同じく先へ)
+fn mended(b: u8, d: u8, ep: u8) {
+    if ep != RESET {
+        usb::reset_ep(b, d, ep);
+    }
 }
 
 fn stor_mut(k: usize) -> Result<&'static mut Stor, i64> {
@@ -326,21 +383,22 @@ fn recv_csw(s: &mut Stor, again: bool) -> Result<(), i64> {
 fn step(k: usize) {
     let Ok(s) = stor_mut(k) else { return };
     let Some(c) = s.cmd.as_mut() else { return };
-    let (b, d) = (s.b, s.d);
-    let r = match c.st {
-        None if now_ns() < c.end => return,
-        None => {
-            // 時間切れ: 転送をとりやめて、装置をもどす
-            let id = c.id;
-            usb::cancel(id);
-            recover(b, d, s);
-            Err(-ETIMEDOUT)
+    let r = match (c.st, c.phase) {
+        (None, _) if now_ns() < c.end => return,
+        // 時間切れ: 転送をとりやめて、装置をもどす。もどすもの自身の時間切れなら、その次へ
+        (None, phase) => {
+            usb::cancel(c.id);
+            match phase {
+                Phase::Fix(_) => advance(s, -ETIMEDOUT, 0),
+                _ => recover(s, -ETIMEDOUT),
+            }
         }
-        Some((st, n)) => match advance(s, st as i64, n) {
-            Ok(None) => return,
-            Ok(Some(r)) => Ok(r),
-            Err(e) => Err(e),
-        },
+        (Some((st, n)), _) => advance(s, st as i64, n),
+    };
+    let r = match r {
+        Ok(None) => return,
+        Ok(Some(r)) => Ok(r),
+        Err(e) => Err(e),
     };
     // わけ (auto-sense) を読むコマンドを、つづけて出す
     if let Ok(Done::Check(..)) = r
@@ -350,6 +408,7 @@ fn step(k: usize) {
         (c.sensing, c.input, c.len, c.back) = (true, true, 18, None);
         c.segs = usb::segs(&s.bufs[1..2], 18);
         c.end = now_ns() + TIMEOUT_MS * 1_000_000;
+        c.limit = c.end;
         s.cnt[0] = s.cnt[0].wrapping_add(1);
         if send_cbw(s, &[0x03, 0, 0, 0, 18, 0]).is_ok() {
             return;
@@ -378,12 +437,11 @@ fn step(k: usize) {
     crate::proc::wakeup(chan());
 }
 
-/// おかしい CSW と phase error、時間切れ: Bulk-Only Mass Storage Reset と、両方の端点をもどす (Linux の
-/// usb_stor_Bulk_reset)
-fn recover(b: u8, d: u8, s: &Stor) {
-    let _ = control(b, d, [0x21, 0xff, 0, 0, s.iface, 0, 0, 0], &[], 0, false);
-    clear_halt(b, d, s.ep_in.0);
-    clear_halt(b, d, s.ep_out.0);
+/// おかしい CSW と phase error、時間切れ: Bulk-Only Mass Storage Reset と、両方の端点をもどして (Linux の
+/// usb_stor_Bulk_reset)、コマンドを e で終える
+fn recover(s: &mut Stor, e: i64) -> Result<Option<Done>, i64> {
+    let eps = [RESET, s.ep_in.0, s.ep_out.0];
+    fix(s, &eps, Then::Fail(e))
 }
 
 /// いまの転送が状態 st で n バイト運んで終わったので、次のを出す。コマンドが終わったら Some
@@ -392,10 +450,10 @@ fn advance(s: &mut Stor, st: i64, n: usize) -> Result<Option<Done>, i64> {
     let Some(c) = s.cmd.as_mut() else { return Err(-ENODEV) };
     match c.phase {
         Phase::Cbw => {
+            if st == -EPIPE {
+                return fix(s, &[eout], Then::Fail(-EIO));
+            }
             if st < 0 {
-                if st == -EPIPE {
-                    clear_halt(b, d, eout);
-                }
                 return Err(-EIO);
             }
             if c.len == 0 {
@@ -409,16 +467,21 @@ fn advance(s: &mut Stor, st: i64, n: usize) -> Result<Option<Done>, i64> {
             c.moved = n;
             // 止まった端点はもどして CSW を読む (Linux と同じ)
             if st == -EPIPE {
-                clear_halt(b, d, if c.input { ein } else { eout });
-            } else if st < 0 {
+                let ep = if c.input { ein } else { eout };
+                return fix(s, &[ep], Then::Csw(false));
+            }
+            if st < 0 {
                 return Err(-EIO);
             }
             recv_csw(s, false).map(|_| None)
         }
         // 止まっていたら、もどして 1 度だけ読みなおす
         Phase::Csw(false) if st == -EPIPE => {
-            clear_halt(b, d, ein);
-            recv_csw(s, true).map(|_| None)
+            fix(s, &[ein], Then::Csw(true))
+        }
+        Phase::Fix(i) => {
+            mended(b, d, c.fix.0[i as usize]);
+            mend(s, i + 1)
         }
         Phase::Csw(_) => {
             if st < 0 || n != 13 {
@@ -428,8 +491,7 @@ fn advance(s: &mut Stor, st: i64, n: usize) -> Result<Option<Done>, i64> {
             let csw = unsafe { core::slice::from_raw_parts(s.bufs[0], 13) };
             let w = |o: usize| u32::from_le_bytes(csw[o..o + 4].try_into().unwrap());
             if w(0) != 0x5342_5355 || w(4) != c.tag || csw[12] > 1 {
-                recover(b, d, s);
-                return Err(-EIO);
+                return recover(s, -EIO);
             }
             if csw[12] == 1 {
                 return Ok(Some(Done::Check(0, 0, 0)));
@@ -460,6 +522,8 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     // 起動のとき (まだプロセスがない) は眠れない
     let sleep = sleep && crate::proc::try_current().is_some();
     let t0 = now_ns();
+    let serial = stor_mut(k)?.serial;
+    let mine = || stor_mut(k).and_then(|s| if s.serial == serial { Ok(s) } else { Err(-ENODEV) });
     let wait = |until: u64| {
         if sleep {
             let left = until.saturating_sub(now_ns()) / 1_000_000;
@@ -492,13 +556,13 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     let queued = now_ns();
     let reader = input && sleep;
     if reader {
-        stor_mut(k)?.readers += 1;
+        mine()?.readers += 1;
     }
     loop {
-        let s = stor_mut(k)?;
+        let s = mine()?;
         if let Some(end) = s.cmd.as_ref().map(|c| c.end) {
             look();
-            if stor_mut(k)?.cmd.is_some() {
+            if mine()?.cmd.is_some() {
                 wait(end);
             }
             continue;
@@ -514,7 +578,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
         crate::proc::sleep_nointr_until_ns(chan(), until);
     }
     let mut out: Option<Result<Done, i64>> = None;
-    let s = stor_mut(k)?;
+    let s = mine()?;
     if reader {
         s.readers -= 1;
     }
@@ -530,7 +594,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
     let begun = now_ns();
     let end = begun + TIMEOUT_MS * 1_000_000;
     s.cnt[0] = s.cnt[0].wrapping_add(1);
-    s.cmd = Some(Cmd { phase: Phase::Cbw, id: 0, st: None, end, tag: 0, input, len, moved: 0, segs, back, sensing: false, out: &mut out });
+    s.cmd = Some(Cmd { phase: Phase::Cbw, id: 0, st: None, end, limit: end, fix: ([0; 3], 0), then: Then::Fail(-EIO), tag: 0, input, len, moved: 0, segs, back, sensing: false, out: &mut out });
     if let Err(e) = send_cbw(s, cdb) {
         s.cmd = None;
         return Err(e);
@@ -557,7 +621,7 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
             return r;
         }
         // 数えている途中で外した
-        stor_mut(k)?;
+        let end = mine()?.cmd.as_ref().map_or(end, |c| c.end);
         wait(end);
     }
 }
@@ -741,6 +805,7 @@ fn attach(b: u8, d: u8) {
     let host = (0..).find(|&h| !used(h)).unwrap_or(0);
     let max_sectors = if u.speed >= 4 { MAX_SECTORS_SS } else { MAX_SECTORS };
     let st = Stor {
+        serial: NEXT.fetch_add(1, Ordering::Relaxed),
         b,
         d,
         iface,
@@ -781,7 +846,7 @@ fn attach(b: u8, d: u8) {
     println!("scsi host{}: usb-storage {}-{}:1.{}", host, bu.num, u.devpath(), iface);
     // Get Max LUN (LUN 0 だけを見る。口は上でつかんだので、usb-hub と modprobe の両方からは来ない)
     if let Ok(page) = alloc_pages(PAGE) {
-        let _ = control(b, d, [0xa1, 0xfe, 0, 0, iface, 0, 1, 0], &page, 1, true);
+        let _ = control(b, d, [0xa1, 0xfe, 0, 0, iface, 0, 1, 0], &page, 1);
         free_pages(&page);
     }
     if let Err(e) = probe(k) {

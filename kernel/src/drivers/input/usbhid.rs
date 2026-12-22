@@ -92,6 +92,14 @@ static HID_KEYBOARD: [u8; 256] = [
     150,158,159,128,136,177,178,176,142,152,173,140,UNK,UNK,UNK,UNK,
 ];
 
+/// report descriptor の上限 (Linux の HID_MAX_USAGES、report_size の 256、HID_MAX_BUFFER_SIZE の 16384 バイト)。こえたら
+/// 読むのをやめる: 数も大きさも装置の言うままなので、そのまま場所をとると、さしただけで止まる
+const MAX_USAGES: u32 = 12288;
+const MAX_FIELD_BITS: u32 = 256;
+const MAX_REPORT_BITS: u32 = (16384 - 1) * 8;
+/// 1 つの装置の、値と usage の数をみな足したもの (aios がえらんだ上限: Linux は report ごとだけ)
+const MAX_TOTAL: usize = 1 << 17;
+
 /// report の中の 1 つの欄 (Input の main item ひとつ)
 struct Field {
     id: u8,
@@ -162,7 +170,8 @@ struct Globals {
     id: u8,
 }
 
-/// report descriptor を読む (Linux の hid_open_report と hid_parser_*)。evdev にあてられるものがなければ None
+/// report descriptor を読む (Linux の hid_open_report と hid_parser_*)。evdev にあてられるものがないか、上限 (MAX_USAGES
+/// など) をこえるなら None
 pub fn parse(desc: &[u8]) -> Option<Report> {
     let mut g = Globals::default();
     let mut stack: Vec<Globals> = Vec::new();
@@ -174,7 +183,7 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
     let mut next: Vec<(u8, u8, u32)> = Vec::new();
     let mut r = Report { fields: Vec::new(), ids: false, bits: Default::default(), abs: Vec::new(), wheel: [0; 2] };
     let mut leds: Vec<u32> = Vec::new();
-    let mut i = 0;
+    let (mut i, mut total) = (0, 0);
     while i < desc.len() {
         let b = desc[i];
         if b == 0xfe {
@@ -197,7 +206,7 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
                     usages.iter().map(|&u| full(u, g.page)).collect()
                 } else if let (Some(a), Some(z)) = (umin, umax) {
                     let (a, z) = (full(a, g.page), full(z, g.page));
-                    (a..=z.min(a + 0xffff)).collect()
+                    (a..=z.min(a.saturating_add(MAX_USAGES - 1))).collect()
                 } else {
                     Vec::new()
                 };
@@ -209,11 +218,19 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
                     }
                 };
                 let offset = slot.2;
+                // どちらも上限のうちなので、かけても足してもあふれない
                 slot.2 += g.size * g.count;
+                if slot.2 > MAX_REPORT_BITS {
+                    return None;
+                }
                 if tag == 9 {
                     // 出力の LED (EV_LED)
                     leds.extend(list.iter().filter(|u| *u >> 16 == PAGE_LED));
                 } else if flags & MAIN_CONSTANT == 0 && !list.is_empty() && g.size > 0 && g.size <= 32 && g.count > 0 {
+                    total += list.len().max(g.count as usize);
+                    if total > MAX_TOTAL {
+                        return None;
+                    }
                     let app = colls.iter().rev().find(|c| c.0 == 1).map_or(0, |c| c.1);
                     let phys = colls.iter().rev().find(|c| c.0 == 0).map_or(0, |c| c.1);
                     let mut f = Field {
@@ -260,12 +277,22 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
             (1, 0) => g.page = udata(d),
             (1, 1) => g.lmin = sdata(d),
             (1, 2) => g.lmax = if g.lmin < 0 { sdata(d) } else { udata(d) as i32 },
-            (1, 7) => g.size = udata(d),
+            (1, 7) => {
+                g.size = udata(d);
+                if g.size > MAX_FIELD_BITS {
+                    return None;
+                }
+            }
             (1, 8) => {
                 g.id = udata(d) as u8;
                 r.ids = true;
             }
-            (1, 9) => g.count = udata(d),
+            (1, 9) => {
+                g.count = udata(d);
+                if g.count > MAX_USAGES {
+                    return None;
+                }
+            }
             (1, 10) => stack.push(g),
             (1, 11) => g = stack.pop().unwrap_or(g),
             // Local

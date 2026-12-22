@@ -81,6 +81,8 @@ const TAIL_MAX: usize = 128 * 1024;
 const AGE: u64 = 5 * crate::timer::HZ;
 /// ディレクトリのセクタをいくつまで覚えるか (書いていないものは数によらず持つ)
 const DIRS_MAX: usize = 512;
+/// 1 つのディレクトリのエントリの上限 (Linux の FAT_MAX_DIR_SIZE / 32)
+const DIR_ENTRIES_MAX: usize = (2 << 20) / 32;
 
 /// FatFs::lock の番
 struct Held<'a>(&'a FatFs);
@@ -173,20 +175,31 @@ impl FatFs {
             0 => u32_at(&bs, 36) as u64,
             n => n as u64,
         };
-        if spc == 0 || nfats == 0 || fat_sectors == 0 {
+        // Linux の fat_read_bpb と同じ見かた
+        if !spc.is_power_of_two() || nfats == 0 || fat_sectors == 0 || reserved == 0 || root_entries % (SECTOR / 32) != 0 {
             return Err("not FAT");
         }
         let root_sectors = (root_entries * 32).div_ceil(SECTOR) as u64;
         let fat_start = reserved;
         let root_start = fat_start + nfats * fat_sectors;
         let data_start = root_start + root_sectors;
-        let clusters = ((total - data_start) / spc as u64) as u32;
+        if data_start >= total.min(p.len) {
+            return Err("the FAT does not fit in the disk");
+        }
+        let clusters = (total - data_start) / spc as u64;
         if clusters < 4085 {
             return Err("FAT12 is not supported");
         }
         let fat32 = clusters >= 65525;
+        // FAT にのるだけ (Linux の fat_fill_super の fat_clusters)
+        let each = if fat32 { 4 } else { 2 };
+        let clusters = clusters.min((fat_sectors * SECTOR as u64 / each).saturating_sub(2)).min(if fat32 { 0x0fff_fff5 } else { 0xfff4 }) as u32;
         let root_cluster = if fat32 { u32_at(&bs, 44) } else { 0 };
-        let mut fat = vec![0u8; fat_sectors as usize * SECTOR];
+        if fat32 && !(2..clusters as u64 + 2).contains(&(root_cluster as u64)) {
+            return Err("bad root cluster");
+        }
+        // 覚えるのは、クラスタのある分だけ (大きさは FAT の言うままなので、とれなければマウントをことわる)
+        let mut fat = crate::heap::try_vec(((clusters as usize + 2) * each as usize).next_multiple_of(SECTOR), true).map_err(|_| "out of memory")?;
         for (i, chunk) in fat.chunks_mut(IO_MAX).enumerate() {
             block::read_part(&p, fat_start + (i * IO_MAX / SECTOR) as u64, chunk).map_err(|_| "read error")?;
         }
@@ -256,8 +269,9 @@ impl FatFs {
         if self.fat32 { 0x0fff_ffff } else { 0xffff }
     }
 
+    /// 鎖の終わりか。このディスクにないクラスタ (こわれた FAT) も、そこで切れているとする
     fn is_end(&self, c: u32) -> bool {
-        c < 2 || c >= if self.fat32 { 0x0fff_fff8 } else { 0xfff8 }
+        c < 2 || c - 2 >= self.clusters
     }
 
     fn next(&self, c: u32) -> u32 {
@@ -490,13 +504,17 @@ impl FatFs {
         self.data_start + (c as u64 - 2) * (self.csize / SECTOR) as u64
     }
 
-    /// 鎖 chain の中の off バイト目から len バイトを、つながったクラスタはまとめて読み書きする
+    /// 鎖 chain の中の off バイト目から len バイトを、つながったクラスタはまとめて読み書きする。鎖が足りなければ (こわれた
+    /// FAT) EIO
     fn file_io(&self, chain: &[u32], off: usize, len: usize, mut f: impl FnMut(u64, usize, usize, usize) -> Result<(), i64>) -> Result<(), i64> {
         let cs = self.csize;
         let mut done = 0;
         while done < len {
             let pos = off + done;
             let k = pos / cs;
+            if k >= chain.len() {
+                return Err(-EIO);
+            }
             // k から続いているクラスタの数
             let mut run = 1;
             while k + run < chain.len() && chain[k + run] == chain[k] + run as u32 && run * cs < IO_MAX {
@@ -539,6 +557,10 @@ impl FatFs {
             }
             return Ok(Some((self.root_start + (byte / SECTOR) as u64, byte % SECTOR)));
         }
+        // ディレクトリの大きさの上限 (Linux の FAT_MAX_DIR_SIZE: 2 MiB)。こわれた FAT の輪になった鎖も、ここで終わる
+        if idx >= DIR_ENTRIES_MAX {
+            return if extend { Err(-ENOSPC) } else { Ok(None) };
+        }
         let dir = if dir == 0 { self.root_cluster } else { dir };
         let k = byte / self.csize;
         let mut chain = (*self.chain(dir)).clone();
@@ -546,8 +568,9 @@ impl FatFs {
             if !extend {
                 return Ok(None);
             }
+            let last = *chain.last().ok_or(-EIO)?;
             let c = self.alloc(true)?;
-            self.set_next(*chain.last().unwrap(), c)?;
+            self.set_next(last, c)?;
             chain.push(c);
         }
         let within = byte % self.csize;
@@ -1005,9 +1028,18 @@ impl Inode for FatNode {
         }
         let size = u32_at(&e, 28) as usize;
         if len > size {
-            // 伸ばすときは 0 を書く
-            let zero = vec![0u8; len - size];
-            return self.write_at(size, &zero).map(|_| ());
+            // 伸ばすときは 0 を書く (少しずつ)。しくじったら、もとの大きさに
+            let zero = vec![0u8; IO_MAX.min(len - size)];
+            let mut at = size;
+            while at < len {
+                let n = zero.len().min(len - at);
+                if let Err(e) = self.write_at(at, &zero[..n]) {
+                    let _ = self.truncate(size);
+                    return Err(e);
+                }
+                at += n;
+            }
+            return Ok(());
         }
         let cs = self.fs.csize;
         let chain = self.fs.chain(cluster_of(&e));
