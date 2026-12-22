@@ -12,7 +12,7 @@
 //   Rust の crate (cargo audit と同じ RustSec の advisory-db: github.com/rustsec/advisory-db の crates/NAME/RUSTSEC-*.md):
 //     crate: aios の Cargo.lock (カーネル、user、shell など) と、pkg/rust のものの配布元の Cargo.lock (source の git の
 //     タグかコミットのもの。PKGBUILD の cargo_update CRATE@VER (pkg/rust/cross.sh) で上げたものは、上げた版で)。
-//     informational (unmaintained や unsound) と withdrawn のもの、Linux や aarch64 にあてはまらないものは出さない
+//     informational (unmaintained や unsound。aish-pkg deps は出す) と withdrawn のもの、Linux にあてはまらないものは出さない
 //   npm (.aios.json の pkg.linux.npm に人が書いた版): npm audit と同じ registry.npmjs.org の advisories
 //   uv で入れる Python (.aios.json の pkg.linux.uv の python。uv python install の CPython): Alpine の python3 の secfixes と
 //     range: その advisory があてはまる版の範囲
@@ -320,17 +320,22 @@ fn open_mfsa(now: &str, product: &str, advs: &[(String, String)], done: &BTreeSe
 
 /// RustSec の 1 つの advisory
 #[derive(Debug, Default, PartialEq)]
-struct Adv {
+pub struct Adv {
     id: String,
     /// CVE や GHSA の番号
     aliases: Vec<String>,
     /// 直った版と、はじめからあてはまらない版 (semver の範囲: ">= 0.23.46" ">= 0.9.20, < 0.10.0" "^0.8.6")
     patched: Vec<String>,
     unaffected: Vec<String>,
+    /// あぶないのではなく、知らせるもの (unmaintained、unsound、notice)。あぶないものは ""
+    kind: String,
 }
 
+/// crate の名前 → advisories と、古ければそう書いた 1 行
+pub type Rustsec = HashMap<String, Vec<Adv>>;
+
 /// advisory (RUSTSEC-*.md) の頭の ```toml ... ``` から (crate, advisory)。使うのは文字と文字の配列だけ。
-/// informational (unmaintained、unsound、notice) と withdrawn のもの、aios (Linux, aarch64) にあてはまらないもの
+/// withdrawn のものと、aios (Linux の aarch64 と x86_64) にあてはまらないもの
 /// ([affected] の os と arch) は None
 fn rustsec_file(text: &str) -> Option<(String, Adv)> {
     let body = text.strip_prefix("```toml")?;
@@ -360,23 +365,23 @@ fn rustsec_file(text: &str) -> Option<(String, Adv)> {
     }
     let one = |k: &str| kv.get(k).and_then(|v| v.first()).cloned();
     let list = |k: &str| kv.get(k).cloned().unwrap_or_default();
-    if one("advisory.informational").is_some() || one("advisory.withdrawn").is_some() {
+    if one("advisory.withdrawn").is_some() {
         return None;
     }
     let (os, arch) = (list("affected.os"), list("affected.arch"));
-    if (!os.is_empty() && !os.iter().any(|o| o == "linux")) || (!arch.is_empty() && !arch.iter().any(|a| a == "aarch64")) {
+    if (!os.is_empty() && !os.iter().any(|o| o == "linux")) || (!arch.is_empty() && !arch.iter().any(|a| a == "aarch64" || a == "x86_64")) {
         return None;
     }
-    Some((one("advisory.package")?, Adv { id: one("advisory.id")?, aliases: list("advisory.aliases"), patched: list("versions.patched"), unaffected: list("versions.unaffected") }))
+    Some((one("advisory.package")?, Adv { id: one("advisory.id")?, aliases: list("advisory.aliases"), patched: list("versions.patched"), unaffected: list("versions.unaffected"), kind: one("advisory.informational").unwrap_or_default() }))
 }
 
 /// RustSec の advisory-db (crates/ のところだけ。1 日に 1 回 git で取りなおす): crate の名前 → advisories
-fn rustsec(root: &Path) -> Result<(HashMap<String, Vec<Adv>>, String), String> {
+pub fn rustsec(root: &Path) -> Result<(Rustsec, String), String> {
     let base = root.join("build/aish-pkg/secdb");
     let _ = fs::create_dir_all(&base);
     let note = git_copy(&base, "rustsec", "RustSec advisory-db", RUSTSEC, &["crates"]);
     let crates = base.join("rustsec/crates");
-    let mut db: HashMap<String, Vec<Adv>> = HashMap::new();
+    let mut db = Rustsec::new();
     for d in fs::read_dir(&crates).into_iter().flatten().flatten() {
         for e in fs::read_dir(d.path()).into_iter().flatten().flatten() {
             if let Ok(t) = fs::read_to_string(e.path())
@@ -393,7 +398,7 @@ fn rustsec(root: &Path) -> Result<(HashMap<String, Vec<Adv>>, String), String> {
 }
 
 /// Cargo.lock の crates.io の crate: (名前, 版)。workspace のもの (source のないもの) と git のものは見ない
-fn lock_crates(text: &str) -> Vec<(String, String)> {
+pub fn lock_crates(text: &str) -> Vec<(String, String)> {
     text.split("[[package]]")
         .skip(1)
         .filter_map(|b| {
@@ -407,7 +412,7 @@ fn lock_crates(text: &str) -> Vec<(String, String)> {
 }
 
 /// cargo の semver で、同じものとして上げられる版か (1.0.102 と 1.0.104、0.9.18 と 0.9.21。0.9 と 0.10 はちがう)
-fn same_series(a: &semver::Version, b: &semver::Version) -> bool {
+pub fn same_series(a: &semver::Version, b: &semver::Version) -> bool {
     a.major == b.major && (a.major > 0 || (a.minor == b.minor && (a.minor > 0 || a.patch == b.patch)))
 }
 
@@ -432,26 +437,49 @@ fn raise(crates: &mut [(String, String)], pkgbuild: &str) {
 
 /// crates のうち、RustSec の advisory があてはまるもの (crate と版ごとに、直った版の範囲ごとに 1 つ)。done は直したか
 /// あてはまらないと書いてある番号 (RUSTSEC か、その aliases の CVE)
-fn open_rust(crates: &[(String, String)], db: &HashMap<String, Vec<Adv>>, done: &BTreeSet<String>) -> Vec<Fix> {
+fn open_rust(crates: &[(String, String)], db: &Rustsec, done: &BTreeSet<String>) -> Vec<Fix> {
     let mut out: Vec<Fix> = Vec::new();
+    for (name, ver, a) in hits(crates, db) {
+        if !a.kind.is_empty() || done.contains(&a.id) || a.aliases.iter().any(|x| done.contains(x)) {
+            continue;
+        }
+        let (what, fixed) = (format!("{} {}", name, ver), a.patched.join(" or "));
+        match out.iter_mut().find(|f| f.what == what && f.version == fixed) {
+            Some(f) => f.cves.push(a.id.clone()),
+            None => out.push(Fix { how: "crate", version: fixed, source: "rustsec".into(), cves: vec![a.id.clone()], what }),
+        }
+    }
+    for f in &mut out {
+        f.cves.sort();
+    }
+    out
+}
+
+/// Cargo.lock のうち、あぶないもの (名前 版, 番号, 直った版の範囲) と、知らせるもの (名前 版, 番号, 種類)
+pub type Found = Vec<(String, String, String)>;
+pub fn own_crates(lock: &str, db: &Rustsec) -> (Found, Found) {
+    let crates = lock_crates(lock);
+    let vulns = open_rust(&crates, db, &BTreeSet::new()).into_iter().map(|f| (f.what, f.cves.join(" "), f.version)).collect();
+    let mut notes: Found = Vec::new();
+    for (name, ver, a) in hits(&crates, db).into_iter().filter(|h| !h.2.kind.is_empty()) {
+        let what = format!("{} {}", name, ver);
+        match notes.iter_mut().find(|n| n.0 == what && n.2 == a.kind) {
+            Some(n) => n.1 = format!("{} {}", n.1, a.id),
+            None => notes.push((what, a.id.clone(), a.kind.clone())),
+        }
+    }
+    (vulns, notes)
+}
+
+/// crates のうち、advisory があてはまるもの
+fn hits<'a>(crates: &'a [(String, String)], db: &'a Rustsec) -> Vec<(&'a str, &'a str, &'a Adv)> {
+    let mut out = Vec::new();
     for (name, ver) in crates {
         let (Some(advs), Ok(v)) = (db.get(name), semver::Version::parse(ver)) else { continue };
         // 1.0.0-rc.1 などは、その版の範囲 (>= 0.9.20 など) に入らないので、1.0.0 として見る
         let v = if v.pre.is_empty() { v } else { semver::Version::new(v.major, v.minor, v.patch) };
         let hit = |rs: &[String]| rs.iter().any(|r| semver::VersionReq::parse(r).is_ok_and(|q| q.matches(&v)));
-        for a in advs {
-            if hit(&a.patched) || hit(&a.unaffected) || done.contains(&a.id) || a.aliases.iter().any(|x| done.contains(x)) {
-                continue;
-            }
-            let (what, fixed) = (format!("{} {}", name, ver), a.patched.join(" or "));
-            match out.iter_mut().find(|f| f.what == what && f.version == fixed) {
-                Some(f) => f.cves.push(a.id.clone()),
-                None => out.push(Fix { how: "crate", version: fixed, source: "rustsec".into(), cves: vec![a.id.clone()], what }),
-            }
-        }
-    }
-    for f in &mut out {
-        f.cves.sort();
+        out.extend(advs.iter().filter(|a| !hit(&a.patched) && !hit(&a.unaffected)).map(|a| (name.as_str(), ver.as_str(), a)));
     }
     out
 }
@@ -860,14 +888,15 @@ mod tests {
         assert_eq!(krate, "crossbeam-epoch");
         assert_eq!(
             a,
-            Adv { id: "RUSTSEC-2026-0204".into(), aliases: vec!["CVE-2026-1234".into(), "GHSA-aaaa-bbbb-cccc".into()], patched: vec![">= 0.9.20, < 0.10.0".into(), ">= 0.10.2".into()], unaffected: vec!["< 0.9.0".into()] }
+            Adv { id: "RUSTSEC-2026-0204".into(), aliases: vec!["CVE-2026-1234".into(), "GHSA-aaaa-bbbb-cccc".into()], patched: vec![">= 0.9.20, < 0.10.0".into(), ">= 0.10.2".into()], unaffected: vec!["< 0.9.0".into()], kind: String::new() }
         );
-        // informational と withdrawn、Linux や aarch64 にあてはまらないものは見ない
+        // informational は種類がつく。withdrawn と、Linux の aarch64 と x86_64 にあてはまらないものは見ない
         let with = |extra: &str| ADV.replacen("date = ", &format!("{}\ndate = ", extra), 1);
-        assert!(rustsec_file(&with("informational = \"unsound\"")).is_none());
+        assert_eq!(rustsec_file(&with("informational = \"unsound\"")).expect("unsound").1.kind, "unsound");
         assert!(rustsec_file(&with("withdrawn = \"2026-09-02\"")).is_none());
         assert!(rustsec_file(&ADV.replace("[versions]", "[affected]\nos = [\"windows\"]\n\n[versions]")).is_none());
-        assert!(rustsec_file(&ADV.replace("[versions]", "[affected]\narch = [\"x86_64\"]\n\n[versions]")).is_none());
+        assert!(rustsec_file(&ADV.replace("[versions]", "[affected]\narch = [\"x86_64\"]\n\n[versions]")).is_some());
+        assert!(rustsec_file(&ADV.replace("[versions]", "[affected]\narch = [\"arm\"]\n\n[versions]")).is_none());
         assert!(rustsec_file(&ADV.replace("[versions]", "[affected]\nos = [\"linux\", \"windows\"]\n\n[versions]")).is_some());
     }
 

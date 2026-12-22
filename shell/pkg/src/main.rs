@@ -13,6 +13,7 @@
 //   pkg_scan   repo/aarch64 のパッケージみなを、動かさずに pkg_test の copies と needs で
 //   pkg_rebuild いくつものパッケージを順に edit rebuild → build → test (と push)。えらび方と順は batch.rs
 //   pkg_update  新しい版の出たものをまとめて edit → build → test (と push)。update.rs
+//   pkg_deps   自分のツール (となりのリポジトリ) の crate と npm のものを見て、上げて、確かめる。deps.rs
 //   pkg_image  docker/ などの ghcr.io の image のタグと digest を、ghcr.io のいちばん新しいものとくらべて書きかえる (image.rs)
 //   pkg_push   ほかで送ったものを取りこみ、ai/repo とくらべて変わるものを bin/gitea.sh repo で送る (署名つきの 1 コミット)
 //   pkg_info   パッケージの身の上 (どこから取ってきて、どう作り、いまどこにあるか) を 1 つの JSON に (info.rs)。
@@ -25,9 +26,11 @@
 //   aish-pkg sync   .aios.json の pkg と kernel を、PKGBUILD と kernel/kernel.json から作りなおす
 //   aish-pkg info [NAME...] [--all] [--json]   パッケージの身の上 (なければみなを build/aish-pkg/info.json に)
 //   aish-pkg scan [NAME...]   repo/aarch64 のパッケージみなを、動かさずに pkg_test の copies で (古い Zig で作ったものを探す)
+//   aish-pkg deps [REPO...] [--update] [--json]   自分のツールの crate と npm のもの (Mac では bin/deps.sh)
 //   aish-pkg rebuild [NAME...] [--unrecorded] [--force] [--fail-fast] [--push] [--vm] [--dry]   aish-pkg test NAME [--vm]
 // リポジトリは dir か、いまのディレクトリから上にたどって pkg/ があるところ、なければ $AIOS_SRC か /usr/src/aios
 mod batch;
+mod deps;
 mod elf;
 mod embed;
 mod image;
@@ -115,6 +118,13 @@ const UPDATE: &[Arg] = &[
     arg("stop", Bool, "動いているものを止める"),
     arg("dir", Str, ""),
 ];
+const DEPS: &[Arg] = &[
+    arg("names", Strs, "見るリポジトリ (log や me。なければ、aios のとなりのもの、みな)"),
+    arg("update", Bool, "同じ系列 (semver) の中で上げて、確かめる (通らなければもどす。コミットは呼んだ人が、files のものを)"),
+    arg("wait_ms", Int, "終わるまで待つ長さ (既定 30000、50000 まで)"),
+    arg("stop", Bool, "動いているものを止める"),
+    arg("dir", Str, ""),
+];
 const EDIT: &[Arg] = &[
     arg("name", Str, "パッケージ").req(),
     arg("ver", Str, "版 (なければ配布元の最新)"),
@@ -126,7 +136,7 @@ const EDIT: &[Arg] = &[
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("check" | "edit" | "build" | "fetch" | "test" | "push" | "scan" | "rebuild" | "report" | "update" | "sync" | "info")) {
+    if matches!(args.first().map(String::as_str), Some("check" | "edit" | "build" | "fetch" | "test" | "push" | "scan" | "rebuild" | "report" | "update" | "deps" | "sync" | "info")) {
         std::process::exit(cli(&args));
     }
     let spec = Spec {
@@ -142,6 +152,7 @@ fn main() {
             Tool { name: "pkg_rebuild", desc: "いくつものパッケージを順に作りなおす: pkgrel を上げ (pkg_edit rebuild)、pkg_build、pkg_test。names がなければ pkg_check の rebuild のもの (unrecorded なら Zig を書きとめる前に作ったものも)。c_deps で使うものを先に。pkgrel はいまの版がもう ai/repo にあるときだけ上げ、もう作りなおしたもの (pkg_test を通っているか送ってあり、古いライブラリもちがう Zig もない) は飛ばす (もういちど動かしても 2 つ上がらない。pkg_test でしくじったものは同じ版で作りなおす)。CI が作るもの (pkg/ci.json) は飛ばす。しくじったものは飛ばして続け (fail_fast で止める)、push ならみな通ったら pkg_push。dry で順だけ。うしろで動く (進みぐあいは log、くわしくは build-NAME.log / test-NAME.log)。あとで PKGBUILD をコミットして unix に", args: REBUILD },
             Tool { name: "pkg_update", desc: "新しい版の出たものをまとめて上げる: names がなければ pkg_check の new のもの (daily なら CI の毎日の報告の new を、いま見なおして)。タグだけで tarball がまだないものと、見られなかったものは飛ばす。npm で入れるもの (.aios.json の pkg.linux.npm) はその版を書きかえるだけ、CI が作るもの (pkg/ci.json) は PKGBUILD を上げるだけ (main に push すると pkg.yml が作る。そのあと pkg_fetch)。ほかは pkg_edit で上げ、それを中に入れているもの (静的なライブラリ) といっしょに pkg_rebuild と同じく作って確かめる (c_deps で使うものを先に)。push ならみな通ったら pkg_push。dry で何をどう上げるかだけ。うしろで動く。さいごに、コミットして main に push するファイル (files) と次にすること (next)", args: UPDATE },
             Tool { name: "pkg_info", desc: "パッケージの身の上を 1 つの JSON に (ネットは見ないので、すぐ答える)。どこから取ってきたか (PKGBUILD の source と sha256、横の patch はいまの中身の sha256)、どう作るか (Zig、c_deps、静的か動的か、CI で作るもの (pkg/ci.json))、配布元 (pkg/upstream.json と pkg_check が見た最新)、いまの PKGBUILD を入れた commit、CPU ごと (aarch64 x86_64) の作ったもの (repo/ARCH の .PKGINFO: 版、作った日、中に入れた版 made、ai/repo に送った版)。bin/mkpkg.sh で作ったものには記録 (record): 作ったときの aios の commit (dirty なら commit 前の変更から)、PKGBUILD の blob とそれを入れた commit (current: いまの PKGBUILD と同じか)、作った場所 (local か GitHub Actions の run の URL)、使った source の sha256 か git の commit。notes に気になること: old (古い PKGBUILD で作った)、changed (作ったあとで patch が変わった)、dirty、missing (作るはずの CPU で作っていない)、unpushed (ai/repo の版より新しいか、ai/repo にない)、behind (ai/repo のほうが新しい: ほかで作って送った)、rebuild (中のライブラリが古い)、norecord (記録を書く前に作った。作りなおせばつく)。names がなければ、みなを build/aish-pkg/info.json (1 行に 1 つ) に書いて、種類ごとの名前だけ (all で 1 つ 1 行も)。CVE と新しい版は pkg_check", args: INFO },
+            Tool { name: "pkg_deps", desc: "自分のツール (aios のとなりのリポジトリ。log、me、clip など) の crate と npm のものを見る: 上げられるもの (minor)、出て 3 日たっていないので待つもの (young)、系列のちがう新しい版 (major。決めるのは人)、あぶないもの (vulns。RustSec と npm audit)、手入れの止まったもの (notes)、古い ai/kit の rev (kit)。update なら minor と kit を上げてテストし、通らなければもどす。コミットと push は呼んだ人が files のものを。うしろで動く", args: DEPS },
             Tool { name: "pkg_image", desc: "リポジトリの中の ghcr.io の image (docker/ の Dockerfile と compose.yml、image/、.github/workflows/。ghcr.io/OWNER/NAME:TAG@sha256:DIGEST) を、ghcr.io のいちばん新しいもの (latest と同じ digest のタグ) とくらべる: ok、old (タグが古い)、moved (同じタグで digest がちがう)、unpinned (digest がない)。update で old と moved を新しいタグと digest に書きかえる (pin で unpinned にも digest を)。image を出しなおしたあと (image.yml) に。書きかえたらコミットして push", args: IMAGE },
             Tool { name: "pkg_push", desc: "repo/aarch64 を ai/repo (git.syui.ai) に送る (bin/gitea.sh repo。署名つきの 1 コミット)。先に、ほかで送ったもの (ai/repo にあって手元にないものと、ai/repo のほうが新しいもの。publish.sh の aikernel や CI の firefox など) を repo/aarch64 に取りこむ (adopted。ここで確かめたものを置きかえたときはそう書く: 送りたければ pkg_edit rebuild)。そのうえで ai/repo とくらべて変わるもの (new / 上がる) を出す。pkg_test を通っていないものがあれば止まる。force なら取りこまず、repo/aarch64 のまま送る (消す・下げるとき)。うしろで動く", args: PUSH },
             Tool { name: "pkg_edit", desc: "PKGBUILD の pkgver を配布元の最新 (か ver) にし、pkgrel を 1 に、sha256sums を取ってきたもので書きかえ、.aios.json の版と updated も変える。rebuild なら pkgrel を 1 つ上げるだけ (pkg_check の rebuild)。うしろで動くので、終わっていなければ running (大きな tarball や遅い配布元でも。もういちど呼ぶと続きを待つ)", args: EDIT },
@@ -241,6 +252,13 @@ fn main() {
                         }
                     }
                     job(&mut jobs, &root, "update", &argv, a)
+                }
+                "pkg_deps" => {
+                    let mut argv: Vec<&str> = std::iter::once("deps").chain(a["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).filter(|n| !n.is_empty() && !n.contains('/') && !n.starts_with('-'))).chain(["--answer"]).collect();
+                    if a["update"] == true {
+                        argv.push("--update");
+                    }
+                    job(&mut jobs, &root, "deps", &argv, a)
                 }
                 "pkg_push" => {
                     let argv: &[&str] = if a["force"] == true { &["push", "--force"] } else { &["push"] };
@@ -579,6 +597,7 @@ fn cli(args: &[String]) -> i32 {
         "info" => &["--all", "--json"],
         "rebuild" => &["--unrecorded", "--force", "--fail-fast", "--push", "--vm", "--dry"],
         "update" => &["--daily", "--fail-fast", "--push", "--vm", "--dry"],
+        "deps" => &["--update", "--json", "--answer"],
         _ => &[],
     };
     if let Some(x) = args[1..].iter().find(|a| a.starts_with('-') && !known.contains(&a.as_str())) {
@@ -681,6 +700,16 @@ fn cli(args: &[String]) -> i32 {
             println!("{}", r);
             return if r.get("error").is_some() { 1 } else { 0 };
         }
+        "deps" => {
+            // AIOS_REPOS: リポジトリの並んでいるところ (なければ aios のとなり)
+            let r = deps::deps(&root, &deps::Opts { names: rest.clone(), update: args.iter().any(|a| a == "--update"), base: std::env::var_os("AIOS_REPOS").map(PathBuf::from) });
+            if args.iter().any(|a| a == "--json" || a == "--answer") || r.get("error").is_some() {
+                println!("{}", r);
+            } else {
+                print!("{}", r["text"].as_str().unwrap_or(""));
+            }
+            return if r.get("error").is_some() { 1 } else { 0 };
+        }
         "scan" => {
             // 人には文を (標準エラーに)、pkg_scan には最後の行の JSON を。見つけたものは JSON の affected と unresolved に
             // (終わりの番号を 0 でなくすると、pkg_scan がしくじったと読む)
@@ -743,6 +772,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn adopt_only_our_jobs() {
         let dir = std::env::temp_dir().join(format!("aish-pkg-adopt-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -764,6 +794,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn alive_or_not() {
         assert!(alive(std::process::id() as i32));
         let mut c = std::process::Command::new("true").spawn().unwrap();

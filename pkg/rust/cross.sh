@@ -49,13 +49,13 @@ cargo_update() {
 # crate_licenses [cargo tree の引数 (--features など)]: 中に入る crate の名前、版、license と、その文を $srcdir/crates.txt に
 # まとめる (MIT も Apache-2.0 も、配るバイナリに文をつけるのが決まり)。package() で /usr/share/licenses/$pkgname/ に入れる。
 # MIT かほかかを選べるものは MIT の文だけ。同じ文は 1 つに。ビルドのときだけのもの (proc-macro) は入れない。
-# 文を持たない crate は、一覧に license の名前と場所だけ書く。musl_build のあとで、Cargo.lock のあるところで呼ぶ
+# 自分のもの (ai/kit) は入れない。文を持たない crate は、一覧に license の名前と場所だけ書く。musl_build のあとで、Cargo.lock のあるところで呼ぶ
 crate_licenses() {
   local home=${CARGO_HOME:-$HOME/.cargo} tmp=$srcdir/crates out=$srcdir/crates.txt p l name ver dir f files sum
   rm -rf "$tmp"
   mkdir -p "$tmp"
   cargo tree --locked --target "$TARGET" -e normal,no-proc-macro --prefix none --no-dedupe -f '{p}|{l}' "$@" > "$tmp/tree" || return 1
-  sed 's/ (\*)$//' "$tmp/tree" | grep -v ' (/' | LC_ALL=C sort -u > "$tmp/crates"
+  sed 's/ (\*)$//' "$tmp/tree" | grep -v -e ' (/' -e ' (https://git.syui.ai/ai/' | LC_ALL=C sort -u > "$tmp/crates"
   [ -s "$tmp/crates" ] || { echo "crate_licenses: no crates" >&2; return 1; }
   {
     echo "$pkgname contains these crates (https://crates.io/crates/NAME/VERSION). Their license texts follow."

@@ -42,6 +42,10 @@ pkg/ のパッケージを最新に保つ aish-pkg (shell/pkg のプラグイン
   もの (確かめてあって、古いライブラリもちがう Zig もない) と CI が作るものは飛ばす (もういちど動かしても 2 つ上がらない)。
   しくじったものは飛ばして続け (`fail_fast` で止める)、さいごにまとめる。`push: true` でみな通ったら push、`vm: true`、
   `dry: true` で順だけ。進みぐあいは rebuild.log、くわしくは build-NAME.log / test-NAME.log
+- `pkg_deps` (`aish-pkg deps [REPO...] [--update]`、Mac では `bin/deps.sh`): 自分のツール (aios のとなりのリポジトリ。log、me、clip など)
+  の crate と npm のものを見る。同じ系列の新しい版 (minor)、出て 3 日たっていないので待つもの、系列のちがう新しい版 (major。
+  決めるのは人)、あぶないもの (RustSec と npm audit)、手入れの止まったもの、古い ai/kit の rev。`update` なら minor と ai/kit を
+  上げてテストし、通らなければもどす。コミットと push は呼んだ人が。決まりは ai/kit の .aikit.json の update
 - `pkg_update`: 新しい版の出たものをまとめて上げる。names がなければ pkg_check の new (`daily: true` なら毎日の報告の new
   を、いま見なおして)。tarball がまだないものと見られなかったものは飛ばす。npm のものは `.aios.json` の版だけ、CI が作る
   ものは PKGBUILD だけ上げ (main に push すると pkg.yml が作る。そのあと pkg_fetch)、ほかは pkg_edit で上げて、それを中に
