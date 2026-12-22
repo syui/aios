@@ -375,8 +375,39 @@ fn tcp_state(c: &Conn) -> u8 {
     if let Proto::Tcp(t) = &c.proto { t.state } else { 0 }
 }
 
+/// 前に表をみな見たとき (gc)
+static GC_AT: Bkl<u64> = Bkl::new(0);
+
+/// 表がいっぱいのときに、新しいつながりの場所を 1 つ空ける (Linux の early_drop): 時間切れのものを、なければ、まだ答えの
+/// 来ていない (IPS_ASSURED でない) ものを消す。表はみな見ない: みな見る gc は 1 秒に 1 度だけで、ほかはでたらめな
+/// ところから EARLY 個だけ (Linux は 8 つの bucket)。パケットごとにみな見ると、送り元をいつわった SYN で CPU を使いきる
+fn make_room() -> bool {
+    const EARLY: usize = 64;
+    let t = now();
+    if t >= *GC_AT.get() + 1_000_000_000 {
+        gc();
+        if table().conns.len() < max() {
+            return true;
+        }
+    }
+    let conns = &table().conns;
+    let near = conns.range(crate::rand::u64() as u32..).chain(conns.iter()).take(EARLY);
+    let mut open = None;
+    for (id, c) in near {
+        if c.timeout <= t {
+            open = Some(*id);
+            break;
+        }
+        if c.status & IPS_ASSURED == 0 {
+            open.get_or_insert(*id);
+        }
+    }
+    open.map(kill).is_some()
+}
+
 fn gc() {
     let t = now();
+    *GC_AT.get() = t;
     let dead: Vec<u32> = table().conns.values().filter(|c| c.timeout <= t).map(|c| c.id).collect();
     for id in dead {
         kill(id);
@@ -541,12 +572,14 @@ pub fn conntrack_in(ip: &[u8], hook: u32, ct: &mut Ct) -> i32 {
             None => {
                 // 逆向きの作れないもの (問いでも答えでもない ICMP) はつながりにならない
                 let Some(r) = invert(&t) else { return 1 };
-                if table().conns.len() >= max() {
-                    gc();
-                    if table().conns.len() >= max() {
+                if table().conns.len() >= max() && !make_room() {
+                    // Linux の net_warn_ratelimited は 5 秒に 10 行
+                    static SAID: Bkl<u64> = Bkl::new(0);
+                    if now() >= *SAID.get() {
+                        *SAID.get() = now() + 500_000_000;
                         crate::kmsg::push("nf_conntrack: table full, dropping packet\n");
-                        return 0;
                     }
+                    return 0;
                 }
                 let proto_state = match proto {
                     6 => Proto::Tcp(TcpCt::default()),

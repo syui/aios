@@ -110,7 +110,16 @@ pub struct NetDev {
     downs: u32,
     /// 装置に渡したマルチキャストの番地の表 (変われば受けるフレームの選びかたを送りなおす: rx_mode_sync)
     mc_sent: Option<Vec<[u8; 6]>>,
+    /// この回の poll で、あといくつ口から受けてよいか (Linux の netdev_budget)
+    budget: u32,
 }
+
+/// 1 回に口から受けるフレームの数と、つづけてよい時間 (Linux の netdev_budget の 300 と、netdev_budget_usecs)。来るだけ
+/// 受けると、小さいフレームをたくさん送られるあいだ、大きなロックを放せず、*_LATER の列ものびつづける。のこりは次の
+/// tick (か、次の割り込みやソケットの読み書き) で
+const BUDGET: u32 = 300;
+const BUDGET_NS: u64 = 2_000_000;
+static MORE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// 送り待ちの列がこれより長ければ smoltcp に送らせない
 const TXQ_MAX: usize = 64;
@@ -416,14 +425,13 @@ impl Device for NetDev {
         }
         loop {
             self.flush();
-            if self.txq.len() >= TXQ_MAX {
+            if self.txq.len() >= TXQ_MAX || self.budget == 0 {
                 return None;
             }
             let mut frame = self.nic.as_mut()?.recv()?;
+            self.budget -= 1;
             count(false, true, frame.len());
-            // ::1 からのもの、::1 あてのものは lo でしか受けない (ip6_rcv_core)
-            let lo6 = |o: usize| u128::from_be_bytes(frame[o..o + 16].try_into().unwrap()) == 1;
-            if frame.len() >= 54 && frame[12..14] == [0x86, 0xdd] && (lo6(22) || lo6(38)) {
+            if !self.sound(&frame) {
                 continue;
             }
             // ARP は近くの番地の表に (netlink の RTM_GETNEIGH。自分の MAC あてなら PACKET_HOST)
@@ -437,6 +445,10 @@ impl Device for NetDev {
                     None => continue,
                 }
             } else if !self.filter_in(&mut frame, Stage::Both) {
+                continue;
+            }
+            // 決まり (PRE_ROUTING) を通ったあとの、道の見なおし (ip_route_input_noref と ip6_route_input)
+            if !routed(&frame) {
                 continue;
             }
             // 自分あての ICMP のエラー
@@ -541,8 +553,44 @@ impl TxToken for Tx<'_> {
     }
 }
 
-/// IPv4 のフレームなら、IP の頭がおかしくないか (版、長さ、頭のチェックサム)。おかしいものは決まりに通さず smoltcp に
-/// まかせる (Linux の ip_rcv_core はフックの前に捨てる)
+/// IPv4 のパケット (決まりに通せるもの: ipv4_ok) を aios が受けるか (Linux の ip_route_input_slow と ip_mc_validate_source):
+/// 送り元が 127/8、組、255.255.255.255、自分の番地のものと、0.0.0.0 のもの (255.255.255.255 あて、224.0.0.x あて、組あての
+/// IGMP のほか) は受けない (martian source。127/8 が外から来たのを受けると、ローカルだけのつもりのサービスがだまされる)。
+/// あて先は、自分の番地 (secondary も) か、broadcast か、組。looped は、自分の
+/// 組あてのものの折りかえし (mc_loop: 送り元が自分でよい)
+fn to_us4(ip: &[u8], looped: bool) -> bool {
+    use crate::nfhook::is_bcast_or_mcast;
+    let be32 = |o: usize| u32::from_be_bytes(ip[o..o + 4].try_into().unwrap());
+    let (src, dst) = (be32(12), be32(16));
+    let group = dst >> 28 == 0xe;
+    let zero_ok = dst == u32::MAX || dst >> 8 == 0xe0_0000 || (group && ip[9] == 2);
+    if src >> 24 == 127 || src >> 28 == 0xe || src == u32::MAX || (is_eth_addr(src) && !looped) || (src == 0 && !zero_ok) || dst >> 24 == 127 {
+        return false;
+    }
+    is_eth_addr(dst) || is_bcast_or_mcast(dst) || (ADDRS4_N.load(Ordering::Relaxed) != 0 && ADDRS4.get().iter().any(|x| dst == x.brd || (x.prefix < 31 && dst == x.addr | u32::MAX >> x.prefix)))
+}
+
+/// DHCP の答え (UDP 67 → 68)。まだ番地がないときも受ける (Linux の DHCP は AF_PACKET で受ける)
+fn dhcp_reply(ip: &[u8]) -> bool {
+    let ihl = (ip[0] & 15) as usize * 4;
+    ip[9] == 17 && ip[6] & 0x1f == 0 && ip[7] == 0 && ip.len() >= ihl + 4 && ip[ihl..ihl + 4] == [0, 67, 0, 68]
+}
+
+/// 決まりを通ったフレームを、このあと (RA、近所さがし、smoltcp) に渡してよいか: aios あてのもの (IP のほかは、そのまま)
+fn routed(f: &[u8]) -> bool {
+    match f[12..14] {
+        [8, 0] => to_us4(&f[14..], false) || (dhcp_reply(&f[14..]) && f[26] != 127 && f[30] != 127),
+        [0x86, 0xdd] => {
+            // まだ使えない番地 (DAD のとちゅう) あては、近所さがしなどの ICMPv6 だけ
+            let dst = u128::from_be_bytes(f[38..54].try_into().unwrap());
+            crate::addrconf::is_mine(dst) || if dst >> 120 == 0xff { mc_joined(dst) } else { crate::nfhook::v6_l4(&f[14..]).is_some_and(|x| x.1 == 58) }
+        }
+        _ => true,
+    }
+}
+
+/// IPv4 のフレームなら、IP の頭がおかしくないか (版、長さ、頭のチェックサム)。おかしいものは捨てる (sound。Linux の
+/// ip_rcv_core もフックの前に)
 fn ipv4_ok(f: &[u8]) -> bool {
     if f.len() < 34 || u16::from_be_bytes([f[12], f[13]]) != 0x0800 {
         return false;
@@ -694,6 +742,30 @@ fn link_failure(n: &mut Net, p: &[u8]) {
 }
 
 impl NetDev {
+    /// eth0 から来たフレームが、決まりに通せるものか (ip_rcv_core と ip6_rcv_core が、フックの前に捨てるもの): MAC が
+    /// aios か組あてで、IP なら頭がおかしくない。smoltcp にまかせると、見かたのちがうところ (IPv4 の頭が 20 バイトより
+    /// 短いなど) で、決まりを通らないまま届く
+    fn sound(&self, f: &[u8]) -> bool {
+        if f.len() < 14 {
+            return false;
+        }
+        let ours = f[0] & 1 != 0 || f[..6] == self.mac;
+        match f[12..14] {
+            [8, 0] => ours && ipv4_ok(f),
+            [0x86, 0xdd] => {
+                if !ours || !ipv6_ok(f) {
+                    return false;
+                }
+                let a = |o: usize| u128::from_be_bytes(f[o..o + 16].try_into().unwrap());
+                let (src, dst) = (a(22), a(38));
+                // ::1 は lo でしか受けない。組からと、::ffff:a.b.c.d からのもの (IPv4 も受けるソケットには、IPv4 の相手に
+                // 見える) も
+                src != 1 && dst != 1 && src >> 120 != 0xff && src >> 32 != 0xffff
+            }
+            _ => true,
+        }
+    }
+
     /// 送り待ちのフレームを、口の入れ物があくだけ出す。口がないか、リンクが下がっていれば捨てる (Linux の
     /// dev_deactivate のあとの noop_qdisc): ためておくと、列がいっぱいになって lo まで止まる
     fn flush(&mut self) {
@@ -776,7 +848,8 @@ impl NetDev {
             return self.filter_in6(f, stage);
         }
         if !ipv4_ok(f) {
-            return true;
+            // ARP など (IP のおかしいものは sound が捨てている)
+            return f.get(12..14) != Some(&[8, 0]);
         }
         use crate::nfhook::{PACKET_BROADCAST, PACKET_HOST, PACKET_MULTICAST};
         let pkttype = if f[..6] == [0xff; 6] {
@@ -787,16 +860,10 @@ impl NetDev {
             PACKET_HOST
         } else {
             // ほかのあて先 (PACKET_OTHERHOST): Linux はフックの前に捨てる
-            return true;
+            return false;
         };
-        let ip = &f[14..];
-        let (saddr, daddr) = (u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]), u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]));
-        // aios あてか (ip_route_input: おかしな送り元とあて先 (martian) は、PRE_ROUTING のあとで捨てる)
-        let martian = saddr >> 24 == 127 || saddr >> 28 == 0xe || saddr == u32::MAX || (saddr == 0 && daddr != u32::MAX) || daddr >> 24 == 127 || daddr == 0;
-        let me = eth_addr();
-        let local = !martian && ((me != 0 && daddr == me) || crate::nfhook::is_bcast_or_mcast(daddr));
-        let ihl = (ip[0] & 15) as usize * 4;
-        let dhcp = ip[9] == 17 && ip.len() >= ihl + 4 && ip[ihl..ihl + 4] == [0, 67, 0, 68];
+        // aios あてか (おかしな送り元とあて先は、PRE_ROUTING のあとで捨てる: routed)
+        let (local, dhcp) = (to_us4(&f[14..], f[6..12] == self.mac), dhcp_reply(&f[14..]));
         match crate::nfhook::in_eth(f, local, pkttype, stage) {
             crate::nfhook::EthIn::Pass => true,
             crate::nfhook::EthIn::Drop(reply) => {
@@ -818,7 +885,7 @@ impl NetDev {
         } else if f[..6] == self.mac {
             PACKET_HOST
         } else {
-            return true;
+            return false;
         };
         let dst = u128::from_be_bytes(f[38..54].try_into().unwrap());
         let local = crate::addrconf::is_mine(dst) || (dst >> 120 == 0xff && mc_joined(dst));
@@ -983,18 +1050,24 @@ const NO_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
 #[inline(never)]
 pub fn init() {
     let mut dev =
-        NetDev { mac: NO_MAC, nic: None, lo: VecDeque::new(), looped: VecDeque::new(), txq: VecDeque::new(), link: false, ups: 0, downs: 1, mc_sent: None };
+        NetDev { mac: NO_MAC, nic: None, lo: VecDeque::new(), looped: VecDeque::new(), txq: VecDeque::new(), link: false, ups: 0, downs: 1, mc_sent: None, budget: 0 };
     let mut cfg = Config::new(EthernetAddress(NO_MAC).into());
     cfg.random_seed = crate::rand::u64();
     let mut iface = Interface::new(cfg, &mut dev, now());
     iface.set_host_groups(Some(host_groups));
     iface.set_tcp_waits(Some(crate::inet::ext_waits));
+    iface.set_random(crate::rand::u32, crate::inet::tcp_isn);
     set_addrs(&mut iface, None);
     let sockets = SocketSet::new(Vec::new());
     *NET.get() = Some(Net { iface, sockets, dev, orphans: Vec::new(), dhcp: None, lease: None, v6gen: crate::addrconf::generation() });
     // ときどき (5 tick ごと) 回すもの: smoltcp の poll (TCP の再送など) と、inet の SYN のやりなおし・FIN_WAIT2 /
     // TIME_WAIT の終わり (Linux では TCP がそれぞれ回す timer_list)
     crate::timer::every(5, poll);
+    crate::timer::every(1, || {
+        if MORE.load(Ordering::Relaxed) {
+            poll()
+        }
+    });
     crate::timer::every(5, crate::inet::tick);
     if let Some(nic) = crate::virtio_net::probe().or_else(crate::r8169::probe) {
         attach(nic);
@@ -1413,7 +1486,21 @@ pub fn poll() {
     }
     n.dev.flush();
     sync6(n);
-    let mut changed = n.iface.poll(now(), &mut n.dev, &mut n.sockets) == smoltcp::iface::PollResult::SocketStateChanged;
+    let t0 = crate::timer::uptime_ns();
+    MORE.store(false, Ordering::Relaxed);
+    let mut changed = false;
+    loop {
+        n.dev.budget = BUDGET;
+        changed |= n.iface.poll(now(), &mut n.dev, &mut n.sockets) == smoltcp::iface::PollResult::SocketStateChanged;
+        if n.dev.budget > 0 {
+            break;
+        }
+        if crate::timer::uptime_ns() >= t0 + BUDGET_NS {
+            MORE.store(true, Ordering::Relaxed);
+            break;
+        }
+        later();
+    }
     // 自分あてに出したものを受け取る (ARP の問い合わせ → 答え → パケット、と続くので何回か)。近所さがしがしくじった
     // あて先は、この回のあいだ、それを待っていたパケット (ソケットの列にあるもの。1 回の poll でソケットごとに 1 つ)
     // をみな捨てる (Linux の neigh_invalidate が arp_queue をみな捨てる)。UDP の列は 16 まで
@@ -1438,33 +1525,7 @@ pub fn poll() {
     sync6(n);
     expire4(n);
     crate::netlink::neigh_tick();
-    // ファイアウォールが返した ICMP のエラーを、受けるソケットに (smoltcp の poll の外で)
-    let later = core::mem::take(ICMP_LATER.get());
-    for r in later {
-        crate::inet::icmp_error(&r);
-        crate::socket::icmp_err(&r, crate::netlink::LO_INDEX as u32);
-    }
-    let later4 = core::mem::take(ICMP4_LATER.get());
-    for (ip, dev) in later4 {
-        crate::socket::icmp_err(&ip, dev);
-        crate::inet::icmp4_udp(&ip, dev);
-    }
-    let later6 = core::mem::take(ICMP6_LATER.get());
-    for r in later6 {
-        crate::inet::icmp6_error(&r);
-    }
-    let mc6 = core::mem::take(MC6_LATER.get());
-    for ip in mc6 {
-        crate::inet::udp6_mcast_rx(&ip);
-    }
-    let mc4 = core::mem::take(MC4_LATER.get());
-    for ip in mc4 {
-        crate::inet::udp4_mcast_rx(&ip);
-    }
-    let txts = core::mem::take(TXTS_LATER.get());
-    for (f, lo) in txts {
-        crate::inet::tx_ts_frame(&f, lo);
-    }
+    later();
     crate::inet::ext_ts_poll();
     // 終わった孤児を片付ける
     let sockets = &mut n.sockets;
@@ -1497,6 +1558,37 @@ pub fn poll() {
     }
 }
 
+/// smoltcp の poll のあいだにたまったもの (ICMP のエラー、組あての UDP、送った時刻) を、受けるソケットに (smoltcp の poll の
+/// 外で)
+fn later() {
+    let icmp = core::mem::take(ICMP_LATER.get());
+    for r in icmp {
+        crate::inet::icmp_error(&r);
+        crate::socket::icmp_err(&r, crate::netlink::LO_INDEX as u32);
+    }
+    let later4 = core::mem::take(ICMP4_LATER.get());
+    for (ip, dev) in later4 {
+        crate::socket::icmp_err(&ip, dev);
+        crate::inet::icmp4_udp(&ip, dev);
+    }
+    let later6 = core::mem::take(ICMP6_LATER.get());
+    for r in later6 {
+        crate::inet::icmp6_error(&r);
+    }
+    let mc6 = core::mem::take(MC6_LATER.get());
+    for ip in mc6 {
+        crate::inet::udp6_mcast_rx(&ip);
+    }
+    let mc4 = core::mem::take(MC4_LATER.get());
+    for ip in mc4 {
+        crate::inet::udp4_mcast_rx(&ip);
+    }
+    let txts = core::mem::take(TXTS_LATER.get());
+    for (f, lo) in txts {
+        crate::inet::tx_ts_frame(&f, lo);
+    }
+}
+
 /// ソケットが変わった回数 (データが来た、送れるようになった、つながった、閉じた)。epoll の EPOLLET は
 /// これが進んだら知らせる (読みきって空になったあとにまた来たのを、ビットだけでは見分けられない)
 static GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1517,8 +1609,17 @@ pub fn intr() {
     }
 }
 
+/// 孤児の数 (/proc/net/sockstat): まだ終わっていないものと、FIN_WAIT2 と TIME_WAIT (Linux では tw)
+pub fn orphan_counts() -> (usize, usize) {
+    use smoltcp::socket::tcp::{Socket, State};
+    let Some(n) = get() else { return (0, 0) };
+    let tw = n.orphans.iter().filter(|o| matches!(n.sockets.get::<Socket>(o.0).state(), State::FinWait2 | State::TimeWait | State::Closed)).count();
+    (n.orphans.len() - tw, tw)
+}
+
 /// TCP を閉じる。FIN が終わるまで持っておく (相手が答えなければ、Linux の tcp_orphan_retries の 8 回ぶんか、TCP_USER_TIMEOUT であきらめる)。
-/// つなぐ途中 (SYN_SENT) なら、なにも送らずにやめる (close のままだと、相手が決まっているので RST を送る)
+/// つなぐ途中 (SYN_SENT) なら、なにも送らずにやめる (close のままだと、相手が決まっているので RST を送る)。孤児が多すぎれば
+/// (1 つ 96 KiB から。RAM の 16 分の 1 まで)、待たずに RST を (Linux の tcp_max_orphans と tcp_out_of_resources)
 pub fn orphan(h: SocketHandle) {
     if let Some(n) = get() {
         let t = n.sockets.get_mut::<smoltcp::socket::tcp::Socket>(h);
@@ -1527,8 +1628,12 @@ pub fn orphan(h: SocketHandle) {
             return;
         }
         let user_timeout = t.give_up().and_then(|g| g.user_timeout);
-        t.set_give_up(Some(smoltcp::socket::tcp::AiosGiveUp { syn_retries: 0, retries: 8, user_timeout }));
-        t.close();
+        t.set_give_up(Some(smoltcp::socket::tcp::AiosGiveUp { syn_retries: 0, retries: 8, orphan: true, user_timeout }));
+        if n.orphans.len() >= (crate::kalloc::npages() * crate::memlayout::PGSIZE / 16 / (96 << 10)).max(64) {
+            t.abort();
+        } else {
+            t.close();
+        }
         n.orphans.push((h, 0));
     }
 }

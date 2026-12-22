@@ -451,7 +451,7 @@ pub fn hr_run(now: u64) {
 
 /// tick ごと (cpu0) に呼ぶもの (Linux では装置やプロトコルがそれぞれ回す timer_list: CPU の時計の itimer と POSIX タイマーと timerfd、割り込みの来なかった
 /// ディスクの要求、TCP の再送など)。(何 tick ごとか, 呼ぶもの)。置いた順に呼ぶ。起動のとき (や modprobe のとき) に every で
-const NR_EVERY: usize = 12;
+const NR_EVERY: usize = 16;
 static EVERY: [(AtomicU64, core::sync::atomic::AtomicUsize); NR_EVERY] = [const { (AtomicU64::new(0), core::sync::atomic::AtomicUsize::new(0)) }; NR_EVERY];
 static EVERY_LOCK: crate::spinlock::SpinLock<()> = crate::spinlock::SpinLock::new(());
 

@@ -254,6 +254,9 @@ impl<T: AsRef<[u8]>> Packet<T> {
         let len = self.buffer.as_ref().len();
         if len < field::DST_ADDR.end {
             Err(Error)
+        } else if (self.header_len() as usize) < HEADER_LEN {
+            // aios: a header without its addresses (Linux's ip_rcv_core: ihl < 5)
+            Err(Error)
         } else if len < self.header_len() as usize {
             Err(Error)
         } else if self.header_len() as u16 > self.total_len() {

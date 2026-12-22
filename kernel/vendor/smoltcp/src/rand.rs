@@ -4,14 +4,24 @@
 #[derive(Debug)]
 pub(crate) struct Rand {
     state: u64,
+    /// aios: the host's random numbers, in place of ours (which a peer can compute from a few of them)
+    source: Option<fn() -> u32>,
 }
 
 impl Rand {
     pub(crate) const fn new(seed: u64) -> Self {
-        Self { state: seed }
+        Self { state: seed, source: None }
+    }
+
+    /// aios: take the numbers from the host
+    pub(crate) fn set_source(&mut self, f: Option<fn() -> u32>) {
+        self.source = f;
     }
 
     pub(crate) fn rand_u32(&mut self) -> u32 {
+        if let Some(f) = self.source {
+            return f();
+        }
         // sPCG32 from https://www.pcg-random.org/paper.html
         // see also https://nullprogram.com/blog/2017/09/21/
         const M: u64 = 0xbb2efcec3c39611d;

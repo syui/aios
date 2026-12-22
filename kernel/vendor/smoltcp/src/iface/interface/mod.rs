@@ -157,7 +157,9 @@ pub struct InterfaceInner {
     /// all-systems / all-nodes and solicited-node groups.
     host_groups: Option<fn(IpAddress) -> bool>,
     // aios: a local port with a listener whose queue is full: drop a SYN to it instead of sending a RST
-    tcp_waits: Option<fn(u16) -> bool>,
+    tcp_waits: Option<fn(IpAddress, u16) -> bool>,
+    /// aios: the first sequence number of a connection (local and remote end)
+    tcp_isn: Option<fn(IpEndpoint, IpEndpoint) -> u32>,
     /// aios: a TCP socket gave up since the host last asked: nothing was sent, so `poll` does not tell
     tcp_gave_up: bool,
 }
@@ -273,6 +275,7 @@ impl Interface {
                 failed_neighbors: alloc::vec::Vec::new(),
                 host_groups: None,
                 tcp_waits: None,
+                tcp_isn: None,
                 tcp_gave_up: false,
                 #[cfg(feature = "medium-ieee802154")]
                 sequence_no,
@@ -295,9 +298,16 @@ impl Interface {
         self.inner.host_groups = f;
     }
 
-    /// aios: the function says whether a local TCP port has a listener. A SYN to it that no listening socket can take now
+    /// aios: random numbers (`random`), and the first sequence number of each TCP connection (`isn`: Linux's
+    /// secure_tcp_seq), from the host.
+    pub fn set_random(&mut self, random: fn() -> u32, isn: fn(IpEndpoint, IpEndpoint) -> u32) {
+        self.inner.rand.set_source(Some(random));
+        self.inner.tcp_isn = Some(isn);
+    }
+
+    /// aios: the function says whether a local address and TCP port has a listener. A SYN to it that no listening socket can take now
     /// is dropped, not answered with a RST.
-    pub fn set_tcp_waits(&mut self, f: Option<fn(u16) -> bool>) {
+    pub fn set_tcp_waits(&mut self, f: Option<fn(IpAddress, u16) -> bool>) {
         self.inner.tcp_waits = f;
     }
 
@@ -846,6 +856,14 @@ impl InterfaceInner {
     }
 
     #[allow(unused)] // unused depending on which sockets are enabled, and in tests
+    /// aios: the first sequence number for this connection
+    pub(crate) fn tcp_isn(&mut self, local: IpEndpoint, remote: IpEndpoint) -> u32 {
+        match self.tcp_isn {
+            Some(f) => f(local, remote),
+            None => self.rand.rand_u32(),
+        }
+    }
+
     pub(crate) fn rand(&mut self) -> &mut Rand {
         &mut self.rand
     }

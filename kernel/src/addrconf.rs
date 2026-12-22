@@ -651,6 +651,9 @@ pub fn path_mtu(dst: u128) -> u32 {
     pmtu(dst).map_or(CONF.get()[CONF_ETH].mtu as u32, |x| x.0)
 }
 
+/// 例外の道の数の上限 (Linux は fib6_nh ごとに 1024 の bucket に 5 つずつ)。いっぱいなら古いものから
+const PMTU_MAX: usize = 1024;
+
 /// packet too big (__ip6_rt_update_pmtu): 1280 より小さいものと、いまより小さくならないものは見ない。道のあるあて先
 /// だけ、10 分の例外の道に
 pub fn pmtu_update(dst: u128, mtu: u32) {
@@ -660,6 +663,9 @@ pub fn pmtu_update(dst: u128, mtu: u32) {
     let until = ms() + PMTU_EXPIRES_MS;
     let Some(st) = ST.get().as_mut() else { return };
     st.pmtu.retain(|x| x.0 != dst);
+    if st.pmtu.len() >= PMTU_MAX {
+        st.pmtu.remove(0);
+    }
     st.pmtu.push((dst, mtu, until));
 }
 
@@ -905,6 +911,15 @@ fn ra(src: u128, m: &[u8]) {
     }
 }
 
+/// RA の on-link の prefix の数の上限 (aios がえらんだ数。Linux は道の表に入れて、上限は表のもの)
+const PREFIXES_MAX: usize = 64;
+
+/// eth0 の番地が max_addresses に届いているか (ipv6_count_addresses)
+fn too_many(st: &State) -> bool {
+    let max = CONF.get()[CONF_ETH].max_addresses;
+    max > 0 && st.addrs.len() as i64 >= max as i64
+}
+
 /// prefix information (addrconf_prefix_rcv)。もうある SLAAC の番地の lifetime を新しくして、DAD のとちゅうでなければ
 /// その番地を返す (addrconf_prefix_rcv_add_addr の update_lft → ipv6_ifa_notify: RTM_NEWADDR)
 fn prefix_info(st: &mut State, o: &[u8], now: u64, out: &mut Vec<Addr>) {
@@ -920,13 +935,14 @@ fn prefix_info(st: &mut State, o: &[u8], now: u64, out: &mut Vec<Addr>) {
     let life = |v: u64| if v == 0xffff_ffff { u64::MAX } else { now + v * 1000 };
     if onlink {
         st.prefixes.retain(|p| !(p.prefix == prefix && p.len == len));
-        if valid != 0 {
+        if valid != 0 && st.prefixes.len() < PREFIXES_MAX {
             st.prefixes.push(Prefix { prefix, len, until: life(valid) });
         }
     }
     if auto && len == 64 && CONF.get()[CONF_ETH].autoconf > 0 {
         let addr = prefix | eui64(st.mac);
         let mut create = false;
+        let full = too_many(st);
         match st.addrs.iter_mut().find(|a| a.addr == addr) {
             Some(a) => {
                 // 2 時間より短くは縮めない (RFC 4862 5.5.3 e) のは、すでに 2 時間より短いときと、新しいものが長いとき
@@ -942,7 +958,8 @@ fn prefix_info(st: &mut State, o: &[u8], now: u64, out: &mut Vec<Addr>) {
                     out.push(a.clone());
                 }
             }
-            None if valid != 0 => {
+            // 番地の数の上限 (max_addresses の 16)。RA はだれでも送れる
+            None if valid != 0 && !full => {
                 let (dad, nonce) = dad_start(now);
                 st.addrs.push(Addr {
                     addr,
@@ -1023,7 +1040,7 @@ fn create_tempaddr(st: &mut State, p: &Addr, now: u64) -> bool {
     let secs = |t: Option<u64>| t.map_or(u32::MAX as i64, |t| (t.saturating_sub(now) / 1000) as i64);
     let valid = secs(p.valid).min(c.temp_valid_lft as i64);
     let pref = secs(p.preferred).min(tpl - st.desync as i64).min(valid);
-    if pref <= adv || (c.max_addresses > 0 && st.addrs.len() as i64 >= c.max_addresses as i64) {
+    if pref <= adv || too_many(st) {
         return false;
     }
     // でたらめな IID (ipv6_gen_rnd_iid): 0、IANA の Ethernet のところ、subnet anycast と、もうある番地はよけて

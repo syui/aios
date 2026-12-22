@@ -39,7 +39,14 @@ kernel/vendor/smoltcp/AIOS.md): 窓はセグメントで数えて、はじめは
 たしかめ: `python3 test/tcpdead.py BUSYBOX` は、SYN を捨てる相手、途中で黙る相手、RST を返す相手になり、中で見える errno と poll、
 外に出たセグメントの時刻を Linux 7.3.9 の答えとくらべる (28 個、3 分。`--linux VMLINUZ MODULES` で本物の Linux に同じことをする)。
 
-まだ: keepalive の答えがないとき、窓が 0 のまま答えない相手は、いつまでも待つ。
+窓を 0 にした相手へは、間をのばしながらたしかめ (window probe) を送り、答えがなければ、つながったものは tcp_retries2 回
+(ETIMEDOUT)、close したあとの残りは 8 回であきらめる (答えがあっても、間がいちばん長くなったら。Linux の tcp_probe_timer)。
+close したあとの残りは RAM の 16 分の 1 まで (1 つ 96 KiB から) で、こえたら RST。まだ: keepalive の答えがないときは、いつまでも待つ。
+
+外から来たものは、Linux の ip_rcv_core、ip_route_input_slow、ip6_rcv_core と同じところで、ソケットより前に捨てる (net.rs の sound と
+routed): 頭の長さやチェックサムのおかしい IPv4、127/8 と自分の番地と組からのもの、::1 と ::ffff:a.b.c.d からのもの、自分のものでない
+番地あてのもの。AF_INET の listen は IPv4 だけ、IPV6_V6ONLY なら IPv6 だけに答える。つながりのはじめの番号は、番地とポートの鍵つきの
+hash + 時計 (RFC 6528)。たしかめ: `python3 test/netdoor.py KERNEL` (答えは Linux 7.3.10 のもの。`--linux` で本物の Linux に)。
 
 外から断片で来た IPv4 と IPv6 (MTU より大きい UDP や ping) は `kernel/src/defrag.rs` が組みたてる (Linux の ip_fragment.c、
 inet_fragment.c、reassembly.c)。30 秒 (IPv6 は 60 秒) でそろわなければ捨てて ICMP の時間切れを返し、少しでも重なるものが来た組は

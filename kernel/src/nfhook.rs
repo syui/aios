@@ -115,7 +115,9 @@ impl Pkt<'_> {
 pub fn v6_l4(ip: &[u8]) -> Option<(usize, u8, u16)> {
     let mut nh = *ip.get(6)?;
     let mut off = 40;
-    for _ in 0..8 {
+    // 数に上限はない (Linux と同じ: 1 つは 8 バイトより短くないので、パケットの終わりで止まる)。途中でやめると、上の層が
+    // 見えないまま決まりを通ってしまう
+    loop {
         match nh {
             0 | 43 | 60 | 51 => {
                 let hl = if nh == 51 { (*ip.get(off + 1)? as usize + 2) * 4 } else { (*ip.get(off + 1)? as usize + 1) * 8 };

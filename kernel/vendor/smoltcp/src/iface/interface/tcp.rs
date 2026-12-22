@@ -37,7 +37,7 @@ impl InterfaceInner {
         // aios: no free listening socket now (Linux drops the SYN when the queue is full: the peer sends it again)
         if tcp_repr.control == TcpControl::Syn
             && tcp_repr.ack_number.is_none()
-            && self.tcp_waits.is_some_and(|f| f(tcp_repr.dst_port))
+            && self.tcp_waits.is_some_and(|f| f(dst_addr, tcp_repr.dst_port))
         {
             return None;
         }

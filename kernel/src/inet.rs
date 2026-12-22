@@ -8405,6 +8405,12 @@ pub fn counts() -> Counts {
             c.estab += 1;
         }
     }
+    // 外への TCP の孤児 (inet のソケットはもうない: net.rs の orphan)
+    let (live, tw) = net::orphan_counts();
+    c.orphan += live;
+    c.inuse += live;
+    c.alloc += live;
+    c.tw += tw;
     c
 }
 
@@ -8552,7 +8558,7 @@ fn ext_give_up(s: &Inet) {
     let Some(h) = s.ext.filter(|_| s.tcp) else { return };
     let syn_retries = if s.syncnt != 0 { s.syncnt } else { SYN_RETRIES } as u8;
     let user_timeout = (s.user_timeout != 0).then(|| smoltcp::time::Duration::from_millis(s.user_timeout as u64));
-    tcp_sock(h).set_give_up(Some(tcp::AiosGiveUp { syn_retries, retries: TCP_RETRIES2, user_timeout }));
+    tcp_sock(h).set_give_up(Some(tcp::AiosGiveUp { syn_retries, retries: TCP_RETRIES2, orphan: false, user_timeout }));
 }
 
 /// smoltcp が決めたこちらのアドレスを (IPv4 なら v4 の欄、IPv6 なら v6 の欄)
@@ -9047,7 +9053,7 @@ fn ext_udp_send6(u: &InetRef, data: &[u8], src: u128, daddr: u128, dport: u16, h
 /// 中のもとのパケットの組 (自分の番地とポート、相手の番地とポート) のソケットに。TCP はつなぐ途中ならどのエラーでも
 /// 止める。UDP はそれを受けるはずのソケット (つないでいないものも) に、IPV6_RECVERR なら行列に (udp6_icmp)。packet too
 /// big (2) は、もとのあて先の path MTU を (addrconf::pmtu_update) 下げて、UDP に EMSGSIZE を (TCP の MSS は smoltcp が
-/// 変えられないので、そのまま)
+/// 変えられないので、そのまま)。送った覚えのない (ソケットのない) ものは見ない: だれでも送れて、表をうめられる
 pub fn icmp6_error(ip: &[u8]) {
     if ip.len() < 48 + 40 + 4 || ip[6] != 58 {
         return;
@@ -9076,19 +9082,16 @@ pub fn icmp6_error(ip: &[u8]) {
     let dst = u128::from_be_bytes(inner[24..40].try_into().unwrap());
     let sport = u16::from_be_bytes([inner[thoff], inner[thoff + 1]]);
     let dport = u16::from_be_bytes([inner[thoff + 2], inner[thoff + 3]]);
-    if ty == 2 {
-        crate::addrconf::pmtu_update(dst, info);
-    }
     if proto == 17 {
-        if let Some(u) = udp_lookup6(0, dst, dport, src, sport, None)
-            && u.try_borrow_mut().is_ok()
-        {
-            let payload = inner.get(thoff + 8..).unwrap_or(&[]);
-            udp6_icmp(&u, payload, src, dst, dport, ty, code, offender, ifindex, info);
+        if let Some(u) = udp_lookup6(0, dst, dport, src, sport, None) {
+            if ty == 2 {
+                crate::addrconf::pmtu_update(dst, info);
+            }
+            if u.try_borrow_mut().is_ok() {
+                let payload = inner.get(thoff + 8..).unwrap_or(&[]);
+                udp6_icmp(&u, payload, src, dst, dport, ty, code, offender, ifindex, info);
+            }
         }
-        return;
-    }
-    if ty == 2 {
         return;
     }
     for w in all().iter() {
@@ -9098,10 +9101,26 @@ pub fn icmp6_error(ip: &[u8]) {
             s.net == 0 && s.v6 && s.tcp && s.sport == sport && s.saddr6 == src && s.daddr6 == dst && s.dport == dport
         };
         if hit {
-            tcp_icmp(&u, errno);
+            if ty == 2 {
+                crate::addrconf::pmtu_update(dst, info);
+            } else {
+                tcp_icmp(&u, errno);
+            }
             return;
         }
     }
+}
+
+/// listen しているソケットが、外からの SYN を受ける番地 (None はどれでも) と版 (None はどちらでも): bind した番地と、
+/// AF_INET なら IPv4 だけ、IPV6_V6ONLY なら IPv6 だけ (Linux の inet_lhash2_lookup の compute_score)
+fn ext_door(s: &Inet) -> (Option<IpAddress>, Option<IpVersion>) {
+    if s.v6 || (s.family == AF_INET6 && s.v6only) {
+        return ((s.rcv6 != 0).then(|| ip6(s.rcv6)), (s.rcv6 != 0 || s.v6only).then_some(IpVersion::Ipv6));
+    }
+    if s.rcv_saddr != 0 {
+        return (Some(IpAddress::Ipv4(ipv4(s.rcv_saddr))), Some(IpVersion::Ipv4));
+    }
+    (None, (s.family != AF_INET6).then_some(IpVersion::Ipv4))
 }
 
 /// 外から来ることのあった listen が、いつも空けておく smoltcp の待つ口の数 (来るまでは 1 つ)
@@ -9130,6 +9149,19 @@ fn ext_listen(u: &InetRef) {
         }
         !dead
     });
+    // つながりかけが半分をこえたら、SYN-ACK を 2 度送りなおしても (7 秒) 答えのないものはやめる (Linux の
+    // reqsk_timer_handler: こみあうと古いものの待つ長さを短くして、新しいものの場所をのこす。SYN cookies はまだ)
+    let half = |n: &net::Net, l: &[SocketHandle]| l.iter().filter(|&&h| state(n, h) == tcp::State::SynReceived).count();
+    if half(n, &l) * 2 > EXT_HALF.min(s.max_backlog as usize + 1).max(8) {
+        l.retain(|&h| {
+            let t = n.sockets.get::<tcp::Socket>(h);
+            let old = t.state() == tcp::State::SynReceived && t.aios_info().stats.segs_out > 3;
+            if old {
+                n.sockets.remove(h);
+            }
+            !old
+        });
+    }
     let busy = l.iter().filter(|&&h| state(n, h) != tcp::State::Listen).count();
     let room = (s.max_backlog as usize + 1).saturating_sub(busy + s.acceptq.len()).min(EXT_HALF.saturating_sub(busy));
     let want = if s.ext_seen || busy > 0 { EXT_SPARE } else { 1 }.min(room);
@@ -9137,7 +9169,9 @@ fn ext_listen(u: &InetRef) {
     for _ in l.len() - busy..want {
         let mut sock = ext_socket(&s);
         sock.set_timeout(Some(smoltcp::time::Duration::from_secs(SYNACK_SECS)));
-        if sock.listen(IpListenEndpoint { addr: None, port: s.num }).is_err() {
+        let (addr, version) = ext_door(&s);
+        sock.set_version(version);
+        if sock.listen(IpListenEndpoint { addr, port: s.num }).is_err() {
             break;
         }
         l.push(n.sockets.add(sock));
@@ -9145,9 +9179,30 @@ fn ext_listen(u: &InetRef) {
     s.ext_listen = Some(l);
 }
 
-/// ポート port に外から受ける listen があるか (空いた口がなければ、net.rs が SYN に RST を返さずに捨てる)
-pub fn ext_waits(port: u16) -> bool {
-    listeners().get(&(0, port)).is_some_and(|m| m.values().filter_map(|w| w.upgrade()).any(|u| u.try_borrow().is_ok_and(|s| s.ext_listen.is_some())))
+/// 番地 to のポート port に外から受ける listen があるか (空いた口がなければ、net.rs が SYN に RST を返さずに捨てる)
+pub fn ext_waits(to: IpAddress, port: u16) -> bool {
+    let takes = |s: &Inet| {
+        let (addr, version) = ext_door(s);
+        s.ext_listen.is_some() && addr.is_none_or(|a| a == to) && version.is_none_or(|v| v == to.version())
+    };
+    listeners().get(&(0, port)).is_some_and(|m| m.values().filter_map(|w| w.upgrade()).any(|u| u.try_borrow().is_ok_and(|s| takes(&s))))
+}
+
+/// 外への TCP のはじめの番号 (Linux の secure_tcp_seq と secure_tcpv6_seq、RFC 6528): 番地とポートの、ひみつの鍵つきの
+/// hash に、64 ns ごとに 1 進む時計を足す。鍵を知らないと、ほかの相手とのつながりの番号は当てられない
+pub fn tcp_isn(local: IpEndpoint, remote: IpEndpoint) -> u32 {
+    static KEY: Bkl<Option<(u64, u64)>> = Bkl::new(None);
+    let key = *KEY.get().get_or_insert_with(|| (crate::rand::u64(), crate::rand::u64()));
+    let wide = |a: IpAddress| match a {
+        IpAddress::Ipv4(x) => mapped(x.to_bits()),
+        IpAddress::Ipv6(x) => x.to_bits(),
+    };
+    let mut b = [0u8; 36];
+    b[..16].copy_from_slice(&wide(remote.addr).to_be_bytes());
+    b[16..32].copy_from_slice(&wide(local.addr).to_be_bytes());
+    b[32..34].copy_from_slice(&remote.port.to_be_bytes());
+    b[34..].copy_from_slice(&local.port.to_be_bytes());
+    (crate::rand::siphash(key, &b) as u32).wrapping_add((crate::timer::epoch_ns() >> 6) as u32)
 }
 
 /// tick ごと: 外から受ける listen の口を足す (アプリが accept も poll もしていないあいだに来たものの分)

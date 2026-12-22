@@ -1,0 +1,167 @@
+// 外から来たおかしなパケットを受ける側 (test/netdoor.py。静的なものを /init に): eth0 に 10.0.9.15/24 と、もう 1 つの番地
+// 10.0.9.16 をつけ、待ち受けのソケットを開いて、来たものを 1 つごとに 1 行出す
+//   TCP 8000 AF_INET のどこでも、8001 AF_INET の 10.0.9.15、8002 AF_INET6 の v6only、8003 AF_INET6 の両方、8005 と 8006 は
+//   1 文字読んでからたくさん書いて閉じる (窓が 0 の相手: 孤児)。UDP 7000 と 7006 (AF_INET6)。UDP 7000 に 1 文字の命令:
+//   Q 終わる、A IPv6 の番地の数、O 孤児の数、M いまの空きメモリ
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static int tcp(int fam, const char *addr, int port, int only) {
+    int s = socket(fam, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};
+    struct sockaddr_in6 b = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
+    if (addr) inet_pton(AF_INET, addr, &a.sin_addr);
+    if (fam == AF_INET6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof only);
+    if (bind(s, fam == AF_INET ? (void *)&a : (void *)&b, fam == AF_INET ? sizeof a : sizeof b) || listen(s, 64))
+        printf("netdoor: port %d: %s\n", port, strerror(errno));
+    return s;
+}
+
+static int addr(const char *name, const char *ip) {
+    struct ifreq r = {0};
+    struct sockaddr_in *a = (void *)&r.ifr_addr;
+    int s = socket(AF_INET, SOCK_DGRAM, 0), e;
+    strcpy(r.ifr_name, name);
+    a->sin_family = AF_INET;
+    inet_pton(AF_INET, ip, &a->sin_addr);
+    e = ioctl(s, SIOCSIFADDR, &r);
+    inet_pton(AF_INET, !strcmp(ip, "127.0.0.1") ? "255.0.0.0" : "255.255.255.0", &a->sin_addr);
+    e |= ioctl(s, SIOCSIFNETMASK, &r);
+    ioctl(s, SIOCGIFFLAGS, &r);
+    r.ifr_flags |= IFF_UP;
+    e |= ioctl(s, SIOCSIFFLAGS, &r);
+    close(s);
+    return e;
+}
+
+// 2 つ目の番地 (RTM_NEWADDR)
+static void second(const char *ip) {
+    struct { unsigned len; unsigned short type, flags; unsigned seq, pid; unsigned char fam, plen, fl, scope; unsigned idx; unsigned short l1, t1; struct in_addr a1; unsigned short l2, t2; struct in_addr a2; } m = {0};
+    m.len = sizeof m; m.type = 20; m.flags = 1 | 4 | 0x400; m.fam = AF_INET; m.plen = 24; m.idx = if_nametoindex("eth0");
+    m.l1 = m.l2 = 8; m.t1 = 2; m.t2 = 1;
+    inet_pton(AF_INET, ip, &m.a1);
+    m.a2 = m.a1;
+    int s = socket(AF_NETLINK, SOCK_RAW, 0);
+    char b[4096];
+    send(s, &m, sizeof m, 0);
+    int n = recv(s, b, sizeof b, 0);
+    printf("netdoor: second address: %d\n", n >= 20 ? *(int *)(b + 16) : 1);
+    close(s);
+}
+
+// /modules に並ぶカーネルのモジュール (Linux のとき)
+static void modules(void) {
+    char l[256];
+    FILE *f = fopen("/modules", "r");
+    while (f && fgets(l, sizeof l, f)) {
+        l[strcspn(l, "\n")] = 0;
+        int m = open(l, O_RDONLY);
+        if (syscall(SYS_finit_module, m, "", 0) && errno != EEXIST) printf("netdoor: module %s: %s\n", l, strerror(errno));
+        close(m);
+    }
+    if (f) fclose(f);
+}
+
+static int lines(const char *path, const char *need) {
+    FILE *f = fopen(path, "r");
+    char l[512];
+    int n = 0;
+    while (f && fgets(l, sizeof l, f)) n += !need || strstr(l, need) != 0;
+    if (f) fclose(f);
+    return n;
+}
+
+int main(void) {
+    mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
+    mount("proc", "/proc", "proc", 0, 0);
+    mount("sys", "/sys", "sysfs", 0, 0);
+    mount("dev", "/dev", "devtmpfs", 0, 0);
+    int c = open("/dev/console", O_RDWR);
+    if (c >= 0) { dup2(c, 0); dup2(c, 1); dup2(c, 2); }
+    setvbuf(stdout, 0, _IONBF, 0);
+    modules();
+    addr("lo", "127.0.0.1");
+    printf("netdoor: address: %d\n", addr("eth0", "10.0.9.15"));
+    second("10.0.9.16");
+    int l[8] = {tcp(AF_INET, 0, 8000, 0), tcp(AF_INET, "10.0.9.15", 8001, 0), tcp(AF_INET6, 0, 8002, 1), tcp(AF_INET6, 0, 8003, 0), tcp(AF_INET, 0, 8005, 0), tcp(AF_INET, 0, 8006, 0)};
+    static const int port[8] = {8000, 8001, 8002, 8003, 8005, 8006, 7000, 7006};
+    l[6] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    l[7] = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    int one = 1;
+    setsockopt(l[7], IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(7000)};
+    struct sockaddr_in6 b = {.sin6_family = AF_INET6, .sin6_port = htons(7006)};
+    if (bind(l[6], (void *)&a, sizeof a) || bind(l[7], (void *)&b, sizeof b)) printf("netdoor: udp: %s\n", strerror(errno));
+    // IPv6 の番地の DAD が終わるまで
+    sleep(3);
+    printf("netdoor: ready\n");
+    static int con[4096], from[4096];
+    int nc = 0;
+    static char buf[70000], big[300000];
+    for (;;) {
+        static struct pollfd p[4200];
+        for (int i = 0; i < 8; i++) p[i] = (struct pollfd){l[i], POLLIN, 0};
+        for (int i = 0; i < nc; i++) p[8 + i] = (struct pollfd){con[i], POLLIN, 0};
+        poll(p, 8 + nc, -1);
+        int had = nc;
+        for (int i = 0; i < 8; i++) {
+            struct sockaddr_in6 f;
+            socklen_t n = sizeof f;
+            char s[64] = "?";
+            if (!(p[i].revents & POLLIN)) continue;
+            int r = i < 6 ? accept4(l[i], (void *)&f, &n, SOCK_NONBLOCK) : (int)recvfrom(l[i], buf, sizeof buf, 0, (void *)&f, &n);
+            if (r < 0) continue;
+            int sport = ntohs(f.sin6_port);
+            inet_ntop(f.sin6_family, f.sin6_family == AF_INET ? (void *)&((struct sockaddr_in *)&f)->sin_addr : (void *)&f.sin6_addr, s, sizeof s);
+            if (i < 6) {
+                printf("got tcp %d %d from %s\n", sport, port[i], s);
+                if (nc < 4096) { con[nc] = r; from[nc++] = sport * 10 + i; }
+                continue;
+            }
+            printf("got udp %d %d from %s\n", sport, port[i], s);
+            if (i != 6 || r != 1) continue;
+            if (buf[0] == 'A') printf("addresses %d\n", lines("/proc/net/if_inet6", "eth0"));
+            if (buf[0] == 'O') {
+                FILE *f = fopen("/proc/net/sockstat", "r");
+                int n = -1;
+                while (f && fgets(buf, 256, f)) sscanf(buf, "TCP: inuse %*d orphan %d", &n);
+                if (f) fclose(f);
+                printf("orphans %d\n", n);
+            }
+            if (buf[0] == 'Q') { printf("netdoor: done\n"); sync(); reboot(RB_POWER_OFF); }
+        }
+        for (int i = had - 1; i >= 0; i--) {
+            if (!p[8 + i].revents) continue;
+            int which = from[i] % 10, sport = from[i] / 10, n = read(con[i], buf, sizeof buf);
+            if (n < 0 && errno == EAGAIN) continue;
+            if (n <= 0) printf("end %d %s\n", sport, n ? strerror(errno) : "closed");
+            else printf("read %d %d\n", sport, n);
+            if (n > 0 && which < 4) continue;
+            if (n > 0) {
+                unsigned ms = which == 5 ? 3000 : 0;
+                if (ms) setsockopt(con[i], IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms);
+                (void)!write(con[i], big, sizeof big);
+            }
+            close(con[i]);
+            con[i] = con[--nc];
+            from[i] = from[nc];
+            p[8 + i] = p[8 + nc];
+        }
+    }
+}

@@ -13,8 +13,8 @@ use crate::socket::{Context, PollAt};
 use crate::storage::{Assembler, RingBuffer};
 use crate::time::{Duration, Instant};
 use crate::wire::{
-    IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TcpControl, TcpRepr, TcpSeqNumber,
-    TcpTimestampGenerator, TcpTimestampRepr, TCP_HEADER_LEN,
+    IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, IpVersion, TcpControl, TcpRepr,
+    TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr, TCP_HEADER_LEN,
 };
 
 mod congestion;
@@ -244,6 +244,9 @@ pub struct AiosGiveUp {
     /// For a SYN (TCP_SYNCNT, tcp_syn_retries), and for the rest (tcp_retries2, tcp_orphan_retries)
     pub syn_retries: u8,
     pub retries: u8,
+    /// Nobody here has the socket any more (Linux's SOCK_DEAD): with the peer's window closed, give up too when the
+    /// probes have become as rare as they get, even if the peer answers them
+    pub orphan: bool,
     /// TCP_USER_TIMEOUT, in place of the time the retries take
     pub user_timeout: Option<Duration>,
 }
@@ -606,6 +609,12 @@ pub struct Socket<'a> {
     timeouts: u8,
     unanswered: Instant,
     ended: Option<AiosEnd>,
+    /// aios: window probes the peer did not answer, and since when its window has been closed (Linux's icsk_probes_out
+    /// and icsk_probes_tstamp)
+    probes: u8,
+    probe_since: Option<Instant>,
+    /// aios: listen on this IP version only (an AF_INET socket, or an AF_INET6 one with IPV6_V6ONLY)
+    version: Option<IpVersion>,
 
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
@@ -710,6 +719,9 @@ impl<'a> Socket<'a> {
             timeouts: 0,
             unanswered: Instant::ZERO,
             ended: None,
+            probes: 0,
+            probe_since: None,
+            version: None,
             congestion_controller: congestion::AnyController::new(),
             cwnd: congestion::Window::new(),
 
@@ -1320,26 +1332,27 @@ impl<'a> Socket<'a> {
         }
 
         self.reset();
-        self.tuple = Some(Tuple {
+        let tuple = Tuple {
             local: local_endpoint,
             remote: remote_endpoint,
-        });
+        };
+        self.tuple = Some(tuple);
         self.set_state(State::SynSent);
 
-        let seq = Self::random_seq_no(cx);
+        let seq = Self::random_seq_no(cx, tuple);
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
         Ok(())
     }
 
     #[cfg(test)]
-    fn random_seq_no(_cx: &mut Context) -> TcpSeqNumber {
+    fn random_seq_no(_cx: &mut Context, _tuple: Tuple) -> TcpSeqNumber {
         TcpSeqNumber(10000)
     }
 
     #[cfg(not(test))]
-    fn random_seq_no(cx: &mut Context) -> TcpSeqNumber {
-        TcpSeqNumber(cx.rand().rand_u32() as i32)
+    fn random_seq_no(cx: &mut Context, tuple: Tuple) -> TcpSeqNumber {
+        TcpSeqNumber(cx.tcp_isn(tuple.local, tuple.remote) as i32)
     }
 
     /// Close the transmit half of the full-duplex connection.
@@ -1387,6 +1400,11 @@ impl<'a> Socket<'a> {
         self.reset();
     }
 
+    /// aios: when listening, leave SYNs of the other IP version to the next socket on the same port
+    pub fn set_version(&mut self, version: Option<IpVersion>) {
+        self.version = version;
+    }
+
     /// aios: give up after this many tries (None: never)
     pub fn set_give_up(&mut self, give_up: Option<AiosGiveUp>) {
         self.give_up = give_up;
@@ -1413,6 +1431,25 @@ impl<'a> Socket<'a> {
         }
         let limit = g.user_timeout.unwrap_or_else(|| if syn { model_timeout(g.syn_retries, RTTE_INITIAL_RTO as u64) } else { model_timeout(g.retries, RTTE_MIN_MARGIN as u64) });
         (syn && self.timeouts >= g.syn_retries.saturating_add(SYN_LINEAR)) || now >= self.unanswered + limit
+    }
+
+    /// aios: a window probe is due: has the peer's window been closed for too long? (Linux's tcp_probe_timer)
+    fn probes_give_up(&self, now: Instant) -> bool {
+        let Some(g) = self.give_up else { return false };
+        self.probes >= g.retries
+            || (g.orphan && self.rtte.retransmission_timeout() >= Duration::from_millis(RTTE_MAX_RTO as u64))
+            || matches!((g.user_timeout, self.probe_since), (Some(t), Some(since)) if now >= since + t)
+    }
+
+    /// aios: the peer is gone: nothing more is sent, not even an RST (Linux's tcp_write_err and tcp_done). What arrived
+    /// can still be read.
+    fn gone(&mut self, cx: &mut Context) {
+        self.set_state(State::Closed);
+        self.timer = Timer::new();
+        self.tx_buffer.clear();
+        self.tuple = None;
+        self.ended = Some(AiosEnd::TimedOut);
+        cx.tcp_gave_up();
     }
 
     /// aios: how long to wait for the peer's answer: not past TCP_USER_TIMEOUT (Linux's tcp_clamp_rto_to_user_timeout)
@@ -1883,7 +1920,9 @@ impl<'a> Socket<'a> {
                 Some(addr) => ip_repr.dst_addr() == addr,
                 None => true,
             };
-            addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
+            addr_ok
+                && self.version.is_none_or(|v| v == ip_repr.version())
+                && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
         }
     }
 
@@ -2074,6 +2113,16 @@ impl<'a> Socket<'a> {
                     }
                 };
 
+                // aios: a RST that is in the window but not the next octet may come from someone who guesses: the real
+                // peer answers our ACK with an exact one (RFC 5961 3.2, Linux's tcp_validate_incoming)
+                if segment_in_window
+                    && repr.control == TcpControl::Rst
+                    && self.state != State::SynReceived
+                    && segment_start != window_start
+                {
+                    return self.challenge_ack_reply(cx, ip_repr, repr);
+                }
+
                 if segment_in_window {
                     let overlap_start = window_start.max(segment_start);
                     let overlap_end = window_end.min(segment_end);
@@ -2181,11 +2230,12 @@ impl<'a> Socket<'a> {
                     self.remote_mss = max_seg_size as usize
                 }
 
-                self.tuple = Some(Tuple {
+                let tuple = Tuple {
                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
                     remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
-                });
-                self.local_seq_no = Self::random_seq_no(cx);
+                };
+                self.tuple = Some(tuple);
+                self.local_seq_no = Self::random_seq_no(cx, tuple);
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
@@ -2344,6 +2394,9 @@ impl<'a> Socket<'a> {
 
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
+        if repr.ack_number.is_some() {
+            self.probes = 0;
+        }
 
         // RFC 1323: The window field (SEG.WND) in the header of every incoming segment, with the
         // exception of SYN segments, is left-shifted by Snd.Wind.Scale bits before updating SND.WND.
@@ -2796,16 +2849,9 @@ impl<'a> Socket<'a> {
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
         } else if let Some(retransmit_delta) = self.timer.should_retransmit(cx.now()) {
-            // aios: the peer is gone: nothing more is sent, not even an RST (Linux's tcp_write_err and tcp_done). What
-            // arrived can still be read.
             if self.timer != Timer::FastRetransmit && self.gives_up(cx.now(), retransmit_delta) {
                 net_debug!("gave up after {} tries", self.timeouts);
-                self.set_state(State::Closed);
-                self.timer = Timer::new();
-                self.tx_buffer.clear();
-                self.tuple = None;
-                self.ended = Some(AiosEnd::TimedOut);
-                cx.tcp_gave_up();
+                self.gone(cx);
                 return Ok(());
             }
             // aios: before any new data, and after duplicate ACKs only the segment that is missing.
@@ -2859,6 +2905,14 @@ impl<'a> Socket<'a> {
         // aios: the window is closed: ask after a while
         if let (Some(wait), Timer::Idle { keep_alive_at: None }) = (self.window_probe(), self.timer) {
             self.timer.set_for_idle(cx.now(), Some(wait));
+        }
+        if self.window_probe().is_none() {
+            self.probes = 0;
+            self.probe_since = None;
+        } else if self.timer.should_keep_alive(cx.now()) && self.probes_give_up(cx.now()) {
+            net_debug!("gave up after {} window probes", self.probes);
+            self.gone(cx);
+            return Ok(());
         }
 
         // Decide whether we're sending a packet.
@@ -3101,6 +3155,8 @@ impl<'a> Socket<'a> {
             None => self.timer.rewind_keep_alive(cx.now(), self.keep_alive),
             // aios: with the window closed, the next probe comes later each time.
             Some(_) if is_keep_alive => {
+                self.probes = self.probes.saturating_add(1);
+                self.probe_since.get_or_insert(cx.now());
                 self.rtte.on_timeout();
                 let wait = self.window_probe();
                 self.timer.rewind_keep_alive(cx.now(), wait);
