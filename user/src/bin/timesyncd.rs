@@ -7,7 +7,8 @@
 // 電池のない PC の RTC は、起動のたびに何年も前に戻る。それで、さいごの時刻を CLOCK の mtime に残しておき、起きたら、まず
 // そこまで進める (ネットワークがなくても、時刻が前の起動より前にはならない)。
 // 0.4 秒より大きいずれはすぐ直し、小さいものはカーネルが少しずつ直す (adjtime)。答えは暗号で確かめていない (NTP なので):
-// 聞いた相手の、聞いたものへの答えか (送った乱数が返るか) と、EPOCH より前でないかだけを見る
+// 聞いた相手の、聞いたものへの答えか (送った乱数が返るか) と、EPOCH から SPAN のうちかと、大きく (FAR より) 動かすときは
+// ほかの 1 つも同じ時刻を言うか (相手が 2 つ以上あれば) を見る
 use std::net::{ToSocketAddrs, UdpSocket};
 use std::os::fd::IntoRawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -18,6 +19,12 @@ const CLOCK: &str = "/var/lib/systemd/timesync/clock";
 const SERVERS: &str = "time.cloudflare.com time.google.com";
 /// これより前の時刻は信じない (2026-12-01)。NTP の秒は 2036 年に 0 に戻るので、戻った数もここから先とみる
 const EPOCH: i64 = 1_796_083_200;
+/// EPOCH からこれより先の時刻も信じない (15 年。systemd の CLOCK_VALID_RANGE_USEC_MAX)
+const SPAN: i64 = 15 * 365 * 86400;
+/// これより大きく動かすのは (秒)、ほかの相手も同じ時刻を言うときだけ (1 つの相手がおかしくても、証明書の期限などを
+/// こえて時計を動かされないように)。同じとみるのは AGREE まで
+const FAR: f64 = 86400.0;
+const AGREE: f64 = 10.0;
 /// 合わせつづけるときの間 (秒)。合っていれば 2 倍ずつのばす
 const POLL: (u64, u64) = (64, 2048);
 /// CLOCK に残す間 (秒)
@@ -87,7 +94,7 @@ fn servers(conf: &str) -> Vec<String> {
 fn sync(servers: &[String]) -> ! {
     let (mut poll, mut wait, mut synced, mut said) = (POLL.0, 1, false, String::new());
     loop {
-        let secs = match ask_any(servers, if synced { 3 } else { 1 }) {
+        let secs = match ask_any(servers, if synced { 3 } else { 1 }).and_then(|r| second(servers, r)) {
             Ok((who, a)) => {
                 if let Err(e) = set(&a) {
                     eprintln!("timesyncd: the clock: {}", e);
@@ -129,6 +136,23 @@ fn ask_any(servers: &[String], n: usize) -> Result<(String, Answer), String> {
         }
     }
     Err(why.join(", "))
+}
+
+/// 大きく動かす答えなら、ほかの相手にも聞いて確かめる (相手が 1 つだけなら、そのまま)
+fn second(servers: &[String], (who, a): (String, Answer)) -> Result<(String, Answer), String> {
+    let others: Vec<String> = servers.iter().filter(|s| **s != who).cloned().collect();
+    if a.offset.abs() < FAR || others.is_empty() {
+        return Ok((who, a));
+    }
+    match ask_any(&others, 1) {
+        Ok((_, b)) if agree(&a, &b) => Ok((who, a)),
+        Ok((w, b)) => Err(format!("{} says the clock is off by {:+.0} s, but {} says {:+.0} s", who, a.offset, w, b.offset)),
+        Err(e) => Err(format!("{} says the clock is off by {:+.0} s, and no other server can confirm it: {}", who, a.offset, e)),
+    }
+}
+
+fn agree(a: &Answer, b: &Answer) -> bool {
+    (a.offset - b.offset).abs() <= AGREE
 }
 
 fn ask_best(server: &str, n: usize) -> Result<Answer, String> {
@@ -195,6 +219,9 @@ fn read(b: &[u8], sent: f64, took: f64) -> Result<Answer, String> {
         return Err("its clock is not right itself".into());
     }
     let (got, gave) = (time(32), time(40));
+    if gave >= (EPOCH + SPAN) as f64 {
+        return Err("its clock is too far ahead".into());
+    }
     let delay = (took - (gave - got)).max(0.0);
     Ok(Answer { offset: (got + gave) / 2.0 - (sent + took / 2.0), delay, far, stratum })
 }
@@ -320,13 +347,27 @@ mod tests {
         b
     }
 
+    /// 大きく動かすのは、ほかの相手も同じ時刻を言うときだけ (答えるのは手元の口)
+    #[test]
+    fn far() {
+        let a = |offset| Answer { offset, delay: 0.0, far: 0.0, stratum: 2 };
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // 小さいものと、相手が 1 つだけのものは、聞かずに
+        assert!(second(&s(&["a", "b"]), ("a".into(), a(3600.0))).is_ok());
+        assert!(second(&s(&["a"]), ("a".into(), a(1e9))).is_ok());
+        // もう 1 つが答えなければ、動かさない
+        assert!(second(&s(&["a", "bad name"]), ("a".into(), a(-1e7))).unwrap_err().contains("no other server"));
+        assert!(agree(&a(1e7), &a(1e7 + 3.0)) && !agree(&a(1e7), &a(0.0)));
+    }
+
     #[test]
     fn answers() {
         // 2036 年の前と、NTP の秒が 0 に戻ったあと
-        for t in [1_800_000_000.25, 2_300_000_000.25] {
+        for t in [1_800_000_000.25, 2_200_000_000.25] {
             let a = read(&packet(t), t - 100.02, 0.05).unwrap();
             assert!((a.offset - 100.0).abs() < 1e-5 && (a.delay - 0.04).abs() < 1e-5 && a.far == 0.5 && a.stratum == 2, "{:?}", a);
         }
+        assert_eq!(read(&packet(2_300_000_000.0), 1_800_000_000.0, 0.1).unwrap_err(), "its clock is too far ahead");
         let bad = |i: usize, v: u8| {
             let mut b = packet(1_800_000_000.0);
             b[i] = v;

@@ -15,7 +15,6 @@ const PAM_USER_UNKNOWN: c_int = 10;
 const PAM_CONV_ERR: c_int = 19;
 const PAM_AUTHTOK_ERR: c_int = 20;
 const PAM_BAD_ITEM: c_int = 29;
-const PAM_DISALLOW_NULL_AUTHTOK: c_int = 1;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 
 // pam_set_item / pam_get_item の種類
@@ -148,7 +147,7 @@ unsafe fn ask_password(h: &Handle) -> Option<String> {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pam_authenticate(pamh: *mut pam_handle_t, flags: c_int) -> c_int {
+pub unsafe extern "C" fn pam_authenticate(pamh: *mut pam_handle_t, _flags: c_int) -> c_int {
     let Some(h) = (unsafe { handle(pamh) }) else { return PAM_BUF_ERR };
     let Some(user) = h.items[PAM_USER as usize].as_ref().map(|u| u.to_string_lossy().into_owned()) else { return PAM_USER_UNKNOWN };
     if field("/etc/passwd", &user, 0).is_none() {
@@ -156,8 +155,8 @@ pub unsafe extern "C" fn pam_authenticate(pamh: *mut pam_handle_t, flags: c_int)
     }
     let hash = field("/etc/shadow", &user, 1).unwrap_or_else(|| "!".into());
     let Some(pw) = (unsafe { ask_password(h) }) else { return PAM_CONV_ERR };
-    let ok = if hash.is_empty() { flags & PAM_DISALLOW_NULL_AUTHTOK == 0 && pw.is_empty() } else { sha512crypt::verify(&pw, &hash) };
-    if ok { PAM_SUCCESS } else { PAM_AUTH_ERR }
+    // ハッシュが空のユーザーは、パスワードなしで通さない (Linux の pam_unix の、nullok のないもの)
+    if !hash.is_empty() && sha512crypt::verify(&pw, &hash) { PAM_SUCCESS } else { PAM_AUTH_ERR }
 }
 
 #[unsafe(no_mangle)]

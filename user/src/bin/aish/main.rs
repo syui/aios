@@ -2710,7 +2710,7 @@ fn apply_redir(fd: i32, t: &RT) -> bool {
                 libc::close(fd);
             }
             RT::Here(text) => {
-                // 小さければパイプに、大きければ /tmp の消したファイルに
+                // 小さければパイプに、大きければ名前のないファイル (memfd) に
                 let b = text.as_bytes();
                 let f = if b.len() <= 4096 {
                     let mut p = [-1, -1];
@@ -2721,13 +2721,11 @@ fn apply_redir(fd: i32, t: &RT) -> bool {
                     libc::close(p[1]);
                     p[0]
                 } else {
-                    let path = cstr(&format!("/tmp/.sh-here-{}-{}", std::process::id(), fd));
-                    let f = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC, 0o600);
+                    let f = libc::memfd_create(c"sh-here".as_ptr(), 0);
                     if f < 0 {
                         eprintln!("{}: heredoc: {}", shell_name(), last_err());
                         return false;
                     }
-                    libc::unlink(path.as_ptr());
                     libc::write(f, b.as_ptr() as *const libc::c_void, b.len());
                     libc::lseek(f, 0, libc::SEEK_SET);
                     f

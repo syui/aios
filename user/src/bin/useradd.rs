@@ -126,8 +126,10 @@ fn save(prog: &str, path: &str, rows: &[Vec<String>], mode: u32) {
         text.push('\n');
     }
     let tmp = format!("{}.new", path);
+    let _ = fs::remove_file(&tmp);
     let r = (|| {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         let c = CString::new(tmp.clone()).unwrap();

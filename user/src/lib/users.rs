@@ -91,10 +91,14 @@ pub fn set_shadow_hash(name: &str, hash: &str) -> io::Result<()> {
     if !found {
         out.push_str(&format!("{}:{}:{}::::::\n", name, hash, days));
     }
+    // はじめから root だけが読めるように作る (書いてから chmod すると、そのあいだ、だれでもハッシュを読める)
     let tmp = "/etc/shadow.new";
+    let _ = fs::remove_file(tmp);
     {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).open(tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(tmp)?;
         f.write_all(out.as_bytes())?;
+        f.sync_all()?;
     }
     let c = CString::new(tmp).unwrap();
     unsafe {

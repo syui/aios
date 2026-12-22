@@ -105,11 +105,9 @@ pub fn crypt(pw: &str, setting: &str) -> Option<String> {
     Some(sha512crypt(pw.as_bytes(), salt.as_bytes(), rounds, custom))
 }
 
-/// shadow のハッシュと照らし合わせる ("!" や "*" で始まるものは鍵がかかっている)
+/// shadow のハッシュと照らし合わせる ("!" や "*" で始まるものは鍵がかかっている)。空のものも入れない (パスワードなしで
+/// 入れるようにはしない: Linux の pam_unix の、nullok のないもの)
 pub fn verify(pw: &str, hash: &str) -> bool {
-    if hash.is_empty() {
-        return pw.is_empty();
-    }
     match crypt(pw, hash) {
         Some(h) => h.len() == hash.len() && h.bytes().zip(hash.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0,
         None => false,
@@ -127,6 +125,14 @@ pub fn hash(pw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// パスワードの決まっていないものと、鍵のかかったものには、空のパスワードでも入れない
+    #[test]
+    fn empty_and_locked() {
+        for hash in ["", "!", "*", "!$6$aios$x"] {
+            assert!(!verify("", hash), "{hash:?}");
+        }
+    }
 
     /// openssl passwd -6 の答えと同じか (はじめの 2 つは SHA-crypt の仕様にあるもの)
     #[test]
