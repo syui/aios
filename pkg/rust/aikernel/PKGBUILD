@@ -50,6 +50,8 @@ package() {
     target=x86_64-unknown-none
     objcopy=$srcdir/nvidia/bin/objcopy
     install -Dm644 "$srcdir/nvidia/src/COPYING" "$pkgdir/usr/share/licenses/aikernel/COPYING.nvidia"
+  else
+    install -Dm644 "$startdir/../../../kernel/src/arch/aarch64/COPYING.arm" "$pkgdir/usr/share/licenses/aikernel/COPYING.arm"
   fi
   "$objcopy" -O binary "$srcdir/target/$target/release/aios" "$pkgdir/boot/Image"
   chmod 644 "$pkgdir/boot/Image"

@@ -3,6 +3,9 @@
 // まわし、はしは前と後ろから重ねて写す (場所のずれた (8 でそろっていない) ものもそのまま: SCTLR_EL1.A は 0)。0 で埋める
 // 長いものは DC ZVA (64 バイトずつ。Linux の memset と clear_page)。ふつうのメモリ (Normal) だけに使うこと (デバイスの
 // メモリにはずれたアクセスも DC ZVA もできない。MMIO は read_volatile / write_volatile で)。x18 は使わない
+//
+// memcpy は Arm の optimized-routines の string/aarch64/memcpy.S をもとにしている (文は COPYING.arm):
+// Copyright (c) 1999-2022, Arm Limited. SPDX-License-Identifier: MIT
 
     .text
 
