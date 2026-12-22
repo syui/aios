@@ -55,9 +55,6 @@ fn name_of(image: &[u8]) -> Result<&str, i64> {
 
 /// 札の中身でモジュールを起こす (root だけ)
 pub fn load(image: &[u8]) -> Result<i64, i64> {
-    if !crate::proc::current().cred.capable(crate::cred::CAP_SYS_MODULE) {
-        return Err(-EPERM);
-    }
     let name = name_of(image)?;
     let m = modules().iter_mut().find(|m| m.name == name).ok_or(-ENOENT)?;
     if m.loaded {
@@ -82,9 +79,6 @@ pub fn loaded(name: &str) -> bool {
 
 /// rmmod: 止めることはまだできない
 pub fn unload(name: &str) -> Result<i64, i64> {
-    if !crate::proc::current().cred.capable(crate::cred::CAP_SYS_MODULE) {
-        return Err(-EPERM);
-    }
     match modules().iter().find(|m| m.name == name) {
         Some(m) if m.loaded => Err(-EBUSY),
         _ => Err(-ENOENT),
@@ -116,23 +110,42 @@ pub fn sys(n: u64, a: &[u64; 6]) -> Result<i64, i64> {
     }
 }
 
+/// Linux の may_init_module: 許しがなければ、写したり読んだり (眠る) する前に EPERM
+fn may_load() -> Result<(), i64> {
+    if crate::proc::current().cred.capable(crate::cred::CAP_SYS_MODULE) { Ok(()) } else { Err(-EPERM) }
+}
+
 /// init_module(image, len, params): 札 (module.rs) をメモリで
 fn sys_init_module(image: usize, len: usize) -> Result<i64, i64> {
+    may_load()?;
     let mut img = alloc::vec![0u8; len.min(4096)];
     crate::proc::current().pt().copy_in(&mut img, image).ok_or(-14)?;
     crate::module::load(&img)
 }
 
-/// finit_module(fd, params, flags): 札のファイル (/usr/lib/modules/NAME.ko) を読む
+/// finit_module(fd, params, flags): 札のファイル (/usr/lib/modules/NAME.ko) を読む。はじめから、ふつうのファイルだけ
+/// (Linux の kernel_read_file: でなければ EINVAL、読めない口なら EBADF)。開いた口は借りたままにしない (眠る)
 fn sys_finit_module(fd: u64) -> Result<i64, i64> {
+    may_load()?;
     let f = crate::proc::current().files().get(fd).cloned().ok_or(-9)?;
+    let ino = {
+        let b = f.borrow();
+        if !b.readable() {
+            return Err(-9);
+        }
+        match &b.kind {
+            crate::file::Kind::Inode(i, _) if i.meta().mode & crate::vfs::S_IFMT == crate::vfs::S_IFREG => i.clone(),
+            _ => return Err(crate::why::inval()),
+        }
+    };
     let mut img = alloc::vec![0u8; 4096];
-    let n = f.borrow_mut().read(&mut img)?;
+    let n = ino.read_at(0, &mut img)?;
     img.truncate(n);
     crate::module::load(&img)
 }
 
 fn sys_delete_module(name: usize) -> Result<i64, i64> {
+    may_load()?;
     let name = crate::proc::current().pt().copy_in_str(name, 64).ok_or(-14)?;
     crate::module::unload(core::str::from_utf8(&name).map_err(|_| crate::why::inval())?)
 }

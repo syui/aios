@@ -347,8 +347,9 @@ pub fn name(n: &NetlinkRef, peer: bool) -> [u8; 12] {
     if peer { sockaddr_of(s.dst_pid, s.dst_groups) } else { sockaddr_of(s.portid, s.groups as u32) }
 }
 
-/// 送る (netlink_sendmsg)。to は名前 (なければ connect した相手)。カーネル (ポート 0) へは、みな答えてから返る
-pub fn send(n: &NetlinkRef, data: &[u8], to: Option<&[u8]>, flags: u64) -> R {
+/// 送る (netlink_sendmsg)。to は名前 (なければ connect した相手)。カーネル (ポート 0) へは、みな答えてから返る。
+/// 送るもの (len バイト) は、送る箱に入る大きさと分かってから集める (data。Linux も sk_sndbuf を見てから写す)
+pub fn send(n: &NetlinkRef, len: usize, data: impl FnOnce() -> Result<Vec<u8>, i64>, to: Option<&[u8]>, flags: u64) -> R {
     const MSG_OOB: u64 = 1;
     if flags & MSG_OOB != 0 {
         return Err(-EOPNOTSUPP);
@@ -368,9 +369,10 @@ pub fn send(n: &NetlinkRef, data: &[u8], to: Option<&[u8]>, flags: u64) -> R {
         }
     };
     autobind(n);
-    if data.len() > n.borrow().sndbuf.saturating_sub(32) {
+    if len > n.borrow().sndbuf.saturating_sub(32) {
         return Err(-EMSGSIZE);
     }
+    let data = data()?;
     // 組へ (いまは組を待つソケットへ届けることはない) と、ほかのソケットへ
     if groups != 0 && dst == 0 {
         return Ok(data.len() as i64);
@@ -379,11 +381,11 @@ pub fn send(n: &NetlinkRef, data: &[u8], to: Option<&[u8]>, flags: u64) -> R {
         let protocol = n.borrow().protocol;
         let Some(peer) = ports().get(&(protocol, dst)).and_then(|w| w.upgrade()) else { return Err(-ECONNREFUSED) };
         let me = n.borrow().portid;
-        deliver(&peer, me, 0, data.to_vec());
-        return Ok(data.len() as i64);
+        deliver(&peer, me, 0, data);
+        return Ok(len as i64);
     }
     let me = n.borrow().portid;
-    for d in rcv(n, data, me) {
+    for d in rcv(n, &data, me) {
         deliver(n, 0, 0, d);
     }
     Ok(data.len() as i64)
@@ -500,7 +502,7 @@ pub fn read(n: &NetlinkRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64
 
 /// write (名前のない sendmsg)
 pub fn write(n: &NetlinkRef, src: &[u8]) -> Result<usize, i64> {
-    send(n, src, None, 0).map(|k| k as usize)
+    send(n, src.len(), || Ok(src.to_vec()), None, 0).map(|k| k as usize)
 }
 
 pub fn generation(n: &NetlinkRef) -> u64 {

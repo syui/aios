@@ -562,7 +562,8 @@ fn get_caps(a: &mut [u8]) -> Result<(), i64> {
         }
         d.caps.push((id, ver, r[24..].to_vec()));
     }
-    let c = &d.caps.iter().find(|c| c.0 == id && c.1 == ver).unwrap().2;
+    // 写しを渡す (フォルトで眠るあいだに、ほかの人が caps に足すと動く)
+    let c = d.caps.iter().find(|c| c.0 == id && c.1 == ver).unwrap().2.clone();
     crate::proc::current().pt().copy_out(addr, &c[..size.min(c.len())]).ok_or(-EFAULT)?;
     Ok(())
 }

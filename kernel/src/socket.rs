@@ -1334,7 +1334,8 @@ pub fn socketpair(domain: u64, typ: u64, protocol: u64, sv: usize) -> R {
 
 // ---- AF_NETLINK (netlink.rs): どのシステムコールも、はじめに netlink の fd かを見て、そちらへ ----
 
-/// 入れ物 (iovec) から送るものを集める
+/// 入れ物 (iovec) から送るものを集める。total は呼ぶほうが確かめた大きさ (利用者の iov の合計のままで呼ばない:
+/// 2 GiB まであるので、確保だけでカーネルのメモリがなくなる)
 fn gather(iov: &[(usize, usize)], total: usize) -> Result<Vec<u8>, i64> {
     let mut data = Vec::with_capacity(total);
     for &(base, len) in iov {
@@ -1352,8 +1353,7 @@ fn gather(iov: &[(usize, usize)], total: usize) -> Result<Vec<u8>, i64> {
 /// netlink に送る (sendto と sendmsg)
 fn nl_send(n: &crate::netlink::NetlinkRef, iov: &[(usize, usize)], to: Option<&[u8]>, flags: u64) -> R {
     let total = iov.iter().fold(0usize, |a, x| a.saturating_add(x.1)).min(MAX_RW);
-    let data = gather(iov, total)?;
-    crate::netlink::send(n, &data, to, flags)
+    crate::netlink::send(n, total, || gather(iov, total), to, flags)
 }
 
 /// netlink から受ける (recvfrom と recvmsg): (返す数、msg_flags、送ったものの名前)

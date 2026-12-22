@@ -1134,9 +1134,11 @@ pub fn ioctl(tty: &TtyRef, master: bool, req: u64, arg: usize) -> Result<i64, i6
             }
         }
         FIONREAD | TIOCOUTQ => {
-            let mut t = tty.borrow_mut();
-            let queued = t.inq.iter().filter(|&&c| c != EOF_MARK).count();
-            let pending = t.pty().map_or(0, |p| p.out.len());
+            // 写すあいだは借りない (フォルトで眠ることがある)
+            let (queued, pending) = {
+                let mut t = tty.borrow_mut();
+                (t.inq.iter().filter(|&&c| c != EOF_MARK).count(), t.pty().map_or(0, |p| p.out.len()))
+            };
             // 親から見ると FIONREAD は子の出力、子から見ると入力
             let n = match (req == FIONREAD, master) {
                 (true, false) | (false, true) => queued,

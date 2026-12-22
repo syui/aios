@@ -1113,21 +1113,23 @@ fn read_u64(va: usize) -> Result<u64, i64> {
 }
 
 pub fn rt_sigaction(sig: usize, act: usize, oact: usize) -> R {
-    if sig == 0 || sig >= NSIG {
-        return Err(crate::why::inval());
-    }
     let p = proc::current();
-    let table = p.sigacts.as_ref().ok_or_else(|| crate::why::inval())?.get();
-    let old = table[sig];
-    if act != 0 {
-        if sig == SIGKILL as usize || sig == SIGSTOP as usize {
-            return Err(crate::why::inval());
-        }
-        // struct k_sigaction { handler, flags, restorer, mask }
+    // struct k_sigaction { handler, flags, restorer, mask }。写すのは表を見る前 (眠ることがある。Linux も番号より先に写す)
+    let new = if act != 0 {
         let mut b = [0u8; 32];
         p.pt().copy_in(&mut b, act).ok_or(-EFAULT)?;
         let v = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
-        table[sig] = SigAction { handler: v(0), flags: v(1), restorer: v(2), mask: v(3) & !UNBLOCKABLE };
+        Some(SigAction { handler: v(0), flags: v(1), restorer: v(2), mask: v(3) & !UNBLOCKABLE })
+    } else {
+        None
+    };
+    if sig == 0 || sig >= NSIG || (new.is_some() && (sig == SIGKILL as usize || sig == SIGSTOP as usize)) {
+        return Err(crate::why::inval());
+    }
+    let table = p.sigacts.as_ref().ok_or_else(|| crate::why::inval())?.get();
+    let old = table[sig];
+    if let Some(new) = new {
+        table[sig] = new;
         // 無視になったものは、たまっていても捨てる (Linux と同じく、スレッドグループのみなの分も)
         if ignored(p, sig as i32) {
             for t in proc::threads_of(p.tgid) {
