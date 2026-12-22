@@ -342,6 +342,13 @@ pub fn push(root: &Path, force: bool) -> Result<Value, String> {
     if !untested.is_empty() && !force {
         return Err(format!("not tested: {} (pkg_test first, or force)", untested.join("; ")));
     }
+    // 一覧はいつも作りなおす (取りこんでいるとちゅうで止められたあと、もういちど送ると、パッケージはみなあるのに
+    // aios.db が古いまま出て、ap から見えなくなった)
+    for k in ["rust", "c", "desktop", "lang"] {
+        if local.join(k).is_dir() {
+            sh(Command::new("bin/mkrepo.sh").arg(format!("repo/aarch64/{}", k)).current_dir(root))?;
+        }
+    }
     sh(Command::new("bin/gitea.sh").arg("repo").current_dir(root))?;
     // 写し (build/airepo) も送ったものに。送る前に取ってきたままだと、pkg_rebuild が送ったばかりの版をまだ ai/repo に
     // ないと見て、pkgrel を上げずに同じ版を作ってしまう (pkg_push も ap -Syu も変わったと見ない)。取れなくても送れてはいる
