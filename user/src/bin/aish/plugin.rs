@@ -1,4 +1,4 @@
-// プラグイン: aish の機能を足す別のプログラム (shell/README.md)
+// プラグイン: aish の機能を足す別のプログラム (doc/aish.md)
 //   plugin NAME [ARGS...]    起こしてつなぐ (~/.aishrc)。NAME は $AISH_PLUGIN_PATH
 //                            (なければ ~/.local/lib/aish/plugins:/usr/lib/aish/plugins) か PATH から探す
 //   plugin                   つないでいるものの一覧

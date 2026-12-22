@@ -129,6 +129,9 @@ aios confirm                            # いまのファイアウォールで�
 
 ## 自分のファイルの場所 (ai.syui.os/NAME)
 
+どのツールにも共通の決まり (名前、置き場、at/、依存、更新) の本物は、ai/kit の root の `.aikit.json`
+(https://git.syui.ai/ai/kit)。ここには ai/os のことだけを書く。
+
 ディレクトリの名前は、公開しているリポジトリの ID (`ai.syui.NAME`)。プログラムの名前 (aiwm、aiclip) では作らない。1 つの
 リポジトリにいくつもあるもの (ai/os) は、その下に、ai を取った短い名前で。置き場は役目で分け、名前はどこでも同じにする。
 
@@ -138,11 +141,13 @@ aios confirm                            # いまのファイアウォールで�
 | 消えると困るもの | `~/.local/share/ai.syui.os` (`$XDG_DATA_HOME`) | `box/NAME` (aibox の部屋) |
 | 作りなおせるもの | `~/.cache/ai.syui.os` (`$XDG_CACHE_HOME`) | `sh` (aish とプラグイン)、`pkg` (パッケージ)、`images` `rootfs` (container image)、`build` (aios build pkg)、`mcpfs.log` |
 
-- 自分のリポジトリがあるものは、その名前だけ: aiclip は `ai.syui.clip`、aime は `ai.syui.me`、aikey は `ai.syui.key`、aigpt と aishell と
-  ailog はみなで `ai.syui.log`、airse は `ai.syui.rse`
+- 決まったけれど、まだ直していないもの: `vol/state` は `vol/config` に、`~/.aishrc` は `sh/config` に
+- 自分のリポジトリがあるものは、その名前だけ: aiclip は `ai.syui.clip`、aime は `ai.syui.me`、aikey は `ai.syui.key`、ailog は
+  `ai.syui.log`、aigpt は `ai.syui.gpt`、aishell は `ai.syui.shell`、airse は `ai.syui.rse` (aigpt と aishell は、まだ
+  `ai.syui.log/config.json` を読む)。キャッシュは、大きくて作りなおせるもののほかは、その中の `cache/`
 - コマンドとパッケージ、`/etc` の既定の設定 (`/etc/aiwm/config`) は `aiNAME` のまま
 - 場所を決めるコードは user/src/lib/place.rs だけ。新しいプログラムもこれを使い、`~/.config/...` と自分で書かない
-- ほかのプログラムが決めているもの (`~/.config/alsa/asoundrc`) と、シェルの `~/.aishrc` `~/.aish_history` は、そのまま
+- ほかのプログラムが決めているもの (`~/.config/alsa/asoundrc`) と、シェルの `~/.aish_history` は、そのまま
 
 ## ssh (量子計算機に強い鍵: mldsa44-ed25519)
 

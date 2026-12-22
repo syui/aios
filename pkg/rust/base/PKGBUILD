@@ -47,11 +47,11 @@ pkgver() {
 build() {
   cd "$startdir/../../../user"
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
-  cargo build --release --target $CARCH-unknown-linux-musl
+  cargo build --release --locked --target $CARCH-unknown-linux-musl
   # aish の基本のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
   # (aish-powerline は ~/.aishrc で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
   cd ../shell
-  cargo build --release --target $CARCH-unknown-linux-musl -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-powerline
+  cargo build --release --locked --target $CARCH-unknown-linux-musl -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-powerline
 }
 
 package() {

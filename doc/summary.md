@@ -293,7 +293,7 @@ aios のいちばんの特徴はここだと思うよ（`doc/linux.md`）。
 | `doc/kernel.md` の部品の数 | core 49、extra 70 | `kernel.json` は core 50、extra 88 |
 | `doc/security.md` の Landlock の ERRATA | 15 | `landlock.rs` は 31（`doc/linux.md` も 31） |
 | `doc/pkg.md` の版 | Go 1.27.4、protoc 36.2、Redis 8.12.1 | PKGBUILD は 1.27.5、37.0、8.12.2 |
-| `shell/README.md` の aish-sys の道具 | 約 12 個 | 22 個 |
+| `doc/aish.md` の aish-sys の道具 | 約 12 個 | 22 個 |
 | `etc/aipkg.conf` のコメント | [c] は静的なバイナリ | postgresql や firefox などは動的リンク |
 | `etc/profile` のコメント | aishrc が powerline のプロンプトにする | aishrc はふつうの PS1。powerline は自分で入れる |
 | `kernel/vendor/smoltcp/AIOS.md` | 課題 `smoltcp-nd-silence` を指す | `todo.json` にその id はない |

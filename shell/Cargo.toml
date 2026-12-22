@@ -1,4 +1,4 @@
-# aish のプラグイン (aish とは別のプログラム。1 行 1 つの JSON で話す。README.md)。パッケージは base (complete suggest highlight
+# aish のプラグイン (aish とは別のプログラム。1 行 1 つの JSON で話す。doc/aish.md)。パッケージは base (complete suggest highlight
 # time pick powerline) と、pkg/rust の aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
 #   plugin:   SDK (aish-plugin クレート)。プラグインはこれを使って書く
 #   complete: Tab の補完              suggest: グレーの候補 (履歴から)

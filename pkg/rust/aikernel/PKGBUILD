@@ -37,7 +37,7 @@ build() {
     grep -q "^VERSION=${provides[0]#*=}\$" kernel/nvidia/build.sh
     AIOS_NVIDIA="$srcdir/nvidia/nvidia.o" bin/kernel-x86.sh
   else
-    cargo build --release -p aios
+    cargo build --release --locked -p aios
   fi
 }
 

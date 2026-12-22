@@ -160,7 +160,7 @@ done
 [ -n "$dry" ] && { echo "would: aish-pkg build / test$todo, then push"; exit 0; }
 host=$(rustc -vV | sed -n 's/^host: //p')
 pkg=shell/target/$host/release/aish-pkg
-[ -x "$pkg" ] || (cd shell && cargo build -q --release --target "$host" -p aish-pkg)
+[ -x "$pkg" ] || (cd shell && cargo build -q --release --locked --target "$host" -p aish-pkg)
 clean() {
   dirty=$(git status --porcelain -- $(paths "$1"))
   [ -z "$dirty" ] && return

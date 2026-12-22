@@ -20,7 +20,7 @@ pkgver() {
 build() {
   cd "$startdir/../../../boot"
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
-  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-uefi
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --target $CARCH-unknown-uefi
 }
 
 package() {

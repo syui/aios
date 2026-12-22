@@ -48,7 +48,7 @@ pkgver() {
 build() {
   cd "$startdir/../../../desktop"
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
-  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --target $CARCH-unknown-linux-musl --bin aiwm
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --target $CARCH-unknown-linux-musl --bin aiwm
 }
 
 package() {

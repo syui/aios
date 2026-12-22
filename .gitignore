@@ -1,3 +1,7 @@
+README.md
+readme.md
+CLAUDE.md
+claude.md
 /target
 **.DS_Store
 /docs
@@ -18,7 +22,6 @@
 /boot.log
 /aios-aarch64.img.zst
 /aios-unix-aarch64.img.zst
-/claude.md
 /shell/target
 /test/bin
 .env

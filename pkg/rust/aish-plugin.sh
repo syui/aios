@@ -15,7 +15,7 @@ plugin_build() {
   for p in "${_plugins[@]}"; do args+=(-p "aish-$p"); done
   cd "$startdir/../../../shell"
   unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
-  cargo build --release --target $CARCH-unknown-linux-musl "${args[@]}"
+  cargo build --release --locked --target $CARCH-unknown-linux-musl "${args[@]}"
 }
 
 plugin_package() {

@@ -1,7 +1,7 @@
 //! aish-plugin: aish のプラグインを書くための SDK
 //!
 //! プラグインは aish とは別のプログラム。aish は `plugin NAME` (~/.aishrc) でプラグインを起こし、
-//! 標準入力と標準出力をパイプでつなぎっぱなしにして、1 行 1 つの JSON で話す (README.md に全部)。
+//! 標準入力と標準出力をパイプでつなぎっぱなしにして、1 行 1 つの JSON で話す (doc/aish.md に全部)。
 //!
 //! ```no_run
 //! use aish_plugin::{json, Spec, Value};

@@ -23,7 +23,7 @@ musl_build() {
     if command -v musl-gcc >/dev/null; then export CC_x86_64_unknown_linux_musl=musl-gcc; else musl_zig || return 1; fi
   fi
   rustup target add "$TARGET" >/dev/null 2>&1 || true
-  cargo build --release --target "$TARGET" "$@"
+  cargo build --release --locked --target "$TARGET" "$@"
 }
 
 # cargo_update CRATE@VER...: 配布元の Cargo.lock の CRATE が、同じ semver の中で VER より古ければ VER にする

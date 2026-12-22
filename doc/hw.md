@@ -767,7 +767,7 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
 ### aiterm を外から使う (入口)
 
 同じユーザーのプログラムが、窓を選んで字を送り、見えている画面を字で読める (tmux の send-keys と capture-pane のようなもの)。
-`aish --mcp` のツール `term` (aish-term、shell/README.md) がこれを使う。
+`aish --mcp` のツール `term` (aish-term、doc/aish.md) がこれを使う。
 
 - 窓の名前は `aiterm --name 名前`。なければ、あいている番号。`$XDG_RUNTIME_DIR/aiterm.名前` のソケット (0600) で待つ
 - つないで頼みを書き、書くほうを閉じると、答えが来て終わる。`see [N]` と改行で、いまの画面 (と、その前の N 行)。`last` と改行で、
