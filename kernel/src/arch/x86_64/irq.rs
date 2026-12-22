@@ -297,7 +297,7 @@ pub fn msi_alloc(_dev: u32, n: u32) -> Option<(u64, u32, u32)> {
     // 1 つの MSI で n 個を使う装置は、値の下のビットに番号を書くので、n を 2 のべきにそろえる
     let align = n.next_power_of_two();
     let at = |v: u32| v.next_multiple_of(align);
-    let v = MSI_NEXT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| (n != 0 && at(v) + n <= MSI_END).then(|| at(v) + n)).ok()?;
+    let v = MSI_NEXT.try_update(Ordering::AcqRel, Ordering::Acquire, |v| (n != 0 && at(v) + n <= MSI_END).then(|| at(v) + n)).ok()?;
     let first = at(v);
     Some((0xfee0_0000 | (apic_id() as u64) << 12, first, first))
 }

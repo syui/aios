@@ -136,7 +136,7 @@ struct Sem {
 
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_try_down(s: &Sem) -> c_int {
-    s.count.fetch_update(SeqCst, SeqCst, |n| (n > 0).then(|| n - 1)).is_ok() as c_int
+    s.count.try_update(SeqCst, SeqCst, |n| (n > 0).then(|| n - 1)).is_ok() as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -162,7 +162,7 @@ struct Rw {
 
 #[unsafe(no_mangle)]
 extern "C" fn aios_nv_try_read(l: &Rw) -> c_int {
-    (l.writers.load(SeqCst) == 0 && l.state.fetch_update(SeqCst, SeqCst, |n| (n >= 0).then(|| n + 1)).is_ok()) as c_int
+    (l.writers.load(SeqCst) == 0 && l.state.try_update(SeqCst, SeqCst, |n| (n >= 0).then(|| n + 1)).is_ok()) as c_int
 }
 
 #[unsafe(no_mangle)]

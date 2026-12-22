@@ -152,7 +152,7 @@ pub fn set_realtime(ns: u64) {
     let new = ns.wrapping_sub(uptime_ns());
     let old = REAL_OFF.swap(new, Ordering::SeqCst);
     let delta = new.wrapping_sub(old);
-    let _ = FLOOR.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |f| Some(if f == 0 { 0 } else { f.wrapping_add(delta) }));
+    let _ = FLOOR.try_update(Ordering::SeqCst, Ordering::SeqCst, |f| Some(if f == 0 { 0 } else { f.wrapping_add(delta) }));
     crate::vdso::set_real_off(new);
 }
 
