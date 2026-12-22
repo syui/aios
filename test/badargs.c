@@ -23,7 +23,8 @@
 #define BIG 0x60000000ul
 
 static int bad;
-static void is(const char *what, long got, int e, long want) {
+static void is(const char *what, long got, long want) {
+    int e = errno;      // 引数で受けない: 呼び出しと errno のどちらを先に読むかは、コンパイラしだい (x86_64 の gcc は errno が先)
     // want: 負なら -errno、BIG なら、落ちなければよい (Linux は、写っているところまで運ぶ。aios は、1 つの iov の途中で
     // 写っていないところに当たると、そのひとまとまりを運ばないで EFAULT)
     long r = got < 0 ? -e : got;
@@ -31,7 +32,7 @@ static void is(const char *what, long got, int e, long want) {
     printf("%s %s: %ld%s%s\n", ok ? "ok  " : "FAIL", what, r, r < 0 ? " " : "", r < 0 ? strerror(-r) : "");
     bad += !ok;
 }
-#define T(what, want, call) (errno = 0, is(what, (call), errno, want))
+#define T(what, want, call) (errno = 0, is(what, (call), want))
 
 static void late(int s) {
     static const char m[] = "FAIL still waiting after 20 s\n";
