@@ -6,7 +6,6 @@ pkgrel=1
 pkgdesc='aish plugin to drive the vim on the screen: open, exact edits, run and see the errors'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base>=0.0.1.r1461' 'vim')
 makedepends=('rustup')
 backup=(etc/aishrc.d/aish-vim.rc)

@@ -6,7 +6,6 @@ pkgrel=1
 pkgdesc='aish plugins that hand a line which is not a command to Claude or to the local AI'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base>=0.0.1.r1461')
 optdepends=('claude: 行を Claude に渡す'
             'llama.cpp: 行をこのマシンの AI に渡す')

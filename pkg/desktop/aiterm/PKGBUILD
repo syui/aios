@@ -5,7 +5,6 @@ pkgrel=1
 pkgdesc='Terminal emulator for aios (Wayland, aifont)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('aifont')
 optdepends=('noto-fonts-emoji: 絵文字を色つきで (なければ □)')
 makedepends=('rustup')

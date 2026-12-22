@@ -5,7 +5,6 @@ pkgrel=1
 pkgdesc='aish plugin to show notices with ainotify'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base>=0.0.1.r1605' 'ainotify')
 makedepends=('rustup')
 backup=(etc/aishrc.d/aish-notify.rc)

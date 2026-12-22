@@ -6,7 +6,6 @@ pkgrel=1
 pkgdesc='Notifications for aios: a bell on the aiwm bar and cards at the top right'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base' 'aifont')
 optdepends=('noto-fonts-emoji: 絵文字を色つきで (なければ □)' 'aiwm: バーのベルと、カードを出すところ' 'ailog: atproto の通知、アバター、follow')
 makedepends=('rustup')

@@ -6,7 +6,6 @@ pkgrel=1
 pkgdesc='Voice for aios: speak text or sound in turn, with events for mouths and subtitles'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base' 'alsa-utils')
 optdepends=('curl: 声の元 /usr/share/aivoice/elevenlabs.sh')
 makedepends=('rustup')

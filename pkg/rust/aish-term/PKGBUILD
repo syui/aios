@@ -5,7 +5,6 @@ pkgrel=1
 pkgdesc='aish plugin to drive the aiterm windows on the screen: open, run a command and get its output'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 # 終わったコマンドの出力だけを渡せる aiterm (入口の last)
 depends=('base>=0.0.1.r1461' 'aiterm>=0.0.1.r70')
 makedepends=('rustup')

@@ -8,7 +8,6 @@ pkgrel=1
 pkgdesc='Screen and sound recorder, and live streaming, for aios (aiwm bar icon, command line)'
 arch=('x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base' 'aifont' 'aiwm' 'ffmpeg-static' 'nvidia-utils' 'vulkan-icd-loader' 'glibc')
 makedepends=('rustup')
 

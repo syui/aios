@@ -11,7 +11,6 @@ pkgrel=1
 pkgdesc='The aios kernel (aarch64: QEMU virt, UEFI, Raspberry Pi 3; x86_64: UEFI, with the NVIDIA driver)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 optdepends=('aiboot: UEFI で起動するとき (systemd-boot でもよい)')
 makedepends=('rustup' 'llvm')
 if [ "$CARCH" = x86_64 ]; then

@@ -7,7 +7,6 @@ pkgrel=2
 pkgdesc='File manager for aios (Wayland, aiwm bar icon), modeled on the Finder'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/file'
-license=('MIT')
 depends=('base' 'aifont')
 optdepends=('aiwm: 窓と、バーのアイコン'
             'aiterm: 文字のファイルを、$VISUAL か $EDITOR (なければ vi、vim) で開く'

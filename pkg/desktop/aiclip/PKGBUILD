@@ -7,7 +7,6 @@ pkgrel=1
 pkgdesc='Clipboard history for aios (aiwm bar icon, command line)'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/clip'
-license=('MIT')
 depends=('base' 'aifont')
 optdepends=('aiwm: クリップボードと、バーのアイコン')
 makedepends=('git' 'rustup')

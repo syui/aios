@@ -6,7 +6,6 @@ pkgrel=1
 pkgdesc='aios base system: init, aish (and its basic plugins), aipkg, systemctl, login, which, swapon and /etc'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 # base + aikernel + aiboot で使える aios になる (Arch の base + linux のように)。
 # ログインシェルは自作の aish。/bin/sh は aish へのリンク (bash と同じやり方)。zsh も入れておく (人の手元のシェル。
 # aios build pkg の PKGBUILD と ap の .INSTALL は、bash の書き方なので zsh を sh のふりで動かす)。bash は入れない
@@ -45,13 +44,13 @@ pkgver() {
 }
 
 build() {
+  . "$startdir/../cross.sh"
   cd "$startdir/../../../user"
-  unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
-  cargo build --release --locked --target $CARCH-unknown-linux-musl
+  musl_build
   # aish の基本のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
   # (aish-powerline は ~/.aishrc で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
   cd ../shell
-  cargo build --release --locked --target $CARCH-unknown-linux-musl -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-powerline
+  musl_build -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-powerline
 }
 
 package() {

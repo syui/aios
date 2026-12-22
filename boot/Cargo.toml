@@ -2,11 +2,11 @@
 name = "aiboot"
 version = "0.0.1"
 edition = "2024"
-license = "MIT"
+repository = "https://git.syui.ai/ai/os"
+publish = false
 
 [[bin]]
 name = "aiboot"
-path = "src/main.rs"
 test = false
 bench = false
 
@@ -14,5 +14,5 @@ bench = false
 panic = "abort"
 
 [profile.release]
-panic = "abort"
 opt-level = "s"
+panic = "abort"

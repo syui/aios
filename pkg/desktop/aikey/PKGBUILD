@@ -7,7 +7,6 @@ pkgrel=1
 pkgdesc='Key remapping for aios (aiwm bar icon, Karabiner-like rules)'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/key'
-license=('MIT')
 depends=('base' 'aifont')
 optdepends=('aiwm: 入れかえたキーの渡し先と、バーのアイコン')
 makedepends=('git' 'rustup')

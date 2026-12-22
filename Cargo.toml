@@ -1,12 +1,12 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = ["kernel"]
 exclude = ["user", "boot", "build", "desktop", "kernel/vendor"]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-license = "MIT"
+publish = false
 
 [profile.dev]
 opt-level = 1
@@ -15,6 +15,5 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 
-# smoltcp は近所さがしを直した写し (kernel/vendor/smoltcp/AIOS.md)
 [patch.crates-io]
 smoltcp = { path = "kernel/vendor/smoltcp" }

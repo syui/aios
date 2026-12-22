@@ -6,7 +6,6 @@ pkgrel=1
 pkgdesc='aish plugins for code: exact edits, definitions, build errors, git and CI, waiting, HTTP'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base>=0.0.1.r1461' 'ripgrep' 'git' 'curl')
 # x86_64 の curl は curl-static (Arch の curl は glibc と共有ライブラリをつれてくる。doc/pkg.md の「x86_64」)
 [ "$CARCH" != x86_64 ] || depends=('base>=0.0.1.r1461' 'ripgrep' 'git' 'curl-static')

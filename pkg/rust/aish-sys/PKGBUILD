@@ -6,7 +6,6 @@ pkgrel=1
 pkgdesc='aish plugins to look at aios itself: processes, kernel messages, logs, traces, package versions'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base>=0.0.1.r1461')
 optdepends=('git: パッケージの版をくらべて、作りなおす (aish-pkg)'
             'curl: 配布元の新しい版を見る (aish-pkg。なければ fetch)')

@@ -1,47 +1,15 @@
-# aios のデスクトップ ([desktop] リポジトリのパッケージになる)。最小構成には入らない
 [package]
 name = "aios-desktop"
 version = "0.0.1"
 edition = "2024"
-license = "MIT"
-
-[[bin]]
-name = "aiwm"
-path = "src/bin/aiwm.rs"
-
-[[bin]]
-name = "aiterm"
-path = "src/bin/aiterm.rs"
-
-[[bin]]
-name = "aivol"
-path = "src/bin/aivol.rs"
-
-[[bin]]
-name = "aibt"
-path = "src/bin/aibt.rs"
-
-[[bin]]
-name = "aivideo"
-path = "src/bin/aivideo.rs"
-
-[[bin]]
-name = "aivoice"
-path = "src/bin/aivoice.rs"
-
-[[bin]]
-name = "ainotify"
-path = "src/bin/ainotify.rs"
+repository = "https://git.syui.ai/ai/os"
+publish = false
 
 [dependencies]
 libc = "0.2"
-# フォント (aifont) を点にする (使う字だけそのときに読む)。Rust だけのもの
 ab_glyph = "0.2"
-# 絵文字 (Noto Color Emoji の CBDT の絵と、GSUB の合字)。ab_glyph の中で使っているものと同じ
 owned_ttf_parser = "0.25"
-# aivoice の頼みと答え
 serde_json = "1"
-# ainotify のアバター (JPEG と PNG を読む)。Rust だけのもの
 zune-core = "0.5"
 zune-jpeg = "0.5"
 zune-png = "0.5"

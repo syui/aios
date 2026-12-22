@@ -9,7 +9,6 @@ pkgrel=1
 pkgdesc='Small stand-ins for the libraries that CEF (Chromium Embedded Framework) links but does not use without a window system'
 arch=('x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('glibc')
 source=('shim.c' 'names')
 sha256sums=('SKIP' 'SKIP')

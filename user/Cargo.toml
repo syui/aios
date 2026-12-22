@@ -2,120 +2,11 @@
 name = "aios-user"
 version = "0.0.1"
 edition = "2024"
-license = "MIT"
-
-[[bin]]
-name = "init"
-path = "src/bin/init.rs"
-
-[profile.release]
-panic = "abort"
-opt-level = "s"
-strip = true
-
-[[bin]]
-name = "sysctl"
-path = "src/bin/sysctl.rs"
-
-[[bin]]
-name = "aiosd"
-path = "src/bin/aiosd.rs"
-
-[[bin]]
-name = "aiwatch"
-path = "src/bin/aiwatch.rs"
-
-[[bin]]
-name = "timesyncd"
-path = "src/bin/timesyncd.rs"
-
-[[bin]]
-name = "which"
-path = "src/bin/which.rs"
-
-[[bin]]
-name = "hello"
-path = "src/bin/hello.rs"
-
-[[bin]]
-name = "aish"
-path = "src/bin/aish/main.rs"
-
-[[bin]]
-name = "aipkg"
-path = "src/bin/aipkg.rs"
-
-[[bin]]
-name = "fetch"
-path = "src/bin/fetch.rs"
-
-[[bin]]
-name = "systemctl"
-path = "src/bin/systemctl.rs"
-
-[[bin]]
-name = "journalctl"
-path = "src/bin/journalctl.rs"
-
-[[bin]]
-name = "login"
-path = "src/bin/login.rs"
-
-[[bin]]
-name = "passwd"
-path = "src/bin/passwd.rs"
-
-[[bin]]
-name = "su"
-path = "src/bin/su.rs"
-
-[[bin]]
-name = "mkswap"
-path = "src/bin/mkswap.rs"
-
-[[bin]]
-name = "swapon"
-path = "src/bin/swapon.rs"
-
-[[bin]]
-name = "free"
-path = "src/bin/free.rs"
-
-[[bin]]
-name = "resize"
-path = "src/bin/resize.rs"
-
-[[bin]]
-name = "aios"
-path = "src/bin/aios.rs"
-
-[[bin]]
-name = "ip"
-path = "src/bin/ip.rs"
-
-[[bin]]
-name = "networkd"
-path = "src/bin/networkd.rs"
-
-[[bin]]
-name = "modprobe"
-path = "src/bin/modprobe.rs"
-
-[[bin]]
-name = "chsh"
-path = "src/bin/chsh.rs"
-
-[[bin]]
-name = "useradd"
-path = "src/bin/useradd.rs"
-
-[[bin]]
-name = "aibox"
-path = "src/bin/aibox.rs"
+repository = "https://git.syui.ai/ai/os"
+publish = false
 
 [dependencies]
 libc = "0.2"
-# aish の [[ a =~ re ]]。Unicode の大きな表は入れない (\w \d \s だけ)
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 serde_json = "1"
 ruzstd = "0.9"
@@ -124,10 +15,12 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 sha2 = { version = "0.10", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
-# aibox panel の字 (desktop/src/lib/glyph.rs)
 ab_glyph = "0.2"
-# aibox panel の絵文字 (desktop/src/lib/emoji.rs: Noto Color Emoji の PNG)
 owned_ttf_parser = "0.25"
 zune-core = "0.5"
 zune-png = "0.5"
 
+[profile.release]
+opt-level = "s"
+panic = "abort"
+strip = true

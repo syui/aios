@@ -7,7 +7,6 @@ pkgrel=1
 pkgdesc='Bluetooth mice, keyboards and game controllers for aios (daemon, aiwm bar icon, command line)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base' 'aifont' 'firmware-rtl8761bu')
 optdepends=('aiwm: バーのアイコンと、押すと出る窓')
 makedepends=('rustup')

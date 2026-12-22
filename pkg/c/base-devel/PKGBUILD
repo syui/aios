@@ -11,7 +11,6 @@ pkgrel=12
 pkgdesc='Tools to build C on aios (zig as cc, c++, ld, ar, ranlib; make, patch)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('zig' 'musl' 'pkgconf' 'zstd' 'make' 'patch')
 # x86_64 では zstd は zstd-static (Arch の共有ライブラリの zstd と分ける。doc/pkg.md の「x86_64」)。nm strip objdump readelf は
 # Arch の binutils (libtool は、外に見せる記号を選ぶとき nm が要る。aarch64 には binutils のパッケージがない)

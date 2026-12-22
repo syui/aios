@@ -14,7 +14,6 @@ pkgrel=1
 pkgdesc='A small LLM inference engine (llama and photon GGUF, f32/f16, NEON, threads) with a llama-server compatible API and a golden check'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/lm'
-license=('MIT')
 makedepends=('git' 'rustup')
 source=("git+https://git.syui.ai/ai/lm")
 sha256sums=('SKIP')

@@ -6,7 +6,6 @@ pkgrel=1
 pkgdesc='Volume and sound output for aios (aiwm bar icon, command line)'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
-license=('MIT')
 depends=('base' 'aifont')
 optdepends=('aiwm: バーのアイコンと、押すと出る窓')
 makedepends=('rustup')
