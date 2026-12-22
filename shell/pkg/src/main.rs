@@ -570,6 +570,21 @@ fn daily() -> Value {
 }
 
 fn cli(args: &[String]) -> i32 {
+    // 知らないしるしなら動かさない (前は push --help がそのまま送りはじめた)
+    let known: &[&str] = match args[0].as_str() {
+        "check" => &["--all", "--refresh", "--json", "--answer"],
+        "edit" => &["--rebuild"],
+        "test" => &["--vm"],
+        "push" => &["--force"],
+        "info" => &["--all", "--json"],
+        "rebuild" => &["--unrecorded", "--force", "--fail-fast", "--push", "--vm", "--dry"],
+        "update" => &["--daily", "--fail-fast", "--push", "--vm", "--dry"],
+        _ => &[],
+    };
+    if let Some(x) = args[1..].iter().find(|a| a.starts_with('-') && !known.contains(&a.as_str())) {
+        eprintln!("aish-pkg {}: {}: no such option (options: {}). doc/pkg.md", args[0], x, if known.is_empty() { "none".into() } else { known.join(" ") });
+        return 2;
+    }
     let root = root(None, "");
     let rest: Vec<String> = args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect();
     let r = match args[0].as_str() {
