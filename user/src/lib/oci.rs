@@ -442,7 +442,7 @@ fn write_json(blobs: &str, v: &Value) -> io::Result<(String, u64)> {
 /// OCI layout のディレクトリを tar に (名前の順、時刻 t)
 fn archive(dir: &str, out: &str, t: u64) -> io::Result<()> {
     let mut b = tar::Builder::new(fs::File::create(out)?);
-    let mut paths = vec!["oci-layout".to_string(), "index.json".to_string(), "blobs".to_string(), "blobs/sha256".to_string()];
+    let mut paths = vec!["oci-layout".to_string(), "index.json".to_string(), "manifest.json".to_string(), "blobs".to_string(), "blobs/sha256".to_string()];
     let mut blobs: Vec<String> = fs::read_dir(format!("{}/blobs/sha256", dir))?.flatten().map(|e| format!("blobs/sha256/{}", e.file_name().to_string_lossy())).collect();
     blobs.sort();
     paths.extend(blobs);
@@ -466,6 +466,22 @@ fn archive(dir: &str, out: &str, t: u64) -> io::Result<()> {
         }
     }
     b.into_inner()?.flush()
+}
+
+/// docker での名前 (NAME:TAG)。タグに使えない文字 (版の + など) は _ に
+fn docker_name(name: &str, version: &str) -> String {
+    let tag: String = version.chars().map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '_' }).take(128).collect();
+    format!("{}:{}", name, tag)
+}
+
+/// docker save と同じ manifest.json。containerd の置き場でない docker load は index.json を見ずに、これだけを読む
+fn docker_manifest(tagged: &str, manifest: &Value) -> Value {
+    let blob = |d: &Value| format!("blobs/{}", d["digest"].as_str().unwrap_or("").replace(':', "/"));
+    json!([{
+        "Config": blob(&manifest["config"]),
+        "RepoTags": [tagged],
+        "Layers": manifest["layers"].as_array().into_iter().flatten().map(blob).collect::<Vec<_>>(),
+    }])
 }
 
 pub fn main(args: &[String]) {
@@ -837,6 +853,7 @@ pub fn main(args: &[String]) {
         manifest["annotations"]["org.opencontainers.image.description"] = json!(about);
     }
     let (md, ms) = write_json(&blobs, &manifest).unwrap_or_else(|e| die(e));
+    let tagged = docker_name(&name, &version);
     let index = json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.index.v1+json",
@@ -845,7 +862,7 @@ pub fn main(args: &[String]) {
             "digest": format!("sha256:{}", md),
             "size": ms,
             "platform": {"architecture": ocistore::ARCH, "os": "linux"},
-            "annotations": {"org.opencontainers.image.ref.name": version},
+            "annotations": {"org.opencontainers.image.ref.name": version, (ocistore::DOCKER_NAME): Ref::parse(&tagged).full()},
         }],
     });
     fs::write(format!("{}/index.json", layout), serde_json::to_vec(&index).unwrap()).unwrap_or_else(|e| die(e));
@@ -853,6 +870,7 @@ pub fn main(args: &[String]) {
 
     let out = out.unwrap_or_else(|| format!("{}.tar", name));
     if out.ends_with(".tar") {
+        fs::write(format!("{}/manifest.json", layout), serde_json::to_vec(&docker_manifest(&tagged, &manifest)).unwrap()).unwrap_or_else(|e| die(e));
         archive(&layout, &out, built).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
     } else {
         let _ = fs::remove_dir_all(&out);
@@ -1071,4 +1089,23 @@ fn rm(names: &[String]) {
         }
     }
     println!("freed {:.1} MB", freed as f64 / 1e6);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docker_names() {
+        assert_eq!(docker_name("at-chat", "latest"), "at-chat:latest");
+        assert_eq!(docker_name("aios-cc", "16.2.1+r23+gd56"), "aios-cc:16.2.1_r23_gd56");
+        assert_eq!(Ref::parse(&docker_name("at-chat", "latest")).full(), "docker.io/library/at-chat:latest");
+        assert_eq!(Ref::parse(&docker_name("ghcr.io/syui/aios", "1.2")).full(), "ghcr.io/syui/aios:1.2");
+    }
+
+    #[test]
+    fn docker_save_manifest() {
+        let m = json!({"config": {"digest": "sha256:aa"}, "layers": [{"digest": "sha256:bb"}, {"digest": "sha256:cc"}]});
+        assert_eq!(docker_manifest("x:1", &m), json!([{"Config": "blobs/sha256/aa", "RepoTags": ["x:1"], "Layers": ["blobs/sha256/bb", "blobs/sha256/cc"]}]));
+    }
 }

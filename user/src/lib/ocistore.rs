@@ -35,6 +35,9 @@ pub fn store() -> Layout {
     Layout { dir: place::cache("images") }
 }
 
+/// docker load (containerd の置き場) が index.json で見る名前。ref.name だけだとタグがそのまま名前になる
+pub const DOCKER_NAME: &str = "io.containerd.image.name";
+
 /// image の名前: registry、リポジトリ、タグ (か sha256:...)
 pub struct Ref {
     pub registry: String,
@@ -254,6 +257,7 @@ pub fn import_archive(path: &Path, st: &Layout) -> io::Result<Vec<(String, Value
         let mut d = desc.clone();
         if let Some(a) = d["annotations"].as_object_mut() {
             a.remove("org.opencontainers.image.ref.name");
+            a.remove(DOCKER_NAME);
         }
         st.tag(&name, d.clone())?;
         out.push((name, d));

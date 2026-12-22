@@ -85,14 +85,13 @@ jobs:
 
       - name: Test with docker
         run: |
-          # OCI のアーカイブを docker のふつうの形 (docker-archive) にして docker load
-          # (skopeo の docker-daemon: は古い API の版で話すので、新しい Docker にはことわられる)
-          # 名前は image の名前 (aios、aios-static ...) に :ci
+          # アーカイブをそのまま docker load。名前は image の名前 (aios、aios-static ...) に :ci も
+          docker info -f '{{.ServerVersion}} {{.Driver}} {{.DriverStatus}}'
           for f in out/*.ref; do
             n=$(basename "$f" .ref)
             read -r ref digest < "$f"
-            skopeo copy -q "oci-archive:out/$n.tar" "docker-archive:out/$n.docker.tar:${ref%%:*}:ci"
-            docker load -i "out/$n.docker.tar"
+            docker load -i "out/$n.tar"
+            docker tag "$ref" "${ref%%:*}:ci"
           done
           docker images 'aios*'
 
@@ -119,6 +118,28 @@ jobs:
 
           # aios (builder): base がまるごと入っていて、ap が入れたものを知っている (/var/lib/aipkg/local)。/bin/sh は aish
           docker run --rm aios:ci sh -c 'cat /etc/os-release | head -1; ap -Q | wc -l; ap -Qo /usr/bin/ap'
+
+      - name: Test docker load in both image stores
+        run: |
+          # containerd の置き場 (Docker 29 から) は index.json、前からの置き場は manifest.json を読む。どちらでも NAME:VER で呼べるか
+          read -r ref digest < out/static.ref
+          conf=/etc/docker/daemon.json
+          before=$(sudo cat "$conf" 2>/dev/null || echo '{}')
+          for on in true false; do
+            echo "$before" | jq ".features[\"containerd-snapshotter\"] = $on" | sudo tee "$conf" > /dev/null
+            sudo systemctl reset-failed docker
+            sudo systemctl restart docker
+            docker info -f '{{.Driver}} {{.DriverStatus}}' | tee store.log
+            [ "$(grep -c io.containerd.snapshotter store.log)" = "$([ $on = true ] && echo 1 || echo 0)" ]
+            docker rmi -f "$ref" 2>/dev/null || true
+            docker load -i out/static.tar | tee load.log
+            grep -qx "Loaded image: $ref" load.log
+            docker run --rm -v "$PWD/out/hello-static:/hello:ro" "$ref" /hello
+          done
+          echo "$before" | sudo tee "$conf" > /dev/null
+          sudo systemctl reset-failed docker
+          sudo systemctl restart docker
+          docker image inspect aios:ci -f '{{.Id}}'
 
       - name: Test docker/ (Dockerfile and compose.yml)
         run: |

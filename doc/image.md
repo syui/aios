@@ -155,8 +155,8 @@ sudo ap -Sy cargo base-devel openssl-static
 ap image -o chat.tar image.json && aibox -b $PWD/data:/data --image ./chat.tar
 ```
 
-docker (containerd の置き場) で `docker load -i chat.tar` すると名前が `latest` だけになり、`docker image tag latest:latest` では
-呼べない。`docker image tag sha256:MANIFEST at-chat:latest` と digest で名前をつける (digest は ap image のさいごの行)。
+`docker load -i chat.tar` で `at-chat:latest` になる (NAME:VER。index.json の io.containerd.image.name と、docker save と同じ
+manifest.json。containerd の置き場でも、前からの置き場でも)。
 
 ## aios の上で動かす (aibox --image)
 
