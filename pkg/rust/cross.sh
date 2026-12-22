@@ -44,6 +44,53 @@ cargo_update() {
   done
 }
 
+# crate_licenses [cargo tree の引数 (--features など)]: 中に入る crate の名前、版、license と、その文を $srcdir/crates.txt に
+# まとめる (MIT も Apache-2.0 も、配るバイナリに文をつけるのが決まり)。package() で /usr/share/licenses/$pkgname/ に入れる。
+# MIT かほかかを選べるものは MIT の文だけ。同じ文は 1 つに。ビルドのときだけのもの (proc-macro) は入れない。
+# 文を持たない crate は、一覧に license の名前と場所だけ書く。musl_build のあとで、Cargo.lock のあるところで呼ぶ
+crate_licenses() {
+  local home=${CARGO_HOME:-$HOME/.cargo} tmp=$srcdir/crates out=$srcdir/crates.txt p l name ver dir f files sum
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  cargo tree --locked --target "$TARGET" -e normal,no-proc-macro --prefix none --no-dedupe -f '{p}|{l}' "$@" > "$tmp/tree" || return 1
+  sed 's/ (\*)$//' "$tmp/tree" | grep -v ' (/' | LC_ALL=C sort -u > "$tmp/crates"
+  [ -s "$tmp/crates" ] || { echo "crate_licenses: no crates" >&2; return 1; }
+  {
+    echo "$pkgname contains these crates (https://crates.io/crates/NAME/VERSION). Their license texts follow."
+    echo
+  } > "$out"
+  while IFS='|' read -r p l; do
+    name=${p%% *} ver=${p#* v} ver=${ver%% *}
+    dir=
+    for f in "$home"/registry/src/*/"$name-$ver"; do [ -d "$f" ] && dir=$f; done
+    [ -n "$dir" ] || { echo "crate_licenses: no source of $name $ver" >&2; return 1; }
+    files=$(find "$dir" -maxdepth 1 -type f \( -iname 'license*' -o -iname 'licence*' -o -iname 'copying*' -o -iname 'copyright*' -o -iname 'notice*' -o -iname 'unlicense*' \) | LC_ALL=C sort)
+    case $l in
+      *AND*) ;;
+      *MIT*) f=$(printf '%s\n' "$files" | grep -i -E '/[^/]*mit[^/]*$|/(notice|copyright)[^/]*$' || true)
+        printf '%s\n' "$f" | grep -q -i -E '/[^/]*mit[^/]*$' && files=$f ;;
+    esac
+    if [ -z "$files" ]; then
+      echo "$name $ver: $l (no license file in the crate)" >> "$out"
+      continue
+    fi
+    echo "$name $ver: $l" >> "$out"
+    while read -r f; do
+      sum=$(tr -d '\r' < "$f" | cksum | tr ' ' -)
+      [ -f "$tmp/$sum.text" ] || tr -d '\r' < "$f" > "$tmp/$sum.text"
+      echo "$name $ver" >> "$tmp/$sum.who"
+    done <<< "$files"
+  done < "$tmp/crates"
+  for f in "$tmp"/*.text; do
+    {
+      printf '\n%s\n' "--------------------------------------------------------------------------------"
+      paste -s -d, "${f%.text}.who" | sed 's/,/, /g'
+      echo
+      cat "$f"
+    } >> "$out"
+  done
+}
+
 # 同じ semver の版の名前: 1.0.103 → 1、0.9.20 → 0.9
 semver_series() {
   case $1 in 0.*) echo "${1%.*}" ;; *) echo "${1%%.*}" ;; esac

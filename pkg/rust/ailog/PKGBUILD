@@ -1,11 +1,10 @@
 # aios (aarch64、x86_64) 用。bin/mkpkg.sh pkg/rust/ailog
 pkgname=ailog
 pkgver=0.0.1
-pkgrel=7
+pkgrel=8
 pkgdesc='ATProto blog CLI'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/log'
-license=('MIT')
 optdepends=('aiwm: バーのアイコン (ailog bar) と、押すと出る窓 (ailog panel)' 'aifont: バーのアイコンの字')
 makedepends=('git' 'rustup')
 source=("git+https://git.syui.ai/ai/log")
@@ -28,9 +27,11 @@ build() {
   # 0659 bool のキーのエラーの文が UTF-8 でない): 1.0.157 で直った
   cargo_update serde_json@1.0.157
   musl_build --bin ailog --features wayland
+  crate_licenses --features wayland
 }
 
 package() {
   cd log
   install -Dm755 target/$CARCH-unknown-linux-musl/release/ailog "$pkgdir/usr/bin/ailog"
+  install -Dm644 "$srcdir/crates.txt" "$pkgdir/usr/share/licenses/$pkgname/crates.txt"
 }

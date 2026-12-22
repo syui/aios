@@ -160,6 +160,12 @@ aish-pkg report DIR [PREV]
 pkg/c/zig.sh が zig に -ffile-prefix-map を渡して `/usr/src/...` に書きかえ、package() のあとで探して、あれば止まる。PKGBUILD で
 `CARGO_TARGET_*_RUSTFLAGS` を決めるときは、前のものに足す (aime)。configure の答えを覚えるもの (ffmpeg、curl-config) は、そこも直す
 
+## 中に入れた crate の license
+
+静的なバイナリには crate がみな入っているので、その license の文もいっしょに配る。pkg/rust/cross.sh の `crate_licenses` が、
+`cargo tree` (そのビルドと同じ `--features`) から名前と版と license と文を `crates.txt` にまとめ、package() で
+`/usr/share/licenses/NAME/crates.txt` に入れる。MIT かほかかを選べるものは MIT の文だけ、同じ文は 1 つに。いまは ailog と aigpt
+
 ## x86_64
 
 `CARCH=x86_64 bin/mkpkg.sh pkg/rust/base` で `repo/x86_64/KIND/` に作り、`CARCH=x86_64 bin/mkrepo.sh` で aios.db を作り、
