@@ -123,3 +123,23 @@ pub fn hash(pw: &str) -> String {
     let salt: String = raw.iter().map(|b| B64[(b & 0x3f) as usize] as char).collect();
     crypt(pw, &format!("$6${}$", salt)).unwrap()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// openssl passwd -6 の答えと同じか (はじめの 2 つは SHA-crypt の仕様にあるもの)
+    #[test]
+    fn same_as_openssl() {
+        for (pw, hash) in [
+            ("Hello world!", "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"),
+            ("Hello world!", "$6$rounds=10000$saltstringsaltst$OW1/O6BYHV6BcXZu8QVeXbDWra3Oeqh0sbHbbMCVNSnCM/UrjmM0Dp8vOuZeHBy/YTBmSK6H9qs/y3RnOaw5v."),
+            // 64 バイトより長い
+            ("あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ", "$6$aios$khT46Eayk6i9nTzOETcc2FMYFhfcU/Heu9iWC1JeV9kxsJzpGCIZIlZY/s/j1JavG.bwBsJWJW1VmQlQ531Yk/"),
+        ] {
+            assert_eq!(crypt(pw, hash).as_deref(), Some(hash));
+            assert!(verify(pw, hash));
+            assert!(!verify("hello world!", hash));
+        }
+    }
+}

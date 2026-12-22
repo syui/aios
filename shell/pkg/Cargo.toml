@@ -9,7 +9,7 @@ aikit-date.workspace = true
 aish-plugin.workspace = true
 serde_json.workspace = true
 regex = "1"
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 libc = "0.2"
 object = { version = "0.36", default-features = false, features = ["read_core", "elf"] }
 semver = "1"
