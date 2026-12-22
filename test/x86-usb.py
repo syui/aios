@@ -202,4 +202,5 @@ def main():
     return min(bad, 125)
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

@@ -125,6 +125,7 @@ mod usbfs;
 mod sysscsi;
 mod sysacpi;
 mod syscpufreq;
+mod hwmon;
 mod systty;
 mod sysmisc;
 mod hwrng;
@@ -147,6 +148,7 @@ use drivers::disk::{ahci, nvme, sd, virtio_blk};
 use drivers::gpu::{gpu, simpledrm, virtgpu};
 #[cfg(aios_nvidia)]
 use drivers::gpu::{nvdrm, nvidia};
+use drivers::hwmon::applesmc;
 use drivers::input::{playstation, usbhid};
 use drivers::net::{ax88772, r8169, virtio_net};
 use drivers::rng::{bcm2835_rng, virtio_rng};

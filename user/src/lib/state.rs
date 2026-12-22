@@ -6,6 +6,9 @@ use std::fs;
 /// 木の一番上の名前 (この順に出す)。health はほかの根から見たて (いちばん上: まずここを見る)
 pub const ROOTS: [&str; 12] = ["health", "host", "kernel", "mem", "disk", "proc", "service", "pkg", "net", "user", "boot", "log"];
 
+#[path = "heat.rs"]
+mod heat;
+
 fn read(path: &str) -> Option<String> {
     fs::read_to_string(path).ok()
 }
@@ -651,6 +654,12 @@ fn health() -> Value {
         } else {
             cs.push(check("hung", "ok", "nothing waiting on the disk".into(), ""));
         }
+    }
+
+    // 温度とファン (センサーのドライバのある機械だけ): 95 度からと、ファンが速いとき
+    if let Some(h) = heat::read() {
+        let hot = h.temps.first().is_some_and(|t| t.1 >= 95.0);
+        cs.push(check("heat", if hot || h.loud().is_some() { "warn" } else { "ok" }, h.text(), "aish: procs; grep . /sys/class/hwmon/hwmon*/*_input; grep fan_loud /var/log/aiwatch.service.log"));
     }
 
     // 起動: 試している新しいカーネル

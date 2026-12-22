@@ -19,6 +19,9 @@ pub mod gpu {
     pub mod simpledrm;
     pub mod virtgpu;
 }
+pub mod hwmon {
+    pub mod applesmc;
+}
 pub mod input {
     pub mod playstation;
     pub mod usbhid;

@@ -354,6 +354,14 @@ pub fn plat_dev(j: u8) -> Option<(&'static str, &'static str, usize)> {
     plats().nth(j as usize).map(|d| (d.name.as_str(), d.ids[0].as_str(), d.node))
 }
 
+/// _HID が hid の platform の装置の名前と、aml.rs の名前空間の番号 (applesmc.rs)
+pub fn by_hid(hid: &str) -> Option<(&'static str, usize)> {
+    if !present() {
+        return None;
+    }
+    plats().find(|d| d.ids[0] == hid).map(|d| (d.name.as_str(), d.node))
+}
+
 /// 名前が name の装置の modalias (platform の装置の modalias と uevent: Linux の acpi_device_modalias)。装置がない (_STA が
 /// present でも functioning でもない) なら空
 pub fn modalias_of(name: &str) -> Option<String> {

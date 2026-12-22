@@ -34,7 +34,7 @@ with open(os.path.join(root, "kernel.json"), encoding="utf-8") as f:
 
 sources = sorted(os.path.relpath(os.path.join(d, n), root) for d, _, ns in os.walk(os.path.join(root, "src")) for n in ns if n.endswith(".rs"))
 text = {s: open(os.path.join(root, s), encoding="utf-8").read() for s in sources}
-CLASSES = ("bus", "disk", "gpu", "input", "net", "rng", "sound", "usb")
+CLASSES = ("bus", "disk", "gpu", "hwmon", "input", "net", "rng", "sound", "usb")
 TESTED = ("real", "qemu")
 names, files, quirks = set(), {}, {}
 for e in entries:

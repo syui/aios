@@ -635,6 +635,19 @@ Linux の intel_pstate の active mode と同じ (pstate.rs。つまみは syscp
 - 重さ (Sandy Bridge、じか。0.8 GHz / 1.8 GHz): システムコール 1502 / 648 ns、ページフォルト 4118 / 1893 ns、パイプの往復 26.2 / 11.7 us
 - まだ: HWP (ファームウェアが入れていれば、さわらない)、Atom、AMD、iowait_boost、C1 より深い眠り
 
+## 温度とファン (hwmon)
+
+Linux と同じ `/sys/class/hwmon/hwmonN` (hwmon.rs) に、センサーのドライバが値を置く。いまは Intel の Mac の SMC (applesmc.rs。
+モジュール `applesmc`) だけ。`/etc/modules-load.d/*.conf` に `applesmc` と書けば、起動のときに起きる。
+
+- `fanN_input` (いまの回転数)、`fanN_min`、`fanN_max`、`fanN_output` (SMC がめざす回転数)、`fanN_label`、`tempN_input` (1000 分の 1 度)、
+  `tempN_label` (SMC のキーの名前。TC0D は CPU、TB0T は電池、Ts0P は手をおくところ)。つながっていないセンサーは -127 度
+- 読むだけ: ファンの速さは SMC が決める。書く命令は持たない
+- 1 つ読むのに 1 ms くらい。SMC の返事を待つあいだは、大きなロックを放して眠る
+- `aios health` の `heat` に出て、ファンが速くなると aiwatch が `fan_loud` を記録する (doc/debug.md)
+- 確かめ: `test/smc.py` (にせの SMC と、QEMU の `isa-applesmc`)
+- まだ: CPU の中の温度計 (Linux の coretemp)、NVIDIA の GPU、PC のマザーボードのセンサー、T2 のある Mac
+
 ## GPU (DRM と virtio-gpu の 3D)
 
 Linux と同じ DRM (/dev/dri/card0 と /dev/dri/renderD128、major 226) で、virtio-gpu の 2D と virgl の 3D、KMS、atomic、

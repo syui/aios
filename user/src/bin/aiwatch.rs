@@ -4,6 +4,7 @@
 //   lost_wakeup_futex  futex で長く眠っているのに、値がもう待つ値でない (変えた人が起こしそこねた)
 //   wake_storm         眠っては起きるのを 1 秒に何百回もくり返している (関係ないのに起こされている)
 //   bkl_busy           大きなロックがほとんどいつも使われている (システムコールがみな遅くなる)
+//   fan_loud           ファンが速く回っている (温度と、そのとき CPU を使っていたものも。ネットが切れていても、あとで読める)
 // 起こしが消えたものは、続けて 2 回見えたら (たまたまの瞬間をのぞく)。起こしすぎと混雑は、それが 2 回続けて
 // 見えたら (起動のときなど、しばらく本当に忙しいだけのものをのぞく)。見つけたら:
 //   /var/log/aiwatch.service.log (標準出力) に 1 行 1 つの JSON。直ったら "resolved" の行
@@ -16,6 +17,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[path = "../lib/heat.rs"]
+mod heat;
 
 const STATE: &str = "/run/aiwatch.json";
 const KEEP_DIR: &str = "/var/lib/aiwatch";
@@ -47,6 +51,7 @@ struct Sample {
     threads: BTreeMap<u64, Value>,
     /// 大きなロックを持っていた合計 (秒) と数えはじめからの秒
     bkl: Option<(f64, f64, Value)>,
+    heat: Option<heat::Heat>,
 }
 
 fn sample() -> Sample {
@@ -55,7 +60,7 @@ fn sample() -> Sample {
         let span = b["span_s"].as_f64()?;
         Some((b["hold_pct"].as_f64()? * span / 100.0, span, b["top"].clone()))
     });
-    Sample { threads, bkl }
+    Sample { threads, bkl, heat: heat::read() }
 }
 
 /// fd 番号 → その様子 (/proc/ai/fd/PID)
@@ -143,7 +148,29 @@ fn check(prev: &Sample, cur: &Sample, dt: f64) -> Vec<Finding> {
             });
         }
     }
+    if let Some(h) = &cur.heat
+        && let Some(f) = h.loud()
+    {
+        let busy = busy(prev, cur, dt);
+        let temps: Vec<Value> = h.temps.iter().take(6).map(|(n, c)| json!([n, c])).collect();
+        out.push(Finding {
+            key: format!("fan_loud:{}", f.label),
+            v: json!({ "kind": "fan_loud", "fan": f.label, "rpm": f.rpm, "min": f.min, "max": f.max, "temps": temps, "cpu": busy, "msg": format!("ファン {} が速い ({})。CPU を使っているもの: {}", f.label, h.text(), names(&busy)) }),
+        });
+    }
     out
+}
+
+/// 2 回のあいだに CPU を使っていたスレッド (名前, tid, 1 CPU = 100 の割合) を多い順に 5 つまで
+fn busy(prev: &Sample, cur: &Sample, dt: f64) -> Vec<Value> {
+    let time = |t: &Value| t["utime_s"].as_f64().unwrap_or(0.0);
+    let mut v: Vec<(f64, &Value)> = cur.threads.iter().map(|(tid, t)| ((time(t) - prev.threads.get(tid).map_or(0.0, time)) / dt.max(0.1) * 100.0, t)).filter(|b| b.0 >= 1.0).collect();
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    v.iter().take(5).map(|(pct, t)| json!({ "name": t["name"], "tid": t["tid"], "pct": pct.round() })).collect()
+}
+
+fn names(busy: &[Value]) -> String {
+    if busy.is_empty() { "なし".into() } else { busy.iter().map(|b| format!("{} {}%", s(b, "name"), b["pct"])).collect::<Vec<_>>().join(", ") }
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -218,7 +245,7 @@ fn main() {
                 a.1 = f.v;
                 continue;
             }
-            let slow = matches!(f.v["kind"].as_str(), Some("wake_storm" | "bkl_busy"));
+            let slow = matches!(f.v["kind"].as_str(), Some("wake_storm" | "bkl_busy" | "fan_loud"));
             if slow && !seen_before.contains(&f.key) {
                 pending.insert(f.key);
                 continue;

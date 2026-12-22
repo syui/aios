@@ -291,6 +291,8 @@ enum Node {
     AcpiNs(crate::sysacpi::A),
     /// tty (/sys/class/tty、/sys/devices/virtual/tty、UART の serial-base、/sys/bus/amba: systty.rs が中を決める)
     Tty(crate::systty::T),
+    /// 温度とファン (hwmon.rs)
+    Hwmon(crate::hwmon::T),
     /// misc の装置 (/sys/class/misc、/sys/devices/virtual/misc、/sys/dev/char の 10:N: sysmisc.rs が中を決める)
     Misc(crate::sysmisc::T),
     /// CPU の周波数 (/sys/devices/system/cpu の cpufreq と intel_pstate: syscpufreq.rs が中を決める)
@@ -505,8 +507,9 @@ const VIRTIO_DRIVERS: [(&str, bool); 6] =
 /// ドライバのディレクトリのファイル (Linux の driver_attrs の bind、unbind と uevent: 書くだけ 0200)
 const DRV_FILES: [&str; 3] = ["bind", "uevent", "unbind"];
 /// /sys/bus/platform/drivers のドライバ (aios が /sys に置く platform の装置のもの: DTB の PCI のホストブリッジ、
-/// virtio-mmio、ACPI の UART (ARMH0011)、GED (ACPI0013) と電源ボタン (PNP0C0C): ged.rs。ファームウェアの画面: simpledrm.rs)
-const PLAT_DRIVERS: [&str; 6] = ["pci-host-generic", "virtio-mmio", "sbsa-uart", "acpi-ged", "acpi-button", "simple-framebuffer"];
+/// virtio-mmio、ACPI の UART (ARMH0011)、GED (ACPI0013) と電源ボタン (PNP0C0C): ged.rs。ファームウェアの画面: simpledrm.rs。Mac の
+/// SMC (APP0001): applesmc.rs)
+const PLAT_DRIVERS: [&str; 7] = ["pci-host-generic", "virtio-mmio", "sbsa-uart", "acpi-ged", "acpi-button", "simple-framebuffer", "applesmc"];
 /// platform の装置の番号のうち、PCI のホストブリッジと、ファームウェアの画面 (simple-framebuffer.0。PCI の GPU の画面なら、Linux の
 /// sysfb_init と同じく、platform でなくその装置の下) と、ACPI の装置 (sysacpi::plat_dev の番号 + PLAT_ACPI。virtio の
 /// 装置のあるものは virtio の番号のほう)。ほかは virtio の番号
@@ -549,7 +552,7 @@ fn plat_dev(k: u8) -> Option<(String, Option<usize>)> {
         if crate::virtio::devices().iter().any(|d| matches!(d.at, crate::virtio::At::Mmio(pa) if vplat_name(pa) == name)) {
             return None;
         }
-        let drv = if hid == "ARMH0011" { Some("sbsa-uart") } else { crate::ged::driver(node) };
+        let drv = if hid == "ARMH0011" { Some("sbsa-uart") } else { crate::hwmon::driver(name).or_else(|| crate::ged::driver(node)) };
         return Some((name.into(), drv.and_then(|d| PLAT_DRIVERS.iter().position(|p| *p == d))));
     }
     match vdev(k).ok()?.at {
@@ -1261,6 +1264,7 @@ impl SysInode {
             Node::Scsi(n) => crate::sysscsi::ino(n),
             Node::AcpiNs(a) => crate::sysacpi::ino(a),
             Node::Tty(t) => crate::systty::ino(t),
+            Node::Hwmon(t) => crate::hwmon::ino(t),
             Node::Misc(m) => crate::sysmisc::ino(m),
             Node::Freq(t) => crate::syscpufreq::ino(t),
             Node::QueueFile(i) => 0x200 + i as u64,
@@ -1371,6 +1375,7 @@ impl SysInode {
             || matches!(self.node, Node::Scsi(n) if crate::sysscsi::is_dir(n))
             || matches!(self.node, Node::AcpiNs(a) if crate::sysacpi::is_dir(a))
             || matches!(self.node, Node::Tty(t) if crate::systty::is_dir(t))
+            || matches!(self.node, Node::Hwmon(t) if crate::hwmon::is_dir(t))
             || matches!(self.node, Node::Misc(m) if crate::sysmisc::is_dir(m))
             || matches!(self.node, Node::Freq(t) if crate::syscpufreq::is_dir(t))
     }
@@ -1451,6 +1456,11 @@ impl SysInode {
                 crate::systty::Up::DevChar => Node::DevChar,
                 crate::systty::Up::Platform => Node::Platform,
                 crate::systty::Up::Plat => uart_plat().map_or(Node::Platform, Node::VPlat),
+            },
+            Node::Hwmon(t) => match crate::hwmon::parent(t) {
+                crate::hwmon::Up::T(p) => Node::Hwmon(p),
+                crate::hwmon::Up::Class => Node::Class,
+                crate::hwmon::Up::Plat(name) => plat_devs().find(|&k| plat_dev(k).is_some_and(|d| d.0 == name)).map_or(Node::Platform, Node::VPlat),
             },
             Node::Freq(t) => match crate::syscpufreq::parent(t) {
                 crate::syscpufreq::Up::T(p) => Node::Freq(p),
@@ -1581,6 +1591,9 @@ impl SysInode {
         }
         if let Node::Tty(t) = self.node {
             return crate::systty::link(t);
+        }
+        if let Node::Hwmon(t) = self.node {
+            return crate::hwmon::link(t);
         }
         if let Node::Misc(m) = self.node {
             return crate::sysmisc::link(m);
@@ -2043,6 +2056,9 @@ impl Inode for SysInode {
         } else if let Node::Tty(t) = self.node {
             v = crate::systty::read(t)?;
             &v[..]
+        } else if let Node::Hwmon(t) = self.node {
+            v = crate::hwmon::read(t)?;
+            &v[..]
         } else if let Node::Misc(m) = self.node {
             v = crate::sysmisc::read(m)?;
             &v[..]
@@ -2263,6 +2279,7 @@ impl Inode for SysInode {
             Node::Bus if name == "scsi" && crate::sysscsi::present() => Node::Scsi(crate::sysscsi::S::Bus),
             Node::Scsi(n) => Node::Scsi(crate::sysscsi::lookup(n, name)?),
             Node::Tty(t) => Node::Tty(crate::systty::lookup(t, name)?),
+            Node::Hwmon(t) => Node::Hwmon(crate::hwmon::lookup(t, name)?),
             Node::Misc(m) => Node::Misc(crate::sysmisc::lookup(m, name)?),
             Node::Freq(t) => Node::Freq(crate::syscpufreq::lookup(t, name)?),
             Node::Cpu if let Some(c) = crate::syscpufreq::under_cpu().into_iter().find(|c| c.0 == name) => Node::Freq(c.1),
@@ -2385,6 +2402,7 @@ impl Inode for SysInode {
             Node::Platform if let Some(c) = crate::systty::platform().into_iter().find(|c| c.0 == name) => Node::Tty(c.1),
             Node::Platform => Node::VPlat(plat_devs().find(|&k| k != PLAT_HOST && (k != PLAT_FB || fb_pci().is_none()) && plat_dev(k).is_some_and(|d| d.0 == name)).ok_or(-ENOENT)?),
             Node::VPlat(k) if let Some(c) = plat_dev(k).and_then(|d| crate::systty::under_plat(&d.0)).filter(|c| c.0 == name) => Node::Tty(c.1),
+            Node::VPlat(k) if let Some(c) = plat_dev(k).and_then(|d| crate::hwmon::under_plat(&d.0)).filter(|c| c.0 == name) => Node::Hwmon(c.1),
             Node::VPlat(k) => match name {
                 "driver" if plat_dev(k).is_some_and(|d| d.1.is_some()) => Node::PlatDriver(k),
                 "firmware_node" if plat_dev(k).is_some_and(|d| crate::sysacpi::plat_fw(&d.0)) => Node::AcpiNs(crate::sysacpi::A::FwPlat(k)),
@@ -2560,6 +2578,7 @@ impl Inode for SysInode {
             Node::Virtual if name == "misc" => Node::Misc(crate::sysmisc::T::Virt),
             Node::Class if name == "bdi" => Node::ClassBdi,
             Node::Class if name == "tty" => Node::Tty(crate::systty::T::Class),
+            Node::Class if let Some(c) = crate::hwmon::class().filter(|c| c.0 == name) => Node::Hwmon(c.1),
             Node::Class if name == "misc" => Node::Misc(crate::sysmisc::T::Class),
             Node::VirtualBdi => Node::Bdi(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
             Node::ClassBdi => Node::ClassBdiLink(bdis().into_iter().find(|b| b.0 == name).ok_or(-ENOENT)?.1),
@@ -2856,6 +2875,9 @@ impl Inode for SysInode {
                 add("net".into(), Node::ClassNet);
                 add("bdi".into(), Node::ClassBdi);
                 add("tty".into(), Node::Tty(crate::systty::T::Class));
+                if let Some((name, t)) = crate::hwmon::class() {
+                    add(name, Node::Hwmon(t));
+                }
                 add("misc".into(), Node::Misc(crate::sysmisc::T::Class));
                 if inps().next().is_some() {
                     add("input".into(), Node::ClassInput);
@@ -2926,6 +2948,11 @@ impl Inode for SysInode {
             Node::Tty(t) => {
                 for (name, c) in crate::systty::children(t) {
                     add(name, Node::Tty(c));
+                }
+            }
+            Node::Hwmon(t) => {
+                for (name, c) in crate::hwmon::children(t) {
+                    add(name, Node::Hwmon(c));
                 }
             }
             Node::Freq(t) => {
@@ -3170,6 +3197,9 @@ impl Inode for SysInode {
                 let (name, drv) = plat_dev(k).ok_or(-ENOENT)?;
                 if let Some((n, t)) = crate::systty::under_plat(&name) {
                     add(n, Node::Tty(t));
+                }
+                if let Some((n, t)) = crate::hwmon::under_plat(&name) {
+                    add(n, Node::Hwmon(t));
                 }
                 if drv.is_some() {
                     add("driver".into(), Node::PlatDriver(k));
