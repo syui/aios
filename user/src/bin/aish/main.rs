@@ -1,6 +1,6 @@
 // aish: aios のシェル (POSIX sh のだいたい + 対話の機能)。aish -c CMD、aish FILE ARGS...、対話も
 //   /bin/sh は aish へのリンク (bash と同じやり方)。sh として呼ばれたら POSIX の sh として
-//   設定は $ENV だけ読み、aish として呼ばれたら /etc/aishrc と ~/.aishrc を読む
+//   設定は $ENV だけ読み、aish として呼ばれたら /etc/aishrc と ~/.config/ai.syui.os/sh/config を読む
 //   パイプ |、つけかえ < > >> <> >| N>&M N<&- <<EOF <<-EOF、並べる ; && || &、! パイプライン
 //   if / while / until / for / case / { } / ( )、関数 NAME() { ... } (local, return)
 //   展開: ~ $NAME ${NAME} ${NAME:-x} ${NAME:=x} ${NAME:+x} ${NAME:?x} ${#NAME} ${NAME#p} ${NAME##p} ${NAME%p} ${NAME%%p}
@@ -16,7 +16,7 @@
 //   zmodload zstyle autoload compinit compdef と bindkey -M はなにもしない (.zshrc をそのまま読めるように)、$OSTYPE
 //   対話するときはジョブ制御: パイプラインごとにプロセスグループを作り、Ctrl-Z で止めて fg / bg で戻す
 //   対話するときは行の編集と履歴 (edit.rs)、alias
-//   読むファイル: ログインのとき /etc/profile, ~/.profile。対話するとき aish は /etc/aishrc, ~/.aishrc、
+//   読むファイル: ログインのとき /etc/profile, ~/.profile。対話するとき aish は /etc/aishrc, ~/.config/ai.syui.os/sh/config、
 //   sh は $ENV
 
 // std のものは、書けないと panic する (release では abort)。閉じた端末のうしろに残ったものが、エラーを 1 つ出しただけで
@@ -3082,7 +3082,7 @@ fn main() {
     }
     let home = sh.get_var("HOME").unwrap_or_default();
     // 対話するシェルは設定も読む: alias や PS1 など
-    //   aish: /etc/aishrc と ~/.aishrc (zsh の /etc/zsh/zshrc と ~/.zshrc のように)
+    //   aish: /etc/aishrc と ~/.config/ai.syui.os/sh/config (zsh の /etc/zsh/zshrc と ~/.zshrc のように)
     //   sh:   $ENV だけ (POSIX)
     if unsafe { libc::isatty(0) } == 1 {
         // 履歴のファイル (プラグインにも教えるので、設定を読む前に決める。設定で HISTFILE を変えたら、あとで読みなおす)
@@ -3091,7 +3091,7 @@ fn main() {
         let rcs = if shell_name() == "sh" {
             sh.get_var("ENV").and_then(|e| sh.expand_one(&e).ok()).into_iter().collect()
         } else {
-            vec!["/etc/aishrc".to_string(), format!("{}/.aishrc", home)]
+            vec!["/etc/aishrc".to_string(), user_rc()]
         };
         for rc in rcs {
             if std::path::Path::new(&rc).is_file() {
@@ -3100,6 +3100,11 @@ fn main() {
         }
     }
     sh.interactive();
+}
+
+/// 自分の設定: ~/.config/ai.syui.os/sh/config
+fn user_rc() -> String {
+    place::config("sh").join("config").to_string_lossy().into_owned()
 }
 
 extern "C" fn on_sigint(_: libc::c_int) {}

@@ -479,7 +479,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (`aivol output`、`aivol set 60`)。選ばなければ、何かささっているジャック、音の出るモニタ (ELD のあるもの) の順に選ぶ。
   出口は `~/.config/alsa/asoundrc` に書くので、つぎに鳴りはじめる音から (鳴っているものは動かない)
 - HDMI には音量の部品がないので、aivol は alsa-lib の softvol と同じ control (`PCM Playback Volume`) を作り、softvol が音にかける。
-  ジャックのほうは `Master Playback Volume` (起こしたとき 0 dB より 20 dB 小さい)。音量は `~/.config/ai.syui.os/vol/state` におぼえて、
+  ジャックのほうは `Master Playback Volume` (起こしたとき 0 dB より 20 dB 小さい)。音量は `~/.config/ai.syui.os/vol/config` におぼえて、
   aiwm が起きたときにもどす
 - GPU の音の割り込みも MSI で (Linux は NVIDIA の音には使わず INTx。本物の GPU の音は MSI で鳴るので、そのまま)
 - NVIDIA の HDMI / DP: 鳴らす前に、どの出口にも自分の変換器を選びなおす。使っていない出口が同じ変換器を選んだままだと、

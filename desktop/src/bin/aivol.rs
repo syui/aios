@@ -7,7 +7,7 @@
 //   aivol bar / aivol panel     aiwm が動かす (/etc/aiwm/config の item aivol)
 // 音量は ALSA の control: カードに Master Playback Volume があればそれ、なければ (virtio-sound など) alsa-lib の softvol と同じ
 //   PCM Playback Volume を作る。出口は ~/.config/alsa/asoundrc に書く (つぎに音を出しはじめたものから)。
-//   覚えておくもの (音量、消音、出口) は ~/.config/ai.syui.os/vol/state に。aivol bar がはじめに戻す
+//   覚えておくもの (音量、消音、出口) は ~/.config/ai.syui.os/vol/config に。aivol bar がはじめに戻す
 #[path = "../lib/ctl.rs"]
 mod ctl;
 #[path = "../lib/emoji.rs"]
@@ -132,7 +132,7 @@ struct State(BTreeMap<String, String>);
 
 impl State {
     fn path() -> PathBuf {
-        place::config("vol").join("state")
+        place::config("vol").join("config")
     }
 
     fn load() -> State {

@@ -6,7 +6,7 @@
     },
     "aigpt": {
       "command": "aibox",
-      "args": ["-W", "~/.cache", "-W", "~/.config/ai.syui.log", "--", "aigpt", "server"]
+      "args": ["-W", "~/.config/ai.syui.log", "-W", "~/.config/ai.syui.gpt", "--", "aigpt", "server"]
     }
   }
 }

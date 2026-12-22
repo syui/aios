@@ -23,7 +23,7 @@
 // 層: はじめは aios の土台 (/etc/passwd と group: root、nobody、nonroot 65532、/etc/os-release、/tmp、/home/nonroot、/root、
 // /lib → usr/lib)、あとはパッケージごとに 1 層 (依存が先。同じパッケージの同じファイルなら、ほかの image と同じ層)。
 // 入れたファイルのパッケージの usr/share/licenses も入れる。どのパッケージのどの版かは、層と image の annotation
-// (ai.syui.aios.package、ai.syui.aios.packages) に書く (image から、どのパッケージのどの版かがわかる)。
+// (ai.syui.os.pkg) に書く (image から、どのパッケージのどの版かがわかる)。
 // 時刻はパッケージのもの (土台は 0、image はパッケージのいちばん新しい BUILDDATE。SOURCE_DATE_EPOCH があればそれ)、
 // 持ち主は 0 (nonroot の家だけ 65532)、
 // 名前の順、gzip に時刻を入れない: 同じパッケージからはいつも同じ digest。
@@ -792,7 +792,7 @@ pub fn main(args: &[String]) {
         let (digest, size, diff) = write_layer(&blobs, l, &root, &owners).unwrap_or_else(|e| die(format!("image: layer {}: {}", what, e)));
         let mut desc = json!({"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": format!("sha256:{}", digest), "size": size});
         if k > 0 && k != add_layer {
-            desc["annotations"] = json!({"ai.syui.aios.package": what});
+            desc["annotations"] = json!({"ai.syui.os.pkg": what});
             names.push(what.replace(' ', "="));
         }
         println!("layer: {} ({} files, {} KiB)", what, l.iter().filter(|(_, m, _)| matches!(m.kind, Kind::File)).count(), size / 1024);
@@ -846,7 +846,7 @@ pub fn main(args: &[String]) {
             "org.opencontainers.image.version": version,
             "org.opencontainers.image.created": created,
             "org.opencontainers.image.source": source,
-            "ai.syui.aios.packages": names.join(" "),
+            "ai.syui.os.pkg": names.join(" "),
         },
     });
     if !about.is_empty() {

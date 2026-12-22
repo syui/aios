@@ -137,14 +137,13 @@ aios confirm                            # いまのファイアウォールで�
 
 | 役目 | 場所 | ai/os のもの |
 |---|---|---|
-| 設定 | `~/.config/ai.syui.os` (`$XDG_CONFIG_HOME`) | `wm/config` (aiwm)、`video/config` `video/live` (aivideo)、`vol/state` (aivol)、`voice/config` `voice/elevenlabs` (aivoice)、`notify/config` (ainotify)、`mcp.json` `no-mcp` (aios mcp) |
+| 設定 | `~/.config/ai.syui.os` (`$XDG_CONFIG_HOME`) | `wm/config` (aiwm)、`video/config` `video/live` (aivideo)、`vol/config` (aivol)、`sh/config` (aish)、`voice/config` `voice/elevenlabs` (aivoice)、`notify/config` (ainotify)、`mcp.json` `no-mcp` (aios mcp) |
 | 消えると困るもの | `~/.local/share/ai.syui.os` (`$XDG_DATA_HOME`) | `box/NAME` (aibox の部屋) |
 | 作りなおせるもの | `~/.cache/ai.syui.os` (`$XDG_CACHE_HOME`) | `sh` (aish とプラグイン)、`pkg` (パッケージ)、`images` `rootfs` (container image)、`build` (aios build pkg)、`mcpfs.log` |
 
-- 決まったけれど、まだ直していないもの: `vol/state` は `vol/config` に、`~/.aishrc` は `sh/config` に
 - 自分のリポジトリがあるものは、その名前だけ: aiclip は `ai.syui.clip`、aime は `ai.syui.me`、aikey は `ai.syui.key`、ailog は
-  `ai.syui.log`、aigpt は `ai.syui.gpt`、aishell は `ai.syui.shell`、airse は `ai.syui.rse` (aigpt と aishell は、まだ
-  `ai.syui.log/config.json` を読む)。キャッシュは、大きくて作りなおせるもののほかは、その中の `cache/`
+  `ai.syui.log`、aigpt は `ai.syui.gpt`、aishell は `ai.syui.shell`、airse は `ai.syui.rse`。だれか (did、handle) と `at/` は
+  ailog の所だけにあって、aigpt と aishell はそこから読む。キャッシュは、大きくて作りなおせるもののほかは、その中の `cache/`
 - コマンドとパッケージ、`/etc` の既定の設定 (`/etc/aiwm/config`) は `aiNAME` のまま
 - 場所を決めるコードは user/src/lib/place.rs だけ。新しいプログラムもこれを使い、`~/.config/...` と自分で書かない
 - ほかのプログラムが決めているもの (`~/.config/alsa/asoundrc`) と、シェルの `~/.aish_history` は、そのまま

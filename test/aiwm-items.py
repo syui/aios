@@ -190,7 +190,7 @@ def steps(q):
 
     sh("amixer -q -c0 cset name='PCM Playback Volume' 255")
     time.sleep(1.6)
-    v = sh('aivol; cat ~/.config/ai.syui.os/vol/state')
+    v = sh('aivol; cat ~/.config/ai.syui.os/vol/config')
     check('another program changes it: aivol remembers', '100%' in v and re.search(r'volume\.\S+ 100', v), v)
 
     o = sh('aivol output')

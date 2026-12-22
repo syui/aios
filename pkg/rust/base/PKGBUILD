@@ -48,7 +48,7 @@ build() {
   cd "$startdir/../../../user"
   musl_build
   # aish の基本のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
-  # (aish-powerline は ~/.aishrc で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
+  # (aish-powerline は ~/.config/ai.syui.os/sh/config で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
   cd ../shell
   musl_build -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-powerline
 }
@@ -116,7 +116,7 @@ package() {
   # OS の名前 (OS を知りたいプログラムは /etc/os-release を読む。ID=aios)
   install -Dm644 "$startdir/os-release" "$pkgdir/usr/lib/os-release"
   ln -s ../usr/lib/os-release "$pkgdir/etc/os-release"
-  # ~/.aishrc の見本 (使うときに cp する)
+  # 自分の設定の見本 (使うときに cp する)
   install -Dm644 "$startdir/aishrc.example" "$pkgdir/usr/share/aish/aishrc.example"
   chmod 600 "$pkgdir/etc/shadow"
   chmod 440 "$pkgdir/etc/sudoers"

@@ -33,7 +33,7 @@ def sh(cmd, secs=30):
 
 
 def history():
-    return sh("while read -r l; do echo \"$l\" | base64 -d; echo; done < ~/.cache/ai.syui.clip/history").splitlines()
+    return sh("while read -r l; do echo \"$l\" | base64 -d; echo; done < ~/.config/ai.syui.clip/history").splitlines()
 
 
 def steps(q):
@@ -79,7 +79,7 @@ def steps(q):
     q.tap('alt', 'h')
     key('c', 'a')
     check('aiclip keeps both', history() == ['s のコピー', 'a のコピー'], history())
-    check('  in a file only for this user', sh('stat -c %a ~/.cache/ai.syui.clip ~/.cache/ai.syui.clip/history').split() == ['700', '600'], sh('ls -la ~/.cache/ai.syui.clip'))
+    check('  in a file only for this user', sh('stat -c %a ~/.config/ai.syui.clip ~/.config/ai.syui.clip/history').split() == ['700', '600'], sh('ls -la ~/.config/ai.syui.clip'))
     key('x', 'a')
     check('a password is not kept', history() == ['s のコピー', 'a のコピー'], history())
     q.tap('alt', 'l')
@@ -100,7 +100,7 @@ def steps(q):
     check('  and can be pasted', 'paste "s のコピー"' in key('v', 'd'), log('d')[-3:])
     check('aiclip copy', sh('printf "1 行目\\n2 行目" | aiclip copy; aiclip paste') == '1 行目\n2 行目', sh('aiclip paste'))
     check('  in the window too', 'paste "1 行目\\n2 行目"' in key('v', 'd'), log('d')[-3:])
-    check('a big one goes through, but is not kept', sh('head -c 3000000 /dev/zero | tr "\\0" x | aiclip copy; aiclip paste | wc -c; wc -l < ~/.cache/ai.syui.clip/history').split() == ['3000000', '3'], sh('wc ~/.cache/ai.syui.clip/history'))
+    check('a big one goes through, but is not kept', sh('head -c 3000000 /dev/zero | tr "\\0" x | aiclip copy; aiclip paste | wc -c; wc -l < ~/.config/ai.syui.clip/history').split() == ['3000000', '3'], sh('wc ~/.config/ai.syui.clip/history'))
 
     # 履歴の窓: 520x432、右の端から 6 の内側か、アイコンの下
     sh('for i in $(seq 1 30); do echo "line $i of many" | aiclip copy; done; printf "git push origin main" | aiclip copy; printf "日本語の とても長い行 %s" "$(seq -s " " 1 200)" | aiclip copy')
@@ -150,7 +150,7 @@ def steps(q):
     check('Esc closes it and changes nothing', sh('aiclip paste; pidof aiclip | wc -w').split('\n') == ['line 28 of many', '1'], sh('aiclip paste; pidof aiclip'))
 
     # ごみ箱: 窓の中の (496, 22)
-    count = lambda: sh('wc -l < ~/.cache/ai.syui.clip/history')
+    count = lambda: sh('wc -l < ~/.config/ai.syui.clip/history')
     procs = lambda: sh('pidof aiclip | wc -w')
     n = count()
     q.tap('alt', 'shift', 'v')
@@ -174,7 +174,7 @@ def steps(q):
     check('  a double click does not clear', (count(), procs()) == (n, '2'), (count(), procs()))
     q.click()
     time.sleep(0.5)
-    t = sh('stat -c "%s %a" ~/.cache/ai.syui.clip/history')
+    t = sh('stat -c "%s %a" ~/.config/ai.syui.clip/history')
     check('  the second click clears, and the window stays', (t, procs()) == ('0 600', '2'), (t, procs()))
     check('  the clipboard is left alone', sh('aiclip paste') == 'line 28 of many', sh('aiclip paste'))
     for _ in range(2):

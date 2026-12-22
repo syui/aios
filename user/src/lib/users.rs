@@ -124,7 +124,7 @@ pub fn read_password(prompt: &str) -> Option<String> {
     (n > 0).then(|| line.trim_end_matches(['\n', '\r']).to_string())
 }
 
-/// ホームがなければ作り、/etc/skel のファイル (.aishrc など) を写す (pam_mkhomedir と同じ)
+/// ホームがなければ作り、/etc/skel のファイル (.profile など) を写す (pam_mkhomedir と同じ)
 pub fn make_home(u: &User) {
     if u.home.is_empty() || u.home == "/" || fs::metadata(&u.home).is_ok() {
         return;

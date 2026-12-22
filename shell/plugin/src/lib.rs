@@ -1,6 +1,6 @@
 //! aish-plugin: aish のプラグインを書くための SDK
 //!
-//! プラグインは aish とは別のプログラム。aish は `plugin NAME` (~/.aishrc) でプラグインを起こし、
+//! プラグインは aish とは別のプログラム。aish は `plugin NAME` (~/.config/ai.syui.os/sh/config) でプラグインを起こし、
 //! 標準入力と標準出力をパイプでつなぎっぱなしにして、1 行 1 つの JSON で話す (doc/aish.md に全部)。
 //!
 //! ```no_run
@@ -124,7 +124,7 @@ pub struct Spec {
     /// "prompt" "suggest" "complete" "key" "preexec" "precmd" "chpwd" "not_found"
     pub hooks: &'static [&'static str],
     /// 既定のキー: (キー, 機能の名前)。キーは "C-r"、"M-f"、"C-p C-p" (2 つ続けて) のように書く。
-    /// ~/.aishrc の bindkey で変えられる
+    /// ~/.config/ai.syui.os/sh/config の bindkey で変えられる
     pub keys: &'static [(&'static str, &'static str)],
     /// 端末なしで呼べる機能。呼ばれると ev が "tool" で、v["name"] と v["args"] がくる
     pub tools: &'static [Tool],

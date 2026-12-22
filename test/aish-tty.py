@@ -9,8 +9,9 @@ import fcntl, os, pty, re, select, shutil, struct, sys, tempfile, termios, time
 aish, plugins = sys.argv[1], sys.argv[2]
 work = tempfile.mkdtemp()
 home = work + '/home'
-os.makedirs(home)
-open(home + '/.aishrc', 'w').write('plugin aish-complete\nplugin aish-suggest\nplugin aish-highlight\nplugin aish-time\nPS1="ready$ "\n')
+rc = home + '/.config/ai.syui.os/sh'
+os.makedirs(rc)
+open(rc + '/config', 'w').write('plugin aish-complete\nplugin aish-suggest\nplugin aish-highlight\nplugin aish-time\nPS1="ready$ "\n')
 env = {'PATH': '/usr/bin:/bin', 'HOME': home, 'AISH_PLUGIN_PATH': plugins, 'TERM': 'xterm-256color', 'LANG': 'C.UTF-8'}
 fails = []
 

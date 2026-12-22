@@ -1,7 +1,7 @@
 # aios (aarch64、x86_64) 用。bin/mkpkg.sh pkg/rust/aigpt
 pkgname=aigpt
 pkgver=0.0.1
-pkgrel=3
+pkgrel=1
 pkgdesc='AI identity and memory MCP server'
 arch=('aarch64' 'x86_64')
 url='https://git.syui.ai/ai/gpt'
@@ -16,6 +16,8 @@ pkgver() {
 
 build() {
   . "$startdir/../cross.sh"
+  # rustls の aws-lc (C) を musl のヘッダーで
+  musl_zig
   cd gpt
   musl_build --bin aigpt
   crate_licenses

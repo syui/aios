@@ -1,7 +1,7 @@
 # PKGBUILD の build() から . で読む: aios ($CARCH: aarch64 か x86_64) 向けに Rust のツールを
 # musl の静的バイナリとしてクロスビルドする設定
-#   必要なもの: rustup (target $CARCH-unknown-linux-musl), aarch64-linux-gnu-gcc (C の依存に。x86_64 は
-#   CC_x86_64_unknown_linux_musl か musl-gcc。どちらもなければ Zig: musl_zig)
+#   必要なもの: rustup (target $CARCH-unknown-linux-musl) と、C の依存のためのコンパイラ (aarch64 は
+#   aarch64-linux-gnu-gcc、x86_64 は CC_x86_64_unknown_linux_musl か musl-gcc。なければ Zig: musl_zig)
 
 TARGET=${CARCH:=aarch64}-unknown-linux-musl
 export CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc
@@ -21,6 +21,8 @@ unset CFLAGS CXXFLAGS LDFLAGS RUSTFLAGS
 musl_build() {
   if [ "$CARCH" = x86_64 ] && [ -z "$CC_x86_64_unknown_linux_musl" ]; then
     if command -v musl-gcc >/dev/null; then export CC_x86_64_unknown_linux_musl=musl-gcc; else musl_zig || return 1; fi
+  elif [ "$CARCH" = aarch64 ] && ! command -v "$CC_aarch64_unknown_linux_musl" >/dev/null; then
+    musl_zig || return 1
   fi
   rustup target add "$TARGET" >/dev/null 2>&1 || true
   cargo build --release --locked --target "$TARGET" "$@"

@@ -26,7 +26,7 @@ ap image [--conf FILE] [-o OUT] DEF.json   # OUT が .tar なら OCI のアー�
   setuid と setgid は落とす
 - 同じものから同じ digest: 時刻はパッケージの BUILDDATE の新しいもの (`SOURCE_DATE_EPOCH` があればそれ)、持ち主は 0
   (nonroot の家だけ 65532)、名前の順、gzip の時刻は 0。x86_64 の Linux で作っても aios の中で作っても 1 バイトもちがわない
-- 注: manifest に `ai.syui.aios.packages` (入れたパッケージと版)、層に `ai.syui.aios.package`、config に
+- 注: manifest に `ai.syui.os.pkg` (入れたパッケージと版)、層に `ai.syui.os.pkg`、config に
   org.opencontainers.image.* (source は github.com/syui/aios)
 - パッケージは `$XDG_CACHE_HOME/ai.syui.os/pkg` (なければ ~/.cache/ai.syui.os/pkg) に取る (/var/cache/aipkg に同じ sha256 があればそれ)
 
