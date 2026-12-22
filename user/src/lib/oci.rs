@@ -439,22 +439,6 @@ fn write_json(blobs: &str, v: &Value) -> io::Result<(String, u64)> {
     Ok((d, b.len() as u64))
 }
 
-/// 1970 年からの秒を RFC 3339 に
-fn rfc3339(t: u64) -> String {
-    let (days, s) = ((t / 86400) as i64, t % 86400);
-    // civil_from_days (Howard Hinnant)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, s / 3600, s / 60 % 60, s % 60)
-}
-
 /// OCI layout のディレクトリを tar に (名前の順、時刻 t)
 fn archive(dir: &str, out: &str, t: u64) -> io::Result<()> {
     let mut b = tar::Builder::new(fs::File::create(out)?);
@@ -776,7 +760,7 @@ pub fn main(args: &[String]) {
     let layout = format!("{}/oci", work);
     let blobs = format!("{}/blobs/sha256", layout);
     fs::create_dir_all(&blobs).unwrap_or_else(|e| die(e));
-    let created = rfc3339(built);
+    let created = aikit_date::rfc3339(built);
     let (mut descs, mut diffs, mut history, mut names) = (vec![], vec![], vec![], vec![]);
     for (k, l) in layers.iter().enumerate() {
         if l.is_empty() {

@@ -9,19 +9,8 @@
 //   aibt bar / aibt panel    aiwm が動かす (/etc/aiwm/config の item aibt)
 #[path = "../bt/mod.rs"]
 mod bt;
-#[path = "../lib/emoji.rs"]
-mod emoji;
-#[path = "../lib/glyph.rs"]
-mod glyph;
-#[path = "../lib/keys.rs"]
-mod keys;
-#[path = "../lib/panel.rs"]
-mod panel;
-#[path = "../lib/text.rs"]
-mod text;
-#[path = "../lib/wl.rs"]
-mod wl;
 
+use aikit_window::{self as panel, keys};
 use panel::{Event, Panel, Rect};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -503,7 +492,7 @@ fn run_panel() -> Result<(), String> {
                 }
                 Event::Move(x, y) => over = hit(&l, &s, x, y),
                 Event::Leave => over = None,
-                Event::Key(keys::KEY_ESC) => quit = true,
+                Event::Key(keys::KEY_ESC, _) => quit = true,
                 _ => {}
             }
         }

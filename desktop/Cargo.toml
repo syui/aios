@@ -6,9 +6,8 @@ repository = "https://git.syui.ai/ai/os"
 publish = false
 
 [dependencies]
+aikit-window = { git = "https://git.syui.ai/ai/kit", rev = "7007deea1f84", features = ["emoji"] }
 libc = "0.2"
-ab_glyph = "0.2"
-owned_ttf_parser = "0.25"
 serde_json = "1"
 zune-core = "0.5"
 zune-jpeg = "0.5"

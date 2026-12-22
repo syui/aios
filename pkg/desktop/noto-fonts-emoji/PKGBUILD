@@ -1,5 +1,5 @@
 # noto-fonts-emoji: 絵文字のフォント (Google の Noto Color Emoji。絵文字ごとにカラーの PNG の絵)。aifont にない絵文字を、aiwm、
-#   ainotify、aiterm などが、これで色つきで描く (desktop/src/lib/emoji.rs)。名前と置き場は Arch と同じ:
+#   ainotify、aiterm などが、これで色つきで描く (ai/kit の linux/text)。名前と置き場は Arch と同じ:
 #   /usr/share/fonts/noto/NotoColorEmoji.ttf
 pkgname=noto-fonts-emoji
 # 2D の版 (リリースの「2D - v2.057」)

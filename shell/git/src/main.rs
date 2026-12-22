@@ -278,19 +278,6 @@ fn github_repo(url: &str) -> Option<String> {
     (!o.is_empty() && !n.is_empty()).then(|| format!("{}/{}", o, n))
 }
 
-/// 2026-10-30T02:32:54Z → 1970 からの秒
-fn epoch(t: &str) -> Option<i64> {
-    let n = |a: usize, b: usize| t.get(a..b)?.parse::<i64>().ok();
-    let (y, m, d, hh, mm, ss) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
-    // 暗黙の暦の日の数 (days_from_civil)
-    let y2 = if m <= 2 { y - 1 } else { y };
-    let era = y2.div_euclid(400);
-    let yoe = y2 - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146_097 + doe - 719_468) * 86_400 + hh * 3600 + mm * 60 + ss)
-}
-
 fn dur(s: i64) -> String {
     if s < 60 { format!("{}s", s) } else { format!("{}m {}s", s / 60, s % 60) }
 }
@@ -325,16 +312,16 @@ fn ci(v: &Value) -> Value {
     if runs.is_empty() {
         return json!({ "text": format!("{}: no workflow run on {} yet (not started, or nothing it watches changed)\n", short, repo), "done": false, "running": true });
     }
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let now = aikit_date::now();
     let mut text = String::new();
     let (mut done, mut ok) = (true, true);
     for r in &runs {
         let (status, concl) = (s(r, "status"), s(r, "conclusion"));
-        let started = epoch(s(r, "run_started_at"));
+        let started = aikit_date::parse(s(r, "run_started_at"));
         // 動いているものは、始まってからいままで
-        let ended = if status == "completed" { epoch(s(r, "updated_at")) } else { Some(now) };
+        let ended = if status == "completed" { aikit_date::parse(s(r, "updated_at")) } else { Some(now) };
         let took = match (started, ended) {
-            (Some(a), Some(b)) => dur(b - a),
+            (Some(a), Some(b)) => dur(b as i64 - a as i64),
             _ => String::new(),
         };
         text.push_str(&format!("{}  {}  {} {}  {}  {}\n", short, s(r, "name"), status, concl, took, s(r, "html_url")));
@@ -374,10 +361,6 @@ mod tests {
 
     #[test]
     fn times() {
-        assert_eq!(epoch("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(epoch("2026-10-30T02:32:54Z"), Some(1793327574));
-        assert_eq!(epoch("2024-02-29T12:00:00Z").zip(epoch("2024-03-01T12:00:00Z")).map(|(a, b)| b - a), Some(86_400));
-        assert_eq!(epoch("x"), None);
     }
 
     #[test]

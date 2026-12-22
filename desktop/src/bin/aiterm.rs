@@ -12,19 +12,13 @@
 //   --at: aiwm の画面のどこに、浮かせて出すか。left right top bottom center と、2 つを - でつないだもの (top-right)
 #[path = "../lib/door.rs"]
 mod door;
-#[path = "../lib/emoji.rs"]
-mod emoji;
-#[path = "../lib/glyph.rs"]
-mod glyph;
-#[path = "../lib/keys.rs"]
-mod keys;
 #[path = "../lib/peer.rs"]
 mod peer;
 #[path = "../lib/term.rs"]
 mod term;
-#[path = "../lib/wl.rs"]
-mod wl;
 
+use aikit_window::text::{emoji, glyph};
+use aikit_window::{keys, wl};
 use keys::Mods;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -218,16 +212,12 @@ fn main() {
         eprintln!("aiterm: cannot connect to the Wayland compositor: {} (aiwm の中で動かす)", e);
         exit(1)
     });
-    let data = std::fs::read(FONT).unwrap_or_else(|e| {
-        eprintln!("aiterm: {}: {} (aipkg -S aifont)", FONT, e);
-        exit(1)
-    });
-    let font = glyph::Font::from_bytes(data).unwrap_or_else(|e| {
-        eprintln!("aiterm: {}: {}", FONT, e);
+    let font = glyph::Font::load(FONT).unwrap_or_else(|e| {
+        eprintln!("aiterm: {} (aipkg -S aifont)", e);
         exit(1)
     });
     let lm = font.line_metrics(SIZE);
-    let cell_w = font.metrics('M', SIZE).advance_width.ceil() as usize;
+    let cell_w = font.advance('M', SIZE).ceil() as usize;
     let cell_h = (lm.ascent - lm.descent + lm.line_gap).ceil() as usize;
     let ascent = lm.ascent.ceil() as i32;
     let door = match door::Door::open(runtime_dir().as_ref(), name.as_deref()) {

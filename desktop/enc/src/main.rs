@@ -11,9 +11,8 @@ mod gpu;
 mod mkv;
 #[path = "../../src/lib/pcm.rs"]
 mod pcm;
-#[path = "../../src/lib/wl.rs"]
-mod wl;
 
+use aikit_wl as wl;
 use gpu::{Foreign, Gpu, Layers, PICS, Want};
 use std::collections::HashMap;
 use std::io::{self, Write};

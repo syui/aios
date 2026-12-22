@@ -359,7 +359,7 @@ fn one(cx: &Ctx, name: &str, path: &Path, blob: &str) -> Value {
         let mut e = json!({
             "file": cx.rel(file),
             "ver": if b.ver.is_empty() { ver.clone() } else { b.ver.clone() },
-            "date": crate::up::date(b.date),
+            "date": aikit_date::date(b.date),
             "packager": b.packager,
             "size": b.size,
         });

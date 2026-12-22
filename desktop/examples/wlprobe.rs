@@ -11,9 +11,8 @@
 //   wlprobe im draft なら、n で下書き、m で長い下書き、space で変換 (候補の窓は 120x60 の ff00ff)、enter で確定
 //   wlprobe shot OUTPUT FILE [COUNT] は、画面を録る口 (ai_capture_manager_v1) から COUNT (既定 1) 枚受けとり、さいごのものを
 //   FILE に ARGB のまま書く (GPU のバッファは写さず、番号だけ言う)。hold なら、done を 1 秒送らない
-#[path = "../src/lib/wl.rs"]
-mod wl;
 
+use aikit_window::wl;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};

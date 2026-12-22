@@ -12,6 +12,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "aikit-date"
+version = "0.0.1"
+source = "git+https://git.syui.ai/ai/kit?rev=7007deea1f84#7007deea1f84e15fffdbba8a0e11231deff69037"
+
+[[package]]
 name = "aish-claude"
 version = "0.0.1"
 dependencies = [
@@ -54,6 +59,7 @@ dependencies = [
 name = "aish-git"
 version = "0.0.1"
 dependencies = [
+ "aikit-date",
  "aish-plugin",
 ]
 
@@ -99,6 +105,7 @@ dependencies = [
 name = "aish-pkg"
 version = "0.0.1"
 dependencies = [
+ "aikit-date",
  "aish-plugin",
  "libc",
  "object",

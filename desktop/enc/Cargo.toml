@@ -6,6 +6,7 @@ repository = "https://git.syui.ai/ai/os"
 publish = false
 
 [dependencies]
+aikit-wl = { git = "https://git.syui.ai/ai/kit", rev = "7007deea1f84" }
 libc = "0.2"
 ash = "0.38"
 

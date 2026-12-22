@@ -1181,22 +1181,7 @@ fn touch(text: &str) -> Result<String, String> {
 
 /// きょうの日付 (UTC、YYYY-MM-DD)
 fn today() -> String {
-    date(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
-}
-
-/// 1970-01-01 からの秒を YYYY-MM-DD (UTC) に
-pub(crate) fn date(secs: u64) -> String {
-    let days = (secs / 86400) as i64;
-    // 1970-01-01 からの日数を暦に (Howard Hinnant の civil_from_days)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{:02}-{:02}", yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+    aikit_date::date(aikit_date::now())
 }
 
 #[cfg(test)]

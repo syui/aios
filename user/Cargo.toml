@@ -6,6 +6,8 @@ repository = "https://git.syui.ai/ai/os"
 publish = false
 
 [dependencies]
+aikit-date = { git = "https://git.syui.ai/ai/kit", rev = "7007deea1f84" }
+aikit-window = { git = "https://git.syui.ai/ai/kit", rev = "7007deea1f84", features = ["emoji"] }
 libc = "0.2"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 serde_json = "1"
@@ -15,10 +17,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 sha2 = { version = "0.10", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
-ab_glyph = "0.2"
-owned_ttf_parser = "0.25"
-zune-core = "0.5"
-zune-png = "0.5"
 
 [profile.release]
 opt-level = "s"

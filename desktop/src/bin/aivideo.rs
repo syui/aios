@@ -12,21 +12,10 @@
 //   鍵は、ffmpeg にもファイルから読ませる。プログラムの引数 (だれでも見える) や記録には出さない
 // しくみ: aivideo run が、aivideo-enc (絵を重ねて H.264 に。glibc) と ffmpeg (入れものと AAC) をつないで、終わるまで見ている。
 //   いまのようすは $XDG_RUNTIME_DIR/aivideo.state に。ほかの aivideo はそれを読む
-#[path = "../lib/emoji.rs"]
-mod emoji;
-#[path = "../lib/glyph.rs"]
-mod glyph;
-#[path = "../lib/keys.rs"]
-mod keys;
-#[path = "../lib/panel.rs"]
-mod panel;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
-#[path = "../lib/text.rs"]
-mod text;
-#[path = "../lib/wl.rs"]
-mod wl;
 
+use aikit_window::{self as panel, keys};
 use panel::{Event, Panel, Rect};
 use std::ffi::CString;
 use std::io::Write;
@@ -619,8 +608,8 @@ fn run_panel() -> Result<(), String> {
                 Event::Down(x, y) => act = (0..rows.len()).find(|&i| at(i).has(x, y) && rows[i].3).map(|i| rows[i].0),
                 Event::Move(x, y) => over = (0..rows.len()).find(|&i| at(i).has(x, y)),
                 Event::Leave => over = None,
-                Event::Key(keys::KEY_ESC) => return Ok(()),
-                Event::Key(keys::KEY_ENTER) => act = Some(rows[0].0).filter(|_| rows[0].3),
+                Event::Key(keys::KEY_ESC, _) => return Ok(()),
+                Event::Key(keys::KEY_ENTER, _) => act = Some(rows[0].0).filter(|_| rows[0].3),
                 _ => {}
             }
         }

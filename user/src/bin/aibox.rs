@@ -43,22 +43,11 @@ mod place;
 mod room;
 #[path = "../lib/roomui.rs"]
 mod roomui;
-// バーのアイコンと窓の部品 (aiwm のほかのアイコンと同じもの)
-#[path = "../../../desktop/src/lib/emoji.rs"]
-mod emoji;
-#[path = "../../../desktop/src/lib/glyph.rs"]
-mod glyph;
-#[path = "../../../desktop/src/lib/keys.rs"]
-mod keys;
-#[path = "../../../desktop/src/lib/panel.rs"]
-mod panel;
-#[path = "../../../desktop/src/lib/text.rs"]
-mod text;
-#[path = "../../../desktop/src/lib/wl.rs"]
-mod wl;
 #[path = "../lib/seccomp.rs"]
 mod seccomp;
 
+// 窓の部品 (aiwm のほかのアイコンと同じもの)
+use aikit_window::{self as panel, keys};
 use std::os::unix::process::CommandExt;
 
 /// ユーザーの namespace に入り、外の自分を中の root に見せる (gid_map の前に setgroups を deny: Linux と同じ決まり)

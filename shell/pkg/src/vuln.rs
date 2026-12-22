@@ -177,17 +177,9 @@ fn open(now: &str, secfixes: &BTreeMap<String, Vec<String>>, done: &BTreeSet<Str
     out
 }
 
-/// いまの年 (1970 年 1 月 1 日からの日の数から)
+/// いまの年
 fn year_now() -> i64 {
-    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400) as i64;
-    // H. Hinnant の civil_from_days
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    yoe + era * 400 + i64::from(mp >= 10)
+    aikit_date::civil((aikit_date::now() / aikit_date::DAY) as i64).0
 }
 
 /// git を動かして、その出力 (しくじったら、サブコマンドと git の言ったことの終わりの行)

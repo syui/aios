@@ -31,27 +31,16 @@ mod drm;
 mod dma;
 #[path = "../lib/input.rs"]
 mod input;
-#[path = "../lib/keys.rs"]
-mod keys;
 #[path = "../lib/config.rs"]
 mod config;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
-#[path = "../lib/emoji.rs"]
-mod emoji;
-#[path = "../lib/glyph.rs"]
-mod glyph;
-#[path = "../lib/text.rs"]
-mod text;
-#[path = "../lib/panel.rs"]
-mod panel;
 #[path = "../lib/about.rs"]
 mod about;
-#[path = "../lib/wl.rs"]
-mod wl;
 #[path = "../lib/capture.rs"]
 mod capture;
 
+use aikit_window::{self as panel, keys, text, wl};
 use capture::Capture;
 use config::{Action, Binding, Config, Layout};
 use keys::Mods;

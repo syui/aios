@@ -30,7 +30,7 @@ pub fn run() {
     while !p.closed {
         draw(&mut p, &rows(&fixed));
         let (events, _) = p.wait(&[], 2000);
-        if events.iter().any(|e| matches!(e, Event::Key(KEY_ESC))) {
+        if events.iter().any(|e| matches!(e, Event::Key(KEY_ESC, _))) {
             return;
         }
     }

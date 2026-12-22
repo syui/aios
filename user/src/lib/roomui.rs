@@ -1,4 +1,4 @@
-// aibox のバーのアイコン (aibox bar) と、押すと出る窓 (aibox panel)。窓の部品は aiwm のほかのアイコンと同じもの (desktop/src/lib)
+// aibox のバーのアイコン (aibox bar) と、押すと出る窓 (aibox panel)。窓の部品は aiwm のほかのアイコンと同じもの (ai/kit の aikit-window)
 //   アイコン: 白い箱のふちは外、色のついた箱は部屋 (新しい端末が開くところ)。窓で選ぶと、それが切りかえ。もう開いている端末は変わらない
 //   作る (New room) は、うしろで aibox new を動かす。窓を閉じても続き、しくじれば、わけが次に開いたときにも出る
 use crate::{keys, panel};
@@ -196,9 +196,9 @@ fn run() -> R<()> {
                         Err(e) => note = e,
                     }
                 }
-                Event::Key(keys::KEY_ESC) if typing.is_some() => typing = None,
-                Event::Key(keys::KEY_ESC) => return Ok(()),
-                Event::Key(k) => {
+                Event::Key(keys::KEY_ESC, _) if typing.is_some() => typing = None,
+                Event::Key(keys::KEY_ESC, _) => return Ok(()),
+                Event::Key(k, _) => {
                     let Some(t) = &mut typing else { continue };
                     note.clear();
                     match k {

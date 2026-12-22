@@ -25,23 +25,12 @@
 // 受け口は $XDG_RUNTIME_DIR/ainotify/door (自分だけ)。砂場 (aibox) の中のプログラムは send だけ
 // 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、avatar (on か off。off なら取りに行かない)、
 // atproto (on か off。既定は on)、reasons (知らせにする通知の種類。既定は mention reply quote。ほかに like repost follow)
-#[path = "../lib/emoji.rs"]
-mod emoji;
-#[path = "../lib/glyph.rs"]
-mod glyph;
-#[path = "../lib/keys.rs"]
-mod keys;
-#[path = "../lib/panel.rs"]
-mod panel;
 #[path = "../lib/peer.rs"]
 mod peer;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
-#[path = "../lib/text.rs"]
-mod text;
-#[path = "../lib/wl.rs"]
-mod wl;
 
+use aikit_window::{self as panel, keys, text};
 use panel::{Event, Panel, Rect};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -1120,7 +1109,7 @@ fn run_panel() -> Result<(), String> {
         let mut again = ready[0];
         for e in events {
             match e {
-                Event::Key(keys::KEY_ESC) => return Ok(()),
+                Event::Key(keys::KEY_ESC, _) => return Ok(()),
                 Event::Move(x, y) => over = (carded && clear.has(x, y)).then_some(0),
                 Event::Leave => over = None,
                 Event::Down(x, y) if Rect { x: sw.x - 8 - lw, y: 0, w: W - sw.x + 8 + lw, h: HEAD }.has(x, y) => {

@@ -3,9 +3,18 @@
 version = 4
 
 [[package]]
+name = "aikit-wl"
+version = "0.0.1"
+source = "git+https://git.syui.ai/ai/kit?rev=7007deea1f84#7007deea1f84e15fffdbba8a0e11231deff69037"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "aivideo-enc"
 version = "0.0.1"
 dependencies = [
+ "aikit-wl",
  "ash",
  "libc",
 ]

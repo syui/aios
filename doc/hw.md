@@ -748,7 +748,7 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
 - ai のアイコンを押すと `aiwm panel` (desktop/src/lib/about.rs): カーネルの版、チップ、GPU、メモリ、ディスク、起動からの時間
 - 角は、窓を描く前にとっておいた四すみの絵とまぜて丸くする。plane に出す GPU の窓でも、あけた穴の不透明さが同じようにまざる
 - 絵文字は色つき (Mac と同じ)。aifont にない字と、うしろに VS16 (U+FE0F) のある字は、Noto Color Emoji (`noto-fonts-emoji`、
-  `/usr/share/fonts/noto/NotoColorEmoji.ttf`) の絵を、字の大きさに縮めて描く (desktop/src/lib/emoji.rs)。👨‍👩‍👧 🇯🇵 👍🏽 1️⃣ のように
+  `/usr/share/fonts/noto/NotoColorEmoji.ttf`) の絵を、字の大きさに縮めて描く (ai/kit の linux/text)。👨‍👩‍👧 🇯🇵 👍🏽 1️⃣ のように
   何字かで 1 つになるものは、フォントの GSUB の合字を引いて 1 つに。aiwm、ainotify、パネル、aiterm (マス 1 つか 2 つに入る大きさで。
   aiterm は 1 字ずつなので、つながった絵文字は 1 つずつ出る)。フォントがなければ □ のまま
 
@@ -832,7 +832,7 @@ aiwm が決めているのは次の 4 つだけなので、ほかのプログラ
 - app_id が `名前.card` の窓は知らせ: 1 つ目のモニターの右上 (バーが上なら、その下) に、いちばん上に置く。キーもポインタも渡さない
   (押したものは下の窓に届く)。壁紙の中にいるときも、全画面の窓の上にも出る。aiwm の絵なので、録画にも入る
 
-窓の絵は desktop/src/lib/panel.rs (角の丸い、少し透ける四角と、字とスイッチ)。音量のキー (`XF86AudioRaiseVolume` など) は、
+窓の絵は ai/kit の linux/window (角の丸い、少し透ける四角と、字とスイッチ)。音量のキー (`XF86AudioRaiseVolume` など) は、
 壁紙の窓の中に入っているときも aiwm が使う。たしかめ: `test/aiwm-items.py --kernel .`
 
 ### atproto のアカウント (ailog)

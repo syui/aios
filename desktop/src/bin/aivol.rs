@@ -10,21 +10,10 @@
 //   覚えておくもの (音量、消音、出口) は ~/.config/ai.syui.os/vol/config に。aivol bar がはじめに戻す
 #[path = "../lib/ctl.rs"]
 mod ctl;
-#[path = "../lib/emoji.rs"]
-mod emoji;
-#[path = "../lib/glyph.rs"]
-mod glyph;
-#[path = "../lib/keys.rs"]
-mod keys;
-#[path = "../lib/panel.rs"]
-mod panel;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
-#[path = "../lib/text.rs"]
-mod text;
-#[path = "../lib/wl.rs"]
-mod wl;
 
+use aikit_window::{self as panel, keys};
 use ctl::{Ctl, IFACE_CARD, IFACE_MIXER, IFACE_PCM, Id, Range};
 use panel::{Event, Panel, Rect};
 use std::collections::BTreeMap;
@@ -624,10 +613,10 @@ fn run_panel(mut s: Sound) -> Result<(), String> {
                 Event::Up(..) => drag = false,
                 Event::Leave => over = None,
                 Event::Wheel(n) => r = s.step(-3 * n),
-                Event::Key(keys::KEY_ESC | keys::KEY_ENTER) => return Ok(()),
-                Event::Key(keys::KEY_LEFT | keys::KEY_DOWN) => r = s.step(-5),
-                Event::Key(keys::KEY_RIGHT | keys::KEY_UP) => r = s.step(5),
-                Event::Key(50) => r = s.set(s.level, !s.mute),
+                Event::Key(keys::KEY_ESC | keys::KEY_ENTER, _) => return Ok(()),
+                Event::Key(keys::KEY_LEFT | keys::KEY_DOWN, _) => r = s.step(-5),
+                Event::Key(keys::KEY_RIGHT | keys::KEY_UP, _) => r = s.step(5),
+                Event::Key(50, _) => r = s.set(s.level, !s.mute),
                 _ => {}
             }
         }
