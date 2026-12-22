@@ -67,7 +67,7 @@ pub fn ino(t: T) -> u64 {
         T::Pstate => (4, 0, 0),
         T::Knob(f) => (5, 0, f),
     };
-    1 << 57 | k << 40 | (a as u64) << 8 | b as u64
+    1 << 58 | k << 40 | (a as u64) << 8 | b as u64
 }
 
 pub fn parent(t: T) -> Up {
