@@ -81,11 +81,11 @@ pub fn read(path: &Path) -> Option<Info> {
     {
         for d in dyns {
             let s = || d.string(endian, strs).ok().map(|b| String::from_utf8_lossy(b).into_owned());
-            match d.tag32(endian) {
-                Some(elf::DT_NULL) => break,
-                Some(elf::DT_NEEDED) => info.needed.extend(s()),
-                Some(elf::DT_SONAME) => info.soname = s(),
-                Some(elf::DT_RUNPATH | elf::DT_RPATH) => info.runpath.extend(s().iter().flat_map(|p| p.split(':')).filter(|p| !p.is_empty()).map(String::from)),
+            match d.tag(endian) {
+                elf::DT_NULL => break,
+                elf::DT_NEEDED => info.needed.extend(s()),
+                elf::DT_SONAME => info.soname = s(),
+                elf::DT_RUNPATH | elf::DT_RPATH => info.runpath.extend(s().iter().flat_map(|p| p.split(':')).filter(|p| !p.is_empty()).map(String::from)),
                 _ => {}
             }
         }
