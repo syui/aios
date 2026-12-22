@@ -146,6 +146,18 @@ aios-cc (upstream の gcr.io/distroless/cc-debian13 と同じところ)。aios �
 と sqlite (rusqlite の bundled) は中に入る。CI (ai.yml) は、使うライブラリが libc.so と libgcc_s.so.1 だけか、守りのまま
 起こして /xrpc/_health、courier は Postgres といっしょに起こして表ができたかを見る。aios-chat は 14 MB。
 
+chat は docker なしで aios の上だけでも作れる (docker/ai/chat/image.json。x86_64 では静的にリンクするので、層は CA 証明書と
+バイナリだけの 5.8 MB)。from は DEF からの場所なので、image.json を ai/chat のソースのとなりに置く:
+
+```sh
+sudo ap -Sy cargo base-devel openssl-static
+. /etc/profile.d/cargo.sh && OPENSSL_STATIC=1 OPENSSL_DIR=/opt/c cargo build --release --locked
+ap image -o chat.tar image.json && aibox -b $PWD/data:/data --image ./chat.tar
+```
+
+docker (containerd の置き場) で `docker load -i chat.tar` すると名前が `latest` だけになり、`docker image tag latest:latest` では
+呼べない。`docker image tag sha256:MANIFEST at-chat:latest` と digest で名前をつける (digest は ap image のさいごの行)。
+
 ## aios の上で動かす (aibox --image)
 
 docker も root もいらない (user/src/bin/aibox.rs、user/src/lib/ocistore.rs。aibox は doc/tools.md の「砂場 (aibox)」)。

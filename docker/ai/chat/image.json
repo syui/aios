@@ -1,0 +1,16 @@
+{
+  "name": "at-chat",
+  "version": "latest",
+  "packages": ["ca-certificates"],
+  "files": ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"],
+  "add": [{"from": "target/release/aichat", "to": "/usr/local/bin/aichat"}],
+  "dirs": [{"path": "/data", "owner": "65532:65532", "mode": "0750"}],
+  "config": {
+    "User": "65532:65532",
+    "WorkingDir": "/home/nonroot",
+    "Env": ["PATH=/usr/local/bin:/usr/bin", "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt", "DB_PATH=/data/chat.db", "PORT=3100"],
+    "Cmd": ["/usr/local/bin/aichat"],
+    "ExposedPorts": {"3100/tcp": {}},
+    "Volumes": {"/data": {}}
+  }
+}
