@@ -137,7 +137,7 @@ aios confirm                            # いまのファイアウォールで�
 
 | 役目 | 場所 | ai/os のもの |
 |---|---|---|
-| 設定 | `~/.config/ai.syui.os` (`$XDG_CONFIG_HOME`) | `wm/config` (aiwm)、`video/config` `video/live` (aivideo)、`vol/config` (aivol)、`sh/config` (aish)、`voice/config` `voice/elevenlabs` (aivoice)、`notify/config` (ainotify)、`mcp.json` `no-mcp` (aios mcp) |
+| 設定 | `~/.config/ai.syui.os` (`$XDG_CONFIG_HOME`) | `wm/config` (aiwm)、`video/config` `video/live` (aivideo)、`vol/config` (aivol)、`sh/config` (aish。`~/.aishrc` も読む)、`voice/config` `voice/elevenlabs` (aivoice)、`notify/config` (ainotify)、`mcp.json` `no-mcp` (aios mcp) |
 | 消えると困るもの | `~/.local/share/ai.syui.os` (`$XDG_DATA_HOME`) | `box/NAME` (aibox の部屋) |
 | 作りなおせるもの | `~/.cache/ai.syui.os` (`$XDG_CACHE_HOME`) | `sh` (aish とプラグイン)、`pkg` (パッケージ)、`images` `rootfs` (container image)、`build` (aios build pkg)、`mcpfs.log` |
 

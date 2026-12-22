@@ -1,10 +1,10 @@
-# /etc/aishrc: aish が対話するときに読む。そのあと ~/.config/ai.syui.os/sh/config を読む
+# /etc/aishrc: aish が対話するときに読む。そのあと ~/.config/ai.syui.os/sh/config と ~/.aishrc を読む (どちらか片方でも、両方でも)
 # (sh として呼ばれたときは読まない。POSIX の sh と同じく $ENV だけ)
 # ai/dot の .zshrc と同じ使いごこちに: alias、cd のあとの ls (chpwd)
 # 機能の多くはプラグイン (aish とは別のプログラム。/usr/lib/aish/plugins)。plugin で読み、bindkey でキーを変える。base に入って
 # いるのは基本のものだけ。ほかは、パッケージを入れると /etc/aishrc.d の設定から読む:
 #   aish-code (コード)  aish-vim / aish-term (画面の vim と aiterm を AI が使う)  aish-sys (aios の様子)  aish-ai (見つからない行を AI に)
-# powerline のプロンプト (aish-powerline) は ~/.config/ai.syui.os/sh/config で読む
+# powerline のプロンプト (aish-powerline) は自分の設定で読む
 # (その見本: /usr/share/aish/aishrc.example)
 # キー: Tab 補完 / ↑↓ 履歴 / C-r 履歴 / C-f ファイル / C-g rg で探す / C-o よく使うパス / C-j 最近のディレクトリ / C-k cd .. / C-p C-p コピー
 
@@ -23,7 +23,8 @@ unset i
 alias ls='ls -a --color=auto'
 alias ll='ls -alh --color=auto'
 alias df='df -H'
-alias as='mkdir -p ~/.config/ai.syui.os/sh && ${EDITOR:-vi} ~/.config/ai.syui.os/sh/config'
+# 自分の設定を開く: ~/.aishrc があればそれ、なければ ~/.config/ai.syui.os/sh/config
+as() { if [ -e ~/.aishrc ]; then ${EDITOR:-vi} ~/.aishrc; else mkdir -p ~/.config/ai.syui.os/sh && ${EDITOR:-vi} ~/.config/ai.syui.os/sh/config; fi; }
 alias ar='exec aish'
 alias u='sudo ap -Syu'
 

@@ -2,7 +2,7 @@
 //   標準入力と標準出力で JSON-RPC 2.0 を 1 行ずつ話す (MCP の stdio)。
 //   ツール: run (シェルの行を動かす) と、プラグインの tools (aish-edit の read / edit / write / undo など)
 // シェルは 1 つで、呼ばれるたびに同じシェルで動かす: cd、変数、関数、alias は次の run にも残る。
-// 設定は対話するシェルと同じ /etc/aishrc と ~/.config/ai.syui.os/sh/config (AISH_MCP=1 なので、そこで分けられる)。
+// 設定は対話するシェルと同じ /etc/aishrc と ~/.config/ai.syui.os/sh/config と ~/.aishrc (AISH_MCP=1 なので、そこで分けられる)。
 // run の出力は memfd (メモリーの上のファイル) に受けて、そのまま答えに入れる。
 // ディスクには何も残さないので、リポジトリやイメージに入ることはない
 use super::plugin::FileId;
@@ -178,11 +178,9 @@ impl Shell {
         let home = self.get_var("HOME").unwrap_or_default();
         let file = self.get_var("HISTFILE").unwrap_or_else(|| format!("{}/.aish_history", home));
         self.histfile = (!home.is_empty() || file.starts_with('/')).then_some(file);
-        // /etc/aishrc、~/.config/ai.syui.os/sh/config、それから aish --mcp RC... で渡したもの (ホームに設定を置けないところで)
-        for rc in ["/etc/aishrc".to_string(), crate::user_rc()].into_iter().chain(rcs.iter().cloned()) {
-            if std::path::Path::new(&rc).is_file() {
-                self.builtin(&[".".into(), rc]);
-            }
+        // 対話するときと同じ設定 (rcs)、それから aish --mcp RC... で渡したもの (ホームに設定を置けないところで)
+        for rc in crate::rcs(&home).into_iter().chain(rcs.iter().cloned()).filter(|rc| std::path::Path::new(rc).is_file()) {
+            self.builtin(&[".".into(), rc]);
         }
         flush();
         let mut out = out;

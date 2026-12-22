@@ -5,7 +5,7 @@ aish の本体は、POSIX のシェルと行の編集の土台と履歴だけ。
 パイプでつなぎっぱなしにし、**1 行 1 つの JSON** で話す。
 
 ```sh
-plugin aish-complete          # 読む (~/.config/ai.syui.os/sh/config に書く)。$AISH_PLUGIN_PATH (なければ
+plugin aish-complete          # 読む (~/.aishrc か ~/.config/ai.syui.os/sh/config に書く)。$AISH_PLUGIN_PATH (なければ
                               # ~/.local/lib/aish/plugins:/usr/lib/aish/plugins) と PATH から探す
 plugin                        # つないでいるものの一覧
 bindkey C-g pick:dir          # キーとプラグインの機能を結ぶ (PLUGIN:WIDGET)
@@ -43,7 +43,7 @@ base に入っているのは、打つための基本のものだけ。ほかは
 | `aish-voice` | aish-voice | ツールだけ: `voice` (`text` を声にして、この機械のスピーカーから。頼んだ順に 1 つずつ鳴る。`wait` で鳴り終わるまで待つ、`stop` でとめる、`volume`)。鳴らすのと、声の元を選ぶのは aivoice (doc/hw.md の「声」) |
 | `aish-notify` | aish-notify | ツールだけ: `notify` (`text` を画面の右上のカードに。`by` が atproto の handle ならアバターも、`id` で同じ場所に上書き、`keep` で時間では消さない、`live` で録画中・配信中にも、`clear` で消す (`all` でみな)、`list` でさいごの知らせ)。出すのは ainotify (doc/hw.md の「知らせ」)。`voice` とこれは、部屋を選んでいても外のプラグインで動く (声と知らせは外の机に出る) |
 | `aish-sys` | aish-sys | aios の様子: ツール `health` (いまの見たて: `aios health --json`。1 つずつ ok / info / warn / crit と、次に使う道具) `sys` (まとめ) `procs` (CPU / メモリの順) `kmsg` (カーネルのメッセージ、/proc/kmsg) `log` (サービスのログ) `bkl` (コマンドを動かして大きなロックを測る) `strace` (コマンドを動かしてシステムコールを kmsg から) `threads` (/proc/ai/threads: 眠っているスレッドが何をどれだけ待っているか) `hang` (プロセスがなぜ止まっているかの見立て。pid も name もなければ、みなからあやしいものを探す) `stack` (呼び出しの並び。.eh_frame でたどり、名前のないところは近くの文字列) `watch` (aiwatch が見つけたもの: 起こしが消えた、起こしすぎ、大きなロックの混雑) `fw` (ファイアウォール: /proc/ai/fw の基の鎖と決まりごとの当たった数と式 (nft --debug=netlink の形)、落としたもの (どのパケットをどのフックのどの決まりが)、conntrack。`trace` でパケットを流さずにいまの決まりの道を試す (`in eth0 tcp 10.0.2.2:40000 10.0.2.15:22 syn`)、`nft: true` で nft -a list ruleset も)。M-s でまとめを出す |
-| `aish-pkg` | aish-sys | パッケージを最新に: ツール `pkg_check` `pkg_edit` `pkg_build` `pkg_fetch` `pkg_test` `pkg_scan` `pkg_rebuild` `pkg_update` `pkg_push` `pkg_info` (パッケージの身の上: source、作り方、作った記録、ai/repo の版を 1 つの JSON に) `pkg_image` (docker/ などの `ghcr.io/…:TAG@sha256:…` を ghcr.io のいちばん新しいタグと digest とくらべ、`update` で書きかえる)、M-p で check、`aish-pkg` のコマンドでも。くわしくは doc/pkg.md |
+| `aish-pkg` | aish-sys | パッケージを最新に: ツール `pkg_check` `pkg_edit` `pkg_build` `pkg_fetch` `pkg_test` `pkg_scan` `pkg_rebuild` `pkg_update` `pkg_deps` `pkg_push` `pkg_info` (パッケージの身の上: source、作り方、作った記録、ai/repo の版を 1 つの JSON に) `pkg_image` (docker/ などの `ghcr.io/…:TAG@sha256:…` を ghcr.io のいちばん新しいタグと digest とくらべ、`update` で書きかえる)、M-p で check、`aish-pkg` のコマンドでも。くわしくは doc/pkg.md |
 | `aish-claude` | aish-ai | 見つからなかったコマンドの行を `claude -p` に渡し、答えを端末に出す (claude があれば。人が打つときだけ。`AISH_CLAUDE=0` で止める。`AISH_AI=local` なら aish-local にゆずる)。aios の Claude Code は `/etc/claude-code/managed-mcp.json` で `aish --mcp` を使う |
 | `aish-local` | aish-ai | aish-claude のうしろで、claude が答えなかったとき (ない、`AISH_CLAUDE=0`、`AISH_AI=local`) に、見つからなかったコマンドの行を llama-server (このマシンの AI。`AISH_LOCAL_URL`、既定 `http://127.0.0.1:8080`) の `/v1/chat/completions` に渡し、答えを届いたところから端末に出す (Ctrl-C で止まる)。答えるだけでコマンドは動かさない。15 分以内の 4 つまでのやりとりを `~/.cache/ai.syui.os/sh/local.json` に残して続けて話す。動いていなければふつうの command not found (`/var/lib/ai/model.gguf` があれば起こし方を 1 度だけ)。前置きは `AISH_LOCAL_SYSTEM` (空なら前置きなし)、`AISH_LOCAL=0` で止める。`aios mcp` が `~/mcp` をマウントしていれば、そのツール (`AISH_LOCAL_TOOLS`: `~/mcp` からのパス。既定はアイの記憶を読むだけの aigpt の `read_core`・`read_identity`・`read_memory`) を OpenAI の tools で渡し、モデルが呼べば動かして答えを返す (4 回まで) |
 | `aish-wait` | aish-code | ツールだけ: `wait` (プロセスが終わる、ファイルに文字が出る、ポートが開く、まで)。`aish --mcp` で読む |
@@ -162,7 +162,7 @@ claude mcp add aish -- aish --mcp     # Claude Code から
 - `check` はつながりの様子: aish の版と起きてからの時間、プラグインが生きているか (止まったわけ)、起きたあとに
   ビルドしなおしたもの (`/mcp` でつなぎなおすと新しくなる)。`AISH_SRC` (`bin/aish-mcp.sh` がリポジトリを入れる)
   があれば、ソースがバイナリより新しいもの (ビルドが要る) と、うしろで動いている cargo も。`problems` が空なら `ok`
-- 設定は対話のときと同じ `/etc/aishrc` と `~/.config/ai.syui.os/sh/config`。`AISH_MCP=1` なので `[ -n "$AISH_MCP" ] && ...` で分けられる
+- 設定は対話のときと同じ `/etc/aishrc` と `~/.config/ai.syui.os/sh/config` と `~/.aishrc`。`AISH_MCP=1` なので `[ -n "$AISH_MCP" ] && ...` で分けられる
 - `paths` (aish-pick) は、コマンドの行とツールで使ったファイルとディレクトリを、使った回数 × 新しさ
   (zoxide と同じ) で並べる。覚えるのは `~/.cache/ai.syui.os/sh/paths` (1 行 1 つの JSON)
 - ripgrep (`rg`) があれば、`grep` ツールは `rg --json` で探す (.gitignore を読み、`glob` `hidden` も使える。
