@@ -2,7 +2,7 @@
 set -e
 here=$(pwd)
 cd "$(dirname "$0")/.."
-host=https://git.syui.ai
+host=${GITEA_URL:-https://git.syui.ai}
 user=${GITEA_USER:-ai.syui.ai}
 
 usage() {
@@ -96,9 +96,21 @@ case "$1" in
       g read-tree "$base"
       g rm -r -q --cached --ignore-unmatch "$arch/rust" "$arch/c" "$arch/desktop" "$arch/lang"
     fi
+    # db の署名 (bin/dbsig.sh)。db が前と同じなら、前の署名のまま
+    sign() {
+      new=$(g rev-parse ":$arch/$1/aios.db")
+      old=$(g rev-parse -q --verify "$base:$arch/$1/aios.db" || true)
+      sig=$(g rev-parse -q --verify "$base:$arch/$1/aios.db.sig" || true)
+      if [ "$new" != "$old" ] || [ -z "$sig" ]; then
+        bin/dbsig.sh sign "repo/$arch/$1/aios.db" "$arch/$1" "$fpr" > "$tmp/sig"
+        sig=$(g hash-object -w "$tmp/sig")
+      fi
+      g update-index --add --cacheinfo "100644,$sig,$arch/$1/aios.db.sig"
+    }
     for d in rust c desktop lang; do
       [ -f "repo/$arch/$d/aios.db" ] || continue
       (cd repo && GIT_DIR="$dir/.git" GIT_INDEX_FILE="$tmp/index" GIT_WORK_TREE=. git add -f -- "$arch/$d"/*.pkg.tar.zst "$arch/$d/aios.db" "$arch/$d/aios.db.tar.gz")
+      sign "$d"
     done
     tree=$(g write-tree $missing)
     if [ "$tree" = "$(g rev-parse "$base^{tree}")" ] && ! g cat-file -p "$base" | grep -q '^parent '; then

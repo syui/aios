@@ -32,6 +32,8 @@ db() {
   [ -d "$tmp/db-$1" ] && return 0
   mkdir "$tmp/db-$1"
   curl -fsSL --retry 3 "$top/$1/aios.db" -o "$tmp/aios-$1.db"
+  curl -fsSL --retry 3 "$top/$1/aios.db.sig" -o "$tmp/aios-$1.db.sig"
+  bin/dbsig.sh verify "$tmp/aios-$1.db" "$tmp/aios-$1.db.sig" "$CARCH/$1"
   tar -xzf "$tmp/aios-$1.db" -C "$tmp/db-$1"
 }
 

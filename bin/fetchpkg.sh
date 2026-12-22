@@ -14,6 +14,8 @@ repo=repo/$arch/$kind
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 curl -fsSL --retry 3 "$top/$kind/aios.db" -o "$tmp/aios.db"
+curl -fsSL --retry 3 "$top/$kind/aios.db.sig" -o "$tmp/aios.db.sig"
+bin/dbsig.sh verify "$tmp/aios.db" "$tmp/aios.db.sig" "$arch/$kind"
 mkdir "$tmp/db"
 tar -xzf "$tmp/aios.db" -C "$tmp/db"
 mkdir -p "$repo"

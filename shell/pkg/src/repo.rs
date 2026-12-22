@@ -30,6 +30,8 @@ fn sync_cache(root: &Path) -> Result<PathBuf, String> {
         let _ = fs::create_dir_all(root.join("build"));
         sh(Command::new("git").args(["clone", "-q", "--depth", "1", "-b", "main", AIREPO]).arg(&dir))?;
     }
+    // ここから取りこんだものは、送るときにこちらの鍵で署名しなおすので、いま正しく署名されているものだけにする
+    sh(Command::new("bin/dbsig.sh").arg("tree").arg(&dir).arg("aarch64").current_dir(root))?;
     Ok(dir)
 }
 

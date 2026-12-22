@@ -92,8 +92,8 @@ pub fn check(root: &Path, name: &str, bins: &[PathBuf], host: &[Value], linux: b
         Ok(h) => h,
         Err(e) => return fail(e),
     };
-    // aipkg.conf を repo/ (www) に向け、前に取ってきた同じ名前のファイルは消す (同じ版で作りなおしたものも入るように)
-    let prep = format!("sudo sed -i 's#https://git.syui.ai/ai/repo/raw/branch/main/#http://10.0.2.2:8000/#' /etc/aipkg.conf; sudo rm -f /var/cache/aipkg/{}-[0-9]*.pkg.tar.zst", name);
+    // aipkg.conf を repo/ (www) に向け (手元のものにはまだ署名がないので、見ない)、前に取ってきた同じ名前のファイルは消す (同じ版で作りなおしたものも入るように)
+    let prep = format!("sudo sed -i 's#https://git.syui.ai/ai/repo/raw/branch/main/#http://10.0.2.2:8000/#; s/^\\[options\\]$/&\\nSigLevel = Never/' /etc/aipkg.conf; sudo rm -f /var/cache/aipkg/{}-[0-9]*.pkg.tar.zst", name);
     let (code, out, err) = vmpy(root, &["run", &prep, "-t", "60"], &[]);
     if code != 0 {
         return fail(format!("could not point aipkg at repo/: {}{}", out.trim(), err.trim()));

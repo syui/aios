@@ -32,7 +32,7 @@
 // (/var/cache/aipkg にチェックサムの合うものがあれば、それを使う)。root でなくてよい
 use crate::ocistore::{self, Ref};
 use crate::place;
-use crate::{dep_name, die, fetch_any, fetch_pkg, get, list, parse_conf, parse_desc, parse_pkginfo, provider, sha256_file, sha256_hex, tar_reader, write_desc, Desc, CACHE, CONF};
+use crate::{dep_name, die, fetch_pkg, get, list, parse_conf, parse_desc, parse_pkginfo, provider, sha256_file, tar_reader, write_desc, Desc, CACHE, CONF};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -570,9 +570,8 @@ pub fn main(args: &[String]) {
     // (足りないパッケージは closure が言う)
     let mut sync: BTreeMap<String, (usize, Desc)> = BTreeMap::new();
     for (i, r) in repos.iter().enumerate() {
-        match fetch_any(&r.servers, &r.db) {
-            Ok(b) if r.sum.as_ref().is_some_and(|want| *want != sha256_hex(&b)) => die(format!("image: {}: {} does not match DbSha256", r.name, r.db)),
-            Ok(b) => {
+        match r.fetch_db() {
+            Ok((b, _)) => {
                 for (n, desc) in read_db(b) {
                     sync.entry(n).or_insert((i, desc));
                 }

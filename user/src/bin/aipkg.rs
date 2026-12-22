@@ -20,7 +20,9 @@
 // 設定は /etc/aipkg.conf (pacman.conf と同じ書き方で、[repo] の Server と、[options] の NoExtract を読む)。
 // Server のところの db は aios.db (aarch64/rust/aios.db, aarch64/c/aios.db)。aipkg だけの書き方で、ほかの名前なら
 // DbFile = core.db、中身を決めておくなら DbSha256 = HEX (日付で止まった Arch の置き場を x86_64 で使う。db の中に
-// パッケージごとの sha256 があるので、db のハッシュを決めれば、入るものはぜんぶ決まる)。PkgServer は、パッケージだけを
+// パッケージごとの sha256 があるので、db のハッシュを決めれば、入るものはぜんぶ決まる)。ハッシュを決めていない db は、署名
+// (aios.db.sig: lib/dbsig.rs) を確かめる。鍵は ai のもので、ほかの鍵なら SigKey = HEX (ed25519 の公開鍵。いくつでも)、
+// 見ないなら SigLevel = Never ([options] に書けば、そのあとのみな)。file:// だけのところは見ない。PkgServer は、パッケージだけを
 // 先に取りにいく近いミラー (db は取らない。中身は db の sha256 で確かめるので、なくても、ちがっても、Server へ行く)
 // パッケージはメモリにためずに /var/cache/aipkg へ書き (切れたら続きから)、そこから入れる
 /// 出力。読み手がいなくなっても panic しない (書きかえるときは SIGPIPE を無視しているので。main を見る)
@@ -42,6 +44,8 @@ macro_rules! eprintln {
     ($($a:tt)*) => { crate::out(2, format_args!("{}\n", format_args!($($a)*))) };
 }
 
+#[path = "../lib/dbsig.rs"]
+mod dbsig;
 #[path = "../lib/http.rs"]
 mod http;
 #[path = "../lib/meter.rs"]
@@ -285,6 +289,43 @@ struct Repo {
     db: String,
     /// db の sha256 (決めてあれば)
     sum: Option<String>,
+    /// db の署名の鍵 (SigKey。なければ dbsig::KEYS)
+    keys: Vec<[u8; 32]>,
+    /// 署名を見ない (SigLevel = Never)
+    never: bool,
+}
+
+impl Repo {
+    /// db の署名を確かめるか: 中身を決めていないもので、外から取るもの
+    fn signed(&self) -> bool {
+        !self.never && self.sum.is_none() && !self.servers.iter().all(|s| s.starts_with("file://"))
+    }
+
+    /// db を取ってきて確かめる: (db, 署名とその時刻)
+    fn fetch_db(&self) -> Result<(Vec<u8>, Option<(Vec<u8>, u32)>), String> {
+        let mut why = String::new();
+        // db と署名は別に取るので、あいだに新しいものが置かれると合わない: もう 1 度
+        for _ in 0..2 {
+            let db = fetch_any(&self.servers, &self.db).map_err(|e| e.to_string())?;
+            if self.sum.as_ref().is_some_and(|want| *want != sha256_hex(&db)) {
+                return Err(format!("{} does not match DbSha256", self.db));
+            }
+            if !self.signed() {
+                return Ok((db, None));
+            }
+            let file = format!("{}.sig", self.db);
+            let sig = fetch_any(&self.servers, &file).map_err(|e| format!("{}: {}", file, e))?;
+            match self.check(&db, &sig) {
+                Ok(at) => return Ok((db, Some((sig, at)))),
+                Err(e) => why = format!("{}: {}", file, e),
+            }
+        }
+        Err(why)
+    }
+
+    fn check(&self, db: &[u8], sig: &[u8]) -> Result<u32, String> {
+        dbsig::check(db, sig, if self.keys.is_empty() { &dbsig::KEYS } else { &self.keys }, &format!("{}/{}", ARCH, self.name))
+    }
 }
 
 fn read_conf() -> Vec<Repo> {
@@ -294,22 +335,32 @@ fn read_conf() -> Vec<Repo> {
 fn parse_conf(path: &str) -> Vec<Repo> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let mut repos: Vec<Repo> = vec![];
+    let mut never = false;
     for line in text.lines().map(str::trim) {
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
             if name != "options" {
-                repos.push(Repo { name: name.to_string(), servers: vec![], mirrors: vec![], db: DB_FILE.to_string(), sum: None });
+                repos.push(Repo { name: name.to_string(), servers: vec![], mirrors: vec![], db: DB_FILE.to_string(), sum: None, keys: vec![], never });
             }
             continue;
         }
-        if let (Some((k, v)), Some(r)) = (line.split_once('='), repos.last_mut()) {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim() == "SigLevel" {
+            let v = match v.trim() {
+                "Never" => true,
+                "Required" => false,
+                v => die(format!("{}: SigLevel is Required or Never, not {}", path, v)),
+            };
+            *repos.last_mut().map_or(&mut never, |r| &mut r.never) = v;
+        } else if let Some(r) = repos.last_mut() {
             match k.trim() {
                 "Server" => r.servers.push(v.trim().replace("$repo", &r.name).replace("$arch", ARCH)),
                 "PkgServer" => r.mirrors.push(v.trim().replace("$repo", &r.name).replace("$arch", ARCH)),
                 "DbFile" => r.db = v.trim().to_string(),
                 "DbSha256" => r.sum = Some(v.trim().to_lowercase()),
+                "SigKey" => r.keys.push(dbsig::key(v).unwrap_or_else(|| die(format!("{}: SigKey is an ed25519 public key in 64 hex digits", path)))),
                 _ => {}
             }
         }
@@ -961,7 +1012,8 @@ fn remove_with(names: &[String], check_deps: bool) {
         remove_files(files.iter());
         let _ = fs::remove_dir_all(local_dir(name, ver));
         if let Some(text) = saved {
-            let tmp = format!("/tmp/aipkg-{}.install", name);
+            // /tmp には置かない (決まった名前なので、だれかが先に作っておける)
+            let tmp = format!("{}/{}.post_remove", DBPATH, name);
             if fs::write(&tmp, text).is_ok() {
                 run_script(&tmp, "post_remove", &[ver]);
                 let _ = fs::remove_file(&tmp);
@@ -981,12 +1033,21 @@ fn refresh(repos: &[Repo]) {
             println!(":: {} is up to date", r.name);
             continue;
         }
-        match fetch_any(&r.servers, &r.db) {
-            Ok(b) if r.sum.as_ref().is_some_and(|want| *want != sha256_hex(&b)) => {
-                eprintln!("error: failed to update {} ({} does not match DbSha256 in {})", r.name, r.db, CONF);
+        // いまあるものの署名の時刻 (自分で書いた、確かめたあとのもの)。それより古い db は、正しい署名でも入れない (直したものを
+        // 入れさせないように、前の db を出しなおすことができる)
+        let mine = format!("{}.sig", at);
+        let have = fs::read(&at).ok().zip(fs::read(&mine).ok()).and_then(|(db, sig)| r.check(&db, &sig).ok());
+        match r.fetch_db() {
+            Ok((_, Some((_, t)))) if have.is_some_and(|have| t < have) => {
+                eprintln!("error: failed to update {} ({} is older than the one here; delete {} to take it)", r.name, r.db, mine);
             }
-            Ok(b) => {
+            Ok((b, sig)) => {
+                // とちゅうで止まっても、db と合わない署名がのこらないように
+                let _ = fs::remove_file(&mine);
                 fs::write(&at, b).unwrap_or_else(|e| die(e));
+                if let Some((sig, _)) = sig {
+                    fs::write(&mine, sig).unwrap_or_else(|e| die(e));
+                }
                 println!(":: {} is up to date", r.name);
             }
             Err(e) => eprintln!("error: failed to update {} ({})", r.name, e),

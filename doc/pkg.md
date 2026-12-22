@@ -51,7 +51,7 @@ pkg/ のパッケージを最新に保つ aish-pkg (shell/pkg のプラグイン
   ものは PKGBUILD だけ上げ (main に push すると pkg.yml が作る。そのあと pkg_fetch)、ほかは pkg_edit で上げて、それを中に
   入れているものといっしょに pkg_rebuild と同じく作って確かめる。`push`、`dry` も。さいごに、コミットして main に push する
   ファイル (`files`) と次にすること (`next`)
-- `pkg_push`: ai/repo (git.syui.ai) に bin/gitea.sh repo で送る (署名つきの 1 コミット)。写し `build/airepo` とくらべて
+- `pkg_push`: ai/repo (git.syui.ai) に bin/gitea.sh repo で送る (署名つきの 1 コミットと、aios.db の署名)。写し `build/airepo` とくらべて
   変わったもの (new / 上がる) だけ。先に、ほかで送ったもの (ai/repo にあって手元にないものと、ai/repo のほうが新しいもの。
   bin/publish.sh の aikernel や base、CI の firefox など) を repo/aarch64 に取りこみ、aios.db を作りなおす (`adopted`。
   ここで作って確かめたものを置きかえたときはそう書く: 送れば下がるので、送りたければ pkg_edit rebuild で作りなおす)。
@@ -169,6 +169,21 @@ pkg/c/zig.sh が zig に -ffile-prefix-map を渡して `/usr/src/...` に書き
 静的なバイナリには crate がみな入っているので、その license の文もいっしょに配る。pkg/rust/cross.sh の `crate_licenses` が、
 `cargo tree` (そのビルドと同じ `--features`) から名前と版と license と文を `crates.txt` にまとめ、package() で
 `/usr/share/licenses/NAME/crates.txt` に入れる。MIT かほかかを選べるものは MIT の文だけ、同じ文は 1 つに。いまは ailog と aigpt
+
+## aios.db の署名
+
+`ap` は、取ってきた `aios.db` を、そのとなりの `aios.db.sig` で確かめてから使う (user/src/lib/dbsig.rs)。db の中にパッケージ
+ごとの sha256 があるので、db が正しければ、入るものはぜんぶ決まる。
+
+- 署名は GnuPG の、離した署名 (Ed25519)。ai の鍵 (指紋は dbsig.rs の `KEYS`、公開鍵は bin/aios-db.gpg) のものだけを受ける
+- どのリポジトリのものかも署名に入っている (notation `aios-db@syui.ai` が `aarch64/rust` など)。ほかのところの db は、正しい署名でも
+  受けない
+- いまあるものより古い署名の db は入れない (直した穴のある古いパッケージに、もどされないように)
+- `/etc/aipkg.conf` の `SigKey = HEX` で、ほかの人の鍵 (ed25519 の公開鍵) にする。`SigLevel = Never` で見ない。`DbSha256` で中身を
+  決めた db と、file:// だけのところは、署名を見ない
+- つけるのは bin/gitea.sh repo (`bin/dbsig.sh sign DB ARCH/KIND KEY`)。db が前と同じなら、署名もそのまま。bin/mkrootfs.sh、
+  bin/fetchpkg.sh、`ap image` も同じように確かめる
+- たしかめ: `python3 test/dbsig.py` (ほかの鍵、ほかのところ、書きかえ、古いもの、署名なし)
 
 ## x86_64
 

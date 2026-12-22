@@ -129,7 +129,7 @@ def disk(tmp, port):
     os.symlink("/usr/lib/systemd/system/sshd.service", os.path.join(w, "sshd.service"))
     c = os.path.join(r, "etc", "aipkg.conf")
     t = open(c, encoding="utf-8").read()
-    open(c, "w", encoding="utf-8").write(t.replace("https://git.syui.ai/ai/repo/raw/branch/main", "http://10.0.2.2:%d" % port))
+    open(c, "w", encoding="utf-8").write(t.replace("https://git.syui.ai/ai/repo/raw/branch/main", "http://10.0.2.2:%d" % port).replace("[options]\n", "[options]\nSigLevel = Never\n"))
     open(os.path.join(r, "first"), "w").write(FIRST)
     os.chmod(os.path.join(r, "first"), 0o755)
     img = os.path.join(tmp, "root.img")
