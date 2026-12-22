@@ -75,7 +75,8 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 - [x] `tool/aisum` (sha256sum と同じ形)。1 ブロックの計算と詰めものは L3、読み書きは L1。`sha256sum` と答え合わせ
 - [x] `lib/hex` (aihex と aisum が使う)。`prove.sh` は、クレートの `uses` に 1 行 1 つ書いた `lib/` を読む
 - [ ] `lib/bytes` (書き足しの補題。chacha と aisum の同じもの)
-- [ ] パッケージ `aisum` 0.0.1 と、`aihex` の次の版 (いまは 1:0.0.1-1) を、verdict が作ったもので
+- [x] パッケージ `aisum` 0.0.1-1。verdict が作ったもの (`PROVED=フォルダ` で渡し、PKGBUILD のハッシュと比べる)
+- [ ] `aihex` の次の版 (いまは 1:0.0.1-1) も、verdict が作ったもので
 - [x] aisum の速さ (下の「速さ」)。SHA-NI の `asm fn` と、その証明 (ai/lang の main)
 
 ### 段 2

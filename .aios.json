@@ -98,7 +98,8 @@
       },
       "lang": {
         "aihex": "0.0.1",
-        "ailang": "0.0.1"
+        "ailang": "0.0.1",
+        "aisum": "0.0.1"
       }
     },
     "linux": {
@@ -228,7 +229,7 @@
         "pango", "pcre2", "pixman", "postgresql", "pystring", "python", "vlc", "vulkan-loader", "vulkan-tools",
         "wayland", "yaml-cpp"
       ],
-      "x86_64": ["aihex", "ailang", "aivideo", "cef-shim", "nvidia"]
+      "x86_64": ["aihex", "ailang", "aisum", "aivideo", "cef-shim", "nvidia"]
     }
   }
 }

@@ -1,0 +1,27 @@
+# aisum: SHA-256 の和を出す (sha256sum と同じ形)。計算は FIPS 180-4 のとおりと、ai/lang の tool/aisum/proofs で証明してある
+#   配るのは、証明の判定が作った実行ファイル。ai/lang の _commit で tool/prove.sh の base、library、verdict aisum をして、
+#   できたもののフォルダを PROVED で渡す。ここでは _aisum と同じものかを見て、入れるだけ (同じソースからは同じものができる)
+#   SHA-NI の機械語の版 (PROCESSOR) は、AVX-512 のない CPU で動かないので、配らない。動く CPU (AVX2 のあるもの) は ../build.sh
+pkgname=aisum
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='Print SHA-256 sums, proved to follow FIPS 180-4 (ailang, for aios)'
+arch=('x86_64')
+url='https://git.syui.ai/ai/lang'
+license=('custom' 'Apache-2.0')
+_commit=d7307d8890b696b45b526309963dd32a2a658eb8
+_aisum=0a40965eeaa0c8b2068295c35a05cd4025c04da018311b8471b56e1bcef44ddf
+source=("git+https://git.syui.ai/ai/lang#commit=$_commit")
+sha256sums=('SKIP')
+
+build() {
+  echo "$_aisum  ${PROVED:?}/aisum" | sha256sum -c
+}
+
+package() {
+  install -Dm755 "$PROVED/aisum" "$pkgdir/opt/lang/bin/aisum"
+  install -d "$pkgdir/usr/bin"
+  ln -s ../../opt/lang/bin/aisum "$pkgdir/usr/bin/aisum"
+  . "$startdir/../build.sh"
+  lang_notices aisum
+}
