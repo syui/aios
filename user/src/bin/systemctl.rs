@@ -8,11 +8,41 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::process::exit;
 
 /// init に 1 つ頼んで、(終了コード, 本文) を受け取る
 fn ask(cmd: &str, arg: &str) -> (i32, String) {
-    // 返事の FIFO は誰でも作れる /tmp に。init はその持ち主で頼んだ人を見分ける
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let mut text = String::new();
+    let r = UnixStream::connect(unit::CTL).and_then(|mut c| {
+        writeln!(c, "{} {}", cmd, arg)?;
+        c.read_to_string(&mut text)
+    });
+    match r {
+        Ok(_) => {}
+        // 起きているのは前の init かもしれない (このパッケージを入れてから、まだ起動しなおしていない)
+        Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) && old_init() => text = ask_old(cmd, arg),
+        Err(e) => {
+            // init がいない (chroot の中で aipkg が daemon-reload を頼んだときなど)
+            eprintln!("systemctl: init is not reachable ({}): {}", unit::CTL, e);
+            exit(1);
+        }
+    }
+    let (code, body) = text.split_once('\n').unwrap_or((&text, ""));
+    (code.trim().parse().unwrap_or(1), body.to_string())
+}
+
+/// 前の init の口 (FIFO)
+const OLD: &str = "/run/aiinit.ctl";
+
+fn old_init() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::symlink_metadata(OLD).is_ok_and(|m| m.file_type().is_fifo())
+}
+
+/// 前の init に頼む: 返事の FIFO を作って渡す (前の init の動いている機械がなくなったら消す)
+fn ask_old(cmd: &str, arg: &str) -> String {
     let reply = format!("/tmp/.systemctl.{}", std::process::id());
     let c = CString::new(reply.as_str()).unwrap();
     unsafe {
@@ -26,18 +56,17 @@ fn ask(cmd: &str, arg: &str) -> (i32, String) {
     // aipkg が daemon-reload を頼んだときなど)。頼みは 1 行で短いので、そのまま書ける
     let sent = {
         use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(unit::CTL).and_then(|mut f| writeln!(f, "{} {} {}", cmd, arg, reply))
+        fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(OLD).and_then(|mut f| writeln!(f, "{} {} {}", cmd, arg, reply))
     };
     if let Err(e) = sent {
         let _ = fs::remove_file(&reply);
-        eprintln!("systemctl: init is not reachable ({}): {}", unit::CTL, e);
+        eprintln!("systemctl: init is not reachable ({}): {}", OLD, e);
         exit(1);
     }
     let mut text = String::new();
     let _ = fs::File::open(&reply).and_then(|mut f| f.read_to_string(&mut text));
     let _ = fs::remove_file(&reply);
-    let (code, body) = text.split_once('\n').unwrap_or((&text, ""));
-    (code.trim().parse().unwrap_or(1), body.to_string())
+    text
 }
 
 fn find_unit(name: &str) -> Option<unit::Unit> {

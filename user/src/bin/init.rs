@@ -2,7 +2,7 @@
 //
 //   /usr/lib/systemd/system, /etc/systemd/system の *.service を読み、
 //   /etc/systemd/system/multi-user.target.wants にあるものを起動する。
-//   systemctl とは /run/aiinit.ctl (FIFO) で話す。
+//   systemctl とは /run/aiinit.sock で話す (unit::CTL)。
 #[path = "../lib/kmod.rs"]
 mod kmod;
 #[path = "../lib/sysctl.rs"]
@@ -15,7 +15,9 @@ mod users;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use unit::{Restart, Type, Unit};
 
@@ -44,6 +46,8 @@ struct Init {
     svcs: BTreeMap<String, Svc>,
     /// これから起動する予定のもの (After= の相手が入っていたら先に起動する)
     pending: std::collections::BTreeSet<String>,
+    /// 頼まれた電源の操作 (true は再起動): 返事を返してからする
+    power: Option<bool>,
 }
 
 fn now_secs() -> u64 {
@@ -195,7 +199,7 @@ impl Init {
             .into_iter()
             .map(|(n, u)| (n, Svc { unit: u, pid: None, st: St::Inactive, since: now_secs(), exit: None, restart_at: None, stopping: false, restarts: 0 }))
             .collect();
-        Init { svcs, pending: Default::default() }
+        Init { svcs, pending: Default::default(), power: None }
     }
 
     /// name を起動する。依存 (Wants/Requires) も起動し、After にある oneshot は終わるまで待つ
@@ -356,19 +360,16 @@ impl Init {
         o
     }
 
-    /// systemctl からの 1 行: "cmd unit reply-fifo"
-    fn command(&mut self, line: &str) {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        let Some((&reply, rest)) = w.split_last() else { return };
-        let (cmd, arg) = (rest.first().copied().unwrap_or(""), rest.get(1).map(|a| unit::full_name(a)).unwrap_or_default());
-        // 変える操作は root だけ (返事の FIFO の持ち主が頼んだ人)
-        let requester = std::fs::metadata(reply).map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(u32::MAX);
+    /// systemctl からの 1 行 "cmd unit" を、uid の人が: (本文, 終了コード)。電源を切るものは、返事を返してから (power)
+    fn command(&mut self, line: &str, uid: u32) -> (String, i32) {
+        let mut w = line.split_whitespace();
+        let (cmd, arg) = (w.next().unwrap_or(""), w.next().map(unit::full_name).unwrap_or_default());
+        // 変える操作は root だけ
         let read_only = matches!(cmd, "status" | "is-active" | "list-units");
-        if !read_only && requester != 0 {
-            reply_to(reply, "Access denied (run as root).\n", 4);
-            return;
+        if !read_only && uid != 0 {
+            return ("Access denied (run as root).\n".into(), 4);
         }
-        let (out, code) = match cmd {
+        match cmd {
             "start" => res(self.start(&arg, 0)),
             "stop" => res(self.stop(&arg)),
             "restart" => res(self.stop(&arg).and_then(|_| self.start(&arg, 0))),
@@ -396,12 +397,11 @@ impl Init {
                 (String::new(), 0)
             }
             "poweroff" | "reboot" | "halt" => {
-                reply_to(reply, "", 0);
-                self.shutdown(cmd == "reboot");
+                self.power = Some(cmd == "reboot");
+                (String::new(), 0)
             }
             _ => (format!("Unknown command {}\n", cmd), 1),
-        };
-        reply_to(reply, &out, code);
+        }
     }
 
     fn shutdown(&self, reboot: bool) -> ! {
@@ -458,11 +458,78 @@ fn res(r: Result<(), String>) -> (String, i32) {
     }
 }
 
-/// 返事は 1 行目に終了コード、そのあとに本文
-fn reply_to(path: &str, out: &str, code: i32) {
-    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
-        let _ = write!(f, "{}\n{}", code, out);
+/// systemctl の口につないできた人
+struct Client {
+    c: UnixStream,
+    uid: u32,
+    buf: Vec<u8>,
+    since: Instant,
+}
+
+/// systemctl の口。init は 1 本の流れなので、だれのことも待たない (頼みを書かない人は TIMEOUT でやめる)
+struct Door {
+    l: Option<UnixListener>,
+    clients: Vec<Client>,
+}
+
+impl Door {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    /// root でない人が同時につなげる数 (こえたら、つないだところで切る。root の頼みは止めない)
+    const OTHERS: usize = 32;
+    const LINE: usize = 4096;
+
+    fn open() -> Door {
+        let _ = fs::remove_file(unit::CTL);
+        let l = UnixListener::bind(unit::CTL).and_then(|l| {
+            // だれでもつなげる (できることは相手によって決める: command)
+            fs::set_permissions(unit::CTL, std::os::unix::fs::PermissionsExt::from_mode(0o666))?;
+            l.set_nonblocking(true)?;
+            Ok(l)
+        });
+        if let Err(e) = &l {
+            println!("init: {}: {}", unit::CTL, e);
+        }
+        Door { l: l.ok(), clients: Vec::new() }
     }
+
+    fn fds(&self) -> impl Iterator<Item = i32> {
+        self.l.iter().map(|l| l.as_raw_fd()).chain(self.clients.iter().map(|c| c.c.as_raw_fd()))
+    }
+
+    /// 新しい人を入れて、行のそろった人の頼みをきく
+    fn serve(&mut self, init: &mut Init) {
+        while let Some((c, _)) = self.l.as_ref().and_then(|l| l.accept().ok()) {
+            let Some(uid) = peer_uid(&c) else { continue };
+            let full = uid != 0 && self.clients.iter().filter(|c| c.uid != 0).count() >= Self::OTHERS;
+            if !full && c.set_nonblocking(true).is_ok() {
+                self.clients.push(Client { c, uid, buf: Vec::new(), since: Instant::now() });
+            }
+        }
+        self.clients.retain_mut(|c| {
+            let mut b = [0u8; Self::LINE];
+            match c.c.read(&mut b) {
+                Ok(n) if n > 0 => c.buf.extend_from_slice(&b[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                _ => return false,
+            }
+            let Some(i) = c.buf.iter().position(|&b| b == b'\n') else {
+                return c.buf.len() < Self::LINE && c.since.elapsed() < Self::TIMEOUT;
+            };
+            let line = String::from_utf8_lossy(&c.buf[..i]).into_owned();
+            let (out, code) = init.command(&line, c.uid);
+            // 1 行目に終了コード、そのあとに本文。ソケットの箱に入るだけ書く (読まない人を待たない)
+            let _ = c.c.write_all(format!("{}\n{}", code, out).as_bytes());
+            false
+        });
+    }
+}
+
+/// つないだ人の uid (SO_PEERCRED)
+fn peer_uid(c: &UnixStream) -> Option<u32> {
+    let mut cr: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let r = unsafe { libc::getsockopt(c.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cr as *mut _ as *mut libc::c_void, &mut len) };
+    (r == 0).then_some(cr.uid)
 }
 
 /// RTC がその土地の時刻なら (/etc/adjtime の 3 行めが LOCAL: Windows といっしょに使う PC)、カーネルの時計を UTC に直す。
@@ -534,33 +601,18 @@ fn main() {
         }
     }
 
-    // systemctl の窓口
-    let ctl = cstr(unit::CTL);
-    let fd = unsafe {
-        libc::unlink(ctl.as_ptr());
-        libc::mknod(ctl.as_ptr(), libc::S_IFIFO | 0o622, 0);
-        libc::chmod(ctl.as_ptr(), 0o622);
-        libc::open(ctl.as_ptr(), libc::O_RDWR)
-    };
+    let mut door = Door::open();
     // 電源ボタン (systemd-logind の HandlePowerKey)
     let keys = power_keys();
-    let mut buf = String::new();
     loop {
         let pfd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let mut pfds: Vec<libc::pollfd> = std::iter::once(fd).chain(keys.iter().copied()).map(pfd).collect();
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 100) };
-        if n > 0 && pfds[0].revents & libc::POLLIN != 0 {
-            let mut b = [0u8; 4096];
-            let k = unsafe { libc::read(fd, b.as_mut_ptr() as *mut _, b.len()) };
-            if k > 0 {
-                buf.push_str(&String::from_utf8_lossy(&b[..k as usize]));
-                while let Some(i) = buf.find('\n') {
-                    let line: String = buf.drain(..=i).collect();
-                    init.command(line.trim());
-                }
-            }
+        let mut pfds: Vec<libc::pollfd> = keys.iter().copied().chain(door.fds()).map(pfd).collect();
+        unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, 100) };
+        door.serve(&mut init);
+        if let Some(reboot) = init.power {
+            init.shutdown(reboot);
         }
-        for p in pfds[1..].iter().filter(|p| p.revents & libc::POLLIN != 0) {
+        for p in pfds[..keys.len()].iter().filter(|p| p.revents & libc::POLLIN != 0) {
             // struct input_event (24 バイト): type (16)、code (18)、value (20)
             let mut b = [0u8; 24 * 16];
             let k = unsafe { libc::read(p.fd, b.as_mut_ptr() as *mut _, b.len()) };

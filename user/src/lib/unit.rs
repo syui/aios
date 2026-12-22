@@ -5,7 +5,9 @@ use std::fs;
 
 pub const UNIT_DIRS: [&str; 2] = ["/usr/lib/systemd/system", "/etc/systemd/system"];
 pub const WANTS_DIR: &str = "/etc/systemd/system/multi-user.target.wants";
-pub const CTL: &str = "/run/aiinit.ctl";
+/// systemctl と init の口 (AF_UNIX のストリーム)。頼みは "命令 ユニット" の 1 行、返事は終了コードの 1 行と本文。頼んだ人は
+/// SO_PEERCRED で見る
+pub const CTL: &str = "/run/aiinit.sock";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Restart {
