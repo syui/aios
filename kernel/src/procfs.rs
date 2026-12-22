@@ -500,6 +500,8 @@ impl ProcInode {
                 )
             }
             Node::Swaps => crate::swap::proc_swaps(),
+            // 眠っているところ (カーネルの番地) と、ほかの人のシステムコールの引数が見える: /proc/ai/threads と同じ人だけ
+            Node::Threads if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::Threads => crate::sysrq::threads_text(),
             Node::AiThreads | Node::AiBkl | Node::AiHeap | Node::AiProf | Node::AiCtl | Node::AiMem | Node::AiFs | Node::AiTrace | Node::AiFail | Node::AiFw | Node::AiFd(_) | Node::AiStack(_) if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::AiStack(t) => crate::aiproc::ai_stack(t).ok_or(-ENOENT)?,
@@ -519,6 +521,8 @@ impl ProcInode {
             Node::AiWhy => crate::whylog::text(if crate::aiproc::allowed() { None } else { Some(crate::cred::current().uid) }),
             Node::Strace => crate::trace::strace_get(),
             Node::Bkl => crate::lockstat::text(),
+            // dmesg_restrict なら、root と wheel の人 (sudo で見られる人) だけ
+            Node::Kmsg if crate::kmsg::dmesg_restrict() && !crate::aiproc::allowed() => return Err(-EACCES),
             Node::Kmsg => crate::kmsg::text(),
             Node::Sysstat => crate::trace::sysstat(),
             Node::Modules => crate::module::proc_modules(),
@@ -958,7 +962,8 @@ fn user_bytes(p: &mut Proc, start: usize, end: usize) -> Option<Vec<u8>> {
         return None;
     }
     let mut b = alloc::vec![0u8; (end - start).min(64 << 10)];
-    let pt = &mut p.mm().pt;
+    let mm = p.mm_get()?;
+    let pt = &mut mm.get().pt;
     let _h = pt.hold();
     pt.copy_in(&mut b, start)?;
     Some(b)
@@ -1498,7 +1503,7 @@ impl Inode for ProcInode {
         // /proc/PID/mem (mem_rw): 位置は番地。読めたところまで。はじめから読めなければ EIO。カーネルのスレッドは 0
         if let Node::Mem(pid) = self.node {
             let p = leader(pid)?;
-            let Some(mm) = p.mm.as_ref().filter(|_| !p.kthread) else { return Ok(0) };
+            let Some(mm) = p.mm_get() else { return Ok(0) };
             let pt = &mut mm.get().pt;
             let _h = pt.hold();
             let n = pt.read_remote(off, buf);
@@ -1631,7 +1636,7 @@ impl Inode for ProcInode {
         // /proc/PID/mem: 書ける領域に書けたところまで (はじめから書けなければ EIO)
         if let Node::Mem(pid) = self.node {
             let p = leader(pid)?;
-            let Some(mm) = p.mm.as_ref().filter(|_| !p.kthread) else { return Ok(0) };
+            let Some(mm) = p.mm_get() else { return Ok(0) };
             let pt = &mut mm.get().pt;
             let _h = pt.hold();
             let n = pt.write_remote(off, b);
@@ -2259,7 +2264,8 @@ fn stacks_text(tgid: u32) -> alloc::string::String {
             _ => "other",
         };
         let _ = writeln!(out, "thread {} {} sys {} chan {:x} {} utime {}", p.pid, core::str::from_utf8(&p.comm[..n]).unwrap_or("?"), p.last_sys.0, p.chan, st, p.utime);
-        let pt = p.pt();
+        let Some(mm) = p.mm_get() else { continue };
+        let pt = &mut mm.get().pt;
         let _h = pt.hold();
         let name = |pt: &mut crate::vm::PageTable, va: u64| -> Option<alloc::string::String> {
             let (_, v) = pt.find(va as usize)?;

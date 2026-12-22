@@ -1,4 +1,4 @@
-# 守り (AppArmor、監査、capability、seccomp、Landlock、ASLR)
+# 守り (AppArmor、監査、capability、seccomp、Landlock、マウント、ASLR)
 
 Linux と同じ書きかたの決まりで守るしくみ: AppArmor のプロファイル、監査 (NETLINK_AUDIT と auditctl のルール)、
 capability の 5 つの組、seccomp の user notification、Landlock。LSM のつなぎかたとフックの順 (landlock が先) は
@@ -257,6 +257,28 @@ Linux 7.4 の security/landlock/ と同じ ABI 12 (kernel/src/landlock.rs)。`LA
 aibox (doc/tools.md) が使うのは、ファイルの権利の TRUNCATE までと、TCP の connect と bind。`test/landlockabi.c` (127 行:
 入口のたしかめ 78 と、止めかたを子のプロセスで 49。nobody で) は Linux 7.4-rc1 と 1 バイトもちがわない (手本の
 test/linux.config に landlock (CONFIG_LSM は landlock,apparmor) と、ユーザーと UTS の namespace)。
+
+## 特権のない人のマウント
+
+ユーザーの namespace の中の root と、no_new_privs で自分のマウントの namespace だけを持った人は、ブロック装置の上のもの (vfat、
+fuseblk) と fusectl、securityfs、efivarfs をマウントできない (EPERM。Linux の mount_capable: vfs.rs の mount_fs)。ほかのもので
+作ったファイルシステムでは、マウントの印によらず:
+
+- 装置のノードは開けない (EACCES。Linux の SB_I_NODEV)。FUSE のサーバーが言う番号の装置も
+- setuid、setgid、ファイルの capability は、作った人のユーザーの namespace の中でだけ効く (mnt_may_suid)
+- 外から受けついだマウントの読むだけ、nodev、nosuid、noexec、atime は、中では外せない (EPERM。lock_mnt_tree)
+
+たしかめ: `test/usermount.c` (Linux でも 0 failed)。
+
+## みなの置き場 (/tmp)
+
+fs.protected_symlinks、protected_hardlinks、protected_fifos、protected_regular (doc/tools.md の sysctl の表) は、設定がなくても
+はじめから 1。たしかめ: `test/stickylink.c` (Linux でも、1 にすれば 0 failed)。
+
+## カーネルのメッセージと番地
+
+カーネルのメッセージ (dmesg、/proc/kmsg) は root と wheel だけ (kernel.dmesg_restrict = 1)。カーネルの番地とシステムコールの引数が
+見える /proc/threads と /proc/ai も同じ。ほかの /proc と /sys は、番地を 0 で見せる。
 
 ## 番地をずらす (ASLR)
 

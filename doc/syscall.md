@@ -201,9 +201,10 @@ test/kcmp.c は Linux 7.4-rc3 と 44 行同じ (root でも)。
 
 ### syslog (klogctl)
 
-kmsg.rs の輪から Linux の do_syslog と同じに。dmesg_restrict (既定 0) が 0 なら READ_ALL と SIZE_BUFFER はだれでも、ほかは
+kmsg.rs の輪から Linux の do_syslog と同じに。dmesg_restrict (既定 1。Linux の CONFIG_SECURITY_DMESG_RESTRICT と同じ) が 0 なら READ_ALL と SIZE_BUFFER はだれでも、ほかは
 CAP_SYSLOG。行は "<6>[秒.µs] 本文" (aios のメッセージはレベルを持たないので KERN_INFO)。CONSOLE_OFF / ON / LEVEL は
-/proc/sys/kernel/printk の 1 つ目に (aios はシリアルにはいつもみな出す)。/proc/kmsg は読んでも消えない。test/syslog.c は
+/proc/sys/kernel/printk の 1 つ目に (aios はシリアルにはいつもみな出す)。/proc/kmsg は読んでも消えず、dmesg_restrict が 1 なら root と wheel
+だけ (ほかの人は EACCES)。test/syslog.c は
 Linux と root でない形 4 行、root の形 6 行同じ。
 
 ### 小さなもの

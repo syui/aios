@@ -300,9 +300,10 @@ fn exec_depth(
     }
     // LSM: 新しいラベルでこのプログラムを写せるか (だめなら exec のあと SIGSEGV: Linux と同じ)
     bprm.fatal |= !crate::security::bprm_mmap_file(&bprm, &exe, m.uid);
-    // nosuid のマウントのものは setuid / setgid を見ない (Linux の bprm_fill_uid の mnt_may_suid)。ユーザーの namespace の
+    // nosuid のマウントのものと、よその特権のない人が作ったファイルシステムのものは setuid / setgid を見ない (Linux の
+    // bprm_fill_uid の mnt_may_suid)。ユーザーの namespace の
     // 中では、持ち主と組がどちらもその namespace に写っているときだけ (vfsuid_has_mapping と vfsgid_has_mapping)
-    let suid_ok = crate::vfs::mount_flags(exe.trim_start_matches('/')) & crate::vfs::ATTR_NOSUID == 0;
+    let suid_ok = crate::vfs::may_suid(exe.trim_start_matches('/'), &ino);
     let setid_ok = suid_ok && crate::ns::inode_mapped(crate::cred::current(), m.uid, m.gid);
     let setuid = (m.mode & crate::cred::S_ISUID != 0 && setid_ok).then_some(m.uid);
     let setgid = (m.mode & crate::cred::S_ISGID != 0 && m.mode & 0o010 != 0 && setid_ok).then_some(m.gid);

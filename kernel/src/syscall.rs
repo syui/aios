@@ -1650,17 +1650,18 @@ fn sys_sched_getaffinity(pid: i64, len: usize, mask: usize) -> R {
     Ok(8)
 }
 
-/// sched_setaffinity (Linux の順: いないスレッドは ESRCH、持ち主か CAP_SYS_NICE でなければ EPERM、len が 8 より短ければ
+/// sched_setaffinity (Linux の順: 読めなければ EFAULT、いないスレッドは ESRCH、持ち主か CAP_SYS_NICE でなければ EPERM、len が 8 より短ければ
 /// その分だけ読み、動いている CPU がひとつもなければ EINVAL)。自分がいまの CPU で走れなくなったら、ほかへゆずる
 fn sys_sched_setaffinity(pid: i64, len: usize, mask: usize) -> R {
+    // 先に写す (Linux の sys_sched_setaffinity の順。眠ることがあるので、相手をさがすのはそのあと)
+    let mut b = [0u8; 8];
+    let n = len.min(8);
+    proc::current().pt().copy_in(&mut b[..n], mask).ok_or(-EFAULT)?;
     let t = affinity_target(pid)?;
     let c = cred::current();
     if c.euid != t.cred.euid && c.euid != t.cred.uid && !c.capable(cred::CAP_SYS_NICE) {
         return Err(-EPERM);
     }
-    let mut b = [0u8; 8];
-    let n = len.min(8);
-    proc::current().pt().copy_in(&mut b[..n], mask).ok_or(-EFAULT)?;
     let want = u64::from_le_bytes(b) & online_mask();
     if want == 0 {
         return Err(crate::why::inval());
@@ -2039,6 +2040,10 @@ fn sys_munmap(addr: usize, len: usize) -> R {
     if pt.sealed_in(addr, addr.saturating_add(pg_up(len))) {
         return Err(-EPERM);
     }
+    // 領域がもういっぱい (max_map_count) なら、まん中を外して 2 つにはできない
+    if !pt.can_unmap(addr, addr.saturating_add(pg_up(len))) {
+        return Err(-ENOMEM);
+    }
     pt.unmap(addr, addr + pg_up(len));
     Ok(0)
 }
@@ -2146,6 +2151,10 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
         return Err(crate::why::inval());
     }
     let old_end = old.checked_add(old_size.max(PGSIZE)).ok_or(-EFAULT)?;
+    // 動かすと、古い場所を分けて新しい場所を足すので、3 つまでふえる (Linux の mremap の map_count のたしかめ)
+    if !m.pt.has_room(4) && (flags & MREMAP_FIXED != 0 || new_size != old_size) {
+        return Err(-ENOMEM);
+    }
     if flags & MREMAP_FIXED == 0 {
         if new_size == old_size {
             return Ok(old as i64);
@@ -2324,7 +2333,8 @@ fn sys_process_madvise(pidfd: i64, vec: usize, vlen: usize, advice: u64, flags: 
     if remote && !proc::current().cred.capable(crate::cred::CAP_SYS_NICE) {
         return Err(-EPERM);
     }
-    let pt = t.pt();
+    let mm = t.mm_get().ok_or(-ESRCH)?;
+    let pt = &mut mm.get().pt;
     let mut done: usize = 0;
     for (addr, len) in iov {
         if let Err(e) = madvise_in(pt, addr, len, advice) {
@@ -2371,12 +2381,12 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
     let anon_private = |v: &crate::vm::Vma| matches!(v.back, Backing::Anon) && !v.shared;
     let gap = match advice {
         DONTNEED | DONTNEED_LOCKED => {
-            let gap = pt.advise(addr, end, |_| Ok(()), |_| {})?;
+            let gap = pt.check_areas(addr, end, |_| Ok(()))?;
             pt.discard(addr, end);
             gap
         }
-        FREE => pt.advise(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) }, |_| {})?,
-        REMOVE => pt.advise(
+        FREE => pt.check_areas(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) })?,
+        REMOVE => pt.check_areas(
             addr,
             end,
             |v| match &v.back {
@@ -2384,7 +2394,6 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
                 Backing::File { .. } => Err(-EACCES),
                 _ => Err(crate::why::inval()),
             },
-            |_| {},
         )?,
         DONTFORK | DOFORK => pt.advise(addr, end, |_| Ok(()), |v| v.dontcopy = advice == DONTFORK)?,
         WIPEONFORK => pt.advise(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) }, |v| v.wipe = true)?,
@@ -2392,11 +2401,11 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
         POPULATE_READ | POPULATE_WRITE => {
             let write = advice == POPULATE_WRITE;
             let want = if write { crate::vm::PROT_WRITE } else { crate::vm::PROT_READ };
-            let gap = pt.advise(addr, end, |v| if v.prot & want != 0 { Ok(()) } else { Err(crate::why::inval()) }, |_| {})?;
+            let gap = pt.check_areas(addr, end, |v| if v.prot & want != 0 { Ok(()) } else { Err(crate::why::inval()) })?;
             pt.populate(addr, end, write);
             gap
         }
-        DODUMP | COLD | PAGEOUT => pt.advise(addr, end, |v| if matches!(v.back, Backing::Pages { .. }) { Err(crate::why::inval()) } else { Ok(()) }, |_| {})?,
+        DODUMP | COLD | PAGEOUT => pt.check_areas(addr, end, |v| if matches!(v.back, Backing::Pages { .. }) { Err(crate::why::inval()) } else { Ok(()) })?,
         // 先読みの知らせ (Linux の VM_RAND_READ と VM_SEQ_READ: 写しのフォルトの先読みが見る)
         NORMAL | RANDOM | SEQUENTIAL => {
             let ra = [0, crate::vm::RA_RANDOM, crate::vm::RA_SEQ][advice as usize];
@@ -2404,13 +2413,13 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
         }
         // 写したファイルのそこを先読み (Linux の madvise_willneed: ファイルの fadvise の WILLNEED)
         WILLNEED => {
-            let gap = pt.advise(addr, end, |_| Ok(()), |_| {})?;
+            let gap = pt.check_areas(addr, end, |_| Ok(()))?;
             for (ino, off, len) in pt.file_parts(addr, end) {
                 ino.fadvise(WILLNEED, off as u64, len as u64);
             }
             gap
         }
-        _ => pt.advise(addr, end, |_| Ok(()), |_| {})?,
+        _ => pt.check_areas(addr, end, |_| Ok(()))?,
     };
     if gap {
         return Err(-ENOMEM);

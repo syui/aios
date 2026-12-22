@@ -184,6 +184,9 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `kernel.random.boot_id` `kernel.random.uuid` | 読むだけ。この起動の UUID と、読むたびに新しい UUID |
 | `fs.inotify.max_queued_events` `fs.inotify.max_user_watches` | inotify にためておくできごとの数 (こえたら IN_Q_OVERFLOW)、1 つの inotify の watch の数 |
 | `fs.nr_open` | 読むだけ (開けるファイルの数の上限) |
+| `fs.protected_symlinks` `fs.protected_hardlinks` `fs.protected_fifos` `fs.protected_regular` | /tmp のような、だれでも書けて sticky なところで、ほかの人のリンクをたどらない、ほかの人のファイルにハードリンクを作らない、ほかの人の FIFO とファイルを O_CREAT で開かない (Linux の Documentation/admin-guide/sysctl/fs.rst)。既定はどれも 1 (Linux のカーネルは 0 で、systemd が 1 にする) |
+| `kernel.dmesg_restrict` | 1 (既定) なら、カーネルのメッセージを読めるのは root と wheel だけ |
+| `vm.max_map_count` | 1 つのプロセスのメモリの領域の数の上限 (既定 1048576。こえたら mmap などが ENOMEM) |
 | `fs.suid_dumpable` | euid や egid を変えたプロセスの dumpable (0、1、2。既定 0: doc/syscall.md の「dumpable と /proc/PID の持ち主」) |
 | `vm.drop_caches` | 書くだけ (root も読めない)。1 はページのキャッシュ (ext4 のブロックのキャッシュの、だれも写していない書き出しの済んだもの、FUSE の読んだページ)、2 は使われていない名前と inode の覚え (FUSE。サーバーに FORGET が返る)、3 は両方。書くたびに kmsg に「COMM (PID): drop_caches: N」(4 を書くと以後は出さない) |
 | `vm.min_free_kbytes` | 空きがこれを割ったら swap へ回収する (その 4 倍になるまで) |
@@ -206,7 +209,8 @@ sudo sysctl --system                       # /etc/sysctl.conf と /etc/sysctl.d/
   止まるとき)、起動したらまずそこまで進めるので、ネットワークがなくても前の起動より前にはならない
 - RTC には書かない (Windows といっしょに使う PC の時計をこわさない)
 - 時計を変える権限 (CAP_SYS_TIME) だけを持った nobody で動く。NTP の答えは暗号で確かめていない (送った乱数が返ることと、
-  2026 年 12 月より前でないことだけを見る)
+  2026 年 12 月より前でも 15 年より先でもないことを見る)。サーバーが 2 つより多ければ、1 日より大きいずれは、もう 1 つのサーバーが
+  10 秒のうちで同じことを言うときだけ直す
 - `timesyncd -q [SERVER...]` は、ずれを出すだけで直さない。記録は `journalctl -u timesyncd`、合っているかは adjtimex の status
 - test/timesyncd.c (にせのサーバーで、root で)
 

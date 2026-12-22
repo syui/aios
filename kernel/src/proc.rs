@@ -1239,6 +1239,12 @@ impl Proc {
         !self.has_cred_work(CRED_SECCOMP) || self.seccomp_allow.get(nr as usize / 64).is_some_and(|w| w.load(core::sync::atomic::Ordering::Relaxed) >> (nr % 64) & 1 != 0)
     }
 
+    /// アドレス空間を、さわるあいだ持つ (カーネルのスレッドと終わったものは None。Linux の get_task_mm)。ほかのプロセスの
+    /// メモリを読み書きするときに: フォルトで眠るあいだにそのプロセスが終わったり exec したりしても、ページ表が残る
+    pub fn mm_get(&self) -> Option<Shared<Mm>> {
+        self.mm.clone().filter(|_| !self.kthread)
+    }
+
     pub fn siblings(&self) -> impl Iterator<Item = &'static mut Proc> {
         let (tgid, pid) = (self.tgid, self.pid);
         live().filter(move |p| p.state != State::Unused && p.tgid == tgid && p.pid != pid)

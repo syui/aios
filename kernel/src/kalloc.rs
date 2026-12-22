@@ -7,7 +7,7 @@
 // まだ一度も使っていない領域からしか続いたものを作れず、それを使いきるとヒープは足せなかった
 //
 // かたまりの印 (頭のしるし、リストの次と前、大きさ) と参照の数はページの中ではなく、RAM のおしまいに置く表 (ページあたり
-// 10 バイトと 1 ビット。Linux の mem_map のようなもの) に書く。空いているページには触らないので、起動のときに触るのは表の少しだけ
+// 12 バイトと 1 ビット。Linux の mem_map のようなもの) に書く。空いているページには触らないので、起動のときに触るのは表の少しだけ
 // (VM のホストは、触ったところにだけメモリを用意する。頭のページに書くと 4 MiB ごとに 1 ページ触ることになり、2 GiB の
 // VM の起動が 8 秒おそくなった: ホストが 2 MiB ずつ用意するので)。頭のしるしと参照の数だけ 0 で埋め、ほかはしるしのあるところだけ
 // 読む。表の大きさは RAM に合わせる (bss に MAX_RAM の分を置くと、小さな機械でもむだになり、bss のならびも変わる)。
@@ -22,7 +22,7 @@
 use crate::memlayout::{p2v, pg_round_up, phystop, v2p, ram_base, PGSIZE};
 use crate::spinlock::SpinLock;
 use core::ptr;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// いちばん大きなかたまりは 2^MAX_ORDER ページ (4 MiB。Linux の MAX_PAGE_ORDER と同じ。/proc/buddyinfo の列も同じ数)
 pub const MAX_ORDER: usize = 10;
@@ -33,10 +33,10 @@ const HOT_MAX: usize = 256;
 const MAX_PAGES: usize = crate::memlayout::MAX_RAM / PGSIZE;
 /// ページごとの、使っている人の数 (init が RAM のおしまいの表に置く)。大きなロックなしのページフォルト (vm.rs fast_fault)
 /// からも触るので atomic
-static REFS: crate::cell::Early<&'static [AtomicU16]> = crate::cell::Early::new(&[]);
+static REFS: crate::cell::Early<&'static [AtomicU32]> = crate::cell::Early::new(&[]);
 
 // [lockless]
-fn ref_slot(page: *mut u8) -> &'static AtomicU16 {
+fn ref_slot(page: *mut u8) -> &'static AtomicU32 {
     &REFS.get()[(v2p(page as usize) - ram_base()) / PGSIZE]
 }
 
@@ -307,10 +307,10 @@ pub fn init(early: usize) -> Option<*mut u8> {
         resv[j] = (a, b);
         nr += 1;
     }
-    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数に 2 バイト)。
+    // 表は RAM のおしまいに (ページの番号 0..hi で引く: 頭のしるしに 1 ビット、次と前と大きさに 8 バイト、参照の数に 4 バイト)。
     // よける領域にかかれば、その下へ (上に残るすきまは使わない)
     let words = hi.div_ceil(64);
-    let tpages = (words * 8 + hi * 8 + hi * 2).div_ceil(PGSIZE);
+    let tpages = (words * 8 + hi * 8 + hi * 4).div_ceil(PGSIZE);
     let mut top = hi - tpages;
     while let Some(r) = resv[..nr].iter().rev().find(|r| r.0 < top + tpages && r.1 > top) {
         if r.0 < tpages {
@@ -324,8 +324,8 @@ pub fn init(early: usize) -> Option<*mut u8> {
     k.meta = unsafe { base.add(words * 8) } as *mut u64;
     unsafe {
         let refs = base.add(words * 8 + hi * 8);
-        ptr::write_bytes(refs, 0, hi * 2);
-        REFS.set(core::slice::from_raw_parts(refs as *const AtomicU16, hi));
+        ptr::write_bytes(refs, 0, hi * 4);
+        REFS.set(core::slice::from_raw_parts(refs as *const AtomicU32, hi));
     }
     let n = pg_round_up(early) / PGSIZE;
     // early は、よける領域にかからないはじめのところに
@@ -650,9 +650,15 @@ fn alloc_pcp() -> Option<usize> {
     Some(p.pages[p.n] as usize)
 }
 
+/// 参照の数がここまで来たページは、数えるのをやめて、二度と返さない (Linux の refcount_t の飽和: 1 周して 0 に見えれば、まだ
+/// 写しているページを返してしまう。1 ページ漏れるだけのほうがよい)。上に残りの半分があるので、いっしょに足す人がいても 1 周しない
+const REF_SAT: u32 = 1 << 31;
+
 /// 共有する人が増える
 pub fn get(page: *mut u8) {
-    ref_slot(page).fetch_add(1, Ordering::AcqRel);
+    if ref_slot(page).fetch_add(1, Ordering::AcqRel) >= REF_SAT {
+        ref_slot(page).store(REF_SAT + REF_SAT / 2, Ordering::Release);
+    }
 }
 
 /// 共有をやめる。誰も使わなくなったら返す
@@ -660,6 +666,11 @@ pub fn get(page: *mut u8) {
 pub fn put(page: *mut u8) {
     // 最後の 1 人なら返す (fetch_sub の前の値が 1 以下)
     let prev = ref_slot(page).fetch_sub(1, Ordering::AcqRel);
+    if prev >= REF_SAT {
+        // あふれかけたページ: 数はもう正しくないので、返さない
+        ref_slot(page).store(REF_SAT + REF_SAT / 2, Ordering::Release);
+        return;
+    }
     if prev == 0 && POISON.load(Ordering::Relaxed) {
         // 調べもの用: 数が 0 のページ (返したもの、ヒープのもの) をさらに放そうとした。返さずに知らせる
         ref_slot(page).fetch_add(1, Ordering::AcqRel);
@@ -675,7 +686,7 @@ pub fn put(page: *mut u8) {
 
 /// 何人で使っているか
 // [lockless]
-pub fn refs(page: *mut u8) -> u16 {
+pub fn refs(page: *mut u8) -> u32 {
     ref_slot(page).load(Ordering::Acquire)
 }
 

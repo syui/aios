@@ -908,6 +908,29 @@ pub struct Mount {
     ro: bool,
     /// ほかのマウントの印 (Linux の MOUNT_ATTR_*: ATTR_NOSUID など。読むだけは ro に)
     attrs: u32,
+    /// 外せない印 (Linux の MNT_LOCK_*: 特権のない人が写したマウントの namespace へ、外から受けついだもの: lock_attrs)。
+    /// ATTR_ATIME があれば atime のしかたも変えられない
+    locked: u32,
+}
+
+impl Mount {
+    /// いまの印をみな外せなくする (Linux の lock_mnt_tree)
+    fn lock_attrs(&mut self) {
+        self.locked |= self.attrs & (ATTR_NOSUID | ATTR_NODEV | ATTR_NOEXEC) | if self.ro { ATTR_RDONLY } else { 0 } | ATTR_ATIME;
+    }
+
+    /// 印を attrs (ATTR_RDONLY も) に。外せない印が外れるなら EPERM (Linux の can_change_locked_flags)
+    fn set_attrs(&mut self, attrs: u32) -> Result<(), i64> {
+        const ATIME: u32 = ATTR_ATIME | ATTR_NODIRATIME;
+        let keep = self.locked & !ATTR_ATIME;
+        if attrs & keep != keep || (self.locked & ATTR_ATIME != 0 && (attrs ^ self.attrs) & ATIME != 0) {
+            return Err(-crate::cred::EPERM);
+        }
+        self.ro = attrs & ATTR_RDONLY != 0;
+        self.attrs = attrs & !ATTR_RDONLY;
+        note_attrs(self.attrs, &self.root);
+        Ok(())
+    }
 }
 
 /// マウントの印 (mount_setattr と fsmount の MOUNT_ATTR_* と同じ値。mount(2) の MS_* はここへ写す)
@@ -967,15 +990,40 @@ pub fn fs_opts(fs: usize) -> String {
 }
 
 /// 自分のマウントの namespace の中で作ったファイルシステムの、(ユーザーの namespace の番号 (Linux の sb->s_user_ns)、マウント
-/// の namespace の番号)。マウントごとに新しくできる tmpfs と devpts が置く。ここにないものは、はじめのところのもの
-static FS_OWNER: Bkl<alloc::collections::BTreeMap<usize, (u64, u64)>> = Bkl::new(alloc::collections::BTreeMap::new());
+/// の namespace の番号、特権のない人が作ったか)。マウントごとに新しくできる tmpfs、devpts、FUSE が置く。ここにないものは、
+/// はじめのところのもの
+static FS_OWNER: Bkl<alloc::collections::BTreeMap<usize, (u64, u64, bool)>> = Bkl::new(alloc::collections::BTreeMap::new());
+
+/// いまのプロセスが、外の (はじめのユーザーの namespace の) CAP_SYS_ADMIN を持つか。ユーザーの namespace の中の root と、
+/// no_new_privs で自分のマウントの namespace を持っただけの人 (sysfile::may_mount) は持たない
+fn global_admin() -> bool {
+    crate::proc::try_current().is_none_or(|p| p.cred.ns.user.is_none() && p.cred.capable_noaudit(crate::cred::CAP_SYS_ADMIN))
+}
 
 /// いまのプロセスが、新しいファイルシステム fs を作った
 pub fn set_fs_owner(fs: usize) {
-    let c = crate::cred::current();
-    if c.ns.mnt.is_some() {
-        FS_OWNER.get().insert(fs, (c.ns.user_id(), c.ns.mnt_id()));
+    let (c, admin) = (crate::cred::current(), global_admin());
+    if c.ns.mnt.is_some() || !admin {
+        FS_OWNER.get().insert(fs, (c.ns.user_id(), c.ns.mnt_id(), !admin));
     }
+}
+
+/// path (たどったあと) の装置のノード ino を開いてよいか (Linux の may_open_dev): nodev のマウントのものと、特権のない人が
+/// 作ったファイルシステムのもの (SB_I_NODEV: マウントの印を変えても bind しても開けない) はだめ。FUSE の中の装置の番号は
+/// サーバーの言うままなので、開けると生のディスクが読み書きできてしまう。devpts の端末は、カーネルが作ったものなのでよい
+pub fn may_open_dev(path: &str, ino: &InodeRef) -> bool {
+    mount_flags(path) & ATTR_NODEV == 0 && (ino.own_dev() || !FS_OWNER.get().get(&ino.id().0).is_some_and(|o| o.2))
+}
+
+/// path (たどったあと) のプログラム ino の setuid / setgid のビットとファイルの capability を見てよいか (Linux の
+/// mnt_may_suid): nosuid のマウントのものと、特権のない人が作ったファイルシステムのもの (作った人のユーザーの namespace の
+/// 中でなら、よい) はだめ
+pub fn may_suid(path: &str, ino: &InodeRef) -> bool {
+    mount_flags(path) & ATTR_NOSUID == 0
+        && match FS_OWNER.get().get(&ino.id().0) {
+            Some(&(user, _, true)) => user != crate::ns::INIT_USER && crate::cred::current().ns.user_id() == user,
+            _ => true,
+        }
 }
 
 /// いまのプロセスが、ファイルシステム fs をまるごと変えてよいか (Linux の ns_capable(sb->s_user_ns, CAP_SYS_ADMIN))。
@@ -983,7 +1031,7 @@ pub fn set_fs_owner(fs: usize) {
 /// 作ったマウントの namespace (may_mount) からも、そこで作ったものだけ
 pub fn may_change_sb(fs: usize) -> bool {
     let c = crate::cred::current();
-    let (user, mnt) = FS_OWNER.get().get(&fs).copied().unwrap_or((crate::ns::INIT_USER, crate::ns::INIT_MNT));
+    let (user, mnt, _) = FS_OWNER.get().get(&fs).copied().unwrap_or((crate::ns::INIT_USER, crate::ns::INIT_MNT, false));
     (c.no_new_privs && mnt != crate::ns::INIT_MNT && mnt == c.ns.mnt_id()) || crate::ns::ns_capable(c, user, crate::cred::CAP_SYS_ADMIN)
 }
 
@@ -1111,17 +1159,26 @@ pub fn sb_readonly(fs: usize) -> bool {
     sb_ro(fs)
 }
 
-/// いまの表を写した新しい namespace (unshare / clone の CLONE_NEWNS)。写したマウントは新しい番号 (Linux の copy_tree)
+/// いまの表を写した新しい namespace (unshare / clone の CLONE_NEWNS)。写したマウントは新しい番号 (Linux の copy_tree)。
+/// 持ち主のユーザーの namespace がもとの表とちがうか、特権のない人 (no_new_privs) が作るなら、受けついだマウントの nodev、
+/// nosuid、noexec、読むだけ、atime は、中では外せない (Linux の copy_mnt_ns の lock_mnt_tree)
 pub fn new_mnt_ns(id: u64, owner: u64) -> Rc<MountNs> {
     let from = current_mnt();
+    let lock = owner != from.owner || !global_admin();
     // 根のマウントから番号をつける (Linux の copy_tree: 根がいちばん小さい。listmount は番号の順)
     let root_id = new_mnt_id();
     let mut list = from.list.borrow().clone();
     for m in list.iter_mut() {
         m.id = new_mnt_id();
+        if lock {
+            m.lock_attrs();
+        }
     }
     let top = from.top.borrow().clone().map(|mut m| {
         m.id = root_id;
+        if lock {
+            m.lock_attrs();
+        }
         m
     });
     let view = alloc::boxed::Box::new(View::new());
@@ -1181,8 +1238,14 @@ pub fn mount_nodev_data(name: &str, data: &str) -> Result<InodeRef, i64> {
 
 /// 種類が name のファイルシステムの根を新しく作る (mount(2) と fsconfig の FSCONFIG_CMD_CREATE): 装置のないものは
 /// data から、ブロック装置の上のものは、もと (source) と読むだけかも
+/// 特権のない人 (global_admin でない) がマウントできないものは EPERM (Linux の mount_capable: FS_USERNS_MOUNT のないもの)。
+/// ブロック装置の上のもの (vfat、fuseblk) は、装置を開く許しを見ずに開くので、みな
 pub fn mount_fs(name: &str, source: Option<&str>, data: &str, ro: bool) -> Result<InodeRef, i64> {
-    match find_fs(name)? {
+    let f = find_fs(name)?;
+    if (matches!(f, FsMount::Dev(_)) || matches!(fs_base(name), "fusectl" | "securityfs" | "efivarfs")) && !global_admin() {
+        return Err(-crate::cred::EPERM);
+    }
+    match f {
         FsMount::Nodev(f) => f(data),
         FsMount::Dev(f) => f(source, data, ro),
     }
@@ -1226,7 +1289,7 @@ pub fn mount_ro(path: &str, fsroot: InodeRef, source: &str, fstype: &str, ro: bo
             return Err(-16);
         }
     }
-    mount_at(path, fsroot, "/", source, fstype, ro, attrs)
+    mount_at(path, fsroot, "/", source, fstype, ro, attrs, 0)
 }
 
 /// bind マウント (MS_BIND): src (先頭 / なし、たどったあと) の root (ディレクトリかファイル。path も同じ種類) を path に。mountinfo の root の欄と、
@@ -1234,7 +1297,7 @@ pub fn mount_ro(path: &str, fsroot: InodeRef, source: &str, fstype: &str, ro: bo
 /// recursive (MS_REC) なら、src の下のマウント (src をふくむマウントより上に重なっているもの) も写して、path の下の同じ
 /// ところへ (Linux の copy_tree。写すのは置く前: path が src の下でも、置いたものは写さない)。知らせは上から
 pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32, recursive: bool) -> Result<(), i64> {
-    let (root_path, source, fstype, from_attrs, _) = bind_source(src);
+    let (root_path, source, fstype, from_attrs, from_ro, locked) = bind_source(src);
     let subs: Vec<Mount> = if recursive {
         let ns = current_mnt();
         let l = ns.list.borrow();
@@ -1243,7 +1306,7 @@ pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32, r
     } else {
         Vec::new()
     };
-    mount_at(path, root, &root_path, &source, &fstype, ro, attrs | from_attrs)?;
+    mount_at(path, root, &root_path, &source, &fstype, ro || from_ro, attrs | from_attrs, locked)?;
     if subs.is_empty() {
         return Ok(());
     }
@@ -1263,20 +1326,20 @@ pub fn mount_bind(path: &str, root: InodeRef, src: &str, ro: bool, attrs: u32, r
     Ok(())
 }
 
-/// src (たどったあと) をふくむマウントの、bind したときの (root の欄, もと, 種類, 印, 読むだけ)。印はもとのマウントのものを
-/// 受けつぐ (Linux の clone_mnt)
-fn bind_source(src: &str) -> (String, String, String, u32, bool) {
+/// src (たどったあと) をふくむマウントの、bind したときの (root の欄, もと, 種類, 印, 読むだけ, 外せない印)。印はもとの
+/// マウントのものを受けつぐ (Linux の clone_mnt)
+fn bind_source(src: &str) -> (String, String, String, u32, bool, u32) {
     {
         let ns = current_mnt();
         let l = ns.list.borrow();
         let top = ns.top.borrow();
-        let (rp, source, fstype, target, attrs, ro) = match containing(&l, src, l.len()) {
-            Some(i) => (l[i].root_path.clone(), l[i].source.clone(), l[i].fstype.clone(), l[i].target.clone(), l[i].attrs, l[i].ro),
+        let (rp, source, fstype, target, attrs, ro, locked) = match containing(&l, src, l.len()) {
+            Some(i) => (l[i].root_path.clone(), l[i].source.clone(), l[i].fstype.clone(), l[i].target.clone(), l[i].attrs, l[i].ro, l[i].locked),
             None => match &*top {
-                Some(t) => (t.root_path.clone(), t.source.clone(), t.fstype.clone(), String::new(), t.attrs, t.ro),
+                Some(t) => (t.root_path.clone(), t.source.clone(), t.fstype.clone(), String::new(), t.attrs, t.ro, t.locked),
                 None => {
                     let (s, t) = ROOT_INFO.get().clone();
-                    (String::from("/"), s, t, String::new(), 0, false)
+                    (String::from("/"), s, t, String::new(), 0, false, 0)
                 }
             },
         };
@@ -1288,7 +1351,7 @@ fn bind_source(src: &str) -> (String, String, String, u32, bool) {
         } else {
             alloc::format!("{}/{}", rp, rel)
         };
-        (rp, source, fstype, attrs, ro)
+        (rp, source, fstype, attrs, ro, locked)
     }
 }
 
@@ -1302,12 +1365,12 @@ fn containing(l: &[Mount], path: &str, before: usize) -> Option<usize> {
     l[..before].iter().enumerate().filter(|(_, m)| under(path, &m.target)).max_by_key(|(_, m)| m.target.len()).map(|(i, _)| i)
 }
 
-fn mount_at(path: &str, fsroot: InodeRef, root_path: &str, source: &str, fstype: &str, ro: bool, attrs: u32) -> Result<(), i64> {
+fn mount_at(path: &str, fsroot: InodeRef, root_path: &str, source: &str, fstype: &str, ro: bool, attrs: u32, locked: u32) -> Result<(), i64> {
     let ns = current_mnt();
     let (target, dir) = lookup("", path, true)?;
     note_attrs(attrs, &fsroot);
     let id = new_mnt_id();
-    ns.list.borrow_mut().push(Mount { id, at: dir.id(), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs });
+    ns.list.borrow_mut().push(Mount { id, at: dir.id(), root: fsroot, root_path: root_path.into(), source: source.into(), target, fstype: fstype.into(), ro, attrs, locked });
     mounts_changed(&ns);
     mnt_note(&ns, id, notify::FS_MNT_ATTACH);
     Ok(())
@@ -1411,9 +1474,7 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool) -> Result<(),
         if sb && !may_change_sb(m.root.id().0) {
             return Err(-crate::cred::EPERM);
         }
-        m.ro = ro;
-        m.attrs = attrs & !ATTR_RDONLY | if keep_atime { m.attrs & (ATTR_ATIME | ATTR_NODIRATIME) } else { 0 };
-        note_attrs(m.attrs, &m.root);
+        m.set_attrs(attrs | if keep_atime { m.attrs & (ATTR_ATIME | ATTR_NODIRATIME) } else { 0 })?;
         m.root.id().0
     };
     if sb {
@@ -1753,7 +1814,7 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_id: (usize, u64)) -> Res
                 }
                 None => {
                     let (source, fstype) = ROOT_INFO.get().clone();
-                    Mount { id, at: (0, 0), root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0 }
+                    Mount { id, at: (0, 0), root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0 }
                 }
             }
         }
@@ -1823,7 +1884,7 @@ pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs:
     detached_sweep();
     note_attrs(attrs, &root);
     let id = new_mnt_id();
-    let m = Mount { id, at: (0, 0), root, root_path: "/".into(), source: source.into(), target: String::new(), fstype: fstype.into(), ro, attrs };
+    let m = Mount { id, at: (0, 0), root, root_path: "/".into(), source: source.into(), target: String::new(), fstype: fstype.into(), ro, attrs, locked: 0 };
     DETACHED.get().insert(id, Detached { mounts: alloc::vec![m], file: None });
     id
 }
@@ -1842,9 +1903,9 @@ pub fn detached_clone(path: &str, ino: InodeRef, recursive: bool) -> Result<u32,
         return Err(crate::why::inval());
     }
     detached_sweep();
-    let (root_path, source, fstype, attrs, ro) = bind_source(path);
+    let (root_path, source, fstype, attrs, ro, locked) = bind_source(path);
     let id = new_mnt_id();
-    let mut mounts = alloc::vec![Mount { id, at: (0, 0), root: ino, root_path, source, target: String::new(), fstype, ro, attrs }];
+    let mut mounts = alloc::vec![Mount { id, at: (0, 0), root: ino, root_path, source, target: String::new(), fstype, ro, attrs, locked }];
     if recursive {
         let ns = current_mnt();
         for m in ns.list.borrow().iter().filter(|m| m.target != path && under(&m.target, path)) {
@@ -1960,13 +2021,14 @@ pub fn mount_root(path: &str) -> Option<(InodeRef, String)> {
 }
 
 /// マウントの根 path の印を変える (mount_setattr: set を足して clr を外す。ATTR_RDONLY は読むだけ)。recursive なら下の
-/// マウントも。根でなければ EINVAL
+/// マウントも。根でなければ EINVAL、外せない印 (Mount::locked) が外れるなら、どれも変えずに EPERM
 pub fn set_mount_attrs(path: &str, set: u32, clr: u32, recursive: bool) -> Result<(), i64> {
+    let want = |m: &Mount| ((m.attrs | if m.ro { ATTR_RDONLY } else { 0 }) & !clr) | set;
+    // 先にみな見て (写しで)、だめなものがなければ変える (Linux の mount_setattr_prepare)
+    let check = |m: &Mount| m.clone().set_attrs(want(m));
     let apply = |m: &mut Mount| {
-        let a = ((m.attrs | if m.ro { ATTR_RDONLY } else { 0 }) & !clr) | set;
-        m.ro = a & ATTR_RDONLY != 0;
-        m.attrs = a & !ATTR_RDONLY;
-        note_attrs(m.attrs, &m.root);
+        let a = want(m);
+        let _ = m.set_attrs(a);
     };
     let ns = current_mnt();
     if let Some(id) = detached_id(path) {
@@ -1976,24 +2038,31 @@ pub fn set_mount_attrs(path: &str, set: u32, clr: u32, recursive: bool) -> Resul
         let d = DETACHED.get();
         let t = d.get_mut(&id).ok_or_else(crate::why::inval)?;
         let n = if recursive { t.mounts.len() } else { 1 };
+        t.mounts.iter().take(n).try_for_each(check)?;
         t.mounts.iter_mut().take(n).for_each(apply);
         return Ok(());
+    }
+    let below = |m: &Mount| m.target != path && under(&m.target, path);
+    if recursive {
+        ns.list.borrow().iter().filter(|m| below(m)).try_for_each(check)?;
     }
     if path.is_empty() {
         let mut top = ns.top.borrow_mut();
         let t = top.get_or_insert_with(|| {
             let (source, fstype) = ROOT_INFO.get().clone();
-            Mount { id: ns.root_id.get(), at: (0, 0), root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0 }
+            Mount { id: ns.root_id.get(), at: (0, 0), root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0 }
         });
+        check(t)?;
         apply(t);
     } else {
         let mut l = ns.list.borrow_mut();
         let i = l.iter().rposition(|m| m.target == path).ok_or_else(crate::why::inval)?;
+        check(&l[i])?;
         apply(&mut l[i]);
     }
     if recursive {
         let mut l = ns.list.borrow_mut();
-        for m in l.iter_mut().filter(|m| m.target != path && under(&m.target, path)) {
+        for m in l.iter_mut().filter(|m| below(m)) {
             apply(m);
         }
     }
@@ -3080,6 +3149,45 @@ pub fn lookup_at(dir: &InodeRef, dir_path: &str, path: &str, follow: bool) -> Re
     walk(Some((dir.clone(), dir_path.trim_matches('/').to_string())), rel, follow, &mut Trace { ok: false, dirs: Vec::new(), gates: Vec::new(), prefixes: Vec::new(), abs: false })
 }
 
+/// /proc/sys/fs の protected_symlinks、protected_hardlinks、protected_fifos、protected_regular (Linux の fs/namei.c)。Linux の
+/// カーネルのはじめの値は 0 で、systemd の 50-default.conf が 1 にする。aios は、設定がなくても守られるように、はじめから 1
+pub static PROTECTED_SYMLINKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+pub static PROTECTED_HARDLINKS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+pub static PROTECTED_FIFOS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+pub static PROTECTED_REGULAR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+
+/// みなの置き場 (/tmp のように、だれでも書けて sticky なもの) か
+fn shared(dir: &Meta) -> bool {
+    dir.mode & (crate::cred::S_ISVTX | 0o002) == crate::cred::S_ISVTX | 0o002
+}
+
+/// パスの最後の名前のリンク link をたどってよいか (Linux の may_follow_link): みなの置き場 dir にあるリンクは、自分のものか、
+/// dir の持ち主のもの (root の書くはずの名前に先にリンクを置いて、ほかのファイルに書かせることができないように)
+pub fn may_follow_link(dir: &Meta, link: &Meta) -> Result<(), i64> {
+    if PROTECTED_SYMLINKS.load(core::sync::atomic::Ordering::Relaxed) == 0 || !shared(dir) || link.uid == dir.uid || link.uid == crate::cred::current().fsuid {
+        return Ok(());
+    }
+    Err(-crate::cred::EACCES)
+}
+
+/// O_CREAT の open が、もうある ino を開いてよいか (Linux の may_create_in_sticky): sticky なディレクトリ dir の、ほかの人が先に
+/// 作った FIFO とふつうのファイルは、作ったつもりで開かない
+pub fn may_create_in_sticky(dir: &Meta, ino: &Meta) -> Result<(), i64> {
+    let level = match ino.mode & S_IFMT {
+        S_IFREG => &PROTECTED_REGULAR,
+        S_IFIFO => &PROTECTED_FIFOS,
+        _ => return Ok(()),
+    }
+    .load(core::sync::atomic::Ordering::Relaxed);
+    if level == 0 || dir.mode & crate::cred::S_ISVTX == 0 || ino.uid == dir.uid || ino.uid == crate::cred::current().fsuid {
+        return Ok(());
+    }
+    if dir.mode & 0o002 != 0 || dir.mode & 0o020 != 0 && level >= 2 {
+        return Err(-crate::cred::EACCES);
+    }
+    Ok(())
+}
+
 /// 文字の上で畳んでも Linux と同じ答えになるパス: 名前のあとの .. がなく (先頭の .. は基準のディレクトリを戻る
 /// だけ: 基準はたどったあとのパスなので、文字の上で戻ってよい)、最後が / や /. でない (name/ と name/. は、
 /// name がディレクトリでなければならず、リンクならたどる)。ほかは lookup_resolve で 1 つずつ
@@ -3152,8 +3260,12 @@ fn walk_once(mut start: Option<(InodeRef, String)>, mut path: String, follow: bo
             let nm = next.meta();
             if nm.mode & S_IFMT == S_IFLNK && (!last || follow) {
                 // リンクの中身が変わるのは消して作りなおすとき (names_changed) なので、たどった答えも覚えてよい。
-                // 魔法のリンク (/proc/self/fd/N) は覚えない
+                // 魔法のリンク (/proc/self/fd/N) と、たどってよいかが人でかわるもの (may_follow_link) は覚えない
                 next.may_follow()?;
+                if last && shared(&m) {
+                    t.ok = false;
+                    may_follow_link(&m, &nm).map_err(|e| crate::why::at(e, &walked, c))?;
+                }
                 if let Some((p, ino)) = next.magic_link() {
                     t.ok = false;
                     if last {
@@ -3552,6 +3664,9 @@ fn resolve_once(start: (InodeRef, String), path: &str, follow: bool, resolve: u6
                 return Err(crate::why::at(-ELOOP, &w, &c));
             }
             next.may_follow()?;
+            if last {
+                may_follow_link(&m, &next.meta()).map_err(|e| crate::why::at(e, &w, &c))?;
+            }
             if let Some((p, ino)) = next.magic_link() {
                 if no_magic {
                     return Err(-ELOOP);

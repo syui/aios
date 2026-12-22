@@ -1529,7 +1529,8 @@ fn regs(v: &mut Vec<u8>, tf: &crate::trap::TrapFrame, mask: u64) {
     }
 }
 
-/// PERF_RECORD_SAMPLE (Linux の perf_output_sample の順)。ip と addr はユーザーのもの
+/// PERF_RECORD_SAMPLE (Linux の perf_output_sample の順)。ip と addr はユーザーのもの。割り込みから呼ぶので、ユーザーの
+/// スタックは、いま写っているところだけ読む (フォルトで眠らない: Linux の __copy_from_user_inatomic)
 fn sample_record(ev: &Event, tf: &crate::trap::TrapFrame, addr: u64, period: u64) -> Vec<u8> {
     let me = proc::current();
     let st = ev.sample_type;
@@ -1574,7 +1575,7 @@ fn sample_record(ev: &Event, tf: &crate::trap::TrapFrame, addr: u64, period: u64
         let mut fp = tf.fp();
         while ips.len() <= ev.max_stack as usize && fp != 0 && fp & 7 == 0 {
             let mut b = [0u8; 16];
-            if me.pt().copy_in(&mut b, fp as usize).is_none() {
+            if !me.pt().copy_in_nofault(fp as usize, &mut b) {
                 break;
             }
             let (next, lr) = (u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..].try_into().unwrap()));
@@ -1607,7 +1608,7 @@ fn sample_record(ev: &Event, tf: &crate::trap::TrapFrame, addr: u64, period: u64
             while got < size {
                 let a = tf.sp() as usize + got;
                 let n = (PG - a % PG).min(size - got);
-                if me.pt().copy_in(&mut b[got..got + n], a).is_none() {
+                if !me.pt().copy_in_nofault(a, &mut b[got..got + n]) {
                     break;
                 }
                 got += n;

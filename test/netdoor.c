@@ -3,6 +3,7 @@
 //   TCP 8000 AF_INET のどこでも、8001 AF_INET の 10.0.9.15、8002 AF_INET6 の v6only、8003 AF_INET6 の両方、8005 と 8006 は
 //   1 文字読んでからたくさん書いて閉じる (窓が 0 の相手: 孤児)。UDP 7000 と 7006 (AF_INET6)。UDP 7000 に 1 文字の命令:
 //   Q 終わる、A IPv6 の番地の数、O 孤児の数、M いまの空きメモリ
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>

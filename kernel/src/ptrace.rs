@@ -94,6 +94,15 @@ fn traced(t: &'static mut Proc, stopped: bool) -> Result<&'static mut Proc, i64>
     Ok(t)
 }
 
+/// 自分のメモリを写したあと: 写すあいだにフォルトで眠ると、tracee が殺されて終わり、t がほかのものになっているかも
+/// しれない。まだ止まっている tid の tracee か
+fn still(t: &mut Proc, tid: u32) -> Result<(), i64> {
+    if t.pid != tid || t.ptracer != proc::current().tgid || t.pt_status == 0 || t.pt_tf.is_null() || t.pt_resume.is_some() {
+        return Err(-ESRCH);
+    }
+    Ok(())
+}
+
 /// 続けさせる (CONT、SYSCALL、SINGLESTEP、DETACH): シグナルは 0〜64 (でなければ EIO)。SINGLESTEP は 1 命令ずつに
 /// (はじめてなら SPSR.SS を 1 に: Linux の user_enable_single_step。もう 1 命令ずつなら SS はそのまま)、ほかはやめる
 fn resume(t: &mut Proc, sig: usize, syscall: bool, step: bool) -> R {
@@ -165,6 +174,7 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
     }
     let tid = if pid > 0 { crate::ns::to_global(pid as u32) } else { None };
     let t = tid.and_then(proc::find_thread).ok_or(-ESRCH)?;
+    let tid = t.pid;
     match req {
         PTRACE_ATTACH | PTRACE_SEIZE => return attach(t, req == PTRACE_SEIZE, addr, data),
         // KILL と INTERRUPT は止まっていなくても
@@ -233,6 +243,7 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
         PTRACE_SETSIGINFO => {
             let mut b = [0u8; 128];
             proc::get_user(data, &mut b)?;
+            still(t, tid)?;
             t.pt_info = signal::siginfo_from(&b);
             Ok(0)
         }
@@ -255,7 +266,11 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
 /// struct ptrace_peeksiginfo_args { u64 off; u32 flags; s32 nr; }。読めた数 (はじめの 1 つが書けなければ EFAULT)
 fn peek_siginfo(t: &Proc, args: usize, out: usize) -> R {
     let mut b = [0u8; 16];
+    let tid = t.pid;
     proc::get_user(args, &mut b).map_err(|_| -EFAULT)?;
+    if t.pid != tid {
+        return Err(-ESRCH);
+    }
     let off = u64::from_le_bytes(b[0..8].try_into().unwrap());
     let flags = u32::from_le_bytes(b[8..12].try_into().unwrap());
     let nr = i32::from_le_bytes(b[12..16].try_into().unwrap());
@@ -275,7 +290,7 @@ fn peek_siginfo(t: &Proc, args: usize, out: usize) -> R {
 
 /// tracee のメモリを読む (Linux の ptrace_access_vm: /proc/PID/mem と同じ道)。読めたバイト数
 fn remote(t: &Proc, addr: usize, buf: &mut [u8], _write: bool) -> usize {
-    let Some(mm) = t.mm.as_ref().filter(|_| !t.kthread) else { return 0 };
+    let Some(mm) = t.mm_get() else { return 0 };
     let pt = &mut mm.get().pt;
     let _h = pt.hold();
     pt.read_remote(addr, buf)
@@ -283,7 +298,7 @@ fn remote(t: &Proc, addr: usize, buf: &mut [u8], _write: bool) -> usize {
 
 /// tracee のメモリに書く (FOLL_FORCE: コードにも。vm::PageTable::poke_remote)。書けたバイト数
 fn poke(t: &Proc, addr: usize, buf: &[u8]) -> usize {
-    let Some(mm) = t.mm.as_ref().filter(|_| !t.kthread) else { return 0 };
+    let Some(mm) = t.mm_get() else { return 0 };
     let pt = &mut mm.get().pt;
     let _h = pt.hold();
     pt.poke_remote(addr, buf)
@@ -331,8 +346,10 @@ fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
         NT_ARM_SYSTEM_CALL => 4,
         _ => return Err(-EINVAL),
     };
+    let tid = t.pid;
     let mut v = [0u8; 16];
     proc::current().pt().copy_in(&mut v, iov).ok_or(-EFAULT)?;
+    still(t, tid)?;
     let base = u64::from_le_bytes(v[..8].try_into().unwrap()) as usize;
     let len = (u64::from_le_bytes(v[8..].try_into().unwrap()) as usize).min(size);
     if note == NT_PRFPREG {
@@ -340,6 +357,7 @@ fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
         let mut b = regs::fpregs(&t.fp);
         if set {
             proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
+            still(t, tid)?;
             regs::set_fpregs(&mut t.fp, &b);
         } else {
             proc::put_user(base, &b[..len])?;
@@ -351,6 +369,7 @@ fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
         let mut b = (t.pt_scno.unwrap_or(tf.sysno()) as i32).to_le_bytes();
         if set {
             proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
+            still(t, tid)?;
             t.pt_scno = Some(i32::from_le_bytes(b) as i64 as u64);
         } else {
             proc::put_user(base, &b[..len])?;
@@ -358,11 +377,11 @@ fn regset(t: &mut Proc, set: bool, note: u64, iov: usize) -> R {
         return iov_len_set(iov, len);
     }
     // 止まっているあいだだけ (traced で確かめた)。tracee のカーネルのスタックの上のレジスタ
-    let tf: &mut TrapFrame = unsafe { &mut *t.pt_tf };
-    let mut b = regs::prstatus(tf);
+    let mut b = regs::prstatus(unsafe { &*t.pt_tf });
     if set {
         proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
-        regs::set_prstatus(tf, &b, t.pt_step);
+        still(t, tid)?;
+        regs::set_prstatus(unsafe { &mut *t.pt_tf }, &b, t.pt_step);
     } else {
         proc::put_user(base, &b[..len])?;
     }
@@ -444,8 +463,10 @@ fn hw_set_ctrl(e: &mut Ev, watch: bool, uctrl: u32) -> Result<(), i64> {
 /// スロットごとに番地、それから ctrl (どちらも入れたところまで。番地の途中で終われば EINVAL、まちがいのところで
 /// やめる。前のスロットは書いたまま)
 fn hw_regset(t: &mut Proc, set: bool, watch: bool, iov: usize) -> R {
+    let tid = t.pid;
     let mut v = [0u8; 16];
     proc::current().pt().copy_in(&mut v, iov).ok_or(-EFAULT)?;
+    still(t, tid)?;
     let base = u64::from_le_bytes(v[..8].try_into().unwrap()) as usize;
     let len = u64::from_le_bytes(v[8..].try_into().unwrap()) as usize;
     if len % 4 != 0 {
@@ -467,6 +488,7 @@ fn hw_regset(t: &mut Proc, set: bool, watch: bool, iov: usize) -> R {
         return iov_len_set(iov, len);
     }
     proc::current().pt().copy_in(&mut b[..len], base).ok_or(-EFAULT)?;
+    still(t, tid)?;
     let mut off = 8;
     let mut idx = 0;
     while off < len {

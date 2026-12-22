@@ -83,6 +83,10 @@ pub static DIRTY_WRITEBACK: AtomicUsize = AtomicUsize::new(500);
 /// 無名のページを追い出さない)
 pub static SWAPPINESS: AtomicUsize = AtomicUsize::new(60);
 
+/// 1 つのアドレス空間の領域の数の上限 (/proc/sys/vm/max_map_count)。aios はとなりあう領域をまとめないので、Linux の既定の
+/// 65530 ではなく、いまのディストリビューション (Arch、Fedora、Ubuntu) が置く 1048576
+pub static MAX_MAP_COUNT: AtomicUsize = AtomicUsize::new(1 << 20);
+
 /// 表も 1 つ参照を持つ。だれも写さなくなったら (参照が表とファイルシステムとページキャッシュだけになったら) 書き戻して捨てる
 static SHARED_FILE: Bkl<BTreeMap<FileKey, Cached>> = Bkl::new(BTreeMap::new());
 
@@ -483,7 +487,7 @@ impl PrivPage {
     /// だれも写していない (参照が表 (とファイルシステム) だけ)
     // [lockless]
     fn idle(&self) -> bool {
-        kalloc::refs(self.page) <= 1 + self.owned as u16
+        kalloc::refs(self.page) <= 1 + self.owned as u32
     }
 }
 
@@ -1276,9 +1280,8 @@ fn file_page_or_hole(ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa) -> O
 }
 
 /// fault-around のまわりのページ: ページキャッシュか、ファイルシステムのキャッシュにあるものだけ (ディスクは読まない。
-/// 穴と、ページで持たないファイルのものは None)。参照をひとつ足して
-fn file_page_cached(ino: &InodeRef, foff: usize, exec: bool) -> Option<*mut u8> {
-    let ver = file_ver(ino);
+/// 穴と、ページで持たないファイルのものは None)。ver はファイルの版。参照をひとつ足して
+fn file_page_cached(ino: &InodeRef, foff: usize, ver: (u64, u64), exec: bool) -> Option<*mut u8> {
     let key = file_key(ino, foff);
     if let Some(p) = cached_page(&key, ver, exec) {
         return Some(p);
@@ -1419,7 +1422,7 @@ fn release_shared(keys: &[FileKey]) {
         // 書くあいだに (FUSE は眠る) 表が変わったかもしれない
         let Some(c) = shared_file().get(k) else { continue };
         // 表のほかに持っているのは、ファイルシステム (そのページそのものなら) と、ページキャッシュ (同じページを入れていれば)
-        let mut others = 1u16;
+        let mut others = 1u32;
         if !c.hole && !c.own {
             others += 1;
         }
@@ -1629,6 +1632,103 @@ pub enum FaultErr {
     /// cgroup の memory.max をこえて、空けられなかった (いまのタスクが OOM で殺されたか、殺せるものがない): シグナルの
     /// 道へ (殺されていなければ、少し待って同じ命令から)
     Killed,
+    /// 読むのに眠るファイル (FUSE、USB の vfat) のページがいる: fault_page が、表を変えていないところで読んで
+    /// (Sleepy::fetch) やりなおす。外へは出ない
+    Sleep,
+}
+
+/// 読むのに眠るファイル (Inode::sleeps) のページを、フォルトの外で読むための受けわたし。眠るあいだは大きなロックを放すので、
+/// ほかのスレッドが領域やページ表 (途中のテーブルも) を外して返せる。だから fault_page_inner の中 (PTE へのポインタを
+/// 持っている) では眠らず、ほしいもの (want) を書いて FaultErr::Sleep で出て、読んでから (have)、領域をさがすところから
+/// やりなおす
+#[derive(Default)]
+struct Sleepy {
+    /// ほしいもの: ファイルの版だけか (None)、このページも
+    want: Option<(InodeRef, Option<(usize, crate::vfs::FaultRa)>)>,
+    /// 読んだ版 (更新時刻と大きさ。vfat は、大きさを知るのにもディスクを読むことがある)
+    ver: Option<((usize, u64), (u64, u64))>,
+    have: Option<SleepyPage>,
+    /// 読んでいるあいだに変わったので読みなおした回数
+    stale: u8,
+}
+
+/// 読んだページ (使わなければ返す)
+struct SleepyPage {
+    key: ((usize, u64), usize),
+    changes: usize,
+    page: *mut u8,
+}
+
+impl Drop for SleepyPage {
+    fn drop(&mut self) {
+        kalloc::put(self.page);
+    }
+}
+
+impl Sleepy {
+    /// want を読む (眠る)。ファイルの終わりのあとは 0
+    fn fetch(&mut self) -> Result<(), FaultErr> {
+        let Some((ino, page)) = self.want.take() else { return Err(FaultErr::Bus) };
+        self.have = None;
+        let p = crate::proc::current();
+        if p.killed || crate::signal::fatal_pending(p) {
+            return Err(FaultErr::Killed);
+        }
+        let changes = CHANGES.load(Ordering::SeqCst);
+        let ver = file_ver(&ino);
+        self.ver = Some((ino.id(), ver));
+        let Some((foff, ra)) = page else { return Ok(()) };
+        let got = SleepyPage { key: (ino.id(), foff), changes, page: kalloc::alloc().ok_or(FaultErr::NoMem)? };
+        let size = ver.1 as usize;
+        if foff < size {
+            let buf = unsafe { core::slice::from_raw_parts_mut(got.page, (size - foff).min(PGSIZE)) };
+            ino.fault_read(foff, buf, &ra).map_err(|_| FaultErr::Bus)?;
+        }
+        self.have = Some(got);
+        Ok(())
+    }
+
+    /// ino の版 (更新時刻と大きさ)。眠るファイルなら、読んであるもの
+    fn ver(&mut self, ino: &InodeRef) -> Result<(u64, u64), FaultErr> {
+        match self.ver {
+            Some((id, ver)) if id == ino.id() => Ok(ver),
+            _ => {
+                self.want = Some((ino.clone(), None));
+                Err(FaultErr::Sleep)
+            }
+        }
+    }
+
+    /// 読んであれば渡す。なければ、ほしいと書いて Sleep。fresh (みなで見る写しの表に入れる) なら、読んでいるあいだに
+    /// ファイルが変わったものは読みなおす (ほかの人が書いて書き戻したあとに、前の中身を入れない)。どこかのファイルが
+    /// いつも変わっているときのために、8 回まで
+    fn take(&mut self, ino: &InodeRef, foff: usize, ra: &crate::vfs::FaultRa, fresh: bool) -> Result<SleepyPage, FaultErr> {
+        if let Some(h) = self.have.take().filter(|h| h.key == (ino.id(), foff)) {
+            if !fresh || h.changes == CHANGES.load(Ordering::SeqCst) || self.stale >= 8 {
+                return Ok(h);
+            }
+            self.stale += 1;
+        }
+        self.want = Some((ino.clone(), Some((foff, *ra))));
+        Err(FaultErr::Sleep)
+    }
+}
+
+/// 参照をひとつ持っているページ (take しなければ返す)
+struct Held(*mut u8);
+
+impl Held {
+    fn take(self) -> *mut u8 {
+        let p = self.0;
+        core::mem::forget(self);
+        p
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        kalloc::put(self.0);
+    }
 }
 
 /// 無名のページ (フォルトで作ったもの) を、いまのタスクの memory の入れものに charge する。memory.max をこえるなら
@@ -2127,7 +2227,7 @@ fn pins(_page: *mut u8) -> u32 {
 /// (写すと、装置が見ているページと分かれてしまう)
 // [lockless]
 fn sharers(page: *mut u8) -> u32 {
-    let n = kalloc::refs(page) as u32;
+    let n = kalloc::refs(page);
     if n > 1 { n - pins(page).min(n - 1) } else { n }
 }
 
@@ -2542,7 +2642,26 @@ impl PageTable {
         self.vmas.range(from.min(end)..end)
     }
 
-    /// addr で領域を 2 つに分ける (addr が領域の中なら)
+    /// [start, end) の端で領域を分けてよいか (分けて増える数を足して、/proc/sys/vm/max_map_count の中か。Linux の split_vma の
+    /// map_count のたしかめ)。変えはじめる前に見る
+    fn can_cut(&self, start: usize, end: usize) -> bool {
+        let inside = |a: usize| self.find(a).is_some_and(|(s, _)| s != a) as usize;
+        let cuts = inside(start) + if end != start { inside(end) } else { 0 };
+        cuts == 0 || self.vmas.len() + cuts <= MAX_MAP_COUNT.load(Ordering::Relaxed)
+    }
+
+    /// [start, end) を外してよいか: 1 つの領域のまん中を外すと領域がふえるので、もういっぱいなら外せない (Linux の munmap の ENOMEM)
+    // [lockless]
+    pub fn can_unmap(&self, start: usize, end: usize) -> bool {
+        self.vmas.len() < MAX_MAP_COUNT.load(Ordering::Relaxed) || !self.find(start).is_some_and(|(s, v)| s < start && end < v.end)
+    }
+
+    /// 領域をもう n こ作れるか (Linux の do_mmap は、もう max_map_count をこえていれば ENOMEM: n は 0)
+    // [lockless]
+    pub fn has_room(&self, n: usize) -> bool {
+        self.vmas.len() + n <= MAX_MAP_COUNT.load(Ordering::Relaxed)
+    }
+
     /// addr で領域を 2 つに分ける (addr が領域の始めなら何もしない)。分けるときだけ Vma を写す: 大きなロックなしの
     /// munmap (fast_unmap) も呼ぶので、分けない領域の Rc (ファイルの inode、名前) の数にさわらない (前は分けなくても
     /// 写して落としていた。ほかの CPU が大きなロックの中で同じ数を変えると片方が消え、まだ持っている inode が返った:
@@ -2698,10 +2817,15 @@ impl PageTable {
     /// [start, end) に領域を置く (前にあったものは外す)。中身は触れたときに作る
     pub fn map(&mut self, start: usize, end: usize, prot: u8, shared: bool, back: Backing) -> Option<()> {
         let _m = self.mutating();
-        if start >= end || end > MAXVA {
+        if start >= end || end > MAXVA || !self.has_room(0) {
             return None;
         }
         self.unmap_inner(start, end);
+        // 外したものを放すあいだに眠ると (FUSE に書き出す、閉じる)、ほかのスレッドがそこに写しているかもしれない。
+        // 領域を重ねない
+        while self.overlaps(start, end) {
+            self.unmap_inner(start, end);
+        }
         let nowrite = matches!(back, Backing::Pages { ro: true, .. });
         let prot = if nowrite { prot & !PROT_WRITE } else { prot };
         self.note(b'm', start, end, prot);
@@ -2757,11 +2881,9 @@ impl PageTable {
         self.split(end);
         let files = self.shared_ranges(start, end);
         let keys: Vec<usize> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
-        // 装置のメモリの写しなどが持つもの (開いたファイル) は、TLB を消してから放す
-        let mut held = Vec::new();
-        for k in keys {
-            held.extend(self.vmas.remove(&k).filter(|v| matches!(v.back, Backing::Pages { .. })));
-        }
+        // 領域が持つもの (開いたファイル、装置のメモリの写し) は、PTE と TLB を消したあと、いちばんおしまいに放す: 最後の
+        // 1 つなら閉じるので眠ることがあり (FUSE)、途中で眠ると、ほかのスレッドが変えた表を古い鍵で変えてしまう
+        let held: Vec<Vma> = keys.iter().filter_map(|k| self.vmas.remove(k)).collect();
         // PTE を消して TLB を消してから、ページを返す (ほかの CPU がまだ使っているかもしれない)。GATHER 枚ずつ
         self.update_hiwater();
         let mut g = Gather::new(self.root_pa());
@@ -2775,7 +2897,9 @@ impl PageTable {
             *pte = 0;
         });
         g.flush(self);
+        drop(_m);
         release_shared_ranges(&files);
+        drop(held);
     }
 
     /// [start, end) のページを捨てる (領域は残す。次に触れたら作りなおす: MADV_DONTNEED)
@@ -2814,6 +2938,9 @@ impl PageTable {
         while va < end {
             let (_, v) = self.find(va).ok_or(())?;
             va = v.end;
+        }
+        if !self.can_cut(start, end) {
+            return Err(());
         }
         self.split(start);
         self.split(end);
@@ -2870,7 +2997,7 @@ impl PageTable {
         let _m = self.mutating();
         if new_end > old_end {
             // 伸ばす先に別の領域があればだめ
-            if self.vmas.range(old_end..new_end).next().is_some() {
+            if self.vmas.range(old_end..new_end).next().is_some() || !self.has_room(0) {
                 return None;
             }
             match self.vmas.get_mut(&start) {
@@ -3469,12 +3596,14 @@ impl PageTable {
 
     /// ファイルを読むフォルトで page_va を写したあと: まど (around) の、まだ何もない PTE に、キャッシュにあるページを
     /// 書きこみ禁止で (Linux の do_fault_around。ファイルの終わりより先は写さない)。大きなロックを持って (mutating の中)
-    fn map_around(&mut self, start: usize, back: &Backing, prot: u8, page_va: usize, pte: *mut u64) {
+    /// ver は、読むのに眠るファイルなら、外で読んだ版 (ここでは眠らない)
+    fn map_around(&mut self, start: usize, back: &Backing, prot: u8, page_va: usize, pte: *mut u64, ver: Option<(u64, u64)>) {
         let _p = crate::debug::span("vm:around");
         let Backing::File { ino, off, fend, .. } = back else { return };
         let Some((_, v)) = self.find(page_va) else { return };
         let (lo, hi) = around(start, v.end, *fend, page_va);
-        let size = pg_up(ino.meta().size as usize);
+        let ver = ver.unwrap_or_else(|| file_ver(ino));
+        let size = pg_up(ver.1 as usize);
         let mut n = 0;
         for va in (lo..hi).step_by(PGSIZE) {
             let foff = off + (va - start);
@@ -3487,7 +3616,7 @@ impl PageTable {
             if va == page_va || unsafe { *p } != 0 || v.fix.as_ref().is_some_and(|f| f.has(foff)) {
                 continue;
             }
-            let Some(page) = file_page_cached(ino, foff, prot & PROT_EXEC != 0) else { continue };
+            let Some(page) = file_page_cached(ino, foff, ver, prot & PROT_EXEC != 0) else { continue };
             unsafe { *p = make_pte(v2p(page as usize) as u64, ro(prot), false) | PTE_FILE };
             n += 1;
         }
@@ -3499,12 +3628,12 @@ impl PageTable {
 
     /// MAP_SHARED のファイルを読むフォルトの fault-around (map_around と同じまど): 写しの表にあるか、ファイルシステムの
     /// キャッシュにあるページだけを、写しの表に入れて (書いたものは書けるように、まだなら書きこみ禁止で)
-    fn map_around_shared(&mut self, start: usize, back: &Backing, prot: u8, page_va: usize, pte: *mut u64) {
+    fn map_around_shared(&mut self, start: usize, back: &Backing, prot: u8, page_va: usize, pte: *mut u64, ver: Option<(u64, u64)>) {
         let _p = crate::debug::span("vm:around");
         let Backing::File { ino, off, fend, .. } = back else { return };
         let end = self.find(page_va).map_or(page_va + PGSIZE, |(_, v)| v.end);
         let (lo, hi) = around(start, end, *fend, page_va);
-        let size = pg_up(ino.meta().size as usize);
+        let size = pg_up(ver.unwrap_or_else(|| file_ver(ino)).1 as usize);
         let exec = prot & PROT_EXEC != 0;
         let mut n = 0;
         for va in (lo..hi).step_by(PGSIZE) {
@@ -3555,7 +3684,8 @@ impl PageTable {
         let timed = crate::smp::draw_here();
         let t0 = if timed { crate::timer::uptime_ns() } else { 0 };
         let mut kind = 0usize;
-        let mut r = self.fault_page_inner(va, write, force, &mut kind);
+        let mut sleepy = Sleepy::default();
+        let mut r = self.fault_page_awake(va, write, force, &mut kind, &mut sleepy);
         // cgroup の memory.max をこえた: 回収するか、入れものの中のものを OOM で殺して、やりなおす (Linux の try_charge の
         // retry。いまのタスクが殺されたか、殺せるものがなければ Killed)
         let mut tries = 0;
@@ -3570,7 +3700,7 @@ impl PageTable {
                 r = Err(FaultErr::Killed);
                 break;
             }
-            r = self.fault_page_inner(va, write, force, &mut kind);
+            r = self.fault_page_awake(va, write, force, &mut kind, &mut sleepy);
         }
         FAULT_KIND[kind].0.fetch_add(1, Ordering::Relaxed);
         if timed {
@@ -3607,7 +3737,21 @@ impl PageTable {
         }
     }
 
-    fn fault_page_inner(&mut self, va: usize, write: bool, force: bool, kind: &mut usize) -> Result<(), FaultErr> {
+    /// fault_page_inner を、眠って読むページがいるあいだは、外で読んではやりなおす
+    fn fault_page_awake(&mut self, va: usize, write: bool, force: bool, kind: &mut usize, sleepy: &mut Sleepy) -> Result<(), FaultErr> {
+        loop {
+            match self.fault_page_inner(va, write, force, kind, sleepy) {
+                Err(FaultErr::Sleep) => sleepy.fetch()?,
+                r => return r,
+            }
+            // 眠っているあいだに領域が変わったかもしれない (書けなくなっていれば、書くフォルトではない)
+            if write && !force && self.find(va).is_some_and(|(_, v)| v.prot & PROT_WRITE == 0) {
+                return Err(FaultErr::Access);
+            }
+        }
+    }
+
+    fn fault_page_inner(&mut self, va: usize, write: bool, force: bool, kind: &mut usize, sleepy: &mut Sleepy) -> Result<(), FaultErr> {
         let _m = self.mutating();
         *kind = 1;
         let (start, v) = self.find(va).ok_or(FaultErr::NoMap)?;
@@ -3624,6 +3768,12 @@ impl PageTable {
         };
         let pte = self.walk(page_va, true).ok_or(FaultErr::NoMem)?;
         let e = unsafe { *pte };
+        // 読むのに眠るファイルの、まだないページ: ファイルの版 (大きさも) から、外で読んだもので
+        let ver = match &back {
+            Backing::File { ino, .. } if ino.sleeps() && !has_page(e) && !is_swap(e) => Some(sleepy.ver(ino)?),
+            _ => None,
+        };
+        let size_of = |ino: &InodeRef| ver.map_or_else(|| ino.meta().size, |v| v.1) as usize;
         if let (true, Backing::File { ino, off, fend, .. }) = (shared, &back) {
             // MAP_SHARED のファイル: ファイルのページそのもの (1 枚) をみんなで。書くときに印をつける
             *kind = 2;
@@ -3634,8 +3784,16 @@ impl PageTable {
                 page_of(e)
             } else {
                 // mmap で写したもの (fend が MAX) は、ファイルの終わりより先のページなら SIGBUS (伸びればまた写せる)
-                if *fend == usize::MAX && foff >= pg_up(ino.meta().size as usize) {
+                if *fend == usize::MAX && foff >= pg_up(size_of(ino)) {
                     return Err(FaultErr::Bus);
+                }
+                if ver.is_some() && !shared_file().contains_key(&key) {
+                    let page = {
+                        let got = sleepy.take(ino, foff, &fault_ra, true)?;
+                        kalloc::get(got.page);
+                        got.page
+                    };
+                    shared_file().insert(key, Cached { page, dirty: false, hole: false, own: true, ino: ino.clone(), dirtied: 0 });
                 }
                 shared_page(ino, &key, foff, &fault_ra)?
             };
@@ -3676,7 +3834,7 @@ impl PageTable {
             self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, p, false) | PTE_FILE);
             flush_changed(self.root_pa(), page_va, e);
             if !wr && !has_page(e) {
-                self.map_around_shared(start, &back, prot, page_va, pte);
+                self.map_around_shared(start, &back, prot, page_va, pte, ver);
             }
             return Ok(());
         }
@@ -3684,10 +3842,28 @@ impl PageTable {
             && *fend == usize::MAX
             && !has_page(e)
             && !is_swap(e)
-            && off + (page_va - start) >= pg_up(ino.meta().size as usize)
+            && off + (page_va - start) >= pg_up(size_of(ino))
         {
             // mmap で写したファイル (MAP_PRIVATE) の、終わりより先のページ: SIGBUS
             return Err(FaultErr::Bus);
+        }
+        // 読むのに眠るファイルの私有の写し: ページキャッシュにあるか、外で読んだもの (Sleepy)
+        let mut slept = None;
+        if let (Some(ver), Backing::File { ino, off, fend, .. }) = (ver, &back)
+            && *fend > page_va
+        {
+            let foff = off + (page_va - start);
+            let key = file_key(ino, foff);
+            let whole = foff % PGSIZE == 0;
+            let hit = if whole { cached_page(&key, ver, fault_ra.exec) } else { None };
+            slept = Some(match hit {
+                Some(page) => Held(page),
+                None => {
+                    let got = sleepy.take(ino, foff, &fault_ra, false)?;
+                    kalloc::get(got.page);
+                    Held(if whole { keep_page(key, ver, got.page, false, fault_ra.exec, got.changes) } else { got.page })
+                }
+            });
         }
         if let (false, Backing::Pages { pages, off, dev, .. }) = (has_page(e), &back)
             && *dev != 0
@@ -3737,12 +3913,15 @@ impl PageTable {
         } else if let (false, false, false, Backing::File { ino, off, fend, .. }) = (has_page(e), write, force, &back)
             && fix.is_none()
             && fend.saturating_sub(page_va) >= PGSIZE
-            && let Some(page) = file_page(ino, off + (page_va - start), &fault_ra)
+            && let Some(page) = match slept.take() {
+                Some(p) => Some(p.take()),
+                None => file_page(ino, off + (page_va - start), &fault_ra),
+            }
         {
             // 読むだけ: ページキャッシュの 1 枚を書きこみ禁止で (書いたらコピーオンライト)。まわりもキャッシュにあれば
             *kind = 5;
             self.set_pte(pte, e, make_pte(v2p(page as usize) as u64, ro(prot), false) | PTE_FILE);
-            self.map_around(start, &back, prot, page_va, pte);
+            self.map_around(start, &back, prot, page_va, pte, ver);
         } else if !has_page(e) {
             *kind = 6;
             let page = charged(self.alloc_page().ok_or(FaultErr::NoMem)?)?;
@@ -3753,7 +3932,17 @@ impl PageTable {
                 // 書くとき (コピーオンライト) も、ファイルのページ (ページキャッシュ) をとってから写す (Linux の
                 // do_cow_fault の __do_fault。tmpfs の穴はそこでファイルにページができる: shmem_fault の SGP_CACHE)。
                 // ページの途中で終わる領域 (ELF の bss の前) と、ページがとれないものはじかに読む
-                match if n == PGSIZE { file_page_or_hole(ino, foff, &fault_ra) } else { None } {
+                let src = match slept.take() {
+                    Some(p) => Some(Some(p.take())),
+                    None if n == PGSIZE => file_page_or_hole(ino, foff, &fault_ra),
+                    None => None,
+                };
+                match src {
+                    // 外で読んだもの (Sleepy) は、領域が途中で終わるなら、そこまで
+                    Some(Some(src)) if n < PGSIZE => {
+                        unsafe { core::ptr::copy_nonoverlapping(src, page, n) };
+                        kalloc::put(src);
+                    }
                     Some(Some(src)) => {
                         unsafe { core::ptr::copy_nonoverlapping(src, page, PGSIZE) };
                         kalloc::put(src);
@@ -3902,8 +4091,8 @@ impl PageTable {
         }
         let pa = if shared { self.user_pa(va, write, false) } else { self.user_pa(va, true, can & PROT_WRITE == 0) }?;
         let page = p2v(pa) as *mut u8;
-        // 1 ページの数は 16 ビット
-        (kalloc::refs(page) < 60000).then_some(page)
+        // 参照の数があふれないうちだけ (kalloc::REF_SAT)
+        (kalloc::refs(page) < 1 << 30).then_some(page)
     }
 
     /// [va, va + n ページ) が装置のメモリなら、その物理の番地 (Linux の follow_pfn)
@@ -4447,7 +4636,7 @@ impl PageTable {
     fn map_free(&mut self, hint: usize, len: usize, prot: u8, back: Backing, name: Option<alloc::rc::Rc<str>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<str>>)> {
         let va = self.free_area(hint, len);
         match va.checked_add(len) {
-            Some(end) if end <= MAXVA && len != 0 => {
+            Some(end) if end <= MAXVA && len != 0 && self.has_room(0) => {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
@@ -4500,7 +4689,7 @@ impl PageTable {
         if plain {
             self.each_entry(start, end, |_, pte| swapped |= is_swap(unsafe { *pte }));
         }
-        if !plain || swapped {
+        if !plain || swapped || !self.can_unmap(start, end) {
             return None;
         }
         self.note(b'u', start, end, 0);
@@ -4724,6 +4913,9 @@ impl PageTable {
             let Some((_, v)) = self.find(va) else { return Err(-ENOMEM) };
             va = v.end;
         }
+        if !self.can_cut(start, end) {
+            return Err(-ENOMEM);
+        }
         self.split(start);
         self.split(end);
         for v in self.vmas.range_mut(start..end).map(|(_, v)| v) {
@@ -4786,6 +4978,9 @@ impl PageTable {
             let Some((_, v)) = self.find(va) else { return Err(-ENOMEM) };
             let piece = v.end.min(end);
             if !Self::unlockable(v) && (v.locked != locked || v.onfault != onfault) {
+                if !self.can_cut(va, piece) {
+                    return Err(-ENOMEM);
+                }
                 self.split(va);
                 self.split(piece);
                 if let Some(v) = self.vmas.get_mut(&va) {
@@ -4859,9 +5054,24 @@ impl PageTable {
     }
 
     /// madvise の領域ごとのもの (Linux の madvise_walk_vmas): [start, end) の領域をみな check で見て (だめならそのエラー)、
-    /// 範囲の端で分けてから apply する。写していないところがあれば true (呼ぶほうは写したところにしてから ENOMEM)
+    /// 範囲の端で分けてから apply する。写していないところがあれば true (呼ぶほうは写したところにしてから ENOMEM)。
+    /// 分けると max_map_count をこえるなら EAGAIN (Linux の madvise_vma_behavior の ENOMEM → EAGAIN)
     pub fn advise(&mut self, start: usize, end: usize, check: impl Fn(&Vma) -> Result<(), i64>, mut apply: impl FnMut(&mut Vma)) -> Result<bool, i64> {
         let _m = self.mutating();
+        let gap = self.check_areas(start, end, check)?;
+        if !self.can_cut(start, end) {
+            return Err(-11);
+        }
+        self.split(start);
+        self.split(end);
+        for (_, v) in self.vmas.range_mut(start..end) {
+            apply(v);
+        }
+        Ok(gap)
+    }
+
+    /// advise の、領域の印を変えないもの (DONTNEED など): 見るだけで、分けない (くりかえす madvise で領域がふえないように)
+    pub fn check_areas(&self, start: usize, end: usize, check: impl Fn(&Vma) -> Result<(), i64>) -> Result<bool, i64> {
         let mut gap = false;
         let mut va = start;
         while va < end {
@@ -4878,11 +5088,6 @@ impl PageTable {
                     }
                 }
             }
-        }
-        self.split(start);
-        self.split(end);
-        for (_, v) in self.vmas.range_mut(start..end) {
-            apply(v);
         }
         Ok(gap)
     }

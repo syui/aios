@@ -138,7 +138,7 @@ struct Syslog {
     restrict: bool,
 }
 
-static SYSLOG: SpinLock<Syslog> = SpinLock::new(Syslog { read: 0, partial: 0, clear: 0, console: 7, saved: 0, restrict: false });
+static SYSLOG: SpinLock<Syslog> = SpinLock::new(Syslog { read: 0, partial: 0, clear: 0, console: 7, saved: 0, restrict: true });
 
 /// from (書いたバイトの数え方。消えたところなら残っているはじめ) から先の、終わっている行: (その行のはじめ, "<6>" を
 /// つけた行)。aios のメッセージはレベルを持たないので、みな KERN_INFO (6)
@@ -172,7 +172,8 @@ fn head() -> usize {
     RING.lock().head
 }
 
-/// /proc/sys/kernel/dmesg_restrict
+/// /proc/sys/kernel/dmesg_restrict。はじめから 1 (Linux の CONFIG_SECURITY_DMESG_RESTRICT=y): ふつうの人は、ほかの人のプログラムの
+/// 番地や、装置の様子の出るカーネルのログを読めない
 pub fn dmesg_restrict() -> bool {
     SYSLOG.lock().restrict
 }

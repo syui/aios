@@ -19,12 +19,13 @@ import time
 top = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 out = os.path.join(top, "build", "x86-vm")
 # 動かさないもの。はじめの組は aarch64 の命令やレジスタを使うか、作るのに要るものがないもの、次の組は aarch64 の形が前提で
-# x86_64 の Linux でもしくじるもの、終わりの組は aios の x86_64 にまだないもの (doc/todo.json の x86)
+# x86_64 の Linux でもしくじるもの、終わりの組は aios の x86_64 にまだないもの (doc/todo.json の x86) と、この root にない
+# もの (aios の timesyncd と init) がいるもの
 SKIP = {
     "apparmor", "cpuid", "cpuvuln", "deleg", "fasync", "perf3", "ptrace4", "rdpmc", "signalfd", "landlock-eexist",
     "pagecache", "procfiles", "ptrace3", "sigtramp", "seccomp", "vmsplice", "perf2",
     "procknobs",
-    "timesyncd",
+    "timesyncd", "initctl",
 }
 # KVM でなければ動かさないもの: 100 ms に 100 回をこえるシグナルは、QEMU の TCG では Linux でも 60 回ほど
 SLOW = {"hrtimers"}

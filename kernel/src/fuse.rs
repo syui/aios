@@ -1425,8 +1425,9 @@ fn parse_opts(data: &str, blk: bool) -> Result<Opts, i64> {
                 }
                 o.rootmode = Some(m);
             }
-            "user_id" => o.uid = Some(num(v, 10)?),
-            "group_id" => o.gid = Some(num(v, 10)?),
+            // 番号は、マウントする人のユーザーの namespace のもの (Linux の make_kuid(fc->user_ns, ...))
+            "user_id" => o.uid = Some(crate::ns::take_uid(num(v, 10)?)?),
+            "group_id" => o.gid = Some(crate::ns::take_gid(num(v, 10)?)?),
             "default_permissions" if v.is_none() => o.dp = true,
             "allow_other" if v.is_none() => o.ao = true,
             "max_read" => o.max_read = Some(num(v, 10)?),
@@ -1490,6 +1491,7 @@ fn new_conn(o: Opts, blk: Option<((u32, u32), Kind, u32)>) -> Result<InodeRef, i
     let (Some(dev), Some(rootmode), Some(uid), Some(gid)) = (o.dev, o.rootmode, o.uid, o.gid) else { return Err(crate::why::inval()) };
     let (dp, ao, max_read) = (o.dp, o.ao, o.max_read.unwrap_or(u32::MAX));
     let fs = vfs::new_fs_id();
+    vfs::set_fs_owner(fs);
     if let Some(((ma, mi), _, _)) = &blk {
         vfs::set_fs_dev(fs, *ma, *mi);
     }
@@ -1561,7 +1563,7 @@ fn new_conn(o: Opts, blk: Option<((u32, u32), Kind, u32)>) -> Result<InodeRef, i
 
 /// mountinfo のオプション (Linux の fuse_show_options。INIT の答えの POSIX_ACL で default_permissions も)
 fn show_opts(st: &St) -> String {
-    let mut opts = alloc::format!(",user_id={},group_id={}", st.user_id, st.group_id);
+    let mut opts = alloc::format!(",user_id={},group_id={}", crate::ns::show_uid(st.user_id), crate::ns::show_gid(st.group_id));
     if st.default_permissions {
         opts.push_str(",default_permissions");
     }

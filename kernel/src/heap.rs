@@ -108,7 +108,9 @@ fn quar_scan(tag: &str) {
                 let (pid, sys) = me.as_ref().map_or((0, (0, 0, 0)), |p| (p.pid, p.last_sys));
                 let comm = me.as_ref().map(|p| p.comm).unwrap_or([0; 16]);
                 // openat なら、そのパス (いまのプロセスのメモリから)
-                let path = if sys.0 == 56 && me.is_some() { crate::syscall::user_str(sys.2 as usize, 120) } else { alloc::string::String::new() };
+                let mut name = [0u8; 120];
+                let read = sys.0 == 56 && me.as_ref().is_some_and(|p| p.mm.as_ref().is_some_and(|m| m.get().pt.copy_in_nofault(sys.2 as usize, &mut name)));
+                let path = if read { core::str::from_utf8(name.split(|&c| c == 0).next().unwrap_or(&[])).unwrap_or("?") } else { "" };
                 let du = crate::vm::DROPPED_UNMAPPED[crate::smp::id()].load(Relaxed);
                 crate::println!("heap: quarantine hit at {} on cpu {}: block {:#x} words {:#x} {:#x}; pid {} ({}) last syscall {:?} path {:?}; unmapped file vmas dropped in this hold {}; freed by {:x?}", tag, crate::smp::id(), p, a, b, pid, core::str::from_utf8(&comm).unwrap_or("?").trim_end_matches('\0'), sys, path, du, q.freed[i]);
             }

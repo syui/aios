@@ -127,6 +127,14 @@ jobs:
         # 答えない相手と RST を返す相手への TCP: Linux と同じころに、同じ errno であきらめるか
         run: AIOS_ACCEL=kvm python3 test/tcpdead.py /bin/busybox
 
+      - name: Strange packet test
+        # 外から来たおかしなパケット (送り元が 127.0.0.1、短い頭、IPv6 で来た IPv4 だけのポート) が、中に届かないか
+        run: AIOS_ACCEL=kvm python3 test/netdoor.py build/x86-boot/target/x86_64-unknown-none/release/aios
+
+      - name: Broken FAT test
+        # こわれた FAT のディスクで落ちないか
+        run: AIOS_ACCEL=kvm python3 test/badfat.py build/x86-boot/target/x86_64-unknown-none/release/aios
+
       - name: Serial log
         if: failure()
         run: tail -c 20000 build/x86-vm/serial.log || true

@@ -70,6 +70,10 @@ fn file(t: &Proc, fd: u64) -> Option<crate::file::FileRef> {
 }
 
 fn kcmp(pid1: i32, pid2: i32, ty: u64, idx1: u64, idx2: u64) -> Result<i64, i64> {
+    // KCMP_EPOLL_TFD の struct kcmp_epoll_slot は、相手をさがす前に写す (フォルトで眠るあいだに相手が終わるかもしれない)。
+    // 読めなければ、使うところで EFAULT
+    let mut slot = [0u8; 12];
+    let slot = if ty == KCMP_EPOLL_TFD { proc::current().pt().copy_in(&mut slot, idx2 as usize).map(|_| slot) } else { None };
     let t1: &Proc = task(pid1)?;
     let t2: &Proc = task(pid2)?;
     if !may_read(t1) || !may_read(t2) {
@@ -87,16 +91,14 @@ fn kcmp(pid1: i32, pid2: i32, ty: u64, idx1: u64, idx2: u64) -> Result<i64, i64>
         KCMP_SIGHAND => cmp_ptr(sighand(t1), sighand(t2), ty),
         KCMP_IO => cmp_ptr(0, 0, ty),
         KCMP_SYSVSEM => cmp_ptr(crate::sem::undo_id(t1.tgid), crate::sem::undo_id(t2.tgid), ty),
-        KCMP_EPOLL_TFD => epoll_tfd(t1, t2, idx1, idx2 as usize)?,
+        KCMP_EPOLL_TFD => epoll_tfd(t1, t2, idx1, slot.ok_or(-EFAULT)?)?,
         _ => return Err(crate::why::inval()),
     })
 }
 
 /// KCMP_EPOLL_TFD: t1 の fd idx1 と、t2 の epoll (struct kcmp_epoll_slot { efd, tfd, toff }) に入れたもの
 /// (Linux の kcmp_epoll_target: epoll でなければ EINVAL、入っていなければ ENOENT)
-fn epoll_tfd(t1: &Proc, t2: &Proc, idx1: u64, slot: usize) -> Result<i64, i64> {
-    let mut b = [0u8; 12];
-    proc::current().pt().copy_in(&mut b, slot).ok_or(-EFAULT)?;
+fn epoll_tfd(t1: &Proc, t2: &Proc, idx1: u64, b: [u8; 12]) -> Result<i64, i64> {
     let w = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let a = file(t1, idx1).ok_or(-EBADF)?;
     let ep = file(t2, w(0) as u64).ok_or(-EBADF)?;

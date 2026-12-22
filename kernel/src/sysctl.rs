@@ -14,6 +14,7 @@
 //   /proc/sys/fs/nr_open                     読むだけ (開けるファイルの数の上限)
 //   /proc/sys/fs/suid_dumpable               uid や gid を変えたプロセスの dumpable (0、1、2: Linux と同じ)
 //   /proc/sys/kernel/randomize_va_space      番地をずらす ASLR (0 なし、1 brk のほか、2 みな: aslr.rs)
+//   /proc/sys/vm/max_map_count               1 つのアドレス空間の領域の数の上限 (vm::MAX_MAP_COUNT)
 //   /proc/sys/vm/min_free_kbytes             空きがこれを割ったら swap へ回収する (その 4 倍まで)
 //   /proc/sys/vm/dirty_expire_centisecs      書きはじめてからこれをすぎた FUSE の写しのページを書く (vm::DIRTY_EXPIRE)
 //   /proc/sys/vm/dirty_writeback_centisecs   その書き出しの間 (0 なら書かない。fuse の writeback)
@@ -281,10 +282,15 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "fs/lease-break-time", get: || format!("{}", crate::locks::LEASE_BREAK_TIME.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::locks::LEASE_BREAK_TIME.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/leases-enable", get: || format!("{}", crate::locks::LEASES_ENABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::locks::LEASES_ENABLE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/nr_open", get: || format!("{}", crate::proc::NOFILE), set: None },
+    Entry { path: "fs/protected_fifos", get: || format!("{}", crate::vfs::PROTECTED_FIFOS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_FIFOS.store(num(s, 0, 2)?, Ordering::Relaxed))) },
+    Entry { path: "fs/protected_hardlinks", get: || format!("{}", crate::vfs::PROTECTED_HARDLINKS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_HARDLINKS.store(num(s, 0, 1)?, Ordering::Relaxed))) },
+    Entry { path: "fs/protected_regular", get: || format!("{}", crate::vfs::PROTECTED_REGULAR.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_REGULAR.store(num(s, 0, 2)?, Ordering::Relaxed))) },
+    Entry { path: "fs/protected_symlinks", get: || format!("{}", crate::vfs::PROTECTED_SYMLINKS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_SYMLINKS.store(num(s, 0, 1)?, Ordering::Relaxed))) },
     Entry { path: "fs/suid_dumpable", get: || format!("{}", SUID_DUMPABLE.load(Ordering::Relaxed)), set: Some(|s| Ok(SUID_DUMPABLE.store(num(s, 0, 2)?, Ordering::Relaxed))) },
     Entry { path: "vm/dirty_expire_centisecs", get: || format!("{}", crate::vm::DIRTY_EXPIRE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vm::DIRTY_EXPIRE.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "vm/dirty_writeback_centisecs", get: || format!("{}", crate::vm::DIRTY_WRITEBACK.load(Ordering::Relaxed)), set: Some(dirty_writeback) },
     Entry { path: "vm/drop_caches", get: String::new, set: Some(drop_caches) },
+    Entry { path: "vm/max_map_count", get: || format!("{}", crate::vm::MAX_MAP_COUNT.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vm::MAX_MAP_COUNT.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
     // 0 から 200 (Linux の MAX_SWAPPINESS)
     Entry {
         path: "vm/swappiness",

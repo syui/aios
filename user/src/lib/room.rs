@@ -12,7 +12,7 @@
 //   (外の端末の口を渡すと、部屋に残ったものが、あとから外の打鍵を読める)。中では uid 0 に見える (本当は外の自分のまま。ap -S が使える)
 //   端末を開くところ (aibox use): $XDG_RUNTIME_DIR/aibox.use に名前。なければ外。起動しなおすと外にもどる。aiterm は、これが
 //   あれば「aibox term」を動かす。部屋に入れないときは、わけを言って終わる (だまって外で開かない)
-use crate::{add_pts, cstr, end_as, find_image, lo_up, mount, ocistore, place, seccomp};
+use crate::{add_pts, cstr, end_as, find_image, lo_up, mount, ocistore, place, read_only, seccomp};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -409,7 +409,7 @@ fn boot(d: &Path, name: &str) -> R<()> {
     let resolv = inside("etc/resolv.conf")?;
     if conf["net"] != json!(false) && Path::new("/etc/resolv.conf").is_file() && resolv.is_file() {
         put(mount(Some("/etc/resolv.conf"), &resolv, None, libc::MS_BIND), "/etc/resolv.conf")?;
-        put(mount(None, &resolv, None, libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY), "/etc/resolv.conf")?;
+        put(read_only(&resolv), "/etc/resolv.conf")?;
     }
     for b in conf["binds"].as_array().into_iter().flatten() {
         let (h, p) = (b[0].as_str().unwrap_or(""), b[1].as_str().unwrap_or(""));
@@ -424,7 +424,7 @@ fn boot(d: &Path, name: &str) -> R<()> {
         }
         put(mount(Some(h), &t, None, libc::MS_BIND | libc::MS_REC), p)?;
         if b[2] == json!(true) {
-            put(mount(None, &t, None, libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY), p)?;
+            put(read_only(&t), p)?;
         }
     }
 

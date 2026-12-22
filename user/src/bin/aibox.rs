@@ -394,6 +394,45 @@ fn mount(src: Option<&str>, target: &std::path::Path, fstype: Option<&str>, flag
     if r != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// マウント t を読むだけに。いまの印 (nosuid、nodev、noexec、atime) は言いなおす: 外から受けついだものは外せないので、
+/// 言わないと EPERM になる (Linux も aios も)
+pub fn read_only(t: &std::path::Path) -> std::io::Result<()> {
+    let t = std::fs::canonicalize(t)?;
+    let info = std::fs::read_to_string("/proc/self/mountinfo")?;
+    // 名前の中の空白などは \040 の形 (8 進)
+    let plain = |s: &str| {
+        let mut parts = s.split('\\');
+        let mut out = parts.next().unwrap_or("").to_string();
+        for p in parts {
+            match p.get(..3).and_then(|o| u8::from_str_radix(o, 8).ok()) {
+                Some(c) => {
+                    out.push(c as char);
+                    out.push_str(&p[3..]);
+                }
+                None => {
+                    out.push('\\');
+                    out.push_str(p);
+                }
+            }
+        }
+        out
+    };
+    let mut flags = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY;
+    let now = info.lines().rev().map(|l| l.split(' ').collect::<Vec<_>>()).find(|f| f.len() > 5 && std::path::Path::new(&plain(f[4])) == t);
+    for o in now.iter().flat_map(|f| f[5].split(',')) {
+        flags |= match o {
+            "nosuid" => libc::MS_NOSUID,
+            "nodev" => libc::MS_NODEV,
+            "noexec" => libc::MS_NOEXEC,
+            "noatime" => libc::MS_NOATIME,
+            "nodiratime" => libc::MS_NODIRATIME,
+            "relatime" => libc::MS_RELATIME,
+            _ => 0,
+        };
+    }
+    mount(None, &t, None, flags)
+}
+
 /// dev/pts に、外と分かれた端末の組をつけて、dev/ptmx をそこへのリンクに (tmux、script、vim の :terminal が使う)。
 /// devpts のないカーネルでは、なにもしない
 fn add_pts(dev: &std::path::Path) {
@@ -585,12 +624,12 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
     for (h, t, p, ro) in &binds {
         need(mount(Some(h), t, None, libc::MS_BIND | libc::MS_REC), p);
         if *ro {
-            need(mount(None, t, None, libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY), p);
+            need(read_only(t), p);
         } else {
             write.push(p.clone());
         }
     }
-    need(mount(None, &root, None, libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY), "root (ro)");
+    need(read_only(&root), "root (ro)");
 
     // PID と UTS と IPC (System V の共有メモリ: docker と同じく、コンテナごとに) (と --no-net なら NET) を分けて、
     // 子が中の 1 番になる

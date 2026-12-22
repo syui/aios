@@ -359,7 +359,8 @@ pub fn ai_stack(tid: u32) -> Option<alloc::string::String> {
     let tf = p.tf_ref();
     let (pc, sp) = (tf.pc(), tf.sp());
     let x: alloc::vec::Vec<alloc::string::String> = crate::arch::regs::general(tf).iter().map(|v| alloc::format!("{}", v)).collect();
-    let pt = p.pt();
+    let mm = p.mm_get()?;
+    let pt = &mut mm.get().pt;
     let _h = pt.hold();
     let mut hex = alloc::string::String::new();
     let mut page = [0u8; 4096];
@@ -412,10 +413,9 @@ fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
     if p.last_sys.0 == crate::syscall::nr::FUTEX && p.chan != proc::poll_chan() {
         let tf = p.tf_ref();
         let (addr, val) = (tf.arg(0), tf.arg(2) as u32);
+        // いま写っているところだけ (調べもののために眠らない)
         let mut w = [0u8; 4];
-        let pt = p.pt();
-        let _h = pt.hold();
-        let now = pt.copy_in(&mut w, addr as usize).map(|_| u32::from_le_bytes(w) as i64).unwrap_or(-1);
+        let now = if p.mm.is_some() && p.pt().copy_in_nofault(addr as usize, &mut w) { u32::from_le_bytes(w) as i64 } else { -1 };
         return alloc::format!("{{\"futex\":{},\"val\":{},\"now\":{}}}", addr, val, now);
     }
     if p.chan == proc::poll_chan() && (p.last_sys.0 == 73 || p.last_sys.0 == 72) {
@@ -423,10 +423,12 @@ fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
         // 何を待っているか (want: POLLIN 1 / POLLOUT 4 ...) がわかるので、aiwatch が「起こしが消えた」を見分けられる
         let (a0, a1) = (p.last_sys.1 as usize, p.last_sys.2 as usize);
         let (mut fds, mut want) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
-        let _h = p.pt().hold();
+        if p.mm.is_none() {
+            return "null".into();
+        }
         if p.last_sys.0 == 73 && a1 <= 1024 {
             let mut raw = alloc::vec![0u8; a1 * 8];
-            if p.pt().copy_in(&mut raw, a0).is_some() {
+            if p.pt().copy_in_nofault(a0, &mut raw) {
                 for e in raw.chunks_exact(8) {
                     let fd = i32::from_le_bytes(e[0..4].try_into().unwrap());
                     if fd >= 0 {
@@ -437,7 +439,7 @@ fn wait_json(p: &mut proc::Proc) -> alloc::string::String {
             }
         } else if p.last_sys.0 == 72 && a0 <= 1024 && a1 != 0 {
             let mut set = alloc::vec![0u8; a0.div_ceil(64) * 8];
-            if p.pt().copy_in(&mut set, a1).is_some() {
+            if p.pt().copy_in_nofault(a1, &mut set) {
                 for i in 0..a0 {
                     if set[i / 8] & (1 << (i % 8)) != 0 {
                         fds.push(alloc::format!("{}", i));
@@ -476,8 +478,9 @@ pub fn raw_dump(tid: u32) {
     for (i, v) in crate::arch::regs::general(tf).iter().enumerate() {
         crate::println!("raw x{} {:x}", i, v);
     }
-    let pt = p.pt();
     // ほかのプロセスの表を読む (大きなロックなしの mmap / munmap とすれちがう: vm::PageTable::hold)
+    let Some(mm) = p.mm_get() else { return };
+    let pt = &mut mm.get().pt;
     let _h = pt.hold();
     let sp = tf.sp() as usize;
     let mut b = [0u8; 64];

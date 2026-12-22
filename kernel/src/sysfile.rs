@@ -299,6 +299,17 @@ fn sticky_ok(c: &Cred, parent: &InodeRef, name: &str) -> Result<(), i64> {
     if child.meta().uid == c.fsuid || c.capable(cred::CAP_FOWNER) { Ok(()) } else { Err(-cred::EPERM) }
 }
 
+/// ほかの人のファイルに、別の名前をつけてよいか (Linux の may_linkat): fs.protected_hardlinks なら、持ち主 (か CAP_FOWNER) と、
+/// setuid などでないふつうのファイルを読み書きできる人だけ
+fn may_linkat(ino: &InodeRef) -> Result<(), i64> {
+    if vfs::PROTECTED_HARDLINKS.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+    let (c, m) = (cred::current(), ino.meta());
+    let odd = m.mode & S_IFMT != vfs::S_IFREG || m.mode & cred::S_ISUID != 0 || m.mode & (cred::S_ISGID | 0o010) == cred::S_ISGID | 0o010;
+    if m.uid == c.fsuid || c.capable(cred::CAP_FOWNER) || !odd && vfs::may(ino, &m, c, cred::R | cred::W).is_ok() { Ok(()) } else { Err(-vfs::EPERM) }
+}
+
 /// 作ったものの持ち主を決める (setgid のディレクトリの下ならそのグループ)。ext4 は作るときに決めている
 /// (Linux の inode_init_owner) ので、もう同じなら inode を書きなおさない
 fn own_new(c: &Cred, parent: &InodeRef, ino: &InodeRef) -> Result<(), i64> {
@@ -1470,8 +1481,16 @@ fn create_target(mut p: vfs::Parent, follow: bool, excl: bool) -> Result<Found, 
         p.dir.ready(vfs::Soon::Create(&p.name, false));
         // あるものは、かぶせてあればその上のもの (ファイルの bind マウント: /etc/hosts などを O_CREAT で開いても下に書かない)
         let link = match if excl { p.dir.lookup_fresh(&p.name) } else { p.dir.lookup(&p.name) }.map(vfs::cross) {
-            Ok(c) if follow && c.meta().mode & S_IFMT == vfs::S_IFLNK => c.readlink()?,
-            Ok(c) => return Ok(Ok((p.full, c))),
+            Ok(c) if follow && c.meta().mode & S_IFMT == vfs::S_IFLNK => {
+                vfs::may_follow_link(&p.dir.meta(), &c.meta())?;
+                c.readlink()?
+            }
+            Ok(c) => {
+                if !excl {
+                    vfs::may_create_in_sticky(&p.dir.meta(), &c.meta())?;
+                }
+                return Ok(Ok((p.full, c)));
+            }
             Err(e) if e == -ENOENT => return Ok(Err((p.dir, p.name, p.full))),
             Err(e) => return Err(e),
         };
@@ -1748,8 +1767,8 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     // LSM (security_file_open): 開く口の許しをパスで (AppArmor、それから landlock: ディレクトリは READ_DIR、ほか (デバイスも)
     // は READ_FILE / WRITE_FILE、O_TRUNC は TRUNCATE)。あとで使う TRUNCATE と (デバイスなら) IOCTL_DEV の許しを、開いた
     // ファイルに覚える (lsm_deny: Linux の hook_file_open)
-    // nodev のマウントのデバイスは開けない (Linux の may_open の may_open_dev: EACCES)
-    if matches!(ino.meta().mode & S_IFMT, vfs::S_IFCHR | vfs::S_IFBLK) && vfs::mount_flags(&full) & vfs::ATTR_NODEV != 0 {
+    // nodev のマウントと、特権のない人が作ったファイルシステムのデバイスは開けない (Linux の may_open の may_open_dev: EACCES)
+    if matches!(ino.meta().mode & S_IFMT, vfs::S_IFCHR | vfs::S_IFBLK) && !vfs::may_open_dev(&full, &ino) {
         return Err(-cred::EACCES);
     }
     let lsm_deny = {
@@ -2435,6 +2454,7 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     if p.dir.id().0 != ino.id().0 {
         return Err(-vfs::EXDEV);
     }
+    may_linkat(&ino)?;
     if ino.meta().is_dir() {
         return Err(-vfs::EPERM);
     }
@@ -3388,14 +3408,18 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             Ok(0)
         }
         F_SET_RW_HINT => {
-            let f = entry.file.borrow();
-            if let Kind::Inode(i, _) = &f.kind
-                && i.immutable()
-            {
-                return Err(-cred::EPERM);
-            }
+            // 写すあいだは借りない (フォルトで眠ることがある)
+            let st = {
+                let f = entry.file.borrow();
+                if let Kind::Inode(i, _) = &f.kind
+                    && i.immutable()
+                {
+                    return Err(-cred::EPERM);
+                }
+                f.stat()
+            };
             let c = cred::current();
-            if f.stat().uid != c.fsuid && !c.capable(cred::CAP_FOWNER) {
+            if st.uid != c.fsuid && !c.capable(cred::CAP_FOWNER) {
                 return Err(-cred::EPERM);
             }
             let mut b = [0u8; 8];
@@ -3404,7 +3428,6 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             if h > 5 {
                 return Err(crate::why::inval());
             }
-            let st = f.stat();
             if h == 0 {
                 RW_HINTS.get().remove(&(st.dev, st.ino));
             } else {
@@ -3831,20 +3854,20 @@ pub fn ioctl(fd: u64, req: u64, arg: usize) -> R {
     // ふつうのファイル)。端末のものは tty の ioctl で
     const FIONREAD: u64 = 0x541b;
     if req == FIONREAD {
-        let f = f.borrow();
-        let n = match &f.kind {
-            Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => Some(p.borrow().len()),
-            Kind::Ops(o) => o.fionread().transpose()?,
-            // ふつうのファイルは大きさ - 位置 (終わりより先なら負。int に入らなければ INT_MIN か INT_MAX: Linux の
-            // do_vfs_ioctl の clamp_t)
-            Kind::Inode(ino, _) if ino.meta().mode & S_IFMT == vfs::S_IFREG => {
-                let n = (ino.meta().size as i64 - f.offset as i64).clamp(i32::MIN as i64, i32::MAX as i64);
-                return out(arg, &(n as i32).to_le_bytes()).map(|_| 0);
+        // 写すあいだは借りない (フォルトで眠ることがある)
+        let n = {
+            let f = f.borrow();
+            match &f.kind {
+                Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => Some(p.borrow().len() as i64),
+                Kind::Ops(o) => o.fionread().transpose()?.map(|n| n as i64),
+                // ふつうのファイルは大きさ - 位置 (終わりより先なら負。int に入らなければ INT_MIN か INT_MAX: Linux の
+                // do_vfs_ioctl の clamp_t)
+                Kind::Inode(ino, _) if ino.meta().mode & S_IFMT == vfs::S_IFREG => Some(ino.meta().size as i64 - f.offset as i64),
+                _ => None,
             }
-            _ => None,
         };
         if let Some(n) = n {
-            return out(arg, &(n.min(i32::MAX as usize) as i32).to_le_bytes()).map(|_| 0);
+            return out(arg, &(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32).to_le_bytes()).map(|_| 0);
         }
     }
     // ファイルシステムが自分で (Linux の f_op->unlocked_ioctl: FUSE の IOCTL)
@@ -4114,8 +4137,8 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
     Ok(0)
 }
 
-/// マウントのもとのブロック装置 (Linux の lookup_bdev): 空のパスは EINVAL、たどれなければそのエラー、nodev のマウントの
-/// ものは EACCES、ブロック装置でなければ ENOTBLK。(major, minor) を返す
+/// マウントのもとのブロック装置 (Linux の lookup_bdev): 空のパスは EINVAL、たどれなければそのエラー、開けないところ
+/// (vfs::may_open_dev) のものは EACCES、ブロック装置でなければ ENOTBLK。(major, minor) を返す
 pub fn lookup_bdev(path: &str) -> Result<(u32, u32), i64> {
     const ENOTBLK: i64 = 15;
     if path.is_empty() {
@@ -4123,11 +4146,11 @@ pub fn lookup_bdev(path: &str) -> Result<(u32, u32), i64> {
     }
     let cwd = proc::current().files().cwd.clone();
     let (full, ino) = vfs::lookup(&cwd, path, true)?;
-    if vfs::mount_flags(&full) & vfs::ATTR_NODEV != 0 {
-        return Err(-cred::EACCES);
-    }
     if ino.meta().mode & S_IFMT != vfs::S_IFBLK {
         return Err(-ENOTBLK);
+    }
+    if !vfs::may_open_dev(&full, &ino) {
+        return Err(-cred::EACCES);
     }
     fs::dev_of(&ino).ok_or(-ENOTBLK)
 }
