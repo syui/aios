@@ -1,2 +1,0 @@
-  systemctl list-units / journalctl -u UNIT / ap -S PKG / aios
-

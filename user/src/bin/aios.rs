@@ -1,5 +1,5 @@
 // aios: aios を把握・設定・操作するコマンド (doc/tools.md)
-//   aios                       様子をロゴといっしょに出す (neofetch のようなもの)。あとに /etc/motd も。
+//   aios                       様子をロゴといっしょに出す (neofetch のようなもの)。/etc/motd があれば、あとにそれも。
 //                              起動のときは motd.service が動かす
 //   aios health [--json]       いまの見たて (aios get health の短い形): 1 つ 1 行の status と何が、warn か crit には
 //                              次に使う道具。終わりの番号は ok と info は 0、warn は 1、crit は 2
@@ -598,7 +598,7 @@ fn info() {
         println!("{}{}{}{}   {}", YELLOW, l, RESET, " ".repeat(pad), right.get(i).map_or("", |s| s.as_str()));
     }
     println!();
-    // ひとこと (/etc/motd)
+    // ひとこと (/etc/motd。パッケージには入れない)
     if let Ok(m) = fs::read_to_string("/etc/motd") {
         print!("{}", m);
     }
