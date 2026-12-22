@@ -260,7 +260,7 @@ pub fn test(root: &Path, name: &str, vm: bool) -> Result<Value, String> {
     ok &= clashes.is_empty();
     checks.push(json!({ "check": "files", "ok": clashes.is_empty(), "clashes": clashes.len(), "with": clashes.iter().take(5).cloned().collect::<Vec<_>>() }));
     // 動かす: bin/ の ELF を --version で
-    let native = std::env::consts::ARCH == "aarch64";
+    let native = std::env::consts::ARCH == "aarch64" && std::env::consts::OS == "linux";
     // qemu はこのマシンの PATH で探しておく (動かすときは PATH を広げたところだけにするので、Command はその PATH で探してしまう)
     let qemu = ["qemu-aarch64-static", "qemu-aarch64"].into_iter().find_map(|q| std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.join(q)).find(|p| p.is_file()));
     let bins: Vec<PathBuf> = elves.iter().filter(|e| e.1 && e.2 && e.0.parent().is_some_and(|d| d.ends_with("bin"))).map(|e| e.0.strip_prefix(&pkgdir).unwrap_or(&e.0).to_path_buf()).collect();
@@ -270,7 +270,7 @@ pub fn test(root: &Path, name: &str, vm: bool) -> Result<Value, String> {
     if bins.is_empty() {
         checks.push(json!({ "check": "run", "ok": true, "note": "no programs in bin/ (a library)" }));
     } else if !native && qemu.is_none() {
-        checks.push(json!({ "check": "run", "ok": true, "note": "skipped: not aarch64 and no qemu-aarch64" }));
+        checks.push(json!({ "check": "run", "ok": true, "note": "skipped: not aarch64 Linux and no qemu-aarch64" }));
     } else {
         let mut runs = Vec::new();
         let mut any = false;
