@@ -115,7 +115,7 @@ class Machine:
         else:
             q = ["qemu-system-x86_64", "-M", "q35", "-accel", kvm, "-cpu", "host" if kvm == "kvm" else "max"]
         self.qmp = os.path.join("/tmp", "%s-%d-%s.qmp" % (prog, os.getpid(), name))
-        q += ["-smp", "2", "-m", "512M", "-display", "none", "-serial", "file:" + self.log, "-no-reboot", "-qmp", "unix:%s,server=on,wait=off" % self.qmp, "-kernel", path]
+        q += ["-smp", "2", "-m", os.environ.get("AIOS_MEM", "512M"), "-display", "none", "-serial", "file:" + self.log, "-no-reboot", "-qmp", "unix:%s,server=on,wait=off" % self.qmp, "-kernel", path]
         console = "console=" + ("ttyAMA0" if arm else "ttyS0")
         if linux:
             q += ["-initrd", initrd(kernel.split(":")[2], arm), "-append", console + " panic=1 loglevel=7 rdinit=/init" + more]

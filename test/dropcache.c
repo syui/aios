@@ -30,7 +30,7 @@ struct file {
 
 static struct file *at[2][NAMES], sym;  // [0] は f、[1] は g。sym は symlink のしるし
 static int dirs[DIRS], bad, me;
-static char base[80], buf[MAX], want[MAX], target[LINK + 1];
+static char base[80], buf[MAX], target[LINK + 1];
 
 static char *name(char *to, int kind, int i) {
     sprintf(to, "%s%c%d", base, "fgd"[kind], i);

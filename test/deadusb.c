@@ -58,10 +58,11 @@ static int until(const char *p, int want, double secs) {
     return 0;
 }
 
+// EIO のことばは、libc でちがう (glibc は Input/output error)
 static void say(const char *what, long r, int e, double t, const char *more) {
     int ms = (now() - t) * 1000;
     usleep(200000);  // カーネルの言うことが、行のまん中に入らないように
-    printf("deadusb: %s: %s%s in %d ms\n", what, r < 0 ? strerror(e) : "ok", more, ms);
+    printf("deadusb: %s: %s%s in %d ms\n", what, r >= 0 ? "ok" : e == EIO ? "I/O error" : strerror(e), more, ms);
 }
 
 /// MiB mb の 4 KiB。読みは、どのセクタにも番号が入っている (deadusb.py)
@@ -134,6 +135,7 @@ static void files(int root) {
     if (!root && mount("/dev/sda", d, "ext4", 0, 0)) return (void)printf("deadusb: mount: %s\n", strerror(errno));
     double t = now(), *gap = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     int bad = 0, tick = fork();
+    if (!tick) mlockall(MCL_CURRENT);  // このプログラムそのもののページも、だまるディスクから読むので、先に
     if (!tick) for (double a = now(), b;; a = b) {
         usleep(5000), b = now();
         if (b - a > *gap) *gap = b - a;
