@@ -159,6 +159,13 @@ test/fchroot.c は root で Linux と 8 行同じ。
   - たしかめは test/badext.py (正しい像を、チェックサムを合わせなおしながらこわして、1 つずつ起こす。落ちない、止まらない、
     区画の外に書かない) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
     e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)
+- **ブロックを放すとき**: とちゅうでしくじっても (読めないディスク、キャッシュにないブロック)、放したブロックを指したままの inode を
+  のこさない。のこすと、次にそのブロックを取ったファイルと、2 つで持つ。だから、放す前にビットマップがみな読めるかを見て
+  (free_blocks)、しくじったら、放したところまでを木と inode に書いてから、エラーを返す (ext_trunc_node、release、truncate)
+  - 大きなロックなしの消す道 (fast_unlink) は、読むブロックがみなキャッシュにあるときだけ (release_cached: inode のビットマップ、
+    中身のブロックのビットマップ、拡張属性のブロックとそのビットマップ)。どれかがなければ、ふつうの道へ
+  - たしかめは test/dropcache.py: キャッシュを捨てながら、書く、足す、切る、消す、名前を変える、拡張属性、穴などをでたらめにして、
+    中身があるはずのとおりで、e2fsck がきれいと言うこと (ext4 の形 4 つ。手本の Linux でも動く)
 - sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じ (PostgreSQL の initdb と checkpointer が使う)。
   test/syncrange.c は Linux と 20 行同じ
 - vmsplice (splice.rs、extra): Linux の fs/splice.c と同じ順で flags、fd (O_PATH や読めも書けもしない口は EBADF)、iovec (1024

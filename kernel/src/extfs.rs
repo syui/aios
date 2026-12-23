@@ -2350,11 +2350,11 @@ impl ExtFs {
             crate::block::read(b * spb, &mut buf)?;
             self.cache.borrow_mut()
         };
-        for k in 0..n {
+        // 入れるのは、いまないものだけ。先に選んでおく: 下で捨てるのは、この中の、読んでいるあいだに書き出されて、読んだ中身より
+        // 新しいものかもしれない
+        let miss: Vec<usize> = (0..n).filter(|&k| !c.map.contains_key(&(b + k as u64))).collect();
+        for k in miss {
             let blk = b + k as u64;
-            if c.map.contains_key(&blk) {
-                continue;
-            }
             // 上限をこえていたら 1 つ捨てる (捨てられなくても先読みは続ける: 写されているページで上限をこえているとき)
             if cache_full(c.map.len(), self.bsize) {
                 c.evict_one();
@@ -3111,6 +3111,11 @@ impl ExtFs {
             return Err(broken());
         }
         let end = start + n;
+        // 読めないビットマップがあれば、どれも放さない (とちゅうまで放すと、木から外せないブロックが、ほかのファイルにも取られる)
+        let group = |b: u64| ((b - self.first_data_block) / self.bpg as u64) as u32;
+        for g in group(start)..=group(end - 1) {
+            self.with_block(self.block_bitmap(g), |_| ())?;
+        }
         let mut b = start;
         while b < end {
             let rel = b - self.first_data_block;
@@ -3408,9 +3413,11 @@ impl ExtFs {
                     if self.gd_flags(g) & BG_INODE_UNINIT == 0 {
                         self.with_block(self.inode_bitmap(g), |_| ())?;
                     }
+                    // 拡張属性のブロックと、そのビットマップ
                     let x = Self::xa_block_of(&c);
-                    if x != 0 {
+                    if self.valid(x, 1) {
                         self.with_block(x, |_| ())?;
+                        self.with_block(self.block_bitmap(((x - self.first_data_block) / self.bpg as u64) as u32), |_| ())?;
                     }
                     self.ready_free(child, &mut c, 0)?;
                 }
@@ -4944,45 +4951,25 @@ impl ExtFs {
         Ok(true)
     }
 
-    /// 葉/索引のノードを keep に合わせて切る。空になったら true
+    /// 葉/索引のノードを keep に合わせて切る。空になったら true。とちゅうでしくじったら (読めないブロック)、そこからあとは
+    /// そのままで、node はそこまでに放したものを外した形: 呼ぶ側は、しくじっても node (と inode) を書く (放したブロックを
+    /// 指したままだと、次にそのブロックを取ったファイルと、2 つで持つ)
     // [lockless]
     fn ext_trunc_node(&self, ino: u32, generation: u32, r: &mut Raw, node: &mut Vec<u8>, keep: u64) -> Result<bool, i64> {
         let n = ext_head(node, None, None)?;
         ext_sorted(node, n)?;
-        let depth = u16_at(node, 6);
-        let per = (self.bsize / 512) as i64;
         let mut out = 0;
+        let mut done = Ok(());
         for i in 0..n {
             let e = 12 + i * 12;
-            let ent: Vec<u8> = node[e..e + 12].to_vec();
-            let b = u32_at(&ent, 0) as u64;
-            let mut keep_ent = true;
-            if depth == 0 {
-                let raw_len = u16_at(&ent, 4) as u32;
-                let (len, uninit) = if raw_len > EXT_INIT_MAX_LEN { (raw_len - EXT_INIT_MAX_LEN, true) } else { (raw_len, false) };
-                let start = ExtFs::ext_leaf_start(&ent);
-                let new_len = keep.saturating_sub(b).min(len as u64) as u32;
-                if new_len < len {
-                    self.free_blocks(start + new_len as u64, (len - new_len) as u64)?;
-                    r.add_blocks512(-per * (len - new_len) as i64, self.bsize);
-                }
-                if new_len == 0 {
-                    keep_ent = false;
-                } else if new_len != len {
-                    let l = if uninit { new_len + EXT_INIT_MAX_LEN } else { new_len };
-                    put16(node, e + 4, l as u16);
-                }
-            } else {
-                let child = ExtFs::ext_index_child(&ent);
-                let mut cnode = self.ext_child(node, i)?;
-                if self.ext_trunc_node(ino, generation, r, &mut cnode, keep)? {
-                    self.free_block(child)?;
-                    r.add_blocks512(-per, self.bsize);
-                    keep_ent = false;
-                } else {
-                    self.write_node(ino, generation, child, &cnode)?;
-                }
-            }
+            let keep_ent = done.is_err()
+                || match self.ext_trunc_ent(ino, generation, r, node, i, keep) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        done = Err(e);
+                        true
+                    }
+                };
             if keep_ent {
                 let cur: Vec<u8> = node[e..e + 12].to_vec();
                 node[12 + out * 12..24 + out * 12].copy_from_slice(&cur);
@@ -4990,12 +4977,41 @@ impl ExtFs {
             }
         }
         put16(node, 2, out as u16);
-        Ok(out == 0)
+        done.map(|_| out == 0)
+    }
+
+    /// ext_trunc_node の、i 番目の項。のこすなら true
+    // [lockless]
+    fn ext_trunc_ent(&self, ino: u32, generation: u32, r: &mut Raw, node: &mut [u8], i: usize, keep: u64) -> Result<bool, i64> {
+        let e = 12 + i * 12;
+        let per = (self.bsize / 512) as i64;
+        if u16_at(node, 6) == 0 {
+            let raw_len = u16_at(node, e + 4) as u32;
+            let (len, uninit) = if raw_len > EXT_INIT_MAX_LEN { (raw_len - EXT_INIT_MAX_LEN, true) } else { (raw_len, false) };
+            let start = ExtFs::ext_leaf_start(&node[e..e + 12]);
+            let new_len = keep.saturating_sub(u32_at(node, e) as u64).min(len as u64) as u32;
+            if new_len < len {
+                self.free_blocks(start + new_len as u64, (len - new_len) as u64)?;
+                r.add_blocks512(-per * (len - new_len) as i64, self.bsize);
+                put16(node, e + 4, (if uninit { new_len + EXT_INIT_MAX_LEN } else { new_len }) as u16);
+            }
+            return Ok(new_len > 0);
+        }
+        let child = ExtFs::ext_index_child(&node[e..e + 12]);
+        let mut cnode = self.ext_child(node, i)?;
+        let empty = self.ext_trunc_node(ino, generation, r, &mut cnode, keep).and_then(|empty| if empty { self.free_block(child).map(|_| true) } else { Ok(false) });
+        if empty == Ok(true) {
+            r.add_blocks512(-per, self.bsize);
+            return Ok(false);
+        }
+        self.write_node(ino, generation, child, &cnode)?;
+        empty.map(|_| true)
     }
 
     /// 葉/索引のノード (node) から論理ブロック [from, to) を外す (free ならブロックも返す)。extent のまん中を外すと
     /// 2 つに分かれる: ノードに入りきらなければ、いちばん後ろの extent を again へ (論理ブロック, 物理ブロック, raw の
-    /// 長さ) 出して、あとで入れなおす。索引のキーは子の最初に合わせる (e2fsck が見る)。空になったら true
+    /// 長さ) 出して、あとで入れなおす。索引のキーは子の最初に合わせる (e2fsck が見る)。空になったら true。
+    /// とちゅうでしくじったら、ext_trunc_node と同じく、そこまでに外したものを外した形
     #[allow(clippy::too_many_arguments)]
     // [lockless]
     fn ext_remove_node(&self, ino: u32, generation: u32, r: &mut Raw, node: &mut [u8], from: u64, to: u64, free: bool, again: &mut Vec<(u32, u64, u32)>) -> Result<bool, i64> {
@@ -5005,9 +5021,14 @@ impl ExtFs {
         let depth = u16_at(node, 6);
         let per = (self.bsize / 512) as i64;
         let mut out: Vec<[u8; 12]> = Vec::with_capacity(n + 1);
+        let mut done = Ok(());
         for i in 0..n {
             let e: [u8; 12] = node[12 + i * 12..24 + i * 12].try_into().unwrap();
             let b = u32_at(&e, 0) as u64;
+            if done.is_err() {
+                out.push(e);
+                continue;
+            }
             if depth == 0 {
                 let raw = u16_at(&e, 4) as u32;
                 let (len, uninit) = if raw > EXT_INIT_MAX_LEN { (raw - EXT_INIT_MAX_LEN, true) } else { (raw, false) };
@@ -5019,7 +5040,11 @@ impl ExtFs {
                 let start = ExtFs::ext_leaf_start(&e);
                 let (cs, ce) = (b.max(from), end.min(to));
                 if free {
-                    self.free_blocks(start + (cs - b), ce - cs)?;
+                    done = self.free_blocks(start + (cs - b), ce - cs);
+                    if done.is_err() {
+                        out.push(e);
+                        continue;
+                    }
                     r.add_blocks512(-per * (ce - cs) as i64, self.bsize);
                 }
                 let piece = |lb: u64, len: u64| {
@@ -5040,15 +5065,24 @@ impl ExtFs {
                     continue;
                 }
                 let child = ExtFs::ext_index_child(&e);
-                let mut cnode = self.ext_child(node, i)?;
-                if self.ext_remove_node(ino, generation, r, &mut cnode, from, to, free, again)? {
-                    self.free_block(child)?;
-                    r.add_blocks512(-per, self.bsize);
-                } else {
-                    self.write_node(ino, generation, child, &cnode)?;
-                    let mut e = e;
-                    put32(&mut e, 0, u32_at(&cnode, 12));
-                    out.push(e);
+                let mut cnode = match self.ext_child(node, i) {
+                    Ok(c) => c,
+                    Err(x) => {
+                        done = Err(x);
+                        out.push(e);
+                        continue;
+                    }
+                };
+                match self.ext_remove_node(ino, generation, r, &mut cnode, from, to, free, again).and_then(|empty| if empty { self.free_block(child).map(|_| true) } else { Ok(false) }) {
+                    Ok(true) => r.add_blocks512(-per, self.bsize),
+                    x => {
+                        done = x.map(|_| ()).and(self.write_node(ino, generation, child, &cnode));
+                        let mut e = e;
+                        if u16_at(&cnode, 2) > 0 {
+                            put32(&mut e, 0, u32_at(&cnode, 12));
+                        }
+                        out.push(e);
+                    }
                 }
             }
         }
@@ -5061,7 +5095,7 @@ impl ExtFs {
             node[12 + i * 12..24 + i * 12].copy_from_slice(x);
         }
         put16(node, 2, out.len() as u16);
-        Ok(out.is_empty())
+        done.map(|_| out.is_empty())
     }
 
     /// 論理ブロック [from, to) を extent の木から外す (free ならブロックも返す)
@@ -5070,15 +5104,15 @@ impl ExtFs {
         let generation = r.gen_no();
         let mut root = r.0[40..100].to_vec();
         let mut again = vec![];
-        let empty = self.ext_remove_node(ino, generation, r, &mut root, from, to, free, &mut again)?;
+        let empty = self.ext_remove_node(ino, generation, r, &mut root, from, to, free, &mut again);
         r.0[40..100].copy_from_slice(&root);
-        if empty {
+        if empty == Ok(true) {
             ExtFs::ext_init_root(r);
         }
         for (lb, pb, raw) in again {
             self.ext_insert_run(ino, r, lb, pb, raw)?;
         }
-        Ok(())
+        empty.map(|_| ())
     }
 
     /// 未初期化のブロック lb (場所 pb) を初期化ずみにする (中身は 0): そこへ書くとき。Linux の
@@ -5182,9 +5216,9 @@ impl ExtFs {
     fn ext_truncate(&self, ino: u32, r: &mut Raw, keep: u64) -> Result<(), i64> {
         let generation = r.gen_no();
         let mut root = r.0[40..100].to_vec();
-        let empty = self.ext_trunc_node(ino, generation, r, &mut root, keep)?;
+        let empty = self.ext_trunc_node(ino, generation, r, &mut root, keep);
         r.0[40..100].copy_from_slice(&root);
-        if empty {
+        if empty? {
             ExtFs::ext_init_root(r);
         }
         Ok(())
@@ -5713,11 +5747,13 @@ impl ExtFs {
         let dir = r.mode() & S_IFMT == S_IFDIR;
         // i_block がブロックの番号なのは、ファイルとディレクトリと長いシンボリックリンクだけ (装置は番号。前はブロックの装置の
         // 番号を、ブロックとして放していた)
-        if matches!(r.mode() & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) && !is_fast_symlink(r) {
-            self.trunc_blocks(ino, r, 0)?;
+        let has = matches!(r.mode() & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) && !is_fast_symlink(r);
+        // それから、拡張属性のブロック (Linux の ext4_xattr_delete_inode)
+        if let Err(e) = (if has { self.trunc_blocks(ino, r, 0) } else { Ok(()) }).and_then(|_| self.xa_drop_block(r)) {
+            // 読めないブロックがあった: 放したところまでを書いて、inode は使っているまま (のこりは e2fsck が片づける)
+            self.write_inode(ino, r)?;
+            return Err(e);
         }
-        // 拡張属性のブロック (Linux の ext4_xattr_delete_inode)
-        self.xa_drop_block(r)?;
         put32(&mut r.0, 20, now_secs()); // dtime
         r.set_size(0);
         self.write_inode(ino, r)?;
@@ -6446,10 +6482,17 @@ impl crate::fastdir::FastFs for Rc<ExtFs> {
 
 impl ExtFs {
     /// release (消したファイルの後片づけ) が読むブロックがみなキャッシュにあるか: inode のビットマップと、中身のブロックの
-    /// ビットマップ。中身は extents の根 (inode の中) にあるものだけ (索引のある木や、ext2 の間接ブロックはふつうの道へ)
+    /// ビットマップと、拡張属性のブロックとそのビットマップ。中身は extents の根 (inode の中) にあるものだけ (索引のある木や、ext2 の間接ブロックはふつうの道へ)
     // [lockless]
     fn release_cached(&self, ino: u32, r: &Raw) -> bool {
         if !self.cached(self.inode_bitmap(self.group_of(ino))) {
+            return false;
+        }
+        let group = |b: u64| ((b - self.first_data_block) / self.bpg as u64) as u32;
+        // 前は見ていなくて、キャッシュから捨てられていると、release が中身のブロックを放したところでやめた: 名前はもうなく、inode は
+        // 放したブロックを持ったまま (そのブロックを、次に作ったファイルも持つ)
+        let xa = Self::xa_block_of(r);
+        if xa != 0 && !(self.valid(xa, 1) && self.cached(xa) && self.cached(self.block_bitmap(group(xa)))) {
             return false;
         }
         if r.blocks512(self.bsize) == 0 {
@@ -6471,8 +6514,7 @@ impl ExtFs {
             if len == 0 || start < self.first_data_block || start + len > self.blocks_count() {
                 return false;
             }
-            let (g0, g1) = (((start - self.first_data_block) / self.bpg as u64) as u32, ((start + len - 1 - self.first_data_block) / self.bpg as u64) as u32);
-            (g0..=g1).all(|g| self.cached(self.block_bitmap(g)))
+            (group(start)..=group(start + len - 1)).all(|g| self.cached(self.block_bitmap(g)))
         })
     }
 
@@ -6980,11 +7022,11 @@ impl ExtInode {
             }
             let bs = self.fs.bsize;
             let size = r.size() as usize;
+            let mut cut = Ok(());
             if len < size {
                 // 写しているところから、なくなるページを外す (vm.rs。残るページの終わりの先は下で 0 に: 写しにも映る)
                 crate::vm::drop_file_pages(self.id(), len.div_ceil(PGSIZE), usize::MAX);
-                self.fs.trunc_blocks(self.ino, &mut r, len.div_ceil(bs) as u64)?;
-                // 残ったブロックの末尾を 0 にしておく (あとで伸ばしたとき用)
+                // 残るブロックの末尾を 0 にしておく (あとで伸ばしたとき用)。読めなければ、まだ何も変えていない
                 if len % bs != 0 {
                     let b = self.fs.map(self.ino, &mut r, (len / bs) as u64, false)?;
                     if b != 0 {
@@ -6992,6 +7034,8 @@ impl ExtInode {
                         self.fs.cache.borrow_mut().must.insert(b);
                     }
                 }
+                // とちゅうでしくじっても、大きさを変えて、放したところまでを書く (Linux の ext4_setattr も、先に大きさを変える)
+                cut = self.fs.trunc_blocks(self.ino, &mut r, len.div_ceil(bs) as u64);
                 self.fs.late_cut(self.ino, len as u64);
             } else if len > size {
                 // 伸ばす: 終わりのブロックの、終わりの先を 0 に (写しで書いたものがあれば消える)
@@ -7000,7 +7044,8 @@ impl ExtInode {
             }
             r.set_size(len as u64);
             r.touch();
-            self.fs.write_inode(self.ino, &r)
+            self.fs.write_inode(self.ino, &r)?;
+            cut
         })
         })();
         crate::vm::file_changed(self.id());

@@ -26,6 +26,7 @@ import time
 here = os.path.dirname(os.path.abspath(__file__))
 top = os.path.dirname(here)
 out = os.path.join(top, "build", "deadusb-%d" % os.getpid())
+prog = "deadusb"  # /init にするもの (dropcache.py は自分のものに)
 MB = 1 << 20
 READ, WRITE, FLUSH = 0, 1, 3
 MODS = "crc16 mbcache jbd2 ext4 scsi_common scsi_mod sd_mod usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci usb-storage".split()
@@ -113,7 +114,7 @@ class Machine:
             q = ["qemu-system-aarch64", "-global", "virtio-mmio.force-legacy=false", "-M", "virt", "-accel", "hvf" if hvf else "tcg", "-cpu", "host" if hvf else "max"]
         else:
             q = ["qemu-system-x86_64", "-M", "q35", "-accel", kvm, "-cpu", "host" if kvm == "kvm" else "max"]
-        self.qmp = os.path.join("/tmp", "deadusb-%d-%s.qmp" % (os.getpid(), name))
+        self.qmp = os.path.join("/tmp", "%s-%d-%s.qmp" % (prog, os.getpid(), name))
         q += ["-smp", "2", "-m", "512M", "-display", "none", "-serial", "file:" + self.log, "-no-reboot", "-qmp", "unix:%s,server=on,wait=off" % self.qmp, "-kernel", path]
         console = "console=" + ("ttyAMA0" if arm else "ttyS0")
         if linux:
@@ -143,7 +144,7 @@ class Machine:
 
     def wait(self, limit, each=lambda: None):
         end = time.time() + limit
-        while time.time() < end and self.p.poll() is None and "deadusb: done" not in self.text():
+        while time.time() < end and self.p.poll() is None and prog + ": done" not in self.text():
             each()
             time.sleep(0.05)
         try:
@@ -161,7 +162,7 @@ def init(arm):
     if not os.path.exists(to):
         zig = sorted(glob.glob(os.path.join(os.environ.get("AIOS_ZIG", os.path.join(top, "build", "zig")), "*", "zig")))
         cc = [zig[-1], "cc", "-target", ("aarch64" if arm else "x86_64") + "-linux-musl"] if zig else ["gcc"]
-        subprocess.run(cc + ["-O2", "-static", "-w", "-s", "-o", to, os.path.join(here, "deadusb.c")], check=True)
+        subprocess.run(cc + ["-O2", "-static", "-w", "-s", "-o", to, os.path.join(here, prog + ".c")], check=True)
     return to
 
 
