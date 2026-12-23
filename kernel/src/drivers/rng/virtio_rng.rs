@@ -47,7 +47,9 @@ pub fn init() -> bool {
 /// 乱数の装置の nth 番目 (0 から) をつかんで hw_random に置く (Linux の virtrng_probe)
 fn start(nth: usize) -> Result<(), i64> {
     let (mmio, _) = virtio::probe_nth(DEVICE_ENTROPY, 0, nth).ok_or(-ENODEV)?;
-    let q = Queue::new(&mmio, 0, 2).ok_or(-ENOMEM)?;
+    let mut q = Queue::new(&mmio, 0, 2).ok_or(-ENOMEM)?;
+    // 答えは回って待つ (read) ので、割り込みは頼まない (gpu.rs と同じ)
+    q.no_interrupt();
     virtio::ready(&mmio);
     let k = virtio::index_of(mmio.base).unwrap_or(0);
     *RNG.lock() = Some(Rng { k, mmio, q, buf: [0; 64], dead: false });
