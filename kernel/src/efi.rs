@@ -36,6 +36,7 @@ const BS_EXIT_BOOT_SERVICES: usize = 0xe8;
 const BS_LOCATE_HANDLE_BUFFER: usize = 0x138;
 const BS_LOCATE_PROTOCOL: usize = 0x140;
 const ALLOCATE_ADDRESS: usize = 2;
+const LOADER_CODE: usize = 1;
 const LOADER_DATA: usize = 2;
 const ACPI_RECLAIM: usize = 9;
 
@@ -504,6 +505,28 @@ unsafe fn reusable(buf: usize, map_size: usize, desc_size: usize, dest: usize, s
     covered == size
 }
 
+/// [dest, dest + size) にかからない空きに size バイトを取る (上のほうから)。なければ 0。そこで走るので LoaderCode で
+/// (新しい EDK2 は、LoaderData を実行できないページにする)
+unsafe fn outside(alloc: Fn4, buf: usize, n: usize, desc_size: usize, dest: usize, size: usize) -> usize {
+    for i in (0..n).rev() {
+        let d = buf + i * desc_size;
+        let (ty, a, len) = unsafe { (read_volatile(d as *const u32), rd64(d + 8), rd64(d + 24) * 4096) };
+        let need = size.next_multiple_of(4096);
+        if ty != 7 || len < need {
+            continue;
+        }
+        for at in [a + len - need, a] {
+            let mut addr = at;
+            if (at + need <= dest || dest + size <= at)
+                && alloc(ALLOCATE_ADDRESS, LOADER_CODE, need / 4096, &mut addr as *mut usize as usize) == EFI_SUCCESS
+            {
+                return at;
+            }
+        }
+    }
+    0
+}
+
 /// ConOut に ASCII を出す (UTF-16 に直して)
 unsafe fn say(st: usize, msg: &[u8]) {
     unsafe {
@@ -607,6 +630,8 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
             say(st, b"aios: no room for the kernel\n");
             return EFI_LOAD_ERROR;
         };
+        // 読み込まれた Image を先に写しておくところ (0 は、読み込まれたところからじかに写す)
+        let mut aside = 0;
         if dest != base {
             let alloc: Fn4 = core::mem::transmute(rd64(bs + BS_ALLOCATE_PAGES));
             let mut addr = dest;
@@ -614,14 +639,23 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
             // とれなければ (ファームウェアがブートサービスのあいだ使っている。QEMU の AAVMF は RAM の頭から 64 MiB の
             // あたり)、ExitBootServices のあとに上書きしてよいところ (ブートサービスとローダーのもの、空き) とだけ
             // 重なるなら、そのまま使う (Linux の EFI スタブも、ブートサービスのメモリは ExitBootServices で空いたとみる)。
-            // 写す efi_enter はスタックを使わない。読み込まれた Image と DTB とは重ならないこと
+            // 写す efi_enter はスタックを使わない。DTB とは重ならないこと。読み込まれた Image そのものがかかっていれば
+            // (QEMU 11.2 の EDK2 は RAM の頭の近くに読む)、写しているあいだに自分を上書きするので、外に場所を取って、
+            // そこへ写してから (enter_aside)
             let ovl = |a: usize, n: usize| a < dest + size && dest < a + n;
-            if st2 != EFI_SUCCESS && (!reusable(buf, map_size, desc_size, dest, size) || ovl(base, size) || (dtb != 0 && ovl(dtb, dtb_size))) {
+            if st2 != EFI_SUCCESS && (!reusable(buf, map_size, desc_size, dest, size) || (ovl(base, size) && !efientry::ASIDE) || (dtb != 0 && ovl(dtb, dtb_size))) {
                 say(st, b"aios: cannot reserve memory for the kernel\n");
                 return EFI_LOAD_ERROR;
             }
             if st2 != EFI_SUCCESS {
                 say(st, b"aios: the kernel's place is boot services memory; taking it after ExitBootServices\n");
+                if ovl(base, size) {
+                    aside = outside(alloc, buf, map_size / desc_size, desc_size, dest, size);
+                    if aside == 0 {
+                        say(st, b"aios: no room to move the loaded image aside\n");
+                        return EFI_LOAD_ERROR;
+                    }
+                }
             }
         }
 
@@ -646,6 +680,9 @@ unsafe extern "C" fn efi_main(image: usize, st: usize, base: usize) -> Status {
             save_memory(map_size / desc_size, |i| desc(buf, desc_size, i));
         }
         // もうファームウェアのブートサービスは使えない (ランタイムサービスは efirt.rs が呼ぶ)
+        if aside != 0 {
+            efientry::enter_aside(dest, aside, base, size, dtb, dtb_size)
+        }
         efi_enter(dest, base, size, dtb, dtb_size)
     }
 }

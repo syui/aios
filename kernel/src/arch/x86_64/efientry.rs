@@ -78,6 +78,12 @@ rt_call:
 "#
 );
 
+/// place は、読み込まれた Image にかからないところか、そのままのところを選ぶ
+pub const ASIDE: bool = false;
+pub unsafe fn enter_aside(_dest: usize, _aside: usize, _base: usize, _size: usize, _dtb: usize, _dtb_size: usize) -> ! {
+    unreachable!()
+}
+
 /// ブートローダーの initrd を読むか: CPU のマイクロコードに (microcode.rs)。残すところを返し、残した物理の番地を kept で聞く
 pub const INITRD: bool = true;
 pub use super::microcode::{from_initrd as initrd, keep as kept};
