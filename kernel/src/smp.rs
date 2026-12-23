@@ -74,7 +74,15 @@ pub fn set_idle(on: bool) {
         IDLE.fetch_or(bit, Ordering::AcqRel);
     } else {
         IDLE.fetch_and(!bit, Ordering::AcqRel);
+        // membarrier は眠っている CPU を飛ばすので、起きたらユーザーへ戻る前にバリアを通る
+        core::sync::atomic::fence(Ordering::SeqCst);
     }
+}
+
+/// cpu 番めの CPU が眠っているか
+// [lockless]
+pub fn idle(cpu: usize) -> bool {
+    IDLE.load(Ordering::Acquire) & 1 << cpu != 0
 }
 
 /// 眠っている CPU を起こす (動けるプロセスができた)。sev ではなく割り込みで:
@@ -217,6 +225,8 @@ pub fn lock() -> u64 {
         let (mut n, mut watch) = (0u32, crate::lastwords::Watch::new());
         while SERVING.load(Ordering::Acquire) != ticket {
             crate::arch::wait_event();
+            // ロックを持ったものが membarrier で待っているかもしれない
+            crate::membarrier::serve();
             n = n.wrapping_add(1);
             if n % (1 << 20) == 0 {
                 watch.look(SERVING.load(Ordering::Relaxed), BKL.load(Ordering::Relaxed));

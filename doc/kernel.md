@@ -212,6 +212,12 @@ MAKE_* や REMOVE_* がなければ EACCES、REFER がないか移したもの�
 (test/llorder.c)。大きなロックなしの道が seccomp と landlock の有無を見るのは Proc::cred_work (Linux の TIF_SECCOMP と同じ
 atomic な印: TSYNC がほかのスレッドの cred を書くのと競らない)。
 
+membarrier(2) (membarrier.rs) も大きなロックなしで答える: 頼んだ CPU が番号を取り、同じページ表を載せているほかの CPU に割り込みを
+送って、みながその番号までバリアを通るのを待つ。相手がどこにいても答えられるように、割り込みの入り口 (大きなロックを待つ前) と、
+大きなロックを待って回っているところと、membarrier を待っているところの 3 か所で答える。眠っている CPU は飛ばす (起きるときに
+バリアを通る)。test/membarrier.c は Linux の答えとくらべ、走っているスレッドに割り込みが届くことを時間で見る (何もせずに 0 を返す
+membarrier でも、順番のテストはまず落ちないので)。
+
 ### だれが守るか (kernel/src/cell.rs)
 
 `static mut` には Rust のコンパイラが何も言わないので、大きなロック (BKL) を外した道 (syscall::fast、ロックなしの

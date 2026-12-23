@@ -127,6 +127,7 @@ mod sysacpi;
 mod syscpufreq;
 mod cputopo;
 mod commit;
+mod membarrier;
 mod hwmon;
 mod systty;
 mod sysmisc;

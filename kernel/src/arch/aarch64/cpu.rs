@@ -51,6 +51,13 @@ pub fn send_event() {
     unsafe { asm!("dsb ish", "sev", options(nostack)) };
 }
 
+/// 先に読んだ命令を捨てる (membarrier の SYNC_CORE)
+#[inline(always)]
+// [lockless]
+pub fn sync_core() {
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
+}
+
 /// 割り込みが来るまで眠る (割り込みを止めていても、来ていれば起きる)
 #[inline(always)]
 pub fn wait_irq() {

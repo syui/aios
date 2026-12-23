@@ -466,7 +466,11 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
             Ok(0)
         }
         GET_ROBUST_LIST => crate::futex::get_robust_list(a[0] as i32, a[1] as usize, a[2] as usize),
-        MEMBARRIER => Ok(0),
+        // ふつうは fast で済む (seccomp やラベルのあるものと、しくじりだけがここへ)
+        MEMBARRIER => {
+            let m = proc::current().mm();
+            crate::membarrier::sys(&m.membarrier, m.pt.root_pa(), a[0] as i32, a[1] as u32)
+        }
         RSEQ => Err(-ENOSYS),
         SIGALTSTACK => signal::sigaltstack(a[0] as usize, a[1] as usize),
         RT_SIGPROCMASK => signal::rt_sigprocmask(a[0], a[1] as usize, a[2] as usize),
@@ -646,6 +650,10 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         GETTID => if p.pid_ns.is_none() { p.pid as i64 } else { p.vpid as i64 },
         GETPPID | GETPGID | GETSID if p.pid_ns.is_some() => return false,
         GETPPID => p.ppid as i64,
+        MEMBARRIER => match crate::membarrier::sys(&p.mm().membarrier, p.pt().root_pa(), a[0] as i32, a[1] as u32) {
+            Ok(v) => v,
+            Err(_) => return false,
+        },
         // 自分 (代表) のグループとセッション。Linux も大きなロックなしに読む (rcu_read_lock だけ)。
         // スレッドは代表を表から探すので、ふつうの道へ
         GETPGID | GETSID if a[0] == 0 && p.is_leader() => if nr == GETPGID { p.pgid as i64 } else { p.sid as i64 },

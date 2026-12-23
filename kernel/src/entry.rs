@@ -59,6 +59,8 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
         Event::Irq { .. } => {
             let raw = irq::claim();
             irq::count(raw);
+            // membarrier の頼み (大きなロックを待つ前に答える)
+            crate::membarrier::serve();
             if irq::id(raw) == crate::uart::irq() && crate::uart::intr_fast() {
                 irq::complete(raw);
                 return;

@@ -141,6 +141,13 @@ pub fn send_event() {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// 先に読んだ命令を捨てる (membarrier の SYNC_CORE)。sysret で戻るとそのままなので、順番をそろえる命令 (CR3 の書きこみ) で
+#[inline(always)]
+// [lockless]
+pub fn sync_core() {
+    unsafe { asm!("mov {t}, cr3", "mov cr3, {t}", t = out(reg) _, options(nostack, preserves_flags)) };
+}
+
 /// 割り込みが来るまで眠る。x86 は止めたままでは起きないので、開けて眠り (sti のすぐあとの hlt までは来ない)、ここで受けて、
 /// また止める
 #[inline(always)]
