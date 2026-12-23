@@ -518,6 +518,11 @@ pub trait Inode {
     fn open_dev(&self, _flags: u32) -> Result<crate::file::Kind, i64> {
         Err(-ENODEV)
     }
+    /// このディレクトリに、ない名前のものを作ろうとしたとき、許可や砂場を見る前の答え。/proc は、引くところで ENOENT
+    /// (Linux の procfs の lookup は、「ない」を覚えずに ERR_PTR(-ENOENT) を返す)
+    fn no_new(&self) -> Result<(), i64> {
+        Ok(())
+    }
     /// 変えられない印 (Linux の S_IMMUTABLE、chattr +i): 書くために開く、書く、切りつめる、消す、名前を変える、リンク、
     /// 属性を変えるのは EPERM。ディレクトリなら中に作る・消すのも
     fn immutable(&self) -> bool {

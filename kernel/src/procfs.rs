@@ -1384,6 +1384,15 @@ impl Inode for ProcInode {
         }
     }
 
+    fn no_new(&self) -> Result<(), i64> {
+        Err(-ENOENT)
+    }
+
+    /// /proc/PID と task/TID (Linux の proc_pid_instantiate と proc_task_instantiate)
+    fn immutable(&self) -> bool {
+        matches!(self.node, Node::Pid(_) | Node::Task(..))
+    }
+
     /// map_files のリンクをたどるのは CAP_SYS_ADMIN だけ (proc_map_files_get_link: checkpoint_restore_ns_capable)
     fn may_follow(&self) -> Result<(), i64> {
         if matches!(self.node, Node::MapFile(..)) && !crate::cred::current().capable(crate::cred::CAP_SYS_ADMIN) {

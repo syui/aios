@@ -8,6 +8,8 @@
 //   timens_offsets 中身、書く (CAP_SYS_TIME がないので EPERM)
 //   net           /proc/net はリンク (self/net)、/proc/self/net の中は /proc/net と同じ名前
 //   clear_refs    0200、1〜5 は書ける、0 と 6 と数でないものは EINVAL
+//   作る          どこでも、ない名前を作ろうとすれば (open、mkdir、mknod、symlink、link、同じ /proc の中の rename) ENOENT。
+//                 許可を見る EACCES より先。あるものは EEXIST。/proc/PID の中のものを消すのは EPERM (変えられない印)
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -88,6 +90,39 @@ static int list(const char *dir, char **out, int max) {
   closedir(d);
   qsort(out, n, sizeof *out, cmp);
   return n;
+}
+
+static void creating(void) {
+  const char *d[] = {"/proc", "/proc/self", "/proc/self/fd", "/proc/self/task", "/proc/self/net", "/proc/sys", "/proc/sys/kernel"};
+  int bad = 0;
+#define IS(want, call) \
+  do { \
+    errno = 0; \
+    if ((call) != -1 || errno != (want)) \
+      printf("  %s: %s (%s)\n", a, #call, strerror(errno)), bad++; \
+  } while (0)
+  for (size_t i = 0; i < sizeof d / sizeof *d; i++) {
+    char a[64];
+    snprintf(a, sizeof a, "%s/nope.o", d[i]);
+    IS(ENOENT, open(a, O_CREAT | O_WRONLY, 0644));
+    IS(ENOENT, open(a, O_CREAT | O_EXCL | O_RDWR, 0644));
+    IS(ENOENT, mkdir(a, 0755));
+    IS(ENOENT, mknod(a, S_IFIFO | 0644, 0));
+    IS(ENOENT, symlink("x", a));
+    IS(ENOENT, link("/etc/passwd", a));
+    IS(ENOENT, rename("/proc/version", a));
+    IS(ENOENT, unlink(a));
+  }
+  check("nothing new can be made in /proc (ENOENT)", bad == 0);
+  bad = 0;
+  const char *a = "/proc/version";
+  IS(EEXIST, open(a, O_CREAT | O_EXCL | O_RDONLY, 0644));
+  IS(EEXIST, mkdir(a, 0755));
+  if (getuid()) {
+    IS(EACCES, unlink(a));
+    IS(EPERM, unlink("/proc/self/stat"));
+  }
+  check("what is there stays (EEXIST, EACCES, EPERM)", bad == 0);
 }
 
 int main(void) {
@@ -271,6 +306,7 @@ int main(void) {
     printf("clear_refs (mode %o, open for read %d, 1 %d, 4 %d, 5 %d, 0 %d, 6 %d, x %d)\n", st.st_mode & 07777, re, wr("/proc/self/clear_refs", "1"), wr("/proc/self/clear_refs", "4\n"),
            wr("/proc/self/clear_refs", "5"), wr("/proc/self/clear_refs", "0"), wr("/proc/self/clear_refs", "6"), wr("/proc/self/clear_refs", "x"));
   }
+  creating();
   printf("procfiles: %d failed\n", fails);
   return fails != 0;
 }

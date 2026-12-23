@@ -216,7 +216,7 @@ fn new_name(p: &vfs::Parent) -> Result<(), i64> {
     if p.slash {
         return Err(-ENOENT);
     }
-    Ok(())
+    p.dir.no_new()
 }
 
 /// dirfd + path が読むだけのマウントの下なら EROFS (chmod、chown、utimensat、truncate)
@@ -1498,7 +1498,10 @@ fn create_target(mut p: vfs::Parent, follow: bool, excl: bool) -> Result<Found, 
                 }
                 return Ok(Ok((p.full, c)));
             }
-            Err(e) if e == -ENOENT => return Ok(Err((p.dir, p.name, p.full))),
+            Err(e) if e == -ENOENT => {
+                p.dir.no_new()?;
+                return Ok(Err((p.dir, p.name, p.full)));
+            }
             Err(e) => return Err(e),
         };
         if link.is_empty() {
@@ -2255,6 +2258,7 @@ pub fn mkdirat(dirfd: i64, pathp: usize, mode: u64) -> R {
     if p.dir.lookup(&p.name).is_ok() {
         return Err(-EEXIST);
     }
+    p.dir.no_new()?;
     let (parent, name, full) = (p.dir, p.name, p.full);
     vfs::check_writable(&full)?;
     crate::security::path_mkdir(&full)?;
@@ -2515,6 +2519,9 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     n.name_ok()?;
     // 行き先は覚えていても聞きなおす (Linux の LOOKUP_RENAME_TARGET)
     let target = n.dir.lookup_fresh(&n.name).ok();
+    if target.is_none() {
+        n.dir.no_new()?;
+    }
     if flags & RENAME_NOREPLACE != 0 && target.is_some() {
         return Err(-EEXIST);
     }
