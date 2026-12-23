@@ -148,6 +148,17 @@ test/fchroot.c は root で Linux と 8 行同じ。
   守られるように、あいだに FLUSH を入れる
   - たしかめは test/everycut.py: ディスクへの書きこみをみな記録し、書いた順のどこで切れても、さいごの FLUSH からあとのものが
     でたらめに半分消えても、e2fsck -fy がジャーナルの再生と orphan の片づけのほかに何も直さないこと
+- **こわれた ext4** (だれかがわざと作ったものも): ディスクの数は、確かめてから使う。見るところは Linux と同じ
+  - マウントのとき: スーパーブロックの形 (Geo::of。ブロック、グループ、inode の大きさと数、区画に入るか)、グループの表の指す
+    ところ (read_groups)、メタデータが重ならないか (meta_zone)、ジャーナルの長さとはじめ、チェックサム。だめなら使わない
+    (initramfs で起きる)。ジャーナルの再生で形が変われば、はじめからもう 1 度
+  - 使うとき: ブロックの番号は、ファイルシステムの中で、メタデータとジャーナルのところでないか (ExtFs::valid。Linux の
+    block_validity)。inode の番号と中身 (check_inode)、extent の節の印と深さと親のキー (ext_head、ext_sorted)、
+    ディレクトリの項目 (dirent) と索引、拡張属性。だめなら EUCLEAN (Linux の EFSCORRUPTED) で、dmesg に
+    `extfs: error: corrupted file system (場所)` (はじめの 10 こ)
+  - たしかめは test/badext.py (正しい像を、チェックサムを合わせなおしながらこわして、1 つずつ起こす。落ちない、止まらない、
+    区画の外に書かない) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
+    e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)
 - sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じ (PostgreSQL の initdb と checkpointer が使う)。
   test/syncrange.c は Linux と 20 行同じ
 - vmsplice (splice.rs、extra): Linux の fs/splice.c と同じ順で flags、fd (O_PATH や読めも書けもしない口は EBADF)、iovec (1024

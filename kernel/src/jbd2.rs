@@ -29,6 +29,9 @@ const INCOMPAT_64BIT: u32 = 0x2;
 const INCOMPAT_CSUM_V3: u32 = 0x10;
 const KNOWN_INCOMPAT: u32 = INCOMPAT_REVOKE | INCOMPAT_64BIT | INCOMPAT_CSUM_V3;
 const CRC32C_CHKSUM: u8 = 4;
+/// いちばん短いもの (Linux の JBD2_MIN_JOURNAL_BLOCKS) と、いちばん長いもの (e2fsprogs の mke2fs が作るところまで)
+const MIN_BLOCKS: u64 = 1024;
+const MAX_BLOCKS: u32 = 10_240_000;
 
 const FLAG_ESCAPE: u32 = 1;
 const FLAG_SAME_UUID: u32 = 2;
@@ -172,40 +175,72 @@ impl ExtFs {
             return Ok(None);
         }
         let mut raw = self.read_inode(inum).map_err(|_| "journal inode")?;
-        let nblocks = (raw.size() / self.bsize as u64) as u32;
-        if nblocks == 0 {
-            return Err("journal is too short");
+        if raw.links() == 0 || raw.mode() & super::S_IFMT != super::S_IFREG {
+            return Err("invalid journal inode");
         }
-        let mut blocks = Vec::with_capacity(nblocks as usize);
-        for lb in 0..nblocks {
-            let b = self.map(inum, &mut raw, lb as u64, false).map_err(|_| "journal map")?;
-            if b == 0 {
-                return Err("journal has holes");
-            }
-            blocks.push(b);
-        }
+        let total = raw.size() / self.bsize as u64;
+        let mut place = |lb: u32| match self.map(inum, &mut raw, lb as u64, false) {
+            Ok(0) => Err("journal has holes"),
+            Ok(b) => Ok(b),
+            Err(_) => Err("journal map"),
+        };
         let spb = (self.bsize / crate::block::SECTOR) as u64;
         let mut sb = vec![0u8; self.bsize];
-        crate::block::read(blocks[0] * spb, &mut sb).map_err(|_| "read error")?;
+        crate::block::read(place(0)? * spb, &mut sb).map_err(|_| "read error")?;
         if be32(&sb, 0) != MAGIC || be32(&sb, 4) != SB_V2 && be32(&sb, 4) != 3 {
             return Err("bad journal superblock");
         }
         if be32(&sb, 0xc) as usize != self.bsize {
             return Err("journal block size differs");
         }
-        let incompat = be32(&sb, 0x28);
+        // Linux の journal_check_superblock と journal_reset: 長さ (ファイルに入り、MIN_BLOCKS より短くない)、はじめのところ
+        let (first, maxlen) = (be32(&sb, 0x14), be32(&sb, 0x10));
+        if maxlen as u64 > total {
+            return Err("journal file too short");
+        }
+        if maxlen > MAX_BLOCKS {
+            return Err("journal too long");
+        }
+        if first == 0 || first >= maxlen {
+            return Err("invalid start block of journal");
+        }
+        if first as u64 + MIN_BLOCKS > maxlen as u64 + 1 {
+            return Err("journal too short");
+        }
+        // 古い版 (V1) のものには、機能の印も uuid もない (そこは使っていない)
+        let v1 = be32(&sb, 4) != SB_V2;
+        let incompat = if v1 { 0 } else { be32(&sb, 0x28) };
+        if incompat & INCOMPAT_CSUM_V3 != 0 {
+            let mut c = sb[..1024].to_vec();
+            put_be32(&mut c, 0xfc, 0);
+            if sb[0x50] != CRC32C_CHKSUM || crc32c(!0, &c) != be32(&sb, 0xfc) {
+                return Err("journal superblock checksum does not match");
+            }
+        }
         if incompat & !KNOWN_INCOMPAT != 0 {
+            // 再生するものがあるのに読めない: ジャーナルなしで書くと、あとで Linux が古いものを上に再生する
+            if be32(&sb, 0x1c) != 0 {
+                println!("extfs: journal features {:#x} not supported", incompat & !KNOWN_INCOMPAT);
+                return Err("journal needs recovery");
+            }
             println!("extfs: journal features {:#x} not supported, writing without journal", incompat & !KNOWN_INCOMPAT);
             return Ok(None);
         }
+        let mut blocks = Vec::new();
+        for lb in 0..maxlen {
+            blocks.push(place(lb)?);
+        }
+        // 同じところを 2 度使わない (重なるなら、ほかのものの上に書く)
+        let zone = super::join_runs(blocks.iter().map(|&b| (b, b + 1)).collect()).ok_or("journal blocks overlap")?;
+        let _ = self.zone_log.set(zone);
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(&sb[0x30..0x40]);
         let mut j = Journal {
-            first: be32(&sb, 0x14),
-            maxlen: be32(&sb, 0x10).min(nblocks),
+            first,
+            maxlen,
             // Linux の jbd2_journal_recover と同じく 1 つとばす (前にこの番号で書きかけたものが残っているかもしれない)
             seq: be32(&sb, 0x18).wrapping_add(1),
-            head: be32(&sb, 0x14),
+            head: first,
             live: 0,
             moved: false,
             marked: false,
@@ -217,10 +252,6 @@ impl ExtFs {
             blocks,
             sb,
         };
-        // Linux の journal_check_superblock と同じ (first は 1 から maxlen の前まで)
-        if j.first == 0 || j.first >= j.maxlen {
-            return Err("invalid start block of journal");
-        }
         if be32(&j.sb, 0x1c) != 0 {
             self.journal_replay(&mut j).map_err(|_| "journal replay failed")?;
         }
@@ -318,15 +349,21 @@ impl ExtFs {
         let mut writes: Vec<(u32, u64, u32, bool)> = Vec::new();
         let mut revoked: BTreeMap<u64, u32> = BTreeMap::new();
         let mut pending: Vec<(u32, u64, u32, bool)> = Vec::new();
+        // 取り消したブロック。コミットまで行ったトランザクションのものだけ (Linux の PASS_REVOKE も、PASS_SCAN で見つけた終わり
+        // まで)。前は行かなかったものも数えて、その前にコミットした書きこみを飛ばした (test/goodext.py の revoke)
+        let mut revoking: Vec<u64> = Vec::new();
         // CSUM_V3: 中身のブロックのチェックサム (コミットのときに確かめる)
         let mut sums: Vec<(u32, u32)> = Vec::new();
         let next = |p: u32| if p + 1 >= j.maxlen { j.first } else { p + 1 };
+        // CSUM_V3: 記述ブロックか取り消しのブロックのチェックサムが合わない (中身の行き先がわからない)
+        let mut torn = false;
+        // 見たブロックの数 (輪を 1 まわりまで)
         let mut n = 0;
-        loop {
-            n += 1;
-            if n > j.maxlen {
-                break;
-            }
+        let sealed = |b: &[u8]| {
+            let t = self.bsize - 4;
+            !j.v3 || crc32c(crc32c(j.seed, &b[..t]), &[0u8; 4]) == be32(b, t)
+        };
+        while n < j.capacity() {
             let b = self.jread(j, pos)?;
             if be32(&b, 0) != MAGIC || be32(&b, 8) != seq {
                 break;
@@ -337,7 +374,9 @@ impl ExtFs {
                     let end = self.bsize - if j.v3 { 4 } else { 0 };
                     let mut o = 12;
                     let mut dpos = next(pos);
-                    while o + tb <= end {
+                    n += 1;
+                    torn |= !sealed(&b);
+                    while o + tb <= end && n < j.capacity() {
                         let lo = be32(&b, o) as u64;
                         let (flags, hi) = if j.v3 {
                             (be32(&b, o + 4), be32(&b, o + 8) as u64)
@@ -350,6 +389,7 @@ impl ExtFs {
                             sums.push((dpos, be32(&b, o + 12)));
                         }
                         dpos = next(dpos);
+                        n += 1;
                         o += tb;
                         if flags & FLAG_SAME_UUID == 0 {
                             o += 16;
@@ -367,7 +407,7 @@ impl ExtFs {
                         let mut c = b.clone();
                         let want = be32(&c, 16);
                         put_be32(&mut c, 16, 0);
-                        let mut ok = crc32c(j.seed, &c) == want;
+                        let mut ok = !torn && crc32c(j.seed, &c) == want;
                         for &(jp, sum) in &sums {
                             if !ok {
                                 break;
@@ -382,20 +422,23 @@ impl ExtFs {
                         }
                     }
                     writes.append(&mut pending);
+                    revoked.extend(revoking.drain(..).map(|b| (b, seq)));
                     seq = seq.wrapping_add(1);
                     pos = next(pos);
+                    n += 1;
                 }
                 REVOKE => {
                     let count = be32(&b, 12) as usize;
                     let rsize = if j.bit64 { 8 } else { 4 };
                     let mut o = 16;
-                    while o + rsize <= count.min(self.bsize) {
+                    while o + rsize <= count.min(self.bsize - if j.v3 { 4 } else { 0 }) {
                         let blk = if j.bit64 { u64::from_be_bytes(b[o..o + 8].try_into().unwrap()) } else { be32(&b, o) as u64 };
-                        let e = revoked.entry(blk).or_insert(seq);
-                        *e = (*e).max(seq);
+                        revoking.push(blk);
                         o += rsize;
                     }
+                    torn |= !sealed(&b);
                     pos = next(pos);
+                    n += 1;
                 }
                 _ => break,
             }
@@ -410,7 +453,8 @@ impl ExtFs {
             if escaped {
                 put_be32(&mut d, 0, MAGIC);
             }
-            crate::block::write(target * spb, &d)?;
+            // こわれた行き先の、ディスクの外を指す番号
+            crate::block::write(target.checked_mul(spb).ok_or(-super::EIO)?, &d)?;
             replayed += 1;
         }
         if replayed > 0 {

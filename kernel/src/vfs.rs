@@ -3797,7 +3797,9 @@ pub fn mkdir_p(path: &str, mode: u32) -> Result<InodeRef, i64> {
     for c in path.split('/').filter(|c| !c.is_empty()) {
         cur = match cur.lookup(c) {
             Ok(n) => cross(n),
-            Err(_) => cur.create(c, S_IFDIR | mode, NewNode::Dir)?,
+            // ないときだけ (読めないディスクに、同じ名前をもう 1 つ足さない)
+            Err(e) if e == -ENOENT => cur.create(c, S_IFDIR | mode, NewNode::Dir)?,
+            Err(e) => return Err(e),
         };
     }
     Ok(cur)

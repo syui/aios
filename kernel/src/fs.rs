@@ -157,7 +157,9 @@ fn make_dev(path: &str, mode: u32, gid: u32, blk: bool, ma: u32, mi: u32) {
 }
 
 fn setup_dirs() {
-    let dev = vfs::mkdir_p("dev", 0o755).expect("mkdir /dev");
+    // こわれたディスクで作れなくても、起動は続ける (Linux の "devtmpfs: error mounting")
+    let made = |path: &str, mode: u32| vfs::mkdir_p(path, mode).inspect_err(|e| println!("fs: cannot make /{} ({})", path, e)).ok();
+    let dev = made("dev", 0o755);
     for (name, mode, ma, mi) in [
         ("null", 0o666, 1, 3),
         ("zero", 0o666, 1, 5),
@@ -169,12 +171,16 @@ fn setup_dirs() {
         // コンソールの UART (Linux の devtmpfs と同じ 0600。/sys/dev/char/204:64)
         ("ttyAMA0", 0o600, 204, 64),
     ] {
-        let _ = dev.create(name, mode, NewNode::Dev(ma, mi));
+        if let Some(dev) = &dev {
+            let _ = dev.create(name, mode, NewNode::Dev(ma, mi));
+        }
     }
 
     // /dev/fd と /dev/stdin /dev/stdout /dev/stderr (Linux と同じく /proc/self/fd へのリンク)
     for (name, to) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
-        if dev.lookup(name).is_err() {
+        if let Some(dev) = &dev
+            && dev.lookup(name).is_err()
+        {
             let _ = dev.create(name, 0o777, NewNode::Symlink(to.into()));
         }
     }
@@ -196,8 +202,9 @@ fn setup_dirs() {
     if let Ok(shm) = vfs::mkdir_p("dev/shm", 0o1777) {
         let _ = shm.set_mode(0o1777);
     }
-    let tmp = vfs::mkdir_p("tmp", 0o1777).expect("mkdir /tmp");
-    let _ = tmp.set_mode(0o1777);
+    if let Some(tmp) = made("tmp", 0o1777) {
+        let _ = tmp.set_mode(0o1777);
+    }
     for d in ["etc", "home", "root", "run", "var/log"] {
         let _ = vfs::mkdir_p(d, 0o755);
     }

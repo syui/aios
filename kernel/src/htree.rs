@@ -202,7 +202,7 @@ impl ExtFs {
             return Ok(None);
         }
         // 索引があれば根に書かれたもの、なければ superblock の s_def_hash_version (3 から 5 は unsigned の版)
-        let version = if indexed { self.with_block(self.map(dir, r, 0, false)?, |d| d[0x1c])? } else { def };
+        let version = if indexed { self.with_block(self.dir_map(dir, r, 0)?, |d| d[0x1c])? } else { def };
         let (version, unsigned) = if version <= DX_HASH_TEA { (version, sflags & FLAGS_UNSIGNED_HASH != 0) } else { (version - 3, true) };
         if version > DX_HASH_TEA {
             return Ok(None);
@@ -368,16 +368,26 @@ impl ExtFs {
         Ok((lb, dx))
     }
 
+    /// ディレクトリの論理ブロック lb の場所。索引の指すところに穴はない
+    // [lockless]
+    fn dir_map(&self, dir: u32, r: &mut Raw, lb: u64) -> Result<u64, i64> {
+        match self.map(dir, r, lb, false)? {
+            0 => Err(broken()),
+            b => Ok(b),
+        }
+    }
+
     /// 根を読んで、名前のハッシュを求める関数と、根から葉への道を返す
     // [lockless]
     fn dx_descend(&self, dir: u32, r: &mut Raw, name: &str) -> Result<(Hasher, u32, Vec<(Dx, usize)>), i64> {
-        let root_pb = self.map(dir, r, 0, false)?;
+        let root_pb = self.dir_map(dir, r, 0)?;
         let rdata = self.read_block(root_pb)?;
         let info_len = rdata[0x1d] as usize;
         let levels = rdata[0x1e] as usize;
         let off = 0x18 + info_len;
-        if levels > 1 || off + 4 > self.bsize {
-            return Err(-EROFS);
+        // Linux の dx_probe: 段の数、情報の長さ (8 だけ)、しるし
+        if levels > 1 || info_len != 8 || rdata[0x1f] & 1 != 0 {
+            return Err(broken());
         }
         let mut version = rdata[0x1c];
         let (seed, sflags) = {
@@ -400,13 +410,17 @@ impl ExtFs {
         let mut path: Vec<(Dx, usize)> = vec![];
         let mut dx = Dx { pb: root_pb, data: rdata, off };
         for level in 0..=levels {
+            // 入るだけの数か、いまの数がそれをこえないか (dx_probe の dx_get_limit と dx_get_count)
+            if dx.limit() != self.dx_limit(dx.off) || dx.count() == 0 || dx.count() > dx.limit() {
+                return Err(broken());
+            }
             let at = dx.find(hash);
             let blk = dx.get(at).1;
             path.push((dx, at));
             if level == levels {
                 break;
             }
-            let pb = self.map(dir, r, blk as u64, false)?;
+            let pb = self.dir_map(dir, r, blk as u64)?;
             dx = Dx { pb, data: self.read_block(pb)?, off: 8 };
         }
         Ok((hasher, hash, path))
@@ -424,10 +438,10 @@ impl ExtFs {
         let at = self.with_block(pb, |d| {
             let (mut o, mut prev) = (0, None);
             while o < end {
-                let (i, rl, nl) = (u32_at(d, o), u16_at(d, o + 4) as usize, d[o + 6] as usize);
-                if rl < 8 || o + rl > end {
+                let Some((i, rl, nl, _)) = dirent(d, o, end, self.inodes) else {
+                    broken();
                     break;
-                }
+                };
                 if i != 0 && &d[o + 8..o + 8 + nl] == name.as_bytes() {
                     return Some((o, rl, prev));
                 }
@@ -452,10 +466,10 @@ impl ExtFs {
         self.with_block(pb, |d| {
             let (mut o, mut prev) = (0, None);
             while o < end {
-                let (i, rl, nl) = (u32_at(d, o), u16_at(d, o + 4) as usize, d[o + 6] as usize);
-                if rl < 8 || o + rl > end {
+                let Some((i, rl, nl, _)) = dirent(d, o, end, self.inodes) else {
+                    broken();
                     break;
-                }
+                };
                 if i != 0 && nl <= rl - 8 && &d[o + 8..o + 8 + nl] == name.as_bytes() {
                     return Some((i, (pb, o, rl, prev)));
                 }
@@ -474,7 +488,7 @@ impl ExtFs {
         let (node, at) = path.last().unwrap();
         let mut at = *at;
         loop {
-            let pb = self.map(dir, &mut r, node.get(at).1 as u64, false)?;
+            let pb = self.dir_map(dir, &mut r, node.get(at).1 as u64)?;
             if let Some(ino) = self.block_find(pb, name.as_bytes())? {
                 return Ok(Some((pb, ino)));
             }
@@ -501,11 +515,11 @@ impl ExtFs {
         let mut r = self.read_inode(dir)?;
         let Ok((_, hash, path)) = self.dx_descend(dir, &mut r, name) else { return Err(-EAGAIN) };
         let (node, first) = path.last().unwrap();
-        let first_pb = self.map(dir, &mut r, node.get(*first).1 as u64, false)?;
+        let first_pb = self.dir_map(dir, &mut r, node.get(*first).1 as u64)?;
         // もうないか (同じハッシュが続く葉も: dx_locate と同じ)
         let mut at = *first;
         loop {
-            let pb = if at == *first { first_pb } else { self.map(dir, &mut r, node.get(at).1 as u64, false)? };
+            let pb = if at == *first { first_pb } else { self.dir_map(dir, &mut r, node.get(at).1 as u64)? };
             if self.block_find(pb, name.as_bytes())?.is_some() {
                 return Err(-EEXIST);
             }
@@ -528,10 +542,10 @@ impl ExtFs {
         self.with_block(first_pb, |d| {
             let mut o = 0;
             while o < end {
-                let (i, rl, nl) = (u32_at(d, o), u16_at(d, o + 4) as usize, d[o + 6] as usize);
-                if rl < 8 || o + rl > end {
+                let Some((i, rl, nl, _)) = dirent(d, o, end, self.inodes) else {
+                    broken();
                     break;
-                }
+                };
                 let used = if i == 0 { 0 } else { rec_len_for(nl) };
                 if rl - used >= need {
                     return Some((first_pb, o, rl, used));
@@ -555,7 +569,7 @@ impl ExtFs {
             return Ok(false);
         }
         let generation = r.gen_no();
-        let root_pb = self.map(dir, r, 0, false)?;
+        let root_pb = self.dir_map(dir, r, 0)?;
         let all = self.leaf_entries(root_pb)?;
         // 先頭の 2 つが . と .. でなければ変えない
         if all.len() < 2 || all[0].name != b"." || all[1].name != b".." {
@@ -571,12 +585,12 @@ impl ExtFs {
         put32(&mut data, 0, dot);
         put16(&mut data, 4, 12);
         data[6] = 1;
-        data[7] = 2;
+        data[7] = self.file_type(S_IFDIR);
         data[8] = b'.';
         put32(&mut data, 12, dotdot);
         put16(&mut data, 16, (self.bsize - 12) as u16);
         data[18] = 2;
-        data[19] = 2;
+        data[19] = self.file_type(S_IFDIR);
         data[20] = b'.';
         data[21] = b'.';
         data[0x1c] = def_hash;
@@ -600,9 +614,9 @@ impl ExtFs {
         let hash_of = |n: &[u8]| hasher.hash(n);
         let (last, at) = path.last().unwrap();
         let leaf_lb = last.get(*at).1;
-        let leaf_pb = self.map(dir, r, leaf_lb as u64, false)?;
+        let leaf_pb = self.dir_map(dir, r, leaf_lb as u64)?;
 
-        let entry = DirEnt { ino, name: name.as_bytes().to_vec(), ft: ftype(mode) };
+        let entry = DirEnt { ino, name: name.as_bytes().to_vec(), ft: self.file_type(mode) };
         if self.leaf_insert(dir, generation, leaf_pb, &entry)? {
             return Ok(());
         }
@@ -697,21 +711,20 @@ impl ExtFs {
     /// 葉のブロックの名前 (inode 0 と末尾の偽エントリは除く)
     // [lockless]
     fn leaf_entries(&self, pb: u64) -> Result<Vec<DirEnt>, i64> {
+        let end = if self.csum { self.bsize - DIR_TAIL } else { self.bsize };
         self.with_block(pb, |d| {
             let mut out = vec![];
             let mut o = 0;
-            while o + 8 <= self.bsize {
-                let (i, rl, nl, ft) = (u32_at(d, o), u16_at(d, o + 4) as usize, d[o + 6] as usize, d[o + 7]);
-                if rl < 8 || o + rl > self.bsize {
-                    break;
-                }
+            while o < end {
+                // とちゅうでこわれていれば、分けて書きなおさない (そこから先の名前をなくさない)
+                let (i, rl, nl, ft) = dirent(d, o, end, self.inodes).ok_or_else(|| broken())?;
                 if i != 0 {
-                    out.push(DirEnt { ino: i, name: d[o + 8..o + 8 + nl.min(rl - 8)].to_vec(), ft });
+                    out.push(DirEnt { ino: i, name: d[o + 8..o + 8 + nl].to_vec(), ft });
                 }
                 o += rl;
             }
-            out
-        })
+            Ok(out)
+        })?
     }
 
     /// 葉のブロックを ents で書きなおす
@@ -741,10 +754,10 @@ impl ExtFs {
         let slot = self.with_block(pb, |d| {
             let mut o = 0;
             while o < end {
-                let (i, rl, nl) = (u32_at(d, o), u16_at(d, o + 4) as usize, d[o + 6] as usize);
-                if rl < 8 || o + rl > end {
+                let Some((i, rl, nl, _)) = dirent(d, o, end, self.inodes) else {
+                    broken();
                     break;
-                }
+                };
                 let used = if i == 0 { 0 } else { rec_len_for(nl) };
                 if rl - used >= need {
                     return Some((o, rl, used));
