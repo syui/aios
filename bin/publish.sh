@@ -131,7 +131,7 @@ plugins() {
 }
 paths() {
   case $1 in
-    base) echo "user etc shell/Cargo.toml shell/Cargo.lock shell/plugin shell/complete shell/suggest shell/highlight shell/time shell/pick shell/powerline pkg/rust/base" ;;
+    base) echo "user etc shell/Cargo.toml shell/Cargo.lock shell/plugin shell/complete shell/suggest shell/highlight shell/time shell/near shell/pick shell/powerline pkg/rust/base" ;;
     aish-*) echo "shell/Cargo.toml shell/Cargo.lock shell/plugin pkg/rust/aish-plugin.sh pkg/rust/$1$(printf ' shell/%s' $(plugins "$1"))" ;;
     aikernel) echo "kernel Cargo.toml Cargo.lock pkg/rust/aikernel" ;;
     aiboot) echo "boot pkg/rust/aiboot" ;;

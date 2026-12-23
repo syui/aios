@@ -30,7 +30,7 @@
 
   "aish": {
     "plugins": {
-      "base":      ["complete", "suggest", "highlight", "time", "pick", "powerline"],
+      "base":      ["complete", "suggest", "highlight", "time", "near", "pick", "powerline"],
       "aish-code": ["edit", "map", "fix", "git", "wait", "fetch"],
       "aish-vim":  ["vim"],
       "aish-term": ["term"],

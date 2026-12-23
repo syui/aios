@@ -50,7 +50,7 @@ build() {
   # aish の基本のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
   # (aish-powerline は ~/.config/ai.syui.os/sh/config で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
   cd ../shell
-  musl_build -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-pick -p aish-powerline
+  musl_build -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-near -p aish-pick -p aish-powerline
 }
 
 package() {
@@ -88,7 +88,7 @@ package() {
   for p in usermod userdel groupadd groupdel; do
     ln -s useradd "$pkgdir/usr/bin/$p"
   done
-  for p in aish-complete aish-suggest aish-highlight aish-time aish-pick aish-powerline; do
+  for p in aish-complete aish-suggest aish-highlight aish-time aish-near aish-pick aish-powerline; do
     install -Dm755 "$top/shell/target/$CARCH-unknown-linux-musl/release/$p" "$pkgdir/usr/lib/aish/plugins/$p"
   done
   # sh として呼ばれた aish は POSIX の sh として動く

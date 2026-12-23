@@ -10,8 +10,9 @@
 
 # 基本のプラグイン (base に入っている)
 # 打っている行の色 (zsh-syntax-highlighting): あるコマンドは緑、ないものは赤、あるファイルは下線
+# 見つからないコマンドが打ちまちがいなら、近い名前を 1 行で (aish-near。AISH_NEAR=0 で止める)
 # 3 秒より長くかかったコマンドの時間と、しくじったときの終了コードを、終わったあとに出す (plugin aish-time 秒 で変える)
-[ -z "$AISH_MCP" ] && plugin aish-complete && plugin aish-suggest && plugin aish-highlight && plugin aish-time
+[ -z "$AISH_MCP" ] && plugin aish-complete && plugin aish-suggest && plugin aish-highlight && plugin aish-time && plugin aish-near
 plugin aish-pick
 
 # パッケージが置いた設定 (パッケージを入れたら、次に起きた aish から。動いている aish --mcp は、つぎに呼ばれたときに読みなおす)

@@ -19,7 +19,7 @@ base に入っているのは、打つための基本のものだけ。ほかは
 
 | パッケージ | プラグイン | 何のため |
 |---|---|---|
-| `base` | complete suggest highlight time pick powerline | 打つ |
+| `base` | complete suggest highlight time near pick powerline | 打つ |
 | `aish-code` | edit map fix git wait fetch | コードを読んで、直して、ビルドして、送る (claude のパッケージがつれてくる) |
 | `aish-vim` | vim | 画面の vim を AI が使う |
 | `aish-term` | term | 画面の aiterm を AI が使う |
@@ -36,6 +36,7 @@ base に入っているのは、打つための基本のものだけ。ほかは
 | `aish-suggest` | base | 打っている行に続く履歴をグレーで出す |
 | `aish-highlight` | base | 打っている行の色 (zsh-syntax-highlighting の既定の色): あるコマンド (組み込み、alias、関数、PATH) は緑、ないものは太い赤、sudo などの前置きは緑の下線、予約語と文字列は黄、`"..."` の中の `$変数` はシアン、あるファイルは下線、`* ?` は青、コメントは灰 |
 | `aish-time` | base | 長くかかったコマンドの時間と、しくじったときの終了コードを、終わったあとに 1 行で (`-- 12.3s, exit 1`。zsh の REPORTTIME)。`plugin aish-time 秒` で時間を出すしきい値 (既定 3 秒) |
+| `aish-near` | base | 見つからないコマンドが打ちまちがいなら、PATH の中のいちばん近い名前を 1 行で出す (`gti status` に `-- git?`)。出すだけで、動かさない。そのあとは、いつもどおり aish-claude と aish-local へ。近さは、あわせ語の文 (ai/lang の awase) で決める。`AISH_NEAR=0` で止める |
 | `aish-pick` | base | C-r 履歴 / C-f ファイル / C-g rg で探して開く / C-o よく使うパス / C-j 最近のディレクトリ / C-k `cd ..` / C-p C-p コピー。ツール `history` `dirs` `paths` |
 | `aish-edit` | aish-code | ツールだけ: `read` (`paths: ["a.rs", "b.rs:10-40"]` でいくつもまとめて。ディレクトリなら中の名前の一覧) `edit` (ぴったり置きかえ。長いところは、`old` に頭と終わりの行だけ書いて、あいだは `...` だけの行に (`new` にも同じ行があれば、あいだはもとのまま)。字下げがどの行も同じだけずれているなら、`new` もそれだけずらす。どちらも `note` に。なければ、いちばん似たところの行を番号つきで。`edits` でいくつも、ぜんぶかなにもしないか。`edits` の中の `path` でいくつものファイルを 1 回で、`undo` 1 回でみな戻る。答えに変えた行とまわり 2 行を番号つきで) `write` `grep` (ripgrep があればそれで。よく使うファイルが先で、見つけた行に番号 `n`。文字として何もなく、`a|b` や `\.` `\(` のような正規表現の形なら、正規表現として探しなおして `as_regex` に書く) `hit` (n 番のまわり) `each` (見つけた行だけ置きかえる) `sed` (`each` と `sed` は `subs` で何組も。`grep` `sed` `each` は `word: true` で単語ぴったり) `lines` (行の番号で) `undo`。`aish --mcp` で読む |
 | `aish-map` | aish-code | 探さなくていいように: ツール `where` (名前から定義の場所。ぴったり → 前が同じ → 含む、よく使うファイルが先。`body: true` でいちばん上の定義の中身も) `outline` (ファイルの中の定義)。M-. で選んで `$EDITOR +行 ファイル`。rg が要る |
