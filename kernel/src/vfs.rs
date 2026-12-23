@@ -349,6 +349,13 @@ pub trait Inode {
         None
     }
 
+    /// 開いたファイルを大きなロックなしで落としてよいか (file::fast_drop)。よければ、落とし終わるまで持つロック (そのあいだ、
+    /// 答えは変わらない)。ext4 の、消したが使われていたもの (最後の 1 つが片づける) でないものだけ
+    // [lockless]
+    fn fast_release(&self) -> Option<crate::smp::FsGuard> {
+        None
+    }
+
     /// 書ける口を close した (Linux の ext4_release_file)。ext4 だけ: 書きたしの先取りを返す。大きなロックなしでも来る
     // [lockless]
     fn write_closed(&self) {}

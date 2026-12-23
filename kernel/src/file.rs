@@ -586,7 +586,12 @@ pub struct OpenFile {
     pub hsm: bool,
     /// 読んでいる途中の、文字で作った中身 (Inode::text) と、次に読む位置
     text: Text,
+    /// 開くたびにちがう番号 (fast_getdents: 門の外で読んでいるあいだに閉じて、同じ場所に別のものが開かれていないか)
+    serial: u64,
 }
+
+/// OpenFile の serial
+static SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// 文字で作った中身と、次に読む位置 (Linux の seq_file の buf と read_pos)
 type Text = Option<alloc::boxed::Box<(String, usize)>>;
@@ -665,6 +670,7 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
         noperm: crate::vfs::notify::PERM_WATCHED.load(core::sync::atomic::Ordering::Relaxed) == 0,
         hsm,
         text: None,
+        serial: SERIAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
     }))
 }
 
@@ -679,8 +685,9 @@ pub fn new(kind: Kind, flags: u32) -> FileRef {
 /// 2 つめは、大きなロックなしの open がとっておいた fd の番号 (+1。0 は空き。棚のロックの中で変える: Slot)
 pub struct Shelf(crate::spinlock::SpinLock<Vec<Shelved>>, [core::sync::atomic::AtomicUsize; RESERVE_MAX]);
 
-/// 1 つの表で同時にとっておける fd の数 (ほかのスレッドの大きなロックなしの open が開いている途中のもの。こえればふつうの道へ)
-const RESERVE_MAX: usize = 4;
+/// 1 つの表で同時にとっておける fd の数 (ほかのスレッドの大きなロックなしの open が開いている途中のもの。こえればふつうの道へ)。
+/// 途中のものは CPU の数まで (大きなロックなしの道は眠らない)
+const RESERVE_MAX: usize = 32;
 
 impl Default for Shelf {
     fn default() -> Self {
@@ -993,6 +1000,7 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     of.reading = false;
     // 開きなおしたので、読む許しを聞くかも開いたいまで決める (file::new と同じ)。中身の前の許しを待つ印があれば
     // 棚は使わない (OPEN_WATCHED)
+    of.serial = SERIAL.fetch_add(1, Relaxed);
     of.noperm = crate::vfs::notify::PERM_WATCHED.load(Relaxed) == 0;
     of.hsm = false;
     let fd = place_locked(&mut t.fds, &t.shelf, slot, file, flags & O_CLOEXEC != 0);
@@ -1027,7 +1035,7 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
     let slot = t.fds.get_mut(fd as usize)?;
     let f = &slot.as_ref()?.file;
     let of = unsafe { &*f.as_ptr() };
-    if !of.reuse || of.locked || t.posix_locked || Rc::strong_count(f) != 1 {
+    if !(of.reuse || quiet_dir(of)) || of.locked || t.posix_locked || CLOSED_N.load(Relaxed) >= CLOSED_MAX {
         note(6);
         return None;
     }
@@ -1037,27 +1045,79 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
         ino.write_closed();
     }
     let mut shelf = t.shelf.0.lock();
-    // reuse と、自分だけが持っていることは棚のロックの中でもう一度 (ファイルを消すとき、shelf_forget がこのロックの中で
+    // reuse と、自分だけが持っていることは棚のロックの中で見る (ファイルを消すとき、shelf_forget がこのロックの中で
     // 落とす。ほかのプロセスの表を読む procfs や pidfd_getfd は、このロックの中で写す: Files::get_other)
-    if shelf.len() >= SHELF_MAX || !unsafe { (*slot.as_ref()?.file.as_ptr()).reuse } || Rc::strong_count(&slot.as_ref()?.file) != 1 {
-        drop(shelf);
-        note(6);
-        return None;
-    }
     let file = slot.take()?.file;
-    shelf.push(Shelved { file, epoch: crate::statc::epoch() });
+    let out = if unsafe { (*file.as_ptr()).reuse } && Rc::strong_count(&file) == 1 {
+        // 棚がいっぱいなら、いちばん前にしまったものを落とす (前は、いっぱいになるとふつうの道へ行っていた: ちがうファイルを
+        // 次々に開いて閉じるもの (木をたどるもの) は、9 つめから、閉じるたびに大きなロックを取っていた)
+        let old = (shelf.len() >= SHELF_MAX).then(|| shelf.remove(0).file);
+        shelf.push(Shelved { file, epoch: crate::statc::epoch() });
+        if old.is_none() {
+            SHELVED.fetch_add(1, Relaxed);
+        }
+        note(2);
+        old
+    } else {
+        Some(file)
+    };
     drop(shelf);
-    SHELVED.fetch_add(1, Relaxed);
-    note(2);
+    if let Some(f) = out {
+        put_away(f);
+    }
     Some(0)
+}
+
+/// 表から大きなロックなしで外した OpenFile を、ここで落とす (fast_drop)。できなければ CLOSED に (次に大きなロックを取った人が
+/// 落とす)
+// [lockless]
+fn put_away(file: FileRef) {
+    use core::sync::atomic::Ordering::Relaxed;
+    match fast_drop(file) {
+        Ok(()) => {
+            FAST_CLOSE_SHARED[5].fetch_add(1, Relaxed);
+        }
+        Err(file) => {
+            CLOSED.lock().0.push(file);
+            CLOSED_N.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// 開いたファイルを、大きなロックなしで落とす (Linux の __fput も、大きなロックはない)。落とせるのは、参照がこれだけ (もう表に
+/// ないので、増やせる人はいない) で、落とすときにすること (Drop for OpenFile) が、数を減らすのとメモリを返すのだけのもの:
+/// ロックもリースも見張りも持ち主 (F_SETOWN) もない、ext4 の、消されていないファイルとディレクトリ。だめならそのまま返す。
+/// 前は 256 こまでためて、大きなロックの中でまとめて落としていた: 落としているあいだ (0.2 ms ほど)、同じ表のほかのスレッドの
+/// close が待ちきれずに大きなロックに並び、それをまたほかの close が待った (4 つのスレッドが 25 万のファイルを開いて閉じると、
+/// 3 秒のときと 20 秒のときがあった)
+// [lockless]
+fn fast_drop(file: FileRef) -> Result<(), FileRef> {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    if Rc::strong_count(&file) != 1 || Rc::weak_count(&file) != 0 {
+        return Err(file);
+    }
+    // 数を 1 まで減らした人 (大きなロックの中) が、その前にしたことを見る
+    core::sync::atomic::fence(Acquire);
+    let of = unsafe { &*file.as_ptr() };
+    let Kind::Inode(ino, _) = &of.kind else { return Err(file) };
+    if of.locked || of.label.is_some() || of.fown.is_some() || of.fifo.is_some() || LEASES.load(Relaxed) != 0 || OPEN_WATCHED.load(Relaxed) != 0 || Rc::strong_count(ino) != 1 || Rc::weak_count(ino) != 0 {
+        return Err(file);
+    }
+    // 消した名前の最後の口 (vfs::notify::node_closed の gone) も、ここで断る
+    let Some(guard) = ino.fast_release() else { return Err(file) };
+    // lockless-ok: 上で確かめたので、Drop for OpenFile と Drop for ExtInode は、数 (atomic か帳簿のロックの中) とヒープだけ
+    drop(file);
+    drop(guard);
+    Ok(())
 }
 
 /// スレッドで分けた表の大きなロックなしの close の数: [0] 閉じた、ふつうの道へ: [1] 同じ表のスレッドが大きなロックを
 /// 持っている、[2] ほかの人が表を変えている途中、[3] 閉じられない形 (読むだけの口のふつうのファイルでない、ロック、
-/// 開いていない fd)、[4] 落とすのを待つものがたまった。/proc/bkl に出す
-pub static FAST_CLOSE_SHARED: [core::sync::atomic::AtomicU64; 5] = [const { core::sync::atomic::AtomicU64::new(0) }; 5];
+/// 開いていない fd)、[4] 落とすのを待つものがたまった。[5] 閉じたもの (分けていない表のものも) のうち、その場で落とした
+/// (fast_drop)。/proc/bkl に出す
+pub static FAST_CLOSE_SHARED: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
 
-/// スレッドで分けた表から大きなロックなしで外した OpenFile (Linux の fput の task_work と delayed_fput)。Rc の数は
+/// 表から大きなロックなしで外したが、その場で落とせなかった (fast_drop) OpenFile (Linux の fput の task_work と delayed_fput)。Rc の数は
 /// 大きなロックの中でしか変えないので、ここに移して (数は変えずに)、次に大きなロックを取ったシステムコールのはじめに
 /// 落とす (drop_closed)。外したときから、だれも表から引けないので、落とすのが遅れて見えるのは、ファイルの後片づけ
 /// (消したファイルの場所が返る) が少しあとになることだけ (IN_CLOSE の見張りがあれば、はじめから閉じない)
@@ -1071,6 +1131,37 @@ unsafe impl Send for Closed {}
 static CLOSED_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// 落とすのを待つものの上限 (大きなロックを取らずに close しつづけても、これ以上はためない)
 const CLOSED_MAX: usize = 256;
+
+/// opendir で開いた ext4 のディレクトリ (O_DIRECTORY の読むだけの口): 閉じるときにすることがなく、表から外しておいて
+/// あとで落とせばよいもの (CLOSED)。F_NOTIFY の見張り (閉じると外れる) があればふつうの道へ。木をたどるもの (find、du、
+/// UE のアセットさがし) は、フォルダの数だけ閉じる
+// [lockless]
+fn quiet_dir(of: &OpenFile) -> bool {
+    of.flags & (abi::O_DIRECTORY | O_ACCMODE | O_PATH) == abi::O_DIRECTORY
+        && !of.locked
+        && matches!(&of.kind, Kind::Inode(ino, _) if ino.fast_stat())
+        && crate::vfs::notify::DNOTIFY.load(core::sync::atomic::Ordering::Relaxed) == 0
+}
+
+/// 大きなロックなしの fstat と、newfstatat の AT_EMPTY_PATH (syscall::fast): ext4 のものだけ。開いているあいだ inode は
+/// なくならない (門の中か、自分だけの表)。Linux の fstat も、fd から inode を読むだけ
+// [lockless]
+pub fn fast_fstat(me: &proc::Proc, fd: u64, va: usize) -> Option<i64> {
+    if crate::debug::FAIL_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let files = me.files.as_ref()?;
+    let _gate = if files.private() { None } else { Some(files.get().gate.read()?) };
+    let f = files.get().get(fd)?;
+    // 借りずに: 種類は開いたときのまま
+    let of = unsafe { &*f.as_ptr() };
+    let Kind::Inode(ino, _) = &of.kind else { return None };
+    if of.fifo.is_some() || !ino.fast_stat() {
+        return None;
+    }
+    let st = crate::fastdir::open_stat(ino.id())?;
+    me.pt().copy_out_nofault(va, &st.to_bytes()).then_some(0)
+}
 
 /// スレッドで分けた表の close (fast_close から): 読むだけの口の ext4 のふつうのファイル (reuse の印) を、表から外して
 /// CLOSED に移す。表を読む人とは:
@@ -1118,15 +1209,14 @@ fn fast_close_shared(files: &proc::Shared<proc::Files>, fd: u64) -> Option<i64> 
                     // 借りずに見る (ほかのスレッドが大きなロックなしで読んでいたかもしれないが、もう門の外)
                     let ok = slot.as_ref().and_then(|s| s.as_ref()).is_some_and(|s| {
                         let of = unsafe { &*s.file.as_ptr() };
-                        of.reuse && !of.locked && !t.posix_locked
+                        (of.reuse || quiet_dir(of)) && !of.locked && !t.posix_locked
                     });
                     if ok { slot.and_then(|s| s.take()) } else { None }
                 };
                 drop(w);
                 match taken {
                     Some(f) => {
-                        CLOSED.lock().0.push(f.file);
-                        CLOSED_N.fetch_add(1, Relaxed);
+                        put_away(f.file);
                         FAST_CLOSE_SHARED[0].fetch_add(1, Relaxed);
                         Some(0)
                     }
@@ -2331,8 +2421,11 @@ fn dtype(mode: u32) -> u8 {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         reuse_off(self);
-        // flock のロックと OFD ロックは OpenFile ごと (その場所で見分ける): 最後の参照が閉じたら外す
-        locks().release_file(self as *const OpenFile as usize);
+        use core::sync::atomic::Ordering::Relaxed;
+        // flock のロックと OFD ロック、リースは OpenFile ごと (その場所で見分ける): 最後の参照が閉じたら外す
+        if self.locked || LEASES.load(Relaxed) != 0 {
+            locks().release_file(self as *const OpenFile as usize);
+        }
         // 名前つきのパイプ (FIFO) を閉じた (Linux の __fput の fsnotify_close: f_op->release の前)
         if let Some((ino, path)) = &self.fifo
             && !self.nonotify
@@ -2348,7 +2441,7 @@ impl Drop for OpenFile {
             Kind::Ops(o) => o.release(),
             Kind::PidFd(pid) => crate::pidfd::closed(*pid),
             Kind::Inode(ino, path) => {
-                if !self.nonotify {
+                if !self.nonotify && OPEN_WATCHED.load(Relaxed) != 0 {
                     let ev = if self.writable() { crate::vfs::notify::IN_CLOSE_WRITE } else { crate::vfs::notify::IN_CLOSE_NOWRITE };
                     crate::vfs::notify::file_event(path, ino, ev);
                 }
@@ -2833,7 +2926,8 @@ pub static FAST_DENTS: [core::sync::atomic::AtomicU64; 6] = [const { core::sync:
 /// 同じ位置と並び (ハッシュの順。d_off は次の項目の位置、終わりは i64::MAX) で。開いた口の位置の札を取って (ほかの人が
 /// この口の位置を使っていればふつうの道へ)、写せたぶんだけ位置を進める。git status、du、rg はディレクトリごとに 2 度
 /// ずつ呼ぶ (2 度目は 0 で終わり)。ふつうの道の覚え (OpenFile の dirents) にはさわらない: 位置はハッシュなので、どちらで
-/// 読みついでも同じ並び
+/// 読みついでも同じ並び。ext4 を読んで写すあいだは門の外で (門の中で読むと、そのあいだ、同じ表のほかのスレッドの close が
+/// みな待ち、close を待つほかのスレッドの open や stat も待った)。Linux の __fget と同じく、表を見ているのは引くときだけ
 // [lockless]
 pub fn fast_getdents(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Option<i64> {
     let r = fast_getdents_inner(me, fd, va, len);
@@ -2851,11 +2945,14 @@ fn fast_getdents_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Resul
     }
     let files = me.files.as_ref().ok_or(1usize)?;
     // ほかのスレッドと分けている表は門を通って見る (見ているあいだ、fd は閉じられず、表も動かない)
-    let _gate = if files.private() { None } else { Some(files.get().gate.read().ok_or(1usize)?) };
+    let gate = || if files.private() { Ok(None) } else { files.get().gate.read().map(Some).ok_or(1usize) };
+    let g = gate()?;
     let f = files.get().get(fd).ok_or(1usize)?;
+    // 位置の札は、終わりまで持つ (札は表の外にあるので、門を出ても、閉じられてもよい)
     let _pos = pos_fast(f).ok_or(3usize)?;
+    let was = Rc::as_ptr(f);
     // ほかのプロセスが大きなロックの中で借りているかもしれないので、借りずに見る (位置は札を持つ人だけが使う)
-    let of = unsafe { &mut *f.as_ptr() };
+    let of = unsafe { &*f.as_ptr() };
     if of.flags & O_PATH != 0 {
         return Err(1);
     }
@@ -2863,8 +2960,12 @@ fn fast_getdents_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Resul
     if !crate::vfs::atime_fresh(ino, of.flags) {
         return Err(5);
     }
-    let (fs, dir) = ino.id();
-    let pos = of.offset as u64;
+    let ((fs, dir), serial, pos) = (ino.id(), of.serial, of.offset as u64);
+    drop(g);
+    // 読み終えた口 (2 度目の呼び出し) は、ディレクトリを読みなおさない
+    if pos >= END && crate::fastdir::dir_alive(fs, dir) {
+        return Ok(0);
+    }
     let mut names = Vec::new();
     let list = crate::fastdir::readdir(fs, dir, pos, len, &mut names).ok_or(2usize)?;
     let mut out: Vec<u8> = Vec::with_capacity(len.min(32 * 1024));
@@ -2891,6 +2992,13 @@ fn fast_getdents_inner(me: &proc::Proc, fd: u64, va: usize, len: usize) -> Resul
     }
     if !out.is_empty() && !me.pt().copy_out_nofault(va, &out) {
         return Err(4);
+    }
+    // 位置を進めるのは、いまも同じ口のときだけ。読んでいるあいだに閉じられていれば、ふつうの道が答える (そこにあるものか EBADF)
+    let _g = gate()?;
+    let f = files.get().get(fd).filter(|f| Rc::as_ptr(f) == was).ok_or(1usize)?;
+    let of = unsafe { &mut *f.as_ptr() };
+    if of.serial != serial {
+        return Err(1);
     }
     // 読み終えていれば (位置がもう終わりでも) 終わりに
     of.offset = next_pos as usize;

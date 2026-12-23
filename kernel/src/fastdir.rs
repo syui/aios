@@ -54,6 +54,9 @@ pub trait FastFs {
     fn fast_unlink(&self, dir: u32, name: &str, c: &crate::cred::Cred) -> FastUnlink;
     /// 覚えている inode の様子
     fn cached_meta(&self, ino: u32) -> Option<crate::vfs::Meta>;
+    /// 開いているもの (なくならない inode) の様子。覚えになければ inode から
+    // [lockless]
+    fn inode_meta(&self, ino: u32) -> Option<crate::vfs::Meta>;
     /// dir の name が ino をさすことを dir のロックの中で確かめて、その様子
     fn fast_meta(&self, dir: u32, name: &str, ino: u32) -> Option<crate::vfs::Meta>;
     /// dir の name を引く (ないなら Some(None)、あれば Some((inode の番号, 様子, 版)))
@@ -269,6 +272,14 @@ pub fn fresh_stat(dir: u64, name: &str, ino: u64) -> Option<file::Stat> {
     fs.fast_meta(dir as u32, name, ino as u32).map(|m| file::Stat::of_meta(&m, fs.fs_id()))
 }
 
+/// 大きなロックなしの fstat (file::fast_fstat): 開いているファイルの inode id が、ルートの ext4 のものなら、いまの stat
+// [lockless]
+pub fn open_stat(id: (usize, u64)) -> Option<file::Stat> {
+    let fs = root_fs().filter(|fs| fs.fs_id() == id.0)?;
+    let _e = crate::smp::fs_lock_shared();
+    fs.inode_meta(id.1 as u32).map(|m| file::Stat::of_meta(&m, id.0))
+}
+
 /// 表の答えの stat が古いもの (inode を書いたあと) を、ext4 の inode の覚え (metas) から (覚えになければ None)。名前が
 /// いまもその inode をさすかは、呼ぶ側が読んだあとで表の版を見なおして確かめる (statc::now_stat)
 // [lockless]
@@ -282,6 +293,13 @@ pub fn cached_stat(ino: u64) -> Option<file::Stat> {
 // [lockless]
 pub fn root_fs_id() -> Option<usize> {
     root_fs().map(|fs| fs.fs_id())
+}
+
+/// ルートの ext4 (fs がその番号) の dir が、いまもある (消されていない) ディレクトリか: 読み終えた口の getdents64 (0 を返すだけ。
+/// 消したディレクトリなら ENOENT をふつうの道で) に
+// [lockless]
+pub fn dir_alive(fs: usize, dir: u64) -> bool {
+    open_stat((fs, dir)).is_some_and(|s| s.nlink != 0 && s.mode & 0o170000 == 0o040000)
 }
 
 /// 大きなロックなしの getdents64 (file::fast_getdents): ルートの ext4 (fs がその番号) のディレクトリ dir の、位置 pos

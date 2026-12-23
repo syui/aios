@@ -106,7 +106,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 5. **`/init`**（`user/src/bin/init.rs`）: 自前の init。systemd ではないけれど、systemd の形の `.service` を読む
 6. 起動時に動くサービス: aiosd、aiwatch、getty（`login -f ai` でそのままログイン）、motd、networkd、swap、timesyncd（NTP で時計を合わせる）
 
-カーネルのコマンドライン（コードで確認）: `aios.off=`、`root=`、`init=`、`kpti=`、`pci=nomsi`、`maxcpus=`、`nosmp`
+カーネルのコマンドライン（コードで確認）: `aios.off=`、`root=`、`init=`、`kpti=`、`pci=nomsi`、`maxcpus=`、`nosmp`、`dhash_entries=`
 
 ---
 

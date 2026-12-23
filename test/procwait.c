@@ -349,9 +349,10 @@ static void kids(void) {
         pid_t z = fork();
         if (z == 0)
             _exit(0);
+        // 孫の中で getppid を呼ぶと、孫が動きだす前にここが終わっていれば 1 で、下の待ちが 10 秒まるごとになる
+        old_parent = getpid();
         pid_t g = fork();
         if (g == 0) {
-            old_parent = getppid();
             report_fd = fds[1];
             pthread_t gt;
             pthread_create(&gt, NULL, report_ppid, NULL);

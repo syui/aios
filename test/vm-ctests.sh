@@ -6,7 +6,7 @@
 #   NAME をあげれば、それだけを (TESTS にないテストも。aish-vm の ctests が使う)
 # どれもしくじった数を終了コードで返す。1 行に ok NAME か FAIL NAME。おしまいに ctests: N failed
 # hang.c と watch.c はテストではなく、わざと止まる道具なので入れない
-TESTS="widemap membarrier overcommit cputopo remountro mapcount fusefault usermount initctl stickylink usersleep badargs badhid apparmor appendrace aslr atime audit auditdir auditexec auditpath auditrules bigunmap blksplice caps capsmap capsns chattr chosen chrootlink clone3 closerange closeshared cpuclock cpuid cputime cpuvuln cowrace createrace ctev ctnl cwdperm cwdrace dad6 deleg dentsfast dev devpts dirents dnotify drmatomic drmkms drmrender drmsyncobj dumpable efivarfs epoll exec-thread fastmap fasync fasync2 fchroot fhandle flushrace forkcow fpregs frag6 fsrace fstime fsuid fsbugs fsx futex futex2 hrsleep hrtimers kernwrite selfconn timerovr itimerq kcmp futexrace goneopen inet6 inet6net inetsock tcpunhash inotify interpbase ipcns landlock-eexist landlockabi lease listns loginuid madvfree madvise manytasks maywrite mincore mld6 mldrep6 mlock mmapcoh mapclean mmrace mnt mountinfo mremap mseal ndsilence netlink newmount nftables nfteval nfteval6 nftsk nice ns nsfast nvidia-map onlink6 opentreeattr openat2 opencache openfast openrace orphan pagecache pagetables pathcache pciio peerpidfd perf perf2 perf3 perf4 perf5 perf6 perf7 perf8 perf9 perfmux pidfdinfo pidnswait pipefull pipeslots pivotns pivotroot pmtu6 pmu pmucpu rdpmc portparity posrace prctl procfiles procio procknobs procmadv procmaps procmem procpid procstatus procwait ptrace ptrace2 ptrace3 ptrace4 pwfast random rcrace readshort remapfp rdnss6 recverr6 rlimit rlock robust route rtnl6 rtnladdr rtnllink seccomp seccompnotify shm settime setns signalfd sigstatus sigtramp sleeps smallfiles splice statc statmount statcache staticpie syncrange sysctl6 sysinfo syslog sysmisc sysvipc temp6 termios2 threadmap timesyncd tlbrace ttou ttyns udpwake uhid umountbusy uname unixrace unixsock uplink userns vdso vgetrandom vmsplice xattr"
+TESTS="widemap membarrier overcommit cputopo remountro mapcount fusefault usermount initctl stickylink usersleep badargs badhid apparmor appendrace aslr atime audit auditdir auditexec auditpath auditrules bigunmap blksplice caps capsmap capsns chattr chosen chrootlink clone3 closerange closeshared cpuclock cpuid cputime cpuvuln cowrace createrace ctev ctnl cwdperm cwdrace dad6 deleg dentsfast dev devpts dirents dnotify drmatomic drmkms drmrender drmsyncobj dumpable efivarfs epoll exec-thread fastmap fasync fasync2 fchroot fhandle flushrace forkcow fpregs frag6 fsrace fstime fsuid fsbugs fsx futex futex2 hrsleep hrtimers kernwrite selfconn timerovr itimerq kcmp futexrace goneopen inet6 inet6net inetsock tcpunhash inotify interpbase ipcns landlock-eexist landlockabi lease listns loginuid madvfree madvise manytasks maywrite mincore mld6 mldrep6 mlock mmapcoh mapclean mmrace mnt mountinfo mremap mseal ndsilence netlink newmount nftables nfteval nfteval6 nftsk nice ns nsfast nvidia-map onlink6 opentreeattr openat2 opencache openfast openrace orphan pagecache pagetables pathcache pciio peerpidfd perf perf2 perf3 perf4 perf5 perf6 perf7 perf8 perf9 perfmux pidfdinfo pidnswait pipefull pipeslots pivotns pivotroot pmtu6 pmu pmucpu rdpmc portparity posrace prctl procfiles procio procknobs procmadv procmaps procmem procpid procstatus procwait ptrace ptrace2 ptrace3 ptrace4 pwfast random rcrace readshort remapfp rdnss6 recverr6 rlimit rlock robust route rtnl6 rtnladdr rtnllink seccomp seccompnotify shm settime setns signalfd sigstatus sigtramp sleeps smallfiles splice statc bigtree statmount statcache staticpie syncrange sysctl6 sysinfo syslog sysmisc sysvipc temp6 termios2 threadmap timesyncd tlbrace ttou ttyns udpwake uhid umountbusy uname unixrace unixsock uplink userns vdso vgetrandom vmsplice xattr"
 
 case $1 in
 build)
@@ -90,6 +90,8 @@ run)
     mountinfo) cmd="./$t $HOME /tmp" ;;
     # statc (大きなロックなしの stat) は ext4 (ホーム) と tmpfs (/tmp) で。root でも (見る人をほかの人にして)
     statc) cmd="./$t $HOME /tmp" ;;
+    # bigtree (深いパスと、スレッドで分けた表の open / close / getdents64) は ext4 (ホーム) で。root でも (マウントと statfs)
+    bigtree) cmd="./$t $HOME" ;;
     # mmrace (スレッドで分けた表の read と splice とフォルトと mmap) は ext4 (ホーム) のファイルで 10 秒
     mmrace) cmd="./$t $HOME 10" ;;
     # goneopen (見張っていたファイルが、消えたのにまだ開いているあいだの、大きなロックなしの open) は ext4 (ホーム) で。
@@ -186,6 +188,7 @@ run)
     root=
     [ "$t" = pathcache ] && [ "$(id -u)" != 0 ] && root="sudo -n ./$t /tmp /var/tmp"
     [ "$t" = statc ] && [ "$(id -u)" != 0 ] && root="sudo -n ./$t /var/tmp /tmp"
+    [ "$t" = bigtree ] && [ "$(id -u)" != 0 ] && root="sudo -n ./$t /var/tmp"
     # 時間切れ (300 秒) のまぎわに、まだ動いているそのテストのスレッドの様子 (/proc/ai/threads: 状態、システムコール、
     # 待っているもの) を残す。まれにしか止まらないものも、止まったときのわけが見える
     rm -f "$t.hang" "$t.dog"

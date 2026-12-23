@@ -707,6 +707,21 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
             Some(r) => r,
             None => return false,
         },
+        FSTAT => match crate::file::fast_fstat(p, a[0], a[1] as usize) {
+            Some(r) => r,
+            None => return false,
+        },
+        // glibc の fstat: 空のパスと AT_EMPTY_PATH
+        NEWFSTATAT if a[3] == 0x1000 && a[0] as i32 >= 0 => {
+            let mut c = [1u8; 1];
+            if !p.pt().copy_in_nofault(a[1] as usize, &mut c) || c[0] != 0 {
+                return false;
+            }
+            match crate::file::fast_fstat(p, a[0] as u32 as u64, a[2] as usize) {
+                Some(r) => r,
+                None => return false,
+            }
+        }
         NEWFSTATAT => match crate::statc::lookup(p, a[0] as i32 as i64, a[1] as usize, a[2] as usize, a[3]) {
             Some(r) => r,
             None => return false,

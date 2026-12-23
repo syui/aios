@@ -110,6 +110,25 @@ doc/bench/smp.md のいちばん新しい記録 (2026-10-30、8f103ad、cortex-a
 ところに Linux といっしょにはりついている)。mmap の差は、Linux が munmap で 1 ページずつ全部の CPU の TLB を消すから。
 1 つの CPU のファイルの操作 (doc/bench/fs.md、2026-10-24) は、どの op も Linux 7.3 より速い。
 
+大きい木 (2026-12-24、25 万 5710 のファイルと 3 万 7243 のディレクトリを 1 TB の ext4 に。M の Mac の HVF の VM、4 CPU、4 GiB、
+`dhash_entries=524288`。かわりばんこに 2 回。1 つの操作は 25 万 5710 回ぶんの ms):
+
+| 操作 | スレッド | Linux 7.3 | aios | aios (前) |
+|---|---|---|---|---|
+| stat (2 回目から) | 1 | 286 | 335 | 2980 |
+| stat (2 回目から) | 4 | 79 | 177 | 2990 |
+| open、fstat、close (2 回目から) | 1 | 440 〜 620 | 870 〜 1070 | 3250 〜 4130 |
+| open、fstat、close (2 回目から) | 4 | 130 | 550 | 3300 |
+| open、fstat、4 KiB の read、close (2 回目から) | 1 | 590 〜 1330 | 1310 〜 1340 | 4020 |
+| open、fstat、4 KiB の read、close (2 回目から) | 4 | 175 | 770 〜 840 | 4090 |
+| ない名前の stat (2 回目から) | 4 | 61 | 174 | 2350 〜 2580 |
+| stat (ディスクから) | 1 | 2330 〜 3540 | 2345 | 4900 |
+| stat (ディスクから) | 4 | 900 | 2400 | 5230 |
+| read (ディスクから) | 4 | 5600 〜 5770 | 32900 〜 33400 | 36600 |
+
+ディスクから読むときにスレッドを増やしても速くならないのは、virtio-blk と NVMe の要求が 1 つずつだから (doc/todo.json の
+blk-read-first)。キャッシュから 4 スレッドの差は、同じ fd の表 (門と、とっておく fd) をみなで書くところに残っている。
+
 ## 大きなロックと、その外の道
 
 大きなロック (smp.rs。Linux 2.0 と同じ 1 つのロック) の中を通るものは、いくつもの CPU でも 1 つずつしか動けない。そこ
@@ -250,22 +269,29 @@ Linux は RCU-walk で、ロックを取らずにパスをたどる。aios は�
   `missing_cached`)
 - 版は (ディレクトリ, 名前) ごと (65536 の箱。Linux の dentry ごとの d_seq)。inode の版は ext4 が inode を書くたびに進
   み、ディレクトリの chmod と chown、マウントは全体の版を進める。表は 4-way で、大きさは RAM から (statc::init: 64 KiB
-  に 1 つ、8192 (4 MiB) から 65536 (32 MiB) まで)。通ったディレクトリは 19 段まで。書く人は場所ごとの seq を CAS で取
+  に 1 つ、8192 (4 MiB) から 524288 (256 MiB: RAM が 32 GiB から) まで。起動の引数 `dhash_entries=数` で決められる。Linux
+  と同じ名前)。組がいっぱいなら、ディレクトリでないものから追い出す。通ったディレクトリは 19 段まで。書く人は場所ごとの seq を CAS で取
   り、取れなければ書かない (覚えなので)
 - はじめて引く名前 (statc::learn_lookup。Linux の lookup_slow): 親が表にあれば、ext4 のロック (いっしょに) とそのディ
   レクトリのロックの中で名前を 1 つ引き (ExtFs::fast_lookup)、答えて表にも書く。大きなロックなしで作ったファイルは、
-  作ったときに書く (statc::learn_new。Linux の d_instantiate: 作る前の箱の版が、ちょうど 1 つだけ進んでいれば)
+  作ったときに書く (statc::learn_new。Linux の d_instantiate: 作る前の箱の版が、ちょうど 1 つだけ進んでいれば)。親が表
+  になければ、表にあるいちばん近い先祖から 1 段ずつ引き、途中のディレクトリもみな書く (statc::learn_dirs。Linux の
+  link_path_walk)
+- ブロックがキャッシュになくて速い道をやめたときは、ロックをみな放し、そのブロックだけを大きなロックを取って読んで (眠って
+  待つあいだは放す)、速い道をはじめからやりなおす (proc::fast_want、entry::fast_fetch)
 - 書いたあと (表の stat が古い): 名前と inode の番号は正しいので、ext4 の inode の覚えからいまの stat を読み
   (statc::now_stat、ExtFs::fast_meta)、表も書きなおす。読んだあとで seq と通ったところの版が同じなら、名前はいまもその
   inode をさす (inode を返すものは、みな先に (ディレクトリ, 名前) の版を進める)
 - 開いているディレクトリからのもの (fstatat と openat の dirfd) は、その OpenFile のパスがいまも表でそのディレクトリを
   さすときだけ、パスをつないで引く (statc::dir_base)。/ や . で終わるパスは、Linux の LOOKUP_DIRECTORY と同じく、た
   どったディレクトリの答えだけを返す (statc::Tail)。マウント先は、かぶせたものの根 (vfs::is_mount_at の表)
+- fstat と newfstatat の AT_EMPTY_PATH (glibc の fstat) は、fd から ext4 の inode の覚えを読む (file::fast_fstat)
 - ふつうの道へ: ext4 でないファイル (「ない」はどのファイルシステムでも)、chroot の中、/dev と /proc、..、リンクをたどる
   もの、呼んだ人が通れないディレクトリの下、`fail` の決まり
 
 test/statc.c (変える人と見る人を別の CPU にして、古い答えが出ないか。stat と statx で)、test/pathcache.c、
-test/openfast.c、test/openrace.c (ほかのファイルの大きさを答えないか)。どれも Linux でも通る。
+test/openfast.c、test/openrace.c (ほかのファイルの大きさを答えないか)、test/bigtree.c (深いパスと、表に入りきらない木)。どれも
+Linux でも通る。
 
 ### open と close (閉じたファイルの棚)
 
@@ -284,23 +310,28 @@ aios の開いたファイル (OpenFile) は inode を Rc で持つので、作�
 - 消すものとはすれちがわない: ロックなしの unlink は同じディレクトリのロックの中でだれも使っていないことを確かめてから
   消し、ふつうの道の unlink と rename は ext4 のロックをひとりで持つ
 - スレッドで分けた fd の表: Linux の alloc_fd と fd_install のように、門の中でいちばん小さい空いた fd をとっておき
-  (file::reserve。表ごとに 4 つまで)、開いてから門の中でそこへ置く (file::place)。とっておいた fd はふつうの道の add
+  (file::reserve。表ごとに 32 まで)、開いてから門の中でそこへ置く (file::place)。とっておいた fd はふつうの道の add
   がとばし、dup2 / dup3 は EBUSY
 - 棚のものを捨てるのは大きなロックの中だけ: リンクが 0 になるとき (inode の id のハッシュの 256 の箱で、棚にありそうな
-  ときだけなめる)、umount、IN_OPEN / IN_CLOSE の見張りを置くとき、exec と exit、棚がいっぱいのふつうの close
-- **close**: 自分だけの表なら棚へ。スレッドで分けた表は file::fast_close_shared で、読むだけの口の ext4 のふつうのファ
+  ときだけなめる)、umount、IN_OPEN / IN_CLOSE の見張りを置くとき、exec と exit。棚がいっぱいのときに閉じれば、いちばん
+  前にしまったものを、下の「その場で」落とす
+- **close**: 自分だけの表なら棚へ。opendir のディレクトリも閉じられる (file::quiet_dir)。外したものは、参照がそれだけで、
+  ロックもリースも見張りも持ち主もない ext4 の消されていないものなら、その場で落とす (file::fast_drop。Linux の __fput)。
+  ほかは CLOSED にためて、次に大きなロックを取った人が落とす。前はみなためて 256 こずつ落としていて、そのあいだ同じ表の
+  ほかのスレッドが待った。スレッドで分けた表は file::fast_close_shared で、読むだけの口の ext4 のふつうのファ
   イルを外し、OpenFile は CLOSED に移す。同じ表を大きなロックの中で読む人とは smp::FILES_WRITING と bkl_files で、ロッ
   クなしで読む人とは門で、ほかのプロセスの表を読む procfs と pidfd_getfd とは棚のロックで、すれちがわない。書く口のも
   の (IN_CLOSE_WRITE が要る) はふつうの道
 
 test/openfast.c、test/openrace.c (4 つの CPU で開くのと消す・置きかえる)、test/opencache.c (棚)、test/cwdrace.c、
-test/closeshared.c。どれも Linux でも通る。
+test/closeshared.c、test/bigtree.c (木をたどるスレッド)。どれも Linux でも通る。
 
 ### getdents64
 
 大きなロックなしで読む (file::fast_getdents、ExtFs::fast_readdir)。ふつうの道と同じ名前のハッシュの順と位置 (d_off は
 次の項目の位置、終わりは i64::MAX) で、ext4 のロック (いっしょに) とディレクトリのロックの中で、ブロックのキャッシュか
-ら読む。位置は位置の札を取って進め、ふつうの道の覚え (OpenFile の dirents) にはさわらない。名前が UTF-8 でないもの、
+ら読む。読んで写すあいだは fd の表の門の外 (同じ表のほかのスレッドの close を待たせない) で、位置を進める前に、いまも同じ
+口か (OpenFile の serial) を見る。位置は位置の札を取って進め、ふつうの道の覚え (OpenFile の dirents) にはさわらない。名前が UTF-8 でないもの、
 ハッシュの順に読まないディレクトリ、キャッシュにないブロック、IN_ACCESS の見張りがあるときはふつうの道へ。名前が 64 よ
 り多いディレクトリの並びは 8 つまで覚える (extfs::DIR_LIST。ディレクトリのブロックを変える modify_dir_block が版を進め
 る。musl の readdir は 2 KiB ずつ呼ぶので)。test/dentsfast.c (IN_ACCESS の見張りのあるときとバイトまで同じか)。

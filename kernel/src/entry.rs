@@ -30,7 +30,15 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
     match ev {
         Event::Syscall => {
             let (nr, a0) = (tf.sysno(), tf.arg(0));
-            let done = syscall::fast(tf);
+            let mut done = syscall::fast(tf);
+            // キャッシュにないブロックだけでやめたのなら、読んでから速い道をやりなおす (Linux は、ディレクトリのロックだけを
+            // 持って眠る)。前はふつうの道が、大きなロックの中で、1 ブロック読むたびにパスを頭からたどりなおしていた
+            for _ in 0..FAST_FETCHES {
+                if done || !proc::fast_want_take().is_some_and(|want| fast_fetch(want, nr, a0)) {
+                    break;
+                }
+                done = syscall::fast(tf);
+            }
             // 速い道の中で頼んだ「起こす」(smp::defer_wake)。ふつうの道へ行くときも、並ぶまえに
             crate::smp::wake_deferred();
             if done {
@@ -124,6 +132,28 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
     if from_user {
         proc::kernel_leave();
     }
+}
+
+/// 1 つのシステムコールで、速い道のために読む回数の上限 (深いパスで、段ごとにディレクトリと inode のブロックを 1 つずつ)
+const FAST_FETCHES: usize = 128;
+
+/// 速い道がほしがったブロックを、大きなロックを取って読む (眠って待つあいだは放している)。読めたら true
+fn fast_fetch(want: (u64, u64), nr: u64, a0: u64) -> bool {
+    crate::smp::wake_deferred();
+    proc::kernel_enter();
+    let cause = crate::smp::Cause::sys(nr, a0);
+    let t0 = crate::smp::lock();
+    crate::smp::seg_begin(&cause, t0);
+    let sw = crate::smp::SWITCHES.load(Ordering::Relaxed);
+    let ok = proc::fast_fetch(want);
+    crate::smp::fs_check_released();
+    let slept = crate::smp::SWITCHES.load(Ordering::Relaxed) != sw;
+    let t1 = crate::smp::timed_now();
+    crate::smp::account(cause, t1.saturating_sub(t0), slept, t1);
+    crate::smp::unlock_at(t1);
+    crate::vm::free_deferred();
+    proc::kernel_leave();
+    ok
 }
 
 /// ロックなしの道 (速いフォルトとシステムコール) で charge したページが、v1 の memory のしきい値を見る印をつけたら、

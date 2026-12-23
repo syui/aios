@@ -40,8 +40,9 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::{Acquire, 
 const N: usize = 8192;
 const WAYS: usize = 4;
 const SETS: usize = N / WAYS;
-/// init が取る表の上限 (32 MiB)
-const MAX_N: usize = 65536;
+/// init が取る表の上限 (256 MiB: RAM が 32 GiB から)。前は 65536 で、UE の木 (25 万のファイルと 3 万 7 千のディレクトリ) が
+/// 入りきらず、2 回目の stat も名前を ext4 で引きなおしていた。Linux の dentry と inode は、使った数だけ増える (25 万で 300 MiB ほど)
+const MAX_N: usize = 524288;
 /// inode の版の箱の数
 const BOXES: usize = 4096;
 /// (ディレクトリ, 名前) の版の箱の数 (番号は 16 ビット: DIR0 の語の上。512 KiB)
@@ -119,17 +120,21 @@ static EPOCH: AtomicU64 = AtomicU64::new(1);
 /// 起動のとき (kalloc のあと、ほかの CPU とユーザーのプログラムの前): 表の大きさを RAM から決める (Linux の dcache の
 /// ハッシュ表も alloc_large_system_hash で RAM から)。RAM 64 KiB に 1 つ (2 の累乗に切り下げ。2 GiB で 32768: 16 MiB)、
 /// MAX_N まで。N より大きくならなければ、取れなければ、TABLE のまま。zig の木 (2 万のファイル) の du は、8192 では
-/// 3 割がふつうの道へ行っていた
+/// 3 割がふつうの道へ行っていた。起動の引数 dhash_entries=数 で決められる (Linux の dcache のハッシュ表の数と同じ名前)
 pub fn init() {
-    let want = (crate::memlayout::ram_size() / (64 * 1024)).clamp(1, MAX_N);
+    let asked = crate::dtb::arg("dhash_entries").and_then(|a| a.parse::<usize>().ok());
+    let want = asked.unwrap_or(crate::memlayout::ram_size() / (64 * 1024)).clamp(1, MAX_N);
     let n = 1usize << want.ilog2();
     if n <= N {
         return;
     }
     let bytes = n * core::mem::size_of::<Slot>();
     let Some(p) = crate::kalloc::take_contiguous(bytes) else { return };
-    // SAFETY: take_contiguous の続いた bytes (だれも使っていない)。0 は空き (seq 0) の表
-    unsafe { core::ptr::write_bytes(p, 0, bytes) };
+    // 0 にするのは seq だけ (0 は空き。空きのほかの語はだれも読まない): 256 MiB をみな書くと、起動が目に見えて遅くなる
+    for i in 0..n {
+        // SAFETY: take_contiguous の続いた bytes (だれも使っていない) の中
+        unsafe { (*(p as *mut Slot).add(i)).0[SEQ] = AtomicU64::new(0) };
+    }
     TAB_SETS.store(n / WAYS, Relaxed);
     TAB.store(p as *mut Slot, Release);
     crate::println!("statc: {} paths ({} MiB)", n, bytes >> 20);
@@ -310,7 +315,9 @@ fn slot_of(tag: u64, key: &[u8], follow: bool) -> Option<&'static [AtomicU64; 64
     (0..WAYS).map(|w| &t[set * WAYS + w].0).find(|s| s[SEQ].load(Relaxed) != 0 && holds(s, tag, key, follow))
 }
 
-/// 書く場所: 同じ key のものがあればそこ、なければ空きか古い (全体の版がちがう) もの、なければ組の中で順に追い出す
+/// 書く場所: 同じ key のものがあればそこ、なければ空きか古い (全体の版がちがう) もの、なければ組の中で順に追い出す。
+/// ディレクトリの答えは、組がみなディレクトリのときだけ追い出す (Linux の dcache も、子のある dentry は捨てない): 親が
+/// 残っていれば、あふれたファイルも名前を 1 つ引くだけで答えられる (learn_lookup)
 fn slot_for(tag: u64, key: &[u8], follow: bool) -> &'static [AtomicU64; 64] {
     if let Some(s) = slot_of(tag, key, follow) {
         return s;
@@ -320,7 +327,9 @@ fn slot_for(tag: u64, key: &[u8], follow: bool) -> &'static [AtomicU64; 64] {
     if let Some(s) = (0..WAYS).map(|w| &t[set * WAYS + w].0).find(|s| s[SEQ].load(Relaxed) == 0 || s[EPOCH_W].load(Relaxed) != epoch) {
         return s;
     }
-    let w = NEXT[set].load(Relaxed) as usize % WAYS;
+    let first = NEXT[set].load(Relaxed) as usize % WAYS;
+    let is_dir = |s: &[AtomicU64; 64]| s[SHAPE].load(Relaxed) >> 41 & 1 == 0 && s[STAT0 + 1].load(Relaxed) & 0o170000 == 0o040000;
+    let w = (0..WAYS).map(|i| (first + i) % WAYS).find(|&w| !is_dir(&t[set * WAYS + w].0)).unwrap_or(first);
     NEXT[set].store(((w + 1) % WAYS) as u8, Relaxed);
     &t[set * WAYS + w].0
 }
@@ -365,6 +374,18 @@ impl Cwd<'_> {
 pub fn learn(path: &str, follow: bool, ino: &crate::vfs::InodeRef, mg: bool) {
     if ino.fast_stat() {
         write(path, follow, Some((ino, mg)));
+        learn_root(mg);
+    }
+}
+
+/// / の答えが表になければ書く: ほかのディレクトリは、ここから 1 段ずつ引ける (learn_dirs)。だれも / を stat しなければ、
+/// 先祖が 1 つもなかった
+fn learn_root(mg: bool) {
+    if dir_of(crate::proc::current(), b"").is_none()
+        && let Ok(root) = crate::vfs::resolve("", "/", true)
+        && root.fast_stat()
+    {
+        write("/", true, Some((&root, mg)));
     }
 }
 
@@ -534,20 +555,61 @@ fn learn_under(tag: u64, parent: &[u8], name: &str, follow: bool, dir: (usize, u
     Some((plain, mnt))
 }
 
-/// 表にない (か古い) key の答えを、親のディレクトリが表にあれば、ext4 で名前を 1 つ引いて出し、表にも書く (Linux の
+/// 表にない (か古い) key の答えを、親のディレクトリ (表になければ、近い先祖から 1 段ずつ: learn_dirs) で、ext4 の名前を
+/// 1 つ引いて出し、表にも書く (Linux の
 /// lookup_slow が、親の i_rwsem をいっしょに持って ->lookup を呼び、dentry を作るのと同じ: fastdir::lookup_name)。
 /// ないなら「ない」、あればその stat。リンクをたどるもの、マウント先 (かぶせたものの根がほんとうの答え)、
 /// 引けないもの (名前が長すぎる、読むブロックがキャッシュにない、許しがない ...) は None (ふつうの道へ)
 // [lockless]
 fn learn_lookup(p: &Proc, key: &[u8], follow: bool, base: Option<(usize, u64)>) -> Option<Answer> {
-    let (parent, name) = match key.iter().rposition(|&b| b == b'/') {
-        Some(c) => (&key[..c], &key[c + 1..]),
-        None => (&key[..0], key),
-    };
-    let name = core::str::from_utf8(name).ok().filter(|n| !n.is_empty() && n.len() <= 255)?;
-    // 全体の版 (マウント) と (dir, name) の箱の版は、引く前に読む: 引いたあとに変わったものは、書くときに落とす
+    if key.is_empty() {
+        return None;
+    }
+    // 全体の版 (マウント) は、引く前に読む: 引いたあとに変わったものは、書くときに落とす
     let epoch = EPOCH.load(Acquire);
-    let dir = parent_dir(p, parent, base)?;
+    let parent = &key[..up(key)];
+    let dir = parent_dir(p, parent, base).or_else(|| learn_dirs(p, parent, epoch))?;
+    learn_name(p, key, follow, dir, epoch)
+}
+
+/// 畳んだパス key の親の長さ (/ のすぐ下なら 0)
+// [lockless]
+fn up(key: &[u8]) -> usize {
+    key.iter().rposition(|&b| b == b'/').unwrap_or(0)
+}
+
+/// 表にないディレクトリ key (畳んだパス) を、表にあるいちばん近い先祖から 1 段ずつ引いて、みな表に書く (Linux の
+/// link_path_walk。途中の dentry も残る)。着いたところの inode の番号。前は、答えを覚えるのはたずねたパスだけで、途中の
+/// ディレクトリは残らなかった: 表に入りきらない木 (UE の 25 万のファイル) では、stat も open もみな大きなロックの中で頭から
+/// たどっていた。リンクやマウント先を通るもの、呼んだ人が通れないところは None (ふつうの道へ)
+// [lockless]
+fn learn_dirs(p: &Proc, key: &[u8], epoch: u64) -> Option<u64> {
+    let mut at = key.len();
+    while at != 0 {
+        at = up(&key[..at]);
+        if let Some(mut dir) = dir_of(p, &key[..at]) {
+            while at < key.len() {
+                // at は区切りの / (頭のときだけは、名前のはじめ)
+                let from = at + (at != 0) as usize;
+                at = key[from..].iter().position(|&b| b == b'/').map_or(key.len(), |n| from + n);
+                match learn_name(p, &key[..at], true, dir, epoch)? {
+                    Answer::Found(st, ..) if st.mode & 0o170000 == 0o040000 => dir = st.ino,
+                    _ => return None,
+                }
+            }
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// learn_lookup の 1 段: key の親は、いま確かめたディレクトリ dir。epoch は、それを確かめる前の全体の版
+// [lockless]
+fn learn_name(p: &Proc, key: &[u8], follow: bool, dir: u64, epoch: u64) -> Option<Answer> {
+    let c = up(key);
+    let (parent, name) = (&key[..c], &key[c + (c != 0) as usize..]);
+    let name = core::str::from_utf8(name).ok().filter(|n| !n.is_empty() && n.len() <= 255)?;
+    // (dir, name) の箱の版も、引く前に読む
     let (fs, tag) = (crate::fastdir::root_fs_id()?, crate::vfs::mnt_tag(p));
     let did = (fs, dir);
     let before = NAMES[name_box(did, crate::vfs::name_hash(name))].load(Acquire);

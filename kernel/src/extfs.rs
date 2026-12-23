@@ -2147,7 +2147,14 @@ impl ExtFs {
         if shared_here() {
             // いっしょに持っているあいだは表が変わらないので、帳簿のロックなしで引く (なければ読まない: 作る・消すは
             // 読むブロックがみなキャッシュにあることを確かめてから)。中身は、ディレクトリのロックと ALLOC が分ける
-            let Some(page) = self.shared_lookup(b) else { return Err(-NOIO_EAGAIN) };
+            let Some(page) = self.shared_lookup(b) else {
+                // 大きなロックなしの stat や open: ロックをみな放してから読んで、やりなおす (entry::enter)
+                if b < self.blocks {
+                    let (start, n) = if ino != 0 { self.inode_ahead(b, ino) } else { (b, 1) };
+                    crate::proc::fast_want(start, n as u64);
+                }
+                return Err(-NOIO_EAGAIN);
+            };
             self.shared_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(f(unsafe { core::slice::from_raw_parts_mut(page, self.bsize) }));
         }
@@ -2765,6 +2772,23 @@ impl ExtFs {
             return g == 0 || b.contains(&g);
         }
         !self.sparse_super || g <= 1 || is_power_of(g, 3) || is_power_of(g, 5) || is_power_of(g, 7)
+    }
+
+    /// ファイルに使えないブロックの数 (Linux の ext4_calculate_overhead: スーパーブロックとその写し、グループディスクリプタと
+    /// そのための空き、ビットマップ 2 つ、inode の表、ジャーナル)。statfs の f_blocks はこれを引いたもの (bsddf)。前は引いて
+    /// いなくて、1 TB の作ったばかりのディスクの df が、18 GB 使っていると答えていた
+    fn overhead(&self) -> u64 {
+        let gdt = (self.groups as u64 * self.desc_size as u64).div_ceil(self.bsize as u64);
+        let head = 1 + gdt + u16_at(&self.sb.borrow(), 0xce) as u64;
+        let itb = (self.ipg as u64 * self.inode_size as u64).div_ceil(self.bsize as u64);
+        let supers = (0..self.groups).filter(|&g| self.has_super(g)).count() as u64;
+        self.first_data_block + supers * head + self.groups as u64 * (itb + 2) + self.journal.borrow().as_ref().map_or(0, |j| j.total())
+    }
+
+    /// root のためにとってあるブロックの数 (mkfs の -m。既定は 5%) と、Linux が自分のためにとっておくぶん
+    /// (ext4_calculate_resv_clusters: 2% か 4096 の小さいほう)。statfs の f_bavail は、空きからこれを引いたもの
+    fn set_aside(&self) -> u64 {
+        self.sb_u64(8, 0x154) + if self.extents { (self.blocks_count() / 50).min(4096) } else { 0 }
     }
 
     /// 未初期化 (BLOCK_UNINIT) のグループのブロックビットマップの中身 (書かない。Linux の ext4_init_block_bitmap)
@@ -6402,7 +6426,7 @@ impl ExtFs {
 
     /// ino の Meta: meta() の覚え (metas) にあればそれ (inode を書くたびに入れかわる)、なければ inode から (覚えには入れない)
     // [lockless]
-    fn meta_now(&self, ino: u32) -> Option<Meta> {
+    pub fn meta_now(&self, ino: u32) -> Option<Meta> {
         let cached = self.metas.borrow().get(&ino).copied();
         cached.or_else(|| self.read_inode(ino).ok().map(|r| meta_of(ino, &r, self.bsize)))
     }
@@ -6601,6 +6625,10 @@ impl crate::fastdir::FastFs for Rc<ExtFs> {
     // [lockless]
     fn cached_meta(&self, ino: u32) -> Option<Meta> {
         ExtFs::cached_meta(self, ino)
+    }
+    // [lockless]
+    fn inode_meta(&self, ino: u32) -> Option<Meta> {
+        crate::proc::noio(|| self.meta_now(ino))
     }
     // [lockless]
     fn fast_meta(&self, dir: u32, name: &str, ino: u32) -> Option<Meta> {
@@ -7426,6 +7454,16 @@ impl Inode for ExtInode {
         self.fs.fast_append(self.ino, off, buf)
     }
 
+    /// 落とすとき (Drop for ExtInode) にすることが、数を減らすだけのもの。消した名前 (orphans) は、ひとりで持つ ext4 の
+    /// ロックの中か、だれも使っていないときだけ増える (fast_unlink) ので、いっしょに持っているあいだは変わらない
+    // [lockless]
+    fn fast_release(&self) -> Option<crate::smp::FsGuard> {
+        let e = fs_lock_shared();
+        // 表は先に返しておく (1 つの式にすると、答えが None のとき、ロックを放してから表を返す)
+        let gone = self.fs.orphans.borrow().contains(&self.ino);
+        (!gone).then_some(e)
+    }
+
     // [lockless]
     fn write_closed(&self) {
         let _e = fs_lock_shared();
@@ -8185,9 +8223,12 @@ impl Inode for ExtInode {
 
     fn statfs(&self) -> [u8; 120] {
         let _e = fs_lock();
+        // Linux の ext4_statfs と同じ: 全部の数から使えないぶんを引き、一般のユーザーの空き (f_bavail) から root のぶんを引く
+        let (blocks, free) = (self.fs.blocks_count().saturating_sub(self.fs.overhead()), self.fs.sb_u64(12, 0x158));
+        let avail = free.saturating_sub(self.fs.set_aside());
         let sb = self.fs.sb.borrow();
-        let free = u32_at(&sb, 12) as u64;
-        let mut b = statfs_bytes(MAGIC as u64, self.fs.bsize as u64, self.fs.blocks_count(), free, u32_at(&sb, 0) as u64, u32_at(&sb, 16) as u64);
+        let mut b = statfs_bytes(MAGIC as u64, self.fs.bsize as u64, blocks, free, u32_at(&sb, 0) as u64, u32_at(&sb, 16) as u64);
+        b[32..40].copy_from_slice(&avail.to_le_bytes());
         // f_fsid は s_uuid の前と後ろの 8 バイトの xor (Linux の ext4_statfs。fanotify の FID もこれ)
         let half = |o: usize| u64::from_le_bytes(sb[o..o + 8].try_into().unwrap());
         b[56..64].copy_from_slice(&(half(0x68) ^ half(0x70)).to_le_bytes());

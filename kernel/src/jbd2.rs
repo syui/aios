@@ -45,6 +45,13 @@ fn put_be32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_be_bytes());
 }
 
+impl Journal {
+    /// ジャーナルのブロックの数 (Linux の j_total_len。statfs の「使えない」ぶん)
+    pub fn total(&self) -> u64 {
+        self.maxlen as u64
+    }
+}
+
 pub struct Journal {
     /// ジャーナルの i 番目のブロックがディスクのどこか
     blocks: Vec<u64>,

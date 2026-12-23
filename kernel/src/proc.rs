@@ -323,8 +323,23 @@ impl Gate {
         GateWrite(self, took)
     }
 
-    /// 大きなロックなしで見る。だれかが変えている途中なら None (ふつうの道へ)
+    /// 大きなロックなしで見る。だれかが変えている途中なら、終わるのを少し待つ (vm::spin_until。変えるのは表を 1 つ書くだけで、
+    /// すぐ終わる)。それでもだめなら None (ふつうの道へ)。前は待たずにふつうの道へ行っていて、いくつものスレッドが開いて
+    /// 閉じるとき、1 つが大きなロックに並ぶと、同じ表のほかのスレッドの close がそれを待ち、みなが並んでいた
+    // [lockless]
     pub fn read(&self) -> Option<GateRead<'_>> {
+        let mut g = self.try_read();
+        if g.is_none() {
+            crate::vm::spin_until(|| {
+                g = self.try_read();
+                g.is_some()
+            });
+        }
+        g
+    }
+
+    // [lockless]
+    fn try_read(&self) -> Option<GateRead<'_>> {
         use core::sync::atomic::{Ordering::SeqCst, fence};
         self.users.fetch_add(1, SeqCst);
         fence(SeqCst);
@@ -895,6 +910,8 @@ pub struct Proc {
     pub dontcache: u32,
     /// io_restart の中か: 中なら、ディスクから読みたいところ (はじめのブロック, 数。まだなければ数が 0)
     io_want: Option<(u64, u64)>,
+    /// 大きなロックなしの道 (syscall::fast) が、キャッシュになくてやめたブロック [b, b + n) (fast_want)
+    fast_want: Option<(u64, u64)>,
     /// 起こされた時刻 (ns、走りだしたら 0)。起こされてから走るまで (/proc/bkl の「起こされてから走るまで」)
     woken_ns: u64,
     /// sched_yield で順番をゆずった (次の pick で後ろに回す。選ばれたら戻す)
@@ -1094,6 +1111,7 @@ impl Proc {
         flush_sleep: 0,
         noio: 0,
         io_want: None,
+        fast_want: None,
         dontcache: 0,
         woken_ns: 0,
         yielded: false,
@@ -4338,6 +4356,31 @@ pub fn io_want(b: u64, n: u64) -> bool {
         }
         None => false,
     }
+}
+
+/// 大きなロックなしの道が、ブロック [b, b + n) がキャッシュになくてやめる (ふつうの道へ行く前に、入口が読む: fast_fetch)
+// [lockless]
+pub fn fast_want(b: u64, n: u64) {
+    if let Some(i) = cur() {
+        procs()[i].fast_want = Some((b, n));
+    }
+}
+
+/// 大きなロックの中で: 速い道がほしがったブロックがあれば、眠って読む。読めたら true (速い道をやりなおせる)。
+/// シグナルでは起きない (io_sleepable の読み)
+pub fn fast_fetch(want: (u64, u64)) -> bool {
+    let fetch = IO_FETCH.load(core::sync::atomic::Ordering::Acquire);
+    if fetch == 0 {
+        return false;
+    }
+    // SAFETY: set_io_fetch が fn(u64, u64) -> bool だけを置く
+    let fetch: fn(u64, u64) -> bool = unsafe { core::mem::transmute::<usize, fn(u64, u64) -> bool>(fetch) };
+    fetch(want.0, want.1)
+}
+
+/// fast_want を取りだす
+pub fn fast_want_take() -> Option<(u64, u64)> {
+    current().fast_want.take()
 }
 
 /// いまのプロセスは noio の中か: ディスクを読まない (キャッシュになければ EAGAIN。preadv2 の RWF_NOWAIT)
