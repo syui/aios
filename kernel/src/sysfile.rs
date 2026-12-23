@@ -668,7 +668,7 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
         _ => None,
     };
     if let Some(i) = ino {
-        vfs::drop_privs(&i)?;
+        vfs::drop_privs_first(&i)?;
     }
     // 分けずに 1 回で受けとるもの (AppArmor の .load。Inode::whole_write) は、16 MiB まで長さぶんをみな
     let (mut chunk, shrink) = match &f.borrow().kind {
@@ -839,7 +839,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     if let Some(i) = &ino
         && len > 0
     {
-        vfs::drop_privs(i)?;
+        vfs::drop_privs_first(i)?;
     }
     // ふつうのファイルは 16 MiB までは 1 回で (write_flags と同じ: 1 回の pwrite がまとまって書かれる)
     let mut chunk = if ino.is_some() { len.clamp(1, WHOLE_MAX) } else { CHUNK };
@@ -2758,7 +2758,8 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
     if mode & KEEP_SIZE == 0 {
         vfs::fsize_grow(&ino, end as u64)?;
     }
-    ino.ready(vfs::Soon::Write(Some(off as usize), len as usize));
+    let (from, n) = (off as usize, len as usize);
+    ino.ready(if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 { vfs::Soon::Punch(from, n) } else { vfs::Soon::Write(Some(from), n) });
     ino.fallocate(mode, off as u64, len as u64, &|| vfs::drop_privs(&ino))?;
     Ok(0)
 }
@@ -4931,6 +4932,13 @@ impl Xt {
         r
     }
 
+    /// 引くか変える (change) 前に、ブロックを読んでおく
+    fn ready(&self, change: bool) {
+        if let Xt::Ino(i) = self {
+            i.ready(vfs::Soon::Xattr(change));
+        }
+    }
+
     fn getxattr(&self, name: &str) -> Result<Vec<u8>, i64> {
         match self {
             Xt::Ino(i) => i.getxattr(name),
@@ -5047,6 +5055,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
         proc::current().pt().copy_in(&mut v, value).ok_or(-EFAULT)?;
     }
     let (ino, full) = xattr_target(fd, dirfd, pathp, at_flags, true)?;
+    ino.ready(true);
     if let Some(k) = vfs::acl::kind(&name) {
         return set_acl(fd, full.as_deref(), &ino, k, (size != 0).then_some(&v[..]));
     }
@@ -5112,6 +5121,7 @@ fn set_acl(fd: Option<u64>, full: Option<&str>, ino: &Xt, kind: usize, v: Option
 pub fn getxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep: usize, value: usize, size: usize) -> R {
     let name = xattr_name(namep)?;
     let (ino, _) = xattr_target(fd, dirfd, pathp, at_flags, false)?;
+    ino.ready(false);
     // ACL は見せる形にしなおす (Linux の do_get_acl と vfs_get_acl: xattr_permission は見ない。持たない・シンボリック
     // リンクは EOPNOTSUPP、なければ ENODATA)
     if let Some(k) = vfs::acl::kind(&name) {
@@ -5159,6 +5169,7 @@ pub fn getxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
 /// listxattr、llistxattr、flistxattr、listxattrat: 名前を 0 で区切って。trusted.* は CAP_SYS_ADMIN のときだけ
 pub fn listxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, list: usize, size: usize) -> R {
     let (ino, _) = xattr_target(fd, dirfd, pathp, at_flags, false)?;
+    ino.ready(false);
     if let Some(r) = ino.listxattr_sized(size.min(XATTR_LIST_MAX)) {
         let (n, v) = r?;
         if size == 0 {
@@ -5191,6 +5202,7 @@ pub fn listxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, list:
 pub fn removexattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep: usize) -> R {
     let name = xattr_name(namep)?;
     let (ino, full) = xattr_target(fd, dirfd, pathp, at_flags, true)?;
+    ino.ready(true);
     if let Some(k) = vfs::acl::kind(&name) {
         return set_acl(fd, full.as_deref(), &ino, k, None);
     }

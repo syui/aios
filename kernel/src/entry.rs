@@ -206,6 +206,7 @@ fn fault_wait(addr: usize) {
         match proc::io_sleepable(|| ino.page_frame(foff, false)) {
             Ok(Some(p)) => return crate::kalloc::put(p),
             Err(e) if e == -crate::vfs::ERETRY => {}
+            Err(e) if e == -crate::vfs::ENODEV => return ino.ready(crate::vfs::Soon::Read(foff, crate::memlayout::PGSIZE)),
             _ => return,
         }
     }

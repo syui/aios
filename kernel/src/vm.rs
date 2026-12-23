@@ -124,6 +124,13 @@ impl WriteJob {
         Some(WriteJob { key: *key, page: c.page, ino: c.ino.clone(), own: c.own })
     }
 
+    /// 書く前に、書くのに要るブロックを眠って読む (page_written のものは、書いたときにもう取ってある)
+    fn ready(&self) {
+        if self.own {
+            self.ino.ready(crate::vfs::Soon::Write(Some(self.key.2 * PGSIZE), PGSIZE));
+        }
+    }
+
     fn run(&self) -> Result<(), i64> {
         let size = self.ino.meta().size as usize;
         let off = self.key.2 * PGSIZE;
@@ -192,6 +199,13 @@ fn run_batch(b: &[WriteJob]) -> Result<(), i64> {
     r
 }
 
+/// take_dirty の前に: 書くのに要るブロックを眠って読む (WriteJob::ready)。書いた印は、まだそのまま: 印をもどしてから眠ると、
+/// そのあいだのほかの人の fsync が、まだ書いていないページを、もう書いたと思って帰る
+fn ready_dirty(id: (usize, u64), first: usize, last: usize) {
+    let jobs: Vec<WriteJob> = shared_file().range((id.0, id.1, first)..=(id.0, id.1, last)).filter(|(_, c)| c.dirty && c.own).filter_map(|(k, c)| WriteJob::of(k, c)).collect();
+    jobs.iter().for_each(|j| j.ready());
+}
+
 /// ファイル id のページ [first, last] のうち書いたものを、書いていないことにして (どの写しも書きこみ禁止にもどす: 次に
 /// 書けばまたフォルトで印がつく。Linux の clear_page_dirty_for_io と page_mkclean)、書くものを返す
 fn take_dirty(id: (usize, u64), first: usize, last: usize) -> Vec<WriteJob> {
@@ -244,6 +258,7 @@ fn run_jobs(jobs: Vec<WriteJob>) -> Result<(), i64> {
 /// ファイル id の、写し (MAP_SHARED) で書いたページをみな書き出す (Linux の write_inode_now: FUSE の close の FLUSH と
 /// fsync の前)
 pub fn write_back_file(id: (usize, u64)) -> Result<(), i64> {
+    ready_dirty(id, 0, usize::MAX);
     run_jobs(take_dirty(id, 0, usize::MAX))
 }
 
@@ -301,6 +316,7 @@ pub struct Msync {
 pub fn msync_finish(m: Msync) -> Result<(), i64> {
     let mut serr = None;
     for (id, first, last) in m.ranges {
+        ready_dirty(id, first, last);
         if let Err(e) = run_jobs(take_dirty(id, first, last)) {
             serr.get_or_insert(e);
         }
@@ -1398,13 +1414,16 @@ pub fn shared_stats() -> (usize, usize) {
 /// だれかの fsync のたびにディスクへ書きなおしていた (ゲームの中の Chromium が写す 4 MB で、USB のスティックが
 /// いつも埋まり、ほかの fsync が何十秒も待った)。書き戻すところのないもの (tmpfs: mapped_writeback) と、書くのに
 /// 眠るもの (FUSE) はしない (ここは眠れないところからも呼ばれる。msync、fsync、close、munmap、sync(2)、syncfs、
-/// ときどきの書き出しで write_back_sleepy が書く)
-pub fn sync_shared() {
+/// ときどきの書き出しで write_back_sleepy が書く)。sleep なら、書くのに要るブロックを先に眠って読む (ready_dirty)
+pub fn sync_shared(sleep: bool) {
     let mut ids = alloc::collections::BTreeSet::new();
     for (k, c) in shared_file().iter() {
         if c.dirty && !c.hole && !(c.own && c.ino.sleeps()) && c.ino.mapped_writeback() {
             ids.insert((k.0, k.1));
         }
+    }
+    if sleep {
+        ids.iter().for_each(|&id| ready_dirty(id, 0, usize::MAX));
     }
     let mut jobs = Vec::new();
     for id in ids {
@@ -1417,6 +1436,7 @@ pub fn sync_shared() {
 fn release_shared(keys: &[FileKey]) {
     // 書いたものを先に (続いた読んだ写しはまとめて: run_jobs。印はそのまま: まだほかの写しが書けるように写しているかも)
     let jobs: Vec<WriteJob> = keys.iter().filter_map(|k| shared_file().get(k).filter(|c| c.dirty).and_then(|c| WriteJob::of(k, c))).collect();
+    jobs.iter().for_each(|j| j.ready());
     let _ = run_jobs(jobs);
     for k in keys {
         // 書くあいだに (FUSE は眠る) 表が変わったかもしれない
@@ -3573,7 +3593,9 @@ impl PageTable {
                 None
             }
             Ok(None) => None,
-            Err(e) => (e != -crate::vfs::ENODEV).then(|| (ino.clone(), foff)),
+            // ページで持たないもの (ブロックが 1 ページより小さい ext4)
+            Err(e) if e == -crate::vfs::ENODEV && shared_file().contains_key(&file_key(ino, foff)) => None,
+            Err(_) => Some((ino.clone(), foff)),
         }
     }
 

@@ -666,12 +666,18 @@ pub enum Soon<'a> {
     Replace(&'a str),
     /// 一覧を読む
     List,
+    /// いまの位置から len バイト読む (ページで持たないもの: 写したところのフォルト)
+    Read(usize, usize),
     /// inode を書く (chmod、chown、時刻)
     Attr,
     /// いまの位置 (None なら終わり) から len バイト書く
     Write(Option<usize>, usize),
     /// len バイトに切りつめるか、伸ばす
     Truncate(usize),
+    /// いまの位置から len バイトに穴をあけるか、0 にする
+    Punch(usize, usize),
+    /// 拡張属性を引く (true なら変える)
+    Xattr(bool),
 }
 
 /// カーネルの中だけの戻り値: ディスクを眠って待つあいだにファイルシステムが書きかえられたので、読みを
@@ -756,13 +762,27 @@ pub fn fsize_grow(ino: &InodeRef, size: u64) -> Result<(), i64> {
 /// root (CAP_FSETID) はそのまま。setuid はいつも、setgid はグループが実行できるか、書く人がそのグループでないとき
 /// (グループの x のない setgid は、昔の強制ロックのしるし)
 pub fn drop_privs(ino: &InodeRef) -> Result<(), i64> {
+    drop_privs_once(ino, false)
+}
+
+/// drop_privs を、何も借りていないところから: 読むものは先に、眠って読む (Soon::Xattr)
+pub fn drop_privs_first(ino: &InodeRef) -> Result<(), i64> {
+    drop_privs_once(ino, true)
+}
+
+fn drop_privs_once(ino: &InodeRef, sleep: bool) -> Result<(), i64> {
     use crate::cred::{S_ISGID, S_ISUID};
     let m = ino.meta();
     if m.mode & S_IFMT != S_IFREG {
         return Ok(());
     }
     // ファイルの capability は、だれが書いても消える (Linux の file_remove_privs の security_inode_need_killpriv)
-    kill_fcaps(ino)?;
+    if ino.may_have_xattrs() {
+        if sleep {
+            ino.ready(Soon::Xattr(false));
+        }
+        kill_fcaps(ino)?;
+    }
     if m.mode & (S_ISUID | S_ISGID) == 0 {
         return Ok(());
     }
@@ -2247,7 +2267,7 @@ pub fn mounts_text_of(ns: Option<Rc<MountNs>>) -> String {
 /// マウントしているすべてのファイルシステムを書き出す (sync)
 pub fn sync_all() {
     // MAP_SHARED で書いたページを先にファイルへ
-    crate::vm::sync_shared();
+    crate::vm::sync_shared(false);
     let _ = sync_roots();
 }
 
@@ -2311,25 +2331,22 @@ fn sync_roots() -> SyncErrors {
 /// いちばん外から。ほかのプロセスはそのあいだも動く。前は書き終わるまで大きなロックを持って回っていた)。
 /// しくじったファイルシステムを返す (fsync などは、そのファイルのものならエラーに: sync_error)
 pub fn sync_all_wait() -> SyncErrors {
-    // MAP_SHARED のページは、表を借りながらファイルに書くので、眠らないところで
-    crate::vm::sync_shared();
-    if crate::proc::try_current().is_some() && crate::smp::holding() {
-        crate::proc::flush_sleepable(sync_roots)
-    } else {
-        sync_roots()
-    }
+    let sleep = crate::proc::try_current().is_some() && crate::smp::holding();
+    crate::vm::sync_shared(sleep);
+    if sleep { crate::proc::flush_sleepable(sync_roots) } else { sync_roots() }
 }
 
 /// ino のファイルシステムだけを書いて待つ (ino.sync_alone() のとき。待ちかたは sync_all_wait と同じ): tmpfs や速いディスクの
 /// ファイルの fsync が、遅いディスクの書き残しを待たないように。file が Some(datasync) なら、そのファイルの fsync か fdatasync
 /// (ほかのファイルの中身は待たない)
 pub fn sync_one_wait(ino: &InodeRef, file: Option<bool>) -> Result<(), i64> {
-    crate::vm::sync_shared();
+    let sleep = crate::proc::try_current().is_some() && crate::smp::holding();
+    crate::vm::sync_shared(sleep);
     let sync = || match file {
         Some(data) => ino.sync_this(data),
         None => ino.sync(),
     };
-    if crate::proc::try_current().is_some() && crate::smp::holding() { crate::proc::flush_sleepable(sync) } else { sync() }
+    if sleep { crate::proc::flush_sleepable(sync) } else { sync() }
 }
 
 /// ino のファイルシステムの書き出しがしくじっていれば、その errno (sync_all_wait の答えから)。

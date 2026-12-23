@@ -175,6 +175,17 @@ impl ExtFs {
         Ok(())
     }
 
+    /// ファイル ino の木の葉をみな (extent のふつうのファイルでなければ、何もしない)
+    pub(super) fn leaves_of(&self, ino: u32, f: &mut dyn FnMut(&[u8])) -> Result<(), i64> {
+        let r = self.read_inode(ino)?;
+        if r.mode() & S_IFMT != S_IFREG || r.flags() & (EXTENTS_FL | INLINE_DATA_FL) != EXTENTS_FL { Ok(()) } else { self.each_leaf(&r.0[40..100], 0, f) }
+    }
+
+    /// late_pick と late_fix が木を見るファイル
+    pub(super) fn late_inodes(&self) -> Vec<u32> {
+        self.late.replaced.borrow().iter().chain(self.late.shown.borrow().keys()).copied().collect()
+    }
+
     /// ファイル ino の中身のブロックを p に。わからなければ (extent でない) false
     fn file_blocks(&self, ino: u32, p: &mut Ranges) -> bool {
         let Ok(r) = self.read_inode(ino) else { return true };
@@ -481,6 +492,13 @@ impl ExtFs {
     pub(super) fn write_ahead(&self, who: Option<u32>) -> Result<(), i64> {
         if self.late.on.get() == 0 {
             return Ok(());
+        }
+        // そのファイルの木は、先に眠って読む (下でたどるときは眠れない)
+        if let Some(ino) = who {
+            let mut left = FLUSH_READS;
+            while left > 0 && self.read_first(&|| self.leaves_of(ino, &mut |_| ())) == Ok(true) {
+                left -= 1;
+            }
         }
         // 切りつめで放したブロックの片づけが先 (放したものの中身は書かない)
         self.drain_forgets();

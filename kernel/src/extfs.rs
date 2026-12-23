@@ -342,6 +342,8 @@ const SMALL: u32 = 16;
 const SMALL_RUN: u32 = 500;
 /// ファイルを読むとき、まとめて読むブロックの数 (128 KiB)
 const READ_AHEAD: usize = 32;
+/// 書き出しが、先に読むものを読みなおす回数 (ready_flush)
+const FLUSH_READS: usize = 64;
 /// ready が、消す・切りつめるファイルのつづいたところを見る数
 const READY_RUNS: usize = 1024;
 /// noio (RWF_NOWAIT) と io_restart でキャッシュになかったときの答え
@@ -3412,16 +3414,62 @@ impl ExtFs {
         Ok(())
     }
 
+    /// 拡張属性のブロックと、そのビットマップを (ready から)
+    fn ready_xattr(&self, r: &Raw) -> Result<(), i64> {
+        let b = Self::xa_block_of(r);
+        if self.valid(b, 1) {
+            self.with_block(b, |_| ())?;
+            self.with_block(self.block_bitmap(((b - self.first_data_block) / self.bpg as u64) as u32), |_| ())?;
+        }
+        Ok(())
+    }
+
+    /// f の読むものを、キャッシュになければ、眠って読む (読めないディスクなら Err)。答えは、眠ったか: 眠ったなら、読んだものが
+    /// また捨てられているかもしれない (呼ぶ側が、FLUSH_READS 回までくり返す)
+    fn read_first(&self, f: &dyn Fn() -> Result<(), i64>) -> Result<bool, i64> {
+        if crate::proc::noio(f) != Err(-NOIO_EAGAIN) {
+            return Ok(false);
+        }
+        match crate::proc::io_sleepable(f) {
+            Err(e) if e != -crate::vfs::ERETRY => Err(e),
+            _ => Ok(true),
+        }
+    }
+
+    /// 書き出しが写しをとるまでに読むもの (とちゅうでは眠れない): スーパーブロックの入ったブロックと、late_pick と late_fix の
+    /// 見るファイルの inode と extent の葉。ほかは、書きかえたものか、まるごと書くもの
+    fn ready_flush(&self) -> Result<(), i64> {
+        let (b, off) = self.sb_block();
+        if off != 0 {
+            self.with_block(b, |_| ())?;
+        }
+        self.late_inodes().into_iter().try_for_each(|ino| self.leaves_of(ino, &mut |_| ()))
+    }
+
     /// Inode::ready: inode ino にこれから what をするのに読むものを、みな 1 度さわる (proc::io_restart の中で: キャッシュに
     /// なければほどけて、読んでから頭から)。何も書きかえない。しくじってもよい (するものが、自分でたしかめる)
     fn ready(&self, ino: u32, what: Soon) -> Result<(), i64> {
         let mut r = self.read_inode(ino)?;
+        // 書く前に、ファイルの capability があるかも見る (vfs::kill_fcaps)
+        if matches!(what, Soon::Attr | Soon::Write(..) | Soon::Truncate(_) | Soon::Xattr(_)) {
+            self.ready_xattr(&r)?;
+        }
         match what {
             Soon::Attr => Ok(()),
-            Soon::List => {
+            Soon::Xattr(change) => {
+                if change && Self::xa_block_of(&r) == 0 { self.ready_bitmap(self.group_start(self.group_of(ino)), 1) } else { Ok(()) }
+            }
+            Soon::Punch(off, len) => {
+                self.ready(ino, Soon::Write(Some(off), len))?;
+                self.ready_free(ino, &mut r, (off / self.bsize) as u64)
+            }
+            Soon::List | Soon::Read(..) => {
                 let n = r.size().div_ceil(self.bsize as u64);
-                let mut fb = 0;
-                while fb < n {
+                let (mut fb, end) = match what {
+                    Soon::Read(off, len) => ((off / self.bsize) as u64, n.min((off + len).div_ceil(self.bsize) as u64)),
+                    _ => (0, n),
+                };
+                while fb < end {
                     let b = self.map(ino, &mut r, fb, false)?;
                     let mut k = 1;
                     if b != 0 && !self.cached(b) {
@@ -3454,12 +3502,7 @@ impl ExtFs {
                     if self.gd_flags(g) & BG_INODE_UNINIT == 0 {
                         self.with_block(self.inode_bitmap(g), |_| ())?;
                     }
-                    // 拡張属性のブロックと、そのビットマップ
-                    let x = Self::xa_block_of(&c);
-                    if self.valid(x, 1) {
-                        self.with_block(x, |_| ())?;
-                        self.with_block(self.block_bitmap(((x - self.first_data_block) / self.bpg as u64) as u32), |_| ())?;
-                    }
+                    self.ready_xattr(&c)?;
                     self.ready_free(child, &mut c, 0)?;
                 }
                 Ok(())
@@ -3494,6 +3537,9 @@ impl ExtFs {
                 }
                 let off = off.map_or(size, |o| o as u64);
                 let end = off + len as u64;
+                if off > size {
+                    self.map(ino, &mut r, size / bs, false)?;
+                }
                 // まるごとでなく書きかえるのは、はじめと終わりのブロック。あいだは、あるか (extent の木) だけ。新しくとるなら、終わりの
                 // ブロックは、はじめのブロックの後ろをさがす
                 let mut goal = None;
@@ -3512,10 +3558,15 @@ impl ExtFs {
                 Ok(())
             }
             Soon::Truncate(len) => {
-                if r.mode() & S_IFMT != S_IFREG || len as u64 >= r.size() {
+                if r.mode() & S_IFMT != S_IFREG {
                     return Ok(());
                 }
                 let bs = self.bsize;
+                if len as u64 >= r.size() {
+                    // 伸ばす: いまの終わりのブロックの場所 (zero_gap)
+                    let end = r.size() / bs as u64;
+                    return self.map(ino, &mut r, end, false).map(|_| ());
+                }
                 if len % bs != 0 {
                     let b = self.map(ino, &mut r, (len / bs) as u64, false)?;
                     if b != 0 {
@@ -3952,17 +4003,22 @@ impl ExtFs {
             self.cache.borrow_mut().skipped_flushes += 1;
             return Ok(false);
         }
-        loop {
-            if sleep && let Some(r) = self.flush_turn(data) {
+        // 読むものは先に眠って読む。そのあいだに、ほかの書き出しが始まるかもしれないので、番からやりなおす。前は、捨てられていると
+        // 回って読み、USB のディスクが答えないと、時間切れまで機械ぜんぶが止まった。やりなおすのは FLUSH_READS 回まで (読んでも
+        // 捨てられる、メモリのないとき)
+        let mut left = FLUSH_READS;
+        while sleep {
+            if let Some(r) = self.flush_turn(data) {
                 return r;
             }
-            // このあとは、写しをとるまで眠らないので、読むものは先に: スーパーブロックの入ったブロックだけ (ほかは、書きかえたものか、
-            // まるごと書くもの)。眠って読むあいだに、ほかの書き出しが始まるかもしれないので、番からやりなおす。前は捨てられて
-            // いると回って読み、USB のディスクが答えないと、時間切れまで機械ぜんぶが止まった
-            let (b, off) = self.sb_block();
-            if !sleep || off == 0 || self.cached(b) || crate::proc::io_sleepable(|| self.with_block(b, |_| ())).is_err_and(|e| e != -crate::vfs::ERETRY) {
+            if left == 0 {
                 break;
             }
+            left = match self.read_first(&|| self.ready_flush()) {
+                Ok(false) => break,
+                Ok(true) => left - 1,
+                Err(_) => 0,
+            };
         }
         // 切りつめで放したブロックのキャッシュの片づけが残っていれば先に (コミットのあと、放したブロックはまた取れる)
         self.drain_forgets();
@@ -3976,7 +4032,7 @@ impl ExtFs {
         self.last_flush.set(crate::timer::coarse_ticks());
         self.cache.borrow_mut().flushes += 1;
         // 写し (MAP_SHARED) で書いているページに、書き出す印をつけなおす (写しは書けるままなので、前に書き出したあとも書かれる)
-        crate::vm::sync_shared();
+        crate::vm::sync_shared(false);
         let (bb, ib) = {
             let mut a = self.adirty.borrow_mut();
             (core::mem::take(&mut a.bb), core::mem::take(&mut a.ib))
