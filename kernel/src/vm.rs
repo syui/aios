@@ -2264,7 +2264,7 @@ pub fn balance() {
     let got = reclaim_from(want, 0, false);
     // 空けられるものがなければ、書いていないものを書き出してもらう (Linux の kswapd の wakeup_flusher_threads)
     if got == 0 && crate::vfs::dirty_bytes().0 > 0 {
-        crate::vfs::kick_flusher();
+        crate::vfs::kick_flusher_clean();
     }
     *STUCK.get() = (if got == 0 { fails.saturating_add(1) } else { 0 }, now);
 }

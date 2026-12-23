@@ -129,6 +129,10 @@ test/fchroot.c は root で Linux と 8 行同じ。
   エラー)。sync(2) は何も返さない。たしかめは /proc/ai/ctl の fail io (doc/debug.md) と test/chosen.c。
   ほかの書き出しのとちゅうに来た fsync は、それが終わったあとに始まる 1 回でみなすむ (extfs の flush_seq と flush_done。
   Linux の jbd2 の group commit)。test/fsyncmany.c
+- 時刻だけの変わったところ (読んだ時刻、大きさの変わらない書きの更新の時刻) は急がない (extfs の Times): 書き出しのスレッドが 5 秒
+  ごと (Linux のコミットの間隔) に、1024 ブロックずつのコミットに分けて書く。ほかの書き出しと、ほかのファイルの fsync には入らない
+  (どれがのこっても、ディスクの上の時刻が古いだけ)。そのファイルの fsync には入り、sync はみな待つ。メモリが足りなければすぐ。
+  test/atimes.c
 - **中身を待たないコミット** (kernel/src/extlate.rs): data=ordered では、コミットに入る extent の指すブロックの中身を、先に
   書いておかないといけない (書かないと、落ちたあとに、前の持ち主の中身がファイルに見える)。Linux は、ブロックを取るのを書き
   出しのときまで遅らせて (delalloc)、ほかのファイルの書き残しがコミットに入らないようにする。aios は write のときに取るので、

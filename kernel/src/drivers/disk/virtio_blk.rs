@@ -1,14 +1,14 @@
-// virtio-blk。要求は 1 度に 1 つ (記述子 0 が頭、そのあとに中身のかたまり (ページなど) を 1 つ以上、最後が答え)。
-// キューは 256 (デバイスがそれより小さければ、入るだけ): 1 つの要求に 254 ページまで (デバイスの seg_max まで)、写さずに
-// そのまま渡せる (Linux の scatter-gather と同じ。前はキューが 8 で、ext4 の書き出しは 1 MiB のバッファに写してから
-// 書いた)。デバイスが seg_max を言わなければ、Linux と同じく 1 つずつ (写して書く)。
+// virtio-blk。要求は DEPTH まで並べて出す (blkq.rs の札)。1 つの要求は輪の記述子 1 つで、札ごとの 1 ページの表 (INDIRECT_DESC:
+// 頭、そのあとに中身のかたまり (ページなど) を 1 つ以上、最後が答え) をさす: 254 ページまで (デバイスの seg_max まで)、写さずに
+// そのまま渡せる (Linux の scatter-gather と同じ)。INDIRECT_DESC のないデバイスでは、輪にじかに並べて 1 度に 1 つ。
+// デバイスが seg_max を言わなければ、Linux と同じく 1 つずつ (写して書く)。
 // 終わるのを待つのは 2 通り:
 //   ふつう: 大きなロックを持ったまま、終わるまで回る (ポーリング)
 //   read_wait / write_wait (眠ってよいと分かっているところ、ext4 の読むだけの道と眠って書く書き出し): 眠って、
 //     割り込みで起こしてもらう。
 //     眠っているあいだ、大きなロックはほかの CPU が使える (キャッシュにないファイルを読むあいだ、
 //     ほかのシステムコールが止まっていた)
-// 眠っている人の要求が終わる前に、回る人 (眠れないところ) が来たら、その人が終わりを見とどけて起こす。
+// 眠っている人の要求が終わっていれば、回る人 (眠れないところ) も見とどけて起こす。
 // 割り込みが来なくても止まらないように、タイマ (cpu0) でも終わりを見る。
 // 書きこみのキャッシュ (Linux と同じく FLUSH と CONFIG_WCE を話しあう): 話しあわないと QEMU は書くたびにキャッシュを
 // ディスクへ書き出す (書きぬけ)。話しあえば書いたものはキャッシュにためて、flush (T_FLUSH) で書き出す: ジャーナルの順
@@ -16,10 +16,12 @@
 // ディスクの形 (Limits: Linux の virtblk_read_limits と同じく GEOMETRY、BLK_SIZE、TOPOLOGY、DISCARD、WRITE_ZEROES を
 // 話しあって設定から読む) は ioctl (block.rs) と /sys の queue/ に。DISCARD と WRITE_ZEROES は 1 つの範囲の要求で
 // (discard: BLKDISCARD、BLKZEROOUT と ext4 の FITRIM)
+use alloc::vec::Vec;
+use crate::blkq::{self, BlkQ, Span};
 use crate::block::{Limits, Unflushed};
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
-use crate::virtio::{self, Mmio, Queue, DESC_NEXT, DESC_WRITE};
+use crate::virtio::{self, Desc, Mmio, Queue, DESC_INDIRECT, DESC_NEXT, DESC_WRITE};
 
 const DEVICE_BLOCK: u32 = 2;
 const T_IN: u32 = 0;
@@ -68,7 +70,7 @@ struct Range {
 /// 設定から形を読む (Linux の virtblk_read_limits と virtblk_getgeo。話しあわなかったものと 0 は Linux の
 /// blk_validate_limits の既定)。feats は話しあった機能、segs は 1 つの要求のかたまりの数、max は装置の言うキューの上限。
 /// depth は Linux の virtblk_probe の queue_depth: Linux は輪を上限の大きさで作り、INDIRECT_DESC があれば記述子の数のまま、
-/// なければ半分。aios の輪は 1 ページ (256) までで要求もいちどに 1 つだが、/sys の nr_requests などは Linux と同じ数に
+/// なければ半分。aios の輪は 1 ページ (256) までで要求も DEPTH までだが、/sys の nr_requests などは Linux と同じ数に
 fn read_limits(mmio: &Mmio, feats: u64, segs: usize, max: usize) -> Limits {
     let depth = if feats & F_INDIRECT_DESC != 0 { max } else { max / 2 };
     let has = |f: u64| feats & f != 0;
@@ -127,16 +129,13 @@ struct Disk {
     writeback: bool,
     lim: Limits,
     unflushed: Unflushed,
-    /// 出したまま終わっていない要求があるか
-    busy: bool,
-    /// その要求の「終わった」印 (出した人のスタックの上。終わったら true にして起こす)
-    done: *mut bool,
+    /// 出ている要求と、札ごとの記述子の表 (1 ページ。INDIRECT_DESC がなければ空で、札は 1 つ)
+    bq: BlkQ<()>,
+    tables: Vec<*mut Desc>,
 }
 
-/// 眠って待つ人を起こす印 (要求が終わった、または空いた)
-fn chan() -> usize {
-    &DISK as *const _ as usize
-}
+/// 並べて出す要求の数の上限 (輪の大きさまで)
+const DEPTH: usize = 64;
 
 static DISK: Bkl<Option<Disk>> = Bkl::new(None);
 
@@ -154,13 +153,23 @@ pub fn init() -> bool {
     let (flush, wce) = (feats & F_FLUSH != 0, feats & F_CONFIG_WCE != 0);
     let writeback = if wce { mmio.config8(CFG_WCE) != 0 } else { flush };
     let lim = read_limits(&mmio, feats, segs, max);
-    println!("virtio-blk: {} MiB, {} segments a request", capacity * SECTOR as u64 / (1024 * 1024), segs);
+    // 札ごとの表。ページが足りなければ、とれたぶんだけ並べる
+    let mut tables = Vec::new();
+    if feats & F_INDIRECT_DESC != 0 {
+        while tables.len() < DEPTH.min(size)
+            && let Some(p) = crate::kalloc::alloc()
+        {
+            tables.push(p as *mut Desc);
+        }
+    }
+    let depth = tables.len().max(1);
+    println!("virtio-blk: {} MiB, {} segments a request, {} requests at once", capacity * SECTOR as u64 / (1024 * 1024), segs, depth);
     crate::irqact::request(mmio.irq, |id| {
         intr(id);
     });
     // ディスクの要求が終わっているのに割り込みが来ていなければ (眠って待つ人を起こす): tick ごとに見とどける
     crate::timer::every(1, poll);
-    *DISK.get() = Some(Disk { mmio, q, capacity, segs, flush, wce, writeback, lim, unflushed: Unflushed::new(), busy: false, done: core::ptr::null_mut() });
+    *DISK.get() = Some(Disk { mmio, q, capacity, segs, flush, wce, writeback, lim, unflushed: Unflushed::new(), bq: BlkQ::new(depth), tables });
     true
 }
 
@@ -180,18 +189,15 @@ fn disk() -> &'static mut Disk {
 }
 
 
-/// 出ている要求が終わっていれば、印をつけて起こす (大きなロックを持って)。終わったものがあれば true
+/// 終わっている要求の、出した人を起こす (大きなロックを持って)。終わったものがあれば true
 fn complete(d: &mut Disk) -> bool {
-    if !d.busy || d.q.pop_used().is_none() {
-        return false;
+    let mut got = false;
+    // うまくいったかは、要求の答えのバイト (出した人が見る)
+    while let Some((tag, _)) = d.q.pop_used() {
+        d.bq.finish(tag as usize, ());
+        got = true;
     }
-    d.busy = false;
-    if !d.done.is_null() {
-        unsafe { *d.done = true };
-        d.done = core::ptr::null_mut();
-    }
-    crate::proc::wakeup(chan());
-    true
+    got
 }
 
 /// 割り込みの番号がこれなら受けて true
@@ -244,7 +250,7 @@ pub fn flush(sleep: bool) -> Result<bool, i64> {
     if !DISK.get().as_ref().is_some_and(|d| d.flush && d.writeback) {
         return Ok(false);
     }
-    crate::block::flush_cache(|| Ok(&mut disk().unflushed), sleep, || submit(T_FLUSH, 0, &[], sleep))
+    crate::block::flush_cache(|| Ok(&mut disk().unflushed), sleep, || submit(T_FLUSH, 0, &[], Span::NONE, sleep))
 }
 
 /// ディスクの形 (init で設定から読んだもの)。None はディスクがない
@@ -273,7 +279,8 @@ pub fn discard(sector: u64, count: u64, zero: bool, sleep: bool) -> Result<u64, 
             n -= (s + n) % gran;
         }
         let mut r = Range { sector: s, num: n as u32, flags: 0 };
-        submit(if zero { T_WRITE_ZEROES } else { T_DISCARD }, 0, &[(&mut r as *mut Range as *mut u8, size_of::<Range>())], sleep)?;
+        let range = [(&mut r as *mut Range as *mut u8, size_of::<Range>())];
+        submit(if zero { T_WRITE_ZEROES } else { T_DISCARD }, 0, &range, Span::new(s, n, true), sleep)?;
         s += n;
         reqs += 1;
     }
@@ -299,52 +306,43 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
     if segs.is_empty() || segs.len() > d.segs || len % SECTOR != 0 || sector + (len / SECTOR) as u64 > d.capacity {
         return Err(-EIO);
     }
-    submit(if write { T_OUT } else { T_IN }, sector, segs, sleep)
+    submit(if write { T_OUT } else { T_IN }, sector, segs, Span::new(sector, (len / SECTOR) as u64, write), sleep)
 }
 
-/// typ の要求を 1 つ出して終わるまで待つ (頭、segs の中身、答え)。flush は中身なし、捨てると 0 にするは範囲が中身
-fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], sleep: bool) -> Result<(), i64> {
+/// typ の要求を 1 つ出して終わるまで待つ (頭、segs の中身、答え)。flush は中身なし、捨てると 0 にするは範囲が中身。span は、
+/// その要求が触るディスクのセクタ
+fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], span: Span, sleep: bool) -> Result<(), i64> {
     const EIO: i64 = 5;
-    let d = disk();
     // 中身をデバイスが読む要求 (書く、捨てる、0 にする)
     let write = matches!(typ, T_OUT | T_DISCARD | T_WRITE_ZEROES);
     let t0 = crate::timer::uptime_ns();
-    // ほかの人の要求が出ている: 眠れるなら空くまで眠る。眠れなければ、その終わりを見とどける (回って)。
-    // 眠るのはシグナルで起きない眠り (sleep_nointr): シグナルで戻ると、大きなロックを持ったまま回り、終わりを受ける
-    // 割り込みもタイマもロックを待って止まる
-    while d.busy {
-        if sleep {
-            crate::proc::sleep_nointr(chan());
-        } else if !complete(d) {
-            core::hint::spin_loop();
-        }
-    }
+    let reap = || complete(disk());
+    let mut done: Option<()> = None;
+    let done = &raw mut done;
+    let tag = blkq::enter(|| &mut disk().bq, span, done, sleep, reap);
     let hdr = ReqHeader { typ, reserved: 0, sector };
     let mut status: u8 = 0xff;
-    let mut done = false;
-    *d.q.desc(0) = virtio::Desc { addr: v2p(&hdr as *const _ as usize) as u64, len: size_of::<ReqHeader>() as u32, flags: DESC_NEXT, next: 1 };
+    let d = disk();
+    let indirect = d.tables.get(tag).copied();
+    let mut put = |i: usize, v: Desc| match indirect {
+        // SAFETY: 札の表は 1 ページ (256 こ) で、segs は 254 まで。前の要求は終わっていて、デバイスはもう見ない
+        Some(t) => unsafe { t.add(i).write_volatile(v) },
+        None => *d.q.desc(i) = v,
+    };
+    put(0, Desc { addr: v2p(&hdr as *const _ as usize) as u64, len: size_of::<ReqHeader>() as u32, flags: DESC_NEXT, next: 1 });
     for (i, &(buf, n)) in segs.iter().enumerate() {
-        *d.q.desc(1 + i) = virtio::Desc {
-            addr: v2p(buf as usize) as u64,
-            len: n as u32,
-            flags: DESC_NEXT | if write { 0 } else { DESC_WRITE },
-            next: (2 + i) as u16,
-        };
+        put(1 + i, Desc { addr: v2p(buf as usize) as u64, len: n as u32, flags: DESC_NEXT | if write { 0 } else { DESC_WRITE }, next: (2 + i) as u16 });
     }
     let k = 1 + segs.len();
-    *d.q.desc(k) = virtio::Desc { addr: v2p(&mut status as *mut u8 as usize) as u64, len: 1, flags: DESC_WRITE, next: 0 };
-    d.busy = true;
-    d.done = &mut done;
-    d.q.push(0);
-    d.q.notify(&d.mmio);
-    // 終わるまで待つ (done は complete がつける: 割り込み、タイマ、回っているほかの人、自分)
-    while !unsafe { core::ptr::read_volatile(&done) } {
-        if sleep {
-            crate::proc::sleep_nointr(chan());
-        } else if !complete(d) {
-            core::hint::spin_loop();
-        }
+    put(k, Desc { addr: v2p(&raw mut status as usize) as u64, len: 1, flags: DESC_WRITE, next: 0 });
+    if let Some(t) = indirect {
+        *d.q.desc(tag) = Desc { addr: v2p(t as usize) as u64, len: ((k + 1) * size_of::<Desc>()) as u32, flags: DESC_INDIRECT, next: 0 };
     }
+    d.q.push(tag as u16);
+    d.q.notify(&d.mmio);
+    // 終わるまで待つ (印は complete がつける: 割り込み、タイマ、回っているほかの人、自分)
+    blkq::wait(done, sleep, reap);
+    let d = disk();
     if write {
         d.unflushed.wrote();
     }
@@ -355,7 +353,7 @@ fn submit(typ: u32, sector: u64, segs: &[(*mut u8, usize)], sleep: bool) -> Resu
     if !sleep {
         d.mmio.ack();
     }
-    if unsafe { core::ptr::read_volatile(&status) } != 0 {
+    if unsafe { (&raw const status).read_volatile() } != 0 {
         return Err(-EIO);
     }
     Ok(())

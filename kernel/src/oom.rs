@@ -76,7 +76,7 @@ static DRY: AtomicU64 = AtomicU64::new(0);
 /// should_reclaim_retry の、書いているものが多ければ待つところ)
 pub fn wait_writeback() -> bool {
     let (dirty, writing) = crate::vfs::dirty_bytes();
-    if dirty + writing < 32 * crate::memlayout::PGSIZE as u64 || crate::proc::current().killed || !crate::vfs::kick_flusher() {
+    if dirty + writing < 32 * crate::memlayout::PGSIZE as u64 || crate::proc::current().killed || !crate::vfs::kick_flusher_clean() {
         return false;
     }
     crate::proc::sleep_killable_until(crate::vfs::flush_done_chan(), crate::timer::ticks() + crate::timer::HZ / 10).is_ok()

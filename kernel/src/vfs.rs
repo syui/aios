@@ -2473,6 +2473,21 @@ pub fn kick_flusher() -> bool {
     true
 }
 
+/// メモリが足りない: 急がないもの (ext4 の、時刻だけの変わったところ) も、次の回でみな書き出してもらう
+static CLEAN_WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// kick_flusher の、メモリが足りないときの (書いていないものは捨てられない)
+pub fn kick_flusher_clean() -> bool {
+    CLEAN_WANTED.store(true, core::sync::atomic::Ordering::Relaxed);
+    kick_flusher()
+}
+
+/// いまの回は、急がないものもみな書くか (書き出しのスレッドが見る)
+pub fn clean_wanted() -> bool {
+    *CLEAN_NOW.get()
+}
+static CLEAN_NOW: Bkl<bool> = Bkl::new(false);
+
 /// 書き出しのスレッド (Linux の jbd2 の kjournald2 と、writeback の flush にあたる)。ext4 の maybe_flush (たまった、
 /// 5 秒たった) と idle_sync (暇なとき 1 秒ごと) に頼まれるか、5 秒たつと (Linux のコミットの間隔: 大きなロックなしの
 /// pwrite や MAP_SHARED で書いたものも、暇がなくても 5 秒のうちに) sync_all_wait で書き出す: ディスクを待つあいだは
@@ -2484,6 +2499,7 @@ extern "C" fn flusher() -> ! {
     loop {
         *FLUSH_WANTED.get() = false;
         FLUSH_WANTED_FAST.store(false, core::sync::atomic::Ordering::SeqCst);
+        *CLEAN_NOW.get() = CLEAN_WANTED.swap(false, Relaxed);
         FLUSH_PASSES.get().0 += 1;
         // 1 回ぶんの、大きなロックを持っていた時間を /proc/bkl の (kernel thread) に (trap.rs の例外 1 つと同じ数え方)
         let t0 = crate::smp::timed_now();

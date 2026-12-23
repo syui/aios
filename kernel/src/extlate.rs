@@ -530,7 +530,7 @@ impl ExtFs {
             // みなを書くのが長くかかるあいだも、5 秒ごとにコミットする (Linux の jbd2 の j_commit_interval)
             if r.is_ok() && who.is_none() && !todo.is_empty() && crate::timer::coarse_ticks() >= last + 5 * crate::timer::HZ {
                 self.late.writers.dec();
-                r = self.flush_inner(true, false).map(|_| ());
+                r = self.flush_inner(true, false, &Times { max: 0, ..Times::all() }).map(|_| ());
                 self.late.writers.inc();
                 last = crate::timer::coarse_ticks();
             }
@@ -623,14 +623,16 @@ impl ExtFs {
     }
 
     /// ほかの書き出しが終わるのを待つ (眠って)。待つあいだに、ここまでに書いたものがみな入る書き出しが終わったら、その答え
-    pub(super) fn flush_turn(&self, data: bool) -> Option<Result<bool, i64>> {
+    /// (時刻だけのもの (Cache::times) は、入っていないことがある: only のブロックか、0 ならみな、のこっていないこと)
+    pub(super) fn flush_turn(&self, data: bool, only: u64) -> Option<Result<bool, i64>> {
         let next = self.flush_seq.get() + 1;
         let mut r = None;
         self.late.waiters.inc();
         while self.flushing.get() != 0 || self.late.turn.get() == 1 && self.late.writers.get() > 0 {
             crate::proc::sleep_nointr(self.flush_chan());
             let (seq, done) = self.flush_done.get();
-            if seq >= next && (data || self.cache.borrow().times.is_empty()) {
+            let clean = |t: &BTreeSet<u64>| if only == 0 { t.is_empty() } else { !t.contains(&only) };
+            if seq >= next && (data || clean(&self.cache.borrow().times)) {
                 r = Some(done);
                 break;
             }

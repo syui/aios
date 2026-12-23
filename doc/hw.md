@@ -206,7 +206,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (コントロールと割り込み。Linux はルートハブの割り込みも数える)
 - NVMe (kernel/src/drivers/disk/nvme.rs、Linux の drivers/nvme/host/pci.c): class 01:08:02 の装置 (いまの UEFI の機械のディスク)。
   はじめの装置の、はじめの使える namespace を /dev/nvme0n1 (259:0。区画は nvme0n1pN で 259:N、Linux の blkext と同じ) に。
-  I/O のキューは 1 つで、要求は 1 度に 1 つ。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
+  I/O のキューは 1 つで、要求は 63 まで並べて出す (kernel/src/blkq.rs)。中身はカーネルのページのまま PRP で渡す (写さない。MDTS ごとに分ける)。割り込みは
   MSI-X か INTx (線は分けあう)。探すのは virtio-blk のあと、SD の前。/sys は上の virtio のバスのところ。書き込みの
   キャッシュ (VWC) があれば Flush のコマンドで書き出す (下の「書きこみのキャッシュ」)。まだ: いくつものキュー、FUA、
   /dev/nvme0
@@ -279,14 +279,16 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 - SATA のディスク (kernel/src/drivers/disk/ahci.rs、Linux の drivers/ata の ahci.c、libahci.c と libata): モジュール ahci
   (`sudo modprobe ahci`)。PCI の class 01:06:01 のコントローラをみな起こす: BIOS の書いた CAP と PI をとっておいてリセットし、
   ポートをみな止めて COMRESET をいっしょに出し、signature がディスクのものだけ IDENTIFY DEVICE で数える。Linux と同じく SCSI の
-  ディスクとして /dev/sdX に (番号は USB のストレージと分けあう。ホストは空のポートにもある)。コマンドはポートに 1 度に 1 つで、
-  READ と WRITE DMA EXT を 1 MiB まで (中身はページのまま PRDT に並べる。奇数の番地だけ写す)、FLUSH CACHE EXT、TRIM。しくじりは
+  ディスクとして /dev/sdX に (番号は USB のストレージと分けあう。ホストは空のポートにもある)。NCQ (READ と WRITE FPDMA
+  QUEUED) で、ディスクの言う深さ (32 まで) を並べて出す (kernel/src/blkq.rs)。NCQ のない・こわれている (Linux の __ata_dev_quirks)
+  ディスクと、起動の引数 `libata.force=noncq` では 1 度に 1 つで、READ と WRITE DMA EXT。どちらも 1 MiB まで (中身はページのまま PRDT に並べる。奇数の番地だけ写す)、FLUSH CACHE EXT、TRIM。しくじりは
   Linux の ata_eh_worth_retry と同じに、媒体のエラー (UNC) でなければ 3 回まで出しなおす: 装置が答えたエラーは ST を入れなおすだけ、
   時間切れ (/sys の device/timeout) とリンクのエラーは COMRESET から (同じモデル、通し番号、大きさでなければ、もう使わない)。電源を切る前に、キャッシュを
-  書き出して STANDBY IMMEDIATE。/sys (kernel/src/sysscsi.rs) は PCI の装置の下の ataN/hostN から下で、USB のストレージと同じ木に、
+  書き出して STANDBY IMMEDIATE。NCQ のとちゅうのしくじりは、出ていたものをみなやめ、READ LOG EXT の 10h (だめなら COMRESET) の
+  あと、NCQ なしで 1 つずつ出しなおす (どれが読めないかが、それでわかる)。10 分に 4 回で、NCQ はやめる。/sys (kernel/src/sysscsi.rs) は PCI の装置の下の ataN/hostN から下で、USB のストレージと同じ木に、
   ahci_host_caps、ahci_port_cmd、serial、wwid、vpd_pg80 など。起動のときに起こすのは、`aios.disks=all` か、起動の引数に
   `rd.modules_load=ahci` (systemd の引数と同じ名前) があるときだけ: SATA のディスクから起きるには
-  `rd.modules_load=ahci root=PARTUUID=...`。まだ: NCQ、光学ドライブ、ポートマルチプライヤ、抜き差し、リンクの省電力、512 バイトで
+  `rd.modules_load=ahci root=PARTUUID=...`。まだ: 光学ドライブ、ポートマルチプライヤ、抜き差し、リンクの省電力、512 バイトで
   ないセクタ、/sys の ata_port と ata_link と ata_device、em_*、link_power_management_*。たしかめは test/x86-ahci.py (起こすまで
   触らず、起こしても読むだけ、SATA の root、2 つのディスクにいっしょに、捨てる、MSI と INTx、読めないセクタ)。本物 (Intel の 6 シリーズの PCH と、NCQ のない SSD) では、
   SATA の root で起きて、Linux の書いた 16 GiB が同じに読め、4 GiB と 5000 個のファイルが再起動のあとも同じ

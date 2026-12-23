@@ -38,6 +38,7 @@ mod sem;
 mod console;
 mod tty;
 mod devpts;
+mod blkq;
 mod block;
 mod blkqueue;
 mod cred;

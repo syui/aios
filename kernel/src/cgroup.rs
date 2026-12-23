@@ -1932,7 +1932,7 @@ pub fn mem_oom(over: u16) -> bool {
     if fits() {
         return true;
     }
-    if mem_dirty() && crate::vfs::kick_flusher() {
+    if mem_dirty() && crate::vfs::kick_flusher_clean() {
         return false;
     }
     mem_event(over, memcg::E_OOM);

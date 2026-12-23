@@ -6,21 +6,26 @@
 //              をみないっしょに。つながったら (PxSSTS.DET = 3)、BSY と DRQ が落ちるのを待って ST を入れる
 //   数える     signature が ATA のディスクなら IDENTIFY DEVICE (大きさ、モデル、キャッシュ、TRIM) と SET FEATURES (転送の形:
 //              Linux の ata_dev_set_xfermode)。Linux と同じく SCSI のディスク sdX (8:N) として block.rs の add_disk へ
-//   読み書き   コマンドはポートに 1 度に 1 つ (スロット 0。NCQ は使わない)。READ / WRITE DMA EXT (LBA48 のないディスクは READ /
-//              WRITE DMA)。中身はカーネルのメモリのまま PRDT で渡す (つづいたページは 1 つに)。終わりは PxCI の印で見る。
+//   読み書き   NCQ (READ / WRITE FPDMA QUEUED) で、ディスクの言う深さ (32 まで) を並べて出す (blkq.rs の札がスロットとタグの番号)。
+//              NCQ のないディスクと、NCQ のこわれているもの (NO_NCQ: Linux の __ata_dev_quirks) は、READ / WRITE DMA EXT (LBA48 も
+//              なければ READ / WRITE DMA) で 1 度に 1 つ。ほかのコマンド (flush など) は NCQ と混ぜられないので、いつもひとりで。
+//              起動の引数 libata.force=noncq で使わない。中身はカーネルのメモリのまま PRDT で渡す (つづいたページは 1 つに)。終わりは PxSACT と PxCI の印で見る。
 //              待つのは nvme.rs と同じ 2 通り (回るか、眠って割り込みかタイマに起こしてもらう)
 //   キャッシュ 書きこみのキャッシュ (IDENTIFY の 85 の bit 5) があれば、flush で FLUSH CACHE (EXT)
 //   捨てる     DATA SET MANAGEMENT の TRIM (512 バイトに 64 この範囲: Linux の ATA_MAX_TRIM_RNUM)
 //   しくじり   PxIS のエラーか時間切れなら、次に出す前にポートを起こしなおす (restart: ST を入れなおし、だめなら COMRESET と、
-//              同じディスクかの IDENTIFY)。Linux と同じく、媒体が読めない (UNC) のでなければ、3 回まで出しなおす
+//              同じディスクかの IDENTIFY)。Linux と同じく、媒体が読めない (UNC) のでなければ、3 回まで出しなおす。
+//              NCQ のとちゅうでしくじると、出ていたものはみなやめになる: 装置は READ LOG EXT の 10h のページを読むまで何も受け
+//              ない (restart)。どれのしくじりかは、NCQ なしで 1 つずつ出しなおして見る。NCQ_FAULTS 回つづけば、NCQ はやめる
 //   電源       切る前に、キャッシュを書き出して STANDBY IMMEDIATE (Linux の sd_shutdown。SSD が急に電源を失わないように)
 //   割り込み   MSI か INTx (ほかの装置と線を分けあう)
 //
 // 書いてよいのは root のあるディスクだけ (block.rs の aios.disks)。起動のときに起こすのは、aios.disks=all か、起動の引数
 // rd.modules_load=ahci があるときだけで、ほかは modprobe ahci で (PC の中のディスクは、ほかの OS のものかもしれない)。
 // レジスタの大きさは BAR のまま使う (Intel の PCH は 2 KiB、QEMU は 4 KiB)。
-// まだ: NCQ、光学ドライブ (ATAPI)、ポートマルチプライヤ、抜き差し、リンクの省電力、512 バイトでない論理セクタ、64 ビットの番地を
+// まだ: 光学ドライブ (ATAPI)、ポートマルチプライヤ、抜き差し、リンクの省電力、512 バイトでない論理セクタ、64 ビットの番地を
 // 出せない HBA (S64A なし) で 4 GiB より上のメモリ
+use crate::blkq::{self, BlkQ, Span};
 use crate::block::{self, Gendisk, SECTOR, Unflushed};
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
@@ -50,6 +55,7 @@ const CAP2: usize = 0x24;
 const PORTS_AT: usize = 0x100;
 const PORT_LEN: usize = 0x80;
 const CAP_S64A: u32 = 1 << 31;
+const CAP_SNCQ: u32 = 1 << 30;
 const CAP_SSS: u32 = 1 << 27;
 const CAP_SCLO: u32 = 1 << 24;
 const GHC_HR: u32 = 1;
@@ -67,6 +73,7 @@ const PX_SIG: usize = 0x24;
 const PX_SSTS: usize = 0x28;
 const PX_SCTL: usize = 0x2c;
 const PX_SERR: usize = 0x30;
+const PX_SACT: usize = 0x34;
 const PX_CI: usize = 0x38;
 const CMD_ST: u32 = 1;
 const CMD_SUD: u32 = 1 << 1;
@@ -90,7 +97,10 @@ const SIG_ATA: u32 = 0x0000_0101;
 // ATA のコマンド
 const ATA_DSM: u8 = 0x06;
 const ATA_READ_EXT: u8 = 0x25;
+const ATA_READ_LOG_EXT: u8 = 0x2f;
 const ATA_WRITE_EXT: u8 = 0x35;
+const ATA_FPDMA_READ: u8 = 0x60;
+const ATA_FPDMA_WRITE: u8 = 0x61;
 const ATA_READ: u8 = 0xc8;
 const ATA_WRITE: u8 = 0xca;
 const ATA_STANDBYNOW: u8 = 0xe0;
@@ -102,7 +112,11 @@ const ATA_SET_FEATURES: u8 = 0xef;
 const ERR_ABRT: u32 = 1 << 2;
 const ERR_UNC: u32 = 1 << 6;
 
-/// コマンドの並び (32 こ × 32 バイト) と、受けとった FIS (256 バイト) を 1 ページに。コマンドの表 (FIS と PRDT) は次のページ
+/// NCQ のエラーのログのページ
+const LOG_NCQ: u64 = 0x10;
+
+/// コマンドの並び (32 こ × 32 バイト) と、受けとった FIS (256 バイト) を 1 ページに。コマンドの表 (FIS と PRDT) は、スロットごとに
+/// 1 ページ
 const FIS_AT: usize = 1024;
 const PRDT_AT: usize = 0x80;
 /// 1 つのコマンドのかたまりの数の上限 (表の 1 ページに入るだけ) と、運ぶ大きさの上限 (ほかの人が待つ長さ)
@@ -118,8 +132,35 @@ const RW_MS: u64 = 30_000;
 const FLUSH_MS: u64 = 60_000;
 const PROBE_MS: u64 = 5_000;
 const TRIES: usize = 3;
+/// NCQ をやめる、媒体のせいでないしくじりの数と、数えなおすまでの時間 (Linux の ata_eh_speed_down_verdict の、10 分に 3 回より
+/// 多く、にあたる)
+const NCQ_FAULTS: u32 = 4;
+const NCQ_WINDOW: u64 = 600 * 1_000_000_000;
 /// TRIM がこわれているもの (Linux の __ata_dev_quirks の ATA_QUIRK_NOTRIM)
 const NO_TRIM: [&str; 2] = ["SuperSSpeed S238", "M88V29"];
+
+/// NCQ がこわれているもの (Linux の __ata_dev_quirks の ATA_QUIRK_NONCQ): モデルと、ファームウェアの版のはじめの字 (`*` で終わる
+/// モデルは、そこまで)。Seagate の SD1 は、Linux では SD15 から SD19 だけ
+const NO_NCQ: [(&str, &str); 18] = [
+    ("WDC WD740ADFD-00", ""),
+    ("WDC WD740ADFD-00NLR1", ""),
+    ("FUJITSU MHT2060BH", ""),
+    ("Maxtor *", "BANC"),
+    ("Maxtor 7V300F0", "VA111630"),
+    ("ST380817AS", "3.42"),
+    ("ST3160023AS", "3.42"),
+    ("OCZ CORE_SSD", "02.10104"),
+    ("ST31500341AS", "SD1"),
+    ("ST31000333AS", "SD1"),
+    ("ST3640323AS", "SD1"),
+    ("ST3640623AS", "SD1"),
+    ("ST3320613AS", "SD1"),
+    ("ST3320813AS", "SD1"),
+    ("HTS541060G9SA00", "MB3OC60D"),
+    ("HTS541080G9SA00", "MB4OC60D"),
+    ("HTS541010G9SA00", "MBZOC60D"),
+    ("C300-CTFDDAC128MAG", "0001"),
+];
 
 /// IDENTIFY で読んだもの
 pub struct Ident {
@@ -133,6 +174,8 @@ pub struct Ident {
     pub wcache: bool,
     flush: u8,
     pub trim: bool,
+    /// 並べて出せる数 (NCQ の深さ。1 なら NCQ なし)
+    pub depth: u32,
     /// 回らない (SSD)
     pub ssd: bool,
     /// 転送の形 (UDMA の番号) と ATA の版
@@ -146,6 +189,8 @@ enum Fault {
     /// PxIS と PxTFD
     Bad(u32, u32),
     Timeout,
+    /// いっしょに出ていた、どれかがしくじった (自分かもしれない)
+    Aborted,
     /// ポートを起こしなおせなかった
     Dead,
 }
@@ -161,15 +206,20 @@ pub struct Port {
     pub ata: u32,
     pub host: u32,
     list: *mut u8,
-    table: *mut u8,
+    /// スロットごとのコマンドの表 (はじめの 1 つは、いつもある)
+    tables: Vec<*mut u8>,
     pub ident: Option<Ident>,
     pub inquiry: [u8; 96],
     /// block.rs のディスクの番号 (0 はまだ)
     pub disk: u8,
-    /// コマンドが出ている。終われば out (出した人のスタックの上) に答えを入れる。end までに終わらなければ時間切れ
-    busy: bool,
-    out: *mut Option<Result<(), Fault>>,
-    end: u64,
+    /// 出ているコマンド (札はスロットの番号) と、スロットごとの時間切れの時刻。queued は、そのうち NCQ のもの
+    q: BlkQ<Result<(), Fault>>,
+    ends: [u64; 32],
+    queued: u32,
+    /// NCQ のしくじりの数 (NCQ_FAULTS で、もう使わない) とさいごの時刻、装置が NCQ のエラーのログを読むまで待っているか
+    ncq_faults: u32,
+    ncq_fault_at: u64,
+    ncq_stuck: bool,
     /// 次に出す前に起こしなおす: しくじりで止まった (halted: ST を入れなおす) か、COMRESET から (broken)
     halted: bool,
     broken: bool,
@@ -321,8 +371,17 @@ impl Port {
         let _ = self.r(PX_CMD);
     }
 
-    /// スロット 0 にコマンドを置いて出す。segs は (物理アドレス, 長さ) で、どちらも偶数
-    fn issue(&mut self, t: &Task, segs: &[(u64, u32)]) {
+    /// NCQ で並べて出すか
+    fn ncq(&self) -> bool {
+        self.ident.as_ref().is_some_and(|i| i.depth > 1) && self.ncq_faults < NCQ_FAULTS
+    }
+
+    /// スロット slot にコマンドを置いて出す。segs は (物理アドレス, 長さ) で、どちらも偶数。queued なら、読み書きを NCQ の形に
+    /// (セクタの数は feature に、count の上の 5 ビットはタグ)
+    fn issue(&mut self, slot: usize, t: &Task, segs: &[(u64, u32)], queued: bool) {
+        let nc = Task { cmd: if t.write { ATA_FPDMA_WRITE } else { ATA_FPDMA_READ }, feature: t.count, count: (slot as u16) << 3, device: 0x40, ..*t };
+        let t = if queued { &nc } else { t };
+        let page = self.tables[slot];
         let l = t.lba.to_le_bytes();
         // Register Host to Device の FIS (C = コマンド)
         let fis = [
@@ -343,14 +402,14 @@ impl Port {
             0,
             0,
         ];
-        let table = v2p(self.table as usize) as u64;
-        // SAFETY: list と table はこのポートのページで、コマンドは出ていない
+        let table = v2p(page as usize) as u64;
+        // SAFETY: list と表はこのポートのページで、このスロットのコマンドは出ていない
         unsafe {
             for (i, w) in fis.as_chunks::<4>().0.iter().enumerate() {
-                write_volatile((self.table as *mut u32).add(i), u32::from_le_bytes(*w));
+                write_volatile((page as *mut u32).add(i), u32::from_le_bytes(*w));
             }
-            write_volatile((self.table as *mut u32).add(4), 0);
-            let prdt = self.table.add(PRDT_AT) as *mut u32;
+            write_volatile((page as *mut u32).add(4), 0);
+            let prdt = page.add(PRDT_AT) as *mut u32;
             for (i, &(pa, n)) in segs.iter().enumerate() {
                 write_volatile(prdt.add(i * 4), pa as u32);
                 write_volatile(prdt.add(i * 4 + 1), (pa >> 32) as u32);
@@ -358,7 +417,7 @@ impl Port {
                 write_volatile(prdt.add(i * 4 + 3), n - 1);
             }
             // コマンドの頭: FIS の長さ (5 語)、書き、PRDT の数。運んだ数は HBA が書く
-            let h = self.list as *mut u32;
+            let h = (self.list as *mut u32).add(slot * 8);
             write_volatile(h, 5 | (t.write as u32) << 6 | (segs.len() as u32) << 16);
             write_volatile(h.add(1), 0);
             write_volatile(h.add(2), table as u32);
@@ -366,10 +425,14 @@ impl Port {
         }
         // メモリに書いたものを HBA が見る前に (Linux の writel の wmb)
         crate::arch::wmb();
-        self.w(PX_CI, 1);
+        // 1 を書いたスロットだけが動く (0 は何もしない)
+        if queued {
+            self.w(PX_SACT, 1 << slot);
+        }
+        self.w(PX_CI, 1 << slot);
     }
 
-    /// 出したコマンドが終わったか
+    /// polled がスロット 0 に出したコマンドが終わったか
     fn check(&self) -> Option<Result<(), Fault>> {
         let is = self.r(PX_IS);
         if is != 0 {
@@ -389,7 +452,7 @@ impl Port {
 
     /// コマンドを出して、終わるまで回って待つ (起こすときと、起こしなおすときだけ)
     fn polled(&mut self, t: &Task, segs: &[(u64, u32)], ms: u64) -> Result<(), Fault> {
-        self.issue(t, segs);
+        self.issue(0, t, segs, false);
         let end = now() + ms * 1_000_000;
         loop {
             if let Some(r) = self.check() {
@@ -404,8 +467,13 @@ impl Port {
 
     /// IDENTIFY DEVICE の 256 語
     fn identify(&mut self) -> Result<[u16; 256], Fault> {
+        self.words(&Task { cmd: ATA_IDENTIFY, ..Default::default() })
+    }
+
+    /// 256 語を読むコマンド
+    fn words(&mut self, t: &Task) -> Result<[u16; 256], Fault> {
         let page = crate::kalloc::alloc().ok_or(Fault::Dead)?;
-        let r = self.polled(&Task { cmd: ATA_IDENTIFY, ..Default::default() }, &[(v2p(page as usize) as u64, SECTOR as u32)], PROBE_MS);
+        let r = self.polled(t, &[(v2p(page as usize) as u64, SECTOR as u32)], PROBE_MS);
         let mut id = [0u16; 256];
         // SAFETY: HBA が書きおわったか、止めるまで触らない自分のページ
         unsafe { core::ptr::copy_nonoverlapping(page as *const u16, id.as_mut_ptr(), 256) };
@@ -433,19 +501,22 @@ impl Port {
             if !self.broken && self.r(PX_TFD) & (TFD_BSY | TFD_DRQ) == 0 {
                 self.begin();
                 self.halted = false;
-                return Ok(());
+                // NCQ のエラーのあと、装置はこのログを読むまで、ほかのコマンドをみなことわる (ACS の Queued Error)。読めなければ
+                // COMRESET から。同じディスクかも見る (Linux の ATA_EH_REVALIDATE。QEMU では、前のエラーの印も、これで消える:
+                // のこっていると、次の NCQ のコマンドがしくじったことになる)
+                let log = Task { cmd: ATA_READ_LOG_EXT, lba: LOG_NCQ, count: 1, ..Default::default() };
+                if (!core::mem::take(&mut self.ncq_stuck) || self.words(&log).is_ok()) && self.same() {
+                    return Ok(());
+                }
+                self.stop();
             }
         }
+        self.ncq_stuck = false;
         println!("ata{}: hard resetting link", self.ata);
         self.comreset(true);
         delay_ms(2);
         self.comreset(false);
-        let same = self.up(10_000)
-            && match (self.identify(), &self.ident) {
-                (Ok(id), Some(was)) => text(&id, 10..20) == was.serial && text(&id, 27..47) == was.model && capacity(&id) == was.sectors,
-                _ => false,
-            };
-        if !same {
+        if !(self.up(10_000) && self.same()) {
             println!("ata{}: disabled", self.ata);
             self.dead = true;
             self.stop();
@@ -455,6 +526,14 @@ impl Port {
         self.set_xfer();
         println!("ata{}: link up again", self.ata);
         Ok(())
+    }
+
+    /// IDENTIFY の答えが、はじめのものと同じディスクか
+    fn same(&mut self) -> bool {
+        match (self.identify(), &self.ident) {
+            (Ok(id), Some(was)) => text(&id, 10..20) == was.serial && text(&id, 27..47) == was.model && capacity(&id) == was.sectors,
+            _ => false,
+        }
     }
 
     /// 転送の形 (SET FEATURES の 03h。Linux はどの SATA のディスクにも出す。ことわられてもよい)
@@ -478,6 +557,7 @@ fn why(f: Fault) -> String {
     match f {
         Fault::Bad(is, tfd) => format!("IS {:#x}, status {:#x}, error {:#x}", is, tfd & 0xff, tfd >> 8 & 0xff),
         Fault::Timeout => "timeout".into(),
+        Fault::Aborted => "aborted".into(),
         Fault::Dead => "disabled".into(),
     }
 }
@@ -497,6 +577,17 @@ fn lba48(id: &[u16; 256]) -> bool {
 fn capacity(id: &[u16; 256]) -> u64 {
     let n = |r: core::ops::Range<usize>| id[r].iter().rev().fold(0u64, |v, &w| v << 16 | w as u64);
     if lba48(id) { n(100..104) } else { n(60..62) }
+}
+
+/// NCQ の深さ (75 と 76。Linux の ata_id_has_ncq と ata_id_queue_depth)。使えない、こわれている、使うなと言われたなら 1
+fn depth(id: &[u16; 256]) -> u32 {
+    let (model, fw) = (text(id, 27..47), text(id, 23..27));
+    let broken = NO_NCQ.iter().any(|&(m, f)| match m.strip_suffix('*') {
+        Some(m) => model.starts_with(m) && fw.starts_with(f),
+        None => model == m && fw.starts_with(f),
+    });
+    let off = crate::dtb::arg("libata.force").is_some_and(|a| a.split(',').any(|o| o == "noncq"));
+    if id[76] == 0 || id[76] == 0xffff || id[76] & 1 << 8 == 0 || !lba48(id) || broken || off { 1 } else { (id[75] as u32 & 0x1f) + 1 }
 }
 
 /// 論理セクタの大きさ (バイト) と、物理セクタの大きさ (106 と 117、118)
@@ -542,6 +633,7 @@ fn parse(id: &[u16; 256]) -> Result<Ident, &'static str> {
         lba48: lba48(id),
         wcache: id[82] & 1 << 5 != 0 && id[85] & 1 << 5 != 0,
         flush,
+        depth: depth(id),
         ssd: id[217] == 1,
         udma,
         version: if id[80] == 0xffff { 0 } else { (1..15).rev().find(|b| id[80] & 1 << b != 0).unwrap_or(0) },
@@ -572,22 +664,30 @@ fn inquiry(i: &Ident) -> [u8; 96] {
 
 // ---- 読み書き ----
 
-fn chan(k: usize) -> usize {
-    PORTS.get()[k] as usize
-}
-
-/// 出ているコマンドが終わっていれば (時間切れも)、出した人に答えて起こす (大きなロックを持って)。終わったら true
+/// 終わったコマンドを出した人に答えて起こす (大きなロックを持って)。しくじりか時間切れなら、出ているものをみなやめる。終わった
+/// ものがあれば true
 fn service(k: usize) -> bool {
     let p = port(k);
-    if !p.busy {
+    let out: u32 = p.q.tags().map(|t| 1 << t).sum();
+    if out == 0 || p.halted {
         return false;
     }
-    let r = match p.check() {
-        Some(r) => r,
-        None if now() > p.end => Err(Fault::Timeout),
-        None => return false,
-    };
-    if let Err(e) = r {
+    let is = p.r(PX_IS);
+    if is != 0 {
+        p.w(PX_IS, is);
+    }
+    // 終わったもの: タグ (PxSACT) もスロット (PxCI) も消えたもの。印を見てから中身を読む
+    let gone = out & !(p.r(PX_SACT) | p.r(PX_CI));
+    crate::arch::dma_rmb();
+    // NCQ でないコマンド (いつもひとり) は、印が消えても、しくじりのことがある
+    let single = p.queued == 0;
+    let tfd = if single || is & IS_ERR != 0 { p.r(PX_TFD) } else { 0 };
+    let bad = is & IS_ERR != 0 || single && gone != 0 && tfd & TFD_ERR != 0;
+    let late = (0..32).any(|t| out & !gone & 1 << t != 0 && now() > p.ends[t]);
+    let mut done = gone;
+    // しくじったのがどれか、わかるか: 出ていたのが 1 つだけのとき。NCQ でいくつもなら、みなやめて、ひとりで出しなおして見る
+    let known = single || (out & !gone).count_ones() == 1;
+    if bad || late {
         p.cnt[2] = p.cnt[2].wrapping_add(1);
         // 答える前に HBA を止める: 出した人がメモリを放してから、そこへ書かれないように
         if !p.stop() {
@@ -595,17 +695,37 @@ fn service(k: usize) -> bool {
         }
         // 装置のことわったものは ST を入れなおすだけ、時間切れとリンクや HBA のしくじりは COMRESET から
         p.halted = true;
-        p.broken = !matches!(e, Fault::Bad(is, _) if is & IS_ERR & !(1 << 30) == 0);
+        p.broken = !bad || is & IS_ERR & !(1 << 30) != 0;
+        if !single {
+            p.ncq_stuck = true;
+            // 媒体が読めないのは、NCQ のせいではない
+            if tfd >> 8 & ERR_UNC == 0 {
+                p.ncq_faults = if now() > p.ncq_fault_at + NCQ_WINDOW { 1 } else { p.ncq_faults + 1 };
+                p.ncq_fault_at = now();
+            }
+            if !known {
+                let what = why(if bad { Fault::Bad(is, tfd) } else { Fault::Timeout });
+                println!("ata{}.00: {} queued commands aborted ({})", p.ata, (out & !gone).count_ones(), what);
+            }
+            if p.ncq_faults == NCQ_FAULTS {
+                println!("ata{}.00: NCQ disabled due to excessive errors", p.ata);
+            }
+        }
+        done = out;
     }
-    p.cnt[1] = p.cnt[1].wrapping_add(1);
-    if !p.out.is_null() {
-        // SAFETY: 出した人は、答えが入るまでここを待っている
-        unsafe { write_volatile(p.out, Some(r)) };
+    for t in (0..32).filter(|t| done & 1 << t != 0) {
+        let ok = gone & 1 << t != 0 && !(single && bad);
+        let r = match (ok, known, bad) {
+            (true, ..) => Ok(()),
+            (_, false, _) => Err(Fault::Aborted),
+            (_, true, true) => Err(Fault::Bad(is, tfd)),
+            (_, true, false) => Err(Fault::Timeout),
+        };
+        p.queued &= !(1 << t);
+        p.cnt[1] = p.cnt[1].wrapping_add(1);
+        p.q.finish(t, r);
     }
-    p.out = core::ptr::null_mut();
-    p.busy = false;
-    crate::proc::wakeup(chan(k));
-    true
+    done != 0
 }
 
 /// 割り込み (MSI か INTx: 線はほかの装置と分けあう)
@@ -619,7 +739,7 @@ fn intr(irq: u32) {
             if !service(k) {
                 // 待つ人のいない印も消す (消さないと INTx が立ったまま)。出ているコマンドのしくじりは service が見る
                 let pis = p.r(PX_IS);
-                if pis != 0 && !p.busy {
+                if pis != 0 && p.q.tags().next().is_none() {
                     p.w(PX_IS, pis);
                 }
             }
@@ -641,64 +761,64 @@ fn writable(p: &Port) -> bool {
     block::gendisk(p.disk).is_some_and(|g| !g.ro && g.ro_set & 1 == 0)
 }
 
-/// コマンドを 1 つ出して終わるまで待つ。ほかの人のものが出ていれば、それが終わってから
-fn exec(k: usize, t: &Task, segs: &[(u64, u32)], ms: u64, sleep: bool) -> Result<(), Fault> {
+/// コマンドを 1 つ出して終わるまで待つ。span は触るセクタ (NCQ でないコマンドは、ひとりで)
+fn exec(k: usize, t: &Task, segs: &[(u64, u32)], ms: u64, span: Span, sleep: bool) -> Result<(), Fault> {
     // 起動のとき (まだプロセスがない) は眠れない
     let sleep = sleep && crate::proc::try_current().is_some();
-    let wait = || {
-        if sleep {
-            crate::proc::sleep_nointr(chan(k));
-        } else if !service(k) {
-            core::hint::spin_loop();
-        }
-    };
     let t0 = now();
-    while port(k).busy {
-        wait();
-    }
+    let reap = || service(k);
+    let mut done: Option<Result<(), Fault>> = None;
+    let done = &raw mut done;
+    let queued = span.is_shared();
+    let tag = blkq::enter(|| &mut port(k).q, span, done, sleep, reap);
     let p = port(k);
-    if p.dead || p.halted || p.broken {
-        p.restart()?;
+    if (p.dead || p.halted || p.broken)
+        && let Err(e) = p.restart()
+    {
+        p.q.finish(tag, Err(e));
+        return Err(e);
     }
-    let mut out: Option<Result<(), Fault>> = None;
-    p.busy = true;
-    p.out = &mut out;
-    p.end = now() + ms * 1_000_000;
+    p.ends[tag] = now() + ms * 1_000_000;
     p.cnt[0] = p.cnt[0].wrapping_add(1);
-    p.issue(t, segs);
-    loop {
-        // SAFETY: 自分のスタックの上。service が書く
-        if let Some(r) = unsafe { core::ptr::read_volatile(&out) } {
-            crate::smp::dev_wait(0, t0);
-            if sleep {
-                crate::smp::DISK_SLEPT.fetch_add(1, Ordering::Relaxed);
-            }
-            return r;
-        }
-        wait();
+    p.queued |= (queued as u32) << tag;
+    p.issue(tag, t, segs, queued);
+    let r = blkq::wait(done, sleep, reap);
+    crate::smp::dev_wait(0, t0);
+    if sleep {
+        crate::smp::DISK_SLEPT.fetch_add(1, Ordering::Relaxed);
     }
+    r
 }
 
 /// コマンドを出す。しくじれば TRIES 回まで。媒体の読めない読み書きと、ことわられたほかのコマンドは 1 回 (Linux の
-/// ata_eh_worth_retry)
+/// ata_eh_worth_retry)。読み書きは、はじめは NCQ で並べて、しくじればひとりで出しなおす (どれのしくじりかが、それでわかる)
 fn command(k: usize, t: &Task, segs: &[(u64, u32)], ms: u64, sleep: bool) -> Result<(), i64> {
     if (t.write || t.cmd == ATA_DSM) && !writable(port(k)) {
         return Err(-EROFS);
     }
-    for n in 1..=TRIES {
-        let r = exec(k, t, segs, ms, sleep);
+    let mut n = 0;
+    let mut span = match t.cmd {
+        ATA_READ_EXT | ATA_WRITE_EXT if port(k).ncq() => Span::new(t.lba, t.count as u64, t.write),
+        _ => Span::ALONE,
+    };
+    loop {
+        let r = exec(k, t, segs, ms, span, sleep);
         if t.write {
             port(k).unflushed.wrote();
         }
         let Err(e) = r else { return Ok(()) };
+        span = Span::ALONE;
+        if e == Fault::Aborted {
+            continue;
+        }
+        n += 1;
         println!("ata{}.00: command {:02x} at {} failed ({})", port(k).ata, t.cmd, t.lba, why(e));
         let last = if segs.is_empty() || t.cmd == ATA_DSM { ERR_ABRT } else { ERR_UNC };
         let give_up = matches!(e, Fault::Bad(_, tfd) if tfd >> 8 & last != 0);
         if n == TRIES || give_up || e == Fault::Dead {
-            break;
+            return Err(-EIO);
         }
     }
-    Err(-EIO)
 }
 
 /// data (カーネルのメモリのかたまり。どれも 512 バイトの倍数) を sector からつづけて読み書きする
@@ -952,9 +1072,9 @@ fn start(i: usize) -> Result<(), &'static str> {
         let there = map & 1 << no != 0;
         let used = |h: u32| crate::usbstor::stors().any(|s| s.host == h) || ports().any(|(_, p)| p.host == h) || new.iter().any(|p| p.host == h);
         let host = (0..).find(|&h| !used(h)).unwrap_or(0);
-        let (list, table) = match there {
-            true => (crate::kalloc::alloc().ok_or("no memory")?, crate::kalloc::alloc().ok_or("no memory")?),
-            false => (core::ptr::null_mut(), core::ptr::null_mut()),
+        let (list, tables) = match there {
+            true => (crate::kalloc::alloc().ok_or("no memory")?, alloc::vec![crate::kalloc::alloc().ok_or("no memory")?]),
+            false => (core::ptr::null_mut(), Vec::new()),
         };
         new.push(Box::new(Port {
             regs: if there { regs + PORTS_AT + no as usize * PORT_LEN } else { 0 },
@@ -963,13 +1083,16 @@ fn start(i: usize) -> Result<(), &'static str> {
             ata: (first + no as usize) as u32 + 1,
             host,
             list,
-            table,
+            tables,
             ident: None,
             inquiry: [0; 96],
             disk: 0,
-            busy: false,
-            out: core::ptr::null_mut(),
-            end: 0,
+            q: BlkQ::new(1),
+            ends: [0; 32],
+            queued: 0,
+            ncq_faults: 0,
+            ncq_fault_at: 0,
+            ncq_stuck: false,
             halted: false,
             broken: false,
             dead: false,
@@ -1048,7 +1171,7 @@ fn probe(p: &mut Port) {
         }
         id = p.identify();
     }
-    let i = match id.map_err(why).and_then(|id| parse(&id).map_err(String::from)) {
+    let mut i = match id.map_err(why).and_then(|id| parse(&id).map_err(String::from)) {
         Ok(i) => i,
         Err(e) => {
             println!("ata{}.00: not used: {}", p.ata, e);
@@ -1058,7 +1181,24 @@ fn probe(p: &mut Port) {
     const UDMA: [&str; 7] = ["16", "25", "33", "44", "66", "100", "133"];
     let mode = i.udma.map_or("PIO".into(), |u| format!("UDMA/{}", UDMA[u as usize]));
     println!("ata{}.00: ATA-{}: {}, {}, max {}", p.ata, i.version, i.model, i.fw, mode);
-    println!("ata{}.00: {} sectors{}{}", p.ata, i.sectors, if i.lba48 { ", LBA48" } else { "" }, if i.trim { ", TRIM" } else { "" });
+    // HBA の側: NCQ (CAP) とスロットの数。Linux が NCQ を使わない組も (VT8251、Marvell の 6121 と 6145、ATI の SB と Samsung の SSD)。
+    // 表のページは、並べる数だけ (足りなければ、とれたぶん)
+    let cap = HBAS.get()[p.hba].cap;
+    let d = &crate::pci::devs()[HBAS.get()[p.hba].pci];
+    let ati = d.vendor == 0x1002 && (["Samsung SSD 860", "Samsung SSD 870"].iter().any(|m| i.model.starts_with(m)) || i.model.starts_with("SAMSUNG") && i.model.contains("MZ7LH"));
+    if cap & CAP_SNCQ == 0 || ati || matches!((d.vendor, d.device), (0x1106, 0x3349 | 0x6287) | (0x11ab, 0x6145 | 0x6121)) {
+        i.depth = 1;
+    }
+    i.depth = i.depth.min((cap >> 8 & 0x1f) + 1);
+    while p.tables.len() < i.depth as usize
+        && let Some(t) = crate::kalloc::alloc()
+    {
+        p.tables.push(t);
+    }
+    i.depth = i.depth.min(p.tables.len() as u32);
+    p.q = BlkQ::new(i.depth as usize);
+    let ncq = if i.depth > 1 { format!(", NCQ (depth {})", i.depth) } else { String::new() };
+    println!("ata{}.00: {} sectors{}{}{}", p.ata, i.sectors, if i.lba48 { ", LBA48" } else { "" }, ncq, if i.trim { ", TRIM" } else { "" });
     p.inquiry = inquiry(&i);
     p.ident = Some(i);
     p.set_xfer();
@@ -1073,7 +1213,7 @@ fn attach(k: usize) {
     let Some(i) = port(k).ident.as_ref() else { return };
     let index = block::next_sd();
     let name = crate::usbstor::sd_name(index);
-    // queue/ に見せるもの (Linux の libata と sd: 1 つの要求は 65535 セクタまで、タグは 32)
+    // queue/ に見せるもの (Linux の libata と sd: 1 つの要求は 65535 セクタまで、タグは NCQ の深さ)
     let hw = crate::blkqueue::Hw {
         rotational: !i.ssd,
         add_random: !i.ssd,
@@ -1087,7 +1227,7 @@ fn attach(k: usize) {
         discard_gran: if i.trim { i.physical } else { 0 },
         discard_max: if i.trim { (TRIM_RANGES as u64 * TRIM_LEN) as u32 } else { 0 },
         wzeroes_unmap: 0,
-        depth: 32,
+        depth: i.depth,
         timeout_ms: Some(RW_MS as u32),
     };
     let g = Gendisk {

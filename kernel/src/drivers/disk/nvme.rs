@@ -4,7 +4,7 @@
 //   起こす     CC.EN を 0 にして止まるのを待ち、admin のキュー (32) を置いて EN を 1 に (CAP.TO まで待つ)。Identify の
 //              controller (MDTS、VWC) と、使える namespace の並び (CNS 2) のはじめのもの (NSZE と LBA の大きさ)、
 //              Set Features の Number of Queues (1 つ)、I/O の完了キューと出すキュー (64。CAP.MQES まで) を作る
-//   読み書き   要求は 1 度に 1 つ (virtio_blk.rs と同じ形)。中身はカーネルのメモリのまま、ページごとに PRP で渡す
+//   読み書き   要求はキューの深さ - 1 まで並べて出す (blkq.rs の札。コマンドの番号は札と、使いまわした回数)。中身はカーネルのメモリのまま、ページごとに PRP で渡す
 //              (2 ページをこえれば PRP の表: 1 ページの表で 512 ページまで。MDTS をこえるものと、ページの途中で切れる
 //              ものは分けて出す。4 バイトにそろわないメモリは 1 ページの写しを通す)。完了は完了キューの phase の印で
 //              見る。待つのは virtio_blk.rs と同じ 2 通り (回るか、眠って割り込みかタイマに起こしてもらう)
@@ -21,7 +21,9 @@
 //   atomic     ちぎれずに書ける大きさは NSFEAT の ATOMICS と NAWUPF (と NABSPF)、なければ 1 LBA。RWF_ATOMIC は 1 つの
 //              Write のコマンドで (write_atomic: 分けなければならないものは書かない)
 //
-// まだ: MSI (MSI-X でないもの)、いくつものキュー、FUA、2 つめの namespace と装置、/dev/nvme0 (管理の口)
+// まだ: MSI (MSI-X でないもの)、CPU ごとのキュー、FUA、2 つめの namespace と装置、/dev/nvme0 (管理の口)
+use alloc::vec::Vec;
+use crate::blkq::{self, BlkQ, Span};
 use crate::cell::Bkl;
 use crate::memlayout::v2p;
 use crate::mmio::{r32, r64, w32, w64};
@@ -111,6 +113,8 @@ const QUIRKS: [(u16, u16, u8); 22] = [
 
 const ADMIN_DEPTH: u16 = 32;
 const IO_DEPTH: u16 = 64;
+/// コマンドの番号のうち、札のぶん (IO_DEPTH まで)。上のビットは、その札を使いまわした回数 (Linux の nvme_cid)
+const TAG: u16 = IO_DEPTH - 1;
 /// PRP の表 (1 ページ) に入るページの数
 const PRP_PER_PAGE: usize = PAGE / 8;
 
@@ -155,7 +159,7 @@ struct Queue {
     phase: bool,
     sq_db: usize,
     cq_db: usize,
-    /// 次のコマンドの番号
+    /// 次のコマンドの番号 (admin のキュー。I/O のキューは札から)
     cid: u16,
 }
 
@@ -186,16 +190,21 @@ impl Queue {
     }
 
     /// コマンドを出す (番号をつけて、tail のドアベルを鳴らす)。番号を返す
-    fn submit(&mut self, mut c: Cmd) -> u16 {
+    fn submit(&mut self, c: Cmd) -> u16 {
         let cid = self.cid;
         self.cid = self.cid.wrapping_add(1);
+        self.submit_as(cid, c);
+        cid
+    }
+
+    /// コマンドを番号 cid で出す (出ている数が depth より小さいこと)
+    fn submit_as(&mut self, cid: u16, mut c: Cmd) {
         c.cdw0 = c.cdw0 & 0xffff | (cid as u32) << 16;
         unsafe { write_volatile(self.sq.add(self.tail as usize), c) };
         self.tail = (self.tail + 1) % self.depth;
         // キューに書いたものを装置が見る前に (Linux の writel の wmb)
         crate::arch::wmb();
         w32(self.sq_db, self.tail as u32);
-        cid
     }
 
     /// 終わったものがあれば受けとる (head のドアベルを鳴らす): (番号, 状態 (0 はうまくいった))
@@ -265,11 +274,10 @@ struct Nvme {
     lba_shift: u32,
     /// 1 つのコマンドのページの数の上限 (MDTS と PRP の表 1 ページ)
     max_pages: usize,
-    /// PRP の表のページ
-    prp: *mut u64,
-    /// Dataset Management の範囲のページ (はじめの 16 バイトだけ使い、のこりはいつも 0: Linux も、範囲の数を見ずに
-    /// 256 こぶん読む装置のために 4 KiB をとる)
-    dsm: *mut u8,
+    /// 出ているコマンドと、札ごとの (いまの番号, 1 ページ: PRP の表か、Dataset Management の範囲)
+    /// 答えは、完了の状態 (0 ならうまくいった)
+    bq: BlkQ<u16>,
+    slots: Vec<(u16, *mut u64)>,
     /// 捨てる 1 つのコマンドの上限 (セクタ。0 は捨てられない: Linux の max_hw_discard_sectors)、捨てるかたまり (バイト:
     /// discard_granularity)、範囲の数の上限 (max_discard_segments)
     discard_max: u32,
@@ -290,10 +298,6 @@ struct Nvme {
     /// まだキャッシュから出していない書きがあるか
     unflushed: crate::block::Unflushed,
     irq: Option<u32>,
-    busy: bool,
-    /// 出したコマンドの番号と、その「終わった」印 (出した人のスタックの上: 状態を入れる)
-    cid: u16,
-    done: *mut Option<u16>,
 }
 
 static NVME: Bkl<Option<Nvme>> = Bkl::new(None);
@@ -302,10 +306,6 @@ static WRITABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 
 pub fn set_writable(on: bool) {
     WRITABLE.store(on, core::sync::atomic::Ordering::Relaxed);
-}
-
-fn chan() -> usize {
-    &NVME as *const _ as usize
 }
 
 /// 待つ (CAP.TO は 500 ms ごと)。cond が true になれば true
@@ -540,9 +540,16 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         println!("nvme: creating the submission queue failed ({:#x})", st);
         return None;
     }
-    let prp = crate::kalloc::alloc()? as *mut u64;
-    let dsm = crate::kalloc::alloc()?;
-    unsafe { core::ptr::write_bytes(dsm, 0, PAGE) };
+    // 札ごとのページ。輪がいっぱいと空を見分けるのに、出すのは深さ - 1 まで。ページが足りなければ、とれたぶんだけ並べる
+    let mut slots = Vec::new();
+    while slots.len() < io.depth as usize - 1
+        && let Some(p) = crate::kalloc::alloc()
+    {
+        slots.push((slots.len() as u16, p as *mut u64));
+    }
+    if slots.is_empty() {
+        return None;
+    }
     // 捨てる上限と、かたまり (Linux の nvme_update_disk_info)。LBA は 512 バイトの spl セクタ
     let (bs, spl) = (1u32 << lba_shift, 1u64 << (lba_shift - 9));
     let dsm_ok = ident.oncs & ONCS_DSM != 0;
@@ -603,8 +610,8 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         sectors: nsze << (lba_shift - 9),
         lba_shift,
         max_pages,
-        prp,
-        dsm,
+        bq: BlkQ::new(slots.len()),
+        slots,
         discard_max,
         discard_gran,
         discard_segs: if dmrl != 0 { dmrl as u32 } else { DSM_MAX_RANGES },
@@ -617,9 +624,6 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         atomic,
         unflushed: crate::block::Unflushed::new(),
         irq,
-        busy: false,
-        cid: 0,
-        done: core::ptr::null_mut(),
     })
 }
 
@@ -656,22 +660,17 @@ fn disk() -> &'static mut Nvme {
     NVME.get().as_mut().expect("no nvme")
 }
 
-/// 完了キューを空け (空けないと INTx が立ったまま)、出ているコマンドが終わっていれば印をつけて起こす (大きなロックを
-/// 持って)。終わったものがあれば true
+/// 完了キューを空け (空けないと INTx が立ったまま)、終わったコマンドを出した人を起こす (大きなロックを持って)。終わったものが
+/// あれば true
 fn complete(d: &mut Nvme) -> bool {
     let mut got = false;
     while let Some((cid, st)) = d.io.reap() {
-        if d.busy && cid == d.cid {
-            if !d.done.is_null() {
-                unsafe { *d.done = Some(st) };
-            }
-            d.done = core::ptr::null_mut();
-            d.busy = false;
+        // 前にその札で出したものの答え (番号の上がちがう) は捨てる
+        let tag = (cid & TAG) as usize;
+        if d.slots.get(tag).is_some_and(|s| s.0 == cid) {
+            d.bq.finish(tag, st);
             got = true;
         }
-    }
-    if got {
-        crate::proc::wakeup(chan());
     }
     got
 }
@@ -755,6 +754,8 @@ fn rw_segs(sector: u64, segs: &[(*mut u8, usize)], write: bool, sleep: bool) -> 
 /// はんぱな位置): まわりの LBA まで広げた写しに読み、書くならそこへ写して広げたまま書く (Linux もページキャッシュで、論理
 /// ブロックより小さい書きこみは読んでから書く)
 fn unaligned(sector: u64, segs: &[(*mut u8, usize)], lba: usize, write: bool, sleep: bool) -> Result<(), i64> {
+    // 読んで書きもどすあいだに、同じ LBA のほかのセクタが書かれると、そちらが消える: 書くなら、大きなロックを持ったまま回って
+    let sleep = sleep && !write;
     let spl = (lba / SECTOR) as u64;
     let len: usize = segs.iter().map(|s| s.1).sum();
     let (first, end) = (sector / spl * spl, (sector + (len / SECTOR) as u64).div_ceil(spl) * spl);
@@ -837,47 +838,38 @@ fn bounced_in(bounce: *mut u8, lba: usize, sector: u64, segs: &[(*mut u8, usize)
 }
 
 /// 1 つの読み書きのコマンド (pages: ページごとの物理アドレス。はじめのものだけページの途中からでよい)
-fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, sleep: bool) -> Result<(), i64> {
+fn command(d: &Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, sleep: bool) -> Result<(), i64> {
     if write && !WRITABLE.load(core::sync::atomic::Ordering::Relaxed) {
         return Err(-EROFS);
     }
     if bytes % (1 << d.lba_shift) != 0 {
         return Err(-EIO);
     }
-    let t0 = crate::timer::uptime_ns();
-    // ほかの人のコマンドが出ている: 眠れるなら空くまで眠る。眠れなければ、その終わりを見とどける (回って)
-    while d.busy {
-        if sleep {
-            crate::proc::sleep_nointr(chan());
-        } else if !complete(d) {
-            core::hint::spin_loop();
-        }
-    }
-    let prp2 = match pages.len() {
-        1 => 0,
-        2 => pages[1],
-        n => {
-            for (k, &p) in pages[1..n].iter().enumerate() {
-                unsafe { write_volatile(d.prp.add(k), p) };
-            }
-            v2p(d.prp as usize) as u64
-        }
-    };
     let slba = (sector * SECTOR as u64) >> d.lba_shift;
     let nlb = (bytes >> d.lba_shift) as u32 - 1;
-    let c = Cmd {
-        cdw0: if write { IO_WRITE } else { IO_READ } as u32,
-        nsid: d.nsid,
-        prp1: pages[0],
-        prp2,
-        cdw10: slba as u32,
-        cdw11: (slba >> 32) as u32,
-        cdw12: nlb,
-        ..Default::default()
-    };
-    let r = exec(d, c, t0, sleep);
+    let r = exec(Span::new(sector, (bytes / SECTOR) as u64, write), sleep, |table| {
+        let prp2 = match pages.len() {
+            1 => 0,
+            2 => pages[1],
+            n => {
+                for (k, &p) in pages[1..n].iter().enumerate() {
+                    unsafe { write_volatile(table.add(k), p) };
+                }
+                v2p(table as usize) as u64
+            }
+        };
+        Cmd {
+            cdw0: if write { IO_WRITE } else { IO_READ } as u32,
+            prp1: pages[0],
+            prp2,
+            cdw10: slba as u32,
+            cdw11: (slba >> 32) as u32,
+            cdw12: nlb,
+            ..Default::default()
+        }
+    });
     if write {
-        d.unflushed.wrote();
+        disk().unflushed.wrote();
     }
     r.map_err(|st| {
         println!("nvme: {} of sector {} failed (status {:#x})", if write { "write" } else { "read" }, sector, st);
@@ -885,30 +877,28 @@ fn command(d: &mut Nvme, sector: u64, pages: &[u64], bytes: usize, write: bool, 
     })
 }
 
-/// I/O のコマンドを 1 つ出して終わるまで待つ (ほかのものが出ていないときに)。しくじれば状態 (終わらなければ !0)
-fn exec(d: &mut Nvme, c: Cmd, t0: u64, sleep: bool) -> Result<(), u16> {
+/// I/O のコマンドを 1 つ出して終わるまで待つ。span は触るセクタ、make は、札のページを使ってコマンドを作る。しくじれば状態
+fn exec(span: Span, sleep: bool, make: impl FnOnce(*mut u64) -> Cmd) -> Result<(), u16> {
+    let t0 = crate::timer::uptime_ns();
+    let reap = || complete(disk());
     let mut done: Option<u16> = None;
-    d.busy = true;
-    d.done = &mut done;
-    d.cid = d.io.submit(c);
-    while unsafe { read_volatile(&done) }.is_none() {
-        if sleep {
-            crate::proc::sleep_nointr(chan());
-        } else if !complete(d) {
-            core::hint::spin_loop();
-        }
-    }
+    let done = &raw mut done;
+    let tag = blkq::enter(|| &mut disk().bq, span, done, sleep, reap);
+    let d = disk();
+    let c = Cmd { nsid: d.nsid, ..make(d.slots[tag].1) };
+    let cid = d.slots[tag].0.wrapping_add(TAG + 1);
+    d.slots[tag].0 = cid;
+    d.io.submit_as(cid, c);
+    let st = blkq::wait(done, sleep, reap);
     crate::smp::dev_wait(0, t0);
     if sleep {
         crate::smp::DISK_SLEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
-    match unsafe { read_volatile(&done) } {
-        Some(0) => Ok(()),
-        st => {
-            IO_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            Err(st.unwrap_or(!0))
-        }
+    if st != 0 {
+        IO_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return Err(st);
     }
+    Ok(())
 }
 
 /// 書き込みのキャッシュをディスクへ (Linux の REQ_PREFLUSH: nvme_setup_flush)。VWC がないか、前の flush から書いていな
@@ -918,16 +908,7 @@ pub fn flush(sleep: bool) -> Result<bool, i64> {
         return Ok(false);
     }
     crate::block::flush_cache(|| NVME.get().as_mut().map(|d| &mut d.unflushed).ok_or(-EIO), sleep, || {
-        let d = NVME.get().as_mut().ok_or(-EIO)?;
-        let t0 = crate::timer::uptime_ns();
-        while d.busy {
-            if sleep {
-                crate::proc::sleep_nointr(chan());
-            } else if !complete(d) {
-                core::hint::spin_loop();
-            }
-        }
-        exec(d, Cmd { cdw0: IO_FLUSH as u32, nsid: d.nsid, ..Default::default() }, t0, sleep).map_err(|st| {
+        exec(Span::NONE, sleep, |_| Cmd { cdw0: IO_FLUSH as u32, ..Default::default() }).map_err(|st| {
             println!("nvme: flush failed (status {:#x})", st);
             -EIO
         })
@@ -967,29 +948,22 @@ pub fn discard(sector: u64, count: u64, zero: bool, max: u64, gran: u64, sleep: 
         if s + n < end && n > (s + n) % gran {
             n -= (s + n) % gran;
         }
-        let t0 = crate::timer::uptime_ns();
-        // ほかの人のコマンドが出ている: 空くまで待つ (範囲のページと PRP の表は、出しているあいだ使っている)
-        while d.busy {
-            if sleep {
-                crate::proc::sleep_nointr(chan());
-            } else if !complete(d) {
-                core::hint::spin_loop();
-            }
-        }
         let (slba, nlb) = (s / spl, n / spl);
-        let c = if dsm {
-            // 範囲: cattr (0)、LBA の数 (1 から数える)、はじめの LBA (struct nvme_dsm_range)
-            unsafe {
-                write_volatile(d.dsm as *mut u32, 0);
-                write_volatile(d.dsm.add(4) as *mut u32, nlb as u32);
-                write_volatile(d.dsm.add(8) as *mut u64, slba);
+        let r = exec(Span::new(s, n, true), sleep, |page| {
+            if dsm {
+                // 範囲: cattr (0)、LBA の数 (1 から数える)、はじめの LBA (struct nvme_dsm_range)。ページののこりは 0 に: Linux
+                // も、範囲の数を見ずに 256 こぶん読む装置のために 4 KiB をとる
+                unsafe {
+                    core::ptr::write_bytes(page as *mut u8, 0, PAGE);
+                    write_volatile((page as *mut u32).add(1), nlb as u32);
+                    write_volatile(page.add(1), slba);
+                }
+                Cmd { cdw0: IO_DSM as u32, prp1: v2p(page as usize) as u64, cdw10: 0, cdw11: DSM_AD, ..Default::default() }
+            } else {
+                Cmd { cdw0: IO_WRITE_ZEROES as u32, cdw10: slba as u32, cdw11: (slba >> 32) as u32, cdw12: (nlb - 1) as u32 & 0xffff, ..Default::default() }
             }
-            Cmd { cdw0: IO_DSM as u32, nsid: d.nsid, prp1: v2p(d.dsm as usize) as u64, cdw10: 0, cdw11: DSM_AD, ..Default::default() }
-        } else {
-            Cmd { cdw0: IO_WRITE_ZEROES as u32, nsid: d.nsid, cdw10: slba as u32, cdw11: (slba >> 32) as u32, cdw12: (nlb - 1) as u32 & 0xffff, ..Default::default() }
-        };
-        let r = exec(d, c, t0, sleep);
-        d.unflushed.wrote();
+        });
+        disk().unflushed.wrote();
         r.map_err(|st| {
             println!("nvme: {} of sector {} + {} failed (status {:#x})", if dsm { "deallocate" } else { "write zeroes" }, s, n, st);
             -EIO

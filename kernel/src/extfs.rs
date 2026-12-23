@@ -1023,6 +1023,7 @@ impl Cache {
             }
             Mark::Data(b) => {
                 self.dirty.remove(&b);
+                self.times.remove(&b);
                 // きれいなブロックを書いて dirty にした: 書いた人の write_bytes に (Linux の folio_account_dirtied)
                 if self.data.insert(b) {
                     crate::proc::io_add(crate::proc::IO_WRITE_BYTES, self.bsize);
@@ -1050,6 +1051,7 @@ impl Cache {
     // [lockless]
     fn forget_blocks(&mut self, start: u64, end: u64) {
         self.dirty.extract_if(start..end, |_| true).for_each(drop);
+        self.times.extract_if(start..end, |_| true).for_each(drop);
         // 書き出す前の中身を捨てた: 切りつめた人の cancelled_write_bytes に (Linux の folio_account_cleaned)
         let n = self.data.extract_if(start..end, |_| true).count() as u64;
         if n > 0 {
@@ -1101,6 +1103,28 @@ struct InFlight {
     stale: bool,
 }
 
+/// 書き出しのスレッドと sync の 1 回のコミットに入れる、時刻だけのもの (Cache::times) の数
+const TIMES_PASS: usize = 1024;
+
+/// 時刻だけ変わったメタデータ (Cache::times) のどれを、この回のコミットに入れるか。どれがのこっても、ディスクの中身はつじつまが
+/// 合う (inode の時刻が古いだけ)
+struct Times {
+    /// この番号のブロックから
+    from: u64,
+    /// max こまで (max が 0 なら、入れない)
+    max: usize,
+    /// このブロックは、いつも (0 なら、なし)
+    only: u64,
+    /// 答え: 入りきらなかった、はじめのブロック (0 なら、なし)
+    next: core::cell::Cell<u64>,
+}
+
+impl Times {
+    fn all() -> Times {
+        Times { from: 0, max: usize::MAX, only: 0, next: core::cell::Cell::new(0) }
+    }
+}
+
 struct Cache {
     /// ブロックの大きさ (/proc/PID/io の write_bytes と cancelled_write_bytes に足す数)
     bsize: u64,
@@ -1111,7 +1135,8 @@ struct Cache {
     reading: Vec<InFlight>,
     /// まだディスクに書いていないメタデータのブロック (ジャーナルを通す)
     dirty: BTreeSet<u64>,
-    /// dirty のうち、変わったのが inode の時刻だけのもの (fdatasync はこれだけならコミットしない)
+    /// dirty のうち、変わったのが inode の時刻だけのもの (fdatasync はこれだけならコミットしない。ほかの書き出しも、急がない
+    /// ときはのこす: Times)
     times: BTreeSet<u64>,
     /// まだディスクに書いていないファイルの中身のブロック (直接書く)
     data: BTreeSet<u64>,
@@ -1238,6 +1263,10 @@ pub struct ExtFs {
     sb_disk: Shared<Vec<u8>>,
     /// 最後に書き出した時刻 (ticks)
     last_flush: ACell,
+    /// 時刻だけのもの (Cache::times) をみな書きはじめた時刻 (ticks: 書き出しのスレッドか sync) と、書き出しのスレッドの
+    /// つづきのブロック (0 なら、書きおえた)
+    times_last: ACell,
+    times_at: ACell,
     /// 大きなロックなしの道が、書き出しのスレッドを起こした (fast_room。書き出しのはじめに落とす)
     flush_kicked: core::sync::atomic::AtomicBool,
     /// inode ごとの、いま生きている ExtInode の数 (開いているファイル、mmap、カレントディレクトリ ...)
@@ -1854,6 +1883,8 @@ impl ExtFs {
             zone: core::cell::OnceCell::new(),
             zone_log: core::cell::OnceCell::new(),
             last_flush: ACell::new(0),
+            times_last: ACell::new(0),
+            times_at: ACell::new(0),
             flush_kicked: core::sync::atomic::AtomicBool::new(false),
             users: Shared::new(BTreeMap::new()),
             orphans: Shared::new(BTreeSet::new()),
@@ -3222,6 +3253,7 @@ impl ExtFs {
         let mut c = self.cache.borrow_mut();
         // 捨てたブロックは書き出さない (data に残すと、flush がディスクの古い中身を読んで書き戻す)
         c.dirty.remove(&b);
+        c.times.remove(&b);
         c.data.remove(&b);
         c.lazy_csum.remove(&b);
         c.nodes.remove(&b);
@@ -3934,20 +3966,13 @@ impl ExtFs {
     /// システムコールの終わりで待たせる (vfs::balance_dirty。Linux の balance_dirty_pages)。ここで書くのは、スレッドが
     /// まだいない (起動のとちゅう) ときと、それでも 3 倍までたまったとき (ジャーナルに入りきらないほどためない)。
     /// ほかは sync、暇なとき (vfs::idle_sync)、再起動のときにまとめて 1 つのトランザクションで
-    /// メタデータ (ジャーナルを通す) と中身 (直接書く) は別に数える。中身は data_limit までためる
+    /// メタデータ (ジャーナルを通す) と中身 (直接書く) は別に数える (backlog)。中身は data_limit までためる
     fn maybe_flush(&self) -> Result<(), i64> {
         self.take_fast_writes();
-        let limit = match self.journal.borrow().as_ref() {
-            Some(j) => (j.capacity() / 4).min(512),
-            None => 512,
-        };
-        let (meta, data, data_limit) = {
-            let c = self.cache.borrow();
-            (c.dirty.len(), c.data.len(), data_limit(self.bsize, c.map.len()))
-        };
-        if meta >= limit || data >= data_limit || crate::timer::coarse_ticks() >= self.last_flush.get() + 5 * crate::timer::HZ {
-            if meta < 3 * limit && data < 3 * data_limit.max(data_least(self.bsize)) && crate::vfs::kick_flusher() {
-                if meta >= 2 * limit || data >= 2 * data_limit {
+        let (meta, data, data_limit) = self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0);
+        if meta >= 1 || data >= data_limit || crate::timer::coarse_ticks() >= self.last_flush.get() + 5 * crate::timer::HZ {
+            if meta < 3 && data < 3 * data_limit.max(data_least(self.bsize)) && crate::vfs::kick_flusher() {
+                if meta >= 2 || data >= 2 * data_limit {
                     crate::vfs::throttle_me();
                 }
                 return Ok(());
@@ -3955,6 +3980,20 @@ impl ExtFs {
             return self.flush();
         }
         Ok(())
+    }
+
+    /// 書いていないものの、たまりぐあい: (メタデータが、書き出しを頼む数の何倍か, 中身のブロックの数, その頼む数)。メタデータは、
+    /// ジャーナルの 1/4 か 512 ブロック。時刻だけのものは急がないので、入れてもジャーナルの 1/4 (と data_limit) まで: ファイルを
+    /// たくさん読むだけで、読んだ時刻の入った inode の表のブロックが、512 ブロックごとに (同じブロックを何度も) ジャーナルと
+    /// 本当の場所へ書かれていた (25 万のファイルを読むのに 24 万回、2 GB。Linux は 5 秒ためるので 72 MB)。room は足して数える数
+    // [lockless]
+    fn backlog(&self, j: &Option<jbd2::Journal>, c: &Cache, room: usize) -> (usize, usize, usize) {
+        let quarter = j.as_ref().map_or(512, |j| j.capacity() / 4).max(1);
+        let data_limit = data_limit(self.bsize, c.map.len());
+        let all = c.dirty.len() + room;
+        let limit = quarter.min(512);
+        let meta = (all.saturating_sub(c.times.len()) / limit).max(all / quarter.min(data_limit).max(limit));
+        (meta, c.data.len(), data_limit)
     }
 
     /// 大きなロックなしの pwrite (vm::write_fast) が書いたページに、中身のブロックとして書き出す印 (data) をつける。
@@ -4024,7 +4063,7 @@ impl ExtFs {
         // (MAP_SHARED のページを書くときの maybe_flush など) は眠らせない
         let saved = crate::proc::flush_sleep_take();
         let sleep = saved > 0 && crate::smp::holding();
-        let r = if sleep { self.write_ahead(who).and_then(|_| self.flush_inner(true, data)) } else { self.flush_inner(false, data) };
+        let r = if sleep { self.write_ahead(who).and_then(|_| self.flush_times(data, who)) } else { self.flush_inner(false, data, &Times::all()) };
         if sleep {
             // コミットを待つ人に番をゆずっていた人 (extlate.rs の data_round) へ: 書かずに終わることもある
             crate::proc::wakeup(self.flush_chan());
@@ -4040,8 +4079,51 @@ impl ExtFs {
         r
     }
 
+    /// 眠って書く書き出し: 時刻だけのもの (Cache::times) を分けて。答えは flush_inner と同じ
+    fn flush_times(&self, data: bool, who: Option<u32>) -> Result<bool, i64> {
+        const EVERY: u64 = 5 * crate::timer::HZ;
+        // 1 つのファイルの fsync: ほかのファイルの時刻は待たない
+        if let Some(ino) = who {
+            return self.flush_inner(true, data, &Times { max: 0, only: self.inode_loc(ino).0, ..Times::all() });
+        }
+        if crate::vfs::in_flusher() {
+            // 書き出しのスレッド: 5 秒ごと (か、たまったとき) に、TIMES_PASS ずつみな。メモリが足りなければ、すぐにみな
+            let now = crate::timer::coarse_ticks();
+            let mut t = Times { from: self.times_at.get(), ..Times::all() };
+            if crate::vfs::clean_wanted() {
+                t.from = 0;
+            } else if t.from != 0 || now >= self.times_last.get() + EVERY || self.backlog(&self.journal.borrow(), &self.cache.borrow(), 0).0 >= 1 {
+                t.max = TIMES_PASS;
+            } else {
+                t.max = 0;
+            }
+            if t.from == 0 && t.max != 0 {
+                self.times_last.set(now);
+            }
+            let r = self.flush_inner(true, data, &t);
+            if t.max != 0 {
+                self.times_at.set(if r.is_ok() { t.next.get() } else { 0 });
+                if self.times_at.get() != 0 {
+                    // のこりは、すぐ次の回で
+                    crate::vfs::kick_flusher_lockless();
+                }
+            }
+            return r;
+        }
+        // sync: みな。1 つのコミットを大きくしない (写しをとるあいだ、ほかが止まる)
+        let mut t = Times { max: TIMES_PASS, ..Times::all() };
+        self.times_last.set(crate::timer::coarse_ticks());
+        loop {
+            let r = self.flush_inner(true, data, &t);
+            if r.is_err() || t.next.get() == 0 {
+                return r;
+            }
+            t.from = t.next.get();
+        }
+    }
+
     /// 書き出し。答えは、ジャーナルにコミットしたか (そこまでの中身は、ディスクの書きこみのキャッシュからも出ている)
-    fn flush_inner(&self, sleep: bool, data: bool) -> Result<bool, i64> {
+    fn flush_inner(&self, sleep: bool, data: bool, times: &Times) -> Result<bool, i64> {
         // 書きかえたものをまとめて書き出す (中の block:write と jbd2:commit は引かれる)
         let _p = crate::prof::span("extfs:flush");
         // ほかの書き出しが眠って書いているとちゅう: 眠れるなら終わるまで待ってから (そのあとに変わったものを書く)。
@@ -4058,7 +4140,7 @@ impl ExtFs {
         // 捨てられる、メモリのないとき)
         let mut left = FLUSH_READS;
         while sleep {
-            if let Some(r) = self.flush_turn(data) {
+            if let Some(r) = self.flush_turn(data, times.only) {
                 return r;
             }
             if left == 0 {
@@ -4138,7 +4220,7 @@ impl ExtFs {
                 self.modify_block(b, |d| d[off..off + 1024].copy_from_slice(&data))?;
             }
         }
-        let meta = self.meta_to_write(data);
+        let meta = self.meta_to_write(data, times);
         if sleep && let Some(r) = self.flush_sleeping(&meta) {
             return r;
         }
@@ -4175,13 +4257,32 @@ impl ExtFs {
         Ok(committed)
     }
 
-    /// いま書くメタデータのブロック
-    fn meta_to_write(&self, data: bool) -> Vec<u64> {
+    /// いま書くメタデータのブロック (番号の順)。時刻だけのものは times のぶんだけ
+    fn meta_to_write(&self, data: bool, times: &Times) -> Vec<u64> {
         let c = self.cache.borrow();
-        if data && c.dirty.iter().all(|b| c.times.contains(b)) {
+        times.next.set(0);
+        // times は dirty の一部
+        if data && c.dirty.len() == c.times.len() {
             return Vec::new();
         }
-        c.dirty.iter().copied().collect()
+        let (mut out, mut left) = (Vec::with_capacity(c.dirty.len() - c.times.len() + times.max.min(c.times.len())), times.max);
+        let mut late = c.times.iter().peekable();
+        for &b in &c.dirty {
+            if late.next_if_eq(&&b).is_some() && b != times.only {
+                if b < times.from {
+                    continue;
+                }
+                if left == 0 {
+                    if times.next.get() == 0 {
+                        times.next.set(b);
+                    }
+                    continue;
+                }
+                left -= 1;
+            }
+            out.push(b);
+        }
+        out
     }
 
     /// メタデータを書く。答えは、ジャーナルにコミットしたか
@@ -4215,7 +4316,7 @@ impl ExtFs {
         if self.ro || self.flushing.get() != 0 {
             return Ok(());
         }
-        self.flush_inner(false, false)?;
+        self.flush_inner(false, false, &Times::all())?;
         self.journal_settle()
     }
 
@@ -5948,16 +6049,11 @@ impl ExtFs {
     // [lockless]
     fn dirty_level(&self) -> u8 {
         let level = |j: &Option<jbd2::Journal>, c: &Cache| {
-            let limit = match j.as_ref() {
-                Some(j) => (j.capacity() / 4).min(512),
-                None => 512,
-            };
-            let data_limit = data_limit(self.bsize, c.map.len());
             // いくつもの CPU がいっしょに書くので、のこりに 1 つ 16 ずつ
-            let (meta, data) = (c.dirty.len() + 16 * crate::smp::MAXCPU, c.data.len());
-            if meta >= 2 * limit || data >= 2 * data_limit {
+            let (meta, data, data_limit) = self.backlog(j, c, 16 * crate::smp::MAXCPU);
+            if meta >= 2 || data >= 2 * data_limit {
                 2
-            } else if meta >= limit || data >= data_limit || crate::timer::coarse_ticks() >= self.last_flush.get() + 5 * crate::timer::HZ {
+            } else if meta >= 1 || data >= data_limit || crate::timer::coarse_ticks() >= self.last_flush.get() + 5 * crate::timer::HZ {
                 1
             } else {
                 0
@@ -7600,6 +7696,7 @@ impl Inode for ExtInode {
             let mut c = self.fs.cache.borrow_mut();
             if c.map.contains_key(&b) {
                 c.dirty.remove(&b);
+                c.times.remove(&b);
                 c.data.insert(b);
             }
         }

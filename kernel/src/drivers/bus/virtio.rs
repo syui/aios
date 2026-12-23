@@ -53,6 +53,8 @@ const F_RING_RESET: u64 = 1 << 40;
 
 pub const DESC_NEXT: u16 = 1;
 pub const DESC_WRITE: u16 = 2;
+/// addr は記述子の表 (F_INDIRECT_DESC)
+pub const DESC_INDIRECT: u16 = 4;
 
 #[derive(Clone, Copy)]
 pub struct Mmio {

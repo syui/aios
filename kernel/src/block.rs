@@ -723,8 +723,16 @@ fn set_read_only(p: &Part, on: bool) {
     }
 }
 
-/// 区画 p の中の sector から読む
+/// 区画 p の中の sector から読む。virtio、NVMe、SD は回って待つ (呼ぶ人が、眠れないところかもしれない)
 pub fn read_part(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
+    part_read(p, sector, buf, false)
+}
+
+pub fn write_part(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
+    part_write(p, sector, buf, false)
+}
+
+fn part_read(p: &Part, sector: u64, buf: &mut [u8], sleep: bool) -> Result<(), i64> {
     let _p = crate::prof::span("block:read");
     if sector + (buf.len() / SECTOR) as u64 > p.len {
         return Err(-5);
@@ -734,13 +742,13 @@ pub fn read_part(p: &Part, sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     }
     let t0 = crate::timer::uptime_ns();
     crate::trace::blk(false, p.start + sector, (buf.len() / SECTOR) as u64);
-    let r = raw_read(dev()?, p.start + sector, buf);
+    let r = if sleep { raw_read_wait(dev()?, p.start + sector, buf) } else { raw_read(dev()?, p.start + sector, buf) };
     crate::trace::blk_done(t0);
     count(p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0);
     r
 }
 
-pub fn write_part(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
+fn part_write(p: &Part, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
     let _p = crate::prof::span("block:write");
     if sector + (buf.len() / SECTOR) as u64 > p.len || crate::debug::should_fail_io() {
         return Err(-5);
@@ -753,7 +761,7 @@ pub fn write_part(p: &Part, sector: u64, buf: &[u8]) -> Result<(), i64> {
     }
     let t0 = crate::timer::uptime_ns();
     crate::trace::blk(true, p.start + sector, (buf.len() / SECTOR) as u64);
-    let r = raw_write(dev()?, p.start + sector, buf);
+    let r = if sleep { raw_write_wait(dev()?, p.start + sector, buf) } else { raw_write(dev()?, p.start + sector, buf) };
     crate::trace::blk_done(t0);
     count(p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0);
     r
@@ -1658,9 +1666,15 @@ pub fn blk_size(p: &Part) -> usize {
     p.len as usize * SECTOR
 }
 
+/// ディスクを開いて読み書きするところ (read、write): プロセスの中なら、眠って待つ (前は大きなロックを持ったまま回ったので、
+/// dd や mkfs のあいだ、ほかが止まった)
+fn may_sleep() -> bool {
+    crate::proc::try_current().is_some() && crate::smp::holding()
+}
 
 fn blk_read(p: &Part, off: usize, dst: &mut [u8]) -> Result<usize, i64> {
     let n = dst.len().min(blk_size(p).saturating_sub(off));
+    let sleep = may_sleep();
     let mut sec = [0u8; SECTOR];
     let mut done = 0;
     while done < n {
@@ -1668,10 +1682,10 @@ fn blk_read(p: &Part, off: usize, dst: &mut [u8]) -> Result<usize, i64> {
         let (s, skip) = ((pos / SECTOR) as u64, pos % SECTOR);
         if skip == 0 && n - done >= SECTOR {
             let len = ((n - done) / SECTOR * SECTOR).min(BLK_CHUNK);
-            read_part(p, s, &mut dst[done..done + len])?;
+            part_read(p, s, &mut dst[done..done + len], sleep)?;
             done += len;
         } else {
-            read_part(p, s, &mut sec)?;
+            part_read(p, s, &mut sec, sleep)?;
             let len = (SECTOR - skip).min(n - done);
             dst[done..done + len].copy_from_slice(&sec[skip..skip + len]);
             done += len;
@@ -1686,6 +1700,7 @@ fn blk_write(p: &Part, off: usize, src: &[u8]) -> Result<usize, i64> {
     if n == 0 && !src.is_empty() {
         return Err(-ENOSPC);
     }
+    let sleep = may_sleep();
     let mut sec = [0u8; SECTOR];
     let mut done = 0;
     while done < n {
@@ -1693,14 +1708,14 @@ fn blk_write(p: &Part, off: usize, src: &[u8]) -> Result<usize, i64> {
         let (s, skip) = ((pos / SECTOR) as u64, pos % SECTOR);
         if skip == 0 && n - done >= SECTOR {
             let len = ((n - done) / SECTOR * SECTOR).min(BLK_CHUNK);
-            write_part(p, s, &src[done..done + len])?;
+            part_write(p, s, &src[done..done + len], sleep)?;
             done += len;
         } else {
             // セクタの一部: 読んでから書く
-            read_part(p, s, &mut sec)?;
+            part_read(p, s, &mut sec, sleep)?;
             let len = (SECTOR - skip).min(n - done);
             sec[skip..skip + len].copy_from_slice(&src[done..done + len]);
-            write_part(p, s, &sec)?;
+            part_write(p, s, &sec, sleep)?;
             done += len;
         }
     }

@@ -936,6 +936,8 @@ fn ata_file(i: &crate::ahci::Ident, f: &str) -> Option<Vec<u8>> {
     };
     Some(match f {
         "blacklist" => b"\n".to_vec(),
+        // NCQ の深さ (NCQ なしなら 1: Linux の ata_scsi_dev_config)
+        "queue_depth" => format!("{}\n", i.depth).into_bytes(),
         "queue_type" => b"simple\n".to_vec(),
         "serial" => format!("{}\n", i.serial).into_bytes(),
         "wwid" => format!("t10.ATA     {}{}\n", model, serial).into_bytes(),
