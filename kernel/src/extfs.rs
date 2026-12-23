@@ -1030,9 +1030,8 @@ pub struct ExtFs {
     adirty: Shared<AllocDirty>,
     cache: Shared<Cache>,
     journal: Shared<Option<jbd2::Journal>>,
-    /// 眠って書く書き出し (flush_sleeping) のとちゅう: ジャーナルに入れたときのスーパーブロック (回復の印を立てる・
-    /// 消すのは、いまのものでなくこれに: jbd2 の set_recover)
-    sb_disk: Shared<Option<Vec<u8>>>,
+    /// ディスクの本当の場所にあるスーパーブロック (回復の印を立てる・消すのは、いまのものでなくこれに: jbd2 の set_recover)
+    sb_disk: Shared<Vec<u8>>,
     /// 最後に書き出した時刻 (ticks)
     last_flush: ACell,
     /// 大きなロックなしの道が、書き出しのスレッドを起こした (fast_room。書き出しのはじめに落とす)
@@ -1646,7 +1645,7 @@ impl ExtFs {
             }),
             late: late::State::new(),
             journal: Shared::new(None),
-            sb_disk: Shared::new(None),
+            sb_disk: Shared::new(Vec::new()),
             last_flush: ACell::new(0),
             flush_kicked: core::sync::atomic::AtomicBool::new(false),
             users: Shared::new(BTreeMap::new()),
@@ -2255,11 +2254,20 @@ impl ExtFs {
         if self.bsize == 1024 { (1, 0) } else { (0, 1024) }
     }
 
-    /// キャッシュにあるスーパーブロックの入ったブロックを data に合わせる
-    fn sync_sb_cache(&self, data: &[u8]) {
+    /// キャッシュにある、スーパーブロックの入ったブロックの、スーパーブロックのところ (なければ何もしない)
+    fn sb_cached(&self, f: impl FnOnce(&mut [u8])) {
         let (b, off) = self.sb_block();
         if let Some(&p) = self.cache.borrow().map.get(&b) {
-            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), p.add(off), 1024) };
+            // SAFETY: キャッシュのページは 1 ブロック (bsize) ぶんで、off + 1024 はその中。表を借りているあいだは返されない
+            f(unsafe { core::slice::from_raw_parts_mut(p.add(off), 1024) });
+        }
+    }
+
+    /// blk を本当の場所へ書いた。スーパーブロックの入ったものなら、その中身 (d) を覚える (sb_disk)
+    fn sb_written(&self, blk: u64, d: &[u8]) {
+        let (b, off) = self.sb_block();
+        if blk == b {
+            *self.sb_disk.borrow_mut() = d[off..off + 1024].to_vec();
         }
     }
 
@@ -3646,6 +3654,15 @@ impl ExtFs {
             let mut a = self.adirty.borrow_mut();
             (core::mem::take(&mut a.sb), core::mem::take(&mut a.gd))
         };
+        // はじめて書くなら、回復の印を (このあとのスーパーブロックの写しに入るように、ここで)
+        if (sb_dirty || !gd_dirty.is_empty() || !self.cache.borrow().dirty.is_empty())
+            && let Err(e) = self.journal_mark()
+        {
+            let mut a = self.adirty.borrow_mut();
+            a.sb |= sb_dirty;
+            a.gd.extend(gd_dirty);
+            return Err(e);
+        }
         let mut gdt_blocks = BTreeSet::new();
         for g in gd_dirty {
             self.gd_csum(g);
@@ -3720,11 +3737,32 @@ impl ExtFs {
             if self.journal_commit(jr, meta)? {
                 self.cache.borrow_mut().commits += 1;
                 self.write_blocks(meta)?;
+                self.sb_cached_written(meta);
                 return self.journal_done(jr, false).map(|_| true);
             }
+            self.journal_bypass(jr)?;
         }
         // ジャーナルがない (ext2 など) か、1 つのトランザクションに入りきらない
-        self.write_blocks(meta).map(|_| false)
+        self.write_blocks(meta)?;
+        self.sb_cached_written(meta);
+        Ok(false)
+    }
+
+    /// meta をキャッシュから本当の場所へ書いた (sb_written)
+    fn sb_cached_written(&self, meta: &[u64]) {
+        if meta.contains(&self.sb_block().0) {
+            self.sb_cached(|img| *self.sb_disk.borrow_mut() = img.to_vec());
+        }
+    }
+
+    /// みな書いて、ジャーナルを空にし、回復の印を消す (きれいに止める: jbd2 の journal_settle)。書けないものがのこれば、印はのこす
+    pub fn settle(&self) -> Result<(), i64> {
+        let _e = fs_lock();
+        if self.ro || self.flushing.get() != 0 {
+            return Ok(());
+        }
+        self.flush_inner(false, false)?;
+        self.journal_settle()
     }
 
     fn flush_chan(&self) -> usize {
@@ -3828,15 +3866,11 @@ impl ExtFs {
             (data, pages)
         };
         let mut jr = self.journal.borrow_mut().take().expect("extfs: journal went away before a sleeping flush");
-        // いまのスーパーブロックは、写しをとったときのもの (変えたものには adirty.sb の印があり、上でキャッシュのブロックに
-        // 写してある)。眠っているあいだに変わっても、ディスクへ直接書くのはこれ
-        *self.sb_disk.borrow_mut() = Some(self.sb.borrow().clone());
         self.flushing.set(1);
         self.flush_seq.inc();
         let t0 = crate::timer::uptime_ns();
         let r = self.flush_sleeping_io(&mut jr, &pages, &snap).map(|_| !snap.is_empty());
         *self.journal.borrow_mut() = Some(jr);
-        *self.sb_disk.borrow_mut() = None;
         self.flushing.set(0);
         self.commit_done(t0);
         self.flush_done.set((self.flush_seq.get(), r));
@@ -3910,48 +3944,31 @@ impl ExtFs {
         if snap.is_empty() {
             return Ok(());
         }
-        // 2. メタデータをジャーナルへ (コミットして、回復の印を立てる)。入りきることは確かめてある
+        // 2. メタデータをジャーナルへ (コミットする)。入りきることは確かめてある
         if !self.journal_commit_snap(jr, snap, true)? {
             return Err(-EIO);
         }
-        // 3. メタデータを本当の場所へ (写しから)。スーパーブロックの入ったブロックは、写しのスーパーブロックのところを
-        //    回復の印を立てたもの (sb_disk) にして (印のないものを書くと、ほかを書き終える前に印が消え、こわれたときに
-        //    ジャーナルが再生されない。いまのキャッシュのものは、眠っているあいだにほかが変えたものが入っている)
-        let (sbb, sbo) = self.sb_block();
-        let with_sb = |b: u64, d: &[u8]| -> Vec<u8> {
-            let mut v = d.to_vec();
-            if b == sbb
-                && let Some(img) = self.sb_disk.borrow().as_ref()
-            {
-                v[sbo..sbo + 1024].copy_from_slice(&img[..1024]);
-            }
-            v
-        };
+        // 3. メタデータを本当の場所へ (写しから)。写しのスーパーブロックには回復の印がある (journal_mark)
         let mut i = 0;
         while i < snap.len() {
             let j = run_end(i, snap.len(), &|k| snap[k].0);
             let mut buf = Vec::new();
             if j - i > 1 && buf.try_reserve_exact((j - i) * self.bsize).is_ok() {
-                for (b, d) in &snap[i..j] {
-                    if *b == sbb {
-                        buf.extend_from_slice(&with_sb(*b, d));
-                    } else {
-                        buf.extend_from_slice(d);
-                    }
+                for (_, d) in &snap[i..j] {
+                    buf.extend_from_slice(d);
                 }
                 jbd2::bwrite(snap[i].0 * spb, &buf, true)?;
             } else {
                 for (b, d) in &snap[i..j] {
-                    if *b == sbb {
-                        jbd2::bwrite(b * spb, &with_sb(*b, d), true)?;
-                    } else {
-                        jbd2::bwrite(b * spb, d, true)?;
-                    }
+                    jbd2::bwrite(b * spb, d, true)?;
                 }
             }
             i = j;
         }
-        // 4. ジャーナルを空に (回復の印も外す)
+        for (b, d) in snap {
+            self.sb_written(*b, d);
+        }
+        // 4. ジャーナルの頭を次へ
         self.journal_done(jr, true)
     }
 
@@ -7594,6 +7611,12 @@ impl Inode for ExtInode {
 
     fn sync_alone(&self) -> bool {
         true
+    }
+
+    fn settle(&self) {
+        if let Err(e) = self.fs.settle() {
+            println!("extfs: cannot mark the file system clean: error {}", e);
+        }
     }
 
     fn max_bytes(&self) -> u64 {

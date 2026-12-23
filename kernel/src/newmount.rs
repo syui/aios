@@ -185,7 +185,7 @@ impl FsCtx {
         }
         let ro = core::mem::take(&mut *self.p.borrow_mut()).ro;
         if let (Some(ro), Some(r)) = (ro, self.root.borrow().as_ref()) {
-            vfs::set_sb_ro(r.id().0, ro);
+            vfs::remount_sb(r, ro)?;
         }
         Ok(0)
     }

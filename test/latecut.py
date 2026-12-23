@@ -136,7 +136,7 @@ def main():
             f.write(data[-(LIST - 4096):] + b"\0" * 4096)
         copy(img, look)
         why += ["e2fsck: " + x for x in fsck(look, "-fy")[:6]]
-        text2 = boot(kernel, img, lambda d: ["-drive", "if=none,id=d,format=raw,file=" + d, "-device", "virtio-blk-pci,drive=d"], lambda b: b"latecut: done" in b, 300)
+        text2 = boot(kernel, img, lambda d: ["-drive", "if=none,id=d,format=raw,file=" + d, "-device", "virtio-blk-pci,drive=d"], lambda b: b"latecut: done" in b and b"power off" in b or b"panic" in b, 300)
         open(os.path.join(out, "check.log"), "w").write(text2)
         why += re.findall(r"^FAIL .*", text2, re.M)[:6]
         m = re.search(r"^latecut: (\d+) synced, .*", text2, re.M)

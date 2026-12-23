@@ -97,6 +97,8 @@ jobs:
         # 書いているとちゅうに電源が切れても、fsync できたものはみなあり、ほかのファイルの古い中身は見えないか
         run: |
           AIOS_ACCEL=kvm python3 test/latecut.py 8
+          # どこで電源が切れても、e2fsck が直すものはないか (書いた順のどこでも、ディスクのキャッシュが順を入れかえても)
+          AIOS_ACCEL=kvm python3 test/everycut.py 600
           # ほかの人の FLUSH が出ているあいだの fsync も、自分の分が着くのを待つか
           AIOS_ACCEL=kvm python3 test/flushwait.py
 

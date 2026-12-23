@@ -3119,6 +3119,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     // 変わったものがなければすぐ終わる
     let _ = crate::vfs::sync_all_wait();
     crate::vfs::sync_all();
+    crate::vfs::settle_all();
     println!("aios: {}", if off { "power off" } else { "restart" });
     for h in &AT_REBOOT {
         let f = h.load(Ordering::Acquire);

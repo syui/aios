@@ -141,6 +141,13 @@ test/fchroot.c は root で Linux と 8 行同じ。
   - 書き残しが 1 MiB までなら、みな先に書く (1 回ですむ)。ジャーナルのない ext4 も、みな
   - 分けた extent が入りきらないときは、根なら 1 段深くし、葉なら、その extent ののこりを先に書く
   - たしかめは test/latecut.py (書いているとちゅうで電源を切り、e2fsck と、起こしなおして中身を見る)
+- **ジャーナルと回復の印** (kernel/src/jbd2.rs): Linux と同じく、はじめて書くときにスーパーブロックに needs_recovery を立て、
+  きれいに止めるとき (`mount -o remount,ro`、reboot(2)) に、ジャーナルを空にしてから消す。だから、動いているあいだの像を外から
+  見ると、いつも印がある (e2fsck -n は journal recovery をとばすと言う)。ジャーナルは輪のように使い、頭は、次に書くところを
+  先に指しておく。ジャーナルに入れたもの、コミットのブロック、本当の場所へ書いたもの、の順がディスクのキャッシュの中でも
+  守られるように、あいだに FLUSH を入れる
+  - たしかめは test/everycut.py: ディスクへの書きこみをみな記録し、書いた順のどこで切れても、さいごの FLUSH からあとのものが
+    でたらめに半分消えても、e2fsck -fy がジャーナルの再生と orphan の片づけのほかに何も直さないこと
 - sync_file_range: Linux の fs/sync.c の答えと順。書き出しは fsync と同じ (PostgreSQL の initdb と checkpointer が使う)。
   test/syncrange.c は Linux と 20 行同じ
 - vmsplice (splice.rs、extra): Linux の fs/splice.c と同じ順で flags、fd (O_PATH や読めも書けもしない口は EBADF)、iovec (1024
@@ -528,4 +535,6 @@ MS_RDONLY の新しい tmpfs はファイルシステムも読むだけ (SB_RDON
 (do_remount)。ファイルシステムを変えられるのは、それを作ったユーザーの namespace の CAP_SYS_ADMIN だけ (vfs::may_change_sb。
 Linux の s_user_ns。部屋の中の root が外の ext4 を読むだけにすると、外のみなが書けなくなる)。no_new_privs で作ったマウントの
 namespace からは、そこで作った tmpfs も。remount はマウントの印 (noexec、nosuid、nodev、atime) もわたされたものに置きかえ、atime の
-しかたを言わなければそれだけ前のまま (path_mount)。remount するマウントもパスで決める。ちがい: size と nr_inodes の上限は見ない (どの tmpfs も RAM の半分まで)。
+しかたを言わなければそれだけ前のまま (path_mount)。remount するマウントもパスで決める (はじめの / も)。ファイルシステムを
+読むだけにするのは、書ける口で開いたファイルか、消したのにまだ開いているファイルがあれば EBUSY (vfs::remount_sb。Linux の
+sb_prepare_remount_readonly)。test/remountro.c は Linux と 21 行同じ。ちがい: size と nr_inodes の上限は見ない (どの tmpfs も RAM の半分まで)。

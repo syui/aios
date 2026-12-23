@@ -2,8 +2,14 @@
 //
 // flush のたびに、書きかえたメタデータのブロックを 1 つのトランザクションとして
 // ジャーナルに書き (記述ブロック + ブロックの写し + コミットブロック)、それから
-// 本当の場所へ書き、ジャーナルを空に戻す (data=ordered: ファイルの中身は先に直接書く)。
+// 本当の場所へ書き、ジャーナルの頭を次へ進める (data=ordered: ファイルの中身は先に直接書く)。
 // マウントのときに書きかけのトランザクションが残っていれば、それを再生する。
+//
+// Linux と同じく、書いているあいだはずっと ext4 のスーパーブロックに回復の印 (needs_recovery) を立てておき、きれいに
+// 止めるとき (読むだけにする、電源を切る: journal_settle) に、ジャーナルを空にしてから消す。ジャーナルのスーパーブロックは、
+// 次のトランザクションを書くところと番号を先に指しておくので (そこにまだなければ、再生するものがないだけ)、コミットのたびに
+// 書かなくてよい。前はコミットのたびに印を立てて消していて、印といっしょに、まだコミットしていない空きの数と orphan の頭が
+// 先に行き、ディスクのキャッシュが順を入れかえると、ジャーナルに中身があるのに印がなかった (test/everycut.py)
 //
 // ジャーナルの中はビッグエンディアン。metadata_csum のファイルシステムでは Linux と同じく
 // CSUM_V3 (crc32c) を使う。
@@ -43,6 +49,17 @@ pub struct Journal {
     maxlen: u32,
     /// 次のトランザクションの番号
     seq: u32,
+    /// 次のトランザクションを書くところ。first から maxlen の前までを輪のように使う
+    head: u32,
+    /// ディスクにあるかもしれないジャーナルのスーパーブロックが、指しているかもしれない、いちばん前のところから head までの
+    /// 長さ。そこには上書きしない (前のものが再生されるかもしれない)。スーパーブロックを書いて (moved)、FLUSH がすめば 0
+    live: u32,
+    /// head を指すスーパーブロックを書いた (FLUSH はまだ)
+    moved: bool,
+    /// 回復の印を立ててある
+    marked: bool,
+    /// コミットがとちゅうでしくじった: 前の試しののこりが head にある
+    torn: bool,
     uuid: [u8; 16],
     v3: bool,
     bit64: bool,
@@ -52,12 +69,12 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// 1 つのトランザクションに使えるブロックの数
     /// 次のトランザクションの番号 (/proc/ai/fs)
     pub fn seq(&self) -> u32 {
         self.seq
     }
 
+    /// 1 つのトランザクションに使えるブロックの数
     // [lockless]
     pub fn capacity(&self) -> usize {
         (self.maxlen - self.first) as usize
@@ -86,6 +103,18 @@ impl Journal {
         let per_desc = (bsize - 12 - tail - 16) / self.tag_bytes();
         self.first as usize + meta.div_ceil(per_desc) + meta + 1 <= self.maxlen as usize
     }
+
+    /// 輪の中で、lb の i 先
+    fn at(&self, lb: u32, i: usize) -> u32 {
+        self.first + ((lb - self.first) as usize + i).rem_euclid(self.capacity()) as u32
+    }
+
+    /// FLUSH がすんだ: 書いておいたスーパーブロックはディスクに
+    fn flushed(&mut self) {
+        if core::mem::take(&mut self.moved) {
+            self.live = 0;
+        }
+    }
 }
 
 impl ExtFs {
@@ -94,14 +123,14 @@ impl ExtFs {
         bwrite(j.blocks[lb as usize] * spb, data, sleep)
     }
 
-    /// lb から続くブロックを書く。ディスクの上で続いているところは 1 回の要求にまとめる
+    /// lb から (輪のように) 続くブロックを書く。ディスクの上で続いているところは 1 回の要求にまとめる
     fn jwrite_blocks(&self, j: &Journal, lb: u32, blocks: &[Vec<u8>], sleep: bool) -> Result<(), i64> {
         let spb = (self.bsize / crate::block::SECTOR) as u64;
         let mut i = 0;
         while i < blocks.len() {
-            let start = j.blocks[lb as usize + i];
+            let start = j.blocks[j.at(lb, i) as usize];
             let mut k = i + 1;
-            while k < blocks.len() && j.blocks[lb as usize + k] == start + (k - i) as u64 && k - i < 64 {
+            while k < blocks.len() && j.blocks[j.at(lb, k) as usize] == start + (k - i) as u64 && k - i < 64 {
                 k += 1;
             }
             let buf: Vec<u8> = blocks[i..k].concat();
@@ -174,7 +203,13 @@ impl ExtFs {
         let mut j = Journal {
             first: be32(&sb, 0x14),
             maxlen: be32(&sb, 0x10).min(nblocks),
-            seq: be32(&sb, 0x18),
+            // Linux の jbd2_journal_recover と同じく 1 つとばす (前にこの番号で書きかけたものが残っているかもしれない)
+            seq: be32(&sb, 0x18).wrapping_add(1),
+            head: be32(&sb, 0x14),
+            live: 0,
+            moved: false,
+            marked: false,
+            torn: false,
             v3: incompat & INCOMPAT_CSUM_V3 != 0,
             bit64: incompat & INCOMPAT_64BIT != 0,
             seed: crc32c(!0, &uuid),
@@ -203,44 +238,76 @@ impl ExtFs {
             j.bit64 = bit64;
             self.write_jsb(&mut j, false).map_err(|_| "write error")?;
         }
-        // 回復の印が残っていれば消す
+        // 回復の印が残っていれば消す (はじめて書くときに、また立てる: journal_mark)
+        *self.sb_disk.borrow_mut() = self.sb.borrow().clone();
         let recover = super::u32_at(&self.sb.borrow(), 96) & INCOMPAT_RECOVER != 0;
         if recover {
-            self.set_recover(false, false).map_err(|_| "write error")?;
+            self.set_recover(false).map_err(|_| "write error")?;
         }
         Ok(Some(j))
     }
 
-    /// ext4 のスーパーブロックの needs_recovery を立てる / 消す (直接ディスクへ)
-    fn set_recover(&self, on: bool, sleep: bool) -> Result<(), i64> {
-        // 眠って書く書き出しのとちゅう (sb_disk がある): いまのスーパーブロックには、眠っているあいだにほかが変えた
-        // もの (まだジャーナルを通していない空きの数や orphan の頭) が入っている。それを直接書くと、指す先の inode が
-        // まだディスクにないまま頭だけが行く (e2fsck: corrupted orphan linked list)。ジャーナルに入れたときの写しに
-        // 印だけ立てて書く (いまのものとキャッシュは変えない: 次の書き出しが、ジャーナルを通して書く)
-        if let Some(img) = self.sb_disk.borrow_mut().as_mut() {
+    /// ext4 のスーパーブロックの needs_recovery を立てる / 消す (直接ディスクへ)。いまのスーパーブロックには、まだジャーナルを
+    /// 通していない空きの数や orphan の頭が入っている。それを書くと、指す先の inode がまだディスクにないまま頭だけが行くので、
+    /// ディスクにあるもの (sb_disk) の印だけを変えて書く
+    fn set_recover(&self, on: bool) -> Result<(), i64> {
+        let flag = |img: &mut [u8]| {
             let v = super::u32_at(img, 96);
             super::put32(img, 96, if on { v | INCOMPAT_RECOVER } else { v & !INCOMPAT_RECOVER });
             if self.csum {
                 let c = crc32c(!0, &img[..0x3fc]);
                 super::put32(img, 0x3fc, c);
             }
-            let data = img.clone();
-            return bwrite(2, &data, sleep);
-        }
-        let data = {
-            let mut sb = self.sb.borrow_mut();
-            let v = super::u32_at(&sb, 96);
-            super::put32(&mut sb, 96, if on { v | INCOMPAT_RECOVER } else { v & !INCOMPAT_RECOVER });
-            if self.csum {
-                let c = crc32c(!0, &sb[..0x3fc]);
-                super::put32(&mut sb, 0x3fc, c);
-            }
-            sb.clone()
         };
-        bwrite(2, &data, sleep)?;
-        // キャッシュにあるスーパーブロックの入ったブロックにも映す
-        self.sync_sb_cache(&data);
+        let data = {
+            let mut d = self.sb_disk.borrow_mut();
+            flag(&mut d);
+            d.clone()
+        };
+        bwrite(2, &data, false)?;
+        // これから書くもの (いまのものと、キャッシュにある、その入ったブロック) にも
+        flag(&mut self.sb.borrow_mut());
+        self.sb_cached(|img| flag(img));
         Ok(())
+    }
+
+    /// はじめて書く前に: 回復の印を立て、ジャーナルのスーパーブロックに、次のトランザクションを書くところを指させる。印が先に
+    /// ディスクへ行くように、あいだで FLUSH する (マウントして、きれいに止めるまでに 1 度だけ)。書くものの写しをとる前に呼ぶ
+    /// (写しのスーパーブロックにも印が入るように)
+    pub(super) fn journal_mark(&self) -> Result<(), i64> {
+        let mut j = self.journal.borrow_mut();
+        let Some(j) = j.as_mut().filter(|j| !j.marked) else { return Ok(()) };
+        self.set_recover(true)?;
+        crate::block::flush(false)?;
+        self.journal_point(j, false)?;
+        j.marked = true;
+        Ok(())
+    }
+
+    /// ジャーナルのスーパーブロックを、次のトランザクションを書くところ (head と seq) に
+    fn journal_point(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
+        put_be32(&mut j.sb, 0x1c, j.head);
+        put_be32(&mut j.sb, 0x18, j.seq);
+        self.write_jsb(j, sleep)?;
+        j.moved = true;
+        Ok(())
+    }
+
+    /// きれいに止める (読むだけにする、電源を切る): ジャーナルを空にしてから、回復の印を消す。みな書き終えたあとに呼ぶ。
+    /// このあとまた書けば、また印が立つ
+    pub(super) fn journal_settle(&self) -> Result<(), i64> {
+        let mut j = self.journal.borrow_mut();
+        let Some(j) = j.as_mut().filter(|j| j.marked) else { return Ok(()) };
+        crate::block::flush(false)?;
+        put_be32(&mut j.sb, 0x1c, 0);
+        put_be32(&mut j.sb, 0x18, j.seq);
+        self.write_jsb(j, false)?;
+        crate::block::flush(false)?;
+        j.live = 0;
+        j.moved = false;
+        j.marked = false;
+        self.set_recover(false)?;
+        crate::block::flush(false)
     }
 
     /// 残っているトランザクションを本当の場所へ書き、ジャーナルを空にする
@@ -346,11 +413,14 @@ impl ExtFs {
             crate::block::write(target * spb, &d)?;
             replayed += 1;
         }
-        println!("extfs: journal replayed {} blocks (up to transaction {})", replayed, seq.wrapping_sub(1));
+        if replayed > 0 {
+            println!("extfs: journal replayed {} blocks (up to transaction {})", replayed, seq.wrapping_sub(1));
+        }
         crate::block::flush(false)?;
+        // 書きかけのトランザクションがこの番号で残っているかもしれないので、1 つとばす (Linux の ++info.end_transaction)
+        j.seq = seq.wrapping_add(1);
         put_be32(&mut j.sb, 0x1c, 0);
-        put_be32(&mut j.sb, 0x18, seq);
-        j.seq = seq;
+        put_be32(&mut j.sb, 0x18, j.seq);
         self.write_jsb(j, false)?;
         // スーパーブロックとグループディスクリプタは再生で変わったかもしれないので読みなおす
         let mut sb = vec![0u8; 1024];
@@ -387,8 +457,21 @@ impl ExtFs {
         if j.first as usize + total > j.maxlen as usize {
             return Ok(false);
         }
-        let seq = j.seq;
-        let start = j.first;
+        let (seq, start) = (j.seq, j.head);
+        // 前のトランザクション (まだ再生されるかもしれない) に重なるなら、頭が進んだことを先にディスクへ
+        if j.live as usize + total > j.capacity() {
+            if !j.moved {
+                self.journal_point(j, sleep)?;
+            }
+            crate::block::flush(sleep)?;
+            j.flushed();
+        }
+        if j.torn {
+            self.jwrite(j, start, &vec![0u8; self.bsize], sleep)?;
+            crate::block::flush(sleep)?;
+            j.flushed();
+        }
+        j.torn = true;
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(total);
         for chunk in snap.chunks(per_desc) {
             let mut desc = vec![0u8; self.bsize];
@@ -452,30 +535,36 @@ impl ExtFs {
             // ディスクへ送ってから。Linux の jbd2 のコミットのブロックの REQ_PREFLUSH)
             self.jwrite_blocks(j, start, &out, sleep)?;
             crate::block::flush(sleep)?;
-            self.jwrite(j, start + out.len() as u32, &commit, sleep)?;
+            j.flushed();
+            self.jwrite(j, j.at(start, out.len()), &commit, sleep)?;
         }
-        // ここでトランザクションは確かになる: 回復の印を立ててから、ジャーナルの頭を指す。逆の順だと、そのあいだで電源が
-        // 切れたとき、ジャーナルに中身があるのに印がない (e2fsck: needs_recovery flag is clear, but journal has data。
-        // 2026-11-14 の test/powercut.sh で 18 回に 2 回)。この順なら、切れても「印があってジャーナルが空」で、e2fsck も
-        // aios のマウントもだまって印を消す (Linux はマウントしているあいだずっと印を立てておく)
-        self.set_recover(true, sleep)?;
-        put_be32(&mut j.sb, 0x1c, j.first);
-        put_be32(&mut j.sb, 0x18, seq);
-        self.write_jsb(j, sleep)?;
-        // コミットと回復の印がディスクのキャッシュからディスクへ行ってから、本当の場所へ書く (Linux のコミットの
-        // ブロックの REQ_FUA。fsync はここで確かになる)
+        // コミットがディスクのキャッシュからディスクへ行ってから、本当の場所へ書く (Linux のコミットのブロックの REQ_FUA)。
+        // トランザクションと fsync は、ここで確かになる
         crate::block::flush(sleep)?;
+        j.flushed();
+        j.torn = false;
+        j.live += total as u32;
+        j.head = j.at(start, total);
+        j.seq = seq.wrapping_add(1);
         Ok(true)
     }
 
-    /// 本当の場所へ書き終えたら、ジャーナルを空に戻す
+    /// 本当の場所へ書き終えたら、ジャーナルの頭を次へ
     pub(super) fn journal_done(&self, j: &mut Journal, sleep: bool) -> Result<(), i64> {
         // 本当の場所へ書いたものがディスクへ行ってから (Linux の jbd2_cleanup_journal_tail の flush)
         crate::block::flush(sleep)?;
-        j.seq = j.seq.wrapping_add(1);
-        put_be32(&mut j.sb, 0x1c, 0);
-        put_be32(&mut j.sb, 0x18, j.seq);
-        self.write_jsb(j, sleep)?;
-        self.set_recover(false, sleep)
+        self.journal_point(j, sleep)
+    }
+
+    /// ジャーナルを通さずに本当の場所へ書く前に: 前のトランザクションが、そのあとに再生されて上書きしないように
+    pub(super) fn journal_bypass(&self, j: &mut Journal) -> Result<(), i64> {
+        crate::block::flush(false)?;
+        j.flushed();
+        if j.live > 0 {
+            self.journal_point(j, false)?;
+            crate::block::flush(false)?;
+            j.flushed();
+        }
+        Ok(())
     }
 }

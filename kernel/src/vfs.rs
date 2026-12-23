@@ -646,6 +646,8 @@ pub trait Inode {
     }
     /// マウントがどの名前空間からもなくなった (Linux の kill_sb: FUSE はつながりを切る)
     fn unmounted(&self) {}
+    /// もう書かない (読むだけにした、電源を切る): みな書いて、きれいに止めた印をつける (ext4: extfs の settle)
+    fn settle(&self) {}
     /// umount2 の MNT_FORCE: 外せるかを見る前に (Linux の umount_begin: FUSE はつながりを切り、答えを待つ人を起こす)
     fn umount_begin(&self) {}
 }
@@ -1462,26 +1464,82 @@ pub fn mounted(path: &str) -> bool {
 
 /// path にかぶせてあるもの (いちばん上) の印を attrs (ATTR_RDONLY も) に (mount -o remount,ro。Linux の do_reconfigure_mnt と
 /// do_remount の set_mount_attributes: 前の印は残らない)。keep_atime なら atime のしかたは前のまま。sb なら
-/// ファイルシステムも読むだけに / 書けるように
+/// ファイルシステムも読むだけに / 書けるように (Linux の順: 印を外せるか、ファイルシステム、それからマウントの印)
 pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool) -> Result<(), i64> {
     let ns = current_mnt();
     let ro = attrs & ATTR_RDONLY != 0;
-    let fs = {
+    let want = |m: &Mount| attrs | if keep_atime { m.attrs & (ATTR_ATIME | ATTR_NODIRATIME) } else { 0 };
+    // path のマウントに f を。前は根の inode でさがしていたので、bind した (根が同じ) あとのほうを変えていた。
+    // はじめの根は表にないので、無名の口 (top) に
+    let with = |f: &mut dyn FnMut(&mut Mount) -> Result<InodeRef, i64>| -> Result<InodeRef, i64> {
+        if path.is_empty() {
+            return f(ns.top.borrow_mut().get_or_insert_with(|| first_root(&ns)));
+        }
         let mut l = ns.list.borrow_mut();
-        // path のマウント (前は根の inode でさがしていたので、bind した (根が同じ) あとのほうを変えていた)
         let i = containing(&l, path, l.len()).filter(|&i| l[i].target == path).ok_or_else(|| crate::why::inval())?;
-        let m = &mut l[i];
+        f(&mut l[i])
+    };
+    let root = with(&mut |m| {
         if sb && !may_change_sb(m.root.id().0) {
             return Err(-crate::cred::EPERM);
         }
-        m.set_attrs(attrs | if keep_atime { m.attrs & (ATTR_ATIME | ATTR_NODIRATIME) } else { 0 })?;
-        m.root.id().0
-    };
+        m.clone().set_attrs(want(m)).map(|_| m.root.clone())
+    })?;
     if sb {
-        set_sb_ro(fs, ro);
+        remount_sb(&root, ro)?;
     }
+    with(&mut |m| m.set_attrs(want(m)).map(|_| m.root.clone()))?;
     mounts_changed(&ns);
     Ok(())
+}
+
+/// はじめの根のマウント (印を変えるまでは表にない)
+fn first_root(ns: &MountNs) -> Mount {
+    let (source, fstype) = ROOT_INFO.get().clone();
+    Mount { id: ns.root_id.get(), at: (0, 0), root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0 }
+}
+
+/// root のファイルシステムを、読むだけに / 書けるように (Linux の reconfigure_super)。読むだけにするのは、書ける口で開いた
+/// ファイルと、消したのにまだ開いているファイルがあれば EBUSY (sb_prepare_remount_readonly)。みな書いて、きれいに止める
+pub fn remount_sb(root: &InodeRef, ro: bool) -> Result<(), i64> {
+    const EBUSY: i64 = 16;
+    let fs = root.id().0;
+    if ro && !sb_ro(fs) {
+        if in_use_to_write(fs) {
+            return Err(-EBUSY);
+        }
+        // 眠って待てるものを先に。そのあいだに開いたものがないか、もう一度見る
+        let _ = sync_one_wait(root, None);
+        if in_use_to_write(fs) {
+            return Err(-EBUSY);
+        }
+        set_sb_ro(fs, true);
+        root.settle();
+    } else {
+        set_sb_ro(fs, ro);
+    }
+    Ok(())
+}
+
+/// ファイルシステム fs に、書ける口で開いたもの (Linux の mnt_get_writers) か、消したのにまだ開いているもの (s_remove_count) が
+/// あるか。写したもの (mmap) は、開いたものをもっている。もっていなければ (大きなロックなしの mmap)、書ける共有の写しだけ
+fn in_use_to_write(fs: usize) -> bool {
+    let (mut writes, mut open) = (false, Vec::new());
+    crate::proc::each_open_file(|of| {
+        if let Some((ino, _)) = of.node().filter(|n| n.0.id().0 == fs) {
+            writes |= of.writable();
+            open.push(ino.clone());
+        }
+    });
+    crate::proc::each_vma(|v| {
+        if let crate::vm::Backing::File { ino, .. } = &v.back
+            && ino.id().0 == fs
+        {
+            writes |= v.file.as_ref().map_or(v.shared && !v.nowrite, |f| f.try_borrow().is_ok_and(|of| of.writable()));
+            open.push(ino.clone());
+        }
+    });
+    writes || open.iter().any(|i| i.meta().nlink == 0)
 }
 
 /// path (先頭 / なし、たどったあとのもの) に書いてよいか: いちばん深いマウント (path がその下にあるもの) が
@@ -2048,10 +2106,7 @@ pub fn set_mount_attrs(path: &str, set: u32, clr: u32, recursive: bool) -> Resul
     }
     if path.is_empty() {
         let mut top = ns.top.borrow_mut();
-        let t = top.get_or_insert_with(|| {
-            let (source, fstype) = ROOT_INFO.get().clone();
-            Mount { id: ns.root_id.get(), at: (0, 0), root: ROOT.get().clone().expect("no root filesystem"), root_path: "/".into(), source, target: String::new(), fstype, ro: false, attrs: 0, locked: 0 }
-        });
+        let t = top.get_or_insert_with(|| first_root(&ns));
         check(t)?;
         apply(t);
     } else {
@@ -2194,6 +2249,16 @@ pub fn sync_all() {
     // MAP_SHARED で書いたページを先にファイルへ
     crate::vm::sync_shared();
     let _ = sync_roots();
+}
+
+/// 電源を切る前に (sync_all のあと): どのファイルシステムも、きれいに止めた印をつける
+pub fn settle_all() {
+    let mut seen = alloc::collections::BTreeSet::new();
+    for r in all_roots() {
+        if seen.insert(r.id().0) {
+            r.settle();
+        }
+    }
 }
 
 /// マウントしているファイルシステムの根 (どの namespace のものも。同じものが何度も入っていることがある)

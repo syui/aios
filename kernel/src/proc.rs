@@ -1460,6 +1460,27 @@ pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
     }
 }
 
+/// 生きているプロセスの写し (mmap) をみな f に (アドレス空間ごとに 1 度)
+pub fn each_vma(mut f: impl FnMut(&crate::vm::Vma)) {
+    let mut pts: Vec<*const crate::vm::PageTable> = Vec::new();
+    for p in live() {
+        if p.state == State::Zombie || p.mm.is_none() {
+            continue;
+        }
+        let pt = &p.mm().pt as *const crate::vm::PageTable;
+        if pts.contains(&pt) {
+            continue;
+        }
+        pts.push(pt);
+        // SAFETY: each_path_in_mnt と同じ
+        let t = unsafe { &*pt };
+        let _h = t.hold();
+        for (_, v) in t.vmas_iter() {
+            f(v);
+        }
+    }
+}
+
 pub fn each_leader(mut f: impl FnMut(&mut Proc)) {
     for p in live() {
         if p.state != State::Unused && p.state != State::Zombie && !p.thread {
