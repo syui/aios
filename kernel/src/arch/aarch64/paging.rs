@@ -1,8 +1,9 @@
-// ユーザーのページ表 (TTBR0、4 KiB のページ、39 ビット、3 段) の項目の形と、TLB と命令キャッシュの掃除
+// ユーザーのページ表 (TTBR0、4 KiB のページ、48 ビット、4 段。Linux の既定と同じ広さ) の項目の形と、TLB と命令キャッシュの
+// 掃除。カーネルの側 (TTBR1) は 39 ビット、3 段 (memlayout.rs)
 use crate::vm::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
 pub const PTE_VALID: u64 = 1 << 0;
-pub const PTE_TABLE: u64 = 1 << 1; // L1/L2 ではテーブル、L3 ではページ
+pub const PTE_TABLE: u64 = 1 << 1; // L0 から L2 ではテーブル、L3 ではページ
 pub const PTE_ATTR_NORMAL: u64 = 1 << 2; // MAIR attr1
 pub const PTE_USER: u64 = 1 << 6; // AP[1]: EL0 から触れる
 const PTE_RDONLY: u64 = 1 << 7; // AP[2]
@@ -22,9 +23,9 @@ pub const PTE_DEVICE: u64 = 0;
 pub const PTE_DEVICE_BITS: u64 = 0;
 pub const PTE_ADDR: u64 = 0x0000_ffff_ffff_f000;
 
-pub const MAXVA: usize = 1 << 39;
-/// いちばん上の段 (3 段: L1 から) と、そこのユーザーの項目の数
-pub const ROOT_LEVEL: usize = 1;
+pub const MAXVA: usize = 1 << 48;
+/// いちばん上の段 (4 段: L0 から) と、そこのユーザーの項目の数
+pub const ROOT_LEVEL: usize = 0;
 pub const ROOT_ENTRIES: usize = 512;
 
 /// 書ける項目か
@@ -44,14 +45,14 @@ pub fn init_root(_root: *mut u64) {}
 /// カーネルの中で TTBR0 に載せる表の根 (efirt.rs) にも、なにもない
 pub fn kernel_half(_root: *mut u64) {}
 
-/// 何も写していない L1 (スケジューラの中で TTBR0 に載せる)
+/// 何も写していない L0 (スケジューラの中で TTBR0 に載せる)
 #[repr(C, align(4096))]
 struct Empty([u64; 512]);
-static EMPTY_L1: Empty = Empty([0; 512]);
+static EMPTY_L0: Empty = Empty([0; 512]);
 
 /// 何も写していない表の根 (物理)
 pub fn empty_root() -> usize {
-    super::memlayout::v2p(&raw const EMPTY_L1 as usize)
+    super::memlayout::v2p(&raw const EMPTY_L0 as usize)
 }
 
 /// 下の段の表を指す項目 (pa は 0 で初期化したページ)

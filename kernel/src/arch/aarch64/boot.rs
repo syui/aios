@@ -21,7 +21,7 @@ core::arch::global_asm!(
     r#"
 .equ MAIR_VALUE, 0xff00
 // A1 (22): ASID は TTBR1 のもの (KPTI でカーネル 0 とユーザー 1 を切りかえる。KPTI でなければいつも 0)
-.equ TCR_VALUE, (25 | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 22) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30) | (2 << 32))
+.equ TCR_VALUE, (16 | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 22) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30) | (2 << 32))
 // ブロック記述子の属性 (アドレスは別に足す)。L1 (1 GiB) と L2 (2 MiB) で同じ形
 .equ ATTR_DEVICE, ((1 << 54) | (1 << 53) | (1 << 10) | (0 << 2) | 1)
 .equ ATTR_NORMAL, ((1 << 54) | (1 << 10) | (3 << 8) | (1 << 2) | 1)
@@ -144,7 +144,14 @@ primary:
     lsr     x2, x2, #30
     lsl     x3, x2, #30
     orr     x3, x3, x5
-    str     x3, [x1, x2, lsl #3]
+    and     x4, x2, #511
+    str     x3, [x1, x4, lsl #3]
+    // その上の段 (L0、1 つで 512 GiB)
+    adrp    x3, boot_l0_lo
+    add     x3, x3, :lo12:boot_l0_lo
+    lsr     x2, x2, #9
+    orr     x1, x1, #3          // 表の記述子
+    str     x1, [x3, x2, lsl #3]
 
     // TTBR1
     adrp    x1, boot_l1_hi
@@ -196,8 +203,8 @@ primary:
     b.lo    8b
 9:
 
-    adrp    x0, boot_l1_lo
-    add     x0, x0, :lo12:boot_l1_lo
+    adrp    x0, boot_l0_lo
+    add     x0, x0, :lo12:boot_l0_lo
     msr     ttbr0_el1, x0
     adrp    x0, boot_l1_hi
     add     x0, x0, :lo12:boot_l1_hi
@@ -255,7 +262,9 @@ boot_dtb:
 boot_ram_base:
     .quad   0
 .balign 4096
-.global boot_l1_lo
+.global boot_l0_lo
+boot_l0_lo:
+    .fill   512, 8, 0
 boot_l1_lo:
     .fill   512, 8, 0
 .global boot_l1_hi

@@ -19,7 +19,7 @@ pub fn start(cpu: usize, mpidr: u64, method: Option<&str>, release: Option<u64>)
 core::arch::global_asm!(
     r#"
 .equ S_MAIR, 0xff00
-.equ S_TCR, (25 | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 22) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30) | (2 << 32))
+.equ S_TCR, (16 | (1 << 8) | (1 << 10) | (3 << 12) | (25 << 16) | (1 << 22) | (1 << 24) | (1 << 26) | (3 << 28) | (2 << 30) | (2 << 32))
 
 .section .text
 // 物理アドレスで、MMU なしで来る。x0 = CPU の番号
@@ -49,8 +49,8 @@ secondary_entry:
     msr     sctlr_el1, x0
     isb
     // cpu0 が作ったページ表をそのまま使う
-    adrp    x0, boot_l1_lo
-    add     x0, x0, :lo12:boot_l1_lo
+    adrp    x0, boot_l0_lo
+    add     x0, x0, :lo12:boot_l0_lo
     msr     ttbr0_el1, x0
     adrp    x0, boot_l1_hi
     add     x0, x0, :lo12:boot_l1_hi
