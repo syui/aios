@@ -191,9 +191,11 @@ int main(void) {
   check("ratio", set(VM "overcommit_ratio", "80") == 0 && labs(mi("CommitLimit") - (mi("MemTotal") * 80 / 100 + mi("SwapTotal"))) <= 8);
   check("kbytes", set(VM "overcommit_kbytes", "300000") == 0 && knob(VM "overcommit_ratio") == 0 && mi("CommitLimit") == 300000 + mi("SwapTotal"));
   check("ratio again", set(VM "overcommit_ratio", "50") == 0 && knob(VM "overcommit_kbytes") == 0);
-  // 2 のあいだは、ほかのプロセスもこの決まりの中なので、いまの約束から 400 MB の余りを作っておく
+  // 2 のあいだは、ほかのプロセスもこの決まりの中なので、いまの約束から 400 MB の余りを作っておく (スワップだけで
+  // それより余るなら、スワップの分だけ。0 は「ratio で」になるので 1)
   char room[32];
-  sprintf(room, "%ld", mi("Committed_AS") - mi("SwapTotal") + 400000);
+  long kbytes = mi("Committed_AS") - mi("SwapTotal") + 400000;
+  sprintf(room, "%ld", kbytes > 1 ? kbytes : 1);
   check("2", set(VM "overcommit_kbytes", room) == 0 && set(VM "overcommit_memory", "2") == 0);
   // 残りの 6 割: 1 つは入り、2 つめと fork は入らない
   size_t left = (size_t)(mi("CommitLimit") - mi("Committed_AS")) * 1024 / 10 * 6 & -4096UL;
