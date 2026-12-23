@@ -2397,7 +2397,7 @@ pub fn kick_flusher_lockless() {
 /// 書き出しのスレッドが始めた回と、終えた回の数 (balance_dirty が待つ)
 static FLUSH_PASSES: Bkl<(u64, u64)> = Bkl::new((0, 0));
 
-fn flush_done_chan() -> usize {
+pub fn flush_done_chan() -> usize {
     &FLUSH_PASSES as *const _ as usize
 }
 

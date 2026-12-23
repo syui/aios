@@ -365,6 +365,10 @@ pub fn init(early: usize) -> Option<*mut u8> {
         k.give_range(at, top);
     }
     NFREE.store(k.nbuddy + k.nhot, Ordering::Relaxed);
+    // Linux の calculate_min_free_kbytes: √(KB × 16) KB を、128 から 262144 まで
+    MANAGED.store(k.nbuddy + k.nhot, Ordering::Relaxed);
+    let kb = (k.nbuddy + k.nhot) * PGSIZE / 1024;
+    set_wmark_min((kb * 16).isqrt().clamp(128, 262144) * 1024 / PGSIZE);
     got
 }
 
@@ -690,8 +694,50 @@ pub fn refs(page: *mut u8) -> u32 {
     ref_slot(page).load(Ordering::Acquire)
 }
 
-/// 空きがこれ (ページ) を割ったら回収する (4 MiB)。回収はこの 4 倍になるまで (Linux の vm.min_free_kbytes。/proc/sys は sysctl.rs)
-pub static MIN_FREE_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1024);
+/// 空きの水位 (ページ。Linux の mm/page_alloc.c の __setup_per_zone_wmarks): min を割ったら、ユーザーのページは、回収してからで
+/// ないと取れない (vm::PageTable::alloc_page。のこりはカーネルのもの)。low を割ったら、high になるまで回収する (vm::balance)。
+/// 前は RAM によらず 4 MiB と 16 MiB で、小さい機械では、とどかない 16 MiB のために、動いているプログラムのページまで、
+/// システムコールのたびにみな捨てては読みなおしていた
+static WMARK: [core::sync::atomic::AtomicUsize; 3] = [const { core::sync::atomic::AtomicUsize::new(0) }; 3];
+/// 配るページの数 (はじめの空き。Linux の managed_pages)
+static MANAGED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+// [lockless]
+pub fn wmark_min() -> usize {
+    WMARK[0].load(Ordering::Relaxed)
+}
+
+pub fn managed() -> usize {
+    MANAGED.load(Ordering::Relaxed)
+}
+
+pub fn wmark_low() -> usize {
+    WMARK[1].load(Ordering::Relaxed)
+}
+
+pub fn wmark_high() -> usize {
+    WMARK[2].load(Ordering::Relaxed)
+}
+
+/// min を決めて、low と high をそこから (vm.min_free_kbytes。/proc/sys は sysctl.rs)。間は min の 1/4 か、配るページの
+/// 0.1 % (Linux の watermark_scale_factor の既定の 10) の大きいほう
+pub fn set_wmark_min(min: usize) {
+    let gap = (min / 4).max(MANAGED.load(Ordering::Relaxed) / 1000);
+    for (i, w) in WMARK.iter().enumerate() {
+        w.store(min + i * gap, Ordering::Relaxed);
+    }
+}
+
+/// nfree の、CPU ごとの列を数えないもの (たっぷりあるかを安く見る)
+pub fn nfree_near() -> usize {
+    NFREE.load(Ordering::Relaxed)
+}
+
+/// 空きが min を割っているか。CPU ごとの列は数えない (大きなロックなしのフォルトが 1 枚ごとに見る: 数を合わせに行かない)
+// [lockless]
+pub fn below_min() -> bool {
+    NFREE.load(Ordering::Relaxed) < wmark_min()
+}
 
 /// 空いているページの数 (KMEM を変えたあとに書く: システムコールのたびに vm::balance が読むので、ロックを取らずに)
 static NFREE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

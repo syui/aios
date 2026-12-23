@@ -166,6 +166,12 @@ impl WriteJob {
 impl Drop for WriteJob {
     fn drop(&mut self) {
         kalloc::put(self.page);
+        // 眠って書くあいだに写す人がいなくなっていると、その人の release_shared は、ここの参照を見て表に残している。片づけるのは
+        // ここ (残ると、表の inode の参照で、消したファイルのブロックがずっと空きに戻らない)。まだ書いていない印があれば、次の
+        // 書き出しのあとで
+        if shared_file().get(&self.key).is_some_and(|c| c.page == self.page && !c.dirty) {
+            forget_unmapped(&self.key);
+        }
     }
 }
 
@@ -612,10 +618,22 @@ pub fn uncache(ino: &InodeRef, off: usize, len: usize) {
 /// だれも写していないページを捨てる (n 枚まで)。捨てた数
 // [lockless]
 pub fn shrink_cache(n: usize) -> usize {
+    shrink_cache_mapped(n).0
+}
+
+/// shrink_cache と、だれかが写しているファイルシステムのページの数 (n 枚捨てたところで見るのをやめるので、そこまでの)
+// [lockless]
+fn shrink_cache_mapped(n: usize) -> (usize, usize) {
     let mut freed = Vec::new();
+    let mut mapped = 0;
     {
         let mut c = PRIV.lock();
-        let victims: Vec<FileKey> = c.pages.iter().filter(|(_, p)| p.idle()).map(|(k, _)| *k).take(n).collect();
+        let mut idle = |p: &PrivPage| {
+            let idle = p.idle();
+            mapped += (!idle && p.owned) as usize;
+            idle
+        };
+        let victims: Vec<FileKey> = c.pages.iter().filter(|(_, p)| idle(p)).map(|(k, _)| *k).take(n).collect();
         for k in &victims {
             if let Some(p) = c.pages.remove(k) {
                 freed.push(p.page);
@@ -632,7 +650,7 @@ pub fn shrink_cache(n: usize) -> usize {
         kalloc::put(p);
     }
     SHRUNK.fetch_add(freed.len(), Ordering::Relaxed);
-    freed.len()
+    (freed.len(), mapped)
 }
 
 /// 入れもの s (memcg.rs の番号) と子孫が charge したページを、だれも写していなければ表から n 枚まで外す (入れものの中の
@@ -1074,6 +1092,8 @@ pub fn read_cached(ino: &InodeRef, off: usize, buf: &mut [u8]) -> Result<usize, 
             None => {
                 return match ino.read_at(pos, &mut buf[done..n]) {
                     Ok(k) => Ok(done + k),
+                    // 覚えておくページがとれなかった: 空けてから、頭から (file::read_sleepable)
+                    Err(e) if e == -crate::vfs::ENOSPC => Err(e),
                     // 書かれたのでやりなおし (file::read_sleepable) は、ここまでの分にしない: ふつうのファイルの read が、
                     // 終わりでもないのに短く返ることになる (Linux では起きないので、読めなかったとするプログラムがある)
                     Err(e) if done > 0 && e != -crate::vfs::ERETRY => Ok(done),
@@ -1438,21 +1458,24 @@ fn release_shared(keys: &[FileKey]) {
     let jobs: Vec<WriteJob> = keys.iter().filter_map(|k| shared_file().get(k).filter(|c| c.dirty).and_then(|c| WriteJob::of(k, c))).collect();
     jobs.iter().for_each(|j| j.ready());
     let _ = run_jobs(jobs);
-    for k in keys {
-        // 書くあいだに (FUSE は眠る) 表が変わったかもしれない
-        let Some(c) = shared_file().get(k) else { continue };
-        // 表のほかに持っているのは、ファイルシステム (そのページそのものなら) と、ページキャッシュ (同じページを入れていれば)
-        let mut others = 1u32;
-        if !c.hole && !c.own {
-            others += 1;
-        }
-        if PRIV.lock().pages.get(k).is_some_and(|p| p.page == c.page) {
-            others += 1;
-        }
-        if kalloc::refs(c.page) <= others {
-            let c = shared_file().remove(k).unwrap();
-            kalloc::put(c.page);
-        }
+    keys.iter().for_each(forget_unmapped);
+}
+
+/// k のページを、もうだれも写していなければ、表から捨てる
+fn forget_unmapped(k: &FileKey) {
+    // 書くあいだに (FUSE は眠る) 表が変わったかもしれない
+    let Some(c) = shared_file().get(k) else { return };
+    // 表のほかに持っているのは、ファイルシステム (そのページそのものなら) と、ページキャッシュ (同じページを入れていれば)
+    let mut others = 1u32;
+    if !c.hole && !c.own {
+        others += 1;
+    }
+    if PRIV.lock().pages.get(k).is_some_and(|p| p.page == c.page) {
+        others += 1;
+    }
+    if kalloc::refs(c.page) <= others {
+        let c = shared_file().remove(k).unwrap();
+        kalloc::put(c.page);
     }
 }
 
@@ -1764,6 +1787,10 @@ fn charged(page: *mut u8) -> Result<*mut u8, FaultErr> {
 /// fast_fault の kalloc と charge (memory.high もこえないときだけ。こえるなら返して大きなロックの道へ)
 // [lockless]
 fn alloc_charged_fast() -> Option<*mut u8> {
+    // 空きが min を割っていれば、大きなロックの道で、空けてから (alloc_page)
+    if kalloc::below_min() {
+        return None;
+    }
     let page = kalloc::alloc()?;
     if crate::memcg::charge(page, crate::memcg::ANON, crate::memcg::Limit::High) {
         return Some(page);
@@ -1958,32 +1985,32 @@ pub fn swap_totals() -> (usize, usize) {
     SWAP.val().totals()
 }
 
-/// ページが作れなかったときに回収する数。空きが LOW (kalloc::MIN_FREE_PAGES。/proc/sys/vm/min_free_kbytes) を割ったら、
-/// 回収するときは空きが HIGH (LOW の 4 倍) になるまで (balance)
+/// ページが作れなかったときに回収する数
 pub const RECLAIM_BATCH: usize = 256;
 
-/// ファイルシステムなどのキャッシュを捨てるもの (Linux の register_shrinker): 回収のときに n 枚くらいを目安に呼ぶ。
+/// ファイルシステムなどのキャッシュを捨てるもの (Linux の register_shrinker): 回収のときに、n 枚くらいを、keep 枚は残して、
+/// 古いものから look 枚まで見て。
 /// マウントしたときに置く (extfs のルート)
 const NR_SHRINKERS: usize = 4;
 static SHRINKERS: [AtomicUsize; NR_SHRINKERS] = [const { AtomicUsize::new(0) }; NR_SHRINKERS];
 static SHRINKERS_LOCK: SpinLock<()> = SpinLock::new(());
 
-pub fn register_shrinker(f: fn(usize)) {
+pub fn register_shrinker(f: fn(usize, usize, usize)) {
     let g = SHRINKERS_LOCK.lock();
     let Some(s) = SHRINKERS.iter().find(|s| s.load(Ordering::Relaxed) == 0) else { panic!("vm: more than {} shrinkers", NR_SHRINKERS) };
     s.store(f as usize, Ordering::Release);
     drop(g);
 }
 
-fn shrink_all(n: usize) {
+fn shrink_all(n: usize, keep: usize, look: usize) {
     for s in &SHRINKERS {
         let f = s.load(Ordering::Acquire);
         if f == 0 {
             break;
         }
-        // SAFETY: register_shrinker が fn(usize) だけを置く
-        let f: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(f) };
-        f(n);
+        // SAFETY: register_shrinker が fn(usize, usize, usize) だけを置く
+        let f: fn(usize, usize, usize) = unsafe { core::mem::transmute::<usize, fn(usize, usize, usize)>(f) };
+        f(n, keep, look);
     }
 }
 
@@ -2036,7 +2063,7 @@ pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
         for &p in &pts {
             // SAFETY: 大きなロックを持って (each_pagetable_of が集めた、生きているプロセスの表)
             let pt = unsafe { &mut *p };
-            pt.reclaim_file((want - freed).min(RECLAIM_BATCH));
+            pt.reclaim_file_all((want - freed).min(RECLAIM_BATCH));
         }
         freed += shrink_cache_memcg(s, want - freed);
         freed += shrink_memcg(s, want.saturating_sub(freed));
@@ -2064,7 +2091,7 @@ pub fn reclaim_memcg(s: u16, want: usize, anon: bool) -> usize {
 /// shrinker みなに、捨てられるだけ捨ててもらう
 pub fn drop_caches() {
     shrink_cache(usize::MAX);
-    shrink_all(usize::MAX);
+    shrink_all(usize::MAX, 0, usize::MAX);
     let mut c = PRIV.lock();
     let ids: alloc::collections::BTreeSet<(usize, u64)> = c.holes.iter().map(|k| (k.0, k.1)).collect();
     c.holes.clear();
@@ -2079,14 +2106,26 @@ static HAND: Bkl<usize> = Bkl::new(0);
 /// want 枚くらいを空ける (Linux の vmscan.c: ページキャッシュ、写しているファイルのページ、それでも足りなければスワップへ
 /// 追い出す)。ページ表のルートが exclude のものは触らない。空けた数を返す
 pub fn reclaim(want: usize, exclude: usize) -> usize {
-    // まずだれも写していないページキャッシュから (読みなおせばよいので、スワップより安い)
-    let mut cached = shrink_cache(want);
+    reclaim_from(want, exclude, true)
+}
+
+/// hard なら、写しているファイルのページを、空くまで何周も (reclaim_file)
+fn reclaim_from(want: usize, exclude: usize, hard: bool) -> usize {
+    // まずだれも写していないものから (読みなおせばよいので、スワップより安い)。表から外しても、ページはまだファイルシステムの
+    // キャッシュのもの (ext4) なので、そこからも。前は、そこを見る前に、動いているプログラムのページを捨てていた。
+    // 写していないものがすこし (写しているものの 1/4 と 1 MiB まで) なら残す: 先読みしたばかりで、これから使うもの
+    let before = kalloc::nfree();
+    let (dropped, mapped) = shrink_cache_mapped(want);
+    // want 枚もあったなら、写していないものはたくさんある
+    let mapped = if dropped < want { mapped + shared_file().len() } else { 0 };
+    shrink_all(want, mapped + mapped / 4 + 256, want * 64);
+    let mut cached = kalloc::nfree().saturating_sub(before);
     if cached >= want {
         return cached;
     }
     // 次に、写しているファイルのページで、しばらく触れていないものを外して捨てる (これも読みなおせばよい。
     // Linux もスワップより先にファイルのページを捨てる)
-    cached += reclaim_file(want - cached, exclude);
+    cached += reclaim_file(want - cached, exclude, hard);
     if cached >= want {
         return cached;
     }
@@ -2122,9 +2161,38 @@ pub fn reclaim(want: usize, exclude: usize) -> usize {
     cached + freed
 }
 
-/// 写しているファイルのページを外して空ける (PageTable::reclaim_file を順に。AF を落とすだけのことが多いので何周か)。
-/// 空いた数 (空きのページの数のふえた分)
-fn reclaim_file(want: usize, exclude: usize) -> usize {
+/// ファイルを bytes 読み書きする前に、何も借りていないところから (眠る): 使うページが取れるように、空きを min と使うぶんまで
+/// 空けておく (Linux は、ページを 1 枚取るたびにその場で回収して待つ。aios の ext4 は、とちゅうでは待てない)。答えは、いちどに
+/// 使ってよいバイト数: ぜんぶが入らないほど足りなければ、分けて
+pub fn free_room(bytes: usize) -> usize {
+    let (min, need) = (kalloc::wmark_min(), bytes.div_ceil(PGSIZE) + 1);
+    if kalloc::nfree_near() >= min + need || crate::proc::try_current().is_none_or(|p| p.kthread) || !crate::smp::holding() {
+        return bytes;
+    }
+    let mut waits = 0;
+    loop {
+        let free = kalloc::nfree();
+        if free >= min + need {
+            return bytes;
+        }
+        if reclaim((min + need - free).max(RECLAIM_BATCH), 0) > 0 {
+            continue;
+        }
+        // 足りていないのが使うぶんだけなら、書き出しを少し待っても空かなければ、分けて。min も割っているなら、空くまで (殺しても)
+        let more = if kalloc::nfree() < min { crate::oom::relieve() } else { waits < 2 && crate::oom::wait_writeback() };
+        waits += 1;
+        if !more || crate::oom::may_dip() {
+            return bytes.min(kalloc::nfree().saturating_sub(min) / 2 * PGSIZE).max(ROOM_LEAST.min(bytes));
+        }
+    }
+}
+
+/// free_room が、足りなくても使ってよいというバイト数 (min ののこりから)
+const ROOM_LEAST: usize = 64 << 10;
+
+/// 写しているファイルのページを外して空ける (PageTable::reclaim_file を順に)。hard なら、AF を落とすだけのことが多いので何周か
+/// (空かなければ、だれかを殺すことになるので、みな見てから)。でなければ、すこしだけ見る。空いた数 (空きのページの数のふえた分)
+fn reclaim_file(want: usize, exclude: usize, hard: bool) -> usize {
     let before = crate::kalloc::nfree();
     let mut pts = Vec::new();
     crate::proc::each_pagetable(|pt| {
@@ -2132,15 +2200,18 @@ fn reclaim_file(want: usize, exclude: usize) -> usize {
             pts.push(pt as *mut PageTable);
         }
     });
-    for _ in 0..3 {
+    let rounds = if hard { 3 } else { 1 };
+    for round in 1..=rounds {
+        let mut shared = 0;
         for &p in &pts {
             let pt = unsafe { &mut *p };
-            pt.reclaim_file(want.min(RECLAIM_BATCH));
+            shared += if hard { pt.reclaim_file_all(want.min(RECLAIM_BATCH)) } else { pt.reclaim_file(want.min(4 * RECLAIM_BATCH)).1 };
         }
         // 外したページキャッシュのページは、だれも写していなければ捨てられる。どちらの表も手放したページは、
-        // ファイルシステムのキャッシュ (ext4 のブロックのキャッシュ) がまだ持っているので、そこからも (shrinker)
-        shrink_cache(want);
-        shrink_all(want);
+        // ファイルシステムのキャッシュ (ext4 のブロックのキャッシュ) がまだ持っているので、そこからも (shrinker)。手放した
+        // ぶんだけ: それより多く捨てると、先読みしたばかりのもの (これから使う) がなくなる。さいごの周は、それも
+        let gone = shrink_cache(want) + shared;
+        shrink_all(if hard && round == rounds { want } else { gone }, 0, if hard { usize::MAX } else { gone * 8 });
         if crate::kalloc::nfree().saturating_sub(before) >= want {
             break;
         }
@@ -2148,15 +2219,34 @@ fn reclaim_file(want: usize, exclude: usize) -> usize {
     crate::kalloc::nfree().saturating_sub(before)
 }
 
-/// ユーザーへ戻る前に: 空きが少なければ回収しておく
-pub fn balance() {
-    let free = crate::kalloc::nfree();
-    let low = crate::kalloc::MIN_FREE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
-    if free < low {
-        reclaim(low * 4 - free, 0);
-    }
-}
+/// つづけて何も空かなかったら、空けられるものはないとみる回数 (Linux の MAX_RECLAIM_RETRIES)
+const RECLAIM_RETRIES: u32 = 16;
+/// balance が、つづけて何も空けられなかった回数と、さいごに試した時刻
+static STUCK: Bkl<(u32, u64)> = Bkl::new((0, 0));
 
+/// カーネルに入ったところで (Linux の kswapd の役): 空きが low を割っていれば、high になるまで回収しておく。何も空かないのが
+/// つづいたら、1 秒に 10 回だけ (Linux は kswapd を止めて、取る人にまかせる)
+pub fn balance() {
+    let free = kalloc::nfree();
+    if free >= kalloc::wmark_low() {
+        return;
+    }
+    let (fails, last) = *STUCK.get();
+    let now = crate::timer::coarse_ticks();
+    if fails >= RECLAIM_RETRIES && now < last + crate::timer::HZ / 10 {
+        return;
+    }
+    // 写しているページは 1 度だけ: AF を落としてから次に見るまでに、使っているものは、また触れられる (Linux の inactive の列)。
+    // それで足りなくなれば、取る人が、空くまで (alloc_page、free_room)
+    // 1 回に少なくとも、配るページの 1/64 (4 MiB まで): 1 回ごとに表をみな見るので、小さい機械で high までの何十枚かずつでは重い
+    let want = (kalloc::wmark_high() - free).max((kalloc::managed() / 64).min(1024));
+    let got = reclaim_from(want, 0, false);
+    // 空けられるものがなければ、書いていないものを書き出してもらう (Linux の kswapd の wakeup_flusher_threads)
+    if got == 0 && crate::vfs::dirty_bytes().0 > 0 {
+        crate::vfs::kick_flusher();
+    }
+    *STUCK.get() = (if got == 0 { fails.saturating_add(1) } else { 0 }, now);
+}
 
 /// スワップへ追い出したページの PTE か
 // [lockless]
@@ -2638,12 +2728,21 @@ impl PageTable {
     }
 
     /// ユーザーのページを 1 枚。足りなければ、ほかのアドレス空間のページをスワップへ追い出して作る
-    /// (自分のページ表は借りられているので触らない)
+    /// (自分のページ表は借りられているので触らない)。空きが min を割っていれば回収してから (Linux の GFP_USER)。それでも min まで
+    /// 空かなければ、min の半分までは取る: ユーザーのフォルトは min まで空けてから来る (entry::fault) ので、来るのはカーネルが
+    /// ユーザーのメモリに写すとちゅうで、待つことも殺すこともできず、取れなければ EFAULT になる。のこりはカーネルが、ディスクや
+    /// ページ表に使う。殺されて片づけているもの (と、ほかに殺すもののない init) は、みな取ってよい (Linux の ALLOC_OOM)
     fn alloc_page(&self) -> Option<*mut u8> {
-        kalloc::alloc().or_else(|| {
-            reclaim(RECLAIM_BATCH, self.root as usize);
-            kalloc::alloc()
-        })
+        if !kalloc::below_min() || crate::oom::may_dip() {
+            if let Some(p) = kalloc::alloc() {
+                return Some(p);
+            }
+        }
+        let mut fails = 0;
+        while kalloc::nfree() < kalloc::wmark_min() && fails < RECLAIM_RETRIES {
+            fails = if reclaim(RECLAIM_BATCH, self.root as usize) == 0 { fails + 1 } else { 0 };
+        }
+        if kalloc::nfree() < kalloc::wmark_min() / 2 { None } else { kalloc::alloc() }
     }
 
     // ---- 領域 ----
@@ -5300,8 +5399,9 @@ impl PageTable {
     /// 外したページは、ほかに写しているものがなければ表からも捨てる (写しの表は release_shared、ページキャッシュは
     /// 続けて shrink_cache)。次に触れればフォルトで読みなおす。前は写しているあいだ捨てなかったので、3.4 GB の
     /// モデルを写した llama-server が RAM を使いきり、init のスタックのページも取れずにカーネルが止まった。
-    /// 1 回に見る PTE は want の 64 倍まで (大きな写しの AF を落とすだけで長くかからないように。続きは針から)。外した数
-    pub fn reclaim_file(&mut self, want: usize) -> usize {
+    /// 1 回に見る PTE は want の 64 倍まで (大きな写しの AF を落とすだけで長くかからないように。続きは針から)。(1 枚も
+    /// 外さずにそこで止まった (まだ見るところがある) か、写しの表 (MAP_SHARED) から外した数)
+    pub fn reclaim_file(&mut self, want: usize) -> (bool, usize) {
         let _m = self.mutating();
         let hand = self.fclock;
         let file = |v: &Vma| matches!(v.back, Backing::File { .. }) && !v.locked;
@@ -5372,7 +5472,23 @@ impl PageTable {
             keys.extend(key);
         }
         release_shared(&keys);
-        victims.len()
+        (victims.is_empty() && seen >= budget, keys.len())
+    }
+
+    /// reclaim_file を、1 枚でも外すか、みな 2 周見るまで (はじめの周は、AF を落とすだけのことが多い)。前は、写したページが
+    /// 1 回に見る数より多くてみな使われていると、空けられるものはないとみて、いちばん大きいものを殺すことがあった。
+    /// 写しの表から外した数
+    fn reclaim_file_all(&mut self, want: usize) -> usize {
+        let mut ends = 0;
+        while ends < 3 {
+            let from = self.fclock;
+            let (more, shared) = self.reclaim_file(want);
+            if !more {
+                return shared;
+            }
+            ends += (self.fclock <= from) as u32;
+        }
+        0
     }
 
     pub fn swap_out(&mut self, want: usize) -> usize {

@@ -342,6 +342,8 @@ const SMALL: u32 = 16;
 const SMALL_RUN: u32 = 500;
 /// ファイルを読むとき、まとめて読むブロックの数 (128 KiB)
 const READ_AHEAD: usize = 32;
+/// Cache の order で、先読みしてから 1 度も見ていないブロックの印
+const AHEAD: u64 = 1 << 63;
 /// 書き出しが、先に読むものを読みなおす回数 (ready_flush)
 const FLUSH_READS: usize = 64;
 /// ready が、消す・切りつめるファイルのつづいたところを見る数
@@ -359,11 +361,17 @@ fn dirty_base(bsize: usize) -> usize {
 /// dirty_background_ratio。2 倍は dirty_ratio の 20%)。少なくとも dirty_base の 1/4 (前はいつもこれ: 16 MiB で、4 つの
 /// プロセスが大きく書くと書き出しとディスクを待ってほとんど伸びなかった)。すぐに切りつめたり消したりするもの (一時の
 /// ファイル) はディスクに行かずにすむ (切りつめと消すのは、書いていない中身の印を捨てる: forget_blocks)。5 秒たてば
-/// いつも書き出す (maybe_flush、dirty_level) のは同じ
+/// いつも書き出す (maybe_flush、dirty_level) のは同じ。使えるメモリがすこししかないときは、その 1/4 まで (書いていないものは
+/// 捨てられない)
 // [lockless]
 fn data_limit(bsize: usize, cached: usize) -> usize {
     let avail = crate::kalloc::nfree() * crate::memlayout::PGSIZE / bsize + cached;
-    (avail / 10).max(dirty_base(bsize) / 4).max(512)
+    (avail / 10).max(data_least(bsize).min(avail / 4)).max(64)
+}
+
+// [lockless]
+fn data_least(bsize: usize) -> usize {
+    (dirty_base(bsize) / 4).max(512)
 }
 
 /// 覚えておくブロックの数の上限: RAM の半分まで (Linux のページキャッシュのように、空いたメモリを使う。前は 64 MiB までで、
@@ -888,16 +896,30 @@ impl Cache {
     /// mmap の写しが見ているページは、捨てると別のページを読みこんで食いちがう) いちばん古いブロックを 1 つ捨てる。
     /// 捨てられないものは後ろへ回す (また古くなったら見る)。64 こ見て捨てられなければあきらめる (表は上限をこえて
     /// ふくらむ: 写されているページはページキャッシュ (vm.rs) のもので、そちらが手放せば捨てられる)。
-    /// order には forget したものも残っているので、map にないものはとばす
     // [lockless]
     fn evict_one(&mut self) -> bool {
-        let mut tries = 0;
-        while let Some(x) = self.order.pop_front() {
+        self.evict_within(&mut 64, false)
+    }
+
+    /// evict_one の、あと left こまで見るもの (見て捨てられなかったぶんだけ減らす)。spare なら、先読みしたものは 1 度だけ
+    /// 見のがす (これから使う)。order には forget したものも残っているので、map にないものはとばす
+    // [lockless]
+    fn evict_within(&mut self, left: &mut usize, spare: bool) -> bool {
+        while let Some(o) = self.order.pop_front() {
+            let x = o & !AHEAD;
             let Some(&p) = self.map.get(&x) else { continue };
+            if spare && o != x {
+                self.order.push_back(x);
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    return false;
+                }
+                continue;
+            }
             if kalloc::refs(p) > 1 || self.busy(x) {
                 self.order.push_back(x);
-                tries += 1;
-                if tries >= 64 {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
                     return false;
                 }
                 continue;
@@ -916,6 +938,7 @@ impl Cache {
         let (had, order) = (self.evictions, core::mem::take(&mut self.order));
         // order には同じブロックが何度も入っていることがある (2 度目は map にもうない)
         for x in order {
+            let x = x & !AHEAD;
             let Some(&p) = self.map.get(&x) else { continue };
             if kalloc::refs(p) > 1 || self.busy(x) {
                 self.order.push_back(x);
@@ -934,7 +957,7 @@ impl Cache {
     fn evict_memcg(&mut self, s: u16, n: usize) -> usize {
         // order には同じブロックが何度も入っていることがある
         let mut victims = BTreeSet::new();
-        for &x in self.order.iter() {
+        for x in self.order.iter().map(|x| x & !AHEAD) {
             if victims.len() >= n {
                 break;
             }
@@ -955,7 +978,7 @@ impl Cache {
         }
         if freed > 0 {
             let map = &self.map;
-            self.order.retain(|x| map.contains_key(x));
+            self.order.retain(|x| map.contains_key(&(x & !AHEAD)));
         }
         freed
     }
@@ -1064,7 +1087,7 @@ impl Cache {
             // 外したあとにまた入ったものは 2 度ある: 古いほうを残す
             let mut seen = BTreeSet::new();
             let map = &self.map;
-            self.order.retain(|x| map.contains_key(x) && seen.insert(*x));
+            self.order.retain(|x| map.contains_key(&(x & !AHEAD)) && seen.insert(x & !AHEAD));
         }
     }
 }
@@ -1082,6 +1105,7 @@ struct Cache {
     /// ブロックの大きさ (/proc/PID/io の write_bytes と cancelled_write_bytes に足す数)
     bsize: u64,
     map: BTreeMap<u64, *mut u8>,
+    /// 入った順 (evict_one)。先読みで入ったものには AHEAD
     order: VecDeque<u64>,
     /// 眠ってディスクから読んでいるところ (read_begin)
     reading: Vec<InFlight>,
@@ -1971,9 +1995,9 @@ impl ExtFs {
                 crate::fastdir::register(fs);
             }
             // メモリが足りないときに、だれも写していない古いブロックを捨てる (Linux の super_block の shrinker)
-            crate::vm::register_shrinker(|n| {
+            crate::vm::register_shrinker(|n, keep, look| {
                 if let Some(fs) = ExtFs::root_fs() {
-                    fs.shrink(n);
+                    fs.shrink(n, keep, look);
                 }
             });
             // memory の入れものの中の回収 (memory.max、memory.high、memory.reclaim) で、その入れもののブロックを捨てる
@@ -1996,8 +2020,9 @@ impl ExtFs {
     /// メモリが足りないとき (vm::reclaim の shrinker): だれも写していない、書いていない古いブロックを n こまで捨てる。ふだんは
     /// キャッシュが上限をこえたときに 1 つずつ捨てるだけなので、写しの表やページキャッシュが手放したページ (写していた
     /// 3.4 GB のモデルの、しばらく触れていないところ) は、ここで捨てないと空かない。この CPU が ext4 のロックを
-    /// いっしょに持っているとき (ひとりで持てない) と、キャッシュをさわっている途中なら何もしない。捨てた数
-    pub fn shrink(&self, n: usize) -> usize {
+    /// いっしょに持っているとき (ひとりで持てない) と、キャッシュをさわっている途中なら何もしない。keep 枚は残す。
+    /// 捨てられないものは look こまで見る (列の 1 周まで)。捨てた数
+    pub fn shrink(&self, n: usize, keep: usize, look: usize) -> usize {
         if crate::smp::fs_shared_here() && !crate::smp::fs_owned_here() {
             return 0;
         }
@@ -2007,7 +2032,8 @@ impl ExtFs {
             return c.evict_all();
         }
         let mut freed = 0;
-        while freed < n && c.evict_one() {
+        let mut left = look.min(c.order.len());
+        while freed < n && c.map.len() > keep && c.evict_within(&mut left, true) {
             freed += 1;
         }
         freed
@@ -2371,7 +2397,7 @@ impl ExtFs {
             unsafe { core::ptr::copy_nonoverlapping(buf[k * self.bsize..].as_ptr(), p, self.bsize) };
             charge_file(p);
             c.map.insert(blk, p);
-            c.order.push_back(blk);
+            c.order.push_back(blk | AHEAD);
             c.readahead += 1;
         }
         drop(c);
@@ -3896,7 +3922,7 @@ impl ExtFs {
             (c.dirty.len(), c.data.len(), data_limit(self.bsize, c.map.len()))
         };
         if meta >= limit || data >= data_limit || crate::timer::coarse_ticks() >= self.last_flush.get() + 5 * crate::timer::HZ {
-            if meta < 3 * limit && data < 3 * data_limit && crate::vfs::kick_flusher() {
+            if meta < 3 * limit && data < 3 * data_limit.max(data_least(self.bsize)) && crate::vfs::kick_flusher() {
                 if meta >= 2 * limit || data >= 2 * data_limit {
                     crate::vfs::throttle_me();
                 }
@@ -7275,6 +7301,7 @@ impl ExtInode {
 
 impl Inode for ExtInode {
     fn ready(&self, what: Soon) {
+        crate::vm::free_room(0);
         crate::proc::io_restart(|| {
             let _e = fs_lock();
             let _ = self.fs.ready(self.ino, what);

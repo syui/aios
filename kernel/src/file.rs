@@ -1403,12 +1403,15 @@ pub fn read_sleepable(ino: &InodeRef, off: usize, dst: &mut [u8]) -> Result<usiz
     if proc::try_current().is_none() {
         return crate::vm::read_cached(ino, off, dst);
     }
+    crate::vm::free_room(dst.len().min(256 << 10));
     for _ in 0..16 + (dst.len() >> 16) {
         match proc::io_sleepable(|| crate::vm::read_cached(ino, off, dst)) {
             Err(e) if e == -crate::vfs::ERETRY => {
                 IO_RETRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 continue;
             }
+            // 覚えておくページがない: 空くのを待ってから
+            Err(e) if e == -vfs::ENOSPC && crate::oom::relieve() => continue,
             r => return r,
         }
     }

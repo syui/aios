@@ -152,6 +152,12 @@ jobs:
         # キャッシュを捨てながらファイルを使う: 中身があるはずのとおりで、e2fsck がきれいと言うか
         run: AIOS_ACCEL=kvm python3 test/dropcache.py build/x86-boot/target/x86_64-unknown-none/release/aios
 
+      - name: Low memory test
+        # メモリがほとんどないとき、使っているページまで捨てては読みなおしつづけないか、読み書きが途中で終わらないか
+        run: |
+          AIOS_ACCEL=kvm python3 test/thrash.py build/x86-boot/target/x86_64-unknown-none/release/aios
+          AIOS_ACCEL=kvm AIOS_MEM=176M AIOS_OPS="keep n=3000" python3 test/dropcache.py build/x86-boot/target/x86_64-unknown-none/release/aios 1
+
       - name: Serial log
         if: failure()
         run: tail -c 20000 build/x86-vm/serial.log || true

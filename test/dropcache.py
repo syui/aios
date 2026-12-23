@@ -4,7 +4,8 @@
 #   python3 test/dropcache.py KERNEL [種の数 (なければ 4)]       KERNEL は Image (aarch64) か ELF (x86_64)
 #   python3 test/dropcache.py linux:VMLINUZ:MODULES_DIR [種の数]  手本の Linux (initramfs で)
 #     AIOS_SEED ではじめの種、AIOS_OPS で cmdline に足すもの (dropcache.c のはじめ)、AIOS_SHOW=1 でカーネルの言ったことも
-#     AIOS_MEM=176M AIOS_OPS="keep n=3000" なら、捨てずに、本当にメモリが足りないところで (手本の Linux は、これで OOM になる)
+#     AIOS_MEM=168M AIOS_OPS="keep n=3000" なら、捨てずに、本当にメモリが足りないところで (手本の Linux は、これで OOM になる。
+#     aios も、もっと小さければなる: "wrong exit: 9" だけなら、殺されただけで、中身は正しい)
 # しくじった数を終了コードで
 import concurrent.futures
 import os

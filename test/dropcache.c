@@ -245,6 +245,14 @@ int main(void) {
         if (st) printf("dropcache: wrong exit: %d\n", st);
     if (*top && umount(top)) printf("dropcache: wrong umount: %d\n", errno);
     sync();
+    // aios: 使う人のいなくなった、消したファイルは、みな空きに戻っていること (/proc/ai/fs の orphans)
+    int fs = open("/proc/ai/fs", O_RDONLY);
+    if (fs >= 0) {
+        static char j[1 << 16];
+        read(fs, j, sizeof j - 1);
+        long left = arg(j, "\"orphans\":", 0);
+        if (left) printf("dropcache: wrong deleted files still held: %ld\n", left);
+    }
     printf("dropcache: done\n");
     reboot(RB_POWER_OFF);
     for (;;) pause();

@@ -15,7 +15,7 @@
 //   /proc/sys/fs/suid_dumpable               uid や gid を変えたプロセスの dumpable (0、1、2: Linux と同じ)
 //   /proc/sys/kernel/randomize_va_space      番地をずらす ASLR (0 なし、1 brk のほか、2 みな: aslr.rs)
 //   /proc/sys/vm/max_map_count               1 つのアドレス空間の領域の数の上限 (vm::MAX_MAP_COUNT)
-//   /proc/sys/vm/min_free_kbytes             空きがこれを割ったら swap へ回収する (その 4 倍まで)
+//   /proc/sys/vm/min_free_kbytes             カーネルのために残す空き (水位の min: kalloc.rs)
 //   /proc/sys/vm/dirty_expire_centisecs      書きはじめてからこれをすぎた FUSE の写しのページを書く (vm::DIRTY_EXPIRE)
 //   /proc/sys/vm/dirty_writeback_centisecs   その書き出しの間 (0 なら書かない。fuse の writeback)
 //   /proc/sys/vm/swappiness                  無名のページをスワップへ出す度合い (0 から 200。cgroup v1 の memory.swappiness)
@@ -33,7 +33,6 @@ use crate::spinlock::SpinLock;
 use crate::aslr::RANDOMIZE;
 use crate::exec::SUID_DUMPABLE;
 use crate::inotify::{INOTIFY_MAX_QUEUED, INOTIFY_MAX_WATCHES};
-use crate::kalloc::MIN_FREE_PAGES;
 use crate::proc::{SCHED_TIMESLICE_TICKS, SCHED_WAKEUP_PREEMPT};
 
 pub struct Entry {
@@ -299,9 +298,9 @@ pub static TABLE: &[Entry] = &[
     },
     Entry {
         path: "vm/min_free_kbytes",
-        get: || format!("{}", MIN_FREE_PAGES.load(Ordering::Relaxed) * crate::memlayout::PGSIZE / 1024),
+        get: || format!("{}", crate::kalloc::wmark_min() * crate::memlayout::PGSIZE / 1024),
         // 64 KiB から 1 GiB
-        set: Some(|s| Ok(MIN_FREE_PAGES.store(num(s, 64, 1 << 20)? * 1024 / crate::memlayout::PGSIZE, Ordering::Relaxed))),
+        set: Some(|s| Ok(crate::kalloc::set_wmark_min(num(s, 64, 1 << 20)? * 1024 / crate::memlayout::PGSIZE))),
     },
     // conntrack (conntrack.rs。Linux の nf_conntrack_standalone.c と同じ名前と既定)
     Entry { path: "net/netfilter/nf_conntrack_acct", get: || format!("{}", crate::conntrack::KNOBS.get().acct as u8), set: Some(|s| { crate::conntrack::KNOBS.get().acct = num(s, 0, 1)? == 1; Ok(()) }) },

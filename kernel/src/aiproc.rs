@@ -128,7 +128,7 @@ pub fn mem_json() -> String {
         pg,
         crate::memlayout::ram_size() / pg,
         crate::kalloc::nfree(),
-        crate::kalloc::MIN_FREE_PAGES.load(Relaxed),
+        crate::kalloc::wmark_min(),
         blocks.iter().map(|n| format!("{}", n)).collect::<alloc::vec::Vec<_>>().join(","),
         hot,
         hsize,
@@ -541,10 +541,10 @@ fn heap_hog(mib: usize) -> usize {
 }
 
 
-/// page cycle (/proc/ai/ctl): 空いているページを (MIN_FREE_PAGES だけ残して) みな取ってから、取った順に返す。RAM を
+/// page cycle (/proc/ai/ctl): 空いているページを (水位の min だけ残して) みな取ってから、取った順に返す。RAM を
 /// ひととおり使ったあとの様子を作る (返ったページから続いたものが作れるか: heap の grow)。回したページの数
 fn page_cycle() -> usize {
-    let keep = kalloc::MIN_FREE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
+    let keep = kalloc::wmark_min();
     let mut head: *mut usize = core::ptr::null_mut();
     let mut n = 0;
     while kalloc::nfree() > keep {

@@ -4,7 +4,7 @@
 // しれない) ので、安全なところまで待つ。init (pid 1) は殺さない。前の相手がまだ終わっていなければ待つ。
 // ふつうの道に空きが戻れば (heap::recovered) EMERGENCY を下ろす。殺した数は /proc/ai/mem の heap の oom_kills。
 // ページフォルトでページが取れなかったときも同じように選んで殺す (on_fault。困ったスレッドはやりなおす)
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 static VICTIM: AtomicU32 = AtomicU32::new(0);
 static KILLS: AtomicUsize = AtomicUsize::new(0);
@@ -59,21 +59,75 @@ pub fn on_fault() -> bool {
     if crate::debug::fail_page_hit() {
         return me == 1;
     }
-    if crate::kalloc::nfree() >= crate::kalloc::MIN_FREE_PAGES.load(Relaxed) {
+    if crate::kalloc::nfree() >= crate::kalloc::wmark_min() {
+        // もう足りている (ほかが返したか、足りないのはページではない)
+        let _ = crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000));
+        return true;
+    }
+    relieve()
+}
+
+/// 書き出しを待っても空かないとき、殺すまでの長さ (秒)。書いているあいだ、min まで空けばはじめから
+const DRY_SECS: u64 = 5;
+/// min を割ったまま、書き出しを待ちはじめた時刻 (0 ならいまは足りている)
+static DRY: AtomicU64 = AtomicU64::new(0);
+
+/// まだ書いていないもの (書けば空く) があれば、書き出しのスレッドの次の回か 0.1 秒を待って true (Linux の
+/// should_reclaim_retry の、書いているものが多ければ待つところ)
+pub fn wait_writeback() -> bool {
+    let (dirty, writing) = crate::vfs::dirty_bytes();
+    if dirty + writing < 32 * crate::memlayout::PGSIZE as u64 || crate::proc::current().killed || !crate::vfs::kick_flusher() {
+        return false;
+    }
+    crate::proc::sleep_killable_until(crate::vfs::flush_done_chan(), crate::timer::ticks() + crate::timer::HZ / 10).is_ok()
+}
+
+/// 空きが min を割っていて、回収しても空かなかった (何も借りていないところから。眠る): 書き出しを待つ。それでも空かなければ、
+/// いちばん大きいものを殺して、少し待つ。true なら、呼ぶ人はやりなおす。false なら、もう取れない (殺されたのは自分)
+pub fn relieve() -> bool {
+    let me = crate::proc::current().tgid;
+    if crate::kalloc::nfree() >= crate::kalloc::wmark_min() {
+        DRY.store(0, Relaxed);
         return true;
     }
     if let Some(v) = dying() {
+        if v != me {
+            let _ = crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000));
+        }
         return v != me;
     }
+    let now = crate::timer::coarse_ticks().max(1);
+    let since = match DRY.load(Relaxed) {
+        0 => {
+            DRY.store(now, Relaxed);
+            now
+        }
+        t => t,
+    };
+    if now < since + DRY_SECS * crate::timer::HZ && wait_writeback() {
+        return true;
+    }
+    DRY.store(0, Relaxed);
     let Some(best) = biggest() else {
         if !NOBODY.swap(true, Relaxed) {
-            crate::println!("oom: a page fault found no free page and there is nothing to kill (only init)");
+            crate::println!("oom: no free page and there is nothing to kill (only init)");
         }
+        let _ = crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000));
         return me == 1;
     };
     let victim = best.0;
-    kill(best, format_args!("a page fault of pid {} found no free page", crate::proc::current().pid));
+    kill(best, format_args!("pid {} found no free page", crate::proc::current().pid));
+    if victim != me {
+        let _ = crate::proc::sleep_killable_until(0, crate::timer::ticks_after(10_000_000));
+    }
     victim != me
+}
+
+/// 水位の min を割っても、ユーザーのページを取ってよいか: 殺されて終わるところのもの (取れないと終われない) と、ほかに殺す
+/// もののない init
+pub fn may_dip() -> bool {
+    let me = crate::proc::current();
+    me.killed || me.tgid == VICTIM.load(Relaxed) || me.tgid == 1 && NOBODY.load(Relaxed)
 }
 
 /// 前に殺したもので、まだ終わっていないもの。ゾンビになっても、終わったもののページをまだ返している途中

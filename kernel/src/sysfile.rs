@@ -679,12 +679,16 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             (len.max(1), false)
         }
         // ふつうのファイルも 16 MiB までは 1 回で (Linux の i_rwsem のように、1 回の write がまとまって書かれる:
-        // 分けると、O_APPEND の大きな write のあいだに、ほかの (大きなロックなしの) 書きたしが入って記録がまざった)
+        // 分けると、O_APPEND の大きな write のあいだに、ほかの (大きなロックなしの) 書きたしが入って記録がまざった)。
+        // メモリが足りなければ、入るだけずつ (vm::free_room)
         Kind::Inode(..) => (len.clamp(1, WHOLE_MAX), true),
         _ => (CHUNK, false),
     };
     let mut done = 0;
     loop {
+        if shrink {
+            chunk = chunk.min(crate::vm::free_room((len - done).min(chunk)).max(1));
+        }
         let mut tmp = match uninit((len - done).min(chunk)) {
             // 入れ物がとれなければ、いままでどおり 64 KiB ずつ
             Err(_) if shrink && chunk > CHUNK => {
@@ -845,6 +849,9 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     let mut chunk = if ino.is_some() { len.clamp(1, WHOLE_MAX) } else { CHUNK };
     let mut done = 0;
     while done < len {
+        if ino.is_some() {
+            chunk = chunk.min(crate::vm::free_room((len - done).min(chunk)).max(1));
+        }
         let mut tmp = match uninit((len - done).min(chunk)) {
             Err(_) if chunk > CHUNK => {
                 chunk = CHUNK;

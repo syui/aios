@@ -225,16 +225,20 @@ fn fault(tf: &mut TrapFrame, addr: u64, write: bool, exec: bool) -> Option<(i32,
     if sampling && let Some(h) = proc::perf() {
         h.sw_event(2, tf, addr);
     }
+    // フォルトの中では、書き出しを待てない: カーネルの使うぶん (水位の min) は、先に空けておく
+    if crate::kalloc::below_min() {
+        crate::vm::free_room(0);
+    }
     fault_wait(addr as usize);
     let mut r = proc::current().pt().fault(addr as usize, write, exec);
-    // 足りなければ自分のページもスワップへ追い出して、もう一度
-    if matches!(r, Err(FaultErr::NoMem)) && crate::vm::reclaim(crate::vm::RECLAIM_BATCH, 0) > 0 {
+    // 足りなければ自分のページも回収して (スワップへも)、空くあいだは何度でも (Linux の should_reclaim_retry。足りているのに
+    // NoMem なら、読めなかったのなど: 回収しても同じ)
+    while matches!(r, Err(FaultErr::NoMem)) && crate::kalloc::below_min() && crate::vm::reclaim(crate::vm::RECLAIM_BATCH, 0) > 0 {
         r = proc::current().pt().fault(addr as usize, write, exec);
     }
     // それでもなければ、いちばん大きいものを殺して空ける (oom::on_fault)。殺したのが自分でなければ、
     // それが終わるのを少し待って、同じ命令からやりなおす (init も殺さずに待つ)
     if matches!(r, Err(FaultErr::NoMem)) && crate::oom::on_fault() {
-        let _ = proc::sleep_until(0, timer::ticks_after(10_000_000));
         return None;
     }
     match r {
