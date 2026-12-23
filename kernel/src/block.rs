@@ -811,6 +811,11 @@ pub fn rotational() -> bool {
     crate::blkqueue::rotational(crate::blkqueue::key(root().disk)).unwrap_or_else(|| queue_hw(root().disk).rotational)
 }
 
+/// ディスク disk の要求の時間切れ (ms: queue/io_timeout と、sd の device/timeout)
+pub fn timeout_ms(disk: u8) -> u32 {
+    crate::blkqueue::timeout_ms(crate::blkqueue::key(disk), &queue_hw(disk))
+}
+
 /// queue/ に見せるドライバの決めるもの (Linux の queue_limits のハードウェアのものと tag_set): virtio-blk は回るもので
 /// 1 つの要求の上限なし (UINT_MAX)、NVMe は MDTS と PRP の表 1 ページまで、SD は回らない。足したディスク (USB の sd) は
 /// そのドライバが Gendisk に

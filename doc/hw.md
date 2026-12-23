@@ -282,7 +282,7 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   ディスクとして /dev/sdX に (番号は USB のストレージと分けあう。ホストは空のポートにもある)。コマンドはポートに 1 度に 1 つで、
   READ と WRITE DMA EXT を 1 MiB まで (中身はページのまま PRDT に並べる。奇数の番地だけ写す)、FLUSH CACHE EXT、TRIM。しくじりは
   Linux の ata_eh_worth_retry と同じに、媒体のエラー (UNC) でなければ 3 回まで出しなおす: 装置が答えたエラーは ST を入れなおすだけ、
-  時間切れとリンクのエラーは COMRESET から (同じモデル、通し番号、大きさでなければ、もう使わない)。電源を切る前に、キャッシュを
+  時間切れ (/sys の device/timeout) とリンクのエラーは COMRESET から (同じモデル、通し番号、大きさでなければ、もう使わない)。電源を切る前に、キャッシュを
   書き出して STANDBY IMMEDIATE。/sys (kernel/src/sysscsi.rs) は PCI の装置の下の ataN/hostN から下で、USB のストレージと同じ木に、
   ahci_host_caps、ahci_port_cmd、serial、wwid、vpd_pg80 など。起動のときに起こすのは、`aios.disks=all` か、起動の引数に
   `rd.modules_load=ahci` (systemd の引数と同じ名前) があるときだけ: SATA のディスクから起きるには
@@ -294,7 +294,12 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   (`sudo modprobe usb-storage`)。class 8、subclass 6、protocol 0x50 (SCSI と Bulk-Only) の口をつかみ、CBW、中身、CSW で
   SCSI のコマンドを送る (INQUIRY、TEST UNIT READY、READ CAPACITY、MODE SENSE、READ(10) と WRITE(10) を 1 回に 240
   セクタ、SuperSpeed は 2048 まで。CHECK CONDITION は REQUEST SENSE を読み、UNIT ATTENTION は出しなおす。止まった端点は
-  CLEAR_FEATURE、おかしい CSW は Bulk-Only Mass Storage Reset)。LUN 0 のディスクを /dev/sdX (8:N、ディスクごとに 16。
+  CLEAR_FEATURE)。答えないディスクは、時間切れ (/sys の device/timeout か queue/io_timeout。はじめは 30 秒) のあとポートを
+  リセットして、番地と設定をつけなおし (usb.rs の reset_start: Linux の usb_reset_device)、同じコマンドを、あわせて 6 回まで
+  出す (Linux の SD_MAX_RETRIES)。しくじった転送、おかしい CSW、ディスクの言うエラーも Linux と同じに出しなおす。それでも
+  だめなら EIO で、次の読み書きはまたはじめから。リセットに 3 度つづけて答えない装置は、外して数えなおす (別のディスクに
+  なる)。ディスクを見る (大きさ、区画表) のは別の thread で、つないだとたんに答えないものがあっても、ほかの装置をつないだり
+  外したりは待たない。LUN 0 のディスクを /dev/sdX (8:N、ディスクごとに 16。
   0600) に、区画 (MBR と GPT) を /dev/sdXN に (block.rs の add_disk)。/proc/partitions と /proc/diskstats、ブロックの
   ioctl (BLKGETSIZE64、BLKSSZGET、BLKPBSZGET、BLKIOMIN、BLKROGET、BLKRAGET、HDIO_GETGEO は Linux の
   scsicam_bios_param と同じ形)。`mount -t vfat /dev/sda1 DIR` で中の FAT を (vfat.rs の mount_dev。/proc/mounts の印は
@@ -445,7 +450,10 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   AIOS_QEMU に (QH の速さ、TT の番地とポート、S-mask と C-mask も見張る)。何をきいても答えない装置 (EHCI と xHCI で: ほかの仕事が
   止まらない、となりの装置が使える、3 回であきらめる) は、test/qemu-dead.patch もあてた QEMU で。test/usb.c、usbxfer.c、usbplug.c、usbstor.c も EHCI の手本の
   Linux と同じ (上の「まだ」と、xHCI でもちがうもののほか)。ディスクとコンソールは `AIOS_USB=usb-ehci` の test/x86-disk.py と
-  test/x86-boot.py。
+  test/x86-boot.py。答えなくなるディスクは test/deadusb.py (返事を止める NBD のサーバーを、ふつうの QEMU の usb-storage に。xHCI、
+  EHCI、ハブの下で: 1 度だけ、いつも、エラー、待っているあいだに抜く、リセットしてももどらない、つないだとたんに答えない。
+  USB の ext4 が root で、何度も答えなくなっても、中身がみな正しく e2fsck がきれいで、ほかのプロセスが止まらない)。同じテストは
+  手本の Linux でも通る (KERNEL に linux:VMLINUZ:MODULES_DIR)。
   test/pci.c (ldiff --root) は、ホストブリッジだけと、装置を足したもの (pcie-root-port、pci-bridge、多機能の装置) で、
   DTB と ACPI の両方で手本の Linux と同じ (aios が見せていない of_node のリンクと、msi_irqs/ の中と
   irq の番号のほか)。QEMU に装置を足すのは AIOS_QEMU_ARGS と LINUX_QEMU_ARGS (ldiff の答えの鍵にも入る)。

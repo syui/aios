@@ -27,6 +27,7 @@
 use crate::memlayout::{p2v, v2p};
 use crate::mmio::{r32, w32};
 use crate::usb::{
+    RECOVERY_MS, Step,
     At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RootHub, SPEED_HIGH, SPEED_LOW, Seg, Urb, delay_ms, ep0_guess, sleep_until, wait_until,
 };
 use alloc::boxed::Box;
@@ -175,6 +176,8 @@ enum Done {
     Intr,
     /// control が待っている
     Sync,
+    /// readdress の SET_ADDRESS
+    Address,
     /// 装置 (番地) の端点のための CLEAR_TT_BUFFER
     Tt(u32, u8),
 }
@@ -329,6 +332,8 @@ struct Hc {
     events: Vec<Event>,
     /// control が待っているものの終わり
     sync: Option<(i64, usize)>,
+    /// readdress の SET_ADDRESS の終わり (状態)
+    addressed: Option<i64>,
     /// さいごに制御か bulk の転送があったとき (tick)
     used: u64,
     /// コントローラが止まった (HC died)
@@ -404,6 +409,7 @@ impl Hc {
             bounce: (0..BOUNCE).map_while(|_| low()).collect(),
             events: Vec::new(),
             sync: None,
+            addressed: None,
             used: 0,
             dead: false,
         };
@@ -816,6 +822,7 @@ impl Hc {
                 self.sync = Some((status, actual));
                 crate::usb::answered();
             }
+            (Done::Address, _) => self.addressed = Some(status),
             (Done::Tt(addr, ep), _) => {
                 let Some(d) = self.at(addr) else { return };
                 let Some(e) = self.devs[d].eps.iter().position(|q| q.ep == ep) else { return };
@@ -1032,6 +1039,75 @@ impl Hcd for Hc {
         // 起きるまで (Linux の hub_port_reset: TRSTRCY の 10 ms に 40 ms)
         delay_ms(50);
         Some(SPEED_HIGH)
+    }
+
+    fn port_reset_step(&mut self, port: u32, k: &mut u8) -> Step<u32> {
+        let sc = self.portsc(port);
+        let v = r32(sc);
+        if self.dead || v & PORT_CCS == 0 || v & PORT_OWNER != 0 {
+            return Step::Fail;
+        }
+        *k += 1;
+        match *k {
+            1 => {
+                w32(sc, v & !(PORT_RWC | PORT_PE) | PORT_PR);
+                Step::Wait(50)
+            }
+            2 => {
+                w32(sc, v & !(PORT_RWC | PORT_PR));
+                Step::Wait(1)
+            }
+            _ if v & PORT_PR != 0 => {
+                *k = 2;
+                Step::Wait(1)
+            }
+            _ if v & PORT_PE == 0 => Step::Fail,
+            3 => Step::Wait(RECOVERY_MS),
+            _ => Step::Done(SPEED_HIGH),
+        }
+    }
+
+    /// 端点は 0 のほかを閉じ、端点 0 を番地 0 に向けて SET_ADDRESS。装置が番地を変えるまで 10 ms (set_address と同じ)
+    fn readdress(&mut self, id: u32, k: &mut u8) -> Step<()> {
+        let Some(d) = self.at(id).filter(|_| !self.dead) else { return Step::Fail };
+        let to = |hc: &mut Hc, addr: u32, mps: Option<u32>| {
+            hc.unlink(d, 0);
+            let q = &mut hc.devs[d].eps[0];
+            q.mps = mps.unwrap_or(q.mps);
+            q.hw.w(QH_INFO1, q.hw.r(QH_INFO1) & !(0x7ff << 16 | 0x7f) | q.mps << 16 | addr);
+            hc.link(d, 0);
+        };
+        match *k {
+            0 => {
+                while self.devs[d].eps.len() > 1 {
+                    self.close(d, 1, -ESHUTDOWN);
+                }
+                while !self.devs[d].eps[0].tds.is_empty() {
+                    self.abort(d, 0, |_| true, -ESHUTDOWN);
+                }
+                let mps = ep0_guess(self.devs[d].at.speed);
+                to(self, 0, Some(mps));
+                self.addressed = None;
+                *k = 1;
+                match self.push(d, 0, Done::Address, Some([0, 5, id as u8, 0, 0, 0, 0, 0]), false, &[], false) {
+                    Ok(()) => Step::Wait(1),
+                    Err(_) => Step::Fail,
+                }
+            }
+            1 => {
+                self.reap();
+                match self.addressed.take() {
+                    None => Step::Wait(1),
+                    Some(0) => {
+                        to(self, id, None);
+                        *k = 2;
+                        Step::Wait(10)
+                    }
+                    Some(_) => Step::Fail,
+                }
+            }
+            _ => Step::Done(()),
+        }
     }
 
     fn port_disable(&mut self, port: u32) {

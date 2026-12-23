@@ -333,6 +333,16 @@ pub fn show(key: u64, hw: &Hw, name: &str) -> Option<String> {
     })
 }
 
+/// 要求のタイムアウト (ms: io_timeout)
+pub fn timeout_ms(key: u64, hw: &Hw) -> u32 {
+    jiffies_to_msecs(knobs(key, hw).timeout_j as u64) as u32
+}
+
+/// sd の device/timeout に書いた秒 (Linux の sdev_store_timeout)
+pub fn set_timeout(key: u64, hw: &Hw, secs: u32) {
+    knobs(key, hw).timeout_j = msecs_to_jiffies(secs.saturating_mul(1000)) as u32;
+}
+
 /// いまのエレベーター (iosched/ があるか、その中のファイル)
 pub fn elevator(key: u64, hw: &Hw) -> Elv {
     knobs(key, hw).elv

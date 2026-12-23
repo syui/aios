@@ -9,8 +9,12 @@
 //              空き) をつけ、block.rs の add_disk へ
 //   読み書き   READ(10) と WRITE(10) を 1 回に max_sectors (240。SuperSpeed は 2048: Linux の device_configure)
 //              まで。CSW が失敗なら REQUEST SENSE を読み (Linux の usb_stor_invoke_transport の auto-sense)、UNIT
-//              ATTENTION なら出しなおす。端点が止まれば CLEAR_FEATURE (ENDPOINT_HALT) で、CSW がおかしければ
-//              Bulk-Only Mass Storage Reset でもどす。書き出しのキャッシュがあれば SYNCHRONIZE CACHE(10) (flush)
+//              ATTENTION なら出しなおす。端点が止まれば CLEAR_FEATURE (ENDPOINT_HALT) でもどす。書き出しのキャッシュがあれば
+//              SYNCHRONIZE CACHE(10) (flush)
+//   しくじり   答えがない (時間切れ: /sys の device/timeout) か、転送がしくじったか、CSW がおかしければ、ポートをリセットして
+//              (usb.rs の reset_start。Linux の usb_stor_port_reset)、できなければ Bulk-Only Mass Storage Reset で、もどす
+//              (recover)。それから同じコマンドを、あわせて 6 回まで (retry: Linux の scsi_decide_disposition と
+//              SD_MAX_RETRIES)。リセットしてももどらない装置は、usb.rs が外して数えなおす
 //   コマンド   1 つのディスクに 1 度に 1 つ (Cmd: いま CBW、中身、CSW のどれを待っているか)。次へ進めるのは、見に来た
 //              ものならだれでもよい (step): root のディスクなので、眠って待つもの (大きなロックを放す) と、眠れずに
 //              回って待つもの (extfs の読み書きの一部と、起動のとき) が同じディスクを使う。回るものは、眠っている人の
@@ -21,9 +25,11 @@
 //              いつまでも割りこめなかった。眠って待つ書きは、読みが待っているあいだと、読みが終わってすぐ (READ_IDLE_NS:
 //              同じ人が次の読みを出すまで。bfq の slice_idle) は待つ。ただし、書きの 1 回ぶんの 2 倍 (STARVED_NS まで) 待てば
 //              出す。読みのあったばかりのあいだは、書きの 1 回を WRITE_NS ほどに小さくする (それが読みの待つ長さになる)
-// 転送は usb.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)、時間切れは Linux の SCSI の 30 秒。
+// 転送は usb.rs の submit (終わると done に。番号は usbfs と分けて 1 << 62 から)。
 // モジュール usb_storage (modprobe usb-storage)。/sys の SCSI の木と sdX は
-// sysscsi.rs (slots と stor で読む)。あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
+// sysscsi.rs (slots と stor で読む)。ディスクを見るのは、別の thread (scanner: Linux の usb_stor_scan_dwork): つないだとたんに
+// 答えないディスクは、区画表を読むだけで何分も待つので、usb-hub (ほかの装置をつないだり外したり) と modprobe を待たせない。
+// あとからつないだ装置は usb-hub が数えたあと added で、外した装置は remove で
 // (Linux の usb_stor_disconnect: ディスクを block.rs の del_disk で外す。開いているあいだはホストと sd の番号を
 // とっておき、みな閉じたら release で空ける)。まだ: 512 バイトでないセクタ、LUN が 2 つ以上、UAS
 use crate::block::{self, Gendisk, SD_MAJOR, SECTOR, Unflushed};
@@ -31,7 +37,7 @@ use crate::cell::Bkl;
 use crate::usb::{self, Seg, Urb};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const EIO: i64 = 5;
 const ENOMEM: i64 = 12;
@@ -44,8 +50,11 @@ const PAGE: usize = crate::memlayout::PGSIZE;
 /// usb-storage の device_configure)
 const MAX_SECTORS: usize = 240;
 const MAX_SECTORS_SS: usize = 2048;
-/// コマンドの時間切れ (Linux の SD_TIMEOUT: 30 秒)
-const TIMEOUT_MS: u64 = 30_000;
+/// コマンドの時間切れ (Linux の SD_TIMEOUT: 30 秒。ディスクになったあとは /sys の device/timeout と queue/io_timeout)
+const TIMEOUT_MS: u32 = 30_000;
+/// 読み書きと flush を出しなおす回数 (Linux の SD_MAX_RETRIES) と、数えるとき (scsi_probe_lun) の回数
+const MAX_RETRIES: u32 = 5;
+const PROBE_RETRIES: u32 = 3;
 /// 写して運ぶ大きさ (そろっていないメモリ)
 const BOUNCE: usize = 64 << 10;
 /// 写さずに運べるそろい方 (SuperSpeed の bulk のパケット)
@@ -93,10 +102,13 @@ pub struct Stor {
     /// 書き出しのキャッシュがあるか (MODE SENSE の Caching のページの WCE) と FUA (DPOFUA)
     pub wce: bool,
     pub fua: bool,
-    /// 出したコマンド、終わったコマンド、しくじったコマンドの数 (Linux の iorequest_cnt、iodone_cnt、ioerr_cnt)
-    pub cnt: [u32; 3],
+    /// 出したコマンド、終わったコマンド、しくじったコマンド、時間切れの数 (Linux の iorequest_cnt、iodone_cnt、ioerr_cnt、
+    /// iotmo_cnt)
+    pub cnt: [u32; 4],
     /// 外した (ディスクを開いているものがあるあいだ、ホストと sd の番号をとっておく)
     pub gone: bool,
+    /// まだディスクを見ている (attach のとちゅう。外しても、場所を放すのは attach が)
+    probing: bool,
     /// 出ているコマンド
     cmd: Option<Cmd>,
     /// CBW と CSW のページ、REQUEST SENSE の答えのページ、写して運ぶページ (BOUNCE)
@@ -120,6 +132,8 @@ enum Phase {
     Csw(bool),
     /// 端点か装置をもどしている (mend): Cmd の fix の何番目か
     Fix(u8),
+    /// ポートをリセットしている (usb.rs の reset_poll)
+    Reset,
 }
 
 /// もどしたあと (mend)
@@ -155,6 +169,8 @@ struct Cmd {
     back: Option<*mut u8>,
     /// しくじったコマンドのわけを読んでいる (auto-sense)
     sensing: bool,
+    /// しくじって、装置をもどしはじめた (recover: そのあとは、はじめのしくじりで終える)
+    failed: bool,
     /// 出した人のスタックの上: 終わったら答えを入れる
     out: *mut Option<Result<Done, i64>>,
 }
@@ -219,12 +235,18 @@ pub fn remove(b: u8, d: u8) {
         // 出ている転送をとりやめてから、ページを放す (コントローラがまだ読み書きしているかもしれない)
         if let Some(id) = s.cmd.as_ref().filter(|c| c.st.is_none()).map(|c| c.id) {
             usb::cancel(id);
+            crate::proc::wakeup(chan());
         }
-        let Some(s) = STORS.get()[k].as_mut() else { continue };
-        match s.disk {
-            0 => release(k),
-            disk => block::del_disk(disk),
-        }
+        drop_disk(k);
+    }
+}
+
+/// 外した装置のディスクを外す (sd になっていなければ、場所を放すだけ)
+fn drop_disk(k: usize) {
+    let Some(s) = STORS.get()[k].as_mut().filter(|s| !s.probing) else { return };
+    match s.disk {
+        0 => release(k),
+        disk => block::del_disk(disk),
     }
 }
 
@@ -241,7 +263,48 @@ static ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// あとからつないだ装置 (usb.rs の usb-hub が数えたあと。Linux の usb_stor_probe1): mass storage の口ならつかむ
 pub fn added(b: u8, d: u8) {
     if ACTIVE.load(Ordering::Relaxed) {
-        attach(b, d);
+        scan(b, d);
+    }
+}
+
+/// これから見る装置 (バスと番号)、見ているところの数と、手のあいている scanner の数
+static QUEUE: Bkl<Vec<(u8, u8)>> = Bkl::new(Vec::new());
+static SCANNING: AtomicU32 = AtomicU32::new(0);
+static IDLE: AtomicU32 = AtomicU32::new(0);
+/// modprobe が、見おわるのを待つ長さ (答えないディスクは待たない)
+const SCAN_MS: u64 = 10_000;
+
+/// 装置を見るのを scanner に (1 つに 1 台: 答えないディスクがあっても、ほかのディスクは出る)。起動のとき (まだプロセスが
+/// ない) と、thread が作れないときは、ここで
+fn scan(b: u8, d: u8) {
+    let Some(bu) = usb::buses().get(b as usize) else { return };
+    let Some((iface, ..)) = bu.devs.get(d as usize).and_then(|u| u.as_ref()).and_then(|u| find_iface(u.cds.first()?)) else { return };
+    if claimed(b, d, iface) {
+        return;
+    }
+    if crate::proc::try_current().is_none() {
+        return attach(b, d);
+    }
+    QUEUE.get().push((b, d));
+    if QUEUE.get().len() as u32 > IDLE.load(Ordering::Relaxed) && crate::proc::kthread(b"usb-storage", scanner).is_none() && IDLE.load(Ordering::Relaxed) == 0 {
+        QUEUE.get().pop();
+        return attach(b, d);
+    }
+    crate::proc::wakeup(QUEUE.get() as *const _ as usize);
+}
+
+extern "C" fn scanner() -> ! {
+    loop {
+        while !QUEUE.get().is_empty() {
+            let (b, d) = QUEUE.get().remove(0);
+            SCANNING.fetch_add(1, Ordering::Relaxed);
+            attach(b, d);
+            SCANNING.fetch_sub(1, Ordering::Relaxed);
+            crate::proc::wakeup(chan());
+        }
+        IDLE.fetch_add(1, Ordering::Relaxed);
+        let _ = crate::proc::sleep(QUEUE.get() as *const _ as usize);
+        IDLE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -384,13 +447,24 @@ fn step(k: usize) {
     let Ok(s) = stor_mut(k) else { return };
     let Some(c) = s.cmd.as_mut() else { return };
     let r = match (c.st, c.phase) {
+        (_, Phase::Reset) => match (usb::reset_poll(s.b, s.d), c.then) {
+            (Err(at), _) => {
+                c.end = at;
+                return;
+            }
+            (Ok(Ok(())), Then::Fail(e)) => Err(e),
+            (Ok(r), _) => Err(r.err().unwrap_or(-EIO)),
+        },
         (None, _) if now_ns() < c.end => return,
         // 時間切れ: 転送をとりやめて、装置をもどす。もどすもの自身の時間切れなら、その次へ
         (None, phase) => {
             usb::cancel(c.id);
             match phase {
                 Phase::Fix(_) => advance(s, -ETIMEDOUT, 0),
-                _ => recover(s, -ETIMEDOUT),
+                _ => {
+                    s.cnt[3] = s.cnt[3].wrapping_add(1);
+                    Err(-ETIMEDOUT)
+                }
             }
         }
         (Some((st, n)), _) => advance(s, st as i64, n),
@@ -398,16 +472,22 @@ fn step(k: usize) {
     let r = match r {
         Ok(None) => return,
         Ok(Some(r)) => Ok(r),
+        Err(_) if s.gone => Err(-ENODEV),
+        Err(e) if s.cmd.as_ref().is_some_and(|c| !c.failed) => match recover(s, e) {
+            Ok(_) => return,
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
     };
     // わけ (auto-sense) を読むコマンドを、つづけて出す
+    let limit = timeout(s);
     if let Ok(Done::Check(..)) = r
         && let Some(c) = s.cmd.as_mut()
         && !c.sensing
     {
         (c.sensing, c.input, c.len, c.back) = (true, true, 18, None);
         c.segs = usb::segs(&s.bufs[1..2], 18);
-        c.end = now_ns() + TIMEOUT_MS * 1_000_000;
+        c.end = now_ns() + limit;
         c.limit = c.end;
         s.cnt[0] = s.cnt[0].wrapping_add(1);
         if send_cbw(s, &[0x03, 0, 0, 0, 18, 0]).is_ok() {
@@ -437,10 +517,17 @@ fn step(k: usize) {
     crate::proc::wakeup(chan());
 }
 
-/// おかしい CSW と phase error、時間切れ: Bulk-Only Mass Storage Reset と、両方の端点をもどして (Linux の
-/// usb_stor_Bulk_reset)、コマンドを e で終える
+/// 時間切れ、しくじった転送、おかしい CSW: ポートをリセットして (Linux の usb_stor_invoke_transport の Handle_Errors:
+/// usb_stor_port_reset)、コマンドを e で終える。リセットを始められなければ (ハブの thread がほかの装置を数えている) Bulk-Only
+/// Mass Storage Reset と、両方の端点をもどす (usb_stor_Bulk_reset)
 fn recover(s: &mut Stor, e: i64) -> Result<Option<Done>, i64> {
     let eps = [RESET, s.ep_in.0, s.ep_out.0];
+    let Some(c) = s.cmd.as_mut() else { return Err(-ENODEV) };
+    c.failed = true;
+    if usb::reset_start(s.b, s.d, chan()) {
+        (c.phase, c.then, c.end) = (Phase::Reset, Then::Fail(e), 0);
+        return Ok(None);
+    }
     fix(s, &eps, Then::Fail(e))
 }
 
@@ -475,10 +562,10 @@ fn advance(s: &mut Stor, st: i64, n: usize) -> Result<Option<Done>, i64> {
             }
             recv_csw(s, false).map(|_| None)
         }
-        // 止まっていたら、もどして 1 度だけ読みなおす
-        Phase::Csw(false) if st == -EPIPE => {
-            fix(s, &[ein], Then::Csw(true))
-        }
+        // 止まっていたら、もどして 1 度だけ読みなおす。長さ 0 の答えも (Linux の「Received 0-length CSW; retrying」)
+        Phase::Csw(false) if st == -EPIPE => fix(s, &[ein], Then::Csw(true)),
+        Phase::Csw(false) if st == 0 && n == 0 => recv_csw(s, true).map(|_| None),
+        Phase::Reset => Ok(None),
         Phase::Fix(i) => {
             mended(b, d, c.fix.0[i as usize]);
             mend(s, i + 1)
@@ -491,7 +578,7 @@ fn advance(s: &mut Stor, st: i64, n: usize) -> Result<Option<Done>, i64> {
             let csw = unsafe { core::slice::from_raw_parts(s.bufs[0], 13) };
             let w = |o: usize| u32::from_le_bytes(csw[o..o + 4].try_into().unwrap());
             if w(0) != 0x5342_5355 || w(4) != c.tag || csw[12] > 1 {
-                return recover(s, -EIO);
+                return Err(-EIO);
             }
             if csw[12] == 1 {
                 return Ok(Some(Done::Check(0, 0, 0)));
@@ -592,9 +679,9 @@ fn exec(k: usize, cdb: &[u8], input: bool, data: &[(*mut u8, usize)], sleep: boo
         }
     }
     let begun = now_ns();
-    let end = begun + TIMEOUT_MS * 1_000_000;
+    let end = begun + timeout(s);
     s.cnt[0] = s.cnt[0].wrapping_add(1);
-    s.cmd = Some(Cmd { phase: Phase::Cbw, id: 0, st: None, end, limit: end, fix: ([0; 3], 0), then: Then::Fail(-EIO), tag: 0, input, len, moved: 0, segs, back, sensing: false, out: &mut out });
+    s.cmd = Some(Cmd { phase: Phase::Cbw, id: 0, st: None, end, limit: end, fix: ([0; 3], 0), then: Then::Fail(-EIO), tag: 0, input, len, moved: 0, segs, back, sensing: false, failed: false, out: &mut out });
     if let Err(e) = send_cbw(s, cdb) {
         s.cmd = None;
         return Err(e);
@@ -638,20 +725,56 @@ fn scsi(k: usize, cdb: &[u8], input: bool, data: &mut [u8], sleep: bool) -> Resu
     if data.is_empty() { scsi_segs(k, cdb, input, &[], sleep) } else { scsi_segs(k, cdb, input, &[(data.as_mut_ptr(), data.len())], sleep) }
 }
 
-/// コマンドを、UNIT ATTENTION (6) のあいだは 3 回まで出しなおす (Linux の scsi_check_sense の NEEDS_RETRY)
-fn retry(mut f: impl FnMut() -> Result<Result<usize, (u8, u8, u8)>, i64>) -> Result<Result<usize, (u8, u8, u8)>, i64> {
-    let mut r = f()?;
-    for _ in 0..3 {
-        match r {
-            Err((6, _, _)) => r = f()?,
-            _ => break,
-        }
+/// len バイト運ぶはずのコマンドの終わり r を見て、出しなおすか (Linux の scsi_decide_disposition、scsi_check_sense と
+/// scsi_io_completion_action)
+fn again(r: &Result<Result<usize, (u8, u8, u8)>, i64>, len: usize) -> bool {
+    match *r {
+        // 転送のしくじり (DID_ERROR) と時間切れ。抜いた装置と、メモリがないものはそのまま
+        Err(e) => e != -ENODEV && e != -ENOMEM,
+        // 足りない (underflow)
+        Ok(Ok(n)) => n < len,
+        // ABORTED COMMAND (保護の情報のもの 0x10 のほか) と UNIT ATTENTION、用意をしているところ、読みなおせば読めるかも
+        // しれない MEDIUM ERROR (しらべつくしたもの 0x11、0x13、0x14 のほか)
+        Ok(Err((key, asc, ascq))) => match key {
+            2 => (asc, ascq) == (4, 1),
+            3 => !matches!(asc, 0x11 | 0x13 | 0x14),
+            6 => true,
+            0xb => asc != 0x10,
+            _ => false,
+        },
     }
-    Ok(r)
 }
 
+/// 読み書きと flush: コマンドを MAX_RETRIES 回まで出しなおす。時間切れのほかは、長くても時間切れの 6 回ぶんのあいだだけ
+/// (Linux の scsi_cmd_runtime_exceeced)
+fn retry(k: usize, len: usize, mut f: impl FnMut() -> Result<Result<usize, (u8, u8, u8)>, i64>) -> Result<Result<usize, (u8, u8, u8)>, i64> {
+    let end = now_ns() + timeout(stor_mut(k)?) * (MAX_RETRIES + 1) as u64;
+    let mut n = 0;
+    loop {
+        let r = f();
+        n += 1;
+        if n > MAX_RETRIES || !again(&r, len) || r != Err(-ETIMEDOUT) && now_ns() >= end {
+            return r;
+        }
+    }
+}
+
+/// 数えるときのコマンド: PROBE_RETRIES 回まで。時間切れは出しなおさない (Linux の scsi_noretry_cmd の passthrough)
 fn scsi_retry(k: usize, cdb: &[u8], input: bool, data: &mut [u8], sleep: bool) -> Result<Result<usize, (u8, u8, u8)>, i64> {
-    retry(|| scsi(k, cdb, input, data, sleep))
+    let mut n = 0;
+    loop {
+        let r = scsi(k, cdb, input, data, sleep);
+        n += 1;
+        if n > PROBE_RETRIES || !again(&r, 0) || r == Err(-ETIMEDOUT) {
+            return r;
+        }
+    }
+}
+
+/// コマンドの時間切れ (ns)
+fn timeout(s: &Stor) -> u64 {
+    let ms = if s.disk != 0 { block::timeout_ms(s.disk) } else { TIMEOUT_MS };
+    ms as u64 * 1_000_000
 }
 
 /// READ(10) と WRITE(10) (ブロックは 512 バイト): data (カーネルのメモリのかたまり) を sector からつづけて
@@ -665,7 +788,7 @@ fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool
     let c = (n as u16).to_be_bytes();
     let cdb = [op, 0, l[0], l[1], l[2], l[3], 0, c[0], c[1], 0];
     // 途中で外したときも EIO (Linux の filemap_read_folio)
-    match retry(|| scsi_segs(k, &cdb, !write, data, sleep)).map_err(|_| -EIO)? {
+    match retry(k, n * SECTOR, || scsi_segs(k, &cdb, !write, data, sleep)).map_err(|_| -EIO)? {
         Ok(m) if m == n * SECTOR => Ok(()),
         r => {
             println!("usb-storage: {} of sector {} + {} failed ({:?})", if write { "write" } else { "read" }, sector, n, r);
@@ -746,7 +869,7 @@ fn flush(key: usize, sleep: bool) -> Result<(), i64> {
     if !disk_mut(key)?.wce {
         return Ok(());
     }
-    let issue = || match scsi_retry(key, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], sleep) {
+    let issue = || match retry(key, 0, || scsi(key, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, &mut [], sleep)) {
         // ILLEGAL REQUEST: このコマンドを知らない装置 (Linux も、しくじりにしない)
         Ok(Ok(_)) | Ok(Err((5, 0x20, _))) => Ok(()),
         r => Err(r.err().unwrap_or(-EIO)),
@@ -823,8 +946,9 @@ fn attach(b: u8, d: u8) {
         sdev: false,
         wce: false,
         fua: false,
-        cnt: [0; 3],
+        cnt: [0; 4],
         gone: false,
+        probing: true,
         cmd: None,
         bufs,
         unflushed: Unflushed::new(),
@@ -851,6 +975,13 @@ fn attach(b: u8, d: u8) {
     }
     if let Err(e) = probe(k) {
         println!("usb-storage: host{}: no disk ({})", host, e);
+    }
+    // 見ているあいだに外した
+    if let Some(s) = STORS.get()[k].as_mut() {
+        s.probing = false;
+        if s.gone {
+            drop_disk(k);
+        }
     }
 }
 
@@ -931,7 +1062,7 @@ fn probe(k: usize) -> Result<(), i64> {
         discard_max: 0,
         wzeroes_unmap: 0,
         depth: 1,
-        timeout_ms: Some(30000),
+        timeout_ms: Some(TIMEOUT_MS),
     };
     let g = Gendisk {
         name: name.clone(),
@@ -983,7 +1114,14 @@ pub fn init() -> bool {
         }
     }
     for (b, d) in list {
-        attach(b, d);
+        scan(b, d);
+    }
+    let end = now_ns() + SCAN_MS * 1_000_000;
+    while (!QUEUE.get().is_empty() || SCANNING.load(Ordering::Relaxed) > 0) && now_ns() < end {
+        // シグナルが来ていれば眠れない: もう待たない
+        if crate::proc::sleep_until_ns(chan(), end).is_err() {
+            break;
+        }
     }
     true
 }

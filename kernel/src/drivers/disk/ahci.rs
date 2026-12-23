@@ -716,6 +716,10 @@ fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool
     let mut at = sector;
     let mut segs: Vec<(u64, u32)> = Vec::with_capacity(len.div_ceil(PAGE).min(max / PAGE) + data.len().min(NSEG) + 1);
     let mut bytes = 0usize;
+    let ms = match port(k).disk {
+        0 => RW_MS,
+        d => crate::block::timeout_ms(d) as u64,
+    };
     let mut go = |segs: &mut Vec<(u64, u32)>, bytes: &mut usize| -> Result<(), i64> {
         if *bytes == 0 {
             return Ok(());
@@ -733,7 +737,7 @@ fn rw(k: usize, sector: u64, data: &[(*mut u8, usize)], write: bool, sleep: bool
                 ..Default::default()
             },
         };
-        let r = command(k, &t, segs, RW_MS, sleep);
+        let r = command(k, &t, segs, ms, sleep);
         at += n as u64;
         segs.clear();
         *bytes = 0;

@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+# 答えなくなった USB のディスクから、カーネルがもどるか (test/deadusb.c)。USB のディスクを、この中の小さな NBD のサーバーにつなぎ、決めた
+# ところの読み書きに、コマンドの時間切れ (raw は 1 秒、files は 3 秒にしてある) より長く答えない。QEMU は、転送をとりやめるときに、
+# サーバーの答えを待って止まるので、そのすこしあとに答える (Linux の時間切れは、秒に切り上げる)
+#   raw      ディスクをじかに読み書きする: 1 度だけ答えない、いつも答えない、エラーを言う、待っているときに抜く、リセットしてももどらない
+#   files    ディスクの上の ext4 (aios では root) に書いているとき、ときどき答えない: なくなるものはないか、ほかの人は止まらないか
+#   python3 test/deadusb.py KERNEL [raw] [files] [xhci] [ehci] [hub]     KERNEL は Image (aarch64) か ELF (x86_64)。名前がなければみな (同時に)
+#   python3 test/deadusb.py linux:VMLINUZ:MODULES_DIR ...                手本の Linux (initramfs で)
+#     AIOS_SHOW=1 で、カーネルの言ったことも。AIOS_SEED で files の答えないところが変わる
+# しくじった数を終了コードで
+import concurrent.futures
+import glob
+import gzip
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+here = os.path.dirname(os.path.abspath(__file__))
+top = os.path.dirname(here)
+out = os.path.join(top, "build", "deadusb-%d" % os.getpid())
+MB = 1 << 20
+READ, WRITE, FLUSH = 0, 1, 3
+MODS = "crc16 mbcache jbd2 ext4 scsi_common scsi_mod sd_mod usb-common usbcore xhci-hcd xhci-pci ehci-hcd ehci-pci usb-storage".split()
+
+
+class Disk:
+    """NBD のサーバー (newstyle の固定のもの。1 つの相手)。log に (時刻, 種類, 番地)"""
+
+    def __init__(self, path, f, rule, stall):
+        self.log, self.f, self.rule, self.stall, self.seen = [], f, rule, stall, {}
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.bind(path)
+        self.s.listen(1)
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        try:
+            self.serve(self.s.accept()[0])
+        except OSError:  # QEMU が終わった
+            pass
+
+    def serve(self, c):
+        r = c.makefile("rb")
+        c.sendall(b"NBDMAGICIHAVEOPT" + struct.pack(">H", 3))
+        r.read(4)
+        while True:
+            h = r.read(16)
+            if len(h) < 16:
+                return
+            _, opt, n = struct.unpack(">QII", h)
+            r.read(n)
+            rep = lambda t, d=b"": c.sendall(struct.pack(">QIII", 0x3E889045565A9, opt, t, len(d)) + d)
+            if opt in (6, 7):  # INFO, GO
+                rep(3, struct.pack(">HQH", 0, os.path.getsize(self.f), 1 | 4))  # HAS_FLAGS, SEND_FLUSH
+                rep(1)
+                if opt == 7:
+                    break
+            else:
+                rep(0x80000001)
+        with open(self.f, "r+b", buffering=0) as d:
+            while True:
+                h = r.read(28)
+                if len(h) < 28:
+                    return
+                _, _, typ, handle, off, n = struct.unpack(">IHHQQI", h)
+                data = r.read(n) if typ == WRITE else b""
+                self.log.append((time.time(), typ, off))
+                k = (typ, off // MB)
+                self.seen[k] = self.seen.get(k, 0) + 1
+                what = self.rule(self, typ, off // MB, self.seen[k])
+                if what == "stall":
+                    time.sleep(self.stall)
+                d.seek(off)
+                if typ == WRITE and what != "error":
+                    d.write(data)
+                elif typ == READ:
+                    data = d.read(n)
+                if typ != READ or what == "error":
+                    data = b""
+                c.sendall(struct.pack(">IIQ", 0x67446698, 5 if what == "error" else 0, handle) + data)
+
+    def count(self, typ, mb):
+        return self.seen.get((typ, mb), 0)
+
+
+def raw_rule(d, typ, mb, nth):
+    if (typ, mb) in ((READ, 3), (READ, 7)) or nth == 1 and (typ, mb) in ((READ, 1), (WRITE, 2), (READ, 9), (READ, 10)):
+        return "stall"
+    if typ == FLUSH and d.count(WRITE, 6) and not getattr(d, "flushed", 0):
+        d.flushed = 1
+        return "stall"
+    if (typ, mb) == (READ, 4) or nth == 1 and (typ, mb) in ((READ, 5), (WRITE, 8)):
+        return "error"
+
+
+class Machine:
+    def __init__(self, kernel, name, hc, disk_args, more="", usb_root=False):
+        self.log = os.path.join(out, name + ".log")
+        linux = kernel.startswith("linux:")
+        path = kernel.split(":")[1] if linux else kernel
+        head = open(path, "rb").read(64)
+        arm = head[:4] != b"\x7fELF" or head[18] == 183
+        hvf, kvm = sys.platform == "darwin", os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
+        if arm:
+            q = ["qemu-system-aarch64", "-global", "virtio-mmio.force-legacy=false", "-M", "virt", "-accel", "hvf" if hvf else "tcg", "-cpu", "host" if hvf else "max"]
+        else:
+            q = ["qemu-system-x86_64", "-M", "q35", "-accel", kvm, "-cpu", "host" if kvm == "kvm" else "max"]
+        self.qmp = os.path.join("/tmp", "deadusb-%d-%s.qmp" % (os.getpid(), name))
+        q += ["-smp", "2", "-m", "512M", "-display", "none", "-serial", "file:" + self.log, "-no-reboot", "-qmp", "unix:%s,server=on,wait=off" % self.qmp, "-kernel", path]
+        console = "console=" + ("ttyAMA0" if arm else "ttyS0")
+        if linux:
+            q += ["-initrd", initrd(kernel.split(":")[2], arm), "-append", console + " panic=1 loglevel=7 rdinit=/init" + more]
+        elif usb_root:
+            q += ["-append", "root=/dev/sda rw init=/init panic=1 " + console + more]
+        else:
+            q += ["-append", "root=/dev/vda rw init=/init panic=1 aios.disks=all " + console + more, "-drive", "file=%s,if=none,format=raw,snapshot=on,id=r" % root(arm), "-device", "virtio-blk-%s,drive=r" % ("device" if arm else "pci")]
+        q += ["-device", {"ehci": "usb-ehci"}.get(hc, "qemu-xhci") + ",id=hc", *(["-device", "usb-hub,bus=hc.0,port=1,id=hub"] if hc == "hub" else []), *disk_args]
+        open(self.log, "w").close()
+        self.p = subprocess.Popen(q, stdin=subprocess.DEVNULL)
+
+    def monitor(self, cmd, **args):
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(self.qmp)
+        f = s.makefile("rwb", buffering=0)
+        f.readline()
+        for c in ({"execute": "qmp_capabilities"}, {"execute": cmd, "arguments": args}):
+            f.write(json.dumps(c).encode() + b"\n")
+            while b'"return"' not in (l := f.readline()) and b'"error"' not in l and l:
+                pass
+        s.close()
+        return l.decode()
+
+    def text(self):
+        return open(self.log, "rb").read().replace(b"\r", b"").decode(errors="replace")
+
+    def wait(self, limit, each=lambda: None):
+        end = time.time() + limit
+        while time.time() < end and self.p.poll() is None and "deadusb: done" not in self.text():
+            each()
+            time.sleep(0.05)
+        try:
+            self.p.wait(3)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+        if os.path.exists(self.qmp):
+            os.unlink(self.qmp)
+        return self.text()
+
+
+def init(arm):
+    to = os.path.join(out, "init-" + ("arm" if arm else "x86"))
+    if not os.path.exists(to):
+        zig = sorted(glob.glob(os.path.join(os.environ.get("AIOS_ZIG", os.path.join(top, "build", "zig")), "*", "zig")))
+        cc = [zig[-1], "cc", "-target", ("aarch64" if arm else "x86_64") + "-linux-musl"] if zig else ["gcc"]
+        subprocess.run(cc + ["-O2", "-static", "-w", "-s", "-o", to, os.path.join(here, "deadusb.c")], check=True)
+    return to
+
+
+ENV = dict(os.environ, PATH=os.environ["PATH"] + ":/opt/homebrew/opt/e2fsprogs/sbin:/usr/sbin:/sbin")
+
+
+def tree(arm):
+    d = os.path.join(out, "root")
+    if os.path.exists(d):
+        return d
+    for n in ("dev", "proc", "sys", "tmp", "run", "mods"):
+        os.makedirs(os.path.join(d, n))
+    shutil.copy(init(arm), os.path.join(d, "init"))
+    return d
+
+
+def root(arm):
+    to = os.path.join(out, "root-" + ("arm" if arm else "x86"))
+    if not os.path.exists(to):
+        subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", "-d", tree(arm), to, "16M"], check=True, env=ENV, stderr=subprocess.DEVNULL)
+    return to
+
+
+def initrd(mods, arm):
+    to = os.path.join(out, "initrd")
+    if not os.path.exists(to):
+        d, names = tree(arm), []
+        for m in MODS:
+            for f in glob.glob(os.path.join(mods, "**", m + ".ko*"), recursive=True):
+                data = open(f, "rb").read()
+                open(os.path.join(d, "mods", m + ".ko"), "wb").write(gzip.decompress(data) if f.endswith(".gz") else data)
+                names.append("/mods/%s.ko\n" % m)
+        open(os.path.join(d, "mods", "list"), "w").writelines(names)
+        subprocess.run("find . | cpio -o -H newc -R 0:0 2>/dev/null > ../initrd", shell=True, cwd=d, check=True)
+    return to
+
+
+def usb(sock, hc):
+    return ["-blockdev", "driver=nbd,node-name=d,server.type=unix,server.path=" + sock, "-device", "usb-storage,drive=d,bus=hc.0,id=u" + (",port=1.1" if hc == "hub" else "")]
+
+
+def tell(name, text, bad):
+    print("%s %s%s" % ("FAIL" if bad else "ok", name, "".join("\n    " + b for b in bad)), flush=True)
+    if bad or os.environ.get("AIOS_SHOW"):
+        print("\n".join("      " + l for l in text.split("\n") if re.search(r"deadusb|usb|sd |sda|I/O|scsi|panick", l)), flush=True)
+    return bool(bad)
+
+
+def raw(kernel, hc):
+    linux = kernel.startswith("linux:")
+    f, sock = os.path.join(out, "disk-" + hc), "/tmp/deadusb-%d-raw-%s" % (os.getpid(), hc)
+    with open(f, "wb") as d:
+        d.write(b"".join(struct.pack("<I", s) + b"\0" * 508 for s in range(16 * 2048)))
+    disk = Disk(sock, f, raw_rule, 2.6)
+    sock2 = sock + "-2"
+    Disk(sock2, f, lambda d, typ, mb, nth: "stall" if nth > 1 else None, 8)  # はじめの 1 度は、QEMU がディスクの形を見るもの
+    m = Machine(kernel, "raw-" + hc, hc, [*usb(sock, hc), "-blockdev", "driver=nbd,node-name=d2,server.type=unix,server.path=" + sock2])
+    state = {}
+
+    def each():  # 7 MiB の読みが来たら抜いて、2 秒あとに、またつなぐ
+        if disk.count(READ, 7) and "del" not in state:
+            state["del"] = time.time()
+            m.monitor("device_del", id="u")
+        if "del" in state and "add" not in state and time.time() > state["del"] + 4:
+            state["add"] = m.monitor("device_add", driver="usb-storage", drive="d", bus="hc.0", id="u2", **({"port": "1.2"} if hc == "hub" else {}))
+        if "two" not in state and "two more, please" in m.text():
+            state["two"] = m.monitor("device_add", driver="usb-storage", drive="d2", bus="hc.0", id="u3")
+            time.sleep(0.5)
+            m.monitor("device_add", driver="usb-kbd", bus="hc.0", id="k")
+
+    text = m.wait(int(os.environ.get("AIOS_LIMIT", "90")), each)
+    os.unlink(sock)
+    os.unlink(sock2)
+    want = [
+        ("plain read", "ok", 500, None),
+        ("read, no answer once", "ok", 4000, (READ, 1, 2)),
+        ("write, no answer once", "ok", 4000, (WRITE, 2, 2)),
+        ("read it back", "ok", 500, None),
+        ("flush, no answer once", "ok", 4000, None),
+        ("read, error once", "ok", 500, (READ, 5, 2)),
+        ("write, error once", "ok", 500, (WRITE, 8, 2)),
+        ("read, always an error", "I/O error", 1000, (READ, 4, 6)),
+        ("read, never an answer", "I/O error", 60000 if linux else 20000, (READ, 3, 6)),
+        ("plain read after it", "ok", 1000, None),
+        ("read, unplugged while waiting", "No such device" if linux else "I/O error", 4000, None),  # Linux も、O_DIRECT でなければ EIO
+        ("read after the unplug", "ok SHORT", 100, None),
+        ("read from the new disk", "ok", 1000, None),
+        ("a keyboard, next to a disk that does not answer", "ok", 3000, None),
+    ]
+    if not linux:
+        want += [("read, one more reset", "ok", 6000, (READ, 9, 2)), ("read, lost after the resets", "I/O error", 12000, (READ, 10, 1)), ("read from the disk that came back", "ok", 1000, None)]
+    bad = []
+    for name, r, ms, n in want:
+        g = re.search(r"deadusb: %s: (.*) in (\d+) ms" % re.escape(name), text)
+        if not g or g.group(1) != r or int(g.group(2)) > ms:
+            bad.append("%s: %s (want %s within %d ms)" % (name, g.group(0)[9:] if g else "nothing", r, ms))
+        if n and disk.count(*n[:2]) != n[2]:
+            bad.append("%s: the disk saw it %d times (want %d)" % (name, disk.count(*n[:2]), n[2]))
+    for l in ("timeout 1 s\n", "state running\n", "the disk went away: yes", "a new disk: yes", *([] if linux else ["it came back as another disk: yes"]), "done"):
+        if "deadusb: " + l not in text:
+            bad.append("no line: " + l.strip())
+    return tell("raw " + hc, text, bad)
+
+
+def files(kernel, hc):
+    f, sock = os.path.join(out, "fs-" + hc), "/tmp/deadusb-%d-files-%s" % (os.getpid(), hc)
+    linux = kernel.startswith("linux:")
+    arm = linux or os.path.exists(os.path.join(out, "root-arm"))
+    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-E", "root_owner=0:0", *([] if linux else ["-d", tree(arm)]), f, "48M"], check=True, env=ENV, stderr=subprocess.DEVNULL)
+    r = random.Random(int(os.environ.get("AIOS_SEED", "1")))
+
+    def rule(d, typ, mb, nth):
+        n = len(d.log)
+        if "deadusb: timeout" in (m.text() if not d.stalls else "deadusb: timeout") and n >= d.next and d.stalls < 8:  # ときどき 1 度だけ
+            d.next, d.stalls = n + r.randrange(20, 90), d.stalls + 1
+            return "stall"
+
+    disk = Disk(sock, f, rule, 4.2 if linux else 3.6)
+    disk.stalls = disk.next = 0
+    m = Machine(kernel, "files-" + hc, hc, usb(sock, hc), " deadusb.files", not linux)
+    text = m.wait(int(os.environ.get("AIOS_LIMIT", "90")))
+    os.unlink(sock)
+    bad = [] if "deadusb: files: 0 failed" in text else ["the guest saw an error"]
+    if disk.stalls < 4:
+        bad.append("only %d requests got no answer" % disk.stalls)
+    gap = re.search(r"the others waited (\d+) ms", text)
+    if not gap or int(gap.group(1)) > 2000:
+        bad.append("another process stood still for %s ms" % (gap.group(1) if gap else "?"))
+    c = subprocess.run(["e2fsck", "-fn", f], env=ENV, capture_output=True, text=True)
+    if c.returncode:
+        bad.append("e2fsck: " + c.stdout[-300:])
+    cat = subprocess.run(["debugfs", "-R", "rdump %s %s" % ("/" if linux else "/w", tree_out(hc)), f], env=ENV, capture_output=True, text=True)
+    for p in range(4):
+        for i in range(40):
+            q = os.path.join(out, "dump-" + hc, *([] if linux else ["w"]), "f%d-%d" % (p, i))
+            if not os.path.exists(q) or open(q, "rb").read() != bytes([97 + (p * 40 + i) % 26]) * ((i % 8 + 1) << 13):
+                bad.append("f%d-%d is wrong" % (p, i))
+    return tell("files %s (%d requests without an answer)" % (hc, disk.stalls), text, bad[:5])
+
+
+def tree_out(hc):
+    d = os.path.join(out, "dump-" + hc)
+    os.makedirs(d)
+    return d
+
+
+def main():
+    kernel, names = sys.argv[1], sys.argv[2:]
+    os.makedirs(out)
+    if kernel.startswith("linux:"):
+        initrd(kernel.split(":")[2], True)
+    else:
+        root(open(kernel, "rb").read(64)[:4] != b"\x7fELF" or open(kernel, "rb").read(64)[18] == 183)
+    picked = lambda *of: set(of) & set(names) or set(of)
+    jobs = [(t, hc) for t in (raw, files) for hc in ("xhci", "ehci", "hub") if t.__name__ in picked("raw", "files") and hc in picked("xhci", "ehci", "hub")]
+    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as ex:
+        bad = sum(ex.map(lambda j: j[0](kernel, j[1]), jobs))
+    print("deadusb: %d failed" % bad)
+    if not bad:
+        shutil.rmtree(out)
+    return min(bad, 125)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

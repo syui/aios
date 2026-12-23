@@ -42,7 +42,7 @@ struct Dev {
     wce: bool,
     fua: bool,
     max_sectors: usize,
-    cnt: [u32; 3],
+    cnt: [u32; 4],
     at: At,
 }
 
@@ -77,7 +77,7 @@ impl Dev {
             wce: p.ident.as_ref().is_some_and(|i| i.wcache),
             fua: false,
             max_sectors: 0,
-            cnt: p.cnt,
+            cnt: [p.cnt[0], p.cnt[1], p.cnt[2], 0],
             at: At::Ata(p),
         }
     }
@@ -897,7 +897,7 @@ fn sdev_file(s: &Dev, f: &str) -> Result<Vec<u8>, i64> {
         "iorequest_cnt" => format!("0x{:x}\n", s.cnt[0]),
         "iodone_cnt" => format!("0x{:x}\n", s.cnt[1]),
         "ioerr_cnt" => format!("0x{:x}\n", s.cnt[2]),
-        "iotmo_cnt" => "0x0\n".into(),
+        "iotmo_cnt" => format!("0x{:x}\n", s.cnt[3]),
         "max_sectors" => format!("{}\n", s.max_sectors),
         "modalias" => format!("scsi:t-0x{:02x}\n", q[0] & 0x1f),
         "model" => text(16..32),
@@ -908,7 +908,8 @@ fn sdev_file(s: &Dev, f: &str) -> Result<Vec<u8>, i64> {
         "scsi_level" => format!("{}\n", (q[2] & 7) + ((q[2] & 7) >= 2 || ((q[2] & 7) == 1 && q[3] & 0xf == 1)) as u8),
         "serial" | "wwid" => return Err(-ENXIO),
         "state" => "running\n".into(),
-        "timeout" => "30\n".into(),
+        // sd の要求の時間切れ (秒。queue/io_timeout と同じもの)
+        "timeout" => format!("{}\n", if s.disk != 0 { crate::block::timeout_ms(s.disk) / 1000 } else { 30 }),
         "type" => format!("{}\n", q[0] & 0x1f),
         "uevent" => format!("DEVTYPE=scsi_device\n{}MODALIAS=scsi:t-0x{:02x}\n", if s.disk != 0 { "DRIVER=sd\n" } else { "" }, q[0] & 0x1f),
         "vendor" => text(8..16),
@@ -1036,6 +1037,15 @@ pub fn write(n: S, b: &[u8]) -> Result<usize, i64> {
         S::IoschedFile(k, f) => {
             let (key, hw) = qhw(k).ok_or(-ENODEV)?;
             crate::blkqueue::iosched_store(key, &hw, f as usize, b)
+        }
+        // Linux の sdev_store_timeout (sscanf の %d)
+        S::SdevFile(k, f) if SDEV_FILES[f as usize].0 == "timeout" => {
+            let (key, hw) = qhw(k).ok_or(-ENODEV)?;
+            let t = core::str::from_utf8(b).unwrap_or("").trim_start();
+            let end = t.bytes().position(|c| !c.is_ascii_digit()).unwrap_or(t.len());
+            let secs: u32 = t[..end].parse().map_err(|_| -EINVAL)?;
+            crate::blkqueue::set_timeout(key, &hw, secs);
+            Ok(b.len())
         }
         // ほかの書けるもの (装置を消す、探しなおすなど) は、まだできない
         _ if writable => Err(-EOPNOTSUPP),

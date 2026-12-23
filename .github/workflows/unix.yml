@@ -110,6 +110,10 @@ jobs:
         # xHCI より前の PC の USB: キーボード、マウス、ストレージ、抜き差し
         run: AIOS_ACCEL=kvm python3 test/x86-usb.py /bin/busybox
 
+      - name: Silent USB disk test
+        # 答えなくなった USB のディスク: リセットしてもどす、出しなおす、抜けばすぐやめる、ほかのプロセスと装置を待たせない
+        run: AIOS_ACCEL=kvm python3 test/deadusb.py build/x86-boot/target/x86_64-unknown-none/release/aios
+
       - name: SMC test
         # Mac のファンと温度: にせの SMC (遅い返事、ないキー、だまる相手) と、QEMU の isa-applesmc
         run: AIOS_ACCEL=kvm python3 test/smc.py /bin/busybox

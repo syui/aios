@@ -17,7 +17,7 @@
 // まだ: 割り込みの端点が止まったとき (STALL) のなおし (端点 0 と、usbfs と usbstor の端点は Reset Endpoint でもどす)
 use crate::memlayout::v2p;
 use crate::mmio::{r32, w32};
-use crate::usb::{At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RootHub, SPEED_HIGH, Seg, Urb, delay_ms, ep0_guess, sleep_until};
+use crate::usb::{At, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EOPNOTSUPP, EOVERFLOW, EPIPE, EPROTO, ESHUTDOWN, ETIMEDOUT, Event, Hcd, RECOVERY_MS, RootHub, SPEED_HIGH, Seg, Step, Urb, delay_ms, ep0_guess, sleep_until};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -90,6 +90,7 @@ const TRB_EVALUATE_CTX: u32 = 13;
 const TRB_RESET_EP: u32 = 14;
 const TRB_STOP_EP: u32 = 15;
 const TRB_SET_DEQ: u32 = 16;
+const TRB_RESET_DEVICE: u32 = 17;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
 const EV_PORT_STATUS: u32 = 34;
@@ -293,6 +294,8 @@ struct Hc {
     pending: VecDeque<[u32; 4]>,
     /// 出した転送 (usbfs と usbstor)
     xfers: Vec<Xfer>,
+    /// 終わりを待たずに出したコマンド (readdress の Address Device: 装置の答えを待つ): その番地と、終わっていれば completion code
+    slow: Option<(u64, Option<u32>)>,
 }
 
 /// 出した転送: TD の TRB と、その次 (とりやめたり STALL したりしたら Set TR Dequeue Pointer でそこへ)
@@ -409,6 +412,21 @@ impl Hc {
     /// input の context を 0 に
     fn clear_in(&self, d: usize) {
         unsafe { core::ptr::write_bytes(self.devs[d].in_ctx, 0, PAGE) };
+    }
+
+    /// 装置 d の input の context を Address Device のものに (端点 0 は、ep0 のリングの次に置くところから)
+    fn address_ctx(&mut self, d: usize) -> u64 {
+        let w = |p: *mut u32, k: usize, v: u32| unsafe { write_volatile(p.add(k), v) };
+        self.clear_in(d);
+        w(self.ctx(d, 0), 1, 0b11);
+        self.slot_ctx(d, 1);
+        let (dev, ep0) = (&self.devs[d], self.ctx(d, 2));
+        w(ep0, 1, 3 << 1 | 4 << 3 | ep0_guess(dev.at.speed) << 16);
+        w(ep0, 2, lo(dev.ep0.next()));
+        w(ep0, 3, hi(dev.ep0.next()));
+        w(ep0, 4, 8);
+        barrier();
+        v2p(dev.in_ctx as usize) as u64
     }
 
     fn at(&self, id: u32) -> Option<usize> {
@@ -587,6 +605,71 @@ impl Hcd for Hc {
         (v & PORT_PED != 0).then_some((v >> 10) & 0xf)
     }
 
+    /// USB 3 の、つながりの切れたポート (SS.Inactive) の warm reset はまだ
+    fn port_reset_step(&mut self, port: u32, k: &mut u8) -> Step<u32> {
+        let sc = self.portsc(port);
+        let v = r32(sc);
+        match *k {
+            0 => {
+                if v & PORT_CCS == 0 {
+                    return Step::Fail;
+                }
+                w32(sc, v & PORT_KEEP | PORT_PRC);
+                w32(sc, v & PORT_KEEP | PORT_PR);
+                *k = 1;
+                Step::Wait(1)
+            }
+            1 if v & PORT_PRC == 0 => Step::Wait(1),
+            1 => {
+                w32(sc, v & PORT_KEEP | PORT_PRC);
+                *k = 2;
+                Step::Wait(RECOVERY_MS)
+            }
+            _ if v & PORT_PED != 0 => Step::Done((v >> 10) & 0xf),
+            _ => Step::Fail,
+        }
+    }
+
+    /// Linux の xhci_discover_or_reset_device (Reset Device: slot は番地のないところにもどり、端点は 0 のほか閉じる) と
+    /// xhci_address_device
+    fn readdress(&mut self, id: u32, k: &mut u8) -> Step<()> {
+        let Some(d) = self.at(id) else { return Step::Fail };
+        if *k == 0 {
+            while let Some(urb) = self.xfers.iter().find(|x| x.slot == id).map(|x| x.id) {
+                self.cancel(urb, -ESHUTDOWN);
+            }
+            // はじめからやりなおすときは、もう番地がなくてことわられる (それでよい)
+            let _ = self.command([0, 0, 0, TRB_RESET_DEVICE << 10 | id << 24]);
+            self.pending.retain(|e| !(typ(e) == EV_TRANSFER && e[3] >> 24 == id));
+            let dev = &mut self.devs[d];
+            for x in dev.intrs.drain(..) {
+                x.ring.free();
+                crate::kalloc::free(x.buf);
+            }
+            for x in dev.eps.drain(..) {
+                x.ring.free();
+            }
+            let in_pa = self.address_ctx(d);
+            let at = self.cmd.push([lo(in_pa), hi(in_pa), 0, TRB_ADDRESS_DEVICE << 10 | id << 24]);
+            self.slow = Some((at, None));
+            barrier();
+            w32(self.db, 0);
+            *k = 1;
+            return Step::Wait(1);
+        }
+        self.gather();
+        if let Some((at, end)) = &mut self.slow
+            && let Some(i) = self.pending.iter().position(|e| typ(e) == EV_COMMAND && ptr(e) == *at)
+        {
+            *end = self.pending.remove(i).map(|e| cc(&e));
+        }
+        match self.slow {
+            Some((_, None)) => Step::Wait(1),
+            Some((_, Some(CC_SUCCESS))) => Step::Done(()),
+            _ => Step::Fail,
+        }
+    }
+
     /// USB 2 のポートだけ (USB 3 はポートごとに線が分かれているので、じゃまをしない)
     fn port_disable(&mut self, port: u32) {
         if self.ports(false).contains(&port) {
@@ -612,19 +695,7 @@ impl Hcd for Hc {
         };
         unsafe { write_volatile(self.dcbaa.add(slot as usize), v2p(out as usize) as u64) };
         self.devs.push(Dev { slot, ep0, out, in_ctx, at: at.clone(), hub: None, intrs: Vec::new(), eps: Vec::new() });
-        let d = self.devs.len() - 1;
-        let w = |p: *mut u32, k: usize, v: u32| unsafe { write_volatile(p.add(k), v) };
-        self.clear_in(d);
-        w(self.ctx(d, 0), 1, 0b11);
-        self.slot_ctx(d, 1);
-        let ep0_pa = self.devs[d].ep0.pa();
-        let ep0 = self.ctx(d, 2);
-        w(ep0, 1, 3 << 1 | 4 << 3 | ep0_guess(at.speed) << 16);
-        w(ep0, 2, lo(ep0_pa) | 1);
-        w(ep0, 3, hi(ep0_pa));
-        w(ep0, 4, 8);
-        barrier();
-        let in_pa = v2p(in_ctx as usize) as u64;
+        let in_pa = self.address_ctx(self.devs.len() - 1);
         if self.command_rest([lo(in_pa), hi(in_pa), 0, TRB_ADDRESS_DEVICE << 10 | slot << 24], true).is_err() {
             self.remove(slot);
             return Err("Address Device failed");
@@ -916,6 +987,12 @@ impl Hcd for Hc {
                 out.push(Event::Port(e[0] >> 24));
                 continue;
             }
+            if let Some((at, end)) = &mut self.slow
+                && typ(&e) == EV_COMMAND
+                && ptr(&e) == *at
+            {
+                *end = Some(cc(&e));
+            }
             if typ(&e) != EV_TRANSFER || self.xfer_event(&e) {
                 continue;
             }
@@ -1109,7 +1186,7 @@ fn start(base: usize, irq: Option<u32>) -> Option<Hc> {
     println!("xhci: version {:x}, {} ports, {} slots", r32(base) >> 16, (hcs1 >> 24) & 0xff, slots);
     let (ports, ltc, ppc) = ((hcs1 >> 24) & 0xff, hcc & HCC_LTC != 0, hcc & HCC_PPC != 0);
     let csz = if hcc & (1 << 2) != 0 { 64 } else { 32 };
-    Some(Hc { op, rt, db, csz, cmd, ev, dcbaa, buf, irq, devs: Vec::new(), ports, protos, ltc, ppc, pending: VecDeque::new(), xfers: Vec::new() })
+    Some(Hc { op, rt, db, csz, cmd, ev, dcbaa, buf, irq, devs: Vec::new(), ports, protos, ltc, ppc, pending: VecDeque::new(), xfers: Vec::new(), slow: None })
 }
 
 /// 割り込みの端点の間隔 (Linux の xhci_get_endpoint_interval: HS と SS は 2^(bInterval-1) マイクロフレーム、FS と LS
