@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "aikit-wl"
 version = "0.0.1"
-source = "git+https://git.syui.ai/ai/kit?rev=7007deea1f84#7007deea1f84e15fffdbba8a0e11231deff69037"
+source = "git+https://git.syui.ai/ai/kit?rev=e21ee3dedff7#e21ee3dedff743ef5fa07d70cd9f6f074b43f7d6"
 dependencies = [
  "libc",
 ]

@@ -6,8 +6,8 @@ repository = "https://git.syui.ai/ai/os"
 publish = false
 
 [dependencies]
-aikit-date = { git = "https://git.syui.ai/ai/kit", rev = "7007deea1f84" }
-aikit-window = { git = "https://git.syui.ai/ai/kit", rev = "7007deea1f84", features = ["emoji"] }
+aikit-date = { git = "https://git.syui.ai/ai/kit", rev = "e21ee3dedff7" }
+aikit-window = { git = "https://git.syui.ai/ai/kit", rev = "e21ee3dedff7", features = ["emoji"] }
 libc = "0.2"
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 serde_json = "1"
