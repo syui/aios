@@ -479,7 +479,7 @@ impl ProcInode {
                 let (dirty, writeback) = crate::vfs::dirty_bytes();
                 format!(
                     // Buffers から下は、Linux の道具 (free、vmstat、top、psutil) が読む行。aios にない区分は 0
-                    "MemTotal:     {:8} kB\nMemFree:      {:8} kB\nMemAvailable: {:8} kB\nBuffers:      {:8} kB\nCached:       {:8} kB\nSwapCached:   {:8} kB\nActive:       {:8} kB\nInactive:     {:8} kB\nShmem:        {:8} kB\nSlab:         {:8} kB\nSReclaimable: {:8} kB\nSwapTotal:    {:8} kB\nSwapFree:     {:8} kB\nDirty:        {:8} kB\nWriteback:    {:8} kB\nPageTables:   {:8} kB\n",
+                    "MemTotal:     {:8} kB\nMemFree:      {:8} kB\nMemAvailable: {:8} kB\nBuffers:      {:8} kB\nCached:       {:8} kB\nSwapCached:   {:8} kB\nActive:       {:8} kB\nInactive:     {:8} kB\nShmem:        {:8} kB\nSlab:         {:8} kB\nSReclaimable: {:8} kB\nSwapTotal:    {:8} kB\nSwapFree:     {:8} kB\nDirty:        {:8} kB\nWriteback:    {:8} kB\nPageTables:   {:8} kB\nCommitLimit:  {:8} kB\nCommitted_AS: {:8} kB\n",
                     total,
                     free,
                     free + crate::vm::cached_pages() * PGSIZE / 1024,
@@ -496,7 +496,9 @@ impl ProcInode {
                     sf * PGSIZE / 1024,
                     dirty / 1024,
                     writeback / 1024,
-                    crate::vm::table_pages() * PGSIZE / 1024
+                    crate::vm::table_pages() * PGSIZE / 1024,
+                    crate::commit::limit() * PGSIZE / 1024,
+                    crate::commit::committed() * PGSIZE / 1024
                 )
             }
             Node::Swaps => crate::swap::proc_swaps(),
@@ -2421,7 +2423,7 @@ fn spec_status(ssb: u8) -> String {
 }
 
 /// CPU のビットを Linux の並べかたで (0-3,5)
-fn cpu_list(mask: u64) -> String {
+pub fn cpu_list(mask: u64) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < 64 {

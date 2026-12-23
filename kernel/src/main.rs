@@ -125,6 +125,8 @@ mod usbfs;
 mod sysscsi;
 mod sysacpi;
 mod syscpufreq;
+mod cputopo;
+mod commit;
 mod hwmon;
 mod systty;
 mod sysmisc;

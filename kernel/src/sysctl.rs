@@ -14,6 +14,7 @@
 //   /proc/sys/fs/nr_open                     読むだけ (開けるファイルの数の上限)
 //   /proc/sys/fs/suid_dumpable               uid や gid を変えたプロセスの dumpable (0、1、2: Linux と同じ)
 //   /proc/sys/kernel/randomize_va_space      番地をずらす ASLR (0 なし、1 brk のほか、2 みな: aslr.rs)
+//   /proc/sys/vm/overcommit_{memory,ratio,kbytes}  メモリの約束をどこまで受けるか (commit.rs)
 //   /proc/sys/vm/max_map_count               1 つのアドレス空間の領域の数の上限 (vm::MAX_MAP_COUNT)
 //   /proc/sys/vm/min_free_kbytes             カーネルのために残す空き (水位の min: kalloc.rs)
 //   /proc/sys/vm/dirty_expire_centisecs      書きはじめてからこれをすぎた FUSE の写しのページを書く (vm::DIRTY_EXPIRE)
@@ -290,6 +291,24 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "vm/dirty_writeback_centisecs", get: || format!("{}", crate::vm::DIRTY_WRITEBACK.load(Ordering::Relaxed)), set: Some(dirty_writeback) },
     Entry { path: "vm/drop_caches", get: String::new, set: Some(drop_caches) },
     Entry { path: "vm/max_map_count", get: || format!("{}", crate::vm::MAX_MAP_COUNT.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vm::MAX_MAP_COUNT.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
+    Entry { path: "vm/overcommit_memory", get: || format!("{}", crate::commit::MODE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::commit::MODE.store(num(s, 0, 2)?, Ordering::Relaxed))) },
+    // どちらかを書くと、もう片方は 0 に (Linux の overcommit_ratio_handler と overcommit_kbytes_handler)
+    Entry {
+        path: "vm/overcommit_ratio",
+        get: || format!("{}", crate::commit::RATIO.load(Ordering::Relaxed)),
+        set: Some(|s| {
+            crate::commit::RATIO.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed);
+            Ok(crate::commit::KBYTES.store(0, Ordering::Relaxed))
+        }),
+    },
+    Entry {
+        path: "vm/overcommit_kbytes",
+        get: || format!("{}", crate::commit::KBYTES.load(Ordering::Relaxed)),
+        set: Some(|s| {
+            crate::commit::KBYTES.store(num(s, 0, usize::MAX)?, Ordering::Relaxed);
+            Ok(crate::commit::RATIO.store(0, Ordering::Relaxed))
+        }),
+    },
     // 0 から 200 (Linux の MAX_SWAPPINESS)
     Entry {
         path: "vm/swappiness",

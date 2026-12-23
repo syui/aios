@@ -460,6 +460,57 @@ pub fn hw_cpu_id() -> u64 {
     if has_leaf(0xb) && cpuid(0xb, 0)[1] != 0 { cpuid(0xb, 0)[3] as u64 } else { (cpuid(1, 0)[1] >> 24) as u64 }
 }
 
+/// クラスタ (L2 などを分けあう組) がわからないときの cluster_id (Linux の答えと同じ値: BAD_APICID を u16 で)
+pub const NO_CLUSTER: i32 = 65535;
+/// cpuN/topology に die_id と die_cpus があるか (Linux の TOPOLOGY_DIE_SYSFS)
+pub const HAS_DIE: bool = true;
+
+/// この CPU のいるところ (smp.rs の Topo。Linux の arch/x86/kernel/cpu/topology_common.c): APIC ID を、CPUID の葉 0x1f か 0xb の
+/// 段ごとの幅で切る。葉がなければ、葉 1 の数 (パッケージのスレッドの数) と葉 4 のコアの数から。cluster は L2 を分けあう組で、
+/// Intel だけ (Linux も AMD では決めない)。まだ: AMD の 0x80000026 (1 つのパッケージにダイがいくつもあるとき、die_id が 0)
+pub fn topology(_cpu: usize) -> crate::smp::Topo {
+    let id = hw_cpu_id() as u32;
+    let order = |n: u32| n.max(1).next_power_of_two().trailing_zeros();
+    let intel = cpuid(0, 0)[1] == u32::from_le_bytes(*b"Genu");
+    // (スレッド、ダイより下、パッケージより下) の幅
+    let (mut smt, mut die, mut pkg) = (0, 0, 0);
+    if let Some(leaf) = [0x1f, 0xb].into_iter().find(|&l| has_leaf(l) && cpuid(l, 0)[1] & 0xffff != 0) {
+        for sub in 0..8 {
+            let r = cpuid(leaf, sub);
+            let shift = r[0] & 0x1f;
+            match r[2] >> 8 & 0xff {
+                0 => break,
+                1 => smt = shift,
+                5 => {
+                    pkg = shift;
+                    break;
+                }
+                _ => {}
+            }
+            (die, pkg) = (shift, shift);
+        }
+    } else if cpuid(1, 0)[3] & 1 << 28 != 0 {
+        pkg = order(cpuid(1, 0)[1] >> 16 & 0xff);
+        if intel && has_leaf(4) {
+            smt = pkg.saturating_sub(order((cpuid(4, 0)[0] >> 26) + 1));
+        }
+        die = pkg;
+    }
+    let mut cluster = NO_CLUSTER;
+    if intel && has_leaf(4) {
+        for i in 0..8 {
+            let a = cpuid(4, i)[0];
+            if a & 0x1f == 0 {
+                break;
+            }
+            if a >> 5 & 7 == 2 {
+                cluster = (id >> order((a >> 14 & 0xfff) + 1)) as i32;
+            }
+        }
+    }
+    crate::smp::Topo { package: (id >> pkg) as i32, die: (id >> die) as i32, cluster, core: ((id & ((1 << pkg) - 1)) >> smt) as i32 }
+}
+
 /// CRC32C を CPU の命令で (has_crc32 のときだけ呼ぶ)
 // [lockless]
 pub unsafe fn crc32c(crc: u32, data: &[u8]) -> u32 {

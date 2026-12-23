@@ -1188,7 +1188,7 @@ fn cached_page(key: &FileKey, ver: (u64, u64), exec: bool) -> Option<*mut u8> {
 /// LSM の mmap_file (AppArmor) は、syscall::fast がラベルのあるプロセスをふつうの道へ回すので見なくてよい (landlock に
 /// mmap のフックはない: Linux と同じ)
 // [lockless]
-pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, off: usize) -> Option<i64> {
+pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, off: usize, noreserve: bool) -> Option<i64> {
     use crate::file::{Kind, O_ACCMODE, O_PATH, O_RDONLY, O_RDWR};
     let files = me.files.as_ref().filter(|f| f.private())?;
     let m = me.mm.as_ref().filter(|m| m.private())?.get();
@@ -1224,7 +1224,7 @@ pub fn fast_mmap_file(me: &crate::proc::Proc, fd: u64, len: usize, prot: u64, of
     let len = pg_up(len);
     // ファイルの終わりはふれたときの大きさで見る (sys_mmap と同じく fend は終わりなし)
     let back = Backing::File { ino: dup, off, fend: usize::MAX, ver: meta_ver(&meta) };
-    let va = m.pt.fast_map_with(m.mmap_next, len, (prot & 7) as u8, back, Some(name)).ok()?;
+    let va = m.pt.fast_map_with(m.mmap_next, len, (prot & 7) as u8, noreserve, back, Some(name)).ok()?;
     m.mmap_next = va + len;
     Some(va as i64)
 }
@@ -1639,6 +1639,12 @@ pub struct Vma {
     pub sealed: bool,
     /// mprotect で書けるようにできない (VM_MAYWRITE のないもの: 読むだけで開いたファイル、封じた memfd、SHM_RDONLY の共有の写し)
     pub nowrite: bool,
+    /// Committed_AS に数えている (VM_ACCOUNT: commit.rs。私有で書けるようにしたもの)
+    pub acct: bool,
+    /// MAP_NORESERVE か MAP_DROPPABLE で写した (VM_NORESERVE: あとで書けるようにしても数えない)
+    pub noreserve: bool,
+    /// 共有の無名の写しの約束 (fork した子や、分けた領域と同じもの)
+    pub share: Option<alloc::rc::Rc<crate::commit::Shared>>,
     /// 先読みの知らせ (MADV_RANDOM で RA_RANDOM: VM_RAND_READ、MADV_SEQUENTIAL で RA_SEQ: VM_SEQ_READ、MADV_NORMAL で 0)
     pub ra: u8,
     /// static-PIE の再配置 (reloc.rs): これのあるページは、ファイルから写すときに書きかえて、自分のものにする
@@ -1659,6 +1665,19 @@ impl Vma {
             end: ((off + (self.end - start)) / PGSIZE) as u64,
         }
     }
+}
+
+/// 写すときの、メモリの約束の数えかた (commit.rs)
+#[derive(Clone, Copy, PartialEq)]
+pub enum Commit {
+    /// 私有で書けるなら数える
+    Count,
+    /// 数えない印をつける (MAP_NORESERVE、MAP_DROPPABLE)
+    NoReserve,
+    /// 数えない (はじめのスタック: 先に広く置くので)
+    Skip,
+    /// 書けなくても数える (mremap で動かす、もう数えているもの)
+    Force,
 }
 
 /// ページフォールトの結果
@@ -1854,6 +1873,8 @@ pub struct PageTable {
     /// あるので、とちゅうでは負にもなる
     rss: [AtomicIsize; RSS_KINDS],
     hiwater: AtomicUsize,
+    /// この表の、数えている (Vma::acct) ページの数。捨てるときに commit.rs の合計から引く
+    commit: usize,
 }
 
 /// rss の番号 (Linux の MM_ANONPAGES、MM_FILEPAGES、MM_SHMEMPAGES、MM_SWAPENTS)
@@ -2502,7 +2523,7 @@ impl PageTable {
         let root = kalloc::alloc()? as *mut u64;
         init_root(root);
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0) })
+        Some(Self { root, vmas: BTreeMap::new(), fast_users: AtomicUsize::new(0), mutators: AtomicUsize::new(0), fwriter: AtomicUsize::new(0), clock: 0, fclock: 0, hist: alloc::collections::VecDeque::new(), last_end: 0, kept: usize::MAX, rss: [const { AtomicIsize::new(0) }; RSS_KINDS], hiwater: AtomicUsize::new(0), commit: 0 })
     }
 
     /// exit で (大きなロックを持って、自分だけの表に。このあとすぐ捨てること): ページとテーブルを返すのは、この CPU が
@@ -2933,11 +2954,39 @@ impl PageTable {
         g.flush(self);
     }
 
+    /// 数えている (Vma::acct) ページを足し引きする
+    // [lockless]
+    fn charge(&mut self, by: isize) {
+        self.commit = self.commit.saturating_add_signed(by);
+        crate::commit::add(by);
+    }
+
+    /// あと pages ページ約束してよいか (commit::enough)
+    fn commit_ok(&self, pages: usize) -> bool {
+        crate::commit::enough(pages, || self.vsize() / PGSIZE)
+    }
+
     /// [start, end) に領域を置く (前にあったものは外す)。中身は触れたときに作る
     pub fn map(&mut self, start: usize, end: usize, prot: u8, shared: bool, back: Backing) -> Option<()> {
+        self.map_commit(start, end, prot, shared, back, Commit::Count)
+    }
+
+    /// map の、メモリの約束の数えかた (commit.rs) を決めるもの
+    pub fn map_commit(&mut self, start: usize, end: usize, prot: u8, shared: bool, back: Backing, commit: Commit) -> Option<()> {
         let _m = self.mutating();
         if start >= end || end > MAXVA || !self.has_room(0) {
             return None;
+        }
+        let noreserve = commit == Commit::NoReserve && crate::commit::noreserve();
+        let acct = !shared && !noreserve && (commit == Commit::Force || prot & PROT_WRITE != 0 && commit != Commit::Skip);
+        let pages = (end - start) / PGSIZE;
+        let share = shared && !noreserve && matches!(back, Backing::Anon);
+        // 外すものの分は、先に引く (Linux の __mmap_region)
+        if (acct || share) && !self.commit_ok(pages) {
+            let old: usize = self.vmas_in(start, end).filter(|(_, v)| v.acct).map(|(&s, v)| (v.end.min(end) - s.max(start)) / PGSIZE).sum();
+            if pages > old && !self.commit_ok(pages - old) {
+                return None;
+            }
         }
         self.unmap_inner(start, end);
         // 外したものを放すあいだに眠ると (FUSE に書き出す、閉じる)、ほかのスレッドがそこに写しているかもしれない。
@@ -2949,7 +2998,10 @@ impl PageTable {
         let prot = if nowrite { prot & !PROT_WRITE } else { prot };
         self.note(b'm', start, end, prot);
         self.last_end = end;
-        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, ra: 0, fix: None });
+        self.vmas.insert(start, Vma { end, prot, shared, back, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite, acct, noreserve, share: share.then(|| alloc::rc::Rc::new(crate::commit::Shared::new(pages))), ra: 0, fix: None });
+        if acct {
+            self.charge(pages as isize);
+        }
         // 共有の無名メモリは、fork のあとも同じページを指すように今作る
         if shared && matches!(self.vmas[&start].back, Backing::Anon) {
             let mut va = start;
@@ -3002,7 +3054,9 @@ impl PageTable {
         let keys: Vec<usize> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
         // 領域が持つもの (開いたファイル、装置のメモリの写し) は、PTE と TLB を消したあと、いちばんおしまいに放す: 最後の
         // 1 つなら閉じるので眠ることがあり (FUSE)、途中で眠ると、ほかのスレッドが変えた表を古い鍵で変えてしまう
-        let held: Vec<Vma> = keys.iter().filter_map(|k| self.vmas.remove(k)).collect();
+        let mut gone = 0;
+        let held: Vec<Vma> = keys.iter().filter_map(|k| self.vmas.remove(k).inspect(|v| gone += if v.acct { (v.end - k) / PGSIZE } else { 0 })).collect();
+        self.charge(-(gone as isize));
         // PTE を消して TLB を消してから、ページを返す (ほかの CPU がまだ使っているかもしれない)。GATHER 枚ずつ
         self.update_hiwater();
         let mut g = Gather::new(self.root_pa());
@@ -3061,13 +3115,21 @@ impl PageTable {
         if !self.can_cut(start, end) {
             return Err(());
         }
+        // 私有のものがはじめて書けるようになる分の約束 (Linux の mprotect_fixup。こえるなら ENOMEM)
+        let fresh = |v: &Vma| prot & PROT_WRITE != 0 && !v.shared && !v.acct && !v.noreserve && v.prot & PROT_WRITE == 0;
+        let grow: usize = self.vmas_in(start, end).filter(|(_, v)| fresh(v)).map(|(&s, v)| (v.end.min(end) - s.max(start)) / PGSIZE).sum();
+        if grow != 0 && !self.commit_ok(grow) {
+            return Err(());
+        }
         self.split(start);
         self.split(end);
+        self.charge(grow as isize);
         let mut shared_at = Vec::new();
         for (&s, v) in self.vmas.range_mut(start..end) {
             // ファイルを写したところが実行できるようになる: 写っているページの命令キャッシュをあわせる (ページキャッシュの
             // ページは、実行できるように写すときにだけあわせている: file_page)
             let exec_now = prot & PROT_EXEC != 0 && v.prot & PROT_EXEC == 0 && matches!(v.back, Backing::File { .. });
+            v.acct |= fresh(v);
             v.prot = prot;
             shared_at.push((s, v.end, v.shared, exec_now));
         }
@@ -3078,6 +3140,18 @@ impl PageTable {
                 }
                 *pte = remake_pte(*pte, prot, shared)
             });
+        }
+        // 書けなくした無名のところに、ページがまだ 1 つもなければ、約束を返す (Linux は anon_vma がまだないもの)
+        if prot & PROT_WRITE == 0 {
+            let given: Vec<(usize, usize)> = self.vmas.range(start..end).filter(|(_, v)| v.acct && matches!(v.back, Backing::Anon)).map(|(&s, v)| (s, v.end)).collect();
+            for (s, e) in given {
+                let mut any = false;
+                self.each_entry(s, e, |_, _| any = true);
+                if !any && let Some(v) = self.vmas.get_mut(&s) {
+                    v.acct = false;
+                    self.charge(-(((e - s) / PGSIZE) as isize));
+                }
+            }
         }
         // 共有のファイルのページが書けるようになった: 写っているものはもう書いたものとして扱う (書き出す印と更新時刻)。
         // 穴の 0 のページは書けないままに (書いたときにブロックをとる: fault_page)
@@ -3116,13 +3190,20 @@ impl PageTable {
         let _m = self.mutating();
         if new_end > old_end {
             // 伸ばす先に別の領域があればだめ
-            if self.vmas.range(old_end..new_end).next().is_some() || !self.has_room(0) {
+            let pages = (new_end - old_end) / PGSIZE;
+            if self.vmas.range(old_end..new_end).next().is_some() || !self.has_room(0) || !self.commit_ok(pages) {
                 return None;
             }
             match self.vmas.get_mut(&start) {
-                Some(v) if v.end == old_end => v.end = new_end,
+                Some(v) if v.end == old_end => {
+                    v.end = new_end;
+                    if v.acct {
+                        self.charge(pages as isize);
+                    }
+                }
                 _ => {
-                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0, fix: None });
+                    self.vmas.insert(old_end, Vma { end: new_end, prot: PROT_RW, shared: false, back: Backing::Anon, name: None, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct: true, noreserve: false, share: None, ra: 0, fix: None });
+                    self.charge(pages as isize);
                 }
             }
         } else if new_end < old_end {
@@ -3610,7 +3691,8 @@ impl PageTable {
                 (v.ra == RA_RANDOM, "rr"),
                 (v.dontcopy, "dc"),
                 (v.onfault, "lf"),
-                (!v.shared && w, "ac"),
+                (v.acct || !v.shared && w && !v.noreserve, "ac"),
+                (v.noreserve, "nr"),
                 (v.wipe, "wf"),
                 (v.sealed, "sl"),
             ] {
@@ -3632,7 +3714,15 @@ impl PageTable {
         if new_end <= old_end || self.vmas.range(old_end..new_end).next().is_some() {
             return None;
         }
+        let pages = (new_end - old_end) / PGSIZE;
+        let acct = self.vmas.get(&start)?.acct;
+        if acct && !self.commit_ok(pages) {
+            return None;
+        }
         self.vmas.get_mut(&start)?.end = new_end;
+        if acct {
+            self.charge(pages as isize);
+        }
         Some(())
     }
 
@@ -4719,18 +4809,18 @@ impl PageTable {
     /// 同じ表をいっしょに変えうるのは、大きなロックを持ってほかから来るもの (回収のスワップ、procfs: mutating か hold)
     /// だけで、それとは fast_enter ですれちがう。場所がない (ENOMEM) か、だれかが変えている途中なら None (ふつうの道へ)
     // [lockless]
-    pub fn fast_map(&mut self, hint: usize, len: usize, prot: u8) -> Option<usize> {
-        self.fast_map_with(hint, len, prot, Backing::Anon, None).ok()
+    pub fn fast_map(&mut self, hint: usize, len: usize, prot: u8, noreserve: bool) -> Option<usize> {
+        self.fast_map_with(hint, len, prot, noreserve, Backing::Anon, None).ok()
     }
 
     /// fast_map の、写すもの (back) と名前のあるもの (vm::fast_mmap_file のファイルの写し)。back と name の Rc は、
     /// だれとも分けていない新しいものだけ (動かして領域に入れる)。できなければ返す (呼んだほうが落とす)
     // [lockless]
-    pub fn fast_map_with(&mut self, hint: usize, len: usize, prot: u8, back: Backing, name: Option<alloc::rc::Rc<str>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<str>>)> {
+    pub fn fast_map_with(&mut self, hint: usize, len: usize, prot: u8, noreserve: bool, back: Backing, name: Option<alloc::rc::Rc<str>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<str>>)> {
         if !self.fast_enter() {
             return Err((back, name));
         }
-        let r = self.map_free(hint, len, prot, back, name);
+        let r = self.map_free(hint, len, prot, noreserve, back, name);
         self.fast_leave();
         r
     }
@@ -4738,12 +4828,12 @@ impl PageTable {
     /// fast_map の、スレッドで分けた表のもの (write_enter でひとりで変える)。next は Mm::mmap_next: 探しはじめる場所を読み、
     /// 作った領域の終わりを書く (どちらも、ひとりで変えているあいだに)
     // [lockless]
-    pub fn fast_map_threads(&mut self, next: *mut usize, len: usize, prot: u8) -> Option<usize> {
+    pub fn fast_map_threads(&mut self, next: *mut usize, len: usize, prot: u8, noreserve: bool) -> Option<usize> {
         if !self.write_enter() {
             return None;
         }
         let hint = unsafe { next.read_volatile() };
-        let r = self.map_free(hint, len, prot, Backing::Anon, None).ok();
+        let r = self.map_free(hint, len, prot, noreserve, Backing::Anon, None).ok();
         if let Some(va) = r {
             unsafe { next.write_volatile(va + len) };
         }
@@ -4754,14 +4844,19 @@ impl PageTable {
     /// hint から空いているところに、len バイトの自分だけの (MAP_PRIVATE の) 領域を作る (fast_map のなかみ。呼ぶほうが
     /// fast_enter か write_enter で入っている)
     // [lockless]
-    fn map_free(&mut self, hint: usize, len: usize, prot: u8, back: Backing, name: Option<alloc::rc::Rc<str>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<str>>)> {
+    fn map_free(&mut self, hint: usize, len: usize, prot: u8, noreserve: bool, back: Backing, name: Option<alloc::rc::Rc<str>>) -> Result<usize, (Backing, Option<alloc::rc::Rc<str>>)> {
+        let noreserve = noreserve && crate::commit::noreserve();
+        let acct = prot & PROT_WRITE != 0 && !noreserve;
         let va = self.free_area(hint, len);
         match va.checked_add(len) {
-            Some(end) if end <= MAXVA && len != 0 && self.has_room(0) => {
+            Some(end) if end <= MAXVA && len != 0 && self.has_room(0) && (!acct || crate::commit::surely(len / PGSIZE)) => {
                 // 空いているところなので、外すもの (unmap_inner) はない
                 self.note(b'm', va, end, prot);
                 self.last_end = end;
-                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, ra: 0, fix: None });
+                self.vmas.insert(va, Vma { end, prot, shared: false, back, name, file: None, wipe: false, droppable: false, dontcopy: false, locked: false, onfault: false, sealed: false, nowrite: false, acct, noreserve, share: None, ra: 0, fix: None });
+                if acct {
+                    self.charge((len / PGSIZE) as isize);
+                }
                 Ok(va)
             }
             _ => Err((back, name)),
@@ -4822,11 +4917,17 @@ impl PageTable {
             let keys: Vec<usize> = self.vmas.range(start..end).map(|(&k, _)| k).collect();
             // Rc を持つもの (ファイル、名前) は、捨てずに drop_unmapped へ
             let mut held: Vec<Vma> = Vec::new();
+            let mut gone = 0;
             for k in keys {
-                if let Some(v) = self.vmas.remove(&k).filter(|v| v.name.is_some() || !matches!(v.back, Backing::Anon)) {
+                let Some(v) = self.vmas.remove(&k) else { continue };
+                if v.acct {
+                    gone += (v.end - k) / PGSIZE;
+                }
+                if v.name.is_some() || !matches!(v.back, Backing::Anon) {
                     held.push(v);
                 }
             }
+            self.charge(-(gone as isize));
             let mut pages: Vec<*mut u8> = Vec::new();
             let mut vas: Vec<usize> = Vec::new();
             self.update_hiwater();
@@ -4892,7 +4993,7 @@ impl PageTable {
     pub fn fork(&mut self) -> Option<PageTable> {
         let _m = self.mutating();
         let mut new = PageTable::new()?;
-        new.vmas = self.child_vmas();
+        new.adopt(self.child_vmas(), self)?;
         let ok = self.copy_ptes(&new, &self.areas(), false);
         flush_all_in(self.root_pa());
         if !ok {
@@ -4900,6 +5001,18 @@ impl PageTable {
         }
         self.quiesce();
         Some(new)
+    }
+
+    /// fork した子の表に領域を入れて、その分も約束する (Linux の dup_mmap は領域ごとに見る: 0 と 1 なら、もう親にあるものは
+    /// 断らない)。だめなら None (ENOMEM)
+    fn adopt(&mut self, vmas: BTreeMap<usize, Vma>, parent: &PageTable) -> Option<()> {
+        let pages: usize = vmas.iter().filter(|(_, v)| v.acct).map(|(&s, v)| (v.end - s) / PGSIZE).sum();
+        if !crate::commit::noreserve() && !parent.commit_ok(pages) {
+            return None;
+        }
+        self.vmas = vmas;
+        self.charge(pages as isize);
+        Some(())
     }
 
     /// 領域ごとの (先頭, 終わり, prot, 共有か) (fork が PTE を写すときに見るもの)。fork でこわす領域 (wipe) は入れない:
@@ -5340,7 +5453,7 @@ impl PageTable {
             return self.fork();
         }
         let mut new = pre.pt;
-        new.vmas = self.child_vmas();
+        new.adopt(self.child_vmas(), self)?;
         Some(new)
     }
 
@@ -5654,6 +5767,7 @@ impl PageTable {
 
 impl Drop for PageTable {
     fn drop(&mut self) {
+        crate::commit::add(-(self.commit as isize));
         // 表はもう外した (release_deferred)
         if self.root.is_null() {
             return;

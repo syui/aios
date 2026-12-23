@@ -379,7 +379,7 @@ fn exec_depth(
     if vdso != 0 {
         crate::vdsoelf::map(&mut pt, vdso).ok_or(-ENOMEM)?;
     }
-    pt.map(lay.stack_top - USER_STACK_SIZE - args_area, lay.stack_top, PROT_RW, false, Backing::Anon).ok_or(-ENOMEM)?;
+    pt.map_commit(lay.stack_top - USER_STACK_SIZE - args_area, lay.stack_top, PROT_RW, false, Backing::Anon, crate::vm::Commit::Skip).ok_or(-ENOMEM)?;
 
     // 文字列は Linux と同じ並び: 天辺の 8 バイトは 0 のまま空け、その下に argv[0] argv[1] ... envp ... execfn を
     // 低いほうから続けて置く (setproctitle などは argv と envp の文字列が続いて並ぶものとして、その終わりを数える)。

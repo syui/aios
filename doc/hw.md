@@ -625,6 +625,17 @@ Linux の UNMAP_KERNEL_AT_EL0 (trap.rs と memlayout.rs)。Meltdown に当たる
 - KPTI: `kpti=1` の QEMU (cortex-a72) で ctests が 149 こ通る。Meltdown に当たる QEMU の a64fx で起きて自動で入る
 - ファームウェアの手当てと、当たる CPU のほんものの機械でのくらべは doc/todo.json の kpti-bhb
 
+## CPU の並び (/sys/devices/system/cpu/cpuN/topology)
+
+どの CPU が同じコア、同じパッケージにいるか (kernel/src/cputopo.rs。番号は起きたときに CPU ごとに決めて smp.rs が持つ)。ファイルの
+名前と中身は Linux と同じ。コアの数を数えるプログラム (Unreal Editor、hwloc、lscpu) は、これがないと 1 つのコアの 2 つのスレッドを 2 つの
+コアと数える。
+
+- x86_64: APIC ID を、CPUID の葉 0x1f か 0xb の段の幅で切る (なければ葉 1 と葉 4)。cluster は L2 を分けあう組で、Intel だけ
+- arm64: DTB の cpu-map の socketN、clusterN、coreN。なければ、みな 1 つのパッケージの、CPU ごとに 1 つのコア
+- `test/cputopo.c`。QEMU の `-smp 4`、`sockets=2,cores=2`、`sockets=2,cores=2,threads=2` で、Linux の答えとまったく同じ
+- まだ: AMD の CPUID の葉 0x80000026 (1 つのパッケージにダイがいくつもあるとき、die_id が 0)、ACPI の PPTT
+
 ## CPU の周波数 (x86_64 の Intel)
 
 Linux の intel_pstate の active mode と同じ (pstate.rs。つまみは syscpufreq.rs)。ファームウェアがいちばん低いところに置いたままの機械は、OS が

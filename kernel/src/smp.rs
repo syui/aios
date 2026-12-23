@@ -16,7 +16,7 @@
 // 起きた CPU は boot.rs と同じページ表で MMU を入れ、自分のスタックでスケジューラに入る。
 // TPIDR_EL1 (x86_64 は GS の指すところ) に CPU の番号を入れておく。
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 pub const MAXCPU: usize = crate::arch::MAXCPU;
 pub const STACK_SIZE: usize = 16 * 1024;
@@ -31,6 +31,32 @@ static secondary_stacks: crate::cell::Raw<Stacks> = crate::cell::Raw::new(Stacks
 static ONLINE: AtomicUsize = AtomicUsize::new(1);
 /// CPU の番号ごとの、CPU 間の割り込みの宛先 (arch の ipi_target)
 static TARGET: [AtomicUsize; MAXCPU] = [const { AtomicUsize::new(0) }; MAXCPU];
+
+/// 1 つの CPU のいるところ (arch の topology が決める)。同じパッケージ、同じダイ、同じコアのものは同じ番号。core はパッケージの中の
+/// 番号、cluster は arch::NO_CLUSTER なら、わからない
+#[derive(Clone, Copy, PartialEq)]
+pub struct Topo {
+    pub package: i32,
+    pub die: i32,
+    pub cluster: i32,
+    pub core: i32,
+}
+
+/// CPU の番号ごとの Topo (起きたときに、その CPU が書く)
+static TOPO: [[AtomicI32; 4]; MAXCPU] = [const { [const { AtomicI32::new(0) }; 4] }; MAXCPU];
+
+fn init_topology(cpu: usize) {
+    let t = crate::arch::topology(cpu);
+    for (a, v) in TOPO[cpu].iter().zip([t.package, t.die, t.cluster, t.core]) {
+        a.store(v, Ordering::Relaxed);
+    }
+}
+
+/// cpu 番めの CPU のいるところ (/sys の cpuN/topology: cputopo.rs)
+pub fn topology(cpu: usize) -> Topo {
+    let [package, die, cluster, core] = [0, 1, 2, 3].map(|i| TOPO[cpu][i].load(Ordering::Relaxed));
+    Topo { package, die, cluster, core }
+}
 
 /// cpu 番めの CPU への、CPU 間の割り込みの宛先
 // [lockless]
@@ -816,6 +842,7 @@ pub extern "C" fn secondary_main(cpu: usize) -> ! {
     crate::irq::init_cpu();
     crate::timer::init_cpu();
     lock();
+    init_topology(cpu);
     ONLINE.fetch_add(1, Ordering::AcqRel);
     println!("smp: cpu{} online", cpu);
     crate::proc::scheduler()
@@ -830,6 +857,7 @@ pub fn start() {
     };
     let me = crate::arch::hw_cpu_id();
     TARGET[0].store(crate::arch::ipi_target(me), Ordering::Relaxed);
+    init_topology(0);
     let mut n = 1;
     let mut started = 0;
     crate::dtb::each_cpu(|mpidr, method, release| {

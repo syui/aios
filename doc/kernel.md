@@ -16,7 +16,7 @@
 | `quirk` | ある機械やプログラムのつごうで入れた手当て (Linux の quirk と同じ考え)。外せる条件 (`until`) がある | 1 つの手当て: name、src (いくつものファイル)、cause、what、until、test、off |
 
 quirk のところには、ソースに札 `[quirk NAME]` をつける。リポジトリの `.aios.json` の `kernel` は、ここから
-`aish-pkg sync` が作る (driver を class ごとに tested と、quirk の名前)。いまは core 101 ファイル、extra 91 ファイル、driver 23
+`aish-pkg sync` が作る (driver を class ごとに tested と、quirk の名前)。いまは core 105 ファイル、extra 94 ファイル、driver 24
 ファイル、quirk 3 (x86_64 の部品は x86- ではじまる名前)。まだないドライバは doc/todo.json に書く。QEMU だけだったドライバが
 本物の機械で動いたら、tested を `real` にする。driver のファイルは `kernel/src/drivers/CLASS/` に置き、`drivers/mod.rs` に 1 行足す (呼ぶ名前は
 `crate::NAME` のまま: main.rs が出す)。装置によらない部分 (usb.rs、block.rs、net.rs、input.rs、drm.rs、sound.rs など) は kernel/src に。
@@ -188,7 +188,7 @@ extra が要るときは、core に入り口 (フック、登録の表、FileOps
 | seccomp と audit | security.rs の別の入り口 (seccomp_permit_syscall、audit_syscall_entry、audit_getname など)。LSM ではない (Linux も) | register_seccomp、register_audit |
 | LSM の持ちもの | Cred の label・label_ctx・sandbox、OpenFile の label・lsm_deny (中立の名前の欄) | 中はその LSM だけが知る |
 | namespace | ns.rs (Linux と同じく core。pid、uid、ホスト名の読みかえと mount) | LSM は作るときだけ見る (security::namespace_init) |
-| /proc/sys の値 | 持ち主が持つ (fs.suid_dumpable は exec.rs、kernel.sched_* は proc.rs、vm.min_free_kbytes は kalloc.rs、vm.max_map_count と vm.dirty_expire_centisecs と vm.dirty_writeback_centisecs は vm.rs、fs.protected_* は vfs.rs) | fs.inotify.* は inotify.rs。sysctl.rs は名前と置き場を結ぶ表だけ |
+| /proc/sys の値 | 持ち主が持つ (fs.suid_dumpable は exec.rs、kernel.sched_* は proc.rs、vm.min_free_kbytes は kalloc.rs、vm.max_map_count と vm.dirty_expire_centisecs と vm.dirty_writeback_centisecs は vm.rs、vm.overcommit_* は commit.rs、fs.protected_* は vfs.rs) | fs.inotify.* は inotify.rs。sysctl.rs は名前と置き場を結ぶ表だけ |
 | UEFI | dtb の set_cmdline と kalloc の reserve (どちらも UEFI を知らない) | EFI スタブ (efi.rs) が覚えたコマンドラインとランタイムサービスの RAM を main.rs が渡す |
 | vDSO、cpuvuln | Linux の arm64 と同じく core (vDSO は exec が写し、signal が戻る入口に使う。off はある) | |
 | 調べもの | debug.rs の入り口 (trace_switch、span、should_failslab など: Linux の trace_*() と should_fail*())。止まっていれば TRACE_ON・PROF_ON・FAIL_ON を 1 回見るだけ。/proc/ai の JSON の文字列 (esc) も | register_trace・register_prof・register_fail。印は /proc/ai/ctl で立てる |

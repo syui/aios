@@ -276,6 +276,27 @@ pub fn hw_cpu_id() -> u64 {
     v & 0xff_00ff_ffff
 }
 
+/// クラスタ (L2 などを分けあう組) がわからないときの cluster_id (Linux の答えと同じ値: -1)
+pub const NO_CLUSTER: i32 = -1;
+/// cpuN/topology に die_id と die_cpus があるか (Linux の TOPOLOGY_DIE_SYSFS)
+pub const HAS_DIE: bool = false;
+
+/// この CPU のいるところ (smp.rs の Topo。Linux の drivers/base/arch_topology.c): DTB の cpu-map の socketN/clusterN/coreN。なければ
+/// (古い DTB と ACPI)、みな 1 つのパッケージの、CPU ごとに 1 つのコア。まだ: ACPI の PPTT
+pub fn topology(cpu: usize) -> crate::smp::Topo {
+    let id = hw_cpu_id();
+    let plain = crate::smp::Topo { package: 0, die: 0, cluster: NO_CLUSTER, core: cpu as i32 };
+    let me = crate::dtb::scan(|n| if n.str("device_type") == Some("cpu") && n.reg(0).is_some_and(|(a, _)| a == id) { n.prop("phandle") } else { None });
+    let Some(me) = me else { return plain };
+    let Some(path) = crate::dtb::scan(|n| if n.prop("cpu") == Some(me) { Some(n.full_name()) } else { None }) else { return plain };
+    // いちばん内の clusterN (Linux の parse_cluster)
+    let num = |what: &str| path.rsplit('/').find_map(|p| p.strip_prefix(what)?.parse::<i32>().ok());
+    match num("core") {
+        Some(core) if path.contains("/cpu-map/") => crate::smp::Topo { package: num("socket").unwrap_or(0), die: 0, cluster: num("cluster").unwrap_or(NO_CLUSTER), core },
+        _ => plain,
+    }
+}
+
 /// CRC32C を CPU の命令で (has_crc32 のときだけ呼ぶ)
 #[target_feature(enable = "crc")]
 // [lockless]

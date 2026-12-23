@@ -741,13 +741,14 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
                 return false;
             }
             let len = pg_up(a[1] as usize);
+            let noreserve = a[3] & MAP_NORESERVE != 0;
             if mm.private() {
-                let Some(va) = m.pt.fast_map(m.mmap_next, len, prot_bits(a[2])) else { return false };
+                let Some(va) = m.pt.fast_map(m.mmap_next, len, prot_bits(a[2]), noreserve) else { return false };
                 m.mmap_next = va + len;
                 va as i64
             } else {
                 let next = core::ptr::addr_of_mut!(m.mmap_next);
-                let Some(va) = m.pt.fast_map_threads(next, len, prot_bits(a[2])) else { return false };
+                let Some(va) = m.pt.fast_map_threads(next, len, prot_bits(a[2]), noreserve) else { return false };
                 va as i64
             }
         }
@@ -765,7 +766,7 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
             if p.mem_limited || p.mm.as_ref().is_some_and(|m| m.get().def_lock != 0) {
                 return false;
             }
-            match crate::vm::fast_mmap_file(p, a[4] as i32 as u64, a[1] as usize, a[2], a[5] as usize) {
+            match crate::vm::fast_mmap_file(p, a[4] as i32 as u64, a[1] as usize, a[2], a[5] as usize, a[3] & MAP_NORESERVE != 0) {
                 Some(r) => r,
                 None => return false,
             }
@@ -1997,7 +1998,8 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     {
         ino.mmap_check(shared)?;
     }
-    m.pt.map(va, va + len, prot_bits(prot), shared, back).ok_or(-ENOMEM)?;
+    let commit = if flags & MAP_NORESERVE != 0 || kind == MAP_DROPPABLE { crate::vm::Commit::NoReserve } else { crate::vm::Commit::Count };
+    m.pt.map_commit(va, va + len, prot_bits(prot), shared, back, commit).ok_or(-ENOMEM)?;
     if let Some(p) = path {
         m.pt.set_name(va, &p);
     }
@@ -2205,7 +2207,13 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
     };
     // 読めない領域 (PROT_NONE など) も、持っているページは動かす。写すあいだだけ、どちらも読めるように
     let hidden = v.prot & PROT_READ == 0;
-    m.pt.map(dst, dst + new_size, if hidden { PROT_READ } else { v.prot }, false, Backing::Anon).ok_or(-ENOMEM)?;
+    // 約束 (commit.rs) は、もとの領域と同じに (古いところの分は、外すときに返る)
+    let commit = match (v.acct, v.noreserve) {
+        (true, _) => crate::vm::Commit::Force,
+        (_, true) => crate::vm::Commit::NoReserve,
+        _ => crate::vm::Commit::Skip,
+    };
+    m.pt.map_commit(dst, dst + new_size, if hidden { PROT_READ } else { v.prot }, false, Backing::Anon, commit).ok_or(-ENOMEM)?;
     if v.locked {
         let _ = m.pt.set_locked(dst, dst + new_size, true, v.onfault);
     }

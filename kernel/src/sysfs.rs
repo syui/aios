@@ -12,6 +12,7 @@
 //                                                    など: Linux の input_dev) と、その下の eventN へのリンク。
 //                                                    /sys/dev/char/13:N も eventN へのリンク
 //   /sys/devices/system/cpu/{online,possible,present} と cpuN/online
+//   /sys/devices/system/cpu/cpuN/topology/*          同じコアやパッケージの CPU (cputopo.rs)
 //   /sys/devices/system/cpu/{cpufreq,intel_pstate}  周波数 (syscpufreq.rs。決めるもののある機械だけ)
 //   /sys/devices/system/cpu/vulnerabilities/*       Spectre / Meltdown などの様子 (cpuvuln.rs。Linux 7.3 と同じ 19 のファイル)
 //   /sys/kernel/security                             securityfs をかぶせるところ (securityfs.rs)
@@ -333,6 +334,9 @@ enum Node {
     CpuFile(u8),
     CpuN(u16),
     CpuOnline(u16),
+    /// cpuN/topology とそのファイル (cputopo::files の番号)
+    CpuTopo(u16),
+    CpuTopoFile(u16, u8),
     Vulns,
     Vuln(u8),
     Kernel,
@@ -1279,6 +1283,8 @@ impl SysInode {
             Node::NetStat(n, i) => 0x2_0000 + ((n as u64) << 8) + 0x41 + i as u64,
             Node::CpuN(n) => 0x3_0000 + ((n as u64) << 4),
             Node::CpuOnline(n) => 0x3_0000 + ((n as u64) << 4) + 1,
+            Node::CpuTopo(n) => 0x3_0000 + ((n as u64) << 4) + 2,
+            Node::CpuTopoFile(n, i) => 0x3_8000 + ((n as u64) << 5) + i as u64,
             Node::Vulns => 19,
             Node::Vuln(i) => 0x500 + i as u64,
             Node::Dev => 20,
@@ -1363,7 +1369,7 @@ impl SysInode {
     fn is_dir(&self) -> bool {
         matches!(
             self.node,
-            Node::Root | Node::Block | Node::Disk | Node::Queue | Node::Part(_) | Node::Class | Node::ClassNet | Node::Net(_) | Node::NetStats(_) | Node::Devices | Node::System | Node::Cpu | Node::Vulns | Node::CpuN(_) | Node::Kernel | Node::Security | Node::Fs | Node::FsCgroup | Node::FsFuse | Node::FsFuseConns | Node::KernelCgroup | Node::Module | Node::ModAa | Node::ModAaParams | Node::Mod(_) | Node::Firmware | Node::Efi | Node::EfiVars | Node::Acpi | Node::AcpiTables | Node::AcpiSub(_) | Node::AcpiHotplug | Node::AcpiHp(_)
+            Node::Root | Node::Block | Node::Disk | Node::Queue | Node::Part(_) | Node::Class | Node::ClassNet | Node::Net(_) | Node::NetStats(_) | Node::Devices | Node::System | Node::Cpu | Node::Vulns | Node::CpuN(_) | Node::CpuTopo(_) | Node::Kernel | Node::Security | Node::Fs | Node::FsCgroup | Node::FsFuse | Node::FsFuseConns | Node::KernelCgroup | Node::Module | Node::ModAa | Node::ModAaParams | Node::Mod(_) | Node::Firmware | Node::Efi | Node::EfiVars | Node::Acpi | Node::AcpiTables | Node::AcpiSub(_) | Node::AcpiHotplug | Node::AcpiHp(_)
                 | Node::Dev | Node::DevChar | Node::Bus | Node::BusPlatform | Node::Platform | Node::VPlat(_) | Node::Virtio(_) | Node::PlatClass(_) | Node::Chr(_) | Node::ClassOf(_)
                 | Node::BusVirtio | Node::BusVirtioDevs | Node::BusVirtioDrivers | Node::VirtioDrv(_) | Node::BusPlatDevs | Node::BusPlatDrivers | Node::PlatDrv(_)
                 | Node::DiskSub(_) | Node::ClassBlock | Node::DevBlock | Node::VDir(..) | Node::Virtual | Node::VirtualInput | Node::VirtualNet | Node::VPlatInput(_)
@@ -1497,7 +1503,8 @@ impl SysInode {
             Node::PlatUevent => Node::Platform,
             Node::Cpu => Node::System,
             Node::CpuFile(_) | Node::CpuN(_) | Node::Vulns => Node::Cpu,
-            Node::CpuOnline(n) => Node::CpuN(n),
+            Node::CpuOnline(n) | Node::CpuTopo(n) => Node::CpuN(n),
+            Node::CpuTopoFile(n, _) => Node::CpuTopo(n),
             Node::Vuln(_) => Node::Vulns,
             Node::Security => Node::Kernel,
             Node::ModAa | Node::Mod(_) => Node::Module,
@@ -1884,6 +1891,7 @@ impl SysInode {
             }
             Node::CpuFile(_) => if ncpu == 1 { "0\n".into() } else { format!("0-{}\n", ncpu - 1) },
             Node::CpuOnline(_) => "1\n".into(),
+            Node::CpuTopoFile(n, i) => crate::cputopo::show(n as usize, i),
             Node::BusPciFile(k) => crate::pci::bus_file(k as usize),
             Node::PciFile(i, f) => pci_dev(i)?.file(f as usize),
             Node::PciMsiFile(i, _) => if crate::pci::msi_irqs(i as usize).is_none_or(|m| m.2) { "msix\n" } else { "msi\n" }.into(),
@@ -2611,6 +2619,8 @@ impl Inode for SysInode {
                 }
             },
             Node::CpuN(n) if name == "online" => Node::CpuOnline(n),
+            Node::CpuN(n) if name == "topology" => Node::CpuTopo(n),
+            Node::CpuTopo(n) => Node::CpuTopoFile(n, crate::cputopo::files().find(|f| f.1 == name).ok_or(-ENOENT)?.0),
             Node::CpuN(n) if name == "firmware_node" && crate::sysacpi::cpu_fw(n) => Node::AcpiNs(crate::sysacpi::A::FwCpu(n)),
             _ if !self.is_dir() => return Err(-ENOTDIR),
             _ => return Err(-ENOENT),
@@ -3363,8 +3373,14 @@ impl Inode for SysInode {
                     add((*f).into(), Node::Vuln(i as u8));
                 }
             }
+            Node::CpuTopo(n) => {
+                for (i, f) in crate::cputopo::files() {
+                    add(f.into(), Node::CpuTopoFile(n, i));
+                }
+            }
             Node::CpuN(n) => {
                 add("online".into(), Node::CpuOnline(n));
+                add("topology".into(), Node::CpuTopo(n));
                 if let Some((name, t)) = crate::syscpufreq::under_cpun(n) {
                     add(name, Node::Freq(t));
                 }
