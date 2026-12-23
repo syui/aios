@@ -5,7 +5,8 @@
 //   pagemap    8 バイトずつ (そろっていなければ EINVAL)、さわったページは present と exclusive、さわっていないものは 0、
 //              ファイルのページは file、fork したあとの共有の無名のページは exclusive でない、PFN は 0 (root でない)
 //   map_files  ファイルを写した領域ごとに start-end (maps と同じ数と名前)、lstat は lr-------- のリンク、readlink はできる
-//              が、たどって開くのは EPERM (CAP_SYS_ADMIN がない)、まちがった名前 (0x、頭の 0) は ENOENT
+//              が、たどって開くのは EPERM (CAP_SYS_ADMIN がない)、まちがった名前 (0x、頭の 0) は ENOENT。
+//              3000 も写していても、1 つずつ見るのに 2 秒もかからない (1 つごとに、みなを並べなおさない)
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -17,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails;
@@ -197,6 +199,35 @@ int main(void) {
     lstat(p, &st);
     printf("map_files (dir %o, entries are the file maps %d, first listed %d, lstat %d mode %o link %d, readlink ok %d errno %d starts with / %d, open %d errno %d, 0x %d, leading 0 %d)\n",
            dst.st_mode & 07777, ents == files, has_first, ls, st.st_mode & 07777, S_ISLNK(st.st_mode), rl > 0, rle, rl > 0 && link[0] == '/', of, ofe, bad1, bad2);
+  }
+  // map_files がたくさん
+  {
+    enum { N = 3000 };
+    int fd = open("/proc/self/exe", O_RDONLY), made = 0, seen = 0, good = 0;
+    for (int i = 0; i < N; i++)
+      made += mmap(0, 4096, PROT_READ, MAP_PRIVATE, fd, 0) != MAP_FAILED;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    DIR *d = opendir("/proc/self/map_files");
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+      char link[256];
+      struct stat st;
+      if (de->d_name[0] == '.')
+        continue;
+      seen++;
+      good += !fstatat(dirfd(d), de->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode) && readlinkat(dirfd(d), de->d_name, link, sizeof link) > 0;
+    }
+    if (d)
+      closedir(d);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    char what[128];
+    snprintf(what, sizeof what, "%d of %d file maps, every one can be looked at", good, made);
+    check(what, made == N && seen >= N && good == seen);
+    if (ms >= 2000)
+      printf("it took %ld ms\n", ms);
+    check("looking at every one takes less than 2 s", ms < 2000);
   }
   printf("procmem: %d failed\n", fails);
   return fails != 0;

@@ -1407,7 +1407,7 @@ impl Inode for ProcInode {
             let l = leader(pid).ok()?;
             let pt = &l.mm().pt;
             let _h = pt.hold();
-            return pt.file_maps().into_iter().find(|m| m.0 == s && m.1 == e).map(|m| (m.4, m.5));
+            return pt.file_map(s, e).map(|m| (m.2, m.3));
         }
         // ns のリンク: nsfs の口 (setns で入れる。開いているあいだ namespace はなくならない)
         if let Node::NsLink(pid, k) = self.node {
@@ -1451,7 +1451,7 @@ impl Inode for ProcInode {
                 let rw = leader(pid).ok().and_then(|l| {
                     let pt = &l.mm().pt;
                     let _h = pt.hold();
-                    pt.file_maps().iter().find(|m| m.0 == s && m.1 == e).map(|m| (m.2, m.3))
+                    pt.file_map(s, e).map(|m| (m.0, m.1))
                 });
                 let (r, w) = rw.unwrap_or((false, false));
                 S_IFLNK | if r { 0o400 } else { 0 } | if w { 0o200 } else { 0 }
@@ -1828,7 +1828,7 @@ impl Inode for ProcInode {
                 let l = leader(pid)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_maps().into_iter().find(|m| m.0 == s && m.1 == e).map(|m| m.4).ok_or(-ENOENT)
+                pt.file_map(s, e).map(|m| m.2).ok_or(-ENOENT)
             }
             Node::Cwd(pid) => Ok(format!("/{}", leader(pid)?.files().cwd)),
             // chroot していれば、その場所 (pidof はこれが自分と同じものだけ探す)
@@ -1983,7 +1983,7 @@ impl Inode for ProcInode {
                 let l = leader(p)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_maps().iter().find(|m| m.0 == s && m.1 == e).ok_or(-ENOENT)?;
+                pt.file_map(s, e).ok_or(-ENOENT)?;
                 Node::MapFile(p, s, e)
             }
             (Node::Pid(p), "net") => {
@@ -2174,7 +2174,7 @@ impl Inode for ProcInode {
                 let l = leader(p)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                for (s, e, ..) in pt.file_maps() {
+                for (s, e) in pt.file_maps() {
                     add(format!("{:x}-{:x}", s, e), Node::MapFile(p, s, e));
                 }
             }

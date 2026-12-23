@@ -372,7 +372,7 @@ def build(shape, kernel):
     if os.path.exists(part):
         os.remove(part)
     env = dict(os.environ, PATH=os.environ["PATH"] + ":/opt/homebrew/opt/e2fsprogs/sbin:/usr/sbin:/sbin")
-    subprocess.run(["mke2fs", "-q", "-F", *SHAPES[shape], "-I", "256", "-N", "1024", "-E", "root_owner=0:0", "-d", root, part, "%dk" % (SIZE >> 10)], check=True, env=env, stderr=subprocess.DEVNULL)
+    subprocess.run(["mke2fs", "-q", "-F", *SHAPES[shape], "-U", "5e1f0003-0000-4000-8000-000000000002", "-I", "256", "-N", "1024", "-E", "root_owner=0:0,hash_seed=5e1f0003-0000-4000-8000-000000000001", "-d", root, part, "%dk" % (SIZE >> 10)], check=True, env=env, stderr=subprocess.DEVNULL)
     disk_of(open(part, "rb").read(), disk)
     os.remove(part)
     text, _ = machine(kernel, disk, os.path.join(out, "make-" + shape), 60, b"badext: made", " badext.make")

@@ -3576,22 +3576,18 @@ impl PageTable {
         out
     }
 
-    /// ファイルを写した領域 (/proc/PID/map_files): (はじめ, 終わり, 読める, 書ける (共有で書ける), パス, inode)
-    pub fn file_maps(&self) -> Vec<(usize, usize, bool, bool, alloc::string::String, InodeRef)> {
-        self.vmas
-            .iter()
-            .filter_map(|(&s, v)| match &v.back {
-                Backing::File { ino, .. } => Some((
-                    s,
-                    v.end,
-                    v.prot & PROT_READ != 0,
-                    v.shared && v.prot & PROT_WRITE != 0,
-                    v.name.as_deref().map_or(alloc::string::String::new(), |n| alloc::format!("/{}", n.trim_start_matches('/'))),
-                    ino.clone(),
-                )),
-                _ => None,
-            })
-            .collect()
+    /// ファイルを写した領域の (はじめ, 終わり) (/proc/PID/map_files の中)
+    pub fn file_maps(&self) -> Vec<(usize, usize)> {
+        self.vmas.iter().filter(|(_, v)| matches!(v.back, Backing::File { .. })).map(|(&s, v)| (s, v.end)).collect()
+    }
+
+    /// ちょうど s から e の、ファイルを写した領域 (map_files の 1 つ): (読める, 書ける (共有で書ける), パス, inode)。領域は番地で
+    /// 引く (1 つ見るたびにみなを並べると、写したものの数の 2 乗かかる)
+    pub fn file_map(&self, s: usize, e: usize) -> Option<(bool, bool, alloc::string::String, InodeRef)> {
+        let v = self.vmas.get(&s).filter(|v| v.end == e)?;
+        let Backing::File { ino, .. } = &v.back else { return None };
+        let path = v.name.as_deref().map_or(alloc::string::String::new(), |n| alloc::format!("/{}", n.trim_start_matches('/')));
+        Some((v.prot & PROT_READ != 0, v.shared && v.prot & PROT_WRITE != 0, path, ino.clone()))
     }
 
     pub fn smaps_text(&self, names: MapNames) -> alloc::string::String {
