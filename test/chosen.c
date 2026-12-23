@@ -1316,9 +1316,12 @@ static void memcg_exact_charge(void) {
             char x = 'x';
             if (cg_wr(procs, "0") < 0)
                 _exit(1);
-            volatile char *a = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            volatile char *a = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (a == MAP_FAILED)
                 _exit(1);
+            // 2 枚が 2 MB の境目をまたぐと、2 枚めでページ表も 1 枚増える (アドレスはランダムなので、512 回に 1 回)
+            if ((unsigned long)(a + 4096) % (2 << 20) == 0)
+                a += 4096;
             a[0] = 1;
             if (write(done[1], &x, 1) != 1 || read(go[0], &x, 1) != 1)
                 _exit(1);
