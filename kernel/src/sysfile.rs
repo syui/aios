@@ -2758,6 +2758,7 @@ pub fn fallocate(fd: u64, mode: u64, off: i64, len: i64) -> R {
     if mode & KEEP_SIZE == 0 {
         vfs::fsize_grow(&ino, end as u64)?;
     }
+    ino.ready(vfs::Soon::Write(Some(off as usize), len as usize));
     ino.fallocate(mode, off as u64, len as u64, &|| vfs::drop_privs(&ino))?;
     Ok(0)
 }

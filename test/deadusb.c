@@ -59,7 +59,9 @@ static int until(const char *p, int want, double secs) {
 }
 
 static void say(const char *what, long r, int e, double t, const char *more) {
-    printf("deadusb: %s: %s%s in %d ms\n", what, r < 0 ? strerror(e) : "ok", more, (int)((now() - t) * 1000));
+    int ms = (now() - t) * 1000;
+    usleep(200000);  // カーネルの言うことが、行のまん中に入らないように
+    printf("deadusb: %s: %s%s in %d ms\n", what, r < 0 ? strerror(e) : "ok", more, ms);
 }
 
 /// MiB mb の 4 KiB。読みは、どのセクタにも番号が入っている (deadusb.py)

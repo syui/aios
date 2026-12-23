@@ -1643,6 +1643,12 @@ fn first_one(d: &[u8], start: u32, n: u32) -> u32 {
     n
 }
 
+/// ファイルの lb 番目のブロックをとるとき、goal が使われていたら、つづいた空きをさがす長さ
+// [lockless]
+fn run_want(lb: u64) -> u32 {
+    (lb + 1).next_power_of_two().min(RUN_MAX) as u32
+}
+
 /// ビットマップ d の start..n で、空いていて held (はじめと終わりの次。並んでいて重ならない) でもないつづき:
 /// want こつづいた最初のもの (はじめ, 長さ)。なければ見つかったうちでいちばん長いもの。align なら、はじめが want の
 /// 倍のところだけ (Linux の mballoc の buddy が 2 のべきの大きさを、そのべきにそろえてとるのと同じ: ほかのファイルの
@@ -2437,6 +2443,13 @@ impl ExtFs {
         let r = self.with_block(b, f)?;
         self.mark(Mark::Meta(b));
         Ok(r)
+    }
+
+    /// メタデータのブロックを、まるごと書きかえる (キャッシュになくても、ディスクからは読まない)
+    fn whole_block(&self, b: u64, data: &[u8]) -> Result<(), i64> {
+        self.with_block_new(b, |d| d.copy_from_slice(data))?;
+        self.mark(Mark::Meta(b));
+        Ok(())
     }
 
     /// キャッシュの印をつける (MarkBatch のあいだはためる。いっぱいならためたものといっしょにいまつける)
@@ -3334,14 +3347,42 @@ impl ExtFs {
         Ok(None)
     }
 
-    /// ブロック goal のグループから、ブロックをとるときに見るビットマップを (ready から)
-    fn ready_bitmap(&self, goal: u64) -> Result<(), i64> {
+    /// ブロック goal のグループから、want こつづいたところをとるときに見るビットマップを (ready から)。見る順と、やめるところは
+    /// alloc_block_run_once と同じ
+    fn ready_bitmap(&self, goal: u64, want: u32) -> Result<(), i64> {
         let goal = goal.clamp(self.first_data_block, self.blocks_count() - 1);
         let gg = ((goal - self.first_data_block) / self.bpg as u64) as u32;
-        match (0..self.groups).map(|k| (gg + k) % self.groups).find(|&g| self.gd_cnt(g, 0xc, 0x2c) > 0) {
-            Some(g) if self.gd_flags(g) & BG_BLOCK_UNINIT == 0 => self.with_block(self.block_bitmap(g), |_| ()),
-            _ => Ok(()),
+        let gbit = (goal - self.group_start(gg)) as u32;
+        let align = want > 1 && want.is_power_of_two() && want <= self.bpg;
+        let mut looked = 0;
+        for k in 0..self.groups {
+            let g = (gg + k) % self.groups;
+            let free = self.gd_cnt(g, 0xc, 0x2c);
+            if free == 0 || k > 0 && free < want {
+                continue;
+            }
+            // まだ使っていないグループのものは、読まずに作る。そこから先は、たいてい見ない
+            if self.gd_flags(g) & BG_BLOCK_UNINIT != 0 {
+                break;
+            }
+            let n = self.blocks_in_group(g);
+            let held = self.held_in(self.group_start(g), n);
+            let run = |d: &[u8], s: u32, e: u32, want: u32, align: bool| free_run(d, s, e, want, &held, align).is_some_and(|r| r.1 >= want);
+            let from = if k == 0 { gbit } else { 0 };
+            let found = self.with_block(self.block_bitmap(g), |d| k == 0 && run(d, gbit, (gbit + 1).min(n), 1, false) || run(d, from, n, want, align) || run(d, 0, from, want, align))?;
+            looked += 1;
+            if found || want > 1 && looked >= RUN_GROUPS {
+                break;
+            }
         }
+        Ok(())
+    }
+
+    /// ディレクトリ ino を 1 ブロック伸ばすときに見るビットマップを (ready から)
+    fn ready_tail(&self, ino: u32, r: &mut Raw) -> Result<(), i64> {
+        let lb = r.size() / self.bsize as u64;
+        let prev = if lb > 0 { self.map(ino, r, lb - 1, false)? } else { 0 };
+        self.ready_bitmap(if prev != 0 { prev + 1 } else { self.file_goal(ino) }, run_want(lb))
     }
 
     /// ファイルの fb からあとのブロックを返すときに見るビットマップを (ready から)。大きくてばらばらのファイルでも、
@@ -3425,7 +3466,7 @@ impl ExtFs {
             }
             Soon::Replace(name) => match self.new_slot(ino, &r, name) {
                 Err(e) if e == -EEXIST => self.ready(ino, Soon::Remove(name)),
-                Ok(None) => self.ready_bitmap(self.file_goal(ino)),
+                Ok(None) => self.ready_tail(ino, &mut r),
                 s => s.map(|_| ()),
             },
             Soon::Create(name, block) => {
@@ -3441,10 +3482,10 @@ impl ExtFs {
                         self.with_inode_block(b, new, |_| ())?;
                     }
                     if block {
-                        self.ready_bitmap(self.first_goal(new))?;
+                        self.ready_bitmap(self.file_goal(new), 1)?;
                     }
                 }
-                if slot.is_none() { self.ready_bitmap(self.file_goal(ino)) } else { Ok(()) }
+                if slot.is_none() { self.ready_tail(ino, &mut r) } else { Ok(()) }
             }
             Soon::Write(off, len) => {
                 let (bs, size) = (self.bsize as u64, r.size());
@@ -3453,7 +3494,9 @@ impl ExtFs {
                 }
                 let off = off.map_or(size, |o| o as u64);
                 let end = off + len as u64;
-                // まるごとでなく書きかえるのは、はじめと終わりのブロック。あいだは、あるか (extent の木) だけ
+                // まるごとでなく書きかえるのは、はじめと終わりのブロック。あいだは、あるか (extent の木) だけ。新しくとるなら、終わりの
+                // ブロックは、はじめのブロックの後ろをさがす
+                let mut goal = None;
                 for (fb, part) in [(off / bs, off % bs != 0 || end < (off / bs + 1) * bs), ((end - 1) / bs, end % bs != 0)] {
                     let b = self.map(ino, &mut r, fb, false)?;
                     if b != 0 && part {
@@ -3461,7 +3504,9 @@ impl ExtFs {
                     }
                     if b == 0 {
                         let prev = if fb > 0 { self.map(ino, &mut r, fb - 1, false)? } else { 0 };
-                        self.ready_bitmap(if prev != 0 { prev + 1 } else if fb == 0 { self.first_goal(ino) } else { self.file_goal(ino) })?;
+                        let g = if prev != 0 { prev + 1 } else { goal.unwrap_or_else(|| if fb == 0 { self.first_goal(ino) } else { self.file_goal(ino) }) };
+                        self.ready_bitmap(g, if fb == 0 { SMALL_RUN } else { run_want(fb) })?;
+                        goal = Some(g);
                     }
                 }
                 Ok(())
@@ -3907,8 +3952,17 @@ impl ExtFs {
             self.cache.borrow_mut().skipped_flushes += 1;
             return Ok(false);
         }
-        if sleep && let Some(r) = self.flush_turn(data) {
-            return r;
+        loop {
+            if sleep && let Some(r) = self.flush_turn(data) {
+                return r;
+            }
+            // このあとは、写しをとるまで眠らないので、読むものは先に: スーパーブロックの入ったブロックだけ (ほかは、書きかえたものか、
+            // まるごと書くもの)。眠って読むあいだに、ほかの書き出しが始まるかもしれないので、番からやりなおす。前は捨てられて
+            // いると回って読み、USB のディスクが答えないと、時間切れまで機械ぜんぶが止まった
+            let (b, off) = self.sb_block();
+            if !sleep || off == 0 || self.cached(b) || crate::proc::io_sleepable(|| self.with_block(b, |_| ())).is_err_and(|e| e != -crate::vfs::ERETRY) {
+                break;
+            }
         }
         // 切りつめで放したブロックのキャッシュの片づけが残っていれば先に (コミットのあと、放したブロックはまた取れる)
         self.drain_forgets();
@@ -3960,7 +4014,7 @@ impl ExtFs {
         }
         for blk in gdt_blocks {
             let data = self.gdt.borrow()[blk * self.bsize..(blk + 1) * self.bsize].to_vec();
-            self.modify_block(self.first_data_block + 1 + blk as u64, |d| d.copy_from_slice(&data))?;
+            self.whole_block(self.first_data_block + 1 + blk as u64, &data)?;
         }
         if sb_dirty {
             let mut sb = self.sb.borrow_mut();
@@ -3972,7 +4026,11 @@ impl ExtFs {
             drop(sb);
             // スーパーブロックもメタデータとして、入っているブロックごとジャーナルを通す
             let (b, off) = self.sb_block();
-            self.modify_block(b, |d| d[off..off + 1024].copy_from_slice(&data))?;
+            if self.bsize == 1024 {
+                self.whole_block(b, &data)?;
+            } else {
+                self.modify_block(b, |d| d[off..off + 1024].copy_from_slice(&data))?;
+            }
         }
         let meta = self.meta_to_write(data);
         if sleep && let Some(r) = self.flush_sleeping(&meta) {
@@ -4417,7 +4475,7 @@ impl ExtFs {
             // lockless-ok: resv_take はひとりで持っているとき (!shared_here) だけ
             let b = match (!shared_here()).then(|| self.resv_take(ino, goal)).flatten() {
                 Some(b) => b,
-                None => self.alloc_block_run(goal, if first { SMALL_RUN } else { (lb + 1).next_power_of_two().min(RUN_MAX) as u32 })?,
+                None => self.alloc_block_run(goal, if first { SMALL_RUN } else { run_want(lb) })?,
             };
             if first {
                 self.small_at().store(b + 1, Ordering::Relaxed);
