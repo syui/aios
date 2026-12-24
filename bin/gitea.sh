@@ -68,6 +68,11 @@ case "$1" in
     arch=${CARCH:-aarch64}
     missing=
     [ -f "repo/$arch/rust/aios.db" ] || { echo "repo/$arch/rust/aios.db がありません (bin/mkrepo.sh で作る)" >&2; exit 1; }
+    # db を作ったあとで、だれかがパッケージを入れかえていないか (bin/mkrootfs.sh は base を作りなおす)。そのまま送ると、
+    # db にあるのに取れないパッケージができる (2026-12-24 に x86_64 の base で)
+    for d in rust c desktop lang; do
+      [ ! -f "repo/$arch/$d/aios.db" ] || bin/dbsig.sh files "repo/$arch/$d" || { echo "ai/repo: nothing was sent. Put back the packages that aios.db names (CARCH=$arch bin/fetchpkg.sh $d --all), or, if the ones here are to be sent, make it again (CARCH=$arch bin/mkrepo.sh)" >&2; exit 1; }
+    done
     identity
     echo "commits by $name <$mail>, signed with $fpr" >&2
     dir=$PWD/build/airepo

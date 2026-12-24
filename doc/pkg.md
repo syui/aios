@@ -181,7 +181,8 @@ pkg/c/zig.sh が zig に -ffile-prefix-map を渡して `/usr/src/...` に書き
 - いまあるものより古い署名の db は入れない (直した穴のある古いパッケージに、もどされないように)
 - `/etc/aipkg.conf` の `SigKey = HEX` で、ほかの人の鍵 (ed25519 の公開鍵) にする。`SigLevel = Never` で見ない。`DbSha256` で中身を
   決めた db と、file:// だけのところは、署名を見ない
-- つけるのは bin/gitea.sh repo (`bin/dbsig.sh sign DB ARCH/KIND KEY`)。db が前と同じなら、署名もそのまま。bin/mkrootfs.sh、
+- つけるのは bin/gitea.sh repo (`bin/dbsig.sh sign DB ARCH/KIND KEY`)。db が前と同じなら、署名もそのまま。送る前に、置いてある
+  パッケージが db の言うものとちょうど同じかを見て (`bin/dbsig.sh files DIR`)、ちがえば何も送らずに止まる。bin/mkrootfs.sh、
   bin/fetchpkg.sh、`ap image` も同じように確かめる
 - たしかめ: `python3 test/dbsig.py` (ほかの鍵、ほかのところ、書きかえ、古いもの、署名なし)
 
