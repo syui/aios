@@ -13,20 +13,18 @@
 // 区画 (add_region) の終わりの 16 バイトは、大きさ 0 の使っている印 (番兵)。うしろへはそこで止まる
 use core::ptr;
 
-/// ブロックの大きさのきざみ (中身もここにそろう)
-pub const ALIGN: usize = 16;
+// 大きさからクラスを決める所は、ai/lang の kernel/tlsf が正本で、証明がある (class_for から上の空きは、みな need 以上。
+// 2^40 より小さければ class_of は表の中)。path は、test/heap.py がこのファイルだけをビルドするときも見つかるように
+#[path = "tlsf_class.rs"]
+mod class;
+pub use class::ALIGN;
+use class::{CLASSES, class_for, class_of};
+
 /// いちばん小さいブロック (ヘッダ、次、前、終わりの大きさ)
 pub const MIN_BLOCK: usize = 32;
 const FREE: usize = 1;
 const PREV_FREE: usize = 2;
 const FLAGS: usize = ALIGN - 1;
-/// これより小さいものは 16 バイトきざみのクラス
-const SMALL: usize = 1024;
-/// 2 の累乗のあいだを 1 << SL_LOG2 に分ける
-const SL_LOG2: usize = 4;
-const FL_MIN: usize = 10;
-const FL_MAX: usize = 39;
-const CLASSES: usize = SMALL / ALIGN + ((FL_MAX - FL_MIN + 1) << SL_LOG2);
 const WORDS: usize = CLASSES.div_ceil(64);
 
 pub struct Tlsf {
@@ -76,27 +74,6 @@ unsafe fn set_prev(b: *mut u8, v: *mut u8) {
 #[inline]
 pub unsafe fn block_size(b: *mut u8) -> usize {
     unsafe { hdr(b) & !FLAGS }
-}
-
-/// 大きさ size の空きを入れるクラス
-fn class_of(size: usize) -> usize {
-    if size < SMALL {
-        size / ALIGN
-    } else {
-        let fl = (usize::BITS - 1 - size.leading_zeros()) as usize;
-        let sl = (size >> (fl - SL_LOG2)) & ((1 << SL_LOG2) - 1);
-        SMALL / ALIGN + ((fl - FL_MIN) << SL_LOG2) + sl
-    }
-}
-
-/// need バイトを探しはじめるクラス: ここから上のクラスの空きは、みな need 以上
-fn class_for(need: usize) -> usize {
-    if need < SMALL {
-        need / ALIGN
-    } else {
-        let fl = (usize::BITS - 1 - need.leading_zeros()) as usize;
-        class_of(need.saturating_add((1 << (fl - SL_LOG2)) - 1))
-    }
 }
 
 impl Tlsf {

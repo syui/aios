@@ -49,7 +49,7 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 |---|---|---|---|
 | 0 | パッケージ `ailang` と、種の保存 | まっさらな aios で `ap -Sy ailang` のあと、ツールを作れて証明も通せる | ほぼできた |
 | 1 | aisum と `lib/` のはじめ | `lib/` に 2 つのツールが使うクレートがある。配る 2 つは verdict のもの | している |
-| 2 | Rust への書き出しと、tlsf の正本の引っこし | aikernel が書き出した `class_of` を使い、両方の CPU で起動する | 1 と並べて進める |
+| 2 | Rust への書き出しと、tlsf の正本の引っこし | aikernel が書き出した `class_of` を使い、両方の CPU で起動する | できた。のこりは chacha |
 | 3 | カーネルの計算を広げる。ユーザー側は JSON | chacha20 と ext4 の名前のハッシュが正本。aish のプラグインが 1 つ ailang | |
 | 4 | `prove.sh` のすることを、コンパイラの段に | `ailang` の 1 つの段で、フォルダを作って証明できる。作り直しまで通る | |
 | 5 | 機械語でカーネルに入る (x86_64 だけ) | ailang の機械語の関数が 1 つ、aikernel の中で動く | |
@@ -83,10 +83,12 @@ ailang は、aios の部品を証明つきで書くための言語。Anthropic �
 
 - [x] `kernel/chacha` の証明 (theorem と typing。カーネルの Rust と 3000 とおり同じ)
 - [x] `kernel/tlsf` の `class_of` と `class_for` の証明 (カーネルの Rust と 344303 とおり同じ)
-- [ ] 契約を消して Rust を書き出すツール。知らない形 (`asm fn` など) はエラーで止まる
-- [ ] `kernel/src/tlsf.rs` の 2 つの関数を、書き出したものに替える (先に syui に聞く)
+- [x] 契約を消して Rust を書き出すツール (ai/lang の `tool/rust.py`)。知らない形 (`asm fn` など) はエラーで止まる
+- [x] `kernel/src/tlsf.rs` の 2 つの関数と、クラスの数を、書き出したもの (`kernel/src/tlsf_class.rs`) に替えた (2026-12-24)。
+  直すときは ai/lang の `kernel/tlsf` を直して、証明を通して、`python3 tool/rust.py kernel/tlsf > .../kernel/src/tlsf_class.rs`。
+  証明されているのは ailang のほうで、書き出したものは rustc を信じる。`requires` (need は 16 の倍数) は、`Tlsf::alloc` を呼ぶ `heap.rs` が守る
 - [ ] `kernel/src/crypto.rs` の chacha の 2 つの関数も替える (`wipe32` は床に残す)
-- [ ] 書き出したものが正本と同じ字かを見るスクリプト
+- [x] 書き出したものが正本と同じ字かを見る: `python3 tool/rust.py kernel/tlsf --check .../kernel/src/tlsf_class.rs`
 
 ### 段 3 から先
 
