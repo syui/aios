@@ -45,6 +45,8 @@ Linux よりよくする候補をまとめる。
 - open の O_CREAT | O_EXCL | O_DIRECTORY (doc/fs.md の「open の新しいフラグ」。`test/linux75.c`)
 - 小さい直し (`test/linux75.c`): listns の spare2、mremap で伸ばすときのファイルの位置の上限、まだつけていないマウントの
   statmount、からっぽの namespace をほかから見る statmount と listmount
+- fs.pipe-max-size の 32 ビットに入らない数は EINVAL (`test/procsys.c`)。ほかのプロセスの PAGEMAP_SCAN の PM_SCAN_WP_MATCHING は
+  ptrace の ATTACH ができる人だけ (EACCES)
 - OOM killer と vfork の子 (doc/syscall.md の「oom_score_adj」。`test/oomshare.c`)
 - NVMe の物理ブロックの大きさは、2 のべきでなければ、それより小さい 2 のべきに (前の aios は論理ブロックまで下げていた)
 

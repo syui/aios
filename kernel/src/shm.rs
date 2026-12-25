@@ -51,9 +51,9 @@ const SHM_LOCKED: u32 = 0o2000;
 const CAP_IPC_LOCK: u32 = 14;
 
 /// Linux の既定 (ipc_namespace の shm_ctlmax、shm_ctlall、shm_ctlmni と SHMMIN)
-const SHMMAX: u64 = u64::MAX - (1 << 24);
-const SHMALL: u64 = u64::MAX - (1 << 24);
-const SHMMNI: usize = 4096;
+pub const SHMMAX: u64 = u64::MAX - (1 << 24);
+pub const SHMALL: u64 = u64::MAX - (1 << 24);
+pub const SHMMNI: usize = 4096;
 const SHMMIN: usize = 1;
 /// arm64 の SHMLBA (asm-generic: ページの大きさ)
 const SHMLBA: usize = 4096;

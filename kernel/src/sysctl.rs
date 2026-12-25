@@ -62,7 +62,20 @@ const ANY_WRITE: &[&str] = &["kernel/ns_last_pid"];
 const WRITE_ONLY: &[&str] = &["vm/drop_caches"];
 
 /// 文字列のもの (Linux の proc_dostring)。ほかは数
-const STRINGS: &[&str] = &["kernel/hostname", "kernel/domainname", "kernel/uname"];
+const STRINGS: &[&str] = &["kernel/hostname", "kernel/domainname", "kernel/uname", "net/ipv4/tcp_congestion_control"];
+
+/// NET の namespace ごとの値 (netconf.rs): root でなくても、その NET で CAP_NET_ADMIN を持つ人は書ける (Linux の
+/// net_ctl_permissions)
+const NET_SCOPED: &[&str] = &[
+    "net/core/somaxconn",
+    "net/ipv4/ip_local_port_range",
+    "net/ipv4/ip_unprivileged_port_start",
+    "net/ipv4/tcp_congestion_control",
+    "net/ipv4/tcp_keepalive_intvl",
+    "net/ipv4/tcp_keepalive_probes",
+    "net/ipv4/tcp_keepalive_time",
+    "net/unix/max_dgram_qlen",
+];
 
 impl Entry {
     pub fn writable(&self) -> bool {
@@ -72,6 +85,11 @@ impl Entry {
     /// UTS の namespace ごとの値で、その namespace を作った人も書けるもの (UTS_ADMIN)
     pub fn uts_scoped(&self) -> bool {
         UTS_ADMIN.contains(&self.path)
+    }
+
+    /// NET の namespace ごとの値 (NET_SCOPED)
+    pub fn net_scoped(&self) -> bool {
+        NET_SCOPED.contains(&self.path)
     }
 
     /// ユーザーの namespace ごとの値 (user/*): 書けるのは、そこに CAP_SYS_RESOURCE を持つ人だけ (Linux の set_permissions)
@@ -92,7 +110,7 @@ impl Entry {
         if self.user_scoped() {
             return crate::cred::current().ns_cap(crate::cred::CAP_SYS_RESOURCE);
         }
-        self.writable() && (crate::cred::current().euid == 0 || self.any_write() || self.uts_scoped() && crate::ns::uts_admin())
+        self.writable() && (crate::cred::current().euid == 0 || self.any_write() || self.uts_scoped() && crate::ns::uts_admin() || self.net_scoped() && crate::ns::net_admin())
     }
 
     pub fn read(&self) -> String {
@@ -180,9 +198,51 @@ fn conf_set(i: usize, key: &str, s: &str) -> Result<(), i64> {
     Ok(())
 }
 
+/// 数を読む: 0x は 16 進、0 ではじまれば 8 進 (Linux の strtoul_lenient の base 0)
+fn parse(s: &str) -> Option<usize> {
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) if !h.starts_with('+') => usize::from_str_radix(h, 16).ok(),
+        _ if s.starts_with('0') && s.len() > 1 => usize::from_str_radix(s, 8).ok(),
+        _ if s.starts_with('+') => None,
+        _ => s.parse().ok(),
+    }
+}
+
 /// 数を lo..=hi の中で受ける
 fn num(s: &str, lo: usize, hi: usize) -> Result<usize, i64> {
-    s.trim().parse::<usize>().ok().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| crate::why::inval())
+    parse(s.trim()).filter(|n| (lo..=hi).contains(n)).ok_or_else(|| crate::why::inval())
+}
+
+/// 2 つの数 (1 つだけなら、ほかは now のまま: Linux の proc_dointvec は、あるだけ書く。多いぶんは見ない)
+fn pair(s: &str, now: (usize, usize), lo: usize, hi: usize) -> Result<(usize, usize), i64> {
+    let mut w = s.split_ascii_whitespace();
+    let a = num(w.next().unwrap_or(""), lo, hi)?;
+    Ok((a, w.next().map_or(Ok(now.1), |x| num(x, lo, hi))?))
+}
+
+/// NET の namespace ごとの数 (netconf.rs)
+macro_rules! net_num {
+    ($path:literal, $lo:expr, $hi:expr, $c:ident => $v:expr) => {
+        Entry {
+            path: $path,
+            get: || {
+                let $c = crate::netconf::mine();
+                format!("{}", $v)
+            },
+            set: Some(|s| {
+                let v = num(s, $lo, $hi)?;
+                crate::netconf::change(|$c| $v = v as _);
+                Ok(())
+            }),
+        }
+    };
+}
+
+/// 変わらない値 (読むだけ): aios の中の限りそのもの
+macro_rules! fixed {
+    ($path:literal, $($arg:tt)*) => {
+        Entry { path: $path, get: || format!($($arg)*), set: None }
+    };
 }
 
 /// vm/mmap_min_addr: CAP_SYS_RAWIO がいる (Linux の mmap_min_addr_handler)
@@ -297,6 +357,30 @@ pub static TABLE: &[Entry] = &[
             Ok(())
         }),
     },
+    // プログラムが、カーネルの限りを知るために読むもの (glibc の sysconf(_SC_NGROUPS_MAX)、libcap、bwrap、ipcs ほか)
+    fixed!("kernel/arch", "{}", core::str::from_utf8(crate::arch::abi::MACHINE).unwrap_or("")),
+    fixed!("kernel/cap_last_cap", "{}", crate::cred::CAP_LAST),
+    fixed!("kernel/msgmax", "{}", crate::msg::MSGMAX),
+    fixed!("kernel/msgmnb", "{}", crate::msg::MSGMNB),
+    fixed!("kernel/msgmni", "{}", crate::msg::MSGMNI),
+    fixed!("kernel/ngroups_max", "{}", crate::cred::NGROUPS_MAX),
+    fixed!("kernel/overflowgid", "{}", crate::ns::OVERFLOW),
+    fixed!("kernel/overflowuid", "{}", crate::ns::OVERFLOW),
+    fixed!("kernel/pid_max", "{}", crate::proc::NPROC),
+    // 端末の数 (devpts.rs): はじめの namespace のための 1024 をふくめて 4096
+    fixed!("kernel/pty/max", "{}", crate::devpts::ALL_MAX + crate::devpts::RESERVE),
+    fixed!("kernel/pty/nr", "{}", crate::tty::all().len() - 1),
+    fixed!("kernel/pty/reserve", "{}", crate::devpts::RESERVE),
+    fixed!("kernel/seccomp/actions_avail", "kill_process kill_thread trap errno user_notif trace log allow"),
+    fixed!("kernel/sem", "{}\t{}\t{}\t{}", crate::sem::SEMMSL, crate::sem::SEMMNS, crate::sem::SEMOPM, crate::sem::SEMMNI),
+    fixed!("kernel/shmall", "{}", crate::shm::SHMALL),
+    fixed!("kernel/shmmax", "{}", crate::shm::SHMMAX),
+    fixed!("kernel/shmmni", "{}", crate::shm::SHMMNI),
+    // はじめからでない write の受けかた (Entry::write) は、いつも 1 の形
+    fixed!("kernel/sysctl_writes_strict", "1"),
+    fixed!("kernel/tainted", "0"),
+    fixed!("kernel/threads-max", "{}", crate::proc::max_threads()),
+    fixed!("kernel/version", "{}", crate::ns::version()),
     // perf (perf.rs): paranoid ほか
     Entry { path: "kernel/perf_event_paranoid", get: || crate::perf::knob_get(0), set: Some(|s| crate::perf::knob_set(0, s)) },
     Entry { path: "kernel/perf_event_max_sample_rate", get: || crate::perf::knob_get(1), set: Some(|s| crate::perf::knob_set(1, s)) },
@@ -366,6 +450,8 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "fs/file-nr", get: || format!("{}\t0\t{}", crate::file::opened(), crate::file::file_max()), set: None },
     Entry { path: "fs/mount-max", get: || format!("{}", crate::vfs::MOUNT_MAX.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::MOUNT_MAX.store(num(s, 1, i32::MAX as usize)?, Ordering::Relaxed))) },
     Entry { path: "fs/nr_open", get: || format!("{}", crate::proc::NOFILE), set: None },
+    fixed!("fs/overflowgid", "{}", crate::ns::OVERFLOW),
+    fixed!("fs/overflowuid", "{}", crate::ns::OVERFLOW),
     Entry { path: "fs/protected_fifos", get: || format!("{}", crate::vfs::PROTECTED_FIFOS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_FIFOS.store(num(s, 0, 2)?, Ordering::Relaxed))) },
     Entry { path: "fs/protected_hardlinks", get: || format!("{}", crate::vfs::PROTECTED_HARDLINKS.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_HARDLINKS.store(num(s, 0, 1)?, Ordering::Relaxed))) },
     Entry { path: "fs/protected_regular", get: || format!("{}", crate::vfs::PROTECTED_REGULAR.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vfs::PROTECTED_REGULAR.store(num(s, 0, 2)?, Ordering::Relaxed))) },
@@ -375,6 +461,8 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "vm/dirty_writeback_centisecs", get: || format!("{}", crate::vm::DIRTY_WRITEBACK.load(Ordering::Relaxed)), set: Some(dirty_writeback) },
     Entry { path: "vm/drop_caches", get: String::new, set: Some(drop_caches) },
     Entry { path: "vm/max_map_count", get: || format!("{}", crate::vm::MAX_MAP_COUNT.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::vm::MAX_MAP_COUNT.store(num(s, 0, i32::MAX as usize)?, Ordering::Relaxed))) },
+    // memfd_create の実行できるかの既定 (0 から 2)
+    Entry { path: "vm/memfd_noexec", get: || format!("{}", crate::sysfile::MEMFD_NOEXEC.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::sysfile::MEMFD_NOEXEC.store(num(s, 0, 2)?, Ordering::Relaxed))) },
     Entry { path: "vm/mmap_min_addr", get: || format!("{}", crate::vm::MMAP_MIN_ADDR.load(Ordering::Relaxed)), set: Some(mmap_min_addr) },
     Entry { path: "vm/overcommit_memory", get: || format!("{}", crate::commit::MODE.load(Ordering::Relaxed)), set: Some(|s| Ok(crate::commit::MODE.store(num(s, 0, 2)?, Ordering::Relaxed))) },
     // どちらかを書くと、もう片方は 0 に (Linux の overcommit_ratio_handler と overcommit_kbytes_handler)
@@ -432,6 +520,67 @@ pub static TABLE: &[Entry] = &[
     Entry { path: "net/netfilter/nf_conntrack_udp_timeout", get: || format!("{}", crate::conntrack::TIMEOUTS.get().udp), set: Some(|s| { crate::conntrack::TIMEOUTS.get().udp = num(s, 0, 1 << 30)? as u64; Ok(()) }) },
     Entry { path: "net/netfilter/nf_conntrack_udp_timeout_stream", get: || format!("{}", crate::conntrack::TIMEOUTS.get().udp_stream), set: Some(|s| { crate::conntrack::TIMEOUTS.get().udp_stream = num(s, 0, 1 << 30)? as u64; Ok(()) }) },
     Entry { path: "net/nf_conntrack_max", get: || format!("{}", crate::conntrack::max()), set: Some(|s| { crate::conntrack::KNOBS.get().max = num(s, 1, 1 << 30)?; Ok(()) }) },
+    // ソケットの入れ物の既定と上限 (inet.rs)、listen の backlog と UNIX のソケットの行列の長さ (netconf.rs)
+    fixed!("net/core/optmem_max", "{}", crate::socket::OPTMEM_MAX),
+    fixed!("net/core/rmem_default", "{}", crate::inet::UDP_BUF),
+    fixed!("net/core/rmem_max", "{}", crate::inet::BUF_MAX),
+    net_num!("net/core/somaxconn", 0, i32::MAX as usize, c => c.somaxconn),
+    fixed!("net/core/wmem_default", "{}", crate::inet::UDP_BUF),
+    fixed!("net/core/wmem_max", "{}", crate::inet::BUF_MAX),
+    net_num!("net/unix/max_dgram_qlen", 0, i32::MAX as usize, c => c.dgram_qlen),
+    // 分けた NET どうしや外への IPv4 の中継はしない
+    fixed!("net/ipv4/ip_default_ttl", "64"),
+    fixed!("net/ipv4/ip_forward", "0"),
+    // 下の端は上の端まで、ip_unprivileged_port_start より下には置けない (Linux の ipv4_local_port_range と
+    // ipv4_privileged_ports)
+    Entry {
+        path: "net/ipv4/ip_local_port_range",
+        get: || {
+            let (lo, hi) = crate::netconf::mine().ports;
+            format!("{}\t{}", lo, hi)
+        },
+        set: Some(|s| {
+            let c = crate::netconf::mine();
+            let (lo, hi) = pair(s, (c.ports.0 as usize, c.ports.1 as usize), 1, 65535)?;
+            if hi < lo || lo < c.prot_sock as usize {
+                return Err(crate::why::inval());
+            }
+            crate::netconf::change(|c| c.ports = (lo as u16, hi as u16));
+            Ok(())
+        }),
+    },
+    // GATE_OUT の LowPorts (aibox --image) の中は、いつも 0
+    Entry {
+        path: "net/ipv4/ip_unprivileged_port_start",
+        get: || format!("{}", if crate::gate::low_ports(crate::ns::net().unwrap_or(0)) { 0 } else { crate::netconf::mine().prot_sock }),
+        set: Some(|s| {
+            let v = num(s, 0, 65535)?;
+            if (crate::netconf::mine().ports.0 as usize) < v {
+                return Err(crate::why::inval());
+            }
+            crate::netconf::change(|c| c.prot_sock = v as u32);
+            Ok(())
+        }),
+    },
+    fixed!("net/ipv4/tcp_allowed_congestion_control", "reno cubic"),
+    fixed!("net/ipv4/tcp_available_congestion_control", "reno cubic"),
+    Entry {
+        path: "net/ipv4/tcp_congestion_control",
+        get: || crate::tcpinfo::CONG[crate::netconf::mine().cong as usize].to_string(),
+        set: Some(|s| {
+            let i = crate::tcpinfo::CONG.iter().position(|c| *c == s.trim()).ok_or(-2)?; // ENOENT
+            crate::netconf::change(|c| c.cong = i as u8);
+            Ok(())
+        }),
+    },
+    fixed!("net/ipv4/tcp_fin_timeout", "{}", crate::inet::FIN_TIMEOUT),
+    net_num!("net/ipv4/tcp_keepalive_intvl", 1, 1 << 20, c => c.keepalive[1]),
+    net_num!("net/ipv4/tcp_keepalive_probes", 1, 255, c => c.keepalive[2]),
+    net_num!("net/ipv4/tcp_keepalive_time", 1, 1 << 20, c => c.keepalive[0]),
+    fixed!("net/ipv4/tcp_retries2", "{}", crate::inet::TCP_RETRIES2),
+    fixed!("net/ipv4/tcp_rmem", "4096\t{}\t{}", crate::inet::TCP_RCVBUF, crate::inet::TCP_RMEM_MAX),
+    fixed!("net/ipv4/tcp_syn_retries", "{}", crate::inet::SYN_RETRIES),
+    fixed!("net/ipv4/tcp_wmem", "4096\t{}\t{}", crate::inet::TCP_SNDBUF, crate::inet::BUF_MAX),
     // ping ソケット (SOCK_DGRAM の ICMP と ICMPv6) を作れる group (既定の 1 0 はだれも。aios の IPv4 の ping はだれでも)
     Entry { path: "net/ipv4/ping_group_range", get: || "1\t0".to_string(), set: None },
     // TIME_WAIT の数の上限 (inet.rs)

@@ -40,9 +40,9 @@ const MSG_COPY: u64 = 0o40000;
 const CAP_SYS_RESOURCE: u32 = 24;
 
 /// Linux の既定 (msg_ctlmax、msg_ctlmnb、msg_ctlmni と MSGPOOL、MSGMAP、MSGTQL、MSGSSZ、MSGSEG)
-const MSGMAX: usize = 8192;
-const MSGMNB: usize = 16384;
-const MSGMNI: usize = 32000;
+pub const MSGMAX: usize = 8192;
+pub const MSGMNB: usize = 16384;
+pub const MSGMNI: usize = 32000;
 const SEQ_SHIFT: u32 = 15;
 const MIN_CYCLE: usize = 64;
 

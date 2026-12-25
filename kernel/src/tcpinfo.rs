@@ -107,8 +107,15 @@ pub struct Stats {
 
 impl Default for Stats {
     fn default() -> Self {
+        Stats::new(0)
+    }
+}
+
+impl Stats {
+    /// cong は net.ipv4.tcp_congestion_control (CONG の番号)
+    pub fn new(cong: u8) -> Self {
         Stats {
-            cong: 0,
+            cong,
             est: false,
             srtt: 0,
             mdev: TIMEOUT_INIT_US,

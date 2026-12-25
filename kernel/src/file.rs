@@ -2813,6 +2813,12 @@ pub static FAST_RW: [core::sync::atomic::AtomicU64; 14] = [const { core::sync::a
 /// (vfs::atime_fresh))。/proc/bkl に出す
 pub static FAST_READ: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
 
+/// 新しいパイプの大きさ (Linux の alloc_pipe_info: pipe-max-size のほうが小さければ、それ)
+fn pipe_size() -> usize {
+    let max = PIPE_MAX.load(core::sync::atomic::Ordering::Relaxed);
+    if PIPE_SIZE > max && !crate::cred::current().capable(crate::cred::CAP_SYS_RESOURCE) { max } else { PIPE_SIZE }
+}
+
 /// パイプの中身: Linux の pipe_buffer と同じく、ページ (4KiB) ひとつずつの箱の列。箱の数はパイプの大きさ / 4KiB
 /// まで (Linux の max_usage。POLLOUT は箱があいていること)。write は、書く長さの 4KiB の端数が前の箱にまるごと
 /// 入るときだけそこへ足し (merge)、ほかは新しい箱へ (anon_pipe_write)。なので 4KiB (PIPE_BUF) までの write は
@@ -3593,7 +3599,7 @@ impl Pipe {
     fn alloc(ends: usize) -> Result<Rc<PipeCell>, i64> {
         const ENFILE: i64 = 23;
         let mut count = crate::ns::Count::of(crate::cred::current(), crate::ns::PIPES);
-        let mut cap = PIPE_SIZE;
+        let mut cap = pipe_size();
         let held = count.put((cap / PGSIZE) as u32);
         if Self::over_soft(held) {
             cap = 2 * PGSIZE;

@@ -624,6 +624,15 @@ pub fn uts_owner() -> (u32, u32) {
     (take_uid(0).unwrap_or(0), take_gid(0).unwrap_or(0))
 }
 
+/// NET の namespace ごとの /proc/sys/net の値 (sysctl.rs の NET_SCOPED) の持ち主に見せるもの (Linux の net_ctl_set_ownership):
+/// 自分の NET の中なら、いまのユーザーの namespace の root、ほかは root
+pub fn net_owner() -> (u32, u32) {
+    if net().is_none() {
+        return (0, 0);
+    }
+    (take_uid(0).unwrap_or(0), take_gid(0).unwrap_or(0))
+}
+
 /// uname の sysname (/proc/sys/kernel/ostype)
 pub fn sysname() -> &'static str {
     match uname() {

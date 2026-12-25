@@ -1575,11 +1575,11 @@ pub fn listen(fd: u64, backlog: u64) -> R {
     }
     let s = sock(fd)?;
     match &s {
-        Sock::Unix(_, u) if crate::apparmor::confined() => crate::unix::aa_listen(u, (backlog as u32).min(crate::unix::SOMAXCONN))?,
-        _ => aa_sk(&s, "listen", crate::apparmor::MAY_LISTEN, InetOp::Cmd(crate::apparmor::CMD_LISTEN, &[(backlog as u32).min(crate::unix::SOMAXCONN) as u16]))?,
+        Sock::Unix(_, u) if crate::apparmor::confined() => crate::unix::aa_listen(u, (backlog as u32).min(crate::netconf::mine().somaxconn))?,
+        _ => aa_sk(&s, "listen", crate::apparmor::MAY_LISTEN, InetOp::Cmd(crate::apparmor::CMD_LISTEN, &[(backlog as u32).min(crate::netconf::mine().somaxconn) as u16]))?,
     }
     match s {
-        Sock::Unix(_, u) => crate::unix::listen(&u, (backlog as u32).min(crate::unix::SOMAXCONN)),
+        Sock::Unix(_, u) => crate::unix::listen(&u, (backlog as u32).min(crate::netconf::mine().somaxconn)),
         Sock::Inet(_, u) => crate::inet::listen(&u, backlog),
         Sock::Smol(_) => Err(-EOPNOTSUPP),
     }
@@ -2566,7 +2566,7 @@ fn read_msghdr(va: usize) -> Result<MsgHdr, i64> {
 }
 
 /// 付帯データの大きさのかぎり (Linux の net.core.optmem_max)
-const OPTMEM_MAX: usize = 128 << 10;
+pub const OPTMEM_MAX: usize = 128 << 10;
 
 /// sendmsg の名前と付帯データ (Linux の ___sys_sendmsg: msghdr、名前 (長さ < 0 は EINVAL、128 まで)、iovec、付帯データ
 /// (OPTMEM_MAX に入らなければ ENOBUFS))

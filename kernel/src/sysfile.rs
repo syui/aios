@@ -3063,6 +3063,9 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     Ok(0)
 }
 
+/// vm.memfd_noexec (0 から 2)
+pub static MEMFD_NOEXEC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// memfd_create: どこにも名前のない tmpfs のファイル (Wayland の共有メモリなど)
 pub fn memfd_create(name: usize, flags: u64) -> R {
     use crate::tmpfs::{F_SEAL_EXEC, F_SEAL_SEAL};
@@ -3072,6 +3075,13 @@ pub fn memfd_create(name: usize, flags: u64) -> R {
     const MFD_NOEXEC_SEAL: u64 = 8;
     if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC | MFD_NOEXEC_SEAL) != 0 || flags & (MFD_EXEC | MFD_NOEXEC_SEAL) == MFD_EXEC | MFD_NOEXEC_SEAL {
         return Err(crate::why::inval());
+    }
+    // vm.memfd_noexec: どちらとも言わないものは、0 なら MFD_EXEC、1 からは MFD_NOEXEC_SEAL。2 なら MFD_EXEC は断る
+    // (Linux の check_sysctl_memfd_noexec)
+    let scope = MEMFD_NOEXEC.load(core::sync::atomic::Ordering::Relaxed);
+    let flags = if flags & (MFD_EXEC | MFD_NOEXEC_SEAL) == 0 && scope >= 1 { flags | MFD_NOEXEC_SEAL } else { flags };
+    if flags & MFD_NOEXEC_SEAL == 0 && scope >= 2 {
+        return Err(-EACCES);
     }
     let name = user_str(name)?;
     // 封: MFD_ALLOW_SEALING がなければ「もう封はつけられない」から。MFD_NOEXEC_SEAL は封ができて、実行できない

@@ -45,10 +45,10 @@ const IPC_64: i64 = 0x100;
 
 
 /// Linux の既定 (sem_ctls: SEMMSL、SEMMNS、SEMOPM、SEMMNI と SEMVMX、SEMAEM、SEMUME、SEMMNU、SEMMAP、SEMUSZ)
-const SEMMSL: i64 = 32000;
-const SEMMNI: usize = 32000;
-const SEMMNS: i64 = SEMMNI as i64 * SEMMSL;
-const SEMOPM: usize = 500;
+pub const SEMMSL: i64 = 32000;
+pub const SEMMNI: usize = 32000;
+pub const SEMMNS: i64 = SEMMNI as i64 * SEMMSL;
+pub const SEMOPM: usize = 500;
 const SEMVMX: i32 = 32767;
 const SEMAEM: i32 = SEMVMX;
 const SEQ_SHIFT: u32 = 15;

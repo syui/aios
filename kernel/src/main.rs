@@ -87,6 +87,7 @@ mod addrconf;
 mod igmp;
 mod mld;
 mod net;
+mod netconf;
 mod netif;
 mod netlink;
 mod nftables;
@@ -260,7 +261,10 @@ pub extern "C" fn kmain() -> ! {
     syscall::register(newmount::SYSCALLS, newmount::sys);
     syscall::register(sem::SYSCALLS, sem::sys);
     proc::register_exit_hook(sem::exit);
-    ns::register_net_gone(gate::gone);
+    ns::register_net_gone(|id| {
+        gate::gone(id);
+        netconf::gone(id);
+    });
     syscall::register(inotify::SYSCALLS, inotify::sys);
     syscall::register(fanotify::SYSCALLS, fanotify::sys);
     // ファイルのロック (Linux の CONFIG_FILE_LOCKING): flock と、fcntl のロック・閉じたときに外すもの (file::FileLocks)

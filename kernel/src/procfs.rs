@@ -1761,7 +1761,11 @@ impl Inode for ProcInode {
             // UTS ごとの sysctl (kernel/uname): その UTS で CAP_SYS_ADMIN を持てば持ち主のビットで (Linux の
             // net_ctl_permission と同じ考え。中に root の割りあてのないユーザーの namespace (aibox --image の 65532) でも、
             // sethostname できる人は書ける)
-            Node::Sys(i) if crate::sysctl::TABLE[i as usize].uts_scoped() && crate::ns::uts_admin() => {
+            // NET ごとのもの (netconf.rs) は、その NET で CAP_NET_ADMIN を持てば
+            Node::Sys(i) if {
+                let e = &crate::sysctl::TABLE[i as usize];
+                e.uts_scoped() && crate::ns::uts_admin() || e.net_scoped() && crate::ns::net_admin()
+            } => {
                 Some(if want & !((m.mode >> 6) & 7) == 0 { Ok(()) } else { c.check(m, want) })
             }
             // ユーザーの namespace ごとのもの (user/*): CAP_SYS_RESOURCE を持てば持ち主のビット、ほかはその他のビットで
@@ -1898,6 +1902,7 @@ impl Inode for ProcInode {
             // 自分の UTS の namespace の中から見ると、その namespace の root のもの (Linux が net の sysctl を、netns の
             // ユーザーの namespace の root のものに見せるのと同じ: set_ownership)
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].uts_scoped() => crate::ns::uts_owner(),
+            Node::Sys(i) if crate::sysctl::TABLE[i as usize].net_scoped() => crate::ns::net_owner(),
             _ => match self.pid().and_then(|p| leader_any(p).ok()) {
                 Some(p) if mode == S_IFDIR | 0o555 || crate::pidfd::dumpable(p) == 1 => (p.cred.euid, p.cred.egid),
                 _ => (0, 0),
