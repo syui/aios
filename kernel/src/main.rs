@@ -95,6 +95,7 @@ mod parts;
 mod pidfd;
 mod posix_timers;
 mod proc;
+mod procvm;
 mod smp;
 mod procfs;
 mod ns;
@@ -264,6 +265,7 @@ pub extern "C" fn kmain() -> ! {
     // ptrace (止まるところは signal.rs と proc.rs)
     syscall::register(ptrace::SYSCALLS, ptrace::sys);
     syscall::register(kcmp::SYSCALLS, kcmp::sys);
+    syscall::register(procvm::SYSCALLS, procvm::sys);
     // perf_event_open (ソフトウェアの数) と、fork / exit / exec / prctl で知らせてもらうもの
     syscall::register(perf::SYSCALLS, perf::sys);
     proc::register_perf(&perf::HOOKS);
