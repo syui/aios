@@ -6,6 +6,7 @@
 #   - 窓の一覧。開く、動かす、大きさ、ワークスペースへ送る、全画面 (どれも窓を名前で言って)
 #   - ポインタはすべるように動き、光の輪が出て、しばらくすると消える。押す、2 度押す、引く、ホイール
 #   - キーと字は作業中の窓に。日本語は、入力欄のある窓には確定した字で。なければ、そう言う
+#   - 場所や窓を、光るわくでかこむ
 #   - ことばが画面の下に出て、消える。声 (aivoice) といっしょなら、言った字から色がつく
 #   - 撮った絵は、QEMU が見ている画面と同じ。窓だけ、一部だけも。場所は絵の画素で言える。aish --mcp は絵として渡す
 #   - 人がマウスを使うと止まる。押したままのボタンは、頼みがとだえたら離す
@@ -184,6 +185,19 @@ def steps(q):
         lit.append(low())
     grow = [n for n in lit[:lit.index(max(lit)) + 1] if n]
     check('  with a voice: they light up as they are said, and go', 'error' not in r and len(set(grow)) > 3 and grow == sorted(grow) and lit[-1] == 0, (r, lit, sh('cat /tmp/asked; aivoice')))
+
+    # かこみ
+    edge = lambda: (yellow(500, 296, 700, 300), yellow(494, 320, 700, 380))
+    was = edge()
+    r = desk(mark=[500, 300, 200, 100])
+    now = edge()
+    desk(mark=[])
+    time.sleep(0.5)
+    check('a frame around a place, not over it', was == (0, 0) and now[0] > 700 and 200 < now[1] < 500 and edge() == (0, 0), (was, now, edge(), r))
+    r = desk(win='s', mark=[])
+    now = (yellow(240, 156, 640, 160), yellow(236, 180, 240, 380))
+    desk(mark=[])
+    check('  around a window', now[0] > 1300 and now[1] > 700, (now, r))
 
     # 絵
     sh('rm -f /tmp/run/aish-desk.png')

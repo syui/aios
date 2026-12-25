@@ -4435,6 +4435,7 @@ impl Wm {
                 self.hand.say(&s, lines, i, now);
             }
             Ask::Said(n, s) => self.hand.spoken(n, &s, now),
+            Ask::Mark(at) => self.hand.mark(at, now),
         }
         Ok(())
     }
@@ -4562,9 +4563,11 @@ impl Wm {
         }
         let was = std::mem::replace(&mut self.hand.shown, next.clone());
         for g in was.iter().filter(|g| !next.contains(g)).chain(next.iter().filter(|g| !was.contains(g))) {
-            match g.rect() {
-                Some((x, y, w, h)) => self.mark_rect(Rect { x, y, w, h }),
-                None => self.mark_said(),
+            if matches!(g, Glow::Say(..)) {
+                self.mark_said();
+            }
+            for (x, y, w, h) in g.rects() {
+                self.mark_rect(Rect { x, y, w, h });
             }
         }
     }
@@ -4590,16 +4593,15 @@ impl Wm {
 
     fn draw_glow(&mut self) {
         for g in self.hand.shown.clone() {
-            let Some((x, y, w, h)) = g.rect() else {
-                if let Glow::Say(a, n) = g {
-                    self.draw_said(a, n);
-                }
-                continue;
-            };
-            let r = self.fb_clip().and(Rect { x, y, w, h });
-            for y in r.y..r.y + r.h {
-                for x in r.x..r.x + r.w {
-                    self.fb.blend(x, y, HAND, g.at(x, y));
+            if let Glow::Say(a, n) = g {
+                self.draw_said(a, n);
+            }
+            for (x, y, w, h) in g.rects() {
+                let r = self.fb_clip().and(Rect { x, y, w, h });
+                for y in r.y..r.y + r.h {
+                    for x in r.x..r.x + r.w {
+                        self.fb.blend(x, y, HAND, g.at(x, y));
+                    }
                 }
             }
         }
