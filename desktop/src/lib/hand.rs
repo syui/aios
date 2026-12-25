@@ -180,6 +180,10 @@ impl Hand {
 
     /// ことば text をモニター out に出す (lines はそれを行に分けたもの。空なら消す)。いままでのものは、すぐかわる
     pub fn say(&mut self, text: &str, lines: Vec<String>, out: usize, now: u32) {
+        // もう消えはじめたかこみが、このことばで、また出てこないように
+        if self.mark.zip(self.mark_ms()).is_some_and(|((_, from), ms)| now.wrapping_sub(from) >= ms) {
+            self.mark = None;
+        }
         let n = lines.iter().map(|l| l.chars().count() as u32).sum::<u32>();
         let ms = (SAY_MS.0 + n * SAY_MS.1).min(SAY_MS.2);
         self.said = (!lines.is_empty()).then_some(Said { text: text.into(), lines, spoken: 0, out, from: now, ms });
@@ -478,6 +482,9 @@ mod tests {
         h.spoken(1, "やあ", 9000);
         assert_eq!(h.glow(9000 + SAID_MS - 1, None), [Glow::Mark(100, 200, 300, 150, 255), Glow::Say(255, 1)]);
         assert_eq!(h.glow(9000 + SAID_MS + FADE_MS, None), []);
+        // 消えたあとに、ほかのことばを出しても、もう出てこない
+        h.say("つぎ", vec!["つぎ".into()], 0, 15_000);
+        assert_eq!(h.glow(15_000, None), [Glow::Say(255, 0)]);
         h.mark(Some(at), 20_000);
         assert_eq!(h.glow(20_100, None), [Glow::Mark(100, 200, 300, 150, 255)]);
         h.mark(None, 20_200);

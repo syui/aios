@@ -26,6 +26,7 @@ pub use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 pub mod aiterm;
+pub mod aiwm;
 #[path = "../../../user/src/lib/base64.rs"]
 mod base64;
 pub mod fit;

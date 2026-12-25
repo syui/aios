@@ -1,12 +1,14 @@
-# aish-vim: 画面で動いている vim を、AI (aish --mcp) が使うプラグイン (ツール vim)。vim の側には、どの vim にも外から届くように
+# aish-vim: 画面で動いている vim を、AI (aish --mcp) が使うプラグイン (ツール vim と demo)。vim の側には、どの vim にも外から届くように
 # する aish.vim だけを、vim が起動のときに読むところ (pack/aish/start) に置く。~/.vimrc はいらない
 pkgname=aish-vim
 pkgver=0.0.1
 pkgrel=1
-pkgdesc='aish plugin to drive the vim on the screen: open, exact edits, run and see the errors'
+pkgdesc='aish plugin to drive the vim on the screen: open, exact edits, run and see the errors, show it step by step with a voice'
 arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 depends=('base>=0.0.1.r1461' 'vim')
+optdepends=('aiwm: demo の光るわくと字幕'
+            'aivoice: demo の声')
 makedepends=('rustup')
 backup=(etc/aishrc.d/aish-vim.rc)
 _plugins=(vim)

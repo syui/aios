@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # aish-vim のテスト: python3 test/aish-vim.py PLUGINS (vim は PATH の、+socketserver のもの。なければとばす)
 #   端末 (pty) の中の vim を、プラグインの JSON だけで使う: 見る、置きかえる、打って見せる、ex、キー、しくじり、
-#   動かして結果とエラーを見る、外で変わったファイル、保存したあとの確かめ (cargo と cc は台本)
-import json, os, pty, shutil, subprocess, sys, tempfile, threading, time
+#   動かして結果とエラーを見る、外で変わったファイル、保存したあとの確かめ (cargo と cc は台本)、話しながら見せる実演 (demo)
+import json, os, pty, shutil, socket, subprocess, sys, tempfile, threading, time
 
 plug = os.path.join(sys.argv[1], 'aish-vim')
 if not shutil.which('vim') or '+socketserver' not in subprocess.run(['vim', '--version'], capture_output=True, text=True).stdout:
@@ -380,6 +380,102 @@ put('long.txt', '  ' + 'word ' * 20 + '\n')
 vim(ex='let g:aish_vim_errors = [{"file": expand("%:p:h") .. "/long.txt", "line": 1, "text": "why", "warning": v:false}]')
 vim(file='long.txt')
 check('a long line: below it', json.loads(vim(ex='echo json_encode(map(prop_list(1), "v:val.text_align"))')['out']) == ['below'], vim(ex='echo prop_list(1)'))
+
+# demo: 見ている人に話しながら。画面 (aiwm)、端末 (aiterm)、声 (aivoice) は、にせもの: 頼まれたことを did に、起きた順に残す。
+# 端末は、vim の画面の字をそのまま見て答える (升目は 10x20、すきま 4)
+did = []
+SCREEN = "join(map(range(1, &lines), {_, r -> join(map(range(1, &columns), {_, c -> screenstring(r, c)}), '')}), \"\\n\")"
+
+
+def door(name, answer):
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(work + '/' + name)
+    s.listen(8)
+
+    def serve():
+        while True:
+            c, _ = s.accept()
+            said = b''
+            while b := c.recv(65536):
+                said += b
+            c.sendall(answer(said.decode()).encode())
+            c.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+def aiwm(said):
+    if said != 'see\n':
+        did.append(said.strip())
+    return json.dumps({'windows': [{'id': '1.1', 'pid': os.getpid(), 'rect': [100, 50, 808, 488]}, {'id': '2.1', 'pid': 1, 'rect': [0, 0, 9, 9]}]})
+
+
+def aiterm(said):
+    want = said.split('\n')[1:]
+    rows = subprocess.run(['vim', '--servername', 'TWO', '--remote-expr', SCREEN], capture_output=True, text=True, env=env).stdout.split('\n')
+    hit = ['%d %d %d %d' % (4 + 10 * r.index(want[0]), 4 + 20 * i, 10 * len(want[0]), 20 * len(want)) for i, r in enumerate(rows) if want[0] in r]
+    return '\n'.join([str(os.getpid())] + hit)
+
+
+def demo(*steps, **a):
+    del did[:]
+    if os.path.exists(work + '/said'):
+        os.remove(work + '/said')
+    return say({'ev': 'tool', 'name': 'demo', 'args': {**({'steps': list(steps)} if steps else {}), **a}, 'pwd': work})
+
+
+def said():
+    return open(work + '/said').read().splitlines() if os.path.exists(work + '/said') else []
+
+
+open(work + '/bin/aivoice', 'w').write("""#!/bin/sh
+[ ! -e "$HOME/mute" ] || { echo 'aivoice: no' >&2; exit 1; }
+for f; do :; done
+echo "$1 $2 $f" >> "$HOME/said"
+[ "$1" = stop ] || sleep "$(cat "$HOME/long" 2>/dev/null || echo 0.1)"
+""")
+os.chmod(work + '/bin/aivoice', 0o755)
+door('aiwm', aiwm)
+door('aiterm.x', aiterm)
+put('d.awk', 'BEGIN {\n  a = 6\n  print a\n}\n' + '#\n' * 60 + 'END {\n  print a\n}\n')
+vim(file='d.awk', ex='only')
+r = demo({'say': 'ここを', 'find': 'a = 6'}, {'old': 'a = 7', 'new': 'a = 8'})
+check('demo: tried before it is shown', 'nothing was shown yet. step 2: old is not in' in r.get('error', '') and did == said() == [], (r, did))
+check('  a place must be one', 'lines 3, 66' in demo({'find': 'print a'}).get('error', ''), demo({'find': 'print a'}))
+r = demo({'say': 'ここを', 'find': 'a = 6'}, {'say': 'こう\nするよ', 'old': 'a = 6', 'new': 'a = 7'}, {'run': 'echo got it; awk -f d.awk < /dev/null'},
+         {'say': 'でたよ', 'find': 'got it', 'output': True}, {'say': 'ここも', 'find': 'END {\nprint a'}, pace=5)
+check('  shown', (r.get('done'), r.get('of')) == (5, 5) and 'note' not in r and r['runs'] == [{'step': 3, 'status': 0, 'out': 'got it\n7\n7'}] and open(work + '/d.awk').read().startswith('BEGIN {\n  a = 7\n'), r)
+check('  with a voice', said() == ['say -w ここを', 'say -w こう するよ', 'say -w でたよ', 'say -w ここも'], said())
+marks = [tuple(map(int, x.split()[1:])) for x in did if x.startswith('mark ')]
+# 2 行目の 3 桁目から。わくは左右に 6 ずつ広く
+check('  and frames: there, and there again', marks[:2] == [(100 + 4 + 20 - 6, 50 + 4 + 20, 62, 20)] * 2, did)
+check('  gone before it is typed over', did[2] == 'mark', did)
+check('  in the output, and in a line that was not in the window', len(marks) == 4 and marks[2][1] > marks[0][1] and marks[3][2:] == (62, 40) and r['line'] == 65, (did, r.get('line')))
+check('  and not left on the next step, that points at nothing', did[2:4] == ['mark', 'mark'], did)
+put('long', '2.6')
+r = demo({'say': 'ゆっくり', 'find': 'a = 7'})
+check('  the frame stays as long as the voice takes', len(set(did)) == 2 and did[0] == did[1] != 'mark' and did[-1] == 'mark', did)
+put('long', '0.1')
+r = demo({'say': 'しくじるよ', 'run': 'exit 3', 'fails': True}, {'run': 'exit 4'}, {'say': 'ここには来ない'})
+check('  a run that fails ends it, but one that is meant to', r.get('done') == 1 and r.get('error', '').startswith('step 2: "exit 4" failed (status 4)') and said() == ['say -w しくじるよ'], (r, said()))
+check('  and one that should have', 'did not fail' in demo({'run': 'true', 'fails': True}).get('error', ''), r)
+put('long', '30')
+r = demo({'say': 'ながい', 'find': 'a = 7'}, {'old': 'a = 7', 'new': 'a = 9'}, wait_ms=400)
+check('  longer than a call may take', r == {'running': True, 'step': 1, 'of': 2}, r)
+check('  the vim is not for others then', 'a demo is on in vim (step 1 of 2)' in vim(keys='dd').get('error', '') and 'is on' in demo({'say': 'x'}).get('error', ''), vim())
+t0 = time.time()
+r = demo(stop=True)
+check('  stopped', r.get('error') == 'step 1: stopped, as asked' and r.get('done') == 0 and time.time() - t0 < 5 and said()[-1].startswith('stop'), (r, said()))
+check('  nothing to stop, nothing to wait for', 'no demo' in demo(stop=True).get('error', '') and 'give steps' in demo().get('error', ''), r)
+put('long', '0')
+put('mute', '')
+r = demo({'say': 'こえが', 'find': 'a = 7'}, {'say': 'ない'})
+check('  no voice: the words', r.get('done') == 2 and 'no voice: aivoice: no' in r.get('note', '') and [x for x in did if x.startswith('say')] == ['say こえが', 'say ない'], (r, did))
+os.remove(work + '/mute')
+os.remove(work + '/aiwm')
+r = demo({'say': 'がめんが', 'find': 'a = 7'}, {'old': 'a = 7', 'new': 'a = 5'})
+check('  no screen: only the voice', r.get('done') == 2 and 'no frames' in r.get('note', '') and said() == ['say -w がめんが'], r)
+
 vim(ex='qa!')
 for q in (one, two):
     try:
