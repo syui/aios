@@ -3270,7 +3270,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     // PID の namespace の中なら、その持ち主のユーザーの namespace の CAP_SYS_BOOT で、そこの 1 番だけを終わらせる
     let ns = proc::current().pid_ns.clone();
     let c = &proc::current().cred;
-    if !ns.as_ref().map_or_else(|| c.capable(cred::CAP_SYS_BOOT), |v| crate::ns::ns_capable(c, v.owner, cred::CAP_SYS_BOOT)) {
+    if !ns.as_ref().map_or_else(|| c.capable(cred::CAP_SYS_BOOT), |v| crate::ns::ns_capable(c, v.own.id(), cred::CAP_SYS_BOOT)) {
         return Err(-(cred::EPERM));
     }
     const MAGIC1: u32 = 0xfee1_dead;

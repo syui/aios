@@ -42,7 +42,7 @@ pub const NR_OPEN: u64 = 1024 * 1024;
 
 /// Linux の max_threads (set_max_threads): メモリのページ / (8 * THREAD_SIZE / PAGE_SIZE)、20 から FUTEX_TID_MASK まで。
 /// THREAD_SIZE は arm64 の 16 KiB
-fn max_threads() -> u64 {
+pub fn max_threads() -> u64 {
     let pg = crate::memlayout::PGSIZE as u64;
     (crate::memlayout::ram_size() as u64 / pg / (8 * 16384 / pg)).clamp(20, 0x3fff_ffff)
 }

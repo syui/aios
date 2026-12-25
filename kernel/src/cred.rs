@@ -36,6 +36,7 @@ pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_SETPCAP: u32 = 8;
 pub const CAP_SYS_BOOT: u32 = 22;
 pub const CAP_SYS_RESOURCE: u32 = 24;
+pub const CAP_SETFCAP: u32 = 31;
 pub const CAP_SYS_NICE: u32 = 23;
 pub const CAP_SYS_TTY_CONFIG: u32 = 26;
 pub const CAP_IPC_LOCK: u32 = 14;

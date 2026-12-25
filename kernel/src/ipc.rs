@@ -23,7 +23,7 @@ pub struct Perm {
 /// uid と gid が、いまの IPC の namespace の持ち主のユーザーの namespace に写っているか。写っていなければ EOVERFLOW (Linux 7.5 の
 /// kuid_has_mapping: 前は、中からは 65534 に見えるものができた)
 fn mapped(uid: u32, gid: u32) -> Result<(), i64> {
-    if ns::user_maps(ns::ipc_owner(), uid, gid) { Ok(()) } else { Err(-EOVERFLOW) }
+    if ns::ipc_maps(uid, gid) { Ok(()) } else { Err(-EOVERFLOW) }
 }
 
 impl Perm {
@@ -61,7 +61,7 @@ impl Perm {
 
     /// いまの IPC の namespace に cap の力を持つか (ns_capable(ns->user_ns, cap))
     pub fn capable(cap: u32) -> bool {
-        ns::ns_capable(cred::current(), ns::ipc_owner(), cap)
+        ns::ipc_may(cap)
     }
 
     /// IPC_SET と IPC_RMID を許すか (Linux の ipcctl_obtain_check: 持ち主か作った人か CAP_SYS_ADMIN)

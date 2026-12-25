@@ -85,7 +85,7 @@ static int nested_ns(void) {
   char d[64]; snprintf(d, sizeof d, "/tmp/userns-m-%d", getpid()); mkdir(d, 0755);
   if (mount("tmpfs", d, "tmpfs", 0, 0)) return 7;
   umount(d); rmdir(d);
-  if (unshare(CLONE_NEWUSER) == 0 || errno != EINVAL) return 8;      /* 入れ子はない */
+  if (unshare(CLONE_NEWUSER) || getuid() != 65534) return 8;         /* 入れ子 (くわしくは nestns.c) */
   return 0;
 }
 /* setuid のプログラムは中では効かない */

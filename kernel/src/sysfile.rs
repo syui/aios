@@ -857,7 +857,7 @@ fn positional(fd: u64, off: i64, write: bool) -> Result<FileRef, i64> {
         if off < 0 {
             return Err(crate::why::inval());
         }
-        if !b.kind.seekable() {
+        if !b.kind.seekable() || write && matches!(&b.kind, Kind::Inode(i, _) if i.no_pwrite()) {
             return Err(-file::ESPIPE);
         }
         if !(if write { b.writable() } else { b.readable() }) {
@@ -4407,13 +4407,11 @@ pub fn fchroot(fd: i64, flags: u64) -> R {
     Ok(0)
 }
 
-/// マウントしてよいか: (外の) root か、自分のマウントの namespace の中で、no_new_privs か、そのマウントの
-/// namespace を作ったユーザーの namespace の中 (外には見えないし、setuid のプログラムをだませない)。
+/// マウントしてよいか (Linux の may_mount: いるマウントの namespace の持ち主のユーザーの namespace に CAP_SYS_ADMIN。Own::may)。
 /// 砂場 (landlock) の中からはだめ (Linux と同じ)
 pub fn may_mount() -> Result<(), i64> {
     let c = cred::current();
-    let own = c.ns.mnt.as_ref().is_some_and(|m| c.no_new_privs || (c.ns.user.is_some() && m.owner == c.ns.user_id() && c.has_cap_own(cred::CAP_SYS_ADMIN)));
-    if c.sandbox.is_some() || !((c.ns.user.is_none() && c.capable(cred::CAP_SYS_ADMIN)) || own) {
+    if c.sandbox.is_some() || !c.ns.mnt.as_ref().map_or_else(|| c.capable(cred::CAP_SYS_ADMIN), |m| m.own.may(c, cred::CAP_SYS_ADMIN)) {
         return Err(-cred::EPERM);
     }
     Ok(())
@@ -5209,7 +5207,6 @@ const XATTR_SIZE_MAX: usize = 65536;
 const XATTR_LIST_MAX: usize = 65536;
 const E2BIG: i64 = 7;
 const XA_ENODATA: i64 = 61;
-const CAP_SETFCAP: u32 = 31;
 
 /// 名前を写す (Linux の import_xattr_name: 0 バイトと 256 バイト以上は ERANGE、読めなければ EFAULT)
 fn xattr_name(p: usize) -> Result<String, i64> {
@@ -5266,7 +5263,7 @@ fn xattr_security(name: &str, ino: &Xt) -> Result<(), i64> {
         return Ok(());
     }
     let c = cred::current();
-    let ok = if name == crate::cred::FCAPS { c.capable_wrt(&ino.meta(), CAP_SETFCAP) } else { c.capable(cred::CAP_SYS_ADMIN) };
+    let ok = if name == crate::cred::FCAPS { c.capable_wrt(&ino.meta(), cred::CAP_SETFCAP) } else { c.capable(cred::CAP_SYS_ADMIN) };
     if !ok {
         return Err(-cred::EPERM);
     }
@@ -5490,7 +5487,7 @@ pub fn setxattr(fd: Option<u64>, dirfd: i64, pathp: usize, at_flags: u64, namep:
             return Err(crate::why::inval());
         }
         let c = cred::current();
-        if !c.capable_wrt(&ino.meta(), CAP_SETFCAP) {
+        if !c.capable_wrt(&ino.meta(), cred::CAP_SETFCAP) {
             return Err(-cred::EPERM);
         }
         v = crate::cred::fcaps_convert(c, &v)?;

@@ -606,6 +606,10 @@ pub trait Inode {
     fn poll_wakes(&self) -> Option<(usize, u64)> {
         None
     }
+    /// pwrite できない (Linux の seq_open は FMODE_PWRITE を消す: ESPIPE)
+    fn no_pwrite(&self) -> bool {
+        false
+    }
     /// open で開いた口ごとの inode を作る (Linux の f_op->open: FUSE の OPEN と fh)。None はそのまま
     fn open_file(&self, _flags: u32) -> Option<Result<InodeRef, i64>> {
         None
@@ -1082,11 +1086,11 @@ pub fn may_open_dev(path: &str, ino: &InodeRef) -> bool {
 
 /// path (たどったあと) のプログラム ino の setuid / setgid のビットとファイルの capability を見てよいか (Linux の
 /// mnt_may_suid): nosuid のマウントのものと、特権のない人が作ったファイルシステムのもの (作った人のユーザーの namespace の
-/// 中でなら、よい) はだめ
+/// 中と、その内でなら、よい) はだめ
 pub fn may_suid(path: &str, ino: &InodeRef) -> bool {
     mount_flags(path) & ATTR_NOSUID == 0
         && match FS_OWNER.get().get(&ino.id().0) {
-            Some(&(user, _, true)) => user != crate::ns::INIT_USER && crate::cred::current().ns.user_id() == user,
+            Some(&(user, _, true)) => user != crate::ns::INIT_USER && crate::ns::in_userns(crate::cred::current(), user),
             _ => true,
         }
 }
@@ -1097,7 +1101,7 @@ pub fn may_suid(path: &str, ino: &InodeRef) -> bool {
 pub fn may_change_sb(fs: usize) -> bool {
     let c = crate::cred::current();
     let (user, mnt, _) = FS_OWNER.get().get(&fs).copied().unwrap_or((crate::ns::INIT_USER, crate::ns::INIT_MNT, false));
-    (c.no_new_privs && mnt != crate::ns::INIT_MNT && mnt == c.ns.mnt_id()) || crate::ns::ns_capable(c, user, crate::cred::CAP_SYS_ADMIN)
+    c.ns.mnt.as_ref().is_some_and(|m| m.id == mnt && m.own.lent(c)) || crate::ns::ns_capable(c, user, crate::cred::CAP_SYS_ADMIN)
 }
 
 /// ファイルシステムが読むだけか (Linux の sb_rdonly)
@@ -1107,8 +1111,8 @@ pub fn sb_ro(fs: usize) -> bool {
 
 pub struct MountNs {
     pub id: u64,
-    /// 作ったときのユーザーの namespace (その中の root がマウントしてよい)
-    pub owner: u64,
+    /// 持ち主 (その中の root がマウントしてよい)
+    pub own: crate::ns::Own,
     /// ルート (/) のマウントの番号
     root_id: core::cell::Cell<u32>,
     /// pivot_root でルートにしたマウント (根、もと、種類。at と target は使わない)。None ははじめからのルート (ROOT)
@@ -1147,7 +1151,7 @@ fn init_mnt() -> Rc<MountNs> {
         .get_or_insert_with(|| {
             Rc::new(MountNs {
                 id: crate::ns::INIT_MNT,
-                owner: crate::ns::INIT_USER,
+                own: crate::ns::Own::INIT,
                 root_id: core::cell::Cell::new(new_mnt_id()),
                 top: crate::cell::RefCell::new(None),
                 list: crate::cell::RefCell::new(Vec::new()),
@@ -1229,9 +1233,9 @@ pub fn sb_readonly(fs: usize) -> bool {
 /// nosuid、noexec、読むだけ、atime は、中では外せない (Linux の copy_mnt_ns の lock_mnt_tree)。empty なら根のマウントだけ
 /// (UNSHARE_EMPTY_MNTNS)。その根は、いつも nullfs: Linux の起動のときの namespace の根は nullfs で、見えているルートはその上に
 /// かぶさったもの
-pub fn new_mnt_ns(id: u64, owner: u64, empty: bool) -> Rc<MountNs> {
+pub fn new_mnt_ns(id: u64, own: crate::ns::Own, empty: bool) -> Rc<MountNs> {
     let from = current_mnt();
-    let lock = owner != from.owner || !global_admin();
+    let lock = own.id() != from.own.id() || !global_admin();
     // 根のマウントから番号をつける (Linux の copy_tree: 根がいちばん小さい。listmount は番号の順)
     let root_id = new_mnt_id();
     let mut list = from.list.borrow().clone();
@@ -1259,7 +1263,7 @@ pub fn new_mnt_ns(id: u64, owner: u64, empty: bool) -> Rc<MountNs> {
     });
     let view = alloc::boxed::Box::new(View::new());
     view.refresh(&list);
-    let n = Rc::new(MountNs { id, owner, root_id: core::cell::Cell::new(root_id), top: crate::cell::RefCell::new(top), list: crate::cell::RefCell::new(list), view: Some(view) });
+    let n = Rc::new(MountNs { id, own, root_id: core::cell::Cell::new(root_id), top: crate::cell::RefCell::new(top), list: crate::cell::RefCell::new(list), view: Some(view) });
     let all = ALL_MNT.get();
     all.retain(|w| w.strong_count() > 0);
     all.push(Rc::downgrade(&n));

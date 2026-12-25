@@ -18,6 +18,7 @@
 //   /proc/net/pnp       DHCP でもらった DNS (Linux の ip=dhcp と同じ形。/etc/resolv.conf はここへのリンク)
 //   /proc/driver/...    ドライバの置くもの (NVIDIA: nvidia.rs)
 //   /proc/sys/...       カーネルの値 (sysctl.rs の表。root は書ける)
+use crate::ns::IdFile;
 use crate::proc::{self, Proc, State};
 use crate::vfs::*;
 use alloc::format;
@@ -139,7 +140,7 @@ enum Node {
     /// /proc/PID/mountinfo (番号と親、major:minor、根: vfs::mountinfo_text_of)
     MountInfo(u32),
     /// /proc/PID/uid_map、gid_map、setgroups (ユーザーの namespace の地図。0 uid、1 gid、2 setgroups)
-    IdMap(u32, u8),
+    IdMap(u32, IdFile),
     /// /proc/PID/task (スレッドの一覧)、task/TID、その中のスレッドごとのもの (TASK_FILES の番号: stat status comm
     /// syscall sched personality io schedstat wchan)。番号は本当のもの。ほかの名前はプロセスのもの (Linux の tid_base_stuff と同じ並び)
     TaskDir(u32),
@@ -229,10 +230,12 @@ pub struct ProcInode {
     mm: Option<u64>,
     /// 開いたときの auxv (Linux の auxv_read は、つかんだ mm の saved_auxv を、その mm が終わっていても見せる)
     auxv: Vec<u64>,
+    /// 開いた uid_map など
+    map: Option<Rc<crate::ns::MapFile>>,
 }
 
 pub fn new_root() -> InodeRef {
-    Rc::new(ProcInode { fs: new_fs_id(), node: Node::Root, mm: None, auxv: Vec::new() })
+    Rc::new(ProcInode { fs: new_fs_id(), node: Node::Root, mm: None, auxv: Vec::new(), map: None })
 }
 
 /// /proc/PID/attr の中 (LSM の属性: AppArmor が使うもの)
@@ -360,7 +363,7 @@ impl ProcInode {
     }
 
     fn child(&self, node: Node) -> InodeRef {
-        Rc::new(ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new() })
+        Rc::new(ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new(), map: None })
     }
 
     fn ino(&self) -> u64 {
@@ -839,10 +842,8 @@ impl ProcInode {
                     }
                 }
             }
-            Node::IdMap(pid, 2) => crate::ns::setgroups_text(&leader_any(pid)?.cred.ns.user).into(),
-            Node::IdMap(pid, 3) => crate::ns::projid_text(&leader_any(pid)?.cred.ns.user),
             Node::Attr(pid, _, k) => crate::apparmor::attr_read(&leader_any(pid)?.cred, ATTRS[k as usize])?,
-            Node::IdMap(pid, k) => crate::ns::map_text(&leader_any(pid)?.cred.ns.user, k == 1),
+            Node::IdMap(_, f) => self.map.as_ref().ok_or(-EPERM)?.text(f),
             _ => return Err(-EISDIR),
         })
     }
@@ -1391,9 +1392,18 @@ impl Inode for ProcInode {
         (self.fs, self.ino())
     }
 
+    /// 書けるもののうち、seq_file のもの (TaskFile の 2 は comm、4 は sched)
+    fn no_pwrite(&self) -> bool {
+        matches!(self.node, Node::IdMap(..) | Node::Comm(_) | Node::TaskFile(_, _, 2 | 4) | Node::Sched(_) | Node::TimerSlack(_) | Node::TimensOffsets(_))
+    }
+
     /// メモリを見せるものは、開いたときのメモリにむすぶ (mm_of)。許しも、むすぶそのときのものに (permission を見てからここまでに、
     /// 相手が exec しているかもしれない)
-    fn open_file(&self, _flags: u32) -> Option<Result<InodeRef, i64>> {
+    fn open_file(&self, flags: u32) -> Option<Result<InodeRef, i64>> {
+        if let Node::IdMap(pid, f) = self.node {
+            let map = leader_any(pid).and_then(|p| crate::ns::MapFile::open(&p.cred, f, flags & 3 != 0));
+            return Some(map.map(|m| Rc::new(ProcInode { fs: self.fs, node: self.node, mm: None, auxv: Vec::new(), map: Some(m) }) as InodeRef));
+        }
         let (pid, may) = match self.node {
             Node::Maps(pid) | Node::Smaps(pid) | Node::SmapsRollup(pid) | Node::Environ(pid) | Node::Auxv(pid) | Node::Pagemap(pid) => (pid, mm_access(pid)),
             Node::Mem(pid) => (pid, ptrace_may(pid, false).map_err(|_| -EACCES)),
@@ -1402,7 +1412,7 @@ impl Inode for ProcInode {
         Some(may.and_then(|_| leader(pid)).map(|p| {
             let mm = p.mm_get();
             let auxv = mm.as_ref().filter(|_| matches!(self.node, Node::Auxv(_))).map_or(Vec::new(), |m| m.get().auxv.clone());
-            Rc::new(ProcInode { fs: self.fs, node: self.node, mm: Some(mm.map_or(0, |m| m.get().id)), auxv }) as InodeRef
+            Rc::new(ProcInode { fs: self.fs, node: self.node, mm: Some(mm.map_or(0, |m| m.get().id)), auxv, map: None }) as InodeRef
         }))
     }
 
@@ -1434,6 +1444,10 @@ impl Inode for ProcInode {
             // sethostname できる人は書ける)
             Node::Sys(i) if crate::sysctl::TABLE[i as usize].uts_scoped() && crate::ns::uts_admin() => {
                 Some(if want & !((m.mode >> 6) & 7) == 0 { Ok(()) } else { c.check(m, want) })
+            }
+            // ユーザーの namespace ごとのもの (user/*): CAP_SYS_RESOURCE を持てば持ち主のビット、ほかはその他のビットで
+            Node::Sys(i) if crate::sysctl::TABLE[i as usize].user_scoped() => {
+                Some(if want & 1 == 0 && (want & 2 == 0 || crate::sysctl::TABLE[i as usize].may_write()) { Ok(()) } else { Err(-EACCES) })
             }
             // 書くだけのもの (drop_caches の 0200): root も mode のとおり (Linux の sysctl_perm の test_perm は、root なら
             // 持ち主のビット、root のグループならグループのビットを見るだけで、CAP_DAC_OVERRIDE で通さない)
@@ -1787,11 +1801,6 @@ impl Inode for ProcInode {
             }
             return Err(-EACCES);
         }
-        // /proc/PID/projid_map (ケーパビリティは要らない: ns::write_projid)
-        if let Node::IdMap(pid, 3) = self.node {
-            crate::ns::write_projid(&leader(pid)?.cred.ns.user, b)?;
-            return Ok(b.len());
-        }
         // /proc/PID/timerslack_ns (proc_pid_set_timer_slack_ns): 10 進。自分でなければ CAP_SYS_NICE。0 は fork したときの値
         if let Node::TimerSlack(pid) = self.node {
             let s = core::str::from_utf8(b).map_err(|_| crate::why::inval())?;
@@ -1828,12 +1837,8 @@ impl Inode for ProcInode {
             return crate::apparmor::attr_write(ATTRS[k as usize], b);
         }
         // /proc/PID/uid_map など: ユーザーの namespace の地図 (書けるかは ns.rs が決める)
-        if let Node::IdMap(pid, k) = self.node {
-            let u = leader(pid)?.cred.ns.user.clone();
-            match k {
-                2 => crate::ns::write_setgroups(&u, b)?,
-                _ => crate::ns::write_map(&u, k == 1, b)?,
-            }
+        if let Node::IdMap(_, f) = self.node {
+            self.map.as_ref().ok_or(-EPERM)?.write(f, off, b)?;
             return Ok(b.len());
         }
         // /proc/sys/...: root が値を書く
@@ -2050,9 +2055,9 @@ impl Inode for ProcInode {
             (Node::Pid(p), "comm") => Node::Comm(p),
             (Node::Pid(p), "mounts") => Node::PidMounts(p),
             (Node::Pid(p), "mountinfo") => Node::MountInfo(p),
-            (Node::Pid(p), "uid_map") => Node::IdMap(p, 0),
-            (Node::Pid(p), "gid_map") => Node::IdMap(p, 1),
-            (Node::Pid(p), "setgroups") => Node::IdMap(p, 2),
+            (Node::Pid(p), "uid_map") => Node::IdMap(p, IdFile::Uid),
+            (Node::Pid(p), "gid_map") => Node::IdMap(p, IdFile::Gid),
+            (Node::Pid(p), "setgroups") => Node::IdMap(p, IdFile::Setgroups),
             (Node::Pid(p), "cwd") => Node::Cwd(p),
             (Node::Pid(p), "root") => Node::RootLink(p),
             (Node::Pid(p), "exe") => Node::Exe(p),
@@ -2082,7 +2087,7 @@ impl Inode for ProcInode {
             (Node::Pid(p), "coredump_filter") => Node::CoredumpFilter(p),
             (Node::Pid(p), "timers") => Node::Timers(p),
             (Node::Pid(p), "clear_refs") => Node::ClearRefs(p),
-            (Node::Pid(p), "projid_map") => Node::IdMap(p, 3),
+            (Node::Pid(p), "projid_map") => Node::IdMap(p, IdFile::Projid),
             (Node::Pid(p), "mem") => Node::Mem(p),
             (Node::Pid(p), "pagemap") => Node::Pagemap(p),
             (Node::Pid(p), "map_files") => Node::MapFilesDir(p),
@@ -2111,7 +2116,7 @@ impl Inode for ProcInode {
             }
             (Node::Task(p, t), n) if TASK_FILES.contains(&n) => Node::TaskFile(p, t, TASK_FILES.iter().position(|x| *x == n).unwrap() as u8),
             // ほかはプロセスのもの (スレッドの中にないもの: task、map_files、mountstats、timens_offsets、timerslack_ns)
-            (Node::Task(p, _), n) if TASK_SHARED.contains(&n) => return ProcInode { fs: self.fs, node: Node::Pid(p), mm: None, auxv: Vec::new() }.lookup(n),
+            (Node::Task(p, _), n) if TASK_SHARED.contains(&n) => return ProcInode { fs: self.fs, node: Node::Pid(p), mm: None, auxv: Vec::new(), map: None }.lookup(n),
             (Node::NsDir(p), n) => Node::NsLink(p, NS_KINDS.iter().position(|k| *k == n).ok_or(-ENOENT)? as u8),
             (Node::FdDir(p), _) => {
                 let n = num.ok_or(-ENOENT)? as usize;
@@ -2131,7 +2136,7 @@ impl Inode for ProcInode {
     fn readdir(&self) -> Result<Vec<DirEntry>, i64> {
         let mut v = Vec::new();
         let mut add = |name: String, node: Node| {
-            let c = ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new() };
+            let c = ProcInode { fs: self.fs, node, mm: None, auxv: Vec::new(), map: None };
             v.push(DirEntry { name, ino: c.ino(), mode: c.meta().mode });
         };
         match self.node {
@@ -2250,9 +2255,9 @@ impl Inode for ProcInode {
                 add("mounts".into(), Node::PidMounts(p));
                 add("mountinfo".into(), Node::MountInfo(p));
                 add("task".into(), Node::TaskDir(p));
-                add("uid_map".into(), Node::IdMap(p, 0));
-                add("gid_map".into(), Node::IdMap(p, 1));
-                add("setgroups".into(), Node::IdMap(p, 2));
+                add("uid_map".into(), Node::IdMap(p, IdFile::Uid));
+                add("gid_map".into(), Node::IdMap(p, IdFile::Gid));
+                add("setgroups".into(), Node::IdMap(p, IdFile::Setgroups));
                 add("cwd".into(), Node::Cwd(p));
                 add("root".into(), Node::RootLink(p));
                 add("exe".into(), Node::Exe(p));
@@ -2278,7 +2283,7 @@ impl Inode for ProcInode {
                 add("mountstats".into(), Node::Mountstats(p));
                 add("timens_offsets".into(), Node::TimensOffsets(p));
                 add("clear_refs".into(), Node::ClearRefs(p));
-                add("projid_map".into(), Node::IdMap(p, 3));
+                add("projid_map".into(), Node::IdMap(p, IdFile::Projid));
                 add("net".into(), Node::NetDir);
                 add("mem".into(), Node::Mem(p));
                 add("pagemap".into(), Node::Pagemap(p));
@@ -2319,7 +2324,7 @@ impl Inode for ProcInode {
                 for (i, n) in TASK_FILES.iter().enumerate() {
                     add((*n).into(), Node::TaskFile(p, t, i as u8));
                 }
-                let pd = ProcInode { fs: self.fs, node: Node::Pid(p), mm: None, auxv: Vec::new() };
+                let pd = ProcInode { fs: self.fs, node: Node::Pid(p), mm: None, auxv: Vec::new(), map: None };
                 for n in TASK_SHARED {
                     if let Ok(i) = pd.lookup(n)
                         && let Some(c) = i.as_any().downcast_ref::<ProcInode>()

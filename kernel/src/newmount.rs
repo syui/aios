@@ -580,7 +580,7 @@ fn req_ns(r: &IdReq) -> Result<Rc<vfs::MountNs>, i64> {
 
 /// ns の持ち主のユーザーの namespace で CAP_SYS_ADMIN (Linux の ns_capable_noaudit(ns->user_ns, ...))
 fn ns_admin(ns: &vfs::MountNs) -> bool {
-    crate::ns::ns_capable(&crate::proc::current().cred, ns.owner, crate::cred::CAP_SYS_ADMIN)
+    crate::ns::ns_capable(&crate::proc::current().cred, ns.own.id(), crate::cred::CAP_SYS_ADMIN)
 }
 
 /// path が t の下か (先頭 / なし。t が "" ならいつも)

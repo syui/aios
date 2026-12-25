@@ -69,6 +69,11 @@ impl Entry {
         UTS_ADMIN.contains(&self.path)
     }
 
+    /// ユーザーの namespace ごとの値 (user/*): 書けるのは、そこに CAP_SYS_RESOURCE を持つ人だけ (Linux の set_permissions)
+    pub fn user_scoped(&self) -> bool {
+        self.path.starts_with("user/")
+    }
+
     pub fn any_write(&self) -> bool {
         ANY_WRITE.contains(&self.path)
     }
@@ -79,6 +84,9 @@ impl Entry {
 
     /// いまのプロセスがこれを書いてよいか (root か、UTS_ADMIN のものを自分の UTS で)
     pub fn may_write(&self) -> bool {
+        if self.user_scoped() {
+            return crate::cred::current().ns_cap(crate::cred::CAP_SYS_RESOURCE);
+        }
         self.writable() && (crate::cred::current().euid == 0 || self.any_write() || self.uts_scoped() && crate::ns::uts_admin())
     }
 
@@ -218,7 +226,21 @@ fn drop_caches(s: &str) -> Result<(), i64> {
     Ok(())
 }
 
+/// user/max_*_namespaces (ns::KINDS の順): いまのユーザーの namespace の中で作れる数 (Linux の kernel/ucount.c)
+macro_rules! max_ns {
+    ($name:literal, $kind:literal) => {
+        Entry { path: concat!("user/max_", $name, "_namespaces"), get: || format!("{}", crate::ns::max($kind)), set: Some(|s| Ok(crate::ns::set_max($kind, num(s, 0, i32::MAX as usize)? as u32))) }
+    };
+}
+
 pub static TABLE: &[Entry] = &[
+    max_ns!("cgroup", 6),
+    max_ns!("ipc", 3),
+    max_ns!("mnt", 5),
+    max_ns!("net", 4),
+    max_ns!("pid", 1),
+    max_ns!("user", 0),
+    max_ns!("uts", 2),
     Entry { path: "kernel/hostname", get: crate::syscall::hostname, set: Some(|s| crate::syscall::set_hostname(s.as_bytes())) },
     Entry { path: "kernel/domainname", get: crate::syscall::domainname, set: Some(|s| crate::syscall::set_domainname(s.as_bytes())) },
     Entry { path: "kernel/ostype", get: || crate::ns::sysname().to_string(), set: None },
