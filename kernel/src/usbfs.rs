@@ -18,8 +18,7 @@
 // まだ (EOPNOTSUPP): isochronous の転送、終わりのシグナル (signr と DISCSIGNAL)、alternate 0 のほかの SETINTERFACE、
 // ほかの設定への SETCONFIGURATION、RESET、ドライバを外す IOCTL (DISCONNECT) と DISCONNECT_CLAIM、CLAIM_PORT、stream、
 // suspend のもの、mmap (ENODEV)。装置を外すと (usb.rs の hotplug: remove) ノードを消し、開いている fd は ENODEV (読む、ioctl)、
-// poll は POLLHUP と POLLERR (Linux の usbdev_remove)。256 からの minor (3 つ目のバスから) は /dev のノード (tmpfs の
-// major << 8 | minor) に入らない
+// poll は POLLHUP と POLLERR (Linux の usbdev_remove)。3 つ目のバスからは minor が 256 をこえる (vfs::encode_dev)
 use crate::cell::Bkl;
 use crate::file::{FileOps, Kind};
 use crate::usb::{Bus, Urb, UsbDev, buses};

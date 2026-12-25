@@ -1,6 +1,8 @@
 // FUSE の書き戻しのキャッシュ (FUSE_WRITEBACK_CACHE): WRITE の答えを待っているあいだに同じページへ write したものが、なくならないか。
 // 自分でサーバーになってマウントする (root で)。はじめの fsync の WRITE を受けたら、答える前に、べつの子に同じページへ書かせる。
-// もう 1 度 fsync したら、サーバーにはあとから書いたものがあり、読んでもそれが見える (Linux と同じ)
+// もう 1 度 fsync したら、サーバーにはあとから書いたものがあり、読んでもそれが見える (Linux と同じ)。
+// それから、書き戻しのキャッシュのあるなしで、いくつもの人の O_APPEND と、分けた口の write が重ならないか。短い READ の答えは
+// ファイルの終わり (書き戻しのキャッシュがなければ)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -19,8 +21,9 @@
 static int bad, dev;
 #define CHECK(x, ...) do { if (!(x)) { bad++; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf(" (errno %d)\n", errno); fflush(stdout); } } while (0)
 
-static char store[3 * 4096];
-static size_t size = sizeof store;
+static char store[1 << 20];
+static size_t size = 3 * 4096, shown;
+static int wb = 1;
 static int hits, go[2], done[2];
 
 static void answer(unsigned long u, int e, const void *p, size_t n) {
@@ -30,7 +33,7 @@ static void answer(unsigned long u, int e, const void *p, size_t n) {
 }
 
 static void attr(struct fuse_attr *a, unsigned long id) {
-  *a = (struct fuse_attr){ .ino = id, .mode = id == 1 ? S_IFDIR | 0755 : S_IFREG | 0644, .nlink = 1, .blksize = 4096, .size = id == 1 ? 0 : size };
+  *a = (struct fuse_attr){ .ino = id, .mode = id == 1 ? S_IFDIR | 0755 : S_IFREG | 0644, .nlink = 1, .blksize = 4096, .size = id == 1 ? 0 : shown ? shown : size };
 }
 
 static void *serve(void *x) {
@@ -51,7 +54,7 @@ static void *serve(void *x) {
     memset(&o, 0, sizeof o);
     switch (h->opcode) {
     case FUSE_INIT:
-      o.init = (struct fuse_init_out){ .major = 7, .minor = 31, .max_readahead = 65536, .flags = FUSE_WRITEBACK_CACHE | FUSE_BIG_WRITES, .max_background = 12, .congestion_threshold = 9, .max_write = 65536, .time_gran = 1 };
+      o.init = (struct fuse_init_out){ .major = 7, .minor = 31, .max_readahead = 65536, .flags = (wb ? FUSE_WRITEBACK_CACHE : 0) | FUSE_BIG_WRITES, .max_background = 12, .congestion_threshold = 9, .max_write = 65536, .time_gran = 1 };
       answer(h->unique, 0, &o.init, sizeof o.init);
       break;
     case FUSE_LOOKUP:
@@ -66,6 +69,7 @@ static void *serve(void *x) {
       break;
     case FUSE_GETATTR:
     case FUSE_SETATTR:
+      if (h->opcode == FUSE_SETATTR && ((struct fuse_setattr_in *)in)->valid & FATTR_SIZE) size = ((struct fuse_setattr_in *)in)->size;
       o.attr.attr_valid = 1000;
       attr(&o.attr.attr, h->nodeid);
       answer(h->unique, 0, &o.attr, sizeof o.attr);
@@ -87,7 +91,7 @@ static void *serve(void *x) {
         answer(h->unique, EFBIG, 0, 0);
         break;
       }
-      if (!hits++) {
+      if (wb && !hits++) {
         // 書く子に知らせて、書き終わるのを待つ (その write が WRITE を待つつくりなら、待たずに進む)
         char c = 0;
         struct timeval t = { 2, 0 };
@@ -96,7 +100,9 @@ static void *serve(void *x) {
         FD_SET(done[0], &s);
         if (write(go[1], "x", 1) != 1 || select(done[0] + 1, &s, 0, 0, &t) != 1 || read(done[0], &c, 1) != 1) printf("the writer waits for the server\n");
       }
+      if (!wb) usleep(200);
       memcpy(store + w->offset, w + 1, w->size);
+      if (w->offset + w->size > size) size = w->offset + w->size;
       o.write.size = w->size;
       answer(h->unique, 0, &o.write, sizeof o.write);
       break;
@@ -119,15 +125,56 @@ static void *serve(void *x) {
   }
 }
 
-int main(void) {
-  char at[] = "/tmp/fusewb.XXXXXX", opt[100], p[64], b[4097] = { 0 }, c;
-  if (unshare(CLONE_NEWNS) || mount("none", "/", 0, MS_REC | MS_PRIVATE, 0)) return perror("unshare"), 2;
+static char at[] = "/tmp/fusewb.XXXXXX", p[64];
+static pthread_t t;
+
+static int up(void) {
+  char opt[100];
   dev = open("/dev/fuse", O_RDWR | O_CLOEXEC);
-  CHECK(dev >= 0 && mkdtemp(at) && !pipe(go) && !pipe(done), "set up");
   sprintf(opt, "fd=%d,rootmode=40000,user_id=0,group_id=0", dev);
-  if (mount("fusewb", at, "fuse", 0, opt)) return perror("mount"), 2;
-  pthread_t t;
+  if (dev < 0 || mount("fusewb", at, "fuse", 0, opt)) return perror("mount"), 1;
   pthread_create(&t, 0, serve, 0);
+  return 0;
+}
+
+static void down(void) {
+  CHECK(!umount(at), "umount");
+  pthread_join(t, 0);
+  close(dev);
+}
+
+// 4 人が 10 バイトずつ 50 回。append でなければ、分けた口で
+static void many(int append) {
+  int fd = open(p, O_RDWR | O_TRUNC | (append ? O_APPEND : 0));
+  CHECK(fd >= 0, "open");
+  for (int k = 0; k < 4; k++)
+    if (!fork()) {
+      int f = append ? open(p, O_WRONLY | O_APPEND) : fd;
+      char b[11];
+      for (int i = 0; i < 50; i++) {
+        sprintf(b, "%c%08d\n", 'a' + k, i);
+        if (write(f, b, 10) != 10) _exit(1);
+      }
+      close(f);
+      _exit(0);
+    }
+  int st, sum = 0, seen[4] = { 0 };
+  while (wait(&st) > 0) sum += st;
+  CHECK(!sum && !fsync(fd), "the writers");
+  CHECK(size == 2000, "%zu bytes (writeback %d, append %d)", size, wb, append);
+  for (int i = 0; i < 200; i++) {
+    int k = store[i * 10] - 'a';
+    if (k >= 0 && k < 4) seen[k] += atoi(store + i * 10 + 1) == seen[k];
+  }
+  CHECK(seen[0] == 50 && seen[1] == 50 && seen[2] == 50 && seen[3] == 50, "%d %d %d %d of 50 (writeback %d, append %d)", seen[0], seen[1], seen[2], seen[3], wb, append);
+  close(fd);
+}
+
+int main(void) {
+  char b[4097] = { 0 }, c;
+  if (unshare(CLONE_NEWNS) || mount("none", "/", 0, MS_REC | MS_PRIVATE, 0)) return perror("unshare"), 2;
+  CHECK(mkdtemp(at) && !pipe(go) && !pipe(done), "set up");
+  if (up()) return 2;
   sprintf(p, "%s/f", at);
   memset(store, '.', sizeof store);
   int fd = open(p, O_RDWR);
@@ -147,8 +194,24 @@ int main(void) {
   CHECK(!memcmp(store + 4096, "1111111111second1111", 20), "the server has %.20s", store + 4096);
   CHECK(hits >= 2, "%d WRITEs", hits);
   close(fd);
-  CHECK(!umount(at), "umount");
-  pthread_join(t, 0);
+  many(1);
+  many(0);
+  down();
+  wb = 0;
+  size = 100;
+  if (up()) return 2;
+  many(1);
+  many(0);
+  down();
+  // 大きさは 5000 と言うのに、中身は 100
+  size = 100;
+  shown = 5000;
+  if (up()) return 2;
+  fd = open(p, O_RDONLY);
+  CHECK(read(fd, b, 4096) == 100, "a short READ is the end");
+  CHECK(read(fd, b, 4096) == 0, "after the end");
+  close(fd);
+  down();
   rmdir(at);
   printf("%s\n", bad ? "FAIL" : "ok");
   return bad != 0;

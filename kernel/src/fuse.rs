@@ -946,6 +946,11 @@ fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[
                 conn.finish(&r, Ok(Vec::new()));
                 return Ok(len);
             }
+            // 写しているあいだ (ページを読みこんで眠るかもしれない) に切れていたら、だれも終わらせてくれない
+            if !conn.st.borrow().connected {
+                conn.finish(&r, Err(-ECONNABORTED));
+                return Err(-ENODEV);
+            }
             conn.st.borrow_mut().processing.insert(r.unique.get(), r.clone());
             if r.interrupted.get() {
                 conn.queue_interrupt(&r);
@@ -1630,7 +1635,19 @@ pub struct Node {
     me: Weak<Node>,
     /// サーバーが名前を知らせた (LOOKUP、MKNOD、MKDIR、SYMLINK、LINK、CREATE、READDIRPLUS の答えの) 数。捨てるときに FORGET で返す
     nlookup: Cell<u64>,
+    /// 書いている途中 (write_lock)
+    writing: Cell<bool>,
     st: RefCell<NodeSt>,
+}
+
+/// ファイルに書いているあいだ (Linux の inode_lock)。落とすと次の人を起こす
+struct Writing<'a>(&'a Node);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.writing.set(false);
+        crate::proc::wakeup(&self.0.writing as *const _ as usize);
+    }
 }
 
 /// POSIX ACL の覚え (Linux の i_acl と i_default_acl)
@@ -1731,6 +1748,7 @@ impl Node {
             nodeid,
             me: me.clone(),
             nlookup: Cell::new(0),
+            writing: Cell::new(false),
             st: RefCell::new(NodeSt { meta, acl, ..NodeSt::default() }),
         });
         conn.st.borrow_mut().nodes.insert(nodeid, Rc::downgrade(&n));
@@ -1887,6 +1905,16 @@ impl Node {
 
     /// 使われていない名前の覚えを捨てる (drop_caches の 2: Linux の dcache の shrink)。「ない」の覚えはみな。inode の
     /// 覚えは、ほかにだれも持っていない (開いた口、cwd、マウントがない) もので、その下の覚えも捨てたもの
+    /// 同じファイルに書くのは 1 人ずつ (答えを待って眠るあいだも): O_APPEND の終わりと、ページの一部を書く前の READ が、ほかの人の
+    /// 書いたものとまざらないように
+    fn write_lock(&self) -> Result<Writing<'_>, i64> {
+        while self.writing.get() {
+            crate::proc::sleep_killable(&self.writing as *const _ as usize)?;
+        }
+        self.writing.set(true);
+        Ok(Writing(self))
+    }
+
     fn prune(&self) {
         // 下のものから (深い木でカーネルのスタックがあふれないように、親を先に並べてからうしろから)
         let mut all: Vec<Rc<Node>> = self.st.borrow().entries.values().filter_map(|e| e.0.clone()).collect();
@@ -2771,8 +2799,15 @@ impl Node {
 
     /// ページ pg から n ページを 1 つの READ で読んで、キャッシュに
     fn read_pages(&self, fh: u64, flags: u32, pg: u64, n: u64) -> Result<(), i64> {
+        let size = self.st.borrow().meta.size;
         let o = self.read_req(fh, flags, pg as usize * PAGE, n as usize * PAGE)?;
+        let wb = self.wb();
         let mut st = self.st.borrow_mut();
+        // 短い答えはファイルの終わり: 待っているあいだに大きさが変わっていなければ、そこまでに縮める (Linux の fuse_short_read)
+        let end = pg * PAGE as u64 + o.len() as u64;
+        if o.len() < n as usize * PAGE && !wb && st.meta.size == size && end < size {
+            st.meta.size = end;
+        }
         for i in 0..n as usize {
             let mut p = alloc::vec![0u8; PAGE];
             let from = (i * PAGE).min(o.len());
@@ -3621,6 +3656,15 @@ impl PollWait {
 }
 
 impl Handle {
+    /// 書く (Node::write_lock の中で)
+    fn write_locked(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        let direct = self.open_flags & FOPEN_DIRECT_IO != 0;
+        if !direct && self.node.wb() {
+            return self.node.write_cached(self.fh, self.flags, off, buf);
+        }
+        self.node.write_fh(self.fh, self.flags, off, buf, !direct)
+    }
+
     fn open(node: Rc<Node>, flags: u32) -> Result<Rc<Handle>, i64> {
         let dir = node.meta().is_dir();
         let conn = node.conn.clone();
@@ -3710,10 +3754,13 @@ impl Inode for Handle {
         self.node.cached_read(self.fh, self.flags, &self.ra, off, buf)
     }
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
-        if self.open_flags & FOPEN_DIRECT_IO == 0 && self.node.wb() {
-            return self.node.write_cached(self.fh, self.flags, off, buf);
-        }
-        self.node.write_fh(self.fh, self.flags, off, buf, self.open_flags & FOPEN_DIRECT_IO == 0)
+        let _w = self.node.write_lock()?;
+        self.write_locked(off, buf)
+    }
+    fn write_append(&self, buf: &[u8]) -> Result<(usize, usize), i64> {
+        let _w = self.node.write_lock()?;
+        let off = self.meta().size as usize;
+        self.write_locked(off, buf).map(|n| (n, off))
     }
     /// 写しで書いた (書き戻しのキャッシュ: 更新時刻をいまに。あとで SETATTR: Linux の page_mkwrite の file_update_time)
     fn page_written(&self, _foff: usize, touch: bool) -> Result<(), i64> {

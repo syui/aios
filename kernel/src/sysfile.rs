@@ -77,8 +77,14 @@ fn umask() -> u32 {
 
 type R = Result<i64, i64>;
 
+/// ユーザーの文字 (パス)。終わりの 0 もふくめて 4096 バイトをこえれば ENAMETOOLONG (Linux の getname)
 pub fn user_str(va: usize) -> Result<String, i64> {
-    let b = proc::current().pt().copy_in_str(va, 4096).ok_or(-EFAULT)?;
+    const PATH_MAX: usize = 4096;
+    let pt = proc::current().pt();
+    let b = match pt.copy_in_str(va, PATH_MAX - 1) {
+        Some(b) => b,
+        None => return Err(if pt.copy_in(&mut vec![0u8; PATH_MAX], va).is_some() { -vfs::ENAMETOOLONG } else { -EFAULT }),
+    };
     String::from_utf8(b).map_err(|_| -ENOENT)
 }
 
@@ -945,7 +951,7 @@ pub fn fsync(fd: u64, fs: bool, datasync: bool) -> R {
 /// ちがい (fsync-error-sticky): 書けなかったページはのこるので、書けるまで毎回エラーを返す (vfs::sync_error)。
 /// file が Some(datasync) なら、ファイルごとに受けるファイルシステム (FUSE: Inode::fsync_file) にも (Linux の
 /// f_op->fsync。sync_file_range と syncfs はしない)
-fn sync_file(f: &FileRef, file: Option<bool>) -> Result<(), i64> {
+pub fn sync_file(f: &FileRef, file: Option<bool>) -> Result<(), i64> {
     let ino = match &f.borrow().kind {
         Kind::Inode(i, _) => Some(i.clone()),
         _ => None,
@@ -1948,6 +1954,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> R {
     if whence > 4 {
         return Err(crate::why::inval());
     }
+    file::pos_wait(&f)?;
     let n = f.borrow_mut().lseek(off, whence as u32)?;
     Ok(n as i64)
 }
@@ -2490,7 +2497,9 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     let p = last_at(newdir, &path)?;
     new_name(&p)?;
     let Some(ino) = ino else { return Err(-vfs::EXDEV) };
-    if p.dir.id().0 != ino.id().0 {
+    // 同じファイルシステムでも、マウントがちがえば EXDEV (Linux の old_path.mnt != new_path.mnt)
+    let src = old_path(olddir, oldp, follow | (flags & AT_EMPTY_PATH))?;
+    if p.dir.id().0 != ino.id().0 || vfs::mount_of(&src).0 != vfs::mount_of(dir_of(&p.full)).0 {
         return Err(-vfs::EXDEV);
     }
     may_linkat(&ino)?;
@@ -2501,10 +2510,7 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
     vfs::check_writable(&full)?;
     // LSM (security_path_link): 作るところの MAKE_* と、ほかのディレクトリのものをつなぐなら両方に REFER (landlock)、
     // 新しい名前と、つなぐ元の組 (AppArmor の profile_path_link)
-    {
-        let src = old_path(olddir, oldp, follow | (flags & AT_EMPTY_PATH))?;
-        crate::security::path_link(&src, &full, &ino)?;
-    }
+    crate::security::path_link(&src, &full, &ino)?;
     parent_writable(&cred::current(), &parent)?;
     break_deleg(&parent)?;
     break_deleg(&ino)?;
@@ -2527,7 +2533,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     let (opath, npath) = (user_str(oldp)?, user_str(newp)?);
     let o = last_at_dead(olddir, &opath)?;
     let n = last_at_dead(newdir, &npath)?;
-    if o.dir.id().0 != n.dir.id().0 {
+    if o.dir.id().0 != n.dir.id().0 || vfs::mount_of(dir_of(&o.full)).0 != vfs::mount_of(dir_of(&n.full)).0 {
         return Err(-vfs::EXDEV);
     }
     if o.last != vfs::Last::Norm {
@@ -3225,7 +3231,7 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
             let mtime = match t.map(|t| t[1]) {
                 Some((_, UTIME_OMIT)) => None,
                 None | Some((_, UTIME_NOW)) => Some(now),
-                Some((sec, ns)) => Some(sec.max(0) as u64 * 1_000_000_000 + ns as u64),
+                Some((sec, ns)) => Some((sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(ns as u64)),
             };
             if let Some(p) = &pipe {
                 if let Some(m) = mtime {
@@ -3280,7 +3286,7 @@ pub fn utimens(dirfd: i64, pathp: usize, t: Option<[(i64, i64); 2]>, flags: u64)
         Some(t) => match t[i] {
             (_, UTIME_OMIT) => None,
             (_, UTIME_NOW) => Some(now),
-            (sec, ns) => Some(sec.max(0) as u64 * 1_000_000_000 + ns as u64),
+            (sec, ns) => Some((sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(ns as u64)),
         },
     };
     break_deleg(&ino)?;
@@ -3523,7 +3529,11 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
             Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => {
                 let mut p = p.borrow_mut();
                 if cmd == F_SETPIPE_SZ {
-                    let want = (arg as usize).clamp(4096, usize::MAX).next_power_of_two();
+                    // 下の 32 ビットだけを見て、2 GiB をこえれば EINVAL (Linux の round_pipe_size)
+                    if arg as u32 > 1 << 31 {
+                        return Err(crate::why::inval());
+                    }
+                    let want = (arg as u32 as usize).max(4096).next_power_of_two();
                     if want > file::PIPE_MAX {
                         return Err(-1); // EPERM
                     }
@@ -4497,10 +4507,7 @@ pub fn ppoll(fds: usize, nfds: usize, tmo: usize) -> R {
     let deadline = if tmo == 0 {
         None
     } else {
-        let mut ts = [0u8; 16];
-        proc::current().pt().copy_in(&mut ts, tmo).ok_or(-EFAULT)?;
-        let ns = u64::from_le_bytes(ts[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(ts[8..].try_into().unwrap());
-        Some(proc::timeout_at(ns))
+        Some(proc::timeout_at(crate::syscall::read_valid_timespec(tmo)?))
     };
     poll_until(fds, nfds, deadline)
 }
@@ -4646,10 +4653,7 @@ pub fn pselect6(nfds: usize, rd: usize, wr: usize, ex: usize, tmo: usize) -> R {
     let deadline = if tmo == 0 {
         None
     } else {
-        let mut ts = [0u8; 16];
-        proc::current().pt().copy_in(&mut ts, tmo).ok_or(-EFAULT)?;
-        let ns = u64::from_le_bytes(ts[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(ts[8..].try_into().unwrap());
-        Some(proc::timeout_at(ns))
+        Some(proc::timeout_at(crate::syscall::read_valid_timespec(tmo)?))
     };
     select_until(nfds, rd, wr, ex, deadline)
 }

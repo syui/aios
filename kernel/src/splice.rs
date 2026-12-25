@@ -339,7 +339,16 @@ fn splice_stream_to_pipe(f: &FileRef, p: &alloc::rc::Rc<file::PipeCell>, len: us
     };
     let mut tmp = uninit(len.min(free * crate::memlayout::PGSIZE))?;
     let n = file::read(f, &mut tmp)?;
-    Ok(Pipe::splice_in(p, 0, &tmp[..n]))
+    // 読むのを待つあいだに、ほかの人が箱を使ったかもしれない: 読んだものはなくせないので、あくのを待って入れる
+    let mut done = 0;
+    while done < n {
+        let k = Pipe::splice_in(p, 0, &tmp[done..n]);
+        done += k;
+        if done < n && (Pipe::wait_space(p, false).is_err() || (k == 0 && !crate::oom::relieve())) {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 fn read_off(va: usize) -> Result<i64, i64> {
@@ -811,7 +820,9 @@ fn fast_splice(me: &proc::Proc, fd_in: u64, off_in: usize, fd_out: u64, off_out:
                 }
             }
             let mut woke = false;
-            let n = crate::vm::with_cached(me.pt(), ino.id(), off, len, |parts, user| {
+            // 入ったバイト数 (ページがとれなければ、頼まれたより少ない)
+            let mut put = 0;
+            crate::vm::with_cached(me.pt(), ino.id(), off, len, |parts, user| {
                 let total: usize = parts.iter().map(|x| x.len()).sum();
                 let mut pp = p.borrow_mut();
                 // ファイルのページのかけらごとに箱ひとつ (Linux の splice と同じ)。全部入るときだけ。箱にはそのときの
@@ -820,34 +831,42 @@ fn fast_splice(me: &proc::Proc, fd_in: u64, off_in: usize, fd_out: u64, off_out:
                 if pp.readers == 0 || pp.fasync || pp.splice_room(off as u64, total) < total {
                     return false;
                 }
-                if off_in != 0 && !user.copy_out(off_in, &((off + total) as i64).to_le_bytes()) {
+                // off_in に書けるかを先に
+                if off_in != 0 && !user.copy_out(off_in, &(off as i64).to_le_bytes()) {
                     return false;
                 }
                 let mut pos = off;
-                for x in parts {
+                'all: for x in parts {
                     let mut i = 0;
                     while i < x.len() {
                         let k = (PGSIZE - pos % PGSIZE).min(x.len() - i);
                         if pp.data.push_piece(&x[i..i + k]).is_err() {
-                            // ページがとれなかった: 入れた分はそのまま (大きなロックの道でも同じく途中までになる)
-                            break;
+                            // ページがとれなかった: 入れた分だけ。1 つも入らなければふつうの道で
+                            break 'all;
                         }
                         i += k;
                         pos += k;
                     }
                 }
+                put = pos - off;
+                if put == 0 && total > 0 {
+                    return false;
+                }
+                if off_in != 0 {
+                    user.copy_out(off_in, &(pos as i64).to_le_bytes());
+                }
                 pp.generation += 1;
-                pp.wrote += total as u64;
+                pp.wrote += put as u64;
                 woke = pp.sleepers > 0 || pp.watchers > 0 || pp.epolled;
                 true
             })?;
             if off_in == 0 {
-                ofi.offset = off + n;
+                ofi.offset = off + put;
             }
             if woke {
                 wake(p);
             }
-            Some(n as i64)
+            Some(put as i64)
         }
         _ => None,
     }

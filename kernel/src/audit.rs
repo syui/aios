@@ -519,7 +519,7 @@ fn info(i: &vfs::InodeRef, path: &str, walked: bool) -> crate::auditfilter::Name
     let m = i.meta();
     let id = i.id();
     let dev = crate::vfs::decode_dev(crate::vfs::st_dev(id.0));
-    let rdev = if matches!(m.mode & 0o170000, 0o020000 | 0o060000) { ((m.rdev >> 8) as u32 & 0xfff, (m.rdev & 0xff) as u32) } else { (0, 0) };
+    let rdev = if matches!(m.mode & 0o170000, 0o020000 | 0o060000) { crate::vfs::decode_dev(m.rdev) } else { (0, 0) };
     let path = format!("/{}", path.trim_start_matches('/'));
     crate::auditfilter::NameInfo { id, ino: m.ino, dev, rdev, mode: m.mode, uid: m.uid, gid: m.gid, path, walked }
 }

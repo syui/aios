@@ -1243,6 +1243,6 @@ pub fn rdev(tty: &TtyRef, master: bool) -> u64 {
     match &tty.borrow().dev {
         Dev::Console => (5 << 8) | 1,
         Dev::Pty(_) if master => (5 << 8) | 2,
-        Dev::Pty(p) => (136 << 8) | p.index as u64,
+        Dev::Pty(p) => crate::vfs::encode_dev((136, p.index as u32)),
     }
 }

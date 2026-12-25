@@ -200,7 +200,7 @@ test/fchroot.c は root で Linux と 8 行同じ。
 
 上限 (test/fslimits.c): ファイルの大きさは s_maxbytes (Inode::max_bytes: ext4 は 4 KiB のブロックで 16 TiB - 4 KiB、vfat は
 4 GiB - 1)。そこから先への書きこみ、ftruncate、fallocate は EFBIG、またぐ書きこみは上限まで、lseek は EINVAL。ext4 の
-リンクは 65000 まで (EMLINK)。ディレクトリの数は、索引つきで 65000 をこえると 1 (数えない: RO_COMPAT の dir_nlink)。
+リンクは 65000 まで (EMLINK)。シンボリックリンクは 40 こまで (ELOOP)、パスは終わりの 0 もふくめて 4096 バイトまで (ENAMETOOLONG)。ディレクトリの数は、索引つきで 65000 をこえると 1 (数えない: RO_COMPAT の dir_nlink)。
 
 vfat (vfat.rs) の inode の番号はエントリの場所から決めるが、使っているあいだ (開いた口、cwd) は、名前を変えても、消しても
 そのまま (Slot)。開いたまま消したファイルのクラスタは、閉じるまで返さない。マウントできるのはディスクと区画だけ (loop は
@@ -389,7 +389,8 @@ fuse.rs (Linux の fs/fuse)。/dev/fuse (10, 229、0666: Linux は udev の規�
   STATX_BLOCKS)、最後の書ける口を閉じたとき (RELEASE の前)、sync(2) と syncfs (SETATTR は書き出しのスレッドから)、ときどきの
   書き出し、1 つのファイルの汚れたページが 1024 になったとき (Linux の balance_dirty_pages)。写し (MAP_SHARED) ではじめて
   書くと時刻をいまに (Linux の page_mkwrite の file_update_time)。WRITE の答えを待つあいだに同じページに書いてもよく、
-  あとでまた書き出す (汚れた印は送る前に消す。test/fusewb.c)。chmod、chown、utimes は書き出してから SETATTR (ctime は
+  あとでまた書き出す (汚れた印は送る前に消す。test/fusewb.c)。同じファイルに書くのは 1 人ずつ
+  (Node::write_lock。Linux の inode_lock)、同じ開いた口の位置を使うのも 1 人ずつ (file.rs の pos_hold。Linux の f_pos_lock)。chmod、chown、utimes は書き出してから SETATTR (ctime は
   カーネルでいまに)。切りつめは SETATTR (SIZE、LOCKOWNER と、大きさが変わるか ftruncate なら MTIME、CTIME も) で、大きさは
   サーバーの答え。新しい終わりより先の汚れたページは捨て、のこりを書き出してからキャッシュを捨てる。書き出したあとも属性を
   聞きなおさない (Linux の fuse_writepage_end)。aios のちがい: 汚れたページの上限はファイルごと (Linux はシステムの

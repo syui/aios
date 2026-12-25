@@ -2614,7 +2614,7 @@ fn sys_getrandom(buf: usize, len: usize, flags: u32) -> R {
 }
 
 /// timespec を読んで、正しいか (秒が負でなく、ns が 10 億より下: Linux の timespec64_valid。でなければ EINVAL)
-fn read_valid_timespec(va: usize) -> Result<u64, i64> {
+pub fn read_valid_timespec(va: usize) -> Result<u64, i64> {
     let mut ts = [0u8; 16];
     proc::current().pt().copy_in(&mut ts, va).ok_or(-EFAULT)?;
     let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());

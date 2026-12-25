@@ -31,12 +31,6 @@ pub fn sys(n: u64, a: &[u64; 6]) -> R {
     }
 }
 
-fn read_timespec(va: usize) -> Result<u64, i64> {
-    let mut b = [0u8; 16];
-    proc::current().pt().copy_in(&mut b, va).ok_or(-EFAULT)?;
-    Ok(u64::from_le_bytes(b[..8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[8..].try_into().unwrap()))
-}
-
 fn timespec(ns: u64) -> [u8; 16] {
     let mut b = [0u8; 16];
     b[..8].copy_from_slice(&(ns / 1_000_000_000).to_le_bytes());
@@ -49,15 +43,26 @@ fn setitimer(which: u64, new: usize, old: usize) -> R {
     if which != 0 {
         return Err(crate::why::inval()); // ITIMER_VIRTUAL/PROF はない
     }
+    // struct itimerval { timeval interval; timeval value; } (usec)。先に新しい値を (Linux の get_itimerval: 秒が負か、usec が
+    // 0〜999999 でなければ EINVAL)
+    let set = if new != 0 {
+        let mut b = [0u8; 32];
+        proc::current().pt().copy_in(&mut b, new).ok_or(-EFAULT)?;
+        let tv = |o: usize| {
+            let (s, us) = (i64::from_le_bytes(b[o..o + 8].try_into().unwrap()), i64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap()));
+            if s < 0 || !(0..1_000_000).contains(&us) {
+                return Err(crate::why::inval());
+            }
+            Ok((s as u64).saturating_mul(1_000_000_000).saturating_add(us as u64 * 1000))
+        };
+        Some((tv(0)?, tv(16)?))
+    } else {
+        None
+    };
     if old != 0 {
         getitimer(which, old)?;
     }
-    if new != 0 {
-        // struct itimerval { timeval interval; timeval value; } (usec)
-        let mut b = [0u8; 32];
-        proc::current().pt().copy_in(&mut b, new).ok_or(-EFAULT)?;
-        let tv = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()) * 1_000_000_000 + u64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap()) * 1000;
-        let (interval, value) = (tv(0), tv(16));
+    if let Some((interval, value)) = set {
         set_real(value, interval);
     }
     Ok(0)
@@ -173,11 +178,12 @@ fn timer_of(id: i32) -> Result<&'static mut PosixTimer, i64> {
 
 fn timer_settime(id: i32, flags: u64, new: usize, old: usize) -> R {
     const TIMER_ABSTIME: u64 = 1;
+    // 新しい値を先に (Linux の get_itimerspec64 と itimerspec64_valid: おかしければ EINVAL)
+    let interval = crate::syscall::read_valid_timespec(new)?;
+    let value = crate::syscall::read_valid_timespec(new + 16)?;
     if old != 0 {
         timer_gettime(id, old)?;
     }
-    let interval = read_timespec(new)?;
-    let value = read_timespec(new + 16)?;
     let t = timer_of(id)?;
     // 来ていてまだ受けとられていないシグナルは、受けとるときに捨てる (Linux の it_signal_seq)
     (t.queued, t.sig_seq) = (false, 0);

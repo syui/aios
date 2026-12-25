@@ -543,7 +543,7 @@ pub struct OpenFile {
     dirents: Option<Rc<Dirents>>,
     /// ふつうのファイルを読んでいる途中 (read_inode_file。ディスクを眠って待つことがある)。同じ開いたファイルを
     /// 読むほかの人は、終わるまで待つ (オフセットを同時に進めない)
-    reading: bool,
+    reading: bool, // 位置を使っている途中 (pos_hold)
     /// 閉じたら棚 (Shelf) にしまってよい: ext4 のふつうのファイルを、読むだけの口で、ほかの印なしに開いたもの
     /// (sysfile::open_found がつける)
     pub reuse: bool,
@@ -1464,24 +1464,15 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
 /// ふつうのファイルを、開いたファイル f のオフセットから読む。ディスクを待つあいだ眠ることがある
 /// (そのあいだ大きなロックはほかの CPU が使える)。同じ開いたファイルを読むほかの人とは順番に
 fn read_inode_file(f: &FileRef, ino: &InodeRef, path: &str, dst: &mut [u8]) -> Result<usize, i64> {
-    let chan = Rc::as_ptr(f) as *const u8 as usize;
-    while f.borrow().reading {
-        proc::sleep(chan)?;
-    }
-    let off = {
-        let mut b = f.borrow_mut();
-        b.reading = true;
-        b.offset
-    };
-    let r = read_sleepable(ino, off, dst);
-    {
-        let mut b = f.borrow_mut();
-        b.reading = false;
+    let r = {
+        let _pos = pos_hold(f)?;
+        let off = f.borrow().offset;
+        let r = read_sleepable(ino, off, dst);
         if let Ok(n) = r {
-            b.offset = off + n;
+            f.borrow_mut().offset = off + n;
         }
-    }
-    proc::wakeup(chan);
+        r
+    };
     if let Ok(n) = r
         && n > 0
         && !f.borrow().nonotify
@@ -1493,6 +1484,31 @@ fn read_inode_file(f: &FileRef, ino: &InodeRef, path: &str, dst: &mut [u8]) -> R
         vfs::file_accessed(ino, path, flags);
     }
     r
+}
+
+/// 開いたファイルの位置を使っているあいだ (Linux の f_pos_lock): 眠って読み書きするあいだに、ほかの人が同じ位置から読み書き
+/// したり、位置を動かしたりしないように。落とすと次の人を起こす
+struct PosHeld<'a>(&'a FileRef);
+
+impl Drop for PosHeld<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().reading = false;
+        proc::wakeup(Rc::as_ptr(self.0) as *const u8 as usize);
+    }
+}
+
+fn pos_hold(f: &FileRef) -> Result<PosHeld<'_>, i64> {
+    pos_wait(f)?;
+    f.borrow_mut().reading = true;
+    Ok(PosHeld(f))
+}
+
+/// ほかの人が f の位置を使っていれば、終わるまで待つ
+pub fn pos_wait(f: &FileRef) -> Result<(), i64> {
+    while f.borrow().reading {
+        proc::sleep(Rc::as_ptr(f) as *const u8 as usize)?;
+    }
+    Ok(())
 }
 
 /// ページキャッシュを通して読む。キャッシュにないところはディスクを眠って待つ (proc::io_sleepable)。
@@ -1553,8 +1569,10 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
                 _ => None,
             };
             if let Some((ino, path)) = sleepy {
+                let _pos = pos_hold(f)?;
                 return write_sleepy(f, &ino, &path, src, append);
             }
+            let _pos = if matches!(f.borrow().kind, Kind::Inode(..)) { Some(pos_hold(f)?) } else { None };
             // 書くのに要るブロックを、開いたファイルを借りる前に
             let ahead = match &*f.borrow() {
                 o => match &o.kind {
@@ -1579,10 +1597,11 @@ fn write_sleepy(f: &FileRef, ino: &InodeRef, path: &str, src: &[u8], append: Opt
         let b = f.borrow();
         (b.flags, b.offset, b.nonotify)
     };
-    let off = if append.unwrap_or(flags & O_APPEND != 0) { ino.meta().size as usize } else { off };
+    let append = append.unwrap_or(flags & O_APPEND != 0);
+    let off = if append { ino.meta().size as usize } else { off };
     let src = &src[..vfs::fsize_write(ino, off, src.len())?];
     // setuid / setgid は呼ぶ側 (sysfile::write) が入れ物を写す前に落としている (2 回たずねない)
-    let n = ino.write_at(off, src)?;
+    let (n, off) = if append { ino.write_append(src)? } else { (ino.write_at(off, src)?, off) };
     f.borrow_mut().offset = off + n;
     if !nonotify {
         crate::vfs::notify::file_event(path, ino, crate::vfs::notify::IN_MODIFY);

@@ -1327,7 +1327,8 @@ fn meta_of(ino: u32, r: &Raw, bsize: usize) -> Meta {
     let gid = u16_at(b, 24) as u32 | (u16_at(b, 122) as u32) << 16;
     let rdev = if matches!(r.mode() & S_IFMT, S_IFCHR | S_IFBLK) {
         let old = r.block(0);
-        if old != 0 { old as u64 } else { let new = r.block(1); (((new >> 8) & 0xfff) << 8 | (new & 0xff)) as u64 }
+        // 古い形 (major と minor が 8 ビットずつ) か、新しい形 (new_encode_dev。stat の下の 32 ビットと同じ)
+        if old != 0 { (old & 0xffff) as u64 } else { r.block(1) as u64 }
     } else {
         0
     };
@@ -7150,7 +7151,8 @@ impl ExtInode {
         r.set_links(if is_dir { 2 } else { 1 });
         let long_link = matches!(&node, NewNode::Symlink(t) if t.len() >= 60);
         match &node {
-            NewNode::Dev(ma, mi) | NewNode::Blk(ma, mi) => r.set_block(0, (ma << 8) | mi),
+            NewNode::Dev(ma, mi) | NewNode::Blk(ma, mi) if *ma < 256 && *mi < 256 => r.set_block(0, (ma << 8) | mi),
+            NewNode::Dev(ma, mi) | NewNode::Blk(ma, mi) => r.set_block(1, crate::vfs::encode_dev((*ma, *mi)) as u32),
             NewNode::Symlink(t) if t.len() < 60 => {
                 r.0[40..40 + t.len()].copy_from_slice(t.as_bytes());
                 r.set_size(t.len() as u64);

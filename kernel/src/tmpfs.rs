@@ -86,7 +86,8 @@ impl Pages {
         }
     }
 
-    fn write(&mut self, off: usize, buf: &[u8]) -> Result<(), i64> {
+    /// 書けたバイト数。ページがとれなくなったら、そこまで (はじめからなら ENOSPC: Linux の generic_perform_write)
+    fn write(&mut self, off: usize, buf: &[u8]) -> Result<usize, i64> {
         let mut done = 0;
         // 終わりの先から書く: 終わりとのあいだ (終わりのページの中) を 0 に (写しで終わりの先に書いたものは残らない:
         // ext4 と同じ。Linux の tmpfs は残す)
@@ -99,17 +100,22 @@ impl Pages {
             let k = (PGSIZE - po).min(buf.len() - done);
             let p = match self.pages.get(&pi) {
                 Some(&p) => p,
-                None => {
-                    let p = take_page()?;
-                    self.pages.insert(pi, p);
-                    p
-                }
+                None => match take_page() {
+                    Ok(p) => {
+                        self.pages.insert(pi, p);
+                        p
+                    }
+                    Err(e) if done == 0 => return Err(e),
+                    Err(_) => break,
+                },
             };
             unsafe { core::ptr::copy_nonoverlapping(buf[done..].as_ptr(), p.add(po), k) };
             done += k;
         }
-        self.len = self.len.max(off + buf.len());
-        Ok(())
+        if done > 0 {
+            self.len = self.len.max(off + done);
+        }
+        Ok(done)
     }
 
     fn truncate(&mut self, len: usize) {
@@ -219,7 +225,9 @@ impl Data {
     fn owned(&mut self) -> Result<&mut Pages, i64> {
         if let Data::Static(b) = self {
             let mut p = Pages::new();
-            p.write(0, b)?;
+            if p.write(0, b)? < b.len() {
+                return Err(-ENOSPC);
+            }
             *self = Data::Owned(p);
         }
         match self {
@@ -637,7 +645,7 @@ impl Inode for TmpInode {
             Node::Symlink(t) => (t.len() as u64, 0),
             // ディレクトリの大きさは Linux の tmpfs と同じ: . と .. で 40、名前ごとに 20 (BOGO_DIRENT_SIZE)
             Node::Dir(m) => (40 + 20 * m.len() as u64, 0),
-            Node::Dev(ma, mi) => (0, ((*ma as u64) << 8) | *mi as u64),
+            Node::Dev(ma, mi) => (0, crate::vfs::encode_dev((*ma, *mi))),
             Node::Fifo => (0, 0),
         };
         Meta { ino: self.ino, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, size, rdev, blocks: pages * 8, mtime: a.mtime, ctime: a.ctime, atime: a.atime, btime: Some(a.btime) }
@@ -750,13 +758,13 @@ impl Inode for TmpInode {
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
         // 中身が変わる: ページキャッシュ (vm.rs) にある分を捨てる
         crate::vm::file_changed(self.id());
-        match &mut *self.node.borrow_mut() {
+        let n = match &mut *self.node.borrow_mut() {
             Node::File(d) => d.owned()?.write(off, buf)?,
             Node::Dir(_) => return Err(-EISDIR),
             _ => return Err(crate::why::inval()),
-        }
+        };
         self.touch();
-        Ok(buf.len())
+        Ok(n)
     }
 
     fn truncate(&self, len: usize) -> Result<(), i64> {

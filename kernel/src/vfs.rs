@@ -857,7 +857,9 @@ pub fn new_fs_id() -> usize {
 // ファイルとみなすことがあった。ブロックデバイスの上のもの (ext4、vfat) はその番号 (set_fs_dev)、ほかは Linux の名前の
 // ないもの (get_anon_bdev) と同じく major 0 で、minor はファイルシステムの番号から。読むのは大きなロックなしでも
 
-static FS_DEV: [core::sync::atomic::AtomicU32; 256] = [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+/// ブロックデバイスの上のファイルシステム: 番号 << 32 | major << 20 | minor (0 は空き)。はじめの FS_DEVS こを使う
+static FS_DEV: [core::sync::atomic::AtomicU64; 256] = [const { core::sync::atomic::AtomicU64::new(0) }; 256];
+static FS_DEVS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// 名前のないファイルシステムの minor は ANON_MINOR + ファイルシステムの番号 (下の 4 つの中のもののあと)
 const ANON_MINOR: u32 = 32;
 /// ファイルシステムを持たない中のもの (Linux の中のマウント) の dev: ソケット、パイプ、anon_inode、pidfd
@@ -871,19 +873,26 @@ pub const PIPE_MNT: u64 = 2;
 pub const ANON_MNT: u64 = 3;
 pub const PIDFS_MNT: u64 = 4;
 
-/// ブロックデバイスの上のファイルシステムの番号 (ext4 と vfat がマウントのときに)
+/// ブロックデバイスの上のファイルシステムの番号 (ext4 と vfat がマウントのときに)。同じ装置の前のもの (もう外した) は入れかえる
 pub fn set_fs_dev(fs: usize, major: u32, minor: u32) {
-    if let Some(a) = FS_DEV.get(fs) {
-        a.store(major << 20 | (minor & 0xfffff), core::sync::atomic::Ordering::Relaxed);
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let dev = (major << 20 | (minor & 0xfffff)) as u64;
+    let n = FS_DEVS.load(Acquire);
+    let k = FS_DEV[..n].iter().position(|a| a.load(Relaxed) as u32 as u64 == dev).unwrap_or(n);
+    if let Some(a) = FS_DEV.get(k) {
+        a.store((fs as u64) << 32 | dev, Release);
+        FS_DEVS.store(n.max(k + 1), Release);
     }
 }
 
 /// ファイルシステム fs (InodeRef::id の .0) の (major, minor)
 // [lockless]
 pub fn fs_dev(fs: usize) -> (u32, u32) {
-    match FS_DEV.get(fs).map_or(0, |a| a.load(core::sync::atomic::Ordering::Relaxed)) {
-        0 => (0, ANON_MINOR + fs as u32),
-        v => (v >> 20, v & 0xfffff),
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    let n = FS_DEVS.load(Acquire);
+    match FS_DEV[..n].iter().map(|a| a.load(Relaxed)).find(|v| (v >> 32) as usize == fs) {
+        None => (0, ANON_MINOR + fs as u32),
+        Some(v) => ((v as u32) >> 20, v as u32 & 0xfffff),
     }
 }
 
@@ -3580,7 +3589,8 @@ fn walk_once(mut start: Option<(InodeRef, String)>, mut path: String, follow: bo
     let cred = crate::cred::current();
     // ルートからリンクをたどらずに来たあいだだけ、途中のディレクトリを t.prefixes に (覚えてよいもの)
     let mut direct = start.is_none();
-    'restart: for _ in 0..16 {
+    // リンクは 40 こまで (Linux の MAXSYMLINKS)
+    'restart: for _ in 0..=40 {
         let comps: Vec<String> = path.split('/').filter(|c| !c.is_empty()).map(String::from).collect();
         let (mut cur, mut walked) = start.take().unwrap_or_else(|| (cross(root()), String::new()));
         // いまのディレクトリの属性 (次の要素の分は、たどったときに読んだものを使う)
