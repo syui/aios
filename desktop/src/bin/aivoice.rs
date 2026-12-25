@@ -673,7 +673,7 @@ fn connect() -> UnixStream {
     if let Ok(c) = UnixStream::connect(&path) {
         return c;
     }
-    let me = std::env::current_exe().unwrap_or_else(|e| die(e));
+    let me = place::me().unwrap_or_else(|e| die(e));
     let mut c = Command::new(me);
     c.arg("run").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).current_dir("/");
     unsafe {

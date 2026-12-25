@@ -1750,7 +1750,7 @@ impl Wm {
         self.opening = None;
         let mut had = std::mem::take(&mut self.items);
         if self.config.bar.is_some() {
-            let me = std::env::current_exe().map_or("aiwm".into(), |p| p.to_string_lossy().into_owned());
+            let me = place::me().map_or("aiwm".into(), |p| p.to_string_lossy().into_owned());
             self.items.push(Item { cmd: me, name: about::APP.into(), icon: AI.into(), feed: Feed::default(), next: None });
             for cmd in cmds {
                 let at = had.iter().position(|i| i.next.is_some() && i.cmd == cmd);

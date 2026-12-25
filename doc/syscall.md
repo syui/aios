@@ -137,9 +137,13 @@ begin_new_exec、task_dump_owner、__ptrace_may_access)。dumpable は持ちも�
 - /proc/PID の持ち主はそのプロセスの euid と egid で、dumpable が 1 でなければ root。なので uid を変えたあとは、自分の
   loginuid や uid_map を書けず、environ を読めない (`prctl(PR_SET_DUMPABLE, 1)` でもどる)。/proc/PID/fd は自分のプロセスなら
   入れる (proc_fd_permission)
-- ほかのプロセスの environ、maps、cwd、root、exe、fd、fdinfo、ns の口と pidfd_getfd は、自分の id が相手の 3 つの uid と gid と
-  みな同じで、相手が dumpable なときだけ (でなければ CAP_SYS_PTRACE)。それから Landlock と AppArmor の ptrace。maps、environ、
-  fdinfo/N は開くときに見る
+- ほかのプロセスの environ、maps、cwd、root、exe、fd、fdinfo、ns の口、pidfd_getfd と pidfd の ioctl、ptrace、kcmp、perf、
+  get_robust_list、setns は、自分の id が相手の 3 つの uid と gid とみな同じ (でなければ相手のユーザー namespace での
+  CAP_SYS_PTRACE)、相手が dumpable (でなければ、相手が exec したときのユーザー namespace での CAP_SYS_PTRACE)、同じユーザー
+  namespace なら相手の permitted が自分のものにふくまれる (でなければ CAP_SYS_PTRACE) ときだけ (ptrace.rs の may_access)。
+  それから Landlock と AppArmor の ptrace。maps、environ、fdinfo/N は開くときに見る
+- /proc/PID の exe、cwd、root は、開くと名前をたどらずそのものに行く (Linux の magic link)。消えたものは読むと " (deleted)" が
+  つく。自分を起動しなおすプログラムは、更新のあとでも新しいものを起こすように、それをとる (user/src/lib/place.rs の me)
 - environ と stack は 0400、comm は 0644 で書ける (同じスレッドグループから)、fd/N のリンクの mode は開いた口しだい
 
 test/dumpable.c (root で) は Linux 7.4-rc1 と 82 行同じ。
@@ -169,11 +173,17 @@ pidfd.rs (core)。aios の pid は使いまわさない (NEXT_PID がふえる�
 - pidfd_getfd: 相手の fd を写して close-on-exec で受けとる。ptrace で ATTACH できる相手だけ (「dumpable と /proc/PID の持ち主」)
 - PIDFD_GET_INFO (大きさは 64、72、80、88 の版): 番号 (pid、tgid、ppid)、資格情報、CGROUPID、頼まれれば COREDUMP と
   SUPPORTED_MASK。片づけられたあとは EXIT だけ (exit_code は wait の status で、それまでに pidfd を開いていたものにだけ覚える)。
-  まだないもの: namespace の fd を返す PIDFD_GET_*_NAMESPACE (ENOTTY)
+- PIDFD_GET_*_NAMESPACE: 相手の namespace の fd。/proc/PID/ns と同じく相手を見てよいときだけ。time namespace はないので
+  EOPNOTSUPP
+- PIDFD_GET_EXE / CWD / ROOT (Linux 7.5): 相手のプログラム、cwd、root を O_PATH で。/proc がなくても、番号が使いまわされても
+  まちがえない
+- PIDFD_GETFD_NO_SHARED_FILES (7.5): 相手が自分と fd の表を分けていれば ELOOP。ほかの pid namespace で見えない相手は EREMOTE
+- process_mrelease: 相手が死にかけていて、同じメモリを使うほかのものも死にかけているときだけ (でなければ EINVAL)
 - /proc/PID/fdinfo/N の `Pid:` と `NSpid:` (片づけられたら -1)。systemd の pidfd_get_pid は PIDFD_GET_INFO を、なければこれを
   読む。AF_UNIX の相手の pidfd は「相手を pidfd で見る (SO_PEERPIDFD、SCM_PIDFD)」
 
 test/pidfdinfo.c (fdinfo を 13 種類の fd で、PIDFD_GET_INFO、pidfd_getfd、pidfd_send_signal) は Linux 7.4-rc1 と 176 行同じ。
+test/pidfdget.c (namespace、exe、cwd、root の fd、getfd、mrelease) は time namespace のほか、7.5 の merge window の木と同じ。
 
 ### execveat
 

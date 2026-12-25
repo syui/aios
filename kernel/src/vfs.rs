@@ -2519,8 +2519,27 @@ extern "C" fn flusher() -> ! {
 }
 
 /// マウント先ならかぶせたものの根に置きかえる
-pub fn cross(mut i: InodeRef) -> InodeRef {
-    let ns = current_mnt();
+pub fn cross(i: InodeRef) -> InodeRef {
+    cross_in(&current_mnt(), i)
+}
+
+/// マウントの namespace ns (None ははじめのもの) で、たどったあとのパス path (先頭 / なし) のディレクトリ。ほかのプロセスの
+/// 根を引くため: リンクはもうなく、通ってよいかも見ない (Linux は dentry を持っている)
+pub fn dir_in(ns: Option<&MountNs>, path: &str) -> Result<InodeRef, i64> {
+    let init = init_mnt();
+    let ns = ns.unwrap_or(&init);
+    let top = ns.top.borrow().as_ref().map(|m| m.root.clone());
+    let mut cur = cross_in(ns, top.or_else(|| ROOT.get().clone()).ok_or(-ENOENT)?);
+    for c in path.split('/').filter(|c| !c.is_empty()) {
+        cur = cross_in(ns, cur.lookup(c)?);
+    }
+    if !cur.meta().is_dir() {
+        return Err(-ENOTDIR);
+    }
+    Ok(cur)
+}
+
+fn cross_in(ns: &MountNs, mut i: InodeRef) -> InodeRef {
     let l = ns.list.borrow();
     if l.is_empty() {
         return i;

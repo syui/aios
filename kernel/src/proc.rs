@@ -151,6 +151,9 @@ pub struct Mm {
     /// PR_GET_DUMPABLE / PR_SET_DUMPABLE (0 作らない、1 作る、2 root の権利で)。exec で 1 (setuid / setgid のもので
     /// id が変わったら 0: Linux の suid_dumpable の既定)。fork で引き継ぐ。PIDFD_GET_INFO の coredump の印と、ptrace の許し
     pub dumpable: u8,
+    /// exec したときのユーザーの namespace の番号 (Linux の task_exec_state の user_ns): dumpable でないものを見るには、ここの
+    /// CAP_SYS_PTRACE がいる (ptrace::may_access)。読めないプログラムなら、はじめの namespace (would_dump)。fork で引き継ぐ
+    pub user_ns: u64,
     /// /proc/PID/coredump_filter (Linux の mm->flags の MMF_DUMP_FILTER: 下の 9 ビット、既定 0x33)。fork でも exec でも
     /// うけつぐ (mmf_init_flags)
     pub coredump_filter: u32,
@@ -1226,7 +1229,7 @@ impl Proc {
         self.personality = self.exec_personality(img.per_clear);
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, auxv: img.auxv, thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
+        self.mm = Some(Mm::shared(Mm { pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
         let tf = self.tf();
         *tf = TrapFrame::zeroed();
         tf.start_user(img.entry as u64, img.sp as u64);
@@ -2027,6 +2030,33 @@ pub fn current_mnt() -> Option<Rc<crate::vfs::MountNs>> {
     cur().and_then(|i| procs()[i].cred.ns.mnt.clone())
 }
 
+/// p の動かしているプログラム: パス (先頭 / なし) と inode (消されていても)。/proc/PID/exe と PIDFD_GET_EXE (Linux の
+/// get_task_exe_file)。カーネルのスレッドと、終わってアドレス空間のないものは None
+pub fn exe_file(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
+    let m = p.mm.as_ref().filter(|_| !p.kthread)?.get();
+    // はじめの 1 つがプログラム、つぎが ld.so (exec::Image::held)
+    let ino = m.files.first()?.borrow().node().map(|(i, _)| i.clone())?;
+    Some((m.exe.clone(), ino))
+}
+
+/// p のいまのディレクトリ: パスと inode (消されていても)。/proc/PID/cwd と PIDFD_GET_CWD
+pub fn cwd_dir(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
+    let f = p.files.as_ref()?.get();
+    let ino = f.cwd_ino.clone().or_else(|| crate::vfs::dir_in(p.cred.ns.mnt.as_deref(), &f.cwd).ok())?;
+    Some((f.cwd.clone(), ino))
+}
+
+/// p の根 (chroot、pivot_root): パスと inode。/proc/PID/root と PIDFD_GET_ROOT。p のマウントの namespace で引く。failfs の根
+/// (inode のないもの) は None
+pub fn root_dir(p: &Proc) -> Option<(String, crate::vfs::InodeRef)> {
+    let root = p.files.as_ref()?.get().root.clone();
+    if root == crate::vfs::FAILFS {
+        return None;
+    }
+    let ino = crate::vfs::dir_in(p.cred.ns.mnt.as_deref(), &root).ok()?;
+    Some((root, ino))
+}
+
 /// chroot のルート。current がないとき、終わりかけて fd の表を捨てたあと (exit で前のプログラムを閉じる知らせが、
 /// 入っているディレクトリを引く: Mm::files) は本当のルート
 pub fn current_root() -> String {
@@ -2158,7 +2188,7 @@ pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
     let pt = PageTable::new()?;
     let p = alloc_proc().ok()?;
     p.kthread = true;
-    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
+    p.mm = Some(Mm::shared(Mm { pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
     p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(name);
@@ -3249,9 +3279,12 @@ pub fn die(sig: i32) -> ! {
 
 fn group_exit_status(status: i32) -> ! {
     let p = current();
+    // 印は、スレッドが代表だけのときも (Linux の do_group_exit の SIGNAL_GROUP_EXIT: process_mrelease が見る)
+    if let Some(leader) = find(p.tgid) {
+        leader.group_exit.get_or_insert(status);
+    }
     if p.thread {
         if let Some(leader) = find(p.tgid) {
-            leader.group_exit.get_or_insert(status);
             kill_proc(leader);
         }
         for t in p.siblings() {
@@ -3363,7 +3396,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
+        Mm::shared(Mm { pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()

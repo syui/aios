@@ -5,9 +5,13 @@
 //       cgroup2 のディレクトリの ino)、終わって片づけられたときの exit_code (と、そのときの cgroupid)、
 //       coredump の印 (PR_SET_DUMPABLE)、知っている印 (supported_mask)。大きさは版ごと (64、72、80、88) で、入らない欄の
 //       印は落とす。systemd の pidfd_get_pid などはこれを使い、なければ fdinfo を読む
-//   pidfd_getfd (438): 相手の fd を写して受けとる (close-on-exec。ptrace で ATTACH できる相手だけ)
+//   ioctl の PIDFD_GET_*_NAMESPACE (相手の namespace の口: /proc/PID/ns/X を開いたものと同じ。/proc がなくても setns できる) と、
+//       PIDFD_GET_EXE、CWD、ROOT (Linux 7.5: 相手のプログラム、いまのディレクトリ、根の O_PATH の fd)。ptrace で読める相手だけ
+//   pidfd_getfd (438): 相手の fd を写して受けとる (close-on-exec。ptrace で ATTACH できる相手だけ)。
+//       PIDFD_GETFD_NO_SHARED_FILES (7.5): 同じ fd の表を使う相手なら ELOOP
 //   process_madvise (440): 相手のアドレス空間に知らせる (ptrace で読める相手だけ。syscall の sys_process_madvise)
-//   process_mrelease (448): 終わりかけの相手のメモリを早く返させる
+//   process_mrelease (448): 終わりかけの相手のメモリを早く返させる (殺してよい相手だけ: 7.5)
+//   どれも、呼んだ人の PID の namespace から見えない相手 (受けついだ、もらった pidfd) は EREMOTE (7.5)
 //   pidfd_send_signal (424): flags (THREAD、THREAD_GROUP、PROCESS_GROUP のどれか 1 つ) と siginfo (ほかのプロセスへは
 //       si_code が負のものだけ)、pidfd のかわりの PIDFD_SELF_THREAD (-10000) と PIDFD_SELF_THREAD_GROUP (-10001)
 //
@@ -23,7 +27,10 @@ const ESRCH: i64 = 3;
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
 const EACCES: i64 = 13;
+const ENOENT: i64 = 2;
 const ENOTTY: i64 = 25;
+const ELOOP: i64 = 40;
+const EOPNOTSUPP: i64 = 95;
 const EREMOTE: i64 = 66;
 
 pub const SELF_THREAD: i32 = -10000;
@@ -127,15 +134,66 @@ pub fn dumpable(t: &crate::proc::Proc) -> u8 {
 
 use crate::proc::get_user as copy_in;
 
-/// pidfd の ioctl。PIDFD_GET_INFO (_IOWR(0xFF, 11, ...) で大きさは 64 から) だけ。ほかは ENOTTY (namespace の fd を
-/// 返すもの (PIDFD_GET_*_NAMESPACE) と FS_IOC_GETVERSION は、まだない)
+/// 相手の番号が、呼んだ人の PID の namespace から見えない (Linux の pid_in_current_pidns でない)
+fn hidden(pid: u32) -> bool {
+    crate::ns::to_local(pid).is_none() && task(pid).is_some()
+}
+
+/// pidfd の ioctl (Linux の pidfd_ioctl)。知らないものは ENOTTY
 pub fn ioctl(pid: u32, thread: bool, req: u64, arg: usize) -> Result<i64, i64> {
+    /// PIDFD_GET_*_NAMESPACE (_IO(0xFF, 1) から 10) の /proc/PID/ns の名前。時計の namespace (7、8) は aios にはない
+    const SPACES: [&str; 10] = ["cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "", "", "user", "uts"];
+    /// FS_IOC_GETVERSION (_IOR('v', 1, long)): inode の世代 (64 ビットの Linux の pidfs では、いつも 0)
+    const GETVERSION: u32 = 0x8008_7601;
     let req = req as u32;
+    if req == GETVERSION {
+        if arg == 0 {
+            return Err(crate::why::inval());
+        }
+        return crate::proc::current().pt().copy_out(arg, &0u32.to_le_bytes()).map(|_| 0).ok_or(-EFAULT);
+    }
     let (dir, size, ty, nr) = (req >> 30, (req >> 16) & 0x3fff, (req >> 8) & 0xff, req & 0xff);
-    if ty != 0xff || nr != 11 || dir != 3 || (size as usize) < SIZE_VER0 {
+    if ty == 0xff && nr == 11 && dir == 3 && size as usize >= SIZE_VER0 {
+        return info(pid, thread, size as usize, arg);
+    }
+    if req != 0xff00 | nr || !matches!(nr, 1..=10 | 12..=14) {
         return Err(-ENOTTY);
     }
-    info(pid, thread, size as usize, arg)
+    // 片づけられた、arg は 0 だけ、見えない PID の namespace のもの、ptrace で読めない (PTRACE_MODE_READ_FSCREDS)
+    let t = task(pid).ok_or(-ESRCH)?;
+    if arg != 0 {
+        return Err(crate::why::inval());
+    }
+    if hidden(pid) {
+        return Err(-EREMOTE);
+    }
+    if !crate::ptrace::may_access(t, false, true) {
+        return Err(-EACCES);
+    }
+    let dead = t.state == crate::proc::State::Zombie;
+    let (path, ino, flags) = if nr <= 10 {
+        let kind = SPACES[nr as usize - 1];
+        // 終わったものは、もう namespace を持たない (Linux の exit_task_namespaces)
+        if dead {
+            return Err(-ESRCH);
+        }
+        if kind.is_empty() {
+            return Err(-EOPNOTSUPP);
+        }
+        let (name, ino) = crate::ns::ns_file(kind, t);
+        (name, ino, crate::file::O_RDONLY)
+    } else {
+        let what = match nr {
+            _ if dead => None,
+            12 => crate::proc::exe_file(t),
+            13 => crate::proc::cwd_dir(t),
+            _ => crate::proc::root_dir(t),
+        };
+        let (path, ino) = what.ok_or(-ENOENT)?;
+        (path, ino, crate::file::O_PATH)
+    };
+    let f = crate::file::new(crate::file::Kind::Inode(ino, path), flags);
+    crate::proc::current().files().add(f, true, 0).map(|fd| fd as i64).ok_or(-24)
 }
 
 /// PIDFD_GET_INFO (Linux の pidfd_info)。usize は呼んだ人の struct の大きさ
@@ -147,7 +205,7 @@ fn info(pid: u32, _thread: bool, usize: usize, arg: usize) -> Result<i64, i64> {
     copy_in(arg, &mut m)?;
     let mask = u64::from_le_bytes(m);
     // 呼んだ人の PID の namespace から見えるものだけ
-    if crate::ns::to_local(pid).is_none() && task(pid).is_some() {
+    if hidden(pid) {
         return Err(-EREMOTE);
     }
     let mut k = [0u8; SIZE_VER3];
@@ -222,79 +280,99 @@ fn info(pid: u32, _thread: bool, usize: usize, arg: usize) -> Result<i64, i64> {
     Ok(0)
 }
 
-/// いまのプロセスが t を ptrace で ATTACH できるか (Linux の __ptrace_may_access の PTRACE_MODE_ATTACH_REALCREDS):
-/// 同じスレッドグループか、実の uid と gid が相手の 3 つの id とみな同じで、相手が dumpable (でなければ CAP_SYS_PTRACE)。
-/// それから landlock と LSM (AppArmor) の ptrace の決まり (security_ptrace_access_check)
-fn may_attach(t: &crate::proc::Proc) -> Result<(), i64> {
+/// pidfd か、そのかわりの番号 (PIDFD_SELF_THREAD と PIDFD_SELF_THREAD_GROUP) の指すプロセス (Linux の pidfd_get_task):
+/// pidfd でなければ EBADF、呼んだ人の PID の namespace から見えなければ EREMOTE (7.5)、片づけられたか、代表でないスレッドの
+/// pidfd なら ESRCH
+fn get_task(pidfd: i64) -> Result<&'static mut crate::proc::Proc, i64> {
     let me = crate::proc::current();
-    if me.tgid == t.tgid {
-        return Ok(());
-    }
-    let (c, tc) = (&me.cred, &t.cred);
-    let ids = c.uid == tc.uid && c.uid == tc.euid && c.uid == tc.suid && c.gid == tc.gid && c.gid == tc.egid && c.gid == tc.sgid;
-    if !ids && !c.capable(crate::cred::CAP_SYS_PTRACE) {
-        return Err(-EPERM);
-    }
-    if dumpable(t) != 1 && !c.capable(crate::cred::CAP_SYS_PTRACE) {
-        return Err(-EPERM);
-    }
-    crate::security::ptrace_access_check(tc, crate::security::PTRACE_MODE_ATTACH).map_err(|_| -EPERM)
+    let (pid, lead) = match pidfd as i32 {
+        SELF_THREAD => (me.pid, false),
+        SELF_THREAD_GROUP => (me.tgid, true),
+        _ => {
+            let (pid, _) = of_fd(pidfd)?;
+            if hidden(pid) {
+                return Err(-EREMOTE);
+            }
+            (pid, true)
+        }
+    };
+    task(pid).filter(|t| !lead || t.tgid == t.pid).ok_or(-ESRCH)
 }
 
 /// pidfd の指すもののアドレス空間をさわれるか (Linux の pidfd_get_task と mm_access(PTRACE_MODE_READ_FSCREDS)):
-/// pidfd でなければ EBADF、片づけられていれば・アドレス空間がなければ (ゾンビ) ESRCH。ほかのスレッドグループなら、
-/// 自分の fs の id が相手の 3 つの uid と 3 つの gid にみな同じで相手が dumpable か (でなければ CAP_SYS_PTRACE)、それから
-/// LSM の ptrace の read。だめなら EACCES。答えは相手
+/// アドレス空間がなければ (ゾンビ) ESRCH、ptrace で読めない相手なら EACCES。答えは相手
 pub fn mm_task(pidfd: i64) -> Result<&'static mut crate::proc::Proc, i64> {
-    let (pid, _) = of_fd(pidfd)?;
-    let t = task(pid).ok_or(-ESRCH)?;
+    let t = get_task(pidfd)?;
     if t.state == crate::proc::State::Zombie || t.mm.is_none() {
         return Err(-ESRCH);
     }
-    let me = crate::proc::current();
-    if me.tgid == t.tgid {
-        return Ok(t);
-    }
-    let (c, tc) = (&me.cred, &t.cred);
-    let ids = c.fsuid == tc.uid && c.fsuid == tc.euid && c.fsuid == tc.suid && c.fsgid == tc.gid && c.fsgid == tc.egid && c.fsgid == tc.sgid;
-    if (!ids || dumpable(t) != 1) && !c.capable(crate::cred::CAP_SYS_PTRACE) {
+    if !crate::ptrace::may_access(t, false, true) {
         return Err(-EACCES);
     }
-    crate::security::ptrace_access_check(tc, crate::security::PTRACE_MODE_READ).map_err(|_| -EACCES)?;
     Ok(t)
 }
 
 /// process_mrelease(pidfd, flags) (Linux の mm/oom_kill.c): 終わりかけ (殺された、exit_group した) ものなら、そのメモリを
 /// 早く返させる (aios はスレッドが終わるときにすぐ返すので、もう返したか返すところ: 0)。アドレス空間を持つスレッドが
-/// もういなければ (ゾンビ) ESRCH、終わりかけでなければ EINVAL
+/// もういなければ (ゾンビ) ESRCH、終わりかけでなければ EINVAL、SIGKILL を送ってよい相手 (同じアドレス空間を使うほかの
+/// プロセスも) でなければ EPERM (7.5: まだ読むメモリをなくせるので)
 pub fn mrelease(pidfd: i64, flags: u64) -> Result<i64, i64> {
     if flags != 0 {
         return Err(crate::why::inval());
     }
-    let (pid, _) = of_fd(pidfd)?;
-    let t = task(pid).ok_or(-ESRCH)?;
+    let t = get_task(pidfd)?;
     // アドレス空間をまだ持っているスレッド (Linux の find_lock_task_mm)
     let p = if t.state != crate::proc::State::Zombie && t.mm.is_some() {
         t
     } else {
         crate::proc::threads_of(t.tgid).into_iter().find(|p| p.mm.is_some()).ok_or(-ESRCH)?
     };
-    if p.group_exiting() { Ok(0) } else { Err(crate::why::inval()) }
+    // 同じアドレス空間を使うほかのプロセス (vfork の親子、CLONE_VM)
+    let mm = p.mm.as_ref().map(|m| m.id());
+    let (tgid, lead) = (p.tgid, |o: &&mut crate::proc::Proc| o.is_leader() && !o.kthread && o.state != crate::proc::State::Zombie);
+    let sharers = || crate::proc::live().filter(lead).filter(|o| o.tgid != tgid && o.mm.as_ref().map(|m| m.id()) == mm);
+    // task_will_free_mem: みな終わりかけのときだけ
+    if !p.group_exiting() || sharers().any(|o| !o.group_exiting()) {
+        return Err(crate::why::inval());
+    }
+    // may_kill_mm_users
+    may_kill(p)?;
+    for o in sharers() {
+        may_kill(o)?;
+    }
+    Ok(0)
 }
 
-/// pidfd_getfd(pidfd, fd, flags): pidfd の指すものの fd を写して、いまのプロセスの fd (close-on-exec) に
+/// t に SIGKILL を送ってよいか (Linux 7.5 の may_kill_task: 見えない PID の namespace のものは EINVAL)
+fn may_kill(t: &crate::proc::Proc) -> Result<(), i64> {
+    if hidden(t.tgid) {
+        return Err(crate::why::inval());
+    }
+    crate::signal::can_signal(t, crate::signal::SIGKILL)
+}
+
+/// pidfd_getfd(pidfd, fd, flags): pidfd の指すものの fd を写して、いまのプロセスの fd (close-on-exec) に。相手は ptrace で
+/// ATTACH できるもの (PTRACE_MODE_ATTACH_REALCREDS) だけ
 pub fn getfd(pidfd: i64, fd: i64, flags: u64) -> Result<i64, i64> {
-    if flags != 0 {
+    /// 相手がこのプロセスと同じ fd の表を使っていれば ELOOP (Linux 7.5。自分の表を写しているのに気づかず回りつづけない)
+    const NO_SHARED_FILES: u64 = 1;
+    if flags & !NO_SHARED_FILES != 0 {
         return Err(crate::why::inval());
     }
     let (pid, _) = of_fd(pidfd)?;
-    let t = task(pid).ok_or(-ESRCH)?;
-    may_attach(t)?;
-    // 終わりかけ (ゾンビ) は fd の表がもうない
-    if t.state == crate::proc::State::Zombie || t.files.is_none() {
-        return Err(-ESRCH);
+    if hidden(pid) {
+        return Err(-EREMOTE);
     }
-    let f = if fd < 0 { None } else { t.files().get_other(fd as u64).map(|(f, _)| f) };
+    let t = task(pid).ok_or(-ESRCH)?;
+    if !crate::ptrace::may_access(t, true, false) {
+        return Err(-EPERM);
+    }
+    // 終わりかけ (ゾンビ) は fd の表がもうない
+    let theirs = t.files.as_ref().filter(|_| t.state != crate::proc::State::Zombie).ok_or(-ESRCH)?;
+    if flags & NO_SHARED_FILES != 0 && crate::proc::current().files.as_ref().is_some_and(|f| f.id() == theirs.id()) {
+        return Err(-ELOOP);
+    }
+    let f = if fd < 0 { None } else { theirs.get().get_other(fd as u64).map(|(f, _)| f) };
     let f = f.ok_or(-EBADF)?;
     let n = crate::proc::current().files().add(f, true, 0).ok_or(-24)?;
     Ok(n as i64)
@@ -323,7 +401,7 @@ pub fn send_signal(pidfd: i64, sig: i32, info: usize, flags: u64) -> Result<i64,
         _ => {
             let (pid, thread) = of_fd(pidfd)?;
             // 見えない PID の namespace のもの
-            if crate::ns::to_local(pid).is_none() && task(pid).is_some() {
+            if hidden(pid) {
                 return Err(crate::why::inval());
             }
             (pid, thread)

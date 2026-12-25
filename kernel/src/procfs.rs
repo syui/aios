@@ -1280,25 +1280,11 @@ fn ns_id(c: &crate::cred::Cred, kind: &str) -> u64 {
     }
 }
 
-/// Linux の __ptrace_may_access (PTRACE_MODE_FSCREDS: proc_fd_access_allowed、mm_access、ns の口、fdinfo、lock_trace):
-/// 自分のプロセスはよい。ほかは、自分の fs の id (fsuid / fsgid) が相手の uid・euid・suid と gid・egid・sgid に
-/// みな同じで、相手が dumpable (1) か、でなければ CAP_SYS_PTRACE。それから landlock と AppArmor の ptrace の決まり
-/// (read なら READ、でなければ ATTACH)。だめなら Err (呼ぶ側が EACCES か EPERM に)
+/// PTRACE_MODE_FSCREDS (proc_fd_access_allowed、mm_access、ns の口、fdinfo、lock_trace) で見てよいか (ptrace::may_access。
+/// read なら READ、でなければ ATTACH)。だめなら Err (呼ぶ側が EACCES か EPERM に)
 fn ptrace_may(pid: u32, read: bool) -> Result<(), ()> {
     let p = leader(pid).map_err(|_| ())?;
-    if p.tgid == proc::current().tgid {
-        return Ok(());
-    }
-    let (c, tc) = (crate::cred::current(), &p.cred);
-    let ids = c.fsuid == tc.uid && c.fsuid == tc.euid && c.fsuid == tc.suid && c.fsgid == tc.gid && c.fsgid == tc.egid && c.fsgid == tc.sgid;
-    if !ids && !c.capable(crate::cred::CAP_SYS_PTRACE) {
-        return Err(());
-    }
-    if crate::pidfd::dumpable(p) != 1 && !c.capable(crate::cred::CAP_SYS_PTRACE) {
-        return Err(());
-    }
-    crate::landlock::check_ptrace(c.sandbox.as_ref(), tc.sandbox.as_ref()).map_err(|_| ())?;
-    crate::apparmor::may_ptrace(tc, read).map_err(|_| ())
+    if crate::ptrace::may_access(p, !read, true) { Ok(()) } else { Err(()) }
 }
 
 /// ptrace_may の答えを errno に: read は EACCES、ATTACH (lock_trace) は EPERM
@@ -1413,6 +1399,17 @@ impl Inode for ProcInode {
         if let Node::NsLink(pid, k) = self.node {
             aa_ptrace(pid, true).ok()?;
             return Some(crate::ns::ns_file(NS_KINDS[k as usize], leader(pid).ok()?));
+        }
+        // プログラム、いまのディレクトリ、根: 名前でなく inode で (消したものも、名前が使いまわされていても、相手のマウントの
+        // namespace のものも: Linux の proc_pid_get_link)
+        if let Node::Exe(pid) | Node::Cwd(pid) | Node::RootLink(pid) = self.node {
+            aa_ptrace(pid, true).ok()?;
+            let p = leader(pid).ok()?;
+            return match self.node {
+                Node::Exe(_) => proc::exe_file(p),
+                Node::Cwd(_) => proc::cwd_dir(p),
+                _ => proc::root_dir(p),
+            };
         }
         let Node::Fd(pid, n) = self.node else { return None };
         // AppArmor で見られなければ、ふつうのリンクとして (readlink が EACCES にする)
@@ -1830,7 +1827,11 @@ impl Inode for ProcInode {
                 let _h = pt.hold();
                 pt.file_map(s, e).map(|m| m.2).ok_or(-ENOENT)
             }
-            Node::Cwd(pid) => Ok(format!("/{}", leader(pid)?.files().cwd)),
+            Node::Cwd(pid) => {
+                let f = leader(pid)?.files();
+                let gone = f.cwd_ino.as_ref().is_some_and(|i| i.meta().nlink == 0);
+                Ok(format!("/{}{}", f.cwd, if gone { " (deleted)" } else { "" }))
+            }
             // chroot していれば、その場所 (pidof はこれが自分と同じものだけ探す)
             // failfs の根 (fchroot の FD_FAILFS_ROOT) は Linux の failfs_dname と同じ名前
             Node::RootLink(pid) => {
@@ -1842,7 +1843,9 @@ impl Inode for ProcInode {
                 let p = leader(pid)?;
                 // カーネルのスレッドにはプログラムがない (Linux も ENOENT)
                 p.mm.as_ref().filter(|_| !p.kthread).ok_or(-ENOENT)?;
-                Ok(format!("/{}", p.mm().exe))
+                // 消した (新しいものに置きかえた) プログラムは " (deleted)" つき (Linux の d_path)
+                let gone = proc::exe_file(p).is_some_and(|(_, i)| i.meta().nlink == 0);
+                Ok(format!("/{}{}", p.mm().exe, if gone { " (deleted)" } else { "" }))
             }
             Node::Fd(pid, n) => fd_target(pid, n),
             Node::NsLink(pid, k) => {

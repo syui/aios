@@ -50,18 +50,9 @@ fn task(pid: i32) -> Result<&'static mut Proc, i64> {
     proc::find_thread(g).ok_or(-ESRCH)
 }
 
-/// 見てよいか (Linux の ptrace_may_access の PTRACE_MODE_READ_REALCREDS): 同じプロセスか、uid と gid がみな同じで
-/// dumpable なもの、でなければ CAP_SYS_PTRACE。LSM (landlock と AppArmor の read) も
+/// 見てよいか (Linux の ptrace_may_access の PTRACE_MODE_READ_REALCREDS)
 fn may_read(t: &Proc) -> bool {
-    if t.tgid == proc::current().tgid {
-        return true;
-    }
-    let (c, tc) = (crate::cred::current(), &t.cred);
-    let ids = c.uid == tc.uid && c.uid == tc.euid && c.uid == tc.suid && c.gid == tc.gid && c.gid == tc.egid && c.gid == tc.sgid;
-    if !(ids && crate::pidfd::dumpable(t) == 1) && !c.capable(crate::cred::CAP_SYS_PTRACE) {
-        return false;
-    }
-    crate::landlock::check_ptrace(c.sandbox.as_ref(), tc.sandbox.as_ref()).is_ok() && crate::apparmor::may_ptrace(tc, true).is_ok()
+    crate::ptrace::may_access(t, false, false)
 }
 
 /// t の fd の開いたもの
