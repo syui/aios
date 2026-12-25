@@ -24,7 +24,7 @@ const VIM: &[Arg] = &[
     arg("old", Str, "置きかえるもの (vim の中身にぴったり 1 つあること。長ければ、頭と終わりの行だけ書いて、あいだは ... だけの行に。字下げだけのちがいは、ファイルに合わせる。空なら、空のファイルに new を書く)"),
     arg("new", Str, "かわりに入れるもの (空なら消す)"),
     arg("edits", Objs(EDIT), "いくつも置きかえる (上から順に。ぜんぶか、なにもしないか)"),
-    arg("pace", Int, "new を打って見せる: 1 文字に何 ms か (10 くらい。人が画面を見ているとき)。なければ一度に"),
+    arg("pace", Int, "new と keys を打って見せる: 1 文字に何 ms か (new は 10、keys は 60 くらい。人が画面を見ているとき)。なければ一度に"),
     arg("ex", Str, "ex コマンド (w、wa、%s/a/b/g、u、cd DIR など)。出たものは out に"),
     arg("run", Str, "変えたものをみな保存して、このコマンドを vim のいまのディレクトリで動かし、終わるのを待つ (go test、make など。下の窓にも出る)。{status, ms, out, errors (path:行:桁: わけ)}。しくじれば、はじめのエラーの行に移って、まわりのソースも。!! なら前と同じコマンド"),
     arg("wait_ms", Int, "run が終わるのを待つ長さ (既定 20000、50000 まで)。過ぎたら running: true。保存したあとの check なら既定 5000)。run なしでこれだけなら、つづきを待つ"),
@@ -39,6 +39,8 @@ const VIM: &[Arg] = &[
 const WAIT: Duration = Duration::from_secs(10);
 /// 打って見せるのに使うのはここまで (1 文字の ms を短くする)
 const SHOW: Duration = Duration::from_secs(8);
+/// vim に 1 度頼むのにかかるとみる時間 (ミリ秒)
+const ASK_MS: u64 = 25;
 /// 打ったキーが効きおわる (2 回つづけて同じ様子になる) まで見るのはここまで
 const SETTLE: Duration = Duration::from_secs(2);
 /// run の出力で答えに入れるのは、この長さまで (頭と終わり)
@@ -181,7 +183,7 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     let failed = !r["error"].is_null();
     // しくじったら、つづきのキーは打たない
     if !failed && !s(a, "keys").is_empty() {
-        match keys(&server, s(a, "keys"), &see) {
+        match keys(&server, s(a, "keys"), a["pace"].as_u64().unwrap_or(0), &see) {
             Err(e) if e == GONE => return Ok(gone()),
             now => r.as_object_mut().unwrap().extend(now?.as_object().unwrap().clone()),
         }
@@ -295,9 +297,32 @@ fn edited(server: &str, q: &mut Value, notes: &mut Vec<String>) -> Result<Value,
     }
 }
 
-/// キーを打って、効きおわったときの様子
-fn keys(server: &str, keys: &str, see: &Value) -> Result<Value, String> {
-    vim_cmd(&["--servername", server, "--remote-send", keys])?;
+/// 打つキーを 1 つずつ (<Esc> のようなものは、それで 1 つ) に。most より多ければ、いくつかずつまとめる
+fn strokes(keys: &str, most: usize) -> Vec<&str> {
+    let mut ends = vec![];
+    let mut at = 0;
+    while let Some(c) = keys[at..].chars().next() {
+        let named = keys[at..].find('>').filter(|&n| c == '<' && (2..16).contains(&n) && !keys[at + 1..at + n].contains([' ', '<']));
+        at += named.map_or(c.len_utf8(), |n| n + 1);
+        ends.push(at);
+    }
+    let each = ends.len().div_ceil(most.max(1)).max(1);
+    let mut from = 0;
+    ends.chunks(each).map(|c| &keys[std::mem::replace(&mut from, c[c.len() - 1])..c[c.len() - 1]]).collect()
+}
+
+/// キーを打って (pace があれば、1 つに pace ms かけて見せる)、効きおわったときの様子
+fn keys(server: &str, keys: &str, pace: u64, see: &Value) -> Result<Value, String> {
+    // 1 度頼むのにも時間がかかるので、それより速くは、まとめて
+    let most = if pace == 0 { 1 } else { SHOW.as_millis() as u64 / pace.max(ASK_MS) };
+    let parts = strokes(keys, most as usize);
+    for (i, k) in parts.iter().enumerate() {
+        let t0 = Instant::now();
+        vim_cmd(&["--servername", server, "--remote-send", k])?;
+        if i + 1 < parts.len() {
+            std::thread::sleep(Duration::from_millis(pace).saturating_sub(t0.elapsed()));
+        }
+    }
     let mut see = see.clone();
     see["keys"] = json!(true);
     let t0 = Instant::now();
@@ -638,6 +663,14 @@ fn parts(r: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_key_at_a_time() {
+        assert_eq!(strokes("gg=Gあ<Esc>:w<CR>", 99), ["g", "g", "=", "G", "あ", "<Esc>", ":", "w", "<CR>"]);
+        assert_eq!(strokes("a < b <> <lt>c>", 99), ["a", " ", "<", " ", "b", " ", "<", ">", " ", "<lt>", "c", ">"]);
+        assert_eq!(strokes("abcde<C-w>x", 3), ["abc", "de<C-w>", "x"]);
+        assert_eq!((strokes("ihello<Esc>", 1), strokes("", 5)), (vec!["ihello<Esc>"], vec![]));
+    }
 
     #[test]
     fn ranges() {

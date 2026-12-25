@@ -6,7 +6,8 @@
 #   - 窓の一覧。開く、動かす、大きさ、ワークスペースへ送る、全画面 (どれも窓を名前で言って)
 #   - ポインタはすべるように動き、光の輪が出て、しばらくすると消える。押す、2 度押す、引く、ホイール
 #   - キーと字は作業中の窓に。日本語は、入力欄のある窓には確定した字で。なければ、そう言う
-#   - ことばが画面の下に出て、消える
+#   - 場所や窓を、光るわくでかこむ
+#   - ことばが画面の下に出て、消える。声 (aivoice) といっしょなら、言った字から色がつく
 #   - 撮った絵は、QEMU が見ている画面と同じ。窓だけ、一部だけも。場所は絵の画素で言える。aish --mcp は絵として渡す
 #   - 人がマウスを使うと止まる。押したままのボタンは、頼みがとだえたら離す
 #   - 口は自分だけ (0600)。ほかのユーザーと、aibox の中からは使えない
@@ -146,7 +147,7 @@ def steps(q):
     r = desk(scroll=3)
     check('scroll', [l for l in log('s') if l == 'axis'] == ['axis'] * 3, (r, log('s')[-4:]))
     r = desk(drag=[400, 185, 340, 145])
-    check('drag it by its title', near(box(B), (240, 160, 400, 240)), (r, box(B)))
+    check('drag it by its title', near(box(B), (240, 160, 400, 240)) and (r.get('over') or {}).get('id') == s, (r, box(B)))
 
     # キーと字
     n = len(log('s'))
@@ -171,6 +172,32 @@ def steps(q):
     said = low()
     time.sleep(5)
     check('words at the bottom of the screen, for a while', was == 0 and said > 60 and low() == 0, (was, said, low(), r))
+
+    # 声といっしょに: 1 秒に 1 字の声。鳴らすかわりに、その長さだけ待つ
+    chars = 'あいうえおかきく'
+    times = {'characters': list(chars), 'character_start_times_seconds': list(range(8)), 'character_end_times_seconds': list(range(1, 9))}
+    conf = 'player cat > /dev/null; sleep 8\nsource cat > /tmp/asked; cat /tmp/voice.json\n'
+    b64 = lambda s: 'echo %s | base64 -d' % base64.b64encode(s.encode()).decode()
+    sh('mkdir -p /tmp/cfg/ai.syui.os/voice; %s > /tmp/cfg/ai.syui.os/voice/config; { %s; head -c 768000 /dev/zero | base64 | tr -d "\\n"; %s; } > /tmp/voice.json' % (b64(conf), b64('{"audio_base64":"'), b64('","alignment":%s}\n' % json.dumps(times))))
+    r = desks({'say': chars, 'voice': True}, before='XDG_CONFIG_HOME=/tmp/cfg')[0]
+    lit = []
+    while len(lit) < 60 and not (len(lit) > 4 and lit[-1] == 0):
+        lit.append(low())
+    grow = [n for n in lit[:lit.index(max(lit)) + 1] if n]
+    check('  with a voice: they light up as they are said, and go', 'error' not in r and len(set(grow)) > 3 and grow == sorted(grow) and lit[-1] == 0, (r, lit, sh('cat /tmp/asked; aivoice')))
+
+    # かこみ
+    edge = lambda: (yellow(500, 296, 700, 300), yellow(494, 320, 700, 380))
+    was = edge()
+    r = desk(mark=[500, 300, 200, 100])
+    now = edge()
+    desk(mark=[])
+    time.sleep(0.5)
+    check('a frame around a place, not over it', was == (0, 0) and now[0] > 700 and 200 < now[1] < 500 and edge() == (0, 0), (was, now, edge(), r))
+    r = desk(win='s', mark=[])
+    now = (yellow(240, 156, 640, 160), yellow(236, 180, 240, 380))
+    desk(mark=[])
+    check('  around a window', now[0] > 1300 and now[1] > 700, (now, r))
 
     # 絵
     sh('rm -f /tmp/run/aish-desk.png')
@@ -238,6 +265,6 @@ def steps(q):
 if __name__ == '__main__':
     subprocess.run(['cargo', 'build', '-q', '--release', '--target', 'aarch64-unknown-linux-musl', '-p', 'aish-desk'], cwd=ROOT + '/shell', check=True)
     subprocess.run(['cargo', 'build', '-q', '--release', '--target', 'aarch64-unknown-linux-musl', '--bin', 'aish', '--bin', 'aibox'], cwd=ROOT + '/user', check=True)
-    wall.BINS = ['aiwm', 'aiterm', 'examples/wlprobe'] + [os.path.relpath(p, TGT) for p in (OUT('shell', 'aish-desk'), OUT('user', 'aish'), OUT('user', 'aibox'))]
+    wall.BINS = ['aiwm', 'aiterm', 'examples/wlprobe'] + [os.path.relpath(p, TGT) for p in (OUT('desktop', 'aivoice'), OUT('shell', 'aish-desk'), OUT('user', 'aish'), OUT('user', 'aibox'))]
     wall.CONF, wall.steps = CONF, steps
     wall.main()
