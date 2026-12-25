@@ -276,32 +276,54 @@ impl<W: Write> Write for Count<'_, W> {
     }
 }
 
-/// url を path へ、メモリにためずに書く。途中は path.part に置き、切れたら続きから (Range) 取りなおす。
+/// 続きから (Range) 取るとき、サーバーのものが前と同じかを見る印 (If-Range): 強い ETag か、なければ Last-Modified
+fn validator(headers: &Headers) -> Option<String> {
+    let get = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+    get("etag").filter(|t| t.starts_with('"')).or_else(|| get("last-modified"))
+}
+
+/// 206 の Content-Range が from から始まるか
+fn starts_at(headers: &Headers, from: u64) -> bool {
+    let range = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-range"));
+    range.and_then(|(_, v)| v.trim_start_matches("bytes").trim().split('-').next()?.parse().ok()) == Some(from)
+}
+
+/// url を path へ、メモリにためずに書く。途中は path.part に置き、切れたら続きから (Range) 取りなおす。サーバーのものが
+/// あいだに変わっていれば (path.part.tag に置いた印でくらべる)、はじめから。
 /// 進むたびに progress(書けたバイト数, 全体のバイト数 (わからなければ 0)) を呼ぶ。ディスクに届いてから path に置く
 #[allow(dead_code)]
 pub fn download(url: &str, tls: Option<Connector>, path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-    download_with(url, tls, &[], path, progress)
+    get_to(url, tls, &[], path, (true, false), progress)
 }
 
 /// download と同じだが、ディスクに届くのを待たない。使う前にいつも sha256 をくらべるもの (aipkg のパッケージ) に:
 /// 途中で電源が切れて中身が欠けても、合わずに取りなおす。遅い USB のディスクでは、待つのが数分になることがあった
 #[allow(dead_code)]
 pub fn download_checked_later(url: &str, tls: Option<Connector>, path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-    get_to(url, tls, &[], path, false, progress)
+    get_to(url, tls, &[], path, (false, true), progress)
 }
 
-/// download と同じだが、ヘッダーをつけて (registry の blob: Authorization)
+#[allow(dead_code)]
+/// download と同じだが、ヘッダーをつけて (registry の blob: Authorization。中身は digest でくらべる)
 pub fn download_with(url: &str, tls: Option<Connector>, extra: &[(String, String)], path: &str, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
-    get_to(url, tls, extra, path, true, progress)
+    get_to(url, tls, extra, path, (true, true), progress)
 }
 
-fn get_to(url: &str, tls: Option<Connector>, extra: &[(String, String)], path: &str, sync: bool, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
+/// checked: あとで中身を sha256 でくらべるので、同じものかわからなくても (サーバーが印をくれない) 続きから取ってよい
+fn get_to(url: &str, tls: Option<Connector>, extra: &[(String, String)], path: &str, (sync, checked): (bool, bool), progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
     use std::fs::{self, OpenOptions};
     let part = format!("{}.part", path);
+    let tag = format!("{}.tag", part);
     let mut last = io::Error::other("download failed");
     for _ in 0..5 {
-        let have = fs::metadata(&part).map_or(0, |m| m.len());
-        let (code, headers, mut r, u) = match open(url, tls, have, extra) {
+        let mut have = fs::metadata(&part).map_or(0, |m| m.len());
+        let mut extra = extra.to_vec();
+        match fs::read_to_string(&tag) {
+            Ok(t) if have > 0 && !t.contains(['\r', '\n']) => extra.push(("If-Range".into(), t)),
+            _ if checked => {}
+            _ => have = 0,
+        }
+        let (code, headers, mut r, u) = match open(url, tls, have, &extra) {
             Ok(x) => x,
             Err(e) => {
                 last = e;
@@ -310,12 +332,19 @@ fn get_to(url: &str, tls: Option<Connector>, extra: &[(String, String)], path: &
         };
         let mut f = match code {
             // 続きから
-            206 => OpenOptions::new().append(true).open(&part)?,
-            200 => fs::File::create(&part)?,
+            206 if starts_at(&headers, have) => OpenOptions::new().append(true).open(&part)?,
+            200 => {
+                let f = fs::File::create(&part)?;
+                match validator(&headers) {
+                    Some(t) => fs::write(&tag, t)?,
+                    None => drop(fs::remove_file(&tag)),
+                }
+                f
+            }
             // 範囲の外: .part がおかしいので、はじめから
-            416 => {
+            206 | 416 => {
                 fs::remove_file(&part)?;
-                last = io::Error::other(format!("{}: HTTP 416", u));
+                last = io::Error::other(format!("{}: HTTP {}", u, code));
                 continue;
             }
             // サーバーの一時的なエラーはやりなおす
@@ -337,6 +366,7 @@ fn get_to(url: &str, tls: Option<Connector>, extra: &[(String, String)], path: &
                 if sync {
                     f.sync_all()?;
                 }
+                let _ = fs::remove_file(&tag);
                 return fs::rename(&part, path);
             }
             // 切れた: 書けたところまで残して、続きから

@@ -1020,7 +1020,7 @@ fn pull(name: &str) -> io::Result<()> {
             continue;
         }
         let what = if i == 0 { "config".to_string() } else { format!("layer {}/{}", i, n - 1) };
-        println!("pull: {} {} ({} KiB)", what, &d[..19.min(d.len())], size / 1024);
+        println!("pull: {} {} ({} KiB)", what, d.get(..19).unwrap_or(d), size / 1024);
         let dst = st.blob(d)?;
         fs::create_dir_all(dst.parent().unwrap())?;
         let tmp = dst.with_extension(format!("tmp-{}", std::process::id()));
@@ -1038,7 +1038,7 @@ fn ls() {
     for (name, d) in ocistore::list(&st) {
         let size = ocistore::manifest(&st, &json!({"digest": d})).ok().map(|(m, _)| m["layers"].as_array().map_or(0, |l| l.iter().filter_map(|x| x["size"].as_u64()).sum::<u64>()));
         let size = size.map_or("?".to_string(), |s| format!("{:.1} MB", s as f64 / 1e6));
-        println!("{:<50} {} {}", name, &d[7..19.min(d.len())], size);
+        println!("{:<50} {} {}", name, d.get(7..19).unwrap_or(&d), size);
     }
 }
 
