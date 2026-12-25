@@ -91,6 +91,8 @@ main に push すると、arm64 の Ubuntu ランナーでこう動くよ。
 5. VM の中で: 短いたしかめ、C のテスト 181 個、sysdiff 800 ケースを Linux の答えとくらべる、`/proc/bkl` に `unlocked` がないこと
 6. `aios-aarch64.img.zst` と、`ai/repo` のパッケージから作った `aios-x86_64.img.zst` をリリース `latest` に置く（説明は版だけ）
 
+1 回 40 分ほど。動いているあいだに次の push が来ても、止めないよ。終わってから、待っているうちのいちばん新しいものが動く（前に待っていたものは cancelled になるけれど、その変更も新しいほうに入っている）。
+
 ### 配る（`bin/publish.sh`、`bin/gitea.sh`）
 
 CI が通るのを待ってから git.syui.ai にミラーして、base、aikernel、aiboot、aish-* のうち `ai/repo` のものが古いものを、aarch64 と x86_64 の両方で作りなおして push する。`ai/repo` へのコミットは GPG で署名する。
