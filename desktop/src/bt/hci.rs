@@ -125,6 +125,24 @@ pub mod ev {
     pub const LE_DHKEY: u8 = 0x09;
 }
 
+/// できごとの中身 b が、番号 code のものとして足りるか (足りないものを読むと、読む thread が終わってしまう)
+fn whole(code: u8, b: &[u8]) -> bool {
+    let least = match code {
+        ev::LE => match b {
+            [ev::LE_CONNECTED, 0, ..] => 12,
+            [ev::LE_PARAMS, ..] => 11,
+            _ => 2,
+        },
+        ev::KEY => 22,
+        ev::CONNECTED | ev::CONNECT_REQUEST | ev::PASSKEY => 10,
+        ev::NAME if b.first() == Some(&0) => 7,
+        ev::DISCONNECTED | ev::ENCRYPTED => 4,
+        ev::AUTH_DONE | ev::KEY_REFRESH => 3,
+        _ => 1,
+    };
+    b.len() >= least
+}
+
 impl Hci {
     /// 読む thread を起こす
     pub fn start(port: Port, msgs: Sender<Msg>) -> Arc<Hci> {
@@ -188,6 +206,9 @@ impl Hci {
             }
             Packet::Event(b) => (b[0], b[2..].to_vec()),
         };
+        if !whole(code, &b) {
+            return;
+        }
         match code {
             ev::COMMAND_DONE => self.answer(u16at(&b, 1), b.get(3).map_or(Ok(vec![]), |&s| if s == 0 { Ok(b[4..].to_vec()) } else { Err(s) })),
             ev::COMMAND_STATUS => self.answer(u16at(&b, 2), if b[0] == 0 { Ok(vec![]) } else { Err(b[0]) }),
@@ -359,5 +380,17 @@ impl Hci {
         self.rooms.lock().unwrap().gone = true;
         self.freed.notify_all();
         self.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_events() {
+        assert!(!whole(ev::ENCRYPTED, &[0, 1, 0]) && whole(ev::ENCRYPTED, &[0, 1, 0, 1]));
+        assert!(!whole(ev::LE, &[ev::LE_CONNECTED, 0, 1]) && whole(ev::LE, &[ev::LE_CONNECTED, 0x3c]));
+        assert!(!whole(ev::NAME, &[0]) && whole(ev::NAME, &[4]) && !whole(ev::INQUIRY_DONE, &[]));
     }
 }

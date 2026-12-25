@@ -245,7 +245,8 @@ impl Classic<'_> {
                 let (local, flags) = (u16at(b, 0), u16at(b, 2));
                 let Some(i) = self.chans.iter().position(|c| c.local == local) else {
                     // 口がない
-                    return self.sign(1, id, &[2, 0, b[0], b[1], 0, 0]);
+                    let [lo, hi] = local.to_le_bytes();
+                    return self.sign(1, id, &[2, 0, lo, hi, 0, 0]);
                 };
                 let (mut no, mut odd) = (vec![], vec![]);
                 let mut o = b.get(4..).unwrap_or(&[]);
