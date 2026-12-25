@@ -72,7 +72,17 @@ pub struct Net {
 impl Drop for Net {
     fn drop(&mut self) {
         LO.get().remove(&self.id);
+        if let Some(f) = *NET_GONE.get() {
+            f(self.id);
+        }
     }
+}
+
+/// NET の namespace がなくなったときに呼ぶもの (gate.rs)
+static NET_GONE: crate::cell::Early<Option<fn(u64)>> = crate::cell::Early::new(None);
+
+pub fn register_net_gone(f: fn(u64)) {
+    NET_GONE.set(Some(f));
 }
 
 /// 分けた NET の lo: New ははじめ (DOWN、番地なし)、Up、Down は UP のあと DOWN (127.0.0.1/8 と local の道は残る)

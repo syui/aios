@@ -427,6 +427,8 @@ pub struct Inet {
     /// 外 (eth0 の向こう) とのもの: smoltcp のソケット (TCP のつながり、UDP の口) と、外からつないでくるものを待つ口
     ext: Option<SocketHandle>,
     ext_listen: Option<Vec<SocketHandle>>,
+    /// 分けた NET の、このポートにわたした口 (gate.rs の GATE_PORT)
+    gate: Option<(u64, u16)>,
     /// listen: SYN cookie をさいごに出した時刻 (起動からの ns。0 はまだ)
     cookie_at: u64,
     /// fstat に見せるもの (Linux の sockfs の inode)
@@ -768,6 +770,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         minttl: 0,
         ext: None,
         ext_listen: None,
+        gate: None,
         cookie_at: 0,
         ino: crate::unix::new_ino(),
         uid,
@@ -910,7 +913,8 @@ fn route(netns: u64, daddr: u32, saddr: u32) -> Result<(u32, u32, bool), i64> {
         // local の道の prefsrc (secondary の番地へは primary から)
         return Ok((daddr, if saddr != 0 { saddr } else { net::src4(daddr) }, true));
     }
-    if netns != 0 || net::get().is_none() || eth() == 0 {
+    // 分けた NET からは、あけた口だけ (gate.rs。ポートは ext_connect と ext_udp_send が見る)
+    if (netns != 0 && !crate::gate::may_send(netns, daddr, None)) || net::get().is_none() || eth() == 0 {
         return Err(-ENETUNREACH);
     }
     // 送り元は道の prefsrc (netlink で足した番地があれば、あて先の網のもの)
@@ -1135,6 +1139,9 @@ fn owners(netns: u64, tcp: bool, port: u16) -> Vec<InetRef> {
 
 /// そのポートにだれもいないか (空いているポートを探すとき: 中身は写さない)
 fn port_free(netns: u64, tcp: bool, port: u16) -> bool {
+    if netns == 0 && out_busy(tcp, port) {
+        return false;
+    }
     let k = (netns, tcp, port);
     let Some(v) = ports().get_mut(&k) else { return true };
     if v.values().any(|w| w.strong_count() > 0) {
@@ -1142,6 +1149,86 @@ fn port_free(netns: u64, tcp: bool, port: u16) -> bool {
     }
     ports().remove(&k);
     true
+}
+
+/// 分けた NET の中のソケットが、外と話すのに使っている外のポート (中のポートとは別の番号: 外のものや、ほかの NET の中のものと
+/// ぶつからないように)
+static OUT_PORTS: Bkl<BTreeMap<(bool, u16), W>> = Bkl::new(BTreeMap::new());
+
+fn out_busy(tcp: bool, port: u16) -> bool {
+    let m = OUT_PORTS.get();
+    let Some(w) = m.get(&(tcp, port)) else { return false };
+    if w.upgrade().is_some_and(|u| u.try_borrow().is_ok_and(|s| s.ext.is_some())) {
+        return true;
+    }
+    m.remove(&(tcp, port));
+    false
+}
+
+/// u のために外のポートを 1 つ (なければ EADDRNOTAVAIL)。閉じたあと送り終わりを待っているもの (net::orphan) のポートも避ける
+fn out_port(u: &InetRef, tcp: bool) -> Result<u16, i64> {
+    let n = net::get().ok_or(-ENETUNREACH)?;
+    let range = (PORT_HI - PORT_LO) as u32 + 1;
+    let start = crate::rand::u32() % range;
+    let draining = |p: u16| n.sockets.iter().any(|(_, s)| matches!(s, smoltcp::socket::Socket::Tcp(t) if t.local_endpoint().is_some_and(|e| e.port == p)));
+    let p = (0..range).map(|i| PORT_LO + ((start + i) % range) as u16).find(|&p| port_free(0, tcp, p) && !(tcp && draining(p))).ok_or(-EADDRNOTAVAIL)?;
+    OUT_PORTS.get().insert((tcp, p), Rc::downgrade(u));
+    Ok(p)
+}
+
+/// 分けた NET にわたした外のソケット (GATE_PORT)
+static GATED: Bkl<Vec<W>> = Bkl::new(Vec::new());
+
+/// 外のポート port への口のうち、opens が受けると言うもの: 中の (NET, ポート)
+fn gate_at(port: u16, opens: impl Fn(&Inet) -> bool) -> Option<(u64, u16)> {
+    GATED.get().iter().filter_map(|w| w.upgrade()).find_map(|h| h.try_borrow().ok().and_then(|h| h.gate.filter(|_| h.num == port && opens(&h))))
+}
+
+/// 中のポートにわたされた、外のソケット
+fn gate_of(netns: u64, port: u16) -> Option<InetRef> {
+    GATED.get().iter().filter_map(|w| w.upgrade()).find(|h| h.try_borrow().is_ok_and(|h| h.gate == Some((netns, port))))
+}
+
+/// 中どうしのつなぎで、その NET にはだれも listen していないとき: 外の口なら分けた NET の中のものへ、分けた NET の 127.0.0.1 の
+/// つないだ口 (--link) なら外のものへ (それが、ほかの分けた NET にわたした口でもよい)
+fn gate_listener(netns: u64, daddr: u32, dport: u16) -> Option<InetRef> {
+    let lo = crate::netlink::LO_INDEX;
+    let (addr, port) = if netns == 0 {
+        (daddr, dport)
+    } else if daddr >> 24 == 127 {
+        crate::gate::link(netns, dport)?
+    } else {
+        return None;
+    };
+    if netns != 0 && let Some(l) = lookup_listener(0, addr, port, iif4(0, addr)) {
+        return Some(l);
+    }
+    let (net, inner) = gate_at(port, |h| h.rcv_saddr == 0 || h.rcv_saddr == addr)?;
+    lookup_listener(net, LOOPBACK, inner, lo)
+}
+
+/// setsockopt の SOL_AIOS: 外の NET のソケット u で、いまのプロセスの分けた NET の口をあける (gate.rs)
+fn gate_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
+    let Some(netns) = crate::ns::net().filter(|_| u.borrow().net == 0) else { return Err(-ENOPROTOOPT) };
+    if !crate::ns::net_admin() {
+        return Err(-EPERM);
+    }
+    match opt {
+        crate::gate::GATE_OUT => crate::gate::set_out(netns, val)?,
+        crate::gate::GATE_PORT if val.len() >= 4 => {
+            let inner = u16::try_from(u32::from_le_bytes(val[..4].try_into().unwrap())).ok().filter(|&p| p != 0).ok_or_else(|| crate::why::inval())?;
+            let mut s = u.borrow_mut();
+            if !s.tcp || s.family != AF_INET || s.num == 0 || s.state != St::Close || s.gate.is_some() || gate_of(netns, inner).is_some() {
+                return Err(crate::why::inval());
+            }
+            s.gate = Some((netns, inner));
+            let v = GATED.get();
+            v.retain(|w| w.strong_count() > 0);
+            v.push(Rc::downgrade(u));
+        }
+        _ => return Err(-ENOPROTOOPT),
+    }
+    Ok(0)
 }
 
 fn hash_port(u: &InetRef, port: u16) {
@@ -1461,6 +1548,9 @@ fn reuse_peer(me: &Me, o: &Inet) -> bool {
 /// 同じ持ち主なら、そろっていれば (reuseport_match) ぶつからないで終わり、そろわなければそれはとばして続ける (7.4-rc5
 /// から。rc4 までは、はじめに重なったそれだけで決めたので、あとのぶつかるものを見のがした)
 fn conflicts(me: &Me, u: &InetRef, port: u16) -> bool {
+    if me.net == 0 && out_busy(me.tcp, port) {
+        return true;
+    }
     let list = owners(me.net, me.tcp, port);
     if me.tcp {
         return list.iter().filter(|o| !Rc::ptr_eq(o, u)).any(|o| {
@@ -1567,7 +1657,7 @@ pub fn bind(u: &InetRef, a: &[u8]) -> R {
     if !(addr == 0 || is_local(addr, netns) || special || freebind) {
         return Err(-EADDRNOTAVAIL);
     }
-    if port != 0 && port < PRIV_PORT && !proc::current_cred_ref().capable(crate::cred::CAP_NET_BIND_SERVICE) {
+    if port != 0 && port < PRIV_PORT && !crate::gate::low_ports(netns) && !proc::current_cred_ref().capable(crate::cred::CAP_NET_BIND_SERVICE) {
         return Err(-EACCES);
     }
     {
@@ -1625,7 +1715,7 @@ fn bind6(u: &InetRef, a: &[u8]) -> R {
     if v6_multicast(addr) && tcp {
         return Err(crate::why::inval());
     }
-    if port != 0 && port < PRIV_PORT && !proc::current_cred_ref().capable(crate::cred::CAP_NET_BIND_SERVICE) {
+    if port != 0 && port < PRIV_PORT && !crate::gate::low_ports(netns) && !proc::current_cred_ref().capable(crate::cred::CAP_NET_BIND_SERVICE) {
         return Err(-EACCES);
     }
     {
@@ -2035,7 +2125,7 @@ fn syn(u: &InetRef, in_call: bool) {
         wake_async(u, crate::fasync::POLL_OUT);
         return;
     }
-    let found = if v6 { lookup_listener6(netns, daddr6, dport, dif) } else { lookup_listener(netns, daddr, dport, dif) };
+    let found = if v6 { lookup_listener6(netns, daddr6, dport, dif) } else { lookup_listener(netns, daddr, dport, dif).or_else(|| gate_listener(netns, daddr, dport)) };
     let Some(l) = found.map(|l| tcp_reuse_pick(u, l, fwd, sport, dport, isn, adv(my_mss) as u16)) else {
         // だれもいない: カーネルが返す RST (tcp_v4_send_reset) も決まりを通る。落ちれば SYN をやりなおす
         if fw && !fw_tcp(None, back, dport, sport, crate::nfhook::RST | crate::nfhook::ACK, 0, isn.wrapping_add(1), 0, false) {
@@ -5599,7 +5689,8 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         net::drop_sent(dev == crate::netlink::LO_INDEX, 42 + data.len());
         return Ok(len as i64);
     }
-    let fw = netns == 0 && crate::nfhook::active();
+    // 分けた NET から外へ出るものも、外のファイアウォールを通る (外のポートで)
+    let fw = (netns == 0 || !local) && crate::nfhook::active();
     if netns == 0 && is_multicast(daddr) {
         return mc4_send(u, &cm, &data, saddr, daddr, dport, fw, mp).map(|_| len as i64);
     }
@@ -5609,6 +5700,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 let s = u.borrow();
                 (s.sport, s.tos, s.uc_ttl)
             };
+            let sport = if netns != 0 { gate_udp(u, daddr, dport)? } else { sport };
             let t = ttl.unwrap_or(if my_ttl < 0 { 64 } else { my_ttl as u8 });
             let src = if saddr >> 24 == 127 || saddr == 0 { net::src4(daddr) } else { saddr };
             if !fw_udp(u, src, sport, daddr, dport, &data, tos.unwrap_or(my_tos), t, false)? {
@@ -6962,6 +7054,7 @@ pub fn setsockopt(u: &InetRef, level: i32, opt: i32, val: &[u8]) -> R {
     }
     match level {
         SOL_SOCKET => sol_socket_set(u, opt, val),
+        crate::gate::SOL_AIOS => gate_set(u, opt, val),
         // TCP_CONGESTION: 名前 (TCP_CA_NAME_MAX - 1 の 15 バイトまで、NUL で終わる)。cubic と reno のほかは ENOENT
         // (Linux の tcp_set_congestion_control: aios はほかのものを持たない)
         IPPROTO_TCP if tcp && opt == 13 => {
@@ -8517,7 +8610,11 @@ fn udp_sock(h: SocketHandle) -> &'static mut udp::Socket<'static> {
 /// 外から届きうるか (分けていない NET で、0.0.0.0 か eth0 のアドレスに bind したもの。IPv6 は :: か eth0 の IPv6 の
 /// 番地に bind したもの)
 fn reachable_from_outside(s: &Inet) -> bool {
-    if s.net != 0 || net::get().is_none() || (s.dev_if != 0 && s.dev_if != crate::netlink::ETH_INDEX) {
+    // 分けた NET の中のもの: 外の口をわたされたポートの TCP だけ
+    if s.net != 0 {
+        return s.tcp && gate_of(s.net, s.num).is_some_and(|h| h.try_borrow().is_ok_and(|h| h.net == 0 && reachable_from_outside(&h)));
+    }
+    if net::get().is_none() || (s.dev_if != 0 && s.dev_if != crate::netlink::ETH_INDEX) {
         return false;
     }
     if s.v6 || (s.family == AF_INET6 && s.v6only) {
@@ -8533,11 +8630,17 @@ fn ip6(a: u128) -> IpAddress {
 
 fn ext_connect(u: &InetRef) -> Result<(), i64> {
     let n = net::get().ok_or(-ENETUNREACH)?;
-    let h = n.sockets.add(ext_socket(&u.borrow()).ok_or(-ENOBUFS)?);
-    let (daddr, dport, sport, v6, saddr6, daddr6) = {
+    let (netns, daddr, dport, mut sport, v6, saddr6, daddr6) = {
         let s = u.borrow();
-        (s.daddr, s.dport, s.num, s.v6, s.saddr6, s.daddr6)
+        (s.net, s.daddr, s.dport, s.num, s.v6, s.saddr6, s.daddr6)
     };
+    if netns != 0 {
+        if v6 || !crate::gate::may_send(netns, daddr, Some(dport)) {
+            return Err(-ENETUNREACH);
+        }
+        sport = out_port(u, true)?;
+    }
+    let h = n.sockets.add(ext_socket(&u.borrow()).ok_or(-ENOBUFS)?);
     // IPv6 は送り元も決めて (route6 がえらんだもの)
     let local = IpListenEndpoint { addr: v6.then(|| ip6(saddr6)), port: sport };
     let ep = if v6 { IpEndpoint::new(ip6(daddr6), dport) } else { IpEndpoint::new(IpAddress::Ipv4(ipv4(daddr)), dport) };
@@ -8937,14 +9040,21 @@ fn ext_rebind(u: &InetRef) {
 
 /// UDP の外との口: bind したポートで smoltcp の UDP のソケットを
 fn ext_udp_bind(u: &InetRef) {
-    let (ok, port, ttl, version) = {
+    let (ok, port) = {
         let s = u.borrow();
-        let version = if s.family != AF_INET6 { Some(IpVersion::Ipv4) } else { s.v6only.then_some(IpVersion::Ipv6) };
-        (!s.tcp && s.ext.is_none() && s.num != 0 && reachable_from_outside(&s), s.num, s.uc_ttl, version)
+        (!s.tcp && s.ext.is_none() && s.num != 0 && reachable_from_outside(&s), s.num)
     };
-    if !ok {
-        return;
+    if ok {
+        ext_udp_open(u, port);
     }
+}
+
+fn ext_udp_open(u: &InetRef, port: u16) {
+    let (ttl, version) = {
+        let s = u.borrow();
+        let v4 = s.family != AF_INET6 || s.net != 0;
+        (s.uc_ttl, if v4 { Some(IpVersion::Ipv4) } else { s.v6only.then_some(IpVersion::Ipv6) })
+    };
     let Some(n) = net::get() else { return };
     let boxed = |n, bytes| udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; n], alloc::vec![0; bytes]);
     // どちらも IPv6 のいちばん大きいデータグラム (65527) が入るように。受けるほうは、読み手が起きるまでにつづけて来る分も
@@ -8999,6 +9109,10 @@ fn ext_udp_pull(u: &InetRef) {
             }
             _ => continue,
         };
+        // 分けた NET の中のものは、出てよいところからだけ
+        if s.net != 0 && !crate::gate::may_send(s.net, d.from.0, Some(d.from.1)) {
+            continue;
+        }
         // connect したものは、その相手からのものだけ
         if s.state == St::Established && s.dport != 0 && (s.dport != meta.endpoint.port || (d.v6.is_some() && s.daddr6 != d.v6.unwrap().0)) {
             continue;
@@ -9027,8 +9141,22 @@ fn ext_udp_pull(u: &InetRef) {
     }
 }
 
-fn ext_udp_send(u: &InetRef, data: &[u8], daddr: u32, dport: u16, ttl: Option<u8>, ts: Option<(u32, u32)>) -> Result<(), i64> {
+/// 分けた NET の中の UDP が daddr の dport へ出てよければ、外のポートを (送ってはじめて持つ)
+fn gate_udp(u: &InetRef, daddr: u32, dport: u16) -> Result<u16, i64> {
+    if !crate::gate::may_send(u.borrow().net, daddr, Some(dport)) {
+        return Err(-ENETUNREACH);
+    }
     if u.borrow().ext.is_none() {
+        ext_udp_open(u, out_port(u, false)?);
+    }
+    let h = u.borrow().ext.ok_or(-ENETUNREACH)?;
+    Ok(udp_sock(h).endpoint().port)
+}
+
+fn ext_udp_send(u: &InetRef, data: &[u8], daddr: u32, dport: u16, ttl: Option<u8>, ts: Option<(u32, u32)>) -> Result<(), i64> {
+    if u.borrow().net != 0 {
+        gate_udp(u, daddr, dport)?;
+    } else if u.borrow().ext.is_none() {
         ext_udp_bind(u);
     }
     let Some(h) = u.borrow().ext else { return Ok(()) };
@@ -9165,14 +9293,16 @@ fn ext_listen(u: &InetRef) {
     s.ext_listen = Some(l);
 }
 
-/// local に外から来たつながりを受ける listen。SO_REUSEPORT でいくつもあれば、相手の番地とポートで (Linux の
-/// reuseport_select_sock)
+/// local に外から来たつながりを受ける listen。分けた NET にわたした口 (gate.rs) なら、その中のもの。SO_REUSEPORT でいくつも
+/// あれば、相手の番地とポートで (Linux の reuseport_select_sock)
 fn ext_listener(local: IpEndpoint, remote: IpEndpoint) -> Option<InetRef> {
-    let m = listeners().get(&(0, local.port))?;
-    let takes = |s: &Inet| {
+    let opens = |s: &Inet| {
         let (addr, version) = ext_door(s);
-        s.ext_listen.is_some() && addr.is_none_or(|a| a == local.addr) && version.is_none_or(|v| v == local.addr.version())
+        addr.is_none_or(|a| a == local.addr) && version.is_none_or(|v| v == local.addr.version())
     };
+    let gate = gate_at(local.port, opens);
+    let m = listeners().get(&gate.unwrap_or((0, local.port)))?;
+    let takes = |s: &Inet| s.state == St::Listen && s.ext_listen.is_some() && (gate.is_some() || opens(s));
     let all = || m.values().filter_map(|w| w.upgrade()).filter(|u| u.try_borrow().is_ok_and(|s| takes(&s)));
     let n = all().count();
     all().nth(if n > 1 { conn_hash(local, remote) as usize % n } else { 0 })

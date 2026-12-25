@@ -65,7 +65,7 @@ docker なしで aios の上だけで作るなら docker/serve.json (add。静�
 したら musl の libc.so と libgcc_s も入る):
 
 ```bash
-cd docker && cargo build --release && ap image -o serve.tar serve.json && aibox --image ./serve.tar
+cd docker && cargo build --release && ap image -o serve.tar serve.json && aibox -p 127.0.0.1:8080:8080 --image ./serve.tar
 ```
 
 ## CI (image.yml)
@@ -181,8 +181,8 @@ ap image pull NAME... / ap image ls / ap image rm NAME...                       
   `--uname aios` で aios の形のまま
 - 動かしかた: ユーザーの namespace で外の自分を image の User に、マウントの namespace で根を読むだけに bind して chroot。
   /tmp は空の tmpfs、/dev は空の tmpfs に null zero full random urandom tty、/etc/hosts と /etc/resolv.conf は外のもの、
-  家が空なら tmpfs、`-b HOST:PATH[:ro]`。PID、UTS (ホスト名は image の名前)、IPC も分け、`--no-net` なら NET も (lo だけ。
-  `-n PORT` でその口だけ)。書けるのは /tmp、/dev、家、`-b` だけ (landlock。根は EROFS)。seccomp はいつもの DEFAULT_DENY に
+  家が空なら tmpfs、`-b HOST:PATH[:ro]`。PID、UTS (ホスト名は image の名前)、IPC、NET も分ける (下の「ネットワーク」)。
+  書けるのは /tmp、/dev、家、`-b` だけ (landlock。根は EROFS)。seccomp はいつもの DEFAULT_DENY に
   Docker の既定が止めるものも (下の「守り」)。環境は image の Env と PATH・HOME・HOSTNAME・TERM、`-e K[=V]`。
   `-u USER[:GROUP]`、`--entrypoint CMD`。終わりの番号とシグナルは中のものと同じ (SIGTERM なら 143)
 - 使うカーネルのもの (ユーザーの namespace の中の chroot、ファイルの bind マウント、tmpfs の持ち主、chroot の中の
@@ -192,6 +192,29 @@ ap image pull NAME... / ap image ls / ap image rm NAME...                       
 - はかったもの (2026-11-12、aios の VM): aios-node を pull して (54 MB) 動かすまで 10〜25 秒、2 回めからは `node -e 0` まで
   0.6〜0.8 秒、Alpine の `true` は 0.01 秒
 - のこり: overlay がないので根は読むだけ (書くのは /tmp、家、-b、--tmpfs)
+
+### ネットワーク
+
+image ごとに NET を分け、頼んだ口だけをあける (user/src/lib/netgate.rs と kernel/src/gate.rs)。中継のプロセスも veth も NAT もなく、
+中のソケットがそのまま外とつながるので、速さは分けないときと同じ。
+
+```sh
+aibox -p 8080:3000 --image IMAGE                  # 外の 8080 を中の 3000 へ (docker の -p と同じ。0.0.0.0 に)
+aibox -p 127.0.0.1:5432:5432 --image POSTGRES     # この機械の中からだけ
+aibox --link 5432:5432 --image APP                # 中の 127.0.0.1:5432 が、この機械の 127.0.0.1:5432 (上の Postgres) に
+aibox --allow 192.168.1.20:9000 --image APP       # LAN の 1 つへ (IP[/N][:PORT])
+aibox --net none --image APP                      # どこへも出ない (--no-net も同じ。-p、--link、--allow は効く)
+aibox --net host --image APP                      # 分けない
+```
+
+- 言わなければ (`--net out`)、出られるのはインターネットの番地と、/etc/resolv.conf のネームサーバーの 53 番だけ。この機械の番地と
+  127.0.0.1、つながっている LAN、内向きの番地 (10/8、172.16/12、192.168/16、100.64/10、169.254/16 など) へは道がない
+  (ENETUNREACH)。中のものが乗っとられても、となりのサービスやルーター、クラウドの 169.254.169.254 にはとどかない
+- `-p` の口は、image を起こす人が bind する (1024 より下は root だけ。使われていれば 125 で終わる)。image が終われば閉じる
+- 決めるのは起こすときの 1 度だけで、中からは広げられない
+- 中では、cap がなくても 1024 より下のポートを listen できる (docker と同じ)
+- 出るものも入るものも、この機械のファイアウォール (nftables) を通る
+- まだ: UDP の `-p`、IPv6 (どちらも todo の image-net-rest)。`ss` には、`-p` の口が出ない
 
 ### 守り
 
@@ -210,7 +233,8 @@ docker/compose.yml に書いてある守りが、`aibox --image` では何も言
 | `cpus` | `--cpus 1.0` | 限りなし |
 | `ulimits` | `--ulimit nofile=1024[:HARD]` | core だけ 0 |
 | `init: true` | `--init` | なし (CMD が中の 1 番) |
-| `networks`、`ports`、`sysctls` | `--no-net`、`-n PORT` | NET は外と同じ (todo の image-net) |
+| `ports` | `-p [IP:]HOST:PORT` | 外からは入れない |
+| `networks` | `--link`、`--allow`、`--net` | 分ける。インターネットへは出られ、この機械のサービスと LAN にはとどかない |
 | `healthcheck`、`restart` | aios の service の unit で | |
 
 - メモリとプロセスと CPU の上限は、aiosd (root のサービス) が cgroup v2 の入れもの `/sys/fs/cgroup/box-UID-N` で
