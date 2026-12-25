@@ -414,7 +414,9 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
   あとなので、手で決めた番地 (.network のファイル) は networkd -w (networkd.service) が、出てくるのを待ってつける。つないだり
   抜いたりは、いつでも: 抜くと eth0 と番地、道、近所の表が消えて (RTM_DELLINK)、先に待っているサーバーはそのまま、つぎに
   つないだ口でも待つ。DHCP と IPv6 の番地はリンクが上がってから。PHY は
-  1 秒ごとに (Linux の phylib と同じ) 読み、切れたらリセットしてはじめから決めなおす。QEMU (線の
+  1 秒ごとに (Linux の phylib と同じ) 読み、切れたらリセットしてはじめから決めなおす。Linux とちがって PAUSE (802.3x の
+  流れの制御) は使わない: 相手にできると言わず、MAC にも入れない。受けとるカーネルが止まると、チップは入れ物がいっぱいの
+  まま PAUSE を出しつづけ、同じスイッチのほかの機械まで送れなくなるので。あふれた分は捨て、TCP が送りなおす。QEMU (線の
   速さにはしばられない) での受けは EHCI で 30 MB/s、xHCI で 15 MB/s、送りは xHCI で 14 MB/s、EHCI で 2 MB/s (QEMU の EHCI は 1 ms
   ごとに進み、aios の TCP はその 1 回に 1 つか 2 つずつ出すので)。本物 (AX88772A、
   EHCI) では、ssh で送り 10.9 MB/s、受け 11.6 MB/s (100 Mbps の線いっぱい)。まだ: 外の PHY を使うもの、AX88172 と AX88178、眠ること、ethtool、口を 2 つ。test/x86-usb-net.py (QEMU にはない装置なので
