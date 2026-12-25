@@ -326,8 +326,10 @@ F_GETFL は、64 ビットの Linux がいつも足す O_LARGEFILE を見せる�
 ### oom_score_adj
 
 /proc/PID/oom_score_adj (-1000..1000) と下限 (signal->oom_score_adj_min)、oom_adj (-17..15、kmsg に deprecated)、oom_score。
-下限より下げるのは CAP_SYS_RESOURCE。OOM のとき (oom.rs) も Linux と同じく badness (持っているページ + oom_score_adj × 全部の
-ページ / 1000) のいちばん大きいものを選び、-1000 は選ばない (Linux はスワップに出したページとページ表も足す)。
+下限より下げるのは CAP_SYS_RESOURCE。変えると、アドレス空間を分けあうほかのプロセス (CLONE_VM の子) も同じになる。OOM のとき (oom.rs) も Linux と同じく badness (持っているページ + oom_score_adj × 全部の
+ページ / 1000) のいちばん大きいものを選び、-1000 は選ばない (Linux はスワップに出したページとページ表も足す)。殺すときは、アドレス空間を分けあうプロセスもいっしょに。
+親のメモリを借りているだけの vfork の子 (Proc::vfork_child。exec するまで) は、選ばず (oom_score は 0)、oom_score_adj も自分の
+もの。持ち主がみな終わっていれば、ふつうに数える。memory.oom.group で入れものごと殺すときも、その子だけ (Linux 7.5)。test/oomshare.c。
 test/procknobs.c は Linux 7.4 と 15 行同じ。
 
 ### ほかのファイル

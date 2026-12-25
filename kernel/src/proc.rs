@@ -943,6 +943,9 @@ pub struct Proc {
     set_child_tid: usize,
     /// CLONE_VFORK で作られた子: exec か終わりまで待っている親の pid (なければ 0)
     pub vfork_parent: u32,
+    /// CLONE_VM | CLONE_VFORK で作られて、まだ exec していないプロセス (代表スレッドに置く): アドレス空間を借りているだけ
+    /// (Linux 7.5 の signal->vfork_child。oom.rs)
+    pub vfork_child: bool,
     /// 代表でないスレッドが execve した (代表スレッドに置く): 代表スレッドが check_killed でそのプログラムになって続ける
     /// (Linux と同じく PID はそのまま、親から見て終わらない)
     exec_takeover: Option<alloc::boxed::Box<Takeover>>,
@@ -1207,6 +1210,7 @@ impl Proc {
         audit: None,
         set_child_tid: 0,
         vfork_parent: 0,
+        vfork_child: false,
         exec_takeover: None,
         prefork: None,
         no_restart: false,
@@ -2180,6 +2184,13 @@ pub fn rlimit(p: &Proc, r: usize) -> [u64; 2] {
     t.as_ref().map_or_else(|| default_rlimits()[r], |t| t[r])
 }
 
+impl Proc {
+    /// 番号 id のアドレス空間 (Mm::id) で動いているか
+    pub fn has_mm(&self, id: u64) -> bool {
+        self.mm.as_ref().is_some_and(|m| m.get().id == id)
+    }
+}
+
 /// p のスレッドグループの (oom_score_adj, oom_score_adj_min)
 pub fn oom_adj(p: &Proc) -> (i16, i16) {
     let l = if p.thread { find_leader_any(p.tgid) } else { None };
@@ -2187,16 +2198,31 @@ pub fn oom_adj(p: &Proc) -> (i16, i16) {
     (l.oom_score_adj, l.oom_score_adj_min)
 }
 
-/// p のスレッドグループの oom_score_adj (と min) を変える
+/// p のスレッドグループの oom_score_adj (と min) を変える。同じアドレス空間のほかのプロセスのも (Linux の __set_oom_adj: 殺すときは
+/// いっしょなので)。借りているだけの vfork の子は、自分のものを持つ
 pub fn set_oom_adj(p: &mut Proc, adj: i16, min: Option<i16>) {
+    let set = |l: &mut Proc| {
+        l.oom_score_adj = adj;
+        if let Some(m) = min {
+            l.oom_score_adj_min = m;
+        }
+    };
+    let tgid = p.tgid;
     let l = if p.thread { find_leader_any(p.tgid) } else { None };
     let l = match l {
         Some(l) => l,
         None => p,
     };
-    l.oom_score_adj = adj;
-    if let Some(m) = min {
-        l.oom_score_adj_min = m;
+    set(l);
+    if l.vfork_child || l.kthread {
+        return;
+    }
+    if let Some(id) = l.mm.as_ref().map(|m| m.get().id) {
+        each_leader(|q| {
+            if q.tgid != tgid && q.tgid != 1 && !q.kthread && !q.vfork_child && q.has_mm(id) {
+                set(q);
+            }
+        });
     }
 }
 
@@ -4156,6 +4182,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     let vfork = flags & CLONE_VFORK != 0;
     if vfork {
         child.vfork_parent = parent.pid;
+        child.vfork_child = flags & CLONE_VM != 0 && !child.thread;
     }
     let chan = vfork_chan(child);
     // ptrace されていて、その種類の知らせ (PTRACE_O_TRACEFORK / VFORK / CLONE) を頼まれていれば、子も同じ tracer に
@@ -4396,6 +4423,7 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
         m.get().pt.release_deferred();
     }
     // vfork の子: 親のメモリを離れたので、親は動ける
+    p.vfork_child = false;
     vfork_done(p);
     // files を他と共有していたなら切り離す
     let files = Shared::new(p.files().clone());
