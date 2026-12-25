@@ -135,6 +135,8 @@ zig_env() {
   fi
   zig_fix_libc "$dir/lib"
   export PATH=$dir:$PATH
+  # Zig の lib (libc++ と musl のヘッダ)。zig のとなりを探しても、下の包みのとなりなので、ない
+  export ZIG_LIB=$dir/lib
   # できたもの (__FILE__、デバッグ情報) に、作ったマシンの場所を残さない。CFLAGS に書くと、それを覚えるもの
   # (curl-config など) に残るので、zig を包む
   if [ -n "$srcdir" ]; then

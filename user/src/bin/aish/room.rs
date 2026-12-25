@@ -186,7 +186,7 @@ pub fn tool(name: &str, tools: &[String]) -> Value {
     }
     if name == OUTSIDE {
         with(|p| p.now = OUTSIDE.into());
-        return json!({ "room": OUTSIDE, "pwd": std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default() });
+        return json!({ "room": OUTSIDE, "pwd": crate::bytes::cwd() });
     }
     with(|p| match p.link(name) {
         Ok(l) => {

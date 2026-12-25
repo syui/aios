@@ -69,6 +69,8 @@ impl BookLock {
     fn take(&'static self) -> BookGuard {
         let c = crate::smp::id();
         if !crate::smp::fs_shared_here() {
+            // ext4 のロックを持たずに来ると、いっしょに持っているほかの CPU と同じ表をさわる
+            debug_assert!(crate::smp::fs_owned_here(), "extfs: book lock {} wanted without the ext4 lock", self.rank);
             return BookGuard(None);
         }
         let me = c + 1;
@@ -411,6 +413,9 @@ const RO_LARGE_FILE: u32 = 0x2;
 const RO_HUGE_FILE: u32 = 0x8;
 const RO_GDT_CSUM: u32 = 0x10;
 const RO_DIR_NLINK: u32 = 0x20;
+/// リンクの数の上限 (EXT4_LINK_MAX)
+const LINK_MAX: u16 = 65000;
+const EMLINK: i64 = 31;
 const RO_EXTRA_ISIZE: u32 = 0x40;
 const RO_METADATA_CSUM: u32 = 0x400;
 const INCOMPAT_READ: u32 = INCOMPAT_FILETYPE | INCOMPAT_RECOVER | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_FLEX_BG | INCOMPAT_CSUM_SEED | INCOMPAT_LARGEDIR;
@@ -1237,6 +1242,8 @@ pub struct ExtFs {
     /// ファイルの大きさの上限 (Linux の ext4_max_size: extent の論理ブロックは 32 ビット。huge_file がなければ
     /// i_blocks (512 バイト単位、32 ビット) でも決まる)
     max_bytes: u64,
+    /// ディレクトリのリンクの数があふれてもよい (RO_COMPAT の dir_nlink)
+    dir_nlink: bool,
     /// 書けない (未対応の機能、回復の要るジャーナル)
     ro: bool,
     /// ちぎれずに書ける大きさ (Linux の s_awu_min と s_awu_max: ext4_atomic_write_init)。できなければ (0, 0)
@@ -1322,7 +1329,8 @@ fn meta_of(ino: u32, r: &Raw, bsize: usize) -> Meta {
     let gid = u16_at(b, 24) as u32 | (u16_at(b, 122) as u32) << 16;
     let rdev = if matches!(r.mode() & S_IFMT, S_IFCHR | S_IFBLK) {
         let old = r.block(0);
-        if old != 0 { old as u64 } else { let new = r.block(1); (((new >> 8) & 0xfff) << 8 | (new & 0xff)) as u64 }
+        // 古い形 (major と minor が 8 ビットずつ) か、新しい形 (new_encode_dev。stat の下の 32 ビットと同じ)
+        if old != 0 { (old & 0xffff) as u64 } else { r.block(1) as u64 }
     } else {
         0
     };
@@ -1792,6 +1800,7 @@ impl ExtFs {
     }
 
     fn mount_once() -> Result<Rc<ExtFs>, &'static str> {
+        let _e = fs_lock();
         let mut sb = vec![0u8; 1024];
         crate::block::read(2, &mut sb).map_err(|_| "read error")?;
         let geo = Geo::of(&sb)?;
@@ -1826,6 +1835,7 @@ impl ExtFs {
             csum,
             csum_seed,
             extents: incompat & INCOMPAT_EXTENTS != 0,
+            dir_nlink: ro_compat & RO_DIR_NLINK != 0,
             max_bytes: {
                 let bits = bsize.trailing_zeros();
                 let res = (u32::MAX as u64) << bits;
@@ -2755,6 +2765,8 @@ impl ExtFs {
 
     // [lockless]
     fn gd_add_cnt(&self, g: u32, lo: usize, hi: usize, delta: i32) {
+        // 読んで足して書くので、いっしょに持っているものどうしは ALLOC の中で (ビットマップも、スーパーブロックの数も)
+        debug_assert!(!shared_here() || ALLOC.mine());
         let v = (self.gd_cnt(g, lo, hi) as i64 + delta as i64).max(0) as u32;
         self.gd_set_cnt(g, lo, hi, v);
     }
@@ -5067,10 +5079,66 @@ impl ExtFs {
         e
     }
 
-    /// 新しい (空の) ノードブロック
+    /// 木に k 個の extent を、論理ブロック lb のところに足すとき、分かれて要る新しいノードの数 (多めに)。2 つめは、根から
+    /// 葉までがいつもいちばん左か。根もあふれて深さが 5 になるなら EFBIG
     // [lockless]
-    fn new_node(&self, ino: u32, r: &mut Raw, depth: u16) -> Result<(u64, Vec<u8>), i64> {
-        let b = self.alloc_block(self.group_start(self.group_of(ino)))?;
+    fn ext_need(&self, r: &Raw, lb: u64, k: usize) -> Result<(usize, bool), i64> {
+        let mut rooms = Vec::new();
+        let mut left = true;
+        let mut node = r.0[40..100].to_vec();
+        let depth = u16_at(&node, 6);
+        loop {
+            let n = ext_head(&node, None, None)?;
+            ext_sorted(&node, n)?;
+            rooms.push((u16_at(&node, 4) as usize).saturating_sub(n));
+            if u16_at(&node, 6) == 0 {
+                break;
+            }
+            let i = (0..n).rev().find(|&i| u32_at(&node, 12 + i * 12) as u64 <= lb).unwrap_or(0);
+            left &= i == 0;
+            node = self.ext_child(&node, i)?;
+        }
+        let (mut k, mut need) = (k, 0);
+        for (level, room) in rooms.iter().enumerate().rev() {
+            k = k.saturating_sub(*room);
+            // 根は、分かれたら中身を新しいノードへ下ろす (ext_deepen)
+            need += if level > 0 { k } else { 2 * (k > 0) as usize };
+        }
+        if k > 0 && depth >= 4 {
+            return Err(-EFBIG);
+        }
+        Ok((need, left && depth > 0))
+    }
+
+    /// 新しいノードを n 個、先にとる (木を変えはじめてから ENOSPC になると、とちゅうの extent がなくなる)
+    // [lockless]
+    fn ext_spares(&self, ino: u32, n: usize) -> Result<Vec<u64>, i64> {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            match self.alloc_block(self.group_start(self.group_of(ino))) {
+                Ok(b) => v.push(b),
+                Err(e) => {
+                    self.ext_unspare(v)?;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(v)
+    }
+
+    /// 使わなかった分を返す
+    // [lockless]
+    fn ext_unspare(&self, v: Vec<u64>) -> Result<(), i64> {
+        v.into_iter().try_for_each(|b| self.free_block(b))
+    }
+
+    /// 新しい (空の) ノードブロック (spare: 先にとったもの)
+    // [lockless]
+    fn new_node(&self, ino: u32, r: &mut Raw, depth: u16, spare: &mut Vec<u64>) -> Result<(u64, Vec<u8>), i64> {
+        let b = match spare.pop() {
+            Some(b) => b,
+            None => self.alloc_block(self.group_start(self.group_of(ino)))?,
+        };
         r.add_blocks512((self.bsize / 512) as i64, self.bsize);
         let mut d = vec![0u8; self.bsize];
         put16(&mut d, 0, EXT_MAGIC);
@@ -5091,7 +5159,7 @@ impl ExtFs {
 
     /// node に ent を入れる。あふれたら半分を新しいブロックへ分けて (キー, ブロック) を返す
     // [lockless]
-    fn put_or_split(&self, ino: u32, r: &mut Raw, node: &mut [u8], ent: &[u8; 12]) -> Result<Option<(u32, u64)>, i64> {
+    fn put_or_split(&self, ino: u32, r: &mut Raw, node: &mut [u8], ent: &[u8; 12], spare: &mut Vec<u64>) -> Result<Option<(u32, u64)>, i64> {
         if ExtFs::node_put(node, ent) {
             return Ok(None);
         }
@@ -5099,7 +5167,7 @@ impl ExtFs {
         let key = u32_at(ent, 0);
         // 後ろに足すだけなら今のノードはいっぱいのままにして、右に新しいノード
         let keep = if key > u32_at(node, 12 + (n - 1) * 12) { n } else { n / 2 };
-        let (nb, mut right) = self.new_node(ino, r, u16_at(node, 6))?;
+        let (nb, mut right) = self.new_node(ino, r, u16_at(node, 6), spare)?;
         let moved = n - keep;
         right[12..12 + moved * 12].copy_from_slice(&node[12 + keep * 12..12 + n * 12]);
         put16(&mut right, 2, moved as u16);
@@ -5116,15 +5184,16 @@ impl ExtFs {
 
     /// node (深さ depth) の下に lb → pb (raw は長さ。未初期化なら EXT_INIT_MAX_LEN を足したもの。その範囲はまだ
     /// どこにもないこと) を入れる。node が分かれたら (キー, 新しいブロック)
+    #[allow(clippy::too_many_arguments)]
     // [lockless]
-    fn insert_rec(&self, ino: u32, r: &mut Raw, node: &mut [u8], lb: u32, pb: u64, raw: u32) -> Result<Option<(u32, u64)>, i64> {
+    fn insert_rec(&self, ino: u32, r: &mut Raw, node: &mut [u8], lb: u32, pb: u64, raw: u32, spare: &mut Vec<u64>) -> Result<Option<(u32, u64)>, i64> {
         let n = ext_head(node, None, None)?;
         ext_sorted(node, n)?;
         if u16_at(node, 6) == 0 {
             if ExtFs::leaf_merge(node, lb, pb, raw) {
                 return Ok(None);
             }
-            return self.put_or_split(ino, r, node, &ExtFs::leaf_ent(lb, pb, raw));
+            return self.put_or_split(ino, r, node, &ExtFs::leaf_ent(lb, pb, raw), spare);
         }
         let i = (0..n).rev().find(|&i| u32_at(node, 12 + i * 12) <= lb).unwrap_or(0);
         let child = ExtFs::ext_index_child(&node[12 + i * 12..24 + i * 12]);
@@ -5132,11 +5201,11 @@ impl ExtFs {
         if u32_at(node, 12 + i * 12) > lb {
             put32(node, 12 + i * 12, lb); // 一番左より前に入るので、キーを下げる
         }
-        let split = self.insert_rec(ino, r, &mut cnode, lb, pb, raw)?;
+        let split = self.insert_rec(ino, r, &mut cnode, lb, pb, raw, spare)?;
         self.write_node(ino, r.gen_no(), child, &cnode)?;
         match split {
             None => Ok(None),
-            Some((key, b)) => self.put_or_split(ino, r, node, &ExtFs::index_ent(key, b)),
+            Some((key, b)) => self.put_or_split(ino, r, node, &ExtFs::index_ent(key, b), spare),
         }
     }
 
@@ -5150,17 +5219,36 @@ impl ExtFs {
     /// 新しいブロックへ下ろして 1 段深くする
     // [lockless]
     fn ext_insert_run(&self, ino: u32, r: &mut Raw, lb: u32, pb: u64, raw: u32) -> Result<(), i64> {
-        if self.ext_extend_leaf(ino, r, lb, pb, raw)? {
+        // のばすだけなら、新しいノードはいらない (大きなロックなしの書きたし (fast_append) は、いつもここで終わる: ALLOC を持って
+        // いないので、ブロックをとってはいけない)
+        let root = &mut r.0[40..100];
+        if u16_at(root, 6) == 0 {
+            let n = ext_head(root, None, None)?;
+            ext_sorted(root, n)?;
+            if ExtFs::leaf_merge(root, lb, pb, raw) {
+                return Ok(());
+            }
+        } else if self.ext_extend_leaf(ino, r, lb, pb, raw)? {
             return Ok(());
         }
+        let need = self.ext_need(r, lb as u64, 1)?.0;
+        let mut spare = self.ext_spares(ino, need)?;
+        let done = self.ext_insert_with(ino, r, lb, pb, raw, &mut spare);
+        self.ext_unspare(spare)?;
+        done
+    }
+
+    /// ext_insert_run の、新しいノードを先にとったあと
+    // [lockless]
+    fn ext_insert_with(&self, ino: u32, r: &mut Raw, lb: u32, pb: u64, raw: u32, spare: &mut Vec<u64>) -> Result<(), i64> {
         let mut root = r.0[40..100].to_vec();
-        let split = self.insert_rec(ino, r, &mut root, lb, pb, raw)?;
+        let split = self.insert_rec(ino, r, &mut root, lb, pb, raw, spare)?;
         if let Some((key, b)) = split {
             let depth = u16_at(&root, 6);
             if depth >= 4 {
                 return Err(-EFBIG);
             }
-            self.ext_deepen(ino, r, &mut root)?;
+            self.ext_deepen(ino, r, &mut root, spare)?;
             ExtFs::node_put(&mut root, &ExtFs::index_ent(key, b));
         }
         r.0[40..100].copy_from_slice(&root);
@@ -5169,9 +5257,9 @@ impl ExtFs {
 
     /// 根の中身を新しいブロックへ下ろして、1 段深くする
     // [lockless]
-    fn ext_deepen(&self, ino: u32, r: &mut Raw, root: &mut [u8]) -> Result<(), i64> {
+    fn ext_deepen(&self, ino: u32, r: &mut Raw, root: &mut [u8], spare: &mut Vec<u64>) -> Result<(), i64> {
         let depth = u16_at(root, 6);
-        let (cb, mut child) = self.new_node(ino, r, depth)?;
+        let (cb, mut child) = self.new_node(ino, r, depth, spare)?;
         let n = u16_at(root, 2) as usize;
         child[12..12 + n * 12].copy_from_slice(&root[12..12 + n * 12]);
         put16(&mut child, 2, n as u16);
@@ -5364,8 +5452,22 @@ impl ExtFs {
     }
 
     /// 論理ブロック [from, to) を extent の木から外す (free ならブロックも返す)
-    // [lockless]
     fn ext_remove(&self, ino: u32, r: &mut Raw, from: u64, to: u64, free: bool) -> Result<(), i64> {
+        // extent のまん中を外すと 1 つふえる
+        let need = match self.ext_lookup(r, from)? {
+            (p, n, _) if p != 0 && n > to - from => self.ext_need(r, from, 1)?.0,
+            _ => 0,
+        };
+        let mut spare = self.ext_spares(ino, need)?;
+        let done = self.ext_remove_with(ino, r, from, to, free, &mut spare);
+        self.ext_unspare(spare)?;
+        done
+    }
+
+    /// ext_remove の、新しいノードを先にとったあと
+    #[allow(clippy::too_many_arguments)]
+    // [lockless]
+    fn ext_remove_with(&self, ino: u32, r: &mut Raw, from: u64, to: u64, free: bool, spare: &mut Vec<u64>) -> Result<(), i64> {
         let generation = r.gen_no();
         let mut root = r.0[40..100].to_vec();
         let mut again = vec![];
@@ -5375,7 +5477,7 @@ impl ExtFs {
             ExtFs::ext_init_root(r);
         }
         for (lb, pb, raw) in again {
-            self.ext_insert_run(ino, r, lb, pb, raw)?;
+            self.ext_insert_with(ino, r, lb, pb, raw, spare)?;
         }
         empty.map(|_| ())
     }
@@ -5384,13 +5486,19 @@ impl ExtFs {
     /// ext4_ext_convert_to_initialized と同じく、未初期化の extent は前・このブロック・後ろに分かれる
     // [lockless]
     fn ext_convert(&self, ino: u32, r: &mut Raw, lb: u64, pb: u64) -> Result<(), i64> {
-        self.ext_remove(ino, r, lb, lb + 1, false)?;
-        if let Err(e) = self.ext_insert_run(ino, r, lb as u32, pb, 1) {
-            // 入れられなかった (ノードのブロックがとれない): このブロックは穴にもどす
-            self.free_block(pb)?;
-            r.add_blocks512(-((self.bsize / 512) as i64), self.bsize);
-            return Err(e);
+        // 外して入れるあいだにふえるのは 2 つまで。外すと葉のいちばん前のキーが上がって、前の葉に入ることも。その葉が空に
+        // なって、いちばん左でもあれば、となりの葉に
+        let depth = u16_at(&r.0, 46) as usize;
+        let (mut need, left) = self.ext_need(r, lb, 2)?;
+        if depth > 0 {
+            need = need.max(if left { depth + 2 } else { self.ext_need(r, lb.saturating_sub(1), 2)?.0 });
         }
+        let mut spare = self.ext_spares(ino, need)?;
+        let done = self.ext_remove_with(ino, r, lb, lb + 1, false, &mut spare).and_then(|_| {
+            if self.ext_extend_leaf(ino, r, lb as u32, pb, 1)? { Ok(()) } else { self.ext_insert_with(ino, r, lb as u32, pb, 1, &mut spare) }
+        });
+        self.ext_unspare(spare)?;
+        done?;
         self.cache.borrow_mut().fresh.insert(pb);
         // ディスクの上の中身は古いもの: 0 にしてから書く (写しの穴のページがあればそれをこのブロックのページに)
         self.modify_data_block_adopt(pb, true, Some((ino, lb)), |d| d.fill(0))
@@ -5405,7 +5513,15 @@ impl ExtFs {
         let mut run: Option<(u64, u64, u32)> = None;
         let flush = |r: &mut Raw, run: &mut Option<(u64, u64, u32)>| -> Result<(), i64> {
             match run.take() {
-                Some((l, b, k)) => self.ext_insert_run(ino, r, l as u32, b, k + EXT_INIT_MAX_LEN),
+                Some((l, b, k)) => {
+                    let done = self.ext_insert_run(ino, r, l as u32, b, k + EXT_INIT_MAX_LEN);
+                    if done.is_err() {
+                        // 木に入れられなかった分は返す
+                        self.free_blocks(b, k as u64)?;
+                        r.add_blocks512(-per * k as i64, self.bsize);
+                    }
+                    done
+                }
                 None => Ok(()),
             }
         };
@@ -5992,12 +6108,28 @@ impl ExtFs {
         done
     }
 
+    /// リンクの数を 1 つ足すか引く。ディレクトリの数は、索引つきで LINK_MAX をこえたら 1 (数えられない) にして、そのままに (Linux の
+    /// ext4_inc_count と ext4_dec_count)
     fn add_links(&self, ino: u32, delta: i32) -> Result<Raw, i64> {
         let mut r = self.read_inode(ino)?;
-        r.set_links((r.links() as i32 + delta).max(0) as u16);
+        let mut n = r.links() as i32 + delta;
+        if r.mode() & S_IFMT == S_IFDIR {
+            if delta < 0 && r.links() <= 2 {
+                n = r.links() as i32;
+            } else if delta > 0 && r.flags() & INDEX_FL != 0 && (n > LINK_MAX as i32 || n == 2) {
+                n = 1;
+            }
+        }
+        r.set_links(n.max(0) as u16);
         r.set_time(CTIME, now_ns());
         self.write_inode(ino, &r)?;
         Ok(r)
+    }
+
+    /// ディレクトリ (inode r) に、もうディレクトリを作れないか (Linux の EXT4_DIR_LINK_MAX: dir_nlink の印があって索引つきなら、
+    /// いくつでも)
+    fn dir_full(&self, r: &Raw) -> bool {
+        r.links() >= LINK_MAX && !(self.dir_nlink && r.flags() & INDEX_FL != 0)
     }
 
     /// リンクが 0 になった inode を片付ける
@@ -7025,12 +7157,16 @@ impl ExtInode {
         }
         let mode = node.type_bits() | (mode & 0o7777);
         let is_dir = matches!(node, NewNode::Dir);
+        if is_dir && fs.dir_full(&pr) {
+            return Err(-EMLINK);
+        }
         let ino = fs.alloc_inode(fs.group_of(self.ino), is_dir)?;
         let mut r = fs.new_raw(mode, &pr);
         r.set_links(if is_dir { 2 } else { 1 });
         let long_link = matches!(&node, NewNode::Symlink(t) if t.len() >= 60);
         match &node {
-            NewNode::Dev(ma, mi) | NewNode::Blk(ma, mi) => r.set_block(0, (ma << 8) | mi),
+            NewNode::Dev(ma, mi) | NewNode::Blk(ma, mi) if *ma < 256 && *mi < 256 => r.set_block(0, (ma << 8) | mi),
+            NewNode::Dev(ma, mi) | NewNode::Blk(ma, mi) => r.set_block(1, crate::vfs::encode_dev((*ma, *mi)) as u32),
             NewNode::Symlink(t) if t.len() < 60 => {
                 r.0[40..40 + t.len()].copy_from_slice(t.as_bytes());
                 r.set_size(t.len() as u64);
@@ -7040,38 +7176,46 @@ impl ExtInode {
         if fs.extents && (matches!(node, NewNode::File | NewNode::Dir) || long_link) {
             ExtFs::ext_init_root(&mut r);
         }
-        fs.write_inode(ino, &r)?;
-        match &node {
-            NewNode::Dir => {
-                let blk = fs.map(ino, &mut r, 0, true)?;
-                let me = self.ino;
-                let end = if fs.csum { fs.bsize - DIR_TAIL } else { fs.bsize };
-                fs.modify_dir_block(ino, r.gen_no(), blk, |d| {
-                    fs.init_dir_block(d);
-                    put32(d, 0, ino);
-                    put16(d, 4, 12);
-                    d[6] = 1;
-                    d[7] = fs.file_type(S_IFDIR);
-                    d[8] = b'.';
-                    put32(d, 12, me);
-                    put16(d, 16, (end - 12) as u16);
-                    d[18] = 2;
-                    d[19] = fs.file_type(S_IFDIR);
-                    d[20..22].copy_from_slice(b"..");
-                })?;
-                r.set_size(fs.bsize as u64);
-                fs.write_inode(ino, &r)?;
-                fs.add_links(self.ino, 1)?;
+        let made = (|| {
+            fs.write_inode(ino, &r)?;
+            match &node {
+                NewNode::Dir => {
+                    let blk = fs.map(ino, &mut r, 0, true)?;
+                    let me = self.ino;
+                    let end = if fs.csum { fs.bsize - DIR_TAIL } else { fs.bsize };
+                    fs.modify_dir_block(ino, r.gen_no(), blk, |d| {
+                        fs.init_dir_block(d);
+                        put32(d, 0, ino);
+                        put16(d, 4, 12);
+                        d[6] = 1;
+                        d[7] = fs.file_type(S_IFDIR);
+                        d[8] = b'.';
+                        put32(d, 12, me);
+                        put16(d, 16, (end - 12) as u16);
+                        d[18] = 2;
+                        d[19] = fs.file_type(S_IFDIR);
+                        d[20..22].copy_from_slice(b"..");
+                    })?;
+                    r.set_size(fs.bsize as u64);
+                    fs.write_inode(ino, &r)?;
+                }
+                NewNode::Symlink(t) if long_link => {
+                    fs.write_data(ino, &mut r, 0, t.as_bytes(), None)?;
+                    fs.write_inode(ino, &r)?;
+                }
+                _ => {}
             }
-            NewNode::Symlink(t) if long_link => {
-                fs.write_data(ino, &mut r, 0, t.as_bytes(), None)?;
-                fs.write_inode(ino, &r)?;
-            }
-            _ => {}
+            fs.add_entry_in(self.ino, pr, name, ino, mode, Some(slot))
+        })();
+        if let Err(e) = made {
+            // 名前をつけられなかった (いっぱいなど): とった inode とブロックを返す
+            r.set_links(0);
+            fs.release(ino, &mut r)?;
+            return Err(e);
         }
-        // ディレクトリを作ったなら、親のリンクの数を書きかえている (読みなおす)
-        let pr = if is_dir { fs.dir_writable(self.ino)? } else { pr };
-        fs.add_entry_in(self.ino, pr, name, ino, mode, Some(slot))?;
+        if is_dir {
+            fs.add_links(self.ino, 1)?;
+        }
         Ok(self.at(ino))
     }
 
@@ -7205,6 +7349,9 @@ impl ExtInode {
                 Some((target, existing, vr))
             }
             Err(e) if e == -ENOENT => {
+                if is_dir && nd != self.ino && fs.dir_full(&fs.read_inode(nd)?) {
+                    return Err(-EMLINK);
+                }
                 fs.add_entry(nd, new, child, r.mode())?;
                 None
             }
@@ -7424,6 +7571,12 @@ impl ExtInode {
 }
 
 impl Inode for ExtInode {
+    fn others(&self, rc: usize) -> bool {
+        let _e = fs_lock_shared();
+        let _b = book();
+        rc > 1 || self.fs.users.borrow().get(&self.ino).is_some_and(|&n| n > 1)
+    }
+
     fn ready(&self, what: Soon) {
         crate::vm::free_room(0);
         crate::proc::io_restart(|| {
@@ -7723,16 +7876,37 @@ impl Inode for ExtInode {
         if size == 0 || last < fb || fb * bs >= size {
             return;
         }
-        while fb <= last {
-            let Ok(b) = self.fs.map(self.ino, &mut r, fb, false) else { break };
-            if b != 0 {
-                let mut c = self.fs.cache.borrow_mut();
+        let forget = |b: u64, n: u64| {
+            let mut c = self.fs.cache.borrow_mut();
+            let have: Vec<u64> = c.map.range(b..b + n).filter(|x| kalloc::refs(*x.1) <= 1).map(|x| *x.0).collect();
+            for b in have {
                 // 写しているもの (参照が表だけでない) は外さない
-                if !c.busy(b) && c.map.get(&b).is_some_and(|&p| kalloc::refs(p) <= 1) {
+                if !c.busy(b) {
                     c.forget(b);
                 }
             }
-            fb += 1;
+        };
+        if r.flags() & EXTENTS_FL != 0 {
+            // 穴は飛ばし、extent はキャッシュにあるものだけ見る (大きな穴あきのファイルで、ロックを持ったまま回りつづけない)
+            let root = r.0[40..100].to_vec();
+            while fb <= last
+                && let Ok(Some((b, n))) = self.fs.ext_next_data(&root, fb)
+                && b <= last
+            {
+                let Ok(p) = self.fs.map(self.ino, &mut r, b, false) else { break };
+                if p != 0 {
+                    forget(p, n.min(last + 1 - b));
+                }
+                fb = b + n;
+            }
+            return;
+        }
+        // ブロックの表のファイル (ext2 / 3 の形) は 1 つずつ。はじめの 4 GiB まで
+        for fb in fb..=last.min(fb + (4 << 30) / bs) {
+            let Ok(b) = self.fs.map(self.ino, &mut r, fb, false) else { break };
+            if b != 0 {
+                forget(b, 1);
+            }
         }
     }
 
@@ -8031,6 +8205,9 @@ impl Inode for ExtInode {
             }
             if self.fs.find(self.ino, name).is_ok() {
                 return Err(-EEXIST);
+            }
+            if r.links() >= LINK_MAX {
+                return Err(-EMLINK);
             }
             self.fs.add_entry(self.ino, name, t, r.mode())?;
             self.fs.add_links(t, 1)?;

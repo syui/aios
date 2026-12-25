@@ -419,6 +419,9 @@ fn execbuffer(f: &DrmFile, a: &mut [u8]) -> Result<(), i64> {
     let ctx = context(f)?;
     let me = crate::proc::current();
     // ここから Linux の virtio_gpu_init_submit と同じ順: 命令が使う BO (ホストが終えるまで落とさない)
+    if nh > crate::syncobj::EXEC_MAX as usize {
+        return Err(-ENOMEM);
+    }
     let mut hb = vec![0u8; nh * 4];
     if nh > 0 {
         me.pt().copy_in(&mut hb, handles).ok_or(-EFAULT)?;

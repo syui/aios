@@ -3,7 +3,8 @@
 #   test/snd.py [--kernel .|FILE|COMMIT]      aarch64 の VM (test/vm.py)。alsa-utils を ap で入れる (ネットが要る)
 #   test/snd.py --x86                         x86_64 の VM (test/x86-vm.py の build でできたもの。TCG でよい)
 # 見ること:
-#   - test/snd.c: 形の決めかた、書き込み、mmap、一時停止、鳴らしおわるまでの長さ、アンダーランなし (virtio-sound でも。x86_64 ではこれだけ)
+#   - test/snd.c: 形の決めかた、書き込み、mmap、一時停止、鳴らしおわるまでの長さ、アンダーランなし (virtio-sound でも)、mmap したままのリングバッファ
+#     (x86_64)。x86_64 ではこれだけ
 #   - 録れた音の高さと大きさ。途切れ (波のとび) がない
 #   - aplay の hw と、dmix (alsa-lib の既定) の 2 つ同時。音量 (amixer の Master) と消音。使用中は EBUSY。kill -9 のあとも鳴る
 #   - いま鳴っている音を録る口 (test/sndmon.c と arecord): 高さ、大きさ、途切れなし。どの形とレートで鳴らしても。dmix の 2 つも。
@@ -205,6 +206,7 @@ def x86():
 sudo insmod /usr/lib/modules/snd_hda_intel.ko; cat /proc/asound/cards; sleep 1
 for i in rw mmap pause; do /t/snd-test /dev/snd/pcmC0D0p 500 1000 $i; done
 (sleep 0.5; /t/sndmon play /dev/snd/pcmC0D0p 500 2000 s16 48000 2) & /t/sndmon rec /dev/snd/pcmC0D31c 2000 500 1500 mmap; wait
+/t/snd-test /dev/snd/pcmC0D0p 0 0 ring
 ''')
     subprocess.run([m.tool('mke2fs'), '-q', '-F', '-t', 'ext4', '-d', root, '-E', 'root_owner=0:0', img], check=True)
     if os.path.exists(REC):
@@ -217,6 +219,7 @@ for i in rw mmap pause; do /t/snd-test /dev/snd/pcmC0D0p 500 1000 $i; done
     open(OUT + '/x86.log', 'w').write(o)
     for i in ('rw', 'mmap', 'pause'):
         check('x86_64: ' + i, '\nok %s ' % i in o, o[-3000:] if i == 'rw' else 'see build/snd/x86.log')
+    check('x86_64: the ring stays while it is mapped', '\nok ring' in o, 'see build/snd/x86.log')
     n, _, at, a, b, r, j, _ = said(o)
     check('x86_64: record what is playing', n == 96000 and at > 400 and abs(a - 0.5) < 0.01 and abs(r - 0.5) < 0.01 and b < 0.01 and j == 0, o[-2000:])
     x = heard()

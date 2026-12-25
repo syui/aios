@@ -25,8 +25,7 @@
 static int bad;
 static void is(const char *what, long got, long want) {
     int e = errno;      // 引数で受けない: 呼び出しと errno のどちらを先に読むかは、コンパイラしだい (x86_64 の gcc は errno が先)
-    // want: 負なら -errno、BIG なら、落ちなければよい (Linux は、写っているところまで運ぶ。aios は、1 つの iov の途中で
-    // 写っていないところに当たると、そのひとまとまりを運ばないで EFAULT)
+    // want: 負なら -errno、BIG なら、落ちなければよい (運ぶのは写っているところまで。運んだ数は test/partbuf.c が見る)
     long r = got < 0 ? -e : got;
     int ok = want == (long)BIG ? r >= 0 || r == -EFAULT : r == want;
     printf("%s %s: %ld%s%s\n", ok ? "ok  " : "FAIL", what, r, r < 0 ? " " : "", r < 0 ? strerror(-r) : "");

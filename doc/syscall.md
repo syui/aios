@@ -14,7 +14,12 @@
 
 signal.rs。Linux の pending と shared_pending と同じく別にためる (proc.rs の sig_pending と sig_shared)。プロセスに来たものは
 send_group が選んだスレッド (ブロックしていないものか、sigwaitinfo などでそれを待っているもの: Linux の wants_signal) に
-預け、スレッドが終われば代表へ。ふつうのシグナルは、もう来ていれば、はじめのものの情報を残す (legacy_queue)。RT シグナル
+預ける。預かっているだけで、プロセスのもの: みながブロックしているときに来たものは、あとでブロックをやめたスレッド、
+sigtimedwait や signalfd や sigpending をしたスレッドが、預かっているスレッドから受けとる (claim)。預かっているスレッドが
+ブロックしたり終わったりすれば、受けとれるほかのスレッドへ移す (retarget: Linux の retarget_shared_pending)。どのスレッドも
+見ないですむよう、ブロックしたまま預かっているものがありそうな印を代表に置く (sig_held)。マスクを変えるのは set_mask だけ。
+test/leaderexit.c。ppoll / pselect6 / epoll_pwait の sigmask をもとにもどして受けとれるようになったものは、すぐ受ける
+(test/pollmask.c)。ふつうのシグナルは、もう来ていれば、はじめのものの情報を残す (legacy_queue)。RT シグナル
 (32 から) は同じ番号も値も順も 4096 こまでためる (sig_more)。受けとる順はスレッドに来たもの、フォールトのもの (SIGSEGV など:
 SYNCHRONOUS_MASK)、番号の小さいもの (dequeue_signal)。siginfo の形は si_code で決める (siginfo_layout)。/proc/PID/status に
 SigQ、SigPnd、ShdPnd、SigBlk、SigIgn、SigCgt。test/sigstatus.c は Linux と 10 行同じ。ユーザーに戻る前に受けられる
@@ -35,6 +40,11 @@ test/signalfd.c は Linux と 49 行同じ。
 tty.rs の check_change: うしろのジョブが端末の設定を変える (TCSETS*、TCFLSH、TCXONC、TCSBRK、TIOCSPGRP) と SIGTTOU で止める
 (無視かブロックしていれば通る)。前に出して続ければ ioctl をやりなおす (tty_check_change と ERESTARTSYS)。test/ttou.c は手本の
 Linux (UNIX98_PTYS と /dev/pts を足した) と 12 行同じ。
+
+TIOCSPGRP は、その端末を制御端末にしているセッションの人だけが、自分のセッションのグループを前に出せる (ほかの端末なら ENOTTY、
+ほかのセッションのグループは EPERM、ないものは ESRCH)。TIOCGPGRP と TIOCGSID も自分の制御端末だけ (pty の親の口からは
+どれでも)。TIOCSIG は SIGINT、SIGQUIT、SIGTSTP だけ。孤児のグループのうしろのジョブは、読むのも設定を変えるのも EIO。pty の親が
+読まないまま子の側がエコーで出力をためつづけても、入れ物 (OUTQ) まで (あふれたエコーは捨てる)。test/ptyctl.c (Linux と同じ答え)。
 
 devpts.rs (extra): `mount -t devpts` は、いつも新しい端末の組 (Linux の fs/devpts。番号は組ごとに 0 から、オプションは uid、gid、
 mode、ptmxmode、max)。aibox の部屋と --image の /dev/pts に使う。番号 (136:N) だけではどの組のものかわからないので、開くのは
@@ -171,6 +181,9 @@ pidfd.rs (core)。aios の pid は使いまわさない (NEXT_PID がふえる�
 - pidfd_send_signal: PIDFD_THREAD ならそのスレッドに、ほかはプロセスに。flags (THREAD、THREAD_GROUP、PROCESS_GROUP) と
   siginfo のたしかめは Linux と同じ。PIDFD_SELF_THREAD (-10000) と PIDFD_SELF_THREAD_GROUP (-10001) も
 - pidfd_getfd: 相手の fd を写して close-on-exec で受けとる。ptrace で ATTACH できる相手だけ (「dumpable と /proc/PID の持ち主」)
+- CLONE_PIDFD (clone、clone3): pidfd は子を作る前に取って書く (proc::clone)。fd がいっぱい (EMFILE) か書けない場所 (EFAULT)
+  なら子を作らない。vfork でも、子が走る前に親から見える
+- waitid の P_PIDFD: O_NONBLOCK (PIDFD_NONBLOCK) の pidfd は、まだなら EAGAIN (WNOHANG をつけていれば 0)。si_uid は子の実 uid
 - PIDFD_GET_INFO (大きさは 64、72、80、88 の版): 番号 (pid、tgid、ppid)、資格情報、CGROUPID、頼まれれば COREDUMP と
   SUPPORTED_MASK。片づけられたあとは EXIT だけ (exit_code は wait の status で、それまでに pidfd を開いていたものにだけ覚える)。
 - PIDFD_GET_*_NAMESPACE: 相手の namespace の fd。/proc/PID/ns と同じく相手を見てよいときだけ。time namespace はないので
@@ -252,6 +265,10 @@ smaps_rollup (vm.rs の smaps_text) は Linux と同じ欄と形。何人で写�
 
 ### mem、pagemap、map_files
 
+mem、pagemap、maps、smaps、smaps_rollup、environ、auxv の口は、開いたときのメモリのもの (procfs.rs の opened_mm と opened_task。
+Linux は開くときに mm をつかむ)。開いてから相手が exec しても、新しいプログラムのメモリは見えない: 読めば 0 バイト
+(smaps_rollup は ESRCH、auxv は開いたときのまま)。test/memexec.c は Linux と同じ。
+
 mem は FOLL_FORCE なし (手本の Linux は PROC_MEM_NO_FORCE): 領域の許しのとおり読み書きし、だめなところは EIO。開くのは ptrace の
 ATTACH ができる人。pagemap の PFN は CAP_SYS_ADMIN だけ。map_files の readlink はだれでも、たどって開くのは CAP_SYS_ADMIN。
 ちがい: aios の tmpfs のページは、ファイルシステムと写しの両方が参照を持つので、pagemap の exclusive がずれることがある。
@@ -328,6 +345,20 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
 - remap_file_pages: Linux 4.0 からと同じく mmap でまねる (MAP_SHARED のファイルの領域を、ファイルの pgoff から MAP_FIXED と
   同じ道で写しなおす)。test/remapfp.c は tmpfs と ext4 で Linux と 14 行同じ
 
+### 写す場所と mremap
+
+- mmap の addr (MAP_FIXED でないもの): ページに切りすてて (vm.mmap_min_addr より下ならそこに)、空いていればそこに写す。
+  空いていなければいつもの場所 (syscall.rs の pick_area)。MAP_32BIT (x86_64) は 1 GiB から 2 GiB のあいだの空き
+  (vm.rs の low_area。なければ ENOMEM)
+- 決まった場所 (MAP_FIXED、shmat、MREMAP_FIXED: fixed_ok): 番地の終わりをこえれば ENOMEM、そろっていなければ EINVAL、
+  vm.mmap_min_addr より下は CAP_SYS_RAWIO がなければ EPERM (Linux の cap_mmap_addr)
+- munmap (unmap_range): 番地の終わりをこえる長さは EINVAL
+- mremap (sys_mremap): たしかめる順は Linux 6.18 の do_mremap と同じ。動かすのは vm.rs の move_area: 行き先の表を先に作り、
+  もうあるページは PTE ごと移すので写さない (スワップへ出したものも)。ファイルと位置、共有か、mlock はそのまま。
+  MREMAP_DONTUNMAP は古い場所を空の領域のまま残し、大きさ 0 の古い場所は共有の写しをもう 1 つ作る。大きさを変えない
+  MREMAP_FIXED は、いくつもの領域を並びのまま動かせる (Linux 6.17)。test/mremapmove.c は Linux と 41 のたしかめが同じ
+- MADV_POPULATE_READ / WRITE: SIGBUS になるところ (ファイルの終わりより先) は EFAULT、写していないところは ENOMEM。そこまでは写す
+
 ## 時計とタイマー
 
 ### CPU の時計 (clock_gettime、clock_getres、timer_create)
@@ -385,9 +416,14 @@ test/hrsleep.c は Linux 7.4-rc3 (HIGH_RES_TIMERS) と 12 行、test/hrtimers.c 
 POSIX タイマーのシグナルはタイマーごとに 1 つ。送ったら受けとられるまで止め (PosixTimer の queued)、受けとるとき
 (posix_timers::dequeued: Linux の posixtimer_deliver_signal) に間の目盛りで鳴らしなおして、とばした数を si_overrun と
 timer_getoverrun と signalfd の ssi_overrun に。来ているあいだに timer_settime か timer_delete されたものは、受けとるときに
-捨てる (Linux の it_signal_seq)。itimer (ITIMER_REAL) も鳴ったら止め、SIGALRM を受けとったときに鳴らしなおす。ちがい: 無視
+捨てる (Linux の it_signal_seq)。SIGEV_THREAD_ID の相手は自分のプロセスのスレッドだけ (ほかは EINVAL)、SIGEV_THREAD は
+SIGEV_SIGNAL と同じ (スレッドは libc が作る)。itimer (ITIMER_REAL) も鳴ったら止め、SIGALRM を受けとったときに鳴らしなおす。ちがい: 無視
 されて捨てられた POSIX タイマーのシグナルは、tick (cpu0) で見つけて鳴らしなおす (Linux 6.13 からは無視しているあいだ止める)。
 test/timerovr.c と test/itimerq.c は Linux 7.4-rc3 と 8 行と 6 行同じ。
+
+ITIMER_VIRTUAL (プロセスのユーザーの時間で SIGVTALRM) と ITIMER_PROF (ユーザーとシステムの時間で SIGPROF) は代表スレッドの
+cpu_itimers にあり、tick ごとに見る (posix_timers::cpu_itimers)。早く鳴らないように 1 tick 足すのは Linux と同じ。fork した子は
+受けつがず、exec では残る。test/cpuitimer.c。
 
 ### getrusage と CPU の時間
 
@@ -484,7 +520,10 @@ tracer のたのみは ptrace.rs (extra)、止まるところは core (signal::p
   /proc/PID/status の TracerPid。tracer が終われば離れる (PTRACE_O_EXITKILL なら殺す)
 - 止まる: 受けとるシグナルごと (無視するものも)、exec のあと、PTRACE_SYSCALL の入口と出口 (ptrace されているあいだは大きな
   ロックなしの道を通らない: CRED_PTRACE)、グループの止まり (do_jobctl_trap)、INTERRUPT と LISTEN (SEIZE したもの)。子でない
-  tracee も wait でき、その終わりは tracer が先に受けとる
+  tracee も wait でき、その終わりは tracer が先に受けとり、それから本当の親に SIGCHLD
+- スレッド: tracee はスレッドごと。子のスレッドも番号で wait でき、終わりの値も tracer が受けとる (それまではゾンビで残り、
+  代表の終わりも知らせない)。代表でないスレッドの execve は、代表の番号で PTRACE_EVENT_EXEC (GETEVENTMSG は前の番号)。
+  tracer が受けとらずに終わっても、離して片づける (test/ptrace5.c)
 - 知らせ: TRACEFORK / VFORK / CLONE (新しい子も同じ tracer に)、TRACEVFORKDONE、TRACEEXEC、TRACEEXIT、TRACESECCOMP
   (SECCOMP_RET_TRACE で止まり、tracer が番号を -1 にしたら呼ばない。tracer がいなければ ENOSYS)。PTRACE_O_SUSPEND_SECCOMP は
   EINVAL (CHECKPOINT_RESTORE のない Linux と同じ)

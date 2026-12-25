@@ -1,0 +1,51 @@
+QEMU (11.2.0) の xHCI に、コマンドがいつまでも終わらないふりをさせる (-device qemu-xhci,stuck=種類+256*回数)。test/x86-usb.py の
+stuck で使う。ほかの test/qemu-*.patch と、どれが先でもよい
+  cd qemu-11.2.0 && patch -p1 < qemu-stuck.patch && ./configure --target-list=x86_64-softmmu && ninja -C build qemu-system-x86_64
+
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -2509,8 +2509,16 @@
+ 
+     xhci->crcr_low |= CRCR_CRR;
+ 
++    if (xhci->hung) {
++        return;
++    }
+     while ((type = xhci_ring_fetch(xhci, &xhci->cmd_ring, &trb, &addr))) {
+         event.ptr = addr;
++        if ((xhci->usbcmd & USBCMD_INTE) && type == (xhci->stuck & 0xff) && xhci->stuck >> 8) {
++            xhci->stuck -= 0x100;
++            xhci->hung = true;
++            return;
++        }
+         switch (type) {
+         case CR_ENABLE_SLOT:
+             for (i = 0; i < xhci->numslots; i++) {
+@@ -3027,6 +3035,7 @@
+         if (xhci->crcr_low & (CRCR_CA|CRCR_CS) && (xhci->crcr_low & CRCR_CRR)) {
+             XHCIEvent event = {ER_COMMAND_COMPLETE, CC_COMMAND_RING_STOPPED};
+             xhci->crcr_low &= ~CRCR_CRR;
++            xhci->hung = false;
+             xhci_event(xhci, &event, 0);
+             DPRINTF("xhci: command ring stopped (CRCR=%08x)\n", xhci->crcr_low);
+         } else {
+@@ -3696,6 +3705,7 @@
+ static const Property xhci_properties[] = {
+     DEFINE_PROP_BIT("streams", XHCIState, flags,
+                     XHCI_FLAG_ENABLE_STREAMS, true),
++    DEFINE_PROP_UINT32("stuck", XHCIState, stuck, 0),
+     DEFINE_PROP_UINT32("p2",    XHCIState, numports_2, 4),
+     DEFINE_PROP_UINT32("p3",    XHCIState, numports_3, 4),
+     DEFINE_PROP_LINK("host",    XHCIState, hostOpaque, TYPE_DEVICE,
+--- a/hw/usb/hcd-xhci.h
++++ b/hw/usb/hcd-xhci.h
+@@ -205,6 +205,9 @@
+     uint32_t usbsts;
+     uint32_t dnctrl;
+     uint32_t crcr_low;
++    /* 試験: 終わらないコマンドの種類と、その 256 倍の回数 (OS のものだけ: ファームウェアは割り込みを使わない) */
++    uint32_t stuck;
++    bool hung;
+     uint32_t crcr_high;
+     uint32_t dcbaap_low;
+     uint32_t dcbaap_high;

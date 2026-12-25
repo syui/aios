@@ -100,7 +100,7 @@ build() {
   mkdir -p "$tc"
   _zig_wrappers "$tc"
   # bindgen (libclang) には zig の libc++ と musl のヘッダと、zig が libc++ に渡す -D を教える
-  z=$(dirname "$(command -v zig)")/lib
+  z=$ZIG_LIB
   d=$(cd "$srcdir" && echo 'int x;' > bg.cc && "$tc/aarch64-linux-musl-c++" -c bg.cc -o /dev/null -### 2>&1 |
     grep -o '"-D" "[^"]*"' | sort -u | sed 's/"-D" "\(.*\)"/-D\1/' | tr '\n' ' ')
   cat > "$srcdir/mozconfig" <<EOF

@@ -235,7 +235,7 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - 名前のない inode の fd (inotify、fanotify、eventfd、signalfd、timerfd、epoll、pidfd ...: Linux はみな 1 つの
   anon_inode_inode か pidfs の inode): fchmod と fchown (-1, -1 でも) は EOPNOTSUPP。futimens は、いまの時刻に
   するだけなら持ち主か書けるかを先に見て (EACCES)、ほかは EOPNOTSUPP。拡張属性は許し (user.* は読むと ENODATA、
-  書くと EPERM) を見てから EOPNOTSUPP で、一覧は空 (pidfs の trusted.* はまだ: doc/todo.json の pidfs-xattr)。
+  書くと EPERM) を見てから EOPNOTSUPP で、一覧は空 (pidfd の trusted.* はプロセスごとに持つ: pidfd.rs の ATTRS。test/pidfsxattr.c は root で Linux と 30 行同じ)。
   flock と fcntl のロックはとれて、同じ 1 つの inode のものなので、ほかの種類の fd のロックともぶつかる。inotify、
   fanotify、eventfd、signalfd、timerfd、epoll の lseek はいつも 0 (noop_llseek)。splice で読み書きできない (EINVAL。
   読むほうはパイプがあくのを先に待つ)
@@ -260,6 +260,9 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   ページだけ外す
 - パイプの readv は取り出す前に入れ物をたしかめる。読み手のいないパイプへの writev は、さわれない入れ物でも EPIPE が先。
   EFAULT の write でも setuid と setgid は落とす (file_modified は写す前)
+- 入れ物の途中からさわれない read と write は、さわれる分だけ運んでその数を返し、位置もその分だけ進む。write でそうするのは
+  中身がただのバイトのもの (ext4 と tmpfs) だけで、/proc や /sys への write は何も書かずに EFAULT。16 MiB より大きい write の
+  あとのほうでしくじったら、それまでに書けた数
 
 ### 読み書きの口と eventfd、timerfd、epoll
 
@@ -317,14 +320,27 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - ゾンビは回収されるまで /proc/PID (stat は Z) にいて、kill は 0、getpgid / getsid / setpgid も見つける
 - 代表スレッドが終わっても、ほかのスレッドがまだ終わっていなければ (SIGKILL のあともディスクを待っているものなど)、
   親には知らせず、wait4 / waitid でも片づけず、プロセスの pidfd も読めない (Linux の delay_group_leader と
-  thread_group_exited)。最後のスレッドが終わったときに知らせる (proc::threads_alive と notify_exit)。待っているスレッドは
-  ファイルとアドレス空間 (GPU のメモリも) をまだ持っているので、親が終わったと思って次を始めないように。
+  thread_group_exited)。最後のスレッドが終わったときに知らせる (proc::threads_alive と notify_exit)。main が pthread_exit
+  した (代表だけの exit) ときも同じで、ほかのスレッドは働きつづける (proc::park: 代表はファイルとアドレス空間を放して待ち、
+  /proc では Z)。終わりの値は、exit_group のものか、なければ最後に終わったスレッドの exit のもの
+  (test/leaderexit.c)。待っているスレッドはファイルとアドレス空間 (GPU のメモリも) をまだ持っているので、親が終わったと
+  思って次を始めないように。
   test/flushwait.py の reap がたしかめる
+- 親をなくした子の親は、近い subreaper か、PID の namespace の 1 番 (proc::reparent_kids。subreaper も同じ namespace のものだけ:
+  test/pidnswait.c)
+- 代表でないスレッドの execve は、代表の番号で動きつづける。そのスレッドの cred、ファイル、マスク、スレッドに来たシグナル、
+  nice や CPU の決まり、personality、ptrace は、呼んだスレッドのものを受けつぐ (proc::Takeover)
 - setpgid: 負の pgid は先に EINVAL、ちがうセッションの子は EPERM、exec したあとの子は EACCES、ほかのセッションの
   グループへは EPERM
 - wait4 / waitid の知らない options は EINVAL (waitid の負の P_PGID も)。WSTOPPED / WCONTINUED だけで待つときはゾンビを相手
   にしない。待てる子が何人もいれば古い子から
 - kill は相手 (ESRCH) が先で、それからシグナルの番号 (EINVAL)。tkill / tgkill の 0 以下の番号は EINVAL
+- 送ってよい相手は、uid が合うもの、CAP_KILL のほか、自分のプロセスのスレッドと、SIGCONT なら同じセッション
+- sigaltstack: 知らない flags は EINVAL、MINSIGSTKSZ (x86_64 2048、aarch64 5120) より小さければ ENOMEM、使っているあいだは
+  EPERM。SS_AUTODISARM はハンドラに入るときに外し、戻るときに uc_stack から戻す (sigreturn はいつも uc_stack を使う)。x86_64
+  では、別のスタックからあふれるハンドラは積まずに SIGSEGV (test/altstack.c)
+- #! の行は 256 バイトまで。改行がなくても、名前が途中で切れていなければ動く (引数は切れてよい)。名前と引数は NUL でも
+  終わる (test/procargs.c)
 - 孤児のプロセスグループには、SIGTSTP / SIGTTIN / SIGTTOU の止める既定の動作をしない (SIGSTOP は止める)
 - 止まっているあいだにハンドラのあるシグナルと SIGKILL が来たら、ハンドラは呼ばずに終わる (get_signal は
   SIGNAL_GROUP_EXIT を先に見る)
@@ -361,6 +377,8 @@ kernel/src/unix.rs (Linux の af_unix.c と同じ考え):
   SO_RCVLOWAT、SO_RCVTIMEO / SO_SNDTIMEO、SO_LINGER、SO_PEERCRED、SIOCINQ / SIOCOUTQ / SIOCATMARK も
 - poll / select / epoll は、ソケットとパイプとふつうのファイルで f_op->poll と同じビット (パイプの書く口は、読み手が
   いなければ POLLERR だけ)。ソケットからパイプへの splice は sock_splice_read と同じ
+- 受けとられなかった fd は、行列を捨てるときに 1 つずつ順に閉じる (put_fds。Linux の fput も、あとで順に): 口を口で送って
+  つないだ長い鎖でも、カーネルのスタックを使わない。付帯データは 128 KiB まで (optmem_max: こえれば ENOBUFS)
 - 送られている途中のソケットの輪は、どの fd の表からもたどれなければ片づける (えらんだちがい unix-gc-now)。MSG_OOB を
   読みとばしたら FIONREAD からも引く (手本のまちがい unix-oob-inq)
 - test/unixsock.c が、プロセスをまたぐところ (待つ読み、fd を渡す、gc など) をたしかめる (Linux と同じ答え)

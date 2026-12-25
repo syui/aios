@@ -18,9 +18,7 @@
 mod users;
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::fs;
-use std::io::Write;
 use std::process::exit;
 
 const PASSWD: &str = "/etc/passwd";
@@ -45,6 +43,8 @@ fn main() {
     if unsafe { libc::geteuid() } != 0 {
         die(&prog, "Permission denied. (sudo を付けて)");
     }
+    // 終わるまで持つ
+    let _lock = users::lock_files().unwrap_or_else(|e| die(&prog, e));
     match prog.as_str() {
         "usermod" => usermod(&prog, rest),
         "userdel" => userdel(&prog, rest),
@@ -114,32 +114,15 @@ fn valid_name(n: &str) -> bool {
 
 // ---- ファイル ----
 
+/// 読めなければやめる (空だと思って書くと、みな消える)
 fn lines(path: &str) -> Vec<Vec<String>> {
-    fs::read_to_string(path).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(|l| l.split(':').map(String::from).collect()).collect()
+    let text = users::read_file(path).unwrap_or_else(|e| die("useradd", format!("{}: {}", path, e)));
+    text.lines().filter(|l| !l.is_empty()).map(|l| l.split(':').map(String::from).collect()).collect()
 }
 
-/// 一時ファイルに書いて rename (途中で止まっても元のファイルはこわれない)
 fn save(prog: &str, path: &str, rows: &[Vec<String>], mode: u32) {
-    let mut text = String::new();
-    for r in rows {
-        text.push_str(&r.join(":"));
-        text.push('\n');
-    }
-    let tmp = format!("{}.new", path);
-    let _ = fs::remove_file(&tmp);
-    let r = (|| {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        let c = CString::new(tmp.clone()).unwrap();
-        unsafe {
-            libc::chmod(c.as_ptr(), mode);
-            libc::chown(c.as_ptr(), 0, 0);
-        }
-        fs::rename(&tmp, path)
-    })();
-    if let Err(e) = r {
+    let text: String = rows.iter().map(|r| r.join(":") + "\n").collect();
+    if let Err(e) = users::write_file(path, &text, mode) {
         die(prog, format!("{}: {}", path, e));
     }
 }
@@ -219,12 +202,14 @@ fn useradd(prog: &str, args: &[String]) {
     if users::by_name(&name).is_some() {
         die(prog, format!("user '{}' already exists", name));
     }
+    // 3 つとも読めてから書きはじめる (とちゅうでやめると、shadow のない人ができる)
+    let mut sh = lines(SHADOW);
     let def = defaults();
     let system = flags.contains(&'r');
     let home = vals.get(&'d').cloned().unwrap_or_else(|| format!("{}/{}", def.get("HOME").map_or("/home", |h| h.as_str()), name));
     let shell = vals.get(&'s').cloned().or_else(|| def.get("SHELL").cloned()).unwrap_or_else(|| "/bin/aish".into());
     let comment = vals.get(&'c').cloned().unwrap_or_default();
-    if comment.contains(':') || home.contains(':') || shell.contains(':') {
+    if [&comment, &home, &shell].iter().any(|v| v.contains([':', '\n'])) {
         die(prog, "':' is not allowed");
     }
     let uids = used_uids();
@@ -274,7 +259,6 @@ fn useradd(prog: &str, args: &[String]) {
     // パスワードはまだない ("*": passwd で付けるまでパスワードではログインできない。"!" (鍵がかかっている) にすると、
     // PAM のない sshd が鍵でも入れない: Linux の shadow-utils の useradd も既定は "!" だが、Arch などで sshd の鍵だけで
     // 入るには usermod -p '*' がいる)
-    let mut sh = lines(SHADOW);
     sh.retain(|r| r[0] != name);
     sh.push(vec![name.clone(), "*".into(), days().to_string(), "0".into(), "99999".into(), "7".into(), String::new(), String::new(), String::new()]);
     save(prog, SHADOW, &sh, 0o600);
@@ -323,7 +307,7 @@ fn usermod(prog: &str, args: &[String]) {
         }
         row[5] = d.clone();
     }
-    if [vals.get(&'s'), vals.get(&'c'), vals.get(&'d')].iter().flatten().any(|v| v.contains(':')) {
+    if [vals.get(&'s'), vals.get(&'c'), vals.get(&'d')].iter().flatten().any(|v| v.contains([':', '\n'])) {
         die(prog, "':' is not allowed");
     }
     save(prog, PASSWD, &pw, 0o644);

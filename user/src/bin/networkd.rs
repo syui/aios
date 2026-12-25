@@ -65,7 +65,37 @@ fn configure(ifs: &[String], dry: bool) -> bool {
             ok = false;
         }
     }
+    // 前に networkd が書いた DNS のファイル (.network) が消えたか、DNS= がなくなったら、カーネルの DHCP のものにもどす
+    if !dry && stale(&std::fs::read_to_string(RESOLV).unwrap_or_default(), &confs) {
+        if let Err(e) = pnp() {
+            eprintln!("networkd: {}: {}", RESOLV, e);
+            ok = false;
+        }
+    }
     ok
+}
+
+/// resolv.conf の中身 text が、いまの設定 (confs) にない DNS を networkd が書いたものか
+fn stale(text: &str, confs: &[Conf]) -> bool {
+    let file = text.lines().next().and_then(|l| l.strip_prefix("# networkd (")?.strip_suffix(')'));
+    file.is_some_and(|f| !confs.iter().any(|c| c.file == f && !c.dns.is_empty()))
+}
+
+/// 別名に作ったものを /etc/resolv.conf にする (とちゅうで止まっても、ないときはない)
+fn put_resolv(make: impl Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let tmp = Path::new("/etc/.resolv.conf.new");
+    let _ = std::fs::remove_file(tmp);
+    make(tmp)?;
+    std::fs::rename(tmp, RESOLV)
+}
+
+/// /etc/resolv.conf を /proc/net/pnp (カーネルの DHCP がもらった DNS) へのリンクに
+fn pnp() -> std::io::Result<()> {
+    const PNP: &str = "/proc/net/pnp";
+    if std::fs::read_link(RESOLV).ok().as_deref() == Some(Path::new(PNP)) {
+        return Ok(());
+    }
+    put_resolv(|p| std::os::unix::fs::symlink(PNP, p))
 }
 
 /// rtnetlink の、インターフェースが出てきた・なくなった知らせ
@@ -180,18 +210,14 @@ fn apply(name: &str, c: &Conf, dry: bool) -> std::io::Result<()> {
 
 /// DNS: 書いてあれば /etc/resolv.conf に。DHCP で DNS が書いてなければ /proc/net/pnp へのリンクにもどす
 fn resolv(c: &Conf) -> std::io::Result<()> {
-    let p = Path::new(RESOLV);
     if !c.dns.is_empty() {
         let body: String = c.dns.iter().map(|d| format!("nameserver {}\n", netif::fmt(*d))).collect();
-        let _ = std::fs::remove_file(p);
-        std::fs::write(p, format!("# networkd ({})\n{}", c.file, body))?;
+        put_resolv(|p| std::fs::write(p, format!("# networkd ({})\n{}", c.file, body)))
     } else if c.dhcp || c.address.is_none() {
-        if std::fs::read_link(p).ok().as_deref() != Some(Path::new("/proc/net/pnp")) {
-            let _ = std::fs::remove_file(p);
-            std::os::unix::fs::symlink("/proc/net/pnp", p)?;
-        }
+        pnp()
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 fn parse(path: &Path) -> Option<Conf> {
@@ -240,4 +266,20 @@ fn glob(pat: &str, s: &str) -> bool {
         }
     }
     m(&pat.chars().collect::<Vec<_>>(), &s.chars().collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_resolv_conf() {
+        let conf = |file: &str, dns: &[&str]| Conf { file: file.into(), dns: dns.iter().filter_map(|d| netif::parse_addr(d)).collect(), ..Default::default() };
+        let mine = "# networkd (10-lan.network)\nnameserver 1.1.1.1\n";
+        assert!(stale(mine, &[]));
+        assert!(stale(mine, &[conf("10-lan.network", &[]), conf("20.network", &["8.8.8.8"])]));
+        assert!(!stale(mine, &[conf("10-lan.network", &["1.1.1.1"])]));
+        assert!(!stale("nameserver 9.9.9.9\n", &[]));
+        assert!(!stale("", &[]));
+    }
 }

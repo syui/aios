@@ -36,6 +36,7 @@ pub fn threads_text() -> alloc::string::String {
         }
         let st = match p.state {
             proc::State::Running | proc::State::Runnable => 'R',
+            proc::State::Sleeping if proc::parked(p) => 'Z',
             proc::State::Sleeping if p.nointr => 'D',
             proc::State::Sleeping => 'S',
             proc::State::Zombie => 'Z',

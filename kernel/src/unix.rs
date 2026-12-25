@@ -167,7 +167,28 @@ impl Drop for Msg {
         if self.unix > 0 {
             *INFLIGHT.get() -= self.unix;
         }
+        if !self.fds.is_empty() {
+            put_fds(core::mem::take(&mut self.fds));
+        }
     }
+}
+
+/// 受けとられなかった fd を閉じる。閉じたソケットの行列にまた fd があると、その中でここへ戻ってくる: そのときは列に足すだけで、
+/// いちばん外で順に閉じる (Linux の fput も、あとで順に。そのまま閉じていくと、fd を送った口をまた送ってつないだ長い鎖で、
+/// カーネルのスタックがあふれる)
+fn put_fds(fds: Vec<FileRef>) {
+    static LATER: Bkl<(bool, Vec<FileRef>)> = Bkl::new((false, Vec::new()));
+    LATER.get().1.extend(fds);
+    if core::mem::replace(&mut LATER.get().0, true) {
+        return;
+    }
+    while let Some(f) = {
+        let l = LATER.get();
+        l.1.pop()
+    } {
+        drop(f);
+    }
+    *LATER.get() = (false, Vec::new());
 }
 
 pub struct Unix {
@@ -2470,14 +2491,16 @@ pub fn debug(u: &UnixRef) -> String {
 
 /// /proc/net/unix (Linux の unix_seq_show と同じ形: Num RefCount Protocol Flags Type St Inode Path)。Num は Linux も
 /// ふつうの人には 0 (kptr_restrict)。Flags の 00010000 は listen しているもの、St は 01 がつながっていない、03 が
-/// つながっている。抽象名前空間の名前は @ から (NUL は @)。accept されていない口も出す (名前は listen しているもの)
+/// つながっている。抽象名前空間の名前は @ から (NUL は @)。accept されていない口も出す (名前は listen しているもの)。
+/// 出すのは、読む人の NET の namespace のものだけ
 pub fn proc_net() -> String {
+    let net = crate::ns::net().unwrap_or(0);
     let mut out = String::from("Num       RefCount Protocol Flags    Type St Inode Path\n");
     let all = ALL.get();
     for w in all.iter() {
         let Some(u) = w.upgrade() else { continue };
         let s = u.borrow();
-        if s.dead {
+        if s.dead || s.net != net {
             continue;
         }
         let flags = if s.state == State::Listen { 0x10000 } else { 0 };

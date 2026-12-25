@@ -77,6 +77,7 @@ static int bwrap(void) {
   return 0;
 }
 
+static int unshare_too;
 static int runc(void) {
   if (unshare(CLONE_NEWNS))
     return 1;
@@ -84,14 +85,41 @@ static int runc(void) {
   if (mount("tmpfs", "/tmp/pvr", "tmpfs", 0, NULL))
     return 2;
   close(open("/tmp/pvr/mine", O_CREAT | O_WRONLY, 0644));
+  // 新しい根の下のマウント (/proc と /dev、その下も) は残り、もとの根の下のものだけ外れる
+  mkdir("/tmp/pvr/proc", 0555);
+  mkdir("/tmp/pvr/dev", 0755);
+  if (mount("proc", "/tmp/pvr/proc", "proc", 0, NULL) || mount("tmpfs", "/tmp/pvr/dev", "tmpfs", 0, "size=64k"))
+    return 8;
+  mkdir("/tmp/pvr/dev/shm", 0777);
+  if (mount("tmpfs", "/tmp/pvr/dev/shm", "tmpfs", 0, "size=32k"))
+    return 9;
   if (chdir("/tmp/pvr"))
     return 3;
   if (pr(".", "."))
     return 4;
+  if (unshare_too && unshare(CLONE_NEWNS))
+    return 10;
   if (umount2(".", MNT_DETACH))
     return 5;
   if (chdir("/"))
     return 6;
+  FILE *f = fopen("/proc/self/mountinfo", "r");
+  if (!f)
+    return 11;
+  char l[512], at[64];
+  int id, up, root = 0, dev = 0, n = 0;
+  while (fgets(l, sizeof l, f)) {
+    sscanf(l, "%d %d %*s %*s %63s", &id, &up, at);
+    printf("  %s %s\n", at, !strcmp(at, "/") ? "" : up == root ? "on /" : up == dev ? "on /dev" : "?");
+    if (!strcmp(at, "/"))
+      root = id;
+    if (!strcmp(at, "/dev"))
+      dev = id;
+    n++;
+  }
+  fclose(f);
+  if (n != 4 || umount("/dev/shm") || umount("/dev") || umount("/proc") || umount("/proc") != -1)
+    return 12;
   return has("/mine") && !has("/tmp") ? 0 : 7;
 }
 
@@ -108,6 +136,10 @@ int main(void) {
   r = run(runc);
   printf("runc step %d\n", r);
   CHECK("pivot-dot-dot", r == 0);
+  unshare_too = 1;
+  r = run(runc);
+  printf("runc step %d\n", r);
+  CHECK("pivot-dot-dot in a copy of the namespace", r == 0);
   CHECK("outside-unchanged", has("/tmp/pvmark") && !has("/tmp/pvn/mine") && !has("/tmp/pvr/mine"));
   unlink("/tmp/pvmark");
   printf("pivotns: %d failed\n", fails);

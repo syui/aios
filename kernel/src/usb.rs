@@ -150,13 +150,12 @@ pub trait Hcd {
     fn control(&mut self, id: u32, setup: [u8; 8]) -> Result<(), i64>;
     fn buf(&self) -> *mut u8;
 
-    /// 割り込みの IN の端点を開く。give で受けるところを出し、届けば Event::Intr
-    fn open_intr(&mut self, id: u32, ep: u8, mps: u32, interval: u8) -> Result<(), &'static str>;
+    /// 割り込みの IN の端点を開く。give で受けるところを出し、届けば Event::Intr。len は 1 度に届くもののいちばん長いもの (HID の
+    /// report は、最大のパケット mps より長ければ、いくつかのパケットに分かれて来る: intr_len)
+    fn open_intr(&mut self, id: u32, ep: u8, mps: u32, interval: u8, len: usize) -> Result<(), &'static str>;
     fn give(&mut self, id: u32, ep: u8);
     /// しくじった割り込みの端点に、もう一度 give してよいか
-    fn retry(&self) -> bool {
-        false
-    }
+    fn retry(&self) -> bool;
 
     /// ドライバと usbfs の転送 (終わると Urb の done)。cds は装置の設定の descriptor
     fn submit(&mut self, id: u32, u: &Urb, segs: &[Seg], cds: &[Vec<u8>]) -> Result<(), i64>;
@@ -316,6 +315,12 @@ pub fn rest<T>(on: &mut T, end: u64) {
 /// 待っていた答えが来たかもしれない: rest を起こす
 pub fn answered() {
     crate::proc::wakeup(&ANSWER_CHAN as *const u8 as usize);
+}
+
+/// 割り込みの端点の、受けるところの長さ: 最大のパケットの倍数で 1 ページまで (はんぱだと、長いパケットが来たときに babble になる)
+pub fn intr_len(mps: u32, len: usize) -> usize {
+    let mps = mps.clamp(1, PAGE as u32) as usize;
+    (len.max(1).div_ceil(mps) * mps).min(PAGE / mps * mps)
 }
 
 /// 端点 0 の最大のパケットの、はじめの見当 (Linux の usb_ep0_reinit と hub_port_init)
@@ -569,7 +574,7 @@ fn hub_init(host: &mut Host, d: usize, cd: &[u8]) {
     host.hc.set_hub(id, n, think);
     // 状態の変わったポートを知らせる割り込みの IN の端点 (Linux の hub_configure の hub->urb)
     if let Some((_, ep, _, mps, interval)) = endpoints(cd).find(|&(class, ep, attr, ..)| class == 9 && ep & 0x80 != 0 && attr & 3 == 3) {
-        match host.hc.open_intr(id, ep, mps, interval) {
+        match host.hc.open_intr(id, ep, mps, interval, 1) {
             Ok(()) => host.devs[d].status = Some((ep, Retry::default())),
             Err(e) => println!("{}: hub: {}", host.hc.name(), e),
         }
@@ -682,7 +687,7 @@ fn enumerate_dev(host: &mut Host, at: At) -> Result<(), &'static str> {
         let _ = host.control(d, 0x21, 0x0a, 0, iface as u16, 0);
         let Ok(rd) = host.descriptor(d, 0x81, 0x22, 0, iface as u16, rlen.min(PAGE as u16)) else { continue };
         let Some(report) = crate::usbhid::parse(&rd) else { continue };
-        if let Err(e) = host.hc.open_intr(id, ep, mps, interval) {
+        if let Err(e) = host.hc.open_intr(id, ep, mps, interval, report.len) {
             println!("{}: port {}: {}", host.hc.name(), port, e);
             continue;
         }
@@ -1246,9 +1251,9 @@ fn reset_step(host: &mut Host, x: usize, r: &mut Reset) -> Step<()> {
         (Stage::Config, _) => {
             // 閉じた割り込みの端点 (いっしょの口の HID) を開きなおす。bulk の端点は、次の転送が開く
             let cd = BUSES.get()[r.b as usize].devs[r.d as usize].as_ref().and_then(|u| u.cds.first());
-            for ep in host.devs[x].hids.iter().map(|h| h.ep).collect::<Vec<u8>>() {
+            for (ep, len) in host.devs[x].hids.iter().map(|h| (h.ep, h.report.len)).collect::<Vec<_>>() {
                 if let Some((.., mps, interval)) = cd.and_then(|cd| endpoints(cd).find(|e| e.1 == ep))
-                    && host.hc.open_intr(id, ep, mps, interval).is_ok()
+                    && host.hc.open_intr(id, ep, mps, interval, len).is_ok()
                 {
                     host.give(x, ep);
                 }

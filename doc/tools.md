@@ -57,7 +57,20 @@ aios do reboot                        # poweroff も
 
 aiosd (root で動くサービス) が `/run/aiosd.sock` (1 行 1 つの JSON) で受け、相手を SO_PEERCRED で見る (カーネルは
 connect / listen / socketpair のときのプロセスを覚えておく)。変えられるのは root と wheel の人。したことは
-`/var/log/aiosd.log` に残る。
+`/var/log/aiosd.log` に残る (4 MiB で .1 に)。だれでもつなげるので、1 行は 1 MiB まで、1 人 (uid) が同時につなげるのは 64 まで (`aibox --image` の入れものを持つ口は別に数えて、これも 64 まで)。
+
+/etc/aios.json が読めない (JSON がこわれている) ときは、書きかえるもの (`aios tune --apply` や、下の apply と revert) は、空だと思って
+書きつぶさずに止まる。aios.json や passwd、shadow を書きかえるときは、となりに書いてディスクに届いてから名前を入れかえる
+(user/src/lib/file.rs)。useradd、chsh、passwd は、Linux の shadow と同じ `/etc/.pwd.lock` で順番を待つ。
+
+## サービス (init と systemctl)
+
+pid 1 (user/src/bin/init.rs) は systemd の形の `.service` を読む (使える項目は user/src/lib/unit.rs の `Unit`)。
+
+- 止めるとき: SIGTERM のあと、`TimeoutStopSec=` (既定は systemd と同じ 90 秒) で終わらなければ SIGKILL。`systemctl stop` は終わるまで
+  待つが、init は待たないので、そのあいだも電源ボタンやほかの頼みはきく
+- `Type=oneshot` で、あとのもの (`After=`) が待つのは 90 秒まで。`TimeoutStartSec=` があれば、その秒で止めて失敗にする
+- `Restart=` のあるものは、プロセスを作れなかったときも、あとでまた起こす
 
 ## パッケージを戻す (ap log と ap undo)
 
@@ -224,6 +237,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | `kernel.dmesg_restrict` | 1 (既定) なら、カーネルのメッセージを読めるのは root と wheel だけ |
 | `net.ipv4.tcp_syncookies` | 外からの TCP のつながりかけがいっぱいになったら、何も覚えずに答える (SYN cookies: doc/net.md)。1 (既定) はいっぱいのときだけ、2 はいつも、0 は使わない (SYN を捨てる) |
 | `vm.max_map_count` | 1 つのプロセスのメモリの領域の数の上限 (既定 1048576。こえたら mmap などが ENOMEM) |
+| `vm.mmap_min_addr` | CAP_SYS_RAWIO のない人が MAP_FIXED などで写せる番地の下の端 (既定 65536)。番地 0 の近くにものを置けないようにする。書くのにも CAP_SYS_RAWIO がいる |
 | `vm.overcommit_memory` | メモリの約束 (mmap や brk で、まだ触れていないページ) をどこまで受けるか。0 (既定) は 1 度に RAM とスワップの合計をこえるものだけ断り、1 は断らず、2 は `/proc/meminfo` の Committed_AS が CommitLimit をこえるものを断る (ENOMEM。fork も) |
 | `vm.overcommit_ratio` `vm.overcommit_kbytes` | CommitLimit = RAM の ratio % (既定 50) か kbytes + スワップ。片方を書くと、もう片方は 0 になる |
 | `fs.suid_dumpable` | euid や egid を変えたプロセスの dumpable (0、1、2。既定 0: doc/syscall.md の「dumpable と /proc/PID の持ち主」) |

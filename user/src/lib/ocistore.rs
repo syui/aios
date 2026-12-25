@@ -385,7 +385,8 @@ fn apply_layer(root: &Path, blob: &Path, dirs: &mut BTreeMap<PathBuf, u32>) -> i
             tar::EntryType::Link => {
                 let t = e.link_name()?.ok_or_else(|| err(format!("{}: link without target", rel)))?.to_string_lossy().to_string();
                 match inside(root, &t) {
-                    Some(tp) if fs::hard_link(&tp, &p).is_ok() || fs::copy(&tp, &p).is_ok() => {}
+                    // 写すのはふつうのファイルだけ (リンクなら、根の外の先を読んでしまう)
+                    Some(tp) if fs::hard_link(&tp, &p).is_ok() || (fs::symlink_metadata(&tp).is_ok_and(|m| m.is_file()) && fs::copy(&tp, &p).is_ok()) => {}
                     _ => skipped += 1,
                 }
             }
@@ -427,7 +428,7 @@ pub fn unpack(l: &Layout, manifest: &Value, config: &Value, tmp: &Path, say: &mu
     let mut skipped = 0;
     for (i, layer) in layers.iter().enumerate() {
         let d = layer["digest"].as_str().ok_or_else(|| err("layer: no digest"))?;
-        say(&format!("layer {}/{} {} ({} KiB)", i + 1, layers.len(), &d[..19.min(d.len())], layer["size"].as_u64().unwrap_or(0) / 1024));
+        say(&format!("layer {}/{} {} ({} KiB)", i + 1, layers.len(), d.get(..19).unwrap_or(d), layer["size"].as_u64().unwrap_or(0) / 1024));
         skipped += apply_layer(tmp, &l.blob(d)?, &mut dirs).map_err(|e| err(format!("layer {}: {}", d, e)))?;
     }
     if skipped > 0 {
@@ -435,14 +436,18 @@ pub fn unpack(l: &Layout, manifest: &Value, config: &Value, tmp: &Path, say: &mu
     }
     // マウントするところ (Docker の init の層と同じ): proc、dev、tmp、etc/hosts と etc/resolv.conf (リンクならファイルに)、WorkingDir
     for d in ["proc", "dev", "tmp", "etc"] {
-        let p = inside(tmp, d).ok_or_else(|| err(d))?;
-        if !p.is_dir() {
+        // リンクは根の中でたどる (etc -> /some/dir が、この機械の /some/dir にならないように)
+        if path_in(tmp, d).and_then(|p| fs::symlink_metadata(p).ok()).is_some_and(|m| m.is_dir()) {
+            continue;
+        }
+        let p = tmp.join(d);
+        if fs::symlink_metadata(&p).map_or(true, |m| !m.is_dir()) {
             remove_all(&p)?;
             fs::create_dir_all(&p)?;
         }
     }
     for f in ["etc/hosts", "etc/resolv.conf"] {
-        let p = tmp.join(f);
+        let p = inside(tmp, f).ok_or_else(|| err(f))?;
         if fs::symlink_metadata(&p).map_or(true, |m| !m.is_file()) {
             remove_all(&p)?;
             fs::write(&p, b"")?;
@@ -454,8 +459,9 @@ pub fn unpack(l: &Layout, manifest: &Value, config: &Value, tmp: &Path, say: &mu
             fs::create_dir_all(p)?;
         }
     }
-    // ディレクトリの mode は終わりに (深いものから)
-    for (p, mode) in dirs.iter().rev() {
+    // ディレクトリの mode は終わりに (深いものから)。あとの層がリンクに替えたところは、たどらない (根の外のものを変えない)
+    let still = |p: &Path| p.strip_prefix(tmp).ok().and_then(|r| inside(tmp, r.to_str()?)).as_deref() == Some(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    for (p, mode) in dirs.iter().rev().filter(|(p, _)| still(p)) {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(*mode));
     }
     Ok(())
@@ -492,4 +498,55 @@ pub fn path_in(root: &Path, p: &str) -> Option<PathBuf> {
 /// 置き場の名前の一覧 (名前, manifest か index の digest)
 pub fn list(l: &Layout) -> Vec<(String, String)> {
     l.index()["manifests"].as_array().into_iter().flatten().filter_map(|m| Some((m["annotations"]["org.opencontainers.image.ref.name"].as_str()?.to_string(), m["digest"].as_str()?.to_string()))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (名前, mode, リンク先か中身)。名前が / で終わればディレクトリ
+    fn layer(l: &Layout, items: &[(&str, u32, Option<&str>)]) -> Value {
+        let mut b = tar::Builder::new(vec![]);
+        for (name, mode, link) in items {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(*mode);
+            h.set_size(0);
+            h.set_entry_type(if link.is_some() { tar::EntryType::Symlink } else { tar::EntryType::Directory });
+            match link {
+                Some(t) => b.append_link(&mut h, name, t).unwrap(),
+                None => b.append_data(&mut h, name, io::empty()).unwrap(),
+            }
+        }
+        let data = b.into_inner().unwrap();
+        let d = format!("sha256:{}", sha256(&data));
+        fs::write(l.blob(&d).unwrap(), data).unwrap();
+        serde_json::json!({ "digest": d })
+    }
+
+    #[test]
+    fn links_stay_inside_the_root() {
+        let top = std::env::temp_dir().join(format!("ocistore-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let l = Layout { dir: top.join("store") };
+        let host = top.join("host");
+        fs::create_dir_all(l.dir.join("blobs/sha256")).unwrap();
+        fs::create_dir_all(host.join("sub")).unwrap();
+        for d in [host.clone(), host.join("sub")] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let h = host.to_str().unwrap();
+        let layers = vec![
+            layer(&l, &[("x/", 0o777, None), ("y/", 0o777, None), ("y/sub/", 0o777, None), ("z/", 0o750, None)]),
+            layer(&l, &[("x", 0o777, Some(h)), ("y", 0o777, Some(h)), ("etc", 0o777, Some(h)), ("tmp", 0o777, Some("z"))]),
+        ];
+        let root = top.join("root");
+        unpack(&l, &serde_json::json!({ "layers": layers }), &Value::Null, &root, &mut |_| {}).unwrap();
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!((mode(&host), mode(&host.join("sub")), mode(&root.join("z"))), (0o700, 0o700, 0o750));
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 1);
+        assert!(fs::symlink_metadata(root.join("etc")).unwrap().is_dir());
+        assert!(fs::symlink_metadata(root.join("etc/hosts")).unwrap().is_file());
+        assert!(fs::symlink_metadata(root.join("tmp")).unwrap().is_symlink());
+        fs::remove_dir_all(&top).unwrap();
+    }
 }

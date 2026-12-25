@@ -98,27 +98,27 @@ pub struct Image {
 /// "#!" の後ろの 1 行を (インタプリタ, 引数) に分ける。
 /// Linux と同じく、引数は空白で分けず残り全部を 1 つとして渡す
 fn parse_shebang(b: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    let line = &b[..b.iter().position(|&c| c == b'\n')?];
-    let is_sp = |c: &u8| *c == b' ' || *c == b'\t';
-    let line = trim(line, is_sp);
-    let (interp, rest) = match line.iter().position(is_sp) {
-        Some(i) => (&line[..i], trim(&line[i..], is_sp)),
-        None => (line, &line[..0]),
+    let sp = |c: &u8| *c == b' ' || *c == b'\t';
+    let end = |c: &u8| sp(c) || *c == 0;
+    let line = match b.iter().position(|&c| c == b'\n') {
+        Some(n) => &b[..n],
+        // 改行がなければ、名前のあとに空白か終わりがあるものだけ (名前が途中で切れていない)。引数は切れていてもよい
+        None => {
+            let name = b.iter().position(|c| !sp(c))?;
+            b[name..].iter().position(end)?;
+            &b[..b.len() - 1]
+        }
     };
-    if interp.is_empty() {
-        return None;
-    }
-    Some((interp.to_vec(), (!rest.is_empty()).then(|| rest.to_vec())))
-}
-
-fn trim(mut s: &[u8], sp: impl Fn(&u8) -> bool) -> &[u8] {
-    while s.first().is_some_and(&sp) {
-        s = &s[1..];
-    }
-    while s.last().is_some_and(&sp) {
-        s = &s[..s.len() - 1];
-    }
-    s
+    let line = &line[..line.iter().rposition(|c| !sp(c))? + 1];
+    let line = &line[line.iter().position(|c| !sp(c))?..];
+    let n = line.iter().position(end).unwrap_or(line.len());
+    // 引数は 1 つだけ (空白もそのまま。0 があればそこまで)
+    let arg = line.get(n).filter(|&&c| c != 0).map(|_| {
+        let rest = &line[n..];
+        let rest = &rest[rest.iter().position(|c| !sp(c)).unwrap_or(rest.len())..];
+        rest[..rest.iter().position(|&c| c == 0).unwrap_or(rest.len())].to_vec()
+    });
+    Some((line[..n].to_vec(), arg))
 }
 
 fn u16_at(b: &[u8], o: usize) -> usize {
@@ -283,7 +283,11 @@ fn exec_depth(
         if depth >= 4 {
             return Err(-ELOOP);
         }
-        let (interp, arg) = parse_shebang(&head[2..n]).ok_or(-ENOEXEC)?;
+        // (head は 0 でうめてある)
+        let (interp, arg) = parse_shebang(&head[2..]).ok_or(-ENOEXEC)?;
+        if interp.is_empty() {
+            return Err(-EACCES);
+        }
         // O_CLOEXEC の fd からの名前は、インタプリタが開けない (Linux の load_script)
         if t.inaccessible {
             return Err(-ENOENT);

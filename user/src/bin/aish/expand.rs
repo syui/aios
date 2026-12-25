@@ -1,5 +1,6 @@
 // 語の展開: ~、$NAME ${...} $(...) `...` $((...))、クォート、IFS で分ける、ワイルドカード
 use crate::Shell;
+use crate::bytes::{self, dec};
 use crate::glob::{self, GLOB_ONE, GLOB_SET, GLOB_STAR};
 use crate::parse;
 
@@ -7,10 +8,14 @@ use crate::parse;
 pub enum Mode {
     /// コマンドの引数: 分けて、ワイルドカードを広げる
     Fields,
-    /// 代入の右辺、case の語、つけかえ先、heredoc: 1 つの文字列のまま
+    /// case の語、つけかえ先、heredoc: 1 つの文字列のまま
     Single,
+    /// 代入の右辺: Single と同じで、: のあとの ~ も広げる
+    Assign,
     /// case のパターン、${x#pat}: クォートの外の * ? [ を印にしたまま
     Pattern,
+    /// [[ x =~ 正規表現 ]]: クォートの中の記号は \ をつけて、ただの字に
+    Regex,
 }
 
 /// クォートの中のように広げるところ
@@ -39,20 +44,25 @@ struct Out {
 }
 
 impl Out {
+    fn new(mode: Mode, ifs: String) -> Out {
+        Out { mode, ifs, fields: vec![], cur: String::new(), has: false, spaced: false, empty_at: false }
+    }
+
     fn lit(&mut self, c: char, quoted: bool) {
-        if !quoted && self.mode != Mode::Single {
-            match c {
-                '*' => return self.cur.push(GLOB_STAR),
-                '?' => return self.cur.push(GLOB_ONE),
-                '[' => return self.cur.push(GLOB_SET),
-                _ => {}
-            }
+        match (self.mode, c) {
+            (Mode::Fields | Mode::Pattern, '*') if !quoted => return self.cur.push(GLOB_STAR),
+            (Mode::Fields | Mode::Pattern, '?') if !quoted => return self.cur.push(GLOB_ONE),
+            (Mode::Fields | Mode::Pattern, '[') if !quoted => return self.cur.push(GLOB_SET),
+            (Mode::Regex, _) if quoted => self.cur.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+            _ => self.cur.push(c),
         }
-        self.cur.push(c);
     }
 
     fn quoted(&mut self, s: &str) {
-        self.cur.push_str(s);
+        match self.mode {
+            Mode::Regex => self.cur.push_str(&regex::escape(s)),
+            _ => self.cur.push_str(s),
+        }
         self.has = true;
     }
 
@@ -100,11 +110,11 @@ impl Out {
     }
 }
 
-/// 文字列を IFS で分ける (read -a)
-pub fn split_ifs(s: &str, ifs: &str) -> Vec<String> {
-    let mut o = Out { mode: Mode::Fields, ifs: String::new(), fields: vec![], cur: String::new(), has: false, spaced: false, empty_at: false };
-    for c in s.chars() {
-        if ifs.contains(c) { o.separate(c) } else { o.cur.push(c) }
+/// 字のならび (字, \ で守られているか) を IFS で分ける (read -a)
+pub fn split_ifs(s: &[(char, bool)], ifs: &str) -> Vec<String> {
+    let mut o = Out::new(Mode::Fields, String::new());
+    for &(c, kept) in s {
+        if !kept && ifs.contains(c) { o.separate(c) } else { o.cur.push(c) }
     }
     o.split();
     o.fields
@@ -420,27 +430,28 @@ impl Shell {
             _ => (w, String::new()),
         };
         let ifs = self.get_var("IFS").unwrap_or_else(|| " \t\n".into());
-        let mut o = Out { mode, ifs, fields: vec![], cur: String::new(), has: false, spaced: false, empty_at: false };
+        let mut o = Out::new(mode, ifs);
         self.walk(w, &mut o, false)?;
         o.split();
         let fields = o.fields;
         Ok(match mode {
             Mode::Fields => {
-                let null = self.nullglob() || qual.contains('N');
-                let mut v: Vec<String> = fields.iter().flat_map(|f| if self.noglob { vec![glob::unmark(f)] } else if null { glob::glob_or_none(f) } else { glob::glob(f) }).collect();
+                let null = self.opt("nullglob") || qual.contains('N');
+                let dots = self.opt("dotglob");
+                let mut v: Vec<String> = fields.iter().flat_map(|f| if self.noglob { vec![glob::unmark(f)] } else if null { glob::glob_or_none(f, dots) } else { glob::glob(f, dots) }).collect();
                 // 修飾 (.) はふつうのファイル、(/) はディレクトリ、(@) はリンクだけ
                 if qual.contains(['.', '/', '@']) {
                     v.retain(|p| {
-                        let m = std::fs::symlink_metadata(p);
+                        let p = bytes::path(p);
+                        let m = std::fs::symlink_metadata(&p);
                         (qual.contains('.') && m.as_ref().is_ok_and(|m| m.is_file()))
-                            || (qual.contains('/') && std::fs::metadata(p).is_ok_and(|m| m.is_dir()))
+                            || (qual.contains('/') && std::fs::metadata(&p).is_ok_and(|m| m.is_dir()))
                             || (qual.contains('@') && m.as_ref().is_ok_and(|m| m.file_type().is_symlink()))
                     });
                 }
                 v
             }
-            Mode::Single => vec![fields.join(" ")],
-            Mode::Pattern => vec![fields.join(" ")],
+            _ => vec![fields.join(" ")],
         })
     }
 
@@ -448,10 +459,10 @@ impl Shell {
     fn walk(&mut self, w: &str, o: &mut Out, alt: bool) -> Result<(), String> {
         let cs: Vec<char> = w.chars().collect();
         let mut i = 0;
-        // ~ と ~/...
-        if cs.first() == Some(&'~') && matches!(cs.get(1), None | Some('/')) {
-            o.quoted(&self.get_var("HOME").unwrap_or_default());
-            i = 1;
+        let assign = o.mode == Mode::Assign;
+        if let Some((home, n)) = self.tilde(&cs, assign) {
+            o.quoted(&home);
+            i = n;
         }
         while i < cs.len() {
             let c = cs[i];
@@ -491,10 +502,35 @@ impl Shell {
                     i = end + 1;
                 }
                 c if alt => o.unquoted(c.encode_utf8(&mut [0; 4])),
+                ':' if assign => {
+                    o.lit(c, false);
+                    if let Some((home, n)) = self.tilde(&cs[i..], true) {
+                        o.quoted(&home);
+                        i += n;
+                    }
+                }
                 c => o.lit(c, false),
             }
         }
         Ok(())
+    }
+
+    /// ~ ~/... ~USER ~+ ~- (assign なら : でも終わる) ではじまるなら、そのディレクトリと、使った字の数
+    fn tilde(&self, cs: &[char], assign: bool) -> Option<(String, usize)> {
+        if cs.first() != Some(&'~') {
+            return None;
+        }
+        let n = cs.iter().position(|&c| c == '/' || assign && c == ':').unwrap_or(cs.len());
+        let name: String = cs[1..n].iter().collect();
+        let home = |pw: *const libc::passwd| (!pw.is_null()).then(|| dec(unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_bytes()));
+        let dir = match name.as_str() {
+            "" => self.get_var("HOME").or_else(|| home(unsafe { libc::getpwuid(libc::getuid()) }))?,
+            "+" => self.get_var("PWD")?,
+            "-" => self.get_var("OLDPWD")?,
+            _ if name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) => home(unsafe { libc::getpwnam(crate::cstr(&name).as_ptr()) })?,
+            _ => return None,
+        };
+        Some((dir, n))
     }
 
     /// 1 つの文字列に
@@ -539,10 +575,16 @@ impl Shell {
     /// ヒアドキュメントの中身 (区切りにクォートがないもの)
     pub fn expand_heredoc(&mut self, s: &str) -> Result<String, String> {
         let cs: Vec<char> = s.chars().collect();
-        let mut o = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: true, spaced: false, empty_at: false };
+        let mut o = Out::new(Mode::Single, String::new());
+        o.has = true;
         self.dquoted(&cs, 0, &mut o, Within::Here)?;
         o.split();
         Ok(o.fields.join(" "))
+    }
+
+    /// 式の中 ($(( ))、(( ))、${x:式}): $ と ` だけを広げる ("..." の中のように。<( や ~ は、式の記号)
+    pub fn expand_math(&mut self, s: &str) -> Result<String, String> {
+        self.expand_heredoc(s)
     }
 
     /// `...` (i は ` の次)。dq: "..." の中 (\" は " になる。ヒアドキュメントの中では、ならない)
@@ -586,7 +628,7 @@ impl Shell {
                 // $(( 式 ))
                 let end = matching(cs, i, '(', ')');
                 let inner: String = cs[i + 2..end.saturating_sub(1).max(i + 2)].iter().collect();
-                let text = self.expand_one(&inner)?;
+                let text = self.expand_math(&inner)?;
                 let v = self.arith(&text)?;
                 put(self, o, &v.to_string());
                 Ok(end + 1)
@@ -595,7 +637,7 @@ impl Shell {
                 // $[ 式 ] (古い bash の $(( )))
                 let end = matching(cs, i, '[', ']');
                 let inner: String = cs[i + 1..end.min(cs.len())].iter().collect();
-                let text = self.expand_one(&inner)?;
+                let text = self.expand_math(&inner)?;
                 let v = self.arith(&text)?;
                 put(self, o, &v.to_string());
                 Ok(end + 1)
@@ -606,8 +648,8 @@ impl Shell {
                 // $(< FILE): ファイルの中身 (cat を起こさない。bash と同じ)
                 if let Some(f) = src.trim().strip_prefix('<').filter(|f| !f.starts_with(['<', '('])) {
                     let f = self.expand_one(f.trim())?;
-                    let v = match std::fs::read(&f) {
-                        Ok(b) => String::from_utf8_lossy(&b).trim_end_matches('\n').to_string(),
+                    let v = match std::fs::read(bytes::path(&f)) {
+                        Ok(b) => dec(&b).trim_end_matches('\n').to_string(),
                         Err(e) => {
                             eprintln!("{}: {}: {}", crate::shell_name(), f, crate::err_text(&e));
                             self.subst_status = Some(1);
@@ -633,10 +675,15 @@ impl Shell {
                 Ok(i + 1)
             }
             Some(&c) if matches!(c, '?' | '$' | '#' | '!' | '*' | '-') || c.is_ascii_digit() => {
-                let v = self.special(&c.to_string()).unwrap_or_default();
+                let v = match self.special(&c.to_string()) {
+                    None if self.nounset => return Err(format!("${}: unbound variable", c)),
+                    v => v.unwrap_or_default(),
+                };
                 put(self, o, &v);
                 Ok(i + 1)
             }
+            // $"...": 訳のある文 (訳はしないので、"..." と同じ)
+            Some('"') if !quoted => Ok(i),
             Some(&c) if c.is_ascii_alphabetic() || c == '_' => {
                 let mut j = i;
                 while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
@@ -644,10 +691,10 @@ impl Shell {
                 }
                 let name: String = cs[i..j].iter().collect();
                 let name = self.deref(&name).to_string();
-                // 配列 ($path は $PATH ではなく path の配列): bash と同じく、$a は最初の要素だけ (全部は ${a[@]})
-                let a = if name != "path" || self.arrays.contains_key("path") { self.arrays.get(&name).cloned() } else { self.array("path") };
-                if let Some(a) = a {
-                    put(self, o, a.first().map_or("", |s| s.as_str()));
+                // 配列: bash と同じく、$a は最初の要素だけ (全部は ${a[@]})
+                if self.is_array(&name) {
+                    let v = self.element(&name, 0).unwrap_or_default();
+                    put(self, o, &v);
                     return Ok(j);
                 }
                 if let Some(m) = self.assoc.get(&name) {
@@ -664,7 +711,7 @@ impl Shell {
                 Ok(j)
             }
             _ => {
-                o.lit('$', true);
+                o.lit('$', quoted);
                 Ok(i)
             }
         }
@@ -689,14 +736,8 @@ impl Shell {
                 p => p.to_string(),
             },
             "-" => {
-                let mut f = String::new();
-                if self.errexit {
-                    f.push('e');
-                }
-                if self.xtrace {
-                    f.push('x');
-                }
-                f
+                let on = [('a', self.allexport), ('e', self.errexit), ('f', self.noglob), ('i', crate::interactive()), ('n', self.noexec), ('u', self.nounset), ('x', self.xtrace), ('C', self.noclobber), ('E', self.errtrace)];
+                on.iter().filter(|(_, on)| *on).map(|(c, _)| *c).collect()
             }
             "@" => self.params.get(1..).unwrap_or(&[]).join(" "),
             // "$*" は IFS の最初の字でつなぐ
@@ -706,6 +747,13 @@ impl Shell {
             "SECONDS" if self.get_var("SECONDS").is_none() => self.started.elapsed().as_secs().to_string(),
             // いまのプロセス ($$ はサブシェルでも親のまま、こちらは本当の pid)
             "BASHPID" => unsafe { libc::getpid() }.to_string(),
+            "UID" if self.get_var("UID").is_none() => unsafe { libc::getuid() }.to_string(),
+            "EUID" if self.get_var("EUID").is_none() => unsafe { libc::geteuid() }.to_string(),
+            "HOSTNAME" if self.get_var("HOSTNAME").is_none() => {
+                let mut b = [0u8; 256];
+                unsafe { libc::gethostname(b.as_mut_ptr() as *mut libc::c_char, b.len() - 1) };
+                dec(b.split(|&c| c == 0).next().unwrap_or(&[]))
+            }
             "EPOCHSECONDS" => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string(),
             n if n.chars().all(|c| c.is_ascii_digit()) => return n.parse::<usize>().ok().and_then(|i| self.params.get(i)).cloned(),
             n => return self.get_var(n),
@@ -786,7 +834,7 @@ impl Shell {
             let mut r = vec![];
             for x in a {
                 self.vars.insert(EL.into(), x.clone());
-                let mut t = Out { mode: Mode::Single, ifs: String::new(), fields: vec![], cur: String::new(), has: false, spaced: false, empty_at: false };
+                let mut t = Out::new(Mode::Single, String::new());
                 let res = self.param_expr(&format!("{}{}", EL, rest), &mut t, true);
                 self.vars.remove(EL);
                 res?;
@@ -802,13 +850,19 @@ impl Shell {
                 Some((x, y)) => (x, Some(y)),
                 None => (m, None),
             };
+            let cells = self.cells(s.split('[').next().unwrap_or("")).filter(|_| !params);
             let mut num = |x: &str| -> Result<i64, String> {
-                let x = self.expand_one(x)?;
+                let x = self.expand_math(x)?;
                 if x.trim().is_empty() { Ok(0) } else { self.arith(&x) }
             };
             let l = a.len() as i64;
             let off = num(off)?;
-            let start = if off < 0 { l + off } else { off };
+            // 番号のとんだ配列: OFF は番号 (負は、いちばん大きな番号の次から)。LEN は数
+            let start = match cells {
+                Some(c) => crate::cell(&c, off).map_or(-1, |k| c.range(..k).count() as i64),
+                None if off < 0 => l + off,
+                None => off,
+            };
             let end = match len {
                 Some(x) => match num(x)? {
                     n if n < 0 => return Err(format!("{}: substring expression < 0", x.trim())),
@@ -825,6 +879,22 @@ impl Shell {
         }
         self.put_array(o, a, quoted, at);
         Ok(())
+    }
+
+    /// ${name[sub]...} の値 (なければ None) と、代入するときのキー。sub がなければ、配列は最初の要素、連想配列はキー 0
+    fn param_val(&mut self, name: &str, sub: Option<&str>) -> Result<(Option<String>, String), String> {
+        let find = |m: &[(String, String)], k: &str| m.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
+        if let Some(m) = self.assoc.get(name).cloned() {
+            let Some(sub) = sub else { return Ok((find(&m, "0"), name.into())) };
+            let k = self.expand_one(sub)?;
+            return Ok((find(&m, &k), format!("{}[{}]", name, k)));
+        }
+        let Some(sub) = sub else {
+            return Ok((if self.is_array(name) { self.element(name, 0) } else { self.special(name) }, name.into()));
+        };
+        let ix = self.expand_one(sub)?;
+        let n = self.arith(&ix)?;
+        Ok((self.element(name, n), format!("{}[{}]", name, n)))
     }
 
     fn param_expr(&mut self, s: &str, o: &mut Out, quoted: bool) -> Result<(), String> {
@@ -853,10 +923,10 @@ impl Shell {
             {
                 let keys: Vec<String> = match self.assoc.get(n) {
                     Some(m) => m.iter().map(|(k, _)| k.clone()).collect(),
-                    None => {
-                        let len = self.array(n).map_or(usize::from(self.get_var(n).is_some()), |a| a.len());
-                        (0..len).map(|i| i.to_string()).collect()
-                    }
+                    None => match self.cells(n) {
+                        Some(a) => a.keys().map(|i| i.to_string()).collect(),
+                        None => self.get_var(n).map(|_| "0".into()).into_iter().collect(),
+                    },
                 };
                 self.put_array(o, &keys, quoted, r.ends_with("[@]"));
                 return Ok(());
@@ -864,116 +934,60 @@ impl Shell {
             if let Some(p) = r.strip_suffix('*').or_else(|| r.strip_suffix('@'))
                 && parse::valid_name(p)
             {
-                let mut names: Vec<String> = self.vars.keys().cloned().chain(std::env::vars().map(|(k, _)| k)).chain(self.arrays.keys().cloned()).chain(self.assoc.keys().cloned()).filter(|k| k.starts_with(p)).collect();
+                let mut names: Vec<String> = self.vars.keys().cloned().chain(bytes::envs().into_iter().map(|(k, _)| k)).chain(self.arrays.keys().cloned()).chain(self.assoc.keys().cloned()).filter(|k| k.starts_with(p)).collect();
                 names.sort();
                 names.dedup();
                 self.put_array(o, &names, quoted, r.ends_with('@'));
                 return Ok(());
             }
-            if parse::valid_name(r) || r.chars().all(|c| c.is_ascii_digit()) || r == "#" {
-                let target = self.special(r).unwrap_or_default();
-                if target.is_empty() {
-                    return Ok(());
-                }
-                return self.param_expr(&target, o, quoted);
-            }
-        }
-        // 連想配列: ${m[k]} ${m[@]} ${#m[@]} ${#m[k]}
-        {
-            let (count, body) = match s.strip_prefix('#') {
-                Some(b) if !b.is_empty() => (true, b),
-                _ => (false, s),
-            };
-            if let Some((n, r)) = body.split_once('[')
-                && r.ends_with(']')
-                && let Some(m) = self.assoc.get(n).cloned()
+            // ${!name} ${!name:-x} ${!a[1]} ${!#}
+            if let Some((name, sub, rest)) = split_param(r)
+                && (parse::valid_name(name) || name == "#" || name.starts_with(|c: char| c.is_ascii_digit()))
             {
-                let sub = &r[..r.len() - 1];
-                match sub {
-                    "@" | "*" if count => put(o, &m.len().to_string()),
-                    "@" | "*" => {
-                        let vals: Vec<String> = m.into_iter().map(|(_, v)| v).collect();
-                        self.put_array(o, &vals, quoted, sub == "@");
+                let target = self.param_val(name, sub)?.0.unwrap_or_default();
+                if split_param(&target).is_none_or(|(_, _, r)| !r.is_empty()) {
+                    if target.is_empty() && rest.is_empty() && !self.nounset {
+                        return Ok(());
                     }
-                    k => {
-                        let k = self.expand_one(k)?;
-                        let v = m.iter().find(|(x, _)| *x == k).map(|(_, v)| v.clone()).unwrap_or_default();
-                        put(o, &if count { v.chars().count().to_string() } else { v });
+                    if !target.is_empty() || rest.is_empty() {
+                        return Err(format!("{}: invalid variable name", if target.is_empty() { r } else { &target }));
                     }
+                    return self.param_expr(&format!("_AISH_NONE{}", rest), o, quoted);
                 }
-                return Ok(());
+                return self.param_expr(&format!("{}{}", target, rest), o, quoted);
             }
         }
         // 引数か配列のぜんぶ: ${@...} ${*...} ${a[@]...} ${a[*]...}
         if let Some((a, at, rest)) = self.list(s) {
             return self.list_expr(&a, at, rest, s, o, quoted);
         }
-        // 配列: ${a[@]} ${a[*]} ${a[N]} ${#a[@]} ${#a}
+        // 長さと数: ${#x} ${#a[N]} ${#@} ${#a[@]}
+        if let Some(b) = s.strip_prefix('#')
+            && let Some((name, sub, "")) = split_param(b)
         {
-            let (count, body) = match s.strip_prefix('#') {
-                Some(b) if !b.is_empty() => (true, b),
-                _ => (false, s),
+            let n = match (name, sub) {
+                ("@" | "*", _) | (_, Some("@" | "*")) => self.list(b).map_or(0, |(a, ..)| a.len()),
+                _ => self.param_val(name, sub)?.0.map_or(0, |v| v.chars().count()),
             };
-            let (name, sub) = match body.split_once('[') {
-                Some((n, r)) if r.ends_with(']') => (n, Some(&r[..r.len() - 1])),
-                _ => (body, None),
-            };
-            if parse::valid_name(name) && (sub.is_some() || self.arrays.contains_key(name) || (name == "path" && count)) {
-                let a = self.array(name).unwrap_or_else(|| self.get_var(name).map(|v| vec![v]).unwrap_or_default());
-                match (count, sub) {
-                    // bash と同じ: ${a} は最初の要素、${#a} はその長さ (数は ${#a[@]})
-                    (true, None) => put(o, &a.first().map_or(0, |s| s.chars().count()).to_string()),
-                    (false, None) => put(o, a.first().map_or("", |s| s.as_str())),
-                    (true, Some("@" | "*")) => put(o, &a.len().to_string()),
-                    (c, Some(ix)) => {
-                        let ix = self.expand_one(ix)?;
-                        let n: i64 = self.arith(&ix)?;
-                        let k = if n < 0 { a.len() as i64 + n } else { n };
-                        let v = usize::try_from(k).ok().and_then(|k| a.get(k)).cloned().unwrap_or_default();
-                        put(o, &if c { v.chars().count().to_string() } else { v });
-                    }
-                }
-                return Ok(());
-            }
-        }
-        // ${#@} ${#*}: 引数の数
-        if s == "#@" || s == "#*" {
-            put(o, &self.params.len().saturating_sub(1).to_string());
+            put(o, &n.to_string());
             return Ok(());
         }
-        // ${#NAME}: 長さ
-        if let Some(name) = s.strip_prefix('#').filter(|n| !n.is_empty()) {
-            let v = self.special(name).unwrap_or_default();
-            put(o, &v.chars().count().to_string());
-            return Ok(());
-        }
-        let cs: Vec<char> = s.chars().collect();
-        let mut j = 0;
-        if cs.first().is_some_and(|c| matches!(c, '?' | '$' | '#' | '!' | '@' | '*' | '-')) {
-            j = 1;
-        } else {
-            while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                j += 1;
-            }
-        }
-        let name: String = cs[..j].iter().collect();
-        if name.is_empty() {
+        let Some((name, sub, rest)) = split_param(s) else {
             return Err(format!("${{{}}}: bad substitution", s));
-        }
-        let rest: String = cs[j..].iter().collect();
-        let val = self.special(&name);
+        };
+        let (val, key) = self.param_val(name, sub)?;
         if rest.is_empty() {
-            if val.is_none() && self.nounset && !matches!(name.as_str(), "!" | "#" | "?" | "$" | "-") {
-                return Err(format!("{}: unbound variable", name));
+            if val.is_none() && self.nounset {
+                return Err(format!("{}: unbound variable", key));
             }
             put(o, &val.unwrap_or_default());
             return Ok(());
         }
         // bash の大文字・小文字: ${x^^} ${x^} ${x,,} ${x,}
-        if matches!(rest.as_str(), "^^" | "^" | ",," | ",") {
+        if matches!(rest, "^^" | "^" | ",," | ",") {
             let v = val.unwrap_or_default();
             let mut cs = v.chars();
-            let r = match rest.as_str() {
+            let r = match rest {
                 "^^" => v.to_uppercase(),
                 ",," => v.to_lowercase(),
                 "^" => cs.next().map_or(String::new(), |c| c.to_uppercase().chain(cs).collect()),
@@ -1021,26 +1035,38 @@ impl Shell {
             let v = val.unwrap_or_default();
             let pat: Vec<char> = self.expand(&pat_src, Mode::Pattern)?.pop().unwrap_or_default().chars().collect();
             let rep = self.expand_one(&rep_src)?;
+            // ワイルドカードのないものは、そのまま文字の置きかえ (長い文字列でも速い)
+            if !pat.iter().any(|&c| glob::is_mark(c) || c == '(') && !pat.is_empty() {
+                let pat: String = pat.iter().collect();
+                put(o, &match mode {
+                    'a' => v.replace(&pat, &rep),
+                    '1' => v.replacen(&pat, &rep, 1),
+                    'b' => v.strip_prefix(&pat).map_or(v.clone(), |x| format!("{}{}", rep, x)),
+                    _ => v.strip_suffix(&pat).map_or(v.clone(), |x| format!("{}{}", x, rep)),
+                });
+                return Ok(());
+            }
             let vc: Vec<char> = v.chars().collect();
             let n = vc.len();
             let mut out = String::new();
             let r = match mode {
-                'b' => match (0..=n).rev().find(|&e| glob::glob_match(&pat, &vc[..e])) {
+                'b' => match glob::affix(&pat, &vc, false, true) {
                     Some(e) => format!("{}{}", rep, vc[e..].iter().collect::<String>()),
                     None => v.clone(),
                 },
-                'e' => match (0..=n).find(|&b| glob::glob_match(&pat, &vc[b..])) {
-                    Some(b) => format!("{}{}", vc[..b].iter().collect::<String>(), rep),
+                'e' => match glob::affix(&pat, &vc, true, true) {
+                    Some(e) => format!("{}{}", vc[..n - e].iter().collect::<String>(), rep),
                     None => v.clone(),
                 },
+                _ if n == 0 => if glob::glob_match(&pat, &vc) { rep } else { String::new() },
                 _ => {
                     // 前から、いちばん長く合うところを置きかえる (all ならくり返す)
                     let mut i = 0;
                     let mut done = false;
                     while i < n {
-                        if !done && !pat.is_empty() && let Some(e) = (i + 1..=n).rev().find(|&e| glob::glob_match(&pat, &vc[i..e])) {
+                        if !done && !pat.is_empty() && let Some(e) = glob::affix(&pat, &vc[i..], false, true).filter(|&e| e > 0) {
                             out.push_str(&rep);
-                            i = e;
+                            i += e;
                             if mode == '1' {
                                 done = true;
                             }
@@ -1093,13 +1119,13 @@ impl Shell {
                 Some((a, b)) => (a, Some(b)),
                 None => (m, None),
             };
-            let off = self.expand_one(off)?;
+            let off = self.expand_math(off)?;
             let off = if off.trim().is_empty() { 0 } else { self.arith(&off)? };
             let n = v.len() as i64;
             let start = if off < 0 { (n + off).max(0) } else { off.min(n) } as usize;
             let end = match len {
                 Some(l) => {
-                    let l = self.expand_one(l)?;
+                    let l = self.expand_math(l)?;
                     let l = self.arith(&l)?;
                     if l < 0 { ((n + l).max(start as i64)) as usize } else { (start + l as usize).min(v.len()) }
                 }
@@ -1127,7 +1153,10 @@ impl Shell {
                 "=" => {
                     if unset {
                         let w = self.expand_one(word)?;
-                        self.set_var(&name, &w);
+                        if !parse::is_assign_key(&key) {
+                            return Err(format!("${}: cannot assign in this way", key));
+                        }
+                        self.assign(&key, &w)?;
                         put(o, &w);
                     } else {
                         put(o, &val.unwrap());
@@ -1141,7 +1170,7 @@ impl Shell {
                 "?" => {
                     if unset {
                         let w = self.expand_one(word)?;
-                        return Err(format!("{}: {}", name, if w.is_empty() { "parameter null or not set" } else { &w }));
+                        return Err(format!("{}: {}", key, if w.is_empty() { "parameter null or not set" } else { &w }));
                     }
                     put(o, &val.unwrap());
                 }
@@ -1149,15 +1178,9 @@ impl Shell {
                     let v = val.unwrap_or_default();
                     let pat: Vec<char> = self.expand(word, Mode::Pattern)?.pop().unwrap_or_default().chars().collect();
                     let vc: Vec<char> = v.chars().collect();
-                    let n = vc.len();
-                    let cut = match pat_op {
-                        // 前から短い / 長い
-                        "#" => (0..=n).find(|&k| glob::glob_match(&pat, &vc[..k])).map(|k| vc[k..].iter().collect()),
-                        "##" => (0..=n).rev().find(|&k| glob::glob_match(&pat, &vc[..k])).map(|k| vc[k..].iter().collect()),
-                        // 後ろから短い / 長い
-                        "%" => (0..=n).rev().find(|&k| glob::glob_match(&pat, &vc[k..])).map(|k| vc[..k].iter().collect()),
-                        _ => (0..=n).find(|&k| glob::glob_match(&pat, &vc[k..])).map(|k| vc[..k].iter().collect()),
-                    };
+                    // # は前から、% は後ろから。2 つ重ねると、いちばん長く
+                    let back = pat_op.starts_with('%');
+                    let cut = glob::affix(&pat, &vc, back, pat_op.len() == 2).map(|k| if back { &vc[..vc.len() - k] } else { &vc[k..] }.iter().collect());
                     put(o, &cut.unwrap_or(v));
                 }
             }
@@ -1179,37 +1202,86 @@ impl Shell {
     // ---- $(( )) ----
 
     pub fn arith(&mut self, s: &str) -> Result<i64, String> {
-        let toks = arith_lex(s)?;
-        let mut p = Arith { toks, i: 0 };
-        let v = p.assign(self)?;
+        self.arith_at(s, 0)
+    }
+
+    /// deep: 変数の中身を、また式として読んでいる深さ
+    fn arith_at(&mut self, s: &str, deep: u32) -> Result<i64, String> {
+        let mut p = Arith { toks: arith_lex(s)?, i: 0, off: 0, deep };
+        if p.toks.is_empty() {
+            return Ok(0);
+        }
+        let v = p.comma(self)?;
         if p.i < p.toks.len() {
             return Err(format!("{}: syntax error in expression", s.trim()));
         }
         Ok(v)
     }
 
-    fn arith_var(&self, name: &str) -> i64 {
-        let v = self.get_var(name).unwrap_or_default();
-        let v = v.trim();
-        if v.is_empty() { 0 } else { parse_num(v).unwrap_or(0) }
+    /// 式の中の変数。中身も式として読む (x=1+2 なら 3。bash と同じ)
+    fn arith_get(&mut self, name: &str, sub: Option<&str>, deep: u32) -> Result<i64, String> {
+        let v = match sub {
+            None if self.is_array(name) => self.element(name, 0),
+            None => self.special(name),
+            Some(k) => match self.assoc.get(self.deref(name)) {
+                Some(m) => m.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone()),
+                None => self.element(name, k.parse().unwrap_or(0)),
+            },
+        };
+        let Some(v) = v else {
+            return if self.nounset { Err(format!("{}: unbound variable", name)) } else { Ok(0) };
+        };
+        if deep >= 200 {
+            return Err(format!("{}: expression recursion level exceeded", name));
+        }
+        self.arith_at(&v, deep + 1)
     }
+}
+
+/// ${...} の中を、名前 (か 1 字の $? などの字)、[ ] の中、残りに。@ * は名前として (list が先に見る)
+fn split_param(s: &str) -> Option<(&str, Option<&str>, &str)> {
+    let digits = s.starts_with(|c: char| c.is_ascii_digit());
+    let n = s.find(|c: char| !(if digits { c.is_ascii_digit() } else { c.is_ascii_alphanumeric() || c == '_' })).unwrap_or(s.len());
+    if n == 0 {
+        return s.starts_with(['?', '$', '#', '!', '@', '*', '-']).then(|| (&s[..1], None, &s[1..]));
+    }
+    if !digits && s[n..].starts_with('[') {
+        let cs: Vec<char> = s[n..].chars().collect();
+        let end = matching(&cs, 0, '[', ']');
+        let len: usize = cs.get(..end)?.iter().map(|c| c.len_utf8()).sum();
+        return (end < cs.len()).then(|| (&s[..n], Some(&s[n + 1..n + len]), &s[n + len + 1..]));
+    }
+    Some((&s[..n], None, &s[n..]))
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum AT {
     Num(i64),
-    Name(String),
+    /// 名前と [ ] の中
+    Name(String, Option<String>),
     Op(String),
 }
 
-fn parse_num(s: &str) -> Option<i64> {
-    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        i64::from_str_radix(h, 16).ok()
-    } else if s.len() > 1 && s.starts_with('0') {
-        i64::from_str_radix(&s[1..], 8).ok()
-    } else {
-        s.parse().ok()
-    }
+/// 数: 10 進、0x 16 進、0 ではじまる 8 進、BASE#N。大きすぎれば回りこむ (bash と同じ)
+fn parse_num(s: &str) -> Result<i64, String> {
+    let (base, digits) = match s.split_once('#') {
+        Some((b, d)) => (b.parse::<i64>().ok().filter(|b| (2..=64).contains(b)).ok_or_else(|| format!("{}: invalid arithmetic base", s))?, d),
+        None => match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            Some(h) => (16, h),
+            None if s.len() > 1 && s.starts_with('0') => (8, &s[1..]),
+            None => (10, s),
+        },
+    };
+    digits.chars().try_fold(0i64, |a, c| {
+        let d = match c {
+            '0'..='9' => c as i64 - '0' as i64,
+            'a'..='z' => c as i64 - 'a' as i64 + 10,
+            'A'..='Z' => c as i64 - 'A' as i64 + if base <= 36 { 10 } else { 36 },
+            '@' => 62,
+            _ => 63,
+        };
+        if d >= base { Err(format!("{}: value too great for base (error token is \"{}\")", s, s)) } else { Ok(a.wrapping_mul(base).wrapping_add(d)) }
+    })
 }
 
 fn arith_lex(s: &str) -> Result<Vec<AT>, String> {
@@ -1218,36 +1290,32 @@ fn arith_lex(s: &str) -> Result<Vec<AT>, String> {
     let mut i = 0;
     while i < cs.len() {
         let c = cs[i];
-        if c.is_whitespace() {
+        let st = i;
+        if c.is_whitespace() || c == '"' {
             i += 1;
         } else if c.is_ascii_digit() {
-            let st = i;
-            while i < cs.len() && cs[i].is_ascii_alphanumeric() {
+            while i < cs.len() && (cs[i].is_ascii_alphanumeric() || matches!(cs[i], '#' | '@' | '_')) {
                 i += 1;
             }
-            // BASE#DIGITS (bash: 16#ff 2#101)
-            if i < cs.len() && cs[i] == '#' {
-                let base: u32 = cs[st..i].iter().collect::<String>().parse().map_err(|_| "bad base".to_string())?;
-                let ds = i + 1;
-                i += 1;
-                while i < cs.len() && cs[i].is_ascii_alphanumeric() {
-                    i += 1;
-                }
-                let d: String = cs[ds..i].iter().collect();
-                if !(2..=36).contains(&base) {
-                    return Err(format!("{}#{}: invalid arithmetic base", base, d));
-                }
-                v.push(AT::Num(i64::from_str_radix(&d, base).map_err(|_| format!("{}#{}: value too great for base", base, d))?));
-                continue;
-            }
-            let t: String = cs[st..i].iter().collect();
-            v.push(AT::Num(parse_num(&t).ok_or_else(|| format!("{}: bad number", t))?));
+            v.push(AT::Num(parse_num(&cs[st..i].iter().collect::<String>())?));
         } else if c.is_ascii_alphabetic() || c == '_' {
-            let st = i;
             while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '_') {
                 i += 1;
             }
-            v.push(AT::Name(cs[st..i].iter().collect()));
+            let name = cs[st..i].iter().collect();
+            let mut sub = None;
+            if cs.get(i) == Some(&'[') {
+                let end = matching(&cs, i, '[', ']');
+                if end >= cs.len() {
+                    return Err(format!("{}: missing `]'", s.trim()));
+                }
+                let t: String = cs[i + 1..end].iter().collect();
+                // m["k"] と m['k'] のクォートは、キーに入れない
+                let q = ['"', '\''].into_iter().find_map(|q| t.strip_prefix(q)?.strip_suffix(q));
+                sub = Some(q.unwrap_or(&t).to_string());
+                i = end + 1;
+            }
+            v.push(AT::Name(name, sub));
         } else {
             let three: String = cs[i..(i + 3).min(cs.len())].iter().collect();
             let op = ["**", "<<=", ">>=", "<=", ">=", "==", "!=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--"]
@@ -1255,7 +1323,12 @@ fn arith_lex(s: &str) -> Result<Vec<AT>, String> {
                 .find(|o| three.starts_with(o))
                 .map(|o| o.to_string())
                 .unwrap_or_else(|| c.to_string());
-            if !"+-*/%<>=!&|^~?:(),".contains(op.chars().next().unwrap()) {
+            // ++ と -- は、変数のとなりだけ。7--3 は 7 - (-3) (bash と同じ)
+            let op = match op.as_str() {
+                "++" | "--" if !matches!(v.last(), Some(AT::Name(..))) && !cs[i + 2..].iter().find(|c| !c.is_whitespace()).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') => c.to_string(),
+                _ => op,
+            };
+            if !op.starts_with(|c| "+-*/%<>=!&|^~?:(),".contains(c)) {
                 return Err(format!("{}: syntax error in expression", s.trim()));
             }
             i += op.chars().count();
@@ -1268,6 +1341,9 @@ fn arith_lex(s: &str) -> Result<Vec<AT>, String> {
 struct Arith {
     toks: Vec<AT>,
     i: usize,
+    /// 0 でなければ、読むだけ (&& || ?: の、通らないほう): 変数を見ず、代入もせず、0 で割ってもよい
+    off: u32,
+    deep: u32,
 }
 
 impl Arith {
@@ -1287,36 +1363,72 @@ impl Arith {
         }
     }
 
-    fn assign(&mut self, sh: &mut Shell) -> Result<i64, String> {
-        // NAME = 式 / NAME += 式 ...
-        if let (Some(AT::Name(n)), Some(AT::Op(op))) = (self.toks.get(self.i).cloned(), self.toks.get(self.i + 1).cloned())
-            && matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "|=" | "^=")
-        {
-            self.i += 2;
-            let r = self.assign(sh)?;
-            let l = sh.arith_var(&n);
-            let v = if op == "=" { r } else { binop(&op[..op.len() - 1], l, r)? };
-            sh.set_var(&n, &v.to_string());
-            return Ok(v);
+    /// 通るときだけ計算する
+    fn when(&mut self, on: bool, f: impl FnOnce(&mut Arith) -> Result<i64, String>) -> Result<i64, String> {
+        self.off += !on as u32;
+        let v = f(self);
+        self.off -= !on as u32;
+        v
+    }
+
+    /// NAME[式] の式を、1 回だけ計算しておく (連想配列ならキーのまま)
+    fn index(&self, sh: &mut Shell, name: &str, sub: Option<String>) -> Result<Option<String>, String> {
+        match sub {
+            Some(k) if self.off == 0 && !sh.assoc.contains_key(sh.deref(name)) => Ok(Some(sh.arith_at(&k, self.deep + 1)?.to_string())),
+            sub => Ok(sub),
         }
-        let mut v = self.ternary(sh)?;
+    }
+
+    fn get(&self, sh: &mut Shell, name: &str, sub: &Option<String>) -> Result<i64, String> {
+        if self.off > 0 { Ok(0) } else { sh.arith_get(name, sub.as_deref(), self.deep) }
+    }
+
+    fn set(&self, sh: &mut Shell, name: &str, sub: &Option<String>, v: i64) -> Result<i64, String> {
+        if self.off == 0 {
+            let key = sub.as_ref().map_or(name.to_string(), |k| format!("{}[{}]", name, k));
+            sh.assign(&key, &v.to_string())?;
+        }
+        Ok(v)
+    }
+
+    fn comma(&mut self, sh: &mut Shell) -> Result<i64, String> {
+        let mut v = self.assign(sh)?;
         while self.eat(",") {
             v = self.assign(sh)?;
         }
         Ok(v)
     }
 
+    fn assign(&mut self, sh: &mut Shell) -> Result<i64, String> {
+        // NAME = 式 / NAME += 式 ...
+        if let (Some(AT::Name(n, sub)), Some(AT::Op(op))) = (self.toks.get(self.i).cloned(), self.toks.get(self.i + 1).cloned())
+            && matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "|=" | "^=")
+        {
+            self.i += 2;
+            let sub = self.index(sh, &n, sub)?;
+            let l = if op == "=" { 0 } else { self.get(sh, &n, &sub)? };
+            let r = self.assign(sh)?;
+            let v = if op == "=" { r } else { self.binop(&op[..op.len() - 1], l, r)? };
+            return self.set(sh, &n, &sub, v);
+        }
+        self.ternary(sh)
+    }
+
     fn ternary(&mut self, sh: &mut Shell) -> Result<i64, String> {
         let c = self.binary(sh, 0)?;
         if self.eat("?") {
-            let a = self.assign(sh)?;
+            let a = self.when(c != 0, |p| p.comma(sh))?;
             if !self.eat(":") {
                 return Err("expected : in ?:".into());
             }
-            let b = self.ternary(sh)?;
+            let b = self.when(c == 0, |p| p.ternary(sh))?;
             return Ok(if c != 0 { a } else { b });
         }
         Ok(c)
+    }
+
+    fn binop(&self, op: &str, l: i64, r: i64) -> Result<i64, String> {
+        if self.off > 0 { Ok(0) } else { binop(op, l, r) }
     }
 
     fn binary(&mut self, sh: &mut Shell, min: u8) -> Result<i64, String> {
@@ -1341,22 +1453,23 @@ impl Arith {
                 break;
             }
             self.i += 1;
+            // && と || は、左で決まれば右を計算しない
+            let on = !(op == "&&" && l == 0 || op == "||" && l != 0);
             // ** は右から (2**3**2 は 2**9)
-            let r = self.binary(sh, if p == 11 { p } else { p + 1 })?;
-            l = binop(&op, l, r)?;
+            let r = self.when(on, |a| a.binary(sh, if p == 11 { p } else { p + 1 }))?;
+            l = self.binop(&op, l, r)?;
         }
         Ok(l)
     }
 
     fn unary(&mut self, sh: &mut Shell) -> Result<i64, String> {
-        for op in ["++", "--"] {
-            if self.eat(op)
-                && let Some(AT::Name(n)) = self.toks.get(self.i).cloned()
-            {
+        for (op, d) in [("++", 1), ("--", -1)] {
+            if self.eat(op) {
+                let Some(AT::Name(n, sub)) = self.toks.get(self.i).cloned() else { return Err("syntax error in expression".into()) };
                 self.i += 1;
-                let v = sh.arith_var(&n) + if op == "++" { 1 } else { -1 };
-                sh.set_var(&n, &v.to_string());
-                return Ok(v);
+                let sub = self.index(sh, &n, sub)?;
+                let v = self.get(sh, &n, &sub)?.wrapping_add(d);
+                return self.set(sh, &n, &sub, v);
             }
         }
         if self.eat("-") {
@@ -1372,7 +1485,7 @@ impl Arith {
             return Ok(!self.unary(sh)?);
         }
         if self.eat("(") {
-            let v = self.assign(sh)?;
+            let v = self.comma(sh)?;
             if !self.eat(")") {
                 return Err("expected )".into());
             }
@@ -1383,13 +1496,15 @@ impl Arith {
                 self.i += 1;
                 Ok(n)
             }
-            Some(AT::Name(n)) => {
+            Some(AT::Name(n, sub)) => {
                 self.i += 1;
-                let v = sh.arith_var(&n);
+                let sub = self.index(sh, &n, sub)?;
+                let v = self.get(sh, &n, &sub)?;
                 // NAME++ / NAME--
-                for op in ["++", "--"] {
+                for (op, d) in [("++", 1), ("--", -1)] {
                     if self.eat(op) {
-                        sh.set_var(&n, &(v + if op == "++" { 1 } else { -1 }).to_string());
+                        self.set(sh, &n, &sub, v.wrapping_add(d))?;
+                        break;
                     }
                 }
                 Ok(v)

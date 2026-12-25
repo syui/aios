@@ -42,7 +42,6 @@ pub fn exit_code(st: i32) -> i32 {
     if libc::WIFSIGNALED(st) { 128 + libc::WTERMSIG(st) } else { libc::WEXITSTATUS(st) }
 }
 
-/// waitpid で分かったことをジョブに書く
 /// set -o pipefail
 pub static mut PIPEFAIL: bool = false;
 /// 前に前で待ったパイプラインの、コマンドごとのステータス ($PIPESTATUS)
@@ -70,6 +69,58 @@ pub fn wait_child(pid: i32, st: &mut i32, flags: i32) -> i32 {
     r
 }
 
+extern "C" fn on_child(_: libc::c_int) {}
+
+/// pids のどれかの様子が変わるまで待つ: (pid、様子)。様子の None は、もう待てない子 (誰かが先に回収した)。
+/// trap のあるシグナルが来たら (int なら Ctrl-C でも)、Err(番号) ですぐ戻る (POSIX の wait)
+fn wait_change(pids: &[i32], int: bool) -> Result<(i32, Option<i32>), i32> {
+    // 見てから眠るまでのあいだに来たものを、のがさないように: ふさいでおき、眠るときだけあける (ppoll)。
+    // 子が終わった SIGCHLD でも起きるように、ハンドラを置く
+    let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut chld: libc::sigaction = unsafe { std::mem::zeroed() };
+    unsafe {
+        let mut all: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut all);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old);
+        libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut chld);
+        if matches!(chld.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN) {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_child as *const () as usize;
+            libc::sigaction(libc::SIGCHLD, &sa, std::ptr::null_mut());
+        }
+    }
+    let r = loop {
+        let changed = pids.iter().find_map(|&pid| {
+            let mut st = 0;
+            match wait_child(pid, &mut st, libc::WNOHANG | libc::WUNTRACED) {
+                0 => None,
+                r => Some((pid, (r > 0).then_some(st))),
+            }
+        });
+        if let Some(c) = changed {
+            break Ok(c);
+        }
+        if let Some(sig) = crate::trap::arrived(int) {
+            break Err(sig);
+        }
+        // aish --mcp にはほかのスレッドもあり、シグナルがそちらへ届くこともあるので、ときどき見なおす
+        let tick = libc::timespec { tv_sec: 0, tv_nsec: 100_000_000 };
+        let tick = if crate::mcp::main_process() { &tick as *const _ } else { std::ptr::null() };
+        unsafe { libc::ppoll(std::ptr::null_mut(), 0, tick, &old) };
+        if crate::mcp::stopped() {
+            break Err(libc::SIGTERM);
+        }
+    };
+    unsafe {
+        if matches!(chld.sa_sigaction, libc::SIG_DFL | libc::SIG_IGN) {
+            libc::sigaction(libc::SIGCHLD, &chld, std::ptr::null_mut());
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut());
+    }
+    r
+}
+
+/// waitpid で分かったことをジョブに書く
 pub fn record(pid: i32, st: i32) {
     for j in jobs().iter_mut() {
         let Some(k) = j.pids.iter().position(|(p, _)| *p == pid) else { continue };
@@ -108,19 +159,19 @@ fn forget(j: &Job) {
 
 /// wait PID: その pid のジョブを待って、そのプロセスのステータス (パイプラインの途中のものでも)。もう知らせて消したもの
 /// なら覚えていたステータス、このシェルの子でなければ 127
-fn wait_pid(pid: i32) -> i32 {
+fn wait_pid(pid: i32, int: bool) -> Result<i32, i32> {
     let found = jobs().iter().enumerate().find_map(|(i, j)| j.pids.iter().position(|(p, _)| *p == pid).map(|k| (i, k)));
     if let Some((idx, k)) = found {
-        let s = foreground_quiet(idx);
+        let s = wait_job(idx, int)?;
         // 終わっていれば foreground が $PIPESTATUS にプロセスごとのステータスを置いている (止まったならジョブは残る)
         let done = jobs().get(idx).is_none_or(|j| !j.pids.iter().any(|(p, _)| *p == pid));
-        return if done { pipestatus().get(k).copied().unwrap_or(s) } else { s };
+        return Ok(if done { pipestatus().get(k).copied().unwrap_or(s) } else { s });
     }
     if let Some(&(_, s)) = unsafe { &*(&raw const FORGOTTEN) }.iter().rev().find(|(p, _)| *p == pid) {
-        return s;
+        return Ok(s);
     }
     eprintln!("wait: pid {} is not a child of this shell", pid);
-    127
+    Ok(127)
 }
 
 pub fn set_tmodes(t: &Option<libc::termios>) {
@@ -131,6 +182,11 @@ pub fn set_tmodes(t: &Option<libc::termios>) {
 
 /// 前のジョブが終わるか止まるまで待つ
 pub fn foreground(idx: usize) -> i32 {
+    until_done(idx, None).unwrap_or_else(|sig| 128 + sig)
+}
+
+/// wait Some(int): wait の組み込み (trap のあるシグナルや、int なら Ctrl-C で、Err(番号) で戻る)
+fn until_done(idx: usize, wait: Option<bool>) -> Result<i32, i32> {
     let status = loop {
         let j = &mut jobs()[idx];
         match j.state {
@@ -160,21 +216,29 @@ pub fn foreground(idx: usize) -> i32 {
             continue;
         };
         let mut st = 0;
-        let r = wait_child(pid, &mut st, libc::WUNTRACED);
+        let r = match wait {
+            Some(int) => {
+                let left: Vec<i32> = j.pids.iter().filter(|(_, s)| s.is_none()).map(|(p, _)| *p).collect();
+                match wait_change(&left, int)? {
+                    (p, Some(s)) => {
+                        st = s;
+                        p
+                    }
+                    (p, None) => {
+                        lost(p);
+                        continue;
+                    }
+                }
+            }
+            None => wait_child(pid, &mut st, libc::WUNTRACED),
+        };
         if r > 0 {
             if libc::WIFSIGNALED(st) {
                 crate::why::killed(libc::WTERMSIG(st), &jobs()[idx].cmd);
             }
             record(r, st);
         } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            // もう待てない子 (誰かが先に回収した)
-            if let Some(e) = jobs()[idx].pids.iter_mut().find(|(p, _)| *p == pid) {
-                e.1 = Some(0);
-            }
-            let j = &mut jobs()[idx];
-            if j.pids.iter().all(|(_, s)| s.is_some()) {
-                j.state = JobState::Done(j.pids.last().unwrap().1.unwrap());
-            }
+            lost(pid);
         }
         // Ctrl-C でシェルのハンドラが動くと EINTR で戻るので、待ちなおす
     };
@@ -183,7 +247,12 @@ pub fn foreground(idx: usize) -> i32 {
         unsafe { libc::tcsetpgrp(0, libc::getpgrp()) };
         set_tmodes(unsafe { &*(&raw const SHELL_TMODES) });
     }
-    status
+    Ok(status)
+}
+
+/// もう待てない子 (誰かが先に回収した): 0 で終わったことに
+fn lost(pid: i32) {
+    record(pid, 0);
 }
 
 /// うしろのジョブの様子を集めて、変わったものを知らせる (プロンプトの前に)
@@ -288,45 +357,28 @@ pub fn job_builtin(args: &[String]) -> Option<i32> {
         }),
         // wait PID... / wait %N...: それだけを待って、最後のもののステータス (POSIX。前はいつもみなを待ち、最後に終わった
         // ジョブのステータスを返していた)。引数がなければ、うしろのジョブをみな待って 0
-        "wait" if args.len() == 1 => {
-            while let Some(idx) = jobs().iter().position(|j| j.state == JobState::Running) {
-                foreground_quiet(idx);
-            }
-            Ok(0)
-        }
-        "wait" => {
-            let mut s = 0;
-            for a in &args[1..] {
-                s = if a.starts_with('%') {
-                    match find_job(Some(a)) {
-                        Ok(idx) => foreground_quiet(idx),
-                        Err(e) => {
-                            eprintln!("wait: {}", e);
-                            127
-                        }
-                    }
-                } else if let Ok(pid) = a.parse::<i32>() {
-                    wait_pid(pid)
-                } else {
-                    eprintln!("wait: `{}': not a pid or valid job spec", a);
-                    2
-                };
-            }
-            Ok(s)
-        }
+        "wait" => Ok(wait(&args[1..]).unwrap_or_else(|sig| 128 + sig)),
         // kill %N はジョブのグループへ。それ以外は /bin/kill に任せる
         "kill" if args.iter().any(|a| a.starts_with('%')) => {
-            let sig = args.get(1).filter(|a| a.starts_with('-')).map(|a| signal_number(&a[1..]));
-            let sig = match sig {
-                Some(Some(s)) => s,
-                Some(None) => {
-                    eprintln!("kill: {}: invalid signal", args[1]);
-                    return Some(1);
-                }
-                None => libc::SIGTERM,
+            // -SIG、-s SIG、-n 番号
+            let (name, to) = match args.get(1).map(|a| a.as_str()) {
+                Some("-s" | "-n") => (args.get(2).map(|a| a.as_str()), &args[3.min(args.len())..]),
+                Some(a) if a.starts_with('-') && a != "--" => (Some(&a[1..]), &args[2..]),
+                _ => (Some("TERM"), &args[1..]),
+            };
+            let Some(sig) = name.and_then(crate::trap::number) else {
+                eprintln!("kill: {}: invalid signal specification", name.unwrap_or(""));
+                return Some(1);
             };
             let mut st = 0;
-            for a in args[1..].iter().filter(|a| a.starts_with('%')) {
+            for a in to.iter().filter(|a| *a != "--") {
+                if let Ok(pid) = a.parse::<i32>() {
+                    if unsafe { libc::kill(pid, sig) } != 0 {
+                        eprintln!("kill: ({}) - {}", pid, crate::last_err());
+                        st = 1;
+                    }
+                    continue;
+                }
                 match find_job(Some(a)) {
                     Ok(idx) => {
                         let j = &jobs()[idx];
@@ -352,24 +404,52 @@ pub fn job_builtin(args: &[String]) -> Option<i32> {
     }))
 }
 
-pub fn signal_number(s: &str) -> Option<i32> {
-    if let Ok(n) = s.parse() {
-        return Some(n);
+/// wait [-n] [PID か %N ...]: それだけを待って、最後のもののステータス (POSIX)。なければ、うしろのジョブをみな待って 0。
+/// -n は、どれか 1 つが終わるまで。待つものがなければ 127
+fn wait(args: &[String]) -> Result<i32, i32> {
+    let int = interactive();
+    crate::trap::INT.store(false, std::sync::atomic::Ordering::Relaxed);
+    let n = args.iter().take_while(|a| a.starts_with('-') && a.len() > 1).count();
+    let (flags, ids) = (args[..n].concat(), &args[n..]);
+    let want = |j: &Job| ids.is_empty() || ids.iter().any(|a| j.pids.iter().any(|(p, _)| *a == p.to_string()) || *a == format!("%{}", j.id));
+    if flags.contains('n') {
+        loop {
+            if let Some(idx) = jobs().iter().position(|j| want(j) && matches!(j.state, JobState::Done(_))) {
+                return wait_job(idx, int);
+            }
+            let left: Vec<i32> = jobs().iter().filter(|j| want(j)).flat_map(|j| j.pids.iter().filter(|(_, s)| s.is_none()).map(|(p, _)| *p)).collect();
+            if left.is_empty() {
+                return Ok(127);
+            }
+            match wait_change(&left, int)? {
+                (p, Some(st)) => record(p, st),
+                (p, None) => lost(p),
+            }
+        }
     }
-    let s = s.strip_prefix("SIG").unwrap_or(s);
-    Some(match s {
-        "HUP" => libc::SIGHUP,
-        "INT" => libc::SIGINT,
-        "QUIT" => libc::SIGQUIT,
-        "KILL" => libc::SIGKILL,
-        "TERM" => libc::SIGTERM,
-        "STOP" => libc::SIGSTOP,
-        "TSTP" => libc::SIGTSTP,
-        "CONT" => libc::SIGCONT,
-        "USR1" => libc::SIGUSR1,
-        "USR2" => libc::SIGUSR2,
-        _ => return None,
-    })
+    let mut s = 0;
+    if ids.is_empty() {
+        while let Some(idx) = jobs().iter().position(|j| j.state == JobState::Running) {
+            wait_job(idx, int)?;
+        }
+    }
+    for a in ids {
+        s = if a.starts_with('%') {
+            match find_job(Some(a)) {
+                Ok(idx) => wait_job(idx, int)?,
+                Err(e) => {
+                    eprintln!("wait: {}", e);
+                    127
+                }
+            }
+        } else if let Ok(pid) = a.parse::<i32>() {
+            wait_pid(pid, int)?
+        } else {
+            eprintln!("wait: `{}': not a pid or valid job spec", a);
+            2
+        };
+    }
+    Ok(s)
 }
 
 /// jobs の前に、終わったものの状態だけ集める (知らせは jobs の表示で)
@@ -387,11 +467,11 @@ pub fn report_jobs_quiet() {
     }
 }
 
-/// wait 用: 端末は動かさずに待つ
-pub fn foreground_quiet(idx: usize) -> i32 {
+/// wait 用: 端末は動かさずに待つ (int: 対話するシェルなので、Ctrl-C でやめる)
+fn wait_job(idx: usize, int: bool) -> Result<i32, i32> {
     let was = unsafe { INTERACTIVE };
     unsafe { INTERACTIVE = false };
-    let s = foreground(idx);
+    let s = until_done(idx, Some(int));
     unsafe { INTERACTIVE = was };
     s
 }

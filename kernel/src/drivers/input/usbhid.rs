@@ -43,6 +43,8 @@ const GD_MOUSE: u32 = 0x0001_0002;
 /// main item の flags
 const MAIN_CONSTANT: u32 = 1 << 0;
 const MAIN_VARIABLE: u32 = 1 << 1;
+/// 値なしのあるもの (範囲の外の値)
+const MAIN_NULL_STATE: u32 = 1 << 6;
 const MAIN_RELATIVE: u32 = 1 << 2;
 
 /// HID の usage (Consumer の page: 音の大きさ、再生 ...) から evdev のキーの番号 (Linux の hidinput_configure_usage の
@@ -123,6 +125,8 @@ pub struct Report {
     fields: Vec<Field>,
     /// report の ID を使うか (使うなら report のはじめの 1 バイト)
     ids: bool,
+    /// いちばん長い Input の report のバイト数 (ID もふくむ: Linux の usbhid の insize)
+    pub len: usize,
     /// 種類ごとのビット (evdev の EVIOCGBIT): 種類 0 はどの種類があるか
     pub bits: crate::input::Bits,
     /// 絶対の軸 (番号、min、max)
@@ -181,7 +185,7 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
     let mut colls: Vec<(u8, u32)> = Vec::new();
     // report の種類 (Input、Output) と ID ごとの次のビットの位置 (Linux の hid_report の size: 種類ごとに別)
     let mut next: Vec<(u8, u8, u32)> = Vec::new();
-    let mut r = Report { fields: Vec::new(), ids: false, bits: Default::default(), abs: Vec::new(), wheel: [0; 2] };
+    let mut r = Report { fields: Vec::new(), ids: false, len: 0, bits: Default::default(), abs: Vec::new(), wheel: [0; 2] };
     let mut leds: Vec<u32> = Vec::new();
     let (mut i, mut total) = (0, 0);
     while i < desc.len() {
@@ -225,7 +229,7 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
                 }
                 if tag == 9 {
                     // 出力の LED (EV_LED)
-                    leds.extend(list.iter().filter(|u| *u >> 16 == PAGE_LED));
+                    leds.extend(list.iter().filter(|u| *u >> 16 == PAGE_LED).take(MAX_TOTAL - leds.len()));
                 } else if flags & MAIN_CONSTANT == 0 && !list.is_empty() && g.size > 0 && g.size <= 32 && g.count > 0 {
                     total += list.len().max(g.count as usize);
                     if total > MAX_TOTAL {
@@ -321,6 +325,7 @@ pub fn parse(desc: &[u8]) -> Option<Report> {
     if r.bits[0].is_empty() {
         return None;
     }
+    r.len = next.iter().filter(|e| e.0 == 8).map(|e| e.2.div_ceil(8)).max().unwrap_or(0) as usize + r.ids as usize;
     // input の芯がいつもつけるもの (Linux の input_register_device: EV_SYN、KEY_RESERVED は消す)
     set(&mut r.bits[0], EV_SYN);
     if let Some(b) = r.bits[EV_KEY as usize].first_mut() {
@@ -501,6 +506,14 @@ pub fn process(r: &mut Report, data: &[u8], keys: &mut Vec<u8>, absv: &mut [i32;
         if f.flags & MAIN_VARIABLE != 0 {
             for (k, &v) in vals.iter().enumerate() {
                 let (typ, code) = f.map[k];
+                // 範囲の外の値: 「値なし」のあるもの (Null State) は捨て、ほかは端に (Linux の hidinput_hid_event)
+                let v = if f.lmin >= f.lmax {
+                    v
+                } else if f.flags & MAIN_NULL_STATE != 0 && !(f.lmin..=f.lmax).contains(&v) {
+                    continue;
+                } else {
+                    v.clamp(f.lmin, f.lmax)
+                };
                 emit(typ, code, v, f.usages[k], out);
             }
         } else {

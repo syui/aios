@@ -80,7 +80,7 @@ impl Uhid {
     /// 押したままのものを離す
     pub fn release(&mut self) {
         for (_, mut b) in std::mem::take(&mut self.last) {
-            b[self.numbered as usize..].fill(0);
+            b.iter_mut().skip(self.numbered as usize).for_each(|b| *b = 0);
             self.put(INPUT2, &[&(b.len() as u16).to_le_bytes(), &b]);
         }
     }

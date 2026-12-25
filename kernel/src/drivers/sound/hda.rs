@@ -243,11 +243,15 @@ struct Ctl {
     /// 入力のストリームの数 (出力はそのあと) と、出力のストリームを使っている口 (カード, 装置)
     iss: usize,
     streams: Vec<Option<(usize, u32)>>,
-    rings: *mut u8,
+    /// CORB と RIRB の 1 ページ
+    ring: *mut u8,
     size: u16,
     rp: u16,
-    /// 答えなかった頼みの数
+    /// つづけて答えなかった頼みの数と、そのあと次に頼んでよい時刻
     bad: u32,
+    again: u64,
+    /// 64 ビットの番地を出せる (GCAP の 64OK)
+    wide: bool,
     codecs: Vec<Codec>,
     card: usize,
     /// 音量はカーネルでかける (音量の部品がひとつもない)。大きさは、はじめの codec の level と on
@@ -305,6 +309,17 @@ impl Ctl {
             w8(sd + SD_CTL, 0);
             w8(sd + SD_STS, SD_INTS as u8);
         }
+        self.rings();
+        // 位置の表 (DPLBASE) は使わない (LPIB を読む)
+        w32(b + DPLBASE, 0);
+        w32(b + DPUBASE, 0);
+        w32(b + INTCTL, INT_GLOBAL);
+        Some(found)
+    }
+
+    /// CORB と RIRB (codec への頼みと答えの輪) を止めて、はじめから回す
+    fn rings(&mut self) {
+        let b = self.base;
         // 輪: はじめの 2 KB が CORB (4 バイト × 256)、うしろの 2 KB が RIRB (8 バイト × 256)
         let entries = |reg: usize| match r8(b + reg) >> 4 {
             c if c & 4 != 0 => (256u16, 2u8),
@@ -313,7 +328,7 @@ impl Ctl {
         };
         let (n, code) = entries(CORBSIZE).min(entries(RIRBSIZE));
         self.size = n;
-        let pa = v2p(self.rings as usize) as u64;
+        let pa = v2p(self.ring as usize) as u64;
         w8(b + CORBCTL, 0);
         w8(b + RIRBCTL, 0);
         wait(10, || r8(b + CORBCTL) & 2 == 0 && r8(b + RIRBCTL) & 2 == 0);
@@ -333,26 +348,27 @@ impl Ctl {
         w16(b + RINTCNT, 1);
         w8(b + RIRBSTS, 5);
         self.rp = 0;
-        // 位置の表 (DPLBASE) は使わない (LPIB を読む)
-        w32(b + DPLBASE, 0);
-        w32(b + DPUBASE, 0);
         w8(b + CORBCTL, 2);
         // 割り込みの印 (1) も立てておく: QEMU は印を消されるまで次を答えず、印はこれがないと立たない。INTCTL の CIE は
         // 入れないので、割り込みは来ない
         w8(b + RIRBCTL, 3);
-        w32(b + INTCTL, INT_GLOBAL);
-        Some(found)
     }
 
     /// codec cad の部品 nid に頼んで、答えを待つ (Linux の snd_hdac_exec_verb)。答えがなければ 0 (bad に数える)
     fn verb(&mut self, cad: u8, nid: u8, v: u32) -> u32 {
-        // 3 回つづけて答えなければ、もう頼まない (1 回 50 ms、大きなロックを持ったまま待つので)
+        // 3 回つづけて答えなければ、しばらく頼まない (1 回 50 ms、大きなロックを持ったまま待つので)。1 秒たったら、輪を置きなおして
+        // もう 1 度 (Linux は codec をリセットする)
         if self.bad >= 3 {
-            return 0;
+            if crate::timer::uptime_ns() < self.again {
+                return 0;
+            }
+            self.rings();
         }
         let b = self.base;
+        // 前の頼みのおくれた答えは捨てる (次の頼みの答えと取りちがえると、そのあとがみな 1 つずつずれる)
+        self.rp = r16(b + RIRBWP) % self.size;
         let wp = (r16(b + CORBWP) + 1) % self.size;
-        unsafe { (self.rings as *mut u32).add(wp as usize).write_volatile((cad as u32) << 28 | (nid as u32) << 20 | v) };
+        unsafe { (self.ring as *mut u32).add(wp as usize).write_volatile((cad as u32) << 28 | (nid as u32) << 20 | v) };
         crate::arch::cpu::wmb();
         w16(b + CORBWP, wp);
         let end = crate::timer::uptime_ns() + 50_000_000;
@@ -360,7 +376,7 @@ impl Ctl {
             while r16(b + RIRBWP) % self.size != self.rp {
                 crate::arch::cpu::dma_rmb();
                 self.rp = (self.rp + 1) % self.size;
-                let e = unsafe { (self.rings.add(2048) as *const u64).add(self.rp as usize).read_volatile() };
+                let e = unsafe { (self.ring.add(2048) as *const u64).add(self.rp as usize).read_volatile() };
                 w8(b + RIRBSTS, 5);
                 // 上の半分: 答えた codec と、頼んでいない知らせ (unsolicited) の印
                 let ex = (e >> 32) as u32;
@@ -371,6 +387,7 @@ impl Ctl {
             }
             if crate::timer::uptime_ns() > end {
                 self.bad += 1;
+                self.again = crate::timer::uptime_ns() + 1_000_000_000;
                 println!("hda {}: codec {} node {:#x}: no answer to {:#x}", crate::pci::devs()[self.pci].name(), cad, nid, v);
                 return 0;
             }
@@ -956,12 +973,12 @@ impl sound::Output for Out {
         let c = self.ctl();
         let k = c.streams.iter().position(|s| s.is_none()).ok_or(-EBUSY)?;
         if self.bdl.is_null() {
-            self.bdl = kalloc::alloc().ok_or(-ENOMEM)?;
+            self.bdl = if c.wide { kalloc::alloc() } else { kalloc::alloc_low() }.ok_or(-ENOMEM)?;
         }
         (self.bytes, self.period) = (cfg.buffer as u32 * cfg.frame_bytes as u32, cfg.period as u32 * cfg.frame_bytes as u32);
         if c.soft {
             for _ in pages {
-                let Some(pg) = kalloc::alloc() else {
+                let Some(pg) = (if c.wide { kalloc::alloc() } else { kalloc::alloc_low() }) else {
                     self.drop_copy();
                     return Err(-ENOMEM);
                 };
@@ -1155,14 +1172,9 @@ fn probe(i: usize) -> Option<Ctl> {
         _ => {}
     }
     let gcap = r16(base + GCAP) as usize;
-    let rings = kalloc::alloc()?;
+    let rings = if gcap & 1 != 0 { kalloc::alloc() } else { kalloc::alloc_low() }?;
     let (iss, oss) = (gcap >> 8 & 15, gcap >> 12 & 15);
-    if gcap & 1 == 0 && v2p(rings as usize) >> 32 != 0 {
-        println!("hda {}: the controller cannot reach this memory (32 bit)", name);
-        kalloc::put(rings);
-        return None;
-    }
-    let mut c = Ctl { pci: i, base, irq: None, iss, streams: alloc::vec![None; oss], rings, size: 256, rp: 0, bad: 0, codecs: Vec::new(), card: 0, soft: false };
+    let mut c = Ctl { pci: i, base, irq: None, iss, streams: alloc::vec![None; oss], ring: rings, size: 256, rp: 0, bad: 0, again: 0, wide: gcap & 1 != 0, codecs: Vec::new(), card: 0, soft: false };
     let found = c.reset();
     for cad in (0..15).filter(|n| found.unwrap_or(0) >> n & 1 != 0) {
         c.bad = 0;
@@ -1204,6 +1216,15 @@ fn register(k: usize) {
     let parts = format!("HDA:{:08x},{:08x},{:08x}", codec.vendor, codec.subsystem, codec.rev);
     let card = sound::add_card(id, "HDA-Intel", short.into(), long, codec.name(), parts);
     c.card = card;
+    // 32 ビットの番地しか出せないものも、下のページへ写す (そのときは音量もカーネルで)
+    if !c.wide {
+        for i in 0..c.codecs.len() {
+            let x = &mut c.codecs[i];
+            let v = core::mem::take(&mut x.volume);
+            v.into_iter().for_each(|a| if !x.mutes.contains(&a) { x.mutes.push(a) });
+            c.apply_volume(i);
+        }
+    }
     c.soft = c.codecs.iter().all(|x| x.volume.is_empty());
     if c.soft {
         c.codecs[0].level = [SOFT_MAX; 2];

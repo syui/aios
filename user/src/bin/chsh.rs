@@ -2,6 +2,9 @@
 //   chsh -s SHELL [USER]   SHELL は /etc/shells にあるもの。USER がなければ自分
 //   chsh -l                使えるシェルの一覧
 // root か、自分のシェルを変えるとき (passwd を書くので root で動かす: sudo chsh ...)
+#[path = "../lib/users.rs"]
+mod users;
+
 use std::fs;
 
 fn main() {
@@ -30,6 +33,7 @@ fn main() {
     if uid != 0 && unsafe { libc::geteuid() } != 0 {
         die("chsh: must be root (sudo chsh -s SHELL USER)");
     }
+    let _lock = users::lock_files().unwrap_or_else(|e| die(&format!("chsh: {}", e)));
     let text = fs::read_to_string("/etc/passwd").unwrap_or_else(|e| die(&format!("chsh: /etc/passwd: {}", e)));
     let mut found = false;
     let out: Vec<String> = text
@@ -46,9 +50,7 @@ fn main() {
     if !found {
         die(&format!("chsh: no such user: {}", user));
     }
-    // 書きかけで止まっても壊れないよう、別のファイルに書いてから置きかえる
-    let tmp = "/etc/passwd.chsh";
-    if let Err(e) = fs::write(tmp, out.join("\n") + "\n").and_then(|_| fs::rename(tmp, "/etc/passwd")) {
+    if let Err(e) = users::write_file("/etc/passwd", &(out.join("\n") + "\n"), 0o644) {
         die(&format!("chsh: {}", e));
     }
     println!("{}: {}", user, shell);

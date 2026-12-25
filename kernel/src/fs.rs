@@ -93,7 +93,7 @@ pub fn remove_dev(path: &str, blk: bool, ma: u32, mi: u32) {
     let Ok(d) = vfs::resolve("", &dir, true) else { return };
     let ty = if blk { vfs::S_IFBLK } else { vfs::S_IFCHR };
     if let Ok(old) = d.lookup(name)
-        && old.meta().rdev == ((ma as u64) << 8 | mi as u64)
+        && old.meta().rdev == vfs::encode_dev((ma, mi))
         && old.meta().mode & S_IFMT == ty
     {
         let _ = d.unlink(name, false);
@@ -142,7 +142,7 @@ fn make_dev(path: &str, mode: u32, gid: u32, blk: bool, ma: u32, mi: u32) {
     let Ok(d) = dev_dir(&dir) else { return };
     let ty = if blk { vfs::S_IFBLK } else { vfs::S_IFCHR };
     if let Ok(old) = d.lookup(name) {
-        if old.meta().rdev == ((ma as u64) << 8 | mi as u64) && old.meta().mode & S_IFMT == ty {
+        if old.meta().rdev == vfs::encode_dev((ma, mi)) && old.meta().mode & S_IFMT == ty {
             return;
         }
         let _ = d.unlink(name, false);
@@ -248,5 +248,5 @@ fn setup_dirs() {
 /// デバイスファイルなら (major, minor)
 pub fn dev_of(i: &InodeRef) -> Option<(u32, u32)> {
     let m = i.meta();
-    matches!(m.mode & S_IFMT, vfs::S_IFCHR | vfs::S_IFBLK).then_some(((m.rdev >> 8) as u32, (m.rdev & 0xff) as u32))
+    matches!(m.mode & S_IFMT, vfs::S_IFCHR | vfs::S_IFBLK).then(|| vfs::decode_dev(m.rdev))
 }

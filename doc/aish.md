@@ -157,7 +157,9 @@ claude mcp add aish -- aish --mcp     # Claude Code から
 - `run {cmd, timeout_ms?, stdin?}` → `{status, out, err, ms, pwd}`。いつも同じシェルで動くので、
   `cd` や変数、関数は次の `run` に残る。時間切れ (既定 50 秒。Claude Code はツールの答えを 60 秒しか待たないので、長いものは `bg` で) なら子と孫を止めて `status: 124, timeout: true`。
   `timeout_ms` も 50 秒より長くはできない (`AISH_MCP_MAX_MS` で変えられる。客があきらめたあとも run が続くと、あとの要求も
-  みな待たされて時間切れになる)。`exit` はその `run` だけを終える
+  みな待たされて時間切れになる)。`exit` と、スクリプトならシェルごと終わるまちがい (`${x:?}`、`set -u`、0 での割り算など) は、その `run` だけを終える。
+  標準出力か標準エラーが 256 MiB (`AISH_MCP_MAX_KEEP` に MiB で) をこえたら止めて、`hint` で知らせる (出力はメモリーに置くので。
+  `run` のあとに残った、うしろのものも)
 - つながったときの instructions の終わりに、aios の中なら、いまの気になるところ (`aios health` の warn と crit。4 つまで) と、
   砂場 (aibox) の中なら書けるところを書く。AI が、何も呼ばないうちから知っているように。`aios health` が 2 秒で答えなければ書かない
 - サーバーが終わるわけ (つなぎ先が閉じた、読めなかった) とパニックは `~/.cache/ai.syui.os/sh/mcp.log` に (パニックと読めなかったときは、

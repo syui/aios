@@ -18,6 +18,11 @@ pub const READ: usize = FRAME - 16;
 const FPSIMD_MAGIC: u32 = 0x4650_8001;
 const FPSIMD_SIZE: usize = 528;
 
+/// 枠の中の uc_stack (sp、flags、size) のはじめ
+pub const STACK: usize = UC + 16;
+/// 別のスタックからあふれるかは見ない (Linux の arm64 と同じ)
+pub const CHECK_ALTSTACK: bool = false;
+
 /// ucontext に書くもの: uc_stack (sp、flags、size)、uc_sigmask、フォルトの番地
 pub struct Uc {
     pub stack: (u64, i32, u64),

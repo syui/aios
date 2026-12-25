@@ -21,7 +21,8 @@ check, log, vm = wall.check, wall.log, wall.vm
 MOUSE, PAD, KEYS = 'E0:C0:00:00:00:03', 'A0:C0:00:00:00:01', 'A0:C0:00:00:00:02'
 
 A = (0xa0, 0x40, 0x40)
-wall.CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()) + '''
+# バーのアイコンは見るものだけ (像に入っているほかのものが並ばないように)
+wall.CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()).replace('# item aibt\n', 'item aibt\n') + '''
 output * bg #203040 solid_color
 for_window [app_id="none"] wallpaper enable
 bindsym Mod1+a exec /tmp/wlprobe a a04040 > /tmp/a.log

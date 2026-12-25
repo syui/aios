@@ -28,7 +28,9 @@ def main():
         os.makedirs(os.path.join(root, d))
     zig = sorted(glob.glob(os.path.join(os.environ.get("AIOS_ZIG", os.path.join(fragin.top, "build", "zig")), "*", "zig")))
     cc = [zig[-1], "cc", "-target", ("aarch64" if arm else "x86_64") + "-linux-musl"] if zig else ["gcc"]
-    subprocess.run(cc + ["-O2", "-static", "-w", "-o", os.path.join(root, "init"), os.path.join(fragin.top, "test", "badfat.c")], check=True)
+    # いっぱいの FAT、名前を変える、開いたまま消す (test/fatfull.c) も、先に同じ区画で (badfat が動かす)
+    for exe, name in (("init", "badfat"), ("fatfull", "fatfull")):
+        subprocess.run(cc + ["-O2", "-static", "-w", "-o", os.path.join(root, exe), os.path.join(fragin.top, "test", name + ".c")], check=True)
     img = os.path.join(out, "disk")
     part = os.path.join(out, "part")
     for f in (img, part):

@@ -946,6 +946,11 @@ fn dev_read(conn: &Rc<Conn>, size: usize, nonblock: bool, put: &mut dyn FnMut(&[
                 conn.finish(&r, Ok(Vec::new()));
                 return Ok(len);
             }
+            // 写しているあいだ (ページを読みこんで眠るかもしれない) に切れていたら、だれも終わらせてくれない
+            if !conn.st.borrow().connected {
+                conn.finish(&r, Err(-ECONNABORTED));
+                return Err(-ENODEV);
+            }
             conn.st.borrow_mut().processing.insert(r.unique.get(), r.clone());
             if r.interrupted.get() {
                 conn.queue_interrupt(&r);
@@ -989,6 +994,8 @@ fn read_forget(st: &mut St, size: usize) -> Vec<u8> {
 }
 
 /// サーバーが答えを書く (Linux の fuse_dev_do_write)
+const DEV_WRITE_MAX: usize = 64 << 20;
+
 fn dev_write(conn: &Rc<Conn>, src: &[u8]) -> Result<usize, i64> {
     if src.len() < OUT_HEADER {
         return Err(crate::why::inval());
@@ -1299,7 +1306,7 @@ impl FileOps for FuseDev {
                 return Err(-9);
             }
             let c = self.conn().ok_or(-EPERM)?;
-            let size: usize = iov.iter().map(|v| v.1).sum();
+            let size = crate::sysfile::iov_total(iov)?;
             let n = dev_read(&c, size, nonblock || nowait, &mut |m| {
                 let mut done = 0;
                 for &(base, len) in iov {
@@ -1322,8 +1329,25 @@ impl FileOps for FuseDev {
                 return Err(-9);
             }
             let c = self.conn().ok_or(-EPERM)?;
-            let total: usize = iov.iter().map(|v| v.1).sum();
-            let mut tmp = alloc::vec![0u8; total];
+            let total = crate::sysfile::iov_total(iov)?;
+            // 頭の len が合わないものは、写す前に (大きすぎる長さで、メモリをみなとらない)
+            if total < OUT_HEADER {
+                return Err(crate::why::inval());
+            }
+            let mut head = [0u8; 4];
+            let mut got = 0;
+            for &(base, len) in iov {
+                let k = len.min(4 - got);
+                crate::proc::get_user(base, &mut head[got..got + k])?;
+                got += k;
+            }
+            if u32::from_le_bytes(head) as usize != total {
+                return Err(crate::why::inval());
+            }
+            if total > DEV_WRITE_MAX {
+                return Err(-12);
+            }
+            let mut tmp = crate::heap::try_vec(total, true)?;
             let mut done = 0;
             for &(base, len) in iov {
                 crate::proc::get_user(base, &mut tmp[done..done + len])?;
@@ -1611,7 +1635,19 @@ pub struct Node {
     me: Weak<Node>,
     /// サーバーが名前を知らせた (LOOKUP、MKNOD、MKDIR、SYMLINK、LINK、CREATE、READDIRPLUS の答えの) 数。捨てるときに FORGET で返す
     nlookup: Cell<u64>,
+    /// 書いている途中 (write_lock)
+    writing: Cell<bool>,
     st: RefCell<NodeSt>,
+}
+
+/// ファイルに書いているあいだ (Linux の inode_lock)。落とすと次の人を起こす
+struct Writing<'a>(&'a Node);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.0.writing.set(false);
+        crate::proc::wakeup(&self.0.writing as *const _ as usize);
+    }
 }
 
 /// POSIX ACL の覚え (Linux の i_acl と i_default_acl)
@@ -1686,7 +1722,13 @@ impl NodeSt {
 /// 子が先に消える)、知らせた数 (nlookup) を FORGET でサーバーに返す (マウントのあいだだけ。根は返さない)
 impl Drop for Node {
     fn drop(&mut self) {
-        drop(core::mem::take(&mut self.st.get_mut().entries));
+        // 1 つずつ (ふつうに落とすと、深い木でカーネルのスタックがあふれる)
+        let mut kids: Vec<Rc<Node>> = core::mem::take(&mut self.st.get_mut().entries).into_values().filter_map(|e| e.0).collect();
+        while let Some(k) = kids.pop() {
+            if Rc::strong_count(&k) == 1 {
+                kids.extend(core::mem::take(&mut k.st.borrow_mut().entries).into_values().filter_map(|e| e.0));
+            }
+        }
         let n = self.nlookup.get();
         if self.nodeid != ROOT_ID && n > 0 {
             self.conn.queue_forget(self.nodeid, n);
@@ -1706,6 +1748,7 @@ impl Node {
             nodeid,
             me: me.clone(),
             nlookup: Cell::new(0),
+            writing: Cell::new(false),
             st: RefCell::new(NodeSt { meta, acl, ..NodeSt::default() }),
         });
         conn.st.borrow_mut().nodes.insert(nodeid, Rc::downgrade(&n));
@@ -1862,12 +1905,32 @@ impl Node {
 
     /// 使われていない名前の覚えを捨てる (drop_caches の 2: Linux の dcache の shrink)。「ない」の覚えはみな。inode の
     /// 覚えは、ほかにだれも持っていない (開いた口、cwd、マウントがない) もので、その下の覚えも捨てたもの
-    fn prune(&self) {
-        let kids: Vec<Rc<Node>> = self.st.borrow().entries.values().filter_map(|(n, _, _)| n.clone()).collect();
-        for k in &kids {
-            k.prune();
+    /// 同じファイルに書くのは 1 人ずつ (答えを待って眠るあいだも): O_APPEND の終わりと、ページの一部を書く前の READ が、ほかの人の
+    /// 書いたものとまざらないように
+    fn write_lock(&self) -> Result<Writing<'_>, i64> {
+        while self.writing.get() {
+            crate::proc::sleep_killable(&self.writing as *const _ as usize)?;
         }
-        drop(kids);
+        self.writing.set(true);
+        Ok(Writing(self))
+    }
+
+    fn prune(&self) {
+        // 下のものから (深い木でカーネルのスタックがあふれないように、親を先に並べてからうしろから)
+        let mut all: Vec<Rc<Node>> = self.st.borrow().entries.values().filter_map(|e| e.0.clone()).collect();
+        let mut i = 0;
+        while i < all.len() {
+            let kids: Vec<_> = all[i].st.borrow().entries.values().filter_map(|e| e.0.clone()).collect();
+            all.extend(kids);
+            i += 1;
+        }
+        while let Some(k) = all.pop() {
+            k.prune_own();
+        }
+        self.prune_own();
+    }
+
+    fn prune_own(&self) {
         let gone: Vec<_> = {
             let mut st = self.st.borrow_mut();
             let names: Vec<String> = st
@@ -2736,8 +2799,15 @@ impl Node {
 
     /// ページ pg から n ページを 1 つの READ で読んで、キャッシュに
     fn read_pages(&self, fh: u64, flags: u32, pg: u64, n: u64) -> Result<(), i64> {
+        let size = self.st.borrow().meta.size;
         let o = self.read_req(fh, flags, pg as usize * PAGE, n as usize * PAGE)?;
+        let wb = self.wb();
         let mut st = self.st.borrow_mut();
+        // 短い答えはファイルの終わり: 待っているあいだに大きさが変わっていなければ、そこまでに縮める (Linux の fuse_short_read)
+        let end = pg * PAGE as u64 + o.len() as u64;
+        if o.len() < n as usize * PAGE && !wb && st.meta.size == size && end < size {
+            st.meta.size = end;
+        }
         for i in 0..n as usize {
             let mut p = alloc::vec![0u8; PAGE];
             let from = (i * PAGE).min(o.len());
@@ -2879,18 +2949,30 @@ impl Node {
         put64(&mut a, 0);
         put32(&mut a, 0);
         put32(&mut a, 0);
-        self.conn.request(WRITE, self.nodeid, &[&a, buf], 8, false, How::NoCreds)?;
-        let mut st = self.st.borrow_mut();
-        let mut done = 0;
-        while done < buf.len() {
-            let at = (off + done) % PAGE;
-            let n = (buf.len() - done).min(PAGE - at);
-            if let Some(p) = st.pages.get_mut(&(((off + done) / PAGE) as u64)) {
-                p[at..at + n].copy_from_slice(&buf[done..done + n]);
+        // 汚れた印を消すのも、キャッシュのページを同じ中身にするのも、送る前に (答えを待つあいだに write で書かれたら、そのページは
+        // また汚れて、あとで新しい中身を送る。Linux の clear_page_dirty_for_io)
+        let was = {
+            let mut st = self.st.borrow_mut();
+            let mut was = Vec::new();
+            let mut done = 0;
+            while done < buf.len() {
+                let (pg, at) = (((off + done) / PAGE) as u64, (off + done) % PAGE);
+                let n = (buf.len() - done).min(PAGE - at);
+                if let Some(p) = st.pages.get_mut(&pg) {
+                    p[at..at + n].copy_from_slice(&buf[done..done + n]);
+                }
+                if st.dirty.remove(&pg) {
+                    was.push(pg);
+                }
+                done += n;
             }
-            st.dirty.remove(&(((off + done) / PAGE) as u64));
-            done += n;
+            was
+        };
+        if let Err(e) = self.conn.request(WRITE, self.nodeid, &[&a, buf], 8, false, How::NoCreds) {
+            self.st.borrow_mut().dirty.extend(was);
+            return Err(e);
         }
+        let mut st = self.st.borrow_mut();
         // 書き戻しのキャッシュは時刻と大きさがカーネルのものなので、聞きなおさない (Linux の fuse_writepage_end)
         if !self.conn.wb() {
             st.attr_until = 0;
@@ -3574,6 +3656,15 @@ impl PollWait {
 }
 
 impl Handle {
+    /// 書く (Node::write_lock の中で)
+    fn write_locked(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
+        let direct = self.open_flags & FOPEN_DIRECT_IO != 0;
+        if !direct && self.node.wb() {
+            return self.node.write_cached(self.fh, self.flags, off, buf);
+        }
+        self.node.write_fh(self.fh, self.flags, off, buf, !direct)
+    }
+
     fn open(node: Rc<Node>, flags: u32) -> Result<Rc<Handle>, i64> {
         let dir = node.meta().is_dir();
         let conn = node.conn.clone();
@@ -3663,10 +3754,13 @@ impl Inode for Handle {
         self.node.cached_read(self.fh, self.flags, &self.ra, off, buf)
     }
     fn write_at(&self, off: usize, buf: &[u8]) -> Result<usize, i64> {
-        if self.open_flags & FOPEN_DIRECT_IO == 0 && self.node.wb() {
-            return self.node.write_cached(self.fh, self.flags, off, buf);
-        }
-        self.node.write_fh(self.fh, self.flags, off, buf, self.open_flags & FOPEN_DIRECT_IO == 0)
+        let _w = self.node.write_lock()?;
+        self.write_locked(off, buf)
+    }
+    fn write_append(&self, buf: &[u8]) -> Result<(usize, usize), i64> {
+        let _w = self.node.write_lock()?;
+        let off = self.meta().size as usize;
+        self.write_locked(off, buf).map(|n| (n, off))
     }
     /// 写しで書いた (書き戻しのキャッシュ: 更新時刻をいまに。あとで SETATTR: Linux の page_mkwrite の file_update_time)
     fn page_written(&self, _foff: usize, touch: bool) -> Result<(), i64> {
@@ -4079,7 +4173,8 @@ impl Inode for CtlInode {
         };
         let s = alloc::format!("{}\n", v);
         let b = s.as_bytes();
-        let n = buf.len().min(b.len().saturating_sub(off));
+        let off = off.min(b.len());
+        let n = buf.len().min(b.len() - off);
         buf[..n].copy_from_slice(&b[off..off + n]);
         Ok(n)
     }

@@ -294,6 +294,10 @@ fn shmat(id: i64, addr: usize, flags: u64) -> Result<i64, i64> {
         if addr.checked_add(len).is_none() || (flags & SHM_REMAP == 0 && m.pt.overlaps(addr, addr + len)) {
             return Err(crate::why::inval());
         }
+        crate::syscall::fixed_ok(addr, len)?;
+        if m.pt.sealed_in(addr, addr + len) {
+            return Err(-EPERM);
+        }
         addr
     } else {
         let va = m.pt.free_area(m.mmap_next, len);

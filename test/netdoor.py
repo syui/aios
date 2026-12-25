@@ -54,11 +54,29 @@ WANT = {
     "udp to another machine": "nothing",
     "udp with an 8 byte IPv4 header": "nothing",
     "udp with a bad IPv4 checksum": "nothing",
+    "udp to one of two, from its peer": "7001 the connected",
+    "udp to one of two, from another": "7001 the open",
+    "udp to one of two, the connected first, from its peer": "7002 the connected",
+    "udp to one of two, the connected first, from another": "7002 the open",
+    "udp to one of two, by broadcast from the peer": "7001 the open",
+    "udp into a box, from the peer of one of two": "53 the connected, answered",
+    "udp into a box, from another": "53 the open, answered",
     "udp over IPv6": "got from PEER6",
     "udp over IPv6 from a group": "nothing",
     "udp over IPv6 from ::1": "nothing",
     "a reset with the wrong number": "ACK, still open",
     "a reset with the right number": "end Connection reset by peer",
+    "connect, port unreachable": "Connection refused",
+    "connect, host unreachable": "Host is unreachable",
+    "connect, administratively prohibited": "Host is unreachable",
+    "connect, time exceeded": "Host is unreachable",
+    "connect, parameter problem": "Protocol error",
+    "connect, fragmentation needed": "still trying",
+    "connect, port unreachable with the wrong number": "still trying",
+    "connect, port unreachable with a bad checksum": "still trying",
+    "connect again with the same addresses and ports": "connected, Address not available",
+    "keepalive, no answer": "2 probes, RST|ACK, end Operation timed out",
+    "keepalive, answered": "5 probes, still open",
     "first numbers": "the same connection: the clock, others: not near",
     "addresses from 120 prefixes": "at most 16",
     "while SYNs that nobody finishes keep coming: connections": "10 of 10",
@@ -246,6 +264,83 @@ def run(w, text, slow):
         res[what] = ", ".join(r) or "nothing"
     res["udp with an 8 byte IPv4 header"] = "got from " + got[0x4011][1] if 0x4011 in got else "nothing"
 
+    # 同じポートのソケットが 2 つ: つないだものには、その相手から自分の番地へのものだけ
+    def two(what, sport, dport, **k):
+        n = len(text())
+        w.udp(sport, dport=dport, **k)
+        time.sleep(0.3)
+        r = [int(x) for x in re.findall(r"^got udp %d (\d+) from" % sport, text()[n:], re.M)]
+        res[what] = ", ".join("%d the %s" % (x % 10000, "connected" if x > 10000 else "open") for x in sorted(r, reverse=True)) or "nothing"
+    two("udp to one of two, from its peer", 7101, 7001)
+    two("udp to one of two, from another", 7102, 7001)
+    two("udp to one of two, the connected first, from its peer", 7101, 7002)
+    two("udp to one of two, the connected first, from another", 7102, 7002)
+    two("udp to one of two, by broadcast from the peer", 7101, 7001, dst=b"\xff" * 4, mac=b"\xff" * 6)
+    # 分けた NET にわたしたポート: 答えは、わたした口の番地とポートから
+    for what, sport in (("the peer of one of two", 7101), ("another", 7102)):
+        what = "udp into a box, from " + what
+        two(what, sport, 7053)
+        back = GUEST + PEER + struct.pack("!HH", 7053, sport)
+        res[what] += ", answered" if any(f[12:14] == b"\x08\x00" and f[23] == 17 and f[26:38] == back and f[42:44] == b"xy" for _, f in w.got) else ", no answer"
+
+    # つなぐ途中に来る ICMP のエラー
+    def connect(what, typ, code, off=0, info=0, bad=0):
+        p = fresh()
+        w.udp(fresh(), b"C%d" % p)
+        end, syn = time.time() + 2, None
+        while time.time() < end and not syn:
+            syn = next((f[14:] for _, f in w.got if f[12:14] == b"\x08\x00" and f[23] == 6 and f[36:38] == struct.pack("!H", p)), None)
+            time.sleep(0.01)
+        if not syn:
+            res[what] = "no SYN"
+            return
+        inner = syn[:24] + struct.pack("!I", (struct.unpack("!I", syn[24:28])[0] + off) & 0xffffffff)
+        m = struct.pack("!BBHI", typ, code, 0, info) + inner
+        w.ip(1, m[:2] + struct.pack("!H", csum(m) ^ bad) + m[4:])
+        time.sleep(0.4)
+        e = re.search(r"^end %d ([^\r\n]*)" % p, text(), re.M)
+        res[what] = e[1] if e else "still trying"
+    connect("connect, port unreachable", 3, 3)
+    connect("connect, host unreachable", 3, 1)
+    connect("connect, administratively prohibited", 3, 13)
+    connect("connect, time exceeded", 11, 0)
+    connect("connect, parameter problem", 12, 0)
+    connect("connect, fragmentation needed", 3, 4, info=576)
+    connect("connect, port unreachable with the wrong number", 3, 3, off=1000)
+
+    connect("connect, port unreachable with a bad checksum", 3, 3, bad=1)
+
+    # 閉じたばかりの (相手の FIN がまだの) 組で、もう 1 度つなぐ
+    p = fresh()
+    w.udp(fresh(), b"R%d" % p)
+    end, syn = time.time() + 2, None
+    while time.time() < end and not syn:
+        syn = next((x for x in w.answers(p) if x[3] & 0x17 == SYN), None)
+        time.sleep(0.01)
+    w.tcp(p, 6000, 5000, syn[1] + 1 if syn else 0, SYN | ACK)
+    time.sleep(0.5)
+    res["connect again with the same addresses and ports"] = ", ".join(re.findall(r"^again \d: ([^\r\n]*)", text(), re.M))
+    w.tcp(p, 6000, 5001, 0, RST)    # のこりを片づける
+
+    # SO_KEEPALIVE: だまっていると 1 秒ごとに聞いてくる (前の番号のもの)。答えなければ 2 回であきらめて RST
+    def keep(what, answer, secs):
+        p = fresh()
+        isn = w.open(p, 8004)
+        n, end, probes = len(w.got), time.time() + secs, 0
+        while time.time() < end:
+            m = len(w.got)
+            new = [x for x in w.answers(p, n) if x[1] == isn and x[3] & 7 == 0]
+            n = m
+            probes += len(new)
+            if new and answer:
+                w.tcp(p, 8004, 1001, isn + 1, ACK)
+            time.sleep(0.02)
+        rst = [name(x[3]) for x in w.answers(p) if x[3] & RST][:1]
+        e = re.search(r"^end %d ([^\r\n]*)" % p, text(), re.M)
+        res[what] = ", ".join(["%d probes" % probes] + rst + ["end " + e[1] if e else "still open"])
+    keep("keepalive, no answer", False, 5)
+    keep("keepalive, answered", True, 5.5)
+
     # RST: 窓の中でも、ちょうど次の番号でなければ ACK を返すだけ (RFC 5961)
     p = fresh()
     isn = w.open(p, 8000)
@@ -264,8 +359,10 @@ def run(w, text, slow):
         n = len(w.got)
         t = time.time()
         w.tcp(p, 8000, 1000, 0, SYN)
-        w.wait(p, SYN | ACK)
-        a = [x for x in w.answers(p, n) if x[3] & 0x17 == SYN | ACK]
+        a = []
+        while not a and time.time() < t + 1:
+            time.sleep(0.01)
+            a = [x for x in w.answers(p, n) if x[3] & 0x17 == SYN | ACK]
         w.tcp(p, 8000, 1001, 0, RST)
         time.sleep(0.05)
         return (t, a[0][1]) if a else (t, 0)
@@ -334,7 +431,7 @@ def run(w, text, slow):
     res[during + "what is sent to one with every option"] = "%d octets, %s" % (o[1], names(o[0]))
     w.tcp(q, 8005, 1002, 0, RST)
     for _ in range(20):
-        w.udp(fresh(), b"C")
+        w.udp(fresh(), b"K")
         time.sleep(0.2)
         m = re.findall(r"^cookies (.*)", text(), re.M)
         if m:
@@ -447,7 +544,9 @@ def main():
         q.kill()
         q.wait()
     want = dict(WANT, **(SLOW if slow else {}))
-    bad = [l for l in text().split("\n") if re.search(r"panicked|Kernel panic|^panic|netdoor: .*: -?[1-9]|netdoor: port|netdoor: udp:", l)]
+    if linux:
+        want = {k: v for k, v in want.items() if "into a box" not in k}
+    bad = [l for l in text().split("\n") if re.search(r"panicked|Kernel panic|^panic|netdoor: .*: -?[1-9]|netdoor: port|netdoor: udp|box: answer:", l)]
     fails = len(bad)
     for l in bad:
         print("FAIL " + l.strip())

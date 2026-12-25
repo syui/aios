@@ -7,7 +7,7 @@ use crate::signal::{self, Restart};
 use crate::sysfile;
 use crate::timer;
 use crate::trap::TrapFrame;
-use crate::vm::{pg_up, Backing, PROT_READ};
+use crate::vm::{pg_up, Backing};
 use crate::memlayout::PGSIZE;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -750,7 +750,9 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         // ファイルの mmap、共有、MAP_FIXED、スワップへ出したページのあるところ、知らない印や prot は、ふつうの道
         // (sys_mmap、sys_munmap) へ
         // perf の MMAP の記録をとるものがあれば、ふつうの道で (記録を書く)
-        MMAP if a[3] & !(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK) == 0
+        // 場所の頼み (addr) のあるものも、ふつうの道で
+        MMAP if a[0] == 0
+            && a[3] & !(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK) == 0
             && crate::proc::PERF_MMAP.load(core::sync::atomic::Ordering::Relaxed) == 0
             && a[3] & (MAP_PRIVATE | MAP_ANONYMOUS) == MAP_PRIVATE | MAP_ANONYMOUS
             && a[2] & !7 == 0
@@ -778,7 +780,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         }
         // ふつうのファイルの写し (MAP_PRIVATE、MAP_FIXED でないもの): ext4 なら同じ inode の新しい InodeRef で
         // (vm::fast_mmap_file)。できなければふつうの道 (エラーもそこで)
-        MMAP if a[3] & !(MAP_PRIVATE | MAP_NORESERVE) == 0
+        MMAP if a[0] == 0
+            && a[3] & !(MAP_PRIVATE | MAP_NORESERVE) == 0
             && crate::proc::PERF_MMAP.load(core::sync::atomic::Ordering::Relaxed) == 0
             && a[3] & MAP_PRIVATE != 0
             && a[2] & !7 == 0
@@ -1997,9 +2000,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         return Err(-11);
     }
     let va = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
-        if addr & 0xfff != 0 {
-            return Err(crate::why::inval());
-        }
+        fixed_ok(addr, len)?;
         if flags & MAP_FIXED_NOREPLACE != 0 && m.pt.overlaps(addr, addr.saturating_add(len)) {
             return Err(-EEXIST);
         }
@@ -2009,9 +2010,7 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         }
         addr
     } else {
-        let va = m.pt.free_area(m.mmap_next, len);
-        m.mmap_next = va + len;
-        va
+        pick_area(m, addr, len, flags & crate::arch::abi::MAP_32BIT != 0)?
     };
     let back = match back {
         // ファイルの終わりの va (その先は 0)
@@ -2064,21 +2063,64 @@ fn prot_bits(prot: u64) -> u8 {
     (prot & 7) as u8
 }
 
-fn sys_munmap(addr: usize, len: usize) -> R {
-    if addr & 0xfff != 0 || len == 0 {
+/// 決まった場所 (MAP_FIXED、SHM の番地) に len (ページの倍数) を写してよいか (Linux の get_unmapped_area): 番地の終わりを
+/// こえれば ENOMEM、そろっていなければ EINVAL、番地 0 の近くは CAP_SYS_RAWIO がなければ EPERM (cap_mmap_addr)
+pub fn fixed_ok(addr: usize, len: usize) -> Result<(), i64> {
+    const CAP_SYS_RAWIO: u32 = 17;
+    if len > crate::vm::MAXVA || addr > crate::vm::MAXVA - len {
+        return Err(-ENOMEM);
+    }
+    if addr & 0xfff != 0 {
         return Err(crate::why::inval());
     }
-    let pt = proc::current().pt();
-    // 封じた領域があれば、どこも外さずに EPERM (Linux の do_vmi_munmap)
-    if pt.sealed_in(addr, addr.saturating_add(pg_up(len))) {
+    if addr < crate::vm::MMAP_MIN_ADDR.load(Ordering::Relaxed) && !proc::current().cred.capable_noaudit(CAP_SYS_RAWIO) {
+        return Err(-EPERM);
+    }
+    Ok(())
+}
+
+/// len (ページの倍数) を写すところをえらぶ (Linux の arch_get_unmapped_area)。hint (MAP_FIXED でない addr。0 はなし) は、
+/// ページにそろえて (mmap_min_addr より下ならそこに)、空いていればそこ。low (MAP_32BIT) なら 2 GiB まで
+fn pick_area(m: &mut proc::Mm, hint: usize, len: usize, low: bool) -> Result<usize, i64> {
+    let end = if low { crate::vm::LOW_AREA.1 } else { crate::vm::MAXVA };
+    let hint = if hint >> 12 == 0 { 0 } else { (hint & !0xfff).max(pg_up(crate::vm::MMAP_MIN_ADDR.load(Ordering::Relaxed))) };
+    if hint != 0 && len <= end && hint <= end - len && !m.pt.overlaps(hint, hint + len) {
+        return Ok(hint);
+    }
+    if low {
+        return m.pt.low_area(len).ok_or(-ENOMEM);
+    }
+    if len > end {
+        return Err(-ENOMEM);
+    }
+    let va = m.pt.free_area(m.mmap_next, len);
+    if va > end - len {
+        return Err(-ENOMEM);
+    }
+    m.mmap_next = va + len;
+    Ok(va)
+}
+
+fn sys_munmap(addr: usize, len: usize) -> R {
+    unmap_range(proc::current().pt(), addr, len).map(|_| 0)
+}
+
+/// munmap (Linux の do_vmi_munmap)。mremap で縮める、行き先を空けるのも
+fn unmap_range(pt: &mut crate::vm::PageTable, addr: usize, len: usize) -> Result<(), i64> {
+    if addr & 0xfff != 0 || len == 0 || addr > crate::vm::MAXVA || len > crate::vm::MAXVA - addr {
+        return Err(crate::why::inval());
+    }
+    let end = addr + pg_up(len);
+    // 封じた領域があれば、どこも外さずに EPERM
+    if pt.sealed_in(addr, end) {
         return Err(-EPERM);
     }
     // 領域がもういっぱい (max_map_count) なら、まん中を外して 2 つにはできない
-    if !pt.can_unmap(addr, addr.saturating_add(pg_up(len))) {
+    if !pt.can_unmap(addr, end) {
         return Err(-ENOMEM);
     }
-    pt.unmap(addr, addr + pg_up(len));
-    Ok(0)
+    pt.unmap(addr, end);
+    Ok(())
 }
 
 /// mseal (Linux 6.10 の do_mseal: flags は 0 だけ、そろっていない番地と、ページにそろえるとあふれる長さは EINVAL、長さ 0 は
@@ -2160,116 +2202,153 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
     Ok(0)
 }
 
-/// mremap: 領域の大きさを変える (縮める、その場で伸ばす、MREMAP_MAYMOVE なら別の場所へ写す)。
-/// 古い場所に領域がなければ EFAULT (Firefox などは mremap でページがあるかを確かめる)。Linux 6.18 と同じ順に: 大きさ 0 の
-/// 古い場所は、共有でなければ EINVAL。同じ大きさと縮めるのは、古い場所が領域をこえていても答える (縮めるなら、こえたところも
-/// 外す)。こえていて EFAULT なのは伸ばすときと動かすとき
+/// mremap: 領域の大きさを変え、場所を変える (Linux 6.18 の do_mremap と同じ順と答え)。古い場所に領域がなければ EFAULT
+/// (Firefox などは mremap でページがあるかを確かめる)。大きさ 0 の古い場所は、共有の写しをもう 1 つ (共有でなければ EINVAL)。
+/// 同じ大きさと縮めるのは、古い場所が領域をこえていても答える (縮めるなら、こえたところも外す)。こえていて EFAULT なのは
+/// 伸ばすときと動かすとき。大きさを変えずに MREMAP_FIXED なら、いくつもの領域を並びのまま動かせる (Linux 6.17 の remap_move)。
+/// MREMAP_DONTUNMAP は古い場所を空の領域のまま残す。動かすのは vm.rs の move_area
 fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr: usize) -> R {
     const EFAULT: i64 = 14;
     const MREMAP_MAYMOVE: u64 = 1;
     const MREMAP_FIXED: u64 = 2;
     const MREMAP_DONTUNMAP: u64 = 4;
-    if old & 0xfff != 0 || new_size == 0 || flags & !7 != 0 || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0) {
+    let (fixed, keep) = (flags & MREMAP_FIXED != 0, flags & MREMAP_DONTUNMAP != 0);
+    let (old_size, new_size) = (pg_up(old_size), pg_up(new_size));
+    if flags & !7 != 0 || old & 0xfff != 0 || new_size == 0 || new_size > crate::vm::MAXVA {
         return Err(crate::why::inval());
     }
-    let (old_size, new_size) = (pg_up(old_size), pg_up(new_size));
+    let old_end = old.saturating_add(old_size);
     let m = proc::current().mm();
+    if fixed || keep {
+        // 行き先: そろっていて番地の中、MAYMOVE といっしょ、DONTUNMAP は大きさを変えない、古い場所と重ならない
+        if new_addr > crate::vm::MAXVA - new_size
+            || new_addr & 0xfff != 0
+            || flags & MREMAP_MAYMOVE == 0
+            || (keep && old_size != new_size)
+            || (old_end > new_addr && new_addr + new_size > old)
+        {
+            return Err(crate::why::inval());
+        }
+        if !m.pt.has_room(5) {
+            return Err(-ENOMEM);
+        }
+    }
+    if fixed && old_size == new_size {
+        if m.pt.find(old).is_none() {
+            return Err(-EFAULT);
+        }
+        let mut va = old;
+        while let Some((s, e)) = m.pt.next_area(va, old_end) {
+            let to = new_addr + (s - old);
+            remap_check(m, s, e - s, e - s, keep)?;
+            unmap_dst(m, to, e - s)?;
+            remap_to(m, s, e - s, to, e - s, keep)?;
+            va = e;
+        }
+        return Ok(new_addr as i64);
+    }
     let Some((vstart, v)) = m.pt.find(old).map(|(s, v)| (s, v.clone())) else { return Err(-EFAULT) };
-    // 封じた領域は動かせない・大きさを変えられない (Linux の mremap の can_modify_vma)。MREMAP_FIXED の行き先も
-    if v.sealed || (flags & MREMAP_FIXED != 0 && m.pt.sealed_in(new_addr, new_addr.saturating_add(new_size))) {
+    // 封じた領域は動かせない・大きさを変えられない (Linux の check_prep_vma)
+    if v.sealed {
         return Err(-EPERM);
+    }
+    if !fixed && !keep && new_size <= old_size {
+        if new_size < old_size {
+            unmap_range(&mut m.pt, old + new_size, old_size - new_size)?;
+        }
+        return Ok(old as i64);
     }
     // 大きさ 0 は、共有の領域を写すとき (Linux は MAP_PRIVATE のものを断る)
     if old_size == 0 && !v.shared {
         return Err(crate::why::inval());
     }
-    let old_end = old.checked_add(old_size.max(PGSIZE)).ok_or(-EFAULT)?;
-    // 動かすと、古い場所を分けて新しい場所を足すので、3 つまでふえる (Linux の mremap の map_count のたしかめ)
-    if !m.pt.has_room(4) && (flags & MREMAP_FIXED != 0 || new_size != old_size) {
+    remap_check(m, old, old_size.min(new_size), new_size, keep)?;
+    if fixed {
+        // 決まった場所へ、大きさを変えて
+        unmap_dst(m, new_addr, new_size)?;
+        if new_size < old_size {
+            unmap_range(&mut m.pt, old + new_size, old_size - new_size)?;
+        }
+        remap_to(m, old, old_size.min(new_size), new_addr, new_size, false)?;
+        return Ok(new_addr as i64);
+    }
+    // その場で伸ばす (領域の終わりまで使っていて、その先が空いているとき)
+    if !keep && old_size != 0 && v.end == old_end && old <= crate::vm::MAXVA - new_size && m.pt.extend(vstart, old + new_size).is_some() {
+        if v.locked && !v.onfault {
+            m.pt.populate_locked(old_end, old + new_size, true);
+        }
+        return Ok(old as i64);
+    }
+    // 別の場所へ (動かすと、古い場所を分けて新しい場所を足すので、領域がふえる: Linux の move_vma の map_count のたしかめ)
+    if flags & MREMAP_MAYMOVE == 0 || !m.pt.has_room(4) {
         return Err(-ENOMEM);
     }
-    if flags & MREMAP_FIXED == 0 {
-        if new_size == old_size {
-            return Ok(old as i64);
-        }
-        if new_size < old_size {
-            m.pt.unmap(old + new_size, old_end);
-            return Ok(old as i64);
-        }
+    let dst = pick_area(m, if keep { new_addr } else { 0 }, new_size, false)?;
+    remap_to(m, old, old_size, dst, new_size, keep)?;
+    Ok(dst as i64)
+}
+
+/// mremap で伸ばすか動かす前のたしかめ (Linux の check_prep_vma): 封じた領域は EPERM、[old, old + len) は 1 つの領域の中
+/// (でなければ EFAULT)、カーネルか装置のページの写し (VM_DONTEXPAND) は伸ばすのが EFAULT で DONTUNMAP が EINVAL、伸びた分の
+/// RLIMIT_MEMLOCK (EAGAIN) と RLIMIT_AS と RLIMIT_DATA (ENOMEM)
+fn remap_check(m: &mut proc::Mm, old: usize, len: usize, new_len: usize, keep: bool) -> Result<(), i64> {
+    const EFAULT: i64 = 14;
+    let Some((start, v)) = m.pt.find(old) else { return Err(-EFAULT) };
+    if v.sealed {
+        return Err(-EPERM);
     }
-    // 伸ばす・動かす古い場所は 1 つの領域の中でなければならない
-    if old_size == 0 || v.end < old_end {
+    let pages = matches!(v.back, Backing::Pages { .. });
+    if keep && pages {
+        return Err(crate::why::inval());
+    }
+    if len > v.end - old {
         return Err(-EFAULT);
     }
-    // mlock した領域を伸ばすなら RLIMIT_MEMLOCK の中で (Linux の vma_to_resize: EAGAIN)
-    if v.locked && new_size > old_size && !mlock_future_ok(proc::current(), true, new_size - old_size) {
+    if new_len <= len {
+        return Ok(());
+    }
+    let (locked, data) = (v.locked, v.prot & crate::vm::PROT_WRITE != 0 && !v.shared);
+    if let Backing::File { off, .. } = &v.back
+        && (off + (old - start)).checked_add(new_len).is_none()
+    {
+        return Err(crate::why::inval());
+    }
+    if pages {
+        return Err(-EFAULT);
+    }
+    if locked && !mlock_future_ok(proc::current(), true, new_len - len) {
         return Err(-11);
     }
-    // 伸ばす分の RLIMIT_AS と RLIMIT_DATA (Linux の vma_to_resize の may_expand_vm)
-    if new_size > old_size && !may_map(0, new_size - old_size, v.prot & crate::vm::PROT_WRITE != 0 && !v.shared) {
+    if !may_map(0, new_len - len, data) {
         return Err(-ENOMEM);
     }
-    if flags & MREMAP_FIXED == 0 {
-        // その場で伸ばす (領域の終わりまで使っていて、その先が空いているとき)
-        if v.end == old_end && m.pt.extend(vstart, old + new_size).is_some() {
-            if v.locked && !v.onfault {
-                m.pt.populate_locked(old + old_size, old + new_size, true);
-            }
-            return Ok(old as i64);
-        }
-        if flags & MREMAP_MAYMOVE == 0 {
-            return Err(-ENOMEM);
-        }
-    }
-    // 別の場所へ: 新しい領域を作って中身を写す (共有の領域は写すと分かれてしまうので動かさない)
-    if v.shared {
+    Ok(())
+}
+
+/// mremap の決まった行き先を空ける (封じた領域があれば EPERM、番地 0 の近くは fixed_ok)
+fn unmap_dst(m: &mut proc::Mm, to: usize, len: usize) -> Result<(), i64> {
+    fixed_ok(to, len)?;
+    unmap_range(&mut m.pt, to, len)
+}
+
+/// mremap で動かす: [old, old + old_len) (1 つの領域の中。0 ならもう 1 つ写す) を、空けておいた dst からの new_len に。
+/// keep でなければ古いところは外す
+fn remap_to(m: &mut proc::Mm, old: usize, old_len: usize, dst: usize, new_len: usize, keep: bool) -> Result<(), i64> {
+    const EFAULT: i64 = 14;
+    // 行き先を空けるあいだに眠ると (FUSE に書き出す、閉じる)、ほかのスレッドが変えているかもしれない
+    if m.pt.overlaps(dst, dst + new_len) {
         return Err(-ENOMEM);
     }
-    let dst = if flags & MREMAP_FIXED != 0 {
-        if new_addr & 0xfff != 0 || (new_addr < old_end && old < new_addr + new_size) {
-            return Err(crate::why::inval());
-        }
-        m.pt.unmap(new_addr, new_addr + new_size);
-        new_addr
-    } else {
-        let va = m.pt.free_area(m.mmap_next, new_size);
-        m.mmap_next = va + new_size;
-        va
-    };
-    // 読めない領域 (PROT_NONE など) も、持っているページは動かす。写すあいだだけ、どちらも読めるように
-    let hidden = v.prot & PROT_READ == 0;
-    // 約束 (commit.rs) は、もとの領域と同じに (古いところの分は、外すときに返る)
-    let commit = match (v.acct, v.noreserve) {
-        (true, _) => crate::vm::Commit::Force,
-        (_, true) => crate::vm::Commit::NoReserve,
-        _ => crate::vm::Commit::Skip,
-    };
-    m.pt.map_commit(dst, dst + new_size, if hidden { PROT_READ } else { v.prot }, false, Backing::Anon, commit).ok_or(-ENOMEM)?;
-    if v.locked {
-        let _ = m.pt.set_locked(dst, dst + new_size, true, v.onfault);
+    let Some((_, v)) = m.pt.find(old).filter(|(_, v)| old_len <= v.end - old && !v.sealed) else { return Err(-EFAULT) };
+    let fill = v.locked && !v.onfault && new_len > old_len;
+    m.pt.move_area(old, old_len, dst, new_len, keep).ok_or(-ENOMEM)?;
+    if !keep && old_len != 0 {
+        m.pt.unmap(old, old + old_len);
     }
-    if hidden {
-        m.pt.protect(old, old_end, PROT_READ).map_err(|_| -ENOMEM)?;
+    if fill {
+        m.pt.populate_locked(dst + old_len, dst + new_len, true);
     }
-    let mut buf = alloc::vec![0u8; PGSIZE];
-    for off in (0..old_size.min(new_size)).step_by(PGSIZE) {
-        if hidden && !m.pt.holds(old + off) {
-            continue;
-        }
-        if m.pt.copy_in(&mut buf, old + off).is_none() {
-            break;
-        }
-        m.pt.copy_out_force(dst + off, &buf).ok_or(-ENOMEM)?;
-    }
-    if hidden {
-        m.pt.protect(dst, dst + new_size, v.prot).map_err(|_| -ENOMEM)?;
-    }
-    if flags & MREMAP_DONTUNMAP == 0 {
-        m.pt.unmap(old, old_end);
-    } else if hidden {
-        m.pt.protect(old, old_end, v.prot).map_err(|_| -ENOMEM)?;
-    }
-    Ok(dst as i64)
+    Ok(())
 }
 
 /// msync: MAP_SHARED のファイルで書いたページを書き戻す (MS_ASYNC でもすぐに印をつけ、MS_SYNC ならディスクへ)。
@@ -2441,7 +2520,7 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
             let write = advice == POPULATE_WRITE;
             let want = if write { crate::vm::PROT_WRITE } else { crate::vm::PROT_READ };
             let gap = pt.check_areas(addr, end, |v| if v.prot & want != 0 { Ok(()) } else { Err(crate::why::inval()) })?;
-            pt.populate(addr, end, write);
+            pt.populate(addr, end, write)?;
             gap
         }
         DODUMP | COLD | PAGEOUT => pt.check_areas(addr, end, |v| if matches!(v.back, Backing::Pages { .. }) { Err(crate::why::inval()) } else { Ok(()) })?,
@@ -2628,7 +2707,7 @@ fn sys_getrandom(buf: usize, len: usize, flags: u32) -> R {
 }
 
 /// timespec を読んで、正しいか (秒が負でなく、ns が 10 億より下: Linux の timespec64_valid。でなければ EINVAL)
-fn read_valid_timespec(va: usize) -> Result<u64, i64> {
+pub fn read_valid_timespec(va: usize) -> Result<u64, i64> {
     let mut ts = [0u8; 16];
     proc::current().pt().copy_in(&mut ts, va).ok_or(-EFAULT)?;
     let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());
@@ -2788,23 +2867,12 @@ const CLONE_DETACHED: u64 = 0x40_0000;
 /// Go の os/exec はこれで子を作って waitid(P_PIDFD) で待つ (前は pidfd を書かず、Go は pidfd を使わない道にしていた)
 fn sys_clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize) -> Result<u32, i64> {
     if flags & CLONE_PIDFD == 0 {
-        return proc::clone(flags, stack, ptid, tls, ctid, None);
+        return proc::clone(flags, stack, ptid, tls, ctid, None, None);
     }
     if flags & (CLONE_PARENT_SETTID | CLONE_DETACHED) != 0 {
         return Err(crate::why::inval());
     }
-    clone_pidfd(flags, stack, ptid, tls, ctid, ptid, None)
-}
-
-/// clone して、子の pidfd (O_RDWR | O_CLOEXEC。CLONE_THREAD なら PIDFD_THREAD) の番号を at に書く。書けない場所なら
-/// 子を作らずに EFAULT (Linux は子を走らせる前に put_user する)。fd は子が親の表を写したあとで足すので、子の表には
-/// 入らない (CLONE_FILES なら同じ表なので見える。Linux と同じ)。vfork なら子が exec するか終わってから書く
-fn clone_pidfd(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, at: usize, cgroup: Option<(u64, bool)>) -> Result<u32, i64> {
-    proc::current().pt().copy_out(at, &(-1i32).to_le_bytes()).ok_or(-EFAULT)?;
-    let tid = proc::clone(flags & !CLONE_PIDFD, stack, ptid, tls, ctid, cgroup)?;
-    let fd = pidfd_install(tid, flags & 0x1_0000 != 0, false)?;
-    proc::current().pt().copy_out(at, &fd.to_le_bytes()).ok_or(-EFAULT)?;
-    Ok(tid)
+    proc::clone(flags & !CLONE_PIDFD, stack, ptid, tls, ctid, None, Some(ptid))
 }
 
 /// clone3(args, size): struct clone_args (u64 の並び: flags pidfd child_tid parent_tid exit_signal stack stack_size tls
@@ -2851,10 +2919,8 @@ fn sys_clone3(uargs: usize, size: usize) -> Result<u32, i64> {
     let sp = if stack != 0 { stack + stack_size } else { 0 };
     let cgroup = if flags & CLONE_INTO_CGROUP != 0 { Some(cgroup_of_fd(f(10) as i64, flags & CLONE_THREAD == 0)?) } else { None };
     let flags = flags & !CLONE_INTO_CGROUP;
-    if flags & CLONE_PIDFD != 0 {
-        return clone_pidfd(flags | exit_signal, sp, f(3) as usize, tls, f(2) as usize, f(1) as usize, cgroup);
-    }
-    proc::clone(flags | exit_signal, sp, f(3) as usize, tls, f(2) as usize, cgroup)
+    let pidfd = (flags & CLONE_PIDFD != 0).then_some(f(1) as usize);
+    proc::clone(flags & !CLONE_PIDFD | exit_signal, sp, f(3) as usize, tls, f(2) as usize, cgroup, pidfd)
 }
 
 /// clone3 の CLONE_INTO_CGROUP: fd (cgroup2 のディレクトリ) の cgroup の番号とそこが凍っているか、いまの cgroup から
@@ -3021,18 +3087,14 @@ fn sys_times(buf: usize) -> R {
     Ok(timer::ticks() as i64)
 }
 
-/// pidfd の番号から (pid, PIDFD_THREAD のものか)
-fn pidfd_of(fd: i64) -> Result<(u32, bool), i64> {
-    let f = proc::current().files().get(fd as u64).cloned().ok_or(-9)?;
-    let b = f.borrow();
-    match b.kind {
-        crate::file::Kind::PidFd(pid) => Ok((pid, b.flags & crate::file::PIDFD_THREAD != 0)),
-        _ => Err(crate::why::inval()),
+/// waitid の P_PIDFD: (指す番号, O_NONBLOCK (PIDFD_NONBLOCK) か)。負の fd は EINVAL、pidfd でなければ EBADF
+fn pidfd_wait(fd: i64) -> Result<(u32, bool), i64> {
+    if fd < 0 {
+        return Err(crate::why::inval());
     }
-}
-
-fn pidfd_pid(fd: i64) -> Result<u32, i64> {
-    pidfd_of(fd).map(|(pid, _)| pid)
+    let (pid, _) = crate::pidfd::of_fd(fd)?;
+    let nonblock = proc::current().files().get(fd as u64).is_some_and(|f| f.borrow().flags & crate::file::O_NONBLOCK != 0);
+    Ok((pid, nonblock))
 }
 
 /// pid (本当の番号) を指す pidfd を作って fd の表に入れる (いつも close-on-exec。Linux の pidfd_prepare と fd_install)。
@@ -3082,16 +3144,26 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
     if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 {
         return Err(crate::why::inval());
     }
+    let mut nonblock = false;
     let pid = match idtype {
         P_ALL => -1,
         P_PID if id > 0 => crate::ns::arg_pid(id).map_err(|_| -10)?,
         P_PGID if id < 0 => return Err(crate::why::inval()),
         P_PGID => if id == 0 { 0 } else { crate::ns::arg_pid(-id).map_err(|_| -10)? },
-        P_PIDFD => pidfd_pid(id)? as i64,
+        P_PIDFD => {
+            let (pid, nb) = pidfd_wait(id)?;
+            nonblock = nb;
+            pid as i64
+        }
         _ => return Err(crate::why::inval()),
     };
     // wait4 の WUNTRACED は WSTOPPED と同じ値
-    let (cpid, st) = proc::wait(pid, options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT))?;
+    let hang = if nonblock { WNOHANG } else { 0 };
+    let (cpid, st) = proc::wait(pid, options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED | proc::WNOWAIT) | hang)?;
+    // 待たない pidfd で、まだなら EAGAIN (WNOHANG をつけていれば 0)
+    if cpid == 0 && nonblock && options & WNOHANG == 0 {
+        return Err(-11);
+    }
     if rusage != 0 {
         let u = if cpid != 0 { proc::current().wait_ru } else { proc::Usage::ZERO };
         out(rusage, &rusage_bytes(&u))?;
@@ -3109,7 +3181,7 @@ fn sys_waitid(idtype: u64, id: i64, info: usize, options: u64, rusage: usize) ->
             } else {
                 (if st & 0x80 != 0 { 3 } else { signal::CLD_KILLED }, st & 0x7f)
             };
-            let uid = proc::current().cred.uid;
+            let uid = crate::ns::show_uid(proc::current().wait_uid);
             b[0..4].copy_from_slice(&signal::SIGCHLD.to_le_bytes());
             b[8..12].copy_from_slice(&code.to_le_bytes());
             b[16..20].copy_from_slice(&(cpid as i32).to_le_bytes());
@@ -3417,8 +3489,14 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
         PR_SET_SECCOMP if crate::parts::off(crate::parts::Part::Seccomp) => return Err(crate::why::inval()),
         PR_SET_SECCOMP => return crate::security::prctl_set_seccomp(arg as u64, arg3),
         PR_SET_NAME => {
+            // 終わり (0) まで読む (Linux の strncpy_from_user): 短い名前がページの端にあってもよい
             let mut b = [0u8; 16];
-            p.pt().copy_in(&mut b[..15], arg).ok_or(-14)?;
+            for (i, c) in b[..15].iter_mut().enumerate() {
+                p.pt().copy_in(core::slice::from_mut(c), arg.wrapping_add(i)).ok_or(-14)?;
+                if *c == 0 {
+                    break;
+                }
+            }
             p.set_comm(&b);
         }
         PR_GET_NAME => {

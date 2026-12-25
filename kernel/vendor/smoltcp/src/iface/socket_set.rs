@@ -117,6 +117,17 @@ impl<'a> SocketSet<'a> {
         }
     }
 
+    /// aios: Whether what the socket has to send waits for neighbor discovery.
+    ///
+    /// # Panics
+    /// This function may panic if the handle does not belong to this socket set.
+    pub fn neighbor_pending(&self, handle: SocketHandle) -> bool {
+        self.sockets[handle.0]
+            .inner
+            .as_ref()
+            .is_some_and(|item| item.meta.neighbor_pending())
+    }
+
     /// Remove a socket from the set, without changing its state.
     ///
     /// # Panics

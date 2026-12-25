@@ -613,12 +613,17 @@ impl FileOps for LoopFile {
     fn size(&self) -> Option<i64> {
         Some(self.dev.borrow().size as i64)
     }
+    /// もとのファイルを (Linux の lo_req_flush の vfs_fsync)
+    fn fsync(&self) -> Result<(), i64> {
+        let f = self.dev.borrow().file.clone();
+        f.map_or(Ok(()), |f| crate::sysfile::sync_file(&f, Some(false)))
+    }
     fn bdev(&self) -> Option<(bool, u32)> {
         let d = self.dev.borrow();
         Some((d.flags & LO_FLAGS_READ_ONLY != 0, d.bsize))
     }
     fn stat(&self) -> file::Stat {
-        file::Stat::dev(crate::vfs::S_IFBLK | 0o660, ((MAJOR as u64) << 8) | self.dev.borrow().num as u64)
+        file::Stat::dev(crate::vfs::S_IFBLK | 0o660, crate::vfs::encode_dev((MAJOR, self.dev.borrow().num)))
     }
     fn mount(&self) -> (u64, bool) {
         file::dev_mount(&self.describe())

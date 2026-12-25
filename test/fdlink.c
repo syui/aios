@@ -1,6 +1,6 @@
 // /proc/self/fd/N を、開いたものの種類ごとにたどる: stat (リンクの先)、readlink、開きなおし。絶対の名前と、/proc と
 // /proc/self/fd の口からの相対の名前で。Chromium は自分の fd をぜんぶ stat して、ディレクトリを開いていないかをたしかめる
-// (1 つでも ENOENT なら落ちる)。名前を変えたあとの行き先は、まだちがうので見ない (doc/todo.json の fd-rename)
+// (1 つでも ENOENT なら落ちる)。名前を変えたあとの行き先は test/dirmove.c
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>

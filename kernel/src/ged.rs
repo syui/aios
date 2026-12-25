@@ -17,7 +17,7 @@ const BUS_HOST: u16 = 0x19;
 const NOTIFY_STATUS: u64 = 0x80;
 
 /// GED の割り込み (番号、edge か、GED の名前空間の番号)
-static GEDS: Bkl<Vec<(u32, bool, usize)>> = Bkl::new(Vec::new());
+static GEDS: Bkl<Vec<(u32, u32, bool, usize)>> = Bkl::new(Vec::new());
 /// 電源ボタン (名前空間の番号、input の番号)
 static BUTTONS: Bkl<Vec<(usize, usize)>> = Bkl::new(Vec::new());
 /// 固定のボタンの「名前空間の番号」(名前空間にはない)
@@ -130,19 +130,22 @@ pub fn irqs(crs: &[u8]) -> Vec<(u32, u8)> {
 fn ged_add(n: usize) {
     let Some(Obj::Buf(crs)) = aml::eval_child(n, b"_CRS", &[]) else { return };
     for (g, flags) in irqs(&crs) {
-        let edge = flags & 2 != 0;
+        let (irq, edge) = (crate::irq::from_gsi(g), flags & 2 != 0);
         if edge {
-            crate::irq::set_edge(crate::irq::from_gsi(g));
+            crate::irq::set_edge(irq);
+        } else if flags & 4 == 0 {
+            crate::irq::set_high(irq);
         }
-        GEDS.get().push((g, edge, n));
-        crate::irqact::request(crate::irq::from_gsi(g), ged_irq);
+        GEDS.get().push((irq, g, edge, n));
+        crate::irqact::request(irq, ged_irq);
     }
 }
 
 /// GED の割り込み: _EVT (番号)、なければ _Exx か _Lxx (Linux の acpi_ged_irq_handler)
-fn ged_irq(id: u32) {
-    let gs: Vec<(bool, usize)> = GEDS.get().iter().filter(|g| g.0 == id).map(|g| (g.1, g.2)).collect();
-    for (edge, n) in gs {
+fn ged_irq(irq: u32) {
+    let gs: Vec<(u32, bool, usize)> = GEDS.get().iter().filter(|g| g.0 == irq).map(|g| (g.1, g.2, g.3)).collect();
+    // id は ACPI の番号 (GSI)
+    for (id, edge, n) in gs {
         let ok = match aml::child(n, b"_EVT") {
             Some(m) => aml::eval(m, &[Obj::Int(id as u64)]).is_some(),
             None if id <= 255 => {
@@ -171,7 +174,7 @@ fn notify(n: usize, v: u64) {
 pub fn driver(n: usize) -> Option<&'static str> {
     if BUTTONS.get().iter().any(|b| b.0 == n) {
         Some("acpi-button")
-    } else if GEDS.get().iter().any(|g| g.2 == n) {
+    } else if GEDS.get().iter().any(|g| g.3 == n) {
         Some("acpi-ged")
     } else {
         None

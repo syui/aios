@@ -24,6 +24,11 @@ const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 /// uc_flags: FP が XSAVE の形、ss が正しい
 const UC_FLAGS: u64 = 1 | 2 | 4;
 
+/// 枠の中の uc_stack (sp、flags、size) のはじめ
+pub const STACK: usize = UC + 16;
+/// 別のスタックからあふれたら積まない (get_sigframe)
+pub const CHECK_ALTSTACK: bool = true;
+
 /// ucontext に書くもの: uc_stack (sp、flags、size)、uc_sigmask、フォルトの番地
 pub struct Uc {
     pub stack: (u64, i32, u64),

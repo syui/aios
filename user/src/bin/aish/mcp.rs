@@ -6,6 +6,7 @@
 // run の出力は memfd (メモリーの上のファイル) に受けて、そのまま答えに入れる。
 // ディスクには何も残さないので、リポジトリやイメージに入ることはない
 use super::plugin::FileId;
+use super::bytes::{cwd, dec_os, set_env};
 use super::{Flow, Shell, cstr, flush, room};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -16,6 +17,11 @@ use std::sync::Arc;
 
 /// MCP のサーバーのプロセス (exit でサーバーを終わらせない。子やサブシェルの exit はふつうに)
 pub static PID: AtomicI32 = AtomicI32::new(0);
+
+/// aish --mcp の本体か (fork した子ではなく)。ここが終わると、つないでいるほうのツールがみななくなる
+pub fn main_process() -> bool {
+    PID.load(Ordering::Relaxed) == unsafe { libc::getpid() }
+}
 
 /// --json: 答えを structuredContent の JSON でも返す (ふだんは読む形の text だけ)
 static JSON: AtomicBool = AtomicBool::new(false);
@@ -80,6 +86,15 @@ fn note(msg: &str, loud: bool) {
 }
 /// 出力をそのまま返す長さ。これより長ければ頭と終わりだけ (行の切れ目で)。切ったものはメモリーに残して out で読む
 const MAX_OUT: usize = 12_000;
+/// 受ける出力の大きさ (MiB。標準出力と標準エラーのそれぞれ)。出力はメモリ (memfd) にあるので、これをこえたら書けなくして
+/// (F_SEAL_GROW: 書くほうは EPERM)、止める。`yes` のようなもので、メモリがなくならないように
+const MAX_KEEP: i64 = 256;
+
+/// MAX_KEEP (MiB)。AISH_MCP_MAX_KEEP で変えられる (テストのため)
+fn max_keep() -> i64 {
+    static N: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("AISH_MCP_MAX_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_KEEP))
+}
 /// 切った出力を残しておく数 (古いものから捨てる)
 const KEEP_OUT: usize = 8;
 
@@ -162,7 +177,7 @@ impl Shell {
         // RC は起きたときのディレクトリから見た絶対パスに (run で cd したあとに入れかわっても読めるように)
         let cwd = std::env::current_dir().unwrap_or_default();
         let rcs: Vec<String> = args.iter().filter(|a| *a != "--json").map(|a| if a.starts_with('/') { a.clone() } else { cwd.join(a).display().to_string() }).collect();
-        let mut again: Vec<String> = vec![std::env::args().next().unwrap_or_else(|| "aish".into()), "--mcp".into()];
+        let mut again: Vec<String> = vec![std::env::args_os().next().map_or("aish".into(), |a| dec_os(&a)), "--mcp".into()];
         if JSON.load(Ordering::Relaxed) {
             again.push("--json".into());
         }
@@ -199,7 +214,7 @@ impl Shell {
         self.histfile = (!home.is_empty() || file.starts_with('/')).then_some(file);
         // 対話するときと同じ設定 (rcs)、それから aish --mcp RC... で渡したもの (ホームに設定を置けないところで)
         for rc in crate::rcs(&home).into_iter().chain(rcs.iter().cloned()).filter(|rc| std::path::Path::new(rc).is_file()) {
-            self.builtin(&[".".into(), rc]);
+            crate::read_rc(self, rc);
         }
         flush();
         let mut out = out;
@@ -293,17 +308,13 @@ impl Shell {
                     rest.push('\n');
                 }
                 rest.push_str(&String::from_utf8_lossy(reader.buffer()));
-                unsafe {
-                    std::env::set_var("AISH_MCP_NPLUG", self.plugins.check().len().to_string());
-                    std::env::set_var("AISH_MCP_PLUGS", json!(self.plugins.loaded()).to_string());
-                }
+                set_env("AISH_MCP_NPLUG", &self.plugins.check().len().to_string());
+                set_env("AISH_MCP_PLUGS", &json!(self.plugins.loaded()).to_string());
                 // 古いプラグインは閉じた標準入力で終わる。親 (exec したあとの自分) が待たないとゾンビで残るので、
                 // pid をわたして新しいほうが待つ
                 let pids: Vec<String> = self.plugins.pids().iter().chain(&room::pid()).map(|p| p.to_string()).collect();
-                unsafe {
-                    std::env::set_var("AISH_MCP_REAP", pids.join(" "));
-                    std::env::set_var("AISH_MCP_ROOM", room::save());
-                }
+                set_env("AISH_MCP_REAP", &pids.join(" "));
+                set_env("AISH_MCP_ROOM", &room::save());
                 reload(&rest, &mut reader, &out);
                 unsafe {
                     std::env::remove_var("AISH_MCP_NPLUG");
@@ -419,7 +430,7 @@ impl Shell {
         } else if name == "check" {
             self.mcp_check()
         } else {
-            let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+            let pwd = cwd();
             let (place, there) = room::now();
             let ev = json!({ "args": args, "room": place, "pwd": if room::inside() { &there } else { &pwd }, "home": self.get_var("HOME").unwrap_or_default(), "histfile": self.histfile.clone().unwrap_or_default() });
             let mut r = match self.plugins.tool(name, ev) {
@@ -640,8 +651,15 @@ impl Shell {
             std::thread::spawn(move || {
                 use std::sync::mpsc::RecvTimeoutError::Timeout;
                 let ms = std::time::Duration::from_millis;
-                if wait.recv_timeout(ms(timeout)) != Err(Timeout) {
-                    return;
+                let end = std::time::Instant::now() + ms(timeout);
+                loop {
+                    let left = end.saturating_duration_since(std::time::Instant::now());
+                    if wait.recv_timeout(left.min(ms(100))) != Err(Timeout) {
+                        return;
+                    }
+                    if left.is_zero() || too_big(o, e) {
+                        break;
+                    }
                 }
                 fired.store(true, Ordering::Relaxed);
                 STOP.store(true, Ordering::Relaxed);
@@ -653,7 +671,7 @@ impl Shell {
             })
         };
         // プラグインには人が打ったときと同じように知らせる (aish-pick が使ったパスを覚える)
-        let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+        let pwd = cwd();
         self.plugins.tell("preexec", json!({ "line": cmd.trim_end_matches('\n'), "pwd": pwd }));
         // 前の様子を見てもらう (aish-edit: 変えたファイルを答えに添え、undo で戻せるように)。まにあわなければ、後も聞かない
         let seen = self.plugins.ask("run", json!({ "cmd": cmd, "pwd": pwd })).unwrap_or_default();
@@ -686,7 +704,13 @@ impl Shell {
                 libc::close(f);
             }
         }
-        let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+        let pwd = cwd();
+        // うしろで動かしたまま (cmd &) のものが、まだここへ書いているかもしれない
+        let left: Vec<i32> = super::jobs().iter().flat_map(|j| j.pids.iter().filter(|(_, s)| s.is_none()).map(|(p, _)| *p)).collect();
+        if !left.is_empty() {
+            watch_output(o, e, move || left.iter().any(|&p| alive(p)), || {});
+        }
+        let big = too_big(o, e);
         let (out, err, id) = finish(o, e);
         let mut r = json!({ "status": status, "out": out, "err": err, "ms": ms, "pwd": pwd });
         if let Some(id) = id {
@@ -700,12 +724,14 @@ impl Shell {
             STOP.store(false, Ordering::Relaxed);
             status = 124;
             r["status"] = json!(status);
-            r["timeout"] = json!(true);
-            r["hint"] = json!(if asked > max {
+            if !big {
+                r["timeout"] = json!(true);
+            }
+            r["hint"] = if big { big_hint() } else { json!(if asked > max {
                 format!("took too long (timeout_ms is at most {}: Claude Code waits 60 s for a tool): run it again with bg: true, and see it with job", max)
             } else {
                 "took too long: run it again with bg: true, and see it with job".into()
-            });
+            }) };
         }
         // 砂場 (aibox) の中で書けなかった: どこなら書けるかを教える (ファイルの持ち主のせいと分けられるように)
         if status != 0
@@ -758,10 +784,15 @@ impl Shell {
             // プラグインとの口も (子が持っていると、サーバーが終わってもプラグインが終わらずに残った)
             self.plugins.forget();
             room::forget();
+            crate::trap::in_child(self.errtrace);
+            super::jobs().clear();
             let st = self.run_source(cmd, "run");
             super::exit_shell(st);
         }
         unsafe { libc::setpgid(pid, pid) };
+        watch_output(o, e, move || unsafe { libc::kill(-pid, 0) } == 0, move || {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        });
         let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
         let short: String = cmd.trim().chars().take(200).collect();
         if let Ok(mut js) = JOBS.lock() {
@@ -769,6 +800,47 @@ impl Shell {
         }
         json!({ "job": id, "pid": pid })
     }
+}
+
+fn big_hint() -> Value {
+    json!(format!("wrote more than {} MiB of output: stopped. Send it to a file, or through grep / tail", max_keep()))
+}
+
+/// どちらかが max_keep をこえたか。こえたら、もう大きくならないように
+fn too_big(o: i32, e: i32) -> bool {
+    let big = [o, e].iter().any(|&f| {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        unsafe { libc::fstat(f, &mut st) == 0 && st.st_size > max_keep() << 20 }
+    });
+    if big {
+        for f in [o, e] {
+            unsafe { libc::fcntl(f, libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
+        }
+    }
+    big
+}
+
+/// うしろで動くものの出力の見張り: writing のあいだ見て、大きくなりすぎたら書けなくして stop
+fn watch_output(o: i32, e: i32, writing: impl Fn() -> bool + Send + 'static, stop: impl FnOnce() + Send + 'static) {
+    let own = |f| unsafe { libc::fcntl(f, libc::F_DUPFD_CLOEXEC, 10) };
+    let (o, e) = (own(o), own(e));
+    std::thread::spawn(move || {
+        while writing() {
+            if too_big(o, e) {
+                stop();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        for f in [o, e] {
+            unsafe { libc::close(f) };
+        }
+    });
+}
+
+/// 動いているか (終わって、待たれるのを待つゾンビは、ちがう)
+fn alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/stat", pid)).is_ok_and(|s| s.rsplit(')').next().is_some_and(|r| !matches!(r.trim_start().chars().next(), Some('Z' | 'X') | None)))
 }
 
 /// 終わったのにまだ知らせていないうしろのジョブ: "job 1 ended (status 0, 6m 45s): bin/publish.sh; job ID reads its output"
@@ -836,6 +908,9 @@ fn mcp_job(a: &Value) -> Value {
         Some((st, ms)) => {
             // 終わったものは見たら消す (長くて切ったものは out で読めるように残す)
             let seen = j.seen;
+            if too_big(j.out, j.err) {
+                r["hint"] = big_hint();
+            }
             let (out, err, oid) = if seen == (0, 0) {
                 finish(j.out, j.err)
             } else {
@@ -954,7 +1029,7 @@ fn read_all(fd: i32) -> String {
         }
         b.extend_from_slice(&buf[..n as usize]);
     }
-    String::from_utf8_lossy(&b).into_owned()
+    String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// 見たことのある /etc/profile.d/*.sh (はじめて呼ばれたときにあるものは、もう読んだものとする: Claude Code を
@@ -1242,11 +1317,11 @@ fn aiwatch_news() -> Option<Vec<String>> {
 fn reload(pending: &str, reader: &mut std::io::BufReader<std::fs::File>, out: &std::fs::File) {
     use std::os::fd::AsRawFd;
     let exe = STARTED.get().map(|s| s.1.clone()).unwrap_or_default();
-    let args: Vec<CString> = ARGS.get().cloned().unwrap_or_else(|| std::env::args().collect()).iter().map(|a| cstr(a)).collect();
+    let args: Vec<CString> = ARGS.get().cloned().unwrap_or_default().iter().map(|a| cstr(a)).collect();
     let mut argv: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).collect();
     argv.push(std::ptr::null());
+    set_env("AISH_MCP_PENDING", pending);
     unsafe {
-        std::env::set_var("AISH_MCP_PENDING", pending);
         std::env::set_var("AISH_MCP_RESUMED", "1");
         // AISH_MCP は mcp() がまたつける。ほかの子のための環境はそのまま
         std::env::remove_var("AISH_MCP");
@@ -1335,7 +1410,7 @@ fn have_aibox() -> bool {
 }
 
 fn memfd(name: &str) -> i32 {
-    unsafe { libc::memfd_create(cstr(name).as_ptr(), libc::MFD_CLOEXEC) }
+    unsafe { libc::memfd_create(cstr(name).as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) }
 }
 
 
