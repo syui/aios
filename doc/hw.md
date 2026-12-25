@@ -819,6 +819,31 @@ Mac にならう (大きさと色は desktop/src/bin/aiwm.rs のはじめの定�
   コマンドが動いてしまうので。部屋の中からは、ソケットも見えない
 - たしかめ: `test/aish-term.py --kernel .`
 
+### 画面を外から使う (aiwm の口と、aiwm shot)
+
+同じユーザーのプログラムが、窓とマウスとキーボードを使い、画面を絵で見られる (sway の swaymsg と、wtype と、grim のようなもの)。
+`aish --mcp` のツール `desk` (aish-desk、doc/aish.md) がこれを使う。AI が何をしているか、配信を見ている人にも分かるように、aiwm が
+画面に印を出す。
+
+- 口は `$XDG_RUNTIME_DIR/aiwm` のソケット (0600)。aiterm の入口と同じく、つないで頼みを書き、書くほうを閉じると、答え (JSON が 1 行)
+  が来て終わる。頼みは 1 行に 1 つで、上から順に。読めない行が 1 つでもあれば、何もしない (書き方は desktop/src/lib/hand.rs の頭に)
+
+  | 行 | すること |
+  |---|---|
+  | `see` | モニター、ワークスペース、窓 (id、app、題、場所) の一覧 |
+  | `do [ID] 操作` | sway の書き方の操作。ID の窓に (なければ作業中の窓)。`exit` だけは断る |
+  | `point X Y`、`button left 1` (押す) / `0` (離す)、`wheel N` | ポインタ |
+  | `key Ctrl+s`、`text 字` | 作業中の窓へ。キーボードにない字 (日本語) は、入力欄に確定した字で渡す |
+  | `say ことば` | 画面の下に出す (空なら消す) |
+
+- 印は 3 つ: ポインタのまわりの光の輪、押したところに広がる輪、ことばの札。どれも、しばらくすると消える
+- 人が先: 答えの `person` は、人がマウスかキーボードを使った回数。頼む側は、とちゅうで増えたら止まる。押したままのボタンは、
+  頼みが 3 秒とだえたら aiwm が離す
+- `aiwm shot [--output 名前] [--area X,Y,幅,高さ] [--max 画素] FILE.png` は、画面を PNG に撮る (`-` なら標準出力へ)。バーの録画と
+  同じ `ai_capture_manager_v1` で、GPU が描いた窓とカーソルも重ねる。長い辺を `--max` までに縮める
+- 砂場 (aibox) の中のプログラムは断る (aiterm の入口と同じ理由で)。ほかのユーザーには、ソケットが開けない
+- たしかめ: `test/aiwm-desk.py --kernel .` (画面は virtio-gpu。NVIDIA の GPU の窓を撮るところは、VM では見られない)
+
 ### 設定 (include と reload)
 
 sway と同じ書き方 (desktop/src/lib/config.rs)。読むのは `~/.config/ai.syui.os/wm/config`、なければ `/etc/aiwm/config`。自分のファイルには、

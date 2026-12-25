@@ -21,6 +21,8 @@
 // commit は、GPU が描き終わる (acquire の点) のを待ってから中身になり、plane から外れたら release の点を進める
 // 壁紙の層 (for_window [app_id="..."] wallpaper enable): その窓を、どのワークスペースでもいちばん下に画面いっぱいに出し、キーも
 // ポインタも渡さない。wallpaper toggle で中に入る (その窓だけを映し、キーとポインタはみんなそちらへ)。出るのも同じ操作
+// AI の手 (lib/hand.rs): 同じユーザーのプログラム (aish-desk) が、$XDG_RUNTIME_DIR/aiwm で、窓を見て、動かし、マウスとキーを使う。
+// どこを動かしているかは光の輪で、言ったことは画面の下に出る。`aiwm shot` (lib/shot.rs) は、いまの画面を PNG に
 // 見た目は Mac にならう: 角の丸い窓に題の帯 (つかむと動き、右の赤いボタンで閉じる)、透けるバー (左に ai のアイコンと
 // 作業中のプログラムの名前、右にアイコン、時計、ワークスペースの番号)。ai のアイコンを押すと aiwm panel (lib/about.rs)
 #[path = "../lib/fb.rs"]
@@ -39,10 +41,19 @@ mod place;
 mod about;
 #[path = "../lib/capture.rs"]
 mod capture;
+#[path = "../lib/door.rs"]
+mod door;
+#[path = "../lib/peer.rs"]
+mod peer;
+#[path = "../lib/hand.rs"]
+mod hand;
+#[path = "../lib/shot.rs"]
+mod shot;
 
 use aikit_window::{self as panel, keys, text, wl};
 use capture::Capture;
 use config::{Action, Binding, Config, Layout};
+use hand::{Ask, Glow, Hand};
 use keys::Mods;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -108,6 +119,14 @@ const DRAFT_H: i32 = 38;
 const DRAFT_PAD: i32 = 12;
 const DRAFT_GAP: i32 = 18;
 const DRAFT_BG: u32 = 0x161a24;
+/// AI のことば (hand.rs): 地の色と濃さ、画面の端からのすきま、いちばん多い行の数、画面の幅のうち使うところ (%)
+const SAY_BG: u32 = 0x0b0d14;
+const SAY_A: u32 = 215;
+const SAY_GAP: i32 = 56;
+const SAY_LINES: usize = 3;
+const SAY_WIDE: i32 = 72;
+/// 光の輪と波の色 (ai の黄色)
+const HAND: u32 = 0xf6e717;
 const SMALLEST: (i32, i32) = (120, 64);
 /// 浮いた窓を端へ動かしても、これだけは画面に残す (帯をつかめるように)
 const KEEP: i32 = 64;
@@ -1060,6 +1079,9 @@ struct Wm {
     /// クリップボードと、その番号
     selection: Option<Selection>,
     turn: u32,
+    /// AI の頼みが来る口と、その手 (lib/hand.rs)
+    door: Option<door::Door>,
+    hand: Hand,
 }
 
 /// 画面を開く。NVIDIA の GPU は起きるのに 3 秒ほどかかり、起動のときに始めると間に合わないので、ドライバがついていて
@@ -1088,6 +1110,7 @@ fn main() {
     }
     match std::env::args().nth(1).as_deref() {
         Some("reload") => exit(tell_reload()),
+        Some("shot") => exit(shot::run(std::env::args().skip(2))),
         Some("-C" | "--validate") => exit(complain(&config::load()) as i32),
         _ => {}
     }
@@ -1121,6 +1144,9 @@ fn main() {
     let (w, h) = (fb.width, fb.height);
     let mid = (outs[0].rect.x + outs[0].rect.w / 2, outs[0].rect.y + outs[0].rect.h / 2);
     let gpu = fb.flips().and_then(dma::Gpu::open);
+    // wayland-0.lock を握っているので、ほかの aiwm のものではない
+    let path = format!("{}/aiwm", dir);
+    let door = door::Door::open(path.as_str().into()).map_err(|e| eprintln!("aiwm: {}: {} (aish-desk cannot use this desktop)", path, e)).ok();
     let mut wm = Wm {
         fb,
         text: text::Text::load(text::FONT).ok(),
@@ -1179,6 +1205,8 @@ fn main() {
         clicked: None,
         selection: None,
         turn: 0,
+        door,
+        hand: Hand::default(),
     };
     wm.start_bar();
     wm.mark_all();
@@ -1200,6 +1228,7 @@ fn main() {
         wm.fb.present();
     }
     let _ = std::fs::remove_file(format!("{}/wayland-0", dir));
+    let _ = std::fs::remove_file(path);
 }
 
 /// 設定の飛ばした行を言う。あれば true
@@ -1564,6 +1593,10 @@ impl Wm {
                     }
                 }
             }
+            let door_at = pfds.len();
+            if let Some(d) = &self.door {
+                d.poll(&mut pfds);
+            }
             // 描くものがあれば、前の画面から 16ms たったら描く。時計があれば 1 秒ごとに見る
             let idle = if self.config.bar.is_some() && self.status.is_empty() {
                 1000
@@ -1580,11 +1613,10 @@ impl Wm {
             } else {
                 idle
             };
-            // 押しつづけるのを待っている bindsym があれば、その時刻まで
-            let timeout = match self.hold.map(|h| (h.0.wrapping_sub(wl::now_ms()) as i32).max(0)) {
-                Some(t) if timeout < 0 || t < timeout => t,
-                _ => timeout,
-            };
+            // 押しつづけるのを待っている bindsym と、AI の手の光が変わる時刻まで
+            let now = wl::now_ms();
+            let sooner = [self.hold.map(|h| (h.0.wrapping_sub(now) as i32).max(0)), self.hand.wait(now).map(|t| t as i32)];
+            let timeout = sooner.into_iter().flatten().min().filter(|t| timeout < 0 || *t < timeout).unwrap_or(timeout);
             let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout) };
             if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 eprintln!("aiwm: poll: {}", std::io::Error::last_os_error());
@@ -1625,6 +1657,11 @@ impl Wm {
                 }
             }
             self.held();
+            if let Some(mut d) = self.door.take() {
+                d.serve(&pfds[door_at..], |b| Some(self.asked(b)));
+                self.door = Some(d);
+            }
+            self.glow();
             if pfds[wake_at].revents & libc::POLLIN != 0 {
                 let mut b = [0u8; 64];
                 let n = unsafe { libc::read(wake, b.as_mut_ptr() as *mut _, b.len()) }.max(0) as usize;
@@ -3940,14 +3977,18 @@ impl Wm {
         }
     }
 
-    /// 作業中の窓をワークスペース n へ
-    fn move_to(&mut self, n: u32) {
-        let Some(w) = self.focus.filter(|w| n != self.cur() && self.cur_ws().has(*w)) else { return };
-        self.put(w, self.cur(), n);
+    /// 窓 w をワークスペース n へ
+    fn move_to(&mut self, w: Win, n: u32) {
+        let Some(from) = self.ws_of(w).filter(|f| *f != n) else { return };
+        self.put(w, from, n);
         // 浮いた窓は、ほかのモニターでも同じところに
-        let (a, b) = (self.outs[self.at].rect, self.outs[self.spaces[&n].out].rect);
+        let (a, b) = (self.outs[self.spaces[&from].out].rect, self.outs[self.spaces[&n].out].rect);
         if let Some(p) = self.float_at.get_mut(&(w.client, w.surface)) {
             *p = (p.0 - a.x + b.x, p.1 - a.y + b.y);
+        }
+        // 見えていないところが空になったら、消す
+        if self.outs.iter().all(|o| o.ws != from) && self.spaces.get(&from).is_some_and(|s| s.wins.is_empty() && s.floats.is_empty()) {
+            self.spaces.remove(&from);
         }
         let next = self.cur_ws().focus;
         self.set_focus(next);
@@ -3961,7 +4002,12 @@ impl Wm {
         const EV_REL: u16 = 2;
         const EV_ABS: u16 = 3;
         match e.typ {
-            input::EV_KEY if e.code >= 0x100 => self.button(e.code, e.value),
+            input::EV_KEY if e.code >= 0x100 => {
+                if e.value == 1 {
+                    self.person();
+                }
+                self.button(e.code, e.value)
+            }
             input::EV_KEY => self.key(e.code, e.value),
             EV_ABS => {
                 let (w, h) = (self.width(), self.height());
@@ -3971,11 +4017,13 @@ impl Wm {
                     1 => self.ptr_abs.1 = (e.value as i64 * (h - 1) as i64 / self.abs_max.1 as i64) as i32,
                     _ => return,
                 }
+                self.nudged(self.ptr_abs.0 - was.0, self.ptr_abs.1 - was.1);
                 self.motion(self.ptr_abs.0 - was.0, self.ptr_abs.1 - was.1, self.on_screen(self.ptr_abs));
             }
             EV_REL => {
                 // ホイール (REL_WHEEL: 上が +1)
                 if e.code == 8 {
+                    self.person();
                     self.wheel(-e.value);
                     return;
                 }
@@ -3984,6 +4032,7 @@ impl Wm {
                     1 => (0, e.value),
                     _ => return,
                 };
+                self.nudged(dx, dy);
                 self.motion(dx, dy, self.on_screen((self.ptr.0 + dx, self.ptr.1 + dy)));
             }
             EV_SYN => {}
@@ -4074,6 +4123,9 @@ impl Wm {
         }
         self.again = None;
         let pressed = value == 1;
+        if pressed {
+            self.person();
+        }
         // どのキーでも、押すか離すかしたら、押しつづけるのを待つのはやりなおし
         self.hold = None;
         self.down.retain(|k| *k != code);
@@ -4152,11 +4204,13 @@ impl Wm {
     }
 
     fn run_action(&mut self, i: usize) {
-        match &self.config.binds[i].action {
-            Action::Exec(cmd) => {
-                let cmd = cmd.clone();
-                self.spawn(&cmd);
-            }
+        let a = self.config.binds[i].action.clone();
+        self.act(&a);
+    }
+
+    fn act(&mut self, a: &Action) {
+        match a {
+            Action::Exec(cmd) => self.spawn(cmd),
             Action::Kill => {
                 if let Some(f) = self.focus {
                     self.ask_close(f);
@@ -4228,13 +4282,21 @@ impl Wm {
                     self.float_resize(w, fw + x, fh + y);
                 }
             }
-            Action::Workspace(n) => {
-                let n = *n;
-                self.switch_to(n);
+            Action::MoveAt(x, y) => {
+                if let Some(w) = self.focus.filter(|w| self.is_loose(*w)) {
+                    self.float_move(w, *x, *y);
+                }
             }
+            Action::ResizeTo(w, h) => {
+                if let Some(f) = self.focus.filter(|f| self.is_loose(*f)) {
+                    self.float_resize(f, *w, *h);
+                }
+            }
+            Action::Workspace(n) => self.switch_to(*n),
             Action::MoveTo(n) => {
-                let n = *n;
-                self.move_to(n);
+                if let Some(f) = self.focus {
+                    self.move_to(f, *n);
+                }
             }
             Action::Layout(l) => {
                 let l = *l;
@@ -4246,18 +4308,22 @@ impl Wm {
                 };
                 self.relayout();
             }
-            Action::Fullscreen => {
+            Action::Fullscreen(want) => {
+                let on = self.cur_ws().fullscreen.is_some();
+                if *want == Some(on) {
+                    return;
+                }
                 // 浮いた窓は、もどるときの大きさを覚えておく
                 if let Some(w) = self.focus.filter(|w| self.is_loose(*w)) {
                     let size = self.float_size(w);
                     self.float_to.entry((w.client, w.surface)).or_insert(size);
                 }
                 let ws = self.cur_ws();
-                ws.fullscreen = if ws.fullscreen.is_some() { None } else { ws.focus };
+                ws.fullscreen = if on { None } else { ws.focus };
                 self.relayout();
             }
-            Action::FloatToggle => {
-                if let Some(w) = self.focus {
+            Action::Float(want) => {
+                if let Some(w) = self.focus.filter(|w| *want != Some(self.is_float(*w))) {
                     self.toggle_float(w);
                 }
             }
@@ -4269,6 +4335,290 @@ impl Wm {
             Action::Reload => self.stale = true,
             Action::Exit => self.quit = true,
         }
+    }
+
+    // ---- AI の手 (lib/hand.rs) ----
+
+    /// 人が使った。AI が押したままのボタンは離す (人が先)
+    fn person(&mut self) {
+        self.hand.person(wl::now_ms());
+        self.let_go();
+    }
+
+    /// 人のマウスが (dx, dy) 動いた
+    fn nudged(&mut self, dx: i32, dy: i32) {
+        if self.hand.nudged(dx.abs() + dy.abs(), wl::now_ms()) {
+            self.person();
+        }
+    }
+
+    fn let_go(&mut self) {
+        for code in std::mem::take(&mut self.hand.held) {
+            self.button(code, 0);
+        }
+    }
+
+    /// 口からの頼み: 上から順にして、答えの 1 行
+    fn asked(&mut self, b: &[u8]) -> String {
+        self.hand.asked(wl::now_ms());
+        let mut v = serde_json::Map::new();
+        let done = hand::asks(b).and_then(|asks| {
+            asks.into_iter().try_for_each(|a| {
+                if a == Ask::See {
+                    v = self.see();
+                    return Ok(());
+                }
+                self.hand_do(a)
+            })
+        });
+        if let Err(e) = done {
+            v.insert("error".into(), e.into());
+        }
+        v.insert("pointer".into(), vec![self.ptr.0, self.ptr.1].into());
+        v.insert("person".into(), self.hand.person.into());
+        format!("{}\n", serde_json::Value::Object(v))
+    }
+
+    fn hand_do(&mut self, a: Ask) -> Result<(), String> {
+        let now = wl::now_ms();
+        match a {
+            Ask::See => {}
+            Ask::Do(id, act) => {
+                let w = match id {
+                    Some((client, surface)) => Some(self.known(client, surface)?),
+                    None => None,
+                };
+                // 閉じるのとワークスペースへ送るのは、作業中にしなくてもできる
+                match (w, act) {
+                    (Some(w), Some(Action::Kill)) => self.ask_close(w),
+                    (Some(w), Some(Action::MoveTo(n))) => self.move_to(w, n),
+                    (w, act) => {
+                        if let Some(w) = w {
+                            self.bring(w)?;
+                        }
+                        if let Some(a) = act {
+                            self.act(&a);
+                        }
+                    }
+                }
+            }
+            Ask::Point(x, y) => {
+                let to = self.on_screen((x, y));
+                self.motion(to.0 - self.ptr.0, to.1 - self.ptr.1, to);
+                self.hand.moved(now);
+            }
+            Ask::Button(code, true) => {
+                if self.hand.held.contains(&code) {
+                    return Err("that button is down already".into());
+                }
+                self.hand.pressed(self.ptr, now);
+                self.hand.held.push(code);
+                self.button(code, 1);
+            }
+            Ask::Button(code, false) => {
+                let Some(i) = self.hand.held.iter().position(|c| *c == code) else { return Err("that button is not down (a person took over, or nothing was asked for 3 s)".into()) };
+                self.hand.held.remove(i);
+                self.hand.moved(now);
+                self.button(code, 0);
+            }
+            Ask::Wheel(n) => {
+                self.hand.moved(now);
+                self.wheel(n);
+            }
+            Ask::Key(mods, codes) => self.hand_keys(mods, &codes)?,
+            Ask::Text(s) => self.hand_text(&s)?,
+            Ask::Say(s) => {
+                let i = self.out_at(self.ptr.0, self.ptr.1);
+                let (size, w) = (say_size(self.outs[i].rect.h), self.outs[i].rect.w * SAY_WIDE / 100);
+                let lines = self.text.as_ref().map_or(vec![], |t| hand::wrap(&s, w, SAY_LINES, |l| t.width(l, size)));
+                self.mark_said();
+                self.hand.say(lines, i, now);
+            }
+        }
+        Ok(())
+    }
+
+    /// 番号の窓が、出ているか
+    fn known(&self, client: usize, surface: u32) -> Result<Win, String> {
+        let w = Win { client, surface };
+        (self.ws_of(w).is_some() || self.walls.contains(&w)).then_some(w).ok_or(format!("no window {}.{}", client, surface))
+    }
+
+    /// 窓を作業中に。見えていなければ、見えるように (ワークスペースを切りかえ、ほかの窓の全画面はやめる)
+    fn bring(&mut self, w: Win) -> Result<(), String> {
+        let n = self.ws_of(w).ok_or("that is the wallpaper (wallpaper toggle goes into it)")?;
+        let ws = self.spaces.get_mut(&n).unwrap();
+        if self.inside && ws.out == 0 {
+            return Err("inside the wallpaper (wallpaper toggle comes out)".into());
+        }
+        if ws.fullscreen.is_some_and(|f| f != w) {
+            ws.fullscreen = None;
+        }
+        self.switch_to(n);
+        self.set_focus(Some(w));
+        self.relayout();
+        Ok(())
+    }
+
+    /// 作業中の窓に、キーをそのまま (bindsym も入力メソッドも通らない)。修飾キーも、ほんとうに押したように
+    fn hand_keys(&mut self, mods: u32, codes: &[u16]) -> Result<(), String> {
+        let f = self.focus.ok_or("no window has the keyboard")?;
+        const MODS: [(u32, u16); 4] = [(keys::MOD_CTRL, keys::KEY_LEFTCTRL), (keys::MOD_ALT, keys::KEY_LEFTALT), (keys::MOD_LOGO, keys::KEY_LEFTMETA), (keys::MOD_SHIFT, keys::KEY_LEFTSHIFT)];
+        let with: Vec<u16> = MODS.iter().filter(|m| mods & m.0 != 0).map(|m| m.1).collect();
+        let (own, locked) = self.mods.mask();
+        // 修飾キーの知らせ (Err: 押しているもの、CapsLock) と、キー (Ok: 番号、押したか)
+        let downs = with.iter().map(|k| Ok((*k, 1))).chain([Err((mods, 0))]).chain(codes.iter().map(|k| Ok((*k, 1))));
+        let ups = codes.iter().rev().map(|k| Ok((*k, 0))).chain(with.iter().rev().map(|k| Ok((*k, 0))));
+        for e in downs.chain(ups).chain([Err((own, locked))]) {
+            let serial = self.next_serial();
+            let Some(c) = self.clients.get_mut(&f.client) else { break };
+            for kb in c.keyboards.clone() {
+                match e {
+                    Ok((k, v)) => c.conn.send(kb, 3, &[Arg::U(serial), Arg::U(wl::now_ms()), Arg::U(k as u32), Arg::U(v)]),
+                    Err((d, l)) => c.conn.send(kb, 4, &[Arg::U(serial), Arg::U(d), Arg::U(0), Arg::U(l), Arg::U(0)]),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 作業中の窓に字を打つ: 入力欄 (zwp_text_input_v3) があれば確定した字として、なければキーで
+    fn hand_text(&mut self, s: &str) -> Result<(), String> {
+        let f = self.focus.ok_or("no window has the keyboard")?;
+        if self.im.as_ref().is_some_and(|im| im.active && im.draft.is_some()) {
+            return Err("the input method is in the middle of a word".into());
+        }
+        let Some(c) = self.clients.get_mut(&f.client) else { return Err("the window is gone".into()) };
+        if let Some((id, t)) = c.text_inputs.iter().find(|(_, t)| t.enabled && t.entered == Some(f.surface)) {
+            c.conn.send(*id, 3, &[Arg::S(s)]);
+            c.conn.send(*id, 5, &[Arg::U(t.serial)]);
+            return Ok(());
+        }
+        let keys: Option<Vec<(u32, u16)>> = s.chars().map(|c| hand::typed(c, &self.config.layout)).collect();
+        for (m, k) in keys.ok_or("this window has no text field open: only the characters on the keyboard")? {
+            self.hand_keys(m, &[k])?;
+        }
+        Ok(())
+    }
+
+    /// いまの机の上: モニター、ワークスペース、窓。false のことは書かない
+    fn see(&self) -> serde_json::Map<String, serde_json::Value> {
+        use serde_json::{Map, json};
+        let yes = |v: &mut serde_json::Value, flags: &[(&str, bool)]| flags.iter().filter(|f| f.1).for_each(|f| v[f.0] = true.into());
+        let screens = self.outs.iter().enumerate().map(|(i, o)| {
+            let mut v = json!({ "name": o.name, "rect": [o.rect.x, o.rect.y, o.rect.w, o.rect.h], "hz": (o.refresh + 500) / 1000, "workspace": o.ws });
+            yes(&mut v, &[("active", i == self.at)]);
+            v
+        });
+        let spaces = self.spaces.iter().map(|(n, s)| {
+            let layout = match s.layout {
+                Layout::SplitH => "splith",
+                Layout::SplitV => "splitv",
+                Layout::Tabbed => "tabbed",
+            };
+            json!({ "n": n, "screen": self.outs[s.out].name, "layout": layout, "windows": s.wins.len() + s.floats.len() })
+        });
+        let wins = self.spaces.iter().flat_map(|(n, s)| s.wins.iter().chain(&s.floats).map(move |w| (*w, Some(*n), s.fullscreen == Some(*w))));
+        let all = wins.chain(self.walls.iter().map(|w| (*w, None, false))).chain(self.panel.map(|p| (p.win, None, false)));
+        let windows = all.filter_map(|(w, n, full)| {
+            let s = self.clients.get(&w.client)?.surfaces.get(&w.surface)?;
+            let mut v = json!({ "id": format!("{}.{}", w.client, w.surface), "app": s.app_id, "title": s.title });
+            if let Some(n) = n {
+                v["workspace"] = n.into();
+            }
+            // 見えている窓だけ、場所がある
+            if let Some(r) = self.rect_of(w) {
+                v["rect"] = json!([r.x, r.y, r.w, r.h]);
+            }
+            yes(&mut v, &[("focused", self.focus == Some(w)), ("floating", self.is_float(w)), ("fullscreen", full), ("wallpaper", self.walls.contains(&w)), ("panel", self.is_panel(w))]);
+            Some(v)
+        });
+        let mut v = Map::new();
+        v.insert("screens".into(), screens.collect());
+        v.insert("workspaces".into(), spaces.collect());
+        v.insert("windows".into(), windows.collect());
+        if self.inside {
+            v.insert("inside_wallpaper".into(), true.into());
+        }
+        if let Some(ms) = self.hand.idle(wl::now_ms()) {
+            v.insert("person_idle_ms".into(), ms.into());
+        }
+        v
+    }
+
+    /// 光の輪と波とことばを、時刻にあわせる (変わったところを描きなおす)。頼みがとだえていたら、ボタンを離す
+    fn glow(&mut self) {
+        let now = wl::now_ms();
+        if self.hand.lost(now) {
+            self.let_go();
+        }
+        let next = self.hand.glow(now, Some(self.ptr).filter(|_| self.ptr_shown && !self.ptr_hidden));
+        if next == self.hand.shown {
+            return;
+        }
+        let was = std::mem::replace(&mut self.hand.shown, next.clone());
+        for g in was.iter().filter(|g| !next.contains(g)).chain(next.iter().filter(|g| !was.contains(g))) {
+            match g.rect() {
+                Some((x, y, w, h)) => self.mark_rect(Rect { x, y, w, h }),
+                None => self.mark_said(),
+            }
+        }
+    }
+
+    /// ことばの出るところ (言ったときにポインタのあったモニターの、下のまんなか) と、字の大きさ
+    fn said_rect(&self) -> Option<(Rect, f32)> {
+        let (lines, i) = self.hand.said()?;
+        let t = self.text.as_ref()?;
+        let o = self.outs[i].rect;
+        let size = say_size(o.h);
+        let step = (size * 1.5) as i32;
+        let w = lines.iter().map(|l| t.width(l, size)).max()? + 3 * step;
+        let h = lines.len() as i32 * step + step / 2;
+        let bar = if self.config.bar.as_ref().is_some_and(|b| !b.0) { self.bar_h() } else { 0 };
+        Some((Rect { x: o.x + (o.w - w) / 2, y: o.y + o.h - bar - SAY_GAP - h, w, h }, size))
+    }
+
+    fn mark_said(&mut self) {
+        if let Some((r, _)) = self.said_rect() {
+            self.mark_rect(r);
+        }
+    }
+
+    fn draw_glow(&mut self) {
+        for g in self.hand.shown.clone() {
+            let Some((x, y, w, h)) = g.rect() else {
+                if let Glow::Say(a) = g {
+                    self.draw_said(a);
+                }
+                continue;
+            };
+            let r = self.fb_clip().and(Rect { x, y, w, h });
+            for y in r.y..r.y + r.h {
+                for x in r.x..r.x + r.w {
+                    self.fb.blend(x, y, HAND, g.at(x, y));
+                }
+            }
+        }
+    }
+
+    /// ことば: 角の丸い地に、ai のアイコンと字。a は濃さ
+    fn draw_said(&mut self, a: u32) {
+        let Some((r, size)) = self.said_rect() else { return };
+        let seen = self.fb_clip().and(r);
+        if seen.w <= 0 || seen.h <= 0 {
+            return;
+        }
+        let Some(t) = self.text.take() else { return };
+        let step = (size * 1.5) as i32;
+        let mut fb = Faint { fb: &mut self.fb, a };
+        text::round(&mut fb, (r.x, r.y, r.w, r.h), step, HAND, 90);
+        text::round(&mut fb, (r.x + 2, r.y + 2, r.w - 4, r.h - 4), step - 2, SAY_BG, SAY_A);
+        let (icon, _, rgb) = tinted(AI);
+        t.icon(&mut fb, icon, r.x + step, r.y + r.h / 2, size * 1.3, rgb);
+        for (l, i) in self.hand.said().map_or(&[][..], |s| s.0).iter().zip(0..) {
+            t.draw(&mut fb, l, r.x + 2 * step, r.y + step / 4 + step * i + (size * 1.1) as i32, size, FG);
+        }
+        self.text = Some(t);
     }
 
     /// 浮いた窓 w から見て、向き (x, y) でいちばん近い浮いた窓
@@ -4802,6 +5152,7 @@ impl Wm {
                 draw_tree(px, stride, c, sid, x, y, clip, hole(ic), 0);
             }
         }
+        self.draw_glow();
         if self.ptr_shown && !self.ptr_hidden && !self.fb.hw_cursor() {
             self.draw_cursor(y0, y1);
         }
@@ -5270,6 +5621,26 @@ impl Wm {
             }
         }
     }
+}
+
+/// 画面に、みな同じだけうすく描く (消えていくことば)
+struct Faint<'a> {
+    fb: &'a mut fb::Fb,
+    a: u32,
+}
+
+impl text::Canvas for Faint<'_> {
+    fn width(&self) -> i32 {
+        self.fb.width as i32
+    }
+    fn blend(&mut self, x: i32, y: i32, rgb: u32, a: u32) {
+        self.fb.blend(x, y, rgb, a * self.a / 255)
+    }
+}
+
+/// ことばの字の大きさ: 高さ h のモニターで、小さく縮めた配信でも読めるように
+fn say_size(h: i32) -> f32 {
+    (h as f32 / 45.0).clamp(20.0, 48.0)
 }
 
 /// 下書き s のうち、幅 w に入るところと、その中の注目のところ (b..e。負なら None)。注目のところの終わりが見えるように、前から落とす

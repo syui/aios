@@ -22,7 +22,7 @@ pub enum Layout {
     Tabbed,
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Action {
     Exec(String),
     Kill,
@@ -32,14 +32,19 @@ pub enum Action {
     FocusMode,
     /// move left など: 向きと、浮いた窓を動かす大きさ
     Move(i32, i32, i32),
+    /// move absolute position X Y: 浮いた窓を、そこへ (モニターをみな並べた絵の中)
+    MoveAt(i32, i32),
     /// resize grow width など: 浮いた窓の大きさを変える (横、縦)
     Resize(i32, i32),
+    /// resize set 幅 高さ
+    ResizeTo(i32, i32),
     Workspace(u32),
     MoveTo(u32),
     Layout(Option<Layout>),
-    Fullscreen,
-    /// floating toggle: 作業中の窓を浮かせる / タイルに戻す
-    FloatToggle,
+    /// fullscreen enable / disable / toggle (None)
+    Fullscreen(Option<bool>),
+    /// floating enable / disable / toggle (None): 作業中の窓を浮かせる / タイルに戻す
+    Float(Option<bool>),
     /// wallpaper toggle: 壁紙の窓の中に入る / 出る
     Wallpaper,
     /// 設定を読みなおす
@@ -310,7 +315,8 @@ fn parse_mode(s: &str) -> Option<(u32, u32, Option<f32>)> {
     Some((w.parse().ok()?, h.parse().ok()?, hz))
 }
 
-fn parse_action(cmd: &[&str]) -> Option<Action> {
+/// bindsym に書く命令 (sway と同じ)。わからなければ None
+pub fn parse_action(cmd: &[&str]) -> Option<Action> {
     let amount = |n: Option<&&str>| n.and_then(|n| n.parse().ok()).unwrap_or(STEP);
     Some(match cmd {
         ["exec", rest @ ..] if !rest.is_empty() => Action::Exec(rest.join(" ")),
@@ -324,23 +330,57 @@ fn parse_action(cmd: &[&str]) -> Option<Action> {
             let (x, y) = direction(d)?;
             Action::Move(x, y, amount(cmd.get(2)))
         }
+        ["move", "absolute", "position", rest @ ..] => {
+            let (x, y) = pair(rest)?;
+            Action::MoveAt(x, y)
+        }
+        ["resize", "set", rest @ ..] => {
+            let (w, h) = pair(rest).filter(|p| p.0 > 0 && p.1 > 0)?;
+            Action::ResizeTo(w, h)
+        }
         ["resize", how @ ("grow" | "shrink"), side @ ("width" | "height"), rest @ ..] => {
             let n = amount(rest.first()) * if *how == "grow" { 1 } else { -1 };
             if *side == "width" { Action::Resize(n, 0) } else { Action::Resize(0, n) }
         }
         ["workspace", "number", n] | ["workspace", n] => Action::Workspace(n.parse().ok()?),
-        ["move", "container" | "window", "to", "workspace", "number", n] | ["move", "container" | "window", "to", "workspace", n] => Action::MoveTo(n.parse().ok()?),
+        ["move", rest @ ..] if rest.contains(&"workspace") => {
+            // move [container|window] [to] workspace [number] N
+            let rest = rest.strip_prefix(&["container"]).or(rest.strip_prefix(&["window"])).unwrap_or(rest);
+            match rest.strip_prefix(&["to"]).unwrap_or(rest) {
+                ["workspace", "number", n] | ["workspace", n] => Action::MoveTo(n.parse().ok()?),
+                _ => return None,
+            }
+        }
         ["layout", "splith"] => Action::Layout(Some(Layout::SplitH)),
         ["layout", "splitv"] => Action::Layout(Some(Layout::SplitV)),
         ["layout", "tabbed" | "stacking"] => Action::Layout(Some(Layout::Tabbed)),
         ["layout", "toggle", "split"] => Action::Layout(None),
-        ["fullscreen"] | ["fullscreen", "toggle"] => Action::Fullscreen,
-        ["floating", "toggle"] => Action::FloatToggle,
+        ["fullscreen"] => Action::Fullscreen(None),
+        ["fullscreen", how] => Action::Fullscreen(switch(how)?),
+        ["floating", how] => Action::Float(switch(how)?),
         ["wallpaper", "toggle"] => Action::Wallpaper,
         ["reload"] => Action::Reload,
         ["exit"] => Action::Exit,
         _ => return None,
     })
+}
+
+/// 2 つの数 (画素。px と書いてもよい)
+fn pair(words: &[&str]) -> Option<(i32, i32)> {
+    match words {
+        [a, b] | [a, "px", b] | [a, b, "px"] | [a, "px", b, "px"] => Some((a.parse().ok()?, b.parse().ok()?)),
+        _ => None,
+    }
+}
+
+/// enable、disable、toggle (None)
+fn switch(s: &str) -> Option<Option<bool>> {
+    match s {
+        "enable" => Some(Some(true)),
+        "disable" => Some(Some(false)),
+        "toggle" => Some(None),
+        _ => None,
+    }
 }
 
 fn direction(s: &str) -> Option<(i32, i32)> {
@@ -353,8 +393,18 @@ fn direction(s: &str) -> Option<(i32, i32)> {
     }
 }
 
+/// xkb の名前 → キー番号 (kit の表にないものは、ここで)
+fn code_of_name(name: &str) -> Option<u16> {
+    match name.to_ascii_lowercase().as_str() {
+        "prior" | "page_up" | "pageup" => Some(keys::KEY_PAGEUP),
+        "next" | "page_down" | "pagedown" => Some(keys::KEY_PAGEDOWN),
+        "insert" => Some(keys::KEY_INSERT),
+        _ => keys::code_of_name(name),
+    }
+}
+
 /// 修飾キーと、ほかのキー (1 つ以上、書いた順)
-fn parse_combo(s: &str) -> Option<(u32, Vec<u16>)> {
+pub fn parse_combo(s: &str) -> Option<(u32, Vec<u16>)> {
     let (mut m, mut keys) = (0, vec![]);
     for p in s.split('+') {
         m |= match p.to_ascii_lowercase().as_str() {
@@ -363,7 +413,7 @@ fn parse_combo(s: &str) -> Option<(u32, Vec<u16>)> {
             "mod1" | "alt" => keys::MOD_ALT,
             "mod4" | "super" | "logo" => keys::MOD_LOGO,
             _ => {
-                keys.push(keys::code_of_name(p)?);
+                keys.push(code_of_name(p)?);
                 0
             }
         };
@@ -407,7 +457,7 @@ mod tests {
     fn own_lines_go_on_top_of_the_included_file() {
         let c = read("own", &[("config", "include base\nbindsym Mod1+q fullscreen\nexec airse\nunbindsym Mod1+Return\nbar {\n item aivol\n position bottom\n}\n"), ("base", BASE)]);
         assert_eq!(c.errors, Vec::<String>::new());
-        assert_eq!(bound(&c, "Mod1+q"), [&Action::Fullscreen]);
+        assert_eq!(bound(&c, "Mod1+q"), [&Action::Fullscreen(None)]);
         assert!(bound(&c, "Mod1+Return").is_empty());
         assert_eq!(c.autostart, ["aiterm", "airse"]);
         assert_eq!((c.bar, c.items), (Some((false, None)), Some(vec!["aivol".to_string()])));
@@ -426,6 +476,22 @@ mod tests {
         let c = read("set", &[("config", "set $m Mod1\nset $m2 Mod4\nset $m Ctrl\nbindsym $m+a kill\nbindsym $m2+a exit\nset x y\n")]);
         assert_eq!((bound(&c, "Ctrl+a"), bound(&c, "Mod4+a")), (vec![&Action::Kill], vec![&Action::Exit]));
         assert!(c.errors.len() == 1 && c.errors[0].ends_with("config:6: set: a name starts with $: x"), "{:?}", c.errors);
+    }
+
+    #[test]
+    fn commands_like_sway() {
+        let say = |s: &str| parse_action(&s.split_whitespace().collect::<Vec<_>>());
+        assert_eq!(say("move absolute position -10 px 20 px"), Some(Action::MoveAt(-10, 20)));
+        assert_eq!(say("move absolute position 10 20"), Some(Action::MoveAt(10, 20)));
+        assert_eq!((say("resize set 640 480"), say("resize set 0 480"), say("resize set 640")), (Some(Action::ResizeTo(640, 480)), None, None));
+        assert_eq!((say("floating enable"), say("floating toggle"), say("floating")), (Some(Action::Float(Some(true))), Some(Action::Float(None)), None));
+        assert_eq!((say("fullscreen disable"), say("fullscreen")), (Some(Action::Fullscreen(Some(false))), Some(Action::Fullscreen(None))));
+        assert_eq!(say("move left 20 px"), Some(Action::Move(-1, 0, 20)));
+        for s in ["move container to workspace number 3", "move window to workspace 3", "move to workspace 3", "move workspace number 3"] {
+            assert_eq!(say(s), Some(Action::MoveTo(3)), "{}", s);
+        }
+        assert_eq!((say("move workspace"), say("move to workspace x"), say("move workspace to output left")), (None, None, None));
+        assert_eq!((parse_combo("Ctrl+Prior"), parse_combo("Ctrl+Shift")), (Some((keys::MOD_CTRL, vec![keys::KEY_PAGEUP])), None));
     }
 
     #[test]

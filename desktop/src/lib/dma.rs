@@ -115,7 +115,7 @@ pub struct Dma {
     /// 透けない
     pub opaque: bool,
     /// CPU で読むための写像 (はじめて read したとき)
-    map: OnceCell<Option<(*const u8, usize)>>,
+    map: OnceCell<Option<Map>>,
     /// plane には出せなかった
     pub refused: std::cell::Cell<bool>,
 }
@@ -135,22 +135,57 @@ impl Dma {
         let mut a = [0u8; 8];
         w32(&mut a, 0, handle);
         let _ = ioctl(card.as_raw_fd(), GEM_CLOSE, &mut a);
-        let opaque = FORMATS.iter().any(|k| drm::fourcc(k.0) == d.format && !k.1);
-        Ok(Dma { fb: fb?, card, d, opaque, map: OnceCell::new(), refused: Default::default() })
+        Ok(Dma { fb: fb?, card, opaque: d.opaque(), d, map: OnceCell::new(), refused: Default::default() })
     }
 
     /// CPU で写す: w x h の ARGB (premultiplied) を out に。読めなければ false
     pub fn read(&self, out: &mut Vec<u32>) -> bool {
-        let (w, h) = (self.d.w as usize, self.d.h as usize);
-        let Some((p, len)) = *self.map.get_or_init(|| self.map()) else { return false };
-        let pitch = self.d.stride as usize;
+        self.map.get_or_init(|| self.d.map()).as_ref().is_some_and(|m| self.d.read(m, out))
+    }
+}
+
+impl Drop for Dma {
+    fn drop(&mut self) {
+        drm::rm_fb(self.card.as_raw_fd(), self.fb);
+    }
+}
+
+/// CPU で読むための写像 (場所、大きさ)
+pub struct Map(*const u8, usize);
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.0 as *mut _, self.1) };
+    }
+}
+
+impl Desc {
+    /// 透けない形か
+    fn opaque(&self) -> bool {
+        FORMATS.iter().any(|k| drm::fourcc(k.0) == self.format && !k.1)
+    }
+
+    pub fn map(&self) -> Option<Map> {
+        let fd = self.fd.as_raw_fd();
+        let len = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
+        if len <= 0 {
+            return None;
+        }
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+        (p != libc::MAP_FAILED).then_some(Map(p as *const u8, len as usize))
+    }
+
+    /// w x h の ARGB (premultiplied) を out に。写像に入りきらなければ false
+    pub fn read(&self, m: &Map, out: &mut Vec<u32>) -> bool {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let pitch = self.stride as usize;
         // block linear: 1 ブロックの行の数。ブロックは横に GOB 1 つ (64 バイト)、縦に GOB (8 行) が 2^n こ
-        let block = if self.d.modifier == LINEAR { 1 } else { 8 << (self.d.modifier & 15) };
+        let block = if self.modifier == LINEAR { 1 } else { 8 << (self.modifier & 15) };
         let rows = h.next_multiple_of(block);
-        if pitch < w * 4 || self.d.offset as usize + pitch * rows > len {
+        if pitch < w * 4 || self.offset as usize + pitch * rows > m.1 {
             return false;
         }
-        let p = unsafe { p.add(self.d.offset as usize) };
+        let p = unsafe { m.0.add(self.offset as usize) };
         #[cfg(target_arch = "x86_64")]
         unsafe {
             // 前に読んだものが残っていれば捨てる
@@ -158,7 +193,7 @@ impl Dma {
         };
         out.clear();
         out.resize(w * h, 0);
-        if self.d.modifier == LINEAR {
+        if self.modifier == LINEAR {
             for y in 0..h {
                 unsafe { copy16(p.add(y * pitch), out[y * w..].as_mut_ptr() as *mut u8, w * 4) };
             }
@@ -169,20 +204,10 @@ impl Dma {
         true
     }
 
-    fn map(&self) -> Option<(*const u8, usize)> {
-        let fd = self.d.fd.as_raw_fd();
-        let len = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
-        if len <= 0 {
-            return None;
-        }
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
-        (p != libc::MAP_FAILED).then_some((p as *const u8, len as usize))
-    }
-
     /// 画素の形を ARGB に
     fn convert(&self, px: &mut [u32]) {
-        let f = self.d.format.to_le_bytes();
-        let ten = &f[2..] == b"30";
+        let f = self.format.to_le_bytes();
+        let (ten, opaque) = (&f[2..] == b"30", self.opaque());
         for p in px.iter_mut() {
             let v = *p;
             let (a, hi, g, lo) = if ten {
@@ -191,16 +216,7 @@ impl Dma {
                 (v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255)
             };
             let (r, b) = if f[1] == b'R' { (hi, lo) } else { (lo, hi) };
-            *p = if self.opaque { 255 } else { a } << 24 | r << 16 | g << 8 | b;
-        }
-    }
-}
-
-impl Drop for Dma {
-    fn drop(&mut self) {
-        drm::rm_fb(self.card.as_raw_fd(), self.fb);
-        if let Some(Some((p, len))) = self.map.get() {
-            unsafe { libc::munmap(*p as *mut _, *len) };
+            *p = if opaque { 255 } else { a } << 24 | r << 16 | g << 8 | b;
         }
     }
 }

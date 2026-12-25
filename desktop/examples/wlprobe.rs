@@ -11,6 +11,7 @@
 //   wlprobe im draft なら、n で下書き、m で長い下書き、space で変換 (候補の窓は 120x60 の ff00ff)、enter で確定
 //   wlprobe shot OUTPUT FILE [COUNT] は、画面を録る口 (ai_capture_manager_v1) から COUNT (既定 1) 枚受けとり、さいごのものを
 //   FILE に ARGB のまま書く (GPU のバッファは写さず、番号だけ言う)。hold なら、done を 1 秒送らない
+//   wlprobe ask は、標準入力の頼みを aiwm の口 ($XDG_RUNTIME_DIR/aiwm: src/lib/hand.rs) に渡し、答えを書く
 
 use aikit_window::wl;
 use std::collections::HashMap;
@@ -51,6 +52,13 @@ fn say(s: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let app = args.first().cloned().unwrap_or("wlprobe".into());
+    if app == "ask" {
+        let mut c = std::os::unix::net::UnixStream::connect(format!("{}/aiwm", std::env::var("XDG_RUNTIME_DIR").unwrap())).unwrap();
+        std::io::copy(&mut std::io::stdin(), &mut c).unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        std::io::copy(&mut c, &mut std::io::stdout()).unwrap();
+        return;
+    }
     let color = args.get(1).and_then(|c| u32::from_str_radix(c, 16).ok()).unwrap_or(0x4060a0);
     let has = |s: &str| args.iter().any(|a| a == s);
     // configure が 0x0 のときの大きさ

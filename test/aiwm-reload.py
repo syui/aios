@@ -144,9 +144,12 @@ EOF
 chmod 755 /tmp/slow""")
     up = '(XDG_RUNTIME_DIR=/tmp/run /tmp/aiwm > /tmp/aiwm2.log 2>&1 &); sleep 2; '
     t = sh('kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; pidof wlprobe | wc -w; ' + up + 'kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; ' + up + 'cat /tmp/slow.log', 60)
-    check('told to end: the windows go, and it waits for its programs', t.split() == ['0', 'start', 'end', 'start'], t)
+    # aish が、いま終わったプロセスを pidof が見そこねたわけを言うことがある (aish: why: ...)
+    said = lambda t: [l.strip() for l in t.splitlines() if l.strip() and not l.startswith('aish: why:')]
+    check('told to end: the windows go, and it waits for its programs', said(t) == ['0', 'start', 'end', 'start'], t)
     sh("sed -i \"s/^trap.*/trap '' TERM/\" /tmp/slow")
-    t = sh('kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; ' + up + 'date +%s; kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; date +%s; pgrep -f /tmp/slow | wc -l; grep -c "did not end" /tmp/aiwm2.log', 60).split()
+    t = sh('kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; ' + up + 'date +%s; kill $(pidof aiwm); while pidof aiwm > /dev/null; do sleep 0.1; done; date +%s; pgrep -f /tmp/slow | wc -l; grep -c "did not end" /tmp/aiwm2.log', 60)
+    t = said(t)
     check('  one that does not listen is killed after 10 s', len(t) == 4 and 10 <= int(t[1]) - int(t[0]) <= 13 and t[2:] == ['0', '1'], t)
 
 
