@@ -452,6 +452,9 @@ file::fast_pwrite から ExtFs::fast_append)。ext4 のロックをいっしょ�
   クなしの書きたしを止める (file::SlowAppend)
 - 穴の 0 のページを引きとる表 (vm::adopt_hole) は大きなロックのもの。ロックなしでとるのは終わりの先 (写せない) だけな
   ので見ない
+- extent の木は、いちばん後ろの extent を根か葉の上で伸ばすだけ (ext_insert_run のはじめ)。ALLOC はもう放しているので、
+  新しいノードのブロックをとってはいけない (ほかの CPU とビットマップと空きの数がこわれる: test/fullroot.c。ALLOC なしで
+  数を変えると、debug_assert の入ったカーネルは gd_add_cnt で panic)
 
 test/appendrace.c (4 つの子が同じ O_APPEND のファイルに大きさのちがう記録を書きたす)、
 `AIOS_POWERCUT_LOAD=appendrace test/powercut.sh`。test/appendbench.c (8 MiB ごとに ftruncate しながら書きたす。aios と

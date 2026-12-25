@@ -2762,6 +2762,8 @@ impl ExtFs {
 
     // [lockless]
     fn gd_add_cnt(&self, g: u32, lo: usize, hi: usize, delta: i32) {
+        // 読んで足して書くので、いっしょに持っているものどうしは ALLOC の中で (ビットマップも、スーパーブロックの数も)
+        debug_assert!(!shared_here() || ALLOC.mine());
         let v = (self.gd_cnt(g, lo, hi) as i64 + delta as i64).max(0) as u32;
         self.gd_set_cnt(g, lo, hi, v);
     }
@@ -5214,7 +5216,16 @@ impl ExtFs {
     /// 新しいブロックへ下ろして 1 段深くする
     // [lockless]
     fn ext_insert_run(&self, ino: u32, r: &mut Raw, lb: u32, pb: u64, raw: u32) -> Result<(), i64> {
-        if self.ext_extend_leaf(ino, r, lb, pb, raw)? {
+        // のばすだけなら、新しいノードはいらない (大きなロックなしの書きたし (fast_append) は、いつもここで終わる: ALLOC を持って
+        // いないので、ブロックをとってはいけない)
+        let root = &mut r.0[40..100];
+        if u16_at(root, 6) == 0 {
+            let n = ext_head(root, None, None)?;
+            ext_sorted(root, n)?;
+            if ExtFs::leaf_merge(root, lb, pb, raw) {
+                return Ok(());
+            }
+        } else if self.ext_extend_leaf(ino, r, lb, pb, raw)? {
             return Ok(());
         }
         let need = self.ext_need(r, lb as u64, 1)?.0;
