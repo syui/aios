@@ -464,7 +464,8 @@ fn copy_inode_range(src: &InodeRef, pos: i64, dst: &InodeRef, opos: i64, len: us
             Err(_) => break,
         };
         done += w;
-        if w < n {
+        proc::give_way();
+        if w < n || proc::current().killed {
             break;
         }
     }

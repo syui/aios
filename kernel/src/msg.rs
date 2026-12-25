@@ -91,6 +91,8 @@ static TABLES: Bkl<BTreeMap<u64, Table>> = Bkl::new(BTreeMap::new());
 /// 待つチャンネルの番号 (消した列のものは使いまわさない)
 static NEXT_CHAN: Bkl<usize> = Bkl::new(1);
 
+/// いまのプロセスの IPC の namespace の表。眠ったあと (ユーザーのメモリを写したあとも) は取りなおす: そのあいだに、ほかの
+/// namespace ができたり消えたりすると動く
 fn table() -> &'static mut Table {
     let all = TABLES.get();
     all.retain(|_, t| t.ns.as_ref().is_none_or(|w| w.strong_count() > 0));
@@ -213,7 +215,7 @@ fn msgsnd(id: i64, msgp: usize, size: i64, flags: u64) -> Result<i64, i64> {
         return Err(-EACCES);
     }
     loop {
-        let q = t.queues.get_mut(&idx).unwrap();
+        let q = table().queues.get_mut(&idx).unwrap();
         if size + q.cbytes <= q.qbytes && 1 + q.msgs.len() <= q.qbytes {
             q.msgs.push_back(Msg { mtype, data });
             q.cbytes += size;
@@ -273,7 +275,7 @@ fn msgrcv(id: i64, msgp: usize, size: i64, mtype: i64, flags: u64) -> Result<i64
         return Err(-EACCES);
     }
     loop {
-        let q = t.queues.get_mut(&idx).unwrap();
+        let q = table().queues.get_mut(&idx).unwrap();
         if let Some(i) = pick(q, mtype, flags) {
             if q.msgs[i].data.len() > size as usize && flags & MSG_NOERROR == 0 {
                 return Err(-E2BIG);
@@ -347,16 +349,18 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
             for (i, v) in [pool, map, MSGMAX as i32, MSGMNB as i32, MSGMNI as i32, 16, tql, 0xffff].iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
+            let last = max_idx(t);
             proc::put_user(buf, &b)?;
-            Ok(max_idx(t))
+            Ok(last)
         }
         MSG_STAT | MSG_STAT_ANY => {
             let q = t.queues.get(&(id as usize)).ok_or_else(crate::why::inval)?;
             if cmd == MSG_STAT && !perms(q, 0o444) {
                 return Err(-EACCES);
             }
+            let at = q.id(id as usize) as i64;
             proc::put_user(buf, &stat_bytes(q))?;
-            Ok(q.id(id as usize) as i64)
+            Ok(at)
         }
         IPC_STAT => {
             let idx = find(t, id)?;
@@ -370,6 +374,7 @@ fn msgctl(id: i64, cmd: i64, buf: usize) -> Result<i64, i64> {
         IPC_SET => {
             let mut b = [0u8; 120];
             proc::current().pt().copy_in(&mut b, buf).ok_or(-EFAULT)?;
+            let t = table();
             let idx = find(t, id)?;
             let q = t.queues.get_mut(&idx).unwrap();
             if !owner(q) {

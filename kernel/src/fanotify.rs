@@ -25,7 +25,7 @@
 // だけ) は、読む・書く・切りつめる・写す (mmap) の前に、ファイルのどこか (ページにそろえた offset と count) を
 // struct fanotify_event_info_range で知らせて答えを待つ (vfs::notify::pre から)。知らせるのは、開いたときにその
 // ファイルを見る印があった口 (OpenFile::hsm: Linux の FMODE_FSNOTIFY_HSM) のものと、パスで切りつめるもの
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, Kind};
 use crate::proc;
 use crate::vfs::{self, InodeRef};
@@ -33,7 +33,7 @@ use alloc::collections::VecDeque;
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 
 const EAGAIN: i64 = 11;

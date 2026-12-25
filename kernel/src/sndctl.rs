@@ -365,6 +365,7 @@ impl SndCtlFile {
         if numid == 0 || len < 8 {
             return Err(-EINVAL);
         }
+        // ユーザーのメモリを写したあとは引きなおす (そのあいだに ELEM_REMOVE される)
         let find = || sound::card(self.card).ok_or(-ENODEV)?.ctl.list.iter_mut().find(|e| e.numid == numid).ok_or(-ENOENT);
         let e = find()?;
         if !write {
@@ -417,7 +418,9 @@ impl SndCtlFile {
         if (req >> 8) & 0xff != b'U' as u64 {
             return Err(-ENOTTY);
         }
-        let c = sound::card(self.card).ok_or(-ENODEV)?;
+        // inb のあとで引く (写すあいだに変わることがある)
+        let card = || sound::card(self.card).ok_or(-ENODEV);
+        let c = card()?;
         match req & 0xff {
             // PVERSION: 2.0.9
             0x00 => out(&0x20009u32.to_le_bytes()),
@@ -436,18 +439,19 @@ impl SndCtlFile {
                 let mut b = inb(80)?;
                 let (offset, space) = (u32_at(&b, 0) as usize, u32_at(&b, 4) as usize);
                 let pids = usize::from_le_bytes(b[16..24].try_into().unwrap());
-                let mut used = 0;
-                for e in c.ctl.list.iter().skip(offset).take(space) {
-                    pt().copy_out(pids + used * ID, &e.id()).ok_or(-EFAULT)?;
-                    used += 1;
-                }
-                put32(&mut b, 8, used as u32);
+                let c = card()?;
+                let ids: Vec<u8> = c.ctl.list.iter().skip(offset).take(space).flat_map(|e| e.id()).collect();
+                put32(&mut b, 8, (ids.len() / ID) as u32);
                 put32(&mut b, 12, c.ctl.list.len() as u32);
+                if !ids.is_empty() {
+                    pt().copy_out(pids, &ids).ok_or(-EFAULT)?;
+                }
                 out(&b)
             }
             // ELEM_INFO
             0x11 => {
                 let mut b = inb(INFO)?;
+                let c = card()?;
                 let e = &c.ctl.list[c.ctl.find(&b).ok_or(-ENOENT)?];
                 b[..ID].copy_from_slice(&e.id());
                 let count = if let Src::Bytes { .. } = e.src { e.read().len() as u32 } else { e.count };
@@ -461,6 +465,7 @@ impl SndCtlFile {
             // ELEM_READ
             0x12 => {
                 let mut b = inb(VALUE)?;
+                let c = card()?;
                 let e = &c.ctl.list[c.ctl.find(&b).ok_or(-ENOENT)?];
                 if e.access & ACC_READ == 0 {
                     return Err(-EPERM);
@@ -474,6 +479,7 @@ impl SndCtlFile {
             // ELEM_WRITE
             0x13 => {
                 let mut b = inb(VALUE)?;
+                let c = card()?;
                 let i = c.ctl.find(&b).ok_or(-ENOENT)?;
                 let e = &mut c.ctl.list[i];
                 if e.access & ACC_WRITE == 0 || self.locked(e) {
@@ -512,6 +518,7 @@ impl SndCtlFile {
             // ELEM_LOCK、ELEM_UNLOCK
             n @ (0x14 | 0x15) => {
                 let b = inb(ID)?;
+                let c = card()?;
                 let i = c.ctl.find(&b).ok_or(-ENOENT)?;
                 let e = &mut c.ctl.list[i];
                 match (n == 0x14, e.owner) {

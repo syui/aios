@@ -15,10 +15,9 @@
 // 新しい UTS の中ではホスト名を変えられる (外には見えないので、root でなくても)
 // /proc/PID/ns/uts は「uts:[番号]」へのリンク (同じものか見分けるため)。開くと nsfs の口 (NsInode: その namespace を
 // 持っておく) になり、setns でそこへ入れる (下の「setns と nsfs」)
-use crate::cell::{Bkl, Once};
+use crate::cell::{Bkl, Once, RefCell};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 pub const CLONE_NEWUTS: u64 = 0x0400_0000;
 pub const CLONE_NEWNET: u64 = 0x4000_0000;
@@ -155,9 +154,11 @@ pub struct Pid {
     pub id: u64,
     pub owner: u64,
     next: core::cell::Cell<u32>,
+    /// 1 番が終わった: もうだれも生まれない (Linux の PIDNS_ADDING を外したもの)
+    dead: core::cell::Cell<bool>,
     /// 終わって回収されたが、そのグループかセッションにまだ人がいるもの (本当の番号, 中の番号)。Linux の struct pid は、
     /// PGID や SID として使われているあいだ残るので (a | b の a が先に終わっても、fg や kill(-a) がその番号でできる)
-    gone: core::cell::RefCell<alloc::vec::Vec<(u32, u32)>>,
+    gone: crate::cell::RefCell<alloc::vec::Vec<(u32, u32)>>,
 }
 
 impl Pid {
@@ -175,10 +176,14 @@ impl Pid {
         self.next.set(self.next.get().max(v));
     }
 
-    pub fn alloc(&self) -> u32 {
+    /// これから生まれるものの番号。1 番が終わっていれば None
+    pub fn alloc(&self) -> Option<u32> {
+        if self.dead.get() {
+            return None;
+        }
         let n = self.next.get() + 1;
         self.next.set(n);
-        n
+        Some(n)
     }
 }
 
@@ -304,7 +309,7 @@ pub fn renew(c: &mut crate::cred::Cred, flags: u64) -> Result<(), i64> {
         if c.ns.pid.is_some() || crate::proc::current().pid_ns.is_some() {
             return Err(crate::why::inval());
         }
-        c.ns.pid = Some(Rc::new(Pid { id: next_id(), owner, next: core::cell::Cell::new(0), gone: Default::default() }));
+        c.ns.pid = Some(Rc::new(Pid { id: next_id(), owner, next: core::cell::Cell::new(0), dead: core::cell::Cell::new(false), gone: Default::default() }));
     }
     // 根は、いま (作るとき) いる cgroup (clone なら親のもの: Linux の copy_cgroup_ns は current の css_set)
     if flags & CLONE_NEWCGROUP != 0 {
@@ -555,12 +560,36 @@ pub fn arg_pid(pid: i64) -> Result<i64, i64> {
     }
 }
 
+/// 中の 1 番がゾンビになる前に、中のほかのプロセスがみな終わるのを待つ (Linux の zap_pid_ns_processes): 1 番を wait できたら、中の
+/// ものはもうだれもいない (開いていたファイルもマウントも)。aios がえらんだちがい: 外の親 (setns で入れた人) がまだ回収して
+/// いないゾンビは待たない (Linux は待つので、その親が wait しないと、1 番も終われない)
+pub fn wait_gone(p: &crate::proc::Proc) {
+    let Some(v) = p.pid_ns.clone() else { return };
+    if p.vpid != 1 || p.pid != p.tgid {
+        return;
+    }
+    let tgid = p.tgid;
+    while crate::proc::find_where(|q| q.tgid != tgid && same(&q.pid_ns, &v)).is_some() {
+        crate::proc::sleep_nointr(Rc::as_ptr(&v) as usize);
+    }
+}
+
+/// 1 つ終わった (ゾンビになった): 待っている 1 番を起こす
+pub fn one_gone(p: &crate::proc::Proc) {
+    if let Some(v) = &p.pid_ns
+        && v.dead.get()
+    {
+        crate::proc::wakeup(Rc::as_ptr(v) as usize);
+    }
+}
+
 /// 中の 1 番が終わる: 中のほかのプロセスを終わらせる
 pub fn init_exited(p: &crate::proc::Proc) {
     let Some(v) = p.pid_ns.clone() else { return };
     if p.vpid != 1 || p.pid != p.tgid {
         return;
     }
+    v.dead.set(true);
     for tgid in crate::proc::all_leaders() {
         if tgid != p.tgid && crate::proc::find_leader(tgid).is_some_and(|q| same(&q.pid_ns, &v)) {
             crate::proc::kill_group(tgid, 9);
@@ -730,18 +759,21 @@ pub fn inode_mapped(c: &crate::cred::Cred, uid: u32, gid: u32) -> bool {
     }
 }
 
-/// システムコールの引数の uid (中の番号) を外の番号に。-1 (変えない) はそのまま、地図になければ EINVAL
+/// システムコールの引数の uid (中の番号) を外の番号に。地図になければ EINVAL。-1 はどこでも EINVAL (Linux の uid_valid: 「変えない」
+/// の -1 は、呼ぶほうが先に分ける)。前は -1 をそのまま通していて、中の root が setuid(-1) でだれでもない番号になれた
 pub fn take_uid(u: u32) -> Result<u32, i64> {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if u != u32::MAX => outside(&n.maps.uid, u).ok_or_else(|| crate::why::inval()),
-        _ => Ok(u),
+        _ if u == u32::MAX => Err(crate::why::inval()),
+        Some(n) => outside(&n.maps.uid, u).ok_or_else(|| crate::why::inval()),
+        None => Ok(u),
     }
 }
 
 pub fn take_gid(g: u32) -> Result<u32, i64> {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if g != u32::MAX => outside(&n.maps.gid, g).ok_or_else(|| crate::why::inval()),
-        _ => Ok(g),
+        _ if g == u32::MAX => Err(crate::why::inval()),
+        Some(n) => outside(&n.maps.gid, g).ok_or_else(|| crate::why::inval()),
+        None => Ok(g),
     }
 }
 

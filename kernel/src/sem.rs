@@ -104,6 +104,8 @@ pub fn undo_id(tgid: u32) -> usize {
     if UNDO.get().keys().any(|k| k.1 == tgid) { tgid as usize + 1 } else { 0 }
 }
 
+/// いまのプロセスの IPC の namespace の表。眠ったあと (ユーザーのメモリを写したあとも) は取りなおす: そのあいだに、ほかの
+/// namespace ができたり消えたりすると動く
 fn table() -> &'static mut Table {
     let all = TABLES.get();
     all.retain(|_, t| t.ns.as_ref().is_none_or(|w| w.strong_count() > 0));
@@ -261,16 +263,18 @@ fn semctl(id: i64, num: i64, cmd: i64, arg: u64) -> Result<i64, i64> {
             for (i, v) in [SEMMNS as i32, SEMMNI as i32, SEMMNS as i32, SEMMNS as i32, SEMMSL as i32, SEMOPM as i32, SEMOPM as i32, usz, SEMVMX, aem].iter().enumerate() {
                 b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
+            let last = max_idx(t);
             proc::put_user(buf, &b)?;
-            Ok(max_idx(t))
+            Ok(last)
         }
         SEM_STAT | SEM_STAT_ANY => {
             let s = t.sets.get(&(id as usize)).ok_or_else(crate::why::inval)?;
             if cmd == SEM_STAT && !perms(s, 0o444) {
                 return Err(-EACCES);
             }
+            let at = s.id(id as usize) as i64;
             proc::put_user(buf, &stat_bytes(s))?;
-            Ok(s.id(id as usize) as i64)
+            Ok(at)
         }
         IPC_STAT => {
             let idx = find(t, id)?;
@@ -314,8 +318,11 @@ fn semctl(id: i64, num: i64, cmd: i64, arg: u64) -> Result<i64, i64> {
                     return Ok(0);
                 }
                 SETALL => {
+                    let ch = s.chan;
                     let mut b = alloc::vec![0u8; n * 2];
                     proc::current().pt().copy_in(&mut b, buf).ok_or(-EFAULT)?;
+                    // 写すあいだに消されていないか
+                    let s = table().sets.get_mut(&idx).filter(|s| s.chan == ch).ok_or(-EIDRM)?;
                     let vals: Vec<i32> = b.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as i32).collect();
                     if vals.iter().any(|&v| v > SEMVMX) {
                         return Err(-ERANGE);
@@ -344,6 +351,7 @@ fn semctl(id: i64, num: i64, cmd: i64, arg: u64) -> Result<i64, i64> {
         IPC_SET => {
             let mut b = [0u8; 88];
             proc::current().pt().copy_in(&mut b, buf).ok_or(-EFAULT)?;
+            let t = table();
             let idx = find(t, id)?;
             let s = t.sets.get_mut(&idx).unwrap();
             if !owner(s) {
@@ -434,7 +442,7 @@ fn semtimedop(id: i64, sops: usize, nsops: i64, timeout: usize) -> Result<i64, i
         if sec < 0 || !(0..1_000_000_000).contains(&ns) {
             return Err(crate::why::inval());
         }
-        Some(proc::timeout_ticks(sec as u64 * 1_000_000_000 + ns as u64).max(crate::timer::ticks() + 1))
+        Some(proc::timeout_ticks((sec as u64).saturating_mul(1_000_000_000).saturating_add(ns as u64)).max(crate::timer::ticks() + 1))
     } else {
         None
     };

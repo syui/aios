@@ -84,6 +84,17 @@ Linux の softdog と同じ。10:130 で 0600)。開くと数えはじめ、決�
 受ける側は `nc -u -l 6666`。ファイアウォールが閉じている機械なら、AF_PACKET のソケットで読む。出てくる番地は、同じときに建てた
 カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 2 つ (`/proc/ai/ctl` に `panic` と `lockup`)。
 
+## でたらめと、借りたままの写し (test/fuzz.py、AIOS_YIELD=1)
+
+test/fuzz.py は、でたらめなシステムコールを VM の中で走らせ、カーネルが倒れないか、返らないものがないかを見る (種を決めれば
+同じ順)。`AIOS_YIELD=1` でビルドしたカーネルは、ユーザーのメモリを写す前に、2 回に 1 度ゆずり、ときどき 1 ms 眠る。
+RefCell を借りたまま写したり眠ったりしていれば (そのあいだに来たほかの人の borrow_mut で機械ごと止まる)、
+`borrowed: copied user memory while … is held: [借りた人の番地]` と言う (kernel/src/borrows.rs)。test/fuzz.py と test/x86-vm.py は、
+この行があればしくじったことにする。C のテストもこのカーネルで通す:
+
+    AIOS_YIELD=1 AIOS_INITRD=none sh bin/kernel-x86.sh
+    AIOS_KERNEL=…/release/aios python3 test/x86-vm.py run ctests
+
 ## メモリこわれを調べる道具 (heap / page poison、とりおき)
 
 カーネルのヒープや物理ページが、返したあとに書かれていないかを見る。ふだんは切ってあり、/proc/ai/ctl に書くと入る

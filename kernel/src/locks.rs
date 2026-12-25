@@ -514,7 +514,7 @@ pub static LEASE_BREAK_TIME: core::sync::atomic::AtomicUsize = core::sync::atomi
 pub static LEASES_ENABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 
 struct Lease {
-    file: alloc::rc::Weak<core::cell::RefCell<OpenFile>>,
+    file: alloc::rc::Weak<crate::cell::RefCell<OpenFile>>,
     ptr: usize,
     typ: i16,
     /// F_SETDELEG で置いたもの (Linux の FL_DELEG)

@@ -132,16 +132,38 @@ fn check(p: &[Insn]) -> Result<(), i64> {
     Ok(())
 }
 
-/// SO_ATTACH_FILTER の sock_fprog (len u16、間 6 バイト、filter のアドレス) から読む (__get_filter: 0 か 4096 より
-/// 多ければ EINVAL、読めなければ EFAULT、確かめて EINVAL)
-pub fn load(fprog: &[u8]) -> Result<Arc<Prog>, i64> {
+/// struct sock_fprog (len u16、間 6 バイト、filter のアドレス) の大きさ
+pub const FPROG: usize = 16;
+
+/// sock_fprog の言う (命令のバイト数, アドレス)。0 か 4096 より多ければ None
+fn place(fprog: &[u8]) -> Option<(usize, usize)> {
     let len = u16::from_le_bytes([fprog[0], fprog[1]]) as usize;
     let ptr = u64::from_le_bytes(fprog[8..16].try_into().unwrap()) as usize;
-    if ptr == 0 || len == 0 || len > MAX_INSNS {
-        return Err(crate::why::inval());
+    (ptr != 0 && (1..=MAX_INSNS).contains(&len)).then_some((len * 8, ptr))
+}
+
+/// setsockopt の写した中身 b (言われた長さは len) がフィルターのもの (SO_ATTACH_FILTER、SO_ATTACH_REUSEPORT_CBPF) なら、うしろに
+/// 命令も写しておく (load が読む)。ユーザーのメモリを写すと眠ることがあるので、ソケットを借りる前に。大きさのちがうものは
+/// FPROG より短くする (つけるところが EINVAL に)
+pub fn fetch(level: u64, opt: u64, b: &mut Vec<u8>, len: usize) {
+    if level != 1 || !matches!(opt, 26 | 51) {
+        return;
     }
-    let mut raw = alloc::vec![0u8; len * 8];
-    crate::proc::current().pt().copy_in(&mut raw, ptr).ok_or(-EFAULT)?;
+    if len != FPROG {
+        b.truncate(FPROG - 1);
+    } else if let Some((n, ptr)) = place(b) {
+        b.resize(FPROG + n, 0);
+        if crate::proc::current().pt().copy_in(&mut b[FPROG..], ptr).is_none() {
+            b.truncate(FPROG);
+        }
+    }
+}
+
+/// SO_ATTACH_FILTER の sock_fprog (とうしろの命令: fetch) から読む (__get_filter: 0 か 4096 より多ければ EINVAL、
+/// 読めなければ EFAULT、確かめて EINVAL)
+pub fn load(fprog: &[u8]) -> Result<Arc<Prog>, i64> {
+    let (n, _) = place(fprog).ok_or_else(crate::why::inval)?;
+    let raw = fprog.get(FPROG..FPROG + n).ok_or(-EFAULT)?;
     let insns: Vec<Insn> = raw
         .chunks(8)
         .map(|c| Insn {

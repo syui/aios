@@ -1985,12 +1985,6 @@ fn mem_oom_wait(over: u16) -> bool {
     ok
 }
 
-/// 回収をくりかえすあいまに、大きなロックをゆずる (Linux の shrink_lruvec の cond_resched): 上限に当たった入れもの 1 つのために、
-/// ほかの CPU を待たせつづけない。起こされたものがいれば順番も
-fn mem_breathe() {
-    crate::sysfile::breathe();
-}
-
 /// 上限を見ずに charge した (ファイルのページ) あと、入れもの c が memory.max をこえていれば、memory.events の max を
 /// 数えて回収する (Linux の try_charge_memcg の回収を、ユーザーへ戻る前に)。まだディスクにないページしかなければ、
 /// 書き出してから。それでもこえていれば oom を数えて OOM で殺す
@@ -2009,7 +2003,7 @@ fn mem_over_max(c: u16) {
             return;
         }
         let got = mem_reclaim(c, over(), false);
-        mem_breathe();
+        proc::give_way();
         if got > 0 {
             continue;
         }
@@ -2080,7 +2074,7 @@ pub fn mem_high() {
         if got == 0 && mem_dirty() {
             crate::vfs::kick_flusher_clean();
         }
-        mem_breathe();
+        proc::give_way();
         let ms = high_delay(s, n);
         if ms <= 10 {
             return;
@@ -2201,7 +2195,7 @@ fn mem_high_write(id: u64, text: &str) -> Result<(), i64> {
             break;
         }
         let got = mem_reclaim(s, u - v, false);
-        mem_breathe();
+        proc::give_way();
         if got == 0 {
             if retries == 0 {
                 break;
@@ -2245,7 +2239,7 @@ fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
         }
         let batch = (want - got) / 4;
         let r = if s == 0 { crate::vm::shrink_cache(batch.max(32) as usize) as u64 } else { mem_reclaim_as(s, batch, true, anon) };
-        mem_breathe();
+        proc::give_way();
         if r == 0 {
             if retries == 0 {
                 return Err(-EAGAIN);
@@ -3343,7 +3337,7 @@ struct MemEvent {
     /// 入れもの (0 は根)
     slot: u16,
     ev: MemEv,
-    efd: Weak<core::cell::RefCell<crate::epoll::EventFd>>,
+    efd: Weak<crate::cell::RefCell<crate::epoll::EventFd>>,
 }
 
 static MEM_EVENTS: Bkl<Vec<MemEvent>> = Bkl::new(Vec::new());

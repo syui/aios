@@ -10,7 +10,7 @@ use crate::file::{self, FileRef, Kind};
 use crate::proc;
 use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
-use core::cell::RefCell;
+use crate::cell::RefCell;
 
 const EFAULT: i64 = 14;
 const EEXIST: i64 = 17;

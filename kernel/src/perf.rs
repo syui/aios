@@ -32,17 +32,18 @@
 // 間は Linux の armpmu_event_set_period (-left を書く)、あふれは PMU の割り込みで (EL0 で鳴ったらすぐ、EL1 なら
 // 次に EL0 へ戻るところか止まったところで)。
 // まだないもの: CPU ごとの (pid -1) PMU のもの、カウンタが足りないときの回し (multiplex)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, Kind};
 use crate::hwdebug;
 use crate::proc::{self, Proc};
 use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
 type R = Result<i64, i64>;
+const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const ESRCH: i64 = 3;
 const E2BIG: i64 = 7;
@@ -822,6 +823,7 @@ impl PerfFile {
             }
             return Ok(crate::vm::Backing::Pages { pages: rb.pages.clone(), off: 0, ro: false, dev: 0, hold: Some(fr.clone()) });
         }
+        let locked = Locked::take(n as u64)?;
         let mut pages = Vec::with_capacity(n);
         for _ in 0..n {
             match crate::kalloc::alloc() {
@@ -847,6 +849,7 @@ impl PerfFile {
             watermark: wm,
             poll: Cell::new(0),
             generation: Cell::new(0),
+            _locked: locked,
         });
         // 頭のページ (perf_event_init_userpage): cap_bit0_is_deprecated、size (__reserved の位置)、data_offset と data_size。
         // arm64 の時刻 (Linux の arch_perf_update_userpage: sched_clock は CPU のタイマ): cap_user_time、time_zero、
@@ -1366,6 +1369,45 @@ pub struct Rb {
     watermark: u64,
     poll: Cell<u32>,
     generation: Cell<u64>,
+    _locked: Locked,
+}
+
+/// 輪のページの数 (Linux の user->locked_vm と mm->pinned_vm): ユーザー (false、uid) ごとと、こえた分をプロセス (true、
+/// tgid) ごとに
+static LOCKED: Bkl<BTreeMap<(bool, u32), u64>> = Bkl::new(BTreeMap::new());
+
+/// 輪が消えれば返す
+struct Locked([((bool, u32), u64); 2]);
+
+impl Locked {
+    /// n ページを取れるか (Linux の perf_mmap_calc_limits): 1 人で CPU ごとに perf_event_mlock_kb まで、こえた分はプロセスの
+    /// RLIMIT_MEMLOCK まで。それもこえれば、paranoid が -1 か CAP_IPC_LOCK でなければ EPERM
+    fn take(n: u64) -> Result<Locked, i64> {
+        let p = proc::current();
+        let (u, m) = ((false, p.cred.uid), (true, p.tgid));
+        let have = |k| LOCKED.get().get(&k).copied().unwrap_or(0);
+        let limit = MLOCK_KB.load(Relaxed).max(0) as u64 / (PG as u64 / 1024) * crate::smp::online() as u64;
+        let of_user = n.min(limit.saturating_sub(have(u)));
+        let extra = n - of_user;
+        let most = proc::rlimit(p, 8)[0] / PG as u64;
+        if have(m) + extra > most && PARANOID.load(Relaxed) > -1 && !p.cred.capable(crate::cred::CAP_IPC_LOCK) {
+            return Err(-EPERM);
+        }
+        let l = [(u, of_user), (m, extra)];
+        for (k, n) in l.into_iter().filter(|x| x.1 != 0) {
+            *LOCKED.get().entry(k).or_insert(0) += n;
+        }
+        Ok(Locked(l))
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        for (k, n) in self.0.into_iter().filter(|x| x.1 != 0) {
+            let left = LOCKED.get().get(&k).copied().unwrap_or(0).saturating_sub(n);
+            if left == 0 { LOCKED.get().remove(&k) } else { LOCKED.get().insert(k, left) };
+        }
+    }
 }
 
 /// 写しが持っているかもしれないページ: だれも持たなくなってから返す (drm.rs の Bo と同じ)

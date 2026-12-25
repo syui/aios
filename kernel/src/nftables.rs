@@ -746,15 +746,20 @@ fn validate(st: &State) -> Result<(), i64> {
 fn table_validate(t: &Table) -> Result<(), i64> {
     for c in &t.chains {
         if let Some(b) = &c.base {
-            chain_validate(t, c, b.hooknum, 0)?;
+            chain_validate(t, c, b.hooknum, 0, &mut BTreeMap::new())?;
         }
     }
     Ok(())
 }
 
-fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize) -> Result<(), i64> {
+/// seen は、この基の鎖からもう見た鎖の、いちばん深かった段: それより浅ければ、もうたしかめてある (Linux の nft_chain_vstate。
+/// 枝わかれのたびにたどりなおすと、鎖の数だけ倍々にふえて、カーネルが止まる)
+fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize, seen: &mut BTreeMap<*const Chain, usize>) -> Result<(), i64> {
     if level == NFT_JUMP_STACK_SIZE {
         return Err(EMLINK);
+    }
+    if seen.get(&(c as *const Chain)).is_some_and(|&l| l >= level) {
+        return Ok(());
     }
     let hooks = |mask: u32| if mask & (1 << hook) != 0 { Ok(()) } else { Err(EOPNOTSUPP) };
     for r in &c.rules {
@@ -770,7 +775,7 @@ fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize) -> Result<(), i
                 Op::Meta(_, 33 | 34) => hooks(0b110)?,
                 Op::Verdict(NFT_JUMP | NFT_GOTO, Some(n)) => {
                     if let Some(x) = t.chains.iter().find(|x| &x.name == n) {
-                        chain_validate(t, x, hook, level + 1)?;
+                        chain_validate(t, x, hook, level + 1, seen)?;
                     }
                 }
                 Op::Lookup { dreg: Some(0), .. } => {
@@ -779,7 +784,7 @@ fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize) -> Result<(), i
                             if let Some(Data::Verdict(NFT_JUMP | NFT_GOTO, Some(n))) = &el.data
                                 && let Some(x) = t.chains.iter().find(|x| &x.name == n)
                             {
-                                chain_validate(t, x, hook, level + 1)?;
+                                chain_validate(t, x, hook, level + 1, seen)?;
                             }
                         }
                     }
@@ -788,6 +793,7 @@ fn chain_validate(t: &Table, c: &Chain, hook: u32, level: usize) -> Result<(), i
             }
         }
     }
+    seen.insert(c, level);
     Ok(())
 }
 
@@ -1416,9 +1422,33 @@ fn value(tb: &Table, a: Option<A>) -> Result<Vec<u8>, i64> {
     }
 }
 
+/// 式ごとの属性の決まり (Linux の nft_*_policy の数のところ。短ければ ERANGE)
+fn expr_policy(name: &str) -> &'static [(u16, P)] {
+    use P::{U32, U64};
+    match name {
+        "immediate" => &[(1, U32)],
+        "cmp" | "range" | "rt" => &[(1, U32), (2, U32)],
+        "payload" => &[(1, U32), (2, U32), (3, U32), (4, U32), (5, U32), (6, U32), (7, U32), (8, U32)],
+        "meta" => &[(1, U32), (2, U32), (3, U32)],
+        "bitwise" => &[(1, U32), (2, U32), (3, U32), (6, U32), (8, U32)],
+        "byteorder" => &[(1, U32), (2, U32), (3, U32), (4, U32), (5, U32)],
+        "lookup" => &[(2, U32), (3, U32), (4, U32), (5, U32)],
+        "counter" => &[(1, U64), (2, U64)],
+        "log" => &[(3, U32), (5, U32), (6, U32)],
+        "limit" => &[(1, U64), (2, U64), (3, U32), (4, U32), (5, U32)],
+        "reject" => &[(1, U32)],
+        "quota" => &[(1, U64), (2, U32), (4, U64)],
+        "last" => &[(1, U32), (2, U64)],
+        "ct" => &[(1, U32), (2, U32), (4, U32)],
+        "exthdr" => &[(1, U32), (3, U32), (4, U32), (5, U32), (6, U32), (7, U32)],
+        _ => &[],
+    }
+}
+
 /// 式を 1 つ作る (式ごとの init と、Linux の dump と同じ形の中身)
 fn expr_new(tb: &mut Table, family: u8, name: &'static str, data: Option<A>) -> Result<Expr, i64> {
     let ea = data.map(|d| d.nested(16)).unwrap_or_else(|| vec![None; 17]);
+    check(&ea, expr_policy(name)).map_err(|_| ERANGE)?;
     let at = |i: u16| ea[i as usize];
     let need = |i: u16| at(i).ok_or(EINVAL);
     let u32of = |i: u16| need(i).map(|a| a.be32());

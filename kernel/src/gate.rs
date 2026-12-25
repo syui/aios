@@ -11,12 +11,11 @@
 //   NET をまたいだつながりは、相手には 127.0.0.1 でなく、その NET の番地 (Me。なければ PEER) か外の番地 (HOST) からに見える:
 //   127.0.0.1 からならパスワードを聞かないもの (redis、PostgreSQL の trust) が、まちがえないように
 //   インターネットへ出すときも、この機械と、つながっている LAN と、内向きの番地 (RFC 6890) へは出さない (言った番地だけ)
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::inet::Inet;
 use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 pub const SOL_AIOS: i32 = 0xa105;
 pub const GATE_PORT: i32 = 1;

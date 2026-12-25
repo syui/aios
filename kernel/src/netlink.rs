@@ -15,14 +15,13 @@
 //   1 つずつデータグラムにして受ける行列へ (dump は中身と NLMSG_DONE の 2 つ)。受けるのはデータグラムごと (短い入れ物
 //   なら切って MSG_TRUNC)
 // - 口は lo (1) と eth0 (2): ioctl (netif.rs) と /sys/class/net (sysfs.rs) と同じ番号とフラグ
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, FileRef, Kind};
 use crate::proc;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 const EPERM: i64 = 1;
@@ -559,7 +558,7 @@ pub fn setsockopt(n: &NetlinkRef, level: u64, opt: u64, val: &[u8]) -> R {
             // SO_DETACH_FILTER (止めてあれば EPERM、なければ ENOENT)、SO_LOCK_FILTER (止めたら外せない)
             let locked = n.borrow().filter_locked;
             match opt {
-                SO_ATTACH_FILTER if val.len() != 16 => return Err(crate::why::inval()),
+                SO_ATTACH_FILTER if val.len() < crate::sockfilter::FPROG => return Err(crate::why::inval()),
                 SO_ATTACH_FILTER | SO_DETACH_FILTER if locked => return Err(-EPERM),
                 SO_LOCK_FILTER if locked && v == 0 => return Err(-EPERM),
                 SO_ATTACH_FILTER => {

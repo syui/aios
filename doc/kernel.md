@@ -411,7 +411,7 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   Lists。Linux の lruvec) を古いものから見る: 機械ぜんぶのキャッシュはめぐらない)、足りなければ入れものの中の
   プロセスの表から、しばらく触れていないファイルのページの写しを外して捨てる。まだディスクにないページは書き出してから。
   スワップがあって memory.swap.max に空きがあれば、入れものの中のプロセスの無名のページもスワップへ出す。くりかえすあいまに、
-  大きなロックをゆずる (mem_breathe。Linux の cond_resched): 上限に当たりつづける入れものが、ほかを止めない (test/memcgpeer.c)
+  大きなロックをゆずる (proc::give_way。Linux の cond_resched): 上限に当たりつづける入れものが、ほかを止めない (test/memcgpeer.c)
 - スワップ (Linux の __mem_cgroup_try_charge_swap): 無名のページをスワップへ出すとき、そのページの持ち主の入れもの (と祖先) の
   memory.swap.current に 1 スロットを足す。memory.swap.max をこえるなら出さずに、swap.events の max と fail を数える (空きが
   ないまま回収しようとしたときも)。スロットが空く (読みもどして写しがなくなる、プロセスが終わる) と外す。memory.stat の

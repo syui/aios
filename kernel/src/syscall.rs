@@ -788,7 +788,8 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
             && a[5] % 4096 == 0
             && a[1] != 0
             && a[1] <= crate::vm::MAXVA as u64
-            && (a[4] as i32) >= 0 =>
+            && (a[4] as i32) >= 0
+            && file_fits(a[5] as usize, pg_up(a[1] as usize)) =>
         {
             if p.mem_limited || p.mm.as_ref().is_some_and(|m| m.get().def_lock != 0) {
                 return false;
@@ -1888,6 +1889,15 @@ fn write_sealed(ino: &crate::vfs::InodeRef) -> bool {
     ino.seals().is_some_and(|s| s & (crate::tmpfs::F_SEAL_WRITE | crate::tmpfs::F_SEAL_FUTURE_WRITE) != 0)
 }
 
+const EOVERFLOW: i64 = 75;
+
+/// ファイルの off から len が、ファイルにありうる位置に入るか (Linux の do_mmap の pgoff + len と file_mmap_ok: 入らなければ
+/// EOVERFLOW)。領域の off に長さを足すところ (vm.rs) は、あふれないものとして数える
+// [lockless]
+fn file_fits(off: usize, len: usize) -> bool {
+    off.checked_add(len).is_some_and(|e| e <= i64::MAX as usize)
+}
+
 /// mmap。無名のメモリとファイルの写し。ページは触れたときに作る (ファイルならそのときに読む)。
 /// MAP_SHARED のファイルは写している人どうしでページを共有し、書いたものは msync などで書き戻す (vm.rs)
 fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize) -> R {
@@ -1916,6 +1926,12 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
         }
         if len == 0 || !matches!(kind, 1..=3) {
             return Err(crate::why::inval());
+        }
+        if len > crate::vm::MAXVA {
+            return Err(-ENOMEM);
+        }
+        if !file_fits(off, pg_up(len)) {
+            return Err(-EOVERFLOW);
         }
         let mode = f.flags & crate::file::O_ACCMODE;
         // 共有で書くなら書けること。それから読めること (O_WRONLY と O_ACCMODE (3) は読めない)
@@ -1977,6 +1993,9 @@ fn sys_mmap(addr: usize, len: usize, prot: u64, flags: u64, fd: i64, off: usize)
     } else {
         if len == 0 || !matches!(kind, 1 | 2 | MAP_DROPPABLE) {
             return Err(crate::why::inval());
+        }
+        if len > crate::vm::MAXVA {
+            return Err(-ENOMEM);
         }
         Backing::Anon
     };
@@ -2157,6 +2176,7 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
     if pgoff.checked_add(size >> 12).is_none() {
         return Err(crate::why::inval());
     }
+    let off = pgoff.checked_mul(4096).filter(|&o| file_fits(o, size));
     let p = proc::current();
     let m = p.mm();
     // 領域の印 (Linux の vm_flags: これがみな同じ領域だけをまたげる)
@@ -2184,7 +2204,8 @@ fn sys_remap_file_pages(start: usize, size: usize, prot: u64, pgoff: usize, flag
     if m.pt.sealed_in(start, end) {
         return Err(-EPERM);
     }
-    let back = Backing::File { ino: ino.clone(), off: pgoff * 4096, fend: usize::MAX, ver: crate::vm::file_ver(&ino) };
+    let off = off.ok_or(-EOVERFLOW)?;
+    let back = Backing::File { ino: ino.clone(), off, fend: usize::MAX, ver: crate::vm::file_ver(&ino) };
     m.pt.map(start, end, vprot, true, back).ok_or(-ENOMEM)?;
     if nowrite {
         m.pt.set_nowrite(start);
@@ -2213,10 +2234,11 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
     const MREMAP_FIXED: u64 = 2;
     const MREMAP_DONTUNMAP: u64 = 4;
     let (fixed, keep) = (flags & MREMAP_FIXED != 0, flags & MREMAP_DONTUNMAP != 0);
-    let (old_size, new_size) = (pg_up(old_size), pg_up(new_size));
+    // 長すぎるものは、そろえる前に (Linux の check_mremap_params)
     if flags & !7 != 0 || old & 0xfff != 0 || new_size == 0 || new_size > crate::vm::MAXVA {
         return Err(crate::why::inval());
     }
+    let (old_size, new_size) = (pg_up(old_size.min(crate::vm::MAXVA)), pg_up(new_size));
     let old_end = old.saturating_add(old_size);
     let m = proc::current().mm();
     if fixed || keep {
@@ -2575,6 +2597,10 @@ fn sys_mincore(addr: usize, len: usize, vec: usize) -> R {
         }
         if gap {
             return Err(-ENOMEM);
+        }
+        proc::give_way();
+        if p.killed {
+            return Err(-EINTR_);
         }
     }
     Ok(0)

@@ -7,7 +7,7 @@ use crate::proc;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use crate::cell::RefCell;
 
 pub const EBADF: i64 = 9;
 pub const EINVAL: i64 = 22;
@@ -667,16 +667,16 @@ pub struct OpenFile {
 /// OpenFile の serial
 static SERIAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// 文字で作った中身と、次に読む位置 (Linux の seq_file の buf と read_pos)
-type Text = Option<alloc::boxed::Box<(String, usize)>>;
+/// 文字で作った中身と、次に読む位置 (Linux の seq_file の buf と read_pos)、作ったばかりでまだ読んでいないか
+type Text = Option<alloc::boxed::Box<(String, usize, bool)>>;
 
 /// 文字で作るファイル (Inode::text) の off から読む。前の読みのつづきなら、そのとき作ったものを切って渡す: 読むたびに作ると、
 /// 大きいもの (たくさん写しているプロセスの maps や smaps) は、読む回数だけ時間がかかり、そのあいだ大きなロックを放さない。
 /// ほかの位置なら作りなおす。終わり (0) まで読んだら捨てる。文字で作るものでなければ None
 fn read_text(text: &mut Text, ino: &InodeRef, off: usize, dst: &mut [u8]) -> Option<Result<usize, i64>> {
-    if off == 0 || text.as_ref().is_none_or(|t| t.1 != off) {
+    if text.as_ref().is_none_or(|t| t.1 != off || off == 0 && !t.2) {
         *text = match ino.text()? {
-            Ok(s) => Some(alloc::boxed::Box::new((s, off))),
+            Ok(s) => Some(alloc::boxed::Box::new((s, off, true))),
             Err(e) => return Some(Err(e)),
         };
     }
@@ -684,7 +684,7 @@ fn read_text(text: &mut Text, ino: &InodeRef, off: usize, dst: &mut [u8]) -> Opt
     let rest = t.0.as_bytes().get(off..).unwrap_or(&[]);
     let n = rest.len().min(dst.len());
     dst[..n].copy_from_slice(&rest[..n]);
-    t.1 = off + n;
+    (t.1, t.2) = (off + n, false);
     if n == 0 && !dst.is_empty() {
         *text = None;
     }
@@ -1542,33 +1542,70 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
             };
             match inode {
                 Some((ino, path)) => read_inode_file(f, &ino, &path, dst),
-                None => f.borrow_mut().read(dst),
+                None => {
+                    if let Some(o) = placed(f) {
+                        return if f.borrow().readable() { at_offset(f, |off| o.read_at(off, dst)) } else { Err(-EBADF) };
+                    }
+                    // 文字で作る中身は、口を借りずに先に作る (ほかのプロセスのメモリを読むものは眠ることがある)
+                    text_ahead(f)?;
+                    f.borrow_mut().read(dst)
+                }
             }
         }
     }
 }
 
 /// 開いたファイル f の位置をにぎったまま (ほかの read は read_inode_file で待つ。Linux の f_pos_lock) g を動かす: 長い read の
-/// とちゅうで大きなロックをゆずる (sysfile::pause)
+/// とちゅうで大きなロックをゆずるとき (sysfile の read_flags と pause) に。もうほかの人がにぎっていれば、そのまま
 pub fn hold_pos(f: &FileRef, g: impl FnOnce()) {
+    if f.borrow().reading {
+        return g();
+    }
     f.borrow_mut().reading = true;
     g();
     f.borrow_mut().reading = false;
     proc::wakeup(Rc::as_ptr(f) as *const u8 as usize);
 }
 
+/// /proc などの文字の中身を、読むところの分がまだなければ作って、開いた口に持たせておく (read_text がそのまま切って渡す)
+fn text_ahead(f: &FileRef) -> Result<(), i64> {
+    let (ino, off) = {
+        let b = f.borrow();
+        match &b.kind {
+            Kind::Inode(ino, _) if b.offset == 0 || b.text.as_ref().is_none_or(|t| t.1 != b.offset) => (ino.clone(), b.offset),
+            _ => return Ok(()),
+        }
+    };
+    if let Some(s) = ino.text() {
+        f.borrow_mut().text = Some(alloc::boxed::Box::new((s?, off, true)));
+    }
+    Ok(())
+}
+
+/// 開いたファイル f の位置で io をして、できた分だけ進める。借りずにするので、io は眠ってよい。同じ開いたファイルの位置を使う
+/// ほかの人とは順番に (Linux の f_pos_lock)
+fn at_offset(f: &FileRef, io: impl FnOnce(usize) -> Result<usize, i64>) -> Result<usize, i64> {
+    let _pos = pos_hold(f)?;
+    let off = f.borrow().offset;
+    let r = io(off);
+    if let Ok(n) = r {
+        f.borrow_mut().offset = off + n;
+    }
+    r
+}
+
+/// 位置のある装置 (ディスクなど: FileOps::seekable)。読み書きは眠るので、開いたファイルを借りずに
+fn placed(f: &FileRef) -> Option<Rc<dyn FileOps>> {
+    match &f.borrow().kind {
+        Kind::Ops(o) if o.seekable() => Some(o.clone()),
+        _ => None,
+    }
+}
+
 /// ふつうのファイルを、開いたファイル f のオフセットから読む。ディスクを待つあいだ眠ることがある
 /// (そのあいだ大きなロックはほかの CPU が使える)。同じ開いたファイルを読むほかの人とは順番に
 fn read_inode_file(f: &FileRef, ino: &InodeRef, path: &str, dst: &mut [u8]) -> Result<usize, i64> {
-    let r = {
-        let _pos = pos_hold(f)?;
-        let off = f.borrow().offset;
-        let r = read_sleepable(ino, off, dst);
-        if let Ok(n) = r {
-            f.borrow_mut().offset = off + n;
-        }
-        r
-    };
+    let r = at_offset(f, |off| read_sleepable(ino, off, dst));
     if let Ok(n) = r
         && n > 0
         && !f.borrow().nonotify
@@ -1668,6 +1705,9 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
             if let Some((ino, path)) = sleepy {
                 let _pos = pos_hold(f)?;
                 return write_sleepy(f, &ino, &path, src, append);
+            }
+            if let Some(o) = placed(f) {
+                return at_offset(f, |off| o.write_at(off, src));
             }
             let _pos = if matches!(f.borrow().kind, Kind::Inode(..)) { Some(pos_hold(f)?) } else { None };
             // 書くのに要るブロックを、開いたファイルを借りる前に
@@ -3737,8 +3777,10 @@ impl Pipe {
 /// pread の、ふつうのファイル (sysfile が、借りずに読む) でないもの: ディスクと画面は pos から、/dev/null と
 /// /dev/zero と乱数は位置によらない。開いたファイルの位置は動かさない。位置のないものは ESPIPE
 pub fn pread_dev(f: &FileRef, pos: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    if let Some(o) = placed(f) {
+        return o.read_at(pos, dst);
+    }
     match &f.borrow().kind {
-        Kind::Ops(o) if o.seekable() => o.read_at(pos, dst),
         Kind::Null => Ok(0),
         Kind::Zero => {
             dst.fill(0);
@@ -3754,8 +3796,10 @@ pub fn pread_dev(f: &FileRef, pos: usize, dst: &mut [u8]) -> Result<usize, i64> 
 
 /// pwrite の、ふつうのファイルでないもの (pread_dev と同じ)
 pub fn pwrite_dev(f: &FileRef, pos: usize, src: &[u8]) -> Result<usize, i64> {
+    if let Some(o) = placed(f) {
+        return o.write_at(pos, src);
+    }
     match &f.borrow().kind {
-        Kind::Ops(o) if o.seekable() => o.write_at(pos, src),
         Kind::Null | Kind::Zero => Ok(src.len()),
         Kind::Random => {
             crate::rand::mix(src);

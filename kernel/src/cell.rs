@@ -14,7 +14,11 @@
 // CPU が 1 つしか動いていないあいだ (起動のはじめ、aios.smp=1) は、ほかに触る CPU がないので見ない。
 // Linux はどのデータをどのロックが守るかをコメントに書き、lockdep は実行時にロックの順を見るだけ。
 // aios は型に書くので、守り手のない道は動かせば分かる
+#[cfg(aios_yield)]
+pub use crate::borrows::{Ref, RefCell, RefMut};
 use core::cell::UnsafeCell;
+#[cfg(not(aios_yield))]
+pub use core::cell::{Ref, RefCell, RefMut};
 use core::panic::Location;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 

@@ -1,7 +1,7 @@
 // BSD ソケットのシステムコール。AF_UNIX は unix.rs、AF_INET の TCP と UDP は inet.rs、ICMP の echo (ping) と raw は
 // ここで smoltcp のソケットを使う
 use crate::apparmor::InetOp;
-use crate::cell::Bkl;
+use crate::cell::{Bkl, RefCell};
 use crate::file::{self, FileRef, Kind};
 use crate::inet::InetRef;
 use crate::net;
@@ -10,7 +10,6 @@ use crate::unix::UnixRef;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::{icmp, raw};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpVersion, Ipv4Address};
@@ -1035,11 +1034,15 @@ fn timeo_opt(opt: u64) -> bool {
 }
 
 /// raw と ping のソケットの送り先 (ping6 は sockaddr_in6 の 28 バイトから: ping_v6_sendmsg)
-fn smol_dst(s: &Socket, va: usize, len: usize) -> Result<IpEndpoint, i64> {
-    if s.proto == Proto::Icmp6 && len < 28 {
+fn smol_dst(s: &SockRef, va: usize, len: usize) -> Result<IpEndpoint, i64> {
+    let (icmp6, v6) = {
+        let s = s.borrow();
+        (s.proto == Proto::Icmp6, s.v6())
+    };
+    if icmp6 && len < 28 {
         return Err(crate::why::inval());
     }
-    read_addr(va, len, s.v6()).map(loopback)
+    read_addr(va, len, v6).map(loopback)
 }
 
 /// 0.0.0.0 と :: あては自分へ (Linux の ip_route_output_key_hash_rcu と rawv6_sendmsg: BSD のならい)
@@ -1732,7 +1735,7 @@ pub fn sendto(fd: u64, buf: usize, len: usize, flags: u64, addr: usize, alen: us
                 let to = if addr != 0 { Some(addr_in(addr, alen)?) } else { None };
                 aa_sk(&Sock::Smol(s.clone()), "sendmsg", crate::apparmor::MAY_SEND, InetOp::Remote(to.as_deref()))?;
             }
-            let to = if addr != 0 { Some(smol_dst(&s.borrow(), addr, alen)?) } else { None };
+            let to = if addr != 0 { Some(smol_dst(&s, addr, alen)?) } else { None };
             let mut data = uninit(len.min(64 * 1024));
             proc::current().pt().copy_in(&mut data, buf).ok_or(-EFAULT)?;
             let n = smol_send(&s, &data, to, flags)?;
@@ -1831,8 +1834,8 @@ pub fn getsockname(fd: u64, addr: usize, lenp: usize) -> R {
         Sock::Unix(_, u) => addr_out(addr, lenp, &crate::unix::name(&u, false)?)?,
         Sock::Inet(_, u) => addr_out(addr, lenp, &crate::inet::name(&u, 0)?)?,
         Sock::Smol(s) => {
-            let s = s.borrow();
-            addr_out(addr, lenp, &smol_name(&s))?;
+            let name = smol_name(&s.borrow());
+            addr_out(addr, lenp, &name)?;
         }
     }
     Ok(0)
@@ -2135,7 +2138,7 @@ pub fn sk_set(o: &mut SkOpts, k: SkKind, opt: i32, val: &[u8]) -> Option<Result<
         26 => {
             if k.tcp && !c.capable(CAP_NET_ADMIN) {
                 Err(-EPERM)
-            } else if val.len() != 16 {
+            } else if val.len() < crate::sockfilter::FPROG {
                 Err(crate::why::inval())
             } else if o.filter_locked {
                 Err(-EPERM)
@@ -2145,7 +2148,7 @@ pub fn sk_set(o: &mut SkOpts, k: SkKind, opt: i32, val: &[u8]) -> Option<Result<
         }
         // SO_ATTACH_REUSEPORT_CBPF (inet は inet.rs の reuse_attach。ほかは組がないので、確かめのあと EINVAL)
         51 => {
-            if val.len() != 16 {
+            if val.len() < crate::sockfilter::FPROG {
                 Err(crate::why::inval())
             } else if o.filter_locked {
                 Err(-EPERM)
@@ -2562,7 +2565,7 @@ fn read_msghdr(va: usize) -> Result<MsgHdr, i64> {
 const OPTMEM_MAX: usize = 128 << 10;
 
 /// sendmsg の名前と付帯データ (Linux の ___sys_sendmsg: msghdr、名前 (長さ < 0 は EINVAL、128 まで)、iovec、付帯データ
-/// (OPTMEM_MAX まで))
+/// (OPTMEM_MAX に入らなければ ENOBUFS))
 fn send_parts(m: &MsgHdr) -> Result<(Option<Vec<u8>>, Vec<u8>), i64> {
     let pt = proc::current().pt();
     let mut l = [0u8; 4];
@@ -2572,12 +2575,13 @@ fn send_parts(m: &MsgHdr) -> Result<(Option<Vec<u8>>, Vec<u8>), i64> {
         return Err(crate::why::inval());
     }
     let to = if m.name != 0 && namelen > 0 { Some(addr_in(m.name, (namelen as usize).min(128))?) } else { None };
-    // net.core.optmem_max (sock_kmalloc) まで
-    if m.controllen > OPTMEM_MAX {
+    let n = if m.control != 0 { m.controllen } else { 0 };
+    // optmem_max に入るだけ (sock_kmalloc)
+    if n >= OPTMEM_MAX {
         return Err(-ENOBUFS);
     }
-    let mut ctl = vec![0u8; if m.control != 0 { m.controllen } else { 0 }];
-    if !ctl.is_empty() {
+    let mut ctl = vec![0u8; n];
+    if n != 0 {
         pt.copy_in(&mut ctl, m.control).ok_or(-EFAULT)?;
     }
     Ok((to, ctl))
@@ -2615,7 +2619,7 @@ pub fn sendmsg(fd: u64, msg: usize, flags: u64) -> R {
                 let to = namelen.map(|n| addr_in(m.name, n)).transpose()?;
                 aa_sk(&Sock::Smol(s.clone()), "sendmsg", crate::apparmor::MAY_SEND, InetOp::Remote(to.as_deref()))?;
             }
-            let to = namelen.map(|n| smol_dst(&s.borrow(), m.name, n)).transpose()?;
+            let to = namelen.map(|n| smol_dst(&s, m.name, n)).transpose()?;
             // 65535 バイトまで (ping_common_sendmsg と raw_sendmsg)。入れ物を作る前に見る
             if total > 65535 {
                 return Err(-EMSGSIZE);
@@ -2862,6 +2866,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
         if !b.is_empty() {
             proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
         }
+        crate::sockfilter::fetch(level, opt, &mut b, len as usize);
         return crate::netlink::setsockopt(&n, level, opt, &b);
     }
     let s = s.unwrap();
@@ -2882,6 +2887,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
             }
             b.truncate(16);
             proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
+            crate::sockfilter::fetch(level, opt, &mut b, len as usize);
             crate::unix::setsockopt(&u, level as i32, opt as i32, &b)
         }
         Sock::Inet(_, u) => {
@@ -2895,6 +2901,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
             if !b.is_empty() {
                 proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
             }
+            crate::sockfilter::fetch(level, opt, &mut b, len as usize);
             crate::inet::setsockopt(&u, level as i32, opt as i32, &b)
         }
         Sock::Smol(s) => {
@@ -2914,6 +2921,7 @@ pub fn setsockopt(fd: u64, level: u64, opt: u64, val: usize, len: usize) -> R {
                     return crate::inet::setsockopt(&u, 1, opt as i32, &b);
                 }
                 proc::current().pt().copy_in(&mut b, val).ok_or(-EFAULT)?;
+                crate::sockfilter::fetch(level, opt, &mut b, len as usize);
                 let k = s.borrow().sk_kind();
                 let r = sk_set(&mut s.borrow_mut().sk, k, opt as i32, &b);
                 if let Some(r) = r {

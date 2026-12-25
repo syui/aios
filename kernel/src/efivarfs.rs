@@ -17,7 +17,8 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use crate::cell::RefCell;
+use core::cell::Cell;
 
 const ENOTTY: i64 = 25;
 const EFIVARFS_MAGIC: u64 = 0xde5e_81e4;

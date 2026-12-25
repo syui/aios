@@ -827,6 +827,11 @@ pub fn dev_wait(i: usize, t0: u64) {
     DEV_WAIT[i].1.fetch_add(crate::timer::uptime_ns().saturating_sub(t0), Ordering::Relaxed);
 }
 
+/// いまの番 (放すたびに 1 つ進む: 同じなら、そのあいだ持ったまま)
+pub fn turn() -> usize {
+    SERVING.load(Ordering::Relaxed)
+}
+
 /// この CPU がロックを持っているか
 // [lockless]
 pub fn holding() -> bool {
