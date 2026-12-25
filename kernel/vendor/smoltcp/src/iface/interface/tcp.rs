@@ -34,14 +34,6 @@ impl InterfaceInner {
             }
         }
 
-        // aios: no free listening socket now (Linux drops the SYN when the queue is full: the peer sends it again)
-        if tcp_repr.control == TcpControl::Syn
-            && tcp_repr.ack_number.is_none()
-            && self.tcp_waits.is_some_and(|f| f(dst_addr, tcp_repr.dst_port))
-        {
-            return None;
-        }
-
         // aios: nor to a multicast destination (Linux's tcp_v4_rcv and tcp_v6_rcv drop what is not PACKET_HOST)
         if tcp_repr.control == TcpControl::Rst
             || ip_repr.dst_addr().is_unspecified()
@@ -50,11 +42,23 @@ impl InterfaceInner {
         {
             // Never reply to a TCP RST packet with another TCP RST packet. We also never want to
             // send a TCP RST packet with unspecified addresses.
-            None
-        } else {
-            // The packet wasn't handled by a socket, send a TCP RST packet.
-            let (ip, tcp) = tcp::Socket::rst_reply(&ip_repr, &tcp_repr);
-            Some(Packet::new(ip, IpPayload::Tcp(tcp)))
+            return None;
         }
+
+        // aios: the host's listeners
+        let (ip, tcp) = match self.tcp_door.map(|f| f(sockets, &ip_repr, &tcp_repr)) {
+            Some(TcpDoor::Drop) => return None,
+            Some(TcpDoor::Socket(handle)) => {
+                let tcp_socket = sockets.get_mut::<Socket>(handle);
+                if !tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
+                    return None;
+                }
+                tcp_socket.process(self, &ip_repr, &tcp_repr)?
+            }
+            Some(TcpDoor::Cookie(c)) => Socket::cookie_reply(self, &ip_repr, &tcp_repr, c),
+            // The packet wasn't handled by a socket, send a TCP RST packet.
+            Some(TcpDoor::Closed) | None => Socket::rst_reply(&ip_repr, &tcp_repr),
+        };
+        Some(Packet::new(ip, IpPayload::Tcp(tcp)))
     }
 }

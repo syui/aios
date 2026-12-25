@@ -2,7 +2,7 @@
 // 10.0.9.16 をつけ、待ち受けのソケットを開いて、来たものを 1 つごとに 1 行出す
 //   TCP 8000 AF_INET のどこでも、8001 AF_INET の 10.0.9.15、8002 AF_INET6 の v6only、8003 AF_INET6 の両方、8005 と 8006 は
 //   1 文字読んでからたくさん書いて閉じる (窓が 0 の相手: 孤児)。UDP 7000 と 7006 (AF_INET6)。UDP 7000 に 1 文字の命令:
-//   Q 終わる、A IPv6 の番地の数、O 孤児の数、M いまの空きメモリ
+//   Q 終わる、A IPv6 の番地の数、O 孤児の数、C SYN cookies を出した・受けた・ちがっていた
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -88,6 +88,21 @@ static int lines(const char *path, const char *need) {
     return n;
 }
 
+// /proc/net/netstat の TcpExt (名前の行と、数の行)
+static void cookies(void) {
+    static char k[8192], v[8192];
+    FILE *f = fopen("/proc/net/netstat", "r");
+    if (!f || !fgets(k, sizeof k, f) || !fgets(v, sizeof v, f)) { printf("cookies ?\n"); return; }
+    fclose(f);
+    char *a, *b, *x = strtok_r(k, " \n", &a), *y = strtok_r(v, " \n", &b), out[100] = "";
+    for (; x && y; x = strtok_r(0, " \n", &a), y = strtok_r(0, " \n", &b)) {
+        const char *w = !strcmp(x, "SyncookiesSent") ? "sent" : !strcmp(x, "SyncookiesRecv") ? "received" : !strcmp(x, "SyncookiesFailed") ? "failed" : 0;
+        if (!strcmp(x, "ListenDrops")) printf("listen drops %s\n", y);
+        if (w && atol(y) > 0) { if (*out) strcat(out, ", "); strcat(out, w); }
+    }
+    printf("cookies %s\n", *out ? out : "none");
+}
+
 int main(void) {
     mkdir("/proc", 0755); mkdir("/sys", 0755); mkdir("/dev", 0755);
     mount("proc", "/proc", "proc", 0, 0);
@@ -145,6 +160,7 @@ int main(void) {
                 if (f) fclose(f);
                 printf("orphans %d\n", n);
             }
+            if (buf[0] == 'C') cookies();
             if (buf[0] == 'Q') { printf("netdoor: done\n"); sync(); reboot(RB_POWER_OFF); }
         }
         for (int i = had - 1; i >= 0; i--) {

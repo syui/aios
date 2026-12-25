@@ -106,6 +106,7 @@ mod aslr;
 mod signal;
 mod sockdiag;
 mod socket;
+mod syncookie;
 mod tcpinfo;
 mod sockfilter;
 mod spinlock;

@@ -2,7 +2,7 @@
 # 外 (eth0) から来たおかしなパケットが、中のどこに届くか (kernel/src/net.rs の sound と routed、inet.rs の ext_door、写しの
 # smoltcp): フレームを自分で作って送り、受ける側 (test/netdoor.c が /init) の言うことと、返ってきた TCP を WANT とくらべる
 #   python3 test/netdoor.py KERNEL [--linux [MODULES]] [--slow]
-#   KERNEL は aarch64 か x86_64 のもの (aios の Image か ELF)。--linux なら Linux のもので、MODULES は lib/modules/VER
+#   KERNEL は aarch64 の Image か x86_64 の ELF (Linux は bzImage も)。--linux なら Linux のもので、MODULES は lib/modules/VER
 #   (virtio_net などがモジュールのとき: Alpine の linux-virt)。WANT は Linux 7.3.10 の答え。
 #   --slow は、窓を 0 にしたまま黙る相手の孤児を、時間切れ (100 秒ほど) まで見る。しくじった数を終了コードで
 import glob
@@ -12,8 +12,11 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 
+# 送りつづけるスレッドが、ほかのスレッドの待ちに 5 ms ずつ止められないように
+sys.setswitchinterval(0.0002)
 sys.dont_write_bytecode = True
 import fragin
 from fragin import GMAC, GUEST, PEER, PEER6, PMAC, csum
@@ -58,7 +61,14 @@ WANT = {
     "a reset with the right number": "end Connection reset by peer",
     "first numbers": "the same connection: the clock, others: not near",
     "addresses from 120 prefixes": "at most 16",
-    "a connection after 100 SYNs that nobody finished": "accepted",
+    "while SYNs that nobody finishes keep coming: connections": "10 of 10",
+    "while they come: connections over IPv6": "5 of 5",
+    "while they come: a SYN-ACK to one with every option": "mss sack ts ws",
+    "while they come: a SYN-ACK to one without a timestamp": "mss",
+    "while they come: data with the last ACK": "read 5",
+    "while they come: an ACK that nobody asked for": "RST",
+    "while they come: what is sent to one with every option": "1448 octets, ts",
+    "while they come: cookies": "sent, received, failed",
     "an orphan with a closed window, TCP_USER_TIMEOUT": "gone",
 }
 SLOW = {"an orphan with a closed window, silent": "gone"}
@@ -82,12 +92,29 @@ class Peer(fragin.Wire):
         c = csum(src + self.g6 + struct.pack("!II", len(u), 17) + u) or 0xffff
         self.raw(17, u[:6] + struct.pack("!H", c) + u[8:], src, self.g6)
 
-    def tcp(self, sport, dport, seq, ack, flags, data=b"", src=PEER, dst=GUEST, win=60000):
-        h = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xffffffff, ack & 0xffffffff, 5 << 4, flags, win, 0, 0)
+    def tcp(self, sport, dport, seq, ack, flags, data=b"", src=PEER, dst=GUEST, win=60000, opts=b""):
+        h = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xffffffff, ack & 0xffffffff, 5 + len(opts) // 4 << 4, flags, win, 0, 0) + opts
         n = len(h) + len(data)
         pseudo = struct.pack("!BBH", 0, 6, n) if len(dst) == 4 else struct.pack("!II", n, 6)
         t = h[:16] + struct.pack("!H", csum(src + dst + pseudo + h + data)) + h[18:] + data
         self.ip(6, t, src, dst) if len(dst) == 4 else self.raw(6, t, src, dst)
+
+    def options(self, port, flags):
+        """こちらの port に来た、旗が flags のものの、TCP のオプション {名前: 中身} と、データの長さ"""
+        r = []
+        for t, f in list(self.got):
+            p = f[34:14 + struct.unpack("!H", f[16:18])[0]] if f[12:14] == b"\x08\x00" and f[23] == 6 else b""
+            if len(p) < 20 or struct.unpack("!H", p[2:4])[0] != port or p[13] & 0x17 != flags:
+                continue
+            o, i, end = {}, 20, (p[12] >> 4) * 4
+            while i < end and p[i]:
+                if p[i] == 1:
+                    i += 1
+                    continue
+                o[{2: "mss", 3: "ws", 4: "sack", 8: "ts"}.get(p[i], str(p[i]))] = p[i + 2:i + p[i + 1]]
+                i += p[i + 1]
+            r.append((o, len(p) - end))
+        return r
 
     def answers(self, port, at=0):
         """こちらの port に来たもの: (時刻、番号、ack、旗、中身の長さ)"""
@@ -112,13 +139,28 @@ class Peer(fragin.Wire):
                 return a[-1]
             time.sleep(0.01)
 
-    def open(self, port, dport, win=60000, **k):
-        """3 つのやりとりでつなぐ。相手のはじめの番号を"""
-        self.tcp(port, dport, 1000, 0, SYN, win=win, **k)
-        a = self.wait(port, SYN | ACK)
+    def open(self, port, dport, win=60000, full=False, data=b"", tries=1, **k):
+        """3 つのやりとりでつなぐ。相手のはじめの番号を。full なら SYN にオプションをみなつけて、data は 3 つ目の ACK に。
+        tries は、こみあって落ちたときに送りなおす数 (3 つ目の ACK も、その数だけ)"""
+        o = b"\x02\x04\x05\xb4\x04\x02\x08\x0a" + struct.pack("!II", 7000, 0) + b"\x01\x03\x03\x07" if full else b"\x02\x04\x05\xb4\x04\x02\x03\x03\x07\x00\x00\x00"
+        a = None
+        for _ in range(tries):
+            self.tcp(port, dport, 1000, 0, SYN, win=win, opts=o, **k)
+            a = a or self.wait(port, SYN | ACK)
+            if a:
+                break
         if a:
-            self.tcp(port, dport, 1001, a[1] + 1, ACK, win=win, **k)
+            ts = self.options(port, SYN | ACK)[-1][0].get("ts") if full else None
+            o = b"\x01\x01\x08\x0a" + struct.pack("!I", 7001) + ts[:4] if ts else b""
+            for _ in range(tries):
+                self.tcp(port, dport, 1001, a[1] + 1, ACK | (PSH if data else 0), data, win=win, opts=o, **k)
         return a and a[1]
+
+
+class Flood(Peer):
+    def frame(self, f):
+        """待たずに送る"""
+        self.s.sendto(f, self.to)
 
 
 def name(fl):
@@ -245,15 +287,61 @@ def run(w, text, slow):
     m = re.findall(r"^addresses (\d+)", text(), re.M)
     res["addresses from 120 prefixes"] = "at most 16" if m and 2 <= int(m[-1]) <= 16 else "%s addresses" % (m and m[-1])
 
-    # つなぎかけでうめる (答えない SYN)。aios は SYN cookies がまだなので、古いものがやめるまで (7 秒) 待つ
-    for i in range(100):
-        w.tcp(40000 + i, 8001, 1000, 0, SYN)
-    end, p = time.time() + 12, None
-    while time.time() < end and not (p and re.search(r"^got tcp %d " % p, text(), re.M)):
-        p = fresh()
-        w.open(p, 8001)
-        time.sleep(0.3)
-    res["a connection after 100 SYNs that nobody finished"] = "accepted" if re.search(r"^got tcp %d " % p, text(), re.M) else "nothing"
+    # つなぎかけでうめる: 答えない SYN を、毎秒 1000 ほど送りつづける。そのあいだにつなぐ (SYN cookies)
+    stop, sent, g = threading.Event(), [0], Flood(w.to)
+    g.g6 = w.g6
+
+    def flood():
+        while not stop.is_set():
+            for _ in range(10):
+                n = sent[0] = sent[0] + 1
+                g.tcp(30000 + n % 30000, 8001, n, 0, SYN)
+                g.tcp(30000 + n % 30000, 8003, n, 0, SYN, **v6)
+                g.tcp(30000 + n % 30000, 8005, n, 0, SYN)
+            time.sleep(0.005)
+    th = threading.Thread(target=flood, daemon=True)
+    th.start()
+    time.sleep(0.5)
+    during = "while they come: "
+    ports = [(fresh(), i) for i in range(10)]
+    six = [fresh() for _ in range(5)]
+    for p, i in ports:
+        w.open(p, 8001, full=i % 2 == 0, tries=3)
+    for p in six:
+        w.open(p, 8003, tries=3, **v6)
+    p, q, r, bad = fresh(), fresh(), fresh(), fresh()
+    w.open(p, 8001, full=True, data=b"hello", tries=3)
+    w.open(q, 8005, full=True, data=b"x", tries=3)
+    w.open(r, 8001, tries=3)
+    for _ in range(3):
+        w.tcp(bad, 8001, 1001, 0x12345678, ACK)
+        time.sleep(0.1)
+    time.sleep(1)
+    stop.set()
+    th.join()
+    got = lambda p: re.search(r"^got tcp %d " % p, text(), re.M) is not None
+    names = lambda o: " ".join(sorted(o))
+    res["while SYNs that nobody finishes keep coming: connections"] = "%d of 10" % sum(got(p) for p, _ in ports)
+    res[during + "connections over IPv6"] = "%d of 5" % sum(got(p) for p in six)
+    for what, x in (("every option", p), ("out a timestamp", r)):
+        o = w.options(x, SYN | ACK)
+        res[during + "a SYN-ACK to one with" + (" " if what[0] == "e" else "") + what] = names(o[-1][0]) if o else "nothing"
+    m = re.search(r"^read %d (\d+)" % p, text(), re.M)
+    res[during + "data with the last ACK"] = "read " + m[1] if m else "nothing"
+    a = w.answers(bad)
+    res[during + "an ACK that nobody asked for"] = name(a[0][3]) if a else "nothing"
+    o = max(w.options(q, ACK) + w.options(q, ACK | PSH), key=lambda x: x[1], default=({}, 0))
+    res[during + "what is sent to one with every option"] = "%d octets, %s" % (o[1], names(o[0]))
+    w.tcp(q, 8005, 1002, 0, RST)
+    for _ in range(20):
+        w.udp(fresh(), b"C")
+        time.sleep(0.2)
+        m = re.findall(r"^cookies (.*)", text(), re.M)
+        if m:
+            break
+    res[during + "cookies"] = m[-1] if m else "nothing"
+    drops = re.findall(r"^listen drops (.*)", text(), re.M)
+    print("     %d SYNs to each of 3 ports, the listeners dropped %s" % (sent[0], drops[-1] if drops else "?"))
 
     # 窓を 0 にして黙る
     def orphan(dport):
@@ -300,7 +388,7 @@ def main():
     modules = a[1] if len(a) > 1 else None
     linux, slow = "--linux" in sys.argv, "--slow" in sys.argv
     head = open(a[0], "rb").read(64)
-    arm = head[:4] != b"\x7fELF" or head[18] == 183
+    arm = head[56:60] == b"ARMd" or (head[:4] == b"\x7fELF" and head[18] == 183)
     os.makedirs(out, exist_ok=True)
     root = os.path.join(out, "root")
     shutil.rmtree(root, ignore_errors=True)

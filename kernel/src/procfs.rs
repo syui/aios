@@ -235,7 +235,7 @@ const TASK_SHARED: [&str; 30] = [
 
 /// IPv6 と raw のもの: tcp6、udp6、sockstat6、if_inet6 は中身を作る (inet.rs の AF_INET6)。raw と raw6 は socket.rs
 /// が作る
-const NET_STUBS: [(&str, &str); 12] = [
+const NET_STUBS: [(&str, &str); 13] = [
     ("sockstat6", "TCP6: inuse 0\nUDP6: inuse 0\nUDPLITE6: inuse 0\nRAW6: inuse 0\nFRAG6: inuse 0 memory 0\n"),
     ("tcp6", "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"),
     ("udp6", "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"),
@@ -253,6 +253,8 @@ const NET_STUBS: [(&str, &str); 12] = [
     ("mcfilter", ""),
     ("igmp6", ""),
     ("mcfilter6", ""),
+    // TcpExt の数 (netstat_seq_show: syncookie.rs)
+    ("netstat", ""),
 ];
 
 /// プロセス pid のスレッド tid (終わったものはなし)
@@ -558,6 +560,7 @@ impl ProcInode {
                 "mcfilter" => crate::netlink::proc_mcfilter(),
                 "igmp6" => crate::netlink::proc_igmp6(),
                 "mcfilter6" => crate::netlink::proc_mcfilter6(),
+                "netstat" => crate::syncookie::proc_netstat(),
                 "raw" => crate::socket::proc_raw(false),
                 "raw6" => crate::socket::proc_raw(true),
                 "sockstat6" => {
