@@ -7,7 +7,16 @@ umask 022
 # プロンプト (sh の名前の aish 用。aish は /etc/aishrc の powerline のプロンプトに、zsh は zsh の書き方なので置かない)。
 # [ユーザー@ホスト ディレクトリ]$
 [ -n "${ZSH_VERSION:-}" ] || PS1='[\u@\h \W]\$ '
-# パッケージの設定 (cargo のリンカなど)。Arch と同じく /etc/profile.d/*.sh を読む
+# パッケージの設定 (cargo のリンカなど)。Arch と同じく /etc/profile.d/*.sh を読む。append_path は、Arch の /etc/profile が
+# そのあいだだけ用意する関数 (perl の perlbin.sh などが呼ぶ): まだなければ PATH の終わりに足す
+append_path() {
+  case ":$PATH:" in
+  *:"$1":*) ;;
+  *) PATH="${PATH:+$PATH:}$1" ;;
+  esac
+}
 for f in /etc/profile.d/*.sh; do
   [ -r "$f" ] && . "$f"
 done
+unset -f append_path
+unset f

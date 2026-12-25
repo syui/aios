@@ -688,7 +688,14 @@ impl Shell {
         let sourced = profile_new(false);
         for f in &sourced {
             let st = status;
-            self.run_source(&format!(". {}", f), "profile");
+            // append_path は /etc/profile が profile.d を読むあいだだけ用意する関数 (perl の perlbin.sh などが呼ぶ)
+            self.run_source(
+                &format!(
+                    "append_path() {{ case \":$PATH:\" in *:\"$1\":*) ;; *) PATH=\"${{PATH:+$PATH:}}$1\" ;; esac; }}\n. {}\nunset -f append_path",
+                    f
+                ),
+                "profile",
+            );
             status = st;
         }
         flush();
