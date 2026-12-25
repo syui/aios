@@ -9,9 +9,11 @@ pub const ROOTS: [&str; 12] = ["health", "host", "kernel", "mem", "disk", "proc"
 
 #[path = "heat.rs"]
 mod heat;
+#[path = "crash.rs"]
+pub mod crash;
 #[path = "pkglog.rs"]
 #[allow(dead_code)]
-mod pkglog;
+pub mod pkglog;
 
 fn read(path: &str) -> Option<String> {
     fs::read_to_string(path).ok()
@@ -477,7 +479,7 @@ fn log() -> Value {
     // pid は呼んだプロセス (配列の名前に pid を使わないように caller に)
     let aiosd: Vec<Value> = all[all.len().saturating_sub(LOG_TAIL)..]
         .iter()
-        .map(|r| json!({ "t": r["t"], "uid": r["uid"], "caller": r["pid"], "op": r["req"]["op"], "req": r["req"], "status": r["status"] }))
+        .map(|r| json!({ "t": r["t"], "uid": r["uid"], "pid": r["pid"], "op": r["req"]["op"], "req": r["req"], "status": r["status"] }))
         .collect();
     let mut hist: Vec<(u64, Value)> = fs::read_dir("/var/lib/aios/history")
         .map(|d| {
@@ -495,7 +497,10 @@ fn log() -> Value {
     let apply: Vec<Value> = hist.into_iter().rev().take(LOG_TAIL).rev().map(|h| h.1).collect();
     let runs = pkglog::read();
     let pkg: Vec<Value> = runs[runs.len().saturating_sub(LOG_TAIL)..].iter().map(|r| r.json()).collect();
-    json!({ "aiosd": aiosd, "apply": apply, "pkg": pkg })
+    let all = crash::saved();
+    let short = |r: &Value| json!({ "n": r["n"], "t": r["t"], "name": r["name"], "pid": r["pid"], "uid": r["uid"], "service": r["service"], "signal": crash::signal_name(r["signal"].as_i64().unwrap_or(0)), "why": r["why"], "in": crash::culprit(r).map(crash::frame) });
+    let crashes: Vec<Value> = all[all.len().saturating_sub(LOG_TAIL)..].iter().map(short).collect();
+    json!({ "aiosd": aiosd, "apply": apply, "pkg": pkg, "crash": crashes })
 }
 
 // ---- health ----
@@ -575,6 +580,14 @@ fn health() -> Value {
         };
         check("service", "crit", format!("failed: {}", failed.join(" ")), &hint)
     });
+
+    // 落ちたプログラム (1 日のうち): サービスなら warn、ほかは info (試しているものが落ちるのは、よくある)
+    let since = crash::now().saturating_sub(86400);
+    let recent: Vec<Value> = crash::saved().into_iter().filter(|r| r["t"].as_u64().is_some_and(|t| t >= since)).collect();
+    if let Some(last) = recent.iter().rfind(|r| r["service"].is_string()).or(recent.last()) {
+        let status = if last["service"].is_string() { "warn" } else { "info" };
+        cs.push(check("crash", status, format!("{} in the last day, {}: {}", recent.len(), if status == "warn" { "the last service" } else { "the last" }, crash::line(last)), &format!("aios crash {}", last["n"])));
+    }
 
     // ディスク: 9 割で warn、98% で crit
     let mut full: Vec<(String, u64, u64)> = Vec::new();

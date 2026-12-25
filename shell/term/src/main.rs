@@ -15,6 +15,7 @@ const TERM: &[Arg] = &[
     arg("room", Str, "open の窓を、この aibox の部屋の中に (outside なら外)。つぎからのツールも、その部屋に"),
     arg("size", Str, "open の窓の桁と行 (既定 120x36)"),
     arg("place", Str, "open の窓を浮かせて、画面のどこに: left right top bottom center か、2 つをつないで top-right など。なければ、ほかの窓とならべる"),
+    arg("font", Int, "字の大きさ (画素。既定 16、8〜96)。0 なら、もとに戻す。配信などで小さく見えるときは 24〜32 に。窓はそのままで、桁と行がへる (open といっしょなら、窓が size に合う)"),
     arg("cmd", Str, "プロンプトで、このコマンドを打って動かし、終わるまで待つ。答えはその出力 (out) と status だけ。何行でもよい。vim など画面をまるごと使うものは、起きたところで画面を返す。窓が vim などでふさがっていたら、run という窓で"),
     arg("keys", Str, "打つもの。そのままの字と、<CR> <Esc> <Tab> <BS> <C-c> <M-x> <Up> <PageDown> など (ls -la<CR>)。< そのものは <lt>"),
     arg("pace", Int, "1 文字に何 ms かけて打つか (30 くらい。人が画面を見ているとき)。なければ一度に"),
@@ -73,7 +74,7 @@ impl Screen {
         self.flags.iter().any(|f| f == flag)
     }
 
-    /// ran=N や status=N の N
+    /// ran=N や status=N、font=N の N
     fn number(&self, key: &str) -> Option<i64> {
         self.flags.iter().find_map(|f| f.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
     }
@@ -110,6 +111,9 @@ impl Screen {
     fn listed(&self, name: &str) -> Value {
         let mut r = self.json(name);
         (r["title"], r["cols"], r["rows"]) = (json!(self.title), json!(self.cols), json!(self.rows));
+        if let Some(px) = self.number("font") {
+            r["font"] = json!(px);
+        }
         if self.is("focused") {
             r["focused"] = json!(true);
         }
@@ -147,7 +151,11 @@ fn term(v: &Value) -> Result<Value, String> {
     let a = &v["args"];
     let keys = keys(s(a, "keys"))?;
     // 見るだけか (timeout_ms だけなら、つづきを待つ)
-    let idle = keys.is_empty() && ["wait", "cmd"].iter().all(|k| s(a, k).is_empty()) && !a["timeout_ms"].is_u64();
+    let idle = keys.is_empty() && ["wait", "cmd"].iter().all(|k| s(a, k).is_empty()) && !a["timeout_ms"].is_u64() && a["font"].is_null();
+    let font = match &a["font"] {
+        Value::Null => None,
+        px => Some(px.as_u64().and_then(|px| u32::try_from(px).ok()).filter(|px| *px == 0 || (8..=96).contains(px)).ok_or("font: 8 to 96, or 0 (as it was)")?),
+    };
     let name = match s(a, "open") {
         "" if !s(a, "room").is_empty() => return Err("room goes with open".into()),
         "" => {
@@ -177,13 +185,14 @@ fn term(v: &Value) -> Result<Value, String> {
         }
         new => {
             let room = aiterm::room(s(a, "room"), s(v, "room"))?;
-            open(new, s(a, "size"), s(a, "place"), &room, at(v, &room))?
+            open(new, s(a, "size"), s(a, "place"), font.unwrap_or(0), &room, at(v, &room))?
         }
     };
     // 見ただけの窓は覚えない (一覧を見たあとに、知らない窓へ打たない)
     if !idle || !s(a, "open").is_empty() {
         name.clone_into(&mut LAST.lock().unwrap());
     }
+    let sized = font.map(|px| if s(a, "open").is_empty() { aiterm::font(&name, px).map(drop) } else { Ok(()) }).transpose()?.is_some();
     let fail = |e: std::io::Error| format!("window {}: {}", name, e);
     let see = |back: usize| ask(&name, &format!("see {}", back), b"").map_err(fail);
     let want = s(a, "wait");
@@ -254,6 +263,10 @@ fn term(v: &Value) -> Result<Value, String> {
         r["status"] = json!(n);
     }
     (r["line"], r["col"]) = (json!(last.cursor.1 + 1), json!(last.cursor.0 + 1));
+    if sized {
+        // 入らなければ、頼んだものより小さい
+        (r["font"], r["cols"], r["rows"]) = (json!(last.number("font")), json!(last.cols), json!(last.rows));
+    }
     let rows: Vec<&str> = last.text.split('\n').collect();
     let first = rows.len().saturating_sub(last.rows + a["back"].as_u64().unwrap_or(0) as usize);
     r["text"] = json!(squeeze(&rows[first..]));
@@ -272,7 +285,7 @@ fn spare(room: &str, v: &Value) -> Result<String, String> {
     let free = windows()?.into_iter().find(|(n, w)| (n == "run" || n.starts_with("run-")) && w.is("prompt") && ours(n));
     let to = match free {
         Some((n, _)) => n,
-        None => open(&aiterm::free("run"), "", "", room, at(v, room))?,
+        None => open(&aiterm::free("run"), "", "", 0, room, at(v, room))?,
     };
     to.clone_into(&mut LAST.lock().unwrap());
     Ok(to)
@@ -427,7 +440,7 @@ fn appeared(was: Option<&Screen>, now: &str, want: &str) -> bool {
 }
 
 /// 新しい窓を開いて、シェルが何か出すまで待つ
-fn open(name: &str, size: &str, place: &str, room: &str, at: &str) -> Result<String, String> {
+fn open(name: &str, size: &str, place: &str, font: u32, room: &str, at: &str) -> Result<String, String> {
     let size = if size.is_empty() { "120x36" } else { size };
     let number = |n: &str| n.parse::<u16>().is_ok();
     if !size.split_once('x').is_some_and(|(w, h)| number(w) && number(h)) {
@@ -443,7 +456,7 @@ fn open(name: &str, size: &str, place: &str, room: &str, at: &str) -> Result<Str
         return Err(format!("window {} is already open: give window, not open", name));
     }
     // ない部屋なら、aibox がわけを言って終わり、aiterm がその窓を残す (ended: true と、その字が答えになる)
-    aiterm::open(name, size, place, room, at, "").map_err(|e| e.to_string())?;
+    aiterm::open(name, size, place, font, room, at, "").map_err(|e| e.to_string())?;
     ROOMS.lock().unwrap().insert(name.into(), room.into());
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(8) {

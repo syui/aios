@@ -5,6 +5,8 @@
 //                              次に使う道具。終わりの番号は ok と info は 0、warn は 1、crit は 2
 //   aios get [PATH] [--json]   状態の木 (health host kernel mem disk proc service pkg net user boot log)。
 //                              PATH は点でつなぐ (kernel.cpus、service.sshd.active)。ふだんは PATH = 値 の行
+//   aios crash [N|NAME] [-p PID] [--json]
+//                              落ちた (フォールトや abort で終わった) プログラム: なぜ、どの関数のどの行で (crashcmd.rs)
 //   aios do OP ...  [--json]   aiosd (root で動く) に頼んで変える。root と wheel の人だけ:
 //                                service start|stop|restart|enable|disable NAME
 //                                pkg install|remove NAME... / pkg upgrade / pkg refresh / pkg undo [RUN] [NAME...]
@@ -36,6 +38,8 @@
 //                              (mcp.rs。ログインのとき /etc/profile.d/aios-mcp.sh が)
 #[path = "../lib/config.rs"]
 mod config;
+#[path = "../lib/crashcmd.rs"]
+mod crashcmd;
 #[path = "../lib/image.rs"]
 mod image;
 #[path = "../lib/mcp.rs"]
@@ -55,6 +59,9 @@ mod state;
 mod trial;
 #[path = "../lib/unit.rs"]
 mod unit;
+#[path = "../lib/unwind.rs"]
+mod unwind;
+use state::crash;
 
 use std::fs;
 
@@ -84,6 +91,7 @@ fn main() {
         None => info(),
         Some("get") => get(&args[1..]),
         Some("health") => health(&args[1..]),
+        Some("crash") => crashcmd::main(&args[1..]),
         Some("top") => top(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10)),
         Some("do") => do_(&args[1..]),
         Some("diff") => diff(),
@@ -120,6 +128,7 @@ fn usage(code: i32) -> ! {
     eprintln!("usage: aios                       様子 (ロゴつき)");
     eprintln!("       aios get [PATH] [--json]   状態の木 ({})", state::ROOTS.join(" "));
     eprintln!("       aios top [N]               CPU をいちばん使っているプロセス N 個 (aios get proc を CPU の順に)");
+    eprintln!("       aios crash [N|NAME] [--json]   落ちたプログラム: なぜ、どの関数のどの行で");
     eprintln!("       aios do service start|stop|restart|enable|disable NAME");
     eprintln!("       aios do pkg install|remove NAME... | pkg upgrade | pkg refresh | pkg undo [RUN] [NAME...]");
     eprintln!("       aios do reboot | poweroff | ping   (aiosd に頼む。root と wheel の人だけ)");

@@ -132,6 +132,7 @@ mod sysscsi;
 mod sysacpi;
 mod syscpufreq;
 mod cputopo;
+mod crash;
 mod commit;
 mod membarrier;
 mod hwmon;
@@ -284,6 +285,7 @@ pub extern "C" fn kmain() -> ! {
     debug::register_prof(&prof::OPS);
     debug::register_fail(&fail::OPS);
     why::register_log(&whylog::OPS);
+    signal::on_fatal(crash::record);
     debug::register_sysrq(sysrq::handle);
 
     irq::init();

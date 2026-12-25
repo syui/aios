@@ -333,6 +333,26 @@ pub fn on_dequeue(f: DequeueHook) {
     ON_DEQUEUE.store(f as usize, core::sync::atomic::Ordering::Release);
 }
 
+/// 異常で落ちるプロセスを覚えるもの (crash.rs)
+pub type FatalHook = fn(&mut Proc, &TrapFrame, i32, &SigInfo);
+static ON_FATAL: crate::cell::Early<Option<FatalHook>> = crate::cell::Early::new(None);
+
+/// main.rs が crash のものを置く
+pub fn on_fatal(f: FatalHook) {
+    ON_FATAL.set(Some(f));
+}
+
+/// いまのプロセスが、seccomp の決まりでシステムコール nr のところで殺される (シグナルとしては届かない): 覚える
+pub fn seccomp_killed(tf: &TrapFrame, nr: u64) {
+    if report_allowed()
+        && let Some(f) = ON_FATAL.get()
+    {
+        // SYS_SECCOMP (1)
+        let info = SigInfo { code: 1, addr: tf.pc(), status: nr as i32, ..SigInfo::from(1) };
+        f(proc::current(), tf, SIGSYS, &info);
+    }
+}
+
 fn dequeue_one(p: &mut Proc, allowed: u64) -> Option<(i32, SigInfo)> {
     for shared in [false, true] {
         let set = if shared { p.sig_shared } else { p.sig_pending } & allowed;
@@ -1034,6 +1054,9 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                     // 異常で落ちたもの (Linux が core を吐く種類) は知らせる (調べもの用)。5 秒に 10 こまで
                     if matches!(sig, 4..=8 | 11 | 31) && report_allowed() {
                         // SIGILL 4, SIGTRAP 5, SIGABRT 6, SIGBUS 7, SIGFPE 8, SIGSEGV 11, SIGSYS 31
+                        if let Some(f) = ON_FATAL.get() {
+                            f(p, tf, sig, &info);
+                        }
                         let n = p.comm.iter().position(|&c| c == 0).unwrap_or(16);
                         let (pc, addr, ec) = p.last_fault;
                         // カーネルがフォールトで出したもの (si_code が正: SEGV_MAPERR、BUS_ADRERR、ILL_ILLOPC など) だけ、落ちた
@@ -1108,6 +1131,13 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                     }
                 }
                 if setup_frame(p, tf, sig, &info, &a).is_err() {
+                    // ハンドラのわくを置けない (スタックのあふれなど): これも知らせる
+                    if report_allowed() {
+                        if let Some(f) = ON_FATAL.get() {
+                            f(p, tf, SIGSEGV, &info);
+                        }
+                        println!("pid {} ({}): killed by signal {} (no room on the stack for the handler of signal {}, sp {:#x})", p.pid, p.comm(), SIGSEGV, sig, tf.sp());
+                    }
                     proc::die(SIGSEGV);
                 }
                 handled = true;

@@ -3683,6 +3683,7 @@ fn main() {
     let _ = NAME.set(if base == "sh" { "sh" } else { "aish" });
     // aish --mcp [--json] [RC...]: MCP のサーバー (mcp.rs)
     if args.get(1).is_some_and(|a| a == "--mcp") {
+        why::set_ai();
         Shell::new(vec![args[0].clone()]).mcp(&args[2..]);
     }
     // sh [-+euxfvC...] [-o NAME] [-c CMD [NAME ARGS...] | -s [ARGS...] | FILE [ARGS...]] (POSIX)。

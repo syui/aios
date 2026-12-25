@@ -283,7 +283,7 @@ test/procmem.c は Linux 7.4 と 12 行同じ。
 - schedstat: 走った時間、走れるようになってから待った時間、走らせた回数
 - wchan: 眠っていれば Linux 7.4 の関数の名前を、いま入っているシステムコールから (nanosleep は hrtimer_nanosleep、wait4 は
   do_wait、futex は futex_wait_queue、epoll は ep_poll …)
-- coredump_filter: 既定 00000033、fork と exec で受けつぐ。aios は core を作らないので、覚えて見せるだけ
+- coredump_filter: 既定 00000033、fork と exec で受けつぐ。aios は core を作らないので、覚えて見せるだけ (落ちたわけは `aios crash`: doc/tools.md の「落ちたプログラム」)
 
 test/procio.c は Linux 7.4 と同じ答え。
 

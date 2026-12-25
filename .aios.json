@@ -1,7 +1,7 @@
 {
   "branch": "main",
   "arch": ["aarch64", "x86_64"],
-  "updated": "2026-12-22",
+  "updated": "2026-12-25",
   "repo": {
     "rust":    { "lang": "Rust",  "prefix": "/usr" },
     "c":       { "lang": "C/C++", "prefix": "/opt/c" },
@@ -126,7 +126,7 @@
         "ca-certificates": "20261203",
         "cairo": "1.18.6",
         "cargo": "1.100.1",
-        "claude": "2.1.341",
+        "claude": "2.1.358",
         "conntrack-tools": "1.4.9",
         "curl": "8.24.0",
         "diffutils": "3.12",
