@@ -156,12 +156,42 @@ pub struct InterfaceInner {
     /// aios: more multicast groups the interface listens to (the groups the host's sockets joined), besides the
     /// all-systems / all-nodes and solicited-node groups.
     host_groups: Option<fn(IpAddress) -> bool>,
-    // aios: a local port with a listener whose queue is full: drop a SYN to it instead of sending a RST
-    tcp_waits: Option<fn(IpAddress, u16) -> bool>,
+    /// aios: the host's listeners: what to do with a TCP segment that no socket has
+    #[cfg(feature = "socket-tcp")]
+    tcp_door: Option<TcpDoorFn>,
     /// aios: the first sequence number of a connection (local and remote end)
     tcp_isn: Option<fn(IpEndpoint, IpEndpoint) -> u32>,
     /// aios: a TCP socket gave up since the host last asked: nothing was sent, so `poll` does not tell
     tcp_gave_up: bool,
+}
+
+/// aios: see `Interface::set_tcp_door`
+#[cfg(feature = "socket-tcp")]
+pub type TcpDoorFn = fn(&mut SocketSet<'_>, &IpRepr, &TcpRepr<'_>) -> TcpDoor;
+
+/// aios: what to do with a TCP segment that no socket has
+#[cfg(feature = "socket-tcp")]
+#[derive(Debug, Clone, Copy)]
+pub enum TcpDoor {
+    /// Nobody listens: a RST
+    Closed,
+    /// Drop it
+    Drop,
+    /// This socket, which is in the set now, takes it
+    Socket(super::SocketHandle),
+    /// Answer the SYN and keep nothing
+    Cookie(TcpCookie),
+}
+
+/// aios: the SYN-ACK of a SYN cookie: its sequence number, the window it offers and the scale of the later ones, and its
+/// timestamp, if the SYN had one
+#[cfg(feature = "socket-tcp")]
+#[derive(Debug, Clone, Copy)]
+pub struct TcpCookie {
+    pub seq: u32,
+    pub window: u16,
+    pub window_shift: u8,
+    pub tsval: u32,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -274,7 +304,8 @@ impl Interface {
                 #[cfg(feature = "alloc")]
                 failed_neighbors: alloc::vec::Vec::new(),
                 host_groups: None,
-                tcp_waits: None,
+                #[cfg(feature = "socket-tcp")]
+                tcp_door: None,
                 tcp_isn: None,
                 tcp_gave_up: false,
                 #[cfg(feature = "medium-ieee802154")]
@@ -305,10 +336,11 @@ impl Interface {
         self.inner.tcp_isn = Some(isn);
     }
 
-    /// aios: the function says whether a local address and TCP port has a listener. A SYN to it that no listening socket can take now
-    /// is dropped, not answered with a RST.
-    pub fn set_tcp_waits(&mut self, f: Option<fn(IpAddress, u16) -> bool>) {
-        self.inner.tcp_waits = f;
+    /// aios: the function decides about every TCP segment that no socket in the set has (but not about one from or to an
+    /// address that nobody can have). It may add a socket to the set for it.
+    #[cfg(feature = "socket-tcp")]
+    pub fn set_tcp_door(&mut self, f: Option<TcpDoorFn>) {
+        self.inner.tcp_door = f;
     }
 
     /// aios: did a TCP socket give up (its state changed, without anything sent)?

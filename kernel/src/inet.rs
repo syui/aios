@@ -32,14 +32,15 @@ use crate::cell::Bkl;
 use crate::file::{self, FileRef, Kind, Stat};
 use crate::net;
 use crate::proc;
+use crate::syncookie;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use smoltcp::iface::SocketHandle;
+use smoltcp::iface::{SocketHandle, SocketSet, TcpDoor};
 use smoltcp::socket::{tcp, udp};
-use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion, Ipv4Address, Ipv6Address};
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpRepr, IpVersion, Ipv4Address, Ipv6Address, TcpControl, TcpRepr};
 
 const EPERM: i64 = 1;
 const EAGAIN: i64 = 11;
@@ -426,8 +427,8 @@ pub struct Inet {
     /// 外 (eth0 の向こう) とのもの: smoltcp のソケット (TCP のつながり、UDP の口) と、外からつないでくるものを待つ口
     ext: Option<SocketHandle>,
     ext_listen: Option<Vec<SocketHandle>>,
-    /// listen: 外からつないできたことがある (口を多めに空けておく)
-    ext_seen: bool,
+    /// listen: SYN cookie をさいごに出した時刻 (起動からの ns。0 はまだ)
+    cookie_at: u64,
     /// fstat に見せるもの (Linux の sockfs の inode)
     ino: u64,
     uid: u32,
@@ -767,7 +768,7 @@ fn new_inet(tcp: bool, protocol: u8, uid: u32, gid: u32, netns: u64) -> InetRef 
         minttl: 0,
         ext: None,
         ext_listen: None,
-        ext_seen: false,
+        cookie_at: 0,
         ino: crate::unix::new_ino(),
         uid,
         gid,
@@ -8434,12 +8435,18 @@ fn ext_rx_max(s: &Inet) -> usize {
     max.clamp(EXT_RX, EXT_RX_MAX)
 }
 
-/// 外の TCP のソケット (smoltcp の)
-fn ext_socket(s: &Inet) -> tcp::Socket<'static> {
-    let mut sock = tcp::Socket::new(tcp::SocketBuffer::new(alloc::vec![0; EXT_RX]), tcp::SocketBuffer::new(alloc::vec![0; EXT_TX]));
+/// 外の TCP のソケット (smoltcp の)。メモリがなければ None
+fn ext_socket(s: &Inet) -> Option<tcp::Socket<'static>> {
+    let zeroed = |n: usize| {
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).ok()?;
+        v.resize(n, 0u8);
+        Some(tcp::SocketBuffer::new(v))
+    };
+    let mut sock = tcp::Socket::new(zeroed(EXT_RX)?, zeroed(EXT_TX)?);
     sock.set_rx_max(ext_rx_max(s));
     sock.set_congestion_control(ext_cong(s.ti.cong));
-    sock
+    Some(sock)
 }
 
 /// TCP_CONGESTION (tcpinfo::CONG の番号) の smoltcp の輻輳制御 (どちらも Linux と同じ、segment で数えるもの)
@@ -8526,7 +8533,7 @@ fn ip6(a: u128) -> IpAddress {
 
 fn ext_connect(u: &InetRef) -> Result<(), i64> {
     let n = net::get().ok_or(-ENETUNREACH)?;
-    let h = n.sockets.add(ext_socket(&u.borrow()));
+    let h = n.sockets.add(ext_socket(&u.borrow()).ok_or(-ENOBUFS)?);
     let (daddr, dport, sport, v6, saddr6, daddr6) = {
         let s = u.borrow();
         (s.daddr, s.dport, s.num, s.v6, s.saddr6, s.daddr6)
@@ -9123,74 +9130,129 @@ fn ext_door(s: &Inet) -> (Option<IpAddress>, Option<IpVersion>) {
     (None, (s.family != AF_INET6).then_some(IpVersion::Ipv4))
 }
 
-/// 外から来ることのあった listen が、いつも空けておく smoltcp の待つ口の数 (来るまでは 1 つ)
-const EXT_SPARE: usize = 4;
-/// つながりかけの数の上限 (1 つ 96 KiB なので、SYN をたくさん送られてもメモリを使いつくさない)
+/// つながりかけの数の上限 (1 つ 96 KiB)。こえたら SYN cookie で答える (syncookie.rs)
 const EXT_HALF: usize = 64;
 /// SYN-ACK に答えがなければやめるまで (Linux の tcp_synack_retries の 5 回: 1 + 2 + … + 32 秒)
 const SYNACK_SECS: u64 = 63;
+/// cookie を出してから、その答えを受けるまで (Linux の TCP_SYNCOOKIE_VALID)
+const COOKIE_NS: u64 = 120_000_000_000;
 
-/// listen したものが外からも受けられるように、smoltcp の待つ口を。口は SYN を 1 つ受けるとふさがるので、空いたものが
-/// 足りるように (listen のときと、accept で持っていったあと、tick ごと)。つながりかけとつながったものは backlog まで。
-/// 空きがないときに来た SYN は捨てる (ext_waits: 相手が 1 秒あとにやりなおす。Linux の行列があふれたときと同じ)
+/// listen したものが外からも受けられるように (listen のときと tick ごと)。つながりかけは、SYN が来たときに作る (ext_segment)。
+/// 答えのないままやめたものと、RST で待つところに戻ったものは片づける
 fn ext_listen(u: &InetRef) {
     let Some(n) = net::get() else { return };
     let Ok(mut s) = u.try_borrow_mut() else { return };
     if s.state != St::Listen || !reachable_from_outside(&s) {
         return;
     }
-    let state = |n: &net::Net, h: SocketHandle| n.sockets.get::<tcp::Socket>(h).state();
     let mut l = s.ext_listen.take().unwrap_or_default();
-    // 答えのないままやめたもの
+    // つながりかけが半分をこえたら、SYN-ACK を 2 度送りなおしても (7 秒) 答えのないものもやめる (Linux の
+    // reqsk_timer_handler: こみあうと古いものの待つ長さを短くして、新しいものの場所をのこす)
+    let half = l.iter().filter(|&&h| n.sockets.get::<tcp::Socket>(h).state() == tcp::State::SynReceived).count();
+    let crowded = half * 2 > EXT_HALF.min(s.max_backlog as usize + 1).max(8);
     l.retain(|&h| {
-        let dead = state(n, h) == tcp::State::Closed;
+        let t = n.sockets.get::<tcp::Socket>(h);
+        let dead = match t.state() {
+            tcp::State::Closed | tcp::State::Listen => true,
+            tcp::State::SynReceived => crowded && t.aios_info().stats.segs_out > 3,
+            _ => false,
+        };
         if dead {
             n.sockets.remove(h);
         }
         !dead
     });
-    // つながりかけが半分をこえたら、SYN-ACK を 2 度送りなおしても (7 秒) 答えのないものはやめる (Linux の
-    // reqsk_timer_handler: こみあうと古いものの待つ長さを短くして、新しいものの場所をのこす。SYN cookies はまだ)
-    let half = |n: &net::Net, l: &[SocketHandle]| l.iter().filter(|&&h| state(n, h) == tcp::State::SynReceived).count();
-    if half(n, &l) * 2 > EXT_HALF.min(s.max_backlog as usize + 1).max(8) {
-        l.retain(|&h| {
-            let t = n.sockets.get::<tcp::Socket>(h);
-            let old = t.state() == tcp::State::SynReceived && t.aios_info().stats.segs_out > 3;
-            if old {
-                n.sockets.remove(h);
-            }
-            !old
-        });
-    }
-    let busy = l.iter().filter(|&&h| state(n, h) != tcp::State::Listen).count();
-    let room = (s.max_backlog as usize + 1).saturating_sub(busy + s.acceptq.len()).min(EXT_HALF.saturating_sub(busy));
-    let want = if s.ext_seen || busy > 0 { EXT_SPARE } else { 1 }.min(room);
-    s.ext_seen |= busy > 0;
-    for _ in l.len() - busy..want {
-        let mut sock = ext_socket(&s);
-        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(SYNACK_SECS)));
-        let (addr, version) = ext_door(&s);
-        sock.set_version(version);
-        if sock.listen(IpListenEndpoint { addr, port: s.num }).is_err() {
-            break;
-        }
-        l.push(n.sockets.add(sock));
-    }
     s.ext_listen = Some(l);
 }
 
-/// 番地 to のポート port に外から受ける listen があるか (空いた口がなければ、net.rs が SYN に RST を返さずに捨てる)
-pub fn ext_waits(to: IpAddress, port: u16) -> bool {
+/// local に外から来たつながりを受ける listen。SO_REUSEPORT でいくつもあれば、相手の番地とポートで (Linux の
+/// reuseport_select_sock)
+fn ext_listener(local: IpEndpoint, remote: IpEndpoint) -> Option<InetRef> {
+    let m = listeners().get(&(0, local.port))?;
     let takes = |s: &Inet| {
         let (addr, version) = ext_door(s);
-        s.ext_listen.is_some() && addr.is_none_or(|a| a == to) && version.is_none_or(|v| v == to.version())
+        s.ext_listen.is_some() && addr.is_none_or(|a| a == local.addr) && version.is_none_or(|v| v == local.addr.version())
     };
-    listeners().get(&(0, port)).is_some_and(|m| m.values().filter_map(|w| w.upgrade()).any(|u| u.try_borrow().is_ok_and(|s| takes(&s))))
+    let all = || m.values().filter_map(|w| w.upgrade()).filter(|u| u.try_borrow().is_ok_and(|s| takes(&s)));
+    let n = all().count();
+    all().nth(if n > 1 { conn_hash(local, remote) as usize % n } else { 0 })
+}
+
+/// どのソケットのものでもない、外からの TCP の segment (smoltcp の tcp_door: poll の中から呼ばれるので、ソケットはわたされた
+/// sockets で)。SYN なら、つながりかけを 1 つ作るか、いっぱいなら SYN cookie で答える (Linux の tcp_conn_request)。ACK なら、
+/// cookie に答えたものかを見て、そうならつなぐ (cookie_v4_check)。accept の行列がいっぱいなら、どちらも捨てる (相手が送りなおす)
+pub fn ext_segment(sockets: &mut SocketSet<'_>, ip: &IpRepr, t: &TcpRepr) -> TcpDoor {
+    let syn = t.control == TcpControl::Syn;
+    if syn == t.ack_number.is_some() {
+        return TcpDoor::Closed;
+    }
+    let (local, remote) = (IpEndpoint::new(ip.dst_addr(), t.dst_port), IpEndpoint::new(ip.src_addr(), t.src_port));
+    let Some(u) = ext_listener(local, remote) else { return TcpDoor::Closed };
+    let Ok(mut s) = u.try_borrow_mut() else { return TcpDoor::Drop };
+    let (mode, now) = (syncookie::mode(), crate::timer::uptime_ns());
+    let came = if syn {
+        None
+    } else {
+        if mode == 0 || s.cookie_at == 0 || now - s.cookie_at > COOKIE_NS {
+            return TcpDoor::Closed;
+        }
+        let Some(h) = syncookie::check(local, remote, t) else { return TcpDoor::Closed };
+        Some(h)
+    };
+    let (mut half, mut ready) = (0, 0);
+    for &h in s.ext_listen.iter().flatten() {
+        match sockets.get::<tcp::Socket>(h).state() {
+            tcp::State::Closed | tcp::State::Listen => {}
+            tcp::State::SynReceived => half += 1,
+            _ => ready += 1,
+        }
+    }
+    let counts = syncookie::COUNTS.get();
+    if s.acceptq.len() + ready > s.max_backlog as usize {
+        counts.overflows += 1;
+        counts.drops += 1;
+        return TcpDoor::Drop;
+    }
+    let full = syn && half >= EXT_HALF.min(s.max_backlog.max(1) as usize);
+    let sock = if mode == 2 && syn || full { None } else { ext_socket(&s) };
+    let Some(mut sock) = sock else {
+        if !syn || mode == 0 {
+            counts.drops += 1;
+            return TcpDoor::Drop;
+        }
+        if s.cookie_at == 0 && mode == 1 {
+            println!("TCP: request_sock_TCP: Possible SYN flooding on port {}. Sending cookies.", local);
+        }
+        s.cookie_at = now.max(1);
+        return TcpDoor::Cookie(syncookie::make(local, remote, t, EXT_RX.min(0xffff) as u16, tcp::Socket::aios_window_shift(ext_rx_max(&s))));
+    };
+    match came {
+        Some(h) => {
+            if t.timestamp.is_some() {
+                sock.set_tsval_generator(Some(syncookie::tsval));
+            }
+            sock.resume(local, remote, h);
+        }
+        None => {
+            sock.set_timeout(Some(smoltcp::time::Duration::from_secs(SYNACK_SECS)));
+            if sock.listen(IpListenEndpoint { addr: Some(local.addr), port: local.port }).is_err() {
+                return TcpDoor::Drop;
+            }
+        }
+    }
+    let h = sockets.add(sock);
+    s.ext_listen.get_or_insert_default().push(h);
+    TcpDoor::Socket(h)
 }
 
 /// 外への TCP のはじめの番号 (Linux の secure_tcp_seq と secure_tcpv6_seq、RFC 6528): 番地とポートの、ひみつの鍵つきの
 /// hash に、64 ns ごとに 1 進む時計を足す。鍵を知らないと、ほかの相手とのつながりの番号は当てられない
 pub fn tcp_isn(local: IpEndpoint, remote: IpEndpoint) -> u32 {
+    (conn_hash(local, remote) as u32).wrapping_add((crate::timer::epoch_ns() >> 6) as u32)
+}
+
+/// 番地とポートの、ひみつの鍵つきの hash
+fn conn_hash(local: IpEndpoint, remote: IpEndpoint) -> u64 {
     static KEY: Bkl<Option<(u64, u64)>> = Bkl::new(None);
     let key = *KEY.get().get_or_insert_with(|| (crate::rand::u64(), crate::rand::u64()));
     let wide = |a: IpAddress| match a {
@@ -9202,7 +9264,7 @@ pub fn tcp_isn(local: IpEndpoint, remote: IpEndpoint) -> u32 {
     b[16..32].copy_from_slice(&wide(local.addr).to_be_bytes());
     b[32..34].copy_from_slice(&remote.port.to_be_bytes());
     b[34..].copy_from_slice(&local.port.to_be_bytes());
-    (crate::rand::siphash(key, &b) as u32).wrapping_add((crate::timer::epoch_ns() >> 6) as u32)
+    crate::rand::siphash(key, &b)
 }
 
 /// tick ごと: 外から受ける listen の口を足す (アプリが accept も poll もしていないあいだに来たものの分)
@@ -9294,7 +9356,6 @@ fn ext_child(u: &InetRef, h: SocketHandle) {
     hash_port(&c, port);
     {
         let mut s = u.borrow_mut();
-        s.ext_seen = true;
         s.acceptq.push_back(c);
     }
     notify(u);

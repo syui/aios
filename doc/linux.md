@@ -372,7 +372,7 @@ kernel/src/inet.rs (Linux の net/ipv4/ と同じ考え):
 - bind の決まりは inet_bind_conflict と udp_lib_lport_inuse。空いたポートは 32768〜60999 (TCP は bind(0) と listen が奇数、
   connect が偶数を先に: test/portparity.c)。1024 より下は root だけ
 - TIME_WAIT と閉じたあとの FIN_WAIT2 は 60 秒。/proc/net/tcp と /proc/net/sockstat は Linux と同じ形 (番地の欄は root でも 0)
-- listen の行列があふれたら SYN を落とし (syncookies なし)、つなぐほうは 1、2、4 ... 秒でやりなおす (6 回で ETIMEDOUT)
+- 中どうしの listen の行列があふれたら SYN を落とし (外からのものは SYN cookies: doc/net.md)、つなぐほうは 1、2、4 ... 秒でやりなおす (6 回で ETIMEDOUT)
 - 自分につなぐ、urgent、FIN と RST の移りかた、SO_LINGER 0、MSG_MORE と TCP_CORK、入れ物の大きさ (SO_SNDBUF 2626560、
   TCP_MAXSEG 32741 から 32768、IP_MTU 65535: Linux 7.3 で測った) も Linux と同じ。listen の前に shutdown(SHUT_WR) した口の子
   は、つながったところで FIN を送る
