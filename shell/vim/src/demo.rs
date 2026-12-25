@@ -27,6 +27,7 @@ const STEP: &[Arg] = &[
 
 const DEMO: &[Arg] = &[
     arg("steps", Objs(STEP), "見せるもの。上から順に。1 つの中は find と say → old を new に → ex → run → keys → wait"),
+    arg("font", Int, "見せているあいだの、端末の字の大きさ (画素。終わったら戻す)。なければ、窓に 96 桁と 26 行が入るところまで大きく。0 なら変えない"),
     arg("pace", Int, "1 文字に何 ms で打つか (既定 35)"),
     arg("voice", Bool, "false なら、声なしで字幕だけ"),
     arg("stop", Bool, "やめる (いましていることが終わったら)"),
@@ -50,6 +51,10 @@ const POINT: Duration = Duration::from_millis(1500);
 const BREATH: Duration = Duration::from_millis(500);
 /// 字が端末に出るのを待つ時間
 const APPEARS: Duration = Duration::from_millis(1000);
+/// 見せるときの字の大きさ: 窓にこれだけの桁と行が入るところまで。これより大きくはせず、変わりが少なければ、そのまま
+const FITS: (u32, u32) = (96, 26);
+const LARGE: u32 = 48;
+const WORTH: u32 = 3;
 const TICK: Duration = Duration::from_millis(20);
 /// わくは、ことばが出るまでに (声ができるのを待つあいだに) 消えないように、このたびに出しなおす (aiwm は 4 秒で消す)
 const AGAIN: Duration = Duration::from_secs(2);
@@ -226,6 +231,12 @@ fn pick(all: &[aiwm::Place], n: usize, spot: &Spot) -> Option<[i32; 4]> {
     mine.into_iter().filter(|p| row(p) == spot.row).min_by_key(|p| off(p)).map(|p| p.at)
 }
 
+/// 窓 w で見せるときの字の大きさ (変えないなら None)
+fn larger(w: &aiterm::Window) -> Option<u32> {
+    let px = (w.font * w.cols / FITS.0).min(w.font * w.rows / FITS.1).min(LARGE);
+    (px >= w.font + WORTH).then_some(px)
+}
+
 /// pid と、その親をさかのぼったもの (vim のいる端末を見つける)
 fn parents(mut pid: i64) -> Vec<i64> {
     let mut out = vec![];
@@ -282,6 +293,10 @@ impl Demo {
     fn start(v: &Value, me: &Arc<Mutex<Me>>) -> Result<Demo, String> {
         let a = &v["args"];
         let mut all = steps(a, whereabouts(v)?.1)?;
+        let font = match &a["font"] {
+            Value::Null => None,
+            px => Some(px.as_u64().and_then(|px| u32::try_from(px).ok()).filter(|px| *px == 0 || (8..=96).contains(px)).ok_or("font: 8 to 96, or 0 (as it is)")?),
+        };
         let (server, notes) = {
             let me = &mut *me.lock().unwrap();
             // vim がなければ、はじめのファイルで起こす (まだ何も変えない)
@@ -298,7 +313,7 @@ impl Demo {
             (server, notes)
         };
         let d = Demo { stop: Arc::default(), at: Arc::new(AtomicUsize::new(1)), of: all.len(), end: Arc::default() };
-        let mut show = Show { v: v.clone(), server, voice: a["voice"] != false, pace: a["pace"].as_u64().unwrap_or(PACE), stop: d.stop.clone(), at: d.at.clone(), notes, frame: None, dark: vec![], runs: vec![] };
+        let mut show = Show { v: v.clone(), server, voice: a["voice"] != false, pace: a["pace"].as_u64().unwrap_or(PACE), font, stop: d.stop.clone(), at: d.at.clone(), notes, frame: None, dark: vec![], runs: vec![] };
         let (me, end) = (me.clone(), d.end.clone());
         std::thread::spawn(move || {
             let r = show.all(&all, &mut me.lock().unwrap());
@@ -327,6 +342,7 @@ struct Show {
     server: String,
     voice: bool,
     pace: u64,
+    font: Option<u32>,
     stop: Arc<AtomicBool>,
     at: Arc<AtomicUsize>,
     notes: Vec<String>,
@@ -368,10 +384,11 @@ impl Show {
         // 画面がなければ (ssh の先の vim など)、わくなしで
         let screen = aiwm::ask("see\n").map(drop).map_err(|e| self.notes.push(format!("no frames and no words on the screen: {}", e))).is_ok();
         let mut r = json!({ "done": all.len(), "of": all.len() });
+        let was = self.enlarge();
         for (n, x) in all.iter().enumerate() {
             self.at.store(n + 1, Relaxed);
-            let was = if self.stopped() { Err("stopped, as asked".into()) } else { self.one(n + 1, x, screen, me) };
-            if let Err(e) = was {
+            let done = if self.stopped() { Err("stopped, as asked".into()) } else { self.one(n + 1, x, screen, me) };
+            if let Err(e) = done {
                 r["done"] = json!(n);
                 r["error"] = json!(format!("step {}: {}", n + 1, e));
                 break;
@@ -379,6 +396,12 @@ impl Show {
         }
         if screen {
             self.frame(None);
+        }
+        if let Some(w) = was {
+            self.hold(BREATH);
+            if let Err(e) = self.resize(&w.name, w.font) {
+                self.notes.push(e);
+            }
         }
         let _ = tell(&self.v, json!({ "server": self.server }), me).map(|now| {
             for k in ["file", "line", "mode", "modified", "check", "errors"] {
@@ -397,6 +420,35 @@ impl Show {
             r["note"] = json!(self.notes.join("; "));
         }
         r
+    }
+
+    /// vim のいる端末の字を大きく。変えたら、もとの窓 (vim がどの端末にいるかわからなければ、そのまま)
+    fn enlarge(&mut self) -> Option<aiterm::Window> {
+        let of = |me: &Show| aiterm::window_of(&parents(ask(&me.server, "AishVimSpot('', 0, 0, 0)").ok()?["pid"].as_i64()?));
+        let w = if self.font == Some(0) { return None } else { of(self) };
+        if w.is_none() && self.font.is_some() {
+            self.notes.push("font: the vim is not in an aiterm that can change it".into());
+        }
+        let w = w?;
+        let px = self.font.or_else(|| larger(&w)).filter(|px| *px != w.font)?;
+        match self.resize(&w.name, px) {
+            Ok(()) => Some(w),
+            Err(e) => {
+                self.notes.push(e);
+                None
+            }
+        }
+    }
+
+    /// 端末の字の大きさを変えて、vim がその大きさに描きなおすのを待つ
+    fn resize(&self, name: &str, px: u32) -> Result<(), String> {
+        let w = aiterm::font(name, px)?;
+        let t0 = Instant::now();
+        let size = (Some(w.cols.into()), Some(w.rows.into()));
+        while t0.elapsed() < APPEARS && ask(&self.server, "AishVimSpot('', 0, 0, 0)").is_ok_and(|v| (v["columns"].as_u64(), v["lines"].as_u64()) != size) {
+            std::thread::sleep(TICK);
+        }
+        Ok(())
     }
 
     fn one(&mut self, n: usize, x: &Step, screen: bool, me: &mut Me) -> Result<(), String> {
@@ -593,6 +645,14 @@ mod tests {
         let (all, notes) = go(json!([{ "old": "let a = 1;\nshow(a);", "new": "let a = 2;\nshow(a);" }]), "").unwrap();
         assert_eq!(all[0].edit.as_ref().unwrap().1, "    let a = 2;\n    show(a);");
         assert!(notes[0].starts_with("step 1: "), "{:?}", notes);
+    }
+
+    #[test]
+    fn how_large() {
+        let w = |font, cols, rows| larger(&aiterm::Window { name: "1".into(), pid: 1, font, cols, rows });
+        // 96 桁か 26 行の、先に足りなくなるほうまで
+        assert_eq!((w(16, 192, 60), w(16, 384, 50), w(16, 127, 39)), (Some(32), Some(30), Some(21)));
+        assert_eq!((w(16, 900, 300), w(16, 100, 40), w(16, 80, 24), w(30, 100, 27)), (Some(LARGE), None, None, None));
     }
 
     #[test]
