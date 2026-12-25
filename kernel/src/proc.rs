@@ -3928,7 +3928,7 @@ pub fn unshare(flags: u64) -> Result<i64, i64> {
     }
     if empty {
         p.files().set_root(String::new());
-        p.files().set_cwd("/".into());
+        p.files().set_cwd(String::new());
     }
     Ok(0)
 }
@@ -4032,7 +4032,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
         let _p = crate::debug::span("proc:fork_files");
         let mut f = parent.files().clone();
         if has(CLONE_EMPTY_MNTNS) {
-            (f.root, f.cwd, f.cwd_ino) = (String::new(), "/".into(), None);
+            (f.root, f.cwd, f.cwd_ino) = (String::new(), String::new(), None);
             f.cwd_seen.set(0);
         }
         Shared::new(f)
