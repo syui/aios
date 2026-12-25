@@ -33,6 +33,8 @@ want glslangValidator glslang-tools
 want wayland-scanner libwayland-bin
 want qemu-aarch64-static qemu-user-static
 want qemu-system-aarch64 qemu-system-arm
+want qemu-system-x86_64 qemu-system-x86
+[ -f /usr/share/OVMF/OVMF_CODE_4M.fd ] || need="$need ovmf"
 want mcopy mtools
 want mkfs.vfat dosfstools
 want sfdisk fdisk
@@ -71,16 +73,18 @@ if [ -n "$py" ]; then
 fi
 
 if command -v rustup >/dev/null 2>&1; then
-  for t in aarch64-unknown-linux-musl aarch64-unknown-none-softfloat; do
+  for t in aarch64-unknown-linux-musl aarch64-unknown-none-softfloat aarch64-unknown-uefi x86_64-unknown-linux-musl x86_64-unknown-none x86_64-unknown-uefi; do
     rustup target list --installed | grep -qx "$t" || rustup target add "$t"
   done
+  # x86_64 のカーネルは core ごと建て (bin/kernel-x86.sh)、NVIDIA の部品を llvm の道具でつなぐ (kernel/nvidia/build.sh)
+  rustup component add rust-src llvm-tools
 fi
 if [ -n "$firefox" ] && ! command -v cbindgen >/dev/null 2>&1; then
   cargo install --locked cbindgen
 fi
 
 miss=
-for c in clang-20 llvm-nm-20 cmake ninja meson pkg-config flex bison glslangValidator qemu-aarch64 qemu-system-aarch64 \
+for c in clang-20 llvm-nm-20 cmake ninja meson pkg-config flex bison glslangValidator qemu-aarch64 qemu-system-aarch64 qemu-system-x86_64 \
   mcopy mkfs.vfat sfdisk mkfs.ext4 debugfs aarch64-linux-gnu-gcc xz zstd unzip bsdtar git gpg; do
   command -v "$c" >/dev/null 2>&1 || miss="$miss $c"
 done

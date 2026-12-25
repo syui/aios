@@ -188,11 +188,27 @@ pkg/c/zig.sh が zig に -ffile-prefix-map を渡して `/usr/src/...` に書き
 
 ## x86_64
 
-`CARCH=x86_64 bin/mkpkg.sh pkg/rust/base` で `repo/x86_64/KIND/` に作り、`CARCH=x86_64 bin/mkrepo.sh` で aios.db を作り、
-`CARCH=x86_64 bin/gitea.sh repo` で ai/repo の x86_64/ に送る (ほかのところは触らない)。x86_64 でも作れるのは、PKGBUILD の
-arch にあるもの。土台 (base aikernel aiboot aiwm と、openssh curl-static less) は、aarch64 と同じ静的な musl のもので、Arch Linux の
-ものは 1 つもない。gitea.sh repo は ai/repo の x86_64/rust、c、desktop、lang を手元の repo/x86_64 のもので置きかえるので、送る前に
-`CARCH=x86_64 bin/fetchpkg.sh KIND --all` (KIND は rust c desktop lang) で、手元にないものを ai/repo からそろえる。
+**いつもは `sh bin/publish.sh` だけでよい** (クラウドからも)。CI が通ったコミットの base、aikernel、aiboot、aish-* を、ai/repo のものが古い
+CPU の分だけ作って送る: aarch64 は aish-pkg で、x86_64 は `bin/mkpkg.sh` で作って `bin/gitea.sh pkg` で。`-n` なら、作るものを言うだけ。
+
+ほかのものや、1 つだけのときは、手で:
+
+```sh
+CARCH=x86_64 bin/mkpkg.sh pkg/rust/aime                  # repo/x86_64/rust/ にできる
+CARCH=x86_64 bin/gitea.sh pkg -n aime                    # 変わるものを見る (送らない)
+CARCH=x86_64 bin/gitea.sh pkg aime                       # 送る。rust のほかは desktop/aikey のように
+```
+
+`gitea.sh pkg` は名ざしのものだけを入れかえるので、ほかのパッケージは手元になくてよい (一覧の aios.db だけを取り、署名を確かめ、書きかえて
+署名しなおす)。ai/repo のもののほうがあとに作られていれば、送らずに止まる。鍵は、クラウドなら `bin/gitea.sh id` が決める ai の副鍵
+(227C231D38916CED)。ap はこの鍵を主鍵と同じに信じる。前の rsa4096 の鍵は使わない (ap が信じない)。
+
+`CARCH=x86_64 bin/gitea.sh repo` は、x86_64/ の rust、c、desktop、lang を手元の repo/x86_64 で**ぜんぶ**置きかえる (手元にないものは
+消える)。パッケージを消すときのほかは要らない。使うなら先に `CARCH=x86_64 bin/fetchpkg.sh KIND --all` (KIND は rust c desktop lang) でそろえ、
+`CARCH=x86_64 bin/mkrepo.sh` で aios.db を作る。
+
+x86_64 でも作れるのは、PKGBUILD の arch にあるもの。土台 (base aikernel aiboot aiwm と、openssh curl-static less) は、aarch64 と同じ静的な
+musl のもので、Arch Linux のものは 1 つもない。
 lang は ailang (ai/lang) で書いたもので、/opt/lang/bin に置いて /usr/bin からリンクする (PATH には足さない)。x86_64 の Linux か aios で、
 コンパイラのパッケージ ailang を入れて作る (pkg/lang/build.sh。ほかのコンパイラなら `AILANG=` で渡す)。AVX2 のある CPU (x86-64-v3) が要り、ないと Illegal instruction で止まる。
 重いもの (pkg/ci.json の arch に x86_64 があるもの: uv、ffmpeg) は CI (.github/workflows/pkg.yml) が ubuntu-24.04 で作ってリリース

@@ -27,6 +27,8 @@ tool() {
 }
 wrap() { printf '#!/bin/sh\nexec %s "$@"\n' "$2" > "$out/bin/$1" && chmod +x "$out/bin/$1"; }
 clang=${CLANG:-clang}
+# clang-20 なら clang++-20
+clangxx=$(echo "$clang" | sed 's/\(-[0-9]*\)\{0,1\}$/++\1/')
 # 間接の分岐と ret は、カーネルの手当て (arch/x86_64/cpuvuln.rs の thunk) を通す
 target="--target=x86_64-unknown-linux-gnu -mretpoline-external-thunk -mfunction-return=thunk-extern"
 wrap cc "$clang $target"
@@ -39,9 +41,9 @@ for a; do
   if [ "\$a" = -c ]; then c=1; fi
   p=\$a
 done
-if [ -z "\$c" ] || [ -z "\$o" ]; then exec ${clang}++ $target "\$@"; fi
+if [ -z "\$c" ] || [ -z "\$o" ]; then exec $clangxx $target "\$@"; fi
 set -e
-${clang}++ $target "\$@" -S -o "\$o.raw"
+$clangxx $target "\$@" -S -o "\$o.raw"
 sed 's/^[[:space:]]*retq[[:space:]]*\$/	jmp	__x86_return_thunk/' "\$o.raw" > "\$o.s"
 exec $clang $target -Wno-unused-command-line-argument -c -x assembler "\$o.s" -o "\$o"
 EOF

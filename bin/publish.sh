@@ -127,9 +127,10 @@ if [ -n "$run" ]; then
   fi
 fi
 
+# ai/repo にある版 (NAME ARCH)
 repo_ver() {
-  curl -fsS "https://git.syui.ai/api/v1/repos/ai/repo/contents/aarch64/rust?ref=main" |
-    json '" ".join(x["name"] for x in d)' | tr ' ' '\n' | sed -n "s/^$1-\(0\.0\.1\.r[0-9]*\.g[0-9a-f]*-[0-9]*\)-aarch64\.pkg\.tar\.zst$/\1/p"
+  curl -fsS "https://git.syui.ai/api/v1/repos/ai/repo/contents/$2/rust?ref=main" |
+    json '" ".join(x["name"] for x in d)' | tr ' ' '\n' | sed -n "s/^$1-\(0\.0\.1\.r[0-9]*\.g[0-9a-f]*-[0-9]*\)-$2\.pkg\.tar\.zst$/\1/p"
 }
 plugins() {
   bash -c 'startdir=$1; . "$1/PKGBUILD"; echo "${_plugins[@]}"' _ "$PWD/pkg/rust/$1"
@@ -148,21 +149,25 @@ now_ver() {
 rev() {
   echo "$1" | sed -n 's/^0\.0\.1\.r\([0-9]*\)\.g.*/\1/p'
 }
-todo=
-for p in base aikernel aiboot aish-code aish-sys aish-ai aish-vim aish-term aish-desk aish-voice aish-notify; do
-  v=$(repo_ver "$p")
-  old=$(echo "$v" | sed -n 's/.*\.g\([0-9a-f]*\)-[0-9]*$/\1/p')
-  if [ -n "$old" ] && git cat-file -e "$old^{commit}" 2>/dev/null && git diff --quiet "$old" HEAD -- $(paths "$p"); then
-    echo "pkg: $p ${v:-?} is up to date"
-  elif [ -n "$old" ] && ! git cat-file -e "$old^{commit}" 2>/dev/null && [ "$(rev "$v")" = "$(rev "$(now_ver "$p")")" ]; then
-    echo "pkg: $p $v is up to date (g$old is not in this history; same r$(rev "$v"), taken as rewritten)"
-  else
-    echo "pkg: $p ${v:-none} -> this commit"
-    todo="$todo $p"
-  fi
-done
-[ -n "$todo" ] || exit 0
-[ -n "$dry" ] && { echo "would: aish-pkg build / test$todo, then push"; exit 0; }
+# ai/repo のものが古いパッケージ (ARCH)
+stale() {
+  for p in base aikernel aiboot aish-code aish-sys aish-ai aish-vim aish-term aish-desk aish-voice aish-notify; do
+    v=$(repo_ver "$p" "$1")
+    old=$(echo "$v" | sed -n 's/.*\.g\([0-9a-f]*\)-[0-9]*$/\1/p')
+    if [ -n "$old" ] && git cat-file -e "$old^{commit}" 2>/dev/null && git diff --quiet "$old" HEAD -- $(paths "$p"); then
+      echo "pkg: $1 $p ${v:-?} is up to date" >&2
+    elif [ -n "$old" ] && ! git cat-file -e "$old^{commit}" 2>/dev/null && [ "$(rev "$v")" = "$(rev "$(now_ver "$p")")" ]; then
+      echo "pkg: $1 $p $v is up to date (g$old is not in this history; same r$(rev "$v"), taken as rewritten)" >&2
+    else
+      echo "pkg: $1 $p ${v:-none} -> this commit" >&2
+      echo "$p"
+    fi
+  done
+}
+todo=$(stale aarch64)
+x86=$(stale x86_64)
+[ -n "$todo$x86" ] || exit 0
+[ -n "$dry" ] && { echo "would: build and send aarch64:" $todo "x86_64:" $x86; exit 0; }
 host=$(rustc -vV | sed -n 's/^host: //p')
 pkg=shell/target/$host/release/aish-pkg
 [ -x "$pkg" ] || (cd shell && cargo build -q --release --locked --target "$host" -p aish-pkg)
@@ -172,10 +177,27 @@ clean() {
   echo "publish: $1 would not be $(git rev-parse --short HEAD): uncommitted changes in its sources ($(echo "$dirty" | awk '{print $2}' | head -5 | tr '\n' ' ')); commit or stash them and run bin/publish.sh again" >&2
   exit 1
 }
-for p in $todo; do
+[ -z "$todo" ] || for p in $todo; do
   clean "$p"
   "$pkg" build "$p" >/dev/null || { echo "publish: aish-pkg build $p failed (build/aish-pkg/build-$p.log)" >&2; exit 1; }
   clean "$p"
   "$pkg" test "$p" | sed -n '2,5p'
 done
-"$pkg" push
+[ -z "$todo" ] || "$pkg" push
+
+# x86_64: 同じコミットの CI の x86_64 が通っているので、作って、作ったものだけを入れかえる (doc/pkg.md の「x86_64」)
+[ -n "$x86" ] || exit 0
+CARCH=x86_64
+CLANG=${CLANG:-$(command -v clang || command -v clang-20 || echo clang)}
+export CARCH CLANG
+mkdir -p build/aish-pkg
+for p in $x86; do
+  clean "$p"
+  log=build/aish-pkg/build-$p-x86_64.log
+  bin/mkpkg.sh "pkg/rust/$p" > "$log" 2>&1 || { tail -20 "$log" >&2; echo "publish: x86_64 $p failed ($log)" >&2; exit 1; }
+  clean "$p"
+  # いま作ったものだけをのこす (送るのは 1 つ)
+  ls -t "repo/x86_64/rust/$p"-[0-9]*-x86_64.pkg.tar.zst | sed 1d | while read -r old; do rm -f "$old"; done
+  ls "repo/x86_64/rust/$p"-[0-9]*-x86_64.pkg.tar.zst
+done
+bin/gitea.sh pkg $x86
