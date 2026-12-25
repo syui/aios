@@ -4349,16 +4349,21 @@ struct Stay {
     /// 見はじめたときの大きなロックの番と時刻 (番が変わっていれば、そのあいだに放している)
     turn: core::sync::atomic::AtomicUsize,
     since: core::sync::atomic::AtomicU64,
+    /// 待っている CPU に渡して、また取った時刻 (まだなら since と同じ)
+    lent: core::sync::atomic::AtomicU64,
     /// スケジューラに、ロックを放して割り込みを受けてから選ぶように頼む印
     air: core::sync::atomic::AtomicBool,
 }
 static STAY: [Stay; MAXCPU] = [const {
     use core::sync::atomic::*;
-    Stay { pages: AtomicU32::new(0), turn: AtomicUsize::new(0), since: AtomicU64::new(0), air: AtomicBool::new(false) }
+    Stay { pages: AtomicU32::new(0), turn: AtomicUsize::new(0), since: AtomicU64::new(0), lent: AtomicU64::new(0), air: AtomicBool::new(false) }
 }; MAXCPU];
 
 /// これより長く大きなロックを持ったままなら、放してゆずる
 const STAY_NS: u64 = 2_000_000;
+/// 待っている CPU があれば、これより長く持っていたところで、ロックだけ渡す (fork のように何度もロックを取るものが、そのたびに
+/// STAY_NS 待たないように)
+const LEND_NS: u64 = 100_000;
 
 /// ユーザーのメモリを 1 ページ写すたびに (vm::PageTable::with_page): 64 ページに 1 度 give_way。写すところはもともと眠ることが
 /// ある (FUSE のページ) ので、借りも、変わるものへの参照も持っていない (AIOS_YIELD=1 のカーネルと fuzz がたしかめる)
@@ -4386,13 +4391,19 @@ pub fn give_way() {
     let (turn, now) = (crate::smp::turn(), crate::timer::uptime_ns());
     if s.turn.swap(turn, Relaxed) != turn {
         s.since.store(now, Relaxed);
+        s.lent.store(now, Relaxed);
         return;
     }
-    let ns = now.saturating_sub(s.since.load(Relaxed));
-    if ns >= STAY_NS {
+    let ns = now.saturating_sub(s.lent.load(Relaxed));
+    if now.saturating_sub(s.since.load(Relaxed)) >= STAY_NS {
         charge(current(), ns);
         s.air.store(true, Relaxed);
         yield_now();
+    } else if ns >= LEND_NS && crate::smp::waited() {
+        charge(current(), ns);
+        crate::smp::unlocked(|| {});
+        s.turn.store(crate::smp::turn(), Relaxed);
+        s.lent.store(crate::timer::uptime_ns(), Relaxed);
     }
 }
 
