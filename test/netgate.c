@@ -228,6 +228,16 @@ int main(int argc, char **argv) {
         printf("%s\n", !e ? b : e == ECONNREFUSED ? "refused" : e == ENETUNREACH ? "unreachable" : strerror(e));
         return e != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "kill1")) { // 1 番を、自分 (1 番なら) と子から止めてみる
+        for (int i = 0; i < 2; i++) {
+            kill(1, SIGTERM);
+            kill(1, SIGKILL);
+            kill(1, SIGSTOP);
+            if (i == 0 && fork()) { wait(0); break; }
+        }
+        printf("alive %d\n", getpid());
+        return 0;
+    }
     unsigned lo = INADDR_LOOPBACK;
     // この機械の外の番地 (なければ 0): 外へ向けた UDP の送り元
     unsigned mine = 0;

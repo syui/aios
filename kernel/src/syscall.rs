@@ -278,7 +278,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         // つづけたときなど)。aios がえらんだちがい (stop-eintr): Linux が EINTR でもどす epoll_pwait、semop、sigtimedwait も。
         // 期限のあるものは、はじめの期限のままで (proc::timeout_at)
         MSGRCV | MSGSND | NANOSLEEP | CLOCK_NANOSLEEP | PPOLL | PSELECT6 | EPOLL_PWAIT | EPOLL_PWAIT2 | SEMOP | SEMTIMEDOP
-        | RT_SIGTIMEDWAIT => (true, false, false),
+        | RT_SIGTIMEDWAIT | RT_SIGSUSPEND => (true, false, false),
         _ => (false, false, false),
     };
     Some(Restart { restartable, sa, always, at: proc::current().call_at })

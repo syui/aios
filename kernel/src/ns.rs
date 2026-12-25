@@ -502,6 +502,11 @@ pub fn child_seen(child: &crate::proc::Proc) -> u32 {
     }
 }
 
+/// いまのプロセスは、t と同じ PID の namespace にいるか
+pub fn sees(t: &crate::proc::Proc) -> bool {
+    t.pid_ns.as_ref().is_some_and(|v| same(&crate::proc::current().pid_ns, v))
+}
+
 /// 見えなければ 0 (getppid など)
 pub fn local_or_0(g: u32) -> u32 {
     to_local(g).unwrap_or(0)

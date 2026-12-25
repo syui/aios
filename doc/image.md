@@ -277,7 +277,7 @@ docker/compose.yml に書いてある守りが、`aibox --image` では何も言
 | `pids_limit` | `--pids-limit 128` | 2048 |
 | `cpus` | `--cpus 1.0` | 限りなし |
 | `ulimits` | `--ulimit nofile=1024[:HARD]` | core だけ 0 |
-| `init: true` | `--init` | なし (CMD が中の 1 番) |
+| `init: true` | `--init` | なし (CMD が中の 1 番: 中からは KILL でも止められない。TERM や Ctrl-C を受けると言っていない CMD は、aibox がかわりにすぐ止める。docker は 10 秒待つ) |
 | `ports` | `-p [IP:]HOST:PORT` | 外からは入れない |
 | `networks` | `--link`、`--allow`、`--net` (compose なら名前で) | 分ける。インターネットへは出られ、この機械のサービスと LAN にはとどかない |
 | `healthcheck`、`restart`、`depends_on` | `aibox compose` (上) | |

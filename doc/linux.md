@@ -328,6 +328,9 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - 孤児のプロセスグループには、SIGTSTP / SIGTTIN / SIGTTOU の止める既定の動作をしない (SIGSTOP は止める)
 - 止まっているあいだにハンドラのあるシグナルと SIGKILL が来たら、ハンドラは呼ばずに終わる (get_signal は
   SIGNAL_GROUP_EXIT を先に見る)
+- PID の namespace の 1 番 (SIGNAL_UNKILLABLE): 受けると言っていない (SIG_DFL の) シグナルは届かない。KILL と STOP は、中から
+  送られたものだけ届かない (外からと、カーネルからのものは届く)。フォールトでは終わる (force_sig_info_to_task)。
+  pause と rt_sigsuspend は、ハンドラを呼ばなければやり直す (ERESTARTNOHAND)。test/pidnsinit.c
 - ユーザーに戻る前に、受けられるシグナルをみな受ける (exit_to_user_mode_loop が do_signal をくり返す): ハンドラの
   わくを重ね (番号の大きいものが先に動く)、ふつうなら終わらせるもの (SIGTERM) があればハンドラを動かさずに終わる。
   止めてためてから SIGCONT でも、マスクを外したときや sigsuspend でも (test/sigpend.c)

@@ -390,14 +390,44 @@ fn hide(write: &[String]) -> Result<(), String> {
 }
 
 static CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-/// SIGTERM のかわりに渡すもの (image の StopSignal。PostgreSQL は SIGINT)
+/// SIGTERM のかわりに 1 番に渡すもの (image の StopSignal。PostgreSQL は SIGINT)
 static STOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(libc::SIGTERM);
 
+/// 中の 1 番の受けないシグナルのかわりに KILL したとき、そのシグナル
+static INSTEAD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// 外で待つほう (wait_child) が、中の 1 番に渡す
 extern "C" fn forward(sig: libc::c_int) {
     let c = CHILD.load(std::sync::atomic::Ordering::Relaxed);
-    if c > 0 {
-        unsafe { libc::kill(c, if sig == libc::SIGTERM { STOP.load(std::sync::atomic::Ordering::Relaxed) } else { sig }) };
+    // 端末の Ctrl-C などは、中にも届いている
+    let tty = [libc::SIGINT, libc::SIGQUIT].contains(&sig);
+    let sig = if sig == libc::SIGTERM { STOP.load(std::sync::atomic::Ordering::Relaxed) } else { sig };
+    if c <= 0 {
+        return;
     }
+    if !takes(c, sig) {
+        INSTEAD.store(sig, std::sync::atomic::Ordering::Relaxed);
+        unsafe { libc::kill(c, libc::SIGKILL) };
+    } else if !tty {
+        unsafe { libc::kill(c, sig) };
+    }
+}
+
+/// 中の 1 番 c は sig を受けるか (受けると言っていないシグナルは、カーネルが 1 番には届けない。それなら待っても止まらない)。
+/// シグナルのハンドラの中なので、メモリの割りあてをしない。読めなければ、受けるものとする
+fn takes(c: libc::pid_t, sig: libc::c_int) -> bool {
+    use std::io::Write;
+    let (mut path, mut buf) = ([0u8; 32], [0u8; 4096]);
+    _ = write!(&mut path[..31], "/proc/{c}/status");
+    let n = unsafe {
+        let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        libc::close(fd);
+        n.max(0) as usize
+    };
+    let mut sets = buf[..n].split(|&b| b == b'\n').filter(|l| [&b"SigBlk"[..], b"SigIgn", b"SigCgt"].iter().any(|k| l.starts_with(k)));
+    let has = |l: &[u8]| l.rsplit(|&b| b == b'\t').next().and_then(|h| u64::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()).is_none_or(|m| m >> (sig - 1) & 1 == 1);
+    n == 0 || sets.any(has)
 }
 
 /// 中から見えるコマンドの引数を消す (外のパスや口の番号が並んでいる)
@@ -467,8 +497,10 @@ fn give(fd: i32, to: Option<&libc::sockaddr_un>, msg: &[u8], fds: &[i32]) -> boo
 
 /// 送られたものだけを渡す (端末の Ctrl-C は、子にもじかに届いている)
 extern "C" fn forward_sent(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
-    if unsafe { (*info).si_code } <= 0 {
-        forward(sig);
+    // 渡す子は 1 番でないので、ふつうに届く
+    let c = CHILD.load(std::sync::atomic::Ordering::Relaxed);
+    if c > 0 && unsafe { (*info).si_code } <= 0 {
+        unsafe { libc::kill(c, sig) };
     }
 }
 
@@ -488,7 +520,6 @@ fn unblock() {
 fn init(child: libc::pid_t, stop: i32, probe: Option<i32>, env: &[(String, String)]) -> ! {
     hide_args();
     CHILD.store(child, std::sync::atomic::Ordering::Relaxed);
-    STOP.store(libc::SIGTERM, std::sync::atomic::Ordering::Relaxed);
     extern "C" fn woke(_: libc::c_int) {}
     let none = unsafe {
         let mut none: libc::sigset_t = std::mem::zeroed();
@@ -597,15 +628,14 @@ fn bind_of(v: &str) -> Result<(String, String, bool), String> {
     Ok((h.display().to_string(), c.to_string(), m == "ro"))
 }
 
-/// 子 (CMD) を待ち、同じ終わりかたで終わる。端末の Ctrl-C などは子にも届くのでここでは無視し、
-/// TERM と HUP (ここだけに来たもの) は子に渡す
+/// 子 (CMD) を待ち、同じ終わりかたで終わる。TERM と HUP (ここだけに来たもの) は子に渡す。端末の Ctrl-C などは子にも届くので、
+/// 子が受けないときだけ、かわりに止める
 fn wait_child(child: libc::pid_t) -> ! {
     CHILD.store(child, std::sync::atomic::Ordering::Relaxed);
     unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-        libc::signal(libc::SIGTERM, forward as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGHUP, forward as *const () as libc::sighandler_t);
+        for s in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+            libc::signal(s, forward as *const () as libc::sighandler_t);
+        }
     }
     loop {
         let mut st = 0;
@@ -617,7 +647,8 @@ fn wait_child(child: libc::pid_t) -> ! {
             std::process::exit(1);
         }
         if r == child && (libc::WIFEXITED(st) || libc::WIFSIGNALED(st)) {
-            end_as(st);
+            let instead = INSTEAD.load(std::sync::atomic::Ordering::Relaxed);
+            end_as(if instead != 0 && libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGKILL { instead } else { st });
         }
     }
 }

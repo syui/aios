@@ -71,6 +71,15 @@ p small run -m 1m $I true &
 p bad run -m 5x $I true &
 p order run --ulimit nofile=9:3 $I true &
 (
+  # 受けると言っていない 1 番も、外からの TERM ですぐ止まる
+  $A $I sleep 96 &
+  a=$!
+  sleep 2
+  kill -TERM $a
+  wait $a
+  echo "rc $?" > term1.out
+) &
+(
   $A --init $I sleep 97 &
   a=$!
   sleep 2
@@ -99,6 +108,7 @@ if [ -n "$NG" ]; then
   p published r/bin/netgate say 127.0.0.1 7100
   p inner r/bin/netgate say 127.0.0.1 80
   p taken run -p 7100:81 $I true
+  p one run $I netgate kill1
   p nolink run $I sh -c 'netgate say 127.0.0.1 7101; netgate say 127.0.0.1 7102; netgate say 10.1.2.3 80; netgate say 169.254.169.254 80'
   p link run --link 7101:7101 --link 7102:5432 $I sh -c 'netgate say 127.0.0.1 7101; netgate say 127.0.0.1 5432'
   p host run --net host $I netgate say 127.0.0.1 7101
@@ -198,10 +208,12 @@ t too-small "$(tail -1 small.out)" "rc 125"
 t bad-size "$(tail -1 bad.out)" "rc 2"
 t bad-ulimit "$(tail -1 order.out)" "rc 2"
 t term "$(o term)" "rc 143"
+t term-no-init "$(o term1)" "rc 143"
 t orphan "$(o orphan)" 0
 if [ -n "$NG" ]; then
   t publish "$(o published)" "$(printf 'published\nrc 0')"
   t publish-only "$(o inner)" "$(printf 'refused\nrc 1')"
+  t first-is-safe "$(o one)" "$(printf 'alive 2\nalive 1\nrc 0')"
   t publish-taken "$(tail -1 taken.out)" "rc 125"
   t net-closed "$(head -4 nolink.out)" "$(printf 'refused\nrefused\nunreachable\nunreachable')"
   t link "$(o link)" "$(printf 'outside\nsecond\nrc 0')"

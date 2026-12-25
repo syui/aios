@@ -939,6 +939,8 @@ pub struct Proc {
     /// PID の namespace (ns.rs。None ははじめのもの) と、その中の番号
     pub pid_ns: Option<alloc::rc::Rc<crate::ns::Pid>>,
     pub vpid: u32,
+    /// PID の namespace の 1 番 (のスレッド): 受けると言っていないシグナルは届かない (Linux の SIGNAL_UNKILLABLE。signal.rs の shielded)
+    pub ns_init: bool,
     pub chan: usize,
     /// 最後に呼んだシステムコールの番号と最初の 2 つの引数 (/proc/threads で見る)
     pub last_sys: (u64, u64, u64),
@@ -1117,6 +1119,7 @@ impl Proc {
         start: 0,
         pid_ns: None,
         vpid: 0,
+        ns_init: false,
         recent: 0,
         nrun: 0,
         slept_at: 0,
@@ -3456,6 +3459,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     if let Some(ns) = &child.pid_ns {
         child.vpid = ns.alloc();
     }
+    child.ns_init = if thread { parent.ns_init } else { child.vpid == 1 };
     child.cred = cred;
     child.sync_cred_work();
     child.comm = parent.comm;
