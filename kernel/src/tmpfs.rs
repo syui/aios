@@ -590,6 +590,11 @@ pub fn parse_data(data: &str) -> Result<Options, i64> {
 }
 
 impl Inode for TmpInode {
+    // ディレクトリの中の 1 つと、呼ぶ人の 1 つ (リンクがいくつもあれば、いつも true)
+    fn others(&self, rc: usize) -> bool {
+        rc > 2
+    }
+
     fn sync_alone(&self) -> bool {
         true
     }

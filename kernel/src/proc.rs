@@ -1399,22 +1399,6 @@ pub fn each_files(mut f: impl FnMut(&mut Files)) {
 }
 
 /// 生きているプロセス (代表スレッド) をみな (Vec を使わない: oom.rs は取れないときに呼ばれる)
-/// マウントの namespace の番号 mnt にいるプロセスの Files (スレッドで分けているものは 1 度だけ: pivot_root)
-pub fn each_files_in_mnt(mnt: u64, mut f: impl FnMut(&mut Files)) {
-    let mut seen: Vec<usize> = Vec::new();
-    for p in live() {
-        if p.state != State::Unused
-            && p.state != State::Zombie
-            && p.cred.ns.mnt_id() == mnt
-            && let Some(files) = &p.files
-            && !seen.contains(&files.id())
-        {
-            seen.push(files.id());
-            f(files.get());
-        }
-    }
-}
-
 /// マウントの namespace mnt のプロセスが使っているパス (先頭 / なし) を f に。Linux でマウントの数を増やしている
 /// もの: 開いたファイル (O_PATH も)、cwd と root、写したファイル (mmap と、動かしているプログラムのセグメント)。
 /// ファイルには inode の id もつける (同じところに重ねたマウントのどれのものか)。umount の EBUSY (vfs::umount) が数える。
@@ -1433,6 +1417,8 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
             let t = files.get();
             // 大きなロックなしの close (file::fast_close_shared) が表を変えている途中でないように
             let _w = t.gate.write();
+            // 分けていない表の close (file::fast_close) は門を通らず、棚のロックの中で外す
+            let _s = t.shelf.hold();
             f(&t.cwd, None);
             f(&t.root, None);
             for fd in t.fds.iter().flatten() {
@@ -1462,6 +1448,84 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
     }
 }
 
+/// パスの書きかえ (rename_paths): いまのパスと、わかればその inode の id と、cwd か root かから、変わるなら新しいパス。cwd に同じ
+/// パスを返したら、そこにあるものが変わった (cwd_ino を引きなおす)
+pub type Rename<'a> = &'a dyn Fn(&str, Option<(usize, u64)>, bool) -> Option<String>;
+
+/// マウントの namespace mnt のプロセスが覚えているパスを f で書きかえる (vfs::renamed、pivot_root、move_mount): cwd と root、開いた
+/// ファイル、写したファイル、動かしているプログラム。dirs は、変わるもののあるディレクトリの印 (vm::dir_bit。空なら写したものは
+/// みな見る)。apply がなければ何も変えずに、変わるものがあるかだけを答える (1 つ見つけたら終わる)。apply は
+/// membarrier::stopped の中で: 大きなロックなしの道は、分けていない表の cwd とパスを、門を通らずに読む。もう使わない inode は
+/// apply に入れる (捨てると眠るかもしれないので、stopped を出てから)
+pub fn rename_paths(mnt: u64, dirs: &[u8], f: Rename, apply: Option<&mut Vec<crate::vfs::InodeRef>>) -> bool {
+    let mut unused = Vec::new();
+    let (apply, old) = (apply.is_some(), apply.unwrap_or(&mut unused));
+    let (mut tables, mut spaces): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+    // 同じ OpenFile がいくつもの表にある (fork、dup): 入れかえのとき、2 度変えるともどってしまう
+    let mut done: Vec<*const u8> = Vec::new();
+    let mut hit = false;
+    let mut open = |of: &FileRef| {
+        let key = Rc::as_ptr(of) as *const u8;
+        if done.contains(&key) || !crate::file::rename_path(of, f, apply) {
+            return false;
+        }
+        done.push(key);
+        true
+    };
+    for p in live() {
+        if p.state == State::Zombie || p.cred.ns.mnt_id() != mnt {
+            continue;
+        }
+        if let Some(files) = &p.files
+            && !tables.contains(&files.id())
+        {
+            tables.push(files.id());
+            let t = files.get();
+            let _w = t.gate.write();
+            let _s = t.shelf.hold();
+            if let Some(n) = f(&t.cwd, t.cwd_ino.as_ref().map(|i| i.id()), true) {
+                hit = true;
+                if apply {
+                    if n == t.cwd {
+                        old.extend(t.cwd_ino.take());
+                    }
+                    t.cwd = n;
+                    t.cwd_seen.set(0);
+                }
+            }
+            if let Some(n) = f(&t.root, None, true) {
+                hit = true;
+                if apply {
+                    t.root = n;
+                }
+            }
+            for fd in t.fds.iter().flatten() {
+                hit |= open(&fd.file);
+            }
+        }
+        if let Some(mm) = &p.mm
+            && !spaces.contains(&mm.id())
+        {
+            spaces.push(mm.id());
+            let m = mm.get();
+            if let Some(n) = f(&m.exe, Some(m.exe_id), false) {
+                hit = true;
+                if apply {
+                    m.exe = n;
+                }
+            }
+            for of in &m.files {
+                hit |= open(of);
+            }
+            hit |= m.pt.rename_vmas(dirs, f, &mut open, apply);
+        }
+        if hit && !apply {
+            return true;
+        }
+    }
+    hit
+}
+
 /// 生きているプロセスの fd の表にある開いたファイルをみな f に (表ごとに 1 度。listns が nsfs の口を数える)。借りられない
 /// もの (いま使っている途中) はとばす
 pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
@@ -1475,7 +1539,9 @@ pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
         {
             tables.push(files.id());
             let t = files.get();
+            // each_path_in_mnt と同じ
             let _w = t.gate.write();
+            let _s = t.shelf.hold();
             for fd in t.fds.iter().flatten() {
                 if let Ok(of) = fd.file.try_borrow() {
                     f(&of);

@@ -742,6 +742,23 @@ fn place_locked(fds: &mut [Option<proc::Fd>], shelf: &Shelf, slot: Slot, file: F
     fd
 }
 
+/// 開いたときのパスを map で書きかえる (proc::rename_paths)。変わる (apply なら変えた) なら true。使っている途中 (借りている) のものは
+/// そのまま
+pub fn rename_path(f: &FileRef, map: proc::Rename, apply: bool) -> bool {
+    let Ok(of) = f.try_borrow() else { return false };
+    let Some(new) = of.node().and_then(|(i, p)| map(p, Some(i.id()), false)) else { return false };
+    drop(of);
+    if !apply {
+        return true;
+    }
+    let Ok(mut of) = f.try_borrow_mut() else { return false };
+    let of = &mut *of;
+    if let (Kind::Inode(_, p), _) | (_, Some((_, p))) = (&mut of.kind, &mut of.fifo) {
+        *p = new;
+    }
+    true
+}
+
 /// 門に入る (ほかのスレッドと表を分けているとき)。表を変えている人 (大きなロックの中の close、dup2 など。すぐ終わる) が
 /// いれば、終わるのを待つ (とっておいた fd に置くのは、やめられない)。ext4 のロックを持って呼んではいけない (proc::Gate)
 pub fn gate_wait(files: &proc::Shared<proc::Files>) -> Option<crate::proc::GateRead<'_>> {

@@ -104,6 +104,15 @@ fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で L
   持ち (proc::Files の cwd_ino: Linux の fs->pwd のかわり)、そのリンクの数が 0 なら消えたもの。大きなロックなしの getcwd
   (file::fast_getcwd) は、ディレクトリが消えていなければ (vfs::dirs_gone) そのまま。aish の pwd も bash と同じく、消された
   ディレクトリでは -P がしくじり、-L (既定) は $PWD。test/getcwd.c は root で ext4 と tmpfs で Linux と 18 行同じ
+- 名前を変えたとき: Linux は cwd、開いたもの、写したもの、マウント先を dentry で持つので、上のディレクトリの名前が変わっても
+  ついていく。aios はパスの文字でも覚えているので、rename のあとで、その名前を覚えている人の文字をみな書きかえる
+  (vfs::renamed): プロセスの cwd と root、開いたファイル、maps の名前、動かしているプログラム (proc::rename_paths)、マウント先と
+  bind のもと。mount の namespace ごとに、そこから見える名前で。大きなロックなしの道が読んでいる途中で変わらないように、変わる
+  ものがあるときだけ、ほかの CPU を安全なところに止めてから (membarrier::stopped: Linux の stop_machine)。ディレクトリでないものは、
+  だれかが持っているときだけ見る (Inode::others)。写したものは、上のディレクトリのまとめ (PageTable の name_dirs) で、かかわりの
+  ない表を飛ばす。pivot_root と move_mount も同じ書きかえ。ソケットで送っている途中の fd (SCM_RIGHTS) の名前だけは前のまま
+- /proc の fd、cwd、root、exe、maps の名前は、読む人の根 (chroot) から (vfs::seen: Linux の d_path)。根の外のものは、はじめの根から
+- test/dirmove.c は ext4 と tmpfs で Linux と同じ
 - aios は fs_struct を fd の表といっしょに持つので、「fs を分けている」は fd の表を分けているか (CLONE_FILES だけで分けた子も)
 
 ### chroot と fchroot
@@ -524,12 +533,12 @@ idmap。test/statmount.c は root で Linux と 27 行同じ。
 
 may_mount (EPERM)、new_root と put_old をたどり、Linux の do_pivot_root と同じ順で EBUSY と EINVAL。aios のマウントは「ディレクトリ
 の id にかぶせる」もので、パスは文字なので、表を組みかえる: new のマウント (N) を根のマウント (R) のいたところへ、R を put_old に
-かぶせ (重ねたもの (".", ".") は R が上)、ほかのマウントのパスも、その namespace のプロセスの cwd と root の文字も書きかえる。
+かぶせ (重ねたもの (".", ".") は R が上)、ほかのマウントのパスも、その namespace のプロセスが覚えている文字 (cwd、root、開いたもの、maps) も書きかえる (vfs::renamed と同じしくみ)。
 根が namespace の / なら、N がその namespace の根になる (vfs::MountNs の top)。bwrap や runc の pivot_root(".", ".") と
 umount2(".", MNT_DETACH) が通る。
 
 ちがい: はじめの namespace の / からは EINVAL (aios がえらんだもの: Linux はふつうの / ならできるが、aios の大きなロックなしの道
-(statc、fastdir) は、はじめの namespace の / を ROOT と見ているので)。開いている fd のパスの文字は書きかえない。
+(statc、fastdir) は、はじめの namespace の / を ROOT と見ているので)。
 test/pivotroot.c (chroot したマウントの中) と test/pivotns.c (namespace の /) は root で Linux と 11 行、6 行同じ。
 
 ### umount
@@ -541,6 +550,10 @@ vfs::umount。Linux の do_umount と propagate_mount_busy のように、下の
 - MNT_DETACH は使っていても下のものといっしょに外す (開いた fd はそのまま読める: Linux の umount_tree)
 - MNT_FORCE は、外せるかを見る前にファイルシステムに知らせる (Linux の umount_begin: Inode::umount_begin。FUSE はつながりを
   切る。tmpfs と ext4 は何もしない: Linux も umount_begin がない)
+- マウント先そのもの (かぶせてあるディレクトリやファイル) の rename (元も先も、入れかえも)、rmdir、unlink は EBUSY (vfs::mounts_on:
+  Linux の is_local_mountpoint)。同じ inode のほかの名前は消せる。ほかの namespace でだけマウント先なら、消えて、そこのマウントは
+  外れる (vfs::detach_mounts)。上のディレクトリの名前を変えると、マウントもついていく (vfs::renamed)。Mount はマウント先の inode を
+  持つので (Mount::on)、大きなロックなしの unlink も消さない。test/mvmount.c は root で ext4 と tmpfs で Linux と同じ
 - MNT_EXPIRE は 1 回目に印をつけて EAGAIN、2 回目に外す (使っていれば EBUSY)
 - UMOUNT_NOFOLLOW を見て、知らない flags は EINVAL
 - ないもの: たどるたびに MNT_EXPIRE の印を消すこと (Linux の mntput)、装置 (/dev/null など)、名前のあるパイプ、bind した

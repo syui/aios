@@ -1963,7 +1963,7 @@ fn fd_link(dirfd: i64, path: &str) -> Option<file::FileRef> {
     }
     let files = proc::current().files();
     if dirfd == AT_FDCWD {
-        return if near(&files.cwd) { fd_link_at(&files.cwd, path) } else { None };
+        return if near(&files.cwd) { fd_link_at(&files.cwd.clone(), path) } else { None };
     }
     let dir = match &files.get(dirfd as u64)?.borrow().kind {
         Kind::Inode(_, p) if near(p) => p.clone(),
@@ -2418,6 +2418,7 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
         });
     }
     sticky_ok(&c, &parent, &name)?;
+    let mounts = vfs::mounts_on(&parent, &name, &full, Some(flags & AT_REMOVEDIR != 0))?;
     break_deleg(&parent)?;
     if flags & AT_REMOVEDIR == 0
         && file::LEASES.load(core::sync::atomic::Ordering::Relaxed) != 0
@@ -2433,6 +2434,7 @@ pub fn unlinkat(dirfd: i64, pathp: usize, flags: u64) -> R {
     if let Some(id) = held {
         vfs::forget_gone(id);
     }
+    vfs::detach_mounts(&mounts);
     let dir = flags & AT_REMOVEDIR != 0;
     if dir {
         vfs::dir_gone();
@@ -2615,6 +2617,9 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     if odir != ndir {
         break_deleg(&np)?;
     }
+    // マウント先 (Linux の vfs_rename の is_local_mountpoint)
+    let above = vfs::mounts_on(&op, &oname, &ofull, None)?;
+    let mounts = if target.is_some() { vfs::mounts_on(&np, &nname, &nfull, None)? } else { Vec::new() };
     if !moving.meta().is_dir() {
         break_deleg(&moving)?;
     }
@@ -2623,12 +2628,20 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     {
         break_deleg(t)?;
     }
+    // 名前を変えたものを、文字のパスで覚えている人がいるかもしれないか (vfs::renamed): ディレクトリはいつも (中のものも)、ほかは
+    // だれかが持っているか、ほかの namespace でのマウント先のときだけ
+    let known = |i: &InodeRef, mounted: bool| mounted || i.meta().is_dir() || i.others(alloc::rc::Rc::strong_count(i));
     if flags & RENAME_EXCHANGE != 0 {
         op.exchange(&oname, &np, &nname)?;
         // 2 つの名前の覚えも捨てる (ふつうの rename と同じ。残すと、入れかえる前の inode を持ったままになり、
         // あとで消しても片づかない: orphan のまま残った)
         vfs::forget(&ofull);
         vfs::forget(&nfull);
+        let other = target.as_ref().unwrap();
+        let both = [vfs::Moved { from: &ofull, to: &nfull, ino: &moving }, vfs::Moved { from: &nfull, to: &ofull, ino: other }];
+        if both.iter().any(|m| known(m.ino, !above.is_empty() || !mounts.is_empty())) {
+            vfs::renamed(&both);
+        }
         // Linux と同じく 2 回 (それぞれの cookie で)
         for (from_dir, from, to_dir, to, ino) in [(&op, &oname, &np, &nname, &moving), (&np, &nname, &op, &oname, target.as_ref().unwrap())] {
             inotify::rename(from_dir, from, to_dir, to, ino, None);
@@ -2640,6 +2653,10 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     op.rename(&oname, &np, &nname)?;
     vfs::forget(&ofull);
     vfs::forget(&nfull);
+    vfs::detach_mounts(&mounts);
+    if known(&moving, !above.is_empty()) {
+        vfs::renamed(&[vfs::Moved { from: &ofull, to: &nfull, ino: &moving }]);
+    }
     inotify::rename(&op, &oname, &np, &nname, &moving, replaced.as_ref());
     if let Some(r) = replaced
         && (r.meta().is_dir() || r.meta().nlink == 0)
@@ -3937,7 +3954,7 @@ pub fn getcwd(buf: usize, len: usize) -> R {
     let gone = vfs::dirs_gone();
     if files.cwd_seen.get() != gone {
         if files.cwd_ino.is_none() {
-            files.cwd_ino = vfs::cwd_inode(&files.cwd).ok().filter(|i| i.meta().is_dir());
+            files.cwd_ino = vfs::cwd_inode(&files.cwd.clone()).ok().filter(|i| i.meta().is_dir());
         }
         if !files.cwd_ino.as_ref().is_some_and(|i| i.meta().nlink != 0) {
             return Err(-ENOENT);
@@ -3967,7 +3984,8 @@ pub fn getcwd(buf: usize, len: usize) -> R {
 pub fn chdir(pathp: usize) -> R {
     let path = user_str(pathp)?;
     let files = proc::current().files();
-    let (full, ino) = vfs::lookup(&files.cwd, &path, true)?;
+    // 引くあいだに眠ると、ほかのスレッドの chdir や、ほかの人の rename (vfs::renamed) が cwd の文字を入れかえる
+    let (full, ino) = vfs::lookup(&files.cwd.clone(), &path, true)?;
     if !ino.meta().is_dir() {
         return Err(-ENOTDIR);
     }
@@ -3987,7 +4005,7 @@ pub fn chroot(pathp: usize) -> R {
     let path = user_str(pathp)?;
     let files = proc::current().files();
     // Linux と同じ順: 引く、ディレクトリか、通れるか (MAY_EXEC)、CAP_SYS_CHROOT
-    let (full, ino) = vfs::lookup(&files.cwd, &path, true)?;
+    let (full, ino) = vfs::lookup(&files.cwd.clone(), &path, true)?;
     if !ino.meta().is_dir() {
         return Err(-ENOTDIR);
     }
@@ -4236,7 +4254,7 @@ pub fn pivot_root(newp: usize, oldp: usize) -> R {
         return Err(-ENOTDIR);
     }
     let root = files.root.clone();
-    vfs::pivot_root(&root, &new, &old, oi.id())?;
+    vfs::pivot_root(&root, &new, &old, &oi)?;
     Ok(0)
 }
 

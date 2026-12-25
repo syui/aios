@@ -218,6 +218,9 @@ membarrier(2) (membarrier.rs) も大きなロックなしで答える: 頼んだ
 バリアを通る)。test/membarrier.c は Linux の答えとくらべ、走っているスレッドに割り込みが届くことを時間で見る (何もせずに 0 を返す
 membarrier でも、順番のテストはまず落ちないので)。
 
+同じ頼みで、ほかの CPU をその 3 か所に止めておくこともできる (membarrier::stopped。Linux の stop_machine): 大きなロックなしの道が
+門を通らずに読むもの (分けていない fd の表の cwd と、開いたファイルのパス) を書きかえるとき (vfs::renamed)。
+
 ### だれが守るか (kernel/src/cell.rs)
 
 `static mut` には Rust のコンパイラが何も言わないので、大きなロック (BKL) を外した道 (syscall::fast、ロックなしの

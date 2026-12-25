@@ -7424,6 +7424,11 @@ impl ExtInode {
 }
 
 impl Inode for ExtInode {
+    fn others(&self, rc: usize) -> bool {
+        let _b = book();
+        rc > 1 || self.fs.users.borrow().get(&self.ino).is_some_and(|&n| n > 1)
+    }
+
     fn ready(&self, what: Soon) {
         crate::vm::free_room(0);
         crate::proc::io_restart(|| {

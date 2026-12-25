@@ -1256,7 +1256,10 @@ fn fd_target(pid: u32, n: usize) -> Result<String, i64> {
     let p = leader(pid)?;
     let (f, _) = p.files().get_other(n as u64).ok_or(-ENOENT)?;
     let f = f.borrow();
-    let d = f.describe();
+    let d = match f.node() {
+        Some((i, p)) if !i.as_any().is::<crate::ns::NsInode>() => crate::vfs::seen(p),
+        _ => f.describe(),
+    };
     // 消したファイル (リンクが 0) は " (deleted)" つき (Linux の d_path: d_unlinked)
     Ok(match f.node() {
         Some((i, _)) if i.meta().nlink == 0 && !d.ends_with(" (deleted)") => alloc::format!("{} (deleted)", d),
@@ -1828,21 +1831,21 @@ impl Inode for ProcInode {
                 let l = leader(pid)?;
                 let pt = &l.mm().pt;
                 let _h = pt.hold();
-                pt.file_map(s, e).map(|m| m.2).ok_or(-ENOENT)
+                pt.file_map(s, e).map(|m| crate::vfs::seen(&m.2)).ok_or(-ENOENT)
             }
-            Node::Cwd(pid) => Ok(format!("/{}", leader(pid)?.files().cwd)),
-            // chroot していれば、その場所 (pidof はこれが自分と同じものだけ探す)
+            Node::Cwd(pid) => Ok(crate::vfs::seen(&leader(pid)?.files().cwd)),
+            // chroot していれば、その場所 (pidof はこれが自分と同じものだけ探す)。読む人も同じ根なら /
             // failfs の根 (fchroot の FD_FAILFS_ROOT) は Linux の failfs_dname と同じ名前
             Node::RootLink(pid) => {
                 let l = leader(pid)?;
                 let root = &l.files().root;
-                Ok(if root == crate::vfs::FAILFS { "failfs:/".into() } else { format!("/{}", root) })
+                Ok(if root == crate::vfs::FAILFS { "failfs:/".into() } else { crate::vfs::seen(root) })
             }
             Node::Exe(pid) => {
                 let p = leader(pid)?;
                 // カーネルのスレッドにはプログラムがない (Linux も ENOENT)
                 p.mm.as_ref().filter(|_| !p.kthread).ok_or(-ENOENT)?;
-                Ok(format!("/{}", p.mm().exe))
+                Ok(crate::vfs::seen(&p.mm().exe))
             }
             Node::Fd(pid, n) => fd_target(pid, n),
             Node::NsLink(pid, k) => {
