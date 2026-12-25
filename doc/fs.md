@@ -116,6 +116,9 @@ Inode の encode_fh / decode_fh (Linux の export_operations)。
 - open_by_handle_at は CAP_DAC_READ_SEARCH (EPERM) が要り、mount_fd のあるマウントで解く: ext4 は番号から (予約、数をこえる、
   消したもの、generation のちがいは ESTALE)、tmpfs は根から名前をさがす。開いたものにつけるパスは、tmpfs はさがしたもの、ほかは
   パスの覚え、ディレクトリは .. をたどってマウントの根まで (名前を変えたあとも新しいパス)
+- pidfd (pidfd.rs の from_handle: 番号の 8 バイト、FILEID_KERNFS) と nsfs の口 (ns.rs の from_handle: struct nsfs_file_handle) も。
+  mount_fd は、その仲間の口か、FD_PIDFS_ROOT (-10002) と FD_NSFS_ROOT (-10003: Linux 6.17)。権利は要らず、見えるものだけ
+  (片づけられたプロセス、使われていない namespace は ESTALE)。test/fdroot.c は Linux 7.4 と同じ
 - まだないもの: ユーザーの namespace の中の CAP_SYS_ADMIN でよい場合 (may_decode_fh の HANDLE_CHECK_SUBTREE)
 
 fanotify の FID も同じハンドル。test/fhandle.c は ext4 と tmpfs で Linux と 22 行同じ (root でも)。

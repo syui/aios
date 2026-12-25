@@ -4759,7 +4759,6 @@ const ESTALE: i64 = 116;
 /// 種類 255 を書いて EOVERFLOW。mount_id は statx の stx_mnt_id (UNIQUE なら 64 ビットの番号)
 pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, flags: u64) -> R {
     const EOPNOTSUPP: i64 = 95;
-    const EOVERFLOW: i64 = 75;
     const AT_SYMLINK_FOLLOW: u64 = 0x400;
     if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH | AT_HANDLE_FID | AT_HANDLE_MNT_ID_UNIQUE | AT_HANDLE_CONNECTABLE) != 0 {
         return Err(crate::why::inval());
@@ -4782,9 +4781,14 @@ pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, 
         } else {
             let f = file_of(dirfd as u64)?;
             let b = f.borrow();
-            match b.node() {
-                Some((i, p)) => (p.here().trim_start_matches('/').into(), i.clone()),
-                None => return Err(-EOPNOTSUPP),
+            match (b.node(), &b.kind) {
+                (Some((i, p)), _) => (p.here().trim_start_matches('/').into(), i.clone()),
+                // pidfd (pidfs): 使いまわさない番号の 8 バイト
+                (None, Kind::PidFd(pid)) => {
+                    let room = handle_room(handlep)?;
+                    return handle_out(handlep, midp, flags, room, vfs::PIDFS_MNT, crate::pidfd::FILEID_KERNFS, &(*pid as u64).to_le_bytes());
+                }
+                _ => return Err(-EOPNOTSUPP),
             }
         }
     } else {
@@ -4794,12 +4798,7 @@ pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, 
     if !fid && (!decode || (connectable && !decode_parent)) {
         return Err(-EOPNOTSUPP);
     }
-    let mut hdr = [0u8; 8];
-    proc::current().pt().copy_in(&mut hdr, handlep).ok_or(-EFAULT)?;
-    let room = u32::from_le_bytes(hdr[..4].try_into().unwrap());
-    if room > MAX_HANDLE_SZ {
-        return Err(crate::why::inval());
-    }
+    let room = handle_room(handlep)?;
     let dir = ino.meta().is_dir();
     let parent = if connectable && !dir { Some(vfs::resolve("", dir_of(&full), true)?) } else { None };
     // ファイルシステムのもの。FID でそれがなければ、番号と generation (0) の 8 バイト (Linux の exportfs_encode_inode_fh)
@@ -4808,11 +4807,28 @@ pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, 
         None if fid => (1, [(ino.id().1 as u32).to_le_bytes(), 0u32.to_le_bytes()].concat()),
         None => return Err(-EOPNOTSUPP),
     };
-    let fits = fh.len() as u32 <= room & !3;
-    if fits && connectable {
+    if connectable {
         ty |= FILEID_IS_CONNECTABLE | if dir { FILEID_IS_DIR } else { 0 };
     }
-    let (mnt, _) = vfs::mount_of(&full);
+    handle_out(handlep, midp, flags, room, vfs::mount_of(&full).0, ty, &fh)
+}
+
+/// name_to_handle_at の入れ物の大きさ (handle_bytes)
+fn handle_room(handlep: usize) -> Result<u32, i64> {
+    let mut b = [0u8; 8];
+    proc::current().pt().copy_in(&mut b, handlep).ok_or(-EFAULT)?;
+    let room = u32::from_le_bytes(b[..4].try_into().unwrap());
+    if room > MAX_HANDLE_SZ {
+        return Err(crate::why::inval());
+    }
+    Ok(room)
+}
+
+/// name_to_handle_at の答え: マウントの番号と、ハンドル (種類 ty、中身 fh)。入れ物 (room) に入らなければ、要る大きさと
+/// EOVERFLOW
+fn handle_out(handlep: usize, midp: usize, flags: u64, room: u32, mnt: u64, ty: i32, fh: &[u8]) -> R {
+    const EOVERFLOW: i64 = 75;
+    let fits = fh.len() as u32 <= room & !3;
     if flags & AT_HANDLE_MNT_ID_UNIQUE != 0 {
         out(midp, &vfs::unique_mnt_id(mnt).to_le_bytes())?;
     } else {
@@ -4825,10 +4841,14 @@ pub fn name_to_handle_at(dirfd: i64, pathp: usize, handlep: usize, midp: usize, 
         out(handlep, &o)?;
         return Err(-EOVERFLOW);
     }
-    o.extend_from_slice(&fh);
+    o.extend_from_slice(fh);
     out(handlep, &o)?;
     Ok(0)
 }
+
+/// open_by_handle_at の mount_fd に渡せる、pidfs と nsfs の根 (Linux 6.17 から。口を 1 つも持っていなくても開ける)
+const FD_PIDFS_ROOT: i64 = -10002;
+const FD_NSFS_ROOT: i64 = -10003;
 
 /// open_by_handle_at(mount_fd, handle, flags) (Linux の fs/fhandle.c の handle_to_path と do_handle_open): handle を読み
 /// (EFAULT)、handle_bytes が 0 か 128 をこえる・種類が負か知らない印は EINVAL、mount_fd (AT_FDCWD はいまのディレクトリ。
@@ -4844,16 +4864,38 @@ pub fn open_by_handle_at(mountfd: i64, handlep: usize, flags: u64) -> R {
     if bytes == 0 || bytes > MAX_HANDLE_SZ || ty < 0 || ty & !0xffff & !(FILEID_IS_CONNECTABLE | FILEID_IS_DIR) != 0 {
         return Err(crate::why::inval());
     }
+    let (mut pidfs, mut nsfs) = (mountfd == FD_PIDFS_ROOT, mountfd == FD_NSFS_ROOT);
     let anchor = if mountfd == AT_FDCWD {
         Some(proc::current().files().cwd())
+    } else if pidfs || nsfs {
+        None
     } else {
         let f = file_of(mountfd as u64)?;
         let b = f.borrow();
         match &b.kind {
-            Kind::Inode(_, p) => Some(String::from(p.here().trim_start_matches('/'))),
-            _ => None,
+            Kind::Inode(i, p) => {
+                nsfs = crate::ns::is_nsfs(i);
+                Some(String::from(p.here().trim_start_matches('/')))
+            }
+            k => {
+                pidfs = matches!(k, Kind::PidFd(_));
+                None
+            }
         }
     };
+    // pidfs と nsfs は、だれでも (見えるものだけ。それは解くときに)
+    if pidfs || nsfs {
+        if pidfs {
+            crate::pidfd::handle_flags(flags as u32)?;
+        }
+        let mut fh = vec![0u8; bytes as usize];
+        proc::current().pt().copy_in(&mut fh, handlep + 8).ok_or(-EFAULT)?;
+        if pidfs {
+            return crate::pidfd::from_handle(ty, &fh, flags as u32);
+        }
+        let (name, ino) = crate::ns::from_handle(ty, &fh)?;
+        return open_found(Ok((Spot::nowhere(name), ino)), open_flags(flags)? & !(O_CREAT | O_EXCL | O_TMPFILE), 0);
+    }
     if !cred::current().capable(cred::CAP_DAC_READ_SEARCH) {
         return Err(-cred::EPERM);
     }
