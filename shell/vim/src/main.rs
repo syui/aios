@@ -30,6 +30,7 @@ const VIM: &[Arg] = &[
     arg("pace", Int, "new と keys を打って見せる: 1 文字に何 ms か (new は 10、keys は 60 くらい。人が画面を見ているとき)。なければ一度に"),
     arg("ex", Str, "ex コマンド (w、wa、%s/a/b/g、u、cd DIR など)。出たものは out に"),
     arg("run", Str, "変えたものをみな保存して、このコマンドを vim のいまのディレクトリで動かし、終わるのを待つ (go test、make など。下の窓にも出る)。{status, ms, out, errors (path:行:桁: わけ)}。しくじれば、はじめのエラーの行に移って、まわりのソースも。!! なら前と同じコマンド"),
+    arg("live", Bool, "run を、ソースの右の、本物の端末の窓で (動く絵、色のあるもの、top のようなもの)。out は、終わったとき (running なら、いま) 見えているもの"),
     arg("wait_ms", Int, "run が終わるのを待つ長さ (既定 20000、50000 まで)。過ぎたら running: true。保存したあとの check なら既定 5000)。run なしでこれだけなら、つづきを待つ"),
     arg("stop", Bool, "動いている run を止める"),
     arg("keys", Str, "打つキー (gg=G、ihello<Esc> など。< そのものは <lt>)。さいごに打つ"),
@@ -185,6 +186,7 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     }
     if !run.is_empty() {
         q["run"] = json!(run);
+        q["live"] = json!(a["live"] == true);
     }
     let mut notes = vec![];
     let mut r = match edited(&server, &mut q, &mut notes) {
