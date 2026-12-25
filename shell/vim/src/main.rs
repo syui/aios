@@ -153,7 +153,9 @@ fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
     if !edits.is_empty() {
         // 打って見せるのは、長くても SHOW まで (そのあいだ vim は答えない)
         let n = edits.iter().map(|e| s(e, "new").chars().count()).sum::<usize>().max(1) as u64;
-        q["pace"] = json!(a["pace"].as_u64().unwrap_or(0).min(SHOW.as_millis() as u64 / n));
+        // aish.vim は、直す所ごとに 200 ms、どこを直すかを見せる
+        let most = (SHOW.as_millis() as u64).saturating_sub(200 * edits.len() as u64) / n;
+        q["pace"] = json!(a["pace"].as_u64().unwrap_or(0).min(most));
         q["edits"] = json!(edits);
     }
     if !s(a, "keys").is_empty() {

@@ -145,6 +145,12 @@ r = vim(old='}\n', new='}\n' + '\n'.join(z) + '\n', pace=10)
 check('typed in time where drawing is slow', r.get('changed') == 1 and time.time() - t0 < 6 and vim(lines='4-9')['text'].split('\n') == ['%d\t%s' % (n + 4, x) for n, x in enumerate(z)], (time.time() - t0, r))
 vim(ex='set laststatus& statusline&')
 vim(keys='u')
+# たくさんの所を 1 度に: 所ごとのひと息も、その時間のうち
+put('many', ''.join('%d:\n' % n for n in range(20)))
+t0 = time.time()
+r = vim(file='many', edits=[{'old': '\n%d:\n' % n, 'new': '\n%d:%s\n' % (n, 'm' * 20)} for n in range(1, 20)], pace=40)
+check('many places, in time too', 'error' not in r and time.time() - t0 < 9.5 and vim(lines='1-20')['text'].count('m' * 20) == 19, (time.time() - t0, r))
+vim(ex='bwipeout! | b 1')
 t0 = time.time()
 r = vim(keys='Go# <lt>b> 月<Esc>:let b:n = 5<CR>', pace=50)
 ms = (time.time() - t0) * 1000

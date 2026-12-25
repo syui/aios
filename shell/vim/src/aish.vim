@@ -57,9 +57,10 @@ function! AishVim(a)
       call AishVimOpen(a:a.file, get(a:a, 'at', 0))
     endif
     call AishVimTry(get(a:a, 'edits', []), r)
+    let clock = {'at': reltime(), 'ms': 0, 'pace': get(a:a, 'pace', 0)}
     for e in get(a:a, 'edits', [])
       if has_key(e, 'file') | call AishVimOpen(e.file, 0) | endif
-      call add(seen, AishVimEdit(e.old, e.new, a:a.pace))
+      call add(seen, AishVimEdit(e.old, e.new, clock))
       call AishVimGlow(seen[-1].at, seen[-1].changed)
     endfor
     if !empty(seen) | call AishVimSay('直した: ' . len(seen) . ' か所', 'New', 1500) | endif
@@ -144,7 +145,7 @@ function! AishVimTry(edits, r)
 endfunction
 " old (ぴったり 1 つあることは AishVimTry が見た) を new に。変わった行だけを書くので、u 1 回で戻り、ほかの行のしるしも残る
 " 答えは、変わったところとまわり 2 行 (長ければ、頭と終わりだけ)
-function! AishVimEdit(old, new, pace)
+function! AishVimEdit(old, new, clock)
   " ここで undo を区切る (:help undo-break)。まえに変えたものは、つぎの u で
   let &g:undolevels = &g:undolevels
   let was = getline(1, '$')
@@ -161,18 +162,17 @@ function! AishVimEdit(old, new, pace)
   let gone = len(was) - s - p
   let come = len(now) - s - p
   let both = min([gone, come])
-  if a:pace > 0 | call cursor(min([p + 1, line('$')]), 1) | redraw | sleep 200m | endif
+  if a:clock.pace > 0 | call cursor(min([p + 1, line('$')]), 1) | call AishVimTick(a:clock, 200) | endif
   if gone > both | silent call deletebufline('%', p + both + 1, p + gone) | endif
-  let clock = {'at': reltime(), 'n': 0, 'pace': a:pace}
   for k in range(come)
     if k >= both | call append(p + k, '') | endif
-    if a:pace > 0
-      call AishVimType(p + k + 1, k < both ? was[p + k] : '', now[p + k], clock)
+    if a:clock.pace > 0
+      call AishVimType(p + k + 1, k < both ? was[p + k] : '', now[p + k], a:clock)
     else
       call setline(p + k + 1, now[p + k])
     endif
   endfor
-  if a:pace <= 0 | call cursor(min([p + 1, line('$')]), 1) | endif
+  if a:clock.pace <= 0 | call cursor(min([p + 1, line('$')]), 1) | endif
   let [a, b] = [max([1, p - 1]), min([line('$'), p + come + 2])]
   let r = {'file': expand('%:p'), 'at': p + 1, 'changed': come, 'from': a, 'text': getline(a, b)}
   if b - a > 16
@@ -182,8 +182,19 @@ function! AishVimEdit(old, new, pace)
   endif
   return r
 endfunction
-" n 行目の was を now に: ちがうところだけ消して、1 文字ずつ打って見せる。描くのがおそい機械で遅れたら、その分の字は描かずに
-" (main.rs の待つ時間をこえないように。録画や GPU で重いときも)
+" 打って見せるときの時計を ms 進めて、その時刻まで見せておく。描くのがおそい機械 (録画や GPU で重いときも) で遅れていれば、
+" 描かずに先へ (main.rs の待つ時間をこえないように)
+function! AishVimTick(clock, ms)
+  let a:clock.ms += a:ms
+  if AishVimLeft(a:clock) < 0 | return | endif
+  redraw
+  let left = AishVimLeft(a:clock)
+  if left > 0 | execute 'sleep' left . 'm' | endif
+endfunction
+function! AishVimLeft(clock)
+  return a:clock.ms - float2nr(reltimefloat(reltime(a:clock.at)) * 1000)
+endfunction
+" n 行目の was を now に: ちがうところだけ消して、1 文字ずつ打って見せる
 function! AishVimType(n, was, now, clock)
   let a = split(a:was, '\zs')
   let b = split(a:now, '\zs')
@@ -197,16 +208,10 @@ function! AishVimType(n, was, now, clock)
   let tail = join(b[len(b) - s :], '')
   if p >= len(b) - s | call setline(a:n, a:now) | endif
   for k in range(p, len(b) - s)
-    let a:clock.n += 1
-    let left = a:clock.n * a:clock.pace - float2nr(reltimefloat(reltime(a:clock.at)) * 1000)
-    if left < 0 && k < len(b) - s | continue | endif
     let head = k > 0 ? join(b[: k - 1], '') : ''
     call setline(a:n, head . tail)
-    if left < 0 | continue | endif
     call cursor(a:n, strlen(head) + 1)
-    redraw
-    let left = a:clock.n * a:clock.pace - float2nr(reltimefloat(reltime(a:clock.at)) * 1000)
-    if left > 0 | execute 'sleep' left . 'm' | endif
+    call AishVimTick(a:clock, a:clock.pace)
   endfor
 endfunction
 " ---- 見ている人のために ----
