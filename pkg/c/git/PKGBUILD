@@ -3,8 +3,8 @@
 # git の Rust の部品 (libgitcore、Git 3.0 からは必須) は $CARCH-unknown-linux-musl で作ってつなぐ
 # (Rust の std が使う _Unwind_* は Zig の libunwind)
 pkgname=git
-pkgver=2.56.1
-pkgrel=4
+pkgver=2.98.0
+pkgrel=1
 pkgdesc='Distributed version control system (static, https via curl + mbedTLS)'
 arch=('aarch64' 'x86_64')
 url='https://git-scm.com'
@@ -13,7 +13,7 @@ depends=('ca-certificates')
 makedepends=('rustup')
 backup=(etc/gitconfig)
 source=("https://mirrors.edge.kernel.org/pub/software/scm/git/git-$pkgver.tar.xz")
-sha256sums=('f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f')
+sha256sums=('e47d8a27b093a7f1c3bb7dd0b11af9a9f187b14b62349033f45e7e3c7ad15725')
 
 prepare() {
   rm -rf "git-$pkgver"
