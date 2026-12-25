@@ -144,7 +144,7 @@ rev() {
   echo "$1" | sed -n 's/^0\.0\.1\.r\([0-9]*\)\.g.*/\1/p'
 }
 todo=
-for p in base aikernel aiboot aish-code aish-sys aish-ai aish-vim aish-term aish-voice aish-notify; do
+for p in base aikernel aiboot aish-code aish-sys aish-ai aish-vim aish-term aish-desk aish-voice aish-notify; do
   v=$(repo_ver "$p")
   old=$(echo "$v" | sed -n 's/.*\.g\([0-9a-f]*\)-[0-9]*$/\1/p')
   if [ -n "$old" ] && git cat-file -e "$old^{commit}" 2>/dev/null && git diff --quiet "$old" HEAD -- $(paths "$p"); then

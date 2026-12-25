@@ -26,6 +26,8 @@ pub use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 pub mod aiterm;
+#[path = "../../../user/src/lib/base64.rs"]
+mod base64;
 pub mod fit;
 #[path = "../../../user/src/lib/place.rs"]
 mod place;
@@ -359,24 +361,8 @@ impl Tty {
 
     /// 端末のクリップボードへ (OSC 52)
     pub fn copy(&mut self, text: &str) {
-        self.write(&format!("\x1b]52;c;{}\x07", base64(text.as_bytes())));
+        self.write(&format!("\x1b]52;c;{}\x07", base64::base64(text.as_bytes())));
     }
-}
-
-fn base64(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for ch in b.chunks(3) {
-        let n = (ch[0] as u32) << 16 | (*ch.get(1).unwrap_or(&0) as u32) << 8 | *ch.get(2).unwrap_or(&0) as u32;
-        for k in 0..4 {
-            if k <= ch.len() {
-                out.push(T[(n >> (18 - 6 * k)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// 絞りこんで選ぶ (いまのカーソルの行から下に出す)。空白で区切った語をすべてふくむもの (大文字小文字は

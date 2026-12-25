@@ -1,0 +1,16 @@
+# aish-desk: 画面の窓とマウスとキーボードを、AI (aish --mcp) が使うプラグイン (ツール desk)。使うのは aiwm の口。aibox の外で動かす
+pkgname=aish-desk
+pkgver=0.0.1
+pkgrel=1
+pkgdesc='aish plugin to see and use the aiwm desktop: windows, pointer, keys, pictures of the screen'
+arch=('aarch64' 'x86_64')
+url='https://github.com/syui/aios'
+# 絵を MCP の image として渡す aish と、口と `aiwm shot` のある aiwm
+depends=('base>=0.0.1.r1670' 'aiwm>=0.0.1.r90')
+makedepends=('rustup')
+backup=(etc/aishrc.d/aish-desk.rc)
+_plugins=(desk)
+
+pkgver() { . "$startdir/../aish-plugin.sh"; plugin_ver; }
+build() { . "$startdir/../aish-plugin.sh"; plugin_build; }
+package() { . "$startdir/../aish-plugin.sh"; plugin_package; }

@@ -26,6 +26,8 @@ macro_rules! eprintln { ($($a:tt)*) => { { use std::io::Write as _; let _ = writ
 macro_rules! print { ($($a:tt)*) => { { crate::put(&format!($($a)*)); } } }
 macro_rules! println { () => { print!("\n") }; ($($a:tt)*) => { print!("{}\n", format_args!($($a)*)) } }
 
+#[path = "../../lib/base64.rs"]
+mod base64;
 mod edit;
 mod expand;
 mod glob;
