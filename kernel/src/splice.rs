@@ -110,8 +110,7 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
             verify_pos(pos, len)?;
             // 中身の前の許し (Linux の do_splice_from の rw_verify_area)
             file::rw_perm(&fo, true, pos as u64, len)?;
-            // 名前のない inode (eventfd ...) は splice_write を持たない (Linux の do_splice_from: EINVAL)
-            if fo.borrow().anon() {
+            if !splice_writable(&fo) {
                 return Err(crate::why::inval());
             }
             let n = splice_pipe_to(&a, &fo, pos, len, nb(&fi), flags & SPLICE_F_MORE != 0)?;
@@ -147,9 +146,6 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
     }
 }
 
-/// Linux の arm64 の TASK_SIZE_MAX (48 ビットの VA): access_ok がこれより上を EFAULT にする
-const TASK_SIZE_MAX: usize = 1 << 48;
-
 /// vmsplice(2) (Linux の fs/splice.c の vmsplice、vmsplice_type、import_iovec の順): flags (SPLICE_F_ALL のほか
 /// は EINVAL)、fd (開いていない・O_PATH・読めも書けもしない口は EBADF)、iovec (1024 こより多い・長さが負は EINVAL、
 /// iovec か入れ物がユーザーの場所の外なら EFAULT)。長さの和が 0 なら 0 (パイプでなくても)。パイプでなければ EBADF。
@@ -175,9 +171,6 @@ fn vmsplice(fd: u64, iov: usize, nr_segs: usize, flags: u64) -> R {
     };
     let v = crate::sysfile::iovecs(iov, nr_segs)?;
     let total = crate::sysfile::iov_total(&v)?;
-    if v.iter().any(|&(b, l)| l > TASK_SIZE_MAX || b > TASK_SIZE_MAX - l) {
-        return Err(-EFAULT);
-    }
     if total == 0 {
         return Ok(0);
     }
@@ -251,6 +244,11 @@ fn vmsplice_to_user(p: &Rc<PipeCell>, v: &[(usize, usize)], total: usize, nonblo
     }
     taking.took(done);
     Ok(done)
+}
+
+/// splice_write があるか (Linux の do_splice_from。なければ EINVAL): 名前のない inode (eventfd ...) と /dev/full にはない
+fn splice_writable(fo: &FileRef) -> bool {
+    !fo.borrow().anon() && !matches!(&fo.borrow().kind, Kind::Ops(o) if o.blind_write())
 }
 
 /// パイプ a の中身を fo の pos へ len バイトまで書く (Linux の iter_file_splice_write): 中身が来るまで待ち (書き手が
@@ -685,8 +683,8 @@ fn do_sendfile(out_fd: u64, in_fd: u64, ppos: Option<&mut i64>, count: usize) ->
                             Err(e) if done == 0 => return Err(e),
                             Err(_) => break,
                         };
-                        // 名前のない inode (eventfd ...) は splice_write がない (do_splice_from: 読めてから EINVAL)
-                        if fo.borrow().anon() {
+                        // splice_write がない (do_splice_from: 読めてから EINVAL)
+                        if !splice_writable(&fo) {
                             return Err(crate::why::inval());
                         }
                         let w = match file::write(&fo, &tmp[..k]) {
@@ -1076,12 +1074,13 @@ impl Pipe {
                     drop(pb);
                     continue 'retry;
                 }
-                let (pg, r, w, merge) = pa.data.pages[0];
+                let (pg, r, w, flags) = pa.data.pages[0];
+                pb.packets |= flags & file::PACKET != 0;
                 let k = w - r;
                 if left >= k {
                     pa.data.pages.pop_front();
                     pa.data.len -= k;
-                    pb.data.pages.push_back((pg, r, w, merge));
+                    pb.data.pages.push_back((pg, r, w, flags));
                     pb.data.len += k;
                     freed = true;
                     done += k;
@@ -1094,7 +1093,7 @@ impl Pipe {
                         break;
                     };
                     unsafe { core::ptr::copy_nonoverlapping(pg.add(r), np, left) };
-                    pb.data.pages.push_back((np, 0, left, false));
+                    pb.data.pages.push_back((np, 0, left, flags & file::PACKET));
                     pb.data.len += left;
                     pa.data.pages[0].1 += left;
                     pa.data.len -= left;
@@ -1168,7 +1167,7 @@ impl Pipe {
             if i >= pa.data.pages.len() || pb.full() {
                 break;
             }
-            let (pg, r, w, _) = pa.data.pages[i];
+            let (pg, r, w, flags) = pa.data.pages[i];
             let k = (w - r).min(left);
             let Some(np) = pb.data.page() else {
                 if done == 0 {
@@ -1177,7 +1176,8 @@ impl Pipe {
                 break;
             };
             unsafe { core::ptr::copy_nonoverlapping(pg.add(r), np, k) };
-            pb.data.pages.push_back((np, 0, k, false));
+            pb.data.pages.push_back((np, 0, k, flags & file::PACKET));
+            pb.packets |= flags & file::PACKET != 0;
             pb.data.len += k;
             done += k;
             left -= k;
@@ -1203,7 +1203,7 @@ impl PageQueue {
     fn push_piece(&mut self, src: &[u8]) -> Result<(), i64> {
         let p = self.page().ok_or(-12i64)?; // ENOMEM
         unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), p, src.len()) };
-        self.pages.push_back((p, 0, src.len(), false));
+        self.pages.push_back((p, 0, src.len(), 0));
         self.len += src.len();
         Ok(())
     }

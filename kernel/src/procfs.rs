@@ -208,6 +208,10 @@ enum Node {
     /// /proc/ai/stack と stack/TID (スレッドの番号)
     AiStackDir,
     AiStack(u32),
+    /// /proc/ai/crash と、その中の番号 (crash.rs)
+    AiCrashDir,
+    AiCrash(u32),
+    AiCrashLast,
     /// /proc/sysvipc と、その中の shm (System V の共有メモリの一覧: shm.rs。ipcs が読む)
     SysvipcDir,
     SysvipcShm,
@@ -459,6 +463,9 @@ impl ProcInode {
             Node::AiFw => 55,
             Node::AiStackDir => 45,
             Node::AiStack(t) => (t as u64) << 16 | 31,
+            Node::AiCrashDir => 64,
+            Node::AiCrashLast => 65,
+            Node::AiCrash(n) => (n as u64) << 16 | 33,
             Node::SysvipcDir => 56,
             Node::SysvipcShm => 57,
             Node::SysvipcMsg => 59,
@@ -535,8 +542,9 @@ impl ProcInode {
             // 眠っているところ (カーネルの番地) と、ほかの人のシステムコールの引数が見える: /proc/ai/threads と同じ人だけ
             Node::Threads if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::Threads => crate::sysrq::threads_text(),
-            Node::AiThreads | Node::AiBkl | Node::AiHeap | Node::AiProf | Node::AiCtl | Node::AiMem | Node::AiFs | Node::AiTrace | Node::AiFail | Node::AiFw | Node::AiFd(_) | Node::AiStack(_) if !crate::aiproc::allowed() => return Err(-EACCES),
+            Node::AiThreads | Node::AiBkl | Node::AiHeap | Node::AiProf | Node::AiCtl | Node::AiMem | Node::AiFs | Node::AiTrace | Node::AiFail | Node::AiFw | Node::AiFd(_) | Node::AiStack(_) | Node::AiCrashLast if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::AiStack(t) => crate::aiproc::ai_stack(t).ok_or(-ENOENT)?,
+            Node::AiCrashLast => format!("{}\n", crate::crash::event().0),
             Node::AiThreads => crate::aiproc::ai_threads(),
             Node::AiBkl => crate::lockstat::json(),
             Node::AiHeap => crate::aiproc::heap_json(),
@@ -1476,9 +1484,14 @@ impl Inode for ProcInode {
         self
     }
 
+    /// /proc/ai/crash/last: ふえると POLLPRI (crash.rs)
+    fn poll_event(&self) -> Option<(u64, usize)> {
+        (self.node == Node::AiCrashLast).then(crate::crash::event)
+    }
+
     fn meta(&self) -> Meta {
         let mode = match self.node {
-            Node::Root | Node::Pid(_) | Node::NetDir | Node::SysvipcDir | Node::SysDir(..) | Node::AiDir | Node::AiFdDir | Node::AiStackDir => S_IFDIR | 0o555,
+            Node::Root | Node::Pid(_) | Node::NetDir | Node::SysvipcDir | Node::SysDir(..) | Node::AiDir | Node::AiFdDir | Node::AiStackDir | Node::AiCrashDir => S_IFDIR | 0o555,
             Node::Driver(i, d) if driver_is_dir(i, d) => S_IFDIR | 0o555,
             Node::Asound(k) if crate::sound::proc_is_dir(k) => S_IFDIR | 0o555,
             Node::AiCtl => S_IFREG | 0o664,
@@ -1555,7 +1568,7 @@ impl Inode for ProcInode {
     /// 番地で読むもの (mem、pagemap)、文字でないもの (auxv)、自分で切って返すもの (trace、why) のほかはみな
     fn text(&self) -> Option<Result<String, i64>> {
         match self.node {
-            Node::Mem(_) | Node::Pagemap(_) | Node::Auxv(_) | Node::AiTrace | Node::AiWhy => None,
+            Node::Mem(_) | Node::Pagemap(_) | Node::Auxv(_) | Node::AiTrace | Node::AiWhy | Node::AiCrash(_) => None,
             _ => Some(self.content()),
         }
     }
@@ -1616,6 +1629,10 @@ impl Inode for ProcInode {
         // /proc/ai/why も大きい: 同じように
         if self.node == Node::AiWhy {
             return Ok(crate::whylog::read_at(off, buf, if crate::aiproc::allowed() { None } else { Some(crate::cred::current().uid) }));
+        }
+        // スタックの写しも (頼まれたところだけ作る)
+        if let Node::AiCrash(n) = self.node {
+            return crate::crash::read_at(n, off, buf);
         }
         let s = self.content()?;
         let b = s.as_bytes();
@@ -1977,6 +1994,15 @@ impl Inode for ProcInode {
                 }
                 Node::AiStack(t)
             }
+            (Node::AiDir, "crash") => Node::AiCrashDir,
+            (Node::AiCrashDir, "last") => Node::AiCrashLast,
+            (Node::AiCrashDir, _) => {
+                let n = num.ok_or(-ENOENT)?;
+                if !crate::crash::list().contains(&n) {
+                    return Err(-ENOENT);
+                }
+                Node::AiCrash(n)
+            }
             (Node::AiFdDir, _) => Node::AiFd(leader(num.ok_or(-ENOENT)?)?.tgid),
             (Node::NetDir, "pnp") => Node::Pnp,
             (Node::NetDir, "route") => Node::Route,
@@ -2144,9 +2170,16 @@ impl Inode for ProcInode {
                 add("fw".into(), Node::AiFw);
                 add("fd".into(), Node::AiFdDir);
                 add("stack".into(), Node::AiStackDir);
+                add("crash".into(), Node::AiCrashDir);
                 add("why".into(), Node::AiWhy);
             }
             Node::AiFdDir | Node::AiStackDir if !crate::aiproc::allowed() => return Err(-EACCES),
+            Node::AiCrashDir => {
+                add("last".into(), Node::AiCrashLast);
+                for n in crate::crash::list() {
+                    add(format!("{}", n), Node::AiCrash(n));
+                }
+            }
             Node::AiStackDir => {
                 for t in crate::aiproc::all_tids() {
                     add(format!("{}", t), Node::AiStack(t));

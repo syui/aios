@@ -725,6 +725,15 @@ pub fn note_exception(p: &mut proc::Proc, tf: &TrapFrame, esr: u64, addr: u64) {
 /// note_exception の last_regs の名前
 pub const NOTE_REGS: [&str; 3] = ["x0", "x1", "x19"];
 
+/// フォールトで何をしようとしたか (ec は note_exception の last_fault の 3 つめ): crash.rs
+pub fn fault_access(ec: u64, e: u64) -> Option<&'static str> {
+    match ec {
+        EC_IABT_LOW => Some("exec"),
+        EC_DABT_LOW => Some(if e & (1 << 6) != 0 && e & (1 << 8) == 0 { "write" } else { "read" }),
+        _ => None,
+    }
+}
+
 /// データ / 命令のアボートの理由: ISS の WnR (書いた)、CM (キャッシュの命令)、FSC (なぜ)
 pub fn fault_text(e: u64) -> Option<alloc::string::String> {
     matches!(e >> 26, EC_IABT_LOW | EC_DABT_LOW).then(|| alloc::format!("esr {:#x} (WnR {} CM {} FSC {:#x})", e, (e >> 6) & 1, (e >> 8) & 1, e & 0x3f))

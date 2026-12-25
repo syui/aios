@@ -455,6 +455,8 @@ struct PageCache {
     /// ので、RWF_NOWAIT の読みは、一度読んだ穴を EAGAIN にしない。版は vers (穴だけのファイルも vers を持つ)。書いた
     /// ところ (file_written)、捨てたところ (uncache、file_changed、drop_caches) は外す。pages とかさならない
     holes: alloc::collections::BTreeSet<FileKey>,
+    /// memory の入れものごとの列 (shrink_cache_memcg)
+    groups: crate::memcg::Lists<FileKey>,
 }
 
 /// holes に入れるのはここまで (ページを持たないので、捨てるのは drop_caches と書いたときだけ)
@@ -467,6 +469,18 @@ struct Written(FileKey, *mut u8);
 unsafe impl Send for Written {}
 
 impl PageCache {
+    /// key のページを入れる。前のもの (参照は呼んだほうが返す)
+    // [lockless]
+    fn put(&mut self, key: FileKey, p: PrivPage) -> Option<PrivPage> {
+        self.groups.add(p.page, key);
+        let old = self.pages.insert(key, p);
+        if self.groups.crowded(self.pages.len()) {
+            let pages = &self.pages;
+            self.groups.tidy(|k| pages.get(k).map(|p| p.page));
+        }
+        old
+    }
+
     /// key のページ (ファイルの版が ver のとき)
     fn get_mut(&mut self, key: &FileKey, ver: (u64, u64)) -> Option<&mut PrivPage> {
         if self.vers.get(&(key.0, key.1)) != Some(&ver) {
@@ -547,6 +561,7 @@ static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache {
     written: Vec::new(),
     written_since: 0,
     holes: alloc::collections::BTreeSet::new(),
+    groups: crate::memcg::Lists::new(),
 });
 
 /// ページキャッシュのページの数 (/proc/meminfo の Cached)
@@ -667,17 +682,24 @@ fn shrink_cache_memcg(s: u16, n: usize) -> usize {
     let mut gone = Vec::new();
     {
         let mut c = PRIV.lock();
-        let mine = |p: &PrivPage| p.idle() && !p.written && crate::memcg::descends(crate::memcg::owner(p.page), s);
-        let victims: Vec<FileKey> = c.pages.iter().filter(|(_, p)| mine(p)).map(|(k, _)| *k).take(n).collect();
-        for k in &victims {
-            if let Some(p) = c.pages.remove(k) {
-                gone.push((p.page, p.owned));
+        let PageCache { pages, groups, .. } = &mut *c;
+        let mut files = alloc::collections::BTreeSet::new();
+        groups.walk(s, |g, k| {
+            use crate::memcg::Next;
+            if gone.len() >= n {
+                return Next::Stop;
             }
-        }
-        for (i, k) in victims.iter().enumerate() {
-            if victims.get(i + 1).is_none_or(|n| (n.0, n.1) != (k.0, k.1)) {
-                c.forget_if_empty((k.0, k.1));
+            let Some(p) = pages.get(&k).filter(|p| crate::memcg::owner(p.page) == g) else { return Next::Drop };
+            if !p.idle() || p.written {
+                return Next::Keep;
             }
+            gone.push((p.page, p.owned));
+            pages.remove(&k);
+            files.insert((k.0, k.1));
+            Next::Drop
+        });
+        for id in files {
+            c.forget_if_empty(id);
         }
     }
     let freed = gone.iter().filter(|g| !g.1).count();
@@ -990,7 +1012,7 @@ pub fn file_written(id: (usize, u64), ver: (u64, u64), first: usize, last: usize
                 continue;
             }
             c.holes.remove(&key);
-            if let Some(o) = c.pages.insert(key, PrivPage { page, owned: true, synced: false, written: false }) {
+            if let Some(o) = c.put(key, PrivPage { page, owned: true, synced: false, written: false }) {
                 freed.push(o.page);
             }
         }
@@ -1362,7 +1384,7 @@ fn keep_page(key: FileKey, ver: (u64, u64), page: *mut u8, owned: bool, exec: bo
         c.vers.insert(id, ver);
         c.holes.remove(&key);
         // ほかが先に入れたものは外す。写しているところは自分の参照を持っている
-        if let Some(o) = c.pages.insert(key, PrivPage { page, owned, synced: exec, written: false }) {
+        if let Some(o) = c.put(key, PrivPage { page, owned, synced: exec, written: false }) {
             freed.push(o.page);
         }
     }
@@ -3377,11 +3399,6 @@ impl PageTable {
     /// 領域を頭の番地の順に (頭と領域)。SysV の共有メモリ (shm.rs) が、かたまりを写した領域を数える (shm_nattch)
     pub fn vmas_iter(&self) -> impl Iterator<Item = (usize, &Vma)> {
         self.vmas.iter().map(|(&s, v)| (s, v))
-    }
-
-    /// /proc/PID/maps の行のうち、名前のある (ファイルを写した) 領域だけ
-    pub fn maps_text_files(&self) -> alloc::string::String {
-        self.vmas.iter().filter(|(_, v)| v.name.is_some()).map(|(&s, v)| self.map_line(s, v, MapNames::default()) + "\n").collect()
     }
 
     /// パスは / から (中では先頭の / なしで持っている。VLC などは自分の行の最初の / から先を自分のディレクトリと見る)。

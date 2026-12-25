@@ -2002,7 +2002,9 @@ fn mem_over_max(c: u16) {
         if over() == 0 {
             return;
         }
-        if mem_reclaim(c, over(), false) > 0 {
+        let got = mem_reclaim(c, over(), false);
+        proc::give_way();
+        if got > 0 {
             continue;
         }
         if !synced && mem_dirty() {
@@ -2069,6 +2071,10 @@ pub fn mem_high() {
             got += mem_reclaim(c, if first { n } else { 32 }, false);
         }
         first = false;
+        if got == 0 && mem_dirty() {
+            crate::vfs::kick_flusher_clean();
+        }
+        proc::give_way();
         let ms = high_delay(s, n);
         if ms <= 10 {
             return;
@@ -2188,7 +2194,9 @@ fn mem_high_write(id: u64, text: &str) -> Result<(), i64> {
         if u <= v || get(id).is_none_or(|g| g.mem != s) || crate::signal::deliverable(proc::current()) {
             break;
         }
-        if mem_reclaim(s, u - v, false) == 0 {
+        let got = mem_reclaim(s, u - v, false);
+        proc::give_way();
+        if got == 0 {
             if retries == 0 {
                 break;
             }
@@ -2231,6 +2239,7 @@ fn mem_reclaim_write(id: u64, text: &str) -> Result<(), i64> {
         }
         let batch = (want - got) / 4;
         let r = if s == 0 { crate::vm::shrink_cache(batch.max(32) as usize) as u64 } else { mem_reclaim_as(s, batch, true, anon) };
+        proc::give_way();
         if r == 0 {
             if retries == 0 {
                 return Err(-EAGAIN);

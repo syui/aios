@@ -407,9 +407,11 @@ io.latency (systemd の IODeviceLatencyTargetSec)、blk-ioprio.c の io.prio.cla
   charge は 1 ページずつ (aios がえらんだちがい (memcg-exact-charge): Linux は CPU ごとに 64 ページまとめて先にとっておく)。
   移っても charge はもとのまま (Linux の v2 と同じ)
 - 回収 (vm.rs の reclaim_memcg: Linux の try_to_free_mem_cgroup_pages のファイルのページ): その入れものと子孫が charge した、
-  だれも写していないページをページキャッシュの表と ext4 のキャッシュ (memcg の shrinker) から捨て、足りなければ入れものの中の
+  だれも写していないページをページキャッシュの表と ext4 のキャッシュ (memcg の shrinker) から捨て (入れものごとの列 (memcg.rs の
+  Lists。Linux の lruvec) を古いものから見る: 機械ぜんぶのキャッシュはめぐらない)、足りなければ入れものの中の
   プロセスの表から、しばらく触れていないファイルのページの写しを外して捨てる。まだディスクにないページは書き出してから。
-  スワップがあって memory.swap.max に空きがあれば、入れものの中のプロセスの無名のページもスワップへ出す
+  スワップがあって memory.swap.max に空きがあれば、入れものの中のプロセスの無名のページもスワップへ出す。くりかえすあいまに、
+  大きなロックをゆずる (proc::give_way。Linux の cond_resched): 上限に当たりつづける入れものが、ほかを止めない (test/memcgpeer.c)
 - スワップ (Linux の __mem_cgroup_try_charge_swap): 無名のページをスワップへ出すとき、そのページの持ち主の入れもの (と祖先) の
   memory.swap.current に 1 スロットを足す。memory.swap.max をこえるなら出さずに、swap.events の max と fail を数える (空きが
   ないまま回収しようとしたときも)。スロットが空く (読みもどして写しがなくなる、プロセスが終わる) と外す。memory.stat の

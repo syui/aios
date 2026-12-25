@@ -347,14 +347,8 @@ fn back(c: &Change) -> Change {
     Change { from: c.to.clone(), to: c.from.clone(), ..c.clone() }
 }
 
-fn time(t: u64) -> String {
-    let (t, mut tm) = (t as _, unsafe { std::mem::zeroed::<libc::tm>() });
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
-}
-
 fn title(r: &Run) -> String {
-    format!("{}  {}  {}  {}", r.n, time(r.t), r.by, r.cmd)
+    format!("{}  {}  {}  {}", r.n, pkglog::time(r.t), r.by, r.cmd)
 }
 
 const UNDO_USAGE: &str = "usage: ap undo [-n] [RUN] [NAME...]

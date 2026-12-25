@@ -352,6 +352,33 @@ fn whole(f: &FileRef) -> bool {
     f.borrow().kind.seekable()
 }
 
+/// Linux の access_ok: 入れ物 (len バイト) がユーザーの番地からはみ出すなら EFAULT (中身のしらべより前に)
+pub fn access_ok(buf: usize, len: usize) -> Result<(), i64> {
+    if buf.checked_add(len).is_none_or(|e| e > crate::arch::paging::MAXVA) { Err(-EFAULT) } else { Ok(()) }
+}
+
+/// 長い読み書きを分けて運ぶあいまに: 大きなロックを長く持っていればゆずる (proc::give_way)。シグナルが来ていれば true (そこまでで返る):
+/// /dev/zero や /dev/urandom や端末はどのシグナルでも (read_zero、iterate_tty_write の signal_pending)、ほかは終わるものだけ
+/// (generic_perform_write の fatal_signal_pending)。パイプは、待つところで見る。
+/// at: 位置を決めた読み書き (pread、pwrite)。ファイルの位置を使う read は、ゆずるあいだも、ほかの read を待たせておく (file::hold_pos)。位置を使う write はゆずらない
+fn pause(f: &FileRef, write: bool, at: bool) -> bool {
+    let (pipe, ino, any) = match &f.borrow().kind {
+        Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => (true, false, false),
+        Kind::Inode(..) => (false, true, false),
+        k => (false, false, matches!(k, Kind::Zero | Kind::Random | Kind::Tty(_) | Kind::PtyMaster(_))),
+    };
+    if pipe {
+        return false;
+    }
+    if !ino || at {
+        proc::give_way();
+    } else if !write {
+        file::hold_pos(f, proc::give_way);
+    }
+    let p = proc::current();
+    p.killed || if any { crate::signal::deliverable(p) } else { crate::signal::fatal_pending(p) }
+}
+
 /// Linux の rw_verify_area: 位置のあるもの (ファイル、ディレクトリ) の位置 + 長さが i64 をこえるなら EINVAL
 /// (ext4 のディレクトリを読み終えると位置は i64::MAX)。読み書きの口のしらべ (EBADF) のあと、中身の前に。それから
 /// security_file_permission (いまは AppArmor のソケットの見なおし)
@@ -477,40 +504,21 @@ impl SockFs {
     }
 }
 
-/// パイプや socketpair にいま中身があるか (ほかの流れ (端末など) は、あるものとして)
-fn stream_has_data(f: &FileRef) -> bool {
+/// パイプの読む口なら、小包の箱が入ることがあるか (パイプでなければ None)
+fn pipe_packets(f: &FileRef) -> Option<bool> {
     match &f.borrow().kind {
-        Kind::PipeRead(p) | Kind::PipeRw(p) => p.borrow().len() > 0,
-        Kind::Ops(o) => o.has_data(),
-        _ => true,
+        Kind::PipeRead(p) | Kind::PipeRw(p) => Some(p.borrow().packets),
+        _ => None,
     }
 }
 
-/// 中身 b をユーザーの va へ。途中からさわれなければ、さわれる分だけ写してその長さ (Linux の copy_to_iter)
-fn out_some(va: usize, b: &[u8]) -> usize {
-    let pt = proc::current().pt();
-    if pt.copy_out(va, b).is_some() {
-        return b.len();
+/// パイプや socketpair にいま中身があれば、読める長さ (わからないもの (端末など) は、あるものとして usize::MAX)
+fn stream_has_data(f: &FileRef) -> Option<usize> {
+    match &f.borrow().kind {
+        Kind::PipeRead(p) | Kind::PipeRw(p) => Some(p.borrow().next_len()).filter(|&n| n > 0),
+        Kind::Ops(o) => o.has_data().then_some(usize::MAX),
+        _ => Some(usize::MAX),
     }
-    let n = pt.reachable(va, b.len(), true);
-    if pt.copy_out(va, &b[..n]).is_some() { n } else { 0 }
-}
-
-/// ユーザーの va から b へ。partly なら、途中からさわれないとき、さわれる分だけ写してその長さ (Linux の copy_from_iter)。
-/// ひとつもさわれなければ (partly でなければ、みなでなければ) 0
-fn in_some(b: &mut [u8], va: usize, partly: bool) -> usize {
-    let pt = proc::current().pt();
-    if pt.copy_in(b, va).is_some() {
-        return b.len();
-    }
-    let n = if partly { pt.reachable(va, b.len(), false) } else { 0 };
-    if pt.copy_in(&mut b[..n], va).is_some() { n } else { 0 }
-}
-
-/// 中身がただのバイトのファイル (ext4 と tmpfs): write の入れ物が途中からさわれなければ、さわれる分だけ書く (Linux の
-/// generic_perform_write)。/proc や /sys は 1 回の write が 1 つの値なので、EFAULT で何も書かない
-fn writes_partly(i: &InodeRef) -> bool {
-    i.sync_alone() && i.meta().mode & S_IFMT == vfs::S_IFREG
 }
 
 /// NOWAIT (noio) と DONTCACHE の区間で f を
@@ -526,6 +534,67 @@ fn read_wrapped<T>(flags: u32, f: impl FnOnce() -> T) -> T {
 /// 書く: DONTCACHE の区間で f を (書いたページをページキャッシュに残さない: vm::file_written。Linux は書き出したあとに捨てる)
 fn write_wrapped<T>(flags: u32, f: impl FnOnce() -> T) -> T {
     if flags & RWF_DONTCACHE != 0 { proc::dontcache(f) } else { f() }
+}
+
+/// ユーザーの src から dst に、さわれないところの前まで写す。写した長さ (Linux の copy_from_user は、のこりを返す)
+fn in_some(dst: &mut [u8], src: usize) -> usize {
+    let pt = proc::current().pt();
+    if pt.copy_in(dst, src).is_some() {
+        return dst.len();
+    }
+    let mut at = 0;
+    while at < dst.len() {
+        let n = page_left(src.wrapping_add(at)).min(dst.len() - at);
+        if pt.copy_in(&mut dst[at..at + n], src.wrapping_add(at)).is_none() {
+            break;
+        }
+        at += n;
+    }
+    at
+}
+
+/// src をユーザーの dst に、書けないところの前まで写す。写した長さ (Linux の copy_to_user)
+fn out_some(dst: usize, src: &[u8]) -> usize {
+    let pt = proc::current().pt();
+    if pt.copy_out(dst, src).is_some() {
+        return src.len();
+    }
+    let mut at = 0;
+    while at < src.len() {
+        let n = page_left(dst.wrapping_add(at)).min(src.len() - at);
+        if pt.copy_out(dst.wrapping_add(at), &src[at..at + n]).is_none() {
+            break;
+        }
+        at += n;
+    }
+    at
+}
+
+/// va から、そのページの終わりまでの長さ
+fn page_left(va: usize) -> usize {
+    crate::memlayout::PGSIZE - va % crate::memlayout::PGSIZE
+}
+
+/// 途中からさわれない入れ物でも、さわれるところまで書くもの: ふつうのファイル (ext4、tmpfs、FUSE。Linux の
+/// generic_perform_write)。/proc や /sys などの文字のファイルは、まるごと EFAULT。パイプは箱ごと (write_flags)
+fn cuts_short(f: &FileRef) -> bool {
+    match &f.borrow().kind {
+        Kind::Inode(i, _) => i.holds_data() && i.meta().mode & S_IFMT == vfs::S_IFREG,
+        // 混ぜるだけの /dev/urandom も (write_pool_user)
+        Kind::Random => true,
+        _ => false,
+    }
+}
+
+/// write で入れ物を見ないもの (/dev/full)
+fn nowhere(f: &FileRef) -> bool {
+    matches!(&f.borrow().kind, Kind::Ops(o) if o.blind_write())
+}
+
+/// 書いたことにするだけのもの (Linux の write_null: 長さをそのまま返す。前は、とても長い pwrite を 64 KiB ずつ、大きな
+/// ロックを持ったまま、終わりまで数えていた)
+fn sinks(f: &FileRef) -> bool {
+    matches!(f.borrow().kind, Kind::Null | Kind::Zero)
 }
 
 /// ページキャッシュを通すふつうのファイルなら、その inode
@@ -558,7 +627,9 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
     const EAGAIN: i64 = 11;
     let f = file_of(fd)?;
     file::rw_mode(&f, false)?;
+    access_ok(buf, len)?;
     verify_area(&f, len, false)?;
+    let len = len.min(MAX_RW_COUNT);
     // ソケット (FileOps::readv)
     if let Some(r) = ops_of(&f).and_then(|o| o.readv(&f, &[(buf, len)], flags & RWF_NOWAIT != 0 || dontwait)) {
         return r;
@@ -574,19 +645,34 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
     let nowait = flags & RWF_NOWAIT != 0 || dontwait;
     let file = if flags & (RWF_NOWAIT | RWF_DONTCACHE) != 0 { cached_inode(&f) } else { None };
     // パイプなどから取り出したものは戻せないので、中身があるなら、入れ物にさわれるかを先に確かめる (さわれなければ
-    // EFAULT で、中身はそのまま。空なら read のとおり EAGAIN か待つ)。aios がえらんだちがい (pipe-fault): さわれる分は
-    // みな取り出してその数を返す。Linux はパイプの箱ごとに写し、途中でさわれなくなった箱は写した分も数えず残す
+    // EFAULT で、中身はそのまま。空なら read のとおり EAGAIN か待つ)。パイプは箱ごとで、まるごとさわれる箱まで (Linux の
+    // anon_pipe_read。readv と writev は、えらんだちがい pipe-fault)
     let stream = !f.borrow().kind.seekable();
     let mut done = 0;
     loop {
-        let want = (len - done).min(CHUNK);
-        let mut tmp = crate::heap::try_vec(want, !inode)?;
-        if stream && stream_has_data(&f) && proc::current().pt().reachable(buf + done, want, true) < want {
-            if done == 0 {
-                return Err(-EFAULT);
+        let mut want = (len - done).min(CHUNK);
+        if stream && let Some(have) = stream_has_data(&f) {
+            // パイプは、いまある分をみな 1 回で (大きくしたパイプは 1 MiB まで: Linux の pipe_read)
+            let pipe = pipe_packets(&f);
+            if pipe.is_some() {
+                want = (len - done).min(have).min(file::PIPE_MAX);
             }
-            break;
+            let room = proc::current().pt().reachable(buf + done, want, true);
+            if room < want {
+                // パイプのほか (端末など) は、みなさわれなければ EFAULT
+                want = match &f.borrow().kind {
+                    Kind::PipeRead(p) | Kind::PipeRw(p) => p.borrow().boxes(want, room),
+                    _ => 0,
+                };
+                if want == 0 {
+                    if done == 0 {
+                        return Err(-EFAULT);
+                    }
+                    break;
+                }
+            }
         }
+        let mut tmp = crate::heap::try_vec(want, !inode)?;
         let r = match &file {
             Some(ino) => {
                 let pos = f.borrow().offset;
@@ -603,19 +689,25 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         };
-        let put = out_some(buf + done, &tmp[..n]);
-        done += put;
-        if put < n {
-            // 入れ物に書けない (EFAULT): ふつうのファイルなら、さわれる分だけ読んだことに (Linux と同じ)
+        // 途中から入れ物に書けない: 書けたところまで読んだことにする (何も書けなければ EFAULT。Linux の copy_to_iter)
+        // 長い read は、写すあいだにゆずることがある (proc::give_way): ファイルの位置は、ほかの read を待たせておく
+        let mut k = 0;
+        if len > CHUNK && matches!(f.borrow().kind, Kind::Inode(..)) {
+            file::hold_pos(&f, || k = out_some(buf + done, &tmp[..n]));
+        } else {
+            k = out_some(buf + done, &tmp[..n]);
+        }
+        done += k;
+        if k < n {
             if matches!(f.borrow().kind, Kind::Inode(..)) {
-                f.borrow_mut().offset -= n - put;
+                f.borrow_mut().offset -= n - k;
             }
             if done == 0 {
                 return Err(-EFAULT);
             }
             break;
         }
-        if !whole || n < tmp.len() || done >= len || proc::current().killed {
+        if !whole || n < tmp.len() || done >= len || pause(&f, false, false) {
             break;
         }
     }
@@ -657,7 +749,9 @@ fn write_sync(f: &FileRef, flags: u32, done: usize) -> Result<(), i64> {
 fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>) -> R {
     let f = file_of(fd)?;
     file::rw_mode(&f, true)?;
+    access_ok(buf, len)?;
     verify_area(&f, len, true)?;
+    let len = len.min(MAX_RW_COUNT);
     // ソケット (FileOps::writev)
     if let Some(r) = ops_of(&f).and_then(|o| o.writev(&f, &[(buf, len)], flags & RWF_NOWAIT != 0, flags & RWF_NOSIGNAL != 0)) {
         return r;
@@ -666,17 +760,8 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
     // 入らなくなったところまで)。前は 64 KiB で戻っていて、残りを書きなおさないプログラム (uutils の dd) のデータが欠けた
     let whole = whole(&f) || matches!(&f.borrow().kind, Kind::PipeWrite(_) | Kind::PipeRw(_) | Kind::Tty(_) | Kind::PtyMaster(_));
     // 読み手のいないパイプは、入れ物を写す前に EPIPE (Linux の pipe_write: さわれない入れ物でも EPIPE が先。0 バイトは 0)
-    let dead_pipe = len > 0
-        && match &f.borrow().kind {
-            Kind::PipeWrite(p) | Kind::PipeRw(p) => p.borrow().readers() == 0,
-            _ => false,
-        };
-    if dead_pipe {
-        if flags & RWF_NOSIGNAL == 0 {
-            let info = crate::signal::SigInfo::from(crate::signal::SI_KERNEL);
-            crate::signal::send_thread(proc::current(), crate::signal::SIGPIPE, info);
-        }
-        return Err(-file::EPIPE);
+    if len > 0 && pipe_dead(&f) {
+        return Err(broken_pipe(flags));
     }
     // ふつうのファイルは、入れ物を写す前に setuid / setgid を落とす (Linux の file_modified は generic_perform_write の
     // 前: さわれない入れ物で EFAULT になっても落ちている。pwrite も同じ)
@@ -684,10 +769,13 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
         Kind::Inode(i, _) if len > 0 && f.borrow().writable() => Some(i.clone()),
         _ => None,
     };
-    let partly = ino.as_ref().is_some_and(writes_partly);
     if let Some(i) = ino {
         vfs::drop_privs_first(&i)?;
     }
+    if sinks(&f) {
+        return Ok(len as i64);
+    }
+    let nowhere = nowhere(&f);
     // 分けずに 1 回で受けとるもの (AppArmor の .load。Inode::whole_write) は、16 MiB まで長さぶんをみな
     let (mut chunk, shrink) = match &f.borrow().kind {
         Kind::Inode(i, _) if i.whole_write() => {
@@ -717,22 +805,26 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             Err(_) if done > 0 => break,
             r => r?,
         };
-        let got = in_some(&mut tmp, buf + done, partly);
-        if got < tmp.len() {
-            if got == 0 && done > 0 {
-                break;
+        let mut cut = false;
+        match in_some(&mut tmp, buf + done) {
+            n if n == tmp.len() || nowhere => {}
+            // さわれるところまで (Linux の generic_perform_write)
+            n if n > 0 && cuts_short(&f) => {
+                tmp.truncate(n);
+                cut = true;
             }
-            if got == 0 {
-                return Err(-EFAULT);
+            // パイプは、まるごとさわれる箱まで (Linux の anon_pipe_write)
+            n if n >= crate::memlayout::PGSIZE && matches!(f.borrow().kind, Kind::PipeWrite(_) | Kind::PipeRw(_)) => {
+                tmp.truncate(n - n % crate::memlayout::PGSIZE);
+                cut = true;
             }
-            tmp.truncate(got);
+            _ if done > 0 => break,
+            _ => return Err(-EFAULT),
         }
         let r = file::write_opt2(&f, &tmp, flags & RWF_NOWAIT != 0, append);
         // AF_UNIX のソケットは unix.rs で (SOCK_STREAM だけ: Linux の unix_stream_sendmsg)
-        if r == Err(-file::EPIPE) && flags & RWF_NOSIGNAL == 0 && !matches!(&f.borrow().kind, Kind::Ops(o) if o.own_sigpipe()) {
-            // 読み手のいないパイプ: SIGPIPE (既定なら EL0 へ戻るときに終わる)
-            let info = crate::signal::SigInfo::from(crate::signal::SI_KERNEL);
-            crate::signal::send_thread(proc::current(), crate::signal::SIGPIPE, info);
+        if r == Err(-file::EPIPE) && !matches!(&f.borrow().kind, Kind::Ops(o) if o.own_sigpipe()) {
+            broken_pipe(flags);
         }
         let n = match r {
             Ok(n) => n,
@@ -740,9 +832,13 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             Err(_) => break,
         };
         done += n;
-        if !whole || n < tmp.len() || done >= len || proc::current().killed {
+        if !whole || n < tmp.len() || done >= len || cut || pause(&f, true, false) {
             break;
         }
+    }
+    // パイプにとちゅうまで書いて、待つあいだに読み手がいなくなった: 書けた数を返すが、SIGPIPE も (Linux の anon_pipe_write)
+    if done > 0 && done < len && pipe_dead(&f) {
+        broken_pipe(flags);
     }
     write_sync(&f, flags, done)?;
     Ok(done as i64)
@@ -780,8 +876,11 @@ pub fn inode_path(f: &FileRef) -> Option<(InodeRef, String)> {
 }
 
 pub fn pread(fd: u64, buf: usize, len: usize, off: i64) -> R {
+    let f = positional(fd, off, false)?;
+    access_ok(buf, len)?;
+    verify_pos(off, len)?;
     // 読む許し (Linux の vfs_read の rw_verify_area) は 1 度だけ: pread_flags は preadv が入れ物ごとに呼ぶ
-    file::rw_perm(&positional(fd, off, false)?, false, off as u64, len)?;
+    file::rw_perm(&f, false, off as u64, len)?;
     pread_flags(fd, buf, len, off, 0, len)
 }
 
@@ -789,6 +888,7 @@ pub fn pread(fd: u64, buf: usize, len: usize, off: i64) -> R {
 fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize) -> R {
     const EAGAIN: i64 = 11;
     let f = positional(fd, off, false)?;
+    let len = len.min(MAX_RW_COUNT);
     let ino = inode_path(&f);
     if ino.as_ref().is_some_and(|(i, _)| i.meta().mode & S_IFMT == vfs::S_IFDIR) {
         return Err(-EISDIR);
@@ -820,12 +920,12 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
         if !tmp.is_empty() && ino.as_ref().is_some_and(|(i, _)| i.poll_event().is_some()) {
             f.borrow_mut().poll_read(pos, n);
         }
-        let put = out_some(buf + done, &tmp[..n]);
-        done += put;
-        if put < n && done == 0 {
+        let k = out_some(buf + done, &tmp[..n]);
+        done += k;
+        if k < n && done == 0 {
             return Err(-EFAULT);
         }
-        if put < tmp.len() || proc::current().killed {
+        if k < tmp.len() || (done < len && pause(&f, false, true)) {
             break;
         }
     }
@@ -845,14 +945,21 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
 }
 
 pub fn pwrite(fd: u64, buf: usize, len: usize, off: i64) -> R {
+    let f = positional(fd, off, true)?;
+    access_ok(buf, len)?;
+    verify_pos(off, len)?;
     // 中身の前の許し (Linux の vfs_write の rw_verify_area) は 1 度だけ: pwrite_flags は pwritev が入れ物ごとに呼ぶ
-    file::rw_perm(&positional(fd, off, true)?, true, off as u64, len)?;
+    file::rw_perm(&f, true, off as u64, len)?;
     pwrite_flags(fd, buf, len, off, 0)
 }
 
 /// pwrite の中身 (RWF_DSYNC / SYNC: 書けたらディスクに書く)
 fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     let f = positional(fd, off, true)?;
+    let len = len.min(MAX_RW_COUNT);
+    if sinks(&f) {
+        return Ok(len as i64);
+    }
     // 開いたときのパス (inotify のため) は写さない: 書けたあとに借りる
     let ino = match &f.borrow().kind {
         Kind::Inode(i, _) => Some(i.clone()),
@@ -865,9 +972,9 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     {
         vfs::drop_privs_first(i)?;
     }
-    let partly = ino.as_ref().is_some_and(writes_partly);
     // ふつうのファイルは 16 MiB までは 1 回で (write_flags と同じ: 1 回の pwrite がまとまって書かれる)
     let mut chunk = if ino.is_some() { len.clamp(1, WHOLE_MAX) } else { CHUNK };
+    let nowhere = nowhere(&f);
     let mut done = 0;
     while done < len {
         if ino.is_some() {
@@ -882,15 +989,15 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
             Err(_) if done > 0 => break,
             r => r?,
         };
-        let got = in_some(&mut tmp, buf + done, partly);
-        if got < tmp.len() {
-            if got == 0 && done > 0 {
-                break;
+        let mut cut = false;
+        match in_some(&mut tmp, buf + done) {
+            n if n == tmp.len() || nowhere => {}
+            n if n > 0 && cuts_short(&f) => {
+                tmp.truncate(n);
+                cut = true;
             }
-            if got == 0 {
-                return Err(-EFAULT);
-            }
-            tmp.truncate(got);
+            _ if done > 0 => break,
+            _ => return Err(-EFAULT),
         }
         let r = match &ino {
             Some(i) => {
@@ -906,7 +1013,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
             Err(_) => break,
         };
         done += n;
-        if n < tmp.len() || proc::current().killed {
+        if n < tmp.len() || cut || (done < len && pause(&f, true, true)) {
             break;
         }
     }
@@ -1007,6 +1114,8 @@ pub fn sync_file_range(fd: u64, off: i64, n: i64, flags: u64) -> R {
     Ok(0)
 }
 
+/// iovec を写す (Linux の iovec_from_user と __import_iovec): 多すぎるか、長さが負なら EINVAL、入れ物がユーザーの番地から
+/// はみ出せば EFAULT。みなで MAX_RW_COUNT まで (その先は切る)
 pub fn iovecs(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
     if cnt > 1024 {
         return Err(crate::why::inval());
@@ -1014,11 +1123,22 @@ pub fn iovecs(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
     let mut v = Vec::with_capacity(cnt);
     for i in 0..cnt {
         let mut b = [0u8; 16];
-        proc::current().pt().copy_in(&mut b, iov + i * 16).ok_or(-EFAULT)?;
-        v.push((
-            u64::from_le_bytes(b[..8].try_into().unwrap()) as usize,
-            u64::from_le_bytes(b[8..].try_into().unwrap()) as usize,
-        ));
+        proc::current().pt().copy_in(&mut b, iov.wrapping_add(i * 16)).ok_or(-EFAULT)?;
+        let (base, len) = (u64::from_le_bytes(b[..8].try_into().unwrap()) as usize, u64::from_le_bytes(b[8..].try_into().unwrap()) as usize);
+        if (len as i64) < 0 {
+            return Err(crate::why::inval());
+        }
+        v.push((base, len));
+    }
+    let mut room = MAX_RW_COUNT;
+    for (base, len) in v.iter_mut() {
+        // 1 つだけなら、切ってから番地を見る (import_ubuf)
+        if cnt == 1 {
+            *len = (*len).min(room);
+        }
+        access_ok(*base, *len)?;
+        *len = (*len).min(room);
+        room -= *len;
     }
     Ok(v)
 }
@@ -1086,7 +1206,10 @@ fn readv2_in(f: &FileRef, fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
         return r;
     }
     if f.borrow().kind.rw_iter(false) == Some(true) {
-        return read_gather(&f, &v, total, flags & RWF_NOWAIT != 0);
+        return read_gather(&f, &v, total.min(CHUNK), flags & RWF_NOWAIT != 0);
+    }
+    if let Some(packets) = pipe_packets(&f) {
+        return readv_pipe(&f, &v, total, flags & RWF_NOWAIT != 0, packets);
     }
     let lp = loop_rw(&f, false);
     let mut done: usize = 0;
@@ -1111,7 +1234,7 @@ fn readv2_in(f: &FileRef, fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
 /// writev (pwritev2 の off が -1 のときも): RWF_APPEND なら終わりに、RWF_NOAPPEND なら O_APPEND でも位置に。
 /// aios がえらんだちがい (pipe-fault): 途中の入れ物にさわれなければ、そこまでの分をみな書いてその数を返す (なにも
 /// 書けなければ EFAULT)。Linux のパイプは 4 KiB のページごとに写し、足りないページは捨てる (7 バイトなら EFAULT、
-/// 12000 バイトなら 4096)。読むほうは read_flags。doc/linux.md の「aios がえらんだちがい」
+/// 12000 バイトなら 4096)。readv も同じ。doc/linux.md の「aios がえらんだちがい」
 fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     let f = file_of(fd)?;
     file::rw_mode(&f, true)?;
@@ -1143,6 +1266,9 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     if gathers(&f) {
         return Ok(file::write_opt2(&f, &gather(&v, total)?, flags & RWF_NOWAIT != 0, append)? as i64);
     }
+    if matches!(f.borrow().kind, Kind::PipeWrite(_) | Kind::PipeRw(_)) {
+        return writev_pipe(&f, &v, total, flags);
+    }
     let lp = loop_rw(&f, true);
     let done = write_wrapped(flags, || {
         let mut done: usize = 0;
@@ -1167,6 +1293,77 @@ fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     Ok(done as i64)
 }
 
+/// パイプの writev: 入れ物みなを続けて 1 回の write で (Linux の pipe_write。PIPE_BUF までは分かれず、ほかの書き手の
+/// ものがあいだに入らない。前は入れ物ごとに書いていた。小包なら 1 つになる)。64 KiB ずつ、さわれるところまで
+fn writev_pipe(f: &FileRef, v: &[(usize, usize)], total: usize, flags: u32) -> R {
+    if pipe_dead(f) {
+        return Err(broken_pipe(flags));
+    }
+    let mut left = v.iter().copied();
+    let mut cur = (0usize, 0usize);
+    let mut done = 0;
+    let mut cut = false;
+    while done < total && !cut {
+        let mut tmp = uninit((total - done).min(CHUNK))?;
+        let mut at = 0;
+        while at < tmp.len() && !cut {
+            if cur.1 == 0 {
+                match left.next() {
+                    Some(c) => cur = c,
+                    None => break,
+                }
+                continue;
+            }
+            let k = cur.1.min(tmp.len() - at);
+            let got = in_some(&mut tmp[at..at + k], cur.0);
+            at += got;
+            cur = (cur.0.wrapping_add(got), cur.1 - got);
+            cut = got < k;
+        }
+        tmp.truncate(at);
+        if at == 0 {
+            break;
+        }
+        match file::write_opt2(f, &tmp, flags & RWF_NOWAIT != 0, None) {
+            Ok(n) => {
+                done += n;
+                if n < at {
+                    break;
+                }
+            }
+            Err(e) => {
+                if done == 0 {
+                    return Err(if e == -file::EPIPE { broken_pipe(flags) } else { e });
+                }
+                break;
+            }
+        }
+    }
+    if done == 0 {
+        return Err(-EFAULT);
+    }
+    if done < total && pipe_dead(f) {
+        broken_pipe(flags);
+    }
+    Ok(done as i64)
+}
+
+/// 読み手のいないパイプか
+fn pipe_dead(f: &FileRef) -> bool {
+    match &f.borrow().kind {
+        Kind::PipeWrite(p) | Kind::PipeRw(p) => p.borrow().readers() == 0,
+        _ => false,
+    }
+}
+
+/// 読み手のいないパイプに書いた: SIGPIPE (既定なら EL0 へ戻るときに終わる。RWF_NOSIGNAL なら送らない) と EPIPE
+fn broken_pipe(flags: u32) -> i64 {
+    if flags & RWF_NOSIGNAL == 0 {
+        crate::signal::send_thread(proc::current(), crate::signal::SIGPIPE, crate::signal::SigInfo::from(crate::signal::SI_KERNEL));
+    }
+    -file::EPIPE
+}
+
 /// writev の入れ物みなで 1 回書くもの (Inode::gathers) か
 fn gathers(f: &FileRef) -> bool {
     matches!(&f.borrow().kind, Kind::Inode(i, _) if i.gathers())
@@ -1186,10 +1383,34 @@ fn gather(v: &[(usize, usize)], total: usize) -> Result<Vec<u8>, i64> {
     Ok(tmp)
 }
 
-/// read_iter のもの (FileOps::rw_iter) の readv: 入れ物みなの長さ (64 KiB まで) で 1 回読み、入れ物に分けて写す
+/// パイプの readv: 入れ物みなで 1 回読む (小包は入れ物に分けて渡る)。取り出したものは戻せないので、中身があるなら
+/// 入れ物にさわれるかを先に (さわれるところまで。小包は、みなさわれなければ EFAULT: read_flags と同じ)
+fn readv_pipe(f: &FileRef, v: &[(usize, usize)], total: usize, nowait: bool, packets: bool) -> R {
+    let mut max = total.min(CHUNK);
+    if let Some(have) = stream_has_data(f) {
+        max = total.min(have).min(file::PIPE_MAX);
+        let pt = proc::current().pt();
+        let mut room = 0;
+        for &(base, len) in v {
+            let k = len.min(max - room);
+            let got = pt.reachable(base, k, true);
+            room += got;
+            if got < k {
+                break;
+            }
+        }
+        if room == 0 || (packets && room < max) {
+            return Err(-EFAULT);
+        }
+        max = room;
+    }
+    read_gather(f, v, max, nowait)
+}
+
+/// read_iter のもの (FileOps::rw_iter) の readv: 入れ物みなの長さ (max まで) で 1 回読み、入れ物に分けて写す
 /// (Linux の copy_to_iter。eventfd の 8 バイトが 5 と 5 の入れ物にまたがっても読める)
-fn read_gather(f: &FileRef, v: &[(usize, usize)], total: usize, nowait: bool) -> R {
-    let mut tmp = crate::heap::try_vec(total.min(65536), true)?;
+fn read_gather(f: &FileRef, v: &[(usize, usize)], max: usize, nowait: bool) -> R {
+    let mut tmp = crate::heap::try_vec(max, true)?;
     let n = file::read_opt(f, &mut tmp, nowait)?;
     let mut done = 0;
     for &(base, len) in v {
@@ -1823,11 +2044,16 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
     vfs::notify::perm(&full, &ino, vfs::notify::FS_OPEN_PERM)?;
     // fd に置くまで、書く口・読む口があるものとして数える (リース: file::Opening)
     let _opening = (ino.meta().mode & S_IFMT == vfs::S_IFREG).then(|| file::Opening::new(ino.id(), accmode != file::O_RDONLY));
+    // O_DIRECT で開けるのは、ふつうのファイルとディスクだけ (Linux の do_dentry_open: 開いたあと、切りつめる前に EINVAL)
+    let direct = flags as u32 & crate::arch::abi::O_DIRECT != 0;
     let kind = match ino.meta().mode & S_IFMT {
         // ディレクトリは読むだけ (O_TRUNC も書くことになる: Linux の may_open)
         vfs::S_IFDIR => {
             if accmode != file::O_RDONLY || flags & O_TRUNC != 0 {
                 return Err(-EISDIR);
+            }
+            if direct {
+                return Err(crate::why::inval());
             }
             None
         }
@@ -1864,6 +2090,9 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             if file::LEASES.load(core::sync::atomic::Ordering::Relaxed) != 0 && ino.meta().mode & S_IFMT == vfs::S_IFREG {
                 file::locks().break_lease(ino.id(), accmode != file::O_RDONLY, flags as u32 & O_NONBLOCK != 0)?;
             }
+            if direct && !ino.holds_data() {
+                return Err(crate::why::inval());
+            }
             // (書く口なら EROFS と ETXTBSY は上で見た: reg_write)
             // O_TRUNC は O_RDONLY でも切りつめる (書く許可は上で確かめた。Linux の do_open と同じ)。大きさが 0 の
             // ままでも時刻はいまに (Linux の handle_truncate は ATTR_MTIME | ATTR_CTIME も渡す)
@@ -1884,6 +2113,9 @@ fn open_found(found: Found, flags: u64, mode: u64) -> R {
             None
         }
     };
+    if direct && matches!(&kind, Some(k) if !matches!(k, Kind::Ops(o) if o.bdev().is_some())) {
+        return Err(crate::why::inval());
+    }
     // 開いた口ごとのもの (Linux の f_op->open: FUSE の OPEN / OPENDIR と fh)
     let ino = match kind.is_none().then(|| ino.open_file(flags as u32)).flatten() {
         Some(r) => r?,
@@ -3396,10 +3628,12 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
                 return Err(-cred::EPERM);
             }
             let (owner, odirect) = match &f.kind {
-                Kind::Inode(i, _) => (Some(i.meta().uid), i.meta().mode & S_IFMT == vfs::S_IFREG),
+                // memfd は、開いたのでないので (Linux の __shmem_file_setup) だめ。/proc/self/fd から開きなおせば、よい
+                Kind::Inode(i, p) => (Some(i.meta().uid), i.holds_data() && i.meta().mode & S_IFMT == vfs::S_IFREG && !p.starts_with("memfd:")),
                 Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) => (Some(p.uid.load(core::sync::atomic::Ordering::Relaxed)), true),
                 // ソケット (FileOps::owner)
                 Kind::Ops(o) if o.owner().is_some() => (o.owner(), false),
+                Kind::Ops(o) if o.bdev().is_some() => (None, true),
                 // eventfd などの名前のない inode は root のもの
                 _ => (None, false),
             };
@@ -3418,6 +3652,12 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64) -> R {
                 f = file.borrow_mut();
             }
             f.flags = (f.flags & !MASK) | (arg & MASK);
+            // パイプの小包モード (Linux の is_packetized)
+            if arg & O_DIRECT != 0
+                && let Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRw(p) = &f.kind
+            {
+                p.borrow_mut().packets = true;
+            }
             if let Kind::Ops(o) = &f.kind {
                 o.set_nonblock(arg as u32 & O_NONBLOCK != 0);
             }
@@ -3584,13 +3824,30 @@ fn rw_hint_forget(f: &file::OpenFile) {
     }
 }
 
+/// pipe2 のフラグは O_CLOEXEC、O_NONBLOCK、O_DIRECT (小包モード: 書く口だけにつく) で、ほかは EINVAL (Linux の
+/// __do_pipe_flags)。O_NOTIFICATION_PIPE (O_EXCL) は、watch_queue がないので ENOPKG
 pub fn pipe2(fds: usize, flags: u64) -> R {
+    use crate::arch::abi::O_DIRECT;
+    const ENOPKG: i64 = 65;
+    let flags = flags as u32 as u64;
+    if flags & !(O_CLOEXEC | (O_NONBLOCK | O_DIRECT) as u64 | O_EXCL) != 0 {
+        return Err(crate::why::inval());
+    }
+    if flags & O_EXCL != 0 {
+        return Err(-ENOPKG);
+    }
     let (r, w) = Pipe::new();
     let cloexec = flags & O_CLOEXEC != 0;
     let nb = flags as u32 & O_NONBLOCK;
+    let direct = flags as u32 & O_DIRECT;
+    if direct != 0
+        && let Kind::PipeWrite(p) = &w
+    {
+        p.borrow_mut().packets = true;
+    }
     let p = proc::current().files();
     let rfd = p.add(file::new(r, file::O_RDONLY | nb), cloexec, 0).ok_or(-EMFILE)?;
-    let Some(wfd) = p.add(file::new(w, file::O_WRONLY | nb), cloexec, 0) else {
+    let Some(wfd) = p.add(file::new(w, file::O_WRONLY | nb | direct), cloexec, 0) else {
         p.set(rfd, None);
         return Err(-EMFILE);
     };
@@ -5094,7 +5351,7 @@ fn xattr_file(f: &FileRef) -> Result<Xt, i64> {
     Ok(Xt::Anon(m, sock))
 }
 
-/// xattr のシステムコールの相手: fd があればそれ (O_PATH や開いていないものは EBADF。パイプとソケットと名前のない
+/// xattr のシステムコールの相手: fd があればそれ (開いていないものと、f*xattr の O_PATH は EBADF。パイプとソケットと名前のない
 /// inode のほかの、inode のないものは EINVAL)、なければ dirfd と path (flags の AT_SYMLINK_NOFOLLOW と
 /// AT_EMPTY_PATH。/proc/self/fd/N が inode のないものなら、その fd と同じ)。write なら読むだけのマウントは EROFS。書くなら、パスでたどったもののパス (先頭 / なし: 変わった
 /// ことの知らせ。xattr_changed) も
@@ -5102,7 +5359,8 @@ fn xattr_target(fd: Option<u64>, dirfd: i64, pathp: usize, flags: u64, write: bo
     match fd {
         Some(fd) => {
             let f = file_of(fd)?;
-            if f.borrow().flags & file::O_PATH != 0 {
+            // xattrat の仲間 (AT_EMPTY_PATH) は O_PATH の fd でもよい (Linux 7.5 の fd_raw。f*xattr は EBADF)
+            if f.borrow().flags & file::O_PATH != 0 && flags & AT_EMPTY_PATH == 0 {
                 return Err(-EBADF);
             }
             if write {

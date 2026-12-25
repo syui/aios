@@ -21,6 +21,8 @@
 //   fd/PID    そのプロセスの fd: 何か、読める・書ける・閉じた、読まれずに残っているもの
 //   stack/TID スレッドのレジスタ、スタック (sp から 64 KiB まで、16 進)、ファイルを写している地図 (ai_stack)。
 //             aish-sys がファイルの .eh_frame でたどる
+//   crash/N   落ちた (フォールトや abort で終わった) プロセスの、終わるまぎわのレジスタ、スタック、地図 (crash.rs)。自分の
+//             プロセスのものなら、だれでも読める
 //   ctl       調べもののスイッチ (書く。読むと書けるものの一覧):
 //               kick PID      その PID の futex で眠っているスレッドをみな起こす (起こしが消えたのかを確かめる。
 //                             futex はわけもなく起きてよいので、こわれない)
@@ -363,34 +365,9 @@ pub fn ai_stack(tid: u32) -> Option<alloc::string::String> {
     let mm = p.mm_get()?;
     let pt = &mut mm.get().pt;
     let _h = pt.hold();
-    let mut hex = alloc::string::String::new();
-    let mut page = [0u8; 4096];
-    let mut va = sp as usize;
-    // ページの境目までずつ (スタックの終わりで写っていなくなったらやめる)
-    while va < sp as usize + 64 * 1024 {
-        let n = 4096 - (va & 4095);
-        // 眠らずに (人の表を hold したまま)。スワップやファイルにあるページで終わる
-        if !pt.copy_in_nofault(va, &mut page[..n]) {
-            break;
-        }
-        for b in &page[..n] {
-            hex.push(char::from(b"0123456789abcdef"[(b >> 4) as usize]));
-            hex.push(char::from(b"0123456789abcdef"[(b & 15) as usize]));
-        }
-        va += n;
-    }
+    let hex = crate::crash::hex(&crate::crash::stack_bytes(pt, sp as usize, 64 * 1024));
+    let maps = crate::crash::maps_json(pt);
     let n = p.comm.iter().position(|&c| c == 0).unwrap_or(16);
-    let maps: alloc::vec::Vec<alloc::string::String> = pt
-        .maps_text_files()
-        .lines()
-        .filter_map(|l| {
-            // 開始-終わり 権限 オフセット 00:00 0 パス
-            let f: alloc::vec::Vec<&str> = l.split_whitespace().collect();
-            let path = f.get(5)?;
-            let (lo, hi) = f[0].split_once('-')?;
-            Some(alloc::format!("[\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"]", lo, hi, f[2], f[1], esc(path)))
-        })
-        .collect();
     Some(alloc::format!(
         "{{\"tid\":{},\"pid\":{},\"name\":\"{}\",\"pc\":{},\"sp\":{},\"x\":[{}],\"stack\":\"{}\",\"maps\":[{}]}}\n",
         p.pid,
@@ -400,7 +377,7 @@ pub fn ai_stack(tid: u32) -> Option<alloc::string::String> {
         sp,
         x.join(","),
         hex,
-        maps.join(",")
+        maps
     ))
 }
 

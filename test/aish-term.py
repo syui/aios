@@ -4,6 +4,7 @@
 # 見ること:
 #   - 窓を開く、打つ、出るのを待つ (打った行そのものには当たらない)、画面を字で読む。前に出ていない窓にも届く
 #   - cmd: コマンドの出力と終了コードだけ (シェルの印 OSC 133)。長くかかるもの、とちゅうの行、全画面のもの
+#   - font: 字の大きさ。桁がへっても、出たものは消えず、折りなおすだけ。vim などの下にあるシェルの画面も
 #   - 打ちおわるまで、ほかの窓には 1 字も行かない。たくさん打っても落ちない
 #   - 入口は自分だけ (0600)。ほかのユーザーと、aibox の中からは届かない。窓を閉じると、なくなる
 import base64, importlib.util, json, os, re, subprocess, time
@@ -40,6 +41,11 @@ def terms(*calls):
     ask = '{"ev":"hello","version":2}\n' + ''.join(json.dumps({'ev': 'tool', 'name': 'term', 'args': a, 'pwd': '/tmp'}) + '\n' for a in calls)
     out = sh('echo %s | base64 -d | aish-term | tail -%d | base64' % (base64.b64encode(ask.encode()).decode(), len(calls)), 60)
     return [json.loads(l) for l in base64.b64decode(re.sub(r'\s', '', out)).splitlines()]
+
+
+def sizes(r):
+    """stty size と同じ順に"""
+    return [r.get('rows'), r.get('cols')]
 
 
 def steps(q):
@@ -120,6 +126,28 @@ def steps(q):
     n = rows
     back = term(window='two', back=20)['text'].split('\n')
     check('lines above the screen', '1' not in r['text'].split('\n') and len(back) >= n + 15 and back[0] == str(200 - n + 2 - 20), (n, back[:3]))
+    # 字の大きさ
+    rows, cols = {w['window']: sizes(w) for w in term().get('windows', [])}['two']
+    long = ''.join('%04d' % i for i in range(50))
+    r = term(window='two', cmd='clear; echo ' + long)
+    check('text size: a long line', r.get('out') == long, r)
+    r = term(window='two', font=32)
+    check('  larger: fewer columns and rows', r.get('font') == 32 and abs(r['cols'] * 2 - cols) <= 3 and abs(r['rows'] * 2 - rows) <= 3, (r, cols, rows))
+    check('  the line is folded again, whole', long in r['text'].replace('\n', ''), r['text'])
+    now = sizes(r)
+    r = term(window='two', cmd='stty size')
+    check('  the shell knows', r.get('out', '').split() == [str(x) for x in now], (r, now))
+    r = term(window='two', cmd='sh /tmp/whole.sh')
+    check('  under a full-screen program too', r.get('fullscreen') is True, r)
+    r = term(window='two', font=0)
+    check('  0: as it was', r.get('font') == 16 and sizes(r) == [rows, cols] and r.get('fullscreen') is True, (r, rows, cols))
+    r = term(window='two', keys='<C-c>', back=99)
+    check('    and the screen below has all it had', r.get('shell') == 'prompt' and long in r['text'].replace('\n', ''), r)
+    r = term(window='two', font=500)
+    check('  not a size', 'font: 8 to 96' in r.get('error', ''), r)
+    r = term(window='two', font=96)
+    check('  no larger than ten columns and three lines allow', 32 < r.get('font', 0) <= 96 and r['cols'] >= 10 and r['rows'] >= 3, r)
+    term(window='two', font=0)
     sh(r"printf 'printf \"\\033[?1049h\\033[?1hfull\"; cat -v\n' > /tmp/full.sh")
     r = term(window='two', keys='sh /tmp/full.sh<CR>', wait='full')
     check('a full-screen program', r.get('fullscreen') is True and r['text'].split('\n')[-1] == 'full', r)
@@ -164,6 +192,10 @@ def steps(q):
         got = (x - 4 - 9, y - 4 - bar - 8 - 31)
         check('a window at the %s' % place, all(abs(g - f * k) <= 1 for g, f, k in zip(got, free, (wide, tall))), (got, free))
         term(window='put', keys='<C-c>exit 0<CR>')
+    r = term(open='large', size='40x10', place='center', font=24)
+    all_ = {w['window']: w for w in term().get('windows', [])}.get('large', {})
+    check('a window opened with large letters has the size it was given', (r.get('font'), r.get('cols'), r.get('rows'), all_.get('font')) == (24, 40, 10, 24), (r, all_))
+    term(window='large', keys='exit 0<CR>')
     check('  a place that is not one', 'place' in term(open='put', place='up').get('error', ''), '')
     r = terms(dict(open='none', room='nothere'), dict(keys='<CR>'))
     check('no such room: the window tells', r[0].get('ended') is True and 'no such room' in r[0]['text'] and r[1] == {'window': 'none', 'closed': True}, r)

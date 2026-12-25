@@ -2,7 +2,7 @@
 # aish-vim のテスト: python3 test/aish-vim.py PLUGINS (vim は PATH の、+socketserver のもの。なければとばす)
 #   端末 (pty) の中の vim を、プラグインの JSON だけで使う: 見る、置きかえる、打って見せる、ex、キー、しくじり、
 #   動かして結果とエラーを見る、外で変わったファイル、保存したあとの確かめ (cargo と cc は台本)、話しながら見せる実演 (demo)
-import json, os, pty, shutil, socket, subprocess, sys, tempfile, threading, time
+import fcntl, json, os, pty, shutil, signal, socket, struct, subprocess, sys, tempfile, termios, threading, time
 
 plug = os.path.join(sys.argv[1], 'aish-vim')
 if not shutil.which('vim') or '+socketserver' not in subprocess.run(['vim', '--version'], capture_output=True, text=True).stdout:
@@ -404,13 +404,24 @@ def door(name, answer):
     threading.Thread(target=serve, daemon=True).start()
 
 
+# 端末の字の大きさ。変えると、同じ窓に入る桁と行に (16 で 120x36)
+size = [16]
+
+
 def aiwm(said):
     if said != 'see\n':
         did.append(said.strip())
-    return json.dumps({'windows': [{'id': '1.1', 'pid': os.getpid(), 'rect': [100, 50, 808, 488]}, {'id': '2.1', 'pid': 1, 'rect': [0, 0, 9, 9]}]})
+    return json.dumps({'windows': [{'id': '1.1', 'pid': os.getpid(), 'rect': [100, 50, 8 + 1200 * 16 // size[0], 8 + 720 * 16 // size[0]]}, {'id': '2.1', 'pid': 1, 'rect': [0, 0, 9, 9]}]})
 
 
 def aiterm(said):
+    if said.split(' ')[0] in ('see', 'font'):
+        if said.startswith('font'):
+            size[0] = int(said.split()[1]) or 16
+            did.append(said.strip())
+            fcntl.ioctl(fd2, termios.TIOCSWINSZ, struct.pack('4H', 36 * 16 // size[0], 120 * 16 // size[0], 0, 0))
+            os.kill(two, signal.SIGWINCH)
+        return '%d %d 0 0 focused font=%d pid=%d\nvim\n' % (120 * 16 // size[0], 36 * 16 // size[0], size[0], os.getpid())
     want = said.split('\n')[1:]
     rows = subprocess.run(['vim', '--servername', 'TWO', '--remote-expr', SCREEN], capture_output=True, text=True, env=env).stdout.split('\n')
     hit = ['%d %d %d %d' % (4 + 10 * r.index(want[0]), 4 + 20 * i, 10 * len(want[0]), 20 * len(want)) for i, r in enumerate(rows) if want[0] in r]
@@ -421,7 +432,7 @@ def demo(*steps, **a):
     del did[:]
     if os.path.exists(work + '/said'):
         os.remove(work + '/said')
-    return say({'ev': 'tool', 'name': 'demo', 'args': {**({'steps': list(steps)} if steps else {}), **a}, 'pwd': work})
+    return say({'ev': 'tool', 'name': 'demo', 'args': {**({'steps': list(steps), 'font': 0} if steps else {}), **a}, 'pwd': work})
 
 
 def said():
@@ -437,6 +448,7 @@ echo "$1 $2 $f" >> "$HOME/said"
 os.chmod(work + '/bin/aivoice', 0o755)
 door('aiwm', aiwm)
 door('aiterm.x', aiterm)
+aiterm('font 16')
 put('d.awk', 'BEGIN {\n  a = 6\n  print a\n}\n' + '#\n' * 60 + 'END {\n  print a\n}\n')
 vim(file='d.awk', ex='only')
 r = demo({'say': 'ここを', 'find': 'a = 6'}, {'old': 'a = 7', 'new': 'a = 8'})
@@ -468,6 +480,13 @@ r = demo(stop=True)
 check('  stopped', r.get('error') == 'step 1: stopped, as asked' and r.get('done') == 0 and time.time() - t0 < 5 and said()[-1].startswith('stop'), (r, said()))
 check('  nothing to stop, nothing to wait for', 'no demo' in demo(stop=True).get('error', '') and 'give steps' in demo().get('error', ''), r)
 put('long', '0')
+r = demo({'say': 'おおきく', 'find': 'a = 7'}, {'ex': 'let g:wide = &columns'}, font=None)
+was = vim(ex='echo g:wide &columns').get('out')
+check('  letters as large as 96 columns allow, and back', [x for x in did if x.startswith('font')] == ['font 20', 'font 16'] and was == '96 120' and 'note' not in r, (r, did, was))
+check('    the frame is where it is then', did[0] == 'font 20' and did[1].startswith('mark ') and did[-2:] == ['mark', 'font 16'], did)
+r = demo({'run': 'exit 1'}, font=32)
+check('  as large as asked, and back when it fails', [x for x in did if x.startswith('font')] == ['font 32', 'font 16'] and 'failed' in r.get('error', ''), (r, did))
+check('  not a size', 'font: 8 to 96' in demo({'say': 'x'}, font=200).get('error', '') and did == said() == [], did)
 put('mute', '')
 r = demo({'say': 'こえが', 'find': 'a = 7'}, {'say': 'ない'})
 check('  no voice: the words', r.get('done') == 2 and 'no voice: aivoice: no' in r.get('note', '') and [x for x in did if x.startswith('say')] == ['say こえが', 'say ない'], (r, did))

@@ -187,6 +187,8 @@ pub fn foreground(idx: usize) -> i32 {
 
 /// wait Some(int): wait の組み込み (trap のあるシグナルや、int なら Ctrl-C で、Err(番号) で戻る)
 fn until_done(idx: usize, wait: Option<bool>) -> Result<i32, i32> {
+    // 前で動いていたものがシグナルで終わり、端末のモードをまだ消していない (出力の先が先に終わっただけの PIPE はのぞく)
+    let mut died = false;
     let status = loop {
         let j = &mut jobs()[idx];
         match j.state {
@@ -234,7 +236,13 @@ fn until_done(idx: usize, wait: Option<bool>) -> Result<i32, i32> {
         };
         if r > 0 {
             if libc::WIFSIGNALED(st) {
-                crate::why::killed(libc::WTERMSIG(st), &jobs()[idx].cmd);
+                died |= interactive() && wait.is_none() && libc::WTERMSIG(st) != libc::SIGPIPE;
+                // 知らせる字が代わりの画面といっしょに消えないように、知らせる前に。パイプラインのほかのものがまだ端末を使っていれば、あとで
+                if died && jobs()[idx].pids.iter().all(|&(p, s)| p == pid || s.is_some()) {
+                    crate::edit::reset_terminal();
+                    died = false;
+                }
+                crate::why::killed(pid, libc::WTERMSIG(st), &jobs()[idx].cmd);
             }
             record(r, st);
         } else if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
@@ -243,6 +251,9 @@ fn until_done(idx: usize, wait: Option<bool>) -> Result<i32, i32> {
         // Ctrl-C でシェルのハンドラが動くと EINTR で戻るので、待ちなおす
     };
     if interactive() {
+        if died {
+            crate::edit::reset_terminal();
+        }
         // 端末をシェルに戻し、設定も戻す
         unsafe { libc::tcsetpgrp(0, libc::getpgrp()) };
         set_tmodes(unsafe { &*(&raw const SHELL_TMODES) });

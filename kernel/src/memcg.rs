@@ -37,6 +37,7 @@
 //              ロックなしの道からもする)。
 //              根は数えていないので、ユーザーのページの出入り 128 ごとに印をつける (ROOT_WATCH、ROOT_DUE)
 use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 
@@ -631,7 +632,78 @@ pub fn over_limit(s: u16) -> bool {
     chain(s).any(|(_, m)| m.over() > 0)
 }
 
+/// 入れものごとの、キャッシュのページの列 (Linux の入れものごとの LRU: lruvec)。K はページをさがす鍵 (ext4 のブロック、写しの表の
+/// 鍵)。入れものの中の回収は、その入れものと子孫の列だけを見る: 前は機械ぜんぶのキャッシュを古いものから見ていて、小さな
+/// 入れもの 1 つが上限に当たると、回収のたびに何万ものブロックをめぐり、大きなロックを持ったまま何秒も止まった。
+/// 列に入れるのは、charge したページを表に足すとき。表から外すときは列をさわらず、見つけた古い鍵はそのとき捨てる
+pub struct Lists<K> {
+    by: BTreeMap<u16, VecDeque<K>>,
+    n: usize,
+}
+
+/// Lists::walk の答え
+pub enum Next {
+    /// まだ捨てられない: 列の後ろへ
+    Keep,
+    /// 列から外す (捨てたか、もう表にないか、ほかの入れもののもの)
+    Drop,
+    /// ここまで (この鍵は列に残す)
+    Stop,
+}
+
+impl<K: Copy + Ord> Lists<K> {
+    pub const fn new() -> Self {
+        Lists { by: BTreeMap::new(), n: 0 }
+    }
+
+    /// 表に足したページ page の鍵 k を、その持ち主の入れものの列に
+    // [lockless]
+    pub fn add(&mut self, page: *mut u8, k: K) {
+        let s = owner(page);
+        if s != 0 {
+            self.by.entry(s).or_default().push_back(k);
+            self.n += 1;
+        }
+    }
+
+    /// 古い鍵がたまりすぎた (表には live こしかない): tidy で作りなおす
+    // [lockless]
+    pub fn crowded(&self, live: usize) -> bool {
+        self.n > 2 * live + 4096
+    }
+
+    /// いまも表にあって (page_of) その入れもののものだけを、1 つずつのこす
+    // [lockless]
+    pub fn tidy(&mut self, page_of: impl Fn(&K) -> Option<*mut u8>) {
+        for (&s, q) in self.by.iter_mut() {
+            let mut seen = BTreeSet::new();
+            q.retain(|k| page_of(k).is_some_and(|p| owner(p) == s) && seen.insert(*k));
+        }
+        self.by.retain(|_, q| !q.is_empty());
+        self.n = self.by.values().map(|q| q.len()).sum();
+    }
+
+    /// 入れもの s とその子孫の列を、古いものから 1 周まで見る。f に (列の入れもの, 鍵)
+    pub fn walk(&mut self, s: u16, mut f: impl FnMut(u16, K) -> Next) {
+        for (&c, q) in self.by.iter_mut().filter(|(c, _)| descends(**c, s)) {
+            for _ in 0..q.len() {
+                let Some(k) = q.pop_front() else { break };
+                match f(c, k) {
+                    Next::Keep => q.push_back(k),
+                    Next::Drop => self.n -= 1,
+                    Next::Stop => {
+                        q.push_front(k);
+                        return;
+                    }
+                }
+            }
+        }
+        self.by.retain(|_, q| !q.is_empty());
+    }
+}
+
 /// page (kalloc のページ) を charge した入れもの (していなければ 0)。入れものの中の回収 (ext4 のキャッシュ) が見る
+// [lockless]
 pub fn owner(page: *mut u8) -> u16 {
     let t = OWNER.load(Acquire);
     let i = crate::kalloc::page_index(page);

@@ -7095,9 +7095,9 @@ pub fn getsockopt(u: &InetRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
                 16 => return Err(-EOPNOTSUPP),
                 // SO_BINDTODEVICE と SO_BINDTOIFINDEX
                 25 | 62 => return crate::netlink::bind_dev_get(s.net, s.dev_if, opt, len),
-                // SO_PASSPIDFD、SO_PASSPIDFD_THREAD、SO_PEERPIDFD_THREAD は AF_UNIX だけ。SO_PEERPIDFD は相手の pid がない
+                // SO_PASSPIDFD、SO_PASSPIDFD_THREAD、SO_PEERPIDFD_THREAD、SO_PASSCRED_THREAD は AF_UNIX だけ。SO_PEERPIDFD は相手の pid がない
                 // (Linux 7.4 の sk_getsockopt)。入れ物が 4 より短ければ先に EINVAL (7.4-rc5 の sk_getsockopt_peerpidfd)
-                76 | 86 | 87 | 83 => return Err(-EOPNOTSUPP),
+                76 | 86 | 87 | 88 | 83 => return Err(-EOPNOTSUPP),
                 77 if len < 4 => return Err(crate::why::inval()),
                 77 => return Err(-61),
                 17 => {
@@ -7712,8 +7712,8 @@ fn sol_socket_set(u: &InetRef, opt: i32, val: &[u8]) -> R {
                 }
             }
             16 => return Err(-EOPNOTSUPP),
-            // SO_PASSPIDFD、SO_PASSPIDFD_THREAD、SO_PASSRIGHTS は AF_UNIX だけ (Linux 7.4 の sk_setsockopt)
-            76 | 86 | 83 => return Err(-EOPNOTSUPP),
+            // SO_PASSPIDFD、SO_PASSPIDFD_THREAD、SO_PASSCRED_THREAD (7.5)、SO_PASSRIGHTS は AF_UNIX だけ (Linux の sk_setsockopt)
+            76 | 86 | 88 | 83 => return Err(-EOPNOTSUPP),
             18 => {
                 let v = if v < 0 { i32::MAX } else { v };
                 if s.tcp {

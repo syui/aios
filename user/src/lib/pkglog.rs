@@ -147,6 +147,13 @@ pub fn plan(runs: &[Run], r: &Run, only: &[String], have: &dyn Fn(&str) -> Optio
     p
 }
 
+/// 時刻を、その土地の時計で (分まで)
+pub fn time(t: u64) -> String {
+    let (t, mut tm) = (t as _, unsafe { std::mem::zeroed::<libc::tm>() });
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

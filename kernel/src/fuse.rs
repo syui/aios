@@ -3165,6 +3165,9 @@ impl Node {
 }
 
 impl Inode for Node {
+    fn holds_data(&self) -> bool {
+        true
+    }
     fn id(&self) -> (usize, u64) {
         (self.conn.fs, self.nodeid)
     }
@@ -3740,6 +3743,9 @@ impl Drop for Handle {
 }
 
 impl Inode for Handle {
+    fn holds_data(&self) -> bool {
+        true
+    }
     fn id(&self) -> (usize, u64) {
         self.node.id()
     }

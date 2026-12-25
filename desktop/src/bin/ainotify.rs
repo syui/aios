@@ -1,18 +1,28 @@
 // ainotify: デスクトップの知らせ。aiwm のバーのベルと、画面の右上に出るカード
-//   ainotify send [--by NAME] [--id ID] [--keep] [--live] TEXT...   知らせる (TEXT がなければ標準入力)
+//   ainotify send [--by NAME] [--id ID] [--kind KIND] [--progress N] [--keep] [--live] [--json] TEXT...
+//                                知らせる (TEXT がなければ標準入力)。カードに出なかったら (配信中など)、わけを言う。--json なら答えを JSON で
+//   ainotify run [--text TEXT] [--by --id --keep --live] CMD ARG...
+//                                CMD を動かして、そのあいだ作業中のカードを、終わったら結果 (できた、しくじった) とかかった時間を出す
+//   ainotify wait [--after SEQ] [SEC]
+//                                次の知らせが来るまで待つ (1 行に 1 つの JSON。SEQ よりあとのものがもうあれば、すぐ)。来なければ 1 で終わる
 //   ainotify clear [ID]          カードから消す (ID がなければ、みな。一覧には残る)
 //   ainotify list [N]            さいきんの知らせ (1 行に 1 つの JSON、古いものから)
 //   ainotify listen              来た知らせと、カードから消えたもの (1 行に 1 つの JSON)
 //   ainotify quiet [on|off]      今は出さない (知らせは一覧にだけ入る)
+//   ainotify size [N%]           カードの大きさ (字も。100% がふつう。配信で読めるように 150% など)
 //   ainotify atproto [on|off]    atproto の通知 (ailog でログインしている自分あての mention、reply、quote) を知らせにするか
 //   ainotify follow HANDLE[,HANDLE...] [COLLECTION] [--every SEC]
 //                                その人 (atproto のアカウント) の新しい記録を、カードに出しつづける (既定は app.bsky.feed.post を 3 秒おき)。
 //                                `ailog watch` の公開の記録を読むだけで、ログインは要らない。はじめにあるものは出さず、増えたものだけを
-//                                古い順に。人ごとにカード 1 枚で、新しいものはその場所に上書き、消えない。公開されたものなので、配信中も出す
+//                                古い順に。人ごとにカード 1 枚で、新しいものはその場所に上書き、消えない。公開されたものなので、配信中も出す。
+//                                --bg なら受け口がうしろでつづける (ainotify follow off まで。名前がなければ、いま見張っているもの)
 //   ainotify                     いまのようす (カードに出ているもの、出さないか、まだ見ていない数)
 //   ainotify bar / panel         aiwm が動かす。bar が受け口になり、カードの窓も出す。panel はベルを押すと出る窓 (一覧とスイッチ)
+// KIND は ok (できた)、error (しくじった)、warn (注意)、busy (作業中)。アイコンの形と色が変わる。--progress は 0〜100 か 3/10 で、カードに棒と %。
+// busy と、種類のない --progress は、まだ途中のもの: カードには時刻のかわりに、はじめからの時間を出し、時間では消えない。一覧には同じ ID の
+// さいごのものだけを残し、ベルは鳴らさない (終わったら、同じ ID で ok か error を出す。run はこれをする)
 // 同じ ID の知らせは、カードの同じ場所に上書きする。--keep でなければ、カードからは数秒で消える (設定の show、8 秒)。
-// カードは 3 つまでで、新しいものが上。窓の app_id は ainotify.card で、aiwm はそれを右の列 (バーの下、幅 400 まで) の
+// カードは 3 つまでで、新しいものが上。窓の app_id は ainotify.card で、aiwm はそれを右の列 (バーの下、幅は 400 か画面の 3 分の 1 まで) の
 // いちばん上に置き、列からはみ出すところは出さない。キーもポインタも渡さない (押したものは下の窓に届く)。
 // aiwm の絵なので、録画や配信 (aivideo) にも入る。
 // 録画中と配信中は、--live のついた知らせだけをカードに出す (ほかは一覧にだけ。見せるつもりのないものが映らないように)。
@@ -23,7 +33,7 @@
 // (JPEG か PNG)。うしろで聞き、1 日たつまで使う (取れなければ 1 時間ごとに試す。そのあいだはベル)。初めての人のカードは、
 // アバターがわかるまで (4 秒まで) 出さずに待つ。砂場の中から知らせたものは、聞きに行かない。ainotify が終われば、動かした ailog も終わる
 // 受け口は $XDG_RUNTIME_DIR/ainotify/door (自分だけ)。砂場 (aibox) の中のプログラムは send だけ
-// 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、avatar (on か off。off なら取りに行かない)、
+// 設定は ~/.config/ai.syui.os/notify/config: quiet (on か off)、show (カードに出しておく秒)、size (カードの大きさ %)、avatar (on か off。off なら取りに行かない)、
 // atproto (on か off。既定は on)、reasons (知らせにする通知の種類。既定は mention reply quote。ほかに like repost follow)
 #[path = "../lib/peer.rs"]
 mod peer;
@@ -104,10 +114,14 @@ fn clean(s: &str, max: usize, lines: bool) -> String {
 struct Config {
     quiet: bool,
     show: u64,
+    size: u32,
     avatar: bool,
     atproto: bool,
     reasons: Vec<String>,
 }
+
+/// カードの大きさ (%) の、いちばん小さいものと大きいもの
+const SIZES: (u32, u32) = (75, 300);
 
 /// atproto の通知のうち、知らせにするもの (設定の reasons がなければ)
 const REASONS: [&str; 3] = ["mention", "reply", "quote"];
@@ -119,13 +133,14 @@ fn config_path() -> PathBuf {
 
 impl Config {
     fn load() -> Config {
-        let mut c = Config { quiet: false, show: 8, avatar: true, atproto: true, reasons: REASONS.map(String::from).to_vec() };
+        let mut c = Config { quiet: false, show: 8, size: 100, avatar: true, atproto: true, reasons: REASONS.map(String::from).to_vec() };
         for l in std::fs::read_to_string(config_path()).unwrap_or_default().lines() {
             let l = l.trim();
             let Some((k, v)) = l.split_once(char::is_whitespace).filter(|_| !l.starts_with('#')) else { continue };
             match (k, v.trim()) {
                 ("quiet", v) => c.quiet = v == "on",
                 ("show", v) => c.show = v.parse().map_or(c.show, |v: u64| v.clamp(1, 3600)),
+                ("size", v) => c.size = v.trim_end_matches('%').parse().map_or(c.size, |v: u32| v.clamp(SIZES.0, SIZES.1)),
                 ("avatar", v) => c.avatar = v != "off",
                 ("atproto", v) => c.atproto = v != "off",
                 ("reasons", v) => c.reasons = v.split([' ', ',']).filter(|r| ALL_REASONS.contains(r)).map(String::from).collect(),
@@ -158,7 +173,59 @@ fn on_air() -> bool {
 
 // ---- 受け口 ----
 
-#[derive(Clone, PartialEq)]
+/// 知らせの種類
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum Kind {
+    #[default]
+    Plain,
+    Ok,
+    Error,
+    Warn,
+    Busy,
+}
+
+impl Kind {
+    const NAMES: [(&str, Kind); 4] = [("ok", Kind::Ok), ("error", Kind::Error), ("warn", Kind::Warn), ("busy", Kind::Busy)];
+
+    fn of(name: &str) -> Option<Kind> {
+        Kind::NAMES.iter().find(|k| k.0 == name).map(|k| k.1)
+    }
+
+    fn name(self) -> Option<&'static str> {
+        Kind::NAMES.iter().find(|k| k.1 == self).map(|k| k.0)
+    }
+
+    /// カードのアイコンと色
+    fn icon(self) -> (&'static str, u32) {
+        match self {
+            Kind::Plain => (BELL_RING, panel::ACCENT),
+            Kind::Ok => ("\u{f05e0}", 0x5fd38d),
+            Kind::Error => ("\u{f0159}", 0xf0716a),
+            Kind::Warn => ("\u{f0026}", 0xf5a742),
+            Kind::Busy => ("\u{f051f}", 0x6ab7f5),
+        }
+    }
+
+    /// だれからか言っていないときの、名前のかわり
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Plain => say("Notice", "知らせ"),
+            Kind::Ok => say("Done", "できた"),
+            Kind::Error => say("Failed", "しくじった"),
+            Kind::Warn => say("Warning", "注意"),
+            Kind::Busy => say("Working", "作業中"),
+        }
+    }
+}
+
+/// 進みぐあい: 0〜100 (30、30%) か、いくつのうちのいくつ (3/10) → 0〜100
+fn percent(s: &str) -> Option<u8> {
+    let (n, of) = s.trim_end_matches('%').split_once('/').unwrap_or((s.trim_end_matches('%'), "100"));
+    let (n, of): (f64, f64) = (n.trim().parse().ok()?, of.trim().parse().ok()?);
+    (n >= 0.0 && of > 0.0 && of.is_finite()).then(|| (n / of * 100.0).min(100.0) as u8)
+}
+
+#[derive(Clone, PartialEq, Default)]
 struct Note {
     seq: u64,
     id: String,
@@ -169,11 +236,26 @@ struct Note {
     live: bool,
     /// by が atproto の handle (砂場の外から): @ をつけて出し、アバターも
     handle: bool,
+    kind: Kind,
+    /// 進みぐあい (0〜100)
+    progress: Option<u8>,
 }
 
 impl Note {
     fn json(&self) -> Value {
-        json!({ "seq": self.seq, "id": self.id, "by": self.by, "text": self.text, "at": self.at, "keep": self.keep, "live": self.live, "handle": self.handle })
+        let mut v = json!({ "seq": self.seq, "id": self.id, "by": self.by, "text": self.text, "at": self.at, "keep": self.keep, "live": self.live, "handle": self.handle });
+        if let Some(k) = self.kind.name() {
+            v["kind"] = k.into();
+        }
+        if let Some(p) = self.progress {
+            v["progress"] = p.into();
+        }
+        v
+    }
+
+    /// まだ途中のもの (同じ ID で、つぎのようすか結果が来る)
+    fn ongoing(&self) -> bool {
+        self.kind == Kind::Busy || (self.kind == Kind::Plain && self.progress.is_some())
     }
 }
 
@@ -189,12 +271,16 @@ struct Slot {
 #[derive(Default)]
 struct Hub {
     notes: VecDeque<Note>,
+    /// うしろで見張っているもの (follow --bg)
+    follow: Option<Follow>,
     /// 上から
     slots: Vec<Slot>,
     seq: u64,
     unread: u64,
     quiet: bool,
     show: u64,
+    /// カードの大きさ (%)
+    size: u32,
     listeners: Vec<SyncSender<String>>,
     /// アバターを取りに行くか、覚えている顔 (handle の小文字で)、顔が変わるたびに増える数
     avatar: bool,
@@ -223,6 +309,11 @@ impl Hub {
         if n.id.is_empty() {
             n.id = format!("n{}", n.seq);
         }
+        // 途中のものは、一覧には同じ ID のさいごのものだけ。時刻は、はじめのもののまま
+        let before = self.notes.iter().rev().find(|o| o.id == n.id && o.ongoing()).map(|o| o.at);
+        if n.ongoing() {
+            n.at = before.unwrap_or(n.at);
+        }
         if !self.quiet {
             let now = Instant::now();
             let until = (!n.keep).then(|| now + Duration::from_secs(self.show));
@@ -239,7 +330,12 @@ impl Hub {
                 None => self.slots.insert(0, Slot { id: n.id.clone(), seq: n.seq, until, wait: None }),
             }
         }
-        self.unread += 1;
+        if before.is_some() {
+            // 初めての人の顔を待つあいだは、前のものがまだカードに出ている
+            let shown: Vec<u64> = self.slots.iter().map(|s| s.seq).collect();
+            self.notes.retain(|o| o.id != n.id || !o.ongoing() || shown.contains(&o.seq));
+        }
+        self.unread += !n.ongoing() as u64;
         let mut v = n.json();
         v["event"] = "note".into();
         self.tell(v);
@@ -249,6 +345,18 @@ impl Hub {
         }
         self.trim(air);
         self.seq
+    }
+
+    /// 入れた知らせが、いまカードに出ないなら、そのわけ
+    fn hidden(&self, live: bool, air: bool) -> Option<&'static str> {
+        if self.quiet { Some("quiet") } else { (air && !live).then_some("on air") }
+    }
+
+    /// 途中のまま、出していたものがいなくなった (run が殺されたなど)
+    fn left(&mut self, seq: u64, air: bool) {
+        let Some(n) = self.note(seq).filter(|n| n.ongoing()).cloned() else { return };
+        let text = format!("{}\n{}", n.text, say("stopped without a result", "とちゅうで、いなくなった"));
+        self.add(Note { text, kind: Kind::Warn, progress: None, at: unix_now(), keep: false, ..n }, air);
     }
 
     fn note(&self, seq: u64) -> Option<&Note> {
@@ -364,7 +472,8 @@ impl Hub {
 
     fn status(&self, air: bool) -> Value {
         let me = self.me.as_ref().map(|h| json!({ "handle": h, "face": self.face_file(h) }));
-        json!({ "card": self.card(air).iter().map(Note::json).collect::<Vec<_>>(), "quiet": self.quiet, "unread": self.unread, "on_air": air, "listeners": self.listeners.len(), "atproto": self.atproto, "me": me })
+        let follow = self.follow.as_ref().map(Follow::json);
+        json!({ "card": self.card(air).iter().map(Note::json).collect::<Vec<_>>(), "quiet": self.quiet, "unread": self.unread, "on_air": air, "listeners": self.listeners.len(), "atproto": self.atproto, "me": me, "seq": self.seq, "follow": follow, "size": self.size })
     }
 }
 
@@ -389,6 +498,7 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
         let _ = std::io::copy(&mut from, &mut std::io::sink());
         return Ok(());
     }
+    let mut hold = None;
     let a = if let Some(t) = v["send"].as_str() {
         let text = clean(t, TEXT_MAX, true);
         if text.is_empty() {
@@ -400,7 +510,7 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
         }
         // 砂場の中からのものは、handle としては出さず、アバターも取りに行かない (外へ知らせる道にならないように)
         let handle = outside && is_handle(&by);
-        let n = Note {
+        let mut n = Note {
             seq: 0,
             id: clean(v["id"].as_str().unwrap_or(""), NAME_MAX, false),
             by: by.clone(),
@@ -409,13 +519,28 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
             keep: v["keep"].as_bool().unwrap_or(false),
             live: v["live"].as_bool().unwrap_or(false),
             handle,
+            kind: match v["kind"].as_str() {
+                None | Some("") => Kind::Plain,
+                Some(k) => Kind::of(k).ok_or("kind: ok, error, warn or busy")?,
+            },
+            progress: v["progress"].as_u64().map(|p| p.min(100) as u8),
         };
         let air = on_air();
-        let seq = lock(hub).add(n, air);
+        let (live, ongoing) = (n.live, n.ongoing());
+        // 途中のものは、結果が来るまで
+        n.keep |= ongoing;
+        let (seq, why) = {
+            let mut h = lock(hub);
+            (h.add(n, air), h.hidden(live, air))
+        };
         if handle && lock(hub).avatar {
             want_face(hub, wake, &by);
         }
-        json!({ "seq": seq })
+        hold = Some(seq).filter(|_| ongoing && v["hold"] == true);
+        match why {
+            Some(w) => json!({ "seq": seq, "shown": false, "why": w }),
+            None => json!({ "seq": seq, "shown": true }),
+        }
     } else if is("clear") {
         json!({ "cleared": lock(hub).clear(v["clear"].as_str()) })
     } else if let Some(on) = v["quiet"].as_bool() {
@@ -427,6 +552,11 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
         }
         h.tell(json!({ "event": "quiet", "on": on }));
         json!({ "quiet": on })
+    } else if let Some(n) = v["size"].as_u64() {
+        let n = n.clamp(SIZES.0 as u64, SIZES.1 as u64) as u32;
+        set_config("size", &n.to_string()).map_err(io)?;
+        lock(hub).size = n;
+        json!({ "size": n })
     } else if let Some(on) = v["atproto"].as_bool() {
         set_config("atproto", if on { "on" } else { "off" }).map_err(io)?;
         let mut h = lock(hub);
@@ -434,6 +564,11 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
         h.look = true;
         h.tell(json!({ "event": "atproto", "on": on }));
         json!({ "atproto": on })
+    } else if is("follow") {
+        let f = Follow::ask(&v)?;
+        let mut h = lock(hub);
+        h.follow = f;
+        json!({ "follow": h.follow.as_ref().map(Follow::json) })
     } else if is("seen") {
         lock(hub).unread = 0;
         json!({ "unread": 0 })
@@ -447,10 +582,17 @@ fn guest(hub: &Arc<Mutex<Hub>>, wake: RawFd, c: UnixStream) -> Result<(), String
     } else if is("status") {
         lock(hub).status(on_air())
     } else {
-        return Err("send, clear, quiet, atproto, seen, list, listen or status".into());
+        return Err("send, clear, quiet, atproto, follow, seen, list, listen or status".into());
     };
     poke(wake);
-    to.write_all(format!("{}\n", a).as_bytes()).map_err(io)
+    to.write_all(format!("{}\n", a).as_bytes()).map_err(io)?;
+    if let Some(seq) = hold {
+        // 途中のものを出した相手が、いなくなるまで待つ (結果を出していれば、何もしない)
+        let _ = std::io::copy(&mut from, &mut std::io::sink());
+        lock(hub).left(seq, on_air());
+        poke(wake);
+    }
+    Ok(())
 }
 
 /// 受け口の輪を起こす
@@ -480,18 +622,22 @@ const MAX_LINES: usize = 4;
 /// カードの顔の大きさ (字はその右から)
 const AV: i32 = 36;
 
-/// 幅 w に折りかえす (英字の語は、なるべく空白で)。max 行をこえたら、さいごの行の終わりを … に
-fn wrap(t: &text::Text, s: &str, w: i32, size: f32, max: usize) -> Vec<String> {
+/// 行のあたまに来ない字 (その前の字といっしょに、次の行へ)
+const NOT_FIRST: &str = "、。，．・：；！？!?,.:;」』）】〉》〕)]}〜ー…‥々ゝゞヽヾぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ";
+
+/// 幅 w に折りかえす (英字の語は、なるべく空白で。「、」などは行のあたまにしない)
+fn fold(width: impl Fn(&str) -> i32, s: &str, w: i32) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for para in s.split('\n') {
         let (mut line, mut lw) = (String::new(), 0);
         for c in para.chars() {
-            let cw = t.width(c.encode_utf8(&mut [0; 4]), size);
+            let cw = width(c.encode_utf8(&mut [0; 4]));
             if lw + cw > w && !line.is_empty() {
-                let cut = line.rfind(' ').filter(|&i| c != ' ' && c.is_ascii() && i > line.len() / 2);
-                let rest = cut.map_or(String::new(), |i| line.split_off(i)[1..].to_string());
+                let half = line.len() / 2;
+                let cut = if NOT_FIRST.contains(c) { line.char_indices().rev().find(|(_, h)| !NOT_FIRST.contains(*h)).map(|(i, _)| i) } else { line.rfind(' ').filter(|_| c != ' ' && c.is_ascii()) };
+                let rest = cut.filter(|&i| i > 0 && i >= half).map_or(String::new(), |i| line.split_off(i).trim_start().to_string());
                 out.push(std::mem::replace(&mut line, rest));
-                lw = t.width(&line, size);
+                lw = width(&line);
                 if c == ' ' && line.is_empty() {
                     continue;
                 }
@@ -501,6 +647,12 @@ fn wrap(t: &text::Text, s: &str, w: i32, size: f32, max: usize) -> Vec<String> {
         }
         out.push(line);
     }
+    out
+}
+
+/// 幅 w に折りかえす。max 行をこえたら、さいごの行の終わりを … に
+fn wrap(t: &text::Text, s: &str, w: i32, size: f32, max: usize) -> Vec<String> {
+    let mut out = fold(|s| t.width(s, size), s, w);
     if out.len() > max {
         let more = format!("{}{}", out[max - 1], out[max]);
         out.truncate(max);
@@ -509,46 +661,97 @@ fn wrap(t: &text::Text, s: &str, w: i32, size: f32, max: usize) -> Vec<String> {
     out
 }
 
-/// 出す名前: handle なら @ をつける
-fn name(by: &str, handle: bool) -> String {
+/// 出す名前: handle なら @ をつける。なければ、知らせの種類
+fn name(by: &str, handle: bool, kind: Kind) -> String {
     match by {
-        "" => say("Notice", "知らせ").to_string(),
+        "" => kind.label().to_string(),
         _ if handle => format!("@{}", by),
         _ => by.to_string(),
     }
 }
 
-/// カードの窓を描く: 知らせ 1 つが、角の丸い板 1 枚。顔があれば左に丸く (なければベル)
-fn draw_card(p: &mut Panel, notes: &[Note], faces: &[Option<Arc<Vec<u8>>>]) -> Result<(), String> {
-    let faces: Vec<Option<Vec<u8>>> = faces.iter().map(|f| f.as_ref().map(|px| panel::shrink(px, FACE, FACE, AV as usize))).collect();
-    let left = |i: usize| if faces[i].is_some() { AV + 10 } else { 0 };
-    let lines: Vec<Vec<String>> = notes.iter().enumerate().map(|(i, n)| wrap(&p.text, &n.text, CW - 2 * CPAD - left(i), BIG, MAX_LINES)).collect();
-    let hs: Vec<i32> = lines.iter().enumerate().map(|(i, l)| (CPAD + HEAD_H + 6 + LINE_H * l.len() as i32 + CPAD - 4).max(if faces[i].is_some() { 2 * CPAD + AV } else { 0 })).collect();
-    let total = hs.iter().sum::<i32>() + CGAP * (hs.len() as i32 - 1).max(0);
-    p.resize(CW, total.max(1))?;
+/// かかった時間 (0:07、12:34、1:02:03)
+fn took(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{}:{:02}:{:02}", h, m, s) } else { format!("{}:{:02}", m, s) }
+}
+
+/// カードの右の上: 途中のものは進みぐあいとはじめからの時間、ほかは時刻
+fn corner(n: &Note, now: u64) -> String {
+    if !n.ongoing() {
+        return clock(n.at);
+    }
+    let t = took(now.saturating_sub(n.at));
+    n.progress.map_or(t.clone(), |p| format!("{}%  {}", p, t))
+}
+
+/// 進みぐあいの棒の高さと、その上のすきま
+const BAR: i32 = 4;
+const BAR_GAP: i32 = 8;
+
+/// カードを何倍で描くか: 大きさ (%) と、カードを出せる幅から (はみ出すと切れるので、その幅まで)
+fn scale(size: u32, room: i32) -> f32 {
+    (size as f32 / 100.0).min((room as f32 / CW as f32).max(1.0))
+}
+
+/// aiwm がカードを出す列の幅 (aiwm の口に聞く。言わない aiwm なら 400)
+fn card_room() -> i32 {
+    let ask = || -> std::io::Result<String> {
+        let mut c = UnixStream::connect(runtime().join("aiwm"))?;
+        c.set_read_timeout(Some(Duration::from_secs(1)))?;
+        c.write_all(b"see\n")?;
+        c.shutdown(std::net::Shutdown::Write)?;
+        let mut t = String::new();
+        c.read_to_string(&mut t)?;
+        Ok(t)
+    };
+    let v: Value = ask().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v["card_width"].as_i64().unwrap_or(400) as i32
+}
+
+/// カードの窓を描く: 知らせ 1 つが、角の丸い板 1 枚。顔があれば左に丸く (なければ種類のアイコン)
+fn draw_card(p: &mut Panel, notes: &[Note], faces: &[Option<Arc<Vec<u8>>>], right: &[String], k: f32) -> Result<(), String> {
+    let z = |v: i32| (v as f32 * k).round() as i32;
+    let (cw, pad, av, line_h, head_h, big, small) = (z(CW), z(CPAD), z(AV), z(LINE_H), z(HEAD_H + 6), BIG * k, panel::SMALL * k);
+    let faces: Vec<Option<Vec<u8>>> = faces.iter().map(|f| f.as_ref().map(|px| panel::shrink(px, FACE, FACE, av as usize))).collect();
+    let left = |i: usize| if faces[i].is_some() { av + z(10) } else { 0 };
+    let lines: Vec<Vec<String>> = notes.iter().enumerate().map(|(i, n)| wrap(&p.text, &n.text, cw - 2 * pad - left(i), big, MAX_LINES)).collect();
+    let bar = |i: usize| if notes[i].progress.is_some() { z(BAR + BAR_GAP) } else { 0 };
+    let hs: Vec<i32> = lines.iter().enumerate().map(|(i, l)| (pad + head_h + line_h * l.len() as i32 + pad - z(4)).max(if faces[i].is_some() { 2 * pad + av } else { 0 }) + bar(i)).collect();
+    let total = hs.iter().sum::<i32>() + z(CGAP) * (hs.len() as i32 - 1).max(0);
+    p.resize(cw, total.max(1))?;
     let mut y = 0;
-    let rs: Vec<Rect> = hs.iter().map(|&h| (Rect { x: 0, y, w: CW, h }, y += h + CGAP).0).collect();
+    let rs: Vec<Rect> = hs.iter().map(|&h| (Rect { x: 0, y, w: cw, h }, y += h + z(CGAP)).0).collect();
     p.plates(&rs);
-    for (k, ((n, ls), r)) in notes.iter().zip(&lines).zip(&rs).enumerate() {
-        let top = r.y + CPAD;
-        let x = r.x + CPAD + left(k);
-        let name_x = match &faces[k] {
-            Some(px) => {
-                p.image.face(r.x + CPAD, top, AV, px);
-                x
-            }
-            None => {
-                p.icon(BELL_RING, r.x + CPAD + 7, top + 8, 13.0, panel::ACCENT);
-                r.x + CPAD + 20
-            }
+    for (i, ((n, ls), r)) in notes.iter().zip(&lines).zip(&rs).enumerate() {
+        let top = r.y + pad;
+        let x = r.x + pad + left(i);
+        if let Some(px) = &faces[i] {
+            p.image.face(r.x + pad, top, av, px);
+        }
+        // 顔があれば、種類のあるものだけ、名前の前に
+        let (icon, color) = n.kind.icon();
+        let name_x = if faces[i].is_some() && n.kind == Kind::Plain {
+            x
+        } else {
+            p.icon(icon, x + z(7), top + z(8), 13.0 * k, color);
+            x + z(20)
         };
-        let who = name(&n.by, n.handle);
-        let t = clock(n.at);
-        let tw = p.text.width(&t, panel::SMALL);
-        p.draw_in(&who, name_x, top + 13, r.x + CW - CPAD - 8 - tw - name_x, panel::SMALL, panel::DIM);
-        p.draw(&t, r.x + CW - CPAD - tw, top + 13, panel::SMALL, panel::DIM);
-        for (i, l) in ls.iter().enumerate() {
-            p.draw(l, x, top + HEAD_H + 6 + LINE_H * i as i32 + 15, BIG, panel::FG);
+        let who = name(&n.by, n.handle, n.kind);
+        let t = &right[i];
+        let tw = p.text.width(t, small);
+        p.draw_in(&who, name_x, top + z(13), r.x + cw - pad - z(8) - tw - name_x, small, panel::DIM);
+        p.draw(t, r.x + cw - pad - tw, top + z(13), small, panel::DIM);
+        if let Some(v) = n.progress {
+            let whole = Rect { x: r.x + pad, y: r.y + r.h - pad - z(BAR) + z(2), w: cw - 2 * pad, h: z(BAR) };
+            p.image.round(whole, whole.h / 2, panel::FILL, 255);
+            let w = whole.w * v as i32 / 100;
+            if w >= whole.h {
+                p.image.round(Rect { w, ..whole }, whole.h / 2, color, 255);
+            }
+        }
+        for (j, l) in ls.iter().enumerate() {
+            p.draw(l, x, top + head_h + line_h * j as i32 + z(15), big, panel::FG);
         }
     }
     p.show();
@@ -573,9 +776,11 @@ fn serve(icons: bool) -> ! {
     }
     let (wake_r, wake) = (fds[0], fds[1]);
     let c = Config::load();
-    let hub = Arc::new(Mutex::new(Hub { quiet: c.quiet, show: c.show, avatar: c.avatar, atproto: c.atproto, reasons: c.reasons, ..Default::default() }));
+    let hub = Arc::new(Mutex::new(Hub { quiet: c.quiet, show: c.show, size: c.size, avatar: c.avatar, atproto: c.atproto, reasons: c.reasons, ..Default::default() }));
     let h = hub.clone();
     std::thread::spawn(move || atproto(h, wake));
+    let h = hub.clone();
+    std::thread::spawn(move || followed(h, wake));
     let h = hub.clone();
     std::thread::spawn(move || {
         for c in listen.incoming().flatten() {
@@ -590,7 +795,7 @@ fn serve(icons: bool) -> ! {
             });
         }
     });
-    let (mut card, mut shown, mut last) = (None::<Panel>, (Vec::<Note>::new(), 0), "");
+    let (mut card, mut shown, mut last, mut room) = (None::<Panel>, (Vec::<Note>::new(), 0, Vec::<String>::new(), 0), "", CW);
     loop {
         let air = on_air();
         let (view, faces, icon, next, busy) = {
@@ -598,7 +803,8 @@ fn serve(icons: bool) -> ! {
             let next = h.expire(air);
             let view = h.card(air);
             let faces: Vec<_> = view.iter().map(|n| h.face_of(n)).collect();
-            ((view, h.face_gen), faces, h.icon(), next, !h.slots.is_empty())
+            let right: Vec<_> = view.iter().map(|n| corner(n, unix_now())).collect();
+            ((view, h.face_gen, right, h.size), faces, h.icon(), next, !h.slots.is_empty())
         };
         if icons && icon != last {
             last = icon;
@@ -611,11 +817,14 @@ fn serve(icons: bool) -> ! {
             if view.0.is_empty() {
                 card = None;
             } else {
+                if card.is_none() || view.3 != shown.3 {
+                    room = card_room();
+                }
                 if card.is_none() {
                     card = Panel::open("ainotify.card", "ainotify", CW, 1).map_err(|e| eprintln!("ainotify: {}", e)).ok();
                 }
                 if let Some(p) = card.as_mut()
-                    && let Err(e) = draw_card(p, &view.0, &faces)
+                    && let Err(e) = draw_card(p, &view.0, &faces, &view.2, scale(view.3, room))
                 {
                     eprintln!("ainotify: {}", e);
                     card = None;
@@ -623,8 +832,9 @@ fn serve(icons: bool) -> ! {
             }
             shown = view;
         }
-        // カードがあれば、時間の来たものと、録画がはじまったかを見る
-        let wait = if busy { next.map_or(1000, |d| (d.as_millis() as i32 + 1).min(1000)) } else { -1 };
+        // カードがあれば、時間の来たものと、録画がはじまったか (途中のものは、はじめからの時間も) を見る
+        let most = if shown.0.iter().any(Note::ongoing) { 250 } else { 1000 };
+        let wait = if busy { next.map_or(most, |d| (d.as_millis().min(1000) as i32 + 1).min(most)) } else { -1 };
         if let Some(p) = card.as_mut() {
             p.wait(&[wake_r], wait);
             if p.closed {
@@ -917,60 +1127,66 @@ fn atproto(hub: Arc<Mutex<Hub>>, wake: RawFd) {
         for r in &reasons {
             args.extend(["-r".to_string(), r.clone()]);
         }
-        let mut c = match ailog_cmd(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("ainotify: ailog: {}", e);
-                std::thread::sleep(AT_AGAIN);
-                continue;
-            }
+        let on = || {
+            let h = lock(&hub);
+            h.atproto && h.reasons == reasons
         };
-        let (tx, rx) = sync_channel::<String>(BEHIND);
-        let out = c.stdout.take().unwrap();
-        std::thread::spawn(move || {
-            for l in BufReader::new(out).lines().map_while(Result::ok) {
-                if tx.send(l).is_err() {
-                    break;
-                }
+        let said = ailog_lines(&args, on, |v| {
+            if let Some((by, text)) = atproto_note(v) {
+                add_from(&hub, wake, Note { by, text, at: unix_now(), handle: true, ..Note::default() });
             }
         });
-        let err = c.stderr.take().unwrap();
-        let said = std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).last());
-        let off = loop {
-            match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(l) => {
-                    let Some((by, text)) = serde_json::from_str(&l).ok().as_ref().and_then(atproto_note) else { continue };
-                    let n = Note { seq: 0, id: String::new(), by: by.clone(), text, at: unix_now(), keep: false, live: false, handle: true };
-                    let air = on_air();
-                    let avatar = {
-                        let mut h = lock(&hub);
-                        h.add(n, air);
-                        h.avatar
-                    };
-                    if avatar {
-                        want_face(&hub, wake, &by);
-                    }
-                    poke(wake);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let h = lock(&hub);
-                    if !h.atproto || h.reasons != reasons {
-                        break true;
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
-            }
-        };
-        unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
-        let _ = c.wait();
-        let said = said.join().ok().flatten().unwrap_or_default();
-        if !off {
+        if let Some(said) = said {
             // ログインが切れたなどで終わった: 自分を見なおして、しばらくしてからもう一度
-            eprintln!("ainotify: ailog notify listen ended: {}", said.trim());
+            eprintln!("ainotify: ailog notify listen ended: {}", said);
             looked = None;
             std::thread::sleep(AT_AGAIN);
         }
     }
+}
+
+/// 受け口の中から知らせを入れて、その人の顔も聞く
+fn add_from(hub: &Arc<Mutex<Hub>>, wake: RawFd, n: Note) {
+    let by = n.by.clone();
+    let air = on_air();
+    let avatar = {
+        let mut h = lock(hub);
+        h.add(n, air);
+        h.avatar
+    };
+    if avatar && is_handle(&by) {
+        want_face(hub, wake, &by);
+    }
+    poke(wake);
+}
+
+/// ailog を動かして、出した行を 1 つずつ each に。on でなくなったら止めて None、自分で終わったなら、さいごに言ったこと
+fn ailog_lines(args: &[String], on: impl Fn() -> bool, mut each: impl FnMut(&Value)) -> Option<String> {
+    let mut c = match ailog_cmd(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(e) => return Some(e.to_string()),
+    };
+    let (tx, rx) = sync_channel::<String>(BEHIND);
+    let (out, err) = (c.stdout.take().unwrap(), c.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        for l in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let said = std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).last());
+    let off = loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(l) => drop(serde_json::from_str(&l).map(|v| each(&v))),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if on() => {}
+            Err(e) => break e == std::sync::mpsc::RecvTimeoutError::Timeout,
+        }
+    };
+    unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+    let st = c.wait();
+    let said = said.join().ok().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    (!off).then(|| said.unwrap_or_else(|| st.map_or_else(|e| e.to_string(), |s| s.to_string())))
 }
 
 // ---- follow: その人の公開の記録を見張る (ailog watch) ----
@@ -982,9 +1198,82 @@ fn watched(v: &Value) -> Option<(String, String)> {
     Some((by, text))
 }
 
+const POSTS: &str = "app.bsky.feed.post";
+
+/// 受け口がうしろで見張るもの (follow --bg)
+#[derive(Clone, Debug, PartialEq)]
+struct Follow {
+    names: String,
+    collection: String,
+    every: u64,
+    /// さいごに ailog watch が終わったわけ (動いていれば None)
+    error: Option<String>,
+}
+
+impl Follow {
+    /// 頼み: {"follow": "HANDLE[,HANDLE...]", "collection", "every"}。null ならやめる
+    fn ask(v: &Value) -> Result<Option<Follow>, String> {
+        let Some(names) = v["follow"].as_str() else { return Ok(None) };
+        let names: Vec<&str> = names.split(',').map(|n| n.trim().trim_start_matches('@')).filter(|n| !n.is_empty()).collect();
+        if names.is_empty() || !names.iter().all(|n| is_handle(n)) {
+            return Err("follow: handles of atproto (syui.ai,ai.syui.ai)".into());
+        }
+        let collection = v["collection"].as_str().filter(|c| !c.is_empty()).unwrap_or(POSTS);
+        // 種類の名前 (NSID) は、handle と同じく点で分けた名前
+        if collection.split('.').count() < 3 || !collection.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') || collection.starts_with('-') {
+            return Err(format!("follow: {} is not a collection ({})", collection, POSTS));
+        }
+        Ok(Some(Follow { names: names.join(","), collection: collection.into(), every: v["every"].as_u64().unwrap_or(3).clamp(2, 60), error: None }))
+    }
+
+    fn json(&self) -> Value {
+        let mut v = json!({ "names": self.names, "collection": self.collection, "every": self.every });
+        if let Some(e) = &self.error {
+            v["error"] = e.as_str().into();
+        }
+        v
+    }
+
+    /// 同じものを見張っているか
+    fn same(&self, o: &Option<Follow>) -> bool {
+        o.as_ref().is_some_and(|o| (&o.names, &o.collection, o.every) == (&self.names, &self.collection, self.every))
+    }
+}
+
+/// 受け口のうしろで: follow --bg で頼まれたものを、やめるまで見張る
+fn followed(hub: Arc<Mutex<Hub>>, wake: RawFd) {
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let Some(f) = lock(&hub).follow.clone() else { continue };
+        let on = || f.same(&lock(&hub).follow);
+        let args = ["watch", &f.names, "-c", &f.collection, "-i", &f.every.to_string()].map(String::from);
+        let said = ailog_lines(&args, on, |v| {
+            if let Some((by, text)) = watched(v).filter(|_| on()) {
+                if let Some(f) = lock(&hub).follow.as_mut() {
+                    f.error = None;
+                }
+                let handle = is_handle(&by);
+                add_from(&hub, wake, Note { id: format!("follow:{}", by), by, text: clean(&text, TEXT_MAX, true), at: unix_now(), keep: true, live: true, handle, ..Note::default() });
+            }
+        });
+        if let Some(said) = said {
+            eprintln!("ainotify: ailog watch ended: {}", said);
+            if on()
+                && let Some(f) = lock(&hub).follow.as_mut()
+            {
+                f.error = Some(said);
+            }
+            let t0 = Instant::now();
+            while on() && t0.elapsed() < AT_AGAIN {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+}
+
 fn follow(names: &str, collection: &str, every: u64) -> Result<(), String> {
     if names.split(',').all(|n| n.trim().is_empty()) {
-        return Err("follow HANDLE[,HANDLE...] [COLLECTION] [--every SEC]".into());
+        return Err("follow HANDLE[,HANDLE...] [COLLECTION] [--every SEC] [--bg]".into());
     }
     connect()?;
     let every = every.to_string();
@@ -1004,6 +1293,136 @@ fn follow(names: &str, collection: &str, every: u64) -> Result<(), String> {
     }
     let st = c.wait().map_err(|e| e.to_string())?;
     Err(format!("ailog watch ended ({})", st))
+}
+
+// ---- wait: 次の知らせを待つ ----
+
+/// SEQ よりあとの知らせ (なければ、これから来るもの)。途中のものは数えない。secs 秒待っても来なければ、からっぽ
+fn wait(after: Option<u64>, secs: Option<u64>) -> Result<Vec<Value>, String> {
+    let until = secs.map(|s| Instant::now() + Duration::from_secs(s));
+    // 聞きはじめてから一覧を見る (あいだに来たものを落とさないように)
+    let mut ears = BufReader::new(connect()?);
+    ears.get_ref().write_all(b"{\"listen\":true}\n").map_err(|e| e.to_string())?;
+    let s = ask(json!({ "list": HISTORY }))?;
+    let now = s["seq"].as_u64().unwrap_or(0);
+    // 受け口が起こしなおされて、数がはじめからになっていれば、みな新しい
+    let after = after.map_or(now, |a| if a > now { 0 } else { a });
+    let fresh = |n: &Value| n["seq"].as_u64().is_some_and(|q| q > after) && n["kind"] != "busy" && (n.get("progress").is_none() || n.get("kind").is_some());
+    let got: Vec<Value> = s["notes"].as_array().into_iter().flatten().filter(|n| fresh(n)).cloned().collect();
+    if !got.is_empty() {
+        return Ok(got);
+    }
+    loop {
+        let left = until.map(|u| u.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|l| l.is_zero()) {
+            return Ok(vec![]);
+        }
+        ears.get_ref().set_read_timeout(left).map_err(|e| e.to_string())?;
+        let mut l = String::new();
+        match ears.read_line(&mut l) {
+            Ok(0) => return Err("ainotify bar ended".into()),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(vec![]),
+            Err(e) => return Err(e.to_string()),
+        }
+        let mut v: Value = serde_json::from_str(&l).unwrap_or_default();
+        if v["event"] == "note" && fresh(&v) {
+            v.as_object_mut().unwrap().remove("event");
+            return Ok(vec![v]);
+        }
+    }
+}
+
+// ---- run: コマンドを動かして、作業中と結果のカードを ----
+
+/// 知らせを出すときの、オプションのもの
+#[derive(Default)]
+struct Opts {
+    by: String,
+    id: String,
+    kind: String,
+    progress: Option<u8>,
+    keep: bool,
+    live: bool,
+}
+
+impl Opts {
+    fn send(&self, text: &str) -> Value {
+        let mut v = json!({ "send": text, "by": self.by, "id": self.id, "kind": self.kind, "keep": self.keep, "live": self.live });
+        if let Some(p) = self.progress {
+            v["progress"] = p.into();
+        }
+        v
+    }
+}
+
+/// コマンドの終わりかた → 種類と、カードの 2 行目と、自分の終了コード
+fn ended(st: std::process::ExitStatus, secs: u64) -> (Kind, String, i32) {
+    use std::os::unix::process::ExitStatusExt;
+    let t = took(secs);
+    match (st.code(), st.signal()) {
+        (Some(0), _) => (Kind::Ok, t, 0),
+        (Some(c), _) => (Kind::Error, format!("{} {}  {}", say("status", "終了コード"), c, t), c),
+        (_, Some(s @ (libc::SIGINT | libc::SIGTERM | libc::SIGHUP))) => (Kind::Warn, format!("{}  {}", say("stopped", "止めた"), t), 128 + s),
+        (_, s) => (Kind::Error, format!("{} {}  {}", say("signal", "シグナル"), s.unwrap_or(0), t), 128 + s.unwrap_or(0)),
+    }
+}
+
+/// コマンドを動かして、そのあいだと終わりを知らせる。知らせが出せなくても、コマンドは動かす。終了コードはコマンドのもの
+fn run(cmd: &[String], text: &str, mut o: Opts) -> ! {
+    let Some(prog) = cmd.first() else { die("run [--text TEXT] CMD ARG...") };
+    let what = if text.is_empty() { cmd.join(" ") } else { text.to_string() };
+    // カードは 4 行まで。結果の行が切れないように
+    let what: String = if what.chars().count() > 90 { what.chars().take(89).chain(['…']).collect() } else { what };
+    if o.id.is_empty() {
+        // 同じところの同じコマンドは、同じカードに (しくじったカードが、つぎに動かしたときに変わる)
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (cmd, std::env::current_dir().ok()).hash(&mut h);
+        o.id = format!("run:{:016x}", h.finish());
+    }
+    let mut c = Command::new(prog);
+    c.args(&cmd[1..]);
+    unsafe {
+        // Ctrl+C はコマンドだけに効き (run は結果を出すまで残る)、run が殺されたら、コマンドも終わる
+        c.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
+            Ok(())
+        });
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+    }
+    let t0 = Instant::now();
+    let mut child = c.spawn().unwrap_or_else(|e| {
+        eprintln!("ainotify: {}: {}", prog, e);
+        exit(127)
+    });
+    // つないだままにして、run が殺されたら、受け口が作業中のカードを片づける
+    let hold = connect().and_then(|s| {
+        let busy = Opts { kind: "busy".into(), by: o.by.clone(), id: o.id.clone(), ..o };
+        let mut v = busy.send(&what);
+        v["hold"] = true.into();
+        (&s).write_all(format!("{}\n", v).as_bytes()).map_err(|e| e.to_string())?;
+        let mut l = String::new();
+        BufReader::new(&s).read_line(&mut l).map_err(|e| e.to_string())?;
+        Ok(s)
+    });
+    if let Err(e) = &hold {
+        eprintln!("ainotify: {}", e);
+    }
+    let st = child.wait().unwrap_or_else(|e| die(e));
+    let (kind, line, code) = ended(st, t0.elapsed().as_secs());
+    o.kind = kind.name().unwrap_or("").into();
+    // しくじったものは、見るまで残す
+    o.keep |= kind == Kind::Error;
+    if hold.is_ok()
+        && let Err(e) = ask(o.send(&format!("{}\n{}", what, line)))
+    {
+        eprintln!("ainotify: {}", e);
+    }
+    exit(code)
 }
 
 // ---- panel: ベルを押すと出る窓 ----
@@ -1067,7 +1486,7 @@ fn run_panel() -> Result<(), String> {
                     }
                     None => PAD,
                 };
-                p.draw_in(&name(m, true), x, HEAD + 25, at.x - 8 - aw - 8 - x, panel::SMALL, panel::FG);
+                p.draw_in(&name(m, true, Kind::Plain), x, HEAD + 25, at.x - 8 - aw - 8 - x, panel::SMALL, panel::FG);
             }
             None => p.draw_in(say("not logged in (ailog)", "ailog でログインしていない"), PAD, HEAD + 25, at.x - 8 - aw - 8 - PAD, panel::SMALL, panel::DIM),
         }
@@ -1089,7 +1508,15 @@ fn run_panel() -> Result<(), String> {
             };
             let t = clock(n["at"].as_u64().unwrap_or(0));
             let tw = p.text.width(&t, panel::SMALL);
-            p.draw_in(&name(by, handle), x, y + 16, W - PAD - x - tw - 8, panel::SMALL, panel::DIM);
+            let kind = n["kind"].as_str().and_then(Kind::of).unwrap_or_default();
+            let name_x = if kind == Kind::Plain {
+                x
+            } else {
+                let (icon, color) = kind.icon();
+                p.icon(icon, x + 6, y + 12, 12.0, color);
+                x + 18
+            };
+            p.draw_in(&name(by, handle, kind), name_x, y + 16, W - PAD - name_x - tw - 8, panel::SMALL, panel::DIM);
             p.draw(&t, W - PAD - tw, y + 16, panel::SMALL, panel::DIM);
             let one = n["text"].as_str().unwrap_or("").replace('\n', " ");
             p.draw_in(&one, x, y + 37, W - PAD - x, panel::FONT_SIZE, panel::FG);
@@ -1140,40 +1567,107 @@ fn run_panel() -> Result<(), String> {
     }
 }
 
+const HELP: &str = "\
+ainotify                                   what is shown now (JSON)
+ainotify send [OPTION...] TEXT...          show a card (no TEXT: from standard input)
+  --kind ok|error|warn|busy                its icon and colour
+  --progress N                             a bar: 0..100, or 3/10
+  --by NAME                                from whom (a handle of atproto: with its avatar)
+  --id ID                                  the same ID: in the same place
+  --keep                                   until it is cleared
+  --live                                   also while recording or on air
+  --json                                   say what became of it
+ainotify run [--text TEXT] [OPTION...] CMD ARG...
+                                           run CMD: a card while it works, then how it ended
+ainotify wait [--after SEQ] [SEC]          wait for the next notice (JSON lines; status 1: none came)
+ainotify list [N] / listen                 the last ones / as they come (JSON lines)
+ainotify clear [ID]                        take cards away
+ainotify quiet [on|off]                    no cards for now
+ainotify size [N%]                         how large the cards are (100%; 150% to be read on a stream)
+ainotify atproto [on|off]                  notifications of atproto (ailog)
+ainotify follow HANDLE[,HANDLE...] [COLLECTION] [--every SEC] [--bg]
+                                           show what they write (--bg: in the background, until follow off)";
+
 fn main() {
     let mut a = std::env::args().skip(1);
     let op = a.next().unwrap_or_default();
-    let (mut by, mut id, mut keep, mut live, mut every, mut words) = (String::new(), String::new(), false, false, 3, Vec::new());
+    let (mut o, mut every, mut words) = (Opts::default(), 3, Vec::new());
+    let (mut text, mut after, mut bg, mut json_out) = (String::new(), None, false, false);
     while let Some(x) = a.next() {
         let mut val = || a.next().unwrap_or_else(|| die(format!("{}: a value is missing", x)));
         match x.as_str() {
-            "--by" => by = val(),
-            "--id" => id = val(),
-            "--keep" => keep = true,
-            "--live" => live = true,
+            "--by" => o.by = val(),
+            "--id" => o.id = val(),
+            "--kind" => {
+                o.kind = val();
+                if Kind::of(&o.kind).is_none() {
+                    die("--kind: ok, error, warn or busy");
+                }
+            }
+            "--progress" => o.progress = Some(percent(&val()).unwrap_or_else(|| die("--progress: 0..100, or 3/10"))),
+            "--keep" => o.keep = true,
+            "--live" => o.live = true,
+            "--json" => json_out = true,
+            "--text" => text = val(),
+            "--bg" => bg = true,
+            "--after" => after = Some(val().parse().unwrap_or_else(|_| die("--after: a number (seq)"))),
             "--every" => every = val().parse::<u64>().unwrap_or_else(|_| die("--every: seconds")).clamp(2, 60),
             "--" => words.extend(a.by_ref()),
-            _ => words.push(x),
+            _ => {
+                words.push(x);
+                // run は、コマンドからあとは、みなコマンドのもの
+                if op == "run" {
+                    words.extend(a.by_ref());
+                }
+            }
         }
+    }
+    if op == "run" {
+        run(&words, &text, o);
     }
     let words = words.join(" ");
     let print = |v: Value| println!("{}", v);
     let r = match op.as_str() {
         "bar" => serve(true),
-        "run" => serve(false),
+        "serve" => serve(false),
         "panel" => run_panel(),
+        "help" | "--help" | "-h" => {
+            println!("{}", HELP);
+            Ok(())
+        }
         "send" => {
             let mut text = words;
             if text.is_empty() {
                 std::io::stdin().take(1 << 16).read_to_string(&mut text).unwrap_or_else(|e| die(e));
             }
-            ask(json!({ "send": text, "by": by, "id": id, "keep": keep, "live": live })).map(|_| ())
+            ask(o.send(&text)).map(|v| match v["why"].as_str() {
+                _ if json_out => print(v),
+                Some("quiet") => eprintln!("ainotify: {}", say("no card: do not disturb is on (it is in the list)", "カードには出ていない: 「今は出さない」になっている (一覧には入れた)")),
+                Some(_) => eprintln!("ainotify: {}", say("no card: recording or on air, and it is not --live (it is in the list)", "カードには出ていない: 録画中か配信中 (見せてよいものなら --live。一覧には入れた)")),
+                None => {}
+            })
+        }
+        "wait" => {
+            let secs = Some(words.trim()).filter(|w| !w.is_empty()).map(|w| w.parse().unwrap_or_else(|_| die("wait [--after SEQ] [SEC]")));
+            wait(after, secs).map(|got| {
+                if got.is_empty() {
+                    exit(1);
+                }
+                got.into_iter().for_each(print);
+            })
         }
         "clear" => ask(json!({ "clear": Some(words).filter(|w| !w.is_empty()) })).map(|_| ()),
         "quiet" => match words.as_str() {
             "" => ask(json!({ "status": true })).map(|v| println!("{}", if v["quiet"] == true { "on" } else { "off" })),
             "on" | "off" => ask(json!({ "quiet": words == "on" })).map(|_| ()),
             _ => Err("quiet [on|off]".into()),
+        },
+        "size" => match words.trim_end_matches('%') {
+            "" => ask(json!({ "status": true })).map(|v| println!("{}%", v["size"])),
+            n => match n.parse::<u32>() {
+                Ok(n) if (SIZES.0..=SIZES.1).contains(&n) => ask(json!({ "size": n })).map(|_| ()),
+                _ => Err(format!("size [{}%..{}%]", SIZES.0, SIZES.1)),
+            },
         },
         "atproto" => match words.as_str() {
             "" => ask(json!({ "status": true })).map(|v| println!("{}", if v["atproto"] == true { "on" } else { "off" })),
@@ -1194,11 +1688,16 @@ fn main() {
         }),
         "follow" => {
             let mut w = words.split_whitespace();
-            let names = w.next().unwrap_or("").to_string();
-            follow(&names, w.next().unwrap_or("app.bsky.feed.post"), every)
+            let (names, collection) = (w.next().unwrap_or("").to_string(), w.next().unwrap_or(POSTS));
+            match names.as_str() {
+                "" if !bg => ask(json!({ "status": true })).map(|v| print(v["follow"].clone())),
+                "off" => ask(json!({ "follow": null })).map(|_| ()),
+                _ if bg => ask(json!({ "follow": names, "collection": collection, "every": every })).map(|_| ()),
+                _ => follow(&names, collection, every),
+            }
         }
         "" => ask(json!({ "status": true })).map(print),
-        _ => Err("send, clear, list, listen, quiet, atproto, follow, bar or panel (see the top of desktop/src/bin/ainotify.rs)".into()),
+        _ => Err(format!("{}: not a command (ainotify --help)", op)),
     };
     if let Err(e) = r {
         die(e)
@@ -1210,11 +1709,32 @@ mod tests {
     use super::*;
 
     fn hub() -> Hub {
-        Hub { show: 8, ..Default::default() }
+        Hub { show: 8, size: 100, ..Default::default() }
     }
 
     fn note(id: &str, text: &str) -> Note {
-        Note { seq: 0, id: id.into(), by: String::new(), text: text.into(), at: 0, keep: true, live: false, handle: false }
+        Note { id: id.into(), text: text.into(), keep: true, ..Note::default() }
+    }
+
+    #[test]
+    fn lines_start_with_a_letter() {
+        let f = |s: &str, w: i32| fold(|s| s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum(), s, w).join("|");
+        assert_eq!(f("いまね、できた！", 6), "いま|ね、で|きた！");
+        assert_eq!(f("できたよ！！", 8), "できた|よ！！");
+        assert_eq!(f("あ\n、い", 8), "あ|、い");
+        assert_eq!(f("hello big world", 9), "hello big|world");
+        assert_eq!(f("hello wide world", 9), "hello|wide|world");
+        // みな、あたまに来ない字でも、終わる
+        assert_eq!(f("！！！！！", 4), "！！|！！|！");
+        assert_eq!(f("a, b", 1), "a|,|b");
+    }
+
+    #[test]
+    fn cards_grow_as_far_as_the_column() {
+        assert_eq!((scale(100, 400), scale(150, 640), scale(75, 400)), (1.0, 1.5, 0.75));
+        // 列からはみ出すと切れるので、そこまで
+        assert_eq!(scale(300, 640), 640.0 / 340.0);
+        assert_eq!(scale(100, 0), 1.0);
     }
 
     #[test]
@@ -1319,6 +1839,61 @@ mod tests {
     }
 
     #[test]
+    fn work_going_on_is_one_line_of_the_list() {
+        let mut h = hub();
+        let busy = |p: Option<u8>, at: u64| Note { kind: Kind::Busy, progress: p, at, ..note("job", "build") };
+        h.add(note("a", "x"), false);
+        h.add(busy(None, 100), false);
+        let seq = h.add(busy(Some(40), 130), false);
+        assert_eq!((h.notes.len(), h.unread, h.slots.len()), (2, 1, 2));
+        // 時刻は、はじめのもの: 経った時間が出る
+        assert_eq!((h.notes[1].at, h.notes[1].progress, corner(&h.notes[1], 175)), (100, Some(40), "40%  1:15".into()));
+        // 結果は、途中のものに代わる。もう途中のものではないので、いなくなっても何もしない
+        h.add(Note { kind: Kind::Ok, at: 200, ..note("job", "done") }, false);
+        h.left(seq, false);
+        assert_eq!((h.notes.len(), h.unread, h.notes[1].text.as_str(), h.notes[1].at), (2, 2, "done", 200));
+        // もう一度: はじめから。途中でいなくなったら、そう言う
+        let seq = h.add(busy(None, 300), false);
+        assert_eq!((h.notes.len(), h.notes[2].at), (3, 300));
+        h.left(seq, false);
+        assert_eq!((h.notes.len(), h.notes[2].kind, h.notes[2].text.lines().next()), (3, Kind::Warn, Some("build")));
+        assert_eq!(h.slots.len(), 2);
+    }
+
+    #[test]
+    fn says_why_there_is_no_card() {
+        let mut h = hub();
+        assert_eq!((h.hidden(false, false), h.hidden(false, true), h.hidden(true, true)), (None, Some("on air"), None));
+        h.quiet = true;
+        assert_eq!(h.hidden(true, false), Some("quiet"));
+    }
+
+    #[test]
+    fn how_far_and_how_long() {
+        assert_eq!(["30", "30%", "3/10", "1/3", "250", "0/5"].map(percent), [Some(30), Some(30), Some(30), Some(33), Some(100), Some(0)]);
+        assert!(["", "x", "-1", "1/0", "1/2/3", "nan", "1/inf"].iter().all(|s| percent(s).is_none()));
+        assert_eq!([7, 754, 3723].map(took), ["0:07", "12:34", "1:02:03"]);
+        for (n, k) in Kind::NAMES {
+            assert_eq!((Kind::of(n), k.name()), (Some(k), Some(n)));
+        }
+        use std::os::unix::process::ExitStatusExt;
+        let end = |raw: i32| ended(std::process::ExitStatus::from_raw(raw), 5);
+        assert_eq!((end(0).0, end(0).2, end(3 << 8).0, end(3 << 8).2), (Kind::Ok, 0, Kind::Error, 3));
+        assert_eq!((end(2).0, end(2).2, end(11).0, end(11).2), (Kind::Warn, 130, Kind::Error, 139));
+    }
+
+    #[test]
+    fn whom_to_follow() {
+        let f = |v: Value| Follow::ask(&v).map(|f| f.map(|f| (f.names, f.collection, f.every)));
+        assert_eq!(f(json!({ "follow": "@syui.ai, ai.syui.ai", "collection": "ai.syui.ue.chat", "every": 1 })), Ok(Some(("syui.ai,ai.syui.ai".into(), "ai.syui.ue.chat".into(), 2))));
+        assert_eq!(f(json!({ "follow": "syui.ai" })), Ok(Some(("syui.ai".into(), POSTS.into(), 3))));
+        assert_eq!(f(json!({ "follow": null })), Ok(None));
+        for bad in [json!({ "follow": "-x" }), json!({ "follow": "" }), json!({ "follow": "syui" }), json!({ "follow": "syui.ai", "collection": "-c" }), json!({ "follow": "syui.ai", "collection": "a b.c.d" })] {
+            assert!(f(bad.clone()).is_err(), "{}", bad);
+        }
+    }
+
+    #[test]
     fn follow_and_atproto_lines_become_notes() {
         let w = json!({ "handle": "Syui.ai", "did": "did:plc:x", "text": "あ".repeat(200) });
         let (by, t) = watched(&w).unwrap();
@@ -1368,9 +1943,10 @@ mod tests {
 
     #[test]
     fn a_handle_is_shown_with_an_at() {
-        assert_eq!(name("ai.syui.ai", true), "@ai.syui.ai");
-        assert_eq!(name("ai.syui.ai", false), "ai.syui.ai");
-        assert_eq!(name("テスト", false), "テスト");
+        assert_eq!(name("ai.syui.ai", true, Kind::Ok), "@ai.syui.ai");
+        assert_eq!(name("ai.syui.ai", false, Kind::Plain), "ai.syui.ai");
+        assert_eq!(name("テスト", false, Kind::Plain), "テスト");
+        assert_eq!(name("", false, Kind::Error), Kind::Error.label());
     }
 
     #[test]

@@ -283,7 +283,7 @@ test/procmem.c は Linux 7.4 と 12 行同じ。
 - schedstat: 走った時間、走れるようになってから待った時間、走らせた回数
 - wchan: 眠っていれば Linux 7.4 の関数の名前を、いま入っているシステムコールから (nanosleep は hrtimer_nanosleep、wait4 は
   do_wait、futex は futex_wait_queue、epoll は ep_poll …)
-- coredump_filter: 既定 00000033、fork と exec で受けつぐ。aios は core を作らないので、覚えて見せるだけ
+- coredump_filter: 既定 00000033、fork と exec で受けつぐ。aios は core を作らないので、覚えて見せるだけ (落ちたわけは `aios crash`: doc/tools.md の「落ちたプログラム」)
 
 test/procio.c は Linux 7.4 と同じ答え。
 
@@ -607,7 +607,9 @@ systemd や dbus-broker は、AF_UNIX の相手を番号 (SO_PEERCRED の pid) �
 - SO_PASSPIDFD (76) と SO_PASSPIDFD_THREAD (86、7.4): 受けたものに SCM_PIDFD (4) と SCM_PIDFD_THREAD (5) を足す (並びは
   SCM_CREDENTIALS、SCM_RIGHTS、SCM_PIDFD、SCM_PIDFD_THREAD。入らなければ MSG_CTRUNC)。stream は SO_PASSPIDFD_THREAD なら、
   別のスレッドが書いたものをつなげない (unix_skb_scm_eq)
+- SO_PASSCRED_THREAD (88、7.5): 受けたものに、番号が送ったスレッドの struct ucred (SCM_CREDENTIALS_THREAD、6) を足す
+  (SCM_CREDENTIALS の次)。stream はこれでも、別のスレッドが書いたものをつなげない。`test/credthread.c`
 - メッセージと相手の資格情報 (unix::Cred) は、送った・つないだスレッドの番号を持つ
-- AF_INET: SO_PEERPIDFD は ENODATA、ほかの 3 つは EOPNOTSUPP
+- AF_INET と netlink: SO_PEERPIDFD は (AF_INET は) ENODATA、ほかは EOPNOTSUPP
 
 test/peerpidfd.c は Linux 7.4-rc1 と 71 行同じ。pidfd そのものは上の「pidfd」。
