@@ -5018,6 +5018,10 @@ fn mc6_source(u: &InetRef, add: bool, mode: usize, g: u128, src: u128, ifindex: 
     let dev = mc6_dev(u.borrow().net, g, ifindex).ok_or(-ENODEV)?;
     let mut s = u.borrow_mut();
     let Some(m) = s.mc6.iter_mut().find(|m| m.g == g && (ifindex == 0 || m.dev == ifindex)) else { return Err(crate::why::inval()) };
+    // 外すものがなければ、しぼりかたを変える前に (変えると、しくじったのに組のものが届かなくなる: 7.5 の 2f14be6c9b)
+    if !add && m.sl.is_none() {
+        return Err(-EADDRNOTAVAIL);
+    }
     if m.sl.is_some() {
         if m.mode != mode {
             return Err(crate::why::inval());
@@ -5175,6 +5179,10 @@ fn mc4_source(u: &InetRef, add: bool, mode: usize, g: u32, iaddr: u32, src: u32,
     let dev = mc4_dev(u.borrow().net, g, iaddr, ifindex).ok_or(-ENODEV)?;
     let mut s = u.borrow_mut();
     let Some(m) = s.mc4.iter_mut().find(|m| m.g == g && m.dev == dev) else { return Err(crate::why::inval()) };
+    // 外すものがなければ、しぼりかたを変える前に (変えると、しくじったのに組のものが届かなくなる: 7.5 の 2f14be6c9b)
+    if !add && m.sl.is_none() {
+        return Err(-EADDRNOTAVAIL);
+    }
     if m.sl.is_some() {
         if m.mode != mode {
             return Err(crate::why::inval());

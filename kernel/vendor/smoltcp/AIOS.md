@@ -47,6 +47,10 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   UDP と同じ)。test/sockbugs.c
 - TCP は 1 対 1 の番地どうしだけ (`src/iface/interface/tcp.rs` の `process_tcp` の頭): 0.0.0.0 や組、ブロードキャストからの、
   そこあてのセグメントは捨てる。もとは、ブロードキャストあての SYN にも SYN-ACK を返した。test/x86-net.py
+- 終わり (FIN) を受けたあとのデータは受けとらない (`src/socket/tcp.rs` の `process`: CLOSE-WAIT、CLOSING、LAST-ACK、
+  TIME-WAIT。確認の番号だけは見る。Linux の tcp_rcv_state_process、またぐものは 7.5 の 0b6f54c904)。もとは受ける箱に入り、
+  終わりまで読んだあとにまた読めて、閉じると RST を送った。test/x86-net.py と、このファイルの
+  `test_close_wait_data_after_fin`
 - 知らせた窓の先まで受けたとき (`src/socket/tcp.rs` の `last_scaled_window`): 窓は wscale のぶん切りすてて知らせるので、
   箱に入る分は先まで来うる。`SeqNumber` の引き算は負になると panic するので、そのときは、のこりの窓を 0 と数える。
   test/x86-net.py

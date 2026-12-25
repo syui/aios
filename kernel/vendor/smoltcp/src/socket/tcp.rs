@@ -2420,6 +2420,14 @@ impl<'a> Socket<'a> {
             }
         };
 
+        // aios: the peer has said FIN: nothing can come after it, and what claims to is not data (RFC 9293 3.10.7.4).
+        // Its ACK still counts. The rx buffer would take it, the reader would see bytes after the end of the stream, and
+        // closing would send a RST for what was not read (Linux 7.5's 0b6f54c904)
+        let payload = match self.state {
+            State::CloseWait | State::Closing | State::LastAck | State::TimeWait => &[][..],
+            _ => payload,
+        };
+
         // aios: storage for the payload. Without memory the segment is lost, and the peer sends it again (Linux's
         // tcp_try_rmem_schedule)
         if !payload.is_empty() && !self.rx_room(self.rx_buffer.len() + payload_offset + payload.len()) {
@@ -6264,6 +6272,26 @@ mod test {
     // =========================================================================================//
     // Tests for the CLOSE-WAIT state.
     // =========================================================================================//
+
+    // aios: nothing comes after the FIN
+    #[test]
+    fn test_close_wait_data_after_fin() {
+        let mut s = socket_close_wait();
+        for back in 0..2 {
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1 + 1 - back,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload: &b"after"[..],
+                    ..SEND_TEMPL
+                }
+            );
+            assert_eq!(s.state, State::CloseWait);
+            assert_eq!(s.rx_buffer.len(), 0);
+            assert_eq!(s.remote_seq_no, REMOTE_SEQ + 1 + 1);
+        }
+    }
 
     #[test]
     fn test_close_wait_ack() {

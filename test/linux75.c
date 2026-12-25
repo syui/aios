@@ -3,13 +3,17 @@
 //   まだどこにもつけていないマウント (fsmount、open_tree の OPEN_TREE_CLONE) の口の statmount (STATMOUNT_BY_FD)、
 //   からっぽのマウントの namespace をほかの namespace から見る statmount と listmount、
 //   ソケットの拡張属性が 128 こか 128 KiB のときの書きかえ (ENOSPC だった)、
-//   open の O_CREAT | O_DIRECTORY | O_EXCL (ディレクトリを作ってそのまま開く: EINVAL だった)
+//   open の O_CREAT | O_DIRECTORY | O_EXCL (ディレクトリを作ってそのまま開く: EINVAL だった)、
+//   入っていない送り元の MCAST_LEAVE_SOURCE_GROUP のあとも組のものが届く (何も届かなくなった)
 // それと、はなれたマウントの中のもののマウントの番号 (statx)、もとの名前へのリンク (EXDEV: これは前からおなじ)。root でだけ
 // test/ldiff.sh --root linux75 で Linux とくらべる。CI (vm-ctests) では、want とちがえば 1
 // gcc -O2 -static -o linux75 test/linux75.c
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -185,6 +189,52 @@ static void mkdir_open(void) {
   T("mkdir cleaned", "0", 0, "%s", E(rmdir(top)));
 }
 
+// 組に入ってから、入っていない送り元をやめる (EADDRNOTAVAIL): しくじっただけなので、組のものはそのまま届く。7.4 までは、
+// しぼりかたが INCLUDE {} に変わって、何も届かなくなった
+static const char *heard(int rx, int tx, const void *to, socklen_t len) {
+  char b[8] = "";
+  if (sendto(tx, "hello", 6, 0, to, len) != 6) return E(-1);
+  return recv(rx, b, sizeof b, 0) == 6 && !strcmp(b, "hello") ? "heard" : E(-1);
+}
+
+static void leave_source(void) {
+  struct timeval tv = {0, 300000};
+  int one = 1, lo = if_nametoindex("lo");
+  struct sockaddr_in g = {.sin_family = AF_INET, .sin_port = htons(7505), .sin_addr.s_addr = htonl(0xef090909)};
+  struct sockaddr_in src = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000009)};
+  struct ip_mreqn m = {.imr_multiaddr = g.sin_addr, .imr_ifindex = lo};
+  struct group_source_req r = {.gsr_interface = lo};
+  int rx = socket(AF_INET, SOCK_DGRAM, 0), tx = socket(AF_INET, SOCK_DGRAM, 0);
+  setsockopt(rx, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  setsockopt(rx, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  bind(rx, (void *)&g, sizeof g);
+  setsockopt(tx, IPPROTO_IP, IP_MULTICAST_IF, &m, sizeof m);
+  const char *in = E(setsockopt(rx, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m));
+  T("join", "0 heard", 0, "%s %s", in, heard(rx, tx, &g, sizeof g));
+  memcpy(&r.gsr_group, &g, sizeof g);
+  memcpy(&r.gsr_source, &src, sizeof src);
+  T("leave a source", "EADDRNOTAVAIL", 0, "%s", E(setsockopt(rx, IPPROTO_IP, MCAST_LEAVE_SOURCE_GROUP, &r, sizeof r)));
+  T(" and after it", "heard", "EAGAIN", "%s", heard(rx, tx, &g, sizeof g));
+  close(rx), close(tx);
+
+  // IPv6 は、しぼりかたを読む (lo には ff00::/8 への道がないので、送れない)
+  struct sockaddr_in6 g6 = {.sin6_family = AF_INET6}, src6 = {.sin6_family = AF_INET6};
+  inet_pton(AF_INET6, "ff12::7575", &g6.sin6_addr);
+  inet_pton(AF_INET6, "fe80::9", &src6.sin6_addr);
+  struct ipv6_mreq m6 = {.ipv6mr_multiaddr = g6.sin6_addr, .ipv6mr_interface = lo};
+  rx = socket(AF_INET6, SOCK_DGRAM, 0);
+  T("join v6", "0", 0, "%s", E(setsockopt(rx, IPPROTO_IPV6, IPV6_JOIN_GROUP, &m6, sizeof m6)));
+  memcpy(&r.gsr_group, &g6, sizeof g6);
+  memcpy(&r.gsr_source, &src6, sizeof src6);
+  T("leave a source v6", "EADDRNOTAVAIL", 0, "%s", E(setsockopt(rx, IPPROTO_IPV6, MCAST_LEAVE_SOURCE_GROUP, &r, sizeof r)));
+  struct group_filter gf = {.gf_interface = lo, .gf_fmode = 9};
+  memcpy(&gf.gf_group, &g6, sizeof g6);
+  socklen_t gl = GROUP_FILTER_SIZE(0);
+  in = E(getsockopt(rx, IPPROTO_IPV6, MCAST_MSFILTER, &gf, &gl));
+  T(" and after it v6", "0 exclude", "0 include", "%s %s", in, gf.gf_fmode == MCAST_EXCLUDE ? "exclude" : gf.gf_fmode == MCAST_INCLUDE ? "include" : "?");
+  close(rx);
+}
+
 int main(void) {
   if (geteuid()) return puts("skip: not root"), 0;
   setvbuf(stdout, 0, _IOLBF, 0);
@@ -214,6 +264,7 @@ int main(void) {
   close(fd);
 
   mkdir_open();
+  leave_source();
 
   // ソケットの拡張属性: 限りは、書いたあとの数と大きさで
   int so = socket(AF_UNIX, SOCK_STREAM, 0), n = 0;
