@@ -88,6 +88,11 @@ def ap(line, **env):
     return o + "[%d]" % p.returncode
 
 
+def user(line):
+    """root でない人として"""
+    return subprocess.run([CHROOT, "--userspec=1000:1000", R, "/bin/ap", *line.split()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.decode()
+
+
 def read(p):
     try:
         with open(R + "/" + p) as f:
@@ -196,6 +201,8 @@ try:
     check("the copy: no settings changed by hand", (b"5up3r" in text, b"keep = etc/a.conf\t" in text, b"keep = etc/a.d/own" in text, b"prog1" in text), (False, True, True, True))
     # own は設定の印 (backup) がないので、上げたときに新しいものになっている
     write("etc/a.d/own", "changed by hand 5up3r")
+    check("not root: the copy is there, only not readable", user("log %d" % n), "to undo it: sudo ap undo %d" % n)
+    check("not root: undo -n", user("undo -n"), "a 2-1 -> 1-1", "sudo ap undo -n checks them")
     check("undo from the copy", ap("undo"), "[0]")
     os.remove(R + "/etc/a.conf.pacnew")
     check("as before, the settings too", same(t1), [])
@@ -213,11 +220,8 @@ try:
     check("another file in its place", ap("undo %d b" % n), "is not the file it was", "[1]")
     check("a package that is not in the run", ap("undo %d nope" % n), "did not change nope", "[1]")
     check("a run that is not there", ap("undo 999"), "no run 999", "[1]")
-    check("not root", ap("undo -n", SUDO_USER=""), "undo run")
-    p = subprocess.run([CHROOT, "--userspec=1000:1000", R, "/bin/ap", "undo"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    check("undo is for root", p.stdout.decode(), "unless you are root")
-    p = subprocess.run([CHROOT, "--userspec=1000:1000", R, "/bin/ap", "log"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    check("the log is for everyone", p.stdout.decode(), "ap -Syu")
+    check("undo is for root", user("undo"), "unless you are root")
+    check("the log is for everyone", user("log"), "ap -Syu")
 
     # あとでまた変わったもの
     a3 = pkg("a", "3-1", {"usr/lib/a/a": "a3"}, depend=["b"])

@@ -286,6 +286,8 @@ enum Source {
     Cache(String, String),
     /// 置き場になくても、リポジトリがまだその版 (外したものなど)
     Repo(usize, String, String),
+    /// あるが、root でないので読めない (写しは 0600)。ap log と ap undo -n だけ
+    Unread,
 }
 
 fn source(c: &Change, sync: &BTreeMap<String, (usize, Desc)>) -> Result<Source, String> {
@@ -294,6 +296,7 @@ fn source(c: &Change, sync: &BTreeMap<String, (usize, Desc)>) -> Result<Source, 
         Some((file, sha)) if !file.contains('/') => match sha256_file(&format!("{}/{}", CACHE, file)) {
             Ok(h) if h == *sha => return Ok(Source::Cache(file.clone(), sha.clone())),
             Ok(_) => format!("{}/{} is not the file it was", CACHE, file),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(Source::Unread),
             Err(_) => format!("{}/{} is gone", CACHE, file),
         },
         _ => "no copy of its package was kept".to_string(),
@@ -416,6 +419,7 @@ pub fn undo(args: &[String], repos: &[Repo]) {
     let mut from: Vec<(Change, String, String)> = vec![];
     let mut fetch = vec![];
     let mut restored = vec![];
+    let mut unread = false;
     for c in p.todo.iter().filter(|c| c.from.is_some()) {
         match source(c, &sync) {
             Ok(Source::Cache(file, sha)) => {
@@ -427,10 +431,12 @@ pub fn undo(args: &[String], repos: &[Repo]) {
                 from.push((c.clone(), format!("{}/{}", CACHE, file), sha.clone()));
                 fetch.push((ri, file, sha));
             }
+            Ok(Source::Unread) => unread = true,
             Err(e) => bad.push(e),
         }
     }
-    if bad.is_empty() {
+    // 読めないものがあれば、依存まではわからない
+    if bad.is_empty() && !unread {
         bad = trouble(&db, &p.todo, &restored);
     }
     if !bad.is_empty() {
@@ -444,6 +450,9 @@ pub fn undo(args: &[String], repos: &[Repo]) {
         println!("{}", show(&back(c)));
     }
     if dry {
+        if unread {
+            println!("note: the copies are for root to read: sudo ap undo -n checks them, and what depends on them, too");
+        }
         return;
     }
     for (ri, file, sha) in &fetch {
