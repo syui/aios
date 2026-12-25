@@ -104,7 +104,8 @@ struct Takeover {
     /// マスクと、スレッドに来てたまっていたもの (プロセスに来たものは signal.rs の retarget が代表に)
     sig_mask: u64,
     sig_pending: u64,
-    sig_info: [SigInfo; NSIG],
+    // (大きいので、スタックにのせない: test/framesize.py)
+    sig_info: Vec<SigInfo>,
     sig_more: Vec<(bool, i32, SigInfo)>,
     nice: i8,
     affinity: u64,
@@ -3556,7 +3557,8 @@ fn killed_now() {
         p.exiting = false;
         p.sigwait = 0;
         p.saved_mask = None;
-        (p.sig_mask, p.sig_pending, p.sig_info) = (t.sig_mask, t.sig_pending, t.sig_info);
+        (p.sig_mask, p.sig_pending) = (t.sig_mask, t.sig_pending);
+        p.sig_info.copy_from_slice(&t.sig_info);
         p.sig_more.retain(|e| e.0);
         p.sig_more.extend(t.sig_more);
         p.cred = t.cred;
@@ -3900,7 +3902,7 @@ pub fn execve_target(t: exec::Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Res
                 files: p.files.clone(),
                 sig_mask: p.sig_mask,
                 sig_pending: p.sig_pending,
-                sig_info: p.sig_info,
+                sig_info: p.sig_info.to_vec(),
                 sig_more: p.sig_more.extract_if(.., |e| !e.0).collect(),
                 nice: p.nice,
                 affinity: p.affinity,
