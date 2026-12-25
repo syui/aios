@@ -1,0 +1,124 @@
+# aios の中で動かす、image の守りのたしかめ (aibox --image: docker/compose.yml と同じ守り。doc/image.md)。外の registry は使わない:
+# aish と coreutils だけの image を、手で作って動かす。aiosd (上限を作る) が動いていること。
+#   sh image-guard.sh          AIBOX で、ためす aibox を (既定は aibox)
+# 1 行に ok NAME か FAIL NAME。おしまいに image-guard: N, N failed (0 でなければ失敗のステータス)
+A=${AIBOX:-aibox}
+D=$(mktemp -d /tmp/ig.XXXXXX)
+cd "$D" || exit 2
+fail=0
+n=0
+t() {
+  n=$((n + 1))
+  if [ "$2" = "$3" ]; then echo "ok $1"; else
+    echo "FAIL $1"
+    echo "  want: $3"
+    echo "  got:  $2"
+    fail=$((fail + 1))
+  fi
+}
+
+# OCI のアーカイブ: 1 つの層 (bin/ と、だれでも使える /data)、config、manifest、index
+mkdir -p r/bin r/data r/etc l/blobs/sha256
+cp /usr/bin/aish /usr/bin/coreutils r/bin/
+ln -s aish r/bin/sh
+for c in cat cut dd df echo head id ls sleep stat tail touch wc chroot hostname printf true cp chmod tr; do ln -s coreutils r/bin/$c; done
+echo 'app:x:1000:1000::/home/app:/bin/sh' > r/etc/passwd
+mkdir -p r/home/app
+tar -C r -cf layer.tar bin data etc home
+blob() {
+  h=$(sha256sum < "$1" | cut -c1-64)
+  s=$(stat -c %s "$1")
+  mv "$1" l/blobs/sha256/$h
+}
+case $(uname -m) in x86_64) cpu=amd64 ;; *) cpu=arm64 ;; esac
+blob layer.tar
+printf '{"architecture":"%s","os":"linux","config":{"User":"1000:1000","Env":["PATH=/bin"],"Cmd":["sh"]},"rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}' $cpu $h > c
+lh=$h ls=$s
+blob c
+printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:%s","size":%s},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:%s","size":%s}]}' $h $s $lh $ls > m
+blob m
+printf '{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:%s","size":%s,"platform":{"architecture":"%s","os":"linux"},"annotations":{"org.opencontainers.image.ref.name":"localhost/image-guard:1"}}]}' $h $s $cpu > l/index.json
+printf '{"imageLayoutVersion":"1.0.0"}' > l/oci-layout
+run() { $A "$@" 2>&1; }
+I="--image $D/l"
+
+# はじめの 1 つで層をひろげる。そのあとは、いっしょに動かす
+t runs "$(run $I sh -c 'echo hi; id -u' | tail -2)" "$(printf 'hi\n1000')"
+p() { name=$1; shift; "$@" > "$name.out" 2>&1; echo "rc $?" >> "$name.out"; }
+
+p caps run $I cat /proc/self/status &
+p root run $I sh -c 'touch /x; touch /bin/x; (: > /data/x)' &
+p noexec run $I sh -c 'cp /bin/coreutils /tmp/true; chmod 755 /tmp/true; /tmp/true; echo $?; cp /bin/coreutils $HOME/true; $HOME/true; echo $?' &
+p core run $I cat /proc/self/limits &
+p ulimit run --ulimit nofile=64 --ulimit nproc=4000:5000 $I cat /proc/self/limits &
+p limits run -m 64m --pids-limit 20 --cpus 0.5 $I sh -c 'cd /sys/fs/cgroup; cat memory.max memory.swap.max pids.max cpu.max; (echo max > memory.max); ls -d box-*' &
+p default run $I sh -c 'cd /sys/fs/cgroup; cat pids.max; [ "$(cat memory.max)" != max ] && echo limited' &
+p tmpfs run --tmpfs /data:size=1m,mode=700 $I sh -c 'stat -c %a /data; dd if=/dev/zero of=/data/f bs=65536 count=64 2>/dev/null; echo $?; stat -c %s /data/f; df -k /data | tail -1 | tr -s " " | cut -d " " -f 2-4' &
+p tmpdef run --tmpfs /data $I sh -c 'cp /bin/coreutils /data/true; chmod 755 /data/true; /data/true; echo $?' &
+p tmpexec run --tmpfs /data:exec $I sh -c 'cp /bin/coreutils /data/true; chmod 755 /data/true; /data/true; echo $?' &
+p forks run --pids-limit 8 $I sh -c 'for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 2 & done; wait; echo end' &
+p memory run -m 24m $I sh -c 'x=$(head -c 100000000 /dev/zero | tr "\0" a); echo survived' &
+p shmem run -m 24m $I sh -c 'exec head -c 60000000 /dev/zero > /tmp/f' &
+p init run --init $I sh -c '(sleep 0.2 &); sleep 0.6; for f in /proc/[0-9]*/stat; do cat $f; done; exit 7' &
+p chroot run $I chroot / true &
+p hostname run $I hostname elsewhere &
+p nested run $I sh -c 'ls /run/aiosd.sock' &
+p small run -m 1m $I true &
+p bad run -m 5x $I true &
+p order run --ulimit nofile=9:3 $I true &
+(
+  $A --init $I sleep 97 &
+  a=$!
+  sleep 2
+  kill -TERM $a
+  wait $a
+  echo "rc $?" > term.out
+) &
+(
+  $A $I sleep 98 &
+  a=$!
+  sleep 2
+  kill -9 $a
+  sleep 1
+  # 中のものも残らない
+  for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < $f 2>/dev/null; echo; done | grep -c '^sleep 98' > orphan.out
+) &
+wait
+
+o() { cat "$1.out"; }
+t caps "$(grep -E '^(CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Seccomp):' caps.out | tr -d '\t ')" "$(printf 'CapPrm:0000000000000000\nCapEff:0000000000000000\nCapBnd:0000000000000000\nCapAmb:0000000000000000\nNoNewPrivs:1\nSeccomp:2')"
+t read-only-root "$(grep -c 'Read-only file system' root.out)" 3
+t noexec "$(grep -c '^126$' noexec.out)" 2
+lim() { grep "^Max $2" $1.out | tr -s ' ' | sed 's/^Max [a-z ]*//' | cut -d ' ' -f 1,2; }
+t core "$(lim core 'core file')" "0 0"
+t ulimit "$(lim ulimit processes; lim ulimit 'open files')" "$(printf '4000 5000\n64 64')"
+t limits "$(head -4 limits.out)" "$(printf '67108864\n0\n20\n50000 100000')"
+t limits-ro "$(sed 1,4d limits.out | grep -c 'Read-only file system\|Permission denied')$(grep -c '^box-' limits.out)" 10
+t limits-default "$(o default)" "$(printf '2048\nlimited\nrc 0')"
+t tmpfs-size "$(o tmpfs)" "$(printf '700\n1\n1048576\n1024 1024 0\nrc 0')"
+t tmpfs-noexec "$(grep -c '^126$' tmpdef.out)" 1
+t tmpfs-exec "$(grep -c '^0$' tmpexec.out)" 1
+t pids-limit "$(grep -c "fork" forks.out | grep -c '^[1-9]')" 1
+t memory-limit "$(tail -1 memory.out)$(grep -c survived memory.out)" "rc 1370"
+t memory-limit-tmpfs "$(tail -1 shmem.out)" "rc 137"
+t init "$(grep -c ') Z ' init.out)$(tail -1 init.out)" "0rc 7"
+t no-chroot "$(grep -c 'Operation not permitted' chroot.out)" 1
+t no-hostname "$(grep -c 'Operation not permitted' hostname.out)" 1
+t no-aiosd "$(tail -1 nested.out)" "rc 2"
+t too-small "$(tail -1 small.out)" "rc 125"
+t bad-size "$(tail -1 bad.out)" "rc 2"
+t bad-ulimit "$(tail -1 order.out)" "rc 2"
+t term "$(o term)" "rc 143"
+t orphan "$(o orphan)" 0
+# 上限の入れものが残っていない
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  left=$(ls -d /sys/fs/cgroup/box-* 2>/dev/null | wc -l | tr -d ' ')
+  [ "$left" = 0 ] && break
+  sleep 0.5
+done
+t nothing-left "$left" 0
+
+ap image rm localhost/image-guard:1 >/dev/null 2>&1
+cd / && rm -rf "$D"
+echo "image-guard: $n, $fail failed"
+[ "$fail" = 0 ]

@@ -4107,7 +4107,8 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
         let ro = if flags & MS_RDONLY != 0 { vfs::ATTR_RDONLY } else { 0 };
         // atime のしかたを言わなければ、前のまま (Linux の path_mount)
         let keep_atime = flags & (MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) == 0;
-        vfs::remount(&full, ms_attrs(flags) | ro, keep_atime, flags & MS_BIND == 0)?;
+        let data = if flags & MS_BIND == 0 && datap != 0 { user_str(datap)? } else { String::new() };
+        vfs::remount(&full, ms_attrs(flags) | ro, keep_atime, flags & MS_BIND == 0, &data)?;
         return Ok(0);
     }
     let (full, dir) = vfs::lookup(&cwd, &target, true)?;

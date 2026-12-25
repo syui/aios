@@ -327,3 +327,8 @@ exec ごとに、プログラムの番地を乱数でずらす (kernel/src/aslr.
 
 `test/aslr.c` (Linux でも 0 failed): 64 回起こしてどの番地もみなちがうこと、fork、ADDR_NO_RANDOMIZE、randomize_va_space の
 0 と 1 と 2、setuid とファイルの capability。
+
+## container image
+
+`aibox --image` は、Docker の既定の seccomp が止めるものを止め、cap をみな捨て、メモリとプロセスの数に上限をつける。
+doc/image.md の「守り」。

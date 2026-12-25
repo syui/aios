@@ -1497,7 +1497,7 @@ pub fn mounted(path: &str) -> bool {
 /// path にかぶせてあるもの (いちばん上) の印を attrs (ATTR_RDONLY も) に (mount -o remount,ro。Linux の do_reconfigure_mnt と
 /// do_remount の set_mount_attributes: 前の印は残らない)。keep_atime なら atime のしかたは前のまま。sb なら
 /// ファイルシステムも読むだけに / 書けるように (Linux の順: 印を外せるか、ファイルシステム、それからマウントの印)
-pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool) -> Result<(), i64> {
+pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool, data: &str) -> Result<(), i64> {
     let ns = current_mnt();
     let ro = attrs & ATTR_RDONLY != 0;
     let want = |m: &Mount| attrs | if keep_atime { m.attrs & (ATTR_ATIME | ATTR_NODIRATIME) } else { 0 };
@@ -1518,6 +1518,10 @@ pub fn remount(path: &str, attrs: u32, keep_atime: bool, sb: bool) -> Result<(),
         m.clone().set_attrs(want(m)).map(|_| m.root.clone())
     })?;
     if sb {
+        // オプションを変えられるのは tmpfs だけ (ほかは、前から見ていない)
+        if !data.is_empty() && root.as_any().is::<crate::tmpfs::TmpInode>() {
+            crate::tmpfs::reconfigure(&root, &crate::tmpfs::parse_data(data)?)?;
+        }
         remount_sb(&root, ro)?;
     }
     with(&mut |m| m.set_attrs(want(m)).map(|_| m.root.clone()))?;

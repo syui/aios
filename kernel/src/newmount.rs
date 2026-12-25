@@ -183,9 +183,12 @@ impl FsCtx {
             self.phase.set(Phase::Failed);
             return Err(-EPERM);
         }
-        let ro = core::mem::take(&mut *self.p.borrow_mut()).ro;
-        if let (Some(ro), Some(r)) = (ro, self.root.borrow().as_ref()) {
-            vfs::remount_sb(r, ro)?;
+        let p = core::mem::take(&mut *self.p.borrow_mut());
+        if let Some(r) = self.root.borrow().as_ref() {
+            crate::tmpfs::reconfigure(r, &p.tmpfs)?;
+            if let Some(ro) = p.ro {
+                vfs::remount_sb(r, ro)?;
+            }
         }
         Ok(0)
     }

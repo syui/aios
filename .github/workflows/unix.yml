@@ -181,6 +181,10 @@ jobs:
         # 大きなロックなしで動く道 ([lockless] の印) が Rc の数を変えず、印のない関数を呼ばないか
         run: python3 test/lockless.py
 
+      - name: image seccomp
+        # aibox --image が止めるシステムコールが、Docker の既定より広くないか (カーネルに足したら、どちらかに)
+        run: python3 test/image-seccomp.py
+
       - name: .aios.json
         # リポジトリの見取り図 (.aios.json) が本物 (PKGBUILD の版と組、base の入れるプラグイン) とそろっているか
         run: python3 test/aios-json.py
@@ -312,6 +316,8 @@ jobs:
           # たしかめるスクリプトは test/ を http で見せて、中から取る (put は端末から流しこむので、
           # base64 が読みはじめる前に 4 KiB をこえるとあふれる)
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/vm-check.sh > /tmp/vm-check.sh && sh /tmp/vm-check.sh' -t 600 || st=$?
+          # image の守り (test/image-guard.sh: docker/compose.yml と同じもの。cap、上限、noexec、tmpfs の大きさなど)
+          python3 test/vm.py run 'fetch http://10.0.2.2:8000/image-guard.sh > /tmp/ig.sh && sh /tmp/ig.sh' -t 180 || st=$?
           # カーネルの C のテスト (test/vm-ctests.sh。clone3、execve、getdents、landlock、seccomp、namespace など)
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/vm-ctests.sh > /tmp/vm-ctests.sh && sh /tmp/vm-ctests.sh run' -t 1200 || st=$?
           # Linux と答えあわせ (test/sysdiff-ci.sh): ext4 と tmpfs の 800 case を動かし、test/sysdiff/ の Linux の答えとくらべる
