@@ -2,7 +2,7 @@
 # でたらめなシステムコール (test/fuzz.c) で、カーネルが倒れないか、止まらないかを QEMU の中で見る。
 #   使い方: python3 test/fuzz.py KERNEL [秒 (30)] [種 (今の時刻)] [同時の数 (8)] [--linux]
 #     KERNEL は aios の ELF か Image (x86_64 と aarch64)。--linux なら Linux の bzImage か Image (くらべるとき)
-#   種がちがえば、いくつもいっしょに動かせる (build/fuzz/種/)。AIOS_SMP (4)、AIOS_MEM (2G)
+#   種がちがえば、いくつもいっしょに動かせる (build/fuzz/種/)。AIOS_SMP (4)、AIOS_MEM (2G)、AIOS_QEMU_ARGS
 # しくじったら、その種でまた動かす (いくつも同時に動くので、いつも同じにはならない)。ログは build/fuzz/種/log
 import glob
 import os
@@ -43,7 +43,7 @@ def main():
         accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
         q, con = ["qemu-system-x86_64", "-M", "q35"], "ttyS0"
     q += ["-accel", accel, "-cpu", "max" if accel == "tcg" else "host", "-smp", os.environ.get("AIOS_SMP", "4"), "-m", os.environ.get("AIOS_MEM", "2G"), "-display", "none", "-serial", "file:" + log,
-          "-no-reboot", "-nic", "none", "-device", "virtio-gpu-device" if arm else "virtio-gpu-pci", "-kernel", a[0], "-append", "console=%s init=/init panic=1 softlockup_panic=1 fuzz=%s,%s,%s %s" % (con, secs, seed, many, args)] + disk
+          "-no-reboot", "-nic", "none", "-device", "virtio-gpu-device" if arm else "virtio-gpu-pci", "-kernel", a[0], "-append", "console=%s init=/init panic=1 softlockup_panic=1 fuzz=%s,%s,%s %s" % (con, secs, seed, many, args)] + disk + os.environ.get("AIOS_QEMU_ARGS", "").split()
     p = subprocess.Popen(q, stdin=subprocess.DEVNULL)
     end = time.time() + float(secs) + 90
     try:

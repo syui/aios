@@ -398,7 +398,7 @@ static void fuse(void) {
     uint32_t *q = (uint32_t *)msg;
     int first = 1;
     for (int k = 0; k < 40; k++) {
-        if (!k) { pid_t c = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0); if (!c) { struct stat s; stat("d/a", &s), close(open("d/a", O_RDWR | O_CREAT, 0644)), truncate("d/a", few()), _exit(0); } }
+        if (!k) { pid_t c = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0); if (!c) { struct stat s; close(f), stat("d/a", &s), close(open("d/a", O_RDWR | O_CREAT, 0644)), truncate("d/a", few()), _exit(0); } }
         int n = read(f, msg, sizeof msg);
         if (n < 40) { usleep(300); continue; }
         uint32_t r[64] = { 0, R(4) || first ? 0 : -R(120), q[2], q[3] };
@@ -524,7 +524,7 @@ static void changed(void) {
 static int left(void) {
     DIR *d = opendir("/proc");
     struct dirent *e;
-    int n = 0;
+    int n = 0, many = 0;
     while (d && (e = readdir(d))) {
         char f[64], b[512] = "";
         int p = atoi(e->d_name), q;
@@ -541,8 +541,11 @@ static int left(void) {
             if ((q = open(f, O_RDONLY)) >= 0) (void)!read(q, w[i], 159), close(q);
         }
         strtok(w[1], "\n");
-        if (n++ < 12) printf("  left: %.60s wchan %s syscall %.60s\n", b, w[0], w[1]);
-        else continue;
+        n++;
+        // 子を待っている親は、数えるだけ
+        if (strstr(w[0], "nanosleep") || atoi(w[1]) == SYS_nanosleep || atoi(w[1]) == SYS_clock_nanosleep) continue;
+        if (many++ < 40) printf("  left: %.60s wchan %s syscall %.60s\n", b, w[0], w[1]);
+        if (many > 8) continue;
         char l[256];
         snprintf(f, sizeof f, "/proc/%d/status", p);
         FILE *g = fopen(f, "r");
@@ -553,6 +556,9 @@ static int left(void) {
                 printf(" %s", l);
             }
         printf("\n");
+        if (g) fclose(g);
+        snprintf(f, sizeof f, "/proc/%d/stack", p);
+        for (g = fopen(f, "r"); g && fgets(l, sizeof l, g);) printf("  left:    %s", l);
         if (g) fclose(g);
     }
     if (d) closedir(d);
