@@ -662,13 +662,10 @@ fn start(regs: usize, irq: Option<u32>, iv: u32, pci: usize, quirks: u8) -> Opti
         (abs, Some(crate::block::AtomicHw { max: abs, boundary, unit_min: bs, unit_max: 1 << abs.ilog2() }))
     };
     // 物理ブロックは NPWG (OPTPERF のとき)、ただし atomic write の大きさまで (Linux のファイルシステムは物理ブロックを
-    // ちぎれずに書けるものとみる)。io_min は NPWG、io_opt は NOWS。blk_validate_limits のように、2 のべきでない物理
-    // ブロックは使わず (Linux はディスクを使えなくする)、io_min は物理ブロックより小さくせず、io_opt はそれにそろえる
+    // ちぎれずに書けるものとみる)。io_min は NPWG、io_opt は NOWS。2 のべきでない物理ブロックは、それより小さい 2 のべきに
+    // (Linux 7.5 から。前はディスクが使えなくなった)、io_min は物理ブロックより小さくせず、io_opt はそれにそろえる
     let phys_bs = if optperf != 0 { bs * (1 + npwg) } else { bs };
-    let physical = match phys_bs.min(atomic_bs) {
-        p if p.is_power_of_two() => p,
-        _ => bs,
-    };
+    let physical = 1 << phys_bs.min(atomic_bs).ilog2();
     let io_min = phys_bs.max(physical);
     let io_opt = if optperf != 0 && nows != 0 { bs * (1 + nows) / physical * physical } else { 0 };
     // 0 にする上限 (Linux の nvme_init_non_mdts_limits と nvme_max_write_zeroes_sectors: ふだんは 1 つのコマンドの

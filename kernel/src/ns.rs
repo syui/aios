@@ -41,7 +41,7 @@ pub const INIT_CGROUP: u64 = 4026531835;
 
 static NEXT_ID: Bkl<u64> = Bkl::new(4026532000);
 
-fn next_id() -> u64 {
+pub fn next_id() -> u64 {
     *NEXT_ID.get() += 1;
     *NEXT_ID.get()
 }
@@ -1442,7 +1442,8 @@ pub fn listns(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i6
     }
     let w64 = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
     let w32 = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
-    let (spare, last, ns_type, user) = (w32(4), w64(8), w32(16), w64(24));
+    let (spare, last, ns_type, user) = (w32(4) | w32(20), w64(8), w32(16), w64(24));
+    // まだ使わない 2 つのところ (spare2 も見るのは Linux 7.5 から)
     if spare != 0 {
         return Err(crate::why::inval());
     }

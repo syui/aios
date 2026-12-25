@@ -557,7 +557,8 @@ Linux 6.8 (7.4 の形)。newmount.rs。mnt_id_req を Linux の copy_mnt_id_req 
 mnt_ns_id、mnt_ns_fd (nsfs の口)、いまのもの。statmount は do_statmount の順に入れる: ファイルシステム (st_dev と同じ装置、magic、
 SB_RDONLY)、マウント (64 ビットの番号と親、mountinfo の番号、印、伝わり方はいつも MS_PRIVATE)、文字 (種類、根、root から見た
 マウント先、オプション、もと。入らなければ EOVERFLOW)、namespace の番号 (doc/syscall.md の「listns と nsfs の ioctl」)。
-STATMOUNT_BY_FD は口のマウント (はなれたマウントは ENOENT)。listmount はもとのマウント (LSMT_ROOT は根も) の下にあるものを番号の
+STATMOUNT_BY_FD は口のマウント (まだつけていないもの (fsmount、open_tree の OPEN_TREE_CLONE) も: マウント先は、根のすぐ下に
+ものがなければ "/"、namespace の番号は無名のもの。ひとつだけの木で答えるのは Linux 7.5 から。test/linux75.c)。listmount はもとのマウント (LSMT_ROOT は根も) の下にあるものを番号の
 順に (LISTMOUNT_REVERSE は逆)。ないもの: 伝わり方 (peer、master、propagate_from は 0)、セキュリティのオプション、subtype、
 idmap。test/statmount.c は root で Linux と 27 行同じ。
 

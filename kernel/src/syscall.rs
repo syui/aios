@@ -2317,7 +2317,7 @@ fn sys_mremap(old: usize, old_size: usize, new_size: usize, flags: u64, new_addr
 }
 
 /// mremap で伸ばすか動かす前のたしかめ (Linux の check_prep_vma): 封じた領域は EPERM、[old, old + len) は 1 つの領域の中
-/// (でなければ EFAULT)、カーネルか装置のページの写し (VM_DONTEXPAND) は伸ばすのが EFAULT で DONTUNMAP が EINVAL、伸びた分の
+/// (でなければ EFAULT)、伸ばした先もファイルの位置に収まる (mmap と同じ。Linux 7.5 から。でなければ EINVAL)、カーネルか装置のページの写し (VM_DONTEXPAND) は伸ばすのが EFAULT で DONTUNMAP が EINVAL、伸びた分の
 /// RLIMIT_MEMLOCK (EAGAIN) と RLIMIT_AS と RLIMIT_DATA (ENOMEM)
 fn remap_check(m: &mut proc::Mm, old: usize, len: usize, new_len: usize, keep: bool) -> Result<(), i64> {
     const EFAULT: i64 = 14;
@@ -2337,7 +2337,7 @@ fn remap_check(m: &mut proc::Mm, old: usize, len: usize, new_len: usize, keep: b
     }
     let (locked, data) = (v.locked, v.prot & crate::vm::PROT_WRITE != 0 && !v.shared);
     if let Backing::File { off, .. } = &v.back
-        && (off + (old - start)).checked_add(new_len).is_none()
+        && !file_fits(off + (old - start), new_len)
     {
         return Err(crate::why::inval());
     }

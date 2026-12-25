@@ -41,6 +41,10 @@ Linux よりよくする候補をまとめる。
 - timerfd_create の CLOCK_TAI (doc/syscall.md の「時計を合わせる」。`test/clockset.c`)
 - SO_PASSCRED_THREAD と SCM_CREDENTIALS_THREAD (doc/syscall.md の「相手を pidfd で見る」。`test/credthread.c`)
 - setxattrat などは、名前が空なら O_PATH の fd でも (f*xattr は EBADF のまま)
+- 小さい直し (`test/linux75.c`): listns の spare2、mremap で伸ばすときのファイルの位置の上限、まだつけていないマウントの
+  statmount、からっぽの namespace をほかから見る statmount と listmount
+- OOM killer と vfork の子 (doc/syscall.md の「oom_score_adj」。`test/oomshare.c`)
+- NVMe の物理ブロックの大きさは、2 のべきでなければ、それより小さい 2 のべきに (前の aios は論理ブロックまで下げていた)
 
 7.4 とぶつかるもの (答えが変わる) は 7.5-rc1 を手本にするときに (doc/todo.json の linux-7.5-rc1)。
 

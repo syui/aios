@@ -388,7 +388,8 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
 - mremap (sys_mremap): たしかめる順は Linux 6.18 の do_mremap と同じ。動かすのは vm.rs の move_area: 行き先の表を先に作り、
   もうあるページは PTE ごと移すので写さない (スワップへ出したものも)。ファイルと位置、共有か、mlock はそのまま。
   MREMAP_DONTUNMAP は古い場所を空の領域のまま残し、大きさ 0 の古い場所は共有の写しをもう 1 つ作る。大きさを変えない
-  MREMAP_FIXED は、いくつもの領域を並びのまま動かせる (Linux 6.17)。test/mremapmove.c は Linux と 41 のたしかめが同じ
+  MREMAP_FIXED は、いくつもの領域を並びのまま動かせる (Linux 6.17)。伸ばした先がファイルにありえない位置なら EINVAL (7.5。mmap は
+  EOVERFLOW)。test/mremapmove.c は Linux と 41 のたしかめが同じ
 - MADV_POPULATE_READ / WRITE: SIGBUS になるところ (ファイルの終わりより先) は EFAULT、写していないところは ENOMEM。そこまでは写す
 
 ## 時計とタイマー
@@ -557,7 +558,7 @@ test/pidnslife.c は Linux と同じ。
 
 ### listns と nsfs の ioctl
 
-listns (Linux 6.19、7.4 の形)。namespace の番号 (ns::ns_id) は、はじめのものが Linux と同じ 1〜8 (ipc 1、uts 2、user 3、pid 4、
+listns (Linux 6.19、7.4 の形。spare2 も 0 でなければ EINVAL なのは 7.5 から)。namespace の番号 (ns::ns_id) は、はじめのものが Linux と同じ 1〜8 (ipc 1、uts 2、user 3、pid 4、
 cgroup 5、net 7、mnt 8)、新しいものは作った順に 10 から (unshare の作る順も Linux の create_new_namespaces と同じ)。listns は
 使われている namespace (はじめのもの、プロセスが入っているもの、nsfs の口が開いているもの、その持ち主) を番号の順に。見える
 のは自分のいまのものか、はじめの pid の namespace の CAP_SYS_ADMIN ならみな。nsfs の口の ioctl は NS_GET_NSTYPE、NS_GET_ID、

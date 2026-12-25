@@ -2253,6 +2253,8 @@ pub fn pivot_root(root: &str, new: &str, old: &str, old_dir: &InodeRef) -> Resul
 /// はなれたマウントの木 (fsmount と open_tree の OPEN_TREE_CLONE: Linux の無名のマウントの namespace)。根のマウントと、
 /// いっしょに写した下のもの (target は根からの相対。根は "")。口 (O_PATH の fd) が閉じたら捨てる
 struct Detached {
+    /// 無名の namespace の番号 (Linux の alloc_mnt_ns の MNT_NS_ANON も番号を 1 つ使う)
+    ns: u64,
     mounts: Vec<Mount>,
     file: Option<alloc::rc::Weak<crate::cell::RefCell<crate::file::OpenFile>>>,
 }
@@ -2280,7 +2282,7 @@ pub fn detached_new(root: InodeRef, source: &str, fstype: &str, ro: bool, attrs:
     note_attrs(attrs, &root);
     let id = new_mnt_id();
     let m = Mount { id, at: (0, 0), on: None, root, root_path: "/".into(), source: source.into(), target: String::new(), fstype: fstype.into(), ro, attrs, locked: 0, below: 0 };
-    DETACHED.get().insert(id, Detached { mounts: alloc::vec![m], file: None });
+    DETACHED.get().insert(id, Detached { ns: crate::ns::next_id(), mounts: alloc::vec![m], file: None });
     id
 }
 
@@ -2310,8 +2312,16 @@ pub fn detached_clone(path: &str, ino: InodeRef, recursive: bool) -> Result<u32,
             mounts.push(c);
         }
     }
-    DETACHED.get().insert(id, Detached { mounts, file: None });
+    DETACHED.get().insert(id, Detached { ns: crate::ns::next_id(), mounts, file: None });
     Ok(id)
+}
+
+/// はなれたマウント id の木 (statmount の STATMOUNT_BY_FD で見る。target は根からの相対。根が先) と、無名の namespace の番号
+pub fn detached_views(id: u32) -> (Vec<MountView>, u64) {
+    let d = DETACHED.get();
+    let Some(Detached { ns, mounts: ms, .. }) = d.get(&id) else { return (Vec::new(), 0) };
+    let parent = |i: usize| containing(ms, &ms[i].target, i).map_or(id, |j| ms[j].id);
+    (ms.iter().enumerate().map(|(i, m)| MountView { id: m.id, parent: parent(i), root: m.root.clone(), root_path: m.root_path.clone(), target: m.target.clone(), source: m.source.clone(), fstype: m.fstype.clone(), ro: m.ro, attrs: m.attrs }).collect(), *ns)
 }
 
 /// はなれたマウント id を to (たどったあと) に置く (move_mount)。根と to のディレクトリかどうかがちがえば EINVAL
@@ -2519,6 +2529,13 @@ pub fn mount_of(path: &str) -> (u64, bool) {
 }
 
 fn mount_of_in(ns: &MountNs, path: &str) -> (u64, bool) {
+    // はなれたマウントの中なら、その木のもの (前は、いまの namespace の根の番号だった)
+    if let Some(id) = detached_id(path) {
+        let d = DETACHED.get();
+        let rel = below(path, &detached_path(id));
+        let m = d.get(&id).map(|d| &d.mounts).and_then(|ms| containing(ms, rel, ms.len()).map(|i| (ms[i].id as u64, rel == ms[i].target)));
+        return m.unwrap_or((id as u64, rel.is_empty()));
+    }
     let l = ns.list.borrow();
     match containing(&l, path, l.len()) {
         Some(i) => (l[i].id as u64, path == l[i].target),
