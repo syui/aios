@@ -36,6 +36,7 @@
       "aish-term": ["term"],
       "aish-voice": ["voice"],
       "aish-notify": ["notify"],
+      "aish-desk": ["desk"],
       "aish-sys":  ["sys", "pkg"],
       "aish-ai":   ["claude", "local"]
     },
@@ -70,6 +71,7 @@
         "aimg": "0.0.1",
         "aish-ai": "0.0.1",
         "aish-code": "0.0.1",
+        "aish-desk": "0.0.1",
         "aish-notify": "0.0.1",
         "aish-sys": "0.0.1",
         "aish-term": "0.0.1",

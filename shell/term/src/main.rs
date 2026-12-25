@@ -1,6 +1,6 @@
 // aish-term: 画面に開いている aiterm の窓を、外から使う (端末なしの tools だけ。aish --mcp で AI が使う)
 //   term  窓を開く、コマンドを打って終わるまで待つ、キーを送る、出るのを待つ。答えは、コマンドの出力か、見えている画面の字
-// aiterm の入口 ($XDG_RUNTIME_DIR/aiterm.NAME。desktop/src/lib/door.rs) と話すので、前に出ていない窓にも届き、
+// aiterm の入口 ($XDG_RUNTIME_DIR/aiterm.NAME。desktop/src/lib/ask.rs) と話すので、前に出ていない窓にも届き、
 // 画面を撮らなくてよい。中が aish でも vim でも同じ。部屋 (aibox) の中からは、外の窓は見えない
 use aish_plugin::Ty::*;
 use aish_plugin::{Arg, Spec, Tool, Value, aiterm, arg, error, json, s};

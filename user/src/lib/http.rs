@@ -4,6 +4,10 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+#[path = "base64.rs"]
+mod base64;
+use base64::base64;
+
 pub struct Url<'a> {
     pub scheme: &'a str,
     pub host: &'a str,
@@ -187,22 +191,6 @@ fn connect_via(proxy: &str, url: &Url) -> io::Result<TcpStream> {
         return Err(io::Error::other(format!("proxy {}: CONNECT {}: {}", hostport, target, status.lines().next().unwrap_or(""))));
     }
     Ok(s)
-}
-
-fn base64(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for c in b.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            if i <= c.len() {
-                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// url を開いて (リダイレクトをたどって) 応答の頭まで。https は tls で包む。extra のヘッダーは、ほかのホストへ

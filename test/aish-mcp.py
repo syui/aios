@@ -3,7 +3,7 @@
 #   run、長い出力を切って out で読む、job の新しい分だけ、edit と sed の答え、run が変えたファイル (changed) と undo、
 #   つながったときの知らせ (aios health)、where の body、ツールのスキーマ (check)、
 #   ビルドしなおしたときの入れかわり (相対パスの RC を読んでから cd しても、プラグインがそろう)
-import json, os, shutil, subprocess, sys, tempfile, time
+import base64, json, os, shutil, subprocess, sys, tempfile, time
 
 aish, plugins = sys.argv[1], sys.argv[2]
 work = tempfile.mkdtemp()
@@ -320,8 +320,9 @@ open(work + '/rooms/den/in', 'w').write('here\n')
 open(work + '/plug/aish-desk', 'w').write('''#!/bin/sh
 read l
 echo '{"name": "desk", "tools": [{"name": "notify", "description": "d", "inputSchema": {"type": "object", "properties": {}}}]}'
-while read l; do echo "{\\"at\\": \\"$(pwd)\\"}"; done
+while read l; do echo "{\\"at\\": \\"$(pwd)\\", \\"image\\": \\"$(pwd)/pic.png\\"}"; done
 ''')
+open(work + '/pic.png', 'wb').write(bytes(range(256)))
 os.chmod(work + '/plug/aish-desk', 0o755)
 open(work + '/room.rc', 'w').write('plugin aish-edit\nplugin aish-map\nplugin aish-wait\nplugin aish-desk\n')
 q = subprocess.Popen([work + '/aish', '--mcp', '--json', work + '/room.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(env, PATH=work + '/bin:' + env['PATH']))
@@ -339,6 +340,11 @@ check('go into a room', r.get('room') == 'den' and os.path.realpath(r.get('pwd',
 check('  notify is not said to be missing there', 'notify' not in r.get('not_there', []), str(r))
 r = do('notify')
 check('  notify runs outside', os.path.realpath(r.get('at', '')) == os.path.realpath(work), str(r))
+c = ask(next(n), 'tools/call', {'name': 'notify', 'arguments': {}})['result']['content']
+check('  the picture an answer names comes with it', [x['type'] for x in c] == ['text', 'image'] and c[1]['mimeType'] == 'image/png' and base64.b64decode(c[1]['data']) == bytes(range(256)), str(c))
+os.remove(work + '/pic.png')
+c = ask(next(n), 'tools/call', {'name': 'notify', 'arguments': {}})['result']['content']
+check('    or not, when it is not there', [x['type'] for x in c] == ['text'], str(c))
 r = do('run', cmd='cat in; cd sub; X=1')
 check('  run there', r.get('out') == 'here\n' and r.get('room') == 'den' and r.get('pwd', '').endswith('/den/sub'), str(r))
 r = do('run', cmd='echo $X; pwd')
