@@ -56,7 +56,20 @@ aios do reboot                        # poweroff も
 
 aiosd (root で動くサービス) が `/run/aiosd.sock` (1 行 1 つの JSON) で受け、相手を SO_PEERCRED で見る (カーネルは
 connect / listen / socketpair のときのプロセスを覚えておく)。変えられるのは root と wheel の人。したことは
-`/var/log/aiosd.log` に残る。
+`/var/log/aiosd.log` に残る (4 MiB で .1 に)。だれでもつなげるので、1 行は 1 MiB まで、1 人 (uid) が同時につなげるのは 16 まで。
+
+/etc/aios.json が読めない (JSON がこわれている) ときは、書きかえるもの (`aios tune --apply` や、下の apply と revert) は、空だと思って
+書きつぶさずに止まる。aios.json や passwd、shadow を書きかえるときは、となりに書いてディスクに届いてから名前を入れかえる
+(user/src/lib/file.rs)。useradd、chsh、passwd は、Linux の shadow と同じ `/etc/.pwd.lock` で順番を待つ。
+
+## サービス (init と systemctl)
+
+pid 1 (user/src/bin/init.rs) は systemd の形の `.service` を読む (使える項目は user/src/lib/unit.rs の `Unit`)。
+
+- 止めるとき: SIGTERM のあと、`TimeoutStopSec=` (既定は systemd と同じ 90 秒) で終わらなければ SIGKILL。`systemctl stop` は終わるまで
+  待つが、init は待たないので、そのあいだも電源ボタンやほかの頼みはきく
+- `Type=oneshot` で、あとのもの (`After=`) が待つのは 90 秒まで。`TimeoutStartSec=` があれば、その秒で止めて失敗にする
+- `Restart=` のあるものは、プロセスを作れなかったときも、あとでまた起こす
 
 ## 設定ファイル (/etc/aios.json)
 
