@@ -1,5 +1,7 @@
 // 音の口 (/dev/snd) を、alsa-lib なしで、じかに使う (test/snd.py が動かす)
 //   snd DEV HZ MS rw|mmap|pause|small   DEV (例 /dev/snd/pcmC0D0p) で HZ の正弦波を MS ミリ秒鳴らす
+//   snd DEV 0 0 ring   音は鳴らさず: mmap したままの HW_FREE と HW_PARAMS は EBADFD。閉じたあとの写しは、ほかの人のページにならない。
+//                      部品 (/dev/snd/controlC0) の、負の刻みの INTEGER に端の値を書いても落ちない
 // 答えは 1 行 (形、鳴らすのにかかった ms、アンダーランの数)。決まりと違えば FAIL の行を出して 1 で終わる
 #include <errno.h>
 #include <fcntl.h>
@@ -48,9 +50,75 @@ static double now(void) {
   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+static int ring_fd(const char *dev, struct snd_pcm_hw_params *p) {
+  int fd = open(dev, O_RDWR | O_CLOEXEC);
+  CHECK(fd >= 0, "open %s", dev);
+  any(p);
+  mask(p, SNDRV_PCM_HW_PARAM_ACCESS, SNDRV_PCM_ACCESS_MMAP_INTERLEAVED);
+  mask(p, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_S16_LE);
+  set(p, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
+  set(p, SNDRV_PCM_HW_PARAM_RATE, 48000);
+  set(p, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 1024);
+  set(p, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 8192);
+  CHECK(!ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, p), "hw_params");
+  return fd;
+}
+
+static int ring(const char *dev) {
+  struct snd_pcm_hw_params p;
+  int fd = ring_fd(dev, &p);
+  char *m = mmap(0, 32768, PROT_READ | PROT_WRITE, MAP_SHARED, fd, SNDRV_PCM_MMAP_OFFSET_DATA);
+  CHECK(m != MAP_FAILED, "mmap");
+  memset(m, 0x55, 32768);
+  errno = 0;
+  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_HW_FREE) < 0 && errno == EBADFD, "hw_free while mapped");
+  errno = 0;
+  CHECK(ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &p) < 0 && errno == EBADFD, "hw_params while mapped");
+  munmap(m, 32768);
+  CHECK(!ioctl(fd, SNDRV_PCM_IOCTL_HW_FREE), "hw_free");
+  close(fd);
+  // 閉じても写しはのこる。そのあいだに配られた 0 のページに、写しに書いたものが見えない
+  fd = ring_fd(dev, &p);
+  m = mmap(0, 32768, PROT_READ | PROT_WRITE, MAP_SHARED, fd, SNDRV_PCM_MMAP_OFFSET_DATA);
+  CHECK(m != MAP_FAILED, "mmap");
+  close(fd);
+  long n = 64 << 20, seen = 0;
+  char *z = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  for (long i = 0; i < n; i += 4096) z[i] = 0;
+  memset(m, 0x77, 32768);
+  for (long i = 0; i < n; i++) seen += z[i] != 0;
+  CHECK(!seen, "%ld bytes of other pages written through a closed ring", seen);
+  munmap(z, n);
+  munmap(m, 32768);
+  fd = ring_fd(dev, &p);
+  close(fd);
+
+  int ctl = open("/dev/snd/controlC0", O_RDWR | O_CLOEXEC);
+  CHECK(ctl >= 0, "open controlC0");
+  struct snd_ctl_elem_info i = { .type = SNDRV_CTL_ELEM_TYPE_INTEGER, .count = 1, .access = SNDRV_CTL_ELEM_ACCESS_READWRITE, .owner = 1 };
+  i.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+  strcpy((char *)i.id.name, "aios test step");
+  i.value.integer.min = LONG_MIN;
+  i.value.integer.max = LONG_MAX;
+  i.value.integer.step = -1;
+  if (!ioctl(ctl, SNDRV_CTL_IOCTL_ELEM_ADD, &i)) {
+    struct snd_ctl_elem_value w = { .id = i.id };
+    long at[] = { LONG_MIN, -1, 0, 1, LONG_MAX };
+    for (int k = 0; k < 5; k++) {
+      w.value.integer.value[0] = at[k];
+      ioctl(ctl, SNDRV_CTL_IOCTL_ELEM_WRITE, &w);
+    }
+    CHECK(!ioctl(ctl, SNDRV_CTL_IOCTL_ELEM_REMOVE, &i.id), "elem_remove");
+  }
+  close(ctl);
+  printf("%s ring\n", bad ? "FAIL" : "ok");
+  return bad != 0;
+}
+
 int main(int c, char **v) {
   if (c < 5) return 2;
   const char *mode = v[4];
+  if (!strcmp(mode, "ring")) return ring(v[1]);
   double hz = atof(v[2]);
   long ms = atol(v[3]);
   int mm = !strcmp(mode, "mmap"), rate = 48000;

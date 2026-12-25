@@ -270,18 +270,26 @@ impl Tty {
         }
     }
 
+    /// エコー: 疑似端末の親が読まないままいっぱいなら捨てる (Linux も、エコーの輪に入らない分は捨てる。親が書きつづけて読まないと、
+    /// 入力は捨てていてもエコーだけがたまる)
+    fn show(&mut self, src: &[u8]) {
+        if !matches!(&self.dev, Dev::Pty(p) if p.out.len() >= OUTQ) {
+            self.emit(src);
+        }
+    }
+
     /// 打った文字を見せる (制御文字は ^X の形で)
     fn echo(&mut self, c: u8) {
         if !self.lflag(ECHO) {
             if c == b'\n' && self.lflag(ECHONL) && self.canon() {
-                self.emit(b"\n");
+                self.show(b"\n");
             }
             return;
         }
         if self.lflag(ECHOCTL) && (c < 0x20 && c != b'\t' && c != b'\n' || c == 0x7f) {
-            self.emit(&[b'^', c ^ 0x40]);
+            self.show(&[b'^', c ^ 0x40]);
         } else {
-            self.emit(&[c]);
+            self.show(&[c]);
         }
     }
 
@@ -301,7 +309,7 @@ impl Tty {
         }
         if self.lflag(ECHO) && self.lflag(ECHOE) {
             for _ in 0..self.width(c) {
-                self.emit(b"\x08 \x08");
+                self.show(b"\x08 \x08");
             }
         }
         true
@@ -376,7 +384,7 @@ impl Tty {
         } else if c != 0 && c == cc[VKILL] {
             while self.erase_one() {}
             if self.lflag(ECHO) && !self.lflag(ECHOE) && self.lflag(ECHOK) {
-                self.emit(b"\n");
+                self.show(b"\n");
             }
         } else if self.lflag(IEXTEN) && c != 0 && c == cc[VWERASE] {
             while self.edit.last().is_some_and(|&b| b == b' ' || b == b'\t') {
@@ -575,7 +583,8 @@ fn read_inner(tty: &TtyRef, dst: &mut [u8], nonblock: bool) -> Result<usize, i64
                 (t.session, t.pgrp)
             };
             if session == me.sid && pgrp != 0 && me.pgid != pgrp {
-                if signal::blocked_or_ignored(me, signal::SIGTTIN) {
+                // 孤児のグループは止めてもだれも続けさせられない (止まらないので、読みなおしつづけることになる)
+                if signal::blocked_or_ignored(me, signal::SIGTTIN) || proc::pgrp_orphaned(me.pgid) {
                     return Err(-EIO);
                 }
                 let pg = me.pgid;
@@ -986,6 +995,7 @@ fn in_u32(va: usize) -> Result<u32, i64> {
 
 /// 端末の設定を変えるもの (TCSETS*、TCFLSH、TCXONC、TCSBRK、TIOCSPGRP) を、端末の前にいないグループ (うしろの
 /// ジョブ) がしようとしたら SIGTTOU で止める (Linux の tty_check_change)。SIGTTOU をブロックか無視していればよい。
+/// 孤児のグループは EIO。
 /// 止まって続けたら、ioctl はやりなおす (syscall.rs: ERESTARTSYS と同じ)。前は止めず、うしろの node が端末を cooked
 /// にして、前のシェル (aish) には Enter が C-j に見えた
 fn check_change(tty: &TtyRef) -> Result<(), i64> {
@@ -995,6 +1005,9 @@ fn check_change(tty: &TtyRef) -> Result<(), i64> {
         (t.session, t.pgrp)
     };
     if session == me.sid && pgrp != 0 && me.pgid != pgrp && !signal::blocked_or_ignored(me, signal::SIGTTOU) {
+        if proc::pgrp_orphaned(me.pgid) {
+            return Err(-EIO);
+        }
         send(me.pgid, signal::SIGTTOU);
         return Err(-EINTR);
     }
@@ -1002,9 +1015,16 @@ fn check_change(tty: &TtyRef) -> Result<(), i64> {
 }
 
 pub fn ioctl(tty: &TtyRef, master: bool, req: u64, arg: usize) -> Result<i64, i64> {
-    if !master && matches!(req, TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 | TCFLSH | TCXONC | TCSBRK | TIOCSPGRP) {
-        check_change(tty)?;
+    // 親の口からでも、子の端末を変えるもの (Linux の real_tty) は同じ
+    let sets = matches!(req, TCSETS | TCSETSW | TCSETSF | TCSETS2 | TCSETSW2 | TCSETSF2 | TIOCSPGRP);
+    if sets || (!master && matches!(req, TCFLSH | TCXONC | TCSBRK)) {
+        check_change(tty).map_err(|e| if e == -EIO && req == TIOCSPGRP { -ENOTTY } else { e })?;
     }
+    // 呼んだ人の制御端末か (Linux の current->signal->tty)
+    let mine = || {
+        let sid = proc::current().sid;
+        sid != 0 && tty.borrow().session == sid
+    };
     match req {
         TCGETS => {
             let b = tty.borrow().t.to_bytes();
@@ -1096,8 +1116,10 @@ pub fn ioctl(tty: &TtyRef, master: bool, req: u64, arg: usize) -> Result<i64, i6
             }
         }
         TIOCGPGRP => {
+            if !master && !mine() {
+                return Err(-ENOTTY);
+            }
             let pg = tty.borrow().pgrp;
-            let pg = if pg == 0 { proc::current().pgid } else { pg };
             // 番号は、いまのプロセスの PID の namespace のもの (Linux の pid_vnr と find_vpid)
             out(arg, &(crate::ns::local_or_0(pg) as i32).to_le_bytes())?;
         }
@@ -1107,10 +1129,22 @@ pub fn ioctl(tty: &TtyRef, master: bool, req: u64, arg: usize) -> Result<i64, i6
             if (pg as i32) < 0 {
                 return Err(crate::why::inval());
             }
-            let pg = crate::ns::to_global(pg).filter(|&g| g != 0 && !proc::leaders_in_pgrp_any(g).is_empty()).ok_or(-ESRCH)?;
+            // 自分の制御端末で、自分のセッションのグループだけ (Linux の tiocspgrp)。でないと、^C や TIOCSIG の信号を、許しのない
+            // 相手のグループへ送れてしまう
+            if !mine() {
+                return Err(-ENOTTY);
+            }
+            let pg = crate::ns::to_global(pg).filter(|&g| g != 0).ok_or(-ESRCH)?;
+            let sid = proc::session_of_pgrp(pg).ok_or(-ESRCH)?;
+            if sid != proc::current().sid {
+                return Err(-EPERM);
+            }
             tty.borrow_mut().pgrp = pg;
         }
         TIOCGSID => {
+            if !master && !mine() {
+                return Err(-ENOTTY);
+            }
             let sid = tty.borrow().session;
             if sid == 0 {
                 return Err(-ENOTTY);
@@ -1156,7 +1190,8 @@ pub fn ioctl(tty: &TtyRef, master: bool, req: u64, arg: usize) -> Result<i64, i6
         }
         TIOCSIG if master => {
             let sig = arg as i32;
-            if !(1..64).contains(&sig) {
+            // Linux の pty_signal
+            if !matches!(sig, signal::SIGINT | signal::SIGQUIT | signal::SIGTSTP) {
                 return Err(crate::why::inval());
             }
             let pg = tty.borrow().pgrp;

@@ -484,6 +484,8 @@ extra の部品 (aios.off=pci で切れる)。のこりは doc/todo.json の acp
 
 - 形の決めかた (`hw_params`) は、端を含まない範囲まで Linux と同じ計算。48 kHz の 1024 フレームは 21333.33… µs なので
   (21333, 21334) と答える。21333 ちょうどと答えると、alsa-lib の dmix がレートと合わないと言って開けない
+- リングバッファを mmap したままなら、HW_FREE と HW_PARAMS は EBADFD。fd を閉じても、写しがあるうちはページを返さない (Linux の
+  vm_file)。test/snd.c の ring
 - HD Audio の既定は dmix なので、いくつものプログラムが同時に鳴らせる。alsa-lib は `/etc/group` の `audio` を探すので、ないと開けない
 - ジャックのあるカードがカード 0 (既定)。音量と出口 (モニタか、ジャックか) は `ap -S aivol`: バーのアイコンか、コマンドで
   (`aivol output`、`aivol set 60`)。選ばなければ、何かささっているジャック、音の出るモニタ (ELD のあるもの) の順に選ぶ。

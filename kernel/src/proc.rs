@@ -4287,6 +4287,12 @@ pub fn leaders_in_pgrp_any(pgid: u32) -> Vec<u32> {
     live().filter(|p| p.state != State::Unused && !p.thread && p.pgid == pgid).map(|p| p.tgid).collect()
 }
 
+/// グループ pgid のセッション (Linux の session_of_pgrp: グループにだれもいなければ、その番号のプロセスの)。どちらもなければ None
+pub fn session_of_pgrp(pgid: u32) -> Option<u32> {
+    let all = || live().filter(|p| p.state != State::Unused && !p.thread);
+    all().find(|p| p.pgid == pgid).or_else(|| all().find(|p| p.tgid == pgid)).map(|p| p.sid)
+}
+
 /// プロセスグループ pgid が孤児か (Linux の will_become_orphaned_pgrp): グループの中に、親がちがうグループで同じセッションの
 /// ものが 1 つもない。終わったもの (ゾンビ) と、親が init のものは数えない。孤児のグループには、端末からの止めるシグナル
 /// (SIGTSTP、SIGTTIN、SIGTTOU) の既定の動作をしない (だれも続けさせられないので)

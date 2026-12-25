@@ -36,6 +36,11 @@ tty.rs の check_change: うしろのジョブが端末の設定を変える (TC
 (無視かブロックしていれば通る)。前に出して続ければ ioctl をやりなおす (tty_check_change と ERESTARTSYS)。test/ttou.c は手本の
 Linux (UNIX98_PTYS と /dev/pts を足した) と 12 行同じ。
 
+TIOCSPGRP は、その端末を制御端末にしているセッションの人だけが、自分のセッションのグループを前に出せる (ほかの端末なら ENOTTY、
+ほかのセッションのグループは EPERM、ないものは ESRCH)。TIOCGPGRP と TIOCGSID も自分の制御端末だけ (pty の親の口からは
+どれでも)。TIOCSIG は SIGINT、SIGQUIT、SIGTSTP だけ。孤児のグループのうしろのジョブは、読むのも設定を変えるのも EIO。pty の親が
+読まないまま子の側がエコーで出力をためつづけても、入れ物 (OUTQ) まで (あふれたエコーは捨てる)。test/ptyctl.c (Linux と同じ答え)。
+
 devpts.rs (extra): `mount -t devpts` は、いつも新しい端末の組 (Linux の fs/devpts。番号は組ごとに 0 から、オプションは uid、gid、
 mode、ptmxmode、max)。aibox の部屋と --image の /dev/pts に使う。番号 (136:N) だけではどの組のものかわからないので、開くのは
 装置の番号でなく inode から (Inode::own_dev)。閉じた端末の口を bind や O_PATH で取っておいても、あとで同じ番号になったものは
