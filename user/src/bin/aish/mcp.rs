@@ -37,9 +37,9 @@ pub fn stopped() -> bool {
 /// (Claude Code は MCP のツールの答えを 60 秒しか待たない。それより前に止めて、bg を使うように言う)
 const TIMEOUT_MS: u64 = 50_000;
 
-/// この機械のスピーカーと画面を使うツール (aish-voice、aish-notify、aish-desk)。部屋を選んでいても、外のプラグインで動かす
+/// この機械のスピーカーと画面を使うツール (aish-voice、aish-notify、aish-desk、aish-video)。部屋を選んでいても、外のプラグインで動かす
 /// (部屋の中からは、声と知らせと aiwm の口が見えない。出る先は、いつも外の机)
-const DESK: [&str; 3] = ["voice", "notify", "desk"];
+const DESK: [&str; 4] = ["voice", "notify", "desk", "video"];
 
 /// 答えにそえる絵の、ファイルの大きさの上限 (Claude の API は、base64 にして 5 MB まで)
 const PICTURE: usize = 3_700_000;

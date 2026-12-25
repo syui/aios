@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["plugin", "complete", "suggest", "highlight", "time", "near", "pick", "edit", "wait", "fetch", "git", "vim", "term", "desk", "voice", "notify", "map", "fix", "sys", "pkg", "claude", "local", "vm", "powerline"]
+members = ["plugin", "complete", "suggest", "highlight", "time", "near", "pick", "edit", "wait", "fetch", "git", "vim", "term", "desk", "voice", "notify", "video", "map", "fix", "sys", "pkg", "claude", "local", "vm", "powerline"]
 
 [workspace.package]
 version = "0.0.1"

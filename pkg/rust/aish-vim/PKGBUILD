@@ -8,7 +8,8 @@ arch=('aarch64' 'x86_64')
 url='https://github.com/syui/aios'
 depends=('base>=0.0.1.r1461' 'vim')
 optdepends=('aiwm: demo の光るわくと字幕'
-            'aivoice: demo の声')
+            'aivoice: demo の声'
+            'aivideo: demo の章を、録画に')
 makedepends=('rustup')
 backup=(etc/aishrc.d/aish-vim.rc)
 _plugins=(vim)

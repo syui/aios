@@ -26,6 +26,7 @@ base に入っているのは、打つための基本のものだけ。ほかは
 | `aish-desk` | desk | 画面の窓とマウスとキーを AI が使う |
 | `aish-voice` | voice | 声で話す |
 | `aish-notify` | notify | 画面の右上に知らせを出す |
+| `aish-video` | video | 画面の録画に章をはさむ、切りぬく (x86_64) |
 | `aish-sys` | sys pkg | aios の様子と、パッケージの手入れ |
 | `aish-ai` | claude local | コマンドでない行を AI に渡す |
 
@@ -44,6 +45,7 @@ base に入っているのは、打つための基本のものだけ。ほかは
 | `aish-fix` | aish-code | vim の quickfix: ツール `build` (うしろでビルドして、エラーを番号 `n` つきで `n path:line: error[E..]: ...`。cargo には `--message-format=json` を足して rustc の診断をそのまま読み (`cargo test` / `run` / `bench` は、`.cargo/config.toml` の `[build] target` がこのマシンで動かせない CPU で runner もなければ、このマシンの `--target` も足す。aish のワークスペースは aios の aarch64 musl が既定なので、x86_64 で test すると exec format error になっていた)、cc や zig は `path:line:col: error:` の行を拾う。`cargo test` で落ちたテストも `test failed: NAME: assert の説明` の 1 行に (場所は panicked at から。fix の全文のスタックトレースは自分のコードの段だけ)、まとめの `test result:` は `tests` に。`wait_ms` を過ぎたら `running`) `errors` (待って同じ形で。`kill` で止める) `fix` (n 番の全文とまわりのソース。rustc の直し方があれば `suggestions` に番号 k つきで出し、`apply: k` でファイルにあてる。穴あき (HasPlaceholders) のものと、ビルドのあとで変えたファイルにはあてない。`all: true` ならすべての診断の確かな (MachineApplicable) 直し方をまとめて。cargo clippy --fix のように)。M-e でビルドして選んで `$EDITOR +行 ファイル` |
 | `aish-voice` | aish-voice | ツールだけ: `voice` (`text` を声にして、この機械のスピーカーから。頼んだ順に 1 つずつ鳴る。`wait` で鳴り終わるまで待つ、`stop` でとめる、`volume`、`caption` で画面に字幕も)。鳴らすのと、声の元を選ぶのは aivoice (doc/hw.md の「声」) |
 | `aish-notify` | aish-notify | ツールだけ: `notify` (`text` を画面の右上のカードに。`by` が atproto の handle ならアバターも、`id` で同じ場所に上書き、`keep` で時間では消さない、`live` で録画中・配信中にも、`kind` (ok error warn busy) でアイコンと色、`progress` で進みぐあいの棒、`clear` で消す (`all` でみな)、`list` でさいごの知らせ、`size` でカードの大きさ、`follow` でその人たちの投稿を出しつづけ、`wait_ms` で次の知らせ (コメントなど) を待つ。カードに出なければ `shown: false` と `why`)。出すのは ainotify (doc/hw.md の「知らせ」)。`voice` と `desk` とこれは、部屋を選んでいても外のプラグインで動く (声と知らせは外の机に出る) |
+| `aish-video` | aish-video | ツールだけ: `video` (画面の録画を、あとで編集しやすく残す。何も渡さなければ、いまのようす。`record: true` ではじめ (`seconds` で自分で終わる。既定 600)、`stop: true` でとめる。とめるのは、ここではじめたものだけ。`chapter` でいまのところから章、`last` (さいごの何秒) か `from` と `to` で切りぬき、`look: true` で 1 コマの絵 (`at` でその時刻)、`file` でどの動画か)。配信をはじめる・とめるのは、いつも人。するのは aivideo (doc/hw.md の「録画と配信」) |
 | `aish-desk` | aish-desk | ツールだけ: `desk` (画面を見て、窓とマウスとキーボードを使う。何も渡さなければ窓の一覧。`do` は sway の書き方の操作 (`exec firefox`、`move container to workspace number 2`)、`win` はどの窓か (id か、app か題の一部)、`move` `click` `drag` `scroll` はマウス、`text` `keys` は作業中の窓に、`say` は画面の下のことば (`voice: true` なら声でも。言った字から色がつく)、`mark` は「ここ」と見せる光るわく、`shot` は画面の絵。`find` は端末 (aiterm) に見えている字で場所を言い、そこをかこむ (`find: "fn main() {"`。`click: []` なら押す。何行でもよく、字下げと vim の行番号のちがいは気にしない)。1 度に、この順で)。場所はみな、さいごに見せた絵の画素で言い、答えもそれで来る。絵は MCP の image として渡るので、AI がそのまま見られる。ポインタはすべって動き、字は 1 字ずつ入る (配信で、何をしているか分かるように)。人がマウスかキーボードを使ったら、そこで止まる。使うのは aiwm の口 (doc/hw.md の「画面を外から使う」) |
 | `aish-sys` | aish-sys | aios の様子: ツール `health` (いまの見たて: `aios health --json`。1 つずつ ok / info / warn / crit と、次に使う道具) `events` (いつ、何が起きたか: `aios log`。`why` でサービスのしくじりのわけ: `aios why`) `sys` (まとめ) `procs` (CPU / メモリの順) `kmsg` (カーネルのメッセージ、/proc/kmsg) `log` (サービスのログ) `bkl` (コマンドを動かして大きなロックを測る) `strace` (コマンドを動かしてシステムコールを kmsg から) `threads` (/proc/ai/threads: 眠っているスレッドが何をどれだけ待っているか) `hang` (プロセスがなぜ止まっているかの見立て。pid も name もなければ、みなからあやしいものを探す) `stack` (呼び出しの並び。.eh_frame でたどり、名前のないところは近くの文字列) `watch` (aiwatch が見つけたもの: 起こしが消えた、起こしすぎ、大きなロックの混雑) `fw` (ファイアウォール: /proc/ai/fw の基の鎖と決まりごとの当たった数と式 (nft --debug=netlink の形)、落としたもの (どのパケットをどのフックのどの決まりが)、conntrack。`trace` でパケットを流さずにいまの決まりの道を試す (`in eth0 tcp 10.0.2.2:40000 10.0.2.15:22 syn`)、`nft: true` で nft -a list ruleset も)。M-s でまとめを出す |
 | `aish-pkg` | aish-sys | パッケージを最新に: ツール `pkg_check` `pkg_edit` `pkg_build` `pkg_fetch` `pkg_test` `pkg_scan` `pkg_rebuild` `pkg_update` `pkg_deps` `pkg_push` `pkg_info` (パッケージの身の上: source、作り方、作った記録、ai/repo の版を 1 つの JSON に) `pkg_image` (docker/ などの `ghcr.io/…:TAG@sha256:…` を ghcr.io のいちばん新しいタグと digest とくらべ、`update` で書きかえる)、M-p で check、`aish-pkg` のコマンドでも。くわしくは doc/pkg.md |
@@ -205,8 +207,8 @@ claude mcp add aish -- aish --mcp     # Claude Code から
 
 ```json
 {"steps": [
-  {"say": "ここが、あいさつをするところなの", "find": "for name in names {\nprintln!(\"こんにちは、{name}！\");"},
-  {"say": "なかまを、もうひとりふやすよ", "old": "\"ドライ\"]", "new": "\"ドライ\", \"みんな\"]"},
+  {"chapter": "あいさつを読む", "say": "ここが、あいさつをするところなの", "find": "for name in names {\nprintln!(\"こんにちは、{name}！\");"},
+  {"chapter": "なかまをふやす", "say": "なかまを、もうひとりふやすよ", "old": "\"ドライ\"]", "new": "\"ドライ\", \"みんな\"]"},
   {"say": "うごかしてみるね", "run": "cargo run -q"},
   {"say": "みんなにも、あいさつできた！", "find": "こんにちは、みんな！", "output": true}
 ]}
@@ -218,6 +220,8 @@ claude mcp add aish -- aish --mcp     # Claude Code から
 - はじめる前に、直すところと指すところがみな 1 つに決まるかを、中身の写しの上で順にためす。だめなら、何も見せずに、何番目がなぜかを言う
   (`ex` と `keys` で変えたあとのことだけは、そのときに見る)
 - `run` がしくじったら、そこで止まる。しくじるところを見せるなら `fails: true` (うまくいったら、止まる)
+- `chapter` は、録画か配信をしているとき、そこからの章になる (`aivideo chapter`)。話のくぎりが、そのまま動画の目次と、切るところになる。
+  していなければ、そう `note` に書いて、実演はつづく
 - `find` は vim の中身から。`output: true` なら、動かしたものの出力 (下の窓) から
 - 答えは `done` `of` と、動かしたものの `runs`。50 秒より長ければ `running: true` で返し、実演はつづく。何も渡さない `demo` で、つづきを待つ。
   そのあいだ `vim` は使えない。`stop: true` でやめる (打っているとちゅうなら、それが終わってから)

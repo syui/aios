@@ -21,6 +21,7 @@
   {"name":"aish-notify","skip":"aios"},
   {"name":"aish-sys","skip":"aios"},
   {"name":"aish-term","skip":"aios"},
+  {"name":"aish-video","skip":"aios"},
   {"name":"aish-vim","skip":"aios"},
   {"name":"aish-voice","skip":"aios"},
   {"name":"aisum","skip":"aios"},
