@@ -140,11 +140,14 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   くらべる。はじめは 10 (RFC 6928)、slow start は ACK された数だけ増やし (tcp_slow_start)、窓を使いきっていなければ増やさない
   (tcp_cwnd_validate と tcp_is_cwnd_limited)。重複 ACK 3 つでアルゴリズムの ssthresh まで下げ (PRR はせず、一度に)、fast recovery の
   あいだは増やさない。時間切れでは ssthresh を 1 度だけ下げ (同じ落ちの送りなおしでは下げない: tcp_enter_loss)、窓を 1 にして
-  slow start から。RTO より長くデータを送らなかったら、RTO ごとに半分にする (tcp_cwnd_restart)。CUBIC は tcp_cubic.c と同じ
+  slow start から。その時間切れがまちがいだったとわかったら (`process_loss`、`Undo`、`Frto`)、窓と ssthresh を元に戻して、残りは
+  送りなおさない (tcp_process_loss と tcp_try_undo_loss): 送りなおしたものより古い時刻印の ACK が来たとき (RFC 3522) と、
+  はじめの ACK のあとに新しいものを出してみて、1 度しか送っていないものの ACK が来たとき (F-RTO、RFC 5682 の 2.1)。送りなおした
+  ところの終わりは `AiosStats` の `resent`。RTO より長くデータを送らなかったら、RTO ごとに半分にする (tcp_cwnd_restart)。CUBIC は tcp_cubic.c と同じ
   整数の計算 (cubic_root の表、beta 717/1024、fast convergence、TCP friendliness。HyStart はしない: smoltcp は RTT を 1 往復に
   1 度、ms でしか測らない)、Reno は tcp_reno_cong_avoid と tcp_reno_ssthresh。アルゴリズムを変えても窓はそのまま。`aios_info` の
   `cwnd` と `ssthresh`。送る箱を広げる `grow_tx` も足した (広げるのは aios の inet.rs)。このファイルのテスト (`test_cwnd_*`、
-  `congestion` の中のもの。`--features socket-tcp-cubic,socket-tcp-reno` で) と test/x86-net.py。もとのテストのうち 2 つは
+  `test_frto_*`、`test_undo_by_timestamp`、`congestion` の中のもの。`--features socket-tcp-cubic,socket-tcp-reno` で) と test/x86-net.py。もとのテストのうち 2 つは
   輻輳制御なしで (時間切れのあと、窓 1 では 1 つしか送らない)
 
 - TCP のソケットの数 (`src/socket/tcp.rs` の `AiosStats`、`AiosInfo`、`aios_info`、`RttEstimator` の `min`): 足したもの。送った・

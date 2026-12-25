@@ -243,10 +243,10 @@ class Peer:
         g = self.wait(sport, lambda g: g[4] > 1001 + 60000, 5)
         return None if g else "stuck at %s" % max(g[4] for g in self.got if g[2] == sport)
 
-    def far_get(self, sport, path, lose=()):
-        """RTT 秒はなれた相手として aios の httpd から落とす (aios が送る側): 届いたものを RTT 秒あとに見て、2 つに 1 つ
+    def far_get(self, sport, path, lose=(), rtt=RTT, stall=0):
+        """rtt 秒はなれた相手として aios の httpd から落とす (aios が送る側): 届いたものを rtt 秒あとに見て、2 つに 1 つ
         ACK を返す (穴があれば、すぐに SACK をつけて)。窓は 8 MiB (wscale 7)。lose 番目の新しいセグメントは、はじめの
-        1 度は落とす。(中身、かかった秒、もう見た番号でまた来たセグメントの数、1 秒ごとに受けた KiB)"""
+        1 度は落とす。stall があれば、30 このセグメントを見たあとに 1 度だけ、その秒数だけ止まる。(中身、かかった秒、もう見た番号でまた来たセグメントの数、1 秒ごとに受けた KiB)"""
         self.tcp(sport, 80, 1000, 0, SYN, opt=b"\x02\x04\x05\xb4\x01\x03\x03\x07\x01\x01\x04\x02")
         a = self.wait(sport, lambda g: g[5] & SYN, 5)
         if not a:
@@ -270,10 +270,13 @@ class Peer:
                 if i >= len(self.got):
                     self.cv.wait(0.002)
                 new, i = self.got[i:], len(self.got)
-            pend += [(g[0] + RTT, g) for g in new if g[2] == sport and not g[5] & SYN and (g[6] or g[5] & FIN)]
+            pend += [(g[0] + rtt, g) for g in new if g[2] == sport and not g[5] & SYN and (g[6] or g[5] & FIN)]
             now = time.time()
             k = next((k for k, p in enumerate(pend) if p[0] > now), len(pend))
             due, pend = pend[:k], pend[k:]
+            if stall and len(seen) >= 30:
+                time.sleep(stall)
+                stall = 0
             for _, g in due:
                 seq = (g[3] - base) & 0xffffffff
                 if seq not in seen and len(seen) in lose:
@@ -457,13 +460,15 @@ def main():
             print("   %s: %s s" % (name, took and round(took, 1)))
         # 32 KB の箱のままなら、1 往復 0.2 秒に 32 KB なので 77 秒かかる
         sum_out = next((l.split()[1] for l in text().split("\n") if l.startswith("out: ")), None)
-        for name, sport, lose, most in (("", 6000, (), 12), (" that loses some", 6010, (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000), 20)):
+        # はじめの時間切れは、握手の往復 + 200 ms。250 ms の相手や、1 秒止まる相手では、落ちたものがないのに鳴る。まちがいだったと
+        # わからなければ (F-RTO)、窓が 1 からのやりなおしで 12 秒かかる
+        for name, sport, how, most in (("", 6000, {}, 12), (" that loses some", 6010, {"lose": (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000)}, 20), (" that stands still for a second", 6020, {"stall": 1.0}, 8), (" and 50 more", 6030, {"rtt": 0.25}, 8)):
             drops = udp_drops()
-            body, took, dup, steps = peer.far_get(sport, b"/out", lose)
+            body, took, dup, steps = peer.far_get(sport, b"/out", **how)
             drops = udp_drops() - drops
             whole = body is not None and hashlib.md5(body).hexdigest() == sum_out
             check("12 MiB to a peer 200 ms away%s, in less than %d s" % (name, most), whole and took < most, (whole, took, dup))
-            print("   to%s: %s s, %d segments again, %d frames dropped here; KiB by the second: %s" % (name and " lossy", round(took, 1), dup, drops, " ".join(map(str, steps))))
+            print("   to%s: %s s, %d segments again, %d frames dropped here; KiB by the second: %s" % (name, round(took, 1), dup, drops, " ".join(map(str, steps))))
         for k, late in enumerate((0, 0.02, 0.3)):
             r = [peer.fetch(2000 + k * 10 + i, late) for i in range(3)]
             check("a connection whose ACK comes %d ms after the SYN-ACK" % (late * 1000), r == ["hello"] * 3, r)

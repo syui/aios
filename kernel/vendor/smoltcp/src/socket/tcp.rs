@@ -204,6 +204,30 @@ pub struct AiosStats {
     pub last_ack_in: Option<Instant>,
     /// The highest sequence number sent (what is sent below it is sent again)
     snd_max: Option<TcpSeqNumber>,
+    /// Up to where something unacknowledged was sent more than once (Linux's TCPCB_EVER_RETRANS)
+    resent: Option<TcpSeqNumber>,
+}
+
+/// aios: what the window was before the timer ran out, to go back to if the timer was wrong (Linux's prior_cwnd,
+/// prior_ssthresh, retrans_stamp and frto)
+#[derive(Debug, Clone, Copy)]
+struct Undo {
+    cwnd: u32,
+    ssthresh: u32,
+    /// Our timestamp when the first segment went out again: an ACK that echoes an older one answers the original
+    stamp: Option<u32>,
+    frto: Frto,
+}
+
+/// aios: F-RTO (RFC 5682 2.1): what the next ACK says about the timeout
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Frto {
+    /// The loss was real, or nothing can be told
+    Off,
+    /// Only the first segment went out again
+    Sent,
+    /// It was acknowledged, and what was never sent went out from here
+    New(TcpSeqNumber),
 }
 
 /// aios: the state of a connection, for TCP_INFO
@@ -585,6 +609,8 @@ pub struct Socket<'a> {
     recovering: bool,
     /// aios: dispatch sends the first unacknowledged segment once more, then goes on from here
     resume: Option<TcpSeqNumber>,
+    /// aios: the timer ran out, and it is not known yet whether that was right
+    undo: Option<Undo>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -763,6 +789,7 @@ impl<'a> Socket<'a> {
             recover: None,
             recovering: false,
             resume: None,
+            undo: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1238,8 +1265,12 @@ impl<'a> Socket<'a> {
     /// aios: segments in the network (Linux's tcp_packets_in_flight): sent and not acknowledged, less those that the
     /// duplicate ACKs say have arrived. After the timer ran out, what was sent before counts as lost.
     fn packets_in_flight(&self, mss: usize) -> u32 {
-        let out = if self.remote_last_seq > self.local_seq_no {
-            self.remote_last_seq - self.local_seq_no
+        let from = match self.undo {
+            Some(Undo { frto: Frto::New(new), .. }) if new > self.local_seq_no => new,
+            _ => self.local_seq_no,
+        };
+        let out = if self.remote_last_seq > from {
+            self.remote_last_seq - from
         } else {
             0
         };
@@ -1343,6 +1374,7 @@ impl<'a> Socket<'a> {
         self.recover = None;
         self.recovering = false;
         self.resume = None;
+        self.undo = None;
         self.cwnd = congestion::Window::new();
         self.congestion_controller.inner_mut().reset();
         self.ack_delay_timer = AckDelayTimer::Idle;
@@ -2652,6 +2684,7 @@ impl<'a> Socket<'a> {
             let mss = self.effective_mss(cx);
             let prior_sacked = self.cwnd.sacked_out;
             let was_recovering = self.recovering;
+            let mut duplicate = false;
 
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
@@ -2670,6 +2703,7 @@ impl<'a> Socket<'a> {
                         && ack_number < self.remote_last_seq
                         && !is_window_update =>
                 {
+                    duplicate = true;
                     // Increment duplicate ACK count
                     self.local_rx_dup_acks = self.local_rx_dup_acks.saturating_add(1);
 
@@ -2701,6 +2735,7 @@ impl<'a> Socket<'a> {
                         w.cwnd = w.ssthresh;
                         w.cnt = 0;
                         w.loss = false;
+                        self.undo = None;
                     }
                 }
                 // No duplicate ACK -> Reset state and update last received ACK
@@ -2718,6 +2753,7 @@ impl<'a> Socket<'a> {
             if advanced {
                 self.aios.bytes_acked += (ack_number - self.local_seq_no) as u64;
             }
+            let prior = self.local_seq_no;
             self.local_seq_no = ack_number;
             // During retransmission, if an earlier segment got lost but later was
             // successfully received, self.local_seq_no can move past self.remote_last_seq.
@@ -2727,6 +2763,7 @@ impl<'a> Socket<'a> {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
+            self.process_loss(prior, advanced, duplicate, repr.timestamp.map(|t| t.tsecr), mss);
             self.rearm_retransmit(cx.now(), ack_number, advanced);
             if advanced {
                 self.on_ack_cwnd(cx.now(), ack_len, mss, prior_sacked, was_recovering);
@@ -2845,6 +2882,7 @@ impl<'a> Socket<'a> {
         // Out of TCP_CA_Loss once all that was out when the timer ran out is acknowledged
         if self.recover.is_none() {
             w.loss = false;
+            self.undo = None;
         }
         let delivered = segs.saturating_sub(prior_sacked).max(1);
         if acked > 0 && !self.recovering && w.is_limited() {
@@ -2852,6 +2890,59 @@ impl<'a> Socket<'a> {
                 .inner_mut()
                 .cong_avoid(w, congestion::ms(now), delivered);
         }
+    }
+
+    /// aios: an ACK after the timer ran out (Linux's tcp_process_loss): if it is for something that was sent only once,
+    /// or older than what was sent again, nothing was lost and the timer was wrong (a peer, or the way to it, that
+    /// stood still for longer than the RTO). Then the window goes back to what it was, and nothing more is sent again.
+    /// To tell, the first ACK lets new data out in place of the old (F-RTO, RFC 5682 2.1).
+    fn process_loss(&mut self, prior: TcpSeqNumber, advanced: bool, duplicate: bool, tsecr: Option<u32>, mss: usize) {
+        let again = self.aios.resent.map_or(false, |r| prior < r);
+        if self.aios.resent.map_or(false, |r| self.local_seq_no >= r) {
+            self.aios.resent = None;
+        }
+        let (Some(mut u), Some(max)) = (self.undo, self.rtte.max_seq_sent) else {
+            return;
+        };
+        let delayed = match (tsecr, u.stamp) {
+            (Some(echo), Some(stamp)) => echo != 0 && (echo.wrapping_sub(stamp) as i32) < 0,
+            _ => false,
+        };
+        if advanced && (delayed || (u.frto != Frto::Off && !again)) {
+            net_debug!("the timer was wrong: back to a window of {} segments", u.cwnd);
+            let w = &mut self.cwnd;
+            w.cwnd = w.cwnd.max(u.cwnd);
+            w.ssthresh = w.ssthresh.max(u.ssthresh);
+            w.sacked_out = 0;
+            w.loss = false;
+            self.recover = None;
+            self.undo = None;
+            if self.remote_last_seq < max {
+                self.remote_last_seq = max;
+            }
+            return;
+        }
+        match u.frto {
+            // Step 2: a whole new segment, if there is one that the peer's window takes
+            Frto::Sent if advanced => {
+                let edge = self.local_seq_no + self.remote_win_len.min(self.tx_buffer.len());
+                u.frto = if self.local_seq_no < max && edge >= max + mss {
+                    self.remote_last_seq = max;
+                    Frto::New(max)
+                } else {
+                    Frto::Off
+                };
+            }
+            // Step 3: the new data left a hole before it: the loss was real, so send what was out again
+            Frto::New(_) if advanced || duplicate => {
+                u.frto = Frto::Off;
+                self.remote_last_seq = self.local_seq_no;
+                self.cwnd.sacked_out = 0;
+                self.rtte.on_retransmit();
+            }
+            _ => return,
+        }
+        self.undo = Some(u);
     }
 
     /// aios: after an ACK (Linux's tcp_rearm_rto and tcp_try_undo_partial, RFC 6298 5.2 and 5.3, RFC 6582 3.2): the
@@ -3096,6 +3187,17 @@ impl<'a> Socket<'a> {
                         || self.recover.map_or(true, |r| self.local_seq_no >= r)
                         || (self.cwnd.loss && self.timeouts == 0);
                     let w = &mut self.cwnd;
+                    if first {
+                        self.undo = Some(Undo {
+                            cwnd: w.cwnd,
+                            ssthresh: w.current_ssthresh(),
+                            stamp: self.tsval_generator.map(|now| now()),
+                            frto: Frto::Off,
+                        });
+                    }
+                    if let Some(u) = &mut self.undo {
+                        u.frto = if first || self.timeouts > 0 { Frto::Sent } else { Frto::Off };
+                    }
                     if first {
                         w.ssthresh = self.congestion_controller.inner_mut().ssthresh(w);
                     }
@@ -3385,6 +3487,8 @@ impl<'a> Socket<'a> {
                 Some(max) if seq < max => {
                     a.total_retrans = a.total_retrans.wrapping_add(1);
                     a.bytes_retrans += ((max - seq) as usize).min(plen) as u64;
+                    let to = if end < max { end } else { max };
+                    a.resent = Some(a.resent.filter(|r| *r > to).unwrap_or(to));
                     if end > max {
                         a.snd_max = Some(end);
                     }
@@ -9176,9 +9280,14 @@ mod test {
         assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh), (1, 8));
         send!(s, time 20100, ack(3));
         assert_eq!(s.cwnd.cwnd, 2);
-        recv!(s, time 20100, Ok(seg(3)));
-        recv!(s, time 20100, Ok(seg(4)));
+        // New data first, to see whether the rest was lost (F-RTO). It was: the new data left a hole
+        recv!(s, time 20100, Ok(seg(14)));
+        recv!(s, time 20100, Ok(seg(15)));
         recv_nothing!(s, time 20100);
+        send!(s, time 20150, ack(3));
+        recv!(s, time 20150, Ok(seg(3)));
+        recv!(s, time 20150, Ok(seg(4)));
+        recv_nothing!(s, time 20150);
         // The peer had the rest: slow start up to ssthresh. In loss until something above what was out is
         // acknowledged (Linux's tcp_try_undo_recovery for a peer without SACK).
         send!(s, time 20200, ack(14));
@@ -9187,6 +9296,110 @@ mod test {
         recv!(s, time 20200, Ok(seg(15)));
         send!(s, time 20300, ack(16));
         assert!(!s.cwnd.loss);
+    }
+
+    /// Ten segments out, and the timer ran out: the first went again
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn after_a_timeout(data: usize) -> TestSocket {
+        let mut s = socket_established_with_buffer_sizes(256, 64);
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_mss = 6;
+        s.send_slice(&[b'x'; 192][..6 * data]).unwrap();
+        for i in 0..10 {
+            recv!(s, time 0, Ok(seg(i)));
+        }
+        recv!(s, time 5000, Ok(seg(0)));
+        recv_nothing!(s, time 5000);
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh, s.cwnd.loss), (1, 7, true));
+        s
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_frto_the_timer_was_wrong() {
+        let mut s = after_a_timeout(30);
+        // The ACK of the first two may be for either copy: new data, not the old
+        send!(s, time 5001, ack(2));
+        for i in 10..13 {
+            recv!(s, time 5001, Ok(seg(i)));
+        }
+        recv_nothing!(s, time 5001);
+        // The next were sent only once: they had arrived, so the window is what it was, and a little more
+        send!(s, time 5002, ack(4));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh, s.cwnd.loss), (12, congestion::INFINITE_SSTHRESH, false));
+        for i in 13..16 {
+            recv!(s, time 5002, Ok(seg(i)));
+        }
+        recv_nothing!(s, time 5002);
+        // The copy of the first makes one duplicate ACK, which is no loss
+        send!(s, time 5200, ack(13));
+        send!(s, time 5201, ack(13));
+        assert!(!s.recovering && !s.cwnd.loss && s.cwnd.cwnd > 12);
+        assert_eq!(s.aios.total_retrans, 1);
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_frto_after_two_timeouts() {
+        let mut s = after_a_timeout(30);
+        recv!(s, time 15000, Ok(seg(0)));
+        recv_nothing!(s, time 15000);
+        send!(s, time 15001, ack(1));
+        recv!(s, time 15001, Ok(seg(10)));
+        recv!(s, time 15001, Ok(seg(11)));
+        recv_nothing!(s, time 15001);
+        send!(s, time 15002, ack(2));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh), (11, congestion::INFINITE_SSTHRESH));
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_frto_nothing_new_to_send() {
+        // As before F-RTO: the old data, by slow start
+        let mut s = after_a_timeout(10);
+        send!(s, time 5001, ack(1));
+        recv!(s, time 5001, Ok(seg(1)));
+        recv!(s, time 5001, Ok(seg(2)));
+        recv_nothing!(s, time 5001);
+        // What was sent twice proves nothing
+        send!(s, time 5002, ack(2));
+        assert_eq!((s.cwnd.ssthresh, s.cwnd.loss), (7, true));
+        recv!(s, time 5002, Ok(seg(3)));
+        // All of it arrived in the end
+        send!(s, time 5300, ack(10));
+        recv_nothing!(s, time 5300);
+        s.send_slice(&[b'x'; 6]).unwrap();
+        recv!(s, time 5300, Ok(seg(10)));
+        send!(s, time 5400, ack(11));
+        assert!(!s.cwnd.loss && s.undo.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_frto_the_first_was_lost_alone() {
+        // Nothing but the first was missing: the ACK of the copy covers all, and the window stays cut
+        let mut s = after_a_timeout(30);
+        send!(s, time 5200, ack(10));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh), (7, 7));
+        recv!(s, time 5200, Ok(seg(10)));
+    }
+
+    #[test]
+    #[cfg(feature = "socket-tcp-cubic")]
+    fn test_undo_by_timestamp() {
+        let mut s = after_a_timeout(30);
+        // As if with timestamps: the copy went out at 5000
+        s.undo.as_mut().unwrap().stamp = Some(5000);
+        let answer = |tsecr| TcpRepr { timestamp: Some(TcpTimestampRepr::new(1, tsecr)), ..ack(1) };
+        let mut late = after_a_timeout(30);
+        late.undo.as_mut().unwrap().stamp = Some(5000);
+        // An ACK of the original
+        send!(s, time 5001, answer(4000));
+        assert_eq!((s.cwnd.cwnd, s.cwnd.ssthresh, s.cwnd.loss), (11, congestion::INFINITE_SSTHRESH, false));
+        recv!(s, time 5001, Ok(seg(10)));
+        // An ACK of the copy
+        send!(late, time 5200, answer(5000));
+        assert_eq!((late.cwnd.cwnd, late.cwnd.ssthresh, late.cwnd.loss), (2, 7, true));
     }
 
     #[test]
