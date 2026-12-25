@@ -95,8 +95,6 @@ const PHYSEL_SSEN: u16 = 0x10;
 // medium mode
 const M_PS: u16 = 0x200;
 const M_RE: u16 = 0x100;
-const M_TFC: u16 = 0x20;
-const M_RFC: u16 = 0x10;
 const M_AC: u16 = 0x04;
 const M_FD: u16 = 0x02;
 const MEDIUM_DEFAULT: u16 = M_FD | M_PS | M_AC | M_RE;
@@ -125,14 +123,13 @@ const BMCR_ANRESTART: u16 = 0x200;
 const BMCR_FULLDPLX: u16 = 0x100;
 const BMSR_ANEGCOMPLETE: u16 = 0x20;
 const BMSR_LSTATUS: u16 = 0x04;
-/// できること: 10 と 100 の半二重と全二重、PAUSE (両向きと片向き)。AN の 802.3 の印 (1)
+/// できること: 10 と 100 の半二重と全二重。AN の 802.3 の印 (1)。Linux とちがって PAUSE (0x400 と 0x800) は言わない: 受けとる
+/// カーネルが止まると、チップは入れ物がいっぱいのまま PAUSE を出しつづけ、同じスイッチにつながるほかの機械まで送れなくなる
 const ADV_10H: u16 = 0x20;
 const ADV_10F: u16 = 0x40;
 const ADV_100H: u16 = 0x80;
 const ADV_100F: u16 = 0x100;
-const ADV_PAUSE: u16 = 0x400;
-const ADV_ASYM: u16 = 0x800;
-const ADVERTISE: u16 = 1 | ADV_10H | ADV_10F | ADV_100H | ADV_100F | ADV_PAUSE | ADV_ASYM;
+const ADVERTISE: u16 = 1 | ADV_10H | ADV_10F | ADV_100H | ADV_100F;
 /// AX88772A の中の PHY (リンクが切れたらリセットするもの)
 const PHY_AX88772A: u32 = 0x003b_1861;
 
@@ -730,8 +727,8 @@ fn phy_start(g: u64) -> Result<(), i64> {
     phy_write(g, BMCR, (v & !BMCR_ISOLATE) | BMCR_ANENABLE | BMCR_ANRESTART)
 }
 
-/// リンク (速さ、全二重か) と、送るほうと受けるほうの PAUSE (genphy_update_link と asix_ax88772a_read_status)
-fn phy_link(g: u64, was: bool) -> Result<Option<(u32, bool, bool, bool)>, i64> {
+/// リンク (速さ、全二重か) (genphy_update_link と asix_ax88772a_read_status)
+fn phy_link(g: u64, was: bool) -> Result<Option<(u32, bool)>, i64> {
     if phy_read(g, BMCR)? & BMCR_ANRESTART != 0 {
         return Ok(None);
     }
@@ -747,29 +744,27 @@ fn phy_link(g: u64, was: bool) -> Result<Option<(u32, bool, bool, bool)>, i64> {
     let c = phy_read(g, BMCR)?;
     let lpa = phy_read(g, LPA)?;
     let both = ADVERTISE & lpa;
-    let (speed, full) = [(ADV_100F, 100, true), (ADV_100H, 100, false), (ADV_10F, 10, true), (ADV_10H, 10, false)]
+    let link = [(ADV_100F, 100, true), (ADV_100H, 100, false), (ADV_10F, 10, true), (ADV_10H, 10, false)]
         .iter()
         .find(|x| both & x.0 != 0)
         .map_or((if c & BMCR_SPEED100 != 0 { 100 } else { 10 }, c & BMCR_FULLDPLX != 0), |x| (x.1, x.2));
-    // こちらは両方できると言っている (linkmode_resolve_pause)
-    let sym = full && lpa & ADV_PAUSE != 0;
-    Ok(Some((speed, full, sym, sym || full && lpa & ADV_ASYM != 0)))
+    Ok(Some(link))
 }
 
 /// リンクを見て、変わっていれば MAC に書いて net.rs に (ax88772_mac_link_up と ax88772_mac_link_down)
 fn check_link(g: u64) -> Result<(), i64> {
     let old = the(g)?.link;
     let new = phy_link(g, old.is_some())?;
-    if new.map(|x| (x.0, x.1)) == old {
+    if new == old {
         return Ok(());
     }
-    let m = new.map_or(0, |(speed, full, tx, rx)| {
+    let m = new.map_or(0, |(speed, full)| {
         let on = |c: bool, m: u16| if c { m } else { 0 };
-        M_AC | M_RE | on(full, M_FD) | on(speed == 100, M_PS) | on(tx, M_TFC) | on(rx, M_RFC)
+        M_AC | M_RE | on(full, M_FD) | on(speed == 100, M_PS)
     });
     write(g, WRITE_MEDIUM, m, 0, &[])?;
     let a = the(g)?;
-    (a.link, a.changed) = (new.map(|x| (x.0, x.1)), true);
+    (a.link, a.changed) = (new, true);
     let again = new.is_none() && a.phy_id == PHY_AX88772A;
     net::intr();
     if again { phy_start(g) } else { Ok(()) }
