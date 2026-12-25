@@ -126,24 +126,7 @@ fn table() -> &'static mut Table {
 /// ino を写した領域の数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)。ファイルの参照の数ではない (触れた
 /// ページもファイルを持つ)
 fn attaches(ino: &InodeRef) -> usize {
-    let mut seen: alloc::vec::Vec<*const crate::vm::PageTable> = alloc::vec::Vec::new();
-    let mut n = 0;
-    for p in proc::live() {
-        if p.mm.is_none() {
-            continue;
-        }
-        let pt = &p.mm().pt as *const crate::vm::PageTable;
-        if seen.contains(&pt) {
-            continue;
-        }
-        seen.push(pt);
-        // SAFETY: 大きなロックの中で、生きているプロセスのアドレス空間を読むだけ (/proc/PID/maps と同じ)。そのプロセスの
-        // ロックなしの mmap / munmap (vm::PageTable::fast_unmap) が領域の木を変えている途中でないように hold で止める
-        let t = unsafe { &*pt };
-        let _h = t.hold();
-        n += t.vmas_iter().filter(|(_, v)| matches!(&v.back, crate::vm::Backing::File { ino: i, .. } if same(i, ino))).count();
-    }
-    n
+    crate::vm::file_maps(|i, _| same(i, ino))
 }
 
 fn now() -> i64 {

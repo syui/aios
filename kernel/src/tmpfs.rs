@@ -1121,18 +1121,27 @@ impl Inode for TmpInode {
     }
 
     fn seals(&self) -> Option<u32> {
-        self.seals.get()
+        // memfd でない tmpfs のファイルは、もう何も足せない (Linux の shmem_get_inode の F_SEAL_SEAL)
+        self.seals.get().or(matches!(&*self.node.borrow(), Node::File(_)).then_some(F_SEAL_SEAL))
     }
 
-    fn add_seals(&self, s: u32) -> Result<(), i64> {
-        let cur = self.seals.get().ok_or_else(|| crate::why::inval())?;
+    // Linux の memfd_add_seals
+    fn add_seals(&self, mut s: u32) -> Result<(), i64> {
+        let cur = self.seals().ok_or_else(|| crate::why::inval())?;
         if s & !(F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC) != 0 {
             return Err(crate::why::inval());
         }
         if cur & F_SEAL_SEAL != 0 {
             return Err(-EPERM);
         }
-        // F_SEAL_WRITE は、書ける共有の写像が残っていると Linux では EBUSY。まだ写像までは見ない
+        // 実行できるものを封じれば、中身も (はじめから W^X に)
+        if s & F_SEAL_EXEC != 0 && self.attr.borrow().mode & 0o111 != 0 {
+            s |= F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+        }
+        // 書ける (mprotect で書けるようにできる) 共有の写しが残っていれば EBUSY: 封のあとに中身が変わってはいけない
+        if s & F_SEAL_WRITE != 0 && cur & F_SEAL_WRITE == 0 && crate::vm::file_maps(|i, v| v.shared && !v.nowrite && i.id() == self.id()) > 0 {
+            return Err(-16); // EBUSY
+        }
         self.seals.set(Some(cur | s));
         Ok(())
     }
@@ -1316,6 +1325,10 @@ impl Inode for TmpInode {
             crate::vfs::dir_changed(self.id());
         }
         let mut a = self.attr.borrow_mut();
+        // 実行のビットを封じた memfd (Linux の shmem_setattr)
+        if self.seals.get().is_some_and(|s| s & F_SEAL_EXEC != 0) && (mode ^ a.mode) & 0o111 != 0 {
+            return Err(-EPERM);
+        }
         a.mode = (a.mode & S_IFMT) | (mode & 0o7777);
         a.ctime = now();
         Ok(())

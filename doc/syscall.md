@@ -409,6 +409,11 @@ vm.rs の Vma::nowrite。読むだけで開いたファイルの MAP_SHARED、�
 MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるようにするのも EACCES (fd を閉じたあとも、fork した子でも。前の
 領域までは変わる)。封じた memfd を書けるように写すのは EPERM。test/maywrite.c は Linux 7.3 と同じ
 
+memfd の封 (tmpfs.rs の add_seals、Linux の mm/memfd.c): 書ける (mprotect で書けるようにできる) 共有の写しが、どのプロセスにでも
+残っているあいだ、F_SEAL_WRITE は EBUSY (F_SEAL_FUTURE_WRITE はよい)。F_SEAL_EXEC のあとは実行のビットを変えられず (EPERM)、
+実行できるものにかければほかの封もつく。F_SEAL_GROW のものへの write は、伸びないところまでのページは書く。memfd でない tmpfs の
+ファイルは F_SEAL_SEAL だけ。test/seals.c は Linux 7.4 と同じ
+
 ### mincore、mseal、process_madvise、remap_file_pages
 
 - mincore: PTE にページのあるものと、ファイルの写しでページキャッシュにあるもの (Inode::resident) が 1。書けないほかの人の

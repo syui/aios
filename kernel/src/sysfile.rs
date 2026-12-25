@@ -979,7 +979,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
             Some(i) => {
                 let pos = off as usize + done;
                 i.ready(vfs::Soon::Write(Some(pos), tmp.len()));
-                vfs::fsize_write(i, pos, tmp.len()).and_then(|n| vfs::write_sealed(i, pos, n).and_then(|_| i.write_at(pos, &tmp[..n])))
+                vfs::fsize_write(i, pos, tmp.len()).and_then(|n| vfs::write_sealed(i, pos, n).and_then(|n| i.write_at(pos, &tmp[..n])))
             }
             None => file::pwrite_dev(&f, off as usize + done, &tmp),
         };

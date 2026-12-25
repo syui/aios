@@ -2142,7 +2142,7 @@ impl OpenFile {
                     self.offset = ino.meta().size as usize;
                 }
                 let src = &src[..vfs::fsize_write(ino, self.offset, src.len())?];
-                vfs::write_sealed(ino, self.offset, src.len())?;
+                let src = &src[..vfs::write_sealed(ino, self.offset, src.len())?];
                 vfs::drop_privs(ino)?;
                 // O_APPEND の書きはじめはファイルシステムが書くときに決める (大きなロックなしの書きたしが、そのあいだに
                 // 終わりを伸ばしているかもしれない)

@@ -809,18 +809,24 @@ impl Drop for PollWaiter {
     }
 }
 
-pub fn write_sealed(ino: &InodeRef, off: usize, len: usize) -> Result<(), i64> {
+/// 封じた memfd に書ける長さ (Linux の shmem_write_begin はページごとに見るので、伸びないところまでのページは書く)。
+/// 書けなければ EPERM
+pub fn write_sealed(ino: &InodeRef, off: usize, len: usize) -> Result<usize, i64> {
     const F_SEAL_GROW: u32 = 4;
     const F_SEAL_WRITE: u32 = 8;
     const F_SEAL_FUTURE_WRITE: u32 = 0x10;
-    let Some(s) = ino.seals() else { return Ok(()) };
+    let Some(s) = ino.seals() else { return Ok(len) };
     if len > 0 && s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
         return Err(-EPERM);
     }
-    if s & F_SEAL_GROW != 0 && off + len > ino.meta().size as usize {
-        return Err(-EPERM);
+    if s & F_SEAL_GROW == 0 {
+        return Ok(len);
     }
-    Ok(())
+    match ino.meta().size as usize {
+        size if off + len <= size => Ok(len),
+        size if off < size & !0xfff => Ok((size & !0xfff) - off),
+        _ => Err(-EPERM),
+    }
 }
 
 /// RLIMIT_FSIZE をこえた: 自分のスレッドに SIGXFSZ を送って EFBIG (Linux の send_sig(SIGXFSZ, current, 0): SI_USER で自分から)

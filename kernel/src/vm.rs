@@ -572,6 +572,17 @@ static PRIV: SpinLock<PageCache> = SpinLock::new(PageCache {
     groups: crate::memcg::Lists::new(),
 });
 
+/// ファイルを写した領域のうち want に合うものの数 (アドレス空間ごとに 1 度: スレッドは同じ空間を持つ)
+pub fn file_maps(want: impl Fn(&InodeRef, &Vma) -> bool) -> usize {
+    let mut n = 0;
+    crate::proc::each_pagetable(|pt| {
+        // ロックなしの mmap / munmap が領域の木を変えている途中でないように
+        let _h = pt.hold();
+        n += pt.vmas_iter().filter(|(_, v)| matches!(&v.back, Backing::File { ino, .. } if want(ino, v))).count();
+    });
+    n
+}
+
 /// ino のページ at から last (含む) のうち、メモリにあるもの、汚れたもの、書いているものの数を、まど (CacheBits) 1 つぶん
 /// sum に足す (cachestat)。答えは次に見るところ (なければ None)
 pub fn cache_step(ino: &InodeRef, first: u64, last: u64, at: u64, sum: &mut [u64; 3]) -> Option<u64> {
