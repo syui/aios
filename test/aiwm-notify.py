@@ -6,8 +6,9 @@
 #   - カードはキーボードをとらず、押したものは下の窓に届く。録る口 (aivideo が使うもの) の絵にも入っている
 #   - --keep でなければ、設定の show 秒で消える。録画中・配信中は --live のものだけ。clear で消える
 #   - ベルを押すと、その下に一覧の窓。開くと金色でなくなり、スイッチで「今は出さない」
+#   - 種類 (--kind) のアイコンの色と、進みぐあいの棒。作業中のカードは、時間がすすむ
 #   - --by が atproto の handle なら、カードの左に丸くその人のアバター (ailog avatar の答えた絵。VM の ailog は試しのもの)
-#   - カードの窓は、大きくても右の列 (幅 400、バーの下から画面の下まで) からはみ出さない
+#   - カードの窓は、大きくても右の列 (幅は 400 か画面の 3 分の 1、バーの下から画面の下まで) からはみ出さない。size で大きくしても、その幅まで
 import importlib.util, hashlib, os, re, struct, time, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -145,6 +146,45 @@ def steps(q):
     time.sleep(0.8)
     check('clear: the cards go', shot()[2](*inside(50)) == A, shot()[2](*inside(50)))
 
+    # 種類の色と、進みぐあいの棒 (1 行のカードは 69 の高さで、棒があれば 81)。棒は下から 16〜12
+    BLUE, GREEN, FILL = (0x6a, 0xb7, 0xf5), (0x5f, 0xd3, 0x8d), (0x2a, 0x30, 0x40)
+    has = lambda px, c: sum(near(px(x, y), c, 40) for x in range(left + 14, left + 30) for y in range(top + 14, top + 32))
+    sh(N + 'send --id job --kind busy --progress 1/2 --keep 半分まで来た')
+    time.sleep(0.8)
+    w, h, px = shot()
+    bar = [px(left + x, top + 67) for x in (24, 160, 180, 316)]
+    check('work going on: blue, and a bar half way', has(px, BLUE) > 10 and near(bar[0], BLUE) and near(bar[1], BLUE) and near(bar[2], FILL) and near(bar[3], FILL), (has(px, BLUE), bar))
+    vm('shot', wall.OUT + '/busy.ppm')
+    corner = lambda px: [px(x, y) for y in range(top + 14, top + 30) for x in range(left + 240, left + 326)]
+    was = corner(px)
+    time.sleep(1.2)
+    check('  its time goes on', corner(shot()[2]) != was, '')
+    sh(N + 'send --id job --kind ok --keep できた')
+    time.sleep(0.8)
+    w, h, px = shot()
+    check('  done: green, without the bar', has(px, GREEN) > 10 and has(px, BLUE) == 0 and px(left + 24, top + 74) == A, (has(px, GREEN), px(left + 24, top + 74)))
+    vm('shot', wall.OUT + '/done.ppm')
+    was = corner(px)
+    time.sleep(1.2)
+    check('  and its time stands still', corner(shot()[2]) == was, '')
+    sh(N + 'clear')
+    time.sleep(0.8)
+
+    # 大きさ: 1.2 倍なら幅 408 で、列 (画面の 3 分の 1) より大きくしても、列の幅まで
+    left_of = lambda px: next(x for x in range(w // 2, w) if px(x, top + 40) != A)
+    sh(N + 'send --id big --kind ok --keep 大きく')
+    sizes = []
+    for s in ('100%', '120%', '300%', '100%'):
+        sh(N + 'size ' + s)
+        time.sleep(0.8)
+        px = shot()[2]
+        sizes.append(w - 6 - left_of(px))
+        if s == '300%':
+            vm('shot', wall.OUT + '/size.ppm')
+    check('size: the card grows, as far as its column', [abs(a - b) <= 1 for a, b in zip(sizes, (340, 408, max(400, w // 3), 340))] == [True] * 4, sizes)
+    sh(N + 'clear')
+    time.sleep(0.8)
+
     # atproto の handle なら、左に丸くアバター (試しの ailog が /tmp/ai.test.png と答える。VM はネットに行かない)
     face_png = wall.OUT + '/ai.test.png'
     open(face_png, 'wb').write(png(64, 64, (0xe0, 0x20, 0x20)))
@@ -158,12 +198,12 @@ def steps(q):
     sh(N + 'clear')
     time.sleep(0.8)
 
-    # 大きすぎるカードの窓 (1200x2000): 右の列 (幅 400、右の端から 6、バーの下から画面の下の 6 まで) だけに出る
+    # 大きすぎるカードの窓 (1200x2000): 右の列 (幅は 400 か画面の 3 分の 1、右の端から 6、バーの下から画面の下の 6 まで) だけに出る
     q.tap('alt', 'b')
     time.sleep(1.5)
     w, h, px = shot()
     M = (0xff, 0, 0xff)
-    col = w - 6 - 400
+    col = w - 6 - max(400, w // 3)
     check('a card window too big: only in the right column', px(col + 4, top + 50) == M and px(w - 8, h - 8) == M and px(col - 4, top + 50) == A and px(w - 3, top + 50) != M and px(col + 4, h - 3) != M and px(col + 4, top - 4) != M,
           (px(col + 4, top + 50), px(w - 8, h - 8), px(col - 4, top + 50), px(w - 3, top + 50), px(col + 4, h - 3), px(col + 4, top - 4)))
     vm('shot', wall.OUT + '/big.ppm')

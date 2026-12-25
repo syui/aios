@@ -110,7 +110,7 @@ const LABEL_PAD: i32 = 10;
 const LABEL_MAX: i32 = 200;
 /// パネルとバーのあいだ、画面の端とのあいだ
 const PANEL_GAP: i32 = 6;
-/// 知らせの窓の列 (1 つ目のモニターの右上) の幅。窓がそれより大きくても、列の中だけを出す
+/// 知らせの窓の列 (1 つ目のモニターの右上) の幅: これか、画面の 3 分の 1 の、広いほう。窓がそれより大きくても、列の中だけを出す
 const CARD_W: i32 = 400;
 /// 押してからパネルの窓が来るまで待つ時間 (そのあいだにまた押しても、2 つ目は動かさない)
 const PANEL_WAIT_MS: u32 = 3000;
@@ -3320,7 +3320,13 @@ impl Wm {
         s.parent_top.is_none() && s.app_id.strip_suffix(".card").is_some_and(|n| self.items.iter().any(|i| i.name == n))
     }
 
-    /// 知らせの窓の場所: 1 つ目のモニターの右の列 (幅は CARD_W まで。上はバーが上ならその下、下は画面の下かバーの上まで)。
+    /// 知らせの窓の列の幅 (see の card_width。ainotify は、カードをこれより大きくしない)
+    fn card_width(&self) -> i32 {
+        let w = self.outs.first().map_or(0, |o| o.rect.w);
+        CARD_W.max(w / 3).min(w - 2 * PANEL_GAP).max(0)
+    }
+
+    /// 知らせの窓の場所: 1 つ目のモニターの右の列 (幅は card_width まで。上はバーが上ならその下、下は画面の下かバーの上まで)。
     /// いくつもあれば、下へ並べる。列からはみ出すところは出さず、入らない窓は出さない
     fn card_rect(&self, w: Win) -> Option<Rect> {
         let o = self.outs.first()?.rect;
@@ -3335,7 +3341,7 @@ impl Wm {
         };
         for &c in &self.cards {
             let (cw, ch) = self.float_size(c);
-            let (cw, ch) = (cw.min(CARD_W).min(o.w - 2 * PANEL_GAP), ch.min(bottom - y));
+            let (cw, ch) = (cw.min(self.card_width()), ch.min(bottom - y));
             if cw <= 0 || ch <= 0 {
                 return None;
             }
@@ -4506,6 +4512,7 @@ impl Wm {
         v.insert("screens".into(), screens.collect());
         v.insert("workspaces".into(), spaces.collect());
         v.insert("windows".into(), windows.collect());
+        v.insert("card_width".into(), self.card_width().into());
         if let Some((w, ..)) = self.part_at(self.ptr.0, self.ptr.1) {
             v.insert("over".into(), format!("{}.{}", w.client, w.surface).into());
         }

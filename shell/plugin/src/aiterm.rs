@@ -28,6 +28,35 @@ pub fn ask(name: &str, head: &str, body: &[u8]) -> Result<String> {
     if t.starts_with("refused") { Err(ErrorKind::PermissionDenied.into()) } else { Ok(t) }
 }
 
+/// 窓の、字の大きさ (画素) と、桁と行
+#[derive(Clone, Debug, PartialEq)]
+pub struct Window {
+    pub name: String,
+    pub pid: i64,
+    pub font: u32,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// 窓の答えの 1 行目から。字の大きさを言わない (変えられない、古い) aiterm なら None
+fn window(name: &str, answer: &str) -> Option<Window> {
+    let head: Vec<&str> = answer.lines().next()?.split(' ').collect();
+    let of = |key: &str| head.iter().find_map(|f| f.strip_prefix(key)?.strip_prefix('=')?.parse::<u32>().ok());
+    Some(Window { name: name.into(), pid: of("pid")?.into(), font: of("font")?, cols: head[0].parse().ok()?, rows: head.get(1)?.parse().ok()? })
+}
+
+/// 窓の字の大きさを px に (0 なら、はじめのもの)。答えは、変わったあとの窓
+pub fn font(name: &str, px: u32) -> std::result::Result<Window, String> {
+    let t = ask(name, &format!("font {}", px), b"").map_err(|e| format!("window {}: {}", name, e))?;
+    window(name, &t).ok_or_else(|| format!("window {} is an aiterm that cannot change its font size (from before it was updated): open a new one", name))
+}
+
+/// プロセス pids のどれかである aiterm の窓
+pub fn window_of(pids: &[i64]) -> Option<Window> {
+    let names = std::fs::read_dir(dir()).ok()?.flatten().filter_map(|e| Some(e.file_name().to_str()?.strip_prefix("aiterm.")?.to_string()));
+    names.filter_map(|n| window(&n, &ask(&n, "see 0", b"").ok()?)).find(|w| pids.contains(&w.pid))
+}
+
 /// まだ開いていない窓の名前: base、base-2、...
 pub fn free(base: &str) -> String {
     let name = |n: usize| if n == 1 { base.to_string() } else { format!("{}-{}", base, n) };
@@ -40,8 +69,9 @@ pub fn is_room(name: &str) -> bool {
 }
 
 /// 新しい窓を、aiwm の画面に (呼んだものが終わっても残る)。room が "" なら外、run は中で動かす sh の行 ("" ならシェル)、
-/// at は、はじめのディレクトリ ("" ならホーム)、place は画面のどこに浮かせるか ("" なら aiwm が並べる)。開いたかは、呼んだほうが見る
-pub fn open(name: &str, size: &str, place: &str, room: &str, at: &str, run: &str) -> Result<()> {
+/// at は、はじめのディレクトリ ("" ならホーム)、place は画面のどこに浮かせるか ("" なら aiwm が並べる)、font は字の大きさ (0 なら
+/// ふつう)。開いたかは、呼んだほうが見る
+pub fn open(name: &str, size: &str, place: &str, font: u32, room: &str, at: &str, run: &str) -> Result<()> {
     let path = std::env::var("PATH").unwrap_or_default();
     if !path.split(':').any(|d| std::path::Path::new(d).join("aiterm").is_file()) {
         return Err(Error::other("no aiterm here (a sandbox, or a machine without a screen)"));
@@ -51,6 +81,9 @@ pub fn open(name: &str, size: &str, place: &str, room: &str, at: &str, run: &str
     c.args(["-c", "exec aiterm \"$@\" < /dev/null > /dev/null 2>&1 &", "sh", "--name", name, "--size", size]);
     if !place.is_empty() {
         c.args(["--at", place]);
+    }
+    if font > 0 {
+        c.args(["--font", &font.to_string()]);
     }
     let line = match (room, run) {
         ("", "") => format!("{}exec \"${{SHELL:-/bin/aish}}\"", cd),
@@ -83,5 +116,17 @@ pub fn room(arg: &str, place: &str) -> std::result::Result<String, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
         // 外だと思って、外のファイルを変えないように
         _ => Err("cannot read which room is chosen (aibox use): give room (its name, or outside)".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows() {
+        let w = window("ai", "120 36 0 3 focused prompt ran=2 status=0 font=16 pid=77\ntitle font=9\n$ ");
+        assert_eq!(w, Some(Window { name: "ai".into(), pid: 77, font: 16, cols: 120, rows: 36 }));
+        assert!(["", "120 36 0 3 focused\nt\n", "refused"].iter().all(|t| window("ai", t).is_none()));
     }
 }
