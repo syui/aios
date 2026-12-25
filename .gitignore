@@ -25,3 +25,4 @@ claude.md
 /shell/target
 /test/bin
 .env
+__pycache__/
