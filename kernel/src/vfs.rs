@@ -444,6 +444,15 @@ pub trait Inode {
     fn exchange(&self, _old: &str, _newdir: &InodeRef, _new: &str) -> Result<(), i64> {
         Err(crate::why::inval())
     }
+    /// RENAME_WHITEOUT: rename して、元の名前に文字の装置の 0:0 (overlayfs の「消した」の印) をのこす。1 つの操作で: 印を
+    /// 作れなければ (ENOSPC など) 名前も変えない。答えはその印 (サーバーが作る FUSE は None)。できないファイルシステムは EINVAL
+    fn rename_whiteout(&self, _old: &str, _newdir: &InodeRef, _new: &str) -> Result<Option<InodeRef>, i64> {
+        Err(crate::why::inval())
+    }
+    /// RENAME_NOREPLACE: 先がないのは呼ぶほうが見てある。ほかの機械も変えられるもの (FUSE) は、サーバーにも言う
+    fn rename_noreplace(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+        self.rename(old, newdir, new)
+    }
     /// O_TMPFILE: このディレクトリのファイルシステムに、名前のない (リンクが 0 の) ふつうのファイルを作る。
     /// 閉じたら消える。linkable なら一度だけ link で名前をつけられる (Linux の I_LINKABLE。ほかのリンクが 0 の
     /// ファイルは link できない: ENOENT)。できないファイルシステムは EOPNOTSUPP

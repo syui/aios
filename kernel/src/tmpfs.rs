@@ -575,6 +575,38 @@ impl TmpInode {
         self.touch();
         Ok(())
     }
+
+    /// rename の中身。mark (RENAME_WHITEOUT) は、動かしたあとの元の名前に置くもの
+    fn rename_in(&self, old: &str, newdir: &InodeRef, new: &str, mark: Option<Rc<TmpInode>>) -> Result<(), i64> {
+        crate::vfs::name_changed(self.id(), old);
+        crate::vfs::name_changed(newdir.id(), new);
+        let nd = TmpInode::downcast(newdir, &self.sb)?;
+        let child = self.with_dir(|m| m.get(old).cloned().ok_or(-ENOENT))?;
+        let is_dir = matches!(*child.node.borrow(), Node::Dir(_));
+        if is_dir && contains(&child, nd.ino) {
+            return Err(crate::why::inval());
+        }
+        // 上書きするなら、その名前の読む位置を引きつぐ (Linux の simple_offset_rename)
+        let mut keep = None;
+        if let Ok(existing) = nd.with_dir(|m| m.get(new).cloned().ok_or(-ENOENT)) {
+            if existing.ino == child.ino {
+                return Ok(());
+            }
+            keep = nd.pos.borrow().names.get(new).map(|e| e.0);
+            nd.unlink(new, is_dir)?;
+        }
+        self.with_dir(|m| Ok(m.remove(old)))?;
+        self.pos.borrow_mut().remove(old);
+        if is_dir {
+            self.attr.borrow_mut().nlink -= 1;
+        }
+        if let Some(w) = mark {
+            self.insert(old, w)?;
+        }
+        nd.insert_at(new, child, keep)?;
+        self.touch();
+        Ok(())
+    }
 }
 
 /// どのディレクトリにも入っていないファイル (memfd_create)。みんな同じ見えない tmpfs のもの。
@@ -1220,31 +1252,14 @@ impl Inode for TmpInode {
     }
 
     fn rename(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
-        crate::vfs::name_changed(self.id(), old);
-        crate::vfs::name_changed(newdir.id(), new);
-        let nd = TmpInode::downcast(newdir, &self.sb)?;
-        let child = self.with_dir(|m| m.get(old).cloned().ok_or(-ENOENT))?;
-        let is_dir = matches!(*child.node.borrow(), Node::Dir(_));
-        if is_dir && contains(&child, nd.ino) {
-            return Err(crate::why::inval());
-        }
-        // 上書きするなら、その名前の読む位置を引きつぐ (Linux の simple_offset_rename)
-        let mut keep = None;
-        if let Ok(existing) = nd.with_dir(|m| m.get(new).cloned().ok_or(-ENOENT)) {
-            if existing.ino == child.ino {
-                return Ok(());
-            }
-            keep = nd.pos.borrow().names.get(new).map(|e| e.0);
-            nd.unlink(new, is_dir)?;
-        }
-        self.with_dir(|m| Ok(m.remove(old)))?;
-        self.pos.borrow_mut().remove(old);
-        if is_dir {
-            self.attr.borrow_mut().nlink -= 1;
-        }
-        nd.insert_at(new, child, keep)?;
-        self.touch();
-        Ok(())
+        self.rename_in(old, newdir, new, None)
+    }
+
+    fn rename_whiteout(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<Option<InodeRef>, i64> {
+        // 先に作る: 数の上限 (ENOSPC) なら、名前も変えない
+        let mark = TmpInode::new(&self.sb, crate::vfs::S_IFCHR, Node::Dev(0, 0))?;
+        self.rename_in(old, newdir, new, Some(mark.clone()))?;
+        Ok(Some(mark))
     }
 
     fn exchange(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {

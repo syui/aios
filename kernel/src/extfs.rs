@@ -7359,7 +7359,9 @@ impl ExtInode {
         }
     }
 
-    fn rename_node(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {
+    /// white (RENAME_WHITEOUT): 元の項目を消すかわりに、新しい文字の装置の 0:0 に向けかえる (Linux の ext4_rename の
+    /// whiteout)。答えはその inode
+    fn rename_node(&self, old: &str, newdir: &InodeRef, new: &str, white: bool) -> Result<Option<InodeRef>, i64> {
         self.dir_only()?;
         let nd = self.other(newdir)?;
         let fs = &self.fs;
@@ -7378,26 +7380,44 @@ impl ExtInode {
         // 変わらない)、元の項目を消してから、上書きされたもののリンクを減らす。前は先の名前を消して足しなおしていた
         // (すき間をさがして、ディレクトリのブロックを 3 度書く)
         let replaced = match fs.find(nd, new) {
-            Ok(existing) if existing == child => return Ok(()),
+            Ok(existing) if existing == child => return Ok(None),
             Ok(existing) => {
                 if fs.inode_flags(nd) & APPEND_FL != 0 {
                     return Err(-EPERM);
                 }
                 let target = ExtInode::counted(fs, nd);
                 let vr = target.victim(existing, is_dir)?;
-                fs.set_entry(nd, new, child, r.mode())?;
                 Some((target, existing, vr))
             }
             Err(e) if e == -ENOENT => {
                 if is_dir && nd != self.ino && fs.dir_full(&fs.read_inode(nd)?) {
                     return Err(-EMLINK);
                 }
-                fs.add_entry(nd, new, child, r.mode())?;
                 None
             }
             Err(e) => return Err(e),
         };
-        fs.remove_entry(self.ino, old)?;
+        // 印は先に作る: inode がなければ (ENOSPC)、名前も変えない
+        let mut mark = None;
+        if white {
+            let ino = fs.alloc_inode(fs.group_of(self.ino), false)?;
+            let mut w = fs.new_raw(S_IFCHR, &fs.read_inode(self.ino)?);
+            w.set_links(1);
+            fs.write_inode(ino, &w)?;
+            mark = Some((ino, w));
+        }
+        let put = if replaced.is_some() { fs.set_entry(nd, new, child, r.mode()) } else { fs.add_entry(nd, new, child, r.mode()) };
+        if let Err(e) = put {
+            if let Some((ino, w)) = &mut mark {
+                w.set_links(0);
+                fs.release(*ino, w)?;
+            }
+            return Err(e);
+        }
+        match &mark {
+            Some((ino, w)) => fs.set_entry(self.ino, old, *ino, w.mode())?,
+            None => fs.remove_entry(self.ino, old)?,
+        }
         if is_dir && nd != self.ino {
             fs.set_dotdot(child, nd)?;
             fs.add_links(self.ino, -1)?;
@@ -7406,10 +7426,11 @@ impl ExtInode {
         match replaced {
             Some((target, existing, vr)) => {
                 fs.late_replaced(child);
-                target.drop_victim(existing, vr)
+                target.drop_victim(existing, vr)?;
             }
-            None => Ok(()),
+            None => {}
         }
+        Ok(mark.map(|(ino, _)| self.at(ino)))
     }
 }
 
@@ -8285,7 +8306,15 @@ impl Inode for ExtInode {
         let _p = crate::prof::span("extfs:rename");
         crate::vfs::name_changed(self.id(), old);
         crate::vfs::name_changed(newdir.id(), new);
-        self.write_op(|| self.rename_node(old, newdir, new))
+        self.write_op(|| self.rename_node(old, newdir, new, false)).map(|_| ())
+    }
+
+    fn rename_whiteout(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<Option<InodeRef>, i64> {
+        let _e = fs_lock();
+        let _p = crate::prof::span("extfs:rename");
+        crate::vfs::name_changed(self.id(), old);
+        crate::vfs::name_changed(newdir.id(), new);
+        self.write_op(|| self.rename_node(old, newdir, new, true))
     }
 
     fn exchange(&self, old: &str, newdir: &InodeRef, new: &str) -> Result<(), i64> {

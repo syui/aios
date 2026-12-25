@@ -2886,7 +2886,8 @@ pub fn linkat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) ->
 pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) -> R {
     const RENAME_NOREPLACE: u64 = 1;
     const RENAME_EXCHANGE: u64 = 2;
-    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 || flags & (RENAME_NOREPLACE | RENAME_EXCHANGE) == RENAME_NOREPLACE | RENAME_EXCHANGE {
+    const RENAME_WHITEOUT: u64 = 4;
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 || (flags & RENAME_EXCHANGE != 0 && flags != RENAME_EXCHANGE) {
         return Err(crate::why::inval());
     }
     // Linux の do_renameat2 と同じ順に: 両方の親 (消したディレクトリでもまだよい)、ファイルシステムがちがえば EXDEV、
@@ -2952,7 +2953,7 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     // REFER も)、AppArmor は入れかえなら先のものも、元のものも、「読んで消す」と「作って書く」。名前は引いたもの
     // (moving、target) を使う (Linux の do_renameat2 も 1 度引いた dentry で: 前はここと、下の上書きされたものを見る
     // ところで、同じ名前を 4 度引きなおしていた)
-    crate::security::path_rename(&crate::security::Rename { old: &ofull, new: &nfull, moving: &moving, target: target.as_ref(), exchange: flags & RENAME_EXCHANGE != 0 })?;
+    crate::security::path_rename(&crate::security::Rename { old: &ofull, new: &nfull, moving: &moving, target: target.as_ref(), exchange: flags & RENAME_EXCHANGE != 0, whiteout: flags & RENAME_WHITEOUT != 0 })?;
     // Linux の vfs_rename と同じ順: 元を消せるか (親に書けて sticky も)、先に作れるか (あれば消せるか、種類が合うか)
     let c = cred::current();
     parent_writable(&c, op)?;
@@ -3025,7 +3026,16 @@ pub fn renameat(olddir: i64, oldp: usize, newdir: i64, newp: usize, flags: u64) 
     }
     // 上書きされるもの (同じもののときは上で返している)
     let replaced = target;
-    op.rename(oname, np, nname)?;
+    if flags & RENAME_WHITEOUT != 0 {
+        // 印の持ち主は呼んだ人 (Linux の shmem_whiteout と ext4_whiteout_for_rename)。だれでも作れて、作った知らせはない
+        if let Some(w) = op.rename_whiteout(oname, np, nname)? {
+            own_new(&c, op, &w)?;
+        }
+    } else if flags & RENAME_NOREPLACE != 0 {
+        op.rename_noreplace(oname, np, nname)?;
+    } else {
+        op.rename(oname, np, nname)?;
+    }
     let (ofull, nfull) = (o.full(), n.full());
     vfs::forget(&ofull);
     vfs::forget(&nfull);

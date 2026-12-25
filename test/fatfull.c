@@ -185,6 +185,34 @@ int main(int c, char **v) {
   CHECK(rename("dir", "two/sub") < 0 && errno == ENOTEMPTY, "rename over a directory with something");
   CHECK(!rmdir("two/sub/x") && !rename("dir", "two/sub"), "rename over an empty directory");
 
+  // 入れかえる (RENAME_EXCHANGE)
+  CHECK(!mkdir("ex", 0755) && !mkdir("ex/d", 0755) && !mkdir("ex/d/in", 0755), "mkdir");
+  make("ex/A long name for the exchange", 6, 2500);
+  make("ex/d/b", 7, 700);
+  make("e", 8, 5000);
+  fd = open("ex/A long name for the exchange", O_RDWR);
+  i = ino("ex/A long name for the exchange");
+  before = blocks();
+  CHECK(!renameat2(AT_FDCWD, "ex/A long name for the exchange", AT_FDCWD, "ex/d/b", RENAME_EXCHANGE), "exchange 2 files");
+  CHECK(is("ex/A long name for the exchange", 7, 700) && is("ex/d/b", 6, 2500) && same(fd, 6, 2500), "after the exchange");
+  CHECK(ino("ex/d/b") == i && ino("ex/A long name for the exchange") != i, "ino after the exchange");
+  CHECK(pwrite(fd, "tail", 4, 2500) == 4 && !ftruncate(fd, 2500) && is("ex/A long name for the exchange", 7, 700), "write after the exchange");
+  CHECK(!renameat2(AT_FDCWD, "ex/d", AT_FDCWD, "e", RENAME_EXCHANGE), "exchange a directory and a file");
+  CHECK(is("ex/d", 8, 5000) && is("e/b", 6, 2500) && same(fd, 6, 2500), "after it");
+  CHECK(!stat("e/..", &st) && st.st_ino == ino("."), ".. of the exchanged directory");
+  CHECK(!stat("ex", &st) && st.st_nlink == 2, "links of the directory it left: %ld", (long)st.st_nlink);
+  errno = 0;
+  CHECK(renameat2(AT_FDCWD, "e", AT_FDCWD, "e/in", RENAME_EXCHANGE) < 0 && errno == EINVAL, "exchange a directory and one in it");
+  errno = 0;
+  CHECK(renameat2(AT_FDCWD, "e", AT_FDCWD, "nope", RENAME_EXCHANGE) < 0 && errno == ENOENT, "exchange with nothing");
+  errno = 0;
+  CHECK(renameat2(AT_FDCWD, "ex/d", AT_FDCWD, "e/z", 4 /* RENAME_WHITEOUT */) < 0 && errno == EINVAL, "vfat has no whiteout");
+  CHECK(blocks() == before, "%ld free, %ld before the exchanges", blocks(), before);
+  close(fd);
+  again();
+  CHECK(is("ex/A long name for the exchange", 7, 700) && is("ex/d", 8, 5000) && is("e/b", 6, 2500) && !access("e/in/../b", F_OK), "after a mount again");
+  CHECK(!unlink("ex/A long name for the exchange") && !unlink("ex/d") && !unlink("e/b") && !rmdir("e/in") && !rmdir("e") && !rmdir("ex"), "remove them");
+
   // 0 で埋まるか (前の中身が見えない)
   make("junk", 5, 40 * CL);
   unlink("junk");

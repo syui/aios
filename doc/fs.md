@@ -22,6 +22,19 @@ sysfile.rs の open_flags (openat は知らないフラグを捨て、openat2 �
   すりかわらない。O_EXCL がないか、書く口か、O_TRUNC なら EINVAL。FUSE では EOPNOTSUPP (Inode::no_atomic_mkdir)
 - test/openempty.c は Linux 7.4 と同じ。test/linux75.c の mkdir_open は、7.5 でなければ「old」
 
+### rename の印 (renameat2)
+
+NOREPLACE、EXCHANGE (Inode::exchange) と、WHITEOUT (Inode::rename_whiteout): 名前を変えて、元の名前に文字の装置の 0:0
+(overlayfs の「消した」の印) をのこす。fuse-overlayfs などが使う。
+
+- 1 つの操作で: 印の inode を先にとり、なければ (ENOSPC) 名前も変えない。ext4 は元の項目を印に向けかえる (Linux の
+  ext4_rename と同じ)。だれでも作れて (CAP_MKNOD はいらない)、持ち主は呼んだ人、許可は 0。inotify に作った知らせはない。
+  landlock では、元のところに MAKE_REG
+- EXCHANGE とほかの印はいっしょに使えない (EINVAL)。vfat も EXCHANGE はできる (Linux の vfat_rename_exchange: エントリの
+  名前のほかを入れかえる。いっぱいでも。test/fatfull.c)。WHITEOUT は EINVAL
+- FUSE: 印があれば RENAME2 (7.23 から) で頼む。サーバーが知らなければ (ENOSYS)、二度と頼まずに EINVAL
+- test/whiteout.c は Linux 7.4 と同じ
+
 ### 拡張属性 (xattr)
 
 setxattr、getxattr、listxattr、removexattr と l・f のもの、setxattrat などの *xattrat (Linux 6.13)。

@@ -70,6 +70,8 @@ pub struct Rename<'a> {
     pub moving: &'a InodeRef,
     pub target: Option<&'a InodeRef>,
     pub exchange: bool,
+    /// 元のところに whiteout (文字の装置の 0:0) を作る
+    pub whiteout: bool,
 }
 
 /// パスの名前で決める LSM (AppArmor) だけが見るもの (Linux の security_inode_getattr、path_chmod、path_chown、
