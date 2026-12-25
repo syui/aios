@@ -1047,6 +1047,10 @@ fn state_char(p: &Proc) -> char {
     if p.state == State::Sleeping && p.chan == proc::pt_chan(p) {
         return 't';
     }
+    // 先に終わった代表スレッド (proc::exit)
+    if proc::parked(p) {
+        return 'Z';
+    }
     if p.stopped && p.state != State::Zombie {
         return 'T';
     }

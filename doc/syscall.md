@@ -14,7 +14,12 @@
 
 signal.rs。Linux の pending と shared_pending と同じく別にためる (proc.rs の sig_pending と sig_shared)。プロセスに来たものは
 send_group が選んだスレッド (ブロックしていないものか、sigwaitinfo などでそれを待っているもの: Linux の wants_signal) に
-預け、スレッドが終われば代表へ。ふつうのシグナルは、もう来ていれば、はじめのものの情報を残す (legacy_queue)。RT シグナル
+預ける。預かっているだけで、プロセスのもの: みながブロックしているときに来たものは、あとでブロックをやめたスレッド、
+sigtimedwait や signalfd や sigpending をしたスレッドが、預かっているスレッドから受けとる (claim)。預かっているスレッドが
+ブロックしたり終わったりすれば、受けとれるほかのスレッドへ移す (retarget: Linux の retarget_shared_pending)。どのスレッドも
+見ないですむよう、ブロックしたまま預かっているものがありそうな印を代表に置く (sig_held)。マスクを変えるのは set_mask だけ。
+test/leaderexit.c。ppoll / pselect6 / epoll_pwait の sigmask をもとにもどして受けとれるようになったものは、すぐ受ける
+(test/pollmask.c)。ふつうのシグナルは、もう来ていれば、はじめのものの情報を残す (legacy_queue)。RT シグナル
 (32 から) は同じ番号も値も順も 4096 こまでためる (sig_more)。受けとる順はスレッドに来たもの、フォールトのもの (SIGSEGV など:
 SYNCHRONOUS_MASK)、番号の小さいもの (dequeue_signal)。siginfo の形は si_code で決める (siginfo_layout)。/proc/PID/status に
 SigQ、SigPnd、ShdPnd、SigBlk、SigIgn、SigCgt。test/sigstatus.c は Linux と 10 行同じ。ユーザーに戻る前に受けられる
@@ -477,7 +482,10 @@ tracer のたのみは ptrace.rs (extra)、止まるところは core (signal::p
   /proc/PID/status の TracerPid。tracer が終われば離れる (PTRACE_O_EXITKILL なら殺す)
 - 止まる: 受けとるシグナルごと (無視するものも)、exec のあと、PTRACE_SYSCALL の入口と出口 (ptrace されているあいだは大きな
   ロックなしの道を通らない: CRED_PTRACE)、グループの止まり (do_jobctl_trap)、INTERRUPT と LISTEN (SEIZE したもの)。子でない
-  tracee も wait でき、その終わりは tracer が先に受けとる
+  tracee も wait でき、その終わりは tracer が先に受けとり、それから本当の親に SIGCHLD
+- スレッド: tracee はスレッドごと。子のスレッドも番号で wait でき、終わりの値も tracer が受けとる (それまではゾンビで残り、
+  代表の終わりも知らせない)。代表でないスレッドの execve は、代表の番号で PTRACE_EVENT_EXEC (GETEVENTMSG は前の番号)。
+  tracer が受けとらずに終わっても、離して片づける (test/ptrace5.c)
 - 知らせ: TRACEFORK / VFORK / CLONE (新しい子も同じ tracer に)、TRACEVFORKDONE、TRACEEXEC、TRACEEXIT、TRACESECCOMP
   (SECCOMP_RET_TRACE で止まり、tracer が番号を -1 にしたら呼ばない。tracer がいなければ ENOSYS)。PTRACE_O_SUSPEND_SECCOMP は
   EINVAL (CHECKPOINT_RESTORE のない Linux と同じ)

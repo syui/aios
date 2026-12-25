@@ -303,9 +303,16 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - ゾンビは回収されるまで /proc/PID (stat は Z) にいて、kill は 0、getpgid / getsid / setpgid も見つける
 - 代表スレッドが終わっても、ほかのスレッドがまだ終わっていなければ (SIGKILL のあともディスクを待っているものなど)、
   親には知らせず、wait4 / waitid でも片づけず、プロセスの pidfd も読めない (Linux の delay_group_leader と
-  thread_group_exited)。最後のスレッドが終わったときに知らせる (proc::threads_alive と notify_exit)。待っているスレッドは
-  ファイルとアドレス空間 (GPU のメモリも) をまだ持っているので、親が終わったと思って次を始めないように。
+  thread_group_exited)。最後のスレッドが終わったときに知らせる (proc::threads_alive と notify_exit)。main が pthread_exit
+  した (代表だけの exit) ときも同じで、ほかのスレッドは働きつづける (proc::park: 代表はファイルとアドレス空間を放して待ち、
+  /proc では Z)。終わりの値は、exit_group のものか、なければ最後に終わったスレッドの exit のもの
+  (test/leaderexit.c)。待っているスレッドはファイルとアドレス空間 (GPU のメモリも) をまだ持っているので、親が終わったと
+  思って次を始めないように。
   test/flushwait.py の reap がたしかめる
+- 親をなくした子の親は、近い subreaper か、PID の namespace の 1 番 (proc::reparent_kids。subreaper も同じ namespace のものだけ:
+  test/pidnswait.c)
+- 代表でないスレッドの execve は、代表の番号で動きつづける。そのスレッドの cred、ファイル、マスク、スレッドに来たシグナル、
+  nice や CPU の決まり、personality、ptrace は、呼んだスレッドのものを受けつぐ (proc::Takeover)
 - setpgid: 負の pgid は先に EINVAL、ちがうセッションの子は EPERM、exec したあとの子は EACCES、ほかのセッションの
   グループへは EPERM
 - wait4 / waitid の知らない options は EINVAL (waitid の負の P_PGID も)。WSTOPPED / WCONTINUED だけで待つときはゾンビを相手

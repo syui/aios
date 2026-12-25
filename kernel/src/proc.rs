@@ -92,6 +92,36 @@ pub enum State {
     Zombie,
 }
 
+/// 代表でないスレッドの execve を、代表スレッドが引きつぐもの。Linux では呼んだスレッドが代表の番号になって続ける (de_thread)
+/// ので、スレッドごとのものは呼んだスレッドのものを写す
+struct Takeover {
+    img: Image,
+    comm: String,
+    /// 呼んだスレッド (PTRACE_EVENT_EXEC の値)
+    tid: u32,
+    cred: crate::cred::Cred,
+    files: Option<Shared<Files>>,
+    /// マスクと、スレッドに来てたまっていたもの (プロセスに来たものは signal.rs の retarget が代表に)
+    sig_mask: u64,
+    sig_pending: u64,
+    sig_info: [SigInfo; NSIG],
+    sig_more: Vec<(bool, i32, SigInfo)>,
+    nice: i8,
+    affinity: u64,
+    policy: u8,
+    rt_priority: u8,
+    slice_ns: u64,
+    reset_on_fork: bool,
+    personality: u32,
+    timer_slack_ns: u64,
+    default_slack_ns: u64,
+    mce_kill: u8,
+    ptracer: u32,
+    pt_opts: u32,
+    pt_seized: bool,
+    pt_syscall: bool,
+}
+
 /// 複数の Proc から使う持ち物。カーネルの中は大きなロックで 1 つの CPU だけなので、同時には触られない
 pub struct Shared<T>(Rc<UnsafeCell<T>>);
 
@@ -666,6 +696,9 @@ pub struct Proc {
     pub killed: bool,
     /// スレッドグループ全体の終了 status (代表スレッドに置く)
     group_exit: Option<i32>,
+    /// 終わりはじめた (Linux の PF_EXITING)。代表スレッドなら、ほかのスレッドがみな終わるのを待っている (park: Linux の、
+    /// 片づけられるまえのゾンビの代表。/proc では Z)
+    pub exiting: bool,
     /// シグナルのハンドラ (スレッドグループで共有)
     pub sigacts: Option<Shared<SigTable>>,
     /// たまっているシグナルと、ブロックしているシグナル (ビット sig-1)
@@ -674,6 +707,9 @@ pub struct Proc {
     /// 来たもの: tgkill、フォールト) とは別にたまり (同じシグナルが両方に 1 つずつ)、スレッドに来たものを先に受けとる。
     /// /proc/PID/status の ShdPnd
     pub sig_shared: u64,
+    /// 代表スレッドに置く: ブロックしているスレッドが預かっているかもしれないもの (多めのことはあっても、足りないことはない。
+    /// signal::claim が、ほかのスレッドを見なくてよいかを決める)
+    pub sig_held: u64,
     /// sig_shared の siginfo (はじめてプロセスに来たときにヒープに。表 (NPROC) に 2.6 KiB ずつ持つと、カーネルが
     /// 64 MiB をこえて UEFI の起動で置き場をとれなかった)
     pub sig_shared_info: Option<alloc::boxed::Box<[SigInfo; NSIG]>>,
@@ -830,9 +866,9 @@ pub struct Proc {
     set_child_tid: usize,
     /// CLONE_VFORK で作られた子: exec か終わりまで待っている親の pid (なければ 0)
     pub vfork_parent: u32,
-    /// 代表でないスレッドが execve した (代表スレッドに置く): 読みこんだプログラムと新しい comm。
-    /// 代表スレッドが check_killed でそれになって続ける (Linux と同じく PID はそのまま、親から見て終わらない)
-    exec_takeover: Option<(Image, String)>,
+    /// 代表でないスレッドが execve した (代表スレッドに置く): 代表スレッドが check_killed でそのプログラムになって続ける
+    /// (Linux と同じく PID はそのまま、親から見て終わらない)
+    exec_takeover: Option<alloc::boxed::Box<Takeover>>,
     /// fork の前半: 大きなロックの外 (syscall::fast) で PTE を写しておいた表。その例外の中で clone が使うか、
     /// 使わなければ trap.rs が捨てる (drop_prefork)
     pub prefork: Option<crate::vm::Prefork>,
@@ -997,9 +1033,11 @@ impl Proc {
         xstatus: 0,
         killed: false,
         group_exit: None,
+        exiting: false,
         sigacts: None,
         sig_pending: 0,
         sig_shared: 0,
+        sig_held: 0,
         sig_mask: 0,
         sig_info: [SigInfo::ZERO; NSIG],
         sig_shared_info: None,
@@ -1835,13 +1873,22 @@ fn reparent_kids(me: usize) {
     }
     ps[me].kids = (NONE, NONE);
     let tgid = ps[me].tgid;
-    let mut reaper = 1;
+    // PID の namespace の中なら、その 1 番 (Linux の pid_ns->child_reaper。その 1 番が終わるときは外の 1 番)。subreaper も中のもの
+    let ns = &ps[me].pid_ns;
+    let init = match ns {
+        Some(_) if ps[me].vpid != 1 => find_where(|p| !p.thread && p.vpid == 1 && crate::ns::same_pid_ns(&p.pid_ns, ns)).map_or(1, |p| p.tgid),
+        _ => 1,
+    };
+    let mut reaper = init;
     let mut a = ps[me].ppid;
     for _ in 0..NPROC {
-        if a <= 1 {
+        if a <= 1 || a == init {
             break;
         }
         let Some(l) = find_leader(a) else { break };
+        if init != 1 && !crate::ns::same_pid_ns(&l.pid_ns, ns) {
+            break;
+        }
         if l.child_subreaper && l.group_exit.is_none() && !l.killed {
             reaper = l.tgid;
             break;
@@ -1888,7 +1935,7 @@ fn reparent_kids(me: usize) {
 /// 終わった子 c のことを親 (代表スレッド) に SIGCHLD で知らせる
 fn sigchld(c: &Proc, parent: &Proc) {
     let (code, st) = if c.xstatus & 0x7f != 0 { (crate::signal::CLD_KILLED, c.xstatus & 0x7f) } else { (crate::signal::CLD_EXITED, (c.xstatus >> 8) & 0xff) };
-    let info = SigInfo { code, pid: c.tgid, uid: c.cred.uid, status: st, ..SigInfo::ZERO };
+    let info = SigInfo { code, pid: c.pid, uid: c.cred.uid, status: st, ..SigInfo::ZERO };
     crate::signal::send_chld(parent, info);
 }
 
@@ -2485,9 +2532,10 @@ pub fn scheduler() -> ! {
                 if matches!(procs()[i].state, State::Zombie | State::Unused) {
                     crate::vm::deactivate();
                 }
-                // 終わったスレッドは誰も wait しないので、ここで片付ける (このスタックから出たあと、ページ表を外したあと)
+                // 終わったスレッドは (tracer のほかは) 誰も wait しないので、ここで片付ける (このスタックから出たあと、ページ表を
+                // 外したあと)
                 let p = &mut procs()[i];
-                if p.state == State::Zombie && (p.thread || p.autoreap) {
+                if p.state == State::Zombie && (p.thread && p.ptracer == 0 || p.autoreap) {
                     free_slot(p);
                 }
             }
@@ -2985,9 +3033,61 @@ fn clear_child_tid(p: &mut Proc) {
     }
 }
 
-/// いまのスレッドだけを終える。代表スレッドならプロセスの終了になる
-pub fn exit(code: i32) -> ! {
-    exit_status(exited(code))
+/// いまのスレッドだけを終える (exit)。代表スレッドは、ほかのスレッドがみな終わるまで待ってから終わる (park)。戻るのは、もう
+/// 殺されているとき (EINTR: 戻る途中の check_killed が終わらせる。ほかのスレッドの execve なら、代表はそのプログラムになる)
+pub fn exit(code: i32) -> Result<i64, i64> {
+    let p = current();
+    if p.killed {
+        return Err(-EINTR);
+    }
+    let status = exited(code);
+    // ほかのスレッドがみな終わりはじめていれば、これがプロセスの終わりの値 (Linux の synchronize_group_exit: 最後の
+    // スレッドの exit は exit_group と同じ)
+    if !p.siblings().any(|t| !t.exiting && t.state != State::Zombie)
+        && let Some(l) = find(p.tgid)
+    {
+        l.group_exit.get_or_insert(status);
+    }
+    if !p.thread && threads_alive(p.tgid) {
+        park(status)?;
+    }
+    exit_status(status)
+}
+
+/// 代表スレッドが先に終わった (pthread_exit): 自分の分だけ片づけて、ほかのスレッドがみな終わるまで眠る。Linux では代表が
+/// ゾンビのまま残り、wait と SIGCHLD は最後のスレッドが終わってから (delay_group_leader)。aios は、プロセスのもの (子の
+/// 並び、タイマー、アドレス空間、ジョブ制御) を代表の Proc に置いているので、ゾンビにせずに眠らせておく。待つあいだに
+/// 殺されたら (exit_group、SIGKILL、ほかのスレッドの execve) EINTR
+fn park(status: i32) -> Result<(), i64> {
+    exit_begin(status);
+    let p = current();
+    exit_mm_release(p);
+    // fd の表は手放す (Linux の exit_files。/proc/PID/fd は空)。ディレクトリは残す
+    let mut empty = p.files().clone();
+    empty.fds.clear();
+    exit_files(p);
+    let empty = Shared::new(empty);
+    crate::smp::set_user_files(empty.id());
+    p.files = Some(empty);
+    crate::file::release_deferred(true);
+    // cgroup の frozen は、終わったものを数えない
+    enter_frozen(current());
+    while threads_alive(current().tgid) && !current().killed {
+        let _ = sleep_killable(park_chan(current()));
+    }
+    let p = current();
+    leave_frozen(p, true);
+    if p.killed { Err(-EINTR) } else { Ok(()) }
+}
+
+/// 先に終わった代表スレッドで、ほかのスレッドの終わりを待っている (/proc では Z)
+pub fn parked(p: &Proc) -> bool {
+    p.exiting && p.state == State::Sleeping && p.chan == park_chan(p)
+}
+
+/// 先に終わった代表スレッドが、ほかのスレッドの終わりを待つところ
+fn park_chan(leader: &Proc) -> usize {
+    leader as *const Proc as usize + 4
 }
 
 /// fd の表を手放す。最後に持っていたなら、閉じる口の FLUSH を小さい番号から (Linux の exit_files の close_files:
@@ -3159,8 +3259,13 @@ impl Proc {
     }
 }
 
-fn exit_status(status: i32) -> ! {
+/// スレッドの終わりのはじめ (Linux の do_exit のはじめ): tracer、perf、監査に知らせ、もうシグナルを受けない。代表が park して
+/// いたなら、もうすんでいる
+fn exit_begin(status: i32) {
     let p = current();
+    if p.exiting {
+        return;
+    }
     // PTRACE_O_TRACEEXIT: 終わる前に PTRACE_EVENT_EXIT で止まる (値は wait の status。SIGKILL なら止まらない)
     if p.ptracer != 0 && p.pt_opts & 0x40 != 0 {
         crate::signal::ptrace_event(6, status as u64);
@@ -3175,15 +3280,26 @@ fn exit_status(status: i32) -> ! {
     if p.audit.is_some() {
         crate::security::audit_free();
     }
-    crate::ns::init_exited(p);
-    if !p.thread {
-        ptrace_exit(p.tgid);
-    }
-    // 持ったまま終わる robust futex に OWNER_DIED (Linux の futex_exit_release は mm_release の clear_child_tid より先)
+    crate::signal::exiting(p);
+}
+
+/// アドレス空間を離れる前に: 持ったまま終わる robust futex に OWNER_DIED (Linux の futex_exit_release は mm_release の
+/// clear_child_tid より先)、pthread_join と vfork で待つものを起こす
+fn exit_mm_release(p: &mut Proc) {
     crate::futex::exit_robust_list();
     clear_child_tid(p);
     crate::futex::exit(p.pid);
     vfork_done(p);
+}
+
+fn exit_status(status: i32) -> ! {
+    exit_begin(status);
+    let p = current();
+    if !p.thread {
+        crate::ns::init_exited(p);
+        ptrace_exit(p.tgid);
+    }
+    exit_mm_release(p);
     if p.thread {
         // 使った時間は代表スレッドに持たせる
         let t = core::mem::take(&mut p.utime);
@@ -3203,21 +3319,35 @@ fn exit_status(status: i32) -> ! {
                 l.ioac_dead[k] += io[k];
             }
             l.ru_dead.add(&ru);
-            // プロセスに来て預かっていたシグナルは代表に (Linux の shared_pending はプロセスのもの)
-            crate::signal::hand_over(p, l);
         }
         let p = current();
         exit_files(p);
         uncharge_kstack(p);
+        p.xstatus = find(p.tgid).and_then(|l| l.group_exit).unwrap_or(status);
+        // ptrace されていれば、終わりを tracer に知らせ、受けとるまでゾンビで残る (Linux の exit_notify。tracer が SIGCHLD を
+        // 無視していれば残らない)
+        if p.ptracer != 0 {
+            match tracer_of(p).filter(|t| !crate::signal::parent_reaps_automatically(t)) {
+                Some(t) => {
+                    sigchld(p, t);
+                    wakeup(t as *mut Proc as usize);
+                }
+                None => p.ptracer = 0,
+            }
+        }
+        if p.ptracer != 0 {
+            // アドレス空間は残さない
+            crate::vm::deactivate();
+            if let Some(m) = p.mm.as_ref().filter(|m| m.private()) {
+                m.get().pt.release_deferred();
+            }
+            p.mm = None;
+            crate::smp::set_user_pt(0);
+        }
         p.state = State::Zombie;
         // cgroup から出た (最後の 1 つなら cgroup.events の populated が 0 に)
         cgroup_changed(p.cgroup);
-        // 代表が先に終わっていて、これが最後のスレッドなら、代表の終わりをいま親に (threads_alive)
-        if let Some(l) = find_leader_any(p.tgid).filter(|l| l.state == State::Zombie)
-            && !threads_alive(p.tgid)
-        {
-            notify_exit(l);
-        }
+        thread_gone(p.tgid);
         sched();
         unreachable!("zombie thread ran");
     }
@@ -3276,13 +3406,40 @@ fn exit_status(status: i32) -> ! {
 /// 持っている。代表が先に終わっても、それがいなくなるまでは、親に終わったと知らせず、wait でも片づけさせない (Linux の
 /// delay_group_leader)。前はすぐ知らせていたので、aiwm を起こしなおしたとき、前のゲームが GPU のメモリを持ったまま
 /// 次のゲームが始まって、足りずに落ちた
+///
+/// 終わりを tracer がまだ受けとっていないスレッドも、いるものとして数える (Linux と同じ: release_task まで)
 fn threads_alive(tgid: u32) -> bool {
-    live().any(|q| q.thread && q.tgid == tgid && !matches!(q.state, State::Unused | State::Zombie))
+    live().any(|q| q.thread && q.tgid == tgid && (!matches!(q.state, State::Unused | State::Zombie) || q.state == State::Zombie && q.ptracer != 0))
 }
 
-/// 終わった代表 p (ゾンビ) を、親 (と tracer、pidfd を見張るもの) に知らせる。代表の終わりか、代表が先に終わっていた
-/// ときは最後のスレッドの終わりから (Linux の release_task の do_notify_parent)
+/// tgid のスレッドが 1 つ終わった (tracer が受けとった): 代表が先に終わっていて、これが最後のスレッドなら、代表の終わりを
+/// いま親に。待っている代表 (park) は起こす
+fn thread_gone(tgid: u32) {
+    if let Some(l) = find_leader_any(tgid).filter(|l| l.state == State::Zombie || l.exiting)
+        && !threads_alive(tgid)
+    {
+        if l.state == State::Zombie {
+            notify_exit(l);
+        } else {
+            wakeup(park_chan(l));
+        }
+    }
+}
+
+/// 終わった代表 p (ゾンビ) を、親 (親でない tracer がいれば、先に tracer だけ) と、pidfd を見張るものに知らせる。代表の
+/// 終わりか、代表が先に終わっていたときは最後のスレッドの終わりから (Linux の release_task の do_notify_parent)
 fn notify_exit(p: &mut Proc) {
+    // pidfd を poll / epoll しているもの (印は pidfd_key。印なしで眠っているものも起きる)
+    poll_wake(pidfd_key());
+    // tracer が受けとってから (か離してから)、親に知らせる (Linux の exit_notify は tsk->parent (tracer) だけに。wait)
+    if p.ptracer != 0 && p.ptracer != p.ppid {
+        if let Some(t) = tracer_of(p) {
+            sigchld(p, t);
+            wakeup(t as *mut Proc as usize);
+            return;
+        }
+        p.ptracer = 0;
+    }
     // 親は子の並びのつなぎから (表を探さない)。init を起こすのは、ゾンビの子をわたしたときだけ (reparent_kids)
     let parent = match p.sib.parent {
         NONE => find(p.ppid),
@@ -3296,19 +3453,35 @@ fn notify_exit(p: &mut Proc) {
         }
         wakeup(parent as *mut Proc as usize);
     }
-    // 親でない tracer にも知らせる (Linux の exit_notify: tracer が先に終わりを受けとる。proc::wait)
-    if p.ptracer != 0 && p.ptracer != p.ppid
-        && let Some(t) = find_leader(p.ptracer)
-    {
-        sigchld(p, t);
-        wakeup(t as *mut Proc as usize);
-    }
-    // pidfd を poll / epoll しているもの (印は pidfd_key。印なしで眠っているものも起きる)
-    poll_wake(pidfd_key());
 }
 
-/// スレッドグループ全体を終える
-pub fn exit_group(code: i32) -> ! {
+/// p の tracer (の代表スレッド)。終わるところなら None
+fn tracer_of(p: &Proc) -> Option<&'static mut Proc> {
+    find_leader(p.ptracer).filter(|t| !t.exiting || parked(t))
+}
+
+/// 終わった tracee t (ゾンビ) から tracer が離れた (終わりを受けとったか、tracer が終わる)。代表なら本当の親に知らせ、
+/// スレッドなら片づける (Linux の wait_task_zombie の EXIT_TRACE と __ptrace_detach)
+fn untrace_zombie(t: &mut Proc) {
+    t.ptracer = 0;
+    let tgid = t.tgid;
+    if t.thread {
+        free_slot(t);
+        thread_gone(tgid);
+    } else if !threads_alive(tgid) {
+        notify_exit(t);
+        if t.autoreap {
+            free_slot(t);
+        }
+    }
+}
+
+/// スレッドグループ全体を終える。もう殺されていれば EINTR (exit と同じ。ほかのスレッドの execve を止めない: Linux の
+/// do_group_exit も、group_exec_task があれば自分だけ終わる)
+pub fn exit_group(code: i32) -> Result<i64, i64> {
+    if current().killed {
+        return Err(-EINTR);
+    }
     group_exit_status(exited(code))
 }
 
@@ -3344,12 +3517,36 @@ pub fn check_killed() {
 fn killed_now() {
     let p = current();
     // 他のスレッドが execve した: このスレッド (代表) がそのプログラムになって続ける (SIGKILL が来ていなければ)
-    if let Some((img, comm)) = p.exec_takeover.take().filter(|_| p.group_exit.is_none()) {
+    if let Some(t) = p.exec_takeover.take().filter(|_| p.group_exit.is_none()) {
         p.killed = false;
-        finish_exec(p, img, &comm);
         p.no_restart = true;
+        let t = *t;
+        // 呼んだスレッドのものを (de_thread)
+        p.exiting = false;
+        p.sigwait = 0;
+        p.saved_mask = None;
+        (p.sig_mask, p.sig_pending, p.sig_info) = (t.sig_mask, t.sig_pending, t.sig_info);
+        p.sig_more.retain(|e| e.0);
+        p.sig_more.extend(t.sig_more);
+        p.cred = t.cred;
+        (p.nice, p.affinity, p.policy, p.rt_priority) = (t.nice, t.affinity, t.policy, t.rt_priority);
+        (p.slice_ns, p.reset_on_fork) = (t.slice_ns, t.reset_on_fork);
+        (p.personality, p.timer_slack_ns, p.default_slack_ns, p.mce_kill) = (t.personality, t.timer_slack_ns, t.default_slack_ns, t.mce_kill);
+        (p.ptracer, p.pt_opts, p.pt_seized, p.pt_syscall) = (t.ptracer, t.pt_opts, t.pt_seized, t.pt_syscall);
+        (p.pt_interrupt, p.pt_step, p.pt_event) = (false, false, None);
+        p.sync_cred_work();
+        if t.files.as_ref().map(|f| f.id()) != p.files.as_ref().map(|f| f.id()) {
+            exit_files(p);
+            p.files = t.files;
+        }
+        finish_exec(p, t.img, &t.comm);
+        exec_notify(t.tid);
+        if let Some((ev, msg)) = current().pt_event.take() {
+            crate::signal::ptrace_event(ev, msg);
+        }
         return;
     }
+    // (スレッドの値を見るのは tracer だけ: exit_status が group_exit にする)
     let status = if p.thread { 0 } else { p.group_exit.unwrap_or(SIGKILL) };
     exit_status(status);
 }
@@ -3637,7 +3834,34 @@ pub fn execve_target(t: exec::Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Res
     // 代表スレッドにわたして、代表スレッドがそれになる (親から見て、プロセスは終わらずに execve したように見える)
     if p.thread {
         if let Some(l) = find(p.tgid).filter(|l| l.state != State::Zombie && !l.killed) {
-            l.exec_takeover = Some((img, comm));
+            l.exec_takeover = Some(alloc::boxed::Box::new(Takeover {
+                img,
+                comm,
+                tid: crate::ns::to_local(p.pid).unwrap_or(p.pid),
+                cred: p.cred.clone(),
+                files: p.files.clone(),
+                sig_mask: p.sig_mask,
+                sig_pending: p.sig_pending,
+                sig_info: p.sig_info,
+                sig_more: p.sig_more.extract_if(.., |e| !e.0).collect(),
+                nice: p.nice,
+                affinity: p.affinity,
+                policy: p.policy,
+                rt_priority: p.rt_priority,
+                slice_ns: p.slice_ns,
+                reset_on_fork: p.reset_on_fork,
+                personality: p.personality,
+                timer_slack_ns: p.timer_slack_ns,
+                default_slack_ns: p.default_slack_ns,
+                mce_kill: p.mce_kill,
+                ptracer: p.ptracer,
+                pt_opts: p.pt_opts,
+                pt_seized: p.pt_seized,
+                pt_syscall: p.pt_syscall,
+            }));
+            // tracer は代表の番号のほうへ。このスレッドの番号は、知らせずに消える
+            (p.ptracer, p.pt_syscall, p.pt_step) = (0, false, false);
+            p.sync_cred_work();
             for t in p.siblings() {
                 kill_proc(t);
             }
@@ -3648,16 +3872,21 @@ pub fn execve_target(t: exec::Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Res
         }
     }
     finish_exec(p, img, &comm);
-    // ptrace されていれば (SEIZE でなく、PTRACE_O_TRACEEXEC でもなければ) 自分に SIGTRAP (Linux の ptrace_event の
-    // 古い形の exec の知らせ)
+    exec_notify(crate::ns::to_local(p.pid).unwrap_or(p.pid));
+    Ok(())
+}
+
+/// exec を tracer に知らせる (tid は exec の前の番号)
+fn exec_notify(tid: u32) {
     let p = current();
     if p.ptracer != 0 && p.pt_opts & crate::signal::PTRACE_O_TRACEEXEC != 0 {
-        // PTRACE_EVENT_EXEC (値は exec の前の tid)。新しいプログラムで、戻る前に止まる (trap.rs)
-        p.pt_event = Some((4, crate::ns::to_local(p.pid).unwrap_or(p.pid) as u64));
+        // PTRACE_EVENT_EXEC (値は exec の前の tid)。新しいプログラムで、戻る前に止まる (entry.rs)
+        p.pt_event = Some((4, tid as u64));
     } else if p.ptracer != 0 && !p.pt_seized {
+        // ptrace されていれば (SEIZE でなく、PTRACE_O_TRACEEXEC でもなければ) 自分に SIGTRAP (Linux の ptrace_event の
+        // 古い形の exec の知らせ)
         crate::signal::send_thread(p, crate::signal::SIGTRAP, crate::signal::SigInfo::from(crate::signal::SI_USER));
     }
-    Ok(())
 }
 
 /// execve の続き: 読みこんだプログラムに p を入れかえる (他のスレッドは消える)。comm は新しい名前
@@ -3872,8 +4101,8 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                 return Ok((crate::ns::to_local(c.pid).unwrap_or(c.pid), 0xffff));
             }
         }
-        // 子でない tracee (ATTACH したもの: Linux の ptraced の並び)
-        for t in live().filter(|t| t.state != State::Unused && t.ptracer == my_tgid && t.ppid != my_tgid) {
+        // 子でない tracee (ATTACH したものと、子のスレッド: Linux の ptraced の並び)
+        for t in live().filter(|t| t.state != State::Unused && t.ptracer == my_tgid && (t.thread || t.ppid != my_tgid)) {
             let wanted = match pid {
                 p if p > 0 => t.pid as i64 == p,
                 0 => t.pgid == my_pgid,
@@ -3884,18 +4113,15 @@ pub fn wait(pid: i64, options: u64) -> Result<(u32, i32), i64> {
                 continue;
             }
             have = true;
-            // 終わった tracee: tracer が終わりを受けとり、離して本当の親にわたす (回収は親)
+            // 終わった tracee: tracer が終わりを受けとり、離して本当の親にわたす (回収は親。スレッドはここで回収)
             if t.state == State::Zombie {
-                if options & WEXITED == 0 {
+                if options & WEXITED == 0 || !t.thread && threads_alive(t.tgid) {
                     continue;
                 }
                 let r = (crate::ns::to_local(t.pid).unwrap_or(t.pid), t.xstatus);
                 current().wait_ru = rusage_both(t);
                 if options & WNOWAIT == 0 {
-                    t.ptracer = 0;
-                    if let Some(parent) = find_leader_any(t.ppid) {
-                        wakeup(parent as *mut Proc as usize);
-                    }
+                    untrace_zombie(t);
                 }
                 return Ok(r);
             }
@@ -4208,6 +4434,16 @@ pub fn pt_chan(p: &Proc) -> usize {
 
 /// tracer のスレッドグループが終わる: その tracee を離す (PTRACE_O_EXITKILL なら殺す。Linux の exit_ptrace)
 fn ptrace_exit(tgid: u32) {
+    // もう終わっていて、終わりを受けとっていないもの (tracer が親でもある代表は、このあと reparent_kids がわたす)
+    let dead: Vec<u32> = live().filter(|t| t.state == State::Zombie && t.ptracer == tgid).map(|t| t.pid).collect();
+    for pid in dead {
+        let Some(t) = by_pid(pid) else { continue };
+        if !t.thread && t.ppid == tgid {
+            t.ptracer = 0;
+        } else {
+            untrace_zombie(t);
+        }
+    }
     for t in live().filter(|t| t.state != State::Unused && t.state != State::Zombie && t.ptracer == tgid) {
         if t.pt_opts & crate::signal::PTRACE_O_EXITKILL != 0 {
             kill_proc(t);

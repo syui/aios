@@ -317,30 +317,140 @@ fn dequeue_one(p: &mut Proc, allowed: u64) -> Option<(i32, SigInfo)> {
     None
 }
 
-/// 終わるスレッド from が預かっていた、プロセスに来たシグナルを to (代表) に。どちらにもあるものは to のものを残す
-pub fn hand_over(from: &mut Proc, to: &mut Proc) {
-    let move_ = from.sig_shared & !to.sig_shared;
-    for sig in 1..NSIG as i32 {
-        let i = from.sig_shared_info.as_ref().map_or(SigInfo::ZERO, |i| i[sig as usize]);
-        if move_ & bit(sig) != 0 {
-            to.sig_shared_info.get_or_insert_with(|| alloc::boxed::Box::new([SigInfo::ZERO; NSIG]))[sig as usize] = i;
-        } else if from.sig_shared & bit(sig) != 0 && sig >= SIGRTMIN_ {
-            // どちらにもある RT シグナルは、並べてのこす
-            to.sig_more.push((true, sig, i));
+// ---- プロセスに来たものを預かるスレッド ----
+// プロセスに来たシグナル (Linux の signal->shared_pending) は、送ったときに選んだスレッドが sig_shared に預かる。受けとれる
+// (ブロックしていないか、sigtimedwait で待っている) スレッドが 1 つでもいれば、いつもそういうスレッドが持っているように、
+// マスクが変わるたびに動かす: ブロックを外したものはほかのスレッドから引きとり (claim)、ブロックしたものと終わるものは
+// 受けとれるほかのスレッドへわたす (retarget)。だれも受けとれないものは、預かったまま待つ (代表の sig_held に印)
+
+/// t がいま sig を受けとれるか (Linux の wants_signal: sigwaitinfo などで待つあいだは blocked から外している。終わりはじめた
+/// ものは受けとらない)
+fn wants(t: &Proc, sig: i32) -> bool {
+    !t.exiting && !t.killed && (t.sig_mask & bit(sig) == 0 || t.sigwait & bit(sig) != 0)
+}
+
+/// ほかのスレッドと分けていない (スレッドを作れば sigacts を分ける: CLONE_THREAD には CLONE_SIGHAND が要る)
+fn alone(p: &Proc) -> bool {
+    p.sigacts.as_ref().is_none_or(|t| t.private())
+}
+
+/// from の預かる sig を to に (RT シグナルは並びごと、ためた順に)。ふつうのシグナルがどちらにもあれば、to のものだけ残す
+fn move_shared(from: &mut Proc, to: &mut Proc, sig: i32) {
+    let b = bit(sig);
+    let take = |p: &mut Proc, v: &mut Vec<SigInfo>| {
+        if p.sig_shared & b != 0 {
+            v.push(p.sig_shared_info.as_ref().map_or(SigInfo::ZERO, |i| i[sig as usize]));
+            v.extend(p.sig_more.extract_if(.., |e| e.0 && e.1 == sig).map(|e| e.2));
+            p.sig_shared &= !b;
+        }
+    };
+    let mut v = Vec::new();
+    take(to, &mut v);
+    if sig >= SIGRTMIN_ || v.is_empty() {
+        take(from, &mut v);
+    } else {
+        take(from, &mut Vec::new());
+    }
+    v.sort_by_key(|i| i.seq);
+    let mut v = v.into_iter();
+    let Some(first) = v.next() else { return };
+    to.sig_shared_info.get_or_insert_with(|| alloc::boxed::Box::new([SigInfo::ZERO; NSIG]))[sig as usize] = first;
+    to.sig_shared |= b;
+    to.sig_more.extend(v.map(|i| (true, sig, i)));
+}
+
+/// だれも受けとれずに預かっているかもしれないもの (代表の sig_held) に set を足す。signalfd で待つものを起こす
+fn hold(tgid: u32, set: u64) {
+    if let Some(l) = proc::find_leader(tgid) {
+        l.sig_held |= set;
+    }
+    proc::wakeup(fd_chan(tgid));
+    proc::poll_wake(fd_chan(tgid));
+}
+
+/// from の預かる set を、受けとれるほかのスレッドへ (Linux の retarget_shared_pending)。gone は from が終わるとき: 受けとれる
+/// ものがいなければ、つづくスレッドのだれか (みな終わるところなら代表) に預ける
+fn retarget(from: &mut Proc, set: u64, gone: bool) {
+    let set = set & from.sig_shared;
+    if set == 0 || alone(from) {
+        return;
+    }
+    let me = from.pid;
+    let mut ths = proc::threads_of(from.tgid);
+    ths.retain(|t| t.pid != me);
+    let mut held = 0;
+    for sig in (1..NSIG as i32).filter(|&s| set & bit(s) != 0) {
+        if let Some(t) = ths.iter_mut().find(|t| wants(t, sig)) {
+            move_shared(from, t, sig);
+            proc::interrupt(t);
+            continue;
+        }
+        held |= bit(sig);
+        if gone {
+            let i = ths.iter().position(|t| !t.exiting && !t.killed).or_else(|| ths.iter().position(|t| t.is_leader()));
+            if let Some(i) = i {
+                move_shared(from, ths[i], sig);
+            }
         }
     }
-    // 並んでいた RT シグナルの 2 つめからも
-    let more: alloc::vec::Vec<_> = from.sig_more.extract_if(.., |e| e.0).collect();
-    to.sig_more.extend(more);
-    to.sig_more.sort_by_key(|e| e.2.seq);
-    to.sig_shared |= move_;
-    from.sig_shared = 0;
-    if move_ & !to.sig_mask != 0 {
-        proc::interrupt(to);
-    } else if move_ != 0 {
-        proc::wakeup(fd_chan(to.tgid));
-        proc::poll_wake(fd_chan(to.tgid));
+    if held != 0 {
+        hold(from.tgid, held);
     }
+}
+
+/// ほかのスレッドが受けとれずに預かっている set を p に (p がそれを受けとれるようになったか、signalfd で読む)
+fn claim(p: &mut Proc, set: u64) {
+    if alone(p) {
+        return;
+    }
+    // ふだんは代表の印を見るだけ
+    let Some(l) = proc::find_leader(p.tgid) else { return };
+    if l.sig_held & set == 0 {
+        return;
+    }
+    let mut held = 0;
+    for t in proc::threads_of(p.tgid) {
+        if t.pid != p.pid {
+            let take = t.sig_shared & t.sig_mask & set;
+            for sig in (1..NSIG as i32).filter(|&s| take & bit(s) != 0) {
+                move_shared(t, p, sig);
+            }
+        }
+        held |= t.sig_shared & t.sig_mask;
+    }
+    l.sig_held = held | p.sig_shared & p.sig_mask;
+}
+
+/// プロセスに来てたまっているもの (どのスレッドが預かっていても)
+fn shared_set(p: &Proc) -> u64 {
+    if alone(p) { p.sig_shared } else { proc::threads_of(p.tgid).iter().fold(0, |a, t| a | t.sig_shared) }
+}
+
+/// p (いまのスレッド) のブロックするシグナルを変える (Linux の set_current_blocked)。sig_mask はここでだけ変える
+fn set_mask(p: &mut Proc, new: u64) {
+    let old = core::mem::replace(&mut p.sig_mask, new);
+    if p.sig_shared & new & !old != 0 {
+        retarget(p, new & !old, false);
+    }
+    if old & !new != 0 {
+        claim(p, old & !new);
+    }
+}
+
+/// スレッドが終わりはじめる (Linux の exit_signals): もう何も受けとらない。預かっていたものはほかのスレッドへ
+pub fn exiting(p: &mut Proc) {
+    p.exiting = true;
+    p.sigwait = 0;
+    p.saved_mask = None;
+    p.sig_mask = !0;
+    discard_own(p);
+    retarget(p, !0, true);
+}
+
+/// スレッドあてのものを捨てる
+fn discard_own(p: &mut Proc) {
+    p.sig_pending = 0;
+    p.sig_more.retain(|e| e.0);
 }
 
 /// たまっている sig を捨てる (スレッドに来たものもプロセスに来たものも)
@@ -467,8 +577,12 @@ fn queue(t: &mut Proc, sig: i32, info: SigInfo, shared: bool) {
         proc::interrupt(t);
     } else {
         // ブロックしたまま来たもの: signalfd を読む・待つもの (read は wakeup、poll と epoll は poll_wake) を起こす
-        proc::wakeup(fd_chan(t.tgid));
-        proc::poll_wake(fd_chan(t.tgid));
+        if shared {
+            hold(t.tgid, b);
+        } else {
+            proc::wakeup(fd_chan(t.tgid));
+            proc::poll_wake(fd_chan(t.tgid));
+        }
     }
 }
 
@@ -483,15 +597,21 @@ pub fn fd_chan(tgid: u32) -> usize {
     (&raw const FD_CHAN as usize) ^ ((tgid as usize) << 16)
 }
 
-/// いまのスレッドに来ている mask のシグナルを 1 つとり出す (番号の小さいものから。signalfd の read)
+/// いまのスレッドかプロセスに来ている mask のシグナルを 1 つとり出す (番号の小さいものから。signalfd の read)
 pub fn take(mask: u64) -> Option<(i32, SigInfo)> {
-    dequeue(proc::current(), mask & !UNBLOCKABLE)
+    let p = proc::current();
+    let set = mask & !UNBLOCKABLE;
+    claim(p, set);
+    dequeue(p, set)
 }
 
-/// いまのスレッドに mask のシグナルが来ているか
+/// いまのスレッドかプロセスに mask のシグナルが来ているか
 pub fn pending_in(mask: u64) -> bool {
     let p = proc::current();
-    (p.sig_pending | p.sig_shared) & mask & !UNBLOCKABLE != 0
+    let set = mask & !UNBLOCKABLE;
+    // ほかのスレッドが預かっているものは、代表に印があるときだけ見る
+    (p.sig_pending | p.sig_shared) & set != 0
+        || !alone(p) && proc::find_leader(p.tgid).is_some_and(|l| l.sig_held & set != 0) && shared_set(p) & set != 0
 }
 
 /// signalfd の read の形 (struct signalfd_siginfo、128 バイト)。どの欄を埋めるかは Linux の signalfd_copyinfo と
@@ -565,10 +685,14 @@ pub fn send_group(tgid: u32, sig: i32, info: SigInfo) -> Result<(), i64> {
     if threads.is_empty() {
         return Err(-ESRCH);
     }
-    // 受けとれるスレッド: ブロックしていないか、sigwaitinfo などでそれを待っているもの (Linux の wants_signal: 待つあいだは
-    // blocked から外している)。代表を先に
-    let wants = |t: &Proc| t.sig_mask & b == 0 || t.sigwait & b != 0;
-    let pick = threads.iter().position(|t| t.pid == tgid && wants(t)).or_else(|| threads.iter().position(|t| wants(t))).unwrap_or(0);
+    // 受けとれるスレッド (代表を先に)。いなければ、もう同じものを預かっているもの (ふつうのシグナルは 1 つだけたまる)、
+    // でなければまだ終わっていないもの
+    let find = |f: &dyn Fn(&Proc) -> bool| threads.iter().position(|t| f(t));
+    let pick = find(&|t| t.pid == tgid && wants(t, sig))
+        .or_else(|| find(&|t| wants(t, sig)))
+        .or_else(|| find(&|t| t.sig_shared & b != 0))
+        .or_else(|| find(&|t| !t.exiting))
+        .unwrap_or(0);
     // プロセスに来たもの (Linux の shared_pending): 選んだスレッドに預け、スレッドに来たものよりあとで受けとる
     queue(threads.swap_remove(pick), sig, info, true);
     Ok(())
@@ -607,7 +731,7 @@ pub fn force(sig: i32, info: SigInfo) {
         if let Some(t) = p.sigacts.as_ref() {
             t.get()[sig as usize].handler = SIG_DFL;
         }
-        p.sig_mask &= !b;
+        set_mask(p, p.sig_mask & !b);
     }
     p.sig_pending |= b;
     p.sig_info[sig as usize] = info;
@@ -773,7 +897,7 @@ fn setup_frame(p: &mut Proc, tf: &mut TrapFrame, sig: i32, info: &SigInfo, a: &S
     if a.flags & SA_NODEFER == 0 {
         m |= bit(sig);
     }
-    p.sig_mask = m & !UNBLOCKABLE;
+    set_mask(p, m & !UNBLOCKABLE);
     if a.flags & SA_RESETHAND != 0 {
         if let Some(t) = p.sigacts.as_ref() {
             t.get()[sig as usize] = SigAction::DFL;
@@ -943,7 +1067,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
     // ハンドラを呼ばなかったなら、sigsuspend / ppoll などで一時的に変えたマスクを戻す
     if !handled {
         if let Some(m) = p.saved_mask.take() {
-            p.sig_mask = m;
+            set_mask(p, m);
         }
     }
     // ハンドラが呼ばれずに割り込みが終わったなら、黙ってやり直す (待っていた期限はそのまま: aios がえらんだちがい
@@ -958,6 +1082,10 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
             }
         }
     }
+    // もどしたマスクで受けられるようになったもの (ppoll の sigmask で止めているあいだに来たもの) は、いま受ける
+    if (p.sig_pending | p.sig_shared) & !p.sig_mask != 0 {
+        deliver_now(tf, None);
+    }
 }
 
 // ---- ptrace の止まり (Linux の kernel/signal.c の ptrace_stop、ptrace_signal、kernel/ptrace.c の ptrace_report_syscall) ----
@@ -966,11 +1094,11 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
 /// 続けさせられるまで眠る (proc::ptrace_sleep)。続けさせたときに入れるシグナル (0 はなし)。tracer がいなくなったか
 /// SIGKILL なら 0
 pub fn ptrace_stop(tf: &mut TrapFrame, status: i32, sig: i32, info: SigInfo) -> i32 {
-    ptrace_stop_kind(tf, status, sig, info, 0)
+    ptrace_stop_kind(tf, status, sig, info, 0, false)
 }
 
-/// ptrace_stop の中身。kind は PTRACE_GET_SYSCALL_INFO の op (0 ほか、1 入口、2 出口)
-fn ptrace_stop_kind(tf: &mut TrapFrame, status: i32, sig: i32, info: SigInfo, kind: u8) -> i32 {
+/// ptrace_stop の中身。kind は PTRACE_GET_SYSCALL_INFO の op (0 ほか、1 入口、2 出口)、group はグループの止まり
+fn ptrace_stop_kind(tf: &mut TrapFrame, status: i32, sig: i32, info: SigInfo, kind: u8, group: bool) -> i32 {
     let p = proc::current();
     let tracer = p.ptracer;
     if tracer == 0 || p.killed {
@@ -982,11 +1110,16 @@ fn ptrace_stop_kind(tf: &mut TrapFrame, status: i32, sig: i32, info: SigInfo, ki
     p.pt_info = (sig, info);
     p.pt_resume = None;
     p.pt_tf = tf as *mut TrapFrame;
-    let (tgid, uid) = (crate::ns::local_or_0(p.tgid), crate::ns::show_uid(p.cred.uid));
+    // tracer への SIGCHLD (Linux の do_notify_parent_cldstop: 番号はスレッドの。SA_NOCLDSTOP なら送らない)。グループの
+    // 止まり (traced_stop) は CLD_STOPPED
+    let code = if group { CLD_STOPPED } else { CLD_TRAPPED };
+    let info = SigInfo { code, pid: p.pid, uid: crate::ns::show_uid(p.cred.uid), status: status >> 8 & 0x7f, ..SigInfo::ZERO };
     if let Some(t) = proc::find_leader(tracer) {
         proc::wakeup(t as *mut Proc as usize);
+        if action(t, SIGCHLD).flags & SA_NOCLDSTOP == 0 {
+            let _ = send_group(tracer, SIGCHLD, info);
+        }
     }
-    let _ = send_group(tracer, SIGCHLD, SigInfo { code: CLD_TRAPPED, pid: tgid, uid, status: status >> 8 & 0x7f, ..SigInfo::ZERO });
     proc::ptrace_sleep();
     let p = proc::current();
     p.pt_status = 0;
@@ -1011,7 +1144,7 @@ fn traced_stop(tf: &mut TrapFrame, sig: i32) {
         let code = if p.pt_seized { s | PTRACE_EVENT_STOP << 8 } else { s };
         let info = SigInfo { code, pid: p.pid, uid: crate::ns::show_uid(p.cred.uid), ..SigInfo::ZERO };
         p.pt_listen = false;
-        ptrace_stop(tf, code << 8 | 0x7f, s, info);
+        ptrace_stop_kind(tf, code << 8 | 0x7f, s, info, 0, true);
         proc::check_killed();
         if !core::mem::take(&mut proc::current().pt_retrap) {
             return;
@@ -1067,7 +1200,7 @@ pub fn ptrace_syscall(tf: &mut TrapFrame, entry: bool) {
     }
     let sig = SIGTRAP | if p.pt_opts & PTRACE_O_TRACESYSGOOD != 0 { 0x80 } else { 0 };
     let info = SigInfo { code: sig, pid: p.pid, uid: crate::ns::show_uid(p.cred.uid), ..SigInfo::ZERO };
-    let ns = ptrace_stop_kind(tf, sig << 8 | 0x7f, SIGTRAP, info, if entry { 1 } else { 2 });
+    let ns = ptrace_stop_kind(tf, sig << 8 | 0x7f, SIGTRAP, info, if entry { 1 } else { 2 }, false);
     proc::check_killed();
     if ns != 0 {
         let p = proc::current();
@@ -1156,12 +1289,13 @@ pub fn rt_sigprocmask(how: u64, set: usize, oset: usize) -> R {
     let old = p.sig_mask;
     if set != 0 {
         let s = read_u64(set)?;
-        p.sig_mask = match how {
+        let new = match how {
             SIG_BLOCK => old | s,
             SIG_UNBLOCK => old & !s,
             SIG_SETMASK => s,
             _ => return Err(crate::why::inval()),
-        } & !UNBLOCKABLE;
+        };
+        set_mask(p, new & !UNBLOCKABLE);
     }
     if oset != 0 {
         out(oset, &old.to_le_bytes())?;
@@ -1171,7 +1305,7 @@ pub fn rt_sigprocmask(how: u64, set: usize, oset: usize) -> R {
 
 pub fn rt_sigpending(set: usize) -> R {
     let p = proc::current();
-    out(set, &((p.sig_pending | p.sig_shared) & p.sig_mask).to_le_bytes())?;
+    out(set, &((p.sig_pending | shared_set(p)) & p.sig_mask).to_le_bytes())?;
     Ok(0)
 }
 
@@ -1180,7 +1314,7 @@ pub fn rt_sigsuspend(set: usize) -> R {
     let new = read_u64(set)? & !UNBLOCKABLE;
     let p = proc::current();
     p.saved_mask = Some(p.sig_mask);
-    p.sig_mask = new;
+    set_mask(p, new);
     loop {
         if deliverable(proc::current()) {
             return Err(-EINTR);
@@ -1199,7 +1333,7 @@ pub fn wait_mask(set: usize) -> Result<(), i64> {
     let new = read_u64(set)? & !UNBLOCKABLE;
     let p = proc::current();
     p.saved_mask = Some(p.saved_mask.unwrap_or(p.sig_mask));
-    p.sig_mask = new;
+    set_mask(p, new);
     Ok(())
 }
 
@@ -1217,21 +1351,36 @@ pub fn rt_sigtimedwait(set: usize, info: usize, timeout: usize) -> R {
     } else {
         proc::timeout_at(crate::syscall::read_valid_timespec(timeout)?)
     };
+    let done = |p: &mut Proc| {
+        // 待つのをやめた: 預かったままのもの (set の 2 つめからも) は、ほかの受けとれるスレッドへ
+        p.sigwait = 0;
+        if p.sig_shared & set & p.sig_mask != 0 {
+            retarget(p, set & p.sig_mask, false);
+        }
+    };
+    claim(proc::current(), set);
     loop {
         let p = proc::current();
         if let Some((sig, si)) = dequeue(p, set) {
+            done(p);
             if info != 0 {
                 out(info, &siginfo_bytes(sig, &si))?;
             }
             return Ok(sig as i64);
         }
         if timeout != 0 && crate::timer::uptime_ns() >= deadline {
+            done(p);
             return Err(-EAGAIN_);
         }
         p.sigwait = set;
-        let r = proc::sleep_until_ns(0, deadline);
-        proc::current().sigwait = 0;
-        r?;
+        if let Err(e) = proc::sleep_until_ns(0, deadline) {
+            // 待っていたものが来て起きた (ブロックしていないものなら、割り込みとして戻る) なら、それを受けとる
+            let p = proc::current();
+            if (p.sig_pending | p.sig_shared) & set == 0 || p.killed {
+                done(p);
+                return Err(e);
+            }
+        }
     }
 }
 
@@ -1244,7 +1393,8 @@ pub fn rt_sigreturn(tf: &mut TrapFrame) -> R {
         drop(f);
         proc::die(SIGSEGV);
     }
-    p.sig_mask = sigframe::restore(tf, &f) & !UNBLOCKABLE;
+    let mask = sigframe::restore(tf, &f) & !UNBLOCKABLE;
+    set_mask(p, mask);
     Ok(tf.ret() as i64)
 }
 

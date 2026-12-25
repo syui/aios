@@ -475,6 +475,14 @@ fn same(a: &Option<Rc<Pid>>, b: &Rc<Pid>) -> bool {
     a.as_ref().is_some_and(|x| Rc::ptr_eq(x, b))
 }
 
+/// 同じ PID の namespace か
+pub fn same_pid_ns(a: &Option<Rc<Pid>>, b: &Option<Rc<Pid>>) -> bool {
+    match b {
+        Some(b) => same(a, b),
+        None => a.is_none(),
+    }
+}
+
 /// 本当の番号 g のプロセス (スレッド) は、いまのプロセスから見ると何番か (見えなければ None)
 pub fn to_local(g: u32) -> Option<u32> {
     let Some(v) = crate::proc::current().pid_ns.clone() else { return Some(g) };
