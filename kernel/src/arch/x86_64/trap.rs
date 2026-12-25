@@ -10,8 +10,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// セグメントのセレクタ (Linux と同じ番号: ユーザーの CS と SS は見える)
 const KERNEL_CS: u64 = 0x10;
-const USER_DS: u64 = 0x2b;
-const USER_CS: u64 = 0x33;
+pub const USER_DS: u64 = 0x2b;
+pub const USER_CS: u64 = 0x33;
 const TSS_SEL: u16 = 0x40;
 
 /// ユーザーが変えてよい RFLAGS: CF PF AF ZF SF TF DF OF RF AC (Linux の FIX_EFLAGS)
@@ -81,10 +81,13 @@ impl TrapFrame {
         }
     }
 
-    /// exec のあと: entry からユーザーで走る
+    /// exec のあと: ほかのレジスタは 0 で、entry からユーザーで走る。システムコールの番号はのこす (tracer が PTRACE_EVENT_EXEC と
+    /// 出口の止まりで、execve だと見わける: Linux の start_thread も orig_ax はそのまま)
     pub fn start_user(&mut self, entry: u64, sp: u64) {
+        let (vec, orig) = (self.vec, self.orig);
+        *self = Self::zeroed();
+        (self.vec, self.orig) = (vec, orig);
         (self.rip, self.rsp) = (entry, sp);
-        (self.cs, self.ss, self.rflags) = (USER_CS, USER_DS, FLAGS_FIXED);
     }
 
     /// システムコールの番号 (入ったときの rax)
@@ -94,9 +97,9 @@ impl TrapFrame {
         self.orig
     }
 
-    /// 番号だけ (tracer が変えたもの)
-    pub fn set_sysno(&mut self, nr: u64) {
-        self.orig = nr;
+    /// システムコールで入ったか (orig は番号。でなければエラーコード)
+    pub fn from_syscall(&self) -> bool {
+        self.vec == VEC_SYSCALL
     }
 
     /// システムコールの i 番めの引数 (rdi、rsi、rdx、r10、r8、r9)
@@ -110,6 +113,11 @@ impl TrapFrame {
     // [lockless]
     pub fn args(&self) -> [u64; 6] {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
+    }
+
+    /// 引数を変える (ptrace の SET_SYSCALL_INFO)
+    pub fn set_args(&mut self, a: [u64; 6]) {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9] = a;
     }
 
     /// システムコールの戻り値 (rax)

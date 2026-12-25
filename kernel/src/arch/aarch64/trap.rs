@@ -15,11 +15,11 @@ impl TrapFrame {
         Self { x: [0; 31], elr: 0, spsr: 0, sp_el0: 0 }
     }
 
-    /// exec のあと: entry からユーザーで走る (EL0t、割り込み許可)
+    /// exec のあと: ほかのレジスタは 0 で、entry からユーザーで走る (EL0t、割り込み許可)
     pub fn start_user(&mut self, entry: u64, sp: u64) {
+        *self = Self::zeroed();
         self.elr = entry;
         self.sp_el0 = sp;
-        self.spsr = 0;
     }
 
     /// システムコールの番号 (x8)
@@ -27,11 +27,6 @@ impl TrapFrame {
     // [lockless]
     pub fn sysno(&self) -> u64 {
         self.x[8]
-    }
-
-    /// 番号だけ (tracer が変えたもの)
-    pub fn set_sysno(&mut self, nr: u64) {
-        self.x[8] = nr;
     }
 
     /// システムコールの i 番めの引数 (x0〜x5)
@@ -45,6 +40,11 @@ impl TrapFrame {
     // [lockless]
     pub fn args(&self) -> [u64; 6] {
         [self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5]]
+    }
+
+    /// 引数を変える (ptrace の SET_SYSCALL_INFO)
+    pub fn set_args(&mut self, a: [u64; 6]) {
+        self.x[..6].copy_from_slice(&a);
     }
 
     /// システムコールの戻り値 (x0)

@@ -391,24 +391,38 @@ pub fn init() {
     }
 }
 
-/// ユーザーの TLS (FS の土台)
-#[inline(always)]
-pub fn user_tls() -> u64 {
-    if FSGSBASE.load(Ordering::Relaxed) != 0 {
-        let v: u64;
-        unsafe { asm!("rdfsbase {}", out(reg) v, options(nomem, nostack, preserves_flags)) };
-        v
-    } else {
-        rdmsr(MSR_FS_BASE)
-    }
+/// ユーザーの FS と GS の土台 (スレッドごと: 切りかえで持ち、fork でわたし、exec で 0 に)。tls は FS (CLONE_SETTLS)。GS は、
+/// カーネルのあいだは MSR_KERNEL_GS_BASE にある (入口の swapgs)
+#[derive(Clone, Copy, Default)]
+pub struct Tls {
+    pub tls: u64,
+    pub gs: u64,
 }
 
-#[inline(always)]
-pub fn set_user_tls(v: u64) {
-    if FSGSBASE.load(Ordering::Relaxed) != 0 {
-        unsafe { asm!("wrfsbase {}", in(reg) v, options(nostack, preserves_flags)) };
-    } else {
-        wrmsr(MSR_FS_BASE, v);
+impl Tls {
+    pub const ZERO: Self = Self { tls: 0, gs: 0 };
+
+    /// この CPU から。カーネルは割り込みを止めて動き、NMI の入口は自分で GS を決めるので、swapgs でちょっとだけ戻して読んでよい
+    /// (Linux の __rdgsbase_inactive)
+    #[inline(always)]
+    pub fn read() -> Self {
+        if FSGSBASE.load(Ordering::Relaxed) == 0 {
+            return Self { tls: rdmsr(MSR_FS_BASE), gs: rdmsr(MSR_KERNEL_GS_BASE) };
+        }
+        let (tls, gs): (u64, u64);
+        unsafe { asm!("rdfsbase {}", "swapgs", "rdgsbase {}", "swapgs", out(reg) tls, out(reg) gs, options(nostack, preserves_flags)) };
+        Self { tls, gs }
+    }
+
+    /// この CPU に
+    #[inline(always)]
+    pub fn load(&self) {
+        if FSGSBASE.load(Ordering::Relaxed) == 0 {
+            wrmsr(MSR_FS_BASE, self.tls);
+            wrmsr(MSR_KERNEL_GS_BASE, self.gs);
+            return;
+        }
+        unsafe { asm!("wrfsbase {}", "swapgs", "wrgsbase {}", "swapgs", in(reg) self.tls, in(reg) self.gs, options(nostack, preserves_flags)) };
     }
 }
 

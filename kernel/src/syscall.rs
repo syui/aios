@@ -128,11 +128,11 @@ fn pos_guard(nr: u64, a: &[u64; 6]) -> [Option<crate::file::PosSlow>; 2] {
 pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
     use nr::*;
     // 引数は 6 つ (x0〜x5)。TrapFrame をぜんぶ写すと、それだけでシステムコールごとに 248 バイト
+    // 番号は Proc の sysno (tracer が入口で変えたかもしれない: ユーザーの番号のレジスタとはかぎらない)
     let mut a = tf.args();
-    let mut nr = tf.sysno();
-    crate::debug::trace_sys_enter(nr, a[0]);
     let p = proc::current();
-    p.orig_x0 = a[0];
+    let mut nr = p.sysno as u64;
+    crate::debug::trace_sys_enter(nr, a[0]);
     p.last_sys = (nr, a[0], a[1]);
     p.why.clear();
     // ハンドラを呼ばずにやりなおすものなら、はじめの期限で待つ (proc::timeout_at)
@@ -159,12 +159,10 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
             if p.ptracer == 0 || p.pt_opts & signal::PTRACE_O_TRACESECCOMP == 0 {
                 permit = crate::security::Permit::Errno(-ENOSYS);
             } else {
-                p.pt_scno = None;
+                crate::arch::regs::seccomp_stop(tf);
                 signal::ptrace_event(signal::PTRACE_EVENT_SECCOMP, data as u64);
                 proc::check_killed();
-                if let Some(n) = proc::current().pt_scno.take() {
-                    nr = n;
-                }
+                nr = proc::current().sysno as u64;
                 if nr as i32 == -1 {
                     crate::debug::trace_sys_exit(nr, tf.ret() as i64);
                     return None;

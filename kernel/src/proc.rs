@@ -945,24 +945,26 @@ pub struct Proc {
     /// PTRACE_LISTEN: グループの止まりのまま SIGCONT を待っている。来たら pt_retrap を立てて起こす (また知らせる)
     pub pt_listen: bool,
     pub pt_retrap: bool,
-    /// PTRACE_SINGLESTEP: 1 命令ずつ (Linux の TIF_SINGLESTEP。hwdebug.rs が MDSCR_EL1.SS を立てる)
+    /// PTRACE_SYSEMU: システムコールの入口で止まり、呼ばない (Linux の SYSCALL_WORK_SYSCALL_EMU)
+    pub pt_sysemu: bool,
+    /// PTRACE_SINGLESTEP: 1 命令ずつ (Linux の TIF_SINGLESTEP。hwdebug.rs が MDSCR_EL1.SS を立てる。x86 は RFLAGS の TF で、
+    /// pt_forced は、それを tracer が立てた印 (TIF_FORCED_TF): arch の regs.rs の step_on、step_off)
     pub pt_step: bool,
+    pub pt_forced: bool,
     /// ハードウェアのブレークポイントとウォッチポイント (ptrace の NT_ARM_HW_BREAK / WATCH。fork でわたさず exec で消す)
     pub hwdbg: Option<alloc::boxed::Box<crate::hwdebug::State>>,
-    /// ptrace で止まっている: wait に知らせる status (0 は止まっていない)、もう知らせたか、そのときの siginfo (番号と中身)、
+    /// ptrace で止まっている: wait に知らせる status (0 は止まっていない)、もう知らせたか、そのときの siginfo (番号と中身。None は
+    /// SEIZE していないもののグループの止まり: Linux の last_siginfo が NULL)、
     /// ユーザーのレジスタ (止まっているあいだだけ: tracee のカーネルのスタックの上)、tracer が続けさせたとき入れるシグナル
     pub pt_status: i32,
     pub pt_reported: bool,
-    pub pt_info: (i32, crate::signal::SigInfo),
+    pub pt_info: Option<(i32, crate::signal::SigInfo)>,
     pub pt_tf: *mut crate::trap::TrapFrame,
     pub pt_resume: Option<i32>,
-    /// 止まりの種類 (PTRACE_GET_SYSCALL_INFO の op: 0 ほか、1 システムコールの入口、2 出口)、GETEVENTMSG の値、
-    /// システムコールから戻る前に止まる知らせ (fork と exec: (PTRACE_EVENT_*, 値))、入口で tracer が変えた番号
-    /// (NT_ARM_SYSTEM_CALL。-1 は飛ばす)
-    pub pt_kind: u8,
+    /// GETEVENTMSG の値 (PTRACE_EVENT_* の値。システムコールの入口は 1、出口は 2、シグナルの止まりは 0)、システムコールから戻る
+    /// 前に止まる知らせ (fork と exec: (PTRACE_EVENT_*, 値))
     pub pt_msg: u64,
     pub pt_event: Option<(i32, u64)>,
-    pub pt_scno: Option<u64>,
     /// fork してから exec した (Linux の PF_FORKNOEXEC が消えた): 親はもう setpgid で動かせない (EACCES)
     pub execed: bool,
     /// ユーザーモードで動いた時間 (tick)。代表スレッドは終わったスレッドの分も持つ
@@ -1078,7 +1080,7 @@ pub struct Proc {
     /// poll で眠っているとき、起こしてほしいものの印 (None は何でも)
     pub poll_keys: Option<Vec<usize>>,
     context: Context,
-    tpidr: u64,
+    pub tls: crate::arch::Tls,
     pub fp: FpState,
 }
 
@@ -1196,16 +1198,16 @@ impl Proc {
         pt_interrupt: false,
         pt_status: 0,
         pt_reported: false,
-        pt_info: (0, crate::signal::SigInfo::ZERO),
+        pt_info: None,
         pt_tf: core::ptr::null_mut(),
         pt_resume: None,
-        pt_kind: 0,
         pt_msg: 0,
         pt_event: None,
-        pt_scno: None,
         pt_listen: false,
         pt_retrap: false,
+        pt_sysemu: false,
         pt_step: false,
+        pt_forced: false,
         hwdbg: None,
         execed: false,
         utime: 0,
@@ -1260,7 +1262,7 @@ impl Proc {
         sib: Sib::NONE,
         poll_keys: None,
         context: Context::ZERO,
-        tpidr: 0,
+        tls: crate::arch::Tls::ZERO,
         fp: FpState::ZERO,
     };
 
@@ -1310,7 +1312,13 @@ impl Proc {
         unsafe { &*((self.kstack_top() - size_of::<TrapFrame>()) as *const TrapFrame) }
     }
 
-    /// EL0 から入ってきたときの TrapFrame はいつもカーネルスタックの天辺にある
+    /// 1 命令ずつをやめる (CONT、DETACH、tracer の終わり: Linux の user_disable_single_step)
+    pub fn stop_step(&mut self) {
+        crate::arch::regs::step_off(self);
+        self.pt_step = false;
+    }
+
+    /// comm (15 バイトまで)
     pub fn set_comm(&mut self, name: &[u8]) {
         let n = name.iter().position(|&c| c == 0).unwrap_or(name.len()).min(15);
         self.comm = [0; 16];
@@ -1325,6 +1333,7 @@ impl Proc {
         core::str::from_utf8(&self.comm[..n]).unwrap_or("?")
     }
 
+    /// EL0 から入ってきたときの TrapFrame はいつもカーネルスタックの天辺にある
     pub fn tf(&mut self) -> &mut TrapFrame {
         unsafe { &mut *((self.kstack_top() - size_of::<TrapFrame>()) as *mut TrapFrame) }
     }
@@ -1343,9 +1352,7 @@ impl Proc {
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
         self.mm = Some(Mm::shared(Mm { id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
-        let tf = self.tf();
-        *tf = TrapFrame::zeroed();
-        tf.start_user(img.entry as u64, img.sp as u64);
+        self.tf().start_user(img.entry as u64, img.sp as u64);
         // PR_SPEC_DISABLE_NOEXEC は exec で外れる。PSTATE.SSBS は印から
         crate::cpuvuln::exec(&mut self.spec_ssb);
         let ssb = self.spec_ssb;
@@ -1384,6 +1391,14 @@ impl Proc {
     /// メモリを読み書きするときに: フォルトで眠るあいだにそのプロセスが終わったり exec したりしても、ページ表が残る
     pub fn mm_get(&self) -> Option<Shared<Mm>> {
         self.mm.clone().filter(|_| !self.kthread)
+    }
+
+    /// このプロセスのメモリを読む (Linux の access_process_vm: /proc/PID/mem と同じ道)。読めたバイト数
+    pub fn read_mem(&self, addr: usize, buf: &mut [u8]) -> usize {
+        let Some(mm) = self.mm_get() else { return 0 };
+        let pt = &mut mm.get().pt;
+        let _h = pt.hold();
+        pt.read_remote(addr, buf)
     }
 
     pub fn siblings(&self) -> impl Iterator<Item = &'static mut Proc> {
@@ -2609,7 +2624,7 @@ pub fn scheduler() -> ! {
                     let ssb = p.spec_ssb;
                     crate::cpuvuln::task_spsr(p.tf(), ssb);
                 }
-                crate::arch::set_user_tls(p.tpidr);
+                p.tls.load();
                 // 1 命令ずつとハードウェアのブレークポイント (Linux の hw_breakpoint_thread_switch)
                 if !p.kthread {
                     crate::hwdebug::switch_in(p);
@@ -2742,7 +2757,7 @@ fn sched() {
     let fs = crate::smp::fs_unlock_for_sleep();
     unsafe {
         fp_save(&mut p.fp);
-        p.tpidr = crate::arch::user_tls();
+        p.tls = crate::arch::Tls::read();
         swtch(&mut p.context, sched_ctx());
     }
     crate::smp::fs_relock_after_sleep(fs);
@@ -3785,7 +3800,8 @@ fn killed_now() {
         (p.slice_ns, p.reset_on_fork) = (t.slice_ns, t.reset_on_fork);
         (p.personality, p.timer_slack_ns, p.default_slack_ns, p.mce_kill) = (t.personality, t.timer_slack_ns, t.default_slack_ns, t.mce_kill);
         (p.ptracer, p.pt_opts, p.pt_seized, p.pt_syscall) = (t.ptracer, t.pt_opts, t.pt_seized, t.pt_syscall);
-        (p.pt_interrupt, p.pt_step, p.pt_event) = (false, false, None);
+        (p.pt_interrupt, p.pt_sysemu, p.pt_event) = (false, false, None);
+        p.stop_step();
         p.sync_cred_work();
         if t.files.as_ref().map(|f| f.id()) != p.files.as_ref().map(|f| f.id()) {
             exit_files(p);
@@ -4083,10 +4099,10 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     child.audit = crate::security::audit_alloc(child);
     unsafe {
         fp_save(&mut child.fp);
-        child.tpidr = crate::arch::user_tls();
+        child.tls = crate::arch::Tls::read();
     }
     if flags & CLONE_SETTLS != 0 {
-        child.tpidr = tls;
+        child.tls.tls = tls;
     }
     let ptf = parent.tf() as *const TrapFrame;
     let ctf = child.tf();
@@ -4095,6 +4111,10 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     if stack != 0 {
         ctf.set_sp(stack as u64);
     }
+    // 親が 1 命令ずつ進められていても、子はちがう (Linux の copy_process の user_disable_single_step。前は x86 で、進められている
+    // プロセスの fork した子が SIGTRAP で死んだ)
+    child.pt_forced = parent.pt_forced;
+    child.stop_step();
     let tid = child.pid;
     if flags & CLONE_CHILD_SETTID != 0 {
         child.set_child_tid = ctid;
@@ -4225,7 +4245,8 @@ pub fn execve_target(t: exec::Target, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Res
                 pt_syscall: p.pt_syscall,
             }));
             // tracer は代表の番号のほうへ。このスレッドの番号は、知らせずに消える
-            (p.ptracer, p.pt_syscall, p.pt_step) = (0, false, false);
+            (p.ptracer, p.pt_syscall, p.pt_sysemu) = (0, false, false);
+            p.stop_step();
             p.sync_cred_work();
             for t in p.siblings() {
                 kill_proc(t);
@@ -4304,6 +4325,11 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
         keep_maxrss(p, o);
     }
     p.load_image(img);
+    // 前のプログラムの浮動小数のレジスタ (丸めかたも) と TLS のレジスタはのこさない (Linux の flush_thread)。前は、丸めかたを変えて
+    // から exec すると、次のプログラムの計算まで変わった
+    fp_restore(&FpState::ZERO);
+    p.tls = crate::arch::Tls::ZERO;
+    p.tls.load();
     // ptrace のハードウェアのブレークポイントとウォッチポイントは消える (Linux の flush_thread の
     // flush_ptrace_hw_breakpoint。perf のものは残る)
     crate::hwdebug::flush_ptrace(p);
@@ -4900,9 +4926,9 @@ fn ptrace_exit(tgid: u32) {
         }
         t.ptracer = 0;
         t.pt_seized = false;
-        t.pt_syscall = false;
+        (t.pt_syscall, t.pt_sysemu) = (false, false);
         t.pt_interrupt = false;
-        t.pt_step = false;
+        t.stop_step();
         t.sync_cred_work();
         wakeup(pt_chan(t));
     }

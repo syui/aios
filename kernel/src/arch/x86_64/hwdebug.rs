@@ -87,12 +87,8 @@ pub fn arch() -> u32 {
 /// 切りかえで走らせる前に: TF はそのプロセスの TrapFrame にあるので、なにもない
 pub fn switch_in(_p: &Proc) {}
 
-/// 1 命令ずつ進めているなら、次に戻るときも 1 命令走ってから止まるように
-pub fn rewind(p: &Proc, tf: &mut TrapFrame) {
-    if p.pt_step {
-        tf.rflags |= 1 << 8;
-    }
-}
+/// システムコールをやりなおすとき: TF は TrapFrame に残っているので、なにもない
+pub fn rewind(_p: &Proc, _tf: &mut TrapFrame) {}
 
 /// ユーザーからの #DB: SIGTRAP の (si_code、si_addr)
 pub fn exception(tf: &mut TrapFrame) -> Option<(i32, u64)> {

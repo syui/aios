@@ -558,19 +558,37 @@ tracer のたのみは ptrace.rs (extra)、止まるところは core (signal::p
   代表の終わりも知らせない)。代表でないスレッドの execve は、代表の番号で PTRACE_EVENT_EXEC (GETEVENTMSG は前の番号)。
   tracer が受けとらずに終わっても、離して片づける (test/ptrace5.c)
 - 知らせ: TRACEFORK / VFORK / CLONE (新しい子も同じ tracer に)、TRACEVFORKDONE、TRACEEXEC、TRACEEXIT、TRACESECCOMP
-  (SECCOMP_RET_TRACE で止まり、tracer が番号を -1 にしたら呼ばない。tracer がいなければ ENOSYS)。PTRACE_O_SUSPEND_SECCOMP は
-  EINVAL (CHECKPOINT_RESTORE のない Linux と同じ)
+  (SECCOMP_RET_TRACE で止まり、tracer が番号を -1 にしたら呼ばない。tracer がいなければ ENOSYS)
 - 止まっているものに: PEEK / POKE (/proc/PID/mem と同じ道。書けない写しにも書く: FOLL_FORCE)、GETREGSET / SETREGSET の
-  NT_PRSTATUS、NT_PRFPREG、NT_ARM_SYSTEM_CALL、NT_ARM_HW_BREAK、NT_ARM_HW_WATCH、GETSIGINFO / SETSIGINFO、PEEKSIGINFO、
-  PTRACE_GET_SYSCALL_INFO、SETOPTIONS、DETACH。PEEKUSR ほか知らないものは EIO
-- 1 命令ずつ (PTRACE_SINGLESTEP): SPSR.SS で 1 命令ごとに SIGTRAP の TRAP_TRACE。svc を進めるとシステムコールの出口で疑似の
-  ステップ (user_single_step_report)。シグナルをつけるとハンドラの 1 命令目で止まる
+  NT_PRSTATUS、NT_PRFPREG と、arm64 の NT_ARM_TLS、NT_ARM_SYSTEM_CALL、NT_ARM_HW_BREAK、NT_ARM_HW_WATCH、x86_64 の
+  NT_X86_XSTATE (形は arch の regs.rs)、GETSIGINFO / SETSIGINFO (SEIZE していないもののグループの止まりには siginfo がなく
+  EINVAL)、PEEKSIGINFO、GETSIGMASK / SETSIGMASK、SETOPTIONS、DETACH。知らないものは EIO。x86_64 には PEEKUSR / POKEUSR
+  (struct user のレジスタとデバッグレジスタ)、GETREGS / SETREGS、GETFPREGS / SETFPREGS、ARCH_PRCTL も (セグメントの番号は
+  覚えない: cs と ss のほかはいつも 0)
+- システムコールを見て変える: 入口の止まりで番号 (Proc の sysno: Linux の regs->syscallno と orig_ax) と引数を変えれば、それを呼び、
+  番号を -1 にすれば呼ばない。CPU の種類によらない形は PTRACE_GET_SYSCALL_INFO と SET_SYSCALL_INFO (strace の --inject。まちがいの
+  印と errno でない戻り値は、Linux 7.5 と同じく ERANGE)。GETEVENTMSG は入口 1、出口 2。x86_64 の入口では rax が -ENOSYS、arm64 では
+  止まりのあいだ x7 が 0 (入口) か 1 (出口)。PTRACE_SYSEMU と SYSEMU_SINGLESTEP は、入口で止まって呼ばない (gVisor や User-mode
+  Linux の道)
+- 1 命令ずつ (PTRACE_SINGLESTEP): arm64 は SPSR.SS、x86_64 は RFLAGS の TF で、1 命令ごとに SIGTRAP の TRAP_TRACE。システムコールの
+  命令を進めると出口で疑似のステップ (user_single_step_report)。シグナルをつけるとハンドラの 1 命令目で止まる。TF は tracer が
+  立てた印をつけ (TIF_FORCED_TF)、見せず、CONT や DETACH や fork した子では消す
 - ハードウェアのブレークポイントとウォッチポイント: 切りかえで MDSCR_EL1 と有効なものを前から詰めて CPU に載せる。スロットは
   cortex-a72 で 6 と 4。番地と長さのたしかめは Linux 7.4 と同じ (hwdebug::parse: perf のものといっしょ)。当たると SIGTRAP の
   TRAP_HWBKPT、ウォッチポイントは書く前に止まる。fork した子にはわたさず、exec で消える
 
 test/ptrace.c (root) は Linux と 18 行、test/ptrace2.c (知らせ) は 10 行、test/ptrace3.c (siginfo、グループの止まり、seccomp)
 は Linux 7.4-rc3 と 7 行、test/ptrace4.c (ハードウェアのもの。手本の Linux に PERF_EVENTS を足した) は 10 行同じ。
+test/ptrace6.c (システムコールを変える、SYSEMU、レジスタ) は、どちらの CPU の Linux でもみな合格。
+
+### スレッドごとのレジスタ
+
+- TLS (arm64 の TPIDR_EL0、x86_64 の FS と GS の土台: arch の cpu.rs の Tls) は切りかえで持ち、fork で受けつぎ、exec で 0 に。x86_64 の
+  GS は arch_prctl の ARCH_SET_GS / ARCH_GET_GS か、wrgsbase で (前は CPU に 1 つで、プロセスのあいだで混ざった)
+- 浮動小数のレジスタと設定 (丸めかた) は、exec ではじめの形に (flush_thread)。x86_64 ではシグナルのハンドラも、はじめの形から
+  (fpu__clear_user_states。もとのものは sigreturn でもどる)
+
+test/execregs.c は、どちらの CPU の Linux でもみな合格。
 
 ### perf_event_open
 
