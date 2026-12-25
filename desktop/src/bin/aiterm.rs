@@ -7,9 +7,11 @@
 //   引くとスクロールバックへ)。Ctrl+Shift+C でコピー、Ctrl+Shift+V か Shift+Insert で貼りつけ (wl_data_device)
 //   背景は少し透けて、うしろの壁紙や窓が見える (字と、色のついた升目と、カーソルは透けない)。--opacity 1 で透けない
 //   aibox の部屋を選んであれば、シェルはその部屋の中 (aibox term)。-e のコマンドは、いつも外
-//   外から使う: 同じユーザーのプログラムが、窓の名前 (--name、なければ番号) を選んで、字を送り、画面を字で読む (door.rs)
+//   外から使う: 同じユーザーのプログラムが、窓の名前 (--name、なければ番号) を選んで、字を送り、画面を字で読む (ask.rs)
 //   aiterm [--name 名前] [--size 桁x行] [--at 場所] [--opacity 0..1] [-e コマンド...]
 //   --at: aiwm の画面のどこに、浮かせて出すか。left right top bottom center と、2 つを - でつないだもの (top-right)
+#[path = "../lib/ask.rs"]
+mod ask;
 #[path = "../lib/door.rs"]
 mod door;
 #[path = "../lib/peer.rs"]
@@ -189,7 +191,7 @@ fn main() {
     while let Some(a) = args.next() {
         match a.as_str() {
             "-e" => cmd = args.by_ref().collect(),
-            "--name" => match args.next().filter(|n| door::is_name(n)) {
+            "--name" => match args.next().filter(|n| ask::is_name(n)) {
                 Some(n) => name = Some(n),
                 None => usage("--name a-z, 0-9, - and _"),
             },
@@ -220,7 +222,7 @@ fn main() {
     let cell_w = font.advance('M', SIZE).ceil() as usize;
     let cell_h = (lm.ascent - lm.descent + lm.line_gap).ceil() as usize;
     let ascent = lm.ascent.ceil() as i32;
-    let door = match door::Door::open(runtime_dir().as_ref(), name.as_deref()) {
+    let door = match ask::open(runtime_dir().as_ref(), name.as_deref()) {
         Ok(d) => Some(d),
         Err(e) if name.is_some() => {
             eprintln!("aiterm: {}: {}", name.unwrap(), e);
@@ -555,7 +557,7 @@ impl App {
                 }
             }
             if let Some(mut d) = self.door.take() {
-                d.serve(&pfds[doors..], |ask| self.asked(ask));
+                d.serve(&pfds[doors..], |b| ask::ask(b).map(|a| self.asked(a)));
                 self.door = Some(d);
             }
             if let Some((code, at)) = self.repeat {
@@ -582,8 +584,8 @@ impl App {
         }
     }
 
-    /// 入口からの頼み (door.rs)。答えの 1 行目は、桁 行 カーソルの桁 行 と、いまの様子。2 行目は窓の題、3 行目から画面
-    fn asked(&mut self, ask: door::Ask) -> String {
+    /// 入口からの頼み (ask.rs)。答えの 1 行目は、桁 行 カーソルの桁 行 と、いまの様子。2 行目は窓の題、3 行目から画面
+    fn asked(&mut self, ask: ask::Ask) -> String {
         if !ask.send.is_empty() {
             // シェルが終わって待っているなら、キーと同じく、窓を閉じる
             self.closed |= self.held;

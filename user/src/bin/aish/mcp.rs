@@ -37,9 +37,24 @@ pub fn stopped() -> bool {
 /// (Claude Code は MCP のツールの答えを 60 秒しか待たない。それより前に止めて、bg を使うように言う)
 const TIMEOUT_MS: u64 = 50_000;
 
-/// この機械のスピーカーと画面に出すツール (aish-voice、aish-notify)。部屋を選んでいても、外のプラグインで動かす
-/// (部屋の中からは、声と知らせの口が見えない。出る先は、いつも外の机)
-const DESK: [&str; 2] = ["voice", "notify"];
+/// この機械のスピーカーと画面を使うツール (aish-voice、aish-notify、aish-desk)。部屋を選んでいても、外のプラグインで動かす
+/// (部屋の中からは、声と知らせと aiwm の口が見えない。出る先は、いつも外の机)
+const DESK: [&str; 3] = ["voice", "notify", "desk"];
+
+/// 答えにそえる絵の、ファイルの大きさの上限 (Claude の API は、base64 にして 5 MB まで)
+const PICTURE: usize = 3_700_000;
+
+/// 答えの image (絵のファイルの名前。aish-desk の shot): Claude が見られるように、中身も MCP の絵として
+fn picture(r: &Value) -> Option<Value> {
+    let path = r["image"].as_str()?;
+    let kind = match path.rsplit('.').next()? {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        _ => return None,
+    };
+    let b = std::fs::read(path).ok().filter(|b| b.len() <= PICTURE)?;
+    Some(json!({ "type": "image", "data": crate::base64::base64(&b), "mimeType": kind }))
+}
 
 /// timeout_ms はこれまで (AISH_MCP_MAX_MS で変えられる)。Claude Code が 60 秒であきらめたあとも run が続くと、
 /// あとから来た要求もみな待たされて時間切れになる (120000 を渡した find / で、3 つ続けて答えられなかった)。
@@ -467,10 +482,14 @@ impl Shell {
         let is_err = r.get("error").is_some() || r.get("timeout").is_some();
         // ふだんは読む形の text だけ (Claude Code は structuredContent があるとそちらを Claude に見せるので)。
         // aish --mcp --json なら、いままでどおり JSON (ほかのプログラムがつなぐとき)
-        if JSON.load(Ordering::Relaxed) {
-            json!({ "content": [{ "type": "text", "text": r.to_string() }], "structuredContent": r, "isError": is_err })
+        let json = JSON.load(Ordering::Relaxed);
+        let mut content = vec![json!({ "type": "text", "text": if json { r.to_string() } else { render(&r) } })];
+        // 部屋の中のツールが言うファイルは、部屋の中のもの
+        content.extend(picture(&r).filter(|_| !room::inside() || goes));
+        if json {
+            json!({ "content": content, "structuredContent": r, "isError": is_err })
         } else {
-            json!({ "content": [{ "type": "text", "text": render(&r) }], "isError": is_err })
+            json!({ "content": content, "isError": is_err })
         }
     }
 

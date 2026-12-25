@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# aiterm の入口 (desktop/src/lib/door.rs) と、それを使うプラグイン aish-term を確かめる (aarch64 の VM。画面は virtio-gpu)
+# aiterm の入口 (desktop/src/lib/door.rs と ask.rs) と、それを使うプラグイン aish-term を確かめる (aarch64 の VM。画面は virtio-gpu)
 #   test/aish-term.py [--kernel .|FILE|COMMIT]
 # 見ること:
 #   - 窓を開く、打つ、出るのを待つ (打った行そのものには当たらない)、画面を字で読む。前に出ていない窓にも届く

@@ -17,6 +17,7 @@ depends=('coreutils' 'grep' 'sed' 'findutils' 'diffutils' 'libarchive' 'gawk' 'p
 optdepends=('aish-code: コードを書くための aish のプラグイン (edit、where、build、git、fetch など)'
             'aish-vim: 画面の vim を AI が使う (aish --mcp のツール vim)'
             'aish-term: 画面の aiterm を AI が使う (aish --mcp のツール term)'
+            'aish-desk: 画面の窓とマウスとキーを AI が使う (aish --mcp のツール desk)'
             'aish-voice: 声で話す (aish --mcp のツール voice)'
             'aish-notify: 画面の右上に知らせを出す (aish --mcp のツール notify)'
             'aish-sys: aios の様子を見る aish のプラグイン (プロセス、カーネルのメッセージ、ログ)'
@@ -48,7 +49,7 @@ build() {
   cd "$startdir/../../../user"
   musl_build
   # aish の基本のプラグイン (補完、グレーの候補、C-r などのキー)。aish とは別のプログラムで、/etc/aishrc で読む
-  # (aish-powerline は ~/.config/ai.syui.os/sh/config で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-voice、aish-notify、aish-sys、aish-ai
+  # (aish-powerline は ~/.config/ai.syui.os/sh/config で読む)。ほかのプラグインは、パッケージ aish-code、aish-vim、aish-term、aish-desk、aish-voice、aish-notify、aish-sys、aish-ai
   cd ../shell
   musl_build -p aish-complete -p aish-suggest -p aish-highlight -p aish-time -p aish-near -p aish-pick -p aish-powerline
 }

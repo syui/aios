@@ -32,6 +32,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aish-desk"
+version = "0.0.1"
+dependencies = [
+ "aish-plugin",
+]
+
+[[package]]
 name = "aish-edit"
 version = "0.0.1"
 dependencies = [

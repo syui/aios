@@ -1,4 +1,4 @@
-//! aiterm の窓: 入口 ($XDG_RUNTIME_DIR/aiterm.NAME。desktop/src/lib/door.rs) と話す、窓を開く
+//! aiterm の窓: 入口 ($XDG_RUNTIME_DIR/aiterm.NAME。desktop/src/lib/ask.rs) と話す、窓を開く
 
 use crate::quote;
 use std::io::{Error, ErrorKind, Read, Result, Write};

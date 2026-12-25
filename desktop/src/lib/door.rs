@@ -1,30 +1,18 @@
-// aiterm の入口: 同じユーザーのプログラム (aish-term) が、窓を選んで字を送り、見えている画面を字で読む
-//   $XDG_RUNTIME_DIR/aiterm.NAME (0600)。つないで、頼みを書いて、書くほうを閉じると、答えが来て終わる
-//     see [N]\n           いまの画面 (と、その前の N 行)
-//     last\n             画面のかわりに、さいごのコマンドの出力 (動いているなら、いままでの)
-//     send\n バイト...    シェルに送る。答えは see と同じ (送ったものが効くまえの画面)
-//   NAME は --name か、あいている番号
-//   砂場 (aibox) の中のプログラムは断る: 外の端末に打てたら、砂場の外でコマンドが動いてしまう。部屋の中からは /run/user が
-//   見えないが、ただの aibox -- CMD からは見える
+// 入口: 同じユーザーのプログラムが、頼みを書いて答えを受けとるソケット (0600)。aiterm (ask.rs) と aiwm (hand.rs) が使う
+//   つないで、頼みを書いて、書くほうを閉じると、答えが来て終わる。頼みの中身は、使うほうが決める
+//   砂場 (aibox) の中のプログラムは断る: 外の端末に打てたり、外の窓を動かせたりしたら、砂場の外でコマンドが動いてしまう。
+//   部屋の中からは /run/user が見えないが、ただの aibox -- CMD からは見える
 use super::peer::outside;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// 1 回の頼みの大きさと、つないでいる人の数の上限
 const MAX: usize = 1 << 20;
 const GUESTS: usize = 16;
-
-/// 頼み: 送るバイト (なければ見るだけ) と、さかのぼる行の数。last は、画面のかわりにさいごのコマンドの出力
-#[derive(Debug, Default, PartialEq)]
-pub struct Ask {
-    pub send: Vec<u8>,
-    pub back: usize,
-    pub last: bool,
-}
 
 struct Guest {
     to: UnixStream,
@@ -47,32 +35,17 @@ impl Drop for Door {
     }
 }
 
-pub fn is_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// dir の aiterm.NAME で待つ。前の aiterm が残したもの (だれも答えない) は置きかえる
-fn listen(dir: &Path, name: &str) -> std::io::Result<Door> {
-    let path = dir.join(format!("aiterm.{}", name));
-    if UnixStream::connect(&path).is_ok() {
-        return Err(ErrorKind::AddrInUse.into());
-    }
-    let _ = std::fs::remove_file(&path);
-    let listen = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    listen.set_nonblocking(true)?;
-    Ok(Door { path, listen, guests: vec![] })
-}
-
 impl Door {
-    pub fn open(dir: &Path, name: Option<&str>) -> std::io::Result<Door> {
-        if let Some(n) = name {
-            return listen(dir, n);
+    /// path で待つ。前のものが残したもの (だれも答えない) は置きかえる。だれかが待っていれば AddrInUse
+    pub fn open(path: PathBuf) -> std::io::Result<Door> {
+        if UnixStream::connect(&path).is_ok() {
+            return Err(ErrorKind::AddrInUse.into());
         }
-        (1..).find_map(|n| match listen(dir, &format!("{}", n)) {
-            Err(e) if e.kind() == ErrorKind::AddrInUse => None,
-            r => Some(r),
-        }).unwrap()
+        let _ = std::fs::remove_file(&path);
+        let listen = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        listen.set_nonblocking(true)?;
+        Ok(Door { path, listen, guests: vec![] })
     }
 
     /// poll するもの: はじめが入口、あとは来ている人の順
@@ -81,8 +54,8 @@ impl Door {
         to.extend(self.guests.iter().map(|g| libc::pollfd { fd: g.to.as_raw_fd(), events: if g.answer.is_some() { libc::POLLOUT } else { libc::POLLIN }, revents: 0 }));
     }
 
-    /// 来たものを読み、頼みがそろった人には say の答えを書く
-    pub fn serve(&mut self, polled: &[libc::pollfd], mut say: impl FnMut(Ask) -> String) {
+    /// 来たものを読み、頼みがそろった人には say の答えを書く (None なら、頼みになっていないので、答えずに閉じる)
+    pub fn serve(&mut self, polled: &[libc::pollfd], mut say: impl FnMut(&[u8]) -> Option<String>) {
         let mut i = 0;
         self.guests.retain_mut(|g| {
             i += 1;
@@ -104,13 +77,15 @@ impl Door {
 
 impl Guest {
     /// 進めるだけ進む。false で、もう終わり
-    fn go(&mut self, say: &mut impl FnMut(Ask) -> String) -> bool {
+    fn go(&mut self, say: &mut impl FnMut(&[u8]) -> Option<String>) -> bool {
         let mut buf = [0u8; 16384];
         while self.answer.is_none() {
             match self.to.read(&mut buf) {
+                // つないだだけ (Door::open が、だれかいるか見るのも)
+                Ok(0) if self.ask.is_empty() => return false,
                 Ok(0) => {
-                    let Some(ask) = ask(&self.ask) else { return false };
-                    let answer = if self.outside { say(ask) } else { "refused: a program in a sandbox (aibox)\n".into() };
+                    let answer = if self.outside { say(&self.ask) } else { Some("refused: a program in a sandbox (aibox)\n".into()) };
+                    let Some(answer) = answer else { return false };
                     self.answer = Some((answer.into_bytes(), 0));
                 }
                 Ok(n) if self.ask.len() + n <= MAX => self.ask.extend_from_slice(&buf[..n]),
@@ -131,62 +106,36 @@ impl Guest {
     }
 }
 
-fn ask(b: &[u8]) -> Option<Ask> {
-    let end = b.iter().position(|&c| c == b'\n')?;
-    let (head, body) = (std::str::from_utf8(&b[..end]).ok()?, &b[end + 1..]);
-    match head.split_once(' ').unwrap_or((head, "0")) {
-        ("see", n) if body.is_empty() => Some(Ask { back: n.parse().ok()?, ..Ask::default() }),
-        ("last", "0") if body.is_empty() => Some(Ask { last: true, ..Ask::default() }),
-        ("send", "0") => Some(Ask { send: body.to_vec(), ..Ask::default() }),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn asks() {
-        assert_eq!(ask(b"see\n"), Some(Ask::default()));
-        assert_eq!(ask(b"see 20\n"), Some(Ask { back: 20, ..Ask::default() }));
-        assert_eq!(ask(b"last\n"), Some(Ask { last: true, ..Ask::default() }));
-        assert_eq!(ask(b"send\nls\n\x1b"), Some(Ask { send: b"ls\n\x1b".to_vec(), ..Ask::default() }));
-        for bad in [&b""[..], b"see", b"see x\n", b"see\nls", b"rm\n", b"\xff\n"] {
-            assert_eq!(ask(bad), None, "{:?}", bad);
-        }
-    }
-
-    #[test]
-    fn names() {
-        assert!(is_name("ai") && is_name("a-1_B"));
-        assert!(!is_name("") && !is_name("../x") && !is_name("a.b") && !is_name("a b"));
-    }
-
-    #[test]
     fn talking() {
         let dir = std::env::temp_dir().join(format!("door-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // 前の aiterm が残したもの
-        drop(UnixListener::bind(dir.join("aiterm.1")).unwrap());
-        let mut a = Door::open(&dir, None).unwrap();
-        let b = Door::open(&dir, None).unwrap();
-        assert!(a.path.ends_with("aiterm.1") && b.path.ends_with("aiterm.2"));
-        assert_eq!(std::fs::metadata(&a.path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(Door::open(&dir, Some("1")).err().unwrap().kind(), ErrorKind::AddrInUse);
-        let path = a.path.clone();
+        // 前のものが残したもの
+        let path = dir.join("door");
+        drop(UnixListener::bind(&path).unwrap());
+        let mut a = Door::open(path.clone()).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(Door::open(path.clone()).err().unwrap().kind(), ErrorKind::AddrInUse);
         let big = "x".repeat(700_000);
         let want = big.len();
+        let to = path.clone();
         let t = std::thread::spawn(move || {
             // 何も頼まずにいる人がいても、ほかの人は待たされない
-            let _idle = UnixStream::connect(&path).unwrap();
-            let mut s = UnixStream::connect(&path).unwrap();
-            s.write_all(b"send\nabc").unwrap();
-            s.shutdown(Shutdown::Write).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let mut r = String::new();
-            s.read_to_string(&mut r).unwrap();
-            r.len()
+            let _idle = UnixStream::connect(&to).unwrap();
+            let ask = |b: &[u8]| {
+                let mut s = UnixStream::connect(&to).unwrap();
+                s.write_all(b).unwrap();
+                s.shutdown(Shutdown::Write).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let mut r = String::new();
+                s.read_to_string(&mut r).unwrap();
+                r.len()
+            };
+            (ask(b"send\nabc"), ask(b"what"))
         });
         let mut got = vec![];
         while !t.is_finished() {
@@ -194,16 +143,14 @@ mod tests {
             a.poll(&mut p);
             unsafe { libc::poll(p.as_mut_ptr(), p.len() as _, 20) };
             a.serve(&p, |ask| {
-                got.push(ask);
-                big.clone()
+                got.push(ask.to_vec());
+                ask.starts_with(b"send").then(|| big.clone())
             });
         }
-        assert_eq!(t.join().unwrap(), want);
-        assert_eq!(got, [Ask { send: b"abc".to_vec(), ..Ask::default() }]);
-        let left = a.path.clone();
+        assert_eq!(t.join().unwrap(), (want, 0));
+        assert_eq!(got, [b"send\nabc".to_vec(), b"what".to_vec()]);
         drop(a);
-        assert!(!left.exists());
-        drop(b);
+        assert!(!path.exists());
         std::fs::remove_dir(&dir).unwrap();
     }
 }

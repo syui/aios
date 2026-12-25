@@ -29,6 +29,8 @@ macro_rules! print { ($($a:tt)*) => { { crate::put(crate::bytes::enc(&format!($(
 macro_rules! println { () => { print!("\n") }; ($($a:tt)*) => { print!("{}\n", format_args!($($a)*)) } }
 
 mod bytes;
+#[path = "../../lib/base64.rs"]
+mod base64;
 mod edit;
 mod expand;
 mod glob;
