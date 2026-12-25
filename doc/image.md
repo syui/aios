@@ -194,7 +194,8 @@ ap image pull NAME... / ap image ls / ap image rm NAME...                       
   Linux 7.4 と 54 行まるごと同じ。動かしているあいだも、外のプロセスの大きなロックなしの open と作る・消すはそのまま
   (test/cwdrace.c、test/createrace.c の otherns)
 - はかったもの (2026-11-12、aios の VM): aios-node を pull して (54 MB) 動かすまで 10〜25 秒、2 回めからは `node -e 0` まで
-  0.6〜0.8 秒、Alpine の `true` は 0.01 秒
+  0.6〜0.8 秒、Alpine の `true` は 0.01 秒。x86_64 の実機 (2026-12-25、2 コア): Alpine の `true` は起きて終わるまで
+  14 ミリ秒 (`--net host` でも 13)、`sleep` を `-p` つきで 50 いっしょに動かして、1 つ 300 KiB
 - のこり: overlay がないので根は読むだけ (書くのは /tmp、家、-b、--tmpfs)
 
 ### ネットワーク
