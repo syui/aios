@@ -57,5 +57,48 @@
     "ExposedPorts": {"5432/tcp": {}},
     "Volumes": {"/var/lib/postgresql": {}},
     "StopSignal": "SIGINT"
+  },
+  "x86_64": {
+    "packages": ["postgresql", "base", "coreutils"],
+    "files": [
+      "/usr/lib/postgresql",
+      "/usr/share/postgresql",
+      "/usr/lib/locale/C.utf8",
+      "/usr/bin/postgres",
+      "/usr/bin/initdb",
+      "/usr/bin/pg_ctl",
+      "/usr/bin/psql",
+      "/usr/bin/pg_isready",
+      "/usr/bin/pg_dump",
+      "/usr/bin/pg_dumpall",
+      "/usr/bin/pg_restore",
+      "/usr/bin/pg_basebackup",
+      "/usr/bin/pg_upgrade",
+      "/usr/bin/pg_controldata",
+      "/usr/bin/pg_resetwal",
+      "/usr/bin/pg_checksums",
+      "/usr/bin/pg_rewind",
+      "/usr/bin/createdb",
+      "/usr/bin/dropdb",
+      "/usr/bin/createuser",
+      "/usr/bin/dropuser",
+      "/usr/bin/vacuumdb",
+      "/usr/bin/reindexdb",
+      "/bin/sh",
+      "/usr/bin/aish",
+      "/usr/bin/coreutils",
+      "/usr/bin/mkdir",
+      "/usr/bin/chmod",
+      "/usr/bin/rm"
+    ],
+    "exclude": ["/usr/lib/postgresql/llvmjit.so", "/usr/lib/postgresql/bitcode", "/usr/lib/postgresql/*plperl.so", "/usr/lib/postgresql/*plpython3.so", "/usr/lib/postgresql/pltcl.so"],
+    "config": {
+      "Env": [
+        "PATH=/usr/bin",
+        "PGDATA=/var/lib/postgresql/18/docker",
+        "PGHOST=/tmp",
+        "LANG=C.UTF-8"
+      ]
+    }
   }
 }

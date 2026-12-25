@@ -7,5 +7,13 @@
     "User": "65532:65532",
     "WorkingDir": "/home/nonroot",
     "Env": ["PATH=/opt/c/bin:/usr/local/bin:/usr/bin", "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"]
+  },
+  "x86_64": {
+    "packages": ["nodejs", "ca-certificates"],
+    "files": ["/usr/bin/node", "/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"],
+    "config": {
+      "Entrypoint": ["/usr/bin/node"],
+      "Env": ["PATH=/usr/local/bin:/usr/bin", "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"]
+    }
   }
 }

@@ -85,6 +85,21 @@ Linux に同じことをする。
 ms でしか測らないので、slow start は落ちるまで)、PRR (fast recovery では窓を一度に下げる)、SACK を見て穴をまとめて送りなおすこと
 (SACK のない Reno のように、穴は 1 往復に 1 つ)、送らないあいだに窓をちぢめること (tcp_cwnd_application_limited)。
 
+## 分けた NET の口 (gate.rs)
+
+分けた NET (CLONE_NEWNET) には lo だけがあり、外へはとどかない。aibox --image は、外のソケットを使って、頼んだ口だけをあける
+(setsockopt の SOL_AIOS 0xa105。Linux にはない)。使えるのは、外の NET のソケットを持っていて、いまの NET を変えてよい人だけ。
+
+- GATE_PORT (1): bind しただけの TCP のソケットを、中のポートにわたす。外から来た SYN も、この機械の中からの connect も、中で
+  そのポートを listen しているものが直に受ける (inet.rs の gate_at)。外のポートの予約と権限は、ふつうの bind のまま。
+  そのソケットを閉じれば、口も閉じる
+- GATE_OUT (2): 出てよいところ (16 バイトずつ、64 まで。1 つの NET に 1 度だけ): インターネット、番地/長さ:ポート、
+  中の 127.0.0.1 のポートを外の番地とポートへ (Link)、
+  1024 より下のポートもだれでも bind できる (docker の中と同じ)。中のソケットは外のポートを別に持つ (out_port) ので、ほかのものとぶつからない。
+  決まりは TCP の connect と UDP の送るときと受けるときに見る
+
+たしかめ: `test/netgate.c` 、aibox からは `test/image-guard.sh`。使いかたは doc/image.md の「ネットワーク」。
+
 ## ファイアウォール (nftables)
 
 aios のネットワークの形: 外 (eth0 の向こう) はイーサネットの口 (virtio-net か r8169、USB の ax88772: doc/hw.md) のフレームを smoltcp にわたし、中どうし (127.0.0.0/8、::1、eth0 の

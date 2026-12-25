@@ -1,6 +1,7 @@
 # aios の中で動かす、image の守りのたしかめ (aibox --image: docker/compose.yml と同じ守り。doc/image.md)。外の registry は使わない:
 # aish と coreutils だけの image を、手で作って動かす。aiosd (上限を作る) が動いていること。
-#   sh image-guard.sh          AIBOX で、ためす aibox を (既定は aibox)
+#   sh image-guard.sh          AIBOX で、ためす aibox を (既定は aibox)。ネットワークのたしかめは、test/netgate.c のプログラムを
+#                              NETGATE か、test/ を見せている VM の http から
 # 1 行に ok NAME か FAIL NAME。おしまいに image-guard: N, N failed (0 でなければ失敗のステータス)
 A=${AIBOX:-aibox}
 D=$(mktemp -d /tmp/ig.XXXXXX)
@@ -21,6 +22,9 @@ t() {
 mkdir -p r/bin r/data r/etc l/blobs/sha256
 cp /usr/bin/aish /usr/bin/coreutils r/bin/
 ln -s aish r/bin/sh
+NG=${NETGATE:-}
+[ -n "$NG" ] || { fetch http://10.0.2.2:8000/bin/netgate -o netgate > /dev/null 2>&1 && NG=$D/netgate; }
+[ -n "$NG" ] && cp "$NG" r/bin/netgate && chmod 755 r/bin/netgate
 for c in cat cut dd df echo head id ls sleep stat tail touch wc chroot hostname printf true cp chmod tr; do ln -s coreutils r/bin/$c; done
 echo 'app:x:1000:1000::/home/app:/bin/sh' > r/etc/passwd
 mkdir -p r/home/app
@@ -83,6 +87,27 @@ p order run --ulimit nofile=9:3 $I true &
   # 中のものも残らない
   for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < $f 2>/dev/null; echo; done | grep -c '^sleep 98' > orphan.out
 ) &
+if [ -n "$NG" ]; then
+  # -p の口、ほかの image への --link、頼んでいないところ (外のサービス、この機械の番地、LAN)
+  r/bin/netgate serve 7101 outside &
+  srv=$!
+  $A -p 7100:80 $I netgate serve 80 published > pub.out 2>&1 &
+  box=$!
+  $A -p 127.0.0.1:7102:80 $I netgate serve 80 second > pub2.out 2>&1 &
+  box2=$!
+  sleep 2
+  p published r/bin/netgate say 127.0.0.1 7100
+  p inner r/bin/netgate say 127.0.0.1 80
+  p taken run -p 7100:81 $I true
+  p nolink run $I sh -c 'netgate say 127.0.0.1 7101; netgate say 127.0.0.1 7102; netgate say 10.1.2.3 80; netgate say 169.254.169.254 80'
+  p link run --link 7101:7101 --link 7102:5432 $I sh -c 'netgate say 127.0.0.1 7101; netgate say 127.0.0.1 5432'
+  p host run --net host $I netgate say 127.0.0.1 7101
+  p none run --net none $I netgate say 1.1.1.1 80
+  p noport run -p 80 $I true
+  kill $box $box2 $srv
+  wait $box $box2 $srv 2>/dev/null
+  p closed r/bin/netgate say 127.0.0.1 7100
+fi
 wait
 
 o() { cat "$1.out"; }
@@ -110,6 +135,19 @@ t bad-size "$(tail -1 bad.out)" "rc 2"
 t bad-ulimit "$(tail -1 order.out)" "rc 2"
 t term "$(o term)" "rc 143"
 t orphan "$(o orphan)" 0
+if [ -n "$NG" ]; then
+  t publish "$(o published)" "$(printf 'published\nrc 0')"
+  t publish-only "$(o inner)" "$(printf 'Connection refused\nrc 1')"
+  t publish-taken "$(tail -1 taken.out)" "rc 125"
+  t net-closed "$(head -4 nolink.out)" "$(printf 'Connection refused\nConnection refused\nNetwork unreachable\nNetwork unreachable')"
+  t link "$(o link)" "$(printf 'outside\nsecond\nrc 0')"
+  t net-host "$(o host)" "$(printf 'outside\nrc 0')"
+  t net-none "$(o none)" "$(printf 'Network unreachable\nrc 1')"
+  t bad-publish "$(tail -1 noport.out)" "rc 2"
+  t publish-ends "$(o closed)" "$(printf 'Connection refused\nrc 1')"
+else
+  echo "skip the network (no netgate)"
+fi
 # 上限の入れものが残っていない
 for i in 1 2 3 4 5 6 7 8 9 10; do
   left=$(ls -d /sys/fs/cgroup/box-* 2>/dev/null | wc -l | tr -d ' ')
