@@ -230,6 +230,30 @@ function! AishVimSay(text, what, ms)
   if a:text ==# '' | return | endif
   let g:aish_vim_say = popup_create(' ' . a:text . ' ', extend({'line': 1, 'col': &columns, 'pos': 'topright', 'wrap': 0, 'highlight': AishVimColor(a:what)}, a:ms > 0 ? {'time': a:ms} : {}))
 endfunction
+" 実演 (demo.rs) のために: file ('' なら、いまのもの) の中身と、さいごに動かしたものの出力
+function! AishVimText(file)
+  let b = a:file ==# '' ? bufnr() : bufadd(a:file)
+  call bufload(b)
+  return json_encode({'file': bufname(b) ==# '' ? '' : fnamemodify(bufname(b), ':p'), 'text': join(getbufline(b, 1, '$'), "\n") . "\n",
+        \ 'ran': join(get(get(g:, 'aish_vim_run', {}), 'out', [])[-99 :], "\n")})
+endfunction
+" file を開いて、from 行目 (0 なら動かない) から to 行目までが見えるように (はみ出していれば、まんなかに)。from 行目の col は、端末のどこか
+function! AishVimSpot(file, from, col, to)
+  if a:file !=# '' | call AishVimOpen(a:file, 0) | endif
+  let at = {'row': 0, 'col': 0}
+  if a:from > 0
+    call cursor(a:from, a:col)
+    silent! normal! zv
+    if a:from < line('w0') || a:to > line('w$')
+      call winrestview({'topline': max([1, a:from - max([0, (winheight(0) - (a:to - a:from + 1)) / 2])])})
+    endif
+    redraw
+    let at = screenpos(0, a:from, a:col)
+  else
+    redraw
+  endif
+  return json_encode({'row': at.row, 'col': at.col, 'lines': &lines, 'columns': &columns, 'last': line('w$'), 'pid': getpid()})
+endfunction
 " 人が選んだところ: 選んでいるあいだは、いつも。やめたあとなら、そこを変えていなければ、1 度だけ
 function! AishVimSelected()
   " 選びはじめたときの番号と (d などは、消してからここに来る)
@@ -274,7 +298,7 @@ function! AishVimRunWindow()
   let b = bufadd('aish://run')
   if empty(win_findbuf(b)) || bufwinid(b) < 0
     execute 'silent botright' max([5, &lines / 3]) . 'split'
-    execute 'buffer' b
+    execute 'silent buffer' b
     setlocal buftype=nofile bufhidden=hide noswapfile nobuflisted nonumber norelativenumber nocursorline nolist signcolumn=no winfixheight
     let &l:statusline = '%{AishVimState()}'
     call win_gotoid(me)

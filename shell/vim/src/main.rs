@@ -1,5 +1,6 @@
 // aish-vim: 画面で動いている vim を、キーを 1 つずつ打たずに使う (端末なしの tools だけ。aish --mcp で AI が使う)
-//   vim  開く、ぴったり置きかえる、ex コマンド、動かして結果とエラーを見る、キー。保存すれば、うしろで確かめたまちがいも
+//   vim   開く、ぴったり置きかえる、ex コマンド、動かして結果とエラーを見る、キー。保存すれば、うしろで確かめたまちがいも
+//   demo  見ている人に、直していくところを、声とわくで話しながら見せる (demo.rs)
 // 人が見ている vim の中で直すので、u で戻せる。aish-edit はファイルを、これは vim が持っている中身を変える。
 // 話すのは vim の --remote-expr と --remote-send (+socketserver。X はいらない) で、中でする仕事は aish.vim の関数
 // (はじめての vim に送るので、vim には何も入れなくてよい)。名前のない vim にも届くようにするのは、パッケージの
@@ -10,8 +11,10 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod demo;
 
 const EDIT: &[Arg] = &[
     arg("file", Str, "このファイルの (なければ、前のと同じファイル)"),
@@ -67,17 +70,23 @@ fn main() {
         name: "vim",
         hooks: &[],
         keys: &[],
-        tools: &[Tool {
-            name: "vim",
-            desc: "画面で動いている vim を使う (なければ、file を言うと窓を開いて起こす: opened はその窓の名前)。file を開く → old を new に (か edits) → ex → run → keys の順に、あるものだけ。何もなければ見るだけ。{file, line, col, lines, modified?, mode? (ノーマルでなければ), changed?, text (番号つきの行。前の答えと同じなら same: true だけ), selected? (人が選んだところ: lines と text)}。run は保存して動かし、結果とエラーの場所まで 1 回で。保存すると (ex: w か wa。人の :w でも)、うしろで確かめて check: ok か 2 errors、errors に場所とわけ (Rust は cargo check、C は cc -fsyntax-only で -I などは compile_flags.txt に、ほかに go sh py。ex: let g:aish_vim_check = 'make check' なら、それで。0 ならしない)。長い文は keys で打たずに old と new で",
-            args: VIM,
-            ro: false,
-        }],
+        tools: &[
+            Tool {
+                name: "vim",
+                desc: "画面で動いている vim を使う (なければ、file を言うと窓を開いて起こす: opened はその窓の名前)。file を開く → old を new に (か edits) → ex → run → keys の順に、あるものだけ。何もなければ見るだけ。{file, line, col, lines, modified?, mode? (ノーマルでなければ), changed?, text (番号つきの行。前の答えと同じなら same: true だけ), selected? (人が選んだところ: lines と text)}。run は保存して動かし、結果とエラーの場所まで 1 回で。保存すると (ex: w か wa。人の :w でも)、うしろで確かめて check: ok か 2 errors、errors に場所とわけ (Rust は cargo check、C は cc -fsyntax-only で -I などは compile_flags.txt に、ほかに go sh py。ex: let g:aish_vim_check = 'make check' なら、それで。0 ならしない)。長い文は keys で打たずに old と new で",
+                args: VIM,
+                ro: false,
+            },
+            demo::TOOL,
+        ],
     };
-    let mut me = Me::default();
-    aish_plugin::run(spec, move |ev, v| match ev {
-        "tool" if s(v, "name") == "vim" => vim(v, &mut me).unwrap_or_else(error),
-        "tool" => error(format!("{}: no such tool", s(v, "name"))),
+    let (me, mut demo) = (Arc::new(Mutex::new(Me::default())), None);
+    aish_plugin::run(spec, move |ev, v| match (ev, demo.as_ref().filter(|d: &&demo::Demo| d.busy())) {
+        // 見せているとちゅうの vim は、さわらせない
+        ("tool", Some(d)) if s(v, "name") == "vim" => error(d.what()),
+        ("tool", _) if s(v, "name") == "vim" => vim(v, &mut me.lock().unwrap()).unwrap_or_else(error),
+        ("tool", _) if s(v, "name") == "demo" => demo::Demo::tool(&mut demo, v, &me).unwrap_or_else(error),
+        ("tool", _) => error(format!("{}: no such tool", s(v, "name"))),
         _ => json!({}),
     });
 }
@@ -117,16 +126,22 @@ fn edits(a: &Value, pwd: &str) -> Result<Vec<Value>, String> {
     Ok(all)
 }
 
-fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
-    let a = &v["args"];
+/// 頼みの (vim のいる部屋, 相対のパスのもと)
+fn whereabouts(v: &Value) -> Result<(String, &str), String> {
     // aibox の中からは、選んであるもの (aibox.use) は見えないので、いつも同じ部屋の中の vim
-    let room = aiterm::room(s(a, "room"), s(v, "room"))?;
-    if room != me.room {
-        *me = Me { room: room.clone(), ..Me::default() };
-    }
+    let room = aiterm::room(s(&v["args"], "room"), s(v, "room"))?;
     // ツールのいまの場所が、ほかの部屋のものなら、パスは vim のいまのディレクトリから
     let here = Some(s(v, "room")).filter(|r| *r != "outside").unwrap_or("");
     let pwd = if here == room { s(v, "pwd") } else { "" };
+    Ok((room, pwd))
+}
+
+fn vim(v: &Value, me: &mut Me) -> Result<Value, String> {
+    let a = &v["args"];
+    let (room, pwd) = whereabouts(v)?;
+    if room != me.room {
+        *me = Me { room: room.clone(), ..Me::default() };
+    }
     room.clone_into(&mut ROOM.lock().unwrap());
     let mut q = json!({});
     if !s(a, "file").is_empty() {

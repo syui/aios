@@ -7,10 +7,8 @@
 // 場所はみな「さいごに見せた絵」の画素で受けとり、窓の場所もそれで答える (画面がいくつあっても、縮めて見せても、AI の見た
 // とおりの数でよいように)。はじめは、作業中のモニターをまるごと撮ったとしたら、の絵
 use aish_plugin::Ty::*;
-use aish_plugin::{Arg, Spec, Tool, Value, aiterm, arg, error, json, s};
-use std::io::{ErrorKind, Read, Write};
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use aish_plugin::aiwm::{ask, ints, places};
+use aish_plugin::{Arg, Spec, Tool, Value, aiterm, aiwm, arg, error, json, s};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -33,9 +31,8 @@ const POLITE: Duration = Duration::from_secs(6);
 const SETTLE: f64 = 0.35;
 const OPENS: f64 = 6.0;
 const WAIT_MAX: f64 = 30.0;
-/// find の字が出るのを待つ時間と、かこむときの左右のすきま (丸い角が、はじの字にかからないように。升目の幅よりせまく)
+/// find の字が出るのを待つ時間
 const APPEARS: Duration = Duration::from_millis(1500);
-const ROOM: i32 = 6;
 
 const DESK: &[Arg] = &[
     arg("say", Str, "画面の下に、アイのことばとして出す (見ている人に、いま何をするのか。短く。空の字で消す)"),
@@ -112,37 +109,6 @@ impl View {
         let (a, b) = (self.back(r[0], r[1]), self.back(r[0] + r[2], r[1] + r[3]));
         [a[0], a[1], b[0] - a[0], b[1] - a[1]]
     }
-}
-
-/// aiwm の口に頼む (何行でも)。答えは JSON
-fn ask(lines: &str) -> Res<Value> {
-    let path = aiterm::dir().join("aiwm");
-    let talk = || {
-        let mut c = UnixStream::connect(&path)?;
-        c.set_read_timeout(Some(Duration::from_secs(5)))?;
-        c.write_all(lines.as_bytes())?;
-        c.shutdown(Shutdown::Write)?;
-        let mut t = String::new();
-        c.read_to_string(&mut t)?;
-        Ok::<_, std::io::Error>(t)
-    };
-    let t = talk().map_err(|e| match e.kind() {
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused => format!("no aiwm desktop here ({}: a sandbox, a machine without a screen, or an older aiwm)", path.display()),
-        _ => format!("aiwm: {}", e),
-    })?;
-    if t.starts_with("refused") {
-        return Err("aiwm does not let a program in a sandbox (aibox) use the desktop".into());
-    }
-    let v = aish_plugin::parse(&t).ok_or("aiwm: no answer")?;
-    match v["error"].as_str() {
-        Some(e) => Err(e.into()),
-        None => Ok(v),
-    }
-}
-
-fn ints<const N: usize>(v: &Value) -> Option<[i32; N]> {
-    let v: Vec<i32> = v.as_array()?.iter().map(|n| n.as_f64().map(|n| n.round() as i32)).collect::<Option<_>>()?;
-    v.try_into().ok()
 }
 
 /// 引数の、数の並び (なければ None)
@@ -329,8 +295,7 @@ impl Desk {
             std::thread::sleep(PRESS);
         }
         if let Some(t) = find.filter(|_| click != Some(None) || mark.is_some()) {
-            let [x, y, w, h] = written(t, win.as_deref())?;
-            ask(&format!("mark {} {} {} {}\n", x - ROOM, y, w + 2 * ROOM, h))?;
+            aiwm::mark(written(t, win.as_deref())?)?;
         } else if let Some(at) = mark {
             // 窓は、動かしたあとの場所で
             let now = ask("see\n")?;
@@ -442,33 +407,17 @@ impl Desk {
 fn written(text: &str, win: Option<&str>) -> Res<[i32; 4]> {
     let t0 = Instant::now();
     loop {
-        let see = ask("see\n")?;
-        let mut hit = vec![];
-        let mut terms = 0;
-        for name in std::fs::read_dir(aiterm::dir()).into_iter().flatten().flatten().filter_map(|e| Some(e.file_name().to_str()?.strip_prefix("aiterm.")?.to_string())) {
-            let Ok(said) = aiterm::ask(&name, "find", text.as_bytes()) else { continue };
-            let mut said = said.lines();
-            let Some(pid) = said.next().and_then(|p| p.parse::<i64>().ok()) else { continue };
-            let of = |w: &&Value| w["pid"].as_i64() == Some(pid) && win.is_none_or(|id| s(w, "id") == id);
-            let Some(r) = see["windows"].as_array().into_iter().flatten().find(of).and_then(|w| ints::<4>(&w["rect"])) else { continue };
-            terms += 1;
-            hit.extend(said.filter_map(|l| in_window(r, l)));
-        }
-        match hit[..] {
-            [at] => return Ok(at),
+        let (mut hit, mut terms) = places(text)?;
+        hit.retain(|p| win.is_none_or(|id| p.win == id));
+        terms.retain(|w| win.is_none_or(|id| w == id));
+        match &hit[..] {
+            [p] => return Ok(p.at),
             [] if t0.elapsed() < APPEARS => std::thread::sleep(Duration::from_millis(100)),
-            [] if terms == 0 => return Err("find: no aiterm on the screen that can be asked (another app, a window on another workspace, or an aiterm opened before it was updated: open a new one)".into()),
+            [] if terms.is_empty() => return Err("find: no aiterm on the screen that can be asked (another app, a window on another workspace, or an aiterm opened before it was updated: open a new one)".into()),
             [] => return Err(format!("find: {:?} is not on the screen (not shown now, or spelled another way)", text)),
             _ => return Err(format!("find: {:?} is in {} places: say more of the line, the next line too, or win", text, hit.len())),
         }
     }
-}
-
-/// 窓 r の中の "x y 幅 高さ" を、画面の画素に
-fn in_window(r: [i32; 4], line: &str) -> Option<[i32; 4]> {
-    let n: Vec<i32> = line.split(' ').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-    let [x, y, w, h] = n.try_into().ok()?;
-    Some([r[0] + x, r[1] + y, w, h])
 }
 
 /// 名前のモニター (空なら作業中のもの) の、名前と場所
@@ -590,12 +539,6 @@ mod tests {
         // いくつもあれば、作業中のもの。それもなければ、聞きなおす
         assert_eq!(id("aiterm"), Ok("2.5".into()));
         assert!(id("aios").unwrap_err().contains("more than one") && id("gimp").unwrap_err().contains("no window") && id("aivol").is_err());
-    }
-
-    #[test]
-    fn places_in_a_window() {
-        assert_eq!(in_window([9, 67, 500, 300], "84 4 160 19"), Some([93, 71, 160, 19]));
-        assert!(["", "1 2 3", "1 2 3 x", "1 2 3 4 5"].iter().all(|l| in_window([0; 4], l).is_none()));
     }
 
     #[test]
