@@ -182,13 +182,15 @@ static void times(void) {
   long far[] = { 0x7fffffffffffffff, 18446744074, 36893488148 };
   for (int k = 0; k < 4; k++)
     for (int i = 0; i < 3; i++) {
-      struct itimerval it = { .it_value = { 0, 30000 } };
+      // くりかえし: いそがしくて、待ちはじめる前に 1 度めが来ても、終わる
+      struct itimerval it = { .it_interval = { 0, 30000 }, .it_value = { 0, 30000 } }, off = { 0 };
       struct timespec t = { far[i], 0 };
-      setitimer(ITIMER_REAL, &it, 0);
       double a = now();
+      setitimer(ITIMER_REAL, &it, 0);
       errno = 0;
       long r = wait_with(k, &t);
       a = now() - a;
+      setitimer(ITIMER_REAL, &off, 0);
       CHECK(r == -1 && errno == EINTR && a > 0.02, "call %d for %ld seconds: %ld after %.3f s", k, far[i], r, a);
     }
 }

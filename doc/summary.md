@@ -221,7 +221,7 @@ aios のいちばんの特徴はここだと思うよ（`doc/linux.md`）。
 - **ldiff**: C のテストを両方で動かして、出力を行ごとにくらべる。124 個（doc）
 - **sysdiff**: 「ロボット」。同じ種（seed）から同じ順番のシステムコールを両方で動かして、1 行ずつくらべる。Linux の答えはリポジトリに入れてある
   - CI では 800 ケース、約 34,000 行。doc の結果は「ちがい 0」
-- **aios がえらんだちがい**: わざと Linux と変えたところが 35 個。たとえば
+- **aios がえらんだちがい**: わざと Linux と変えたところが 36 個。たとえば
   - `fsync-error-sticky`: fsync は、ほんとうに書けるまで失敗を返しつづける
   - `send-notconn`: つないでいない TCP に送ると ENOTCONN（Linux は EPIPE と SIGPIPE）
   - `splice-snapshot`: パイプには写しを渡す
