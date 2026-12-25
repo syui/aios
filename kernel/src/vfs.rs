@@ -1310,7 +1310,7 @@ fn mounts_changed(ns: &MountNs) {
 }
 
 pub fn mount_ro(path: &str, fsroot: InodeRef, source: &str, fstype: &str, ro: bool, attrs: u32) -> Result<(), i64> {
-    if !resolve("", path, true)?.meta().is_dir() {
+    if resolve("", path, true)?.meta().is_dir() != fsroot.meta().is_dir() {
         return Err(-ENOTDIR);
     }
     // 同じファイルシステム (分けあうもの: cgroup2) を、それがかぶさっているところ (いちばん上のマウントの根) にもう一度は

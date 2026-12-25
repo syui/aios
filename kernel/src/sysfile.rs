@@ -4123,9 +4123,6 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
         vfs::mount_bind(&full, s, &sfull, flags & MS_RDONLY != 0, ms_attrs(flags), flags & MS_REC != 0)?;
         return Ok(0);
     }
-    if !dir.meta().is_dir() {
-        return Err(-ENOTDIR);
-    }
     let (root, source, fstype) = {
         let fstype = user_str(typep)?;
         let root = match fstype.as_str() {
@@ -4149,6 +4146,10 @@ pub fn mount(srcp: usize, targetp: usize, typep: usize, flags: u64, datap: usize
         (root, source, fstype)
     };
     // MS_RDONLY の新しい tmpfs と FUSE は、マウントもファイルシステムも読むだけ (Linux の SB_RDONLY と MNT_READONLY)。
+    // 根がファイルのもの (FUSE の rootmode) はファイルに、ディレクトリのものはディレクトリに (Linux の graft_tree。作ったあと)
+    if root.meta().is_dir() != dir.meta().is_dir() {
+        return Err(-ENOTDIR);
+    }
     // proc などの分けあうファイルシステムは、マウントだけ
     if flags & MS_RDONLY != 0 && (fstype == "tmpfs" || matches!(fstype.split('.').next(), Some("fuse" | "fuseblk"))) {
         vfs::set_sb_ro(root.id().0, true);
