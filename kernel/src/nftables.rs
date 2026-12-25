@@ -229,11 +229,12 @@ struct A<'a> {
 }
 
 impl<'a> A<'a> {
+    /// 短ければ 0 (先に check で ERANGE にするので、ふつうは来ない)
     fn be32(&self) -> u32 {
-        u32::from_be_bytes(self.d[..4].try_into().unwrap())
+        self.d.first_chunk().map_or(0, |b| u32::from_be_bytes(*b))
     }
     fn be64(&self) -> u64 {
-        u64::from_be_bytes(self.d[..8].try_into().unwrap())
+        self.d.first_chunk().map_or(0, |b| u64::from_be_bytes(*b))
     }
     /// NLA_STRING: NUL まで (なくてもよい)
     fn s(&self) -> &'a [u8] {
@@ -1411,9 +1412,33 @@ fn value(tb: &Table, a: Option<A>) -> Result<Vec<u8>, i64> {
     }
 }
 
+/// 式ごとの属性の決まり (Linux の nft_*_policy の数のところ。短ければ ERANGE)
+fn expr_policy(name: &str) -> &'static [(u16, P)] {
+    use P::{U32, U64};
+    match name {
+        "immediate" => &[(1, U32)],
+        "cmp" | "range" | "rt" => &[(1, U32), (2, U32)],
+        "payload" => &[(1, U32), (2, U32), (3, U32), (4, U32), (5, U32), (6, U32), (7, U32), (8, U32)],
+        "meta" => &[(1, U32), (2, U32), (3, U32)],
+        "bitwise" => &[(1, U32), (2, U32), (3, U32), (6, U32), (8, U32)],
+        "byteorder" => &[(1, U32), (2, U32), (3, U32), (4, U32), (5, U32)],
+        "lookup" => &[(2, U32), (3, U32), (4, U32), (5, U32)],
+        "counter" => &[(1, U64), (2, U64)],
+        "log" => &[(3, U32), (5, U32), (6, U32)],
+        "limit" => &[(1, U64), (2, U64), (3, U32), (4, U32), (5, U32)],
+        "reject" => &[(1, U32)],
+        "quota" => &[(1, U64), (2, U32), (4, U64)],
+        "last" => &[(1, U32), (2, U64)],
+        "ct" => &[(1, U32), (2, U32), (4, U32)],
+        "exthdr" => &[(1, U32), (3, U32), (4, U32), (5, U32), (6, U32), (7, U32)],
+        _ => &[],
+    }
+}
+
 /// 式を 1 つ作る (式ごとの init と、Linux の dump と同じ形の中身)
 fn expr_new(tb: &mut Table, family: u8, name: &'static str, data: Option<A>) -> Result<Expr, i64> {
     let ea = data.map(|d| d.nested(16)).unwrap_or_else(|| vec![None; 17]);
+    check(&ea, expr_policy(name)).map_err(|_| ERANGE)?;
     let at = |i: u16| ea[i as usize];
     let need = |i: u16| at(i).ok_or(EINVAL);
     let u32of = |i: u16| need(i).map(|a| a.be32());
