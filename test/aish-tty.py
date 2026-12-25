@@ -137,6 +137,13 @@ check('time shows exit', expect('\x1b[31mexit 1') and prompt())
 # 端末への印: C 出力のはじめ、D;番号 終わり、A プロンプト。続きの行を待つときは A;k=s
 key('sh -c "echo m; exit 4"\r')
 check('marks around a command', expect('\x1b]133;C\x07m\r\n\x1b]133;D;4\x07') and expect('\x1b]133;A\x07') and prompt())
+# 全画面でマウスを使うものが急に落ちたら、つけたままのモードを消してから、わけを言う (消さないと、画面は固まって見え、マウスの字が流れつづけた)
+key('sh -c \'printf "\\033[?1049h\\033[?1003h\\033[?1006h"; kill -9 $$\'\r')
+check('a killed program leaves no mouse mode', expect('\x1b[?1003l') and expect('\x1b[?1049l') and expect('Killed') and prompt()
+      and -1 < buf.rfind(b'\x1b[?1003h') < buf.find(b'\x1b[?1003l') and buf.find(b'\x1b[?1049l') < buf.find(b'Killed'))
+# ふつうに終わったものと、パイプの先が先に終わっただけのもの (PIPE) では、何も消さない
+key('true; yes | head -1\r')
+check('  nothing to reset after others', expect('\r\ny\r\n') and prompt() and b'\x1b[?1003l' not in buf)
 key('echo "a\r')
 check('a mark for the second prompt', expect('\x1b]133;A;k=s\x07'))
 key('\x03')
