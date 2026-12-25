@@ -58,6 +58,9 @@ sudo ap -Syu
 sudo reboot
 ```
 
+カーネル (aikernel) も上がったら、再起動で 1 回だけ試し、起きなければひとりで前のカーネルに戻る (`aios health` が知らせる。doc/tools.md の
+「パッケージで上げたとき」)。
+
 空きが足りなければ、`sudo ap -R airse airse-data airse-data-s1 airse-data-s2` で外してから `sudo ap -Syu airse` (ログインと設定は `~/.config`
 にあるので、消えない)。
 

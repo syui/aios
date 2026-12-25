@@ -176,6 +176,7 @@ Linux と同じ場所と形。書けるのは root。値の表は kernel/src/sys
 | 名前 | |
 |---|---|
 | `kernel.hostname` | uname の nodename (sethostname と同じ) |
+| `kernel.panic` `kernel.softlockup_panic` | 落ちたとき起こしなおすまでの秒数 (0 (既定) なら止まったまま、負ならすぐ) と、大きなロックをはなさない CPU があれば落ちたことにするか。はじめの値はコマンドラインの同じ名前 (doc/debug.md) |
 | `kernel.ostype` `kernel.osrelease` | 読むだけ。uname の sysname と release (`kernel.uname` で変わる) |
 | `kernel.uname` | uname の形 (aios が足したもの)。`aios` (既定。`uname -a` は `aios HOST <aios の版> #1 aikernel aarch64 aios`: はじめとおしりは OS、`#1` のあとはカーネルの名前。おしりは pkg/rust/coreutils の uname-aios.patch) か `linux` (sysname Linux、release `7.4.0-aios-<aios の版>`、/proc/version も Linux の形)。UTS の namespace ごと (子は親のものを受けつぐ。自分で分けた UTS の中の人も書ける)。glibc を静的につないだ Linux のプログラム (公式の protoc など) は release が 3.7.0 より古いと「FATAL: kernel too old」で止まるので、それを動かすところを linux に。aibox --image の中は既定で linux。test/uname.c |
 | `kernel.sched_timeslice_ms` | ほかに順番をゆずるまで走る長さ (既定 10 = 1 tick。10 ms の倍数に切り上げ、1 秒まで)。長くすると切りかえが減り、短いほど返事が速い |
@@ -435,36 +436,57 @@ aios install pkg FILE...       # 作ったパッケージを入れる (aiosd が
 
 - `aios src` には git が要る (`sudo ap -S git`。aiosd が /etc/gitconfig の safe.directory に足す)
 - 前のカーネルは起動の一覧に「aios (previous kernel)」(`/boot/loader/entries/prev-aios.conf`) として出る (一覧が出るように、
-  loader.conf の `timeout 0` は 3 秒にする)。aikernel のパッケージを上げると /boot/Image はパッケージのものになる
-- PACKAGE は aikernel のパッケージ (`aikernel-*.pkg.tar.zst`)。中の boot/Image を試す。`ap -Syu` の前に、だめなら戻れる形で試すとき。
-  ほかの CPU のカーネルは受けとらない (user/src/lib/image.rs)
+  loader.conf の `timeout 0` は 3 秒にする)
+- PACKAGE は aikernel のパッケージ (`aikernel-*.pkg.tar.zst`)。中の boot/Image を試す (起動しなかった版を、もう一度試すときも:
+  `/var/cache/aipkg` に残っている)。ほかの CPU のカーネルは受けとらない (user/src/lib/image.rs)
+- **`ap -Syu` で aikernel が上がるときも、同じように試す** (下の「パッケージで上げたとき」)
 - x86_64 のカーネルは NVIDIA の部品とあわせて建てる。それに要る clang がまだ aios のパッケージにないので、開発のマシン (Linux か Mac) で
   `CARCH=x86_64 bin/mkpkg.sh pkg/rust/aikernel` で作り、そのパッケージを aios に運んで試す
 
 ### 新しいカーネルを試す (boot counting)
 
 新しいカーネルは、起動できるとわかるまで `/boot/Image` にしない。試すのは systemd-boot と同じ boot counting
-(Automatic Boot Assessment) なので、ローダーは aiboot でも systemd-boot でもよい:
+(Automatic Boot Assessment) なので、ローダーは aiboot でも systemd-boot でもよい (user/src/lib/trial.rs):
 
 1. `aios install kernel` で aiosd が新しいものを `/boot/Image.new` に置き、試す entry `/boot/loader/entries/aios-new+1.conf`
    を作る (`+1` が残りの回数。`sort-key aios` で一覧の先頭になり、loader.conf の `default aios*` に当たる。options は
-   aios.conf に `aios.new=1` を足したもの)
+   aios.conf のものに `aios.new=1` と、下の「ひとりで戻る」のものを足したもの)
 2. ローダーは数える名前の entry を起動する前に、名前を `aios-new+0-1.conf` に変える (残り 0、済んだ 1)。残りが 0 の
    entry は一覧のうしろに並ぶので、次の起動では default が `aios.conf` (いまの /boot/Image) に当たる
-3. aiosd が動くと (systemd-bless-boot の役): `aios.new=1` で起きていれば、/boot/Image を /boot/Image.prev に、
-   /boot/Image.new を /boot/Image にして、試す entry を消す。ほかのもので起きていれば、試すのをやめて (entry と
-   /boot/Image.new を消す) わけを残す: `unfinished` (ローダーが試したのに aiosd まで来なかった)、`load` (UEFI の LoadImage
-   が読めなかった。aiboot はその場で次の entry へ行き `aios.fallback_why=load` を渡す。systemd-boot では `unfinished`)、
-   `chosen` (一覧でほかのものを選んだ)。`/var/log/aiosd.log` に `{"op":"boot",...}` で残り、`aios get boot.last` の
-   `result` と `why` で読める
+3. aiosd が動くと (systemd-bless-boot の役。起動ごとに 1 度だけ): `aios.new=1` で起きていれば、/boot/Image を
+   /boot/Image.prev に、/boot/Image.new を /boot/Image にして、試す entry を消す。ほかのもので起きていれば、試すのをやめて
+   (entry と /boot/Image.new を消す) わけを残す: `unfinished` (ローダーが試したのに aiosd まで来なかった)、`load` (UEFI の
+   LoadImage が読めなかった。aiboot はその場で次の entry へ行き `aios.fallback_why=load` を渡す。systemd-boot では
+   `unfinished`)。一覧でほかのものを選んだときは `chosen` で、まだ試していないので、そのまま次の起動で試す。
+   `/var/log/aiosd.log` に `{"op":"boot",...}` で残り、`aios get boot.last` の `result` と `why` で読める
 
-新しいカーネルが止まったら、電源を入れなおす (リセット) だけで前のものに戻る。/boot/Image は試すあいだも変わらない。
+**ひとりで戻る**: そばにだれもいなくても (リモートの AI が上げたとき) 戻れるように、試す entry には `panic=10` (落ちたら 10 秒で
+起こしなおす)、`softlockup_panic=1`、`softdog.soft_active_on_boot=1 softdog.soft_margin=300 softdog.soft_panic=1` (起動のときから
+番犬が数え、aiosd が 5 分のうちに来なければ落ちたことにする。doc/debug.md) を足す。aiosd は、起動できたら番犬を止め、`panic` と
+`softlockup_panic` を aios.conf のとおりに戻す。それでも起きなおさない止まりかた (割り込みを止めたまま、カーネルの入口) なら、電源を
+入れなおす (リセット) だけで前のものに戻る。/boot/Image は試すあいだも変わらない。
+
+試せるのは、UEFI で起き、/boot が ESP で、ローダーが数えの付いた entry を知っていて (aiboot か systemd-boot)、loader.conf の default が
+試す entry に当たり、aiosd が動いている機械 (trial.rs の `can`)。ちがえば `aios install kernel` は、わけを言って断る。
+
+### パッケージで上げたとき (ap -Syu)
+
+`ap` は、aikernel を上げるとき、試せる機械なら新しいカーネルを /boot/Image でなく /boot/Image.new に置いて、上と同じに 1 回だけ
+試す。終わりに `the new kernel is on trial: reboot to use it` と出る。
+
+- `ap -Q` の版は、再起動の前でも、起動しなくて前のものに戻ったあとでも、新しい版のまま (パッケージのほかのファイルは入っている)。
+  `uname -r` とちがえば `aios health` の `boot` が言う: 戻ったあとなら warn (`the new kernel did not come up`) と、もう一度試すコマンド
+- つぎの版が出れば、また試す。同じ Image のパッケージを入れなおすと、試すのをやめる
+- x86_64 で `nvidia` もいっしょに上がっていたら、前のカーネルに戻ったあと、ライブラリとカーネルの中の RM の版が合わないので GPU は使えない
+  (ssh と字の画面は使える)。`/var/cache/aipkg` の前の nvidia を `sudo ap -U` で入れなおす
+- 試せない機械 (`qemu -kernel`、ラズパイ、ほかのローダー) では、これまでどおり /boot/Image をその場で置きかえ、わけを 1 行出す
 
 たしかめるのは `test/vm-boot.sh [--new] [--sdboot]` (開発のマシン): aios.img の VM (-snapshot) に、起動するもの、読めない
 もの、止まるもの (`AIOS_TEST_HANG=1` でビルドしたカーネル) を入れて再起動し、/boot/Image がもとのままか、わけ (why) を
-見る。`--new` はこのソースの aiboot、aiosd、aios を入れてから。`--sdboot` はローダーを本物の systemd-boot (Debian 13 の
-systemd-boot-efi 257) にする。x86_64 (UEFI の PC) では `test/mkusb.py --install [--new]`: 公開しているパッケージの USB のイメージで
-起こし、パッケージからの good、load、hang と `--revert`、受けとらないもの (ほかの CPU のカーネル、カーネルでないもの) を見る。
+見る。だれもリセットしないで戻ること (落ちるもの、aiosd まで来ないもの) と、パッケージで上げたときも。`--new` はこのソースの aiboot、
+aiosd、aios、ap を入れてから。`--sdboot` はローダーを本物の systemd-boot (Debian 13 の
+systemd-boot-efi 257) にする。x86_64 (UEFI の PC) では `test/mkusb.py --install [--new] [--kernel IMAGE]`: 公開しているパッケージの
+USB のイメージで起こし、同じことと `--revert`、受けとらないもの (ほかの CPU のカーネル、カーネルでないもの) を見る。
 
 ### パッケージを作る (aios build pkg)
 

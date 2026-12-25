@@ -2,6 +2,7 @@
 //
 //   /proc/sys/kernel/hostname                uname の nodename (sethostname と同じ)
 //   /proc/sys/kernel/ostype, osrelease       読むだけ
+//   /proc/sys/kernel/panic, softlockup_panic 落ちたとき起こしなおすまでの秒数と、止まった CPU で落ちるか (lastwords.rs)
 //   /proc/sys/kernel/sched_timeslice_ms      ほかに順番をゆずるまで走る長さ (tick の倍数に切り上げ)
 //   /proc/sys/kernel/sched_wakeup_preempt    1 なら、起こされたものが CPU を使い続けているものに割りこむ
 //   /proc/sys/kernel/random/entropy_avail    乱数のもとのビット (256 なら ready。rand.rs)。poolsize は 256
@@ -219,6 +220,17 @@ pub static TABLE: &[Entry] = &[
         set: Some(|s| Ok(crate::kmsg::set_dmesg_restrict(num(s, 0, 1)? == 1))),
     },
     Entry { path: "kernel/osrelease", get: crate::ns::release, set: None },
+    // 落ちたとき (lastwords.rs): 起こしなおすまでの秒数と、大きなロックをはなさない CPU があれば落ちたことにするか
+    Entry {
+        path: "kernel/panic",
+        get: || format!("{}", crate::lastwords::panic_timeout()),
+        set: Some(|s| Ok(crate::lastwords::set_panic_timeout(s.trim().parse().map_err(|_| crate::why::inval())?))),
+    },
+    Entry {
+        path: "kernel/softlockup_panic",
+        get: || format!("{}", crate::lastwords::softlockup_panic() as u8),
+        set: Some(|s| Ok(crate::lastwords::set_softlockup_panic(num(s, 0, 1)? == 1))),
+    },
     // いまの PID の namespace でさいごに渡した番号。書けば次の fork はその次 (CHECKPOINT_RESTORE: CRIU が pid をもどす。
     // その namespace で CAP_CHECKPOINT_RESTORE か CAP_SYS_ADMIN: Linux の pid_ns_ctl_handler)
     Entry {

@@ -66,6 +66,21 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 | `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
 | `softlockup_panic=1` | 大きなロックの番が 20 秒進まなければ、持っている CPU に NMI を送り、落ちたことにする (x86_64)。書かなければ `watchdog: BUG: soft lockup` と記録に出すだけ |
 
+`panic` と `softlockup_panic` は、動いているあいだも `sysctl kernel.panic=10` のように変えられる。
+
+カーネルは落ちていないのに、起動がすすまない・プログラムが固まったときのためには、ソフトの番犬 `/dev/watchdog` (kernel/src/watchdog.rs、
+Linux の softdog と同じ。10:130 で 0600)。開くと数えはじめ、決めた秒数 (60。`WDIOC_SETTIMEOUT` で変える) のあいだ書きこみがなければ起こし
+なおす。`V` を書いてから閉じると止まる。コマンドラインに書けば、起動のときから数える:
+
+| 書くもの | すること |
+|---|---|
+| `softdog.soft_active_on_boot=1` | 起動のときから数える (だれかが開いて `V` で閉じるまで) |
+| `softdog.soft_margin=N` | 秒数 |
+| `softdog.soft_panic=1` | 起こしなおすかわりに落ちたことにする (すべての CPU がいたところと netconsole が出る。そのあとは `panic=N`) |
+
+新しいカーネルを試すとき (doc/tools.md の「新しいカーネルを試す」) は、これらを entry に足している。見るのは cpu0 の tick なので、cpu0 が割り込み
+を止めたまま止まると鳴らない。答えは test/watchdog.c で Linux と同じ。
+
 受ける側は `nc -u -l 6666`。ファイアウォールが閉じている機械なら、AF_PACKET のソケットで読む。出てくる番地は、同じときに建てた
 カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 2 つ (`/proc/ai/ctl` に `panic` と `lockup`)。
 

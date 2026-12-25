@@ -52,6 +52,8 @@ mod http;
 mod meter;
 #[path = "../lib/tls.rs"]
 mod tls;
+#[path = "../lib/trial.rs"]
+mod trial;
 #[path = "../lib/oci.rs"]
 mod oci;
 #[path = "../lib/ocistore.rs"]
@@ -87,6 +89,49 @@ static LIBS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 fn is_unit(path: &str) -> bool {
     let p = path.trim_start_matches('/');
     (p.starts_with("usr/lib/systemd/system/") || p.starts_with("etc/systemd/system/")) && !p.ends_with('/')
+}
+
+/// 新しいカーネルを、試すところに置いた (終わりに、起こしなおすと試すことを言う)
+static KERNEL_ON_TRIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// カーネル (/boot/Image) を上げるとき: いまのものはそのままにして、新しいものは 1 回だけ試す (trial.rs: 起動しなければ、
+/// つぎは前のもので起きる。aios install kernel と同じ)。試せない機械 (QEMU がじかに起動する、ラズパイなど) では、これまで
+/// どおりに置きかえる (false)
+fn on_trial(rel: &str, dest: &str) -> bool {
+    if format!("{}{}", ROOT, rel) != trial::IMAGE || !fs::metadata(dest).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    match trial::can() {
+        Ok(()) => true,
+        Err(why) => {
+            println!("\nnote: the new kernel replaces {} at once, without a trial: {}", trial::IMAGE, why);
+            false
+        }
+    }
+}
+
+/// 展開しおわったカーネル (/boot/Image.new) を試す entry を作る。いまのものと同じなら、試すものはない
+fn start_trial() {
+    if fs::read(trial::NEW).is_ok_and(|n| fs::read(trial::IMAGE).is_ok_and(|i| i == n)) {
+        trial::cancel();
+        return KERNEL_ON_TRIAL.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    match trial::stage() {
+        Ok(_) => KERNEL_ON_TRIAL.store(true, std::sync::atomic::Ordering::Relaxed),
+        Err(e) => {
+            // 試す entry が作れない: 置きかえる (上げたのに古いまま、にはしない)
+            println!("warning: {}: replacing {} without a trial", e, trial::IMAGE);
+            if let Err(e) = trial::promote() {
+                println!("warning: {}", e);
+            }
+        }
+    }
+}
+
+fn tell_trial() {
+    if KERNEL_ON_TRIAL.load(std::sync::atomic::Ordering::Relaxed) {
+        println!(":: the new kernel is on trial: reboot to use it. It is started once ({}); if it does not come up, the next boot goes back to the one you have now (aios get boot.last)", trial::NEW);
+    }
 }
 
 /// ユニットを入れた・消したら、init に読みなおさせる (systemctl daemon-reload。pacman の systemd のフックと同じ。
@@ -600,6 +645,8 @@ fn install(path: &str, explicit: bool, later: &[String]) {
     // 新しい版が置いたリンク (古い版だけのファイルを消すとき、この先はたどらない)
     let mut new_links: Vec<String> = vec![];
     let mut new_backup = vec![];
+    // カーネルを、試すところに置いた
+    let mut trying = false;
     // 引きついだファイル (前の持ち主, ファイル)
     let mut taken: Vec<(String, String)> = vec![];
     // .INSTALL (post_install などの関数)
@@ -755,6 +802,15 @@ fn install(path: &str, explicit: bool, later: &[String]) {
         // ページ: ファイルのページは 1 枚) が変わる (カーネルは ETXTBSY にする)。先に外すと、その名前がないときがあり、
         // libc.so.6 なら、そのあいだ何も起動できず、そこで電源が切れると起きられない
         if e.header().entry_type().is_file() && !rel.split('/').any(|c| c == "..") && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
+            if on_trial(&rel, &dest) {
+                trial::make_room(e.size());
+                if let Err(err) = spread(&mut e, trial::NEW) {
+                    trial::cancel();
+                    fail(&created, format!("{}: {}: {}", r.name, trial::NEW, err));
+                }
+                trying = true;
+                continue;
+            }
             let tmp = format!("{}.aipkg-new", dest);
             if let Err(err) = spread(&mut e, &tmp).and_then(|_| fs::rename(&tmp, &dest)) {
                 let _ = fs::remove_file(&tmp);
@@ -812,6 +868,10 @@ fn install(path: &str, explicit: bool, later: &[String]) {
     let mut fd = Desc::new();
     fd.insert("FILES".into(), files);
     fs::write(format!("{}/files", dir), write_desc(&fd)).unwrap_or_else(|e| die(e));
+    // 新しい版の aios.conf を置いたあとで (options をそこから写す)
+    if trying {
+        start_trial();
+    }
     // はじめて入れたものは、あとから足せるもの (optdepends) を知らせる (pacman と同じ。firefox の ffmpeg (H.264 と
     // AAC: これがないと YouTube の音が出ない) や mesa (WebGL) は、言われないと気づかない)
     if old_ver.is_none() && !list(&info, "OPTDEPENDS").is_empty() {
@@ -1010,6 +1070,10 @@ fn remove_with(names: &[String], check_deps: bool) {
             LIBS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         remove_files(files.iter());
+        // カーネルを消すなら、試すのを待っているものも
+        if files.iter().any(|f| format!("{}{}", ROOT, f) == trial::IMAGE) {
+            trial::cancel();
+        }
         let _ = fs::remove_dir_all(local_dir(name, ver));
         if let Some(text) = saved {
             // /tmp には置かない (決まった名前なので、だれかが先に作っておける)
@@ -1711,6 +1775,7 @@ fn main() {
     }
     reload_units();
     ldconfig();
+    tell_trial();
 }
 
 /// glibc の共有ライブラリの索引 (/etc/ld.so.cache) を新しくする。glibc を入れてあるときだけ (pacman と同じ決まり)

@@ -7,10 +7,15 @@
 #         起動する (why=load。systemd-boot は起動しなおすので unfinished)
 #   hang  AIOS_TEST_HANG=1 のもの (aiosd の前で止まる) → --reset-after でリセットし、/boot/Image (good) で起動する
 #         (why=unfinished)
-#   chosen hang をもう一度入れ、起動の一覧 (timeout 5) で「aios」(good) を選ぶ (why=chosen。aiboot だけ)
-# どれのあとも /boot/Image は good のまま、試す entry (aios-new+*.conf) と /boot/Image.new は消える
-#   test/vm-boot.sh            ディスクの aiboot、aiosd、aios で
-#   test/vm-boot.sh --new      このソースの aiboot、aiosd、aios をディスクに入れてから (それらを変えたとき)
+#   chosen hang をもう一度入れ、起動の一覧 (timeout 5) で「aios」(good) を選ぶ (why=chosen。aiboot だけ)。まだ試して
+#         いないので、試す entry は残る
+#   panic good を入れ、試す entry に init=/nope を足す → 落ちて、だれもリセットしなくても、good で起動する (panic=10)
+#   dog   同じく init=/usr/bin/cat (aiosd まで来ない) → 番犬 (/dev/watchdog) が起こしなおす。よく起動したときは番犬が止まる
+#   pkg   aikernel のパッケージ (test/kernelpkg.sh) を ap -U で上げても、同じように試す: /boot/Image はそのままで、起動すれば
+#         それになり、起動しなければ前のものに戻って aios health が知らせる
+# どれのあとも /boot/Image は good のまま、試す entry (aios-new+*.conf) と /boot/Image.new は消える (chosen のほか)
+#   test/vm-boot.sh            ディスクの aiboot、aiosd、aios、ap で
+#   test/vm-boot.sh --new      このソースの aiboot、aiosd、aios、ap をディスクに入れてから (それらを変えたとき)
 #   test/vm-boot.sh --sdboot   ローダーを本物の systemd-boot (Debian の systemd-boot-efi、下の版) にして
 #                              (--new といっしょに使える)
 # 1 行に ok NAME か FAIL NAME。おしまいに boot: N failed (0 でなければ失敗のステータス)
@@ -67,12 +72,14 @@ dir=/home/ai/.vm-boot
 for f in Image-boot-good Image-boot-hang Image-load; do
   vm put "$out/$f" "$dir/$f" || exit 2
 done
+vm put test/kernelpkg.sh "$dir/kernelpkg.sh" || exit 2
 if [ -n "$new" ]; then
-  (cd boot && cargo build -q --release) && (cd user && cargo build -q --release --target aarch64-unknown-linux-musl --bin aios --bin aiosd) || exit 2
+  (cd boot && cargo build -q --release) && (cd user && cargo build -q --release --target aarch64-unknown-linux-musl --bin aios --bin aiosd --bin aipkg) || exit 2
   vm put boot/target/aarch64-unknown-uefi/release/aiboot.efi "$dir/aiboot.efi" &&
     vm put user/target/aarch64-unknown-linux-musl/release/aiosd "$dir/aiosd" &&
+    vm put user/target/aarch64-unknown-linux-musl/release/aipkg "$dir/aipkg" &&
     vm put user/target/aarch64-unknown-linux-musl/release/aios "$dir/aios" || exit 2
-  vm run "sudo install -m644 $dir/aiboot.efi /boot/EFI/BOOT/BOOTAA64.EFI && sudo install -m755 $dir/aiosd $dir/aios /usr/bin/ && sudo systemctl restart aiosd" >/dev/null || exit 2
+  vm run "sudo install -m644 $dir/aiboot.efi /boot/EFI/BOOT/BOOTAA64.EFI && sudo install -m755 $dir/aiosd $dir/aios $dir/aipkg /usr/bin/ && sudo systemctl restart aiosd" >/dev/null || exit 2
 fi
 if [ -n "$sdboot" ]; then
   efi=$out/systemd-bootaa64.efi
@@ -139,11 +146,72 @@ if [ -z "$sdboot" ]; then
   r=$(state)
   check chosen "$r" "boot-good | another entry was chosen"
   check chosen-why "$r" "| chosen |"
-  check chosen-clean "$r" "$clean"
+  check chosen-stays "$r" "new=aios-new+1.conf | Image Image.new Image.prev"
+  vm run "aios install kernel --revert" -t 50 >/dev/null
   vm run "if [ -f $dir/loader.conf.orig ]; then sudo install -m644 $dir/loader.conf.orig /boot/loader/loader.conf; else sudo rm -f /boot/loader/loader.conf; fi" >/dev/null
 fi
 r=$(vm run "cmp /boot/Image $dir/Image-boot-good && echo same")
 check image-good "$r" same
+
+# だれも電源を入れなおさなくても戻る: 試す entry の options に ADD を足し、番犬の 300 秒を MARGIN にして再起動する
+alone() {
+  vm run "sudo sed -i 's|^options aios.new=1|options $1 aios.new=1|; s|soft_margin=300|soft_margin=$2|' /boot/loader/entries/aios-new+1.conf" >/dev/null
+  vm reboot -t 180 --through-panic >/dev/null || { echo "no prompt after rebooting with $1"; return; }
+  state
+}
+vm run "aios install kernel $dir/Image-boot-good" -t 50 >/dev/null
+r=$(alone init=/nope 300)
+check panic "$r" "boot-good | the new kernel did not finish booting"
+check panic-clean "$r" "$clean"
+check panic-log "$(vm log 2000)" "Rebooting in 10 seconds"
+vm run "aios install kernel $dir/Image-boot-good" -t 50 >/dev/null
+r=$(alone init=/usr/bin/cat 15)
+check dog "$r" "boot-good | the new kernel did not finish booting"
+check dog-clean "$r" "$clean"
+check dog-log "$(vm log 2000)" "Software Watchdog Timer expired"
+
+# パッケージ
+pkg() { vm run "sh $dir/kernelpkg.sh $1 $2 $dir/$1.pkg.tar.zst && sudo ap -U $dir/$1.pkg.tar.zst 2>&1 | tail -3; ap -Q aikernel; ls /boot/loader/entries" -t 60; }
+# /boot/Image.prev は、はじめのディスクのもの
+vm run "cp /boot/Image.prev $dir/Image-first" -t 50 >/dev/null
+r=$(pkg 9.1-1 "$dir/Image-first")
+check pkg-trial "$r" "the new kernel is on trial"
+check pkg-version "$r" "aikernel 9.1-1"
+check pkg-entry "$r" "aios-new+1.conf"
+r=$(vm run "sudo systemctl restart aiosd; sleep 2; cmp /boot/Image $dir/Image-boot-good && echo same; echo new=\$(aios get boot.new); aios health" -t 40)
+check pkg-image-stays "$r" same
+check pkg-restart "$r" "new=aios-new+1.conf"
+check pkg-health "$r" "a new kernel is on trial"
+r=$(alone "" 60)
+check pkg-boots "$r" "| the new kernel booted | "
+checknot pkg-boots-new "$r" "boot-good |"
+check pkg-clean "$r" "$clean"
+check pkg-image "$(vm run "cmp /boot/Image $dir/Image-first && echo same")" same
+# 同じ Image なら、試すものはない
+r=$(pkg 9.2-1 "$dir/Image-first")
+checknot pkg-same "$r" "on trial"
+checknot pkg-same-entry "$r" "aios-new"
+# 起動しないもの: 前のもので起きて、入れた版とちがうことを知らせる
+r=$(pkg 9.3-1 "$dir/Image-boot-hang")
+check pkg-hang-trial "$r" "the new kernel is on trial"
+# いまのカーネルも試して起きたもの (aios.new=1)。印のない (前の版の) aiosd から入れかわっても、つぎのものを起動したことにしない
+r=$(vm run 'grep -c aios.new=1 /proc/cmdline; sudo -n rm -f /run/aiosd.boot; sudo -n systemctl restart aiosd; sleep 2; echo new=$(aios get boot.new)')
+check pkg-hang-waits "$r" "new=aios-new+1.conf"
+check pkg-hang-waits-new "$r" "1
+"
+vm reboot -t 180 --reset-after 30 >/dev/null
+r=$(state)
+check pkg-hang "$r" "| unfinished | $clean"
+check pkg-hang-image "$(vm run "cmp /boot/Image $dir/Image-first && echo same")" same
+check pkg-hang-health "$(vm run 'aios health' -t 40)" "the new kernel did not come up (unfinished)"
+# よく起動したら、番犬は止まり (60 秒をすぎても起きなおさない)、落ちたときのことも元どおり
+r=$(pkg 9.4-1 "$dir/Image-boot-good")
+r=$(alone "" 60)
+check settled-boots "$r" "boot-good | the new kernel booted | "
+r=$(vm run 'cat /proc/sys/kernel/panic /proc/sys/kernel/softlockup_panic; while [ $(cut -d. -f1 /proc/uptime) -lt 75 ]; do sleep 1; done; echo up' -t 100)
+check settled "$r" "0
+0
+up"
 
 echo "boot: $n checks, $fail failed"
 [ "$fail" = 0 ]
