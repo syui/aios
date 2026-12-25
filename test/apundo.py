@@ -204,8 +204,7 @@ try:
     check("not root: the copy is there, only not readable", user("log %d" % n), "to undo it: sudo ap undo %d" % n)
     check("not root: undo -n", user("undo -n"), "a 2-1 -> 1-1", "sudo ap undo -n checks them")
     check("undo from the copy", ap("undo"), "[0]")
-    os.remove(R + "/etc/a.conf.pacnew")
-    check("as before, the settings too", same(t1), [])
+    check("as before, the settings too (and no .pacnew left)", same(t1), [])
     check("redo from the cache", ap("undo %d" % last()["run"]), "[0]")
     check("the new version again", (read("usr/lib/a/a"), read("etc/a.conf")), ("a2", "my secret 5up3r"))
 

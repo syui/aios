@@ -481,6 +481,14 @@ pub fn undo(args: &[String], repos: &[Repo]) {
     for (k, (c, path, sha)) in from.iter().enumerate() {
         let later: Vec<String> = from[k + 1..].iter().map(|x| x.0.pkg.clone()).chain(rest.iter().cloned()).collect();
         install(path, c.reason != "1", &later, Some(sha));
+        // 戻した版が、手で変えた設定の横に置いていった .pacnew
+        let Some((d, _)) = db.get(&c.pkg) else { continue };
+        for (f, hash) in list(d, "BACKUP").iter().filter_map(|b| b.split_once('\t')) {
+            let new = format!("{}{}.pacnew", ROOT, f);
+            if sha256_file(&new).is_ok_and(|h| h == hash) {
+                let _ = fs::remove_file(&new);
+            }
+        }
     }
     if !rest.is_empty() {
         remove_with(&rest, false);
