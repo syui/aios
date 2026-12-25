@@ -22,7 +22,8 @@ A = (0xa0, 0x40, 0x40)
 PLATE = (28, 27, 37)
 GOLD = (0xf5, 0xc5, 0x18)
 N = 'XDG_RUNTIME_DIR=/tmp/run ainotify '
-CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()) + '''
+# バーのアイコンは見るものだけ (像に入っているほかのものが並ばないように)
+CONF = re.sub(r'(?m)^exec \$term$', '', open(ROOT + '/desktop/etc/aiwm/config').read()).replace('# item ainotify\n', 'item ainotify\n') + '''
 output * bg #203040 solid_color
 bindsym Mod1+a exec /tmp/wlprobe a a04040 > /tmp/a.log
 bindsym Mod1+b exec /tmp/wlprobe ainotify.card ff00ff 1200x2000 > /tmp/big.log
