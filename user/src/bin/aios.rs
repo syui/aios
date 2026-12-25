@@ -7,6 +7,11 @@
 //                              PATH は点でつなぐ (kernel.cpus、service.sshd.active)。ふだんは PATH = 値 の行
 //   aios crash [N|NAME] [-p PID] [--json]
 //                              落ちた (フォールトや abort で終わった) プログラム: なぜ、どの関数のどの行で (crashcmd.rs)
+//   aios log [WORD] [--since T] [-k KIND] [--bad] [--json]
+//                              いつ、何が起きたか: 起動、サービスのはじまりとしくじり、パッケージ、/etc の変わったもの、
+//                              落ちたプログラムなどを、時刻の順の 1 本に (events.rs、logcmd.rs)
+//   aios why [SERVICE] [--json]
+//                              サービスがなぜしくじっているか: いつまで動いていて、そのあと何が変わったか
 //   aios do OP ...  [--json]   aiosd (root で動く) に頼んで変える。root と wheel の人だけ:
 //                                service start|stop|restart|enable|disable NAME
 //                                pkg install|remove NAME... / pkg upgrade / pkg refresh / pkg undo [RUN] [NAME...]
@@ -59,6 +64,8 @@ mod state;
 mod trial;
 #[path = "../lib/unit.rs"]
 mod unit;
+#[path = "../lib/logcmd.rs"]
+mod logcmd;
 #[path = "../lib/unwind.rs"]
 mod unwind;
 use state::crash;
@@ -92,6 +99,8 @@ fn main() {
         Some("get") => get(&args[1..]),
         Some("health") => health(&args[1..]),
         Some("crash") => crashcmd::main(&args[1..]),
+        Some("log") => logcmd::log(&args[1..]),
+        Some("why") => logcmd::why(&args[1..]),
         Some("top") => top(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10)),
         Some("do") => do_(&args[1..]),
         Some("diff") => diff(),
@@ -129,6 +138,8 @@ fn usage(code: i32) -> ! {
     eprintln!("       aios get [PATH] [--json]   状態の木 ({})", state::ROOTS.join(" "));
     eprintln!("       aios top [N]               CPU をいちばん使っているプロセス N 個 (aios get proc を CPU の順に)");
     eprintln!("       aios crash [N|NAME] [--json]   落ちたプログラム: なぜ、どの関数のどの行で");
+    eprintln!("       aios log [WORD] [--since T] [-k KIND] [--bad]   いつ、何が起きたか (時刻の順の 1 本)");
+    eprintln!("       aios why [SERVICE]         サービスがなぜしくじっているか: いつまで動いていて、何が変わったか");
     eprintln!("       aios do service start|stop|restart|enable|disable NAME");
     eprintln!("       aios do pkg install|remove NAME... | pkg upgrade | pkg refresh | pkg undo [RUN] [NAME...]");
     eprintln!("       aios do reboot | poweroff | ping   (aiosd に頼む。root と wheel の人だけ)");

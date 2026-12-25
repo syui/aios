@@ -3,6 +3,7 @@
 //   /usr/lib/systemd/system, /etc/systemd/system の *.service を読み、
 //   /etc/systemd/system/multi-user.target.wants にあるものを起動する。
 //   systemctl とは /run/aiinit.sock で話す (unit::CTL)。
+//   起きたこと (起動、サービスのはじまりと終わり、電源) は /var/log/init.log に残す (note)。読むのは aios log と aios why
 #[path = "../lib/kmod.rs"]
 mod kmod;
 #[path = "../lib/sysctl.rs"]
@@ -12,6 +13,7 @@ mod unit;
 #[path = "../lib/users.rs"]
 mod users;
 
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
@@ -42,6 +44,91 @@ struct Svc {
     /// これまでに終わらなければ SIGKILL を送る
     kill_at: Option<Instant>,
     restarts: u32,
+    /// 起こしたとき (動いていた長さを note に)
+    began: Option<Instant>,
+    /// 止めてと頼んだ人
+    asked: String,
+    /// 同じ終わりかたのくりかえし (1 つにまとめる)
+    said: Option<Said>,
+}
+
+/// note に書いた終わりかたと、そのあと同じに終わって、まだ書いていない数。書くのは every ごと (1 分から、倍々で 1 時間まで)
+struct Said {
+    code: i32,
+    last: Instant,
+    wrote: Instant,
+    more: u32,
+    every: Duration,
+}
+
+impl Svc {
+    fn new(unit: Unit) -> Svc {
+        Svc {
+            unit,
+            pid: None,
+            st: St::Inactive,
+            since: now_secs(),
+            exit: None,
+            restart_at: None,
+            stopping: false,
+            kill_at: None,
+            restarts: 0,
+            began: None,
+            asked: String::new(),
+            said: None,
+        }
+    }
+
+    /// 前と同じ終わりかたのくりかえしなら、数えるだけ (true)。起きては落ちるサービスで、記録がいっぱいにならないように
+    fn repeats(&mut self, code: i32) -> bool {
+        let now = Instant::now();
+        if let Some(d) = self.said.as_mut().filter(|d| d.code == code && now.duration_since(d.last) < Duration::from_secs(600)) {
+            d.more += 1;
+            d.last = now;
+            return true;
+        }
+        self.flush();
+        self.said = Some(Said { code, last: now, wrote: now, more: 0, every: Duration::from_secs(60) });
+        false
+    }
+
+    /// 数えただけのものを書く
+    fn flush(&mut self) {
+        if let Some(d) = self.said.as_mut().filter(|d| d.more > 0) {
+            note(json!({ "ev": "again", "unit": self.unit.name, "n": d.more }));
+            d.more = 0;
+            d.wrote = Instant::now();
+            d.every = (d.every * 2).min(Duration::from_secs(3600));
+        }
+    }
+}
+
+/// プロセスを作れなかったときの、終わりかたの番号のかわり
+const NO_START: i32 = i32::MIN;
+
+/// 起きたことの記録 (1 行 1 つの JSON。形は ../lib/events.rs)。書けなくても、先へ進む
+const EVENTS: &str = "/var/log/init.log";
+const EVENTS_MAX: u64 = 1 << 20;
+
+fn note(mut v: Value) {
+    v["t"] = json!(now_secs());
+    if fs::metadata(EVENTS).is_ok_and(|m| m.len() > EVENTS_MAX) {
+        let _ = fs::rename(EVENTS, format!("{}.1", EVENTS));
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(EVENTS) {
+        let _ = f.write_all(format!("{}\n", v).as_bytes());
+    }
+}
+
+/// 起動した。書きかけで電源が切れた行があれば、そこで終わらせてから
+fn note_boot() {
+    if fs::read(EVENTS).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n'))
+        && let Ok(mut f) = fs::OpenOptions::new().append(true).open(EVENTS)
+    {
+        let _ = f.write_all(b"\n");
+    }
+    let one = |p: &str| fs::read_to_string(p).unwrap_or_default().trim().to_string();
+    note(json!({ "ev": "boot", "kernel": one("/proc/sys/kernel/osrelease"), "boot": one("/proc/sys/kernel/random/boot_id") }));
 }
 
 struct Init {
@@ -50,6 +137,14 @@ struct Init {
     pending: std::collections::BTreeSet<String>,
     /// 頼まれた電源の操作 (true は再起動): 返事を返してからする
     power: Option<bool>,
+    /// 電源の操作を頼んだ人
+    power_by: String,
+    /// いま頼みをきいている相手 (空なら init が自分でしていること)。note の by
+    asker: String,
+    /// 止めてから、また起動するところ (restart)
+    again: bool,
+    /// 起動のときのものをみな起こした (note の up のあと)
+    up: bool,
 }
 
 /// systemctl の頼みへの返事
@@ -241,9 +336,9 @@ impl Init {
     fn load() -> Init {
         let svcs = unit::load_all()
             .into_iter()
-            .map(|(n, u)| (n, Svc { unit: u, pid: None, st: St::Inactive, since: now_secs(), exit: None, restart_at: None, stopping: false, kill_at: None, restarts: 0 }))
+            .map(|(n, u)| (n, Svc::new(u)))
             .collect();
-        Init { svcs, pending: Default::default(), power: None }
+        Init { svcs, pending: Default::default(), power: None, power_by: String::new(), asker: String::new(), again: false, up: false }
     }
 
     /// name を起動する。依存 (Wants/Requires) も起動し、After にある oneshot は終わるまで待つ
@@ -282,6 +377,13 @@ impl Init {
                 s.st = if u.typ == Type::Oneshot { St::Activating } else { St::Active };
                 s.since = now_secs();
                 s.exit = None;
+                s.began = Some(Instant::now());
+                // (起動のときのものは note の up にまとめて、自分で起こしなおすものは、終わったときの again で)
+                if !self.asker.is_empty() {
+                    s.flush();
+                    s.said = None;
+                    note(json!({ "ev": "start", "unit": name, "by": self.asker, "restart": self.again }));
+                }
                 Ok(())
             }
             Err(e) => {
@@ -289,6 +391,9 @@ impl Init {
                 // プロセスを作れなかった (メモリや数が足りない) だけなら、あとでまた
                 if u.restart != Restart::No {
                     s.restart_at = Some(Instant::now() + secs(u.restart_sec.max(1.0)));
+                }
+                if !s.repeats(NO_START) {
+                    note(json!({ "ev": "error", "unit": name, "what": e, "by": self.asker }));
                 }
                 Err(format!("{}: {}", name, e))
             }
@@ -321,6 +426,7 @@ impl Init {
         let s = self.svcs.get_mut(name).ok_or(format!("Unit {} not found.", name))?;
         s.stopping = true;
         s.restart_at = None;
+        s.asked = self.asker.clone();
         if let Some(pid) = s.pid {
             unsafe { libc::kill(pid, libc::SIGTERM) };
             // ログインのシェルは SIGTERM では終わらない
@@ -366,6 +472,20 @@ impl Init {
             s.restarts += 1;
             s.restart_at = Some(Instant::now() + secs(s.unit.restart_sec));
         }
+        // 起動のときの oneshot がうまく終わったのは、up にある
+        let quiet = !self.up && ok && s.unit.typ == Type::Oneshot;
+        if !quiet && (s.stopping || !s.repeats(code)) {
+            s.flush();
+            let how = if s.stopping { "stopped" } else if ok { "done" } else { "failed" };
+            let mut v = json!({ "ev": "exit", "unit": s.unit.name, "how": how, "code": code, "ran": s.began.map_or(0, |b| b.elapsed().as_secs()), "again": again });
+            if libc::WIFSIGNALED(status) {
+                v["sig"] = json!(libc::WTERMSIG(status));
+            }
+            if s.stopping {
+                v["by"] = json!(s.asked);
+            }
+            note(v);
+        }
     }
 
     fn tick(&mut self) {
@@ -376,6 +496,9 @@ impl Init {
                 println!("init: {}: did not stop in {} s: killing it", n, s.unit.stop_sec);
                 unsafe { libc::kill(pid, libc::SIGKILL) };
                 s.kill_at = Some(Instant::now() + Duration::from_secs(5));
+            }
+            if s.said.as_ref().is_some_and(|d| d.more > 0 && d.wrote.elapsed() >= d.every) {
+                s.flush();
             }
         }
         let due: Vec<String> = self.svcs.iter().filter(|(_, s)| s.restart_at.is_some_and(|t| t <= Instant::now())).map(|(n, _)| n.clone()).collect();
@@ -459,7 +582,9 @@ impl Init {
 
     /// 止まったあと (again なら、また起動する)
     fn finish(&mut self, name: &str, again: bool) -> Reply {
+        self.again = again;
         let (out, code) = if again { res(self.start(name, 0)) } else { (String::new(), 0) };
+        self.again = false;
         Reply::Now(out, code)
     }
 
@@ -491,7 +616,7 @@ impl Init {
                     match self.svcs.get_mut(&n) {
                         Some(s) => s.unit = u,
                         None => {
-                            self.svcs.insert(n, Svc { unit: u, pid: None, st: St::Inactive, since: now_secs(), exit: None, restart_at: None, stopping: false, kill_at: None, restarts: 0 });
+                            self.svcs.insert(n, Svc::new(u));
                         }
                     }
                 }
@@ -499,14 +624,18 @@ impl Init {
             }
             "poweroff" | "reboot" | "halt" => {
                 self.power = Some(cmd == "reboot");
+                self.power_by = self.asker.clone();
                 (String::new(), 0)
             }
             _ => (format!("Unknown command {}\n", cmd), 1),
         }
     }
 
-    fn shutdown(&self, reboot: bool) -> ! {
+    /// by は頼んだ人 (か、電源ボタン)
+    fn shutdown(&mut self, reboot: bool, by: &str) -> ! {
         println!("aios: stopping services");
+        self.svcs.values_mut().for_each(Svc::flush);
+        note(json!({ "ev": "shutdown", "reboot": reboot, "by": by }));
         end_all();
         unsafe {
             libc::sync();
@@ -563,6 +692,7 @@ fn res(r: Result<(), String>) -> (String, i32) {
 struct Client {
     c: UnixStream,
     uid: u32,
+    pid: i32,
     buf: Vec<u8>,
     since: Instant,
     /// 頼まれたユニットが止まるのを待っている (名前と、また起動するか)
@@ -607,10 +737,10 @@ impl Door {
     /// 新しい人を入れて、行のそろった人の頼みをきく
     fn serve(&mut self, init: &mut Init) {
         while let Some((c, _)) = self.l.as_ref().and_then(|l| l.accept().ok()) {
-            let Some(uid) = peer_uid(&c) else { continue };
+            let Some((uid, pid)) = peer(&c) else { continue };
             let full = uid != 0 && self.clients.iter().filter(|c| c.uid != 0).count() >= Self::OTHERS;
             if !full && c.set_nonblocking(true).is_ok() {
-                self.clients.push(Client { c, uid, buf: Vec::new(), since: Instant::now(), job: None });
+                self.clients.push(Client { c, uid, pid, buf: Vec::new(), since: Instant::now(), job: None });
             }
         }
         self.clients.retain_mut(|c| {
@@ -618,7 +748,10 @@ impl Door {
                 if init.running(name) {
                     return true;
                 }
-                if let Reply::Now(out, code) = init.finish(name, *again) {
+                init.asker = init.svcs.get(name).map(|s| s.asked.clone()).unwrap_or_default();
+                let r = init.finish(name, *again);
+                init.asker.clear();
+                if let Reply::Now(out, code) = r {
                     let _ = c.c.write_all(format!("{}\n{}", code, out).as_bytes());
                 }
                 return false;
@@ -633,7 +766,10 @@ impl Door {
                 return c.buf.len() < Self::LINE && c.since.elapsed() < Self::TIMEOUT;
             };
             let line = String::from_utf8_lossy(&c.buf[..i]).into_owned();
-            let (out, code) = match init.command(&line, c.uid) {
+            init.asker = who(c.uid, c.pid);
+            let r = init.command(&line, c.uid);
+            init.asker.clear();
+            let (out, code) = match r {
                 Reply::Now(out, code) => (out, code),
                 Reply::Stopped(name, again) => {
                     c.job = Some((name, again));
@@ -647,12 +783,25 @@ impl Door {
     }
 }
 
-/// つないだ人の uid (SO_PEERCRED)
-fn peer_uid(c: &UnixStream) -> Option<u32> {
+/// 頼んだ人の名前。sudo や aiosd ごしの root なら、その向こうの人 (環境の AIPKG_BY か SUDO_USER。書けるのは root だけ)
+fn who(uid: u32, pid: i32) -> String {
+    if uid == 0 {
+        let env = fs::read(format!("/proc/{}/environ", pid)).unwrap_or_default();
+        for k in ["AIPKG_BY=", "SUDO_USER="] {
+            if let Some(v) = env.split(|&b| b == 0).find_map(|e| e.strip_prefix(k.as_bytes())).filter(|v| !v.is_empty()) {
+                return String::from_utf8_lossy(v).into_owned();
+            }
+        }
+    }
+    users::by_uid(uid).map_or_else(|| uid.to_string(), |u| u.name)
+}
+
+/// つないだ人の uid と pid (SO_PEERCRED)
+fn peer(c: &UnixStream) -> Option<(u32, i32)> {
     let mut cr: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let r = unsafe { libc::getsockopt(c.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cr as *mut _ as *mut libc::c_void, &mut len) };
-    (r == 0).then_some(cr.uid)
+    (r == 0).then_some((cr.uid, cr.pid))
 }
 
 /// RTC がその土地の時刻なら (/etc/adjtime の 3 行めが LOCAL: Windows といっしょに使う PC)、カーネルの時計を UTC に直す。
@@ -693,6 +842,7 @@ fn main() {
         }
     }
     local_rtc();
+    note_boot();
     // モジュール: /etc/modules-load.d/*.conf に書いてあるドライバを起こす (systemd-modules-load と同じ)
     for m in kmod::boot_list() {
         match kmod::load(&m) {
@@ -724,6 +874,10 @@ fn main() {
         }
     }
 
+    let up: Vec<&String> = init.svcs.iter().filter(|(_, s)| matches!(s.st, St::Active | St::Activating)).map(|(n, _)| n).collect();
+    note(json!({ "ev": "up", "units": up }));
+    init.up = true;
+
     let mut door = Door::open();
     // 電源ボタン (systemd-logind の HandlePowerKey)
     let keys = power_keys();
@@ -733,7 +887,8 @@ fn main() {
         unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, if door.waiting() { 10 } else { 100 }) };
         door.serve(&mut init);
         if let Some(reboot) = init.power {
-            init.shutdown(reboot);
+            let by = init.power_by.clone();
+            init.shutdown(reboot, &by);
         }
         for p in pfds[..keys.len()].iter().filter(|p| p.revents & libc::POLLIN != 0) {
             // struct input_event (24 バイト): type (16)、code (18)、value (20)
@@ -745,7 +900,7 @@ fn main() {
                 let act = power_key_action();
                 println!("init: power key pressed ({})", act);
                 match act.as_str() {
-                    "poweroff" | "reboot" | "halt" => init.shutdown(act == "reboot"),
+                    "poweroff" | "reboot" | "halt" => init.shutdown(act == "reboot", "the power button"),
                     _ => {}
                 }
             }

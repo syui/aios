@@ -19,7 +19,7 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 | `service` `pkg` `user` | ユニット (動いているか、enable か、説明)、入っているパッケージと版とリポジトリ、ユーザー (uid、ホーム、シェル) |
 | `net` | インターフェイスとアドレス、経路、DNS、`firewall` (下の「ファイアウォールと戻せる apply」) |
 | `boot` | ESP のカーネルとローダーのエントリ、`new` (試している新しいカーネルの entry)、`try` (その残りの回数)、`prev` (`/boot/Image.prev` があるか)、`last` (最後の起動の結果と、新しいカーネルで起動しなかったわけ `why`) |
-| `log` | `aiosd` (`/var/log/aiosd.log` の新しい 20 件)、`apply` (apply と rollback の記録: 番号、時刻、うまくいったか)、`pkg` (ap がしたこと、新しい 20 回: 下の「パッケージを戻す」)、`crash` (落ちたプログラム、新しい 20: 下の「落ちたプログラム」) |
+| `log` | `events` (いつ、何が起きたか、新しい 20: 下の「いつ、何が起きたか」)、`aiosd` (`/var/log/aiosd.log` の新しい 20 件)、`apply` (apply と rollback の記録: 番号、時刻、うまくいったか)、`pkg` (ap がしたこと、新しい 20 回: 下の「パッケージを戻す」)、`crash` (落ちたプログラム、新しい 20: 下の「落ちたプログラム」) |
 
 - `PATH` は点でつなぐ: `kernel.cpus`、`pkg.installed.cargo`、`service.sshd.active`。配列は番号か名前 (name / mount / pid) で
 - ふだんは `PATH = 値` の行 (sysctl と同じで、grep しやすい)。`--json` で JSON
@@ -33,7 +33,8 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 
 | name | 見るもの |
 |---|---|
-| `service` | しくじったユニット (crit)。1 日のうちに ap で何か変わっていれば、hint にその回と戻しかた |
+| `service` | しくじったユニット (crit。起きては倒れるのをくりかえすものも): いつから、どうしくじって、その前に何が変わったか。hint は `aios why NAME`。1 日のうちに ap で何か変わっていれば、hint にその回と戻しかた |
+| `down` | この起動の前に、電源を切る手順なしで止まっていた (カーネルのパニック、停電、リセット。1 日のうち。info) |
 | `crash` | 1 日のうちに落ちたプログラム: サービスなら warn、ほかは info。hint は `aios crash N` |
 | `disk` | 9 割で warn、98% で crit |
 | `mem` | 使えるものが 1 割を切る・3% を切る、スワップが半分をこえる |
@@ -106,6 +107,54 @@ AI は `aios get log.pkg` (aish の `get`) で読み、`aios do pkg undo` (`do` 
 - 書きかえる ap は 1 度に 1 つ (`/var/lib/aipkg/lock`)。ほかが動いていれば、終わるのを待つ。パッケージの post_install の中の ap は待たない
 
 しくみは user/src/lib/undo.rs と pkglog.rs。たしかめるのは `sudo python3 test/apundo.py BIN` (chroot の中で本物の ap を動かす。VM はいらない)。
+
+## いつ、何が起きたか (aios log と aios why)
+
+「さっきまで動いていたのに」というとき、まず見るところ。ばらばらの記録を、時刻の順の 1 本にする。
+
+```sh
+aios log                          # 新しい 40 (-n N)。古い順で、いちばん下がいちばん新しい。! はしくじり、[ ] は次に使う道具
+aios log --since 2h               # 30m 3d boot (この起動から) 12:30 2026-12-25 "2026-12-25 12:30"。--until も
+aios log sshd                     # sshd の出てくるものだけ (サービス、パッケージ、ファイル)
+aios log -k pkg,conf --bad        # 種類でえらぶ / しくじったものだけ。--json で JSON
+aios why sshd                     # なぜしくじっているか。名前がなければ、しくじっているサービスぜんぶ
+```
+
+```
+  16:40:05  service  demo started (by ai)
+  16:40:18  conf     /etc/demo.conf changed
+  16:40:18  service  demo restarted (by ai)
+! 16:40:18  service  demo failed right away: exit 3, init starts it again, 54 times until 16:41:18  [aios why demo]
+! 16:41:58  boot     started, kernel 0.0.1.r1729, 9 services; before that it stopped without a shutdown: ...
+```
+
+`aios why` は、うまく動いていたいちばん新しいときと、そのあとはじめてしくじったときを見つけて、**そのあいだに変わったもの**を出す
+(`*` は関係のありそうなもの: ユニットのファイル、コマンドやログに出てくる道、名前の似たもの):
+
+```
+demo: failed
+  failed   2026-12-25 16:40:18  exit 3, 54 times until 2026-12-25 16:41:18
+  ran well 2026-12-25 16:40:05 to 2026-12-25 16:40:18
+  changed in between (* looks related):
+  * 2026-12-25 16:40:18  conf  /etc/demo.conf changed
+  it said  demo: /etc/demo.conf: MODE=bad is not a mode  (86 times)
+```
+
+| 種類 | 中身 | もと |
+|---|---|---|
+| `boot` | 起動 (カーネルの版、サービスの数) と電源 (だれが)。前が電源を切る手順なしで終わっていれば、それも | init の `/var/log/init.log` |
+| `service` | はじまり、終わり、しくじり (終わりの番号かシグナル、動いていた長さ)、だれが頼んだか | 同じ |
+| `pkg` | ap の 1 回ごと (戻しかたも) | `/var/log/aipkg.log` |
+| `conf` | `/etc` の変わったファイル。いまあるものの時刻なので、ファイルごとに最後の 1 回だけで、だれが変えたかと、消したものは出ない | `/etc` |
+| `do` | aiosd がした apply、rollback、カーネルの入れかえなどと、断ったもの | `/var/log/aiosd.log` |
+| `crash` | 落ちたプログラム (下の「落ちたプログラム」。root と wheel) | `/var/log/crash` |
+| `kernel` | oom で殺したもの、固まった CPU、こわれた ext4、GPU のしくじり。この起動のものだけ | `/proc/kmsg` |
+
+- AI は aish-sys の `events` (`why` にサービスの名前か `failed`) か、`aios get log.events` で
+- `init.log` は 1 行 1 つの JSON (形は user/src/lib/events.rs の頭)。起きては同じに倒れるのをくりかえすものは 1 つにまとめる (数を書くのは
+  1 分から、倍々で 1 時間までの間をあけて) ので、いっぱいにならない。1 MiB で `.1` に
+- 書くのは init なので、新しい init で起動しなおしてから。その前のことは、`pkg`、`do`、`crash` と 7 日のうちの `conf` だけ
+- たしかめるのは test/events.sh と、events.rs の単体テスト
 
 ## 落ちたプログラム (aios crash)
 

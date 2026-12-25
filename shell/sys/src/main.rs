@@ -5,6 +5,7 @@
 //   sys     まとめ: カーネル、起きてからの時間、CPU、メモリ、スワップ、ディスク、重いプロセス、BKL、カーネルのメッセージ
 //   procs   プロセスの一覧 (CPU の時間かメモリの順)
 //   kmsg    カーネルのメッセージ (/proc/kmsg。シリアルの画面にしか出なかった println! のもの)
+//   events  いつ、何が起きたか (aios log): 起動、サービス、パッケージ、/etc、落ちたプログラムを 1 本に。why でサービスのしくじりのわけ
 //   log     サービスのログ (/var/log/UNIT.log。journalctl -u と同じもの)
 //   bkl     コマンドを 1 つ動かして、そのあいだの大きなロック (/proc/bkl) を測る
 //   strace  コマンドを 1 つ動かして、そのシステムコールを kmsg から取る (/proc/strace)
@@ -59,7 +60,7 @@ use std::time::{Duration, Instant};
 use delta::delta;
 use fail::fail;
 use fw::fw;
-use logs::{kmsg, log};
+use logs::{events, kmsg, log};
 use measure::{bkl, strace};
 use memfs::{fs, mem};
 use part::part;
@@ -96,6 +97,15 @@ const PROCS: &[Arg] = &[
 const KMSG: &[Arg] = &[
     arg("grep", Str, "この文字をふくむ行だけ"),
     arg("lines", Int, "終わりから何行 (既定 50)"),
+];
+const EVENTS: &[Arg] = &[
+    arg("why", Str, "サービスの名前 (failed なら、しくじっているものぜんぶ): なぜしくじっているか。いつまでうまく動いていて、いつ、どうしくじり、そのあいだに何が変わったか。ほかの引数は見ない"),
+    arg("word", Str, "これをふくむ出来事だけ (サービス、パッケージ、ファイルの名前など)"),
+    arg("since", Str, "いつから: 30m 2h 3d (前)、boot (この起動から)、12:30、2026-12-25、2026-12-25 12:30"),
+    arg("until", Str, "いつまで (since と同じ書きかた)"),
+    arg("kind", Str, "boot service pkg conf do crash kernel のどれか (, でいくつも)"),
+    arg("bad", Bool, "しくじったものだけ"),
+    arg("limit", Int, "新しいほうからいくつまで (既定 40)"),
 ];
 const LOG: &[Arg] = &[
     arg("unit", Str, "サービスの名前 (sshd、aiwm.service など)。なければログのある一覧"),
@@ -188,6 +198,7 @@ fn main() {
             Tool { name: "sys", desc: "aios のまとめ: カーネル、起きてからの時間、CPU、メモリ、スワップ、ディスク、CPU を使っているプロセス、BKL、カーネルの新しいメッセージ", args: NONE, ro: true },
             Tool { name: "procs", desc: "プロセスの一覧 (pid ppid 状態 スレッド CPU 秒 メモリ 名前)。sort: cpu / mem", args: PROCS, ro: true },
             Tool { name: "kmsg", desc: "カーネルのメッセージ (dmesg。[起動からの秒] つき)。grep で絞れる", args: KMSG, ro: true },
+            Tool { name: "events", desc: "いつ、何が起きたか (aios log): 起動と電源、サービスのはじまり・終わり・しくじり (だれが頼んだか)、パッケージの変化、/etc の変わったファイル、aiosd のしたこと、落ちたプログラム、カーネルの大きな知らせを、時刻の順の 1 本に。「さっきまで動いていたのに」というとき、まずここ。why: サービスがなぜしくじっているか (うまく動いていたときから、しくじるまでに変わったもの)", args: EVENTS, ro: true },
             Tool { name: "log", desc: "サービスのログ (/var/log/UNIT.log)。unit がなければログのある一覧", args: LOG, ro: true },
             Tool { name: "bkl", desc: "cmd を動かして、そのあいだの大きなロック (BKL) の統計 (CPU ごとの待ち・持ち、長く持ったシステムコール)。cmd がなければ今の値", args: RUN, ro: false },
             Tool { name: "threads", desc: "スレッドの一覧 (/proc/ai/threads): tid pid 名前 状態 最後のシステムコール 走った回数。眠っていれば slept_s (眠りつづけている秒) と wait: futex (アドレス、待つ値、いまの値) / poll (見張っている fd と、それが何か・読めるか・残っているバイト) / chan", args: THREADS, ro: true },
@@ -236,6 +247,7 @@ fn main() {
                 "sys" => summary(),
                 "procs" => procs(a),
                 "kmsg" => kmsg(a),
+                "events" => events(a),
                 "log" => log(a),
                 "bkl" => bkl(a, pwd),
                 "strace" => strace(a, pwd),
