@@ -5700,6 +5700,10 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         // lo の 127.0.0.1 は scope host なので、lo でもほかの口の eth0 のもの)
         let mc = if is_multicast(daddr) { u.borrow().mc_addr } else { 0 };
         mcast_route(netns, saddr0 | mc, oif)?;
+        // 分けた NET にあるのは lo だけで、その組に入っているものはいない (外への口 (gate.rs) は、ひとりあてだけ)
+        if netns != 0 {
+            via = Via::Drop(crate::netlink::LO_INDEX);
+        }
         let src = match (saddr0, mc) {
             (0, 0) => eth(),
             (0, m) => m,
