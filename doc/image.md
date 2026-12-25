@@ -183,7 +183,7 @@ ap image pull NAME... / ap image ls / ap image rm NAME...                       
   /tmp は空の tmpfs、/dev は空の tmpfs に null zero full random urandom tty、/etc/hosts と /etc/resolv.conf は外のもの、
   家が空なら tmpfs、`-b HOST:PATH[:ro]`。PID、UTS (ホスト名は image の名前)、IPC も分け、`--no-net` なら NET も (lo だけ。
   `-n PORT` でその口だけ)。書けるのは /tmp、/dev、家、`-b` だけ (landlock。根は EROFS)。seccomp はいつもの DEFAULT_DENY に
-  chroot も (中で chroot できると外の / へ出られる)。環境は image の Env と PATH・HOME・HOSTNAME・TERM、`-e K[=V]`。
+  Docker の既定が止めるものも (下の「守り」)。環境は image の Env と PATH・HOME・HOSTNAME・TERM、`-e K[=V]`。
   `-u USER[:GROUP]`、`--entrypoint CMD`。終わりの番号とシグナルは中のものと同じ (SIGTERM なら 143)
 - 使うカーネルのもの (ユーザーの namespace の中の chroot、ファイルの bind マウント、tmpfs の持ち主、chroot の中の
   unshare(CLONE_NEWUSER) は EPERM、書く口の open の errno の順、landlock の中の chroot): `test/ldiff.sh container` が
@@ -191,4 +191,34 @@ ap image pull NAME... / ap image ls / ap image rm NAME...                       
   (test/cwdrace.c、test/createrace.c の otherns)
 - はかったもの (2026-11-12、aios の VM): aios-node を pull して (54 MB) 動かすまで 10〜25 秒、2 回めからは `node -e 0` まで
   0.6〜0.8 秒、Alpine の `true` は 0.01 秒
-- のこり: overlay がないので根は読むだけ (書くのは /tmp、家、-b)
+- のこり: overlay がないので根は読むだけ (書くのは /tmp、家、-b、--tmpfs)
+
+### 守り
+
+docker/compose.yml に書いてある守りが、`aibox --image` では何も言わなくてもつく。
+
+| compose.yml | aibox --image | 言わなければ |
+|---|---|---|
+| `read_only: true` | いつも | 根は読むだけ |
+| `cap_drop: [ALL]` | いつも | cap は 5 つの組ともみな空 (prctl の CAPBSET_DROP も) |
+| `no-new-privileges:true` | いつも | |
+| `ipc: private`、PID、UTS、マウント | いつも | 分ける |
+| 既定の seccomp | いつも | Docker の既定 (moby/profiles の default.json) が止めるもののうち、aikernel にあるものをみな止める |
+| `tmpfs: /tmp:size=…,mode=…,noexec` | `--tmpfs PATH[:size=,mode=,exec]` | /tmp、/dev、家は空の tmpfs で、置いたファイルは動かせない |
+| `mem_limit`、`memswap_limit` | `-m 256m` | RAM の 3/4。スワップは使わない |
+| `pids_limit` | `--pids-limit 128` | 2048 |
+| `cpus` | `--cpus 1.0` | 限りなし |
+| `ulimits` | `--ulimit nofile=1024[:HARD]` | core だけ 0 |
+| `init: true` | `--init` | なし (CMD が中の 1 番) |
+| `networks`、`ports`、`sysctls` | `--no-net`、`-n PORT` | NET は外と同じ (todo の image-net) |
+| `healthcheck`、`restart` | aios の service の unit で | |
+
+- メモリとプロセスと CPU の上限は、aiosd (root のサービス) が cgroup v2 の入れもの `/sys/fs/cgroup/box-UID-N` で
+  つける (user/src/lib/cage.rs)。頼めるのはだれでも、自分のプロセスを、しぼるほうにだけ。aibox が終われば (`kill -9` でも)
+  aiosd とのつながりが切れ、中のものをみな止めて、入れものを消す。1 人 64 個、みなで 512 個まで
+- 頼んだ上限がつけられなければ、動かさずに 125 で終わる。言わないとき (既定の上限) は、知らせて動かす
+- 中からは `/sys/fs/cgroup` に自分の入れものだけが、読むだけで見える。node や JVM は、ここを読んでヒープの大きさを決める
+- こえたとき: メモリは入れものの中のものが止まり (137)、fork は EAGAIN、tmpfs は `size=` で ENOSPC (カーネルの tmpfs は
+  マウントごとに数える。test/tmpfssize.c が Linux と同じかを見る)
+- たしかめ: `test/image-guard.sh` (aios の中で。上の表を 1 つずつ。CI の VM test でも) と `test/image-seccomp.py` (止める
+  システムコールが Docker の既定より広くないか。カーネルに新しいものを足したら、どちらにするか決めるまで落ちる)
