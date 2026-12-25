@@ -344,6 +344,8 @@ kernel/src/unix.rs (Linux の af_unix.c と同じ考え):
   SO_RCVLOWAT、SO_RCVTIMEO / SO_SNDTIMEO、SO_LINGER、SO_PEERCRED、SIOCINQ / SIOCOUTQ / SIOCATMARK も
 - poll / select / epoll は、ソケットとパイプとふつうのファイルで f_op->poll と同じビット (パイプの書く口は、読み手が
   いなければ POLLERR だけ)。ソケットからパイプへの splice は sock_splice_read と同じ
+- 受けとられなかった fd は、行列を捨てるときに 1 つずつ順に閉じる (put_fds。Linux の fput も、あとで順に): 口を口で送って
+  つないだ長い鎖でも、カーネルのスタックを使わない。付帯データは 128 KiB まで (optmem_max: こえれば ENOBUFS)
 - 送られている途中のソケットの輪は、どの fd の表からもたどれなければ片づける (えらんだちがい unix-gc-now)。MSG_OOB を
   読みとばしたら FIONREAD からも引く (手本のまちがい unix-oob-inq)
 - test/unixsock.c が、プロセスをまたぐところ (待つ読み、fd を渡す、gc など) をたしかめる (Linux と同じ答え)

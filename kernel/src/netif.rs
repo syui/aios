@@ -220,7 +220,12 @@ pub fn ioctl(req: u64, arg: usize) -> R {
         }
         SIOCSIFADDR => {
             root()?;
-            net::set_addr(addr_of(&r[16..32]), None);
+            let a = addr_of(&r[16..32]);
+            // inet_abc_len: 組と 255.255.255.255 は番地にならない
+            if a.is_multicast() || a.is_broadcast() {
+                return Err(crate::why::inval());
+            }
+            net::set_addr(a, None);
             crate::netlink::changed();
             return Ok(0);
         }

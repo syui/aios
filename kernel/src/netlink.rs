@@ -2474,7 +2474,8 @@ fn new_addr4(body: &[u8], nlflags: u16, seq: u32, me: u32) -> i64 {
     if local == 0 {
         return 0;
     }
-    if index != ETH_INDEX || address != local {
+    // 組と 255.255.255.255 は、smoltcp が番地として持てない
+    if index != ETH_INDEX || address != local || local >> 28 == 0xe || local == u32::MAX {
         return -EOPNOTSUPP;
     }
     if all.iter().any(|x| same(x) && x.scope != scope) {

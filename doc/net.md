@@ -34,7 +34,8 @@ kernel/vendor/smoltcp/AIOS.md): 窓はセグメントで数えて、はじめは
 外の相手が答えなくなったら、Linux と同じころにあきらめる: connect は SYN を 1、2、3、4、5、7、11、19、35、67 秒に送りなおして
 131 秒で ETIMEDOUT (TCP_SYNCNT、TCP_USER_TIMEOUT があればそのとおりに)、つながったあとは tcp_retries2 (924.6 秒)、close した
 あとの残りは 8 回ぶん (102 秒。TCP_USER_TIMEOUT があればその時間)。FIN_WAIT2 で相手の FIN を待つのは 60 秒。RST が届いたら ECONNRESET (FIN のあとなら EPIPE)。
-つなぐ途中で close したら、RST は送らない。SO_RCVTIMEO と SO_SNDTIMEO は、途中で何度起こされても、待ちぜんぶの長さ。
+つなぐ途中で close したら、RST は送らない。読んでいないものをのこすか SO_LINGER の 0 で close したら、FIN でなく RST。
+番地が組やブロードキャストや 0.0.0.0 の SYN は捨てる。SO_RCVTIMEO と SO_SNDTIMEO は、途中で何度起こされても、待ちぜんぶの長さ。
 
 たしかめ: `python3 test/tcpdead.py BUSYBOX` は、SYN を捨てる相手、途中で黙る相手、RST を返す相手になり、中で見える errno と poll、
 外に出たセグメントの時刻を Linux 7.3.9 の答えとくらべる (28 個、3 分。`--linux VMLINUZ MODULES` で本物の Linux に同じことをする)。
@@ -437,6 +438,10 @@ INET_DIAG_INFO で出す。TCP のソケットにはそのあと INET_DIAG_CONG 
   とき) は EMSGSIZE と origin 1 のエラー (ee_info は MTU)。送るときの時刻 (TX_SCHED と TX_SOFTWARE) も lo と eth0
   で (inet.rs の tx_ts_frame)。エラーの行列とオプションは組だけを持つもの (mc_holder) に。v4 の送り元は自分の
   番地ならそれ、127/8 なら 127.0.0.1、ほかは lo でない番地 (smoltcp の get_source_address_ipv4)
+- raw と ping のソケットは、待つあいだソケットを借りない (smol_recv と smol_send: ほかのスレッドが同じソケットで送り、poll、
+  fstat できる)。UDP もふくめて、smoltcp の送る列がいっぱいなら空くまで待つ (止まらない口は EAGAIN、SO_SNDTIMEO もそこまで)。
+  近所さがしの答えを待っていてためきれないものは、だまって捨てる (net::tx_room。Linux の neighbour の unres_qlen)。
+  test/sockbugs.c (Linux と同じ答え)
 - ping6 のソケット (AF_INET6 の SOCK_DGRAM + IPPROTO_ICMPV6、socket.rs の Icmp6: Linux の net/ipv6/ping.c): v4 の ping
   と同じくだれでも作れる。bind (ping_check_bind_addr: 28 バイト、AF_INET6、:: かユニキャスト、scope id と口、自分の番地)
   で id を決め、2 度目は EINVAL。同じ id はいくつでも (INET_PROTOSW_REUSE)。送り (ping_v6_sendmsg) ははじめに id を決

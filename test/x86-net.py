@@ -34,6 +34,9 @@ dd if=/dev/urandom of=/www/big bs=1k count=1024 2>/dev/null
 dd if=/dev/urandom of=/www/out bs=1k count=12288 2>/dev/null
 echo "out: $(md5sum /www/out | cut -d' ' -f1)"
 httpd -p 80 -h /www
+# 読まない相手: 90 はずっと、91 は 1 秒でおわる (読んでいないものをのこして)
+nc -l -p 90 -e sleep 1000 &
+nc -l -p 91 -e sleep 1 &
 for f in far lossy; do echo "$f: $(wget -q -O - http://10.0.9.1/$f | md5sum)"; done
 for e in /sys/class/input/input*; do echo "input: $(cat $e/name) $(readlink -f $e | sed 's,.*/devices/,,; s,input/input.*,input,')"; done
 echo "x86-net: ready"
@@ -63,16 +66,16 @@ class Peer:
         self.srv, self.took, self.words = {}, {}, b""
         threading.Thread(target=self.run, daemon=True).start()
 
-    def ip(self, proto, data, dst=GUEST, mac=None):
-        h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(data), 0, 0x4000, 64, proto, 0, PEER, dst)
+    def ip(self, proto, data, dst=GUEST, mac=None, src=PEER):
+        h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(data), 0, 0x4000, 64, proto, 0, src, dst)
         h = h[:10] + struct.pack("!H", csum(h)) + h[12:]
         self.s.sendto((mac or self.gmac) + PMAC + b"\x08\x00" + h + data, self.to)
 
-    def tcp(self, sport, dport, seq, ack, flags, data=b"", opt=b""):
+    def tcp(self, sport, dport, seq, ack, flags, data=b"", opt=b"", src=PEER, dst=GUEST):
         opt = opt or (b"\x02\x04\x05\xb4" if flags & SYN else b"")
         h = struct.pack("!HHIIBBHHH", sport, dport, seq & 0xffffffff, ack & 0xffffffff, (20 + len(opt)) << 2, flags, 65535, 0, 0) + opt + data
-        c = csum(PEER + GUEST + struct.pack("!BBH", 0, 6, len(h)) + h)
-        self.ip(6, h[:16] + struct.pack("!H", c) + h[18:])
+        c = csum(src + dst + struct.pack("!BBH", 0, 6, len(h)) + h)
+        self.ip(6, h[:16] + struct.pack("!H", c) + h[18:], dst=dst, src=src)
 
     def run(self):
         while True:
@@ -217,6 +220,21 @@ class Peer:
             if g[5] & FIN:
                 return body.split(b"\r\n\r\n", 1)[-1].decode(errors="replace")
         return "broken off after %d bytes: %s" % (len(body), [g[3:6] for g in self.got if g[2] == sport][:6])
+
+    def overrun(self, sport, dport):
+        """読まれないつながりに、知らせた窓より少し先まで送る (だめならなぜか)"""
+        self.tcp(sport, dport, 1000, 0, SYN, opt=b"\x02\x04\x05\xb4\x01\x03\x03\x07")
+        a = self.wait(sport, lambda g: g[5] & SYN, 5)
+        if not a:
+            return "no SYN-ACK"
+        # 1 バイトめで窓が半端になり、2 の wscale 乗に切りすてられる
+        self.tcp(sport, dport, 1001, a[3] + 1, ACK | PSH, b"x")
+        if not self.wait(sport, lambda g: g[4] == 1002, 5):
+            return "no ACK"
+        for at in range(1, 70000, 1000):
+            self.tcp(sport, dport, 1001 + at, a[3] + 1, ACK, b"y" * 1000)
+        g = self.wait(sport, lambda g: g[4] > 1001 + 60000, 5)
+        return None if g else "stuck at %s" % max(g[4] for g in self.got if g[2] == sport)
 
     def far_get(self, sport, path, lose=()):
         """RTT 秒はなれた相手として aios の httpd から落とす (aios が送る側): 届いたものを RTT 秒あとに見て、2 つに 1 つ
@@ -477,6 +495,26 @@ def main():
         peer.tcp(5000, 81, 5000, 0, SYN)
         g = peer.wait(5000, lambda g: True, 2)
         check("a port nobody listens on answers with a RST", g and g[5] & RST, g)
+        # TCP は 1 対 1 の番地どうしだけ: 0.0.0.0 からと、組とブロードキャストからと、そこあての SYN は捨てる (答えない)
+        n = len(peer.got)
+        for src, dst in ((bytes(4), GUEST), (b"\xff" * 4, GUEST), (b"\xe0\0\0\x01", GUEST), (b"\x0a\0\x09\xff", GUEST), (PEER, b"\xff" * 4), (PEER, b"\x0a\0\x09\xff"), (PEER, b"\xe0\0\0\x01")):
+            peer.tcp(5100, 80, 5000, 0, SYN, src=src, dst=dst)
+        time.sleep(0.5)
+        bogus = [g for g in peer.got[n:] if g[2] == 5100]
+        r = peer.fetch(5110, 0.02)
+        check("SYNs from 0.0.0.0 and to and from broadcast and multicast are dropped", not bogus and r == "hello", (bogus, r))
+        # 知らせた窓 (wscale のぶん切りすてたもの) の先まで、読まれないまま送る。相手の箱には入るので受けとる
+        r = peer.overrun(5200, 90)
+        check("data past the edge of the window that fits the buffer", r is None, r)
+        r = peer.fetch(5210, 0.02)
+        check("and the kernel lives on", r == "hello", r)
+        # 読んでいないものをのこして閉じたら、FIN でなく RST
+        peer.tcp(5300, 91, 1000, 0, SYN)
+        a = peer.wait(5300, lambda g: g[5] & SYN, 5)
+        if a:
+            peer.tcp(5300, 91, 1001, a[3] + 1, ACK | PSH, b"never read")
+        g = a and peer.wait(5300, lambda g: g[5] & (FIN | RST), 8)
+        check("closing with unread data sends a RST", g and g[5] & RST, (a, g))
         m = socket.socket(socket.AF_UNIX)
         m.connect(mon)
         m.sendall(b"system_powerdown\n")

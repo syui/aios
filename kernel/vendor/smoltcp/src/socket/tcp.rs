@@ -866,7 +866,10 @@ impl<'a> Socket<'a> {
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_ack + last_win - next_ack;
+        // aios: the peer may send past the window we advertised (a zero window probe, or a shrunk window):
+        // the edge is then behind what we have, and there is no window left (SeqNumber's subtraction panics)
+        let edge = last_ack + last_win;
+        let last_win_adjusted = if edge > next_ack { edge - next_ack } else { 0 };
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }

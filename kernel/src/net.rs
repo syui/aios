@@ -1463,6 +1463,28 @@ pub fn chan() -> usize {
     &NET as *const _ as usize
 }
 
+/// smoltcp のソケット h の送る列がいっぱいのとき: 空くまでを少し待つ (true なら、呼ぶ側がやりなおす。待たない (nb) か、t0
+/// (はじめに送ろうとした時) から timeo (SO_SNDTIMEO の ns。0 はなし) がすぎたら EAGAIN)。列が近所さがしを待っている
+/// なら false: 呼ぶ側はだまって捨てて、送ったことにする (Linux も、近所をさがすあいだにためるのは unres_qlen まで:
+/// __neigh_event_send)。3 秒たっても空かない (口が下がっている) ものも
+pub fn tx_room(h: SocketHandle, nb: bool, t0: u64, timeo: u64) -> Result<bool, i64> {
+    const EAGAIN: i64 = 11;
+    let now = crate::timer::ticks();
+    if get().is_none_or(|n| n.sockets.neighbor_pending(h)) || now >= t0 + 3 * crate::timer::HZ {
+        return Ok(false);
+    }
+    if nb {
+        return Err(-EAGAIN);
+    }
+    let end = if timeo == 0 { u64::MAX } else { t0 + (timeo / (1_000_000_000 / crate::timer::HZ)).max(1) };
+    if now >= end {
+        return Err(-EAGAIN);
+    }
+    crate::proc::sleep_until(chan(), (now + crate::timer::HZ / 20 + 1).min(end))?;
+    poll();
+    Ok(true)
+}
+
 /// パケットを出し入れし、待っている人を起こす。タイマ、割り込み、システムコールから呼ぶ
 pub fn poll() {
     let Some(n) = get() else { return };

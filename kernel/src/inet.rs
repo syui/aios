@@ -227,6 +227,16 @@ struct ErrMsg {
 
 const EE_ORIGIN_LOCAL: u8 = 1;
 
+impl Inet {
+    /// エラーの行列に入れる (sock_queue_err_skb: 受けたものとあわせて rcvbuf をこえるなら捨てる)
+    fn err_push(&mut self, m: ErrMsg) {
+        let used = self.rmem + self.errq.iter().map(|m| udp_truesize(m.data.len())).sum::<usize>();
+        if used + udp_truesize(m.data.len()) < self.rcvbuf {
+            self.errq.push_back(m);
+        }
+    }
+}
+
 /// 送るときの時刻をたのんだ TCP の送り (Linux の tcp_tx_timestamp: sendmsg の最後のバイトの skb に印をつける)
 struct TxTs {
     /// 送りの終わり (wseq の数えで、最後のバイトは end - 1)
@@ -594,6 +604,12 @@ pub fn mc_holder(family: u16) -> InetRef {
     let u = new_inet(false, 255, c.fsuid, c.fsgid, crate::ns::net().unwrap_or(0));
     u.borrow_mut().family = family;
     u
+}
+
+/// SO_RCVTIMEO と SO_SNDTIMEO (ns。0 はいつまでも。raw と ping のソケットの組の欄にも)
+pub fn timeos(u: &InetRef) -> (u64, u64) {
+    let s = u.borrow();
+    (s.rcvtimeo, s.sndtimeo)
 }
 
 /// mc_holder の組を出る (閉じるとき: ipv6_sock_mc_close と ip_mc_drop_socket)
@@ -1699,9 +1715,7 @@ fn bind6(u: &InetRef, a: &[u8]) -> R {
         s.daddr = 0;
         s.dport = 0;
     }
-    if !native {
-        ext_udp_bind(u);
-    }
+    ext_udp_bind(u);
     Ok(0)
 }
 
@@ -1761,10 +1775,24 @@ pub fn listen(u: &InetRef, backlog: u64) -> R {
 
 // ---- TCP: つなぐ ----
 
+impl Inet {
+    /// ファイアウォールが落としたデータの送りなおしをやめる (Linux の tcp_done と tcp_disconnect の tcp_clear_xmit_timers と
+    /// tcp_write_queue_purge)
+    fn fw_clear(&mut self) {
+        self.fw_hold.clear();
+        self.fw_next = 0;
+        self.fw_tries = 0;
+        self.fw_fin = false;
+    }
+}
+
 /// 時刻でやることがあるものとして覚える (tick が見る): いまの状態の時刻 (SYN_SENT ならやりなおし、fd のない
 /// FIN_WAIT2 / TIME_WAIT なら終わり) で表に入れなおす。どれでもなければ表から出す
 fn arm(u: &InetRef) {
     let mut s = u.borrow_mut();
+    if s.state == St::Close {
+        s.fw_clear();
+    }
     let mut at = match s.state {
         St::SynSent => s.syn_next,
         St::TimeWait | St::FinWait2 if s.dead => s.expires,
@@ -2943,6 +2971,7 @@ fn tcp_done(u: &InetRef) {
         s.shutdown = BOTH;
         s.peer = None;
         s.syn_next = 0;
+        s.fw_clear();
         (s.dead, s.lock_port)
     };
     if !lock_port {
@@ -2966,6 +2995,7 @@ fn destroy(u: &InetRef) {
         s.acceptq.clear();
         s.peer = None;
         s.state = St::Close;
+        s.fw_clear();
     }
     ext_close(u);
     drop_orphan(u);
@@ -3148,6 +3178,9 @@ fn tcp_disconnect(u: &InetRef) -> Result<(), i64> {
         s.peer = None;
         s.syn_next = 0;
         s.syn_tries = 0;
+        // 送っていないもの (tcp_write_queue_purge): TCP_CORK でためたものを、つぎの相手に送らない
+        s.cork_buf.clear();
+        s.fw_clear();
     }
     notify(u);
     Ok(())
@@ -4038,6 +4071,8 @@ struct Cm {
     /// SO_TIMESTAMPING (送るときの印) と SCM_TS_OPT_ID
     ts_tx: Option<u32>,
     ts_id: Option<u32>,
+    /// 待たない (O_NONBLOCK か MSG_DONTWAIT)
+    nb: bool,
 }
 
 /// 付帯データ (Linux の __sock_cmsg_send と ip_cmsg_send): cmsghdr の形、SOL_SOCKET の知らないものは EINVAL
@@ -4959,7 +4994,7 @@ fn mc4_send(u: &InetRef, cm: &Cm, data: &[u8], saddr: u32, daddr: u32, dport: u1
         udp4_mcast_deliver(0, saddr, sport, daddr, dport, data, t, tos, Rx::Loop, mp);
     }
     if t > 0 || !local {
-        ext_udp_send(u, data, daddr, dport, Some(t), tx_want(u, cm))?;
+        ext_udp_send(u, data, daddr, dport, Some(t), cm)?;
     }
     Ok(())
 }
@@ -5149,7 +5184,7 @@ fn cmsg6_dontfrag(ctl: &[u8]) -> Result<Option<bool>, i64> {
 pub fn local_error(u: &InetRef, v6: bool, to: (u128, u16), info: u32) {
     let mut s = u.borrow_mut();
     if if v6 { s.recverr6 } else { s.recverr } {
-        s.errq.push_back(ErrMsg {
+        s.err_push(ErrMsg {
             errno: EMSGSIZE as u32,
             v6,
             info,
@@ -5250,7 +5285,8 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         return Err(crate::why::inval());
     }
     // SOL_SOCKET のもの (ip6_datagram_send_ctl の __sock_cmsg_send)。skb の mark と priority
-    let cm = sock_cmsg_check(ctl, false, &u.borrow().sk, false)?;
+    let mut cm = sock_cmsg_check(ctl, false, &u.borrow().sk, false)?;
+    cm.nb = flags & MSG_DONTWAIT != 0;
     let mp = {
         let s = u.borrow();
         (cm.mark.unwrap_or(s.sk.mark), cm.prio.unwrap_or(s.priority))
@@ -5348,7 +5384,7 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
             if (limit, chunk) != (0, 0) {
                 net::frag_hint(src6, daddr, sport, dport, limit, chunk);
             }
-            ext_udp_send6(u, &data, src6, daddr, dport, Some(mh), tx_want(u, &cm))?;
+            ext_udp_send6(u, &data, src6, daddr, dport, Some(mh), &cm)?;
         }
         return Ok(len as i64);
     }
@@ -5359,7 +5395,7 @@ fn udp6_send(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         }
         let hops = u.borrow().hops6;
         let hops = if hops < 0 { None } else { Some(hops as u8) };
-        ext_udp_send6(u, &data, src6, daddr, dport, hops, tx_want(u, &cm))?;
+        ext_udp_send6(u, &data, src6, daddr, dport, hops, &cm)?;
         return Ok(len as i64);
     }
     // lo に出た: 送った時刻
@@ -5460,7 +5496,7 @@ fn udp6_icmp(u: &InetRef, data: &[u8], src6: u128, daddr: u128, dport: u16, typ:
         if s.recverr6 {
             // ICMPv6 のエラーにのるのは 1280 バイトまで (IPv6 と ICMPv6 の頭、送ったものの IPv6 と UDP の頭をのぞいた中身)
             let keep = data.len().min(1280 - 40 - 8 - 40 - 8);
-            s.errq.push_back(ErrMsg {
+            s.err_push(ErrMsg {
                 data: data[..keep].to_vec(),
                 errno: errno as u32,
                 v6: true,
@@ -5490,7 +5526,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
     }
     let corkreq = flags & MSG_MORE != 0;
     let pending = u.borrow().pending.as_ref().map(|p| (p.1, p.2, p.0.len()));
-    let (daddr, dport, cm) = if let Some((d, p, _)) = pending {
+    let (daddr, dport, mut cm) = if let Some((d, p, _)) = pending {
         (d, p, Cm::default())
     } else {
         let (d, p) = match to {
@@ -5518,6 +5554,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         let cm = sock_cmsg_check(ctl, true, &u.borrow().sk, false)?;
         (d, p, cm)
     };
+    cm.nb = flags & MSG_DONTWAIT != 0;
     let (ttl, tos) = (cm.ttl, cm.tos);
     // skb の mark と priority (付帯データの SO_MARK と SO_PRIORITY、なければソケットのもの)
     let mp = {
@@ -5614,7 +5651,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
                 return Ok(len as i64);
             }
         }
-        ext_udp_send(u, &data, daddr, dport, ttl, tx_want(u, &cm))?;
+        ext_udp_send(u, &data, daddr, dport, ttl, &cm)?;
         return Ok(len as i64);
     }
     let (sport, my_tos, my_ttl) = {
@@ -5774,7 +5811,7 @@ pub fn sk_icmp_err(u: &InetRef, e: &IcmpErr, connected: bool) {
         return;
     }
     if recverr {
-        s.errq.push_back(ErrMsg {
+        s.err_push(ErrMsg {
             data: e.data.to_vec(),
             errno: errno as u32,
             v6: e.v6,
@@ -5842,7 +5879,7 @@ fn icmp_err_udp(u: &InetRef, e: &IcmpErr, saddr: u32, dport: u16) {
     {
         let mut s = u.borrow_mut();
         if s.recverr {
-            s.errq.push_back(ErrMsg {
+            s.err_push(ErrMsg {
                 data: e.data.to_vec(),
                 errno: errno as u32,
                 typ: e.typ,
@@ -6053,11 +6090,10 @@ fn tx_push(u: &InetRef, (tx, key): (u32, u32), v6: bool, ends: (u128, u128), dev
     {
         let mut s = u.borrow_mut();
         for (bit, info) in [(TS_TX_SCHED, 1), (TS_TX_SOFTWARE, 0)] {
-            let used = s.rmem + s.errq.iter().map(|m| udp_truesize(m.data.len())).sum::<usize>();
-            if tx & bit == 0 || used + udp_truesize(data.len()) >= s.rcvbuf {
+            if tx & bit == 0 {
                 continue;
             }
-            s.errq.push_back(ErrMsg {
+            s.err_push(ErrMsg {
                 data: data.clone(),
                 errno: 42, // ENOMSG
                 v6,
@@ -6206,16 +6242,12 @@ fn tcp_ts_push(u: &InetRef, info: u32, end: u32, data: Vec<u8>, dev: u32) {
     let id = flags & TS_OPT_ID != 0;
     let key = if id { end.wrapping_sub(1).wrapping_sub(s.sk.tskey) } else { 0 };
     let data = if tsonly { Vec::new() } else { data };
-    let used = s.rmem + s.errq.iter().map(|m| udp_truesize(m.data.len())).sum::<usize>();
-    if used + udp_truesize(data.len()) >= s.rcvbuf {
-        return;
-    }
     let (src, dst) = match ends(&s, false) {
         crate::nfhook::Ends::V4(a, b) => (a as u128, b as u128),
         crate::nfhook::Ends::V6(a, b) => (a, b),
     };
     let v6 = s.v6;
-    s.errq.push_back(ErrMsg {
+    s.err_push(ErrMsg {
         data,
         errno: 42, // ENOMSG
         v6,
@@ -6455,7 +6487,7 @@ pub fn send(u: &InetRef, src: Src, len: usize, to: Option<&[u8]>, ctl: &[u8], fl
     }
     // UDP: 送る前に autobind (Linux の inet_send_prepare)
     autobind(u)?;
-    let r = udp_send(u, &src, len, to, ctl, flags);
+    let r = udp_send(u, &src, len, to, ctl, if nonblock { flags | MSG_DONTWAIT } else { flags });
     // UDP は長さ 0 のものも (ip_append_data の長さは UDP の頭をふくむ)
     if zc && r.is_ok() {
         zc_notify(u);
@@ -6617,7 +6649,7 @@ pub fn poll_mask(u: &InetRef) -> u32 {
         if s.ext.is_some() {
             if let Some(h) = s.ext {
                 let t = tcp_sock(h);
-                if t.can_recv() || (!t.may_recv() && t.state() != tcp::State::SynSent) {
+                if t.recv_queue() as i64 >= target || (!t.may_recv() && t.state() != tcp::State::SynSent) {
                     m |= POLLIN | POLLRDNORM;
                 }
             }
@@ -7760,7 +7792,17 @@ fn tcp_close(u: &InetRef) {
         destroy(u);
         return;
     }
-    if u.borrow().ext.is_some() {
+    let ext = u.borrow().ext;
+    if let Some(h) = ext {
+        // 読んでいないものがあるか SO_LINGER の 0 なら、FIN でなく RST (つなぐ途中はなにも送らない: net::orphan)
+        let t = tcp_sock(h);
+        let now = {
+            let s = u.borrow();
+            s.linger && s.linger_secs == 0
+        };
+        if (t.recv_queue() > 0 || now) && t.state() != tcp::State::SynSent {
+            t.abort();
+        }
         destroy(u);
         return;
     }
@@ -8650,32 +8692,73 @@ fn ext_sync(u: &InetRef) {
     }
 }
 
+/// ext_recv が読んだもの
+fn ext_got(u: &InetRef, got: Vec<u8>) -> Recv {
+    let mut r = Recv::new();
+    r.ret = got.len();
+    r.data = got;
+    // 受けた時刻 (tcp_recv_timestamp): smoltcp は受けたときの時刻を持たないので、読んだときの時刻
+    let s = u.borrow();
+    if r.ret > 0 && s.sk.netstamp() {
+        crate::socket::rx_cmsgs(&s.sk, crate::timer::epoch_ns(), None, None, &mut r.cmsgs);
+    }
+    drop(s);
+    r
+}
+
 fn ext_recv(u: &InetRef, len: usize, flags: u64, nonblock: bool) -> Result<Recv, i64> {
     let nb = nonblock || flags & MSG_DONTWAIT != 0;
     let peek = flags & MSG_PEEK != 0;
     let mut end = None;
+    // 待つのは、SO_RCVLOWAT か、MSG_WAITALL ならみなそろうまで (sock_rcvlowat)
+    let target = rcvlowat(&u.borrow(), flags & MSG_WAITALL != 0, len).min(len);
+    let mut got: Vec<u8> = Vec::new();
     loop {
         ext_sync(u);
-        let Some(h) = u.borrow().ext else { return Err(-ENOTCONN) };
+        let Some(h) = u.borrow().ext else {
+            if got.is_empty() {
+                return Err(-ENOTCONN);
+            }
+            return Ok(ext_got(u, got));
+        };
         let t = tcp_sock(h);
+        let mut more = false;
         if t.can_recv() {
-            let mut buf = alloc::vec![0u8; len.min(EXT_RX)];
-            let k = if peek { t.peek_slice(&mut buf) } else { t.recv_slice(&mut buf) }.map_err(|_| -ECONNRESET)?;
-            buf.truncate(k);
+            let k = got.len();
+            // 見るだけなら、はじめから
+            let at = if peek { 0 } else { k };
+            got.resize(at + (len - at).min(EXT_RX), 0);
+            let r = if peek { t.peek_slice(&mut got[at..]) } else { t.recv_slice(&mut got[at..]) };
+            let Ok(n) = r else {
+                got.truncate(k);
+                if k == 0 {
+                    return Err(-ECONNRESET);
+                }
+                return Ok(ext_got(u, got));
+            };
+            got.truncate(at + n);
             if !peek {
                 ext_grow(h);
                 net::poll();
             }
-            let mut r = Recv::new();
-            r.ret = if flags & MSG_TRUNC != 0 { k } else { buf.len() };
-            r.data = buf;
-            // 受けた時刻 (tcp_recv_timestamp): smoltcp は受けたときの時刻を持たないので、読んだときの時刻
+            more = !peek && tcp_sock(h).can_recv();
+        }
+        if got.len() >= target || (peek && got.len() >= t.recv_capacity()) {
+            return Ok(ext_got(u, got));
+        }
+        if more {
+            continue;
+        }
+        if !got.is_empty() {
+            // 少しは読めた: つづきが来ないなら、そこまで
             let s = u.borrow();
-            if k > 0 && s.sk.netstamp() {
-                crate::socket::rx_cmsgs(&s.sk, crate::timer::epoch_ns(), None, None, &mut r.cmsgs);
-            }
+            let stop = nb || !t.may_recv() || s.err != 0 || s.shutdown & RCV != 0;
+            let timeo = s.rcvtimeo;
             drop(s);
-            return Ok(r);
+            if stop || wait(net::chan(), timeo, 0, &mut end).is_err() {
+                return Ok(ext_got(u, got));
+            }
+            continue;
         }
         // Linux の tcp_recvmsg_locked の順: FIN が届いていれば 0、エラー、それから shutdown
         if u.borrow().done && !t.may_recv() {
@@ -8939,11 +9022,12 @@ fn ext_udp_bind(u: &InetRef) {
         return;
     }
     let Some(n) = net::get() else { return };
-    let boxed = |n, bytes| udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; n], alloc::vec![0; bytes]);
+    let boxed = |n, bytes| Ok::<_, i64>(udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; n], crate::heap::try_vec(bytes, true)?));
     // どちらも IPv6 のいちばん大きいデータグラム (65527) が入るように。受けるほうは、読み手が起きるまでにつづけて来る分も
     // (Linux の rcvbuf は 212992)
-    let sock = udp::Socket::new(boxed(128, 128 * 1024), boxed(16, 64 * 1024));
-    let h = n.sockets.add(sock);
+    // (物理メモリが足りなければ、外との口なしで)
+    let (Ok(rx), Ok(tx)) = (boxed(128, 128 * 1024), boxed(16, 64 * 1024)) else { return };
+    let h = n.sockets.add(udp::Socket::new(rx, tx));
     if udp_sock(h).bind(IpListenEndpoint { addr: None, port }).is_err() {
         n.sockets.remove(h);
         return;
@@ -8993,7 +9077,7 @@ fn ext_udp_pull(u: &InetRef) {
             _ => continue,
         };
         // connect したものは、その相手からのものだけ
-        if s.state == St::Established && s.dport != 0 && (s.dport != meta.endpoint.port || (d.v6.is_some() && s.daddr6 != d.v6.unwrap().0)) {
+        if s.state == St::Established && s.dport != 0 && (s.dport != meta.endpoint.port || d.v6.map_or(s.daddr != d.from.0, |v| s.daddr6 != v.0)) {
             continue;
         }
         // フィルター (eth0 から。pkt_type は 255.255.255.255 あてなら PACKET_BROADCAST)
@@ -9020,32 +9104,54 @@ fn ext_udp_pull(u: &InetRef) {
     }
 }
 
-fn ext_udp_send(u: &InetRef, data: &[u8], daddr: u32, dport: u16, ttl: Option<u8>, ts: Option<(u32, u32)>) -> Result<(), i64> {
+fn ext_udp_send(u: &InetRef, data: &[u8], daddr: u32, dport: u16, ttl: Option<u8>, cm: &Cm) -> Result<(), i64> {
     if u.borrow().ext.is_none() {
         ext_udp_bind(u);
     }
-    let Some(h) = u.borrow().ext else { return Ok(()) };
-    let ep = IpEndpoint::new(IpAddress::Ipv4(ipv4(daddr)), dport);
-    if let Some(t) = ttl {
-        udp_sock(h).set_hop_limit(Some(t));
+    if u.borrow().ext.is_none() {
+        return Ok(());
     }
-    udp_sock(h).send_slice(data, ep).map_err(|_| -EAGAIN)?;
-    tx_wait(u, ts, false, daddr as u128, dport);
-    net::poll();
+    let ep = IpEndpoint::new(IpAddress::Ipv4(ipv4(daddr)), dport);
+    if ext_udp_put(u, data, ep.into(), ttl.map(Some), cm.nb)? {
+        tx_wait(u, tx_want(u, cm), false, daddr as u128, dport);
+        net::poll();
+    }
     Ok(())
 }
 
+/// smoltcp の UDP のソケットの送る列に入れる (hops は、Some なら TTL を決めてから)。いっぱいなら空くのを待つ
+/// (sock_alloc_send_skb の sock_wait_for_wmem。nb なら EAGAIN、SO_SNDTIMEO もそこまで)。false は、もう送れない (閉じた) か、
+/// 近所さがしのあいだにためきれない (捨てて、送ったことにする: net::tx_room)
+fn ext_udp_put(u: &InetRef, data: &[u8], meta: udp::UdpMetadata, hops: Option<Option<u8>>, nb: bool) -> Result<bool, i64> {
+    let t0 = ticks();
+    loop {
+        let Some(h) = u.borrow().ext else { return Ok(false) };
+        if let Some(t) = hops {
+            udp_sock(h).set_hop_limit(t);
+        }
+        if udp_sock(h).send_slice(data, meta).is_ok() {
+            return Ok(true);
+        }
+        let timeo = u.borrow().sndtimeo;
+        if !net::tx_room(h, nb, t0, timeo)? {
+            return Ok(false);
+        }
+    }
+}
+
 /// IPv6 の外への UDP (udpv6_sendmsg の ip6_dst_lookup のあと): 送り元を決めて smoltcp から
-fn ext_udp_send6(u: &InetRef, data: &[u8], src: u128, daddr: u128, dport: u16, hops: Option<u8>, ts: Option<(u32, u32)>) -> Result<(), i64> {
+fn ext_udp_send6(u: &InetRef, data: &[u8], src: u128, daddr: u128, dport: u16, hops: Option<u8>, cm: &Cm) -> Result<(), i64> {
     if u.borrow().ext.is_none() {
         ext_udp_bind(u);
     }
-    let Some(h) = u.borrow().ext else { return Err(-ENETUNREACH) };
+    if u.borrow().ext.is_none() {
+        return Err(-ENETUNREACH);
+    }
     let meta = smoltcp::socket::udp::UdpMetadata { endpoint: IpEndpoint::new(ip6(daddr), dport), local_address: Some(ip6(src)), meta: Default::default() };
-    udp_sock(h).set_hop_limit(hops);
-    udp_sock(h).send_slice(data, meta).map_err(|_| -EAGAIN)?;
-    tx_wait(u, ts, true, daddr, dport);
-    net::poll();
+    if ext_udp_put(u, data, meta, Some(hops), cm.nb)? {
+        tx_wait(u, tx_want(u, cm), true, daddr, dport);
+        net::poll();
+    }
     Ok(())
 }
 
