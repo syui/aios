@@ -1,0 +1,284 @@
+{
+ "title": "惑星が 太陽をまわる",
+ "needs": {
+  "rustc": "cargo",
+  "cc": "base-devel"
+ },
+ "steps": [
+  {
+   "chapter": "太陽の ひっぱる力",
+   "file": "planet.rs",
+   "say": "こんにちは、アイだよ。きょうは、太陽のまわりを、地球にまわってもらうの。いっしょに作ろうね。"
+  },
+  {
+   "say": "まずは、使う道具をよぶよ。それから、太陽がどれくらい強くひっぱるかを、決めておくね。",
+   "old": "",
+   "new": [
+    "use std::io::Write;",
+    "use std::thread::sleep;",
+    "use std::time::Duration;",
+    "",
+    "const GM: f64 = 0.0002959; // 太陽が ひっぱる強さ",
+    ""
+   ]
+  },
+  {
+   "say": "つぎは、惑星。名前と色と、いまいる場所と、いまの速さをもってるの。",
+   "old": "const GM: f64 = 0.0002959; // 太陽が ひっぱる強さ",
+   "new": [
+    "const GM: f64 = 0.0002959; // 太陽が ひっぱる強さ",
+    "",
+    "#[derive(Default)]",
+    "struct Planet {",
+    "    name: &'static str,",
+    "    color: u8,",
+    "    x: f64,",
+    "    y: f64,",
+    "    vx: f64,",
+    "    vy: f64,",
+    "    path: Vec<(f64, f64)>,",
+    "    year: f64,",
+    "}"
+   ]
+  },
+  {
+   "say": "あたらしい惑星は、太陽からちょっとはなして置くよ。はじめは、じっと止まってることにするね。",
+   "old": [
+    "    year: f64,",
+    "}"
+   ],
+   "new": [
+    "    year: f64,",
+    "}",
+    "",
+    "impl Planet {",
+    "    fn new(name: &'static str, far: f64, color: u8) -> Planet {",
+    "        let speed = 0.0;",
+    "        Planet {",
+    "            name,",
+    "            color,",
+    "            x: far,",
+    "            vy: speed,",
+    "            ..Default::default()",
+    "        }",
+    "    }",
+    "}"
+   ]
+  },
+  {
+   "say": "どうやって動くかを書くよ。まず、太陽までの遠さをはかって、ひっぱられる力を計算するの。",
+   "old": [
+    "        }",
+    "    }",
+    "}"
+   ],
+   "new": [
+    "        }",
+    "    }",
+    "",
+    "    fn step(&mut self, day: f64) {",
+    "        let r = self.x.hypot(self.y);",
+    "        if r < 0.1 {",
+    "            println!(\"\\x1b[H{}が、太陽に おちた！\", self.name);",
+    "            std::process::exit(1);",
+    "        }",
+    "        let pull = GM / (r * r);",
+    "    }",
+    "}"
+   ]
+  },
+  {
+   "say": "ここが、だいじなところ。遠さが2倍になると、ひっぱる力は、4分の1になるんだよ。",
+   "find": "let pull = GM / (r * r);"
+  },
+  {
+   "say": "ひっぱられると、速さが変わる。速さのぶんだけ、前にすすむ。動きかたは、これでぜんぶ！",
+   "old": "        let pull = GM / (r * r);",
+   "new": [
+    "        let pull = GM / (r * r);",
+    "        self.vx -= pull * self.x / r;",
+    "        self.vy -= pull * self.y / r;",
+    "        let old = self.y;",
+    "        self.x += self.vx;",
+    "        self.y += self.vy;"
+   ]
+  },
+  {
+   "say": "通ったところを、おぼえておくね。ぐるっと1周したら、何日かかったかも、はかっちゃおう。",
+   "old": [
+    "        self.y += self.vy;",
+    "    }"
+   ],
+   "new": [
+    "        self.y += self.vy;",
+    "        self.path.push((self.x, self.y));",
+    "        if old < 0.0 && self.y >= 0.0 && self.year == 0.0 {",
+    "            self.year = day + old / (old - self.y);",
+    "        }",
+    "    }"
+   ]
+  },
+  {
+   "chapter": "絵にする",
+   "say": "こんどは、絵をかくところ。まっくらな空を用意して、好きな場所に、しるしを置けるようにするよ。",
+   "old": [
+    "        }",
+    "    }",
+    "}"
+   ],
+   "new": [
+    "        }",
+    "    }",
+    "}",
+    "",
+    "fn draw(planets: &[Planet]) {",
+    "    let mut sky = vec![vec![\" \".to_string(); 47]; 23];",
+    "    let mut put = |x: f64, y: f64, mark: &str, color: u8| {",
+    "        let row = (11.0 - y * 10.0).round() as usize;",
+    "        let col = (23.0 + x * 20.0).round() as usize;",
+    "        sky[row][col] = format!(\"\\x1b[{color}m{mark}\\x1b[0m\");",
+    "    };",
+    "}"
+   ]
+  },
+  {
+   "say": "通ったところは、点々。まんなかが太陽で、惑星は、まる。",
+   "old": [
+    "        sky[row][col] = format!(\"\\x1b[{color}m{mark}\\x1b[0m\");",
+    "    };",
+    "}"
+   ],
+   "new": [
+    "        sky[row][col] = format!(\"\\x1b[{color}m{mark}\\x1b[0m\");",
+    "    };",
+    "",
+    "    for p in planets {",
+    "        for &(x, y) in &p.path {",
+    "            put(x, y, \".\", p.color);",
+    "        }",
+    "    }",
+    "    put(0.0, 0.0, \"@\", 93);",
+    "    for p in planets {",
+    "        put(p.x, p.y, \"O\", p.color);",
+    "    }",
+    "}"
+   ]
+  },
+  {
+   "say": "できた空を、ぱっと出すよ。1周した惑星は、上に、何日かかったかも書くね。",
+   "old": [
+    "        put(p.x, p.y, \"O\", p.color);",
+    "    }",
+    "}"
+   ],
+   "new": [
+    "        put(p.x, p.y, \"O\", p.color);",
+    "    }",
+    "",
+    "    print!(\"\\x1b[H\");",
+    "    for p in planets.iter().filter(|p| p.year > 0.0) {",
+    "        print!(\"{} {:.1}日 \", p.name, p.year);",
+    "    }",
+    "    let lines: Vec<String> = sky.iter().map(|l| l.concat()).collect();",
+    "    print!(\"\\n{}\", lines.join(\"\\n\"));",
+    "    std::io::stdout().flush().unwrap();",
+    "}"
+   ]
+  },
+  {
+   "say": "さいごに、地球をひとつ置いて、1日ずつ、すすめるよ。",
+   "old": [
+    "    std::io::stdout().flush().unwrap();",
+    "}"
+   ],
+   "new": [
+    "    std::io::stdout().flush().unwrap();",
+    "}",
+    "",
+    "fn main() {",
+    "    let mut planets = vec![",
+    "        Planet::new(\"地球\", 1.0, 94),",
+    "    ];",
+    "    for day in 0.. {",
+    "        for p in &mut planets {",
+    "            p.step(day as f64);",
+    "        }",
+    "        draw(&planets);",
+    "        if planets.iter().all(|p| p.year > 0.0) {",
+    "            break;",
+    "        }",
+    "        sleep(Duration::from_millis(40));",
+    "    }",
+    "}"
+   ]
+  },
+  {
+   "chapter": "あれ、おちちゃった",
+   "say": "できた！ じゃあ、機械のことばに、なおしてもらうね。",
+   "run": "rustc -O planet.rs"
+  },
+  {
+   "say": "うまくいったみたい。うごかしてみるよ！",
+   "run": "./planet",
+   "live": true,
+   "fails": true,
+   "talk": "あれ？ あれれ？ 太陽に、すいこまれていくよ！",
+   "wait": 1
+  },
+  {
+   "say": "おちちゃった……。そっか、じっと止まってたら、ひっぱられて、まっすぐおちるだけなんだ。",
+   "find": "let speed = 0.0;"
+  },
+  {
+   "chapter": "横に はしらせる",
+   "say": "じゃあ、横に走らせてあげるね。おちるのと、ちょうどつりあう速さが、この式なの。",
+   "old": "let speed = 0.0;",
+   "new": "let speed = (GM / far).sqrt();",
+   "run": "rustc -O planet.rs"
+  },
+  {
+   "say": "もういっかい！",
+   "run": "./planet",
+   "live": true,
+   "talk": "みて、まわってる！ 地球はね、いまも、ずっとおちつづけてるの。でも、横にも走ってるから、いつまでも、太陽にぶつからないんだよ。"
+  },
+  {
+   "say": "1周するのに、365.3日。ほんものの1年と、おなじになった！",
+   "find": "地球 365.3日",
+   "output": true,
+   "wait": 1
+  },
+  {
+   "chapter": "水星と 金星も",
+   "say": "うちがわの、水星と金星も、よんであげよう。遠さと色を、書くだけだよ。",
+   "old": "    let mut planets = vec![",
+   "new": [
+    "    let mut planets = vec![",
+    "        Planet::new(\"水星\", 0.387, 97),",
+    "        Planet::new(\"金星\", 0.723, 95),"
+   ],
+   "run": "rustc -O planet.rs"
+  },
+  {
+   "say": "3つ、いっしょに、しゅっぱつ！",
+   "run": "./planet",
+   "live": true,
+   "talk": "いちばんうちがわの水星が、いちばん速いね。太陽に近いと、強くひっぱられるから、速く走らないと、おちちゃうの。"
+  },
+  {
+   "say": "水星は88日、金星は225日、地球は365日で1周。これも、ほんものと、ほとんどおなじ！",
+   "find": "水星 88.3日 金星 224.7日 地球 365.3日",
+   "output": true,
+   "wait": 1
+  },
+  {
+   "chapter": "おしまい",
+   "say": "太陽がひっぱって、惑星が走る。それだけで、太陽系ができちゃった。すごいね！",
+   "find": "let pull = GM / (r * r);"
+  },
+  {
+   "say": "このプログラムは、とっておくから、遠さや速さを変えて、あそんでみてね。みてくれて、ありがとう！",
+   "wait": 2
+  }
+ ]
+}

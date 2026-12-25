@@ -1203,6 +1203,7 @@ fn remove_with(names: &[String], check_deps: bool) {
 
 fn refresh(repos: &[Repo]) {
     fs::create_dir_all(format!("{}/sync", DBPATH)).unwrap_or_else(|e| die(e));
+    let mut why = None;
     for r in repos {
         let at = format!("{}/sync/{}.db", DBPATH, r.name);
         // 中身の決まった db は、もう同じものがあれば取ってこない
@@ -1231,8 +1232,12 @@ fn refresh(repos: &[Repo]) {
             Err(e) => {
                 eprintln!("error: failed to update {} ({})", r.name, e);
                 NOT_UPDATED.store(true, std::sync::atomic::Ordering::Relaxed);
+                why = why.or_else(|| http::why(r.servers.first()?, &e));
             }
         }
+    }
+    if let Some(w) = why {
+        eprintln!("why: {}", w);
     }
 }
 
@@ -1526,7 +1531,8 @@ fn sync_install(repos: &[Repo], targets: &[String], explicit: &[String]) {
             r.unwrap_or_else(|e| {
                 // リポジトリには新しい版だけがあるので、404 はたいてい、手元のデータベースが古い
                 let old = if e.to_string().ends_with("HTTP 404") { "\nthe database here may be older than the repository: run aipkg -Sy and try again" } else { "" };
-                die(format!("{}: {}{}", file, e, old))
+                let why = repos[*ri].servers.first().and_then(|s| http::why(s, &e)).map_or(String::new(), |w| format!("\nwhy: {}", w));
+                die(format!("{}: {}{}{}", file, e, old, why))
             });
         }
         // replaces: 置きかえられる古いパッケージ (入っていれば) を外してから入れる (同じファイルを持っているので)

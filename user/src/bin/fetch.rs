@@ -26,8 +26,7 @@ fn main() {
         let n = std::fs::metadata(path).map_or(0, |m| m.len());
         m.finish(n);
         if let Err(e) = r {
-            eprintln!("fetch: {}", e);
-            std::process::exit(1);
+            fail(url, e);
         }
         return;
     }
@@ -35,9 +34,14 @@ fn main() {
         Ok(b) => {
             std::io::stdout().write_all(&b).ok();
         }
-        Err(e) => {
-            eprintln!("fetch: {}", e);
-            std::process::exit(1);
-        }
+        Err(e) => fail(url, e),
     }
+}
+
+fn fail(url: &str, e: std::io::Error) -> ! {
+    eprintln!("fetch: {}", e);
+    if let Some(w) = http::why(url, &e) {
+        eprintln!("fetch: why: {}", w);
+    }
+    std::process::exit(1)
 }

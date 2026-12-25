@@ -47,7 +47,7 @@ base に入っているのは、打つための基本のものだけ。ほかは
 | `aish-notify` | aish-notify | ツールだけ: `notify` (`text` を画面の右上のカードに。`by` が atproto の handle ならアバターも、`id` で同じ場所に上書き、`keep` で時間では消さない、`live` で録画中・配信中にも、`kind` (ok error warn busy) でアイコンと色、`progress` で進みぐあいの棒、`clear` で消す (`all` でみな)、`list` でさいごの知らせ、`size` でカードの大きさ、`follow` でその人たちの投稿を出しつづけ、`wait_ms` で次の知らせ (コメントなど) を待つ。カードに出なければ `shown: false` と `why`)。出すのは ainotify (doc/hw.md の「知らせ」)。`voice` と `desk` とこれは、部屋を選んでいても外のプラグインで動く (声と知らせは外の机に出る) |
 | `aish-video` | aish-video | ツールだけ: `video` (画面の録画を、あとで編集しやすく残す。何も渡さなければ、いまのようす。`record: true` ではじめ (`seconds` で自分で終わる。既定 600)、`stop: true` でとめる。とめるのは、ここではじめたものだけ。`chapter` でいまのところから章、`last` (さいごの何秒) か `from` と `to` で切りぬき、`look: true` で 1 コマの絵 (`at` でその時刻)、`file` でどの動画か)。配信をはじめる・とめるのは、いつも人。するのは aivideo (doc/hw.md の「録画と配信」) |
 | `aish-desk` | aish-desk | ツールだけ: `desk` (画面を見て、窓とマウスとキーボードを使う。何も渡さなければ窓の一覧。`do` は sway の書き方の操作 (`exec firefox`、`move container to workspace number 2`)、`win` はどの窓か (id か、app か題の一部)、`move` `click` `drag` `scroll` はマウス、`text` `keys` は作業中の窓に、`say` は画面の下のことば (`voice: true` なら声でも。言った字から色がつく)、`mark` は「ここ」と見せる光るわく、`shot` は画面の絵。`find` は端末 (aiterm) に見えている字で場所を言い、そこをかこむ (`find: "fn main() {"`。`click: []` なら押す。何行でもよく、字下げと vim の行番号のちがいは気にしない)。1 度に、この順で)。場所はみな、さいごに見せた絵の画素で言い、答えもそれで来る。絵は MCP の image として渡るので、AI がそのまま見られる。ポインタはすべって動き、字は 1 字ずつ入る (配信で、何をしているか分かるように)。人がマウスかキーボードを使ったら、そこで止まる。使うのは aiwm の口 (doc/hw.md の「画面を外から使う」) |
-| `aish-sys` | aish-sys | aios の様子: ツール `health` (いまの見たて: `aios health --json`。1 つずつ ok / info / warn / crit と、次に使う道具) `events` (いつ、何が起きたか: `aios log`。`why` でサービスのしくじりのわけ: `aios why`) `sys` (まとめ) `procs` (CPU / メモリの順) `kmsg` (カーネルのメッセージ、/proc/kmsg) `log` (サービスのログ) `bkl` (コマンドを動かして大きなロックを測る) `strace` (コマンドを動かしてシステムコールを kmsg から) `threads` (/proc/ai/threads: 眠っているスレッドが何をどれだけ待っているか) `hang` (プロセスがなぜ止まっているかの見立て。pid も name もなければ、みなからあやしいものを探す) `stack` (呼び出しの並び。.eh_frame でたどり、名前のないところは近くの文字列) `watch` (aiwatch が見つけたもの: 起こしが消えた、起こしすぎ、大きなロックの混雑) `fw` (ファイアウォール: /proc/ai/fw の基の鎖と決まりごとの当たった数と式 (nft --debug=netlink の形)、落としたもの (どのパケットをどのフックのどの決まりが)、conntrack。`trace` でパケットを流さずにいまの決まりの道を試す (`in eth0 tcp 10.0.2.2:40000 10.0.2.15:22 syn`)、`nft: true` で nft -a list ruleset も)。M-s でまとめを出す |
+| `aish-sys` | aish-sys | aios の様子: ツール `health` (いまの見たて: `aios health --json`。1 つずつ ok / info / warn / crit と、次に使う道具) `net` (つながるか、だめならどこで止まっているか: `aios net --json`) `events` (いつ、何が起きたか: `aios log`。`why` でサービスのしくじりのわけ: `aios why`) `sys` (まとめ) `procs` (CPU / メモリの順) `kmsg` (カーネルのメッセージ、/proc/kmsg) `log` (サービスのログ) `bkl` (コマンドを動かして大きなロックを測る) `strace` (コマンドを動かしてシステムコールを kmsg から) `threads` (/proc/ai/threads: 眠っているスレッドが何をどれだけ待っているか) `hang` (プロセスがなぜ止まっているかの見立て。pid も name もなければ、みなからあやしいものを探す) `stack` (呼び出しの並び。.eh_frame でたどり、名前のないところは近くの文字列) `watch` (aiwatch が見つけたもの: 起こしが消えた、起こしすぎ、大きなロックの混雑) `fw` (ファイアウォール: /proc/ai/fw の基の鎖と決まりごとの当たった数と式 (nft --debug=netlink の形)、落としたもの (どのパケットをどのフックのどの決まりが)、conntrack。`trace` でパケットを流さずにいまの決まりの道を試す (`in eth0 tcp 10.0.2.2:40000 10.0.2.15:22 syn`)、`nft: true` で nft -a list ruleset も)。M-s でまとめを出す |
 | `aish-pkg` | aish-sys | パッケージを最新に: ツール `pkg_check` `pkg_edit` `pkg_build` `pkg_fetch` `pkg_test` `pkg_scan` `pkg_rebuild` `pkg_update` `pkg_deps` `pkg_push` `pkg_info` (パッケージの身の上: source、作り方、作った記録、ai/repo の版を 1 つの JSON に) `pkg_image` (docker/ などの `ghcr.io/…:TAG@sha256:…` を ghcr.io のいちばん新しいタグと digest とくらべ、`update` で書きかえる)、M-p で check、`aish-pkg` のコマンドでも。くわしくは doc/pkg.md |
 | `aish-claude` | aish-ai | 見つからなかったコマンドの行を `claude -p` に渡し、答えを端末に出す (claude があれば。人が打つときだけ。`AISH_CLAUDE=0` で止める。`AISH_AI=local` なら aish-local にゆずる)。aios の Claude Code は `/etc/claude-code/managed-mcp.json` で `aish --mcp` を使う |
 | `aish-local` | aish-ai | aish-claude のうしろで、claude が答えなかったとき (ない、`AISH_CLAUDE=0`、`AISH_AI=local`) に、見つからなかったコマンドの行を llama-server (このマシンの AI。`AISH_LOCAL_URL`、既定 `http://127.0.0.1:8080`) の `/v1/chat/completions` に渡し、答えを届いたところから端末に出す (Ctrl-C で止まる)。答えるだけでコマンドは動かさない。15 分以内の 4 つまでのやりとりを `~/.cache/ai.syui.os/sh/local.json` に残して続けて話す。動いていなければふつうの command not found (`/var/lib/ai/model.gguf` があれば起こし方を 1 度だけ)。前置きは `AISH_LOCAL_SYSTEM` (空なら前置きなし)、`AISH_LOCAL=0` で止める。`aios mcp` が `~/mcp` をマウントしていれば、そのツール (`AISH_LOCAL_TOOLS`: `~/mcp` からのパス。既定はアイの記憶を読むだけの aigpt の `read_core`・`read_identity`・`read_memory`) を OpenAI の tools で渡し、モデルが呼べば動かして答えを返す (4 回まで) |
@@ -222,13 +222,30 @@ claude mcp add aish -- aish --mcp     # Claude Code から
 - `run` がしくじったら、そこで止まる。しくじるところを見せるなら `fails: true` (うまくいったら、止まる)
 - `chapter` は、録画か配信をしているとき、そこからの章になる (`aivideo chapter`)。話のくぎりが、そのまま動画の目次と、切るところになる。
   していなければ、そう `note` に書いて、実演はつづく
+- `live: true` の `run` は、ソースの右の、本物の端末の窓で動かす: 動く絵や、色のあるもの (ふつうの `run` は、出た行を下の窓に並べるだけ)。終わっても、
+  つぎの `run` まで、そのまま見せておく。`talk` は、動いているあいだに言うこと (動く絵の説明)。すぐにしくじったら、言わない。`live` は、ツール `vim` の
+  `run` にも使える (`out` は、窓に見えているもの)
 - `find` は vim の中身から。`output: true` なら、動かしたものの出力 (下の窓) から
 - 答えは `done` `of` と、動かしたものの `runs`。50 秒より長ければ `running: true` で返し、実演はつづく。何も渡さない `demo` で、つづきを待つ。
   そのあいだ `vim` は使えない。`stop: true` でやめる (打っているとちゅうなら、それが終わってから)
 - 見せているあいだ、端末の字を大きくする: 窓に 96 桁と 26 行が入るところまで (`font` で画素を言えば、それに。0 なら変えない)。終わるか、
   しくじるか、やめたら、もとの大きさに戻す。大きい画面を配信で縮めても読めるように
 - aivoice がないか、声がしくじれば、字幕だけで読む時間をおいて進む。aiwm がなければ (ssh の先の vim など)、わくと字幕なしで。どちらも `note` に
-- テスト: `test/aish-vim.py` (本物の vim と、にせの画面と声)
+- テスト: `test/aish-vim.py` (本物の vim と、にせの画面と声)。下の台本も、はじめから終わりまで動かす
+
+#### 台本 (script)
+
+`{"script": "planet"}` なら、`/usr/share/aish/demo/planet.json` (もとは `shell/vim/demo/`) を、そのまま見せる。端末からなら `plugin aish-vim` のあと `tool demo script=planet`
+(aish-vim は、AI が使うときだけ読まれる。やめるのは `tool demo stop=true`)。
+
+- 中は、上と同じ引数の JSON。何行もある `old` `new` `find` は、行の並びで書ける。`needs` は、いるコマンドと、それの入ったパッケージ
+  (`{"rustc": "cargo"}`)。なければ、何も見せないうちに言う。`font` や `pace` を渡せば、台本のものより先
+- 作るファイルは `~/demo/planet` に (もうあれば `planet-2`、`planet-3`)。前に作ったものには、さわらない。答えの `dir` が、その場所
+- 自分の台本は、ファイルで: `script=./hoshi.json`。せりふだけ変えたいときも、写して直せばよい
+
+| 台本 | 見せるもの |
+| --- | --- |
+| `planet` | 惑星が太陽をまわる。重力の式と、横に走る速さだけの Rust 1 つ。はじめは速さを 0 にして、太陽におとしてみせる。1 周は 88.3 日、224.7 日、365.3 日 (ほんものは 88.0、224.7、365.3) |
 
 ## プロトコル (版 2)
 

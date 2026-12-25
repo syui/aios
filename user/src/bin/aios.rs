@@ -37,6 +37,9 @@
 //                              カーネルの値 (sysctl) を順に変えて CMD を N 回 (既定 3) ずつ動かし、かかった時間の
 //                              まんなかでくらべる。終わったら元の値に戻す。--apply でいちばん速かった値を
 //                              /etc/aios.json の sysctl に書いて aios apply する (root)
+//   aios net [HOST[:PORT] | URL | :PORT] [--json] [-t SEC]
+//                              つながるか。だめなら、口、番地、道、ゲートウェイ、DNS、つなぐ、TLS、HTTP のどこで止まっているか
+//                              (netcheck.rs)。:PORT は、この機械のそのポートをだれが聞いているか
 //   aios mcp [-q] [DIR] | mcp -r [DIR] | mcp -u [DIR]
 //                              MCP サーバー (Claude の /etc/claude-code/managed-mcp.json と、自分で足す
 //                              ~/.config/ai.syui.os/mcp.json) を mcpfs で DIR (既定 ~/mcp) にマウントする / しなおす / 外す
@@ -45,12 +48,17 @@
 mod config;
 #[path = "../lib/crashcmd.rs"]
 mod crashcmd;
+#[path = "../lib/http.rs"]
+#[allow(dead_code)]
+mod http;
 #[path = "../lib/image.rs"]
 mod image;
 #[path = "../lib/mcp.rs"]
 mod mcp;
 #[path = "../lib/mkpkg.rs"]
 mod mkpkg;
+#[path = "../lib/netcheck.rs"]
+mod netcheck;
 #[path = "../lib/netif.rs"]
 #[allow(dead_code)]
 mod netif;
@@ -60,6 +68,9 @@ mod sysctl;
 mod place;
 #[path = "../lib/state.rs"]
 mod state;
+#[path = "../lib/tls.rs"]
+#[allow(dead_code)]
+mod tls;
 #[path = "../lib/trial.rs"]
 mod trial;
 #[path = "../lib/unit.rs"]
@@ -103,6 +114,7 @@ fn main() {
         Some("crash") => crashcmd::main(&args[1..]),
         Some("log") => logcmd::log(&args[1..]),
         Some("why") => logcmd::why(&args[1..]),
+        Some("net") => netcheck::main(&args[1..]),
         Some("top") => top(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10)),
         Some("do") => do_(&args[1..]),
         Some("diff") => diff(),
@@ -142,6 +154,7 @@ fn usage(code: i32) -> ! {
     eprintln!("       aios crash [N|NAME] [--json]   落ちたプログラム: なぜ、どの関数のどの行で");
     eprintln!("       aios log [WORD] [--since T] [-k KIND] [--bad]   いつ、何が起きたか (時刻の順の 1 本)");
     eprintln!("       aios why [SERVICE]         サービスがなぜしくじっているか: いつまで動いていて、何が変わったか");
+    eprintln!("       aios net [HOST[:PORT] | URL | :PORT]   つながるか。だめなら、どこで止まっているか");
     eprintln!("       aios do service start|stop|restart|enable|disable NAME");
     eprintln!("       aios do pkg install|remove NAME... | pkg upgrade | pkg refresh | pkg undo [RUN] [NAME...]");
     eprintln!("       aios do reboot | poweroff | ping   (aiosd に頼む。root と wheel の人だけ)");
