@@ -3423,6 +3423,20 @@ impl Pipe {
         self.data.span(usize::MAX).0
     }
 
+    /// want バイトの read で、入れ物に room バイトまでしかさわれないとき、読める長さ: まるごと入る箱まで (Linux の
+    /// anon_pipe_read: 途中でさわれなくなった箱は、数えず残す)
+    pub fn boxes(&self, want: usize, room: usize) -> usize {
+        let mut n = 0;
+        for &(_, r, w, _) in &self.data.pages {
+            let k = (w - r).min(want - n);
+            if k == 0 || n + k > room {
+                break;
+            }
+            n += k;
+        }
+        n
+    }
+
     /// 読む口の数 (sysfile の write_flags: 入れ物を写す前に EPIPE を見るため)
     pub fn readers(&self) -> usize {
         self.readers

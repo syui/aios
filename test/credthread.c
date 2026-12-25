@@ -53,7 +53,7 @@ static const char *got(int s, int room) {
     memcpy(&fd, CMSG_DATA(c), sizeof fd);
     if (c->cmsg_type == SCM_CREDENTIALS || c->cmsg_type == CREDENTIALS_THREAD)
       at += snprintf(b + at, sizeof b - at, " %s=%s%s", c->cmsg_type == SCM_CREDENTIALS ? "cred" : "thread",
-                     k.pid == getpid() ? "me" : k.pid == tid && tid ? "thread" : k.pid == 0 ? "0" : "?", k.uid == getuid() && k.gid == getgid() ? "" : " (not my uid)");
+                     k.pid == getpid() ? "me" : k.pid == tid && tid ? "thread" : k.pid == 0 ? "0" : "?", (k.pid ? k.uid == getuid() && k.gid == getgid() : !k.uid && !k.gid) ? "" : " (not my uid)");
     else {
       at += snprintf(b + at, sizeof b - at, " %s", c->cmsg_type == SCM_RIGHTS ? "rights" : c->cmsg_type == 4 ? "pidfd" : "?");
       close(fd);

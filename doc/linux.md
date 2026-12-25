@@ -265,7 +265,8 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
 - 1 つの入れ物の途中からさわれないとき、ふつうのファイルの読み書きは、さわれるところまでをしてその数を返し、位置もその分だけ
   進む (generic_perform_write と copy_to_iter。1 バイトもさわれなければ EFAULT)。/dev/zero、/dev/urandom、/proc の読みも。
   /dev/null への write は入れ物を見ない。/proc や /sys への write は何も書かずに EFAULT。16 MiB より大きい write のあとのほうで
-  しくじったら、それまでに書けた数。`test/partbuf.c`、`test/partio.c`。パイプは下の pipe-fault
+  しくじったら、それまでに書けた数。`test/partbuf.c`、`test/partio.c`。パイプは、まるごとさわれる
+  箱 (1 ページ) まで (anon_pipe_read と anon_pipe_write。1 箱もなければ EFAULT で、中身はそのまま)。readv と writev は下の pipe-fault
 - 読み書きの長さは 1 回に 0x7ffff000 バイト (MAX_RW_COUNT) まで。ユーザーの番地をこえる長さは、写す前に EFAULT (access_ok)、
   負の長さの iovec は EINVAL。64 KiB ずつ大きなロックを放し、/dev/zero と /dev/urandom の長い読みはシグナルで、ふつうのファイルの
   長い読み書きは殺すシグナルで止まる。前は、とても長い pwrite が大きなロックを持ったまま終わらなかった (`test/fuzz.py` で見つけた)

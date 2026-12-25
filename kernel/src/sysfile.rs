@@ -584,10 +584,9 @@ fn page_left(va: usize) -> usize {
 }
 
 /// 途中からさわれない入れ物でも、さわれるところまで書くもの: ふつうのファイル (ext4、tmpfs、FUSE。Linux の
-/// generic_perform_write) と、パイプ (aios がえらんだちがい pipe-fault)。/proc や /sys などの文字のファイルは、まるごと EFAULT
+/// generic_perform_write)。/proc や /sys などの文字のファイルは、まるごと EFAULT。パイプは箱ごと (write_flags)
 fn cuts_short(f: &FileRef) -> bool {
     match &f.borrow().kind {
-        Kind::PipeWrite(_) | Kind::PipeRw(_) => true,
         Kind::Inode(i, _) => i.holds_data() && i.meta().mode & S_IFMT == vfs::S_IFREG,
         // 混ぜるだけの /dev/urandom も (write_pool_user)
         Kind::Random => true,
@@ -654,8 +653,8 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
     let nowait = flags & RWF_NOWAIT != 0 || dontwait;
     let file = if flags & (RWF_NOWAIT | RWF_DONTCACHE) != 0 { cached_inode(&f) } else { None };
     // パイプなどから取り出したものは戻せないので、中身があるなら、入れ物にさわれるかを先に確かめる (さわれなければ
-    // EFAULT で、中身はそのまま。空なら read のとおり EAGAIN か待つ)。aios がえらんだちがい (pipe-fault): さわれる分は
-    // みな取り出してその数を返す。Linux はパイプの箱ごとに写し、途中でさわれなくなった箱は写した分も数えず残す
+    // EFAULT で、中身はそのまま。空なら read のとおり EAGAIN か待つ)。パイプは箱ごとで、まるごとさわれる箱まで (Linux の
+    // anon_pipe_read。readv と writev は、えらんだちがい pipe-fault)
     let stream = !f.borrow().kind.seekable();
     let mut done = 0;
     loop {
@@ -668,14 +667,17 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
             }
             let room = proc::current().pt().reachable(buf + done, want, true);
             if room < want {
-                // パイプはさわれるところまで。ほか (端末など) と小包は、みなさわれなければ EFAULT
-                if room == 0 || pipe != Some(false) {
+                // パイプのほか (端末など) は、みなさわれなければ EFAULT
+                want = match &f.borrow().kind {
+                    Kind::PipeRead(p) | Kind::PipeRw(p) => p.borrow().boxes(want, room),
+                    _ => 0,
+                };
+                if want == 0 {
                     if done == 0 {
                         return Err(-EFAULT);
                     }
                     break;
                 }
-                want = room;
             }
         }
         let mut tmp = crate::heap::try_vec(want, !inode)?;
@@ -811,6 +813,11 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             // さわれるところまで (Linux の generic_perform_write)
             n if n > 0 && cuts_short(&f) => {
                 tmp.truncate(n);
+                cut = true;
+            }
+            // パイプは、まるごとさわれる箱まで (Linux の anon_pipe_write)
+            n if n >= crate::memlayout::PGSIZE && matches!(f.borrow().kind, Kind::PipeWrite(_) | Kind::PipeRw(_)) => {
+                tmp.truncate(n - n % crate::memlayout::PGSIZE);
                 cut = true;
             }
             _ if done > 0 => break,
@@ -1229,7 +1236,7 @@ fn readv2_in(f: &FileRef, fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
 /// writev (pwritev2 の off が -1 のときも): RWF_APPEND なら終わりに、RWF_NOAPPEND なら O_APPEND でも位置に。
 /// aios がえらんだちがい (pipe-fault): 途中の入れ物にさわれなければ、そこまでの分をみな書いてその数を返す (なにも
 /// 書けなければ EFAULT)。Linux のパイプは 4 KiB のページごとに写し、足りないページは捨てる (7 バイトなら EFAULT、
-/// 12000 バイトなら 4096)。読むほうは read_flags。doc/linux.md の「aios がえらんだちがい」
+/// 12000 バイトなら 4096)。readv も同じ。doc/linux.md の「aios がえらんだちがい」
 fn writev2(fd: u64, iov: usize, cnt: usize, flags: u32) -> R {
     let f = file_of(fd)?;
     file::rw_mode(&f, true)?;

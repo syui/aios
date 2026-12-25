@@ -1,6 +1,7 @@
 // 途中からさわれない入れ物の read / write (Linux の copy_from_user と copy_to_user は、さわれないところの前まで写す):
 // ふつうのファイルは、さわれる分を読み書きしてその数を返し、位置もその分だけ進む。1 バイトもさわれなければ EFAULT。
-// /dev/null は入れ物を見ない。/dev/zero、/dev/urandom、/proc のファイルも、さわれる分まで。パイプは test/chosen.c の pipe-fault
+// /dev/null は入れ物を見ない。/dev/zero、/dev/urandom、/proc のファイルも、さわれる分まで。パイプは、まるごとさわれる箱
+// (1 ページ) まで (readv / writev は test/chosen.c の pipe-fault)
 //   ./partio [DIR...]   DIR (なければ /tmp) にファイルを作る
 // とても長い読み書き: 1 回は MAX_RW_COUNT (0x7ffff000) まで、ユーザーの番地からはみ出せば中身より先に EFAULT、シグナルが来たら
 // そこまで (/dev/zero は 1 ページごとに見る)
@@ -81,6 +82,27 @@ static void file(const char *dir) {
   close(f);
 }
 
+static void pipes(void) {
+  int p[2];
+  char *big = mmap(0, 4 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (pipe2(p, O_NONBLOCK)) return t("pipe2", 0, -1);
+  mprotect(big + 3 * P, P, PROT_NONE);
+  char *at = big + 3 * P - 6000;  // 6000 バイトさわれる
+  memset(big, 'p', 3 * P);
+  t("a pipe: write 8192, 6000 of them there", P, write(p[1], at, 2 * P));
+  t("  4 of 8", -EFAULT, write(p[1], big + 3 * P - 4, 8));
+  t("  and more", 2 * P, write(p[1], big, 2 * P));
+  t("  read 8192 into 6000", P, read(p[0], at, 2 * P));
+  t("  into 100", -EFAULT, read(p[0], big + 3 * P - 100, 200));
+  t("  100 of 100", 100, read(p[0], big + 3 * P - 100, 100));
+  t("  the rest", 2 * P - 100, read(p[0], buf, sizeof buf));
+  t("  small ones", 4, write(p[1], "abcd", 4));
+  t("  into 2 of 8", -EFAULT, read(p[0], big + 3 * P - 2, 8));
+  t("  into 5 of 8", 4, read(p[0], big + 3 * P - 5, 8));
+  close(p[0]), close(p[1]);
+  munmap(big, 4 * P);
+}
+
 static volatile int rang;
 static void ring(int s) { rang = 1; }
 
@@ -150,6 +172,7 @@ int main(int c, char **v) {
   mprotect(end, P, PROT_NONE);
   if (c < 2) file("/tmp");
   for (int i = 1; i < c; i++) file(v[i]);
+  pipes();
   huge(c < 2 ? "/tmp" : v[1]);
   struct iovec a[2] = {{m, 50}, {end, 200}};
   int f = open("/dev/null", O_RDWR);
