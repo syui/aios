@@ -273,7 +273,7 @@ OOM で殺したものがページを返しおわるまで (vm::RELEASING が 0 
 MMF_OOM_SKIP と同じ。test/oomfault は Linux と同じ ok)。tmpfs の inode は上限 (ヒープの大きさ / 1 KiB) で ENOSPC (Linux の
 `nr_inodes`)。
 
-- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`) と `tmpfs` の `inodes`
+- 様子: `/proc/ai/mem` の `heap` (`grown`、`reclaims`、`reserve_used`、`emergencies`、`oom_kills`、箱が自分の上限をこえた `memcg_oom_kills`) と `tmpfs` の `inodes`
 - わざと起こす: `fail ... heap` と `fail ... oom` (vm-check の ai-heap-enomem と ai-oom)、`ctl` の `heap hog N` (N MiB を
   取って持つ。`heap hog 0` で返す: ai-heap-grow)
 

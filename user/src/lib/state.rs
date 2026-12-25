@@ -656,8 +656,10 @@ fn health() -> Value {
             Some(h) => {
                 let n = |k: &str| h[k].as_u64().unwrap_or(0);
                 let (fails, kills, emerg) = (n("fails"), n("oom_kills"), n("emergencies"));
-                let st = if kills > 0 || emerg > 0 { "warn" } else if fails > 0 { "info" } else { "ok" };
-                cs.push(check("heap", st, format!("kernel heap {} used of {} (peak {}), {} failed allocations, {} oom kills, {} emergencies", kib(n("used") / 1024), kib(n("size") / 1024), kib(n("peak") / 1024), fails, kills, emerg), "cat /proc/ai/heap; dmesg | grep oom; aish: mem"));
+                // 入れもの (箱) が自分の上限をこえたもの: 機械のメモリは足りている
+                let boxed = n("memcg_oom_kills");
+                let st = if kills > 0 || emerg > 0 { "warn" } else if fails + boxed > 0 { "info" } else { "ok" };
+                cs.push(check("heap", st, format!("kernel heap {} used of {} (peak {}), {} failed allocations, {} oom kills, {} emergencies{}", kib(n("used") / 1024), kib(n("size") / 1024), kib(n("peak") / 1024), fails, kills, emerg, if boxed > 0 { format!("; {} killed in a box over its own memory limit", boxed) } else { String::new() }), "cat /proc/ai/heap; dmesg | grep oom; aish: mem"));
             }
             None => cs.push(check("heap", "info", "/proc/ai/heap: not readable (root or wheel)".into(), "sudo aios get health")),
         }
@@ -722,7 +724,15 @@ fn health() -> Value {
     } else if fw["changed_outside_aios"] == true {
         cs.push(check("firewall", "info", "the ruleset was changed outside aios apply".into(), "aios diff; aios config (to keep it) or aios apply (to restore)"));
     } else {
-        cs.push(check("firewall", "ok", format!("{} rules", fw["rules"].as_u64().unwrap_or(0)), ""));
+        // 入ってくるものを見る鎖があるか。なければ、外にひらいている口 (127.0.0.1 と ::1 のほか) がそのまま届く
+        let guarded = fw["base_chains"].as_array().is_some_and(|a| a.iter().any(|c| c["hook"] == "input"));
+        let open: Vec<String> = netlook::listening().iter().filter(|l| !l.addr.to_canonical().is_loopback()).map(|l| l.brief()).collect();
+        let rules = fw["rules"].as_u64().unwrap_or(0);
+        cs.push(if guarded || open.is_empty() {
+            check("firewall", "ok", format!("{} rules{}", rules, if guarded { "" } else { ", nothing is open to the network" }), "")
+        } else {
+            check("firewall", "info", format!("no rule for what comes in; open to the network: {}", netlook::some(&open)), "aios get net.listen; the firewall of aios.json (doc/tools.md)")
+        });
     }
 
     // apply: いちばん新しい記録がしくじった

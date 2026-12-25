@@ -266,6 +266,12 @@ impl Listen {
         }
     }
 
+    /// 短く: 22/tcp sshd
+    pub fn brief(&self) -> String {
+        let who = self.owner.as_ref().map_or(format!("uid {}", self.uid), |o| o.1.clone());
+        format!("{}/{} {}", self.port, if self.udp { "udp" } else { "tcp" }, who)
+    }
+
     pub fn json(&self) -> Value {
         json!({ "proto": if self.udp { "udp" } else { "tcp" }, "addr": self.addr.to_string(), "port": self.port, "uid": self.uid, "pid": self.owner.as_ref().map(|o| o.0), "program": self.owner.as_ref().map(|o| o.1.clone()) })
     }
@@ -287,6 +293,19 @@ fn parse_socks(text: &str, udp: bool) -> Vec<Listen> {
             Some(Listen { udp, addr: rtnl::ip_of(&b)?, port, uid: f[7].parse().ok()?, inode: f[9].parse().ok()?, owner: None })
         })
         .collect()
+}
+
+/// 同じものは 1 つにして、はじめの 8 つ
+pub fn some(v: &[String]) -> String {
+    let mut u: Vec<&str> = Vec::new();
+    for s in v {
+        if !u.contains(&s.as_str()) {
+            u.push(s);
+        }
+    }
+    let more = u.len().saturating_sub(8);
+    u.truncate(8);
+    u.join(", ") + &if more > 0 { format!(" and {} more", more) } else { String::new() }
 }
 
 /// 聞いているもの (番号の順)

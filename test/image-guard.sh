@@ -23,6 +23,8 @@ mkdir -p r/bin r/data r/etc l/blobs/sha256
 cp /usr/bin/aish /usr/bin/coreutils r/bin/
 ln -s aish r/bin/sh
 NG=${NETGATE:-}
+kills() { sed 's/.*"oom_kills":\([0-9]*\),.*/\1/' /proc/ai/heap; }
+kills0=$(kills)
 [ -n "$NG" ] || { fetch http://10.0.2.2:8000/bin/netgate -o netgate > /dev/null 2>&1 && NG=$D/netgate; }
 [ -n "$NG" ] && cp "$NG" r/bin/netgate && chmod 755 r/bin/netgate
 for c in cat cut dd df echo head id ls sleep stat tail touch wc chroot hostname printf true cp chmod tr test; do ln -s coreutils r/bin/$c; done
@@ -233,6 +235,7 @@ t tmpfs-noexec "$(grep -c '^126$' tmpdef.out)" 1
 t tmpfs-exec "$(grep -c '^0$' tmpexec.out)" 1
 t pids-limit "$(grep -c "fork" forks.out | grep -c '^[1-9]')" 1
 t memory-limit "$(tail -1 memory.out)$(grep -c survived memory.out)" "rc 1370"
+t memory-limit-own "$(kills)" "$kills0"
 t memory-limit-tmpfs "$(tail -1 shmem.out)" "rc 137"
 t init "$(grep -c ') Z ' init.out)$(tail -1 init.out)" "0rc 7"
 t no-chroot "$(grep -c 'Operation not permitted' chroot.out)" 1

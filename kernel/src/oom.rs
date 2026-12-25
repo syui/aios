@@ -2,17 +2,20 @@
 // コールの入り口 (syscall::dispatch → check) で、いちばんメモリ (rss) を持っているプロセスを SIGKILL で終わらせて空ける。
 // Linux の OOM killer と同じく badness (持っているページ + oom_score_adj × 全部のページ / 1000。-1000 は選ばない) で選ぶ。alloc の中では殺せない (カーネルの表を変えている途中かも
 // しれない) ので、安全なところまで待つ。init (pid 1) は殺さない。前の相手がまだ終わっていなければ待つ。
-// ふつうの道に空きが戻れば (heap::recovered) EMERGENCY を下ろす。殺した数は /proc/ai/mem の heap の oom_kills。
+// ふつうの道に空きが戻れば (heap::recovered) EMERGENCY を下ろす。殺した数は /proc/ai/mem の heap の oom_kills、
+// 入れもの (cgroup) が自分の memory.max をこえて殺した数は memcg_oom_kills (機械のメモリは足りている)。
 // ページフォルトでページが取れなかったときも同じように選んで殺す (on_fault。困ったスレッドはやりなおす)
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 static VICTIM: AtomicU32 = AtomicU32::new(0);
 static KILLS: AtomicUsize = AtomicUsize::new(0);
+static MEMCG_KILLS: AtomicUsize = AtomicUsize::new(0);
 /// 殺せるものがなかった (init だけ): 1 度だけ出す
 static NOBODY: AtomicBool = AtomicBool::new(false);
 
-pub fn kills() -> usize {
-    KILLS.load(Relaxed)
+/// (機械のメモリが足りなくて、入れものの上限をこえて) 殺した数
+pub fn kills() -> [usize; 2] {
+    [KILLS.load(Relaxed), MEMCG_KILLS.load(Relaxed)]
 }
 
 /// システムコールの入り口で。heap::EMERGENCY が立っていなければすぐ戻る (ヒープは使わない: 足りないときに呼ばれる)
@@ -221,7 +224,7 @@ pub fn kill_memcg((tgid, rss, comm): (u32, usize, [u8; 16]), path: &str) {
     let name = core::str::from_utf8(&comm).unwrap_or("?").trim_end_matches('\0');
     crate::println!("Memory cgroup out of memory: Killed process {} ({}) holding {} pages, in {}", tgid, name, rss, path);
     kill_all(tgid);
-    KILLS.fetch_add(1, Relaxed);
+    MEMCG_KILLS.fetch_add(1, Relaxed);
 }
 
 /// memory.oom.group で、入れものの中のプロセスをみな殺す (Linux の oom_kill_memcg_member)。メモリを借りているだけの vfork の子は、
@@ -232,7 +235,7 @@ pub fn kill_member(tgid: u32) {
     } else {
         kill_all(tgid);
     }
-    KILLS.fetch_add(1, Relaxed);
+    MEMCG_KILLS.fetch_add(1, Relaxed);
 }
 
 fn kill((tgid, rss, comm): (u32, usize, [u8; 16]), why: core::fmt::Arguments) {
