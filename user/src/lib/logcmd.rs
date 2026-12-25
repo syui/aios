@@ -1,15 +1,16 @@
 // aios log (いつ、何が起きたか) と aios why (サービスが、なぜしくじっているか)。集めるのは events.rs
 use crate::crash::clean;
-use crate::state::events::{self, KINDS, s, t};
+use crate::state::events::{self, KINDS, s, t, text};
 use crate::state::pkglog::{time, time_s};
 use crate::unit;
+use crate::when::when;
 use serde_json::Value;
 
 const LOG: &str = "usage: aios log [WORD] [--since T] [--until T] [-k KIND[,KIND]] [-n N] [--bad] [--json]
   what happened on this machine, oldest first: boots and shutdowns, services that started, ended
   or failed, packages, changed files in /etc, aiosd, crashed programs, big kernel messages.
   WORD     only events that say it (a service, a package, a file)
-  T        30m 2h 3d (ago), boot (the start of this boot), 12:30, 2026-12-25, \"2026-12-25 12:30\"
+  T        30m 2h 3d \"1 hour ago\", boot (the start of this boot), today, 12:30, 2026-12-25, \"2026-12-25 12:30\"
   KIND     boot service pkg conf do crash kernel
   -n N     the newest N (40)    --bad  only what went wrong";
 
@@ -20,74 +21,6 @@ const WHY: &str = "usage: aios why [SERVICE] [--json]
 fn die(text: String) -> ! {
     eprintln!("aios: {}", text);
     std::process::exit(2)
-}
-
-/// 書いた時刻を秒に。end なら、日だけのものはその日の終わり
-fn when(w: &str, now: u64, boot: u64, end: bool) -> Option<u64> {
-    if w == "boot" {
-        return Some(boot);
-    }
-    if let Some((n, unit)) = w.char_indices().last().and_then(|(i, c)| Some((w[..i].parse::<u64>().ok()?, c))) {
-        let secs = match unit {
-            's' => 1,
-            'm' => 60,
-            'h' => 3600,
-            'd' => 86400,
-            'w' => 7 * 86400,
-            _ => return None,
-        };
-        return Some(now.saturating_sub(n.checked_mul(secs)?));
-    }
-    let num = |x: &str| x.parse::<i32>().ok();
-    // 秒がなければ、その分の頭 (end なら終わり)
-    let clock = |x: &str| -> Option<(i32, i32, i32)> {
-        let p: Vec<i32> = x.split(':').map(num).collect::<Option<_>>()?;
-        let (h, m, s) = match p[..] {
-            [h, m] => (h, m, if end { 59 } else { 0 }),
-            [h, m, s] => (h, m, s),
-            _ => return None,
-        };
-        ((0..24).contains(&h) && (0..60).contains(&m) && (0..61).contains(&s)).then_some((h, m, s))
-    };
-    let (here, mut tm) = (now as _, unsafe { std::mem::zeroed::<libc::tm>() });
-    unsafe { libc::localtime_r(&here, &mut tm) };
-    tm.tm_sec = 0;
-    tm.tm_isdst = -1;
-    let (day, hm) = match w.split_once(['T', ' ']) {
-        Some((d, c)) => (Some(d), Some(clock(c)?)),
-        None if w.contains(':') => (None, Some(clock(w)?)),
-        None => (Some(w), None),
-    };
-    if let Some(d) = day {
-        let mut p = d.split('-');
-        let (y, m, d) = (num(p.next()?)?, num(p.next()?)?, num(p.next()?)?);
-        if p.next().is_some() || !(1970..10000).contains(&y) || !(1..13).contains(&m) || !(1..32).contains(&d) {
-            return None;
-        }
-        (tm.tm_year, tm.tm_mon, tm.tm_mday) = (y - 1900, m - 1, d);
-    }
-    match hm {
-        Some(c) => (tm.tm_hour, tm.tm_min, tm.tm_sec) = c,
-        None if end => (tm.tm_hour, tm.tm_min, tm.tm_sec) = (23, 59, 59),
-        None => (tm.tm_hour, tm.tm_min) = (0, 0),
-    }
-    let at = unsafe { libc::mktime(&mut tm) } as u64;
-    // 時刻だけで、まだ来ていないなら、きのうの
-    Some(if day.is_none() && at > now { at.saturating_sub(86400) } else { at })
-}
-
-/// 1 行に (時刻のうしろ)
-fn text(e: &Value) -> String {
-    let name = match s(e, "kind") {
-        "service" | "conf" => format!("{} ", s(e, "name")),
-        _ => String::new(),
-    };
-    let by = e["by"].as_str().map_or(String::new(), |b| format!(" (by {})", b));
-    let times = match (e["times"].as_u64(), e["until"].as_u64()) {
-        (Some(n), Some(u)) if n > 1 => format!(", {} times until {}", n, time_s(u).get(11..).unwrap_or("")),
-        _ => String::new(),
-    };
-    clean(&format!("{}{}{}{}", name, s(e, "what"), times, by))
 }
 
 fn row(e: &Value) -> String {
@@ -237,31 +170,5 @@ fn tell(v: &Value) {
     }
     for (i, l) in v["log"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).enumerate() {
         line(if i == 0 { "it said" } else { "" }, l);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn times() {
-        unsafe { std::env::set_var("TZ", "UTC") };
-        let now = 1_798_216_245; // 2026-12-25 16:30:45 UTC
-        let w = |x: &str, end| when(x, now, 7, end).map(time);
-        assert_eq!(when("boot", now, 7, false), Some(7));
-        assert_eq!(when("90s", now, 7, false), Some(now - 90));
-        assert_eq!(w("2h", false).as_deref(), Some("2026-12-25 14:30"));
-        assert_eq!(w("12:05", false).as_deref(), Some("2026-12-25 12:05"));
-        assert_eq!(when("2026-12-25 16:30:45", now, 7, false), Some(now));
-        assert_eq!(when("16:30:44", now, 7, true), Some(now - 1));
-        assert_eq!(when("16:29", now, 7, true), Some(now - 46));
-        assert_eq!(w("17:00", false).as_deref(), Some("2026-12-24 17:00"));
-        assert_eq!(w("2026-12-24", false).as_deref(), Some("2026-12-24 00:00"));
-        assert_eq!(w("2026-12-24", true).as_deref(), Some("2026-12-24 23:59"));
-        assert_eq!(w("2026-12-24 08:01", false).as_deref(), Some("2026-12-24 08:01"));
-        for x in ["", "x", "12", "25:00", "2026-13-01", "2026-12", "12:00:00:00", "12:-1", "é", "3y"] {
-            assert_eq!(when(x, now, 7, false), None, "{}", x);
-        }
     }
 }

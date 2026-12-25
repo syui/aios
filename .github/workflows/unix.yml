@@ -328,6 +328,8 @@ jobs:
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/crash.sh > /tmp/crash.sh && sh /tmp/crash.sh' -t 300 || st=$?
           # いつ何が起きたかの 1 本と、サービスのしくじりのわけ (test/events.sh: aios log、aios why)
           python3 test/vm.py run 'fetch http://10.0.2.2:8000/events.sh > /tmp/events.sh && sh /tmp/events.sh' -t 180 || st=$?
+          # systemctl、journalctl、dmesg を Linux のくせのまま打つ (test/svccmds.sh)
+          python3 test/vm.py run 'fetch http://10.0.2.2:8000/svccmds.sh > /tmp/svccmds.sh && sh /tmp/svccmds.sh' -t 180 || st=$?
           # Linux と答えあわせ (test/sysdiff-ci.sh): ext4 と tmpfs の 800 case を動かし、test/sysdiff/ の Linux の答えとくらべる
           if python3 test/vm.py run 'fetch http://10.0.2.2:8000/sysdiff-ci.sh > /tmp/sd.sh && sh /tmp/sd.sh run' -t 1200; then
             sh test/sysdiff-ci.sh compare || st=1

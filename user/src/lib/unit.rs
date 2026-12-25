@@ -54,6 +54,10 @@ pub struct Unit {
     /// ConditionPathExists=: なければ起動しないで飛ばす ("!" で始まれば、あれば飛ばす。"|" で始まるものは、どれか 1 つで
     /// よい)。ConditionPathExistsGlob= (glob) は true。見るのは unmet
     pub conds: Vec<(String, bool)>,
+    /// ExecReload= (systemctl reload が動かす)
+    pub reload: Vec<Vec<String>>,
+    /// systemctl mask: /dev/null へのリンク。起動できない
+    pub masked: bool,
 }
 
 /// systemd と同じように空白で区切る (クォートは外す)
@@ -179,12 +183,28 @@ pub fn parse(name: &str, path: &str, text: &str) -> Unit {
             .flat_map(|(k, glob)| kv.get(k).cloned().unwrap_or_default().into_iter().map(move |v| (v, glob)))
             .filter(|(v, _)| !v.is_empty())
             .collect(),
+        reload: kv.get("Service.ExecReload").into_iter().flatten().map(|v| split_words(v.trim_start_matches(['-', '+', '!', '@']))).filter(|v| !v.is_empty()).collect(),
+        masked: fs::read_link(path).is_ok_and(|p| p == std::path::Path::new("/dev/null")),
     }
 }
 
 /// 名前 (.service は省略可) から
 pub fn full_name(name: &str) -> String {
     if name.contains('.') { name.to_string() } else { format!("{}.service", name) }
+}
+
+/// NAME.service.d/*.conf の道 (名前の順。同じ名前なら /etc のもの)
+pub fn drop_ins(name: &str) -> Vec<String> {
+    let mut drops: BTreeMap<String, String> = BTreeMap::new();
+    for dir in UNIT_DIRS {
+        for e in fs::read_dir(format!("{}/{}.d", dir, name)).into_iter().flatten().flatten() {
+            let f = e.file_name().to_string_lossy().to_string();
+            if f.ends_with(".conf") {
+                drops.insert(f, e.path().to_string_lossy().to_string());
+            }
+        }
+    }
+    drops.into_values().collect()
 }
 
 /// ユニットをすべて読む (/etc が /usr/lib より優先)。
@@ -207,19 +227,7 @@ pub fn load_all() -> BTreeMap<String, Unit> {
     }
     let mut out = BTreeMap::new();
     for (name, (path, mut text)) in texts {
-        let mut drops: Vec<(String, String)> = vec![];
-        for dir in UNIT_DIRS {
-            for e in fs::read_dir(format!("{}/{}.d", dir, name)).into_iter().flatten().flatten() {
-                let f = e.file_name().to_string_lossy().to_string();
-                if f.ends_with(".conf") {
-                    // 同じ名前なら /etc のもの
-                    drops.retain(|(n, _)| *n != f);
-                    drops.push((f, e.path().to_string_lossy().to_string()));
-                }
-            }
-        }
-        drops.sort();
-        for (_, p) in drops {
+        for p in drop_ins(&name) {
             if let Ok(t) = fs::read_to_string(&p) {
                 text.push('\n');
                 text.push_str(&t);

@@ -72,15 +72,16 @@ package() {
     ln -s usr/lib "$pkgdir/lib64"
     ln -s lib "$pkgdir/usr/lib64"
   fi
-  for p in init aish aipkg fetch systemctl journalctl login passwd su which mkswap swapon free resize aios aiosd aiwatch ip networkd timesyncd chsh modprobe useradd sysctl aibox; do
+  for p in init aish aipkg fetch systemctl journalctl dmesg login passwd su which mkswap swapon free resize aios aiosd aiwatch ip networkd timesyncd chsh modprobe useradd sysctl aibox; do
     install -m755 "$bin/$p" "$pkgdir/usr/bin/$p"
   done
   # カーネルは /init を動かす
   ln -s usr/bin/init "$pkgdir/init"
   # passwd と su は root の権限で動く
   chmod 4755 "$pkgdir/usr/bin/passwd" "$pkgdir/usr/bin/su"
-  ln -s systemctl "$pkgdir/usr/bin/poweroff"
-  ln -s systemctl "$pkgdir/usr/bin/reboot"
+  for p in poweroff reboot halt shutdown service; do
+    ln -s systemctl "$pkgdir/usr/bin/$p"
+  done
   ln -s swapon "$pkgdir/usr/bin/swapoff"
   for p in lsmod rmmod insmod; do
     ln -s modprobe "$pkgdir/usr/bin/$p"

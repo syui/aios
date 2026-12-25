@@ -6,6 +6,8 @@
 //   起きたこと (起動、サービスのはじまりと終わり、電源) は /var/log/init.log に残す (note)。読むのは aios log と aios why
 #[path = "../lib/kmod.rs"]
 mod kmod;
+#[path = "../lib/logmark.rs"]
+mod logmark;
 #[path = "../lib/sysctl.rs"]
 mod sysctl;
 #[path = "../lib/unit.rs"]
@@ -50,6 +52,8 @@ struct Svc {
     asked: String,
     /// 同じ終わりかたのくりかえし (1 つにまとめる)
     said: Option<Said>,
+    /// ログのどこまでを、いつ見たか
+    mark: logmark::Marker,
 }
 
 /// note に書いた終わりかたと、そのあと同じに終わって、まだ書いていない数。書くのは every ごと (1 分から、倍々で 1 時間まで)
@@ -76,6 +80,7 @@ impl Svc {
             began: None,
             asked: String::new(),
             said: None,
+            mark: Default::default(),
         }
     }
 
@@ -347,6 +352,9 @@ impl Init {
         if matches!(s.st, St::Active | St::Activating) || depth > 16 {
             return Ok(());
         }
+        if s.unit.masked {
+            return Err(format!("Failed to start {}: Unit is masked (systemctl unmask).", name));
+        }
         let u = s.unit.clone();
         self.pending.remove(name);
         // ConditionPathExists= と ConditionPathExistsGlob=: 合わなければ起動しないで飛ばす (失敗ではない)
@@ -368,6 +376,8 @@ impl Init {
             self.wait_oneshot(a);
         }
         let s = self.svcs.get_mut(name).unwrap();
+        // 書きはじめる前の大きさを見ておく (はじめての行の時刻もわかるように)
+        s.mark.look(name);
         s.stopping = false;
         s.kill_at = None;
         s.restart_at = None;
@@ -488,6 +498,13 @@ impl Init {
         }
     }
 
+    /// サービスのログが、いつ、どこまで書かれたか (lib/logmark.rs)
+    fn look(&mut self) {
+        for (n, s) in self.svcs.iter_mut().filter(|(_, s)| !s.unit.tty) {
+            s.mark.look(n);
+        }
+    }
+
     fn tick(&mut self) {
         for (n, s) in self.svcs.iter_mut() {
             if let (Some(pid), Some(t)) = (s.pid, s.kill_at)
@@ -541,7 +558,7 @@ impl Init {
         if s.restarts > 0 {
             o += &format!("   Restarts: {}\n", s.restarts);
         }
-        if let Ok(log) = fs::read_to_string(format!("/var/log/{}.log", name)) {
+        if let Some(log) = log_end(name) {
             let lines: Vec<&str> = log.lines().collect();
             if !lines.is_empty() {
                 o += "\n";
@@ -610,6 +627,18 @@ impl Init {
                 (st.clone() + "\n", if st == "active" { 0 } else { 3 })
             }
             "list-units" => (self.list(), 0),
+            // failed を忘れる ("-" ならみな)
+            "reset-failed" => {
+                let all = arg == unit::full_name("-");
+                if !all && !self.svcs.contains_key(&arg) {
+                    return (format!("Unit {} not loaded.\n", arg), 1);
+                }
+                for (_, s) in self.svcs.iter_mut().filter(|(n, s)| (all || **n == arg) && s.st == St::Failed && s.restart_at.is_none()) {
+                    s.st = St::Inactive;
+                    s.restarts = 0;
+                }
+                (String::new(), 0)
+            }
             "daemon-reload" => {
                 let fresh = unit::load_all();
                 for (n, u) in fresh {
@@ -637,6 +666,7 @@ impl Init {
         self.svcs.values_mut().for_each(Svc::flush);
         note(json!({ "ev": "shutdown", "reboot": reboot, "by": by }));
         end_all();
+        self.look();
         unsafe {
             libc::sync();
             libc::reboot(if reboot { libc::RB_AUTOBOOT } else { libc::RB_POWER_OFF });
@@ -679,6 +709,18 @@ fn with_tty() -> Vec<i32> {
     };
     let pids = fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok());
     pids.filter(|&p| p != 1).filter(tty).collect()
+}
+
+/// サービスのログの終わりの 8 KiB (大きなログを、init がまるごと読まないように)
+fn log_end(name: &str) -> Option<String> {
+    let mut f = fs::File::open(logmark::log_path(name)).ok()?;
+    let len = f.metadata().ok()?.len();
+    io::Seek::seek(&mut f, io::SeekFrom::Start(len.saturating_sub(8192))).ok()?;
+    let mut b = vec![];
+    f.read_to_end(&mut b).ok()?;
+    let text = String::from_utf8_lossy(&b).into_owned();
+    // 途中から読んだなら、はじめの行は切れている
+    Some(if len > 8192 { text.split_once('\n').map_or(String::new(), |x| x.1.into()) } else { text })
 }
 
 fn res(r: Result<(), String>) -> (String, i32) {
@@ -879,6 +921,8 @@ fn main() {
     init.up = true;
 
     let mut door = Door::open();
+    init.look();
+    let mut looked = Instant::now();
     // 電源ボタン (systemd-logind の HandlePowerKey)
     let keys = power_keys();
     loop {
@@ -915,6 +959,10 @@ fn main() {
             init.exited(pid, status);
         }
         init.tick();
+        if looked.elapsed() >= Duration::from_secs(1) {
+            looked = Instant::now();
+            init.look();
+        }
         let _ = std::io::stdout().flush();
     }
 }
