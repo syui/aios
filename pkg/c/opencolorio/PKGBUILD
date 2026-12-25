@@ -4,10 +4,11 @@
 #   自分でダウンロードせず (OCIO_INSTALL_EXT_PACKAGES=NONE)、aios のパッケージを使う。Linux の aarch64 では SSE を
 #   NEON に読みかえない (Blender と同じ)。pkg/c/zig.sh の cmake_cross で、Zig (aarch64-linux-musl) と cmake で
 #   クロスビルドする。/opt/c に入る。道具 (ociocheck ...)、Python のモジュール、GPU のテストは入れない
-#   版は Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) のいちばん新しいもの
+#   版は配布元のいちばん新しいもの。Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) は 2.5 なので、
+#   上げたら Blender も作りなおし、絵を前のものとくらべる
 pkgname=opencolorio
-pkgver=2.5.2
-pkgrel=2
+pkgver=2.6.0
+pkgrel=1
 pkgdesc='Color management framework for visual effects and animation (static, for aios)'
 arch=('aarch64')
 url='https://opencolorio.org/'

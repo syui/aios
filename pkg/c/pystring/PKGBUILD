@@ -1,9 +1,10 @@
 # pystring: Python の str のメソッド (split、strip、replace ...) を C++ の std::string で (static, for aios)
 #   OpenColorIO が使う。ソースは pystring.cpp ひとつ (cmake も make install もない) なので、Zig (aarch64-linux-musl)
 #   で直に作って libpystring.a と pystring/pystring.h を /opt/c に入れる (OpenColorIO の Findpystring が探す形)
-#   版は Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) のいちばん新しいもの
+#   版は配布元のいちばん新しいもの。Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) は 1.1 なので、
+#   上げたら Blender も作りなおし、絵を前のものとくらべる
 pkgname=pystring
-pkgver=1.1.5
+pkgver=1.2.0
 pkgrel=1
 pkgdesc='C++ functions matching the interface and behavior of Python string methods (static, for aios)'
 arch=('aarch64')

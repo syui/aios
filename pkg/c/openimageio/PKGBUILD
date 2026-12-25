@@ -1,14 +1,15 @@
 # openimageio: いろいろな画像 (PNG、JPEG、TIFF、OpenEXR、HDR、TGA、DDS、PSD ...) を読み書きし、色やサイズを変える
 #   C++ のライブラリ (static, for aios)
 #   Blender (画像の読み書きはほぼこれ) が使う。C++ のライブラリは静的に (imath の PKGBUILD を見て)。形式の部品
-#   (プラグイン) はライブラリの中に入れる。色の変換は OpenColorIO (OIIO 3.1 ではかならず要る)。robin-map (ハッシュ
+#   (プラグイン) はライブラリの中に入れる。色の変換は OpenColorIO (OIIO 3.1 からかならず要る)。robin-map (ハッシュ
 #   表。ヘッダーだけ) はビルドのときだけ使う (OIIO は自分でダウンロードしようとするので、2 つめのソースに)。
 #   pugixml と fmt のヘッダーは OIIO の中のもの。WebP、HEIF、JPEG XL、OpenJPEG、RAW、GIF、FFmpeg、Ptex、OpenVDB、
 #   Qt、Python のモジュール、道具 (oiiotool、iinfo ...) は入れない。pkg/c/zig.sh の cmake_cross で、
 #   Zig (aarch64-linux-musl) と cmake でクロスビルドする。/opt/c に入る
-#   版は Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) のいちばん新しいもの
+#   版は配布元のいちばん新しいもの。Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) は 3.1 なので、
+#   上げたら Blender も作りなおし、絵を前のものとくらべる
 pkgname=openimageio
-pkgver=3.1.20.0
+pkgver=3.2.3.0
 pkgrel=1
 pkgdesc='Library for reading, writing, and processing images in a wide variety of formats (static, for aios)'
 arch=('aarch64')
@@ -26,8 +27,10 @@ build() {
   zig_env
   cmake_cross openexr imath openjph libdeflate opencolorio expat yaml-cpp pystring minizip-ng \
     libtiff libjpeg-turbo libpng zlib zstd xz fmt
-  # robin-map はビルドのときだけ (sysroot に置く)
-  cp -r robin-map/include/tsl "$SYSROOT/include/"
+  # robin-map はビルドのときだけ (sysroot に置く。OIIO 3.2 は robin-map の cmake の設定で探すので、それごと)
+  rm -rf build-robin-map
+  cmake -S robin-map -B build-robin-map -G Ninja -DCMAKE_INSTALL_PREFIX="$SYSROOT" >/dev/null
+  cmake --install build-robin-map >/dev/null
   rm -rf build
   # pystring は OpenColorIO の静的なライブラリが要る (OCIO の Findpystring は include/pystring を見ないので教える)
   cmake -S OpenImageIO -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$srcdir/toolchain.cmake" \
@@ -51,6 +54,13 @@ package() {
   local root=$srcdir/sysroot$PREFIX
   sed -i -e "s#$root/lib/lib[A-Za-z0-9_]*\.so;##g" -e "s#$root/lib/cmake/#\${CMAKE_CURRENT_LIST_DIR}/../#g" \
     "$pkgdir$PREFIX"/lib/cmake/OpenImageIO/*.cmake
+  # robin-map はヘッダーだけで、OIIO の .cpp の中でだけ使う。OIIO 3.2 の設定は、探さないまま tsl::robin_map を
+  # つなぐものに書くので (使う側の cmake が target がないと言って止まる)、消す
+  sed -i 's#\\$<LINK_ONLY:tsl::robin_map>;##g' "$pkgdir$PREFIX"/lib/cmake/OpenImageIO/OpenImageIOTargets.cmake
+  if grep -rq 'tsl::\|include <tsl/' "$pkgdir$PREFIX/lib/cmake" "$pkgdir$PREFIX/include"; then
+    echo "openimageio: robin-map is still needed by users of this package" >&2
+    return 1
+  fi
   if grep -rq "$srcdir" "$pkgdir$PREFIX/lib/cmake" "$pkgdir$PREFIX/lib/pkgconfig"; then
     echo "openimageio: build paths left in cmake / pkg-config files" >&2
     return 1

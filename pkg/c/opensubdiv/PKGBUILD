@@ -4,9 +4,10 @@
 #   Blender の GPU のしくみ) ので OpenGL も入れるが、OpenSubdiv は自分の GL のローダー (glLoader) を使うので、
 #   ビルドに要るのは GL のヘッダーだけ (mesa のもの。libGL.so はリンクしない)。pkg/c/zig.sh の cmake_cross で、
 #   Zig (aarch64-linux-musl) と cmake でクロスビルドする。/opt/c に入る。例、チュートリアル、テストは入れない
-#   版は Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) のいちばん新しいもの
+#   版は配布元のいちばん新しいもの。Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) は 3.7 なので、
+#   上げたら Blender も作りなおし、絵を前のものとくらべる
 pkgname=opensubdiv
-pkgver=3.7.0
+pkgver=3.8.0
 pkgrel=1
 pkgdesc='Pixar subdivision surface library (static, for aios)'
 arch=('aarch64')

@@ -2,9 +2,10 @@
 #   OpenEXR (HTJ2K の圧縮) と OpenImageIO が使う。C++ のライブラリは静的に (imath の PKGBUILD を見て)。
 #   pkg/c/zig.sh の cmake_cross で、Zig (aarch64-linux-musl) と cmake でクロスビルドする。/opt/c に入る。
 #   道具 (ojph_compress / ojph_expand) と TIFF は入れない
-#   版は Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) のいちばん新しいもの
+#   版は配布元のいちばん新しいもの。Blender 5.3 が使う系列 (build_files/build_environment/cmake/versions.cmake) は 0.25 なので、
+#   上げたら Blender も作りなおし、絵を前のものとくらべる
 pkgname=openjph
-pkgver=0.25.3
+pkgver=0.33.0
 pkgrel=1
 pkgdesc='Open-source implementation of JPEG2000 Part-15 (HTJ2K) (static, for aios)'
 arch=('aarch64')
