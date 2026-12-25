@@ -13,6 +13,7 @@ AI が読むので、どれも 1 行 1 つの JSON。読み書きできるのは
 | `/proc/ai/threads` | すべてのスレッド: 状態、最後のシステムコール、走った回数。眠っていれば `slept_s` (眠りつづけている秒) と `wait`: futex (アドレス、待つ値、いまの値) / poll (見張っている fd) / chan |
 | `/proc/ai/fd/PID` | そのプロセスの fd: 何か、読める・書ける・閉じた、読まれずに残っているもの (`pending`) |
 | `/proc/ai/stack/TID` | スレッドのレジスタ、スタック (sp から 64 KiB まで)、ファイルを写している地図 |
+| `/proc/ai/crash/N` `last` | 落ちたプログラムの、終わるまぎわの記録 (フォールト、abort、seccomp。新しい 8 つ)。`aios crash` が並びにして見せる (doc/tools.md の「落ちたプログラム」)。`last` はいちばん新しい番号で、ふえると poll の POLLPRI |
 | `/proc/ai/bkl` | `/proc/bkl` と同じ大きなロックの統計 (doc/perf.md の「/proc/bkl (大きなロックの統計)」) |
 | `/proc/ai/kernel` | kernel/kernel.json そのもの。だれでも読める (doc/kernel.md の「カーネルの地図 (kernel/kernel.json)」) |
 | `/proc/ai/mem` | メモリの中 (aish の `mem`): RAM の全部と空き (`min_free` を切ると取りもどす。`blocks` は空きの 2^k ページのかたまりの k ごとの数、`hot` はまだまとめていない 1 枚ずつのもの)、カーネルのヒープとスタック、ページキャッシュ (ファイルごとのページの数、多い順)、MAP_SHARED の書いたページ、tmpfs、スワップ、ページフォルト、メモリを多く使っているプロセス。数はページ (4 KiB) かバイト |

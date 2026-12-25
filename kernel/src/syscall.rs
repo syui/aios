@@ -194,6 +194,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
                 return None;
             }
             crate::security::Permit::Kill(sig) => {
+                signal::seccomp_killed(tf, nr);
                 println!("seccomp: pid {} killed at syscall {}", proc::current().pid, nr);
                 proc::die(sig);
             }
