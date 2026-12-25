@@ -850,6 +850,8 @@ impl Interface {
             let changed = state != item.socket.tcp_state();
             if sent || changed {
                 sockets.check_due(handle, self.inner.now);
+            } else {
+                sockets.check_same(handle, &mut self.inner);
             }
             // aios: a sent segment stays in the buffer until it is acknowledged; a sent datagram leaves room, and a closed
             // connection has sent its last RST
