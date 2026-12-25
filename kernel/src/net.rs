@@ -316,9 +316,19 @@ pub fn src4(dst: u32) -> u32 {
     crate::netlink::src_for(dst).unwrap_or_else(eth_addr)
 }
 
-/// IPv4 の dst へ出せるか (127.0.0.0/8 か、送り元の番地がある。なければ道がない: ENETUNREACH)
+/// IPv4 の dst へ出せるか (127.0.0.0/8 か、番地があって、口の網の中か、ゲートウェイを通る道がある)。なければ道がない: ENETUNREACH
+/// (出してしまうと、smoltcp がだまって捨てて、つなぐ人は時間切れまで待つ)
 pub fn routed4(dst: u32) -> bool {
-    dst >> 24 == 127 || src4(dst) != 0
+    if dst >> 24 == 127 {
+        return true;
+    }
+    let (a, p) = (eth_addr(), eth_prefix() as u32);
+    // 組あてとブロードキャストは、口だけで決まる
+    if ETH_GW.load(Ordering::Relaxed) != 0 || dst >> 28 == 0xe || dst == u32::MAX {
+        return src4(dst) != 0;
+    }
+    // 既定の道がない: 口の網の中か、足した番地か足した道 (ip addr add、ip route add) のもの
+    (a != 0 && p != 0 && (dst ^ a) >> (32 - p) == 0) || crate::netlink::src_for(dst).is_some()
 }
 
 pub fn eth_prefix() -> u8 {

@@ -2,6 +2,7 @@
 
 ファイアウォール (nftables と conntrack)、netlink の道・番地・近所の表 (ip route、ip addr、ip neigh)、IPv6 (::1 と eth0)、
 分けた NET の中から見えるもの。どれも Linux と同じ口と答えで、`test/ldiff.sh` で手本の Linux とくらべる。
+つながらないとき、どこで止まっているかを調べるのは `aios net` (doc/tools.md の「つながらないわけ」)。
 
 ## 外からの TCP のつながり (inet.rs の ext_segment)
 
@@ -278,6 +279,9 @@ kernel/src/netlink.rs。iproute2 の ip (route、addr、neigh、link、maddr)、
   (net::Addr4)。primary と secondary、lifetime (DEPRECATED、時間切れで消す)、primary を消すと同じ網の secondary もみな消える
   (promote_secondaries 0)、lease を消すと DHCP もやめる。smoltcp にも入れる (8 つまで)。lo の番地、peer の番地、lease の
   lifetime を変えるのは EOPNOTSUPP
+- 道のない相手への IPv4 の connect、送信、ping は、すぐ ENETUNREACH (net::routed4: 口の網の中でなく、ゲートウェイを通る道もない)。
+  2026-12-25 までは番地さえあれば出していて、だれも受けとらないので、つなぐほうは時間切れまで待った。口を決めたもの
+  (SO_BINDTODEVICE、IP_UNICAST_IF) は、道がなくても、その口の網にいるとみなして出す (ip_route_output_key_hash_rcu)
 - たしかめの順と errno は Linux (rtm_to_fib_config、inet_rtm_newaddr など) と同じ。ioctl (netif.rs、root だけ) の SIOCSIFADDR
   (0.0.0.0 なら DHCP にもどす)、SIOCSIFNETMASK、SIOCADDRT、SIOCDELRT でも変えられる
 - 知らせ: netlink、ioctl、DHCP で変わると RTM_NEWROUTE / DELROUTE / NEWADDR / DELADDR を RTMGRP_IPV4_ROUTE と

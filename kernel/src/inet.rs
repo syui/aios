@@ -945,8 +945,8 @@ fn is_broadcast(a: u32) -> bool {
 }
 
 /// あて先へのみち (Linux の ip_route_output): (あて先, 送り元, aios の中か)。あて先 0.0.0.0 は自分 (送り元か
-/// 127.0.0.1)。外へ出られなければ ENETUNREACH
-fn route(netns: u64, daddr: u32, saddr: u32) -> Result<(u32, u32, bool), i64> {
+/// 127.0.0.1)。外へ出られなければ ENETUNREACH。口 (oif) を決めていれば、表に道がなくても、その口の網にいるとみなす
+fn route(netns: u64, daddr: u32, saddr: u32, oif: i32) -> Result<(u32, u32, bool), i64> {
     // 分けた NET の lo が UP でなければ道がない (127.0.0.1 へも)
     if netns != 0 && crate::ns::lo_state(netns) != crate::ns::Lo::Up {
         return Err(-ENETUNREACH);
@@ -967,7 +967,7 @@ fn route(netns: u64, daddr: u32, saddr: u32) -> Result<(u32, u32, bool), i64> {
         return Ok((daddr, if saddr != 0 { saddr } else { crate::gate::seen_as(netns) }, true));
     }
     // 分けた NET からは、あけた口だけ (gate.rs。ポートは ext_connect と ext_udp_send が見る)
-    if (netns != 0 && !crate::gate::may_send(netns, daddr, None)) || net::get().is_none() || eth() == 0 {
+    if (netns != 0 && !crate::gate::may_send(netns, daddr, None)) || net::get().is_none() || eth() == 0 || (oif == 0 && !net::routed4(daddr)) {
         return Err(-ENETUNREACH);
     }
     // 送り元は道の prefsrc (netlink で足した番地があれば、あて先の網のもの)
@@ -2798,7 +2798,7 @@ fn tcp_v4_connect(u: &InetRef, a: &[u8]) -> Result<(), i64> {
     let via = via4(netns, daddr, u.borrow().dev_if)?;
     let (daddr, src, local) = match via {
         Via::Drop(_) => (daddr, if saddr0 != 0 { saddr0 } else { eth() }, true),
-        _ => route(netns, daddr, saddr0)?,
+        _ => route(netns, daddr, saddr0, u.borrow().dev_if)?,
     };
     {
         let mut s = u.borrow_mut();
@@ -4732,7 +4732,7 @@ fn udp_connect4(u: &InetRef, a: &[u8]) -> R {
     } else if let Via::Drop(_) = via4(netns, addr, oif)? {
         (addr, if saddr0 != 0 { saddr0 } else { eth() })
     } else {
-        let (d, s, _) = route(netns, addr, saddr0)?;
+        let (d, s, _) = route(netns, addr, saddr0, oif)?;
         (d, s)
     };
     if is_broadcast(daddr) && !bcast {
@@ -4988,7 +4988,7 @@ fn mc4_dev(netns: u64, g: u32, addr: u32, ifindex: i32) -> Option<i32> {
             None
         };
     }
-    route(0, g, 0).ok().map(|_| crate::netlink::ETH_INDEX)
+    route(0, g, 0, crate::netlink::ETH_INDEX).ok().map(|_| crate::netlink::ETH_INDEX)
 }
 
 /// ソケットが入っている IPv4 の組 (ip_mc_socklist)
@@ -5798,7 +5798,7 @@ fn udp_send4(u: &InetRef, src: &Src, len: usize, to: Option<&[u8]>, ctl: &[u8], 
         via = via4(netns, daddr, oif)?;
         match via {
             Via::Drop(_) => (daddr, if saddr0 != 0 { saddr0 } else { eth() }, false),
-            _ => route(netns, daddr, saddr0)?,
+            _ => route(netns, daddr, saddr0, oif)?,
         }
     };
     if is_broadcast(daddr) && !bcast {
