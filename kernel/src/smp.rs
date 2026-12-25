@@ -609,7 +609,7 @@ fn wake_deferred_slow() {
 }
 
 /// 頼まれていたものを起こす (大きなロックを持って)。起こしたら true
-fn drain_wakes() -> bool {
+pub fn drain_wakes() -> bool {
     let mut woke = false;
     // 見おとしても、放したあとに unlock_at が見なおす
     while PENDING_N.load(Ordering::Relaxed) != 0 {

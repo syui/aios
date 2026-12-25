@@ -2248,7 +2248,8 @@ pub fn newfstatat(dirfd: i64, pathp: usize, st: usize, flags: u64) -> R {
         return fstat(dirfd as u64, st);
     }
     if flags & AT_SYMLINK_NOFOLLOW == 0 && let Some(f) = fd_link(dirfd, &path) {
-        out(st, &f.borrow().stat().to_bytes())?;
+        let s = f.borrow().stat();
+        out(st, &s.to_bytes())?;
         return Ok(0);
     }
     // 大きなロックなしの stat の覚えに (statc.rs。開いているディレクトリからのものは覚えない。「ない」も)

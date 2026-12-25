@@ -155,3 +155,13 @@ heapless は 0.8 でなく 0.9.4 から (0.8 には RUSTSEC-2026-0574〜0582)。
   test/tcpinfo.c (中どうし) と `ss -tin` (eth0)
 
 smoltcp を上げるときは、新しい版の写しにこれらをあてなおす。
+- ソケットを表で引く (`src/iface/socket_set.rs` の `Key`、`Index`、`settle`、`find`、`each`、`due`、`next_due`、`src/iface/interface/`
+  の tcp.rs、udp.rs、ipv4.rs、ipv6.rs、mod.rs): 足したもの。もとは、パケットが 1 つ来るたびと、送るものを見るたびに、みなの
+  ソケットを見て回った (1 万本のつながりがあると 1 回 100 µs より上)。いまは、受けるものは番地とポートの表から
+  (同じものが 2 つあれば、もとと同じく番号の小さいほう)、送るものは次にすることの時刻 (`poll_at`) の順の列から。ソケットに
+  さわった人 (`get_mut`、`iter_mut`、`change`) は印 (`stale`) をつけるだけで、表を使う前に `settle` がそれだけを見なおす。
+  近所さがしを待つものは、答えがいつ来たか分からないので、送る前に毎回見る (`ask_neighbors`)。
+  `AIOS_CHECK` を立てると (aios の試し用のカーネル)、みなに送らせてみて、列になかったのに送ったものを `AIOS_MISSED` に数える。
+- 変わったソケット (`SocketSet::take_touched`): 足したもの。パケットを受けたもの、送るデータグラムが出ていったもの、
+  時計で状態の変わったものだけを返す。aios の net.rs は、その持ち主だけを起こす。`SocketHandle::index` と
+  `SocketSet::tcp_state` も、そのため

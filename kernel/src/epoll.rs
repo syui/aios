@@ -1,16 +1,20 @@
 // epoll と eventfd (tokio / mio がこれで待つ)
 //
-// epoll は登録された fd の OpenFile を弱い参照で持ち、待つたびに readiness を見て回る
-// (poll と同じく poll_chan で起こされる)。EPOLLET は「前に知らせたときから新しく立った
-// ビットがあるか、ファイルの世代 (書かれた回数など) が進んだとき」に知らせる。
+// epoll は登録された fd の OpenFile を弱い参照で持つ。パイプ、eventfd、AF_UNIX と inet のソケット (FileOps::poll_fixed) は
+// Linux の ep_poll_callback と同じ形: 変わったと知らされた (proc::poll_wake) ものだけを ready list に入れ、epoll_wait はそこだけを
+// 見る。だまっているつながりが 1 万本あっても、かかる時間は変わらない。ほかのもの (Watch のないもの: slow) は、待つたびに
+// readiness を見て回る。
+// EPOLLET は「前に知らせたときから新しく立ったビットがあるか、ファイルの世代 (書かれた回数など) が進んだとき」に知らせる。
 // eventfd は書くたびに新しいイベントになる (mio の Waker はこれを当てにしている)。
 // ファイルシステムに聞くもの (FUSE の POLL: Inode::polls) だけは Linux の ready list のとおり: 入れたとき・変えたときと、
 // サーバーに起こされたときに聞き、知らせることがあったもの (EPOLLET でなければ) だけを次の待ちでまた聞く。
 use crate::file::{self, FileRef, Kind};
 use crate::proc;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::{Rc, Weak};
-use crate::cell::RefCell;
+use alloc::vec::Vec;
+use crate::cell::{Bkl, RefCell};
+use core::cell::Cell;
 
 const EFAULT: i64 = 14;
 const EEXIST: i64 = 17;
@@ -53,8 +57,122 @@ struct Entry {
     last_gen: u64,
     /// ファイルシステムに聞くもの (FUSE)
     fs: Option<FsEntry>,
-    /// ready list (Linux の rdllist) の中の順 (0 はいない)
+    /// ready list (Linux の rdllist: Epoll::ready) の中の順 (0 はいない)
     rd: u64,
+    /// 変わったら知らされるもの (None なら、待つたびに見る: Epoll::slow)
+    watch: Option<Watch>,
+}
+
+/// epoll の、知らされたものの列。列にあるあいだは眠らない (collect が空にする)
+#[derive(Default)]
+struct Hot {
+    /// (知らされた順の数、だれが)
+    list: RefCell<Vec<(u64, Rc<Sub>)>>,
+    /// この epoll を poll で見張る人か、poll の印でも眠る人 (slow がある) がいた。もどさない
+    polled: Cell<bool>,
+}
+
+impl Hot {
+    /// 眠る channel と poll の印
+    fn key(&self) -> usize {
+        self as *const Hot as usize
+    }
+
+    fn wake(&self) {
+        proc::wakeup(self.key());
+        if self.polled.get() {
+            proc::poll_wake(self.key());
+        }
+    }
+}
+
+/// 見張り (Linux の struct epitem の、相手の待ち行列につなぐところ)
+struct Sub {
+    hot: Rc<Hot>,
+    fd: i32,
+    /// 待つできごとがある (ONESHOT で止められていない)
+    on: Cell<bool>,
+    /// hot.list にいる
+    queued: Cell<bool>,
+    /// Epoll::check: 知らせなしで変わっているのをはじめに見た時刻 (0 はない)
+    #[cfg(aios_yield)]
+    missed: Cell<u64>,
+}
+
+/// 見張りの表: (poll の印、Sub の場所) → Sub
+static WATCH: Bkl<BTreeMap<(usize, usize), Rc<Sub>>> = Bkl::new(BTreeMap::new());
+
+/// 相手の印につないだ見張り。落とすと外れる
+struct Watch {
+    sub: Rc<Sub>,
+    /// つないだ印 (0 はなし。いちばん多い AF_UNIX で、自分と相手の 2 つ)
+    keys: [usize; 2],
+}
+
+impl Watch {
+    /// f が、変わったら必ず知らせるものなら見張る
+    fn new(hot: &Rc<Hot>, fd: i32, f: &FileRef) -> Option<Watch> {
+        let keys = keys_of(f)?;
+        let sub = Rc::new(Sub { hot: hot.clone(), fd, on: Cell::new(true), queued: Cell::new(false), #[cfg(aios_yield)] missed: Cell::new(0) });
+        let mut w = Watch { sub, keys: [0; 2] };
+        w.follow(keys);
+        Some(w)
+    }
+
+    /// 印が変わっていれば、つなぎなおす
+    fn follow(&mut self, keys: [usize; 2]) {
+        if keys == self.keys {
+            return;
+        }
+        let me = Rc::as_ptr(&self.sub) as usize;
+        for k in self.keys.into_iter().filter(|&k| k != 0) {
+            WATCH.get().remove(&(k, me));
+        }
+        for k in keys.into_iter().filter(|&k| k != 0) {
+            WATCH.get().insert((k, me), self.sub.clone());
+        }
+        self.keys = keys;
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.sub.on.set(false);
+        self.follow([0; 2]);
+    }
+}
+
+/// 変わったら必ず知らせるもの (poll_fixed) の印
+fn keys_of(f: &FileRef) -> Option<[usize; 2]> {
+    let f = f.borrow();
+    if !f.poll_fixed() {
+        return None;
+    }
+    let v = f.poll_keys()?;
+    let at = |i: usize| v.get(i).copied().unwrap_or(0);
+    (v.len() <= 2).then(|| [at(0), at(1)])
+}
+
+/// f が、chan で眠る人のいる epoll なら、見張っている fd (調べもの用: /proc/ai の threads)
+pub fn watched_by(f: &file::OpenFile, chan: usize) -> Option<Vec<i32>> {
+    let ep = f.kind.ops::<EpollFile>()?;
+    let b = ep.0.try_borrow().ok()?;
+    (b.hot.key() == chan).then(|| b.entries.keys().copied().collect())
+}
+
+/// key のものが変わった (proc::poll_wake から。n はその順の数): 見張っている epoll の列に入れて、待つ人を起こす
+pub fn rang(key: usize, n: u64) {
+    let mut from = 0;
+    while let Some((&(_, at), s)) = WATCH.get().range((key, from)..=(key, usize::MAX)).next() {
+        from = at + 1;
+        let s = s.clone();
+        if s.on.get() {
+            if !s.queued.replace(true) {
+                s.hot.list.borrow_mut().push((n, s.clone()));
+            }
+            s.hot.wake();
+        }
+    }
 }
 
 /// ファイルシステムに聞くもの (Inode::polls) の登録: Linux の ready list にいるか (rdllink)、聞いたビット、起こされた回数
@@ -77,6 +195,13 @@ impl FsEntry {
 pub struct Epoll {
     /// fd 番号 → 登録
     entries: BTreeMap<i32, Entry>,
+    /// 登録がこの数になったら、閉じて落ちたものを片づける
+    sweep: usize,
+    /// ready list: Entry::rd → fd
+    ready: BTreeMap<u64, i32>,
+    /// 待つたびに見るもの (Entry::watch のないもの)
+    slow: BTreeSet<i32>,
+    hot: Rc<Hot>,
     /// この epoll を入れた epoll (上へたどる深さのため。もう入れていないもの、消えたものもまじる: 見るときに確かめる)
     parents: alloc::vec::Vec<Weak<RefCell<Epoll>>>,
     /// busy poll の決まり (EPIOCSPARAMS: busy_poll_usecs、busy_poll_budget、prefer_busy_poll。aios は覚えて返すだけ)
@@ -130,15 +255,77 @@ fn depth_up(ep: &EpollRef, depth: usize) -> usize {
 
 pub type EpollRef = Rc<RefCell<Epoll>>;
 
+impl Drop for Epoll {
+    fn drop(&mut self) {
+        // (列の Sub は Hot を持っている)
+        self.hot.list.borrow_mut().clear();
+    }
+}
+
 impl Epoll {
-    /// 見張っているものの poll の印をまとめて (me はこの epoll の場所)。わからないものがあれば None
-    fn keys(&self, me: usize) -> Option<alloc::vec::Vec<usize>> {
-        let mut v = alloc::vec![me];
-        for e in self.entries.values() {
-            let Some(f) = e.file.upgrade() else { continue };
+    /// poll で待つときの印: この epoll と、待つたびに見るもの。わからないものがあれば None
+    fn keys(&self) -> Option<Vec<usize>> {
+        self.hot.polled.set(true);
+        let mut v = alloc::vec![self.hot.key()];
+        for fd in &self.slow {
+            let Some(f) = self.entries.get(fd).and_then(|e| e.file.upgrade()) else { continue };
             v.extend(f.borrow().poll_keys()?);
         }
         Some(v)
+    }
+
+    /// fd を ready list の終わりへ
+    fn link(&mut self, fd: i32) {
+        let Some(e) = self.entries.get_mut(&fd) else { return };
+        self.ready.remove(&e.rd);
+        self.seq += 1;
+        e.rd = self.seq;
+        self.ready.insert(e.rd, fd);
+    }
+
+    fn unlink(&mut self, fd: i32) {
+        if let Some(e) = self.entries.get_mut(&fd) {
+            self.ready.remove(&core::mem::take(&mut e.rd));
+        }
+    }
+
+    fn remove(&mut self, fd: i32) -> Option<Entry> {
+        self.slow.remove(&fd);
+        let e = self.entries.remove(&fd)?;
+        self.ready.remove(&e.rd);
+        Some(e)
+    }
+
+    /// 閉じて落ちたものを片づける (知らされたときには、そのときに片づくので、だまって落ちたもの)
+    fn sweep(&mut self) {
+        if self.entries.len() < self.sweep.max(64) {
+            return;
+        }
+        let gone: Vec<i32> = self.entries.iter().filter(|(_, e)| e.file.strong_count() == 0).map(|(&fd, _)| fd).collect();
+        gone.into_iter().for_each(|fd| drop(self.remove(fd)));
+        self.sweep = self.entries.len() * 2;
+    }
+}
+
+impl Entry {
+    /// (知らせるビット、いまのビット、世代)
+    fn look(&self, f: &FileRef) -> (u32, u32, u64) {
+        // ファイルシステムに聞くもの: 前に聞いたビットで
+        if let Some(fs) = &self.fs {
+            return (fs.mask & self.events, 0, 0);
+        }
+        let now = mask_of(f);
+        let g = f.borrow().event_gen();
+        let mut ready = now & self.events;
+        if self.events & EPOLLET != 0 && g == self.last_gen {
+            ready &= !self.last;
+        }
+        (ready, now, g)
+    }
+
+    /// 待つできごとがある (Linux の ep_poll_callback は、ONESHOT で止められているものを list に入れない)
+    fn on(&self) -> bool {
+        self.events & !EP_PRIVATE != 0
     }
 }
 
@@ -162,96 +349,128 @@ fn mask_of(f: &FileRef) -> u32 {
 }
 
 impl Epoll {
-    /// 知らせることのある (events, data) を Linux の ready list (rdllist) の順で集める。ready list にいなくて知らせる
-    /// ことのあるものは、起こされた (Linux の ep_poll_callback) として、さいごに起こされた順 (proc::poll_woken_at) で
-    /// 終わりへ。consume なら Linux の ep_send_events と同じに list を動かす: 知らせることのなかったものは外し、
-    /// EPOLLET と ONESHOT のものは知らせたら外し、ほかは終わりへ。max で見なかったものは前のまま。EPOLLET と
-    /// ONESHOT の状態も進める
-    fn collect(&mut self, max: usize, consume: bool) -> alloc::vec::Vec<(u32, u64)> {
-        let mut out = alloc::vec::Vec::new();
-        self.entries.retain(|_, e| e.file.strong_count() > 0);
-        let mut seq = self.seq;
-        // (list の順、fd、知らせるビット、いまのビット、世代)。新しく入るものは、まず (起こされた順、fd) を
-        let mut list = alloc::vec::Vec::new();
-        let mut fresh = alloc::vec::Vec::new();
-        for (&fd, e) in self.entries.iter_mut() {
-            // ONESHOT で止められているものは list に入らない (Linux の ep_poll_callback も入れない)
-            if e.events & !EP_PRIVATE == 0 {
-                e.rd = 0;
+    /// 知らせることのある (events, data) を Linux の ready list (rdllist) の順で集める。consume なら Linux の ep_send_events と
+    /// 同じに list を動かす: EPOLLET と ONESHOT のものは知らせたら外し、ほかは終わりへ。知らせることのなかったものは外す。
+    /// max で見なかったものは前のまま。EPOLLET と ONESHOT の状態も進める。
+    /// 空で返すのは、知らされたもの (Hot) がみな済んだときだけ (見ているあいだに知らされることもある): 呼ぶほうは、あいだに
+    /// 大きなロックを放さずに眠れば、知らせを落とさない
+    fn collect(&mut self, max: usize, consume: bool) -> Vec<(u32, u64)> {
+        crate::smp::drain_wakes();
+        loop {
+            self.enter();
+            let out = self.walk(max, consume);
+            #[cfg(aios_yield)]
+            if consume {
+                self.check();
+            }
+            if !out.is_empty() || self.hot.list.borrow().is_empty() {
+                return out;
+            }
+        }
+    }
+
+    /// 知らされたものと、待つたびに見るもののうち知らせることのあるものを、起こされた順で ready list の終わりへ
+    fn enter(&mut self) {
+        let mut fresh: Vec<(u64, i32)> = Vec::new();
+        let rung = core::mem::take(&mut *self.hot.list.borrow_mut());
+        for (at, s) in rung {
+            s.queued.set(false);
+            // (外したあとの、または同じ番号の前のもの)
+            let Some(e) = self.entries.get_mut(&s.fd) else { continue };
+            let Some(w) = e.watch.as_mut().filter(|w| Rc::ptr_eq(&w.sub, &s)) else { continue };
+            let Some(f) = e.file.upgrade() else {
+                self.remove(s.fd);
                 continue;
-            }
-            let (ready, now, g) = if let Some(fs) = &e.fs {
-                // ファイルシステムに聞くもの: ready list にいれば、前に聞いたビットで
-                if !fs.ready {
-                    e.rd = 0;
-                    continue;
-                }
-                (fs.mask & e.events, 0, 0)
-            } else {
-                let Some(f) = e.file.upgrade() else { continue };
-                let now = mask_of(&f);
-                let g = f.borrow().event_gen();
-                let mut ready = now & e.events;
-                if e.events & EPOLLET != 0 && g == e.last_gen {
-                    ready &= !e.last;
-                }
-                (ready, now, g)
             };
-            if e.rd == 0 && (ready != 0 || e.fs.is_some()) {
-                let at = match (&e.fs, e.file.upgrade().and_then(|f| f.borrow().poll_keys())) {
-                    (None, Some(keys)) => keys.iter().map(|&k| proc::poll_woken_at(k)).max().unwrap_or(0),
-                    _ => u64::MAX,
-                };
-                fresh.push((at, fd, ready, now, g));
-            } else if e.rd != 0 {
-                list.push((e.rd, fd, ready, now, g));
+            if let Some(k) = keys_of(&f) {
+                w.follow(k);
+            }
+            if e.rd == 0 && e.on() {
+                fresh.push((at, s.fd));
             }
         }
-        fresh.sort_unstable_by_key(|x| (x.0, x.1));
-        for (_, fd, ready, now, g) in fresh {
-            seq += 1;
-            if let Some(e) = self.entries.get_mut(&fd) {
-                e.rd = seq;
-            }
-            list.push((seq, fd, ready, now, g));
-        }
-        list.sort_unstable_by_key(|x| x.0);
-        for (_, fd, ready, now, g) in list {
-            if out.len() >= max {
-                break;
-            }
+        for fd in self.slow.clone() {
             let Some(e) = self.entries.get_mut(&fd) else { continue };
+            let Some(f) = e.file.upgrade() else {
+                self.remove(fd);
+                continue;
+            };
+            if !e.on() || e.fs.as_ref().is_some_and(|fs| !fs.ready) {
+                self.unlink(fd);
+            } else if e.rd == 0 && (e.fs.is_some() || e.look(&f).0 != 0) {
+                let keys = if e.fs.is_some() { None } else { f.borrow().poll_keys() };
+                fresh.push((keys.map_or(u64::MAX, |k| k.iter().map(|&k| proc::poll_woken_at(k)).max().unwrap_or(0)), fd));
+            }
+        }
+        fresh.sort_unstable();
+        fresh.into_iter().for_each(|(_, fd)| self.link(fd));
+    }
+
+    /// ready list を頭から、max 個になるまで
+    fn walk(&mut self, max: usize, consume: bool) -> Vec<(u32, u64)> {
+        let mut out = Vec::new();
+        let (mut from, end) = (0, self.seq);
+        while out.len() < max && from <= end {
+            let Some((&rd, &fd)) = self.ready.range(from..=end).next() else { break };
+            from = rd + 1;
+            let Some(e) = self.entries.get_mut(&fd) else { continue };
+            let Some(f) = e.file.upgrade() else {
+                self.remove(fd);
+                continue;
+            };
+            let (ready, now, g) = if e.on() { e.look(&f) } else { (0, 0, 0) };
+            if ready != 0 {
+                out.push((ready, e.data));
+            }
             if !consume {
-                if ready != 0 {
-                    out.push((ready, e.data));
+                if ready == 0 {
+                    self.unlink(fd);
                 }
                 continue;
             }
             if e.fs.is_none() {
-                e.last = now;
-                e.last_gen = g;
+                (e.last, e.last_gen) = (now, g);
             }
             if ready != 0 {
-                out.push((ready, e.data));
-                if let Some(f) = e.file.upgrade() {
-                    f.borrow().poll_shown();
-                }
+                f.borrow().poll_shown();
             }
-            if ready == 0 || e.events & (EPOLLET | EPOLLONESHOT) != 0 {
-                e.rd = 0;
-                if let Some(fs) = &mut e.fs {
-                    fs.ready = false;
-                }
-                if ready != 0 && e.events & EPOLLONESHOT != 0 {
-                    e.events &= EP_PRIVATE;
-                }
-            } else {
-                seq += 1;
-                e.rd = seq;
+            if ready != 0 && e.events & (EPOLLET | EPOLLONESHOT) == 0 {
+                self.link(fd);
+                continue;
+            }
+            if let Some(fs) = &mut e.fs {
+                fs.ready = false;
+            }
+            if ready != 0 && e.events & EPOLLONESHOT != 0 {
+                e.events &= EP_PRIVATE;
+                e.watch.iter().for_each(|w| w.sub.on.set(false));
+            }
+            self.unlink(fd);
+        }
+        out
+    }
+
+    /// 試し用のカーネル: 知らせなしで変わっていて、10 ms たってもそのままのもの (あれば、poll_fixed のものが poll_wake を
+    /// 忘れている。大きなロックなしの読み書きは、変えてから知らせるまでに少しすきまがある)
+    #[cfg(aios_yield)]
+    fn check(&self) {
+        let t = crate::timer::uptime_ns();
+        for (fd, e) in &self.entries {
+            let (Some(w), Some(f)) = (&e.watch, e.file.upgrade()) else { continue };
+            if e.rd != 0 || !e.on() {
+                continue;
+            }
+            let ready = e.look(&f).0;
+            if ready == 0 || w.sub.queued.get() {
+                w.sub.missed.set(0);
+            } else if w.sub.missed.get() == 0 {
+                w.sub.missed.set(t);
+            } else if t - w.sub.missed.get() > 10_000_000 {
+                w.sub.missed.set(0);
+                let me = proc::current();
+                println!("epoll: MISSED pid {} fd {} {} ready {:#x} events {:#x}", me.pid, fd, f.borrow().describe(), ready, e.events);
             }
         }
-        self.seq = seq;
-        out
     }
 
     /// 調べるための様子: 登録ごとに fd、見張るビット、いまのビット、前に知らせたビットと世代
@@ -274,7 +493,7 @@ impl Epoll {
 
     /// ファイルシステムに聞くもので、前に聞いてから起こされたものがある (Linux の ep_poll_callback で ready list に)
     fn woken(&self) -> bool {
-        self.entries.values().any(|e| e.fs.as_ref().is_some_and(|fs| fs.ino.upgrade().and_then(|i| i.poll_wakes()).is_some_and(|w| w.1 != fs.wakes)))
+        self.slow.iter().filter_map(|fd| self.entries.get(fd)).any(|e| e.fs.as_ref().is_some_and(|fs| fs.ino.upgrade().and_then(|i| i.poll_wakes()).is_some_and(|w| w.1 != fs.wakes)))
     }
 }
 
@@ -282,10 +501,12 @@ impl Epoll {
 /// ファイルも借りずに。止められた ONESHOT は聞かない
 fn ask_fs(ep: &EpollRef) {
     let todo: alloc::vec::Vec<(i32, crate::vfs::InodeRef, u32)> = {
-        let mut b = ep.borrow_mut();
-        b.entries
-            .iter_mut()
-            .filter_map(|(&fd, e)| {
+        let b = &mut *ep.borrow_mut();
+        let entries = &mut b.entries;
+        b.slow
+            .iter()
+            .filter_map(|&fd| {
+                let e = entries.get_mut(&fd)?;
                 let events = e.events;
                 let on = events & !EP_PRIVATE != 0;
                 let fs = e.fs.as_mut()?;
@@ -317,8 +538,7 @@ fn set_fs_mask(ep: &EpollRef, fd: i32, ino: &crate::vfs::InodeRef, m: u32, inser
     if insert && m & want != 0 {
         fs.ready = true;
         if e.rd == 0 {
-            b.seq += 1;
-            e.rd = b.seq;
+            b.link(fd);
         }
     }
 }
@@ -390,14 +610,13 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
     }
     // 自分を入れるのは EINVAL (Linux の do_epoll_ctl の f.file == tf.file。輪になる入れ子は ep_loop_check の ELOOP)
     let ep = epoll_in(&epf).ok_or_else(crate::why::inval)?;
-    let key = Rc::as_ptr(&ep) as usize;
     let target_ep = target.borrow().kind.ops::<EpollFile>().map(|e| e.0.clone());
     if target_ep.as_ref().is_some_and(|e| Rc::ptr_eq(e, &ep)) {
         return Err(crate::why::inval());
     }
     // EPOLLEXCLUSIVE (Linux の do_epoll_ctl): 入れるときだけ (MOD は EINVAL)。epoll は入れられず (入れ子の exclusive は
-    // ない)、いっしょに使えるのは EXCLUSIVE_OK の印だけ。起こすのは Linux では 1 つ以上で、aios は待つものをみな起こす
-    // (待つたびに見て回るので)
+    // ない)、いっしょに使えるのは EXCLUSIVE_OK の印だけ。起こすのは Linux では 1 つ以上で、aios は待つものをみな起こす (todo の
+    // epoll-exclusive)
     if op != EPOLL_CTL_DEL && events & EPOLLEXCLUSIVE != 0 && (op == EPOLL_CTL_MOD || target_ep.is_some() || events & !EXCLUSIVE_OK != 0) {
         return Err(crate::why::inval());
     }
@@ -421,7 +640,7 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
     // 同じ番号に別のファイルが入っていたら、古い登録は消えたものとみなす
     let stale = ep.entries.get(&fd).is_some_and(|e| !e.file.upgrade().is_some_and(|f| Rc::ptr_eq(&f, &target)));
     if stale {
-        ep.entries.remove(&fd);
+        ep.remove(fd);
     }
     match op {
         EPOLL_CTL_ADD => {
@@ -432,13 +651,15 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
             // epoll は開いたファイルを弱い参照で見る (閉じて落ちたら登録も消える): 棚にしまうと落ちないので、しまわない
             file::no_reuse(&target);
             let fs = target.borrow().fs_poll().map(|i| FsEntry::new(&i));
-            let rd = if ready_now {
-                ep.seq += 1;
-                ep.seq
-            } else {
-                0
-            };
-            ep.entries.insert(fd, Entry { file: Rc::downgrade(&target), events, data, last: 0, last_gen: target.borrow().event_gen().wrapping_sub(1), fs, rd });
+            ep.sweep();
+            let watch = Watch::new(&ep.hot, fd, &target);
+            if watch.is_none() {
+                ep.slow.insert(fd);
+            }
+            ep.entries.insert(fd, Entry { file: Rc::downgrade(&target), events, data, last: 0, last_gen: target.borrow().event_gen().wrapping_sub(1), fs, rd: 0, watch });
+            if ready_now {
+                ep.link(fd);
+            }
             if let Some(t) = &target_ep {
                 t.borrow_mut().parents.push(Rc::downgrade(&ep_rc));
             }
@@ -453,16 +674,13 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
             e.data = data;
             e.last = 0;
             e.last_gen = target.borrow().event_gen().wrapping_sub(1);
+            e.watch.iter().for_each(|w| w.sub.on.set(events & !EP_PRIVATE != 0));
             if ready_now && e.rd == 0 {
-                ep.seq += 1;
-                let s = ep.seq;
-                if let Some(e) = ep.entries.get_mut(&fd) {
-                    e.rd = s;
-                }
+                ep.link(fd);
             }
         }
         EPOLL_CTL_DEL => {
-            ep.entries.remove(&fd).ok_or(-ENOENT)?;
+            ep.remove(fd).ok_or(-ENOENT)?;
         }
         _ => return Err(crate::why::inval()),
     }
@@ -475,8 +693,9 @@ pub fn ctl(epfd: i64, op: u64, fd: i64, ev: usize) -> Result<i64, i64> {
         set_fs_mask(&ep_rc, fd, &ino, m, true);
     }
     let _ = EPOLLPRI;
-    // この epoll で眠っているものを起こしなおす (見張るものが変わった。印はこの epoll の場所)
-    proc::poll_wake(key);
+    // この epoll で眠っているものを起こしなおす (見張るものが変わった)
+    let hot = ep_rc.borrow().hot.clone();
+    hot.wake();
     Ok(0)
 }
 
@@ -513,13 +732,17 @@ pub fn pwait(epfd: i64, events: usize, max: i64, timeout_ns: Option<u64>) -> Res
         if ep.borrow().woken() {
             continue;
         }
-        // 見張っているものの印 (と、epoll_ctl で起こしなおすためのこの epoll の場所) で眠る。
-        // 印のわからないものがあれば、何でも起こしてもらう。印がないと、どこかのパイプに書くたびに
-        // 起こされる (Firefox の AudioIPC のスレッドが 1 秒に何百回も起きていた)
-        // (借りたまま眠らないように、印は先に)
+        // 知らせてくれるものだけなら、この epoll の channel で眠る。待つたびに見るものがあれば、その印でも (印のわからないもの
+        // があれば、何でも起こしてもらう)。借りたまま眠らないように、印は先に
         let _p = crate::prof::span("epoll:sleep");
-        let keys = ep.borrow().keys(Rc::as_ptr(&ep) as usize);
-        proc::poll_sleep_ns(keys, deadline.unwrap_or(0))?;
+        let (chan, keys) = {
+            let b = ep.borrow();
+            (b.hot.key(), if b.slow.is_empty() { None } else { Some(b.keys()) })
+        };
+        match keys {
+            Some(keys) => proc::poll_sleep_ns(keys, deadline.unwrap_or(0))?,
+            None => proc::sleep_until_ns(chan, deadline.unwrap_or(0))?,
+        };
     }
 }
 
@@ -706,6 +929,9 @@ impl file::FileOps for EpollFile {
     fn readiness(&self) -> (bool, bool, bool) {
         (self.0.borrow_mut().readable(), false, false)
     }
+    fn poll_keys(&self) -> Option<Vec<usize>> {
+        self.0.borrow().keys()
+    }
     /// read も write もない (Linux の eventpoll_fops): どちらも EINVAL
     fn can_rw(&self) -> (bool, bool) {
         (false, false)
@@ -795,5 +1021,8 @@ impl file::FileOps for EventFdFile {
     }
     fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         Some(alloc::vec![chan(&self.0)])
+    }
+    fn poll_fixed(&self) -> bool {
+        true
     }
 }

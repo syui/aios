@@ -102,6 +102,9 @@ set -a; set +a; BX=2; env | grep -c ^BX=	0
 set -o allexport; CX=3; read DX <<< 4; env | grep "^[CD]X=" | sort	CX=3|DX=4
 set -a; f() { local LX=5; env | grep -c ^LX=; }; f	1
 trap "" INT; sh -c 'kill -INT $$; echo survived'	survived
+trap "" XFSZ; sh -c 'kill -XFSZ $$; echo survived'	survived
+trap 'echo got' XFSZ SIGXCPU 31; kill -XFSZ $$; kill -s XCPU $$; kill -SYS $$; echo after	got|got|got|after
+for s in HUP INT QUIT ILL TRAP ABRT BUS FPE USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS; do trap : $s || echo "$s"; done; echo end	end
 echo 'echo RAN' > n.sh; $0 -n n.sh; echo $?; $0 -nc 'echo RAN'; echo $?; rm n.sh	0|0
 $0 -nc 'if true; then echo x' 2>/dev/null; echo $?	2
 echo a; set -n; echo b; nope	a

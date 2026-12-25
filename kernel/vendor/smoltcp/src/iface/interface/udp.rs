@@ -16,6 +16,7 @@ impl InterfaceInner {
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
         let (src_addr, dst_addr) = (ip_repr.src_addr(), ip_repr.dst_addr());
+        sockets.settle(self);
         let udp_packet = check!(UdpPacket::new_checked(ip_payload));
         let udp_repr = check!(UdpRepr::parse(
             &udp_packet,
@@ -25,22 +26,22 @@ impl InterfaceInner {
         ));
 
         #[cfg(feature = "socket-udp")]
-        for udp_socket in sockets
-            .items_mut()
-            .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
         {
-            if udp_socket.accepts(self, &ip_repr, &udp_repr) {
+            let found = sockets.find(Key::Udp(udp_repr.dst_port), |s| {
+                UdpSocket::downcast_mut(s).is_some_and(|s| s.accepts(self, &ip_repr, &udp_repr))
+            });
+            if let Some(udp_socket) = found.and_then(UdpSocket::downcast_mut) {
                 udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
                 return None;
             }
         }
 
         #[cfg(feature = "socket-dns")]
-        for dns_socket in sockets
-            .items_mut()
-            .filter_map(|i| DnsSocket::downcast_mut(&mut i.socket))
         {
-            if dns_socket.accepts(&ip_repr, &udp_repr) {
+            let found = sockets.find(Key::Other, |s| {
+                DnsSocket::downcast_mut(s).is_some_and(|s| s.accepts(&ip_repr, &udp_repr))
+            });
+            if let Some(dns_socket) = found.and_then(DnsSocket::downcast_mut) {
                 dns_socket.process(self, &ip_repr, &udp_repr, udp_packet.payload());
                 return None;
             }

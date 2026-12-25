@@ -246,6 +246,11 @@ pub trait FileOps: core::any::Any {
     fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         None
     }
+    /// poll のビットか世代 (event_gen) が新しくなるとき、poll_keys の印が変わるときは、かならず (いまの) 印のどれかを poll_wake する。
+    /// epoll はこれをあてにして、知らされたときだけ見る (試し用のカーネルは、見落としを MISSED と出す)
+    fn poll_fixed(&self) -> bool {
+        false
+    }
     /// ロック (flock、fcntl) がかけられるか
     fn lockable(&self) -> bool {
         false
@@ -802,7 +807,7 @@ pub fn reserve(files: &proc::Shared<proc::Files>) -> Option<Slot> {
     let _g = if files.private() { None } else { Some(t.gate.read()?) };
     let _l = t.shelf.0.lock();
     let k = t.shelf.1.iter().position(|r| r.load(Relaxed) == 0)?;
-    let fd = (0..t.fds.len().min(t.nofile)).find(|&i| t.fds[i].is_none() && !t.shelf.reserved(i))?;
+    let fd = t.free_fd(0, t.fds.len().min(t.nofile))?;
     t.shelf.1[k].store(fd + 1, Relaxed);
     Some(Slot { files, k, fd })
 }
@@ -1152,6 +1157,7 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
     // reuse と、自分だけが持っていることは棚のロックの中で見る (ファイルを消すとき、shelf_forget がこのロックの中で
     // 落とす。ほかのプロセスの表を読む procfs や pidfd_getfd は、このロックの中で写す: Files::get_other)
     let file = slot.take()?.file;
+    t.freed(fd as usize);
     let out = if unsafe { (*file.as_ptr()).reuse } && Rc::strong_count(&file) == 1 {
         // 棚がいっぱいなら、いちばん前にしまったものを落とす (前は、いっぱいになるとふつうの道へ行っていた: ちがうファイルを
         // 次々に開いて閉じるもの (木をたどるもの) は、9 つめから、閉じるたびに大きなロックを取っていた)
@@ -1315,7 +1321,11 @@ fn fast_close_shared(files: &proc::Shared<proc::Files>, fd: u64) -> Option<i64> 
                         let of = unsafe { &*s.file.as_ptr() };
                         (of.reuse || quiet_dir(of)) && !of.locked && !watched(&s.file) && !t.posix_locked
                     });
-                    if ok { slot.and_then(|s| s.take()) } else { None }
+                    let f = if ok { slot.and_then(|s| s.take()) } else { None };
+                    if f.is_some() {
+                        t.freed(fd as usize);
+                    }
+                    f
                 };
                 drop(w);
                 match taken {
@@ -2313,6 +2323,15 @@ impl OpenFile {
     }
 
     /// poll で待つときの印 (変わったときに poll_wake されるもの)。None はわからない (何かあれば起こす)
+    /// 変わったら必ず poll_wake する (FileOps::poll_fixed)
+    pub fn poll_fixed(&self) -> bool {
+        match &self.kind {
+            Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => true,
+            Kind::Ops(o) => o.poll_fixed(),
+            _ => false,
+        }
+    }
+
     pub fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         Some(match &self.kind {
             Kind::Tty(t) | Kind::PtyMaster(t) => alloc::vec![t.borrow().poll_key()],

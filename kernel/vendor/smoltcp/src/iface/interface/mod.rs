@@ -37,7 +37,7 @@ use super::fragmentation::{Fragmenter, FragmentsBuffer};
 
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
 use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
-use super::socket_set::SocketSet;
+use super::socket_set::{Key, SocketHandle, SocketSet};
 use crate::config::{IFACE_MAX_ADDR_COUNT, IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT};
 use crate::iface::Routes;
 use crate::phy::PacketMeta;
@@ -622,7 +622,7 @@ impl Interface {
     ///
     /// [poll]: #method.poll
     /// [Instant]: struct.Instant.html
-    pub fn poll_at(&mut self, timestamp: Instant, sockets: &SocketSet<'_>) -> Option<Instant> {
+    pub fn poll_at(&mut self, timestamp: Instant, sockets: &mut SocketSet<'_>) -> Option<Instant> {
         self.inner.now = timestamp;
 
         #[cfg(feature = "_proto-fragmentation")]
@@ -630,22 +630,9 @@ impl Interface {
             return Some(Instant::from_millis(0));
         }
 
-        let inner = &mut self.inner;
-
-        sockets
-            .items()
-            .filter_map(move |item| {
-                let socket_poll_at = item.socket.poll_at(inner);
-                match item
-                    .meta
-                    .poll_at(socket_poll_at, |ip_addr| inner.has_neighbor(&ip_addr))
-                {
-                    PollAt::Ingress => None,
-                    PollAt::Time(instant) => Some(instant),
-                    PollAt::Now => Some(Instant::from_millis(0)),
-                }
-            })
-            .min()
+        sockets.ask_neighbors();
+        sockets.settle(&mut self.inner);
+        sockets.next_due()
     }
 
     /// Return an _advisory wait time_ for calling [poll] the next time.
@@ -656,7 +643,11 @@ impl Interface {
     ///
     /// [poll]: #method.poll
     /// [Duration]: struct.Duration.html
-    pub fn poll_delay(&mut self, timestamp: Instant, sockets: &SocketSet<'_>) -> Option<Duration> {
+    pub fn poll_delay(
+        &mut self,
+        timestamp: Instant,
+        sockets: &mut SocketSet<'_>,
+    ) -> Option<Duration> {
         match self.poll_at(timestamp, sockets) {
             Some(poll_at) if timestamp < poll_at => Some(poll_at - timestamp),
             Some(_) => Some(Duration::from_millis(0)),
@@ -750,7 +741,15 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        sockets.ask_neighbors();
+        sockets.settle(&mut self.inner);
+        // aios: only those that have something to do
+        for handle in sockets.due(self.inner.now) {
+            let Some(item) = sockets.item_mut(handle) else {
+                continue;
+            };
+            let state = item.socket.tcp_state();
+            let mut sent = false;
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -775,6 +774,7 @@ impl Interface {
                 }
 
                 result = PollResult::SocketStateChanged;
+                sent = true;
 
                 Ok(())
             };
@@ -854,6 +854,15 @@ impl Interface {
                     );
                 }
                 Ok(()) => {}
+            }
+            let changed = state != item.socket.tcp_state();
+            if sent || changed {
+                sockets.check_due(handle, self.inner.now);
+            }
+            // aios: a sent segment stays in the buffer until it is acknowledged; a sent datagram leaves room, and a closed
+            // connection has sent its last RST
+            if changed || (sent && matches!(state, None | Some(crate::socket::tcp::State::Closed))) {
+                sockets.touch(handle);
             }
         }
         result
@@ -1010,17 +1019,17 @@ impl InterfaceInner {
         ip_payload: &[u8],
     ) -> bool {
         let mut handled_by_raw_socket = false;
+        sockets.settle(self);
 
         // Pass every IP packet to all raw sockets we have registered.
-        for raw_socket in sockets
-            .items_mut()
-            .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
-        {
-            if raw_socket.accepts(ip_repr) {
-                raw_socket.process(self, ip_repr, ip_payload);
-                handled_by_raw_socket = true;
-            }
-        }
+        sockets.each(Key::Other, |s| {
+            let Some(raw_socket) = raw::Socket::downcast_mut(s).filter(|s| s.accepts(ip_repr)) else {
+                return false;
+            };
+            raw_socket.process(self, ip_repr, ip_payload);
+            handled_by_raw_socket = true;
+            true
+        });
         handled_by_raw_socket
     }
 
@@ -1085,7 +1094,7 @@ impl InterfaceInner {
         self.routes.lookup(addr, timestamp)
     }
 
-    fn has_neighbor(&self, addr: &IpAddress) -> bool {
+    pub(crate) fn has_neighbor(&self, addr: &IpAddress) -> bool {
         match self.route(addr, self.now) {
             Some(_routed_addr) => match self.caps.medium {
                 // aios: a failed address wakes the sockets waiting for it, so that they drop their packets too

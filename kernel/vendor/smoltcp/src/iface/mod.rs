@@ -25,4 +25,4 @@ pub use self::interface::{
 #[cfg(feature = "socket-tcp")]
 pub use self::interface::{TcpCookie, TcpDoor, TcpDoorFn};
 pub use self::route::{Route, RouteTableFull, Routes};
-pub use self::socket_set::{SocketHandle, SocketSet, SocketStorage};
+pub use self::socket_set::{SocketHandle, SocketSet, SocketStorage, AIOS_CHECK, AIOS_MISSED};

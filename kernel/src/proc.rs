@@ -231,6 +231,9 @@ pub struct Fd {
 #[derive(Clone)]
 pub struct Files {
     pub fds: Vec<Option<Fd>>,
+    /// これより下の fd はみな埋まっている: 空きはここからさがす (Linux の fdtable の next_fd。1 万本のつながりを持つものが、
+    /// 開くたびにはじめから見て回らないように)。空けた人が下げる (freed)
+    low: Seen,
     pub cwd: String,
     /// いまのディレクトリの inode (Linux の fs->pwd の dentry のかわり: chdir と fchdir で持つ。None はまだ引いていない)。
     /// 消されたか (リンクが 0) を getcwd が見る (パスは同じ名前で作りなおされたものを指すかもしれない)
@@ -284,7 +287,7 @@ impl Clone for Gate {
     }
 }
 
-/// Files の cwd_seen (大きなロックなしで読む)
+/// Files の cwd_seen と low (大きなロックなしで読む)
 #[derive(Default)]
 pub struct Seen(core::sync::atomic::AtomicU64);
 
@@ -294,6 +297,7 @@ impl Seen {
         self.0.load(core::sync::atomic::Ordering::Acquire)
     }
 
+    // [lockless]
     pub fn set(&self, v: u64) {
         self.0.store(v, core::sync::atomic::Ordering::Release);
     }
@@ -408,6 +412,9 @@ impl Files {
                 }
                 self.fds.resize(i + 1, None);
             }
+            if v.is_none() {
+                self.freed(i);
+            }
             core::mem::replace(&mut self.fds[i], v)
         };
         // fd を閉じた (上書きも): そのファイルの、このプロセスの POSIX のレコードロックはみな外れる (locks.rs)
@@ -467,11 +474,30 @@ impl Files {
         self.fds.get(fd as usize)?.as_ref().map(|f| (f.file.clone(), f.cloexec))
     }
 
+    /// fd i を空けた (か、これから空ける。空ける人と、空きをさがす人は、門か、分けていない表で、いっしょにはならない)
+    // [lockless]
+    pub fn freed(&self, i: usize) {
+        self.low.set(self.low.get().min(i as u64));
+    }
+
+    /// min 以上 max より下で、空いている一番小さい fd。ほかのスレッドの大きなロックなしの open がとっておいた fd
+    /// (file::reserve) はとばす
+    pub fn free_fd(&self, min: usize, max: usize) -> Option<usize> {
+        let mut low = self.low.get() as usize;
+        if min <= low {
+            while self.fds.get(low).is_some_and(|f| f.is_some()) {
+                low += 1;
+            }
+            self.low.set(low as u64);
+        }
+        (low.max(min)..max).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none()) && !self.shelf.reserved(i))
+    }
+
     /// minfd 以上で空いている一番小さい fd に置く。空きは門の中で選び、ほかのスレッドの大きなロックなしの open がとっておいた
     /// fd (file::reserve) はとばす
     pub fn add(&mut self, file: FileRef, cloexec: bool, minfd: usize) -> Option<usize> {
         let _w = self.gate.write();
-        let i = (minfd..self.nofile).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none()) && !self.shelf.reserved(i))?;
+        let i = self.free_fd(minfd, self.nofile)?;
         self.set(i, Some(Fd { file, cloexec }));
         Some(i)
     }
@@ -2327,7 +2353,7 @@ pub fn user_init() {
     }
     let p = alloc_proc().expect("user_init: no proc slot");
     p.load_image(img);
-    let mut files = Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
+    let mut files = Files { fds: Vec::new(), low: Seen::default(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false };
     let console = file::new(Kind::Tty(crate::tty::console()), 2);
     for _ in 0..3 {
         files.add(console.clone(), false, 0);
@@ -2349,7 +2375,7 @@ pub fn kthread(name: &[u8], main: extern "C" fn() -> !) -> Option<u32> {
     let p = alloc_proc().ok()?;
     p.kthread = true;
     p.mm = Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }));
-    p.files = Some(Shared::new(Files { fds: Vec::new(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
+    p.files = Some(Shared::new(Files { fds: Vec::new(), low: Seen::default(), cwd: String::new(), cwd_ino: None, cwd_seen: Seen::default(), root: String::new(), nofile: NOFILE_SOFT, umask: 0o022, gate: Gate::default(), shelf: Default::default(), posix_locked: false }));
     p.sigacts = Some(crate::signal::new_table());
     p.set_comm(name);
     p.context.set_entry(main as usize);
@@ -3114,6 +3140,16 @@ pub fn poll_wake(key: usize) {
     WAKE_SEQ[wake_slot(key)].store(n, core::sync::atomic::Ordering::Relaxed);
     let chan = poll_chan();
     wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.contains(&key)));
+    if let Some(f) = POLL_HOOK.val() {
+        f(key, n);
+    }
+}
+
+/// poll_wake を聞くもの (epoll の見張り: main.rs が epoll.rs の rang を置く)。key と、その順の数
+static POLL_HOOK: crate::cell::Early<Option<fn(usize, u64)>> = crate::cell::Early::new(None);
+
+pub fn register_poll_hook(f: fn(usize, u64)) {
+    POLL_HOOK.set(Some(f));
 }
 
 /// tid のスレッドが chan で眠っていれば起こす (futex: 待つものはみな同じ chan で眠り、起こすものを選ぶ)
@@ -3178,6 +3214,7 @@ fn park(status: i32) -> Result<(), i64> {
     // fd の表は手放す (Linux の exit_files。/proc/PID/fd は空)。ディレクトリは残す
     let mut empty = p.files().clone();
     empty.fds.clear();
+    empty.freed(0);
     exit_files(p);
     let empty = Shared::new(empty);
     crate::smp::set_user_files(empty.id());
@@ -4147,6 +4184,7 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     p.files = Some(files);
     // 大きい番号から閉じる (Linux 7.4 の close_cloexec_files。filp_close の f_op->flush: FUSE の FLUSH)
     let mut closed = Vec::new();
+    p.files().freed(0);
     for f in p.files().fds.iter_mut().rev() {
         if f.as_ref().is_some_and(|f| f.cloexec) {
             closed.extend(f.take());

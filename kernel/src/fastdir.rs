@@ -173,7 +173,7 @@ pub fn fast_create(me: &Proc, dirfd: i64, pathp: usize, flags: u64, mode: u64) -
     let files = me.files.as_ref()?;
     let t = files.get();
     // いちばん小さい空いた fd (表を伸ばすのはふつうの道で)。表はこのスレッドだけのものなので、作るあいだも空いたまま
-    let Some(fd) = (0..t.fds.len().min(t.nofile)).find(|&i| t.fds[i].is_none()) else {
+    let Some(fd) = t.free_fd(0, t.fds.len().min(t.nofile)) else {
         note(2);
         return None;
     };
