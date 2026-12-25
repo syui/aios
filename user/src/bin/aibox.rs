@@ -69,6 +69,7 @@ mod yaml;
 
 // 窓の部品 (aiwm のほかのアイコンと同じもの)
 use aikit_window::{self as panel, keys};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 
 /// ユーザーの namespace に入り、外の自分を中の root に見せる (gid_map の前に setgroups を deny: Linux と同じ決まり)
@@ -107,7 +108,7 @@ fn usage() -> ! {
     eprintln!("usage: aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...] [-v] [--] CMD [ARG]...");
     eprintln!("       aibox new | shell | clone | ls | stop | rm | use | toggle ...   (rooms; a command with such a name: aibox -- ls)");
     eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]... [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--workdir DIR] [--hostname NAME] [--stop-signal SIG] [--init] [-v] --image IMAGE [ARG]...");
-    eprintln!("       aibox compose [-f FILE]... up | down | ps | logs | config   (compose.yml)");
+    eprintln!("       aibox compose [-f FILE]... up | down | restart | ps | logs | exec | config   (compose.yml)");
     std::process::exit(2);
 }
 
@@ -399,6 +400,71 @@ extern "C" fn forward(sig: libc::c_int) {
     }
 }
 
+/// 中から見えるコマンドの引数を消す (外のパスや口の番号が並んでいる)
+fn hide_args() {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let f: Vec<usize> = stat.rsplit(')').next().unwrap_or("").split_whitespace().map(|f| f.parse().unwrap_or(0)).collect();
+    // arg_start と arg_end (48 と 49 番め。ここは 3 番めから)
+    if let (Some(&a), Some(&b)) = (f.get(45), f.get(46))
+        && a != 0
+        && b > a
+    {
+        let args = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, b - a) };
+        args.fill(0);
+        args.iter_mut().zip(b"aibox-init").for_each(|(d, s)| *d = *s);
+    }
+}
+
+fn code_of(st: libc::c_int) -> i32 {
+    if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) }
+}
+
+/// 1 通を、いっしょに来た口 (4 つまで) と受ける
+fn take(fd: i32, buf: &mut [u8]) -> std::io::Result<(usize, Vec<OwnedFd>)> {
+    use std::os::fd::FromRawFd;
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    let mut ctl = [0u64; 8];
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    (m.msg_iov, m.msg_iovlen) = (&mut iov, 1);
+    (m.msg_control, m.msg_controllen) = (ctl.as_mut_ptr().cast(), size_of_val(&ctl) as _);
+    let n = unsafe { libc::recvmsg(fd, &mut m, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut fds = vec![];
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&m);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let k = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
+                (0..k).for_each(|i| fds.push(OwnedFd::from_raw_fd(libc::CMSG_DATA(c).cast::<i32>().add(i).read_unaligned())));
+            }
+            c = libc::CMSG_NXTHDR(&m, c);
+        }
+    }
+    Ok((n as usize, fds))
+}
+
+/// 1 通を、口といっしょに送る (to は、名前で送るときのあて先)
+fn give(fd: i32, to: Option<&libc::sockaddr_un>, msg: &[u8], fds: &[i32]) -> bool {
+    let mut iov = libc::iovec { iov_base: msg.as_ptr().cast_mut().cast(), iov_len: msg.len() };
+    let mut ctl = [0u64; 8];
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    (m.msg_iov, m.msg_iovlen) = (&mut iov, 1);
+    if let Some(a) = to {
+        (m.msg_name, m.msg_namelen) = ((a as *const libc::sockaddr_un).cast_mut().cast(), size_of_val(a) as u32);
+    }
+    unsafe {
+        if !fds.is_empty() {
+            (m.msg_control, m.msg_controllen) = (ctl.as_mut_ptr().cast(), libc::CMSG_SPACE(4 * fds.len() as u32) as _);
+            let c = libc::CMSG_FIRSTHDR(&m);
+            ((*c).cmsg_level, (*c).cmsg_type, (*c).cmsg_len) = (libc::SOL_SOCKET, libc::SCM_RIGHTS, libc::CMSG_LEN(4 * fds.len() as u32) as _);
+            fds.iter().enumerate().for_each(|(i, f)| libc::CMSG_DATA(c).cast::<i32>().add(i).write_unaligned(*f));
+        }
+        libc::sendmsg(fd, &m, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) >= 0
+    }
+}
+
 /// 送られたものだけを渡す (端末の Ctrl-C は、子にもじかに届いている)
 extern "C" fn forward_sent(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     if unsafe { (*info).si_code } <= 0 {
@@ -416,8 +482,11 @@ fn unblock() {
 }
 
 /// 中の 1 番 (--init): 親をなくしたものを片づけ、シグナルを子 (stop は止めるもの) に渡す。probe (compose の healthcheck の口) が
-/// あれば、頼まれたコマンドを、中のものと同じ守りの中で動かして、終わりの番号を答える
+/// あれば、頼まれたコマンドを、中のものと同じ守りの中で動かして、終わりの番号を答える:
+///   r ARGV        healthcheck (1 度に 1 つ。答えは probe へ。k で止める)
+///   x TERM ARGV   compose exec。いっしょに来た口は、標準入出力の 3 つと、答えを返すところ (閉じれば HUP で止める)
 fn init(child: libc::pid_t, stop: i32, probe: Option<i32>, env: &[(String, String)]) -> ! {
+    hide_args();
     CHILD.store(child, std::sync::atomic::Ordering::Relaxed);
     STOP.store(libc::SIGTERM, std::sync::atomic::Ordering::Relaxed);
     extern "C" fn woke(_: libc::c_int) {}
@@ -440,6 +509,7 @@ fn init(child: libc::pid_t, stop: i32, probe: Option<i32>, env: &[(String, Strin
         none
     };
     let mut fd = probe.unwrap_or(-1);
+    let mut execs: Vec<(i32, Option<OwnedFd>)> = vec![];
     let say = |fd: i32, code: i32| unsafe { libc::send(fd, [code as u8].as_ptr().cast(), 1, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
     let mut running = 0;
     let mut buf = vec![0u8; 1 << 16];
@@ -455,31 +525,60 @@ fn init(child: libc::pid_t, stop: i32, probe: Option<i32>, env: &[(String, Strin
             }
             if r == running {
                 running = 0;
-                say(fd, if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) });
+                say(fd, code_of(st));
+            }
+            if let Some(i) = execs.iter().position(|e| e.0 == r)
+                && let Some(back) = execs.swap_remove(i).1
+            {
+                say(back.as_raw_fd(), code_of(st));
             }
         }
-        let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        if unsafe { libc::ppoll(&mut p, 1, std::ptr::null(), &none) } <= 0 {
+        let mut p: Vec<_> = std::iter::once(fd).chain(execs.iter().map(|e| e.1.as_ref().map_or(-1, |b| b.as_raw_fd()))).map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+        if unsafe { libc::ppoll(p.as_mut_ptr(), p.len() as _, std::ptr::null(), &none) } <= 0 {
             continue;
         }
-        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
-        match (n, buf[0]) {
-            (..=0, _) => fd = -1,
-            (_, b'k') if running > 0 => unsafe { _ = libc::kill(-running, libc::SIGKILL) },
-            (_, b'r') => {
-                let argv: Vec<String> = buf[1..n as usize].split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect();
-                let quiet = std::process::Stdio::null;
-                let mut c = std::process::Command::new(&argv[0]);
-                c.args(&argv[1..]).env_clear().envs(env.iter().cloned()).stdin(quiet()).stdout(quiet()).stderr(quiet()).process_group(0);
-                unsafe {
-                    c.pre_exec(|| {
-                        unblock();
-                        Ok(())
-                    })
-                };
-                match c.spawn() {
-                    Ok(c) => running = c.id() as i32,
-                    Err(_) => _ = say(fd, 127),
+        for (e, _) in execs.iter_mut().zip(&p[1..]).filter(|(_, p)| p.revents != 0) {
+            unsafe { libc::kill(-e.0, libc::SIGHUP) };
+            e.1 = None;
+        }
+        if p[0].revents == 0 {
+            continue;
+        }
+        let Ok((n, mut fds)) = take(fd, &mut buf) else { continue };
+        let words = |b: &[u8]| -> Vec<String> { b.split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect() };
+        let spawn = |argv: &[String], io: [std::process::Stdio; 3], more: Option<&String>| {
+            let [i, o, e] = io;
+            let mut c = std::process::Command::new(&argv[0]);
+            c.args(&argv[1..]).env_clear().envs(env.iter().cloned()).stdin(i).stdout(o).stderr(e);
+            if let Some(t) = more.filter(|t| !t.is_empty()) {
+                c.env("TERM", t);
+            }
+            let term = more.is_some();
+            unsafe {
+                c.pre_exec(move || {
+                    unblock();
+                    libc::setsid();
+                    if term && libc::isatty(0) == 1 {
+                        libc::ioctl(0, libc::TIOCSCTTY, 0);
+                    }
+                    Ok(())
+                })
+            };
+            c.spawn().map(|c| c.id() as i32)
+        };
+        match buf[0] {
+            _ if n == 0 => fd = -1,
+            b'k' if running > 0 => unsafe { _ = libc::kill(-running, libc::SIGKILL) },
+            b'r' => match spawn(&words(&buf[1..n]), [0; 3].map(|_| std::process::Stdio::null()), None) {
+                Ok(pid) => running = pid,
+                Err(_) => _ = say(fd, 127),
+            },
+            b'x' if fds.len() == 4 => {
+                let (w, back) = (words(&buf[1..n]), fds.pop().unwrap());
+                let mut io = fds.into_iter().map(std::process::Stdio::from);
+                match spawn(&w[1..], [0; 3].map(|_| io.next().unwrap()), w.first()) {
+                    Ok(pid) => execs.push((pid, Some(back))),
+                    Err(_) => _ = say(back.as_raw_fd(), 127),
                 }
             }
             _ => {}

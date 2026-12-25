@@ -147,6 +147,18 @@ EOF
   p c-page r/bin/netgate say 127.0.0.1 7103
   p c-ps $C ps
   p c-again $C up -d
+  echo ping | $C exec -T db sh -c 'cat; id -u; hostname; test -e /tmp/up; exit 9' > c-exec.out 2>&1; echo "rc $?" >> c-exec.out
+  p c-noexec $C exec flaky true
+  p c-args $C exec -T web sh -c 'tr "\0" "\n" < /proc/1/cmdline | head -1'
+  $C exec web sleep 96 &
+  x=$!
+  sleep 0.5
+  kill $x
+  wait $x 2>/dev/null
+  $C restart web
+  sleep 1
+  p c-page2 r/bin/netgate say 127.0.0.1 7103
+  for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < $f 2>/dev/null; echo; done | grep -c '^sleep 96' > c-left.out
   grep -l 's3 cret' /proc/[0-9]*/cmdline > c-leak.out 2>/dev/null
   p c-down $C down
   p c-logs $C logs web
@@ -199,14 +211,19 @@ if [ -n "$NG" ]; then
   t publish-ends "$(o closed)" "$(printf 'Connection refused\nrc 1')"
   t compose-up "$(o c-up)$(o c-page)" "$(printf 'rc 0page\nrc 0')"
   t compose-names "$(cut -d '|' -f 2- c-logs.out | head -4)" "$(printf ' rows\n unknown host\n hello s3 cret me-x\n web')"
-  t compose-no-fds "$(cut -d '|' -f 2- c-logs.out | sed -n 5p | tr -d " ")" 9
+  t compose-no-fds "$(cut -d '|' -f 2- c-logs.out | sed -n 5p | tr -d " ")" 10
   t compose-ps "$(tr -s ' ' < c-ps.out | grep -E '^(db|web|flaky) ' | cut -d ' ' -f 1-3 | sed 's/ [0-9]*s$//')" "$(printf 'db running (healthy)\nflaky exited (3)\nweb running')"
   t compose-restart "$(grep -c 'exited with code 3' c-flaky.out)" 3
   t compose-twice "$(grep -c 'already running' c-again.out)$(tail -1 c-again.out)" "1rc 1"
   t compose-no-secret-in-args "$(o c-leak)" ""
   t compose-volumes "$(cat c/data/y)" x
   t compose-down "$(o c-down)$(tail -1 c-gone.out)$(tail -1 c-closed.out)" "rc 0rc 1rc 1"
-  t compose-stops "$(grep -c 'exited with code 143' c-logs.out)" 1
+  t compose-stops "$(grep -c 'exited with code 143' c-logs.out)" 2
+  t compose-exec "$(o c-exec)" "$(printf 'ping\n1000\ndb\nrc 9')"
+  t compose-no-args "$(o c-args)" "$(printf 'aibox-init\nrc 0')"
+  t compose-exec-stopped "$(tail -1 c-noexec.out)" "rc 125"
+  t compose-exec-ends "$(o c-left)" 0
+  t compose-restart-one "$(o c-page2)" "$(printf 'page\nrc 0')"
   t compose-refuses "$(o c-bad)" "$(printf 'aibox compose: services.a.privileged: aibox gives no capabilities\nrc 1')"
   t compose-failed "$(grep -c 'b: a exited with code 4; stopping' c-once.out)$(tail -1 c-once.out)" "1rc 1"
 else

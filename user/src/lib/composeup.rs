@@ -3,6 +3,7 @@
 //   集める。SIGTERM (compose down) と Ctrl-C で、使うほうから順に止める。見はり役は、サービスごとに exec した aibox の親で、中継は
 //   しない: サービスどうしはカーネルの口 (gate.rs の GATE_NET) でじかにつながる
 //   置き場: ~/.local/share/ai.syui.os/compose/PROJECT (700) に
+//     ctl          exec と restart の頼みを受ける口 (AF_UNIX の SOCK_DGRAM)
 //     run          動いているあいだ見はり役が fcntl でロックする。その持ち主が見はり役 (room.rs と同じ)
 //     state.json   ps が読むもの
 //     NAME.log     サービスの出力 (時刻と行。logging の max-size と max-file で回す。前のものは .log.1 から)
@@ -10,7 +11,7 @@
 //     volumes/     名前のついた volume
 //   環境は、ほかの人にも見える引数でなく、memfd で渡す
 use crate::compose::{self, Check, Health, R, Restart, Service, When};
-use crate::{open_image, place};
+use crate::{open_image, place, room};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -25,7 +26,9 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "usage: aibox compose [-f FILE]... [-p PROJECT] [--profile NAME]... COMMAND
        up [-d] [SERVICE]...            start (-d: in the background, once all have started)
        down                            stop
+       restart [SERVICE]...            stop, and start again (as they were: for a changed file, down and up)
        ps                              the services and how they are
+       exec [-T] SERVICE CMD [ARG]...  run a command in a running service (-T: no terminal)
        logs [-f] [-n LINES] [SERVICE]...
        config                          check the file, and print the aibox commands (without the values of the environment)";
 
@@ -55,29 +58,40 @@ pub fn main(args: &[String]) -> R<i32> {
         }
     };
     let (mut detach, mut follow, mut tail) = (false, false, usize::MAX);
+    let (mut plain, mut run) = (false, vec![]);
     while let Some(a) = it.next() {
         match (cmd, a.as_str()) {
+            ("exec", "-T" | "--no-tty") if o.only.is_empty() => plain = true,
+            ("exec", s) if !s.starts_with('-') => {
+                o.only.push(s.into());
+                run = it.by_ref().cloned().collect();
+            }
             ("up", "-d" | "--detach") => detach = true,
             ("logs", "-f" | "--follow") => follow = true,
             ("logs", "-n" | "--tail") => tail = it.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?,
-            ("up" | "logs", s) if !s.starts_with('-') => o.only.push(s.into()),
+            ("up" | "logs" | "restart", s) if !s.starts_with('-') => o.only.push(s.into()),
             _ => return Err(USAGE.into()),
         }
     }
     // logs は、名前のものだけ (要るものは足さない)
-    let named = if cmd == "logs" { std::mem::take(&mut o.only) } else { vec![] };
+    let named = if matches!(cmd, "logs" | "exec" | "restart") { std::mem::take(&mut o.only) } else { vec![] };
     let p = compose::load(&o)?;
     let dir = o.data.join(&p.name);
+    if let Some(n) = named.iter().find(|n| !p.services.iter().any(|s| s.name == **n)) {
+        return Err(format!("{n}: no such service"));
+    }
     match cmd {
         "up" => up(p, &dir, detach),
         "down" | "stop" => down(&p.name, &dir),
         "ps" => ps(&p.name, &dir),
-        "logs" => {
-            if let Some(n) = named.iter().find(|n| !p.services.iter().any(|s| s.name == **n)) {
-                return Err(format!("{n}: no such service"));
+        "exec" if !run.is_empty() => exec(&dir, &named[0], &run, plain),
+        "restart" => {
+            for s in p.services.iter().filter(|s| named.is_empty() || named.contains(&s.name)) {
+                ask(&dir, &format!("R{}", s.name), &[])?;
             }
-            logs(&dir, p.services.iter().map(|s| s.name.clone()).filter(|n| named.is_empty() || named.contains(n)).collect(), tail, follow)
+            Ok(0)
         }
+        "logs" => logs(&dir, p.services.iter().map(|s| s.name.clone()).filter(|n| named.is_empty() || named.contains(n)).collect(), tail, follow),
         "config" => {
             for s in &p.services {
                 let env: Vec<String> = s.env.iter().flat_map(|(k, _)| ["-e".into(), k.clone()]).collect();
@@ -110,6 +124,54 @@ fn pid_of(dir: &Path) -> Option<i32> {
 
 fn private(p: &Path) -> io::Result<File> {
     fs::OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(p)
+}
+
+/// 見はり役の口 (dir/ctl)
+fn ctl(dir: &Path) -> R<(OwnedFd, libc::sockaddr_un)> {
+    let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    a.sun_family = libc::AF_UNIX as _;
+    let p = dir.join("ctl");
+    let p = p.as_os_str().as_encoded_bytes();
+    if p.len() >= a.sun_path.len() {
+        return Err("the path of the project is too long for a socket (-p NAME)".into());
+    }
+    a.sun_path.iter_mut().zip(p).for_each(|(d, s)| *d = *s as _);
+    let s = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if s < 0 { Err(os("socket")) } else { Ok((unsafe { OwnedFd::from_raw_fd(s) }, a)) }
+}
+
+fn ask(dir: &Path, msg: &str, fds: &[i32]) -> R<()> {
+    pid_of(dir).ok_or("not running")?;
+    let (s, a) = ctl(dir)?;
+    if crate::give(s.as_raw_fd(), Some(&a), msg.as_bytes(), fds) { Ok(()) } else { Err(os("ask")) }
+}
+
+/// 動いているサービスの中で cmd を動かし、同じ番号で終わる。端末なら、中のための新しい端末を作って、あいだを運ぶ (room.rs と同じ)
+fn exec(dir: &Path, name: &str, cmd: &[String], plain: bool) -> R<i32> {
+    let (tty, inner) = if plain { None } else { room::pty()? }.unzip();
+    let sigs = room::Signals::new()?;
+    let mut p = [0; 2];
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, p.as_mut_ptr()) } != 0 {
+        return Err(os("socketpair"));
+    }
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) };
+    let io = |fd: i32| inner.as_ref().filter(|_| unsafe { libc::isatty(fd) } == 1).map_or(fd, |t| t.as_raw_fd());
+    let term = if inner.is_some() { std::env::var("TERM").unwrap_or_default() } else { String::new() };
+    ask(dir, &format!("x{name}\0{term}\0{}", cmd.join("\0")), &[io(0), io(1), io(2), theirs.as_raw_fd()])?;
+    drop((inner, theirs));
+    // 答えを待つ子 (Ctrl-C などで終われば口が閉じて、中のものも止まる)
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        crate::unblock();
+        let mut code = 0u8;
+        let n = unsafe { libc::recv(ours.as_raw_fd(), (&raw mut code).cast(), 1, 0) };
+        if n != 1 {
+            eprintln!("aibox compose: {name} is not running (or it says init: false)");
+        }
+        std::process::exit(if n == 1 { code as i32 } else { 125 });
+    }
+    drop(ours);
+    if child < 0 { Err(os("fork")) } else { Ok(crate::code_of(room::carry(child, &sigs, tty))) }
 }
 
 // ---- サービスのようす ----
@@ -156,6 +218,8 @@ struct Run {
     log: Option<(File, u64)>,
     /// 止めるように言ったとき
     asked: Option<Instant>,
+    /// 止まったら、すぐ起こす (restart)
+    again: bool,
 }
 
 struct Project {
@@ -217,6 +281,7 @@ fn up(p: compose::Project, dir: &Path, detach: bool) -> R<i32> {
             line: vec![],
             log: None,
             asked: None,
+            again: false,
             s,
         });
     }
@@ -397,7 +462,7 @@ impl Project {
         keep.push(env.as_raw_fd());
         c.args(["--env-fd", &env.as_raw_fd().to_string(), "--hosts", &self.dir.join(format!("{}.hosts", r.s.name)).display().to_string()]);
         let mut probe = None;
-        if r.pulse.is_some() {
+        if r.pulse.is_some() || !r.s.bare {
             let mut p = [0; 2];
             if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, p.as_mut_ptr()) } != 0 {
                 return Err(os("socketpair"));
@@ -457,18 +522,21 @@ impl Project {
             r.drain(&dir, wide, show, true);
             (r.out, r.probe) = (None, None);
             let code = if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) };
+            r.asked = None;
+            let told = std::mem::take(&mut r.again);
             let again = match r.s.restart {
                 _ if stopping => false,
+                _ if told => true,
                 Restart::Always => true,
                 Restart::OnFailure(n) => code != 0 && (n == 0 || r.restarts < n),
                 Restart::No => false,
             };
-            if since.elapsed() >= BACKOFF.2 {
+            if told || since.elapsed() >= BACKOFF.2 {
                 r.backoff = BACKOFF.0;
             }
             r.state = if again { State::Again(Instant::now() + r.backoff) } else { State::Done(code) };
             let how = if again { format!(", starting again in {:?}", r.backoff) } else { String::new() };
-            if again {
+            if again && !told {
                 r.backoff = (r.backoff * 2).min(BACKOFF.1);
                 r.restarts += 1;
             }
@@ -541,11 +609,11 @@ impl Project {
                 }
             }
         }
-        if self.stopping {
-            // 使うほうから先に
-            for i in 0..self.runs.len() {
+        for i in 0..self.runs.len() {
+            // 止めるもの (みなのときは、使うほうから先に)
+            if self.stopping || self.runs[i].again {
                 let r = &self.runs[i];
-                let used = self.runs.iter().any(|o| o.running() && o.s.after.iter().any(|(d, _)| *d == r.s.name));
+                let used = self.stopping && self.runs.iter().any(|o| o.running() && o.s.after.iter().any(|(d, _)| *d == r.s.name));
                 let r = &mut self.runs[i];
                 let State::Running { pid, .. } = r.state else {
                     if !matches!(r.state, State::Done(_)) {
@@ -582,6 +650,24 @@ impl Project {
             [state, beat, stop].into_iter().flatten().min()
         };
         self.runs.iter().filter_map(one).min()
+    }
+
+    /// ctl に来た頼み: R サービス (起こしなおす)、x サービス TERM ARGV (中の 1 番に渡す。だめなら、口が閉じて分かる)
+    fn told(&mut self, msg: &[u8], io: Vec<OwnedFd>) {
+        let Some((kind, rest)) = msg.split_first() else { return };
+        let (name, rest) = rest.split_at(rest.iter().position(|&b| b == 0).unwrap_or(rest.len()));
+        let Some(r) = self.runs.iter_mut().find(|r| r.s.name.as_bytes() == name) else { return };
+        match kind {
+            b'R' if r.running() => r.again = true,
+            b'R' if !self.stopping => r.state = State::Again(Instant::now()),
+            b'x' if r.running() && io.len() == 4 && !rest.is_empty() => {
+                if let Some(p) = &r.probe {
+                    let fds: Vec<i32> = io.iter().map(|f| f.as_raw_fd()).collect();
+                    crate::give(p.as_raw_fd(), None, &[b"x", &rest[1..]].concat(), &fds);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn wide(&self) -> usize {
@@ -630,6 +716,11 @@ impl Project {
             }
             OwnedFd::from_raw_fd(f)
         };
+        // 前のものが残っていても、いまの見はり役はここだけ (run をロックしている)
+        let _ = fs::remove_file(self.dir.join("ctl"));
+        let ctl = ctl(&self.dir).and_then(|(s, a)| if unsafe { libc::bind(s.as_raw_fd(), (&raw const a).cast(), size_of_val(&a) as u32) } == 0 { Ok(s) } else { Err(os("ctl")) });
+        let ctl = ctl.map_err(|e| note(&format!("no exec and restart: {e}"))).ok();
+        let mut buf = vec![0u8; 1 << 16];
         let wide = self.wide();
         loop {
             self.reap();
@@ -646,7 +737,7 @@ impl Project {
                 return Ok(self.failed as i32);
             }
             // 起こしたばかりなら、つづけてもう一度 (それを待っているものがある)
-            let mut fds = vec![libc::pollfd { fd: sigs.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            let mut fds = [sigs.as_raw_fd(), ctl.as_ref().map_or(-1, |c| c.as_raw_fd())].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).to_vec();
             for r in &self.runs {
                 for fd in [r.out.as_ref().map(|o| o.as_raw_fd()), r.probe.as_ref().map(|p| p.as_raw_fd())] {
                     fds.push(libc::pollfd { fd: fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 });
@@ -672,8 +763,11 @@ impl Project {
                     self.stopping = true;
                 }
             }
+            if fds[1].revents != 0 && let Ok((n, io)) = crate::take(fds[1].fd, &mut buf) {
+                self.told(&buf[..n], io);
+            }
             let (dir, show) = (self.dir.clone(), self.show);
-            for (r, f) in self.runs.iter_mut().zip(fds[1..].chunks(2)) {
+            for (r, f) in self.runs.iter_mut().zip(fds[2..].chunks(2)) {
                 if f[0].revents != 0 {
                     r.drain(&dir, wide, show, false);
                 }

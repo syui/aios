@@ -235,6 +235,8 @@ aibox compose up -d                 # うしろで。みな起きたら (depends
 aibox compose -f deploy.yml -f hardening.yml -p at up -d
 aibox compose ps                    # 動いているか、healthcheck、起こしなおした回数、口
 aibox compose logs -f -n 100 web    # 出力
+aibox compose exec database psql -U app             # 動いているサービスの中で (-T なら端末なし: | や > に)
+aibox compose restart web           # 1 つを起こしなおす
 aibox compose config                # 読めるかを見て、サービスごとの aibox のコマンドを出す (環境は名前だけ)
 aibox compose down
 ```
@@ -248,7 +250,8 @@ aibox compose down
 - 起こす順は `depends_on` (service_started、service_healthy、service_completed_successfully)、止める順はその逆。止めるのは image の
   StopSignal (`stop_signal`) で、`stop_grace_period` (10 秒) をすぎたら SIGKILL
 - `restart` は docker と同じ (0.1 秒から倍に、60 秒まで。10 秒より長く動けばはじめから)。`healthcheck` は書いてなければ image のもの。
-  中の小さな 1 番 (`--init` と同じもの) が、サービスと同じ守りの中で動かす
+  サービスはいつも小さな 1 番 (`--init` と同じもの) の下で動き、healthcheck と `exec` のコマンドは、その 1 番が、サービスと同じ守り
+  (cap なし、seccomp、landlock、上限) の中で動かす。`init: false` と書けば、コマンドが 1 番になる (exec はできない)
 - 出力は `~/.local/share/ai.syui.os/compose/PROJECT/NAME.log` (`logging` の max-size と max-file で回す。言わなければ 10 MB を 2 つ)。
   名前のついた `volumes` も、そこの volumes/ に
 - `environment` と `env_file` (docker compose と同じ読みかた) は、memfd で渡す: コマンドの引数は、だれにでも見えるので

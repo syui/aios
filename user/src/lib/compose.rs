@@ -52,6 +52,8 @@ pub struct Service {
     /// aibox の引数 (--image より前)
     pub args: Vec<String>,
     pub entrypoint: bool,
+    /// init: false と書いてある (コマンドが中の 1 番。exec はできない)
+    pub bare: bool,
     pub command: Vec<String>,
     /// -b の外のパス (なければ作るもの)
     pub made: Vec<PathBuf>,
@@ -512,6 +514,7 @@ fn service(name: &str, m: &Map<String, Value>, top: &Value, at: &At, vars: Vars)
         build: m.contains_key("build"),
         args: vec![],
         entrypoint: false,
+        bare: false,
         command: vec![],
         made: vec![],
         env: vec![],
@@ -578,7 +581,7 @@ fn service(name: &str, m: &Map<String, Value>, top: &Value, at: &At, vars: Vars)
                 "stop_signal" => arg(&mut s, "--stop-signal", text(v)?),
                 "stop_grace_period" => s.grace = duration(&text(v)?)?,
                 "init" if yes(v)? => s.args.push("--init".into()),
-                "init" => {}
+                "init" => s.bare = true,
                 "restart" => {
                     let t = text(v)?;
                     s.restart = match t.split_once(':').unwrap_or((&t, "0")) {
