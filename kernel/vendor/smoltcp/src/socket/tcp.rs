@@ -1632,7 +1632,6 @@ impl<'a> Socket<'a> {
         self.tx_buffer.clear();
         self.tuple = None;
         self.ended = Some(AiosEnd::TimedOut);
-        cx.tcp_gave_up();
     }
 
     /// aios: how long to wait for the peer's answer: not past TCP_USER_TIMEOUT (Linux's tcp_clamp_rto_to_user_timeout)
@@ -3156,7 +3155,6 @@ impl<'a> Socket<'a> {
                 self.set_state(State::Closed);
                 self.timer = Timer::new();
                 self.ended = Some(AiosEnd::TimedOut);
-                cx.tcp_gave_up();
             }
         }
 
@@ -3488,6 +3486,9 @@ impl<'a> Socket<'a> {
             PollAt::Now
         } else if self.window_to_update() {
             // The receive window has been raised significantly.
+            PollAt::Now
+        } else if self.timer.poll_at() == PollAt::Ingress && self.window_probe().is_some() {
+            // aios: the window is closed: dispatch winds up the timer that asks about it.
             PollAt::Now
         } else {
             let want_ack = self.ack_to_transmit();
@@ -7295,7 +7296,10 @@ mod test {
             ..SEND_TEMPL
         });
         s.send_slice(b"aaaaaa").unwrap();
+        // The first dispatch winds up the timer, so it must be asked for
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
         recv_nothing!(s, time 1000);
+        assert!(matches!(s.socket.poll_at(&mut s.cx), PollAt::Time(_)));
         recv_nothing!(s, time 1100);
         // The update of the window was lost: ask, later and later
         for t in [1201, 1603, 2407] {

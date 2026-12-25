@@ -3,7 +3,7 @@
 //
 //   見つける   PCI の 10ec:8168 (と 8161)。TxConfig の版の番号 (XID) が 8168h のもの (0x541 と 0x6c0) だけ
 //   起こす     ファームウェアや前の OS の残したものを止めて (受ける口を閉じ、空になるまで待ってリセット)、MAC の番地を読み、PHY を
-//              起こして自動ネゴシエーション (10、100、1000 と PAUSE)、決まった値を書いて (Linux の rtl_hw_start_8168h_1) 始める
+//              起こして自動ネゴシエーション (10、100、1000)、決まった値を書いて (Linux の rtl_hw_start_8168h_1) 始める
 //   送り受け   16 バイトの descriptor の輪が 1 つずつ。受けるものは 256 この 2 KiB の入れ物、送るものは 64 この 2 KiB の入れ物に
 //              写して。1 フレームは 1 つの descriptor (チェックサムと分割は CPU で)
 //   割り込み   MSI-X か MSI か INTx。来たら止めて、net::poll が受けとってからまた入れる (Linux の NAPI)。
@@ -349,8 +349,8 @@ impl R8169 {
         self.phy_mod(0xa43, 0x10, 1 << 0 | 1 << 2, 0);
         // EEE (LPI) は広告しない (MMD 7 の 60)
         self.phy_write(0xa5d0, 0);
-        // 10 と 100 の半二重と全二重、PAUSE (両方向)。1000 は全二重だけ
-        self.phy_write(PHY_STD + ADVERTISE * 2, 0x0de1);
+        // 10 と 100 の半二重と全二重。1000 は全二重だけ。PAUSE (0xc00) はできないと言う (ax88772.rs の ADVERTISE)
+        self.phy_write(PHY_STD + ADVERTISE * 2, 0x01e1);
         self.phy_write(PHY_STD + CTRL1000 * 2, self.phy_read(PHY_STD + CTRL1000 * 2) & !0x0300 | 0x0200);
         self.phy_write(bmcr, BMCR_RESET | BMCR_ANEG);
         wait(1000, 600, || self.phy_read(bmcr) & BMCR_RESET == 0);
@@ -376,7 +376,7 @@ impl R8169 {
         for (a, clear, set) in [(0x1e, 0x0800, 0x0001), (0x1d, 0, 0x0800), (0x05, 0xffff, 0x2089), (0x06, 0xffff, 0x5881), (0x04, 0xffff, 0x854a), (0x01, 0xffff, 0x068b)] {
             self.ephy_mod(a, clear, set);
         }
-        // FIFO の分けかたと、PAUSE を出すところ
+        // FIFO の分けかたと、PAUSE を出すところ (使わない)
         self.eri_write(0xc8, 0xf, 0x08 << 16 | 0x02);
         self.eri_write(0xe8, 0xf, 0x10 << 16 | 0x06);
         self.eri_write(0xcc, 1, 0x38);

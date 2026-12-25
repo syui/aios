@@ -25,12 +25,13 @@ impl<T> SpinLock<T> {
 
     pub fn lock(&self) -> Guard<'_, T> {
         let daif = intr_save();
+        let mut w = crate::lastwords::Wait::new();
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            w.spin();
         }
         Guard { lock: self, daif }
     }

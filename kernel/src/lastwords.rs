@@ -1,12 +1,22 @@
 // カーネルが落ちたとき (panic) の最後: ほかの CPU を止め、落ちたわけを出し、記録 (kmsg) の終わりを LAN に流し、起こしなおす。
 // 画面を GPU のドライバが持っていて、シリアルの口もない PC では、println の字はどこにも出ない。Linux と同じ名前で頼む:
-//   panic=N             N 秒たったら起こしなおす (負なら、すぐ。言わなければ止まったまま)
+//   panic=N             N 秒たったら起こしなおす (負なら、すぐ。0 なら止まったまま。言わなければ PANIC_SECS)
 //   netconsole=[PORT]@[IP]/[eth0],[PORT]@IP/[MAC]
 //                       落ちたときに、記録の終わりを UDP で送る (Linux の oops_only。送るのは net.rs: register)
-//   softlockup_panic=1  大きなロックを 20 秒はなさない CPU があれば、落ちたことにする (そうでなければ、知らせるだけ)
+//   softlockup_panic=0  止まった CPU を見つけても、知らせるだけ (言わなければ、落ちたことにする)
 // panic と softlockup_panic は、動いているあいだも /proc/sys/kernel の同じ名前で変えられる
+//
+// 止まった CPU は、3 つの見張りで見つける。カーネルは割り込みを止めて走るので、止まった CPU にはタイマも来ない:
+//   Watch         大きなロックを待つ CPU が、番が進むかを見る
+//   Wait          ほかの終わるはずの待ち (スピンロック、fd の表の門、ext4 のロック、ほかの CPU の答え) が、自分で数える。いくつもの
+//                 CPU がこれで待ちあうと、大きなロックを待つ人がいなくて、だれも気づかなかった
+//   watch_others  tick の来なくなった CPU を、cpu0 (cpu0 は cpu1) が見つける
+//
+// aios がえらんだちがい (panic-reboot): Linux は、言われなければ落ちても止まったままで、止まった CPU は知らせるだけ (0 と 0)。そばに
+// だれもいないサーバーは、電源を入れなおすまで戻らない。止まった機械の LAN アダプタが PAUSE を出しつづけて、同じスイッチの
+// ほかの機械まで止めることもある
 use crate::spinlock::SpinLock;
-use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 /// 落ちた CPU (番号 + 1)。0 ならだれも落ちていない
 static BY: AtomicUsize = AtomicUsize::new(0);
@@ -110,20 +120,22 @@ pub fn run(say: impl Fn()) -> ! {
     }
 }
 
+/// 言われなければ、落ちてから起こしなおすまでの秒数 (画面の字を読めるくらい)
+const PANIC_SECS: i64 = 10;
 /// kernel.panic と kernel.softlockup_panic に書いた値 (i64::MIN なら、まだだれも書いていない: コマンドラインのもの)
 static PANIC: AtomicI64 = AtomicI64::new(i64::MIN);
 static LOCKUP: AtomicI64 = AtomicI64::new(i64::MIN);
 
-fn knob(set: &AtomicI64, arg: &str) -> i64 {
+fn knob(set: &AtomicI64, arg: &str, or: i64) -> i64 {
     match set.load(Ordering::Relaxed) {
-        i64::MIN => crate::dtb::arg(arg).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0) as i64,
+        i64::MIN => crate::dtb::arg(arg).and_then(|v| v.parse::<i32>().ok()).map_or(or, |v| v as i64),
         n => n,
     }
 }
 
 /// /proc/sys/kernel/panic (秒。負なら、すぐ。0 なら止まったまま)
 pub fn panic_timeout() -> i64 {
-    knob(&PANIC, "panic")
+    knob(&PANIC, "panic", PANIC_SECS)
 }
 
 pub fn set_panic_timeout(n: i32) {
@@ -132,14 +144,14 @@ pub fn set_panic_timeout(n: i32) {
 
 /// /proc/sys/kernel/softlockup_panic
 pub fn softlockup_panic() -> bool {
-    knob(&LOCKUP, "softlockup_panic") == 1
+    knob(&LOCKUP, "softlockup_panic", 1) == 1
 }
 
 pub fn set_softlockup_panic(on: bool) {
     LOCKUP.store(on as i64, Ordering::Relaxed);
 }
 
-/// panic のあと起こしなおすまでの秒数 (負なら 0)。言われていないか 0 なら None
+/// panic のあと起こしなおすまでの秒数 (負なら 0)。0 (止まったまま) なら None
 fn wait_secs() -> Option<u64> {
     let n = panic_timeout();
     (n != 0).then_some(n.max(0) as u64)
@@ -153,10 +165,145 @@ pub fn spin_ns(ns: u64) {
     }
 }
 
+/// 待った長さ。見るあいだが 1 秒をこえたら 1 秒と数える (VM ごと止められていたあいだは、待っていない)
+struct Waited {
+    last: u64,
+    ns: u64,
+}
+
+impl Waited {
+    const fn new() -> Waited {
+        Waited { last: 0, ns: 0 }
+    }
+
+    /// ここまでの長さ
+    // [lockless]
+    fn look(&mut self) -> u64 {
+        let now = crate::timer::uptime_ns().max(1);
+        if self.last != 0 {
+            self.ns += now.saturating_sub(self.last).min(1_000_000_000);
+        }
+        self.last = now;
+        self.ns
+    }
+}
+
+/// 終わるはずの待ち (ロック、ほかの CPU の答え) のループの中で、1 回ごとに spin (回る) か rest (ほかの CPU が起こすまで休む) を
+/// 呼ぶ。STUCK_NS たっても終わらなければ、止まっている
+pub struct Wait {
+    n: u32,
+    waited: Waited,
+}
+
+impl Wait {
+    // [lockless]
+    pub const fn new() -> Wait {
+        Wait { n: 0, waited: Waited::new() }
+    }
+
+    #[inline(always)]
+    // [lockless]
+    pub fn spin(&mut self) {
+        core::hint::spin_loop();
+        self.count(1 << 16);
+    }
+
+    #[inline(always)]
+    // [lockless]
+    pub fn rest(&mut self) {
+        crate::arch::wait_event();
+        self.count(1 << 12);
+    }
+
+    #[inline(always)]
+    // [lockless]
+    fn count(&mut self, every: u32) {
+        self.n = self.n.wrapping_add(1);
+        if self.n & (every - 1) == 0 && self.waited.look() >= STUCK_NS {
+            self.waited.ns = 0;
+            // lockless-ok: もう止まっている。落ちるか、記録に出すだけ
+            hung();
+        }
+    }
+}
+
+/// この CPU の待ちが終わらない
+#[cold]
+fn hung() {
+    /// 知らせている途中の CPU (字を出すロックで待っているなら、また知らせない)
+    static TELLING: AtomicUsize = AtomicUsize::new(0);
+    stop_if_dying();
+    let cpu = crate::smp::id();
+    let (pid, comm) = crate::proc::try_current().map_or((0, "idle"), |p| (p.pid, p.comm()));
+    // 落ちたあとの始末で待っているなら、それを飛ばして先へ (STEP)
+    let dying = BY.load(Ordering::SeqCst) == cpu + 1;
+    if dying || softlockup_panic() {
+        panic!("watchdog: BUG: soft lockup - CPU#{} waited {}s for a lock or another CPU, PID: {} Comm: {}", cpu, STUCK_NS / 1_000_000_000, pid, comm);
+    }
+    let bit = 1 << cpu;
+    if TELLING.fetch_or(bit, Ordering::SeqCst) & bit == 0 {
+        println!("watchdog: BUG: soft lockup - CPU#{} waited {}s for a lock or another CPU, PID: {} Comm: {}", cpu, STUCK_NS / 1_000_000_000, pid, comm);
+        crate::backtrace(crate::arch::frame_pointer());
+        TELLING.fetch_and(!bit, Ordering::SeqCst);
+    }
+}
+
+/// CPU ごとの、tick の数 * 2。いちばん下のビットは、仕事がなくて tick を止めている印。0 は、まだ動いていない
+static BEAT: [AtomicU64; crate::smp::MAXCPU] = [const { AtomicU64::new(0) }; crate::smp::MAXCPU];
+/// watch_others が前に見た BEAT と、それから進んでいない長さ
+static SEEN: [(AtomicU64, AtomicU64); crate::smp::MAXCPU] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; crate::smp::MAXCPU];
+
+/// この CPU に tick が来た (asleep なら、これから tick を止めて眠る)
+pub fn beat(asleep: bool) {
+    let b = &BEAT[crate::smp::id()];
+    b.store((b.load(Ordering::Relaxed) & !1).wrapping_add(2) | asleep as u64, Ordering::Relaxed);
+}
+
+/// tick のたびに: 1 秒ごとに、cpu0 はほかのみなを、cpu1 は cpu0 を見る (cpu1 は、仕事がなくても timer::WATCH_SECS おきに起きる)。
+/// 大きなロックを待つ人が先に見つけるように (そのほうが、持ち主が分かる)、STUCK_NS より長く待つ
+pub fn watch_others() {
+    static LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    const SILENT_NS: u64 = STUCK_NS + 10_000_000_000;
+    let me = crate::smp::id();
+    let Some(looked) = LOOKED.get(me) else { return };
+    let now = crate::timer::uptime_ns();
+    let gone = now.saturating_sub(looked.load(Ordering::Relaxed));
+    if gone < 1_000_000_000 {
+        return;
+    }
+    looked.store(now, Ordering::Relaxed);
+    for cpu in if me == 0 { 1..crate::smp::online() } else { 0..1 } {
+        let (b, (seen, ns)) = (BEAT[cpu].load(Ordering::Relaxed), &SEEN[cpu]);
+        if seen.swap(b, Ordering::Relaxed) != b || b & 1 != 0 || b == 0 {
+            ns.store(0, Ordering::Relaxed);
+        } else if ns.fetch_add(gone.min(5_000_000_000), Ordering::Relaxed) >= SILENT_NS {
+            ns.store(0, Ordering::Relaxed);
+            stuck(cpu, SILENT_NS);
+        }
+    }
+}
+
+/// cpu が止まっている: どこにいるかを聞いて落ちる (softlockup_panic でなければ、知らせるだけ)
+#[cold]
+fn stuck(cpu: usize, ns: u64) {
+    stop_if_dying();
+    let secs = ns / 1_000_000_000;
+    if !softlockup_panic() {
+        println!("watchdog: BUG: soft lockup - CPU#{} stuck for {}s!", cpu, secs);
+        return;
+    }
+    // println は、その CPU がロックを持っているかもしれないので、あとで
+    ASKED.store(cpu + 1, Ordering::SeqCst);
+    crate::irq::send_nmi(cpu);
+    spin_ns(2_000_000_000);
+    stop_if_dying();
+    panic!("watchdog: BUG: soft lockup - CPU#{} stuck for {}s and does not answer an NMI", cpu, secs);
+}
+
 /// 大きなロックの番を待っている CPU の見張り (smp::lock)。番が進んでいれば、はじめから数えなおす
 pub struct Watch {
     serving: usize,
-    since: u64,
+    waited: Waited,
 }
 
 /// これだけ番が進まなければ、止まっている (Linux の softlockup の 2 * watchdog_thresh)
@@ -168,30 +315,18 @@ static ASKED: AtomicUsize = AtomicUsize::new(0);
 
 impl Watch {
     pub const fn new() -> Watch {
-        Watch { serving: usize::MAX, since: 0 }
+        Watch { serving: usize::MAX, waited: Waited::new() }
     }
 
     /// ときどき呼ぶ。serving は、いまの番、holder は、ロックを持っている CPU (番号 + 1)
     pub fn look(&mut self, serving: usize, holder: usize) {
-        let now = crate::timer::uptime_ns();
         if serving != self.serving {
-            *self = Watch { serving, since: now };
+            *self = Watch { serving, waited: Waited::new() };
+        }
+        if self.waited.look() < STUCK_NS || holder == 0 || TOLD.swap(serving + 1, Ordering::SeqCst) == serving + 1 {
             return;
         }
-        if now - self.since < STUCK_NS || holder == 0 || TOLD.swap(serving + 1, Ordering::SeqCst) == serving + 1 {
-            return;
-        }
-        let cpu = holder - 1;
-        if !softlockup_panic() {
-            println!("watchdog: BUG: soft lockup - CPU#{} stuck for {}s!", cpu, STUCK_NS / 1_000_000_000);
-            return;
-        }
-        // 止まっている CPU に、どこにいるかを聞く (println は、その CPU がロックを持っているかもしれないので、あとで)
-        ASKED.store(holder, Ordering::SeqCst);
-        crate::irq::send_nmi(cpu);
-        spin_ns(2_000_000_000);
-        stop_if_dying();
-        panic!("watchdog: BUG: soft lockup - CPU#{} stuck for {}s and does not answer an NMI", cpu, STUCK_NS / 1_000_000_000);
+        stuck(holder - 1, STUCK_NS);
     }
 }
 

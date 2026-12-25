@@ -6,6 +6,7 @@
 // (data=ordered: ファイルの中身は先に直接)。マウントのときに残っていれば再生する (jbd2.rs)。
 // htree で索引のついたディレクトリは、索引を保ったまま名前を足す (htree.rs)。
 use crate::kalloc;
+use crate::lastwords::Wait;
 use crate::memlayout::PGSIZE;
 use crate::tmpfs::statfs_bytes;
 use crate::vfs::*;
@@ -97,8 +98,9 @@ impl BookLock {
             }
             if !got {
                 self.waiting.fetch_add(1, Ordering::SeqCst);
+                let mut w = Wait::new();
                 while self.owner.compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed).is_err() {
-                    crate::smp::wfe();
+                    w.rest();
                 }
                 self.waiting.fetch_sub(1, Ordering::SeqCst);
             }
@@ -223,9 +225,10 @@ static MAP_EDIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 // [lockless]
 fn map_edit<T>(f: impl FnOnce() -> T) -> T {
     MAP_EDIT.store(true, Ordering::SeqCst);
+    let mut w = Wait::new();
     for r in &MAP_READERS {
         while r.0.load(Ordering::SeqCst) != 0 {
-            core::hint::spin_loop();
+            w.spin();
         }
     }
     let r = f();
@@ -2512,6 +2515,7 @@ impl ExtFs {
         // 表を変えている (map_edit) あいだは待つ。自分の CPU の印を立ててから表の印を見る (map_edit は表の印を立ててから
         // CPU の印を見る)。割り込みは止まっているので、引いているあいだに CPU は替わらない
         let me = &MAP_READERS[crate::smp::id()].0;
+        let mut w = Wait::new();
         loop {
             me.store(1, Ordering::SeqCst);
             if !MAP_EDIT.load(Ordering::SeqCst) {
@@ -2519,7 +2523,7 @@ impl ExtFs {
             }
             me.store(0, Ordering::SeqCst);
             while MAP_EDIT.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
+                w.spin();
             }
         }
         let p = unsafe { (*core::ptr::addr_of!((*self.cache.0.as_ptr()).map)).get(&b).copied() };

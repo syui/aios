@@ -76,5 +76,10 @@ has "root and wheel only" "$(sudo -n su crashother -c 'aios crash; cat /var/log/
 sudo -n userdel -r crashother
 # AI のシェル (aish --mcp) は、その場でわけを言う
 has "aish --mcp says why" "$( (printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"cmd\":\"$me null\"}}}"; sleep 4) | aish --mcp 2> /dev/null | tail -1)" "crash: a null pointer: write at 0x10, in inner+"
+# aiosd は、次に落ちるものを POLLPRI だけで待って眠る。aiwatch が、それを「起こしが消えた」と見まちがえない (前は見まちがえて、
+# health に出し、/var/lib/aiwatch に書いていた。CI の fullroot は、そのあいだの空きブロックの数でしくじった)
+seen=$(sudo -n grep '"name":"aiosd"' /var/log/aiwatch.service.log 2> /dev/null | tail -1)
+[ -z "$seen" ]
+say $? "aiwatch does not blame aiosd" "$seen"
 echo "crash.sh: $bad failed"
 exit $bad

@@ -4,6 +4,7 @@
 #   QEMU のつなぎかた (user) は SYN-ACK にすぐ答えるので、ここではイーサネットのフレームを自分でやりとりする (-netdev dgram。
 #   QEMU 7.2 から)。DHCP も ARP も TCP の 3 つの手もこの中の小さな相手が話す。終わりに電源ボタンを押して、止まるかも見る
 #   (QEMU の system_powerdown: 固定のボタンは PM1 のできごとで SCI が来る。kernel/src/ged.rs)。しくじった数を終了コードで
+import concurrent.futures
 import hashlib
 import os
 import shutil
@@ -25,11 +26,11 @@ INIT = r"""#!/bin/busybox sh
 /bin/busybox --install -s /bin
 export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys
-die=$(sed -n 's/.*aios-die=\([a-z]*\).*/\1/p' /proc/cmdline)
+die=$(sed -n 's/.*aios-die=\([a-z_]*\).*/\1/p' /proc/cmdline)
 i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.2; done
 [ "$die" = panic ] && echo "panic last words" > /proc/ai/ctl
 # 時計を進める cpu0 で: ほかの CPU はみな休んでいて、ロックを待つものがいない
-[ "$die" = lockup ] && { taskset 1 sh -c 'echo lockup > /proc/ai/ctl' || echo lockup > /proc/ai/ctl; }
+case $die in lockup*) a=$(echo $die | cut -d_ -f2 -s); taskset 1 sh -c "echo lockup $a > /proc/ai/ctl" || echo lockup $a > /proc/ai/ctl;; esac
 dd if=/dev/urandom of=/www/big bs=1k count=1024 2>/dev/null
 dd if=/dev/urandom of=/www/out bs=1k count=12288 2>/dev/null
 echo "out: $(md5sum /www/out | cut -d' ' -f1)"
@@ -409,7 +410,7 @@ def die(elf, img, how, args):
 def qemu(elf, img, to, peer, log, args, more):
     accel = os.environ.get("AIOS_ACCEL", "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg")
     return subprocess.Popen(["qemu-system-x86_64", "-M", "q35", "-accel", accel, "-cpu", "host" if accel == "kvm" else "max", "-smp", "4", "-m", "1G", "-display", "none",
-                             "-serial", "file:" + log, "-no-reboot", "-kernel", elf, "-append", "console=ttyS0 root=/dev/vda rw " + args, "-drive", "if=none,id=d,format=raw,file=" + img, "-device", "virtio-blk-pci,drive=d",
+                             "-serial", "file:" + log, "-no-reboot", "-kernel", elf, "-append", "console=ttyS0 root=/dev/vda rw " + args, "-drive", "if=none,id=d,format=raw,snapshot=on,file=" + img, "-device", "virtio-blk-pci,drive=d",
                              "-netdev", "dgram,id=n,local.type=inet,local.host=127.0.0.1,local.port=%d,remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (to[1], peer.port),
                              "-device", "virtio-net-pci,netdev=n"] + more + os.environ.get("AIOS_QEMU_ARGS", "").split(), stdin=subprocess.DEVNULL)
 
@@ -532,10 +533,15 @@ def main():
     # カーネルが落ちたら、記録の終わりを LAN に流して (netconsole=)、起こしなおす (panic=1)。止まった CPU も見つける
     w, secs = die(elf, img, "panic", "")
     check("a panic sends its last words and restarts", "panic: panicked at" in w and "last words" in w and "backtrace: 0x" in w and secs < 100, (w[-600:], secs))
-    w, secs = die(elf, img, "lockup", "softlockup_panic=1")
-    check("a CPU that never lets go of the lock is found", "soft lockup at rip=0x" in w and "Comm: " in w and w.count("backtrace: 0x") and secs < 100, (w[-900:], secs))
+    # 大きなロックを持ったまま、ほかのロックを待って、何も待たずに。言わなくても、落ちたことにして起こしなおす (3 つ同時に)
+    hows = {"lockup": "soft lockup at rip=0x", "lockup_wait": "waited 20s for a lock or another CPU", "lockup_silent": "soft lockup at rip=0x"}
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        got = {how: ex.submit(die, elf, img, how, "") for how in hows}
+    for how, want in hows.items():
+        w, secs = got[how].result()
+        check("a stuck CPU is found (%s)" % how, want in w and "Comm: " in w and w.count("backtrace: 0x") and secs < 100, (w[-900:], secs))
     if bad:
-        for f in ("serial", "panic", "lockup"):
+        for f in ("serial", "panic", *hows):
             print("   %s.log:" % f)
             print("\n".join("   | " + l for l in open(os.path.join(out, f + ".log"), errors="replace").read().split("\n")[-30:]))
     print("x86-net: %d failed" % bad)

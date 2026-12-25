@@ -63,9 +63,12 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 
 | 書くもの | すること |
 |---|---|
-| `panic=N` | N 秒たったら起こしなおす (負なら、すぐ)。書かなければ止まったまま |
+| `panic=N` | N 秒たったら起こしなおす (負なら、すぐ。0 なら止まったまま)。書かなければ 10 (aios がえらんだちがい panic-reboot: Linux は止まったまま) |
 | `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
-| `softlockup_panic=1` | 大きなロックの番が 20 秒進まなければ、持っている CPU に NMI を送り、落ちたことにする (x86_64)。書かなければ `watchdog: BUG: soft lockup` と記録に出すだけ |
+| `softlockup_panic=0` | 止まった CPU を見つけても、`watchdog: BUG: soft lockup` と記録に出すだけ。書かなければ、落ちたことにする |
+
+止まった CPU は、大きなロックの番が 20 秒進まないとき (持っている CPU)、ほかのロックやほかの CPU の答えを 20 秒待ったとき (待っている
+CPU)、tick が 30 秒来ないとき (cpu0 と cpu1 がほかを見る) に見つける。x86_64 では、止まった CPU に NMI を送って、どこにいるかを出す。
 
 `panic` と `softlockup_panic` は、動いているあいだも `sysctl kernel.panic=10` のように変えられる。
 
@@ -83,7 +86,7 @@ Linux の softdog と同じ。10:130 で 0600)。開くと数えはじめ、決�
 を止めたまま止まると鳴らない。答えは test/watchdog.c で Linux と同じ。
 
 受ける側は `nc -u -l 6666`。ファイアウォールが閉じている機械なら、AF_PACKET のソケットで読む。出てくる番地は、同じときに建てた
-カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 2 つ (`/proc/ai/ctl` に `panic` と `lockup`)。
+カーネルの ELF の名前で引く (llvm-nm -n)。たしかめは test/x86-net.py の終わりの 4 つ (`/proc/ai/ctl` に `panic` と `lockup`、`lockup wait`、`lockup silent`)。
 
 ## でたらめと、借りたままの写し (test/fuzz.py、AIOS_YIELD=1)
 

@@ -88,6 +88,10 @@ pub fn fds_json(tgid: u32) -> Result<String, i64> {
         };
         let (r, w, h) = of.readiness();
         out.push_str(&format!("{{\"fd\":{},\"what\":\"{}\",\"r\":{},\"w\":{},\"hup\":{}", i, esc(&of.describe()), r, w, h));
+        // POLLPRI (cgroup.events や /proc/ai/crash/last の、読んでから変わった知らせ) は、いつも読めるファイルでは r と別
+        if of.poll_mask().is_some_and(|m| m & crate::file::POLLPRI != 0) {
+            out.push_str(",\"pri\":true");
+        }
         if let Some(n) = of.pending() {
             out.push_str(&format!(",\"pending\":{}", n));
         }
@@ -273,8 +277,17 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
             if crate::proc::current().cred.euid != 0 {
                 return Err(-EPERM);
             }
-            loop {
-                core::hint::spin_loop();
+            // たしかめ用に止まる (lastwords.rs の 3 つの見張り): 大きなロックを持ったまま、大きなロックなしでほかのロックを待って、
+            // 大きなロックも待ちもなしに
+            match arg {
+                "" => spin_forever(),
+                "wait" => crate::smp::unlocked(|| {
+                    let l = crate::spinlock::SpinLock::new(());
+                    let _held = l.lock();
+                    drop(l.lock());
+                }),
+                "silent" => crate::smp::unlocked(|| spin_forever()),
+                _ => return Err(crate::why::inval()),
             }
         }
         "stack" if arg == "exhaust" => {
@@ -289,6 +302,12 @@ pub fn ctl(b: &[u8]) -> Result<(), i64> {
         _ => return Err(crate::why::inval()),
     }
     Ok(())
+}
+
+fn spin_forever() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// stack exhaust: 1 KiB ずつスタックを使って remaining 段まで呼ぶ (Linux の lkdtm の recursive_loop)

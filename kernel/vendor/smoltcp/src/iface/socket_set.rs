@@ -384,6 +384,19 @@ impl<'a> SocketSet<'a> {
         }
     }
 
+    /// aios: AIOS_CHECK: a socket sent nothing. If it was not due, only this check asked it: it must have changed no timer
+    pub(crate) fn check_same(&self, handle: SocketHandle, cx: &mut InterfaceInner) {
+        if !AIOS_CHECK.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(item) = self.sockets[handle.0].inner.as_ref() else {
+            return;
+        };
+        if item.at.due.is_none() && !matches!(item.socket.poll_at(cx), PollAt::Ingress) {
+            AIOS_MISSED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// aios: when a socket has something to do next. The set must be settled.
     pub(crate) fn next_due(&self) -> Option<Instant> {
         self.index.due.first().map(|x| x.0)
