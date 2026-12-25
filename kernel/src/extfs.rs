@@ -69,6 +69,8 @@ impl BookLock {
     fn take(&'static self) -> BookGuard {
         let c = crate::smp::id();
         if !crate::smp::fs_shared_here() {
+            // ext4 のロックを持たずに来ると、いっしょに持っているほかの CPU と同じ表をさわる
+            debug_assert!(crate::smp::fs_owned_here(), "extfs: book lock {} wanted without the ext4 lock", self.rank);
             return BookGuard(None);
         }
         let me = c + 1;
@@ -1798,6 +1800,7 @@ impl ExtFs {
     }
 
     fn mount_once() -> Result<Rc<ExtFs>, &'static str> {
+        let _e = fs_lock();
         let mut sb = vec![0u8; 1024];
         crate::block::read(2, &mut sb).map_err(|_| "read error")?;
         let geo = Geo::of(&sb)?;
@@ -7569,6 +7572,7 @@ impl ExtInode {
 
 impl Inode for ExtInode {
     fn others(&self, rc: usize) -> bool {
+        let _e = fs_lock_shared();
         let _b = book();
         rc > 1 || self.fs.users.borrow().get(&self.ino).is_some_and(|&n| n > 1)
     }
