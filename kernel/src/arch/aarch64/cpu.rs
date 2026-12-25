@@ -350,3 +350,6 @@ pub fn port_in(_port: u16, _w: u32) -> u64 {
 }
 
 pub fn port_out(_port: u16, _w: u32, _v: u64) {}
+
+/// 割り込みを止めたまま止まった CPU に届くものは、ここにはまだない (x86_64 の hardlockup.rs)
+pub fn hard_beat(_on: bool) {}

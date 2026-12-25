@@ -8,12 +8,14 @@
 // ramoops)。aiosd がそれを /var/log/crash に移す。落ちずに固まったときのために、動いているあいだも 1 秒ごとに書いておき、手順どおりに
 // 止めるときに消す。panic と softlockup_panic は、動いているあいだも /proc/sys/kernel の同じ名前で変えられる
 //
-// 止まった CPU は、3 つの見張りで見つける。カーネルは割り込みを止めて走るので、止まった CPU にはタイマも来ない:
+// 止まった CPU は、4 つの見張りで見つける。カーネルは割り込みを止めて走るので、止まった CPU にはタイマも来ない:
 //   Watch         大きなロックを待つ CPU が、番が進むかを見る
 //   Wait          ほかの終わるはずの待ち (スピンロック、fd の表の門、ext4 のロック、ほかの CPU の答え) が、自分で数える。いくつもの
 //                 CPU がこれで待ちあうと、大きなロックを待つ人がいなくて、だれも気づかなかった
 //   watch_others  tick の来なくなった CPU を、cpu0 (cpu0 は cpu1) が見つける
-// みなが止まれば、これらも動かない。装置の番犬 (drivers/watchdog) があれば、cpu0 がなでるのをやめたときに、それが起こしなおす
+//   hardlockup    (x86_64 の Intel) 止まった CPU に、自分の計数器から NMI が来る。どの CPU もみな回っていても見つかる
+// それでも、みなが hlt で止まるか、機械そのものが固まれば、だれも動かない。装置の番犬 (drivers/watchdog) があれば、cpu0 がなでるのを
+// やめたときに、それが起こしなおす
 //
 // aios がえらんだちがい (panic-reboot): Linux は、言われなければ落ちても止まったままで、止まった CPU は知らせるだけ (0 と 0)。装置の番犬も、
 // だれかが開くまで使わない。そばに
@@ -59,6 +61,7 @@ pub fn enter() {
                 crate::uart::force_unlock();
             }
             crate::fbcon::panic();
+            crate::arch::hard_beat(false);
         }
         Err(by) if by == me => {}
         Err(_) => crate::halt(),
@@ -152,7 +155,12 @@ static LOCKUP: AtomicI64 = AtomicI64::new(i64::MIN);
 
 fn knob(set: &AtomicI64, arg: &str, or: i64) -> i64 {
     match set.load(Ordering::Relaxed) {
-        i64::MIN => crate::dtb::arg(arg).and_then(|v| v.parse::<i32>().ok()).map_or(or, |v| v as i64),
+        i64::MIN => {
+            let v = crate::dtb::arg(arg).and_then(|v| v.parse::<i32>().ok()).map_or(or, |v| v as i64);
+            // 書いた人が先なら、そのまま
+            let _ = set.compare_exchange(i64::MIN, v, Ordering::Relaxed, Ordering::Relaxed);
+            v
+        }
         n => n,
     }
 }
@@ -281,6 +289,7 @@ static SEEN: [(AtomicU64, AtomicU64); crate::smp::MAXCPU] = [const { (AtomicU64:
 pub fn beat(asleep: bool) {
     let b = &BEAT[crate::smp::id()];
     b.store((b.load(Ordering::Relaxed) & !1).wrapping_add(2) | asleep as u64, Ordering::Relaxed);
+    crate::arch::hard_beat(softlockup_panic());
 }
 
 /// tick のたびに: 1 秒ごとに、cpu0 はほかのみなを、cpu1 は cpu0 を見る (cpu1 は、仕事がなくても timer::WATCH_SECS おきに起きる)。

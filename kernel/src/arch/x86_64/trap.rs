@@ -775,6 +775,7 @@ extern "C" fn trap_fatal(tf: &TrapFrame) -> ! {
         // ほかの CPU が落ちて、止まれと言っている (stop_others)
         crate::lastwords::nmi(tf.rip as usize, tf.rbp as usize);
     }
+    let alone = tf.vec == 2 && super::hardlockup::fired();
     crate::lastwords::enter();
     regs(tf);
     if tf.vec == 2 {
@@ -786,6 +787,9 @@ extern "C" fn trap_fatal(tf: &TrapFrame) -> ! {
         crate::backtrace(tf.rbp as usize);
         if crate::lastwords::asked() {
             panic!("watchdog: BUG: soft lockup at rip={:#x}", tf.rip);
+        }
+        if alone {
+            panic!("Watchdog detected hard LOCKUP on cpu {} at rip={:#x}", crate::smp::id(), tf.rip);
         }
     }
     let a = cr2() as usize;

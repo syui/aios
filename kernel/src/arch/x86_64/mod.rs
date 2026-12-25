@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod cpufeat;
 pub mod cpuvuln;
 pub mod efientry;
+pub mod hardlockup;
 pub mod hwdebug;
 pub mod intelvuln;
 pub mod irq;
@@ -31,3 +32,4 @@ pub mod vdso;
 pub mod vmap;
 
 pub use cpu::*;
+pub use hardlockup::hard_beat;

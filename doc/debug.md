@@ -66,6 +66,7 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 | `panic=N` | N 秒たったら起こしなおす (負なら、すぐ。0 なら止まったまま)。書かなければ 10 (aios がえらんだちがい panic-reboot: Linux は止まったまま) |
 | `netconsole=@こちらの番地/eth0,@むこうの番地/むこうのMAC` | 落ちたときに、記録 (dmesg) の終わりの 24 KB を UDP の 6666 番に送る (Linux の oops_only。ポートは `@` の前に書ける。MAC を書かなければ、みなに)。ふだんは何も送らない |
 | `softlockup_panic=0` | 止まった CPU を見つけても、`watchdog: BUG: soft lockup` と記録に出すだけ。書かなければ、落ちたことにする |
+| `nmi_watchdog=0` | 計数器の NMI (下) を使わない |
 | `iTCO_wdt.heartbeat=N` | 装置の番犬 (下) の秒数。書かなければ 30、0 なら使わない |
 
 どの落ちかたでも、起こしなおす前に、記録の終わりの 64 KB を RAM の決まった場所 (頭から 256 MB のところ。RAM が 512 MB より小さければ
@@ -77,10 +78,15 @@ aish-sys の `stack` の `file` でたどれる)。Claude は aish-sys の `watc
 止まった CPU は、大きなロックの番が 20 秒進まないとき (持っている CPU)、ほかのロックやほかの CPU の答えを 20 秒待ったとき (待っている
 CPU)、tick が 30 秒来ないとき (cpu0 と cpu1 がほかを見る) に見つける。x86_64 では、止まった CPU に NMI を送って、どこにいるかを出す。
 
-どの CPU も止まると、これらの見張りも動かない。Intel の ICH6 から 9 シリーズまでのチップセットなら、その中の番犬 (iTCO:
+Intel の x86_64 では、CPU ごとの計数器も見ている (kernel/src/arch/x86_64/hardlockup.rs。Linux の hardlockup detector): tick が 20 秒来ないまま回って
+いると、その CPU 自身に NMI が来て、`Watchdog detected hard LOCKUP` で落ちる。どの CPU もみな割り込みを止めて回っていても見つかる。計数器は tick の
+たびに巻きもどすので、ふだんは鳴らない。CPU に計数器がないところ (QEMU の TCG) と AMD では使わない。
+
+どの CPU も hlt で止まるか、機械そのものが固まると、これらの見張りも動かない。Intel の ICH6 から 9 シリーズまでのチップセットなら、その中の番犬 (iTCO:
 kernel/src/drivers/watchdog/itco.rs) が、CPU の外で数えて起こしなおす。cpu0 が 1 秒ごとになでていて、とぎれると 30 秒の 2 回ぶん (60 秒ほど) で。
 Linux は、だれかが `/dev/watchdog` を開くまで使わないが、aios はカーネルが起動のときから自分でなでる (`panic=0` のあいだは止める)。番犬が起こしなおし
-たときは、次の起動の記録に `iTCO_wdt: the last restart was by the watchdog` が出る。
+たときは、次の起動の記録に `iTCO_wdt: the last restart was by the watchdog` が出る。ファームウェアや基板がこの番犬を閉じている機械もあり、そこでは
+`unable to reset NO_REBOOT flag` と出して使わない (Linux と同じ)。
 
 `panic` と `softlockup_panic` は、動いているあいだも `sysctl kernel.panic=10` のように変えられる。
 

@@ -1,11 +1,13 @@
-// CPU のカウンタ (perf のハードウェアの数)。x86_64 のものはまだない: いつも「ない」と答える
+// CPU のカウンタ (perf のハードウェアの数)。x86_64 のものはまだない: いつも「ない」と答える。1 つめは hardlockup.rs が使う
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// perf の種類 (PERF_TYPE_RAW: x86 の "cpu" の PMU の番号)
 pub const TYPE: u32 = 4;
 
-pub fn init() {}
+pub fn init() {
+    super::hardlockup::init();
+}
 
 pub fn present() -> bool {
     false

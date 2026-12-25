@@ -548,11 +548,13 @@ def main():
     check("root of a user namespace cannot read it", len(boxed) == 1 and boxed[0].endswith("Permission denied"), boxed)
     # 大きなロックを持ったまま、ほかのロックを待って、何も待たずに。言わなくても、落ちたことにして起こしなおす (3 つ同時に)
     hows = {"lockup": "soft lockup at rip=0x", "lockup_wait": "waited 20s for a lock or another CPU", "lockup_silent": "soft lockup at rip=0x"}
+    # 計数器のある CPU (KVM の中) なら、自分への NMI のほうが先に見つけることもある
+    hard = "Watchdog detected hard LOCKUP on cpu "
     with concurrent.futures.ThreadPoolExecutor() as ex:
         got = {how: ex.submit(die, elf, img, how, "") for how in hows}
     for how, want in hows.items():
         w, secs = got[how].result()
-        check("a stuck CPU is found (%s)" % how, want in w and "Comm: " in w and w.count("backtrace: 0x") and secs < 100, (w[-900:], secs))
+        check("a stuck CPU is found (%s)" % how, (want in w or hard in w) and "Comm: " in w and w.count("backtrace: 0x") and secs < 100, (w[-900:], secs))
     # どの CPU もみな止まる: カーネルの見張りも動かないので、装置の番犬 (iTCO) が起こしなおし、1 秒ごとに残していた記録が次の起動で読める
     t0 = time.time()
     die(elf, img, "lockup_all", "iTCO_wdt.heartbeat=4", ["-action", "reboot=reset"])

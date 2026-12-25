@@ -55,6 +55,7 @@ const LAPIC_SVR: usize = 0xf0;
 const LAPIC_ICR: usize = 0x300;
 const LAPIC_ICR_HI: usize = 0x310;
 const LAPIC_LVT_TIMER: usize = 0x320;
+const LAPIC_LVT_PC: usize = 0x340;
 const LAPIC_LVT_LINT0: usize = 0x350;
 const LAPIC_LVT_LINT1: usize = 0x360;
 const LAPIC_LVT_ERROR: usize = 0x370;
@@ -98,6 +99,11 @@ fn lapic_init() {
     wr(LAPIC_SVR, 1 << 8 | SPURIOUS);
     wr(LAPIC_TIMER_DIV, 0xb);
     wr(LAPIC_EOI, 0);
+}
+
+/// この CPU の計数器があふれたら、NMI に (hardlockup.rs)
+pub fn counter_nmi() {
+    wr(LAPIC_LVT_PC, 4 << 8);
 }
 
 /// 2 つめからの CPU
