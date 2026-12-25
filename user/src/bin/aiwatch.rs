@@ -68,6 +68,12 @@ fn fds(pid: u64) -> BTreeMap<u64, Value> {
     lines(&format!("/proc/ai/fd/{}", pid)).into_iter().filter_map(|f| Some((f["fd"].as_u64()?, f))).collect()
 }
 
+/// events の e で待っているものが、様子 f の fd にもう来ているか。POLLPRI は「読める」ではない: /proc/ai/crash/last や cgroup.events
+/// はいつも読めて、POLLPRI は変わったときだけ (前は、それだけを待つ aiosd を、起こしが消えたといつも見まちがえていた)
+fn come(e: i64, f: &Value) -> bool {
+    (e & POLLIN != 0 && f["r"] == true) || (e & POLLPRI != 0 && f["pri"] == true) || (e & POLLOUT != 0 && f["w"] == true) || f["hup"] == true
+}
+
 /// ppoll / select で眠っている t が、もう起きているはずか: 待っているものが来ている fd (と、その様子)
 fn ready_fd(t: &Value) -> Option<Value> {
     let w = &t["wait"];
@@ -76,8 +82,7 @@ fn ready_fd(t: &Value) -> Option<Value> {
     for (n, e) in poll.iter().zip(want) {
         let (n, e) = (n.as_u64()?, e.as_i64()?);
         let Some(f) = fd.get(&n) else { continue };
-        let (r, wr, hup) = (f["r"] == true, f["w"] == true, f["hup"] == true);
-        if (e & (POLLIN | POLLPRI) != 0 && r) || (e & POLLOUT != 0 && wr) || hup {
+        if come(e, f) {
             return Some(f.clone());
         }
     }
@@ -289,5 +294,23 @@ fn main() {
             return;
         }
         prev = cur;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn come_tells_pri_from_readable() {
+        let last = json!({ "fd": 4, "what": "/proc/ai/crash/last", "r": true, "w": true, "hup": false });
+        assert!(!come(POLLPRI, &last));
+        assert!(come(POLLIN, &last));
+        assert!(come(POLLIN | POLLPRI, &last));
+        let mut rung = last.clone();
+        rung["pri"] = json!(true);
+        assert!(come(POLLPRI, &rung));
+        assert!(!come(POLLOUT, &json!({ "fd": 5, "r": true, "w": false, "hup": false })));
+        assert!(come(0, &json!({ "fd": 5, "r": false, "w": false, "hup": true })));
     }
 }

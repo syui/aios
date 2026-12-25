@@ -88,6 +88,10 @@ pub fn fds_json(tgid: u32) -> Result<String, i64> {
         };
         let (r, w, h) = of.readiness();
         out.push_str(&format!("{{\"fd\":{},\"what\":\"{}\",\"r\":{},\"w\":{},\"hup\":{}", i, esc(&of.describe()), r, w, h));
+        // POLLPRI (cgroup.events や /proc/ai/crash/last の、読んでから変わった知らせ) は、いつも読めるファイルでは r と別
+        if of.poll_mask().is_some_and(|m| m & crate::file::POLLPRI != 0) {
+            out.push_str(",\"pri\":true");
+        }
         if let Some(n) = of.pending() {
             out.push_str(&format!(",\"pending\":{}", n));
         }
