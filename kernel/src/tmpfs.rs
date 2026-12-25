@@ -578,8 +578,8 @@ impl Options {
                 if key == "nr_blocks" { self.blocks = Some(n) } else { self.inodes = Some(n) }
             }
             "mode" => self.mode = Some(u32::from_str_radix(v()?, 8).map_err(|_| ())? & 0o7777),
-            "uid" => self.uid = Some(v()?.parse().map_err(|_| ())?),
-            "gid" => self.gid = Some(v()?.parse().map_err(|_| ())?),
+            "uid" => self.uid = Some(crate::ns::take_uid(v()?.parse().map_err(|_| ())?).map_err(|_| ())?),
+            "gid" => self.gid = Some(crate::ns::take_gid(v()?.parse().map_err(|_| ())?).map_err(|_| ())?),
             "noswap" => self.noswap = true,
             "huge" | "mpol" | "inode32" | "inode64" | "quota" | "usrquota" | "grpquota" | "usrquota_block_hardlimit" | "usrquota_inode_hardlimit" | "grpquota_block_hardlimit"
             | "grpquota_inode_hardlimit" | "casefold" | "strict_encoding" => {}

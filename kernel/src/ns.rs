@@ -720,18 +720,21 @@ pub fn inode_mapped(c: &crate::cred::Cred, uid: u32, gid: u32) -> bool {
     }
 }
 
-/// システムコールの引数の uid (中の番号) を外の番号に。-1 (変えない) はそのまま、地図になければ EINVAL
+/// システムコールの引数の uid (中の番号) を外の番号に。地図になければ EINVAL。-1 はどこでも EINVAL (Linux の uid_valid: 「変えない」
+/// の -1 は、呼ぶほうが先に分ける)。前は -1 をそのまま通していて、中の root が setuid(-1) でだれでもない番号になれた
 pub fn take_uid(u: u32) -> Result<u32, i64> {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if u != u32::MAX => outside(&n.maps.uid, u).ok_or_else(|| crate::why::inval()),
-        _ => Ok(u),
+        _ if u == u32::MAX => Err(crate::why::inval()),
+        Some(n) => outside(&n.maps.uid, u).ok_or_else(|| crate::why::inval()),
+        None => Ok(u),
     }
 }
 
 pub fn take_gid(g: u32) -> Result<u32, i64> {
     match &crate::proc::current_cred_ref().ns.user {
-        Some(n) if g != u32::MAX => outside(&n.maps.gid, g).ok_or_else(|| crate::why::inval()),
-        _ => Ok(g),
+        _ if g == u32::MAX => Err(crate::why::inval()),
+        Some(n) => outside(&n.maps.gid, g).ok_or_else(|| crate::why::inval()),
+        None => Ok(g),
     }
 }
 
