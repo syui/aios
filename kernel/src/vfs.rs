@@ -256,6 +256,12 @@ pub trait Inode {
     fn fsync_file(&self, _datasync: bool) -> Option<Result<(), i64>> {
         None
     }
+    /// 中身をためるファイルシステムのふつうのファイル (ext4、vfat、tmpfs、FUSE: Linux の FMODE_CAN_ODIRECT と、さわれない
+    /// 入れ物でもさわれるところまで書く generic_perform_write)。読み書きのたびに文字を作るもの (/proc、/sys、cgroup など)
+    /// は false
+    fn holds_data(&self) -> bool {
+        false
+    }
     // [lockless]
     fn page_cacheable(&self) -> bool {
         false

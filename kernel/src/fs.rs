@@ -163,6 +163,7 @@ fn setup_dirs() {
     for (name, mode, ma, mi) in [
         ("null", 0o666, 1, 3),
         ("zero", 0o666, 1, 5),
+        ("full", 0o666, 1, 7),
         ("random", 0o666, 1, 8),
         ("urandom", 0o666, 1, 9),
         ("tty", 0o666, 5, 0),

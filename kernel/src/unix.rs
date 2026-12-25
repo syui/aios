@@ -223,6 +223,8 @@ pub struct Unix {
     /// SO_PASSPIDFD と SO_PASSPIDFD_THREAD (7.4): 受けたものに、送った人の pidfd (SCM_PIDFD、SCM_PIDFD_THREAD)
     passpidfd: bool,
     passpidfd_thread: bool,
+    /// SO_PASSCRED_THREAD (7.5): 受けたものに、送ったスレッドの番号の資格情報 (SCM_CREDENTIALS_THREAD)
+    passcred_thread: bool,
     passrights: bool,
     reuse: bool,
     keepalive: bool,
@@ -422,9 +424,9 @@ fn me_real() -> Cred {
     (p.tgid, c.uid, c.gid, p.pid)
 }
 
-/// 資格情報か pidfd を受けたいか (Linux 7.4 の unix_may_passcred: SO_PASSCRED、SO_PASSPIDFD、SO_PASSPIDFD_THREAD)
+/// 資格情報か pidfd を受けたいか (Linux 7.5 の unix_may_passcred: SO_PASSCRED、SO_PASSPIDFD と、その _THREAD のもの)
 fn may_passcred(s: &Unix) -> bool {
-    s.passcred || s.passpidfd || s.passpidfd_thread
+    s.passcred || s.passpidfd || s.passpidfd_thread || s.passcred_thread
 }
 
 /// 受けたもので、同じ書き手のものか (Linux の unix_skb_scm_eq: pid と uid と gid。スレッドの pidfd を受けるなら、
@@ -460,6 +462,7 @@ fn new_sock(typ: u8) -> UnixRef {
         passcred: false,
         passpidfd: false,
         passpidfd_thread: false,
+        passcred_thread: false,
         passrights: true,
         reuse: false,
         keepalive: false,
@@ -889,6 +892,7 @@ fn join(u: &UnixRef, other: &UnixRef, typ: u8) {
         es.passcred = o.passcred;
         es.passpidfd = o.passpidfd;
         es.passpidfd_thread = o.passpidfd_thread;
+        es.passcred_thread = o.passcred_thread;
         es.passrights = o.passrights;
         es.has_file = false;
         es.ll = None;
@@ -1522,10 +1526,17 @@ fn sender_name(m: &Msg, me: &Unix, u: &UnixRef) -> Option<Vec<u8>> {
     a.map(|a| (*a).clone())
 }
 
-/// 付帯データに入れるもの: (SO_PASSCRED, SO_PASSPIDFD, SO_PASSPIDFD_THREAD)
-pub fn scm_opts(u: &UnixRef) -> (bool, bool, bool) {
+/// 付帯データに入れるもの (SO_PASSCRED、SO_PASSPIDFD と、その _THREAD のもの)
+pub struct ScmOpts {
+    cred: bool,
+    cred_thread: bool,
+    pidfd: bool,
+    pidfd_thread: bool,
+}
+
+pub fn scm_opts(u: &UnixRef) -> ScmOpts {
     let s = u.borrow();
-    (s.passcred, s.passpidfd, s.passpidfd_thread)
+    ScmOpts { cred: s.passcred, cred_thread: s.passcred_thread, pidfd: s.passpidfd, pidfd_thread: s.passpidfd_thread }
 }
 
 /// 受ける (recvfrom、recvmsg、read)。max は入れ物の大きさ
@@ -1793,7 +1804,7 @@ fn stream_recv(u: &UnixRef, max: usize, flags: u64, nonblock: bool) -> Result<Re
                     continue;
                 }
                 let passcred = may_passcred(&s);
-                let thread = s.passpidfd_thread;
+                let thread = s.passpidfd_thread || s.passcred_thread;
                 let m = &s.q[i];
                 match creds {
                     Some(c) if !same_writer(c, m.cred, thread) => break 'redo,
@@ -2546,6 +2557,7 @@ const SO_PEERPIDFD: i32 = 77;
 const SO_PASSRIGHTS: i32 = 83;
 const SO_PASSPIDFD_THREAD: i32 = 86;
 const SO_PEERPIDFD_THREAD: i32 = 87;
+const SO_PASSCRED_THREAD: i32 = 88;
 const SO_PEERNAME: i32 = 28;
 const SO_SNDBUFFORCE: i32 = 32;
 const SO_RCVBUFFORCE: i32 = 33;
@@ -2612,6 +2624,7 @@ pub fn getsockopt(u: &UnixRef, level: i32, opt: i32, len: i32) -> Result<Vec<u8>
         SO_PASSCRED => int(s.passcred as i64),
         SO_PASSPIDFD => int(s.passpidfd as i64),
         SO_PASSPIDFD_THREAD => int(s.passpidfd_thread as i64),
+        SO_PASSCRED_THREAD => int(s.passcred_thread as i64),
         SO_PASSRIGHTS => int(s.passrights as i64),
         // 相手 (つないだ、listen した、socketpair を作った人) を指す pidfd を fd の表に入れて、その番号 (Linux の
         // sk_getsockopt_peerpidfd: 長さは 4。4 より短い入れ物は、作る前に EINVAL: 7.4-rc5 から。前は作って番号を
@@ -2788,6 +2801,7 @@ pub fn setsockopt(u: &UnixRef, level: i32, opt: i32, val: &[u8]) -> R {
             SO_PASSCRED => s.passcred = b,
             SO_PASSPIDFD => s.passpidfd = b,
             SO_PASSPIDFD_THREAD => s.passpidfd_thread = b,
+            SO_PASSCRED_THREAD => s.passcred_thread = b,
             SO_PASSRIGHTS => s.passrights = b,
             _ => {
                 let k = sk_kind(&s);
@@ -2818,14 +2832,14 @@ fn cmsg_head(b: &mut [u8], len: usize, typ: i32) {
 
 const SCM_PIDFD: i32 = 4;
 const SCM_PIDFD_THREAD: i32 = 5;
+const SCM_CREDENTIALS_THREAD: i32 = 6;
 const SCM_INQ: i32 = 84;
 
-/// opts は scm_opts (SO_PASSCRED, SO_PASSPIDFD, SO_PASSPIDFD_THREAD)。space は入れ物の長さ (msg_control が NULL なら
+/// opts は scm_opts。space は入れ物の長さ (msg_control が NULL なら
 /// None)。fd はこのプロセスの fd にする (入らなかったものは閉じる)。並びは Linux 7.4 の scm_recv_unix と同じ:
 /// SCM_CREDENTIALS、SCM_RIGHTS、SCM_PIDFD、SCM_PIDFD_THREAD。その前に dgram の時刻 (__sock_recv_timestamp)、あとに
 /// stream の SCM_INQ
-pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, cloexec: bool) -> ScmOut {
-    let (passcred, pidfd, pidfd_thread) = opts;
+pub fn scm_out(r: &mut Recv, opts: ScmOpts, space: Option<usize>, cloexec: bool) -> ScmOut {
     let mut out = ScmOut { writes: Vec::new(), used: 0, flags: 0 };
     let fds = core::mem::take(&mut r.fds);
     if !r.scm {
@@ -2835,15 +2849,19 @@ pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, clo
     (out.writes, out.used, out.flags) = (w, used, f);
     let inq: Vec<(i32, i32, Vec<u8>)> = r.inq.map(|n| (SOL_SOCKET, SCM_INQ, n.to_le_bytes().to_vec())).into_iter().collect();
     let Some(room) = space else {
-        if passcred || pidfd || pidfd_thread || !fds.is_empty() || !inq.is_empty() {
+        if opts.cred || opts.cred_thread || opts.pidfd || opts.pidfd_thread || !fds.is_empty() || !inq.is_empty() {
             out.flags |= MSG_CTRUNC;
         }
         return out;
     };
     let mut left = room - out.used;
-    // SCM_CREDENTIALS (Linux の put_cmsg: 入らなければ切って MSG_CTRUNC)
-    if passcred {
-        let (pid, uid, gid) = if r.cred_zero { (0, crate::ns::show_uid(0), crate::ns::show_gid(0)) } else { show_cred(r.cred) };
+    // SCM_CREDENTIALS と、番号がスレッドの SCM_CREDENTIALS_THREAD (Linux の put_cmsg: 入らなければ切って MSG_CTRUNC)
+    for (want, typ) in [(opts.cred, SCM_CREDENTIALS), (opts.cred_thread, SCM_CREDENTIALS_THREAD)] {
+        if !want {
+            continue;
+        }
+        let cred = r.cred.map(|(pid, uid, gid, tid)| (if typ == SCM_CREDENTIALS { pid } else { tid }, uid, gid, tid));
+        let (pid, uid, gid) = if r.cred_zero { (0, crate::ns::show_uid(0), crate::ns::show_gid(0)) } else { show_cred(cred) };
         if left < 16 {
             out.flags |= MSG_CTRUNC;
         } else {
@@ -2853,7 +2871,7 @@ pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, clo
                 out.flags |= MSG_CTRUNC;
             }
             let mut b = alloc::vec![0u8; full];
-            cmsg_head(&mut b, cmlen, SCM_CREDENTIALS);
+            cmsg_head(&mut b, cmlen, typ);
             b[16..20].copy_from_slice(&pid.to_le_bytes());
             b[20..24].copy_from_slice(&uid.to_le_bytes());
             b[24..28].copy_from_slice(&gid.to_le_bytes());
@@ -2892,7 +2910,7 @@ pub fn scm_out(r: &mut Recv, opts: (bool, bool, bool), space: Option<usize>, clo
     // SCM_PIDFD と SCM_PIDFD_THREAD (Linux の scm_pidfd_recv): 1 つ 20 バイトが入らなければ MSG_CTRUNC (送った人が
     // わからなくても)。わからなければ何も入れない。pidfd はいつも close-on-exec で、作れなければ -errno をそのまま入れる。
     // 送った人がもう片づけられていても作る (PIDFD_STALE)
-    for (want, typ) in [(pidfd, SCM_PIDFD), (pidfd_thread, SCM_PIDFD_THREAD)] {
+    for (want, typ) in [(opts.pidfd, SCM_PIDFD), (opts.pidfd_thread, SCM_PIDFD_THREAD)] {
         if !want {
             continue;
         }

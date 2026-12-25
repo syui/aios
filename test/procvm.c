@@ -76,6 +76,8 @@ int main(void) {
   is("PROT_NONE", rd(kid, l, 1, &(struct iovec){a + 6 * P, 10}, 1, 0), -EFAULT);
   is("a hole second", rd(kid, l, 1, (struct iovec[]){{a, 10}, {a + 5 * P, 10}, {a, 10}}, 3, 0), 10);
   is("kernel address", rd(kid, l, 1, &(struct iovec){(void *)-4096L, 10}, 1, 0), -EFAULT);
+  is("kernel address second", rd(kid, l, 1, (struct iovec[]){{a, 10}, {(void *)-4096L, 10}}, 2, 0), 10);
+  is("kernel address, our side", rd(kid, (struct iovec[]){{b, 10}, {(void *)-4096L, 10}}, 2, &(struct iovec){a, 20}, 1, 0), -EFAULT);
   is("bad local", rd(kid, &(struct iovec){a + 5 * P, 10}, 1, r, 1, 0), -EFAULT);
   is("local ends", rd(kid, &(struct iovec){b + 4 * P - 10, 20}, 1, r, 1, 0) > 0, 1);
 

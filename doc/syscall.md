@@ -343,7 +343,7 @@ MAP_SHARED、SHM_RDONLY の shmat は、あとから mprotect で書けるよう
   COLLAPSE) だけを CAP_SYS_NICE で。process_mrelease は終わりかけなら 0 (aios はスレッドが終わるときにすぐ返す)。
   test/procmadv.c は Linux と 5 行同じ
 - process_vm_readv と process_vm_writev (procvm.rs): ほかのプロセスのメモリを、止めずに写す。してよいかは ptrace の ATTACH と
-  同じ。test/procvm.c は Linux と 39 個同じ (root でも)
+  同じ。test/procvm.c は Linux と 41 個同じ (root でも)
 - remap_file_pages: Linux 4.0 からと同じく mmap でまねる (MAP_SHARED のファイルの領域を、ファイルの pgoff から MAP_FIXED と
   同じ道で写しなおす)。test/remapfp.c は tmpfs と ext4 で Linux と 14 行同じ
 
@@ -609,7 +609,9 @@ systemd や dbus-broker は、AF_UNIX の相手を番号 (SO_PEERCRED の pid) �
 - SO_PASSPIDFD (76) と SO_PASSPIDFD_THREAD (86、7.4): 受けたものに SCM_PIDFD (4) と SCM_PIDFD_THREAD (5) を足す (並びは
   SCM_CREDENTIALS、SCM_RIGHTS、SCM_PIDFD、SCM_PIDFD_THREAD。入らなければ MSG_CTRUNC)。stream は SO_PASSPIDFD_THREAD なら、
   別のスレッドが書いたものをつなげない (unix_skb_scm_eq)
+- SO_PASSCRED_THREAD (88、7.5): 受けたものに、番号が送ったスレッドの struct ucred (SCM_CREDENTIALS_THREAD、6) を足す
+  (SCM_CREDENTIALS の次)。stream はこれでも、別のスレッドが書いたものをつなげない。`test/credthread.c`
 - メッセージと相手の資格情報 (unix::Cred) は、送った・つないだスレッドの番号を持つ
-- AF_INET: SO_PEERPIDFD は ENODATA、ほかの 3 つは EOPNOTSUPP
+- AF_INET と netlink: SO_PEERPIDFD は (AF_INET は) ENODATA、ほかは EOPNOTSUPP
 
 test/peerpidfd.c は Linux 7.4-rc1 と 71 行同じ。pidfd そのものは上の「pidfd」。

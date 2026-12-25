@@ -4,7 +4,7 @@
 use crate::memlayout::PGSIZE;
 use crate::proc;
 use crate::syscall::nr;
-use crate::sysfile::{iov_total, iovecs};
+use crate::sysfile::{iov_total, iovec_from_user, iovecs};
 
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
@@ -27,7 +27,7 @@ fn copy(pid: i32, local: (usize, usize), remote: (usize, usize), flags: u64, wri
     if iov_total(&mine)? == 0 {
         return Ok(0);
     }
-    let theirs = iovecs(remote.0, remote.1)?;
+    let theirs = iovec_from_user(remote.0, remote.1)?;
     if iov_total(&theirs)? == 0 {
         return Ok(0);
     }

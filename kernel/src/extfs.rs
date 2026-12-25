@@ -959,34 +959,46 @@ impl Cache {
     }
 
     /// 入れもの s (memcg.rs の番号) と子孫が charge したブロックで、書いていなくて、だれも写していないものを、古いものから
-    /// n こまで捨てる (Linux の入れものの LRU の回収)。捨てた数。order から外したものは、あとでまとめて片づける
+    /// n こまで捨てる (Linux の入れものの LRU の回収: groups)。捨てた数。order に残ったものは、あとでまとめて片づける
     fn evict_memcg(&mut self, s: u16, n: usize) -> usize {
-        // order には同じブロックが何度も入っていることがある
-        let mut victims = BTreeSet::new();
-        for x in self.order.iter().map(|x| x & !AHEAD) {
-            if victims.len() >= n {
-                break;
-            }
-            let Some(&p) = self.map.get(&x) else { continue };
-            if kalloc::refs(p) > 1 || self.busy(x) || !crate::memcg::descends(crate::memcg::owner(p), s) {
-                continue;
-            }
-            victims.insert(x);
-        }
+        use crate::memcg::Next;
+        let mut groups = core::mem::replace(&mut self.groups, crate::memcg::Lists::new());
         let mut freed = 0;
-        for x in victims {
-            if let Some(p) = self.map.remove(&x) {
-                self.unread(x, x + 1);
-                kalloc::put(p);
-                self.evictions += 1;
-                freed += 1;
+        groups.walk(s, |c, x| {
+            if freed >= n {
+                return Next::Stop;
             }
-        }
-        if freed > 0 {
-            let map = &self.map;
-            self.order.retain(|x| map.contains_key(&(x & !AHEAD)));
-        }
+            // 外したあとにほかの入れものが読みなおしたものは、そちらの列にある
+            let Some(&p) = self.map.get(&x).filter(|p| crate::memcg::owner(**p) == c) else { return Next::Drop };
+            if kalloc::refs(p) > 1 || self.busy(x) {
+                return Next::Keep;
+            }
+            self.map.remove(&x);
+            self.unread(x, x + 1);
+            kalloc::put(p);
+            self.evictions += 1;
+            freed += 1;
+            Next::Drop
+        });
+        self.groups = groups;
+        self.tidy_order();
         freed
+    }
+
+    /// 表に足したブロック b (ページは p) を、捨てる順の列 (order と、入れものに charge したものはその列) に。mark は AHEAD か 0
+    // [lockless]
+    fn enlist(&mut self, b: u64, p: *mut u8, mark: u64) {
+        self.order.push_back(b | mark);
+        self.enlist_group(b, p);
+    }
+
+    // [lockless]
+    fn enlist_group(&mut self, b: u64, p: *mut u8) {
+        self.groups.add(p, b);
+        if self.groups.crowded(self.map.len()) {
+            let map = &self.map;
+            self.groups.tidy(|b| map.get(b).copied());
+        }
     }
 
     /// 表から外したブロック b のページを返す。ページは参照で持つ (写しているところがまだ見ているかもしれない)。
@@ -1137,6 +1149,8 @@ struct Cache {
     map: BTreeMap<u64, *mut u8>,
     /// 入った順 (evict_one)。先読みで入ったものには AHEAD
     order: VecDeque<u64>,
+    /// memory の入れものごとの列 (evict_memcg)
+    groups: crate::memcg::Lists<u64>,
     /// 眠ってディスクから読んでいるところ (read_begin)
     reading: Vec<InFlight>,
     /// まだディスクに書いていないメタデータのブロック (ジャーナルを通す)
@@ -1853,6 +1867,7 @@ impl ExtFs {
                 bsize: bsize as u64,
                 map: BTreeMap::new(),
                 order: VecDeque::new(),
+                groups: crate::memcg::Lists::new(),
                 reading: Vec::new(),
                 dirty: BTreeSet::new(),
                 times: BTreeSet::new(),
@@ -2254,7 +2269,7 @@ impl ExtFs {
                 }
                 charge_file(p);
                 c.map.insert(b, p);
-                c.order.push_back(b);
+                c.enlist(b, p, 0);
                 p
             }
         };
@@ -2305,7 +2320,7 @@ impl ExtFs {
                 }
                 charge_file(p);
                 c.map.insert(b, p);
-                c.order.push_back(b);
+                c.enlist(b, p, 0);
                 p
             }
         };
@@ -2352,8 +2367,11 @@ impl ExtFs {
             (have, Some(p)) => {
                 c.map.insert(b, p);
                 match have {
-                    Some(old) => c.release_page(b, old),
-                    None => c.order.push_back(b),
+                    Some(old) => {
+                        c.release_page(b, old);
+                        c.enlist_group(b, p);
+                    }
+                    None => c.enlist(b, p, 0),
                 }
                 p
             }
@@ -2374,7 +2392,7 @@ impl ExtFs {
                 } else {
                     c.map.insert(b, p);
                 }
-                c.order.push_back(b);
+                c.enlist(b, p, 0);
                 p
             }
         };
@@ -2446,7 +2464,7 @@ impl ExtFs {
             unsafe { core::ptr::copy_nonoverlapping(buf[k * self.bsize..].as_ptr(), p, self.bsize) };
             charge_file(p);
             c.map.insert(blk, p);
-            c.order.push_back(blk | AHEAD);
+            c.enlist(blk, p, AHEAD);
             c.readahead += 1;
         }
         drop(c);
@@ -2587,6 +2605,7 @@ impl ExtFs {
             c.release_page(b, p);
         }
         c.order.clear();
+        c.groups = crate::memcg::Lists::new();
     }
 
     /// スーパーブロックの入ったブロックと、その中の場所
@@ -3154,8 +3173,11 @@ impl ExtFs {
         for (i, o) in old.iter().enumerate() {
             let x = b + i as u64;
             match *o {
-                Some(o) => c.release_page(x, o),
-                None => c.order.push_back(x),
+                Some(o) => {
+                    c.release_page(x, o);
+                    c.enlist_group(x, pages[i]);
+                }
+                None => c.enlist(x, pages[i], 0),
             }
             c.data.remove(&x);
             c.dirty.insert(x);
@@ -7578,6 +7600,9 @@ impl Inode for ExtInode {
         rc > 1 || self.fs.users.borrow().get(&self.ino).is_some_and(|&n| n > 1)
     }
 
+    fn holds_data(&self) -> bool {
+        true
+    }
     fn ready(&self, what: Soon) {
         crate::vm::free_room(0);
         crate::proc::io_restart(|| {

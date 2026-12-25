@@ -305,6 +305,10 @@ pub trait FileOps: core::any::Any {
     fn noop_seek(&self) -> bool {
         false
     }
+    /// write は入れ物を見ない (/dev/full)
+    fn blind_write(&self) -> bool {
+        false
+    }
     /// epoll に入れられるか (Linux の f_op->poll があるもの)
     fn pollable(&self) -> bool {
         true
@@ -503,6 +507,46 @@ impl Kind {
     }
 }
 
+/// /dev/full: 読めば 0、書けば (0 バイトでも、入れ物を見ずに) ENOSPC
+struct Full;
+
+impl FileOps for Full {
+    fn describe(&self) -> String {
+        "/dev/full".into()
+    }
+    fn class(&self) -> usize {
+        7
+    }
+    fn stat(&self) -> Stat {
+        Stat::dev(vfs::S_IFCHR | 0o666, (1 << 8) | 7)
+    }
+    fn opened(&self) -> bool {
+        true
+    }
+    fn seekable(&self) -> bool {
+        true
+    }
+    fn noop_seek(&self) -> bool {
+        true
+    }
+    fn nowait(&self) -> bool {
+        true
+    }
+    fn pollable(&self) -> bool {
+        false
+    }
+    fn blind_write(&self) -> bool {
+        true
+    }
+    fn read_at(&self, _pos: usize, dst: &mut [u8]) -> Result<usize, i64> {
+        dst.fill(0);
+        Ok(dst.len())
+    }
+    fn write_at(&self, _pos: usize, _src: &[u8]) -> Result<usize, i64> {
+        Err(-28) // ENOSPC
+    }
+}
+
 /// 開いたものの種類の名前 (Kind::class の番号。/proc/bkl が fd のシステムコールを分ける)
 pub const CLASSES: [&str; 10] = ["file", "proc", "pipe", "unix", "inet", "eventfd", "tty", "dev", "timerfd", "other"];
 
@@ -536,6 +580,7 @@ impl Kind {
         let tty = match (major, minor) {
             (1, 3) => return Ok(Kind::Null),
             (1, 5) => return Ok(Kind::Zero),
+            (1, 7) => return Ok(Kind::Ops(Rc::new(Full))),
             (1, 8) | (1, 9) => return Ok(Kind::Random),
             (5, 0) => {
                 let t = tty::controlling().ok_or(-ENXIO)?;
@@ -1510,6 +1555,18 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
     }
 }
 
+/// 開いたファイル f の位置をにぎったまま (ほかの read は read_inode_file で待つ。Linux の f_pos_lock) g を動かす: 長い read の
+/// とちゅうで大きなロックをゆずるとき (sysfile の read_flags と pause) に。もうほかの人がにぎっていれば、そのまま
+pub fn hold_pos(f: &FileRef, g: impl FnOnce()) {
+    if f.borrow().reading {
+        return g();
+    }
+    f.borrow_mut().reading = true;
+    g();
+    f.borrow_mut().reading = false;
+    proc::wakeup(Rc::as_ptr(f) as *const u8 as usize);
+}
+
 /// /proc などの文字の中身を、読むところの分がまだなければ作って、開いた口に持たせておく (read_text がそのまま切って渡す)
 fn text_ahead(f: &FileRef) -> Result<(), i64> {
     let (ino, off) = {
@@ -1634,7 +1691,8 @@ pub fn write_opt2(f: &FileRef, src: &[u8], dontwait: bool, append: Option<bool>)
     match stream {
         Some((Kind::PipeRead(_), _)) => Err(-EBADF),
         Some((k, nonblock)) => {
-            let n = write_stream(&k, src, nonblock || dontwait)?;
+            let flags = f.borrow().flags;
+            let n = write_stream(&k, src, nonblock || dontwait, flags)?;
             fifo_used(&f.borrow(), n, true);
             Ok(n)
         }
@@ -1725,13 +1783,13 @@ fn fifo_used(f: &OpenFile, n: usize, write: bool) {
     }
 }
 
-fn write_stream(k: &Kind, src: &[u8], nonblock: bool) -> Result<usize, i64> {
+fn write_stream(k: &Kind, src: &[u8], nonblock: bool, flags: u32) -> Result<usize, i64> {
     match k {
         Kind::Tty(t) => tty::write(t, src, nonblock),
         Kind::PtyMaster(t) => tty::master_write(t, src, nonblock),
         // 名前つきのパイプ (FIFO) の時刻と知らせは呼ぶ側で (fifo_used)。pipe(2) のものは変えない (Linux 6.7 から:
         // anon_pipe_write)
-        Kind::PipeWrite(p) | Kind::PipeRw(p) => Pipe::write(p, src, nonblock),
+        Kind::PipeWrite(p) | Kind::PipeRw(p) => Pipe::write(p, src, nonblock, flags & abi::O_DIRECT != 0),
         Kind::Ops(o) => o.write(src, nonblock),
         _ => Err(-EBADF),
     }
@@ -1995,7 +2053,7 @@ impl OpenFile {
             Kind::PipeRead(_) => Err(-EBADF),
             Kind::Landlock(_) => Err(crate::why::inval()),
             k => {
-                let n = write_stream(k, src, self.flags & O_NONBLOCK != 0)?;
+                let n = write_stream(k, src, self.flags & O_NONBLOCK != 0, self.flags)?;
                 fifo_used(self, n, true);
                 Ok(n)
             }
@@ -2312,6 +2370,11 @@ impl OpenFile {
             self.offset = new as usize;
             return Ok(self.offset);
         }
+        // /dev/null、zero、urandom、full は、いつも 0 (Linux の null_lseek と、位置の進まない noop_llseek)
+        if matches!(&self.kind, Kind::Null | Kind::Zero | Kind::Random) || matches!(&self.kind, Kind::Ops(o) if o.noop_seek() && o.seekable()) {
+            self.offset = 0;
+            return Ok(0);
+        }
         if let Kind::Ops(o) = &self.kind
             && o.noop_seek()
         {
@@ -2319,7 +2382,6 @@ impl OpenFile {
         }
         let size = match &self.kind {
             Kind::Inode(ino, _) => ino.meta().size as i64,
-            Kind::Null | Kind::Zero | Kind::Random => 0,
             Kind::Ops(o) => match o.size() {
                 Some(s) => s,
                 // 大きさのない位置のあるもの (usbfs) は SEEK_SET と SEEK_CUR だけ (Linux の usbdev_lseek)
@@ -2627,15 +2689,21 @@ pub const PIPE_MAX: usize = 1024 * 1024;
 /// パイプの中身: Linux の pipe_buffer と同じく、ページ (4KiB) ひとつずつの箱の列。箱の数はパイプの大きさ / 4KiB
 /// まで (Linux の max_usage。POLLOUT は箱があいていること)。write は、書く長さの 4KiB の端数が前の箱にまるごと
 /// 入るときだけそこへ足し (merge)、ほかは新しい箱へ (anon_pipe_write)。なので 4KiB (PIPE_BUF) までの write は
-/// 分かれない。splice で入れたもの (ファイルのページのかけら) は足さない箱。読みきった箱はすぐ捨てる (pipe_read)
+/// 分かれない。splice で入れたもの (ファイルのページのかけら) は足さない箱。読みきった箱はすぐ捨てる (pipe_read)。
+/// O_DIRECT の口で書いた箱は小包 (PACKET): read はそこで終わり、入りきらない残りは捨てる
 pub struct PageQueue {
-    /// (ページ, 読むところ, 書いたところ, 足してよいか)
-    pub pages: alloc::collections::VecDeque<(*mut u8, usize, usize, bool)>,
+    /// (ページ, 読むところ, 書いたところ, 箱の印: MERGE か PACKET)
+    pub pages: alloc::collections::VecDeque<(*mut u8, usize, usize, u8)>,
     pub len: usize,
     /// 読みきった箱のページを 1 つとっておき、次の箱に使う (Linux の pipe->tmp_page。小さな write と read を
     /// くりかえすたびに、ページをとって返さないように)
     pub spare: Option<*mut u8>,
 }
+
+/// 箱の印: 次の write の端数を足してよい (Linux の PIPE_BUF_FLAG_CAN_MERGE)
+pub const MERGE: u8 = 1;
+/// 箱の印: 小包 (Linux の PIPE_BUF_FLAG_PACKET)
+pub const PACKET: u8 = 2;
 
 impl PageQueue {
     const fn new() -> Self {
@@ -2663,20 +2731,20 @@ impl PageQueue {
     fn write_room(&self, n: usize, slots: usize, merge: bool) -> usize {
         let free = slots.saturating_sub(self.pages.len());
         let chars = n % PGSIZE;
-        let merged = if merge && chars != 0 && self.pages.back().is_some_and(|b| b.3 && b.2 + chars <= PGSIZE) { chars } else { 0 };
+        let merged = if merge && chars != 0 && self.pages.back().is_some_and(|b| b.3 & MERGE != 0 && b.2 + chars <= PGSIZE) { chars } else { 0 };
         merged + (n - merged).min(free * PGSIZE)
     }
 
     /// write の 1 回分: 入るだけ入れて (write_room と同じだけ)、入れたバイト数。ページがとれなければ、何も入れて
-    /// いなければ ENOMEM
+    /// いなければ ENOMEM。packet なら、新しい箱は小包 (前の箱に足せるときは足す: Linux の anon_pipe_write も)
     // [lockless]
-    fn push_write(&mut self, src: &[u8], slots: usize, merge: bool) -> Result<usize, i64> {
+    fn push_write(&mut self, src: &[u8], slots: usize, merge: bool, packet: bool) -> Result<usize, i64> {
         let mut done = 0;
         let chars = src.len() % PGSIZE;
         if merge
             && chars != 0
             && let Some(b) = self.pages.back_mut()
-            && b.3
+            && b.3 & MERGE != 0
             && b.2 + chars <= PGSIZE
         {
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), b.0.add(b.2), chars) };
@@ -2692,11 +2760,31 @@ impl PageQueue {
             };
             let k = PGSIZE.min(src.len() - done);
             unsafe { core::ptr::copy_nonoverlapping(src[done..].as_ptr(), p, k) };
-            self.pages.push_back((p, 0, k, true));
+            self.pages.push_back((p, 0, k, if packet { PACKET } else { MERGE }));
             done += k;
         }
         self.len += done;
         Ok(done)
+    }
+
+    /// max バイトの read 1 回で (渡すバイト数, 取り除くバイト数)。小包のところで終わり、その残りも取り除く (Linux の
+    /// anon_pipe_read)
+    // [lockless]
+    fn span(&self, max: usize) -> (usize, usize) {
+        let (mut n, mut gone) = (0, 0);
+        for &(_, r, w, f) in &self.pages {
+            if n >= max {
+                break;
+            }
+            let k = (w - r).min(max - n);
+            n += k;
+            if f & PACKET != 0 {
+                gone += w - r;
+                break;
+            }
+            gone += k;
+        }
+        (n, gone)
     }
 
     /// 先頭から n バイトを捨てる (pop で写したあと)
@@ -2715,7 +2803,7 @@ impl PageQueue {
         }
     }
 
-    /// 先頭から読む。consume なら取り除く
+    /// 先頭から、小包かどうかを見ずに読む。consume なら取り除く
     pub fn pop(&mut self, dst: &mut [u8], consume: bool) -> usize {
         let mut done = 0;
         let mut i = 0;
@@ -2777,6 +2865,8 @@ pub struct Pipe {
     /// 中身を取り除く前に写して、眠りながら書いている人がいる (splice.rs の Taking): ほかの読む人は、終わるまで待つ
     /// (Linux は pipe->mutex を持ったまま書く。書く人は終わりに足すだけなので待たない)
     pub taking: bool,
+    /// 小包の箱が入ることがある (O_DIRECT の口があった)。もどさない
+    pub packets: bool,
 }
 
 /// 大きなロックなしの read (syscall::fast): ext4 のふつうのファイルで、読むところがページキャッシュに全部あるとき。
@@ -2890,21 +2980,21 @@ pub fn fast_rw_sock(me: &proc::Proc, fd: u64, va: usize, len: usize, write: bool
     FAST_RW_SOCK.val()?(me, fd, va, len, write)
 }
 
-/// 大きなロックなしの /dev/null・/dev/zero・/dev/urandom の read / write (syscall::fast)。書くものは捨てるだけ
-/// (ユーザーのメモリも読まない。Linux と同じ)、/dev/null は読むと 0、/dev/zero は 0 で埋める (/dev/urandom の
-/// 読みはふつうの道)。開いたファイルの種類と読み書きの口はあとで変わらないので、借りずに見る
+/// 大きなロックなしの /dev/null・/dev/zero の read / write (syscall::fast)。書くものは捨てるだけ (ユーザーのメモリも読まない。
+/// Linux と同じ)、/dev/null は読むと 0、/dev/zero は 0 で埋める。入れ物がユーザーの番地からはみ出せば、ふつうの道で EFAULT
+/// (access_ok)。開いたファイルの種類と読み書きの口はあとで変わらないので、借りずに見る
 // [lockless]
 pub fn fast_dev(me: &proc::Proc, fd: u64, va: usize, len: usize, write: bool) -> Option<i64> {
     let files = me.files.as_ref()?;
     let _gate = if files.private() { None } else { Some(files.get().gate.read()?) };
     let f = files.get().get(fd)?;
     let of = unsafe { &*f.as_ptr() };
-    if !matches!(of.kind, Kind::Null | Kind::Zero | Kind::Random) {
+    if !matches!(of.kind, Kind::Null | Kind::Zero) || va.checked_add(len).is_none_or(|e| e > crate::vm::MAXVA) {
         return None;
     }
     if write {
         // 書けない口なら EBADF をふつうの道で
-        return of.writable().then_some(len as i64);
+        return of.writable().then_some(len.min(crate::sysfile::MAX_RW_COUNT) as i64);
     }
     if !of.readable() {
         return None;
@@ -3360,12 +3450,31 @@ impl core::ops::DerefMut for PipeGuard<'_> {
 impl Pipe {
     pub fn new() -> (Kind, Kind) {
         let q = PageQueue::new();
-        let p = Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 1, writers: 1, r_opened: 1, w_opened: 1, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false }));
+        let p = Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 1, writers: 1, r_opened: 1, w_opened: 1, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false, packets: false }));
         (Kind::PipeRead(p.clone()), Kind::PipeWrite(p))
     }
 
     pub fn len(&self) -> usize {
         self.data.len
+    }
+
+    /// read 1 回で読める長さ (小包のところまで)
+    pub fn next_len(&self) -> usize {
+        self.data.span(usize::MAX).0
+    }
+
+    /// want バイトの read で、入れ物に room バイトまでしかさわれないとき、読める長さ: まるごと入る箱まで (Linux の
+    /// anon_pipe_read: 途中でさわれなくなった箱は、数えず残す)
+    pub fn boxes(&self, want: usize, room: usize) -> usize {
+        let mut n = 0;
+        for &(_, r, w, _) in &self.data.pages {
+            let k = (w - r).min(want - n);
+            if k == 0 || n + k > room {
+                break;
+            }
+            n += k;
+        }
+        n
     }
 
     /// 読む口の数 (sysfile の write_flags: 入れ物を写す前に EPIPE を見るため)
@@ -3449,7 +3558,7 @@ impl Pipe {
     /// 誰も開いていない FIFO 用
     pub fn empty() -> Rc<PipeCell> {
         let q = PageQueue::new();
-        Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 0, writers: 0, r_opened: 0, w_opened: 0, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false }))
+        Rc::new(PipeCell::new(Pipe { data: q, cap: PIPE_SIZE, readers: 0, writers: 0, r_opened: 0, w_opened: 0, generation: 0, wrote: 0, taken: 0, sleepers: 0, watchers: 0, epolled: false, fasync: false, taking: false, packets: false }))
     }
 
     /// 大きなロックなしの read / write (syscall::fast)。パイプで、眠らずにすむときだけ。ほかは None で
@@ -3501,7 +3610,8 @@ impl Pipe {
                 return Err(8);
             }
             let slots = pp.slots();
-            pp.data.push_write(&tmp, slots, true).map_err(|_| 9usize)?;
+            let packet = unsafe { core::ptr::read_volatile(&of.flags) } & abi::O_DIRECT != 0;
+            pp.data.push_write(&tmp, slots, true, packet).map_err(|_| 9usize)?;
             pp.generation += 1;
             pp.wrote += len as u64;
             let wake = pp.sleepers > 0 || pp.watchers > 0 || pp.epolled;
@@ -3527,7 +3637,7 @@ impl Pipe {
                 }
                 return Err(10);
             }
-            let n = len.min(pp.data.len);
+            let (n, gone) = pp.data.span(len);
             let mut tmp = Vec::with_capacity(n);
             unsafe { tmp.set_len(n) };
             pp.data.pop(&mut tmp[..n], false);
@@ -3535,8 +3645,8 @@ impl Pipe {
             if !me.pt().copy_out_nofault(buf, &tmp[..n]) {
                 return Err(11);
             }
-            pp.data.skip(n);
-            pp.taken += n as u64;
+            pp.data.skip(gone);
+            pp.taken += gone as u64;
             let wake = pp.sleepers > 0 || pp.watchers > 0 || pp.epolled;
             drop(pp);
             if wake {
@@ -3580,9 +3690,11 @@ impl Pipe {
                 continue;
             }
             if pp.data.len > 0 {
-                let n = pp.data.pop(dst, !peek);
+                let (n, gone) = pp.data.span(dst.len());
+                pp.data.pop(&mut dst[..n], false);
                 if !peek {
-                    pp.taken += n as u64;
+                    pp.data.skip(gone);
+                    pp.taken += gone as u64;
                 }
                 drop(pp);
                 Pipe::wake(p);
@@ -3600,8 +3712,9 @@ impl Pipe {
 
     /// nonblock なら、書けるだけ書いて、1 バイトも書けなければ EAGAIN。入れ方は Linux の anon_pipe_write
     /// (PageQueue): 初めに端数を前の箱に足せたら足し、あとは箱があくだけ
-    fn write(p: &Rc<PipeCell>, src: &[u8], nonblock: bool) -> Result<usize, i64> {
-        let r = Pipe::write_inner(p, src, nonblock);
+    /// packet (O_DIRECT の口) なら小包で
+    fn write(p: &Rc<PipeCell>, src: &[u8], nonblock: bool, packet: bool) -> Result<usize, i64> {
+        let r = Pipe::write_inner(p, src, nonblock, packet);
         // 読む口の O_ASYNC の表に POLL_IN (Linux の pipe_write: EPIPE や EAGAIN でも。0 バイトはのぞく)
         if !src.is_empty() && p.borrow().fasync {
             crate::fasync::pipe_readers(p);
@@ -3609,7 +3722,7 @@ impl Pipe {
         r
     }
 
-    fn write_inner(p: &Rc<PipeCell>, src: &[u8], nonblock: bool) -> Result<usize, i64> {
+    fn write_inner(p: &Rc<PipeCell>, src: &[u8], nonblock: bool, packet: bool) -> Result<usize, i64> {
         let _p = crate::debug::span("file:pipe_write");
         let mut done = 0;
         let mut first = true;
@@ -3623,7 +3736,7 @@ impl Pipe {
                 let k = pp.data.write_room(src.len() - done, pp.slots(), first);
                 if k > 0 {
                     let slots = pp.slots();
-                    let k = match pp.data.push_write(&src[done..], slots, first) {
+                    let k = match pp.data.push_write(&src[done..], slots, first, packet) {
                         Ok(k) => k,
                         Err(e) if done == 0 => return Err(e),
                         Err(_) => return Ok(done),

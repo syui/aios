@@ -224,7 +224,7 @@ static void start(struct fam *f) {
     }
 }
 
-// raw のソケットに来たもの (6 秒まで、みな): type と code、送り元、中に写されたあて先をならべて (どれが先に来るかは時間しだい)
+// raw のソケットに来たもの (6 秒まで、上の 3 つのあて先のものをみな): type と code、送り元、中に写されたあて先をならべて (どれが先に来るかは時間しだい)
 static int cmp_str(const void *a, const void *b) {
     return strcmp((const char *)a, (const char *)b);
 }
@@ -250,6 +250,13 @@ static void raw_result(struct fam *f) {
             inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&from)->sin6_addr, src, sizeof src);
             if (len >= 8 + 40) inet_ntop(AF_INET6, icmp + 8 + 24, about, sizeof about);
         }
+        // ほかの人の出したもの (時計あわせの NTP など) への知らせは数えない
+        int mine = 0;
+        for (int i = 0; i < 3; i++) {
+            char a[64];
+            mine |= !strcmp(about, inet_ntop(f->family, f->a[i], a, sizeof a));
+        }
+        if (!mine) continue;
         snprintf(got[n++], sizeof got[0], "type %u code %u from %s about %s", icmp[0], icmp[1], src, about);
     }
     qsort(got, n, sizeof got[0], cmp_str);

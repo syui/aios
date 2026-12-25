@@ -34,9 +34,11 @@ on:
 permissions:
   contents: write
 
+# main への push が続いても、動いているものは止めずに、終わるまで待つ (止めあうと、だれのものも終わりまで行かず、公開できない)。
+# 待つのはいちばん新しい 1 つだけ: main はまっすぐなので、それが前に待っていたものの変更もみな見る (待っていたほうは cancelled になる)
 concurrency:
   group: unix-release
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   # x86_64 のカーネル: KVM の上で起こし、C のテストと sysdiff を動かす。
