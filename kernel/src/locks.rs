@@ -541,8 +541,34 @@ fn lease_fasync(ptr: usize) -> usize {
 }
 
 fn lease_count() {
+    use core::sync::atomic::Ordering::Relaxed;
     let n: usize = leases().values().map(|v| v.len()).sum();
-    crate::file::LEASES.store(n, core::sync::atomic::Ordering::Relaxed);
+    crate::file::LEASES.store(n + PLACING.load(Relaxed), Relaxed);
+}
+
+/// いま置こうとしている人の数 (Placing)
+static PLACING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// リースをこれから置くしるし (落とすと、数を置いたものだけに戻す)。開いている口を数える前に、大きなロックなしの open
+/// (file::fast_open、fastdir) に知らせて、途中のものが fd を置くまで待つ (Linux の generic_add_lease と do_dentry_open の
+/// smp_mb: どちらかは、かならず相手を見る)。ext4 のロックの中で開くものは、ひとりで取って放せば出ている (fastdir の still が、
+/// 取ってから数を見る)。棚から出すものは、棚のロックの中で数を見る (数える側は proc::each_open_file で同じロックを取る)
+struct Placing(());
+
+impl Placing {
+    fn new() -> Placing {
+        PLACING.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        crate::file::LEASES.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        drop(crate::smp::fs_lock());
+        Placing(())
+    }
+}
+
+impl Drop for Placing {
+    fn drop(&mut self) {
+        PLACING.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        lease_count();
+    }
 }
 
 /// 外す (Linux の lease_modify の F_UNLCK): 持ち主と F_SETSIG を消し、シグナルの表から外す
@@ -598,11 +624,11 @@ fn target(l: &Lease) -> i16 {
     }
 }
 
-/// 開いたもののうち、key のファイルの (読むだけの口の数, 書く口の数)。me (リースを置く口) はのぞく (Linux の
+/// 開いたものと開いている途中のもののうち、key のファイルの (読むだけの口の数, 書く口の数)。me (リースを置く口) はのぞく (Linux の
 /// i_readcount と i_writecount)
 fn open_counts(key: Key, me: usize) -> (usize, usize) {
     let mut seen: Vec<usize> = Vec::new();
-    let (mut r, mut w) = (0, 0);
+    let (mut r, mut w) = crate::file::Opening::counts(key);
     proc::each_open_file(|f| {
         let p = ptr_of(f);
         if p == me || seen.contains(&p) || self::key(f) != Some(key) || !matches!(f.kind, Kind::Inode(..)) {
@@ -674,6 +700,7 @@ fn setlease(fd: i32, f: &FileRef, arg: i64, deleg: bool) -> Result<i64, i64> {
         proc::wakeup(lease_chan());
         return Ok(0);
     }
+    let _placing = Placing::new();
     time_out_leases(k);
     // ほかに開いている口 (Linux の lease_open_conflict)
     let (r, w) = open_counts(k, me);
@@ -718,7 +745,6 @@ fn setlease(fd: i32, f: &FileRef, arg: i64, deleg: bool) -> Result<i64, i64> {
     // シグナルの表に入れ、持ち主がまだなければ自分のプロセスに (Linux の lease_setup)
     crate::fasync::helper(lease_fasync(me), fd, f, true);
     crate::fasync::set(f, proc::current().tgid, crate::fasync::PidType::Tgid, false);
-    lease_count();
     Ok(0)
 }
 

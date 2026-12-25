@@ -121,6 +121,35 @@ pub trait FileLocks: Sync {
 /// いま置いてあるリースの数 (locks.rs。0 なら開くときにリースを見ない: ロックなしの open も使える)
 pub static LEASES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// ふつうの道でいま開いている (切りつめている) 途中のファイル ((ファイルシステム, inode), 書く口か)
+static OPENING: crate::cell::Bkl<Vec<((usize, u64), bool)>> = crate::cell::Bkl::new(Vec::new());
+
+/// 開いている途中のしるし (落とすと外れる)。リースをこわしてから fd に置くまでに、切りつめやディスクを待って大きなロックを
+/// 放すことがある: そのあいだにリースを置かせない (Linux は break_lease の前に i_writecount と i_readcount を足す)
+pub struct Opening((usize, u64), bool);
+
+impl Opening {
+    pub fn new(key: (usize, u64), write: bool) -> Opening {
+        OPENING.get().push((key, write));
+        Opening(key, write)
+    }
+
+    /// key を開いている途中の (読むだけの口の数, 書く口の数)
+    pub fn counts(key: (usize, u64)) -> (usize, usize) {
+        let w = |write: bool| OPENING.get().iter().filter(|o| **o == (key, write)).count();
+        (w(false), w(true))
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let v = OPENING.get();
+        if let Some(i) = v.iter().position(|o| *o == (self.0, self.1)) {
+            v.swap_remove(i);
+        }
+    }
+}
+
 struct NoLocks;
 
 impl FileLocks for NoLocks {}
@@ -984,6 +1013,12 @@ pub fn fast_open(me: &proc::Proc, dirfd: i64, pathp: usize, flags: u64) -> Optio
     let gate = gate_wait(files);
     let t = files.get();
     let mut shelf = t.shelf.0.lock();
+    // はじめに見たあとで、リースを置く人が来たか (locks::Placing: 数を増やしてから、この棚のロックの中で開いている口を数える)
+    if LEASES.load(Relaxed) != 0 {
+        drop(shelf);
+        drop(gate);
+        return pass(5);
+    }
     let i = shelf.iter().position(|s| {
         let of = unsafe { &*s.file.as_ptr() };
         s.epoch == epoch && of.flags == want && matches!(&of.kind, Kind::Inode(ino, path) if ino.id().1 == st.ino && path.as_bytes() == key)
@@ -1024,6 +1059,13 @@ pub fn fast_install(t: &mut proc::Files, fd: usize, file: FileRef, cloexec: bool
     t.fds[fd] = Some(proc::Fd { file, cloexec });
 }
 
+/// 閉じるとき、ふつうの道で片づけるものがある: 持ち主 (F_SETOWN、F_SETSIG) か、見ている人 (Weak: リース、O_ASYNC の表)。
+/// 棚にしまうと、閉じたのにリースが残り、同じファイルを開きなおした口が前の持ち主を持っていた
+// [lockless]
+fn watched(f: &FileRef) -> bool {
+    Rc::weak_count(f) != 0 || unsafe { (*f.as_ptr()).fown.is_some() }
+}
+
 /// 大きなロックなしの close (syscall::fast): 閉じる fd が、自分だけが持っている棚にしまってよいファイル (OpenFile::reuse) で、
 /// ロック (flock / OFD、この表の POSIX のロック) も IN_OPEN / IN_CLOSE の見張りもなければ、表から外して棚に。
 /// OpenFile は落とさないので、落とすときの後片づけ (ロックを外す、IN_CLOSE) はいらない。ほかは None (ふつうの道へ)
@@ -1041,7 +1083,7 @@ pub fn fast_close(me: &proc::Proc, fd: u64) -> Option<i64> {
     let slot = t.fds.get_mut(fd as usize)?;
     let f = &slot.as_ref()?.file;
     let of = unsafe { &*f.as_ptr() };
-    if !(of.reuse || quiet_dir(of)) || of.locked || t.posix_locked || CLOSED_N.load(Relaxed) >= CLOSED_MAX {
+    if !(of.reuse || quiet_dir(of)) || of.locked || watched(f) || t.posix_locked || CLOSED_N.load(Relaxed) >= CLOSED_MAX {
         note(6);
         return None;
     }
@@ -1215,7 +1257,7 @@ fn fast_close_shared(files: &proc::Shared<proc::Files>, fd: u64) -> Option<i64> 
                     // 借りずに見る (ほかのスレッドが大きなロックなしで読んでいたかもしれないが、もう門の外)
                     let ok = slot.as_ref().and_then(|s| s.as_ref()).is_some_and(|s| {
                         let of = unsafe { &*s.file.as_ptr() };
-                        (of.reuse || quiet_dir(of)) && !of.locked && !t.posix_locked
+                        (of.reuse || quiet_dir(of)) && !of.locked && !watched(&s.file) && !t.posix_locked
                     });
                     if ok { slot.and_then(|s| s.take()) } else { None }
                 };

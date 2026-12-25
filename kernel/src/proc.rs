@@ -1433,6 +1433,8 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
             let t = files.get();
             // 大きなロックなしの close (file::fast_close_shared) が表を変えている途中でないように
             let _w = t.gate.write();
+            // 分けていない表の持ち主は、門を通らずに棚のロックの中で置く・外す (file::fast_open、fast_close)
+            let _s = t.shelf.hold();
             f(&t.cwd, None);
             f(&t.root, None);
             for fd in t.fds.iter().flatten() {
@@ -1463,7 +1465,7 @@ pub fn each_path_in_mnt(mnt: u64, mut f: impl FnMut(&str, Option<(usize, u64)>))
 }
 
 /// 生きているプロセスの fd の表にある開いたファイルをみな f に (表ごとに 1 度。listns が nsfs の口を数える)。借りられない
-/// もの (いま使っている途中) はとばす
+/// もの (いま使っている途中) はとばす。f は門と棚のロックの中で動く (get_other と同じ): fd の表にはさわらない
 pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
     let mut tables: Vec<usize> = Vec::new();
     for p in live() {
@@ -1476,6 +1478,7 @@ pub fn each_open_file(mut f: impl FnMut(&crate::file::OpenFile)) {
             tables.push(files.id());
             let t = files.get();
             let _w = t.gate.write();
+            let _s = t.shelf.hold();
             for fd in t.fds.iter().flatten() {
                 if let Ok(of) = fd.file.try_borrow() {
                     f(&of);

@@ -205,7 +205,10 @@ locks.rs (Linux の fs/locks.c)。F_SETLEASE / F_GETLEASE と F_SETDELEG / F_GET
   もの (中に作る、消す、名前を変える、link、chmod、chown、utimes、setxattr、removexattr) は、その前に delegation をこわして
   待つ (Linux の try_break_deleg と break_deleg_wait: sysfile.rs の break_deleg)。見るだけのものと、下のディレクトリの中を変える
   のはこわさない。F_SETLEASE のリースはこれではこわれない
-- リースがあるあいだは、ロックなしの open と、作る・消す (fastdir) をしない (file::LEASES)
+- リースがあるあいだは、ロックなしの open と、作る・消す (fastdir) をしない (file::LEASES)。リースをつける人は、先にそれを
+  上げてから、ほかの人の口を数える。ロックなしの open は、開くとちゅうの印 (file::Opening) をつけてからリースを見て、口を
+  fd の表に置いたらもう一度見る。なので「リースはついたのに、知らない口がもうある」ことはない (test/leaserace.c: 6 つの組を
+  ぶつける)
 
 ちがい: exec で開くプログラムは書くリースをこわさない。test/lease.c は Linux 7.4-rc3 と 14 行、test/deleg.c は tmpfs と ext4 で
 24 行同じ。
