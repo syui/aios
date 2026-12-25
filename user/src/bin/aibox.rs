@@ -181,7 +181,7 @@ fn main() {
                     .map(|m| img.net.mode = m),
                     "--allow" => netgate::allowed(&v).map(|a| img.net.allow.push(a)),
                     "--link" => netgate::port_pair(&v, std::net::Ipv4Addr::LOCALHOST).map(|p| img.net.link.push(p)),
-                    _ => netgate::port_pair(&v, std::net::Ipv4Addr::UNSPECIFIED).map(|p| img.net.publish.push(p)),
+                    _ => netgate::published(&v).map(|p| img.net.publish.push(p)),
                 };
                 if ok.is_none() {
                     eprintln!("aibox: {} {}: bad value", o, v);

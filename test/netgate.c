@@ -2,7 +2,8 @@
 //   外の 127.0.0.1 の口から中の listen へ、中の 127.0.0.1 の口から外の listen へ、ほかの分けた NET の中へ。頼んでいないところ
 //   (外のほかのサービス、この機械の番地、LAN) へは出られず、中からは広げられない。
 //   compose のように、分けた NET どうしが番地でつながる (戸口: GATE_NET)。またいだ相手には 127.0.0.1 からに見えない。
-//   netgate serve PORT WORD は来たものに WORD を返しつづけ、netgate say IP PORT は返ってきたものかエラーを出す (test/image-guard.sh の
+//   netgate serve PORT WORD は来たものに WORD を返しつづけ、netgate say IP PORT は返ってきたものかエラーを出す。UDP なら netgate echo PORT
+//   (送り元の番地を返す) と netgate ask IP PORT (test/image-guard.sh の
 //   image の中で)
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -118,6 +120,109 @@ static long says(unsigned ip, int port, const char *word) {
     return n > 0 && !strcmp(b, word) ? 0 : -1;
 }
 
+// UDP で聞いて、答えを out に。errno か 0。from は bind する番地 (0 は決めない)
+static long ask(unsigned from, unsigned ip, int port, const char *word, char *out) {
+    struct sockaddr_in a = at(from, 0), to = at(ip, port), who;
+    struct timeval t = { 0, 300000 };
+    socklen_t n = sizeof who;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+    if (from && bind(s, (void *)&a, sizeof a)) return errno;
+    long e = 0;
+    // 答えが、聞いた番地とポートから来たか (connect したものは、ほかからのものを受けない)
+    if ((!from && connect(s, (void *)&to, sizeof to)) || sendto(s, word, strlen(word), 0, from ? (void *)&to : 0, from ? sizeof to : 0) < 0) e = errno;
+    int k = e ? 0 : recvfrom(s, out, 63, 0, (void *)&who, &n);
+    if (k < 0) e = errno;
+    else if (!e && (who.sin_addr.s_addr != to.sin_addr.s_addr || who.sin_port != to.sin_port)) e = -2;
+    out[k > 0 ? k : 0] = 0;
+    close(s);
+    return e;
+}
+
+static long hears(unsigned ip, int port, const char *want) {
+    char b[64];
+    long e = ask(0, ip, port, "?", b);
+    if (!e && strcmp(b, want)) { printf("     %s\n", b); e = -1; }
+    return e;
+}
+
+// 来たものの送り元の番地を答えつづける。"!" には答えず、"last" には、そのまえのものの送り元を
+static void echo(int s) {
+    char b[64], last[64] = "";
+    for (;;) {
+        struct sockaddr_in from;
+        socklen_t n = sizeof from;
+        int k = recvfrom(s, b, sizeof b, 0, (void *)&from, &n);
+        if (k < 0) _exit(1);
+        if (!(k == 4 && !memcmp(b, "last", 4))) strcpy(last, inet_ntoa(from.sin_addr));
+        if (b[0] != '!') sendto(s, last, strlen(last), 0, (void *)&from, n);
+    }
+}
+
+static int bound_udp(unsigned ip, int *port) {
+    struct sockaddr_in a = at(ip, *port);
+    socklen_t n = sizeof a;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (bind(s, (void *)&a, sizeof a) || getsockname(s, (void *)&a, &n)) { perror("bind udp"); exit(2); }
+    *port = ntohs(a.sin_port);
+    return s;
+}
+
+// べつのプロセスで (いまのものが終われば、いっしょに)
+static void echoer(int s) {
+    if (fork()) return;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    echo(s);
+}
+
+// -p の UDP: 外の口 a (127.0.0.1) と b (0.0.0.0) を、中の 53 と 54 へ。55 はだれも bind しない
+static void published(void) {
+    int a = 0, b = 0, c = 0, p[2];
+    int sa = bound_udp(INADDR_LOOPBACK, &a), sb = bound_udp(INADDR_ANY, &b), sc = bound_udp(INADDR_LOOPBACK, &c);
+    if (pipe(p)) exit(2);
+    fflush(stdout);
+    pid_t k = fork();
+    if (k < 0) { perror("fork"); exit(2); }
+    if (k == 0) {
+        enter();
+        struct rule r[] = { { 4 } };
+        long e = gate_out(tcp_out, r, 1);
+        if (!e) e = gate_port(sa, 53);
+        if (!e) e = gate_port(sb, 54);
+        if (!e) e = gate_port(sc, 55);
+        if (!e && gate_port(sc, 56) != EINVAL) e = -1;
+        int i = 53, j = 54;
+        int x = bound_udp(INADDR_ANY, &i), y = bound_udp(INADDR_LOOPBACK, &j);
+        // こちらから先には、外へ出せない
+        struct sockaddr_in to = at(0xac110001, a);
+        if (!e && (sendto(x, "x", 1, 0, (void *)&to, sizeof to) >= 0 || errno != ENETUNREACH)) e = -3;
+        (void)!write(p[1], &e, sizeof e);
+        echoer(x);
+        echo(y);
+    }
+    long e = -1;
+    char w[64];
+    (void)!read(p[0], &e, sizeof e);
+    check("hand udp ports to the inside", e, 0);
+    check("udp to a published port, and who is seen", hears(INADDR_LOOPBACK, a, "172.17.0.1"), 0);
+    check("udp to one of 0.0.0.0", hears(INADDR_LOOPBACK, b, "172.17.0.1"), 0);
+    check("udp from a named address", ask(INADDR_LOOPBACK, INADDR_LOOPBACK, b, "?", w), 0);
+    check("a published udp port nobody has", ask(0, INADDR_LOOPBACK, c, "?", w), ECONNREFUSED);
+    // たくさんの相手から来ても、さいごの相手には答える
+    for (int i = 0; i < 600; i++) {
+        struct sockaddr_in to = at(INADDR_LOOPBACK, a);
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        sendto(s, "!", 1, 0, (void *)&to, sizeof to);
+        close(s);
+    }
+    check("udp after 600 others", hears(INADDR_LOOPBACK, a, "172.17.0.1"), 0);
+    int st;
+    kill(k, SIGKILL);
+    waitpid(k, &st, 0);
+    close(sa), close(sb), close(sc);
+    check("after the inside ended", ask(0, INADDR_LOOPBACK, a, "?", w), ECONNREFUSED);
+}
+
 // 2 つのサービスの束 (aibox compose up のように): 番地 me で、door を戸口に、相手 peer の戸口は theirs
 static void member(int door, unsigned me, int theirs, unsigned peer) {
     enter();
@@ -135,6 +240,8 @@ static pid_t database(int door, unsigned me, int theirs, unsigned peer) {
         member(door, me, theirs, peer);
         int a = 5432, b = 5433, l = bound(INADDR_ANY, &a, 1);
         bound(INADDR_LOOPBACK, &b, 1);
+        echoer(bound_udp(INADDR_ANY, &a));
+        bound_udp(INADDR_LOOPBACK, &b);
         (void)!write(p[1], "", 1);
         for (;;) {
             struct sockaddr_in from, mine;
@@ -171,6 +278,12 @@ static void peers(void) {
         check("a service of the same project, and who it sees", says(db, 5432, "172.31.0.2 172.31.0.3"), 0);
         check("what it keeps on 127.0.0.1", dial(db, 5433, 0), ECONNREFUSED);
         check("a port nobody listens on", dial(db, 80, 0), ECONNREFUSED);
+        char w[64];
+        check("udp to a service, and who it sees", hears(db, 5432, "172.31.0.2"), 0);
+        check("udp on 127.0.0.1 there", ask(0, db, 5433, "?", w), ECONNREFUSED);
+        check("udp to a port nobody has", ask(0, db, 53, "?", w), ECONNREFUSED);
+        ask(INADDR_LOOPBACK, db, 5432, "!", w);
+        check("udp from our 127.0.0.1 is not theirs", ask(0, db, 5432, "last", w) || strcmp(w, "172.31.0.2"), 0);
         check("its ports are not ours", dial(INADDR_LOOPBACK, 5432, 0), ECONNREFUSED);
         check("an address of nobody", dial(0xac1f0004, 5432, 0), ENETUNREACH);
         int port = 80, l = bound(web, &port, 1);
@@ -217,13 +330,18 @@ int main(int argc, char **argv) {
         }
         return 1;
     }
-    if (argc == 4 && !strcmp(argv[1], "say")) {
+    if (argc == 3 && !strcmp(argv[1], "echo")) {
+        int port = atoi(argv[2]);
+        echo(bound_udp(INADDR_ANY, &port));
+    }
+    if (argc == 4 && (!strcmp(argv[1], "say") || !strcmp(argv[1], "ask"))) {
         char b[64] = "";
         // 名前なら /etc/hosts から (compose のサービス)
         struct hostent *h = gethostbyname(argv[2]);
         if (!h) { printf("unknown host\n"); return 1; }
-        int c, e = dial(ntohl(*(unsigned *)h->h_addr), atoi(argv[3]), &c);
-        if (!e && read(c, b, sizeof b - 1) < 0) e = errno;
+        unsigned ip = ntohl(*(unsigned *)h->h_addr);
+        int udp = argv[1][0] == 'a', c, e = udp ? ask(0, ip, atoi(argv[3]), "?", b) : dial(ip, atoi(argv[3]), &c);
+        if (!udp && !e && read(c, b, sizeof b - 1) < 0) e = errno;
         // strerror の文は、libc の版でちがう
         printf("%s\n", !e ? b : e == ECONNREFUSED ? "refused" : e == ENETUNREACH ? "unreachable" : strerror(e));
         return e != 0;
@@ -252,6 +370,7 @@ int main(int argc, char **argv) {
 
     tcp_out = tcp();
     peers();
+    published();
 
     // 受ける: 外の口 a → 中の 80
     int pa = 0, a = bound(INADDR_ANY, &pa, 0);

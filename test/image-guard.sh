@@ -176,7 +176,11 @@ EOF
     -e 's/^    depends_on: .*/    depends_on: {db: {condition: service_healthy}, extra: {condition: service_started}}/' c/compose.yml > c/next.yml
   cat > c/more.yml <<EOF
 services:
-  extra: {image: $D/l, command: netgate serve 5433 more, volumes: ["bin:/bin:ro"]}
+  extra:
+    image: $D/l
+    command: sh -c 'netgate echo 5433 & exec netgate serve 5433 more'
+    volumes: ["bin:/bin:ro"]
+    ports: ["127.0.0.1:7104:5433/udp"]
 EOF
   O=$C
   C="$A compose -p guard -f c/next.yml -f c/more.yml"
@@ -184,6 +188,8 @@ EOF
   sleep 1
   p c-page3 r/bin/netgate say 127.0.0.1 7103
   p c-kept $C exec -T db ls /tmp/same
+  p c-udp $C exec -T web netgate ask extra 5433
+  p c-udp2 r/bin/netgate ask 127.0.0.1 7104
   p c-orphans $C up -d --remove-orphans
   p c-ps2 $C ps
   printf 'services: {extra: {image: %s/none}}\n' $D > c/more.yml
@@ -249,6 +255,7 @@ if [ -n "$NG" ]; then
   t compose-same "$(grep -v 'flaky: was not running' c-again.out)$(grep -v flaky c-same.out)" "rc 0rc 0"
   t compose-change "$(o c-change)" "$(printf 'aibox compose: extra: new\naibox compose: web: changed\naibox compose: flaky: not in the file any more, and left as it is (--remove-orphans stops it)\naibox compose: db: cannot reach extra until it starts again (aibox compose restart db)\nrc 0')"
   t compose-changed "$(o c-page3)$(o c-kept)" "$(printf 'new\nrc 0/tmp/same\nrc 0')"
+  t compose-udp "$(o c-udp)$(o c-udp2)" "$(printf '172.18.0.5\nrc 0172.17.0.1\nrc 0')"
   t compose-orphans "$(tail -1 c-orphans.out)$(grep -c flaky c-ps2.out)$(grep -c running c-ps2.out)" "rc 004"
   t compose-wrong "$(tail -1 c-wrong.out)$(o c-page4)" "$(printf 'rc 1new\nrc 0')"
   t compose-no-secret-in-args "$(o c-leak)" ""

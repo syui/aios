@@ -435,9 +435,11 @@ fn port(v: &Value) -> R<Vec<String>> {
     }
     let s = text(v)?;
     let (t, proto) = s.split_once('/').unwrap_or((&s, "tcp"));
-    if proto != "tcp" {
-        return Err(format!("{s}: only tcp"));
-    }
+    let tail = match proto {
+        "tcp" => "",
+        "udp" => "/udp",
+        _ => return Err(format!("{s}: only tcp and udp")),
+    };
     let (left, inner) = t.rsplit_once(':').ok_or(format!("{s}: write HOST:{t}"))?;
     let (ip, host) = left.rsplit_once(':').map_or((None, left), |(i, h)| (Some(i), h));
     let bad = || format!("{s}: bad port");
@@ -453,7 +455,7 @@ fn port(v: &Value) -> R<Vec<String>> {
     if hb - ha != cb - ca {
         return Err(bad());
     }
-    Ok((0..=hb - ha).map(|i| format!("{}{}:{}", ip.map_or(String::new(), |i| format!("{i}:")), ha + i, ca + i)).collect())
+    Ok((0..=hb - ha).map(|i| format!("{}{}:{}{tail}", ip.map_or(String::new(), |i| format!("{i}:")), ha + i, ca + i)).collect())
 }
 
 struct At<'a> {
@@ -918,7 +920,8 @@ mod tests {
         assert_eq!(words(r#"node --x "a b" 'c d'e \" """#).unwrap(), ["node", "--x", "a b", "c de", "\"", ""]);
         assert_eq!(port(&json!("127.0.0.1:80-81:8080-8081")).unwrap(), ["127.0.0.1:80:8080", "127.0.0.1:81:8081"]);
         assert_eq!(port(&json!({"target": "80", "published": "8080"})).unwrap(), ["8080:80"]);
-        assert!(port(&json!("53:53/udp")).is_err());
+        assert_eq!(port(&json!({"target": "53", "published": "53", "protocol": "udp"})).unwrap(), ["53:53/udp"]);
+        assert!(port(&json!("53:53/sctp")).is_err());
         assert!(port(&json!("80")).is_err());
         assert_eq!(duration("1m30s").unwrap(), Duration::from_secs(90));
         assert!(duration("5").is_err());
