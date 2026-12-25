@@ -6,7 +6,7 @@
 #   - 窓の一覧。開く、動かす、大きさ、ワークスペースへ送る、全画面 (どれも窓を名前で言って)
 #   - ポインタはすべるように動き、光の輪が出て、しばらくすると消える。押す、2 度押す、引く、ホイール
 #   - キーと字は作業中の窓に。日本語は、入力欄のある窓には確定した字で。なければ、そう言う
-#   - 場所や窓を、光るわくでかこむ
+#   - 場所や窓、端末の中の字を、光るわくでかこむ
 #   - ことばが画面の下に出て、消える。声 (aivoice) といっしょなら、言った字から色がつく
 #   - 撮った絵は、QEMU が見ている画面と同じ。窓だけ、一部だけも。場所は絵の画素で言える。aish --mcp は絵として渡す
 #   - 人がマウスを使うと止まる。押したままのボタンは、頼みがとだえたら離す
@@ -198,6 +198,25 @@ def steps(q):
     now = (yellow(240, 156, 640, 160), yellow(236, 180, 240, 380))
     desk(mark=[])
     check('  around a window', now[0] > 1300 and now[1] > 700, (now, r))
+
+    # 端末の中の場所を、字で。見つけてほしいところだけ、地の色をちがえておく
+    show = "printf 'one two\\n  3 日本 \\033[48;2;255;0;255m語の  字\\033[0m two\\n'; exec sleep 600\n"
+    sh('%s > /tmp/find.sh' % b64(show))
+    desk(**{'do': ['exec /tmp/aiterm --name find -e sh /tmp/find.sh', 'fullscreen enable'], 'wait': 8})
+    r = desk(find='語の 字')
+    p = box((255, 0, 255))
+    x, y, w, h = p or (0, 0, 9, 9)
+    now = (yellow(x, y - 4, x + w, y), yellow(x - 10, y, x - 6, y + h), yellow(x, y, x + w, y + h))
+    check('a frame around letters in a terminal', p and now[0] > 2 * w and now[1] > h and now[2] == 0, (r, p, now))
+    r = desk(find='語の 字', click=[])
+    check('  click there', near(r.get('pointer'), (x + w // 2, y + h // 2)), (r, p))
+    r = [desk(find=t).get('error', '') for t in ('two', 'three')]
+    check('  not there, or in two places: says so', '2 places' in r[0] and 'not on the screen' in r[1], r)
+    r = desk(find='one two\n日本')
+    check('  over two lines', 'error' not in r and all('pid' not in w for w in r['windows']), r)
+    desk(mark=[])
+    desk(**{'win': 'aiterm', 'do': ['kill']})
+    desk(**{'win': 'a', 'do': ['focus']})
 
     # 絵
     sh('rm -f /tmp/run/aish-desk.png')

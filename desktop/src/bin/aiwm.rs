@@ -667,6 +667,8 @@ struct Constraint {
 
 struct Client {
     conn: Conn,
+    /// つないだプロセス (わからなければ 0)
+    pid: i32,
     objs: HashMap<u32, Obj>,
     /// bind した版 (wl_seat、wl_output と、seat から作った pointer / keyboard)。古い版のクライアントには
     /// あとの版で増えたイベントを送らない (受け手がなくて落ちる)
@@ -704,6 +706,14 @@ struct Told {
     title: String,
     app_id: String,
     active: bool,
+}
+
+/// つないできたプロセスの番号
+fn peer_pid(fd: RawFd) -> i32 {
+    let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut c as *mut _ as *mut _, &mut len) };
+    c.pid
 }
 
 impl Client {
@@ -1809,7 +1819,7 @@ impl Wm {
             objs.insert(1, Obj::Display);
             let id = self.next_client;
             self.next_client += 1;
-            self.clients.insert(id, Client { conn: Conn::new(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), constraints: BTreeMap::new(), devices: vec![], watching: None, windows: vec![], vk_down: vec![], server_ids: 0, dead: false });
+            self.clients.insert(id, Client { conn: Conn::new(fd), pid: peer_pid(fd), objs, vers: HashMap::new(), surfaces: HashMap::new(), keyboards: vec![], pointers: vec![], text_inputs: BTreeMap::new(), constraints: BTreeMap::new(), devices: vec![], watching: None, windows: vec![], vk_down: vec![], server_ids: 0, dead: false });
         }
     }
 
@@ -4524,7 +4534,7 @@ impl Wm {
         let all = wins.chain(self.walls.iter().map(|w| (*w, None, false))).chain(self.panel.map(|p| (p.win, None, false)));
         let windows = all.filter_map(|(w, n, full)| {
             let s = self.clients.get(&w.client)?.surfaces.get(&w.surface)?;
-            let mut v = json!({ "id": format!("{}.{}", w.client, w.surface), "app": s.app_id, "title": s.title });
+            let mut v = json!({ "id": format!("{}.{}", w.client, w.surface), "app": s.app_id, "title": s.title, "pid": self.clients[&w.client].pid });
             if let Some(n) = n {
                 v["workspace"] = n.into();
             }
