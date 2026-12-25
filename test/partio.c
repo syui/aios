@@ -127,11 +127,16 @@ static void huge(const char *dir) {
   struct sigaction s = {.sa_handler = ring, .sa_flags = SA_RESTART};
   sigaction(SIGALRM, &s, 0);
   for (int how = 0; how < 2; how++) {
-    rang = 0;
-    ualarm(3000, 0);
-    long r = how ? pread(z, g, all, 0) : read(z, g, all);
-    t(how ? "pread /dev/zero and a signal: a part" : "read /dev/zero and a signal: a part", 1, rang && r > 0 && r < (long)all && r % P == 0);
-    while (!rang) usleep(100);
+    // いそがしいと、読みはじめる前や読みおわったあとに来るので、何度か
+    int part = 0;
+    for (int i = 0; i < 20 && !part; i++) {
+      rang = 0;
+      ualarm(3000, 0);
+      long r = how ? pread(z, g, all, 0) : read(z, g, all);
+      part = rang && r > 0 && r < (long)all && r % P == 0;
+      while (!rang) usleep(100);
+    }
+    t(how ? "pread /dev/zero and a signal: a part" : "read /dev/zero and a signal: a part", 1, part);
   }
   munmap(g, all);
   munmap(m, 3 * P);

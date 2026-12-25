@@ -229,8 +229,8 @@ run)
       echo "ok $t"
     else
       echo "FAIL $t (status $?):"
-      # 終わりの 15 行と、それより前の FAIL の行
-      head -n -15 "$t.out" | grep FAIL | head -20 | sed 's/^/  /'
+      # 終わりの 15 行と、それより前の FAIL の行と、思ったものとちがう行 (<- want)
+      head -n -15 "$t.out" | grep -e FAIL -e '<- want' | head -20 | sed 's/^/  /'
       tail -15 "$t.out" | sed 's/^/  /'
       [ -s "$t.hang" ] && head -40 "$t.hang" | sed 's/^/  hang: /'
       fail=$((fail + 1))
