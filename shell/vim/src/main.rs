@@ -82,7 +82,7 @@ fn main() {
         ],
     };
     let (me, mut demo) = (Arc::new(Mutex::new(Me::default())), None);
-    aish_plugin::run(spec, move |ev, v| match (ev, demo.as_ref().filter(|d: &&demo::Demo| d.busy())) {
+    aish_plugin::run(spec, move |ev, v| match (ev, demo.as_ref().filter(|d: &&demo::Demo| d.holds())) {
         // 見せているとちゅうの vim は、さわらせない
         ("tool", Some(d)) if s(v, "name") == "vim" => error(d.what()),
         ("tool", _) if s(v, "name") == "vim" => vim(v, &mut me.lock().unwrap()).unwrap_or_else(error),

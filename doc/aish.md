@@ -233,6 +233,18 @@ claude mcp add aish -- aish --mcp     # Claude Code から
 - aivoice がないか、声がしくじれば、字幕だけで読む時間をおいて進む。aiwm がなければ (ssh の先の vim など)、わくと字幕なしで。どちらも `note` に
 - テスト: `test/aish-vim.py` (本物の vim と、にせの画面と声)。下の台本も、はじめから終わりまで動かす
 
+#### 書かれた質問にこたえる (asked)
+
+`{"asked": "なんで落ちるの?", "by": "syui.ai", "say": "止まってるからだよ", "find": "let speed = 0.0;"}`: 話の相手や、見ている人の書いたことを
+カード (ainotify。`by` が atproto の handle ならアバターも) に出して、声と字幕でこたえ、こたえたらカードを消す。
+
+- 実演の途中なら、カードはすぐに。こたえるのは、いまのステップが終わったところで、そのあと、つづきへ (指すために動かしたカーソルも戻す)。
+  `find` は、こたえるあいだ光らせるところ (なくてもよい)。呼んだほうは待たずに `{running, step, of, asks}` (これからこたえる数) を受けとる
+- `steps` か `script` といっしょなら、こたえてから見せる: 質問から、実演をはじめるとき
+- どちらもなければ、いまこたえる。vim は使わない
+- `asked` は、その人の字のまま。だれかの名前で、書いていないことを出さない。配信中にも出るカード (`--live`) なので、見せてよいものだけを
+- 答えの `answered` は、こたえた数。`stop` でやめたら、まだだったものを `note` に。ainotify がなければ、そう `note` に書いて、声だけで
+
 #### 台本 (script)
 
 `{"script": "planet"}` なら、`/usr/share/aish/demo/planet.json` (もとは `shell/vim/demo/`) を、そのまま見せる。端末からなら `plugin aish-vim` のあと `tool demo script=planet`

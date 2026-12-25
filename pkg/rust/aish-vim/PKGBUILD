@@ -9,6 +9,7 @@ url='https://github.com/syui/aios'
 depends=('base>=0.0.1.r1461' 'vim')
 optdepends=('aiwm: demo の光るわくと字幕'
             'aivoice: demo の声'
+            'ainotify: demo の質問のカード'
             'aivideo: demo の章を、録画に'
             'cargo: 台本 planet'
             'base-devel: 台本 planet')
