@@ -3,6 +3,7 @@
 // aiwm の口 ($XDG_RUNTIME_DIR/aiwm。desktop/src/lib/hand.rs) に頼み、絵は `aiwm shot` で撮る。見ている人 (配信でも) が目で
 // 追えるように、ポインタは人の手のようにすべらせ、字は 1 字ずつ打つ。人がマウスかキーボードを使っているあいだは待ち、
 // とちゅうで使ったら、すぐ手を止める (人が先)
+// 端末の中の場所は、字で言える (find)。aiterm の口 (desktop/src/lib/ask.rs) が、その字の升目を答える
 // 場所はみな「さいごに見せた絵」の画素で受けとり、窓の場所もそれで答える (画面がいくつあっても、縮めて見せても、AI の見た
 // とおりの数でよいように)。はじめは、作業中のモニターをまるごと撮ったとしたら、の絵
 use aish_plugin::Ty::*;
@@ -32,11 +33,15 @@ const POLITE: Duration = Duration::from_secs(6);
 const SETTLE: f64 = 0.35;
 const OPENS: f64 = 6.0;
 const WAIT_MAX: f64 = 30.0;
+/// find の字が出るのを待つ時間と、かこむときの左右のすきま (丸い角が、はじの字にかからないように。升目の幅よりせまく)
+const APPEARS: Duration = Duration::from_millis(1500);
+const ROOM: i32 = 6;
 
 const DESK: &[Arg] = &[
     arg("say", Str, "画面の下に、アイのことばとして出す (見ている人に、いま何をするのか。短く。空の字で消す)"),
     arg("voice", Bool, "say を声にも出す (aivoice)。字は、言ったところから色がつく。声は、つづく操作とならんで鳴る"),
     arg("mark", Ints, "画面のここだと見せる: 絵の [x, y, 幅, 高さ] を、光るわくでかこむ (話しているあいだ、なければ 4 秒)。[] なら win の窓を (win がなければ消す)"),
+    arg("find", Str, "端末 (aiterm) に見えている字で、場所を言う: そこを光るわくでかこむ (vim の行やコマンドの出力を指して話すとき)。click: [] といっしょなら、そこを押す。何行でもよい (字下げや行番号のちがいは気にしない)。1 か所に決まるように。win で窓を選べる"),
     arg("do", Strs, "窓の操作 (sway の書き方。上から順に): exec firefox、kill、focus left、workspace number 2、move container to workspace number 2、move left、move absolute position X Y (ここだけは画面の画素)、resize set 幅 高さ (同じ)、layout tabbed / splith / splitv、fullscreen toggle、floating toggle。どの窓かは win で (なければ作業中の窓)"),
     arg("win", Str, "どの窓か: 一覧の id か、app か題の一部。click text keys の前に作業中にし、shot ならその窓だけを撮る (見えていなければ、見えるようにしてから)"),
     arg("move", Ints, "ポインタをそこへ [x, y]"),
@@ -237,6 +242,7 @@ impl Desk {
             Value::Array(v) if v.is_empty() => Some(None),
             _ => wanted::<4>(a, "mark")?.map(Some),
         };
+        let find = Some(s(a, "find")).filter(|t| !t.trim().is_empty());
         let button = if s(a, "button").is_empty() { "left" } else { s(a, "button") };
         let n = a["text"].as_str().map_or(1, |t| (t.chars().count() as u32 * TYPE.as_millis() as u32).div_ceil(TYPE_ALL.as_millis() as u32).max(1));
         let typed = typing(s(a, "text"), n as usize)?;
@@ -283,8 +289,13 @@ impl Desk {
             self.slide(view.point(x, y))?;
         }
         if let Some(at) = click {
-            if let Some([x, y]) = at {
-                self.slide(view.point(x, y))?;
+            match (at, find) {
+                (Some([x, y]), _) => self.slide(view.point(x, y))?,
+                (None, Some(t)) => {
+                    let [x, y, w, h] = written(t, win.as_deref())?;
+                    self.slide((x + w / 2, y + h / 2))?
+                }
+                (None, None) => {}
             }
             for i in 0..a["times"].as_i64().unwrap_or(1).clamp(1, 5) {
                 if i > 0 {
@@ -317,7 +328,10 @@ impl Desk {
             self.ask(&format!("key {}\n", k))?;
             std::thread::sleep(PRESS);
         }
-        if let Some(at) = mark {
+        if let Some(t) = find.filter(|_| click != Some(None) || mark.is_some()) {
+            let [x, y, w, h] = written(t, win.as_deref())?;
+            ask(&format!("mark {} {} {} {}\n", x - ROOM, y, w + 2 * ROOM, h))?;
+        } else if let Some(at) = mark {
             // 窓は、動かしたあとの場所で
             let now = ask("see\n")?;
             let of = |w: &String| now["windows"].as_array().into_iter().flatten().find(|v| s(v, "id") == w).and_then(|v| ints::<4>(&v["rect"]));
@@ -397,6 +411,9 @@ impl Desk {
             if let Some(r) = ints::<4>(&w["rect"]) {
                 w["rect"] = json!(view.rect(r));
             }
+            if let Some(o) = w.as_object_mut() {
+                o.remove("pid");
+            }
             w
         };
         if short {
@@ -419,6 +436,39 @@ impl Desk {
         }
         Ok(r)
     }
+}
+
+/// 字 text が、見えている端末 (win なら、その窓) のどこにあるか。画面の画素で。打ったばかりの字も待つ
+fn written(text: &str, win: Option<&str>) -> Res<[i32; 4]> {
+    let t0 = Instant::now();
+    loop {
+        let see = ask("see\n")?;
+        let mut hit = vec![];
+        let mut terms = 0;
+        for name in std::fs::read_dir(aiterm::dir()).into_iter().flatten().flatten().filter_map(|e| Some(e.file_name().to_str()?.strip_prefix("aiterm.")?.to_string())) {
+            let Ok(said) = aiterm::ask(&name, "find", text.as_bytes()) else { continue };
+            let mut said = said.lines();
+            let Some(pid) = said.next().and_then(|p| p.parse::<i64>().ok()) else { continue };
+            let of = |w: &&Value| w["pid"].as_i64() == Some(pid) && win.is_none_or(|id| s(w, "id") == id);
+            let Some(r) = see["windows"].as_array().into_iter().flatten().find(of).and_then(|w| ints::<4>(&w["rect"])) else { continue };
+            terms += 1;
+            hit.extend(said.filter_map(|l| in_window(r, l)));
+        }
+        match hit[..] {
+            [at] => return Ok(at),
+            [] if t0.elapsed() < APPEARS => std::thread::sleep(Duration::from_millis(100)),
+            [] if terms == 0 => return Err("find: no aiterm on the screen that can be asked (another app, a window on another workspace, or an aiterm opened before it was updated: open a new one)".into()),
+            [] => return Err(format!("find: {:?} is not on the screen (not shown now, or spelled another way)", text)),
+            _ => return Err(format!("find: {:?} is in {} places: say more of the line, the next line too, or win", text, hit.len())),
+        }
+    }
+}
+
+/// 窓 r の中の "x y 幅 高さ" を、画面の画素に
+fn in_window(r: [i32; 4], line: &str) -> Option<[i32; 4]> {
+    let n: Vec<i32> = line.split(' ').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    let [x, y, w, h] = n.try_into().ok()?;
+    Some([r[0] + x, r[1] + y, w, h])
 }
 
 /// 名前のモニター (空なら作業中のもの) の、名前と場所
@@ -540,6 +590,12 @@ mod tests {
         // いくつもあれば、作業中のもの。それもなければ、聞きなおす
         assert_eq!(id("aiterm"), Ok("2.5".into()));
         assert!(id("aios").unwrap_err().contains("more than one") && id("gimp").unwrap_err().contains("no window") && id("aivol").is_err());
+    }
+
+    #[test]
+    fn places_in_a_window() {
+        assert_eq!(in_window([9, 67, 500, 300], "84 4 160 19"), Some([93, 71, 160, 19]));
+        assert!(["", "1 2 3", "1 2 3 x", "1 2 3 4 5"].iter().all(|l| in_window([0; 4], l).is_none()));
     }
 
     #[test]

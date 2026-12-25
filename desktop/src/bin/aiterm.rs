@@ -586,6 +586,11 @@ impl App {
 
     /// 入口からの頼み (ask.rs)。答えの 1 行目は、桁 行 カーソルの桁 行 と、いまの様子。2 行目は窓の題、3 行目から画面
     fn asked(&mut self, ask: ask::Ask) -> String {
+        if let Some(want) = ask.find {
+            let (cw, ch) = (self.cell_w, self.cell_h);
+            let at = self.term.find(&want).into_iter().map(|(x, y, w, h)| format!("\n{} {} {} {}", PAD + x * cw, PAD + y * ch, w * cw, h * ch));
+            return std::iter::once(std::process::id().to_string()).chain(at).collect();
+        }
         if !ask.send.is_empty() {
             // シェルが終わって待っているなら、キーと同じく、窓を閉じる
             self.closed |= self.held;
