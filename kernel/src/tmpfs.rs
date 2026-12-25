@@ -1041,6 +1041,10 @@ impl Inode for TmpInode {
             a.nlink = a.nlink.saturating_sub(if is_dir { 2 } else { 1 });
             a.ctime = now();
         }
+        // ほかの名前 (親の名前を変える前のパスなど) の覚えが、消えたものとそのページを持ったままにしないように
+        if child.attr.borrow().nlink == 0 {
+            crate::vfs::forget_ino(child.id());
+        }
         if is_dir {
             self.attr.borrow_mut().nlink -= 1;
         }
