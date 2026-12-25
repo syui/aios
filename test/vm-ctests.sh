@@ -111,8 +111,8 @@ run)
     leaserace) cmd="./$t $HOME 1" ;;
     # cwdrace (fd の表をスレッドで分けたときの大きなロックなしの open と stat、chdir と dup2 といっしょに) も ext4 で 3 秒
     cwdrace) cmd="./$t $HOME 3" ;;
-    # gaterace (表の門と ext4 のロックを待ちあって止まらないか) も ext4 で 5 秒
-    gaterace) cmd="./$t $HOME 5" ;;
+    # gaterace (その open と fstat と close、ほかのプロセスの chdir が、ロックの輪で止まらないか) も ext4 で 3 秒
+    gaterace) cmd="./$t $HOME 3" ;;
     # fhandle (name_to_handle_at と open_by_handle_at) も ext4 (ホーム) と tmpfs (/tmp) で
     fhandle) cmd="./$t $HOME /tmp" ;;
     # remapfp (remap_file_pages) も ext4 (ホーム) と tmpfs (/tmp) で

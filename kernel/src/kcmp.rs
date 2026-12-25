@@ -52,7 +52,7 @@ fn task(pid: i32) -> Result<&'static mut Proc, i64> {
 
 /// 見てよいか (Linux の ptrace_may_access の PTRACE_MODE_READ_REALCREDS)
 fn may_read(t: &Proc) -> bool {
-    crate::ptrace::may_access(t, false, false)
+    crate::cred::ptrace_may_access(t, false, false)
 }
 
 /// t の fd の開いたもの

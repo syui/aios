@@ -1021,7 +1021,7 @@ fn copy_attr(uattr: usize) -> Result<([u8; ATTR_SIZE], usize), i64> {
 
 /// ほかのスレッドを数えてよいか (Linux の perf_check_permission: CAP_PERFMON か、ptrace の PTRACE_MODE_READ_REALCREDS)
 fn may_observe(t: &Proc) -> bool {
-    perfmon_capable() || crate::ptrace::may_access(t, false, false)
+    perfmon_capable() || crate::cred::ptrace_may_access(t, false, false)
 }
 
 fn open(uattr: usize, pid: i32, cpu: i32, group_fd: i32, flags: u64) -> R {

@@ -1073,7 +1073,7 @@ pub fn setns(fd: i64, flags: u64) -> Result<i64, i64> {
             }
             let t = crate::proc::find_any(*pid).ok_or(-ESRCH)?;
             // PTRACE_MODE_READ_REALCREDS
-            if !crate::ptrace::may_access(t, false, false) {
+            if !crate::cred::ptrace_may_access(t, false, false) {
                 return Err(-EPERM);
             }
             if t.state == crate::proc::State::Zombie {

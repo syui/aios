@@ -167,7 +167,7 @@ pub fn ioctl(pid: u32, thread: bool, req: u64, arg: usize) -> Result<i64, i64> {
     if hidden(pid) {
         return Err(-EREMOTE);
     }
-    if !crate::ptrace::may_access(t, false, true) {
+    if !crate::cred::ptrace_may_access(t, false, true) {
         return Err(-EACCES);
     }
     let dead = t.state == crate::proc::State::Zombie;
@@ -306,7 +306,7 @@ pub fn mm_task(pidfd: i64) -> Result<&'static mut crate::proc::Proc, i64> {
     if t.state == crate::proc::State::Zombie || t.mm.is_none() {
         return Err(-ESRCH);
     }
-    if !crate::ptrace::may_access(t, false, true) {
+    if !crate::cred::ptrace_may_access(t, false, true) {
         return Err(-EACCES);
     }
     Ok(t)
@@ -364,7 +364,7 @@ pub fn getfd(pidfd: i64, fd: i64, flags: u64) -> Result<i64, i64> {
         return Err(-EREMOTE);
     }
     let t = task(pid).ok_or(-ESRCH)?;
-    if !crate::ptrace::may_access(t, true, false) {
+    if !crate::cred::ptrace_may_access(t, true, false) {
         return Err(-EPERM);
     }
     // 終わりかけ (ゾンビ) は fd の表がもうない

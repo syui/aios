@@ -1280,11 +1280,11 @@ fn ns_id(c: &crate::cred::Cred, kind: &str) -> u64 {
     }
 }
 
-/// PTRACE_MODE_FSCREDS (proc_fd_access_allowed、mm_access、ns の口、fdinfo、lock_trace) で見てよいか (ptrace::may_access。
+/// PTRACE_MODE_FSCREDS (proc_fd_access_allowed、mm_access、ns の口、fdinfo、lock_trace) で見てよいか (cred::ptrace_may_access。
 /// read なら READ、でなければ ATTACH)。だめなら Err (呼ぶ側が EACCES か EPERM に)
 fn ptrace_may(pid: u32, read: bool) -> Result<(), ()> {
     let p = leader(pid).map_err(|_| ())?;
-    if crate::ptrace::may_access(p, !read, true) { Ok(()) } else { Err(()) }
+    if crate::cred::ptrace_may_access(p, !read, true) { Ok(()) } else { Err(()) }
 }
 
 /// ptrace_may の答えを errno に: read は EACCES、ATTACH (lock_trace) は EPERM

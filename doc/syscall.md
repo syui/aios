@@ -140,7 +140,7 @@ begin_new_exec、task_dump_owner、__ptrace_may_access)。dumpable は持ちも�
 - ほかのプロセスの environ、maps、cwd、root、exe、fd、fdinfo、ns の口、pidfd_getfd と pidfd の ioctl、ptrace、kcmp、perf、
   get_robust_list、setns は、自分の id が相手の 3 つの uid と gid とみな同じ (でなければ相手のユーザー namespace での
   CAP_SYS_PTRACE)、相手が dumpable (でなければ、相手が exec したときのユーザー namespace での CAP_SYS_PTRACE)、同じユーザー
-  namespace なら相手の permitted が自分のものにふくまれる (でなければ CAP_SYS_PTRACE) ときだけ (ptrace.rs の may_access)。
+  namespace なら相手の permitted が自分のものにふくまれる (でなければ CAP_SYS_PTRACE) ときだけ (cred.rs の ptrace_may_access)。
   それから Landlock と AppArmor の ptrace。maps、environ、fdinfo/N は開くときに見る
 - /proc/PID の exe、cwd、root は、開くと名前をたどらずそのものに行く (Linux の magic link)。消えたものは読むと " (deleted)" が
   つく。自分を起動しなおすプログラムは、更新のあとでも新しいものを起こすように、それをとる (user/src/lib/place.rs の me)

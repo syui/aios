@@ -880,7 +880,7 @@ fn handle_futex_death(uaddr: usize, pi: bool, pending_op: bool) -> Result<(), ()
 }
 
 /// get_robust_list(pid, head_ptr, len_ptr): pid (0 は自分) のスレッドの robust list の頭と大きさ (24)。
-/// ほかのプロセスのものは ptrace で読めるときだけ (Linux の PTRACE_MODE_READ_REALCREDS: ptrace::may_access)。だめなら
+/// ほかのプロセスのものは ptrace で読めるときだけ (Linux の PTRACE_MODE_READ_REALCREDS: cred::ptrace_may_access)。だめなら
 /// EPERM、いなければ ESRCH
 pub fn get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> Result<i64, i64> {
     const ESRCH: i64 = 3;
@@ -891,7 +891,7 @@ pub fn get_robust_list(pid: i32, head_ptr: usize, len_ptr: usize) -> Result<i64,
     } else {
         let tid = crate::ns::arg_pid(pid as i64).map_err(|_| -ESRCH)? as u32;
         let t = proc::find_thread(tid).ok_or(-ESRCH)?;
-        if !crate::ptrace::may_access(t, false, false) {
+        if !crate::cred::ptrace_may_access(t, false, false) {
             return Err(-EPERM);
         }
         t.robust_list

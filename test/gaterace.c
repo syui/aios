@@ -1,14 +1,18 @@
-// fd の表を分けているスレッドが、同じときに、大きなロックなしで開く・閉じる・fstat するのと、べつのプロセスがふつうの道で
-// ext4 のロックをひとりで持つのがぶつかっても、カーネルが止まらないか。前は、開く人 (ext4 のロックをいっしょに持って、表の
-// 門を待つ)、閉じる人 (門の中の人が出るのを待つ)、fstat の人 (門の中で ext4 のロックを待つ)、ひとりで持とうとする人
-// (いっしょに持つ人が出るのを待つ) が輪になって、4 つの CPU がみな回りつづけた。Linux でも動く
-//   gcc -O2 -static -pthread -o gaterace test/gaterace.c      ./gaterace DIR [秒 (既定 5)]
-// 開いた fd がたしかにそのファイルのものかも見る。失敗した数を返す (止まったら、まわりが時間切れにする)
+// fd の表をスレッドで分けているときの、大きなロックなしの open、fstat、close と、ほかのプロセスのパスをたどる道 (ext4 の
+// ロックをひとりで持つ) が、同時に動いても止まらないか: aios の中で動かす
+// (aarch64-linux-gnu-gcc -O2 -static -pthread -o gaterace test/gaterace.c)。
+// 前は、open が ext4 のロックを持って fd の表の門を待ち、fstat が門の中で ext4 のロックを待った。そこへ close (門を閉めて、
+// 中の人が出るのを待つ) と、ext4 のロックをひとりで持とうとする人が来ると、4 つの CPU が輪になって、aios がまるごと
+// 止まった (kernel/src/proc.rs の Gate。2026-12-25 に CI の cwdrace で)。
+//   2 つのスレッドがちがうファイルを次々に開いて閉じ (棚からでなく、新しく開く道を通るように、棚の 8 つより多く)、
+//   もう 1 つが開いたままの fd を fstat し、ほかのプロセスが chdir で行き来する
+// 止まれば、このテストは終わらない (外が時間切れにする)。1 行に ok NAME か FAIL NAME、おしまいに gaterace: N failed
+//   gaterace [DIR] [SECONDS]   DIR (既定 /tmp。ext4 のところで) の下に .gaterace.PID を作って
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
-#include <stdatomic.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,103 +21,81 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { FILES = 24 };
-static char dir[256];
-static ino_t inos[FILES];
-static atomic_int stop, bad;
-static atomic_long done[2];
+#define NF 64
 
-static void fail(const char *what, int e) {
-  if (atomic_fetch_add(&bad, 1) < 5) printf("FAIL %s: %s\n", what, e ? strerror(e) : "wrong file");
-}
+static volatile int stop;
+static long opens, stats, bad;
+static ino_t ino[NF];
 
-static void name(char *p, const char *kind, long i) { snprintf(p, 300, "%s/%s%ld", dir, kind, i); }
-
-// 開いて、読んで、fstat して、閉じる。名前の stat も
 static void *opener(void *a) {
-  unsigned r = (unsigned)(long)a * 2654435761u + 1;
-  long n = 0;
-  for (; !atomic_load(&stop); n++) {
-    char p[16], b[32];
-    int i = rand_r(&r) % FILES;
-    snprintf(p, sizeof p, "f%d", i);
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
+  char name[16];
+  for (int i = (int)(long)a; !stop; i = (i + 7) % NF) {
+    snprintf(name, sizeof name, "f%d", i);
+    int fd = open(name, O_RDONLY | O_CLOEXEC);
     struct stat st;
-    if (fd < 0) {
-      fail("open", errno);
-      continue;
-    }
-    if (read(fd, b, sizeof b) != 20) fail("read", 0);
-    if (fstat(fd, &st) || st.st_ino != inos[i]) fail("fstat", 0);
-    if (close(fd)) fail("close", errno);
-    if (stat(p, &st) || st.st_ino != inos[i]) fail("stat", 0);
+    if (fd < 0 || fstat(fd, &st) || st.st_ino != ino[i] || close(fd))
+      __atomic_fetch_add(&bad, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&opens, 1, __ATOMIC_RELAXED);
   }
-  atomic_fetch_add(&done[0], n);
   return NULL;
 }
 
-// 表をふつうの道で変える (chdir、dup2、close)
-static void *mover(void *a) {
-  long n = 0;
-  for (; !atomic_load(&stop); n++) {
-    int hi = 200 + n % 8;
-    if (chdir(".") || dup2(0, hi) != hi || close(hi)) fail("chdir, dup2, close", errno);
+static void *stater(void *a) {
+  int fd = *(int *)a;
+  struct stat st;
+  while (!stop) {
+    if (fstat(fd, &st) || st.st_ino != ino[0])
+      __atomic_fetch_add(&bad, 1, __ATOMIC_RELAXED);
+    stats++;
   }
-  atomic_fetch_add(&done[1], n);
-  return a;
-}
-
-// べつのプロセス: ふつうの道の open と fchmod (ext4 のロックをひとりで)
-static void changer(double sec) {
-  char q[64];
-  int fd = open("c", O_CREAT | O_RDWR, 0644);
-  struct timespec t0, t;
-  snprintf(q, sizeof q, "/proc/self/fd/%d", fd);
-  clock_gettime(CLOCK_MONOTONIC, &t0);
-  do {
-    for (int i = 0; i < 20; i++) {
-      int f = open(q, O_RDONLY);
-      if (f < 0 || close(f) || fchmod(fd, 0600 + (i & 7))) _exit(1);
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t);
-  } while (t.tv_sec - t0.tv_sec + (t.tv_nsec - t0.tv_nsec) / 1e9 < sec);
-  _exit(unlink("c") != 0);
+  return NULL;
 }
 
 int main(int argc, char **argv) {
-  setvbuf(stdout, NULL, _IONBF, 0);
-  snprintf(dir, sizeof dir, "%s/gaterace.%d", argc > 1 ? argv[1] : ".", getpid());
-  double sec = argc > 2 ? atof(argv[2]) : 5;
-  if (mkdir(dir, 0755)) {
-    printf("FAIL mkdir %s: %s\n", dir, strerror(errno));
+  int secs = argc > 2 ? atoi(argv[2]) : 5;
+  char base[512], name[16];
+  snprintf(base, sizeof base, "%s/.gaterace.%d", argc > 1 ? argv[1] : "/tmp", getpid());
+  if (mkdir(base, 0755) || chdir(base)) {
+    perror(base);
     return 1;
   }
-  for (int i = 0; i < FILES; i++) {
-    char p[300];
+  for (int i = 0; i < NF; i++) {
     struct stat st;
-    name(p, "f", i);
-    int fd = open(p, O_CREAT | O_RDWR, 0644);
-    if (fd < 0 || write(fd, p, 20) != 20 || fstat(fd, &st)) return printf("FAIL make %s\n", p), 1;
-    inos[i] = st.st_ino;
+    snprintf(name, sizeof name, "f%d", i);
+    int fd = open(name, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0 || fstat(fd, &st)) {
+      perror(name);
+      return 1;
+    }
+    ino[i] = st.st_ino;
     close(fd);
   }
-  if (chdir(dir)) return printf("FAIL chdir %s\n", dir), 1;
-  pid_t c = fork();
-  if (c == 0) changer(sec);
-  pthread_t t[5];
-  for (long i = 0; i < 5; i++) pthread_create(&t[i], NULL, i < 4 ? opener : mover, (void *)i);
-  int st = -1;
-  waitpid(c, &st, 0);
-  if (st) fail("the other process", 0);
-  atomic_store(&stop, 1);
-  for (int i = 0; i < 5; i++) pthread_join(t[i], NULL);
-  for (int i = 0; i < FILES; i++) {
-    char p[300];
-    name(p, "f", i);
-    unlink(p);
+  pid_t walker = fork();
+  if (walker == 0) {
+    for (;;)
+      if (chdir(base) || chdir("/"))
+        _exit(1);
   }
-  if (rmdir(dir)) fail("rmdir", errno);
-  printf("gaterace: %ld opens, %ld moves\n", atomic_load(&done[0]), atomic_load(&done[1]));
-  printf("gaterace: %d failed\n", atomic_load(&bad));
-  return atomic_load(&bad) != 0;
+  int fd0 = open("f0", O_RDONLY);
+  pthread_t t[3];
+  pthread_create(&t[0], NULL, opener, (void *)0L);
+  pthread_create(&t[1], NULL, opener, (void *)3L);
+  pthread_create(&t[2], NULL, stater, &fd0);
+  struct timespec ts = {secs, 0};
+  nanosleep(&ts, NULL);
+  stop = 1;
+  for (int i = 0; i < 3; i++)
+    pthread_join(t[i], NULL);
+  kill(walker, SIGKILL);
+  int st, walked = waitpid(walker, &st, 0) == walker && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL;
+  int ok = bad == 0 && opens > 0 && stats > 0 && walked;
+  printf("%s open, close, fstat and chdir together (%ld opens, %ld fstats, %ld bad)\n", ok ? "ok" : "FAIL", opens, stats, bad);
+  for (int i = 0; i < NF; i++) {
+    snprintf(name, sizeof name, "f%d", i);
+    unlink(name);
+  }
+  if (chdir("/") == 0)
+    rmdir(base);
+  printf("gaterace: %d failed\n", !ok);
+  return !ok;
 }

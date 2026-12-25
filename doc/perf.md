@@ -341,11 +341,8 @@ aios の開いたファイル (OpenFile) は inode を Rc で持つので、作�
   消し、ふつうの道の unlink と rename は ext4 のロックをひとりで持つ
 - スレッドで分けた fd の表: Linux の alloc_fd と fd_install のように、門の中でいちばん小さい空いた fd をとっておき
   (file::reserve。表ごとに 32 まで)、開いてから門の中でそこへ置く (file::place)。とっておいた fd はふつうの道の add
-  がとばし、dup2 / dup3 は EBUSY
-- ロックの順は、表の門、ext4 のロック、棚のロック。門の中で ext4 のロックを待つ人 (fstat など) がいるので、ext4 のロックを
-  持ったまま門を待ってはいけない: fast_open は、門に入れなければ ext4 のロックを放して、門に入ってから開きなおす。前は
-  持ったまま待っていて、fstat、close、ふつうの道の open と重なると 4 つの CPU が待ちあって、カーネルが止まった
-  (test/gaterace.c)
+  がとばし、dup2 / dup3 は EBUSY。門には ext4 のロックより先に入る: ext4 のロックを持って門を待つと、門の中で ext4 の
+  ロックを待つ人 (fstat、stat) と、ひとりで持とうとする人、close の 4 つで輪になって止まる (test/gaterace.c)
 - 棚のものを捨てるのは大きなロックの中だけ: リンクが 0 になるとき (inode の id のハッシュの 256 の箱で、棚にありそうな
   ときだけなめる)、umount、IN_OPEN / IN_CLOSE の見張りを置くとき、exec と exit。棚がいっぱいのときに閉じれば、いちばん
   前にしまったものを、下の「その場で」落とす
@@ -358,7 +355,7 @@ aios の開いたファイル (OpenFile) は inode を Rc で持つので、作�
   の (IN_CLOSE_WRITE が要る) はふつうの道
 
 test/openfast.c、test/openrace.c (4 つの CPU で開くのと消す・置きかえる)、test/opencache.c (棚)、test/cwdrace.c、
-test/closeshared.c、test/bigtree.c (木をたどるスレッド)。どれも Linux でも通る。
+test/gaterace.c、test/closeshared.c、test/bigtree.c (木をたどるスレッド)。どれも Linux でも通る。
 
 ### getdents64
 

@@ -72,41 +72,6 @@ pub fn sys(n: u64, a: &[u64; 6]) -> R {
     }
 }
 
-/// いまのプロセスが t を見てよいか (attach なら、つなぐ、fd やメモリを取る)。Linux の __ptrace_may_access と
-/// cap_ptrace_access_check を 1 つに: ptrace、process_madvise、pidfd、kcmp、perf、get_robust_list、setns、/proc/PID は、みなこれで
-/// 決める (前はそれぞれが書いていて、capability とユーザーの namespace を見ていなかった: 分けた中のものが、受けついだ pidfd で
-/// 外の同じ uid のものの fd を取れた)。だめなときの errno は呼ぶ側が (EPERM か EACCES)
-/// - 同じスレッドグループならいつもよい
-/// - fs (PTRACE_MODE_FSCREDS: /proc など) なら fsuid / fsgid、でなければ (REALCREDS) uid / gid が、相手の uid、euid、suid と
-///   gid、egid、sgid にみな同じか、相手のユーザーの namespace に CAP_SYS_PTRACE を持つ
-/// - 相手が dumpable (1) か、相手が exec したときのユーザーの namespace に CAP_SYS_PTRACE を持つ
-/// - 同じユーザーの namespace にいて、相手の permitted の capability をみな持っている (fs なら effective に、でなければ
-///   permitted に) か、相手のユーザーの namespace に CAP_SYS_PTRACE を持つ
-/// - LSM (landlock と AppArmor)
-pub fn may_access(t: &Proc, attach: bool, fs: bool) -> bool {
-    use crate::security::{PTRACE_MODE_ATTACH, PTRACE_MODE_READ};
-    let me = proc::current();
-    if t.tgid == me.tgid {
-        return true;
-    }
-    let (c, tc) = (&me.cred, &t.cred);
-    let theirs = tc.ns.user_id();
-    let cap = |owner: u64| crate::ns::ns_capable(c, owner, cred::CAP_SYS_PTRACE);
-    let (uid, gid) = if fs { (c.fsuid, c.fsgid) } else { (c.uid, c.gid) };
-    let ids = [tc.uid, tc.euid, tc.suid].iter().all(|&u| u == uid) && [tc.gid, tc.egid, tc.sgid].iter().all(|&g| g == gid);
-    if !ids && !cap(theirs) {
-        return false;
-    }
-    if crate::pidfd::dumpable(t) != 1 && !cap(t.mm.as_ref().map_or(theirs, |m| m.get().user_ns)) {
-        return false;
-    }
-    let caps = if fs { c.cap_eff } else { c.cap_prm };
-    if !(c.ns.user_id() == theirs && tc.cap_prm & !caps == 0) && !cap(theirs) {
-        return false;
-    }
-    crate::security::ptrace_access_check(tc, if attach { PTRACE_MODE_ATTACH } else { PTRACE_MODE_READ }).is_ok()
-}
-
 /// PTRACE_TRACEME: 親が自分をつなげてよいか (Linux の cap_ptrace_traceme と landlock の hook_ptrace_traceme): 同じユーザーの
 /// namespace にいて、自分の permitted の capability をみな持っているか、自分のユーザーの namespace に CAP_SYS_PTRACE を持つ
 fn may_trace_me(parent: &Proc) -> bool {
@@ -176,7 +141,7 @@ fn attach(t: &'static mut Proc, seize: bool, addr: usize, data: usize) -> R {
         check_options(data as u64)?;
     }
     // カーネルのスレッド、自分のスレッドグループ、もうつながっているものは EPERM
-    if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || !may_access(t, true, false) {
+    if t.kthread || t.tgid == me.tgid || t.ptracer != 0 || !cred::ptrace_may_access(t, true, false) {
         return Err(-EPERM);
     }
     t.ptracer = me.tgid;
