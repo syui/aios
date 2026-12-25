@@ -35,6 +35,12 @@ pub(super) struct Window {
     pub sacked_out: u32,
     /// In Linux's TCP_CA_Loss: sending again after the timer ran out
     pub loss: bool,
+    /// Linux's prior_cwnd, prr_delivered and prr_out: the window before the cut, and what arrived and went out since.
+    /// more: how many ACKs let one more out
+    pub prior: u32,
+    pub delivered: u32,
+    pub more: u32,
+    pub out: u32,
 }
 
 impl Window {
@@ -48,6 +54,10 @@ impl Window {
             usage_seq: None,
             sacked_out: 0,
             loss: false,
+            prior: 0,
+            delivered: 0,
+            more: 0,
+            out: 0,
         }
     }
 
@@ -60,6 +70,39 @@ impl Window {
     /// to twice what was ACKed)
     pub fn is_limited(&self) -> bool {
         self.is_cwnd_limited || (self.in_slow_start() && self.cwnd < 2 * self.max_packets_out)
+    }
+
+    /// Linux's tcp_init_cwnd_reduction: a loss was found, and `ssthresh` is what the algorithm says. `spare`: segments
+    /// that the window lets out and that did not go yet (Linux sends after each ACK, we after all that came)
+    pub fn cut(&mut self, ssthresh: u32, spare: u32) {
+        self.ssthresh = ssthresh;
+        self.prior = self.cwnd;
+        self.delivered = spare;
+        self.more = 0;
+        self.out = 0;
+        self.cnt = 0;
+        self.loss = false;
+    }
+
+    /// Linux's tcp_cwnd_reduction (PRR, RFC 6937): in the recovery the window goes down to ssthresh as `delivered`
+    /// segments arrive, not at once, and what is lost in one piece does not go out again in one burst. `clean`: something
+    /// new was acknowledged, and nothing more is lost.
+    pub fn reduce(&mut self, in_flight: u32, delivered: u32, clean: bool) {
+        if delivered == 0 || self.prior == 0 {
+            return;
+        }
+        self.delivered += delivered;
+        let go = if in_flight > self.ssthresh {
+            let due = (self.ssthresh as u64 * self.delivered as u64).div_ceil(self.prior as u64) as u32;
+            due.saturating_sub(self.out)
+        } else {
+            // (kept, not only for the ACK at hand: what several let out goes after the last of them)
+            self.more += clean as u32;
+            let go = (self.delivered + self.more).saturating_sub(self.out).max(delivered);
+            go.min(self.ssthresh - in_flight)
+        };
+        // The first one goes at once
+        self.cwnd = in_flight + go.max((self.out == 0) as u32);
     }
 
     /// Linux's tcp_slow_start: one segment more for each one ACKed, up to ssthresh. Returns the ACKed segments left.
@@ -238,6 +281,35 @@ mod test {
         assert_eq!((w.cwnd, w.cnt), (11, 0));
         w.cong_avoid_ai(11, 25);
         assert_eq!((w.cwnd, w.cnt), (13, 3));
+    }
+
+    #[test]
+    fn prr() {
+        let mut w = Window::new();
+        w.cwnd = 100;
+        w.cut(70, 0);
+        assert_eq!((w.cwnd, w.prior, w.ssthresh), (100, 100, 70));
+        // One goes at once, then 7 for 10 that arrive
+        w.reduce(96, 1, false);
+        assert_eq!(w.cwnd, 97);
+        w.out = 1;
+        for i in 0..10 {
+            w.reduce(96 - i, 1, false);
+            w.out += w.cwnd - (96 - i);
+        }
+        assert_eq!((w.delivered, w.out), (11, 8));
+        // Much is lost: as many as arrive (one more if the hole is being filled), up to ssthresh
+        w.out = w.delivered;
+        w.reduce(20, 2, false);
+        assert_eq!(w.cwnd, 22);
+        w.out += 2;
+        w.reduce(20, 2, true);
+        assert_eq!(w.cwnd, 23);
+        // Two ACKs before anything goes out
+        w.reduce(18, 2, true);
+        assert_eq!(w.cwnd, 18 + 6);
+        w.reduce(69, 9, true);
+        assert_eq!(w.cwnd, 70);
     }
 
     #[test]

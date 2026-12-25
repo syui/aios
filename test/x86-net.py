@@ -461,8 +461,8 @@ def main():
         # 32 KB の箱のままなら、1 往復 0.2 秒に 32 KB なので 77 秒かかる
         sum_out = next((l.split()[1] for l in text().split("\n") if l.startswith("out: ")), None)
         # はじめの時間切れは、握手の往復 + 200 ms。250 ms の相手や、1 秒止まる相手では、落ちたものがないのに鳴る。まちがいだったと
-        # わからなければ (F-RTO)、窓が 1 からのやりなおしで 12 秒かかる
-        for name, sport, how, most in (("", 6000, {}, 12), (" that loses some", 6010, {"lose": (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000)}, 20), (" that stands still for a second", 6020, {"stall": 1.0}, 8), (" and 50 more", 6030, {"rtt": 0.25}, 8)):
+        # わからなければ (F-RTO)、窓が 1 からのやりなおしで 12 秒かかる。続けて 100 こ落ちたとき、1 往復に 1 つずつなら 20 秒より長い
+        for name, sport, how, most in (("", 6000, {}, 12), (" that loses some", 6010, {"lose": (300, 302, 304, 306, 308, 310, 312, 900, 2000, 2001, 5000)}, 20), (" that loses 100 in a row", 6040, {"lose": range(300, 400)}, 12), (" that stands still for a second", 6020, {"stall": 1.0}, 8), (" and 50 more", 6030, {"rtt": 0.25}, 8)):
             drops = udp_drops()
             body, took, dup, steps = peer.far_get(sport, b"/out", **how)
             drops = udp_drops() - drops
