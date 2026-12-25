@@ -191,7 +191,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 
 ### 砂場（aibox）と MCP
 
-- **aibox**: Landlock、seccomp、namespace で囲う。読むのはどこでも、書けるのは今いる場所と `/tmp` など。中では sudo がきかない。`--image` で OCI の image も root なしで動かせる
+- **aibox**: Landlock、seccomp、namespace で囲う。読むのはどこでも、書けるのは今いる場所と `/tmp` など。中では sudo がきかない。`--image` で OCI の image も root なしで動かせる。`aibox compose` は docker の compose.yml をそのまま動かす
 - **`~/mcp`**: mcpfs で MCP の道具をファイルとして見せる（`~/mcp/aish/tools/run` のように、道具がコマンドになる）
 
 ### デスクトップ（`desktop/`）

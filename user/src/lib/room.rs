@@ -701,7 +701,7 @@ fn winsize(from: i32, to: i32) {
 }
 
 /// 標準入出力のどれかが端末なら、部屋のための新しい端末 (外の口, 中の口)。大きさと決まりは同じにする
-fn pty() -> R<Option<(File, File)>> {
+pub fn pty() -> R<Option<(File, File)>> {
     let Some(t) = (0..3).find(|&fd| unsafe { libc::isatty(fd) } == 1) else { return Ok(None) };
     let open = |p: &str| fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK).open(p).map_err(at(p));
     let m = open("/dev/ptmx")?;
@@ -723,12 +723,12 @@ fn pty() -> R<Option<(File, File)>> {
     Ok(Some((m, s)))
 }
 
-struct Signals(File);
+pub struct Signals(File);
 
 impl Signals {
     const ALL: [i32; 6] = [libc::SIGCHLD, libc::SIGWINCH, libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT];
 
-    fn new() -> R<Signals> {
+    pub fn new() -> R<Signals> {
         unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
@@ -748,7 +748,7 @@ impl Signals {
 }
 
 /// 子が終わるまで、外の端末と部屋の端末のあいだを運ぶ。TERM などは子に渡す。終わりかた (waitpid のもの) を返す
-fn carry(child: i32, sigs: &Signals, mut tty: Option<File>) -> i32 {
+pub fn carry(child: i32, sigs: &Signals, mut tty: Option<File>) -> i32 {
     let is = |fd: i32| unsafe { libc::isatty(fd) } == 1;
     let out = [1, 2, 0].into_iter().find(|&fd| is(fd)).unwrap_or(1);
     let keys = is(0);

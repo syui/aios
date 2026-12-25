@@ -947,6 +947,13 @@ fn fd_file(fd: u64) -> Result<FileRef, i64> {
     Ok(f)
 }
 
+/// fd の AF_INET / AF_INET6 の TCP か UDP のソケット (gate.rs の Peer の戸口)
+pub fn inet(fd: u64) -> Result<InetRef, i64> {
+    let f = fd_file(fd)?;
+    let u = f.borrow().kind.ops_ref::<crate::inet::InetFile>().map(|u| u.0.clone());
+    u.ok_or(-ENOTSOCK)
+}
+
 /// どのソケットか
 enum Sock {
     Unix(FileRef, UnixRef),

@@ -265,7 +265,7 @@ test/kernwrite.c
   は EPERM。`--deny` で足し、`--kill` のものは呼んだら止める
 - 子にも引き継がれ、外せない。中で重ねると、もっと狭くなるだけ。`sudo` (setuid) は効かない。かかっているかは
   `/proc/self/status` の `NoNewPrivs` と `Landlock` (層の数)
-- container image を動かすのは `aibox --image` (doc/image.md の「aios の上で動かす (aibox --image)」)。メモリやプロセスの
+- container image を動かすのは `aibox --image`、compose.yml なら `aibox compose up` (doc/image.md の「aios の上で動かす (aibox --image)」)。メモリやプロセスの
   数の上限、cap を捨てること、ネットワークを分けること (`-p 8080:80` で口をあける) など、守りはもっと強い (同じところの
   「守り」と「ネットワーク」)
 - システムコールの番号は arch ごと (libc の SYS_*)。x86_64 では、x32 の番号で呼んだら止める

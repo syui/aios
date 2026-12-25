@@ -49,7 +49,8 @@ impl Ref {
     /// alpine → docker.io/library/alpine:latest、ghcr.io/syui/aios-node:26.13.1、NAME@sha256:...
     pub fn parse(s: &str) -> Ref {
         let (name, tag) = match s.split_once('@') {
-            Some((n, d)) => (n, d.to_string()),
+            // NAME:TAG@sha256:... のタグは、人が読むためのもの
+            Some((n, d)) => (n.rfind(':').filter(|&i| i > n.rfind('/').unwrap_or(0)).map_or(n, |i| &n[..i]), d.to_string()),
             None => match s.rfind(':') {
                 Some(i) if i > s.rfind('/').unwrap_or(0) => (&s[..i], s[i + 1..].to_string()),
                 _ => (s, "latest".to_string()),

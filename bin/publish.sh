@@ -7,6 +7,14 @@ sha=$(git rev-parse HEAD)
 [ "$(git rev-parse origin/main 2>/dev/null)" = "$sha" ] || git fetch -q origin main
 [ "$(git rev-parse origin/main)" = "$sha" ] || { echo "publish: HEAD ($(git rev-parse --short HEAD)) is not origin/main; push it first" >&2; exit 1; }
 api=https://api.github.com/repos/syui/aios
+# GitHub に聞く。gh のログインがあればそれで (なければ 1 時間に 60 回までなので、待つあいだは 1 分ごと)
+if gh auth token >/dev/null 2>&1; then
+  hub() { gh api "repos/syui/aios/$1" 2>/dev/null; }
+  every=15
+else
+  hub() { curl -fsS "$api/$1" 2>/dev/null; }
+  every=60
+fi
 json() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
 
 ci_changed() {
@@ -24,13 +32,13 @@ for f in sys.stdin.read().split():
 
 run=
 for i in $(seq 1 12); do
-  run=$(curl -fsS "$api/actions/workflows/unix.yml/runs?head_sha=$sha&per_page=1" | json 'd["workflow_runs"][0]["id"] if d["workflow_runs"] else ""')
+  run=$(hub "actions/workflows/unix.yml/runs?head_sha=$sha&per_page=1" | json 'd["workflow_runs"][0]["id"] if d["workflow_runs"] else ""')
   [ -n "$run" ] && break
   sleep 5
 done
 rsha=$sha
 if [ -z "$run" ]; then
-  runs=$(curl -fsS "$api/actions/workflows/unix.yml/runs?branch=main&per_page=30" | json '"\n".join(str(r["id"]) + " " + r["head_sha"] for r in d["workflow_runs"])')
+  runs=$(hub "actions/workflows/unix.yml/runs?branch=main&per_page=30" | json '"\n".join(str(r["id"]) + " " + r["head_sha"] for r in d["workflow_runs"])')
   newest= changed=
   while read -r id s; do
     [ -n "$id" ] && git merge-base --is-ancestor "$s" HEAD 2>/dev/null || continue
@@ -81,32 +89,32 @@ if now:
     print(max(now, key=lambda x: x[0])[1])' "$1"
 }
 if [ -n "$run" ]; then
-  prev=$(curl -fsS "$api/actions/workflows/unix.yml/runs?branch=main&status=success&per_page=1" 2>/dev/null | json 'd["workflow_runs"][0]["id"] if d["workflow_runs"] else ""' 2>/dev/null) || prev=
+  prev=$(hub "actions/workflows/unix.yml/runs?branch=main&status=success&per_page=1" | json 'd["workflow_runs"][0]["id"] if d["workflow_runs"] else ""' 2>/dev/null) || prev=
   usual=
-  [ -z "$prev" ] || usual=$(curl -fsS "$api/actions/runs/$prev/jobs?per_page=50" 2>/dev/null | step_times 2>/dev/null) || usual=
+  [ -z "$prev" ] || usual=$(hub "actions/runs/$prev/jobs?per_page=50" | step_times 2>/dev/null) || usual=
   n=0 last= miss=0
   while :; do
-    # 読めないとき (つなぎの口が一時切れるなど) は、続けて 20 回 (5 分) までは次の回にもう一度
-    if ! st=$(curl -fsS "$api/actions/runs/$run" 2>/dev/null | json 'd["status"] + " " + str(d["conclusion"])' 2>/dev/null); then
+    # 読めないとき (つなぎの口が一時切れるなど) は、続けて 20 回までは次の回にもう一度
+    if ! st=$(hub "actions/runs/$run" | json 'd["status"] + " " + str(d["conclusion"])' 2>/dev/null); then
       miss=$((miss + 1))
       [ "$miss" -lt 20 ] || { echo "publish: cannot read CI run $run" >&2; exit 1; }
-      sleep 15
+      sleep $every
       continue
     fi
     miss=0
     case "$st" in completed*) break ;; esac
     [ -n "$dry" ] && break
     if [ $((n % 4)) = 0 ]; then
-      line=$(curl -fsS "$api/actions/runs/$run/jobs?per_page=50" 2>/dev/null | step_now "$usual" 2>/dev/null) || line=
+      line=$(hub "actions/runs/$run/jobs?per_page=50" | step_now "$usual" 2>/dev/null) || line=
       [ -z "$line" ] || [ "$line" = "$last" ] || { echo "$line"; last=$line; }
     fi
     n=$((n + 1))
-    sleep 15
+    sleep $every
   done
   echo "ci: $st (https://github.com/syui/aios/actions/runs/$run)"
   if [ "$st" = "completed success" ]; then
     for i in $(seq 1 20); do
-      t=$(curl -fsS "$api/releases/tags/latest" | json 'd["target_commitish"]' 2>/dev/null) || t=
+      t=$(hub "releases/tags/latest" | json 'd["target_commitish"]' 2>/dev/null) || t=
       [ "$t" = "$rsha" ] && break
       sleep 6
     done
