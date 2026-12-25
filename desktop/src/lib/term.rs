@@ -80,6 +80,9 @@ struct Pen {
 
 const PEN: Pen = Pen { fg: FG, bg: BG, bold: false, ul: false, reverse: false };
 
+/// OSC の文字列 (窓の名前など) の長さの上限
+const OSC_MAX: usize = 256;
+
 enum State {
     Ground,
     Esc,
@@ -127,7 +130,7 @@ pub struct Term {
     /// シェルへ返すもの
     pub reply: Vec<u8>,
     pub title: Option<String>,
-    osc: String,
+    osc: Vec<u8>,
     /// 上へ流れて消えた行 (スクロールバック。古いものから。代わりの画面のあいだはためない)
     history: std::collections::VecDeque<Vec<Cell>>,
     /// いま見ているところ: 何行ぶん上を見ているか (0 なら今の画面)
@@ -197,7 +200,7 @@ impl Term {
             dirty: vec![true; rows],
             reply: Vec::new(),
             title: None,
-            osc: String::new(),
+            osc: vec![],
             history: std::collections::VecDeque::new(),
             view: 0,
             dropped: 0,
@@ -456,20 +459,27 @@ impl Term {
             return;
         }
         // 行が減るなら、カーソルが見えるように上を捨てる
-        let drop = (self.cy + 1).saturating_sub(rows);
-        let mut g = vec![BLANK; cols * rows];
-        for y in 0..rows.min(self.rows - drop) {
-            for x in 0..cols.min(self.cols) {
-                g[y * cols + x] = self.grid[(y + drop) * self.cols + x];
+        let fit = |old: &[Cell], (cx, cy): (usize, usize)| {
+            let drop = (cy + 1).saturating_sub(rows);
+            let mut g = vec![BLANK; cols * rows];
+            for y in 0..rows.min(self.rows - drop) {
+                let n = cols.min(self.cols);
+                g[y * cols..][..n].copy_from_slice(&old[(y + drop) * self.cols..][..n]);
             }
-        }
-        self.grid = g;
-        self.saved_grid = None;
+            (g, (cx.min(cols - 1), (cy - drop).min(rows - 1)))
+        };
+        let (grid, now) = fit(&self.grid, (self.cx, self.cy));
+        // 全画面のもの (vim など) の下にある、もとの画面も。覚えたカーソルは、そちらのもの
+        let saved = (self.saved.0, self.saved.1);
+        let (under, saved) = match self.saved_grid.as_ref().map(|g| fit(g, saved)) {
+            Some((g, at)) => (Some(g), at),
+            None => (None, fit(&self.grid, saved).1),
+        };
+        (self.grid, self.saved_grid) = (grid, under);
+        (self.cx, self.cy) = now;
+        (self.saved.0, self.saved.1) = saved;
         self.cols = cols;
         self.rows = rows;
-        self.cy -= drop;
-        self.cx = self.cx.min(cols - 1);
-        self.cy = self.cy.min(rows - 1);
         self.top = 0;
         self.bottom = rows - 1;
         self.wrap = false;
@@ -626,7 +636,7 @@ impl Term {
                     b'(' | b')' | b'*' | b'+' | b'#' | b'%' => self.state = State::Skip,
                     b'7' => self.saved = (self.cx, self.cy, self.pen),
                     b'8' => {
-                        (self.cx, self.cy, self.pen) = self.saved;
+                        self.restore();
                         self.wrap = false;
                     }
                     b'D' => self.newline(),
@@ -669,18 +679,28 @@ impl Term {
                 0x07 => self.osc_end(),
                 0x1b => self.state = State::OscEsc,
                 _ => {
-                    if self.osc.len() < 256 {
-                        self.osc.push(b as char);
+                    if self.osc.len() < OSC_MAX {
+                        self.osc.push(b);
                     }
                 }
             },
-            State::OscEsc => self.osc_end(),
+            State::OscEsc => {
+                self.osc_end();
+                // ESC \\ でなければ、つぎの命令がはじまっている
+                if b != b'\\' {
+                    self.state = State::Esc;
+                    self.byte(b);
+                }
+            }
         }
     }
 
     fn osc_end(&mut self) {
         self.state = State::Ground;
-        let s = std::mem::take(&mut self.osc);
+        // 長くて切ったところが字のまん中なら、その字は捨てる
+        let bytes = std::mem::take(&mut self.osc);
+        let s = String::from_utf8_lossy(&bytes);
+        let s = if bytes.len() == OSC_MAX { s.trim_end_matches('\u{fffd}') } else { &s };
         if let Some(t) = s.strip_prefix("0;").or_else(|| s.strip_prefix("2;")) {
             self.title = Some(t.to_string());
         } else if let Some(m) = s.strip_prefix("133;") {
@@ -804,7 +824,7 @@ impl Term {
                 self.cy = 0;
             }
             b's' if !private => self.saved = (self.cx, self.cy, self.pen),
-            b'u' if !private => (self.cx, self.cy, self.pen) = self.saved,
+            b'u' if !private => self.restore(),
             b'm' if !private => self.sgr(&nums),
             b'n' if !private && arg(0, 0) == 6 => {
                 self.reply.extend_from_slice(format!("\x1b[{};{}R", self.cy + 1, self.cx + 1).as_bytes());
@@ -829,6 +849,10 @@ impl Term {
         self.dirty[self.cy.min(h - 1)] = true;
     }
 
+    fn restore(&mut self) {
+        (self.cx, self.cy, self.pen) = self.saved;
+    }
+
     fn alt_screen(&mut self, on: bool) {
         self.view = 0;
         self.sel = None;
@@ -838,7 +862,7 @@ impl Term {
         } else if !on {
             if let Some(g) = self.saved_grid.take() {
                 self.grid = g;
-                (self.cx, self.cy, self.pen) = self.saved;
+                self.restore();
             }
         }
         self.dirty.fill(true);
@@ -976,6 +1000,31 @@ mod tests {
         assert!(t.full_screen() && t.text(0) == "vi\n");
         t.feed(b"\x1b[?1049l");
         assert!(!t.full_screen() && t.text(0) == "日本\n  \"3\"");
+    }
+
+    #[test]
+    fn resizing() {
+        // 覚えたカーソルは、小さくなった画面の中に
+        let mut t = term(20, 10, "\x1b[10;20H\x1b7\x1b[H");
+        t.resize(5, 3);
+        t.feed(b"\x1b8x\x1b[ux");
+        assert_eq!(t.text(0).lines().last(), Some("    x"));
+        // 全画面のもの (vim など) のあいだに大きさが変わっても、もとの画面にもどる
+        let mut t = term(10, 4, "one\r\ntwo\r\n$ vi\x1b[?1049h\x1b[Hvi");
+        t.resize(8, 2);
+        assert!(t.full_screen() && t.text(0) == "vi\n", "{:?}", t.text(0));
+        t.resize(12, 5);
+        t.feed(b"\x1b[?1049l!");
+        assert_eq!((t.full_screen(), t.text(0).trim_end()), (false, "two\n$ vi!"));
+    }
+
+    #[test]
+    fn titles() {
+        let t = term(10, 3, "\x1b]2;日本 — vim\x1b\\a\x1b]0;b\x1b[2;2Hc");
+        assert_eq!((t.title.as_deref(), t.text(0).as_str()), (Some("b"), "a\n c\n"));
+        let t = term(10, 3, &format!("\x1b]2;{}\x07", "あ".repeat(200)));
+        assert_eq!(t.title, Some("あ".repeat(84)));
+        assert_eq!(term(10, 3, "\x1b]2;日本 — vim\x07").title.as_deref(), Some("日本 — vim"));
     }
 
     #[test]

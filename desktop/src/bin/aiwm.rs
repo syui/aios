@@ -39,9 +39,12 @@ mod place;
 mod about;
 #[path = "../lib/capture.rs"]
 mod capture;
+#[path = "../lib/shm.rs"]
+mod shm;
 
 use aikit_window::{self as panel, keys, text, wl};
 use capture::Capture;
+use shm::{Buffer, OPAQUE, Pool};
 use config::{Action, Binding, Config, Layout};
 use keys::Mods;
 use std::cell::RefCell;
@@ -355,63 +358,6 @@ fn kind(o: &Obj) -> K {
         Obj::Capture => K::Capture,
     }
 }
-
-struct Pool {
-    fd: RawFd,
-    ptr: *const u8,
-    size: usize,
-}
-
-impl Pool {
-    fn map(fd: RawFd, size: usize) -> Option<Pool> {
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
-        if p == libc::MAP_FAILED {
-            return None;
-        }
-        Some(Pool { fd, ptr: p as *const u8, size })
-    }
-}
-
-impl Drop for Pool {
-    fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.ptr as *mut _, self.size);
-            libc::close(self.fd);
-        }
-    }
-}
-
-#[derive(Clone)]
-struct Buffer {
-    pool: Rc<Pool>,
-    offset: usize,
-    w: usize,
-    h: usize,
-    stride: usize,
-    /// wl_shm の形式: 0 = ARGB8888、1 = XRGB8888 (アルファは使わない)
-    format: u32,
-}
-
-impl Buffer {
-    /// 絵を写す。プールに入りきらなければ false
-    fn copy(&self, out: &mut Vec<u32>) -> bool {
-        if self.offset + self.stride * (self.h - 1) + self.w * 4 > self.pool.size {
-            return false;
-        }
-        out.resize(self.w * self.h, 0);
-        for y in 0..self.h {
-            let src = unsafe { std::slice::from_raw_parts(self.pool.ptr.add(self.offset + y * self.stride) as *const u32, self.w) };
-            out[y * self.w..(y + 1) * self.w].copy_from_slice(src);
-        }
-        if self.format != 0 {
-            out.iter_mut().for_each(|p| *p |= OPAQUE);
-        }
-        true
-    }
-}
-
-/// 不透明 (画素の上の 8 ビット)
-const OPAQUE: u32 = 0xff00_0000;
 
 /// zwp_linux_buffer_params_v1 に add されたもの: (dma-buf, offset, stride, modifier)。1 枚のものだけ受ける
 #[derive(Default)]
@@ -1225,6 +1171,7 @@ fn wake_pipe() -> RawFd {
         return -1;
     }
     WAKE.store(p[1], Ordering::Relaxed);
+    shm::guard();
     unsafe {
         let mut a: libc::sigaction = std::mem::zeroed();
         a.sa_sigaction = woken as *const () as usize;
@@ -2105,7 +2052,10 @@ impl Wm {
             (K::PlaceManager, _) => {}
             (K::Compositor, 0) => {
                 let sid = new_obj!(Obj::Surface);
-                c.surfaces.insert(sid, Surface::default());
+                if c.surfaces.insert(sid, Surface::default()).is_some() {
+                    eprintln!("aiwm: client {}: surface {} is already in use (closing it)", cid, sid);
+                    c.dead = true;
+                }
             }
             (K::Compositor, 1) => {
                 new_obj!(Obj::Region);
@@ -2233,7 +2183,10 @@ impl Wm {
             (K::Subcompositor, 1) => {
                 let nid = m.uint();
                 let (sid, pid) = (m.uint(), m.uint());
-                if sid == pid || !c.surfaces.contains_key(&sid) || !c.surfaces.contains_key(&pid) {
+                // 親は 1 つだけで、自分の子や孫ではいけない
+                let taken = c.surfaces.get(&sid).is_none_or(|s| s.parent.is_some());
+                let above = std::iter::successors(Some(pid), |p| c.surfaces.get(p)?.parent).any(|p| p == sid);
+                if taken || above || !c.surfaces.contains_key(&pid) {
                     eprintln!("aiwm: client {}: bad get_subsurface {} {} (closing it)", cid, sid, pid);
                     c.dead = true;
                     return;
@@ -2267,8 +2220,8 @@ impl Wm {
                 let Some(pid) = c.surfaces.get(&sid).and_then(|s| s.parent) else { return };
                 let Some(p) = c.surfaces.get_mut(&pid) else { return };
                 p.stack.retain(|&x| x != sid);
-                let i = p.stack.iter().position(|&x| x == sib).unwrap_or(p.stack.len() - 1);
-                p.stack.insert(if op == 2 { i + 1 } else { i }, sid);
+                let i = p.stack.iter().position(|&x| x == sib).map_or(p.stack.len(), |i| i + (op == 2) as usize);
+                p.stack.insert(i, sid);
                 self.mark_surface(cid, sid);
             }
             (K::Subsurface(_), _) => {}
@@ -3157,6 +3110,10 @@ impl Wm {
             Some(Content::Shm(bid, b)) => {
                 if b.copy(&mut s.image) {
                     (s.iw, s.ih, s.opaque, s.gpu, same) = (b.w, b.h, b.format != 0, None, false);
+                } else {
+                    eprintln!("aiwm: client {}: the shm pool is too small for the buffer {} (closing it)", cid, bid);
+                    c.dead = true;
+                    return;
                 }
                 // 待っているあいだに消されていなければ
                 if matches!(c.objs.get(&bid), Some(Obj::Buffer(_))) {
