@@ -44,16 +44,19 @@ fn main() {
                 name: "git",
                 desc: "git のリポジトリの様子を 1 回で: ブランチと HEAD、変えたファイル、remote (と git config aish.mirror のミラー) ごとの進み・おくれ (ls-remote なので fetch しない)、push していないコミットの署名 (gpg / ssh / none と鍵) とコミットした人。設定とちがう署名や人、remote のほうが進んでいるものは problems に。push の前に",
                 args: GIT,
+                ro: true,
             },
             Tool {
                 name: "ci",
                 desc: "push したコミット (既定 HEAD) の GitHub Actions の run を、終わるまで待つ (1 回に 50 秒まで。まだなら running: true なのでもう一度)。run ごとに結果とかかった時間、落ちたものはどの job のどの step か。{done, ok}",
                 args: CI,
+                ro: false,
             },
             Tool {
                 name: "ship",
                 desc: "いまのブランチを送り出す: git のたしかめ (署名、コミットした人、remote が進んでいないか) と publish の元の変えたままのファイル → push (origin のいまのブランチと git config aish.ship.push の refspec) → aish.ship.after のコマンド (ミラーなど) → 最後の release から aish.ship.paths の下が変わっていれば aish.ship.publish をうしろで (CI もそこで待つ)、でなければ CI を待つ。1 回に 50 秒まで。まだなら running: true なのでもう一度呼ぶと続き (落ちたらどこか)。check: true なら送らずにたしかめだけ。{done, ok}",
                 args: ship::SHIP,
+                ro: false,
             },
         ],
     };

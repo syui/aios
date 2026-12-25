@@ -6,4 +6,5 @@ publish.workspace = true
 
 [dependencies]
 aish-plugin.workspace = true
+libc = "0.2"
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }

@@ -25,6 +25,9 @@ const HELLO_MS: i32 = 30000;
 const TYPING_MS: i32 = 100;
 /// prompt を待つ長さ (ms)。まにあわなければ、ふつうのプロンプトで
 const PROMPT_MS: i32 = 1000;
+/// aish --mcp の run の前と後 (run、ran) を待つ長さ (ms)。run の 50 秒とあわせて、Claude Code の待つ 60 秒のうちに
+const RUN_MS: i32 = 2000;
+const RAN_MS: i32 = 4000;
 /// 遅れた答えを、これだけ (ms) 待っても来なければ止める
 const STUCK_MS: u128 = 30000;
 
@@ -365,6 +368,8 @@ impl Plugins {
             "not_found" => Wait::Forever,
             "highlight" | "suggest" => Wait::Soft(TYPING_MS),
             "prompt" => Wait::Soft(PROMPT_MS),
+            "run" => Wait::Soft(RUN_MS),
+            "ran" => Wait::Soft(RAN_MS),
             _ => Wait::Normal,
         };
         for p in self.list.iter_mut().filter(|p| p.alive && p.hooks.iter().any(|h| h == hook)) {

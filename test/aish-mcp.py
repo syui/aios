@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # aish --mcp のテスト (test/aish.sh から): python3 test/aish-mcp.py AISH PLUGINS
-#   run、長い出力を切って out で読む、job の新しい分だけ、edit と sed の答え、where の body、ツールのスキーマ (check)、
+#   run、長い出力を切って out で読む、job の新しい分だけ、edit と sed の答え、run が変えたファイル (changed) と undo、
+#   つながったときの知らせ (aios health)、where の body、ツールのスキーマ (check)、
 #   ビルドしなおしたときの入れかわり (相対パスの RC を読んでから cd しても、プラグインがそろう)
 import json, os, shutil, subprocess, sys, tempfile, time
 
@@ -132,6 +133,57 @@ check('sed shows lines', '4\tFOUR' in t, t)
 t = tool('read', {'paths': [f + ':1-2', work + '/none.txt']})
 check('read paths', t.startswith(f + ' {"lines":4}\n     1\tone\n     2\tTWO\n' + work + '/none.txt {"error":'), t)
 
+# run が変えたファイル: changed に出て、undo で run の前に (コミットしていない変更、知らないファイル、mode、リンクも)
+def sh(c):
+    return subprocess.run(c, shell=True, cwd=work + '/g', check=True, capture_output=True, text=True).stdout
+
+
+def tree():
+    return sh('git status --porcelain -uall; find . -path ./.git -prune -o -type f -printf "%p %m " -exec cat {} \\; -o -type l -printf "%p -> %l\\n" | sort')
+
+
+os.mkdir(work + '/g')
+sh('git init -q; git config user.name a; git config user.email a@x; git config commit.gpgsign false; mkdir d; echo one > a; echo two > "b c"; '
+   'echo three > d/e; ln -s a l; echo ign > .gitignore; echo keep > ign; git add .; git commit -qm one')
+tool('run', {'cmd': 'cd ' + work + '/g'})
+check('changed: nothing', 'changed' not in tool('run', {'cmd': 'cat a; touch d/e; echo z > ign'}))
+sh('echo keep > ign')
+for name, before, cmd, want in [
+    ('edited and removed', '', 'echo x >> a; sed -i s/two/2/ "b c"; rm -r d l', ['M a', 'M b c', 'D d/e', 'D l']),
+    ('created', '', 'mkdir -p n/m; echo 1 > n/m/f; echo 2 > g', ['A g', 'A n/m/f']),
+    ('uncommitted work thrown away', 'echo work >> a; echo new > u', 'git checkout -- . && git clean -fdq', ['M a', 'D u']),
+    ('mode and links', '', 'chmod +x a; ln -sf d/e l; rm "b c"; ln -s /etc/passwd "b c"', ['M a', 'M b c', 'M l']),
+    ('moved', 'echo q > u', 'mv a z; mv u v', ['D a', 'D u', 'A v', 'A z']),
+    ('from another directory', '', 'cd /; cd %s/g && echo 1 > a' % work, ['M a']),
+]:
+    if before:
+        sh(before)
+    was = tree()
+    t = tool('run', {'cmd': cmd})
+    check('changed: ' + name, json.loads(t.strip().splitlines()[-1]).get('changed') == want, t)
+    u = tool('undo', {})
+    check('  and undone', tree() == was, u + tree())
+    sh('git reset -q --hard; git clean -fdq')
+check('changed: a commit keeps the files', 'changed' not in tool('run', {'cmd': 'echo x >> a'}).replace('"changed":["M a"]', '') and '"head":"' in (t := tool('run', {'cmd': 'git commit -qam two'})) and 'changed' not in t, t)
+# 外から持ってきたファイルは消さない (消すと、なくなる)。run のあとで変わったものは残し、パスを言えば戻す
+open(work + '/precious', 'w').write('p')
+time.sleep(0.1)
+tool('run', {'cmd': 'mv ../precious in; echo 1 > a; echo 2 > "b c"'})
+open(work + '/g/a', 'a').write('later\n')
+t = tool('undo', {})
+check('undo leaves what it cannot give back', '"restored":["b c"]' in t and 'changed again' in t and 'did not create it' in t and os.path.exists(work + '/g/in') and 'later' in open(work + '/g/a').read(), t)
+t = tool('undo', {'path': 'a'})
+check('  and restores it when told', '"restored":["a"]' in t and open(work + '/g/a').read() == 'one\nx\n', t)
+# edit と run をまぜて、新しいほうから 1 つずつ
+sh('git checkout -q .')
+tool('edit', {'path': 'a', 'old': 'one', 'new': 'ONE'})
+tool('run', {'cmd': 'sed -i s/ONE/two/ a'})
+tool('undo', {})
+one = open(work + '/g/a').read()
+tool('undo', {})
+check('undo walks back through run and edit', one == 'ONE\nx\n' and open(work + '/g/a').read() == 'one\nx\n', one)
+tool('run', {'cmd': 'cd ' + work})
+
 # word: 単語ぴったり (rg でも aish の中のものでも)
 open(work + '/w.txt', 'w').write('a tool\ntools\ntool_once\n')
 t = tool('grep', {'pattern': 'tool', 'path': work + '/w.txt', 'word': True})
@@ -187,7 +239,14 @@ p.wait(timeout=10)
 # ある (dir はのぞく。AI は説明を読んで引数を決めるので)
 names = sorted(n for n in os.listdir(plugins) if n.startswith('aish-') and '.' not in n and os.access(os.path.join(plugins, n), os.X_OK))
 open(work + '/all.rc', 'w').write(''.join('plugin %s\n' % n for n in names))
-q = subprocess.Popen([aish, '--mcp', work + '/all.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(env, AISH_PLUGIN_PATH=plugins))
+# aios のかわり: つながったとき、health の warn と crit だけが instructions に出る
+os.makedirs(work + '/aios')
+open(work + '/aios/aios', 'w').write('''#!/bin/sh
+echo '{"status": "crit", "checks": [{"name": "disk", "status": "ok", "what": "fine"}, {"name": "service", "status": "crit", "what": "sshd failed", "hint": "aios get service.sshd"}]}'
+exit 2
+''')
+os.chmod(work + '/aios/aios', 0o755)
+q = subprocess.Popen([aish, '--mcp', work + '/all.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=dict(env, AISH_PLUGIN_PATH=plugins, PATH=work + '/aios:' + env['PATH']))
 
 
 def ask(i, method, params):
@@ -199,8 +258,12 @@ def ask(i, method, params):
             return m
 
 
-ask(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '0'}})
+said = ask(1, 'initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '0'}})['result']['instructions']
+check('instructions: what is wrong now', '- crit service: sshd failed → aios get service.sshd' in said and 'fine' not in said and len(said) <= 2048, said)
 every = ask(2, 'tools/list', {})['result']['tools']
+# 見るだけのもの (readOnlyHint): 変えるものと、長く待つものにはつかない
+ro = {t['name'] for t in every if t.get('annotations', {}).get('readOnlyHint')}
+check('read-only tools', {'read', 'grep', 'out', 'check', 'where', 'health', 'git'} <= ro and not ro & {'run', 'job', 'edit', 'write', 'undo', 'do', 'wait', 'ci', 'ship', 'vm', 'pkg_push'}, str(sorted(ro)))
 TYPES = {'string', 'integer', 'number', 'boolean', 'array', 'object'}
 bad = []
 for t in every:

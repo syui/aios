@@ -88,9 +88,10 @@ fn main() {
                 name: "build",
                 desc: "ビルドして (既定 cargo build。うしろで動かす)、エラーを番号 n つきで返す (n path:line: error[E..]: ...)。wait_ms を過ぎたら running: true なので errors で待つ。n は fix で全文とまわりのソースに",
                 args: BUILD,
+                ro: false,
             },
-            Tool { name: "errors", desc: "動いているビルドを待って、エラーを n つきで (build と同じ形)。kill: true で止める", args: ERRORS },
-            Tool { name: "fix", desc: "build / errors の n 番のエラーの全文 (rustc の説明と help) と、その場所のまわりのソースを行の番号つきで。rustc の直し方があれば suggestions に番号 k つきで出し、apply: k でファイルにあてる。all: true ならすべての直し方をまとめてあてる", args: FIX },
+            Tool { name: "errors", desc: "動いているビルドを待って、エラーを n つきで (build と同じ形)。kill: true で止める", args: ERRORS, ro: false },
+            Tool { name: "fix", desc: "build / errors の n 番のエラーの全文 (rustc の説明と help) と、その場所のまわりのソースを行の番号つきで。rustc の直し方があれば suggestions に番号 k つきで出し、apply: k でファイルにあてる。all: true ならすべての直し方をまとめてあてる", args: FIX, ro: false },
         ],
     };
     let mut cur: Option<Build> = None;

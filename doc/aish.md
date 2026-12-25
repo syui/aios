@@ -38,7 +38,7 @@ base に入っているのは、打つための基本のものだけ。ほかは
 | `aish-time` | base | 長くかかったコマンドの時間と、しくじったときの終了コードを、終わったあとに 1 行で (`-- 12.3s, exit 1`。zsh の REPORTTIME)。`plugin aish-time 秒` で時間を出すしきい値 (既定 3 秒) |
 | `aish-near` | base | 見つからないコマンドが打ちまちがいなら、PATH の中のいちばん近い名前を 1 行で出す (`gti status` に `-- git?`)。出すだけで、動かさない。そのあとは、いつもどおり aish-claude と aish-local へ。近さは、あわせ語の文 (ai/lang の awase) で決める。`AISH_NEAR=0` で止める |
 | `aish-pick` | base | C-r 履歴 / C-f ファイル / C-g rg で探して開く / C-o よく使うパス / C-j 最近のディレクトリ / C-k `cd ..` / C-p C-p コピー。ツール `history` `dirs` `paths` |
-| `aish-edit` | aish-code | ツールだけ: `read` (`paths: ["a.rs", "b.rs:10-40"]` でいくつもまとめて。ディレクトリなら中の名前の一覧) `edit` (ぴったり置きかえ。長いところは、`old` に頭と終わりの行だけ書いて、あいだは `...` だけの行に (`new` にも同じ行があれば、あいだはもとのまま)。字下げがどの行も同じだけずれているなら、`new` もそれだけずらす。どちらも `note` に。なければ、いちばん似たところの行を番号つきで。`edits` でいくつも、ぜんぶかなにもしないか。`edits` の中の `path` でいくつものファイルを 1 回で、`undo` 1 回でみな戻る。答えに変えた行とまわり 2 行を番号つきで) `write` `grep` (ripgrep があればそれで。よく使うファイルが先で、見つけた行に番号 `n`。文字として何もなく、`a|b` や `\.` `\(` のような正規表現の形なら、正規表現として探しなおして `as_regex` に書く) `hit` (n 番のまわり) `each` (見つけた行だけ置きかえる) `sed` (`each` と `sed` は `subs` で何組も。`grep` `sed` `each` は `word: true` で単語ぴったり) `lines` (行の番号で) `undo`。`aish --mcp` で読む |
+| `aish-edit` | aish-code | `aish --mcp` の `run` が変えたファイルを見て、`undo` で戻せるようにする (下の「run が変えたファイル」)。ほかはツールだけ: `read` (`paths: ["a.rs", "b.rs:10-40"]` でいくつもまとめて。ディレクトリなら中の名前の一覧) `edit` (ぴったり置きかえ。長いところは、`old` に頭と終わりの行だけ書いて、あいだは `...` だけの行に (`new` にも同じ行があれば、あいだはもとのまま)。字下げがどの行も同じだけずれているなら、`new` もそれだけずらす。どちらも `note` に。なければ、いちばん似たところの行を番号つきで。`edits` でいくつも、ぜんぶかなにもしないか。`edits` の中の `path` でいくつものファイルを 1 回で、`undo` 1 回でみな戻る。答えに変えた行とまわり 2 行を番号つきで) `write` `grep` (ripgrep があればそれで。よく使うファイルが先で、見つけた行に番号 `n`。文字として何もなく、`a|b` や `\.` `\(` のような正規表現の形なら、正規表現として探しなおして `as_regex` に書く) `hit` (n 番のまわり) `each` (見つけた行だけ置きかえる) `sed` (`each` と `sed` は `subs` で何組も。`grep` `sed` `each` は `word: true` で単語ぴったり) `lines` (行の番号で) `undo`。`aish --mcp` で読む |
 | `aish-map` | aish-code | 探さなくていいように: ツール `where` (名前から定義の場所。ぴったり → 前が同じ → 含む、よく使うファイルが先。`body: true` でいちばん上の定義の中身も) `outline` (ファイルの中の定義)。M-. で選んで `$EDITOR +行 ファイル`。rg が要る |
 | `aish-fix` | aish-code | vim の quickfix: ツール `build` (うしろでビルドして、エラーを番号 `n` つきで `n path:line: error[E..]: ...`。cargo には `--message-format=json` を足して rustc の診断をそのまま読み (`cargo test` / `run` / `bench` は、`.cargo/config.toml` の `[build] target` がこのマシンで動かせない CPU で runner もなければ、このマシンの `--target` も足す。aish のワークスペースは aios の aarch64 musl が既定なので、x86_64 で test すると exec format error になっていた)、cc や zig は `path:line:col: error:` の行を拾う。`cargo test` で落ちたテストも `test failed: NAME: assert の説明` の 1 行に (場所は panicked at から。fix の全文のスタックトレースは自分のコードの段だけ)、まとめの `test result:` は `tests` に。`wait_ms` を過ぎたら `running`) `errors` (待って同じ形で。`kill` で止める) `fix` (n 番の全文とまわりのソース。rustc の直し方があれば `suggestions` に番号 k つきで出し、`apply: k` でファイルにあてる。穴あき (HasPlaceholders) のものと、ビルドのあとで変えたファイルにはあてない。`all: true` ならすべての診断の確かな (MachineApplicable) 直し方をまとめて。cargo clippy --fix のように)。M-e でビルドして選んで `$EDITOR +行 ファイル` |
 | `aish-voice` | aish-voice | ツールだけ: `voice` (`text` を声にして、この機械のスピーカーから。頼んだ順に 1 つずつ鳴る。`wait` で鳴り終わるまで待つ、`stop` でとめる、`volume`)。鳴らすのと、声の元を選ぶのは aivoice (doc/hw.md の「声」) |
@@ -92,7 +92,7 @@ use aish_plugin::{Arg, Spec, Tool, arg, error, json, s};
 const GREET: &[Arg] = &[arg("who", Str, "だれに").req(), arg("times", Int, "何回 (既定 1)")];
 
 fn main() {
-    let spec = Spec { name: "hello", hooks: &[], keys: &[], tools: &[Tool { name: "greet", desc: "あいさつを返す。{text}", args: GREET }] };
+    let spec = Spec { name: "hello", hooks: &[], keys: &[], tools: &[Tool { name: "greet", desc: "あいさつを返す。{text}", args: GREET, ro: true }] };
     aish_plugin::run(spec, |ev, v| match ev {
         "tool" if s(v, "name") == "greet" => json!({ "text": format!("hello, {}", s(&v["args"], "who")) }),
         "tool" => error("no such tool"),
@@ -100,6 +100,10 @@ fn main() {
     });
 }
 ```
+
+`ro` は、見るだけ (ファイルも aios の様子も変えない) で、すぐ答えるものに。MCP の `readOnlyHint` になり、Claude Code はそれを、
+計画だけ立てるとき (plan mode) にも使い、いくつもいっしょに呼ぶ。aish は 1 つずつ答えるので、見るだけでも長く待つもの (`wait`、`ci`)
+にはつけない (いっしょに呼ばれたものが、うしろで時間切れになる)。
 
 ほかの言語でもよい (標準入力から 1 行読み、1 行の JSON を書いて flush するだけ)。
 
@@ -152,6 +156,8 @@ claude mcp add aish -- aish --mcp     # Claude Code から
   `cd` や変数、関数は次の `run` に残る。時間切れ (既定 50 秒。Claude Code はツールの答えを 60 秒しか待たないので、長いものは `bg` で) なら子と孫を止めて `status: 124, timeout: true`。
   `timeout_ms` も 50 秒より長くはできない (`AISH_MCP_MAX_MS` で変えられる。客があきらめたあとも run が続くと、あとの要求も
   みな待たされて時間切れになる)。`exit` はその `run` だけを終える
+- つながったときの instructions の終わりに、aios の中なら、いまの気になるところ (`aios health` の warn と crit。4 つまで) と、
+  砂場 (aibox) の中なら書けるところを書く。AI が、何も呼ばないうちから知っているように。`aios health` が 2 秒で答えなければ書かない
 - サーバーが終わるわけ (つなぎ先が閉じた、読めなかった) とパニックは `~/.cache/ai.syui.os/sh/mcp.log` に (パニックと読めなかったときは、
   もとの標準エラーにも。run のあいだは標準エラーが memfd なので、ふつうの知らせは見えない。release は panic = "abort")。
   UTF-8 でない行は parse error と答えて続ける
@@ -173,12 +179,28 @@ claude mcp add aish -- aish --mcp     # Claude Code から
   ディスクには何も残らないので、リポジトリやイメージにまざらない (`bin/mkdisk.sh` も、ホームの
   `.cache` と履歴、aipkg のキャッシュをイメージに入れない)
 
+### run が変えたファイル (changed と undo)
+
+`run` が git のリポジトリの中のファイルを変えると、答えに `changed` (`["M src/a.rs", "A new.txt", "D old.txt"]`: 変えた、作った、
+消した。20 まで) と、コミットが動いていれば `head` (`前..後`) がつく。`undo` は、edit などと同じ順の中で、その run の前に戻す:
+`git checkout -- .` や `git clean -f`、`rm` で、コミットしていない変更を消してしまったときも。shell/edit/src/ran.rs。
+
+- run の前と後の `git status` をくらべる。前に出ていたもの (コミットしていないもの) は、中身をメモリーに写しておく。出ていなかった
+  ものはコミットと同じなので、写さずに `git restore --worktree` で戻す。index とコミットは、変えも戻しもしない
+- 見るのは、いまのディレクトリ (行が `cd DIR && ...` で始まれば DIR) のリポジトリだけ。見ないもの: `.gitignore` のもの、リポジトリの
+  外、`bg` で動かしたもの (run のあいだに動いていれば、まざって見えるので `note` に書く)。4 MiB より大きい、コミットしていない
+  ファイルは、出すだけで戻せない (そう書く)
+- undo が残すもの (答えの `left` に、わけと): run のあとでまた変わったもの (`undo` に `path` を言えば戻す)、run が作ったのでは
+  ないもの (外から mv した、`.gitignore` から外した。消すと、なくなるので)。作ったかどうかは、作られた時刻 (statx の btime) で見る
+- かかる時間は `git status` 2 回ぶん。0.4 秒より遅いのが 2 度つづくか、コミットしていないファイルが 4000 より多いリポジトリでは
+  見るのをやめて、そのとき 1 度だけ `note` に書く。`AISH_CHANGED=0` で止める (プラグインを読む行の前に export)
+
 ## プロトコル (版 2)
 
 aish がイベント `{"ev": NAME, ...}` を 1 行で送り、プラグインは**かならず 1 行の JSON オブジェクト**で答える
 (何もしないなら `{}`)。答えが 3 秒来ないか、JSON のオブジェクトでなければ、aish はそのプラグインを止めて外す
 (`key` と `not_found` は人と話すかもしれないので待ちつづける)。ただし打っているあいだのもの (`highlight` と
-`suggest`) は 0.1 秒、`prompt` は 1 秒、知らせるだけのもの (`preexec` `precmd` `chpwd`) は 0.1 秒だけ待ち、
+`suggest`) は 0.1 秒、`prompt` は 1 秒、`run` は 2 秒、`ran` は 4 秒、知らせるだけのもの (`preexec` `precmd` `chpwd`) は 0.1 秒だけ待ち、
 まにあわなければその答えは使わずに先へ進む (プラグインは止めない。遅れた答えは、次に送る前に読み捨てる。
 `highlight` と `suggest` は、前の答えがまだ来ていなければ送らない)。マシンがいそがしくてプラグインがすぐ
 答えられなくても、打つのは止まらない (前は 1 文字ごとに答えを 3 秒まで待ち、まにあわなければ止めていた)。
@@ -200,7 +222,7 @@ Ctrl-C (SIGINT) は無視するようにして起こされる。aish が終わ�
   `Enter` `Esc` `BS` で、`"C-p C-p"` のように空白で 2 つ続けたもの (1 つ目のあと 0.4 秒待つ) も書ける。
   aish の行の編集のキーより先に効く
 - `tools` (版 2): 端末なしで呼べる機能。`name` (英数字と `_` `-`)、`description` (Claude が読む)、
-  `input` (引数の JSON Schema)
+  `input` (引数の JSON Schema)、見るだけのものは `ro: true`
 
 ### フック
 
@@ -214,6 +236,8 @@ Ctrl-C (SIGINT) は無視するようにして起こされる。aish が終わ�
 | `preexec` | `line pwd` | `{}` | 行を動かす前 (`aish --mcp` の `run` でも) |
 | `precmd` | `status` | `{}` | プロンプトを出す前 (`aish --mcp` では `run` のあと) |
 | `chpwd` | `pwd old` | `{}` | `cd` でディレクトリが変わったとき |
+| `run` | `cmd pwd` | `{"watch":true}` なら、終わったあとに `ran` を送る | `aish --mcp` の `run` の前 (`bg` は送らない) |
+| `ran` | `status pwd` | `{"changed":[...],"head":"...","note":"..."}`: `run` の答えに足すもの | その `run` のあと |
 | `not_found` | `args line pwd status env` (いまの環境。export したものと `VAR=x cmd` の VAR) | `{"status":N}` (引き受けたとき) | コマンドが見つからなかったとき。`{}` なら aish が "command not found" を出す |
 | `tool` | `name args pwd room home histfile` | JSON のオブジェクト。しくじったら `{"error":"..."}` | `aish --mcp` でツールが呼ばれたとき (hooks に書かなくても来る)。答えを待ちつづける |
 

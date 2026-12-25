@@ -90,8 +90,8 @@ fn main() {
         hooks: &[],
         keys: &[("M-.", "where")],
         tools: &[
-            Tool { name: "where", desc: "名前から定義の場所を返す (探さなくていい)。ぴったり → 前が同じ → 含む、同じならよく使うファイルが先。{items: [{name, kind, path, line, text, body?}]}。body: true でいちばん上の定義の中身も", args: WHERE },
-            Tool { name: "outline", desc: "ファイルの中の定義の一覧 (行の番号、種類、名前、字下げ)。ファイルをぜんぶ読まずに形がわかる。{path, items: [{line, kind, name, indent}]}", args: OUTLINE },
+            Tool { name: "where", desc: "名前から定義の場所を返す (探さなくていい)。ぴったり → 前が同じ → 含む、同じならよく使うファイルが先。{items: [{name, kind, path, line, text, body?}]}。body: true でいちばん上の定義の中身も", args: WHERE, ro: true },
+            Tool { name: "outline", desc: "ファイルの中の定義の一覧 (行の番号、種類、名前、字下げ)。ファイルをぜんぶ読まずに形がわかる。{path, items: [{line, kind, name, indent}]}", args: OUTLINE, ro: true },
         ],
     };
     aish_plugin::run(spec, |ev, v| match ev {

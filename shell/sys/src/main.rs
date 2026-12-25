@@ -63,7 +63,7 @@ use measure::{bkl, strace};
 use memfs::{fs, mem};
 use part::part;
 use procs::procs;
-use state::{do_, get, tune};
+use state::{do_, get, no_aios, tune};
 use summary::{key, summary};
 use threads::{hang, stack, threads, watch};
 use trace::trace;
@@ -179,28 +179,28 @@ fn main() {
         hooks: &["key"],
         keys: &[("M-s", "sys")],
         tools: &[
-            Tool { name: "health", desc: "いまの見たて (aios health --json): サービスのしくじり、ディスクとメモリの足りなさ、BKL の取りわすれ、カーネルのヒープと oom、ディスクを待って固まったスレッド、試している新しいカーネル、ファイアウォールの確かめ待ち、apply のしくじり、新しい版のあるパッケージ。1 つずつ status (ok / info / warn / crit)、what、hint (次に使う道具)。まずここを見る", args: NONE },
-            Tool { name: "get", desc: "aios の状態の木 (aios get --json と同じ)。health host kernel mem disk proc service pkg net user boot log。path で一部だけ", args: GET },
-            Tool { name: "do", desc: "aiosd (root) に頼んで aios を変える: サービスの start/stop/restart/enable/disable、パッケージの install/remove/upgrade/refresh、reboot/poweroff、apply / rollback (/etc/aios.json)、confirm (confirm つきの apply で入れたファイアウォールを残す)。root と wheel の人だけ。したことは /var/log/aiosd.log に残る", args: DO },
-            Tool { name: "diff", desc: "/etc/aios.json (望む状態) といまのちがいと、そろえる手順 (aios diff。動かさない)。そろえるのは do の apply", args: DIFF },
-            Tool { name: "tune", desc: "sysctl の値を順に変えて cmd を n 回ずつ動かし、かかった時間のまんなか (ms) でくらべる (aios tune。root で。終わったら元の値に戻す)。apply でいちばん速かった値を /etc/aios.json に書いて apply。50 秒をこえそうなら run の bg で sudo aios tune NAME=V1,V2 -- CMD", args: TUNE },
-            Tool { name: "sys", desc: "aios のまとめ: カーネル、起きてからの時間、CPU、メモリ、スワップ、ディスク、CPU を使っているプロセス、BKL、カーネルの新しいメッセージ", args: NONE },
-            Tool { name: "procs", desc: "プロセスの一覧 (pid ppid 状態 スレッド CPU 秒 メモリ 名前)。sort: cpu / mem", args: PROCS },
-            Tool { name: "kmsg", desc: "カーネルのメッセージ (dmesg。[起動からの秒] つき)。grep で絞れる", args: KMSG },
-            Tool { name: "log", desc: "サービスのログ (/var/log/UNIT.log)。unit がなければログのある一覧", args: LOG },
-            Tool { name: "bkl", desc: "cmd を動かして、そのあいだの大きなロック (BKL) の統計 (CPU ごとの待ち・持ち、長く持ったシステムコール)。cmd がなければ今の値", args: RUN },
-            Tool { name: "threads", desc: "スレッドの一覧 (/proc/ai/threads): tid pid 名前 状態 最後のシステムコール 走った回数。眠っていれば slept_s (眠りつづけている秒) と wait: futex (アドレス、待つ値、いまの値) / poll (見張っている fd と、それが何か・読めるか・残っているバイト) / chan", args: THREADS },
-            Tool { name: "hang", desc: "プロセスがなぜ止まっているかを調べる: 長く眠っているスレッドと待っているもの、読まれずに残っているデータのある fd、futex をみな起こしても同じところで眠りなおすか (起こしが消えたのか、だれも起こしていないのか)、見立て (hints)。pid も name もなければ、みなを起こさずに見てあやしいものだけ ({checked, suspects: [{pid, name, hints}]})", args: HANG },
-            Tool { name: "stack", desc: "スレッドの呼び出しの並び (いちばん上から)。ファイルの .eh_frame でたどり、CFI のないところ (musl の libc) はスタックから戻り先を探す (how: pc / cfi / lr / scan)。名前は .symtab か .dynsym、名前のないもの (strip した libxul など) は、その関数のあたりで使っている文字列 (strings_near) を手がかりに", args: STACK },
-            Tool { name: "watch", desc: "aiwatch (カーネルの見張りのサービス) がいま見つけているもの (active) と最近の記録 (log)。kind: lost_wakeup_poll / lost_wakeup_futex (起こしが消えた: カーネルのまちがいかも) / wake_storm (起こしすぎ) / bkl_busy (大きなロックの混雑) / fan_loud (ファンが速い) / resolved。stack_file はそのときのスタック (stack ツールの file で)", args: WATCH },
-            Tool { name: "strace", desc: "cmd を動かして、そのプロセス (name) のシステムコールを返す (名前(引数 3 つ) = 答え)", args: STRACE },
-            Tool { name: "mem", desc: "メモリの中 (/proc/ai/mem): RAM の空き、カーネルのヒープ (使っている、いちばん多かった、空きのかたまり、取れなかった回数)、ページキャッシュ (ページの数、ファイルごと、読みそこねた数、捨てた数)、MAP_SHARED のページ、tmpfs、スワップ、ページフォルト、メモリを多く使っているプロセス。text はまとめ、ほかはそのままの数 (ページは 4 KiB)。root か wheel の人だけ", args: MEM },
-            Tool { name: "fail", desc: "わざとしくじらせる (フォルト注入。/proc/ai/ctl の fail): cmd のプロセス (name か pid) のシステムコール (syscall か all) を、動かさずに -errno (ENOMEM など) にする、またはカーネルの物理ページ (page: そのプロセスが out of memory で殺される) やヒープ (heap: 耐えるところで、そのシステムコールが ENOMEM。oom: 耐えないところで、予備から渡って次のシステムコールで oom がいちばん大きなプロセスを殺す。-snapshot の VM で) を取れないことに、ディスクへの書き出し (io) を EIO にして、プログラムとカーネルがどう耐えるかを見る。times 回しくじらせたら効かなくなる。hits は効いた数。root か wheel の人だけ", args: FAIL },
-            Tool { name: "delta", desc: "cmd を動かした前と後の、カーネルの中の数のちがい (/proc/ai/mem、/proc/ai/fs、/proc/bkl): ページキャッシュ (ページ、読みそこね、捨てた)、ヒープ (使っている、いちばん多かった、取れなかった)、tmpfs、スワップ、ページフォルト、ext4 のブロックキャッシュ (当たり、外れ、まとめ読み、捨てた、書き出し)、パスの覚え (当たり、外れ)、開いているファイル、区画ごとのディスクの読み書き、大きなロック。そのコマンドがカーネルに何をさせたかがわかる。root か wheel の人だけ", args: DELTA },
-            Tool { name: "part", desc: "カーネルの切れるところ (kernel.json の off のあるもの: extra、quirk と core の ns・vdso) のいまの様子 (/proc/ai/parts: 切ってあるか、動かしたまま変えられるか)。name と off で、動かしたまま切る (システムコールは ENOSYS、quirk は手当てをしない) か入れる: 入れずに作った Linux のようにしてプログラムを動かし、戻せる。装置と aiproc は起動のときだけ (vm start の off か box)。root か wheel の人だけ", args: PART },
-            Tool { name: "trace", desc: "カーネルの中の出来事 (/proc/ai/trace): cmd を動かしているあいだの、システムコールの入りと出 (かかった時間)、スレッドの切りかえ、眠りと起こし (待った時間、起こされてから走るまで)、割り込み、ディスクの読み書き、ページフォルトを記録して、スレッドごと、システムコールごと (回数、合計、最大)、遅かった順、ディスク、割り込みにまとめる (text)。events は終わりの limit こ (t は起動からの ns、c は CPU、p は tid、k は sys/ret/switch/sleep/wake/irq/blk/blkdone/fault/exec/exit)。cmd がなければ、いま記録にあるもの (ctl の trace on で始めたもの)。root か wheel の人だけ", args: TRACE },
-            Tool { name: "fw", desc: "ファイアウォール (nftables) のいまの様子 (/proc/ai/fw): 基の鎖 (フック、priority、policy、通った数、policy まで来た数) と決まり (handle、当たった数 (counter がなくても)、さいごに当たってからの ms、短い式)、集まりの要素の数、落としたもの (新しい順: いつ、フック、口、proto、送り元とあて先、TCP のフラグ、どの決まりか (handle か policy)、reject、出したソケットの uid)、conntrack (数、状態ごと、ct: true でつながり)。trace: パケットを流さずに、いまの決まりでどこを通ってどうなるかを決まりごとに (つながらない・届かないわけを探すとき)。root か wheel の人だけ", args: FW },
-            Tool { name: "fs", desc: "ファイルシステムの中 (/proc/ai/fs): マウントごとの様子 (ext4 はブロックキャッシュの数と当たり・外れ・捨てた数、まだ書いていないブロック、書き出した回数、ジャーナル、inode と名前の覚え、空き。tmpfs はページ)、パスの覚え (数、当たり・外れ、捨てた回数)、開いているファイルの数、区画ごとのディスクの読み書き。text はまとめ、ほかはそのままの数。root か wheel の人だけ", args: NONE },
+            Tool { name: "health", desc: "いまの見たて (aios health --json): サービスのしくじり、ディスクとメモリの足りなさ、BKL の取りわすれ、カーネルのヒープと oom、ディスクを待って固まったスレッド、試している新しいカーネル、ファイアウォールの確かめ待ち、apply のしくじり、新しい版のあるパッケージ。1 つずつ status (ok / info / warn / crit)、what、hint (次に使う道具)。まずここを見る", args: NONE, ro: true },
+            Tool { name: "get", desc: "aios の状態の木 (aios get --json と同じ)。health host kernel mem disk proc service pkg net user boot log。path で一部だけ", args: GET, ro: true },
+            Tool { name: "do", desc: "aiosd (root) に頼んで aios を変える: サービスの start/stop/restart/enable/disable、パッケージの install/remove/upgrade/refresh、reboot/poweroff、apply / rollback (/etc/aios.json)、confirm (confirm つきの apply で入れたファイアウォールを残す)。root と wheel の人だけ。したことは /var/log/aiosd.log に残る", args: DO, ro: false },
+            Tool { name: "diff", desc: "/etc/aios.json (望む状態) といまのちがいと、そろえる手順 (aios diff。動かさない)。そろえるのは do の apply", args: DIFF, ro: true },
+            Tool { name: "tune", desc: "sysctl の値を順に変えて cmd を n 回ずつ動かし、かかった時間のまんなか (ms) でくらべる (aios tune。root で。終わったら元の値に戻す)。apply でいちばん速かった値を /etc/aios.json に書いて apply。50 秒をこえそうなら run の bg で sudo aios tune NAME=V1,V2 -- CMD", args: TUNE, ro: false },
+            Tool { name: "sys", desc: "aios のまとめ: カーネル、起きてからの時間、CPU、メモリ、スワップ、ディスク、CPU を使っているプロセス、BKL、カーネルの新しいメッセージ", args: NONE, ro: true },
+            Tool { name: "procs", desc: "プロセスの一覧 (pid ppid 状態 スレッド CPU 秒 メモリ 名前)。sort: cpu / mem", args: PROCS, ro: true },
+            Tool { name: "kmsg", desc: "カーネルのメッセージ (dmesg。[起動からの秒] つき)。grep で絞れる", args: KMSG, ro: true },
+            Tool { name: "log", desc: "サービスのログ (/var/log/UNIT.log)。unit がなければログのある一覧", args: LOG, ro: true },
+            Tool { name: "bkl", desc: "cmd を動かして、そのあいだの大きなロック (BKL) の統計 (CPU ごとの待ち・持ち、長く持ったシステムコール)。cmd がなければ今の値", args: RUN, ro: false },
+            Tool { name: "threads", desc: "スレッドの一覧 (/proc/ai/threads): tid pid 名前 状態 最後のシステムコール 走った回数。眠っていれば slept_s (眠りつづけている秒) と wait: futex (アドレス、待つ値、いまの値) / poll (見張っている fd と、それが何か・読めるか・残っているバイト) / chan", args: THREADS, ro: true },
+            Tool { name: "hang", desc: "プロセスがなぜ止まっているかを調べる: 長く眠っているスレッドと待っているもの、読まれずに残っているデータのある fd、futex をみな起こしても同じところで眠りなおすか (起こしが消えたのか、だれも起こしていないのか)、見立て (hints)。pid も name もなければ、みなを起こさずに見てあやしいものだけ ({checked, suspects: [{pid, name, hints}]})", args: HANG, ro: false },
+            Tool { name: "stack", desc: "スレッドの呼び出しの並び (いちばん上から)。ファイルの .eh_frame でたどり、CFI のないところ (musl の libc) はスタックから戻り先を探す (how: pc / cfi / lr / scan)。名前は .symtab か .dynsym、名前のないもの (strip した libxul など) は、その関数のあたりで使っている文字列 (strings_near) を手がかりに", args: STACK, ro: true },
+            Tool { name: "watch", desc: "aiwatch (カーネルの見張りのサービス) がいま見つけているもの (active) と最近の記録 (log)。kind: lost_wakeup_poll / lost_wakeup_futex (起こしが消えた: カーネルのまちがいかも) / wake_storm (起こしすぎ) / bkl_busy (大きなロックの混雑) / fan_loud (ファンが速い) / resolved。stack_file はそのときのスタック (stack ツールの file で)", args: WATCH, ro: true },
+            Tool { name: "strace", desc: "cmd を動かして、そのプロセス (name) のシステムコールを返す (名前(引数 3 つ) = 答え)", args: STRACE, ro: false },
+            Tool { name: "mem", desc: "メモリの中 (/proc/ai/mem): RAM の空き、カーネルのヒープ (使っている、いちばん多かった、空きのかたまり、取れなかった回数)、ページキャッシュ (ページの数、ファイルごと、読みそこねた数、捨てた数)、MAP_SHARED のページ、tmpfs、スワップ、ページフォルト、メモリを多く使っているプロセス。text はまとめ、ほかはそのままの数 (ページは 4 KiB)。root か wheel の人だけ", args: MEM, ro: true },
+            Tool { name: "fail", desc: "わざとしくじらせる (フォルト注入。/proc/ai/ctl の fail): cmd のプロセス (name か pid) のシステムコール (syscall か all) を、動かさずに -errno (ENOMEM など) にする、またはカーネルの物理ページ (page: そのプロセスが out of memory で殺される) やヒープ (heap: 耐えるところで、そのシステムコールが ENOMEM。oom: 耐えないところで、予備から渡って次のシステムコールで oom がいちばん大きなプロセスを殺す。-snapshot の VM で) を取れないことに、ディスクへの書き出し (io) を EIO にして、プログラムとカーネルがどう耐えるかを見る。times 回しくじらせたら効かなくなる。hits は効いた数。root か wheel の人だけ", args: FAIL, ro: false },
+            Tool { name: "delta", desc: "cmd を動かした前と後の、カーネルの中の数のちがい (/proc/ai/mem、/proc/ai/fs、/proc/bkl): ページキャッシュ (ページ、読みそこね、捨てた)、ヒープ (使っている、いちばん多かった、取れなかった)、tmpfs、スワップ、ページフォルト、ext4 のブロックキャッシュ (当たり、外れ、まとめ読み、捨てた、書き出し)、パスの覚え (当たり、外れ)、開いているファイル、区画ごとのディスクの読み書き、大きなロック。そのコマンドがカーネルに何をさせたかがわかる。root か wheel の人だけ", args: DELTA, ro: false },
+            Tool { name: "part", desc: "カーネルの切れるところ (kernel.json の off のあるもの: extra、quirk と core の ns・vdso) のいまの様子 (/proc/ai/parts: 切ってあるか、動かしたまま変えられるか)。name と off で、動かしたまま切る (システムコールは ENOSYS、quirk は手当てをしない) か入れる: 入れずに作った Linux のようにしてプログラムを動かし、戻せる。装置と aiproc は起動のときだけ (vm start の off か box)。root か wheel の人だけ", args: PART, ro: false },
+            Tool { name: "trace", desc: "カーネルの中の出来事 (/proc/ai/trace): cmd を動かしているあいだの、システムコールの入りと出 (かかった時間)、スレッドの切りかえ、眠りと起こし (待った時間、起こされてから走るまで)、割り込み、ディスクの読み書き、ページフォルトを記録して、スレッドごと、システムコールごと (回数、合計、最大)、遅かった順、ディスク、割り込みにまとめる (text)。events は終わりの limit こ (t は起動からの ns、c は CPU、p は tid、k は sys/ret/switch/sleep/wake/irq/blk/blkdone/fault/exec/exit)。cmd がなければ、いま記録にあるもの (ctl の trace on で始めたもの)。root か wheel の人だけ", args: TRACE, ro: false },
+            Tool { name: "fw", desc: "ファイアウォール (nftables) のいまの様子 (/proc/ai/fw): 基の鎖 (フック、priority、policy、通った数、policy まで来た数) と決まり (handle、当たった数 (counter がなくても)、さいごに当たってからの ms、短い式)、集まりの要素の数、落としたもの (新しい順: いつ、フック、口、proto、送り元とあて先、TCP のフラグ、どの決まりか (handle か policy)、reject、出したソケットの uid)、conntrack (数、状態ごと、ct: true でつながり)。trace: パケットを流さずに、いまの決まりでどこを通ってどうなるかを決まりごとに (つながらない・届かないわけを探すとき)。root か wheel の人だけ", args: FW, ro: true },
+            Tool { name: "fs", desc: "ファイルシステムの中 (/proc/ai/fs): マウントごとの様子 (ext4 はブロックキャッシュの数と当たり・外れ・捨てた数、まだ書いていないブロック、書き出した回数、ジャーナル、inode と名前の覚え、空き。tmpfs はページ)、パスの覚え (数、当たり・外れ、捨てた回数)、開いているファイルの数、区画ごとのディスクの読み書き。text はまとめ、ほかはそのままの数。root か wheel の人だけ", args: NONE, ro: true },
         ],
     };
     aish_plugin::run(spec, |ev, v| match ev {
@@ -223,13 +223,13 @@ fn main() {
                             .collect();
                         json!({ "text": text, "status": v["status"], "summary": v["summary"], "checks": v["checks"] })
                     }
-                    Err(e) => error(format!("aios: {}", e)),
+                    Err(e) => no_aios(e),
                 },
                 "get" => get(a),
                 "do" => do_(a),
                 "diff" => match Command::new("aios").arg("diff").output() {
                     Ok(o) => json!({ "status": o.status.code().unwrap_or(-1), "text": String::from_utf8_lossy(&o.stdout), "err": String::from_utf8_lossy(&o.stderr) }),
-                    Err(e) => error(format!("aios: {}", e)),
+                    Err(e) => no_aios(e),
                 },
                 "tune" => tune(a),
                 "sys" => summary(),

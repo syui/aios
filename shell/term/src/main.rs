@@ -46,6 +46,7 @@ fn main() {
             name: "term",
             desc: "画面に開いている aiterm の窓を使う: open で開く、cmd でコマンドを動かして終わるまで待つ ({status, ms, out})、keys を打つ、wait の字が出るまで待つ。何もなければ見るだけ。cmd のほかの答えは {line, col (カーソル), fullscreen? (vim など), shell? (prompt more running), text (見えている画面。同じ行の続きは 1 行に (xN) と)}。窓がいくつもあって window がなければ、その一覧。長い文を vim に書くなら、ツール vim で",
             args: TERM,
+            ro: false,
         }],
     };
     aish_plugin::run(spec, |ev, v| match ev {

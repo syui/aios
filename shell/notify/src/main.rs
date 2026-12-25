@@ -24,6 +24,7 @@ fn main() {
             name: "notify",
             desc: "この機械の画面の右上 (aiwm のバーの下) に、知らせのカードを出す。配信のコメントや、仕事の区切りを見せるのに。ふつうは 8 秒で消え、録画中と配信中は live のものだけが出て、時間では消えない。何も渡さなければ、いまのようす ({card (出ているもの), on_air, quiet, unread, me})",
             args: NOTIFY,
+            ro: false,
         }],
     };
     aish_plugin::run(spec, |ev, v| match ev {

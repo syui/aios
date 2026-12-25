@@ -40,12 +40,13 @@ fn main() {
         hooks: &["key", "chpwd", "preexec", "precmd"],
         keys: &[("C-r", "history"), ("C-f", "file"), ("C-g", "grep"), ("C-o", "recent"), ("C-j", "dir"), ("C-k", "cdup"), ("C-p C-p", "copy")],
         tools: &[
-            Tool { name: "history", desc: "aish の履歴 (人が打ったコマンド) を新しい順に。{items: [...]}", args: QUERY },
-            Tool { name: "dirs", desc: "最近 cd したディレクトリを新しい順に。{items: [...]}", args: QUERY },
+            Tool { name: "history", desc: "aish の履歴 (人が打ったコマンド) を新しい順に。{items: [...]}", args: QUERY, ro: true },
+            Tool { name: "dirs", desc: "最近 cd したディレクトリを新しい順に。{items: [...]}", args: QUERY, ro: true },
             Tool {
                 name: "paths",
                 desc: "コマンドで使ったファイルとディレクトリを、使った回数 × 新しさの順に。{items: [{path, kind, score, time}]}",
                 args: PATHS,
+                ro: true,
             },
         ],
     };

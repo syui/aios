@@ -30,6 +30,7 @@ fn main() {
             name: "fetch",
             desc: "url (か file) の中身を取ってくる (curl)。JSON なら path (.a.b[0].c、.items[].name) で取り出し、fields で配列の 1 つずつを 1 行 (name=x  status=y) に。{status, type, text}。curl | python3 -c json のかわり",
             args: FETCH,
+            ro: false,
         }],
     };
     aish_plugin::run(spec, |ev, v| match ev {

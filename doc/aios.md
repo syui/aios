@@ -32,7 +32,7 @@ AI (Claude の aish、アイ) が aios をつかみ、自分で次の仕事を�
 - **いま (aios health)**: 動いている aios の見たて。サービスのしくじり、ディスクとメモリ、BKL の取りわすれ、カーネルのヒープと
   oom、固まったスレッド、温度とファン、試している新しいカーネル、ファイアウォールの確かめ待ち、apply のしくじり、新しい版のあるパッケージを
   1 つずつ ok / info / warn / crit と、次に使う道具 (hint) で。aish-sys の `health`、`aios health` (終わりの番号 0 / 1 / 2)、
-  `aios get health` (状態の木)
+  `aios get health` (状態の木)。`aish --mcp` は、つながったときに warn と crit を AI に知らせる (doc/aish.md)
 - **毎日 (改善の種の報告)**: CI (.github/workflows/pkg.yml の report、毎日と手で) の `aish-pkg report` が、パッケージ (新しい版、
   タグだけで tarball のまだないもの、直っていない CVE、見られなかった配布元)、Linux (kernel.org の安定版と mainline が手本の
   test/sysdiff/linux.sum より新しければ: 答えあわせのしなおし)、CI (main の unix がしくじっていれば)、課題 (doc/todo.json の open と

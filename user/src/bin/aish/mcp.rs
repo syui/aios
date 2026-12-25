@@ -81,6 +81,10 @@ const OUT_INPUT: &str = r#"{"type":"object","properties":{
 "to":{"type":"integer","description":"何行目まで"},
 "limit":{"type":"integer","description":"返す行はいくつまで (既定 200)"}}}"#;
 
+/// run の前と後を見るプラグイン (aish-edit。フック run) があるときだけ言うこと: run の説明と、instructions に足す
+const CHANGED_DESC: &str = "。git のリポジトリの中で変えたファイルは changed に (A 作った M 変えた D 消した。.gitignore のものと bg はのぞく)、undo で run の前に戻せる";
+const CHANGED_HELP: &str = "run がリポジトリの中で変えたファイルは答えの changed に出て、undo で run の前に戻せます (コミットしていない変更を消してしまったときも)。";
+
 const PROTOCOL: &str = "2025-06-18";
 
 const RUN_INPUT: &str = r#"{"type":"object","properties":{
@@ -302,7 +306,7 @@ impl Shell {
                     "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL),
                     "capabilities": { "tools": { "listChanged": true } },
                     "serverInfo": { "name": "aish", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": INSTRUCTIONS,
+                    "instructions": format!("{}{}{}", INSTRUCTIONS, if self.plugins.wants("run") { CHANGED_HELP } else { "" }, briefing()),
                 })),
                 "ping" => Ok(json!({})),
                 "tools/list" => Ok(json!({ "tools": self.mcp_tools() })),
@@ -325,7 +329,7 @@ impl Shell {
     fn mcp_tools(&self) -> Vec<Value> {
         let mut tools = vec![json!({
             "name": "run",
-            "description": "aish でシェルの行を動かす。答えは {status, out, err, ms, pwd}。cd や変数は次の run に残る",
+            "description": format!("aish でシェルの行を動かす。答えは {{status, out, err, ms, pwd}}。cd や変数は次の run に残る{}", if self.plugins.wants("run") { CHANGED_DESC } else { "" }),
             "inputSchema": serde_json::from_str::<Value>(RUN_INPUT).unwrap(),
         }), json!({
             "name": "job",
@@ -335,10 +339,12 @@ impl Shell {
             "name": "out",
             "description": "run や job で長すぎて切った出力 (答えに out_id がある) を、もう一度動かさずに読む。grep で行を探すか、from / to で行の番号のところを。{id, lines, text}",
             "inputSchema": serde_json::from_str::<Value>(OUT_INPUT).unwrap(),
+            "annotations": { "readOnlyHint": true },
         }), json!({
             "name": "check",
             "description": "aish のつながりの様子: 版、起きてからの時間、プラグインが生きているか、ツールの引数の形がこわれていないか、ソースがバイナリより新しいもの (ビルドが要る)。ビルドしなおしたものには次のツールで自分で入れかわる。problems が空なら ok",
             "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true },
         })];
         if have_aibox() {
             tools.push(json!({
@@ -351,11 +357,15 @@ impl Shell {
             if tools.iter().any(|x| x["name"] == t["name"]) {
                 continue;
             }
-            tools.push(json!({
+            let mut tool = json!({
                 "name": t["name"],
                 "description": format!("{} (aish-{})", t["description"].as_str().unwrap_or(""), plugin),
                 "inputSchema": if t["input"].is_object() { t["input"].clone() } else { json!({ "type": "object" }) },
-            }));
+            });
+            if t["ro"] == true {
+                tool["annotations"] = json!({ "readOnlyHint": true });
+            }
+            tools.push(tool);
         }
         tools
     }
@@ -626,6 +636,8 @@ impl Shell {
         // プラグインには人が打ったときと同じように知らせる (aish-pick が使ったパスを覚える)
         let pwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
         self.plugins.tell("preexec", json!({ "line": cmd.trim_end_matches('\n'), "pwd": pwd }));
+        // 前の様子を見てもらう (aish-edit: 変えたファイルを答えに添え、undo で戻せるように)。まにあわなければ、後も聞かない
+        let seen = self.plugins.ask("run", json!({ "cmd": cmd, "pwd": pwd })).unwrap_or_default();
         let t0 = std::time::Instant::now();
         profile_new(true);
         let mut status = self.run_source(cmd, "run");
@@ -684,6 +696,19 @@ impl Shell {
             r["hint"] = json!(format!("aish runs in a sandbox (aibox, landlock): writable only under {}. sudo does not work inside; root actions go through `aios do`", w));
         }
         self.plugins.tell("precmd", json!({ "status": status }));
+        let after = if seen["watch"] == true { self.plugins.ask("ran", json!({ "status": status, "pwd": r["pwd"] })) } else { None };
+        for k in ["changed", "head", "note"] {
+            if let Some(x) = after.as_ref().unwrap_or(&seen).get(k) {
+                r[k] = x.clone();
+            }
+        }
+        // うしろのジョブが変えたものも、まざって見える
+        if r.get("changed").is_some() {
+            let jobs: Vec<u64> = JOBS.lock().map(|j| j.iter().filter(|x| x.done.is_none()).map(|x| x.id).collect()).unwrap_or_default();
+            if !jobs.is_empty() {
+                r["note"] = json!(format!("job {:?} was running too: some of changed may be its work (undo takes them all back)", jobs));
+            }
+        }
         r
     }
 
@@ -1091,6 +1116,56 @@ pub fn render_split(r: &Value) -> (String, String) {
         Some((text, meta)) if meta.starts_with('{') => (format!("{}\n", text), meta.to_string()),
         _ => (s, String::new()),
     }
+}
+
+/// つながったときに知らせる、この aios のこと: 気になるところ (aios health の warn と crit) と、砂場の中なら書けるところ。
+/// AI が、何も呼ばないうちから知っているように。aios のコマンドのないところ (開発のマシン) では空。
+/// 長くしない: Claude Code は instructions を 2048 文字で切る
+fn briefing() -> String {
+    let clip = |t: &str, n: usize| -> String { if t.chars().count() > n { t.chars().take(n).chain(['…']).collect() } else { t.to_string() } };
+    let mut s = String::new();
+    if let Some(h) = health() {
+        let bad: Vec<String> = h["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| matches!(c["status"].as_str(), Some("warn" | "crit")))
+            .map(|c| {
+                let f = |k: &str| c[k].as_str().unwrap_or("");
+                let hint = if f("hint").is_empty() { String::new() } else { format!(" → {}", f("hint")) };
+                format!("\n- {} {}: {}", f("status"), f("name"), clip(&format!("{}{}", f("what"), hint), 160))
+            })
+            .collect();
+        s.push_str("\n\nつながったときの aios (aios health): ");
+        if bad.is_empty() {
+            s.push_str("気になるところはありません。");
+        } else {
+            s.push_str(&format!("気になるところが {} つあります。{}", bad.len(), bad.iter().take(4).cloned().collect::<String>()));
+        }
+        if let Some(w) = sandboxed() {
+            s.push_str(&format!("\naish は砂場 (aibox) の中です: 書けるのは {} の下だけで、sudo は効きません。root のする操作 (サービス、パッケージ、設定) は aios do で。", clip(&w, 200)));
+        }
+    }
+    s
+}
+
+/// aios health --json。aios がないか、2 秒で答えなければ None (つながるのを待たせない)
+fn health() -> Option<Value> {
+    let mut c = std::process::Command::new("aios").args(["health", "--json"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().ok()?;
+    let mut o = c.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut o, &mut b);
+        let _ = tx.send(b);
+    });
+    let b = rx.recv_timeout(std::time::Duration::from_secs(2));
+    if b.is_err() {
+        let _ = c.kill();
+    }
+    // 終わりの番号は見たて (warn 1、crit 2) なので見ない
+    let _ = c.wait();
+    serde_json::from_slice(&b.ok()?).ok()
 }
 
 /// 砂場の中なら、書けるところ (aibox の AIBOX_WRITE。なければ「決まったところ」)

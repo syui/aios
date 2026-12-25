@@ -38,8 +38,16 @@ pub(crate) fn tune(a: &Value) -> Value {
             }
             r
         }
-        Err(e) => error(format!("aios: {}", e)),
+        Err(e) => no_aios(e),
     }
+}
+
+/// aios のコマンドを起こせなかった。ないなら、この機械は aios でない (開発のマシンなど)
+pub(crate) fn no_aios(e: std::io::Error) -> Value {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return error("no aios command here: this machine is not aios. In the VM (aish-vm): vm start, then vm run `aios health`");
+    }
+    error(format!("aios: {}", e))
 }
 
 pub(crate) fn get(a: &Value) -> Value {
@@ -56,7 +64,7 @@ pub(crate) fn get(a: &Value) -> Value {
             Err(e) => error(format!("aios get: {}", e)),
         },
         Ok(o) => error(String::from_utf8_lossy(&o.stderr).trim().to_string()),
-        Err(e) => error(format!("aios: {} (aios の base パッケージのコマンド)", e)),
+        Err(e) => no_aios(e),
     }
 }
 
@@ -65,6 +73,7 @@ pub(crate) fn do_(a: &Value) -> Value {
     use std::io::BufRead;
     let mut c = match std::os::unix::net::UnixStream::connect("/run/aiosd.sock") {
         Ok(c) => c,
+        Err(e) if !crate::aios() => return no_aios(e),
         Err(e) => return error(format!("/run/aiosd.sock: {} (aiosd is not running: sudo systemctl enable --now aiosd)", e)),
     };
     let mut line = String::new();

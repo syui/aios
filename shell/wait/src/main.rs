@@ -28,6 +28,7 @@ fn main() {
             name: "wait",
             desc: "pid が終わる / path に text が出る (text がなければ path ができる) / port が開く、まで待つ。どれか 1 つ。{ok, ms, line?}。50 秒までに起きなければ {ok: false, running: true} なので、もう一度呼ぶ",
             args: WAIT,
+            ro: false,
         }],
     };
     aish_plugin::run(spec, |ev, v| match ev {

@@ -41,6 +41,10 @@ pub struct Tool {
     pub desc: &'static str,
     /// 引数 (hello で JSON Schema にして送る: [`schema`])
     pub args: &'static [Arg],
+    /// 見るだけ (ファイルも、aios の様子も変えない) で、すぐ答えるもの。MCP の readOnlyHint になる: Claude Code は、これの
+    /// ついたものを、計画だけ立てるとき (plan mode) にも使い、いくつもいっしょに呼ぶ。aish は 1 つずつ答えるので、見るだけでも
+    /// 長く待つもの (wait、ci) にはつけない (いっしょに呼ばれたものが、うしろで時間切れになる)
+    pub ro: bool,
 }
 
 /// 引数の型 (JSON Schema の type。配列なら items も)
@@ -149,7 +153,7 @@ pub fn run(spec: Spec, mut f: impl FnMut(&str, &Value) -> Value) {
             let tools: Vec<Value> = spec
                 .tools
                 .iter()
-                .map(|t| json!({ "name": t.name, "description": t.desc, "input": schema(t.args) }))
+                .map(|t| json!({ "name": t.name, "description": t.desc, "input": schema(t.args), "ro": t.ro }))
                 .collect();
             json!({ "name": spec.name, "version": VERSION, "hooks": spec.hooks, "keys": keys, "tools": tools })
         } else {

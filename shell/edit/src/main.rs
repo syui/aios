@@ -7,13 +7,17 @@
 //   lines  行の番号で置きかえる / 入れる / 消す (old でいまの中身を確かめられる)
 //   hit    grep で見つけた n 番のまわりを読む (パスも行もいらない)
 //   each   grep で見つけた行 (only で番号をしぼる) だけを置きかえる。grep のあと変わった行は飛ばす
-//   undo   edit / write / sed / lines / each のまえに戻す (each は何ファイルでも 1 回で)
+//   undo   edit / write / sed / lines / each と、aish --mcp の run のまえに戻す (each と run は何ファイルでも 1 回で)
+// aish --mcp の run が変えたファイルを見て、答えに添える (ran.rs)
 // grep の答えは、よく使うファイル (aish-pick の paths) のものが先で、見つけた行に番号 n がつく
 // aish --mcp で Claude が使う。取り消すための写しはこのプログラムのメモリーにだけ持つ
 // (ディスクに書かないので、リポジトリやイメージに入ることはない。aish が終わると消える)
+mod ran;
+
 use aish_plugin::Ty::*;
 use aish_plugin::{Arg, Spec, Tool, Value, arg, error, fit::fit, json, s};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const READ: &[Arg] = &[
     arg("path", Str, "ファイル (ディレクトリなら中の名前の一覧)"),
@@ -94,8 +98,9 @@ const EACH: &[Arg] = &[
     arg("subs", Objs(SUB), "いくつも置きかえるとき (pattern replace のかわりに)。行ごとに順にあてる"),
 ];
 
-/// 取り消すための写しの数
+/// 取り消すための写し: 何回ぶんと、何バイト (古いものから捨てる。いちばん新しい 1 回は、大きくても残す)
 const KEEP: usize = 100;
+const KEEP_BYTES: usize = 32 << 20;
 
 /// いまの呼び出しの組 (tool が来るたびに 1 つ進める)
 static GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -110,41 +115,68 @@ struct Hit {
     text: String,
 }
 
-/// 変える前のファイル (なかったなら None)
+/// 変える前のもの
+enum Was {
+    /// なかった
+    None,
+    /// 中身だけ (edit など。リンクなら、その先のもの)
+    Bytes(Vec<u8>),
+    /// 中身と mode (run)
+    File(Vec<u8>, u32),
+    Link(PathBuf),
+    /// コミットにあるものと同じ (リポジトリ, コミット)
+    Git(Rc<PathBuf>, Rc<str>),
+}
+
+/// 変える前のファイル
 struct Snap {
-    /// 1 回の呼び出しで変えたもの (each は何ファイルでも同じ組。undo は組ごと戻す)
+    /// 1 回の呼び出しで変えたもの (each と run は何ファイルでも同じ組。undo は組ごと戻す)
     group: u64,
     path: PathBuf,
-    before: Option<Vec<u8>>,
-    /// write が作ったディレクトリ (深いものが先。undo で空なら消す)
+    before: Was,
+    /// 作ったディレクトリ (深いものが先。undo で空なら消す)
     dirs: Vec<PathBuf>,
+    /// run のもの: 動かした行と、終わったときのファイルの印 (そのあとで変わっていないかを見る)、消してはいけないか
+    run: Option<Rc<str>>,
+    after: Option<u64>,
+    keep: bool,
+    /// run のあとで変わっていたので、undo が残したもの (パスを言われたら戻す)
+    passed: bool,
 }
 
 fn main() {
     let spec = Spec {
         name: "edit",
-        hooks: &[],
+        hooks: &["run", "ran"],
         keys: &[],
         tools: &[
-            Tool { name: "read", desc: "ファイルを行の番号つきで読む。{path, lines (全部の行数), text}。paths でいくつもまとめて ({files: [...]}、\"a.rs:10-40\" で行の範囲)。ディレクトリなら {dir: true, entries}", args: READ },
-            Tool { name: "edit", desc: "ファイルの old をぴったり new に置きかえる (字下げだけのちがいは、ファイルに合わせる: note)。old が見つからないか、いくつもある (all でない) ならしくじる。edits に path をつけるといくつものファイルを 1 回で ({files: [...]})。undo で戻せる (1 回でみな)", args: EDIT },
-            Tool { name: "write", desc: "ファイルをまるごと書く (なければディレクトリごと作る)。undo で戻せる", args: WRITE },
-            Tool { name: "grep", desc: "ファイルかディレクトリの下から行の番号つきで探す (ripgrep があればそれで)。{matches: [{path, line, text, ctx?}], count, truncated, engine}。見つけた行には番号 n (行の前の 1 2 3。- は ctx の前後の行) がつき、hit でそのまわりを読める", args: GREP },
-            Tool { name: "sed", desc: "文字か正規表現で置きかえる (lines で行の範囲、count で数を確かめる)。{path, replaced, lines}。undo で戻せる", args: SED },
-            Tool { name: "lines", desc: "行の番号で置きかえる / 入れる (insert) / 消す (text なし)。old でいまの中身を確かめる。undo で戻せる", args: LINES },
-            Tool { name: "hit", desc: "grep の n 番のまわりを行の番号つきで読む。{n, path, line, text}", args: HIT },
-            Tool { name: "each", desc: "grep で見つけた行だけを置きかえる (only で番号をしぼる)。grep のあとで変わった行は飛ばす。undo 1 回で全部戻る。{changed: [{n, path, line, text}], skipped: [{n, why}]}", args: EACH },
-            Tool { name: "undo", desc: "edit / write / sed / lines / each のまえに戻す (each は 1 回で全部。aish が動いているあいだの 100 回まで)", args: UNDO },
+            Tool { name: "read", desc: "ファイルを行の番号つきで読む。{path, lines (全部の行数), text}。paths でいくつもまとめて ({files: [...]}、\"a.rs:10-40\" で行の範囲)。ディレクトリなら {dir: true, entries}", args: READ, ro: true },
+            Tool { name: "edit", desc: "ファイルの old をぴったり new に置きかえる (字下げだけのちがいは、ファイルに合わせる: note)。old が見つからないか、いくつもある (all でない) ならしくじる。edits に path をつけるといくつものファイルを 1 回で ({files: [...]})。undo で戻せる (1 回でみな)", args: EDIT, ro: false },
+            Tool { name: "write", desc: "ファイルをまるごと書く (なければディレクトリごと作る)。undo で戻せる", args: WRITE, ro: false },
+            Tool { name: "grep", desc: "ファイルかディレクトリの下から行の番号つきで探す (ripgrep があればそれで)。{matches: [{path, line, text, ctx?}], count, truncated, engine}。見つけた行には番号 n (行の前の 1 2 3。- は ctx の前後の行) がつき、hit でそのまわりを読める", args: GREP, ro: true },
+            Tool { name: "sed", desc: "文字か正規表現で置きかえる (lines で行の範囲、count で数を確かめる)。{path, replaced, lines}。undo で戻せる", args: SED, ro: false },
+            Tool { name: "lines", desc: "行の番号で置きかえる / 入れる (insert) / 消す (text なし)。old でいまの中身を確かめる。undo で戻せる", args: LINES, ro: false },
+            Tool { name: "hit", desc: "grep の n 番のまわりを行の番号つきで読む。{n, path, line, text}", args: HIT, ro: true },
+            Tool { name: "each", desc: "grep で見つけた行だけを置きかえる (only で番号をしぼる)。grep のあとで変わった行は飛ばす。undo 1 回で全部戻る。{changed: [{n, path, line, text}], skipped: [{n, why}]}", args: EACH, ro: false },
+            Tool { name: "undo", desc: "いちばん新しい変更を戻す: edit / write / sed / lines / each と、run が変えたファイル (run の答えの changed。作ったものは消し、消したもの・変えたものはもとに。run のあとでまた変わったものは残して left に)。1 回の呼び出しで変えたものは 1 度に。くり返すと、もっと前へ (aish が動いているあいだの 100 回まで)", args: UNDO, ro: false },
         ],
     };
     let mut snaps: Vec<Snap> = Vec::new();
     let mut hits: Vec<Hit> = Vec::new();
+    let mut watch = ran::Ran::default();
+    let group = || GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     aish_plugin::run(spec, |ev, v| match ev {
+        "run" => watch.before(v),
+        "ran" => {
+            let r = watch.after(v, group(), &mut snaps);
+            trim(&mut snaps);
+            r
+        }
         "tool" => {
-            GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            group();
             let a = &v["args"];
             let path = resolve(s(v, "pwd"), s(a, "path"));
-            match s(v, "name") {
+            let r = match s(v, "name") {
                 "read" => read(s(v, "pwd"), &path, a),
                 "edit" => edit(s(v, "pwd"), &path, a, &mut snaps),
                 "write" => write(&path, s(a, "content").as_bytes(), &mut snaps),
@@ -153,12 +185,36 @@ fn main() {
                 "each" => each(a, &mut hits, &mut snaps),
                 "sed" => sed(&path, a, &mut snaps),
                 "lines" => lines(&path, a, &mut snaps),
-                "undo" => undo(&path, s(a, "path").is_empty(), &mut snaps),
+                "undo" => undo(&path, s(a, "path").is_empty(), s(v, "pwd"), &mut snaps),
                 n => error(format!("{}: no such tool", n)),
-            }
+            };
+            trim(&mut snaps);
+            r
         }
         _ => json!({}),
     });
+}
+
+/// 古い写しを、組ごとに捨てる (組の途中で切ると、undo が一部だけ戻してしまう)
+fn trim(snaps: &mut Vec<Snap>) {
+    let size = |x: &Snap| match &x.before {
+        Was::Bytes(b) | Was::File(b, _) => b.len(),
+        _ => 0,
+    };
+    let (mut n, mut bytes, mut last, mut from) = (0, 0, None, 0);
+    for (i, x) in snaps.iter().enumerate().rev() {
+        bytes += size(x);
+        if last != Some(x.group) {
+            last = Some(x.group);
+            n += 1;
+        }
+        if n > KEEP || n > 1 && bytes > KEEP_BYTES {
+            // この組から前は、みな
+            from = snaps.iter().rposition(|y| y.group == x.group).map_or(i, |k| k) + 1;
+            break;
+        }
+    }
+    snaps.drain(..from);
 }
 
 /// 相対パスはシェルのいまのディレクトリから
@@ -772,7 +828,7 @@ fn each(a: &Value, hits: &mut [Hit], snaps: &mut Vec<Snap>) -> Value {
 }
 
 fn write(path: &Path, content: &[u8], snaps: &mut Vec<Snap>) -> Value {
-    let before = std::fs::read(path).ok();
+    let before = std::fs::read(path).map_or(Was::None, Was::Bytes);
     // なかったディレクトリ (深いものが先)
     let dirs: Vec<PathBuf> = path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !d.exists()).map(Path::to_path_buf).collect();
     if let Some(d) = path.parent()
@@ -783,29 +839,31 @@ fn write(path: &Path, content: &[u8], snaps: &mut Vec<Snap>) -> Value {
     if let Err(e) = std::fs::write(path, content) {
         return error(format!("{}: {}", path.display(), e));
     }
-    let created = before.is_none();
-    snaps.push(Snap { group: GROUP.load(std::sync::atomic::Ordering::Relaxed), path: path.to_path_buf(), before, dirs });
-    if snaps.len() > KEEP {
-        snaps.remove(0);
-    }
+    let created = matches!(before, Was::None);
+    snaps.push(Snap { group: GROUP.load(std::sync::atomic::Ordering::Relaxed), path: path.to_path_buf(), before, dirs, run: None, after: None, keep: false, passed: false });
     json!({ "path": path.display().to_string(), "bytes": content.len(), "created": created })
 }
 
-fn undo(path: &Path, latest: bool, snaps: &mut Vec<Snap>) -> Value {
+fn undo(path: &Path, latest: bool, pwd: &str, snaps: &mut Vec<Snap>) -> Value {
     // path があればそのファイルの最後の変更、なければいちばん新しい組 (each なら何ファイルでも) をみな
     let take: Vec<Snap> = if latest {
-        let Some(g) = snaps.last().map(|x| x.group) else { return error("nothing to undo") };
-        let k = snaps.iter().position(|x| x.group == g).unwrap_or(snaps.len());
-        snaps.split_off(k)
+        let Some(g) = snaps.iter().rfind(|x| !x.passed).map(|x| x.group) else { return error("nothing to undo") };
+        snaps.extract_if(.., |x| x.group == g).collect()
     } else {
         let Some(i) = snaps.iter().rposition(|x| x.path == path) else { return error("nothing to undo") };
         vec![snaps.remove(i)]
     };
+    if take.iter().any(|x| x.run.is_some()) {
+        let (r, passed) = ran::undo(take, !latest, pwd);
+        snaps.extend(passed);
+        snaps.sort_by_key(|x| x.group);
+        return r;
+    }
     let mut done = Vec::new();
     for snap in take.iter().rev() {
         let r = match &snap.before {
-            Some(b) => std::fs::write(&snap.path, b),
-            None => std::fs::remove_file(&snap.path),
+            Was::Bytes(b) | Was::File(b, _) => std::fs::write(&snap.path, b),
+            _ => std::fs::remove_file(&snap.path),
         };
         if let Err(e) = r {
             return error(format!("{}: {}", snap.path.display(), e));
@@ -813,7 +871,7 @@ fn undo(path: &Path, latest: bool, snaps: &mut Vec<Snap>) -> Value {
         for d in &snap.dirs {
             let _ = std::fs::remove_dir(d);
         }
-        done.push(json!({ "path": snap.path.display().to_string(), "removed": snap.before.is_none() }));
+        done.push(json!({ "path": snap.path.display().to_string(), "removed": matches!(snap.before, Was::None) }));
     }
     if done.len() == 1 { done.remove(0) } else { json!({ "undone": done }) }
 }
@@ -821,6 +879,32 @@ fn undo(path: &Path, latest: bool, snaps: &mut Vec<Snap>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snap(group: u64, n: usize) -> Snap {
+        Snap { group, path: "x".into(), before: Was::Bytes(vec![0; n]), dirs: vec![], run: None, after: None, keep: false, passed: false }
+    }
+
+    // 捨てるのは組ごと。150 ファイルを変えた 1 回も、半分だけにはならない
+    #[test]
+    fn trims_whole_groups() {
+        let groups = |v: &[Snap]| {
+            let mut g: Vec<u64> = v.iter().map(|x| x.group).collect();
+            g.dedup();
+            g
+        };
+        let mut v: Vec<Snap> = (0..150).map(|_| snap(1, 1)).collect();
+        trim(&mut v);
+        assert_eq!(v.len(), 150);
+        v.extend((2..=100).map(|g| snap(g, 1)));
+        trim(&mut v);
+        assert_eq!((v.len(), groups(&v).len()), (249, 100));
+        v.push(snap(101, 1));
+        trim(&mut v);
+        assert_eq!((v.len(), v[0].group), (100, 2));
+        v.push(snap(102, KEEP_BYTES + 1));
+        trim(&mut v);
+        assert_eq!(groups(&v), [102]);
+    }
 
     // 文字として何もないとき、正規表現として探しなおす形
     #[test]

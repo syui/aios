@@ -26,6 +26,7 @@ fn main() {
             name: "voice",
             desc: "この機械のスピーカーから、声で話す。頼んだ順に 1 つずつ鳴るので、仕事をつづけながら話せる。何も渡さなければ、いまのようす ({speaking, waiting, source (声の元。none なら音は出ず、字幕だけ), volume})",
             args: VOICE,
+            ro: false,
         }],
     };
     aish_plugin::run(spec, |ev, v| match ev {

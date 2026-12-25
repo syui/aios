@@ -69,6 +69,7 @@ fn main() {
             name: "vim",
             desc: "画面で動いている vim を使う (なければ、file を言うと窓を開いて起こす: opened はその窓の名前)。file を開く → old を new に (か edits) → ex → run → keys の順に、あるものだけ。何もなければ見るだけ。{file, line, col, lines, modified?, mode? (ノーマルでなければ), changed?, text (番号つきの行。前の答えと同じなら same: true だけ), selected? (人が選んだところ: lines と text)}。run は保存して動かし、結果とエラーの場所まで 1 回で。保存すると (ex: w か wa。人の :w でも)、うしろで確かめて check: ok か 2 errors、errors に場所とわけ (Rust は cargo check、C は cc -fsyntax-only で -I などは compile_flags.txt に、ほかに go sh py。ex: let g:aish_vim_check = 'make check' なら、それで。0 ならしない)。長い文は keys で打たずに old と new で",
             args: VIM,
+            ro: false,
         }],
     };
     let mut me = Me::default();
