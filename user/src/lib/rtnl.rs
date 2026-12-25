@@ -530,12 +530,13 @@ pub struct Neigh {
     pub cache: Vec<u32>,
 }
 
+pub const INCOMPLETE: u16 = 1;
 pub const REACHABLE: u16 = 2;
 pub const STALE: u16 = 4;
 pub const FAILED: u16 = 0x20;
 pub const NOARP: u16 = 0x40;
 pub const NEIGH_STATES: [(u16, &str); 8] =
-    [(1, "INCOMPLETE"), (REACHABLE, "REACHABLE"), (STALE, "STALE"), (8, "DELAY"), (0x10, "PROBE"), (FAILED, "FAILED"), (NOARP, "NOARP"), (0x80, "PERMANENT")];
+    [(INCOMPLETE, "INCOMPLETE"), (REACHABLE, "REACHABLE"), (STALE, "STALE"), (8, "DELAY"), (0x10, "PROBE"), (FAILED, "FAILED"), (NOARP, "NOARP"), (0x80, "PERMANENT")];
 
 pub fn neigh(m: &Msg) -> Option<Neigh> {
     if !matches!(m.typ, NEWNEIGH | DELNEIGH) || m.body.len() < 12 {

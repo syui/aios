@@ -42,7 +42,27 @@ pub fn connect(url: &Url) -> io::Result<Box<dyn ReadWrite>> {
     let name = ServerName::try_from(url.host.to_string()).map_err(io::Error::other)?;
     let conn = ClientConnection::new(config()?, name).map_err(io::Error::other)?;
     let sock = http::tcp(url)?;
-    Ok(Box::new(Eof(StreamOwned::new(conn, sock))))
+    Ok(Box::new(Eof(StreamOwned::new(conn, Quiet(sock)))))
+}
+
+/// 相手がもう切っていても SIGPIPE の出ないソケット。std の TcpStream は、write は MSG_NOSIGNAL の send なのに、write_vectored
+/// (rustls が使う) は writev なので、SIGPIPE をもとにもどしたプログラム (aios や fetch) は、わけを言う前に終わってしまう。
+/// write_vectored を書かなければ、はじめのかたまりを write で送る (rustls の記録は 1 つが 1 かたまり)
+pub struct Quiet(pub std::net::TcpStream);
+
+impl io::Read for Quiet {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl io::Write for Quiet {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// close_notify を送らずに切るサーバーも多いので、その切断は終わりとして扱う
@@ -63,5 +83,44 @@ impl<T: io::Write> io::Write for Eof<T> {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.0.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{IoSlice, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    /// 切った相手へ、まとめ書きを、しくじるまでと、もう 1 度。SIGPIPE が来たか
+    fn piped(wrap: fn(TcpStream) -> Box<dyn Write>) -> bool {
+        // このスレッドで止めておけば、SIG_IGN でもたまって見える (Linux の sig_ignored)。ほかのテストには届かない
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigaddset(&mut set, libc::SIGPIPE);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        c.write_all(b"unread").unwrap();
+        // 読まずに切る: RST
+        drop(l.accept().unwrap());
+        assert!(c.read(&mut [0]).is_err());
+        let mut w = wrap(c);
+        for _ in 0..2 {
+            let _ = w.write_vectored(&[IoSlice::new(b"a"), IoSlice::new(b"b")]);
+        }
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigpending(&mut set);
+            libc::sigismember(&set, libc::SIGPIPE) == 1
+        }
+    }
+
+    #[test]
+    fn no_sigpipe() {
+        let run = |w: fn(TcpStream) -> Box<dyn Write>| std::thread::spawn(move || piped(w)).join().unwrap();
+        assert!(run(|c| Box::new(c)));
+        assert!(!run(|c| Box::new(Quiet(c))));
     }
 }
