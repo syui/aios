@@ -39,7 +39,7 @@ const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 /// もとの装置
 enum Dev {
     /// 区画。マウントしているあいだディスクをつかむ (外した USB のディスクは、umount まで放さない)
-    Part(Part, block::DiskRef),
+    Part(Part, #[allow(dead_code)] block::DiskRef),
     /// ほかのブロック装置 (loop) を開いた口と、その番号
     Node(Rc<dyn FileOps>, (u32, u32)),
 }
