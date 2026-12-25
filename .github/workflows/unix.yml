@@ -108,6 +108,10 @@ jobs:
         # AHCI のディスク: 起こすまで触らない、起きて読み書き、捨てる、INTx、読めないセクタ
         run: AIOS_ACCEL=kvm python3 test/x86-ahci.py /bin/busybox
 
+      - name: Disk error test
+        # 読めないセクタと書けないセクタ、こわれた ext4: 知らせて、fsync はしくじり、スーパーブロックに書きのこすか
+        run: AIOS_ACCEL=kvm python3 test/diskerr.py /bin/busybox
+
       - name: EHCI test
         # xHCI より前の PC の USB: キーボード、マウス、ストレージ、抜き差し
         run: AIOS_ACCEL=kvm python3 test/x86-usb.py /bin/busybox
@@ -248,8 +252,8 @@ jobs:
           # 録画の章と切りぬき (録るものは、かわりのもの)
           (cd desktop && cargo build --release --target aarch64-unknown-linux-musl --bin aivideo && cargo test --release --target aarch64-unknown-linux-musl --bin aivideo)
           AISH=user/target/aarch64-unknown-linux-musl/release/aish user/target/aarch64-unknown-linux-musl/release/aish test/aivideo.sh desktop/target/aarch64-unknown-linux-musl/release/aivideo shell/target/aarch64-unknown-linux-musl/release
-          # ap の依存の決めかたと、パスワードの sha512-crypt が OpenSSL と同じ答えか
-          (cd user && cargo test --release --locked --target aarch64-unknown-linux-musl --bin aipkg --bin su --bin aibox)
+          # ap の依存の決めかた、パスワードの sha512-crypt が OpenSSL と同じ答えか、aios health と aios net の見たて
+          (cd user && cargo test --release --locked --target aarch64-unknown-linux-musl --bin aipkg --bin su --bin aibox --bin aios)
           # ap log と ap undo (chroot の中で本物の ap を動かすので root で)
           sudo python3 test/apundo.py user/target/aarch64-unknown-linux-musl/release
           # プラグインのユニットテスト (SDK のツールの引数の形、aish-fix のエラーの数えかた、aish-pkg の版くらべ、aish-vm の lockbench の読みかた、aish-sys のまとめかた、aish-local の答えのほどきかたなど)

@@ -140,6 +140,9 @@ test/fchroot.c は root で Linux と 8 行同じ。
   書けるまで毎回エラー、書けたら 0 (aios がえらんだちがい fsync-error-sticky。doc/linux.md の「aios がえらんだちがい」)。
   sync_file_range (WRITE)、msync (MS_SYNC)、O_SYNC / O_DSYNC と RWF_SYNC / RWF_DSYNC の write も同じ (write は書いた数でなく
   エラー)。sync(2) は何も返さない。たしかめは /proc/ai/ctl の fail io (doc/debug.md) と test/chosen.c。
+  装置がしくじった要求は、Linux の blk_print_req_error と同じはじまりの行で dmesg に (block.rs の failed。virtio-blk、NVMe、SATA、
+  USB のどれも。5 秒に 10 こまで): `I/O error, dev vda, sector 200000 op 0x0:(READ)`。sector は区画でなくディスクの番号。
+  Linux がそのあとに書く flags、phys_seg、prio class は書かない。`aios health` の `io` がこの行を見る。test/diskerr.py
   ほかの書き出しのとちゅうに来た fsync は、それが終わったあとに始まる 1 回でみなすむ (extfs の flush_seq と flush_done。
   Linux の jbd2 の group commit)。test/fsyncmany.c
 - 時刻だけの変わったところ (読んだ時刻、大きさの変わらない書きの更新の時刻) は急がない (extfs の Times): 書き出しのスレッドが 5 秒
@@ -172,7 +175,10 @@ test/fchroot.c は root で Linux と 8 行同じ。
   - 使うとき: ブロックの番号は、ファイルシステムの中で、メタデータとジャーナルのところでないか (ExtFs::valid。Linux の
     block_validity)。inode の番号と中身 (check_inode)、extent の節の印と深さと親のキー (ext_head、ext_sorted)、
     ディレクトリの項目 (dirent) と索引、拡張属性。だめなら EUCLEAN (Linux の EFSCORRUPTED) で、dmesg に
-    `extfs: error: corrupted file system (場所)` (はじめの 10 こ)
+    `extfs: error: corrupted file system (場所)` (5 秒に 10 こまで)。次の書き出しで、スーパーブロックにも書きのこす
+    (note_broken。Linux の ext4_update_super と同じ s_state の EXT4_ERROR_FS、s_error_count、はじめとさいごの時刻と場所):
+    e2fsck は -f がなくても全部を調べて直し、直すまでは、マウントのたびに dmesg で言う。`aios health` の `fs`。
+    Linux の errors=remount-ro と panic (s_errors) は見ず、いつも errors=continue と同じ。test/diskerr.py
   - たしかめは test/badext.py (正しい像を、チェックサムを合わせなおしながらこわして、1 つずつ起こす。落ちない、止まらない、
     区画の外に書かない) と、逆の test/goodext.py (mke2fs の作りかたを変えた正しい像を、こわれていると言わない。使ったあとも
     e2fsck がきれい。手で書いたジャーナルの再生が e2fsck と同じ)

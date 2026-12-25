@@ -205,33 +205,11 @@ pub struct PosixTimer {
     pub sig_seq: u64,
 }
 
-/// 落ちたプロセスの知らせ (シリアルにも出る) は 5 秒に 10 こまで (Linux の printk_ratelimit: 5 * HZ に 10)。ロボットの子のように、
-/// わざと自分に SIGABRT を送って死ぬものが続くと、シリアルが詰まって遅くなり、CI のログもそれで埋まっていた。
-/// 出さなかった数は、次に出せるときに 1 行で
-static REPORT_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static REPORTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static SUPPRESSED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-const REPORT_BURST: u32 = 10;
-const REPORT_INTERVAL_NS: u64 = 5_000_000_000;
-
+/// 落ちたプロセスの知らせ (シリアルにも出る) は 5 秒に 10 こまで。ロボットの子のように、わざと自分に SIGABRT を送って死ぬものが
+/// 続くと、シリアルが詰まって遅くなり、CI のログもそれで埋まっていた
 fn report_allowed() -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
-    let now = crate::timer::uptime_ns();
-    let start = REPORT_START.load(Relaxed);
-    if start == 0 || now.saturating_sub(start) >= REPORT_INTERVAL_NS {
-        REPORT_START.store(now.max(1), Relaxed);
-        REPORTED.store(0, Relaxed);
-        let missed = SUPPRESSED.swap(0, Relaxed);
-        if missed > 0 {
-            println!("signal: {} reports of processes killed by a signal suppressed", missed);
-        }
-    }
-    if REPORTED.fetch_add(1, Relaxed) < REPORT_BURST {
-        true
-    } else {
-        SUPPRESSED.fetch_add(1, Relaxed);
-        false
-    }
+    static SAY: crate::kmsg::Ratelimit = crate::kmsg::Ratelimit::new();
+    SAY.ok("signal: reports of killed processes")
 }
 
 const fn bit(sig: i32) -> u64 {

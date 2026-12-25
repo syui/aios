@@ -35,7 +35,6 @@
 use crate::cell::Bkl;
 use crate::netlink::{self, NetlinkRef};
 use crate::proc;
-use crate::spinlock::SpinLock;
 use crate::{sysfile, vfs};
 use alloc::format;
 use alloc::string::String;
@@ -174,15 +173,8 @@ static EVER: AtomicBool = AtomicBool::new(false);
 /// 受け口の中で出た記録 (種類と文字。答えと ACK のあとに出す)。None は受け口の外
 static DEFER: Bkl<Option<Vec<(u16, String)>>> = Bkl::new(None);
 
-/// printk_ratelimit (5 秒に 10 こ): 窓のはじめ (起動からの ns)、窓の中で出した数、捨てた数
-struct Ratelimit {
-    begin: u64,
-    printed: u32,
-    missed: u32,
-}
-static RATELIMIT: SpinLock<Ratelimit> = SpinLock::new(Ratelimit { begin: 0, printed: 0, missed: 0 });
-const RATELIMIT_NS: u64 = 5_000_000_000;
-const RATELIMIT_BURST: u32 = 10;
+/// printk_ratelimit (みなで 1 つ)
+static RATELIMIT: crate::kmsg::Ratelimit = crate::kmsg::Ratelimit::new();
 
 fn st() -> &'static mut State {
     ST.get()
@@ -280,36 +272,9 @@ fn emit(typ: u16, text: String) {
 
 /// kmsg へ (kauditd_printk_skb: 5 秒に 10 こまで。AUDIT_EOE は出さない)
 fn printk(typ: u16, text: &str) {
-    if typ != AUDIT_EOE && ratelimit("kauditd_printk_skb") {
+    if typ != AUDIT_EOE && RATELIMIT.ok("kauditd_printk_skb") {
         crate::println!("audit: type={} {}", typ, text);
     }
-}
-
-/// printk_ratelimit (___ratelimit): 窓が過ぎていれば、捨てた数を知らせて新しい窓に
-fn ratelimit(func: &str) -> bool {
-    let now = crate::timer::uptime_ns();
-    let (ok, missed) = {
-        let mut r = RATELIMIT.lock();
-        if r.begin == 0 {
-            r.begin = now;
-        }
-        let mut missed = 0;
-        if now > r.begin + RATELIMIT_NS {
-            missed = core::mem::take(&mut r.missed);
-            (r.begin, r.printed) = (now, 0);
-        }
-        let ok = r.printed < RATELIMIT_BURST;
-        if ok {
-            r.printed += 1;
-        } else {
-            r.missed += 1;
-        }
-        (ok, missed)
-    };
-    if missed > 0 {
-        crate::println!("{}: {} callbacks suppressed", func, missed);
-    }
-    ok
 }
 
 /// 記録のデータグラム。full でなければ nlmsg_len は中身だけ (auditd へのもの)
@@ -348,11 +313,11 @@ fn log_lost(why: &str) {
         }
         s.lost_sec = sec;
     }
-    if ratelimit("audit_log_lost") {
+    if RATELIMIT.ok("audit_log_lost") {
         crate::println!("audit: audit_lost={} audit_rate_limit={} audit_backlog_limit={}", s.lost, s.rate_limit, s.backlog_limit);
     }
     match s.failure {
-        FAIL_PRINTK if ratelimit("audit_panic") => crate::println!("audit: {}", why),
+        FAIL_PRINTK if RATELIMIT.ok("audit_panic") => crate::println!("audit: {}", why),
         FAIL_PANIC => panic!("audit: {}", why),
         _ => {}
     }

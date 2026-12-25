@@ -567,15 +567,39 @@ const ST_FLUSH: usize = 9;
 // BKL を持たない読み書き (fsync を待つあいだなど) からも足すので atomic
 static IO: [[AtomicU64; NSTAT]; MAX_PARTS] = [const { [const { AtomicU64::new(0) }; NSTAT] }; MAX_PARTS];
 
-/// ディスクの sector (区画でなくディスクの番号) から sectors を読み書きした数
-fn count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64) {
+/// 装置がしくじった要求を知らせる (Linux の blk_print_req_error の行): op は Linux の REQ_OP_*、sector はディスクの番号。
+/// 書けなかったものは、書けるまで持っていてまた書く (vfs::sync_error)。aios health がこの行を見る
+#[cold]
+fn failed(p: &Part, op: u32, sector: u64, e: i64) {
+    static SAY: crate::kmsg::Ratelimit = crate::kmsg::Ratelimit::new();
+    if e != -5 || !SAY.ok("blk_print_req_error") {
+        return;
+    }
+    let what = match op {
+        0 => "READ",
+        1 => "WRITE",
+        2 => "FLUSH",
+        3 => "DISCARD",
+        _ => "WRITE_ZEROES",
+    };
+    println!("I/O error, dev {}, sector {} op {:#x}:({})", part_name(&Part { num: 0, ..*p }).trim_start_matches("/dev/"), sector, op, what);
+}
+
+/// ディスクの sector (区画でなくディスクの番号) から sectors を読み書きした数。r はその答え
+fn count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64, r: &Result<(), i64>) {
+    if let Err(e) = r {
+        failed(p, write as u32, sector, *e);
+    }
     // cgroup の io.stat と io.max (読み書きしたタスクの入れものに。1 つの要求で 1 回)
     crate::blkcg::account(write, sector, sectors * SECTOR as u64, 1);
     stat_add(p, if write { ST_WRITE } else { ST_READ }, 1, sectors, t0);
 }
 
 /// 足したディスクの区画 p の読み書きの数 (ディスク全体にも)
-fn gd_count(p: &Part, write: bool, sectors: u64, t0: u64) {
+fn gd_count(p: &Part, write: bool, sector: u64, sectors: u64, t0: u64, r: &Result<(), i64>) {
+    if let Err(e) = r {
+        failed(p, write as u32, sector, *e);
+    }
     stat_add(p, if write { ST_WRITE } else { ST_READ }, 1, sectors, t0);
 }
 
@@ -661,7 +685,7 @@ fn gd_read(p: &Part, sector: u64, buf: &mut [u8], sleep: bool) -> Result<(), i64
     let g = gendisk(p.disk).filter(|g| !g.dead).ok_or(-5)?;
     let t0 = crate::timer::uptime_ns();
     let r = (g.read)(g.key, p.start + sector, buf, sleep);
-    gd_count(p, false, (buf.len() / SECTOR) as u64, t0);
+    gd_count(p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
@@ -672,7 +696,7 @@ fn gd_write(p: &Part, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64> {
     }
     let t0 = crate::timer::uptime_ns();
     let r = (g.write)(g.key, p.start + sector, buf, sleep);
-    gd_count(p, true, (buf.len() / SECTOR) as u64, t0);
+    gd_count(p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
@@ -744,7 +768,7 @@ fn part_read(p: &Part, sector: u64, buf: &mut [u8], sleep: bool) -> Result<(), i
     crate::trace::blk(false, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = if sleep { raw_read_wait(dev()?, p.start + sector, buf) } else { raw_read(dev()?, p.start + sector, buf) };
     crate::trace::blk_done(t0);
-    count(p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0);
+    count(p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
@@ -763,7 +787,7 @@ fn part_write(p: &Part, sector: u64, buf: &[u8], sleep: bool) -> Result<(), i64>
     crate::trace::blk(true, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = if sleep { raw_write_wait(dev()?, p.start + sector, buf) } else { raw_write(dev()?, p.start + sector, buf) };
     crate::trace::blk_done(t0);
-    count(p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0);
+    count(p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
@@ -914,7 +938,7 @@ pub fn read_wait(sector: u64, buf: &mut [u8]) -> Result<(), i64> {
     crate::trace::blk(false, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_read_wait(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
-    count(&p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0);
+    count(&p, false, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
@@ -946,7 +970,7 @@ pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result
         }
         let t0 = crate::timer::uptime_ns();
         let r = (g.write_pages)(g.key, p.start + sector, pages, each, true);
-        gd_count(&p, true, n, t0);
+        gd_count(&p, true, p.start + sector, n, t0, &r);
         return r;
     }
     let d = dev()?;
@@ -984,7 +1008,7 @@ pub fn write_pages_wait(sector: u64, pages: &[*const u8], each: usize) -> Result
             raw_write_wait(d, p.start + at, &buf)
         };
         crate::trace::blk_done(t0);
-        count(&p, true, p.start + at, n, t0);
+        count(&p, true, p.start + at, n, t0, &r);
         r?;
         at += n;
     }
@@ -1008,7 +1032,7 @@ pub fn write_wait(sector: u64, buf: &[u8]) -> Result<(), i64> {
     crate::trace::blk(true, p.start + sector, (buf.len() / SECTOR) as u64);
     let r = raw_write_wait(dev()?, p.start + sector, buf);
     crate::trace::blk_done(t0);
-    count(&p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0);
+    count(&p, true, p.start + sector, (buf.len() / SECTOR) as u64, t0, &r);
     r
 }
 
@@ -1032,16 +1056,17 @@ pub fn flush_part(p: &Part, sleep: bool) -> Result<(), i64> {
         if g.dead {
             return Err(-5);
         }
-        (g.flush)(g.key, sleep)?;
+        (g.flush)(g.key, sleep).inspect_err(|&e| failed(p, 2, 0, e))?;
         g.wce
     } else {
         let Ok(d) = dev() else { return Ok(()) };
         let _p = crate::prof::span("block:flush");
         match d {
-            Dev::Virtio => virtio_blk::flush(sleep)?,
-            Dev::Nvme => nvme::flush(sleep)?,
-            Dev::Sd => false,
+            Dev::Virtio => virtio_blk::flush(sleep),
+            Dev::Nvme => nvme::flush(sleep),
+            Dev::Sd => Ok(false),
         }
+        .inspect_err(|&e| failed(p, 2, 0, e))?
     };
     if disk_write_cache(p.disk) {
         // cgroup の io.stat の wios にも (Linux の blk_cgroup_bio_start: 中身のない書きこみの bio)
@@ -1171,7 +1196,7 @@ fn atomic_write(
         _ => Err(-EOPNOTSUPP),
     };
     crate::trace::blk_done(t0);
-    count(p, true, p.start + sector, len / SECTOR as u64, t0);
+    count(p, true, p.start + sector, len / SECTOR as u64, t0, &r);
     r.map(|_| n)
 }
 
@@ -1198,7 +1223,7 @@ pub fn write_atomic_root(sector: u64, buf: &[u8]) -> Result<(), i64> {
         _ => Err(-95),
     };
     crate::trace::blk_done(t0);
-    count(&p, true, p.start + sector, n, t0);
+    count(&p, true, p.start + sector, n, t0, &r);
     r
 }
 
@@ -1298,6 +1323,9 @@ fn discard_part(p: &Part, sector: u64, count: u64, zero: bool) -> Result<(), i64
         _ if p.disk != 0 && !zero => gd_discard(p, s, count, true),
         _ => Err(-EOPNOTSUPP),
     };
+    if let Err(e) = hw {
+        failed(p, if zero { 9 } else { 3 }, s, e);
+    }
     match hw {
         Err(e) if e == -EOPNOTSUPP && zero => {}
         r => return r.map(|n| count_hw(p, zero, s, count, n, t0)),
@@ -1348,7 +1376,8 @@ pub fn discard_root(sector: u64, count: u64) -> Result<(), i64> {
         Ok(Dev::Nvme) if p.disk == 0 && !read_only(&p) => nvme_discard(&p, p.start + sector, count, false, false),
         _ if p.disk != 0 && !read_only(&p) => gd_discard(&p, p.start + sector, count, false),
         _ => Err(-95),
-    }?;
+    }
+    .inspect_err(|&e| failed(&p, 3, p.start + sector, e))?;
     count_hw(&p, false, p.start + sector, count, n, t0);
     Ok(())
 }

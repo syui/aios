@@ -4,6 +4,7 @@
 use crate::spinlock::SpinLock;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// ためる大きさ (古いものから消える)
 const SIZE: usize = 256 * 1024;
@@ -459,4 +460,37 @@ pub fn text() -> String {
         }
     };
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// 5 秒に 10 まで (Linux の ___ratelimit と printk_ratelimit)。こえたものは捨てて、数を次の 5 秒のはじめに知らせる
+pub struct Ratelimit {
+    begin: AtomicU64,
+    said: AtomicU32,
+    missed: AtomicU32,
+}
+
+impl Ratelimit {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Ratelimit {
+        Ratelimit { begin: AtomicU64::new(0), said: AtomicU32::new(0), missed: AtomicU32::new(0) }
+    }
+
+    /// いま出してよいか。who は、捨てた数の行の頭
+    // [lockless]
+    pub fn ok(&self, who: &str) -> bool {
+        let (now, begin) = (crate::timer::uptime_ns().max(1), self.begin.load(Relaxed));
+        if begin == 0 || now.saturating_sub(begin) > 5_000_000_000 {
+            self.begin.store(now, Relaxed);
+            self.said.store(0, Relaxed);
+            let missed = self.missed.swap(0, Relaxed);
+            if missed > 0 {
+                crate::println!("{}: {} callbacks suppressed", who, missed);
+            }
+        }
+        let ok = self.said.fetch_add(1, Relaxed) < 10;
+        if !ok {
+            self.missed.fetch_add(1, Relaxed);
+        }
+        ok
+    }
 }

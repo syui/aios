@@ -516,14 +516,25 @@ fn now_secs() -> u32 {
 
 /// こわれているところを見つけた (Linux の EFSCORRUPTED)
 const EUCLEAN: i64 = 117;
+/// s_state の「こわれている」 (Linux の EXT4_ERROR_FS)
+const ERROR_FS: u16 = 2;
 
-/// こわれているところを見つけるたびに: はじめの 10 こは、どこで見つけたかを知らせる (Linux の "EXT4-fs error")
+/// こわれているところを見つけた数 (まだスーパーブロックに書いていないもの: note_broken) と、さいごのものの場所と時刻
+static BROKEN: AtomicUsize = AtomicUsize::new(0);
+static BROKEN_AT: core::sync::atomic::AtomicPtr<core::panic::Location<'static>> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static BROKEN_TIME: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// こわれているところを見つけるたびに: どこで見つけたかを知らせて (Linux の "EXT4-fs error"。aios health がこの行を見る)、
+/// 次の書き出しでスーパーブロックに書きのこす
 // [lockless]
 #[track_caller]
 fn broken() -> i64 {
-    static SEEN: AtomicUsize = AtomicUsize::new(0);
-    if SEEN.fetch_add(1, Ordering::Relaxed) < 10 {
-        let at = core::panic::Location::caller();
+    static SAY: crate::kmsg::Ratelimit = crate::kmsg::Ratelimit::new();
+    let at = core::panic::Location::caller();
+    BROKEN_AT.store(at as *const _ as *mut _, Ordering::Relaxed);
+    BROKEN_TIME.store(now_secs(), Ordering::Relaxed);
+    BROKEN.fetch_add(1, Ordering::Release);
+    if SAY.ok("extfs") {
         println!("extfs: error: corrupted file system ({})", at);
     }
     -EUCLEAN
@@ -1965,6 +1976,14 @@ impl ExtFs {
         } else if incompat & INCOMPAT_RECOVER != 0 {
             println!("extfs: journal needs recovery");
         }
+        {
+            // 前に見つけたこわれ (note_broken か、ほかの OS)。Linux も "mounting fs with errors, running e2fsck is recommended"
+            let sb = fs.sb.borrow();
+            if u16_at(&sb, 0x3a) & ERROR_FS != 0 {
+                let func: String = sb[0x1e0..0x200].iter().take_while(|&&c| c != 0).map(|&c| if c.is_ascii_graphic() { c as char } else { '?' }).collect();
+                println!("extfs: the file system has errors ({} since the last fsck, the last at {}:{}): run e2fsck", u32_at(&sb, 0x194), func, u32_at(&sb, 0x1d4));
+            }
+        }
         let kind = if fs.extents { "ext4" } else { "ext2" };
         println!("extfs: {} {} MiB, {} groups{}{}", kind, blocks * bsize as u64 / (1024 * 1024), groups, if csum { ", metadata_csum" } else { "" }, if fs.ro { ", read-only" } else { "" });
         if fs.awu.0 != 0 {
@@ -2225,7 +2244,7 @@ impl ExtFs {
                 p
             }
             // ファイルシステムの外 (こわれた番号。読めたものしかキャッシュにはないので、見るのはここだけでよい)
-            None if b >= self.blocks => return Err(-EIO),
+            None if b >= self.blocks => return Err(broken()),
             // ディスクを読まない区間 (proc::noio: preadv2 の RWF_NOWAIT): キャッシュになければ EAGAIN
             None if crate::proc::noio_on() => return Err(-NOIO_EAGAIN),
             // たどりなおせる道 (proc::io_restart): 読みたいところを書きとめて、ほどく
@@ -2346,7 +2365,7 @@ impl ExtFs {
     // [lockless]
     fn with_block_new_adopt<T>(&self, b: u64, adopt: Option<(u32, u64)>, f: impl FnOnce(&mut [u8]) -> T) -> Result<T, i64> {
         if b >= self.blocks {
-            return Err(-EIO);
+            return Err(broken());
         }
         // 写しの表は大きなロックのもの。大きなロックなしの書きたし (fast_append) がとるのは終わりの先のブロックだけで、
         // 終わりの先は写せない (SIGBUS。切りつめたところは drop_file_pages が外す) ので、引きとる穴のページはない
@@ -2664,6 +2683,33 @@ impl ExtFs {
         let mut sb = self.sb.borrow_mut();
         let v = (u32_at(&sb, 16) as i64 + delta) as u32;
         put32(&mut sb, 16, v);
+        drop(sb);
+        self.adirty.borrow_mut().sb = true;
+    }
+
+    /// 見つけたこわれをスーパーブロックに (Linux の ext4_update_super): s_state の EXT4_ERROR_FS、s_error_count、はじめとさいごの
+    /// 時刻と場所。次の e2fsck は -f がなくても全部を調べて、直せば消す
+    fn note_broken(&self) {
+        if BROKEN.load(Ordering::Relaxed) == 0 || self.ro {
+            return;
+        }
+        let n = BROKEN.swap(0, Ordering::Acquire);
+        // SAFETY: broken が、数を足す前に入れた 'static の場所
+        let Some(at) = (unsafe { BROKEN_AT.load(Ordering::Relaxed).as_ref() }) else { return };
+        let name = at.file().rsplit('/').next().unwrap_or("").as_bytes();
+        let mut sb = self.sb.borrow_mut();
+        let (state, old) = (u16_at(&sb, 0x3a), u32_at(&sb, 0x194));
+        put16(&mut sb, 0x3a, state | ERROR_FS);
+        put32(&mut sb, 0x194, old.saturating_add(n as u32));
+        // (時刻、行、場所) の置き場: はじめのものと、さいごのもの
+        for (time, line, func) in [(0x198, 0x1c8, 0x1a8), (0x1cc, 0x1d4, 0x1e0)].into_iter().skip((old != 0) as usize) {
+            put32(&mut sb, time, BROKEN_TIME.load(Ordering::Relaxed));
+            put32(&mut sb, line, at.line());
+            let f = &mut sb[func..func + 32];
+            f.fill(0);
+            let k = name.len().min(31);
+            f[..k].copy_from_slice(&name[..k]);
+        }
         drop(sb);
         self.adirty.borrow_mut().sb = true;
     }
@@ -4196,6 +4242,7 @@ impl ExtFs {
         // 先取りはコミットに入れない (どのファイルのものでもないブロックが、ビットマップで使っていることにならないように)
         self.unreserve_all();
         self.flush_kicked.store(false, Ordering::Relaxed);
+        self.note_broken();
         self.take_fast_writes();
         if sleep {
             self.late_deepen();
@@ -6129,7 +6176,7 @@ impl ExtFs {
     fn set_dotdot(&self, dir: u32, parent: u32) -> Result<(), i64> {
         let r = self.read_inode(dir)?;
         let ents = self.dir_entries(dir)?;
-        let e = ents.iter().find(|e| e.4 == "..").ok_or(-EIO)?;
+        let e = ents.iter().find(|e| e.4 == "..").ok_or_else(|| broken())?;
         let done = self.modify_dir_block(dir, r.gen_no(), e.0, |d| put32(d, e.1, parent));
         self.name_gone(dir, "..");
         done
