@@ -19,9 +19,11 @@ pub struct Redir {
 
 #[derive(Clone, Debug)]
 pub enum RKind {
-    /// < > >> <> >| と open の flags
+    /// < >> <> >| と open の flags
     File(Word, i32),
-    /// >&N <&N (N が - なら閉じる)
+    /// > (set -C なら、あるファイルは書きつぶさない)
+    Out(Word),
+    /// >&N <&N (N が - なら閉じる。>&FILE は標準出力も標準エラーもそこへ)
     Dup(Word),
     /// <<EOF の中身 (読み終わるまでは空)。bool は展開するか
     Here(Rc<RefCell<String>>, bool),
@@ -47,11 +49,24 @@ pub enum Compound {
     For(String, Option<Vec<Word>>, List),
     /// select NAME in WORDS; do ...; done (bash): 番号のメニューから選ぶ
     Select(String, Option<Vec<Word>>, List),
-    Case(Word, Vec<(Vec<Word>, List)>),
+    Case(Word, Vec<(Vec<Word>, List, After)>),
+    /// [[ ... ]] の中の語 (そのまま。広げるのは、要るところだけ: main.rs の Cond)
+    Cond(Vec<Word>),
     /// (( 式 )): 0 でなければ成功 (bash と zsh)
     Arith(String),
     /// for (( 初め; 条件; 次 )) do ... done
     ArithFor(String, String, String, List),
+}
+
+/// case の 1 つが終わったら
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum After {
+    /// ;; おしまい
+    Stop,
+    /// ;& つぎのものも (パターンを見ずに) 動かす
+    Fall,
+    /// ;;& つぎのパターンから、また見る
+    Test,
 }
 
 #[derive(Clone, Debug)]
@@ -93,14 +108,14 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Word(String),
-    /// && || ;; ; & | ( ) と改行 ("\n")
+    /// && || ;; ;& ;;& ; & |& | ( ) と改行 ("\n")
     Op(&'static str),
-    /// fd とつけかえの記号 (< > >> <& >& << <<- <<< <> >|)
+    /// fd とつけかえの記号 (< > >> <& >& << <<- <<< <> >| &> &>>)
     Redir(i32, &'static str),
     Eof,
 }
 
-const RESERVED: &[&str] = &["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "for", "in", "case", "esac", "{", "}", "!", "select"];
+const RESERVED: &[&str] = &["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "for", "in", "case", "esac", "{", "}", "!", "select", "[[", "]]", "time", "function"];
 
 pub struct Parser {
     src: Vec<char>,
@@ -112,14 +127,21 @@ pub struct Parser {
     braces: usize,
     /// 行の数えかけ (位置, その位置の行)
     lines: (usize, usize),
+    /// a=( ... ) の中
+    in_array: bool,
 }
 
 /// 配列の代入 a=(x y) の値の印: ARRAY のあとに、要素の語 (展開する前) を SEP でつないだもの
-pub const ARRAY: char = '\u{f0010}';
-pub const SEP: char = '\u{f0011}';
+pub const ARRAY: char = '\u{10fd10}';
+pub const SEP: char = '\u{10fd11}';
 
 fn is_meta(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')')
+}
+
+/// 関数の名前: 変数名より広い (foo-bar、a.b、_:x。bash と同じ)
+fn is_func_name(s: &str) -> bool {
+    !s.is_empty() && !is_reserved(s) && !s.contains(['$', '`', '\'', '"', '\\', '*', '?', '[', ']', '{', '}', '=', '~', '!', '#', '%', '/'])
 }
 
 fn is_name(s: &str) -> bool {
@@ -148,7 +170,7 @@ impl Parser {
     }
 
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.chars().collect(), pos: 0, peeked: None, heredocs: vec![], braces: 0, lines: (0, 1) }
+        Parser { src: src.chars().collect(), pos: 0, peeked: None, heredocs: vec![], braces: 0, lines: (0, 1), in_array: false }
     }
 
     // ---- 字句 ----
@@ -209,9 +231,12 @@ impl Parser {
             let fd = fd.unwrap_or(if c == '<' { 0 } else { 1 });
             return Ok((Tok::Redir(fd, op), start));
         }
-        for op in ["&&", "||", ";;", ";", "&", "|", "(", ")"] {
+        for op in ["&>>", "&>", "&&", "||", ";;&", ";;", ";&", ";", "&", "|&", "|", "(", ")"] {
             if self.src[self.pos..].iter().take(op.len()).copied().eq(op.chars()) {
                 self.pos += op.len();
+                if op.ends_with('>') {
+                    return Ok((Tok::Redir(1, op), start));
+                }
                 return Ok((Tok::Op(op), start));
             }
         }
@@ -220,9 +245,38 @@ impl Parser {
     }
 
     /// クォートや $( ) を含めて、区切りまでの 1 語をそのまま
+    /// NAME[...]= か、配列の中の [...]= の [ にいるなら、対になる ] の位置 (m[a b]=1 のように、空白があってもよい)
+    fn subscript(&self, w: &str) -> Option<usize> {
+        if !(is_name(w) || w.is_empty() && self.in_array) {
+            return None;
+        }
+        let (mut depth, mut quote) = (0, None);
+        for (k, &c) in self.src.iter().enumerate().skip(self.pos) {
+            match (quote, c) {
+                (_, '\n') => return None,
+                (Some(q), _) => quote = (c != q).then_some(q),
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '[') => depth += 1,
+                (None, ']') => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return matches!((self.src.get(k + 1), self.src.get(k + 2)), (Some('='), _) | (Some('+'), Some('='))).then_some(k);
+            }
+        }
+        None
+    }
+
     fn scan_word(&mut self) -> Result<String, Error> {
         let mut w = String::new();
         while let Some(c) = self.at(0) {
+            if c == '['
+                && let Some(end) = self.subscript(&w)
+            {
+                w.extend(&self.src[self.pos..=end]);
+                self.pos = end + 1;
+                continue;
+            }
             if (c == '<' || c == '>') && self.at(1) == Some('(') && w.is_empty() {
                 self.scan_dollar(&mut w)?;
                 continue;
@@ -554,7 +608,7 @@ impl Parser {
                 self.skip_newlines()?;
             }
             match self.peek()? {
-                Tok::Eof | Tok::Op(")" | ";;") => break,
+                Tok::Eof | Tok::Op(")" | ";;" | ";&" | ";;&") => break,
                 Tok::Op("\n") if top => break,
                 Tok::Word(w) if ends.contains(&w.as_str()) => break,
                 _ => {}
@@ -611,8 +665,13 @@ impl Parser {
             self.take()?;
         }
         let mut cmds = vec![self.command()?];
-        while self.is_op("|")? {
-            self.take()?;
+        while matches!(self.peek()?, Tok::Op("|" | "|&")) {
+            // |& は、前のコマンドの標準エラーも (2>&1 |)
+            if self.take()?.0 == Tok::Op("|&")
+                && let Some(Cmd::Simple { redirs, .. } | Cmd::Compound(_, redirs)) = cmds.last_mut()
+            {
+                redirs.push(Redir { fd: 2, kind: RKind::Dup("1".into()) });
+            }
             self.skip_newlines()?;
             cmds.push(self.command()?);
         }
@@ -644,7 +703,7 @@ impl Parser {
                     Some(Compound::Brace(l))
                 }
                 "if" => Some(self.if_clause()?),
-                "[[" => return self.cond(),
+                "[[" => Some(self.cond()?),
                 "while" | "until" => {
                     self.take()?;
                     let cond = self.list(&["do"], false)?;
@@ -681,10 +740,10 @@ impl Parser {
     }
 
     /// [[ ... ]] (bash と zsh): ]] までの語をそのまま。&& || ( ) < > も語にする (コマンドを区切らない)。
-    /// =~ の右は空白まで ( ) | もふくめて 1 語。動かすのは組み込みの [[ (main.rs)
-    fn cond(&mut self) -> Result<Cmd, Error> {
+    /// =~ の右は、( ) | もふくめて、( ) の外の空白まで 1 語。動かすのは main.rs の Cond
+    fn cond(&mut self) -> Result<Compound, Error> {
         self.take()?; // [[
-        let mut words = vec!["[[".to_string()];
+        let mut words: Vec<Word> = vec![];
         loop {
             while matches!(self.at(0), Some(' ' | '\t' | '\n')) || (self.at(0) == Some('\\') && self.at(1) == Some('\n')) {
                 self.pos += if self.at(0) == Some('\\') { 2 } else { 1 };
@@ -692,27 +751,34 @@ impl Parser {
             let Some(c) = self.at(0) else { return Err(Error::Incomplete) };
             if c == ']' && self.at(1) == Some(']') && self.at(2).is_none_or(is_meta) {
                 self.pos += 2;
-                words.push("]]".into());
                 break;
             }
             if words.last().is_some_and(|w| w == "=~") {
-                // 正規表現: クォートの外の空白まで
+                // 正規表現
                 let mut w = String::new();
+                let mut depth = 0;
                 while let Some(c) = self.at(0) {
-                    if matches!(c, ' ' | '\t' | '\n') {
+                    if matches!(c, ' ' | '\t' | '\n') && depth == 0 {
                         break;
                     }
                     match c {
-                        '\'' | '"' => {
+                        '\'' => {
                             let end = self.find(c, self.pos + 1)?;
                             w.extend(&self.src[self.pos..=end]);
                             self.pos = end + 1;
                         }
+                        '"' => {
+                            w.push('"');
+                            self.pos += 1;
+                            self.scan_dquote(&mut w)?;
+                        }
+                        '$' | '`' => self.scan_dollar(&mut w)?,
                         '\\' => {
                             w.extend(self.src[self.pos..(self.pos + 2).min(self.src.len())].iter());
                             self.pos += 2;
                         }
                         _ => {
+                            depth += (c == '(') as i32 - (c == ')') as i32;
                             w.push(c);
                             self.pos += 1;
                         }
@@ -732,8 +798,34 @@ impl Parser {
             }
             words.push(w);
         }
-        let redirs = self.redirs()?;
-        Ok(Cmd::Simple { assigns: vec![], words, redirs })
+        Ok(Compound::Cond(words))
+    }
+
+    /// a=( のあと、) まで: 要素の語を印つきの 1 つの文字列に
+    fn array(&mut self) -> Result<String, Error> {
+        self.in_array = true;
+        let r = self.array_items();
+        self.in_array = false;
+        r
+    }
+
+    fn array_items(&mut self) -> Result<String, Error> {
+        self.take()?;
+        let mut v = String::from(ARRAY);
+        loop {
+            match self.take()?.0 {
+                Tok::Op(")") => return Ok(v),
+                Tok::Op("\n") => {}
+                Tok::Word(x) => {
+                    if v.len() > ARRAY.len_utf8() {
+                        v.push(SEP);
+                    }
+                    v.push_str(&x);
+                }
+                Tok::Eof => return Err(Error::Incomplete),
+                t => return Err(Error::Syntax(format!("syntax error near {} in an array", show(&t)))),
+            }
+        }
     }
 
     fn func_body(&mut self, name: String) -> Result<Cmd, Error> {
@@ -752,12 +844,12 @@ impl Parser {
     fn redirs(&mut self) -> Result<Vec<Redir>, Error> {
         let mut v = vec![];
         while let Tok::Redir(..) = self.peek()? {
-            v.push(self.redir()?);
+            self.redir(&mut v)?;
         }
         Ok(v)
     }
 
-    fn redir(&mut self) -> Result<Redir, Error> {
+    fn redir(&mut self, v: &mut Vec<Redir>) -> Result<(), Error> {
         let Tok::Redir(fd, op) = self.take()?.0 else { unreachable!() };
         let target = match self.take()?.0 {
             Tok::Word(w) => w,
@@ -766,8 +858,9 @@ impl Parser {
         };
         let kind = match op {
             "<" => RKind::File(target, libc::O_RDONLY),
-            ">" | ">|" => RKind::File(target, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC),
-            ">>" => RKind::File(target, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND),
+            ">" | "&>" => RKind::Out(target),
+            ">|" => RKind::File(target, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC),
+            ">>" | "&>>" => RKind::File(target, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND),
             "<>" => RKind::File(target, libc::O_RDWR | libc::O_CREAT),
             "<&" | ">&" => RKind::Dup(target),
             "<<<" => RKind::HereStr(target),
@@ -780,7 +873,11 @@ impl Parser {
                 RKind::Here(body, !quoted)
             }
         };
-        Ok(Redir { fd, kind })
+        v.push(Redir { fd, kind });
+        if op.starts_with('&') {
+            v.push(Redir { fd: 2, kind: RKind::Dup("1".into()) });
+        }
+        Ok(())
     }
 
     fn simple(&mut self) -> Result<Cmd, Error> {
@@ -789,7 +886,7 @@ impl Parser {
         let mut redirs = vec![];
         loop {
             match self.peek()? {
-                Tok::Redir(..) => redirs.push(self.redir()?),
+                Tok::Redir(..) => self.redir(&mut redirs)?,
                 Tok::Word(w) => {
                     let w = w.clone();
                     // declare / local などの引数の配列: declare -A m=([a]=1) (語の中に配列の印を入れて渡す)
@@ -799,19 +896,7 @@ impl Parser {
                     {
                         self.take()?;
                         if self.is_op("(")? {
-                            self.take()?;
-                            let mut items = vec![];
-                            loop {
-                                match self.take()?.0 {
-                                    Tok::Op(")") => break,
-                                    Tok::Op("\n") => {}
-                                    Tok::Word(x) => items.push(x),
-                                    Tok::Eof => return Err(Error::Incomplete),
-                                    t => return Err(Error::Syntax(format!("syntax error near {} in an array", show(&t)))),
-                                }
-                            }
-                            let v: String = std::iter::once(ARRAY).chain(items.join(&SEP.to_string()).chars()).collect();
-                            words.push(format!("{}={}", k, v));
+                            words.push(format!("{}={}", k, self.array()?));
                         } else {
                             words.push(w);
                         }
@@ -824,19 +909,7 @@ impl Parser {
                     {
                         self.take()?;
                         if self.is_op("(")? {
-                            self.take()?;
-                            let mut items = vec![];
-                            loop {
-                                match self.take()?.0 {
-                                    Tok::Op(")") => break,
-                                    Tok::Op("\n") => {}
-                                    Tok::Word(x) => items.push(x),
-                                    Tok::Eof => return Err(Error::Incomplete),
-                                    t => return Err(Error::Syntax(format!("syntax error near {} in an array", show(&t)))),
-                                }
-                            }
-                            let v: String = std::iter::once(ARRAY).chain(items.join(&SEP.to_string()).chars()).collect();
-                            assigns.push((k.to_string(), v));
+                            assigns.push((k.to_string(), self.array()?));
                             continue;
                         }
                         if is_name(k) {
@@ -848,8 +921,7 @@ impl Parser {
                     }
                     // NAME=v、NAME+=v (足す)、NAME[i]=v (配列の 1 つ。連想配列ならキー)、NAME[i]+=v
                     if words.is_empty()
-                        && let Some((k, _)) = w.split_once('=')
-                        && is_assign_key(k)
+                        && let Some((k, _)) = split_assign(&w)
                     {
                         self.take()?;
                         assigns.push((k.to_string(), w[k.len() + 1..].to_string()));
@@ -861,7 +933,7 @@ impl Parser {
                     }
                     self.take()?;
                     // NAME ( ) { ... } は関数
-                    if words.is_empty() && redirs.is_empty() && assigns.is_empty() && self.is_op("(")? && is_name(&w) {
+                    if words.is_empty() && redirs.is_empty() && assigns.is_empty() && self.is_op("(")? && is_func_name(&w) {
                         self.take()?;
                         if !self.is_op(")")? {
                             return Err(self.unexpected(")"));
@@ -992,13 +1064,19 @@ impl Parser {
                 }
             }
             let body = self.list(&["esac"], false)?;
-            arms.push((pats, body));
             self.skip_newlines()?;
-            if self.is_op(";;")? {
+            let after = match self.peek()? {
+                Tok::Op(";;") => Some(After::Stop),
+                Tok::Op(";&") => Some(After::Fall),
+                Tok::Op(";;&") => Some(After::Test),
+                _ => None,
+            };
+            if after.is_some() {
                 self.take()?;
             } else if !self.is_word("esac")? {
                 return Err(self.unexpected(";; or esac"));
             }
+            arms.push((pats, body, after.unwrap_or(After::Stop)));
         }
         Ok(Compound::Case(word, arms))
     }
@@ -1019,12 +1097,11 @@ pub fn is_reserved(w: &str) -> bool {
     RESERVED.contains(&w)
 }
 
-/// 変数名として使えるか
-/// $'...' の中のエスケープ (\xHH と \NNN は 1 バイト。つないで UTF-8 の字になる)
+/// $'...' の中のエスケープ (\xHH と \NNN は 1 バイト。つないで UTF-8 の字になる。\0 があれば、そこまで: bash と同じ)
 pub fn ansi_c(s: &str) -> String {
     let cs: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
-    let put = |out: &mut Vec<u8>, c: char| out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+    let put = |out: &mut Vec<u8>, c: char| out.extend_from_slice(&crate::bytes::enc(c.encode_utf8(&mut [0; 4])));
     let mut i = 0;
     let hex = |cs: &[char], i: usize, max: usize| -> (u32, usize) {
         let mut v = 0;
@@ -1084,7 +1161,8 @@ pub fn ansi_c(s: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out.truncate(out.iter().position(|&b| b == 0).unwrap_or(out.len()));
+    crate::bytes::dec(&out)
 }
 
 /// 代入の左: NAME、NAME+、NAME[...]、NAME[...]+
@@ -1096,6 +1174,28 @@ pub fn is_assign_key(k: &str) -> bool {
     }
 }
 
+/// 代入の形の語 (NAME=v、NAME+=v、NAME[i]=v、NAME[i]+=v) を、キー (+ もふくむ) と値に。[ ] の中のクォートと = もよい
+pub fn split_assign(w: &str) -> Option<(&str, &str)> {
+    let n = w.find(['=', '+', '['])?;
+    let mut end = n;
+    if w[n..].starts_with('[') {
+        let (mut depth, mut quote) = (0, None);
+        end += w[n..].char_indices().find_map(|(k, c)| {
+            match (quote, c) {
+                (Some(q), _) => quote = (c != q).then_some(q),
+                (None, '\'' | '"') => quote = Some(c),
+                (None, '[') => depth += 1,
+                (None, ']') => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(k + 1)
+        })?;
+    }
+    end += w[end..].starts_with("+=") as usize;
+    (is_name(&w[..n]) && w[end..].starts_with('=')).then(|| (&w[..end], &w[end + 1..]))
+}
+
+/// 変数名として使えるか
 pub fn valid_name(s: &str) -> bool {
     is_name(s)
 }

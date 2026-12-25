@@ -3,6 +3,7 @@
 //   %b は引数の \ をほどき (\c でそこまで)、%q はシェルで読める形にクォートする。%(FMT)T は時刻 (strftime。
 //   引数は秒、-1 か空はいま、-2 はシェルが起きたとき)
 //   FORMAT を使い切っても引数が残れば、FORMAT をくり返す。数でない引数は 0 にしてエラー (終わりのステータス 1)
+use crate::bytes::{enc, is_raw};
 use std::ffi::CString;
 
 /// FORMAT と引数から出力を作る。(出力, ステータス)。started はシェルが起きた時刻 (秒)
@@ -137,7 +138,7 @@ fn spec(f: &[char], from: usize, next: &mut dyn FnMut() -> Option<String>, out: 
         s
     };
     match conv {
-        's' => pad(cut(next().unwrap_or_default().into_bytes())),
+        's' => pad(cut(enc(&next().unwrap_or_default()).into_owned())),
         'q' => pad(quote(&next().unwrap_or_default()).into_bytes()),
         'b' => {
             let (s, stop) = unescape(&next().unwrap_or_default(), true);
@@ -146,7 +147,7 @@ fn spec(f: &[char], from: usize, next: &mut dyn FnMut() -> Option<String>, out: 
                 return Some((i + 1, true));
             }
         }
-        'c' => pad(next().unwrap_or_default().chars().next().map(String::from).unwrap_or_default().into_bytes()),
+        'c' => pad(next().unwrap_or_default().chars().next().map(|c| enc(c.encode_utf8(&mut [0; 4])).into_owned()).unwrap_or_default()),
         'd' | 'i' | 'o' | 'u' | 'x' | 'X' => {
             let n = num(&next().unwrap_or_default(), st);
             let p = prec.as_ref().map_or(String::new(), |p| format!(".{}", p));
@@ -245,7 +246,7 @@ fn float(s: &str, st: &mut i32) -> f64 {
 }
 
 fn put(out: &mut Vec<u8>, c: char) {
-    out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+    out.extend_from_slice(&enc(c.encode_utf8(&mut [0; 4])));
 }
 
 /// \ をほどく (%b と echo -e)。octal は \NNN も読むか (echo -e は \0NNN だけ)。(バイト, \c で止まったか)
@@ -313,7 +314,7 @@ pub fn quote(s: &str) -> String {
     if s.is_empty() {
         return "''".into();
     }
-    if s.chars().any(|c| c.is_control()) {
+    if s.chars().any(|c| c.is_control() || is_raw(c)) {
         let mut o = String::from("$'");
         for c in s.chars() {
             match c {
@@ -327,6 +328,7 @@ pub fn quote(s: &str) -> String {
                 '\x0b' => o.push_str("\\v"),
                 '\\' => o.push_str("\\\\"),
                 '\'' => o.push_str("\\'"),
+                c if is_raw(c) => o.push_str(&format!("\\{:03o}", c as u32 & 0xff)),
                 c if c.is_control() => o.push_str(&format!("\\{:03o}", c as u32)),
                 c => o.push(c),
             }

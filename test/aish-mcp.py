@@ -27,12 +27,13 @@ os.makedirs(work + '/plug')
 shutil.copy(aish, work + '/aish')
 for p in ['aish-edit', 'aish-map', 'aish-wait', 'aish-fetch', 'aish-git']:
     shutil.copy(os.path.join(plugins, p), work + '/plug/' + p)
-open(work + '/my.rc', 'w').write('plugin aish-edit\nplugin aish-map\nplugin aish-wait\n')
+# 設定のまちがい (${x:?}) は、そこで設定を読むのをやめるだけ (はじめの run は動く)
+open(work + '/my.rc', 'w').write('plugin aish-edit\nplugin aish-map\nplugin aish-wait\n: ${nope:?in my.rc}\n')
 os.makedirs(work + '/home')
 # /etc/aishrc のあるところ (aios) では、そこに書いてある aish-pick も。git は aios (x86_64) では /opt/c/bin
 if os.path.exists(os.path.join(plugins, 'aish-pick')):
     shutil.copy(os.path.join(plugins, 'aish-pick'), work + '/plug/aish-pick')
-env = {'PATH': '/usr/bin:/bin:/opt/c/bin', 'HOME': work + '/home', 'AISH_PLUGIN_PATH': work + '/plug'}
+env = {'PATH': '/usr/bin:/bin:/opt/c/bin', 'HOME': work + '/home', 'AISH_PLUGIN_PATH': work + '/plug', 'AISH_MCP_MAX_KEEP': '4'}
 p = subprocess.Popen([work + '/aish', '--mcp', 'my.rc'], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
 notes = []
 
@@ -89,6 +90,29 @@ job = json.loads(t)['job']
 t1 = tool('job', {'id': job, 'wait_ms': 700})
 t2 = tool('job', {'id': job, 'wait_ms': 5000})
 check('job only new output', 's1' in t1 and 's1' not in t2 and 's3' in t2 and 'shown_before' in t2, t1 + ' / ' + t2)
+# シェルごと終わるはずのもの (exit、${x:?}、set -u、exec のしくじり) は、その run だけをやめる。つぎの run も同じシェル
+t = tool('run', {'cmd': 'kept=1; f() { exit 5; }; f; echo no'})
+check('exit ends the run only', '"status":5' in t and 'no\n' not in t, t)
+t = tool('run', {'cmd': 'f() { echo ${nope:?missing}; }; for i in 1 2; do f; done; echo no'})
+check('a bad expansion ends the run only', 'nope: missing' in t and t.count('missing') == 1 and 'no\n' not in t, t)
+t = tool('run', {'cmd': 'exec /nosuch; echo $? $kept'})
+check('a failed exec goes on', '127 1\n' in t, t)
+# 出力が大きすぎるもの (上限は、ここでは 4 MiB) は止める: run、job、run のあとも残るうしろのもの
+t0 = time.time()
+t = tool('run', {'cmd': 'yes; echo no'})
+check('too much output: run', 'more than 4 MiB' in t and '"status":124' in t and 'timeout' not in t and time.time() - t0 < 20, t[-300:])
+job = json.loads(tool('run', {'cmd': 'yes', 'bg': True}))['job']
+t = tool('job', {'id': job, 'wait_ms': 20000})
+check('too much output: job', 'more than 4 MiB' in t and '"done":true' in t, t[-300:])
+t = tool('run', {'cmd': 'yes 2> /dev/null & echo $!'})
+left = '/proc/%d' % int(t.split()[0])
+end = time.time() + 20
+while os.path.exists(left) and ') Z' not in open(left + '/stat').read() and time.time() < end:
+    time.sleep(0.2)
+check('too much output: left behind', time.time() < end, t)
+# UTF-8 でない名前と出力
+t = tool('run', {'cmd': "cd %s; f=$(printf 'n\\351'); echo in > \"$f\"; cat n?; for i in n?; do [ -e \"$i\" ] && echo there; done; rm n?; cd - > /dev/null" % work})
+check('a name that is not UTF-8', t.startswith('in\nthere\n'), t)
 # run の中の plugin NAME でツールが増えたら tools/list_changed を知らせる (答えのあとなので、次の答えまでに notes に入る)
 n0 = notes.count('notifications/tools/list_changed')
 tool('run', {'cmd': 'plugin aish-fetch; plugin aish-git'})
