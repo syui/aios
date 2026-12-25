@@ -352,6 +352,41 @@ fn whole(f: &FileRef) -> bool {
     f.borrow().kind.seekable()
 }
 
+/// Linux の access_ok: 入れ物 (len バイト) がユーザーの番地からはみ出すなら EFAULT (中身のしらべより前に)
+pub fn access_ok(buf: usize, len: usize) -> Result<(), i64> {
+    if buf.checked_add(len).is_none_or(|e| e > crate::arch::paging::MAXVA) { Err(-EFAULT) } else { Ok(()) }
+}
+
+/// 長い読み書きを分けて運ぶあいまに: 大きなロックをゆずる (Linux の cond_resched)。シグナルが来ていれば true (そこまでで返る):
+/// /dev/zero や /dev/urandom や端末はどのシグナルでも (read_zero、iterate_tty_write の signal_pending)、ほかは終わるものだけ
+/// (generic_perform_write の fatal_signal_pending)。パイプは、待つところで見る。
+/// at: 位置を決めた読み書き (pread、pwrite)。ファイルの位置を使う read は、ゆずるあいだも、ほかの read を待たせておく (file::hold_pos)。位置を使う write はゆずらない
+fn pause(f: &FileRef, write: bool, at: bool) -> bool {
+    let (pipe, ino, any) = match &f.borrow().kind {
+        Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => (true, false, false),
+        Kind::Inode(..) => (false, true, false),
+        k => (false, false, matches!(k, Kind::Zero | Kind::Random | Kind::Tty(_) | Kind::PtyMaster(_))),
+    };
+    if pipe {
+        return false;
+    }
+    if !ino || at {
+        breathe();
+    } else if !write {
+        file::hold_pos(f, breathe);
+    }
+    let p = proc::current();
+    if any { crate::signal::deliverable(p) } else { crate::signal::fatal_pending(p) }
+}
+
+/// 大きなロックをゆずり、起こされたものがいれば順番も (Linux の cond_resched)
+pub fn breathe() {
+    crate::smp::unlocked(|| ());
+    if proc::take_resched() {
+        proc::yield_now();
+    }
+}
+
 /// Linux の rw_verify_area: 位置のあるもの (ファイル、ディレクトリ) の位置 + 長さが i64 をこえるなら EINVAL
 /// (ext4 のディレクトリを読み終えると位置は i64::MAX)。読み書きの口のしらべ (EBADF) のあと、中身の前に。それから
 /// security_file_permission (いまは AppArmor のソケットの見なおし)
@@ -554,17 +589,21 @@ fn cuts_short(f: &FileRef) -> bool {
     match &f.borrow().kind {
         Kind::PipeWrite(_) | Kind::PipeRw(_) => true,
         Kind::Inode(i, _) => i.holds_data() && i.meta().mode & S_IFMT == vfs::S_IFREG,
+        // 混ぜるだけの /dev/urandom も (write_pool_user)
+        Kind::Random => true,
         _ => false,
     }
 }
 
-/// write で入れ物を見ないもの
+/// write で入れ物を見ないもの (/dev/full)
 fn nowhere(f: &FileRef) -> bool {
-    match &f.borrow().kind {
-        Kind::Null | Kind::Zero => true,
-        Kind::Ops(o) => o.blind_write(),
-        _ => false,
-    }
+    matches!(&f.borrow().kind, Kind::Ops(o) if o.blind_write())
+}
+
+/// 書いたことにするだけのもの (Linux の write_null: 長さをそのまま返す。前は、とても長い pwrite を 64 KiB ずつ、大きな
+/// ロックを持ったまま、終わりまで数えていた)
+fn sinks(f: &FileRef) -> bool {
+    matches!(f.borrow().kind, Kind::Null | Kind::Zero)
 }
 
 /// ページキャッシュを通すふつうのファイルなら、その inode
@@ -597,7 +636,9 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
     const EAGAIN: i64 = 11;
     let f = file_of(fd)?;
     file::rw_mode(&f, false)?;
+    access_ok(buf, len)?;
     verify_area(&f, len, false)?;
+    let len = len.min(MAX_RW_COUNT);
     // ソケット (FileOps::readv)
     if let Some(r) = ops_of(&f).and_then(|o| o.readv(&f, &[(buf, len)], flags & RWF_NOWAIT != 0 || dontwait)) {
         return r;
@@ -666,7 +707,7 @@ fn read_flags(fd: u64, buf: usize, len: usize, flags: u32, dontwait: bool, ra: u
             }
             break;
         }
-        if !whole || n < tmp.len() || done >= len {
+        if !whole || n < tmp.len() || done >= len || pause(&f, false, false) {
             break;
         }
     }
@@ -708,7 +749,9 @@ fn write_sync(f: &FileRef, flags: u32, done: usize) -> Result<(), i64> {
 fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>) -> R {
     let f = file_of(fd)?;
     file::rw_mode(&f, true)?;
+    access_ok(buf, len)?;
     verify_area(&f, len, true)?;
+    let len = len.min(MAX_RW_COUNT);
     // ソケット (FileOps::writev)
     if let Some(r) = ops_of(&f).and_then(|o| o.writev(&f, &[(buf, len)], flags & RWF_NOWAIT != 0, flags & RWF_NOSIGNAL != 0)) {
         return r;
@@ -728,6 +771,9 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
     };
     if let Some(i) = ino {
         vfs::drop_privs_first(&i)?;
+    }
+    if sinks(&f) {
+        return Ok(len as i64);
     }
     let nowhere = nowhere(&f);
     // 分けずに 1 回で受けとるもの (AppArmor の .load。Inode::whole_write) は、16 MiB まで長さぶんをみな
@@ -781,7 +827,7 @@ fn write_flags(fd: u64, buf: usize, len: usize, flags: u32, append: Option<bool>
             Err(_) => break,
         };
         done += n;
-        if !whole || n < tmp.len() || done >= len || cut {
+        if !whole || n < tmp.len() || done >= len || cut || pause(&f, true, false) {
             break;
         }
     }
@@ -825,8 +871,11 @@ pub fn inode_path(f: &FileRef) -> Option<(InodeRef, String)> {
 }
 
 pub fn pread(fd: u64, buf: usize, len: usize, off: i64) -> R {
+    let f = positional(fd, off, false)?;
+    access_ok(buf, len)?;
+    verify_pos(off, len)?;
     // 読む許し (Linux の vfs_read の rw_verify_area) は 1 度だけ: pread_flags は preadv が入れ物ごとに呼ぶ
-    file::rw_perm(&positional(fd, off, false)?, false, off as u64, len)?;
+    file::rw_perm(&f, false, off as u64, len)?;
     pread_flags(fd, buf, len, off, 0, len)
 }
 
@@ -834,6 +883,7 @@ pub fn pread(fd: u64, buf: usize, len: usize, off: i64) -> R {
 fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize) -> R {
     const EAGAIN: i64 = 11;
     let f = positional(fd, off, false)?;
+    let len = len.min(MAX_RW_COUNT);
     let ino = inode_path(&f);
     if ino.as_ref().is_some_and(|(i, _)| i.meta().mode & S_IFMT == vfs::S_IFDIR) {
         return Err(-EISDIR);
@@ -870,7 +920,7 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
         if k < n && done == 0 {
             return Err(-EFAULT);
         }
-        if k < tmp.len() {
+        if k < tmp.len() || (done < len && pause(&f, false, true)) {
             break;
         }
     }
@@ -890,14 +940,21 @@ fn pread_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32, ra: usize)
 }
 
 pub fn pwrite(fd: u64, buf: usize, len: usize, off: i64) -> R {
+    let f = positional(fd, off, true)?;
+    access_ok(buf, len)?;
+    verify_pos(off, len)?;
     // 中身の前の許し (Linux の vfs_write の rw_verify_area) は 1 度だけ: pwrite_flags は pwritev が入れ物ごとに呼ぶ
-    file::rw_perm(&positional(fd, off, true)?, true, off as u64, len)?;
+    file::rw_perm(&f, true, off as u64, len)?;
     pwrite_flags(fd, buf, len, off, 0)
 }
 
 /// pwrite の中身 (RWF_DSYNC / SYNC: 書けたらディスクに書く)
 fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
     let f = positional(fd, off, true)?;
+    let len = len.min(MAX_RW_COUNT);
+    if sinks(&f) {
+        return Ok(len as i64);
+    }
     // 開いたときのパス (inotify のため) は写さない: 書けたあとに借りる
     let ino = match &f.borrow().kind {
         Kind::Inode(i, _) => Some(i.clone()),
@@ -951,7 +1008,7 @@ fn pwrite_flags(fd: u64, buf: usize, len: usize, off: i64, flags: u32) -> R {
             Err(_) => break,
         };
         done += n;
-        if n < tmp.len() || cut {
+        if n < tmp.len() || cut || (done < len && pause(&f, true, true)) {
             break;
         }
     }
@@ -1052,6 +1109,8 @@ pub fn sync_file_range(fd: u64, off: i64, n: i64, flags: u64) -> R {
     Ok(0)
 }
 
+/// iovec を写す (Linux の iovec_from_user と __import_iovec): 多すぎるか、長さが負なら EINVAL、入れ物がユーザーの番地から
+/// はみ出せば EFAULT。みなで MAX_RW_COUNT まで (その先は切る)
 pub fn iovecs(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
     if cnt > 1024 {
         return Err(crate::why::inval());
@@ -1059,11 +1118,22 @@ pub fn iovecs(iov: usize, cnt: usize) -> Result<Vec<(usize, usize)>, i64> {
     let mut v = Vec::with_capacity(cnt);
     for i in 0..cnt {
         let mut b = [0u8; 16];
-        proc::current().pt().copy_in(&mut b, iov + i * 16).ok_or(-EFAULT)?;
-        v.push((
-            u64::from_le_bytes(b[..8].try_into().unwrap()) as usize,
-            u64::from_le_bytes(b[8..].try_into().unwrap()) as usize,
-        ));
+        proc::current().pt().copy_in(&mut b, iov.wrapping_add(i * 16)).ok_or(-EFAULT)?;
+        let (base, len) = (u64::from_le_bytes(b[..8].try_into().unwrap()) as usize, u64::from_le_bytes(b[8..].try_into().unwrap()) as usize);
+        if (len as i64) < 0 {
+            return Err(crate::why::inval());
+        }
+        v.push((base, len));
+    }
+    let mut room = MAX_RW_COUNT;
+    for (base, len) in v.iter_mut() {
+        // 1 つだけなら、切ってから番地を見る (import_ubuf)
+        if cnt == 1 {
+            *len = (*len).min(room);
+        }
+        access_ok(*base, *len)?;
+        *len = (*len).min(room);
+        room -= *len;
     }
     Ok(v)
 }

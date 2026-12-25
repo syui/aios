@@ -135,6 +135,9 @@ static uint64_t arg(int t) {
 }
 
 static const struct call { short nr; unsigned char a[6]; } calls[] = {
+#ifndef SYS_memfd_secret // musl の aarch64 のヘッダーにはない
+#define SYS_memfd_secret 447
+#endif
 #define C(n, ...) { SYS_##n, { __VA_ARGS__ } }
     C(read, FD, PTR, LEN), C(write, FD, PTR, LEN), C(readv, FD, PTR, SMALL), C(writev, FD, PTR, SMALL), C(pread64, FD, PTR, LEN, OFF), C(pwrite64, FD, PTR, LEN, OFF),
     C(preadv2, FD, PTR, SMALL, OFF, NO, FLAG), C(pwritev2, FD, PTR, SMALL, OFF, NO, FLAG), C(lseek, FD, OFF, SMALL), C(close, INT), C(close_range, INT, INT, SMALL),

@@ -260,9 +260,23 @@ CI の aios は 3 つの組を 1 つの VM でつづけて動かすので、組�
   ページだけ外す
 - パイプの readv は取り出す前に入れ物をたしかめる。読み手のいないパイプへの writev は、さわれない入れ物でも EPIPE が先。
   EFAULT の write でも setuid と setgid は落とす (file_modified は写す前)
-- 入れ物の途中からさわれない read と write は、さわれる分だけ運んでその数を返し、位置もその分だけ進む。write でそうするのは
-  中身がただのバイトのもの (ext4 と tmpfs) だけで、/proc や /sys への write は何も書かずに EFAULT。16 MiB より大きい write の
-  あとのほうでしくじったら、それまでに書けた数
+- 1 つの入れ物の途中からさわれないとき、ふつうのファイルの読み書きは、さわれるところまでをしてその数を返し、位置もその分だけ
+  進む (generic_perform_write と copy_to_iter。1 バイトもさわれなければ EFAULT)。/dev/zero、/dev/urandom、/proc の読みも。
+  /dev/null への write は入れ物を見ない。/proc や /sys への write は何も書かずに EFAULT。16 MiB より大きい write のあとのほうで
+  しくじったら、それまでに書けた数。`test/partbuf.c`、`test/partio.c`。パイプは下の pipe-fault
+- 読み書きの長さは 1 回に 0x7ffff000 バイト (MAX_RW_COUNT) まで。ユーザーの番地をこえる長さは、写す前に EFAULT (access_ok)、
+  負の長さの iovec は EINVAL。64 KiB ずつ大きなロックを放し、/dev/zero と /dev/urandom の長い読みはシグナルで、ふつうのファイルの
+  長い読み書きは殺すシグナルで止まる。前は、とても長い pwrite が大きなロックを持ったまま終わらなかった (`test/fuzz.py` で見つけた)
+- パイプの小包モード (O_DIRECT): pipe2 か F_SETFL で書く口につけると、write 1 回が小包 (4096 バイトまで) になり、read 1 回は 1 つ
+  だけ受けて入りきらない残りを捨てる。tee と splice で写しても小包のまま。splice は小包を見ない。前は O_DIRECT をだまって
+  受けとって、ふつうのパイプのままだった。pipe2 の知らないフラグは EINVAL (O_NOTIFICATION_PIPE は watch_queue がなく ENOPKG)
+- パイプの writev は入れ物みなで 1 回の write (PIPE_BUF までは分かれない)。前は入れ物ごとに書いたので、ほかの人の大きなロックなしの
+  write があいだに入れた。readv もみなで 1 回。とちゅうまで書いて読み手がいなくなった write は、書けた数と SIGPIPE。
+  `test/pipepacket.c`
+- O_DIRECT で開けるのは、中身をためるふつうのファイル (ext4、vfat、tmpfs、FUSE) とディスクだけ。ほか (ディレクトリ、FIFO、装置、
+  /proc、/sys) は EINVAL (do_dentry_open: 開いたあと、O_TRUNC で切りつめる前)。F_SETFL も同じで、パイプは小包モード、
+  memfd はだめ。前は open がだまって受けとっていた。/dev/full (1:7) を足した。/dev/null、zero、urandom、full の lseek は
+  いつも 0。`test/devfull.c`
 
 ### 読み書きの口と eventfd、timerfd、epoll
 

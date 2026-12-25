@@ -1548,6 +1548,15 @@ pub fn read_opt(f: &FileRef, dst: &mut [u8], dontwait: bool) -> Result<usize, i6
     }
 }
 
+/// 開いたファイル f の位置をにぎったまま (ほかの read は read_inode_file で待つ。Linux の f_pos_lock) g を動かす: 長い read の
+/// とちゅうで大きなロックをゆずる (sysfile::pause)
+pub fn hold_pos(f: &FileRef, g: impl FnOnce()) {
+    f.borrow_mut().reading = true;
+    g();
+    f.borrow_mut().reading = false;
+    proc::wakeup(Rc::as_ptr(f) as *const u8 as usize);
+}
+
 /// ふつうのファイルを、開いたファイル f のオフセットから読む。ディスクを待つあいだ眠ることがある
 /// (そのあいだ大きなロックはほかの CPU が使える)。同じ開いたファイルを読むほかの人とは順番に
 fn read_inode_file(f: &FileRef, ino: &InodeRef, path: &str, dst: &mut [u8]) -> Result<usize, i64> {
@@ -2931,21 +2940,21 @@ pub fn fast_rw_sock(me: &proc::Proc, fd: u64, va: usize, len: usize, write: bool
     FAST_RW_SOCK.val()?(me, fd, va, len, write)
 }
 
-/// 大きなロックなしの /dev/null・/dev/zero・/dev/urandom の read / write (syscall::fast)。書くものは捨てるだけ
-/// (ユーザーのメモリも読まない。Linux と同じ)、/dev/null は読むと 0、/dev/zero は 0 で埋める (/dev/urandom の
-/// 読みはふつうの道)。開いたファイルの種類と読み書きの口はあとで変わらないので、借りずに見る
+/// 大きなロックなしの /dev/null・/dev/zero の read / write (syscall::fast)。書くものは捨てるだけ (ユーザーのメモリも読まない。
+/// Linux と同じ)、/dev/null は読むと 0、/dev/zero は 0 で埋める。入れ物がユーザーの番地からはみ出せば、ふつうの道で EFAULT
+/// (access_ok)。開いたファイルの種類と読み書きの口はあとで変わらないので、借りずに見る
 // [lockless]
 pub fn fast_dev(me: &proc::Proc, fd: u64, va: usize, len: usize, write: bool) -> Option<i64> {
     let files = me.files.as_ref()?;
     let _gate = if files.private() { None } else { Some(files.get().gate.read()?) };
     let f = files.get().get(fd)?;
     let of = unsafe { &*f.as_ptr() };
-    if !matches!(of.kind, Kind::Null | Kind::Zero | Kind::Random) {
+    if !matches!(of.kind, Kind::Null | Kind::Zero) || va.checked_add(len).is_none_or(|e| e > crate::vm::MAXVA) {
         return None;
     }
     if write {
         // 書けない口なら EBADF をふつうの道で
-        return of.writable().then_some(len as i64);
+        return of.writable().then_some(len.min(crate::sysfile::MAX_RW_COUNT) as i64);
     }
     if !of.readable() {
         return None;

@@ -146,9 +146,6 @@ fn splice(fd_in: u64, off_in: usize, fd_out: u64, off_out: usize, len: usize, fl
     }
 }
 
-/// Linux の arm64 の TASK_SIZE_MAX (48 ビットの VA): access_ok がこれより上を EFAULT にする
-const TASK_SIZE_MAX: usize = 1 << 48;
-
 /// vmsplice(2) (Linux の fs/splice.c の vmsplice、vmsplice_type、import_iovec の順): flags (SPLICE_F_ALL のほか
 /// は EINVAL)、fd (開いていない・O_PATH・読めも書けもしない口は EBADF)、iovec (1024 こより多い・長さが負は EINVAL、
 /// iovec か入れ物がユーザーの場所の外なら EFAULT)。長さの和が 0 なら 0 (パイプでなくても)。パイプでなければ EBADF。
@@ -174,9 +171,6 @@ fn vmsplice(fd: u64, iov: usize, nr_segs: usize, flags: u64) -> R {
     };
     let v = crate::sysfile::iovecs(iov, nr_segs)?;
     let total = crate::sysfile::iov_total(&v)?;
-    if v.iter().any(|&(b, l)| l > TASK_SIZE_MAX || b > TASK_SIZE_MAX - l) {
-        return Err(-EFAULT);
-    }
     if total == 0 {
         return Ok(0);
     }

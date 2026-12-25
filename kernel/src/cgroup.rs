@@ -1988,10 +1988,7 @@ fn mem_oom_wait(over: u16) -> bool {
 /// 回収をくりかえすあいまに、大きなロックをゆずる (Linux の shrink_lruvec の cond_resched): 上限に当たった入れもの 1 つのために、
 /// ほかの CPU を待たせつづけない。起こされたものがいれば順番も
 fn mem_breathe() {
-    crate::smp::unlocked(|| ());
-    if proc::take_resched() {
-        proc::yield_now();
-    }
+    crate::sysfile::breathe();
 }
 
 /// 上限を見ずに charge した (ファイルのページ) あと、入れもの c が memory.max をこえていれば、memory.events の max を

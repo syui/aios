@@ -2,10 +2,14 @@
 // ふつうのファイルは、さわれる分を読み書きしてその数を返し、位置もその分だけ進む。1 バイトもさわれなければ EFAULT。
 // /dev/null は入れ物を見ない。/dev/zero、/dev/urandom、/proc のファイルも、さわれる分まで。パイプは test/chosen.c の pipe-fault
 //   ./partio [DIR...]   DIR (なければ /tmp) にファイルを作る
+// とても長い読み書き: 1 回は MAX_RW_COUNT (0x7ffff000) まで、ユーザーの番地からはみ出せば中身より先に EFAULT、シグナルが来たら
+// そこまで (/dev/zero は 1 ページごとに見る)
 // test/ldiff.sh partio で Linux とくらべる。CI (vm-ctests) では、下の want とちがえば 1
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +81,63 @@ static void file(const char *dir) {
   close(f);
 }
 
+static volatile int rang;
+static void ring(int s) { rang = 1; }
+
+static void huge(const char *dir) {
+  const size_t T = 1L << 40, MAX = 0x7ffff000;
+  char n[4096];
+  snprintf(n, sizeof n, "%s/partio.%d", dir, getpid());
+  // 1 TiB 先もユーザーの番地に入る低いところに (2 ページあって、その先はさわれない)
+  char *m = mmap((void *)(1L << 40), 3 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  mprotect(m + 2 * P, P, PROT_NONE);
+  int f = open(n, O_RDWR | O_CREAT | O_TRUNC, 0600), nul = open("/dev/null", O_RDWR), z = open("/dev/zero", O_RDWR);
+  unlink(n);
+  struct iovec a[3] = {{m, T}, {m, T}, {m, 5}}, one = {m, T}, neg[2] = {{m, 1}, {m, -1}}, out[2] = {{m, 1}, {(void *)-4096L, 8192}};
+  t("write 1 TiB to /dev/null", MAX, write(nul, m, T));
+  t("pwrite 1 TiB to /dev/null", MAX, pwrite(nul, m, T, 7));
+  t("writev 1 TiB twice to /dev/null", MAX, writev(nul, a, 3));
+  t("pwritev 1 TiB to /dev/null", MAX, pwritev(nul, &one, 1, 7));
+  t("pwrite 1 TiB to /dev/zero", MAX, pwrite(z, m, T, 7));
+  t("write -1 to /dev/null", -EFAULT, write(nul, m, -1));
+  t("pwrite -1 to /dev/null", -EFAULT, pwrite(nul, m, -1, 0));
+  t("writev -1", -EINVAL, writev(nul, neg, 2));
+  t("writev past the user addresses", -EFAULT, writev(nul, out, 2));
+  t("write 1 TiB to a file", 2 * P, write(f, m, T));
+  t("pwrite 1 TiB to a file", 2 * P, pwrite(f, m, T, 0));
+  t("write -1 to a file", -EFAULT, write(f, m, -1));
+  t("read 1 TiB from a file", 2 * P, pread(f, m, T, 0));
+  t("read -1 from a file", -EFAULT, read(f, m, -1));
+  t("pread -1 from a file", -EFAULT, pread(f, m, -1, 0));
+  t("read past the user addresses", -EFAULT, read(f, (void *)-4096L, 1));
+  t("pread, the position and the length overflow", -EINVAL, pread(f, m, 4096, INT64_MAX - 5));
+  t("pwrite, the position and the length overflow", -EINVAL, pwrite(f, m, 4096, INT64_MAX - 5));
+  t("read 1 TiB from /dev/zero", 2 * P, read(z, m, T));
+  t("read -1 from /dev/zero", -EFAULT, read(z, m, -1));
+  t("read -1 from /dev/null", -EFAULT, read(nul, m, -1));
+  int u = open("/dev/urandom", O_RDWR);
+  t("write to /dev/urandom", 2 * P, write(u, m, T));
+  t("write nothing to /dev/urandom", -EFAULT, write(u, m + 2 * P, 10));
+  close(u);
+  // 2 MiB を 512 回写した 1 GiB へ読むとちゅうで SIGALRM
+  const size_t B = 2 << 20, all = 512 * B;
+  ftruncate(f, B);
+  char *g = mmap(0, all, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  for (size_t o = 0; o < all; o += B) mmap(g + o, B, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED | MAP_POPULATE, f, 0);
+  struct sigaction s = {.sa_handler = ring, .sa_flags = SA_RESTART};
+  sigaction(SIGALRM, &s, 0);
+  for (int how = 0; how < 2; how++) {
+    rang = 0;
+    ualarm(3000, 0);
+    long r = how ? pread(z, g, all, 0) : read(z, g, all);
+    t(how ? "pread /dev/zero and a signal: a part" : "read /dev/zero and a signal: a part", 1, rang && r > 0 && r < (long)all && r % P == 0);
+    while (!rang) usleep(100);
+  }
+  munmap(g, all);
+  munmap(m, 3 * P);
+  close(f), close(nul), close(z);
+}
+
 int main(int c, char **v) {
   setvbuf(stdout, 0, _IONBF, 0);
   m = mmap(0, 3 * P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -84,6 +145,7 @@ int main(int c, char **v) {
   mprotect(end, P, PROT_NONE);
   if (c < 2) file("/tmp");
   for (int i = 1; i < c; i++) file(v[i]);
+  huge(c < 2 ? "/tmp" : v[1]);
   struct iovec a[2] = {{m, 50}, {end, 200}};
   int f = open("/dev/null", O_RDWR);
   t("/dev/null write", 200, write(f, end - 100, 200));

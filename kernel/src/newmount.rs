@@ -497,8 +497,6 @@ fn mount_setattr(dfd: i64, pathp: usize, flags: u64, attrp: usize, size: usize) 
 const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;
 /// listmount の「根のマウント」(Linux の LSMT_ROOT)
 const LSMT_ROOT: u64 = u64::MAX;
-/// Linux の arm64 の TASK_SIZE_MAX (access_ok)
-const TASK_SIZE_MAX: usize = 1 << 48;
 const EOVERFLOW: i64 = 75;
 /// struct statmount の決まったところの大きさ (7.4)
 const SM_SIZE: usize = 512;
@@ -661,9 +659,7 @@ fn statmount(reqp: usize, bufp: usize, bufsize: usize, flags: u64) -> Result<i64
         return Err(-EPERM);
     }
     let mask = r.param;
-    if bufp.checked_add(bufsize).is_none_or(|e| e > TASK_SIZE_MAX) {
-        return Err(-EFAULT);
-    }
+    crate::sysfile::access_ok(bufp, bufsize)?;
     if mask & SM_STRING_REQ != 0 && bufsize <= SM_SIZE {
         return Err(-EOVERFLOW);
     }
@@ -779,9 +775,7 @@ fn listmount(reqp: usize, idsp: usize, nr: usize, flags: u64) -> Result<i64, i64
     if nr > 1_000_000 {
         return Err(-EOVERFLOW);
     }
-    if idsp.checked_add(nr * 8).is_none_or(|e| e > TASK_SIZE_MAX) {
-        return Err(-EFAULT);
-    }
+    crate::sysfile::access_ok(idsp, nr * 8)?;
     let r = read_req(reqp, false)?;
     let last = r.param;
     if last != 0 && last <= MNT_UNIQUE_ID_OFFSET {
