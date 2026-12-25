@@ -18,7 +18,8 @@ ap image [--conf FILE] [-o OUT] DEF.json   # OUT が .tar なら OCI のアー�
   `add` は自分でビルドしたもの (`[{"from": "target/release/serve", "to": "/usr/local/bin/serve"}]`。from は DEF から。
   `owner` と `mode` も) をいちばん上の層に入れ、ELF なら要るライブラリを packages からたどる。`dirs` は持ち主と mode を
   決めた空のディレクトリ (名前つきボリュームははじめにこれを写すので、nonroot のサービスがそのまま書ける)。`install` は
-  下の「builder と docker/」
+  下の「builder と docker/」。`exclude` は `files` のディレクトリの中の入れないもの。`x86_64` (か `aarch64`) は、その CPU の
+  ときに置きかえるキー: x86_64 の node と PostgreSQL は Arch のパッケージ (glibc) なので、ファイルの場所がちがう
 - ELF は PT_INTERP と DT_NEEDED を RPATH・RUNPATH ($ORIGIN)、/etc/ld-musl-aarch64.path、/lib:/usr/local/lib:/usr/lib の順に
   さがして入れる (シンボリックリンクはたどった先と両方。見つからなければ止まる)
 - 層: base (/etc/passwd と group の root・nobody・nonroot (65532)、os-release の ID=aios、/tmp 1777、/home/nonroot と
@@ -41,6 +42,9 @@ ap image [--conf FILE] [-o OUT] DEF.json   # OUT が .tar なら OCI のアー�
 | aios-redis | + redis-server と redis-cli。65532 で起きる | |
 
 リポジトリの中の `ghcr.io/...:TAG@sha256:...` を新しいものにそろえるのは aish-pkg の `pkg_image` (doc/pkg.md の「ツール」)。
+
+image/ のものは、aarch64 でも x86_64 でも作れる (x86_64 の大きさは node 48 MB、postgres 55 MB。PostgreSQL は 18 で、JIT と
+PL/Perl、PL/Python、PL/Tcl はない)。ghcr.io にあるのは aarch64 のもの。
 
 ## builder と docker/
 
