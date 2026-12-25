@@ -224,7 +224,8 @@ int main(int argc, char **argv) {
         if (!h) { printf("unknown host\n"); return 1; }
         int c, e = dial(ntohl(*(unsigned *)h->h_addr), atoi(argv[3]), &c);
         if (!e && read(c, b, sizeof b - 1) < 0) e = errno;
-        printf("%s\n", e ? strerror(e) : b);
+        // strerror の文は、libc の版でちがう
+        printf("%s\n", !e ? b : e == ECONNREFUSED ? "refused" : e == ENETUNREACH ? "unreachable" : strerror(e));
         return e != 0;
     }
     unsigned lo = INADDR_LOOPBACK;

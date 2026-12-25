@@ -201,14 +201,14 @@ t term "$(o term)" "rc 143"
 t orphan "$(o orphan)" 0
 if [ -n "$NG" ]; then
   t publish "$(o published)" "$(printf 'published\nrc 0')"
-  t publish-only "$(o inner)" "$(printf 'Connection refused\nrc 1')"
+  t publish-only "$(o inner)" "$(printf 'refused\nrc 1')"
   t publish-taken "$(tail -1 taken.out)" "rc 125"
-  t net-closed "$(head -4 nolink.out)" "$(printf 'Connection refused\nConnection refused\nNetwork unreachable\nNetwork unreachable')"
+  t net-closed "$(head -4 nolink.out)" "$(printf 'refused\nrefused\nunreachable\nunreachable')"
   t link "$(o link)" "$(printf 'outside\nsecond\nrc 0')"
   t net-host "$(o host)" "$(printf 'outside\nrc 0')"
-  t net-none "$(o none)" "$(printf 'Network unreachable\nrc 1')"
+  t net-none "$(o none)" "$(printf 'unreachable\nrc 1')"
   t bad-publish "$(tail -1 noport.out)" "rc 2"
-  t publish-ends "$(o closed)" "$(printf 'Connection refused\nrc 1')"
+  t publish-ends "$(o closed)" "$(printf 'refused\nrc 1')"
   t compose-up "$(o c-up)$(o c-page)" "$(printf 'rc 0page\nrc 0')"
   t compose-names "$(cut -d '|' -f 2- c-logs.out | head -4)" "$(printf ' rows\n unknown host\n hello s3 cret me-x\n web')"
   t compose-no-fds "$(cut -d '|' -f 2- c-logs.out | sed -n 5p | tr -d " ")" 10
