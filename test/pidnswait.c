@@ -6,6 +6,7 @@
 // test/ldiff.sh pidnswait で Linux とくらべる
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #define P_PIDFD 3
 #endif
 
+static int lockfd; // 外の人が 0 バイトめに鍵をかけている
 static int bad; // CI (vm-ctests) のため: Linux とちがう答えがあれば 1
 
 static const char *e(long r) { return r < 0 ? strerrorname_np(errno) : "0"; }
@@ -134,6 +136,29 @@ static int inside(void) {
   w = wait4(g, &st, 0, NULL);
   printf("orphan: getppid %d wait4 %s status %d\n", parent, w == g ? "same" : e(w), WIFEXITED(st) ? WEXITSTATUS(st) : -1);
   bad |= parent != 1 || w != g || !WIFEXITED(st) || WEXITSTATUS(st) != 13;
+  // F_GETLK の l_pid は、聞いた人の PID の namespace での番号 (外の人のロックは 0)
+  struct flock l = {.l_type = F_WRLCK, .l_start = 0, .l_len = 1};
+  r = fcntl(lockfd, F_GETLK, &l);
+  printf("outside lock: %s type %d pid %d\n", e(r), l.l_type, l.l_pid);
+  bad |= r || l.l_pid != 0;
+  close(pp[0]), close(pp[1]);
+  if (pipe(pp)) return 1;
+  c = fork();
+  if (c == 0) {
+    l = (struct flock){.l_type = F_WRLCK, .l_start = 5, .l_len = 1};
+    char ok = fcntl(lockfd, F_SETLK, &l) == 0;
+    if (write(pp[1], &ok, 1) != 1) _exit(1);
+    pause();
+    _exit(0);
+  }
+  char ok = 0;
+  bad |= read(pp[0], &ok, 1) != 1 || !ok;
+  l = (struct flock){.l_type = F_WRLCK, .l_start = 5, .l_len = 1};
+  r = fcntl(lockfd, F_GETLK, &l);
+  printf("a child's lock: %s type %d pid same %d\n", e(r), l.l_type, l.l_pid == c);
+  bad |= r || l.l_pid != c;
+  kill(c, SIGKILL);
+  wait4(c, &st, 0, NULL);
   r = wait4(-1, &st, WNOHANG, NULL);
   printf("wait4(-1) %s\n", e(r));
   bad |= !(r < 0 && errno == ECHILD);
@@ -156,6 +181,9 @@ int main(int argc, char **argv) {
     printf("unshare %s\n", e(-1));
     return 1;
   }
+  lockfd = open("/tmp", O_TMPFILE | O_RDWR, 0600);
+  struct flock l = {.l_type = F_WRLCK, .l_start = 0, .l_len = 1};
+  if (lockfd < 0 || fcntl(lockfd, F_SETLK, &l)) return 1;
   pid_t p = fork();
   if (p == 0) _exit(inside());
   int st = 0;

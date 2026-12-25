@@ -340,7 +340,8 @@ fn fcntl(file: &FileRef, files: usize, cmd: u64, arg: usize) -> Result<i64, i64>
                 buf[2..4].copy_from_slice(&0i16.to_le_bytes());
                 buf[8..16].copy_from_slice(&r.start.to_le_bytes());
                 buf[16..24].copy_from_slice(&(if r.end == i64::MAX { 0 } else { r.end - r.start + 1 }).to_le_bytes());
-                let pid: i32 = if matches!(r.owner, Owner::Ofd(_)) { -1 } else { r.pid as i32 };
+                // 聞いた人の PID の namespace での番号 (見えなければ 0: Linux の locks_translate_pid)
+                let pid: i32 = if matches!(r.owner, Owner::Ofd(_)) { -1 } else { crate::ns::local_or_0(r.pid) as i32 };
                 buf[24..28].copy_from_slice(&pid.to_le_bytes());
             }
             None => buf[0..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
