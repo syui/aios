@@ -188,7 +188,7 @@ t <<'CASE'
 set -e; f() { [[ a == b ]] && echo x; }; f || true; echo yes
 CASE
 t <<'CASE'
-a+=x env | grep ^a; b=1; b+=2 env | grep ^b=; echo $b
+a+=x env | grep ^a=; b=1; b+=2 env | grep ^b=; echo $b
 CASE
 t <<'CASE'
 x='a b'; case $x in "a b") echo ok;; esac; for i in "$x"; do echo "$i"; done
@@ -314,7 +314,7 @@ t <<'CASE'
 printf 'caf\xe9 x\n' | while read -r a b; do printf '%s-%s' "$a" "$b" | od -An -tx1; done
 CASE
 t <<'CASE'
-export V=$(printf '\xff'); env | grep -a ^V | od -An -tx1; sh -c 'printf %s "$V"' | od -An -tx1
+export V=$(printf '\xff'); env | grep -a ^V= | od -An -tx1; sh -c 'printf %s "$V"' | od -An -tx1
 CASE
 t <<'CASE'
 printf '#!/bin/sh\necho $1\n' > a; chmod +x a; ./a hi; printf 'echo raw $1 $0\n' > b; chmod +x b; ./b yo; ./nope; echo $?; mkdir d; ./d; echo $?; touch c; ./c; echo $?
