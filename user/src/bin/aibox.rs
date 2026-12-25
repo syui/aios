@@ -46,6 +46,10 @@
 //   --init なら中の 1 番は小さな親になる (ゾンビを片づけ、TERM などを渡す: docker run --init)
 #[path = "../lib/cage.rs"]
 mod cage;
+#[path = "../lib/compose.rs"]
+mod compose;
+#[path = "../lib/composeup.rs"]
+mod composeup;
 #[path = "../lib/landlock.rs"]
 mod landlock;
 #[path = "../lib/netgate.rs"]
@@ -60,9 +64,12 @@ mod room;
 mod roomui;
 #[path = "../lib/seccomp.rs"]
 mod seccomp;
+#[path = "../lib/yaml.rs"]
+mod yaml;
 
 // 窓の部品 (aiwm のほかのアイコンと同じもの)
 use aikit_window::{self as panel, keys};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 
 /// ユーザーの namespace に入り、外の自分を中の root に見せる (gid_map の前に setgroups を deny: Linux と同じ決まり)
@@ -100,7 +107,8 @@ fn lo_up() {
 fn usage() -> ! {
     eprintln!("usage: aibox [-w PATH]... [-W PATH]... [-n PORT]... [--no-net] [--tmp] [--root] [--deny SYSCALL,...] [--kill SYSCALL,...] [-v] [--] CMD [ARG]...");
     eprintln!("       aibox new | shell | clone | ls | stop | rm | use | toggle ...   (rooms; a command with such a name: aibox -- ls)");
-    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]... [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--init] [-v] --image IMAGE [ARG]...");
+    eprintln!("       aibox [-b HOST:PATH[:ro]]... [-e K[=V]]... [-u USER] [--entrypoint CMD] [--uname aios|linux] [-p [IP:]HOST:PORT]... [--link [IP:]HOST:PORT]... [--allow IP[/N][:PORT]]... [--net out|host|none] [-n PORT]... [--tmpfs PATH[:size=SIZE,mode=MODE,exec]]... [-m SIZE] [--pids-limit N] [--cpus N] [--ulimit NAME=SOFT[:HARD]]... [--workdir DIR] [--hostname NAME] [--stop-signal SIG] [--init] [-v] --image IMAGE [ARG]...");
+    eprintln!("       aibox compose [-f FILE]... up | down | restart | ps | logs | exec | config   (compose.yml)");
     std::process::exit(2);
 }
 
@@ -108,6 +116,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // 部屋 (lib/room.rs)。同じ名前のコマンドを砂場で動かすなら、aibox -- ls
     match args.first().map(String::as_str) {
+        Some("compose") => std::process::exit(composeup::main(&args[1..]).unwrap_or_else(|e| {
+            eprintln!("{}{}", if e.starts_with("usage") { "" } else { "aibox compose: " }, e);
+            1
+        })),
         Some("--room-init") if args.len() == 2 => return room::init(&args[1]),
         Some(c) if room::COMMANDS.contains(&c) => {
             if let Err(e) = room::main(c, &args[1..]) {
@@ -197,7 +209,24 @@ fn main() {
                     std::process::exit(2);
                 }
             }
-            o @ ("--image" | "-b" | "-e" | "-u" | "--entrypoint" | "--uname") => {
+            // compose が使うもの (lib/composeup.rs)。FD は、受けついだ口 (中へは渡さない)
+            o @ ("--door" | "--peer" | "--probe" | "--env-fd" | "--hosts") => {
+                i += 1;
+                let v = args.get(i).cloned().unwrap_or_else(|| usage());
+                let member = || v.split_once(':').and_then(|(f, a)| Some((inherited(f)?, a.parse().ok()?)));
+                let ok = match o {
+                    "--door" => member().map(|d| img.net.door = Some(d)),
+                    "--peer" => member().map(|d| img.net.peers.push(d)),
+                    "--probe" => inherited(&v).map(|f| img.probe = Some(f)),
+                    "--hosts" => Some(img.hosts = Some(v.clone())),
+                    _ => inherited(&v).and_then(env_of).map(|e| img.env.extend(e)),
+                };
+                if ok.is_none() {
+                    eprintln!("aibox: {} {}: bad value", o, v);
+                    std::process::exit(2);
+                }
+            }
+            o @ ("--image" | "-b" | "-e" | "-u" | "--entrypoint" | "--uname" | "--workdir" | "--hostname" | "--stop-signal") => {
                 i += 1;
                 let v = args.get(i).cloned().unwrap_or_else(|| usage());
                 match o {
@@ -225,7 +254,14 @@ fn main() {
                         }
                         img.uname = Some(v);
                     }
-                    _ => img.entrypoint = Some(v),
+                    "--workdir" if v.starts_with('/') => img.workdir = Some(v),
+                    "--hostname" if !v.is_empty() && v.len() < 64 => img.hostname = Some(v),
+                    "--stop-signal" if signal_of(&v).is_some() => img.stop = signal_of(&v),
+                    "--entrypoint" => img.entrypoint = Some(vec![v]),
+                    _ => {
+                        eprintln!("aibox: {} {}: bad value", o, v);
+                        std::process::exit(2);
+                    }
                 }
             }
             "--deny" | "--kill" => {
@@ -354,11 +390,199 @@ fn hide(write: &[String]) -> Result<(), String> {
 }
 
 static CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// SIGTERM のかわりに渡すもの (image の StopSignal。PostgreSQL は SIGINT)
+static STOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(libc::SIGTERM);
 
 extern "C" fn forward(sig: libc::c_int) {
     let c = CHILD.load(std::sync::atomic::Ordering::Relaxed);
     if c > 0 {
-        unsafe { libc::kill(c, sig) };
+        unsafe { libc::kill(c, if sig == libc::SIGTERM { STOP.load(std::sync::atomic::Ordering::Relaxed) } else { sig }) };
+    }
+}
+
+/// 中から見えるコマンドの引数を消す (外のパスや口の番号が並んでいる)
+fn hide_args() {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let f: Vec<usize> = stat.rsplit(')').next().unwrap_or("").split_whitespace().map(|f| f.parse().unwrap_or(0)).collect();
+    // arg_start と arg_end (48 と 49 番め。ここは 3 番めから)
+    if let (Some(&a), Some(&b)) = (f.get(45), f.get(46))
+        && a != 0
+        && b > a
+    {
+        let args = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, b - a) };
+        args.fill(0);
+        args.iter_mut().zip(b"aibox-init").for_each(|(d, s)| *d = *s);
+    }
+}
+
+fn code_of(st: libc::c_int) -> i32 {
+    if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) }
+}
+
+/// 1 通を、いっしょに来た口 (4 つまで) と受ける
+fn take(fd: i32, buf: &mut [u8]) -> std::io::Result<(usize, Vec<OwnedFd>)> {
+    use std::os::fd::FromRawFd;
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+    let mut ctl = [0u64; 8];
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    (m.msg_iov, m.msg_iovlen) = (&mut iov, 1);
+    (m.msg_control, m.msg_controllen) = (ctl.as_mut_ptr().cast(), size_of_val(&ctl) as _);
+    let n = unsafe { libc::recvmsg(fd, &mut m, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut fds = vec![];
+    unsafe {
+        let mut c = libc::CMSG_FIRSTHDR(&m);
+        while !c.is_null() {
+            if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                let k = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / 4;
+                (0..k).for_each(|i| fds.push(OwnedFd::from_raw_fd(libc::CMSG_DATA(c).cast::<i32>().add(i).read_unaligned())));
+            }
+            c = libc::CMSG_NXTHDR(&m, c);
+        }
+    }
+    Ok((n as usize, fds))
+}
+
+/// 1 通を、口といっしょに送る (to は、名前で送るときのあて先)
+fn give(fd: i32, to: Option<&libc::sockaddr_un>, msg: &[u8], fds: &[i32]) -> bool {
+    let mut iov = libc::iovec { iov_base: msg.as_ptr().cast_mut().cast(), iov_len: msg.len() };
+    let mut ctl = [0u64; 8];
+    let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
+    (m.msg_iov, m.msg_iovlen) = (&mut iov, 1);
+    if let Some(a) = to {
+        (m.msg_name, m.msg_namelen) = ((a as *const libc::sockaddr_un).cast_mut().cast(), size_of_val(a) as u32);
+    }
+    unsafe {
+        if !fds.is_empty() {
+            (m.msg_control, m.msg_controllen) = (ctl.as_mut_ptr().cast(), libc::CMSG_SPACE(4 * fds.len() as u32) as _);
+            let c = libc::CMSG_FIRSTHDR(&m);
+            ((*c).cmsg_level, (*c).cmsg_type, (*c).cmsg_len) = (libc::SOL_SOCKET, libc::SCM_RIGHTS, libc::CMSG_LEN(4 * fds.len() as u32) as _);
+            fds.iter().enumerate().for_each(|(i, f)| libc::CMSG_DATA(c).cast::<i32>().add(i).write_unaligned(*f));
+        }
+        libc::sendmsg(fd, &m, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) >= 0
+    }
+}
+
+/// 送られたものだけを渡す (端末の Ctrl-C は、子にもじかに届いている)
+extern "C" fn forward_sent(sig: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    if unsafe { (*info).si_code } <= 0 {
+        forward(sig);
+    }
+}
+
+/// 止めているシグナルをみなほどく (Command は、呼んだ人のものをそのまま渡す)
+fn unblock() {
+    unsafe {
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
+}
+
+/// 中の 1 番 (--init): 親をなくしたものを片づけ、シグナルを子 (stop は止めるもの) に渡す。probe (compose の healthcheck の口) が
+/// あれば、頼まれたコマンドを、中のものと同じ守りの中で動かして、終わりの番号を答える:
+///   r ARGV        healthcheck (1 度に 1 つ。答えは probe へ。k で止める)
+///   x TERM ARGV   compose exec。いっしょに来た口は、標準入出力の 3 つと、答えを返すところ (閉じれば HUP で止める)
+fn init(child: libc::pid_t, stop: i32, probe: Option<i32>, env: &[(String, String)]) -> ! {
+    hide_args();
+    CHILD.store(child, std::sync::atomic::Ordering::Relaxed);
+    STOP.store(libc::SIGTERM, std::sync::atomic::Ordering::Relaxed);
+    extern "C" fn woke(_: libc::c_int) {}
+    let none = unsafe {
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        let mut chld = none;
+        libc::sigaddset(&mut chld, libc::SIGCHLD);
+        libc::sigprocmask(libc::SIG_BLOCK, &chld, std::ptr::null_mut());
+        libc::signal(libc::SIGCHLD, woke as *const () as libc::sighandler_t);
+        for s in [libc::SIGINT, libc::SIGQUIT] {
+            libc::signal(s, libc::SIG_IGN);
+        }
+        for s in [libc::SIGTERM, libc::SIGHUP, stop] {
+            let mut a: libc::sigaction = std::mem::zeroed();
+            a.sa_sigaction = forward_sent as *const () as libc::sighandler_t;
+            a.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigaction(s, &a, std::ptr::null_mut());
+        }
+        none
+    };
+    let mut fd = probe.unwrap_or(-1);
+    let mut execs: Vec<(i32, Option<OwnedFd>)> = vec![];
+    let say = |fd: i32, code: i32| unsafe { libc::send(fd, [code as u8].as_ptr().cast(), 1, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+    let mut running = 0;
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        loop {
+            let mut st = 0;
+            let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+            if r <= 0 {
+                break;
+            }
+            if r == child {
+                end_as(st);
+            }
+            if r == running {
+                running = 0;
+                say(fd, code_of(st));
+            }
+            if let Some(i) = execs.iter().position(|e| e.0 == r)
+                && let Some(back) = execs.swap_remove(i).1
+            {
+                say(back.as_raw_fd(), code_of(st));
+            }
+        }
+        let mut p: Vec<_> = std::iter::once(fd).chain(execs.iter().map(|e| e.1.as_ref().map_or(-1, |b| b.as_raw_fd()))).map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+        if unsafe { libc::ppoll(p.as_mut_ptr(), p.len() as _, std::ptr::null(), &none) } <= 0 {
+            continue;
+        }
+        for (e, _) in execs.iter_mut().zip(&p[1..]).filter(|(_, p)| p.revents != 0) {
+            unsafe { libc::kill(-e.0, libc::SIGHUP) };
+            e.1 = None;
+        }
+        if p[0].revents == 0 {
+            continue;
+        }
+        let Ok((n, mut fds)) = take(fd, &mut buf) else { continue };
+        let words = |b: &[u8]| -> Vec<String> { b.split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).to_string()).collect() };
+        let spawn = |argv: &[String], io: [std::process::Stdio; 3], more: Option<&String>| {
+            let [i, o, e] = io;
+            let mut c = std::process::Command::new(&argv[0]);
+            c.args(&argv[1..]).env_clear().envs(env.iter().cloned()).stdin(i).stdout(o).stderr(e);
+            if let Some(t) = more.filter(|t| !t.is_empty()) {
+                c.env("TERM", t);
+            }
+            let term = more.is_some();
+            unsafe {
+                c.pre_exec(move || {
+                    unblock();
+                    libc::setsid();
+                    if term && libc::isatty(0) == 1 {
+                        libc::ioctl(0, libc::TIOCSCTTY, 0);
+                    }
+                    Ok(())
+                })
+            };
+            c.spawn().map(|c| c.id() as i32)
+        };
+        match buf[0] {
+            _ if n == 0 => fd = -1,
+            b'k' if running > 0 => unsafe { _ = libc::kill(-running, libc::SIGKILL) },
+            b'r' => match spawn(&words(&buf[1..n]), [0; 3].map(|_| std::process::Stdio::null()), None) {
+                Ok(pid) => running = pid,
+                Err(_) => _ = say(fd, 127),
+            },
+            b'x' if fds.len() == 4 => {
+                let (w, back) = (words(&buf[1..n]), fds.pop().unwrap());
+                let mut io = fds.into_iter().map(std::process::Stdio::from);
+                match spawn(&w[1..], [0; 3].map(|_| io.next().unwrap()), w.first()) {
+                    Ok(pid) => execs.push((pid, Some(back))),
+                    Err(_) => _ = say(back.as_raw_fd(), 127),
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -385,7 +609,6 @@ fn wait_child(child: libc::pid_t) -> ! {
     }
     loop {
         let mut st = 0;
-        // 中の 1 番 (--init) なら、親をなくしたものも片づける
         let r = unsafe { libc::waitpid(-1, &mut st, 0) };
         if r < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -425,7 +648,15 @@ struct Image {
     binds: Vec<(String, String, bool)>,
     env: Vec<String>,
     user: Option<String>,
-    entrypoint: Option<String>,
+    entrypoint: Option<Vec<String>>,
+    workdir: Option<String>,
+    hostname: Option<String>,
+    /// 止めるシグナル (言わなければ image の StopSignal、なければ SIGTERM)
+    stop: Option<i32>,
+    /// 中の /etc/hosts にするファイル (言わなければ外のもの)
+    hosts: Option<String>,
+    /// healthcheck の口 (init)
+    probe: Option<std::os::fd::OwnedFd>,
     /// 中の uname の形 (aios か linux。既定は linux)
     uname: Option<String>,
     limits: cage::Limits,
@@ -437,7 +668,37 @@ struct Image {
     net: netgate::Net,
 }
 
-/// --tmpfs PATH[:OPTION,...] (docker と同じ形。size、mode、exec。rw、noexec、nosuid、nodev はいつものことなので読みとばす)
+/// 受けついだ口 (0〜2 のほか)。exec したものへは渡さない
+fn inherited(v: &str) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = v.parse::<i32>().ok().filter(|&f| f > 2)?;
+    (unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// 環境の「K=V」を NUL で区切ったもの (コマンドの引数は、だれにでも見えるので)
+fn env_of(fd: std::os::fd::OwnedFd) -> Option<Vec<String>> {
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut std::fs::File::from(fd), &mut s).ok()?;
+    Some(s.split('\0').filter(|e| e.contains('=')).map(String::from).collect())
+}
+
+/// シグナルの名前か番号 (SIGINT、INT、2)
+fn signal_of(v: &str) -> Option<i32> {
+    Some(match v.strip_prefix("SIG").unwrap_or(v) {
+        "HUP" => libc::SIGHUP,
+        "INT" => libc::SIGINT,
+        "QUIT" => libc::SIGQUIT,
+        "KILL" => libc::SIGKILL,
+        "USR1" => libc::SIGUSR1,
+        "USR2" => libc::SIGUSR2,
+        "TERM" => libc::SIGTERM,
+        "WINCH" => libc::SIGWINCH,
+        n => n.parse().ok().filter(|n| (1..32).contains(n))?,
+    })
+}
+
+/// --tmpfs PATH[:OPTION,...] (docker と同じ形。size、mode、exec。rw、noexec、nosuid、nodev はいつものことなので読みとばす。
+/// uid と gid も: 中にいるのは 1 人だけで、その人のものになる)
 fn tmpfs_of(v: &str) -> Option<(String, bool, String)> {
     let (p, opts) = v.split_once(':').unwrap_or((v, ""));
     let (mut exec, mut data) = (false, vec![]);
@@ -447,6 +708,7 @@ fn tmpfs_of(v: &str) -> Option<(String, bool, String)> {
             Some(("mode", m)) if u32::from_str_radix(m, 8).is_ok_and(|m| m <= 0o1777) => data.push(o.to_string()),
             None if o == "exec" => exec = true,
             None if matches!(o, "rw" | "noexec" | "nosuid" | "nodev") => {}
+            Some(("uid" | "gid", _)) => {}
             _ => return None,
         }
     }
@@ -574,6 +836,10 @@ fn add_pts(dev: &std::path::Path) {
 
 /// IMAGE を置き場 (かディレクトリ) の manifest の記述に: (どこにあるか, 記述, 名前)
 fn find_image(arg: &str) -> (ocistore::Layout, serde_json::Value, String) {
+    find_or_pull(arg, true)
+}
+
+fn find_or_pull(arg: &str, pull: bool) -> (ocistore::Layout, serde_json::Value, String) {
     let p = std::path::Path::new(arg);
     // パスは / ./ ../ で始まるか .tar で終わるもの (ほかは名前: 置き場か registry)
     let path = arg.starts_with('/') || arg.starts_with("./") || arg.starts_with("../") || arg.ends_with(".tar");
@@ -601,6 +867,9 @@ fn find_image(arg: &str) -> (ocistore::Layout, serde_json::Value, String) {
         if let Some((n, d)) = names.iter().find_map(|n| st.find(n).map(|d| (n.clone(), d))) {
             return (st, d, n);
         }
+        if !pull {
+            fail(format!("{}: no such image here (aibox does not build images: ap image, or docker build and docker save)", arg));
+        }
         // 置き場になければ registry から (ap image pull)
         let ok = std::process::Command::new("aipkg").args(["image", "pull", arg]).status().is_ok_and(|s| s.success());
         if !ok {
@@ -610,12 +879,18 @@ fn find_image(arg: &str) -> (ocistore::Layout, serde_json::Value, String) {
     fail(format!("{}: not found", arg))
 }
 
-fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], kill: &[u32], verbose: bool) -> ! {
-    use std::os::unix::fs::PermissionsExt;
-    let (layout, desc, name) = find_image(o.image.as_deref().unwrap());
+/// image を置き場に出して、根をひろげる (名前、manifest の sha256、config、根)
+fn open_image(arg: &str, pull: bool) -> (String, String, serde_json::Value, std::path::PathBuf) {
+    let (layout, desc, name) = find_or_pull(arg, pull);
     let (m, md) = ocistore::manifest(&layout, &desc).unwrap_or_else(|e| fail(format!("{}: {}", name, e)));
     let cfg = m["config"]["digest"].as_str().and_then(|d| layout.read_json(d).ok()).unwrap_or_else(|| fail(format!("{}: no config", name)));
     let root = ocistore::rootfs(&layout, &m, &md, &cfg, &mut |s| eprintln!("aibox: {}: {}", name, s)).unwrap_or_else(|e| fail(format!("{}: {}", name, e)));
+    (name, md, cfg, root)
+}
+
+fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], kill: &[u32], verbose: bool) -> ! {
+    use std::os::unix::fs::PermissionsExt;
+    let (name, md, cfg, root) = open_image(o.image.as_deref().unwrap(), true);
     let c = &cfg["config"];
     let strs = |v: &serde_json::Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
 
@@ -632,19 +907,20 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         None => pw.as_ref().map_or(uid, |p| p.1),
     };
     let home = pw.as_ref().map(|p| p.2.clone()).filter(|h| !h.is_empty()).unwrap_or_else(|| if uid == 0 { "/root".into() } else { "/".into() });
-    let host = ocistore::Ref::parse(&name).short().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(63).collect::<String>();
+    let host = o.hostname.clone().unwrap_or_else(|| ocistore::Ref::parse(&name).short()).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(63).collect::<String>();
     let host = if host.is_empty() { "aibox".to_string() } else { host };
 
-    // 動かすもの: Entrypoint (か --entrypoint) と、ARG (なければ Cmd)
+    // 動かすもの: Entrypoint (か --entrypoint) と、ARG (なければ Cmd。--entrypoint は image の Cmd も消す: docker と同じ)
     let mut argv: Vec<String> = match &o.entrypoint {
-        Some(e) => vec![e.clone()],
+        Some(e) => e.clone(),
         None => strs(&c["Entrypoint"]),
     };
-    argv.extend(if args.is_empty() { strs(&c["Cmd"]) } else { args.to_vec() });
+    argv.extend(if args.is_empty() && o.entrypoint.is_none() { strs(&c["Cmd"]) } else { args.to_vec() });
     if argv.is_empty() {
         fail(format!("{}: no command (no Entrypoint or Cmd; give ARG)", name));
     }
-    let workdir = c["WorkingDir"].as_str().filter(|w| !w.is_empty()).unwrap_or("/").to_string();
+    let workdir = o.workdir.as_deref().or(c["WorkingDir"].as_str()).filter(|w| !w.is_empty()).unwrap_or("/").to_string();
+    let stop = o.stop.or_else(|| c["StopSignal"].as_str().and_then(signal_of)).unwrap_or(libc::SIGTERM);
 
     // 環境: image の Env、PATH と HOME と HOSTNAME (なければ)、外の TERM、-e
     let mut env: Vec<(String, String)> = strs(&c["Env"]).iter().filter_map(|e| e.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect();
@@ -775,11 +1051,10 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
             write.push(home.clone());
         }
     }
-    // 名前を引くもの (外のもの)
-    for f in ["/etc/hosts", "/etc/resolv.conf"] {
-        let t = root.join(&f[1..]);
-        if std::path::Path::new(f).is_file() && t.is_file() {
-            need(mount(Some(f), &t, None, libc::MS_BIND), f);
+    // 名前を引くもの (外のもの。compose では、つながっているサービスの名前)
+    for (f, from) in [("/etc/hosts", o.hosts.as_deref().unwrap_or("/etc/hosts")), ("/etc/resolv.conf", "/etc/resolv.conf")] {
+        if let Some(t) = ocistore::path_in(&root, f).filter(|t| t.is_file() && std::path::Path::new(from).is_file()) {
+            need(mount(Some(from), &t, None, libc::MS_BIND), f);
         }
     }
     for (h, t, p, ro) in &binds {
@@ -825,6 +1100,8 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         fail(format!("fork: {}", std::io::Error::last_os_error()));
     }
     if child == 0 {
+        // 外の親が消えたら (kill -9 など)、中もみな止まる
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
         if let Err(e) = mount(Some("proc"), &root.join("proc"), Some("proc"), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) {
             eprintln!("aibox: mount /proc: {}", e);
         }
@@ -865,18 +1142,23 @@ fn run_image(o: &Image, args: &[String], ports: Option<&[u16]>, deny: &[u32], ki
         if let Err(e) = seccomp::restrict_image(deny, kill) {
             fail(e);
         }
-        if o.init {
+        // 外の口は持ちこまない (healthcheck の口だけ、3 番に)
+        let probe = o.probe.as_ref().map(|p| unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(p), 3) });
+        unsafe { libc::syscall(libc::SYS_close_range, 3u32 + probe.is_some() as u32, u32::MAX, 0u32) };
+        if o.init || probe.is_some() {
             let c = unsafe { libc::fork() };
             if c < 0 {
                 fail(format!("fork: {}", std::io::Error::last_os_error()));
             }
             if c > 0 {
-                wait_child(c);
+                init(c, stop, probe, &env);
             }
+            unsafe { libc::close(3) };
         }
         let e = std::process::Command::new(&argv[0]).args(&argv[1..]).env_clear().envs(env).exec();
         eprintln!("aibox: {}: {}", argv[0], e);
         std::process::exit(127);
     }
+    STOP.store(stop, std::sync::atomic::Ordering::Relaxed);
     wait_child(child)
 }
