@@ -3,6 +3,7 @@
 //     {"op":"ping"}
 //     {"op":"service","action":"start|stop|restart|enable|disable","name":"sshd"}
 //     {"op":"pkg","action":"install|remove|upgrade|refresh","names":["git"]}
+//     {"op":"pkg","action":"undo","names":["12","git"]}   ap undo (回の番号と名前。なければ、いちばん新しい回をまるごと)
 //     {"op":"pkg","action":"file","paths":["/home/ai/x-1-1-aarch64.pkg.tar.zst"]}   aipkg -U (aios install pkg)
 //     {"op":"power","action":"reboot|poweroff"}
 //     {"op":"apply"}      /etc/aios.json のとおりにそろえる (記録は /var/lib/aios/history/N.json)
@@ -128,15 +129,18 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or("")
 }
 
+fn user_name(uid: u32) -> Option<String> {
+    std::fs::read_to_string("/etc/passwd").ok().and_then(|p| {
+        p.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 2 && f[2].parse() == Ok(uid)).map(|f| f[0].to_string())
+    })
+}
+
 /// root か wheel のグループの人か
 fn allowed(uid: u32) -> bool {
     if uid == 0 {
         return true;
     }
-    let name = std::fs::read_to_string("/etc/passwd").ok().and_then(|p| {
-        p.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 2 && f[2].parse() == Ok(uid)).map(|f| f[0].to_string())
-    });
-    let Some(name) = name else { return false };
+    let Some(name) = user_name(uid) else { return false };
     std::fs::read_to_string("/etc/group").is_ok_and(|g| {
         g.lines().any(|l| {
             let f: Vec<&str> = l.split(':').collect();
@@ -185,7 +189,9 @@ fn handle(req: &Value, uid: u32, pid: i32) -> Value {
                 "remove" if !names.is_empty() => "-R",
                 "upgrade" => "-Syu",
                 "refresh" => "-Sy",
-                a => return fail(format!("pkg: unknown action {:?} or no names (install remove upgrade refresh)", a)),
+                // names は、なければいちばん新しい回。回の番号 (ap log) と、そのうちのパッケージ
+                "undo" => "undo",
+                a => return fail(format!("pkg: unknown action {:?} or no names (install remove upgrade refresh undo)", a)),
             };
             let mut v = vec!["aipkg".to_string(), flag.to_string()];
             v.extend(names);
@@ -260,7 +266,7 @@ fn handle(req: &Value, uid: u32, pid: i32) -> Value {
         return deny(uid, pid, req);
     }
     let _busy = BUSY.lock();
-    match Command::new(&cmd[0]).args(&cmd[1..]).env("PATH", PATH).stdin(std::process::Stdio::null()).output() {
+    match Command::new(&cmd[0]).args(&cmd[1..]).env("PATH", PATH).env("AIPKG_BY", user_name(uid).unwrap_or_else(|| uid.to_string())).stdin(std::process::Stdio::null()).output() {
         Ok(o) => {
             let status = o.status.code().unwrap_or(-1);
             record(uid, pid, req, status);

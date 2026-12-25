@@ -19,7 +19,7 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 | `service` `pkg` `user` | ユニット (動いているか、enable か、説明)、入っているパッケージと版とリポジトリ、ユーザー (uid、ホーム、シェル) |
 | `net` | インターフェイスとアドレス、経路、DNS、`firewall` (下の「ファイアウォールと戻せる apply」) |
 | `boot` | ESP のカーネルとローダーのエントリ、`new` (試している新しいカーネルの entry)、`try` (その残りの回数)、`prev` (`/boot/Image.prev` があるか)、`last` (最後の起動の結果と、新しいカーネルで起動しなかったわけ `why`) |
-| `log` | `aiosd` (`/var/log/aiosd.log` の新しい 20 件)、`apply` (apply と rollback の記録: 番号、時刻、うまくいったか) |
+| `log` | `aiosd` (`/var/log/aiosd.log` の新しい 20 件)、`apply` (apply と rollback の記録: 番号、時刻、うまくいったか)、`pkg` (ap がしたこと、新しい 20 回: 下の「パッケージを戻す」) |
 
 - `PATH` は点でつなぐ: `kernel.cpus`、`pkg.installed.cargo`、`service.sshd.active`。配列は番号か名前 (name / mount / pid) で
 - ふだんは `PATH = 値` の行 (sysctl と同じで、grep しやすい)。`--json` で JSON
@@ -33,7 +33,7 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 
 | name | 見るもの |
 |---|---|
-| `service` | しくじったユニット (crit) |
+| `service` | しくじったユニット (crit)。1 日のうちに ap で何か変わっていれば、hint にその回と戻しかた |
 | `disk` | 9 割で warn、98% で crit |
 | `mem` | 使えるものが 1 割を切る・3% を切る、スワップが半分をこえる |
 | `bkl` | 大きなロックなしでさわったところ (カーネルのまちがいなので crit) |
@@ -51,12 +51,47 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 aios do ping                          # aiosd が動いているか、自分が変えられるか
 aios do service restart sshd          # start stop restart enable disable
 aios do pkg install git vim           # install remove / pkg upgrade / pkg refresh
+aios do pkg undo                      # 最後の ap のぶんを前の版に戻す (下の「パッケージを戻す」)。pkg undo 12 git も
 aios do reboot                        # poweroff も
 ```
 
 aiosd (root で動くサービス) が `/run/aiosd.sock` (1 行 1 つの JSON) で受け、相手を SO_PEERCRED で見る (カーネルは
 connect / listen / socketpair のときのプロセスを覚えておく)。変えられるのは root と wheel の人。したことは
 `/var/log/aiosd.log` に残る。
+
+## パッケージを戻す (ap log と ap undo)
+
+「きのうまで動いていたのに」のとき、何が変わったかを見て、1 回ぶんを前に戻す (pacman にはない)。
+
+```sh
+ap log                    # ap がしたこと。1 回ごとに番号、時刻、だれが、どの命令で、どの版からどの版へ (新しい 10 回。--all、--json)
+ap log 12                 # その回のぜんぶと、いま戻せるか
+ap log openssh            # そのパッケージが変わった回だけ
+ap undo -n                # 最後の回を戻すと、どうなるか (変えない)
+sudo ap undo              # 戻す: 上げたものは前の版に、入れたものは外し、外したものは入れる。もう 1 度で、もう 1 つ前の回
+sudo ap undo 12 openssh   # 12 の回のうち、openssh だけ
+```
+
+AI は `aios get log.pkg` (aish の `get`) で読み、`aios do pkg undo` (`do` の `{"op":"pkg","action":"undo","names":["12","openssh"]}`)
+で戻す。`aios health` は、しくじったサービスがあって 1 日のうちにパッケージが変わっていれば、hint でその回を言う。
+
+- **はじめに見て、だめなら何も変えない**: 前の版のファイルがみなあって、覚えておいた sha256 のままか、戻したあとも依存がそろうか、
+  その回のあとでまた変わっていないか (変わっていれば、先に戻す回の番号を言う)
+- 戻したのも 1 つの回として記録に残るので、その番号を `ap undo` すれば、やりなおしになる。途中で止まったら、同じ番号でもう 1 度
+  (のこりだけをする)
+- **前の版のファイル**は `/var/cache/aipkg` のもの。置き場 (ai/repo) には新しい版しかないので、手もとになければ (イメージにはじめから
+  入っていた、`ap -U` で入れた)、上げる直前に、入っているファイルからパッケージの形の写しを作る (0600。300 MB で 8 秒ほど)。
+  512 MiB をこえるものと、場所の足りないときは作らず、その場で `no copy of ... is kept` と言う。`ap -Sc` は、つぎの `ap undo` が使うものを
+  残す (`-Scc` はぜんぶ消す)
+- **設定**: 入れたあとで手で変えたもの (/etc/shadow など) は、写しに中身を入れず、戻しても変えない。変えていないものは、前の版のものに戻る。
+  サービスのデータ (/var/lib) も戻らないので、新しい版がデータの形を変えるもの (データベースなど) は、戻しても動くとはかぎらない
+- `-R` で外したものは、場所をあけるためかもしれないので写しは作らない。置き場にファイルがあるか、リポジトリがまだ同じ版なら戻せる
+- aikernel を戻すときも、前のカーネルを 1 回だけ試す (下の「パッケージで上げたとき」)。動いているサービスは、起こしなおすまで
+  新しい版のまま (`aios do service restart NAME`)
+- 記録は `/var/log/aipkg.log` (1 行に 1 つの変化の JSON。だれでも読める)。この記録を書くようになる前の ap がしたことは入っていない
+- 書きかえる ap は 1 度に 1 つ (`/var/lib/aipkg/lock`)。ほかが動いていれば、終わるのを待つ。パッケージの post_install の中の ap は待たない
+
+しくみは user/src/lib/undo.rs と pkglog.rs。たしかめるのは `sudo python3 test/apundo.py BIN` (chroot の中で本物の ap を動かす。VM はいらない)。
 
 ## 設定ファイル (/etc/aios.json)
 
@@ -478,7 +513,7 @@ aios install pkg FILE...       # 作ったパッケージを入れる (aiosd が
   `uname -r` とちがえば `aios health` の `boot` が言う: 戻ったあとなら warn (`the new kernel did not come up`) と、もう一度試すコマンド
 - つぎの版が出れば、また試す。同じ Image のパッケージを入れなおすと、試すのをやめる
 - x86_64 で `nvidia` もいっしょに上がっていたら、前のカーネルに戻ったあと、ライブラリとカーネルの中の RM の版が合わないので GPU は使えない
-  (ssh と字の画面は使える)。`/var/cache/aipkg` の前の nvidia を `sudo ap -U` で入れなおす
+  (ssh と字の画面は使える)。`sudo ap undo` で、その回をまるごと戻す
 - 試せない機械 (`qemu -kernel`、ラズパイ、ほかのローダー) では、これまでどおり /boot/Image をその場で置きかえ、わけを 1 行出す
 
 たしかめるのは `test/vm-boot.sh [--new] [--sdboot]` (開発のマシン): aios.img の VM (-snapshot) に、起動するもの、読めない
