@@ -15,7 +15,8 @@ use crate::nfhook::Stage;
 use crate::proc;
 use crate::timer;
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -32,7 +33,7 @@ pub struct Net {
     dev: NetDev,
     /// close されたが、まだ FIN のやりとりが残っている TCP と、相手の FIN を待つのをやめる時刻 (uptime_ns。0 はまだ
     /// FIN_WAIT2 でない)
-    orphans: Vec<(SocketHandle, u64)>,
+    orphans: BTreeMap<SocketHandle, u64>,
     /// DHCP のソケット (アドレスを手で決めたら None)
     dhcp: Option<SocketHandle>,
     /// DHCP でもらったもの、または手で決めたもの (dns は DHCP でもらっていたもの)
@@ -1062,7 +1063,7 @@ pub fn init() {
     iface.set_random(crate::rand::u32, crate::inet::tcp_isn);
     set_addrs(&mut iface, None);
     let sockets = SocketSet::new(Vec::new());
-    *NET.get() = Some(Net { iface, sockets, dev, orphans: Vec::new(), dhcp: None, lease: None, v6gen: crate::addrconf::generation() });
+    *NET.get() = Some(Net { iface, sockets, dev, orphans: BTreeMap::new(), dhcp: None, lease: None, v6gen: crate::addrconf::generation() });
     // ときどき (5 tick ごと) 回すもの: smoltcp の poll (TCP の再送など) と、inet の SYN のやりなおし・FIN_WAIT2 /
     // TIME_WAIT の終わり (Linux では TCP がそれぞれ回す timer_list)
     crate::timer::every(5, poll);
@@ -1253,7 +1254,9 @@ pub fn set_addr(addr: Ipv4Address, prefix: Option<u8>) {
     let Some(n) = get() else { return };
     if addr == Ipv4Address::UNSPECIFIED {
         if n.dhcp.is_none() {
-            n.dhcp = Some(n.sockets.add(dhcpv4::Socket::new()));
+            let h = n.sockets.add(dhcpv4::Socket::new());
+            belongs(h, None);
+            n.dhcp = Some(h);
             set_addrs(&mut n.iface, None);
             n.iface.routes_mut().remove_default_ipv4_route();
             set_gw(None);
@@ -1461,9 +1464,47 @@ pub fn get() -> Option<&'static mut Net> {
     NET.get().as_mut()
 }
 
-/// ソケットを待っている人が眠る channel
-pub fn chan() -> usize {
-    &NET as *const _ as usize
+/// 外のソケットの知らせの口。smoltcp のソケットが変わったら (net::poll)、数を進めて、key で眠っている人を起こす。
+/// 前は 1 つの channel でみなを起こし、パケットが 1 つ来るたびに、だまっているつながりのものも、みな起きて見なおしていた。
+/// 同じポートの UDP は、届いたものを分けあう (ext_udp_pull) ので、1 つの口をみなで持つ
+pub struct Wake {
+    key: usize,
+    count: core::cell::Cell<u64>,
+}
+
+impl Wake {
+    /// key は待つ人が眠る channel (0 なら、この口だけのもの)
+    pub fn new(key: usize) -> Rc<Wake> {
+        Rc::new(Wake { key, count: core::cell::Cell::new(0) })
+    }
+
+    pub fn key(&self) -> usize {
+        if self.key == 0 { self as *const Wake as usize } else { self.key }
+    }
+
+    /// 変わった回数 (epoll の EPOLLET は、これが進んだら知らせる: 読みきって空になったあとにまた来たのを、ビットだけでは
+    /// 見分けられない)
+    pub fn count(&self) -> u64 {
+        self.count.get()
+    }
+
+    pub fn ring(&self) {
+        self.count.set(self.count.get() + 1);
+        proc::wakeup(self.key());
+        proc::poll_wake(self.key());
+    }
+}
+
+/// smoltcp のソケットの番号ごとの知らせの口 (だれも待たないもの (孤児、DHCP) は None)。ソケットを足した人が決める
+static WAKES: Bkl<Vec<Option<Rc<Wake>>>> = Bkl::new(Vec::new());
+
+/// ソケット h が変わったら w を鳴らす
+pub fn belongs(h: SocketHandle, w: Option<Rc<Wake>>) {
+    let v = WAKES.get();
+    if v.len() <= h.index() {
+        v.resize(h.index() + 1, None);
+    }
+    v[h.index()] = w;
 }
 
 /// smoltcp のソケット h の送る列がいっぱいのとき: 空くまでを少し待つ (true なら、呼ぶ側がやりなおす。待たない (nb) か、t0
@@ -1483,7 +1524,8 @@ pub fn tx_room(h: SocketHandle, nb: bool, t0: u64, timeo: u64) -> Result<bool, i
     if now >= end {
         return Err(-EAGAIN);
     }
-    crate::proc::sleep_until(chan(), (now + crate::timer::HZ / 20 + 1).min(end))?;
+    let key = WAKES.get().get(h.index()).and_then(|w| w.as_ref()).map_or(&NET as *const _ as usize, |w| w.key());
+    crate::proc::sleep_until(key, (now + crate::timer::HZ / 20 + 1).min(end))?;
     poll();
     Ok(true)
 }
@@ -1492,8 +1534,7 @@ pub fn tx_room(h: SocketHandle, nb: bool, t0: u64, timeo: u64) -> Result<bool, i
 static POLLED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// ソケットのようすを見る前の poll。着いたものは割り込みが運ぶので、いま済んだばかり (0.2 ms) ならしない: poll(2) で見張る
-/// fd の 1 つごとに、ソケットをみなひと回りしないように (前は、つながりが 500 あると、パケットが 1 つ来るたびに 20 ms かかり、
-/// そのあいだ大きなロックを持っていた)。やりのこし (MORE) があれば、つづきを
+/// fd の 1 つごとに、口のようすを見なおさないように。やりのこし (MORE) があれば、つづきを
 pub fn glance() {
     if MORE.load(Ordering::Relaxed) || crate::timer::uptime_ns() - POLLED.load(Ordering::Relaxed) > 200_000 {
         poll();
@@ -1523,6 +1564,15 @@ pub fn poll() {
     }
     n.dev.flush();
     sync6(n);
+    // 試し用のカーネル: 写しの smoltcp の表 (SocketSet の Index) が、送ることのあるソケットを見落としていないか
+    #[cfg(aios_yield)]
+    {
+        smoltcp::iface::AIOS_CHECK.store(true, Ordering::Relaxed);
+        let missed = smoltcp::iface::AIOS_MISSED.swap(0, Ordering::Relaxed);
+        if missed > 0 {
+            println!("net: MISSED {}", missed);
+        }
+    }
     let t0 = crate::timer::uptime_ns();
     MORE.store(false, Ordering::Relaxed);
     let mut changed = false;
@@ -1574,36 +1624,52 @@ pub fn poll() {
     crate::netlink::neigh_tick();
     later();
     crate::inet::ext_ts_poll();
-    // 終わった孤児を片付ける
-    let sockets = &mut n.sockets;
-    n.orphans.retain_mut(|(h, until)| {
-        use smoltcp::socket::tcp::{Socket, State};
-        let done = match sockets.get::<Socket>(*h).state() {
-            State::Closed | State::TimeWait => true,
-            // 相手の FIN を待つのは 60 秒 (Linux の tcp_fin_timeout。そのあとに来たものには RST)
-            State::FinWait2 => {
-                let now = crate::timer::uptime_ns();
-                if *until == 0 {
-                    *until = now + 60_000_000_000;
-                }
-                now >= *until
+    // 変わったソケットを待つ人だけを起こす。終わった孤児は片づける
+    for h in n.sockets.take_touched() {
+        use smoltcp::socket::tcp::State;
+        if let Some(until) = n.orphans.get_mut(&h) {
+            if orphan_done(&n.sockets, h, until) {
+                n.orphans.remove(&h);
+                n.sockets.remove(h);
             }
-            _ => false,
-        };
+        } else if let Some(w) = WAKES.get().get(h.index()).cloned().flatten()
+            // つながりかけは、だれも待たない (SYN のあらしで、listen しているものを起こしつづけない)
+            && n.sockets.tcp_state(h) != Some(State::SynReceived)
+        {
+            w.ring();
+        }
+    }
+    POLLED.store(crate::timer::uptime_ns(), Ordering::Relaxed);
+}
+
+/// 孤児 h は終わったか (until は、FIN_WAIT2 で相手の FIN を待つのをやめる時刻)
+fn orphan_done(sockets: &SocketSet<'_>, h: SocketHandle, until: &mut u64) -> bool {
+    use smoltcp::socket::tcp::State;
+    match sockets.tcp_state(h) {
+        None | Some(State::Closed | State::TimeWait) => true,
+        // 相手の FIN を待つのは 60 秒 (Linux の tcp_fin_timeout。そのあとに来たものには RST)
+        Some(State::FinWait2) => {
+            let now = crate::timer::uptime_ns();
+            if *until == 0 {
+                *until = now + 60_000_000_000;
+            }
+            now >= *until
+        }
+        _ => false,
+    }
+}
+
+/// 1 秒ごと: 時刻の来た孤児を片づける
+pub fn reap() {
+    let Some(n) = get() else { return };
+    let sockets = &mut n.sockets;
+    n.orphans.retain(|&h, until| {
+        let done = orphan_done(sockets, h, until);
         if done {
-            sockets.remove(*h);
+            sockets.remove(h);
         }
         !done
     });
-    // 起こすのはソケットが変わったときだけ。readiness からも呼ばれるので、いつも起こすと
-    // poll で待つものどうしが起こしあって CPU を使いきる (sshd と sshd-session で固まった)
-    if changed {
-        GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        proc::wakeup(chan());
-        // poll で見張っているもののうち、ソケット (印は chan()) か何でも (印なし) を見ているものだけ
-        proc::poll_wake(chan());
-    }
-    POLLED.store(crate::timer::uptime_ns(), Ordering::Relaxed);
 }
 
 /// smoltcp の poll のあいだにたまったもの (ICMP のエラー、組あての UDP、送った時刻) を、受けるソケットに (smoltcp の poll の
@@ -1637,14 +1703,6 @@ fn later() {
     }
 }
 
-/// ソケットが変わった回数 (データが来た、送れるようになった、つながった、閉じた)。epoll の EPOLLET は
-/// これが進んだら知らせる (読みきって空になったあとにまた来たのを、ビットだけでは見分けられない)
-static GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-pub fn generation() -> u64 {
-    GEN.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 pub fn intr() {
     if let Some(n) = get()
         && n.dev.nic.as_mut().is_some_and(|x| x.intr())
@@ -1659,9 +1717,9 @@ pub fn intr() {
 
 /// 孤児の数 (/proc/net/sockstat): まだ終わっていないものと、FIN_WAIT2 と TIME_WAIT (Linux では tw)
 pub fn orphan_counts() -> (usize, usize) {
-    use smoltcp::socket::tcp::{Socket, State};
+    use smoltcp::socket::tcp::State;
     let Some(n) = get() else { return (0, 0) };
-    let tw = n.orphans.iter().filter(|o| matches!(n.sockets.get::<Socket>(o.0).state(), State::FinWait2 | State::TimeWait | State::Closed)).count();
+    let tw = n.orphans.keys().filter(|&&h| matches!(n.sockets.tcp_state(h), Some(State::FinWait2 | State::TimeWait | State::Closed))).count();
     (n.orphans.len() - tw, tw)
 }
 
@@ -1670,7 +1728,7 @@ pub fn orphan_counts() -> (usize, usize) {
 pub fn closing(port: u16, addr: Option<smoltcp::wire::IpAddress>, dport: Option<u16>) -> bool {
     use smoltcp::socket::tcp::Socket;
     get().is_some_and(|n| {
-        n.orphans.iter().any(|&(h, _)| {
+        n.orphans.keys().any(|&h| {
             let t = n.sockets.get::<Socket>(h);
             t.local_endpoint().is_some_and(|l| l.port == port)
                 && t.remote_endpoint().is_some_and(|r| addr.is_none_or(|a| a == r.addr) && dport.is_none_or(|p| p == r.port))
@@ -1695,6 +1753,7 @@ pub fn orphan(h: SocketHandle) {
         } else {
             t.close();
         }
-        n.orphans.push((h, 0));
+        belongs(h, None);
+        n.orphans.insert(h, 0);
     }
 }

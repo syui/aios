@@ -294,6 +294,7 @@ impl Seen {
         self.0.load(core::sync::atomic::Ordering::Acquire)
     }
 
+    // [lockless]
     pub fn set(&self, v: u64) {
         self.0.store(v, core::sync::atomic::Ordering::Release);
     }
@@ -3114,6 +3115,16 @@ pub fn poll_wake(key: usize) {
     WAKE_SEQ[wake_slot(key)].store(n, core::sync::atomic::Ordering::Relaxed);
     let chan = poll_chan();
     wake_chan(chan, |p| p.poll_keys.as_ref().is_none_or(|k| k.contains(&key)));
+    if let Some(f) = POLL_HOOK.val() {
+        f(key, n);
+    }
+}
+
+/// poll_wake を聞くもの (epoll の見張り: main.rs が epoll.rs の rang を置く)。key と、その順の数
+static POLL_HOOK: crate::cell::Early<Option<fn(usize, u64)>> = crate::cell::Early::new(None);
+
+pub fn register_poll_hook(f: fn(usize, u64)) {
+    POLL_HOOK.set(Some(f));
 }
 
 /// tid のスレッドが chan で眠っていれば起こす (futex: 待つものはみな同じ chan で眠り、起こすものを選ぶ)

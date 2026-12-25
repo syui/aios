@@ -3046,6 +3046,9 @@ impl file::FileOps for UnixFile {
     fn poll_keys(&self) -> Option<Vec<usize>> {
         Some(poll_keys(&self.0))
     }
+    fn poll_fixed(&self) -> bool {
+        true
+    }
     fn lockable(&self) -> bool {
         true
     }

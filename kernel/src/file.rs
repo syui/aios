@@ -246,6 +246,11 @@ pub trait FileOps: core::any::Any {
     fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         None
     }
+    /// poll のビットか世代 (event_gen) が新しくなるとき、poll_keys の印が変わるときは、かならず (いまの) 印のどれかを poll_wake する。
+    /// epoll はこれをあてにして、知らされたときだけ見る (試し用のカーネルは、見落としを MISSED と出す)
+    fn poll_fixed(&self) -> bool {
+        false
+    }
     /// ロック (flock、fcntl) がかけられるか
     fn lockable(&self) -> bool {
         false
@@ -2313,6 +2318,15 @@ impl OpenFile {
     }
 
     /// poll で待つときの印 (変わったときに poll_wake されるもの)。None はわからない (何かあれば起こす)
+    /// 変わったら必ず poll_wake する (FileOps::poll_fixed)
+    pub fn poll_fixed(&self) -> bool {
+        match &self.kind {
+            Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRw(_) => true,
+            Kind::Ops(o) => o.poll_fixed(),
+            _ => false,
+        }
+    }
+
     pub fn poll_keys(&self) -> Option<alloc::vec::Vec<usize>> {
         Some(match &self.kind {
             Kind::Tty(t) | Kind::PtyMaster(t) => alloc::vec![t.borrow().poll_key()],

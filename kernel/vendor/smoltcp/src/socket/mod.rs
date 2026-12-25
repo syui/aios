@@ -88,6 +88,14 @@ impl<'a> Socket<'a> {
             Socket::Dns(s) => s.poll_at(cx),
         }
     }
+
+    /// aios: the state, if it is a TCP socket
+    pub(crate) fn tcp_state(&self) -> Option<tcp::State> {
+        match self {
+            Socket::Tcp(s) => Some(s.state()),
+            _ => None,
+        }
+    }
 }
 
 /// A conversion trait for network sockets.

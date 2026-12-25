@@ -244,6 +244,7 @@ pub extern "C" fn kmain() -> ! {
     syscall::register(swap::SYSCALLS, swap::sys);
     // なくても動くところが持つシステムコール (Linux の COND_SYSCALL: syscall.rs の表に。置かなければ ENOSYS)
     syscall::register(epoll::SYSCALLS, epoll::sys);
+    proc::register_poll_hook(epoll::rang);
     syscall::register(timerfd::SYSCALLS, timerfd::sys);
     syscall::register(signalfd::SYSCALLS, signalfd::sys);
     syscall::register(shm::SYSCALLS, shm::sys);
