@@ -70,6 +70,73 @@ fn spelled(row: &[Seen], at: usize, words: &[&str]) -> Option<usize> {
     Some(i)
 }
 
+/// 行を幅 cols に切るか、空白でのばす
+fn cut(row: &[Cell], cols: usize) -> Vec<Cell> {
+    let mut v: Vec<Cell> = row.iter().take(cols).map(|c| Cell { fold: Fold::No, ..*c }).collect();
+    // 半分になった 2 マスの字
+    if row.get(cols).is_some_and(|c| c.c == WIDE_CONT) {
+        v[cols - 1].c = ' ';
+    }
+    v.resize(cols, BLANK);
+    v
+}
+
+/// 行を幅 cols に折りなおす: 端末が折りかえした行をつないで、また折る。fixed から先は、1 行を 1 行のままに (切るか、のばす)。
+/// at は、場所 (行, 桁) のいくつか。折りなおしたあとの場所にする (はじめのものはカーソルで、行末の空白の中にあってもよい)
+fn rewrap(all: &[Vec<Cell>], fixed: usize, cols: usize, at: &mut [(usize, usize)]) -> Vec<Vec<Cell>> {
+    let (mut out, mut to) = (vec![], at.to_vec());
+    let mut n = 0;
+    while n < fixed {
+        let (mut line, mut marks) = (vec![], vec![]);
+        loop {
+            marks.extend(at.iter().enumerate().filter(|(_, p)| p.0 == n).map(|(i, p)| (i, line.len() + p.1)));
+            line.extend(all[n].iter().filter(|c| c.fold != Fold::Gap).map(|c| Cell { fold: Fold::No, ..*c }));
+            let more = all[n].last().is_some_and(|c| c.fold != Fold::No);
+            n += 1;
+            if !more || n == fixed {
+                break;
+            }
+        }
+        // 行末の空白 (色つきでも) は、折らずに、さいごの行の右の端まで
+        let rest = line.last().copied().filter(|c| c.c == ' ' && !c.ul).unwrap_or(BLANK);
+        let text = line.iter().rposition(|c| *c != rest).map_or(0, |i| i + 1);
+        let cursor = marks.iter().find(|m| m.0 == 0).map_or(0, |m| m.1);
+        line.truncate(text.max(cursor));
+        let mut row: Vec<Cell> = vec![];
+        let mut x = 0;
+        while x < line.len() {
+            let w = 1 + line.get(x + 1).is_some_and(|c| c.c == WIDE_CONT) as usize;
+            if !row.is_empty() && row.len() + w > cols {
+                if row.len() < cols {
+                    row.push(BLANK);
+                    row[cols - 1].fold = Fold::Gap;
+                } else {
+                    // 1 桁の窓の、2 マスの字
+                    row.truncate(cols);
+                    row[cols - 1].fold = Fold::Yes;
+                }
+                out.push(std::mem::take(&mut row));
+            }
+            for (i, m) in marks.iter().filter(|m| (x..x + w).contains(&m.1)) {
+                to[*i] = (out.len(), row.len() + m - x);
+            }
+            row.extend(&line[x..x + w]);
+            x += w;
+        }
+        for (i, _) in marks.iter().filter(|m| m.1 >= x) {
+            to[*i] = (out.len(), row.len());
+        }
+        row.resize(cols, rest);
+        out.push(row);
+    }
+    for (i, p) in at.iter().enumerate().filter(|(_, p)| p.0 >= fixed) {
+        to[i] = (out.len() + p.0 - fixed, p.1);
+    }
+    out.extend(all[fixed..].iter().map(|r| cut(r, cols)));
+    at.copy_from_slice(&to);
+    out
+}
+
 /// 2 マスの字 (日本語など) の右半分に置く印 (描かない)
 pub const WIDE_CONT: char = '\0';
 
@@ -166,6 +233,8 @@ pub struct Term {
     pub status: i32,
     /// さいごのコマンドの出力の行 (通し番号。終わりは、動いているあいだは None)
     out: (usize, Option<usize>),
+    /// さいごのプロンプトのはじめの行 (通し番号)
+    asked: usize,
 }
 
 /// 画面の中の場所: 行 (いちばん古いものからの通し番号) と、升目の境 (0 は左端、cols は右端)
@@ -230,6 +299,7 @@ impl Term {
             ran: 0,
             status: 0,
             out: (0, Some(0)),
+            asked: 0,
         }
     }
 
@@ -320,6 +390,7 @@ impl Term {
                     self.cx = 0;
                     self.newline();
                 }
+                self.asked = self.here();
             }
             Some("C") => {
                 self.shell = Shell::Running;
@@ -512,32 +583,72 @@ impl Term {
         }
     }
 
-    /// 大きさを変える (中身は左上にそろえて残す)
+    /// 大きさを変える。端末が折りかえした行は、新しい幅で折りなおす (せまくしても、字は消えない)
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.max(1), rows.max(1));
         if cols == self.cols && rows == self.rows {
             return;
         }
-        // 行が減るなら、カーソルが見えるように上を捨てる
+        let Some(main) = self.saved_grid.take() else { return self.refit(cols, rows) };
+        // 代わりの画面 (vim など) は、動いているものが描きなおすので、カーソルが見えるように切るだけ。元の画面は、戻ったときのために
         let drop = (self.cy + 1).saturating_sub(rows);
-        let mut g = vec![BLANK; cols * rows];
-        for y in 0..rows.min(self.rows - drop) {
-            for x in 0..cols.min(self.cols) {
-                g[y * cols + x] = self.grid[(y + drop) * self.cols + x];
-            }
-        }
-        self.grid = g;
-        self.saved_grid = None;
-        self.cols = cols;
-        self.rows = rows;
-        self.cy -= drop;
-        self.cx = self.cx.min(cols - 1);
-        self.cy = self.cy.min(rows - 1);
-        self.top = 0;
-        self.bottom = rows - 1;
-        self.wrap = false;
+        let alt = (0..rows).flat_map(|y| cut(self.grid.chunks(self.cols).nth(y + drop).unwrap_or(&[]), cols)).collect();
+        let at = (self.cx.min(cols - 1), (self.cy - drop).min(rows - 1));
+        self.grid = main;
+        let pen = self.pen;
+        self.to_saved();
+        self.pen = pen;
+        self.refit(cols, rows);
+        (self.saved.0, self.saved.1) = (self.cx + self.wrap as usize, self.cy);
+        self.saved_grid = Some(std::mem::replace(&mut self.grid, alt));
+        (self.cx, self.cy, self.wrap, self.view) = (at.0, at.1, false, 0);
+    }
+
+    /// カーソルを、覚えたところに (桁が cols なら、右端に書いたあと)
+    fn to_saved(&mut self) {
+        let (x, y, pen) = self.saved;
+        (self.cx, self.cy, self.pen, self.wrap) = (x.min(self.cols - 1), y.min(self.rows - 1), pen, x == self.cols);
+    }
+
+    /// 元の画面とスクロールバックを、新しい大きさに
+    fn refit(&mut self, cols: usize, rows: usize) {
+        let old = self.history.len();
+        let used = self.grid.chunks(self.cols).rposition(|r| r.iter().any(|c| *c != BLANK)).map_or(0, |y| y + 1).max(self.cy + 1);
+        let mut all: Vec<Vec<Cell>> = self.history.drain(..).collect();
+        all.extend(self.grid.chunks(self.cols).take(used).map(<[Cell]>::to_vec));
+        // 打っている途中の行は、シェルが「何行上から描いた」と覚えていて、次のキーで描きなおすので、行の数を変えない
+        let typing = matches!(self.shell, Shell::Prompt | Shell::More);
+        let fixed = if typing { self.asked.saturating_sub(self.dropped).min(old + self.cy) } else { all.len() };
+        let index = |line: usize| (line.saturating_sub(self.dropped), 0);
+        let mut at = [
+            (old + self.cy, self.cx + self.wrap as usize),
+            (old + self.saved.1, self.saved.0),
+            (old, 0),
+            (old - self.view, 0),
+            index(self.asked),
+            index(self.out.0),
+            index(self.out.1.unwrap_or(0)),
+        ];
+        let mut all = rewrap(&all, fixed, cols, &mut at);
+        let [cursor, saved, was, seen, asked, from, to] = at;
+        // 画面がいっぱいだったなら、いっぱいのまま (広くなった分は、流れた行を戻す)。でなければ、上の端はそのまま
+        let over = all.len().saturating_sub(rows);
+        let top = if used == self.rows { over } else { was.0.max(over) }.min(cursor.0);
+        let mut grid = all.split_off(top);
+        grid.resize(rows, vec![BLANK; cols]);
+        self.grid = grid.concat();
+        self.asked = self.dropped + asked.0;
+        self.out = (self.dropped + from.0, self.out.1.map(|_| self.dropped + to.0));
+        self.view = if self.view > 0 { top.saturating_sub(seen.0) } else { 0 };
+        let gone = all.len().saturating_sub(HISTORY);
+        self.dropped += gone;
+        self.history = all.split_off(gone).into();
+        self.view = self.view.min(self.history.len());
+        (self.cols, self.rows) = (cols, rows);
+        (self.cx, self.cy, self.wrap) = (cursor.1.min(cols - 1), cursor.0 - top, cursor.1 == cols);
+        (self.saved.0, self.saved.1) = (saved.1.min(cols - 1), saved.0.saturating_sub(top).min(rows - 1));
+        (self.top, self.bottom) = (0, rows - 1);
         self.dirty = vec![true; rows];
-        self.view = 0;
         self.sel = None;
     }
 
@@ -546,7 +657,11 @@ impl Term {
     }
 
     fn put(&mut self, c: char) {
-        let width = char_width(c);
+        let (c, width) = match char_width(c) {
+            // 1 桁の窓に入らない字
+            2 if self.cols == 1 => ('□', 1),
+            w => (c, w),
+        };
         if width == 0 {
             // 結合文字は前の字に重ねる代わりに捨てる (升目は 1 字 1 マスなので)
             return;
@@ -689,7 +804,7 @@ impl Term {
                     b'(' | b')' | b'*' | b'+' | b'#' | b'%' => self.state = State::Skip,
                     b'7' => self.saved = (self.cx, self.cy, self.pen),
                     b'8' => {
-                        (self.cx, self.cy, self.pen) = self.saved;
+                        self.to_saved();
                         self.wrap = false;
                     }
                     b'D' => self.newline(),
@@ -867,7 +982,7 @@ impl Term {
                 self.cy = 0;
             }
             b's' if !private => self.saved = (self.cx, self.cy, self.pen),
-            b'u' if !private => (self.cx, self.cy, self.pen) = self.saved,
+            b'u' if !private => self.to_saved(),
             b'm' if !private => self.sgr(&nums),
             b'n' if !private && arg(0, 0) == 6 => {
                 self.reply.extend_from_slice(format!("\x1b[{};{}R", self.cy + 1, self.cx + 1).as_bytes());
@@ -901,7 +1016,7 @@ impl Term {
         } else if !on {
             if let Some(g) = self.saved_grid.take() {
                 self.grid = g;
-                (self.cx, self.cy, self.pen) = self.saved;
+                self.to_saved();
             }
         }
         self.dirty.fill(true);
@@ -1117,6 +1232,117 @@ mod tests {
         assert_eq!(pick(&mut t, Unit::Line, (top, 0), (top, 0)), "full");
         t.resize(20, 2);
         assert_eq!(t.selected(), None);
+    }
+
+    /// 折りかえしをつないだ、すべての行 (スクロールバックから)
+    fn whole(t: &Term) -> String {
+        let mut s = String::new();
+        for n in t.dropped..t.lines_end() {
+            s.extend(t.line(n).iter().filter(|c| c.c != WIDE_CONT && c.fold != Fold::Gap).map(|c| c.c));
+            if t.fold(n) == Fold::No {
+                s.truncate(s.trim_end_matches(' ').len());
+                s.push('\n');
+            }
+        }
+        s.trim_end_matches('\n').into()
+    }
+
+    #[test]
+    fn folding_again() {
+        let mut t = term(10, 4, "one\r\n0123456789abc\r\nあいうえおかき\r\n$ ");
+        assert_eq!(t.text(9), "one\n0123456789\nabc\nあいうえお\nかき\n$");
+        // せまくして戻しても、同じ。いっぱいだった画面は、いっぱいのまま
+        let was = t.text(9);
+        t.resize(7, 4);
+        assert_eq!(t.text(0), "あいう\nえおか\nき\n$");
+        assert_eq!((t.text(9), t.cx, t.cy), ("one\n0123456\n789abc\nあいう\nえおか\nき\n$".into(), 2, 3));
+        t.resize(10, 4);
+        assert_eq!((t.text(9), t.text(0), t.cx, t.cy), (was, "abc\nあいうえお\nかき\n$".into(), 2, 3));
+        // 広く: 流れた行が戻る
+        t.resize(20, 9);
+        assert_eq!((t.text(0), t.history_len()), ("one\n0123456789abc\nあいうえおかき\n$\n\n\n\n\n".into(), 0));
+        t.feed(b"ls");
+        assert_eq!(t.text(0).lines().nth(3), Some("$ ls"));
+        // いっぱいでなければ (clear のあとなど)、前のものを戻さない
+        let mut t = term(10, 3, "1\r\n2\r\n3\r\n4\r\n\x1b[H\x1b[2Jnew");
+        t.resize(12, 5);
+        assert_eq!(t.text(0), "new\n\n\n\n");
+        // 右端まで書いたところ。つぎの字は、つづきに
+        let mut t = term(6, 3, "012345");
+        t.resize(4, 3);
+        t.feed(b"6");
+        assert_eq!((t.text(0).as_str(), whole(&t).as_str()), ("0123\n456\n", "0123456"));
+        // さかのぼって見ているところは、そのまま
+        let mut t = term(10, 2, &(0..30).map(|i| format!("{}{}\r\n", i, "-".repeat(i % 20))).collect::<String>());
+        let top = |t: &Term| (0..3).map(|x| t.view_cell(x, 0).c).collect::<String>();
+        while !top(&t).starts_with("15-") {
+            assert!(t.scroll_view(1));
+        }
+        let was = top(&t);
+        for (w, h) in [(7, 3), (30, 5), (10, 2)] {
+            t.resize(w, h);
+            assert_eq!(top(&t), was, "{}x{}", w, h);
+        }
+    }
+
+    #[test]
+    fn folding_under_vim() {
+        let mut t = term(12, 4, "$ make a long line\r\n$ vim");
+        t.feed(b"\x1b[?1049h\x1b[H~ vim ~ vim ~");
+        t.resize(8, 3);
+        assert!(t.full_screen() && t.text(0).starts_with("~ vim ~"));
+        t.resize(5, 2);
+        t.resize(12, 4);
+        t.feed(b"\x1b[?1049l");
+        assert_eq!((t.text(9).as_str(), t.cx, t.cy), ("$ make a lon\ng line\n$ vim\n", 5, 2));
+    }
+
+    #[test]
+    fn folding_around_a_prompt() {
+        // プロンプトと打っている途中のものは、シェルが描きなおす: 行の数は同じまま。出力は折りなおす
+        let mut t = term(10, 6, "\x1b]133;A\x07$ x\r\n\x1b]133;C\x070123456789abc\r\n\x1b]133;D;0\x07\x1b]133;A\x07[dir]\r\n$ 01234567890");
+        assert_eq!((t.text(0).as_str(), t.cx, t.cy), ("$ x\n0123456789\nabc\n[dir]\n$ 01234567\n890", 3, 5));
+        t.resize(5, 8);
+        assert_eq!((t.text(9).as_str(), t.cx), ("$ x\n01234\n56789\nabc\n[dir]\n$ 012\n890\n", 3));
+        assert_eq!((t.here() - t.asked, t.output().as_str()), (2, "0123456789abc\n"));
+        // シェルは、2 行上から描きなおす
+        t.feed(b"\x1b[2A\r\x1b[J[dir]\r\n$ 01234567890!");
+        assert_eq!(t.text(9), "$ x\n01234\n56789\nabc\n[dir]\n$ 012\n34567\n890!");
+    }
+
+    /// でたらめな字と大きさで: 字は消えず、増えず、カーソルは同じ字のうしろ
+    #[test]
+    fn folding_keeps_every_letter() {
+        let mut seed = 7u32;
+        let mut dice = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let mut t = term(4, 3, "あいう\r\nえa");
+        for w in [1, 3, 1, 9] {
+            t.resize(w, 2);
+            t.feed("お".as_bytes());
+            assert!(t.grid.len() == w * 2 && t.history.iter().all(|r| r.len() == w));
+        }
+        for _ in 0..300 {
+            let mut t = Term::new(2 + dice(30) as usize, 1 + dice(8) as usize);
+            for _ in 0..dice(12) {
+                let line: String = (0..dice(50)).map(|_| ['a', 'b', ' ', 'あ', '🎉', '9'][dice(6) as usize]).collect();
+                let color = ["", "\x1b[44m", "\x1b[0m"][dice(3) as usize];
+                t.feed(format!("{}{}{}", color, line, if dice(4) > 0 { "\r\n" } else { "" }).as_bytes());
+            }
+            t.feed(b"x");
+            let mut was = whole(&t);
+            for _ in 0..6 {
+                let (w, h) = (2 + dice(40) as usize, 1 + dice(9) as usize);
+                t.resize(w, h);
+                assert_eq!(whole(&t), was, "{}x{}", w, h);
+                t.feed(b"y");
+                was.push('y');
+                assert_eq!(whole(&t), was, "{}x{}", w, h);
+                assert!(t.grid.len() == w * h && t.history.iter().all(|r| r.len() == w));
+            }
+        }
     }
 
     #[test]

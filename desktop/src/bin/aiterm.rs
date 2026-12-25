@@ -7,8 +7,9 @@
 //   引くとスクロールバックへ)。Ctrl+Shift+C でコピー、Ctrl+Shift+V か Shift+Insert で貼りつけ (wl_data_device)
 //   背景は少し透けて、うしろの壁紙や窓が見える (字と、色のついた升目と、カーソルは透けない)。--opacity 1 で透けない
 //   aibox の部屋を選んであれば、シェルはその部屋の中 (aibox term)。-e のコマンドは、いつも外
+//   字の大きさ: Ctrl と + - で変え、Ctrl+0 ではじめの大きさ (--font、なければ 16 画素) に。窓はそのままで、桁と行が変わる
 //   外から使う: 同じユーザーのプログラムが、窓の名前 (--name、なければ番号) を選んで、字を送り、画面を字で読む (ask.rs)
-//   aiterm [--name 名前] [--size 桁x行] [--at 場所] [--opacity 0..1] [-e コマンド...]
+//   aiterm [--name 名前] [--size 桁x行] [--at 場所] [--font 画素] [--opacity 0..1] [-e コマンド...]
 //   --at: aiwm の画面のどこに、浮かせて出すか。left right top bottom center と、2 つを - でつないだもの (top-right)
 #[path = "../lib/ask.rs"]
 mod ask;
@@ -32,7 +33,12 @@ use wl::{Arg, Conn};
 
 /// aifont (英字・日本語・Nerd Fonts のアイコンが 1 つに入っている)
 const FONT: &str = "/usr/share/fonts/aifont/aifont.ttf";
-const SIZE: f32 = 16.0;
+/// 字の大きさ (画素): はじめのもの、いちばん小さいものと大きいもの、キーで変える幅
+const SIZE: u32 = 16;
+const SIZES: (u32, u32) = (8, 96);
+const STEP: u32 = 2;
+/// 字を大きくしても、窓にこれだけの桁と行は入るように
+const ROOM: (usize, usize) = (10, 3);
 const PAD: usize = 4;
 const CURSOR: u32 = 0xf5c518;
 /// 背景の濃さ (--opacity がなければ)。うしろが白くても、ふつうの字は 4.5:1 より読みやすい
@@ -118,6 +124,9 @@ struct App {
     focused: bool,
     // 文字
     font: glyph::Font,
+    /// 字の大きさ (画素) と、はじめのもの
+    px: u32,
+    px0: u32,
     glyphs: HashMap<(char, bool), Glyph>,
     /// aifont にない絵文字を描くフォント (なければ □)
     emoji: Option<emoji::Emoji>,
@@ -171,8 +180,31 @@ struct App {
     held: bool,
 }
 
+/// 大きさ px の字の升目: 幅、高さ、上の端からベースラインまで
+fn cell(font: &glyph::Font, px: u32) -> (usize, usize, i32) {
+    let lm = font.line_metrics(px as f32);
+    let (w, h) = (font.advance('M', px as f32).ceil() as usize, (lm.ascent - lm.descent + lm.line_gap).ceil() as usize);
+    (w.max(1), h.max(1), lm.ascent.ceil() as i32)
+}
+
+/// 字の大きさを変えるキーか: Ctrl と、+ のあるキー (Shift はいらない) で 1、- で -1、0 で 0
+fn zoom_key(key: u16, mods: &Mods, layout: &str) -> Option<i32> {
+    if !mods.ctrl() || mods.alt() {
+        return None;
+    }
+    let mut m = Mods::default();
+    let plain = keys::char_of(key, &m, layout);
+    m.update(keys::KEY_LEFTSHIFT, true);
+    match plain {
+        _ if keys::char_of(key, &m, layout) == Some('+') => Some(1),
+        Some('-') if !mods.shift() => Some(-1),
+        Some('0') if !mods.shift() => Some(0),
+        _ => None,
+    }
+}
+
 fn usage(why: &str) -> ! {
-    eprintln!("usage: aiterm [--name name] [--size COLSxROWS] [--at PLACE] [--opacity 0..1] [-e command...] ({}?)", why);
+    eprintln!("usage: aiterm [--name name] [--size COLSxROWS] [--at PLACE] [--font PIXELS] [--opacity 0..1] [-e command...] ({}?)", why);
     exit(2)
 }
 
@@ -186,6 +218,7 @@ fn main() {
     let mut opacity = OPACITY;
     let mut name = None;
     let mut size = (80, 24);
+    let mut px = SIZE;
     let mut at = None;
     let mut cmd: Vec<String> = vec![];
     while let Some(a) = args.next() {
@@ -203,6 +236,10 @@ fn main() {
                 Some(p) => at = Some(p),
                 None => usage("--at left, right, top, bottom, center or two of them: top-right"),
             },
+            "--font" => match args.next().and_then(|v| v.parse().ok()).filter(|v| (SIZES.0..=SIZES.1).contains(v)) {
+                Some(v) => px = v,
+                None => usage(&format!("--font {}..{}", SIZES.0, SIZES.1)),
+            },
             "--opacity" => match args.next().and_then(|v| v.parse().ok()).filter(|v| (0.0..=1.0).contains(v)) {
                 Some(v) => opacity = v,
                 None => usage("--opacity 0..1"),
@@ -218,10 +255,7 @@ fn main() {
         eprintln!("aiterm: {} (aipkg -S aifont)", e);
         exit(1)
     });
-    let lm = font.line_metrics(SIZE);
-    let cell_w = font.advance('M', SIZE).ceil() as usize;
-    let cell_h = (lm.ascent - lm.descent + lm.line_gap).ceil() as usize;
-    let ascent = lm.ascent.ceil() as i32;
+    let (cell_w, cell_h, ascent) = cell(&font, px);
     let door = match ask::open(runtime_dir().as_ref(), name.as_deref()) {
         Ok(d) => Some(d),
         Err(e) if name.is_some() => {
@@ -261,8 +295,10 @@ fn main() {
         font,
         glyphs: HashMap::new(),
         emoji: emoji::Emoji::load(emoji::FONT).ok(),
-        cell_w: cell_w.max(1),
-        cell_h: cell_h.max(1),
+        px,
+        px0: px,
+        cell_w,
+        cell_h,
         ascent,
         term: Term::new(size.0, size.1),
         size,
@@ -591,6 +627,9 @@ impl App {
             let at = self.term.find(&want).into_iter().map(|(x, y, w, h)| format!("\n{} {} {} {}", PAD + x * cw, PAD + y * ch, w * cw, h * ch));
             return std::iter::once(std::process::id().to_string()).chain(at).collect();
         }
+        if let Some(px) = ask.font {
+            self.set_font(px);
+        }
         if !ask.send.is_empty() {
             // シェルが終わって待っているなら、キーと同じく、窓を閉じる
             self.closed |= self.held;
@@ -615,6 +654,7 @@ impl App {
         if !shell.is_empty() {
             head = format!("{} {} ran={} status={}", head, shell, t.ran, t.status);
         }
+        head = format!("{} font={} pid={}", head, self.px, std::process::id());
         format!("{}\n{}\n{}", head, self.title.replace('\n', " "), if ask.last { t.output() } else { t.text(ask.back) })
     }
 
@@ -925,6 +965,13 @@ impl App {
 
     /// キーをシェルへのバイトにして送る
     fn send_key(&mut self, key: u16) {
+        if let Some(way) = zoom_key(key, &self.mods, &self.layout) {
+            return self.set_font(match way {
+                0 => 0,
+                1 => self.px + STEP,
+                _ => self.px.saturating_sub(STEP).max(SIZES.0),
+            });
+        }
         if self.held {
             self.closed = true;
             return;
@@ -1030,8 +1077,33 @@ impl App {
         self.shm = Some(Shm { pool, buffer, fd, ptr: ptr as *mut u32, size });
         self.width = w;
         self.height = h;
-        let cols = (w - 2 * PAD) / self.cell_w;
-        let rows = (h - 2 * PAD) / self.cell_h;
+        self.fit();
+    }
+
+    /// 字の大きさを px に (0 なら、はじめのもの)
+    fn set_font(&mut self, px: u32) {
+        let want = if px == 0 { self.px0 } else { px.clamp(SIZES.0, SIZES.1) };
+        let room = |px: u32| {
+            let (w, h, _) = cell(&self.font, px);
+            self.shm.is_none() || (self.width.saturating_sub(2 * PAD) / w >= ROOM.0 && self.height.saturating_sub(2 * PAD) / h >= ROOM.1)
+        };
+        // 入らなければ、入るまで小さく (いまより大きくするときだけ)
+        let px = (self.px.min(want)..=want).rev().find(|&p| room(p)).unwrap_or(want.min(self.px));
+        if px == self.px {
+            return;
+        }
+        self.px = px;
+        (self.cell_w, self.cell_h, self.ascent) = cell(&self.font, px);
+        self.glyphs.clear();
+        if self.shm.is_some() {
+            self.fit();
+        }
+    }
+
+    /// 窓に入る桁と行を、端末とシェルに
+    fn fit(&mut self) {
+        let cols = self.width.saturating_sub(2 * PAD) / self.cell_w;
+        let rows = self.height.saturating_sub(2 * PAD) / self.cell_h;
         self.term.resize(cols, rows);
         if self.pty >= 0 {
             self.set_winsize();
@@ -1040,7 +1112,7 @@ impl App {
     }
 
     fn glyph(&mut self, c: char, bold: bool) -> &Glyph {
-        let (font, w, h, ascent) = (&self.font, self.cell_w, self.cell_h, self.ascent);
+        let (font, px, w, h, ascent) = (&self.font, self.px as f32, self.cell_w, self.cell_h, self.ascent);
         let emoji = self.emoji.as_ref();
         self.glyphs.entry((c, bold)).or_insert_with(|| {
             if let '\u{2800}'..='\u{28ff}' = c {
@@ -1050,11 +1122,11 @@ impl App {
                 return Glyph { w, h, left: 0, top: ascent, alpha, color: Vec::new() };
             }
             if !font.has(c)
-                && let Some(g) = emoji.and_then(|e| emoji_glyph(e, c, w * term::char_width(c).max(1), h, ascent))
+                && let Some(g) = emoji.and_then(|e| emoji_glyph(e, c, px, w * term::char_width(c).max(1), h, ascent))
             {
                 return g;
             }
-            let (m, alpha) = font.rasterize(c, SIZE);
+            let (m, alpha) = font.rasterize(c, px);
             let alpha = if bold {
                 // 太字: 横に 1 画素ずらして重ねる
                 let mut b = alpha.clone();
@@ -1272,15 +1344,15 @@ fn glass(rgb: u32, opacity: f32) -> u32 {
 
 /// 透けない色 fg を、濃さ a で bg (ARGB の premultiplied) に重ねる
 /// 絵文字を、cw×ch のマス (2 マスの字なら 2 つぶん) に入る大きさで、まん中に
-fn emoji_glyph(e: &emoji::Emoji, c: char, cw: usize, ch: usize, ascent: i32) -> Option<Glyph> {
+fn emoji_glyph(e: &emoji::Emoji, c: char, px: f32, cw: usize, ch: usize, ascent: i32) -> Option<Glyph> {
     let (n, g) = e.cluster(&[c])?;
     if n != 1 {
         return None;
     }
     // 字の大きさで作ってみて、マスからはみ出すなら、そのぶん小さく
-    let first = e.image(g, SIZE)?;
+    let first = e.image(g, px)?;
     let fit = (cw as f32 / first.m.width as f32).min(ch as f32 / first.m.height as f32).min(1.0);
-    let img = if fit < 1.0 { e.image(g, SIZE * fit)? } else { first };
+    let img = if fit < 1.0 { e.image(g, px * fit)? } else { first };
     let (w, h) = (img.m.width, img.m.height);
     let alpha = img.px.iter().map(|p| p[3]).collect();
     let color = img.px.iter().map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
@@ -1391,6 +1463,22 @@ mod tests {
         for bad in ["", "up", "left-right", "top-top", "center-left", "left-center", "top-left-right"] {
             assert_eq!(place_of(bad), None, "{}", bad);
         }
+    }
+
+    #[test]
+    fn zoom_keys() {
+        let key = |mods: &[u16], key: u16, layout: &str| {
+            let mut m = Mods::default();
+            mods.iter().for_each(|&k| assert!(m.update(k, true)));
+            zoom_key(key, &m, layout)
+        };
+        let (ctrl, shift, alt) = (keys::KEY_LEFTCTRL, keys::KEY_LEFTSHIFT, keys::KEY_LEFTALT);
+        // - 0 と、+ のあるキー (us は = のところ、jp は ; のところ)
+        assert_eq!([12, 11, 13].map(|k| key(&[ctrl], k, "us")), [Some(-1), Some(0), Some(1)]);
+        assert_eq!([12, 11, 39].map(|k| key(&[ctrl], k, "jp")), [Some(-1), Some(0), Some(1)]);
+        assert_eq!((key(&[ctrl, shift], 13, "us"), key(&[ctrl, shift], 39, "jp")), (Some(1), Some(1)));
+        // Ctrl+_ や、Ctrl のないもの、Alt のあるものは、シェルへ
+        assert_eq!((key(&[ctrl, shift], 12, "us"), key(&[], 13, "us"), key(&[ctrl, alt], 13, "us"), key(&[ctrl], 13, "jp")), (None, None, None, None));
     }
 
     #[test]
