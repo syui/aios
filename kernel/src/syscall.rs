@@ -3395,6 +3395,8 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
     const PR_SET_SYSCALL_USER_DISPATCH: u64 = 59;
     const PR_SET_MDWE: u64 = 65;
     const PR_GET_MDWE: u64 = 66;
+    /// "AUXV"
+    const PR_GET_AUXV: u64 = 0x4155_5856;
     /// CAP_LAST_CAP (40: CAP_CHECKPOINT_RESTORE)
     const CAP_LAST: u64 = 40;
     const EPERM: i64 = 1;
@@ -3407,6 +3409,15 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
                 return Err(crate::why::inval());
             }
             p.pdeath_signal = arg as u8;
+        }
+        // exec で積んだ auxv (/proc/self/auxv と同じ): 入るだけ書いて、ぜんぶの長さを答える (Linux の prctl_get_auxv)
+        PR_GET_AUXV => {
+            if arg4 | arg5 != 0 {
+                return Err(crate::why::inval());
+            }
+            let b: Vec<u8> = p.mm().auxv.iter().flat_map(|x| x.to_le_bytes()).collect();
+            out(arg, &b[..b.len().min(arg3)])?;
+            return Ok(b.len() as i64);
         }
         PR_GET_PDEATHSIG => put_int(arg, p.pdeath_signal as i32)?,
         // set_tid_address と CLONE_CHILD_CLEARTID の番地 (Linux は CHECKPOINT_RESTORE のときだけ)

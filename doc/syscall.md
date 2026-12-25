@@ -107,7 +107,7 @@ Linux 7.4-rc5 と、えらんだちがいの 1 行のほか 6 行同じ。
 
 ### prctl と personality
 
-prctl の知らないもの (手本の設定にないものも) は EINVAL。
+PR_GET_AUXV は exec で積んだ auxv (/proc/self/auxv と同じ)。prctl の知らないもの (手本の設定にないものも) は EINVAL。
 
 - PDEATHSIG: 親のプロセスが終わり、みなし子をわたすときに送る (aios がえらんだちがい pdeathsig-thread: Linux は子を作った
   スレッドが終わったとき)
@@ -324,6 +324,11 @@ mem は FOLL_FORCE なし (手本の Linux は PROC_MEM_NO_FORCE): 領域の許�
 ATTACH ができる人。pagemap の PFN は CAP_SYS_ADMIN だけ。map_files の readlink はだれでも、たどって開くのは CAP_SYS_ADMIN。
 ちがい: aios の tmpfs のページは、ファイルシステムと写しの両方が参照を持つので、pagemap の exclusive がずれることがある。
 test/procmem.c は Linux 7.4 と 12 行同じ。
+
+pagemap の ioctl の PAGEMAP_SCAN (procfs.rs の pagemap_scan、vm.rs の scan_pages): 見たい様子 (PAGE_IS_PRESENT、SWAPPED、FILE、GUARD) の
+ページを、続きごとに {はじめ, 終わり, 様子} でまとめて返す。広くて空の領域は飛ばすので、1 TiB の中の 1 ページもすぐに見つかる。
+大きなページ、ゼロのページ、soft-dirty、userfaultfd の書きこみの見張りは aios にないので、その様子は出ない (PM_SCAN_CHECK_WPASYNC は
+EPERM)。ちがい: Linux 7.4 は 512 個をこえて返すと walk_end が古いまま残る。aios は見終わったところ。test/pagemapscan.c
 
 ### io、schedstat、wchan、coredump_filter
 

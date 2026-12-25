@@ -33,6 +33,7 @@ const EACCES: i64 = 13;
 const EBUSY: i64 = 16;
 const EIO: i64 = 5;
 const ESRCH: i64 = 3;
+const EFAULT: i64 = 14;
 const ERANGE: i64 = 34;
 const CAP_SYS_TIME: u32 = 25;
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
@@ -544,6 +545,107 @@ impl ProcInode {
             Err(_) if self.mm.is_some() => Ok(None),
             p => Ok(self.mm_of(p?)),
         }
+    }
+
+    /// PAGEMAP_SCAN (/proc/PID/pagemap の ioctl。Linux の do_pagemap_scan): [start, end) のうち、見たい様子のページを、続きごとに
+    /// {はじめ, 終わり, 様子} で vec に。答えはその数で、walk_end につづきを見はじめるところ (終わりまで見たら end) を書く。
+    /// 書きこみの見張り (userfaultfd の WP_ASYNC) は aios にないので、CHECK_WPASYNC は領域があれば EPERM、WP_MATCHING だけなら
+    /// どの領域も飛ばす
+    fn pagemap_scan(&self, pid: u32, arg: usize) -> Result<i64, i64> {
+        use crate::memlayout::PGSIZE;
+        const WP_MATCHING: u64 = 1;
+        const CHECK_WPASYNC: u64 = 2;
+        const WPALLOWED: u64 = 1;
+        const CATEGORIES: u64 = (1 << 10) - 1;
+        /// 1 度に見て、書き出す続きの数 (見ているあいだは、相手のページ表を持つ)
+        const CHUNK: u64 = 512;
+        let Some(mm) = self.opened_mm(pid)? else { return Err(-ESRCH) };
+        let mut b = [0u8; 96];
+        crate::proc::current().pt().copy_in(&mut b, arg).ok_or(-EFAULT)?;
+        let mut a = [0u64; 12];
+        for (x, c) in a.iter_mut().zip(b.as_chunks::<8>().0) {
+            *x = u64::from_le_bytes(*c);
+        }
+        let [size, flags, start, end, _, vec, room, max, inverted, mask, anyof, ret] = a;
+        let max = if max == 0 { u64::MAX } else { max };
+        if size != 96 || flags & !(WP_MATCHING | CHECK_WPASYNC) != 0 || (inverted | mask | anyof | ret) & !CATEGORIES != 0 {
+            return Err(crate::why::inval());
+        }
+        // 番地の上の 8 ビットはタグとして外す
+        let [start, end, vec] = [start, end, vec].map(|x| x as usize & ((1 << 56) - 1));
+        if start % PGSIZE != 0 {
+            return Err(crate::why::inval());
+        }
+        if end < start || end > crate::vm::MAXVA {
+            return Err(-EFAULT);
+        }
+        if vec == 0 && room != 0 {
+            return Err(crate::why::inval());
+        }
+        if room > (crate::vm::MAXVA - vec.min(crate::vm::MAXVA)) as u64 / 24 {
+            return Err(-EFAULT);
+        }
+        // 書きこみの見張りをつける (WP_MATCHING) のは、ATTACH のできる人だけ (7.5 の 3b3393618b)
+        if flags & WP_MATCHING != 0 && ptrace_may(pid, false).is_err() {
+            return Err(-EACCES);
+        }
+        let end = end.next_multiple_of(PGSIZE);
+        let (mut at, mut n, mut found, mut answer) = (start, 0, 0, Ok(()));
+        if flags & CHECK_WPASYNC != 0 && mm.get().pt.has_area(start, end) {
+            answer = Err(-1); // EPERM
+        }
+        let skip = flags != 0 || room == 0 || inverted & mask & WPALLOWED != mask & WPALLOWED;
+        while !skip && at < end {
+            let mut v: Vec<[usize; 3]> = Vec::new();
+            let mut stop = None;
+            {
+                let pt = &mm.get().pt;
+                let _h = pt.hold();
+                pt.scan_pages(at, end, |lo, hi, cat| {
+                    let c = cat ^ inverted;
+                    if c & mask != mask || anyof != 0 && c & anyof == 0 {
+                        return true;
+                    }
+                    // max_pages まで、入れ物に入るまで
+                    let (cat, want) = ((cat & ret) as usize, ((hi - lo) / PGSIZE) as u64);
+                    let take = want.min(max - found);
+                    let to = lo + take as usize * PGSIZE;
+                    let full = v.len() as u64 == CHUNK.min(room - n);
+                    match v.last_mut() {
+                        _ if take == 0 => {}
+                        Some(l) if l[1] == lo && l[2] == cat => l[1] = to,
+                        _ if full => {
+                            stop = Some(lo);
+                            return false;
+                        }
+                        _ => v.push([lo, to, cat]),
+                    }
+                    found += take;
+                    if take < want {
+                        stop = Some(to);
+                    }
+                    take == want
+                });
+            }
+            for r in &v {
+                let mut b = [0u8; 24];
+                for (c, x) in b.as_chunks_mut::<8>().0.iter_mut().zip(r) {
+                    *c = (*x as u64).to_le_bytes();
+                }
+                if crate::proc::current().pt().copy_out(vec + n as usize * 24, &b).is_none() {
+                    answer = Err(-EFAULT);
+                    break;
+                }
+                n += 1;
+            }
+            at = stop.unwrap_or(end);
+            if answer.is_err() || n == room || found == max {
+                break;
+            }
+        }
+        let walk_end = if skip { end } else { at };
+        crate::proc::current().pt().copy_out(arg + 32, &(walk_end as u64).to_le_bytes()).ok_or(-EFAULT)?;
+        answer.map(|_| n as i64)
     }
 
     /// 開いた maps、smaps、smaps_rollup のプロセス。片づいていれば ESRCH (Linux の m_start の get_proc_task)
@@ -1594,6 +1696,15 @@ pub fn fd_link_file(cwd: &str, path: &str) -> Option<crate::file::FileRef> {
 }
 
 impl Inode for ProcInode {
+    fn ioctl(&self, cmd: u64, arg: usize) -> Option<Result<i64, i64>> {
+        /// _IOWR('f', 16, struct pm_scan_arg)
+        const PAGEMAP_SCAN: u32 = 0xc060_6610;
+        match self.node {
+            Node::Pagemap(pid) if cmd as u32 == PAGEMAP_SCAN => Some(self.pagemap_scan(pid, arg)),
+            _ => None,
+        }
+    }
+
     fn id(&self) -> (usize, u64) {
         (self.sb.id, self.ino())
     }

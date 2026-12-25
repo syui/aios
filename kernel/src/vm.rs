@@ -1787,6 +1787,30 @@ impl Vma {
         self.guard.as_ref().is_some_and(|g| g.has(va))
     }
 
+    /// ページのない [s, e) を、見張りのところとそうでないところに分けて f(はじめ, 終わり, 見張りか) に。false なら止める
+    fn holes(&self, mut s: usize, e: usize, f: &mut impl FnMut(usize, usize, bool) -> bool) -> bool {
+        if let Some(g) = &self.guard {
+            let first = g.0.range(..=s).next_back().map_or(s, |(&a, _)| a);
+            for (&a, &b) in g.0.range(first..e) {
+                let (a, b) = (a.max(s), b.min(e));
+                if a < b {
+                    if s < a && !f(s, a, false) || !f(a, b, true) {
+                        return false;
+                    }
+                    s = b;
+                }
+            }
+        }
+        s >= e || f(s, e, false)
+    }
+
+    /// PTE e (s から始まるこの領域の va) のページは、ファイルのものか (kind は page_use の答え): ページキャッシュのものか共有
+    /// メモリか、ファイルの領域でまだ写していない (書けない PTE の) もの (aios はページで持たないファイルの私有の写しを、
+    /// はじめから自分のページに読む)
+    fn file_page(&self, file: bool, e: u64) -> bool {
+        file || self.shared || (matches!(self.back, Backing::File { .. }) && !writable(e))
+    }
+
     /// start から始まるこの領域の、file の off から写したところのフォルトの先読みの知らせ
     fn fault_ra(&self, start: usize, off: usize) -> crate::vfs::FaultRa {
         crate::vfs::FaultRa {
@@ -2473,6 +2497,12 @@ fn rss_kind(e: u64) -> Option<usize> {
         _ => None,
     }
 }
+
+/// ページの様子 (scan_pages。Linux の PAGE_IS_*)
+pub const PAGE_FILE: u64 = 1 << 2;
+pub const PAGE_PRESENT: u64 = 1 << 3;
+pub const PAGE_SWAPPED: u64 = 1 << 4;
+pub const PAGE_GUARD: u64 = 1 << 8;
 
 /// smaps の VmFlags (Linux の show_smap_vma_flags と同じ 2 文字。aios の領域から分かるもの)
 fn vm_flags(v: &Vma) -> alloc::string::String {
@@ -4054,9 +4084,7 @@ impl PageTable {
             }
             let (file, mapcount, _) = page_use(v, s, va, e);
             out = 1 << 63;
-            // ファイルのページ: ページキャッシュのものか、ファイルの領域でまだ写していない (書けない PTE の) もの (aios は
-            // ページで持たないファイルの私有の写しを、はじめから自分のページに読む)
-            if file || v.shared || (matches!(v.back, Backing::File { .. }) && !writable(e)) {
+            if v.file_page(file, e) {
                 out |= 1 << 61;
             }
             if mapcount == 1 {
@@ -4067,6 +4095,47 @@ impl PageTable {
             }
         });
         out
+    }
+
+    /// [start, end) に領域があるか
+    pub fn has_area(&self, start: usize, end: usize) -> bool {
+        start < end && (self.find(start).is_some() || self.vmas.range(start..end).next().is_some())
+    }
+
+    /// [start, end) のページの様子を、下から順に f(はじめ, 終わり, 様子) へ (PAGEMAP_SCAN)。様子は Linux の PAGE_IS_* (PAGE_FILE
+    /// ほか。ないページは 0)。領域でないところと、装置のページの領域は飛ばす。f が false を返せば止める
+    pub fn scan_pages(&self, start: usize, end: usize, mut f: impl FnMut(usize, usize, u64) -> bool) {
+        // 1 度にたどる広さ (止めたあとも、残りの PTE をたどってしまうので)
+        const STEP: usize = 32 << 20;
+        let hole = |f: &mut dyn FnMut(usize, usize, u64) -> bool, v: &Vma, s, e| v.holes(s, e, &mut |a, b, g| f(a, b, if g { PAGE_SWAPPED | PAGE_GUARD } else { 0 }));
+        let first = self.find(start).map_or(start, |(s, _)| s);
+        for (&s, v) in self.vmas.range(first..end) {
+            if matches!(v.back, Backing::Pages { .. }) {
+                continue;
+            }
+            let (mut at, stop) = (s.max(start), v.end.min(end));
+            while at < stop {
+                let to = (at + STEP).min(stop);
+                let mut go = true;
+                self.each_entry(at, to, |va, pte| {
+                    if !go || at < va && !hole(&mut f, v, at, va) {
+                        go = false;
+                        return;
+                    }
+                    let e = unsafe { *pte };
+                    let cat = match is_swap(e) {
+                        true => PAGE_SWAPPED,
+                        false => PAGE_PRESENT | if v.file_page(page_use(v, s, va, e).0, e) { PAGE_FILE } else { 0 },
+                    };
+                    go = f(va, va + PGSIZE, cat);
+                    at = va + PGSIZE;
+                });
+                if !go || at < to && !hole(&mut f, v, at, to) {
+                    return;
+                }
+                at = to;
+            }
+        }
     }
 
     /// ファイルを写した領域の (はじめ, 終わり) (/proc/PID/map_files の中)
