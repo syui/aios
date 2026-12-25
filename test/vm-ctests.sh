@@ -38,8 +38,15 @@ run)
   [ $# -gt 1 ] && shift && TESTS="$*"
   dir=/tmp/ctests
   mkdir -p "$dir" && cd "$dir" || exit 2
-  fail=0
+  fail=0 seen=0
   for t in $TESTS; do
+    # 前のテストで落ちたものの記録 (aios crash) を、aiosd はあとから書く。空きのブロックや inode を数えるテスト (fullroot、fsfull、
+    # orphan など) がそれを自分のもれと見ないように、いちばん新しいものが残るまで待つ (10 秒まで。同じものは 2 度待たない)
+    n=$(ls /proc/ai/crash 2>/dev/null | grep '^[0-9]*$' | sort -n | tail -n 1)
+    if [ "${n:-0}" -gt $seen ] && systemctl is-active aiosd > /dev/null 2>&1; then
+      seen=$n i=0
+      until grep -qs "\"seq\":$n[,}]" /var/log/crash/*.json || [ $i -ge 50 ]; do sleep 0.2; i=$((i + 1)); done
+    fi
     if ! fetch "http://10.0.2.2:8000/bin/$t" -o "$t" >/dev/null 2>&1 || ! chmod +x "$t"; then
       echo "FAIL $t: cannot fetch"
       fail=$((fail + 1))
