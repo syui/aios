@@ -544,7 +544,7 @@ impl ProcInode {
             // 眠っているところ (カーネルの番地) と、ほかの人のシステムコールの引数が見える: /proc/ai/threads と同じ人だけ
             Node::Threads if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::Threads => crate::sysrq::threads_text(),
-            Node::AiThreads | Node::AiBkl | Node::AiHeap | Node::AiProf | Node::AiCtl | Node::AiMem | Node::AiFs | Node::AiTrace | Node::AiFail | Node::AiFw | Node::AiFd(_) | Node::AiStack(_) | Node::AiCrashLast if !crate::aiproc::allowed() => return Err(-EACCES),
+            Node::AiThreads | Node::AiBkl | Node::AiHeap | Node::AiProf | Node::AiCtl | Node::AiMem | Node::AiFs | Node::AiTrace | Node::AiFail | Node::AiFw | Node::AiFd(_) | Node::AiStack(_) | Node::AiCrashLast | Node::AiCrashKernel if !crate::aiproc::allowed() => return Err(-EACCES),
             Node::AiStack(t) => crate::aiproc::ai_stack(t).ok_or(-ENOENT)?,
             Node::AiCrashLast => format!("{}\n", crate::crash::event().0),
             // 1 行目は落ちた時刻。あとは記録 (dmesg_restrict のあるもの) なので、root だけ (0400)

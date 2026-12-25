@@ -29,7 +29,7 @@ export PATH=/bin
 mount -t proc proc /proc; mount -t sysfs sys /sys
 die=$(sed -n 's/.*aios-die=\([a-z_]*\).*/\1/p' /proc/cmdline)
 # 前の起動が落ちていれば、その記録がある (RAM は、起こしなおしても消えない)
-k=/proc/ai/crash/kernel; [ -e $k ] && { echo "kept: $(ls -l $k | cut -c1-10) $(head -1 $k) $(grep -A1 'panic: panicked at' $k | tail -1)"; poweroff -f; }
+k=/proc/ai/crash/kernel; [ -e $k ] && { echo "kept: $(ls -l $k | cut -c1-10) $(head -1 $k) $(grep -A1 'panic: panicked at' $k | tail -1)"; echo "boxed: $(unshare -Ur cat $k 2>&1 | head -1)"; poweroff -f; }
 i=0; until ifconfig eth0 | grep -q 'inet addr:10.0.9.15'; do i=$((i+1)); [ $i -gt 100 ] && break; sleep 0.2; done
 [ "$die" = panic ] && echo "panic last words" > /proc/ai/ctl
 # 時計を進める cpu0 で: ほかの CPU はみな休んでいて、ロックを待つものがいない
@@ -541,6 +541,9 @@ def main():
     kept = re.findall(r"^kept: (.*)", open(os.path.join(out, "panic.log"), errors="replace").read().replace("\r", ""), re.M)
     m = re.match(r"-r-------- time (\d+) \[ *[\d.]+\] /proc/ai/ctl: last words$", kept[0]) if len(kept) == 1 else None
     check("the next boot has the log of the one that died", m and t0 - 5 < int(m[1]) < time.time() + 5, kept)
+    # user の namespace の中の root (箱の中) には見せない: /proc/ai のほかのものと同じ (aiproc.rs の allowed)
+    boxed = re.findall(r"^boxed: (.*)", open(os.path.join(out, "panic.log"), errors="replace").read().replace("\r", ""), re.M)
+    check("root of a user namespace cannot read it", len(boxed) == 1 and boxed[0].endswith("Permission denied"), boxed)
     # 大きなロックを持ったまま、ほかのロックを待って、何も待たずに。言わなくても、落ちたことにして起こしなおす (3 つ同時に)
     hows = {"lockup": "soft lockup at rip=0x", "lockup_wait": "waited 20s for a lock or another CPU", "lockup_silent": "soft lockup at rip=0x"}
     with concurrent.futures.ThreadPoolExecutor() as ex:
