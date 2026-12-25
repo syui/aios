@@ -2377,6 +2377,10 @@ fn remap_to(m: &mut proc::Mm, old: usize, old_len: usize, dst: usize, new_len: u
     m.pt.move_area(old, old_len, dst, new_len, keep).ok_or(-ENOMEM)?;
     if !keep && old_len != 0 {
         m.pt.unmap(old, old + old_len);
+        // vDSO を動かせば、シグナルから戻る番地も (Linux の vdso_mremap)
+        if old == m.vdso {
+            m.vdso = dst;
+        }
     }
     if fill {
         m.pt.populate_locked(dst + old_len, dst + new_len, true);
@@ -2463,8 +2467,8 @@ fn sys_mprotect(addr: usize, len: usize, prot: u64) -> R {
 ///   POPULATE_READ / WRITE   ページを写しておく (読めない・書けない領域は EINVAL)
 ///   NORMAL RANDOM SEQUENTIAL WILLNEED DONTDUMP DODUMP COLD PAGEOUT  何もしない (DODUMP と COLD と PAGEOUT は、ページを
 ///                           持たない装置の写しなら EINVAL)
-/// GUARD_INSTALL / REMOVE (Linux 6.13 の見張りのページ) はまだない: EINVAL (glibc は mprotect にする)。HUGEPAGE、MERGEABLE、
-/// HWPOISON などは手本の Linux の設定にもないので EINVAL
+///   GUARD_INSTALL / REMOVE  見張りのところを置く / 外す (vm.rs の Guards: glibc のスレッドのスタックの端)
+/// HUGEPAGE、MERGEABLE、HWPOISON などは手本の Linux の設定にもないので EINVAL
 fn sys_madvise(addr: usize, len: usize, advice: u64) -> R {
     madvise_in(proc::current().pt(), addr, len, advice)
 }
@@ -2525,7 +2529,9 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
     const POPULATE_READ: u64 = 22;
     const POPULATE_WRITE: u64 = 23;
     const DONTNEED_LOCKED: u64 = 24;
-    if !matches!(advice, 0..=4 | 8..=11 | 16..=24) || addr & 0xfff != 0 {
+    const GUARD_INSTALL: u64 = 102;
+    const GUARD_REMOVE: u64 = 103;
+    if !matches!(advice, 0..=4 | 8..=11 | 16..=24 | GUARD_INSTALL | GUARD_REMOVE) || addr & 0xfff != 0 {
         return Err(crate::why::inval());
     }
     let alen = len.checked_add(0xfff).map(|l| l & !0xfff).ok_or_else(crate::why::inval)?;
@@ -2534,17 +2540,20 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
         return Ok(0);
     }
     // 捨てる知らせは、封じた読むだけの無名の領域には EPERM (Linux の can_madvise_modify)
-    if matches!(advice, DONTNEED | DONTNEED_LOCKED | FREE | REMOVE | DONTFORK | WIPEONFORK) && pt.sealed_ro_anon_in(addr, end) {
+    if matches!(advice, DONTNEED | DONTNEED_LOCKED | FREE | REMOVE | DONTFORK | WIPEONFORK | GUARD_INSTALL) && pt.sealed_ro_anon_in(addr, end) {
         return Err(-EPERM);
     }
     let anon_private = |v: &crate::vm::Vma| matches!(v.back, Backing::Anon) && !v.shared;
+    let ok_if = |ok: bool| if ok { Ok(()) } else { Err(crate::why::inval()) };
+    // 装置のページ (VM_PFNMAP) と mlock をかけたところは捨てない (Linux の madvise_dontneed_free_valid_vma と can_madv_lru_vma)
+    let droppable = |v: &crate::vm::Vma| !matches!(v.back, Backing::Pages { .. }) && (!v.locked || advice == DONTNEED_LOCKED);
     let gap = match advice {
         DONTNEED | DONTNEED_LOCKED => {
-            let gap = pt.check_areas(addr, end, |_| Ok(()))?;
+            let gap = pt.check_areas(addr, end, |v| ok_if(droppable(v)))?;
             pt.discard(addr, end);
             gap
         }
-        FREE => pt.check_areas(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) })?,
+        FREE => pt.check_areas(addr, end, |v| ok_if(droppable(v) && anon_private(v) && !v.is_special()))?,
         // 写しているファイルのそこに穴をあける (Linux の madvise_remove)
         REMOVE => {
             let gap = pt.check_areas(addr, end, |v| match &v.back {
@@ -2558,17 +2567,22 @@ fn madvise_in(pt: &mut crate::vm::PageTable, addr: usize, len: usize, advice: u6
             }
             gap
         }
-        DONTFORK | DOFORK => pt.advise(addr, end, |_| Ok(()), |v| v.dontcopy = advice == DONTFORK)?,
-        WIPEONFORK => pt.advise(addr, end, |v| if anon_private(v) { Ok(()) } else { Err(crate::why::inval()) }, |v| v.wipe = true)?,
-        KEEPONFORK => pt.advise(addr, end, |v| if v.droppable { Err(crate::why::inval()) } else { Ok(()) }, |v| v.wipe = false)?,
+        GUARD_INSTALL => pt.guard(addr, end)?,
+        GUARD_REMOVE => pt.unguard(addr, end)?,
+        DONTFORK => pt.advise(addr, end, |_| Ok(()), |v| v.dontcopy = true)?,
+        DOFORK => pt.advise(addr, end, |v| ok_if(!v.is_special()), |v| v.dontcopy = false)?,
+        // カーネルの置いたページは、子でも同じもの
+        WIPEONFORK => pt.advise(addr, end, |v| ok_if(anon_private(v)), |v| v.wipe = !v.is_special())?,
+        KEEPONFORK => pt.advise(addr, end, |v| ok_if(!v.droppable), |v| v.wipe = false)?,
         POPULATE_READ | POPULATE_WRITE => {
             let write = advice == POPULATE_WRITE;
             let want = if write { crate::vm::PROT_WRITE } else { crate::vm::PROT_READ };
-            let gap = pt.check_areas(addr, end, |v| if v.prot & want != 0 { Ok(()) } else { Err(crate::why::inval()) })?;
+            let gap = pt.check_areas(addr, end, |v| ok_if(v.prot & want != 0 && !matches!(v.back, Backing::Pages { .. })))?;
             pt.populate(addr, end, write)?;
             gap
         }
-        DODUMP | COLD | PAGEOUT => pt.check_areas(addr, end, |v| if matches!(v.back, Backing::Pages { .. }) { Err(crate::why::inval()) } else { Ok(()) })?,
+        DODUMP => pt.check_areas(addr, end, |v| ok_if(!v.is_special() && !v.droppable))?,
+        COLD | PAGEOUT => pt.check_areas(addr, end, |v| ok_if(droppable(v)))?,
         // 先読みの知らせ (Linux の VM_RAND_READ と VM_SEQ_READ: 写しのフォルトの先読みが見る)
         NORMAL | RANDOM | SEQUENTIAL => {
             let ra = [0, crate::vm::RA_RANDOM, crate::vm::RA_SEQ][advice as usize];

@@ -369,9 +369,27 @@ syscall.rs の sys_madvise、vm.rs の advise。Linux の do_madvise と同じ�
 (aios は捨てずに中身を残す: Linux もメモリが足りるうちは)、DONTFORK / DOFORK (Vma::dontcopy)、WIPEONFORK / KEEPONFORK
 (Vma::wipe)、POPULATE_READ / WRITE は先に写す、NORMAL / RANDOM / SEQUENTIAL は写しのフォルトの先読みの知らせ (Vma::ra:
 VM_RAND_READ と VM_SEQ_READ。smaps の VmFlags に rr と sr。先読みを自分でする FUSE が見る)、WILLNEED は写したファイルの
-そこを fadvise の WILLNEED (Inode::fadvise)、COLD、PAGEOUT などは何もしない。まだないもの: REMOVE の
-穴あけ (EOPNOTSUPP)、GUARD_INSTALL / REMOVE (Linux 6.13 の見張りのページ。EINVAL: glibc は mprotect で作る)。HUGEPAGE、
-MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
+そこを fadvise の WILLNEED (Inode::fadvise)、REMOVE は共有で写したファイルのそこに穴をあける (sysfile::punch)、COLD、PAGEOUT
+などは何もしない。HUGEPAGE、MERGEABLE、HWPOISON などは手本の設定にもないので EINVAL。test/madvise.c は Linux 7.4 と 8 行同じ。
+
+mlock をかけたところは捨てない (DONTNEED、FREE、COLD、PAGEOUT は EINVAL。DONTNEED_LOCKED なら捨てる)。装置のページの写し
+(Backing::Pages: VM_PFNMAP) も。vDSO と [vvar] (Vma::special: Linux の special mapping) は DONTNEED でも中身がなくならない (前は
+0 のページになり、つぎの clock_gettime で落ちた)。FREE、DOFORK、DODUMP、見張りは EINVAL。mremap で vDSO を動かせば、シグナル
+から戻る番地 (Mm::vdso) も移る。
+
+#### 見張り (MADV_GUARD_INSTALL / REMOVE)
+
+Linux 6.13 から (ファイルの写しは 6.15 から)。glibc 2.42 がスレッドのスタックの端に使う。領域を分けずに、さわれば SIGSEGV
+(SEGV_MAPERR。システムコールは EFAULT) のところをおく。Linux は PTE に印 (PTE_MARKER_GUARD) を置く。aios は領域が覚え
+(Vma::guard の Guards: はじめ → 終わりの表)、ページを作るところが見る: フォルト (大きなロックの道も速い道も)、fault-around
+(見張りのある領域では、まわりを写さない)。置くときにページを捨てるので、そこに PTE はない。
+
+- DONTNEED、FREE、切りつめ、mprotect では外れない。munmap すればなくなる。領域を分ければいっしょに分かれ、mremap ではいっしょに
+  移り、fork の子にもある (WIPEONFORK の子にはない)
+- mlock をかけたところ (外すのはよい)、カーネルか装置のページには置けない (EINVAL)。封じた読むだけの無名の領域には EPERM
+- 見張りの数と領域の数の和は vm.max_map_count まで (guard_room。Linux はページ表の分だけ)。こえれば ENOMEM
+- pagemap の 58 ビットめ、smaps の VmFlags の gu (1 度置いた領域には、外しても残る)
+- test/guard.c は Linux 7.4 と同じ
 
 ### mlock
 

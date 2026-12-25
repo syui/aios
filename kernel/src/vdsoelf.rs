@@ -214,10 +214,10 @@ pub fn set_word(i: usize, v: u64) {
 
 /// プロセスのアドレス空間の va に写す (vvar はその前のページ。vDSO のコードは vvar を、自分の場所から引く)
 pub fn map(pt: &mut crate::vm::PageTable, va: usize) -> Option<()> {
-    use crate::vm::{Backing, PROT_EXEC, PROT_READ};
+    use crate::vm::{Backing, PROT_EXEC, PROT_READ, Special};
     let vvar = va - PGSIZE;
     pt.map(vvar, va, PROT_READ, false, Backing::Anon)?;
-    pt.install(vvar, VVAR.val(), PROT_READ)?;
+    pt.install(vvar, VVAR.val(), PROT_READ, Special::Vvar)?;
     pt.map(va, va + PGSIZE, PROT_READ | PROT_EXEC, false, Backing::Anon)?;
-    pt.install(va, PAGE.val(), PROT_READ | PROT_EXEC)
+    pt.install(va, PAGE.val(), PROT_READ | PROT_EXEC, Special::Vdso)
 }
