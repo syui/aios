@@ -375,8 +375,6 @@ static void groupstop(void) {
 static void rseqs(void) {
   struct { uint64_t ptr; uint32_t size, sig, flags, pad; } q;
   memset(&q, 0xff, sizeof q);
-  // rseq のないカーネル
-  if (syscall(SYS_rseq, 0, 0, 0, 0) && errno == ENOSYS) return;
   pid_t c = start(work, 0);
   check("rseq: size", pt(P_GET_RSEQ, c, sizeof q, &q), sizeof q);
   check("rseq: registered", (q.ptr != 0) * 10 + (q.size >= 32), 11);

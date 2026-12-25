@@ -30,6 +30,7 @@ const PTRACE_SETOPTIONS: u64 = 0x4200;
 const PTRACE_GETEVENTMSG: u64 = 0x4201;
 const PTRACE_GET_SYSCALL_INFO: u64 = 0x420e;
 const PTRACE_SET_SYSCALL_INFO: u64 = 0x4212;
+const PTRACE_GET_RSEQ_CONFIGURATION: u64 = 0x420f;
 const PTRACE_GETSIGMASK: u64 = 0x420a;
 const PTRACE_SETSIGMASK: u64 = 0x420b;
 const PTRACE_GETSIGINFO: u64 = 0x4202;
@@ -244,6 +245,16 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
         }
         PTRACE_GET_SYSCALL_INFO => syscall_info(t, addr, data),
         PTRACE_SET_SYSCALL_INFO => set_syscall_info(t, addr, data),
+        // rseq(2) で置いたところ (struct ptrace_rseq_configuration: 番地、長さ、印、flags): CRIU が使う
+        PTRACE_GET_RSEQ_CONFIGURATION => {
+            let (ptr, len, sig) = t.rseq.config();
+            let mut b = [0u8; 24];
+            b[..8].copy_from_slice(&ptr.to_le_bytes());
+            b[8..12].copy_from_slice(&len.to_le_bytes());
+            b[12..16].copy_from_slice(&sig.to_le_bytes());
+            proc::put_user(data, &b[..b.len().min(addr)])?;
+            Ok(b.len() as i64)
+        }
         // シグナルのマスク (addr は sigset_t の大きさ)。ppoll などで一時的に変えているなら、もとのほう
         PTRACE_GETSIGMASK => {
             if addr != 8 {

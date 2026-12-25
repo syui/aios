@@ -74,8 +74,15 @@ impl TrapFrame {
 
     /// ユーザーの pc
     #[inline(always)]
+    // [lockless]
     pub fn pc(&self) -> u64 {
         self.elr
+    }
+
+    #[inline(always)]
+    // [lockless]
+    pub fn set_pc(&mut self, v: u64) {
+        self.elr = v;
     }
 
     /// ユーザーの sp

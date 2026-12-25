@@ -255,10 +255,8 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         crate::security::audit_syscall_exit(r.unwrap_or_else(|e| e));
     }
     crate::debug::strace(nr, &a, r);
-    // しくじったわけ (whylog.rs)。rseq は glibc が起動のたびに呼んで ENOSYS を見るだけなので入れない
-    if let Err(e) = r
-        && nr != RSEQ
-    {
+    // しくじったわけ (whylog.rs)
+    if let Err(e) = r {
         crate::why::done(nr, e, &a);
     }
     // ソケットを閉じたなら、送られている途中の輪を片づける (unix.rs の gc)
@@ -468,9 +466,9 @@ fn call(tf: &mut TrapFrame, nr: u64, a: [u64; 6]) -> R {
         // ふつうは fast で済む (seccomp やラベルのあるものと、しくじりだけがここへ)
         MEMBARRIER => {
             let m = proc::current().mm();
-            crate::membarrier::sys(&m.membarrier, m.pt.root_pa(), a[0] as i32, a[1] as u32)
+            crate::membarrier::sys(&m.membarrier, m.pt.root_pa(), a[0] as i32, a[1] as u32, a[2] as i32)
         }
-        RSEQ => Err(-ENOSYS),
+        RSEQ => crate::rseq::sys(a[0] as usize, a[1] as u32, a[2] as i32, a[3] as u32),
         SIGALTSTACK => signal::sigaltstack(a[0] as usize, a[1] as usize),
         RT_SIGPROCMASK => signal::rt_sigprocmask(a[0], a[1] as usize, a[2] as usize),
         RT_SIGACTION => signal::rt_sigaction(a[0] as usize, a[1] as usize, a[2] as usize),
@@ -649,7 +647,7 @@ pub fn fast(tf: &mut TrapFrame) -> bool {
         GETTID => if p.pid_ns.is_none() { p.pid as i64 } else { p.vpid as i64 },
         GETPPID | GETPGID | GETSID if p.pid_ns.is_some() => return false,
         GETPPID => p.ppid as i64,
-        MEMBARRIER => match crate::membarrier::sys(&p.mm().membarrier, p.pt().root_pa(), a[0] as i32, a[1] as u32) {
+        MEMBARRIER => match crate::membarrier::sys(&p.mm().membarrier, p.pt().root_pa(), a[0] as i32, a[1] as u32, a[2] as i32) {
             Ok(v) => v,
             Err(_) => return false,
         },
@@ -3326,6 +3324,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
 fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
     const PR_GET_SPECULATION_CTRL: u64 = 52;
     const PR_SET_SPECULATION_CTRL: u64 = 53;
+    const PR_RSEQ_SLICE_EXTENSION: u64 = 79;
     const PR_GET_SECCOMP: u64 = 21;
     const PR_TASK_PERF_EVENTS_DISABLE: u64 = 31;
     const PR_TASK_PERF_EVENTS_ENABLE: u64 = 32;
@@ -3575,6 +3574,8 @@ fn sys_prctl(op: u64, arg: usize, arg3: usize, arg4: u64, arg5: u64) -> R {
             let ssb = p.spec_ssb;
             crate::cpuvuln::task_spsr(p.tf(), ssb);
         }
+        // rseq で時間を少しのばす頼み (CONFIG_RSEQ_SLICE_EXTENSION なしの Linux は ENOTSUPP)
+        PR_RSEQ_SLICE_EXTENSION if arg4 == 0 && arg5 == 0 => return Err(-524),
         // 知らないもの (手本の Linux の設定にないもの: SET_MM の中身、TID_ADDRESS、SET_VMA、MEMORY_MERGE、SVE など) は EINVAL
         _ => return Err(crate::why::inval()),
     }

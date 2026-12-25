@@ -147,8 +147,15 @@ impl TrapFrame {
 
     /// ユーザーの pc
     #[inline(always)]
+    // [lockless]
     pub fn pc(&self) -> u64 {
         self.rip
+    }
+
+    #[inline(always)]
+    // [lockless]
+    pub fn set_pc(&mut self, v: u64) {
+        self.rip = v;
     }
 
     /// ユーザーの sp

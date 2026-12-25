@@ -138,6 +138,22 @@ Proc::affinity (Linux の cpus_mask。fork とスレッドで受けつぎ、exec
 かわり)。/proc/PID/status の Cpus_allowed と Cpus_allowed_list。getcpu は CPU の番号と節 0。test/affinity.c は 4 CPU の
 Linux 7.4-rc3 と 10 行同じ。
 
+### rseq (いまの CPU の番号と、やりなおせるひと続きの命令)
+
+rseq.rs。スレッドが置いた struct rseq (glibc は起動とスレッドを作るたびに置く) に、ユーザーへ戻る前に書く。
+
+- cpu_id: いまの CPU。glibc の sched_getcpu は、システムコールも vDSO もなしで読む
+- mm_cid: 同じアドレス空間で同時に走っているスレッドどうしで重ならない、小さな番号 (0 から)。スケジューラが選んだときに、いちばん
+  小さい空いた番号を取り、離れるときに返す (Mm::cids)。走っているスレッドの数より大きくならない。node_id はいつも 0
+- rseq_cs: ひと続きの命令 (CPU ごとの表を atomic なしでさわる: tcmalloc、jemalloc、librseq) の途中で、切りかわるか、シグナルか、
+  membarrier の PRIVATE_EXPEDITED_RSEQ が来たら、abort_ip へ飛ばす。そのすぐ前の 4 バイトが登録したときの印とちがえば SIGSEGV
+- 長さ 32 の古い形は切りかえのたびに番号を書き、長い新しい形 (auxv の AT_RSEQ_FEATURE_SIZE は 33、AT_RSEQ_ALIGN は 64) は変わったとき
+  だけ書く。新しい形で、読むだけのところ (cpu_id など) を書きかえていれば SIGSEGV
+- fork は受けつぎ、CLONE_VM と exec では消える。PTRACE_GET_RSEQ_CONFIGURATION で見える
+- 時間を少しのばす頼み (CONFIG_RSEQ_SLICE_EXTENSION) はない: prctl の PR_RSEQ_SLICE_EXTENSION は ENOTSUPP (524)
+
+書くのは大きなロックを放してから (rseq::leave)、切りかわったときだけ。test/rseq.c は Linux 7.4 でもみな合格。
+
 ### dumpable と /proc/PID の持ち主
 
 root から uid を変えたプロセスの中を、もとの人が見たり書いたりできないようにするしくみ (Linux の commit_creds、

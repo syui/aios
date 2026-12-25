@@ -1149,7 +1149,7 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
                 }
                 let step = p.pt_step;
                 crate::arch::regs::before_handler(p);
-                if setup_frame(p, tf, sig, &info, &a).is_err() {
+                if crate::rseq::signal(p, tf).is_err() || setup_frame(p, tf, sig, &info, &a).is_err() {
                     // ハンドラのわくを置けない (スタックのあふれなど): これも知らせる
                     if report_allowed() {
                         if let Some(f) = ON_FATAL.get() {

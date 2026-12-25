@@ -177,6 +177,8 @@ pub struct Mm {
     pub def_lock: u8,
     /// membarrier の REGISTER_* の印 (Linux の mm->membarrier_state): fork は受けつぎ、exec で消える
     pub membarrier: AtomicU32,
+    /// rseq の mm_cid のうち、いま使っているもの (rseq.rs。大きなロックの中で)
+    pub cids: u64,
     /// /proc/PID/status の VmPeak (バイト): 読んだときまでのいちばん大きなもの (VmHWM はページ表の hiwater)
     pub peak_vm: usize,
     /// 引数と環境の文字列の場所 (arg_start, env_start, env_end)
@@ -915,6 +917,8 @@ pub struct Proc {
     /// set_robust_list の頭 (struct robust_list_head のユーザーの番地。0 はなし)。終わるときと exec で
     /// futex::exit_robust_list がたどる。fork の子は 0 から (Linux の futex_init_task)
     pub robust_list: usize,
+    /// rseq(2) で置いたところ (rseq.rs)
+    pub rseq: crate::rseq::Rseq,
     /// システムコールの監査の入れもの (audit.rs の Ctx: audit を一度でも on にしたあとに作ったスレッドだけ)
     pub audit: Option<alloc::boxed::Box<dyn core::any::Any>>,
     /// はじめて走るとき (forkret)、大きなロックを放してから自分の tid を書く場所 (CLONE_CHILD_SETTID。Linux の
@@ -1182,6 +1186,7 @@ impl Proc {
         fallible: 0,
         clear_tid: 0,
         robust_list: 0,
+        rseq: crate::rseq::Rseq::NONE,
         audit: None,
         set_child_tid: 0,
         vfork_parent: 0,
@@ -1351,7 +1356,7 @@ impl Proc {
         self.personality = self.exec_personality(img.per_clear);
         // exec で受けつぐ印 (PR_SET_THP_DISABLE と coredump_filter) は、呼ぶ側が前のアドレス空間から写す (exec はここへ来る
         // 前に前のものを外している)
-        self.mm = Some(Mm::shared(Mm { id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
+        self.mm = Some(Mm::shared(Mm { id: mm_id(), pt: img.pagetable, heap_start: img.brk, brk: img.brk, start_stack: img.sp, vdso: img.vdso, mmap_next: img.mmap, exe: img.exe, exe_id: img.exe_id, args: img.args, dumpable: 1, user_ns: if img.nondump { crate::ns::INIT_USER } else { self.cred.ns.user_id() }, auxv: img.auxv, thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: img.held }));
         self.tf().start_user(img.entry as u64, img.sp as u64);
         // PR_SPEC_DISABLE_NOEXEC は exec で外れる。PSTATE.SSBS は印から
         crate::cpuvuln::exec(&mut self.spec_ssb);
@@ -2433,6 +2438,10 @@ extern "C" fn forkret_unlock() {
     crate::smp::unlock();
     crate::vm::free_deferred();
     set_child_tid();
+    if let Some(p) = try_current() {
+        let tf: *mut TrapFrame = p.tf();
+        crate::rseq::leave(p, unsafe { &mut *tf });
+    }
     // はじめてユーザーへ: 走りはじめ (スケジューラ) からのカーネルの時間を閉じる
     kernel_leave();
 }
@@ -2610,6 +2619,7 @@ pub fn scheduler() -> ! {
                 cpu_sw(4);
             }
             p.cpu = crate::smp::id();
+            crate::rseq::switch_in(p);
             unsafe {
                 set_cur(Some(i));
                 ON_CPU[crate::smp::id()].store(i + 1, Relaxed);
@@ -2646,6 +2656,7 @@ pub fn scheduler() -> ! {
                 p.pcount += 1;
                 let sys0 = p.sys_ns;
                 swtch(sched_ctx(), &p.context);
+                crate::rseq::switch_out(p);
                 // 止まった: PMU のカウンタを読む (Linux の perf_event_task_sched_out)
                 if hw && let Some(h) = perf() {
                     h.sched_out(p);
@@ -3484,6 +3495,7 @@ fn exit_mm_release(p: &mut Proc) {
     clear_child_tid(p);
     crate::futex::exit(p.pid);
     vfork_done(p);
+    crate::rseq::reset(p);
 }
 
 fn exit_status(status: i32) -> ! {
@@ -3655,7 +3667,7 @@ pub fn wake_parent(tgid: u32) {
 /// 空のアドレス空間 (カーネルのスレッドと、終わるところで待つもの)
 fn empty_mm() -> Option<Shared<Mm>> {
     let pt = PageTable::new()?;
-    Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
+    Some(Mm::shared(Mm { id: mm_id(), pt, heap_start: 0, brk: 0, start_stack: 0, vdso: 0, mmap_next: crate::aslr::MMAP, exe: String::new(), exe_id: (0, 0), args: (0, 0, 0), dumpable: 1, user_ns: crate::ns::INIT_USER, auxv: Vec::new(), thp_disable: false, def_lock: 0, membarrier: AtomicU32::new(0), cids: 0, peak_vm: 0, coredump_filter: COREDUMP_FILTER_DEFAULT, files: Vec::new() }))
 }
 
 /// 空の fd の表
@@ -3964,7 +3976,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
             None => m.pt.fork(),
         };
         let pt = pt.ok_or(-ENOMEM)?;
-        Mm::shared(Mm { id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
+        Mm::shared(Mm { id: mm_id(), pt, heap_start: m.heap_start, brk: m.brk, start_stack: m.start_stack, vdso: m.vdso, mmap_next: m.mmap_next, exe: m.exe.clone(), exe_id: m.exe_id, args: m.args, dumpable: m.dumpable, user_ns: m.user_ns, auxv: m.auxv.clone(), thp_disable: m.thp_disable, def_lock: 0, membarrier: AtomicU32::new(m.membarrier.load(core::sync::atomic::Ordering::Relaxed)), cids: 0, peak_vm: m.peak_vm, coredump_filter: m.coredump_filter, files: m.files.clone() })
     };
     let files = if flags & CLONE_FILES != 0 {
         parent.files.clone().unwrap()
@@ -4113,6 +4125,7 @@ pub fn clone(flags: u64, stack: usize, ptid: usize, tls: u64, ctid: usize, cgrou
     }
     // 親が 1 命令ずつ進められていても、子はちがう (Linux の copy_process の user_disable_single_step。前は x86 で、進められている
     // プロセスの fork した子が SIGTRAP で死んだ)
+    child.rseq = if flags & CLONE_VM != 0 { crate::rseq::Rseq::NONE } else { parent.rseq.forked() };
     child.pt_forced = parent.pt_forced;
     child.stop_step();
     let tid = child.pid;
@@ -4318,6 +4331,7 @@ fn finish_exec(p: &mut Proc, mut img: Image, comm: &str) {
     let fatal = img.bprm.fatal;
     // 前のプログラムの robust futex (Linux の futex_exec_release: 前のアドレス空間で、外す前に)
     crate::futex::exit_robust_list();
+    crate::rseq::reset(p);
     let old = p.mm.take();
     let scripts = core::mem::take(&mut img.scripts);
     // 前のアドレス空間のいちばん多かったときは、プロセスの maxrss に (Linux の exec_mmap)

@@ -44,6 +44,8 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
             if done {
                 crate::smp::fs_check_released();
                 events_due_fast(|| crate::smp::Cause::sys(nr, a0));
+                // 読むのを待つあいだに切りかわった
+                crate::rseq::leave(proc::current(), tf);
                 return;
             }
         }
@@ -71,6 +73,10 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
             crate::membarrier::serve();
             if irq::id(raw) == crate::uart::irq() && crate::uart::intr_fast() {
                 irq::complete(raw);
+                // membarrier の頼みも来ていた
+                if from_user {
+                    crate::rseq::leave(proc::current(), tf);
+                }
                 return;
             }
             claimed = raw;
@@ -130,6 +136,7 @@ pub fn enter(tf: &mut TrapFrame, ev: Event, info: u64) {
     crate::smp::unlock_at(t1);
     crate::vm::free_deferred();
     if from_user {
+        crate::rseq::leave(proc::current(), tf);
         proc::kernel_leave();
     }
 }

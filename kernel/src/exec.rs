@@ -54,6 +54,8 @@ const AT_SECURE: u64 = 23;
 const AT_FLAGS: u64 = 8;
 const AT_PLATFORM: u64 = 15;
 const AT_HWCAP3: u64 = 29;
+const AT_RSEQ_FEATURE_SIZE: u64 = 27;
+const AT_RSEQ_ALIGN: u64 = 28;
 const AT_MINSIGSTKSZ: u64 = 51;
 const AT_RANDOM: u64 = 25;
 const AT_EXECFN: u64 = 31;
@@ -398,7 +400,7 @@ fn exec_depth(
     let random = base - lay.sp_gap - 16;
     // auxv の数 (下の並びの型もこれで、ずれないように。前は AT_HWCAP2 を足して 18 になったのにここが 17 のままで、
     // おしまいの AT_NULL が AT_RANDOM の 16 バイトに重なり、そのほとんどを 0 にしていた: glibc のスタックの番人も)
-    const NAUXV: usize = 22;
+    const NAUXV: usize = 24;
     let words = 1 + argc + 1 + envc + 1 + NAUXV * 2;
     let sp = (random - words * 8) & !15;
     if sp < lay.stack_top - ARG_MAX {
@@ -444,6 +446,8 @@ fn exec_depth(
         (AT_HWCAP3, 0),
         (AT_EXECFN, execfn as u64),
         (AT_PLATFORM, platform as u64),
+        (AT_RSEQ_FEATURE_SIZE, crate::rseq::FEATURE_SIZE),
+        (AT_RSEQ_ALIGN, crate::rseq::ALIGN),
         (AT_NULL, 0),
     ];
     let saved: Vec<u64> = auxv.iter().flat_map(|&(k, v)| [k, v]).collect();

@@ -5,7 +5,8 @@
 //   PRIVATE_EXPEDITED_SYNC_CORE   あわせて、先に読んでいた命令も捨てさせる (JIT が書きかえたあと)
 //   GLOBAL, GLOBAL_EXPEDITED      どのプロセスのスレッドにも (Linux の GLOBAL は RCU を待つので ms かかる。ここでは同じ道)
 //   REGISTER_*                    先に頼んでおくもの (mm ごと。fork は受けつぎ、exec で消える)。PRIVATE_* は、ないと EPERM
-//   *_RSEQ                        rseq がないので EINVAL (Linux の CONFIG_RSEQ なしと同じ)
+//   PRIVATE_EXPEDITED_RSEQ        あわせて、rseq のひと続きの命令 (rseq.rs) を、はじめからやりなおさせる。flags が 1 なら、cpu の
+//                                 番号の CPU だけに (CPU ごとの表を、ほかの CPU から片づけるとき: librseq、tcmalloc)
 //
 // 相手の CPU ごとに番号 (need) を置いて割り込みを送り、done がそこへ追いつくのを待つ。相手は、割り込みの入口か、大きな
 // ロックを待っているあいだに serve で答える (カーネルの中は割り込みを止めているので、ロックを待つものが答えないと、
@@ -24,7 +25,11 @@ const PRIVATE_EXPEDITED: i32 = 1 << 3;
 const REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
 const PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
 const REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+const PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 7;
+const REGISTER_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 8;
 const GET_REGISTRATIONS: i32 = 1 << 9;
+/// flags: cpu の番号の CPU だけに (PRIVATE_EXPEDITED_RSEQ だけ)
+const FLAG_CPU: u32 = 1;
 /// QUERY の答え
 const ALL: i32 = GLOBAL
     | GLOBAL_EXPEDITED
@@ -33,6 +38,8 @@ const ALL: i32 = GLOBAL
     | REGISTER_PRIVATE_EXPEDITED
     | PRIVATE_EXPEDITED_SYNC_CORE
     | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+    | PRIVATE_EXPEDITED_RSEQ
+    | REGISTER_PRIVATE_EXPEDITED_RSEQ
     | GET_REGISTRATIONS;
 
 const EPERM: i64 = 1;
@@ -45,9 +52,11 @@ struct Ask {
     done: AtomicU64,
     /// 命令も読みなおす (SYNC_CORE)
     sync: AtomicBool,
+    /// rseq のひと続きの命令をやりなおす
+    rseq: AtomicBool,
 }
 
-static ASK: [Ask; crate::smp::MAXCPU] = [const { Ask { need: AtomicU64::new(0), done: AtomicU64::new(0), sync: AtomicBool::new(false) } }; crate::smp::MAXCPU];
+static ASK: [Ask; crate::smp::MAXCPU] = [const { Ask { need: AtomicU64::new(0), done: AtomicU64::new(0), sync: AtomicBool::new(false), rseq: AtomicBool::new(false) } }; crate::smp::MAXCPU];
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// ほかの CPU を止めている (stopped) CPU の番号 + 1 (0 なら止めていない)
@@ -66,7 +75,7 @@ pub fn stopped<R>(f: impl FnOnce() -> R) -> R {
     }
     crate::smp::fs_check_released();
     STOP.store(id() + 1, Ordering::SeqCst);
-    everywhere(0, false);
+    everywhere(0, With::Barrier, None);
     let r = f();
     STOP.store(0, Ordering::Release);
     r
@@ -89,6 +98,9 @@ pub fn serve() {
             if a.sync.swap(false, Ordering::SeqCst) {
                 crate::arch::sync_core();
             }
+            if a.rseq.swap(false, Ordering::SeqCst) {
+                crate::rseq::preempted();
+            }
             a.done.store(n, Ordering::Release);
         }
         // 止めている人 (stopped) がいれば、終わるまでここにいる (頼みは STOP を立てたあとに来るので、答えたあとに見える)。
@@ -101,9 +113,18 @@ pub fn serve() {
     }
 }
 
-/// root (0 ならどれでも) を載せているほかの CPU がみなバリアを通るまで待つ
+/// バリアといっしょにすること
+#[derive(Clone, Copy, PartialEq)]
+enum With {
+    Barrier,
+    SyncCore,
+    Rseq,
+}
+
+/// root (0 ならどれでも) を載せているほかの CPU (only があれば、その 1 つだけ) がみなバリアを通るまで待つ
 // [lockless]
-fn everywhere(root: usize, sync: bool) {
+fn everywhere(root: usize, with: With, only: Option<usize>) {
+    let sync = with == With::SyncCore;
     // ここまでの読み書きは、下で「載せていない」「眠っている」と見るより前に見える
     fence(Ordering::SeqCst);
     let me = id();
@@ -111,9 +132,12 @@ fn everywhere(root: usize, sync: bool) {
     let there = |c: usize| root == 0 || may_be_loaded(c, root);
     let mut wait = 0u64;
     // 眠っている CPU は、起きるときにバリアを通る (smp::set_idle)
-    for c in (0..online()).filter(|&c| c != me && there(c) && (sync || !idle(c))) {
+    for c in (0..online()).filter(|&c| c != me && only.is_none_or(|o| o == c) && there(c) && (sync || !idle(c))) {
         if sync {
             ASK[c].sync.store(true, Ordering::SeqCst);
+        }
+        if with == With::Rseq {
+            ASK[c].rseq.store(true, Ordering::SeqCst);
         }
         ASK[c].need.fetch_max(e, Ordering::SeqCst);
         wait |= 1 << c;
@@ -143,33 +167,34 @@ fn everywhere(root: usize, sync: bool) {
 
 /// reg は mm の REGISTER_* の印、root はそのページ表
 // [lockless]
-pub fn sys(reg: &AtomicU32, root: usize, cmd: i32, flags: u32) -> Result<i64, i64> {
-    // flags のあるのは *_RSEQ だけ
-    if flags != 0 {
+pub fn sys(reg: &AtomicU32, root: usize, cmd: i32, flags: u32, cpu: i32) -> Result<i64, i64> {
+    if flags != 0 && (cmd != PRIVATE_EXPEDITED_RSEQ || flags != FLAG_CPU) {
         return Err(-EINVAL);
     }
-    let private = |ready: i32, sync: bool| {
+    let private = |ready: i32, with: With, only: Option<usize>| {
         if reg.load(Ordering::Acquire) & ready as u32 == 0 {
             return Err(-EPERM);
         }
-        everywhere(root, sync);
+        everywhere(root, with, only);
         Ok(0)
     };
     match cmd {
         0 => Ok(ALL as i64),
         GLOBAL | GLOBAL_EXPEDITED => {
-            everywhere(0, false);
+            everywhere(0, With::Barrier, None);
             Ok(0)
         }
-        PRIVATE_EXPEDITED => private(REGISTER_PRIVATE_EXPEDITED, false),
-        PRIVATE_EXPEDITED_SYNC_CORE => private(REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, true),
-        REGISTER_GLOBAL_EXPEDITED | REGISTER_PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
+        PRIVATE_EXPEDITED => private(REGISTER_PRIVATE_EXPEDITED, With::Barrier, None),
+        PRIVATE_EXPEDITED_SYNC_CORE => private(REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, With::SyncCore, None),
+        // 負の番号は、どの CPU にも
+        PRIVATE_EXPEDITED_RSEQ => private(REGISTER_PRIVATE_EXPEDITED_RSEQ, With::Rseq, (flags != 0 && cpu >= 0).then_some(cpu as usize)),
+        REGISTER_GLOBAL_EXPEDITED | REGISTER_PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED_SYNC_CORE | REGISTER_PRIVATE_EXPEDITED_RSEQ => {
             reg.fetch_or(cmd as u32, Ordering::SeqCst);
             Ok(0)
         }
-        // Linux は SYNC_CORE だけを頼んでも、PRIVATE_EXPEDITED も頼んだと答える (使うと EPERM のまま)
+        // Linux は SYNC_CORE か RSEQ だけを頼んでも、PRIVATE_EXPEDITED も頼んだと答える (使うと EPERM のまま)
         GET_REGISTRATIONS => Ok(match reg.load(Ordering::Acquire) as i32 {
-            r if r & REGISTER_PRIVATE_EXPEDITED_SYNC_CORE != 0 => r | REGISTER_PRIVATE_EXPEDITED,
+            r if r & (REGISTER_PRIVATE_EXPEDITED_SYNC_CORE | REGISTER_PRIVATE_EXPEDITED_RSEQ) != 0 => r | REGISTER_PRIVATE_EXPEDITED,
             r => r,
         } as i64),
         _ => Err(-EINVAL),
