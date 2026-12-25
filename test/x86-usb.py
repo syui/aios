@@ -39,8 +39,9 @@ who() { echo "who $1: $(stat -c '%a %u:%g' /dev/input/event* | sort -u) $(stat -
 ev() { od -An -v -w24 -t d2 $1 | awk '$9 && $9 != 4 {printf "%d/%d/%d ", $9, $10, $11}'; }
 named() { for e in /sys/class/input/event*; do [ "$(cat $e/device/name)" = "QEMU QEMU USB $1" ] && echo /dev/input/${e##*/}; done | head -1; }
 devs at; who at $(named Keyboard)
-cat $(named Keyboard) > /tmp/k & cat $(named Mouse) > /tmp/m &
-sleep 0.5; echo "@MON sendkey a; sendkey shift-b; mouse_move 5 7; mouse_button 1; mouse_button 0"; sleep 3
+exec 3< $(named Keyboard) 4< $(named Mouse) # 打つ前に開いておく (開く前の字は来ない)
+cat <&3 > /tmp/k & cat <&4 > /tmp/m &
+exec 3<&- 4<&-; sleep 0.5; echo "@MON sendkey a; sendkey shift-b; mouse_move 5 7; mouse_button 1; mouse_button 0"; sleep 3
 echo "keys: $(ev /tmp/k)"; echo "mouse: $(ev /tmp/m)"
 blockdev --setrw /dev/sda; dd if=/dev/urandom of=/tmp/r bs=1M count=16 2>/dev/null; a=$(md5sum < /tmp/r)
 dd if=/tmp/r of=/dev/sda bs=1M conv=fsync 2>/dev/null; echo 3 > /proc/sys/vm/drop_caches
@@ -48,7 +49,7 @@ dd if=/tmp/r of=/dev/sda bs=1M conv=fsync 2>/dev/null; echo 3 > /proc/sys/vm/dro
 echo 3 > /proc/sys/vm/drop_caches; dd if=/dev/sda of=/dev/null bs=64k 2>/tmp/dd & sleep 0.2
 echo "@MON device_del st; device_del k"; wait $!; r=$?; sleep 1.5; echo "dd: $r $(tr '\n' ',' < /tmp/dd)"; if grep -qE 'I/O error|Input/output error' /tmp/dd || [ "$(awk -F+ '/records in/ {print $1}' /tmp/dd)" -lt 1024 ]; then echo "pulled out: the read ended"; fi; devs gone; ls /dev/sda 2>/dev/null
 echo "@MON device_add usb-kbd,id=k2,bus=KBUS"; sleep 2.5; devs back; who back $(named Keyboard)
-cat $(named Keyboard) > /tmp/k2 & sleep 0.5; echo "@MON sendkey c"; sleep 1; echo "keys again: $(ev /tmp/k2)"
+exec 3< $(named Keyboard); cat <&3 > /tmp/k2 & exec 3<&-; sleep 0.5; echo "@MON sendkey c"; sleep 1; echo "keys again: $(ev /tmp/k2)"
 echo "x86-usb: done"; poweroff -f
 """
 DEAD = r"""#!/bin/busybox sh
