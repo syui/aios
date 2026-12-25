@@ -7,7 +7,7 @@
 #   (/proc/sys/kernel/uname。aibox --image の中は既定で linux。pkg_test の VM も _uname=linux を見てそうする)
 #   x86_64 の sha256 (_sha256_x86_64) は、版を上げるときに書きかえる
 pkgname=protobuf
-pkgver=37.0
+pkgver=37.1
 pkgrel=1
 pkgdesc='Protocol Buffers compiler (protoc) and well-known type definitions (official static linux-aarch_64 build, for aios)'
 arch=('aarch64' 'x86_64')
@@ -18,7 +18,7 @@ _parch=aarch_64
 _sha256_x86_64=afa8f4004b4c8f446c03359258f6819d57bf061e6a92d5d52b42949a28c6ba88
 source=("https://github.com/protocolbuffers/protobuf/releases/download/v$pkgver/protoc-$pkgver-linux-aarch_64.zip"
         "LICENSE-$pkgver::https://raw.githubusercontent.com/protocolbuffers/protobuf/v$pkgver/LICENSE")
-sha256sums=('65c266336ad9eaa4ba9eea385ba33f226286dedb04f299bc428f359bafa78460'
+sha256sums=('9a7af4dd2e1fbfd72d84cf8c98733198d0aae28966871e57dca5e90236cc7462'
             '6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d')
 if [ "$CARCH" = x86_64 ]; then
   pkgdesc='Protocol Buffers compiler (protoc) and well-known type definitions (official static linux-x86_64 build, for aios)'
