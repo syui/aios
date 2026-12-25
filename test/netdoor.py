@@ -59,6 +59,8 @@ WANT = {
     "udp to one of two, the connected first, from its peer": "7002 the connected",
     "udp to one of two, the connected first, from another": "7002 the open",
     "udp to one of two, by broadcast from the peer": "7001 the open",
+    "udp into a box, from the peer of one of two": "53 the connected, answered",
+    "udp into a box, from another": "53 the open, answered",
     "udp over IPv6": "got from PEER6",
     "udp over IPv6 from a group": "nothing",
     "udp over IPv6 from ::1": "nothing",
@@ -274,6 +276,12 @@ def run(w, text, slow):
     two("udp to one of two, the connected first, from its peer", 7101, 7002)
     two("udp to one of two, the connected first, from another", 7102, 7002)
     two("udp to one of two, by broadcast from the peer", 7101, 7001, dst=b"\xff" * 4, mac=b"\xff" * 6)
+    # 分けた NET にわたしたポート: 答えは、わたした口の番地とポートから
+    for what, sport in (("the peer of one of two", 7101), ("another", 7102)):
+        what = "udp into a box, from " + what
+        two(what, sport, 7053)
+        back = GUEST + PEER + struct.pack("!HH", 7053, sport)
+        res[what] += ", answered" if any(f[12:14] == b"\x08\x00" and f[23] == 17 and f[26:38] == back and f[42:44] == b"xy" for _, f in w.got) else ", no answer"
 
     # つなぐ途中に来る ICMP のエラー
     def connect(what, typ, code, off=0, info=0, bad=0):
@@ -351,8 +359,10 @@ def run(w, text, slow):
         n = len(w.got)
         t = time.time()
         w.tcp(p, 8000, 1000, 0, SYN)
-        w.wait(p, SYN | ACK)
-        a = [x for x in w.answers(p, n) if x[3] & 0x17 == SYN | ACK]
+        a = []
+        while not a and time.time() < t + 1:
+            time.sleep(0.01)
+            a = [x for x in w.answers(p, n) if x[3] & 0x17 == SYN | ACK]
         w.tcp(p, 8000, 1001, 0, RST)
         time.sleep(0.05)
         return (t, a[0][1]) if a else (t, 0)
@@ -534,7 +544,9 @@ def main():
         q.kill()
         q.wait()
     want = dict(WANT, **(SLOW if slow else {}))
-    bad = [l for l in text().split("\n") if re.search(r"panicked|Kernel panic|^panic|netdoor: .*: -?[1-9]|netdoor: port|netdoor: udp:", l)]
+    if linux:
+        want = {k: v for k, v in want.items() if "into a box" not in k}
+    bad = [l for l in text().split("\n") if re.search(r"panicked|Kernel panic|^panic|netdoor: .*: -?[1-9]|netdoor: port|netdoor: udp|box: answer:", l)]
     fails = len(bad)
     for l in bad:
         print("FAIL " + l.strip())
