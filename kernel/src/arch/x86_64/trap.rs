@@ -842,6 +842,11 @@ pub fn note_exception(p: &mut proc::Proc, tf: &TrapFrame, info: u64, addr: u64) 
 /// note_exception の last_regs の名前
 pub const NOTE_REGS: [&str; 3] = ["rax", "rdi", "rbx"];
 
+/// フォールトで何をしようとしたか (vector は note_exception の last_fault の 3 つめ。14 はページのフォルト): crash.rs
+pub fn fault_access(vector: u64, e: u64) -> Option<&'static str> {
+    (vector == 14).then(|| if e & 16 != 0 { "exec" } else if e & 2 != 0 { "write" } else { "read" })
+}
+
 /// ページのフォルトの理由: エラーコード (表にある、書いた、ユーザー、予約、命令)
 pub fn fault_text(e: u64) -> Option<alloc::string::String> {
     Some(alloc::format!("error {:#x} (P {} W {} I {})", e, e & 1, e >> 1 & 1, e >> 4 & 1))

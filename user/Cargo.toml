@@ -9,6 +9,9 @@ publish = false
 aikit-date = { git = "https://git.syui.ai/ai/kit", rev = "e21ee3dedff7" }
 aikit-window = { git = "https://git.syui.ai/ai/kit", rev = "e21ee3dedff7", features = ["emoji"] }
 libc = "0.2"
+rustc-demangle = "0.1"
+gimli = { version = "0.34", default-features = false, features = ["read"] }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf"] }
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 serde_json = "1"
 ruzstd = "0.9"

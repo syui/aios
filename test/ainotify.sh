@@ -11,6 +11,9 @@
 #     ものは、handle としては出さない。初めての人のカードは、ailog が答えるまで (4 秒まで) 出さない
 #   - 自分は ailog でログインしているアカウント。atproto の通知 (ailog notify listen) が知らせになり、atproto off で止まる
 #   - follow は ailog watch の行を、人ごとのカードにする。follow を止めれば ailog watch も止まる
+#   - 種類 (--kind) と進みぐあい (--progress)。途中のものは一覧に 1 つだけで、ベルを鳴らさず、時刻ははじめのもの。カードに出なければ、わけを言う
+#   - run: コマンドのあいだは作業中、終わったら結果。終了コードはコマンドのもの。受け口がなくても動き、殺されたらカードが片づく
+#   - wait: 次の知らせまで待つ。もう来ていれば、すぐ。来なければ 1。follow --bg は、頼んだものがいなくなっても、off まで
 #   - aish のツール notify: 出す (by、id、keep、live)、ようす、list、clear
 # atproto のことは、みな試しの ailog ($D/bin/ailog) が答える (ネットにも、ほんとうのログインにも行かない)
 N=${1:-ainotify}
@@ -50,10 +53,12 @@ card() { "$N" | grep -o '"text":"[^"]*"' | sed 's/"text":"//; s/"$//' | tr '\n' 
 has "not running: it says so" "$("$N" send x 2>&1; echo " $?")" "not running"
 echo "show 1" > "$C"
 "$N" bar > "$D/icons" 2> "$D/err" &
+bar=$!
 till '[ -S "$XDG_RUNTIME_DIR/ainotify/door" ]'
 till '[ -s "$D/icons" ]'
 ok "the icon: a bell" "$(tail -1 "$D/icons")" "$BELL"
 "$N" listen > "$D/ev" &
+ears=$!
 till '"$N" | grep -q "\"listeners\":1"'
 
 "$N" send --keep 一つ目
@@ -122,11 +127,83 @@ has "control characters become spaces, a line break stays" "$("$N" list 1)" '"te
 ok "long text is cut" "$("$N" list 1 | grep -o 'x\{2,\}' | wc -c | tr -d ' ')" 501
 has "nothing to send" "$(printf ' \n' | "$N" send 2>&1)" "nothing to send"
 
+"$N" clear
 sleep 0.2
-ok "listen: notes and clears" "$(grep -c '"event":"note"' "$D/ev") $(grep -c '"event":"clear"' "$D/ev")" "17 14"
+ok "listen: notes and clears" "$(grep -c '"event":"note"' "$D/ev") $(grep -c '"event":"clear"' "$D/ev")" "17 15"
 has "  with who and what" "$(grep "\"event\":\"note\"" "$D/ev" | grep "\"id\":\"c\"" | tail -1)" '"by":"syui"'
 ok "the door is only mine" "$(stat -c %a "$XDG_RUNTIME_DIR/ainotify" "$XDG_RUNTIME_DIR/ainotify/door" | tr '\n' ' ')" "700 600 "
 has "a second one does not start" "$("$N" bar 2>&1)" "already running"
+
+# 種類と進みぐあい
+kindof() { "$N" list 1 | grep -o '"kind":"[a-z]*"\|"progress":[0-9]*' | tr '\n' ' '; }
+"$N" send --kind ok できた
+ok "--kind" "$(kindof)" '"kind":"ok" '
+has "  one that is not" "$("$N" send --kind good x 2>&1)" "ok, error, warn or busy"
+n0=$("$N" list 100 | wc -l)
+"$N" panel 2> /dev/null; "$N" | grep -o '"unread":[0-9]*' > "$D/unread"
+"$N" send --id job --kind busy --progress 3/10 はじめ
+at=$("$N" list 1 | grep -o '"at":[0-9]*')
+sleep 1.3
+ok "work going on: on the card until it ends" "$(card)" "はじめ "
+"$N" send --id job --kind busy --progress 70% もうすこし
+ok "  once in the list" "$("$N" list 100 | wc -l) $(kindof)" "$((n0 + 1)) \"kind\":\"busy\" \"progress\":70 "
+ok "  since when it began" "$("$N" list 1 | grep -o '"at":[0-9]*')" "$at"
+ok "  the bell does not ring for it" "$("$N" | grep -o '"unread":[0-9]*')" "$(cat "$D/unread")"
+"$N" send --id job --kind error だめだった
+ok "  the result takes its place" "$("$N" list 100 | wc -l) $(kindof)" "$((n0 + 1)) \"kind\":\"error\" "
+has "  a number that is not" "$("$N" send --progress x y 2>&1)" "0..100"
+printf 'mode live\npid %s\nsince 0\nfile \nnote \n' $$ > "$XDG_RUNTIME_DIR/aivideo.state"
+has "no card on air: it says so" "$("$N" send --json 見せない)" '"shown":false,"why":"on air"'
+has "  in words" "$(LANG=C LC_ALL=C "$N" send 見せない 2>&1)" "it is in the list"
+has "  a --live one is shown" "$("$N" send --json --live 見せる)" '"shown":true'
+printf 'mode idle\npid 0\n' > "$XDG_RUNTIME_DIR/aivideo.state"
+"$N" clear
+
+ok "size: 100%" "$("$N" size)" "100%"
+"$N" size 160%
+ok "  larger, and kept" "$("$N" size) $(grep size "$C")" "160% size 160"
+has "  not too large" "$("$N" size 900 2>&1)" "300%"
+"$N" size 100
+
+# run: 作業中、結果、終了コード
+"$N" run --live sh -c 'sleep 0.6; echo said --live; exit 3' > "$D/ran" 2>&1 &
+rp=$!
+till '[ "$(kindof)" = "\"kind\":\"busy\" " ]'
+has "run: a card while it works" "$("$N")" '"kind":"busy","live":true'
+wait $rp
+ok "  the status and output are the command's" "$? $(cat "$D/ran")" "3 said --live"
+ok "  then how it ended" "$(kindof)" '"kind":"error" '
+has "  what, and how long" "$("$N" list 1 | grep -o '"text":.*')" 'exit 3\n'
+"$N" run --text ビルド true
+ok "  that went well" "$? $(kindof) $("$N" list 1 | grep -o 'ビルド.*0:00')" '0 "kind":"ok"  ビルド\n0:00'
+"$N" run no-such-command 2> /dev/null
+ok "  no such command: no card" "$? $("$N" list 1 | grep -c no-such)" "127 0"
+"$N" run sleep 60 &
+rp=$!
+till '[ "$(kindof)" = "\"kind\":\"busy\" " ]'
+kill -9 $rp 2> /dev/null
+till '[ "$(kindof)" = "\"kind\":\"warn\" " ]'
+ok "  killed: not at work for ever" "$(kindof)" '"kind":"warn" '
+ok "  the command runs without a door too" "$(XDG_RUNTIME_DIR=$D "$N" run sh -c 'echo ran; exit 4' 2> /dev/null; echo $?)" "ran
+4"
+"$N" clear
+
+# wait
+seq=$("$N" | grep -o '"seq":[0-9]*$\|"seq":[0-9]*' | tail -1 | tr -dc 0-9)
+t0=$(date +%s)
+"$N" wait 1 > "$D/w"
+ok "wait: nothing comes" "$? $(cat "$D/w") $(($(date +%s) - t0 < 4))" "1  1"
+"$N" wait 20 > "$D/w" &
+wp=$!
+till '"$N" | grep -q "\"listeners\":2"'
+"$N" send --kind busy --id b 途中
+"$N" send --by syui 来た
+wait $wp
+ok "  the next one, not work going on" "$? $(grep -o '"text":"[^"]*"' "$D/w")" '0 "text":"来た"'
+"$N" send もうひとつ
+ok "  those after a number, at once" "$("$N" wait --after "$seq" 20 | grep -o '"text":"[^"]*"' | tr '\n' ' ')" '"text":"来た" "text":"もうひとつ" '
+ok "  a number from before a restart" "$("$N" wait --after 999999 20 | tail -1 | grep -o '"text":"[^"]*"')" '"text":"もうひとつ"'
+"$N" clear
 
 "$N" send --keep --id h1 --by ai.test ハンドル
 "$N" send --keep --id h2 --by テスト 名前
@@ -187,6 +264,21 @@ till '! kill -0 "$(cat "$D/watch.pid")" 2> /dev/null'
 ok "  follow stopped: ailog watch stops too" "$(kill -0 "$(cat "$D/watch.pid")" 2> /dev/null && echo running)" ""
 "$N" clear
 
+rm -f "$D/watch.pid"
+"$N" follow --bg stay.test ai.test.chat
+till '[ -s "$D/watch.pid" ] && "$N" | grep -q 見ている'
+ok "follow --bg: nobody has to stay" "$(card)" "見ている "
+has "  it says whom" "$("$N" follow)" '"collection":"ai.test.chat","every":3,"names":"stay.test"'
+has "  only handles" "$("$N" follow --bg -- -x 2>&1)" "handles"
+"$N" follow off
+till '! kill -0 "$(cat "$D/watch.pid")" 2> /dev/null'
+ok "  off: ailog watch stops" "$("$N" follow) $(kill -0 "$(cat "$D/watch.pid")" 2> /dev/null && echo running)" "null "
+"$N" follow --bg gone.test
+till '"$N" follow | grep -q error'
+has "  ailog watch ended: it says why" "$("$N" follow)" '"error":"'
+"$N" follow off
+"$N" clear
+
 if [ -n "$P" ] && [ -x "$P/aish-notify" ]; then
   mkdir -p "$D/plug" && cp "$P/aish-notify" "$D/plug/" && echo 'plugin aish-notify' > "$D/n.rc"
   # aish --mcp に JSON-RPC の行を渡して、答えの行 (1 行に 1 つ)
@@ -207,6 +299,20 @@ if [ -n "$P" ] && [ -x "$P/aish-notify" ]; then
   mcp '{"clear":"all"}' > /dev/null
   ok "  clear all" "$(card)" ""
   ok "  no errors" "$(echo "$out" | grep -c '"isError":true')" 0
+  # 1 つのつながりで: 途中と結果、出なかったわけ、ほかの人の知らせを待つ
+  { sleep 1; "$N" send --by syui みてるよ; } &
+  out=$(mcp '{"text":"つくっている","id":"j","kind":"busy","progress":40}' '{"text":"できた","id":"j","kind":"ok"}' '{"wait_ms":20000}' '{"wait_ms":100}' '{}')
+  has "  how far" "$(echo "$out" | grep '"id":1,')" '\"shown\":true'
+  has "  wait: what others said, not its own" "$(echo "$out" | grep '"id":3,')" 'みてるよ'
+  hasnt "    " "$(echo "$out" | grep '"id":3,')" 'できた'
+  has "    once" "$(echo "$out" | grep '"id":4,')" '\"notes\":[]'
+  printf 'mode live\npid %s\nsince 0\nfile \nnote \n' $$ > "$XDG_RUNTIME_DIR/aivideo.state"
+  has "  not shown: it says so" "$(mcp '{"text":"見せない"}' | grep '"id":1,')" '\"why\":\"on air\"'
+  printf 'mode idle\npid 0\n' > "$XDG_RUNTIME_DIR/aivideo.state"
+  out=$(mcp '{"follow":"syui.test","collection":"ai.test.chat","wait_ms":20000}' '{"follow":"off"}')
+  has "  follow and wait: what they wrote" "$(echo "$out" | grep '"id":1,')" '見ている人の'
+  has "    and stop" "$(echo "$out" | grep '"id":2,')" '\"follow\":null'
+  "$N" clear
 fi
 
 if command -v aibox > /dev/null; then
@@ -219,10 +325,12 @@ if command -v aibox > /dev/null; then
   has "  not clear" "$(box clear)" "refused"
   has "  not quiet" "$(box quiet on)" "refused"
   has "  not atproto" "$(box atproto on)" "refused"
+  has "  not follow" "$(box follow --bg syui.ai)" "refused"
 fi
-kill %2 %1 2> /dev/null
+kill $ears $bar 2> /dev/null
 sleep 0.2
-hasnt "no errors but the missing screen" "$(grep -v 'Wayland' "$D/err")" "ainotify"
+# gone.test の見張りは、終わったことを言う
+hasnt "no errors but the missing screen" "$(grep -v 'Wayland\|ailog watch ended' "$D/err")" "ainotify"
 rm -rf "$D"
 echo "ainotify: $bad failed"
 [ $bad = 0 ]

@@ -27,6 +27,8 @@
 mod cage;
 #[path = "../lib/config.rs"]
 mod config;
+#[path = "../lib/crashwatch.rs"]
+mod crashwatch;
 #[path = "../lib/image.rs"]
 mod image;
 #[path = "../lib/netif.rs"]
@@ -42,6 +44,7 @@ mod trial;
 #[path = "../lib/unit.rs"]
 mod unit;
 
+use state::crash;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -80,6 +83,8 @@ fn main() {
     let _ = std::fs::set_permissions(SOCK, std::os::unix::fs::PermissionsExt::from_mode(0o666));
     println!("aiosd: listening on {}", SOCK);
     boot_check();
+    // 落ちたプログラムを残す
+    crashwatch::start();
     // confirm を待っているあいだに電源が切れた (起動の nftables.service は新しい決まりを入れた): 前のものにもどす
     if std::path::Path::new(config::FW_PENDING).exists() {
         fw_revert("not confirmed before the reboot");

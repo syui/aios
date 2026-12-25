@@ -8,6 +8,7 @@
 #   - Ctrl+Shift+V と Shift+Insert で貼る (自分のコピーも)。制御文字は落とし、?2004 のときは囲んで、抜けだせない
 #   - Ctrl+C はそのまま。読まない相手に大きなものを貼っても止まらず、順番も変わらない
 #   - aish に何行か貼っても、Enter を押すまで動かない。aiterm が終わっても中身は残る
+#   - Ctrl と + - 0 で字の大きさ。シェルには送らず、長い行は折りなおし、戻せば元のとおり
 import base64, importlib.util, os, re, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -123,6 +124,41 @@ def steps(q):
     q.key('shift', False)
     t = copied()
     check('a click with Shift moves the end', t == 'world  /usr/bin/env\n日本語', t)
+
+    # 字の大きさ: 16 → 24 → 16
+    time.sleep(0.5)
+    q.click()
+    q.move(-2 * w, -2 * h)
+    time.sleep(0.4)
+    small, was = (x0, y0, cw, ch), fl.shot()[2]
+    for _ in range(4):
+        q.tap('ctrl', 'equal')
+    time.sleep(0.6)
+    x0, y0, cw, ch = fl.box(MARK)
+    cw //= 10
+    vm('shot', wall.OUT + '/large.ppm')
+    check('Ctrl and + makes the letters larger', abs(cw / small[2] - 1.5) < 0.11 and abs(ch / small[3] - 1.5) < 0.11 and (x0, y0) == small[:2], (small, (x0, y0, cw, ch)))
+    clicks(10.5, 4, 3)
+    t = copied()
+    check('  a wrapped line is folded again, and is still one line', t == WRAPPED, t)
+    q.tap('ctrl', 'minus')
+    time.sleep(0.4)
+    cw2 = fl.box(MARK)[2] // 10
+    check('  Ctrl and - smaller', small[2] < cw2 < cw, (small[2], cw2, cw))
+    q.click()
+    q.tap('ctrl', '0')
+    q.move(-2 * w, -2 * h)
+    time.sleep(0.6)
+    now = fl.shot()[2]
+    x0, y0, cw, ch = small
+    # 時計のあるバーと、となりは見ない
+    body = lambda p: [p[(y * w + x0) * 3:(y * w + x0 + 60 * cw) * 3] for y in range(y0, y0 + 6 * ch)]
+    check('  Ctrl+0: as it was', body(now) == body(was), fl.box(MARK))
+    t = data('/tmp/in')
+    check('  the shell saw none of it', t == b'', t)
+    sh('true > /tmp/in')
+    drag((6, 1), (6, 2))
+    copied()
 
     q.tap('ctrl', 'shift', 'v')
     time.sleep(0.5)

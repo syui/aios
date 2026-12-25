@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 aish-plugin.workspace = true
 libc = "0.2"
+rustc-demangle = "0.1"
 gimli = { version = "0.34", default-features = false, features = ["read"] }
 object = { version = "0.41", default-features = false, features = ["read_core", "elf"] }
 serde_json.workspace = true

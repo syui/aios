@@ -19,7 +19,7 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 | `service` `pkg` `user` | ユニット (動いているか、enable か、説明)、入っているパッケージと版とリポジトリ、ユーザー (uid、ホーム、シェル) |
 | `net` | インターフェイスとアドレス、経路、DNS、`firewall` (下の「ファイアウォールと戻せる apply」) |
 | `boot` | ESP のカーネルとローダーのエントリ、`new` (試している新しいカーネルの entry)、`try` (その残りの回数)、`prev` (`/boot/Image.prev` があるか)、`last` (最後の起動の結果と、新しいカーネルで起動しなかったわけ `why`) |
-| `log` | `aiosd` (`/var/log/aiosd.log` の新しい 20 件)、`apply` (apply と rollback の記録: 番号、時刻、うまくいったか)、`pkg` (ap がしたこと、新しい 20 回: 下の「パッケージを戻す」) |
+| `log` | `aiosd` (`/var/log/aiosd.log` の新しい 20 件)、`apply` (apply と rollback の記録: 番号、時刻、うまくいったか)、`pkg` (ap がしたこと、新しい 20 回: 下の「パッケージを戻す」)、`crash` (落ちたプログラム、新しい 20: 下の「落ちたプログラム」) |
 
 - `PATH` は点でつなぐ: `kernel.cpus`、`pkg.installed.cargo`、`service.sshd.active`。配列は番号か名前 (name / mount / pid) で
 - ふだんは `PATH = 値` の行 (sysctl と同じで、grep しやすい)。`--json` で JSON
@@ -34,6 +34,7 @@ aios tune、自分のファイルの場所、砂場 (aibox) と MCP のサーバ
 | name | 見るもの |
 |---|---|
 | `service` | しくじったユニット (crit)。1 日のうちに ap で何か変わっていれば、hint にその回と戻しかた |
+| `crash` | 1 日のうちに落ちたプログラム: サービスなら warn、ほかは info。hint は `aios crash N` |
 | `disk` | 9 割で warn、98% で crit |
 | `mem` | 使えるものが 1 割を切る・3% を切る、スワップが半分をこえる |
 | `bkl` | 大きなロックなしでさわったところ (カーネルのまちがいなので crit) |
@@ -105,6 +106,46 @@ AI は `aios get log.pkg` (aish の `get`) で読み、`aios do pkg undo` (`do` 
 - 書きかえる ap は 1 度に 1 つ (`/var/lib/aipkg/lock`)。ほかが動いていれば、終わるのを待つ。パッケージの post_install の中の ap は待たない
 
 しくみは user/src/lib/undo.rs と pkglog.rs。たしかめるのは `sudo python3 test/apundo.py BIN` (chroot の中で本物の ap を動かす。VM はいらない)。
+
+## 落ちたプログラム (aios crash)
+
+プログラムが落ちたら (SIGSEGV、SIGBUS、SIGILL、SIGTRAP、SIGFPE、SIGSYS、abort)、なぜ、どの関数のどの行で落ちたかが、もう残っている。
+core を探して gdb で開くことも、もう 1 度落とすこともいらない。
+
+```sh
+aios crash                # いちばん新しいものをくわしく、その前のものは 1 行ずつ
+aios crash 12             # 12 番 (名前でも: aios crash aiwm)。--json で JSON
+aios crash -p 4321        # そのプロセスのもの (残すのを待たない)
+```
+
+```
+12  2026-12-25 15:24  SIGSEGV  crashme (pid 34, uid 1000)
+  why     a pointer to memory that was already unmapped: write at 0x1035173000
+  in      inner+0x16a (test/crashme.c:42)
+  cmd     ./crashme gone
+  exe     /home/ai/crashme
+  stack  0  inner+0x16a (test/crashme.c:42)
+         1  middle+0x2a (test/crashme.c:57)
+```
+
+AI は `aios get log.crash` (aish の `get`) で読む。`aish --mcp` の `run` では、動かしたコマンドが落ちたその答えに、わけが 1 行つく
+(`aish: crash: a null pointer: write at 0x10, in inner+0x2b (test/crashme.c:25)`)。端末で打ったときも。
+
+- `why`: null のポインタ、もう munmap した場所、書けない場所、スタックのあふれ、0 での割り算、Rust の panic、assert、こわれたヒープ、
+  seccomp に止められた、だれかが送った (その pid) など。落ちた番地とその持ち主、そのページの最近の mmap と munmap から
+- `in`: abort や panic の中を飛ばして、はじめの自分のところ。`-g` で作ったものはソースの行まで。strip したものは `ファイル+番地` と、
+  近くの文字列。`?` のつく行は、スタックに残っていた値からの当て推量
+- `service` と `log`: サービスのものなら、その名前と記録の終わり (panic の文など)。`changed`: 並びに出てくるファイルのパッケージを、1 週間の
+  うちに ap が変えていれば、その回と戻しかた
+- 同じところで同じに落ちたもの (起きてはまた落ちるサービス) は 1 つにまとめ、`times` に数。新しい 100 を `/var/log/crash/N.json` に残す
+- 見えるのは root と wheel。ほかの人は、自分のプロセスの、カーネルがまだ覚えているもの (新しい 8 つ) だけ。秘密を持てるもの (setuid、
+  `PR_SET_DUMPABLE` 0) は、スタックもレジスタも残さない。残すものにも、スタックの中身は入れない (並びだけ)
+- INT、TERM、KILL で止めたものと、シグナルを自分で受けたものは入らない。5 秒に 10 をこえて落ちたら、こえたものは残さない
+
+しくみ: カーネル (kernel/src/crash.rs) が、終わるまぎわのレジスタ、スタック (64 KiB まで)、地図を `/proc/ai/crash/N` に覚える。aiosd
+(user/src/lib/crashwatch.rs) がそれを待ち、並びにするのは、落ちたプロセスの人の権利に下げた子 (`aios crash --frames`: 落ちたプログラムの
+ファイルは、その人が作ったものなので、root では読まない)。文は user/src/lib/crash.rs、並びは unwind.rs (aish-sys の `stack` と同じもの)。
+たしかめるのは test/crash.c (カーネル) と test/crash.sh (ぜんぶ通して)。
 
 ## 設定ファイル (/etc/aios.json)
 
