@@ -46,9 +46,11 @@ const LOADED_IMAGE_GUID: [u8; 16] = [0xa1, 0x31, 0x1b, 0x5b, 0x62, 0x95, 0xd2, 0
 const LI_OPTIONS_SIZE: usize = 0x30;
 const LI_OPTIONS: usize = 0x38;
 
+/// Linux の COMMAND_LINE_SIZE (arm64 と x86) と同じ。こえたら、とちゅうまでを使わずに、なかったことにする
+const CMDLINE_SIZE: usize = 2048;
 /// UEFI から渡されたコマンドライン (NUL まで)。bss は primary で消されるので .data に置く
 #[unsafe(link_section = ".data")]
-static CMDLINE: crate::cell::Early<[u8; 512]> = crate::cell::Early::new([0; 512]);
+static CMDLINE: crate::cell::Early<[u8; CMDLINE_SIZE]> = crate::cell::Early::new([0; CMDLINE_SIZE]);
 
 /// UEFI から起動したときのコマンドライン (DTB の bootargs より優先する)
 pub fn cmdline() -> Option<&'static str> {

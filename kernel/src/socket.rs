@@ -808,13 +808,12 @@ impl Socket {
         if let Some(h) = self.handle {
             return Ok(h);
         }
-        let meta = || vec![raw::PacketMetadata::EMPTY; 16];
         let (ver, proto) = match (&self.proto, self.ipproto) {
             (Proto::Raw6, _) => (IpVersion::Ipv6, IpProtocol::Icmpv6),
             (_, 2) => (IpVersion::Ipv4, IpProtocol::Igmp),
             _ => (IpVersion::Ipv4, IpProtocol::Icmp),
         };
-        let mut sock = raw::Socket::new(ver, proto, raw::PacketBuffer::new(meta(), vec![0; PKT_RX]), raw::PacketBuffer::new(meta(), vec![0; PKT_TX]));
+        let mut sock = raw::Socket::new(ver, proto, raw::PacketBuffer::sized(16, PKT_RX), raw::PacketBuffer::sized(16, PKT_TX));
         sock.set_filter(Some((raw_filter, self.ino)));
         let h = n()?.sockets.add(sock);
         self.handle = Some(h);
@@ -834,8 +833,7 @@ impl Socket {
         if let Some(h) = self.handle {
             return Ok(h);
         }
-        let meta = || vec![icmp::PacketMetadata::EMPTY; 16];
-        let mut sock = icmp::Socket::new(icmp::PacketBuffer::new(meta(), vec![0; PKT_RX]), icmp::PacketBuffer::new(meta(), vec![0; PKT_TX]));
+        let mut sock = icmp::Socket::new(icmp::PacketBuffer::sized(16, PKT_RX), icmp::PacketBuffer::sized(16, PKT_TX));
         let id = self.local.map(|l| l.port).filter(|&p| p != 0).unwrap_or_else(next_id);
         sock.bind(icmp::Endpoint::Ident(id)).map_err(|_| -EADDRINUSE)?;
         sock.set_hop_limit(self.ttl);
@@ -850,7 +848,7 @@ impl Socket {
 
     /// FIONREAD: 次のデータグラムの大きさ
     pub fn available(&self) -> usize {
-        net::poll();
+        net::glance();
         let Some(h) = self.handle else { return 0 };
         match self.proto {
             Proto::Icmp | Proto::Icmp6 => usize::from(icmp_sock(h).can_recv()),
@@ -861,7 +859,7 @@ impl Socket {
 
     /// (読める, 書ける, 閉じた)
     pub fn readiness(&self) -> (bool, bool, bool) {
-        net::poll();
+        net::glance();
         let Some(h) = self.handle else { return (false, true, false) };
         match self.proto {
             Proto::Icmp | Proto::Icmp6 => (icmp_sock(h).can_recv(), true, false),
@@ -3101,12 +3099,13 @@ pub fn proc_sockstat() -> alloc::string::String {
     let (frags, frag_mem) = crate::defrag::in_use(false);
     // sockets: used は Linux の sock_inuse_get: どの family のソケットも (AF_UNIX も。TIME_WAIT の tw はのぞく)
     alloc::format!(
-        "sockets: used {}\nTCP: inuse {} orphan {} tw {} alloc {} mem 0\nUDP: inuse {} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse {} memory {}\n",
+        "sockets: used {}\nTCP: inuse {} orphan {} tw {} alloc {} mem {}\nUDP: inuse {} mem 0\nUDPLITE: inuse 0\nRAW: inuse {}\nFRAG: inuse {} memory {}\n",
         c.alloc + c.udp_all + smol + crate::unix::live(),
         c.inuse,
         c.orphan,
         c.tw,
         c.alloc,
+        smoltcp::socket::tcp::aios_mem().div_ceil(crate::memlayout::PGSIZE),
         c.udp,
         raw_inuse(false),
         frags,

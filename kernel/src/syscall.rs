@@ -278,7 +278,7 @@ pub fn dispatch(tf: &mut TrapFrame) -> Option<Restart> {
         // つづけたときなど)。aios がえらんだちがい (stop-eintr): Linux が EINTR でもどす epoll_pwait、semop、sigtimedwait も。
         // 期限のあるものは、はじめの期限のままで (proc::timeout_at)
         MSGRCV | MSGSND | NANOSLEEP | CLOCK_NANOSLEEP | PPOLL | PSELECT6 | EPOLL_PWAIT | EPOLL_PWAIT2 | SEMOP | SEMTIMEDOP
-        | RT_SIGTIMEDWAIT => (true, false, false),
+        | RT_SIGTIMEDWAIT | RT_SIGSUSPEND => (true, false, false),
         _ => (false, false, false),
     };
     Some(Restart { restartable, sa, always, at: proc::current().call_at })
@@ -2564,14 +2564,20 @@ fn sys_mincore(addr: usize, len: usize, vec: usize) -> R {
     }
     let p = proc::current();
     let c = &p.cred;
-    let (v, gap) = p.mm().pt.mincore(addr, n, |ino| {
-        let m = ino.meta();
-        m.uid == c.fsuid || c.may(&m, crate::cred::W, false)
-    });
-    if !v.is_empty() {
-        out(vec, &v)?;
+    // Linux と同じく 4096 ページずつ (大きさは呼ぶ人の言うままなので、まとめて持たない)
+    for i in (0..n).step_by(4096) {
+        let (v, gap) = p.mm().pt.mincore(addr + i * 4096, (n - i).min(4096), |ino| {
+            let m = ino.meta();
+            m.uid == c.fsuid || c.may(&m, crate::cred::W, false)
+        });
+        if !v.is_empty() {
+            out(vec + i, &v)?;
+        }
+        if gap {
+            return Err(-ENOMEM);
+        }
     }
-    if gap { Err(-ENOMEM) } else { Ok(0) }
+    Ok(0)
 }
 
 /// capget と capset の頭 (Linux の cap_validate_magic): 版 1 は 1 組 (下の 32 ビット)、版 2 と 3 は 2 組。ほかの版なら、
@@ -3196,12 +3202,12 @@ pub fn at_reboot(f: fn(bool)) {
     assert!(AT_REBOOT.iter().any(put), "syscall: too many reboot hooks");
 }
 
-/// 同じく、書き出しの前に呼ぶもの (止めるのに長く眠るもの: GPU)。1 つだけ
-static BEFORE_REBOOT: AtomicUsize = AtomicUsize::new(0);
+/// 同じく、書き出しの前に呼ぶもの (ソフトの番犬と、止めるのに長く眠るもの: GPU)。入れた順に
+static BEFORE_REBOOT: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 
-#[cfg_attr(not(aios_nvidia), allow(dead_code))]
 pub fn before_reboot(f: fn()) {
-    BEFORE_REBOOT.store(f as usize, Ordering::Release);
+    let put = |h: &AtomicUsize| h.compare_exchange(0, f as usize, Ordering::Release, Ordering::Relaxed).map_or_else(|old| old == f as usize, |_| true);
+    assert!(BEFORE_REBOOT.iter().any(put), "syscall: too many hooks before the reboot");
 }
 
 /// 電源を切る / 再起動する (PSCI)
@@ -3222,11 +3228,13 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
         CMD_RESTART => false,
         _ => return Err(crate::why::inval()),
     };
-    let f = BEFORE_REBOOT.load(Ordering::Acquire);
-    if f != 0 {
-        // SAFETY: before_reboot が fn() だけを置く
-        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(f) };
-        f();
+    for h in &BEFORE_REBOOT {
+        let f = h.load(Ordering::Acquire);
+        if f != 0 {
+            // SAFETY: before_reboot が fn() だけを置く
+            let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(f) };
+            f();
+        }
     }
     // 眠って書くあいだは、ほかの CPU が動く (終わりかけのプロセスが、閉じたファイルや消したが使っていたもの (orphan) を
     // 片づける)。その変わったものも書くように、さいごにもう一度、大きなロックを持ったまま (そのあいだはほかは動かない)。

@@ -257,6 +257,27 @@ fn ignored(p: &Proc, sig: i32) -> bool {
     a.handler == SIG_IGN || (a.handler == SIG_DFL && matches!(default_action(sig), Default::Ignore))
 }
 
+/// PID の namespace の 1 番に届かないシグナルか (Linux の SIGNAL_UNKILLABLE): 受けると言っていないもの。KILL と STOP は、中から送られた
+/// ものだけ (外からと、カーネルからのものは届く)。中のものが、入れものの 1 番を止めて、みなを終わらせることのないように
+fn shielded(t: &Proc, sig: i32, info: &SigInfo) -> bool {
+    if !t.ns_init || action(t, sig).handler != SIG_DFL {
+        return false;
+    }
+    if bit(sig) & UNBLOCKABLE == 0 {
+        return true;
+    }
+    // 送った人は、いまのプロセス (si_code が 0 以下で、タイマーでないもの)
+    let from_outside = info.code <= 0 && info.code != SI_TIMER && !crate::ns::sees(t);
+    !(info.code == SI_KERNEL || from_outside)
+}
+
+/// かならず受けさせるもの (フォールトなど) で終わる 1 番は、もう守らない (Linux の force_sig_info_to_task)
+fn unshield(t: &mut Proc, sig: i32) {
+    if t.ns_init && t.ptracer == 0 && action(t, sig).handler == SIG_DFL {
+        t.ns_init = false;
+    }
+}
+
 /// ブロックしているか無視しているか (端末が SIGTTIN / SIGTTOU の代わりに EIO を返す)
 pub fn blocked_or_ignored(p: &Proc, sig: i32) -> bool {
     p.sig_mask & bit(sig) != 0 || action(p, sig).handler == SIG_IGN
@@ -269,7 +290,7 @@ pub fn fatal_pending(p: &Proc) -> bool {
     if p.ptracer != 0 {
         return pend & bit(SIGKILL) != 0;
     }
-    (1..NSIG as i32).any(|s| pend & bit(s) != 0 && action(p, s).handler == SIG_DFL && matches!(default_action(s), Default::Terminate))
+    (1..NSIG as i32).any(|s| pend & bit(s) != 0 && action(p, s).handler == SIG_DFL && matches!(default_action(s), Default::Terminate) && (!p.ns_init || s == SIGKILL))
 }
 
 /// いま受け取れるシグナルがあるか (sleep を中断する)。cgroup.freeze で凍らせるように言われたものも (Linux の
@@ -558,8 +579,15 @@ fn queue(t: &mut Proc, sig: i32, info: SigInfo, shared: bool) {
     if t.tgid == 1 && action(t, sig).handler == SIG_DFL {
         return;
     }
+    // カーネルが自分に出したフォールトなど
+    if info.code > 0 && bit(sig) & SYNCHRONOUS != 0 {
+        unshield(t, sig);
+    }
+    let shielded = shielded(t, sig, &info);
     if sig == SIGKILL {
-        proc::kill_group(t.tgid, sig);
+        if !shielded {
+            proc::kill_group(t.tgid, sig);
+        }
         return;
     }
     // SIGCONT は無視されていても、止まっているグループを動かす。
@@ -572,7 +600,7 @@ fn queue(t: &mut Proc, sig: i32, info: SigInfo, shared: bool) {
     let b = bit(sig);
     // ブロックされていない無視されるシグナルは捨てる
     // 無視するものは捨てる (ptrace されていれば tracer に見せる: Linux の sig_ignored)
-    if t.sig_mask & b == 0 && ignored(t, sig) && t.ptracer == 0 {
+    if t.sig_mask & b == 0 && (shielded || ignored(t, sig)) && t.ptracer == 0 {
         return;
     }
     // もう来ているなら、はじめのものの情報を残す (Linux の legacy_queue: ふつうのシグナルは 2 つめを捨てる)。スレッドに
@@ -758,6 +786,7 @@ pub fn force(sig: i32, info: SigInfo) {
         }
         set_mask(p, p.sig_mask & !b);
     }
+    unshield(p, sig);
     p.sig_pending |= b;
     p.sig_info[sig as usize] = info;
 }
@@ -997,6 +1026,8 @@ fn deliver_now(tf: &mut TrapFrame, interrupted: Option<Restart>) {
         let a = action(p, sig);
         match a.handler {
             SIG_IGN => continue,
+            // ブロックしているあいだに来たものと、tracer の入れたもの
+            SIG_DFL if p.ns_init && bit(sig) & UNBLOCKABLE == 0 => continue,
             SIG_DFL => match default_action(sig) {
                 Default::Ignore => continue,
                 Default::Terminate => {
@@ -1348,10 +1379,10 @@ pub fn rt_sigsuspend(set: usize) -> R {
     p.saved_mask = Some(p.sig_mask);
     set_mask(p, new);
     loop {
-        if deliverable(proc::current()) {
+        // 殺されるとき (killed: ほかのスレッドの exit_group、PID の namespace の 1 番の終わり) は、シグナルがなくても出る
+        if deliverable(proc::current()) || proc::sleep_until(0, 0).is_err() {
             return Err(-EINTR);
         }
-        proc::sleep_until(0, 0).ok();
     }
 }
 

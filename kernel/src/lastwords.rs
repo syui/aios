@@ -4,8 +4,9 @@
 //   netconsole=[PORT]@[IP]/[eth0],[PORT]@IP/[MAC]
 //                       落ちたときに、記録の終わりを UDP で送る (Linux の oops_only。送るのは net.rs: register)
 //   softlockup_panic=1  大きなロックを 20 秒はなさない CPU があれば、落ちたことにする (そうでなければ、知らせるだけ)
+// panic と softlockup_panic は、動いているあいだも /proc/sys/kernel の同じ名前で変えられる
 use crate::spinlock::SpinLock;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 /// 落ちた CPU (番号 + 1)。0 ならだれも落ちていない
 static BY: AtomicUsize = AtomicUsize::new(0);
@@ -109,9 +110,38 @@ pub fn run(say: impl Fn()) -> ! {
     }
 }
 
-/// panic=N の秒数 (負なら 0)。言われていないか 0 なら None
+/// kernel.panic と kernel.softlockup_panic に書いた値 (i64::MIN なら、まだだれも書いていない: コマンドラインのもの)
+static PANIC: AtomicI64 = AtomicI64::new(i64::MIN);
+static LOCKUP: AtomicI64 = AtomicI64::new(i64::MIN);
+
+fn knob(set: &AtomicI64, arg: &str) -> i64 {
+    match set.load(Ordering::Relaxed) {
+        i64::MIN => crate::dtb::arg(arg).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0) as i64,
+        n => n,
+    }
+}
+
+/// /proc/sys/kernel/panic (秒。負なら、すぐ。0 なら止まったまま)
+pub fn panic_timeout() -> i64 {
+    knob(&PANIC, "panic")
+}
+
+pub fn set_panic_timeout(n: i32) {
+    PANIC.store(n as i64, Ordering::Relaxed);
+}
+
+/// /proc/sys/kernel/softlockup_panic
+pub fn softlockup_panic() -> bool {
+    knob(&LOCKUP, "softlockup_panic") == 1
+}
+
+pub fn set_softlockup_panic(on: bool) {
+    LOCKUP.store(on as i64, Ordering::Relaxed);
+}
+
+/// panic のあと起こしなおすまでの秒数 (負なら 0)。言われていないか 0 なら None
 fn wait_secs() -> Option<u64> {
-    let n: i64 = crate::dtb::arg("panic")?.parse().ok()?;
+    let n = panic_timeout();
     (n != 0).then_some(n.max(0) as u64)
 }
 
@@ -152,7 +182,7 @@ impl Watch {
             return;
         }
         let cpu = holder - 1;
-        if crate::dtb::arg("softlockup_panic") != Some("1") {
+        if !softlockup_panic() {
             println!("watchdog: BUG: soft lockup - CPU#{} stuck for {}s!", cpu, STUCK_NS / 1_000_000_000);
             return;
         }

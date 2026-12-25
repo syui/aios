@@ -20,9 +20,10 @@
 #   test/vm.py shot FILE.png       画面を撮る (png は ImageMagick の convert があれば。なければ .ppm)
 #   test/vm.py put LOCAL REMOTE    ファイルを中へ (16 KB までは gzip と base64 でシリアルから、大きいものは http と fetch で)
 #   test/vm.py get REMOTE LOCAL    中のファイルを外へ (gzip と base64 を 1 行にしてシリアルで。sha256 を中と外でくらべる。16 MB まで)
-#   test/vm.py reboot [-t SEC] [--reset-after SEC] [--choose TEXT]
+#   test/vm.py reboot [-t SEC] [--reset-after SEC] [--choose TEXT] [--through-panic]
 #                                  中で sudo reboot して、またプロンプトまで待つ。--reset-after の秒で来なければ
-#                                  QEMU をリセットする (止まった新しいカーネルの電源を入れなおすかわり)
+#                                  QEMU をリセットする (止まった新しいカーネルの電源を入れなおすかわり)。
+#                                  --through-panic は、カーネルが落ちても待ちつづける (panic=N で起きなおすとき)
 #   test/vm.py mon 'CMD'           QEMU のモニタへ
 #   test/vm.py log [N]             シリアルの終わりの N 行 (既定 40)
 #   test/vm.py status / stop
@@ -311,7 +312,7 @@ class Serve:
             res['more'] = size - got
         return res
 
-    def reboot(self, timeout, reset_after=None, choose=None):
+    def reboot(self, timeout, reset_after=None, choose=None, through_panic=False):
         # 中で sudo reboot して、またプロンプトまで待つ。reset_after 秒で来なければ QEMU をリセットする (新しいカーネルが
         # 止まったとき、人が電源を入れなおすかわり。aiboot は前のカーネルで起こしなおす)
         t0 = time.time()
@@ -336,7 +337,7 @@ class Serve:
                 return {'ready': False, 'error': 'no menu entry with %r' % choose, 'menu': menu[-800:]}
             chose = hit[0][1]
             os.write(self.m, hit[0][0].encode())
-        pat = re.compile(PROMPT.pattern + b'|' + PANIC.pattern)
+        pat = PROMPT if through_panic else re.compile(PROMPT.pattern + b'|' + PANIC.pattern)
         reset = False
         while True:
             left = timeout - (time.time() - t0)
@@ -542,7 +543,7 @@ def serve(www):
             elif op == 'mon':
                 r = {'out': monitor(req['cmd'], req.get('wait', 0.5))}
             elif op == 'reboot':
-                r = vm.reboot(req.get('timeout', 180), req.get('reset_after'), req.get('choose'))
+                r = vm.reboot(req.get('timeout', 180), req.get('reset_after'), req.get('choose'), req.get('through_panic', False))
             elif op == 'stop':
                 vm.stop()
                 r = {'stopped': True}
@@ -724,12 +725,13 @@ def main():
     elif op == 'mon':
         print(ask({'op': 'mon', 'cmd': a[1]})['out'])
     elif op == 'reboot':
-        # test/vm.py reboot [-t SECS] [--reset-after SECS]
+        # test/vm.py reboot [-t SECS] [--reset-after SECS] [--choose TEXT] [--through-panic]
         req = {'op': 'reboot', 'timeout': float(a[a.index('-t') + 1]) if '-t' in a else 180}
         if '--reset-after' in a:
             req['reset_after'] = float(a[a.index('--reset-after') + 1])
         if '--choose' in a:
             req['choose'] = a[a.index('--choose') + 1]
+        req['through_panic'] = '--through-panic' in a
         r = ask(req)
         print(json.dumps(r))
         sys.exit(0 if r.get('ready') else 1)

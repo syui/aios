@@ -1,5 +1,6 @@
 // aios の状態の木 (aios get、doc/tools.md の「状態の木 (aios get)」)。/proc /etc /var/lib/aipkg などから集めて 1 つの JSON にする。
 // 読むだけなので root でなくてよい (読めないものは入れない)
+use crate::trial;
 use serde_json::{Map, Value, json};
 use std::fs;
 
@@ -418,27 +419,21 @@ fn users() -> Value {
 
 // ---- boot ----
 
-/// 起動の一覧 (systemd-boot と同じ entry)
-pub const BOOT_ENTRIES: &str = "/boot/loader/entries";
-
-/// 試している新しいカーネルの entry (aios install kernel が作る aios-new+LEFT-DONE.conf。systemd-boot と aiboot が
-/// 起動のたびに名前の数を進める): ファイルの名前と、残りと済んだ回数 (数えの名前でなければ None)
-pub fn boot_new_entry() -> Option<(String, Option<(u64, u64)>)> {
-    let mut names: Vec<String> = fs::read_dir(BOOT_ENTRIES).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    names.into_iter().find_map(|n| {
-        let lower = n.to_ascii_lowercase();
-        let stem = lower.strip_suffix(".conf")?;
-        if stem == "aios-new" {
-            return Some((n, None));
-        }
-        let rest = stem.strip_prefix("aios-new+")?;
-        let tries = match rest.split_once('-') {
-            Some((l, d)) => (l.parse().ok()?, d.parse().ok()?),
-            None => (rest.parse().ok()?, 0),
-        };
-        Some((n, Some(tries)))
-    })
+/// 新しいカーネルを試した最後の起動の結果 (aiosd が残したもの。なければ null)
+fn boot_last() -> Value {
+    aiosd_log()
+        .into_iter()
+        .rev()
+        .find(|r| r["req"]["op"] == "boot")
+        .map(|r| {
+            let mut l = json!({ "t": r["t"], "result": r["req"]["result"], "status": r["status"] });
+            // 新しいカーネルで起動しなかったわけ (unfinished / load / chosen)
+            if !r["req"]["why"].is_null() {
+                l["why"] = r["req"]["why"].clone();
+            }
+            l
+        })
+        .unwrap_or_default()
 }
 
 fn boot() -> Value {
@@ -448,25 +443,17 @@ fn boot() -> Value {
         v.into_iter().map(Value::from).collect()
     };
     let kernels: Vec<Value> = list("/boot").into_iter().filter(|n| n.as_str().is_some_and(|s| s.starts_with("Image"))).collect();
-    let new = boot_new_entry();
+    let new = trial::entry();
     // boot counting (doc/tools.md の「改造」): new は試している新しいカーネルの entry、try はその残りの回数
     // (どちらも試していなければ null)。last は aiosd が残した最後の起動の結果
-    let last = aiosd_log().into_iter().rev().find(|r| r["req"]["op"] == "boot").map(|r| {
-        let mut l = json!({ "t": r["t"], "result": r["req"]["result"], "status": r["status"] });
-        // 新しいカーネルで起動しなかったわけ (unfinished / load / chosen)
-        if !r["req"]["why"].is_null() {
-            l["why"] = r["req"]["why"].clone();
-        }
-        l
-    });
     json!({
         "esp": "/boot",
         "kernels": kernels,
-        "entries": list(BOOT_ENTRIES),
+        "entries": list(trial::ENTRIES),
         "new": new.as_ref().map(|n| n.0.clone()),
         "try": new.and_then(|n| n.1).map(|t| t.0),
-        "prev": fs::metadata("/boot/Image.prev").is_ok(),
-        "last": last,
+        "prev": fs::metadata(trial::PREV).is_ok(),
+        "last": boot_last(),
     })
 }
 
@@ -662,11 +649,21 @@ fn health() -> Value {
         cs.push(check("heat", if hot || h.loud().is_some() { "warn" } else { "ok" }, h.text(), "aish: procs; grep . /sys/class/hwmon/hwmon*/*_input; grep fan_loud /var/log/aiwatch.service.log"));
     }
 
-    // 起動: 試している新しいカーネル
-    match boot_new_entry() {
-        Some((e, tries)) => cs.push(check("boot", "info", format!("trying a new kernel ({}{}); aiosd keeps it once it boots", e, tries.map_or(String::new(), |t| format!(", {} tries left", t.0))), "aios get boot")),
-        None => cs.push(check("boot", "ok", "no kernel on trial".into(), "")),
-    }
+    // 起動: 試している新しいカーネル、起動しなくて前のものに戻ったもの、入れたのにまだ使っていないもの
+    let (running, _, _) = uname();
+    let pkg = installed().get("aikernel").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+    let last = boot_last();
+    let why = last["why"].as_str().unwrap_or("");
+    cs.push(if let Some((e, tries)) = trial::entry() {
+        let left = tries.map_or(String::new(), |t| format!(", {} tries left", t.0));
+        check("boot", "info", format!("a new kernel is on trial ({}{}): the next boot starts it, and aiosd keeps it if it comes up", e, left), "sudo reboot; aios get boot; aios install kernel --revert (to drop it)")
+    } else if pkg.is_empty() || running.ends_with(&pkg) {
+        check("boot", "ok", "no kernel on trial".into(), "")
+    } else if matches!(why, "unfinished" | "load") {
+        check("boot", "warn", format!("the new kernel did not come up ({}); running {}, but the package is aikernel {}", why, running, pkg), &format!("aios get boot.last; to try it again: aios install kernel /var/cache/aipkg/aikernel-{}-{}.pkg.tar.zst", pkg, std::env::consts::ARCH))
+    } else {
+        check("boot", "info", format!("running {}, but the package is aikernel {}", running, pkg), "a reboot starts /boot/Image; aios get boot")
+    });
 
     // ファイアウォール: 確かめ待ち (aios confirm しなければ戻る)、aios の外で変えたもの
     let fw = firewall();

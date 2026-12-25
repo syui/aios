@@ -2,11 +2,15 @@
 // Linux のディストリビューションと同じく、システムの一覧がすべて。組みこみの webpki-roots は、そのファイルがない
 // (入れる前や、ほかの OS) か、1 つも読めないときだけ
 use crate::http::{self, ReadWrite, Url};
+use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io;
 use std::sync::Arc;
+
+#[path = "pqkx.rs"]
+mod pqkx;
 
 const CA_FILE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
@@ -22,8 +26,11 @@ fn config() -> io::Result<Arc<ClientConfig>> {
     if roots.is_empty() {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
+    // 鍵の交換は、耐量子のもの (pqkx.rs) が先。はじめに送る鍵は 1 つめのものだけで、それを持たない相手は、つづきから選んで
+    // 聞きなおす (1 往復ふえる)。耐量子のない相手とは P-384 から
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![pqkx::X25519MLKEM768, pqkx::SECP384R1MLKEM1024, SECP384R1, X25519, SECP256R1];
+    let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_root_certificates(roots)

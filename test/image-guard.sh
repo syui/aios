@@ -71,6 +71,15 @@ p small run -m 1m $I true &
 p bad run -m 5x $I true &
 p order run --ulimit nofile=9:3 $I true &
 (
+  # 受けると言っていない 1 番も、外からの TERM ですぐ止まる
+  $A $I sleep 96 &
+  a=$!
+  sleep 2
+  kill -TERM $a
+  wait $a
+  echo "rc $?" > term1.out
+) &
+(
   $A --init $I sleep 97 &
   a=$!
   sleep 2
@@ -99,6 +108,7 @@ if [ -n "$NG" ]; then
   p published r/bin/netgate say 127.0.0.1 7100
   p inner r/bin/netgate say 127.0.0.1 80
   p taken run -p 7100:81 $I true
+  p one run $I netgate kill1
   p nolink run $I sh -c 'netgate say 127.0.0.1 7101; netgate say 127.0.0.1 7102; netgate say 10.1.2.3 80; netgate say 169.254.169.254 80'
   p link run --link 7101:7101 --link 7102:5432 $I sh -c 'netgate say 127.0.0.1 7101; netgate say 127.0.0.1 5432'
   p host run --net host $I netgate say 127.0.0.1 7101
@@ -159,10 +169,36 @@ EOF
   sleep 1
   p c-page2 r/bin/netgate say 127.0.0.1 7103
   for f in /proc/[0-9]*/cmdline; do tr '\0' ' ' < $f 2>/dev/null; echo; done | grep -c '^sleep 96' > c-left.out
+  # もう一度の up -d: web は変わり、extra は新しく (volume に image の /bin の中身)、flaky はなくなり、db は動いたまま
+  $C exec -T db touch /tmp/same
+  p c-same $C up -d
+  sed -e 's/exec netgate serve 80 page/netgate say extra 5433; exec netgate serve 80 new/' -e '/^  flaky:/,/^    command:/d' \
+    -e 's/^    depends_on: .*/    depends_on: {db: {condition: service_healthy}, extra: {condition: service_started}}/' c/compose.yml > c/next.yml
+  cat > c/more.yml <<EOF
+services:
+  extra:
+    image: $D/l
+    command: sh -c 'netgate echo 5433 & exec netgate serve 5433 more'
+    volumes: ["bin:/bin:ro"]
+    ports: ["127.0.0.1:7104:5433/udp"]
+EOF
+  O=$C
+  C="$A compose -p guard -f c/next.yml -f c/more.yml"
+  p c-change $C up -d
+  sleep 1
+  p c-page3 r/bin/netgate say 127.0.0.1 7103
+  p c-kept $C exec -T db ls /tmp/same
+  p c-udp $C exec -T web netgate ask extra 5433
+  p c-udp2 r/bin/netgate ask 127.0.0.1 7104
+  p c-orphans $C up -d --remove-orphans
+  p c-ps2 $C ps
+  printf 'services: {extra: {image: %s/none}}\n' $D > c/more.yml
+  p c-wrong $C up -d
+  p c-page4 r/bin/netgate say 127.0.0.1 7103
   grep -l 's3 cret' /proc/[0-9]*/cmdline > c-leak.out 2>/dev/null
-  p c-down $C down
-  p c-logs $C logs web
-  p c-flaky $C logs flaky
+  p c-down $O down
+  p c-logs $O logs web
+  p c-flaky $O logs flaky
   p c-gone $C ps
   p c-closed r/bin/netgate say 127.0.0.1 7103
   printf 'services: {a: {image: x, privileged: true}}\n' > c/bad.yml
@@ -198,10 +234,12 @@ t too-small "$(tail -1 small.out)" "rc 125"
 t bad-size "$(tail -1 bad.out)" "rc 2"
 t bad-ulimit "$(tail -1 order.out)" "rc 2"
 t term "$(o term)" "rc 143"
+t term-no-init "$(o term1)" "rc 143"
 t orphan "$(o orphan)" 0
 if [ -n "$NG" ]; then
   t publish "$(o published)" "$(printf 'published\nrc 0')"
   t publish-only "$(o inner)" "$(printf 'refused\nrc 1')"
+  t first-is-safe "$(o one)" "$(printf 'alive 2\nalive 1\nrc 0')"
   t publish-taken "$(tail -1 taken.out)" "rc 125"
   t net-closed "$(head -4 nolink.out)" "$(printf 'refused\nrefused\nunreachable\nunreachable')"
   t link "$(o link)" "$(printf 'outside\nsecond\nrc 0')"
@@ -213,12 +251,17 @@ if [ -n "$NG" ]; then
   t compose-names "$(cut -d '|' -f 2- c-logs.out | head -4)" "$(printf ' rows\n unknown host\n hello s3 cret me-x\n web')"
   t compose-no-fds "$(cut -d '|' -f 2- c-logs.out | sed -n 5p | tr -d " ")" 10
   t compose-ps "$(tr -s ' ' < c-ps.out | grep -E '^(db|web|flaky) ' | cut -d ' ' -f 1-3 | sed 's/ [0-9]*s$//')" "$(printf 'db running (healthy)\nflaky exited (3)\nweb running')"
-  t compose-restart "$(grep -c 'exited with code 3' c-flaky.out)" 3
-  t compose-twice "$(grep -c 'already running' c-again.out)$(tail -1 c-again.out)" "1rc 1"
+  t compose-restart "$(sed -n 's/.*exited with code //p' c-flaky.out | head -3)" "$(printf '3, starting again in 100ms\n3, starting again in 200ms\n3')"
+  t compose-same "$(grep -v 'flaky: was not running' c-again.out)$(grep -v flaky c-same.out)" "rc 0rc 0"
+  t compose-change "$(o c-change)" "$(printf 'aibox compose: extra: new\naibox compose: web: changed\naibox compose: flaky: not in the file any more, and left as it is (--remove-orphans stops it)\naibox compose: db: cannot reach extra until it starts again (aibox compose restart db)\nrc 0')"
+  t compose-changed "$(o c-page3)$(o c-kept)" "$(printf 'new\nrc 0/tmp/same\nrc 0')"
+  t compose-udp "$(o c-udp)$(o c-udp2)" "$(printf '172.18.0.5\nrc 0172.17.0.1\nrc 0')"
+  t compose-orphans "$(tail -1 c-orphans.out)$(grep -c flaky c-ps2.out)$(grep -c running c-ps2.out)" "rc 004"
+  t compose-wrong "$(tail -1 c-wrong.out)$(o c-page4)" "$(printf 'rc 1new\nrc 0')"
   t compose-no-secret-in-args "$(o c-leak)" ""
   t compose-volumes "$(cat c/data/y)" x
   t compose-down "$(o c-down)$(tail -1 c-gone.out)$(tail -1 c-closed.out)" "rc 0rc 1rc 1"
-  t compose-stops "$(grep -c 'exited with code 143' c-logs.out)" 2
+  t compose-stops "$(grep -c 'exited with code 143' c-logs.out)" 3
   t compose-exec "$(o c-exec)" "$(printf 'ping\n1000\ndb\nrc 9')"
   t compose-no-args "$(o c-args)" "$(printf 'aibox-init\nrc 0')"
   t compose-exec-stopped "$(tail -1 c-noexec.out)" "rc 125"

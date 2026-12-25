@@ -54,6 +54,7 @@ pub fn alike(nr: u64) -> u64 {
         POLL => PPOLL,
         SELECT => PSELECT6,
         EPOLL_CREATE => EPOLL_CREATE1,
+        PAUSE => RT_SIGSUSPEND,
         _ => nr,
     }
 }

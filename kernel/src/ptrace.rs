@@ -177,7 +177,7 @@ pub fn ptrace(req: u64, pid: i32, addr: usize, data: usize) -> R {
         // KILL と INTERRUPT は止まっていなくても
         PTRACE_KILL => {
             let t = traced(t, false)?;
-            signal::send_thread(t, SIGKILL, SigInfo::ZERO);
+            signal::send_thread(t, SIGKILL, SigInfo::from(signal::SI_KERNEL));
             return Ok(0);
         }
         PTRACE_INTERRUPT => {

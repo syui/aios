@@ -208,6 +208,7 @@ image ごとに NET を分け、頼んだ口だけをあける (user/src/lib/net
 ```sh
 aibox -p 8080:3000 --image IMAGE                  # 外の 8080 を中の 3000 へ (docker の -p と同じ。0.0.0.0 に)
 aibox -p 127.0.0.1:5432:5432 --image POSTGRES     # この機械の中からだけ
+aibox -p 53:53 -p 53:53/udp --image DNS           # UDP も (LAN の人には、聞かれた分だけ答えられる)
 aibox --link 5432:5432 --image APP                # 中の 127.0.0.1:5432 が、この機械の 127.0.0.1:5432 (上の Postgres) に
 aibox --allow 192.168.1.20:9000 --image APP       # LAN の 1 つへ (IP[/N][:PORT])
 aibox --net none --image APP                      # どこへも出ない (--no-net も同じ。-p、--link、--allow は効く)
@@ -223,7 +224,7 @@ aibox --net host --image APP                      # 分けない
 - 出るものも入るものも、この機械のファイアウォール (nftables) を通る
 - つながった相手には、127.0.0.1 からでなく 172.17.0.2 (外からのものは 172.17.0.1) から来たように見える: 「この機械の中からなら
   パスワードを聞かない」もの (redis の protected-mode、PostgreSQL の `127.0.0.1 trust`) が、image を本人とまちがえない
-- まだ: UDP の `-p`、IPv6 (どちらも todo の image-net-rest)。`ss` には、`-p` の口が出ない
+- まだ: IPv6 (todo の image-net-rest)。`ss` には、`-p` の口が出ない
 
 ### compose.yml (aibox compose)
 
@@ -232,6 +233,7 @@ docker の compose.yml を、書きなおさずに動かす。docker も root �
 ```sh
 aibox compose up                    # いまのところの compose.yml (と compose.override.yml)。Ctrl-C で止まる
 aibox compose up -d                 # うしろで。みな起きたら (depends_on の condition も見て) もどる
+                                    # 動いているあいだにもう一度すると、変わったサービスだけ起こしなおす
 aibox compose -f deploy.yml -f hardening.yml -p at up -d
 aibox compose ps                    # 動いているか、healthcheck、起こしなおした回数、口
 aibox compose logs -f -n 100 web    # 出力
@@ -245,20 +247,25 @@ aibox compose down
   PostgreSQL と redis と node の束 (x86_64 の実機、2026-12-25): `up -d` が healthcheck まで待って 1.1 秒、`down` が 0.16 秒
 - サービスどうしは、同じ `networks` にいれば名前 (サービスの名前、`hostname`、`container_name`、`aliases`) でつながる。
   NET はサービスごとに分かれ、中継もブリッジもなく、カーネルの口でじかに (doc/net.md の「分けた NET の口」)。
-  127.0.0.1 だけで listen しているものにはとどかない。名前は中の /etc/hosts にある (UDP はまだ)。
+  127.0.0.1 だけで listen しているものにはとどかない。名前は中の /etc/hosts にある。
   外からは `ports` だけ。LAN や、この機械のほかのサービスへは `x-aios: {allow: ["192.168.1.20:9000"], link: ["5432:5432"]}`
 - 起こす順は `depends_on` (service_started、service_healthy、service_completed_successfully)、止める順はその逆。止めるのは image の
   StopSignal (`stop_signal`) で、`stop_grace_period` (10 秒) をすぎたら SIGKILL
+- もう一度の `up -d` は、いまのファイルと環境で読みなおし、新しいサービスを足し、変わったもの (image を取りなおしたものも) を止めて
+  起こし、止まっていたものを起こす。ほかは動いたまま。`restart`、`depends_on`、`stop_grace_period`、`logging` だけの変わりなら、
+  起こしなおさずに入れかわる。読めない、image がないなどなら、何も変えずに断る。ファイルからなくなったものは、そのまま動く
+  (`--remove-orphans` で止める)。動いたままのものは、あとから足したサービスへは、起こしなおすまでとどかない (出てよいところは、
+  起こすときに決まり、あとで広げられない): どれがそうかを言う。はじめの `up` のあとは、1 つがしくじっても、ほかは止めない
 - `restart` は docker と同じ (0.1 秒から倍に、60 秒まで。10 秒より長く動けばはじめから)。`healthcheck` は書いてなければ image のもの。
   サービスはいつも小さな 1 番 (`--init` と同じもの) の下で動き、healthcheck と `exec` のコマンドは、その 1 番が、サービスと同じ守り
   (cap なし、seccomp、landlock、上限) の中で動かす。`init: false` と書けば、コマンドが 1 番になる (exec はできない)
 - 出力は `~/.local/share/ai.syui.os/compose/PROJECT/NAME.log` (`logging` の max-size と max-file で回す。言わなければ 10 MB を 2 つ)。
-  名前のついた `volumes` も、そこの volumes/ に
+  名前のついた `volumes` も、そこの volumes/ に (作るときに、image のそのパスの中身を写す。`nocopy` なら写さない)
 - `environment` と `env_file` (docker compose と同じ読みかた) は、memfd で渡す: コマンドの引数は、だれにでも見えるので
-- できないことは、だまって飛ばさずに断る: `privileged`、`devices`、`cap_add`、`network_mode: service:X`、UDP の `ports`、知らないキー。
+- できないことは、だまって飛ばさずに断る: `privileged`、`devices`、`cap_add`、`network_mode: service:X`、知らないキー。
   image は作らない (`build` のあるものは、置き場になければ断る。registry の同じ名前のものを、まちがえて動かさないように)
 - docker とちがうところ: 根は `read_only` と書かなくても読むだけ。中の人は 1 人だけ (root で起きてから chown や gosu で
-  変わる image は、`user:` で言う: 公式の postgres なら `user: "70:70"`)。`up` をもう一度しても、変わったところだけ起こしなおすことはしない
+  変わる image は、`user:` で言う: 公式の postgres なら `user: "70:70"`)
 - 起動のときに動かすなら、service の unit の ExecStart に (`User=ai`、`ExecStart=/usr/bin/aibox compose -f /home/ai/web/compose.yml up`)
 
 ### 守り
@@ -277,7 +284,7 @@ docker/compose.yml に書いてある守りが、`aibox --image` では何も言
 | `pids_limit` | `--pids-limit 128` | 2048 |
 | `cpus` | `--cpus 1.0` | 限りなし |
 | `ulimits` | `--ulimit nofile=1024[:HARD]` | core だけ 0 |
-| `init: true` | `--init` | なし (CMD が中の 1 番) |
+| `init: true` | `--init` | なし (CMD が中の 1 番: 中からは KILL でも止められない。TERM や Ctrl-C を受けると言っていない CMD は、aibox がかわりにすぐ止める。docker は 10 秒待つ) |
 | `ports` | `-p [IP:]HOST:PORT` | 外からは入れない |
 | `networks` | `--link`、`--allow`、`--net` (compose なら名前で) | 分ける。インターネットへは出られ、この機械のサービスと LAN にはとどかない |
 | `healthcheck`、`restart`、`depends_on` | `aibox compose` (上) | |

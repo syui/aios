@@ -143,6 +143,7 @@ mod sound;
 mod module;
 mod vdsoelf;
 mod vm;
+mod watchdog;
 mod why;
 mod usb;
 mod whylog;
@@ -349,6 +350,8 @@ pub extern "C" fn kmain() -> ! {
     hwrng::init();
     // /dev/uhid (Bluetooth の装置)
     uhid::init();
+    // /dev/watchdog (ソフトの番犬。softdog.soft_active_on_boot=1 なら、ここから数える)
+    watchdog::init();
     vm::register_sleepy_sync(fuse::sync_fs);
     syscall::register_cgroup_fd(cgroup::into_cgroup);
     // fork とスレッドを作る前に pids.max を (cgroup v2 の pids controller)

@@ -23,8 +23,9 @@ pub enum Mode {
 #[derive(Default)]
 pub struct Net {
     pub mode: Mode,
+    /// 外の番地とポート、中のポート、UDP か
+    pub publish: Vec<((Ipv4Addr, u16, u16), bool)>,
     /// 外の番地とポート、中のポート
-    pub publish: Vec<(Ipv4Addr, u16, u16)>,
     pub link: Vec<(Ipv4Addr, u16, u16)>,
     /// 番地、prefix の長さ、ポート (0 はどれでも)
     pub allow: Vec<(Ipv4Addr, u8, u16)>,
@@ -41,6 +42,12 @@ pub fn port_pair(v: &str, ip: Ipv4Addr) -> Option<(Ipv4Addr, u16, u16)> {
         [a, h, c] => Some((a.parse().ok()?, p(h)?, p(c)?)),
         _ => None,
     }
+}
+
+/// [IP:]HOST:PORT[/tcp|/udp]
+pub fn published(v: &str) -> Option<((Ipv4Addr, u16, u16), bool)> {
+    let (v, proto) = v.split_once('/').unwrap_or((v, "tcp"));
+    Some((port_pair(v, Ipv4Addr::UNSPECIFIED)?, match proto { "tcp" => false, "udp" => true, _ => return None }))
 }
 
 /// IP[/N][:PORT]
@@ -68,13 +75,14 @@ impl Net {
 
     /// 分ける前に: 外の口を bind して持つ (使われていれば、できないと言う)。はじめの 1 つは、出るほうを頼むためのもの
     pub fn open(&self) -> Result<Vec<OwnedFd>, String> {
-        let sock = || {
-            let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        let sock = |udp: bool| {
+            let kind = if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM };
+            let s = unsafe { libc::socket(libc::AF_INET, kind | libc::SOCK_CLOEXEC, 0) };
             if s < 0 { Err(format!("socket: {}", std::io::Error::last_os_error())) } else { Ok(unsafe { OwnedFd::from_raw_fd(s) }) }
         };
-        let mut v = vec![sock()?];
-        for &(ip, port, _) in &self.publish {
-            let s = sock()?;
+        let mut v = vec![sock(false)?];
+        for &((ip, port, _), udp) in &self.publish {
+            let s = sock(udp)?;
             let mut a: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             a.sin_family = libc::AF_INET as _;
             a.sin_port = port.to_be();
@@ -119,7 +127,7 @@ impl Net {
         if let Some((d, _)) = &self.door {
             set(d, GATE_NET, &[]).map_err(|e| format!("network: {}", old(e)))?;
         }
-        for (&(ip, port, inner), s) in self.publish.iter().zip(&socks[1..]) {
+        for (&((ip, port, inner), _), s) in self.publish.iter().zip(&socks[1..]) {
             set(s, GATE_PORT, &(inner as u32).to_le_bytes()).map_err(|e| format!("-p {}:{}:{}: {}", ip, port, inner, old(e)))?;
         }
         Ok(())

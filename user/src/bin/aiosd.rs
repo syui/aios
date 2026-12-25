@@ -17,7 +17,8 @@
 //                          この口が閉じると、中のものをみな止めて片づける (../lib/cage.rs。aibox --image が使う)
 //     {"op":"kernel","action":"revert"}   試すのをやめる (試していなければ /boot/Image と /boot/Image.prev を入れかえる)
 // 起動したとき: 新しいカーネルを試していたら (systemd-boot と同じ boot counting。doc/tools.md の「改造」)、
-//   それで起動していれば (aios.new=1) /boot/Image にし (systemd-bless-boot の役)、ほかので起動していれば試すのをやめる
+//   それで起動していれば (aios.new=1) /boot/Image にし (systemd-bless-boot の役)、起動しなくてほかので起きていれば試すのを
+//   やめる (../lib/trial.rs。ap で上げたカーネルも同じ)
 //   答え: {"ok":true|false,"status":N,"out":"...","err":"..."}
 // だれが頼んだかは SO_PEERCRED で見る。変える操作は root と wheel のグループの人だけ。
 // したことは /var/log/aiosd.log に 1 行 1 つの JSON で残す。読むだけのこと (状態) は aios get が自分で集める
@@ -35,6 +36,8 @@ mod sysctl;
 #[path = "../lib/state.rs"]
 #[allow(dead_code)]
 mod state;
+#[path = "../lib/trial.rs"]
+mod trial;
 #[path = "../lib/unit.rs"]
 mod unit;
 
@@ -144,7 +147,7 @@ fn serve(c: UnixStream, pid: i32, uid: u32, seat: Seat) {
         let reply = if req["op"] == "box" { enter_box(&req, uid, pid, &mut held) } else { handle(&req, uid, pid) };
         // 入れものの口は、中のものが動いているあいだ開いたまま。頼みごとのつながりには数えない
         if held.is_some() {
-            seat = None;
+            drop(seat.take());
         }
         if writeln!(w, "{}", reply).and_then(|_| w.flush()).is_err() {
             break;
@@ -504,29 +507,38 @@ fn src_init() -> Result<String, String> {
     Ok(format!("{} (root:wheel 2775)\n", SRC))
 }
 
-// ESP (/boot) の中のカーネルと起動の一覧 (systemd-boot と同じ entry)
-const ENTRIES: &str = "/boot/loader/entries";
-const IMAGE: &str = "/boot/Image";
-const PREV: &str = "/boot/Image.prev";
-/// 試している新しいカーネル。entry は aios-new+LEFT-DONE.conf (state::boot_new_entry)
-const NEW: &str = "/boot/Image.new";
-/// 新しいカーネルを試す回数 (ローダーが起動のたびに名前の LEFT を減らし、0 になった entry はうしろに並ぶ)
-const NEW_TRIES: u32 = 1;
 /// 前の作りで aiboot が読んでいた、試す回数のファイル (いまは使わない)
 const OLD_TRY: &str = "/boot/loader/try";
 
-/// 起動したときに: 試していた新しいカーネルで起動できたか、ローダーがほかのもので起動したか
+/// この起動のことを、もう決めた (aiosd だけを起こしなおしたとき、次の起動を待っている entry をさわらないように)
+const BOOT_CHECKED: &str = "/run/aiosd.boot";
+
+/// 起動したときに (起動ごとに 1 度): 試していた新しいカーネルで起動できたか、ローダーがほかのもので起動したか
 fn boot_check() {
-    let _ = std::fs::remove_file(OLD_TRY);
-    let Some((_, tries)) = state::boot_new_entry() else {
-        // entry のない Image.new は、途中で止まった install の残り
-        let _ = std::fs::remove_file(NEW);
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(BOOT_CHECKED).is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
         return;
-    };
+    }
+    let _ = std::fs::remove_file(OLD_TRY);
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let words: Vec<&str> = cmdline.split_whitespace().collect();
-    let (msg, why, status) = if words.contains(&"aios.new=1") {
-        match promote() {
+    let new = words.contains(&"aios.new=1");
+    let Some((entry, tries)) = trial::entry() else {
+        // entry のない Image.new は、途中で止まった install の残り
+        let _ = std::fs::remove_file(trial::NEW);
+        if new {
+            trial::settle();
+        }
+        return;
+    };
+    // いまのカーネルも前に試したもの (aios.new=1) で、そのあと置いたつぎのものは、ローダーがまだ試していない (数えが進んで
+    // いない)。印を残さない前の版の aiosd から入れかわったときにここへ来る: 起動したことにせず、つぎの起動で試す
+    if new && matches!(tries, Some((1.., 0))) {
+        return trial::settle();
+    }
+    let (msg, why, status) = if new {
+        let r = trial::promote();
+        trial::settle();
+        match r {
             Ok(()) => ("the new kernel booted".to_string(), String::new(), 0),
             Err(e) => {
                 eprintln!("aiosd: {}", e);
@@ -539,12 +551,15 @@ fn boot_check() {
             if matches!(tries, Some((0, _))) { "unfinished" } else { "chosen" }.to_string()
         });
         let what = match why.as_str() {
-            "unfinished" => "the new kernel did not finish booting (it was tried, but aiosd did not start; reset went back)",
-            "load" => "the new kernel could not be loaded (the firmware's LoadImage failed: not a bootable Image)",
-            _ => "another entry was chosen in the boot menu (the new kernel was not tried)",
+            "unfinished" => "the new kernel did not finish booting (it was tried, but aiosd did not start); /boot/Image is the old one".to_string(),
+            "load" => "the new kernel could not be loaded (the firmware's LoadImage failed: not a bootable Image); /boot/Image is the old one".to_string(),
+            // まだ試していないので、だめとも言えない: 次の起動で試す (数える entry のふつうの決まり)
+            _ => format!("another entry was chosen in the boot menu; the new kernel is still on trial ({})", entry),
         };
-        cancel();
-        (format!("{}; /boot/Image is the old one", what), why, 1)
+        if why != "chosen" {
+            trial::cancel();
+        }
+        (what, why, 1)
     };
     println!("aiosd: {}", msg);
     let mut req = json!({ "op": "boot", "result": msg });
@@ -552,31 +567,6 @@ fn boot_check() {
         req["why"] = json!(why);
     }
     record(0, std::process::id() as i32, &req, status);
-}
-
-/// 試していた新しいカーネルで起動できた: /boot/Image にして (前のものは /boot/Image.prev と一覧の
-/// 「previous kernel」)、試す entry を消す。/boot/Image がないときを作らない (そこで電源が切れると起動できない) ように、前のものは
-/// 写してから
-fn promote() -> Result<(), String> {
-    if let Ok(old) = std::fs::read(IMAGE) {
-        // ESP に 4 つめは入らないかもしれないので、もっと前のものを先に消す
-        let _ = std::fs::remove_file(PREV);
-        config::file::put(PREV, old, None).map_err(|e| format!("{} -> {}: {}", IMAGE, PREV, e))?;
-    }
-    std::fs::rename(NEW, IMAGE).map_err(|e| format!("{} -> {}: {}", NEW, IMAGE, e))?;
-    prev_entry()?;
-    cancel();
-    Ok(())
-}
-
-/// 試すのをやめる: 試す entry と /boot/Image.new を消す (/boot/Image はそのまま)
-fn cancel() {
-    while let Some((name, _)) = state::boot_new_entry() {
-        if std::fs::remove_file(format!("{}/{}", ENTRIES, name)).is_err() {
-            break;
-        }
-    }
-    let _ = std::fs::remove_file(NEW);
 }
 
 /// カーネルの Image か、aikernel のパッケージ (.pkg.tar.zst) の中の boot/Image
@@ -597,68 +587,38 @@ fn kernel(action: &str, path: &str) -> Result<String, String> {
         "install" => {
             let new = read_kernel(path).map_err(|e| format!("{}: {}", path, e))?;
             image::check(&new).map_err(|e| format!("{}: {}", path, e))?;
-            cancel();
-            config::file::put(NEW, &new, None).map_err(|e| format!("{}: {}", NEW, e))?;
-            // sort-key があるので、残りがあるあいだは一覧の先頭 (default の aios* に当たる)。
-            // options は今の aios.conf と同じに、aiosd が見分けるための aios.new=1 を足す
-            let name = format!("aios-new+{}.conf", NEW_TRIES);
-            let text = format!("title   aios (new kernel)\nsort-key aios\nlinux   /Image.new\n{}options aios.new=1\n", options("aios.conf"));
-            std::fs::create_dir_all(ENTRIES).map_err(|e| format!("{}: {}", ENTRIES, e))?;
-            config::file::put(&format!("{}/{}", ENTRIES, name), text, None).map_err(|e| format!("{}/{}: {}", ENTRIES, name, e))?;
-            show_menu();
+            trial::can().map_err(|e| format!("cannot try a kernel here: {}", e))?;
+            trial::make_room(new.len() as u64);
+            config::file::put(trial::NEW, &new, None).map_err(|e| {
+                let _ = std::fs::remove_file(trial::NEW);
+                format!("{}: {}", trial::NEW, e)
+            })?;
+            let name = trial::stage()?;
             Ok(format!(
                 "{} <- {} ({} bytes), {}/{}. reboot to try it: if it boots, it becomes {} (the old one {}); if not, the next boot goes back to the old one\n",
-                NEW,
+                trial::NEW,
                 path,
                 new.len(),
-                ENTRIES,
+                trial::ENTRIES,
                 name,
-                IMAGE,
-                PREV
+                trial::IMAGE,
+                trial::PREV
             ))
         }
         "revert" => {
-            if state::boot_new_entry().is_some() {
-                cancel();
-                return Ok(format!("stopped trying the new kernel ({} removed). {} stays\n", NEW, IMAGE));
+            if trial::entry().is_some() {
+                trial::cancel();
+                return Ok(format!("stopped trying the new kernel ({} removed). {} stays\n", trial::NEW, trial::IMAGE));
             }
             // 書きかけの /boot/Image で起動することのないように、前のものは名前を変えて置く
-            let a = std::fs::read(IMAGE).map_err(|e| format!("{}: {}", IMAGE, e))?;
-            if !std::path::Path::new(PREV).exists() {
-                return Err(format!("{}: not there (nothing to revert to)", PREV));
+            let a = std::fs::read(trial::IMAGE).map_err(|e| format!("{}: {}", trial::IMAGE, e))?;
+            if !std::path::Path::new(trial::PREV).exists() {
+                return Err(format!("{}: not there (nothing to revert to)", trial::PREV));
             }
-            std::fs::rename(PREV, IMAGE).map_err(|e| format!("{} -> {}: {}", PREV, IMAGE, e))?;
-            config::file::put(PREV, &a, None).map_err(|e| format!("{}: {}", PREV, e))?;
-            Ok(format!("{} and {} swapped. reboot to use it\n", IMAGE, PREV))
+            std::fs::rename(trial::PREV, trial::IMAGE).map_err(|e| format!("{} -> {}: {}", trial::PREV, trial::IMAGE, e))?;
+            config::file::put(trial::PREV, &a, None).map_err(|e| format!("{}: {}", trial::PREV, e))?;
+            Ok(format!("{} and {} swapped. reboot to use it\n", trial::IMAGE, trial::PREV))
         }
         a => Err(format!("kernel: unknown action {:?} (install revert)", a)),
-    }
-}
-
-/// entry の options の行 (root= など) と initrd の行 (CPU のマイクロコード)
-fn options(entry: &str) -> String {
-    std::fs::read_to_string(format!("{}/{}", ENTRIES, entry))
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| matches!(l.split_whitespace().next(), Some("options" | "initrd")))
-        .map(|l| format!("{}\n", l))
-        .collect()
-}
-
-/// 起動の一覧に前のカーネルを出す (prev-aios.conf。default の aios* には当たらない名前)
-fn prev_entry() -> Result<(), String> {
-    std::fs::create_dir_all(ENTRIES).map_err(|e| format!("{}: {}", ENTRIES, e))?;
-    let text = format!("title   aios (previous kernel)\nlinux   /Image.prev\n{}", options("aios.conf"));
-    config::file::put(&format!("{}/prev-aios.conf", ENTRIES), text, None).map_err(|e| format!("{}: {}", ENTRIES, e))?;
-    show_menu();
-    Ok(())
-}
-
-/// 一覧が出るように、loader.conf の timeout 0 を 3 秒にする
-fn show_menu() {
-    let conf = "/boot/loader/loader.conf";
-    if let Ok(t) = std::fs::read_to_string(conf) {
-        let fixed: Vec<String> = t.lines().map(|l| if l.split_whitespace().collect::<Vec<_>>() == ["timeout", "0"] { "timeout 3".to_string() } else { l.to_string() }).collect();
-        let _ = config::file::put(conf, fixed.join("\n") + "\n", None);
     }
 }

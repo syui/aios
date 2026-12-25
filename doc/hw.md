@@ -79,7 +79,7 @@ acpi。
   /sys/dev/char の 5:N と 204:64、/dev/ttyAMA0 (コンソール)。ACPI (test/acpi-boot.sh) と DTB で手本の Linux と同じ
   (irq は aios の INTID で Linux は virq。of_node、VT の tty0 ...、古い疑似端末と devlink のほか)
 - misc の装置と hw_random (kernel/src/sysmisc.rs と hwrng.rs、Linux の drivers/char/misc.c と
-  drivers/char/hw_random/core.c): fuse (10:229)、hw_random (10:183)、loop-control (10:237) を
+  drivers/char/hw_random/core.c): fuse (10:229)、hw_random (10:183)、loop-control (10:237)、uhid (10:239)、watchdog (10:130) を
   /sys/devices/virtual/misc/NAME (dev、uevent、subsystem) に置き、/sys/class/misc と /sys/dev/char の 10:N は
   そこへのリンク。/dev/hwrng (600) はえらんでいる乱数の装置から読む (なければ ENODEV、書くために開くと EINVAL)。
   hw_random の rng_available、rng_current (none で外す、名前でえらぶ、ないものは ENODEV)、rng_selected、rng_quality

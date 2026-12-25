@@ -51,6 +51,8 @@ mod sysctl;
 mod place;
 #[path = "../lib/state.rs"]
 mod state;
+#[path = "../lib/trial.rs"]
+mod trial;
 #[path = "../lib/unit.rs"]
 mod unit;
 

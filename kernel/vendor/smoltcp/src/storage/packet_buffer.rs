@@ -43,6 +43,8 @@ impl<H> PacketMetadata<H> {
 pub struct PacketBuffer<'a, H: 'a> {
     metadata_ring: RingBuffer<'a, PacketMetadata<H>>,
     payload_ring: RingBuffer<'a, u8>,
+    /// aios: the packets and octets it may hold, if the storage follows what is in it (`sized`)
+    cap: Option<(usize, usize)>,
 }
 
 impl<'a, H> PacketBuffer<'a, H> {
@@ -58,6 +60,63 @@ impl<'a, H> PacketBuffer<'a, H> {
         PacketBuffer {
             metadata_ring: RingBuffer::new(metadata_storage),
             payload_ring: RingBuffer::new(payload_storage),
+            cap: None,
+        }
+    }
+
+    /// aios: a buffer for up to `packets` packets and `bytes` octets that has no storage until something is in it
+    pub fn sized(packets: usize, bytes: usize) -> PacketBuffer<'a, H> {
+        let mut b = Self::new(alloc::vec::Vec::new(), alloc::vec::Vec::new());
+        b.cap = Some((packets, bytes));
+        b
+    }
+
+    /// aios: storage for one more packet of `size` octets, if it may have that and there is memory
+    fn room(&mut self, size: usize) {
+        let Some((packets, bytes)) = self.cap else {
+            return;
+        };
+        let (held, have) = (self.metadata_ring.len(), self.metadata_ring.capacity());
+        // One for the packet and one for padding
+        if held + 2 > have && have < packets {
+            let n = (held + 2).next_power_of_two().max(4).min(packets);
+            let mut v = alloc::vec::Vec::new();
+            if v.try_reserve_exact(n).is_err() {
+                return;
+            }
+            v.resize_with(n, || PacketMetadata::EMPTY);
+            let mut new = RingBuffer::new(v);
+            while let Ok(m) = self.metadata_ring.dequeue_one() {
+                if let Ok(to) = new.enqueue_one() {
+                    *to = core::mem::replace(m, PacketMetadata::EMPTY);
+                }
+            }
+            self.metadata_ring = new;
+        }
+        let (held, have) = (self.payload_ring.len(), self.payload_ring.capacity());
+        let contig = if held == 0 { have } else { self.payload_ring.contiguous_window() };
+        if contig < size && self.payload_ring.window() - contig < size && have < bytes {
+            let n = (held + size).next_power_of_two().max(2048).max(have * 2).min(bytes);
+            let mut v = alloc::vec::Vec::new();
+            if v.try_reserve_exact(n).is_err() {
+                return;
+            }
+            // In order from the start, so every packet stays in one piece
+            v.extend_from_slice(self.payload_ring.get_allocated(0, held));
+            let rest = held - v.len();
+            v.extend_from_slice(self.payload_ring.get_allocated(held - rest, rest));
+            v.resize(n, 0);
+            self.payload_ring = RingBuffer::new(v);
+            self.payload_ring.enqueue_unallocated(held);
+        }
+    }
+
+    /// aios: give back the storage if nothing is in it
+    pub fn rest(&mut self) {
+        if let Some((packets, bytes)) = self.cap {
+            if self.is_empty() && self.metadata_ring.capacity() > 0 {
+                *self = Self::sized(packets, bytes);
+            }
         }
     }
 
@@ -68,7 +127,10 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Query whether the buffer is full.
     pub fn is_full(&self) -> bool {
-        self.metadata_ring.is_full()
+        match self.cap {
+            Some((packets, _)) => self.metadata_ring.len() >= packets,
+            None => self.metadata_ring.is_full(),
+        }
     }
 
     // There is currently no enqueue_with() because of the complexity of managing padding
@@ -78,6 +140,7 @@ impl<'a, H> PacketBuffer<'a, H> {
     /// return a reference to its payload, or return `Err(Full)`
     /// if the buffer is full.
     pub fn enqueue(&mut self, size: usize, header: H) -> Result<&mut [u8], Full> {
+        self.room(size);
         if self.payload_ring.capacity() < size || self.metadata_ring.is_full() {
             return Err(Full);
         }
@@ -128,6 +191,7 @@ impl<'a, H> PacketBuffer<'a, H> {
     where
         F: FnOnce(&'b mut [u8]) -> usize,
     {
+        self.room(max_size);
         if self.payload_ring.capacity() < max_size || self.metadata_ring.is_full() {
             return Err(Full);
         }
@@ -231,11 +295,16 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Return the maximum number packets that can be stored.
     pub fn packet_capacity(&self) -> usize {
-        self.metadata_ring.capacity()
+        self.cap.map_or(self.metadata_ring.capacity(), |c| c.0)
     }
 
     /// Return the maximum number of bytes in the payload ring buffer.
     pub fn payload_capacity(&self) -> usize {
+        self.cap.map_or(self.payload_ring.capacity(), |c| c.1)
+    }
+
+    /// aios: the octets of storage it has now
+    pub fn storage(&self) -> usize {
         self.payload_ring.capacity()
     }
 
@@ -255,6 +324,43 @@ impl<'a, H> PacketBuffer<'a, H> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// aios: a sized buffer does what one with all its storage does, in the same order
+    #[test]
+    fn test_sized() {
+        let mut b = PacketBuffer::<usize>::sized(8, 10000);
+        assert_eq!((b.storage(), b.payload_capacity(), b.packet_capacity()), (0, 10000, 8));
+        assert!(!b.is_full() && b.is_empty());
+        assert!(b.enqueue(10001, 0).is_err());
+        assert_eq!(b.storage(), 10000);
+        b.rest();
+        assert_eq!(b.storage(), 0);
+        b.enqueue(0, 7).unwrap();
+        assert_eq!(b.dequeue().unwrap().0, 7);
+        // Many sizes through it, wrapping and growing with packets inside
+        let (mut put, mut got, mut x) = (0usize, 0usize, 1usize);
+        let size = |i: usize| (i * 7919) % 3001;
+        for _ in 0..20000 {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345) & 0x7fffffff;
+            if x % 5 < 3 {
+                if let Ok(p) = b.enqueue(size(put), put) {
+                    p.fill(put as u8);
+                    put += 1;
+                } else {
+                    assert!(b.is_full() || b.payload_bytes_count() + size(put) > 3001);
+                }
+            } else if let Ok((h, p)) = b.dequeue() {
+                assert_eq!((h, p.len()), (got, size(got)));
+                assert!(p.iter().all(|&o| o == got as u8));
+                got += 1;
+                if x % 7 == 0 {
+                    b.rest();
+                }
+            }
+            assert!(b.storage() <= 10000 && b.metadata_ring.capacity() <= 8);
+        }
+        assert!(got > 5000);
+    }
 
     fn buffer() -> PacketBuffer<'static, ()> {
         PacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 16])

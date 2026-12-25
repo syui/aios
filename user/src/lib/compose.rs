@@ -55,8 +55,8 @@ pub struct Service {
     /// init: false と書いてある (コマンドが中の 1 番。exec はできない)
     pub bare: bool,
     pub command: Vec<String>,
-    /// -b の外のパス (なければ作るもの)
-    pub made: Vec<PathBuf>,
+    /// -b の外のパス (なければ作るもの)。名前のついた volume なら、作ったときに image のそのパスの中身を写す
+    pub made: Vec<(PathBuf, Option<String>)>,
     /// 環境 (引数には出さない)
     pub env: Vec<(String, String)>,
     /// ほかのサービスから見た名前
@@ -72,9 +72,20 @@ pub struct Service {
     pub log: (u64, u32),
 }
 
+impl Service {
+    /// 起こしなおさなくても、いまのものが o のとおりか。見はり役だけが見るもの (restart、depends_on、止めるまでの時間、ログ) は
+    /// ちがっていてもよい
+    pub fn same(&self, o: &Service) -> bool {
+        (&self.image, &self.args, self.bare, &self.command, &self.env) == (&o.image, &o.args, o.bare, &o.command, &o.env)
+            && (&self.names, &self.networks, &self.hosts, &self.check) == (&o.names, &o.networks, &o.hosts, &o.check)
+    }
+}
+
 #[derive(Debug)]
 pub struct Project {
     pub name: String,
+    /// ファイルにあるみなの名前 (起こさないものも)
+    pub all: Vec<String>,
     pub services: Vec<Service>,
 }
 
@@ -424,9 +435,11 @@ fn port(v: &Value) -> R<Vec<String>> {
     }
     let s = text(v)?;
     let (t, proto) = s.split_once('/').unwrap_or((&s, "tcp"));
-    if proto != "tcp" {
-        return Err(format!("{s}: only tcp"));
-    }
+    let tail = match proto {
+        "tcp" => "",
+        "udp" => "/udp",
+        _ => return Err(format!("{s}: only tcp and udp")),
+    };
     let (left, inner) = t.rsplit_once(':').ok_or(format!("{s}: write HOST:{t}"))?;
     let (ip, host) = left.rsplit_once(':').map_or((None, left), |(i, h)| (Some(i), h));
     let bad = || format!("{s}: bad port");
@@ -442,7 +455,7 @@ fn port(v: &Value) -> R<Vec<String>> {
     if hb - ha != cb - ca {
         return Err(bad());
     }
-    Ok((0..=hb - ha).map(|i| format!("{}{}:{}", ip.map_or(String::new(), |i| format!("{i}:")), ha + i, ca + i)).collect())
+    Ok((0..=hb - ha).map(|i| format!("{}{}:{}{tail}", ip.map_or(String::new(), |i| format!("{i}:")), ha + i, ca + i)).collect())
 }
 
 struct At<'a> {
@@ -460,8 +473,8 @@ impl At<'_> {
         })
     }
 
-    /// volumes の 1 つ: (外のパス, 中のパス, 読むだけ) か tmpfs の引数
-    fn volume(&self, service: &str, v: &Value) -> R<Result<(PathBuf, String, bool), String>> {
+    /// volumes の 1 つ: (外のパス, 中のパス, 読むだけ, image の中身を写さない) か tmpfs の引数
+    fn volume(&self, service: &str, v: &Value) -> R<Result<(PathBuf, String, bool, bool), String>> {
         let named = |n: &str| self.volumes.join(n.trim_matches('/').replace('/', "_"));
         if let Some(m) = v.as_object() {
             let g = |k: &str| m.get(k).map(text).transpose();
@@ -476,8 +489,8 @@ impl At<'_> {
             let (src, dst) = (g("source")?.unwrap_or_default(), g("target")?.ok_or("no target")?);
             let ro = m.get("read_only").map(yes).transpose()?.unwrap_or(false);
             return Ok(match g("type")?.as_deref() {
-                Some("bind") => Ok((self.host(&src)?, dst, ro)),
-                Some("volume") | None => Ok((if src.is_empty() { named(&format!("{service}{dst}")) } else { named(&src) }, dst, ro)),
+                Some("bind") => Ok((self.host(&src)?, dst, ro, true)),
+                Some("volume") | None => Ok((if src.is_empty() { named(&format!("{service}{dst}")) } else { named(&src) }, dst, ro, v["volume"]["nocopy"].as_str() == Some("true"))),
                 Some("tmpfs") => {
                     let o: Vec<String> = ["size", "mode"].iter().filter_map(|k| m["tmpfs"][k].as_str().map(|v| format!("{k}={v}"))).collect();
                     Err(if o.is_empty() { dst } else { format!("{dst}:{}", o.join(",")) })
@@ -495,7 +508,8 @@ impl At<'_> {
         if !dst.starts_with('/') || opts.split(',').any(|o| !matches!(o, "" | "ro" | "rw" | "z" | "Z" | "cached" | "delegated" | "consistent" | "nocopy")) {
             return Err(format!("{s}: bad volume"));
         }
-        Ok(Ok((src, dst.to_string(), opts.split(',').any(|o| o == "ro"))))
+        let has = |k: &str| opts.split(',').any(|o| o == k);
+        Ok(Ok((src, dst.to_string(), has("ro"), has("nocopy"))))
     }
 }
 
@@ -532,7 +546,7 @@ fn service(name: &str, m: &Map<String, Value>, top: &Value, at: &At, vars: Vars)
         env.retain(|e| e.0 != k);
         env.push((k.into(), v));
     };
-    let mut binds: BTreeMap<String, (PathBuf, bool)> = BTreeMap::new();
+    let mut binds: BTreeMap<String, (PathBuf, bool, bool)> = BTreeMap::new();
     let mut entry = vec![];
     let mut mode = None;
     // env_file より environment が勝つ
@@ -599,7 +613,7 @@ fn service(name: &str, m: &Map<String, Value>, top: &Value, at: &At, vars: Vars)
                 "volumes" => {
                     for v in v.as_array().ok_or("expected a list")? {
                         match at.volume(name, v)? {
-                            Ok((src, dst, ro)) => _ = binds.insert(dst.trim_end_matches('/').to_string(), (src, ro)),
+                            Ok((src, dst, ro, plain)) => _ = binds.insert(dst.trim_end_matches('/').to_string(), (src, ro, plain)),
                             Err(t) => arg(&mut s, "--tmpfs", t),
                         }
                     }
@@ -610,7 +624,7 @@ fn service(name: &str, m: &Map<String, Value>, top: &Value, at: &At, vars: Vars)
                         let file = top[k.as_str()][&src]["file"].as_str().ok_or(format!("{src}: no file: in {k}"))?;
                         let dst = c["target"].as_str().unwrap_or(&src);
                         let dst = if dst.starts_with('/') { dst.to_string() } else { format!("{}/{dst}", if k == "secrets" { "/run/secrets" } else { "" }) };
-                        binds.insert(dst, (at.host(file)?, true));
+                        binds.insert(dst, (at.host(file)?, true, true));
                     }
                 }
                 "tmpfs" => list(v)?.into_iter().for_each(|t| arg(&mut s, "--tmpfs", t)),
@@ -772,11 +786,12 @@ fn service(name: &str, m: &Map<String, Value>, top: &Value, at: &At, vars: Vars)
     if let Some(m) = mode.or(internal.then(|| "none".into())) {
         s.args.extend(["--net".into(), m]);
     }
-    for (dst, (src, ro)) in binds {
+    for (dst, (src, ro, plain)) in binds {
         let b = format!("{}:{dst}{}", src.display(), if ro { ":ro" } else { "" });
         s.args.extend(["-b".into(), b]);
-        if !ro {
-            s.made.push(src);
+        let named = src.starts_with(&at.volumes);
+        if !ro || named {
+            s.made.push((src, (named && !plain).then_some(dst)));
         }
     }
     if !s.args.iter().any(|a| a == "--hostname") {
@@ -860,7 +875,7 @@ fn project(v: &Value, dir: &Path, vars: Vars, o: &Options) -> R<Project> {
     if services.is_empty() {
         return Err("no services".into());
     }
-    Ok(Project { name, services })
+    Ok(Project { name, all: map(&v["services"])?.keys().cloned().collect(), services })
 }
 
 #[cfg(test)]
@@ -905,7 +920,8 @@ mod tests {
         assert_eq!(words(r#"node --x "a b" 'c d'e \" """#).unwrap(), ["node", "--x", "a b", "c de", "\"", ""]);
         assert_eq!(port(&json!("127.0.0.1:80-81:8080-8081")).unwrap(), ["127.0.0.1:80:8080", "127.0.0.1:81:8081"]);
         assert_eq!(port(&json!({"target": "80", "published": "8080"})).unwrap(), ["8080:80"]);
-        assert!(port(&json!("53:53/udp")).is_err());
+        assert_eq!(port(&json!({"target": "53", "published": "53", "protocol": "udp"})).unwrap(), ["53:53/udp"]);
+        assert!(port(&json!("53:53/sctp")).is_err());
         assert!(port(&json!("80")).is_err());
         assert_eq!(duration("1m30s").unwrap(), Duration::from_secs(90));
         assert!(duration("5").is_err());

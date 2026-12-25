@@ -11,6 +11,15 @@ accept の行列 (backlog + 1) いっぱいなら SYN は捨て (相手が 1 秒
 (下)。だれも listen していないポートだけに RST を返す。accept に渡すのは 3 つ目の ACK が届いてから。SYN-ACK に
 答えのないものは 63 秒でやめる (Linux の tcp_synack_retries の 5 回)。
 
+箱 (受ける、送る) は、相手に約束する窓やいちどに書ける大きさで、メモリは中に入った分だけ (4 KiB から倍に。smoltcp の `sized`)。
+1 秒だまっていれば、からの箱のメモリは返す。つながりかけも、つながってだまっているものも、1 つ 2.6 KiB (2026-12-25 まで 96 KiB で、
+3000 本で 280 MB だった)。みなの箱をあわせて RAM の 16 分の 1 の 1.5 倍をこえたら、どの箱も 4 KiB まで、入らないものは捨てる
+(相手が送りなおす。Linux の tcp_mem[2] と tcp_rmem[0])。いまの合計は /proc/net/sockstat の TCP の mem (ページ)。
+外との UDP と raw と ping のソケットの箱 (受ける 128 KiB、送る 64 KiB) も同じ: 送って答えを待つだけのものは 0.3 KiB (2026-12-25 まで
+68 KiB)。行列に入れるデータグラムは中身の大きさだけを持つ (前はどれも 64 KiB で、小さいものがたくさん来ると rcvbuf の何十倍にもなった)。
+つながりが多くても、ほかの通信はおそくならない: 3000 本がつながったままで、ping は 2.0 ms (なければ 1.8 ms)。readiness を見るたびに
+みなのソケットをひと回りしないこと (net.rs の `glance`。前は poll(2) が fd の 1 つごとにして、500 本で 20 ms かかった)。
+
 受ける箱 (窓) は 64 KiB で始めて、読む速さに合わせて広げる (smoltcp の `rx_want`。Linux の tcp_rcv_space_adjust と同じ考え)。
 相手は 1 往復に箱 1 つ分しか送れないので、64 KiB のままだと、往復 0.27 秒の相手からは 1 本 0.24 MB/s で頭打ちになる。窓 1 つ分が
 届くのにかかったいちばん短い時間を往復の時間と見て、そのあいだに読んだ量の 2 倍より小さければ倍にする。上限は RAM の 256 分の 1 で
@@ -61,8 +70,8 @@ SYN cookies (`kernel/src/syncookie.rs`、Linux の syncookies.c と同じ形): l
 いくつ送られてもメモリは使わず、本物の相手はそのあいだもつながる。窓の倍率と SACK は、相手が timestamp を使うときだけ
 (その下 6 ビットに入れる)。だから cookie でつないだものだけ timestamp を使う。`net.ipv4.tcp_syncookies` は 1 (いっぱいのとき)、
 2 (いつも)、0 (使わない)。数は /proc/net/netstat の TcpExt (SyncookiesSent、Recv、Failed、ListenOverflows、ListenDrops)。はじめて
-使ったとき、カーネルのメッセージに `Possible SYN flooding on port` が出る。つながりかけの箱 (1 つ 96 KiB) は SYN が来たときに
-作るので、待っているだけの listen はメモリを使わない。たしかめ: `test/netdoor.py` (SYN を送りつづけるあいだにつなぐ)。
+使ったとき、カーネルのメッセージに `Possible SYN flooding on port` が出る。つながりかけは SYN が来たときに
+作り、箱のメモリはまだないので、待っているだけの listen も、SYN を送りつけられている listen も、メモリをほとんど使わない。たしかめ: `test/netdoor.py` (SYN を送りつづけるあいだにつなぐ)。
 
 外から断片で来た IPv4 と IPv6 (MTU より大きい UDP や ping) は `kernel/src/defrag.rs` が組みたてる (Linux の ip_fragment.c、
 inet_fragment.c、reassembly.c)。30 秒 (IPv6 は 60 秒) でそろわなければ捨てて ICMP の時間切れを返し、少しでも重なるものが来た組は
@@ -92,14 +101,15 @@ ms でしか測らないので、slow start は落ちるまで)、PRR (fast reco
 
 - GATE_PORT (1): bind しただけの TCP のソケットを、中のポートにわたす。外から来た SYN も、この機械の中からの connect も、中で
   そのポートを listen しているものが直に受ける (inet.rs の gate_at)。外のポートの予約と権限は、ふつうの bind のまま。
-  そのソケットを閉じれば、口も閉じる
+  そのソケットを閉じれば、口も閉じる。UDP のソケットなら、中でそのポートに bind しているものが外のポートをじかに持ち、送ってきた
+  相手 (口ごとに新しいもの 256 まで) へは、出てよいところでなくても、外のポートから答えられる。中から先には送れない
 - GATE_OUT (2): 出てよいところ (16 バイトずつ、256 まで。1 つの NET に 1 度だけ): インターネット、番地/長さ:ポート、
   中の 127.0.0.1 のポートを外の番地とポートへ (Link)、ほかの NET の番地 (Peer。172.16/12)、自分の番地 (Me)、
   1024 より下のポートもだれでも bind できる (docker の中と同じ)。中のソケットは外のポートを別に持つ (out_port) ので、ほかのものとぶつからない。
   決まりは TCP の connect と UDP の送るときと受けるときに見る
 
 - GATE_NET (3): bind していない TCP のソケットを、いまの NET の戸口にする。ほかの NET は、GATE_OUT の Peer で「この番地はこの戸口の
-  向こう」と言い、その番地への connect は、戸口の NET で listen しているもの (0.0.0.0 か、その番地に) へじかに入る。戸口は何度でも
+  向こう」と言い、その番地への connect と UDP は、戸口の NET で listen か bind しているもの (0.0.0.0 か、その番地に) へじかに入る。戸口は何度でも
   つけかえられるので、起こしなおしたサービスは同じ番地のまま。つなげるのは戸口のソケットを持つ人が選んだところだけ (compose の見はり役)
 
 NET をまたいだつながりは、相手には 127.0.0.1 からに見せない: 相手の番地は Me (なければ 172.17.0.2)、外からのものは 172.17.0.1。
@@ -676,3 +686,8 @@ Linux の新しい netns と同じ: 口は lo だけで、はじめは DOWN (`fl
   できない: EOPNOTSUPP)、/proc/net/arp (IPv4 の近所)
 - aibox の `--no-net` は lo を UP にしてから CMD を動かす
 - 確かめかた: `test/ldiff.sh netnsview` が Linux 7.4 と 111 行まるごと同じ (手本の Linux の sit0 は見ない)
+
+https (`fetch`、`ap`、`ap image pull`。`user/src/lib/tls.rs`) は rustls と ring で、鍵の交換は耐量子のものが先 (`pqkx.rs`):
+X25519MLKEM768、SecP384r1MLKEM1024、なければ P-384、X25519、P-256。どちらも ECDH と ML-KEM を両方して秘密をつなぐので、片方が
+破られても守られる。ML-KEM は RustCrypto の ml-kem (Rust だけ。1 つのプログラムが 80 KB ふえる)。つなぐ時間は変わらない。証明書の
+署名はまだ ECDSA か RSA (耐量子の証明書を出す認証局がない)。たしかめ: `sh test/tlspq.sh` (OpenSSL 3.5 からを相手に、組を 1 つずつ)。
