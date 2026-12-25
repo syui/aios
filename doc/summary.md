@@ -165,7 +165,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 ### 土台（`user/`）
 
 - **init**: 自前。`systemctl`、`journalctl`、`dmesg` も自前 (Linux と同じオプション。ないものは、ないと言う) で、ログは `/var/log/UNIT.log`
-- **コマンド**: aios、aiosd、aiwatch、aish（`/bin/sh` でもある）、aipkg（`ap`）、aibox、fetch、login、passwd、su、useradd、ip、networkd、timesyncd、modprobe、sysctl、swapon など
+- **コマンド**: aios、aiosd、aiwatch、aish（`/bin/sh` でもある）、aipkg（`ap`）、aibox、fetch、login、passwd、su、useradd、ip (iproute2 と同じ打ちかたと出しかた)、networkd (`networkctl` も)、timesyncd、modprobe、sysctl、swapon など
 - **よそから**: uutils の coreutils / findutils / grep、ripgrep、sudo-rs、zsh、toybox（nc、ping、mount など一部だけ）。bash はわざと入れていない
 
 ### aios コマンドと aiosd（`doc/tools.md`）
@@ -173,6 +173,7 @@ CI が通るのを待ってから git.syui.ai にミラーして、base、aikern
 | 段階 | コマンド | なにをするか |
 |---|---|---|
 | 把握 | `aios get`、`aios health` | 状態の木を読む。health は ok / warn / crit と、次に使う道具のヒント |
+| わけ | `aios net`、`aios why`、`aios log`、`aios crash` | つながらないわけ、サービスがしくじるわけ、いつ何が起きたか、落ちたプログラム |
 | 操作 | `aios do` | root で動く aiosd に `/run/aiosd.sock` で頼む。変えられるのは root と wheel だけ。したことは `/var/log/aiosd.log` に残る |
 | 設定 | `aios diff` / `apply` / `rollback` | `/etc/aios.json`（のぞむ状態）とくらべて、ちがうところだけ直す。履歴を残して戻せる |
 | 改造 | `aios src` / `build` / `install` | ソースを `/usr/src/aios` に置いて、カーネルやパッケージを作って入れる。カーネルは前のものを残す |

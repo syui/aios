@@ -57,9 +57,10 @@ function! AishVim(a)
       call AishVimOpen(a:a.file, get(a:a, 'at', 0))
     endif
     call AishVimTry(get(a:a, 'edits', []), r)
+    let clock = {'at': reltime(), 'ms': 0, 'pace': get(a:a, 'pace', 0)}
     for e in get(a:a, 'edits', [])
       if has_key(e, 'file') | call AishVimOpen(e.file, 0) | endif
-      call add(seen, AishVimEdit(e.old, e.new, a:a.pace))
+      call add(seen, AishVimEdit(e.old, e.new, clock))
       call AishVimGlow(seen[-1].at, seen[-1].changed)
     endfor
     if !empty(seen) | call AishVimSay('直した: ' . len(seen) . ' か所', 'New', 1500) | endif
@@ -69,7 +70,7 @@ function! AishVim(a)
       if !AishVimWrites(a:a.ex) | let r.out = out | endif
     endif
     if has_key(a:a, 'run')
-      call AishVimRun(a:a.run)
+      call AishVimRun(a:a.run, get(a:a, 'live', v:false))
     endif
   catch
     call AishVimSay('', '', 0)
@@ -144,7 +145,7 @@ function! AishVimTry(edits, r)
 endfunction
 " old (ぴったり 1 つあることは AishVimTry が見た) を new に。変わった行だけを書くので、u 1 回で戻り、ほかの行のしるしも残る
 " 答えは、変わったところとまわり 2 行 (長ければ、頭と終わりだけ)
-function! AishVimEdit(old, new, pace)
+function! AishVimEdit(old, new, clock)
   " ここで undo を区切る (:help undo-break)。まえに変えたものは、つぎの u で
   let &g:undolevels = &g:undolevels
   let was = getline(1, '$')
@@ -161,17 +162,17 @@ function! AishVimEdit(old, new, pace)
   let gone = len(was) - s - p
   let come = len(now) - s - p
   let both = min([gone, come])
-  if a:pace > 0 | call cursor(min([p + 1, line('$')]), 1) | redraw | sleep 200m | endif
+  if a:clock.pace > 0 | call cursor(min([p + 1, line('$')]), 1) | call AishVimTick(a:clock, 200) | endif
   if gone > both | silent call deletebufline('%', p + both + 1, p + gone) | endif
   for k in range(come)
     if k >= both | call append(p + k, '') | endif
-    if a:pace > 0
-      call AishVimType(p + k + 1, k < both ? was[p + k] : '', now[p + k], a:pace)
+    if a:clock.pace > 0
+      call AishVimType(p + k + 1, k < both ? was[p + k] : '', now[p + k], a:clock)
     else
       call setline(p + k + 1, now[p + k])
     endif
   endfor
-  if a:pace <= 0 | call cursor(min([p + 1, line('$')]), 1) | endif
+  if a:clock.pace <= 0 | call cursor(min([p + 1, line('$')]), 1) | endif
   let [a, b] = [max([1, p - 1]), min([line('$'), p + come + 2])]
   let r = {'file': expand('%:p'), 'at': p + 1, 'changed': come, 'from': a, 'text': getline(a, b)}
   if b - a > 16
@@ -181,8 +182,20 @@ function! AishVimEdit(old, new, pace)
   endif
   return r
 endfunction
+" 打って見せるときの時計を ms 進めて、その時刻まで見せておく。描くのがおそい機械 (録画や GPU で重いときも) で遅れていれば、
+" 描かずに先へ (main.rs の待つ時間をこえないように)
+function! AishVimTick(clock, ms)
+  let a:clock.ms += a:ms
+  if AishVimLeft(a:clock) < 0 | return | endif
+  redraw
+  let left = AishVimLeft(a:clock)
+  if left > 0 | execute 'sleep' left . 'm' | endif
+endfunction
+function! AishVimLeft(clock)
+  return a:clock.ms - float2nr(reltimefloat(reltime(a:clock.at)) * 1000)
+endfunction
 " n 行目の was を now に: ちがうところだけ消して、1 文字ずつ打って見せる
-function! AishVimType(n, was, now, pace)
+function! AishVimType(n, was, now, clock)
   let a = split(a:was, '\zs')
   let b = split(a:now, '\zs')
   let most = min([len(a), len(b)])
@@ -198,8 +211,7 @@ function! AishVimType(n, was, now, pace)
     let head = k > 0 ? join(b[: k - 1], '') : ''
     call setline(a:n, head . tail)
     call cursor(a:n, strlen(head) + 1)
-    redraw
-    execute 'sleep' a:pace . 'm'
+    call AishVimTick(a:clock, a:clock.pace)
   endfor
 endfunction
 " ---- 見ている人のために ----
@@ -274,8 +286,8 @@ function! AishVimChosen(mine)
   return {'lines': a == b ? a : a . '-' . b, 'text': join(text[: 99], "\n") . (len(text) > 100 ? "\n..." : '')}
 endfunction
 " ---- run: コマンドを下の窓で動かす ----
-" g:aish_vim_run: cmd、out (行の並び)、running、status、ms、errors
-function! AishVimRun(cmd)
+" g:aish_vim_run: cmd、out (行の並び)、running、status、ms、errors。live で動かしたものなら buf (端末の窓のバッファ) も
+function! AishVimRun(cmd, live)
   call AishVimStop()
   call AishVimSync('wa')
   " 変えたものを、みな書いてから
@@ -289,6 +301,8 @@ function! AishVimRun(cmd)
   call AishVimMarks()
   let r = {'cmd': a:cmd, 'at': reltime(), 'out': [], 'shown': 0, 'tick': 0, 'running': v:true, 'closed': 0, 'errors': []}
   let g:aish_vim_run = r
+  call AishVimLiveClose()
+  if a:live | return AishVimLive(r) | endif
   call AishVimRunWindow()
   let r.job = job_start(['/bin/sh', '-c', a:cmd], {'in_io': 'null', 'err_io': 'out', 'env': {'NO_COLOR': '1'},
         \ 'out_cb': {_, l -> AishVimOut(r, l)}, 'close_cb': {_ -> AishVimEnd(r, 'closed', 1)}, 'exit_cb': {_, s -> AishVimEnd(r, 'status', s)}})
@@ -304,6 +318,33 @@ function! AishVimRunWindow()
     call win_gotoid(me)
   endif
   silent call deletebufline(b, 1, '$')
+endfunction
+" 動く絵や、色のあるものは、本物の端末の窓で: ソースの右の半分 (せまければ、下の半分)。終わっても、つぎに動かすまで、そのまま見せておく
+function! AishVimLive(r)
+  if !has('terminal')
+    let a:r.running = v:false
+    throw 'live: this vim has no +terminal'
+  endif
+  let me = win_getid()
+  for w in win_findbuf(bufnr('aish://run')) | call win_execute(w, 'silent! close') | endfor
+  execute 'silent' &columns >= 80 ? 'botright vertical ' . (&columns / 2) : 'botright ' . (&lines / 2) 'split'
+  let a:r.buf = term_start(['/bin/sh', '-c', a:r.cmd], {'curwin': 1, 'norestore': 1, 'term_name': 'aish://live', 'term_kill': 'kill',
+        \ 'close_cb': {_ -> AishVimEnd(a:r, 'closed', 1)}, 'exit_cb': {_, s -> AishVimEnd(a:r, 'status', s)}})
+  let a:r.job = term_getjob(a:r.buf)
+  setlocal nobuflisted bufhidden=wipe nonumber norelativenumber nocursorline nolist signcolumn=no
+  let &l:statusline = '%{AishVimState()}'
+  call win_gotoid(me)
+endfunction
+function! AishVimLiveClose()
+  for b in filter(range(1, bufnr('$')), {_, b -> bufname(b) =~# '^aish://live'}) | execute 'silent! bwipeout!' b | endfor
+endfunction
+" 端末の窓に、いま見えているもの (終わっていれば、上に流れたものも)。頭と終わりのからの行は、なしで
+function! AishVimScreen(buf)
+  let all = term_getstatus(a:buf) =~# 'running' ? map(range(1, term_getsize(a:buf)[0]), {_, n -> term_getline(a:buf, n)}) : getbufline(a:buf, 1, '$')
+  call map(all, {_, l -> substitute(l, '\s\+$', '', '')})
+  while !empty(all) && all[-1] ==# '' | call remove(all, -1) | endwhile
+  while !empty(all) && all[0] ==# '' | call remove(all, 0) | endwhile
+  return all
 endfunction
 function! AishVimState()
   let r = get(g:, 'aish_vim_run', {})
@@ -334,12 +375,21 @@ function! AishVimEnd(r, what, value)
     call timer_start(300, {_ -> AishVimEnd(a:r, 'closed', 1)})
     return
   endif
+  if has_key(a:r, 'buf') && bufexists(a:r.buf)
+    " 窓の中身がバッファに入るのは、この呼びだしのすぐあと
+    if !has_key(a:r, 'settled')
+      let a:r.settled = 1
+      call timer_start(10, {_ -> AishVimEnd(a:r, 'closed', 1)})
+      return
+    endif
+    let a:r.out = AishVimScreen(a:r.buf)
+  endif
   let a:r.running = v:false
   let a:r.ms = float2nr(reltimefloat(reltime(a:r.at)) * 1000)
   if has_key(a:r, 'key') | return AishVimCheckEnd(a:r) | endif
   if a:r isnot get(g:, 'aish_vim_run', {}) | return | endif
   if a:r.tick | call timer_stop(a:r.tick) | endif
-  call AishVimShow(a:r)
+  if !has_key(a:r, 'buf') | call AishVimShow(a:r) | endif
   call AishVimRunErrors(a:r)
   redrawstatus!
   redraw
@@ -417,10 +467,12 @@ endfunction
 function! AishVimStop()
   let r = get(g:, 'aish_vim_run', {})
   if get(r, 'running') && has_key(r, 'job') | call job_stop(r.job, 'kill') | endif
+  return {}
 endfunction
 " run の様子。しくじった場所に移っていれば、そのまわりも
 function! AishVimRan()
   let r = copy(get(g:, 'aish_vim_run', {}))
+  if get(r, 'running') && has_key(r, 'buf') && bufexists(r.buf) | let r.out = AishVimScreen(r.buf) | endif
   let more = has_key(r, 'at_error') ? {'file': expand('%:p'), 'line': line('.'), 'col': col('.'),
         \ 'parts': [{'file': expand('%:p'), 'from': max([1, line('.') - 4]), 'text': getline(max([1, line('.') - 4]), line('.') + 4)}]} : {}
   return json_encode(extend(filter(r, {k, _ -> index(['cmd', 'out', 'running', 'status', 'ms', 'errors'], k) >= 0}), more))

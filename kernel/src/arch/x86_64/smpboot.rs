@@ -175,17 +175,17 @@ pub fn start(cpu: usize, apic: u64, _method: Option<&str>, _release: Option<u64>
     ap_stack.store(&raw const secondary_stacks as usize + (cpu + 1) * crate::smp::STACK_SIZE, Ordering::Relaxed);
     AP_CPU.store(cpu, Ordering::SeqCst);
     let up = || AP_UP.load(Ordering::Acquire) == cpu;
-    // いまの CPU は INIT のあと待たなくてよい (Linux の smp_quirk_init_udelay)。来なければ、決まりのとおり 10 ms 待って 2 度
-    for (wait, tries) in [(10, 1), (10_000, 2)] {
-        icr(apic as u32, INIT);
-        udelay(wait);
-        for _ in 0..tries {
-            icr(apic as u32, STARTUP | (pa >> 12) as u32);
-            if within(if tries == 1 { 50_000 } else { 200_000 }, up) {
-                low(0);
-                warp(cpu);
-                return Ok(());
-            }
+    // INIT は 1 度だけ。いまの CPU は、そのあと待たなくてよい (Linux の smp_quirk_init_udelay)。来なければ送りなおすのは SIPI で
+    // (もう走っている CPU は見ない)、あとは 10 秒待つ (Linux の cpuhp_wait_for_sync_state)。INIT を送りなおすと、遅れていただけの
+    // CPU (混んだ機械の上の VM) をやりなおさせてしまう: 前の回の印を見て踏み台の写しを外すと、三重フォルトで機械がリセットされる
+    icr(apic as u32, INIT);
+    udelay(10);
+    for wait in [50_000, 10_000_000] {
+        icr(apic as u32, STARTUP | (pa >> 12) as u32);
+        if within(wait, up) {
+            low(0);
+            warp(cpu);
+            return Ok(());
         }
     }
     icr(apic as u32, INIT);

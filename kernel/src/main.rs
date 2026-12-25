@@ -143,6 +143,7 @@ mod hwmon;
 mod systty;
 mod sysmisc;
 mod hwrng;
+mod devkmsg;
 mod ged;
 mod sndctl;
 mod sndmon;
@@ -360,6 +361,7 @@ pub extern "C" fn kmain() -> ! {
     vfs::register_filesystem("fusectl", fuse::mount_ctl);
     fuse::init();
     loopdev::init();
+    devkmsg::init();
     // /dev/hwrng (hw_random: 乱数の装置のドライバは、それより前に hwrng.rs に置いている)
     hwrng::init();
     // /dev/uhid (Bluetooth の装置)

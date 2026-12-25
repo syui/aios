@@ -310,6 +310,10 @@ pub trait FileOps: core::any::Any {
     fn noop_seek(&self) -> bool {
         false
     }
+    /// lseek を自分で (/dev/kmsg: 位置はバイトでなく行)。None ならふつうのもの
+    fn llseek(&self, _off: i64, _whence: u32) -> Option<Result<usize, i64>> {
+        None
+    }
     /// write は入れ物を見ない (/dev/full)
     fn blind_write(&self) -> bool {
         false
@@ -2406,6 +2410,11 @@ impl OpenFile {
         if matches!(&self.kind, Kind::Null | Kind::Zero | Kind::Random) || matches!(&self.kind, Kind::Ops(o) if o.noop_seek() && o.seekable()) {
             self.offset = 0;
             return Ok(0);
+        }
+        if let Kind::Ops(o) = &self.kind
+            && let Some(r) = o.llseek(off, whence)
+        {
+            return r;
         }
         if let Kind::Ops(o) = &self.kind
             && o.noop_seek()

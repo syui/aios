@@ -252,6 +252,11 @@ pub static TABLE: &[Entry] = &[
         get: || format!("{}", crate::kmsg::dmesg_restrict() as u8),
         set: Some(|s| Ok(crate::kmsg::set_dmesg_restrict(num(s, 0, 1)? == 1))),
     },
+    Entry {
+        path: "kernel/printk_devkmsg",
+        get: || crate::kmsg::user_mode_name().to_string(),
+        set: Some(|s| crate::kmsg::set_user_mode(s.trim())),
+    },
     Entry { path: "kernel/osrelease", get: crate::ns::release, set: None },
     // 落ちたとき (lastwords.rs): 起こしなおすまでの秒数と、大きなロックをはなさない CPU があれば落ちたことにするか
     Entry {

@@ -84,6 +84,8 @@ package() {
     ln -s systemctl "$pkgdir/usr/bin/$p"
   done
   ln -s swapon "$pkgdir/usr/bin/swapoff"
+  # networkctl list | status | reload | reconfigure IF | renew IF
+  ln -s networkd "$pkgdir/usr/bin/networkctl"
   for p in lsmod rmmod insmod; do
     ln -s modprobe "$pkgdir/usr/bin/$p"
   done
