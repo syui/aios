@@ -49,9 +49,10 @@ const LOG: &str = "/var/log/aiosd.log";
 /// 子のプログラム (aipkg の post_install など) の PATH (/etc/sudoers の secure_path と同じ)
 const PATH: &str = "/usr/local/bin:/usr/bin:/bin:/opt/c/bin";
 
-/// 1 行の長さ、1 人 (root のほか) がいちどに開けるつながりの数、記録のファイルの大きさ (こえたら aiosd.log.1 に)
+/// 1 行の長さ、1 人 (root のほか) がいちどに開けるつながりの数 (入れものを持つ口は、cage.rs が別に数える)、記録のファイルの大きさ
+/// (こえたら aiosd.log.1 に)
 const LINE_MAX: u64 = 1 << 20;
-const CONNS_MAX: u32 = 16;
+const CONNS_MAX: u32 = 64;
 const LOG_MAX: u64 = 4 << 20;
 
 /// uid ごとの、いま開いているつながりの数
@@ -90,21 +91,23 @@ fn main() {
             }
             *n += 1;
         }
-        let gone = move || {
-            let mut n = CONNS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(x) = n.get_mut(&uid) {
-                *x -= 1;
-                if *x == 0 {
-                    n.remove(&uid);
-                }
+        // 動かせなければ、閉じたものごと捨てられて、数ももどる
+        let seat = Seat(uid);
+        let _ = std::thread::Builder::new().spawn(move || serve(c, pid, uid, seat));
+    }
+}
+
+/// CONNS に数えた 1 つ。なくなると、数をもどす
+struct Seat(u32);
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut n = CONNS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = n.get_mut(&self.0) {
+            *x -= 1;
+            if *x == 0 {
+                n.remove(&self.0);
             }
-        };
-        let r = std::thread::Builder::new().spawn(move || {
-            serve(c, pid, uid);
-            gone();
-        });
-        if r.is_err() {
-            gone();
         }
     }
 }
@@ -118,10 +121,11 @@ fn peer(c: &UnixStream) -> Option<(i32, u32, u32)> {
     (r == 0).then_some((cr.pid, cr.uid, cr.gid))
 }
 
-fn serve(c: UnixStream, pid: i32, uid: u32) {
+fn serve(c: UnixStream, pid: i32, uid: u32, seat: Seat) {
     let Ok(rd) = c.try_clone() else { return };
     let mut w = c;
     let mut held: Option<cage::Cage> = None;
+    let mut seat = Some(seat);
     let mut rd = BufReader::new(rd);
     loop {
         let mut line = String::new();
@@ -138,6 +142,10 @@ fn serve(c: UnixStream, pid: i32, uid: u32) {
         }
         let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
         let reply = if req["op"] == "box" { enter_box(&req, uid, pid, &mut held) } else { handle(&req, uid, pid) };
+        // 入れものの口は、中のものが動いているあいだ開いたまま。頼みごとのつながりには数えない
+        if held.is_some() {
+            seat = None;
+        }
         if writeln!(w, "{}", reply).and_then(|_| w.flush()).is_err() {
             break;
         }

@@ -56,7 +56,7 @@ aios do reboot                        # poweroff も
 
 aiosd (root で動くサービス) が `/run/aiosd.sock` (1 行 1 つの JSON) で受け、相手を SO_PEERCRED で見る (カーネルは
 connect / listen / socketpair のときのプロセスを覚えておく)。変えられるのは root と wheel の人。したことは
-`/var/log/aiosd.log` に残る (4 MiB で .1 に)。だれでもつなげるので、1 行は 1 MiB まで、1 人 (uid) が同時につなげるのは 16 まで。
+`/var/log/aiosd.log` に残る (4 MiB で .1 に)。だれでもつなげるので、1 行は 1 MiB まで、1 人 (uid) が同時につなげるのは 64 まで (`aibox --image` の入れものを持つ口は別に数えて、これも 64 まで)。
 
 /etc/aios.json が読めない (JSON がこわれている) ときは、書きかえるもの (`aios tune --apply` や、下の apply と revert) は、空だと思って
 書きつぶさずに止まる。aios.json や passwd、shadow を書きかえるときは、となりに書いてディスクに届いてから名前を入れかえる
